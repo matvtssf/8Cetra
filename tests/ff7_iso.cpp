@@ -556,7 +556,7 @@ SyntheticEffects syntheticEffects() {
 
   SyntheticEffects effects;
   effects.bank.assign(kEffectAllBytes, 0xFF);  // every table slot starts "absent"
-  std::fill(effects.bank.begin() + kEffectStreamBase, effects.bank.end(), 0);
+  std::fill(effects.bank.begin() + kEffectStreamBase, effects.bank.end(), std::uint8_t{0});
   std::vector<std::uint32_t> streamAt(streams.size(), 0);
   std::uint32_t bodyAt = 0;
   for (std::size_t i = 0; i < streams.size(); ++i) {
@@ -833,6 +833,8 @@ void checkIdentification(const GeneratedDisc& disc, const FixtureProgram& fixtur
 }
 
 void checkScan(const GeneratedDisc& disc, const FixtureProgram& fixture) {
+  // The fixture program is the decode-parity reference the caller uses; this section only scans the disc.
+  (void)fixture;
   section("scan: discovery through raw, gzip and LZSS carriers, validation, dedupe and titles");
   auto scanResult = psx::scanFf7Disc(disc.isoPath);
   check(scanResult.ok(), "scan succeeds");

@@ -19,12 +19,16 @@
 
 #include "akseq/base/error.h"
 #include "akseq/codec/akao/akao_seq.h"
+#include "akseq/play/akao_bank.h"
 
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <fstream>
+#include <memory>
+#include <span>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #ifndef AKSEQ_FF4SNES_DIR
@@ -37,6 +41,14 @@
 #define AKSEQ_FF6SNES_DIR "FF6SNES"
 #endif
 
+// The resident-SFX bank builder is added to this header in the same round (docs/127 section 8). It is
+// declared here WITHOUT its default argument so this check compiles against the header both before and
+// after that edit; the definition is what the link needs, and it is the play-side file's.
+namespace akseq::play {
+[[nodiscard]] std::shared_ptr<const AkaoBank> buildSnesResidentSfxBankForImport(
+    std::string_view driverId, std::span<const std::uint8_t> rom, std::string* detail);
+}
+
 namespace {
 
 using akseq::base::Code;
@@ -45,6 +57,7 @@ using akseq::codec::snes::akaoSnesDriverById;
 using akseq::codec::snes::SnesImportDriver;
 using akseq::codec::snes::SnesImportOptions;
 using akseq::codec::snes::SnesImportSong;
+using akseq::play::buildSnesResidentSfxBankForImport;
 
 int g_checks = 0;
 int g_failures = 0;
@@ -140,6 +153,10 @@ struct GamePins {
   int pinnedEffect2;
   std::size_t pinned2Tracks;
   std::size_t pinned2Notes;
+  // The RESIDENT SFX bank (docs/127 section 8): how many rows the game's resident samples make, and the
+  // first row's BRR payload offset in the ROM (the sample the driver's program 0 plays).
+  std::size_t expectedResidentRows;
+  std::uint32_t expectedFirstResidentBrr;
 };
 
 // Decode EVERY listed effect: the detection claim is that each row is a real, walkable sequence, so a
@@ -256,6 +273,39 @@ void checkGame(const SnesImportDriver& driver, std::span<const std::uint8_t> rom
   // --- EVERY effect decodes -------------------------------------------------------------------
   decodeAllEffects(driver, rom, effects, pins.driverId);
 
+  // --- THE PLAYBACK BANK: the resident samples an effect's programs select ---------------------
+  //
+  // The music builders cannot serve an effect (docs/127 section 7/8), so the shell asks for the
+  // dedicated resident-SFX bank. These checks pin that a decoded effect WILL pass it: one row per
+  // resident sample, programs 0..N mapped to those rows in order, and the row the driver's program 0
+  // plays really is the cartridge bytes the research measured.
+  {
+    std::string detail;
+    const auto bank = buildSnesResidentSfxBankForImport(pins.driverId, rom, &detail);
+    check(bank != nullptr, "the resident SFX bank is built for this image");
+    check(!detail.empty(), "the bank states its provenance");
+    if (bank != nullptr) {
+      check(detail.find("resident") != std::string::npos,
+            "the bank's detail names the resident source");
+      checkEq(static_cast<long long>(bank->articulations.size()),
+              static_cast<long long>(pins.expectedResidentRows),
+              "resident SFX articulation count");
+      check(!bank->articulations.empty(), "the resident bank has rows");
+      check(!bank->samples.empty(), "the resident bank carries sample bytes");
+      for (std::size_t program = 0;
+           program < pins.expectedResidentRows && program < bank->programMap.size(); ++program) {
+        checkEq(static_cast<long long>(bank->programMap[program]),
+                static_cast<long long>(program),
+                "resident program " + std::to_string(program) + " maps to its own row");
+      }
+      if (!bank->articulations.empty()) {
+        checkEq(static_cast<long long>(bank->articulations.front().sourceBrrOffset),
+                static_cast<long long>(pins.expectedFirstResidentBrr),
+                "the first resident row's BRR offset is the pinned ROM address");
+      }
+    }
+  }
+
   // --- the music list AFTER, and a song still decodes -----------------------------------------
   const std::vector<SnesImportSong> musicAfter = driver.listSongs(rom);
   check(sameMusic(musicAfter, before), "the music list is unchanged by listing the effects");
@@ -329,11 +379,14 @@ int main() {
   // $FD00). FF5: block ROM 0x041F97 (ARAM $2C00), streams from ROM 0x042397 (ARAM $3000).
   // FF6: block ROM 0x05205E (ARAM $2C00), streams from ROM 0x05245E (ARAM $3000).
   checkGame(*ff4Driver, ff4, ff4,
-            GamePins{"ff4", 70, 0, 126, 126, 1, 0x022258u, 0x022258u, 0x0239CCu, 1, 2, 17, 17, 2, 16});
+            GamePins{"ff4", 70, 0, 126, 126, 1, 0x022258u, 0x022258u, 0x0239CCu, 1, 2, 17, 17, 2, 16,
+                     6, 0x02187Cu});
   checkGame(*ff5Driver, ff5, ff5,
-            GamePins{"ff5", 67, 0, 176, 176, 0, 0x042397u, 0x041F97u, 0x041F97u, 1, 2, 12, 8, 1, 1});
+            GamePins{"ff5", 67, 0, 176, 176, 0, 0x042397u, 0x041F97u, 0x041F97u, 1, 2, 12, 8, 1, 1,
+                     8, 0x041E41u});
   checkGame(*ff6Driver, ff6, ff6,
-            GamePins{"ff6", 77, 0, 250, 250, 0, 0x05245Eu, 0x05205Eu, 0x05205Eu, 0, 2, 2, 5, 2, 3});
+            GamePins{"ff6", 77, 0, 250, 250, 0, 0x05245Eu, 0x05205Eu, 0x05205Eu, 0, 2, 2, 5, 2, 3,
+                     8, 0x051EC9u});
 
   if (g_failures == 0) {
     std::printf("\nsnes_sfx: PASS (%d checks)\n", g_checks);

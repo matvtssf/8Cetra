@@ -250,6 +250,10 @@ int main(int argc, char** argv) {
         return 1;
       }
       std::printf("snes-sfx: opened sound effect %d\n", effectIndex);
+      // THE BANK, because the play-side route is the half a decode check cannot see: docs/127 §8 says an
+      // effect plays from the game's RESIDENT samples, and this line is that statement on the shipped
+      // path (FF4/FF5/FF6 name their resident bank; a fallback says so instead).
+      std::printf("snes-sfx bank: %s\n", window.snesBankDetail().c_str());
       std::fflush(stdout);
     }
   }

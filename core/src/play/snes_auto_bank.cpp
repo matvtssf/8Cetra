@@ -65,6 +65,9 @@
 #include "akseq/codec/snes/ff6_spc_encode.h"  // probeFf6SpcAram: the snapshot's variant + per-slot tuning table
 #include "akseq/codec/snes/akao_snes_v4_convert.h"  // ff6CtSlotEnvelopePresent: CT's per-program envelope rule
 #include "akseq/codec/snes/akao_snes_v4_rom.h"  // probeFf6Rom: is this image Chrono Trigger's V4-CT?
+#include "akseq/codec/snes/akao_snes_v1.h"       // probeSnesRom (FF4 identity)
+#include "akseq/codec/snes/akao_snes_v3_rom.h"   // probeFf5Rom (FF5 identity)
+#include "akseq/codec/snes/ff6_sample_library_generated.h"  // the eight resident rows
 #include "akseq/codec/snes/snes_sample_names_generated.h"
 #include "akseq/codec/snes/snes_spc.h"
 #include "akseq/codec/snes/streamed_samples_generated.h"  // the Mesen capture: per-fixture streamed-sample evidence
@@ -2223,6 +2226,215 @@ std::shared_ptr<const AkaoBank> buildFf4SpcBankForImport(std::span<const std::ui
         terminated ? "0xFFFF terminator found" : "record table full with no terminator", bank.sampleSize,
         skippedZeroStart + skippedNoEnd + skippedShort + skippedUnusable, skippedZeroStart, skippedNoEnd,
         skippedShort, skippedUnusable, loopsIgnored);
+    *detail = line;
+  }
+  return std::make_shared<const AkaoBank>(std::move(bank));
+}
+
+// =================================================================================================
+// THE RESIDENT SOUND-EFFECT BANK -- docs/127 section 8
+// =================================================================================================
+//
+// WHY AN EFFECT NEEDS ITS OWN BANK CALL. An SNES AKAO effect plays from the driver's RESIDENT
+// (boot-loaded) samples -- the eight DIR slots 0-7 -- and its programs ARE those slots: FF6's
+// `$DC ProgramChange n` writes n straight into SRCN (docs/49 section 10A), FF4's `$DB` and FF5's `$EA`
+// select the resident sample the same way. The music builders cannot serve that:
+//   * `buildFf4BankForImport` enumerates the cartridge's 22 instrument samples (ids 1..22); the resident
+//     boot FX are sample ids 100..106 (`FF4SNES/names.json`) and live at ROM 0x02187C, so they are not rows;
+//   * `buildFf5BankForImport` builds its 40-row library but fills `programMap` only when it has a song's
+//     snapshot; with no song the player's modulo rule plays whatever row the program number names, which
+//     for an effect's slot 6 is not the resident sample 6;
+//   * `buildFf6BankForImport` refuses an effect because its title is not one of the 77 songs.
+// Every one of those is right for MUSIC and wrong for an effect, so this builder is the effects' route:
+// one articulation per resident sample and `programMap[slot] = row`. The three row sets are the measured
+// resident blocks of docs/127: FF4's boot DIR + payload, FF5's slots 0-7 (the eight sample payloads are
+// the SAME bytes as FF6's: their DIR entries point at byte-identical material), and FF6's library rows
+// 0-7, which are documented as the eight resident samples.
+std::shared_ptr<const AkaoBank> buildSnesResidentSfxBankForImport(
+    std::string_view driverId, std::span<const std::uint8_t> rom, std::string* detail) {
+  namespace snes = akseq::codec::snes;
+
+  // One resident row: where its BRR payload is in the cartridge, and the loop the hardware data names.
+  // The LENGTH is walked to the END block below rather than taken from the next row, because the DIR's
+  // gaps in these banks are not the sample extents.
+  struct ResidentRow {
+    std::uint32_t romOffset = 0;
+    std::uint32_t loopOffset = 0;  // bytes into the payload; meaningful only when `looped`
+    bool looped = false;
+  };
+  std::vector<ResidentRow> rows;
+  std::string source;
+
+  // THE LENGTH: whole 9-byte BRR blocks up to and including the one carrying the END flag.
+  const auto payloadLength = [](std::span<const std::uint8_t> image,
+                                std::uint32_t at) -> std::uint32_t {
+    for (std::uint32_t bytes = 9; bytes <= 9u * 64u && at + bytes <= image.size(); bytes += 9u) {
+      if ((image[at + bytes - 9u] & 1u) != 0u) return bytes;
+    }
+    return 0;
+  };
+
+  if (driverId == "ff4") {
+    // The boot upload: DIR table at ROM 0x021858 (eight (start, loop) ARAM pairs) and the payload block
+    // at ROM 0x02187C, copied to ARAM $CA70 (docs/23 section 2.4; the seven valid slots are the resident
+    // SFX and drum components, `FF4SNES/names.json` sample ids 100..106).
+    constexpr std::uint32_t kDirRom = 0x021858;
+    constexpr std::uint32_t kPayloadRom = 0x02187C;
+    constexpr std::uint16_t kFirstStart = 0xCA70;
+    if (!snes::probeSnesRom(rom).valid) {
+      if (detail != nullptr) *detail = "resident SFX bank: not an FF4 AKAO V1 image";
+      return nullptr;
+    }
+    if (kDirRom + 4u * 8u > rom.size() || kPayloadRom >= rom.size()) {
+      if (detail != nullptr) *detail = "resident SFX bank: the FF4 ROM is shorter than its boot DIR";
+      return nullptr;
+    }
+    const std::uint16_t firstStart = static_cast<std::uint16_t>(rom[kDirRom] | (rom[kDirRom + 1] << 8));
+    if (firstStart != kFirstStart) {
+      if (detail != nullptr) {
+        *detail = "resident SFX bank: the FF4 boot DIR does not start at ARAM $CA70, so this image's "
+                  "resident block is not the one measured";
+      }
+      return nullptr;
+    }
+    for (std::size_t slot = 0; slot < 8; ++slot) {
+      const std::size_t at = kDirRom + 4u * slot;
+      const std::uint16_t start = static_cast<std::uint16_t>(rom[at] | (rom[at + 1] << 8));
+      const std::uint16_t loop = static_cast<std::uint16_t>(rom[at + 2] | (rom[at + 3] << 8));
+      if (start == 0 || start == 0xFFFFu) break;  // $FFFF is the table's terminator
+      ResidentRow row;
+      row.romOffset = kPayloadRom + static_cast<std::uint32_t>(start - kFirstStart);
+      row.loopOffset = loop >= start ? static_cast<std::uint32_t>(loop - start) : 0u;
+      row.looped = row.loopOffset != 0u;
+      rows.push_back(row);
+    }
+    source = "FF4 resident boot SFX bank";
+  } else if (driverId == "ff5") {
+    // FF5 has no DIR in the cartridge: the eight slot starts are RUNTIME ARAM state, measured identical
+    // in every FF5 capture (docs/127 section 1: $4800 $4824 $4848 $486C $48AB $48D8 $48EA $48FC), and
+    // their payload block is ROM 0x041E41 (`ff5_sample_library_generated.h`: the residents follow
+    // ROM = 0x03D641 + ARAM, which holds for exactly those slots in every song).
+    static constexpr std::uint16_t kResidentStarts[8] = {0x4800, 0x4824, 0x4848, 0x486C,
+                                                         0x48AB, 0x48D8, 0x48EA, 0x48FC};
+    static constexpr std::uint16_t kResidentLoops[8] = {0x4800, 0x4824, 0x4848, 0x4887,
+                                                        0x48C6, 0x48D8, 0x48EA, 0x48FC};
+    constexpr std::uint32_t kPayloadRom = 0x041E41;
+    constexpr std::uint16_t kFirstStart = 0x4800;
+    if (!snes::probeFf5Rom(rom).isFf5Rom) {
+      if (detail != nullptr) *detail = "resident SFX bank: not the AKAO SNES V3 image this table is for";
+      return nullptr;
+    }
+    if (kPayloadRom + 0x156u > rom.size()) {
+      if (detail != nullptr) *detail = "resident SFX bank: the FF5 ROM is shorter than its resident block";
+      return nullptr;
+    }
+    for (std::size_t slot = 0; slot < 8; ++slot) {
+      ResidentRow row;
+      row.romOffset = kPayloadRom + static_cast<std::uint32_t>(kResidentStarts[slot] - kFirstStart);
+      row.loopOffset = kResidentLoops[slot] >= kResidentStarts[slot]
+                           ? static_cast<std::uint32_t>(kResidentLoops[slot] - kResidentStarts[slot])
+                           : 0u;
+      row.looped = row.loopOffset != 0u;
+      rows.push_back(row);
+    }
+    source = "FF5 resident SFX bank";
+  } else if (driverId == "ff6") {
+    // FF6's resident set IS library rows 0-7: the generated library's own header states "the eight
+    // resident samples (directory slots 0-7) are the first 8 rows here", and their (start, loop) pairs
+    // are also stored verbatim in the ROM at 0x052018. The rows carry the loop decision and loop offset.
+    if (!snes::probeFf6Rom(rom).isFf6Rom) {
+      if (detail != nullptr) *detail = "resident SFX bank: not an AKAO SNES V4 image";
+      return nullptr;
+    }
+    const std::size_t count =
+        std::min<std::size_t>(8, static_cast<std::size_t>(snes::kFf6LibrarySampleCount));
+    for (std::size_t slot = 0; slot < count; ++slot) {
+      const snes::Ff6LibrarySample& sample = snes::kFf6LibrarySamples[slot];
+      if (sample.romAddress == 0 || sample.lengthBytes == 0) continue;
+      ResidentRow row;
+      row.romOffset = sample.romAddress;
+      row.loopOffset = sample.loopOffset;
+      row.looped = sample.hasLoop != 0;
+      rows.push_back(row);
+    }
+    source = "FF6 resident SFX bank";
+  } else {
+    if (detail != nullptr) *detail = "no resident SFX bank for driver '" + std::string(driverId) + "'";
+    return nullptr;
+  }
+
+  if (rows.empty()) {
+    if (detail != nullptr) *detail = "resident SFX bank: the image does not carry the resident rows";
+    return nullptr;
+  }
+
+  AkaoBank bank;
+  bank.spuDest = kAutoBankSpuDest;  // the same collision-free section every replacement bank uses
+  bank.programMap.assign(rows.size(), -1);
+  std::uint32_t cursor = bank.spuDest;
+  std::size_t oneShots = 0;
+  std::size_t loopedRows = 0;
+  for (std::size_t slot = 0; slot < rows.size(); ++slot) {
+    const ResidentRow& row = rows[slot];
+    const std::uint32_t length = payloadLength(rom, row.romOffset);
+    if (length == 0 || static_cast<std::size_t>(row.romOffset) + length > rom.size()) continue;
+    const BrrStream decoded = decodeBrr(rom.subspan(row.romOffset, length));
+    if (decoded.pcm.size() < kAutoMinPcmSamples) continue;
+    bool isLooped = row.looped && decoded.looped;
+    std::size_t sourceLoop = 0;
+    if (isLooped) {
+      // A BRR byte offset names a block; the decoder's PCM has 16 frames per block.
+      sourceLoop = (static_cast<std::size_t>(row.loopOffset) / 9u) * 16u;
+      if (sourceLoop == 0 || sourceLoop >= decoded.pcm.size()) {
+        sourceLoop = chooseUnrecordedLoopStart(decoded.pcm);
+      }
+      if (sourceLoop == 0 || sourceLoop >= decoded.pcm.size()) isLooped = false;
+    }
+    // THE SAME TRANSCODE EVERY OTHER SNES BANK USES (decodeBrr -> solve/resample -> SPU ADPCM), not a
+    // second encoder, so a resident row here is the same kind of row a music bank's row is.
+    const SnesTranscodedSample transcoded =
+        transcodeSnesBrrSample(decoded, isLooped, sourceLoop, /*keepLoopStart=*/true);
+    if (transcoded.status == SnesTranscodeStatus::fatal) {
+      if (detail != nullptr) *detail = source + ": " + transcoded.error;
+      return nullptr;
+    }
+    if (transcoded.status == SnesTranscodeStatus::unusable) continue;
+    AkaoArticulation art;
+    art.spuStart = cursor;
+    art.spuLoop = isLooped ? cursor + static_cast<std::uint32_t>(transcoded.loopBlock * 16u) : cursor;
+    art.sourceBrrOffset = row.romOffset;   // the export copies the cartridge's own BRR from here
+    art.sourceBrrBytes = length;
+    art.sourceBrrLoop = isLooped ? row.loopOffset : 0;
+    art.sourceDirSlot = static_cast<std::uint16_t>(slot);
+    const std::array<std::uint8_t, 8> neutral = ff4AdsrFields();
+    art.adsrFields = neutral;
+    art.adsr = adsrFromFields(neutral.data());
+    const RateTuningShift shift = rateTuningShift(transcoded.storedRateHz);
+    art.unityKey = 72 - shift.semitones;
+    art.fineTuneCents = shift.cents + transcoded.loopPitchCorrectionCents;
+    art.storedRateHz = static_cast<std::uint32_t>(std::lround(transcoded.storedRateHz));
+    bank.articulationNames.push_back(sampleName(bank.articulations.size()));
+    bank.programMap[slot] = static_cast<std::int32_t>(bank.articulations.size());
+    bank.articulations.push_back(art);
+    bank.samples.insert(bank.samples.end(), transcoded.blocks.begin(), transcoded.blocks.end());
+    cursor += static_cast<std::uint32_t>(transcoded.blocks.size());
+    if (isLooped) {
+      ++loopedRows;
+    } else {
+      ++oneShots;
+    }
+  }
+  if (bank.articulations.empty()) {
+    if (detail != nullptr) *detail = source + ": no row could be decoded";
+    return nullptr;
+  }
+  if (detail != nullptr) {
+    char line[512];
+    std::snprintf(line, sizeof line,
+                  "%s: %zu resident sound-effect row(s) (%zu one-shot, %zu looped), programs 0..%zu "
+                  "mapped, %zu bytes of SPU-ADPCM",
+                  source.c_str(), bank.articulations.size(), oneShots, loopedRows,
+                  bank.articulations.size() - 1u, bank.samples.size());
     *detail = line;
   }
   return std::make_shared<const AkaoBank>(std::move(bank));

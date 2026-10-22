@@ -9517,17 +9517,27 @@ void MainWindow::previewPlaySong(int row) {
       songListPane_->setPreviewStatus(false, uiText("songlist.preview.status.error"));
       return;
     }
-    // THE BANK: a song uses the per-song bank (the index it decodes with), an effect has no music-row
-    // position of its own, so the builder is asked for the GAME-WIDE bank (-1) - passing an effect index
-    // into a per-song slot table would read a different song's map.
-    SnesBankChoice bankChoice =
-        snesEffect
-            ? snesBankForImport(driverId_, romBytes_, {}, effectTitle.c_str(), -1)
-            : snesBankForImport(
-                  driverId_, romBytes_, {},
-                  snesSongs_[static_cast<std::size_t>(snesIndex)].title.c_str(),
-                  snesSongs_[static_cast<std::size_t>(snesIndex)].index);
-    std::shared_ptr<const akseq::play::AkaoBank> bank = bankChoice.bank;
+    // THE BANK: a song uses the per-song bank (the index it decodes with); an effect uses the game's
+    // RESIDENT SFX samples (docs/127 section 8) - its programs ARE the driver's boot-loaded DIR slots
+    // 0-7, and a per-song music builder cannot serve that (FF4's lists instrument ids 1..22, FF5's needs a
+    // snapshot, FF6's refuses a non-song title). Fall back to the game-wide builder only when the image
+    // does not carry the resident rows, so the preview and the open path cannot disagree about the sound.
+    std::shared_ptr<const akseq::play::AkaoBank> bank;
+    std::string residentDetail;
+    if (snesEffect) {
+      bank = akseq::play::buildSnesResidentSfxBankForImport(driverId_, romBytes_, &residentDetail);
+      if (bank != nullptr && bank->empty()) bank.reset();
+    }
+    if (bank == nullptr) {
+      SnesBankChoice bankChoice =
+          snesEffect
+              ? snesBankForImport(driverId_, romBytes_, {}, effectTitle.c_str(), -1)
+              : snesBankForImport(
+                    driverId_, romBytes_, {},
+                    snesSongs_[static_cast<std::size_t>(snesIndex)].title.c_str(),
+                    snesSongs_[static_cast<std::size_t>(snesIndex)].index);
+      bank = bankChoice.bank;
+    }
     if (bank == nullptr || bank->empty()) {
       bank = lockedFf7ProjectBank(flattened_, playback_, "sandbox preview");
     }
@@ -10180,6 +10190,37 @@ std::vector<std::string> MainWindow::songTabsSelfTest() {
                   (dialogTabs == nullptr ? std::string(": no tab strip")
                                          : ": " + std::to_string(dialogTabs->count()) + " tabs"));
     if (ok && dialogOk) ++surfacesChecked;
+
+    // ---- 2b. AN EFFECT OPENS, AND (FOR A SNES CARTRIDGE) THROUGH ITS OWN RESIDENT BANK ----
+    // The user's requirement is that an effect opens like a song; the FF4 case also pins docs/127 §8's
+    // play-side bank, because playing an effect through the music library was the measured defect (FF4
+    // effects sounded as samples 1..7 instead of the boot FX). A cartridge whose first effect row cannot
+    // decode reports FAIL here rather than hiding the gap.
+    if (testCase.nes) {
+      if (catalog.soundEffects.empty()) {
+        out.push_back(prefix + " effect open: SKIP: no effects detected");
+      } else {
+        QString sfxError;
+        const bool opened = openNesSoundEffectForCheck(0, &sfxError);
+        // A ROW THIS BUILD CANNOT DECODE IS LISTED WITH verified=false AND ITS REFUSAL IS THE DESIGNED
+        // ANSWER (FF1's effects are ad-hoc 6502 code with no note stream, docs/126 §1.1): that is a PASS
+        // for the refusal path, and only an UNEXPECTED failure on a verified row is a FAIL.
+        const bool rowIsVerified = catalog.soundEffects.front().verified;
+        out.push_back(prefix + " effect open: " +
+                      (opened ? std::string("PASS: effect decoded into the editor")
+                              : rowIsVerified ? "FAIL: " + sfxError.toStdString()
+                                              : "PASS: row listed verified=false; decode refused by "
+                                                "design (" + sfxError.toStdString() + ")"));
+      }
+    } else {
+      QString sfxError;
+      const bool opened = openSnesSoundEffectForCheck(0, &sfxError);
+      const bool residentBank = snesBankDetail_.find("resident") != std::string::npos;
+      out.push_back(prefix + " effect open + bank: " +
+                    ((opened && residentBank) ? "PASS" : "FAIL") +
+                    ": opened=" + (opened ? "yes" : "no") + " bank='" + snesBankDetail_ + "'" +
+                    (sfxError.isEmpty() ? "" : " error=" + sfxError.toStdString()));
+    }
   }
 
   // ---- 3. A FOLDER COLLECTION HAS NO TAB STRIP (docs/124 D1) ----
@@ -13934,9 +13975,17 @@ bool MainWindow::openNesSoundEffect(int sfxIndex, QString* error) {
     if (error != nullptr) *error = QString::fromStdString(sfx.error);
     return false;
   }
-  // THE MARKERS: the effect is the loaded row, and the music marker clears. The local row equals
-  // `sourceIndex` for the NES catalogue (its effects vector is built in the detect vector's order).
-  activeNesSfxRow_ = sfxIndex;
+  // THE MARKERS: the effect is the loaded row, and the music marker clears. The "[Active]" marker is the
+  // row the user SEES, so a family handle is mapped to its tab row - the NES catalogue's row order is the
+  // detection order, which is this list's order.
+  {
+    int localRow = 0;
+    for (const auto& effect : akseq::codec::nes::listNesSoundEffects(romBytes_)) {
+      if (effect.row.sourceIndex == sfxIndex) break;
+      ++localRow;
+    }
+    activeNesSfxRow_ = localRow;
+  }
   activeNesSongIndex_ = -1;
   driverId_ = akseq::codec::nes::nesGameId(sfx.game);
   nesSequence_ = sfx.sequence;
@@ -14943,20 +14992,40 @@ bool MainWindow::openSnesSoundEffect(int sfxIndex, QString* error) {
   }
   if (effectTitle.empty()) effectTitle = "Sound Effect " + std::to_string(sfxIndex);
 
-  // THE BANK: the game's own sample set. `romSongIndex` is left at -1 because an effect is not the ROM's
-  // Nth song - the per-song slot map is a music-row concept and passing an effect index into it would
-  // index a different song's table. The builder then answers with the game-wide bank.
-  SnesBankChoice bankChoice =
-      snesBankForImport(driverId_, romBytes_, {}, effectTitle.c_str(), -1);
-  std::shared_ptr<const akseq::play::AkaoBank> bankOverride;
-  if (bankChoice.bank != nullptr && !bankChoice.bank->empty()) {
-    bankOverride = bankChoice.bank;
-    snesBankDetail_ = bankChoice.detail;
-  } else {
-    snesBankDetail_ = "no game bank built; playing through the FF7 bank";
+  // THE BANK: THE GAME'S RESIDENT SFX SAMPLES, not the music library (docs/127 section 8). An SNES AKAO
+  // effect's programs ARE the driver's boot-loaded DIR slots 0-7, and the music builders cannot serve that:
+  // FF4's enumerates instrument ids 1..22 (the boot FX are ids 100..106), FF5's program map needs a song
+  // snapshot, FF6's per-song builder refuses a title that is not one of the 77 songs. Before this call the
+  // Effects tab played effect notes through FF7 samples (measured 2026-10-22). An image that does not carry
+  // the resident rows falls back to the game-wide builder, and the bank label says which one is in use.
+  std::shared_ptr<const akseq::play::AkaoBank> bankOverride =
+      akseq::play::buildSnesResidentSfxBankForImport(driverId_, romBytes_, &snesBankDetail_);
+  if (bankOverride != nullptr && bankOverride->empty()) bankOverride.reset();
+  if (bankOverride == nullptr) {
+    // `romSongIndex` is left at -1 because an effect is not the ROM's Nth song - the per-song slot map is
+    // a music-row concept and passing an effect index into it would index a different song's table.
+    SnesBankChoice bankChoice =
+        snesBankForImport(driverId_, romBytes_, {}, effectTitle.c_str(), -1);
+    if (bankChoice.bank != nullptr && !bankChoice.bank->empty()) {
+      bankOverride = bankChoice.bank;
+      snesBankDetail_ = bankChoice.detail;
+    } else if (snesBankDetail_.empty()) {
+      snesBankDetail_ = "no game bank built; playing through the FF7 bank";
+    }
   }
 
-  activeSnesSfxRow_ = sfxIndex;
+  // THE "[Active]" MARKER IS THE ROW THE USER SEES, not the family's effect index: FF4's first row
+  // carries index 1, so the raw index would mark the SECOND row while the first is the loaded one.
+  activeSnesSfxRow_ = 0;
+  if (const auto* sfxDriver = akseq::codec::snes::akaoSnesDriverForRom(romBytes_);
+      sfxDriver != nullptr && sfxDriver->listSoundEffects != nullptr) {
+    int localRow = 0;
+    for (const auto& effect : sfxDriver->listSoundEffects(romBytes_)) {
+      if (effect.index == sfxIndex) break;
+      ++localRow;
+    }
+    activeSnesSfxRow_ = localRow;
+  }
   activeSnesSongIndex_ = -1;
   seq_ = std::move(decoded.value);
   songPath_ = QStringLiteral("[%1] %2")
@@ -14965,10 +15034,11 @@ bool MainWindow::openSnesSoundEffect(int sfxIndex, QString* error) {
 
   applyOutputTarget(outputTargetForLoadedSong(driverId_));
   std::string playError;
-  char bankLabel[128] = "";
+  char bankLabel[512] = "";
   if (bankOverride != nullptr) {
-    std::snprintf(bankLabel, sizeof(bankLabel), "%s sample bank (sound effect, %zu articulation%s)",
-                  driverId_.c_str(), bankOverride->articulationCount(),
+    std::snprintf(bankLabel, sizeof(bankLabel), "%s (sound effect, %zu articulation%s)",
+                  snesBankDetail_.empty() ? driverId_.c_str() : snesBankDetail_.c_str(),
+                  bankOverride->articulationCount(),
                   bankOverride->articulationCount() == 1 ? "" : "s");
   }
   if (!playback_.load(seq_, flattened_, 0.0, 0.0, &playError, bankOverride, bankLabel)) {

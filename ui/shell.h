@@ -786,6 +786,10 @@ class MainWindow : public QMainWindow {
                           : -1;
   }
   [[nodiscard]] int snesSoundEffectCount() const;
+  // The bank the last SNES import/effect is playing through, as the builder described it (docs/127 §8).
+  // The CLI prints it after `--snes-sfx` so the resident-SFX bank is evidenced on the shipped path, not
+  // only in tests.
+  [[nodiscard]] std::string snesBankDetail() const { return snesBankDetail_; }
 
   // MOVING AND REMEMBERING EVERY DIVIDER. The user: *"I am wondering if we can turn on moving of the divider
   // for the track list pane and keep it persistent? all dividers need to be persistent."* Movement is

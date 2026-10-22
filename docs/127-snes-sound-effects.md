@@ -235,7 +235,44 @@ residents follow `ROM = 0x03D641 + ARAM`), and the effect programs 0–7 name DI
 Until that lands, the honest shell behaviour is: FF4 effects list and open with correct notes and wrong
 samples; the Song Info / bank line should say so rather than present the FF7 fallback as success.
 
-## 8. What is NOT claimed
+## 8. Play-side bank: the shell plays an effect through the RESIDENT-SFX bank
+
+A decoded effect carries the cartridge's **resident sample slot numbers**, which is what the drivers'
+own effect streams select (§7). The per-song music builders are wrong for that by construction, so the
+shell calls one dedicated builder for effects:
+
+```cpp
+// core/include/akseq/play/akao_bank.h
+[[nodiscard]] std::shared_ptr<const AkaoBank> buildSnesResidentSfxBankForImport(
+    std::string_view driverId, std::span<const std::uint8_t> rom, std::string* detail = nullptr);
+// core/src/play/snes_auto_bank.cpp
+```
+
+One articulation per resident sample, `programMap[slot] = row`, sample payloads through the same
+`decodeBrr → transcodeSnesBrrSample → encodeSpuAdpcm` pipeline every other SNES bank uses, and the
+library/DIR's own loop flags. The rows are measured, ROM-resident data:
+
+| driver | resident rows | first payload (ROM) | loop flags |
+|---|---|---|---|
+| `ff4` | **6** (`FF4SNES/names.json` ids 100–106; the 7th DIR entry has no END-flagged BRR payload) | `0x02187C` | the boot DIR's own loop offsets |
+| `ff5` | **8** (DIR slots 0–7, the same eight sample payloads as FF6) | `0x041E41` | DIR loops; 6 one-shot, 2 looped |
+| `ff6` | **8** (library rows 0–7 — "the eight resident samples … are the first 8 rows here") | `0x051EC9` | library `hasLoop`/`loopOffset`; 5 one-shot, 3 looped |
+
+The music builders cannot serve these rows:
+* `buildFf4BankForImport` enumerates the cartridge's 22 instruments (ids 1–22); the resident rows are not
+  in that table, so an effect would fall back to sample rows 1–7 (wrong timbre);
+* `buildFf5BankForImport` fills `programMap` only from a song's snapshot, so without a song the player's
+  modulo rule lands on rows by program number, which for slot 6 is not resident sample 6;
+* `buildFf6BankForImport` refuses outright without one of the 77 song titles — passing the effect's title
+  (`"Sound Effect 0xNN"`) returns null and the shell silently falls back to the FF7 bank.
+A shell that already holds a bank for the same game may keep using it for MUSIC; the effects tab must
+ask for the resident bank, or the effect opens with the right notes and the wrong samples.
+
+`detail` names the source and the row count (`"FF6 resident SFX bank: 8 resident sound-effect row(s) …"`)
+for the transport/bank label, and a null return means the ROM does not carry these rows (a foreign or
+trimmed image) — the shell then keeps whatever bank it had rather than a fabricated one.
+
+## 9. What is NOT claimed
 
 * **No effect NAMES.** None of the three cartridges names its sound effects; rows are titled
   `Sound Effect NN` by id, which is what is actually known. A title is a claim, and this build does not
@@ -256,11 +293,15 @@ samples; the Song Info / bank line should say so rather than present the FF7 fal
   the instructions; the mapping of *game* sound ids to this table's 128 entries is not traced through the
   65816 game code. The list is the driver's own table, indexed by the number the driver is given.
 
-## 9. Files
+## 10. Files
 
 * `core/src/codec/snes/akao_snes_import_driver.cpp` — the three banks' detection, the synthetic machine
   images, the three decode paths and the two new members in the registry. **No CMake change was needed and
   no new source file was added** (the owner files named in docs/124 W3 were enough).
-* `tests/snes_sfx.cpp` — 2 863 checks: counts, addresses, two pinned decodes per game, every effect
-  decoded, out-of-range refusals, the music-list invariance, and the absent-bank image.
+* `core/include/akseq/play/akao_bank.h` + `core/src/play/snes_auto_bank.cpp` — the play-side
+  `buildSnesResidentSfxBankForImport` of §8 (the Lead's edit, in the play layer where the bank builders
+  live; no CMake change either).
+* `tests/snes_sfx.cpp` — 2 906 checks: counts, addresses, two pinned decodes per game, every effect
+  decoded, out-of-range refusals, the music-list invariance, the absent-bank image, and the per-game
+  resident-SFX bank (rows, program map, first-row BRR address).
 * `docs/127-snes-sound-effects.md` — this document.

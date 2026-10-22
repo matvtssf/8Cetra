@@ -840,6 +840,25 @@ struct Ff4Bank {
     std::span<const std::uint8_t> rom, std::span<const std::uint8_t> spc = {},
     std::string* detail = nullptr);
 
+// =================================================================================================
+// THE RESIDENT SOUND-EFFECT BANK (docs/127 section 8, 2026-10-22)
+// =================================================================================================
+//
+// AN SNES AKAO EFFECT PLAYS FROM THE DRIVER'S RESIDENT (boot-loaded) SAMPLES, and its programs ARE those
+// DIR slots: FF6's `$DC ProgramChange n` writes n straight into SRCN (docs/49 section 10A); FF4's and
+// FF5's effect streams select the resident sample the same way. The music builders cannot serve that -
+// FF4's enumerates the 22 instrument ids (the boot FX are ids 100..106), FF5's fills a program map only
+// from a song snapshot, FF6's refuses a title that is not one of the 77 songs - which is why the Effects
+// tab played notes through FF7 samples (measured 2026-10-22 before this function existed).
+//
+// Rows = the game's resident SFX samples; `programMap[slot] = row` for slots 0..7. The row sets are the
+// measured resident blocks in docs/127: FF4's boot DIR + payload (6 rows: the 7th DIR slot has no
+// END-flagged BRR block, so it is excluded rather than decoded as garbage), FF5's eight runtime slots
+// 0-7, and FF6's library rows 0-7 (the eight DIR slots 0-7). Null + `detail` when the image does not
+// carry them; never a fabricated bank.
+[[nodiscard]] std::shared_ptr<const AkaoBank> buildSnesResidentSfxBankForImport(
+    std::string_view driverId, std::span<const std::uint8_t> rom, std::string* detail = nullptr);
+
 // THE SLOT-KEYED FORM OF THE SAME BANK, FOR A `.spc` WHOSE SONGS ADDRESS SAMPLES BY SRCN SLOT.
 //
 // Why the auto bank above is not enough for a Chrono Trigger (or FF6) snapshot: `$DC ProgramChange`'s
