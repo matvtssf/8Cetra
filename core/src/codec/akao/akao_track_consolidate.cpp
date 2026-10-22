@@ -567,7 +567,7 @@ Sequence consolidateTracks(const Sequence& source, int maxTracks, ConsolidateRep
     // consolidated 999 export: the closing `$F0` landed at tick 6336 instead of 5760 for the two tracks that
     // received merged notes, VGMTrans's stop time became 6336, and its MIDI replayed the loop tail (647 notes
     // against the sequencer's 599). The end is the destination's own end tick for a looping track.
-    if ((track.loops > 0 || track.loopPoint != 0) && ownEndTick > 0 && endTick > ownEndTick) {
+    if ((track.loops || track.loopPoint != 0) && ownEndTick > 0 && endTick > ownEndTick) {
       endTick = ownEndTick;
     }
     Event end = destination.end;
@@ -593,7 +593,8 @@ Sequence consolidateTracks(const Sequence& source, int maxTracks, ConsolidateRep
   }
   // An image-less model's mask is its track count; `layoutImageLessSequence` recomputes this before writing,
   // but a caller that reads the mask first should not see tracks the merge removed.
-  result.trackBits = destinationCount >= 32 ? 0xFFFFFFFFu : (std::uint32_t{1} << destinationCount) - 1u;
+  result.trackBits = destinationCount >= 64 ? 0xFFFFFFFFFFFFFFFFull
+                                            : ((1ull << destinationCount) - 1ull);
   report.outputTracks = maxTracks;
   report.noteEvents = 0;
   for (const TrackConsolidation& entry : report.perSourceTrack) report.noteEvents += entry.noteEvents;

@@ -299,10 +299,14 @@ struct PsxImport {
 };
 
 // Shared options. `maxModelTracks` is the target's ceiling (docs/86): a dynamic FF9 target keeps
-// every part (up to 32); a static target merges non-overlapping parts rather than dropping them.
+// every part (up to the V3.x WRITER's 32-track cap — kV3MaxTracks, not the model-wide 64: since
+// kMaxModelTracks became 64 for PS2/FFX (docs/122/123), passing it here would import more parts
+// than the FF9 writer can encode and fail at export instead of merging at import); a static target
+// merges non-overlapping parts rather than dropping them. PS2/FFX (P2) passes its own ceiling —
+// its ff9 export downsizes with a loss ledger in P4.
 struct PsxImportOptions {
   bool mergeEmptyTracks = true;
-  int maxModelTracks = codec::akao::kMaxModelTracks;
+  int maxModelTracks = codec::akao::kV3MaxTracks;
   double maxSeconds = 0.0;
 };
 

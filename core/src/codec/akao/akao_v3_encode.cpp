@@ -733,9 +733,11 @@ Result<V3SequenceBlock> encodeV3Sequence(const Sequence& sequence, const play::A
   putU32(block.bytes, 0x14, options.collectionId);  // associated sample-set id = collection id
   putU32(block.bytes, 0x18, 0);
   putU32(block.bytes, 0x1C, 0);
-  std::uint32_t trackBits = 0;
-  for (std::size_t t = 0; t < tracks.size(); ++t) trackBits |= (1u << t);
-  putU32(block.bytes, 0x20, trackBits);
+  std::uint64_t trackBits = 0;
+  for (std::size_t t = 0; t < tracks.size() && t < 64; ++t) trackBits |= (1ull << t);
+  // VERSION_3_x header field is 32 bits wide (format constraint; the model's 64-bit mask may exceed it
+  // for PS2-family sources, which cannot target FF9 anyway — the encoder caps elsewhere).
+  putU32(block.bytes, 0x20, static_cast<std::uint32_t>(trackBits & 0xFFFFFFFFull));
   putU32(block.bytes, 0x24, 0);
   putU32(block.bytes, 0x28, 0);
   putU32(block.bytes, 0x2C, 0);

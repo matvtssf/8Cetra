@@ -1298,7 +1298,7 @@ void layoutPipeline(Sequence& seq, bool withOctaveState) {
   // produced, and why this belongs here rather than with the caller.
   seq.trackBits = 0;
   for (std::size_t i = 0; i < seq.tracks.size(); ++i) {
-    seq.trackBits |= 1u << i;
+    seq.trackBits |= 1ull << i;
   }
 
   // EVERY TRACK MUST END WITH THE AKAO TERMINATOR, byte 0xA0. Two things are true of an imported NES

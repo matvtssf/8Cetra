@@ -825,7 +825,7 @@ MappedSequence mapEffects(const Sequence& source, AkaoVersion targetVersion,
 
   out.sequence.trackBits = 0;
   for (std::size_t t = 0; t < out.sequence.tracks.size() && t < 32; ++t) {
-    out.sequence.trackBits |= (1u << t);
+    out.sequence.trackBits |= (1ull << t);
   }
 
   // ---------------------------------------------------------------- report

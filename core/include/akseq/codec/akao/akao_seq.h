@@ -47,7 +47,17 @@ inline constexpr int kMaxTracks = 24;
 // driver can do with it: the dynamic allocator runs all 32 tracks over 24 voices, while a OneToOne
 // session (FF7) clamps to 24 exactly as before. Keeping one 24 constant would have made "keep the
 // tracks" impossible for the very driver whose format defines 32.
-inline constexpr int kMaxModelTracks = 32;
+//
+// 2026-10-21 (plan 122 / docs 123): 32 -> 64. The PS2/FFX input family reaches 37 tracks (Other World)
+// and the user set the model ceiling at 64. AKAO FORMAT masks keep their own widths (24-bit V1_0,
+// 32-bit V3_x) — those are format constraints, not model constraints; `Sequence::trackBits` widened to
+// uint64_t with it. Every shift by track index must now be 1ull.
+inline constexpr int kMaxModelTracks = 64;
+// THE V3.x (FF8/FF9) WRITER'S TRACK CAP: its track mask is one u32 (docs/62 Section 3). This is the
+// ceiling "keep everything the DYNAMIC target can take" means in shell/import options (docs/86) —
+// distinct from kMaxModelTracks above, which the model can now exceed for sources whose export
+// downsizes with a ledger (PS2/FFX, plan 122) or which have no >32-track writer at all.
+inline constexpr int kV3MaxTracks = 32;
 inline constexpr std::size_t kMaxEventsPerTrack = 200000;
 
 enum class Category : std::uint8_t {
@@ -209,7 +219,9 @@ struct Sequence {
   std::uint16_t id = 0;
   std::uint16_t size = 0;     // "size excluding the first 16 bytes"
   std::uint16_t reverbType = 0;
-  std::uint32_t trackBits = 0;
+  // Present in the AKAO V1_0/V3_x images as 24/32 bits (writers must mask to the format's width);
+  // uint64_t since kMaxModelTracks became 64 for the PS2/FFX input family (docs/123).
+  std::uint64_t trackBits = 0;
   std::uint8_t timestamp[6] = {};  // BCD: year, month, day, hour, minute, second
   std::uint32_t length = 0;        // 0x10 + size
   std::int32_t ppqn = kPpqn;

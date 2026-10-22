@@ -114,7 +114,8 @@ inline constexpr std::uint32_t kV3Ff8OverlayDescriptorSize = 0x14;
 inline constexpr std::uint32_t kV3Ff9SequenceOffset = 0x00000;   // text 0xF0000 -> VMA 0x80100000
 inline constexpr std::uint32_t kV3Ff9CollectionOffset = 0x20000;  // text 0x110000 -> VMA 0x80120000
 inline constexpr std::uint32_t kV3Ff9TrailingPad = 0x20;
-inline constexpr int kV3MaxTracks = 32;  // the track mask is one u32 (docs/62 Section 3)
+// kV3MaxTracks lives in akao_seq.h beside kMaxTracks/kMaxModelTracks — this header is not
+// includable from Qt TUs (the V3InstrumentSetSpec member `slots` collides with Qt's keyword macro).
 
 enum class V3Form : std::uint8_t {
   Ff8Overlay = 0,  // descriptor + sequence + collection, for a MiniPSF with `_lib=ff8.psflib`

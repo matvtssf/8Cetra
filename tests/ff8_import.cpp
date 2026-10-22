@@ -1043,7 +1043,7 @@ int main() {  std::printf("ff8_import: FF8 (VERSION_3_1) -> FF7 model + synthesi
 
   {
     // [5c] KEEPING THE TRACKS (the user's rule, docs/86). With a dynamic (FF8/FF9) OUTPUT target the shell
-    // passes `maxModelTracks = kMaxModelTracks` (32) and `mergeEmptyTracks = false`, so a >24-track song's
+    // passes `maxModelTracks = kV3MaxTracks` (32) and `mergeEmptyTracks = false`, so a >24-track song's
     // parts survive into the model instead of being consolidated or truncated. That is the data the
     // FF8 output driver's dynamic allocator needs: the real driver never loses a part, it loses individual
     // notes under pressure (docs/78 §78.3.3). The static default must stay exactly as [5b] measures it.
@@ -1052,7 +1052,7 @@ int main() {  std::printf("ff8_import: FF8 (VERSION_3_1) -> FF7 model + synthesi
       std::printf("[5c] 203 Martial Law: a dynamic target keeps every track\n");
       akseq::codec::akao::Ff8ImportOptions keepAll;
       keepAll.mergeEmptyTracks = false;
-      keepAll.maxModelTracks = akseq::codec::akao::kMaxModelTracks;
+      keepAll.maxModelTracks = akseq::codec::akao::kV3MaxTracks;
       Loaded kept = loadSong(file, keepAll);
       check(kept.ok, "203 imports for the kept-track check: " + kept.detail);
       if (kept.ok) {

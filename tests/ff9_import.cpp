@@ -2091,7 +2091,7 @@ int main() {
 
   // ---- [18] KEEPING THE TRACKS (the user's rule, docs/86) ---------------------------------------------
   //
-  // With a dynamic (FF9/FF8) OUTPUT target the shell passes `maxModelTracks = kMaxModelTracks` (32) and
+  // With a dynamic (FF9/FF8) OUTPUT target the shell passes `maxModelTracks = kV3MaxTracks` (32) and
   // `mergeEmptyTracks = false`, so a >24-track document keeps every part: the output driver's allocator
   // places each note on the same 24 voices, which is what the real driver does and what the static
   // conversion's merge could not represent. The static default is measured by [3] and must not change.
@@ -2104,7 +2104,7 @@ int main() {
       const Loaded dynamic = loadSong(file, [] {
         akseq::codec::akao::Ff9ImportOptions options;
         options.mergeEmptyTracks = false;
-        options.maxModelTracks = akseq::codec::akao::kMaxModelTracks;
+        options.maxModelTracks = akseq::codec::akao::kV3MaxTracks;
         return options;
       }());
       check(dynamic.ok, "416 imports for the kept-track check: " + dynamic.detail);

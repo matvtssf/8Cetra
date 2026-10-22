@@ -156,7 +156,7 @@ class PsxInputDriver final : public InputDriver {
     importOptions.maxSeconds = options.maxSeconds;
     // The registry path has no target-driver context; keep every part (the PSX corpora are <=16 tracks,
     // so the model ceiling is not reached either way).
-    importOptions.maxModelTracks = codec::akao::kMaxModelTracks;
+    importOptions.maxModelTracks = codec::akao::kV3MaxTracks;
     auto imported = import_(bytes.image, bytes.loadVma, importOptions);
     ImportedSong song;
     if (!imported.ok()) return {.value = std::move(song), .error = imported.error};
@@ -213,7 +213,7 @@ class XgInputDriver final : public InputDriver {
                                                 const ImportOptions& options) const override {
     codec::smd::XgImportOptions importOptions;
     importOptions.mergeEmptyTracks = options.mergeEmptyTracks;
-    importOptions.maxModelTracks = codec::akao::kMaxModelTracks;
+    importOptions.maxModelTracks = codec::akao::kV3MaxTracks;
     auto imported = codec::smd::importXg(bytes.image, bytes.loadVma, importOptions);
     ImportedSong song;
     if (!imported.ok()) return {.value = std::move(song), .error = imported.error};

@@ -16074,7 +16074,7 @@ bool MainWindow::openSong(const QString& path, QString* error) {
   if (isFf8) {
     akseq::codec::akao::Ff8ImportOptions ff8Options;
     ff8Options.mergeEmptyTracks = !dynamicOutputTarget;
-    ff8Options.maxModelTracks = dynamicOutputTarget ? akseq::codec::akao::kMaxModelTracks
+    ff8Options.maxModelTracks = dynamicOutputTarget ? akseq::codec::akao::kV3MaxTracks
                                                     : akseq::codec::akao::kMaxTracks;
     auto imported =
         akseq::codec::akao::importFf8(program.value.image, program.value.loadVma, ff8Options);
@@ -16294,7 +16294,7 @@ bool MainWindow::openSong(const QString& path, QString* error) {
     // THE TARGET'S TRACK CEILING AND MERGE DECISION, exactly as the FF8 branch above: a static FF7 target
     // keeps the old 24-channel merge, a dynamic FF9/FF8 target keeps all 32 possible parts (docs/86).
     ff9Options.mergeEmptyTracks = !dynamicOutputTarget;
-    ff9Options.maxModelTracks = dynamicOutputTarget ? akseq::codec::akao::kMaxModelTracks
+    ff9Options.maxModelTracks = dynamicOutputTarget ? akseq::codec::akao::kV3MaxTracks
                                                     : akseq::codec::akao::kMaxTracks;
     ff9Options.branchConditionalJumps = true;
     if (!chain.value.empty()) {
@@ -16530,7 +16530,7 @@ bool MainWindow::openSong(const QString& path, QString* error) {
     // the import itself; an explicit `--output-driver`/Song List target choice still wins upstream.
     akseq::codec::psx::PsxImportOptions psxOptions;
     psxOptions.mergeEmptyTracks = !dynamicOutputTarget;
-    psxOptions.maxModelTracks = dynamicOutputTarget ? akseq::codec::akao::kMaxModelTracks
+    psxOptions.maxModelTracks = dynamicOutputTarget ? akseq::codec::akao::kV3MaxTracks
                                                     : akseq::codec::akao::kMaxTracks;
     auto imported = isPsxSony
                         ? akseq::codec::psx::importSonySeq(program.value.image,

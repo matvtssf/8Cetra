@@ -450,7 +450,8 @@ int disasm(const fs::path& path, std::size_t maxEventsPerTrack) {
   std::printf("reverb type : %u\n", seq.reverbType);
   std::printf("timestamp   : %s\n", akao::timestampText(seq).c_str());
   std::printf("ppqn        : %d\n", seq.ppqn);
-  std::printf("track bits  : 0x%06X -> %zu track(s)\n", seq.trackBits, seq.tracks.size());
+  std::printf("track bits  : 0x%06llX -> %zu track(s)\n",
+              static_cast<unsigned long long>(seq.trackBits), seq.tracks.size());
 
   std::size_t totalEvents = 0;
   std::size_t ended = 0;

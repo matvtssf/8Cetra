@@ -431,9 +431,10 @@ std::string headerComment(const Sequence& seq) {
   char buf[224];
   std::snprintf(buf, sizeof(buf),
                 "{ akseq MML view: AKAO VERSION_1_0 id=%u reverb=%u size=0x%X length=0x%X "
-                "trackBits=0x%06X tracks=%zu notes=%zu timestamp=%s }",
+                "trackBits=0x%06llX tracks=%zu notes=%zu timestamp=%s }",
                 static_cast<unsigned>(seq.id), static_cast<unsigned>(seq.reverbType),
-                static_cast<unsigned>(seq.size), seq.length, seq.trackBits, seq.tracks.size(),
+                static_cast<unsigned>(seq.size), seq.length,
+                static_cast<unsigned long long>(seq.trackBits), seq.tracks.size(),
                 seq.noteCount, codec::akao::timestampText(seq).c_str());
   return buf;
 }
