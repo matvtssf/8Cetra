@@ -1,0 +1,4 @@
+# Build products and the preview cache are regenerated locally:
+#   powershell -ExecutionPolicy Bypass -File tools/icon_workbench/build_helpers.ps1
+build/
+cache/
