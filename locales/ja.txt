@@ -803,6 +803,10 @@ window.restore = 元のサイズに戻す
 
 # ファイルダイアログ (ui/io_dialogs.cpp)。ネイティブダイアログが表示するタイトルとフィルタ。
 io.filter.allFiles = すべてのファイル (*.*)
+#. ファイルカードの選択画面の先頭エントリ (2026-10-21 ユーザーの要望「サポートしている全形式を表示する
+#. 'All Supported' エントリを追加して」)。ワイルドカード一覧は他のフィルダの括弧内からコード側で組み立てるため、
+#. 明日 io.filter.individual や io.filter.snesRom に形式が増えても、この文を直さずに反映されます。
+io.filter.allSupported = サポート形式すべて
 io.filter.manifest = 楽器マニフェスト
 io.filter.midi = MIDI ファイル
 io.filter.psf = MiniPSF ファイル

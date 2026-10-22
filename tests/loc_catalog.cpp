@@ -43,6 +43,30 @@ std::string trim(const std::string& s) {
   return s.substr(first, last - first + 1);
 }
 
+// THE CATALOG'S `\n` ESCAPE, turned into a real newline. The generator does this for its own reasons
+// (a multi-line entry such as `open.info` would otherwise be a newline inside a C string literal), and
+// this parser has to do it for a different one: it COMPARES its reading of the file against the table
+// the generator wrote, so an escape one side decodes and the other does not reads as a value mismatch —
+// `FAIL: the table's English for 'open.info' matches en.txt` — even though both sides are correct.
+// Deliberately a second implementation (the comment on `loadCatalog` below is the same rule): a test
+// that shared the generator's parser could not catch a parser bug.
+std::string unescape(const std::string& s) {
+  std::string out;
+  out.reserve(s.size());
+  for (std::size_t i = 0; i < s.size(); ++i) {
+    if (s[i] != '\\' || i + 1 >= s.size()) {
+      out.push_back(s[i]);
+      continue;
+    }
+    switch (s[i + 1]) {
+      case 'n': out.push_back('\n'); ++i; break;
+      case '\\': out.push_back('\\'); ++i; break;
+      default: out.push_back(s[i]); break;
+    }
+  }
+  return out;
+}
+
 // The same minimal `key = value` format locgen reads. Duplicated on purpose: a test that shared the
 // generator's parser could not catch a parser bug.
 bool loadCatalog(const std::string& path, std::map<std::string, std::string>& out, int& duplicates) {
@@ -56,7 +80,7 @@ bool loadCatalog(const std::string& path, std::map<std::string, std::string>& ou
     const std::size_t equals = trimmed.find('=');
     if (equals == std::string::npos) continue;
     const std::string key = trim(trimmed.substr(0, equals));
-    if (!out.emplace(key, trim(trimmed.substr(equals + 1))).second) ++duplicates;
+    if (!out.emplace(key, unescape(trim(trimmed.substr(equals + 1)))).second) ++duplicates;
   }
   return true;
 }

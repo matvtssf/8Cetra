@@ -5296,6 +5296,11 @@ void MainWindow::onFileOpenRequested() {
     // `.minipsf` (version 0x24) and a `.2sf` may carry its own program, so without them this dialog hid
     // the whole DS set. The SAVE filters (`io.filter.psf` in `exportPsf`) stay MiniPSF-only deliberately:
     // writing a 2SF is unsupported.
+    //
+    // THIS AUGMENTED STRING IS BOTH the song family's own filter row below AND the wildcard source for
+    // "All Supported" — it goes into `familyFilters` first, so the DS extensions are harvested along with
+    // everything else. Appending them anywhere else would leave "All Supported" missing two formats the
+    // card actually opens.
     QString songFilter = uiText("io.filter.individual");
     const qsizetype wildcardEnd = songFilter.lastIndexOf(QLatin1Char(')'));
     if (wildcardEnd > 0) {
@@ -5304,13 +5309,41 @@ void MainWindow::onFileOpenRequested() {
       songFilter = QStringLiteral("%1 (*.spc *.psf *.minipsf *.mini2sf *.2sf)")
                        .arg(uiText("open.file"));
     }
-    // The cartridge filters follow the song filter, then All files: the card promises multiple file
-    // types, so every type it can load must be one click inside this dialog rather than reachable only
-    // by switching to "All files" and knowing the extension.
-    const QString filter =
-        QStringLiteral("%1;;%2;;%3;;%4;;%5")
-            .arg(songFilter, uiText("io.filter.snesRom"), uiText("io.filter.nesRom"),
-                 uiText("io.filter.spc"), uiText("io.filter.allFiles"));
+    // "ALL SUPPORTED" IS THE FIRST ENTRY, and its wildcard list is HARVESTED from the other filters
+    // rather than written a second time (the user, 2026-10-21: "have an 'All Supported' entry that shows
+    // all supported file types"). Each sibling filter is `Description (*.ext *.ext)`, so taking every
+    // parenthesised list and merging them means a format added to `io.filter.individual` or
+    // `io.filter.snesRom` tomorrow appears in "All Supported" the same day — a hand-written copy of the
+    // wildcard list would be a second place to maintain and would drift the first time either moved.
+    // It goes FIRST because it is the entry a user who just wants "the thing I have" reaches for, and
+    // Qt makes the first filter the one the dialog opens on.
+    //
+    // The per-family filters follow it, then All files: the card promises multiple file types, so every
+    // type it can load is also one click as its own family, and `*.*` stays last as the escape hatch for
+    // a file whose extension the build does not list yet (the loader decides, not the filter).
+    const QStringList familyFilters = {
+        songFilter,                    // SPC / PSF + the two DS extensions (augmented above)
+        uiText("io.filter.snesRom"),   // *.sfc *.smc
+        uiText("io.filter.nesRom"),    // *.nes
+        uiText("io.filter.spc"),       // *.spc
+    };
+    QStringList harvestedWildcards;
+    for (const QString& family : familyFilters) {
+      const qsizetype open = family.indexOf(QLatin1Char('('));
+      const qsizetype close = family.lastIndexOf(QLatin1Char(')'));
+      if (open < 0 || close <= open) continue;
+      const QStringList wildcards =
+          family.mid(open + 1, close - open - 1).split(QLatin1Char(' '), Qt::SkipEmptyParts);
+      for (const QString& wildcard : wildcards) {
+        if (!harvestedWildcards.contains(wildcard)) harvestedWildcards.append(wildcard);
+      }
+    }
+    const QString allSupported =
+        QStringLiteral("%1 (%2)").arg(uiText("io.filter.allSupported"),
+                                     harvestedWildcards.join(QLatin1Char(' ')));
+    QStringList filterParts;
+    filterParts << allSupported << familyFilters << uiText("io.filter.allFiles");
+    const QString filter = filterParts.join(QStringLiteral(";;"));
     const QString chosen = QFileDialog::getOpenFileName(this, uiText("open.file"), start, filter);
     if (chosen.isEmpty()) return;
     const std::filesystem::path chosenPath = akseq::ui::songPath(chosen);

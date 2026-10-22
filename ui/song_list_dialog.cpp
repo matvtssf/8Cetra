@@ -8,6 +8,7 @@
 #include "akseq/codec/psx/sntp_import.h"      // the TOSE SNTp PSX sets and their game ids
 #include "akseq/codec/smd/smd_import.h"  // the Xenogears SMD/WDS input driver
 #include "akseq/codec/nds/nds_import.h"  // looksLikeNdsImage / importNds: the Nintendo DS 2SF family
+#include "akseq/codec/nes/nes_rom.h"  // probeNesRom / nesGameId: a folder row whose file is a cartridge
 #include "akseq/codec/psx/sony_seq_import.h"  // the Sony SEQ+VAB PSX sets and their game ids
 #include "akseq/codec/snes/akao_snes_v1.h"
 #include "akseq/config/driver.h"
@@ -30,6 +31,9 @@
 #include <QVBoxLayout>
 #include <QWindow>
 
+#include <algorithm>  // std::transform, std::tolower: the `.nes` extension compare is case-insensitive
+#include <cctype>
+#include <fstream>  // the iNES probe of a folder row whose file is a cartridge
 #include <string>
 #include <string_view>
 #include <utility>
@@ -588,6 +592,42 @@ void SongListDialog::onRowChanged(int row) {
   infoRow(Field::Title).value->setText(QString::fromStdString(path.stem().string()));
   for (Field f : {Field::Driver, Field::Akao, Field::Tracks, Field::Length, Field::Tempo}) {
     infoRow(f).value->setText(QString());
+  }
+  // A CARTRIDGE ROW'S FACTS COME FROM THE CARTRIDGE, not from the PSF chain the debounced parse below
+  // reads: an iNES image has no `_lib` and no tags, so the parse leaves this panel blank and the user
+  // sees a row that looks like a dead entry. The probe is the same `probeNesRom` the open route runs,
+  // and the registry is the same table the import stamps, so these two lines cannot name a driver the
+  // load will not use. An image the build does not recognise keeps the blank state — the open route
+  // will say `status.rom.unsupported` when the user actually picks it.
+  {
+    std::string extension = path.extension().string();
+    std::transform(extension.begin(), extension.end(), extension.begin(),
+                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    if (extension == ".nes") {
+      std::ifstream probeFile(path, std::ios::binary);
+      if (probeFile) {
+        std::vector<std::uint8_t> probeBytes;
+        probeBytes.assign(std::istreambuf_iterator<char>(probeFile),
+                          std::istreambuf_iterator<char>());
+        const auto probe = akseq::codec::nes::probeNesRom(probeBytes);
+        if (probe.game != akseq::codec::nes::NesGame::Unknown) {
+          const std::string gameId = akseq::codec::nes::nesGameId(probe.game);
+          if (const auto* driver = akseq::config::driverById(gameId); driver != nullptr) {
+            const QString title = QString::fromStdString(akseq::loc::tr(driver->title));
+            infoRow(Field::Game).value->setText(title);
+            infoRow(Field::Driver).value->setText(title);
+            infoRow(Field::Akao).value->setText(
+                QString::fromStdString(std::string(akseq::config::akaoVersionName(driver->akaoVersion))));
+            infoRow(Field::Tracks).value->setText(QString::number(driver->budget.maxTracks));
+            infoRow(Field::Channels).value->setText(QString::number(driver->budget.channels));
+          }
+          // NO 2A03 OUTPUT DRIVER EXISTS YET, so an NES cartridge's own default target is the lowest one,
+          // ff7 — the same rule `Mode::Nes` rows apply above, kept here so a folder row and a ROM-mode row
+          // for the same image agree before the user touches the combo.
+          suggestOutputDriver("ff7");
+        }
+      }
+    }
   }
   parseTimer_->start();
 }

@@ -975,6 +975,11 @@ window.restore = Restore
 
 # File dialogs (ui/io_dialogs.cpp): titles and filters handed to the native dialog.
 io.filter.allFiles = All files (*.*)
+#. THE FIRST ENTRY OF THE FILE CARD'S PICKER (the user, 2026-10-21: "have an 'All Supported' entry that
+#. shows all supported file types"). Its wildcard list is BUILT IN CODE from the other filters' own
+#. parenthesised lists rather than written here, so a format added to `io.filter.individual` or
+#. `io.filter.snesRom` tomorrow is in "All Supported" the same day without this string being touched.
+io.filter.allSupported = All Supported
 io.filter.manifest = Instrument manifests
 io.filter.midi = MIDI files
 io.filter.psf = MiniPSF files

@@ -820,6 +820,85 @@ OpenChoiceDialog::OpenChoiceDialog(const Theme& theme, QWidget* parent)
   topRow->addWidget(prompt);
   topRow->addStretch(1);
 
+  // THE INFO BUTTON (the user, 2026-10-21): "an info button in the corner of the open modal which when
+  // hovered shows a list of all games we've tested, but more games that used similar drivers may work".
+  //
+  // It sits LEFT of the ✕ so the close button keeps the far corner every other modal's close button
+  // occupies — a reader who reaches for the corner expecting ✕ must not find an "i" there. The glyph is
+  // a text `i` in the same 24x24 square as the ✕, styled by the same `modalCloseButton` object name, so
+  // the two look like a matched pair rather than a modal plus a stray widget.
+  //
+  // IT DOES NOTHING ON CLICK and says so: a button that opens nothing would be a dead control, so the
+  // tooltip carries the whole answer and the cursor stays a hand (it is still hoverable, which is what
+  // was asked for). The list itself is `open.info` — one entry per hardware family, in the catalogue, so
+  // it translates with the rest and cannot become a hardcoded English block in one locale.
+  //
+  // THE FOUR SUBSTITUTIONS ARE BUILT HERE, FROM THE REGISTRY THE APPLICATION ITSELF READS — and this is
+  // the defect the first version of this button shipped with: it called `tr("open.info")` with NO
+  // substitutions, and `loc::tr` leaves an unanswered hole VISIBLE (`{nes}` on screen), so the tooltip
+  // the user hovered read "NES (2A03): {nes}". Every game name below is the registry's own `driver.title`
+  // key resolved through `tr`, in `kDrivers` order, so the tooltip cannot name a game this build has no
+  // driver for and cannot fall out of date when one is added — a hand-written list would be the same
+  // sentence maintained in a second place.
+  const auto registryList = [](const auto& idFilter) {
+    std::string joined;
+    for (const akseq::config::MusicSystemDriver& driver : akseq::config::drivers()) {
+      if (!idFilter(driver.id)) continue;
+      if (!joined.empty()) joined += ", ";
+      joined += akseq::loc::tr(driver.title);
+    }
+    return joined;
+  };
+  const auto isFamily = [](akseq::config::AkaoVersionFamily family) {
+    return [family](std::string_view id) {
+      const auto* driver = akseq::config::driverById(id);
+      return driver != nullptr && akseq::config::akaoVersionFamily(driver->akaoVersion) == family;
+    };
+  };
+  // THE THREE NON-AKAO FAMILIES ANSWER `AkaoVersionFamily::None`, so they are selected by their enum
+  // values rather than by family: `SonySeqVab`/`ToseSntp`/`SquareSmdWds` are the PlayStation systems,
+  // `NdsSdat` is the DS's. Comparing ids against a literal list here (rather than the version enum)
+  // would be a second copy of `kSourceOutputTargets`' membership; the enum value is the same fact the
+  // import path branches on.
+  const auto isPsxSystem = [](std::string_view id) {
+    const auto* driver = akseq::config::driverById(id);
+    if (driver == nullptr) return false;
+    switch (driver->akaoVersion) {
+      case akseq::config::AkaoVersion::SonySeqVab:
+      case akseq::config::AkaoVersion::ToseSntp:
+      case akseq::config::AkaoVersion::SquareSmdWds:
+      case akseq::config::AkaoVersion::V1_0:
+      case akseq::config::AkaoVersion::V1_2:
+      case akseq::config::AkaoVersion::V2:
+      case akseq::config::AkaoVersion::V3_0:
+      case akseq::config::AkaoVersion::V3_1:
+      case akseq::config::AkaoVersion::V3_2:
+        return true;
+      default:
+        return false;
+    }
+  };
+  const auto isNdsSystem = [](std::string_view id) {
+    const auto* driver = akseq::config::driverById(id);
+    return driver != nullptr && driver->akaoVersion == akseq::config::AkaoVersion::NdsSdat;
+  };
+  const std::string nesList = registryList(isFamily(akseq::config::AkaoVersionFamily::Nes));
+  const std::string snesList = registryList(isFamily(akseq::config::AkaoVersionFamily::Snes));
+  const std::string psxList = registryList(isPsxSystem);
+  const std::string ndsList = registryList(isNdsSystem);
+  const std::string infoTip = akseq::loc::tr(
+      "open.info", {{"nes", nesList},
+                    {"snes", snesList},
+                    {"psx", psxList},
+                    {"nds", ndsList}});
+  auto* infoBtn = new QPushButton(QStringLiteral("i"), this);
+  infoBtn->setObjectName(QStringLiteral("modalCloseButton"));
+  infoBtn->setFixedSize(24, 24);
+  infoBtn->setCursor(Qt::PointingHandCursor);
+  infoBtn->setToolTip(QString::fromStdString(infoTip));
+  infoBtn->setAccessibleName(QString::fromStdString(infoTip));
+  topRow->addWidget(infoBtn);
+
   auto* closeBtn = makeModalCloseButton(this);
   closeBtn->setToolTip(QString::fromStdString(akseq::loc::tr("dialog.cancel")));
   topRow->addWidget(closeBtn);

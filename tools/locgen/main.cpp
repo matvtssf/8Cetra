@@ -38,6 +38,27 @@ std::string trim(const std::string& s) {
   return s.substr(first, last - first + 1);
 }
 
+std::string unescape(const std::string& s) {
+  std::string out;
+  out.reserve(s.size());
+  for (std::size_t i = 0; i < s.size(); ++i) {
+    if (s[i] != '\\' || i + 1 >= s.size()) {
+      out.push_back(s[i]);
+      continue;
+    }
+    // ONLY THE ESCAPES THE CATALOG USES: `\n` (a line break in a multi-line sentence) and `\\` (a
+    // literal backslash, which is why it is checked first). A lone trailing backslash and any other
+    // `\x` pair are copied through unchanged rather than eaten — a translator's typo should be visible
+    // in the shipped string, not silently swallowed by this function.
+    switch (s[i + 1]) {
+      case 'n': out.push_back('\n'); ++i; break;
+      case '\\': out.push_back('\\'); ++i; break;
+      default: out.push_back(s[i]); break;
+    }
+  }
+  return out;
+}
+
 bool load(const fs::path& path, Catalog& out, std::string& error) {
   std::ifstream in(path, std::ios::binary);
   if (!in) {
@@ -57,12 +78,17 @@ bool load(const fs::path& path, Catalog& out, std::string& error) {
       return false;
     }
     const std::string key = trim(trimmed.substr(0, equals));
+    // THE VALUE KEEPS ITS `\n` ESCAPES AS TWO CHARACTERS, and `unescape` turns them into one at the end
+    // of the line's own value. A catalog is one `key = value` line per entry, so a sentence that needs a
+    // line break (the Open modal's `open.info` tooltip is the first) has no other way to carry one — and
+    // an escape that stayed two characters in the shipped tooltip would print a literal `\n` on screen,
+    // which is exactly the class of defect this generator exists to make impossible.
     const std::string value = trim(trimmed.substr(equals + 1));
     if (key.empty()) {
       error = path.string() + ":" + std::to_string(lineNumber) + ": empty key";
       return false;
     }
-    if (!out.entries.emplace(key, value).second) {
+    if (!out.entries.emplace(key, unescape(value)).second) {
       error = path.string() + ":" + std::to_string(lineNumber) + ": duplicate key '" + key + "'";
       return false;
     }
@@ -81,6 +107,13 @@ std::string escape(const std::string& s) {
       out += "\\\"";
     } else if (c == '\t') {
       out += "\\t";
+    } else if (c == '\n') {
+      // A NEWLINE IN THE UNESCAPED VALUE BECOMES `\n` IN THE GENERATED C LITERAL, which the compiler
+      // turns back into a newline at runtime. Without this branch a multi-line entry (`open.info` is the
+      // first) emitted a raw newline INSIDE a `"..."` string literal and the header failed to compile
+      // (`error C2001: newline in string literal`) — the escape round-trip has to close: catalog `\n`
+      // -> unescape -> newline -> escape -> `\n` -> compiler -> newline.
+      out += "\\n";
     } else {
       out.push_back(c);
     }
