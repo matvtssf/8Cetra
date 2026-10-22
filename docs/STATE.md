@@ -1526,7 +1526,11 @@ and without `--iso scratch/lead/ff7-synthetic.iso` all PASS, exit 0 (ISO 6 music
 FF4 70/126 through both surfaces, folder strip hidden); `--ui-strings` 78/78 in en and ja; the effect
 open path verified on the shipped CLI for FF4/FF5/FF6 with the resident bank detail printed, and
 screenshots looked at for NES/SNES/ISO Music + Sound Effects tabs, the modal, the empty-effects state and
-the `ja` labels. **No retail FF7 ISO exists in this workspace**: the disc path is proven on a synthetic
+the `ja` labels - the checked-in captures are `docs/images/songlist-tabs-iso-music.png`,
+`songlist-tabs-iso-sfx.png`, `songlist-tabs-nes-sfx.png`, `songlist-tabs-modal-iso.png`,
+`songlist-tabs-ja.png` and `songlist-tabs-ff4-effect-open.png`. The packaged user binary
+(`dist/8Cetra/8Cetra.exe`, zip `8Cetra-a7d4cec-win64.zip`) ran the same `--iso ... --selftest-song-tabs`
+and exited 0. **No retail FF7 ISO exists in this workspace**: the disc path is proven on a synthetic
 ISO9660 image built from the retail PSF fixture (`tools/make_ff7_test_iso.py`), and docs/125 §125.7/§125.8
 states exactly which facts a retail disc would confirm (module carriers, real EFFECT.ALL table, timing).
 FF1's limitation is stated above; no effect names exist in any of the three SNES cartridges or FF1/FF3's
