@@ -1,8 +1,11 @@
 # 124 — Music / Sound Effects tabs, and ISO sources (FF7 first)
 
-**Status: implementation round in flight (2026-10-22).** This document fixes the shape before code so four
-workstreams can proceed in parallel without guessing at each other's interfaces. Section numbers are referenced
-by the code comments.
+**Status: IMPLEMENTED AND VERIFIED (2026-10-22). Commits `4d5d21e` (tabs, NES/SNES effects, FF7 disc
+images, MCP-shutdown fix) and `26b6237` (SNES resident-SFX playback bank).** This document fixed the shape
+before code so four workstreams could proceed in parallel without guessing at each other's interfaces;
+section numbers are referenced by the code comments, and the evidence documents are `docs/125` (FF7 disc
+images), `docs/126` (NES effects) and `docs/127` (SNES effects). The verification record is in `docs/STATE.md`
+("The Music / Sound Effects tabs and ISO sources round").
 
 ## 124.0 The request
 

@@ -297,13 +297,13 @@ the same for FF5 and FF6. Six measured causes, all fixed:
    snapshot's free ARAM and directory; every other slot in the target's window is zeroed. The used set for
    999 Unused: 9 programs → 9 samples, 42,528 PSX bytes → 30,465 BRR bytes (FF4 slots 64..72, 7 zeroed;
    FF5/FF6 8..16, 25/26 zeroed).
-3. **The export's program operands were not the converted manifest's** (128 below  x40 — resident boot
+3. **The export's program operands were not the converted manifest's** (128 below 0x40 — resident boot
    samples, the user's "jumble"). The transcode returns model-program → target-slot and the writers emit
    it; the re-decode is exact on all three writers (551 → 551 notes).
 4. **The Export modal's Music-system row named the source document.** It now derives from the same combo
    the export dispatches on and retitles with the writer ("Final Fantasy IV" in FF4 mode).
 5. **The FF6 writer emitted cross-track $F6 loop destinations** (pre-existing, found by the round-trip
-   check): a sequence-global  xEE Jump target was resolved through the global label table into another
+   check): a sequence-global 0xEE Jump target was resolved through the global label table into another
    track's bytes, measured 633 re-decoded notes against the 551 played (track 7: 1 vs 69). FF6 can only
    express an in-track back-edge, so such a jump is written as the track's own loop and counted in the
    report. 	ests/ff6_spc_export now gates the per-track note counts of non-counted-loop tracks.
@@ -1474,3 +1474,61 @@ triangle above 72) played up to two octaves flat; on ff7 the same song imports 4
 under an ff9 output target and asserts 49 voices — 39 on the pre-fix build, so the check is falsifiable.
 Verified: build zero warnings, ctest 144/144, `--ui-strings` 78/78 in en and ja, the selftest PASS with the
 ff9 case, and the MCP `akseq_status` bank line quoted above on the fixed and pre-fix binaries.
+
+## The Music / Sound Effects tabs and ISO sources round (2026-10-22)
+
+The user's request: **two tabs in both song lists** (the Open modal and the sidebar tab) - one Music, one
+Sound Effects; **limit the collections to ROMs and ISOs**; **detect sound effects in FF1/2/3 NES and
+FF4/5/6 SNES**; **add music extraction from ISOs, starting with FF7** and then **FF7 sound effects**;
+**sound effects openable in the sequencer exactly like a music sequence**. `docs/124` is the design of
+record; `docs/125` (FF7 disc images), `docs/126` (NES effects) and `docs/127` (SNES effects) are the
+evidence documents. Commits `4d5d21e` and `26b6237` on 2026-10-22.
+
+**What now holds.** Both surfaces share one catalogue type (`core/include/akseq/collection/song_catalog.h`:
+`SongKind` / `CatalogSong` / `SongCatalog`) and one header-only tab strip (`ui/song_list_tabs.h`); a row
+carries its own `kind` + family `sourceIndex`, so a row number can never be read across tabs. Tabs appear
+for ROM and ISO sources; the folder `.psf` list keeps its single list (D1). The Open modal gained the
+`.iso/.bin/.cue/.img` family and dispatch, and the CLI gained `--iso / --iso-song N / --iso-sfx N /
+--nes-sfx N / --snes-sfx N` plus `--selftest-song-tabs`.
+
+- **FF1/2/3 NES** (docs/126): FF2 lists 34 effects (the 5 music-track-table SFX tracks + 29 bank-$05
+  register scripts: 195 notes / 6 rests / 98 sweep glides all landing in the model); FF3 lists all 97
+  bank-$36 SFX entries (436 notes, driver envelopes supplied; 95 unique headers, aliases kept distinct).
+  FF1's 9 ad-hoc 6502 SFX routines are DETECTED (exact byte signatures) and listed `verified=false`;
+  FF1 has no note stream - decode refuses by name with the routine's address, and a 6502/APU capture is
+  named as the only future route (docs/126 §1.1). Effect sequences use a doubled tick grid (1 NES frame =
+  4 master ticks, 300 BPM) because AKAO's shortest note is 3 ticks; wall-clock timing is exact and the
+  choice is in every sequence's diagnostics.
+- **FF4/5/6 SNES** (docs/127): 126 / 176 / 250 effects listed and decoded (225/330/478 tracks,
+  1205/2571/2223 source notes; 100% decode), tables/banks pinned (FF4 table 0x0239CC/bank 0x022258, FF5
+  0x041F97, FF6 0x05205E; FF6's 79 acyclic jump streams flattened, 51 ending in a jump). The music list is
+  provably untouched. Effects play through the game's own **resident** boot samples:
+  `play::buildSnesResidentSfxBankForImport` (6/8/8 rows, `programMap[slot]=row`) - before it, FF4 effects
+  sounded samples 1..7 and FF6 fell back to the FF7 bank.
+- **FF7 disc images** (docs/125): ISO9660 reader for `.iso` (2048), raw `.bin/.img` (2352 Mode 1/2) and
+  `.cue` first data track; FF7 identified from `SOUND/INSTR.ALL`+`INSTR.DAT` content; music discovered by
+  scanning files AND decompressed payloads (8-byte+gzip, LZSS) for AKAO sequences, validated by decode,
+  deduped by id, titled from the 90-pair fixture table; decode assembles the PSF fixture's exact playback
+  image (load VMA 0x80010000, INSTR tables at the measured offsets, sequence slot VMA 0x801d0000 = offset
+  0x1C0000 - the brief's 0x1d0000 mixed coordinate systems and was corrected from every minipsf's textVma).
+  `SOUND/EFFECT.ALL` is parsed per the game driver's layout (0xC800 B, 1024 two-u16 stream slots, streams
+  at +0x1000); each effect's own stream bytes are wrapped in a minimal AKAO header and decode through the
+  same `Ff7DecodedSong`/bank path. Disc export is refused by name (no PSF driver base), not written broken.
+- **The tree-wide headless crash is fixed**: the STORED MCP switch started the listener from the shell
+  constructor while only `--mcp-port` connected `aboutToQuit`, so every check/exit run printed its result
+  and then died with 0xC0000409 in ucrtbase. The stop handler is now unconditional; measured exit 0 with
+  the same settings file that crashed before (the selftests_all workdir avoided the symptom by using its
+  own port; the product path did not).
+
+**Verified.** Release/Ninja `build-tabs` then canonical `build-ui`; `ctest` 149/149 including the new
+`nes_sfx` (805 checks), `snes_sfx` (2906 checks) and `ff7_iso` (157 checks); `--selftest-song-tabs` with
+and without `--iso scratch/lead/ff7-synthetic.iso` all PASS, exit 0 (ISO 6 music/4 effects, FF1 24/9,
+FF4 70/126 through both surfaces, folder strip hidden); `--ui-strings` 78/78 in en and ja; the effect
+open path verified on the shipped CLI for FF4/FF5/FF6 with the resident bank detail printed, and
+screenshots looked at for NES/SNES/ISO Music + Sound Effects tabs, the modal, the empty-effects state and
+the `ja` labels. **No retail FF7 ISO exists in this workspace**: the disc path is proven on a synthetic
+ISO9660 image built from the retail PSF fixture (`tools/make_ff7_test_iso.py`), and docs/125 §125.7/§125.8
+states exactly which facts a retail disc would confirm (module carriers, real EFFECT.ALL table, timing).
+FF1's limitation is stated above; no effect names exist in any of the three SNES cartridges or FF1/FF3's
+tables, so those rows are titled `Sound Effect NN` (FF2's music-table tracks and the nine FF1 routines
+carry researched names).

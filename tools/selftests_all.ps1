@@ -142,6 +142,15 @@ $cases = @(
   # plays. It SKIPs when CTSNES/ is absent, like every fixture-backed row.
   @{ flag = "selftest-convert";      args = @("--spc", (Join-Path $root "CTSNES\102 Chrono Trigger.spc"));
      needs = "the CT snapshot"; needsPaths = @("CTSNES") },
+  # THE MUSIC / SOUND EFFECTS TABS AND THE ISO CATALOGUE (2026-10-22, docs/124). Opens a retail FF1 and
+  # FF4 cartridge through the shipping load paths, then drives BOTH list surfaces' real QTabBar (the
+  # signal path a click fires) and asserts the catalogue, the active kind, the selected row and the
+  # folder-mode hidden strip; it also opens one effect on each cartridge and checks the SNES resident-SFX
+  # bank (docs/127 section 8) and FF1's listed-but-code-only refusal. The synthetic FF7 disc is optional
+  # and NOT part of this row: `--iso scratch/lead/ff7-synthetic.iso --selftest-song-tabs` adds the disc
+  # catalogue when tools/make_ff7_test_iso.py has been run (its output is gitignored).
+  @{ flag = "selftest-song-tabs";    args = @();                                                        needs = "the FF1/FF4 fixture ROMs";
+     needsPaths = @("FF123NES", "FF4SNES") },
   # THE HEX VIEWER (docs/89). Its two halves are the FF7 PSF fixture (loaded by the check itself) and one FF5
   # `.spc` chosen from FF5SNES — both directories are compiled into the app (`AKSEQ_FIXTURE_DIR` /
   # `AKSEQ_SPC_FIXTURE_DIR`), so the FOLDERS are what it needs.
