@@ -224,17 +224,27 @@ This is the note the user asked for, and it is kept in four places so it cannot 
 4. **What must not happen:** baking the changes AND building multisample regions. A multisample driver that
    also received `0xA1 97` would play the wrong articulation or nothing, because 97..106 are program numbers
    this project invented; the format's V3_x instrument map is not ours to extend. The `multisample` flag is
-   the single switch that keeps the two paths mutually exclusive — the shell already asks it before appending
-   the copies (`if (replaceNesBank && !runningDriver().multisample)`), and `appendNesHighVoiceCopies` is never
-   reached on a multisample target.
-5. **One integration detail to fix in the same change.** The shell currently reads the flag off
-   `runningDriver()`, the *session's output-driver choice*. For an NES import that is always a one-sample
-   answer today (FF1/2/3 are sources, and every `Current` driver is FF4/5/6/7), so the two readings cannot
-   differ. The moment FF8/9 become `Current`, though, a user who selects one as the output driver would get
-   `multisample = true` while the bank builder is still the VERSION_1_0 one — i.e. no copies AND no regions.
-   The correct answer for this import is the **bank's** target, `config::defaultDriver()`, because the NES
-   bank and the PSX player are this build's only output path; the shell line should be changed in the same
-   change that builds the multisample regions, and not before.
+   the single switch that keeps the two paths mutually exclusive — the shell asks it before appending the
+   copies (`if (replaceNesBank && !bankIsMultisample)`), and `appendNesHighVoiceCopies` is never reached on a
+   multisample target.
+5. **The shell reads the flag off the BANK, not the session — joined 2026-10-21 (the integration detail this
+   section asked for).** The shell used to read `runningDriver().multisample`, the *session's output-driver
+   choice*. For an NES import that was a one-sample answer when this document was written (FF1/2/3 are
+   sources, and every `Current` driver was FF4/5/6/7), so the two readings could not differ. Both FF8 and FF9
+   are `Current` now, and a Nintendo DS import targets **ff9** by default and leaves the session there, so
+   the two readings DO differ: the next NES ROM imported with `multisample = true` while the bank builder is
+   still the VERSION_1_0 one — no copies AND no regions.
+   **Measured through the shipped app** (`build-ui/ui/akseq-qt.exe --output-driver ff9 --nes-rom
+   "FF123NES/Final Fantasy III (Japan).nes" --nes-song 1`, read over the MCP seam): the import reported
+   `NES 2A03 bank (39 synthesized voices)` and baked no high-copy `0xA1`s, so every note above the base reach
+   (pulses above key 84, the triangle above 72) played up to two octaves flat. On ff7 the same song is
+   `49 synthesized voices` (39 + the ten copies). The correct answer is the **bank's** target,
+   `config::defaultDriver()`, because the NES bank and the PSX player are this build's only output path:
+   `nes_bank.h`'s `nesBankIsMultisample()` is that one definition, `openNesSong` and both Song List preview
+   branches read it, and `--selftest-nes-import` re-imports the open ROM under an ff9 output target and
+   asserts the bank still carries all ten copies (49 voices) — the check fails on the pre-fix build, which
+   imports 39. When the multisample NES bank is built, `nesBankIsMultisample()` is the single place that
+   flips, and no shell call site is edited again.
 
 ## 6. Limits, stated
 

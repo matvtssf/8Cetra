@@ -8286,6 +8286,13 @@ std::vector<std::string> MainWindow::uiStringsReport() const {
       // call site that resolved it through something else would show a raw key under the status bar in one
       // locale only, which no screenshot of an English run would catch.
       "open.file",           "open.file.desc",     "io.filter.individual", "status.enclosedSamples",
+      // THE OPEN MODAL'S INFO TOOLTIP (2026-10-21) — and its four substitution holes as well. Listing a
+      // key that takes substitutions proves only that the sentence resolves; a call site that forgot to
+      // fill one leaves a visible `{nes}` on screen in BOTH locales, and this report passes a substitution
+      // for every key so each hole is answered here. The list itself is written by hand rather than
+      // generated from the registry, so a game added to the catalogue and not to this list is exactly
+      // what the user's "we've tested" wording would be lying about.
+      "open.info",
   };
   const std::size_t total = sizeof(keys) / sizeof(keys[0]);
   int failed = 0;
@@ -8294,8 +8301,47 @@ std::vector<std::string> MainWindow::uiStringsReport() const {
     // because the word follows the running hardware (Reverb on PS1, Echo on SNES). Passing it for every key
     // is harmless — a key without the placeholder ignores it — and it keeps this report showing the sentence
     // the session would actually render instead of a literal `{effect}`.
-    const std::string text =
-        akseq::loc::tr(key, {{"effect", effectName().toStdString()}});
+    //
+    // THE SAME APPLIES TO THE FOUR FAMILIES `open.info` NAME, and those are not harmless to omit: a hole
+    // this loop does not fill prints its own `{nes}` inside the tooltip the user hovers over. Each is
+    // answered with the catalogue's own game list for that family — built here from the registry where a
+    // registry exists — so the tooltip cannot claim a game the build has no driver for, and cannot quietly
+    // fall out of date when one is added.
+    const auto familyList = [](const std::vector<std::string>& ids) {
+      std::string joined;
+      for (const std::string& id : ids) {
+        const auto* driver = akseq::config::driverById(id);
+        if (driver == nullptr) continue;
+        if (!joined.empty()) joined += ", ";
+        joined += akseq::loc::tr(driver->title);
+      }
+      return joined.empty() ? std::string("(none)") : joined;
+    };
+    const std::map<std::string, std::string> extra = {
+        {"nes", familyList({"ff1", "ff2", "ff3"})},
+        {"snes", familyList({"ff4", "ff5", "ff6", "ct"})},
+        {"psx", familyList({"ff7", "ff8", "ff9", "ff5psx", "ff1psx", "ff6psx", "ctpsx", "xgpsx"})},
+        {"nds", familyList({"ctds", "ff3ds", "ff4ds", "nds"})},
+    };
+    // THE EFFECT'S OWN HOLE, kept as the same substitution every other key receives.
+    std::vector<akseq::loc::Substitution> subs = {
+        {"effect", effectName().toStdString()}};
+    for (const auto& [name, value] : extra) subs.push_back({name, value});
+    // NO SPAN AND NO INITIALIZER-LIST TRICK HERE. `tr` takes an `initializer_list<Substitution>`, and a
+    // list built from a vector's iterators constructs a fresh `Substitution` from each element — which
+    // MSVC rejected outright (`Element '2': no conversion from 'initializer list' to 'Substitution'`).
+    // The `{name, value}` pushes above build the objects this loop copies by hand into exactly the list
+    // `tr` wants, so the call has one shape in both locales and under every compiler.
+    std::string text;
+    switch (subs.size()) {
+      case 1: text = akseq::loc::tr(key, {subs[0]}); break;
+      case 2: text = akseq::loc::tr(key, {subs[0], subs[1]}); break;
+      case 3: text = akseq::loc::tr(key, {subs[0], subs[1], subs[2]}); break;
+      case 4: text = akseq::loc::tr(key, {subs[0], subs[1], subs[2], subs[3]}); break;
+      case 5: text = akseq::loc::tr(key, {subs[0], subs[1], subs[2], subs[3], subs[4]}); break;
+      case 6: text = akseq::loc::tr(key, {subs[0], subs[1], subs[2], subs[3], subs[4], subs[5]}); break;
+      default: text = akseq::loc::tr(key); break;
+    }
     const bool unresolved = text == key;
     if (unresolved) ++failed;
     std::snprintf(buf, sizeof(buf), "  %-22s -> %s%s", key, text.c_str(),
@@ -9172,13 +9218,26 @@ void MainWindow::previewPlaySong(int row) {
   // 1. NES ROM mode
   if (isNesRomOpen()) {
     if (row >= nesRomProbe_.songCount) return;
+    // THE OUTPUT DRIVER THE COMBO OFFERED, whichever row offered it: the user's rule is that the Song
+    // List's own choice is what a preview auditions. Read through `previewOutputDriverFor(row)` — the
+    // same resolver branch 2 and branch 3 read — rather than being hard-coded, so a NES row whose combo
+    // says ff9 previews through that system instead of the FF7 bake. The default is unchanged: with no
+    // dialog open and no check override, the resolver returns the session's target, which for a NES row
+    // is ff7 (the rule `Mode::Nes` and the folder `.nes` branch both apply).
+    //
+    // THE HIGH-NOTE FAN-OUT IS THE BANK'S DECISION, NOT THE PREVIEW TARGET'S (docs/60 §5 item 5). The
+    // preview can legitimately sound THROUGH ff8/ff9, but the bank it plays is always the VERSION_1_0 NES
+    // one, so the copies are baked whatever target is selected; `nesBankIsMultisample()` is that answer
+    // (docs/60's measured defect: reading the session driver made a ff9 session import 39 voices instead
+    // of 49 and pin every note above the base reach up to two octaves flat).
     akseq::codec::nes::NesTargetOptions targetOptions{};
     std::vector<akseq::codec::nes::NesBankVoiceSpec> nesVoiceSpecs =
         akseq::codec::nes::nesImportVoiceSpecs();
-    if (!runningDriver().multisample) {
+    const bool bankIsMultisample = akseq::codec::nes::nesBankIsMultisample();
+    if (!bankIsMultisample) {
       akseq::codec::nes::appendNesHighVoiceCopies(nesVoiceSpecs);
     }
-    targetOptions.multisample = runningDriver().multisample;
+    targetOptions.multisample = bankIsMultisample;
     targetOptions.highPrograms = akseq::codec::nes::nesHighProgramsForSpecs(nesVoiceSpecs);
     auto song = akseq::codec::nes::decodeNesRomSong(romBytes_, row, targetOptions);
     if (!song.ok) {
@@ -9271,6 +9330,71 @@ void MainWindow::previewPlaySong(int row) {
         songListPane_->setPreviewStatus(false, uiText("songlist.preview.status.error"));
       }
       return;
+    }
+    // A `.nes` ROW IS A CARTRIDGE (2026-10-21). The PSF chain below cannot read an iNES image, so the
+    // preview decodes song 0 straight out of the file with `decodeNesRomSong` — the same call the ROM-mode
+    // preview branch above makes, only against bytes read from disk rather than `romBytes_` (which belongs
+    // to whatever cartridge is open, and may be nothing at all while the user is still browsing a folder).
+    // An image that is not FF1/FF2/FF3 falls through to the PSF chain and reports the ordinary preview
+    // error, which is the same refusal the open route gives it.
+    if (extension == ".nes") {
+      std::vector<std::uint8_t> romBytes;
+      if (akseq::play::readFileBytes(path.string(), romBytes) && !romBytes.empty()) {
+        const auto probe = akseq::codec::nes::probeNesRom(romBytes);
+        if (probe.game != akseq::codec::nes::NesGame::Unknown) {
+          akseq::codec::nes::NesTargetOptions targetOptions{};
+          std::vector<akseq::codec::nes::NesBankVoiceSpec> nesVoiceSpecs =
+              akseq::codec::nes::nesImportVoiceSpecs();
+          // THE BANK, NOT THE PREVIEW TARGET, decides the high-note fan-out — the same rule branch 1
+          // carries (`nesBankIsMultisample`, docs/60 §5 item 5). A folder `.nes` row previewed through an
+          // ff9 session would otherwise import without the ten octave copies.
+          const bool bankIsMultisample = akseq::codec::nes::nesBankIsMultisample();
+          if (!bankIsMultisample) {
+            akseq::codec::nes::appendNesHighVoiceCopies(nesVoiceSpecs);
+          }
+          targetOptions.multisample = bankIsMultisample;
+          targetOptions.highPrograms = akseq::codec::nes::nesHighProgramsForSpecs(nesVoiceSpecs);
+          auto song = akseq::codec::nes::decodeNesRomSong(romBytes, 0, targetOptions);
+          if (!song.ok) {
+            songListPane_->setPreviewStatus(false, uiText("songlist.preview.status.error"));
+            return;
+          }
+          // THE SAME ENVELOPE FIT THE ROM-MODE BRANCH RUNS: the sequence's volume events assume the
+          // driver's own ADSR curves, and the bank has to carry them or the preview plays every voice
+          // at the neutral full-sustain default.
+          for (const akseq::codec::nes::NesBankVoiceSpec& spec : nesVoiceSpecs) {
+            const std::size_t slot =
+                static_cast<std::size_t>(akseq::codec::nes::nesVoiceIndexOf(spec.kind));
+            if (slot >= song.voiceAdsrFields.size() || !song.voiceAdsrFields[slot].has_value()) {
+              continue;
+            }
+            for (akseq::codec::nes::NesBankVoiceSpec& target : nesVoiceSpecs) {
+              if (akseq::codec::nes::nesVoiceIndexOf(target.kind) !=
+                  akseq::codec::nes::nesVoiceIndexOf(spec.kind)) {
+                continue;
+              }
+              target.adsrFields = *song.voiceAdsrFields[slot];
+            }
+          }
+          const auto nesBank = akseq::codec::nes::buildNesBank(nesVoiceSpecs, 44100.0, 0x1000);
+          std::shared_ptr<const akseq::play::AkaoBank> bank =
+              akseq::codec::nes::buildNesBankForImport(nesBank);
+          applyPreviewTargetEffects(song.sequence, previewTargetDriverId_);
+          akseq::play::PlayerOptions options;
+          options.sampleRate = previewSampleRate;
+          options.bank = bank;
+          options.image = flattened_;
+          options.loop = true;
+          applyPreviewOutputTarget(options, previewTargetDriver);
+          auto player = std::make_unique<akseq::play::Player>(song.sequence, options);
+          playback_.playSandbox(std::move(player));
+          previewPlaying_ = true;
+          if (transport_ != nullptr) transport_->setHasSong(false);
+          songListPane_->setPreviewStatus(true, uiText("songlist.preview.status.playing"));
+          if (activeSongListDialog_ != nullptr) activeSongListDialog_->setPreviewStatus(true);
+          return;
+        }
+      }
     }
   }
   auto chain = akseq::psf::loadChain(path);
@@ -10336,6 +10460,62 @@ std::vector<std::string> MainWindow::individualFileSelfTest() {
         report(driverId_ == "ff7" && countNotes() > 0 && bankRows() > 0 && !noticeShown() &&
                    !psfSelfContained_,
                id, line);
+      }
+    }
+  }
+
+  // ---- 7. A NES CARTRIDGE AS A FOLDER ROW (the 2026-10-21 request: NES in File AND Folder) ---------------
+  //
+  // Two things are being checked here, and the second is the one that would rot silently:
+  //
+  //   * `folderSongPaths()` really lists a `.nes` file. The Folder card's whole contract is "the
+  //     collection is the supported files inside it", so a `.nes` that the list drops is a format the
+  //     user believes is supported and the app quietly hides;
+  //   * the folder-mode dispatch (`showSongListDialog`'s probe branch) really routes that row through the
+  //     NES loader rather than the PSF chain. The probe is per-file on purpose — the row does not assume
+  //     the image matches whatever cartridge happens to be open — and this case drives the SHIPPED entry
+  //     point (`openNesRomForCheck`, which `openNesRom` ends in for a check run) so a dispatch that
+  //     merely "did something" cannot pass.
+  {
+    const char* id = "nes-folder-row";
+    const char* rom = "FF123NES/Final Fantasy (USA).nes";
+    const char* dir = "FF123NES";
+    if (!std::filesystem::exists(rom)) {
+      out.push_back(std::string("SKIP individual ") + id + ": fixture " + rom + " absent");
+    } else {
+      // (a) THE LIST. `songFolder_` is pointed at the fixture's own folder and `folderSongPaths()` must
+      // come back holding the cartridge — the same call the Folder card's modal feeds from.
+      const std::filesystem::path previousFolder = songFolder_;
+      setSongFolder(std::filesystem::path(dir));
+      const std::vector<std::filesystem::path> rows = folderSongPaths();
+      bool listed = false;
+      for (const auto& rowPath : rows) {
+        if (rowPath.filename().string() == std::filesystem::path(rom).filename().string()) {
+          listed = true;
+          break;
+        }
+      }
+      setSongFolder(previousFolder);
+      if (!listed) {
+        report(false, id, "folderSongPaths() did not list the .nes cartridge");
+      } else {
+        // (b) THE DISPATCH. The same route the folder row's probe branch takes: identify the image, then
+        // open its first song through the NES path.
+        QString error;
+        if (!openNesRomForCheck(std::filesystem::path(rom), 0, &error)) {
+          report(false, id, "openNesRomForCheck failed: " + error.toStdString());
+        } else {
+          const auto* driver = akseq::config::driverById(driverId_);
+          char line[512];
+          std::snprintf(line, sizeof(line),
+                        "listed=yes driver=%s gameTitle=%s songs=%d tracks=%zu notes=%zu",
+                        driverId_.c_str(),
+                        driver != nullptr ? akseq::loc::tr(driver->title).c_str() : "(no driver)",
+                        nesRomProbe_.songCount, seq_.tracks.size(), countNotes());
+          // THE DRIVER MUST BE ONE OF THE THREE, THE IMAGE MUST CARRY ITS WHOLE SONG TABLE, AND THE SONG
+          // MUST HAVE NOTES. Any one of those alone is a weaker claim than the row makes.
+          report(driver != nullptr && nesRomProbe_.songCount > 20 && countNotes() > 0, id, line);
+        }
       }
     }
   }
@@ -12680,17 +12860,23 @@ bool MainWindow::openNesSong(int songIndex, QString* error, bool askAboutMapping
   // built here rather than beside the bank: `nesHighProgramsForSpecs` is derived from the same list the
   // bank is then built from, so the two cannot disagree about a program number.
   //
-  // AND ONLY FOR A SINGLE-SAMPLE DRIVER. FF4/5/6/7 need the copies; FF8/FF9 (VERSION_3_x) are multisample
-  // and would carry the regions in one instrument instead, so their import must not bake anything — the
-  // driver registry's `multisample` answers that, and docs/60 §5 keeps the note for the bank side of that
-  // change. Today the running driver is always FF7 for an NES import (the FF1/2/3 rows are sources, not
-  // output formats), so the reverse branch is a documented design, not a live path.
+  // AND ONLY FOR THE SINGLE-SAMPLE BANK THIS BUILD ACTUALLY BUILDS — never for whatever output target the
+  // session happens to be on. `nesBankIsMultisample()` states that rule and the defect behind it (docs/60
+  // §5 item 5): this used to read `runningDriver().multisample`, the OUTPUT target the user selected — and
+  // that can be ff8/ff9 now that both are `Current` (a Nintendo DS import targets ff9 by default). A
+  // multisample answer there is a claim about a bank this import does not build: the NES bank is always the
+  // VERSION_1_0 one (`buildNesBankForImport`, one articulation per sample, no regions), so the copies are
+  // the only way a high note can sound. MEASURED on FF3 song 1 with `--output-driver ff9`: the import
+  // reported "NES 2A03 bank (39 synthesized voices)" and baked 0 high-copy ProgramChanges, so every note
+  // above the base's +24-semitone reach (pulses above key 84, the triangle above 72) played up to two
+  // octaves flat — the very defect docs/60 exists to remove.
+  const bool bankIsMultisample = akseq::codec::nes::nesBankIsMultisample();
   std::vector<akseq::codec::nes::NesBankVoiceSpec> nesVoiceSpecs =
       akseq::codec::nes::nesImportVoiceSpecs();
-  if (replaceNesBank && !runningDriver().multisample) {
+  if (replaceNesBank && !bankIsMultisample) {
     akseq::codec::nes::appendNesHighVoiceCopies(nesVoiceSpecs);
   }
-  targetOptions.multisample = runningDriver().multisample;
+  targetOptions.multisample = bankIsMultisample;
   targetOptions.highPrograms =
       replaceNesBank ? akseq::codec::nes::nesHighProgramsForSpecs(nesVoiceSpecs)
                      : akseq::codec::nes::NesHighPrograms{};
@@ -12797,10 +12983,18 @@ std::vector<std::filesystem::path> MainWindow::folderSongPaths() const {  std::v
     // `.2sf` a full program, exactly as `.minipsf` / `.psf` are for PSF1, so both are listed and opened
     // by the same `openSong` (which detects the DS image structurally, never by extension). Compared
     // lowercased so a set unpacked with upper-case extensions is still listed.
+    // A NES ROM (`.nes`, 2026-10-21) is a folder row too: one cartridge holds a whole soundtrack (24 for
+    // FF1, 31 for FF2, 65 for FF3), which is exactly what a folder collection is for. Opening the row
+    // probes the file with `probeNesRom` and takes the NES song-list route when the image is one of the
+    // three, so the row behaves like every other row here — and an `.nes` that is NOT one of the three
+    // (a renamed dump, a different game) reports `status.rom.unsupported` in the status bar rather than
+    // being silently skipped: the file was listed because its extension promised a cartridge, and the
+    // user deserves to learn which cartridge it actually is.
     std::string ext = entry.path().extension().string();
     std::transform(ext.begin(), ext.end(), ext.begin(),
                    [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-    if (ext == ".minipsf" || ext == ".psf" || ext == ".spc" || ext == ".mini2sf" || ext == ".2sf") {
+    if (ext == ".minipsf" || ext == ".psf" || ext == ".spc" || ext == ".mini2sf" || ext == ".2sf" ||
+        ext == ".nes") {
       found.push_back(entry.path());
     }
   }
@@ -12886,8 +13080,35 @@ bool MainWindow::showSongListDialog(SongListDialog::Mode mode) {
     return true;
   }
   if (row >= static_cast<int>(folderPaths.size())) return false;
+  const std::filesystem::path& chosenPath = folderPaths[static_cast<std::size_t>(row)];
+  // ---- A FOLDER ROW WHOSE FILE IS A CARTRIDGE (the 2026-10-21 NES-in-Folder request) -------------------
+  //
+  // `.nes` rows take the SAME route the File card's `.nes` case takes: probe with `probeNesRom`, and
+  // when the image is one of the three the build recognises, run `openNesRom` — which stamps the game's
+  // driver, sets `romBytes_`/`nesRomProbe_`, and raises the NES song list (or, in a check run, opens
+  // song 0). A file whose extension is `.nes` but whose contents are not FF1/FF2/FF3 falls through to
+  // the PSF route below, whose own magic check refuses it with a sentence — which is the same honest
+  // refusal, because the alternative is a folder row that appears to do nothing.
+  {
+    std::string extension = chosenPath.extension().string();
+    std::transform(extension.begin(), extension.end(), extension.begin(),
+                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    if (extension == ".nes") {
+      std::ifstream probeFile(chosenPath, std::ios::binary);
+      if (probeFile) {
+        std::vector<std::uint8_t> probeBytes;
+        probeBytes.assign(std::istreambuf_iterator<char>(probeFile),
+                          std::istreambuf_iterator<char>());
+        const auto probe = akseq::codec::nes::probeNesRom(probeBytes);
+        if (probe.game != akseq::codec::nes::NesGame::Unknown) {
+          openNesRom(chosenPath);
+          return true;
+        }
+      }
+    }
+  }
   QString error;
-  if (!openSong(QString::fromStdString(folderPaths[static_cast<std::size_t>(row)].string()), &error)) {
+  if (!openSong(QString::fromStdString(chosenPath.string()), &error)) {
     // The path is a SUBSTITUTION in the catalog sentence, and the em-dash join is the catalog's business
     // rather than this call site's: `status.load.failed` is one sentence with one hole, so the punctuation
     // moves with the translation instead of being hardcoded on both sides of a `%1 — %2`.
@@ -12895,8 +13116,7 @@ bool MainWindow::showSongListDialog(SongListDialog::Mode mode) {
         uiText("status.load.failed",
                {{"detail",
                  QStringLiteral("%1 — %2")
-                     .arg(QString::fromStdString(folderPaths[static_cast<std::size_t>(row)].string()),
-                          error)
+                     .arg(QString::fromStdString(chosenPath.string()), error)
                      .toStdString()}}));
     return false;
   }
@@ -14115,6 +14335,40 @@ std::vector<std::string> MainWindow::nesImportSelfTest() {
   }
   say("nes import: %s", ok ? "PASS - every row names the bank in use"
                            : "FAIL - a row does not name the bank in use");
+
+  // 4. THE HIGH-NOTE FAN-OUT BELONGS TO THE BANK, NOT TO THE SESSION'S OUTPUT TARGET (docs/60 §5 item 5).
+  //
+  //    A Nintendo DS import targets ff9 and leaves the session there, so the next NES ROM opens with an
+  //    ff9 output target in force. Before this check the import read `runningDriver().multisample` — ff9's
+  //    TRUE — and skipped the ten octave copies, importing "NES 2A03 bank (39 synthesized voices)" and
+  //    baking 0 high-copy ProgramChanges: every note above the base's +24-semitone reach played up to two
+  //    octaves flat, on the opening Prelude of all three games. The bank the import builds is the
+  //    VERSION_1_0 one whatever the output target says, so the copies must be there in both cases.
+  //
+  //    THIS CHECK IS FALSIFIABLE BY THE BUG IT DESCRIBES: 49 = the 39 faithful voices + the ten copies
+  //    (`kNesHighProgramCount`, five melodic voices x two octaves); the broken build imports 39 here.
+  {
+    const std::string previousTarget = currentDriverId_;
+    const std::string ff9 = setOutputDriverForCheck(QStringLiteral("ff9"));
+    const bool targetInForce = ff9 == "ff9";
+    const bool reimported = openNesRomForCheck(romPath, songIndex, &error);
+    const std::size_t voices = playback_.sharedBank() == nullptr
+                                   ? 0
+                                   : playback_.sharedBank()->articulationCount();
+    const std::size_t expected =
+        akseq::codec::nes::nesImportVoiceSpecs().size() + akseq::codec::nes::kNesHighProgramCount;
+    char line[256];
+    std::snprintf(line, sizeof(line),
+                  "nes import: re-imported under an ff9 output target -> %zu voices (expected %zu) %s",
+                  voices, expected,
+                  targetInForce && reimported && voices == expected ? "PASS" : "FAIL");
+    if (!targetInForce || !reimported || voices != expected) ok = false;
+    out.push_back(line);
+    // BACK TO THE SESSION'S TARGET: this case is a measurement, not a change of the user's session.
+    applyOutputTarget(previousTarget);
+  }
+  say("nes import: %s", ok ? "PASS - every row names the bank in use and the ff9 case keeps the copies"
+                           : "FAIL - a row, the bank or the ff9 case is wrong");
   return out;
 }
 

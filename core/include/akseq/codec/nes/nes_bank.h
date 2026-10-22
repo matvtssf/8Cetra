@@ -21,6 +21,7 @@
 
 #pragma once
 
+#include "akseq/config/driver.h"
 #include "akseq/play/akao_bank.h"
 // `NesHighPrograms`: the sequence-side contract for the octave copies this bank builds. The direction is
 // deliberately bank -> codec (the codec header does not know what a bank is), so the producer of the
@@ -397,6 +398,24 @@ int appendNesHighVoiceCopies(std::vector<NesBankVoiceSpec>& specs, int maxOctave
 // pass it to the decoder BEFORE the bank exists (the bank's ADSR is tuned from the decoder's own answer).
 // Only the five melodic voices are described; the noise and kick voices carry keys near their own roots.
 [[nodiscard]] NesHighPrograms nesHighProgramsForSpecs(std::span<const NesBankVoiceSpec> specs);
+
+// WHETHER THE BANK THIS BUILD HANDS THE PLAYER IS A MULTISAMPLE ONE — and why the answer is NOT the
+// session's output driver.
+//
+// The high-note treatment (docs/60) is a property of the BANK, not of the output target the user happens
+// to have selected. `buildNesBank` / `buildNesBankForImport` produce ONE ARTICULATION PER SAMPLE, with no
+// key regions, so a note above its articulation's +24-semitone reach (the pitch register clips at 4x
+// unity) can only be re-homed onto a baked octave copy by a `0xA1 ProgramChange`. Reading the session's
+// `MusicSystemDriver::multisample` instead claims a capability the bank does not have — and the session
+// can be on FF8/FF9 now that both are `Current` (a Nintendo DS import targets ff9 by default), which
+// skipped the copies and played every high NES note up to two octaves flat.
+//
+// So the one honest answer is the BANK's own target, `config::defaultDriver()` — ff7 today. When the
+// multisample NES bank docs/60 §5 describes is built, this function is the single place that flips, and
+// the shell's three call sites follow it without being edited again.
+[[nodiscard]] inline bool nesBankIsMultisample() noexcept {
+  return akseq::config::defaultDriver().multisample;
+}
 
 static_assert(kNesHighProgramBase == 97, "the copies start in the kick voice's first spare slot");
 static_assert(nesHighProgramNumber(NesVoiceIndex::Pulse12, 1) == kNesHighProgramBase,

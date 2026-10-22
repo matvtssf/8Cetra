@@ -1459,3 +1459,18 @@ re-parser): FF4 Baron 11/11 regions exact, FF3 Prelude 26/26, CT Battle 1 17 of 
 song plays are transcoded - named limit). Verified: ctest 144/144 (nds_import 150/150), `--ui-strings`
 77/77 en+ja, `--selftest-*` 15/15, screenshots `scratch/nds/shots/instr-baron-keys.png`,
 `instr-ff3-keys.png`, `instr-ct-keys.png`. docs/121 §5.6/§8.8.
+
+**2026-10-21: the NES high notes follow the BANK, not the session's output driver (docs/60 §5 item 5).**
+The high-note fan-out (`0xA1` onto a higher-rooted octave copy) was gated on
+`runningDriver().multisample` — the session's OUTPUT driver — and that became wrong the moment FF8/FF9
+became `Current` and a Nintendo DS import started targeting **ff9** by default: the next NES ROM imported
+with `multisample = true` while the bank builder is still the VERSION_1_0 one, so the ten copies were
+skipped and no `0xA1` was baked. **Measured through the shipped app** (`--output-driver ff9 --nes-rom
+"FF123NES/Final Fantasy III (Japan).nes" --nes-song 1`, read over the MCP seam): "NES 2A03 bank (39
+synthesized voices)" and 0 high-copy `0xA1`s, so every note above the base reach (pulses above key 84, the
+triangle above 72) played up to two octaves flat; on ff7 the same song imports 49 voices. The fix is
+`nes_bank.h`'s `nesBankIsMultisample()` (the bank's target, `config::defaultDriver()`), read by
+`openNesSong` and both Song List preview branches, and `--selftest-nes-import` re-imports the open ROM
+under an ff9 output target and asserts 49 voices — 39 on the pre-fix build, so the check is falsifiable.
+Verified: build zero warnings, ctest 144/144, `--ui-strings` 78/78 in en and ja, the selftest PASS with the
+ff9 case, and the MCP `akseq_status` bank line quoted above on the fixed and pre-fix binaries.

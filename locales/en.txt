@@ -698,7 +698,15 @@ newsong.driver.roadmap = Roadmap: this driver is not playable yet. Its channel a
 open.title = Open
 open.prompt = What would you like to open?
 open.folder = Folder
-open.folder.desc = Open a folder; the collection is the supported files inside it (PSF / MiniPSF songs, .spc snapshots)
+open.folder.desc = Open a folder; the collection is the supported files inside it (PSF / MiniPSF songs, .spc snapshots, NES ROMs)
+#. THE OPEN MODAL'S INFO BUTTON (the user, 2026-10-21): "an info button in the corner of the open modal
+#. which when hovered shows a list of all games we've tested, but more games that used similar drivers
+#. may work". The list is a single tooltip, so it must stay readable at tooltip size: one line per game,
+#. the hardware family first, then the games, then the file types that family arrives in. Every game name
+#. is a `driver.title.*` key resolved in code rather than written here, so this sentence cannot drift from
+#. the catalogue the Song Info pane and the driver registry read. The trailing caveat is the user's own
+#. words and belongs in the tooltip, not in a comment.
+open.info = Games this build has been tested with, by hardware family:\n\nNES (2A03): {nes}\nSNES (S-DSP): {snes}\nPlayStation (SPU): {psx}\nNintendo DS: {nds}\n\nFile types: .nes, .sfc / .smc (SNES ROM), .spc snapshot, .psf / .minipsf, .2sf / .mini2sf.\n\nMore games that use a similar driver may also open.
 #. A SINGLE FILE, OF ANY TYPE THE BUILD CAN READ. One card replaces the old FC/NES, SFC/SNES and File
 #. cards: the picker lists every container and the extension decides which loader runs, so a single song
 #. (.spc, .psf / .minipsf) and a cartridge image (.nes, .sfc / .smc) arrive through the same window. Image
