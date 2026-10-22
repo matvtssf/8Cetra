@@ -52,6 +52,9 @@ These six answers are now requirements, not questions. Everything below is writt
 * **D5 — targets are the existing output writers only:** `ff4`, `ff5`, `ff6`, `ct` (Chrono Trigger's V4-CT SNES
   target) and `ff7`, `ff8`, `ff9`. No DS/Nitro or SMD/WDS output writers are in scope. Sources with no native
   target default to **`ff9`**.
+  **AMENDED by the user, 2026-10-21 (docs/122 §122.0 decision block):** an **`ffx` output driver exporting PSF2
+  joins the target set** (eighth writer; data-only — container + BGM + WD, driver binary user-supplied), and an
+  FFX/PS2 import defaults to **`ffx`**, not `ff9`. The other non-targets above stand.
 * **D6 — project UI state is optional and non-authoritative** (pane layout, tabs, zoom, selections may be stored
   for convenience; loading must not depend on it).
 
@@ -142,10 +145,10 @@ than the universal centre.
 
 ### 120.4.1 Target capability descriptors
 
-**The target set is fixed (D5):** the seven existing writers — `ff4`, `ff5`, `ff6`, `ct` (SNES AKAO V1/V3/V4/CT)
-and `ff7`, `ff8`, `ff9` (PSX AKAO V1.0/V3.1/V3.2). Every source without a native writer among those defaults to
-**`ff9`**; the descriptor layer exists so cross-target conversion can state its limits, not to add new output
-formats (no DS/Nitro or SMD/WDS output is planned).
+**The target set is fixed (D5, as amended 2026-10-21):** the seven existing writers — `ff4`, `ff5`, `ff6`, `ct` (SNES AKAO V1/V3/V4/CT)
+and `ff7`, `ff8`, `ff9` (PSX AKAO V1.0/V3.1/V3.2) — **plus `ffx` (PSF2 output, user decision in docs/122)**. Every source without a native writer among those defaults to
+**`ff9`** (FFX/PS2 sources default to their native `ffx`); the descriptor layer exists so cross-target conversion can state its limits, not to add new output
+formats on speculation (no DS/Nitro or SMD/WDS output is planned).
 
 Every output driver publishes a versioned descriptor (data, not scattered booleans):
 
@@ -319,9 +322,9 @@ explains the decision.
    Conflict rule: native edits regenerate the hub; hub edits stale the native stream; the export target decides the
    path. **RESOLVED (D3):** the native anchor is always kept and existing samples are never replaced by an edit.
    The remaining technical choice is whether the hub mirrors native data or records deltas (H2 decision).
-2. **"Support everything" scope.** **RESOLVED (D5):** targets are the seven existing writers only — `ff4`, `ff5`,
-   `ff6`, `ct` (SNES) and `ff7`, `ff8`, `ff9` (PSX); every other source defaults to `ff9`. The hub still grows on
-   demand and never speculatively.
+2. **"Support everything" scope.** **RESOLVED (D5, amended 2026-10-21):** targets are the seven existing writers plus the **`ffx` PSF2 writer** — `ff4`, `ff5`,
+   `ff6`, `ct` (SNES) and `ff7`, `ff8`, `ff9` (PSX); every other source defaults to `ff9` (FFX defaults to `ffx`). The hub still grows on
+   demand and never speculatively — `ffx` exists because the user asked for it by name (docs/122).
 3. **Effect unit authority.** docs/32's schema is the canonical units; every conversion needs a measured law and an
    error bound. No generic "close enough".
 4. **Control flow / variables.** SMD/WDS and SSEQ carry variable/random/conditional commands. Policy: expand

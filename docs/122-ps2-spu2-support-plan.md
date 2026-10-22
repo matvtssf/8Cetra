@@ -3,7 +3,20 @@
 **Status: PLAN, executed through P0 → see docs/123-ffx-square-ps2-format.md for the completed
 P0 research (opcode table, measured laws, census, voice findings, plan deltas — including the
 correction that core 1 IS used by three songs, and the user's VU-meter button spec which
-supersedes §122.2.6's split shape).** No product code changes accompany this document. It records
+supersedes §122.2.6's split shape).**
+
+**⚠ DECISION CHANGE, the user, 2026-10-21 (this session): PS2 becomes a real OUTPUT target.**
+Verbatim: *"the previous instructions said this was not going to be an output driver, but we
+need to make this an output driver please. So FF10 music importing should target its own FF10
+output driver and we should be able to export to psf2."* This **reverses D5 / §122.2.8 /
+§122.6 item 10 / §122.7's first bullet**: there WILL be an FF10 output driver exporting PSF2,
+and an FFX import targets it by default (ff9 remains an available downsize target with its
+loss ledger). The output writer follows the established data-only pattern (docs/65 FF8): the
+app emits the PSF2 **container + BGM + WD + psf2.ini** and takes the **driver binary
+(`ffx.psf2lib`) from the user's own fixture set**, never shipping or emitting it. Encoder
+shape and costing live in docs/123 §123.8 item 9; the phase table below has been updated.
+
+**No product code changes accompany this document.** It records
 the user's request
 (2026-10-21), the measured state of the FFX fixtures and the PSF-SPU-Player oracle, the architecture
 changes PS2 support needs, the research method that must precede them, and a phase plan.
@@ -143,11 +156,23 @@ SPU-ADPCM samples; diagnostics for every approximated/dropped command) → sessi
 this source. Open/Song List filters for `.minipsf2`/`.psf2`; id `ffx` (game-style ids like the other PSX/PS2
 rounds); default output target ff9 per D5.
 
-### 122.2.8 Output
+### 122.2.8 Output — REVERSED 2026-10-21: there IS a PSF2 writer
 
-No new writer. FFX → `ff9` downsizes 48→24 voices (allocation/merging/dropping counted), trims the bank to
-the target's 448 KB profile where necessary, and emits a loss ledger. FF4/5/6 targets are not sensible for FFX
-(8 voices); they remain available with a loud ledger.
+~~No new writer. FFX → `ff9` downsizes 48→24 voices (allocation/merging/dropping counted), trims the bank to
+the target's 448 KB profile where necessary, and emits a loss ledger.~~ — **the user made PS2 an output
+target (see the decision block at the top).** The output family is:
+
+* **`ffx` output driver (new, P4)**: model → SquarePS2 **BGM** (encoder over the 128-opcode
+  table in docs/123 §123.3 — every FFX-used opcode has a measured width and effect law) +
+  model → **WD** bank (regions/samples; samples are SPU-ADPCM with 16-zero delimiters, so a
+  PS1 sample collection transcodes near-identity) + a **PSF2 container writer** (the same
+  layout `scratch/ps2/psf2tool.py` already rebuilds). The **driver binary is user-supplied**:
+  the exporter resolves `ffx.psf2lib` from the source fixture folder / a configured path,
+  exactly like FF8's data-only overlay + user-supplied `ff8.psflib` (docs/65) — this
+  repository never emits Sony/Square code.
+* **Default target for an FFX import = `ffx` (PSF2)**; `ff9` stays available as the 24-voice
+  downsize target with its loss ledger (48→24, bank trim, counted drops), as do FF4/5/6 with
+  a loud ledger.
 
 ## 122.3 Research first (P0) — map the opcodes with the PSF-SPU-Player as oracle
 
@@ -191,7 +216,7 @@ external binary; never launch the GUI players.
 | **P1** | Session **HardwareProfile** abstraction (PS1/PS2), Player 48 voices/two cores/2 MB/48 kHz behaviour, 64-track model ceiling, bank numbers, VU 48 split + ARAM profile, effect-lane capacity | L | P0 (profile laws) | A PS2 session can play a test bank at 48 voices/2 MB; PS1 sessions unchanged (gates); VU screenshot shows two rows |
 | **P2** | PSF2 loader; FFX input driver (BGM→model, WD→bank, samples→SPU-ADPCM, bank ids, effects, diagnostics); open/Song List; default ff9 | L | P0, P1 | 92/92 songs import with measured counts; playback non-silent; corpus census matches P0 |
 | **P3** | Effects/fidelity: map the measured laws into model cues; new typed nodes/tabs only where docs/114 rules require; reverb/ADSR; oracle-parity tests | M | P1, P2 | Oracle trace parity within stated tolerance; effect lanes/nodes verified; en+ja |
-| **P4** | Cross-target: FFX→ff9 downsizing (48→24 voices, bank trimming, allocation/merge/drop) + loss ledger; no PS2 writer | M | P2 | Export→re-import non-silent; per-song ledger; documented losses |
+| **P4** | Output (both writers): **`ffx` PSF2 writer** — BGM encoder (docs/123 opcode table), WD encoder, PSF2 container writer, user-supplied `ffx.psf2lib` resolution, FFX→PSF2 round-trip vs the oracle; **and** FFX→ff9 downsizing (48→24 voices, bank trimming, allocation/merge/drop) + loss ledger | L | P2, P1 | Export→re-import non-silent for BOTH targets; PSF2 export plays in the oracle with parity to the source; per-song ledgers; documented losses |
 | **P5** | Hardening: corpus gates, performance (48 voices/2 MB/64 tracks realtime), memory, docs/STATE, package if asked | M | P1–P4 | Full verification bar below |
 
 P0/P1 can run in the same round; P2 depends on both. Expected to span several rounds ("this might take a
@@ -234,11 +259,12 @@ while") — each phase is independently verifiable and committed.
    divider at wide sizes); native 48k session vs resample; whether the PS2 profile should be selectable on any
    song (e.g. cross-playing) or only on PS2 imports; and whether a PS2 **output** writer ever joins the target
    list (currently no, D5).
-10. **No PS2 output target.** PS2 support is playback hardware + input until the user says otherwise.
+10. ~~**No PS2 output target.**~~ **REVERSED by the user, 2026-10-21** (decision block at the top):
+    PS2 IS an output target; an FF10 output driver exports PSF2 (§122.2.8, docs/123 §123.8 item 9).
 
 ## 122.7 Non-goals
 
-* No PS2 output writer, no other PS2 games in the first round (FFX only; the profile is reusable later).
+* ~~No PS2 output writer~~ **reversed 2026-10-21** (§122.2.8); no other PS2 games in the first round (FFX only; the profile is reusable later).
 * No emulator in the product; the oracle stays external.
 * No XA/CD streamed audio, no 2SF-style ARM/IOP code execution in the app — we decode data, not run the game.
 * No real-time cross-profile conversion; downsizing is a bake with a ledger.

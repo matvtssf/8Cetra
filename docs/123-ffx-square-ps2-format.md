@@ -307,6 +307,24 @@ address); the trace tool's own C-side decoder stays PS1-only by design.
    (table + laws + census + voice findings + synthetic proofs). P2's import driver now has
    complete widths for every opcode FFX uses (incl. 0x28 varlen and the 0-operand pair
    0x29/0x41) — no import-blocking unknowns remain.
+9. **OUTPUT DECISION REVERSED (the user, 2026-10-21, this session): PS2 IS an output
+   target.** *"FF10 music importing should target its own FF10 output driver and we should be
+   able to export to psf2."* Plan 122's D5/"no PS2 writer" is superseded (122 §122.0 decision
+   block, §122.2.8 rewritten, P4 row updated). Concretely for costing:
+   * **New `ffx` output driver (P4, size L)**: a **BGM encoder** over §123's 128-opcode table
+     (every FFX-used op has width + measured law — the encoder's contract; varlen deltas,
+     sequential sized tracks, `+0x10` length, header fields), a **WD encoder** (region records
+     as §123.5; samples are SPU-ADPCM — a PS1 collection transcodes near-identity, 16-zero
+     delimiters between samples), and a **PSF2 container writer** (the exact layout
+     `scratch/ps2/psf2tool.py` already round-trip-proved byte-identical to the oracle).
+   * **Driver binary stays user-supplied**: exporter resolves `ffx.psf2lib` beside the source
+     fixtures / configured path (FF8's data-only pattern, docs/65) — never emitted, never
+     committed (D9).
+   * **Default output target of an FFX import becomes `ffx`** (was `ff9` per D5); ff9 remains
+     the downsize target with its ledger.
+   * **Verification bar for P4 gains**: exported PSF2 plays in the PSF-SPU-Player oracle,
+     register/voice parity against the source song within stated tolerance (the P0 traces are
+     the baseline), and re-import through our own P2 loader.
 
 ## 123.9 Open questions ([U])
 
