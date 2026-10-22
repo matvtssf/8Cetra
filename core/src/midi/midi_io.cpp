@@ -377,7 +377,7 @@ bool importMidi(const std::string& path,
   outSeq = codec::akao::Sequence{};
   outSeq.ppqn = codec::akao::kPpqn;
   outSeq.reverbType = 1;  // Studio Small (standard FF7 reverb preset)
-  outSeq.tracks.resize(codec::akao::kMaxTracks);  // Allocate up to 24 tracks
+  outSeq.tracks.resize(codec::akao::kMaxModelTracks);  // Model-wide ceiling (64; MIDI is not AKAO-format-bound)
 
   std::size_t pos = 14;
 
@@ -388,7 +388,7 @@ bool importMidi(const std::string& path,
     std::uint8_t velocity = 64;
   };
 
-  std::array<std::optional<SoundingNote>, codec::akao::kMaxTracks> trackSounding{};
+  std::array<std::optional<SoundingNote>, codec::akao::kMaxModelTracks> trackSounding{};
   std::vector<int> channelTracks[16];
   for (int c = 0; c < 16; ++c) {
     channelTracks[c].push_back(c);
@@ -522,8 +522,8 @@ bool importMidi(const std::string& path,
           }
         }
 
-        // 2. If all assigned tracks are busy, allocate a new track up to 24 tracks total
-        if (chosenTrack == -1 && totalAllocatedTracks < codec::akao::kMaxTracks) {
+        // 2. If all assigned tracks are busy, allocate a new track up to the model ceiling (64)
+        if (chosenTrack == -1 && totalAllocatedTracks < codec::akao::kMaxModelTracks) {
           chosenTrack = totalAllocatedTracks++;
           channelTracks[ch].push_back(chosenTrack);
 
@@ -663,7 +663,7 @@ bool importMidi(const std::string& path,
   }
 
   // Flush any lingering unclosed notes with a default duration of 24 ticks
-  for (int trk = 0; trk < codec::akao::kMaxTracks; ++trk) {
+  for (int trk = 0; trk < codec::akao::kMaxModelTracks; ++trk) {
     if (trackSounding[trk]) {
       codec::akao::Event noteEv;
       noteEv.tick = trackSounding[trk]->startTick;

@@ -7762,7 +7762,8 @@ void MainWindow::onDriverChange(const QString& driverId) {
   // Export dialog is seeded from this id), which is the whole point of choosing the output driver.
   psfOutputDriverId_ = picked;
   // A STATIC TARGET CANNOT HOLD A KEPT-TRACK MODEL, AND MUST SAY SO. An FF8/FF9 import now keeps every
-  // part (up to the model's 32-track ceiling) because those drivers allocate voices dynamically (docs/86);
+  // part (up to the dynamic V3 writer's 32; the model itself holds 64 since the PS2/FFX ceiling) because
+  // those drivers allocate voices dynamically (docs/86);
   // the FF7 driver sounds one static channel per track over 24 voices, so a 26- or 32-track song switched to
   // FF7 output would play only its first 24 parts (the Player clamps), and the FF7 export refuses it. Letting
   // that read as "some tracks are silent" is the kind of unexplained loss this project reports instead.
