@@ -1099,7 +1099,7 @@ per-key counts are in `opcodes.csv` rows 0x00–0x7F.
 | `D0` | ATTACK | u8 0..127 | envelope attack rate; **127 = fastest (one 5.2 ms step)**. | 0 | 0 | 541 | 56 | `0xAD` = measured-time rate (127→23, 0→66) (§5.6) | C(NS,GS,LE,VT,SDK) M |
 | `D1` | DECAY | u8 0..127 | envelope decay rate; **127 = fastest**. | 0 | 0 | 534 | 56 | `0xAE`+`0xAF` chosen as a PAIR against the measured decay time (§5.6) | C(NS,GS,LE,VT,SDK) M |
 | `D2` | SUSTAIN | u8 0..127 | envelope sustain **level** (amplitude = `(D2/127)²`); 127 = full. GBATEK's SSEQ page says "sustain rate" — the SDK source stores `envSustain` and uses it as the decay target, so the page's label is the outlier [C(NS,GS,LE,VT,SDK)]. | 0 | 0 | 534 | 56 | `0xAF` = square-level nibble (64→3, 127→15) | C(NS,GS,LE,VT,SDK) M |
-| `D3` | RELEASE | u8 0..127 | envelope release rate; **127 = fastest (10.4 ms)**, not longest. | 0 | 0 | 543 | 56 | `0xB2` = measured-time shift (110→13, 118→12, 127→5) (§5.6) | C(NS,GS,LE,VT,SDK) M |
+| `D3` | RELEASE | u8 0..127 | envelope release rate; **127 = fastest (10.4 ms)**, not longest. | 0 | 0 | 543 | 56 | `0xB2` = shift anchored at the release's **-40 dB** time (110→12, 118→11, 127→5); re-stated after every `0xA1` because the track envelope outlives a DS program change (§5.6, §8.6) | C(NS,GS,LE,VT,SDK) M |
 | `D4` | LOOPSTART | u8 count (0 = infinite) | set the track loop start; `0xFC` jumps back here. All 13 corpus uses are operand 0 (infinite). | 13 | 0 | 0 | 4 | `0xC8` LoopStart + the tick/loop point | C(GB,NS,GS,LE,VT) M |
 | `D5` | EXPRESSION | u8 0..127 | second (expression) volume; combined percentage = `(VOL/127)^2 · (D5/127)^2` per NitroStudio; MIDI CC11 equivalent. | 750 | 0 | 20,672 | 94 | `0xA8` = `round(127·L2(D5)·L3(velocity))` | C(GB,NS,GS,LE,VT) M |
 | `D6` | PRINTVAR | u8 variable | debug print of a local variable. **Never used.** | 0 | 0 | 0 | 0 | dropped (report only if seen) | C(GB,NS,GS,LE,VT) M=0 |
@@ -1307,14 +1307,25 @@ code is the one whose segment time — measured through this project's own SPU m
 | attack 0 | 8.6 s | `0xAD` 66 | 8.3 s | |
 | decay 127 / sustain 127 | 0 ms | `0xAE` 0, `0xAF` 15 | 0 ms | hold at full |
 | decay 0 / sustain 0 | 482 s | `0xAE` 15, `0xAF` 15 | hold | DS decay 0 is a hold (0.2 %/s); the PS1 cannot express it, reported |
-| release 118 | 505 ms | `0xB2` 12 | 505 ms | |
-| release 110 | 1,005 ms | `0xB2` 13 | 1,010 ms | every FF4 track |
-| release 100 | 1,636 ms | `0xB2` 14 | 2,019 ms | |
-| release 64 | 3,923 ms | `0xB2` 15 | 4,039 ms | |
-| release 36 | 6.6 s | `0xB2` 16 | 8.1 s | FF4's slowest use |
-| release 0 | 482 s | `0xB2` 22 | 517 s | |
+| release 118 | 505 ms full-scale, **279 ms to -40 dB** | `0xB2` 11 | 245 ms to -40 dB | |
+| release 110 | 1,005 ms full-scale, **556 ms to -40 dB** | `0xB2` 12 | 490 ms to -40 dB | every FF4 track |
+| release 100 | 1,636 ms, **905 ms to -40 dB** | `0xB2` 13 | 980 ms to -40 dB | |
+| release 64 | 3,923 ms, **2,170 ms to -40 dB** | `0xB2` 14 | 1,960 ms to -40 dB | |
+| release 36 | 6.6 s, **3.65 s to -40 dB** | `0xB2` 15 | 3,920 ms to -40 dB | FF4's slowest use |
+| release 0 | 482 s, **267 s to -40 dB** | `0xB2` 21 | 251 s to -40 dB | |
 | sustain 64 | amplitude 25 % | `0xAF` 3 | 25 % | square level |
 | sustain 127 | full | `0xAF` 15 | full | |
+
+**The release is anchored at -40 dB, not at "Off"** (the user's second follow-up, 2026-10-21: "the
+release is just a bit too long"). The DS envelope runs linearly in dB over its whole 72.3 dB range, so its
+-40 dB point is at 40/72.3 = 55% of its full-scale time. The PS1 release does not: it reaches -40 dB at
+97% of its Off time (shift 13: -20 dB at 713 ms, -40 dB at 980 ms, Off at 1010 ms), because the last
+20 dB of its exponential ramp pass in a few tens of ms. Mapping DS full-scale times onto PS1 Off times
+therefore made every audible tail 1.4-1.8x too long (release 110: 980 ms to -40 dB where the DS takes
+556 ms); anchoring both sides at -40 dB lands it at 490 ms and keeps the worst time ratio over all 128
+release bytes at **1.41x**. The second measured table is `kPsxReleaseShiftDb40Ms` in
+`nds_envelope.h` (`scratch/nds/lead/psx_release_db_probe.cpp` produced it); the Off-time table is kept
+beside it as the record.
 
 **The first version of this section got it wrong**, and it is kept here as the record: it mapped the code
 positions linearly (`0xAD = 127-D0`, `0xAE = (127-D1)·15/127`, `0xB2 = (127-D3)·31/127`) and argued that
@@ -1329,12 +1340,28 @@ the level it stops at.
 What remains approximate, and is reported: a DS decay slower than the PS1's slowest field (3.3 s) is a
 **hold at full** when it would take more than 4× that (the DS decay byte 0 is a hold; `stats.adsrSaturated`
 counts these); a genuinely slow decay between 3.3 s and 13.2 s takes the slowest field and the real sustain
-floor; and a quiet note's release is matched on full-scale time, so it rings a little longer than the DS
-envelope would (the extra attenuation terms are only a few dB of the 90 dB envelope). Release width is
-still a trap: the model event's operand is a 7-bit byte but the SPU field is 5 bits (`releaseRate & 0x1F`),
-so the conversion writes 0..31; 32..127 would alias (32 → 0, an instantaneous release) [C]. FF4 is the
-**only** corpus user of `D0`–`D3` (all 56 songs, ~540 events each), so this path is exercised by real data
-exactly once in the three sets — and it is the set the user heard.
+floor; and the release is matched at ONE dB point (-40 dB), so the last few dB of a tail taper slightly
+faster than the DS's linear ramp (worst time ratio over all 128 release bytes: 1.41x — the anchor choice is
+what the user's "a bit too long" report changed). Release width is still a trap: the model event's operand
+is a 7-bit byte but the SPU field is 5 bits (`releaseRate & 0x1F`), so the conversion writes 0..31; 32..127
+would alias (32 → 0, an instantaneous release) [C]. FF4 is the **only** corpus user of `D0`–`D3` (all 56
+songs, ~540 events each), so this path is exercised by real data exactly once in the three sets — and it is
+the set the user heard.
+
+**A track envelope outlives a program change — the importer has to say so.** The DS keeps `0xD0`–`0xD3` as
+TRACK state: `SND_SetTrackParam` survives `SND_SetTrackProgram`, and at note-on the driver applies the
+instrument's own envelope first and then the track's overrides
+(`SND_ExChannelMain`/`TrackPlayNote`). The model Player does the opposite: a `0xA1` cue **resets the track's
+envelope to the new articulation's fields** (`player.cpp`, `CueKind::Program`: "A program change resets the
+track's envelope to the new articulation's own fields"). NDS key-split and drum songs change program PER NOTE
+(one `0xA1` per resolved `(program, key)` pair, §5.3), so without a correction every such note fell back to
+the BANK articulation's release byte — for FF4 a 10.4 ms click — while notes whose track kept the sequence
+envelope rang for the intended 0.4–1.6 s. That is precisely the user's "some notes getting hard cut instead
+of using the release; if it's the same instrument I would assume it would use the same release". The
+importer therefore re-states the sequence's envelope (the fields it has actually seen) immediately after
+every `0xA1` it emits (`emitTrackEnvelope` in `nds_import.cpp`; counted as `stats.adsrRepushes`). FF4's
+first song issues 752 such program changes, all 752 re-stated. The Player's within-frame cue order
+(Program → Adsr → NoteOn) is what makes the restatement land before the note starts.
 
 **Tempo `0xE1`.** The model's tempo operand is a period: `BPM = period/214.998204` (`akao_effect_map.h:98-114`;
 `player.cpp:447-503`). So:
@@ -2361,3 +2388,104 @@ writer already carries). The bank builder's diagnostics and the importer's repor
 by measured time and count the slow-decay holds (`stats.adsrSaturated`). Docs updated: `docs/77` §5.7
 (vocabulary: `D2` is a square level), `docs/114` §3.6 (no new node kind; ADSR is time-converted), and the
 old "inversion" text survives in §5.6 only as the record of what was wrong.
+
+> **Superseded on the same day for the release anchor.** The Off-time matching in this section was measured
+> and is kept, but matching at "Off" left the audible part of every tail 1.4–1.8× too long on real hardware
+> (the user's next report). §8.8 replaces the release anchor with the -40 dB point; the measured tables and
+> the falsifiable end-to-end tail test are still in `nds_envelope.h` / `tests/nds_import`.
+
+### 8.7 The Song Info note is a sentence again (follow-up, 2026-10-21)
+
+**What the user saw.** The round's Import Note row (the pane's "Music this file does not contain") had been
+filled with the driver's ENTIRE diagnostics vector, which for an NDS import is ~18 technical lines (bank
+ARAM budget, encoder SNR, loop grid, every effect tally). The user's words: "what's with that novel in the
+notes section? :)". The row is one sentence by contract; the dump made it unreadable and pushed the page
+around.
+
+**Where the text comes from and how it is selected.** `SongFacts::importNote` carries the full driver report
+(it is what `psfinfo --nds-import` prints). The pane now renders `compactImportNote()`
+(`ui/song_panel.cpp`): one line, picked from the report by a three-tier vocabulary the drivers already use
+for their user-facing sentences (docs/83):
+1. the music itself is incomplete — `TRUNCATED`, `WARNING`, "not in the sequence", "does not contain",
+   "cannot be played";
+2. the mix cannot be reproduced exactly — "no reverb", `dry`, "cannot be represented", `approximated`,
+   "not carried", `reported`;
+3. tallies and conversions — `dropped`, "NOT followed", "will not", "does not".
+
+The first line matching the strongest tier wins (so FF6's `$FC` truncation outranks its echo caveat, which
+in turn outranks a conversion tally); a driver with none falls back to its first line. The sentence is
+capped at 260 characters without splitting a word, and the COMPLETE report is the label's tooltip, so
+nothing is lost and the row stays a row.
+
+**The NDS importer's first line is the human contract.** It now prepends:
+
+    NDS: 7 tracks, 1740 notes imported intact, nothing dropped; dry by design (no DS reverb - add one in
+    DSP Reverb); rates converted by measured time
+
+146 characters, and the sentence the row shows. The technical report follows unchanged (18 lines).
+
+**Evidence.** Looks, not just tests: the Song Info page is captured for an NDS song (one 4-line note where
+the row used to be a 25-line wall, the page's card now ends at "Channel Allocation Rule" instead of running
+off the fold) and for FF6 `116 The Phantom Train` (the TRUNCATED sentence is the one shown, proving the
+tiering). `tests/nds_import` 136/136, five of them pinning the note as data: the first diagnostic is the
+one-line note, it says the import is dry, it is ≤340 chars, the full report is still behind it at 18 lines,
+and the dry-by-design sentence is present for the pane's selector. No locale key changed, no new dialog.
+
+### 8.8 Baron's theme: the tail taper, the per-note program change, and the key maps (follow-up 2, 2026-10-21)
+
+The user listened to FF4 `104 Baron` and reported three things at once: the release is "just a bit too
+long from what I can hear in the real hardware playback", "some notes getting hard cut instead of using the
+release — if it's the same instrument I would assume it would use the same release", and the Instruments
+section "isn't showing the key maps with the samples". They are three different defects and all three are
+fixed here; the measurements are in `tests/nds_import` (now 150 checks) and the screenshots.
+
+**(1) The release was anchored at the wrong end of the curve.** §8.6's measured-time conversion matched the
+PS1 release's **Off** time to the DS's full-scale time. The DS envelope's amplitude ramp is linear in dB
+over 72.3 dB, so its -40 dB point is at 40/72.3 = 55% of that time; the PS1 release reaches -40 dB at 97%
+of its Off time (shift 13: -20 dB at 713 ms, -40 dB at 980 ms, Off at 1010 ms) and spends only tens of ms in
+its last 20 dB. Matching Off times therefore stretched the audible part of every tail 1.4–1.8× — exactly
+"just a bit too long". The conversion now anchors both sides at **-40 dB**
+(`kPsxReleaseShiftDb40Ms` + `releaseDb40Ms` in `nds_envelope.h`, measured by
+`scratch/nds/lead/psx_release_db_probe.cpp`): release 110 → PS1 shift 12 (490 ms to -40 dB against the DS's
+556 ms), 118 → 11, 100 → 13, 127 → 5, 0 → 21. Baron's tracks use D3 = 100/110/115/120, so they now taper at
+roughly 1.0 s, 0.5 s, 0.5 s and 0.25 s of audible tail instead of 2.0/1.0/1.0/0.5 s. Worst time ratio over
+all 128 release bytes: 1.41×.
+
+**(2) The per-note program change reset the track envelope.** A DS track's `0xD0`–`0xD3` are track state that
+survive an instrument change, and at note-on the driver applies the instrument's envelope and then the
+track's overrides. The model Player resets a track's envelope on a program change (`CueKind::Program`), and
+NDS key-split/drum songs emit one `0xA1` per `(program, key)` pair, so most notes fell back to the BANK
+articulation's release: for FF4's bank that is a 10.4 ms click on some instruments while others kept the
+intended 1 s release — the "hard cut, same instrument should use the same release" inconsistency, heard as a
+per-instrument lottery. The importer now re-states the sequence's envelope fields right after every `0xA1` it
+emits (`emitTrackEnvelope`; counted `stats.adsrRepushes`, 752 for FF4's first song, and every one of the 752
+has a `0xB2` at the same tick before its note). `tests/nds_import` renders BOTH cases through the real Player
+and the song's own bank: without the restatement the tail is 5 ms, with it 440 ms — so the check cannot pass
+if the importer stops re-stating.
+
+**(3) The Instruments pane had no key map because the source set carried no regions.** `importNds` built one
+`SourceInstrument` per `(bankRecordId, program)` with a label but no `regions`, and the pane's key-map
+section therefore showed its "no key map: the assigned samples cover the whole keyboard" hint. The SBNK
+region data already existed in the builder's transcode facts; `NdsTranscodedSample` now carries the resolved
+region's `keyLow`/`keyHigh` and the importer fills `SourceInstrument::regions` (key range → transcode
+sample id, ordered low key first) plus `SourceInstrumentSet::drums` for drum kits. The pane now draws the
+strips with SAMPLE / LOW KEY / HIGH KEY, and the list names the kind ("key-split (bank 3 program 2)",
+"drum kit (bank 69 program 10)").
+
+**Independent check of the parse, not just of the product's own data.** `psfinfo --nds-instruments <file>`
+prints exactly what the pane draws (instrument, regions, and each region's source wave type/WAR/wave/host
+key). `scratch/nds/lead/crosscheck_keymaps.py` re-parses the raw SDAT/SBNK bytes for the song's bank record
+and requires every imported region to be a real raw region with the same key range and SWAV index:
+FF4 Baron **11/11 regions**, FF3 Prelude **26/26**, CT Battle 1 **17 of the 50 regions its banks hold**
+(only regions the song actually plays are transcoded — an unplayed region has no sample to point at; that
+is the named limit, printed as coverage). The sample→key routing is a baked per-note `0xA1`, so this check
+also proves the FF9 export receives the right program per key: the round-trip test (§8.3) still renders.
+
+**The visual evidence.** `scratch/nds/shots/instr-baron-keys.png` (FF4: 4 instruments, 2/1/4/4 strips,
+SAMPLE 000/001, range 0..51 / 52..127 …), `instr-ff3-keys.png` (FF3: six strips 0..62, 63..64, 65..67,
+68..69, 70..71, 72..127 matching the raw range table byte for byte) and `instr-ct-keys.png` (CT: sample,
+drum-kit and key-split rows in one list).
+
+**Verification.** `ctest --test-dir build-ui` 144/144 (nds_import 150/150, 27 of them ADSR/envelope/key-map
+contracts with falsifiability checks on all three), full build zero warnings, `--ui-strings` 77/77 en+ja,
+`--selftest-*` 15/15, FF9 export round trip still renders. Commits: (see §8.1).

@@ -1437,4 +1437,25 @@ import and the bank builder). FF4's release byte 110 goes from PS1 shift 4 (5.4 
 (1,009.7 ms; the DS law says 1,005.4 ms), and a note rendered through the Player and the song's own bank
 now rings **697 ms** to -40 dB where it rang 2 ms. `tests/nds_import` pins the anchors, the monotone
 time-ratio (worst 1.40x over all 128 release bytes) and that end-to-end tail; docs/121 §5.6/§8.6 record the
-law and the correction, docs/77 §5.7 and docs/114 §3.6 were updated.
+law and the correction, docs/77 §5.7 and docs/114 §3.6 were updated. The Song Info Import Note had been flooded with the whole diagnostics vector; it now renders one warning sentence selected from the report (first musical line, capped) with the full report on the row's tooltip, and the NDS importer prepends a human summary line (7 tracks / 1740 notes intact, dry by design, rates approximated by measured time). tests/nds_import pins the note as data (136/136).
+
+**Follow-up 2 (2026-10-21, FF4 Baron's theme): the tail taper, the per-note program change, the key maps.**
+Three reports, three different defects, all fixed. **(1) The release was a bit too long** because the
+measured-time conversion matched the PS1 release's "Off" time to the DS full-scale time; the PS1 release
+reaches -40 dB at 97% of its Off time while the DS's dB-linear ramp reaches it at 55%, so the audible tail
+was 1.4-1.8x too long. The anchor is now the -40 dB point on both sides (`kPsxReleaseShiftDb40Ms` /
+`releaseDb40Ms`): release 110 -> PS1 shift 12 (490 ms at -40 dB vs the DS's 556 ms), 118 -> 11, 100 -> 13;
+worst ratio over all 128 bytes 1.41x. **(2) Notes of the same instrument were cut** because the DS keeps a
+track's `0xD0..0xD3` across an instrument change while the model Player resets a track's envelope at
+`0xA1`; NDS key-split/drum songs emit one `0xA1` per `(program, key)`, so most notes took the BANK
+articulation's release (FF4: a 10.4 ms click for some instruments, 1 s for others). The importer now
+re-states the sequence's envelope fields after every program change it emits (`stats.adsrRepushes`, 752 for
+FF4's first song); the Player test measures 5 ms without the restatement vs 440 ms with it. **(3) The
+Instruments pane had no key map** because the imported source instrument set carried no regions; the
+transcode facts now carry the SBNK region's key range and the importer fills `SourceInstrument::regions`
+(and `SourceInstrumentSet::drums` for kits), so the pane draws SAMPLE / LOW KEY / HIGH KEY strips. The
+parse itself was cross-checked against the raw SBNK bytes (`psfinfo --nds-instruments` + a scratch
+re-parser): FF4 Baron 11/11 regions exact, FF3 Prelude 26/26, CT Battle 1 17 of 50 (only the regions that
+song plays are transcoded - named limit). Verified: ctest 144/144 (nds_import 150/150), `--ui-strings`
+77/77 en+ja, `--selftest-*` 15/15, screenshots `scratch/nds/shots/instr-baron-keys.png`,
+`instr-ff3-keys.png`, `instr-ct-keys.png`. docs/121 §5.6/§8.8.
