@@ -1663,6 +1663,11 @@ Result<NdsBankBuild> buildNdsBank(const Sdat& sdat, std::span<const NdsProgramUs
     }
   }
 
+  // ARTICULATIONS WHOSE DS DECAY IS A HOLD (docs/121 §5.6): the DS decay byte 0 is 0.2%/s, slower than
+  // any PS1 decay field, so the envelope is mapped to a hold at full level. Counted so the import report
+  // can say how many instrument envelopes took that approximation instead of hiding it.
+  int heldDecayArticulations = 0;
+
   for (std::size_t u = 0; u < uses.size(); ++u) {
     ResolvedUse& use = resolved[u];
     if (!use.ok) continue;
@@ -1816,6 +1821,9 @@ Result<NdsBankBuild> buildNdsBank(const Sdat& sdat, std::span<const NdsProgramUs
     articulation.spuStart = slot.spuStart;
     articulation.spuLoop = slot.spuLoop;
     const std::array<std::uint8_t, 8> fields = dsEnvelopeFields(use.region);
+    if (codec::nds::decaySustain(use.region.decay, use.region.sustain).saturated) {
+      ++heldDecayArticulations;
+    }
     articulation.adsrFields = fields;
     articulation.adsr = play::adsrFromFields(fields.data());
     articulation.unityKey = use.silent ? use.region.note : slot.encoded.unityKey;
@@ -2040,6 +2048,13 @@ Result<NdsBankBuild> buildNdsBank(const Sdat& sdat, std::span<const NdsProgramUs
                                                  : build.bank.articulations.size() - 1) +
                               " (programMapIsPerSong; the importer bakes a 0xA1 per resolved "
                               "(program, key) pair)");
+  if (heldDecayArticulations > 0) {
+    build.diagnostics.push_back(
+        "envelope: " + std::to_string(heldDecayArticulations) +
+        " articulation(s) have a DS decay slower than any PS1 decay field (the DS decay byte 0 is a hold, "
+        "0.2%/s) and are mapped to a hold at full level; the sequence's own 0xD1/0xD2 override them where "
+        "it sets them (docs/121 §5.6)");
+  }
   return result;
 }
 
