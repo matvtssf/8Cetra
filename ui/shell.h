@@ -640,6 +640,13 @@ class MainWindow : public QMainWindow {
   bool openNinSpcSpc(std::vector<std::uint8_t>& bytes, QString* error, const QString& label,
                      bool fromRom);
 
+  // THE SUZUKI ROUTE (docs/134): Seiken Densetsu 3 / Super Mario RPG snapshots. Same shape as
+  // the N-SPC route: the document is the source-byte model (`SourceDriver::SuzukiSnes`),
+  // playback bridges at load time through `suzukiToAkao`, and the default output target is the
+  // same-id pending stub (`sd3`/`smrpg`) until the Phase C native writers land.
+  bool openSuzukiSpc(std::vector<std::uint8_t>& bytes, QString* error, const QString& label,
+                     bool fromRom);
+
   // WHAT THE LAST FF5 IMPORT ACTUALLY LOADED, as printable lines.
   //
   // The FF4 and NES imports both have a report for exactly this reason (`snesImportReport`,
@@ -1693,6 +1700,11 @@ class MainWindow : public QMainWindow {
   // N-SPC document re-bridges through them without re-decoding.
   std::vector<std::int32_t> snesNinSpcProgramMap_;
   std::vector<std::int32_t> snesNinSpcSlotMap_;
+  // THE SUZUKI SESSION TABLES (docs/134 section 6): the BANK's true row maps (programs and kit
+  // note indices), which the Suzuki playback bridge's stored options point at — same ownership
+  // rule as the N-SPC pair above.
+  std::vector<std::int32_t> snesSuzukiProgramMap_;
+  std::vector<std::int32_t> snesSuzukiKitMap_;
   // When true the mapping modal is skipped and the scorer's suggestions are used directly. Set by
   // `openSnesSongForCheck(..., autoMap = true)`; false everywhere else, so a click still asks.
   bool snesAutoMap_ = false;

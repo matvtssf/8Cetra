@@ -1228,6 +1228,26 @@ bool Playback::load(const akseq::codec::akao::Sequence& seq, const std::vector<s
     }
   }
 
+  // ---- THE SUZUKI PLAYBACK BRIDGE (docs/134 section 6) ---------------------------------------------
+  //
+  // The same seam as the N-SPC block above, for `SourceDriver::SuzukiSnes` documents: the
+  // Player speaks the AKAO-shaped model, so `suzukiToAkao` produces the PLAYBACK COPY and its
+  // tally is appended to the same diagnostics channel. The DOCUMENT is untouched. Each bridge
+  // fires only for its own driver id, so neither can convert the other family's song.
+  if (suzukiBridge_.has_value()) {
+    const akseq::codec::akao::Sequence& source =
+        playbackSequence_ != nullptr ? *playbackSequence_ : seq;
+    if (source.driver == akseq::codec::akao::SourceDriver::SuzukiSnes) {
+      akseq::codec::snes::SuzukiTargetSong bridged =
+          akseq::codec::snes::suzukiToAkao(source, *suzukiBridge_);
+      if (!bridged.sequence.tracks.empty()) {
+        suzukiBridgeTally_ = std::move(bridged.tally);
+        playbackSequence_ =
+            std::make_shared<const akseq::codec::akao::Sequence>(std::move(bridged.sequence));
+      }
+    }
+  }
+
   player_ = std::make_unique<akseq::play::Player>(
       playbackSequence_ != nullptr ? *playbackSequence_ : seq, options);
   renderTarget_.self = this;

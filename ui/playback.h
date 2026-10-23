@@ -20,6 +20,7 @@
 
 #include "akseq/codec/akao/akao_seq.h"
 #include "akseq/codec/snes/ninspc_to_akao.h"
+#include "akseq/codec/snes/suzuki_to_akao.h"
 #include "akseq/config/driver.h"
 #include "akseq/play/akao_bank.h"
 #include "akseq/play/player.h"
@@ -201,6 +202,17 @@ class Playback {
   // What the last load's bridge decided, named (the tally channel; empty when none ran).
   [[nodiscard]] const std::vector<std::string>& ninspcBridgeTally() const {
     return ninspcBridgeTally_;
+  }
+  // THE SUZUKI BRIDGE OPTIONS (docs/134 section 6). Identical contract to the N-SPC pair
+  // above, for `SourceDriver::SuzukiSnes` documents and `suzukiToAkao`. Each bridge only fires
+  // for ITS OWN driver id, so a stale option from the other family can never convert a song it
+  // was not built for.
+  void setSuzukiBridge(const akseq::codec::snes::SuzukiTargetOptions& options) {
+    suzukiBridge_ = options;
+  }
+  void clearSuzukiBridge() { suzukiBridge_.reset(); }
+  [[nodiscard]] const std::vector<std::string>& suzukiBridgeTally() const {
+    return suzukiBridgeTally_;
   }
   // The prepared sequence's track count (0 when the Player was built from the caller's sequence unchanged)
   // and the bank's articulation count. Read by a check so "the bake ran" is a number rather than an
@@ -634,6 +646,8 @@ class Playback {
   std::string playbackSourceDriverId_ = "ff7";
   std::optional<akseq::codec::snes::NinSpcTargetOptions> ninSpcBridge_;
   std::vector<std::string> ninspcBridgeTally_;
+  std::optional<akseq::codec::snes::SuzukiTargetOptions> suzukiBridge_;
+  std::vector<std::string> suzukiBridgeTally_;
   // THE PREPARED COPY HANDED TO THE PLAYER, when the target needed one (a SNES writer). Null for
   // ff7/ff8/ff9, whose Player is built from the caller's sequence exactly as before - that is what keeps
   // the PS1 paths byte-identical.
