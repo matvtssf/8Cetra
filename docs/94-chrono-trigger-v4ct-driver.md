@@ -653,12 +653,25 @@ wraps for large |S| (e.g. +78 semitones), while the converter's model uses `P0*2
 larger for +78 and never wraps). Also measured: `P0` for virtual note 59 is **5056**, exactly `$06BD`'s
 output for A=59 with scale 60 (`60*0x10 + 0x1000`), so the base-pitch side of the model is already right.
 
-**Open (named, not hand-waved):** a hand-emulation of `$06BD` predicts 0xFA80/0xF200-ish targets for A=137
-while the measured end accumulator is 64255/64256 — one operand-flow detail of the routine is still
-uncertain. The decisive instrument is a small SPC700 interpreter for the ~35 opcodes these routines use,
-run against the captured cells; `scratch/lead/lavos_music_c8_FINDINGS.md` carries the full disassembly, the
-captures, the numbers, and the implementation plan (converter/player target arithmetic + 14-bit write wrap,
-then the Lavos A/B and audio check).
+**SETTLED the next round (2026-10-23, commit `65abcc4`), and the hand decode above is superseded.** A small
+SPC700 interpreter (`scratch/lead/spc700_mini.py`, built from the emulator's own opcode tables) RUNS `$06BD`
+against the captured live ARAM, and its output matches the hardware exactly: A=59 -> `$13C0` (5056, the
+measured note-on base), A=137 -> `$FB00` (64256, the measured slide-A end accumulator 64255), A=121 ->
+`$C500` (50432, the measured slide-B target: (50432-64151)/133 = -103.2/tick, the measured -104). The two
+operand-flow traps a hand decode missed are now in the code comment: after the second MUL the code moves the
+HIGH byte into A and Y keeps the sum's high byte (`YA` is not the low byte alone), and the `$F381+X`
+(scaleHigh) branch multiplies the HIGH byte of `$B5` and adds the whole word back. The routine is ported as
+`ff6PitchTargetRoutine()` in `akao_snes_v4.h`/`.cpp` (pitch table at ARAM `$1D6D` = driver base `$0200` +
+`kCtPitchTableInDriver` `$1B6D`; per-program tuning word at ARAM `$1F00 + 2*program`, the bytes the driver
+copies to `$F380+X`/`$F381+X`; the separate `$F3A0+X` addend), and `tests/snes_pitch_target` pins 21
+interpreter-vs-hardware cases (29 checks) including the three measured anchors, the `BBS $9B.7` branch, the
+scaleHigh branch and the 16-bit shift's wrap. **What is still open is the wiring, not the arithmetic:** the
+decoder/converter has to track each track's note/program/tuning and fill a register-space slide-target side
+table, the Player has to emit that trajectory (its additive series already exists), and
+`Player::writePitch`'s `WrapSnes` path still clamps at 0x3FFF APP units where the hardware masks the 16-bit
+register, i.e. modulo `0x4000*storedRate/outputRate` (= `voice.stepLimit`) — without that a correct 64256
+target would be clamped rather than wrapped. The plan and the exact next steps are in
+`scratch/lead/lavos_music_c8_FINDINGS.md` section 4.
 
 ## 6D. Noise: the driver route, and what a snapshot cannot stream (2026-10-20)
 

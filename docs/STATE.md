@@ -1973,9 +1973,17 @@ accumulator ~−104/tick from 64151, virtual note 121. So the model error is the
 (`P0*2^(S/12)` vs the driver's wrapping 16-bit table target); the additive ramp and the 14-bit write wrap are
 already modelled in the Player.
 
-**Still open, named:** one operand-flow detail of `$06BD` is ambiguous (hand-decode predicts 0xFA80/0xF200-ish
-targets for A=137 vs the measured 64255/64256), so the decisive next step is a small SPC700 interpreter for the
-~35 opcodes these routines use, run against the captured cells — then implement the converter/player target
-arithmetic, verify against the captured hardware PITCH series and audio, commit and repackage.
-`scratch/lead/lavos_music_c8_FINDINGS.md` carries the full listing, captures, numbers and plan; docs/135 §4 and
-docs/94 §6C2 were corrected in this round (no code change was shipped from the unverified law).
+**Still open, named:** the wiring, not the arithmetic. Round 2 settled the arithmetic with an SPC700
+interpreter (`scratch/lead/spc700_mini.py`) that runs `$06BD` against the captured live ARAM: A=59 -> 5056,
+A=137 -> 64256, A=121 -> 50432 — all three match the measured hardware values exactly, so the earlier
+hand-decode's 18-unit discrepancy is resolved (after the second MUL the code moves the HIGH byte into A and Y
+keeps the sum's high byte; the scaleHigh branch multiplies the HIGH byte and adds the whole word back). The
+routine is ported as `ff6PitchTargetRoutine()` (`akao_snes_v4.h`/`.cpp`, commit `65abcc4`) and
+`tests/snes_pitch_target` pins 21 interpreter-vs-hardware cases (29 checks, green, fails on the old
+ratio-only target by construction). What remains is: the decoder/converter must fill a register-space
+slide-target side table (note/program/tuning tracking), the Player must emit that trajectory, and
+`Player::writePitch`'s `WrapSnes` ceiling must become the rate-scaled 14-bit mask
+(`0x4000*storedRate/outputRate` app units = `voice.stepLimit`) rather than a clamp; then verify the Lavos
+trajectory against the captured hardware PITCH series and audio, and repackage.
+`scratch/lead/lavos_music_c8_FINDINGS.md` carries the full listing, captures, numbers and the wiring plan;
+docs/135 §4 and docs/94 §6C2 were corrected in these rounds.

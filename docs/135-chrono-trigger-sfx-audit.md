@@ -234,11 +234,17 @@ step to a **24-bit accumulator = pitch << 8**, writing `(accumulator>>8) & 0x3FF
 `C8 0D 4E` ramps the accumulator +4228.5/tick from P0 = 5056 (virtual note 59; exactly `$06BD`'s output for
 A=59) to 64255 and the writes wrap (9136, 13513, 5586, 13895, 1887, 10345, ...); `C8 84 F0` ramps ~−104/tick
 from 64151. So the model error is the **target arithmetic**: the driver's 16-bit table target wraps for large
-|S| where the converter uses `P0*2^(S/12)`. One operand-flow detail of `$06BD` is still ambiguous (hand-decode
-predicts 0xFA80/0xF200-ish vs the measured 64255/64256), so the named next step is a small SPC700 interpreter
-for the ~35 opcodes those routines use, run against the captured cells; `scratch/lead/lavos_music_c8_FINDINGS.md`
-carries the listings, captures, numbers and the conversion plan. A guessed conversion would corrupt every CT
-song's slides, so none was made.
+|S| where the converter uses `P0*2^(S/12)`. **That arithmetic is now settled** (commit `65abcc4`): a small
+SPC700 interpreter (`scratch/lead/spc700_mini.py`) runs the driver's routine `$06BD` against the captured
+live ARAM and reproduces the hardware exactly — A=59 → 5056 (measured base), A=137 → 64256 (measured slide-A
+end 64255), A=121 → 50432 (measured slide-B step −104 over 133 ticks) — and the routine is ported as
+`ff6PitchTargetRoutine()` (`akao_snes_v4.h`/`.cpp`) with `tests/snes_pitch_target` pinning 21
+interpreter-vs-hardware cases (29 checks, green). **Still open is the wiring, not the arithmetic**: the
+decoder/converter must fill a register-space slide-target side table (needs note/program/tuning tracking),
+the Player must emit that trajectory, and `writePitch`'s `WrapSnes` ceiling must become the rate-scaled
+14-bit mask (`0x4000*storedRate/outputRate` app units, = `voice.stepLimit`) instead of a clamp — then the
+Lavos PITCH-trajectory/audio check against the captured hardware series, and repackage. No guessed
+conversion was shipped.
 
 ---
 
