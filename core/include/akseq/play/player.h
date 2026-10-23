@@ -123,6 +123,19 @@ struct PlayerOptions {
   // THE OUTPUT DRIVER'S PITCH-RANGE POLICY (see PitchRange). The shell sets WrapSnes for an FF4/FF5/FF6/CT
   // target and ExtendSamples for a PSX/PS2 one; the default keeps the old clamp.
   PitchRange pitchRange = PitchRange::Clamp;
+  // WHICH CHIP'S PITCH-MODULATION LAW (see ChipState::snesPitchModulation). A native S-DSP source
+  // (FF4/FF5/FF6/CT) is written for the S-DSP: PMON modulates the 14-bit pitch register with the modulator
+  // voice's post-envelope output, and the effective step may reach 0x7FFF (the interpolation position's
+  // saturation) rather than the PSX 0x4000 clip. "The output of the previous voice" is the S-DSP's own rule,
+  // so the depth is proportional to the carrier's pitch register - i.e. to its sample rate; that is the
+  // "modulation depth based on samplerate" the user remembers, and why the same tuning is shared by every
+  // S-DSP driver instead of being per song. Off keeps the PSX law byte-identically for non-SNES sources.
+  bool snesPitchModulation = false;
+  // The shared depth trim for that law, in percent. 100 is the hardware law exactly; measured against the
+  // Mesen-recorded audio of `999 Voice of Lavos` when the synthesised streamed-noise modulator is louder
+  // than the game's own stream (docs/94 6D4.6: the stream's character is the user's reference, not a byte
+  // capture of the game's stream), so the one knob that tuning needs is here, next to the law.
+  int snesPitchModulationScalePercent = 100;
   // The PSF's own playback window, from its `length` and `fade` tags: play for `playbackSeconds` and
   // then fade to silence over `fadeSeconds`. All 90 songs in the FF7 fixture set declare a length and
   // 80 declare a fade, and a player that ignores them plays a looping song for ever instead of ending

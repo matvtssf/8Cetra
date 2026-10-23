@@ -1350,6 +1350,12 @@ std::size_t adsrSlotEvents = 0;
           // position FF5's `$D6` takes, whose phrase-versus-hardware disagreement is recorded in its converter.
           const int semitones = static_cast<std::int8_t>(b);
           const std::uint8_t length = a == 0 ? 1 : a;
+          // THE OPERANDS GO OUT RAW, as on FF6. Whether a `$C8` semitone byte can exceed the register is a
+          // question for the CHIP, not for this converter: the S-DSP's PITCH register is 14 bits, so the
+          // driver's computed value WRAPS (mask 0x3FFF) rather than clipping. Bounding the slide here was
+          // tried and rejected on measurement: it flattened the very sweep the hardware trace shows (the
+          // `999 Voice of Lavos` carrier register moves ~4,500 cents p-p). `PitchRange::WrapSnes` is what
+          // reproduces that wrap in the Player, for every S-DSP source.
           build.pushRaw(0xA4, Category::Control, "PitchSlide",
                         {length, static_cast<std::uint8_t>(semitones & 0xFF)});
           tally.bump("$C8 portamento emitted as FF7's own 0xA4 PitchSlide ramp (length, signed semitones)");
@@ -2426,3 +2432,5 @@ std::size_t adsrSlotEvents = 0;
 }
 
 }  // namespace akseq::codec::snes
+
+

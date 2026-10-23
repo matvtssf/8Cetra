@@ -141,6 +141,12 @@ struct ExportRenderState {
   // preference's own choice, which is what makes a High-quality export the point of having the
   // switch at all - the exported file is the artefact that outlives the session.
   akseq::play::RenderQuality quality = akseq::play::RenderQuality::Faithful;
+  // THE SOURCE SONG'S DRIVER AND THE SELECTED OUTPUT DRIVER, so an exported WAV gets the same pitch policy
+  // the monitor uses (`applySourcePitchPolicy`): an S-DSP song wraps its 14-bit register and uses the S-DSP
+  // PMON law; a PSX/PS2-only path keeps an octave-up copy instead. Empty means "not known" and keeps the
+  // Player's own defaults.
+  std::string sourceDriverId;
+  std::string targetDriverId;
 };
 
 // Render the song to a canonical RIFF/WAVE file.
@@ -678,3 +684,4 @@ class InstrumentMappingDialog : public QDialog {
 };
 
 }  // namespace akseq::ui
+

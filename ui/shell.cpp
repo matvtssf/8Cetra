@@ -5323,6 +5323,10 @@ void MainWindow::onExportWav(double lengthSeconds, double fadeSeconds) {
   // the monitor applies through PlayerOptions has to be handed over here or the file is a different
   // mix from what the user heard.
   state.reverbWetPercent = playback_.reverbWetPercent();
+  // ...AND THE MATERIAL'S PITCH POLICY, so the file's pitch behaves like the monitor's (S-DSP wrap and
+  // PMON law for an S-DSP source; the PSX/PS2 path unchanged).
+  state.sourceDriverId = playback_.playbackSourceDriver();
+  state.targetDriverId = playback_.playbackTargetDriver();
 
   QString error;
   reportIoResult(this, statusBar(),
@@ -23879,6 +23883,12 @@ class MainWindow::ShellDebugSeam final : public akseq::mcp::DebugSeam {
     if (auto bank = akseq::play::AkaoBank::find(image)) {
       options.bank = std::make_shared<const akseq::play::AkaoBank>(std::move(*bank));
     }
+    // THE OFFLINE RENDER MUST BE THE MONITOR'S AUDIO, so it asks the same policy function `Playback::load`
+    // uses: an S-DSP source gets the register wrap and the S-DSP PMON law, not the PSX clamp. Without this
+    // `akseq_render` (and therefore every MCP comparison) measured a different render than the one the
+    // user hears - the exact trap AGENTS section 5 names.
+    akseq::ui::applySourcePitchPolicy(options, w_->playback_.playbackTargetDriver(),
+                                      w_->playback_.playbackSourceDriver());
     akseq::play::Player player(seq, options);
     const std::size_t skip = static_cast<std::size_t>(from * options.sampleRate);
     const std::size_t frames = static_cast<std::size_t>((to - from) * options.sampleRate);

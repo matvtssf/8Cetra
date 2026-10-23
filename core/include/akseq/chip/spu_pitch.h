@@ -60,6 +60,31 @@ inline constexpr std::uint16_t kPitchMax = 0x4000;
   return static_cast<std::uint16_t>(product);
 }
 
+// THE S-DSP'S OWN PITCH-MODULATION LAW (SNES sources), from the hardware emulator's source.
+//
+// The PSX law above is a *different chip*: it clips the effective step at 4x unity (0x4000), which is a
+// real PSX hardware limit but wrong for an S-DSP song. Mesen's S-DSP (the fork under
+// F:\InfinityTester\SNES Version\mesen-mcp, Core/SNES/DSP/DspVoice.cpp Step3c) computes
+//
+//     Pitch = VxPITCH + (((OutX[x-1] >> 5) * VxPITCH) >> 10)
+//
+// and then advances the interpolation position as `(pos & 0x3FFF) + Pitch`, saturating at 0x7FFF - so an
+// S-DSP PM swing is allowed up to TWICE the 14-bit register with no 0x4000 plateau. That matters most for
+// exactly the voice the user reported (`999 Voice of Lavos`): its carrier register is measured at 15103
+// (0x3AFF), already above 0x4000, so under the PSX clip every upward half-swing becomes a flat top and the
+// modulation is one-sided. The depth here is proportional to `step` - i.e. to the voice's pitch register,
+// which encodes the sample rate - which is the "modulation depth is based on samplerate" behaviour.
+[[nodiscard]] inline std::uint16_t snesModulatedStep(std::uint16_t step, std::int32_t previousVoiceValue,
+                                                     int scalePercent = 100) noexcept {
+  const std::int32_t scaled = previousVoiceValue * scalePercent / 100;
+  const std::int32_t pitch = static_cast<std::int32_t>(step);
+  const std::int32_t modulated = pitch + (((scaled >> 5) * pitch) >> 10);
+  if (modulated <= 0) return 0;
+  if (modulated > 0x7FFF) return 0x7FFF;
+  return static_cast<std::uint16_t>(modulated);
+}
+
+
 // A 12.4 fixed-point sample position within the decoded block.
 //
 // `counter` is kept wider than 16 bits because the hardware's own counter is (see the comment in
@@ -82,10 +107,6 @@ struct Pitch {
   // in the caller so that a Pitch's position is fully described by the object.
   std::uint32_t oversamplePhase = 0;
 
-  [[nodiscard]] static std::uint16_t clampStep(std::uint16_t step) noexcept {
-    return step > kPitchMax ? kPitchMax : step;
-  }
-
   // Reset to the start of the first block, as key on does.
   void reset() noexcept {
     counter = 0;
@@ -95,9 +116,23 @@ struct Pitch {
   // Add one output sample's worth of pitch and return how far the voice moved in whole samples
   // (0..3 with a legal step). The fractional part stays in the counter, so repeated calls are
   // exactly equivalent to one call with the accumulated step — a property a test asserts.
-  [[nodiscard]] std::uint32_t advance(std::uint16_t step) noexcept {
+  //
+  // `stepLimit` exists for the S-DSP law: an S-DSP pitch-modulated voice may run up to 0x7FFF (the
+  // interpolation position saturates there), where a PSX voice is clipped at 0x4000. Everything that does
+  // not pass a limit keeps the PSX behaviour byte-identically.
+  [[nodiscard]] static std::uint16_t clampStep(std::uint16_t step, std::uint16_t stepLimit) noexcept {
+    return step > stepLimit ? stepLimit : step;
+  }
+
+  // The PSX-limit form, kept as an overload for callers (and the chip's existing tests) that predate the
+  // S-DSP limit; a voice that passes no limit is a PSX voice and clamps at 0x4000.
+  [[nodiscard]] static std::uint16_t clampStep(std::uint16_t step) noexcept {
+    return clampStep(step, kPitchMax);
+  }
+
+  [[nodiscard]] std::uint32_t advance(std::uint16_t step, std::uint16_t stepLimit = kPitchMax) noexcept {
     const std::uint64_t before = counter >> 12;
-    counter += clampStep(step);
+    counter += clampStep(step, stepLimit);
     // The delta is small even though the counter is not; the cast is of the difference, not the total.
     return static_cast<std::uint32_t>((counter >> 12) - before);
   }
@@ -109,9 +144,10 @@ struct Pitch {
   // exact and carries a remainder, which is what makes `oversample` internal ticks land on exactly
   // the same position as one output tick: without the remainder the voice would lose up to half a
   // sample per output frame and the whole song would drift flat.
-  [[nodiscard]] std::uint32_t advanceTick(std::uint16_t step, unsigned oversample) noexcept {
-    if (oversample <= 1) return advance(step);
-    const std::uint32_t scaled = clampStep(step);
+  [[nodiscard]] std::uint32_t advanceTick(std::uint16_t step, unsigned oversample,
+                                          std::uint16_t stepLimit = kPitchMax) noexcept {
+    if (oversample <= 1) return advance(step, stepLimit);
+    const std::uint32_t scaled = clampStep(step, stepLimit);
     oversamplePhase += scaled;
     const std::uint32_t whole = oversamplePhase / oversample;
     oversamplePhase %= oversample;
@@ -145,8 +181,9 @@ struct Pitch {
   }
   [[nodiscard]] static std::uint32_t hertzAt(std::uint16_t step, unsigned outputRate) noexcept {
     return static_cast<std::uint32_t>(
-        (static_cast<std::uint64_t>(clampStep(step)) * outputRate) / kPitchUnity);
+        (static_cast<std::uint64_t>(clampStep(step, kPitchMax)) * outputRate) / kPitchUnity);
   }
 };
 
 }  // namespace akseq::chip::spu
+

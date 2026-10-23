@@ -263,9 +263,10 @@ struct Voice {
   // One tick of an internal clock `oversample` times faster than the output clock, stepping by
   // `step` (the register, or the register after pitch modulation). The interpolation mode decides
   // whether the next block is decoded early (Sinc needs the future side of its kernel) and whether
-  // the previous block's tail is retained at full width.
+  // the previous block's tail is retained at full width. `stepLimit` is 0x4000 for the PSX law and 0x7FFF
+  // for the S-DSP law (see ChipState::snesPitchModulation).
   void advanceTick(const Ram& ram, std::uint16_t step, unsigned oversample,
-                   Interpolation interpolation) noexcept;
+                   Interpolation interpolation, std::uint16_t stepLimit = spu::kPitchMax) noexcept;
 
   // Envelope * source sample, clamped to int16. Returns 0 when the voice is off or the envelope
   // level is 0, matching the hardware's "no contribution" case exactly. `noiseSample` is the chip's
@@ -303,6 +304,14 @@ struct ChipState {
   // HOW EVERY VOICE RECONSTRUCTS BETWEEN DECODED SAMPLES. Hardware by default, so every existing
   // render is bit-identical; the Player sets Sinc when the user asks for High render quality.
   Interpolation interpolation = Interpolation::Hardware;
+  // WHICH CHIP'S PITCH-MODULATION LAW THE PMON BITS USE. False = the PSX SPU's (`modulatedStep`, clipped
+  // at 0x4000), the only law this chip had before SNES sources were played through it. True = the S-DSP's
+  // own (`snesModulatedStep`, Mesen's formula, up to 0x7FFF with the interpolation position saturating
+  // there). The Player turns it on for every S-DSP-family SOURCE (FF4/FF5/FF6/CT), which is the one
+  // "pitch modulation tuning" the user asked be shared by all SNES drivers; a non-SNES source keeps the
+  // PSX law byte-identically. `snesPitchModulationScalePercent` is the shared depth trim for that law.
+  bool snesPitchModulation = false;
+  int snesPitchModulationScalePercent = 100;
 
   // --- chip-wide units the voices share ---
   NoiseGenerator noise{};

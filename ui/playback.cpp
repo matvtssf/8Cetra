@@ -1096,9 +1096,10 @@ bool Playback::load(const akseq::codec::akao::Sequence& seq, const std::vector<s
            akseq::config::akaoVersionFamily(driver->akaoVersion) ==
                akseq::config::AkaoVersionFamily::Snes;
   };
-  options.pitchRange = (isSnesFamily(playbackTargetDriverId_) || isSnesFamily(playbackSourceDriverId_))
-                           ? akseq::play::PitchRange::WrapSnes
-                           : akseq::play::PitchRange::ExtendSamples;
+  // THE MATERIAL'S PITCH BEHAVIOUR, in one shared place (see `applySourcePitchPolicy`): the register
+  // range and the S-DSP PMON law both follow the SOURCE, and the offline render and the WAV export call
+  // the same function so they cannot disagree with what the user hears.
+  applySourcePitchPolicy(options, playbackTargetDriverId_, playbackSourceDriverId_);
 
   // ---- THE SELECTED OUTPUT DRIVER'S PLAYBACK COPY (the user's 2026-10-18 driver-fidelity report) ------
   //
@@ -1205,6 +1206,26 @@ bool Playback::load(const akseq::codec::akao::Sequence& seq, const std::vector<s
     playbackSequence_ =
         std::make_shared<const akseq::codec::akao::Sequence>(std::move(prepared));
     options.bank = playerBank;
+  }
+
+  // ---- THE N-SPC PLAYBACK BRIDGE (docs/132 section 4) -------------------------------------------
+  //
+  // An N-SPC document carries its own driver's bytes; the Player speaks the AKAO-shaped model and
+  // nothing else. The bridge (`ninspcToAkao`, the `nesToAkao` seam) produces the PLAYBACK COPY —
+  // every approximation it makes is counted in its tally and appended to the session report
+  // channel through the same diagnostics the bake uses. The DOCUMENT is untouched: the editor,
+  // the digests and the N-SPC output writers read the source-byte model.
+  if (ninSpcBridge_.has_value()) {
+    const akseq::codec::akao::Sequence& source =
+        playbackSequence_ != nullptr ? *playbackSequence_ : seq;
+    if (source.driver == akseq::codec::akao::SourceDriver::NinSnes) {
+      akseq::codec::snes::NinSpcTargetSong bridged = akseq::codec::snes::ninspcToAkao(source, *ninSpcBridge_);
+      if (!bridged.sequence.tracks.empty()) {
+        ninspcBridgeTally_ = std::move(bridged.tally);
+        playbackSequence_ =
+            std::make_shared<const akseq::codec::akao::Sequence>(std::move(bridged.sequence));
+      }
+    }
   }
 
   player_ = std::make_unique<akseq::play::Player>(
@@ -1587,4 +1608,30 @@ void Playback::setReverbSoloed(bool soloed) {
 
 void Playback::setReverbWet(int percent) { reverbWet_ = percent; }
 
+
+void applySourcePitchPolicy(akseq::play::PlayerOptions& options, const std::string& targetDriverId,
+                            const std::string& sourceDriverId) {
+  const auto isSnesFamily = [](const std::string& id) {
+    const akseq::config::MusicSystemDriver* driver = akseq::config::driverById(id);
+    return driver != nullptr &&
+           akseq::config::akaoVersionFamily(driver->akaoVersion) ==
+               akseq::config::AkaoVersionFamily::Snes;
+  };
+  // AN S-DSP SONG WAS WRITTEN FOR THE 14-BIT PITCH REGISTER: it wraps on hardware, so clamping the base at
+  // 4x unity leaves a modulated high note able to swing only one way. The target also decides for a
+  // converted song (an S-DSP target wraps); a PSX/PS2-only path keeps `ExtendSamples`.
+  options.pitchRange = (isSnesFamily(targetDriverId) || isSnesFamily(sourceDriverId))
+                           ? akseq::play::PitchRange::WrapSnes
+                           : akseq::play::PitchRange::ExtendSamples;
+  // AND THE S-DSP'S OWN PMON LAW FOR AN S-DSP SOURCE. The PSX chip law clips the modulated step at 4x unity;
+  // the S-DSP does not (Mesen's DspVoice.cpp Step3c: `Pitch += ((OutX[x-1] >> 5) * Pitch) >> 10`, then the
+  // interpolation position saturates at 0x7FFF). The register it multiplies is proportional to the voice's
+  // pitch - i.e. to the sample rate - which is the rate-relative depth the user remembers. This is the ONE
+  // tuning shared by every S-DSP driver, exactly as the user asked, so it follows the SOURCE family.
+  options.snesPitchModulation = isSnesFamily(sourceDriverId);
+}
+
 }  // namespace akseq::ui
+
+
+

@@ -157,6 +157,11 @@ Player::Player(const Sequence& sequence, const PlayerOptions& options) {
   // `LowestPriority`, FF7 for `OneToOne`. The default keeps every existing caller byte-identical.
   allocationPolicy_ = options.allocation;
   pitchRange_ = options.pitchRange;
+  // THE CHIP'S PMON LAW FOLLOWS THE SOURCE (see PlayerOptions::snesPitchModulation): one flag, one depth
+  // trim, shared by every S-DSP-family source as the user asked, and off by default so a PSX or NES render
+  // is byte-identical to before.
+  chip_.snesPitchModulation = options.snesPitchModulation;
+  chip_.snesPitchModulationScalePercent = options.snesPitchModulationScalePercent;
   for (auto& track : voiceTrack_) track.store(0xFF, std::memory_order_relaxed);
   for (auto& steals : voiceSteals_) steals.store(0, std::memory_order_relaxed);
   sampleRate_ = options.sampleRate;
@@ -1804,10 +1809,25 @@ void Player::applyModulation(std::uint64_t frame) noexcept {
       semitones = 12.0 * std::log2((baseReg + offsetUnits) / baseReg) * scale;
     }
     const double ratio = std::pow(2.0, semitones / 12.0) * slideRatio * tuningRatio;
+    // THE REGISTER WRITE, NOT A CLAMP, FOR AN S-DSP SONG. A native SNES song was written for the S-DSP's
+    // 14-bit pitch register: the driver computes a wider value and the chip stores 14 bits, so an over-range
+    // slide WRAPS on hardware. Clamping at the 16-bit maximum (the PSX model's old behaviour) pinned
+    // `999 Voice of Lavos`' carrier at 65535 for the whole song - the user's "the choir sample ... is being
+    // clamped" - and left the S-DSP pitch modulation nothing to swing around. The measured hardware trace
+    // shows the carrier's register moving over ~4,500 cents, which only a wrapped register can do. Non-S-DSP
+    // paths keep the clamp, byte-identically.
+    const auto writePitch = [this](chip::spu::Voice& target, std::uint16_t base, double pitchRatio) {
+      const double pitched = static_cast<double>(base) * pitchRatio;
+      if (pitchRange_ == PitchRange::WrapSnes) {
+        const std::uint32_t raw = static_cast<std::uint32_t>(pitched < 1.0 ? 1.0 : pitched + 0.5);
+        const std::uint16_t wrapped = static_cast<std::uint16_t>(raw & 0x3FFFu);
+        target.pitch = wrapped == 0 ? 1 : wrapped;
+      } else {
+        target.pitch = static_cast<std::uint16_t>(std::clamp(pitched, 1.0, 65535.0));
+      }
+    };
     if (pitchModActive && voiceBasePitch_[t] > 0) {
-      const double pitched =
-          std::clamp(static_cast<double>(voiceBasePitch_[t]) * ratio, 1.0, 65535.0);
-      voice.pitch = static_cast<std::uint16_t>(pitched);
+      writePitch(voice, voiceBasePitch_[t], ratio);
     }
     // Tremolo depth modulates volume symmetrically around base volume, as proven by driver
     // routine 0x8002EDE4 and measured in SPU volume registers (0x1F801C00/02). The swing is
@@ -1876,9 +1896,7 @@ void Player::applyModulation(std::uint64_t frame) noexcept {
     if (alt != kNoAlternateVoice && alt < chip::spu::kVoiceCount) {
       auto& altVoice = chip_.voices[alt];
       if (pitchModActive && altVoiceBasePitch_[t] > 0) {
-        const double altPitched =
-            std::clamp(static_cast<double>(altVoiceBasePitch_[t]) * ratio, 1.0, 65535.0);
-        altVoice.pitch = static_cast<std::uint16_t>(altPitched);
+        writePitch(altVoice, altVoiceBasePitch_[t], ratio);
       }
       if (m.tremolo && tremoloSince >= 0.0) {
         altVoice.volumeLeft.level = static_cast<std::int32_t>(

@@ -703,6 +703,8 @@ bool exportWav(QWidget* parent, const akseq::codec::akao::Sequence& seq,
   // this is the surface where High quality matters most: the same interpolation and reverb
   // reconstruction the monitor path uses, rendered to disk.
   options.quality = state.quality;
+  // THE FILE MUST MATCH THE MONITOR'S PITCH BEHAVIOUR: same shared policy function `Playback::load` uses.
+  akseq::ui::applySourcePitchPolicy(options, state.targetDriverId, state.sourceDriverId);
 
   const std::vector<std::int16_t> pcm = renderForExportImpl(seq, options, state);
   if (pcm.empty() || !akseq::play::writeWav(songPathString(path), pcm, kSampleRate)) {

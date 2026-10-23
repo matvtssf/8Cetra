@@ -487,5 +487,36 @@ int main() {
     AKSEQ_CHECK_EQ(longRun.fraction12(), 0u);
   }
 
+  // ---- THE S-DSP PITCH-MODULATION LAW (added 2026-10-22 with the Voice of Lavos fix) ------------------
+  //
+  // The chip model was a PSX SPU; an S-DSP song needs the S-DSP's own PMON law, taken from the hardware
+  // emulator's source (Mesen's DspVoice.cpp Step3c):
+  //   P = VxPITCH + (((OutX[x-1] >> 5) * VxPITCH) >> 10)
+  // The checks below pin the law's shape and its difference from the PSX one: no 0x4000 ceiling, a hard
+  // 0x7FFF saturation, and the 0 depth case.
+  {
+    using akseq::chip::spu::snesModulatedStep;
+    AKSEQ_CHECK_EQ(snesModulatedStep(0x1000, 0), std::uint16_t{0x1000});
+    const std::uint16_t up = snesModulatedStep(0x1000, 0x7FFF);
+    AKSEQ_CHECK(up > 0x1000);
+    AKSEQ_CHECK(up <= 0x7FFF);
+    // The S-DSP allows nearly twice the register; the PSX law would clip it at 0x4000.
+    AKSEQ_CHECK_EQ(snesModulatedStep(0x3000, 0x7FFF) > 0x4000, true);
+    // The interpolation position saturates at 0x7FFF; a modulator output beyond int16 full scale is what
+    // reaches it (a plain 0x3FFF register peaks just below, at 0x7FFA).
+    AKSEQ_CHECK_EQ(snesModulatedStep(0x3FFF, 0x10000), std::uint16_t{0x7FFF});
+    // The downward full-scale swing reduces the step by the same factor and cannot go below zero here.
+    AKSEQ_CHECK_EQ(snesModulatedStep(0x2000, -0x8000), std::uint16_t{0});
+    // The shared depth trim scales the modulator, not the register: half depth is between unity and full.
+    const std::uint16_t half = snesModulatedStep(0x1000, 0x7FFF, 50);
+    AKSEQ_CHECK(half > 0x1000);
+    AKSEQ_CHECK(half < up);
+    // And the PSX form still clamps at 0x4000 where the S-DSP law does not.
+    AKSEQ_CHECK_EQ(akseq::chip::spu::Pitch::clampStep(0x6000), std::uint16_t{0x4000});
+    AKSEQ_CHECK_EQ(akseq::chip::spu::Pitch::clampStep(0x6000, 0x7FFF), std::uint16_t{0x6000});
+  }
+
   return akseq::chip::test::finish("test_spu_pitch");
 }
+
+

@@ -19,6 +19,7 @@
 #pragma once
 
 #include "akseq/codec/akao/akao_seq.h"
+#include "akseq/codec/snes/ninspc_to_akao.h"
 #include "akseq/config/driver.h"
 #include "akseq/play/akao_bank.h"
 #include "akseq/play/player.h"
@@ -44,6 +45,21 @@ class AudioOutput;
 }
 
 namespace akseq::ui {
+
+// APPLY THE SOURCE-SONG PITCH POLICY TO A PLAYER OPTIONS BLOCK.
+//
+// Two facts belong to the material, not to the output device: an S-DSP song was written for the S-DSP's
+// 14-bit pitch register and its PMON law. This is the ONE place that decides them, so the monitor path
+// (`Playback::load`), the MCP offline render (`akseq_render`) and the WAV export cannot drift apart - a
+// render that clamped where the monitor wrapped was how a "fix" could be verified against the wrong audio.
+// `sourceDriverId` is the loaded song's own driver; `targetDriverId` the selected output driver (either may
+// be empty). It sets:
+//   * `pitchRange` - WrapSnes when EITHER side is an S-DSP family driver (the register wraps on hardware),
+//     ExtendSamples otherwise (the PSX/PS2 path keeps a high note with an octave-up copy);
+//   * `snesPitchModulation` - true for an S-DSP SOURCE: the chip then uses the S-DSP PMON law
+//     (ChipState::snesPitchModulation), shared by every S-DSP driver as the user asked.
+void applySourcePitchPolicy(akseq::play::PlayerOptions& options, const std::string& targetDriverId,
+                            const std::string& sourceDriverId);
 
 class Playback {
  public:
@@ -173,6 +189,19 @@ class Playback {
   void setPlaybackTarget(std::string targetDriverId, std::string sourceDriverId);
   [[nodiscard]] std::string playbackTargetDriver() const { return playbackTargetDriverId_; }
   [[nodiscard]] std::string playbackSourceDriver() const { return playbackSourceDriverId_; }
+  // THE N-SPC BRIDGE OPTIONS (docs/132 section 4). An N-SPC document lands with its own bytes; the
+  // Player speaks the AKAO-shaped model, so `load` bridges at playback time through
+  // `ninspcToAkao`. The shell sets this from the decode's tables BEFORE the load (it is the only
+  // place that holds the `NinSpcSong`); an empty optional means the session holds no N-SPC song
+  // and `load` behaves exactly as before. The DOCUMENT is never converted — only the Player's copy.
+  void setNinSpcBridge(const akseq::codec::snes::NinSpcTargetOptions& options) {
+    ninSpcBridge_ = options;
+  }
+  void clearNinSpcBridge() { ninSpcBridge_.reset(); }
+  // What the last load's bridge decided, named (the tally channel; empty when none ran).
+  [[nodiscard]] const std::vector<std::string>& ninspcBridgeTally() const {
+    return ninspcBridgeTally_;
+  }
   // The prepared sequence's track count (0 when the Player was built from the caller's sequence unchanged)
   // and the bank's articulation count. Read by a check so "the bake ran" is a number rather than an
   // inference from two models happening to be equal.
@@ -603,6 +632,8 @@ class Playback {
   // through), never by the editor.
   std::string playbackTargetDriverId_ = "ff7";
   std::string playbackSourceDriverId_ = "ff7";
+  std::optional<akseq::codec::snes::NinSpcTargetOptions> ninSpcBridge_;
+  std::vector<std::string> ninspcBridgeTally_;
   // THE PREPARED COPY HANDED TO THE PLAYER, when the target needed one (a SNES writer). Null for
   // ff7/ff8/ff9, whose Player is built from the caller's sequence exactly as before - that is what keeps
   // the PS1 paths byte-identical.
