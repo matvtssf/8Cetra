@@ -126,7 +126,39 @@ V1-FF4, V2-RS1, V3-FFMQ, V3-Hanjuku Hero (indistinguishable from FF5 by bytes �
 shares the minor; a refusal can only be by title metadata), V4-RS2/LAL/FF6/FM/RS3/GH/BS,
 SuzukiSnes (docs/134), N-SPC (docs/132), the hub/`.8CT` work, GUI emulators.
 
-## 7. Open questions
+## 7. Mesen 2 MCP oracle — "The Oracle" (2026-10-23, user's request)
+
+Method: `tools/mesen_launch.ps1 -Rom "SD2SNES\37 The Oracle.spc" -TimeoutSeconds 420`
+(headless `--testRunner`, MCP on 127.0.0.1:12345, no Zone.Identifier on the binary or the
+snapshot, watcher self-stopped), `scratch/ff5/oracle/dsp_timeline.py` capture after a 20 s
+settle (docs/48 §2), key extraction `scratch/sd2/oracle_keys.py` (the compare_keys law with
+the tuning table at `$1800`), our side from `sd2_decode --dump-keys`.
+
+What it verified:
+* **The right song, the right slots.** The sounding SRCNs are exactly 32–40 — the programs
+  the decoder names — confirming the V3 program==slot rule on hardware for this driver.
+* **Subset agreement on 4 of 9 sounding slots** (34, 35, 39, 40: every cartridge key is in
+  our decode).
+* **The oracle found a real bug: SD2 never recovered its relocation header.** The first run
+  rejected the header at `$1CDE`/`$1A00` on FF5-measured gates (dataStart floor `$1C00`,
+  song-region floor `$1B00`, and the tier-2 init-byte whitelist, whose ten FF5 opcodes never
+  saw SD2's `$EE` ADSR start). After the profile-aware fix, The Oracle recovers from its
+  header at ARAM `$1A00` with all eight true starts, tier-1 (8/8 live cursors reached) —
+  the [?] item §4 listed as untabulated is now measured: recovery works for SD2.
+
+What it did not settle (measured, not hidden):
+* **28 cartridge keys across 5 slots remain outside our key sets** (slots 32/33: 16+6,
+  patterned near −12/−13 against ours; slots 36/37/38: 1+2+3). Candidate explanations, none
+  yet discriminated: portamento/vibrato instants sample the pitch register off-grid, so a
+  single-instant key rounds to a note we never wrote; the capture window spans a different
+  loop phase than one decoded pass; an unmodelled octave/transpose state on those tracks.
+* Widening the octave-origin band for SD2's `$02` cells (tracks 0/4/5 of The Oracle) changed
+  the decode not at all — the v3 dump is byte-identical to v2 — so that hypothesis is dead
+  and the band change stands only as a documented non-effect.
+* The trace itself: 1920 rows / 1051 sounding / 3 KON onsets over 240 samples, srcn pitch
+  sets recorded in `scratch/sd2/oracle_trace.json`.
+
+## 8. Open questions
 
 * [?] The note-length ORDERING assumption (`docs/44` Q-10) carries over: the VALUES are
   measured for SD2 at `$152C`; the index-vs-length question is still untraced on hardware.
