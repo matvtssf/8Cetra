@@ -51,6 +51,15 @@ MAPPING = {
     # shares that join's provenance but not its generator.
     "core/include/akseq/codec/snes/ct_rom_slot_adsr_generated.h":
         ["tools/make_ct_slot_adsr.py"],
+    # THE CT RESIDENT SFX SAMPLES (docs/131): the nine DIR-slot rows measured from the Chrono Compendium
+    # sound-effect oracle (183 .spc captures in the user's I:\Music Work\SPC\CTSoundFX) and cross-checked
+    # byte for byte against the cartridge's resident block at ROM 0x0740B6.
+    "core/include/akseq/codec/snes/ct_sfx_samples_generated.h":
+        ["tools/make_ct_sfx_samples.py"],
+    # THE CT SOUND-EFFECT NAMES (docs/130 section 6): the oracle pack's names (Chrono Compendium, compiled
+    # by Dirtie, named by JLukas) joined to the effect table at ROM 0x07430B; the cartridge names none.
+    "core/include/akseq/codec/snes/ct_sfx_names_generated.h":
+        ["tools/make_ct_sfx_names.py"],
     # THE STREAMED-SAMPLE CAPTURE: one generator bakes the Mesen evidence (scratch/stream/INDEX.json plus
     # the per-fixture survey/focus JSON written by tools/capture_streamed_sample.py) and the .spc fixtures
     # into the table the bank builder joins on. Its hard checks are in the generator, not in this gate.

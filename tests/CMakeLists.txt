@@ -1572,9 +1572,26 @@ target_compile_options(snes_sfx PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-W
 target_compile_definitions(snes_sfx PRIVATE
   "AKSEQ_FF4SNES_DIR=\"${CMAKE_SOURCE_DIR}/FF4SNES\""
   "AKSEQ_FF5SNES_DIR=\"${CMAKE_SOURCE_DIR}/FF5SNES\""
-  "AKSEQ_FF6SNES_DIR=\"${CMAKE_SOURCE_DIR}/FF6SNES\"")
+  "AKSEQ_FF6SNES_DIR=\"${CMAKE_SOURCE_DIR}/FF6SNES\""
+  "AKSEQ_CTSNES_DIR=\"${CMAKE_SOURCE_DIR}/CTSNES\"")
 add_test(NAME snes_sfx COMMAND snes_sfx)
 set_tests_properties(snes_sfx PROPERTIES SKIP_RETURN_CODE 3)
+
+# THE RESIDENT SFX SAMPLE LOOPS (docs/131): Chrono Trigger's nine oracle-measured resident rows against
+# the cartridge, the resident-SFX bank's base rows / loops / whole-sample loops / octave copies for CT, and
+# the loop-at-start regression checks for FF4/FF5/FF6 (the old `loopOffset != 0` rule turns them one-shot
+# although every cartridge END block says END=1 LOOP=1). Needs the four SNES fixtures; exits 3 (SKIP) without
+# them, like snes_sfx.
+add_executable(ct_sfx_samples ct_sfx_samples.cpp)
+target_link_libraries(ct_sfx_samples PRIVATE akseq_core)
+target_compile_options(ct_sfx_samples PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
+target_compile_definitions(ct_sfx_samples PRIVATE
+  "AKSEQ_CTSNES_DIR=\"${CMAKE_SOURCE_DIR}/CTSNES\""
+  "AKSEQ_FF4SNES_DIR=\"${CMAKE_SOURCE_DIR}/FF4SNES\""
+  "AKSEQ_FF5SNES_DIR=\"${CMAKE_SOURCE_DIR}/FF5SNES\""
+  "AKSEQ_FF6SNES_DIR=\"${CMAKE_SOURCE_DIR}/FF6SNES\"")
+add_test(NAME ct_sfx_samples COMMAND ct_sfx_samples)
+set_tests_properties(ct_sfx_samples PROPERTIES SKIP_RETURN_CODE 3)
 
 # FF7 ON A DISC IMAGE (2026-10-22, docs/124): ISO9660 (2048- and raw-2352 forms), FF7 identification from the
 # disc's own SOUND/INSTR content, AKAO discovery/dedupe/title parity, decode parity against FF7PSF/, and the

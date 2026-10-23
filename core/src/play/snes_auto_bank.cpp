@@ -68,6 +68,7 @@
 #include "akseq/codec/snes/akao_snes_v1.h"       // probeSnesRom (FF4 identity)
 #include "akseq/codec/snes/akao_snes_v3_rom.h"   // probeFf5Rom (FF5 identity)
 #include "akseq/codec/snes/ff6_sample_library_generated.h"  // the eight resident rows
+#include "akseq/codec/snes/ct_sfx_samples_generated.h"  // CT's nine resident SFX rows (the oracle-measured set)
 #include "akseq/codec/snes/snes_sample_names_generated.h"
 #include "akseq/codec/snes/snes_spc.h"
 #include "akseq/codec/snes/streamed_samples_generated.h"  // the Mesen capture: per-fixture streamed-sample evidence
@@ -2246,29 +2247,47 @@ std::shared_ptr<const AkaoBank> buildFf4SpcBankForImport(std::span<const std::ui
 //     for an effect's slot 6 is not the resident sample 6;
 //   * `buildFf6BankForImport` refuses an effect because its title is not one of the 77 songs.
 // Every one of those is right for MUSIC and wrong for an effect, so this builder is the effects' route:
-// one articulation per resident sample and `programMap[slot] = row`. The three row sets are the measured
-// resident blocks of docs/127: FF4's boot DIR + payload, FF5's slots 0-7 (the eight sample payloads are
-// the SAME bytes as FF6's: their DIR entries point at byte-identical material), and FF6's library rows
-// 0-7, which are documented as the eight resident samples.
+// one articulation per resident sample and `programMap[slot] = row`. The four row sets are the measured
+// resident blocks: FF4's boot DIR + payload, FF5's slots 0-7, FF6's library rows 0-7, and CHRONO TRIGGER's
+// nine oracle-measured rows (`ct_sfx_samples_generated.h`; CT shares 5 of its 9 payloads with FF6's
+// resident set and 2 of those are whole-sample loops).
+//
+// THE LOOP DECISION IS THE HARDWARE'S, and this paragraph is the fix for the user's "some sound effect
+// samples are not being looped correctly in FF5/6/CT". A row's looped status is the LOOP bit of its
+// END-flagged BRR block (`BrrStream::looped`, which `decodeBrr` reads exactly there); the loop POINT is
+// the DIR entry's second field, and when that field equals the start address the row is a WHOLE-SAMPLE
+// LOOP at offset 0, not a one-shot. The sample LIBRARIES' one-shot decisions are a different, instrument-
+// level policy (FF5 sfx1-3, FF6's five tiny rows, `instruments/ct.sample_library.json`'s two rows) and
+// are not consulted here: this bank exists to reproduce the cartridge's EFFECTS, and the effects that
+// select those tiny rows include sustained ones (measured: CT sustained effects 50/5E/71/BE/BF on slot 0
+// and 6C/88/BB/C0/C3/E0 on slot 5; FF6's 21/FB on rows 2 and 77/A7 on row 5; FF5's 3C/69/80/84 on row 5
+// and 87 on row 7). A one-shot there cuts the sustained sound off.
 std::shared_ptr<const AkaoBank> buildSnesResidentSfxBankForImport(
     std::string_view driverId, std::span<const std::uint8_t> rom, std::string* detail) {
   namespace snes = akseq::codec::snes;
 
-  // One resident row: where its BRR payload is in the cartridge, and the loop the hardware data names.
-  // The LENGTH is walked to the END block below rather than taken from the next row, because the DIR's
-  // gaps in these banks are not the sample extents.
+  // One resident row: where its BRR payload is in the cartridge, the loop the DIR names, and (only for
+  // the CT table, whose generated header states them) the length and END-LOOP bit that must be found in
+  // the ROM -- a mismatch means the image is not the one the table describes, so the bank is refused
+  // rather than built from bytes the table does not account for.
   struct ResidentRow {
     std::uint32_t romOffset = 0;
-    std::uint32_t loopOffset = 0;  // bytes into the payload; meaningful only when `looped`
-    bool looped = false;
+    std::uint32_t loopOffset = 0;  // bytes into the payload; 0 is a VALID whole-sample loop start
+    std::uint32_t expectedLength = 0;  // 0 = not asserted (FF4/FF5/FF6 walk it themselves)
+    int expectedBrrLoop = -1;          // -1 = not asserted; 0/1 = the END block's LOOP bit
   };
   std::vector<ResidentRow> rows;
   std::string source;
 
-  // THE LENGTH: whole 9-byte BRR blocks up to and including the one carrying the END flag.
+  // THE LENGTH: whole 9-byte BRR blocks up to and including the one carrying the END flag. The bound is
+  // 256 blocks (2,304 bytes), not the 64 blocks this walk used before: FF4's seventh boot row is a 1,044-
+  // byte (116-block) one-shot at ROM 0x0219ED, and the old 576-byte cap returned "no END block" for it, so
+  // that real cartridge sample was silently dropped and docs/127 section 8 said FF4 has six rows. The cap
+  // exists only to bound a malformed stream; 2,304 bytes is far past every resident row measured (the
+  // largest is 1,044) and still finite.
   const auto payloadLength = [](std::span<const std::uint8_t> image,
                                 std::uint32_t at) -> std::uint32_t {
-    for (std::uint32_t bytes = 9; bytes <= 9u * 64u && at + bytes <= image.size(); bytes += 9u) {
+    for (std::uint32_t bytes = 9; bytes <= 9u * 256u && at + bytes <= image.size(); bytes += 9u) {
       if ((image[at + bytes - 9u] & 1u) != 0u) return bytes;
     }
     return 0;
@@ -2304,8 +2323,10 @@ std::shared_ptr<const AkaoBank> buildSnesResidentSfxBankForImport(
       if (start == 0 || start == 0xFFFFu) break;  // $FFFF is the table's terminator
       ResidentRow row;
       row.romOffset = kPayloadRom + static_cast<std::uint32_t>(start - kFirstStart);
+      // THE DIR'S LOOP WORD IS THE LOOP POINT, 0 INCLUDED: when it equals the start the row is a
+      // whole-sample loop if the END block says LOOP (slot 6 here is the opposite: loop == start AND the
+      // END block's LOOP bit is clear, so it is a one-shot by hardware data, not by an offset test).
       row.loopOffset = loop >= start ? static_cast<std::uint32_t>(loop - start) : 0u;
-      row.looped = row.loopOffset != 0u;
       rows.push_back(row);
     }
     source = "FF4 resident boot SFX bank";
@@ -2313,7 +2334,11 @@ std::shared_ptr<const AkaoBank> buildSnesResidentSfxBankForImport(
     // FF5 has no DIR in the cartridge: the eight slot starts are RUNTIME ARAM state, measured identical
     // in every FF5 capture (docs/127 section 1: $4800 $4824 $4848 $486C $48AB $48D8 $48EA $48FC), and
     // their payload block is ROM 0x041E41 (`ff5_sample_library_generated.h`: the residents follow
-    // ROM = 0x03D641 + ARAM, which holds for exactly those slots in every song).
+    // ROM = 0x03D641 + ARAM, which holds for exactly those slots in every song). The loop words were read
+    // from the same live DIR page ($1B00 in 68/68 captures): loop-at-start for slots 0,1,2,5,6,7 and +27
+    // for slots 3,4. Slots 0-2 are the tiny pulse-train wavetables whose one-shot flag belongs to the
+    // sample LIBRARY (an instrument decision); this bank follows the cartridge's END blocks, which say
+    // LOOP for all eight rows, because the effects that select them are reproduced here.
     static constexpr std::uint16_t kResidentStarts[8] = {0x4800, 0x4824, 0x4848, 0x486C,
                                                          0x48AB, 0x48D8, 0x48EA, 0x48FC};
     static constexpr std::uint16_t kResidentLoops[8] = {0x4800, 0x4824, 0x4848, 0x4887,
@@ -2334,30 +2359,81 @@ std::shared_ptr<const AkaoBank> buildSnesResidentSfxBankForImport(
       row.loopOffset = kResidentLoops[slot] >= kResidentStarts[slot]
                            ? static_cast<std::uint32_t>(kResidentLoops[slot] - kResidentStarts[slot])
                            : 0u;
-      row.looped = row.loopOffset != 0u;
       rows.push_back(row);
     }
     source = "FF5 resident SFX bank";
-  } else if (driverId == "ff6") {
-    // FF6's resident set IS library rows 0-7: the generated library's own header states "the eight
-    // resident samples (directory slots 0-7) are the first 8 rows here", and their (start, loop) pairs
-    // are also stored verbatim in the ROM at 0x052018. The rows carry the loop decision and loop offset.
-    if (!snes::probeFf6Rom(rom).isFf6Rom) {
+  } else if (driverId == "ff6" || driverId == "ct") {
+    // TWO IDs REACH THIS BUILDER FOR ONE AKAO FAMILY. "ff6" is the import registry's driver id (the CT
+    // cartridge is decoded through the same V4 import driver); "ct" is the SHELL's provenance id for the
+    // V4-CT variant, which ui/shell.cpp sets from `probeFf6Rom` and passes to this call. Neither id may
+    // choose the resident table: the probe's VARIANT does. Treating "ct" as unknown here made the shell
+    // silently fall back to the CT MUSIC slot bank for an effect (the "samples are wrong" symptom), so both
+    // ids are accepted and the variant decides between FF6's and Chrono Trigger's nine/ eight rows.
+    const snes::Ff6RomProbe probe = snes::probeFf6Rom(rom);
+    if (!probe.isFf6Rom) {
       if (detail != nullptr) *detail = "resident SFX bank: not an AKAO SNES V4 image";
       return nullptr;
     }
-    const std::size_t count =
-        std::min<std::size_t>(8, static_cast<std::size_t>(snes::kFf6LibrarySampleCount));
-    for (std::size_t slot = 0; slot < count; ++slot) {
-      const snes::Ff6LibrarySample& sample = snes::kFf6LibrarySamples[slot];
-      if (sample.romAddress == 0 || sample.lengthBytes == 0) continue;
-      ResidentRow row;
-      row.romOffset = sample.romAddress;
-      row.loopOffset = sample.loopOffset;
-      row.looped = sample.hasLoop != 0;
-      rows.push_back(row);
+    if (probe.variant == snes::Ff6Variant::ChronoTrigger) {
+      // ---- CHRONO TRIGGER: NINE RESIDENT SFX ROWS FROM THE ORACLE-MEASURED TABLE ------------------
+      //
+      // The table (`ct_sfx_samples_generated.h`) was generated by `tools/make_ct_sfx_samples.py` from the
+      // 183-capture CT sound-effect oracle, cross-checked byte for byte against this cartridge's resident
+      // block at ROM 0x0740B6. The block must be exactly where the table says and every row's walked
+      // length and END-block LOOP bit must agree with it: a mismatch means this image is not the one the
+      // table describes, and a bank built from it would carry loop points that belong to other bytes.
+      const std::uint32_t blockStart = snes::kCtSfxResidentRomAddress;
+      const std::uint32_t blockEnd = blockStart + snes::kCtSfxResidentLengthBytes;
+      if (rom.size() < blockEnd) {
+        if (detail != nullptr) {
+          *detail = "resident SFX bank: the Chrono Trigger image is shorter than its resident SFX block "
+                    "at ROM 0x0740B6";
+        }
+        return nullptr;
+      }
+      std::uint32_t expectedAt = blockStart;
+      for (std::size_t slot = 0; slot < snes::kCtSfxSampleCount; ++slot) {
+        const snes::CtSfxSample& sample = snes::kCtSfxSamples[slot];
+        if (sample.dirSlot != slot || sample.romAddress != expectedAt) {
+          if (detail != nullptr) {
+            *detail = "resident SFX bank: the Chrono Trigger table's row " + std::to_string(slot) +
+                      " is not the next row of the resident block at ROM 0x0740B6";
+          }
+          return nullptr;
+        }
+        ResidentRow row;
+        row.romOffset = sample.romAddress;
+        row.loopOffset = sample.loopOffsetBytes;
+        row.expectedLength = sample.lengthBytes;
+        row.expectedBrrLoop = (sample.brrEndLoop != 0) ? 1 : 0;
+        rows.push_back(row);
+        expectedAt += sample.lengthBytes;
+      }
+      if (expectedAt != blockEnd) {
+        if (detail != nullptr) {
+          *detail = "resident SFX bank: the Chrono Trigger table's rows do not span its resident block";
+        }
+        return nullptr;
+      }
+      source = "Chrono Trigger resident SFX bank";
+    } else {
+      // FF6's resident set IS library rows 0-7: the generated library's own header states "the eight
+      // resident samples (directory slots 0-7) are the first 8 rows here", and their (start, loop) pairs
+      // are also stored verbatim in the ROM at 0x052018. The LIBRARY's `hasLoop` is not consulted: it
+      // marks five of these rows one-shot under the instrument-level policy, while the cartridge's END
+      // blocks say LOOP and the effects that sustain on rows 1,2,5 need the loop (see the file comment).
+      const std::size_t count =
+          std::min<std::size_t>(8, static_cast<std::size_t>(snes::kFf6LibrarySampleCount));
+      for (std::size_t slot = 0; slot < count; ++slot) {
+        const snes::Ff6LibrarySample& sample = snes::kFf6LibrarySamples[slot];
+        if (sample.romAddress == 0 || sample.lengthBytes == 0) continue;
+        ResidentRow row;
+        row.romOffset = sample.romAddress;
+        row.loopOffset = sample.loopOffset;  // 0 for the five whole-sample loops
+        rows.push_back(row);
+      }
+      source = "FF6 resident SFX bank";
     }
-    source = "FF6 resident SFX bank";
   } else {
     if (detail != nullptr) *detail = "no resident SFX bank for driver '" + std::string(driverId) + "'";
     return nullptr;
@@ -2374,21 +2450,56 @@ std::shared_ptr<const AkaoBank> buildSnesResidentSfxBankForImport(
   std::uint32_t cursor = bank.spuDest;
   std::size_t oneShots = 0;
   std::size_t loopedRows = 0;
+  std::size_t wholeSampleLoops = 0;
+  std::size_t baseRows = 0;
+  std::size_t copies = 0;
   for (std::size_t slot = 0; slot < rows.size(); ++slot) {
     const ResidentRow& row = rows[slot];
     const std::uint32_t length = payloadLength(rom, row.romOffset);
     if (length == 0 || static_cast<std::size_t>(row.romOffset) + length > rom.size()) continue;
+    // A GENERATED TABLE THAT DISAGREES WITH THE BYTES IS REFUSED, not partly believed (CT only: FF4/FF5/FF6
+    // walk these facts from the image themselves).
+    char rowHex[16];
+    std::snprintf(rowHex, sizeof rowHex, "0x%06X", row.romOffset);
+    if (row.expectedLength != 0 && length != row.expectedLength) {
+      if (detail != nullptr) {
+        *detail = source + ": row " + std::to_string(slot) + " walks to " + std::to_string(length) +
+                  " BRR byte(s) at ROM " + rowHex + ", the generated table says " +
+                  std::to_string(row.expectedLength) + " - refusing a bank from an image the table does "
+                  "not describe";
+      }
+      return nullptr;
+    }
     const BrrStream decoded = decodeBrr(rom.subspan(row.romOffset, length));
     if (decoded.pcm.size() < kAutoMinPcmSamples) continue;
-    bool isLooped = row.looped && decoded.looped;
+    // ---- THE LOOP DECISION IS THE HARDWARE'S: THE END-FLAGGED BLOCK'S LOOP BIT ------------------
+    //
+    // `decodeBrr` sets `.looped` from bit 1 of the block carrying the END flag, which is exactly what the
+    // S-DSP reads: when that bit is set the voice repeats for ever from the DIR's loop address. So the
+    // decision is NOT "the DIR loop differs from the start" and NOT a library flag. A DIR loop equal to the
+    // start (offset 0) is a WHOLE-SAMPLE LOOP, and `keepLoopStart=true` preserves it: the encoder latches a
+    // loop-start on block 0 and repeats from the row's start, which is what the cartridge does.
+    bool isLooped = decoded.looped;
+    if (row.expectedBrrLoop >= 0 && static_cast<int>(isLooped) != row.expectedBrrLoop) {
+      if (detail != nullptr) {
+        *detail = source + ": row " + std::to_string(slot) + "'s END block LOOP bit is " +
+                  (isLooped ? "set" : "clear") + " at ROM " + rowHex +
+                  ", the generated table says " + (row.expectedBrrLoop != 0 ? "set" : "clear") +
+                  " - refusing a bank whose loop is not the one the table records";
+      }
+      return nullptr;
+    }
     std::size_t sourceLoop = 0;
     if (isLooped) {
-      // A BRR byte offset names a block; the decoder's PCM has 16 frames per block.
+      // A BRR byte offset names a block; the decoder's PCM has 16 frames per block. Offset 0 is kept as 0:
+      // it is the cartridge's own loop point for the two tiny wavetables, not a missing value.
       sourceLoop = (static_cast<std::size_t>(row.loopOffset) / 9u) * 16u;
-      if (sourceLoop == 0 || sourceLoop >= decoded.pcm.size()) {
+      if (sourceLoop >= decoded.pcm.size()) {
+        // Only a DIR loop that cannot be a block start inside the stream reaches this: choose a start the
+        // same way the auto bank does for a record that names none, and report it as chosen.
         sourceLoop = chooseUnrecordedLoopStart(decoded.pcm);
       }
-      if (sourceLoop == 0 || sourceLoop >= decoded.pcm.size()) isLooped = false;
+      if (sourceLoop >= decoded.pcm.size()) isLooped = false;
     }
     // THE SAME TRANSCODE EVERY OTHER SNES BANK USES (decodeBrr -> solve/resample -> SPU ADPCM), not a
     // second encoder, so a resident row here is the same kind of row a music bank's row is.
@@ -2417,6 +2528,7 @@ std::shared_ptr<const AkaoBank> buildSnesResidentSfxBankForImport(
     bank.programMap[slot] = static_cast<std::int32_t>(bank.articulations.size());
     const std::size_t baseArtIndex = bank.articulations.size();
     bank.articulations.push_back(art);
+    ++baseRows;
     bank.samples.insert(bank.samples.end(), transcoded.blocks.begin(), transcoded.blocks.end());
     cursor += static_cast<std::uint32_t>(transcoded.blocks.size());
     // ---- THE PSX/PS2 PITCH-RANGE COPIES (PlayerOptions::PitchRange::ExtendSamples) ----
@@ -2476,12 +2588,14 @@ std::shared_ptr<const AkaoBank> buildSnesResidentSfxBankForImport(
           static_cast<std::int32_t>(bank.articulations.size());
       bank.articulationNames.push_back(sampleName(bank.articulations.size()));
       bank.articulations.push_back(copyArt);
+      ++copies;
       bank.samples.insert(bank.samples.end(), copyTranscoded.blocks.begin(),
                           copyTranscoded.blocks.end());
       cursor += static_cast<std::uint32_t>(copyTranscoded.blocks.size());
     }
     if (isLooped) {
       ++loopedRows;
+      if (sourceLoop == 0) ++wholeSampleLoops;
     } else {
       ++oneShots;
     }
@@ -2491,12 +2605,25 @@ std::shared_ptr<const AkaoBank> buildSnesResidentSfxBankForImport(
     return nullptr;
   }
   if (detail != nullptr) {
-    char line[512];
+    // THE ROW COUNT AND THE PROGRAM COUNT ARE DIFFERENT NUMBERS once the octave copies are appended: the
+    // rows are base + copies, while the program map's last mapped program is the largest copy program. The
+    // old line printed `articulations.size()-1` as the program bound, which over-claimed the mapped range.
+    std::size_t mappedPrograms = 0;
+    std::size_t highestProgram = 0;
+    for (std::size_t program = 0; program < bank.programMap.size(); ++program) {
+      if (bank.programMap[program] >= 0) {
+        ++mappedPrograms;
+        highestProgram = program;
+      }
+    }
+    char line[768];
     std::snprintf(line, sizeof line,
-                  "%s: %zu resident sound-effect row(s) (%zu one-shot, %zu looped), programs 0..%zu "
-                  "mapped, %zu bytes of SPU-ADPCM",
-                  source.c_str(), bank.articulations.size(), oneShots, loopedRows,
-                  bank.articulations.size() - 1u, bank.samples.size());
+                  "%s: %zu resident sound-effect row(s) = %zu base row(s) (%zu one-shot, %zu looped, %zu "
+                  "of them whole-sample loops at DIR loop == start) + %zu octave copy(ies); %zu "
+                  "program(s) mapped (highest 0..%zu); %zu bytes of SPU-ADPCM; the loop decision is each "
+                  "base row's END-block LOOP bit, not a library flag",
+                  source.c_str(), bank.articulations.size(), baseRows, oneShots, loopedRows,
+                  wholeSampleLoops, copies, mappedPrograms, highestProgram, bank.samples.size());
     *detail = line;
   }
   return std::make_shared<const AkaoBank>(std::move(bank));

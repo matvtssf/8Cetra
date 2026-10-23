@@ -196,8 +196,15 @@ struct SnesImportDriver {
   // inventing rows. A driver that fills these must keep `SnesImportSong::index` an SFX index space of its own:
   // `decodeRomSoundEffect` takes that index back, and it is never passed to `decodeRomSong`.
   //
+  // A VARIANT IS NOT A DRIVER. Chrono Trigger's V4-CT is a variant of the FF6 V4 driver
+  // (`Ff6Variant`; docs/94, docs/130), so the `ff6` registry entry answers a CT image's effects too and
+  // the variant inside the driver decides the bank, the command widths, the end opcodes and the decode
+  // layout. A caller sees effects either way; it never branches on the game.
+  //
   // The effect's rows are `SnesImportSong` rather than a new type on purpose: the second tab shows the same
-  // columns as the first, and the shell's info/report path then needs no second shape.
+  // columns as the first, and the shell's info/report path then needs no second shape. A driver MAY fill in
+  // `title` (CT does, from a documented research source - docs/130 section 6); when it leaves the title empty
+  // the caller labels the row by id ("Sound Effect NN"), which is all a cartridge that names no effects knows.
   std::vector<SnesImportSong> (*listSoundEffects)(std::span<const std::uint8_t> rom) = nullptr;
   base::Result<akseq::codec::akao::Sequence> (*decodeRomSoundEffect)(
       std::span<const std::uint8_t> rom, int sfxIndex, const SnesImportOptions& options) = nullptr;

@@ -11,7 +11,8 @@
 //   [1] the encoding helpers' exact values (0x80|NCK, and the inverse for the writers);
 //   [2] the four drivers' decoded corpora: every NoiseClock operand MUST have bit 7 and a 5-bit NCK, with
 //       per-game event/raw pins (FF4 music 5 events, FF5 music 0, FF6 music 7, CT music 19; effects 315 /
-//       242 / 205 / 0) and the pinned raw bytes (e.g. FF4's Song 62 carries 0x96 = NCK $16);
+//       242 / 205 / 204 — CT's effects exist since docs/130 detected the V4-CT bank, and 86 of its 183 rows
+//       carry a clock) and the pinned raw bytes (e.g. FF4's Song 62 carries 0x96 = NCK $16);
 //   [3] the falsifiability: the old reading of that operand is > 2400 cents away from the APU rate;
 //   [4] the write side: a flagged model operand writes the driver's own NCK back byte-exactly (all 32
 //       values), a PSX-sourced clock maps to the nearest NCK, and an FF4 snapshot with noise round-trips
@@ -176,9 +177,11 @@ int main() {
       {"ff4", ff4Dir, 3, 5, 315, 87, {0x8E, 0x8F, 0x90, 0x96, 0x96}},
       {"ff5", ff5Dir, 0, 0, 242, 68, {}},
       {"ff6", ff6Dir, 4, 7, 205, 87, {0x90, 0x93, 0x96, 0x98, 0x98, 0x9A, 0x9A}},
-      // CT is a V4 image (the ff6 driver): its music carries noise, its cartridge carries no SFX bank of
-      // the kind the FF4/FF5/FF6 readers enumerate, so 0 effects - an empty list, not a missing reader.
-      {"ct", ctDir, 8, 19, 0, 0,
+      // CT is a V4 image (the ff6 driver). Its MUSIC carries noise; its EFFECTS were not enumerated before
+      // docs/130 detected the V4-CT bank, so this row pinned 0/0. Now that the 183-effect bank is read,
+      // 86 of its rows carry a `0xAC NoiseClock` and they contribute 204 events (both measured by this test
+      // over the real cartridge; the encoding check above applies to every one of them).
+      {"ct", ctDir, 8, 19, 204, 86,
        {0x90, 0x90, 0x90, 0x93, 0x93, 0x95, 0x97, 0x98, 0x98, 0x98, 0x98, 0x9A, 0x9A, 0x9A, 0x9A, 0x9B,
         0x9B, 0x9C, 0x9F}},
   };

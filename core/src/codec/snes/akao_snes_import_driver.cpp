@@ -22,6 +22,10 @@
 #include "akseq/codec/snes/ff6_rom_songs_generated.h"
 #include "akseq/codec/snes/ct_rom_slot_map_generated.h"
 #include "akseq/codec/snes/ct_rom_song_titles_generated.h"
+// THE CHRONO TRIGGER SOUND-EFFECT NAMES. The cartridge names none: these are the Chrono Compendium
+// pack's (generated header, provenance in its banner); the driver falls back to "Sound Effect XX" when
+// the pack has no name. docs/130 records the attribution and the markers baked as facts.
+#include "akseq/codec/snes/ct_sfx_names_generated.h"
 #include "akseq/codec/snes/ff6_sample_names.h"
 #include "akseq/codec/snes/ff6_slot_map_generated.h"
 // For `buildFf5MappingSource`, which answers the FF5 driver's `mappingRows`: the rows are the programs the
@@ -650,6 +654,21 @@ struct SnesSfxEffect {
   // The first stream's ROM file offset; the row's address.
   std::uint32_t romAddress = 0;
   std::size_t byteLength = 0;
+
+  // THE ROW'S TITLE, when the driver has one. Empty for FF4/FF5/FF6: none of those cartridges names
+  // its effects, so the list prints "Sound Effect NN". Chrono Trigger's names come from the Chrono
+  // Compendium pack (a research claim, attributed in docs/130 and in the generated header), which is
+  // why the title travels on the effect rather than being formatted by `sfxSongsToImport`.
+  std::string title;
+  // CT ONLY: the sample programs this effect selects that are NOT among the cartridge's resident
+  // sample slots 0..8. Such a row decodes correctly but cannot SOUND faithfully from the resident
+  // bank -- the game loads those samples per song -- so the decode says so (docs/130 section 5).
+  std::vector<int> nonResidentPrograms;
+  // CT ONLY: true when the table's FIRST stream word is null and the SECOND word starts the effect
+  // (ids 0x67 and 0x80; the oracle captures show the driver playing that second stream). The sound is
+  // the same -- the one stream becomes the effect's first track -- but the row's provenance is
+  // different and the decode says so.
+  bool secondWordOnly = false;
 };
 
 std::string sfxTitle(int index) {
@@ -683,7 +702,9 @@ std::vector<SnesImportSong> sfxSongsToImport(const std::vector<SnesSfxEffect>& e
   for (const SnesSfxEffect& effect : effects) {
     SnesImportSong row;
     row.index = effect.index;
-    row.title = sfxTitle(effect.index);
+    // The driver's own title when it has one (CT's research names); the positional placeholder is the
+    // fallback and the honest answer for a cartridge that names nothing.
+    row.title = effect.title.empty() ? sfxTitle(effect.index) : effect.title;
     row.driverId = driverId;
     row.verified = effect.verified;
     row.address = effect.romAddress;
@@ -1066,6 +1087,317 @@ base::Result<akseq::codec::akao::Sequence> ff5DecodeRomSoundEffect(
   return decoded;
 }
 
+// --- CHRONO TRIGGER (V4-CT) ---------------------------------------------------------------
+//
+// THE SAME ARCHITECTURE AS FF6, MOVED AND WITH DIFFERENT COMMAND WIDTHS. Chrono Trigger is a
+// `Ff6Variant::ChronoTrigger` image to `probeFf6Rom` (docs/94), so its effects are reached through
+// the ff6 driver's own two members -- the variant decides everything below. Measured
+// (scratch/ctsfx/detect/probe_a..e, the evidence in docs/130):
+//
+//   effect table  256 x two LE u16 at ARAM $2F00 == ROM 0x07430B, copied up by the boot upload
+//                 together with the streams: block = 0x400 table + 0x1400 streams, ARAM
+//                 $2F00..$46FF == ROM 0x07430B..0x074B0B.
+//   streams       ARAM $3300..$46FF. Walked with CT's OWN 60-byte command-length table (ROM
+//                 0x073891 == driver base + $13CC): the command space starts at $C4 because
+//                 0x100 - 60 = 0xC4, and CT's $FD is VolumeAlt (1 operand), NOT an End. The end
+//                 opcodes are therefore {EB,EC,ED,EE,EF,FE,FF} -- FF6's set minus $FD.
+//   voices        a word of 0 starts no voice. 181 ids have a first stream; 0x67 and 0x80 have a
+//                 NULL first word and a valid SECOND word ($37B6 / $3A76), and their oracle captures
+//                 show the driver's live cursor inside that second stream (dp $20 = $37BB / $3A85
+//                 with dp $8E = the id) -- so a row is playable when EITHER word names a stream.
+//                 That is exactly the pack's 183 .spc files. FLATTENED: 353 streams, 0 desyncs.
+//   jumps         $E9/$EA are JumpToSfxLo/Hi: `E9 n` continues at word[$2F00+4n], `EA n` at
+//                 +4n+2, and a null destination ends the voice. Measured over the 183 rows: 41 rows
+//                 / 75 sites use them, 5 distinct destinations ($46EC and $46F0 -- the [0xFE] tail
+//                 -- $4244, $424E, $3EFF); every flattened stream reaches an End with no cycle, max
+//                 88 bytes. The music decoder treats $E9/$EA as a no-op, so the rows are FLATTENED
+//                 here exactly as FF6's are; that is what lets the shared decoder read them.
+//   loops         `$E2 LoopStart count` with count 0 is the driver's infinite loop. After
+//                 flattening 53 rows carry one; the pack's [LOOPS] set (51) is a subset, the two
+//                 extras being 0xE3 and 0xF4 (both "not used in events"). That 51/51 containment is
+//                 the cross-check that the id -> table -> name join is right (docs/130 section 4).
+//
+// THE DECODE IS A SYNTHESISED MACHINE STATE, the FF6 route with CT's own layout: the real driver
+// image at ARAM $0200, the real resident effect bank at $2F00, the flattened voices in a pool at
+// $4A00, and a V4 header at $2000 (D = $2024, E = $5C24 -- CT's driver loads a song header at $2000
+// and its track region at $2024). The existing `decodeFf6AramSongToFf7` then probes the image as the
+// V4-CT variant (its ladder/table check) and converts with CT's own command meanings and tempo law.
+constexpr std::uint32_t kCtSfxDriverRomFallback = 0x0724C5;  // where the CT cartridge keeps it
+constexpr std::uint32_t kCtSfxBankRom = 0x07430B;
+constexpr std::size_t kCtSfxBankBytes = 0x1800;
+constexpr std::uint16_t kCtSfxBankAram = 0x2F00;
+constexpr std::size_t kCtSfxTableBytes = 0x400;
+constexpr std::uint16_t kCtSfxStreamAram = kCtSfxBankAram + static_cast<std::uint16_t>(kCtSfxTableBytes);
+constexpr std::uint16_t kCtSfxStreamAramEnd =
+    kCtSfxBankAram + static_cast<std::uint16_t>(kCtSfxBankBytes);
+constexpr int kCtSfxCount = 256;
+// 0x100 - 60: the driver's 60-byte command-length table covers $C4..$FF, so $C4 is where commands
+// begin and every byte below it is a one-byte note. Derived, not transcribed (the FF6 constant
+// `kFf6FirstCommand` happens to be the same value, but CT's table is the one this walk uses).
+constexpr std::uint8_t kCtSfxFirstCommand = 0xC4;
+constexpr std::array<std::uint8_t, 7> kCtSfxEndOpcodes{0xEB, 0xEC, 0xED, 0xEE,
+                                                      0xEF, 0xFE, 0xFF};
+// The synthetic V4 song: CT's driver loads the header at $2000 and the track region at $2024
+// (kCtSongAramBase), so the header sits 0x24 bytes before the region exactly as V4 requires.
+constexpr std::uint16_t kCtSfxTrackHeaderAram = 0x2000;
+constexpr std::uint16_t kCtSfxTrackRegionAram = kCtSongAramBase;
+constexpr std::uint16_t kCtSfxFlatPoolAram = 0x4A00;
+// E: above the flattened pool and below the 64 KiB end. The span $2024..$5C24 (0x3C00) also covers
+// the real effect bank copied at $2F00; a V4 song region may be that long (the capacity is 0xE3DC).
+constexpr std::uint16_t kCtSfxRegionEndAram = 0x5C24;
+constexpr std::size_t kCtSfxFlatMaxBytes = 0x800;
+// The cartridge's boot-resident SFX samples are DIR slots 0..8 (scratch/ctsfx/HANDOFF.md section B,
+// measured in all 183 oracle captures). A `$DC ProgramChange` operand IS the SRC slot for this
+// driver, so a program outside 0..8 selects a sample the game loads per song.
+constexpr int kCtSfxResidentSlotCount = 9;
+
+static_assert(kCtSfxStreamAram == 0x3300, "the CT stream area's ARAM base moved");
+static_assert(kCtSfxStreamAramEnd == 0x4700, "the CT stream area's ARAM end moved");
+static_assert(kCtSfxTrackRegionAram == 0x2024, "CT's song track region moved");
+static_assert(kCtSfxTrackHeaderAram + 0x24 == kCtSfxTrackRegionAram,
+              "the V4 header must sit 0x24 bytes before its track region");
+static_assert(kCtSfxFirstCommand + 60 == 0x100, "the CT command table covers $C4..$FF");
+
+bool inCtSfxStreams(std::uint16_t address) {
+  return address >= kCtSfxStreamAram &&
+         static_cast<std::uint32_t>(address) < kCtSfxStreamAramEnd;
+}
+
+// Flatten one CT effect stream: copy its bytes, and where it ends in an `$E9`/`$EA` jump, resolve the
+// destination through the effect table itself (CT's table base == the block base, so the entry is at
+// `4*n` / `4*n+2` in the block) and continue with the target's bytes. Measured over the 183 rows: 5
+// distinct destinations, no cycles, every row reaches an End at depth <= 8; the bounds make a future
+// cycle a refusal rather than a hang. `programs` collects the `$DC` operands in execution order.
+bool flattenCtSfxStream(std::span<const std::uint8_t> block, std::uint16_t startAram,
+                        std::span<const std::uint8_t> operandWidths, std::vector<std::uint8_t>* out,
+                        std::vector<int>* programs, int depth) {
+  if (depth > 8 || out->size() > kCtSfxFlatMaxBytes) return false;
+  if (startAram < kCtSfxBankAram) return false;
+  std::size_t off = static_cast<std::size_t>(startAram) - kCtSfxBankAram;
+  for (int guard = 0; guard < 4096; ++guard) {
+    if (off >= block.size()) return false;
+    const std::uint8_t op = block[off];
+    if (op < kCtSfxFirstCommand) {
+      out->push_back(op);
+      ++off;
+      continue;
+    }
+    if (std::find(kCtSfxEndOpcodes.begin(), kCtSfxEndOpcodes.end(), op) !=
+        kCtSfxEndOpcodes.end()) {
+      out->push_back(0xEB);  // a CT End (one byte, no operands): the flattened stream stops here
+      return true;
+    }
+    if (op == 0xE9 || op == 0xEA) {  // JumpToSfxLo / JumpToSfxHi
+      if (off + 1 >= block.size()) return false;
+      const std::size_t operand = block[off + 1];
+      const std::size_t tableAt = 4 * operand + (op == 0xE9 ? 0u : 2u);
+      if (tableAt + 2 > block.size()) return false;
+      const std::uint16_t destination = sfxU16(block, tableAt);
+      if (destination == 0) {  // the handler treats a null destination as End
+        out->push_back(0xEB);
+        return true;
+      }
+      if (!inCtSfxStreams(destination)) return false;
+      return flattenCtSfxStream(block, destination, operandWidths, out, programs, depth + 1);
+    }
+    const std::size_t index = static_cast<std::size_t>(op) - kCtSfxFirstCommand;
+    if (index >= operandWidths.size()) return false;
+    const std::size_t length = 1u + operandWidths[index];
+    if (off + length > block.size()) return false;
+    if (op == 0xDC && length >= 2) programs->push_back(block[off + 1]);  // ProgramChange == SRCN
+    out->insert(out->end(), block.begin() + static_cast<std::ptrdiff_t>(off),
+                block.begin() + static_cast<std::ptrdiff_t>(off + length));
+    off += length;
+  }
+  return false;
+}
+
+std::vector<SnesSfxEffect> ctSoundEffects(std::span<const std::uint8_t> rom) {
+  std::vector<SnesSfxEffect> out;
+  const Ff6RomProbe probe = probeFf6Rom(rom);
+  if (!probe.isFf6Rom || probe.variant != Ff6Variant::ChronoTrigger) return out;
+  if (rom.size() < kCtSfxBankRom + kCtSfxBankBytes) return out;
+  const std::span<const std::uint8_t> block = rom.subspan(kCtSfxBankRom, kCtSfxBankBytes);
+  const std::span<const std::uint8_t> operandWidths =
+      ff6DocumentedCommandLengthsForVariant(Ff6Variant::ChronoTrigger);
+  if (operandWidths.size() < 60) return out;
+
+  // THE TABLE IS ACCEPTED ONLY IF EVERY NON-ZERO WORD LANDS IN THE RESIDENT STREAM AREA. The ROM
+  // offsets above are this image family's; a revision whose bank moved must answer "no effects
+  // detected" rather than walk whatever happens to sit at those offsets. MEASURED on the CT
+  // cartridge: 183 rows with at least one valid word, 0 words outside the stream area.
+  int entries = 0;
+  int outside = 0;
+  for (int id = 0; id < kCtSfxCount; ++id) {
+    const std::uint16_t first = sfxU16(block, static_cast<std::size_t>(4 * id));
+    const std::uint16_t second = sfxU16(block, static_cast<std::size_t>(4 * id + 2));
+    if (first != 0) {
+      ++entries;
+      if (!inCtSfxStreams(first)) ++outside;
+    }
+    if (second != 0) {
+      if (!inCtSfxStreams(second)) ++outside;
+    }
+  }
+  if (entries < 150 || outside != 0) return out;
+
+  for (int id = 0; id < kCtSfxCount; ++id) {
+    const std::size_t at = static_cast<std::size_t>(4 * id);
+    const std::uint16_t first = sfxU16(block, at);
+    const std::uint16_t second = sfxU16(block, at + 2);
+    // A ROW IS PLAYABLE WHEN EITHER WORD NAMES A STREAM. 0x67 and 0x80 have a null first word and a
+    // valid second one; the driver starts the voice that exists, and the oracle captures show it
+    // (docs/130 section 3), so they are listed rather than dropped.
+    std::vector<std::uint16_t> voices;
+    if (first != 0 && inCtSfxStreams(first)) voices.push_back(first);
+    if (second != 0 && second != first && inCtSfxStreams(second)) voices.push_back(second);
+    if (voices.empty()) continue;
+
+    SnesSfxEffect effect;
+    effect.index = id;
+    const bool firstValid = first != 0 && inCtSfxStreams(first);
+    effect.secondWordOnly = !firstValid;
+    effect.romAddress = kCtSfxBankRom + (static_cast<std::size_t>(voices.front()) - kCtSfxBankAram);
+    const char* name = ctSfxOracleNameFor(id);
+    effect.title = name != nullptr ? name : sfxTitle(id);
+    std::vector<int> programs;
+    for (const std::uint16_t voice : voices) {
+      std::vector<std::uint8_t> flat;
+      const bool ok = flattenCtSfxStream(block, voice, operandWidths, &flat, &programs, 0);
+      // `voices` holds the SOURCE addresses; the byte count is the flattened (executed) extent, as
+      // for FF6.
+      effect.voices.push_back(voice);
+      effect.voiceBytes.push_back(flat.size());
+      effect.byteLength += flat.size();
+      if (!ok) {
+        effect.verified = false;
+        effect.caveat = "the stream at ARAM $" + std::to_string(voice) +
+                        " contains a sound-effect jump this build cannot follow";
+      }
+    }
+    std::sort(programs.begin(), programs.end());
+    programs.erase(std::unique(programs.begin(), programs.end()), programs.end());
+    for (const int program : programs) {
+      if (program < 0 || program >= kCtSfxResidentSlotCount) effect.nonResidentPrograms.push_back(program);
+    }
+    out.push_back(std::move(effect));
+  }
+  return out;
+}
+
+base::Result<akseq::codec::akao::Sequence> ctDecodeRomSoundEffect(
+    std::span<const std::uint8_t> rom, int sfxIndex, const SnesImportOptions& options) {
+  const std::vector<SnesSfxEffect> effects = ctSoundEffects(rom);
+  const auto found = std::find_if(effects.begin(), effects.end(),
+                                  [sfxIndex](const SnesSfxEffect& e) { return e.index == sfxIndex; });
+  if (found == effects.end()) {
+    return {akseq::codec::akao::Sequence{},
+            base::Error{base::Code::NoSequence,
+                        "Chrono Trigger: no sound effect with index " + std::to_string(sfxIndex) +
+                            " in this ROM"}};
+  }
+  const Ff6RomProbe probe = probeFf6Rom(rom);
+  if (!probe.isFf6Rom || probe.variant != Ff6Variant::ChronoTrigger) {
+    return {akseq::codec::akao::Sequence{},
+            base::Error{base::Code::BadSignature,
+                        "Chrono Trigger: this image is not the V4-CT driver's"}};
+  }
+  if (probe.driverRomBase == kFf6DriverBaseUnknown) {
+    return {akseq::codec::akao::Sequence{},
+            base::Error{base::Code::BadSignature,
+                        "Chrono Trigger: the V4-CT driver image was not located in this ROM"}};
+  }
+  if (rom.size() < kCtSfxBankRom + kCtSfxBankBytes) {
+    return {akseq::codec::akao::Sequence{},
+            base::Error{base::Code::TooSmall,
+                        "Chrono Trigger: the ROM is too small to hold the effect bank"}};
+  }
+  const std::span<const std::uint8_t> block = rom.subspan(kCtSfxBankRom, kCtSfxBankBytes);
+  const std::span<const std::uint8_t> operandWidths =
+      ff6DocumentedCommandLengthsForVariant(Ff6Variant::ChronoTrigger);
+
+  // 1. The machine state: the real driver image at ARAM $0200, the real resident effect bank at $2F00.
+  if (static_cast<std::size_t>(probe.driverRomBase) + kCtDriverImageBytes > rom.size()) {
+    return {akseq::codec::akao::Sequence{},
+            base::Error{base::Code::TooSmall,
+                        "Chrono Trigger: the driver image runs past the end of the ROM"}};
+  }
+  std::vector<std::uint8_t> image(0x10000, 0);
+  const std::span<std::uint8_t> aram(image);
+  std::memcpy(aram.data() + kFf6DriverAramBase, rom.data() + probe.driverRomBase,
+              kCtDriverImageBytes);
+  std::memcpy(aram.data() + kCtSfxBankAram, block.data(), kCtSfxBankBytes);
+
+  // 2. Flatten each voice into the synthetic song's region, and remember where it went.
+  std::size_t pool = kCtSfxFlatPoolAram;
+  std::vector<std::uint16_t> flatAddresses;
+  for (const std::uint16_t source : found->voices) {
+    std::vector<std::uint8_t> flat;
+    std::vector<int> programs;
+    if (!flattenCtSfxStream(block, source, operandWidths, &flat, &programs, 0)) {
+      return {akseq::codec::akao::Sequence{},
+              base::Error{base::Code::NoSequence,
+                          "Chrono Trigger: the sound effect's stream at ARAM $" +
+                              std::to_string(source) + " contains a jump this build cannot follow"}};
+    }
+    if (pool + flat.size() > kCtSfxRegionEndAram) {
+      return {akseq::codec::akao::Sequence{},
+              base::Error{base::Code::TooSmall,
+                          "Chrono Trigger: the flattened effect does not fit in the synthetic song "
+                          "region"}};
+    }
+    std::memcpy(aram.data() + pool, flat.data(), flat.size());
+    flatAddresses.push_back(static_cast<std::uint16_t>(pool));
+    pool += flat.size();
+  }
+
+  // 3. The V4 header the decoder validates: D = CT's track region, E = end, eight track pointers, and
+  // the header itself 0x24 bytes before the region. A pointer equal to E is this format's NULL, so the
+  // unused voices are E. The second pointer set is mirrored, as docs/49 section 14.5 measured the
+  // cartridge does.
+  sfxPutU16(aram, kCtSfxTrackHeaderAram, kCtSfxTrackRegionAram);
+  sfxPutU16(aram, kCtSfxTrackHeaderAram + 2, kCtSfxRegionEndAram);
+  for (int track = 0; track < 8; ++track) {
+    const std::uint16_t pointer =
+        static_cast<std::size_t>(track) < flatAddresses.size()
+            ? flatAddresses[static_cast<std::size_t>(track)]
+            : kCtSfxRegionEndAram;
+    sfxPutU16(aram, kCtSfxTrackHeaderAram + 4 + 2 * static_cast<std::size_t>(track), pointer);
+    sfxPutU16(aram, kCtSfxTrackHeaderAram + 20 + 2 * static_cast<std::size_t>(track), pointer);
+  }
+
+  // 4. The existing V4-CT ARAM decoder + converter (the same call a CT snapshot takes).
+  base::Result<akseq::codec::akao::Sequence> decoded =
+      decodeFf6AramSongToFf7(aram, ff6Options(sfxDecodeOptions(options)));
+  if (!decoded.ok()) return decoded;
+  decoded.value.diagnostics.push_back(
+      std::string("sound effect ") + (found->title.empty() ? sfxTitle(found->index) : found->title) +
+      ": decoded from the resident Chrono Trigger (V4-CT) effect bank at ARAM $2F00 (ROM 0x07430B), " +
+      std::to_string(found->voices.size()) + " voice(s), $E9/$EA jumps flattened");
+  if (found->secondWordOnly) {
+    decoded.value.diagnostics.push_back(
+        "this row's first table word at ARAM $2F00 is null: the cartridge starts only its SECOND "
+        "stream, which this decode places as the effect's first track (measured from the oracle "
+        "capture's live cursor; docs/130 section 3)");
+  }
+  if (!found->nonResidentPrograms.empty()) {
+    std::string programs;
+    for (const int program : found->nonResidentPrograms) {
+      if (!programs.empty()) programs += ", ";
+      programs += std::to_string(program);
+    }
+    decoded.value.diagnostics.push_back(
+        "program(s) " + programs + " select sample slots outside the cartridge's " +
+        std::to_string(kCtSfxResidentSlotCount) +
+        " boot-resident SFX samples (DIR slots 0..8), so the resident-SFX bank cannot sound this "
+        "effect faithfully: the game loads those samples per song (docs/130 section 5)");
+  }
+  if (!found->verified) {
+    decoded.value.diagnostics.push_back("this effect is offered with a caveat: " + found->caveat);
+  }
+  return decoded;
+}
+
 // --- FF6 -------------------------------------------------------------------------------------
 //
 // Resident block ARAM $2C00..$4800 == ROM 0x05205E..0x053C5E; 256 table entries then streams at block
@@ -1140,7 +1472,11 @@ bool flattenFf6SfxStream(std::span<const std::uint8_t> block, std::uint16_t star
 std::vector<SnesSfxEffect> ff6SoundEffects(std::span<const std::uint8_t> rom) {
   std::vector<SnesSfxEffect> out;
   const Ff6RomProbe probe = probeFf6Rom(rom);
-  if (!probe.isFf6Rom || probe.variant != Ff6Variant::FinalFantasy6) return out;
+  if (!probe.isFf6Rom) return out;
+  // CHRONO TRIGGER IS A VARIANT OF THIS DRIVER, NOT A SEPARATE ONE (docs/94): the same member answers
+  // for it, and the variant decides the bank, the command widths, the end set and the decode layout.
+  if (probe.variant == Ff6Variant::ChronoTrigger) return ctSoundEffects(rom);
+  if (probe.variant != Ff6Variant::FinalFantasy6) return out;
   if (rom.size() < kFf6SfxBlockRom + kFf6SfxBlockBytes) return out;
   const std::span<const std::uint8_t> block = rom.subspan(kFf6SfxBlockRom, kFf6SfxBlockBytes);
   const std::span<const std::uint8_t> table = block.first(kFf6SfxTableBytes);
@@ -1191,6 +1527,12 @@ std::vector<SnesSfxEffect> ff6SoundEffects(std::span<const std::uint8_t> rom) {
 
 base::Result<akseq::codec::akao::Sequence> ff6DecodeRomSoundEffect(
     std::span<const std::uint8_t> rom, int sfxIndex, const SnesImportOptions& options) {
+  // CHRONO TRIGGER'S ROW IS DECODED BY THE CT PATH (docs/130): the same V4 driver family, different
+  // bank/table/layout. The variant is the probe's finding, never a caller's flag.
+  const Ff6RomProbe imageProbe = probeFf6Rom(rom);
+  if (imageProbe.isFf6Rom && imageProbe.variant == Ff6Variant::ChronoTrigger) {
+    return ctDecodeRomSoundEffect(rom, sfxIndex, options);
+  }
   const std::vector<SnesSfxEffect> effects = ff6SoundEffects(rom);
   const auto found = std::find_if(effects.begin(), effects.end(),
                                   [sfxIndex](const SnesSfxEffect& e) { return e.index == sfxIndex; });
