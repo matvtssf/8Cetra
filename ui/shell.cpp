@@ -1183,21 +1183,13 @@ class SpuChannelStrip : public QWidget {
     // of 24 (core 0 / core 1), and the SFC view draws eight cells — neither follows the width
     // rule the 24-cell PSX view uses.
     const int wanted = (cellCount_ == 48) ? 24 : (cellCount_ == 8 ? 8 : (columns >= 24 ? 24 : 12));
-    // THE ROW'S MINIMUM FOLLOWS THE STRIP'S ACTUAL WIDTH, and that is a fix rather than a tidy-up. This used to
-    // be `setMinimumWidth(singleRowWidth() + 34 + 12)` with NO test on how many columns were being drawn, so a
-    // TWO-ROW strip (12 columns, 208 px) still demanded the SINGLE-ROW width's 384 px from the pane for ever.
-    // The ribbon row is file pane + transport + data pane + channel pane + ARAM pane, measured at 800 px:
-    // 208 + 244 + 208 + 384 + 208 = 1252 px of demand in an 800 px window. Qt resolves that by clipping the
-    // RIGHTMOST widget — the ARAM pane, i.e. the surface the user's report was about — which is why its readout
-    // was cut to "243K / 64" at the default window size. With the demand following the drawn arrangement the
-    // row fits: 208 + 244 + 208 + 254 + 208 = 1122 px of natural width against 800 px, and Qt compresses the
-    // surplus out of the flexible panes instead of clipping the last one.
-    //
-    // THE EARLY RETURN BELOW MOVES AFTER THIS: a resize that keeps 24 columns as 24 must still re-apply the
-    // minimum, because the pane's minimum is per arrangement and survives every mode change otherwise.
-    const int w = (wanted >= 24   ? singleRowWidth()
-                   : wanted == 8  ? (8 * kCellW + 7 * kCellGap + 2)
-                                   : (12 * kCellW + 11 * kCellGap + 2));
+    // THE STRIP KEEPS ITS FULL SINGLE-ROW WIDTH IN EVERY MODE (the user, 2026-10-22: "try not
+    // to make the entire vu meter pane shift when clicking the SFC button. The vu meters should
+    // just center"). The 8- and 12-cell arrangements used to shrink min/max width, which reflowed
+    // the whole ribbon; now the widget stays singleRowWidth() wide and paint() centres the
+    // shorter rows inside it. The 48-cell PS2 view is two rows of 24, so it already fills the
+    // full width and needs no extra space.
+    const int w = singleRowWidth();
     setMinimumWidth(w);
     // Both ends fixed, as before: a strip free to stretch would draw its cells under an axis that no longer
     // matches them, and the column mode is what decides the width, not the space on offer.
@@ -1212,7 +1204,10 @@ class SpuChannelStrip : public QWidget {
     columns_ = wanted;
     // PS2 (48) draws TWO full-height rows of 24 — not the shortened kCellH2 rows the narrow
     // 12-column PSX arrangement uses — so the cell height follows the cell count, not the row count.
-    const int rows = (cellCount_ >= 48) ? 2 : (wanted >= 24 ? 1 : 2);
+    // SFC (8) is ONE full-height row too (the user, 2026-10-22: the SFC meters were taking the
+    // two-row kCellH2 path and came out a third of the PSX height); only the 12-column PSX
+    // arrangement stays short.
+    const int rows = (cellCount_ >= 48) ? 2 : ((cellCount_ == 8 || wanted >= 24) ? 1 : 2);
     const int cellH = (cellCount_ >= 48 || rows == 1) ? kCellH1 : kCellH2;
     const int numH = (rows == 1) ? kNumberH1 : kNumberH2;
     const int h = rows * (cellH + numH + 1) + (rows - 1) * kCellGap + 2;
@@ -1356,11 +1351,18 @@ class SpuChannelStrip : public QWidget {
     QPainter p(this);
     p.setRenderHint(QPainter::Antialiasing, true);
     const auto& levels = activeLevels();
-    // Same arrangement rule as setColumns: PS2 (48) is two full-height rows of 24.
-    const int rows = (cellCount_ >= 48) ? 2 : ((columns_ >= 24) ? 1 : 2);
+    // Same arrangement rule as setColumns: PS2 (48) is two full-height rows of 24; SFC (8) is
+    // one full-height row (matching the PSX single-row height, the user's 2026-10-22 fix).
+    const int rows = (cellCount_ >= 48) ? 2 : ((cellCount_ == 8 || columns_ >= 24) ? 1 : 2);
     const int cellH = (cellCount_ >= 48 || rows == 1) ? kCellH1 : kCellH2;
     const int numH = (rows == 1) ? kNumberH1 : kNumberH2;
     const int rowStride = cellH + numH + 1 + kCellGap;
+    // THE SHORTER ROWS ARE CENTRED IN THE STRIP'S FULL WIDTH (the user, 2026-10-22: "the vu
+    // meters should just center" — the widget stays singleRowWidth() wide so the pane does not
+    // reflow, and the 8- or 12-cell row is drawn centred inside it).
+    const int rowWidth =
+        columns_ * kCellW + (columns_ > 0 ? (columns_ - 1) * kCellGap : 0);
+    const int xOrigin = std::max(1, (width() - rowWidth) / 2);
 
     QFont numFont = font();
     numFont.setPixelSize(7);
@@ -1375,7 +1377,7 @@ class SpuChannelStrip : public QWidget {
       // devicePixelRatio 2, in every mode (a mode only changes the bar). The trough is now a filled border
       // inside the cell, every sub-rect is whole logical pixels, and each drawing is clipped to its own
       // integer rect so the clip edge cannot antialias. The level mapping is unchanged.
-      const QRect cell(1 + col * (kCellW + kCellGap), 1 + row * rowStride, kCellW, cellH);
+      const QRect cell(xOrigin + col * (kCellW + kCellGap), 1 + row * rowStride, kCellW, cellH);
       const bool lit = (mask_ & (std::uint64_t{1} << i)) != 0;
       // BEYOND THE SELECTED OUTPUT TARGET'S CHANNELS (docs/87 §3). Channels are 1-based on screen: with an
       // 8-channel target, cells 8..23 are the red 9-24 the user asked for. The LEVEL still draws normally —
@@ -1822,16 +1824,17 @@ TransportBar::TransportBar(const Theme& theme, QWidget* parent) : QWidget(parent
 
   channels_ = new SpuChannelStrip(theme_, channelPane);
   channelRow->addWidget(channels_);
-  // THE SYSTEM-MODE BUTTONS ON THE STRIP'S RIGHT EDGE (the user, 2026-10-22): SFC / PSX / PS2,
-  // the same checkable QPushButton column shape as the ADSR/VOL/FULL triple on the left —
-  // "modeled off of ADSR/VOL/FULL to say SFC/PSX/PS2 and highlight whichever one's mode it's
-  // in". The click reaches MainWindow::applySessionSystemMode through setSystemProfileHandler.
+  // THE SYSTEM-MODE INDICATORS ON THE STRIP'S RIGHT EDGE (the user, 2026-10-22): SFC / PSX / PS2,
+  // the same column shape as the ADSR/VOL/FULL triple on the left. THEY ARE INDICATORS, NOT
+  // BUTTONS — the user's correction the same day: "make the buttons on the right not clickable,
+  // they should just be a highlighter tab ... it basically tells the user which vu meter mode
+  // it's in." The highlight is driven only by TransportBar::setSystemProfile (from the loaded
+  // song's hardware); nothing here reacts to a click. Disabled QPushButtons keep the checked
+  // stylesheet without receiving mouse events.
   {
     auto* systemCol = new QVBoxLayout();
     systemCol->setContentsMargins(0, 0, 0, 0);
     systemCol->setSpacing(2);
-    auto* systemGroup = new QButtonGroup(this);
-    systemGroup->setExclusive(true);
     const char* systemLabels[3] = {"SFC", "PSX", "PS2"};
     const QString systemTips[3] = {
         QStringLiteral("Super Famicom view: 8 voices, 64 KiB ARAM"),
@@ -1842,6 +1845,7 @@ TransportBar::TransportBar(const Theme& theme, QWidget* parent) : QWidget(parent
       auto* b = new QPushButton(QString::fromLatin1(systemLabels[i]), channelPane);
       b->setCheckable(true);
       b->setChecked(i == systemProfileMode_);
+      b->setEnabled(false);  // indicator only — no click handler, no focus
       b->setFixedWidth(30);
       b->setSizePolicy(QSizePolicy::Preferred, QSizePolicy::Expanding);
       b->setMinimumHeight(11);
@@ -1853,16 +1857,9 @@ TransportBar::TransportBar(const Theme& theme, QWidget* parent) : QWidget(parent
       b->setFont(f);
       b->setStyleSheet(QStringLiteral(
           "QPushButton { background: %1; color: %2; border: 1px solid %3; border-radius: 2px; padding: 0px; font-weight: bold; }"
-          "QPushButton:hover { background: %4; color: %5; }"
-          "QPushButton:checked { background: %6; color: %7; border: 1px solid %6; }")
+          "QPushButton:checked { background: %4; color: %5; border: 1px solid %4; }")
                             .arg(theme_.windowBg.name(), theme_.textFaint.name(), theme_.border.name(),
-                                 theme_.controlBgHover.name(), theme_.textPrimary.name(),
                                  theme_.accent.name(), theme_.textPrimary.name()));
-      systemGroup->addButton(b, i);
-      connect(b, &QPushButton::clicked, this, [this, i]() {
-        if (systemProfileHandler_) systemProfileHandler_(i);
-      });
-      systemProfileMode_ = systemProfileMode_;  // keep; setSystemProfile updates the check-state
       vuSystemBtns_[i] = b;
       systemCol->addWidget(b);
     }
@@ -9432,13 +9429,19 @@ void MainWindow::applyPreviewOutputTarget(
   // hardware-limit warning. Native SNES music stays inside the S-DSP's voices (8 tracks, 8 voices).
   const bool targetIsSnes = akseq::config::akaoVersionFamily(targetDriver->akaoVersion) ==
                             akseq::config::AkaoVersionFamily::Snes;
-  (void)sourceIsSnesNative;  // kept for callers; the S-DSP ceiling is the TARGET's, not the source's
   options.hardwareVoices = targetIsSnes ? static_cast<unsigned>(targetDriver->budget.channels) : 0u;
-  // THE PITCH-RANGE POLICY IS THE OUTPUT DRIVER'S, per the user's 2026-10-22 rule: an S-DSP target must
-  // wrap at the 14-bit register like the hardware, while a PSX/PS2 target keeps the note by using an
-  // octave-up decimated copy instead of clamping. Clamp stays the default for callers that do not set it.
-  options.pitchRange = targetIsSnes ? akseq::play::PitchRange::WrapSnes
-                                    : akseq::play::PitchRange::ExtendSamples;
+  // THE PITCH-RANGE POLICY IS THE SOURCE'S, WHEN THE SOURCE IS AN S-DSP SONG (the user, 2026-10-22:
+  // "Voice of Lavos' pitch modulation ... not working because the pitch is clamped, we really need to get
+  // our SNES pitch limits right"). A native FF4/FF5/FF6/CT import was WRITTEN for the S-DSP's 14-bit pitch
+  // register: on hardware a note whose register overflows wraps (the register is 14 bits), it does not
+  // clamp, and the driver's pitch modulation multiplies that register. Clamping it here pinned the base at
+  // 4x unity, so a modulated high note could only swing DOWN and the chip model clipped the up half at
+  // 0x4000 - modulation became one-sided and inaudible. The TARGET still decides for a converted song (an
+  // S-DSP target wraps; a PSX/PS2 target keeps the note by playing an octave-up decimated copy). Clamp
+  // stays the default for callers that set neither.
+  const bool wrapPitchRegister = targetIsSnes || sourceIsSnesNative;
+  options.pitchRange = wrapPitchRegister ? akseq::play::PitchRange::WrapSnes
+                                         : akseq::play::PitchRange::ExtendSamples;
 }
 
 void MainWindow::applyPreviewTargetEffects(akseq::codec::akao::Sequence& sequence,

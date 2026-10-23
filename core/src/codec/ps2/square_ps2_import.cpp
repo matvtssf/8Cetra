@@ -461,6 +461,7 @@ codec::psx::Result<PsxImport> importSquarePs2(std::span<const std::uint8_t> bgm,
         return Result{PsxImport{}, Error{Code::CorruptHeader, "a WD instrument region chain is out of bounds", 0}};
       }
       int prevHigh = -1;  // per-instrument: the previous region's keyHigh
+      int prevLow = 0;    // per-instrument: the previous region's keyLow (stereo-pair copy)
       for (std::size_t off = begin; off + 0x20 <= end; off += 0x20) {
         const std::uint8_t flags = wd[off + 1];
         const bool first = (flags & 0x01u) != 0;  // bFirstRegion
@@ -468,11 +469,19 @@ codec::psx::Result<PsxImport> importSquarePs2(std::span<const std::uint8_t> bgm,
         WdRegion r;
         r.artIndex = static_cast<int>(regions.size());
         r.instrument = static_cast<int>(i);
-        // Key range (docs/123 §123.5 / VGMTrans WDRgn::loadInstr): first -> low 0, else
-        // prevHigh+1; last -> high 127, else region[+0x14].
-        r.keyLow = first || prevHigh < 0 ? 0 : prevHigh + 1;
+        // Key range (docs/123 §123.5 / VGMTrans WDRgn::loadInstr): first -> low 0; else if
+        // keyHigh == previous keyHigh it is a STEREO PAIR (same range, different pan — the
+        // corpus pairs every piano layer L/R) so low copies the previous low; else prevHigh+1.
+        // last -> high 127. The old `prevHigh+1` alone split every stereo pair: the right
+        // channel of In Zanarkand's low piano (keyHigh 36) got keys 37..127, so high notes
+        // played the low sample pitched up — the user's "piano samples are all corrupted".
+        r.keyLow = first || prevHigh < 0 ? 0
+                   : (wd[off + 0x14] == static_cast<std::uint8_t>(prevHigh))
+                       ? prevLow
+                       : prevHigh + 1;
         r.keyHigh = last ? 127 : wd[off + 0x14];
         if (r.keyHigh < r.keyLow) r.keyHigh = 127;
+        prevLow = r.keyLow;
         prevHigh = r.keyHigh;
         r.sampleOffset = le32(wd, off + 4) & 0xFFFFFFF0u;  // masked & ~0xF
         r.loopOffset = le32(wd, off + 8);                  // section-relative loop start
@@ -807,10 +816,13 @@ codec::psx::Result<PsxImport> importSquarePs2(std::span<const std::uint8_t> bgm,
         // ---- time signature: consume 2 and emit a Meter event (trivial, like smd_import) -----------
         case 0x0C: {
           // byte0 -> numerator, byte1 (0->1) -> denominator (docs/123 §123.3). The model's
-          // TimeSignature (0xFD) is ticksPerBeat + numer, 48-PPQN: ticksPerBeat = 48/denom.
+          // TimeSignature (0xFD) is ticksPerBeat + numer at 48 PPQN: a denom of 4 is a QUARTER
+          // note, which is 48 ticks — so ticksPerBeat = (ppqn * 4) / denom = 192/denom.
+          // The earlier `48 / denom` made every bar 4x too short (4/4 became 12 ticks/beat and
+          // the UI recovered the denominator as 16); measured on 102 In Zanarkand, which is 3/4.
           const int numer = std::clamp(static_cast<int>(operands[0]), 1, 255);
           const int denom = std::max(1, static_cast<int>(operands[1]));
-          const int ticksPerBeat = std::clamp(48 / denom, 1, 255);
+          const int ticksPerBeat = std::clamp((48 * 4) / denom, 1, 255);
           st.events.push_back(makeControlEvent(st.tick, 0xFD, Category::Meter, "TimeSignature",
                                                ticksPerBeat | (numer << 8), 2));
           break;
