@@ -192,21 +192,13 @@ int main() {
     }
   }
 
-  // STRAIGHT-FROM-THE-ROM STREAMS (docs/129 follow-up). The `.spc` the user hears must play the
-  // cartridge's own commands, not our FF7-shaped re-encoding: the effect bank and the two voice streams
-  // are copied verbatim into the snapshot and the header pointers are set to them. This is what lets the
-  // file be the reference for the app's conversion, so it is checked structurally here.
+  // THE EFFECT RUNS THROUGH THE GAME'S OWN SFX START ROUTINE (docs/129 follow-up). The previous version
+  // relocated the ROM streams into the song header's tracks and played them as music; the driver's effect
+  // state, table and sample path then differed and the pitch slide was applied in a state it was not
+  // authored for (the user's "curving too steep / cycling the pitch register"). The export now patches a
+  // copy of the driver's $15AD routine with the effect id and resumes the APU at a stub that calls it once
+  // and then enters the main loop. Check that structure, and the bank/table the routine indexes.
   {
-    const auto raw = akseq::codec::snes::readFf4EffectRawStreams(rom, 108);
-    check(raw.streams.size() == 2, "effect 108 exposes two raw voice streams");
-    if (raw.streams.size() == 2) {
-      check(raw.streams[0].size() == 47 && raw.streams[1].size() == 34,
-            "effect 108's raw streams are the measured 47 + 34 bytes, got " +
-                std::to_string(raw.streams[0].size()) + " + " + std::to_string(raw.streams[1].size()));
-      check(!raw.streams[0].empty() && raw.streams[0].front() == 0xF2 &&
-                raw.streams[0].back() == 0xF1,
-            "effect 108's first raw stream starts at its F2 command and ends at F1");
-    }
     auto decoded = driver->decodeRomSoundEffect(rom, 108, decodeOptions);
     check(decoded.ok(), "effect 108 decodes before the raw-stream check");
     if (decoded.ok()) {
@@ -218,45 +210,37 @@ int main() {
         std::string detail;
         const bool patched =
             akseq::codec::snes::patchFf4SpcWithRawEffect(spc, rom, 108, &detail);
-        check(patched, "the raw ROM stream patch applies (" + detail + ")");
+        check(patched, "the raw ROM SFX patch applies (" + detail + ")");
         if (patched) {
           const std::size_t aram = 0x100;
-          const auto pointer = [&spc, aram](std::size_t track) {
-            return static_cast<std::uint16_t>(spc[aram + 0x2000 + track * 2] |
-                                              (spc[aram + 0x2001 + track * 2] << 8));
+          const auto at = [&spc, aram](std::size_t address) {
+            return static_cast<std::uint16_t>(spc[aram + address] |
+                                              (spc[aram + address + 1] << 8));
           };
-          const auto bytesAt = [&spc, aram](std::size_t word, std::size_t count) {
-            std::vector<std::uint8_t> bytes;
-            for (std::size_t i = 0; i < count && i < 0x100; ++i) {
-              bytes.push_back(spc[aram + word + i]);
-            }
-            return bytes;
-          };
-          // The game's effect-start routine uses the last two tracks (live capture: S-DSP voices 6/7),
-          // and every other track pointer is zeroed so the base song does not play underneath the effect.
-          const auto first = pointer(6);
-          const auto second = pointer(7);
-          check(first != 0 && second != 0, "raw pointers are written at tracks 6 and 7");
-          bool othersZero = true;
-          for (std::size_t track = 0; track < 8; ++track) {
-            if (track == 6 || track == 7) continue;
-            if (pointer(track) != 0) othersZero = false;
+          check((spc[0x25] | (spc[0x26] << 8)) == 0x2300,
+                "the SPC700 PC resumes at the patch stub ($2300)");
+          check(spc[0x2B] == 0xCF, "the APU stack is the driver's own $CF");
+          const std::uint8_t expectedStub[6] = {0x3F, 0x00, 0x21, 0x5F, 0x61, 0x08};
+          bool stubOk = true;
+          for (std::size_t i = 0; i < 6; ++i) {
+            if (spc[aram + 0x2300 + i] != expectedStub[i]) stubOk = false;
           }
-          check(othersZero, "the base song's other six track pointers are cleared (no bleed)");
-          // The first stream is preceded by the four-byte instant tempo set the raw patch writes
-          // (`D2 00 00 6F`, FF4's 120 BPM) because effect streams carry no tempo of their own and the
-          // base snapshot's captured mid-song tempo left the file playing at a crawl.
-          const std::vector<std::uint8_t> at0 = bytesAt(first, 4 + raw.streams[0].size());
-          check(at0.size() == 4 + raw.streams[0].size() && at0[0] == 0xD2 && at0[1] == 0x00 &&
-                    at0[2] == 0x00 &&
-                    std::equal(raw.streams[0].begin(), raw.streams[0].end(), at0.begin() + 4),
-                "the first header pointer addresses the tempo set and then the cartridge's first stream");
-          const std::vector<std::uint8_t> at1 = bytesAt(second, raw.streams[1].size());
-          check(at1.size() == raw.streams[1].size() &&
-                    std::equal(raw.streams[1].begin(), raw.streams[1].end(), at1.begin()),
-                "the second header pointer addresses the cartridge's second stream verbatim");
-          // The bank is deliberately NOT copied into $B300: nothing executes from it (effect streams have
-          // no absolute jumps), and copying it over a song capture's data is what broke pitches/bleed.
+          check(stubOk, "the stub is CALL $2100 / JMP $0861");
+          check(spc[aram + 0x2100] == 0x2F && spc[aram + 0x2102] == 0xEA,
+                "the patched routine branches past the CPU handshake");
+          check(spc[aram + 0x2117] == 0xE8 && spc[aram + 0x2118] == 108,
+                "MOV A,$F5 is replaced by MOV A,#effect id");
+          check(spc[aram + 0x42] == 0 && spc[aram + 0x43] == 0,
+                "the base song's master volume is zero, so only the effect is heard");
+          check(at(0xFD00 + 4 * 108) == 0xC60D,
+                "the driver's effect table entry for 108 points at the ROM stream $C60D");
+          const bool bankMatches =
+              std::equal(rom.begin() + akseq::codec::snes::kFf4EffectBankRom,
+                         rom.begin() + akseq::codec::snes::kFf4EffectBankRom +
+                             akseq::codec::snes::kFf4EffectBankBytes,
+                         spc.begin() + static_cast<std::ptrdiff_t>(
+                                          0x100 + akseq::codec::snes::kFf4EffectBankAram));
+          check(bankMatches, "the effect bank the routine indexes is the ROM's bank");
         }
       }
     }
