@@ -864,7 +864,17 @@ the emulator, or by driving the same DSP registers on the bench) and the per-voi
 honest check is a breakpoint on `$11D0` plus the peak-to-peak period of the pitch register on a long note.
 **No measurement is invented here.**
 
-### 11.6 The code change, APPLIED 2026-10-22 (was NOT APPLIED when written)
+### 11.6 The code change, REVERTED 2026-10-22 (it was applied, then the user heard the regression)
+
+> **REVERTED THE SAME DAY.** The swap below (operand 2 = depth, operand 3 = rate) was applied in commit
+> `e2a7e31` from this section's reading, but the user then reported: "the vibrato in some of the songs is bad
+> now ... Rydia's theme is trilling with its vibrato." The shipped converter and FF4 SPC writer are back to the
+> pre-swap order (delay, RATE, DEPTH), and the tests pin that order again. The analysis below is kept because
+> its register mapping is still the best description of the handler; what it does NOT justify is treating the
+> two operands as a straight rate/depth swap in the model. Do not apply it again without an A/B against songs
+> as well as effects.
+
+Original heading and text:
 
 > **APPLIED (2026-10-22).** The operand swap below is now in `akao_snes_v1.cpp` and its inverse in
 > `ff4_spc_encode.cpp`: `D7`/`D8`/`D9` read **operand 3 as the rate divisor** and **operand 2 as the

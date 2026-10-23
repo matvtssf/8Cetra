@@ -864,7 +864,12 @@ base::Result<akseq::codec::akao::Sequence> ff4DecodeRomSoundEffect(
         const double magnitude =
             (12.0 / std::log(2.0)) * (static_cast<double>(length) * length / 65536.0) * depth;
         int semitones = static_cast<int>(std::lround(magnitude));
-        if ((e.raw[1] & 0x80u) == 0) semitones = -semitones;  // positive amplitude = pitch down
+        // THE DRIVER'S SIGN, READ FROM THE UPDATE THAT APPLIES IT (notes/ff4-spc.asm $119B-$11AF): the
+        // magnitude is stored in `$0660/$0661` and then NEGATED when amplitude bit 7 is set, and the
+        // frequency update ($13A0-$13A9) ADDS that offset to the DSP pitch register. So bit 7 set means a
+        // NEGATIVE pitch offset (pitch down); bit 7 clear means up. The first version had this inverted and
+        // the user heard effect 108 going the wrong direction.
+        if ((e.raw[1] & 0x80u) != 0) semitones = -semitones;
         semitones = std::clamp(semitones, -24, 24);
         e.raw[1] = static_cast<std::uint8_t>(static_cast<std::int8_t>(semitones));
         e.signedOperand = semitones;

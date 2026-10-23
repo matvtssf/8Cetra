@@ -1482,12 +1482,12 @@ int main() {
       ++songsDriven;
 
       std::vector<int> sourceOperands;      // D8's operand 1 (delay), in walk order
-      std::vector<int> sourceRates;         // D8's operand 3 (rate divisor), in walk order
+      std::vector<int> sourceRates;         // D8's operand 2 (rate), in walk order
       for (const auto& track : ff4.value.tracks) {
         for (const auto& event : track.events) {
           if (event.opcode == 0xD8) {
             sourceOperands.push_back(event.raw[0]);
-            sourceRates.push_back(event.raw[2]);
+            sourceRates.push_back(event.raw[1]);
           }
         }
       }
@@ -2881,21 +2881,21 @@ int main() {
       AKSEQ_CHECK(effect.ok());
       if (effect.ok()) {
         int slides = 0;
-        int positive = 0;
+        int negative = 0;
         int oldDive = 0;
         for (const auto& track : effect.value.tracks) {
           for (const auto& e : track.events) {
             if (e.opcode != 0xA4) continue;
             ++slides;
             const int semitones = static_cast<std::int8_t>(e.raw[1]);
-            if (semitones > 0 && semitones <= 24) ++positive;
+            if (semitones < 0 && semitones >= -24) ++negative;
             if (semitones == -128) ++oldDive;
           }
         }
-        std::printf("  effect 108: %d pitch-envelope slide(s), %d positive ramps, %d old -128 dive(s)\n",
-                    slides, positive, oldDive);
+        std::printf("  effect 108: %d pitch-envelope slide(s), %d negative (down) ramps, %d old -128 dive(s)\n",
+                    slides, negative, oldDive);
         AKSEQ_CHECK(slides > 10);
-        AKSEQ_CHECK_EQ(positive, slides);
+        AKSEQ_CHECK_EQ(negative, slides);
         AKSEQ_CHECK_EQ(oldDive, 0);
       }
     }
