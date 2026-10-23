@@ -378,13 +378,32 @@ constexpr DriverInstrumentProfile kFfx = makeProfile(
             baked("0xB2 ReleaseRate baked from WD region ADSR2"),
             baked("0xA1 ProgramChange per WD drum key (regions flattened per key at import)")});
 
+// ---- N-SPC (Nintendo SPC700): ActRaiser / ActRaiser 2 / Super Mario World (docs/132) -----------
+//
+// The instrument table's six-byte slot CARRIES the envelope (ADSR1/ADSR2, or a GAIN byte when
+// ADSR1's mode bit is clear) beside the SRCN and the two pitch bytes — so the four envelope rows
+// are native per-instrument data, the one place the family differs from the AKAO SNES rows. What
+// the table does NOT carry is any mix field: volume, pan and echo are sequence commands ($ED/$EE,
+// $E1/$E2, $F5/$F6), so those stay baked. Key split IS the program resolver: a melodic `$E0` byte
+// names a logical program (BGM base / `$0FE0` lookup), a percussion status byte names a slot.
+constexpr Methods kMelodicNinSpc = {
+    baked("$ED/$EE Volume/Fade"), baked("$E1/$E2 Pan/Fade"), baked("$F5/$F6 EchoOn/Off"),
+    baked("slot +1 ADSR1 attack"), baked("slot +2 ADSR2 sustain rate"),
+    baked("slot +2 ADSR2 sustain level"), baked("slot +2 ADSR2 release"),
+    baked("$E0 ProgramChange per resolved slot")};
+constexpr DriverInstrumentProfile kActraiser = makeProfile("actraiser", false, kMelodicNinSpc, kMelodicNinSpc);
+constexpr DriverInstrumentProfile kActraiser2 =
+    makeProfile("actraiser2", false, kMelodicNinSpc, kMelodicNinSpc);
+constexpr DriverInstrumentProfile kSmw = makeProfile("smw", false, kMelodicNinSpc, kMelodicNinSpc);
+
 // The table, in the registry's own order (ff7, ff8, ff9, ff1..ff6, then the two PlayStation non-AKAO
 // systems and their per-game rows). Order is data so a caller that lists drivers and their profiles
 // cannot put them in two different orders.
 constexpr DriverInstrumentProfile kProfiles[] = {kFf7,    kFf8,     kFf9,    kFf1,    kFf2,
                                                  kFf3,    kFf4,     kFf5,    kFf6,    kCt,
                                                  kFf5Psx, kFf1Psx,  kFf6Psx, kCtPsx,  kXgPsx,
-                                                 kFfx,    kCtDs,    kFf3Ds,  kFf4Ds,  kNds};
+                                                 kFfx,    kCtDs,    kFf3Ds,  kFf4Ds,  kNds,
+                                                 kActraiser, kActraiser2, kSmw};
 
 constexpr const DriverInstrumentProfile* findProfile(std::string_view id) noexcept {
   for (const DriverInstrumentProfile& profile : kProfiles) {

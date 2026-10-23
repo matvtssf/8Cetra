@@ -1,0 +1,148 @@
+// Akao Sequencer — the N-SPC (Nintendo SPC700 "NinSnes") `.spc` reader.
+//
+// The family this file serves is NOT the AKAO SNES drivers the rest of `codec/snes` reads: it is
+// Nintendo's earlier sequence format and its derivatives — here the three profiles docs/132
+// commits to: Super Mario World's "Earlier" driver, and Quintet's ActRaiser / ActRaiser 2.
+//
+// THE USER'S ARCHITECTURE RULING (docs/132 section 1): an N-SPC import lands with ITS OWN BYTES.
+// `Sequence::driver` is `SourceDriver::NinSnes` and every `Event::opcode` is the stream's own
+// status/vcmd byte — the NES landing's contract (docs/40), applied to the SNES's second format
+// family. Nothing here converts to FF7 opcodes; the playback bridge (`ninspc_to_akao.h`) and the
+// per-game output writers (`ninspc_spc_encode.h`) are the only consumers that reinterpret.
+//
+// Format authority: VGMTrans `formats/NinSnes/` (zlib), cited per claim in docs/132; every
+// detection pattern and structural read in the .cpp was replayed against the 34 ActRaiser 1/2
+// fixtures in `ActRaiser1and2/` before it shipped.
+
+#pragma once
+
+#include "akseq/base/error.h"
+#include "akseq/codec/akao/akao_seq.h"
+
+#include <array>
+#include <cstdint>
+#include <span>
+#include <string>
+#include <vector>
+
+namespace akseq::codec::snes {
+
+// The profiles this build reads. Everything else in the NinSnes family (Konami, HAL, TOSE,
+// Intelligent Systems, Human, Lemmings, RD1/RD2, Falcom, Quintet's later titles) is refused by
+// name — never silently decoded by a near-miss reader.
+enum class NinSpcProfile : std::uint8_t {
+    Unknown = 0,
+    Earlier,       // Super Mario World's generation ("Earlier5Byte" instruments)
+    QuintetActR,   // ActRaiser (USA): Standard base + BGM program base
+    QuintetActR2,  // ActRaiser 2 (USA): Standard base + $0FE0 program lookup
+};
+
+[[nodiscard]] const char* ninSpcProfileId(NinSpcProfile profile) noexcept;   // "actraiser" ...
+[[nodiscard]] const char* ninSpcProfileName(NinSpcProfile profile) noexcept; // display name
+
+// Everything the probe learned about a snapshot's driver. The byte patterns live in the .cpp with
+// their VGMTrans citations; this struct is the contract the rest of the build reads.
+struct NinSpcProbe {
+    bool isNinSpc = false;
+    NinSpcProfile profile = NinSpcProfile::Unknown;
+    std::string reason;  // why not, when isNinSpc is false
+
+    std::uint8_t cursorZp = 0;            // zero-page section-cursor address ($40 on both games)
+    std::uint16_t dirPage = 0;            // DSP $5D << 8: the sample directory page
+    std::uint16_t instrTableAram = 0;     // the instrument table the $E0 handler indexes
+    std::uint8_t instrSlotBytes = 6;      // 6 (Standard) / 5 (Earlier)
+    // QuintetActR: the constant BGM program base, read from the address the handler adds.
+    std::uint8_t bgmProgramBase = 0;
+    // QuintetActR2: ARAM address of the program lookup table ($0FE0).
+    std::uint16_t programLookupAram = 0;
+    // Zero-page percussion base VALUE (the snapshot's live $5F), and the SFX-path base ($39).
+    std::uint8_t percussionBaseZp = 0x5F;
+    std::uint8_t percussionBase = 0;
+    std::uint8_t sfxPercussionBase = 0;
+
+    // The note tables, read from the addresses the dispatch code names, with the canonical
+    // Standard/Earlier contents as fallback (docs/132 §2.3).
+    std::array<std::uint8_t, 16> volumeTable{};
+    std::array<std::uint8_t, 8> durRateTable{};
+    std::array<std::uint8_t, 21> panTable{};
+};
+
+// Probe a snapshot's ARAM (exactly 0x10000 bytes). Pure: the same ARAM always answers the same.
+[[nodiscard]] NinSpcProbe probeNinSpcSpc(std::span<const std::uint8_t> aram);
+
+// The song locator's answer: the playing song, as the snapshot's playlist cursor frames it
+// (docs/132 §2.2 — the cursor may sit mid-playlist or on the loop jump; the locator walks
+// backward to the playlist start with strict entry validation, then forward).
+struct NinSpcPlaylist {
+    std::uint16_t startAram = 0;   // the playlist's first entry
+    std::uint16_t cursorAram = 0;  // where the snapshot's cursor pointed
+    struct Item {
+        std::uint16_t entryAram = 0;  // the playlist word's own address
+        std::uint16_t sectionAram = 0;  // for a section pointer; 0 for a jump
+        std::uint16_t jumpCount = 0;    // for a jump: the count operand
+        std::uint16_t jumpDest = 0;     // for a jump: the destination playlist address
+        std::int32_t startTick = 0;     // when this item begins on the model's timeline
+    };
+    std::vector<Item> items;
+    // The entry the playlist jump resumes from, as an index into `items`
+    // (0xFFFFFFFF = the song ends; there is no loop).
+    std::uint32_t loopToIndex = 0xFFFFFFFF;
+    // True when the locator found the cursor inside this playlist (the sanity check).
+    bool containsCursor = false;
+};
+
+// Locate the playing song from a probed snapshot. Returns nullopt with `reason` set when the
+// cursor walks nowhere — a refusal, never a guess.
+[[nodiscard]] bool locateNinSpcPlaylist(std::span<const std::uint8_t> aram, const NinSpcProbe& probe,
+                                        NinSpcPlaylist* out, std::string* reason = nullptr);
+
+// One decoded snapshot. The sequence is the landed source-byte model (docs/132 §4); the maps
+// answer "what does this program number sound" for the bank builder, the bridge and the UI.
+struct NinSpcSong {
+    akao::Sequence sequence;
+
+    // LOGICAL N-SPC PROGRAM -> the bank articulation index that sounds it (-1 = none). The bank
+    // builder appends rows in the same order, so `programMap[p]` is stable across both.
+    std::vector<std::int32_t> programMap;
+    // Percussion slot -> the same table's drum row (bank program `kPercussionProgramBase + slot`).
+    std::vector<std::int32_t> slotToArticulation;
+    // RAW INSTRUMENT BYTE -> logical program, the profile's resolver (docs/132 §2.4) baked at
+    // decode time: -1 is a lookup HOLE (ActRaiser 2's `$FF` entries — the driver keys nothing).
+    // The bridge and the reports read this instead of re-deriving the law, so the three consumers
+    // cannot disagree about what a byte names.
+    std::array<std::int16_t, 256> logicalForByte{};
+
+    NinSpcProbe probe;
+    NinSpcPlaylist playlist;
+
+    // Per-slot SRCN + tuning, for the writer and the reports (raw table facts).
+    struct InstrSlot {
+        std::uint8_t srcn = 0;
+        std::uint8_t adsr1 = 0;
+        std::uint8_t adsr2 = 0;
+        std::uint8_t gain = 0;
+        std::uint16_t pitchScale = 0;  // the 16-bit multiplier (Earlier: high byte signed << 8)
+        bool used = false;
+        bool hole = false;  // QuintetActR2 lookup said $FF: the driver keys nothing here
+    };
+    std::vector<InstrSlot> instruments;  // indexed by LOGICAL program, 0x80 entries max
+
+    // The source snapshot's own bytes (the export's byte-preservation source).
+    std::vector<std::uint8_t> spcBytes;
+
+    // Every approximation, named (the diagnostics channel the other families use).
+    std::vector<std::string> diagnostics;
+};
+
+struct NinSpcDecodeOptions {
+    // The maximum pattern-loop unroll budget, in events, before the walker refuses a track.
+    std::size_t maxTrackEvents = 200000;
+};
+
+// Decode the playing song out of an `.spc` snapshot (the full file bytes, header included).
+// Fails with a named reason when the probe refuses, the song cannot be located, or a track
+// desyncs — a desync is the detector, exactly as the AKAO decoder's contract states.
+[[nodiscard]] base::Result<NinSpcSong> decodeNinSpcSpc(std::span<const std::uint8_t> spc,
+                                                       const NinSpcDecodeOptions& options = {});
+
+}  // namespace akseq::codec::snes

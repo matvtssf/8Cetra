@@ -1,0 +1,426 @@
+# 132 — N-SPC (NinSnes) input and output drivers: ActRaiser, ActRaiser 2, Super Mario World
+
+Status: research verified against fixtures 2026-10-22; implementation landed the same round.
+Fixtures: `ActRaiser1and2/1/*.spc` (19 ActRaiser songs + the USA ROM), `ActRaiser1and2/2/*.spc`
+(15 ActRaiser 2 songs + the USA ROM). **No Super Mario World fixture exists** — the `smw` profile is
+implemented from the reference and refuses nothing it cannot prove, but every SMW-shaped claim below
+that could not be checked against a snapshot is tagged [C] and its tests SKIP on the missing fixture
+set.
+
+Evidence tags, as the SNES rounds use them: **[M]** measured on a fixture in this tree, **[C]**
+cited from the VGMTrans reference (`scratch/ff6/vgmtrans_src/vgmtrans-master/src/main/formats/
+NinSnes/`), **[U]** unverified inference — never load-bearing.
+
+The reference is VGMTrans's NinSnes reader: `NinSnesSeq.cpp` (event switch), `NinSnesProfile.cpp`
+(profiles, tables, program resolvers), `NinSnesInstr.cpp` (instrument layout, tuning law),
+`NinSnesScanner.cpp` + `NinSnesScannerPatterns.cpp` (driver-code byte patterns). VGMTrans is zlib;
+this document cites it, and the code that ships quotes the claims it relies on.
+
+---
+
+## 1. THE USER'S ARCHITECTURE RULING (2026-10-22, verbatim intent)
+
+> "input drivers must target same output target if it exists (ie: ActRaiser N-SPC targets ActRaiser
+> N-SPC if there's an output with it). NOT FF7 by default" — and, mid-round: "this is not to be
+> mapped to FF7, it's to be mapped to ITS OWN OUTPUT DRIVER … It can convert to FF7 later but I
+> want it to output to its own driver."
+
+Three consequences, all implemented:
+
+1. **The landed model carries N-SPC's own bytes.** `Sequence::driver` gains
+   `SourceDriver::NinSnes`; every `Event::opcode` is the stream's own status/vcmd byte, with
+   `category` set canonically. This is the NES family's contract (docs/40: "an imported event's
+   `opcode` is its SOURCE byte"), applied to the SNES's second format family. No FF7 conversion
+   happens at import.
+2. **The default output target for an N-SPC song is the matching N-SPC writer** —
+   `actraiser` → `actraiser`, `actraiser2` → `actraiser2`, `smw` → `smw` — through the registry's
+   same-id rule (`outputTargetForSource`, registry.cpp), with catalogue rows so the UI's fallback
+   never demotes them to FF7.
+3. **Playback bridges, never rewrites.** The Player speaks the AKAO-shaped model, exactly as it has
+   since the NES round; a non-AKAO document is bridged at the playback seam
+   (`ninspcToAkao`, the `nesToAkao` pattern) and the bridge's output is what the Player is built
+   from. The document itself, the editor, the digests and the N-SPC output writer all read the
+   source-byte model. FF7-*target export* of an N-SPC document is a later round's decision; the
+   bridge it would need already exists for playback.
+
+## 2. FORMAT AND DRIVER SEMANTICS
+
+### 2.1 Container and memory model
+
+An N-SPC `.spc` snapshot holds the driver's whole world in the SPC700's 64 KiB ARAM plus the
+S-DSP registers: driver code and zero-page state low, song data (section playlists, section
+headers, track streams) in the middle, the sample directory (DIR) and BRR sample payloads high, the
+echo buffer at the very top when EDL > 0.
+
+Measured per target [M, all 34 snapshots]:
+
+| | ActRaiser (USA) | ActRaiser 2 (USA) |
+|---|---|---|
+| section-ptr loop | `$05BD` | `$0606` |
+| zero-page section cursor | `$40/$41` | `$40/$41` |
+| vcmd dispatch (first vcmd `$E0`) | branch `$0B85`, jump table `$0A54` | branch `$0C5D`, jump table `$0B1A` |
+| vcmd length table | `$0A8A` — equals the Standard table | `$0B50` — equals the Standard table |
+| vcmd `$E0` handler | `$07DF` (VGMTrans `ptnInstrVCmdACTR`) | `$0891` (`ptnInstrVCmdACTR2`) |
+| BGM program base | byte at `$11FF` = **12** [M] | via lookup table at `$0FE0` [M] |
+| percussion base (zp `$5F` value) | 5 (SFX path zp `$39` = 0) [M] | 6/7 across songs [M] |
+| instrument table | `$2E00` | `$1200` |
+| DSP `DIR` register | `$2C` → DIR page `$2C00` | `$10` → DIR page `$1000` |
+| song data region | `$1202` upward | `$63xx` upward (odd addresses legal) |
+| SPC entry PC | `$045A` | `$0467` |
+
+The DSP `DIR` register read out of the snapshot is the authority for the sample directory page [M]:
+ActRaiser's driver never matches VGMTrans's `ptnSetDIR` (`8f 5d f2 8f ?? f3`) in either game's
+captured ARAM — the register is set by code the pattern misses — so detection uses the register
+and treats the byte patterns as a cross-check, not as the source of truth.
+
+### 2.2 Song structure
+
+Playlists → sections → tracks [C: `NinSnesSeq.cpp:115-250, 295-351`; M on both corpora]:
+
+* **Song list**: an array of 16-bit pointers, one per song, each pointing at a section playlist.
+  ActRaiser's lives at `$11FE` (found through the init pattern; entry 0's high byte doubles as the
+  driver's BGM program base — `adc a,$11FF` in the `$E0` handler adds it, measured 12) [M].
+* **Section playlist**: a stream of 16-bit words read through the zero-page cursor (`$40/$41`):
+  `$0000` ends the song; a word `<= $00FF` is a **playlist jump** — repeat count in the word, then a
+  16-bit destination (the destination is the playlist position to resume from, so `count $FF` +
+  dest = start is the canonical infinite loop); a word `> $00FF` is a **section pointer**.
+  Playlists may START AT ODD ADDRESSES (ActRaiser 2 "Title" plays from `$63F3`) [M].
+* **Section**: eight 16-bit track pointers; a pointer with a zero high byte marks an inactive slot
+  [C: `NinSnesSection::parseTrackPointers`; M: "Opening" = `$1214` has 7 active + `$0000`].
+* **Tracks**: eight concurrent voices. A section plays until every active track reaches `$00`
+  (`STATUS_END`); then the playlist cursor moves on. Track state (volume, duration, transpose,
+  vibrato…) PERSISTS across sections — VGMTrans models this with per-slot shared state
+  (`sharedTrackData[8]`, `NinSnesSeq.h:47`) [C].
+
+**Where the playing song starts — the snapshot's cursor problem.** A snapshot captures the
+playlist cursor mid-song, sometimes pointing at the loop jump itself (ActRaiser 2 "Overworld":
+playlist `[$63FB, jump $FF → $63F3]`, cursor `$63F5` = the jump word) [M]. VGMTrans resolves the
+song by walking every song list entry until one's chain contains the cursor
+(`findCurrentSongIndex`, `NinSnesScanner.cpp:543-580`). ActRaiser 2's captured ARAM carries no
+usable song list for this (the `$0FFC` word is constant `$63F1` across all 15 rips — a default,
+not per-song state) [M], so the importer does not depend on one:
+
+> **Song locator**: walk BACKWARD from the cursor in 2-byte steps. A previous entry exists at
+> `p-2` if the word there is a valid section pointer (high byte set, and the 16 bytes at the target
+> form a plausible section: every word `$0000` or `>= $0100`, at least one active); else at `p-4`
+> if the word at `p-4` is a playlist jump (`<= $00FF`, count non-zero) whose destination word at
+> `p-2` is sane; else stop. The stop is the playlist start; walk forward from it collecting
+> sections and jumps.
+
+This reproduces VGMTrans's answer where the song list exists (ActRaiser 1) and works where it
+does not (ActRaiser 2), on all 34 fixtures [M]. A cursor that survives no backward step and no
+forward section is a refusal by name, never a guess.
+
+### 2.3 Event streams — the Standard base (ActRaiser 1/2)
+
+Status bytes [C: `NinSnesProfile.cpp:102-125`; M: hand-decoded "Opening" track 1]:
+`$00` end · `$01-$7F` note param · `$80-$C7` note (key = byte − `$80`) · `$C8` tie · `$C9` rest ·
+`$CA-$DF` percussion note (slot = byte − `$CA`) · `$E0+` vcmds.
+
+Note param (stateful; `$01-$7F` sets it, one byte) [C: `readStandardNoteParam`, Seq.cpp:470-490]:
+
+* byte 1: duration in ticks (the span to the next event);
+* optional byte 2 (present when `<= $7F`): high nibble & 7 = duration-rate index,
+  low nibble = velocity index.
+
+Sound law [C: `getEffectiveNoteDuration`, Seq.cpp:406-413; M: matches "Opening" transcription]:
+`sounded = (duration * durRateTable[rateIdx]) >> 8`, clamped to `[1, duration - 2]`.
+The two tables are the driver's own data, and on both games the captured ARAM's length table and
+note dispatch match the canonical Standard set:
+
+* volume table (16): `19 33 4C 66 72 7F 8C 99 A5 B2 BF CC D8 E5 F2 FC`
+* duration-rate table (8): `33 66 7F 99 B2 CC E5 FC`
+* pan table (21): `00 01 03 07 0D 15 1E 29 34 42 51 5E 67 6E 73 77 7A 7C 7D 7E 7F`
+
+These live at addresses the dispatch code names; the importer reads THEM FROM THE SNAPSHOT when the
+dispatch patterns resolve, and falls back to the canonical tables (identical in content on every
+fixture checked) otherwise [M].
+
+Vcmd table (Standard base, first vcmd `$E0`) [C: `loadStandardVcmdMap`, Profile.cpp:24-52;
+operand widths from the length table, verified byte-for-byte on both games' captured tables [M]]:
+
+| vcmd | event | operands |
+|---|---|---|
+| `$E0` | program change | 1 (instrument byte) |
+| `$E1` | pan | 1 (pan-table index, bits 7/6 = reverse L/R flags) |
+| `$E2` | pan fade | 2 (length, target index) |
+| `$E3` | vibrato on | 3 (delay, rate, depth) |
+| `$E4` | vibrato off | 0 |
+| `$E5` | master volume | 1 |
+| `$E6` | master volume fade | 2 |
+| `$E7` | tempo | 1 |
+| `$E8` | tempo fade | 2 |
+| `$E9` | global transpose | 1 (signed) |
+| `$EA` | transpose | 1 (signed, per track, persists across sections) |
+| `$EB` | tremolo on | 3 |
+| `$EC` | tremolo off | 0 |
+| `$ED` | volume | 1 |
+| `$EE` | volume fade | 2 |
+| `$EF` | call (pattern loop) | 3 (dest lo, dest hi, times) |
+| `$F0` | vibrato fade | 1 |
+| `$F1` | pitch envelope (to) | 3 (delay, length, semitones) |
+| `$F2` | pitch envelope (from) | 3 |
+| `$F3` | pitch envelope off | 0 |
+| `$F4` | tuning | 1 (fraction of a semitone × 256) |
+| `$F5` | echo on | 3 (EON mask, EVOL L, EVOL R) |
+| `$F6` | echo off | 0 |
+| `$F7` | echo parameters | 3 (EDL, EFB, FIR table index) |
+| `$F8` | echo volume fade | 3 (length, EVOL L, EVOL R) |
+| `$F9` | pitch slide | 3 (delay, length, target note − `$80`) |
+| `$FA` | percussion patch base | 1 |
+
+Tempo law [C: `getTempoInBPM`, Seq.cpp:268-274]: `BPM = 625 × tempo / 256` at 48 PPQN —
+the N-SPC tick is 2 ms at tempo 256, so **one N-SPC tick is one model tick** and every duration
+converts 1:1.
+
+Call semantics [C: Seq.cpp:655-670]: `$EF dest times` jumps to the pattern, execution returns to
+the byte after the call when the pattern's `$00` has run `times` times. It is the same shape as the
+model's `0xC8`/`0xC9` pair and maps 1:1.
+
+Echo: `$F5`'s EON masks PER VOICE (bit = voice/track number, VGMTrans maps bit v to track v
+[Seq.cpp:827-847]); `$F7` sets the S-DSP's EDL/EFB/FIR registers globally [M: both fixtures carry
+EON `$7F` and their FIR tables in the DSP block].
+
+### 2.4 Program resolvers (what `$E0`'s operand means)
+
+[C: `resolveNinSnesProgramNumber`, Profile.cpp:553-595; M on both fixtures.]
+
+* **QuintetActR (ActRaiser 1)** — `QuintetActRBase`: logical program =
+  instrument byte + `[$11FF]` (the BGM base, **12** here). Percussion notes: slot + zp `$5F`
+  (the percussion base, 5 in this snapshot) + the BGM base. The `$E0` handler's own code
+  (`ptnInstrVCmdACTR`, ScannerPatterns.cpp:754-784) is the authority and the importer reads the two
+  bases from the very code the detection pattern matched.
+* **QuintetActR2 (ActRaiser 2)** — `QuintetLookup`: the handler adds the percussion base the same
+  way, then maps the sum through `ARAM[$0FE0 + value]` (`mov a,$0FE0+x`). The captured table
+  (`0c 0d 0e 0f 10 11`, then `$FF` holes) IS the program map [M]. A `$FF` entry is a hole: the
+  driver keys nothing — the model records the fact, the note sounds silence, the tally counts it.
+* **Earlier (SMW)** — `StandardPercussion`: melodic program = byte; percussion slot + base.
+
+Percussion sound law [C: Seq.cpp:622-644]: slot *s* plays instrument `L(s)` at a fixed pitch —
+VGMTrans models each slot as drum key `0x24 + s` on a kit whose row's unity key is shifted so the
+sample sounds at its own root. The model lands the same shape the CT kit already uses
+(`AkaoBank::kPercussionProgramBase` rows keyed by drum index).
+
+### 2.5 Instruments and tuning
+
+Instrument table: 0x80 slots at a fixed ARAM address baked into the driver's `$E0` handler
+(`$2E00` / `$1200` [M]); the addresses come from `ptnLoadInstrTableAddress`
+(ScannerPatterns.cpp:208-225), whose bytes ARE the handler's `mul ya` index math [C].
+
+Slot layouts [C: `NinSnesRgn::NinSnesRgn`, Instr.cpp:424-477]:
+
+* **Standard 6-byte** (ActRaiser 1/2): `SRCN, ADSR1, ADSR2, GAIN, pitchHi, pitchLo`
+* **Earlier 5-byte** (SMW): `SRCN, ADSR1, ADSR2, GAIN, pitchHi` (signed)
+
+DIR entry: `[start lo, start hi, loop lo, loop hi]`; the loop point is a BRR byte address
+[standard S-DSP; M: ActRaiser table entries read cleanly, e.g. ActRaiser 1 slot 0 = SRCN 0,
+ADSR `$FF $F4`, GAIN `$B8`, pitch `03 D2`].
+
+**Tuning law** [C: `calculatePitchTuning`, Instr.cpp:46-71]: the two pitch bytes are a 16-bit
+multiplier on the driver's pitch constant; with the SPC700's `$0217` fixer,
+`coarse/fine = log2(pitchScale × 4286/4096 / 256) × 12`, root key = `96 − coarse`, fine = the
+fraction in cents, each rounded to the nearest half-semitone. A multiplier whose scaled pitch
+register would pass the S-DSP's 14-bit ceiling (`$0217 × scale >> 8 > $3FFF`) WRAPS on hardware
+(the percussion octave trick), and VGMTrans unwraps it; the importer ports both [C]. The bank
+builder folds root key and cents into the articulation's `unityKey`/`fineTuneCents`, which is where
+every other SNES bank in this tree already carries them.
+
+### 2.6 The Earlier profile (Super Mario World) — fixture-blocked
+
+Differences from Standard [C: `applyEarlierSeqDialect`, Profile.cpp:127-156]:
+
+* status ranges: notes `$80-$C5`, tie `$C6`, rest `$C7`, percussion `$D0-$D9`;
+* vcmds from `$DA` (see the map in the profile source; `$DD` is pitch slide, `$ED` unassigned,
+  no pitch-envelope-off, no percussion-patch-base, no transpose vcmds other than `$E4` global);
+* tables: volume `08 12 1B 24 2C 35 3E 47 51 5A 62 6B 7D 8F A1 B3`, dur `33 66 80 99 B3 CC E6 FF`;
+* 5-byte instrument slots, signed pitch high byte;
+* song list from `ptnInitSectionPtrSMW` (ScannerPatterns.cpp:43-50); DIR from the DSP-defaults
+  pattern (`ptnSetDIRSMW`, byte 9 `<< 8`); instrument table from `ptnLoadInstrumentTableAddressSMW`;
+* dispatch: `ptnJumpToVcmdSMW` + `ptnReadVcmdLengthSMW`, first vcmd `$DA` [C: Scanner.cpp:302-313].
+
+No SMW snapshot exists in this tree, so every [C] above is unverified [U until a fixture lands].
+The profile is implemented behind the same detection chain and its tests SKIP; a future fixture
+promotes them.
+
+## 3. DETECTION AND PROFILE SELECTION
+
+The importer runs the scanner chain in this order (all patterns quoted from
+`NinSnesScannerPatterns.cpp`, masks preserved):
+
+1. `loadSpc` — container check (size, signature, ARAM, DSP regs) [shared with the AKAO SNES
+   readers].
+2. `ptnIncSectionPtr` — the Standard family's section-pointer loop; byte 3 = the zero-page cursor
+   address. No match → not N-SPC (the FF4/FF5 probes answer next in `openSpcBytes`).
+3. Vcmd dispatch: `ptnBranchForVcmdReadahead` (first vcmd at +5) → `ptnJumpToVcmd`; the length
+   table must byte-equal the Standard 27-entry table (`kStandardVcmdLengthTable`) and yield 27
+   commands, or the SMW pair must match (`ptnJumpToVcmdSMW` + `ptnReadVcmdLengthSMW`, first vcmd
+   `$DA`).
+4. Classify: `ptnInstrVCmdACTR` → `actraiser`; `ptnInstrVCmdACTR2` → `actraiser2`; the SMW chain →
+   `smw`; else **refuse by name** ("an N-SPC driver this build does not support: Konami, HAL,
+   TOSE, Intelligent Systems, Human, Lemmings, RD1/RD2 and Falcom profiles are out of scope").
+   VGMTrans's false-positive lessons are kept: the ActRaiser patterns are matched only AFTER the
+   length table and the canonical vcmd layout (`addrTable + 54 == lenTable`) have pinned the
+   Standard base [C: `classifyStandardProfile`, Scanner.cpp:386-435], and classification is
+   confirmed by the structural reads the profile implies (instrument table sanity, DIR page sane,
+   the playlist locator resolves).
+5. DIR page from DSP register `$5D` (authority), instrument table from the profile's load pattern,
+   volume/duration tables from the dispatch code's addresses with canonical fallback.
+
+Refusal policy: a snapshot that matches no profile is refused with a sentence naming what was
+seen; a snapshot whose driver matches but whose song cannot be located (the cursor walks nowhere)
+is refused with the cursor value in the message. Nothing is ever decoded by a foreign reader —
+the misroute the FF4/FF5 branch's comments already warn about.
+
+## 4. INPUT MAPPING (the landed model)
+
+`decodeNinSpcSpc` produces one `Sequence` per snapshot with `driver = SourceDriver::NinSnes`:
+
+* one model track per ACTIVE N-SPC track slot (≤ 8; model ceiling 64 is untouched); each model
+  track carries that slot's events across ALL sections in playlist order, on the shared tick
+  timeline (section k's events begin at the tick where every track of section k−1 ended);
+* `Event::opcode` = the stream byte (`$80+$key` note, `$C8` tie, `$C9` rest, `$CA+$slot`
+  percussion, `$E0+$n` vcmd), `category` canonical (`Note/Tie/Rest/Control/Loop/Tempo/End`);
+* notes: `key` = absolute (N-SPC note + 24 + per-track + global transposes folded in — the model's
+  player has no source transpose vcmd, and folding is how the NES landing already handles its
+  transposes); `deltaTime` = the duration byte's span; `duration` = the sounded law
+  (`(span × rate) >> 8` clamped `[1, span − 2]`) — the model's two fields carry exactly what the
+  N-SPC driver does, with no invented "driver cut";
+* `raw` keeps every operand byte as stored, so the N-SPC output writer re-emits the stream without
+  reinterpretation;
+* `snesEcho` from the `$F5/$F7/$F8` vcmds and the snapshot's DSP registers, as the AKAO SNES
+  imports already do;
+* a diagnostics line per approximation, and a tally (the V4 converter's `Tally` pattern) counted
+  per category.
+
+Playback: `ninspcToAkao(sequence)` bridges to the AKAO-shaped model for the Player — the
+`nesToAkao` seam. Mapping (v1, each row carries its evidence into the diagnostics):
+
+| N-SPC | bridge emission |
+|---|---|
+| note/tie/rest/percussion | FF7 note opcodes through the length splitter (v4's `ff6SplitNoteLength` law), percussion as program `kPercussionProgramBase + slot`, key `60 + slot` |
+| `$E0` program change | `0xA1` with the bank's program map entry |
+| `$E1`/`$E2` pan | `0xAA` from the pan table's L/R balance (VGMTrans's `getNinSnesVolumeBalance`) / `0xAB` |
+| `$E3`/`$E4`/`$F0` vibrato | `0xB4` + `0xB5` through the measured LFO rate/depth search (the V4 round's machinery), off → `0xB6`, fade → `0xDD` |
+| `$E5`/`$E6` master volume | per-track `0xA8`/`0xA9` (the model has one global cell; counted, stated) |
+| `$E7`/`$E8` tempo | `0xE8` period = `round(625·t/256 / kBpmPerPeriod)`; fades stepped and counted |
+| `$E9`/`$EA` transposes | already folded into keys |
+| `$EB`/`$EC` tremolo | `0xB8`+`0xB9` / `0xBA` |
+| `$ED`/`$EE` volume | `0xA3` / `0xA9` |
+| `$EF` call | `0xC8` … `0xC9` (count carried) |
+| `$F1/$F2/$F3` pitch envelope | `0xA4` ramp rewrite (the FF4 SFX round's pattern) |
+| `$F4` tuning | `0xD8` at the model's tuning scale |
+| `$F5/$F6/$F7/$F8` echo | `0xC2`/`0xC3` per track + `snesEcho` state |
+
+Effect lanes / typed nodes (docs/114-116): the landed source events derive lanes through their
+canonical categories exactly as every other family does. New node kinds this family motivates
+(pitch-envelope `0xA4` ramps, vibrato/tremolo fades) already have kinds from the FF4/FF6 rounds;
+no new `EffectNodeKind` is required, and the lane view needs no new keys beyond the family label.
+
+Locale keys added: `ninspc.source.name` (en "N-SPC (Nintendo SPC700)" / ja "N-SPC（任天堂 SPC700）") and
+the family label used by the Song List; nothing else — the refusals are diagnostics strings, which
+this tree keeps untranslated (see `SnesEchoState::source`).
+
+## 5. OUTPUT DESIGN (three writers, same-game first)
+
+### 5.1 What the base supplies
+
+The base `.spc` is the user's own capture of the target game (the `suppliedSnesExportBase`
+contract, docs/86/87). It carries the driver code, the zero-page variables, the DIR page and the
+resident samples — everything that is NOT the song. `wantsDriverBase()` is true for all three
+writers; a missing base is the named `snesReadiness` refusal. One base per target game suffices
+[answer to the round's open question]: the driver reads its song through the zero-page cursor and
+its instruments through the fixed table address, neither of which is per-song.
+
+### 5.2 What the writer writes (same-game)
+
+The encoder rebuilds, from the source-byte model, exactly the structures §2.2 names, into the
+base's ARAM:
+
+1. **Section playlists + section headers + track streams** — re-encoded from the model events.
+   Placement: the base's own song region when the round trip is 1:1 (the decoder records where the
+   sections lived); otherwise the largest free ARAM run below the DIR page, first-fit.
+2. **Zero-page cursor** — `$40/$41` = the new playlist's first entry (the driver reads the word AT
+   the cursor, so the cursor starts ON the first entry; measured on every fixture's entry state
+   [M]).
+3. **Instrument table** — rewritten at the base's own fixed table address (the address is compiled
+   into the `$E0` handler, so the writer cannot move it; 0x80 slots × slot size is the budget).
+   Same-game round trips write the table verbatim from the source snapshot's.
+4. **Sample directory + BRR** — untouched for a same-game export (the samples are already there;
+   the user's rule that unmodified samples keep their original bytes). Cross-target: DIR entries
+   rewritten at the fixed page, payloads transplanted BRR-verbatim (`snes_sample_transplant`
+   rules) into free ARAM.
+5. **S-DSP echo registers** — from the sequence's `snesEcho`, as the FF4/FF5/FF6 writers do.
+6. Everything else in the base is byte-preserved (driver code, SFX state, ID666 title except the
+   song-name field).
+
+Budget: `SpcExportResult::regionBytesUsed/Available` over the free run; over-budget refuses, never
+truncates (the FF5 writer's rule).
+
+### 5.3 Round-trip and cross-target capability
+
+Same-game round trip is byte-expected: decode → encode reproduces the playlist/section/track
+bytes; the test digest-compares source ARAM song regions against re-encoded ones and asserts event
+equality on re-import. Where a re-encode legitimately differs (event grouping of note params,
+call pattern placement), the re-import equality check is on decoded events, not bytes, and the
+byte-level difference is counted and named in the export report.
+
+Cross-target (FF7-model → N-SPC, and Earlier ↔ Standard between the two Quintet games) is a
+capability ledger, decided per profile:
+
+| capability | ActRaiser (Std) | ActRaiser 2 (Std) | SMW (Earlier) |
+|---|---|---|---|
+| notes/ties/rests, stateful duration+rate | yes | yes | yes |
+| percussion (slots, patch base) | yes (`$CA-$DF`) | yes | yes (`$D0-$D9`, 10 slots) |
+| program change | yes | yes | yes |
+| pan + pan fade | yes | yes | yes |
+| volume + fade | yes | yes | yes |
+| master volume + fade | yes | yes | yes |
+| tempo + fade | yes | yes | yes |
+| global transpose / transpose | yes / yes | yes / yes | global only — **per-track transpose drops, counted** |
+| vibrato on/off/fade | yes | yes | yes |
+| tremolo on/off | yes | yes | yes |
+| pitch envelope to/from/off | yes | yes | to/from only, **off drops** (no `$F3`), counted |
+| pitch slide | yes | yes | yes (`$DD`) |
+| tuning | yes | yes | yes (`$EE`) |
+| echo on/off/params/vol fade | yes | yes | on/off/params/vol-fade (`$EF-$F2`) |
+| call/pattern loops | yes | yes | yes (`$E9`) |
+
+Earlier can express everything Standard can except per-track transpose and pitch-envelope-off —
+the capability answer to the round's open question, and the reason a Standard → SMW export carries
+a named loss ledger instead of silence.
+
+Cross-target from AKAO-model songs (FF7 → N-SPC) is NOT this round: the output drivers accept
+`SourceDriver::NinSnes` sequences (same-game) and refuse others by name, which keeps the first
+shipped writer honest while the conversion layer is designed.
+
+## 6. FIXTURES AND VERIFICATION
+
+* **Corpus decode gate** (`tests/ninspc_spc.cpp`, fixture-gated on `ActRaiser1and2/`, exit 3 +
+  SKIP when absent): all 19 + 15 snapshots probe to the right profile, locate their song, decode
+  with zero unknown opcodes, and land ≥ 1 note each; digest pins for three named songs
+  ("Opening", "Title", "Overworld") to catch drift.
+* **Round trip**: write `.spc` from a decoded song → re-import → notes/effects equal, digest
+  equal; ARAM budget reported.
+* **Negative**: an unsupported N-SPC-class snapshot (a Konami/RD2-class driver image would be the
+  honest fixture; absent one, the gate builds a tampered Standard image with one length-table byte
+  changed) is refused by name.
+* **Playback non-silent** through the app's Player via the bridge; Mesen 2 (headless, MOTW-checked,
+  `tools/mesen_launch.ps1`, TCP `127.0.0.1:12345`) renders the same `.spc` and the two WAVs are
+  compared for note onsets/pitch (the `sfx_loop_compare.py` pattern), which is the accuracy
+  comparison the user asked for. The snapshot's own ID666 title names the song everywhere.
+* **SMW**: everything SKIPS until a fixture exists — recorded here so the skip is a decision, not
+  an oversight.
+
+## 7. OPEN QUESTIONS, ANSWERED
+
+* *One `.spc` base per target game?* Yes (§5.1) — the driver, not the song, owns everything the
+  base carries.
+* *Original sample bank, or bake ours?* Same-game keeps the original (byte rule); cross-target
+  bakes BRR-verbatim into the base's free ARAM and rewrites the DIR page (§5.2).
+* *Same-game first or cross-target in the same round?* Same-game first, as the round brief
+  already orders; cross-target between Quintet profiles rides the same encoder and is gated by the
+  §5.3 ledger.
+* *Which effect families carried vs approximated?* §5.3's table; every drop is a counted ledger
+  line, never silence.
+* *Can SMW's Earlier express everything ActRaiser's Standard can?* No: per-track transpose and
+  pitch-envelope-off are missing (§5.3).

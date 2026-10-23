@@ -135,6 +135,13 @@ enum class AkaoVersion : std::uint8_t {
   // (`kSourceOutputTargets`) exactly like the other source-only systems above. Not an AKAO
   // version in either series — the family predicate answers None.
   SquarePs2 = 41,
+  // NINTENDO SPC700 "N-SPC" (2026-10-22, docs/132): Super Mario World's Earlier generation and
+  // Quintet's ActRaiser / ActRaiser 2 Standard base. NOT an AKAO version in either series — the
+  // family predicate answers None — but unlike the source-only systems above it HAS output
+  // writers of its own, and the user's ruling is that an N-SPC import targets its own driver
+  // ("input drivers must target same output target if it exists ... NOT FF7 by default"). The
+  // landed model carries the N-SPC bytes (`SourceDriver::NinSnes`).
+  NinSpcSpc700 = 42,
 };
 
 // WHICH VERSION SERIES A VALUE BELONGS TO. One predicate, so the range comparisons below cannot silently
@@ -168,6 +175,7 @@ enum class AkaoVersionFamily : std::uint8_t {
     case AkaoVersion::SquareSmdWds:
     case AkaoVersion::NdsSdat:
     case AkaoVersion::SquarePs2:
+    case AkaoVersion::NinSpcSpc700:
       // Not AKAO at all (docs/100-105, docs/118, docs/121, docs/123): their imported songs carry the
       // FF7-shaped model, so the family predicate answers None and no AKAO capability comparison can
       // accidentally treat them as AKAO.
@@ -524,6 +532,19 @@ inline constexpr MusicSystemDriver kDrivers[] = {
     {"ffx", "driver.title.ffx", AkaoVersion::SquarePs2, DriverStatus::Current,
      ChannelAllocation::LowestPriority, {48, 2u * 1024u * 1024u, 0}, false, false},
 
+    // N-SPC — NINTENDO SPC700 (2026-10-22, docs/132). Three rows, one per profile, because the id
+    // names the GAME the Song List and the default output target talk about: Super Mario World's
+    // Earlier driver and Quintet's two Standard-base drivers. `Current`: each has an input reader
+    // and an output writer of its own, and the user's ruling is that an N-SPC song defaults to its
+    // own writer. The budget is the SPC700's: eight voices, 64 KiB ARAM, eight tracks (the section
+    // header is eight pointers and nothing more).
+    {"actraiser", "driver.title.actraiser", AkaoVersion::NinSpcSpc700, DriverStatus::Current,
+     ChannelAllocation::OneToOne, {8, 64u * 1024u, 8}, false, false},
+    {"actraiser2", "driver.title.actraiser2", AkaoVersion::NinSpcSpc700, DriverStatus::Current,
+     ChannelAllocation::OneToOne, {8, 64u * 1024u, 8}, false, false},
+    {"smw", "driver.title.smw", AkaoVersion::NinSpcSpc700, DriverStatus::Current,
+     ChannelAllocation::OneToOne, {8, 64u * 1024u, 8}, false, false},
+
     // NINTENDO DS — NITRO 2SF / SDAT (2026-10-21, docs/121). Three rows for one decoder, the Sony/TOSE
     // precedent: the id names the GAME because that is what the Song List, the default output target and
     // the user's imports talk about; the decoder is shared and the game is decided structurally (the
@@ -658,6 +679,7 @@ inline constexpr std::string_view kDefaultDriverId = "ff7";
     case AkaoVersion::SquareSmdWds: return "SQUARE SMD/WDS";
     case AkaoVersion::NdsSdat: return "NDS SDAT/SSEQ";
     case AkaoVersion::SquarePs2: return "SQUARE PS2 (FFX)";
+    case AkaoVersion::NinSpcSpc700: return "NINTENDO SPC700 (N-SPC)";
     case AkaoVersion::Unknown: break;
   }
   return "unknown";
@@ -690,6 +712,7 @@ inline constexpr std::string_view kDefaultDriverId = "ff7";
     case AkaoVersion::SquareSmdWds: return "SQUARE SMD/WDS";
     case AkaoVersion::NdsSdat: return "NDS SDAT/SSEQ";
     case AkaoVersion::SquarePs2: return "SQUARE PS2 (FFX)";
+    case AkaoVersion::NinSpcSpc700: return "NINTENDO SPC700 (N-SPC)";
     case AkaoVersion::Unknown: break;
   }
   return "unknown";
@@ -725,6 +748,13 @@ inline constexpr SourceOutputTarget kSourceOutputTargets[] = {
     {"nds", "ff9"},     // Nitro 2SF/SDAT — a standard archive whose game is not identified
     {"ffx", "ff9"},     // Square PS2 (FFX) — ff9 until the ffx PSF2 writer registers (same-id rule
                         // takes over then; docs/122 §122.0 decision + docs/123 §123.8 item 9)
+    // N-SPC TARGETS ITS OWN DRIVERS (the user's 2026-10-22 ruling, docs/132 §1): "input drivers
+    // must target same output target if it exists (ie: ActRaiser N-SPC targets ActRaiser N-SPC
+    // if there's an output with it). NOT FF7 by default." The registry's same-id rule answers
+    // first; these rows exist so a table-only reader agrees.
+    {"actraiser", "actraiser"},
+    {"actraiser2", "actraiser2"},
+    {"smw", "smw"},
 };
 
 [[nodiscard]] constexpr std::string_view preferredOutputTargetForSource(

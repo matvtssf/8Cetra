@@ -58,6 +58,10 @@ double maxTempoFor(config::AkaoVersion version) noexcept {
       // SSEQ tempo is its own u16 BPM operand (0xE1), which the import converts ONCE into the model's
       // 0xE8 period; the editor never edits the source operand, so the DS range does not belong here.
       return kSixteenBitMax / codec::akao::kFf7TempoDivisor;
+    case AkaoVersion::NinSpcSpc700:
+      // The N-SPC session plays the BRIDGED model (docs/132 section 4): its 0xE8 period is the
+      // model's own law, so the editor's tempo ceiling is the model's, as for every other
+      // non-AKAO session above.
     case AkaoVersion::Unknown:
       break;
   }

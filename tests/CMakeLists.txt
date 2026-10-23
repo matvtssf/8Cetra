@@ -1593,6 +1593,17 @@ target_compile_definitions(ct_sfx_samples PRIVATE
 add_test(NAME ct_sfx_samples COMMAND ct_sfx_samples)
 set_tests_properties(ct_sfx_samples PROPERTIES SKIP_RETURN_CODE 3)
 
+# THE N-SPC FIXTURE GATE (docs/132 section 6): the user's ActRaiser1and2/ set, 19 + 15 snapshots.
+# Super Mario World has no fixture in this tree; the smw profile is covered by the negative
+# (refusal) checks only, and every fixture assertion about it SKIPs until one lands.
+add_executable(ninspc_spc ninspc_spc.cpp)
+target_link_libraries(ninspc_spc PRIVATE akseq_core)
+target_compile_options(ninspc_spc PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
+target_compile_definitions(ninspc_spc PRIVATE
+  "AKSEQ_ACTRAISER_DIR=\"${CMAKE_SOURCE_DIR}/ActRaiser1and2\"")
+add_test(NAME ninspc_spc COMMAND ninspc_spc)
+set_tests_properties(ninspc_spc PROPERTIES SKIP_RETURN_CODE 3)
+
 # FF7 ON A DISC IMAGE (2026-10-22, docs/124): ISO9660 (2048- and raw-2352 forms), FF7 identification from the
 # disc's own SOUND/INSTR content, AKAO discovery/dedupe/title parity, decode parity against FF7PSF/, and the
 # playback image whose 0x801d0000 slot + INSTR tables make `AkaoBank::find` work. Builds its own synthetic

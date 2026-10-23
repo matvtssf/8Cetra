@@ -176,6 +176,12 @@ struct Track {
 enum class SourceDriver : std::uint8_t {
   Akao = 0,  // an AKAO file: `opcode` is an AKAO opcode and `toText`/the encoder understand it
   Nes = 1,   // Final Fantasy 1/2/3 on the NES: `opcode` is the 2A03 stream byte (docs/36-38)
+  // NINTENDO SPC700 "N-SPC" (docs/132, 2026-10-22): Super Mario World's Earlier generation and
+  // Quintet's ActRaiser / ActRaiser 2. Same contract as Nes: `opcode` is the snapshot's OWN
+  // status/vcmd byte and `category` is the canonical classification — the user's ruling is that
+  // an N-SPC import is NOT mapped to FF7; its own output writer and the playback bridge
+  // (`ninspc_to_akao.h`) are the only reinterpretations.
+  NinSnes = 2,
 };
 
 struct SequenceMarker {

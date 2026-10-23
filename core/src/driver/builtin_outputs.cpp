@@ -21,6 +21,7 @@
 #include "akseq/codec/akao/akao_v3_encode.h"
 #include "akseq/codec/ps2/square_ps2_export.h"  // the ffx PSF2 writer (docs/122 §122.2.8)
 #include "akseq/codec/snes/snes_spc.h"
+#include "akseq/codec/snes/ninspc_spc_encode.h"
 #include "akseq/codec/snes/snes_export_base.h"  // which supplied base (if any) the caller handed us
 #include "akseq/play/akao_bank.h"
 #include "akseq/play/ps1_sample_transcode.h"
@@ -852,6 +853,132 @@ class CtOutputDriver final : public OutputDriver {
   }
 };
 
+// =============================================================================
+// N-SPC (Nintendo SPC700) — ActRaiser / ActRaiser 2 / Super Mario World (docs/132)
+// =============================================================================
+//
+// THE USER'S RULING THIS ROUND IMPLEMENTS: "input drivers must target same output target if it
+// exists (ie: ActRaiser N-SPC targets ActRaiser N-SPC if there's an output with it). NOT FF7 by
+// default", and, mid-round, "this is not to be mapped to FF7, it's to be mapped to ITS OWN OUTPUT
+// DRIVER ... It can convert to FF7 later". So these writers accept exactly the N-SPC landing
+// (`SourceDriver::NinSnes`, the source's own bytes) and refuse everything else by name — the
+// cross-family conversion is a later decision, not a silent map.
+//
+// THE ENCODE IS ITS OWN BODY, not `encodeSnesSnapshotBody`: that body is the AKAO SNES pipeline
+// (its readiness gate requires an AKAO model, its bake/sample routes speak AKAO program maps).
+// The N-SPC writer needs none of that — its model already carries the target's own bytes — so it
+// runs one readiness check and the codec writer. It runs on the same 16 MiB stack discipline as
+// the AKAO SNES body: the writer parses the base snapshot and re-decodes it by value.
+base::Result<OutputResult> encodeNinSpcSnapshot(const OutputRequest& request,
+                                                std::string_view driverId) {
+  // The body's outcome: a result, or the named reason it refused. Kept out of `OutputResult`
+  // so a refusal is never mistaken for a successful empty export.
+  struct Outcome {
+    OutputResult result;
+    std::string error;
+  };
+  struct Job {
+    const OutputRequest* request = nullptr;
+    std::string_view driverId;
+    Outcome outcome;
+  };
+  Job job;
+  job.request = &request;
+  job.driverId = driverId;
+  // The 16 MiB stack, for the same measured reason the AKAO SNES body cites above: the writer
+  // parses and re-decodes the base snapshot by value. The trampoline mirrors SnesEncodeJob's.
+  struct NinSpcEncodeTrampoline {
+    static unsigned __stdcall run(void* raw) {
+      auto* work = static_cast<Job*>(raw);
+      const OutputRequest& req = *work->request;
+      OutputResult& out = work->outcome.result;
+      if (req.sequence == nullptr ||
+          req.sequence->driver != codec::akao::SourceDriver::NinSnes) {
+        work->outcome.error =
+            std::string(work->driverId) +
+            " output: the model must be an N-SPC landing (its own driver's bytes, docs/132 section "
+            "1); this build does not convert another family's song into an N-SPC driver";
+        return 0u;
+      }
+      if (req.driverBase.empty()) {
+        work->outcome.error =
+            std::string(work->driverId) +
+            " output: this target follows the user's own unedited snapshot of the same game, and "
+            "none was supplied";
+        return 0u;
+      }
+      codec::snes::SpcExportOptions options;
+      options.title = req.title;
+      auto exported =
+          codec::snes::exportNinSpcSpc(work->driverId, *req.sequence, req.driverBase, options);
+      if (!exported.ok()) {
+        work->outcome.error = std::string(work->driverId) + " output: " + exported.error.detail;
+        return 0u;
+      }
+      out.form = OutputForm::SpcSnapshot;
+      out.bytes = std::move(exported.value.spc);
+      out.report.converted += exported.value.eventsWritten;
+      out.report.dropped += exported.value.droppedEvents;
+      for (std::string& line : exported.value.diagnostics) {
+        out.report.diagnostics.push_back(std::move(line));
+      }
+      out.report.diagnostics.push_back(
+          std::string(work->driverId) + " snapshot: " +
+          std::to_string(exported.value.tracksWritten) + " track(s), " +
+          std::to_string(exported.value.notesWritten) + " note(s), " +
+          std::to_string(out.bytes.size()) + " byte(s), built on the " +
+          std::to_string(req.driverBase.size()) +
+          "-byte unedited snapshot (driver and samples kept)");
+      return 0u;
+    }
+  };
+#if defined(_WIN32)
+  constexpr unsigned kSnesEncodeStackBytes = 16u * 1024u * 1024u;
+  const std::uintptr_t handle =
+      _beginthreadex(nullptr, kSnesEncodeStackBytes, &NinSpcEncodeTrampoline::run, &job, 0, nullptr);
+  if (handle == 0) {
+    NinSpcEncodeTrampoline::run(&job);  // inline, same answer
+  } else {
+    WaitForSingleObject(reinterpret_cast<HANDLE>(handle), INFINITE);
+    CloseHandle(reinterpret_cast<HANDLE>(handle));
+  }
+#else
+  std::thread worker([&job] { NinSpcEncodeTrampoline::run(&job); });
+  worker.join();
+#endif
+
+  if (job.outcome.error.empty()) {
+    return {.value = std::move(job.outcome.result), .error = {}};
+  }
+  job.outcome.result.report.diagnostics.push_back(job.outcome.error);
+  return {.value = std::move(job.outcome.result),
+          .error = {.code = base::Code::UnsupportedValue, .detail = job.outcome.error}};
+}
+
+class NinSpcOutputDriver final : public OutputDriver {
+ public:
+  NinSpcOutputDriver(const char* id, config::AkaoVersion version) : id_(id), version_(version) {}
+  [[nodiscard]] std::string_view id() const noexcept override { return id_; }
+  [[nodiscard]] config::AkaoVersion version() const noexcept override { return version_; }
+  // The SPC700 sounds eight voices, one per track; the section header is eight pointers.
+  [[nodiscard]] config::ChannelAllocation allocation() const noexcept override {
+    return config::ChannelAllocation::OneToOne;
+  }
+  [[nodiscard]] bool wantsDriverBase() const noexcept override { return true; }
+  [[nodiscard]] bool canEncode(const OutputRequest& request) const noexcept override {
+    return request.sequence != nullptr &&
+           request.sequence->driver == codec::akao::SourceDriver::NinSnes &&
+           !request.driverBase.empty();
+  }
+  [[nodiscard]] base::Result<OutputResult> encode(const OutputRequest& request) const override {
+    return encodeNinSpcSnapshot(request, id_);
+  }
+
+ private:
+  const char* id_;
+  config::AkaoVersion version_;
+};
+
 const Ff7OutputDriver kFf7Output;
 const Ff8OutputDriver kFf8Output;
 const Ff9OutputDriver kFf9Output;
@@ -859,6 +986,11 @@ const Ff4OutputDriver kFf4Output;
 const Ff5OutputDriver kFf5Output;
 const Ff6OutputDriver kFf6Output;
 const CtOutputDriver kCtOutput;
+// The N-SPC writers (docs/132): one class, three profiles, one id each — the ids the source
+// drivers land under, so `outputTargetForSource`'s same-id rule answers the user's ruling.
+const NinSpcOutputDriver kActraiserOutput{"actraiser", config::AkaoVersion::NinSpcSpc700};
+const NinSpcOutputDriver kActraiser2Output{"actraiser2", config::AkaoVersion::NinSpcSpc700};
+const NinSpcOutputDriver kSmwOutput{"smw", config::AkaoVersion::NinSpcSpc700};
 
 // =============================================================================
 // FFX (Square PS2 / SPU2) — a complete .minipsf2, `_lib=ffx.psf2lib` (docs/122 §122.2.8)
@@ -942,8 +1074,12 @@ std::span<const OutputDriver* const> builtinOutputDrivers() noexcept {
   // corresponding output target if it exists"). `ct` joins them for Chrono Trigger's rearranged V4-CT
   // driver: a CT source id ``"ct"`` (the shell sets it from the probe's variant) targets it, and every
   // other id keeps its existing resolution.
+  // The N-SPC writers close the list (docs/132 section 1): an `actraiser`/`actraiser2`/`smw`
+  // source targets its own writer through the same-id rule, never FF7 — the user's 2026-10-22
+  // ruling as registry data.
   static const OutputDriver* const kOutputs[] = {&kFf7Output, &kFf8Output,  &kFf9Output, &kFf4Output,
-                                                 &kFf5Output, &kFf6Output,  &kCtOutput, &kFfxOutput};
+                                                 &kFf5Output, &kFf6Output,  &kCtOutput, &kFfxOutput,
+                                                 &kActraiserOutput, &kActraiser2Output, &kSmwOutput};
   return kOutputs;
 }
 

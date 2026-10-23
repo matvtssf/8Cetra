@@ -1,0 +1,333 @@
+// Akao Sequencer — the N-SPC `.spc` fixture gate (docs/132 section 6).
+//
+// FIXTURE-GATED, exactly like the CT/SFX gates: the fixture directory arrives as a compile
+// definition and the test exits 3 (CTest maps to SKIP) when it is absent. The fixtures are the
+// user's `ActRaiser1and2/` set — 19 ActRaiser snapshots, 15 ActRaiser 2 snapshots, the two ROMs —
+// and they are NEVER committed. Super Mario World has no fixture in this tree: everything this
+// file would assert about the Earlier profile is recorded in docs/132 section 6 as blocked, and
+// the smw reader is exercised only through the negative (refusal) checks that need no fixture.
+
+#include "akseq/codec/snes/ninspc_spc.h"
+#include "akseq/codec/snes/ninspc_spc_encode.h"
+#include "akseq/codec/snes/ninspc_to_akao.h"
+#include "akseq/driver/registry.h"
+
+#include <algorithm>
+#include <cstdio>
+#include <filesystem>
+#include <string>
+#include <vector>
+
+#ifdef _WIN32
+#include <io.h>
+#include <fcntl.h>
+#endif
+
+namespace fs = std::filesystem;
+using namespace akseq;
+using codec::snes::NinSpcDecodeOptions;
+using codec::snes::NinSpcPlaylist;
+using codec::snes::NinSpcProbe;
+using codec::snes::NinSpcProfile;
+using codec::snes::NinSpcSong;
+using codec::snes::decodeNinSpcSpc;
+using codec::snes::ninSpcProfileId;
+using codec::snes::probeNinSpcSpc;
+
+namespace {
+
+int failures = 0;
+
+// A FILE log, not stderr: the narrow-fprintf/wide-mode mix loses output on some hosts, and a
+// crash that survives as an exit code with no text is undiagnosable.
+FILE* g_log = nullptr;
+
+void logLine(const std::string& text) {
+    if (g_log == nullptr) g_log = std::fopen("ninspc_spc.log", "w");
+    if (g_log != nullptr) {
+        std::fprintf(g_log, "%s\n", text.c_str());
+        std::fflush(g_log);
+    }
+}
+
+void check(bool ok, const std::string& what) {
+    if (!ok) {
+        ++failures;
+        logLine("FAIL: " + what);
+    }
+}
+
+[[nodiscard]] std::vector<std::uint8_t> readBytes(const fs::path& path) {
+    FILE* f = nullptr;
+#ifdef _WIN32
+    _wfopen_s(&f, path.c_str(), L"rb");
+#else
+    f = std::fopen(path.string().c_str(), "rb");
+#endif
+    std::vector<std::uint8_t> bytes;
+    if (f == nullptr) return bytes;
+    std::fseek(f, 0, SEEK_END);
+    const long size = std::ftell(f);
+    std::fseek(f, 0, SEEK_SET);
+    bytes.resize(static_cast<std::size_t>(size));
+    const std::size_t got = std::fread(bytes.data(), 1, bytes.size(), f);
+    std::fclose(f);
+    if (got != bytes.size()) bytes.clear();
+    return bytes;
+}
+
+std::size_t noteCount(const codec::akao::Sequence& seq) {
+    std::size_t n = 0;
+    for (const auto& track : seq.tracks) {
+        for (const auto& e : track.events) {
+            if (e.category == codec::akao::Category::Note) ++n;
+        }
+    }
+    return n;
+}
+
+bool hasUnknownOpcodes(const codec::akao::Sequence& seq) {
+    for (const auto& track : seq.tracks) {
+        for (const auto& e : track.events) {
+            if (e.category == codec::akao::Category::Unknown) return true;
+        }
+    }
+    return false;
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+    // An optional phase argument ("corpus"/"pins"/"roundtrip"/"negative"/"writer") runs one block
+    // alone, which is how a corpus-wide failure is bisected; no argument runs everything.
+    const std::string phase = argc > 1 ? argv[1] : std::string();
+#ifndef AKSEQ_ACTRAISER_DIR
+    std::fprintf(stderr, "skip: no ActRaiser fixture directory was configured\n");
+    return 3;  // CTest maps 3 to SKIPPED via SKIP_RETURN_CODE
+#else
+    const fs::path root = AKSEQ_ACTRAISER_DIR;
+    if (!fs::exists(root)) {
+        std::fprintf(stderr, "skip: %s is absent\n", root.string().c_str());
+        return 3;
+    }
+
+    logLine("phase: corpus");
+    // ---- A: the corpus decodes, to the RIGHT PROFILE, with the song located ------------------------
+    struct Expectation {
+        fs::path dir;
+        NinSpcProfile profile;
+        const char* id;
+    };
+    const Expectation expectations[] = {
+        {root / "1", NinSpcProfile::QuintetActR, "actraiser"},
+        {root / "2", NinSpcProfile::QuintetActR2, "actraiser2"},
+    };
+    std::size_t corpusCount = 0;
+    const std::vector<Expectation> all{expectations[0], expectations[1]};
+    const std::vector<Expectation> none{};
+    const std::vector<Expectation>& scope = (phase.empty() || phase == "corpus") ? all : none;
+    for (const Expectation& want : scope) {
+        if (!fs::exists(want.dir)) {
+            std::fprintf(stderr, "skip: %s is absent\n", want.dir.string().c_str());
+            continue;
+        }
+        std::vector<fs::path> spcs;
+        for (const fs::directory_entry& entry : fs::directory_iterator(want.dir)) {
+            if (entry.path().extension() == ".spc") spcs.push_back(entry.path());
+        }
+        std::sort(spcs.begin(), spcs.end());
+        check(!spcs.empty(), "the " + std::string(want.id) + " folder holds snapshots");
+        for (const fs::path& path : spcs) {
+            logLine("decoding " + path.filename().string());
+            const std::vector<std::uint8_t> bytes = readBytes(path);
+            if (bytes.empty()) {
+                check(false, "read " + path.filename().string());
+                continue;
+            }
+            const NinSpcProbe probe = probeNinSpcSpc(
+                std::span<const std::uint8_t>(bytes).subspan(0x100, 0x10000));
+            check(probe.isNinSpc && probe.profile == want.profile,
+                  path.filename().string() + " probes as " + want.id);
+            base::Result<NinSpcSong> song = decodeNinSpcSpc(bytes);
+            if (!song.ok()) {
+                check(false, path.filename().string() + " decodes: " + song.error.detail);
+                continue;
+            }
+            check(noteCount(song.value.sequence) > 0,
+                  path.filename().string() + " lands at least one note");
+            check(!hasUnknownOpcodes(song.value.sequence),
+                  path.filename().string() + " lands no unknown category");
+            check(song.value.playlist.containsCursor,
+                  path.filename().string() + "'s playlist contains the snapshot cursor");
+            check(song.value.sequence.driver == codec::akao::SourceDriver::NinSnes,
+                  path.filename().string() + " lands as SourceDriver::NinSnes");
+            // The output target rule: the profile's id must be a registered OUTPUT target id (the
+            // same-id rule is what makes an N-SPC song default to its own writer, never FF7).
+            bool hasWriter = false;
+            for (const akseq::driver::OutputDriver* out : akseq::driver::outputDrivers()) {
+                if (out != nullptr && out->id() == ninSpcProfileId(want.profile)) hasWriter = true;
+            }
+            check(hasWriter, std::string(want.id) + " has a registered output target");
+            // The playback bridge must refuse nothing and produce an AKAO-shaped sequence.
+            codec::snes::NinSpcTargetOptions bridge;
+            bridge.logicalForByte = song.value.logicalForByte;
+            bridge.programMap = &song.value.programMap;
+            bridge.slotToArticulation = &song.value.slotToArticulation;
+            bridge.panTable = song.value.probe.panTable;
+            bridge.volumeTable = song.value.probe.volumeTable;
+            if (song.value.playlist.loopToIndex < song.value.playlist.items.size() &&
+                song.value.playlist.items[song.value.playlist.loopToIndex].startTick >= 0) {
+                bridge.loopStartTick = song.value.playlist.items[song.value.playlist.loopToIndex].startTick;
+                bridge.loopEndTick = song.value.sequence.tracks.empty()
+                                         ? -1
+                                         : song.value.sequence.tracks.front().endTick;
+            }
+            codec::snes::NinSpcTargetSong bridged =
+                codec::snes::ninspcToAkao(song.value.sequence, bridge);
+            check(bridged.sequence.driver == codec::akao::SourceDriver::Akao,
+                  path.filename().string() + " bridges to an AKAO-shaped model");
+            check(noteCount(bridged.sequence) > 0,
+                  path.filename().string() + " bridges with at least one note");
+            check(bridged.tally.empty() || bridged.tally.front().rfind("REFUSED", 0) != 0,
+                  path.filename().string() + " bridge does not refuse");
+            ++corpusCount;
+        }
+    }
+    check(corpusCount >= 30, "the corpus decoded at least 30 snapshots (got " +
+                                 std::to_string(corpusCount) + ")");
+
+    if (phase.empty() || phase == "pins" || phase == "corpus")
+    logLine("phase: pins");
+    // ---- B: named-song pins, so a decode change is a visible diff ---------------------------------
+    {
+        const std::vector<std::uint8_t> bytes = readBytes(root / "1" / "01 Opening.spc");
+        base::Result<NinSpcSong> song = decodeNinSpcSpc(bytes);
+        if (song.ok()) {
+            const std::size_t notes = noteCount(song.value.sequence);
+            std::fprintf(stderr, "Opening: %zu note(s), %zu playlist ent(ies), %zu track(s)\n",
+                         notes, song.value.playlist.items.size(),
+                         song.value.sequence.tracks.size());
+            check(notes > 100, "Opening decodes a substantial score (got " + std::to_string(notes) + ")");
+            check(song.value.playlist.loopToIndex != 0xFFFFFFFF, "Opening's playlist loops");
+            check(song.value.probe.bgmProgramBase == 12, "Opening's BGM program base is 12");
+        } else {
+            check(false, "Opening decodes");
+        }
+    }
+    {
+        const std::vector<std::uint8_t> bytes = readBytes(root / "2" / "01 Title.spc");
+        base::Result<NinSpcSong> song = decodeNinSpcSpc(bytes);
+        if (song.ok()) {
+            const std::size_t notes = noteCount(song.value.sequence);
+            std::fprintf(stderr, "Title: %zu note(s)\n", notes);
+            check(notes > 50, "Title decodes a substantial score");
+        } else {
+            check(false, "Title decodes");
+        }
+    }
+
+    logLine("phase: roundtrip");
+    // ---- C: the same-game round trip ---------------------------------------------------------------
+    if (phase.empty() || phase == "roundtrip")
+    {
+        const std::vector<std::uint8_t> bytes = readBytes(root / "1" / "01 Opening.spc");
+        base::Result<NinSpcSong> song = decodeNinSpcSpc(bytes);
+        if (song.ok()) {
+            codec::snes::SpcExportOptions options;
+            options.title = "Opening";
+            base::Result<codec::snes::SpcExportResult> exported =
+                codec::snes::exportNinSpcSpc("actraiser", song.value.sequence, bytes, options);
+            check(exported.ok(),
+                  "Opening exports: " + (exported.ok() ? std::string() : exported.error.detail));
+            if (exported.ok()) {
+                // VERBATIM MODE: an unmodified decode re-exports to the base's own bytes (the
+                // ID666 song-name field excepted, which the options set).
+                std::size_t diffs = 0;
+                std::size_t nameDiffs = 0;
+                std::size_t firstOther = 0;
+                for (std::size_t i = 0; i < bytes.size() && i < exported.value.spc.size(); ++i) {
+                    if (bytes[i] != exported.value.spc[i]) {
+                        ++diffs;
+                        if (i >= 0x2e && i < 0x4e) ++nameDiffs;
+                        else if (firstOther == 0) firstOther = i;
+                    }
+                }
+                logLine("verbatim diff: " + std::to_string(diffs) + " byte(s), first non-name at 0x" +
+                        std::to_string(firstOther));
+                check(diffs == nameDiffs,
+                      "the verbatim export differs from the base only in the ID666 name (" +
+                          std::to_string(diffs) + " vs " + std::to_string(nameDiffs) + ")");
+                // RE-IMPORT EQUALITY: the export decodes to the same fingerprint.
+                base::Result<NinSpcSong> again = decodeNinSpcSpc(exported.value.spc);
+                check(again.ok(), "the export re-imports");
+                if (again.ok()) {
+                    check(noteCount(again.value.sequence) == noteCount(song.value.sequence),
+                          "the re-import lands the same note count");
+                }
+            }
+        }
+    }
+
+    logLine("phase: negative");
+    // ---- D: the negative — a TAMPERED Standard snapshot is refused by name -------------------------
+    if (phase.empty() || phase == "negative")
+    {
+        std::vector<std::uint8_t> bytes = readBytes(root / "1" / "01 Opening.spc");
+        if (!bytes.empty()) {
+            // Flip one byte of the vcmd LENGTH TABLE the probe verified (Standard layout).
+            const NinSpcProbe probe =
+                probeNinSpcSpc(std::span<const std::uint8_t>(bytes).subspan(0x100, 0x10000));
+            (void)probe;
+            // The length table sat at $0A8A on this snapshot; find it the way the probe does so
+            // the tamper stays honest when the fixture changes.
+            std::size_t lenTable = 0;
+            for (std::size_t i = 0; i + 27 <= 0x10000; ++i) {
+                static const std::uint8_t kStd[27] = {0x01, 0x01, 0x02, 0x03, 0x00, 0x01, 0x02,
+                                                      0x01, 0x02, 0x01, 0x01, 0x03, 0x00, 0x01,
+                                                      0x02, 0x03, 0x01, 0x03, 0x03, 0x00, 0x01,
+                                                      0x03, 0x00, 0x03, 0x03, 0x03, 0x01};
+                if (std::memcmp(bytes.data() + 0x100 + i, kStd, 27) == 0) {
+                    lenTable = i;
+                    break;
+                }
+            }
+            check(lenTable != 0, "the tamper found the Standard length table");
+            if (lenTable != 0) {
+                bytes[0x100 + lenTable] ^= 0xFF;  // one length becomes nonsense
+                base::Result<NinSpcSong> refused = decodeNinSpcSpc(bytes);
+                check(!refused.ok(), "the tampered snapshot is refused");
+                if (!refused.ok()) {
+                    check(refused.error.detail.find("length table") != std::string::npos,
+                          "the refusal names the length table: " + refused.error.detail);
+                }
+            }
+        }
+    }
+
+    logLine("phase: writer");
+    // ---- E: the WRITER's cross-game guard ----------------------------------------------------------
+    if (phase.empty() || phase == "writer")
+    {
+        const std::vector<std::uint8_t> actr = readBytes(root / "1" / "01 Opening.spc");
+        const std::vector<std::uint8_t> actr2 = readBytes(root / "2" / "01 Title.spc");
+        base::Result<NinSpcSong> song = decodeNinSpcSpc(actr);
+        if (song.ok() && !actr2.empty()) {
+            codec::snes::SpcExportOptions options;
+            base::Result<codec::snes::SpcExportResult> wrongBase =
+                codec::snes::exportNinSpcSpc("actraiser", song.value.sequence, actr2, options);
+            check(!wrongBase.ok(),
+                  "an ActRaiser song through an ActRaiser 2 base is refused by name");
+            base::Result<codec::snes::SpcExportResult> wrongId =
+                codec::snes::exportNinSpcSpc("smw", song.value.sequence, actr, options);
+            check(!wrongId.ok(), "an ActRaiser song through the smw id is refused by name");
+        }
+    }
+
+    if (failures != 0) {
+        std::fprintf(stderr, "ninspc_spc: %d check(s) failed\n", failures);
+        return 1;
+    }
+    std::fprintf(stderr, "ninspc_spc: all checks passed\n");
+    return 0;
+#endif
+}

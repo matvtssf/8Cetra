@@ -13026,6 +13026,29 @@ bool MainWindow::openSpcBytes(std::vector<std::uint8_t>& bytes, QString* error,
     }
   }
 
+  // ---- AN N-SPC SNAPSHOT: ACTRAISER / ACTRAISER 2 / SUPER MARIO WORLD (docs/132) ---------------------
+  //
+  // Probed BEFORE the FF5/FF4 pair, and a snapshot that carries an N-SPC driver is never handed to
+  // another reader: the misroute this file's FF4/FF5 comments already warn about (an FF4-shaped
+  // header inside a foreign driver) is exactly what a silent fall-through would do. An N-SPC driver
+  // this build does not support (Konami, HAL, TOSE, RD and the rest) is refused BY NAME here rather
+  // than decoded plausibly by a near-miss.
+  {
+    const akseq::codec::snes::NinSpcProbe ninspc = akseq::codec::snes::probeNinSpcSpc(spc.aram);
+    if (ninspc.isNinSpc) {
+      if (ninspc.profile == akseq::codec::snes::NinSpcProfile::Unknown) {
+        if (error) {
+          *error = QStringLiteral("%1 carries an N-SPC driver this build does not support: %2")
+                       .arg(label.isEmpty() ? QStringLiteral("this image") : label,
+                            QString::fromStdString(ninspc.reason));
+        }
+        return false;
+      }
+      return openNinSpcSpc(bytes, error,
+                           label.isEmpty() ? QString::fromStdString(spc.title) : label, fromRom);
+    }
+  }
+
   // ---- WHICH GAME? ASK THE DRIVER, NOT THE FILENAME -------------------------------------------------
   //
   // The extension cannot answer this: `.spc` is a CONTAINER, and the same container holds FF4's music and
@@ -13735,6 +13758,127 @@ bool MainWindow::openFf4Spc(std::vector<std::uint8_t>& bytes, QString* error, co
   sourceSpcBytes_ = bytes;
   sourceSpcDriverId_ = "ff4";
   // (`setLoadedDocument`, the title and `songPath_` were published before `refreshFromModel` above.)
+  hexSequenceMatchesImage_ = false;
+  return true;
+}
+
+// =====================================================================================================
+// THE N-SPC `.spc` ROUTE: ACTRAISER / ACTRAISER 2 / SUPER MARIO WORLD (docs/132)
+// =====================================================================================================
+//
+// THE USER'S RULING THIS ROUTE IMPLEMENTS: an N-SPC import is NOT mapped to FF7. The document
+// (`seq_`) is the SOURCE-BYTE model (`SourceDriver::NinSnes`) — the piano roll, the digests and
+// the matching N-SPC output writer all read it — and playback bridges at load time through
+// `ninspcToAkao` (the `nesToAkao` seam), which this route configures before the load. The default
+// output target resolves through the registry's same-id rule to the matching N-SPC writer.
+bool MainWindow::openNinSpcSpc(std::vector<std::uint8_t>& bytes, QString* error, const QString& label,
+                               bool fromRom) {
+  namespace snes = akseq::codec::snes;
+  auto decoded = snes::decodeNinSpcSpc(bytes);
+  if (!decoded.ok()) {
+    if (error) {
+      *error = QStringLiteral("N-SPC decode: %1").arg(QString::fromStdString(decoded.error.detail));
+    }
+    return false;
+  }
+  snes::NinSpcSong song = std::move(decoded.value);
+  const std::string title = label.isEmpty() ? std::string() : label.toStdString();
+  const std::string driverId = snes::ninSpcProfileId(song.probe.profile);
+
+  // ---- THE BANK, from the snapshot's instrument table and DIR page (docs/132 §2.5) ------------------
+  std::string bankDetail;
+  std::shared_ptr<const akseq::play::AkaoBank> bank =
+      akseq::play::buildNinSpcBankForImport(bytes, song, &bankDetail);
+  snesBankDetail_ = bankDetail;
+  replaceSnesBank_ = bank != nullptr && !bank->empty();
+  snesForceReplaceBank_ = false;
+  rememberedSnesMapping_.clear();
+  rememberedSnesTranspose_.clear();
+  rememberedSnesReverb_ = -1;
+
+  seq_ = std::move(song.sequence);
+
+  // THIS SONG IS ITS OWN MUSIC SYSTEM: no translation modal, and the output target resolves
+  // through the registry's same-id rule to the matching N-SPC writer (the user's ruling).
+  driverId_ = driverId;
+  snesMappingDecision_ = "skipped: N-SPC -> its own driver needs no translation (PASS)";
+  applyOutputTarget(outputTargetForLoadedSong(driverId_));
+
+  // ---- THE PLAYBACK BRIDGE OPTIONS, from the decode's tables (docs/132 §4) --------------------------
+  snes::NinSpcTargetOptions bridge;
+  bridge.logicalForByte = song.logicalForByte;
+  // The tables move into session members so the bridge's pointers outlive this route: every
+  // later `playback_.load(seq_, ...)` (an edit, a seek, a setting change) re-bridges through
+  // the controller's stored options without this route running again.
+  snesNinSpcProgramMap_ = std::move(song.programMap);
+  snesNinSpcSlotMap_ = std::move(song.slotToArticulation);
+  bridge.programMap = &snesNinSpcProgramMap_;
+  bridge.slotToArticulation = &snesNinSpcSlotMap_;
+  bridge.panTable = song.probe.panTable;
+  bridge.volumeTable = song.probe.volumeTable;
+  bridge.loopStartTick = song.playlist.loopToIndex < song.playlist.items.size() &&
+                                 song.playlist.items[song.playlist.loopToIndex].startTick >= 0
+                             ? song.playlist.items[song.playlist.loopToIndex].startTick
+                             : -1;
+  bridge.loopEndTick = seq_.tracks.empty() ? -1 : seq_.tracks.front().endTick;
+  // The head tempo: the first Tempo vcmd in stream order, through the model's own law.
+  for (const auto& track : seq_.tracks) {
+    bool found = false;
+    for (const auto& e : track.events) {
+      if (e.category == akseq::codec::akao::Category::Tempo && e.mnemonic != nullptr &&
+          std::string_view(e.mnemonic) == "Tempo") {
+        bridge.headTempoPeriod = snes::ninSpcTempoPeriodFor(static_cast<std::uint8_t>(e.raw[0]));
+        found = true;
+        break;
+      }
+    }
+    if (found) break;
+  }
+  playback_.setNinSpcBridge(bridge);
+
+  // A REAL FF7 HOST IMAGE, the same resolution order every SNES route uses (see openFf4Spc's
+  // comment for the two symptoms its absence causes).
+  if (flattened_.empty()) {
+    std::filesystem::path defaultPsf = songFolder_.empty()
+                                           ? std::filesystem::path()
+                                           : (songFolder_ / "101 The Prelude.minipsf");
+    if (defaultPsf.empty() || !std::filesystem::exists(defaultPsf)) {
+      defaultPsf = "FF7PSF/101 The Prelude.minipsf";
+    }
+    if (std::filesystem::exists(defaultPsf)) {
+      auto hostChain = akseq::psf::loadChain(defaultPsf);
+      if (hostChain.ok()) {
+        auto hostFlat = akseq::psf::flatten(hostChain.value);
+        if (hostFlat.ok()) flattened_ = hostFlat.value.image;
+      }
+    }
+  }
+
+  std::string playError;
+  std::string bankLabel;
+  if (bank != nullptr && !bank->empty()) {
+    bankLabel = "N-SPC sample bank (" + std::to_string(bank->articulationCount()) +
+                " articulation" + (bank->articulationCount() == 1 ? "" : "s") + ", from this snapshot)";
+  }
+  if (!playback_.load(seq_, flattened_, 0.0, 0.0, &playError, bank, bankLabel)) {
+    statusBar()->showMessage(uiText("status.playback.unavailable", {{"detail", playError}}));
+  }
+
+  undo_.reset(seq_);
+  selectedEditTrack_ = -1;
+  selectedEditIndex_ = 0;
+  refreshEditActions();
+  resetReverbPlaybackState();
+  songDisplayTitle_ = title;
+  songPath_ = QStringLiteral("[%1] %2")
+                  .arg(songSourceLabel_.isEmpty() ? QString::fromStdString(title) : songSourceLabel_)
+                  .arg(QString::fromStdString(title));
+  setLoadedDocument(bytes, label, "spc");
+  sourceSpcFromRom_ = fromRom;
+  refreshFromModel();
+
+  sourceSpcBytes_ = bytes;
+  sourceSpcDriverId_ = driverId;
   hexSequenceMatchesImage_ = false;
   return true;
 }
@@ -23880,15 +24024,23 @@ class MainWindow::ShellDebugSeam final : public akseq::mcp::DebugSeam {
     options.sampleRate = Playback::kSampleRate;
     options.loop = false;
     options.image = image;
-    if (auto bank = akseq::play::AkaoBank::find(image)) {
+    // THE BANK THE MONITOR IS PLAYING, when it is a REPLACEMENT bank (SNES imports and the CT effect
+    // bank own one that is not stored in the image). Reading only `AkaoBank::find(image)` silently rendered
+    // such a song through the wrong bank: for the CT sound effects that meant the resident SFX bank was
+    // ignored, so `akseq_render` did not measure the audio the user hears (AGENTS section 5's trap, again).
+    if (w_ != nullptr && w_->playback_.sharedBank() != nullptr) {
+      options.bank = w_->playback_.sharedBank();
+    } else if (auto bank = akseq::play::AkaoBank::find(image)) {
       options.bank = std::make_shared<const akseq::play::AkaoBank>(std::move(*bank));
     }
     // THE OFFLINE RENDER MUST BE THE MONITOR'S AUDIO, so it asks the same policy function `Playback::load`
-    // uses: an S-DSP source gets the register wrap and the S-DSP PMON law, not the PSX clamp. Without this
+    // uses: an S-DSP source gets the register policy and the S-DSP PMON law, not the PSX clamp. Without this
     // `akseq_render` (and therefore every MCP comparison) measured a different render than the one the
     // user hears - the exact trap AGENTS section 5 names.
-    akseq::ui::applySourcePitchPolicy(options, w_->playback_.playbackTargetDriver(),
-                                      w_->playback_.playbackSourceDriver());
+    if (w_ != nullptr) {
+      akseq::ui::applySourcePitchPolicy(options, w_->playback_.playbackTargetDriver(),
+                                        w_->playback_.playbackSourceDriver());
+    }
     akseq::play::Player player(seq, options);
     const std::size_t skip = static_cast<std::size_t>(from * options.sampleRate);
     const std::size_t frames = static_cast<std::size_t>((to - from) * options.sampleRate);
@@ -24586,4 +24738,8 @@ DebugSeam* makeShellDebugSeam(void* mainWindow) {
 }
 
 }  // namespace akseq::mcp
+
+
+
+
 

@@ -1090,6 +1090,12 @@ bool Playback::load(const akseq::codec::akao::Sequence& seq, const std::vector<s
   // S-DSP SOURCE (and an S-DSP target, as before) gets `WrapSnes`. A PSX/PS2-only path keeps
   // `ExtendSamples` (octave-up decimated copies where the bank carries them) - and `Clamp` remains what a
   // caller that sets neither gets.
+  const auto isSnesFamily = [](const std::string& id) {
+    const akseq::config::MusicSystemDriver* driver = akseq::config::driverById(id);
+    return driver != nullptr &&
+           akseq::config::akaoVersionFamily(driver->akaoVersion) ==
+               akseq::config::AkaoVersionFamily::Snes;
+  };
   // THE MATERIAL'S PITCH BEHAVIOUR, in one shared place (see `applySourcePitchPolicy`): the register
   // range and the S-DSP PMON law both follow the SOURCE, and the offline render and the WAV export call
   // the same function so they cannot disagree with what the user hears.
@@ -1200,6 +1206,26 @@ bool Playback::load(const akseq::codec::akao::Sequence& seq, const std::vector<s
     playbackSequence_ =
         std::make_shared<const akseq::codec::akao::Sequence>(std::move(prepared));
     options.bank = playerBank;
+  }
+
+  // ---- THE N-SPC PLAYBACK BRIDGE (docs/132 section 4) -------------------------------------------
+  //
+  // An N-SPC document carries its own driver's bytes; the Player speaks the AKAO-shaped model and
+  // nothing else. The bridge (`ninspcToAkao`, the `nesToAkao` seam) produces the PLAYBACK COPY —
+  // every approximation it makes is counted in its tally and appended to the session report
+  // channel through the same diagnostics the bake uses. The DOCUMENT is untouched: the editor,
+  // the digests and the N-SPC output writers read the source-byte model.
+  if (ninSpcBridge_.has_value()) {
+    const akseq::codec::akao::Sequence& source =
+        playbackSequence_ != nullptr ? *playbackSequence_ : seq;
+    if (source.driver == akseq::codec::akao::SourceDriver::NinSnes) {
+      akseq::codec::snes::NinSpcTargetSong bridged = akseq::codec::snes::ninspcToAkao(source, *ninSpcBridge_);
+      if (!bridged.sequence.tracks.empty()) {
+        ninspcBridgeTally_ = std::move(bridged.tally);
+        playbackSequence_ =
+            std::make_shared<const akseq::codec::akao::Sequence>(std::move(bridged.sequence));
+      }
+    }
   }
 
   player_ = std::make_unique<akseq::play::Player>(
@@ -1606,3 +1632,6 @@ void applySourcePitchPolicy(akseq::play::PlayerOptions& options, const std::stri
 }
 
 }  // namespace akseq::ui
+
+
+

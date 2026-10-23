@@ -7,6 +7,8 @@
 
 #include "akseq/codec/snes/akao_snes_import_driver.h"
 
+#include "akseq/codec/snes/ninspc_spc.h"
+
 #include "akseq/codec/snes/akao_snes_v1.h"
 #include "akseq/codec/snes/akao_snes_v3_convert.h"
 #include "akseq/codec/snes/akao_snes_v3_rom.h"
@@ -1637,6 +1639,58 @@ base::Result<akseq::codec::akao::Sequence> ff6DecodeRomSoundEffect(
   return decoded;
 }
 
+// --- the N-SPC family (docs/132): three profiles, one snapshot reader -------------------------
+
+bool ninSpcProbeSpcFor(NinSpcProfile wanted, std::span<const std::uint8_t> spc) {
+  if (spc.size() < 0x100 + 0x10000 + 0x80) return false;
+  const NinSpcProbe probe = probeNinSpcSpc(spc.subspan(0x100, 0x10000));
+  return probe.isNinSpc && probe.profile == wanted;
+}
+
+base::Result<akseq::codec::akao::Sequence> ninSpcDecodeSpcFor(NinSpcProfile wanted,
+                                                              std::span<const std::uint8_t> spc,
+                                                              const SnesImportOptions&) {
+  if (spc.size() < 0x100 + 0x10000 + 0x80) {
+    return base::Result<akseq::codec::akao::Sequence>{
+        {}, base::Error{base::Code::CorruptHeader, "N-SPC: the file is shorter than an SPC snapshot"}};
+  }
+  const NinSpcProbe probe = probeNinSpcSpc(spc.subspan(0x100, 0x10000));
+  if (!probe.isNinSpc || probe.profile != wanted) {
+    return base::Result<akseq::codec::akao::Sequence>{
+        {},
+        base::Error{base::Code::UnsupportedVersion,
+                    std::string("N-SPC: this snapshot is ") +
+                        (probe.isNinSpc ? ninSpcProfileName(probe.profile)
+                                        : (probe.reason.empty() ? "not an N-SPC driver this build reads"
+                                                                : probe.reason))}};
+  }
+  base::Result<NinSpcSong> song = decodeNinSpcSpc(spc);
+  if (!song.ok()) return base::Result<akseq::codec::akao::Sequence>{ {}, song.error };
+  return base::Result<akseq::codec::akao::Sequence>{ std::move(song.value.sequence), base::Error{} };
+}
+
+bool ninSpcProbeSpcActr(std::span<const std::uint8_t> spc) {
+  return ninSpcProbeSpcFor(NinSpcProfile::QuintetActR, spc);
+}
+bool ninSpcProbeSpcActr2(std::span<const std::uint8_t> spc) {
+  return ninSpcProbeSpcFor(NinSpcProfile::QuintetActR2, spc);
+}
+bool ninSpcProbeSpcSmw(std::span<const std::uint8_t> spc) {
+  return ninSpcProbeSpcFor(NinSpcProfile::Earlier, spc);
+}
+base::Result<akseq::codec::akao::Sequence> ninSpcDecodeSpcActr(
+    std::span<const std::uint8_t> spc, const SnesImportOptions& options) {
+  return ninSpcDecodeSpcFor(NinSpcProfile::QuintetActR, spc, options);
+}
+base::Result<akseq::codec::akao::Sequence> ninSpcDecodeSpcActr2(
+    std::span<const std::uint8_t> spc, const SnesImportOptions& options) {
+  return ninSpcDecodeSpcFor(NinSpcProfile::QuintetActR2, spc, options);
+}
+base::Result<akseq::codec::akao::Sequence> ninSpcDecodeSpcSmw(
+    std::span<const std::uint8_t> spc, const SnesImportOptions& options) {
+  return ninSpcDecodeSpcFor(NinSpcProfile::Earlier, spc, options);
+}
+
 // --- the contract's two members, per driver --------------------------------------------------
 
 std::vector<SnesImportSong> ff4ListSoundEffects(std::span<const std::uint8_t> rom) {
@@ -1672,6 +1726,17 @@ constexpr SnesImportDriver kDrivers[] = {
     // saying "this driver cannot do that", so the shell does not have to special-case the game.
     {"ff6", "Final Fantasy VI", ff6ProbeRom, nullptr, ff6ListSongs, ff6DecodeRomSong, nullptr,
      ff6MappingRows, ff6NameForRow, ff6ListSoundEffects, ff6DecodeRomSoundEffect},
+    // THE N-SPC FAMILY (docs/132): snapshot-only readers — `probeRom`/`listSongs` are NULL because
+    // a cartridge holds no SPC image this reader can walk (the game loads songs into ARAM at run
+    // time; the ROM path is a later round's decision, and null is the contract's way of saying
+    // so). Three ids, one per profile, because the id is what the default output target, the Song
+    // List and the user's exports name.
+    {"actraiser", "ActRaiser", nullptr, ninSpcProbeSpcActr, nullptr, nullptr, ninSpcDecodeSpcActr,
+     nullptr, nullptr, nullptr, nullptr},
+    {"actraiser2", "ActRaiser 2", nullptr, ninSpcProbeSpcActr2, nullptr, nullptr,
+     ninSpcDecodeSpcActr2, nullptr, nullptr, nullptr, nullptr},
+    {"smw", "Super Mario World", nullptr, ninSpcProbeSpcSmw, nullptr, nullptr, ninSpcDecodeSpcSmw,
+     nullptr, nullptr, nullptr, nullptr},
 };
 
 }  // namespace

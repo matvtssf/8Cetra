@@ -33,6 +33,7 @@
 #pragma once
 
 #include "akseq/chip/spu_voice.h"
+#include "akseq/codec/snes/ninspc_spc.h"
 
 #include <algorithm>
 #include <array>
@@ -892,6 +893,21 @@ struct Ff4Bank {
 // Returns null when the snapshot has no samples with known DIR slots; `detail` always says why.
 [[nodiscard]] std::shared_ptr<const AkaoBank> buildSnesSpcSlotBankForImport(
     std::span<const std::uint8_t> spc, std::string* detail = nullptr);
+
+// THE N-SPC BANK, from a decoded snapshot (docs/132 sections 2.5 and 4).
+//
+// One row per instrument slot the song's programs reach: melodic rows for the sorted logical
+// programs (`NinSpcSong::programMap`'s order), then one row per real percussion slot. The tuning
+// comes from the instrument table's own pitch bytes (the VGMTrans `calculatePitchTuning` law, with
+// the 14-bit pitch-register wrap), the envelope from the slot's ADSR1/ADSR2 pair, the PCM from the
+// snapshot's DIR entry through the same transcode pipeline every SNES bank uses. The bank carries
+// NO `programMap` on purpose: the playback bridge emits articulation indices directly, and an
+// articulation index resolves to itself through the FF7 modulo.
+//
+// `song` must be the decode OF `spc` — the rows are built from the tables the decode read.
+[[nodiscard]] std::shared_ptr<const AkaoBank> buildNinSpcBankForImport(
+    std::span<const std::uint8_t> spc, const codec::snes::NinSpcSong& song,
+    std::string* detail = nullptr);
 
 // THE SLOT-KEYED FORM FOR A CARTRIDGE WHOSE PER-SONG SLOT TABLE THE SNAPSHOTS PROVED: Chrono Trigger.
 //

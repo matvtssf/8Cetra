@@ -2745,4 +2745,198 @@ std::shared_ptr<const AkaoBank> buildSnesResidentSfxBankForImport(
   return std::make_shared<const AkaoBank>(std::move(bank));
 }
 
+
+// =============================================================================
+// THE N-SPC BANK (docs/132 sections 2.5 and 4) - ActRaiser / ActRaiser 2 / Super Mario World
+// =============================================================================
+//
+// WHAT A PROGRAM IS HERE, because it is the one place the N-SPC family differs from every bank
+// above: a `$E0` instrument byte names a LOGICAL program through the profile's resolver
+// (BGM base / `$0FE0` lookup), a logical program names an instrument-table slot, and the slot
+// names a DIR entry plus the tuning/ADSR bytes beside the SRCN. The decode already resolved all
+// of that: `NinSpcSong::programMap` and `slotToArticulation` say which ROW a program or a drum
+// slot sounds, and this builder appends exactly those rows, in that order - melodic rows for the
+// sorted logical programs first, then one row per real percussion slot (a lookup `$FF` hole maps
+// to -1 and gets no row).
+//
+// THE BANK CARRIES NO `programMap` ON PURPOSE. The bridge emits ARTICULATION INDICES as its
+// `0xA1` operands (the only number AKAO's one-byte program operand can hold that survives
+// Quintet's BGM base), and an articulation index resolves to itself through the FF7 modulo - a
+// second mapping here would be a second chance to disagree.
+//
+// THE TUNING LAW is VGMTrans `NinSnesInstr.cpp`'s `calculatePitchTuning`: the slot's two pitch
+// bytes are a 16-bit multiplier; `log2(scale * 4286/4096 / 256) * 12` splits into the root key
+// (`96 - coarse`) and the residual cents, each rounded to the nearest half-semitone. A multiplier
+// whose scaled pitch register would pass the S-DSP's 14-bit ceiling wraps on the hardware (the
+// percussion octave trick), and the same unwrapping runs here.
+bool ninSpcTuningForScale(std::uint16_t pitchScale, int& rootKey, int& fineCents) {
+  constexpr std::uint32_t kPitchFixer = 0x0217;  // the SPC700 driver's own pitch constant
+  std::uint32_t scale = pitchScale;
+  if ((kPitchFixer * scale) >> 8 > 0x3FFF) {
+    scale = ((((kPitchFixer * scale) >> 8) & 0x3FFF) * 256) / kPitchFixer;
+  }
+  const double semis = std::log2(static_cast<double>(scale) * (4286.0 / 4096.0) / 256.0) * 12.0;
+  double coarse = 0.0;
+  const double fine = std::modf(semis, &coarse);
+  double roundedCoarse = coarse;
+  double roundedFine = fine;
+  if (fine >= 0.5) {
+    roundedCoarse += 1.0;
+    roundedFine = fine - 1.0;
+  } else if (fine <= -0.5) {
+    roundedCoarse -= 1.0;
+    roundedFine = fine + 1.0;
+  }
+  rootKey = 96 - static_cast<int>(roundedCoarse);
+  fineCents = static_cast<int>(std::lround(roundedFine * 100.0));
+  return true;
+}
+
+std::shared_ptr<const AkaoBank> buildNinSpcBankForImport(
+    std::span<const std::uint8_t> spc, const akseq::codec::snes::NinSpcSong& song,
+    std::string* detail) {
+  namespace snes = akseq::codec::snes;
+  const auto parsed = snes::SpcSnapshot::fromBytes(spc);
+  if (!parsed.ok()) {
+    if (detail != nullptr) *detail = "N-SPC bank: not a usable .spc (" + parsed.error.detail + ")";
+    return nullptr;
+  }
+  const std::span<const std::uint8_t> aram = parsed.value.aram();
+  const std::uint32_t dirPage = song.probe.dirPage;
+  if (dirPage == 0) {
+    if (detail != nullptr) *detail = "N-SPC bank: the snapshot's DSP DIR register is zero";
+    return nullptr;
+  }
+
+  // One BRR sample per instrument-table slot the song's programs reach, decoded straight out of
+  // the snapshot's ARAM through the shared DIR-entry read.
+  auto dirEntry = [&](std::uint8_t srcn, std::uint32_t* start, std::uint32_t* loop) -> bool {
+    const std::uint32_t at = dirPage + 4u * srcn;
+    if (at + 4 > aram.size()) return false;
+    const std::uint32_t s = aram[at] | (aram[at + 1] << 8);
+    const std::uint32_t l = aram[at + 2] | (aram[at + 3] << 8);
+    if (s < 0x0100 || s >= l || l > aram.size() || (l - s) % 9 != 0) return false;
+    *start = s;
+    *loop = l;
+    return true;
+  };
+
+  AkaoBank bank;
+  bank.spuDest = 0x1000;  // the builders' own convention: rows start above the reserved page
+  std::uint32_t cursor = bank.spuDest;
+  std::size_t tunedRows = 0;
+  std::size_t gainModeRows = 0;
+  std::size_t skipped = 0;
+  bool fatal = false;
+
+  auto appendRow = [&](const snes::NinSpcSong::InstrSlot& slot, const std::string& name) -> bool {
+    std::uint32_t start = 0;
+    std::uint32_t loop = 0;
+    if (!dirEntry(slot.srcn, &start, &loop)) {
+      ++skipped;
+      return false;
+    }
+    const std::span<const std::uint8_t> brr = aram.subspan(start, loop - start);
+    const BrrStream decoded = decodeBrr(brr);
+    if (decoded.pcm.size() < kAutoMinPcmSamples) {
+      ++skipped;
+      return false;
+    }
+    // The DIR loop address is a BRR byte offset; the transcoder takes samples.
+    const bool isLooped = decoded.looped;
+    const std::size_t sourceLoop = isLooped ? (loop - start) / 9u * 16u : decoded.pcm.size();
+    const SnesTranscodedSample transcoded =
+        transcodeSnesBrrSample(decoded, isLooped, sourceLoop, /*keepLoopStart=*/true);
+    if (transcoded.status == SnesTranscodeStatus::fatal) {
+      if (detail != nullptr) *detail = "N-SPC bank: " + transcoded.error;
+      fatal = true;
+      return false;
+    }
+    if (transcoded.status == SnesTranscodeStatus::unusable) {
+      ++skipped;
+      return false;
+    }
+    AkaoArticulation art;
+    art.spuStart = cursor;
+    art.spuLoop =
+        transcoded.looped ? cursor + static_cast<std::uint32_t>(transcoded.loopBlock * 16u) : cursor;
+    art.sourceBrrBytes = loop - start;
+    art.sourceBrrOffset = 0x100u + start;  // the .spc FILE offset, for the cross-SNES transplant
+    art.sourceBrrLoop = loop - start;
+    art.storedRateHz = static_cast<std::uint32_t>(std::lround(transcoded.storedRateHz));
+    // The slot's own envelope. ADSR mode (ADSR1 bit 7 set) is the family's pair through docs/46's
+    // tables; a GAIN-mode slot has no attack/decay pair to read - it keeps the family default and
+    // is counted, because guessing an envelope is how a silent instrument looks like success.
+    if ((slot.adsr1 & 0x80) != 0) {
+      art.adsrFields = akaoSnesEnvelopeFor(slot.adsr1, slot.adsr2);
+    } else {
+      art.adsrFields = ff4AdsrFields();
+      ++gainModeRows;
+    }
+    art.adsr = adsrFromFields(art.adsrFields.data());
+    // THE SLOT'S OWN TUNING, then the transcode's stored-rate shift on top.
+    int rootKey = 72;
+    int fineCents = 0;
+    ninSpcTuningForScale(slot.pitchScale, rootKey, fineCents);
+    const RateTuningShift shift = rateTuningShift(transcoded.storedRateHz);
+    art.unityKey = rootKey - shift.semitones;
+    art.fineTuneCents = fineCents + shift.cents + transcoded.loopPitchCorrectionCents;
+    ++tunedRows;
+    bank.articulations.push_back(art);
+    bank.articulationNames.push_back(name);
+    bank.samples.insert(bank.samples.end(), transcoded.blocks.begin(), transcoded.blocks.end());
+    cursor += static_cast<std::uint32_t>(transcoded.blocks.size());
+    return true;
+  };
+
+  // ---- the melodic rows, in `programMap` order (the decode's sorted logical programs) ----------
+  std::size_t melodicRows = 0;
+  for (int logical = 0; logical < 0x80 && logical < static_cast<int>(song.programMap.size());
+       ++logical) {
+    const std::int32_t row = song.programMap[static_cast<std::size_t>(logical)];
+    if (row < 0) continue;
+    const auto& slot = song.instruments[static_cast<std::size_t>(logical)];
+    if (appendRow(slot, "Instrument " + std::to_string(logical))) ++melodicRows;
+    if (fatal) return nullptr;
+  }
+
+  // ---- the drum rows, in slot order, skipping the holes -----------------------------------------
+  const int percussionByteBase = 0xCA;  // the Standard base; Earlier's route SKIPs without fixtures
+  for (std::size_t s = 0; s < song.slotToArticulation.size(); ++s) {
+    const std::int32_t row = song.slotToArticulation[s];
+    if (row < 0) continue;
+    const int byte = percussionByteBase + static_cast<int>(s);
+    const int logical = byte < static_cast<int>(song.logicalForByte.size())
+                            ? song.logicalForByte[static_cast<std::size_t>(byte)]
+                            : -1;
+    if (logical < 0 || logical >= static_cast<int>(song.instruments.size())) continue;
+    appendRow(song.instruments[static_cast<std::size_t>(logical)],
+              "Drum " + std::to_string(s));
+    if (fatal) return nullptr;
+  }
+
+  bank.sampleSize = static_cast<std::uint32_t>(bank.samples.size());
+  // NO programMap (see the block comment), and the drum rows are last by construction.
+  bank.percussionFirstRow = melodicRows;
+  bank.percussionRows = bank.articulations.size() - melodicRows;
+
+  if (bank.articulations.empty()) {
+    if (detail != nullptr) {
+      *detail = "N-SPC bank: none of the song's instrument slots decoded to a playable sample "
+                "(DIR page $" + std::to_string(dirPage) + ")";
+    }
+    return nullptr;
+  }
+  if (detail != nullptr) {
+    *detail = "N-SPC bank (" + std::string(snes::ninSpcProfileName(song.probe.profile)) +
+              "): " + std::to_string(melodicRows) + " melodic row(s) + " +
+              std::to_string(bank.percussionRows) + " drum row(s); " +
+              std::to_string(tunedRows) + " tuned from the instrument table's pitch bytes; " +
+              std::to_string(gainModeRows) + " GAIN-mode slot(s) keep the family envelope; " +
+              std::to_string(skipped) + " slot(s) skipped (no usable DIR entry); " +
+              std::to_string(bank.samples.size()) + " bytes of SPU-ADPCM";
+  }
+  return std::make_shared<const AkaoBank>(std::move(bank));
+}
+
 }  // namespace akseq::play

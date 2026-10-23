@@ -634,6 +634,12 @@ class MainWindow : public QMainWindow {
   // needs, because FF4 was the one family whose lone snapshot was still refused.
   bool openFf4Spc(std::vector<std::uint8_t>& bytes, QString* error, const QString& label, bool fromRom);
 
+  // THE N-SPC ROUTE (docs/132): ActRaiser / ActRaiser 2 / Super Mario World snapshots. The document
+  // is the source-byte model (`SourceDriver::NinSnes`); playback bridges at load time through
+  // `ninspcToAkao`, and the default output target is the matching N-SPC writer (the user's ruling).
+  bool openNinSpcSpc(std::vector<std::uint8_t>& bytes, QString* error, const QString& label,
+                     bool fromRom);
+
   // WHAT THE LAST FF5 IMPORT ACTUALLY LOADED, as printable lines.
   //
   // The FF4 and NES imports both have a report for exactly this reason (`snesImportReport`,
@@ -1682,6 +1688,11 @@ class MainWindow : public QMainWindow {
   // decided together and are handed to the converter together.
   std::map<int, int> rememberedSnesTranspose_;
   int rememberedSnesReverb_ = -1;
+  // THE N-SPC SESSION TABLES (docs/132 section 4): the decode's program maps, which the playback
+  // bridge's stored options point at. Owned here because every later `playback_.load` of an
+  // N-SPC document re-bridges through them without re-decoding.
+  std::vector<std::int32_t> snesNinSpcProgramMap_;
+  std::vector<std::int32_t> snesNinSpcSlotMap_;
   // When true the mapping modal is skipped and the scorer's suggestions are used directly. Set by
   // `openSnesSongForCheck(..., autoMap = true)`; false everywhere else, so a click still asks.
   bool snesAutoMap_ = false;
