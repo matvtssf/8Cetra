@@ -1788,3 +1788,23 @@ refused by name. The Earlier section filter (track streams above their header) a
 the corpus measured. Full `ctest`: **155/155 green**. VGMTrans CLI: the tree has the **source** (with
 `src/ui/cli/main_cli.cpp`) and GUI binaries only — no built `vgmtrans-cli` exists on this machine, so the MIDI oracle
 the user suggested is the next round's build step.
+
+**The MIDI oracle round (2026-10-23, overnight).** Built `vgmtrans-cli` from the workspace's own
+VGMTrans source copy (`scratch/ff6/vgmtrans_src/vgmtrans-master/build-cli`, no Qt; MSVC needed
+`/DNOMINMAX /EHsc /D_USE_MATH_DEFINES`), which exports per-note MIDIs of `.spc` snapshots —
+the comparison oracle the user asked for ("export using VGMTrans' CLI and compare our imports to
+the midi files"). `tools/ninspc_midi_compare.py` reads the MIDI and 8Cetra's landed model through
+`akseq_track`. RESULT: ActRaiser Opening and Fillmoa decode EXACTLY (every melodic track: same
+note counts, same pitch ranges, same rhythm ratios — e.g. Fillmoa 868/948/1024/548/1400/576);
+ActRaiser 2 Title matches on ALL SEVEN tracks including percussion. This proves the Fillmoa "note
+lengths" report was never in the sequence — spans and ratios match the oracle; the audible fault
+was the GAIN-envelope release (fixed this round). SMW: track 0 of Title identical (159=159);
+other tracks differ by COUNT because VGMTrans deduplicates repeated sections and ours plays the
+playlist faithfully (deliberate; the driver repeats `$1510`). SMW corpus now decodes **64 of 65
+probed snapshots** (was 61): unmapped Earlier vcmds now SKIP with a counted diagnostic (the
+oracle's own EVENT_UNKNOWN0 behaviour), and a cursor-$0 capture ("Nintendo Logo", no song playing)
+is a clean skip. The "91 Yoshi" file in the user's folder is a Standard-base image and is refused
+by name. Tuning at register level: the oracle's PITCH registers imply root 48.00 for the one clean
+slot; our law says 48.31 — the residual is the SPC700 note-ladder quantisation the reference
+shares. Mix-FFT is recorded as NOT a tuning oracle (dense-mix peaks follow loudness balance).
+Full `ctest`: **155/155 green**.

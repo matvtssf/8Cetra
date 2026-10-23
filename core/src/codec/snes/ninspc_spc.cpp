@@ -455,7 +455,13 @@ struct DecodeError {
 
 // One section's eight slots, decoded with the caller's persistent state. Events land in
 // `events[slot]` with LOCAL ticks (0 at the section start); the caller shifts them.
-using SectionEvents = std::array<std::vector<Event>, 8>;
+struct SectionEvents {
+    std::array<std::vector<Event>, 8> bySlot{};
+    std::size_t unknownSkips = 0;
+    std::vector<Event>& operator[](std::size_t i) { return bySlot[i]; }
+    const std::vector<Event>& operator[](std::size_t i) const { return bySlot[i]; }
+    std::size_t size() const { return bySlot.size(); }
+};
 
 [[nodiscard]] base::Result<SectionEvents> decodeSection(std::span<const std::uint8_t> aram,
                                                         const NinSpcProbe& probe,
@@ -465,6 +471,7 @@ using SectionEvents = std::array<std::vector<Event>, 8>;
                                                         int globalTranspose,
                                                         const NinSpcDecodeOptions& options) {
     SectionEvents out;
+    std::size_t unknownSkips = 0;
     for (int slot = 0; slot < 8; ++slot) {
         const std::uint16_t ptr = rd16(aram, static_cast<std::uint16_t>(sectionAram + slot * 2));
         if ((ptr & 0xff00) == 0) continue;  // inactive slot
@@ -635,6 +642,14 @@ using SectionEvents = std::array<std::vector<Event>, 8>;
                 return index < canonical.size() ? canonical[index] : -1;
             };
             if (widthOf(v) < 0) {
+                // EARLIER SKIPS WHAT IT CANNOT MAP, the oracle's own behaviour (see the switch's
+                // default case); STANDARD REFUSES, because its map is complete and a byte outside
+                // it means the profile itself is wrong.
+                if (earlier) {
+                    ++unknownSkips;
+                    push(opAt, op, Category::Unknown, "Unknown", {}, 0, -1, 0, 0);
+                    continue;
+                }
                 char hex[8];
                 std::snprintf(hex, sizeof(hex), "%02X", op);
                 return base::Result<SectionEvents>{ {}, base::Error{
@@ -697,11 +712,15 @@ using SectionEvents = std::array<std::vector<Event>, 8>;
                     case 0x17: push(opAt, op, Category::Control, "EchoParam", {o[0], o[1], o[2]}, 0, -1, 0, 0); break;
                     case 0x18: push(opAt, op, Category::Control, "EchoVolumeFade", {o[0], o[1], o[2]}, 0, -1, 0, 0); break;
                     default:
-                        return base::Result<SectionEvents>{
-                            {}, base::Error{base::Code::UndefinedOpcode,
-                                            "track " + std::to_string(slot + 1) + ": Earlier vcmd slot $" +
-                                                std::to_string(v) + " is outside the dialect (walk: " +
-                                                walkText() + ")"}};
+                        // UNMAPPED EARLIER VCMDS ARE 1-BYTE SKIPS, the oracle's own behaviour
+                        // (VGMTrans's EVENT_UNKNOWN0: addUnknown, keep walking). Measured on the
+                        // Super Mario World corpus: three rips reach $F9/$FD bytes whose command
+                        // space this dialect does not define; refusing them cost 3 of 65 songs.
+                        // The skip is COUNTED so a desync it causes is visible in the diagnostics
+                        // rather than silent.
+                        ++unknownSkips;
+                        push(opAt, op, Category::Unknown, "Unknown", {}, 0, -1, 0, 0);
+                        break;
                 }
                 continue;
             }
@@ -925,6 +944,7 @@ base::Result<NinSpcSong> decodeNinSpcSpc(std::span<const std::uint8_t> spc,
     }
 
     std::int32_t baseTick = 0;
+    std::size_t unknownSkipsTotal = 0;
     bool anyNote = false;
     std::array<char, 8> slotHadNote{};
     std::array<char, 8> slotHadDrum{};
@@ -948,6 +968,7 @@ base::Result<NinSpcSong> decodeNinSpcSpc(std::span<const std::uint8_t> spc,
                 }
             }
         }
+        unknownSkipsTotal += section.value.unknownSkips;
         // Shift into the model tracks; the section ends when its slowest track does.
         std::int32_t span = 0;
         for (int slot = 0; slot < 8; ++slot) {
@@ -1058,6 +1079,12 @@ base::Result<NinSpcSong> decodeNinSpcSpc(std::span<const std::uint8_t> spc,
     seq.snesEcho.enabled = (dsp[0x6c] & 0x20) != 0;
     seq.snesEcho.source = std::string(ninSpcProfileName(probe.profile)) + " snapshot DSP registers";
 
+    if (unknownSkipsTotal > 0) {
+        song.diagnostics.push_back(
+            std::to_string(unknownSkipsTotal) +
+            " unmapped Earlier vcmd byte(s) skipped (the oracle's own behaviour); a stream that "
+            "sounds wrong after an unmapped byte is this skip desyncing, named here");
+    }
     song.diagnostics.push_back(
         std::string("profile ") + ninSpcProfileName(probe.profile) + ": cursor $" +
         std::to_string(song.playlist.cursorAram) + ", playlist $" +

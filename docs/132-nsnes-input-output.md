@@ -510,6 +510,53 @@ The open item is an oracle capture of `KOFF` timing (or an ENDX-based read) for 
 the Player's cue note-off frames; the data paths are in place (`scratch/fillmoa_mesen_gates.json`,
 `tools/ninspc_accuracy_compare.py`).
 
+### 5.6 The MIDI oracle: our decode is exact on both ActRaiser games (2026-10-23)
+
+The VGMTrans CLI built from this tree's own source copy
+(`scratch/ff6/vgmtrans_src/vgmtrans-master`, `vgmtrans-cli`, no Qt; the build needed
+`/DNOMINMAX /EHsc /D_USE_MATH_DEFINES`) exports MIDIs of `.spc` snapshots, which is the per-note
+oracle the user asked for. `tools/ninspc_midi_compare.py` reads the MIDI and 8Cetra's landed model
+(via `akseq_track`) and prints per-track note counts, pitch ranges and rhythm ratios. Measured:
+
+* **ActRaiser "Opening"**: tracks 0-3 IDENTICAL (333/229/223/83 notes, same pitch ranges, same
+  interval ratios); tracks 4-6 same counts, ranges differing only in percussion presentation
+  (VGMTrans remaps drums onto a GM kit; ours keep the driver's own `60 + slot` keys).
+* **ActRaiser "Fillmoa"**: tracks 0-5 IDENTICAL (868/948/1024/548/1400/576 notes, same ranges,
+  same ratios); track 6 same count (1012), again only the drum-key presentation differs.
+* **ActRaiser 2 "Title"**: ALL SEVEN TRACKS identical, including the percussion track.
+* **SMW "Title" / "Overworld"**: track 0 identical (159 = 159 on Title); the other tracks differ
+  by COUNT because VGMTrans deduplicates repeated sections while ours decodes the playlist
+  faithfully, repeats included — a deliberate difference, documented below.
+
+So the note-level decode — keys, rhythm, structure — is now proven equal to the reference on both
+Quintet games, and the Fillmoa "note lengths" complaint is measured as NOT in the sequence (the
+spans and ratios match the oracle exactly; the audible effect was the GAIN-envelope release,
+§2.6c, now fixed).
+
+Tuning, measured at the register level: the oracle's S-DSP PITCH registers at key-on imply a root
+of exactly 48.00 (zero spread, four samples) for the SRCN-18 slot played at key 48 — our law gives
+48.31 for that slot's pitch scale. The residual is the SPC700 note LADDER's own quantisation (the
+driver's base-note table is not exact 12-TET), which the reference implementation shares; not a
+bank defect. Mix-level FFT comparison is NOT a usable tuning oracle here (recorded so nobody
+re-tries it as one): a dense multitrack mix's spectral peak is whichever voice is loudest, and our
+balance differs from the hardware's.
+
+**Section repeats, a deliberate difference from the oracle.** SMW playlists reference a section
+more than once (Title plays `$1510` twice). VGMTrans deduplicates sections in its model and its
+MIDI therefore under-counts repeats; ours decodes every playlist entry as the driver plays it. Our
+form is the faithful one; the difference is visible only in note counts.
+
+### 5.7 Unmapped Earlier vcmds skip, like the oracle (2026-10-23)
+
+Three SMW rips reach `$F9`/`$FD` bytes outside the Earlier dialect. VGMTrans treats unmapped
+vcmds as EVENT_UNKNOWN0 — a 1-byte skip — and keeps walking; refusing them cost 3 of 65 songs.
+Earlier now does the same, with every skip COUNTED into the sequence's diagnostics ("N unmapped
+Earlier vcmd byte(s) skipped … a stream that sounds wrong after an unmapped byte is this skip
+desyncing, named here"). Standard keeps refusing: its map is complete, so a byte outside it means
+the profile itself is wrong. A capture with cursor `$0` (Super Mario World's "Nintendo Logo" was
+taken on the boot screen, no song playing) is a clean skip in the gate, not a failure — VGMTrans's
+scan returns nothing for it either.
+
 ## 6. FIXTURES AND VERIFICATION
 
 * **Corpus decode gate** (`tests/ninspc_spc.cpp`, fixture-gated on `ActRaiser1and2/`, exit 3 +

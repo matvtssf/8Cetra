@@ -174,6 +174,20 @@ int main(int argc, char** argv) {
                 continue;
             }
             ++probedCount;
+            // A CAPTURE WITH CURSOR $0 HAS NO SONG PLAYING (measured: the Super Mario World
+            // "Nintendo Logo" rip was taken on the boot screen). Refusing it is the honest answer
+            // and is NOT a decode failure; VGMTrans's own scan returns nothing for it either.
+            {
+                const NinSpcProbe probe = probeNinSpcSpc(
+                    std::span<const std::uint8_t>(bytes).subspan(0x100, 0x10000));
+                const std::uint16_t cursor =
+                    bytes[0x100 + probe.cursorZp] | (bytes[0x100 + probe.cursorZp + 1] << 8);
+                if (cursor == 0) {
+                    logLine(std::string("  skip (no song playing, cursor $0): ") +
+                            path.filename().string());
+                    continue;
+                }
+            }
             base::Result<NinSpcSong> song = decodeNinSpcSpc(bytes);
             if (!song.ok()) {
                 logLine(std::string("  ") + path.filename().string() + " refused: " +
