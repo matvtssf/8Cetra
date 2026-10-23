@@ -111,3 +111,16 @@ also sets driver flags and the EON/NON/PMON shadows); that is the remaining know
 in-game trigger and is stated in the header.
 
 The delivered folder `I:\music work\SPC\ff4\sfx` was overwritten with these raw-stream files (126/126).
+## 129.6 The raw streams need a tempo (2026-10-22, after the "1% speed" report)
+
+The first raw-stream files played at a crawl: effect streams carry no tempo command, and through the
+song-start loader the driver keeps whatever mid-song tempo state the supplied capture happened to hold. The
+model exporter always wrote a tempo event (`$D2 00 00 6F`, FF4's instant tempo set, 120 BPM), which is why
+the model files ran at a sane speed and the raw ones did not. The raw patch now prefixes the first stream
+with `$D2 00 00 6F` (length 0 = instant set, docs/24 section 2), so the file runs at the same 120 BPM the
+model path used instead of an inherited capture artefact. Effect 108's header stream now begins
+`D2 00 00 6F F2 00 00 FF ...`; the structural test pins the prefix.
+
+Still not run: the game's `$15AD` effect-start routine (flags and EON/NON/PMON shadows). If a tempo is ever
+measured to be wrong for gameplay, the byte is the one to change; it is a single constant in
+`ff4_sfx_raw_spc.cpp`.

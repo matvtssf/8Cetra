@@ -98,7 +98,7 @@ bool patchFf4SpcWithRawEffect(std::vector<std::uint8_t>& spc, std::span<const st
   const Ff4RawEffect effect = readFf4EffectRawStreams(rom, effectIndex);
   std::size_t total = 0;
   for (const auto& stream : effect.streams) total += stream.size();
-  if (total == 0 || total > kRawStreamLimit) {
+  if (total == 0 || total + 4 > kRawStreamLimit) {
     if (detail != nullptr) *detail = effect.detail.empty() ? "the effect has no streams to write" : effect.detail;
     return false;
   }
@@ -114,6 +114,19 @@ bool patchFf4SpcWithRawEffect(std::vector<std::uint8_t>& spc, std::span<const st
     spc[p + 1] = static_cast<std::uint8_t>(pointer >> 8);
     const auto& stream = effect.streams[voice];
     if (stream.empty()) continue;
+    if (voice == 0) {
+      // THE EFFECT STREAMS CARRY NO TEMPO COMMAND. In-game the effect runs on the song's driver tick, so
+      // its speed comes from whatever tempo is already set; through the song-start loader in the base
+      // snapshot, the captured mid-song tempo state is whatever the reference capture happened to hold.
+      // Measured consequence of leaving it alone: the exported file plays at a crawl (the user's "1%
+      // speed"). `$D2` with length 0 is FF4's instant tempo set (docs/24 section 2); 0x6F is the same
+      // 120 BPM the model exporter's sequence uses (tempo = 277.78 * 0x6F / 256), so the raw file runs at
+      // the speed the effect was authored for rather than an inherited capture artefact.
+      const std::uint8_t tempo[4] = {0xD2, 0x00, 0x00, 0x6F};
+      std::copy(tempo, tempo + 4,
+                spc.begin() + static_cast<std::ptrdiff_t>(kSpcHeaderBytes + cursor));
+      cursor += 4;
+    }
     std::copy(stream.begin(), stream.end(),
               spc.begin() + static_cast<std::ptrdiff_t>(kSpcHeaderBytes + cursor));
     cursor += static_cast<std::uint32_t>(stream.size());

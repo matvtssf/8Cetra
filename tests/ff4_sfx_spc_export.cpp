@@ -235,10 +235,14 @@ int main() {
           const auto first = pointer(0);
           const auto second = pointer(1);
           check(first != 0 && second != 0, "both raw track pointers are written");
-          const std::vector<std::uint8_t> at0 = bytesAt(first, raw.streams[0].size());
-          check(at0.size() >= raw.streams[0].size() &&
-                    std::equal(raw.streams[0].begin(), raw.streams[0].end(), at0.begin()),
-                "the first header pointer addresses the cartridge's first stream verbatim");
+          // The first stream is preceded by the four-byte instant tempo set the raw patch writes
+          // (`D2 00 00 6F`, FF4's 120 BPM) because effect streams carry no tempo of their own and the
+          // base snapshot's captured mid-song tempo left the file playing at a crawl.
+          const std::vector<std::uint8_t> at0 = bytesAt(first, 4 + raw.streams[0].size());
+          check(at0.size() == 4 + raw.streams[0].size() && at0[0] == 0xD2 && at0[1] == 0x00 &&
+                    at0[2] == 0x00 &&
+                    std::equal(raw.streams[0].begin(), raw.streams[0].end(), at0.begin() + 4),
+                "the first header pointer addresses the tempo set and then the cartridge's first stream");
           const std::vector<std::uint8_t> at1 = bytesAt(second, raw.streams[1].size());
           check(at1.size() == raw.streams[1].size() &&
                     std::equal(raw.streams[1].begin(), raw.streams[1].end(), at1.begin()),
