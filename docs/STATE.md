@@ -1841,3 +1841,12 @@ VERIFIED: ninspc_spc gate green; MIDI comparison re-run unchanged (decode untouc
 155/155; preview selftest PASS for actraiser/actraiser2/smw (SMW now shows its echo state as the
 song sets it — disabled on Title, carried honestly). The bank itself was never the "same sample"
 culprit — measured 128 distinct sample starts; the mangled program changes were.
+
+**Post-fix render verification (2026-10-23, same session).** Fillmoa through the fixed build: the
+first note reaches 50 % of its peak in **25 ms** (an attack-rate-0 fade-in took seconds — the
+measure that named the staccato). SMW Title through the fixed bridge: dominant spectral pitches
+over the first 12 s span **five distinct semitone classes across more than two octaves** (1176,
+880, 294, 1976, 1756 Hz) — many samples in play, not one. And "17 Peaceful World" was exported to
+MIDI by the VGMTrans CLI and compared: **all seven tracks identical** to our decode
+(90/67/82/52/43/25/26 notes, same ranges, same rhythm ratios) — the notes the user heard missing
+were the inaudible GAIN-attacked melody, not a wrong decode.
