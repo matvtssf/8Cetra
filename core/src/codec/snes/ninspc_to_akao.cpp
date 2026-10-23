@@ -308,7 +308,11 @@ NinSpcTargetSong ninspcToAkao(const Sequence& landed, const NinSpcTargetOptions&
                     build.pushRest(e.deltaTime);
                     break;
                 case Category::Loop: {
-                    if (e.opcode == 0xEF) {
+                    // KEYED ON THE CANONICAL MNEMONIC, NOT THE OPCODE BYTE: the call vcmd is $EF
+                    // in the Standard dialect and $E9 in Earlier, and a Standard-hardcoded byte
+                    // made every Earlier pattern loop vanish (the decode's mnemonics are the one
+                    // stable vocabulary — that is why the decoder sets them).
+                    if (e.mnemonic != nullptr && std::string_view(e.mnemonic) == "Call") {
                         // The pattern loop's LEFT EDGE; the pattern's events follow once, and the
                         // pattern-end event below closes it with the count.
                         build.pushRaw(0xC8, Category::Loop, "LoopStart", {});
@@ -333,164 +337,133 @@ NinSpcTargetSong ninspcToAkao(const Sequence& landed, const NinSpcTargetOptions&
                     break;
                 }
                 case Category::Control: {
-                    const std::uint8_t v = static_cast<std::uint8_t>(e.opcode - 0xE0);
-                    switch (v) {
-                        case 0x00: {  // program change
-                            int mapped = -1;
-                            if (options.programMap != nullptr &&
-                                options.logicalForByte.size() == 256) {
-                                // The bridge reads the resolver table the decode baked, then the
-                                // map the decode built — it never re-derives the law itself.
-                                const int logical = options.logicalForByte[e.raw[0]];
-                                mapped = logical >= 0 &&
-                                                 logical < static_cast<int>(options.programMap->size())
-                                             ? (*options.programMap)[static_cast<std::size_t>(logical)]
-                                             : -1;
-                            }
-                            if (mapped >= 0 && mapped <= 0x7f) {
-                                const auto program = static_cast<std::uint8_t>(mapped);
-                                if (build.program != program) {
-                                    build.pushRaw(0xA1, Category::Control, "ProgramChange",
-                                                  {program});
-                                    build.program = program;
-                                    build.melodicProgram = program;
-                                }
-                            } else if (mapped > 0x7f) {
-                                result.tally.push_back(
-                                    "a bank with more than 128 melodic rows cannot be addressed "
-                                    "by AKAO's one-byte program operand");
-                            } else {
-                                result.tally.push_back(
-                                    "a program change (instrument byte " +
-                                    std::to_string(e.raw[0]) + ") has no bank row; it keeps the "
-                                    "previous program");
-                            }
-                            break;
+                    // KEYED ON THE CANONICAL MNEMONICS, NOT STANDARD SLOTS. The decode names each
+                    // event for what its OWN dialect says it is ("ProgramChange", "Tempo", ...);
+                    // slot numbers are dialect-specific (Earlier's tempo is $E2 = Standard's
+                    // pan-fade slot), and switching on slots made every Earlier playback play one
+                    // instrument with mangled tempo - the user's "playing all the same sample".
+                    const std::string_view mn =
+                        e.mnemonic != nullptr ? std::string_view(e.mnemonic) : std::string_view();
+                    if (mn == "ProgramChange") {
+                        int mapped = -1;
+                        if (options.programMap != nullptr &&
+                            options.logicalForByte.size() == 256) {
+                            const int logical = options.logicalForByte[e.raw[0]];
+                            mapped = logical >= 0 &&
+                                             logical < static_cast<int>(options.programMap->size())
+                                         ? (*options.programMap)[static_cast<std::size_t>(logical)]
+                                         : -1;
                         }
-                        case 0x01:  // pan
-                            build.pushRaw(0xAA, Category::Control, "Pan",
-                                          {static_cast<std::uint8_t>(panValueFor(e.raw[0], panTable))});
-                            break;
-                        case 0x02:  // pan fade: stepped to the target pan, counted
-                            result.tally.push_back("a pan fade is approximated by its target pan");
-                            build.pushRaw(0xAB, Category::Control, "PanFade",
-                                          {e.raw[0],
-                                           static_cast<std::uint8_t>(panValueFor(e.raw[1], panTable))});
-                            break;
-                        case 0x03:  // vibrato on: rate/depth carried by identity, stated [U]
-                            build.pushRaw(0xB4, Category::Control, "Vibrato", {9, e.raw[1], 0});
-                            build.pushRaw(0xB5, Category::Control, "VibratoDepth",
-                                          {static_cast<std::uint8_t>(e.raw[2] & 0x7f)});
+                        if (mapped >= 0 && mapped <= 0x7f) {
+                            const auto program = static_cast<std::uint8_t>(mapped);
+                            if (build.program != program) {
+                                build.pushRaw(0xA1, Category::Control, "ProgramChange", {program});
+                                build.program = program;
+                                build.melodicProgram = program;
+                            }
+                        } else if (mapped > 0x7f) {
                             result.tally.push_back(
-                                "vibrato rate/depth carried by identity; the N-SPC driver's LFO "
-                                "law is not yet measured (docs/132 §4)");
-                            break;
-                        case 0x04:  // vibrato off
-                            build.pushRaw(0xB6, Category::Control, "VibratoOff", {});
-                            break;
-                        case 0x05:  // master volume -> this track's expression, counted
-                            build.setExpression(static_cast<std::uint8_t>((e.raw[0] / 2) & 0x7f));
+                                "a bank with more than 128 melodic rows cannot be addressed by "
+                                "AKAO's one-byte program operand");
+                        } else {
                             result.tally.push_back(
-                                "a MASTER volume was applied to this track's expression (the "
-                                "model has one global cell per track, not a mix bus)");
-                            break;
-                        case 0x06:
-                            build.setExpression(static_cast<std::uint8_t>((e.raw[1] / 2) & 0x7f));
-                            result.tally.push_back(
-                                "a master volume fade is stepped to its target on this track");
-                            break;
-                        case 0x0b:  // tremolo on
-                            build.pushRaw(0xB8, Category::Control, "Tremolo", {9, e.raw[1], 0});
-                            build.pushRaw(0xB9, Category::Control, "TremoloDepth",
-                                          {static_cast<std::uint8_t>(e.raw[2] & 0x7f)});
-                            break;
-                        case 0x0c:  // tremolo off
-                            build.pushRaw(0xBA, Category::Control, "TremoloOff", {});
-                            break;
-                        case 0x0d:  // volume
-                            build.pushRaw(0xA3, Category::Control, "Volume",
-                                          {static_cast<std::uint8_t>((e.raw[0] / 2) & 0x7f)});
-                            break;
-                        case 0x0e:  // volume fade -> the model's expression fade, counted
-                            build.pushRaw(0xA9, Category::Control, "ExpressionFade",
-                                          {e.raw[0], static_cast<std::uint8_t>((e.raw[1] / 2) & 0x7f)});
-                            result.tally.push_back(
-                                "a volume fade rides the expression cell (the model's volume has "
-                                "no fade)");
-                            break;
-                        case 0x11:  // pitch envelope (to)
-                        case 0x12:  // pitch envelope (from)
-                            // 0xA4's operands are (LENGTH, SEMITONES) — the Player reads raw[0] as the
-                            // slide length and raw[1] as a signed semitone target (player.cpp). The
-                            // N-SPC envelope is (delay, length, semitones); the delay is dropped and
-                            // the other two carry over in the target's own order.
-                            build.pushRaw(0xA4, Category::Control, "PitchSlide",
-                                          {e.raw[1], e.raw[2]});
-                            result.tally.push_back(
-                                "a pitch envelope became the model's one-shot pitch ramp (its delay "
-                                "is dropped: 0xA4 starts at the event's tick)");
-                            break;
-                        case 0x13:  // pitch envelope off: the ramp is one-shot already
-                            result.tally.push_back("a pitch-envelope-off needs no target event");
-                            break;
-                        case 0x14:  // tuning: the same /256-semitone law, carried by identity
-                            build.pushRaw(0xD8, Category::Control, "Tuning", {e.raw[0]});
-                            break;
-                        case 0x15: {  // echo on: EON mask + EVOL L/R
-                            echo.present = true;
-                            echo.enabled = true;
-                            echo.routingMask = e.raw[0];
-                            echo.volume = static_cast<std::uint8_t>(e.raw[1] & 0x7f);
-                            echoTouched = true;
-                            const bool thisTrack = t < 8 && (e.raw[0] & (1u << t)) != 0;
-                            build.pushRaw(thisTrack ? 0xC2 : 0xC3, Category::Control,
-                                          thisTrack ? "ReverbOn" : "ReverbOff", {});
-                            break;
+                                "a program change (instrument byte " + std::to_string(e.raw[0]) +
+                                ") has no bank row; it keeps the previous program");
                         }
-                        case 0x16:  // echo off
-                            echo.present = true;
-                            echo.enabled = false;
-                            echo.routingMask = 0;
-                            echoTouched = true;
-                            build.pushRaw(0xC3, Category::Control, "ReverbOff", {});
-                            break;
-                        case 0x17:  // echo parameters: EDL, EFB, FIR index
-                            echo.present = true;
-                            echo.delay = static_cast<std::uint8_t>(e.raw[0] & 0x0f);
-                            echo.feedback = static_cast<std::uint8_t>(e.raw[1] & 0x7f);
-                            // The FIR index selects one of the driver's coefficient tables; the
-                            // snapshot carries only the one in force at capture, so that one stays
-                            // and the substitution is counted (never a fabricated curve).
-                            if (e.raw[2] != 0) ++firSubstitutions;
-                            echoTouched = true;
-                            break;
-                        case 0x19:  // pitch slide: (delay, length, target note - $80)
-                            // THE OPERAND ORDER WAS REVERSED HERE, which is the user's "Opening has
-                            // a couple of issues with the pitch bend": 0xA4 is (length, semitones),
-                            // so the length is N-SPC's operand 1 and the target's distance from the
-                            // $80 centre is operand 2. The delay has no 0xA4 field and is counted.
-                            build.pushRaw(0xA4, Category::Control, "PitchSlide",
-                                          {e.raw[1],
-                                           static_cast<std::uint8_t>(e.raw[2] - 0x80)});
-                            result.tally.push_back(
-                                "a pitch slide became the model's pitch ramp (its delay is dropped)");
-                            break;
-                        case 0x1a:  // percussion patch base: the decode already resolved slots
-                            result.tally.push_back(
-                                "the percussion patch base is a decode-time resolution (base " +
-                                std::to_string(e.raw[0]) + ")");
-                            break;
-                        default:
-                            break;  // $F8 echo-volume fade and earlier profiles' slots: stated
-                        case 0x18:  // echo volume fade: applied at its target, counted
-                            echo.present = true;
-                            echo.enabled = true;
-                            echo.volume = static_cast<std::uint8_t>(e.raw[1] & 0x7f);
-                            echoTouched = true;
-                            result.tally.push_back(
-                                "an echo volume fade is applied at its target EVOL (the Player's "
-                                "echo has no fade lane)");
-                            break;
+                    } else if (mn == "Pan") {
+                        build.pushRaw(0xAA, Category::Control, "Pan",
+                                      {static_cast<std::uint8_t>(panValueFor(e.raw[0], panTable))});
+                    } else if (mn == "PanFade") {
+                        result.tally.push_back("a pan fade is approximated by its target pan");
+                        build.pushRaw(0xAB, Category::Control, "PanFade",
+                                      {e.raw[0], static_cast<std::uint8_t>(
+                                                     panValueFor(e.raw[1], panTable))});
+                    } else if (mn == "VibratoOn") {
+                        build.pushRaw(0xB4, Category::Control, "Vibrato", {9, e.raw[1], 0});
+                        build.pushRaw(0xB5, Category::Control, "VibratoDepth",
+                                      {static_cast<std::uint8_t>(e.raw[2] & 0x7f)});
+                        result.tally.push_back(
+                            "vibrato rate/depth carried by identity; the N-SPC driver's LFO law "
+                            "is not yet measured (docs/132 section 4)");
+                    } else if (mn == "VibratoOff") {
+                        build.pushRaw(0xB6, Category::Control, "VibratoOff", {});
+                    } else if (mn == "MasterVolume") {
+                        build.setExpression(static_cast<std::uint8_t>((e.raw[0] / 2) & 0x7f));
+                        result.tally.push_back(
+                            "a MASTER volume was applied to this track's expression (the model "
+                            "has one global cell per track, not a mix bus)");
+                    } else if (mn == "MasterVolumeFade") {
+                        build.setExpression(static_cast<std::uint8_t>((e.raw[1] / 2) & 0x7f));
+                        result.tally.push_back(
+                            "a master volume fade is stepped to its target on this track");
+                    } else if (mn == "TremoloOn") {
+                        build.pushRaw(0xB8, Category::Control, "Tremolo", {9, e.raw[1], 0});
+                        build.pushRaw(0xB9, Category::Control, "TremoloDepth",
+                                      {static_cast<std::uint8_t>(e.raw[2] & 0x7f)});
+                    } else if (mn == "TremoloOff") {
+                        build.pushRaw(0xBA, Category::Control, "TremoloOff", {});
+                    } else if (mn == "Volume") {
+                        build.pushRaw(0xA3, Category::Control, "Volume",
+                                      {static_cast<std::uint8_t>((e.raw[0] / 2) & 0x7f)});
+                    } else if (mn == "VolumeFade") {
+                        build.pushRaw(0xA9, Category::Control, "ExpressionFade",
+                                      {e.raw[0], static_cast<std::uint8_t>((e.raw[1] / 2) & 0x7f)});
+                        result.tally.push_back(
+                            "a volume fade rides the expression cell (the model's volume has no "
+                            "fade)");
+                    } else if (mn == "PitchEnvelopeTo" || mn == "PitchEnvelopeFrom") {
+                        build.pushRaw(0xA4, Category::Control, "PitchSlide", {e.raw[1], e.raw[2]});
+                        result.tally.push_back(
+                            "a pitch envelope became the model's one-shot pitch ramp (its delay "
+                            "is dropped: 0xA4 starts at the event's tick)");
+                    } else if (mn == "PitchEnvelopeOff") {
+                        result.tally.push_back("a pitch-envelope-off needs no target event");
+                    } else if (mn == "Tuning") {
+                        build.pushRaw(0xD8, Category::Control, "Tuning", {e.raw[0]});
+                    } else if (mn == "EchoOn") {
+                        echo.present = true;
+                        echo.enabled = true;
+                        echo.routingMask = e.raw[0];
+                        echo.volume = static_cast<std::uint8_t>(e.raw[1] & 0x7f);
+                        echoTouched = true;
+                        const bool thisTrack = t < 8 && (e.raw[0] & (1u << t)) != 0;
+                        build.pushRaw(thisTrack ? 0xC2 : 0xC3, Category::Control,
+                                      thisTrack ? "ReverbOn" : "ReverbOff", {});
+                    } else if (mn == "EchoOff") {
+                        echo.present = true;
+                        echo.enabled = false;
+                        echo.routingMask = 0;
+                        echoTouched = true;
+                        build.pushRaw(0xC3, Category::Control, "ReverbOff", {});
+                    } else if (mn == "EchoParam") {
+                        echo.present = true;
+                        echo.delay = static_cast<std::uint8_t>(e.raw[0] & 0x0f);
+                        echo.feedback = static_cast<std::uint8_t>(e.raw[1] & 0x7f);
+                        if (e.raw[2] != 0) ++firSubstitutions;
+                        echoTouched = true;
+                        result.tally.push_back(
+                            "echo parameters travel in snesEcho (EDL " + std::to_string(e.raw[0]) +
+                            ", EFB " + std::to_string(e.raw[1]) + ", FIR " +
+                            std::to_string(e.raw[2]) + ")");
+                    } else if (mn == "EchoVolumeFade") {
+                        echo.present = true;
+                        echo.enabled = true;
+                        echo.volume = static_cast<std::uint8_t>(e.raw[1] & 0x7f);
+                        echoTouched = true;
+                        result.tally.push_back(
+                            "an echo volume fade is applied at its target EVOL (the Player's "
+                            "echo has no fade lane)");
+                    } else if (mn == "PitchSlide") {
+                        // (delay, length, target note - $80) -> 0xA4 (LENGTH, semitones).
+                        build.pushRaw(0xA4, Category::Control, "PitchSlide",
+                                      {e.raw[1], static_cast<std::uint8_t>(e.raw[2] - 0x80)});
+                        result.tally.push_back("a pitch slide became the model's pitch ramp");
+                    } else if (mn == "PercussionBase") {
+                        result.tally.push_back(
+                            "the percussion patch base is a decode-time resolution (base " +
+                            std::to_string(e.raw[0]) + ")");
+                    } else if (mn == "GlobalTranspose" || mn == "Transpose") {
+                        // Both are folded into note keys by the decode; nothing to emit.
                     }
                     break;
                 }

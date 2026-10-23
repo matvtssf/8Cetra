@@ -1815,3 +1815,29 @@ all three verbatim exports differ from the user's snapshot in the ID666 song-nam
 (0 bytes elsewhere). The Song List preview selftest covers all three games (actraiser peak 5065,
 actraiser2 4777, smw 7037, each at the output rate; SMW's song sets an echo state with no audible
 steps — its own `$F5` choice, carried as captured).
+
+**Third listening pass — the bridge dialect bug (2026-10-23, late).** *"ActRaiser 1 and 2 are
+horrible. Fillmoa sounds way too staccato. Peaceful World sounds like someone's mashing the
+general rhythm and not playing the right notes. Super Mario World is playing all the same
+sample … some notes off sync."* THREE playback bugs, each now measured:
+
+1. **THE BRIDGE KEYED ITS CONTROL SWITCH ON STANDARD SLOTS.** `e.opcode - 0xE0` is meaningless for
+   an Earlier document (vcmd base $DA): SMW's `$DA` program change read as slot $FA (dropped —
+   so NO program change ever fired and every track played one sample, exactly the user's
+   "playing all the same sample"); SMW's `$E2` TEMPO read as Standard's pan-fade slot; `$E7`
+   VOLUME read as TEMPO — which is also "notes off sync" and "repeating erroneously". The switch
+   is now keyed on the CANONICAL MNEMONICS the decode sets (stable across dialects); the Loop
+   edge likewise ("Call", not the $EF byte — Earlier calls are $E9). The decode side was already
+   exact (the MIDI oracle proved it), which is why this had passed every gate: the gates measured
+   the LANDING, and the mangling was one layer later, in playback only.
+2. **GAIN rows attacked at rate 0** — the S-DSP's SLOWEST attack, a seconds-long fade-in: notes
+   barely started before the gate cut them. That is the persisting "way too staccato" on Fillmoa
+   (7 GAIN slots) and why Peaceful World's melody was inaudible under the percussion ("mashing
+   the rhythm, not the right notes" = percussion heard, melody missing). GAIN rows now attack at
+   F (instant) — direct-GAIN holds its level, decrease-GAIN decays.
+3. **SMW drum rows used the Standard percussion byte base $CA** instead of Earlier's $D0.
+
+VERIFIED: ninspc_spc gate green; MIDI comparison re-run unchanged (decode untouched); full ctest
+155/155; preview selftest PASS for actraiser/actraiser2/smw (SMW now shows its echo state as the
+song sets it — disabled on Title, carried honestly). The bank itself was never the "same sample"
+culprit — measured 128 distinct sample starts; the mangled program changes were.

@@ -2944,9 +2944,11 @@ std::shared_ptr<const AkaoBank> buildNinSpcBankForImport(std::span<const std::ui
       std::uint8_t adsr1 = 0;
       std::uint8_t adsr2 = 0;
       if ((gain & 0x80) != 0) {
-        // Direct gain: a constant level — hold it, so the note lasts its gate with no decay.
+        // Direct gain: a constant level — INSTANT attack (nibble F; attack 0 is the S-DSP's
+        // SLOWEST, a seconds-long fade-in that reads as notes never starting, which is the
+        // user's "way too staccato" on Fillmoa) and hold for the gate.
         const int level = (gain & 0x7f) * 7 / 127;
-        adsr1 = 0x00;  // attack 0, decay 0
+        adsr1 = 0x0F;
         adsr2 = static_cast<std::uint8_t>((level & 7) << 5);
       } else {
         const unsigned rate = gain & 0x1f;
@@ -2966,7 +2968,7 @@ std::shared_ptr<const AkaoBank> buildNinSpcBankForImport(std::span<const std::ui
               best = d;
             }
           }
-          adsr1 = static_cast<std::uint8_t>(0x80 | (best << 4));  // ADSR mode, instant attack, decay
+          adsr1 = static_cast<std::uint8_t>(0x8F | (best << 4));  // ADSR mode, INSTANT attack (F), decay best
           adsr2 = 0x00;  // sustain level 0, sustain rate 0: the note decays away
         }
       }
@@ -3006,7 +3008,9 @@ std::shared_ptr<const AkaoBank> buildNinSpcBankForImport(std::span<const std::ui
   }
 
   // ---- the drum rows, in slot order, skipping the holes -----------------------------------------
-  const int percussionByteBase = 0xCA;  // the Standard base; Earlier's route SKIPs without fixtures
+  // THE PROFILE'S OWN PERCUSSION STATUS BASE: $CA Standard, $D0 Earlier. Hardcoding the Standard
+  // byte looked SMW's drum slots up against the wrong logicals.
+  const int percussionByteBase = song.probe.profile == snes::NinSpcProfile::Earlier ? 0xD0 : 0xCA;
   for (std::size_t s = 0; s < song.slotToArticulation.size(); ++s) {
     const int byte = percussionByteBase + static_cast<int>(s);
     const int logical = byte < static_cast<int>(song.logicalForByte.size())
