@@ -1369,11 +1369,24 @@ void SongDecoder::convertCommand(TrackWalk& walk, std::uint8_t opcode,
     case 0xED:
       push0(0xC5, Category::Control, "NoiseOff");
       break;
+    // ---- FF4 DOES NOT SUPPORT PITCH MODULATION IN THE MODEL (user decision, 2026-10-22) ----
+    //
+    // The driver DOES have `EE`/`EF` handlers: `$1033` ORs a bit into `$85`/`$86` and writes the S-DSP's
+    // PMON register `$2D` through `$10E9`, and the cartridge's effect 51/62/92 streams execute `EE`. But the
+    // user listened to the game versions of those effects and reported: "It seems FF4's not actually using
+    // PMOD ... I don't hear PMOD in the game-versions of some of the sound effects we claimed earlier had
+    // PMOD." The app's PSX-side PMOD needs a preceding modulator voice, which the S-DSP effect voices do not
+    // have, so mapping `EE` to `0xC6` made the app audibly modulate where the cartridge does not. The
+    // commands are therefore dropped for FF4 instead of being converted; the tallies say so per song.
     case 0xEE:
-      push0(0xC6, Category::Control, "PitchModOn");
+      tally(dropped_, 0xEE,
+            "FF4's EE sets the S-DSP PMON bit, but no effect/modulation voice pair produces audible "
+            "modulation on the hardware and the user rejected the app's PSX-side PMOD; dropped");
       break;
     case 0xEF:
-      push0(0xC7, Category::Control, "PitchModOff");
+      tally(dropped_, 0xEF,
+            "FF4's EF clears the S-DSP PMON bit; it is dropped with EE so the model never introduces "
+            "modulation the cartridge does not sound");
       break;
     case 0xF2: {
       const int fade = args[0] | (args[1] << 8);

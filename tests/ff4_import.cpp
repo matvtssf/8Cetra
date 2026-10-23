@@ -2908,6 +2908,25 @@ int main() {
                     slides, negative, oldDive);
         AKSEQ_CHECK(effectTempoEvents == 1);
         AKSEQ_CHECK_EQ(effectTempoPeriod, 33970);
+
+        // NO PITCH MODULATION FROM FF4 (user report 2026-10-22: "It seems FF4's not actually using PMOD ...
+        // I don't hear PMOD in the game-versions"). The cartridge's 51/62/92 streams carry `EE`, but the
+        // converter now drops EE/EF instead of emitting 0xC6/0xC7. Pin the three effects the ROM scan found.
+        for (const int pmodEffect : {51, 62, 92}) {
+          const auto decodedPmod = effectDriver->decodeRomSoundEffect(effectRom, pmodEffect, effectOptions);
+          AKSEQ_CHECK(decodedPmod.ok());
+          if (!decodedPmod.ok()) continue;
+          int pmodEvents = 0;
+          for (const auto& track : decodedPmod.value.tracks) {
+            for (const auto& e : track.events) {
+              if (e.opcode == 0xC6 || e.opcode == 0xC7) ++pmodEvents;
+            }
+          }
+          if (pmodEvents != 0) {
+            std::printf("  effect %d still carries %d PitchMod event(s)\n", pmodEffect, pmodEvents);
+          }
+          AKSEQ_CHECK_EQ(pmodEvents, 0);
+        }
         AKSEQ_CHECK(slides > 10);
         AKSEQ_CHECK_EQ(negative, slides);
         AKSEQ_CHECK_EQ(oldDive, 0);

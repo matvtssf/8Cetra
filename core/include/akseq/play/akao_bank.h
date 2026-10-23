@@ -82,6 +82,17 @@ struct AkaoArticulation {
   // row through `programMap[kPercussionProgramBase + index]`; the field is carried so the interface can name
   // a row "Drum 3" without re-deriving it from the bank's vectors.
   std::int16_t percussionIndex = -1;
+  // ---- AN OCTAVE-UP COPY OF ANOTHER ARTICULATION (the pitch-range extension, docs/127) ----
+  //
+  // The PSX/S-DSP pitch register tops out at 4x unity (+24 semitones). A note above that cannot be played
+  // by the base sample no matter what key it carries, so the resident SFX bank appends copies whose PCM is
+  // decimated (content one or two octaves higher) and whose unity key is raised by the same amount. A note
+  // routed to a copy at key-12*n then sounds at the SAME absolute pitch while asking the register for only
+  // a quarter/half of it. `octaveCopyOf` is the base articulation index (-1 for an ordinary row);
+  // `octaveShift` is 1 or 2. The player's clamp otherwise loses these notes entirely (the user's
+  // "some sound effects sound like their pitch is getting clamped").
+  std::int16_t octaveCopyOf = -1;
+  std::uint8_t octaveShift = 0;
   // THE BYTES THIS SAMPLE OCCUPIES IN ITS SOURCE IMAGE: the BRR size a Super Famicom bank row was read from
   // (0 for samples that did not come from a cartridge/snapshot, e.g. synthesized banks). The player never reads
   // it; the ARAM meter does, and that is the user's rule of 2026-10-19 - an imported SNES song's memory figure
