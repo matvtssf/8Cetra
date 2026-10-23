@@ -14,6 +14,7 @@
 #include "akseq/play/akao_bank.h"
 
 #include <algorithm>
+#include <set>
 #include <cstdio>
 #include <filesystem>
 #include <string>
@@ -174,26 +175,20 @@ int main(int argc, char** argv) {
                 continue;
             }
             ++probedCount;
-            // A CAPTURE WITH CURSOR $0 HAS NO SONG PLAYING (measured: the Super Mario World
-            // "Nintendo Logo" rip was taken on the boot screen). Refusing it is the honest answer
-            // and is NOT a decode failure; VGMTrans's own scan returns nothing for it either.
-            {
-                const NinSpcProbe probe = probeNinSpcSpc(
-                    std::span<const std::uint8_t>(bytes).subspan(0x100, 0x10000));
-                const std::uint16_t cursor =
-                    bytes[0x100 + probe.cursorZp] | (bytes[0x100 + probe.cursorZp + 1] << 8);
-                if (cursor == 0) {
-                    logLine(std::string("  skip (no song playing, cursor $0): ") +
-                            path.filename().string());
-                    continue;
-                }
-            }
+            // A CAPTURE WITH CURSOR $0 HAS NO SONG PLAYING, and the locator now FALLS BACK to the
+            // song list it still holds (the user: "the damn nintendo logo doesn't play"): the
+            // first list entry is expected to decode. The flag travels so the report says where
+            // the song came from.
             base::Result<NinSpcSong> song = decodeNinSpcSpc(bytes);
             if (!song.ok()) {
                 logLine(std::string("  ") + path.filename().string() + " refused: " +
                         song.error.detail);
                 ++emptyCount;
                 continue;
+            }
+            if (song.value.playlist.usedSongListFallback) {
+                logLine(std::string("  ") + path.filename().string() +
+                        " decoded from the structural song list (cursor $0, no song was playing)");
             }
             check(noteCount(song.value.sequence) > 0,
                   path.filename().string() + " lands at least one note");
@@ -403,6 +398,39 @@ int main(int argc, char** argv) {
             }
         }
 #ifdef AKSEQ_SMW_DIR
+        // THE SMW BANK: distinctness is the user's report ("Super Mario World is playing all the
+        // same sample"), so the bank phase measures it - distinct DIR sources across the rows.
+        {
+            const fs::path smwBankPath = AKSEQ_SMW_DIR;
+            const std::vector<std::uint8_t> smwBytes = readBytes(smwBankPath / "02 Title.spc");
+            base::Result<NinSpcSong> smwSong = decodeNinSpcSpc(smwBytes);
+            if (smwSong.ok()) {
+                play::NinSpcBankMaps smwMaps;
+                std::string smwDetail;
+                std::shared_ptr<const play::AkaoBank> smwBank = play::buildNinSpcBankForImport(
+                    smwBytes, smwSong.value, &smwMaps, &smwDetail);
+                logLine("SMW bank: " + smwDetail);
+                check(smwBank != nullptr, "SMW Title builds a bank");
+                if (smwBank != nullptr) {
+                    std::size_t distinctStarts = 0;
+                    std::set<std::uint32_t> seen;
+                    for (const auto& art : smwBank->articulations) {
+                        if (seen.insert(art.spuStart).second) ++distinctStarts;
+                    }
+                    logLine("SMW bank rows: " + std::to_string(smwBank->articulations.size()) +
+                            ", distinct sample starts: " + std::to_string(distinctStarts));
+                    check(distinctStarts > 10,
+                          "the SMW bank carries distinct samples, not one sample everywhere");
+                    std::size_t mappedRows = 0;
+                    std::set<std::int32_t> mappedSeen;
+                    for (std::int32_t row : smwMaps.programMap) {
+                        if (row >= 0 && mappedSeen.insert(row).second) ++mappedRows;
+                    }
+                    logLine("SMW mapped programs: " + std::to_string(mappedRows));
+                    check(mappedRows > 5, "SMW maps a real instrument set");
+                }
+            }
+        }
         // AND THE THIRD GAME'S, when the user's SMW rip set is on this machine.
         const fs::path smwPath = AKSEQ_SMW_DIR;
         if (fs::exists(smwPath)) {

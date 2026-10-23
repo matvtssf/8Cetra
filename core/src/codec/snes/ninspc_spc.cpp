@@ -331,12 +331,81 @@ namespace {
 
 }  // namespace
 
+namespace {
+
+// A section pointer is real when ... (shared with the song-list scan below).
+bool playlistLooksValid(std::span<const std::uint8_t> aram, std::uint16_t pl,
+                        int& sectionCount) {
+    sectionCount = 0;
+    std::uint16_t at = pl;
+    for (int guard = 0; guard < 40; ++guard) {
+        if (at < 0x0100 || at + 2 > kAramSize) return false;
+        const std::uint16_t w = rd16(aram, at);
+        if (w == 0x0000) return sectionCount > 0;
+        if (w <= 0x00ff) {
+            const std::uint16_t dest = rd16(aram, at + 2);
+            return sectionCount > 0 && (dest & 0x0100) != 0 && dest < 0xfff0;
+        }
+        if (!looksLikeSection(aram, w)) return false;
+        ++sectionCount;
+        at = static_cast<std::uint16_t>(at + 2);
+    }
+    return sectionCount > 0;
+}
+
+// THE SONG LIST, FOUND STRUCTURALLY (for captures whose cursor never started - the Super Mario
+// World "Nintendo Logo" rip is taken on the boot screen with the whole soundtrack loaded and
+// $40/$41 still zero). A song list is a run of >= 3 consecutive words each pointing at a valid
+// playlist; the strongest run wins. This is the same data the driver walks; nothing is invented.
+bool findSongListByStructure(std::span<const std::uint8_t> aram, std::uint16_t* listAddr) {
+    std::uint16_t best = 0;
+    int bestEntries = 0;
+    for (std::uint32_t L = 0x0100; L + 2 <= kAramSize; L += 2) {
+        int entries = 0;
+        std::uint32_t at = L;
+        for (int guard = 0; guard < 64; ++guard) {
+            if (at + 2 > kAramSize) break;
+            const std::uint16_t w = rd16(aram, at);
+            if (w == 0x0000 || w <= 0x00ff) break;
+            int sections = 0;
+            if (!playlistLooksValid(aram, w, sections)) break;
+            ++entries;
+            at += 2;
+        }
+        if (entries > bestEntries) {
+            bestEntries = entries;
+            best = static_cast<std::uint16_t>(L);
+            if (entries >= 8) break;  // a strong list; good enough
+        }
+    }
+    if (bestEntries >= 3) {
+        *listAddr = best;
+        return true;
+    }
+    return false;
+}
+
+}  // namespace
+
 bool locateNinSpcPlaylist(std::span<const std::uint8_t> aram, const NinSpcProbe& probe,
                           NinSpcPlaylist* out, std::string* reason) {
     out->items.clear();
     out->containsCursor = false;
     out->loopToIndex = 0xFFFFFFFF;
-    const std::uint16_t cursor = rd16(aram, probe.cursorZp);
+    std::uint16_t cursor = rd16(aram, probe.cursorZp);
+    out->usedSongListFallback = false;
+
+    // A CURSOR OF $0 MEANS NO SONG WAS EVER STARTED (the Super Mario World "Nintendo Logo" rip is
+    // taken on the boot screen with the whole soundtrack already uploaded). The capture still
+    // holds the game's song list, so the locator falls back to its first entry instead of
+    // refusing - the user's "the damn nintendo logo doesn't play".
+    if (cursor < 0x0100) {
+        std::uint16_t list = 0;
+        if (findSongListByStructure(aram, &list)) {
+            cursor = rd16(aram, list);
+            out->usedSongListFallback = true;
+        }
+    }
 
     // ---- backward: the playlist start is the first entry the cursor's run can reach -------------
     //

@@ -94,6 +94,9 @@ struct NinSpcPlaylist {
     std::uint32_t loopToIndex = 0xFFFFFFFF;
     // True when the locator found the cursor inside this playlist (the sanity check).
     bool containsCursor = false;
+    // True when the playlist came from the structural song-list scan rather than the snapshot's
+    // cursor (a cursor-$0 capture: no song was playing). The decode names this in diagnostics.
+    bool usedSongListFallback = false;
 };
 
 // Locate the playing song from a probed snapshot. Returns nullopt with `reason` set when the
