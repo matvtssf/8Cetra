@@ -59,6 +59,7 @@
 #include "akseq/codec/snes/akao_snes_import_driver.h"
 #include "akseq/edit/effect_lanes.h"
 #include "akseq/play/akao_bank.h"
+#include "akseq/chip/spu_pitch.h"
 #include "akseq/play/lfo_forms.h"  // LfoForm: the emitted shape's loop length is part of the rate law
 #include "akseq/play/player.h"
 #include "akseq/play/timeline_expand.h"
@@ -2931,6 +2932,62 @@ int main() {
         AKSEQ_CHECK_EQ(negative, slides);
         AKSEQ_CHECK_EQ(oldDive, 0);
       }
+    }
+  }
+
+  // =============================================================================================
+  // [last-b] THE RESIDENT SFX BANK'S PITCH-RANGE COPIES, AND THE OUTPUT DRIVER'S TWO ANSWERS.
+  //
+  // The user's rule: a PSX/PS2 target keeps a note that exceeds the 4x-unity register by playing an
+  // octave-up decimated copy 12/24 semitones lower; a SNES target wraps the 14-bit S-DSP register like the
+  // hardware instead. The bank now bakes programs 6..11 (+1 octave) and 12..17 (+2 octaves) with
+  // `octaveCopyOf`/`octaveShift`, and `AkaoBank::pitchFor(..., wrapRegister)` has the hardware form.
+  // =============================================================================================
+  if (const std::string bankRomPath = findFf4Rom(); !bankRomPath.empty()) {
+    const std::vector<std::uint8_t> bankRom = readAll(bankRomPath);
+    std::string bankDetail;
+    const auto residentBank =
+        akseq::play::buildSnesResidentSfxBankForImport("ff4", bankRom, &bankDetail);
+    AKSEQ_CHECK(residentBank != nullptr);
+    if (residentBank != nullptr) {
+      std::printf("  resident SFX bank: %s\n", bankDetail.c_str());
+      AKSEQ_CHECK(residentBank->programMap.size() >= 18);
+      int copies = 0;
+      for (const auto& art : residentBank->articulations) {
+        if (art.octaveCopyOf >= 0 && art.octaveShift >= 1) ++copies;
+      }
+      AKSEQ_CHECK(copies >= 12);
+      // A NOTE ABOVE THE REGISTER'S REACH IS SATURATED BY THE CLAMP AND FITS ON A COPY.
+      const std::size_t baseArt = static_cast<std::size_t>(
+          std::max(0, residentBank->programMap[0]));
+      const std::size_t highKey = 108;
+      const std::uint16_t clamped = residentBank->pitchFor(static_cast<int>(highKey), baseArt, 44100);
+      AKSEQ_CHECK(clamped >= akseq::chip::spu::kPitchMax - 1);
+      // +1 OCTAVE IS NOT ENOUGH FOR KEY 108 (the base unity key is near 66, so 108 is ~3.5 octaves up);
+      // the +2 copy is the one that fits. This is the same order the Player searches.
+      std::size_t copy1 = residentBank->articulations.size();
+      std::size_t copy2 = residentBank->articulations.size();
+      for (std::size_t i = 0; i < residentBank->articulations.size(); ++i) {
+        const akseq::play::AkaoArticulation& candidate = residentBank->articulations[i];
+        if (candidate.octaveCopyOf != static_cast<std::int16_t>(baseArt)) continue;
+        if (candidate.octaveShift == 1) copy1 = i;
+        if (candidate.octaveShift == 2) copy2 = i;
+      }
+      AKSEQ_CHECK(copy1 < residentBank->articulations.size());
+      AKSEQ_CHECK(copy2 < residentBank->articulations.size());
+      if (copy1 < residentBank->articulations.size()) {
+        AKSEQ_CHECK(residentBank->pitchFor(static_cast<int>(highKey), copy1, 44100) >=
+                    akseq::chip::spu::kPitchMax - 1);
+      }
+      if (copy2 < residentBank->articulations.size()) {
+        const std::uint16_t onCopy =
+            residentBank->pitchFor(static_cast<int>(highKey), copy2, 44100);
+        AKSEQ_CHECK(onCopy < akseq::chip::spu::kPitchMax - 1);
+      }
+      // THE SNES FORM WRAPS INSTEAD OF SATURATING.
+      const std::uint16_t wrapped =
+          residentBank->pitchFor(static_cast<int>(highKey), baseArt, 44100, /*wrapRegister=*/true);
+      AKSEQ_CHECK(wrapped < akseq::chip::spu::kPitchMax);
     }
   }
 

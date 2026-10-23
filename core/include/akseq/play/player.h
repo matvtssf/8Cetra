@@ -70,6 +70,16 @@ using codec::akao::Sequence;
 // ADPCM at 44.1 kHz, and a High render is that data heard through a proper filter.
 enum class RenderQuality { Faithful = 0, High = 1 };
 
+// WHAT HAPPENS WHEN A NOTE ASKS FOR A PITCH REGISTER ABOVE THE CHIP'S 4x UNITY. The user's rule
+// (2026-10-22): a SNES-target session must behave like the S-DSP (14-bit register, wrap), while a
+// PSX/PS2-target session must keep the note by using an octave-up duplicated/decimated sample instead of
+// clamping it. `Clamp` is the historical default so every existing caller stays byte-identical.
+enum class PitchRange {
+  Clamp,
+  WrapSnes,
+  ExtendSamples,
+};
+
 struct PlayerOptions {
   unsigned sampleRate = 44100;  // the SPU's native rate
   // WHICH OF THE TWO RENDERING PATHS THIS PLAYER USES. Faithful by default, so a caller that does not
@@ -110,6 +120,9 @@ struct PlayerOptions {
   // have 0 uses in its corpus and FF7's `0xFE` is the measure marker - so the flag is set by the app from
   // the chosen driver, never inferred from the song.
   bool reservedVoiceCursor = false;
+  // THE OUTPUT DRIVER'S PITCH-RANGE POLICY (see PitchRange). The shell sets WrapSnes for an FF4/FF5/FF6/CT
+  // target and ExtendSamples for a PSX/PS2 one; the default keeps the old clamp.
+  PitchRange pitchRange = PitchRange::Clamp;
   // The PSF's own playback window, from its `length` and `fade` tags: play for `playbackSeconds` and
   // then fade to silence over `fadeSeconds`. All 90 songs in the FF7 fixture set declare a length and
   // 80 declare a fade, and a player that ignores them plays a looping song for ever instead of ending
@@ -1315,6 +1328,7 @@ class Player {
   // serving in dynamic mode (0xFF = none), how often each voice was stolen, and notes the allocator had
   // to drop. In OneToOne mode the track array stays 0xFF and the getters derive the fixed mapping.
   config::ChannelAllocation allocationPolicy_ = config::ChannelAllocation::OneToOne;
+  PitchRange pitchRange_ = PitchRange::Clamp;
   std::array<std::atomic<std::uint8_t>, chip::spu::kVoiceCount> voiceTrack_{};
   std::array<std::atomic<std::uint32_t>, chip::spu::kVoiceCount> voiceSteals_{};
   std::atomic<std::uint32_t> dynamicDrops_{0};

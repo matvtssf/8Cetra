@@ -398,7 +398,8 @@ std::string AkaoBank::nameForArticulation(std::size_t articulation) const {
   return articulationNames[articulation];
 }
 
-std::uint16_t AkaoBank::pitchFor(int key, std::size_t articulation, unsigned outputRate) const noexcept {
+std::uint16_t AkaoBank::pitchFor(int key, std::size_t articulation, unsigned outputRate,
+                                 bool wrapRegister) const noexcept {
   if (articulations.empty()) return chip::spu::kPitchUnity;
   const AkaoArticulation& art = articulations[std::min(articulation, articulations.size() - 1)];
   const double semitones = static_cast<double>(key - art.unityKey) + art.fineTuneCents / 100.0;
@@ -422,7 +423,13 @@ std::uint16_t AkaoBank::pitchFor(int key, std::size_t articulation, unsigned out
                                : 1.0;
   long value = std::lround(static_cast<double>(chip::spu::kPitchUnity) * ratio * rateScale);
   if (value < 1) value = 1;
-  if (value >= chip::spu::kPitchMax) value = chip::spu::kPitchMax - 1;
+  if (wrapRegister) {
+    // THE S-DSP REGISTER IS 14 BITS. A value at/above 0x4000 does not clamp: the hardware's pitch counter
+    // wraps, which is the "overflow and cycles to a lower pitch again" behaviour the user described.
+    value = static_cast<std::uint16_t>(value & (chip::spu::kPitchMax - 1));
+  } else if (value >= chip::spu::kPitchMax) {
+    value = chip::spu::kPitchMax - 1;
+  }
   return static_cast<std::uint16_t>(value);
 }
 

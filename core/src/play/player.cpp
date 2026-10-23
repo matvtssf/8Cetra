@@ -156,6 +156,7 @@ Player::Player(const Sequence& sequence, const PlayerOptions& options) {
   // THE CHANNEL-ALLOCATION POLICY COMES FROM THE OUTPUT DRIVER (docs/83 §3): FF8/FF9 ask for
   // `LowestPriority`, FF7 for `OneToOne`. The default keeps every existing caller byte-identical.
   allocationPolicy_ = options.allocation;
+  pitchRange_ = options.pitchRange;
   for (auto& track : voiceTrack_) track.store(0xFF, std::memory_order_relaxed);
   for (auto& steals : voiceSteals_) steals.store(0, std::memory_order_relaxed);
   sampleRate_ = options.sampleRate;
@@ -2831,7 +2832,38 @@ void Player::apply(const Cue& cue) noexcept {
 
       if (!drumHandled) {
         if (bank_ && !bank_->empty()) {
-          const std::size_t artIndex = programOfTrack_[cue.track];
+          // ---- THE PITCH-RANGE POLICY (PlayerOptions::PitchRange) ----
+          //
+          // WrapSnes: the S-DSP's 14-bit pitch register wraps above 0x4000, so the hardware cycles to a low
+          // pitch; the register write below masks instead of clamping.
+          // ExtendSamples: a PSX/PS2 target cannot represent the note, so pick an octave-up decimated copy
+          // (bank articulations carrying `octaveCopyOf`) and play it 12/24 semitones lower. The absolute
+          // pitch is unchanged and the register stays inside its range. Clamp keeps the historical
+          // behaviour for every caller that did not ask.
+          std::size_t artIndex = programOfTrack_[cue.track];
+          int noteKey = cue.a;
+          if (pitchRange_ == PitchRange::ExtendSamples) {
+            for (int octave = 1; octave <= 2; ++octave) {
+              std::size_t copy = bank_->articulations.size();
+              for (std::size_t i = 0; i < bank_->articulations.size(); ++i) {
+                const AkaoArticulation& candidate = bank_->articulations[i];
+                if (candidate.octaveCopyOf == static_cast<std::int16_t>(artIndex) &&
+                    candidate.octaveShift == octave) {
+                  copy = i;
+                  break;
+                }
+              }
+              if (copy >= bank_->articulations.size()) continue;
+              // THE NOTE KEY DOES NOT MOVE. The copy's content is an octave higher AND its unity key is
+              // raised by the same octave, so key K on the copy sounds at exactly key K on the base (the
+              // register just asks for half/quarter of the pitch). Lowering the key as well would drop the
+              // note a whole octave. Only the articulation changes.
+              if (bank_->pitchFor(noteKey, copy, sampleRate_) < chip::spu::kPitchMax - 1) {
+                artIndex = copy;
+                break;
+              }
+            }
+          }
           const AkaoArticulation& art = bank_->articulations[artIndex];
           const std::uint32_t startAddr = (noAttackOfTrack_[cue.track] && art.spuLoop >= art.spuStart)
                                               ? art.spuLoop
@@ -2842,7 +2874,8 @@ void Player::apply(const Cue& cue) noexcept {
           voice.configure(adsrFromFields(adsrOfTrack_[cue.track].data()));
           // The rate is passed because the register is a step per OUTPUT sample - see the note on
           // AkaoBank::pitchFor. Without it the bank path is 147 cents sharp at 48000 Hz.
-          voice.pitch = bank_->pitchFor(cue.a, artIndex, sampleRate_);
+          voice.pitch = bank_->pitchFor(noteKey, artIndex, sampleRate_,
+                                        pitchRange_ == PitchRange::WrapSnes);
           // The loop address lives in the ARTICULATION RECORD, not in the sample data: the driver
           // latches it into the voice's repeat-address register and the blocks only carry the
           // loop-end/repeat flags. Measured on the real bank, the block at the articulation's loop

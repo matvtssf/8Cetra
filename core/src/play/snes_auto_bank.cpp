@@ -2415,9 +2415,65 @@ std::shared_ptr<const AkaoBank> buildSnesResidentSfxBankForImport(
     art.storedRateHz = static_cast<std::uint32_t>(std::lround(transcoded.storedRateHz));
     bank.articulationNames.push_back(sampleName(bank.articulations.size()));
     bank.programMap[slot] = static_cast<std::int32_t>(bank.articulations.size());
+    const std::size_t baseArtIndex = bank.articulations.size();
     bank.articulations.push_back(art);
     bank.samples.insert(bank.samples.end(), transcoded.blocks.begin(), transcoded.blocks.end());
     cursor += static_cast<std::uint32_t>(transcoded.blocks.size());
+    // ---- THE PSX/PS2 PITCH-RANGE COPIES (PlayerOptions::PitchRange::ExtendSamples) ----
+    //
+    // The register tops out at 4x unity (+24 semitones). A note above that cannot be played from this
+    // sample at any key, so one/two octave copies are baked whose PCM is decimated 2x/4x (their content is
+    // that much higher) and whose unity key is raised by 12/24. Playing the copy 12/24 semitones lower
+    // sounds at the SAME absolute pitch while asking the register for a half/quarter of it. This is the
+    // NES driver's high-voice-copy answer (nes_bank.h `nesOctaveCopyOf`), applied to the resident SFX bank.
+    // Programs 6..11 are the +1-octave copies, 12..17 the +2-octave ones; the Player reaches them through
+    // `AkaoArticulation::octaveCopyOf`, not through a program change, so the model stays unchanged.
+    for (int octave = 1; octave <= 2; ++octave) {
+      const std::size_t factor = static_cast<std::size_t>(1) << octave;
+      BrrStream copy;
+      copy.pcm.reserve(decoded.pcm.size() / factor + 1);
+      for (std::size_t i = 0; i < decoded.pcm.size(); i += factor) {
+        copy.pcm.push_back(decoded.pcm[i]);
+      }
+      copy.looped = decoded.looped;
+      copy.ended = decoded.ended;
+      copy.blocks = decoded.blocks;
+      // A resident FF4 effect sample can be as short as 32 PCM frames; its 2x/4x decimated copy is then 16/8
+      // frames, below the 32-sample floor the MUSIC rows use (a music sample that short is a data defect;
+      // here it is the deliberate content of the copy). 8 frames is the floor the one-block encoder needs.
+      if (copy.pcm.size() < 8) continue;
+      const std::size_t copyLoop = isLooped ? sourceLoop / factor : 0;
+      if (isLooped && copyLoop >= copy.pcm.size()) continue;
+      const SnesTranscodedSample copyTranscoded =
+          transcodeSnesBrrSample(copy, isLooped, copyLoop, /*keepLoopStart=*/true);
+      if (copyTranscoded.status != SnesTranscodeStatus::ok) continue;
+      const int copyProgram = static_cast<int>(slot) + 6 * octave;
+      if (copyProgram >= 18) continue;
+      AkaoArticulation copyArt = art;
+      copyArt.spuStart = cursor;
+      copyArt.spuLoop = isLooped ? cursor + static_cast<std::uint32_t>(copyTranscoded.loopBlock * 16u)
+                                 : cursor;
+      copyArt.sourceBrrOffset = 0;
+      copyArt.sourceBrrBytes = 0;
+      copyArt.sourceBrrLoop = 0;
+      copyArt.sourceDirSlot = 0;
+      const RateTuningShift copyShift = rateTuningShift(copyTranscoded.storedRateHz);
+      copyArt.unityKey = 72 - copyShift.semitones + 12 * octave;
+      copyArt.fineTuneCents = copyShift.cents + copyTranscoded.loopPitchCorrectionCents;
+      copyArt.storedRateHz = static_cast<std::uint32_t>(std::lround(copyTranscoded.storedRateHz));
+      copyArt.octaveCopyOf = static_cast<std::int16_t>(baseArtIndex);
+      copyArt.octaveShift = static_cast<std::uint8_t>(octave);
+      if (bank.programMap.size() <= static_cast<std::size_t>(copyProgram)) {
+        bank.programMap.resize(static_cast<std::size_t>(copyProgram) + 1, -1);
+      }
+      bank.programMap[static_cast<std::size_t>(copyProgram)] =
+          static_cast<std::int32_t>(bank.articulations.size());
+      bank.articulationNames.push_back(sampleName(bank.articulations.size()));
+      bank.articulations.push_back(copyArt);
+      bank.samples.insert(bank.samples.end(), copyTranscoded.blocks.begin(),
+                          copyTranscoded.blocks.end());
+      cursor += static_cast<std::uint32_t>(copyTranscoded.blocks.size());
+    }
     if (isLooped) {
       ++loopedRows;
     } else {
