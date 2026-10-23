@@ -62,6 +62,9 @@ double maxTempoFor(config::AkaoVersion version) noexcept {
       // The N-SPC session plays the BRIDGED model (docs/132 section 4): its 0xE8 period is the
       // model's own law, so the editor's tempo ceiling is the model's, as for every other
       // non-AKAO session above.
+    case AkaoVersion::SuzukiSnes:
+      // SuzukiSnes sessions play the bridged model the same way (docs/134): the landed source
+      // bytes are reinterpreted for the Player, and the editor's ceiling is the model's period.
     case AkaoVersion::Unknown:
       break;
   }

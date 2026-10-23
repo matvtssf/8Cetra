@@ -478,6 +478,9 @@ driver.title.ffx = FINAL FANTASY X (PLAYSTATION 2)
 #. Quintet's two Standard-base drivers, each with its own input reader and output writer.
 driver.title.actraiser = ACTRAISER (N-SPC)
 driver.title.actraiser2 = ACTRAISER 2 (N-SPC)
+driver.title.sd2 = SEIKEN DENSETSU 2 (SECRET OF MANA)
+driver.title.sd3 = SEIKEN DENSETSU 3
+driver.title.smrpg = SUPER MARIO RPG
 driver.title.smw = SUPER MARIO WORLD (N-SPC)
 driver.alloc = CHANNEL MAPPING
 #. How the driver decides which hardware voice a track sounds on.

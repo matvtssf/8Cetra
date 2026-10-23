@@ -215,6 +215,45 @@ inline constexpr int kFf5LoopLevelMax = 4;
 // consumer reads `Ff5Note::cls`, never the raw opcode, so exactly one line moves.
 inline constexpr bool kFf5Index12IsTie = true;
 
+// ---------------------------------------------------------------------------------------------
+// THE V3 MINOR PROFILES: FF5 AND SEIKEN DENSETSU 2 (docs/133)
+// ---------------------------------------------------------------------------------------------
+//
+// SD2 (Secret of Mana) runs a minor variant of the same AKAO SNES V3 generation as FF5 — VGMTrans
+// classifies it `AKAOSNES_V3_SD2`. The walk, the note classes, the loop rules and the length
+// decomposition are the V3 ones; what differs is measured over all 69 SD2 fixtures against the 67
+// FF5 controls (scratch/sd2/probe_sd2_suzuki.py, 2026-10-23):
+//
+//   * the 46-entry command-length table differs in EXACTLY ONE entry: $FD is 0 on FF5 and 1 on SD2;
+//     the discriminator is that table's exact bytes at the address the dispatcher names (SD2:
+//     ARAM $1484, FF5: $1849 — both read from the snapshot, never hard-coded);
+//   * the note-length table is the SAME 15 VALUES at a different address ($152C vs $192F), so the
+//     value-search fallback locates it with no profile branch;
+//   * the instrument tables shift by $200 ($1800/$1880/$18C0 vs $1A00/$1A80/$1AC0), and the sample
+//     directory page is DSP DIR $19 (read from the snapshot, not assumed);
+//   * $F5/$F6/$F7 (echo volume / fade / feedback+FIR) are NO-OPS in the SD2 driver — VGMTrans
+//     documents this; the commands still exist in the stream and consume their operands, but they
+//     change nothing, so the converter must NOT emit echo cues from them;
+//   * $FC is EVENT_LOOP_RESTART (resets the innermost loop's count, 0 operands), $FD is
+//     EVENT_IGNORE_MASTER_VOLUME_BY_PROGNUM (1 operand), and $FE/$FF are End — where FF5 treats
+//     all four as End.
+//
+// FFMQ and Hanjuku Hero are the other V3 minors; both are OUT OF SCOPE and refused by name —
+// their vcmd tables match neither FF5's nor SD2's, so the probes below decline them with a
+// sentence rather than decoding them with a near-miss reader.
+enum class AkaoV3Profile : std::uint8_t {
+  Ff5 = 0,  // Final Fantasy V — the reference V3 driver this module was measured on
+  Sd2 = 1,  // Seiken Densetsu 2 (Secret of Mana) — AKAOSNES_V3_SD2
+};
+
+[[nodiscard]] const char* akaoV3ProfileId(AkaoV3Profile profile) noexcept;   // "ff5" / "sd2"
+[[nodiscard]] const char* akaoV3ProfileName(AkaoV3Profile profile) noexcept; // display name
+
+// SD2's documented 46-entry command-length table, read out of the corpus at ARAM $1484 (69/69
+// fixtures byte-identical). Used as the fallback when a dispatcher cannot be located and as the
+// probe's expected literal. Differs from `ff5DocumentedCommandLengths()` in entry 43 ($FD) only.
+[[nodiscard]] std::span<const std::uint8_t> sd2DocumentedCommandLengths() noexcept;
+
 // The documented tables, used ONLY when the driver's own copy cannot be located, exactly as v1
 // does. Exposed so a test can compare the driver's table against the document.
 [[nodiscard]] std::span<const std::uint8_t> ff5DocumentedNoteLengths() noexcept;
@@ -400,6 +439,10 @@ struct Ff5InstrumentTables {
 };
 
 struct Ff5Song {
+  // WHICH V3 MINOR this decode came from. Set by `decodeFf5SpcSong` from the options; the
+  // converter reads it to apply SD2's no-op echo commands and nothing else differs.
+  AkaoV3Profile profile = AkaoV3Profile::Ff5;
+
   // Eight entries, 0 = unused, in track order. These are the values at `dp $0C + 2t`.
   //
   // THEY ARE LIVE CURSORS, NOT TRACK STARTS. A `.spc` is dumped while a song plays, so each word is
@@ -534,17 +577,38 @@ struct Ff5Probe {
 
 [[nodiscard]] Ff5Probe probeFf5Spc(const SpcFile& spc) noexcept;
 
+// What an SD2 snapshot looks like (docs/133 §2). The discriminator is the driver's OWN 46-byte
+// command-length table at the address its dispatcher names — SD2's differs from FF5's in exactly
+// one entry ($FD), and the match is exact over all 46 bytes, so a false positive would require a
+// different driver to carry SD2's table verbatim. The zero-page track-pointer shape is checked
+// as well (the same V3 live-cursor array FF5 uses at dp $0C), because the table alone proves the
+// driver family while the pointers prove a song is loaded.
+struct Sd2Probe {
+  bool isSd2 = false;
+  // A V3 dispatcher is present and its vcmd table matched NEITHER FF5's NOR SD2's: an unsupported
+  // V3 minor (FFMQ, Hanjuku Hero). `reason` names that refusal; `isSd2` stays false.
+  bool isUnsupportedV3Minor = false;
+  std::uint16_t vcmdLengthTableAram = 0;  // where the 46-byte table was found
+  std::uint16_t dispatchAram = 0;         // where the dispatcher signature matched
+  int zeroPagePointersInSongArea = 0;     // of the eight at dp $0C, SD2's song-region bounds
+  std::string reason;
+};
+
+[[nodiscard]] Sd2Probe probeSd2Spc(const SpcFile& spc) noexcept;
+
 // --- decoding ---------------------------------------------------------------
 
 // Locate the driver's own tables inside a snapshot. Returns the addresses found and whether
 // each came from the driver or from the documented fallback. Never throws; a failure to locate
 // is reported in the result rather than guessed at.
-[[nodiscard]] Ff5Tables locateFf5Tables(const SpcFile& spc);
+[[nodiscard]] Ff5Tables locateFf5Tables(const SpcFile& spc,
+                                       AkaoV3Profile profile = AkaoV3Profile::Ff5);
 
 // Read the sample directory, the tuning table and the ADSR table, and walk each present sample's
 // BRR blocks to get its real length (trap 6).
 [[nodiscard]] std::vector<Ff5SampleDirectoryEntry> readFf5SampleDirectory(const SpcFile& spc);
-[[nodiscard]] Ff5InstrumentTables readFf5InstrumentTables(const SpcFile& spc);
+[[nodiscard]] Ff5InstrumentTables readFf5InstrumentTables(const SpcFile& spc,
+                                                          AkaoV3Profile profile = AkaoV3Profile::Ff5);
 
 // Decode the song in a snapshot. This is the FF5 side on its own, with no conversion.
 //
@@ -562,6 +626,12 @@ struct Ff5Probe {
 // the snapshot byte-identical and cost 13 ROM songs. Preference orders, tie-breaks on non-zero data, and
 // region tests were each tried and each failed to separate the two.
 struct Ff5DecodeOptions {
+  // WHICH V3 MINOR this snapshot is. Default FF5 keeps every existing caller unchanged; a caller
+  // that has run `probeSd2Spc` passes Sd2 so the walk takes SD2's $FC/$FD/$FE/$FF semantics and
+  // the instrument tables read from SD2's addresses. The decoder does NOT auto-detect: detection
+  // is the probe's job, and a decoder that guessed would be a second detector to keep in step.
+  AkaoV3Profile profile = AkaoV3Profile::Ff5;
+
   // True for an image this project synthesised from a cartridge (see `buildFf5SpcFromRom`), whose operands
   // still need relocating. False -- the default -- for a real snapshot, preserving VGMTrans' semantics.
   bool jumpBaseFromZeroPage = false;

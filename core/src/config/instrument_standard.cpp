@@ -396,6 +396,34 @@ constexpr DriverInstrumentProfile kActraiser2 =
     makeProfile("actraiser2", false, kMelodicNinSpc, kMelodicNinSpc);
 constexpr DriverInstrumentProfile kSmw = makeProfile("smw", false, kMelodicNinSpc, kMelodicNinSpc);
 
+// ---- SD2: AKAO SNES V3-SD2 (docs/133) -----------------------------------------------------------------
+//
+// The same V3 command family as FF5, so the same rows — `$D2`/`$D4`/`$E2`-`$E3`/`$EB`-`$EE`/`$EA`
+// all exist with the same meanings. The SD2-only differences ($F5-$F7 no-ops, $FC/$FD split) are
+// sequence-level control commands, not instrument fields, so nothing here changes.
+constexpr DriverInstrumentProfile kSd2 = makeProfile(
+    "sd2", false,
+    Methods{baked("$D2 Volume"), baked("$D4 Pan"), baked("$E2/$E3 EchoOn/Off"),
+            baked("$EB AttackRate"), baked("$ED SustainRate"), unsupported(),
+            baked("$EE ReleaseRate"), baked("$EA ProgramChange per region")},
+    Methods{baked("$D2 Volume"), baked("$D4 Pan"), baked("$E2/$E3 EchoOn/Off"),
+            baked("$EB AttackRate"), baked("$ED SustainRate"), unsupported(),
+            baked("$EE ReleaseRate"), baked("$EA ProgramChange per key record")});
+
+// ---- SUZUKI SNES: SD3 / SMRPG (docs/134) ----------------------------------------------------------------
+//
+// Input-only like the N-SPC rows above: no writer of its own yet, so every field the driver reads
+// is baked into the model by the importer. Volume/pan/echo are sequence commands ($E2/$E7/$FA-$FB),
+// the envelope is the per-SRCN ADSR table (read at import), and $DE names the SRCN-table program.
+constexpr Methods kMelodicSuzukiSnes = {
+    baked("$E2 Volume"), baked("$E7 Pan"), baked("$FA/$FB EchoOn/Off"),
+    baked("SRCN table ADSR1 attack"), baked("SRCN table ADSR2 sustain rate"),
+    baked("SRCN table ADSR2 sustain level"), baked("KOFF release"),
+    baked("$DE ProgramChange per SRCN-table program")};
+constexpr DriverInstrumentProfile kSd3 = makeProfile("sd3", false, kMelodicSuzukiSnes, kMelodicSuzukiSnes);
+constexpr DriverInstrumentProfile kSmrpg =
+    makeProfile("smrpg", false, kMelodicSuzukiSnes, kMelodicSuzukiSnes);
+
 // The table, in the registry's own order (ff7, ff8, ff9, ff1..ff6, then the two PlayStation non-AKAO
 // systems and their per-game rows). Order is data so a caller that lists drivers and their profiles
 // cannot put them in two different orders.
@@ -403,7 +431,8 @@ constexpr DriverInstrumentProfile kProfiles[] = {kFf7,    kFf8,     kFf9,    kFf
                                                  kFf3,    kFf4,     kFf5,    kFf6,    kCt,
                                                  kFf5Psx, kFf1Psx,  kFf6Psx, kCtPsx,  kXgPsx,
                                                  kFfx,    kCtDs,    kFf3Ds,  kFf4Ds,  kNds,
-                                                 kActraiser, kActraiser2, kSmw};
+                                                 kActraiser, kActraiser2, kSmw,
+                                                 kSd2,    kSd3,     kSmrpg};
 
 constexpr const DriverInstrumentProfile* findProfile(std::string_view id) noexcept {
   for (const DriverInstrumentProfile& profile : kProfiles) {

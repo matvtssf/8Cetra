@@ -403,6 +403,9 @@ driver.title.ffx = ファイナルファンタジーX (プレイステーショ�
 #. N-SPC（任天堂 SPC700）の行（2026-10-22、docs/132）
 driver.title.actraiser = アクトレイザー (N-SPC)
 driver.title.actraiser2 = アクトレイザー2 (N-SPC)
+driver.title.sd2 = 聖剣伝説2 (Secret of Mana)
+driver.title.sd3 = 聖剣伝説3
+driver.title.smrpg = スーパーマリオRPG
 driver.title.smw = スーパーマリオワールド (N-SPC)
 driver.alloc = チャンネル割り当て
 driver.alloc.onetoone = トラックとチャンネルは 1 対 1 で対応します

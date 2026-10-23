@@ -1080,7 +1080,8 @@ void emitFf5NoteLike(Build& build, int ff5Ticks, Kind kind, int key, Tally& tall
 
 // One FF5 command.
 void emitFf5Command(Build& build, const Ff5Event& ev,
-                    const Ff5ConvertOptions& options, Tally& tally) {
+                    const Ff5ConvertOptions& options, Tally& tally,
+                    AkaoV3Profile profile) {
   const std::uint8_t a = ev.raw[0];
   const std::uint8_t b = ev.raw[1];
   const std::uint8_t c = ev.raw[2];
@@ -1491,6 +1492,15 @@ void emitFf5Command(Build& build, const Ff5Event& ev,
     case 0xFD:
     case 0xFE:
     case 0xFF:
+      // SD2 SPLITS $FC..$FF (docs/133 §2.4): $FC LoopRestart and $FD IgnoreMasterVolumeByProgram
+      // are NOT ends and emit nothing (the walk already followed the control flow; the master-volume
+      // exemption has no FF7 equivalent). Only $F2/$FE/$FF end the track.
+      if (profile == AkaoV3Profile::Sd2 && (ev.opcode == 0xFC || ev.opcode == 0xFD)) {
+        tally.bump(ev.opcode == 0xFC
+                       ? "$FC SD2 LoopRestart emits nothing: the walk modelled the loop"
+                       : "$FD SD2 IgnoreMasterVolumeByProgram dropped: no FF7 equivalent");
+        break;
+      }
       // A slide still buffered when the track ENDS has no following note-like event to make it a slur, so
       // it is emitted as a slide BEFORE the End -- an 0xA4 after an End is unreachable bytes.
       flushPendingSlides(build);
@@ -1535,14 +1545,33 @@ void emitFf5Command(Build& build, const Ff5Event& ev,
     case 0xF5: {  // EchoVolume — FF5's EVOL 0..127 scaled ONTO the player's full-wet range, as FF4's
                   // $D4 does. The old `{a >> 1, 0}` peaked at 63 of 10240 = 0.6% wet: a reverb the user
                   // could not hear.
+      // SD2: THE DRIVER NO-OPS THIS COMMAND (VGMTrans AkaoSnesSeq.cpp:354; docs/133 §2.4). The
+      // operand is still consumed by the walk; emitting a reverb cue from a command that changes
+      // nothing on the real hardware would invent an effect the game does not have.
+      if (profile == AkaoV3Profile::Sd2) {
+        tally.bump("$F5 echo volume is a NO-OP in the SD2 driver; no reverb cue emitted");
+        break;
+      }
       const unsigned depth = static_cast<unsigned>(a) * chip::kPsxReverbDepthFullWet / 127u;
       build.pushRaw(0xEA, Category::Control, "ReverbDepth",
                     {static_cast<std::uint8_t>(depth & 0xFF),
                      static_cast<std::uint8_t>((depth >> 8) & 0xFF)});
       break;
     }
-    case 0xF6: tally.bump("$F6 echo volume fade dropped: FF7 has no reverb fade"); break;
-    case 0xF7: tally.bump("$F7 echo feedback/FIR dropped: the FIR has no FF7 equivalent"); break;
+    case 0xF6:
+      if (profile == AkaoV3Profile::Sd2) {
+        tally.bump("$F6 echo volume fade is a NO-OP in the SD2 driver");
+      } else {
+        tally.bump("$F6 echo volume fade dropped: FF7 has no reverb fade");
+      }
+      break;
+    case 0xF7:
+      if (profile == AkaoV3Profile::Sd2) {
+        tally.bump("$F7 echo feedback/FIR is a NO-OP in the SD2 driver");
+      } else {
+        tally.bump("$F7 echo feedback/FIR dropped: the FIR has no FF7 equivalent");
+      }
+      break;
 
     case 0xF8: build.pushRaw(0xA3, Category::Control, "Volume",
                              {static_cast<std::uint8_t>(a >> 1)}); break;
@@ -2042,9 +2071,14 @@ base::Result<Sequence> convertFf5SongToFf7(const Ff5Song& song,
         // NO `nextSounding` ARGUMENT ANY MORE. It existed to stand in for `$D6`'s missing length, and the
         // driver has a length: operand1 + 1, read out of `$FAC1` by the stepper at `$0AB8`. Passing the note's
         // duration as well would invite the next reader to use it again.
-        emitFf5Command(build, ev, options, tally);
+        emitFf5Command(build, ev, options, tally, song.profile);
         ++ei;
-        if (ev.opcode == 0xF2 || ev.opcode >= 0xFC) break;  // End
+        // End: $F2 everywhere; $FC..$FF on FF5. SD2 ends only at $F2/$FE/$FF ($FC/$FD fall through).
+        if (ev.opcode == 0xF2 ||
+            (song.profile == AkaoV3Profile::Sd2 ? (ev.opcode == 0xFE || ev.opcode == 0xFF)
+                                                : ev.opcode >= 0xFC)) {
+          break;
+        }
         continue;
       }
 

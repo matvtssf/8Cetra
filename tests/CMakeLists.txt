@@ -379,6 +379,16 @@ target_compile_definitions(ff5_decode PRIVATE "AKSEQ_FF5_DIR=\"${CMAKE_SOURCE_DI
 add_test(NAME ff5_decode COMMAND ff5_decode)
 set_tests_properties(ff5_decode PROPERTIES SKIP_RETURN_CODE 3)
 
+# SD2 (AKAO SNES V3-SD2, docs/133): fixture-gated on SD2SNES/, clean SKIP without it.
+add_executable(sd2_decode sd2_decode.cpp)
+target_link_libraries(sd2_decode PRIVATE akseq_core)
+target_compile_options(sd2_decode PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
+target_compile_definitions(sd2_decode PRIVATE
+  "AKSEQ_SD2_DIR=\"${CMAKE_SOURCE_DIR}/SD2SNES\""
+  "AKSEQ_FF5_DIR=\"${CMAKE_SOURCE_DIR}/FF5SNES\"")
+add_test(NAME sd2_decode COMMAND sd2_decode)
+set_tests_properties(sd2_decode PROPERTIES SKIP_RETURN_CODE 3)
+
 # THE FF5 INSTRUMENT / SAMPLE BANK. Answers the question the mapping modal rests on — how a `$EA`
 # program number reaches a sample — and pins the three corrections this project made to its own
 # reading of the FF5 bank: the directory's second field is a LOOP ADDRESS and not a length, the

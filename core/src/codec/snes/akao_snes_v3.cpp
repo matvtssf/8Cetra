@@ -55,6 +55,28 @@ constexpr std::array<std::uint8_t, kFf5CommandCount> kCommandLengths = {
 // page is $1B.
 constexpr std::uint8_t kSampleDirectoryPage = 0x1B;
 
+// SD2's 46 command operand widths (docs/133 §2.2), read out of the corpus at ARAM $1484 —
+// byte-identical in all 69 SD2 fixtures and equal to FF5's table except entry 43 ($FD): 1, not 0.
+constexpr std::array<std::uint8_t, kFf5CommandCount> kSd2CommandLengths = {
+    0x01, 0x02, 0x01, 0x02, 0x02, 0x03, 0x00, 0x03, 0x00, 0x02, 0x00, 0x01, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x00,
+    0x01, 0x00, 0x00, 0x01, 0x02, 0x01, 0x02, 0x02, 0x01, 0x03, 0x02, 0x02, 0x00, 0x01, 0x00,
+    0x00,
+};
+
+// The song-region floor per profile. FF5's songs sit at $1B00+ (docs/44 §2.2); SD2's measured
+// live cursors start at $1A19 (01 Fear of the Heavens) because its sample directory occupies
+// $1900..$19A8 and the song is copied immediately above it. Using FF5's floor on SD2 would reject
+// every track pointer as out of region — measured, not hypothesised.
+constexpr std::uint16_t kSd2SongRegionLow = 0x19B0;
+
+// SD2's instrument-table addresses, read from the load-instr handler's own operands in all 69
+// fixtures (handler at ARAM $0868; tuning $1800, default ADSR $1880, per-slot ADSR $18C0). They
+// are FF5's minus $200, which is the shape of the whole SD2 driver sitting lower in ARAM.
+constexpr std::uint16_t kSd2TuningTable = 0x1800;
+constexpr std::uint16_t kSd2DefaultAdsrTable = 0x1880;
+constexpr std::uint16_t kSd2SlotAdsrTable = 0x18C0;
+
 // The 18-byte signature of the dispatcher at ARAM $0588 (docs/44 §3.3). The three `MOV A,!abs+Y`
 // operands are wildcards: the pattern fixes the SHAPE and the code yields the addresses, which is
 // the difference between locating a table and hard-coding one.
@@ -105,11 +127,19 @@ constexpr std::array<CommandName, 12> kNamedCommands = {{
     {0xF2, "End"},
 }};
 
-[[nodiscard]] const char* commandMnemonic(std::uint8_t opcode) noexcept {
+[[nodiscard]] const char* commandMnemonic(std::uint8_t opcode, AkaoV3Profile profile) noexcept {
   for (const auto& c : kNamedCommands) {
     if (c.opcode == opcode) return c.mnemonic;
   }
-  if (opcode >= 0xFC) return "End";  // $FC..$FF are documented duplicates of End
+  // $FC..$FF are End on FF5; SD2 splits them (docs/133 §2.4): $FC LoopRestart, $FD
+  // IgnoreMasterVolumeByProgram, $FE/$FF End. VGMTrans AkaoSnesSeq.cpp:363-368.
+  if (opcode >= 0xFC) {
+    if (profile == AkaoV3Profile::Sd2) {
+      if (opcode == 0xFC) return "LoopRestart";
+      if (opcode == 0xFD) return "IgnoreMasterVolumeByProgram";
+    }
+    return "End";
+  }
   return "cmd";
 }
 
@@ -205,6 +235,12 @@ constexpr std::uint16_t kSongRegionHigh = 0xD200;
 
 [[nodiscard]] bool inSongRegion(std::uint16_t addr) noexcept {
   return addr >= kSongRegionLow && addr < kSongRegionHigh;
+}
+
+// The same test with an explicit floor, for the walk when the profile moves the song band
+// (SD2's songs sit at $1A19+, below FF5's $1B00 floor — measured over 69 fixtures).
+[[nodiscard]] bool inSongRegion(std::uint16_t addr, std::uint16_t low) noexcept {
+  return addr >= low && addr < kSongRegionHigh;
 }
 
 // ---- THE BOUND A RECOVERED SONG ACTUALLY HAS --------------------------------------------------------
@@ -540,6 +576,17 @@ std::span<const std::uint8_t> ff5DocumentedNoteLengths() noexcept { return kNote
 
 std::span<const std::uint8_t> ff5DocumentedCommandLengths() noexcept { return kCommandLengths; }
 
+std::span<const std::uint8_t> sd2DocumentedCommandLengths() noexcept { return kSd2CommandLengths; }
+
+const char* akaoV3ProfileId(AkaoV3Profile profile) noexcept {
+  return profile == AkaoV3Profile::Sd2 ? "sd2" : "ff5";
+}
+
+const char* akaoV3ProfileName(AkaoV3Profile profile) noexcept {
+  return profile == AkaoV3Profile::Sd2 ? "Seiken Densetsu 2 (AKAO SNES V3-SD2)"
+                                       : "Final Fantasy V (AKAO SNES V3)";
+}
+
 std::span<const std::uint8_t> ff5DocumentedSampleDirectoryPage() noexcept {
   static const std::array<std::uint8_t, 1> page{kSampleDirectoryPage};
   return page;
@@ -650,7 +697,7 @@ std::vector<std::uint8_t> readFf5NoteLengths(const SpcFile& spc, std::uint16_t a
   return out;
 }
 
-Ff5Tables locateFf5Tables(const SpcFile& spc) {
+Ff5Tables locateFf5Tables(const SpcFile& spc, AkaoV3Profile profile) {
   Ff5Tables t;
 
   std::uint16_t low = 0, high = 0, len = 0;
@@ -673,10 +720,19 @@ Ff5Tables locateFf5Tables(const SpcFile& spc) {
         std::all_of(t.handlerAddresses.begin(), t.handlerAddresses.end(),
                     [](std::uint16_t h) { return h >= 0x0200 && h < 0x1900; });
   } else {
-    // Documented fallback (docs/44 §3.3). Recorded in the song's diagnostics by the caller.
-    t.handlerTableAddress = 0x182B;
-    t.commandLengthAddress = 0x1887;
-    t.commandLengths.assign(kCommandLengths.begin(), kCommandLengths.end());
+    // Documented fallback (docs/44 §3.3 for FF5; docs/133 §2.2 for SD2). Recorded in the song's
+    // diagnostics by the caller. The FF5 addresses are the FF5 driver's; SD2's dispatcher sits at
+    // $054E with its tables lower, so the SD2 fallback only supplies the LENGTH TABLE (which the
+    // probe already validated) and leaves the handler addresses at the FF5 documented ones with
+    // `dispatchFromDriver = false` — the caller's diagnostic says the fallback was used.
+    if (profile == AkaoV3Profile::Sd2) {
+      t.commandLengths.assign(kSd2CommandLengths.begin(), kSd2CommandLengths.end());
+      t.commandLengthAddress = 0x1484;
+    } else {
+      t.handlerTableAddress = 0x182B;
+      t.commandLengthAddress = 0x1887;
+      t.commandLengths.assign(kCommandLengths.begin(), kCommandLengths.end());
+    }
   }
 
   // The length table is validated against the driver's known law even on the fallback path: a
@@ -688,10 +744,12 @@ Ff5Tables locateFf5Tables(const SpcFile& spc) {
   }
 
   bool lengthsFromDriver = false;
-  // The duration table's address is established from the code (docs/44 §3.1) and is constant in
-  // the driver region; the value search confirms it.
-  t.noteLengths = readFf5NoteLengths(spc, 0x192F, &lengthsFromDriver);
-  t.noteLengthAddress = lengthsFromDriver ? 0x192F : 0;
+  // The duration table's address is established from the code (docs/44 §3.1 for FF5 at $192F;
+  // docs/133 for SD2 at $152C — the SAME 15 values) and is constant in the driver region; the
+  // value search confirms it.
+  const std::uint16_t noteLenAddr = profile == AkaoV3Profile::Sd2 ? 0x152C : 0x192F;
+  t.noteLengths = readFf5NoteLengths(spc, noteLenAddr, &lengthsFromDriver);
+  t.noteLengthAddress = lengthsFromDriver ? noteLenAddr : 0;
   t.noteLengthFromDriver = lengthsFromDriver;
 
   // docs/44 Q-10: the VALUES are measured, the ORDERING is not. Stated on the struct so no
@@ -745,20 +803,28 @@ std::vector<Ff5SampleDirectoryEntry> readFf5SampleDirectory(const SpcFile& spc) 
   return out;
 }
 
-Ff5InstrumentTables readFf5InstrumentTables(const SpcFile& spc) {
+Ff5InstrumentTables readFf5InstrumentTables(const SpcFile& spc, AkaoV3Profile profile) {
   Ff5InstrumentTables t;
-  // ARAM $1A00, 8 x u16. MEASURED: the leading 16 bytes are identical in all 68 fixtures and the
-  // first differing byte is $1A10. docs/44 §2.5 calls this range "varies" while §2.2's own map
-  // implies constant — the bytes say constant, and that is a finding reported with this task.
+  // THE ADDRESSES ARE THE PROFILE'S. FF5's are $1A00/$1A80/$1AC0 (docs/44 §2.5); SD2's are the
+  // same tables $200 lower — $1800/$1880/$18C0 — read from the load-instr handler's own operands
+  // in all 69 SD2 fixtures (docs/133 §2.3).
+  const std::uint32_t tuningBase = profile == AkaoV3Profile::Sd2 ? kSd2TuningTable : 0x1A00u;
+  const std::uint32_t adsrBase = profile == AkaoV3Profile::Sd2 ? kSd2DefaultAdsrTable : 0x1A80u;
+  const std::uint32_t slotBase = profile == AkaoV3Profile::Sd2 ? kSd2SlotAdsrTable : 0x1AC0u;
+  // ARAM $1A00 (FF5) / $1800 (SD2), 8 x u16. MEASURED: the leading 16 bytes are identical in all
+  // 68 FF5 fixtures and the first differing byte is $1A10. docs/44 §2.5 calls this range "varies"
+  // while §2.2's own map implies constant — the bytes say constant, and that is a finding reported
+  // with this task.
   for (int i = 0; i < 8; ++i) {
-    t.tuning.push_back(rd16(spc.aram, 0x1A00u + 2u * static_cast<std::uint32_t>(i)));
+    t.tuning.push_back(rd16(spc.aram, tuningBase + 2u * static_cast<std::uint32_t>(i)));
   }
-  // ARAM $1A80, 8 x 2 bytes; same measurement, first differing byte $1A90.
+  // ARAM $1A80 (FF5) / $1880 (SD2), 8 x 2 bytes; same measurement, first differing byte $1A90.
   for (int i = 0; i < 8; ++i) {
-    const std::uint32_t a = 0x1A80u + 2u * static_cast<std::uint32_t>(i);
+    const std::uint32_t a = adsrBase + 2u * static_cast<std::uint32_t>(i);
     t.adsr.push_back({spc.aram[a], spc.aram[a + 1]});
   }
-  // ARAM $1AC0, 10 x 2 bytes -- THE PER-INSTRUMENT ENVELOPE TABLE, and the one the driver actually uses.
+  // ARAM $1AC0 (FF5) / $18C0 (SD2), 10 x 2 bytes -- THE PER-INSTRUMENT ENVELOPE TABLE, and the one
+  // the driver actually uses.
   //
   // $1A80 IS A UNIFORM DEFAULT AND $1AC0 IS THE REAL TABLE. That distinction is measured, not inferred:
   //   * $1A80 holds EIGHT IDENTICAL $FF/$E0 entries in every fixture, so it cannot produce the four different
@@ -772,8 +838,11 @@ Ff5InstrumentTables readFf5InstrumentTables(const SpcFile& spc) {
   // The earlier code read only $1A80 and therefore converted ONE envelope for every instrument -- which is the
   // shape of "the ADSR is all messed up", and why the emitted sequence carried a single $B1 operand where the
   // cartridge has four distinct sustain rates.
+  //
+  // SD2's copy at $18C0 has the same shape: ten pairs, varying sustain rates, measured over 69 fixtures
+  // (docs/133 §2.3) — FF5's addresses minus $200, like the rest of the SD2 driver.
   for (int i = 0; i < 10; ++i) {
-    const std::uint32_t a = 0x1AC0u + 2u * static_cast<std::uint32_t>(i);
+    const std::uint32_t a = slotBase + 2u * static_cast<std::uint32_t>(i);
     t.slotAdsr.push_back({spc.aram[a], spc.aram[a + 1]});
   }
   return t;
@@ -890,6 +959,75 @@ Ff5Probe probeFf5Spc(const SpcFile& spc) noexcept {
   } else {
     p.reason = "neither layout recognised";
   }
+  return p;
+}
+
+// ---------------------------------------------------------------------------------------------
+// SD2 probing (docs/133 §2)
+// ---------------------------------------------------------------------------------------------
+
+Sd2Probe probeSd2Spc(const SpcFile& spc) noexcept {
+  Sd2Probe p;
+
+  // The dispatcher's own signature, address-masked exactly as `locateDispatch` does. Both FF5 and
+  // SD2 carry it (SD2 at ARAM $054E, FF5 at $0588 — measured over the two corpora); its operands
+  // name the vcmd length table, and the table's CONTENTS are the discriminator.
+  std::uint16_t low = 0, high = 0, len = 0;
+  if (!locateDispatch(spc, &low, &high, &len)) {
+    p.reason = "no AKAO V3 dispatcher signature in ARAM (SD2/FF5 share it at $054E/$0588)";
+    return p;
+  }
+  p.dispatchAram = 0;  // the match address is not returned by locateDispatch; the table is what matters
+  p.vcmdLengthTableAram = len;
+  if (static_cast<std::uint32_t>(len) + kFf5CommandCount > kSpcAramSize) {
+    p.reason = "the vcmd length table the dispatcher names runs off the end of ARAM";
+    return p;
+  }
+  const auto* tbl = spc.aram.data() + len;
+  const bool matchesSd2 =
+      std::equal(kSd2CommandLengths.begin(), kSd2CommandLengths.end(), tbl);
+  const bool matchesFf5 = std::equal(kCommandLengths.begin(), kCommandLengths.end(), tbl);
+  if (!matchesSd2 && matchesFf5) {
+    p.reason = "the driver's vcmd length table is FF5's, not SD2's (FF5 table at ARAM " + hex4(len) + ")";
+    return p;
+  }
+  if (!matchesSd2 && !matchesFf5) {
+    // An unsupported V3 minor: FFMQ's table is FF5's, so a NEITHER match is Hanjuku-adjacent or
+    // unknown. Refuse by name rather than decode with a near-miss reader (out of scope list).
+    p.isUnsupportedV3Minor = true;
+    p.reason = "an AKAO V3 minor this build does not support (not FF5, not SD2 — FFMQ / Hanjuku "
+               "Hero / unknown); its vcmd length table at ARAM " + hex4(len) +
+               " matches neither profile";
+    return p;
+  }
+
+  // The V3 zero-page track array, with SD2's song-region floor ($19B0 — SD2 songs sit at $1A19+,
+  // measured; FF5's $1B00 floor would reject them all).
+  std::vector<std::uint16_t> distinct;
+  for (int t = 0; t < kFf5TrackCount; ++t) {
+    const std::uint16_t v =
+        rd16(spc.aram, kFf5TrackPointerDp + 2u * static_cast<std::uint32_t>(t));
+    if (inSongRegion(v, kSd2SongRegionLow)) {
+      ++p.zeroPagePointersInSongArea;
+      distinct.push_back(v);
+    }
+  }
+  std::sort(distinct.begin(), distinct.end());
+  distinct.erase(std::unique(distinct.begin(), distinct.end()), distinct.end());
+
+  if (!matchesSd2) {
+    // FF5's table: not SD2. Say so plainly so the caller can try the FF5 probe.
+    p.reason = "the driver's vcmd length table is FF5's at ARAM " + hex4(len);
+    return p;
+  }
+  if (distinct.size() < 2) {
+    p.reason = "SD2 vcmd table present at ARAM " + hex4(len) +
+               ", but the zero-page track array has fewer than two distinct in-region pointers";
+    return p;
+  }
+  p.isSd2 = true;
+  p.reason = "SD2 vcmd length table at ARAM " + hex4(len) +
+             " (differs from FF5's in the $FD entry only) and the V3 zero-page track array is present";
   return p;
 }
 
@@ -1571,15 +1709,23 @@ base::Result<Ff5Song> decodeFf5SpcSong(std::span<const std::uint8_t> spcBytes,
   }
 
   const Ff5Probe probe = probeFf5Spc(spc);
-  if (!probe.isFf5) {
+  if (effective.profile == AkaoV3Profile::Sd2) {
+    // SD2 takes the same walk with SD2's tables and command semantics. The FF5 probe's answer is
+    // still computed above because its REFUSAL reason is useful context, but the authority here is
+    // `probeSd2Spc`: the caller passes Sd2 only after that probe said so.
+    song.profile = AkaoV3Profile::Sd2;
+    song.diagnostics.emplace_back(
+        "profile: Seiken Densetsu 2 (AKAO SNES V3-SD2); $F5/$F6/$F7 are no-ops in this driver "
+        "and $FC/$FD are LoopRestart/IgnoreMasterVolumeByProgram (docs/133)");
+  } else if (!probe.isFf5) {
     base::Error e;
     e.code = base::Code::NoSequence;
     e.detail = "not an FF5 snapshot: " + probe.reason;
     return {{}, e};
   }
 
-  song.tables = locateFf5Tables(spc);
-  song.instruments = readFf5InstrumentTables(spc);
+  song.tables = locateFf5Tables(spc, song.profile);
+  song.instruments = readFf5InstrumentTables(spc, song.profile);
 
   if (!song.tables.dispatchFromDriver) {
     song.diagnostics.emplace_back(
@@ -1789,8 +1935,12 @@ base::Result<Ff5Song> decodeFf5SpcSong(std::span<const std::uint8_t> spcBytes,
   // A track that hits the ceiling is marked and NAMED, so a song that lost one says so instead of looking
   // short.
   constexpr std::uint32_t kTrackNoteBudget = 2048;
+  // THE SONG-REGION FLOOR THIS PROFILE USES. SD2's songs sit at $1A19+ (measured over 69 fixtures),
+  // below FF5's $1B00; using FF5's floor on SD2 rejects every track pointer as out of region.
+  const std::uint16_t songRegionLow =
+      song.profile == AkaoV3Profile::Sd2 ? kSd2SongRegionLow : kSongRegionLow;
   song.diagnostics.emplace_back(
-      "song data region: " + hex4(kSongRegionLow) + ".." + hex4(songDataEnd) +
+      "song data region: " + hex4(songRegionLow) + ".." + hex4(songDataEnd) +
       " (the end is the lowest sample-directory start, reported for reference); a track is truncated if it"
       " accumulates more than " + dec(kTrackNoteBudget) +
       " notes, twice the corpus's busiest real track (1078)");
@@ -1934,7 +2084,7 @@ base::Result<Ff5Song> decodeFf5SpcSong(std::span<const std::uint8_t> spcBytes,
       // so the wide band let a desynced track manufacture twenty thousand notes per track. A track can never
       // legitimately read past the first sample, so crossing that line is the desync and is where the walk
       // now stops.
-      if (!inSongRegion(pc)) {
+      if (!inSongRegion(pc, songRegionLow)) {
         track.stoppedOnUnresolvedJump = true;
         song.unresolvedJumpCount += 1;
         song.diagnostics.emplace_back(
@@ -2032,15 +2182,27 @@ base::Result<Ff5Song> decodeFf5SpcSong(std::span<const std::uint8_t> spcBytes,
         ev.raw[static_cast<std::size_t>(i)] =
             static_cast<std::uint8_t>(spc.aram[(pc + 1 + i) & 0xFFFF]);
       }
-      ev.mnemonic = commandMnemonic(opcode);
+      ev.mnemonic = commandMnemonic(opcode, song.profile);
       track.events.push_back(ev);
       song.commandCounts[opcode] += 1;
 
-      // End: $F2 and the $FC..$FF duplicates.
-      if (opcode == 0xF2 || opcode >= 0xFC) {
+      // End: $F2 everywhere; $FC..$FF are End's duplicates on FF5. SD2 splits them (docs/133):
+      // $FC LoopRestart and $FD IgnoreMasterVolumeByProgram fall through; only $FE/$FF end.
+      if (opcode == 0xF2 ||
+          (song.profile == AkaoV3Profile::Sd2 ? (opcode == 0xFE || opcode == 0xFF)
+                                              : opcode >= 0xFC)) {
         track.reachedEnd = true;
         track.endTick = st.tick;
         break;
+      }
+      if (song.profile == AkaoV3Profile::Sd2 && opcode == 0xFC) {
+        // VGMTrans EVENT_LOOP_RESTART (AkaoSnesSeq.cpp:1132-1139): reset the innermost loop's
+        // break counter, keep the nest level, fall through. Zero operands (the length table's
+        // $FC entry is 0 on both minors).
+        const int level = static_cast<int>(st.loopStack.size()) - 1;
+        if (level >= 0) st.loopBreakCounters[level] = 0;
+        st.pc = static_cast<std::uint16_t>(pc + 1);
+        continue;
       }
 
       if (opcode == 0xFA) {
@@ -2088,7 +2250,7 @@ base::Result<Ff5Song> decodeFf5SpcSong(std::span<const std::uint8_t> spcBytes,
         // kept in docs/44 and simplified here because the guess is no longer needed for any song in the
         // corpus that recovers, which is 66 of 68.
         const std::uint16_t dest = candidateJumpDestination(spc.aram, raw, walkJump, jumpBounds);
-        if (!inSongRegion(dest)) {
+        if (!inSongRegion(dest, songRegionLow)) {
           // Neither reading lands in the song, so this is unresolved, NOT a desync.
           track.stoppedOnUnresolvedJump = true;
           song.unresolvedJumpCount += 1;
@@ -2172,7 +2334,7 @@ base::Result<Ff5Song> decodeFf5SpcSong(std::span<const std::uint8_t> spcBytes,
         // kept in docs/44 and simplified here because the guess is no longer needed for any song in the
         // corpus that recovers, which is 66 of 68.
         const std::uint16_t dest = candidateJumpDestination(spc.aram, raw, walkJump, jumpBounds);
-        if (!inSongRegion(dest)) {
+        if (!inSongRegion(dest, songRegionLow)) {
           track.stoppedOnUnresolvedJump = true;
           song.unresolvedJumpCount += 1;
           break;

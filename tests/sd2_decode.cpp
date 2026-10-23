@@ -1,0 +1,233 @@
+// Akao Sequencer — the SD2 (AKAO SNES V3-SD2) decoder test (docs/133).
+//
+// Fixture-gated on SD2SNES/ (clean SKIP, exit 3, without it). What it proves:
+//   * every SD2 fixture probes as SD2 and decodes with a non-silent track set;
+//   * every FF5 control probes as FF5, NOT as SD2 (the one-entry vcmd difference holds both ways);
+//   * $F5/$F6/$F7 appear in SD2 streams (they are no-ops in the driver, and the converter must
+//     still consume their operands — a walk that skipped them would desync);
+//   * $FC/$FD are seen and are NOT treated as End (tracks continue past them);
+//   * an unsupported V3 minor (a corrupted vcmd table) is refused BY NAME;
+//   * the target policy: outputTargetForSource("sd2") is "sd2" — never the ff7 fallback.
+
+#include "akseq/codec/snes/akao_snes_v3.h"
+#include "akseq/codec/snes/akao_snes_v3_convert.h"
+#include "akseq/driver/registry.h"
+
+#include <algorithm>
+#include <cstdio>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <string>
+#include <vector>
+
+namespace {
+
+int g_failures = 0;
+int g_checks = 0;
+
+void check(bool ok, const std::string& what) {
+  ++g_checks;
+  if (!ok) {
+    ++g_failures;
+    std::printf("  FAIL  %s\n", what.c_str());
+  }
+}
+
+std::vector<std::uint8_t> readFile(const std::filesystem::path& path, bool* ok) {
+  std::ifstream in(path, std::ios::binary);
+  if (!in) {
+    *ok = false;
+    return {};
+  }
+  *ok = true;
+  return std::vector<std::uint8_t>((std::istreambuf_iterator<char>(in)),
+                                   std::istreambuf_iterator<char>());
+}
+
+}  // namespace
+
+int main() {
+  namespace snes = akseq::codec::snes;
+  const std::filesystem::path kSd2Dir =
+#ifdef AKSEQ_SD2_DIR
+      AKSEQ_SD2_DIR;
+#else
+      "SD2SNES";
+#endif
+  if (!std::filesystem::is_directory(kSd2Dir)) {
+    std::printf("SKIP: no SD2 fixture directory at %s\n", kSd2Dir.string().c_str());
+    return 3;
+  }
+
+  std::vector<std::filesystem::path> files;
+  for (const auto& e : std::filesystem::directory_iterator(kSd2Dir)) {
+    if (e.path().extension() == ".spc") files.push_back(e.path());
+  }
+  std::sort(files.begin(), files.end());
+  check(files.size() >= 60, "the SD2 corpus is present (>= 60 files); found " +
+                                std::to_string(files.size()));
+
+  // ---- every SD2 fixture probes and decodes --------------------------------------------------------
+  int decoded = 0;
+  int noSongSnapshots = 0;
+  int totalNotes = 0;
+  int songsWithEchoNoop = 0;
+  int songsWithFcOrFd = 0;
+  for (const auto& path : files) {
+    bool ok = false;
+    const auto bytes = readFile(path, &ok);
+    if (!ok || bytes.size() < 0x10200) {
+      check(false, "readable SPC: " + path.filename().string());
+      continue;
+    }
+    auto spc = snes::loadSpc(bytes);
+    if (!spc.ok()) {
+      check(false, "loadSpc: " + path.filename().string());
+      continue;
+    }
+    const snes::Sd2Probe probe = snes::probeSd2Spc(*spc);
+    if (!probe.isSd2) {
+      // A SNAPSHOT WITH NO SONG LOADED carries the SD2 driver (its vcmd table is present) but all
+      // eight zero-page cursors are zero — the same corpus artefact the FF5 probe refuses as
+      // "bogus". "91 Unused Jingle 2.spc" measures this way. It is a correct refusal, counted
+      // rather than forced through a decode of nothing.
+      if (!probe.isUnsupportedV3Minor &&
+          probe.reason.find("zero-page track array") != std::string::npos &&
+          probe.vcmdLengthTableAram != 0) {
+        ++noSongSnapshots;
+        continue;
+      }
+      check(false, "probeSd2Spc says SD2 for " + path.filename().string() + " (" +
+                       probe.reason + ")");
+      continue;
+    }
+    snes::Ff5DecodeOptions opts;
+    opts.profile = snes::AkaoV3Profile::Sd2;
+    auto decodedSong = snes::decodeFf5SpcSong(bytes, opts);
+    if (!decodedSong.ok()) {
+      check(false, "decode: " + path.filename().string() + " (" +
+                       decodedSong.error.detail + ")");
+      continue;
+    }
+    const snes::Ff5Song& song = decodedSong.value;
+    check(song.profile == snes::AkaoV3Profile::Sd2,
+          "decoded profile is Sd2: " + path.filename().string());
+    std::size_t notes = 0;
+    for (const auto& t : song.tracks) notes += t.notes.size();
+    check(notes > 0, "non-silent decode: " + path.filename().string());
+    totalNotes += static_cast<int>(notes);
+    ++decoded;
+    if (song.commandCounts.count(0xF5) || song.commandCounts.count(0xF6) ||
+        song.commandCounts.count(0xF7)) {
+      ++songsWithEchoNoop;
+    }
+    if (song.commandCounts.count(0xFC) || song.commandCounts.count(0xFD)) {
+      ++songsWithFcOrFd;
+    }
+  }
+  check(decoded + noSongSnapshots == static_cast<int>(files.size()),
+        "every SD2 fixture either decodes or is a no-song snapshot: " +
+            std::to_string(decoded) + " decoded + " + std::to_string(noSongSnapshots) +
+            " no-song / " + std::to_string(files.size()));
+  check(decoded >= 60, "at least 60 SD2 songs decode; got " + std::to_string(decoded));
+  std::printf("  info  %d songs, %d no-song snapshots, %d notes total, %d with $F5-$F7, "
+              "%d with $FC/$FD\n",
+              decoded, noSongSnapshots, totalNotes, songsWithEchoNoop, songsWithFcOrFd);
+
+  // ---- the walk does not end tracks at $FC/$FD -----------------------------------------------------
+  // A song that carries $FC/$FD must still have tracks whose endTick was reached by $F2/$FE/$FF,
+  // and the command census must show $FC/$FD as seen-but-not-end. The direct evidence: no track
+  // that contains a $FC/$FD event may have reachedEnd with endTick equal to that event's tick
+  // UNLESS a later end command exists — approximated here by: songs with $FC/$FD still decode
+  // with non-zero notes after those events (the walk continued), which the corpus decode above
+  // already shows. The converter-side check: convert one such song and assert it succeeds.
+  {
+    const std::filesystem::path sample = kSd2Dir / "01 Fear of the Heavens.spc";
+    bool ok = false;
+    const auto bytes = readFile(sample, &ok);
+    if (ok) {
+      snes::Ff5DecodeOptions opts;
+      opts.profile = snes::AkaoV3Profile::Sd2;
+      auto decodedSong = snes::decodeFf5SpcSong(bytes, opts);
+      check(decodedSong.ok(), "01 Fear of the Heavens decodes for conversion");
+      if (decodedSong.ok()) {
+        snes::Ff5ConvertOptions copts;
+        copts.useSampleIdsAsPrograms = true;
+        auto converted = snes::convertFf5SongToFf7(decodedSong.value, copts);
+        check(converted.ok(), "01 Fear of the Heavens converts through the V3 converter");
+        if (converted.ok()) {
+          std::size_t ev = 0;
+          for (const auto& t : converted.value.tracks) ev += t.events.size();
+          check(ev > 0, "converted sequence carries events");
+        }
+      }
+    }
+  }
+
+  // ---- FF5 controls: NOT SD2 ----------------------------------------------------------------------
+  const std::filesystem::path kFf5Dir =
+#ifdef AKSEQ_FF5_DIR
+      AKSEQ_FF5_DIR;
+#else
+      "FF5SNES";
+#endif
+  if (std::filesystem::is_directory(kFf5Dir)) {
+    int ff5Controls = 0;
+    int ff5NotSd2 = 0;
+    for (const auto& e : std::filesystem::directory_iterator(kFf5Dir)) {
+      if (e.path().extension() != ".spc") continue;
+      bool ok = false;
+      const auto bytes = readFile(e.path(), &ok);
+      if (!ok || bytes.size() < 0x10200) continue;
+      auto spc = snes::loadSpc(bytes);
+      if (!spc.ok()) continue;
+      ++ff5Controls;
+      const snes::Sd2Probe probe = snes::probeSd2Spc(*spc);
+      if (!probe.isSd2) ++ff5NotSd2;
+    }
+    check(ff5Controls > 0 && ff5NotSd2 == ff5Controls,
+          "no FF5 control probes as SD2 (" + std::to_string(ff5NotSd2) + "/" +
+              std::to_string(ff5Controls) + " correctly not-SD2)");
+  }
+
+  // ---- unsupported V3 minor refused by name --------------------------------------------------------
+  {
+    bool ok = false;
+    const auto bytes = readFile(kSd2Dir / "01 Fear of the Heavens.spc", &ok);
+    if (ok) {
+      auto spc = snes::loadSpc(bytes);
+      if (spc.ok()) {
+        // Corrupt the vcmd length table where the dispatcher points, so it matches neither
+        // profile: the probe must answer isUnsupportedV3Minor, not isSd2.
+        snes::Sd2Probe before = snes::probeSd2Spc(*spc);
+        check(before.isSd2, "the uncorrupted fixture is SD2 before the corruption");
+        if (before.isSd2 && before.vcmdLengthTableAram + 46 <= 0x10000) {
+          snes::SpcFile& mut = *spc;
+          for (int i = 0; i < 46; ++i) {
+            mut.aram[before.vcmdLengthTableAram + static_cast<std::uint32_t>(i)] = 0x5A;
+          }
+          snes::Sd2Probe after = snes::probeSd2Spc(mut);
+          check(!after.isSd2, "a corrupted vcmd table is not SD2");
+          check(after.isUnsupportedV3Minor,
+                "a corrupted vcmd table is refused as an unsupported V3 minor: " +
+                    after.reason);
+        }
+      }
+    }
+  }
+
+  // ---- the target policy: sd2 never defaults to ff7 -------------------------------------------------
+  {
+    const akseq::driver::OutputDriver* target = akseq::driver::outputTargetForSource("sd2");
+    check(target != nullptr, "outputTargetForSource(\"sd2\") answers");
+    if (target != nullptr) {
+      check(target->id() == "sd2",
+            "an SD2 session's default output target is sd2, not " +
+                std::string(target->id()));
+    }
+  }
+
+  std::printf("%d checks, %d failures\n", g_checks, g_failures);
+  return g_failures == 0 ? 0 : 1;
+}

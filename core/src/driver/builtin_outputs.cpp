@@ -1064,6 +1064,55 @@ class FfxOutputDriver final : public OutputDriver {
 
 const FfxOutputDriver kFfxOutput;
 
+// =============================================================================
+// PENDING NATIVE WRITERS — SD2 / SD3 / SMRPG (docs/133/134, Target policy)
+// =============================================================================
+//
+// These games' `.spc` output drivers are the Phase C follow-up. Until they land, the target
+// policy requires that the games NEVER default to ff7: an export must say the native writer is
+// pending rather than silently baking through another game's driver. The registry's same-id rule
+// answers `outputTargetForSource("sd2")` with THIS stub, so the session's target is "sd2" and an
+// export attempt reports the pending sentence. When the real writer registers under the same id,
+// the first registration wins and this class is unused.
+class PendingSnesOutputDriver final : public OutputDriver {
+ public:
+  PendingSnesOutputDriver(const char* id, const char* displayName,
+                          config::AkaoVersion version)
+      : id_(id), displayName_(displayName), version_(version) {}
+  [[nodiscard]] std::string_view id() const noexcept override { return id_; }
+  [[nodiscard]] config::AkaoVersion version() const noexcept override { return version_; }
+  [[nodiscard]] config::ChannelAllocation allocation() const noexcept override {
+    return config::ChannelAllocation::OneToOne;
+  }
+  [[nodiscard]] bool wantsDriverBase() const noexcept override { return true; }
+  [[nodiscard]] bool canEncode(const OutputRequest&) const noexcept override {
+    // NEVER. The writer does not exist; `encode`'s refusal is the user-visible answer.
+    return false;
+  }
+  [[nodiscard]] base::Result<OutputResult> encode(const OutputRequest&) const override {
+    OutputResult result;
+    const std::string reason = std::string(displayName_) +
+                               " targets its own native `.spc` writer, which is PENDING (Phase C); "
+                               "no implicit fallback driver was used — pick an explicit cross-target "
+                               "to convert elsewhere";
+    result.report.diagnostics.push_back(reason);
+    return {.value = std::move(result),
+            .error = {.code = base::Code::UnsupportedValue, .detail = reason}};
+  }
+
+ private:
+  const char* id_;
+  const char* displayName_;
+  config::AkaoVersion version_;
+};
+
+const PendingSnesOutputDriver kSd2PendingOutput{"sd2", "Seiken Densetsu 2",
+                                                config::AkaoVersion::SnesV3};
+const PendingSnesOutputDriver kSd3PendingOutput{"sd3", "Seiken Densetsu 3",
+                                                config::AkaoVersion::SuzukiSnes};
+const PendingSnesOutputDriver kSmrpgPendingOutput{"smrpg", "Super Mario RPG",
+                                                  config::AkaoVersion::SuzukiSnes};
+
 }  // namespace
 
 std::span<const OutputDriver* const> builtinOutputDrivers() noexcept {
@@ -1077,9 +1126,14 @@ std::span<const OutputDriver* const> builtinOutputDrivers() noexcept {
   // The N-SPC writers close the list (docs/132 section 1): an `actraiser`/`actraiser2`/`smw`
   // source targets its own writer through the same-id rule, never FF7 — the user's 2026-10-22
   // ruling as registry data.
+  // The pending SD2/Suzuki stubs close the list (docs/133/134): `sd2`/`sd3`/`smrpg` resolve to
+  // themselves through the same-id rule — never ff7 — and an export through them reports the
+  // native writer as pending.
   static const OutputDriver* const kOutputs[] = {&kFf7Output, &kFf8Output,  &kFf9Output, &kFf4Output,
                                                  &kFf5Output, &kFf6Output,  &kCtOutput, &kFfxOutput,
-                                                 &kActraiserOutput, &kActraiser2Output, &kSmwOutput};
+                                                 &kActraiserOutput, &kActraiser2Output, &kSmwOutput,
+                                                 &kSd2PendingOutput, &kSd3PendingOutput,
+                                                 &kSmrpgPendingOutput};
   return kOutputs;
 }
 

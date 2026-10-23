@@ -142,6 +142,11 @@ enum class AkaoVersion : std::uint8_t {
   // ("input drivers must target same output target if it exists ... NOT FF7 by default"). The
   // landed model carries the N-SPC bytes (`SourceDriver::NinSnes`).
   NinSpcSpc700 = 42,
+  // SUZUKI SNES (2026-10-23, docs/134): Square's SPC700 driver for Seiken Densetsu 3, Super Mario
+  // RPG and Bahamut Lagoon. NOT an AKAO version in either series (family None) — same status as
+  // N-SPC above: its imported songs carry the model with `SourceDriver::SuzukiSnes` bytes, and each
+  // game targets its own pending native writer rather than ff7.
+  SuzukiSnes = 43,
 };
 
 // WHICH VERSION SERIES A VALUE BELONGS TO. One predicate, so the range comparisons below cannot silently
@@ -176,9 +181,10 @@ enum class AkaoVersionFamily : std::uint8_t {
     case AkaoVersion::NdsSdat:
     case AkaoVersion::SquarePs2:
     case AkaoVersion::NinSpcSpc700:
-      // Not AKAO at all (docs/100-105, docs/118, docs/121, docs/123): their imported songs carry the
-      // FF7-shaped model, so the family predicate answers None and no AKAO capability comparison can
-      // accidentally treat them as AKAO.
+    case AkaoVersion::SuzukiSnes:
+      // Not AKAO at all (docs/100-105, docs/118, docs/121, docs/123, docs/134): their imported
+      // songs carry their own source bytes, so the family predicate answers None and no AKAO
+      // capability comparison can accidentally treat them as AKAO.
       return AkaoVersionFamily::None;
     case AkaoVersion::Unknown:
       break;
@@ -545,6 +551,23 @@ inline constexpr MusicSystemDriver kDrivers[] = {
     {"smw", "driver.title.smw", AkaoVersion::NinSpcSpc700, DriverStatus::Current,
      ChannelAllocation::OneToOne, {8, 64u * 1024u, 8}, false, false},
 
+    // SEIKEN DENSETSU 2 — AKAO SNES V3-SD2 (2026-10-23, docs/133). `Current` because this build
+    // imports and plays its retail `.spc` corpus end to end; its own `.spc` output writer is the
+    // Phase C follow-up, registered as a PENDING stub so the same-id target rule resolves to "sd2"
+    // rather than falling back to ff7 (the target policy: ff7 is never SD2's default). Hardware is
+    // the SPC700's: eight voices, 64 KiB ARAM, eight tracks (the V3 header is eight pointers).
+    {"sd2", "driver.title.sd2", AkaoVersion::SnesV3, DriverStatus::Current,
+     ChannelAllocation::OneToOne, {8, 64u * 1024u, 8}, false, false},
+
+    // SUZUKI SNES FAMILY — Seiken Densetsu 3, Super Mario RPG, Bahamut Lagoon (2026-10-23,
+    // docs/134). One decoder, three game ids because the id is what the Song List and the default
+    // output target talk about. `Current` for sd3/smrpg (corpora present and playable); bahamut is
+    // registered when its fixtures land. Pending writer stubs keep each game targeting itself.
+    {"sd3", "driver.title.sd3", AkaoVersion::SuzukiSnes, DriverStatus::Current,
+     ChannelAllocation::OneToOne, {8, 64u * 1024u, 8}, false, false},
+    {"smrpg", "driver.title.smrpg", AkaoVersion::SuzukiSnes, DriverStatus::Current,
+     ChannelAllocation::OneToOne, {8, 64u * 1024u, 8}, false, false},
+
     // NINTENDO DS — NITRO 2SF / SDAT (2026-10-21, docs/121). Three rows for one decoder, the Sony/TOSE
     // precedent: the id names the GAME because that is what the Song List, the default output target and
     // the user's imports talk about; the decoder is shared and the game is decided structurally (the
@@ -680,6 +703,7 @@ inline constexpr std::string_view kDefaultDriverId = "ff7";
     case AkaoVersion::NdsSdat: return "NDS SDAT/SSEQ";
     case AkaoVersion::SquarePs2: return "SQUARE PS2 (FFX)";
     case AkaoVersion::NinSpcSpc700: return "NINTENDO SPC700 (N-SPC)";
+    case AkaoVersion::SuzukiSnes: return "SUZUKI SPC700";
     case AkaoVersion::Unknown: break;
   }
   return "unknown";
@@ -713,6 +737,7 @@ inline constexpr std::string_view kDefaultDriverId = "ff7";
     case AkaoVersion::NdsSdat: return "NDS SDAT/SSEQ";
     case AkaoVersion::SquarePs2: return "SQUARE PS2 (FFX)";
     case AkaoVersion::NinSpcSpc700: return "NINTENDO SPC700 (N-SPC)";
+    case AkaoVersion::SuzukiSnes: return "SUZUKI SPC700";
     case AkaoVersion::Unknown: break;
   }
   return "unknown";
@@ -755,6 +780,12 @@ inline constexpr SourceOutputTarget kSourceOutputTargets[] = {
     {"actraiser", "actraiser"},
     {"actraiser2", "actraiser2"},
     {"smw", "smw"},
+    // SD2 / SUZUKI TARGET THEIR OWN DRIVERS (docs/133/134 Target policy): the same-id rule answers
+    // once the pending writer stub is registered; these rows keep a table-only reader in agreement
+    // and make the "never ff7" contract data rather than a side effect of registration order.
+    {"sd2", "sd2"},
+    {"sd3", "sd3"},
+    {"smrpg", "smrpg"},
 };
 
 [[nodiscard]] constexpr std::string_view preferredOutputTargetForSource(

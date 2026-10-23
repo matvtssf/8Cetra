@@ -9188,6 +9188,25 @@ struct SnesBankChoice {
       return choice;
     }
   }
+  // THE SLOT-KEYED SNAPSHOT BANK, before the ARAM-address-ordered auto bank: a driver whose songs
+  // address samples by SRCN slot (V3's `$EA` operand IS the slot, as FF5's program==slot rule
+  // states; CT/FF6 the same) needs articulation index == slot or the sequence names the wrong
+  // sample. `buildSnesSpcSlotBankForImport` is exactly that fact from the snapshot's DIR page, and
+  // an SD2 `.spc` (docs/133) reaches it here because no per-game SD2 builder exists.
+  if (!spc.empty()) {
+    std::string spcSlotDetail;
+    auto slotBank = akseq::play::buildSnesSpcSlotBankForImport(spc, &spcSlotDetail);
+    if (slotBank != nullptr && !slotBank->empty()) {
+      choice.bank = std::move(slotBank);
+      choice.autoBuilt = true;
+      choice.detail = std::move(spcSlotDetail);
+      return choice;
+    }
+    if (!spcSlotDetail.empty()) {
+      if (!choice.detail.empty()) choice.detail += "; ";
+      choice.detail += spcSlotDetail;
+    }
+  }
   std::string autoDetail;
   auto autoBank = akseq::play::buildSnesAutoBankForImport(rom, spc, &autoDetail);
   if (autoBank != nullptr && !autoBank->empty()) {
@@ -13061,8 +13080,31 @@ bool MainWindow::openSpcBytes(std::vector<std::uint8_t>& bytes, QString* error,
   // `$2000` shape is — and a file matching neither is refused with a sentence. That refusal is the point:
   // decoding an unknown driver into a plausible-looking score is the failure mode this whole round was
   // written to prevent, and it is invisible from the outside.
+  // ---- AN AKAO V3-SD2 SNAPSHOT: SEIKEN DENSETSU 2 (docs/133) -----------------------------------------
+  //
+  // Probed BEFORE the FF5/FF4 pair because SD2's driver fails FF5's image test (5796 of 5888 bytes
+  // differ) and would otherwise be refused as "not FF4 or FF5". The discriminator is the driver's
+  // own 46-byte vcmd length table (one entry different from FF5's at $FD), located through the
+  // shared V3 dispatcher signature. An unsupported V3 minor (FFMQ/Hanjuku) is refused BY NAME here.
+  akseq::codec::snes::AkaoV3Profile v3Profile = akseq::codec::snes::AkaoV3Profile::Ff5;
+  {
+    const akseq::codec::snes::Sd2Probe sd2 = akseq::codec::snes::probeSd2Spc(spc);
+    if (sd2.isSd2) {
+      v3Profile = akseq::codec::snes::AkaoV3Profile::Sd2;
+    } else if (sd2.isUnsupportedV3Minor) {
+      if (error) {
+        *error = QStringLiteral("%1: %2")
+                     .arg(label.isEmpty() ? QStringLiteral("this image") : label,
+                          QString::fromStdString(sd2.reason));
+      }
+      return false;
+    }
+    // Not SD2: fall through to the FF5/FF4 probes unchanged.
+  }
+
   const akseq::codec::snes::Ff5Probe ff5 = akseq::codec::snes::probeFf5Spc(spc);
-  if (!ff5.isFf5 && !ff5.looksLikeFf4Header) {
+  if (v3Profile != akseq::codec::snes::AkaoV3Profile::Sd2 && !ff5.isFf5 &&
+      !ff5.looksLikeFf4Header) {
     if (error) {
       *error = QStringLiteral("%1 does not look like an FF4 or FF5 sound snapshot (%2)")
                    .arg(label.isEmpty() ? QStringLiteral("this image") : label,
@@ -13083,15 +13125,18 @@ bool MainWindow::openSpcBytes(std::vector<std::uint8_t>& bytes, QString* error,
   //   * the samples are inside the file too: the driver's loaded-sample record table at ARAM $1F00 is the
   //     bank's source (`play::buildFf4SpcBankForImport`).
   // The title is the snapshot's own ID666 field, never a title guessed from a song table.
-  if (!ff5.isFf5) {
+  if (v3Profile != akseq::codec::snes::AkaoV3Profile::Sd2 && !ff5.isFf5) {
     return openFf4Spc(bytes, error, label, fromRom);
   }
 
-  // ---- DECODE FF5 ----------------------------------------------------------------------------------
-  auto decoded = akseq::codec::snes::decodeFf5SpcSong(bytes);
+  // ---- DECODE FF5 OR SD2 (one V3 walk, two profiles) -----------------------------------------------
+  akseq::codec::snes::Ff5DecodeOptions v3DecodeOpts;
+  v3DecodeOpts.profile = v3Profile;
+  auto decoded = akseq::codec::snes::decodeFf5SpcSong(bytes, v3DecodeOpts);
   if (!decoded.ok()) {
     if (error) {
-      *error = QStringLiteral("FF5 decode: %1").arg(QString::fromStdString(decoded.error.detail));
+      *error = QStringLiteral("SNES V3 decode: %1")
+                   .arg(QString::fromStdString(decoded.error.detail));
     }
     return false;
   }
@@ -13103,11 +13148,11 @@ bool MainWindow::openSpcBytes(std::vector<std::uint8_t>& bytes, QString* error,
   // `shell.h` records at length ("an FF4 import showed DRIVER MODE: FINAL FANTASY IV [FUTURE] while the
   // build played it on the PlayStation driver").
   //
-  // THE DRIVER IDENTITY FOR A SNAPSHOT. Only FF5 reaches here -- an FF4 `.spc` was refused just above, so
-  // reaching this line means `ff5.isFf5` -- and without it the Song Info pane reports the EDITING TARGET's
-  // hardware instead: the user saw "PS1 SPU", "ARAM PSX" and a "512 KiB" budget for a Super Famicom game
-  // whose ARAM is 64 KiB. Same defect as the ROM route's, fixed the same way.
-  driverId_ = "ff5";
+  // THE DRIVER IDENTITY FOR A SNAPSHOT. FF5 and SD2 reach here (an FF4 `.spc` went to openFf4Spc);
+  // the profile says which, and without it the Song Info pane reports the EDITING TARGET's
+  // hardware instead: the user saw "PS1 SPU", "ARAM PSX" and a "512 KiB" budget for a Super Famicom
+  // game whose ARAM is 64 KiB. Same defect as the ROM route's, fixed the same way.
+  driverId_ = akseq::codec::snes::akaoV3ProfileId(v3Profile);  // "ff5" or "sd2"
 
   // ---- THE FF7 HOST IMAGE, WHICH THIS PATH NEVER LOADED --------------------------------------------
   //
@@ -13202,7 +13247,8 @@ bool MainWindow::openSpcBytes(std::vector<std::uint8_t>& bytes, QString* error,
   const bool preserveSourceBank = snesToSnes(driverId_, snesOutputTarget);
   snesMappingDecision_ =
       !needsInstrumentMapping
-          ? std::string("skipped: FF5 -> FF5 needs no translation (PASS)")
+          ? std::string("skipped: ") + driverId_ + " -> " + snesOutputTarget +
+                " needs no translation (PASS)"
       : targetIsSnesWriter
           ? std::string("skipped: SNES -> SNES keeps the source game's sample bank (") + driverId_ +
                 " -> " + snesOutputTarget + ")"
@@ -13571,7 +13617,7 @@ bool MainWindow::openSpcBytes(std::vector<std::uint8_t>& bytes, QString* error,
   auto converted = akseq::codec::snes::convertFf5SongToFf7(song, opts);
   if (!converted.ok()) {
     if (error) {
-      *error = QStringLiteral("FF5 convert: %1")
+      *error = QStringLiteral("SNES V3 convert: %1")
                    .arg(QString::fromStdString(converted.error.detail));
     }
     return false;
@@ -13598,7 +13644,8 @@ bool MainWindow::openSpcBytes(std::vector<std::uint8_t>& bytes, QString* error,
     // game's samples are NOT "FF5's sample bank": labelling them that way would be the same wrong-name defect
     // this comment's paragraphs record, one layer further out.
     bankLabel = (bankChoice.autoBuilt ? std::string("game sample bank (auto, ")
-                                      : std::string(driverId_ == "ff5" ? "FF5" : "FF4") + " sample bank (") +
+                                      : std::string(driverId_ == "ff5" ? "FF5" : driverId_ == "sd2" ? "SD2" : "FF4") +
+                                            " sample bank (") +
                 std::to_string(bankOverride->articulationCount()) + " articulation" +
                 (bankOverride->articulationCount() == 1 ? "" : "s") + ")";
   }
@@ -13627,7 +13674,7 @@ bool MainWindow::openSpcBytes(std::vector<std::uint8_t>& bytes, QString* error,
   // `sourceSpcFromRom_` marks as not a real dump, so the export can say so instead of implying it resumes
   // in an emulator). Nothing is copied into a build; it is the user's own document.
   sourceSpcBytes_ = bytes;
-  sourceSpcDriverId_ = "ff5";
+  sourceSpcDriverId_ = akseq::codec::snes::akaoV3ProfileId(v3Profile);
   sourceSpcFromRom_ = fromRom;
   // THE HEX VIEWER'S CONTAINER SOURCE WAS PUBLISHED BEFORE `refreshFromModel` above (docs/89 + docs/108):
   // the notice is composed there from the document kind, and a load that published its document afterwards
