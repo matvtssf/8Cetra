@@ -92,6 +92,18 @@ if(NOT AKSEQ_NO_CHIP)
   set_tests_properties(ffx_import PROPERTIES SKIP_RETURN_CODE 3 TIMEOUT 120)
 endif()
 
+# THE FFX OUTPUT WRITER'S ROUND TRIP (docs/122 §122.2.8): import -> encode through the ffx
+# driver -> parse the exported PSF2 -> re-import -> the oracle plays it. Fixture-gated on
+# FFXPS2/; the oracle half skips (exit 3) when the PSF-SPU tracer is absent.
+add_executable(ffx_export ffx_export.cpp)
+target_link_libraries(ffx_export PRIVATE akseq_core)
+target_compile_options(ffx_export PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
+target_compile_definitions(ffx_export PRIVATE
+  "AKSEQ_FFXPS2_DIR=\"${CMAKE_SOURCE_DIR}/FFXPS2\""
+  "AKSEQ_SPU_TRACE=\"C:/AI_Work/PSF-SPU-Player/source/build/mingw32-release/psf_spu_trace.exe\"")
+add_test(NAME ffx_export COMMAND ffx_export)
+set_tests_properties(ffx_export PROPERTIES SKIP_RETURN_CODE 3 TIMEOUT 180)
+
 add_executable(unit_checks unit_checks.cpp)
 target_link_libraries(unit_checks PRIVATE akseq_core)
 

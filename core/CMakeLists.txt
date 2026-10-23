@@ -153,6 +153,9 @@ src/codec/snes/ff5_rom_songs_data.cpp
   # THE FFX / SQUARE PS2 INPUT DRIVER (docs/123): BGM event walk + WD bank, pure function of the
   # two minipsf2 member spans (the container half lives in src/psf/psf_file.cpp).
   src/codec/ps2/square_ps2_import.cpp
+  # THE FFX / SQUARE PS2 OUTPUT WRITER (docs/122 §122.2.8, the user's 2026-10-21 decision): model
+  # -> BGM + WD + PSF2 container; the driver binary stays user-supplied (ffx.psf2lib beside the export).
+  src/codec/ps2/square_ps2_export.cpp
   # SQUARE SMD/WDS (Xenogears, the engine VGMTrans calls FFT), 2026-10-21. The reference is
   # docs/118-smd-wds-fft-engine.md: the SMD sequence bank, the WDS sample banks, and the measured
   # effect laws that convert the source into the FF7-shaped model.

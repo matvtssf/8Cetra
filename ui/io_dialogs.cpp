@@ -2389,7 +2389,11 @@ QString choosePsfSavePath(QWidget* parent, const QString& sourcePath, const QStr
   // Japanese and could not preselect a name. The reconstruction comment that justified the literal is now
   // obsolete: the catalog keys exist (io.title.exportPsf, io.filter.psf) and are already used by exportPsf.
   QString chosen;
-  const QString filter = fileFilter(locText("io.filter.psf"), QStringLiteral("*.minipsf *.psf"));
+  // The wildcard list carries the PSF2 extensions too: the ffx writer saves a complete
+  // .minipsf2 through this same picker (docs/122 §122.2.8); the default suffix stays
+  // "minipsf" because a suggested name that already ends in .minipsf2 is kept as typed.
+  const QString filter = fileFilter(locText("io.filter.psf"),
+                                    QStringLiteral("*.minipsf *.psf *.minipsf2 *.psf2"));
   if (!chooseSaveFile(parent, locText("io.title.exportPsf"), filter, QStringLiteral("minipsf"), suggested,
                       chosen)) {
     return {};

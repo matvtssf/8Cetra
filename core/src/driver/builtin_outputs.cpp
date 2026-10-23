@@ -19,6 +19,7 @@
 #include "akseq/codec/akao/akao_effect_map.h"
 #include "akseq/codec/akao/akao_ff8_import.h"
 #include "akseq/codec/akao/akao_v3_encode.h"
+#include "akseq/codec/ps2/square_ps2_export.h"  // the ffx PSF2 writer (docs/122 §122.2.8)
 #include "akseq/codec/snes/snes_spc.h"
 #include "akseq/codec/snes/snes_export_base.h"  // which supplied base (if any) the caller handed us
 #include "akseq/play/akao_bank.h"
@@ -26,6 +27,7 @@
 #include "akseq/play/snes_sample_transplant.h"
 #include "akseq/play/streamed_sample_animation.h"
 #include "akseq/play/target_bake.h"
+#include "akseq/psf/psf_file.h"  // FfxOutputDriver::canEncode parses the user's ffx.psf2lib
 
 #include <cstddef>
 #include <cstdint>
@@ -858,6 +860,78 @@ const Ff5OutputDriver kFf5Output;
 const Ff6OutputDriver kFf6Output;
 const CtOutputDriver kCtOutput;
 
+// =============================================================================
+// FFX (Square PS2 / SPU2) — a complete .minipsf2, `_lib=ffx.psf2lib` (docs/122 §122.2.8)
+// =============================================================================
+//
+// The user's 2026-10-21 decision: "FF10 music importing should target its own FF10 output
+// driver and we should be able to export to psf2". The writer emits the BGM sequence, the
+// WD bank and the PSF2 container (codec/ps2/square_ps2_export.cpp — the exact inverse of
+// the input driver's mappings); the DRIVER BINARY is the user's own ffx.psf2lib, which
+// this build never emits or embeds (dossier D9). `driverBase` for this driver is therefore
+// the RAW psf2lib file bytes (not a flattened PS-X EXE — a PSF2 has no program section),
+// validated by parsing it.
+class FfxOutputDriver final : public OutputDriver {
+ public:
+  [[nodiscard]] std::string_view id() const noexcept override { return "ffx"; }
+  [[nodiscard]] config::AkaoVersion version() const noexcept override {
+    return config::AkaoVersion::SquarePs2;
+  }
+  [[nodiscard]] config::ChannelAllocation allocation() const noexcept override {
+    return config::ChannelAllocation::LowestPriority;
+  }
+  [[nodiscard]] bool wantsDriverBase() const noexcept override { return true; }
+
+  [[nodiscard]] bool canEncode(const OutputRequest& request) const noexcept override {
+    if (request.bank == nullptr || request.sequence == nullptr) return false;
+    if (request.bank->samples.empty() || request.bank->articulations.empty()) return false;
+    if (request.driverBase.empty()) return false;
+    const auto parsed = psf::parse(request.driverBase);
+    if (!parsed.ok() || !parsed.value.isPsf2) return false;
+    // The bundle must carry the game's driver module — a random PSF2 (or a song member) is
+    // not a lib.
+    return !parsed.value.psf2File("ffxpatch.irx").empty();
+  }
+
+  [[nodiscard]] base::Result<OutputResult> encode(const OutputRequest& request) const override {
+    OutputResult result;
+    if (!canEncode(request)) {
+      const std::string reason =
+          "FFX output needs your own ffx.psf2lib as the driver base (the PSF2 bundle that "
+          "carries ffxpatch.irx/libsd.irx); none was supplied or it does not parse as that library";
+      result.report.diagnostics.push_back(reason);
+      return {.value = std::move(result),
+              .error = {.code = base::Code::UnsupportedValue, .detail = reason}};
+    }
+    codec::ps2::Psf2EncodeOptions options;
+    options.title = request.title;
+    auto encoded = codec::ps2::encodePsf2Container(*request.sequence, *request.bank, options);
+    if (!encoded.ok()) {
+      result.report.diagnostics.push_back("FFX output: " + encoded.error.detail);
+      return {.value = std::move(result), .error = encoded.error};
+    }
+    result.form = OutputForm::Psf2Container;
+    result.libraryName = "ffx.psf2lib";
+    result.bytes = std::move(encoded.value.file);
+    // The OutputReport counts (docs/83 §the effect-mapping accounting): the mapped control
+    // events are "identity" (same value, target opcode), the tempo period->BPM and the bend
+    // reconstruction are "converted", the reverb-on consumption and any dropped model opcode
+    // are "dropped" with their names carried in the diagnostics the encoder produced.
+    result.report.identity = encoded.value.notesWritten + result.report.identity;
+    result.report.converted = encoded.value.tempoEvents + encoded.value.bendEvents;
+    for (const std::string& line : encoded.value.diagnostics) {
+      result.report.diagnostics.push_back(line);
+      if (line.rfind("square-ps2-out: dropped", 0) == 0 ||
+          line.rfind("square-ps2-out: 0xC2/0xC3", 0) == 0) {
+        ++result.report.dropped;
+      }
+    }
+    return {.value = std::move(result), .error = {}};
+  }
+};
+
+const FfxOutputDriver kFfxOutput;
+
 }  // namespace
 
 std::span<const OutputDriver* const> builtinOutputDrivers() noexcept {
@@ -868,8 +942,8 @@ std::span<const OutputDriver* const> builtinOutputDrivers() noexcept {
   // corresponding output target if it exists"). `ct` joins them for Chrono Trigger's rearranged V4-CT
   // driver: a CT source id ``"ct"`` (the shell sets it from the probe's variant) targets it, and every
   // other id keeps its existing resolution.
-  static const OutputDriver* const kOutputs[] = {&kFf7Output, &kFf8Output, &kFf9Output,
-                                                 &kFf4Output, &kFf5Output, &kFf6Output, &kCtOutput};
+  static const OutputDriver* const kOutputs[] = {&kFf7Output, &kFf8Output,  &kFf9Output, &kFf4Output,
+                                                 &kFf5Output, &kFf6Output,  &kCtOutput, &kFfxOutput};
   return kOutputs;
 }
 

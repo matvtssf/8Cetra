@@ -143,6 +143,35 @@ base::Result<PsfWriteResult> writePsf(const PsfWriteRequest& request) {
       // look like a valid file right up to the first emulator refusing it.
       return fail(Code::UnsupportedValue,
                   "writePsf: an SpcSnapshot output is written by the SPC export path, not as a PSF");
+
+    case OutputForm::Psf2Container: {
+      // The ffx writer's bytes already ARE the complete .minipsf2 (docs/122 §122.2.8): a PSF2
+      // header + reserved-area filesystem + tags. Same pass-through contract as SpcSnapshot,
+      // but this form is a PSF file, so it comes through writePsf; no PSF1 wrapping applies
+      // (a PSF2 has no program section — psf::serialize would refuse the version byte anyway).
+      if (output.libraryName.empty()) {
+        return fail(Code::CorruptHeader,
+                    "writePsf: a Psf2Container output names no library; the file could not play");
+      }
+      if (output.bytes.size() < 16 || output.bytes[0] != 'P' || output.bytes[1] != 'S' ||
+          output.bytes[2] != 'F' || output.bytes[3] != 0x02) {
+        return fail(Code::CorruptHeader,
+                    "writePsf: a Psf2Container output does not start with a PSF2 header");
+      }
+      std::ofstream out(request.outputPath, std::ios::binary | std::ios::trunc);
+      if (!out) return fail(Code::Io, "writePsf: cannot open " + request.outputPath.string());
+      out.write(reinterpret_cast<const char*>(output.bytes.data()),
+                static_cast<std::streamsize>(output.bytes.size()));
+      if (!out) return fail(Code::Io, "writePsf: writing " + request.outputPath.string() + " failed");
+      PsfWriteResult written;
+      written.outputPath = request.outputPath;
+      written.form = OutputForm::Psf2Container;
+      written.report = output.report;
+      written.report.diagnostics.push_back("writePsf: PSF2 container (" +
+                                           std::to_string(output.bytes.size()) +
+                                           " bytes); place it beside your " + output.libraryName);
+      return Result<PsfWriteResult>{std::move(written), Error{}};
+    }
   }
 
   applyTags(container, request.tags);

@@ -5599,9 +5599,15 @@ bool MainWindow::exportPsfInteractive(QString* error) {
         pluginDriver != nullptr &&
         akseq::config::akaoVersionFamily(pluginDriver->version()) ==
             akseq::config::AkaoVersionFamily::Snes;
+    // THE FFX/PS2 WRITER (docs/122 §122.2.8): a COMPLETE .minipsf2 (PSF2 container), not a
+    // MiniPSF overlay — the suggested name carries the format's own extension.
+    const bool psf2Target =
+        pluginDriver != nullptr &&
+        pluginDriver->version() == akseq::config::AkaoVersion::SquarePs2;
     const QString suggested =
         snesTarget ? pluginStem + QStringLiteral("_edited.spc")
-                   : pluginStem + (selfContained ? QStringLiteral("_export.psf")
+                   : psf2Target ? pluginStem + QStringLiteral("_edited.minipsf2")
+                                : pluginStem + (selfContained ? QStringLiteral("_export.psf")
                                                  : QStringLiteral("_export.minipsf"));
     // THE PICKER FOLLOWS THE FORMAT. A `.spc` output is a complete snapshot, so it gets the SPC title,
     // filter and default extension; the PSF picker would offer *.psf/*.minipsf and misname the file.
@@ -5943,6 +5949,13 @@ bool MainWindow::exportPsfWithOutputDriver(const QString& driverId, const QStrin
   // than used and failed.
   const auto baseServesDriver = [&driver](const QString& path) -> bool {
     if (path.isEmpty() || !QFile::exists(path)) return false;
+    // THE FFX BASE IS THE RAW ffx.psf2lib CONTAINER (docs/122 §122.2.8): a PSF2 has no program
+    // section to flatten, so the candidate is parsed directly and must carry ffxpatch.irx.
+    if (driver->version() == akseq::config::AkaoVersion::SquarePs2) {
+      const auto parsed = akseq::psf::parseFile(akseq::ui::songPath(path));
+      return parsed.ok() && parsed.value.isPsf2 &&
+             !parsed.value.psf2File("ffxpatch.irx").empty();
+    }
     auto candidateChain = akseq::psf::loadChain(akseq::ui::songPath(path));
     if (!candidateChain.ok()) return false;
     auto candidateFlat = akseq::psf::flatten(candidateChain.value);
@@ -5966,6 +5979,11 @@ bool MainWindow::exportPsfWithOutputDriver(const QString& driverId, const QStrin
   } else if (driver->version() == akseq::config::AkaoVersion::V3_1) {
     const QString besideSong = QString::fromStdString((songFolder_ / "ff8.psflib").string());
     if (baseServesDriver(besideSong)) basePath = besideSong;
+  } else if (driver->version() == akseq::config::AkaoVersion::SquarePs2) {
+    // THE USUAL CASE FOR FFX: the song's own folder already holds ffx.psf2lib (every FFX set
+    // ships it beside the .minipsf2 files), so the export finds its driver bundle with no dialog.
+    const QString besideSong = QString::fromStdString((songFolder_ / "ffx.psf2lib").string());
+    if (baseServesDriver(besideSong)) basePath = besideSong;
   }
   if (basePath.isEmpty()) {
     basePath = QFileDialog::getOpenFileName(this, uiText("io.title.driverBase"),
@@ -5979,24 +5997,37 @@ bool MainWindow::exportPsfWithOutputDriver(const QString& driverId, const QStrin
   // REMEMBERED, FOR THE NEXT EXPORT — AND ONLY AFTER IT WAS PROVEN TO SERVE THIS DRIVER above.
   outputDriverBasePath_ = basePath;
 
-  auto chain = akseq::psf::loadChain(akseq::ui::songPath(basePath));
-  if (!chain.ok()) {
-    if (error != nullptr) {
-      *error = QStringLiteral("driver base: %1").arg(QString::fromStdString(chain.error.detail));
+  // FFX BASE BYTES ARE THE RAW CONTAINER (docs/122 §122.2.8): a PSF2 has no program section,
+  // so loadChain/flatten would refuse — the file bytes themselves are the driver bundle the
+  // ffx writer validates (canEncode parses ffxpatch.irx out of them).
+  std::vector<std::uint8_t> driverBase;
+  if (driver->version() == akseq::config::AkaoVersion::SquarePs2) {
+    if (!akseq::play::readFileBytes(akseq::ui::songPath(basePath).string(), driverBase) ||
+        driverBase.empty()) {
+      if (error != nullptr) {
+        *error = QStringLiteral("driver base: cannot read %1").arg(basePath);
+      }
+      return false;
     }
-    return false;
-  }
-  auto flat = akseq::psf::flatten(chain.value);
-  if (!flat.ok()) {
-    if (error != nullptr) {
-      *error = QStringLiteral("driver base: %1").arg(QString::fromStdString(flat.error.detail));
+  } else {
+    auto chain = akseq::psf::loadChain(akseq::ui::songPath(basePath));
+    if (!chain.ok()) {
+      if (error != nullptr) {
+        *error = QStringLiteral("driver base: %1").arg(QString::fromStdString(chain.error.detail));
+      }
+      return false;
     }
-    return false;
+    auto flat = akseq::psf::flatten(chain.value);
+    if (!flat.ok()) {
+      if (error != nullptr) {
+        *error = QStringLiteral("driver base: %1").arg(QString::fromStdString(flat.error.detail));
+      }
+      return false;
+    }
+    driverBase = std::move(flat.value.image);
   }
-
   // FF9 wants the 0xF0000 driver prefix; FF8 wants the flattened psflib image it validates against. The
   // driver validates its own requirement through canEncode() below.
-  std::vector<std::uint8_t> driverBase = flat.value.image;
   if (driver->version() == akseq::config::AkaoVersion::V3_2 && driverBase.size() > 0xF0000) {
     driverBase.resize(0xF0000);
   }

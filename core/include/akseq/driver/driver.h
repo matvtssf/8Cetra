@@ -115,6 +115,11 @@ enum class OutputForm : std::uint8_t {
   TextImage = 2,      // a full text image the caller wraps in a PSF header (FF9)
   SpcSnapshot = 3,    // a complete .spc file (header + 64 KiB ARAM + DSP registers), built on the
                       // user's own unedited snapshot; the caller writes the bytes as-is (FF4/FF5/FF6)
+  // A COMPLETE .minipsf2 (PSF2 container with its own filesystem), built by the ffx writer: the
+  // bytes already ARE the file, exactly like SpcSnapshot — writePsf passes them through unchanged.
+  // `libraryName` names the driver bundle the file's `_lib` tag points at (ffx.psf2lib, user-supplied
+  // beside the export; the app never emits Sony/Square code, docs/122 §122.2.8).
+  Psf2Container = 4,
 };
 
 struct OutputRequest {
