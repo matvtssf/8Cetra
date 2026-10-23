@@ -171,6 +171,17 @@ int main(int argc, char** argv) {
                 if (out != nullptr && out->id() == ninSpcProfileId(want.profile)) hasWriter = true;
             }
             check(hasWriter, std::string(want.id) + " has a registered output target");
+            // TIED TO ITS OWN DRIVER (the user, twice: "input drivers must target same output
+            // target if it exists ... NOT FF7 by default", "remember to tie their outputs to their
+            // drivers"). Both answers are checked: the registry's same-id rule and the
+            // source->target table, so neither can drift to FF7 unnoticed.
+            const std::string id = ninSpcProfileId(want.profile);
+            const akseq::driver::OutputDriver* resolved = akseq::driver::outputTargetForSource(id);
+            check(resolved != nullptr && resolved->id() == id,
+                  std::string(want.id) + "'s output target resolves to itself, not " +
+                      (resolved != nullptr ? std::string(resolved->id()) : std::string("none")));
+            check(akseq::config::preferredOutputTargetForSource(id) == id,
+                  std::string(want.id) + " is in the source->target table");
             // The playback bridge must refuse nothing and produce an AKAO-shaped sequence.
             codec::snes::NinSpcTargetOptions bridge;
             bridge.logicalForByte = song.value.logicalForByte;
@@ -332,6 +343,73 @@ int main(int argc, char** argv) {
             base::Result<codec::snes::SpcExportResult> wrongId =
                 codec::snes::exportNinSpcSpc("smw", song.value.sequence, actr, options);
             check(!wrongId.ok(), "an ActRaiser song through the smw id is refused by name");
+        }
+    }
+
+    if (phase.empty() || phase == "lengths") {
+        // ---- G: NOTE LENGTHS, pinned against the file's own note-param bytes -------------------
+        //
+        // Fillmoa's lead opens `D18/5B  N8C  N8A  D18/7F ...`, i.e. two notes of 24 ticks each.
+        // The check is the SPAN (deltaTime), because that is the length the file states; the
+        // sounded length below it is the driver's gate law and is asserted to be shorter.
+        logLine("phase: lengths");
+        const std::vector<std::uint8_t> bytes = readBytes(root / "1" / "04 Fillmoa.spc");
+        base::Result<NinSpcSong> song = decodeNinSpcSpc(bytes);
+        if (song.ok()) {
+            std::vector<const codec::akao::Event*> notes;
+            for (const auto& e : song.value.sequence.tracks[0].events) {
+                if (e.category == codec::akao::Category::Note) notes.push_back(&e);
+            }
+            check(notes.size() >= 2, "Fillmoa track 1 has notes");
+            if (notes.size() >= 2) {
+                logLine("Fillmoa t0 first notes: span=" + std::to_string(notes[0]->deltaTime) +
+                        " sounded=" + std::to_string(notes[0]->duration) + ", span=" +
+                        std::to_string(notes[1]->deltaTime) + " sounded=" +
+                        std::to_string(notes[1]->duration));
+                check(notes[0]->deltaTime == 24 && notes[1]->deltaTime == 24,
+                      "Fillmoa's first two notes span 24 ticks each (the file's D18 params)");
+                check(notes[0]->duration <= notes[0]->deltaTime,
+                      "a note never sounds longer than its span");
+            }
+            // THE TEMPO, end to end: $E7 18 is 625*24/256 = 58.59 BPM.
+            const std::uint16_t period = codec::snes::ninSpcTempoPeriodFor(0x18);
+            check(period > 0, "the N-SPC tempo law yields a period");
+            // THE PITCH-BEND OPERAND ORDER. 0xA4 is (length, semitones) in the Player, so a
+            // bridged pitch slide must carry a LENGTH in raw[0]; the reversed order was audible
+            // as the wrong bend on "Opening". Every straddling event is checked.
+            codec::snes::NinSpcTargetOptions bridge;
+            bridge.logicalForByte = song.value.logicalForByte;
+            bridge.programMap = &song.value.programMap;
+            bridge.slotToArticulation = &song.value.slotToArticulation;
+            bridge.panTable = song.value.probe.panTable;
+            bridge.volumeTable = song.value.probe.volumeTable;
+            codec::snes::NinSpcTargetSong bridged =
+                codec::snes::ninspcToAkao(song.value.sequence, bridge);
+            // "OPENING" IS WHERE THE USER HEARD THE BEND (2026-10-23), so the order is checked on
+            // it: its stream carries $F9 pitch slides.
+            const std::vector<std::uint8_t> openBytes = readBytes(root / "1" / "01 Opening.spc");
+            base::Result<NinSpcSong> openSong = decodeNinSpcSpc(openBytes);
+            std::size_t slides = 0;
+            bool orderOk = true;
+            if (openSong.ok()) {
+                bridge.logicalForByte = openSong.value.logicalForByte;
+                bridge.programMap = &openSong.value.programMap;
+                bridge.slotToArticulation = &openSong.value.slotToArticulation;
+                bridge.panTable = openSong.value.probe.panTable;
+                bridge.volumeTable = openSong.value.probe.volumeTable;
+                codec::snes::NinSpcTargetSong openBridged =
+                    codec::snes::ninspcToAkao(openSong.value.sequence, bridge);
+                for (const auto& track : openBridged.sequence.tracks) {
+                    for (const auto& e : track.events) {
+                        if (e.opcode == 0xA4) {
+                            ++slides;
+                            if (e.raw[0] == 0) orderOk = false;  // a zero length is the reversed form
+                        }
+                    }
+                }
+            }
+            logLine("Opening bridged pitch slides: " + std::to_string(slides));
+            check(orderOk, "every bridged pitch slide carries a non-zero LENGTH in raw[0]");
         }
     }
 

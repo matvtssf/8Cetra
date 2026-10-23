@@ -420,10 +420,15 @@ NinSpcTargetSong ninspcToAkao(const Sequence& landed, const NinSpcTargetOptions&
                             break;
                         case 0x11:  // pitch envelope (to)
                         case 0x12:  // pitch envelope (from)
+                            // 0xA4's operands are (LENGTH, SEMITONES) — the Player reads raw[0] as the
+                            // slide length and raw[1] as a signed semitone target (player.cpp). The
+                            // N-SPC envelope is (delay, length, semitones); the delay is dropped and
+                            // the other two carry over in the target's own order.
                             build.pushRaw(0xA4, Category::Control, "PitchSlide",
-                                          {e.raw[2], static_cast<std::uint8_t>(e.raw[0] + e.raw[1])});
+                                          {e.raw[1], e.raw[2]});
                             result.tally.push_back(
-                                "a pitch envelope became the model's one-shot pitch ramp");
+                                "a pitch envelope became the model's one-shot pitch ramp (its delay "
+                                "is dropped: 0xA4 starts at the event's tick)");
                             break;
                         case 0x13:  // pitch envelope off: the ramp is one-shot already
                             result.tally.push_back("a pitch-envelope-off needs no target event");
@@ -459,11 +464,16 @@ NinSpcTargetSong ninspcToAkao(const Sequence& landed, const NinSpcTargetOptions&
                             if (e.raw[2] != 0) ++firSubstitutions;
                             echoTouched = true;
                             break;
-                        case 0x19:  // pitch slide
+                        case 0x19:  // pitch slide: (delay, length, target note - $80)
+                            // THE OPERAND ORDER WAS REVERSED HERE, which is the user's "Opening has
+                            // a couple of issues with the pitch bend": 0xA4 is (length, semitones),
+                            // so the length is N-SPC's operand 1 and the target's distance from the
+                            // $80 centre is operand 2. The delay has no 0xA4 field and is counted.
                             build.pushRaw(0xA4, Category::Control, "PitchSlide",
-                                          {e.raw[2], e.raw[1]});
+                                          {e.raw[1],
+                                           static_cast<std::uint8_t>(e.raw[2] - 0x80)});
                             result.tally.push_back(
-                                "a pitch slide became the model's pitch ramp");
+                                "a pitch slide became the model's pitch ramp (its delay is dropped)");
                             break;
                         case 0x1a:  // percussion patch base: the decode already resolved slots
                             result.tally.push_back(

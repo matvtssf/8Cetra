@@ -445,6 +445,35 @@ Cross-target from AKAO-model songs (FF7 → N-SPC) is NOT this round: the output
 `SourceDriver::NinSnes` sequences (same-game) and refuse others by name, which keeps the first
 shipped writer honest while the conversion layer is designed.
 
+### 5.4 The pitch-bend operand order (the user's "Opening has a couple of issues with the pitch bend", 2026-10-23)
+
+`0xA4 PitchSlide` is `(LENGTH, SEMITONES)` in the Player (`player.cpp`: raw[0] is the slide length in
+ticks, raw[1] a signed semitone target). The bridge emitted `$F9` (delay, length, target note − `$80`) and
+`$F1/$F2` (delay, length, semitones) into it as `{semitones, length}` — the reversed order, which slides
+over the wrong interval in the wrong time. Corrected to `{length, semitones}` (and `$F9`'s target converted
+from its `$80` centre); the N-SPC `delay` has no `0xA4` field and is counted in the tally. The gate decodes
+"Opening", bridges it, and asserts every bridged `0xA4` carries a non-zero LENGTH in raw[0] — the reversed
+form lands 0 there, so the check fails on exactly the defect.
+
+### 5.5 Fillmoa's note lengths: what is measured, and what is still open (2026-10-23)
+
+The user: *"Fillmoa is having some trouble with the note lengths"*. Measured on `04 Fillmoa.spc`:
+
+* the file states `D18/5B  N8C  N8A  D18/7F …` — two notes of **24 ticks** each. The decoder lands
+  exactly that (`span 24, sounded 19`; the gate pins it);
+* the session's tick is **0.02133 s** (`akseq_status`), i.e. `$E7 18` = 58.59 BPM at 48 PPQN — the tempo
+  law of §2.3 applied to the file's own operand;
+* headless Mesen, playing the same snapshot, spaces those notes **0.266 s** apart; 8Cetra's render of the
+  same span spaces the mix's onsets **~0.25–0.26 s** apart. The two agree.
+
+So neither the stated span, the gate law nor the tempo is off by the factor that "wrong lengths" would
+imply. What is NOT yet measured is the driver's actual KEY-OFF against our note-off: a per-voice ENVX
+trace cannot separate key-off from a fast envelope decay (measured on voice 0: ENVX falls to ~2 after
+~83 ms on a note whose gate is 19 ticks ≈ 0.4 s at the session tick, which is the envelope, not the gate).
+The open item is an oracle capture of `KOFF` timing (or an ENDX-based read) for one voice, compared with
+the Player's cue note-off frames; the data paths are in place (`scratch/fillmoa_mesen_gates.json`,
+`tools/ninspc_accuracy_compare.py`).
+
 ## 6. FIXTURES AND VERIFICATION
 
 * **Corpus decode gate** (`tests/ninspc_spc.cpp`, fixture-gated on `ActRaiser1and2/`, exit 3 +

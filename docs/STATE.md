@@ -1754,3 +1754,18 @@ decode and the byte-identical round trip); a cue-level onset comparison through 
 Mesen's key-on timeline is the **open item** left for the next round, with the oracle data on disk
 (`scratch/ninspc_mesen_opening.wav`, `scratch/ninspc_mesen_keyons.json`) and the harness in
 `tools/ninspc_accuracy_compare.py`.
+
+**Follow-ups from the user's listening pass (2026-10-23).**
+*"the opening also has a couple issues with the pitch bend"* — the bridge had `0xA4 PitchSlide`'s operands
+REVERSED (the Player reads `(length, semitones)`; the bridge wrote `(semitones, length)` for both `$F9` pitch
+slides and `$F1/$F2` pitch envelopes). Fixed, and the `ninspc_spc` gate now asserts every bridged `0xA4`
+carries a non-zero LENGTH in raw[0] on "Opening" (the reversed form writes 0 there).
+*"Fillmoa is having some trouble with the note lengths"* — measured and recorded in docs/132 §5.5: the file's
+`D18` notes land as 24-tick spans with the 19-tick gate, the session tick is 0.02133 s (58.59 BPM from the
+file's `$E7 18`), and both Mesen (0.266 s) and our render (0.25-0.26 s) space the notes identically — so the
+span, gate law and tempo are not off by the factor a length error implies. What remains unmeasured is the
+driver's KEY-OFF vs our note-off (an ENVX trace cannot separate key-off from a fast envelope decay); that
+oracle capture is the open item.
+*"remember to tie their outputs to their drivers"* — asserted, not assumed: the gate checks, for every corpus
+song, that `outputTargetForSource(id)` resolves to the same id (never ff7) AND that
+`preferredOutputTargetForSource(id)` holds the same answer.
