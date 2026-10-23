@@ -992,8 +992,26 @@ Sd2Probe probeSd2Spc(const SpcFile& spc) noexcept {
     return p;
   }
   if (!matchesSd2 && !matchesFf5) {
-    // An unsupported V3 minor: FFMQ's table is FF5's, so a NEITHER match is Hanjuku-adjacent or
-    // unknown. Refuse by name rather than decode with a near-miss reader (out of scope list).
+    // A FOREIGN vcmd table. This is NOT automatically an unsupported V3 MINOR: the dispatcher
+    // signature is shared with V1/V2 (VGMTrans ptnVCmdExecFF4 serves them all), so an FF4
+    // snapshot also reaches here with FF4's own table at $1849 — measured: `--selftest-individual`
+    // case `ff4spc` was refused by an earlier version of this branch that named every mismatch
+    // an unsupported minor. The unsupported-minor claim therefore requires the FF4 header shape
+    // at $2000 to be ABSENT (eight in-range pointers); with it present, this is FF4/V1/V2
+    // territory and the caller falls through to the FF4 path.
+    int ff4Looking = 0;
+    for (int i = 0; i < 8; ++i) {
+      const std::uint16_t v = rd16(spc.aram, 0x2000u + 2u * static_cast<std::uint32_t>(i));
+      if (v >= 0x2000 && v < 0xD200) ++ff4Looking;
+    }
+    if (ff4Looking == 8) {
+      p.reason = "the vcmd length table at ARAM " + hex4(len) +
+                 " is neither FF5's nor SD2's, but ARAM $2000 has FF4's header shape — not an "
+                 "SD2 snapshot";
+      return p;
+    }
+    // An unsupported V3 minor: FFMQ's table is FF5's, so a NEITHER match without FF4's header is
+    // Hanjuku-adjacent or unknown. Refuse by name rather than decode with a near-miss reader.
     p.isUnsupportedV3Minor = true;
     p.reason = "an AKAO V3 minor this build does not support (not FF5, not SD2 — FFMQ / Hanjuku "
                "Hero / unknown); its vcmd length table at ARAM " + hex4(len) +
