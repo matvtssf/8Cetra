@@ -90,13 +90,15 @@ int main() {
   // DS sets end to end and exports them to the FF9 target (docs/121), and because `runningDriver()` refuses
   // a non-Current row, which would report the wrong hardware for a loaded DS song. XG (xgpsx) is the
   // twelfth, added with docs/118.
-  // SEVENTEEN NOW (2026-10-21, the PS2 round): the `ffx` row is the Square PS2/SPU2 input family —
-  // PSF2 containers with a Square BGM + WD bank (docs/122/123). `Current` because this build imports
-  // and plays all 92 FFX fixtures end to end through the registered ffx input driver (tests/ffx_import).
-  Check(currentCount == 17,
-        "seventeen drivers are marked Current: FF7, FF4, FF5, FF6, ct, FF8, FF9, the four PlayStation "
+  // SEVENTEEN (2026-10-21, the PS2 round) BECAME TWENTY when the N-SPC round landed its three
+  // rows (actraiser, actraiser2, smw — commit 3f8843b). The ffx row is the Square PS2/SPU2 input
+  // family — PSF2 containers with a Square BGM + WD bank (docs/122/123). `Current` because this
+  // build imports and plays all 92 FFX fixtures end to end through the registered ffx input
+  // driver (tests/ffx_import).
+  Check(currentCount == 20,
+        "twenty drivers are marked Current: FF7, FF4, FF5, FF6, ct, FF8, FF9, the four PlayStation "
         "non-AKAO sources (ff5psx, ff1psx, ff6psx, ctpsx), xgpsx, the NDS game rows (ctds, ff3ds, "
-        "ff4ds), the general nds row and ffx");
+        "ff4ds), the general nds row, ffx, and the three N-SPC rows (actraiser, actraiser2, smw)");
   Check(driverById("ffx") != nullptr &&
             driverById("ffx")->akaoVersion == akseq::config::AkaoVersion::SquarePs2,
         "the ffx row exists and names the Square PS2 enumerator (not an AKAO version)");

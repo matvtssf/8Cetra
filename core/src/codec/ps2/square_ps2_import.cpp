@@ -545,15 +545,15 @@ codec::psx::Result<PsxImport> importSquarePs2(std::span<const std::uint8_t> bgm,
     sampleSpecs.push_back(spec);
   }
 
-  // Attach each region to its sample. THE WD LOOP FIELD IS NOT USED: measured against the
-  // oracle on 102 In Zanarkand, the region's loop value (0x6D60 on the low piano pair) does
-  // not match the driver's own LSA-SSA delta (0x1C40), and the ADPCM bodies carry NO loop-
-  // start flags (bit 2) — only END (bit 0). That means the FFX driver treats these piano
-  // samples as one-shots and lets the ADSR decay them, which is correct piano behaviour.
-  // Setting a loop from the unmatched region field made the left channel loop a wrong
-  // offset while the right stayed one-shot. So: leave loopOffset 0 and let buildPsxBank's
-  // flag-stream fallback decide — a sample with a real LOOP START flag still loops, and a
-  // piano one-shot stays one-shot. (When several regions share one sample the first wins.)
+  // Attach each region to its sample. THE WD LOOP FIELD IS THE SAMPLE'S SUSTAIN POINT:
+  // measured on 102 In Zanarkand, region 0's loop 0x6D60 sits 28000 bytes into a 28624-byte
+  // sample — a ~25 ms tail, exactly the piano-sustain loop the field exists for. The ADPCM
+  // bodies carry NO LOOP-START flag (bit 2), only END (bit 0) at the very last block, so the
+  // flag-stream fallback returns one-shot and the sample dies at 1.13 s mid-envelope: the
+  // user's "piano gets cut prematurely". (An earlier reading of an oracle LSA delta as
+  // contradicting this was a snapshot of a DIFFERENT voice's sample; the region field is
+  // sample-relative — stereo pairs share the value and each copy lands inside its own body.)
+  // Loop 0 stays 0 (one-shot by intent; flag search runs).
   {
     std::vector<bool> claimed(sampleSpecs.size(), false);
     for (WdRegion& r : regions) {
@@ -565,8 +565,12 @@ codec::psx::Result<PsxImport> importSquarePs2(std::span<const std::uint8_t> bgm,
       r.sampleIndex = it->second;
       if (claimed[static_cast<std::size_t>(it->second)]) continue;
       claimed[static_cast<std::size_t>(it->second)] = true;
-      // loopOffset stays 0: buildPsxBank's psxSampleLoops/findPsxLoopOffset reads the ADPCM
-      // flags, which is what the real driver's LSA tracks (no LOOP START -> one-shot).
+      const PsxSampleSpec& spec = sampleSpecs[static_cast<std::size_t>(it->second)];
+      // Sample-relative: the value IS the offset from the sample start. Must sit inside the
+      // span and be 16-aligned (ADPCM block boundary).
+      if (r.loopOffset > 0 && r.loopOffset < spec.bytes && (r.loopOffset & 0x0Fu) == 0) {
+        sampleSpecs[static_cast<std::size_t>(it->second)].loopOffset = r.loopOffset;
+      }
     }
   }
 
