@@ -1819,9 +1819,14 @@ void Player::applyModulation(std::uint64_t frame) noexcept {
     const auto writePitch = [this](chip::spu::Voice& target, std::uint16_t base, double pitchRatio) {
       const double pitched = static_cast<double>(base) * pitchRatio;
       if (pitchRange_ == PitchRange::WrapSnes) {
-        const std::uint32_t raw = static_cast<std::uint32_t>(pitched < 1.0 ? 1.0 : pitched + 0.5);
-        const std::uint16_t wrapped = static_cast<std::uint16_t>(raw & 0x3FFFu);
-        target.pitch = wrapped == 0 ? 1 : wrapped;
+        // THE 14-BIT REGISTER'S CEILING, NOT ITS WRAP. The S-DSP does mask a 16-bit write to 14 bits, but
+        // the hardware traces for the songs that matter here never reach the mask: `999 Voice of Lavos`'
+        // carrier stays at 1132..15103 and effect 0x00's sweep at 1009..13620, both inside 0x3FFF. Masking an
+        // OVER-RANGE model value therefore invents a discontinuity the hardware does not have - the user heard
+        // it as "the cursor sample ... sounds like the sample pitch wraps again". The ceiling is the addressable
+        // limit; the converter bounds the CT `$C8` slides so a decoded operand cannot drive a normal song into it.
+        target.pitch = static_cast<std::uint16_t>(
+            std::clamp(pitched, 1.0, static_cast<double>(0x3FFF)));
       } else {
         target.pitch = static_cast<std::uint16_t>(std::clamp(pitched, 1.0, 65535.0));
       }
