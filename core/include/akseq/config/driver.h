@@ -229,6 +229,18 @@ struct HardwareProfile {
 inline constexpr HardwareProfile kPs1Profile{"ps1", 24, 1, 512u * 1024u, 44100, {0, 0, 0}, 0};
 inline constexpr HardwareProfile kPs2Profile{"ps2", 48, 2, 2u * 1024u * 1024u, 48000,
                                              {8, 24, 48}, 3};
+// The Super Famicom view: 8 S-DSP voices and 64 KiB of ARAM (the SNES writers' budget rows).
+// Shown by the VU/ARAM system-mode buttons when a SNES-target session is in force.
+inline constexpr HardwareProfile kSfcProfile{"sfc", 8, 1, 64u * 1024u, 32000, {0, 0, 0}, 0};
+
+// The chip word the ARAM pane and the transport show for a profile — the same literal-hardware
+// convention driverChipLabel uses ("PSX"/"SNES/SFC"), three words because the surface now has
+// three system modes (the user's 2026-10-22 request: buttons reading SFC/PSX/PS2).
+[[nodiscard]] constexpr std::string_view hardwareProfileLabel(const HardwareProfile& profile) noexcept {
+  if (profile.id == "ps2") return "PS2";
+  if (profile.id == "sfc") return "SFC";
+  return "PSX";
+}
 
 // One driver's hardware budget. Kept as a struct rather than three loose fields because these three
 // numbers travel together and are compared together.
@@ -574,6 +586,11 @@ inline constexpr std::string_view kDefaultDriverId = "ff7";
 // reach this function through `runningDriver()`; when an NES engine is implemented it will need its own
 // account and its own label, in the same change as its `Current` status.
 [[nodiscard]] constexpr std::string_view driverChipLabel(const MusicSystemDriver& driver) noexcept {
+  // The PS2/SPU2 row (FFX) is a second PlayStation-class chip: 48 voices across two cores and 2 MB of
+  // sample RAM. Its panes say "PS2" rather than "PSX" so a session on the ffx target is never mistaken
+  // for a PS1 one. The budget cannot tell them apart (both clear the 512 KiB PSX floor the default
+  // keys off), so the label keys off the format version.
+  if (driver.akaoVersion == AkaoVersion::SquarePs2) return "PS2";
   return driver.budget.aramBytes >= 512u * 1024u ? "PSX" : "SNES/SFC";
 }
 

@@ -184,25 +184,30 @@ int main() {
     Check(snes == "SNES/SFC", "the SNES trilogy's label is SNES/SFC");
     Check(psx != snes, "the two labels are distinct");
     int labelCount = 0;
-    bool onlyTheTwo = true;
+    bool onlyKnown = true;
     for (const MusicSystemDriver& driver : drivers()) {
       const std::string label(driverChipLabel(driver));
-      if (label != psx && label != snes) onlyTheTwo = false;
+      // THE THIRD WORD IS "PS2" (2026-10-21, the FFX round): the ffx row is a second
+      // PlayStation-class chip whose budget is real and DISTINCT (48 voices, 2 MiB), so its pane
+      // must not read as a PS1 session. Budget alone cannot produce the word -- both PlayStations
+      // clear the 512 KiB floor -- so the label keys off the format version (SquarePs2).
+      if (label != psx && label != snes && label != "PS2") onlyKnown = false;
       if (label == psx) ++labelCount;
     }
-    // ELEVEN OF FIFTEEN DRIVERS, STILL TWO LABELS: ff7/ff8/ff9 share the PlayStation account, ff4/ff5/ff6/ct
-    // the SNES one, and ff1/ff2/ff3 (whose 64 KiB-and-less budget is "not established") fall on the SNES
-    // side rather than inventing a third word. The three NDS rows sit on the PlayStation side and that is a
-    // measured choice, not a conflation: a DS has NO sound RAM (its samples stream from the game's SDAT in
-    // main memory), while this build transcodes the used samples into PSX ADPCM and the Player uploads that
-    // bank into SPU ARAM - so the bytes the pane draws for a DS song ARE PlayStation bytes, and the label
-    // names the budget being drawn (docs/121 §5.4). A third "NDS" label would have to draw a budget this
-    // build does not have.
-    Check(onlyTheTwo, "every driver's chip label is one of exactly two strings");
-    Check(labelCount == 13,
-          "the thirteen PlayStation-budget drivers take the PSX label (FF7/8/9 + the four non-AKAO "
-          "sources + xgpsx + the four NDS rows + ffx, whose 2 MB SPU2 budget is >= 512 KiB so the "
-          "PSX word remains the correct account of the bytes the pane draws)");
+    // TWELVE OF SEVENTEEN DRIVERS TAKE THE PSX WORD: ff7/ff8/ff9 share the PlayStation account,
+    // ff4/ff5/ff6/ct the SNES one, and ff1/ff2/ff3 (whose 64 KiB-and-less budget is "not
+    // established") fall on the SNES side rather than inventing a fourth word. The three NDS rows
+    // sit on the PlayStation side and that is a measured choice, not a conflation: a DS has NO
+    // sound RAM (its samples stream from the game's SDAT in main memory), while this build
+    // transcodes the used samples into PSX ADPCM and the Player uploads that bank into SPU ARAM -
+    // so the bytes the pane draws for a DS song ARE PlayStation bytes, and the label names the
+    // budget being drawn (docs/121 §5.4). The ffx row is the exception that PROVES the rule: its
+    // 2 MB budget would read "PSX" by the old floor test, but the pane draws SPU2 numbers (48
+    // voices, 2 MB) and the user reported the mislabel, so it says "PS2".
+    Check(onlyKnown, "every driver's chip label is one of exactly three strings");
+    Check(labelCount == 12,
+          "the twelve PS1-budget drivers take the PSX label (FF7/8/9 + the four non-AKAO sources + "
+          "xgpsx + the four NDS rows) and ffx is NOT among them");
     // AND WHAT A SESSION ACTUALLY SHOWS. The SNES card in the Open modal imports an FF4 song and stamps
     // `driverId_ = "ff4"` for PROVENANCE, but the song PLAYS through the FF7 engine, so the pane must draw
     // PlayStation numbers and say PSX. That is the whole point of the user's complaint quoted above: the

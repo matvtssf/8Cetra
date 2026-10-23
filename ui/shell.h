@@ -52,6 +52,7 @@
 #include <filesystem>
 #include <array>
 #include <functional>
+#include <optional>
 #include <map>
 #include <string>
 #include <utility>
@@ -132,6 +133,12 @@ class TransportBar : public QWidget {
                          const std::uint16_t* volLevels, const std::uint16_t* fullLevels,
                          int count);
   void setSoundingLevels(std::uint64_t mask, const std::uint16_t* levels, int count);
+  // THE SYSTEM-MODE BUTTONS ON THE STRIP'S RIGHT EDGE (the user, 2026-10-22: buttons reading
+  // SFC / PSX / PS2 modeled on the ADSR/VOL/FULL column, highlighted for the session's hardware).
+  // The handler receives 0=SFC, 1=PSX, 2=PS2; the bar updates its own check-state via
+  // setSystemProfile when the session (or the handler's owner) changes the mode.
+  void setSystemProfileHandler(std::function<void(int)> handler);
+  void setSystemProfile(int mode, int voiceCount);
   // THE SELECTED OUTPUT TARGET'S CHANNEL BUDGET (docs/87 §3). The user's rule: "we should tint the VU meters
   // at the top ... the channel numbers from 9 to 24 should be red" when the target can sound fewer than 24,
   // while the song still plays. `24` is the PlayStation SPU's count; a Super Famicom target reports 8 and the
@@ -266,6 +273,11 @@ class TransportBar : public QWidget {
   QPushButton* vuAdsrBtn_ = nullptr;
   QPushButton* vuVolBtn_ = nullptr;
   QPushButton* vuFullBtn_ = nullptr;
+  // THE SYSTEM-MODE BUTTONS ON THE STRIP'S RIGHT EDGE (SFC / PSX / PS2, the user 2026-10-22):
+  // the same checkable QPushButton column shape as the ADSR/VOL/FULL triple on the left.
+  QPushButton* vuSystemBtns_[3] = {nullptr, nullptr, nullptr};
+  std::function<void(int)> systemProfileHandler_;
+  int systemProfileMode_ = 1;  // PSX until the session says otherwise
   // THE AUDIO RAM PANE, across the top of the ribbon. A class defined in its own header.
   class AramPane* aramPane_ = nullptr;
   // THE FILE PANE, leftmost in the banner. A class defined in shell.cpp, hence the pointer.
@@ -1409,6 +1421,9 @@ class MainWindow : public QMainWindow {
   // the usual preview error then.
   [[nodiscard]] bool previewSpcRow(const std::filesystem::path& path, unsigned sampleRate,
                                    const akseq::config::MusicSystemDriver* targetDriver);
+  // APPLY A SYSTEM-MODE BUTTON PRESS (0=SFC, 1=PSX, 2=PS2): updates the session profile, the strip's
+  // cell count, the ARAM limit/label and the Player's hardware voice ceiling.
+  void applySessionSystemMode(int mode);
   // IS THIS FOLDER-SHEET ROW THE LOADED SONG? A `.spc` row compares the file it came from, everything else
   // compares the display path, which for a PSF IS the file.
   [[nodiscard]] bool isFolderRowCurrent(const std::filesystem::path& path) const;
@@ -1461,6 +1476,11 @@ class MainWindow : public QMainWindow {
   std::filesystem::path songFolder_;
   int railIndex_ = 3;  // Sequencer tab is default
   int snapMode_ = 0;
+  // THE SESSION'S HARDWARE PROFILE VIEW (the user, 2026-10-22): set when a song's SOURCE names one
+  // (an FFX/PS2 import carries kPs2Profile — it plays on 48 voices/2 MB, not on the export target's
+  // hardware); drives the VU cell count, the ARAM limit and label, and the SFC/PSX/PS2 button
+  // highlight. Empty = follow the output driver exactly as before.
+  std::optional<akseq::config::HardwareProfile> sessionProfile_;
   // The last voice mask this transport was given. Kept because the strip repaints only on a CHANGE, so it
   // cannot be read back as a live value — see soundingChannelCount.
   std::uint64_t channelMask_ = 0;

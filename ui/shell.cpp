@@ -1152,6 +1152,24 @@ class SpuChannelStrip : public QWidget {
 
   [[nodiscard]] static constexpr int singleRowWidth() { return 24 * kCellW + 23 * kCellGap + 2; }
 
+  // HOW MANY CELLS THE STRIP DRAWS (the user, 2026-10-22): 8 (SFC), 24 (PSX, the default) or
+  // 48 (PS2 — the two cores as two rows of 24, core 0 above core 1). The system-mode buttons
+  // on the right edge drive this through TransportBar::setSystemProfile.
+  void setCellCount(int count) {
+    const int wanted = (count >= 48) ? 48 : (count <= 8 ? 8 : 24);
+    if (wanted == cellCount_) return;
+    cellCount_ = wanted;
+    if (wanted == 48) {
+      setColumns(24);
+    } else if (wanted == 8) {
+      setColumns(8);
+    } else {
+      setColumns(24);  // 24 follows the width rule (12 or 24) exactly as before
+    }
+    update();
+  }
+  [[nodiscard]] int cellCount() const { return cellCount_; }
+
   void setMode(VuMode mode) {
     if (mode_ == mode) return;
     mode_ = mode;
@@ -1161,7 +1179,10 @@ class SpuChannelStrip : public QWidget {
   [[nodiscard]] VuMode mode() const { return mode_; }
 
   void setColumns(int columns) {
-    const int wanted = columns >= 24 ? 24 : 12;
+    // THE CELL COUNT FORCES THE ARRANGEMENT when it is 8 or 48: PS2 draws two FULL-height rows
+    // of 24 (core 0 / core 1), and the SFC view draws eight cells — neither follows the width
+    // rule the 24-cell PSX view uses.
+    const int wanted = (cellCount_ == 48) ? 24 : (cellCount_ == 8 ? 8 : (columns >= 24 ? 24 : 12));
     // THE ROW'S MINIMUM FOLLOWS THE STRIP'S ACTUAL WIDTH, and that is a fix rather than a tidy-up. This used to
     // be `setMinimumWidth(singleRowWidth() + 34 + 12)` with NO test on how many columns were being drawn, so a
     // TWO-ROW strip (12 columns, 208 px) still demanded the SINGLE-ROW width's 384 px from the pane for ever.
@@ -1174,7 +1195,9 @@ class SpuChannelStrip : public QWidget {
     //
     // THE EARLY RETURN BELOW MOVES AFTER THIS: a resize that keeps 24 columns as 24 must still re-apply the
     // minimum, because the pane's minimum is per arrangement and survives every mode change otherwise.
-    const int w = (wanted >= 24 ? singleRowWidth() : 12 * kCellW + 11 * kCellGap + 2);
+    const int w = (wanted >= 24   ? singleRowWidth()
+                   : wanted == 8  ? (8 * kCellW + 7 * kCellGap + 2)
+                                   : (12 * kCellW + 11 * kCellGap + 2));
     setMinimumWidth(w);
     // Both ends fixed, as before: a strip free to stretch would draw its cells under an axis that no longer
     // matches them, and the column mode is what decides the width, not the space on offer.
@@ -1187,8 +1210,10 @@ class SpuChannelStrip : public QWidget {
       return;
     }
     columns_ = wanted;
-    const int rows = wanted >= 24 ? 1 : 2;
-    const int cellH = (rows == 1) ? kCellH1 : kCellH2;
+    // PS2 (48) draws TWO full-height rows of 24 — not the shortened kCellH2 rows the narrow
+    // 12-column PSX arrangement uses — so the cell height follows the cell count, not the row count.
+    const int rows = (cellCount_ >= 48) ? 2 : (wanted >= 24 ? 1 : 2);
+    const int cellH = (cellCount_ >= 48 || rows == 1) ? kCellH1 : kCellH2;
     const int numH = (rows == 1) ? kNumberH1 : kNumberH2;
     const int h = rows * (cellH + numH + 1) + (rows - 1) * kCellGap + 2;
     setFixedHeight(h);
@@ -1316,9 +1341,14 @@ class SpuChannelStrip : public QWidget {
   }
 
  protected:
-  [[nodiscard]] const std::array<std::uint16_t, 24>& activeLevels() const {    return (mode_ == VuMode::Adsr) ? adsrLevels_
+  // 48, not 24 -- the strip holds BOTH PS2 cores' meters now (kChannels below). The name cannot be
+  // spelled here because kChannels is declared further down the class and a return type is not a
+  // function body, so the two sites must agree by hand; this hard-coded 24 is the regression that
+  // made the PS2 rows unreadable.
+  [[nodiscard]] const std::array<std::uint16_t, 48>& activeLevels() const {
+    return (mode_ == VuMode::Adsr) ? adsrLevels_
            : (mode_ == VuMode::ChannelVolume) ? volLevels_
-           : fullLevels_;
+                                              : fullLevels_;
   }
 
   void paintEvent(QPaintEvent* event) override {
@@ -1326,8 +1356,9 @@ class SpuChannelStrip : public QWidget {
     QPainter p(this);
     p.setRenderHint(QPainter::Antialiasing, true);
     const auto& levels = activeLevels();
-    const int rows = (columns_ >= 24) ? 1 : 2;
-    const int cellH = (rows == 1) ? kCellH1 : kCellH2;
+    // Same arrangement rule as setColumns: PS2 (48) is two full-height rows of 24.
+    const int rows = (cellCount_ >= 48) ? 2 : ((columns_ >= 24) ? 1 : 2);
+    const int cellH = (cellCount_ >= 48 || rows == 1) ? kCellH1 : kCellH2;
     const int numH = (rows == 1) ? kNumberH1 : kNumberH2;
     const int rowStride = cellH + numH + 1 + kCellGap;
 
@@ -1335,7 +1366,7 @@ class SpuChannelStrip : public QWidget {
     numFont.setPixelSize(7);
     numFont.setWeight(QFont::DemiBold);
 
-    for (std::size_t i = 0; i < kChannels; ++i) {
+    for (std::size_t i = 0; i < static_cast<std::size_t>(cellCount_); ++i) {
       const int col = static_cast<int>(i) % columns_;
       const int row = static_cast<int>(i) / columns_;
       // INTEGRAL CELL RECTS AND A CLIP PER CELL. The user's report (2026-10-18): "The VU meter has leaking
@@ -1419,7 +1450,9 @@ class SpuChannelStrip : public QWidget {
   }
 
  private:
-  static constexpr std::size_t kChannels = 24;  // the SPU's voice count, per `chip::spu::kVoiceCount`
+  // The PS2 profile's voice count (2 x 24), so the arrays hold both cores' cells; the PSX/SFC
+  // views read the first 24/8 entries exactly as before.
+  static constexpr std::size_t kChannels = 48;
   static constexpr int kVoiceMax = 32767;
   static constexpr int kCellW = 14;
   static constexpr int kCellH1 = 26;
@@ -1430,6 +1463,7 @@ class SpuChannelStrip : public QWidget {
   Theme theme_;
   VuMode mode_ = VuMode::Adsr;
   int columns_ = 0;
+  int cellCount_ = 24;  // 8 (SFC) / 24 (PSX) / 48 (PS2 two rows)
   std::uint64_t mask_ = 0;
   std::array<std::uint16_t, kChannels> adsrLevels_{};
   std::array<std::uint16_t, kChannels> volLevels_{};
@@ -1788,7 +1822,53 @@ TransportBar::TransportBar(const Theme& theme, QWidget* parent) : QWidget(parent
 
   channels_ = new SpuChannelStrip(theme_, channelPane);
   channelRow->addWidget(channels_);
-  channelPane->setMinimumWidth(SpuChannelStrip::singleRowWidth() + 34 + 12);
+  // THE SYSTEM-MODE BUTTONS ON THE STRIP'S RIGHT EDGE (the user, 2026-10-22): SFC / PSX / PS2,
+  // the same checkable QPushButton column shape as the ADSR/VOL/FULL triple on the left —
+  // "modeled off of ADSR/VOL/FULL to say SFC/PSX/PS2 and highlight whichever one's mode it's
+  // in". The click reaches MainWindow::applySessionSystemMode through setSystemProfileHandler.
+  {
+    auto* systemCol = new QVBoxLayout();
+    systemCol->setContentsMargins(0, 0, 0, 0);
+    systemCol->setSpacing(2);
+    auto* systemGroup = new QButtonGroup(this);
+    systemGroup->setExclusive(true);
+    const char* systemLabels[3] = {"SFC", "PSX", "PS2"};
+    const QString systemTips[3] = {
+        QStringLiteral("Super Famicom view: 8 voices, 64 KiB ARAM"),
+        QStringLiteral("PlayStation view: 24 voices, 512 KiB ARAM"),
+        QStringLiteral("PlayStation 2 view: 48 voices (2 cores), 2 MiB ARAM"),
+    };
+    for (int i = 0; i < 3; ++i) {
+      auto* b = new QPushButton(QString::fromLatin1(systemLabels[i]), channelPane);
+      b->setCheckable(true);
+      b->setChecked(i == systemProfileMode_);
+      b->setFixedWidth(30);
+      b->setSizePolicy(QSizePolicy::Preferred, QSizePolicy::Expanding);
+      b->setMinimumHeight(11);
+      b->setToolTip(systemTips[i]);
+      b->setFocusPolicy(Qt::NoFocus);
+      QFont f = b->font();
+      f.setPixelSize(7);
+      f.setBold(true);
+      b->setFont(f);
+      b->setStyleSheet(QStringLiteral(
+          "QPushButton { background: %1; color: %2; border: 1px solid %3; border-radius: 2px; padding: 0px; font-weight: bold; }"
+          "QPushButton:hover { background: %4; color: %5; }"
+          "QPushButton:checked { background: %6; color: %7; border: 1px solid %6; }")
+                            .arg(theme_.windowBg.name(), theme_.textFaint.name(), theme_.border.name(),
+                                 theme_.controlBgHover.name(), theme_.textPrimary.name(),
+                                 theme_.accent.name(), theme_.textPrimary.name()));
+      systemGroup->addButton(b, i);
+      connect(b, &QPushButton::clicked, this, [this, i]() {
+        if (systemProfileHandler_) systemProfileHandler_(i);
+      });
+      systemProfileMode_ = systemProfileMode_;  // keep; setSystemProfile updates the check-state
+      vuSystemBtns_[i] = b;
+      systemCol->addWidget(b);
+    }
+    channelRow->addLayout(systemCol);
+  }
+  channelPane->setMinimumWidth(SpuChannelStrip::singleRowWidth() + 34 + 34 + 12);
 
   aramPane_ = new AramPane(theme_, this);
   aramPane_->setUsage(0, 0, 0, 0, 0);
@@ -2136,6 +2216,9 @@ void MainWindow::buildUi() {
   column->setSpacing(0);
 
   transport_ = new TransportBar(theme_, central);
+  // THE SYSTEM-MODE BUTTONS (the user, 2026-10-22): SFC / PSX / PS2 on the strip's right edge
+  // route to the session profile (an FFX song's PS2 view, or a manual switch back to PSX).
+  transport_->setSystemProfileHandler([this](int mode) { applySessionSystemMode(mode); });
   connect(transport_, &TransportBar::playPauseRequested, this, &MainWindow::transportPlayPause);
   connect(transport_, &TransportBar::stopRequested, this, &MainWindow::transportStop);
   connect(transport_, &TransportBar::rewindRequested, this, &MainWindow::transportRewind);
@@ -2772,17 +2855,19 @@ void MainWindow::buildUi() {
     transport_->setPosition(playback_.displaySeconds(), playback_.totalSeconds(), tick, lastTick_);
     transport_->setTempo(playback_.bpmAtPlayhead());
     transport_->setLoopState(playback_.hasLoop(), playback_.looping());
-    // THE HARDWARE CHANNEL METERS
+    // THE HARDWARE CHANNEL METERS. The count follows the session profile (an FFX song meters
+    // all 48 voices — both cores — the user's 2026-10-22 spec).
     {
-      std::uint16_t adsr[24] = {};
-      std::uint16_t vol[24] = {};
-      std::uint16_t full[24] = {};
-      for (std::size_t v = 0; v < 24; ++v) {
+      const int hwVoices = sessionProfile_ ? static_cast<int>(sessionProfile_->voices) : 24;
+      std::uint16_t adsr[48] = {};
+      std::uint16_t vol[48] = {};
+      std::uint16_t full[48] = {};
+      for (std::size_t v = 0; v < static_cast<std::size_t>(hwVoices); ++v) {
         adsr[v] = playback_.voiceLevel(v);
         vol[v] = playback_.voiceVolLevel(v);
         full[v] = playback_.voiceFullLevel(v);
       }
-      transport_->setSoundingLevels(playback_.soundingVoices(), adsr, vol, full, 24);
+      transport_->setSoundingLevels(playback_.soundingVoices(), adsr, vol, full, hwVoices);
       // WHICH TRACK EACH DYNAMIC CHANNEL IS PLAYING (docs/83 Section 4). Read from the Player's own
       // published allocator state, not from the sequence: a display derived from a different source than
       // the audio is a meter that lies. In OneToOne mode the array is the fixed mapping and the strip
@@ -7203,8 +7288,22 @@ void MainWindow::redoEdit() {
 }
 
 
+void TransportBar::setSystemProfileHandler(std::function<void(int)> handler) {
+  systemProfileHandler_ = std::move(handler);
+}
+
+void TransportBar::setSystemProfile(int mode, int voiceCount) {
+  // The highlight AND the cell count: SFC=8 / PSX=24 / PS2=48 two-row cells (the user's
+  // 2026-10-22 spec — the buttons say which hardware the session is showing).
+  mode = std::clamp(mode, 0, 2);
+  systemProfileMode_ = mode;
+  for (int i = 0; i < 3; ++i) {
+    if (vuSystemBtns_[i] != nullptr) vuSystemBtns_[i]->setChecked(i == mode);
+  }
+  if (channels_ != nullptr) channels_->setCellCount(voiceCount);
+}
+
 void TransportBar::setSoundingVoices(std::uint64_t mask) {
-  // Forwarded to the strip, which owns the painting. The transport does not decode the mask: one widget, one
   // job, and the bit meanings live with the thing that draws them.
   //
   // KEPT HERE TOO, because the strip only repaints when the value CHANGES and this is called every tick — so
@@ -7346,7 +7445,14 @@ void MainWindow::refreshAramPane() {
   // each other and with the driver, and `driverChipLabel` is the registry's single authority for the chip
   // name — so both are taken from the one driver `aramFigures` used, never resolved a second time.
   const akseq::config::MusicSystemDriver& driver = runningDriver();
-  const QString chip = QString::fromLatin1(akseq::config::driverChipLabel(driver));
+  // THE CHIP WORD FOLLOWS THE SESSION PROFILE WHEN ONE IS IN FORCE (an FFX song's ARAM pane must
+  // say PS2, the user's 2026-10-22 report — the limit above is the profile's 2 MB, so the label
+  // and the limit stay one computation).
+  const QString chip =
+      sessionProfile_
+          ? QString::fromUtf8(akseq::config::hardwareProfileLabel(*sessionProfile_).data(),
+                              static_cast<int>(akseq::config::hardwareProfileLabel(*sessionProfile_).size()))
+          : QString::fromLatin1(akseq::config::driverChipLabel(driver));
   transport_->setAramUsage(figures.used, figures.limit, figures.samples, figures.opcodes,
                            figures.driverRuntime, figures.echo, chip);
   // THE LIBRARY TOTAL AND WHAT THE SAMPLE FIGURE IS MADE OF go to the pane's hint, so the two figures are
@@ -7643,7 +7749,25 @@ void MainWindow::pushOutputTargetToDisplays() {
   applyEffectNamesToUi();
   if (transport_ == nullptr) return;
   const akseq::config::MusicSystemDriver& driver = runningDriver();
-  transport_->setChannelBudget(driver.budget.channels);
+  transport_->setChannelBudget(
+      sessionProfile_ ? static_cast<int>(sessionProfile_->voices) : driver.budget.channels);
+  // THE SYSTEM-MODE BUTTONS FOLLOW THE SESSION'S HARDWARE (the user, 2026-10-22: the highlight
+  // is "whichever one's mode it's in based on the hardware of the current output driver used").
+  // A session profile wins when one is in force (an FFX song is PS2; a manual button press is
+  // too); otherwise the running driver's own chip word picks SFC vs PSX.
+  {
+    int mode = 1;  // PSX until something says otherwise
+    if (sessionProfile_) {
+      if (sessionProfile_->id == "ps2") mode = 2;
+      else if (sessionProfile_->id == "sfc") mode = 0;
+    } else if (akseq::config::driverChipLabel(driver) == "SNES/SFC") {
+      mode = 0;
+    }
+    const int voices =
+        sessionProfile_ ? static_cast<int>(sessionProfile_->voices)
+                        : (mode == 0 ? static_cast<int>(driver.budget.channels) : 24);
+    transport_->setSystemProfile(mode, voices);
+  }
   // The ARAM pane's limit IS this driver's maximum, so the figures are recomputed rather than adjusted: the
   // used figure can change with a different bank/chip as well as the limit (a SNES target's samples are not a
   // PlayStation target's), and the pane's colour rule reads the pair.
@@ -7679,8 +7803,12 @@ akseq::edit::LevelTargetFamily levelTargetFamilyForDriver(
   }
 }
 
-unsigned playbackHardwareVoiceCeiling(const std::string&,
+unsigned playbackHardwareVoiceCeiling(const std::string& driverId,
                                       const akseq::config::MusicSystemDriver* target) {
+  // AN FFX SONG PLAYS ON THE PS2 PROFILE (the user, 2026-10-22: "importing FF10 music tries to
+  // play it through FF7's driver by default which is wrong") — 48 voices, not the export
+  // target's 24. The id here is the SOURCE id the session carries (driverId_).
+  if (driverId == "ffx") return akseq::config::kPs2Profile.voices;
   if (target == nullptr) return 0;
   const bool targetIsSnes =
       akseq::config::akaoVersionFamily(target->akaoVersion) == akseq::config::AkaoVersionFamily::Snes;
@@ -7756,6 +7884,31 @@ void MainWindow::applyOutputTarget(const std::string& driverId) {
   if (instruments_ != nullptr) instruments_->setOutputDriverId(driverId);
   // AND THE HARDWARE-LIMIT DISPLAYS FOLLOW THE TARGET (docs/87 §3): channels past a SNES target's 8 turn red
   // in the VU strip and the ARAM readout measures against its 64 KiB, from this one write.
+  pushOutputTargetToDisplays();
+}
+
+// APPLY A SYSTEM-MODE BUTTON PRESS (the user, 2026-10-22: "modeled off of ADSR/VOL/FULL to say
+// SFC/PSX/PS2 and highlight whichever one's mode it's in based on the hardware of the current
+// output driver used"). The three right-edge buttons are a SESSION VIEW, not three output
+// drivers: pressing one re-frames the VU strip (8/24/48 cells), the ARAM limit and label, and
+// the Player's hardware voice ceiling for the next load. The OUTPUT driver stays whatever the
+// song resolved to; the profile is the hardware account the panes draw.
+void MainWindow::applySessionSystemMode(int mode) {
+  mode = std::clamp(mode, 0, 2);
+  const akseq::config::HardwareProfile& profile =
+      mode == 0   ? akseq::config::kSfcProfile
+      : mode == 2 ? akseq::config::kPs2Profile
+                  : akseq::config::kPs1Profile;
+  sessionProfile_ = profile;
+  // The strip's cell count and the button check-state (setSystemProfile is the one write that
+  // owns both, so the highlight cannot drift from the cells).
+  if (transport_ != nullptr) transport_->setSystemProfile(mode, profile.voices);
+  // THE PLAYER'S HARDWARE VOICE CEILING. 0 would mean "no override" (the target's own budget);
+  // every mode names a real count, so the next playback_.load builds the Player with it — the
+  // same timing applyOutputTarget uses for the SNES 8-voice ceiling.
+  playback_.setHardwareVoices(static_cast<unsigned>(profile.voices));
+  // ARAM limit/label and the channel-budget tint both read sessionProfile_, so one refresh
+  // moves all three surfaces together.
   pushOutputTargetToDisplays();
 }
 
@@ -9281,6 +9434,11 @@ void MainWindow::applyPreviewOutputTarget(
                             akseq::config::AkaoVersionFamily::Snes;
   (void)sourceIsSnesNative;  // kept for callers; the S-DSP ceiling is the TARGET's, not the source's
   options.hardwareVoices = targetIsSnes ? static_cast<unsigned>(targetDriver->budget.channels) : 0u;
+  // THE PITCH-RANGE POLICY IS THE OUTPUT DRIVER'S, per the user's 2026-10-22 rule: an S-DSP target must
+  // wrap at the 14-bit register like the hardware, while a PSX/PS2 target keeps the note by using an
+  // octave-up decimated copy instead of clamping. Clamp stays the default for callers that do not set it.
+  options.pitchRange = targetIsSnes ? akseq::play::PitchRange::WrapSnes
+                                    : akseq::play::PitchRange::ExtendSamples;
 }
 
 void MainWindow::applyPreviewTargetEffects(akseq::codec::akao::Sequence& sequence,
@@ -18130,6 +18288,14 @@ bool MainWindow::openSong(const QString& path, QString* error) {
   // dynamic channels) and FF9's reserved-voice cursor are read when the Player is constructed, so this must
   // precede `playback_.load`; it also consumes an explicit Song List / `--output-driver` choice. The panes are
   // refreshed by `refreshFromModel` below, which reads the id this sets.
+  //
+  // THE SESSION'S HARDWARE PROFILE FOLLOWS THE SONG'S SOURCE (the user, 2026-10-22: "importing FF10
+  // music tries to play it through FF7's driver by default which is wrong"). An FFX/PS2 import plays
+  // on kPs2Profile — 48 voices, 2 MB, the PS2 VU/ARAM view — NOT on the export target's hardware;
+  // every other source clears the override and follows the output driver exactly as before.
+  sessionProfile_ = (driverId_ == "ffx")
+                        ? std::make_optional(akseq::config::kPs2Profile)
+                        : std::nullopt;
   applyOutputTarget(outputTarget);
 
   // A bank or device failure is reported, not fatal: the UI still opens, seeks and edits, which is
@@ -19998,7 +20164,11 @@ MainWindow::AramFigures MainWindow::aramFigures() const {
   //    travels with the number so the chip label cannot be read from a second, differently-resolved driver.
   const akseq::config::MusicSystemDriver& driver = runningDriver();
   figures.outputDriverId = driver.id;
-  figures.limit = static_cast<long long>(driver.budget.aramBytes);
+  // THE LIMIT FOLLOWS THE SESSION PROFILE WHEN ONE IS IN FORCE (an FFX song plays on the PS2
+  // profile's 2 MB, and the pane must show that budget rather than the export target's 512 KiB —
+  // the user's 2026-10-22 ARAM report).
+  figures.limit = static_cast<long long>(sessionProfile_ ? sessionProfile_->aramBytes
+                                                        : driver.budget.aramBytes);
   // 2. THE SAMPLES THE LOADED SONG USES, resolved live through the driver's own table.
   aramFillSamples(figures);
   // 3. THE SEQUENCE AND THE ECHO DELAY LINE, both measured.
