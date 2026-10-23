@@ -1550,6 +1550,14 @@ target_link_libraries(conversion_table PRIVATE akseq_chip_test_support)
 target_compile_options(conversion_table PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
 add_test(NAME conversion_table COMMAND conversion_table)
 
+# THE V4 DRIVER'S `$C8` PITCH-TARGET ARITHMETIC (docs/94 section 6C2). Fixture-free: 21 hard-coded
+# interpreter-vs-hardware expected values covering the routine's three branches plus the measured Lavos
+# anchors (5056 / 64256 / 50432), so the test cannot pass on the old ratio-only model.
+add_executable(snes_pitch_target snes_pitch_target.cpp)
+target_link_libraries(snes_pitch_target PRIVATE akseq_core)
+target_compile_options(snes_pitch_target PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
+add_test(NAME snes_pitch_target COMMAND snes_pitch_target)
+
 # CHRONO TRIGGER'S MODIFIED AKAO SNES V4 DRIVER (docs/94). The variant's shared tables, its four changed
 # commands and names, the CT tempo law, and the CT command meanings are fixture-free (a synthetic snapshot
 # is built in memory for both variants, including the FF6 control). The retail CT `.spc` set and cartridge

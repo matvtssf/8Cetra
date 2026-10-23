@@ -218,6 +218,51 @@ std::span<const std::uint8_t> ff6DocumentedNoteLengths() noexcept { return kNote
 std::span<const std::uint8_t> ff6DocumentedCommandLengths() noexcept { return kCommandLengths; }
 std::span<const std::uint16_t> ff6DocumentedPitchTable() noexcept { return kPitchTable; }
 
+std::uint16_t ff6PitchTargetRoutine(int virtualNote, std::uint8_t scaleLow, std::uint8_t scaleHigh,
+                                    std::uint8_t scaleAddend,
+                                    std::span<const std::uint16_t> pitchTable) noexcept {
+  // THE ROUTINE, OPCODE FOR OPCODE, with the SPC700's 8-bit registers and 16-bit accumulator kept
+  // explicit. `$9B` is the scale byte, `$B5/$B6` the 16-bit working value, `$A4` the octave, `$B7/$B8`
+  // the pitch-table entry. The measured listing is in docs/94 section 6C2; the operand-flow traps that
+  // made a hand decode disagree with the hardware by 18 pre-shift units are the ones now spelled out:
+  //  * after the second MUL the code moves the HIGH byte into A and the sum runs through ADDW, so the
+  //    later `MOV A,$B5` sets A only and leaves Y holding that high byte (YA is NOT the low byte);
+  //  * the `$F381+X` (scaleHigh) branch multiplies the HIGH byte of $B5 by scaleHigh and adds the whole
+  //    $B5 word back, it does not use the low byte.
+  if (pitchTable.size() < 12) pitchTable = kPitchTable;  // documented fallback, as elsewhere in this file
+  const int note = virtualNote & 0xFF;
+  const std::uint8_t octave = static_cast<std::uint8_t>(note / 12);
+  const std::uint8_t scale = static_cast<std::uint8_t>(scaleLow + scaleAddend);  // 8-bit ADC
+  const std::uint16_t entry = pitchTable[static_cast<std::size_t>(note % 12)];
+  const std::uint8_t entryLow = static_cast<std::uint8_t>(entry & 0xFF);
+  const std::uint8_t entryHigh = static_cast<std::uint8_t>(entry >> 8);
+
+  // $06DD MUL YA: A = scale, Y = entryHigh -> YA = scale * entryHigh.
+  std::uint16_t ya = static_cast<std::uint16_t>(scale * entryHigh);
+  // $06E0-$06EA: Y = entryLow, A = scale, MUL YA -> A = high(scale*entryLow), Y = 0, ADDW $B5.
+  const std::uint8_t entryLowProductHigh = static_cast<std::uint8_t>((scale * entryLow) >> 8);
+  ya = static_cast<std::uint16_t>(ya + entryLowProductHigh);  // Y after ADDW is ya's high byte
+
+  // $06EC-$06F7: the scaleHigh branch (the third tuning byte). MEASURED shape.
+  if (scaleHigh != 0) {
+    const std::uint8_t highByte = static_cast<std::uint8_t>(ya >> 8);
+    const std::uint8_t productHigh = static_cast<std::uint8_t>((highByte * scaleHigh) >> 8);
+    ya = static_cast<std::uint16_t>(productHigh + ya);
+  }
+
+  // $06FB-$0700: `BBS $9B.7` skips the table-entry add when the scale's bit 7 is SET.
+  if ((scale & 0x80) == 0) ya = static_cast<std::uint16_t>(ya + entry);
+
+  // $0702-$071F: shift by (octave - 4), LEFT for higher octaves and RIGHT for lower, in SIXTEEN BITS.
+  if (octave > 4) {
+    const unsigned steps = static_cast<unsigned>(octave) - 4u;
+    ya = static_cast<std::uint16_t>(steps >= 16 ? 0u : (static_cast<std::uint32_t>(ya) << steps));
+  } else if (octave < 4) {
+    ya = static_cast<std::uint16_t>(ya >> (4u - static_cast<unsigned>(octave)));
+  }
+  return ya;
+}
+
 std::span<const std::uint8_t> ff6CtDocumentedCommandLengths() noexcept { return kCtCommandLengths; }
 
 std::span<const std::uint8_t> ff6DocumentedCommandLengthsForVariant(Ff6Variant variant) noexcept {

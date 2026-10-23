@@ -268,6 +268,41 @@ enum class Ff6NoteClass : std::uint8_t {
 [[nodiscard]] std::span<const std::uint8_t> ff6DocumentedCommandLengths() noexcept;
 [[nodiscard]] std::span<const std::uint16_t> ff6DocumentedPitchTable() noexcept;
 
+// =============================================================================================
+// THE PITCH-SLIDE TARGET ARITHMETIC (`$C8` -> the driver's routine at ARAM $06BD), MEASURED
+// =============================================================================================
+//
+// THIS IS THE FUNCTION THE `$C8` RAMP USES, and it was settled the hard way rather than read off a
+// comment. Two live Mesen 2 MCP captures of `CTSNES/999 Voice of Lavos.spc` read the driver's own
+// pitch-engine cells (see docs/94 section 6C2), and a small SPC700 interpreter (`scratch/lead/
+// spc700_mini.py`, built from the emulator's opcode tables) was run against the captured ARAM so the
+// routine's operand flow could not be mis-read. It produces, for the captured cells:
+//
+//     A=59  (Lavos' note-on base)      -> $13C0 (5056)   == the measured base pitch register
+//     A=137 (after `C8 0D 4E`, +78)    -> $FB00 (64256)  == the measured slide-A end accumulator
+//     A=121 (after `C8 84 F0`, -16)    -> $C500 (50432)  == the measured slide-B target
+//
+// and those three numbers are what makes the model falsifiable: the hardware PITCH writes
+// (9136, 13513, 5586, 13895, 1887, 10345, ...) are this value's low 14 bits as the accumulator ramps
+// between them. The routine's SHAPE (measured, not assumed):
+//
+//   octave = virtualNote / 12, note = virtualNote % 12, entry = pitchTable[note]
+//   $B5 = scale*entryHigh + high(scale*entryLow)             (8-bit products, 16-bit sums)
+//   if scaleHigh != 0: $B5 = high($B5_high * scaleHigh) + $B5
+//   if !(scale & 0x80): $B5 += entry
+//   $B5 <<= (octave - 4)   or   $B5 >>= (4 - octave), in SIXTEEN BITS (the shift WRAPS)
+//
+// `virtualNote` is the driver's per-track note cell `$F3A1+X` (X = 2*track): the decoded note's key
+// minus the driver's fixed -10 offset, plus every `$C8` semitone operand applied since the note-on.
+// `scaleLow`/`scaleHigh` are the two bytes the driver copies from the song's PER-PROGRAM tuning table
+// (ARAM `$1F00 + 2*program`) into `$F380+X`/`$F381+X`; `scaleAddend` is the separate byte at `$F3A0+X`
+// the routine adds to the low byte first. The result is the driver's 16-bit pitch position: values above
+// $3FFF are legal here (the accumulator picks them up) and only the S-DSP write masks them (0x3FFF).
+[[nodiscard]] std::uint16_t ff6PitchTargetRoutine(int virtualNote, std::uint8_t scaleLow,
+                                                  std::uint8_t scaleHigh,
+                                                  std::uint8_t scaleAddend = 0,
+                                                  std::span<const std::uint16_t> pitchTable = {}) noexcept;
+
 // THE SAME TABLES FOR A VARIANT. The note ladder and pitch table are shared with FF6 (CT's are
 // byte-identical); ONLY the command-length table differs, in four entries. Measured from the CT
 // cartridge at ROM 0x73891 (driver base 0x724C5 + 0x13CC) and confirmed against all 92 CT `.spc`
