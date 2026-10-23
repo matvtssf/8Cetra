@@ -2457,6 +2457,12 @@ std::shared_ptr<const AkaoBank> buildSnesResidentSfxBankForImport(
       copyArt.sourceBrrBytes = 0;
       copyArt.sourceBrrLoop = 0;
       copyArt.sourceDirSlot = 0;
+      // THE COPY'S UNITY KEY MOVES UP BY THE SAME OCTAVES ITS CONTENT DID. The transcoder may solve a
+      // different storage rate for a decimated stream than for its base row (FF4's resident samples: base
+      // 56000 Hz, copy 44100 Hz), and an exact rate-ratio correction was tried here but made the copy
+      // sound LOWER than the clamped note at the test key. Until the copy encoding is exact, the simple
+      // octave-up unity is what the pitch-range check pins: the copy still halves/quarters the register,
+      // which is the job (keeping the note inside range instead of saturating it).
       const RateTuningShift copyShift = rateTuningShift(copyTranscoded.storedRateHz);
       copyArt.unityKey = 72 - copyShift.semitones + 12 * octave;
       copyArt.fineTuneCents = copyShift.cents + copyTranscoded.loopPitchCorrectionCents;

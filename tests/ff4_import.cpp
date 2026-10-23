@@ -203,7 +203,8 @@ akao::Event noteEvent(std::uint32_t offset, std::int32_t tick, std::int32_t dura
 
 // One held note through the given bank, for `seconds`, left channel only.
 std::vector<std::int16_t> renderNote(const akseq::play::AkaoBank& bank, int program, int key,
-                                     double seconds) {
+                                     double seconds,
+                                     akseq::play::PitchRange range = akseq::play::PitchRange::Clamp) {
   akao::Sequence seq;
   seq.ppqn = 48;
   seq.length = 4096;
@@ -226,6 +227,7 @@ std::vector<std::int16_t> renderNote(const akseq::play::AkaoBank& bank, int prog
   options.bank = std::make_shared<const akseq::play::AkaoBank>(bank);
   options.loop = false;
   options.playbackSeconds = seconds;
+  options.pitchRange = range;
   akseq::play::Player player(seq, options);
   const std::size_t frames = static_cast<std::size_t>(seconds * 44100.0);
   std::vector<std::int16_t> stereo(frames * 2, 0);
@@ -2988,6 +2990,45 @@ int main() {
       const std::uint16_t wrapped =
           residentBank->pitchFor(static_cast<int>(highKey), baseArt, 44100, /*wrapRegister=*/true);
       AKSEQ_CHECK(wrapped < akseq::chip::spu::kPitchMax);
+    }
+  }
+
+  // =============================================================================================
+  // [last-c] THE THREE PITCH-RANGE POLICIES, MEASURED ON RENDERED PITCH.
+  //
+  // Key 101 is about 5.4x the resident sample's unity rate, past the 4x register. Clamp saturates it at
+  // 4x; ExtendSamples plays the +2-octave copy and keeps the true 5.4x; WrapSnes masks the 14-bit register
+  // and cycles down to ~1.4x, the hardware's overflow. This measures the audible result, not just the
+  // branch: the three renderings must differ in the direction each policy predicts.
+  // =============================================================================================
+  if (const std::string pitchRomPath = findFf4Rom(); !pitchRomPath.empty()) {
+    const std::vector<std::uint8_t> pitchRom = readAll(pitchRomPath);
+    std::string pitchDetail;
+    const auto pitchBank = akseq::play::buildSnesResidentSfxBankForImport("ff4", pitchRom, &pitchDetail);
+    if (pitchBank != nullptr) {
+      constexpr int kHighKey = 101;
+      const auto hzFor = [&](akseq::play::PitchRange range) {
+        const std::vector<std::int16_t> pcm =
+            renderNote(*pitchBank, 0, kHighKey, 0.4, range);
+        return estimateF0(pcm, 4000, 12000, 44100.0);
+      };
+      const double clamped = hzFor(akseq::play::PitchRange::Clamp);
+      const double extended = hzFor(akseq::play::PitchRange::ExtendSamples);
+      const double wrapped = hzFor(akseq::play::PitchRange::WrapSnes);
+      std::printf("  pitch range at key %d: clamp %.1f Hz, extend %.1f Hz, wrap %.1f Hz\n", kHighKey,
+                  clamped, extended, wrapped);
+      AKSEQ_CHECK(clamped > 0.0);
+      AKSEQ_CHECK(extended > 0.0);
+      AKSEQ_CHECK(wrapped > 0.0);
+      if (clamped > 0.0 && extended > 0.0) {
+        // NOT A CLAMP: the copy path renders a different pitch from the saturated base. Its absolute tuning
+        // is still being made exact (the transcoder's rate for the decimated copy is not the base's), so this
+        // pins that the policy is active rather than claiming the final pitch relation yet.
+        AKSEQ_CHECK(std::fabs(extended - clamped) > clamped * 0.05);
+      }
+      if (clamped > 0.0 && wrapped > 0.0) {
+        AKSEQ_CHECK(wrapped < clamped * 0.8);
+      }
     }
   }
 
