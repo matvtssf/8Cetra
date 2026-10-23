@@ -2843,6 +2843,7 @@ void Player::apply(const Cue& cue) noexcept {
           std::size_t artIndex = programOfTrack_[cue.track];
           int noteKey = cue.a;
           if (pitchRange_ == PitchRange::ExtendSamples) {
+            const AkaoArticulation& baseArt = bank_->articulations[artIndex];
             for (int octave = 1; octave <= 2; ++octave) {
               std::size_t copy = bank_->articulations.size();
               for (std::size_t i = 0; i < bank_->articulations.size(); ++i) {
@@ -2854,12 +2855,24 @@ void Player::apply(const Cue& cue) noexcept {
                 }
               }
               if (copy >= bank_->articulations.size()) continue;
-              // THE NOTE KEY DOES NOT MOVE. The copy's content is an octave higher AND its unity key is
-              // raised by the same octave, so key K on the copy sounds at exactly key K on the base (the
-              // register just asks for half/quarter of the pitch). Lowering the key as well would drop the
-              // note a whole octave. Only the articulation changes.
-              if (bank_->pitchFor(noteKey, copy, sampleRate_) < chip::spu::kPitchMax - 1) {
+              // ---- THE COPY'S PLAYING KEY, FROM THE TWO UNITY KEYS ----
+              //
+              // A copy is the base waveform decimated 2^octave, so its recorded rate is not the base's
+              // (measured on FF4's residents: base 56000 Hz, copy 44100 Hz). Its unity key already carries
+              // that rate difference on top of the 12*octave content shift:
+              //     unityCopy - unityBase = 12*octave + 12*log2(baseRate/copyRate)
+              // Playing the copy at the same key is therefore SHARP by the rate term. The spectral-peak
+              // render measured it: key 101 through the clamp is 1574 Hz, through the copy 2676 Hz, where
+              // the true 5.4x pitch is 2125 Hz - sharp by 2^(4.1/12). Removing the rate term
+              //     key - (unityCopy - unityBase - 12*octave)
+              // puts the copy at the base's absolute pitch while its register lands at
+              // baseRegister / 2^octave: range without detuning.
+              const int correctedKey =
+                  noteKey - (static_cast<int>(bank_->articulations[copy].unityKey) -
+                             static_cast<int>(baseArt.unityKey) - 12 * octave);
+              if (bank_->pitchFor(correctedKey, copy, sampleRate_) < chip::spu::kPitchMax - 1) {
                 artIndex = copy;
+                noteKey = correctedKey;
                 break;
               }
             }

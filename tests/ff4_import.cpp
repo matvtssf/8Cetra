@@ -181,6 +181,37 @@ double estimateF0(const std::vector<std::int16_t>& pcm, std::size_t from, std::s
   return rate / refined;
 }
 
+// A SPECTRAL peak, for the pitch-range renders: `estimateF0` is autocorrelation and can lock onto the
+// repetition rate of a tiny looped sample instead of the waveform's fundamental, which made the octave-copy
+// measurement ambiguous. This scans the magnitude spectrum with a Hann window and returns the strongest bin.
+double spectralPeakHz(const std::vector<std::int16_t>& pcm, std::size_t from, std::size_t count,
+                      double rate) {
+  count = std::min<std::size_t>(count, pcm.size() > from ? pcm.size() - from : 0);
+  if (count < 2048) return 0.0;
+  const std::size_t n = std::min<std::size_t>(count, 8192);
+  std::vector<double> window(n);
+  for (std::size_t i = 0; i < n; ++i) {
+    window[i] = static_cast<double>(pcm[from + i]) * (0.5 - 0.5 * std::cos(2.0 * 3.14159265358979323846 * i / (n - 1)));
+  }
+  double bestHz = 0.0;
+  double bestPower = 0.0;
+  for (double hz = 50.0; hz <= 8000.0; hz += 2.0) {
+    const double omega = 2.0 * 3.14159265358979323846 * hz / rate;
+    double re = 0.0;
+    double im = 0.0;
+    for (std::size_t i = 0; i < n; ++i) {
+      re += window[i] * std::cos(omega * i);
+      im -= window[i] * std::sin(omega * i);
+    }
+    const double power = re * re + im * im;
+    if (power > bestPower) {
+      bestPower = power;
+      bestHz = hz;
+    }
+  }
+  return bestHz;
+}
+
 akao::Event makeEvent(std::uint32_t offset, std::uint8_t opcode, std::uint8_t operands,
                       std::int32_t tick, akao::Category category, const char* name) {
   akao::Event e;
@@ -3010,7 +3041,7 @@ int main() {
       const auto hzFor = [&](akseq::play::PitchRange range) {
         const std::vector<std::int16_t> pcm =
             renderNote(*pitchBank, 0, kHighKey, 0.4, range);
-        return estimateF0(pcm, 4000, 12000, 44100.0);
+        return spectralPeakHz(pcm, 4000, 16384, 44100.0);
       };
       const double clamped = hzFor(akseq::play::PitchRange::Clamp);
       const double extended = hzFor(akseq::play::PitchRange::ExtendSamples);
@@ -3034,3 +3065,4 @@ int main() {
 
   return finish("ff4_import");
 }
+
