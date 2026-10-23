@@ -225,6 +225,58 @@ register would pass the S-DSP's 14-bit ceiling (`$0217 × scale >> 8 > $3FFF`) W
 builder folds root key and cents into the articulation's `unityKey`/`fineTuneCents`, which is where
 every other SNES bank in this tree already carries them.
 
+### 2.6a The echo settings, measured ([M], 2026-10-22)
+
+The snapshot's DSP block is the state AT CAPTURE TIME. Both games, all 34 rips:
+
+| register | ActRaiser 1 | ActRaiser 2 | meaning |
+|---|---|---|---|
+| FLG `$6C` | `$00` | `$00` | echo-WRITE bit 5 clear in the capture; NCK 0 |
+| DIR `$5D` | `$2C` → `$2C00` | `$10` → `$1000` | sample directory page |
+| MVOL `$0C` | `$60` | `$47` | master volume (scene level at capture) |
+| EDL `$6D` | `$EF` (low nibble 15) | `$EF` | 15 × 16 ms = **240 ms** delay |
+| EFB `$6E` | `$00` | `$00` | no feedback in the capture |
+| EVOL `$7C`/`$7D` | `$00` / `$02` | `$00` / `$02` | send essentially dry |
+| EON `$4D` | `$7F` | `$7F` | voices 0–6 routed to the echo |
+| FIR | `7F 00 00 00 00 00 00 00` | `0C 21 2B 2B 13 FE F3 F9` | a flat (all-pass-free) curve vs a real comb |
+
+Because the captured FLG has the echo-write bit clear, **the values the song is heard with come from
+its own commands**, and the bridge now applies them in stream order over the captured state:
+
+* `$F5` (echo on): EON mask ← operand 0, EVOL ← operands 1 (L) and 2 (R), enabled ← true. Each
+  track also gets its own `0xC2`/`0xC3` reverb send from ITS bit of the mask.
+* `$F6` (echo off): enabled ← false, mask ← 0.
+* `$F7` (echo parameters): EDL ← operand 0 & `$0F`, EFB ← operand 1 & `$7F`. Operand 2 is a FIR
+  TABLE INDEX, and the coefficients live in driver code the snapshot does not carry — the captured
+  curve is kept and the substitution is counted (never a fabricated one).
+* `$F8` (echo volume fade): applied at its target EVOL; the fade itself is counted (the Player's
+  echo state has no fade lane).
+
+The result is written back onto the bridged sequence's `snesEcho`, so the Player and the N-SPC
+writers use it. `tests/ninspc_spc.cpp` asserts, for every corpus song, that the bridged model
+carries a present, enabled echo with a non-zero EON — the fact that was previously only a tally.
+
+### 2.6b The sample-bank defects this round measured and fixed ([M])
+
+Three faults made the FIRST shipped import sound wrong while its sequence was right — the user's
+report: *"samples are bad but sequence is sounding good"*:
+
+1. **One-shots were skipped.** Their DIR entry has `loop == start`, and the DIR gives no length, so
+   the span was computed as zero bytes and every drum/pluck sample dropped. The end is now found by
+   decoding the BRR chain to its END-flagged block, bounded by the next DIR start.
+2. **Loop-bounded spans truncated looped samples.** The DIR's second word is the LOOP START, not an
+   end address. Bounding the data at it removed the END block from every looped sample, so the
+   END-flag check then skipped ALL of them — leaving only the one-shots. The bound is now the next
+   DIR start, and the loop word carries the loop point.
+3. **A skipped sample shifted every later program.** The decode's program map assumed every slot
+   decoded; the builder now returns `NinSpcBankMaps` (the rows it ACTUALLY appended) and the shell
+   hands those to the bridge, so one undecodable slot cannot move every later program onto the
+   wrong instrument.
+
+Measured on ActRaiser 1 "Opening": before the fixes, 12 melodic + 1 drum row and 43,504 bytes;
+after, **32 melodic + 2 drum rows, 89,600 bytes** of SPU-ADPCM, and the ARAM meter reads 12K/64K
+instead of 10K.
+
 ### 2.6 The Earlier profile (Super Mario World) — fixture-blocked
 
 Differences from Standard [C: `applyEarlierSeqDialect`, Profile.cpp:127-156]:

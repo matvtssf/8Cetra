@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
 
 namespace akseq::codec::snes {
 namespace {
@@ -214,6 +215,20 @@ NinSpcTargetSong ninspcToAkao(const Sequence& landed, const NinSpcTargetOptions&
     out.snesEcho = landed.snesEcho;
     out.tracks.assign(landed.tracks.size(), Track{});
 
+    // ---- THE ECHO STATE, BUILT FROM THE SONG'S OWN COMMANDS (docs/132 section 2.7) --------------
+    //
+    // The snapshot's DSP registers are the state AT CAPTURE TIME, which for every ActRaiser rip
+    // measured here is "echo engaged, ~240 ms delay, dry-ish send": FLG echo bit clear, EDL $EF,
+    // EFB 0, EVOL L/R 0/2, EON $7F, FIR 7F 00.. (ActRaiser 1) or 0C 21 2B 2B 13 FE F3 F9
+    // (ActRaiser 2). The song's own $F5 (EON + EVOL), $F6 (off), $F7 (EDL/EFB/FIR index) and $F8
+    // (EVOL fade) are what actually set the values it is heard with, so the bridge APPLIES them
+    // in stream order to that captured state and hands the Player/export the result. A FIR INDEX
+    // cannot be resolved from the snapshot alone (the coefficient table is driver code); the
+    // captured coefficients are kept and the substitution is counted rather than invented.
+    akao::SnesEchoState echo = landed.snesEcho;
+    bool echoTouched = false;
+    int firSubstitutions = 0;
+
     std::size_t drumsEmitted = 0;
     std::size_t gateGaps = 0;
 
@@ -416,20 +431,33 @@ NinSpcTargetSong ninspcToAkao(const Sequence& landed, const NinSpcTargetOptions&
                         case 0x14:  // tuning: the same /256-semitone law, carried by identity
                             build.pushRaw(0xD8, Category::Control, "Tuning", {e.raw[0]});
                             break;
-                        case 0x15: {  // echo on: THIS track's EON bit decides its send
+                        case 0x15: {  // echo on: EON mask + EVOL L/R
+                            echo.present = true;
+                            echo.enabled = true;
+                            echo.routingMask = e.raw[0];
+                            echo.volume = static_cast<std::uint8_t>(e.raw[1] & 0x7f);
+                            echoTouched = true;
                             const bool thisTrack = t < 8 && (e.raw[0] & (1u << t)) != 0;
                             build.pushRaw(thisTrack ? 0xC2 : 0xC3, Category::Control,
                                           thisTrack ? "ReverbOn" : "ReverbOff", {});
                             break;
                         }
-                        case 0x16:
+                        case 0x16:  // echo off
+                            echo.present = true;
+                            echo.enabled = false;
+                            echo.routingMask = 0;
+                            echoTouched = true;
                             build.pushRaw(0xC3, Category::Control, "ReverbOff", {});
                             break;
-                        case 0x17:  // echo parameters: the snapshot's registers already carry them
-                            result.tally.push_back(
-                                "echo parameters travel in snesEcho (EDL " +
-                                std::to_string(e.raw[0]) + ", EFB " + std::to_string(e.raw[1]) +
-                                ", FIR " + std::to_string(e.raw[2]) + ")");
+                        case 0x17:  // echo parameters: EDL, EFB, FIR index
+                            echo.present = true;
+                            echo.delay = static_cast<std::uint8_t>(e.raw[0] & 0x0f);
+                            echo.feedback = static_cast<std::uint8_t>(e.raw[1] & 0x7f);
+                            // The FIR index selects one of the driver's coefficient tables; the
+                            // snapshot carries only the one in force at capture, so that one stays
+                            // and the substitution is counted (never a fabricated curve).
+                            if (e.raw[2] != 0) ++firSubstitutions;
+                            echoTouched = true;
                             break;
                         case 0x19:  // pitch slide
                             build.pushRaw(0xA4, Category::Control, "PitchSlide",
@@ -444,9 +472,14 @@ NinSpcTargetSong ninspcToAkao(const Sequence& landed, const NinSpcTargetOptions&
                             break;
                         default:
                             break;  // $F8 echo-volume fade and earlier profiles' slots: stated
-                        case 0x18:
+                        case 0x18:  // echo volume fade: applied at its target, counted
+                            echo.present = true;
+                            echo.enabled = true;
+                            echo.volume = static_cast<std::uint8_t>(e.raw[1] & 0x7f);
+                            echoTouched = true;
                             result.tally.push_back(
-                                "an echo volume fade travels in the snapshot's registers");
+                                "an echo volume fade is applied at its target EVOL (the Player's "
+                                "echo has no fade lane)");
                             break;
                     }
                     break;
@@ -487,6 +520,22 @@ NinSpcTargetSong ninspcToAkao(const Sequence& landed, const NinSpcTargetOptions&
         track.reachedEnd = true;
         track.voiceKind = landed.tracks[t].voiceKind;
         if (trackDrums > 0) drumsEmitted += trackDrums;
+    }
+
+    // THE SONG'S ECHO, as its own commands left it.
+    if (echoTouched) {
+        echo.source = "the song's N-SPC echo commands ($F5/$F6/$F7/$F8) applied to the snapshot's "
+                      "captured DSP state";
+        out.snesEcho = echo;
+        char line[240];
+        std::snprintf(line, sizeof line,
+                      "echo: enabled=%d EON=$%02X EDL=%d (%d ms) EFB=%d EVOL=%d FIR kept from the "
+                      "snapshot%s",
+                      echo.enabled ? 1 : 0, echo.routingMask, echo.delay, echo.delay * 16,
+                      echo.feedback, echo.volume,
+                      firSubstitutions > 0 ? " (a $F7 FIR index cannot be resolved from a "
+                                             "snapshot; counted)" : "");
+        result.tally.push_back(line);
     }
 
     result.sequence.noteCount = 0;

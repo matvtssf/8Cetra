@@ -1669,6 +1669,32 @@ base::Result<akseq::codec::akao::Sequence> ninSpcDecodeSpcFor(NinSpcProfile want
   return base::Result<akseq::codec::akao::Sequence>{ std::move(song.value.sequence), base::Error{} };
 }
 
+// WHICH ROWS THE MAPPING MODAL WOULD SHOW: the logical programs this snapshot's song actually
+// names (its `$E0` bytes, resolved), so the user sees the instrument set the music uses rather
+// than 128 table slots. `songIndex` is unused — a snapshot holds one song.
+std::vector<int> ninSpcMappingRows(const NinSpcProfile wanted, std::span<const std::uint8_t> spc) {
+  std::vector<int> rows;
+  if (!ninSpcProbeSpcFor(wanted, spc)) return rows;
+  base::Result<NinSpcSong> song = decodeNinSpcSpc(spc);
+  if (!song.ok()) return rows;
+  for (int logical = 0; logical < 0x80 && logical < static_cast<int>(song.value.programMap.size());
+       ++logical) {
+    if (song.value.programMap[static_cast<std::size_t>(logical)] >= 0) rows.push_back(logical);
+  }
+  return rows;
+}
+
+// WHAT TO CALL ONE OF THOSE ROWS. The instrument table carries no names, so a row is named by its
+// own number and the sample slot it selects — a real fact from the snapshot, not a placeholder.
+std::string ninSpcNameForRow(const NinSpcProfile wanted, std::span<const std::uint8_t> spc, int row) {
+  if (!ninSpcProbeSpcFor(wanted, spc) || row < 0 || row >= 0x80) return {};
+  base::Result<NinSpcSong> song = decodeNinSpcSpc(spc);
+  if (!song.ok() || row >= static_cast<int>(song.value.instruments.size())) return {};
+  const auto& slot = song.value.instruments[static_cast<std::size_t>(row)];
+  if (!slot.used) return {};
+  return "Instrument " + std::to_string(row) + " (SRCN " + std::to_string(slot.srcn) + ")";
+}
+
 bool ninSpcProbeSpcActr(std::span<const std::uint8_t> spc) {
   return ninSpcProbeSpcFor(NinSpcProfile::QuintetActR, spc);
 }
@@ -1689,6 +1715,25 @@ base::Result<akseq::codec::akao::Sequence> ninSpcDecodeSpcActr2(
 base::Result<akseq::codec::akao::Sequence> ninSpcDecodeSpcSmw(
     std::span<const std::uint8_t> spc, const SnesImportOptions& options) {
   return ninSpcDecodeSpcFor(NinSpcProfile::Earlier, spc, options);
+}
+
+std::vector<int> ninSpcMappingRowsActr(std::span<const std::uint8_t> image, int) {
+  return ninSpcMappingRows(NinSpcProfile::QuintetActR, image);
+}
+std::vector<int> ninSpcMappingRowsActr2(std::span<const std::uint8_t> image, int) {
+  return ninSpcMappingRows(NinSpcProfile::QuintetActR2, image);
+}
+std::vector<int> ninSpcMappingRowsSmw(std::span<const std::uint8_t> image, int) {
+  return ninSpcMappingRows(NinSpcProfile::Earlier, image);
+}
+std::string ninSpcNameActr(std::span<const std::uint8_t> image, int, int row) {
+  return ninSpcNameForRow(NinSpcProfile::QuintetActR, image, row);
+}
+std::string ninSpcNameActr2(std::span<const std::uint8_t> image, int, int row) {
+  return ninSpcNameForRow(NinSpcProfile::QuintetActR2, image, row);
+}
+std::string ninSpcNameSmw(std::span<const std::uint8_t> image, int, int row) {
+  return ninSpcNameForRow(NinSpcProfile::Earlier, image, row);
 }
 
 // --- the contract's two members, per driver --------------------------------------------------
@@ -1732,11 +1777,11 @@ constexpr SnesImportDriver kDrivers[] = {
     // so). Three ids, one per profile, because the id is what the default output target, the Song
     // List and the user's exports name.
     {"actraiser", "ActRaiser", nullptr, ninSpcProbeSpcActr, nullptr, nullptr, ninSpcDecodeSpcActr,
-     nullptr, nullptr, nullptr, nullptr},
+     ninSpcMappingRowsActr, ninSpcNameActr, nullptr, nullptr},
     {"actraiser2", "ActRaiser 2", nullptr, ninSpcProbeSpcActr2, nullptr, nullptr,
-     ninSpcDecodeSpcActr2, nullptr, nullptr, nullptr, nullptr},
+     ninSpcDecodeSpcActr2, ninSpcMappingRowsActr2, ninSpcNameActr2, nullptr, nullptr},
     {"smw", "Super Mario World", nullptr, ninSpcProbeSpcSmw, nullptr, nullptr, ninSpcDecodeSpcSmw,
-     nullptr, nullptr, nullptr, nullptr},
+     ninSpcMappingRowsSmw, ninSpcNameSmw, nullptr, nullptr},
 };
 
 }  // namespace

@@ -13787,9 +13787,15 @@ bool MainWindow::openNinSpcSpc(std::vector<std::uint8_t>& bytes, QString* error,
 
   // ---- THE BANK, from the snapshot's instrument table and DIR page (docs/132 §2.5) ------------------
   std::string bankDetail;
+  akseq::play::NinSpcBankMaps bankMaps;
   std::shared_ptr<const akseq::play::AkaoBank> bank =
-      akseq::play::buildNinSpcBankForImport(bytes, song, &bankDetail);
+      akseq::play::buildNinSpcBankForImport(bytes, song, &bankMaps, &bankDetail);
   snesBankDetail_ = bankDetail;
+  // THE BRIDGE FOLLOWS THE BANK'S OWN ROWS, not the decode's assumption: a slot whose sample did
+  // not decode is skipped by the builder, and a map that did not follow would sound the wrong row
+  // for every program after it (the "samples are bad" round's measured defect).
+  song.programMap = std::move(bankMaps.programMap);
+  song.slotToArticulation = std::move(bankMaps.slotToArticulation);
   replaceSnesBank_ = bank != nullptr && !bank->empty();
   snesForceReplaceBank_ = false;
   rememberedSnesMapping_.clear();

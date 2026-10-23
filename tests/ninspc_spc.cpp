@@ -11,6 +11,7 @@
 #include "akseq/codec/snes/ninspc_spc_encode.h"
 #include "akseq/codec/snes/ninspc_to_akao.h"
 #include "akseq/driver/registry.h"
+#include "akseq/play/akao_bank.h"
 
 #include <algorithm>
 #include <cstdio>
@@ -98,8 +99,10 @@ bool hasUnknownOpcodes(const codec::akao::Sequence& seq) {
 }  // namespace
 
 int main(int argc, char** argv) {
-    // An optional phase argument ("corpus"/"pins"/"roundtrip"/"negative"/"writer") runs one block
-    // alone, which is how a corpus-wide failure is bisected; no argument runs everything.
+    // An optional phase argument ("corpus"/"pins"/"roundtrip"/"negative"/"writer"/"bank") runs one
+    // block alone, which is how a corpus-wide failure is bisected; no argument runs everything.
+    // stderr is UNBUFFERED so a crash cannot swallow the trace that names its site.
+    std::setvbuf(stderr, nullptr, _IONBF, 0);
     const std::string phase = argc > 1 ? argv[1] : std::string();
 #ifndef AKSEQ_ACTRAISER_DIR
     std::fprintf(stderr, "skip: no ActRaiser fixture directory was configured\n");
@@ -190,6 +193,15 @@ int main(int argc, char** argv) {
                   path.filename().string() + " bridges with at least one note");
             check(bridged.tally.empty() || bridged.tally.front().rfind("REFUSED", 0) != 0,
                   path.filename().string() + " bridge does not refuse");
+            // THE SONG'S ECHO COMMANDS LAND: $F5 in every ActRaiser song routes voices, so the
+            // bridged model must carry a present, enabled echo whose EON came from the stream
+            // rather than from nothing (docs/132 section 2.7).
+            check(bridged.sequence.snesEcho.present,
+                  path.filename().string() + " bridges with an echo state");
+            if (bridged.sequence.snesEcho.present) {
+                check(bridged.sequence.snesEcho.routingMask != 0,
+                      path.filename().string() + " carries the song's EON mask");
+            }
             ++corpusCount;
         }
     }
@@ -320,6 +332,49 @@ int main(int argc, char** argv) {
             base::Result<codec::snes::SpcExportResult> wrongId =
                 codec::snes::exportNinSpcSpc("smw", song.value.sequence, actr, options);
             check(!wrongId.ok(), "an ActRaiser song through the smw id is refused by name");
+        }
+    }
+
+    if (phase.empty() || phase == "bank")
+    {
+        // ---- F: the bank builder — one row per decodable slot, maps that follow the rows -------
+        logLine("phase: bank");
+        const std::vector<std::uint8_t> bytes = readBytes(root / "1" / "01 Opening.spc");
+        base::Result<NinSpcSong> song = decodeNinSpcSpc(bytes);
+        if (song.ok()) {
+            play::NinSpcBankMaps maps;
+            std::string detail;
+            std::shared_ptr<const play::AkaoBank> bank =
+                play::buildNinSpcBankForImport(bytes, song.value, &maps, &detail);
+            check(bank != nullptr, "Opening builds a bank: " + detail);
+            if (bank != nullptr) {
+                logLine("bank: " + detail);
+                std::size_t mapped = 0;
+                for (std::int32_t row : maps.programMap) {
+                    if (row >= 0) {
+                        ++mapped;
+                        check(static_cast<std::size_t>(row) < bank->articulations.size(),
+                              "every mapped row exists in the bank");
+                    }
+                }
+                check(mapped > 10, "Opening maps a real instrument set (" +
+                                       std::to_string(mapped) + " programs)");
+                std::size_t drums = 0;
+                for (std::int32_t row : maps.slotToArticulation) {
+                    if (row >= 0) {
+                        ++drums;
+                        check(static_cast<std::size_t>(row) < bank->articulations.size(),
+                              "every drum row exists in the bank");
+                    }
+                }
+                // THE COUNT IS THE DATA'S, not a target: ActRaiser 1's table holds two drum
+                // instruments above the percussion base, so a song that plays drums maps two
+                // slots and the empty table entries (SRCN $FF) map none — the hardware resolves
+                // the same way, and a bigger number here would be a fabricated row.
+                check(drums >= 1, "Opening maps its percussion (" + std::to_string(drums) + " slots)");
+                check(bank->samples.size() > 50000,
+                      "the bank carries real sample bytes (" + std::to_string(bank->samples.size()) + ")");
+            }
         }
     }
 

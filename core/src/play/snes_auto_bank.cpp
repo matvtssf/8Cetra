@@ -2795,6 +2795,15 @@ bool ninSpcTuningForScale(std::uint16_t pitchScale, int& rootKey, int& fineCents
 std::shared_ptr<const AkaoBank> buildNinSpcBankForImport(
     std::span<const std::uint8_t> spc, const akseq::codec::snes::NinSpcSong& song,
     std::string* detail) {
+  // The single-argument overload: the caller that does not need the true row maps still gets a
+  // bank whose rows are consistent with THEMSELVES; the maps the decode assumed stay its own.
+  return buildNinSpcBankForImport(spc, song, nullptr, detail);
+}
+
+std::shared_ptr<const AkaoBank> buildNinSpcBankForImport(std::span<const std::uint8_t> spc,
+                                                         const akseq::codec::snes::NinSpcSong& song,
+                                                         NinSpcBankMaps* mapsOut,
+                                                         std::string* detail) {
   namespace snes = akseq::codec::snes;
   const auto parsed = snes::SpcSnapshot::fromBytes(spc);
   if (!parsed.ok()) {
@@ -2809,15 +2818,40 @@ std::shared_ptr<const AkaoBank> buildNinSpcBankForImport(
   }
 
   // One BRR sample per instrument-table slot the song's programs reach, decoded straight out of
-  // the snapshot's ARAM through the shared DIR-entry read.
-  auto dirEntry = [&](std::uint8_t srcn, std::uint32_t* start, std::uint32_t* loop) -> bool {
+  // the snapshot's ARAM. THE ONE-SHOT CASE IS THE RULE HERE, NOT THE EXCEPTION (drums and plucks
+  // carry `loop == start`), and its bytes end at the END-flagged block wherever that is — the DIR
+  // gives no length. The walk is bounded by the next higher DIR start so a missing flag cannot
+  // read the whole bank as one sample.
+  std::vector<std::uint32_t> dirStarts;
+  for (int slot = 0; slot < 0x40; ++slot) {
+    const std::uint32_t at = dirPage + 4u * slot;
+    if (at + 4 > aram.size()) break;
+    const std::uint32_t s = aram[at] | (aram[at + 1] << 8);
+    if (s >= 0x0100 && s < aram.size()) dirStarts.push_back(s);
+  }
+  std::sort(dirStarts.begin(), dirStarts.end());
+  dirStarts.erase(std::unique(dirStarts.begin(), dirStarts.end()), dirStarts.end());
+
+  auto dirEntry = [&](std::uint8_t srcn, std::uint32_t* start, std::uint32_t* loop,
+                      std::uint32_t* bound) -> bool {
     const std::uint32_t at = dirPage + 4u * srcn;
     if (at + 4 > aram.size()) return false;
     const std::uint32_t s = aram[at] | (aram[at + 1] << 8);
     const std::uint32_t l = aram[at + 2] | (aram[at + 3] << 8);
-    if (s < 0x0100 || s >= l || l > aram.size() || (l - s) % 9 != 0) return false;
+    if (s < 0x0100 || l > aram.size()) return false;
+    if (l > s && (l - s) % 9 != 0) return false;
     *start = s;
     *loop = l;
+    // NEITHER DIR WORD IS AN END ADDRESS. The second word is the LOOP START (for a looped sample)
+    // or the start again (one-shot); the bytes run on to the END-flagged block, which only decoding
+    // finds. Bounding at the loop word truncated every looped sample in this bank — measured on
+    // ActRaiser 1 "Opening": the looped instruments lost their END block and were skipped, leaving
+    // the one-shots, which is the user's "samples are bad but the sequence is sounding good". The
+    // honest bound is the next DIR start above this one (or ARAM's end), and `decodeBrr` stops at
+    // the END flag inside it.
+    *bound = static_cast<std::uint32_t>(aram.size());
+    const auto above = std::upper_bound(dirStarts.begin(), dirStarts.end(), s);
+    if (above != dirStarts.end()) *bound = *above;
     return true;
   };
 
@@ -2829,22 +2863,42 @@ std::shared_ptr<const AkaoBank> buildNinSpcBankForImport(
   std::size_t skipped = 0;
   bool fatal = false;
 
+  // THE ROW THE BANK ACTUALLY APPENDED, per logical program and per drum slot. The decode's own
+  // maps assume every slot decodes; this builder records the truth, and the shell bridges with
+  // THESE so one skipped sample cannot shift every later program onto the wrong row (measured:
+  // the user heard "samples are bad but sequence is sounding good" — the one-shots were skipped
+  // empty and every surviving row moved up one).
+  NinSpcBankMaps mapsStorage;
+  NinSpcBankMaps* maps = mapsOut != nullptr ? mapsOut : &mapsStorage;
+  // THE CALLER'S VECTORS ARE SIZED HERE, not assumed: an out-parameter that arrives empty is the
+  // ordinary case (a caller that only wants the numbers declares `NinSpcBankMaps maps;`), and
+  // indexing an empty vector is how this crashed from the gate before it was one call deep.
+  maps->programMap.assign(0x80, -1);
+  maps->slotToArticulation.assign(song.slotToArticulation.size(), -1);
+
   auto appendRow = [&](const snes::NinSpcSong::InstrSlot& slot, const std::string& name) -> bool {
     std::uint32_t start = 0;
     std::uint32_t loop = 0;
-    if (!dirEntry(slot.srcn, &start, &loop)) {
+    std::uint32_t bound = 0;
+    if (!dirEntry(slot.srcn, &start, &loop, &bound) || bound <= start) {
       ++skipped;
       return false;
     }
-    const std::span<const std::uint8_t> brr = aram.subspan(start, loop - start);
+    const std::span<const std::uint8_t> brr = aram.subspan(start, bound - start);
     const BrrStream decoded = decodeBrr(brr);
-    if (decoded.pcm.size() < kAutoMinPcmSamples) {
+    if (!decoded.ended || decoded.pcm.size() < kAutoMinPcmSamples) {
+      // No END-flagged block: this DIR entry does not bound a real sample — skip it, never
+      // guess an end inside another sample's bytes.
       ++skipped;
       return false;
     }
-    // The DIR loop address is a BRR byte offset; the transcoder takes samples.
+    // The DIR loop address is a BRR byte offset; the transcoder takes samples. A looped sample
+    // whose loop == start is the WHOLE-SAMPLE loop (the FF4/FF5/FF6 resident banks' measured
+    // rule): its loop point is the first sample, not "none".
     const bool isLooped = decoded.looped;
-    const std::size_t sourceLoop = isLooped ? (loop - start) / 9u * 16u : decoded.pcm.size();
+    const std::size_t sourceLoop =
+        !isLooped ? decoded.pcm.size()
+                  : (loop > start ? (loop - start) / 9u * 16u : 0u);
     const SnesTranscodedSample transcoded =
         transcodeSnesBrrSample(decoded, isLooped, sourceLoop, /*keepLoopStart=*/true);
     if (transcoded.status == SnesTranscodeStatus::fatal) {
@@ -2859,10 +2913,13 @@ std::shared_ptr<const AkaoBank> buildNinSpcBankForImport(
     AkaoArticulation art;
     art.spuStart = cursor;
     art.spuLoop =
-        transcoded.looped ? cursor + static_cast<std::uint32_t>(transcoded.loopBlock * 16u) : cursor;
-    art.sourceBrrBytes = loop - start;
+        transcoded.looped
+            ? cursor + static_cast<std::uint32_t>(transcoded.loopBlock) * 16u
+            : cursor;
+    art.sourceBrrBytes =
+        (loop > start ? loop : start + static_cast<std::uint32_t>(decoded.blocks) * 9u) - start;
     art.sourceBrrOffset = 0x100u + start;  // the .spc FILE offset, for the cross-SNES transplant
-    art.sourceBrrLoop = loop - start;
+    art.sourceBrrLoop = loop > start ? loop - start : 0u;
     art.storedRateHz = static_cast<std::uint32_t>(std::lround(transcoded.storedRateHz));
     // The slot's own envelope. ADSR mode (ADSR1 bit 7 set) is the family's pair through docs/46's
     // tables; a GAIN-mode slot has no attack/decay pair to read - it keeps the family default and
@@ -2893,25 +2950,31 @@ std::shared_ptr<const AkaoBank> buildNinSpcBankForImport(
   std::size_t melodicRows = 0;
   for (int logical = 0; logical < 0x80 && logical < static_cast<int>(song.programMap.size());
        ++logical) {
-    const std::int32_t row = song.programMap[static_cast<std::size_t>(logical)];
-    if (row < 0) continue;
+    if (song.programMap[static_cast<std::size_t>(logical)] < 0) continue;
     const auto& slot = song.instruments[static_cast<std::size_t>(logical)];
-    if (appendRow(slot, "Instrument " + std::to_string(logical))) ++melodicRows;
+    maps->programMap[static_cast<std::size_t>(logical)] =
+        static_cast<std::int32_t>(bank.articulations.size());  // the row this program WILL take
+    if (appendRow(slot, "Instrument " + std::to_string(logical))) {
+      ++melodicRows;
+    } else {
+      maps->programMap[static_cast<std::size_t>(logical)] = -1;  // the row did not decode
+    }
     if (fatal) return nullptr;
   }
 
   // ---- the drum rows, in slot order, skipping the holes -----------------------------------------
   const int percussionByteBase = 0xCA;  // the Standard base; Earlier's route SKIPs without fixtures
   for (std::size_t s = 0; s < song.slotToArticulation.size(); ++s) {
-    const std::int32_t row = song.slotToArticulation[s];
-    if (row < 0) continue;
     const int byte = percussionByteBase + static_cast<int>(s);
     const int logical = byte < static_cast<int>(song.logicalForByte.size())
                             ? song.logicalForByte[static_cast<std::size_t>(byte)]
                             : -1;
     if (logical < 0 || logical >= static_cast<int>(song.instruments.size())) continue;
-    appendRow(song.instruments[static_cast<std::size_t>(logical)],
-              "Drum " + std::to_string(s));
+    maps->slotToArticulation[s] = static_cast<std::int32_t>(bank.articulations.size());
+    if (!appendRow(song.instruments[static_cast<std::size_t>(logical)],
+                   "Drum " + std::to_string(s))) {
+      maps->slotToArticulation[s] = -1;
+    }
     if (fatal) return nullptr;
   }
 

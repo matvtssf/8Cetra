@@ -53,6 +53,16 @@ order **is** the catalogue order (`builtinOutputDrivers()` returns FF7 first), a
 that order is the fallback rather than assuming it. So FF7 -> ff7, FF8 -> ff8, FF9 -> ff9, FF4/FF5/FF6 -> their
 own writers, and FF1/FF2/FF3 (no writer yet) -> **ff7**, exactly as the user specified.
 
+**N-SPC joins it too (2026-10-22, docs/132).** The three N-SPC targets — `actraiser`,
+`actraiser2` and `smw` — are registered output drivers under exactly the ids their input drivers land
+under, so the same-id rule gives the user's ruling with no special case: an ActRaiser snapshot targets
+the ActRaiser writer, an ActRaiser 2 snapshot targets ActRaiser 2's, and Super Mario World's targets
+SMW's. The user's words: *"input drivers must target same output target if it exists (ie: ActRaiser
+N-SPC targets ActRaiser N-SPC if there's an output with it). NOT FF7 by default"*, and *"this is not
+to be mapped to FF7, it's to be mapped to ITS OWN OUTPUT DRIVER ... It can convert to FF7 later"*.
+Their models carry the N-SPC bytes (`SourceDriver::NinSnes`), so the AKAO writers refuse them by name —
+which is the same rule, stated from the other side.
+
 **Chrono Trigger joins that rule one level down (2026-10-20, docs/94 §8).** CT's driver is a rearranged AKAO
 SNES V4 ("V4-CT"), so its songs keep arriving through the V4 import path, but the SESSION's source id is `ct`
 (the shell sets it from the probe's variant, not from a file extension) and `outputTargetForSource("ct")`

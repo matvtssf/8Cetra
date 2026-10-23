@@ -1696,3 +1696,61 @@ names in the cartridge; 7 effects use per-song-loaded sample slots the resident 
 beyond the measured tuning words) and docs/131 §8 (FF4/FF5/FF6 have no per-effect SPC oracle; their loop
 evidence is the cartridge DIR/BRR plus the effect census, with CT's identical samples cross-checked on
 hardware).
+
+## The N-SPC round: ActRaiser / ActRaiser 2 / Super Mario World (2026-10-22/23, docs/132)
+
+**The user's ruling, and what it changed.** *"input drivers must target same output target if it exists
+(ie: ActRaiser N-SPC targets ActRaiser N-SPC if there's an output with it). NOT FF7 by default"*, then
+*"this is not to be mapped to FF7, it's to be mapped to ITS OWN OUTPUT DRIVER ... It can convert to FF7
+later"*. So an N-SPC import lands with **its own bytes** (`SourceDriver::NinSnes`; `Event::opcode` is the
+snapshot's status/vcmd byte) — the NES family's contract applied to the SNES's second format family — and the
+default output target is the matching N-SPC writer through the registry's same-id rule (`actraiser`,
+`actraiser2`, `smw`, all `Current` rows). The AKAO writers refuse a non-AKAO model by name.
+
+**Input.** `codec/snes/ninspc_spc.*` probes the driver image with VGMTrans's patterns, verified against all
+34 `ActRaiser1and2` snapshots (`ptnInstrVCmdACTR` at `$07DF` with BGM base 12; `ptnInstrVCmdACTR2` at `$0891`
+with the `$0FE0` lookup; the Standard 27-entry length table byte-equal on both games; DIR read from DSP `$5D`
+rather than the reference's `ptnSetDIR`, which matches neither captured ARAM). The playing song is found by a
+validated BACKWARD walk from the zero-page cursor (`$40`), because a snapshot's cursor can sit mid-playlist or
+on the loop jump itself (`ActRaiser 2 "Overworld"`: playlist `[$63FB, jump $FF → $63F3]`, cursor `$63F5`) and
+ActRaiser 2's captured ARAM carries no usable song list. Profile resolvers are baked into
+`NinSpcSong::logicalForByte` for the bridge and the reports.
+
+**Playback.** `ninspcToAkao` bridges the document to the AKAO-shaped Player at load time — the `nesToAkao`
+seam — with the bridge options stored on `PlaybackController` so every later load re-bridges. Echo is built
+from the song's OWN commands over the snapshot's captured registers (`$F5` EON/EVOL, `$F6` off, `$F7`
+EDL/EFB and a FIR index that is counted rather than invented, `$F8` fade applied at its target) and written
+onto the bridged sequence's `snesEcho` (docs/132 §2.6a has the measured register table).
+
+**Output.** `exportNinSpcSpc` writes for the three ids against the user's own snapshot: a VERBATIM mode when
+the model is the base's own decode (fingerprint-equal; measured 0 bytes different) and a re-encode mode for
+edited models into one flattened section with a hard ARAM budget and a named refusal past it.
+
+**Three sample-bank defects the user found by listening** (*"samples are bad but sequence is sounding good"*),
+all fixed and measured (docs/132 §2.6b): one-shot samples (`loop == start`) were skipped because their
+computed span was zero; loop-bounded spans truncated every looped sample so the END-flag check then skipped
+them; and a skipped sample shifted every later program onto the wrong row because the bridge used the
+DECODE's map instead of the rows the bank appended (`NinSpcBankMaps`). ActRaiser 1 "Opening": 12 melodic + 1
+drum row / 43,504 bytes before, **32 melodic + 2 drum rows / 89,600 bytes** after; the app's ARAM meter reads
+12K/64K instead of 10K.
+
+**Verification.** `ctest --test-dir build-ui`: **154/154 green** (the new `ninspc_spc` gate included, and
+`snes_import_driver` now that the three drivers publish `mappingRows`/`nameForRow`). The `ninspc_spc` gate is
+fixture-gated on `ActRaiser1and2/` and SKIPs without it: 34/34 snapshots decode to the right profile with
+notes (Opening 1224, Title 915) and no unknown opcodes, the verbatim export is byte-identical, a tampered vcmd
+length table is refused BY NAME naming the length table, and the writer refuses an ActRaiser song through an
+ActRaiser 2 base or the `smw` id. `tools/selftests_all.ps1`: 16 run, 0 failed. Screenshots of both imports are
+recorded (8 tracks, 1224/915 notes, ARAM SNES/SFC meter). **Super Mario World has no fixture in this tree**:
+the Earlier reader is implemented from the reference and its corpus assertions SKIP — recorded as blocked, not
+dropped.
+
+**Oracle work, partial and stated as such.** Headless Mesen 2 played `ActRaiser1and2/1/01 Opening.spc` (no
+window, no MOTW, `tools/mesen_launch.ps1`) and its S-DSP state was captured: a 42 s WAV and a per-poll
+key-on timeline read from ENVX rising edges with each voice's PITCH/SRCN (49 key-ons in the 25 s window
+sampled). The mix-level comparison against 8Cetra's render is coarse (different chip and envelopes): it
+reported matching first onsets and, on dense windows, a large pitch spread that measures the two chips'
+mix, not the sequence. The decisive evidence for the SEQUENCE is structural and already green (the 1224-note
+decode and the byte-identical round trip); a cue-level onset comparison through `akseq_cue_log` against
+Mesen's key-on timeline is the **open item** left for the next round, with the oracle data on disk
+(`scratch/ninspc_mesen_opening.wav`, `scratch/ninspc_mesen_keyons.json`) and the harness in
+`tools/ninspc_accuracy_compare.py`.

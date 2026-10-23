@@ -909,6 +909,21 @@ struct Ff4Bank {
     std::span<const std::uint8_t> spc, const codec::snes::NinSpcSong& song,
     std::string* detail = nullptr);
 
+// THE ROWS THE BANK ACTUALLY APPENDED, per logical program and per percussion slot. The decode's
+// `NinSpcSong::programMap`/`slotToArticulation` assume every instrument slot decodes; a slot whose
+// DIR entry does not bound a real sample is SKIPPED, and everything after it would shift onto the
+// wrong row (measured: the user heard "samples are bad but sequence is sounding good"). A caller
+// that bridges playback passes this to `buildNinSpcBankForImport` and points the bridge at THESE.
+struct NinSpcBankMaps {
+  std::vector<std::int32_t> programMap;          // logical program -> articulation (-1 = none)
+  std::vector<std::int32_t> slotToArticulation;  // percussion slot -> articulation (-1 = none)
+};
+
+// The same builder, handing back the true row maps.
+[[nodiscard]] std::shared_ptr<const AkaoBank> buildNinSpcBankForImport(
+    std::span<const std::uint8_t> spc, const codec::snes::NinSpcSong& song,
+    NinSpcBankMaps* mapsOut, std::string* detail = nullptr);
+
 // THE SLOT-KEYED FORM FOR A CARTRIDGE WHOSE PER-SONG SLOT TABLE THE SNAPSHOTS PROVED: Chrono Trigger.
 //
 // THE DEFECT THIS ANSWERS, measured on this tree. A CT song opened from the cartridge played the WRONG
