@@ -9519,6 +9519,37 @@ void MainWindow::applyPreviewTargetEffects(akseq::codec::akao::Sequence& sequenc
 // `probeFf5Spc`/`decodeFf5SpcToFf7` for FF5 -- and the same auto/slot bank builder, so what the row sounds
 // like is what opening it plays. FF4's V1 snapshot is refused by name: the open path refuses it too (the
 // user's instruction that FF4 sheet music is not read from an SPC), so the preview must not invent one.
+// WHICH GAME A `.spc` ROW BELONGS TO, for the preview's default output target — the same probe
+// order `openSpcBytes` resolves with (N-SPC, Suzuki, V4, SD2, FF5, FF4), reduced to the id. Empty
+// means "no family claimed it" and the caller keeps the session's target. Purely a read: the
+// preview reads the file again for its own decode, and a 64 KiB read is cheaper than a shared
+// cache nobody invalidates.
+static std::string spcPreviewSourceId(const std::filesystem::path& path) {
+  namespace snes = akseq::codec::snes;
+  std::vector<std::uint8_t> bytes;
+  if (!akseq::play::readFileBytes(path.string(), bytes) || bytes.size() < 0x10200) return {};
+  const auto spc = snes::loadSpc(bytes);
+  if (!spc.ok()) return {};
+  const auto ninspc = snes::probeNinSpcSpc(spc.value.aram);
+  if (ninspc.isNinSpc && ninspc.profile != snes::NinSpcProfile::Unknown) {
+    return snes::ninSpcProfileId(ninspc.profile);
+  }
+  const auto suzuki = snes::probeSuzukiSpc(spc.value.aram);
+  if (suzuki.isSuzuki && suzuki.version != snes::SuzukiVersion::Unknown) {
+    return snes::suzukiVersionId(suzuki.version);
+  }
+  const auto v4 = snes::probeFf6SpcAram(spc.value.aram);
+  if (v4.isFf6) {
+    return v4.variant == snes::Ff6Variant::ChronoTrigger ? "ct" : "ff6";
+  }
+  const auto sd2 = snes::probeSd2Spc(spc.value);
+  if (sd2.isSd2) return "sd2";
+  const auto ff5 = snes::probeFf5Spc(spc.value);
+  if (ff5.isFf5) return "ff5";
+  if (ff5.looksLikeFf4Header) return "ff4";
+  return {};
+}
+
 bool MainWindow::previewSpcRow(const std::filesystem::path& path, unsigned sampleRate,
                                const akseq::config::MusicSystemDriver* targetDriver) {
   namespace snes = akseq::codec::snes;
@@ -9579,6 +9610,57 @@ bool MainWindow::previewSpcRow(const std::filesystem::path& path, unsigned sampl
       return true;
     }
   }
+  // ---- A SUZUKI SNAPSHOT (SD3 / SMRPG) PREVIEWS THROUGH ITS OWN READER AND BRIDGE (docs/134) --------
+  //
+  // Same three steps as `openSuzukiSpc` — decode, bank, bridge — with the bridge run HERE (not
+  // through `playback_.setSuzukiBridge`) because a sandbox Player is handed its sequence directly;
+  // the bridged AKAO-shaped sequence IS what the audition plays. Without this block every SD3 and
+  // SMRPG row fell through to `probeFf5Spc`, failed, and reported the preview error while opening
+  // the very same row played.
+  {
+    const snes::SuzukiProbe suzuki = snes::probeSuzukiSpc(spc.value.aram);
+    if (suzuki.isSuzuki && suzuki.version != snes::SuzukiVersion::Unknown) {
+      base::Result<snes::SuzukiSong> decoded = snes::decodeSuzukiSpc(bytes);
+      if (!decoded.ok()) return false;
+      snes::SuzukiSong song = std::move(decoded.value);
+      akseq::play::SuzukiBankMaps maps;
+      bank = akseq::play::buildSuzukiSpcBankForImport(bytes, song, &maps, &bankDetail);
+      snes::SuzukiTargetOptions bridge;
+      bridge.programMap = &maps.programMap;
+      bridge.kitRow = &maps.kitRow;
+      bridge.loopStartTick = song.loopsForever ? song.loopTick : -1;
+      bridge.loopEndTick = song.loopsForever ? song.loopEndTick : -1;
+      bridge.headTempoPeriod = snes::suzukiTempoPeriodFor(0x81);
+      for (const auto& track : song.sequence.tracks) {
+        bool found = false;
+        for (const auto& e : track.events) {
+          if (e.category == akseq::codec::akao::Category::Tempo && e.mnemonic != nullptr &&
+              std::string_view(e.mnemonic) == "Tempo") {
+            bridge.headTempoPeriod = snes::suzukiTempoPeriodFor(static_cast<std::uint8_t>(e.raw[0]));
+            found = true;
+            break;
+          }
+        }
+        if (found) break;
+      }
+      snes::SuzukiTargetSong bridged = snes::suzukiToAkao(song.sequence, bridge);
+      if (bridged.sequence.tracks.empty()) return false;
+      sequence = std::move(bridged.sequence);
+      akseq::play::PlayerOptions options;
+      options.sampleRate = sampleRate;
+      options.bank = bank;
+      options.image = flattened_;
+      options.loop = true;
+      applyPreviewOutputTarget(options, targetDriver);
+      auto player = std::make_unique<akseq::play::Player>(sequence, options);
+      playback_.playSandbox(std::move(player));
+      previewPlaying_ = true;
+      if (transport_ != nullptr) transport_->setHasSong(false);
+      songListPane_->setPreviewStatus(true, uiText("songlist.preview.status.playing"));
+      if (activeSongListDialog_ != nullptr) activeSongListDialog_->setPreviewStatus(true);
+      return true;
+    }
+  }
   const snes::Ff6AramProbe v4 = snes::probeFf6SpcAram(spc.value.aram);
   if (v4.isFf6) {
     bank = akseq::play::buildSnesSpcSlotBankForImport(bytes, &bankDetail);
@@ -9586,12 +9668,38 @@ bool MainWindow::previewSpcRow(const std::filesystem::path& path, unsigned sampl
     if (!converted.ok()) return false;
     sequence = std::move(converted.value);
   } else {
-    const snes::Ff5Probe ff5 = snes::probeFf5Spc(spc.value);
-    if (!ff5.isFf5) return false;
-    auto converted = snes::decodeFf5SpcToFf7(bytes);
-    if (!converted.ok()) return false;
-    sequence = std::move(converted.value);
-    bank = akseq::play::buildSnesSpcSlotBankForImport(bytes, &bankDetail);
+    // SD2 TAKES THE V3 PATH WITH ITS PROFILE. The FF5 probe refuses SD2 by design (the driver
+    // image differs in 5796 of 5888 bytes), so probing SD2 first is what lets the row audition
+    // the same sound `openSpcBytes` plays for it.
+    const snes::Sd2Probe sd2 = snes::probeSd2Spc(spc.value);
+    if (sd2.isSd2) {
+      snes::Ff5DecodeOptions decodeOpts;
+      decodeOpts.profile = snes::AkaoV3Profile::Sd2;
+      auto decodedSong = snes::decodeFf5SpcSong(bytes, decodeOpts);
+      if (!decodedSong.ok()) return false;
+      snes::Ff5ConvertOptions convertOpts;
+      convertOpts.useSampleIdsAsPrograms = true;
+      auto converted = snes::convertFf5SongToFf7(decodedSong.value, convertOpts);
+      if (!converted.ok()) return false;
+      sequence = std::move(converted.value);
+      bank = akseq::play::buildSnesSpcSlotBankForImport(bytes, &bankDetail);
+    } else {
+      const snes::Ff5Probe ff5 = snes::probeFf5Spc(spc.value);
+      if (!ff5.isFf5) {
+        // FF4 SNAPSHOTS PREVIEW TOO (docs/108): `decodeSpcToFf7` walks the V1 stream and the slot
+        // bank carries the snapshot's own samples — the same two calls `openFf4Spc` makes.
+        auto convertedFf4 = snes::decodeSpcToFf7(bytes);
+        if (!convertedFf4.ok()) return false;
+        sequence = std::move(convertedFf4.value);
+        bank = akseq::play::buildSnesSpcSlotBankForImport(bytes, &bankDetail);
+        if (bank == nullptr || bank->empty()) return false;
+      } else {
+        auto converted = snes::decodeFf5SpcToFf7(bytes);
+        if (!converted.ok()) return false;
+        sequence = std::move(converted.value);
+        bank = akseq::play::buildSnesSpcSlotBankForImport(bytes, &bankDetail);
+      }
+    }
   }
 
   akseq::play::PlayerOptions options;
@@ -9644,12 +9752,30 @@ void MainWindow::previewPlaySong(int row) {
       snesSongs_.empty()) {
     const auto rows = folderSongPaths();
     if (row >= 0 && row < static_cast<int>(rows.size())) {
+      const std::filesystem::path& rowPath = rows[static_cast<std::size_t>(row)];
       std::string preferredTarget;
       std::string sourceDriverId;
-      if (SongListDialog::psxPreferredOutputTarget(rows[static_cast<std::size_t>(row)], preferredTarget,
-                                                   sourceDriverId) &&
+      if (SongListDialog::psxPreferredOutputTarget(rowPath, preferredTarget, sourceDriverId) &&
           !preferredTarget.empty() && preferredTarget != previewTargetDriverId_) {
         previewTargetDriverId_ = std::move(preferredTarget);
+      } else {
+        // A `.spc` ROW PREVIEWS THROUGH ITS OWN GAME'S WRITER, when one exists (the user's rule:
+        // "get the output drivers matching their inputs by default"). The session target is ff7 in
+        // a fresh session, which auditioned an FF5/SD2/SD3 row through the wrong allocator, pitch
+        // policy and effect vocabulary even though opening the row then resolved to its own driver.
+        // ONLY THE SAME-ID ANSWER IS APPLIED: a source with no writer of its own keeps whatever the
+        // session (or the PSX rule above) said, so ff9-for-PSX sources are untouched.
+        std::string ext = rowPath.extension().string();
+        std::transform(ext.begin(), ext.end(), ext.begin(),
+                       [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+        if (ext == ".spc") {
+          if (const std::string sourceId = spcPreviewSourceId(rowPath); !sourceId.empty()) {
+            const akseq::driver::OutputDriver* own = akseq::driver::outputTargetForSource(sourceId);
+            if (own != nullptr && own->id() == sourceId && sourceId != previewTargetDriverId_) {
+              previewTargetDriverId_ = sourceId;
+            }
+          }
+        }
       }
     }
   }
@@ -10977,6 +11103,70 @@ std::vector<std::string> MainWindow::songListPreviewSelfTest() {
                     " peak=" + std::to_string(peak) +
                     (pass ? " -> PASS: the PSX set previews through ff9 by default"
                           : " -> FAIL: the PSX set previewed through the session's target"));
+    }
+  }
+
+  // ---- THE NEW FAMILIES' PREVIEW: SD2 / SD3 / SMRPG PREVIEW THROUGH THEIR OWN DRIVERS ---------------
+  //
+  // The user, 2026-10-23: "Get the output drivers matching their inputs by default please, and fix the
+  // open menu preview playing in the song lists." Two defects in one block: previewSpcRow used to refuse
+  // SD2 (the FF5 probe rejects it) and never knew Suzuki, so those rows reported the preview error; and
+  // with no combo set, a folder row auditioned through the SESSION target (ff7 in a fresh session)
+  // instead of its own game's writer. Each case forces the session to ff7, clears the check seam, and
+  // demands the FILE pull the preview back — same shape as the PSX block above. Fixture-gated.
+  {
+    struct FamilyCase {
+      const char* path;
+      const char* expect;
+    };
+    const FamilyCase familyCases[] = {
+        {"SD2SNES/01 Fear of the Heavens.spc", "sd2"},
+        {"SD3SNES/101 Not Awaken.spc", "sd3"},
+        {"SMRPGSNES/101 Happy Adventure, Delightful Adventure.spc", "smrpg"},
+    };
+    for (const FamilyCase& fc : familyCases) {
+      if (!std::filesystem::exists(fc.path)) {
+        out.push_back(std::string("SKIP preview default target: fixture absent (") + fc.path + ")");
+        continue;
+      }
+      QString familyError;
+      if (!openSong(QString::fromUtf8(fc.path), &familyError)) {
+        out.push_back(std::string("songlist preview default ") + fc.expect + ": FAIL: could not open " +
+                       fc.path + " (" + familyError.toStdString() + ")");
+        continue;
+      }
+      applyOutputTarget("ff7");
+      previewTargetDriverForCheck_.clear();
+      stopSongListPreview();
+      // THE ROW IS FOUND BY THE FILENAME THIS BLOCK OPENED, not by `songPath(songPath_)`: an `.spc`
+      // load stores songPath_ as the bracketed display title ("[01 Fear ...] Fear ..."), whose
+      // filename() matches nothing in the folder list — measured as familyRow == -1, the preview
+      // never starting, and previewTargetDriverId_ left on the previous case's ff9.
+      const std::filesystem::path openedName = std::filesystem::path(fc.path).filename();
+      const auto paths = folderSongPaths();
+      int familyRow = -1;
+      for (std::size_t i = 0; i < paths.size(); ++i) {
+        if (paths[i].filename() == openedName) {
+          familyRow = static_cast<int>(i);
+          break;
+        }
+      }
+      const int playsBefore = playback_.sandboxPlayCount();
+      const bool clicked =
+          familyRow >= 0 && songListPane_ != nullptr && songListPane_->clickPreviewForCheck(familyRow);
+      const std::string resolved = previewTargetDriverId_;
+      const int started = playback_.sandboxPlayCount() - playsBefore;
+      const int peak = clicked ? playback_.debugRenderSandboxPeak(static_cast<int>(engineRate) * 2) : 0;
+      stopSongListPreview();
+      const bool pass =
+          clicked && started == 1 && resolved == fc.expect && peak > 0;
+      out.push_back(std::string("songlist preview default ") + fc.expect + ": session=ff7 preview=" +
+                    resolved + " peak=" + std::to_string(peak) +
+                    (pass ? std::string(" -> PASS: the ") + fc.expect +
+                               " row previews through its own driver and sounds"
+                          : std::string(" -> FAIL: expected preview target ") + fc.expect +
+                                ", started=" + std::to_string(started) +
+                                (started == 1 ? "" : " (the row did not start a preview)")));
     }
   }
 

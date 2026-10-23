@@ -18,6 +18,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <map>
 #include <string>
 #include <vector>
 
@@ -47,8 +48,44 @@ std::vector<std::uint8_t> readFile(const std::filesystem::path& path, bool* ok) 
 
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
   namespace snes = akseq::codec::snes;
+
+  // ---- `--dump-keys <file.spc>`: the decode's key sets, for the Mesen oracle comparison -----------
+  // Prints one `instr <program> <key> ...` line per program, the same shape
+  // `scratch/ff5/oracle/which_base.py` consumes and `compare_keys.py` builds on the cartridge side.
+  // Program here IS the V3 sample slot (the `$EA` operand, the program==slot rule), and the key is
+  // the decoder's absolute key (octave*12 + noteIndex + transpose) — the convention the FF5 oracle
+  // round already validated against the pitch-register formula.
+  if (argc >= 3 && std::strcmp(argv[1], "--dump-keys") == 0) {
+    bool ok = false;
+    const std::vector<std::uint8_t> bytes = readFile(argv[2], &ok);
+    if (!ok) {
+      std::fprintf(stderr, "dump-keys: cannot read %s\n", argv[2]);
+      return 2;
+    }
+    snes::Ff5DecodeOptions opts;
+    opts.profile = snes::AkaoV3Profile::Sd2;
+    auto decoded = snes::decodeFf5SpcSong(bytes, opts);
+    if (!decoded.ok()) {
+      std::fprintf(stderr, "dump-keys: decode failed: %s\n", decoded.error.detail.c_str());
+      return 2;
+    }
+    std::map<int, std::vector<int>> keysByProgram;
+    for (const snes::Ff5Track& track : decoded.value.tracks) {
+      for (const snes::Ff5Note& note : track.notes) {
+        if (note.cls != snes::Ff5NoteClass::Note || note.program < 0) continue;
+        keysByProgram[note.program].push_back(note.key);
+      }
+    }
+    for (const auto& [program, keys] : keysByProgram) {
+      std::printf("instr %d", program);
+      for (const int key : keys) std::printf(" %d", key);
+      std::printf("\n");
+    }
+    return 0;
+  }
+
   const std::filesystem::path kSd2Dir =
 #ifdef AKSEQ_SD2_DIR
       AKSEQ_SD2_DIR;

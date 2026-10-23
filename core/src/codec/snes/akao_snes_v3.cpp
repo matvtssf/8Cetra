@@ -1262,7 +1262,8 @@ struct WalkVerdict {
 };
 
 [[nodiscard]] WalkVerdict judgeCandidateWalk(std::span<const std::uint8_t> aram, const Ff5Tables& tables,
-                                             JumpBase jump, SongBounds bounds, std::uint16_t start) {
+                                             JumpBase jump, SongBounds bounds, std::uint16_t start,
+                                             AkaoV3Profile profile = AkaoV3Profile::Ff5) {
   WalkVerdict out;
   struct Frame {
     std::uint16_t body = 0;
@@ -1329,6 +1330,12 @@ struct WalkVerdict {
       case 0xFD:
       case 0xFE:
       case 0xFF:
+        // SD2: $FC/$FD are LoopRestart / IgnoreMasterVolumeByProgram, not End (docs/133 §2.4) —
+        // the judge must keep walking them (their widths come from the profile's own table).
+        if (profile == AkaoV3Profile::Sd2 && opcode != 0xF2 && opcode != 0xFE && opcode != 0xFF) {
+          pc = after;
+          break;
+        }
         out.ended = true;
         out.ok = true;
         return out;
@@ -1385,7 +1392,7 @@ struct WalkVerdict {
 // a backward `$FA` is the song's wrap. Notes advance by their own bytes; the tick is irrelevant here.
 [[nodiscard]] bool candidateReaches(std::span<const std::uint8_t> aram, const Ff5Tables& tables,
                                     JumpBase jump, SongBounds bounds, std::uint16_t start,
-                                    std::uint16_t target) {
+                                    std::uint16_t target, AkaoV3Profile profile = AkaoV3Profile::Ff5) {
   struct Frame {
     std::uint16_t body = 0;
     int remaining = -1;
@@ -1443,7 +1450,11 @@ struct WalkVerdict {
       case 0xFC:
       case 0xFD:
       case 0xFE:
-      case 0xFF:  // End
+      case 0xFF:  // End — except on SD2, where $FC/$FD fall through (docs/133)
+        if (profile == AkaoV3Profile::Sd2 && opcode != 0xF2 && opcode != 0xFE && opcode != 0xFF) {
+          pc = after;
+          break;
+        }
         return false;
       case 0xFA: {  // Goto
         const std::uint16_t dest = candidateJumpDestination(aram, operand, jump, bounds);
@@ -1462,8 +1473,16 @@ struct WalkVerdict {
 
 [[nodiscard]] TrackStartRecovery recoverTrueTrackStarts(
     std::span<const std::uint8_t> aram, const Ff5Tables& tables, bool jumpBaseFromZeroPage,
-    const std::array<std::uint16_t, kFf5TrackCount>& live) {
+    const std::array<std::uint16_t, kFf5TrackCount>& live, AkaoV3Profile profile) {
   TrackStartRecovery best;
+  // THE PROFILE MOVES TWO FF5-MEASURED CONSTANTS. The $1A00/$1C00 and the song-region floor are
+  // FF5's (sample dir $1B00, songs >= $1C00); SD2's dir is $1900 and its songs start at $1A19
+  // (docs/133 §2.2), so applying FF5's numbers to SD2 rejects every real header before the walk
+  // ever judges it — measured as The Oracle's failed recovery ("track 0 starts with $EE").
+  const std::uint16_t regionLow =
+      profile == AkaoV3Profile::Sd2 ? kSd2SongRegionLow : kSongRegionLow;
+  const std::uint16_t dataStartFloor = profile == AkaoV3Profile::Sd2 ? 0x1A00u : 0x1C00u;
+  const auto addrInRegion = [&](std::uint16_t addr) { return inSongRegion(addr, regionLow); };
   // Why the closest candidate was rejected. A "could not be validated" message that names the track and
   // the byte is the difference between a five-minute and a five-hour diagnosis; the strings below are
   // appended to the diagnostic when nothing recovers.
@@ -1471,7 +1490,7 @@ struct WalkVerdict {
   int validLive = 0;
   std::uint16_t lowestLive = 0xFFFF;
   for (const std::uint16_t p : live) {
-    if (!inSongRegion(p)) continue;
+    if (!addrInRegion(p)) continue;
     ++validLive;
     lowestLive = std::min(lowestLive, p);
   }
@@ -1499,9 +1518,10 @@ struct WalkVerdict {
         static_cast<std::uint16_t>(readAramWord(aram, static_cast<std::uint16_t>(at + 0x12u)) - base);
     if (endDelta <= 0x20u || endDelta < maxDelta) continue;
     const std::uint16_t dataStart = static_cast<std::uint16_t>(at + 0x14u);
-    // Every fixture that recovers has its song data at or above $1C00: the page below is the sample
-    // directory and a header-shaped word there is a stale copy, not this song's.
-    if (dataStart < 0x1C00u) continue;
+    // Every FF5 fixture that recovers has its song data at or above $1C00: the page below is the
+    // sample directory and a header-shaped word there is a stale copy, not this song's. SD2's
+    // directory is $1900, so its floor is $1A00 (docs/133 §2.2).
+    if (dataStart < dataStartFloor) continue;
     const std::uint16_t songEnd = static_cast<std::uint16_t>(dataStart + endDelta);
     if (songEnd > kSongRegionHigh || songEnd <= dataStart) continue;
     std::array<std::uint16_t, kFf5TrackCount> starts{};
@@ -1524,7 +1544,7 @@ struct WalkVerdict {
       }
       starts[i] = start;
       ++nonNullTracks;
-      if (!inSongRegion(start) || start > songEnd) inRegionOk = false;
+      if (!addrInRegion(start) || start > songEnd) inRegionOk = false;
     }
     if (!inRegionOk || nonNullTracks < 3) continue;
     // Only live cursors INSIDE this candidate's own song region are evidence about it. A stale slot
@@ -1533,7 +1553,7 @@ struct WalkVerdict {
     bool orderOk = true;
     for (std::size_t i = 0; i < kFf5TrackCount; ++i) {
       if (starts[i] == 0) continue;
-      if (!inSongRegion(live[i]) || live[i] < dataStart || live[i] > songEnd) continue;
+      if (!addrInRegion(live[i]) || live[i] < dataStart || live[i] > songEnd) continue;
       ++inRegion;
       if (starts[i] > live[i]) orderOk = false;
     }
@@ -1546,8 +1566,8 @@ struct WalkVerdict {
     int score = 0;
     for (std::size_t i = 0; i < kFf5TrackCount; ++i) {
       if (starts[i] == 0) continue;
-      if (!inSongRegion(live[i]) || live[i] < dataStart || live[i] > songEnd) continue;
-      if (candidateReaches(aram, tables, candidateJump, bounds, starts[i], live[i])) ++score;
+      if (!addrInRegion(live[i]) || live[i] < dataStart || live[i] > songEnd) continue;
+      if (candidateReaches(aram, tables, candidateJump, bounds, starts[i], live[i], profile)) ++score;
     }
     // ---- TIER 1: THE SNAPSHOT ITSELF CONFIRMS THE HEADER -----------------------------------------
     //
@@ -1577,7 +1597,17 @@ struct WalkVerdict {
       // C8 x1. A stale header-shaped word elsewhere in ARAM begins with anything -- the 0x2BF6
       // leftover that `121 Royal Palace` and `123 Run!` share starts its "tracks" with $2B, $01 and
       // $9A -- so this is the filter that separates a song's own header from another song's copy.
-      const auto plausibleStartByte = [](std::uint8_t b) {
+      //
+      // SD2 WIDENS THE SET TO THE WHOLE COMMAND SPACE: the FF5 measurement never saw SD2's init
+      // blocks, and The Oracle's candidate legitimately starts track 0 at $EE (ADSR sustain rate,
+      // a normal init command on that driver). Garbage from another image still cannot pass, because
+      // a command-space first byte must survive `judgeCandidateWalk` as well -- the stream has to end
+      // or wrap INSIDE this candidate's own song extent.
+      const auto plausibleStartByte = [&](std::uint8_t b) {
+        if (profile == AkaoV3Profile::Sd2) {
+          if (b >= kFf5FirstCommand) return true;  // $D2..$FF: the V3 command space
+          return b == 0xC3 || b == 0xC8;           // the note-class bytes FF5 measured as starts
+        }
         switch (b) {
           case 0xD2:
           case 0xD3:
@@ -1610,7 +1640,7 @@ struct WalkVerdict {
             break;
           }
           const WalkVerdict verdict =
-              judgeCandidateWalk(aram, tables, candidateJump, bounds, starts[i]);
+              judgeCandidateWalk(aram, tables, candidateJump, bounds, starts[i], profile);
           if (!verdict.ok || verdict.events < 4) {
             if (rejectWhy.empty() || at == 0x1C00) rejectWhy = "header at " + hex4(at) + ": track " + dec(static_cast<int>(i)) +
                         (verdict.left ? " walked out of the song at $"
@@ -1815,7 +1845,8 @@ base::Result<Ff5Song> decodeFf5SpcSong(std::span<const std::uint8_t> spcBytes,
   TrackStartRecovery recovery;
   if (effective.recoverTrueTrackStarts) {
     recovery =
-        recoverTrueTrackStarts(spc.aram, song.tables, effective.jumpBaseFromZeroPage, walkStarts);
+        recoverTrueTrackStarts(spc.aram, song.tables, effective.jumpBaseFromZeroPage, walkStarts,
+                               song.profile);
     song.trueTrackStarts = recovery.starts;
     song.trueTrackStartsRecovered = recovery.recovered;
     song.songHeaderAddress = recovery.headerAddress;
@@ -2040,7 +2071,14 @@ base::Result<Ff5Song> decodeFf5SpcSong(std::span<const std::uint8_t> spcBytes,
     // 3..7 band, and a `$0D` origin is not an octave the driver's own range uses; for those the constant is
     // kept and the song is NAMED in the diagnostics rather than silently handed an invented origin.
     std::uint8_t octaveCell = spc.aram[0x3D + 2u * static_cast<std::uint32_t>(t)];
-    bool octaveOriginFromFixture = octaveCell >= 3u && octaveCell <= 7u;
+    // SD2'S BAND INCLUDES THE LOW CELLS ITS SNAPSHOTS ACTUALLY HOLD: The Oracle measures tracks
+    // 0/4/5 at dp $3D = $02 (docs/133 open question), a value FF5's corpus never carried, and the
+    // FF5 3..7 band rejected it back to the constant 6. The Mesen oracle is the arbiter: if $02 is
+    // stale garbage the key sets will disagree MORE, and if it is the real origin they will agree.
+    const bool octaveBandOk =
+        song.profile == AkaoV3Profile::Sd2 ? (octaveCell <= 7u)
+                                           : (octaveCell >= 3u && octaveCell <= 7u);
+    bool octaveOriginFromFixture = octaveBandOk;
     int octaveBumps = 0;
     if (octaveOriginFromFixture) {
       // COUNT ONLY THE BUMPS BEFORE THE FIRST NOTE, which is what the snapshot's live value has already
