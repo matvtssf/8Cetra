@@ -102,14 +102,26 @@ bool patchFf4SpcWithRawEffect(std::vector<std::uint8_t>& spc, std::span<const st
     if (detail != nullptr) *detail = effect.detail.empty() ? "the effect has no streams to write" : effect.detail;
     return false;
   }
-  // The bank is part of the executed program (the streams live at absolute $B300+ addresses in the stream
-  // data's operands, if any), so it is copied verbatim.
-  std::copy_n(rom.begin() + kFf4EffectBankRom, kFf4EffectBankBytes,
-              spc.begin() + static_cast<std::ptrdiff_t>(kSpcHeaderBytes + kFf4EffectBankAram));
+  // THE BANK IS NOT COPIED HERE, AND THAT IS DELIBERATE. The streams are executed from their relocated
+  // ARAM addresses, and FF4 effect streams contain no absolute jumps into the bank (the V1 effect streams
+  // end with F1/F7-FF only), so nothing executes from $B300. Copying the bank anyway clobbered whatever the
+  // supplied base snapshot keeps at $B300 - for a song capture that can be sample data, which is exactly
+  // the "pitches way off" and bleeding the user heard.
+  //
+  // THE VOICES ARE 6 AND 7. The game's `$15AD` effect-start routine starts its one or two voices from the
+  // last slots (the live Mesen capture of Rosa's spell showed the sound on S-DSP voices 6 and 7), so the
+  // header's track 6/7 pointers are used and ALL eight are zeroed first: leaving the base song's other six
+  // track pointers in place made the base song play underneath the effect - the "sound effects bleeding
+  // into each other" report.
+  for (std::size_t i = 0; i < 8; ++i) {
+    const std::size_t p = kSpcHeaderBytes + kFf4SongHeaderAram + i * 2u;
+    spc[p] = 0;
+    spc[p + 1] = 0;
+  }
   std::uint32_t cursor = kRawStreamAram;
   for (std::size_t voice = 0; voice < 2; ++voice) {
     const std::uint16_t pointer = static_cast<std::uint16_t>(cursor);
-    const std::size_t p = kSpcHeaderBytes + kFf4SongHeaderAram + voice * 2u;
+    const std::size_t p = kSpcHeaderBytes + kFf4SongHeaderAram + (voice == 0 ? 6u : 7u) * 2u;
     spc[p] = static_cast<std::uint8_t>(pointer & 0xFF);
     spc[p + 1] = static_cast<std::uint8_t>(pointer >> 8);
     const auto& stream = effect.streams[voice];

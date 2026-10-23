@@ -221,9 +221,9 @@ int main() {
         check(patched, "the raw ROM stream patch applies (" + detail + ")");
         if (patched) {
           const std::size_t aram = 0x100;
-          const auto pointer = [&spc, aram](std::size_t voice) {
-            return static_cast<std::uint16_t>(spc[aram + 0x2000 + voice * 2] |
-                                              (spc[aram + 0x2001 + voice * 2] << 8));
+          const auto pointer = [&spc, aram](std::size_t track) {
+            return static_cast<std::uint16_t>(spc[aram + 0x2000 + track * 2] |
+                                              (spc[aram + 0x2001 + track * 2] << 8));
           };
           const auto bytesAt = [&spc, aram](std::size_t word, std::size_t count) {
             std::vector<std::uint8_t> bytes;
@@ -232,9 +232,17 @@ int main() {
             }
             return bytes;
           };
-          const auto first = pointer(0);
-          const auto second = pointer(1);
-          check(first != 0 && second != 0, "both raw track pointers are written");
+          // The game's effect-start routine uses the last two tracks (live capture: S-DSP voices 6/7),
+          // and every other track pointer is zeroed so the base song does not play underneath the effect.
+          const auto first = pointer(6);
+          const auto second = pointer(7);
+          check(first != 0 && second != 0, "raw pointers are written at tracks 6 and 7");
+          bool othersZero = true;
+          for (std::size_t track = 0; track < 8; ++track) {
+            if (track == 6 || track == 7) continue;
+            if (pointer(track) != 0) othersZero = false;
+          }
+          check(othersZero, "the base song's other six track pointers are cleared (no bleed)");
           // The first stream is preceded by the four-byte instant tempo set the raw patch writes
           // (`D2 00 00 6F`, FF4's 120 BPM) because effect streams carry no tempo of their own and the
           // base snapshot's captured mid-song tempo left the file playing at a crawl.
@@ -247,13 +255,8 @@ int main() {
           check(at1.size() == raw.streams[1].size() &&
                     std::equal(raw.streams[1].begin(), raw.streams[1].end(), at1.begin()),
                 "the second header pointer addresses the cartridge's second stream verbatim");
-          const bool bankMatches =
-              std::equal(rom.begin() + akseq::codec::snes::kFf4EffectBankRom,
-                         rom.begin() + akseq::codec::snes::kFf4EffectBankRom +
-                             akseq::codec::snes::kFf4EffectBankBytes,
-                         spc.begin() + static_cast<std::ptrdiff_t>(
-                                          0x100 + akseq::codec::snes::kFf4EffectBankAram));
-          check(bankMatches, "the effect bank at ARAM $B300 is the ROM's bank verbatim");
+          // The bank is deliberately NOT copied into $B300: nothing executes from it (effect streams have
+          // no absolute jumps), and copying it over a song capture's data is what broke pitches/bleed.
         }
       }
     }
