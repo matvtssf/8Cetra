@@ -1,0 +1,131 @@
+// FF4 effect .spc export straight from the cartridge streams. See the header for what this is and is not.
+#include "akseq/codec/snes/ff4_sfx_raw_spc.h"
+
+#include <algorithm>
+#include <cstdio>
+#include <cstring>
+
+namespace akseq::codec::snes {
+namespace {
+
+constexpr std::size_t kSpcHeaderBytes = 0x100;
+constexpr std::size_t kSpcAramBytes = 0x10000;
+constexpr std::size_t kSpcFileBytes = kSpcHeaderBytes + kSpcAramBytes + 0x80;
+// Where the raw streams are written in the snapshot: after the eight-pointer header, in ARAM the base's
+// own song bytes occupy. The base song is replaced wholesale, so this is free; the bound keeps the write
+// below the driver's tables at $1900+ of the FF4 image and any captured sample data.
+constexpr std::uint16_t kRawStreamAram = 0x2100;
+constexpr std::size_t kRawStreamLimit = 0x400;
+
+[[nodiscard]] std::uint16_t readU16(std::span<const std::uint8_t> bytes, std::size_t at) {
+  return static_cast<std::uint16_t>(bytes[at] | (bytes[at + 1] << 8));
+}
+
+// V1 command operand counts, indexed by opcode (docs/24 section 2). Notes are 0x00-0xD1.
+[[nodiscard]] int operandCount(std::uint8_t opcode) {
+  switch (opcode) {
+    case 0xD2: case 0xD3: case 0xD6: case 0xD7: case 0xD8: case 0xD9:
+    case 0xF2: case 0xF3: case 0xF5:
+      return 3;
+    case 0xD5: case 0xF4:
+      return 2;
+    case 0xD4: case 0xDA: case 0xDB: case 0xDC: case 0xDD: case 0xDE: case 0xDF: case 0xE0:
+      return 1;
+    default:
+      return 0;
+  }
+}
+
+[[nodiscard]] bool isEnd(std::uint8_t opcode) { return opcode == 0xF1 || opcode >= 0xF7; }
+
+}  // namespace
+
+Ff4RawEffect readFf4EffectRawStreams(std::span<const std::uint8_t> rom, int effectIndex) {
+  Ff4RawEffect out;
+  if (effectIndex < 0 || effectIndex > 0x7F) {
+    out.detail = "effect index out of range";
+    return out;
+  }
+  const std::size_t entry = kFf4EffectTableRom + 4u * static_cast<std::size_t>(effectIndex);
+  if (entry + 4u > rom.size() || kFf4EffectBankRom + kFf4EffectBankBytes > rom.size()) {
+    out.detail = "the ROM is shorter than its effect table/bank";
+    return out;
+  }
+  const std::uint16_t first = readU16(rom, entry);
+  const std::uint16_t second = readU16(rom, entry + 2);
+  // The driver's own empty-slot rule: equal words (and a null word) mean this voice is not used.
+  const std::uint16_t words[2] = {first, second};
+  for (std::uint16_t word : words) {
+    if (word == 0 || word == first && word == second) {
+      out.streams.emplace_back();
+      continue;
+    }
+    if (word < kFf4EffectBankAram || word >= kFf4EffectBankAram + kFf4EffectBankBytes) {
+      out.detail = "an effect stream pointer is outside the $B300 bank";
+      out.streams.emplace_back();
+      continue;
+    }
+    std::vector<std::uint8_t> stream;
+    std::uint32_t at = static_cast<std::uint32_t>(kFf4EffectBankRom) + (word - kFf4EffectBankAram);
+    bool ended = false;
+    for (int guard = 0; guard < 0x1000; ++guard) {
+      if (at >= rom.size()) break;
+      const std::uint8_t opcode = rom[at];
+      stream.push_back(opcode);
+      const int operands = operandCount(opcode);
+      for (int i = 0; i < operands && at + 1 + i < rom.size(); ++i) {
+        stream.push_back(rom[at + 1 + static_cast<std::size_t>(i)]);
+      }
+      at += 1 + static_cast<std::uint32_t>(operands);
+      if (isEnd(opcode)) {
+        ended = true;
+        break;
+      }
+    }
+    if (!ended) out.detail = "an effect stream did not reach an End opcode";
+    out.streams.push_back(std::move(stream));
+  }
+  return out;
+}
+
+bool patchFf4SpcWithRawEffect(std::vector<std::uint8_t>& spc, std::span<const std::uint8_t> rom,
+                              int effectIndex, std::string* detail) {
+  if (detail != nullptr) detail->clear();
+  if (spc.size() != kSpcFileBytes) {
+    if (detail != nullptr) *detail = "the snapshot is not the expected size";
+    return false;
+  }
+  const Ff4RawEffect effect = readFf4EffectRawStreams(rom, effectIndex);
+  std::size_t total = 0;
+  for (const auto& stream : effect.streams) total += stream.size();
+  if (total == 0 || total > kRawStreamLimit) {
+    if (detail != nullptr) *detail = effect.detail.empty() ? "the effect has no streams to write" : effect.detail;
+    return false;
+  }
+  // The bank is part of the executed program (the streams live at absolute $B300+ addresses in the stream
+  // data's operands, if any), so it is copied verbatim.
+  std::copy_n(rom.begin() + kFf4EffectBankRom, kFf4EffectBankBytes,
+              spc.begin() + static_cast<std::ptrdiff_t>(kSpcHeaderBytes + kFf4EffectBankAram));
+  std::uint32_t cursor = kRawStreamAram;
+  for (std::size_t voice = 0; voice < 2; ++voice) {
+    const std::uint16_t pointer = static_cast<std::uint16_t>(cursor);
+    const std::size_t p = kSpcHeaderBytes + kFf4SongHeaderAram + voice * 2u;
+    spc[p] = static_cast<std::uint8_t>(pointer & 0xFF);
+    spc[p + 1] = static_cast<std::uint8_t>(pointer >> 8);
+    const auto& stream = effect.streams[voice];
+    if (stream.empty()) continue;
+    std::copy(stream.begin(), stream.end(),
+              spc.begin() + static_cast<std::ptrdiff_t>(kSpcHeaderBytes + cursor));
+    cursor += static_cast<std::uint32_t>(stream.size());
+  }
+  if (detail != nullptr) {
+    char text[160];
+    std::snprintf(text, sizeof text, "raw ROM streams: %zu + %zu byte(s) at ARAM $%04X",
+                  effect.streams[0].size(), effect.streams[1].size(),
+                  static_cast<unsigned>(kRawStreamAram));
+    *detail = text;
+  }
+  return true;
+}
+
+}  // namespace akseq::codec::snes

@@ -26,6 +26,7 @@
 #include "akseq/codec/snes/akao_snes_v1.h"  // decodeSpcToFf7
 #include "akseq/codec/snes/snes_export_base.h"
 #include "akseq/codec/snes/snes_spc.h"
+#include "akseq/codec/snes/ff4_sfx_raw_spc.h"
 
 namespace fs = std::filesystem;
 using akseq::codec::snes::SnesImportOptions;
@@ -188,6 +189,69 @@ int main() {
       check(depth2 > 0 && depth10 > 0,
             "effect 108's vibrato DEPTH is FF4's operand 2 (2 and 10), not operand 3");
       check(oldDepth == 0, "effect 108 does not carry the old swapped depth 255");
+    }
+  }
+
+  // STRAIGHT-FROM-THE-ROM STREAMS (docs/129 follow-up). The `.spc` the user hears must play the
+  // cartridge's own commands, not our FF7-shaped re-encoding: the effect bank and the two voice streams
+  // are copied verbatim into the snapshot and the header pointers are set to them. This is what lets the
+  // file be the reference for the app's conversion, so it is checked structurally here.
+  {
+    const auto raw = akseq::codec::snes::readFf4EffectRawStreams(rom, 108);
+    check(raw.streams.size() == 2, "effect 108 exposes two raw voice streams");
+    if (raw.streams.size() == 2) {
+      check(raw.streams[0].size() == 47 && raw.streams[1].size() == 34,
+            "effect 108's raw streams are the measured 47 + 34 bytes, got " +
+                std::to_string(raw.streams[0].size()) + " + " + std::to_string(raw.streams[1].size()));
+      check(!raw.streams[0].empty() && raw.streams[0].front() == 0xF2 &&
+                raw.streams[0].back() == 0xF1,
+            "effect 108's first raw stream starts at its F2 command and ends at F1");
+    }
+    auto decoded = driver->decodeRomSoundEffect(rom, 108, decodeOptions);
+    check(decoded.ok(), "effect 108 decodes before the raw-stream check");
+    if (decoded.ok()) {
+      auto rawExported = akseq::codec::snes::exportSnesSpc(
+          "ff4", decoded.value, supplied, akseq::codec::snes::SpcExportOptions{});
+      check(rawExported.ok(), "effect 108 exports before the raw patch");
+      if (rawExported.ok()) {
+        std::vector<std::uint8_t> spc = rawExported.value.spc;
+        std::string detail;
+        const bool patched =
+            akseq::codec::snes::patchFf4SpcWithRawEffect(spc, rom, 108, &detail);
+        check(patched, "the raw ROM stream patch applies (" + detail + ")");
+        if (patched) {
+          const std::size_t aram = 0x100;
+          const auto pointer = [&spc, aram](std::size_t voice) {
+            return static_cast<std::uint16_t>(spc[aram + 0x2000 + voice * 2] |
+                                              (spc[aram + 0x2001 + voice * 2] << 8));
+          };
+          const auto bytesAt = [&spc, aram](std::size_t word, std::size_t count) {
+            std::vector<std::uint8_t> bytes;
+            for (std::size_t i = 0; i < count && i < 0x100; ++i) {
+              bytes.push_back(spc[aram + word + i]);
+            }
+            return bytes;
+          };
+          const auto first = pointer(0);
+          const auto second = pointer(1);
+          check(first != 0 && second != 0, "both raw track pointers are written");
+          const std::vector<std::uint8_t> at0 = bytesAt(first, raw.streams[0].size());
+          check(at0.size() >= raw.streams[0].size() &&
+                    std::equal(raw.streams[0].begin(), raw.streams[0].end(), at0.begin()),
+                "the first header pointer addresses the cartridge's first stream verbatim");
+          const std::vector<std::uint8_t> at1 = bytesAt(second, raw.streams[1].size());
+          check(at1.size() == raw.streams[1].size() &&
+                    std::equal(raw.streams[1].begin(), raw.streams[1].end(), at1.begin()),
+                "the second header pointer addresses the cartridge's second stream verbatim");
+          const bool bankMatches =
+              std::equal(rom.begin() + akseq::codec::snes::kFf4EffectBankRom,
+                         rom.begin() + akseq::codec::snes::kFf4EffectBankRom +
+                             akseq::codec::snes::kFf4EffectBankBytes,
+                         spc.begin() + static_cast<std::ptrdiff_t>(
+                                          0x100 + akseq::codec::snes::kFf4EffectBankAram));
+          check(bankMatches, "the effect bank at ARAM $B300 is the ROM's bank verbatim");
+        }
+      }
     }
   }
 

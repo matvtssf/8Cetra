@@ -91,3 +91,23 @@ from the corpus silently.
 effects decode, write a full-size SPC, and re-import with tracks and notes (639 checks, 0 failures). It also
 pins the 126-row effect list, the 2 dropped writer events per effect path, and effect 52's key-191 model so
 the pitch case above is exercised by the suite rather than by a one-off probe.
+
+## 129.5 STRAIGHT FROM THE ROM (2026-10-22, added after the first delivery)
+
+The first files were produced through the converted model (`exportSnesSpc`), which re-encodes the effect
+into FF4 commands from our FF7-shaped sequence. The user heard the difference in Chipsynth SFC and asked
+for the effects extracted **straight from the ROM**. The exporter now does that for FF4:
+`core/src/codec/snes/ff4_sfx_raw_spc.cpp` reads the effect table (`0x0239CC`) and the command bank
+(`0x022258`, copied to ARAM `$B300`), walks each voice stream only far enough to find its own End, writes
+the bytes **verbatim** into the supplied snapshot (ARAM `$2100+`) and sets the eight track pointers at
+`$2000`. The model export is still what builds the container, the supplied base and the driver's song-start
+loader (`SPC700 PC`), so the file is a valid `.spc`; the bytes it executes are the cartridge's.
+
+Measured for effect 108 (Sound Effect 6C): 47 + 34 byte streams, header pointers `$2100`/`$212F`, both
+streams and the whole `$1700`-byte bank byte-identical to the ROM (checked in
+`tests/ff4_sfx_spc_export.cpp`, 654 checks). This preserves `$DC`, `$D6`, pan fades and the GAIN-mode
+envelope the model path cannot represent. It does NOT run the game's `$15AD` effect-start routine (which
+also sets driver flags and the EON/NON/PMON shadows); that is the remaining known difference from an
+in-game trigger and is stated in the header.
+
+The delivered folder `I:\music work\SPC\ff4\sfx` was overwritten with these raw-stream files (126/126).

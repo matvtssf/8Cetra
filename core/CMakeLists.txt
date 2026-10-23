@@ -116,6 +116,7 @@ src/codec/snes/ff5_rom_songs_data.cpp
   # driver's defects cannot hide inside another's file.
   src/codec/snes/snes_spc.cpp
   src/codec/snes/ff4_spc_encode.cpp
+  src/codec/snes/ff4_sfx_raw_spc.cpp
   src/codec/snes/ff5_spc_encode.cpp
   src/codec/snes/ff6_spc_encode.cpp
   # THE DRIVER BASE THE APPLICATION SUPPLIES ITSELF (2026-10-18, the user's "why aren't we supplying it for

@@ -63,6 +63,7 @@
 // THE SPC OUTPUT WRITERS (docs/87). The FF4/FF5/FF6 output drivers return a whole `.spc` file, so the
 // shell needs the snapshot value type to validate a base before it hands it over.
 #include "akseq/codec/snes/snes_spc.h"
+#include "akseq/codec/snes/ff4_sfx_raw_spc.h"  // STRAIGHT-FROM-THE-ROM effect streams (docs/129)
 #include "akseq/codec/snes/snes_export_base.h"  // the reference snapshot the app supplies itself
 #include "akseq/codec/snes/ff6_spc_encode.h"    // decodeFf6SpcToFf7: the convert check re-decodes its own file
 // THE PS1 -> SNES "CONVERT ORIGINAL" PATH (the user's 2026-10-19 rule). The source bank is augmented with
@@ -10434,6 +10435,21 @@ std::vector<std::string> MainWindow::exportSnesSoundEffects(const std::filesyste
       manifest << effect.index << '\t' << title << "\t-\t" << decoded.value.tracks.size() << '\t'
                << notes << "\t0\texport-failed\n";
       continue;
+    }
+    // STRAIGHT FROM THE ROM (user, 2026-10-22: "can you do it straight from the ROMs?"). The model export
+    // above builds the container, the supplied base and the driver's song-start loader; FF4 then gets the
+    // cartridge's own effect streams patched in, so the file plays the game's `$DC`/`$D6`/pan commands
+    // rather than our FF7-shaped re-encoding. The model path's losses stay in the model for the app; the
+    // reference file no longer inherits them.
+    std::string rawDetail;
+    if (driverId == "ff4") {
+      if (akseq::codec::snes::patchFf4SpcWithRawEffect(exported.value.spc, romBytes_, effect.index,
+                                                       &rawDetail)) {
+        out.push_back("raw: effect " + std::to_string(effect.index) + ": " + rawDetail);
+      } else {
+        out.push_back("note: effect " + std::to_string(effect.index) +
+                      ": raw ROM stream patch not applied (" + rawDetail + "); file is the model export");
+      }
     }
     char fileName[80];
     std::snprintf(fileName, sizeof fileName, "%s_sfx_%03d.spc", driverId.c_str(), effect.index);
