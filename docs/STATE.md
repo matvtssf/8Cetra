@@ -4,7 +4,11 @@
 findings and their commits live in `docs/audits/07-fix-status.md`. If a document disagrees with this file about
 what is current, this file wins; if it disagrees about a measurement, the measurement's own document wins.
 
-Snapshot: 2026-10-17, after the audit-fix programme (see `docs/audits/00-*.md` … `07-fix-status.md`).
+Snapshot: 2026-10-23. The audit-fix programme remains current (`docs/audits/00-*.md` … `07-fix-status.md`).
+This week's input-family rounds: **SD2 (Seiken Densetsu 2, AKAO SNES V3-SD2)** lands, plays and
+defaults to the `sd2` target (docs/133, commits `1257c10`/`38c1172`); the **SuzukiSnes** family
+(SD3 / SMRPG, docs/134) is landing in the same week. Native `sd2`/`sd3`/`smrpg` output writers are
+Phase C follow-ups, registered as pending stubs so those games never default to ff7.
 
 ## What the product is
 
