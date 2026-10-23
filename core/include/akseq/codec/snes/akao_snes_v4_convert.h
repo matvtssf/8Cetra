@@ -439,6 +439,13 @@ struct Ff6ConvertOptions {
 
   // Which CPU-controlled branch to take (0 = StopAndReport, 1 = Tier 1 loop, 2 = Tier 2 gate 1, 3 = Tier 3 gate 2).
   int cpuJumpBranch = 0;
+
+  // THE SRCN A VOICE STARTS WITH, carried into the ARAM decode. 0 (the default) keeps every existing
+  // caller byte-identical: the decoder's `lastProgram` stays -1 and no initial program change is
+  // emitted. The CT SOUND-EFFECT decode passes 2 -- the driver's SFX start leaves a voice on sample slot
+  // 2 before any `$DC` -- which `decodeFf6AramSongToFf7` forwards to `Ff6DecodeOptions::initialProgram`
+  // and the converter emits as each track's first `0xA1 ProgramChange` (docs/130 section 5).
+  int initialProgram = 0;
 };
 
 // FILL THE CT PER-PROGRAM ENVELOPE TABLE FROM A SNAPSHOT'S ARAM. `adsrTableAram` is the page the driver's

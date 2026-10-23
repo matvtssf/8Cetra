@@ -712,6 +712,12 @@ constexpr std::size_t kCtPwmWidthMin = 33;
 constexpr std::size_t kCtPwmWidthMax = 63;
 constexpr std::size_t kCtPwmFrameCount = kCtPwmWidthMax - kCtPwmWidthMin + 1u;
 constexpr std::size_t kCtPwmSourceBrrBytes = 45;  // the driver-resident pulse: one attack + four loop blocks
+// THE CARTRIDGE'S COPY OF THE PULSE. Slot 16's pulse is the driver's own instrument (docs/94 section 6); the
+// cartridge holds its UNMODULATED template at ROM 0x74087 - one silent block plus four full-scale blocks, the
+// last carrying END|LOOP (measured: headers 02 C2 C2 C2 C3). The runtime duty is rewritten by the driver and
+// is reproduced by the frames `appendCtPwmPulseRow` bakes; this address is the pulse row's honest cartridge
+// source when a bank carries one (workspace probe: the 45 bytes walk exactly to that last block).
+constexpr std::uint32_t kCtPwmTemplateRomAddress = 0x74087;
 constexpr std::int16_t kCtPwmAmplitude = 18000;
 
 struct CtPwmPulseRow {
@@ -2267,17 +2273,27 @@ std::shared_ptr<const AkaoBank> buildSnesResidentSfxBankForImport(
   namespace snes = akseq::codec::snes;
 
   // One resident row: where its BRR payload is in the cartridge, the loop the DIR names, and (only for
-  // the CT table, whose generated header states them) the length and END-LOOP bit that must be found in
-  // the ROM -- a mismatch means the image is not the one the table describes, so the bank is refused
-  // rather than built from bytes the table does not account for.
+  // the CT table, whose generated header states them) the length, END-LOOP bit and per-slot tuning word that
+  // must be found in the ROM -- a mismatch means the image is not the one the table describes, so the bank
+  // is refused rather than built from bytes the table does not account for.
+  constexpr int kNoResidentTuning = -32768;
   struct ResidentRow {
     std::uint32_t romOffset = 0;
     std::uint32_t loopOffset = 0;  // bytes into the payload; 0 is a VALID whole-sample loop start
     std::uint32_t expectedLength = 0;  // 0 = not asserted (FF4/FF5/FF6 walk it themselves)
     int expectedBrrLoop = -1;          // -1 = not asserted; 0/1 = the END block's LOOP bit
+    // THE CARTRIDGE'S PER-SLOT TUNING WORD (CT only): unity key and residual cents from the driver's ARAM
+    // $1F00 table, already resolved by the generated header. `kNoResidentTuning` keeps the other three games
+    // on the existing 72 - rateTuningShift(storedRate) route.
+    int tuningUnity = kNoResidentTuning;
+    int tuningCents = 0;
   };
   std::vector<ResidentRow> rows;
   std::string source;
+  // Chrono Trigger's bank also carries DIR slot 16, the driver's PWM pulse: CT effects select it directly (11
+  // of the 183 listed effects, the sustained 86/E0/E1/E2 among them), and without a row those voices would get
+  // the player's fallback program. The append is gated on the CT branch having accepted the cartridge.
+  bool appendCtPwm = false;
 
   // THE LENGTH: whole 9-byte BRR blocks up to and including the one carrying the END flag. The bound is
   // 256 blocks (2,304 bytes), not the 64 blocks this walk used before: FF4's seventh boot row is a 1,044-
@@ -2406,6 +2422,12 @@ std::shared_ptr<const AkaoBank> buildSnesResidentSfxBankForImport(
         row.loopOffset = sample.loopOffsetBytes;
         row.expectedLength = sample.lengthBytes;
         row.expectedBrrLoop = (sample.brrEndLoop != 0) ? 1 : 0;
+        // THE DRIVER'S PER-SLOT TUNING WORD (ARAM $1F00, docs/131 section 7.2). The generated header already
+        // resolved the word through the format's law with base key 69; the bank must use those values with NO
+        // rate fold, because the live S-DSP registers say so (effect 0x88 plays slot 5 at 10832 where the
+        // word's law gives ~10778-10935 and a unity-72 row gives 3898).
+        row.tuningUnity = sample.unityKey;
+        row.tuningCents = sample.fineTuneCents;
         rows.push_back(row);
         expectedAt += sample.lengthBytes;
       }
@@ -2415,6 +2437,31 @@ std::shared_ptr<const AkaoBank> buildSnesResidentSfxBankForImport(
         }
         return nullptr;
       }
+      // THE PWM PULSE'S CARTRIDGE SOURCE, checked before the row is claimed: slot 16's pulse template is the
+      // measured 45-byte stream at ROM 0x74087 (one silent block + four full-scale blocks, END|LOOP on the
+      // last). A mismatch means this image's pulse is not the one the row below records, so the whole bank is
+      // refused rather than carrying a source address that belongs to other bytes.
+      bool pwmTemplateOk =
+          rom.size() >= static_cast<std::size_t>(kCtPwmTemplateRomAddress) + kCtPwmSourceBrrBytes;
+      if (pwmTemplateOk) {
+        constexpr std::size_t kTemplateBlocks = kCtPwmSourceBrrBytes / 9u;
+        for (std::size_t block = 0; block < kTemplateBlocks; ++block) {
+          const std::uint8_t header = rom[kCtPwmTemplateRomAddress + block * 9u];
+          const bool isLast = block + 1u == kTemplateBlocks;
+          if (((header & 1u) != 0u) != isLast || (isLast && (header & 2u) == 0u)) {
+            pwmTemplateOk = false;
+            break;
+          }
+        }
+      }
+      if (!pwmTemplateOk) {
+        if (detail != nullptr) {
+          *detail = "resident SFX bank: the Chrono Trigger image's PWM pulse template at ROM 0x074087 is not "
+                    "the measured 45-byte stream (silent block + four full-scale blocks, END|LOOP last)";
+        }
+        return nullptr;
+      }
+      appendCtPwm = true;
       source = "Chrono Trigger resident SFX bank";
     } else {
       // FF6's resident set IS library rows 0-7: the generated library's own header states "the eight
@@ -2453,6 +2500,9 @@ std::shared_ptr<const AkaoBank> buildSnesResidentSfxBankForImport(
   std::size_t wholeSampleLoops = 0;
   std::size_t baseRows = 0;
   std::size_t copies = 0;
+  std::size_t tunedRows = 0;      // CT: base rows carrying the driver's own ARAM $1F00 word
+  int tunedUnityMin = 1000;
+  int tunedUnityMax = -1000;
   for (std::size_t slot = 0; slot < rows.size(); ++slot) {
     const ResidentRow& row = rows[slot];
     const std::uint32_t length = payloadLength(rom, row.romOffset);
@@ -2521,8 +2571,22 @@ std::shared_ptr<const AkaoBank> buildSnesResidentSfxBankForImport(
     art.adsrFields = neutral;
     art.adsr = adsrFromFields(neutral.data());
     const RateTuningShift shift = rateTuningShift(transcoded.storedRateHz);
-    art.unityKey = 72 - shift.semitones;
-    art.fineTuneCents = shift.cents + transcoded.loopPitchCorrectionCents;
+    if (row.tuningUnity != kNoResidentTuning) {
+      // THE CARTRIDGE'S OWN TUNING WORD, NOT A UNITY-72 DEFAULT AND NOT A RATE FOLD. CT's resident samples
+      // are tuned by the driver's ARAM $1F00 table (words 00E1 C8C4 00E1 00E1 0000 007A 0019 0000 005A ->
+      // unity 71 74 71 71 69 62 67 69 64), and the live S-DSP registers agree with the raw word law rather
+      // than with `72 - rateTuningShift(storedRate)`: effect 0x88's slot-5 note is pitch register 10832,
+      // the word's law gives 10778 for key 79 (10909 before the fine cents), and a unity-72 row plays 3898.
+      // The only extra term is the transcode's loop-length correction, which belongs to the stored bytes.
+      art.unityKey = row.tuningUnity;
+      art.fineTuneCents = row.tuningCents + transcoded.loopPitchCorrectionCents;
+      ++tunedRows;
+      tunedUnityMin = std::min(tunedUnityMin, row.tuningUnity);
+      tunedUnityMax = std::max(tunedUnityMax, row.tuningUnity);
+    } else {
+      art.unityKey = 72 - shift.semitones;
+      art.fineTuneCents = shift.cents + transcoded.loopPitchCorrectionCents;
+    }
     art.storedRateHz = static_cast<std::uint32_t>(std::lround(transcoded.storedRateHz));
     bank.articulationNames.push_back(sampleName(bank.articulations.size()));
     bank.programMap[slot] = static_cast<std::int32_t>(bank.articulations.size());
@@ -2575,9 +2639,18 @@ std::shared_ptr<const AkaoBank> buildSnesResidentSfxBankForImport(
       // sound LOWER than the clamped note at the test key. Until the copy encoding is exact, the simple
       // octave-up unity is what the pitch-range check pins: the copy still halves/quarters the register,
       // which is the job (keeping the note inside range instead of saturating it).
-      const RateTuningShift copyShift = rateTuningShift(copyTranscoded.storedRateHz);
-      copyArt.unityKey = 72 - copyShift.semitones + 12 * octave;
-      copyArt.fineTuneCents = copyShift.cents + copyTranscoded.loopPitchCorrectionCents;
+      if (row.tuningUnity != kNoResidentTuning) {
+        // A TUNED ROW'S COPIES INHERIT THE TUNING: the copy is the same content decimated 2x/4x, so its key
+        // is the base row's tuned key plus the octaves its content moved; the word's cents carry over and
+        // only the copy's own loop-length correction is added. (Leaving the copies on the unity-72 formula
+        // would have kept high notes of a tuned row off by the same 3-10 semitones.)
+        copyArt.unityKey = art.unityKey + 12 * octave;
+        copyArt.fineTuneCents = row.tuningCents + copyTranscoded.loopPitchCorrectionCents;
+      } else {
+        const RateTuningShift copyShift = rateTuningShift(copyTranscoded.storedRateHz);
+        copyArt.unityKey = 72 - copyShift.semitones + 12 * octave;
+        copyArt.fineTuneCents = copyShift.cents + copyTranscoded.loopPitchCorrectionCents;
+      }
       copyArt.storedRateHz = static_cast<std::uint32_t>(std::lround(copyTranscoded.storedRateHz));
       copyArt.octaveCopyOf = static_cast<std::int16_t>(baseArtIndex);
       copyArt.octaveShift = static_cast<std::uint8_t>(octave);
@@ -2604,6 +2677,30 @@ std::shared_ptr<const AkaoBank> buildSnesResidentSfxBankForImport(
     if (detail != nullptr) *detail = source + ": no row could be decoded";
     return nullptr;
   }
+  // ---- THE RESIDENT PWM PULSE (CHRONO TRIGGER's program 16) --------------------------------------
+  //
+  // CT effects select DIR slot 16 as well as the nine boot-resident SFX samples: measured over the 183 listed
+  // effects, 11 name program 16, and the SUSTAINED ones (86 Telepod powering up, E0 Top of Black Omen, E1
+  // Mammon Machine, E2 Lavos 2nd form) hold it for seconds. Slot 16 is not one of the nine samples: it is the
+  // driver's own pulse-width-modulated square wave (docs/94 section 6), which the driver rewrites every frame.
+  // The CT music slot banks append its modelled row through `appendCtPwmPulseRow`; this bank appends the SAME
+  // row, so an effect's program-16 voices play the measured 3.048 Hz triangle duty law instead of falling
+  // through to the player's default program.
+  //
+  // PLACEMENT: after the nine base rows AND their octave copies, so the base-row indices and
+  // `programMap[0..8]` cannot move; `programMap[16]` is grown to reach it. NO OCTAVE COPIES are appended for
+  // it, because the music banks append none either (the row's own 56 kHz rate and the Player's PwmPulse
+  // animation carry its pitch/level).
+  std::size_t pwmRows = 0;
+  if (appendCtPwm) {
+    const CtPwmPulseRow pwm =
+        appendCtPwmPulseRow(bank, cursor, kCtPwmTemplateRomAddress, kCtPwmSourceBrrBytes);
+    if (pwm.appended) {
+      if (bank.programMap.size() <= 16u) bank.programMap.resize(17u, -1);
+      bank.programMap[16] = static_cast<std::int32_t>(bank.articulations.size() - 1u);
+      pwmRows = 1;
+    }
+  }
   if (detail != nullptr) {
     // THE ROW COUNT AND THE PROGRAM COUNT ARE DIFFERENT NUMBERS once the octave copies are appended: the
     // rows are base + copies, while the program map's last mapped program is the largest copy program. The
@@ -2616,14 +2713,33 @@ std::shared_ptr<const AkaoBank> buildSnesResidentSfxBankForImport(
         highestProgram = program;
       }
     }
-    char line[768];
-    std::snprintf(line, sizeof line,
-                  "%s: %zu resident sound-effect row(s) = %zu base row(s) (%zu one-shot, %zu looped, %zu "
-                  "of them whole-sample loops at DIR loop == start) + %zu octave copy(ies); %zu "
-                  "program(s) mapped (highest 0..%zu); %zu bytes of SPU-ADPCM; the loop decision is each "
-                  "base row's END-block LOOP bit, not a library flag",
-                  source.c_str(), bank.articulations.size(), baseRows, oneShots, loopedRows,
-                  wholeSampleLoops, copies, mappedPrograms, highestProgram, bank.samples.size());
+    char line[800];
+    int used = std::snprintf(
+        line, sizeof line,
+        "%s: %zu resident sound-effect row(s) = %zu base row(s) (%zu one-shot, %zu looped, %zu of them "
+        "whole-sample loops at DIR loop == start) + %zu octave copy(ies)",
+        source.c_str(), bank.articulations.size(), baseRows, oneShots, loopedRows, wholeSampleLoops,
+        copies);
+    if (used < 0) used = 0;
+    if (pwmRows != 0) {
+      // Only a CT bank carries the slot-16 pulse; the other games' rows are the nine/eight/seven samples
+      // alone, so the clause is omitted rather than printed as a zero.
+      used += std::snprintf(line + used, sizeof line - static_cast<std::size_t>(used),
+                            " + %zu PWM row(s) (DIR slot 16, program 16)", pwmRows);
+    }
+    if (tunedRows != 0 && used > 0 && static_cast<std::size_t>(used) < sizeof line) {
+      // CT only: the base rows carry the driver's own ARAM $1F00 tuning words (unity 62..74 here), not the
+      // music banks' unity-72 default. Stated in the label so the pitch cannot regress silently.
+      used += std::snprintf(line + used, sizeof line - static_cast<std::size_t>(used),
+                            "; %zu row(s) tuned by the driver's ARAM $1F00 words (unity %d..%d)", tunedRows,
+                            tunedUnityMin, tunedUnityMax);
+    }
+    if (used > 0 && static_cast<std::size_t>(used) < sizeof line) {
+      std::snprintf(line + used, sizeof line - static_cast<std::size_t>(used),
+                    "; %zu program(s) mapped (highest 0..%zu); %zu bytes of SPU-ADPCM; the loop decision "
+                    "is each base row's END-block LOOP bit, not a library flag",
+                    mappedPrograms, highestProgram, bank.samples.size());
+    }
     *detail = line;
   }
   return std::make_shared<const AkaoBank>(std::move(bank));

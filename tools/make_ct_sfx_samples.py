@@ -18,6 +18,12 @@ WHAT IS MEASURED, and each finding is a hard check rather than a printed observa
     order reproduces the nine rows;
   * every END block carries END=1 and LOOP=1; the DIR loop offset is 27 bytes (+3 whole BRR blocks) for
     slots 1,2,3,4,6,7,8 and 0 (loop == start, a whole-sample loop) for slots 0 and 5;
+  * THE PER-SLOT TUNING WORDS at ARAM $1F00 are identical in all 183 captures: 00E1 C8C4 00E1 00E1 0000
+    007A 0019 0000 005A. Under the format's law with base key 69 they are unity keys 71 74 71 71 69 62 67
+    69 64 with cents -23 45 -23 -23 0 -25 -39 0 22 - NOT unity 72. The resident SFX bank must apply them
+    with no rate fold (the hardware registers of effects 0x88/0x4B say so; docs/131 section 7.2);
+  * THE DEFAULT PROGRAM for the 17 effects that never issue $DC is DIR slot 2 (hardware plays SRCN 2 for
+    0x4B and 0xFE), so the bank's programMap[2] must be the slot-2 row; the decode side emits program 2;
   * the effect table at ROM 0x7430B lists 183 effects (181 first-word streams, 2 second-word-only, 170 with
     both words); walking every stream with the ROM's own CT command widths - following $E9/$EA JumpToSfx
     destinations through the same table - terminates all of them, and yields the $DC program operands
@@ -40,6 +46,7 @@ THEN:        python tools/check_generated_provenance.py --write   (re-stamps the
 """
 import hashlib
 import io
+import math
 import os
 import re
 import struct
@@ -119,6 +126,41 @@ EXPECTED_ROWS = [
 # The two .spc files whose effect-table FIRST word is null: their SECOND word is the stream, and the
 # oracle captures prove the driver plays them (dp $8E = the id, and dp $20 = second + a small cursor).
 EFFECT_SECOND_WORD_ONLY_CAPTURES = (0x67, 0x80)
+# THE DRIVER'S PER-SLOT TUNING WORDS. CT's instrument loader copies a two-byte word per SRC slot from ARAM
+# $1F00 (docs/94 section 2.5; the loader immediate names the page, and the shifted 314 rip names the same
+# address, so the table is not driver-relative). MEASURED identical in all 183 captures, little-endian:
+TUNING_TABLE_ARAM = 0x1F00
+EXPECTED_TUNING_WORDS = (0x00E1, 0xC8C4, 0x00E1, 0x00E1, 0x0000, 0x007A, 0x0019, 0x0000, 0x005A)
+# The unity key / fine cents each word implies under the format's law with base key 69 (same formula as
+# `akseq::play::snesTuningKeyForWord`). These are the values the resident SFX bank must use; the
+# Mesen cross-check in docs/131 pins them against live pitch registers.
+EXPECTED_TUNING_KEYS = (71, 74, 71, 71, 69, 62, 67, 69, 64)
+EXPECTED_TUNING_CENTS = (-23, 45, -23, -23, 0, -25, -39, 0, 22)
+
+
+def tuning_key_for_word(word):
+    """The AKAO SNES tuning law, restated here exactly as `akseq::play::snesTuningKeyForWord` computes it:
+    pitch_scale = (t1 <= 0x7F ? 1 + t1/256 : t1/256) + t2/65536, semitones = 12*log2(scale), the residual
+    normalised into [-0.5, 0.5) semitones, unity key = 69 - whole semitones, fine = residual*100 cents.
+    Python's round() is banker's; the C++ uses std::lround (half away from zero), so round explicitly."""
+    t1 = word & 0xFF
+    t2 = (word >> 8) & 0xFF
+    scale = (1.0 + t1 / 256.0) if t1 <= 0x7F else (t1 / 256.0)
+    scale += t2 / 65536.0
+    if scale <= 0.0:
+        return 72, 0
+    semitones = math.log2(scale) * 12.0
+    coarse = math.floor(semitones) if semitones >= 0.0 else math.ceil(semitones)
+    fine = semitones - coarse
+    if fine >= 0.5:
+        coarse += 1
+        fine -= 1.0
+    elif fine <= -0.5:
+        coarse -= 1
+        fine += 1.0
+    cents = int(math.floor(fine * 100.0 + 0.5)) if fine >= 0.0 else -int(
+        math.floor(-fine * 100.0 + 0.5))
+    return 69 - int(coarse), cents
 
 failures = []
 
@@ -232,6 +274,7 @@ def measure_oracle():
         return None
     ids = sorted(int(os.path.splitext(f)[0], 16) for f in files)
     canonical = None
+    canonical_tuning = None
     for name in files:
         parsed = parse_spc(os.path.join(ORACLE, name))
         if parsed is None:
@@ -256,6 +299,17 @@ def measure_oracle():
         elif key != canonical:
             fail("%s: DIR slots 0-8 differ from %s - the resident set is not identical in every "
                  "capture" % (name, canonical_name))
+        # THE PER-SLOT TUNING WORDS: two LE bytes per slot at ARAM $1F00, identical in every capture.
+        words = tuple(read_u16(aram, TUNING_TABLE_ARAM + 2 * slot)
+                      for slot in range(RESIDENT_SLOT_COUNT))
+        if canonical_tuning is None:
+            canonical_tuning = words
+            canonical_tuning_name = name
+        elif words != canonical_tuning:
+            fail("%s: ARAM $%04X tuning words %s differ from %s's %s - the per-slot tuning table is not "
+                 "identical in every capture"
+                 % (name, TUNING_TABLE_ARAM, ["%04X" % w for w in words], canonical_tuning_name,
+                    ["%04X" % w for w in canonical_tuning]))
     if canonical is None:
         fail("no .spc capture could be read")
         return None
@@ -269,6 +323,8 @@ def measure_oracle():
             fail("oracle slot %d: no END-flagged BRR block from ARAM $%04X" % (slot, start))
             continue
         payload = canonical_aram[start:start + length]
+        word = canonical_tuning[slot]
+        unity, cents = tuning_key_for_word(word)
         rows.append({
             "dirSlot": slot,
             "aramStart": start,
@@ -279,8 +335,12 @@ def measure_oracle():
             "endHeader": end_header,
             "sha1": sha1_hex(payload),
             "payload": payload,
+            "tuningWord": word,
+            "unityKey": unity,
+            "fineTuneCents": cents,
         })
-    return {"files": files, "ids": ids, "rows": rows, "canonicalName": canonical_name}
+    return {"files": files, "ids": ids, "rows": rows, "canonicalName": canonical_name,
+            "tuningWords": canonical_tuning}
 
 
 def check_row_facts(row):
@@ -305,6 +365,17 @@ def check_row_facts(row):
     if row["loopOffsetBytes"] % 9 != 0:
         fail("oracle slot %d: loop offset %d is not a whole BRR block"
              % (slot, row["loopOffsetBytes"]))
+    # THE TUNING WORD AND THE LAW IT IMPLIES: both pinned, because the bank's pitch depends on them and a
+    # changed word (or a changed law) is exactly the census drift this generator must stop.
+    if row["tuningWord"] != EXPECTED_TUNING_WORDS[slot]:
+        fail("oracle slot %d: ARAM $%04X tuning word is 0x%04X, the table was measured with 0x%04X"
+             % (slot, TUNING_TABLE_ARAM, row["tuningWord"], EXPECTED_TUNING_WORDS[slot]))
+    if (row["unityKey"], row["fineTuneCents"]) != (EXPECTED_TUNING_KEYS[slot],
+                                                   EXPECTED_TUNING_CENTS[slot]):
+        fail("oracle slot %d: tuning word 0x%04X gives unity %d / %d cents under the law, the table was "
+             "measured with unity %d / %d cents"
+             % (slot, row["tuningWord"], row["unityKey"], row["fineTuneCents"],
+                EXPECTED_TUNING_KEYS[slot], EXPECTED_TUNING_CENTS[slot]))
 
 
 def check_rom(rom, oracle):
@@ -504,6 +575,30 @@ def emit_header(oracle, census):
     w("// census would undercount the effects by two. Id 0x3F is named by the pack but its table entry is")
     w("// fully null, so it is not an effect and is not listed.")
     w("//")
+    w("// THE TUNING WORDS ARE MEASURED, AND THEY ARE NOT UNITY. CT's instrument loader copies a two-byte")
+    w("// word per SRC slot from ARAM $%04X (docs/94 section 2.5). In ALL %d captures slots 0-8 hold the same"
+      % (TUNING_TABLE_ARAM, len(oracle["files"])))
+    w("// nine words, little-endian: %s."
+      % " ".join("%04X" % w for w in oracle["tuningWords"]))
+    w("// Under the format's law with base key 69 (pitch_scale = (t1<=0x7F ? 1+t1/256 : t1/256) + t2/65536,")
+    w("// semitones = 12*log2(scale), residual normalised into [-0.5,0.5)) they are unity keys")
+    w("// %s with fine cents %s - NOT unity 72. The bank applies exactly these"
+      % (" ".join("%d" % u for u in EXPECTED_TUNING_KEYS),
+         " ".join("%d" % c for c in EXPECTED_TUNING_CENTS)))
+    w("// values to each base row, with NO rate fold (the music banks fold the transcoder's stored rate in;")
+    w("// the live S-DSP registers say the effects bank must not). THE MESEN CROSS-CHECK: effect 0x88 plays")
+    w("// slot 5 at pitch register 10832; the word's law predicts 10778 for key 79 (10909 without the")
+    w("// -25-cent residual, the figure the hardware comparison quoted), i.e. within 9 cents. A unity-72")
+    w("// row plays that note at 3898 - about 17.7 semitones flat. For effect 0x4B the hardware registers")
+    w("// 4280 (SRCN 2, key 72) and 10088 (SRCN 6, key 83); the words predict 4282 and 10091. The row's")
+    w("// `unityKey` is the word's whole semitones and `fineTuneCents` its residual plus only the")
+    w("// loop-length correction.")
+    w("//")
+    w("// THE DEFAULT PROGRAM IS DIR SLOT 2. Seventeen listed effects never issue $DC (00 04 06 08 40 4B 5C")
+    w("// 75 7B 88 94 9D B0 D7 DF E7 FE); the Mesen traces show the hardware playing SRCN 2 for them (0x4B")
+    w("// and 0xFE voice 0 both sound SRCN 2), so the decode side emits program 2 and this bank's")
+    w("// `programMap[2]` is the slot-2 base row. Nothing here assumes slot 0.")
+    w("//")
     w("// THE LOOP FACTS ARE HARDWARE, NOT POLICY:")
     w("//   * every END-flagged BRR block carries END=1 LOOP=1 (headers 0x8B 0x8B 0x9B 0x7B 0xBB 0x97")
     w("//     0x9B 0x7B 0x8B, slots 0-8);")
@@ -550,10 +645,10 @@ def emit_header(oracle, census):
     w("//     they are not baked here. Effect TITLES live in the separate ct_sfx_names_generated.h (the")
     w("//     import driver's table, docs/130 section 6), and `instruments/ct.sample_library.json` is the")
     w("//     user's sample-naming file; neither is duplicated here.")
-    w("//   * NO ROWS FOR PROGRAMS 16 OR 32-38. The bank maps resident slots 0-8 only. Program 16 is the")
-    w("//     driver's PWM pulse (a different sample, docs/94 section 6), and 32/33/34/38 are per-song")
-    w("//     samples the game's music loader loads, not boot-resident; effects selecting them cannot be")
-    w("//     served by the resident bank and that is stated as a limitation rather than invented.")
+    w("//   * NO ROWS FOR PROGRAMS 32-38. Program 16 is the driver's PWM pulse and IS served by the")
+    w("//     synthesized PWM row the CT music banks append (`appendCtPwmPulseRow`); 32/33/34/38 are")
+    w("//     per-song samples the game's music loader loads, not boot-resident, so effects selecting them")
+    w("//     cannot be served by the resident bank and that is stated as a limitation rather than invented.")
     w("//   * NO SAMPLE EDITING. The bytes are the cartridge's own; only the loop DECISION and POINT are")
     w("//     recorded, and the bank transcodes them through the same decodeBrr/transcode path as every")
     w("//     other SNES bank.")
@@ -573,6 +668,10 @@ def emit_header(oracle, census):
     w("  std::uint32_t romAddress = 0;      // FILE offset into the .sfc of the same bytes")
     w("  std::uint32_t lengthBytes = 0;     // walked BRR bytes, block 0 through the END-flagged block")
     w("  std::uint32_t loopOffsetBytes = 0; // bytes into the payload; 0 is a VALID whole-sample loop")
+    w("  std::uint16_t tuningWord = 0;      // the driver's per-slot word from ARAM $1F00 (little-endian)")
+    w("  std::int16_t unityKey = 72;        // the key that plays this row at its designed pitch")
+    w("  std::int16_t fineTuneCents = 0;    // that word's residual cents (plus the loop correction in")
+    w("                                     // the bank row; this field is the word's value alone)")
     w("  std::uint8_t hasLoop = 0;          // the DECIDED value: the END block's LOOP bit (all nine rows)")
     w("  std::uint8_t brrEndLoop = 0;       // the END block's LOOP bit as read from the BRR header")
     w("  std::uint32_t contentHash = 0;     // first 8 hex digits of the payload's sha1, as a number")
@@ -581,6 +680,8 @@ def emit_header(oracle, census):
     w("inline constexpr std::size_t kCtSfxSampleCount = %d;" % len(rows))
     w("inline constexpr std::uint16_t kCtSfxDirPageAram = 0x%04X;  // DSP register $5D in every capture"
       % DIR_PAGE_ARAM)
+    w("inline constexpr std::uint16_t kCtSfxTuningTableAram = 0x%04X;  // two LE bytes per SRC slot"
+      % TUNING_TABLE_ARAM)
     w("inline constexpr std::uint32_t kCtSfxResidentRomAddress = 0x%06X;  // the whole resident block"
       % RESIDENT_ROM)
     w("inline constexpr std::uint32_t kCtSfxResidentLengthBytes = %d;" % RESIDENT_LENGTH)
@@ -594,12 +695,13 @@ def emit_header(oracle, census):
     w("")
     w("inline constexpr CtSfxSample kCtSfxSamples[kCtSfxSampleCount] = {")
     for row, expected in zip(rows, EXPECTED_ROWS):
-        hash_value = int(expected[6], 16)
-        w("    {%uu, %uu, %u, 0x%06Xu, %uu, %uu, %u, %u, 0x%su},  // slot %d, ARAM $%04X, ROM 0x%06X"
+        w("    {%uu, %uu, %u, 0x%06Xu, %uu, %uu, 0x%04Xu, %d, %d, %u, %u, 0x%su},  // slot %d, ARAM $%04X, "
+          "ROM 0x%06X, tuning 0x%04X"
           % (row["aramStart"], row["aramLoop"], row["dirSlot"], row["romAddress"],
-             row["lengthBytes"], row["loopOffsetBytes"],
-             1 if (row["endHeader"] & 2) else 0, 1 if (row["endHeader"] & 2) else 0,
-             expected[6], row["dirSlot"], row["aramStart"], row["romAddress"]))
+             row["lengthBytes"], row["loopOffsetBytes"], row["tuningWord"], row["unityKey"],
+             row["fineTuneCents"], 1 if (row["endHeader"] & 2) else 0,
+             1 if (row["endHeader"] & 2) else 0, expected[6], row["dirSlot"], row["aramStart"],
+             row["romAddress"], row["tuningWord"]))
     w("};")
     w("")
     w("// The two loop-at-start rows, named for the tests and the report: they are the rows a")
@@ -613,15 +715,23 @@ def emit_header(oracle, census):
 def print_report(oracle, census):
     rows = oracle["rows"]
     print("\nCT resident SFX samples (oracle: %s)" % ORACLE)
-    print("  %-4s %-6s %-6s %-4s %-7s %-5s %-4s %-6s %-5s %-10s %s" % (
-        "slot", "ARAM", "loop", "off", "len", "blks", "END", "LOOP", "has", "ROM", "sha1"))
+    print("  %-4s %-6s %-6s %-4s %-7s %-5s %-4s %-6s %-5s %-10s %-6s %-5s %s" % (
+        "slot", "ARAM", "loop", "off", "len", "blks", "END", "LOOP", "has", "ROM", "tune",
+        "unity", "cents"))
     for row in rows:
-        print("  %-4d $%04X $%04X %-4d %-7d %-5d 0x%02X   %-4d %-6d 0x%06X %s" % (
+        print("  %-4d $%04X $%04X %-4d %-7d %-5d 0x%02X   %-4d %-6d 0x%06X 0x%04X %-5d %d" % (
             row["dirSlot"], row["aramStart"], row["aramLoop"], row["loopOffsetBytes"],
             row["lengthBytes"], row["blocks"], row["endHeader"],
-            1 if row["endHeader"] & 2 else 0, row["hasLoop"], row["romAddress"], row["sha1"][:12]))
+            1 if row["endHeader"] & 2 else 0, row["hasLoop"], row["romAddress"], row["tuningWord"],
+            row["unityKey"], row["fineTuneCents"]))
     print("  resident block: ROM 0x%06X..0x%06X (%d bytes, %d whole BRR blocks)"
           % (RESIDENT_ROM, RESIDENT_END_ROM, RESIDENT_LENGTH, RESIDENT_LENGTH // 9))
+    print("  tuning words (ARAM $%04X, identical in all %d captures): %s"
+          % (TUNING_TABLE_ARAM, len(oracle["files"]),
+             " ".join("%04X" % w for w in oracle["tuningWords"])))
+    print("  law: base key 69 -> unity %s, cents %s (NO rate fold)"
+          % (" ".join("%d" % u for u in EXPECTED_TUNING_KEYS),
+             " ".join("%d" % c for c in EXPECTED_TUNING_CENTS)))
     print("  loop decision: %d of %d rows loop (hasLoop = the END block's LOOP bit); %d loop-at-start"
           % (sum(r["hasLoop"] for r in rows), len(rows),
              sum(1 for r in rows if r["loopOffsetBytes"] == 0)))
@@ -641,8 +751,9 @@ def print_report(oracle, census):
         print("    slot %d: %2d effect(s), sustained: %s"
               % (slot, census["slotCounts"].get(slot, 0),
                  " ".join("%02X" % i for i in users) or "-"))
-    print("  slots the effects also select but the resident bank cannot serve: 16 (PWM pulse), "
-          "32/33/34/38 (per-song samples)")
+    print("  slots the effects also select but the resident bank cannot serve: 32/33/34/38 (per-song "
+          "samples); DIR slot 16 is the PWM pulse, served by a synthesized PWM row")
+
 
 
 def main():

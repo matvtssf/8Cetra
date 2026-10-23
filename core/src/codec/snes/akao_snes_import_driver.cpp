@@ -1148,8 +1148,17 @@ constexpr std::uint16_t kCtSfxRegionEndAram = 0x5C24;
 constexpr std::size_t kCtSfxFlatMaxBytes = 0x800;
 // The cartridge's boot-resident SFX samples are DIR slots 0..8 (scratch/ctsfx/HANDOFF.md section B,
 // measured in all 183 oracle captures). A `$DC ProgramChange` operand IS the SRC slot for this
-// driver, so a program outside 0..8 selects a sample the game loads per song.
+// driver, so a program outside 0..8 selects a sample the game loads per song -- EXCEPT slot 16, which is
+// the driver's own pulse-width-modulated square wave (docs/94 section 6): the resident-SFX bank carries a
+// synthesised row for it (docs/131 section 6), so it is served and must not be reported as a gap.
 constexpr int kCtSfxResidentSlotCount = 9;
+constexpr int kCtSfxPwmSlot = 16;
+// THE SRCN A CT SOUND EFFECT'S VOICE STARTS ON, before its stream's first `$DC` (docs/130 section 5).
+// The driver's SFX start leaves the voice on sample slot 2; a stream with no `$DC` therefore still keys
+// slot 2. MEASURED from the Mesen traces (scratch/ctsfx/mcp/evidence): effect 0x4B voice 0 has no `$DC`
+// and reads SRCN 2; 0xFE has none and reads SRCN 2. The 17 no-`$DC` effects are 00 04 06 08 40 4B 5C 75
+// 7B 88 94 9D B0 D7 DF E7 FE. This is a SOUND-EFFECT-ONLY value: music passes 0 (no override).
+constexpr int kCtSfxInitialProgram = 2;
 
 static_assert(kCtSfxStreamAram == 0x3300, "the CT stream area's ARAM base moved");
 static_assert(kCtSfxStreamAramEnd == 0x4700, "the CT stream area's ARAM end moved");
@@ -1278,6 +1287,9 @@ std::vector<SnesSfxEffect> ctSoundEffects(std::span<const std::uint8_t> rom) {
     std::sort(programs.begin(), programs.end());
     programs.erase(std::unique(programs.begin(), programs.end()), programs.end());
     for (const int program : programs) {
+      // Slot 16 is the driver's PWM pulse: the resident-SFX bank synthesises its row (docs/131 section 6),
+      // so only the per-song sample slots beyond the resident set are a genuine coverage gap.
+      if (program == kCtSfxPwmSlot) continue;
       if (program < 0 || program >= kCtSfxResidentSlotCount) effect.nonResidentPrograms.push_back(program);
     }
     out.push_back(std::move(effect));
@@ -1367,8 +1379,16 @@ base::Result<akseq::codec::akao::Sequence> ctDecodeRomSoundEffect(
   }
 
   // 4. The existing V4-CT ARAM decoder + converter (the same call a CT snapshot takes).
+  //
+  // AND WITH THE DRIVER'S INITIAL SRCN. A V4-CT sound effect's voice starts on sample slot 2 and only a
+  // `$DC` in the stream changes it; the 17 no-`$DC` effects (00 04 06 08 40 4B 5C 75 7B 88 94 9D B0 D7
+  // DF E7 FE) therefore play slot 2 on hardware. MEASURED from the Mesen traces (scratch/ctsfx/mcp/
+  // evidence): effect 0x4B voice 0 has no `$DC` and reads SRCN 2, and 0xFE reads SRCN 2. The decoder's
+  // `initialProgram` is 0 for every music decode, so this is the only path that changes.
+  Ff6ConvertOptions convertOptions = ff6Options(sfxDecodeOptions(options));
+  convertOptions.initialProgram = kCtSfxInitialProgram;
   base::Result<akseq::codec::akao::Sequence> decoded =
-      decodeFf6AramSongToFf7(aram, ff6Options(sfxDecodeOptions(options)));
+      decodeFf6AramSongToFf7(aram, convertOptions);
   if (!decoded.ok()) return decoded;
   decoded.value.diagnostics.push_back(
       std::string("sound effect ") + (found->title.empty() ? sfxTitle(found->index) : found->title) +
@@ -1387,10 +1407,9 @@ base::Result<akseq::codec::akao::Sequence> ctDecodeRomSoundEffect(
       programs += std::to_string(program);
     }
     decoded.value.diagnostics.push_back(
-        "program(s) " + programs + " select sample slots outside the cartridge's " +
-        std::to_string(kCtSfxResidentSlotCount) +
-        " boot-resident SFX samples (DIR slots 0..8), so the resident-SFX bank cannot sound this "
-        "effect faithfully: the game loads those samples per song (docs/130 section 5)");
+        "program(s) " + programs + " select per-song sample slots the cartridge does not hold resident " +
+        "(not DIR slots 0..8 and not the slot-16 PWM pulse), so the resident-SFX bank cannot carry them: " +
+        "the game loads those samples with the current song (docs/130 section 5, docs/131 section 6)");
   }
   if (!found->verified) {
     decoded.value.diagnostics.push_back("this effect is offered with a caveat: " + found->caveat);

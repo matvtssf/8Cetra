@@ -640,6 +640,9 @@ base::Result<akao::Sequence> decodeFf6AramSongToFf7(std::span<const std::uint8_t
 
   Ff6DecodeOptions decodeOptions;
   decodeOptions.cpuJumpBranch = options.cpuJumpBranch;
+  // THE VOICE'S INITIAL SRCN: 0 for every existing caller (music is byte-identical); 2 for the CT
+  // sound-effect decode, which reads the driver's SFX start. See Ff6ConvertOptions::initialProgram.
+  decodeOptions.initialProgram = options.initialProgram;
   // THE VARIANT THE PROBE ESTABLISHED: CT's command table and four CT command meanings, or FF6's.
   decodeOptions.variant = probe.variant;
   auto decoded = decodeFf6RomSong(image, song, decodeOptions, kFf6DriverBaseUnknown);

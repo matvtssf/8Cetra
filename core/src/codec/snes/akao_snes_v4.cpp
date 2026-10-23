@@ -678,6 +678,15 @@ base::Result<Ff6Song> decodeFf6RomSong(std::span<const std::uint8_t> rom, const 
     }
 
     TrackState state;
+    // THE VOICE'S INITIAL SRCN, WHEN THE CALLER MEASURED ONE. 0 (the default, and every music decode)
+    // leaves `lastProgram` at -1 -- the driver's "no program yet" state -- so no music byte changes.
+    // A positive `initialProgram` is the CT sound-effect law: the SFX start leaves the voice on sample
+    // slot 2, and a stream with no `$DC` keeps it (docs/130 section 5). Recording it on the track is
+    // what lets the converter emit the `0xA1 ProgramChange` the bank needs.
+    if (options.initialProgram > 0) {
+      state.lastProgram = options.initialProgram;
+      track.initialProgram = options.initialProgram;
+    }
     std::uint32_t pc = track.startRomAddress;
     std::int32_t tick = 0;
     std::size_t events = 0;

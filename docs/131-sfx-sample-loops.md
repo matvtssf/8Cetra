@@ -86,12 +86,37 @@ DIR page `$1E00` and slots 0-8 identical in every capture. Every END block is EN
 
 "effects using it" counts the 183 listed effects whose streams select that `$DC` slot (both voices, jumps
 followed); "sustained users" are the subset whose stream carries an infinite `$E2` loop. Nine is the resident
-set; DIR slot 16 is the driver's PWM pulse (`$1DC2`, docs/94 §6) and slots 32+ are per-song samples, not
-resident.
+set; DIR slot 16 is the driver's own PWM pulse (`$1DC2`, loop `$1DCB`; docs/94 §6), not one of the nine — the
+resident bank serves it with a synthesized PWM row built by the same helper the CT music banks use (§6) — and
+slots 32+ are per-song samples the music loader loads, not boot-resident.
 
 Content sharing with FF6's resident set (`ff6_sample_library_generated.h` rows 0-7): **five rows are
 byte-identical** — CT 0 = FF6 0 (`dca1f2f4`), CT 3 = FF6 3 (`b498c058`), CT 4 = FF6 4 (`a64e6372`), CT 5 = FF6 5
 (`598d6641`), CT 8 = FF6 7 (`a7f73a25`). The test re-proves this from the two cartridges' bytes.
+
+**The per-slot tuning words (ARAM `$1F00`).** CT's instrument loader copies a two-byte word per SRC slot from
+ARAM `$1F00` (docs/94 §2.5). In all 183 captures the resident slots hold the same nine little-endian words, and
+the format's law (base key 69: `pitch_scale = (t1<=0x7F ? 1+t1/256 : t1/256) + t2/65536`,
+`semitones = 12*log2(scale)`, residual normalised to [-0.5, 0.5)) gives:
+
+| slot | tuning word | unity key | fine cents |
+|---|---|---|---|
+| 0 | `0x00E1` | 71 | -23 |
+| 1 | `0xC8C4` | **74** | +45 |
+| 2 | `0x00E1` | 71 | -23 |
+| 3 | `0x00E1` | 71 | -23 |
+| 4 | `0x0000` | 69 | 0 |
+| 5 | `0x007A` | **62** | -25 |
+| 6 | `0x0019` | **67** | -39 |
+| 7 | `0x0000` | 69 | 0 |
+| 8 | `0x005A` | 64 | +22 |
+
+They are NOT unity 72, and the resident SFX bank applies them with **no rate fold** (the music banks fold the
+transcoder's stored rate into the key; the live S-DSP registers say the effects bank must not — §7.2). The
+generated header carries `tuningWord`/`unityKey`/`fineTuneCents` per row and the generator hard-fails if a word
+or the law's value drifts. **The default program for the 17 effects that never issue `$DC`** (`00 04 06 08 40
+4B 5C 75 7B 88 94 9D B0 D7 DF E7 FE`) is DIR slot 2: the Mesen traces show the hardware playing SRCN 2 for
+`0x4B` and `0xFE` (both voice 0), the decode side emits program 2, and `programMap[2]` is the slot-2 base row.
 
 ### 3.2 FF4 — the boot DIR at ROM `0x021858`, payload at ROM `0x02187C` (ARAM `$CA70`)
 
@@ -245,9 +270,10 @@ rows must be contiguous and in slot order, each walked length and END-block LOOP
 and the row's DIR loop offset must be a whole BRR block. Detail lines (measured):
 
 ```
-Chrono Trigger resident SFX bank: 24 resident sound-effect row(s) = 9 base row(s) (0 one-shot, 9 looped,
-2 of them whole-sample loops at DIR loop == start) + 15 octave copy(ies); 18 program(s) mapped (highest
-0..17); 1360 bytes of SPU-ADPCM; the loop decision is each base row's END-block LOOP bit, not a library flag
+Chrono Trigger resident SFX bank: 25 resident sound-effect row(s) = 9 base row(s) (0 one-shot, 9 looped,
+2 of them whole-sample loops at DIR loop == start) + 15 octave copy(ies) + 1 PWM row(s) (DIR slot 16,
+program 16); 9 row(s) tuned by the driver's ARAM $1F00 words (unity 62..74); 18 program(s) mapped (highest
+0..17); 1440 bytes of SPU-ADPCM; the loop decision is each base row's END-block LOOP bit, not a library flag
 FF4 resident boot SFX bank: 20 row(s) = 7 base row(s) (1 one-shot, 6 looped, 0 whole-sample) + 13 copies; ...
 FF5 resident SFX bank: 22 row(s) = 8 base row(s) (0 one-shot, 8 looped, 6 whole-sample) + 14 copies; ...
 FF6 resident SFX bank: 22 row(s) = 8 base row(s) (0 one-shot, 8 looped, 5 whole-sample) + 14 copies; ...
@@ -257,10 +283,33 @@ The **octave copies** are the pre-existing pitch-range policy (`PlayerOptions::P
 after each base row the builder appends a +1- and +2-octave decimated copy with `octaveCopyOf` = the base
 row's articulation index and a raised unity key, so a note above 4x unity is played by a copy at a lower
 register instead of being clamped. The copy program is `slot + 6*octave`; with more than six base slots a
-later base row/copy can shadow the same program number (measured: CT 9 of 15 copies reachable by program,
-6 shadowed; FF4 11/2; FF5 and FF6 10/4). That collision is pre-existing and harmless for playback, because the
+later base row/copy can shadow the same program number (measured: CT 8 of 15 copies reachable by program,
+7 shadowed; FF4 11/2; FF5 and FF6 10/4). That collision is pre-existing and harmless for playback, because the
 Player resolves a copy through `octaveCopyOf`, not through a program change; the test measures both counts
 instead of asserting all copies are program-reachable.
+
+**The PWM row (program 16) is part of the CT bank.** CT's effects select DIR slot 16 as well as the nine SFX
+samples: measured over the 183 listed effects, 11 name program 16, and the sustained `86` (Telepod powering
+up), `E0` (Top of Black Omen), `E1` (Mammon Machine) and `E2` (Lavos 2nd form) hold it — the MCP comparison
+that opened this gap measured slot 16 looping in those effects. Slot 16 is the driver's own PWM pulse, so the
+resident bank appends the SAME row the CT music slot banks append, through the shared `appendCtPwmPulseRow`:
+the measured 31-frame duty set (triangle, 3.048 Hz, once per emulated frame, duty 33/64..63/64), one silent
+attack block, loop at block 1, stored at 56 kHz, named `PWM pulse (instrument 16)`. It is appended AFTER the
+nine base rows and their octave copies, so the base-row indices and `programMap[0..8]` cannot move, and
+`programMap[16]` is grown to reach it; no octave copies are added for it (the music banks add none either).
+The row's cartridge source is the pulse's unmodulated template at ROM `0x74087` (45 bytes: one silent block
+plus four full-scale blocks, END|LOOP on the last; headers `02 C2 C2 C2 C3`), which the CT branch checks and
+refuses if it is not there. The test pins the encoded row (80 bytes, fnv1a32 `0xCF0EE98D`), its five PSX
+blocks with the loop on block 1, program 16's mapping, and that the row is byte-identical to the one
+`buildSnesRomSlotBankForImport` builds for a CT ROM song whose plan carries the pulse.
+
+**The base rows are tuned by the cartridge's own words.** The CT branch copies each row's `unityKey` and
+`fineTuneCents` from the generated table (the ARAM `$1F00` word resolved by the format's law) and does **not**
+subtract the transcoder's rate shift: the row's stored rate is a property of the encoded bytes, while the
+hardware's pitch is the word. The transcode's loop-length correction is added to the word's cents (measured 0
+on all nine rows). The octave copies of a tuned row inherit `base unity + 12*octave` and the word's cents, so
+high notes do not fall back to the untuned formula. The FF4/FF5/FF6 rows keep the previous
+`72 - rateTuningShift(storedRate)` route (their drivers' words were not part of this fix).
 
 ## 7. Hardware corroboration (the MCP teammate's Mesen traces)
 
@@ -304,10 +353,74 @@ for it.
 
 The hardware half of the claim therefore stands: the tiny loop-at-start rows are not one-shots on the S-DSP.
 
+The same MCP comparison also closed the last resident gap: **DIR slot 16 — the driver's PWM pulse — was
+measured looping in effects `86`, `E0`, `E1` and `E2`** (sustained `[LOOPS]` effects whose `$DC` operands name
+program 16). The resident bank maps it to the synthesized PWM row of §6, so those voices no longer fall back
+to the player's default program. Programs 32/33/34/38 remain per-song samples with no resident row (§9).
+
+### 7.1 The other three games: FF4/FF5/FF6 row-for-row agreement
+
+`mcp-sfx-verifier` completed the non-CT half in the same rig (`scratch/ctsfx/mcp/FF456_LOOP_ROWS.md`; machine
+check `scratch/ctsfx/mcp/other_games_crosscheck.json`): the ROM bytes our builders read against the captures'
+live DIR pages and END headers have **ZERO mismatches** in all three games.
+
+* **FF4** — 7 rows, DIR page `$1E00` identical in 16/16 `FF4SNES/99*.spc`; boot DIR ROM `0x021858`, payload
+  ROM `0x02187C`. Slots 0-5 loop with byte offsets **27, 27, 27, 36, 36, 54** (starts
+  `CA70 CAAF CAEE CB2D CB63 CB99`); **slot 6 (`CBE1`) is the deliberate one-shot: loop == start, 1,044 bytes,
+  END `0x01` (END=1, LOOP=0)** — the exact row a loop-offset-0 rule would falsely turn into a whole-sample
+  loop. Our bank reads those ROM bytes and gets the same decisions (slot 6 one-shot by the END bit). Mesen
+  traces of the 16 windows: resident rows caught **looping while held** in slot 0 ("The Porno Magazine!",
+  0.957/30.68 ms), slot 2 ("Dancing Girls", 1.7644 ms) and slot 5 (Chocobo Forest / Good Night / Gysahl's
+  Whistle / Ship Ahoy / Surprise, 0.43-0.64 ms); slots 1, 3, 4 and slot 6 were not reached by a sounding
+  voice in those windows. Caveat recorded by the probe: FF4's captures are song contexts, so the running
+  driver moves the DIR page after load (11/16 traces); the row list above comes from each file's own DIR and
+  is unaffected.
+* **FF5** — 8 rows, live DIR page `$1B00` identical in 68/68 captures. All eight END blocks are END=1 LOOP=1;
+  loop offsets **0, 0, 0, 27, 27, 0, 0, 0** (starts `4800 4824 4848 486C 48AB 48D8 48EA 48FC`, loops
+  `4800 4824 4848 4887 48C6 48D8 48EA 48FC`). **FF5 slot 7 is a whole-sample loop (loop == start) while FF6
+  slot 7 is +27 — the two games differ there, so one game's offset must not be copied to the other.** The
+  payload ROM (`0x041E41`, walked per row) reproduces the captured END headers exactly, and the builder's
+  start/loop arrays match all 68 captures. Mesen: 4/4 traces valid; the DIR page and slots 0-7 read live equal
+  the file's in every trace, but those four music captures play their own slots 32-41, so they confirm the
+  live DIR page rather than a held resident row — FF5's resident rows are corroborated statically 68/68.
+* **FF6** — 8 rows; the resident DIR words at ROM `0x052018` and the generated library's rows 0-7 both match
+  the live DIR in every capture with no mismatches. All eight END=1 LOOP=1; loop offsets
+  **0, 0, 0, 27, 27, 0, 0, 27**, lengths 36/36/36/63/45/18/18/81. The library marks five rows `hasLoop = 0`
+  (`libraryHasLoop 0` on the whole-sample rows 0,1,2,5,6) — the instrument-level flag the bank must not
+  follow; the END-bit rule loops all eight. Mesen traces of 8/8 windows: resident rows caught **looping while
+  held** in slot 0 (Good Night / Quiet Beach, 1.9096 ms), slot 3 (Rumbling, 1.1921 ms), slot 4 (Good Night /
+  Quiet Beach / Rumbling, 2.12-5.04 ms) and slot 7 (Good Night / Quiet Beach, 1.0608 / 64.3351 ms); slots 1,
+  2, 5, 6 were not reached in those windows and are corroborated statically.
+
+So the row lists our banks build are the hardware's rows in all three games, and every loop decision is
+corroborated either dynamically (where a real voice held the row) or statically from the DIR + END data.
+
+### 7.2 The CT pitch fix: the per-slot tuning words against live pitch registers
+
+The first CT resident bank ignored ARAM `$1F00`, hardcoded a unity-72 key and subtracted the transcoder's rate
+shift. The user heard it as "an octave or two low". Measured against the hardware (Mesen DSP pitch registers,
+effect ids from the captures):
+
+| effect | voice slot | note key | hardware register | old formula (unity 72 + rate fold) | word law (unity/cents) |
+|---|---|---|---|---|---|
+| `0x88` | 5 | 79 | **10832** | **3898** (stored 28000 Hz -> unity 80; **-1770 cents**, 17.7 semitones flat) | unity 62 / -25 -> **10778** (-8.6 cents) |
+| `0x4B` | 2 | 72 | **4280** | unity 72 -> 6137 (+633 cents) | unity 71 / -23 -> **4282.3** (+0.9 cents) |
+| `0x4B` | 6 | 83 | **10088** | unity 71 -> 6142 (-833 cents) | unity 67 / -39 -> **10091.4** (+0.6 cents) |
+
+The word law with **no rate fold** is the reading that matches: 4096*2^((79-62)/12) before the fine cents is
+10909 (the figure the MCP comparison quoted), and 10778 with the -25-cent residual, against the measured 10832.
+The bank now applies exactly that per base row (and copies inherit it). The test pins the nine words/keys/cents,
+the three register comparisons above, and the falsifiable half: the old formula cannot produce unity 62 for any
+stored rate a CT row can have, and it reproduces the shipped 3898 register that the hardware comparison heard.
+
+**The default program.** 17 of the 183 listed effects never issue `$DC`; the hardware plays SRCN 2 for them
+(`0x4B` and `0xFE` voice 0 measured), the decode side now emits program 2, and the bank's `programMap[2]` is
+the slot-2 base row — so the player's fallback never silently lands on slot 0.
+
 ## 8. Verification
 
 * `tools/devbuild.ps1 -Target akseq_core,ct_sfx_samples` — clean build, no warnings.
-* `ctest --test-dir build-ui -R "^ct_sfx_samples$"` — **PASS, 807 checks** (`build-ui\tests\ct_sfx_samples.exe`).
+* `ctest --test-dir build-ui -R "^ct_sfx_samples$"` — **PASS, 956 checks** (`build-ui\tests\ct_sfx_samples.exe`).
   The test is fixture-gated on the four SNES ROMs and exits 3 (ctest SKIPPED) without them, like `snes_sfx`.
   It also proves the CT integrity gate can fail: an image whose row 3 END block loses its LOOP bit, and one
   whose row 1 walked length no longer matches the table, are both REFUSED with a named reason.
@@ -318,28 +431,34 @@ The hardware half of the claim therefore stands: the tiny loop-at-start rows are
 * The header's provenance line passes `python tools/check_generated_provenance.py --check` once the Lead-owned
   mapping entry is present (it is: `ct_sfx_samples_generated.h` → `tools/make_ct_sfx_samples.py`).
 
-The test pins: the nine CT rows (address, length, loop offset, END header, `brrEndLoop`, `hasLoop`) re-walked
-from the CT ROM; the 5 CT↔FF6 shared rows byte-identical; the libraries' retained one-shot policies; the CT
-bank's 9 base rows, `programMap[slot] = base row`, and 15 octave copies; that `"ct"` and `"ff6"` build the same
-bank; FF4's 7 base rows (6 looped + slot 6 one-shot, 1,044 bytes); FF5's 8 looped with the **falsifiable
-check** that the old `loopOffset != 0` rule would have called six cartridge loops one-shots; FF6's 8 looped;
-and that a tampered CT resident block is refused rather than played.
+The test pins: the nine CT rows (address, length, loop offset, END header, `brrEndLoop`, `hasLoop`, and the
+`tuningWord`/`unityKey`/`fineTuneCents` the law gives) re-walked from the CT ROM; the 5 CT↔FF6 shared rows
+byte-identical; the libraries' retained one-shot policies; the CT bank's 9 base rows with the measured tuning
+keys (71/74/71/71/69/62/67/69/64) and no rate fold, `programMap[slot] = base row`, the default program 2
+resolving to the slot-2 row, 15 octave copies (tuned copies = base unity + 12*octave) and the PWM row
+(program 16); that `"ct"` and `"ff6"` build the same bank; the three Mesen register comparisons and the
+falsifiable old-formula 3898; FF4's 7 base rows (6 looped + slot 6 one-shot, 1,044 bytes); FF5's 8 looped
+with the **falsifiable check** that the old `loopOffset != 0` rule would have called six cartridge loops
+one-shots; FF6's 8 looped; and that a tampered CT resident block is refused rather than played.
 
 ## 9. What is NOT claimed
 
 * **No sample bytes were edited.** The rows are the cartridges' own BRR, transcoded through the same
   `decodeBrr → transcodeSnesBrrSample → encodeSpuAdpcm` pipeline every other SNES bank uses. Only the loop
   decision and point come from the measured DIR/END data.
-* **No audio-render comparison for FF4/FF5/FF6** is claimed here. The decision is hardware data (DIR + END
-  bits) plus the measured effect-to-slot census; the CT oracle captures have the independent Mesen trace of
-  §7, but no equivalent render-vs-hardware comparison was made for the FF4/FF5/FF6 resident banks this round.
+* **No audio-render (WAV) comparison for FF4/FF5/FF6** is claimed here. What those three games now have is
+  the MCP teammate's static row cross-check (ROM vs live DIR/END, zero mismatches, §7.1) plus dynamic Mesen
+  DSP traces for the slots a real voice reached (FF4 slots 0/2/5, FF6 slots 0/3/4/7); the rest are
+  corroborated statically, and FF5's four traces confirm its live DIR page but not a held resident row. No
+  rendered-audio vs hardware audio comparison was made for the FF4/FF5/FF6 resident banks this round.
 * **FF5 slots 0-2's change is inaudible in FF5** (no sustained user). It is made for one uniform rule, not
   because a user-visible FF5 sound changes; the audible FF5 changes are rows 5 and 7.
-* **The CT resident bank cannot serve every program an effect selects.** Effects also select program 16 (the
-  driver's PWM pulse) and 32/33/34/38 (per-song samples the music loader loads). The bank maps resident slots
-  0-8 only; sustained CT effects `E0..E3`, `B4`, `F4` use those programs and are a stated limitation, not
-  fabricated rows. The same class of limitation exists for FF5 programs 5-7 in the music library path and for
-  FF4 programs 67/68 (docs/127 §§7-9); this round narrows FF4's program-6 gap but does not close 67/68.
+* **The CT resident bank cannot serve every program an effect selects.** Effects also select programs
+  32/33/34/38 (per-song samples the music loader loads, not boot-resident). The bank maps resident slots 0-8
+  plus the driver's PWM pulse on program 16; sustained CT effects `B4` (33/34), `F4` (33), `E2`/`E3` (32) still
+  name those per-song programs and are a stated limitation, not fabricated rows. The same class of limitation
+  exists for FF5 programs 5-7 in the music library path and for FF4 programs 67/68 (docs/127 §§7-9); this round
+  narrows FF4's program-6 gap (and closes CT's program-16 gap) but does not close those.
 * **The octave-copy program-map shadowing** described in §6 is measured and reported, not fixed: the Player
   reaches copies through `octaveCopyOf`, so no sound is lost, but a program-number lookup of a shadowed copy
   would resolve to a different row.
@@ -352,9 +471,12 @@ and that a tampered CT resident block is refused rather than played.
 * `core/include/akseq/codec/snes/ct_sfx_samples_generated.h` — new, generated; nine CT rows + census constants
   + the loop-decision prose.
 * `core/src/play/snes_auto_bank.cpp` — `buildSnesResidentSfxBankForImport`: CT branch and `"ct"` id alias, the
-  hardware loop decision (`decoded.looped`, loop offset 0 kept), the 256-block length cap, and the detail line.
-* `tests/ct_sfx_samples.cpp` — new; 807 checks (§8).
+  hardware loop decision (`decoded.looped`, loop offset 0 kept), the 256-block length cap, the CT PWM row
+  (program 16, appended after the base rows and copies), and the detail line.
+* `tests/ct_sfx_samples.cpp` — new; 956 checks (§8).
 * `docs/131-sfx-sample-loops.md` — this document.
 * Fixtures used but not committed: `CTSNES/`, `FF4SNES/`, `FF5SNES/`, `FF6SNES/` ROMs and snapshots, and the
   oracle pack at `I:\Music Work\SPC\CTSoundFX`. Evidence scratch (untracked): `scratch/ctsfx/loops/` (this
-  round's probes), `scratch/ctsfx/mcp/evidence/_summary.json` (the Mesen trace summary).
+  round's probes), `scratch/ctsfx/mcp/evidence/` (the CT Mesen traces), `scratch/ctsfx/mcp/FF456_LOOP_ROWS.md`
+  + `scratch/ctsfx/mcp/other_games_crosscheck.json` (the other games' rows and the zero-mismatch cross-check),
+  and `scratch/ctsfx/mcp/evidence_ff4|ff5|ff6/` (their dynamic traces).

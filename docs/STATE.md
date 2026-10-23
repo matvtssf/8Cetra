@@ -1608,3 +1608,91 @@ build-tabs; docs/24 section 11.6 is marked APPLIED with the evidence.
 
 Still open from the capture: the GAIN-mode envelope translation (the app models ADSR) and the SFX start
 routine's per-voice pan/volume initialisation.
+
+### Follow-up 4 (2026-10-22): Chrono Trigger's sound effects, and the resident-SFX sample-loop rule (docs/130, 131, 132)
+
+The user, 2026-10-22: *"Chrono Trigger SNES's sound effects are not being detected, please try to find them a
+little better"* and *"there are some sound effect samples that are not being looped correctly in FF5/6/CT …
+you should be able to compare our extractions with … `I:\Music Work\SPC\CTSoundFX`"*, plus the explicit
+instruction to use the Mesen 2 MCP and 8Cetra's own MCP to compare. Commit `05aa2dd` is the code.
+
+**CT's effect bank, measured.** The cartridge's boot-resident V4-CT bank is at ARAM `$2F00` = ROM
+`0x07430B` (256 × two u16: the two voice pointers), streams at `$3300–$46FF` = ROM `0x07470B`, resident SFX
+samples at ARAM `$4700` = ROM `0x740B6` (9 BRR streams, DIR slots 0–8), all confirmed against the 183-capture
+oracle pack *and* the live emulator. The table was validated through the driver's own command widths (CT's
+60-byte table at ROM `0x73891`; commands start `$C4`; CT's End set is FF6's minus `$FD`, which is `VolumeAlt`),
+with `$E9/$EA` `JumpToSfx` flattened through the same table. **183 effects are listed and all 183 decode**
+(353 tracks, 887 source note events, 53 infinite `$E2` loops containing every one of the pack's 51 `[LOOPS]`
+ids; extras `E3/F4` documented). The count is 183, not 181: `0x67`/`0x80` have a null first table word and a
+valid second stream, proven from the captures' live `dp $8E` id and `dp $1E/$20` cursors. The pack's names are
+a **research claim** (Chrono Compendium, Dirtie/JLukas) baked by a provenance-stamped generator with the
+pack's `[LOOPS]` / `NOT USED IN EVENTS` / `REQUIRES SONG n` markers stored as facts, never as title text; 16
+effects select non-resident sample slots and the decode says so. Music is untouched (95 songs, same rows).
+Pinned by `tests/snes_sfx.cpp` (5,094 checks).
+
+**The loop rule, fixed for all four SNES AKAO games.** The resident-SFX builder had decided "looped" from
+`loopOffset != 0`, so every cartridge row whose DIR loop equals its start (FF5 slots 0,1,2,5,6,7; FF6 rows
+0,1,2,5,6; CT slots 0,5) played once although every one of those END blocks carries `END=1 LOOP=1`, and a
+576-byte length-walk cap had silently dropped FF4's real 1,044-byte 7th row. The decision is now the
+END-flagged BRR block's LOOP bit, with the DIR loop word (offset 0 = a whole-sample loop). Measured base
+rows: FF4 7 (6 looped + 1 one-shot, the 7th now reachable for sustained effects `0x7C/0x7D`), FF5 8 looped
+(was 2 looped + 6 one-shot), FF6 8 looped (was 3 + 5), **CT 9 looped** (2 whole-sample loops) from the new
+`tools/make_ct_sfx_samples.py` → `ct_sfx_samples_generated.h`, integrity-gated so a tampered image is refused
+rather than played. The rows changed where the user could hear it: FF6 rows 1/2/5 (`0xDF`, `0x21/0xFB`,
+`0x77/0xA7`), FF5 slots 5/7 (`0x3C/0x69/0x80/0x84`, `0x87`) and CT slots 0/5 — both loop-at-start rows, used
+by sustained effects `50/5E/71/BE/BF` and `6C/88/BB/C0/C3/E0`. The shell was passing its provenance id
+`"ct"` to the builder, which only knew `"ff4/5/6"`, so the Effects tab had been falling back to CT's *music*
+auto bank (62 rows); the builder now accepts `"ct"` and the shipped call is pinned by `ct_sfx_samples`. The
+instrument libraries' one-shot flags are deliberately retained and separately pinned (they are an instrument
+policy; the effects bank reproduces the cartridge). `tests/ct_sfx_samples.cpp`: 807 checks.
+
+**The MCP comparison the user asked for.** Mesen 2 MCP (headless, `tools/mesen_launch.ps1`, one SPC per
+session) read the live S-DSP and ARAM while the emulated SPC700 continued from each oracle capture: the
+table/streams/samples and the DIR page are byte-identical to the file and the cartridge (0 mismatches over
+57 captures), `dp $8E`/`dp $1E`/`dp $20` match the table entry and cursor, and **all nine CT resident DIR
+slots were measured repeating on hardware** (94 looping voices; whole-sample loops at slots 0 and 5; slot 7
+via effect `0x44`), including the ENDX lesson that "ENDX set" marks a pass, not a one-shot. 8Cetra's MCP on
+the verification shell (git worktree at the round base + this round's core; the `build-ui` shell of the
+moment was held by another workstream's build/test process) opens the same effects as `SNES AKAO V4` /
+driver `ct` with `has_loop`, our sequence loop ticks and the CT resident bank, and renders them sustained.
+The comparison tool (51 `[LOOPS]` ids) reports **MISMATCH 0: MATCH 40, PWM-served scope notes 5 (four of them
+the slot-16 PWM row, one the per-song slot-33 case), not measured 2, excluded capture-attribution 4**
+(docs/132). Also measured for the FF4/FF5/FF6 half: their row lists from the ROM bytes our builders read
+match the captures' live DIR/END data with zero mismatches (docs/131 §7.1).
+
+**The two pitch defects the user found while testing (2026-10-22, fixed after the commit above).**
+*"Cursor Selection is an octave lower than it should be ... probably 2 octaves"*. Two measured causes:
+(1) CT effects that never issue `$DC` start their cartridge voices on **SRC slot 2**, not slot 0 — proven
+from the Mesen traces (effect `0x4B` voice 0: no `$DC`, hardware `SRCN=2`; `0xFE`: `SRCN=2`). The decoder now
+carries `Ff6DecodeOptions::initialProgram` (default 0, so music is byte-identical) and only
+`ctDecodeRomSoundEffect` passes 2. (2) CT's driver copies a **two-byte tuning word per SRC slot from ARAM
+`$1F00`**; in all 183 captures the resident slots hold `00E1 C8C4 00E1 00E1 0000 007A 0019 0000 005A` (unity
+keys 71/74/71/71/69/62/67/69/64, not 72). The resident-SFX bank ignored them, which is the audible octave
+error: slot 5 played register 3898 where hardware plays 10832 (−1770 cents). The bank now applies the word's
+`unityKey`/`fineTuneCents` directly (no rate fold) and the generated table pins them. Measured after the fix
+on the same effects the Mesen traces cover: `0x4B` 4282/10091 vs hardware 4280/10088 (+0.9¢/+0.6¢), `0x88`
+10778 vs 10832 (−8.6¢), `0xFE` 4282 vs 4280 (+0.8¢).
+*"Voice of Lavos' pitch modulation ... not working because the pitch is clamped, we really need to get our
+SNES pitch limits right."* Loaded-song playback never left PlayerOptions' default `PitchRange::Clamp`, so a
+native S-DSP import was pinned at 4×unity and the chip model clipped the upward half of any modulation.
+`Playback::load` now chooses `WrapSnes` (the S-DSP's 14-bit register wrap) whenever the SOURCE or the target
+is an S-DSP family driver (ui/playback.cpp). The one-session Mesen reference for `CTSNES/999 Voice of
+Lavos.spc` is recorded (carrier SRCN 33, PITCH 3609↔7218 = one octave at ~0.79 Hz, PMON/NON clear during the
+watch); the app-side trajectory comparison is an **open item** (one sampled track still showed a 16-bit clamp
+value, and the snapshot route's track↔voice mapping differs from the Mesen reference), recorded rather than
+claimed fixed.
+
+**Verification.** Full `ctest --test-dir build-ui`: **153/153 green** at the committed state (including
+`gate_mcp_transport`, `gate_ui`, `hex_view`, `snes_sfx` 5,114, `ct_sfx_samples` 956, `snes_noise_clock` —
+whose CT effect pins moved 0/0 → 86 effects / 204 events because CT's effects now exist — and
+`generated_provenance`). The last pre-commit targeted run after the pitch fixes: `snes_sfx` PASS (5114
+checks), `ct_sfx_samples` PASS (956 checks), `generated_provenance` PASS. The canonical
+`build-ui\ui\akseq-qt.exe` prints `snes-sfx: opened sound effect 0` + the CT resident bank for
+`--rom CTSNES\Chrono Trigger (USA).sfc --snes-sfx 0/13`. New tools: `tools/make_ct_sfx_names.py`,
+`tools/make_ct_sfx_samples.py`, `tools/mesen_sfx_loop_probe.py`, `tools/sfx_loop_compare.py`,
+`tools/devbuild.ps1` (serialised builds for the shared tree). Limits are stated in docs/130 §7-8 (no effect
+names in the cartridge; 7 effects use per-song-loaded sample slots the resident bank cannot carry — program
+16 is served by the synthesised PWM row — and an effect decode carries no per-slot tuning/envelope state
+beyond the measured tuning words) and docs/131 §8 (FF4/FF5/FF6 have no per-effect SPC oracle; their loop
+evidence is the cartridge DIR/BRR plus the effect census, with CT's identical samples cross-checked on
+hardware).

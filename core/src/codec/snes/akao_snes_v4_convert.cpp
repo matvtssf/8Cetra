@@ -936,6 +936,23 @@ std::size_t adsrSlotEvents = 0;
     if (source.echoOn) {
       build.pushRaw(0xC2, Category::Control, "ReverbOn", {});
     }
+    // ---- THE DRIVER'S INITIAL SRCN, WHEN THE DECODE MEASURED ONE (CT EFFECTS) --------------------
+    //
+    // A V4-CT sound effect starts its voices with the S-DSP's SRCN at slot 2 and a stream only changes
+    // it with `$DC`. Effects 0x00/0x4B/0x88/0xFE and the rest of the 17 no-`$DC` rows therefore sound
+    // on slot 2 on hardware -- Mesen reads SRCN 2 for 0x4B voice 0 and 0xFE, while a `$DC`-carrying
+    // effect keeps its own slot (0x41 = 4 and 3). The decode reports that initial program
+    // (`Ff6Track::initialProgram`, from `Ff6DecodeOptions::initialProgram`); emitting it as the track's
+    // first `0xA1` is what makes the resident bank play slot 2 instead of the bank default. Music never
+    // sets it (-1 here), so every music sequence is byte-identical.
+    if (source.initialProgram >= 0) {
+      build.pushRaw(0xA1, Category::Control, "ProgramChange",
+                    {static_cast<std::uint8_t>(source.initialProgram & 0x7F)});
+      ctEmittedProgram = source.initialProgram & 0x7F;
+      ctMelodicProgram = source.initialProgram & 0x7F;
+      ctSourceProgram = source.initialProgram;
+      tally.bump("the track's INITIAL program (the driver's SRCN before any $DC) emitted as 0xA1");
+    }
 
     if (t == 0) {
       // THE METER AND TEMPO PROLOGUE. FF6's driver has no time-signature command, and tools that

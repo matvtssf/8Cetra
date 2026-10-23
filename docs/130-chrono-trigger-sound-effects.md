@@ -152,6 +152,19 @@ FF6's effect path does (docs/127 §5):
    rearranged driver (ladder + command table + pitch table at CT's offsets, and the `e8 24 8d 20 9a
    00` song-init immediate), so the walk uses CT's command widths and meanings and the CT tempo law.
 
+**A VOICE STARTS ON SAMPLE SLOT 2, AND THAT IS A DECODE INPUT.** The driver's sound-effect start
+leaves each voice's SRCN at 2; a stream only changes it with `$DC`. So an effect that never sends
+`$DC` plays slot 2 on hardware — MEASURED from the Mesen traces (`scratch/ctsfx/mcp/evidence`): effect
+`0x4B` voice 0 has no `$DC` and reads SRCN 2, and `0xFE` reads SRCN 2; a `$DC`-carrying effect keeps
+its own slot. The decoder therefore carries an `initialProgram` (`Ff6DecodeOptions`, default **0 = no
+override**, so every music decode is byte-identical), the converter emits it as the track's first
+`0xA1 ProgramChange`, and only `ctDecodeRomSoundEffect` passes **2**. Without it the decoded track had
+no program at all and the bank's slot 0 played — the user's *"Cursor Selection (0x00) sounds an octave-
+plus low"* (`0x00` is one of the no-`$DC` rows). The test pins: `0x4B` programs `[2]` and `[2,6]`,
+`0xFE` `[2]`/`[2]`, `0x00` `[2]`; `0x41` still keeps its explicit `$DC 4`/`$DC 3` after the initial 2;
+and CT music song 24 keeps its 8 tracks / 820 note events with no track starting on a spurious
+`0xA1 2`.
+
 The result is an `akao::Sequence`, the same D3 contract FF4/FF5/FF6 effects return (docs/124 §124.1 D3):
 tracks, events, note counts, a loop when the stream says one.
 
@@ -197,14 +210,21 @@ boot-resident SFX samples are DIR slots **0–8** (9 samples, docs/131). MEASURE
 * **16 rows** select at least one slot outside that set: `01` (16), `45` (32), `67` (16), `7E` (38),
   `86` (1, 16), `9E` (3, 16), `9F` (16), `AD` (16), `B4` (4, 33, 34), `D6` (16), `E0` (5, 16),
   `E1` (16), `E2` (16, 32), `E3` (16, 32), `E4` (32), `F4` (33);
-* **33 rows** send no `$DC` at all and take the player's default program.
+* **33 rows** send no `$DC` at all: their voices carry the driver's initial SRCN 2 (§5's initial-program
+  law), not the bank's default slot.
 
-The rows are listed and decode regardless; the decode adds a diagnostic naming the offending programs
-for the 16: *"program(s) 16, 32 select sample slots outside the cartridge's 9 boot-resident SFX
-samples (DIR slots 0..8), so the resident-SFX bank cannot sound this effect faithfully: the game loads
-those samples per song (docs/130 section 5)"*. The cartridge context matters: the pack's two
-`REQUIRES SONG` ids are `0x45` and `0x7E`, and both are in that set — the pack's marker and the
-measured program list agree.
+**Program 16 is NOT a gap: it is the driver's PWM pulse.** DIR slot 16 is the pulse-width-modulated square
+wave the driver rewrites every frame (docs/94 §6), and the resident-SFX bank synthesises its row from the
+cartridge's 45-byte template at ROM `0x74087` — the same `appendCtPwmPulseRow` row the CT music slot banks
+append (docs/131 §6), mapped as `programMap[16]`. So the 9 rows that name *only* 16 (`01`, `67`, `9E`, `9F`,
+`AD`, `D6`, `86`, `E0`, `E1`) are fully served and carry no caveat; what remains a genuine gap is the
+per-song sample slots **32/33/34/38** — the game's music loader uploads those with the current song, so the
+resident bank cannot carry them: **7 rows** (`45`, `7E`, `B4`, `E2`, `E3`, `E4`, `F4`). The decode adds a
+diagnostic naming them: *"program(s) 32 select per-song sample slots the cartridge does not hold resident
+(not DIR slots 0..8 and not the slot-16 PWM pulse), so the resident-SFX bank cannot carry them: the game
+loads those samples with the current song (docs/130 section 5, docs/131 section 6)"*. The cartridge context
+matters: the pack's two `REQUIRES SONG` ids are `0x45` and `0x7E`, and both are in that set — the pack's
+marker and the measured program list agree.
 
 **Similarly not claimed:** the synthetic ARAM carries no per-slot tuning/envelope pages (those are
 runtime state, docs/94 §2.5), so an effect decode carries the sequence — notes, commands, loop — and
@@ -213,10 +233,9 @@ the game CPU writes; docs/94 §2.2 says the same), and it occurs 0 times in effe
 
 ## 8. What is NOT claimed
 
-* **No live-hardware audio comparison in this round.** The pool/layout decoder is pinned by the
-  decode counts and the loop cross-check; Mesen-based per-effect playback verification is docs/132's
-  workstream, not this one.
-* **No sample fidelity for the 16 non-resident-program rows** — stated by the decode (§7), not hidden.
+* **No sample fidelity for the 7 per-song-sample rows** (programs 32/33/34/38) — stated by the decode
+  (§7), not hidden. Program 16 is served by the synthesised PWM row (docs/131 §6). Mesen-based
+  per-effect playback verification lands in docs/132 after this document was written.
 * **No per-slot tuning/envelope state** for an effect decode (§7).
 * **The names are the pack's** (§6), not the cartridge's, and the three editorial markers are the
   pack's claims; only `[LOOPS]` is independently checkable, and it is checked (§4).
@@ -233,9 +252,10 @@ the game CPU writes; docs/94 §2.2 says the same), and it occurs 0 times in effe
   `driverRomBase == 0x0724C5`), 95-song music list unchanged before/after, **183 listed / 183
   verified**, 51 `[LOOPS]` ⊂ 53 infinite loops with the 0xE3/0xF4 extras named, 353 tracks / 887
   note events, the four pinned decodes above, the 0x67/0x80 second-voice rows (address, byte count,
-  diagnostic), 16 non-resident-program caveats (and 0x80's absence of one), second-voice-only
+  diagnostic), 7 per-song-slot caveats (and 0xE0's/0x80's absence of one — program 16 is served by the
+  synthesised PWM row), second-voice-only
   diagnostic, out-of-range refusals, zeroed-table and moved-word refusals, and the FF4/FF5/FF6 pins
-  unchanged. Measured: **snes_sfx PASS (5094 checks)**.
+  unchanged. Measured: **snes_sfx PASS (5114 checks)**.
 * Command: `pwsh -NoProfile -File tools\devbuild.ps1 -Target snes_sfx` then
   `pwsh -NoProfile -File tools\devbuild.ps1 -TestOnly -Test "^snes_sfx$"`.
 * Fixtures absent → the test SKIPs (exit 3), never passes.

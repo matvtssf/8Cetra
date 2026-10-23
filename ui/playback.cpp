@@ -7,6 +7,7 @@
 #include "akseq/codec/nes/nes_to_akao.h"  // spuNoiseClockFor: the clock the audition's noise flag carries
 #include "akseq/codec/snes/reverb_to_echo.h"  // a foreign source's echo for an FF4/FF5/FF6 target
 #include "akseq/codec/snes/snes_export_base.h"  // the supplied target-game snapshot (PS1 -> SNES playback)
+#include "akseq/config/driver.h"  // driverById/akaoVersionFamily: the pitch-range policy by source family
 #include "akseq/edit/effect_lanes.h"
 
 // THE TARGET BAKE'S RULE FILES (`target_bake.cpp` + `target_bake_ff{4,5,6}.cpp`) belong to the FF4/FF5/FF6
@@ -1079,6 +1080,25 @@ bool Playback::load(const akseq::codec::akao::Sequence& seq, const std::vector<s
   options.allocation = allocation_;
   options.reservedVoiceCursor = reservedVoiceCursor_;
   options.hardwareVoices = hardwareVoices_;
+  // ---- THE PITCH-RANGE POLICY, FROM THE SOURCE WHEN THE SOURCE IS AN S-DSP SONG ----
+  //
+  // The user, 2026-10-22: "Voice of Lavos' pitch modulation ... it's not working because the pitch is
+  // clamped, we really need to get our SNES pitch limits right." A native FF4/FF5/FF6/CT import was written
+  // for the S-DSP's 14-bit pitch register: a register value that overflows wraps on hardware, and the
+  // driver's pitch modulation multiplies the register, so clamping the base at 4x unity leaves a modulated
+  // high note able to swing only downward (and the chip model clips the upward half at 0x4000). So an
+  // S-DSP SOURCE (and an S-DSP target, as before) gets `WrapSnes`. A PSX/PS2-only path keeps
+  // `ExtendSamples` (octave-up decimated copies where the bank carries them) - and `Clamp` remains what a
+  // caller that sets neither gets.
+  const auto isSnesFamily = [](const std::string& id) {
+    const akseq::config::MusicSystemDriver* driver = akseq::config::driverById(id);
+    return driver != nullptr &&
+           akseq::config::akaoVersionFamily(driver->akaoVersion) ==
+               akseq::config::AkaoVersionFamily::Snes;
+  };
+  options.pitchRange = (isSnesFamily(playbackTargetDriverId_) || isSnesFamily(playbackSourceDriverId_))
+                           ? akseq::play::PitchRange::WrapSnes
+                           : akseq::play::PitchRange::ExtendSamples;
 
   // ---- THE SELECTED OUTPUT DRIVER'S PLAYBACK COPY (the user's 2026-10-18 driver-fidelity report) ------
   //

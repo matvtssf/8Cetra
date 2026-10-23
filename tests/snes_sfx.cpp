@@ -572,6 +572,118 @@ void checkChronoTrigger(const SnesImportDriver& driver, std::span<const std::uin
     check(diagnosticsContain(seq, "jumps flattened"), "the decode states the jump flattening");
   }
 
+  // --- THE DRIVER'S INITIAL SRCN = 2 (docs/130 section 5) ----------------------------------------
+  //
+  // A V4-CT sound effect's voice starts with the S-DSP's SRCN at sample slot 2 and only a `$DC` in the
+  // stream changes it. Mesen measures SRCN 2 for the no-`$DC` rows (0x4B voice 0, 0xFE). Without the
+  // decode's `initialProgram` the Sequence carried NO program for those tracks and the bank's default
+  // slot 0 played, which is the user's "Cursor Selection (0x00) sounds an octave-plus low" -- 0x00 is
+  // one of the 17 no-`$DC` effects. The program list is read from the decoded track's `0xA1` events, in
+  // order, because that is exactly what the Player reads.
+  const auto programEvents = [](const Sequence& seq) {
+    std::vector<std::vector<int>> tracks;
+    for (const auto& track : seq.tracks) {
+      std::vector<int> programs;
+      for (const auto& event : track.events) {
+        if (event.opcode == 0xA1) programs.push_back(event.operand);
+      }
+      tracks.push_back(std::move(programs));
+    }
+    return tracks;
+  };
+  {
+    const auto decoded = driver.decodeRomSoundEffect(rom, 0x4B, SnesImportOptions{});
+    check(decoded.ok(), "CT effect 0x4B decodes");
+    if (decoded.ok()) {
+      const auto tracks = programEvents(decoded.value);
+      std::printf("  CT 0x4B programs per track:");
+      for (const auto& programs : tracks) {
+        std::printf(" [");
+        for (std::size_t i = 0; i < programs.size(); ++i) {
+          std::printf("%s%d", i == 0 ? "" : ",", programs[i]);
+        }
+        std::printf("]");
+      }
+      std::printf("\n");
+      check(tracks.size() == 2, "CT effect 0x4B decodes to its two voices");
+      if (tracks.size() == 2) {
+        // Voice 0's stream has NO `$DC`: the only program it ever has is the driver's initial SRCN 2.
+        check(tracks[0].size() == 1 && tracks[0][0] == 2,
+              "CT effect 0x4B voice 0 (no $DC) carries program 2");
+        // Voice 1 starts on the same SRCN 2 and then its own `$DC 6` takes over.
+        check(tracks[1].size() == 2 && tracks[1][0] == 2 && tracks[1][1] == 6,
+              "CT effect 0x4B voice 1 starts on 2, then its explicit $DC 6");
+      }
+    }
+    const auto silenceTail = driver.decodeRomSoundEffect(rom, 0xFE, SnesImportOptions{});
+    check(silenceTail.ok(), "CT effect 0xFE decodes");
+    if (silenceTail.ok()) {
+      const auto tracks = programEvents(silenceTail.value);
+      check(tracks.size() == 2, "CT effect 0xFE decodes to its two voices");
+      if (tracks.size() == 2) {
+        check(tracks[1].size() == 1 && tracks[1][0] == 2,
+              "CT effect 0xFE voice 1 (no $DC) carries program 2");
+        check(tracks[0].size() == 1 && tracks[0][0] == 2,
+              "CT effect 0xFE voice 0 (no $DC) carries program 2");
+      }
+    }
+    // The effect the user reported: 0x00 "Cursor selection", one voice and no `$DC`. Its program must be
+    // 2, not 0 (which is the bank's default slot and the octave-plus-low symptom).
+    const auto cursor = driver.decodeRomSoundEffect(rom, 0x00, SnesImportOptions{});
+    check(cursor.ok(), "CT effect 0x00 decodes");
+    if (cursor.ok()) {
+      const auto tracks = programEvents(cursor.value);
+      check(tracks.size() == 1 && tracks[0].size() == 1 && tracks[0][0] == 2,
+            "CT effect 0x00 (Cursor selection, no $DC) carries program 2");
+    }
+    // AN EFFECT WITH ITS OWN `$DC` KEEPS IT. 0x41 "Wind" sends `$DC 4` on voice 0 and `$DC 3` on voice
+    // 1; the initial 2 is still stated (the hardware does start the voice there), and the stream's own
+    // program change is what sounds for the notes.
+    const auto wind = driver.decodeRomSoundEffect(rom, 0x41, SnesImportOptions{});
+    check(wind.ok(), "CT effect 0x41 decodes");
+    if (wind.ok()) {
+      const auto tracks = programEvents(wind.value);
+      check(tracks.size() == 2, "CT effect 0x41 decodes to its two voices");
+      if (tracks.size() == 2) {
+        check(tracks[0].size() >= 2 && tracks[0].back() == 4,
+              "CT effect 0x41 voice 0 keeps its explicit $DC 4");
+        check(tracks[1].size() >= 2 && tracks[1].back() == 3,
+              "CT effect 0x41 voice 1 keeps its explicit $DC 3");
+        check(tracks[0].front() == 2 && tracks[1].front() == 2,
+              "CT effect 0x41's voices still start on the driver's SRCN 2");
+      }
+    }
+  }
+
+  // --- MUSIC IS BYTE-IDENTICAL BY CONSTRUCTION ---------------------------------------------------
+  //
+  // `Ff6DecodeOptions::initialProgram` / `Ff6ConvertOptions::initialProgram` default to 0 and only the CT
+  // SOUND-EFFECT decode sets 2, so a music song's sequence cannot gain the initial `0xA1` (the decoder's
+  // `lastProgram` starts at -1). The observable side is pinned on CT song 24 ("Chrono Trigger"): its
+  // decoded tracks/notes are the numbers the music path had before this change, and no track BEGINS with
+  // an `0xA1` program 2 (which is the exact shape the effect-only initial program would add).
+  {
+    const auto song = driver.decodeRomSong(rom, 24, SnesImportOptions{});
+    check(song.ok(), "CT music song 24 (Chrono Trigger) decodes");
+    if (song.ok()) {
+      std::printf("  CT song 24: tracks=%zu eventNotes=%zu eventCounts=", song.value.tracks.size(),
+                  countNoteEvents(song.value));
+      for (const auto& track : song.value.tracks) std::printf("%zu ", track.events.size());
+      std::printf("\n");
+      checkEq(static_cast<long long>(song.value.tracks.size()), 8,
+              "CT song 24 still decodes to its eight tracks");
+      bool startsOnProgramTwo = false;
+      for (const auto& track : song.value.tracks) {
+        if (!track.events.empty() && track.events.front().opcode == 0xA1 &&
+            track.events.front().operand == 2) {
+          startsOnProgramTwo = true;
+        }
+      }
+      check(!startsOnProgramTwo,
+            "no CT music track begins with a spurious initial 0xA1 program 2 (music keeps its own stream)");
+    }
+  }
+
   // --- EVERY effect decodes, and the loop cross-check --------------------------------------------
   std::size_t totalTracks = 0;
   std::size_t totalNotes = 0;
@@ -605,7 +717,7 @@ void checkChronoTrigger(const SnesImportDriver& driver, std::span<const std::uin
     } else if (loops) {
       loopExtras.push_back(row.index);
     }
-    if (diagnosticsContain(decoded.value, "outside the cartridge's 9 boot-resident SFX samples")) {
+    if (diagnosticsContain(decoded.value, "per-song sample slots the cartridge does not hold resident")) {
       ++nonResidentDiagnostics;
     }
     if (diagnosticsContain(decoded.value, "first table word at ARAM $2F00 is null")) {
@@ -631,24 +743,32 @@ void checkChronoTrigger(const SnesImportDriver& driver, std::span<const std::uin
           "exactly two CT effects loop without a pack [LOOPS] marker");
   check(loopExtras.size() == 2 && loopExtras[0] == 0xE3 && loopExtras[1] == 0xF4,
         "the two unmarked loops are 0xE3 and 0xF4 (both NOT USED IN EVENTS)");
-  checkEq(static_cast<long long>(nonResidentDiagnostics), 16,
-          "16 CT effects say their programs are outside the resident sample set");
+  checkEq(static_cast<long long>(nonResidentDiagnostics), 7,
+          "7 CT effects name per-song sample slots the resident bank cannot carry; program 16 is served "
+          "by the resident bank's synthesised PWM pulse row, so a program-16-only effect is NOT caveated");
   checkEq(static_cast<long long>(secondVoiceOnly), 2,
           "exactly two CT rows are second-voice-only (0x67, 0x80)");
 
-  // The sample-bank limitation, pinned on one effect: 0xE2 (Lavos 2nd form) selects programs 16 and
-  // 32; 0x80 selects program 3, which IS resident, so it must NOT carry the caveat.
+  // The sample-bank limitation, pinned on effects that select it: 0xE2 (Lavos 2nd form) selects
+  // programs 16 and 32 -- 16 is SERVED by the PWM row, so only 32 is a gap; 0xE0 (Top of Black Omen)
+  // selects 5 and 16, both served, so it must carry NO caveat; 0x80 selects 3, resident.
   {
     const auto decoded = driver.decodeRomSoundEffect(rom, 0xE2, SnesImportOptions{});
     check(decoded.ok(), "CT effect 0xE2 decodes");
     if (decoded.ok()) {
-      check(diagnosticsContain(decoded.value, "program(s) 16, 32 select sample slots outside"),
-            "CT effect 0xE2 names its non-resident programs 16 and 32");
+      check(diagnosticsContain(decoded.value, "program(s) 32 select per-song sample slots"),
+            "CT effect 0xE2 names only program 32 as the per-song gap (16 is served by the PWM row)");
+    }
+    const auto pwmServed = driver.decodeRomSoundEffect(rom, 0xE0, SnesImportOptions{});
+    check(pwmServed.ok(), "CT effect 0xE0 decodes");
+    if (pwmServed.ok()) {
+      check(!diagnosticsContain(pwmServed.value, "per-song sample slots the cartridge"),
+            "CT effect 0xE0's programs 5 and 16 are both resident/served, so it carries no caveat");
     }
     const auto residentOnly = driver.decodeRomSoundEffect(rom, 0x80, SnesImportOptions{});
     check(residentOnly.ok(), "CT effect 0x80 decodes");
     if (residentOnly.ok()) {
-      check(!diagnosticsContain(residentOnly.value, "outside the cartridge's 9 boot-resident"),
+      check(!diagnosticsContain(residentOnly.value, "per-song sample slots the cartridge"),
             "CT effect 0x80's programs are resident, so it carries no sample caveat");
     }
   }

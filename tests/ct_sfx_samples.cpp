@@ -26,9 +26,11 @@
 #include "akseq/play/akao_bank.h"
 
 #include "akseq/codec/snes/ct_sfx_samples_generated.h"
+#include "akseq/codec/snes/ct_rom_slot_map_generated.h"
 #include "akseq/codec/snes/ff5_sample_library_generated.h"
 #include "akseq/codec/snes/ff6_sample_library_generated.h"
 
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <fstream>
@@ -56,6 +58,7 @@ using akseq::codec::snes::CtSfxSample;
 using akseq::play::AkaoArticulation;
 using akseq::play::AkaoBank;
 using akseq::play::buildSnesResidentSfxBankForImport;
+using akseq::play::buildSnesRomSlotBankForImport;
 
 int g_checks = 0;
 int g_failures = 0;
@@ -74,6 +77,17 @@ void checkEq(long long actual, long long expected, const std::string& message) {
     ++g_failures;
     std::printf("  FAIL: %s (actual %lld, expected %lld)\n", message.c_str(), actual, expected);
   }
+}
+
+// The S-DSP pitch register a bank row would be played at for `key`: 4096 = the sample's own rate.
+double pitchRegisterFor(int key, const AkaoArticulation& art) {
+  return 4096.0 * std::pow(2.0, (static_cast<double>(key) - static_cast<double>(art.unityKey)) / 12.0) *
+         std::pow(2.0, static_cast<double>(art.fineTuneCents) / 1200.0);
+}
+
+// Cents from `measured` to `predicted` (positive = predicted is sharper).
+double centsBetween(double predicted, double measured) {
+  return 1200.0 * std::log2(predicted / measured);
 }
 
 std::vector<std::uint8_t> readFile(const std::string& path, bool& present) {
@@ -100,6 +114,17 @@ std::uint32_t walkBrrLength(std::span<const std::uint8_t> image, std::uint32_t a
 
 std::uint32_t readLe16(std::span<const std::uint8_t> image, std::size_t at) {
   return static_cast<std::uint32_t>(image[at] | (static_cast<std::uint32_t>(image[at + 1]) << 8));
+}
+
+// A cheap content fingerprint for the encoded rows: sha1 is not exposed by the core, and this is only a
+// tamper/regression pin over bytes the project's own encoder produced (not a security property).
+std::uint32_t fnv1a32(std::span<const std::uint8_t> bytes) {
+  std::uint32_t hash = 2166136261u;
+  for (const std::uint8_t byte : bytes) {
+    hash ^= byte;
+    hash *= 16777619u;
+  }
+  return hash;
 }
 
 // What the ENCODED PSX-ADPCM row says. `encodeSpuAdpcm` writes flags bit 0 = End, bit 1 = Repeat and
@@ -141,9 +166,11 @@ EncodedLoop readEncodedLoop(const AkaoBank& bank, const AkaoArticulation& art) {
 }
 
 // The base rows of a resident-SFX bank: the builder appends the octave copies after each base row and
-// marks them with `octaveCopyOf >= 0`, so the base rows are the ones that name a cartridge source.
+// marks them with `octaveCopyOf >= 0`, so the base rows are the ones that name a cartridge source. A CT bank
+// also appends one PWM pulse row for DIR slot 16 (program 16); it is not a base row and is counted apart.
 struct ResidentBankFacts {
   std::vector<const AkaoArticulation*> base;
+  std::vector<const AkaoArticulation*> pwm;
   std::size_t copies = 0;
   std::size_t copyLinks = 0;      // copies whose octaveCopyOf names a base row
   std::size_t copiesOnGrid = 0;   // copies whose program-map entry names them
@@ -154,7 +181,11 @@ ResidentBankFacts census(const AkaoBank& bank) {
   ResidentBankFacts facts;
   for (const AkaoArticulation& art : bank.articulations) {
     if (art.octaveCopyOf < 0) {
-      facts.base.push_back(&art);
+      if (art.sourceDirSlot == 16u) {
+        facts.pwm.push_back(&art);
+      } else {
+        facts.base.push_back(&art);
+      }
     } else {
       ++facts.copies;
       if (static_cast<std::size_t>(art.octaveCopyOf) < bank.articulations.size() &&
@@ -180,12 +211,21 @@ constexpr PinnedCtRow kPinnedCtRows[9] = {
     {0x0741DFu, 45u, 27u, 0x9B}, {0x07420Cu, 90u, 27u, 0x7B}, {0x074266u, 81u, 27u, 0x8B},
 };
 
+// THE DRIVER'S PER-SLOT TUNING WORDS, measured at ARAM $1F00 in all 183 captures (little-endian), and the
+// unity key / cents the format's law gives each. NOT unity 72: the Mesen cross-check below is why.
+constexpr std::uint16_t kPinnedTuningWords[9] = {0x00E1, 0xC8C4, 0x00E1, 0x00E1, 0x0000,
+                                                0x007A, 0x0019, 0x0000, 0x005A};
+constexpr int kPinnedTuningUnity[9] = {71, 74, 71, 71, 69, 62, 67, 69, 64};
+constexpr int kPinnedTuningCents[9] = {-23, 45, -23, -23, 0, -25, -39, 0, 22};
+
 void checkGeneratedTable(std::span<const std::uint8_t> ctRom, std::span<const std::uint8_t> ff6Rom) {
   std::printf("\n[A] the generated CT resident-SFX table vs the cartridge\n");
   checkEq(static_cast<long long>(akseq::codec::snes::kCtSfxSampleCount), 9,
           "the generated table has the nine resident rows");
   checkEq(static_cast<long long>(akseq::codec::snes::kCtSfxDirPageAram), 0x1E00,
           "the DIR page is the $1E00 measured in every oracle capture");
+  checkEq(static_cast<long long>(akseq::codec::snes::kCtSfxTuningTableAram), 0x1F00,
+          "the tuning words live at the measured ARAM $1F00");
   checkEq(static_cast<long long>(akseq::codec::snes::kCtSfxResidentRomAddress), 0x0740B6,
           "the resident block starts at ROM 0x0740B6");
   checkEq(static_cast<long long>(akseq::codec::snes::kCtSfxResidentLengthBytes), 513,
@@ -247,6 +287,22 @@ void checkGeneratedTable(std::span<const std::uint8_t> ctRom, std::span<const st
             label + ": the ARAM loop word and the loop offset are the same fact");
     // The content hash is the sha1 prefix of the payload the cartridge holds at that address.
     check(row.contentHash != 0, label + ": the row carries a content hash");
+    // THE TUNING WORD AND THE LAW'S RESOLVED VALUES (ARAM $1F00 -> unity key/cents). The bank's pitch is
+    // these facts; a header edited away from them is the defect the Mesen cross-check found.
+    checkEq(static_cast<long long>(row.tuningWord), static_cast<long long>(kPinnedTuningWords[slot]),
+            label + ": the ARAM $1F00 tuning word is the pinned one");
+    checkEq(static_cast<long long>(row.unityKey), static_cast<long long>(kPinnedTuningUnity[slot]),
+            label + ": the word's unity key is the pinned one");
+    checkEq(static_cast<long long>(row.fineTuneCents),
+            static_cast<long long>(kPinnedTuningCents[slot]),
+            label + ": the word's residual cents are the pinned ones");
+    int lawUnity = 0;
+    int lawCents = 0;
+    akseq::play::snesTuningKeyForWord(row.tuningWord, lawUnity, lawCents);
+    checkEq(static_cast<long long>(lawUnity), static_cast<long long>(row.unityKey),
+            label + ": the format's tuning law resolves the header's unity key");
+    checkEq(static_cast<long long>(lawCents), static_cast<long long>(row.fineTuneCents),
+            label + ": the format's tuning law resolves the header's cents");
     if (row.loopOffsetBytes == 0) ++wholeSampleLoops;
     total += row.lengthBytes;
     expectedAt += row.lengthBytes;
@@ -259,6 +315,8 @@ void checkGeneratedTable(std::span<const std::uint8_t> ctRom, std::span<const st
           "exactly two rows are whole-sample loops (DIR slots 0 and 5)");
   checkEq(static_cast<long long>(akseq::codec::snes::kCtSfxWholeSampleLoopRows), 2,
           "the header names the two whole-sample-loop rows");
+  check(kPinnedTuningUnity[5] != 72 && kPinnedTuningUnity[0] != 72 && kPinnedTuningUnity[1] != 72,
+        "the measured resident tuning is NOT unity 72 (slot 5 is unity 62 and slot 1 is unity 74)");
 
   // THE CROSS-GAME CONTENT PIN: five CT rows are byte-identical to FF6 resident library rows.
   struct SharedRow { std::size_t ctSlot; std::size_t ff6Row; };
@@ -439,9 +497,53 @@ std::size_t checkResidentBank(const AkaoBank& bank, const std::vector<ExpectedRo
           static_cast<long long>(facts.copies), game + ": every octave copy is classified");
   checkEq(static_cast<long long>(copiesLoop), static_cast<long long>(copiesOfLoopedBase),
           game + ": every octave copy of a looped base row loops too");
+  // THE PWM PULSE ROW (CT only): DIR slot 16, reached by program 16, five encoded PSX blocks with the loop
+  // at block 1 (one silent attack block, then the four-block loop the driver's pulse has), and no octave
+  // copies of its own.
+  for (const AkaoArticulation* art : facts.pwm) {
+    const std::string label = game + " PWM row";
+    checkEq(static_cast<long long>(art->sourceDirSlot), 16, label + ": sourceDirSlot is DIR slot 16");
+    checkEq(static_cast<long long>(art->sourceBrrBytes), 45,
+            label + ": sourceBrrBytes is the measured 45-byte pulse");
+    checkEq(static_cast<long long>(art->sourceBrrOffset), 0x74087,
+            label + ": the cartridge pulse template is ROM 0x074087");
+    checkEq(static_cast<long long>(art->sourceBrrLoop), 9,
+            label + ": the template's loop is 9 bytes in (block 1)");
+    checkEq(static_cast<long long>(art->spuLoop - art->spuStart), 16,
+            label + ": the loop is block 1, after the silent attack block");
+    checkEq(static_cast<long long>(art->storedRateHz), 56000,
+            label + ": the row is stored at the measured 56 kHz pulse rate");
+    check(bank.programMap.size() > 16u && bank.programMap[16] >= 0 &&
+              static_cast<std::size_t>(bank.programMap[16]) < bank.articulations.size() &&
+              &bank.articulations[static_cast<std::size_t>(bank.programMap[16])] == art,
+          label + ": program 16 maps to the PWM row");
+    const EncodedLoop loop = readEncodedLoop(bank, *art);
+    check(loop.ok, label + ": the encoded row has an End-flagged block");
+    checkEq(static_cast<long long>(loop.blocks), 5, label + ": five PSX blocks (attack + 4-block loop)");
+    checkEq(static_cast<long long>(loop.loopStartBlocks), 1, label + ": exactly one Loop-Start block");
+    checkEq(static_cast<long long>(loop.loopStartBlock), 1, label + ": the Loop-Start is block 1");
+    checkEq(static_cast<long long>(loop.lastFlags), 3, label + ": the last block is End|Repeat");
+    const std::size_t pwmIndex = static_cast<std::size_t>(art - bank.articulations.data());
+    if (pwmIndex < bank.articulationNames.size()) {
+      check(bank.articulationNames[pwmIndex] == "PWM pulse (instrument 16)",
+            label + ": the row has the music bank's PWM name");
+    }
+    check(bank.pwmPulse.has_value(), label + ": the bank carries the PwmPulse animation law");
+    if (bank.pwmPulse.has_value()) {
+      const AkaoBank::PwmPulse& pulse = *bank.pwmPulse;
+      checkEq(static_cast<long long>(pulse.startAddress), static_cast<long long>(art->spuStart),
+              label + ": the animation starts at the row");
+      checkEq(static_cast<long long>(pulse.loopAddress), static_cast<long long>(art->spuLoop),
+              label + ": the animation writes at the row's loop");
+      checkEq(static_cast<long long>(pulse.attackBytes), 16, label + ": one silent attack block");
+      checkEq(static_cast<long long>(pulse.frames.size()), 31,
+              label + ": the measured 31-frame duty set");
+    }
+  }
   std::printf("  %s: %zu base row(s), %zu octave copy(ies) (%zu reachable by program, %zu shadowed by a "
-              "later base row/copy)\n",
-              game.c_str(), facts.base.size(), facts.copies, copiesReachable, copiesShadowed);
+              "later base row/copy), %zu PWM row(s)\n",
+              game.c_str(), facts.base.size(), facts.copies, copiesReachable, copiesShadowed,
+              facts.pwm.size());
   return facts.copies;
 }
 
@@ -519,11 +621,200 @@ void checkCtTamperRefusal(std::span<const std::uint8_t> ctRom) {
   }
 }
 
+// THE PWM ROW IS THE SAME ROW THE CT MUSIC SLOT BANKS APPEND. The resident bank calls the same
+// `appendCtPwmPulseRow` the cartridge music route calls, and this is the cross-route pin: for a CT ROM song
+// whose generated plan says the slot-16 pulse applies, the two banks' PWM rows must be identical — encoded
+// sample bytes (5 PSX blocks), animation law (31 frames, 3.048 Hz triangle, 33/64..63/64 duty, one attack
+// block), tuning, rate and name.
+void checkCtPwmMatchesMusicBank(std::span<const std::uint8_t> ctRom) {
+  std::printf("\n[I] the CT resident bank's PWM row vs the music slot bank's\n");
+  std::string residentDetail;
+  const std::shared_ptr<const AkaoBank> resident =
+      buildSnesResidentSfxBankForImport("ct", ctRom, &residentDetail);
+  check(resident != nullptr, "the CT resident SFX bank is built");
+  if (resident == nullptr) return;
+  const ResidentBankFacts residentFacts = census(*resident);
+  checkEq(static_cast<long long>(residentFacts.pwm.size()), 1,
+          "the resident CT bank has exactly one PWM row (DIR slot 16)");
+  if (residentFacts.pwm.empty()) return;
+  const AkaoArticulation& pwmArt = *residentFacts.pwm.front();
+  int songIndex = -1;
+  for (int i = 0; i < static_cast<int>(akseq::codec::snes::kCtRomSongCount); ++i) {
+    const akseq::codec::snes::CtRomSongPlan& plan = akseq::codec::snes::kCtRomSongPlans[i];
+    if (plan.pwm != 0 && plan.matched != 0) {
+      songIndex = i;
+      break;
+    }
+  }
+  check(songIndex >= 0, "a CT ROM song plan carries the slot-16 PWM row");
+  if (songIndex < 0) return;
+  std::string musicDetail;
+  const std::shared_ptr<const AkaoBank> music =
+      buildSnesRomSlotBankForImport(ctRom, songIndex, &musicDetail);
+  check(music != nullptr, "the CT music slot bank builds for song " + std::to_string(songIndex));
+  if (music == nullptr) return;
+  const AkaoArticulation* musicPwm = nullptr;
+  for (const AkaoArticulation& art : music->articulations) {
+    if (art.octaveCopyOf < 0 && art.sourceDirSlot == 16u) {
+      musicPwm = &art;
+      break;
+    }
+  }
+  check(musicPwm != nullptr, "the music slot bank carries the PWM row");
+  if (musicPwm == nullptr) return;
+
+  // THE ENCODED SAMPLE BYTES: five 16-byte PSX blocks per row, byte-identical across the two routes.
+  constexpr std::size_t kPwmSampleBytes = 5u * 16u;
+  const std::size_t residentAt = static_cast<std::size_t>(pwmArt.spuStart - resident->spuDest);
+  const std::size_t musicAt = static_cast<std::size_t>(musicPwm->spuStart - music->spuDest);
+  const bool inRange = residentAt + kPwmSampleBytes <= resident->samples.size() &&
+                       musicAt + kPwmSampleBytes <= music->samples.size();
+  check(inRange, "both PWM rows' sample bytes are inside their banks");
+  if (inRange) {
+    const std::span<const std::uint8_t> residentBytes(resident->samples.data() + residentAt,
+                                                      kPwmSampleBytes);
+    const std::span<const std::uint8_t> musicBytes(music->samples.data() + musicAt, kPwmSampleBytes);
+    check(std::equal(residentBytes.begin(), residentBytes.end(), musicBytes.begin()),
+          "the two routes' PWM sample bytes are identical");
+    // THE PINNED FINGERPRINT of those 80 bytes (the helper's output cannot drift unnoticed).
+    const std::uint32_t hash = fnv1a32(residentBytes);
+    std::printf("  PWM encoded sample: %zu bytes, fnv1a32 = 0x%08X\n", kPwmSampleBytes,
+                static_cast<unsigned>(hash));
+    checkEq(static_cast<long long>(hash), 0xCF0EE98Dll,
+            "the PWM row's 80 encoded bytes are the pinned output (fnv1a32 0xCF0EE98D)");
+  }
+  checkEq(static_cast<long long>(pwmArt.spuLoop - pwmArt.spuStart),
+          static_cast<long long>(musicPwm->spuLoop - musicPwm->spuStart),
+          "the two routes' PWM loop blocks agree");
+  checkEq(pwmArt.storedRateHz, musicPwm->storedRateHz, "the two routes' PWM stored rate agree");
+  checkEq(pwmArt.unityKey, musicPwm->unityKey, "the two routes' PWM unity key agree");
+  checkEq(pwmArt.fineTuneCents, musicPwm->fineTuneCents, "the two routes' PWM fine tuning agree");
+  checkEq(pwmArt.sourceBrrBytes, musicPwm->sourceBrrBytes,
+          "the two routes' PWM source byte count agree (45)");
+  check(resident->pwmPulse.has_value() && music->pwmPulse.has_value(),
+        "both banks carry the PwmPulse animation law");
+  if (resident->pwmPulse.has_value() && music->pwmPulse.has_value()) {
+    const AkaoBank::PwmPulse& a = *resident->pwmPulse;
+    const AkaoBank::PwmPulse& b = *music->pwmPulse;
+    checkEq(static_cast<long long>(a.frames.size()), static_cast<long long>(b.frames.size()),
+            "the two routes' PWM frame counts agree");
+    checkEq(static_cast<long long>(a.frames.size()), 31, "the measured PWM frame set is 31 frames");
+    check(a.lfoHz == b.lfoHz && a.updateHz == b.updateHz, "the two routes' PWM rates agree");
+    check(a.dutyMin == b.dutyMin && a.dutyMax == b.dutyMax, "the two routes' PWM duty range agrees");
+    checkEq(static_cast<long long>(a.attackBytes), 16, "the PWM attack block is one PSX block");
+  }
+  // NAME: the helper names both rows "PWM pulse (instrument 16)".
+  const std::size_t residentPwmIndex =
+      static_cast<std::size_t>(&pwmArt - resident->articulations.data());
+  const std::size_t musicPwmIndex = static_cast<std::size_t>(musicPwm - music->articulations.data());
+  check(residentPwmIndex < resident->articulationNames.size() &&
+            resident->articulationNames[residentPwmIndex] == "PWM pulse (instrument 16)",
+        "the resident bank names the row like the music bank does");
+  check(musicPwmIndex < music->articulationNames.size() &&
+            music->articulationNames[musicPwmIndex] == "PWM pulse (instrument 16)",
+        "the music bank names its PWM row the same way");
+}
+
+// THE TUNING WORDS + THE DEFAULT PROGRAM: the two pitch facts the first CT bank got wrong.
+//
+// Mesen measurements this pins against (mcp-sfx-verifier's traces quoted in docs/131):
+//   * effect 0x88 plays DIR slot 5 at pitch register 10832; a unity-72 row played 3898 (~17.7 semitones
+//     flat). The word 0x007A is unity 62 / -25 cents, and that predicts ~10778 for key 79.
+//   * effect 0x4B's voices play SRCN 2 at 4280 (key 72) and SRCN 6 at 10088 (key 83); words 0x00E1 (unity
+//     71 / -23) and 0x0019 (unity 67 / -39) predict 4282 and 10091.
+// The falsifiable half: the OLD formula (unity = 72 - rateTuningShift(storedRate)) cannot produce unity 62
+// for any stored rate a CT row can have, and its register for the same note is more than a semitone off.
+void checkCtTuningAndDefault(std::span<const std::uint8_t> ctRom) {
+  std::printf("\n[J] the CT resident bank's per-slot tuning words and the default program\n");
+  std::string detail;
+  const std::shared_ptr<const AkaoBank> bank =
+      buildSnesResidentSfxBankForImport("ct", ctRom, &detail);
+  check(bank != nullptr, "the CT resident SFX bank is built for the tuning checks");
+  if (bank == nullptr) return;
+  const ResidentBankFacts facts = census(*bank);
+  checkEq(static_cast<long long>(facts.base.size()), 9, "nine base rows carry the tuning words");
+  if (facts.base.size() < 9) return;
+  for (std::size_t slot = 0; slot < 9; ++slot) {
+    const AkaoArticulation& art = *facts.base[slot];
+    const std::string label = "CT slot " + std::to_string(slot);
+    checkEq(static_cast<long long>(art.unityKey), static_cast<long long>(kPinnedTuningUnity[slot]),
+            label + ": the bank row's unity key is the word's law, NOT unity 72");
+    // The transcode's loop-length correction is measured to be ZERO on every CT row (whole-block loops,
+    // exact plans), so the row's cents ARE the word's cents; a nonzero correction would change the pitch.
+    checkEq(static_cast<long long>(art.fineTuneCents),
+            static_cast<long long>(kPinnedTuningCents[slot]),
+            label + ": the row's cents are the word's cents (loop correction 0)");
+    std::printf("  %s: word 0x%04X -> unity %d, cents %d\n", label.c_str(),
+                static_cast<unsigned>(kPinnedTuningWords[slot]), art.unityKey, art.fineTuneCents);
+  }
+  // THE OCTAVE COPIES INHERIT THE TUNING: base unity + 12*octave, same word cents.
+  for (const AkaoArticulation& art : bank->articulations) {
+    if (art.octaveCopyOf < 0) continue;
+    const AkaoArticulation& base = bank->articulations[static_cast<std::size_t>(art.octaveCopyOf)];
+    checkEq(static_cast<long long>(art.unityKey),
+            static_cast<long long>(base.unityKey + 12 * static_cast<int>(art.octaveShift)),
+            "an octave copy's unity key is its tuned base row's + 12*octave");
+  }
+  // THE MESEN CROSS-CHECK, per live pitch register (tolerances are the residual the traces show).
+  const auto checkRegister = [&](int slot, int key, double hardware, double toleranceCents) {
+    const AkaoArticulation& art = *facts.base[static_cast<std::size_t>(slot)];
+    const double predicted = pitchRegisterFor(key, art);
+    const double cents = centsBetween(predicted, hardware);
+    check(std::fabs(cents) <= toleranceCents,
+          "CT slot " + std::to_string(slot) + ": key " + std::to_string(key) +
+              " predicts pitch register " + std::to_string(predicted) + ", hardware " +
+              std::to_string(hardware) + " (within tolerance)");
+    std::printf("  slot %d key %d: predicted register %.1f vs hardware %.0f (%.1f cents)\n", slot, key,
+                predicted, hardware, cents);
+  };
+  checkRegister(5, 79, 10832.0, 30.0);   // effect 0x88
+  checkRegister(2, 72, 4280.0, 10.0);    // effect 0x4B voice 0, SRCN 2
+  checkRegister(6, 83, 10088.0, 10.0);   // effect 0x4B voice 1, SRCN 6
+  // THE FALSIFIABLE OLD FORMULA: unity = 72 - rateTuningShift(storedRate), cents = its residual + loop
+  // correction. For the slot-5 row it cannot be unity 62, and its register for key 79 is > a semitone off.
+  {
+    const AkaoArticulation& art = *facts.base[5];
+    const double rate = static_cast<double>(art.storedRateHz);
+    const double semitones = 12.0 * std::log2(rate / 44100.0);
+    const int shiftSemitones = static_cast<int>(std::lround(semitones));
+    const int shiftCents = static_cast<int>(std::lround((semitones - shiftSemitones) * 100.0));
+    const int oldUnity = 72 - shiftSemitones;
+    const double oldPredicted =
+        4096.0 * std::pow(2.0, (79.0 - oldUnity) / 12.0) *
+        std::pow(2.0, shiftCents / 1200.0);
+    const double oldCents = centsBetween(oldPredicted, 10832.0);
+    checkEq(static_cast<long long>(oldUnity != art.unityKey), 1,
+            "the old unity formula gives a different (wrong) key for slot 5");
+    check(std::fabs(oldCents) >= 100.0,
+          "the old unity formula is more than a semitone off the hardware for effect 0x88");
+    // THE PRE-FIX REGISTER IN THE WILD: the old bank played this note at ~3898 (the user's "an octave or
+    // two low"), and this reproduces it from the stored rate the transcoder chooses.
+    check(std::fabs(oldPredicted - 3898.0) <= 5.0,
+          "the old formula reproduces the 3898 pitch register Mesen measured in the shipped bank");
+    std::printf("  OLD formula on slot 5: stored %u Hz -> unity %d, register %.1f vs hardware 10832 "
+                "(%.1f cents; Mesen measured the shipped bank at 3898); the word gives unity %d\n",
+                static_cast<unsigned>(art.storedRateHz), oldUnity, oldPredicted, oldCents, art.unityKey);
+  }
+  // THE DEFAULT PROGRAM IS SLOT 2 (17 effects never issue $DC; hardware plays SRCN 2 for 0x4B and 0xFE).
+  const std::size_t slot2Row =
+      static_cast<std::size_t>(facts.base[2] - bank->articulations.data());
+  check(bank->programMap.size() > 2 && bank->programMap[2] >= 0 &&
+            static_cast<std::size_t>(bank->programMap[2]) == slot2Row,
+        "the default program 2 maps to the slot-2 base row");
+  checkEq(static_cast<long long>(bank->articulationForProgram(2)), static_cast<long long>(slot2Row),
+          "articulationForProgram(2) resolves the default-program row to slot 2");
+  checkEq(static_cast<long long>(facts.base[2]->sourceDirSlot), 2,
+          "the default-program row's sourceDirSlot is 2 (not 0)");
+  check(detail.find("tuned by the driver's ARAM $1F00 words") != std::string::npos,
+        "the bank's detail line reports the per-slot tuning words");
+}
+
 // Build one bank and check it, returning the copy count for the report.
 std::size_t runBank(const std::string& driverId, std::span<const std::uint8_t> rom,
                     const std::vector<ExpectedRow>& expected, const std::string& game,
                     std::size_t expectedLooped, std::size_t expectedOneShot,
-                    std::size_t expectedCopies, const std::string& detailNeedle) {
+                    std::size_t expectedCopies, std::size_t expectedPwm,
+                    const std::string& detailNeedle) {
   std::printf("\n[C] the resident-SFX bank for %s\n", game.c_str());
   std::string detail;
   const std::shared_ptr<const AkaoBank> bank = buildSnesResidentSfxBankForImport(driverId, rom, &detail);
@@ -548,8 +839,19 @@ std::size_t runBank(const std::string& driverId, std::span<const std::uint8_t> r
           game + ": one-shot base rows");
   checkEq(static_cast<long long>(copies), static_cast<long long>(expectedCopies),
           game + ": octave copies (the pitch-range policy the resident bank appends)");
-  std::printf("  %s: %zu base row(s) = %zu looped + %zu one-shot, %zu octave copy(ies)\n", game.c_str(),
-              bank->articulations.size() - copies, loopedRows, oneShotRows, copies);
+  const ResidentBankFacts facts = census(*bank);
+  checkEq(static_cast<long long>(facts.pwm.size()), static_cast<long long>(expectedPwm),
+          game + ": PWM pulse rows (DIR slot 16)");
+  checkEq(static_cast<long long>(expectedPwm != 0), static_cast<long long>(bank->pwmPulse.has_value()),
+          game + ": the PwmPulse animation law is present exactly when the PWM row is");
+  if (expectedPwm != 0) {
+    check(detail.find("PWM row") != std::string::npos, game + ": the detail reports the PWM row");
+  }
+  checkEq(static_cast<long long>(bank->articulations.size()),
+          static_cast<long long>(facts.base.size() + copies + facts.pwm.size()),
+          game + ": the bank's total is base + copies + PWM");
+  std::printf("  %s: %zu base row(s) = %zu looped + %zu one-shot, %zu octave copy(ies), %zu PWM row(s)\n",
+              game.c_str(), facts.base.size(), loopedRows, oneShotRows, copies, facts.pwm.size());
   return copies;
 }
 
@@ -590,9 +892,27 @@ int main() {
     ctRows.push_back(ExpectedRow{row.romAddress, row.lengthBytes, row.loopOffsetBytes,
                                  row.hasLoop != 0});
   }
-  runBank("ff6", ct, ctRows, "Chrono Trigger", 9, 0, 15, "Chrono Trigger resident SFX bank");
+  runBank("ff6", ct, ctRows, "Chrono Trigger", 9, 0, 15, 1, "Chrono Trigger resident SFX bank");
   checkCtIdAlias(ct);
+  checkCtTuningAndDefault(ct);
+  checkCtPwmMatchesMusicBank(ct);
   checkCtTamperRefusal(ct);
+  // The CT bank is the nine base rows + their 15 octave copies + one PWM row = 25 articulations; the four
+  // rows the copies of slots 6-8 cannot reach (their program would be >= 18) are why copies is 15, not 18.
+  {
+    std::string detail;
+    const std::shared_ptr<const AkaoBank> bank =
+        buildSnesResidentSfxBankForImport("ct", ct, &detail);
+    check(bank != nullptr, "the CT bank is rebuilt for the 25-row pin");
+    if (bank != nullptr) {
+      checkEq(static_cast<long long>(bank->articulations.size()), 25,
+              "the CT resident bank has 25 articulations (9 base + 15 copies + 1 PWM)");
+      const ResidentBankFacts facts = census(*bank);
+      checkEq(static_cast<long long>(facts.base.size()), 9, "of which 9 are base rows");
+      checkEq(static_cast<long long>(facts.copies), 15, "of which 15 are octave copies");
+      checkEq(static_cast<long long>(facts.pwm.size()), 1, "of which 1 is the PWM row");
+    }
+  }
 
   // ---- FF4: the boot DIR's rows. Slots 0-5 loop with the DIR's interior loop words; the 7th DIR entry
   //      (slot 6, start $CBE1) is a real 1,044-byte one-shot whose END block says LOOP=0, at ROM 0x0219ED.
@@ -619,7 +939,7 @@ int main() {
             "FF4 slot 6 is the 1,044-byte sample the old 576-byte walk cap dropped");
     check(!rows.back().looped, "FF4 slot 6 is a one-shot (its END block says LOOP=0)");
     std::printf("\n[D] FF4: the boot DIR's rows, including slot 6 (the 576-byte cap's victim)\n");
-    runBank("ff4", ff4, rows, "FF4", 6, 1, 13, "FF4 resident boot SFX bank");
+    runBank("ff4", ff4, rows, "FF4", 6, 1, 13, 0, "FF4 resident boot SFX bank");
   }
 
   // ---- FF5: ALL EIGHT rows are loops in the cartridge; six of them loop AT their start. The old
@@ -646,7 +966,7 @@ int main() {
             "FF5: the OLD `loopOffset != 0` rule would call six cartridge loops one-shots");
     std::printf("\n[E] FF5: the DIR's rows - falsifiable check: %zu loop-at-start row(s) the old rule "
                 "would have made one-shot\n", oldRuleOneShots);
-    runBank("ff5", ff5, rows, "FF5", 8, 0, 14, "FF5 resident SFX bank");
+    runBank("ff5", ff5, rows, "FF5", 8, 0, 14, 0, "FF5 resident SFX bank");
   }
 
   // ---- FF6: the ROM's own DIR table at 0x052018 + the resident blob at 0x051EC9 ------------------
@@ -667,7 +987,7 @@ int main() {
       at += length;
     }
     std::printf("\n[F] FF6: the cartridge DIR at ROM 0x052018 + resident blob at 0x051EC9\n");
-    runBank("ff6", ff6, rows, "FF6", 8, 0, 14, "FF6 resident SFX bank");
+    runBank("ff6", ff6, rows, "FF6", 8, 0, 14, 0, "FF6 resident SFX bank");
   }
 
   if (g_failures == 0) {

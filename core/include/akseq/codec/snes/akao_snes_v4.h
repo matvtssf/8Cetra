@@ -452,6 +452,13 @@ struct Ff6Track {
   int octaveAtEnd = kFf6OctaveStartDefault;
   int transpose = 0;
   int lastProgram = -1;
+  // THE PROGRAM THE VOICE STARTS WITH, when the caller told the decode one (`Ff6DecodeOptions::
+  // initialProgram`). -1 = the driver's "no program yet" state, which is every music decode and every
+  // FF6 path. A V4-CT SOUND EFFECT is the measured exception: the driver's SFX start leaves the voice's
+  // SRCN at 2, so a stream that never sends `$DC` still keys sample slot 2 (Mesen: effect 0x4B voice 0
+  // and effect 0xFE play SRCN 2 with no `$DC` in their bytes; docs/130 section 5). The converter emits
+  // this as the track's first `0xA1 ProgramChange`, which is what makes the bank play that slot.
+  int initialProgram = -1;
 
   // True when the walk stopped because an `$FC` destination could not be resolved from the sequence.
   // THE TRACK IS INCOMPLETE AND SAYS SO; the caller must not present it as whole.
@@ -598,6 +605,13 @@ struct Ff6DecodeOptions {
   // 2 = take first $FC gate (branches into Tier 2)
   // 3 = take first and second $FC gate (branches into Tier 3)
   int cpuJumpBranch = 0;
+  // THE SRCN A VOICE STARTS WITH, before its stream's first `$DC`. 0 (the default) means "the driver has
+  // no program yet": `Ff6Track::lastProgram` and `initialProgram` stay -1 and every music decode is
+  // byte-identical. A positive value is the CT SOUND-EFFECT law -- the SFX start leaves SRCN at 2
+  // (measured from Mesen; docs/130 section 5), so effects 0x4B/0x88/0xFE start on sample slot 2 even
+  // though their bytes carry no `$DC` at all. The decoder records it on each started track and the
+  // converter emits it as that track's first `0xA1 ProgramChange`.
+  int initialProgram = 0;
   // WHICH V4 DRIVER THE BYTES CAME FROM. FF6's by default; a Chrono Trigger song needs this to be
   // `ChronoTrigger`, which selects CT's command-length table and CT's four command meanings. The
   // decoder records the variant on the `Ff6Song` it returns, so the converter cannot be handed the
