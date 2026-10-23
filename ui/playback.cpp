@@ -1649,6 +1649,12 @@ void applySourcePitchPolicy(akseq::play::PlayerOptions& options, const std::stri
   // pitch - i.e. to the sample rate - which is the rate-relative depth the user remembers. This is the ONE
   // tuning shared by every S-DSP driver, exactly as the user asked, so it follows the SOURCE family.
   options.snesPitchModulation = isSnesFamily(sourceDriverId);
+  // AND THE S-DSP DRIVER'S ADDITIVE PITCH-SLIDE LAW. A `$C8` slide from an S-DSP driver is additive in the
+  // 14-bit pitch register (measured from four CT sites, docs/135 section 2: countdown L+1, target
+  // P0*2^(S/12), constant register step), while the model's `0xA4` is a linear-in-sixteenths ramp. An
+  // S-DSP-authored song's slides were produced by the additive law, so the same SOURCE-family rule decides
+  // it; a PSX song keeps the historical ramp byte-identically.
+  options.snesAdditivePitchSlide = isSnesFamily(sourceDriverId);
 }
 
 }  // namespace akseq::ui
