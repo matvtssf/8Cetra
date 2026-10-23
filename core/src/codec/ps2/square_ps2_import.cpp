@@ -321,7 +321,13 @@ struct TrackState {
   int bendSens = 2;
   int emittedSemis = 0;
   int emittedTuning16 = 0;
-  PendingNote pending;
+  // POLYPHONIC OPEN NOTES (the user, 2026-10-22: "that piano sample's getting cut short").
+  // The oracle shows 14 voices ringing at once on 102 In Zanarkand — each note-on gets a NEW
+  // SPU2 voice and rings via its own ADSR. The old one-pending-note-per-track model closed
+  // the previous note at the next note-on, so every note was cut to the gap to the next.
+  // Now: one slot per open key; a re-key of the SAME key closes only that slot; 0x18/0x1A
+  // close the matching key; end-of-track closes everything still open.
+  std::vector<PendingNote> openNotes;
   std::vector<Event> events;
 };
 
@@ -642,13 +648,18 @@ codec::psx::Result<PsxImport> importSquarePs2(std::span<const std::uint8_t> bgm,
       ++stats.reverbEvents;
     }
 
-    // --- close-pending helper: emits the model Note when a note-off / re-trigger / end lands ---
-    auto closePending = [&](int closeTick) {
-      if (!st.pending.open) return;
-      const int duration = std::max(closeTick - st.pending.startTick, 1);  // min duration 1
+    // --- close-pending helpers: emit the model Note when a note-off / re-key / end lands ---
+    //
+    // POLYPHONY: one slot per open key. A re-key closes only the slot with that key; 0x18
+    // (note-off previous) closes the slot matching prevKey; 0x1A closes the named key;
+    // end-of-track closes everything. The old single-slot version closed the previous note
+    // at the next note-on, cutting every note to the gap to its successor — the user's
+    // "piano sample's getting cut short" (oracle: 14 voices ring at once on 102).
+    auto emitNote = [&](const PendingNote& n, int closeTick) {
+      const int duration = std::max(closeTick - n.startTick, 1);
       Event noteEvent;
-      noteEvent.tick = st.pending.startTick;
-      noteEvent.key = std::clamp(st.pending.key, 0, 127);
+      noteEvent.tick = n.startTick;
+      noteEvent.key = std::clamp(n.key, 0, 127);
       noteEvent.opcode = noteOpcodeFor(noteEvent.key, duration);
       noteEvent.category = Category::Note;
       noteEvent.mnemonic = "Note";
@@ -656,8 +667,23 @@ codec::psx::Result<PsxImport> importSquarePs2(std::span<const std::uint8_t> bgm,
       noteEvent.deltaTime = duration;
       noteEvent.operandBytes = 0;
       st.events.push_back(std::move(noteEvent));
-      st.pending.open = false;
       ++stats.notes;
+    };
+    auto closeKey = [&](int key, int closeTick) {
+      for (std::size_t n = 0; n < st.openNotes.size(); ++n) {
+        if (st.openNotes[n].open && st.openNotes[n].key == key) {
+          emitNote(st.openNotes[n], closeTick);
+          st.openNotes[n].open = false;
+        }
+      }
+    };
+    auto closeAll = [&](int closeTick) {
+      for (PendingNote& n : st.openNotes) {
+        if (n.open) {
+          emitNote(n, closeTick);
+          n.open = false;
+        }
+      }
     };
 
     // --- the event loop ------------------------------------------------------------------------------
@@ -671,7 +697,7 @@ codec::psx::Result<PsxImport> importSquarePs2(std::span<const std::uint8_t> bgm,
       // End of track (docs/123 §123.2: "Track ends with opcode 0x00").
       if (op == 0x00) {
         st.tick += static_cast<int>(delta);
-        closePending(st.tick);
+        closeAll(st.tick);
         // The model's End event is added in the final assembly (sony's pattern at :2158-2233).
         break;
       }
@@ -714,9 +740,8 @@ codec::psx::Result<PsxImport> importSquarePs2(std::span<const std::uint8_t> bgm,
         case 0x11:
         case 0x12:
         case 0x13: {
-          // Close any pending note at THIS tick (min duration 1), then open the new one. The
-          // source re-keys the same voice; the model is one pending note per track.
-          closePending(st.tick);
+          // Resolve the key FIRST so a re-key closes only THAT slot — other open notes on
+          // this track keep ringing (polyphony; oracle: 14 voices at once on 102).
           int key = st.prevKey;
           int vel = st.prevVel;
           if (op == 0x11) {
@@ -729,6 +754,7 @@ codec::psx::Result<PsxImport> importSquarePs2(std::span<const std::uint8_t> bgm,
           }
           st.prevKey = std::clamp(key, 0, 127);
           st.prevVel = std::clamp(vel, 0, 127);
+          closeKey(st.prevKey, st.tick);
           // Resolve the articulation NOW so the 0xA1 can be stamped at this note's onset.
           int art = 0;
           if (st.currentProgram >= 0 && static_cast<std::size_t>(st.currentProgram) < instrumentRegions.size()) {
@@ -743,21 +769,18 @@ codec::psx::Result<PsxImport> importSquarePs2(std::span<const std::uint8_t> bgm,
             st.lastEmittedArt = art;
             ++programSwitches;
           }
-          st.pending.open = true;
-          st.pending.key = st.prevKey;
-          st.pending.startTick = st.tick;
+          st.openNotes.push_back(PendingNote{true, st.prevKey, st.tick});
           ++sourceNoteOns;
           break;
         }
         // ---- note-off -------------------------------------------------------------------------------
         case 0x18: {
-          // Note-off previous key: close the pending note when it matches prevKey; a mismatch
-          // still closes (the source tracks voices by key, the model has one lane).
-          closePending(st.tick);
+          // Note-off previous key: close the slot matching prevKey. Other open keys stay.
+          closeKey(st.prevKey, st.tick);
           break;
         }
         case 0x1A: {
-          closePending(st.tick);
+          closeKey(std::clamp(static_cast<int>(operands[0]), 0, 127), st.tick);
           st.prevKey = std::clamp(static_cast<int>(operands[0]), 0, 127);
           break;
         }
