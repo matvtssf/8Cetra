@@ -612,6 +612,54 @@ driver's own. The converter diagnostic now records that measurement; section M p
 counts on four named songs and song 8's first `$C8` operand pair. The only shared open question remains
 docs/49 Q-9 (hardware scaling of the ramp), identical for FF6 and CT.
 
+## 6C2. The music `$C8` ramp engine, measured on the hardware (2026-10-23)
+
+**The user: "Voice of Lavos is a song that is also affected" (pitch modulation).** The chip-level PM law was
+fixed separately (docs/135 §2), but the song's *decoded pitch* was still wrong, and the reason is a codec
+model, not the PM law. Two Mesen 2 MCP probes read the CT driver's own pitch-engine state cells from the
+resumed APU (`scratch/lead/lavos_cells.py`: ARAM + DSP from the first milliseconds; `lavos_engine.py`: the
+engine working set at 1.6 kHz of wall time) and `scratch/lead/spc700_full.py` disassembles the driver image
+from the cartridge (ARAM = ROM `0x0724C5` + the `$0200` base; verified byte-identical at `$0200/$073D/$17F2`).
+Together they give the whole mechanism:
+
+* The `$C8` handler at ARAM **`$17F2`** is FF6's shape: `inc a; store $F360+X` (countdown = L+1) then fetch
+  the next sequence byte and store it at `$0150+X` (the slide semitones). X is `2*track` (track 1 -> `$F362`,
+  `$0152`).
+* The pitch of a virtual note is computed by **`$06BD`**: `octave = A/12`, `note = A%12`, pitch table at ARAM
+  **`$1D6D`** (13 entries, 16-bit LE: `0879 08FA 0983 0A14 0AAD 0B50 0BFC 0CB2 0D74 0E41 0F1A 1000 10F3` —
+  CT's own table, not FF6's), scaled by `$F380+X + $F3A0+X` (a per-track scale byte; 60 for Lavos track 1),
+  summed with the table entry, then shifted by `octave-4` with **16-bit wrap**. Result in `$B5/$B6`.
+* The slide-arm/update routine **`$064B`** adds the semitone operand to the track's virtual-note cell
+  `$F3A1+X` (so the virtual note accumulates across slides), re-runs `$06BD` for the target, forms
+  `target - accumulator` (16-bit, two's-complement negative), divides it by the countdown with a **16-bit
+  fraction** (three `DIV YA,X` at `$0684/$0689/$068E`), sign-corrects the 24-bit quotient, and stores the
+  **step** at dp `$9B/$9C/$9D`.
+* The per-tick consumer at **`$081C`** decrements `$F360+X` and adds that step to a 24-bit **accumulator**
+  (`$F4E1+X` low, `$F520+X` mid, `$F521+X` high) = pitch position << 8. The S-DSP PITCH write is
+  `(accumulator >> 8) & 0x3FFF` — the accumulator may exceed the 14-bit register, and the hardware register
+  write WRAPS rather than clamps.
+
+**Measured on `999 Voice of Lavos.spc`, track 1** (X=2; scale 60; virtual note 59 before the slides):
+
+| sequence | L, S | countdown | measured ramp | end |
+|---|---|---|---|---|
+| `C8 0D 4E` | 13, +78 | 13 -> 0 (handler stored 14; one tick pre-run) | accumulator>>8 +4228/+4229 per tick: 9284, 13513, 21970, 26198, 30427, 34655, 43113, 51570, 55798, ... | **64255** |
+| `C8 84 F0` | 132, -16 | 133 -> (running) | accumulator>>8 ~-104 per tick from 64151; virtual note 121 | (was still sliding) |
+
+The measured DSP PITCH writes are that accumulator masked to 14 bits: `9136, 13513, 5586 (=21970-16384),
+13895, 1887, 10345, ...` — the wrapped series ct-sfx reported as "does not fit the SFX law". It is the same
+additive law; the difference is that the driver's **target** is computed with 16-bit table arithmetic that
+wraps for large |S| (e.g. +78 semitones), while the converter's model uses `P0*2^(S/12)` (which is ~7x
+larger for +78 and never wraps). Also measured: `P0` for virtual note 59 is **5056**, exactly `$06BD`'s
+output for A=59 with scale 60 (`60*0x10 + 0x1000`), so the base-pitch side of the model is already right.
+
+**Open (named, not hand-waved):** a hand-emulation of `$06BD` predicts 0xFA80/0xF200-ish targets for A=137
+while the measured end accumulator is 64255/64256 — one operand-flow detail of the routine is still
+uncertain. The decisive instrument is a small SPC700 interpreter for the ~35 opcodes these routines use,
+run against the captured cells; `scratch/lead/lavos_music_c8_FINDINGS.md` carries the full disassembly, the
+captures, the numbers, and the implementation plan (converter/player target arithmetic + 14-bit write wrap,
+then the Lavos A/B and audio check).
+
 ## 6D. Noise: the driver route, and what a snapshot cannot stream (2026-10-20)
 
 The user: *"Noise generators aren't engaging properly on imported music/sound effects. There's also sound

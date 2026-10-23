@@ -219,14 +219,26 @@ program-16 row), 7 per-song sample slots 32/33/34/38 (outside the resident bank)
 mid-phrase/vibrato cases (recorded, not scored), 3 startup SRCN transients, 2 loops whose own content has rests
 (`0xA0` Typing, `0xA7` Enemy sleeping).
 
-**The one remaining song defect, named.** Voice of Lavos' music `$C8` slides are additive in the 14-bit
-register like the SFX ones, but the music handler's scaling/countdown is not the SFX law: measured
-`C8 0D 4E` (L=13, S=+78) steps **+4228/tick mod 16384 for 5 steps** (SFX law predicts +66,141 and 14 steps),
-and `C8 84 F0` (L=132, S=−16) steps **−252/tick for ~59 steps** (SFX law −68.16); the two ratios (0.064 and
-3.70) are not one constant, so no single scale factor explains it. Named follow-up: disassemble the CT music
-`$C8` ramp routine (handler ARAM `$17F2` and its per-tick pitch update), emulate its 16-bit arithmetic against
-the raw series saved in `scratch/ctsfx/audit/lavos_music_c8.json`, and only then convert it — a guessed
-conversion would corrupt every CT song's slides.
+**The one remaining song defect, measured further (still open, deliberately not guessed).** Voice of Lavos'
+music `$C8` slides are additive in the 14-bit register like the SFX ones, but ct-sfx's first fit made the
+music scaling look like "not the SFX law" (+4228/tick vs the law's +66,141 for `C8 0D 4E`; −252/tick vs
+−68.16 for `C8 84 F0`; ratios 0.064 and 3.70 are not one constant). Round 2 read the driver's own pitch-engine
+state cells live (Mesen headless, ARAM + DSP from the resumed APU) and disassembled the cartridge's driver
+image (`scratch/lead/spc700_full.py`; ARAM = ROM `0x0724C5 + $0200`): the mechanism is now **measured**, not
+inferred — docs/94 §6C2 has the full listing. The `$C8` handler at ARAM `$17F2` stores countdown `L+1` at
+`$F360+X` and the semitones at `$0150+X` (X = 2*track); a slide-arm/update routine `$064B` adds the operand to
+the track's virtual-note cell `$F3A1+X`, computes the target through `$06BD` (CT's pitch table at ARAM `$1D6D`,
+per-track scale `$F380+X + $F3A0+X`, then a shift by `octave-4` that WRAPS in 16 bits), divides
+`target - accumulator` by the countdown with a 16-bit fraction, and the per-tick consumer at `$081C` adds that
+step to a **24-bit accumulator = pitch << 8**, writing `(accumulator>>8) & 0x3FFF` to the DSP. On the hardware:
+`C8 0D 4E` ramps the accumulator +4228.5/tick from P0 = 5056 (virtual note 59; exactly `$06BD`'s output for
+A=59) to 64255 and the writes wrap (9136, 13513, 5586, 13895, 1887, 10345, ...); `C8 84 F0` ramps ~−104/tick
+from 64151. So the model error is the **target arithmetic**: the driver's 16-bit table target wraps for large
+|S| where the converter uses `P0*2^(S/12)`. One operand-flow detail of `$06BD` is still ambiguous (hand-decode
+predicts 0xFA80/0xF200-ish vs the measured 64255/64256), so the named next step is a small SPC700 interpreter
+for the ~35 opcodes those routines use, run against the captured cells; `scratch/lead/lavos_music_c8_FINDINGS.md`
+carries the listings, captures, numbers and the conversion plan. A guessed conversion would corrupt every CT
+song's slides, so none was made.
 
 ---
 

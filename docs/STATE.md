@@ -1946,3 +1946,36 @@ modulation we do not sequence, stated as a limit. Corpus MIDI verification harne
 ours keep the driver's keys — e.g. 49 vs 61 is +12 presentation) except "03 Descent" t1 (17 vs 34,
 a 2x pattern-unroll question open for the next round) and one single note in "18 Ending" (400/401
 matched; the corner recorded).
+
+## The CT music `$C8` pitch engine: measured on the hardware (2026-10-23, round 2, docs/94 §6C2)
+
+The one item docs/135 left open — *"Voice of Lavos ... pitch modulation"* — was taken from "does not fit the
+SFX law" to a **measured mechanism**, and the remaining step is a well-posed arithmetic fit, not a guess.
+
+Two live Mesen 2 MCP probes (`scratch/lead/lavos_cells.py` v1, `scratch/lead/lavos_engine.py` v2 at 1.6 kHz of
+wall time) read the CT driver's own pitch-engine cells from the resumed APU, and `scratch/lead/spc700_full.py`
+(a disassembler built from Mesen's opcode tables) disassembled the cartridge driver image (ARAM = ROM `0x0724C5`
++ `$0200`; verified byte-identical at `$0200/$073D/$17F2`). The mechanism, now listed in docs/94 §6C2:
+
+* `$C8` handler `$17F2`: countdown `L+1` -> `$F360+X` (X = 2*track; track 1 = `$F362`), semitone operand ->
+  `$0150+X` (`$0152`).
+* Slide arm/update `$064B`: virtual note `$F3A1+X` += operand; target = routine `$06BD` = CT's own pitch table
+  at ARAM `$1D6D` (13 entries, `0879 08FA 0983 0A14 0AAD 0B50 0BFC 0CB2 0D74 0E41 0F1A 1000 10F3`) scaled by
+  `$F380+X + $F3A0+X` and shifted by `octave-4` with **16-bit wrap**; step = `(target - accumulator)` divided
+  by the countdown with a 16-bit fraction (three `DIV YA,X`), stored 24-bit at dp `$9B/$9C/$9D`.
+* Per-tick consumer `$081C`: countdown--; 24-bit accumulator (`$F4E1+X` low, `$F520+X` mid, `$F521+X` high)
+  += step; DSP PITCH = `(accumulator>>8) & 0x3FFF` — **wrapped, not clamped**.
+
+**Measured on `999 Voice of Lavos.spc` track 1** (scale 60; virtual note 59 before): `C8 0D 4E` (L=13, S=+78)
+countdown 13 -> 0, accumulator>>8 +4228/+4229 per tick from **P0 = 5056** (exactly `$06BD`'s A=59 output) to
+**64255**, writes wrap (9136, 13513, 5586, 13895, 1887, 10345, ...); `C8 84 F0` (L=132, S=−16) countdown 133,
+accumulator ~−104/tick from 64151, virtual note 121. So the model error is the **target arithmetic**
+(`P0*2^(S/12)` vs the driver's wrapping 16-bit table target); the additive ramp and the 14-bit write wrap are
+already modelled in the Player.
+
+**Still open, named:** one operand-flow detail of `$06BD` is ambiguous (hand-decode predicts 0xFA80/0xF200-ish
+targets for A=137 vs the measured 64255/64256), so the decisive next step is a small SPC700 interpreter for the
+~35 opcodes these routines use, run against the captured cells — then implement the converter/player target
+arithmetic, verify against the captured hardware PITCH series and audio, commit and repackage.
+`scratch/lead/lavos_music_c8_FINDINGS.md` carries the full listing, captures, numbers and plan; docs/135 §4 and
+docs/94 §6C2 were corrected in this round (no code change was shipped from the unverified law).
