@@ -460,8 +460,9 @@ codec::psx::Result<PsxImport> importSquarePs2(std::span<const std::uint8_t> bgm,
       if (begin > wd.size() || end > wd.size() || end < begin) {
         return Result{PsxImport{}, Error{Code::CorruptHeader, "a WD instrument region chain is out of bounds", 0}};
       }
-      int prevHigh = -1;  // per-instrument: the previous region's keyHigh
-      int prevLow = 0;    // per-instrument: the previous region's keyLow (stereo-pair copy)
+      int prevHigh = -1;       // per-instrument: the previous region's ADJUSTED keyHigh
+      int prevLow = 0;         // per-instrument: the previous region's keyLow (stereo-pair copy)
+      int prevRawHigh = -1;    // per-instrument: the previous region's RAW +0x14 byte
       for (std::size_t off = begin; off + 0x20 <= end; off += 0x20) {
         const std::uint8_t flags = wd[off + 1];
         const bool first = (flags & 0x01u) != 0;  // bFirstRegion
@@ -469,20 +470,21 @@ codec::psx::Result<PsxImport> importSquarePs2(std::span<const std::uint8_t> bgm,
         WdRegion r;
         r.artIndex = static_cast<int>(regions.size());
         r.instrument = static_cast<int>(i);
-        // Key range (docs/123 §123.5 / VGMTrans WDRgn::loadInstr): first -> low 0; else if
-        // keyHigh == previous keyHigh it is a STEREO PAIR (same range, different pan — the
-        // corpus pairs every piano layer L/R) so low copies the previous low; else prevHigh+1.
-        // last -> high 127. The old `prevHigh+1` alone split every stereo pair: the right
-        // channel of In Zanarkand's low piano (keyHigh 36) got keys 37..127, so high notes
-        // played the low sample pitched up — the user's "piano samples are all corrupted".
+        // Key range (docs/123 §123.5 / VGMTrans WDRgn::loadInstr): first -> low 0; else if the
+        // RAW +0x14 byte equals the previous region's RAW byte it is a STEREO PAIR (same range,
+        // different pan — the corpus pairs every piano layer L/R) so low copies the previous low;
+        // else prevHigh+1. last -> high 127. The comparison MUST use the raw byte, not the
+        // adjusted keyHigh: a `last` region's adjusted high is 127, so comparing against that
+        // gave the right channel of the TOP zone an empty range (keyLow 128 > raw high) and those
+        // samples never played — the user's "some samples aren't playing" on the piano.
+        const int rawHigh = wd[off + 0x14];
         r.keyLow = first || prevHigh < 0 ? 0
-                   : (wd[off + 0x14] == static_cast<std::uint8_t>(prevHigh))
-                       ? prevLow
-                       : prevHigh + 1;
-        r.keyHigh = last ? 127 : wd[off + 0x14];
+                   : (rawHigh == prevRawHigh) ? prevLow : prevHigh + 1;
+        r.keyHigh = last ? 127 : rawHigh;
         if (r.keyHigh < r.keyLow) r.keyHigh = 127;
         prevLow = r.keyLow;
         prevHigh = r.keyHigh;
+        prevRawHigh = rawHigh;
         r.sampleOffset = le32(wd, off + 4) & 0xFFFFFFF0u;  // masked & ~0xF
         r.loopOffset = le32(wd, off + 8);                  // section-relative loop start
         r.adsr1 = le16(wd, off + 0x0C);
@@ -537,11 +539,15 @@ codec::psx::Result<PsxImport> importSquarePs2(std::span<const std::uint8_t> bgm,
     sampleSpecs.push_back(spec);
   }
 
-  // Attach each region to its sample. The region's loop is legal when it lies inside that
-  // sample's span AND is 16-aligned relative to the sample start (imageOffset); otherwise leave
-  // 0 and buildPsxBank's flag-stream fallback (psx_common.cpp:117-120) finds the loop in the
-  // ADPCM. When several regions share one sample the FIRST region's loop wins (the sample body
-  // is shared, the loop is per-region, and the bank's sample row can hold only one).
+  // Attach each region to its sample. THE WD LOOP FIELD IS NOT USED: measured against the
+  // oracle on 102 In Zanarkand, the region's loop value (0x6D60 on the low piano pair) does
+  // not match the driver's own LSA-SSA delta (0x1C40), and the ADPCM bodies carry NO loop-
+  // start flags (bit 2) — only END (bit 0). That means the FFX driver treats these piano
+  // samples as one-shots and lets the ADSR decay them, which is correct piano behaviour.
+  // Setting a loop from the unmatched region field made the left channel loop a wrong
+  // offset while the right stayed one-shot. So: leave loopOffset 0 and let buildPsxBank's
+  // flag-stream fallback decide — a sample with a real LOOP START flag still loops, and a
+  // piano one-shot stays one-shot. (When several regions share one sample the first wins.)
   {
     std::vector<bool> claimed(sampleSpecs.size(), false);
     for (WdRegion& r : regions) {
@@ -553,16 +559,8 @@ codec::psx::Result<PsxImport> importSquarePs2(std::span<const std::uint8_t> bgm,
       r.sampleIndex = it->second;
       if (claimed[static_cast<std::size_t>(it->second)]) continue;
       claimed[static_cast<std::size_t>(it->second)] = true;
-      const PsxSampleSpec& spec = sampleSpecs[static_cast<std::size_t>(it->second)];
-      // loopOffset is section-relative; the sample starts at r.sampleOffset. The relative
-      // offset must be inside the span and 16-aligned. loop at sample start (rel 0) stays 0 —
-      // buildPsxBank then searches the ADPCM flags, which finds a whole-sample loop correctly.
-      if (r.loopOffset >= r.sampleOffset) {
-        const std::uint32_t rel = r.loopOffset - r.sampleOffset;
-        if (rel > 0 && rel < spec.bytes && (rel & 0x0Fu) == 0) {
-          sampleSpecs[static_cast<std::size_t>(it->second)].loopOffset = rel;
-        }
-      }
+      // loopOffset stays 0: buildPsxBank's psxSampleLoops/findPsxLoopOffset reads the ADPCM
+      // flags, which is what the real driver's LSA tracks (no LOOP START -> one-shot).
     }
   }
 
