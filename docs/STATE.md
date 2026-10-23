@@ -1979,11 +1979,22 @@ A=137 -> 64256, A=121 -> 50432 — all three match the measured hardware values 
 hand-decode's 18-unit discrepancy is resolved (after the second MUL the code moves the HIGH byte into A and Y
 keeps the sum's high byte; the scaleHigh branch multiplies the HIGH byte and adds the whole word back). The
 routine is ported as `ff6PitchTargetRoutine()` (`akao_snes_v4.h`/`.cpp`, commit `65abcc4`) and
-`tests/snes_pitch_target` pins 21 interpreter-vs-hardware cases (29 checks, green, fails on the old
-ratio-only target by construction). What remains is: the decoder/converter must fill a register-space
-slide-target side table (note/program/tuning tracking), the Player must emit that trajectory, and
-`Player::writePitch`'s `WrapSnes` ceiling must become the rate-scaled 14-bit mask
-(`0x4000*storedRate/outputRate` app units = `voice.stepLimit`) rather than a clamp; then verify the Lavos
-trajectory against the captured hardware PITCH series and audio, and repackage.
-`scratch/lead/lavos_music_c8_FINDINGS.md` carries the full listing, captures, numbers and the wiring plan;
-docs/135 §4 and docs/94 §6C2 were corrected in these rounds.
+`tests/snes_pitch_target` pins 21 interpreter-vs-hardware cases (green, fails on the old ratio-only target by
+construction).
+
+**Round 3 wired it and the song defect is fixed (commit `5ceb233`).** The `.spc` route fills the converter's
+`ctProgramTuning` from the snapshot's own ARAM `$1F00` page, `ff6AnnotateCtDriverPitchSlides` records each
+`$C8` slide's `(base, from, to, length)` on the converted sequence (tracking the track's program, its notes and
+the driver's `$C8`-THEN-note order), the Player emits the driver's integer register-space ramp
+(`snesDriverSlideSeries`, `step24 = trunc(diff<<8/countdown)`), and `Player::writePitch`'s `WrapSnes` path now
+MASKS the 14-bit register modulo `voice.stepLimit` (`0x4000*storedRate/outputRate` app units) instead of
+clamping at 0x3FFF app units — the clamp was the dimension error that pinned the carrier. **Verified end to end
+on the app** (build-ui shell, MCP seam, `999 Voice of Lavos.spc`): track-1 records are 5056→64256 (len 13) and
+64256→50432 (len 132) — the measured hardware values — and the Player's modulation trace plateaus are 11837,
+17231, 1866, 7247, 12676, 18026 app pitch units against the hardware's masked positions ×1.2706 = 11795,
+17170, 1724, 7097, 12470, 17844, wrap cycles included. Tests: `snes_pitch_target` 41 checks, `ct_snes` 508
+checks (fixture-gated Lavos records), both green. Named residuals (not the slide target): the software
+vibrato's depth is relative to the note base while the driver's is relative to the current register, so a large
+slide's vibrato swing is smaller than the hardware's; PMON stays on for the song's last ~1 s; per-song slots
+32/33/34/38 stay outside the resident bank. Docs/135 §2/§4 and docs/94 §6C2 carry the measured numbers;
+`scratch/lead/lavos_music_c8_FINDINGS.md` the full history.

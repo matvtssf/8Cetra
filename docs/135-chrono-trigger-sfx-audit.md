@@ -107,26 +107,32 @@ mask/pairing) but no `PitchModOff` (the converter emits no `$D3` sites — the a
 1132..15103 and PMON pushes above 0x4000 on **25.4 % of PMON samples** (effective ceiling 16384 = 128 kHz fetch);
 pairs v2→v3 and v4→v5 never reach it.
 
-**A REAL REMAINING DEFECT, measured and named, not claimed fixed: Voice of Lavos' whole-song pitch is still
-wrong.** The app's track 1 (carrier) is pinned at the 0x3FFF app ceiling on 100 % of modulation steps while the
-hardware glides: audio-vs-hardware f0 corr 0.318, median −782 cents, p99 |error| 3,998 cents. Root cause is in
-the CT **music** `$C8` decode, not in the PM law or this round's fixes: an independent Python walk of the
-snapshot's song region (`scratch/lead/ct_spc_walk.py`) shows track 1 genuinely carries `$C8 0D 4E` (L=13,
-S=+78) then `$C8 84 F0` (L=132, S=−16), and the hardware's PITCH-register writes are a *wrapped additive
-sweep* (10345 → 14573 → 2417 → 6646 → 10875 → 15103, i.e. a per-tick step near +4228 modulo 16384) followed by
-a second downward sweep to 1280 — a scale the SFX-derived additive law at P0≈15029 does not reproduce (it
-would step by ≈96,000). The music driver's `$C8` accumulator scaling (docs/49 Q-9) therefore needs its own
-hardware fit; the four captured songs' register series are on disk for it. Until that fit, the audibly correct
-statement is: the **PM mechanism** is now exact (p99 3.9 cents randomized, cap measured on the 25.4 % of PMON
-samples where it engages), and **Voice of Lavos' decoded pitch slides** remain an open codec defect.
+**VOICE OF LAVOS' WHOLE-SONG PITCH WAS THE SECOND HALF OF THE PM REPORT, AND IT IS NOW FIXED (commits
+`65abcc4` + `5ceb233`).** The PM mechanism above was exact while the song still sounded wrong because the
+converter modelled a `$C8` slide target as `P0*2^(S/12)`. The driver computes it through its pitch-target
+routine at ARAM `$06BD`: pitch-table lookup, per-program tuning, and a shift by octave−4 that **wraps in
+sixteen bits** — for Lavos' `C8 0D 4E` (+78) the driver aims at **64,256** where the ratio model aims at
+~457,600. The arithmetic was settled by an SPC700 interpreter run against captured live ARAM (three values,
+all matching the hardware: 5056 note-on base, 64256 first target, 50432 second target) and is committed as
+`ff6PitchTargetRoutine`; the wiring now records each `$C8` slide's own `(base, from, to, length)` on the
+converted sequence and the Player emits that register-space ramp, while `writePitch`'s `WrapSnes` path masks
+the 14-bit register (modulo `voice.stepLimit` = `0x4000*storedRate/outputRate` app units) instead of clamping
+at 0x3FFF. **Measured end to end on the shipped shell** (MCP seam, real `999 Voice of Lavos.spc`): the
+converter records two track-1 slides — len 13, base 5056, 5056→64256, and len 132, 5056, 64256→50432 — and
+the Player's modulation trace shows plateaus 11837, 17231, 1866, 7247, 12676, 18026 app pitch units against
+the hardware's masked positions ×1.2706 = 11795, 17170, 1724, 7097, 12470, 17844 — including the wrap cycles
+(1724, 7097) the old model never produced. The carrier sweeps like the cartridge instead of sitting at the
+ceiling. Tests: `snes_pitch_target` (41 checks, driver ramp + hardware writes) and `ct_snes` (508 checks,
+fixture-gated Lavos records), both green; full suite 157/157.
 
-Three further named residuals from the same measurement, not claimed fixed here: (a) the app keeps PMON alive
-for the song's last ~1 s where the hardware clears it (`0x2A`→`0x0A`→`0x02`→`0x00` at frames 334/335/337) —
-the converter emits no `$D3` sites; (b) FF6 "Strong Wind" app track 1's written-pitch span is 694 cents p-p
-against the hardware voice-1 register's 1,031 cents p-p — same direction, different range, which is the
-software vibrato-depth/lifetime item rather than the chip PM law; (c) `writePitch`'s `WrapSnes` ceiling is
-`0x3FFF` in app units where the rate-scaled value would be `0x3FFF*storedRate/outputRate` (second-order —
-~−2.6 st for a 56 kHz-stored row at 48 kHz — and masked by the larger slide defect on Lavos).
+Named residual from the same measurement, not part of the slide fix: the software vibrato's depth is relative
+to the NOTE BASE while the driver's is relative to the CURRENT pitch register, so during a large slide the
+vibrato swing is smaller than the hardware's (the trace's plateaus oscillate by up to ~800 units on the
+slide's high positions). Separately: (a) the app keeps PMON alive for the song's last ~1 s where the hardware
+clears it (`0x2A`→`0x0A`→`0x02`→`0x00` at frames 334/335/337) — the converter emits no `$D3` sites;
+(b) FF6 "Strong Wind" app track 1's written-pitch span is 694 cents p-p against the hardware voice-1
+register's 1,031 cents p-p — same vibrato-depth item as the residual above. The old `writePitch` ceiling
+item from the first version of this section is FIXED by the masking change described above.
 
 ---
 
@@ -234,17 +240,18 @@ step to a **24-bit accumulator = pitch << 8**, writing `(accumulator>>8) & 0x3FF
 `C8 0D 4E` ramps the accumulator +4228.5/tick from P0 = 5056 (virtual note 59; exactly `$06BD`'s output for
 A=59) to 64255 and the writes wrap (9136, 13513, 5586, 13895, 1887, 10345, ...); `C8 84 F0` ramps ~−104/tick
 from 64151. So the model error is the **target arithmetic**: the driver's 16-bit table target wraps for large
-|S| where the converter uses `P0*2^(S/12)`. **That arithmetic is now settled** (commit `65abcc4`): a small
+|S| where the converter uses `P0*2^(S/12)`. **The arithmetic is settled** (commit `65abcc4`): a small
 SPC700 interpreter (`scratch/lead/spc700_mini.py`) runs the driver's routine `$06BD` against the captured
 live ARAM and reproduces the hardware exactly — A=59 → 5056 (measured base), A=137 → 64256 (measured slide-A
 end 64255), A=121 → 50432 (measured slide-B step −104 over 133 ticks) — and the routine is ported as
 `ff6PitchTargetRoutine()` (`akao_snes_v4.h`/`.cpp`) with `tests/snes_pitch_target` pinning 21
-interpreter-vs-hardware cases (29 checks, green). **Still open is the wiring, not the arithmetic**: the
-decoder/converter must fill a register-space slide-target side table (needs note/program/tuning tracking),
-the Player must emit that trajectory, and `writePitch`'s `WrapSnes` ceiling must become the rate-scaled
-14-bit mask (`0x4000*storedRate/outputRate` app units, = `voice.stepLimit`) instead of a clamp — then the
-Lavos PITCH-trajectory/audio check against the captured hardware series, and repackage. No guessed
-conversion was shipped.
+interpreter-vs-hardware cases. **The wiring shipped in commit `5ceb233`** and is verified on the app: the
+converter fills `Sequence::driverPitchSlides` from the snapshot's own ARAM tuning page (the two track-1 records
+are 5056→64256 and 64256→50432), the Player emits the driver's register-space ramp
+(`snesDriverSlideSeries`), and `writePitch`'s `WrapSnes` path masks the 14-bit register at
+`voice.stepLimit` instead of clamping. The app's own modulation trace shows the measured plateau sequence
+incl. both wrap cycles (numbers in §2). The named residuals (§2) are the vibrato-depth base-vs-current item,
+the PMON-off lifetime, and the per-song-slot exclusions — none of them the slide target.
 
 ---
 

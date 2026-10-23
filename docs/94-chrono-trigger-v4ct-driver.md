@@ -665,13 +665,23 @@ HIGH byte into A and Y keeps the sum's high byte (`YA` is not the low byte alone
 `kCtPitchTableInDriver` `$1B6D`; per-program tuning word at ARAM `$1F00 + 2*program`, the bytes the driver
 copies to `$F380+X`/`$F381+X`; the separate `$F3A0+X` addend), and `tests/snes_pitch_target` pins 21
 interpreter-vs-hardware cases (29 checks) including the three measured anchors, the `BBS $9B.7` branch, the
-scaleHigh branch and the 16-bit shift's wrap. **What is still open is the wiring, not the arithmetic:** the
-decoder/converter has to track each track's note/program/tuning and fill a register-space slide-target side
-table, the Player has to emit that trajectory (its additive series already exists), and
-`Player::writePitch`'s `WrapSnes` path still clamps at 0x3FFF APP units where the hardware masks the 16-bit
-register, i.e. modulo `0x4000*storedRate/outputRate` (= `voice.stepLimit`) — without that a correct 64256
-target would be clamped rather than wrapped. The plan and the exact next steps are in
-`scratch/lead/lavos_music_c8_FINDINGS.md` section 4.
+scaleHigh branch and the 16-bit shift's wrap. **What was left then — the wiring — is done (commit `5ceb233`) and verified on the app.** The `.spc` route
+fills `Ff6ConvertOptions::ctProgramTuning` from the snapshot's own ARAM `$1F00` page (measured: the ROM at
+that offset holds unrelated bytes) and `ff6AnnotateCtDriverPitchSlides` walks the converted stream tracking
+each track's program, its notes and its `$C8` operands — including the driver's `$C8`-THEN-note order (Lavos
+track 1's `C8 0D 4E` arms the note that follows, and the virtual-note cell carries through the key-on) — to
+record `(base, from, to, length)` per slide on `Sequence::driverPitchSlides`. The Player's 0xA4 case emits the
+driver's integer ramp when a record matches (`snesDriverSlideSeries`: `step24 = trunc(diff<<8/countdown)`,
+accumulator from `from<<8`, position `acc>>8`), and `Player::writePitch`'s `WrapSnes` path now MASKS the
+14-bit register modulo `voice.stepLimit` (`0x4000*storedRate/outputRate` app units) instead of clamping at
+0x3FFF app units — that clamp was a dimension error and had been pinning the carrier. Measured through the
+shipped shell's MCP seam on `999 Voice of Lavos.spc`: converter records for track 1 are len 13
+5056→64256 and len 132 64256→50432 (the measured values), and the Player's modulation trace plateaus are
+11837, 17231, 1866, 7247, 12676, 18026 against the hardware's masked positions ×1.2706 = 11795, 17170, 1724,
+7097, 12470, 17844 — the wraps included. Tests: `snes_pitch_target` (41 checks) and `ct_snes` (508 checks,
+fixture-gated) pin both halves. Named residual (not the slide target): the software vibrato's depth is
+relative to the note base while the driver's tracks the current register, so a large slide's vibrato swing is
+smaller than the hardware's. Plan/history: `scratch/lead/lavos_music_c8_FINDINGS.md`.
 
 ## 6D. Noise: the driver route, and what a snapshot cannot stream (2026-10-20)
 
