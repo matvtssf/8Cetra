@@ -1850,3 +1850,99 @@ over the first 12 s span **five distinct semitone classes across more than two o
 MIDI by the VGMTrans CLI and compared: **all seven tracks identical** to our decode
 (90/67/82/52/43/25/26 notes, same ranges, same rhythm ratios) — the notes the user heard missing
 were the inaudible GAIN-attacked melody, not a wrong decode.
+
+## The Chrono Trigger SNES sound-effect audit round (2026-10-23, docs/135)
+
+**The user's request and the three reports attached to it.** *"Audit Chrono Trigger SNES sound effects.
+Utilize Mesen 2 MCP to verify oracles at i:\music work\spc\ctsoundfx with the imported sound effects in
+8cetra."* Reports: **pitch modulation is wrong** ("Voice of Lavos being a song that is also affected; tuning
+the pitch modulation to be SNES perfect may fix a lot of songs"), the **backup/secondary noise** the AKAO
+drivers stream through ARAM ("on SNES it is a driver feature so it must not affect our ARAM count; on PS1/PS2
+it should be a real sample that eats the ARAM budget; find its long loop point"), and **Cursor selection**
+("sounds like the right sample but the note is off tune").
+
+**1. Cursor selection: the note was 413.6 cents flat and its glide was the wrong shape — both fixed.** The
+resident-SFX bank applied the driver's ARAM `$1F00` tuning word with NO stored-rate fold, so CT's seven
+56,000 Hz-stored rows played **−413.58 cents** flat and slots 0/5 **+786.42** sharp; the live Mesen register
+traces had only proved the *word law's register*, not the audible pitch. The bank now folds each row's own
+`rateTuningShift` (base and octave-copy arms; copies fold their own rate — 14 of 15 solve at 44100, slot 0's
++1 copy at 28000). Verified in the canonical binary: Cursor's render at t=0 moves 1097.8 → 1394.7 Hz
+(**+413.4 cents exactly**), NoteOn register 5716 → 7260 = audible 5716.2 = the hardware word law. The effect's
+`$C8` slide was also wrong: the cartridge adds a constant delta to the 14-bit PITCH register
+(`pitch(k)=floor(P0+k(P0*2^(S/12)−P0)/(L+1))`, +1318/tick for Cursor) while the model ramped linearly in
+semitones. A source-aware Player law (`PlayerOptions::snesAdditivePitchSlide`, set from the SOURCE family by
+`ui/playback.cpp`) now renders the additive shape; per-tick rendered f0 1397.2/1721.5/2041.6/2368.9/2683.4/
+3014.8 Hz against hardware-derived 1392–1394/1717.7/2039.7/2361.7/2683.8/3005.8 (+6.5 to −0.2 cents; the old
+build was −158 cents at tick 1). Two independent witnesses (Lead canonical build, ct-sfx build-verify) agree
+within 0.5 cents. Commit `8be6a7e` (bank fold + tests/generator/provenance), `f302dac`/`fc627dd` (slide law).
+
+**2. Pitch modulation: the S-DSP's 4-source-sample ceiling — fixed; Voice of Lavos' song-level pitch decode —
+measured, named, NOT fixed.** A direct port of Mesen's Step4 recursion shows the hardware advances at most ONE
+four-sample BRR group per 32 kHz DSP sample (`min(P,0x4000)/0x1000 source samples/frame`, |dev| ≤ 2.4e-4). Our
+chip capped the app step at 0x7FFF, but app pitch units are stored-rate scaled, so a PM-pushed carrier could
+advance twice the hardware rate: randomized 4000-case comparison **max 1094 / p99 932 cents too fast before,
+p99 3.9 / mean −0.3 cents after** a per-voice `Voice::stepLimit = 0x4000*storedRateHz/outputRate` set at
+key-on and applied to every voice (PSX path byte-identical); a render-path check advances 128 samples post-fix
+vs 179 pre-fix. Hardware corroboration: Voice of Lavos PMON `0x2A` 0.083–5.537 s then `0x0A/0x02/0x00`; the
+app emits the same ON mask/pairing on tracks 1/3/5 (no offs — a named residual); the cap engages on **25.4 %**
+of the v0→v1 PMON samples. **Voice of Lavos is still audibly wrong** for a different, song-level reason: the
+decoded music `$C8` slides are additive like the SFX ones but do NOT fit the SFX scaling (C8 `0D 4E`: L=13,
+S=+78 → +4228/tick for 5 steps vs the law's +66141/14 steps; C8 `84 F0`: L=132, S=−16 → −252/tick vs
+−68.16; the ratios 0.064 and 3.70 are not one factor). Root cause is in the CT **music** `$C8` handler's
+accumulator arithmetic (docs/49 Q-9), which is still unfitted; the raw hardware series and app cues are in
+`scratch/ctsfx/audit/lavos_music_c8.json`, and the named next step is to disassemble the handler at ARAM
+`$17F2` + its per-tick pitch update and emulate its 16-bit arithmetic before converting. Also named: the
+software-vibrato range on FF6 Strong Wind differs (694 c p-p app vs 1,031 c hardware), and `writePitch`'s
+`WrapSnes` ceiling is in app units where it should be rate-scaled. Commit `f302dac` (cap + slide law +
+`test_spu_pitch` 297 checks), `fc627dd` (ui seam).
+
+**3. The backup/secondary noise: a driver feature on SNES, a real charged looping sample on PS1/PS2 — done.**
+`play::buildStreamedSampleExportPlan` gives SNES targets a byte-identical bank (the driver streams ARAM itself;
+0 bytes added, no ARAM charge, report says so — proven by a dual FF6 export) and PS1/PS2 targets one REAL sample
+(the user's `wave/noise2.wav`, 44.1 kHz SPU-ADPCM) looped at the measured long loop point, its exact byte count
+charged (PS1 host splice 17,472 → 41,216 = **+23,744 bytes = 1,484 blocks**, fits 512 KiB at 7.9 %; FFX PSF2 WD
+bank 18,432 → 43,008, 23,744 charged of 2 MiB). The loop point: aperiodic noise, wrap-step rule, **start 0 / end
+41,552 / length 41,552 = 0.942222 s / 1,484 blocks / 23,744 bytes, seam 1,099 = 0.662× median**; the
+next-longest candidates are clicks. A real generator bug was found and fixed: the embedded reference PCM was the
+WAV's BYTES (peak 255, rms 152.9 — the old "the reference is very quiet" story), now signed int16 (rms 13,188.3)
+with the level match ~unit gain and a 1/64 quiet-reference negative control. Commit `45dd11e`.
+
+**4. The 183-capture audit (the user's headline request) — complete.** Hardware 183/183 (Mesen from-t0 DSP
+register traces, own-instance identity guards, one headless instance per capture) and app 183/183 (the shipped
+`--rom <CT.sfc> --snes-sfx <row>` path over the app's MCP). Verdicts: **22 MATCH + 160 MATCH-WITH-SCOPE-NOTE + 0
+MISMATCH + 1 NOT-MEASURED (`0xAD`, probe socket reset — named, never a match)**, 0 EXCLUDED (the 2005 pack's
+id-mismatches resolved by the measured attribution window). Decode checks independent of the verdicts: 183/183
+open as `SNES AKAO V4`/driver `ct`; app loops **53 == the cartridge's 53 infinite `$E2` loops, zero set
+differences**; track counts equal the cartridge's stream counts; 66 pitch-scored effects median 1.3 / max 59.4
+cents; no hardware voice sounded a slot the programs do not select. Committed tools were hardened for this
+(`tools/mesen_sfx_loop_probe.py` from-t0/slim/own-instance, `tools/sfx_loop_compare.py` cue-log pitch + 183-row
+sweep). Commit `6406a20` (audit + docs).
+
+**Verification.** `tools/devbuild.ps1 -All` exit 0; **`ctest --test-dir build-ui`: 156/156 passed** (every
+`gate_` test included); `tools/selftests_all.ps1 -BuildDir build-ui`: **16 run, 0 failed, 0 skipped**, with
+`--ui-strings` resolved in en and ja; the packaged build is made with `tools/package_dist.ps1 -BuildDir
+build-ui` in this round. Round document: docs/135; corrections landed in docs/94 §6D5 and docs/131. Commits:
+`45dd11e`, `8be6a7e`, `f302dac`, `fc627dd`, `6406a20`.
+
+**The user's fourth pass (2026-10-23, night) and what it exposed.** *"THEY ALL STILL DON'T OUTPUT
+TO THEIR OWN DRIVERS BY DEFAULT — this is the 5th time"* — and the meta-finding is the answer:
+**dist/8Cetra/8Cetra.exe was packaged 22:10 the previous evening**, before the GAIN-attack fix,
+the bridge dialect rewrite, the SMW unknown-skip and the preview work. Every "still bad" in that
+pass matches the stale build's behaviour. AGENTS.md §9's repackage rule was not followed by this
+agent after the later rounds; the repackage is this round's closing step. The registry/catalogue
+default-target rule itself is verified correct in the gate (`outputTargetForSource(id) == id` and
+the table agree, for all three ids).
+
+Also this round: **the Nintendo Logo plays** — a cursor-$0 capture means no song was started, and
+the locator now falls back to the game's song list found STRUCTURALLY (a run of ≥3 words each
+naming a valid playlist; SMW's is at ARAM `$1368`, 4 entries) and decodes its first entry
+("01 Nintendo Logo.spc decoded from the structural song list" in the gate). Echo mystery solved by
+register sampling: the ActRaiser driver SWEEPS EVOL live (17 distinct states in 30 s, EVOL_L 0..$7F,
+plus an EDL/route change) — the songs carry their echo level in `$F5`'s own operands (Fillmoa $46,
+Opening-class songs ~$30), which the fixed bridge already lands; the continuous sweep is driver-side
+modulation we do not sequence, stated as a limit. Corpus MIDI verification harness:
+`tools/ninspc_midi_corpus.py` (per-song CLI export + note/pitch compare). First A1 pass with it:
+12/19 exact, and EVERY mismatch is drum-key presentation (VGMTrans remaps percussion to a GM kit;
+ours keep the driver's keys — e.g. 49 vs 61 is +12 presentation) except "03 Descent" t1 (17 vs 34,
+a 2x pattern-unroll question open for the next round) and one single note in "18 Ending" (400/401
+matched; the corner recorded).
