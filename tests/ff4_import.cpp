@@ -2892,8 +2892,22 @@ int main() {
             if (semitones == -128) ++oldDive;
           }
         }
+        // THE EFFECT TEMPO: an effect has no tempo of its own; it inherits the song's. The SPC oracle
+        // plays effect 108 in 3.12 s where the neutral 120 BPM model takes 4.20 s; the effect import now
+        // writes 158 BPM (period 33970), which puts the model render at 3.22 s. This is the effect path only.
+        int effectTempoEvents = 0;
+        int effectTempoPeriod = 0;
+        for (const auto& track : effect.value.tracks) {
+          for (const auto& e : track.events) {
+            if (e.opcode != 0xE8) continue;
+            ++effectTempoEvents;
+            effectTempoPeriod = e.operand;
+          }
+        }
         std::printf("  effect 108: %d pitch-envelope slide(s), %d negative (down) ramps, %d old -128 dive(s)\n",
                     slides, negative, oldDive);
+        AKSEQ_CHECK(effectTempoEvents == 1);
+        AKSEQ_CHECK_EQ(effectTempoPeriod, 33970);
         AKSEQ_CHECK(slides > 10);
         AKSEQ_CHECK_EQ(negative, slides);
         AKSEQ_CHECK_EQ(oldDive, 0);

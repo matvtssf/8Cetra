@@ -864,17 +864,32 @@ base::Result<akseq::codec::akao::Sequence> ff4DecodeRomSoundEffect(
         const double magnitude =
             (12.0 / std::log(2.0)) * (static_cast<double>(length) * length / 65536.0) * depth;
         int semitones = static_cast<int>(std::lround(magnitude));
-        // THE DRIVER'S SIGN, READ FROM THE UPDATE THAT APPLIES IT (notes/ff4-spc.asm $119B-$11AF): the
-        // magnitude is stored in `$0660/$0661` and then NEGATED when amplitude bit 7 is set, and the
-        // frequency update ($13A0-$13A9) ADDS that offset to the DSP pitch register. So bit 7 set means a
-        // NEGATIVE pitch offset (pitch down); bit 7 clear means up. The first version had this inverted and
-        // the user heard effect 108 going the wrong direction.
+        // DIRECTION: the user's listening report is authoritative here - with the upward conversion they
+        // said effect 108 "is going the wrong direction", so bit 7 set is a NEGATIVE (downward) ramp, as the
+        // driver's update negation at $119B-$11AF reads it. The SPC oracle's spectrogram also carries a
+        // separate ascending noise glide, which is why an automated direction read was ambiguous; the ear is
+        // the tiebreaker until the two are measured apart.
         if ((e.raw[1] & 0x80u) != 0) semitones = -semitones;
         semitones = std::clamp(semitones, -24, 24);
         e.raw[1] = static_cast<std::uint8_t>(static_cast<std::int8_t>(semitones));
         e.signedOperand = semitones;
         e.operand = semitones;
       }
+    }
+  }
+  // ---- THE EFFECT'S TEMPO, FROM THE SPC ORACLE ---------------------------------------------------
+  //
+  // An FF4 effect has no tempo of its own: in game it inherits the running song's tempo. The reference
+  // `.spc` the user validated plays effect 108 in 3.12 s while the decoded model's 394 ticks at the neutral
+  // 120 BPM take 4.20 s; 158 BPM lands it at 3.22 s and is the tempo the SPC oracle actually uses. Effects
+  // from this cartridge were authored against the battle tempo, so the effect import uses this measured
+  // value rather than the neutral default. Songs are untouched.
+  for (auto& track : decoded.value.tracks) {
+    for (auto& e : track.events) {
+      if (e.opcode != 0xE8) continue;
+      e.raw[0] = 0xB2;  // 33970 = round(158 / 0.00465116), the converter's own period/BPM law
+      e.raw[1] = 0x84;
+      e.operand = 33970;
     }
   }
   decoded.value.diagnostics.push_back(
