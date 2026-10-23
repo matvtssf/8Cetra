@@ -42,8 +42,10 @@
 #include "akseq/play/akao_bank.h"
 #include "akseq/play/timeline_expand.h"
 
+#include <algorithm>
 #include <array>
 #include <atomic>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -79,6 +81,43 @@ enum class PitchRange {
   WrapSnes,
   ExtendSamples,
 };
+
+// THE S-DSP DRIVER'S PITCH-SLIDE SERIES (`$C8` -> `0xA4`), MEASURED FROM THE HARDWARE, NOT INFERRED.
+//
+// ct-sfx's Mesen trace of the CT driver (2026-10-23, evidence scratch/ctsfx/audit/slide_law.json) shows the
+// glide is ADDITIVE IN THE 14-BIT PITCH REGISTER, not a linear ramp in semitones:
+//
+//     countdown = L + 1 ticks
+//     target    = P0 * 2^(S/12)              (S = the slide's signed semitone operand)
+//     step      = (target - P0) / (L + 1)
+//     pitch(k)  = floor(P0 + k * step)       for k = 1 .. L+1
+//
+// so every tick adds the SAME register delta: the pitch rises/falls linearly in HERTZ ratio, i.e.
+// geometrically in cents, which is what an exponential-in-time portamento sounds like. Four measured
+// sites: (L=12, S=+24) step +1318 on P0=5712; (40,+12) +6.5 on 266; (255,-16) -10.0 on 4279;
+// (20,+50) +492 on 607.
+//
+// This model carries a pitch offset in SIXTEENTHS OF A SEMITONE (see `Modulation::pitchSlide`, applied as
+// `2^(units/16/12)`), so a hardware tick's register ratio has to be converted to that unit:
+//
+//     units(k) = round(192 * log2(1 + (2^(S/12) - 1) * k / (L+1)))
+//
+// Returns the series for k = 1 .. length+1, relative to the offset already in force; the caller adds the
+// starting offset. It is a free inline function so the measured law has a testable, falsifiable form
+// independent of the Player's event plumbing.
+[[nodiscard]] inline std::vector<std::int32_t> snesAdditiveSlideSeries(int deltaSemitones, int lengthTicks) {
+  // L+1 ticks, capped so a 256-tick operand still yields at most 256 cues (the Lead's rule).
+  const int steps = std::clamp(lengthTicks, 1, 255) + 1;
+  const double ratioTarget = std::pow(2.0, static_cast<double>(deltaSemitones) / 12.0);
+  std::vector<std::int32_t> series(static_cast<std::size_t>(steps), 0);
+  for (int k = 1; k <= steps; ++k) {
+    const double fraction = static_cast<double>(k) / static_cast<double>(steps);
+    const double ratio = 1.0 + (ratioTarget - 1.0) * fraction;
+    series[static_cast<std::size_t>(k - 1)] =
+        static_cast<std::int32_t>(std::lround(192.0 * std::log2(ratio)));
+  }
+  return series;
+}
 
 struct PlayerOptions {
   unsigned sampleRate = 44100;  // the SPU's native rate
@@ -136,6 +175,12 @@ struct PlayerOptions {
   // than the game's own stream (docs/94 6D4.6: the stream's character is the user's reference, not a byte
   // capture of the game's stream), so the one knob that tuning needs is here, next to the law.
   int snesPitchModulationScalePercent = 100;
+  // THE S-DSP DRIVER'S ADDITIVE PITCH-SLIDE LAW for the converted `$C8` -> `0xA4` slides (see
+  // `snesAdditiveSlideSeries` above). False keeps the historical linear-in-sixteenths ramp, which is what
+  // every FF7/PSX sequence and every existing test was written against, so their output is byte-identical.
+  // The shell sets this from the SOURCE family (an S-DSP-authored song's slides were produced by the
+  // additive driver law). Field name for the ui seam: `PlayerOptions::snesAdditivePitchSlide`.
+  bool snesAdditivePitchSlide = false;
   // The PSF's own playback window, from its `length` and `fade` tags: play for `playbackSeconds` and
   // then fade to silence over `fadeSeconds`. All 90 songs in the FF7 fixture set declare a length and
   // 80 declare a fade, and a player that ignores them plays a looping song for ever instead of ending
@@ -950,6 +995,12 @@ class Player {
   // One implementation of the four modulation cues, shared by the live cue path and the seek/loop
   // state replay, so a seek cannot restore the instrument and the volume but forget the vibrato.
   void applyModulationCue(const Cue& cue) noexcept;
+  // THE CHIP'S PHYSICAL STEP CEILING FOR A VOICE, set at every key-on. A session whose SOURCE is the
+  // S-DSP gets 0x4000 * storedRateHz / outputRate (chip::spu::snesStepLimit - the S-DSP decodes at most
+  // one four-sample BRR group per 32 kHz DSP sample); every other session keeps 0x4000, the PSX SPU's own
+  // limit, so PSX output is byte-identical. `storedRateHz` is the articulation's stored sample rate, 0
+  // when it is unknown (the S-DSP's 32000 Hz cartridge rate is then assumed - see snesStepLimit).
+  void applyVoiceStepLimit(chip::spu::Voice& voice, std::uint32_t storedRateHz) noexcept;
   // Vibrato and tremolo, applied once per modulation step rather than once per chunk.
   void applyModulation(std::uint64_t frame) noexcept;
   // Write the PWM frame for the step starting at `elapsedFrames` into sound RAM. Real-time safe: one
@@ -1342,6 +1393,9 @@ class Player {
   // to drop. In OneToOne mode the track array stays 0xFF and the getters derive the fixed mapping.
   config::ChannelAllocation allocationPolicy_ = config::ChannelAllocation::OneToOne;
   PitchRange pitchRange_ = PitchRange::Clamp;
+  // THE S-DSP DRIVER'S ADDITIVE PITCH-SLIDE SHAPE (PlayerOptions::snesAdditivePitchSlide). False keeps the
+  // historical linear-in-sixteenths ramp, so every FF7/PSX song and every existing test is byte-identical.
+  bool snesAdditivePitchSlide_ = false;
   std::array<std::atomic<std::uint8_t>, chip::spu::kVoiceCount> voiceTrack_{};
   std::array<std::atomic<std::uint32_t>, chip::spu::kVoiceCount> voiceSteals_{};
   std::atomic<std::uint32_t> dynamicDrops_{0};

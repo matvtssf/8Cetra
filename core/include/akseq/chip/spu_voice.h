@@ -112,6 +112,21 @@ struct VoiceVolume {
 struct Voice {
   // --- configuration (mirrors the eight per-voice registers) ---
   std::uint16_t pitch = kPitchUnity;         // 1F801C04h
+  // THE PHYSICAL STEP CEILING FOR THIS VOICE, in the same units as `pitch` (0x1000 = one source sample per
+  // output sample). The chip clamps EVERY step - the raw pitch and a pitch-modulated pitch alike - to it
+  // before the counter advances. Default 0x4000 is the PSX SPU's own limit (four source samples per output
+  // sample), which keeps the PSX path byte-identical.
+  //
+  // A session rendered with the S-DSP pitch policy (PitchRange::WrapSnes) sets it per voice at note-on from the articulation's stored sample
+  // rate: 0x4000 * storedRateHz / outputRate (see chip::spu::snesStepLimit in spu_pitch.h for the
+  // derivation - Mesen's Step4 decodes one four-sample BRR group per 32 kHz DSP sample, so the ceiling is
+  // four 32 kHz source samples per DSP sample, which is a per-SAMPLE property and therefore a per-VOICE
+  // cap, not a per-note one). It survives every pitch the software LFO writes.
+  //
+  // WHY IT IS NOT IN THE PM LAW. The S-DSP PM formula is homogeneous in the pitch register and must be fed
+  // the unclamped pitch; the ceiling is applied to its RESULT, exactly as the hardware's group-decode
+  // cadence caps the advance after Step3c has added the modulation.
+  std::uint16_t stepLimit = kPitchMax;
   std::uint16_t startBlock = 0;              // 1F801C06h, in 16-byte blocks
   EnvelopeRegister adsrRegister{};           // 1F801C08h/0Ah
   VoiceVolume volumeLeft{};
@@ -263,10 +278,11 @@ struct Voice {
   // One tick of an internal clock `oversample` times faster than the output clock, stepping by
   // `step` (the register, or the register after pitch modulation). The interpolation mode decides
   // whether the next block is decoded early (Sinc needs the future side of its kernel) and whether
-  // the previous block's tail is retained at full width. `stepLimit` is 0x4000 for the PSX law and 0x7FFF
-  // for the S-DSP law (see ChipState::snesPitchModulation).
+  // the previous block's tail is retained at full width. `stepCeiling` is the voice's physical ceiling in
+  // the same units - 0x4000 for the PSX law, `Voice::stepLimit` (0x4000 * storedRateHz / outputRate) for
+  // an S-DSP target - and is applied AFTER the PM law has produced its unclamped result.
   void advanceTick(const Ram& ram, std::uint16_t step, unsigned oversample,
-                   Interpolation interpolation, std::uint16_t stepLimit = spu::kPitchMax) noexcept;
+                   Interpolation interpolation, std::uint16_t stepCeiling = spu::kPitchMax) noexcept;
 
   // Envelope * source sample, clamped to int16. Returns 0 when the voice is off or the envelope
   // level is 0, matching the hardware's "no contribution" case exactly. `noiseSample` is the chip's
@@ -306,10 +322,13 @@ struct ChipState {
   Interpolation interpolation = Interpolation::Hardware;
   // WHICH CHIP'S PITCH-MODULATION LAW THE PMON BITS USE. False = the PSX SPU's (`modulatedStep`, clipped
   // at 0x4000), the only law this chip had before SNES sources were played through it. True = the S-DSP's
-  // own (`snesModulatedStep`, Mesen's formula, up to 0x7FFF with the interpolation position saturating
-  // there). The Player turns it on for every S-DSP-family SOURCE (FF4/FF5/FF6/CT), which is the one
+  // own (`snesModulatedStep`, Mesen's formula, unclamped up to the interpolation position's 0x7FFF
+  // saturation). The Player turns it on for every S-DSP-family SOURCE (FF4/FF5/FF6/CT), which is the one
   // "pitch modulation tuning" the user asked be shared by all SNES drivers; a non-SNES source keeps the
   // PSX law byte-identically. `snesPitchModulationScalePercent` is the shared depth trim for that law.
+  //
+  // THE PHYSICAL CEILING IS NOT THIS FLAG. Every voice carries `Voice::stepLimit`; the Player, for a session with the S-DSP pitch policy,
+  // is the S-DSP sets it to 0x4000*storedRateHz/outputRate at note-on (see snesStepLimit in spu_pitch.h).
   bool snesPitchModulation = false;
   int snesPitchModulationScalePercent = 100;
 

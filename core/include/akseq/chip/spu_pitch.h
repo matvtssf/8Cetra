@@ -68,12 +68,13 @@ inline constexpr std::uint16_t kPitchMax = 0x4000;
 //
 //     Pitch = VxPITCH + (((OutX[x-1] >> 5) * VxPITCH) >> 10)
 //
-// and then advances the interpolation position as `(pos & 0x3FFF) + Pitch`, saturating at 0x7FFF - so an
-// S-DSP PM swing is allowed up to TWICE the 14-bit register with no 0x4000 plateau. That matters most for
-// exactly the voice the user reported (`999 Voice of Lavos`): its carrier register is measured at 15103
-// (0x3AFF), already above 0x4000, so under the PSX clip every upward half-swing becomes a flat top and the
-// modulation is one-sided. The depth here is proportional to `step` - i.e. to the voice's pitch register,
-// which encodes the sample rate - which is the "modulation depth is based on samplerate" behaviour.
+// The result is the MODULATED PITCH REGISTER. It is deliberately not clamped here to the physical step
+// ceiling: the 0x7FFF below is the interpolation-position saturation (Step4's `if(pos > 0x7FFF) pos =
+// 0x7FFF`), which is reachable inside a single DSP sample's add but is NOT a legal sustained rate. The
+// legal ceiling is applied by the voice as `Voice::stepLimit`, from `snesStepLimit()` below - see why in
+// that function's comment. The depth itself is the point of this function and is proportional to `step`
+// (the voice's pitch register, which encodes the sample rate), which is the "modulation depth is based on
+// samplerate" behaviour.
 [[nodiscard]] inline std::uint16_t snesModulatedStep(std::uint16_t step, std::int32_t previousVoiceValue,
                                                      int scalePercent = 100) noexcept {
   const std::int32_t scaled = previousVoiceValue * scalePercent / 100;
@@ -82,6 +83,40 @@ inline constexpr std::uint16_t kPitchMax = 0x4000;
   if (modulated <= 0) return 0;
   if (modulated > 0x7FFF) return 0x7FFF;
   return static_cast<std::uint16_t>(modulated);
+}
+
+// THE S-DSP'S PHYSICAL STEP CEILING, CONVERTED TO THIS CHIP'S STEP UNITS.
+//
+// Mesen's Step4 decodes at most ONE four-sample BRR group per DSP sample and the interpolation position
+// saturates at 0x7FFF. A direct port of that loop (`scratch/ctsfx/pm/mesen_ref_sim.py`, report in the same
+// directory) measures the long-run rate exactly: min(Pitch, 0x4000)/0x1000 source samples per 32000 Hz
+// DSP sample. 0x4000 - four source samples per DSP sample - is therefore the hardware ceiling on the
+// ADVANCE RATE, and it is a different thing from the 0x7FFF saturation of the position add.
+//
+// THE UNIT CONVERSION, which is the part that is easy to get wrong. `Voice::pitch` is in THIS model's
+// units: 0x1000 is one source sample per OUTPUT sample (spu_pitch.h's PSX definition). A native S-DSP
+// register V maps to that unit through the bank's stored sample rate: AkaoBank::pitchFor folds
+// storedRateHz/44100 into the articulation's unity key and multiplies by kSpuNativeRate/outputRate, so
+//     P_app = V * storedRateHz / outputRate.
+// Hence the hardware ceiling V = 0x4000 is
+//     P_app = 0x4000 * storedRateHz / outputRate,
+// which for a typical 32000 Hz-stored BRR row is 11889 at 44100 Hz output and 10923 at 48000 Hz - NOT
+// 0x4000 and certainly not 0x7FFF. Using 0x7FFF as the cap (the value the first S-DSP PM fix used) let a
+// PM-pushed carrier advance up to EIGHT source samples per DSP sample where the hardware manages four:
+// on randomized (register, modulator) pairs that is a p99 of 932 cents and a max of 1170 cents too fast,
+// which is what the user heard as pitch modulation still being wrong after that fix.
+//
+// `storedRateHz` == 0 means "the caller does not know the row's rate"; the S-DSP's own 32000 Hz cartridge
+// rate is then the honest default (say so when reporting). A caller that knows it must pass it.
+[[nodiscard]] inline std::uint16_t snesStepLimit(std::uint32_t storedRateHz,
+                                                 unsigned outputRate) noexcept {
+  const std::uint32_t rate = storedRateHz != 0 ? storedRateHz : 32000u;
+  const std::uint32_t out = outputRate != 0 ? outputRate : kSpuNativeRate;
+  const std::uint64_t scaled = static_cast<std::uint64_t>(0x4000u) * rate;
+  std::uint32_t limit = static_cast<std::uint32_t>((scaled + out / 2u) / out);
+  if (limit < 1u) limit = 1u;
+  if (limit > 0x7FFFu) limit = 0x7FFFu;
+  return static_cast<std::uint16_t>(limit);
 }
 
 

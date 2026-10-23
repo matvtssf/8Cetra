@@ -162,6 +162,9 @@ Player::Player(const Sequence& sequence, const PlayerOptions& options) {
   // is byte-identical to before.
   chip_.snesPitchModulation = options.snesPitchModulation;
   chip_.snesPitchModulationScalePercent = options.snesPitchModulationScalePercent;
+  // AND THE S-DSP DRIVER'S OWN PITCH-SLIDE SHAPE for a converted slide. Off by default: an FF7/PSX
+  // sequence keeps the historical linear-in-sixteenths ramp byte-identically (snesAdditiveSlideSeries).
+  snesAdditivePitchSlide_ = options.snesAdditivePitchSlide;
   for (auto& track : voiceTrack_) track.store(0xFF, std::memory_order_relaxed);
   for (auto& steals : voiceSteals_) steals.store(0, std::memory_order_relaxed);
   sampleRate_ = options.sampleRate;
@@ -1041,8 +1044,28 @@ Player::Player(const Sequence& sequence, const PlayerOptions& options) {
         {
           const int length = e.raw[0] == 0 ? 256 : static_cast<int>(e.raw[0]);
           const int start = pitchSlideOfTrack[t];
-          const int target =
-              start + static_cast<int>(static_cast<std::int8_t>(e.raw[1])) * 16;
+          const int semitones = static_cast<int>(static_cast<std::int8_t>(e.raw[1]));
+          const int target = start + semitones * 16;
+          if (snesAdditivePitchSlide_) {
+            // THE S-DSP DRIVER'S `$C8` SHAPE, MEASURED RATHER THAN ASSUMED. The cartridge adds a CONSTANT
+            // amount to the 14-bit pitch register on each of L+1 driver ticks (`pitch(k) = floor(P0 +
+            // k*(target-P0)/(L+1))`, target = P0*2^(S/12)), which is geometric in time; this model's
+            // pitch offset is linear in sixteenths of a semitone, so each cue converts one hardware tick's
+            // register ratio back into that unit. See snesAdditiveSlideSeries (player.h) for the law, the
+            // four measured sites and the conversion. The last cue lands exactly on the full delta, so
+            // `pitchSlideOfTrack` and the next note's base agree with the old path.
+            //
+            // A tick is one sequencer tick: the cues land one tick apart (`e.tick + k`), which is exactly
+            // how often the real driver updates the register.
+            const std::vector<std::int32_t> series = snesAdditiveSlideSeries(semitones, length);
+            for (std::size_t k = 0; k < series.size(); ++k) {
+              cues_.push_back(Cue{frameOf(e.tick + static_cast<std::int32_t>(k + 1)), CueKind::PitchSlide,
+                                  track, start + series[k], 0});
+            }
+            pitchSlideOfTrack[t] = target;
+            slideCuedOnTrack[t] = true;
+            break;
+          }
           const int steps = std::clamp(length, 1, 64);
           for (int s = 1; s <= steps; ++s) {
             const int value = start + (target - start) * s / steps;
@@ -1565,6 +1588,26 @@ double lfoRateHzForCode(int code, int shape) noexcept {
   // every `code` driver ticks (~243.75 Hz = kAkaoVibratoRate1Hz * 39).
   // Therefore the LFO cycle frequency in Hz is (kAkaoVibratoRate1Hz * 39.0) / (code * loopLength).
   return (kAkaoVibratoRate1Hz * 39.0) / (static_cast<double>(divisor) * effectiveLoop);
+}
+
+void Player::applyVoiceStepLimit(chip::spu::Voice& voice, std::uint32_t storedRateHz) noexcept {
+  // THE CHIP'S PHYSICAL CEILING, per voice, from the sample's stored rate - not from the pitch register.
+  //
+  // THE GEOMETRY BELONGS TO THE SOURCE: an S-DSP-authored voice (PitchRange::WrapSnes marks that session) is
+  // rendered by a chip that cannot advance more than one four-sample BRR group
+  // per 32 kHz DSP sample: the ceiling is 0x4000 source samples-per-DSP-sample in REGISTER units, which in
+  // this model's per-output-sample pitch units is 0x4000 * storedRateHz / outputRate (derivation in
+  // chip::spu::snesStepLimit, spu_pitch.h). That is 11889 at 44100 Hz output for a 32000-Hz-stored BRR
+  // row (10923 at the app's 48000 Hz output), NOT 0x7FFF - the 0x7FFF of the first PM fix was the
+  // interpolation position's saturation, which let a PM carrier advance up to twice the hardware rate
+  // (measured p99 932 cents sharp).
+  //
+  // The property belongs to the VOICE (its sample's stored rate), so it is set here at key-on and left
+  // alone by the pitch LFO. A non-S-DSP session keeps the PSX SPU's own 0x4000, which is exactly what the
+  // chip already enforced, so PSX output is byte-identical.
+  voice.stepLimit = pitchRange_ == PitchRange::WrapSnes
+                        ? chip::spu::snesStepLimit(storedRateHz, sampleRate_)
+                        : chip::spu::kPitchMax;
 }
 
 void Player::applyModulationCue(const Cue& cue) noexcept {
@@ -2836,6 +2879,7 @@ void Player::apply(const Cue& cue) noexcept {
           // played: a kick is a kick whatever note triggered it.
           voice.pitch = bank_->pitchFor(rec.relUnityKey != 0 ? rec.relUnityKey : 60, rec.articulation,
                                         sampleRate_);
+          applyVoiceStepLimit(voice, art.storedRateHz);
           voice.loop.repeatAddress = art.spuLoop / 16u;
           // Attenuation is 0..127*128 in the record; 0 means no attenuation rather than silence.
           const double attenuation =
@@ -2912,6 +2956,9 @@ void Player::apply(const Cue& cue) noexcept {
           // AkaoBank::pitchFor. Without it the bank path is 147 cents sharp at 48000 Hz.
           voice.pitch = bank_->pitchFor(noteKey, artIndex, sampleRate_,
                                         pitchRange_ == PitchRange::WrapSnes);
+          // The sample's own stored rate sets the chip's physical step ceiling for this voice (the
+          // S-DSP decodes one four-sample BRR group per DSP sample; see snesStepLimit).
+          applyVoiceStepLimit(voice, art.storedRateHz);
           // The loop address lives in the ARTICULATION RECORD, not in the sample data: the driver
           // latches it into the voice's repeat-address register and the blocks only carry the
           // loop-end/repeat flags. Measured on the real bank, the block at the articulation's loop
@@ -2950,6 +2997,9 @@ void Player::apply(const Cue& cue) noexcept {
             voice.configure(env);
           }
           voice.pitch = pitchFor(cue.a, inst, sampleRate_);
+          // No articulation on this path, so the stored rate is unknown: snesStepLimit falls back to the
+          // S-DSP's own 32000 Hz cartridge rate for an SNES session and to 0x4000 for a PSX one.
+          applyVoiceStepLimit(voice, 0);
         }
       }
       voice.pitchCounter = chip::spu::Pitch{};
@@ -3017,6 +3067,7 @@ void Player::apply(const Cue& cue) noexcept {
         layer.startBlock = static_cast<std::uint16_t>(inst.startBlock);
         layer.configure(inst.adsr);
         layer.pitch = pitchFor(cue.a, inst, sampleRate_);
+        applyVoiceStepLimit(layer, 0);  // preview instrument: stored rate unknown (see snesStepLimit)
         layer.pitchCounter = chip::spu::Pitch{};
         layer.volumeLeft.level =
             std::clamp(static_cast<std::int32_t>(static_cast<double>(secondaryGain) * leftGain), 0,
@@ -3038,6 +3089,7 @@ void Player::apply(const Cue& cue) noexcept {
           layer.startBlock = static_cast<std::uint16_t>(startAddr / 16u);
           layer.configure(art.adsr);
           layer.pitch = bank_->pitchFor(cue.a, secondaryArt, sampleRate_);
+          applyVoiceStepLimit(layer, art.storedRateHz);
           layer.loop.repeatAddress = art.spuLoop / 16u;
           layer.pitchCounter = chip::spu::Pitch{};
           layer.volumeLeft.level =
@@ -3731,6 +3783,7 @@ void Player::render(std::int16_t* interleaved, std::size_t frames) noexcept {
         layerVoice.startBlock = static_cast<std::uint16_t>(startAddr / 16u);
         layerVoice.configure(a.adsr);
         layerVoice.pitch = bank_->pitchFor(layerKey, art, sampleRate_);
+        applyVoiceStepLimit(layerVoice, a.storedRateHz);
         layerVoice.loop.repeatAddress = a.spuLoop / 16u;
       } else {
         const PreviewInstrument& inst =
@@ -3738,6 +3791,7 @@ void Player::render(std::int16_t* interleaved, std::size_t frames) noexcept {
         layerVoice.startBlock = static_cast<std::uint16_t>(inst.startBlock);
         layerVoice.configure(inst.adsr);
         layerVoice.pitch = pitchFor(layerKey, inst, sampleRate_);
+        applyVoiceStepLimit(layerVoice, 0);  // preview instrument: stored rate unknown
       }
       layerVoice.pitchCounter = chip::spu::Pitch{};
       layerVoice.volumeLeft.level = std::clamp(

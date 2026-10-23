@@ -59,21 +59,24 @@ void tickVoices(ChipState& state, unsigned oversample, unsigned internalRate) no
     // the modulator is not one tick stale.
     //
     // WHICH CHIP'S LAW. The PSX SPU (the only law before SNES sources were played through this model)
-    // clips the modulated step at 0x4000; the S-DSP does not (Mesen's DspVoice.cpp Step3c, up to the
-    // interpolation position's 0x7FFF saturation), and that difference is exactly what a PM-heavy SNES
-    // song exposes - see `snesModulatedStep` in spu_pitch.h. The Player sets the flag for every
-    // S-DSP-family source, so all of FF4/FF5/FF6/CT get the same tuning (the user's request).
-    std::uint16_t stepLimit = spu::kPitchMax;
+    // clips the modulated step at 0x4000; the S-DSP's law does not clip its own result at all - it is the
+    // hardware's group-decode cadence that caps the ADVANCE, which is `Voice::stepLimit` below (see
+    // snesStepLimit in spu_pitch.h). The Player sets the flag for every S-DSP-family source, so all of
+    // FF4/FF5/FF6/CT get the same tuning (the user's request).
     if (voice.pitchModulation && index > 0) {
       if (state.snesPitchModulation) {
         step = snesModulatedStep(voice.pitch, state.voices[index - 1].lastVolume,
                                  state.snesPitchModulationScalePercent);
-        stepLimit = 0x7FFF;
       } else {
         step = modulatedStep(voice.pitch, state.voices[index - 1].lastVolume);
       }
     }
-    voice.advanceTick(state.ram, step, oversample, state.interpolation, stepLimit);
+    // THE PHYSICAL CEILING, APPLIED AFTER THE LAW AND TO EVERY VOICE. For a PSX voice this is the 0x4000
+    // the PSX path always had (byte-identical output); for an S-DSP target it is the per-voice
+    // 0x4000*storedRateHz/outputRate the Player set at note-on. An unmodulated high pitch is capped by the
+    // same limit, because the hardware cannot advance more than four 32 kHz source samples per DSP sample
+    // whatever the register says.
+    voice.advanceTick(state.ram, step, oversample, state.interpolation, voice.stepLimit);
   }
 
   const unsigned nativeTicks = state.nativeClock.tick(internalRate);
@@ -172,34 +175,34 @@ void Voice::nextBlock() noexcept {
   hasSamples = false;
 }
 
-// The most whole samples one internal tick can move the voice: with the PSX limit the step is clamped to
-// 0x4000 and the counter's whole part is `counter >> 12`, so 0x4000 >> 12 == 4. The S-DSP law's step goes
-// to twice that (0x7FFF, the interpolation position's saturation point), so its bound is 8. Four block
-// boundaries at most under the PSX law.
+// The most whole samples one internal tick can move the voice: the step is clamped to `stepCeiling` and the
+// counter's whole part is `counter >> 12`, so a 0x4000 limit moves at most 4. A caller may pass a larger
+// limit (an S-DSP cap only reaches 0x4000*storedRateHz/outputRate, but a rate fold above 2x would exceed
+// it), so the bound is computed from the limit rather than assumed: the largest legal limit is 0x7FFF and
+// its whole part is 7, rounded up defensively to 8.
 inline constexpr std::uint32_t kMaxAdvancePerSample = 4;
 inline constexpr std::uint32_t kMaxAdvancePerSampleSnes = 8;
 
 void Voice::advanceTick(const Ram& ram, std::uint16_t step, unsigned oversample,
-                        Interpolation interpolation, std::uint16_t stepLimit) noexcept {
+                        Interpolation interpolation, std::uint16_t stepCeiling) noexcept {
   // Invariant on entry: the voice sits inside `currentBlock` with `sampleIndex` in [0, 27], or has
-  // no decoded block yet. A legal step moves the counter by at most 0x4000 whole samples per output
-  // tick, so at most four block boundaries can be crossed in one call.
+  // no decoded block yet. A legal step moves the counter by at most `stepCeiling` whole samples per output
+  // tick, so at most four block boundaries can be crossed in one call under any real chip limit.
   if (!hasSamples) {
     decodeCurrentBlock(ram, interpolation == Interpolation::Sinc);
     sampleIndex = 0;
   }
 
-  std::uint32_t moved = pitchCounter.advanceTick(step, oversample, stepLimit);
+  std::uint32_t moved = pitchCounter.advanceTick(step, oversample, stepCeiling);
   // DEFENSIVE, and it has earned its place. `advance` returns a delta that this loop trusts to be
   // small - the whole loop is bounded by it. It returned about 2^20 once, when the pitch counter
   // wrapped at 32 bits, and this loop then decoded a million ADPCM blocks inside a SINGLE output
   // sample: an 11-second stall in roughly 60 of the 90 songs, and in two of them a corrupted note as
   // well (docs/11 11.3). The counter is 64 bits now and a test asserts the delta stays legal, so this
   // should never fire - but a bound here turns any future surprise into a bounded glitch rather than
-  // a freeze, and that is a much better failure to debug. The S-DSP law's step can be twice the PSX
-  // one, hence its own bound.
+  // a freeze, and that is a much better failure to debug. The bound follows the caller's limit.
   const std::uint32_t maxAdvance =
-      stepLimit > spu::kPitchMax ? kMaxAdvancePerSampleSnes : kMaxAdvancePerSample;
+      stepCeiling > spu::kPitchMax ? kMaxAdvancePerSampleSnes : kMaxAdvancePerSample;
   if (moved > maxAdvance) moved = maxAdvance;
   // The kernel's band follows the step actually used (the register, or the modulated value), which is
   // what decides how fast the source is read and therefore how far the anti-alias cutoff must fall.

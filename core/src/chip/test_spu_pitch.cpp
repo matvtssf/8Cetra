@@ -5,11 +5,14 @@
 // pin that answer for several pitches, and pin the two consequences that are easy to get wrong: the
 // fractional part must accumulate, and it must be preserved across block boundaries.
 
+#include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstdint>
 #include <vector>
 
 #include "akseq/chip/spu_voice.h"
+#include "akseq/play/player.h"
 #include "test_harness.h"
 
 using akseq::chip::spu::ChipState;
@@ -67,6 +70,60 @@ Voice makeVoice(const ChipState& state, std::uint16_t pitch, std::uint16_t start
   voice.keyOn(state.ram);
   return voice;
 }
+
+// ============================================================================
+// MESEN'S S-DSP Step4, PORTED AS THE ORACLE (2026-10-23)
+// ============================================================================
+//
+// The step ceiling this file now pins is not a guess: it is measured from a direct port of the hardware
+// emulator's own position recursion, Mesen 2's Core/SNES/DSP/DspVoice.cpp Step4:
+//
+//     if(_interpolationPos >= 0x4000) DecodeBrrSample();          // ONE four-sample BRR group
+//     _interpolationPos = (_interpolationPos & 0x3FFF) + Pitch;
+//     if(_interpolationPos > 0x7FFF) _interpolationPos = 0x7FFF;
+//
+// The interpolation position is 12.12-ish fixed point in the DSP's own register units: 0x1000 is one
+// source sample, so `& 0x3FFF` after the branch removes exactly the 0x4000 (four samples) a group decode
+// supplies, and the read position (`ringStart*0x1000 + ip`) is continuous across those decodes. Because
+// at most ONE group can be decoded per DSP sample, the long-run advance saturates at
+//     min(Pitch, 0x4000) / 0x1000     source samples per DSP sample,
+// whatever pitch modulation does to the register. The standalone Python port of the same loop, with the
+// randomized comparison against the chip model, is scratch/ctsfx/pm/mesen_ref_sim.py.
+namespace mesen {
+struct PosLoop {
+  std::int32_t ip = 0;
+  std::int32_t ringStart = 0;  // absolute source index of the oldest decoded group
+  [[nodiscard]] std::int64_t readPosition() const noexcept {
+    return static_cast<std::int64_t>(ringStart) * 0x1000 + ip;
+  }
+  void step(std::int32_t pitch) noexcept {
+    if (ip >= 0x4000) ringStart += 4;  // DecodeBrrSample: one group of four source samples
+    ip = (ip & 0x3FFF) + pitch;
+    if (ip > 0x7FFF) ip = 0x7FFF;
+  }
+};
+// Source samples per DSP sample the reference actually advances at, for a constant pitch.
+double rateForPitch(std::int32_t pitch, int warmup = 64, int frames = 4096) {
+  PosLoop loop;
+  for (int i = 0; i < warmup; ++i) loop.step(pitch);
+  const std::int64_t start = loop.readPosition();
+  for (int i = 0; i < frames; ++i) loop.step(pitch);
+  return static_cast<double>(loop.readPosition() - start) / (4096.0 * frames);
+}
+}  // namespace mesen
+
+// A block whose 28 decoded samples are all the same full-scale-ish positive value: header shift 0,
+// filter 0, every nibble 7 -> (7 << 12) = 28672 (spu_adpcm.cpp decodes the nibble into the top of a
+// 16-bit value and shifts by `shift`). Used to give the PM test a DETERMINISTIC modulator output.
+std::array<std::uint8_t, 16> makeConstantBlock(std::uint8_t loopFlags) {
+  std::array<std::uint8_t, 16> block{};
+  block[0] = 0x00;  // shift 0, filter 0
+  block[1] = loopFlags;
+  for (std::size_t i = 2; i < 16; ++i) block[i] = 0x77;  // both nibbles 7
+  return block;
+}
+
+double centsRatio(double ratio) { return 1200.0 * std::log2(ratio); }
 
 }  // namespace
 
@@ -514,6 +571,295 @@ int main() {
     // And the PSX form still clamps at 0x4000 where the S-DSP law does not.
     AKSEQ_CHECK_EQ(akseq::chip::spu::Pitch::clampStep(0x6000), std::uint16_t{0x4000});
     AKSEQ_CHECK_EQ(akseq::chip::spu::Pitch::clampStep(0x6000, 0x7FFF), std::uint16_t{0x6000});
+  }
+
+  // ---- THE S-DSP'S PHYSICAL STEP CEILING (2026-10-23: the second pitch-modulation fix) ----------------
+  //
+  // THE DEFECT THIS PINS. The first S-DSP PM fix (b3f39e0) took Mesen's Step3c formula and let the pitch
+  // counter run to 0x7FFF - the INTERPOLATION POSITION'S SATURATION VALUE - as if it were a legal step.
+  // It is not: 0x7FFF is eight source samples per DSP sample, while Mesen's Step4 decodes at most one
+  // four-sample BRR group per DSP sample, so the hardware's sustained ceiling is 0x4000. Measured over
+  // randomized (14-bit register, modulator output) pairs with the reference simulator below, the old
+  // model advanced up to 1170 cents (p99 932 cents) too fast. The app's pitch is stored-rate-scaled
+  // (AkaoBank::pitchFor writes 0x1000 * ratio * kSpuNativeRate/outputRate and the SNES tuning shift folds
+  // storedRate/44100 into the unity key), so the ceiling in app units is
+  //     0x4000 * storedRateHz / outputRate,
+  // a property of the VOICE - 11889 at 44100 Hz output for a 32000-Hz-stored BRR row, 10923 at 48000 -
+  // not the constant 0x4000 and certainly not 0x7FFF.
+  {
+    using akseq::chip::spu::snesModulatedStep;
+    using akseq::chip::spu::snesStepLimit;
+
+    // (a) THE ORACLE'S OWN RATE LAW, from the ported Step4 loop: 0x1000 is one source sample per DSP
+    // sample and the ceiling is four. Exact, not approximate: the read position is integer arithmetic.
+    struct ConstantCase {
+      std::int32_t pitch;
+      double expected;
+    };
+    const ConstantCase constantCases[] = {
+        {0x0800, 0.5},
+        {0x1000, 1.0},
+        {0x2000, 2.0},
+        {0x3000, 3.0},
+        {0x3FFF, 16383.0 / 4096.0},
+        {0x4000, 4.0},
+        {0x4800, 4.0},
+        {0x5000, 4.0},
+        {0x6000, 4.0},
+        {0x7FFF, 4.0},
+    };
+    for (const ConstantCase& c : constantCases) {
+      AKSEQ_CHECK(std::fabs(mesen::rateForPitch(c.pitch) - c.expected) < 1e-9);
+    }
+    // A pitch only just over the ceiling runs slightly fast while its interpolation position ramps up (the
+    // clamp is on the position, not on the rate), then settles to EXACTLY four. The ramp for 0x4001 moves
+    // the position by 1/4096 sample per DSP sample and takes ~16k DSP samples, so the cumulative excess is
+    // bounded by the window size (a few samples) - and once the position is pinned the rate is 4.0 exact.
+    AKSEQ_CHECK(mesen::rateForPitch(0x4001) >= 4.0);
+    AKSEQ_CHECK(mesen::rateForPitch(0x4001, 64, 200000) < 4.0 + 8.0 / 200000.0);
+    AKSEQ_CHECK(std::fabs(mesen::rateForPitch(0x4001, 30000, 4096) - 4.0) < 1e-9);
+
+    // (b) THE UNIT CONVERSION. 0x4000 register units on a row stored at `rateHz` is
+    // 0x4000*rateHz/outputRate app pitch units; 0 means "unknown", which falls back to the S-DSP's own
+    // 32000 Hz cartridge rate (reported as the assumption when it is used).
+    AKSEQ_CHECK_EQ(snesStepLimit(32000, 48000), std::uint16_t{10923});
+    AKSEQ_CHECK_EQ(snesStepLimit(32000, 44100), std::uint16_t{11889});
+    AKSEQ_CHECK_EQ(snesStepLimit(44100, 44100), std::uint16_t{0x4000});
+    AKSEQ_CHECK_EQ(snesStepLimit(16000, 32000), std::uint16_t{0x2000});
+    AKSEQ_CHECK_EQ(snesStepLimit(0, 48000), std::uint16_t{10923});   // unknown rate -> 32000 Hz
+    AKSEQ_CHECK_EQ(snesStepLimit(32000, 0), std::uint16_t{11889});   // unknown output -> 44100 Hz
+    AKSEQ_CHECK_EQ(snesStepLimit(1, 48000), std::uint16_t{1});       // never zero
+    // A voice starts on the PSX ceiling, so a non-SNES session is byte-identical to the old chip.
+    AKSEQ_CHECK_EQ(Voice{}.stepLimit, std::uint16_t{kPitchMax});
+
+    // (c) RANDOMIZED REFERENCE-VS-CHIP EFFECTIVE RATE. At output rate == stored rate the app pitch IS the
+    // S-DSP register, so the old `snesModulatedStep` result is exactly what the pre-fix chip advanced by
+    // (it passed the law result to a 0x7FFF step limit). The capped result must equal the reference.
+    std::uint32_t randomState = 0x1234567u;
+    const auto nextRandom = [&randomState]() {
+      randomState = randomState * 1664525u + 1013904223u;
+      return randomState;
+    };
+    constexpr int kRandomCases = 2000;
+    int overCeiling = 0;
+    int mismatches = 0;
+    double worstOldCents = 0.0;
+    std::vector<double> oldCents;
+    for (int i = 0; i < kRandomCases; ++i) {
+      const std::int32_t base = static_cast<std::int32_t>(nextRandom() % 0x3FFFu) + 1;
+      const std::int32_t out = static_cast<std::int32_t>(nextRandom() % 65536u) - 32768;
+      const std::int32_t modulated = base + (((out >> 5) * base) >> 10);   // Mesen Step3c
+      const std::int32_t reference = std::min<std::int32_t>(modulated, 0x4000);
+      const std::uint16_t law = snesModulatedStep(static_cast<std::uint16_t>(base), out);
+      if (law != static_cast<std::uint16_t>(modulated)) ++mismatches;
+      const std::uint16_t capped = std::min<std::uint16_t>(law, snesStepLimit(32000, 32000));
+      if (capped != static_cast<std::uint16_t>(reference)) ++mismatches;
+      if (modulated > 0x4000) {
+        ++overCeiling;
+        // Old model: no cap at all (0x7FFF was only a saturation of the law's own result).
+        const double oldRate = static_cast<double>(std::min<std::int32_t>(law, 0x7FFF)) / 4096.0;
+        const double referenceRate = static_cast<double>(reference) / 4096.0;
+        const double cents = centsRatio(oldRate / referenceRate);
+        oldCents.push_back(cents);
+        worstOldCents = std::max(worstOldCents, cents);
+      }
+    }
+    std::sort(oldCents.begin(), oldCents.end());
+    const double p99OldCents =
+        oldCents.empty() ? 0.0 : oldCents[static_cast<std::size_t>(0.99 * (oldCents.size() - 1))];
+    AKSEQ_CHECK_EQ(mismatches, 0);
+    AKSEQ_CHECK(overCeiling > kRandomCases / 10);   // measured ~14.7% of random pairs are pushed over the ceiling
+    AKSEQ_CHECK(worstOldCents > 1100.0);      // the pre-fix model's worst case is nearly a full octave
+    AKSEQ_CHECK(p99OldCents > 900.0);         // documented defect: p99 932 cents at 44100/32000 Hz
+
+    // (d) THE MEASURED VOICE OF LAVOS CASE. The CT carrier's pitch register reaches 15103 (0x3AFF) and the
+    // hardware polling shows the noise modulator's OUTX high byte at its maximum (0x70 -> ~28671). At the
+    // app's 48000 Hz output on a 32000-Hz-stored row the old model ran the carrier at 6.91 source samples
+    // per DSP sample where the hardware does four - 952 cents sharp on the upward half of the modulation.
+    const std::uint16_t lavosPitch =
+        static_cast<std::uint16_t>(std::lround(15103.0 * 32000.0 / 48000.0));
+    const std::uint16_t lavosOld = snesModulatedStep(lavosPitch, 28671);
+    const std::uint16_t lavosNew = std::min(lavosOld, snesStepLimit(32000, 48000));
+    const double toDspFrames = 48000.0 / (4096.0 * 32000.0);
+    const double lavosOldRate = lavosOld * toDspFrames;
+    const double lavosNewRate = lavosNew * toDspFrames;
+    AKSEQ_CHECK(lavosOld > 0x4000);
+    AKSEQ_CHECK(std::fabs(lavosNewRate - 4.0) < 0.002);  // 4.0001 from the app's integer pitch rounding
+    AKSEQ_CHECK(centsRatio(lavosOldRate / 4.0) > 900.0);
+
+    // (e) THE CHIP PATH. A PM voice whose modulation pushes the step over the ceiling must advance at the
+    // hardware's pace. THIS CHECK FAILS ON THE PRE-FIX CHIP: tickVoices passed the S-DSP law 0x7FFF instead
+    // of the voice's ceiling, so this setup advanced 179 source samples over the 32 ticks where the
+    // hardware advances 128 - the measured p99 932-cent defect, in one assertion.
+    {
+      ChipState state;
+      state.outputRate = 32000;  // one chip tick == one 32000 Hz S-DSP sample
+      state.oversample = 1;
+      state.snesPitchModulation = true;
+      state.setMainVolume(0x3FFF, 0x3FFF);  // unity level 0x7FFE
+      const auto constantBlock = makeConstantBlock(0x03);  // loop end | repeat: a constant, endless sample
+      state.ram.writeFileBlock(0, constantBlock.data());
+
+      Voice& modulator = state.voices[0];
+      modulator.pitch = 0x1000;
+      modulator.startBlock = 0;
+      modulator.keyOn(state.ram);
+      modulator.envelope.level = 0x7FFF;  // forced every frame below; only its OUTPUT is under test
+      modulator.volumeLeft.level = 0;
+      modulator.volumeRight.level = 0;
+
+      Voice& carrier = state.voices[1];
+      carrier.pitch = 0x3000;
+      carrier.startBlock = 0;
+      carrier.pitchModulation = true;
+      carrier.keyOn(state.ram);
+      carrier.envelope.level = 0x7FFF;
+      carrier.volumeLeft.level = 0;
+      carrier.volumeRight.level = 0;
+
+      std::int16_t out[2] = {0, 0};
+      // FOUR warm-up frames, not one: the Gaussian interpolator is delayed by two samples, so the first
+      // frames reconstruct the constant sample against the zeroed history and the modulator output climbs
+      // 0 -> ~4.2k -> ~20k -> the steady ~28.6k. Measuring before that would test the attack transient.
+      for (int warm = 0; warm < 4; ++warm) {
+        modulator.envelope.level = 0x7FFF;
+        carrier.envelope.level = 0x7FFF;
+        render(state, out, 1);
+      }
+      const std::int32_t modulatorOut = modulator.lastVolume;
+      AKSEQ_CHECK(modulatorOut > 0x6000);  // strong enough to push the carrier past the ceiling
+      AKSEQ_CHECK(snesModulatedStep(carrier.pitch, modulatorOut) > 0x4000);
+
+      std::uint64_t advanced = 0;
+      for (int frame = 0; frame < 32; ++frame) {
+        modulator.envelope.level = 0x7FFF;
+        carrier.envelope.level = 0x7FFF;
+        const std::uint64_t before = carrier.pitchCounter.sampleIndex();
+        render(state, out, 1);
+        advanced += carrier.pitchCounter.sampleIndex() - before;
+      }
+      AKSEQ_CHECK_EQ(advanced, std::uint64_t{128});  // 32 ticks * 4 source samples = the hardware ceiling
+
+      // The ceiling is a per-voice input, which is how the Player expresses a stored-rate conversion: half
+      // of it must halve the advance (a 16000-Hz-stored row at 32000 Hz output).
+      carrier.stepLimit = snesStepLimit(16000, 32000);
+      AKSEQ_CHECK_EQ(carrier.stepLimit, std::uint16_t{0x2000});
+      std::uint64_t halfAdvanced = 0;
+      for (int frame = 0; frame < 32; ++frame) {
+        modulator.envelope.level = 0x7FFF;
+        carrier.envelope.level = 0x7FFF;
+        const std::uint64_t before = carrier.pitchCounter.sampleIndex();
+        render(state, out, 1);
+        halfAdvanced += carrier.pitchCounter.sampleIndex() - before;
+      }
+      AKSEQ_CHECK_EQ(halfAdvanced, std::uint64_t{64});
+    }
+  }
+
+  // ---- THE S-DSP DRIVER'S ADDITIVE PITCH-SLIDE LAW (2026-10-23: the `$C8` defect) ---------------------
+  //
+  // THE DEFECT THIS PINS. The converter maps a CT/FF6 `$C8` pitch slide to the model's `0xA4`, and the
+  // Player used to expand it LINEARLY IN SEMITONES. The cartridge's driver is additive in the 14-bit PITCH
+  // register instead (ct-sfx's Mesen trace, evidence scratch/ctsfx/audit/slide_law.json + the vectors this
+  // test is built from):
+  //
+  //     target = P0 * 2^(S/12);  step = (target - P0)/(L+1);  pitch(k) = floor(P0 + k*step), k = 1..L+1
+  //
+  // On the Cursor effect (P0=5712, S=+24, L=12) that is +1318.15 register units per tick, so tick 1 is
+  // 1717.7 Hz; the old linear ramp gives 1567 Hz - 163 cents flat at tick 1 and worse later, which is the
+  // "sweep lags" the user heard. `snesAdditiveSlideSeries` converts each hardware tick's register ratio into
+  // this model's sixteenth-of-a-semitone units: units(k) = round(192*log2(1 + (2^(S/12)-1)*k/(L+1))).
+  {
+    using akseq::play::snesAdditiveSlideSeries;
+
+    // (a) The measured Cursor site in the form ct-sfx's trace yields, unit for unit.
+    const std::vector<std::int32_t> cursor = snesAdditiveSlideSeries(24, 12);
+    const std::vector<std::int32_t> cursorExpected = {58, 105, 146, 181, 213, 241, 266,
+                                                      290, 311, 331, 350, 368, 384};
+    AKSEQ_CHECK_EQ(cursor.size(), cursorExpected.size());
+    for (std::size_t i = 0; i < cursorExpected.size(); ++i) {
+      AKSEQ_CHECK_EQ(cursor[i], cursorExpected[i]);
+    }
+    // The series lands exactly on the whole delta, so consecutive slides chain like the old path.
+    AKSEQ_CHECK_EQ(cursor.back(), std::int32_t{24 * 16});
+
+    // (b) The law's register equivalent matches the four measured hardware sites. Converting a cue's
+    // sixteenths back to a register ratio must reproduce P0*2^(units/192); the residual is the 1/16-semitone
+    // rounding the vector file bounds at 3.1 cents.
+    struct SlideSite {
+      const char* name;
+      double p0;
+      int length;
+      int semitones;
+      std::array<std::int32_t, 8> expectedRegister;  // hardware-law values for k = 1..8
+    };
+    const SlideSite sites[] = {
+        {"Cursor selection (00)", 5712.0, 12, 24,
+         {7030, 8348, 9666, 10984, 12302, 13620, 14939, 16257}},
+        {"Conveyor belt (5E)", 267.6, 40, 12, {274, 280, 287, 293, 300, 306, 313, 319}},
+        {"Slide down (4F)", 4282.3, 255, -16, {4272, 4262, 4252, 4241, 4231, 4221, 4211, 4201}},
+        {"Big rise (B3)", 608.9, 20, 50, {1100, 1592, 2084, 2575, 3067, 3559, 4051, 4542}},
+    };
+    double worstSiteCents = 0.0;
+    for (const SlideSite& site : sites) {
+      const std::vector<std::int32_t> series = snesAdditiveSlideSeries(site.semitones, site.length);
+      AKSEQ_CHECK_EQ(series.size(),
+                     static_cast<std::size_t>(std::clamp(site.length, 1, 255) + 1));
+      AKSEQ_CHECK_EQ(series.back(), std::int32_t{site.semitones * 16});
+      for (std::size_t i = 0; i < site.expectedRegister.size(); ++i) {
+        const double implied = site.p0 * std::pow(2.0, static_cast<double>(series[i]) / 192.0);
+        const double cents = 1200.0 * std::log2(implied / static_cast<double>(site.expectedRegister[i]));
+        worstSiteCents = std::max(worstSiteCents, std::fabs(cents));
+      }
+    }
+    // The model's pitch offset is quantised to 1/16 semitone. At Cursor's P0=5712 that unit is ~20.7
+    // registers, but at the low-register site (P0=267.6) it is under one register, so rounding the offset
+    // costs up to ~5.5 cents there. The law is right; the quantisation is the model's own granularity and
+    // it is under a tenth of the 163-cent error the old ramp had at Cursor tick 1.
+    AKSEQ_CHECK(worstSiteCents < 6.0);
+
+    // (c) The old model this replaces: the linear-in-semitone ramp the converter's `0xA4` used to produce.
+    // At Cursor's tick 1 it writes 24*16/12 = 32 units (two semitones): 1567 Hz against the hardware's
+    // 1717.7 Hz. The additive law must differ by more than 150 cents there - the falsifiable form of the
+    // user's "the sweep lags" report.
+    const double baseHz = 1394.48;  // hardware tick-0 render frequency measured for this capture
+    const auto hzAtUnits = [baseHz](std::int32_t units) {
+      return baseHz * std::pow(2.0, static_cast<double>(units) / 192.0);
+    };
+    const double oldLinearHz = hzAtUnits(24 * 16 / 12);
+    const double additiveHz = hzAtUnits(cursor[0]);
+    AKSEQ_CHECK(std::fabs(additiveHz - 1717.66) < 3.0);
+    AKSEQ_CHECK(std::fabs(1200.0 * std::log2(additiveHz / oldLinearHz)) > 150.0);
+
+    // (d) Shape: additive in register ratio means the register DELTA per tick is constant, which the old
+    // linear-in-semitones ramp does not have (its per-tick ratio grows geometrically: 2x over the Cursor
+    // slide). Compare the two shapes on the same 12-step slide.
+    const std::vector<std::int32_t> rise = snesAdditiveSlideSeries(12, 40);
+    const auto registerDelta = [&rise](std::size_t k) {
+      return std::pow(2.0, static_cast<double>(rise[k + 1]) / 192.0) -
+             std::pow(2.0, static_cast<double>(rise[k]) / 192.0);
+    };
+    double sumDelta = 0.0;
+    for (std::size_t k = 0; k + 1 < rise.size(); ++k) sumDelta += registerDelta(k);
+    const double meanDelta = sumDelta / static_cast<double>(rise.size() - 1);
+    double worstSpread = 0.0;
+    for (std::size_t k = 0; k + 1 < rise.size(); ++k) {
+      worstSpread = std::max(worstSpread, std::fabs(registerDelta(k) - meanDelta) / meanDelta);
+    }
+    AKSEQ_CHECK(worstSpread < 0.20);  // additive: every tick adds the same register delta (+/- the unit rounding)
+    // The old linear-in-sixteenths ramp on the same slide (40 cues, each +12*16/40 units) grows its
+    // per-tick register delta by 2^(4.8/192) every cue, i.e. by ~2x from the first tick to the last: a
+    // shape the constant-delta law above rejects. That growth is the user's "the sweep lags".
+    const double oldFactorPerCue = std::pow(2.0, (12.0 * 16.0 / 40.0) / 192.0);
+    const double oldGrowth = std::pow(oldFactorPerCue, 39.0);
+    AKSEQ_CHECK(oldGrowth > 1.7);
+
+    // (e) A zero-delta slide is a no-op and the step count follows clamp(length,1,255)+1.
+    const std::vector<std::int32_t> flat = snesAdditiveSlideSeries(0, 12);
+    AKSEQ_CHECK_EQ(flat.size(), std::size_t{13});
+    AKSEQ_CHECK(std::all_of(flat.begin(), flat.end(), [](std::int32_t v) { return v == 0; }));
+    AKSEQ_CHECK_EQ(snesAdditiveSlideSeries(5, 0).size(), std::size_t{2});
+    AKSEQ_CHECK_EQ(snesAdditiveSlideSeries(5, 300).size(), std::size_t{256});
   }
 
   return akseq::chip::test::finish("test_spu_pitch");
