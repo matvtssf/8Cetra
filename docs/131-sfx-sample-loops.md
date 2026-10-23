@@ -111,12 +111,21 @@ the format's law (base key 69: `pitch_scale = (t1<=0x7F ? 1+t1/256 : t1/256) + t
 | 7 | `0x0000` | 69 | 0 |
 | 8 | `0x005A` | 64 | +22 |
 
-They are NOT unity 72, and the resident SFX bank applies them with **no rate fold** (the music banks fold the
-transcoder's stored rate into the key; the live S-DSP registers say the effects bank must not — §7.2). The
-generated header carries `tuningWord`/`unityKey`/`fineTuneCents` per row and the generator hard-fails if a word
-or the law's value drifts. **The default program for the 17 effects that never issue `$DC`** (`00 04 06 08 40
-4B 5C 75 7B 88 94 9D B0 D7 DF E7 FE`) is DIR slot 2: the Mesen traces show the hardware playing SRCN 2 for
-`0x4B` and `0xFE` (both voice 0), the decode side emits program 2, and `programMap[2]` is the slot-2 base row.
+They are NOT unity 72. **CORRECTED 2026-10-23 (docs/135):** this section used to say the resident SFX bank
+applies them with **no rate fold**. That was wrong -- it compared the app's pitch REGISTER with the hardware's
+(the registers do match, because the word law and the note ladder give the hardware value) and missed that our
+chip consumes (register/4096)*44100 STORED frames a second while the transcoder stores CT's rows at 56000 Hz
+(slots 1,2,3,4,6,7,8) or 28000 Hz (slots 0,5). Skipping the fold made every 56000 row -413.58 cents flat and
+slots 0/5 +786.42 cents sharp -- the user's "the sound effect Cursor sounds like the right sample but the note
+sounds off tune" (Cursor = slot 2: audible register 4501.5 against the hardware's 5716.2). The bank now folds
+each row's own `rateTuningShift(storedRate)` exactly as the music banks do: folded unity keys are 79/70/67/67/
+65/70/63/65/60 with cents -9/+59/-9/-9/+14/-11/-25/+14/+36, and octave copies fold by their own stored rate
+too (all copies solve at 44100 except slot 0's +1 copy at 28000, which is why inheriting the base fold alone
+was wrong). The generated header carries `tuningWord`/`unityKey`/`fineTuneCents` per row and the generator
+hard-fails if a word or the law's value drifts. **The default program for the 17 effects that never issue
+`$DC`** (`00 04 06 08 40 4B 5C 75 7B 88 94 9D B0 D7 DF E7 FE`) is DIR slot 2: the Mesen traces show the
+hardware playing SRCN 2 for `0x4B` and `0xFE` (both voice 0), the decode side emits program 2, and
+`programMap[2]` is the slot-2 base row.
 
 ### 3.2 FF4 — the boot DIR at ROM `0x021858`, payload at ROM `0x02187C` (ARAM `$CA70`)
 
@@ -303,13 +312,17 @@ refuses if it is not there. The test pins the encoded row (80 bytes, fnv1a32 `0x
 blocks with the loop on block 1, program 16's mapping, and that the row is byte-identical to the one
 `buildSnesRomSlotBankForImport` builds for a CT ROM song whose plan carries the pulse.
 
-**The base rows are tuned by the cartridge's own words.** The CT branch copies each row's `unityKey` and
-`fineTuneCents` from the generated table (the ARAM `$1F00` word resolved by the format's law) and does **not**
-subtract the transcoder's rate shift: the row's stored rate is a property of the encoded bytes, while the
-hardware's pitch is the word. The transcode's loop-length correction is added to the word's cents (measured 0
-on all nine rows). The octave copies of a tuned row inherit `base unity + 12*octave` and the word's cents, so
-high notes do not fall back to the untuned formula. The FF4/FF5/FF6 rows keep the previous
-`72 - rateTuningShift(storedRate)` route (their drivers' words were not part of this fix).
+**The base rows are tuned by the cartridge's own words AND the stored-rate fold (corrected 2026-10-23,
+docs/135).** The CT branch resolves each row's `unityKey`/`fineTuneCents` from the generated table (the ARAM
+`$1F00` word resolved by the format's law) and then subtracts `rateTuningShift(storedRate).semitones`, adding
+its `.cents` to the row's cents -- the same law FF4/FF5/FF6 and the CT music slot banks use. The earlier
+"no rate fold" text here was wrong: it compared raw registers with the hardware instead of the audible pitch,
+and the transcoder stores seven CT rows at 56000 Hz and slots 0/5 at 28000, so without the fold every 56000 row
+played -413.58 cents flat and slots 0/5 +786.42 cents sharp (Cursor selection = slot 2 = -413.6 cents, the
+user's off-tune report). The transcode's loop-length correction is added to the word's cents (measured 0 on all
+nine base rows; nonzero on some fallback copies). The octave copies inherit the WORD key plus 12*octave but
+fold by THEIR OWN stored rate: 14 of 15 copies solve at 44100 (no fold) and slot 0's +1 copy at 28000, so
+inheriting the base row's folded unity verbatim would detune that copy by 8 semitones.
 
 ## 7. Hardware corroboration (the MCP teammate's Mesen traces)
 

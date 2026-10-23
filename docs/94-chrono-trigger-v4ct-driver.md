@@ -965,9 +965,10 @@ by that payload sha256, so the join is the sample's own bytes, not a slot number
 * **SNES export.** Nothing is written as animation: the target runs the game's own unmodified driver (and
   CPU), so the base snapshot's sample bytes stay exactly as captured -- the driver performs the stream in
   real time on hardware.
-* **PlayStation export.** No in-sample animator exists there, so the exported bank carries the captured
-  STATIC sample (the articulation's own bytes); the trade is stated in the export report for both targets
-  (`streamedSampleExportReport`).
+* **PlayStation export.** No in-sample animator exists there, so the exported bank carries the backup noise
+  as a REAL looping sample of the whole reference recording at the measured long loop point, its exact byte
+  count charged to the ARAM profile. (CORRECTED 2026-10-23: this bullet used to say the export carried the
+  captured STATIC 80-sample representative -- see 6D5 for the target-aware trade the user asked for.)
 * **Honesty of the data.** The frames are synthesised from the user's stated reference character, not
   captured from the driver's stream -- the generated header and the bank report say so in one sentence. The
   sample IDENTITY is measured; the stream's CHARACTER is the user's definition; nothing pretends to be a
@@ -980,7 +981,7 @@ song's modulator/carrier tracks with the stream ON vs the static sample differs 
 samples**, while two static renders are byte-identical (negative control); the tone-vs-reference A/B keeps
 its measured statistics (spectral flatness reference 0.2205, static 0.0193, animated 0.0633 -- moving toward
 the reference). The export checks keep their shape: SNES export keeps the base's sample bytes, and the PSX report
-states the static representative.
+states the trade (superseded by 6D5: the PSX export is now a real looping sample and states its byte charge).
 
 **THE FF5 `.spc` ROUTE STREAMS TOO.** An FF5 snapshot is opened through the generic auto-bank builder, not
 the slot builder above, so the same content join is applied there as well
@@ -990,7 +991,8 @@ same streamed-noise animation. The shipped exe's report for `FF5SNES/127 Musica 
 driver's per-frame cadence (from the user's reference character); the bank's bytes stay the captured static
 sample, which is what an export carries` -- verified on the packaged binary, so all four of the round's test
 songs (FF6 "Strong Wind", FF6 "Slam Shuffle", FF5 "Musica Machina", CT "Voice of Lavos") now stream the
-instrument in the Player and keep the captured static sample in their exports.
+instrument in the Player and keep the captured static sample in their SNES exports (the PS1/PS2 trade changed
+in 6D5).
 
 **THE SHIPPED PACKAGE (this follow-up).** `dist\8Cetra-3417ad7-win64.zip` (25 files, 16.1 MB, sha256
 `414A3C809925D5DB20313645F84A1CB0DBDA85E74261ED03C90247B5D7A769FD`), built with
@@ -1039,16 +1041,16 @@ measurement: model the driver's own clear-on-voice-end rule (or emit the offs) a
 recorded as an open item, not guessed at here.
 
 
-**THE LEVEL DEFECT: the stream was ENABLED AND INAUDIBLE (measured and fixed 2026-10-20, after the user's
-follow-up: "are you sure you enabled it? Singing mountain sounds like a tone and not a noise sound. the voice
-of lavos' second track is still not being modulated by the noise in track 1").** The join, the animation and
-the per-frame writes were all present and measured -- and the result could not be heard, for a reason none of
-the earlier checks looked at: **the user's reference recording is a very quiet file.** `wave/noise2.wav` peaks
-at **255 of 32767** (rms 152.9); the sample it replaces is near full scale. The bank builder encoded the
-reference cuts RAW, so it was writing roughly **-39 dB "silence"** into the noise instrument's loop every
-frame. The instrument was, in effect, muted.
+**THE LEVEL DEFECT, RE-DIAGNOSED 2026-10-23: IT WAS A GENERATOR BUG, NOT A QUIET FILE.** The 2026-10-20 round
+measured `wave/noise2.wav` at a peak of 255/32767 (rms 152.9) and read it as a quiet recording; the level match
+it added is still right, but the measurement was of the GENERATED table, not the file: `kStreamedNoiseReferencePcm[]`
+stored the WAV's raw BYTES one array element per byte, so the "recording" the Player streamed had peak 255 and
+rms 152.9 whatever the file held. The file is in fact loud (peak 30,654, rms 13,188.3, sha256 `3a4c2629...`).
+The generator now emits signed int16 samples and the level match is ~unit gain (1.016) on the real recording;
+the mechanism stays tested with a 1/64 quiet-reference negative control (matched to the captured row's level,
+unmatched -36.3 dB). See 6D5.
 
-MEASURED, BEFORE THE FIX (all through the app's own model and bank, i.e. the Player path the app uses):
+MEASURED, BEFORE THE LEVEL MATCH (all through the app's own model and bank, i.e. the Player path the app uses):
 
 | check | measurement |
 |---|---|
@@ -1113,6 +1115,51 @@ WHAT IS STILL OPEN, named: whether the FIRST SECTION of Voice of Lavos modulates
 The mechanism (PMON present from tick 0 on all three carrier tracks, modulated by the track below, with the
 modulator's ADSR-scaled amplitude) is verified; a per-section depth comparison against the cartridge's own
 ADSR behaviour is the next measurement, not a guess.
+
+## 6D5. The target-aware export trade and the long loop point (2026-10-23)
+
+The user's follow-up made the trade explicit: *"there are also ARAM-updating streamed samples being used and
+the wav file in our workspace can be used to play the backup 'noise' sound that's used in FF5/FF6/CT as a
+secondary noise ... If imported, it wouldn't affect our ARAM count because our output wouldn't encode it as a
+noise sample on SNES drivers like FF5/6/CT since it's a driver feature. On PS1 and PS2 though it should be used
+as a sample that eats the aram budget. And the long loop point needs to be found if used as a sample."*
+
+**THE TRADE, BY TARGET** (`play::buildStreamedSampleExportPlan`, one implementation used by every writer):
+* **SNES (ff4/ff5/ff6/ct):** the exported bank is BYTE-IDENTICAL to the loaded bank -- the target's own
+  unmodified driver performs the ARAM streaming and keeps the noise clock for SFX, so ZERO sample bytes are
+  added and the ARAM budget is NOT charged; the report says exactly that. Verified by a dual export of the
+  real FF6 snapshot: bytes identical with and without the streamed row.
+* **PS1 (ff7 host image via `compactBankForExport` -> `replaceBankInImage`; ff8; ff9) and PS2 (ffx PSF2):**
+  there is no driver-side streaming there, so the exported bank carries the backup noise as ONE REAL looping
+  sample -- the whole `wave/noise2.wav` recording, 44.1 kHz SPU-ADPCM, looped at the measured long loop point --
+  the streamed rows are redirected to it, and its exact byte count is charged to the target's ARAM profile
+  (PS1 512 KiB, PS2 2 MiB). Measured on the real CT Voice of Lavos bank: sample bytes 17,472 -> 41,216
+  (+23,744 = 1,484 blocks x 16), fits both budgets (7.9% / 2.0%); the FF7 host-image splice lands at image
+  +0x156000 with 128 records, and the FFX PSF2 WD bank grows 18,432 -> 43,008 (charge 23,744 + container
+  padding). The report lines state the trade and the charge.
+
+**THE LONG LOOP POINT, MEASURED.** The reference is APERIODIC noise (top autocorrelation 0.0796 at lag 7,429;
+~0.01% exact-equal runs), so the discriminator is the wrap-step rule of 6E (|x[start]-x[end-1]| / median
+adjacent step; clean <= 2, click >= 4), not window-content continuation. On the current file (sha256
+`3a4c2629...`, 41,555 samples at 44.1 kHz, rms 13,188.3, median step 1,660):
+CHOSEN start 0 / end 41,552 (3 samples trimmed to the 28-sample block grid) / length 41,552 = 0.942222 s /
+1,484 blocks = 23,744 bytes / wrap 1,099 = **0.662 x median**; encoded seam through the real encoder 0.662 x
+median (0.682 after the level gain). The next-longest candidates (starts 28/56/84/112) measure 4.81/8.50/12.33/
+4.27 x median = CLICKS, so the longest representable loop is also the clean one. A 30,632/41,328 candidate from
+an earlier invalid window-content criterion is recorded and rejected (1.03 x median but 3.9x shorter and
+discards 227 tail samples). Baked + hard-checked in `tools/make_streamed_sample_table.py` and the generated
+header (start/end/length/trim/blocks/bytes/seam, with drift refusal).
+
+**VERIFIED.** `tests/streamed_samples.cpp`: 197 checks, 0 failures (negative controls: a bank with no streamed
+row adds nothing; the old static 80-byte representative is not the long sample; the quiet-reference level
+control). Ten related suites green (`streamed_samples`, `snes_auto_bank`, `ffx_export`, `ffx_import`,
+`ff8_import`, `ff9_import`, `akao_bank_collections`, `akao_bank_import`, `psf_writer`, `ff5_bank`).
+Evidence: `scratch/ctsfx/noise/REPORT.md`. Round document: docs/135.
+
+**NAMED LIMIT.** The in-app ARAM meter still shows the LOADED bank (whose streamed row is the captured static
+byte count), not the export plan's added sample, so a PS1/PS2-target session's meter under-reports the exported
+charge by 23,744 bytes; the export report states the real number. Wiring the meter to the plan is a recorded
+follow-up, not claimed here.
 
 ## 6E. Export loop policy by target driver (measured 2026-10-20)
 

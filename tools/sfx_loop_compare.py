@@ -49,6 +49,14 @@ REPO = os.path.dirname(HERE)
 sys.path.insert(0, HERE)
 from akseq_mcp_client import McpClient, free_port, port_is_open, terminate  # noqa: E402
 
+# THE CT RESIDENT ROWS' TRANSCODED STORAGE RATES, measured from the real bank builder
+# (tests/ct_sfx_samples.cpp prints them; the rows are stored at 56000 Hz except slots 0/5 at 28000). The bank
+# folds this rate into each row's unity key, so the Player's PITCH register is the hardware register times
+# storedRate/44100; the audible pitch is therefore `register * 44100 / storedRate` in hardware-register units.
+CT_STORED_RATE = {0: 28000, 1: 56000, 2: 56000, 3: 56000, 4: 56000, 5: 28000, 6: 56000, 7: 56000, 8: 56000}
+PWM_SLOT = 16
+PER_SONG_SLOTS = {32, 33, 34, 38}
+
 DEFAULT_ROM = os.path.join(REPO, "CTSNES", "Chrono Trigger (USA).sfc")
 DEFAULT_EXE = r"C:\AI_Work\akseq-verify-tree\build-verify\ui\akseq-qt.exe"
 CT_HEADER = os.path.join(REPO, "core", "include", "akseq", "codec", "snes", "ct_sfx_samples_generated.h")
@@ -137,6 +145,96 @@ def hardware_facts(evidence):
     return facts
 
 
+def hardware_pitch_facts(evidence):
+    """First sounding PITCH register and slot set per voice, from the evidence's own poll series."""
+    polls = evidence.get("watch", {}).get("polls") or []
+    facts = {"polls": len(polls), "first_by_slot": {}, "sounding_slots": [], "voices": []}
+    seen = {}
+    for poll in polls:
+        for voice_index, voice in enumerate(poll.get("voices", [])):
+            if voice.get("envx", 0) > 0 and voice_index not in seen:
+                seen[voice_index] = {"voice": voice_index, "srcn": voice.get("srcn"),
+                                     "pitch": voice.get("pitch"),
+                                     "pitch_hex": "0x%04X" % (voice.get("pitch") or 0)}
+    facts["voices"] = list(seen.values())
+    for entry in seen.values():
+        slot = entry["srcn"]
+        if slot not in facts["first_by_slot"]:
+            facts["first_by_slot"][slot] = entry["pitch"]
+        if slot not in facts["sounding_slots"]:
+            facts["sounding_slots"].append(slot)
+    return facts
+
+
+def audible_register(app_register, slot):
+    """The app PITCH register converted to hardware-register units (see CT_STORED_RATE)."""
+    rate = CT_STORED_RATE.get(slot)
+    if rate is None or app_register is None:
+        return None
+    return app_register * 44100.0 / rate
+
+
+def app_pitch_facts(app):
+    """The app's first played note and its pitch slides, from the cue log captured by run_shell."""
+    records = (app.get("cue_log") or {}).get("records") or []
+    current_program = 2
+    first_note = None
+    notes = []
+    slides = []
+    for record in records:
+        kind = record.get("kind_name")
+        if kind == "Program" and record.get("a") is not None:
+            current_program = record.get("a")
+        elif kind == "NoteOn":
+            entry = {"frame": record.get("frame"), "key": record.get("a"),
+                     "register": (record.get("regs") or {}).get("pitch"),
+                     "program": current_program, "voice": record.get("voice")}
+            notes.append(entry)
+            if first_note is None:
+                first_note = entry
+        elif kind == "PitchSlide":
+            slides.append({"frame": record.get("frame"), "sixteenths": record.get("a"),
+                           "register": (record.get("regs") or {}).get("pitch")})
+    facts = {"first_note": first_note, "notes": notes[:8], "pitch_slides": slides[:24]}
+    if first_note is not None:
+        facts["first_note_audible_register"] = audible_register(first_note["register"],
+                                                               first_note["program"])
+    return facts
+
+
+def compare_pitch(hardware_pitch, app_pitch, single_note, has_slides):
+    """App first-note pitch against the hardware's first sounding register for the same slot."""
+    result = {"scored": False}
+    note = app_pitch.get("first_note")
+    if not note or hardware_pitch.get("first_by_slot") is None:
+        result["note"] = "no hardware or app pitch fact"
+        return result
+    slot = note.get("program")
+    hardware_register = hardware_pitch["first_by_slot"].get(slot)
+    audible = app_pitch.get("first_note_audible_register")
+    if hardware_register is None or audible is None:
+        result["note"] = "no first sounding register for slot %s" % slot
+        return result
+    import math
+    cents = 1200.0 * math.log2(audible / hardware_register)
+    result.update({"slot": slot, "app_register": note["register"], "app_audible_register": audible,
+                   "hardware_first_register": hardware_register, "cents": round(cents, 1)})
+    # WHICH EFFECTS ARE SCORED, and why the others are not: the first sounding register is the first note's
+    # pitch only for a single-note, non-slide effect (a looping or multi-note effect can be captured
+    # mid-phrase and the driver's vibrato moves PITCH every tick; a $C8 slide's glide is the Player's
+    # additive-law item). Unscored rows are recorded, not charged as mismatches.
+    result["score_applies"] = bool(single_note and not has_slides)
+    if has_slides:
+        result["note"] = ("$C8 slide effect: app glide is the additive Player model item; note start "
+                          "recorded, glide not scored")
+    elif not single_note:
+        result["note"] = ("multi-note/looping effect: the capture's first sounding register need not be "
+                          "the first note (vibrato/phrase phase); recorded, not scored")
+    else:
+        result["scored"] = abs(cents) <= 100.0
+    return result
+
+
 def dir_rows_from_evidence(evidence):
     slots = evidence.get("static", {}).get("file_dir_slots_0_31", {}) or {}
     return {int(k): v for k, v in slots.items()}
@@ -177,6 +275,23 @@ def run_shell(exe, rom, row, out_dir, render_seconds, timeout=60.0):
                     break
                 tracks.append(window)
             result["tracks"] = tracks
+            # THE APP'S OWN PLAYED PITCH: play for a short, real window and read the cue log, which carries
+            # each cue's operands AND the voice registers immediately after it (pitch included).
+            try:
+                client.play()
+                time.sleep(0.30)
+                client.pause()
+                cue = client.cue_log(since=0, limit=512)
+                result["cue_log"] = {
+                    "total_recorded": cue.get("total_recorded"),
+                    "records": [{"frame": record.get("frame"),
+                                 "kind_name": record.get("kind_name"),
+                                 "track": record.get("track"), "voice": record.get("voice"),
+                                 "a": record.get("a"), "b": record.get("b"),
+                                 "regs": record.get("regs")} for record in cue.get("records", [])]}
+                client.stop()
+            except Exception as exc:  # noqa: BLE001 - a missing cue log is reported, not fatal
+                result["cue_log"] = {"error": "%s: %s" % (type(exc).__name__, exc)}
             wav = os.path.join(out_dir, "render", "sfx_%02X.wav" % effect_for_row(row))
             render = client.call("akseq_render", {"from_seconds": 0.0, "to_seconds": render_seconds,
                                                   "path": wav})
@@ -317,12 +432,20 @@ def autocorrelation_periods(wav_path, hits=4):
 
 def compare_one(effect_id, evidence, ct_rows, args, out_dir):
     hardware = hardware_facts(evidence)
+    hardware_pitch = hardware_pitch_facts(evidence)
     app = run_shell(args.exe, args.rom, row_for_effect(effect_id), out_dir, args.render_seconds)
     our_loop = sequence_loop_facts(app)
     our_render = render_facts(app)
+    app_pitch = app_pitch_facts(app)
+    single_note = (len([event for track in app.get("tracks", []) for event in track.get("events", [])
+                        if event.get("category") == 0]) == 1)
+    has_slides = any(event.get("mnemonic") == "PitchSlide"
+                     for track in app.get("tracks", []) for event in track.get("events", []))
+    pitch = compare_pitch(hardware_pitch, app_pitch, single_note, has_slides)
     recorded = {"effect_id": effect_id, "effect_id_hex": "0x%02X" % effect_id,
                 "row": row_for_effect(effect_id), "hardware": hardware, "our_sequence": our_loop,
-                "our_render": our_render, "app_status": app.get("status"), "exit_code": app.get("exit_code")}
+                "our_render": our_render, "hardware_pitch": hardware_pitch, "app_pitch": app_pitch,
+                "pitch_check": pitch, "app_status": app.get("status"), "exit_code": app.get("exit_code")}
     # --- verdict -------------------------------------------------------------------------------------
     reasons = []
     expected_loop = bool(hardware["looping_voices"])
@@ -388,6 +511,11 @@ def compare_one(effect_id, evidence, ct_rows, args, out_dir):
                 bad_rows.append({"slot": slot, "problem": "generated row says hasLoop=0 but hardware loops it"})
         if bad_rows:
             reasons.append("bank coverage gap vs the hardware loop facts: %s" % bad_rows)
+        if pitch.get("score_applies") and pitch.get("scored") is False and "cents" in pitch:
+            reasons.append("first-note pitch differs from hardware by %.1f cents (app audible register "
+                           "%.1f vs hardware %d)" % (pitch["cents"],
+                                                     pitch["app_audible_register"],
+                                                     pitch["hardware_first_register"]))
         recorded["bank_rows_used"] = [ct_rows.get(slot) for slot in hardware["looped_slots"]]
         recorded["bank_row_problems"] = bad_rows
         recorded["bank_scope_notes"] = scope_notes
@@ -462,6 +590,8 @@ def main():
     parser.add_argument("--rom", default=DEFAULT_ROM, help="the Chrono Trigger ROM the shell opens")
     parser.add_argument("--out", default=r"scratch\ctsfx\mcp\compare")
     parser.add_argument("--ids", default="", help="comma-separated hex effect ids; default all evidence files")
+    parser.add_argument("--all-listed", action="store_true",
+                        help="sweep all 183 listed CT effect ids (needs evidence for each to compare)")
     parser.add_argument("--render-seconds", type=float, default=2.0)
     parser.add_argument("--ct-header", default=CT_HEADER)
     parser.add_argument("--skip-shell", action="store_true",
@@ -473,8 +603,11 @@ def main():
     os.makedirs(os.path.join(out_dir, "render"), exist_ok=True)
     ct_rows = load_ct_rows(args.ct_header)
     evidence = load_evidence(evidence_dir)
-    wanted = ([int(part, 16) for part in args.ids.replace(" ", "").split(",") if part]
-              if args.ids else sorted(evidence))
+    if args.all_listed:
+        wanted = list(LISTED_EFFECT_IDS)
+    else:
+        wanted = ([int(part, 16) for part in args.ids.replace(" ", "").split(",") if part]
+                  if args.ids else sorted(evidence))
     print("sfx_loop_compare: %d effect id(s); %d CT bank row(s) from %s" %
           (len(wanted), len(ct_rows), os.path.basename(args.ct_header)))
 
@@ -544,7 +677,12 @@ def main():
                                " - " + "; ".join(recorded["mismatch_reasons"])))
             period = (recorded.get("hardware") or {}).get("looping_voices") or []
             if period:
-                print("   hardware loops slot(s) %s; periods ms %s; our loop tick %s; render sustained %s" % (
+                pitch = recorded.get("pitch_check") or {}
+            if "cents" in pitch:
+                print("   pitch: app audible %.1f vs hardware %d (%+.1f cents)%s" % (
+                    pitch["app_audible_register"], pitch["hardware_first_register"], pitch["cents"],
+                    "" if pitch.get("scored") else " [%s]" % pitch.get("note", "not scored")))
+            print("   hardware loops slot(s) %s; periods ms %s; our loop tick %s; render sustained %s" % (
                     (recorded.get("hardware") or {}).get("looped_slots"),
                     [voice.get("loopPeriod_ms") for voice in period],
                     (recorded.get("our_sequence") or {}).get("loop_start_tick"),

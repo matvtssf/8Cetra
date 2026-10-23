@@ -1,0 +1,258 @@
+# 135 — Chrono Trigger's SNES sound effects, audited against the game's own captures: the resident-bank tuning fold, SNES-exact pitch modulation, and the backup-noise sample
+
+**Status: in progress this round (2026-10-23).** The user's request:
+*"Audit Chrono Trigger SNES sound effects. Utilize Mesen 2 MCP to verify oracles at i:\music work\spc\ctsoundfx
+with the imported sound effects in 8cetra."* The reports attached to it were: **pitch modulation is wrong**
+("the 'Voice of Lavos' being a song that is also affected; tuning the pitch modulation to be SNES perfect may
+fix a lot of songs"), the **backup/secondary noise sample** the AKAO drivers stream through ARAM ("on SNES
+drivers it is a driver feature, so importing it must not affect our ARAM count; on PS1/PS2 it should be a real
+sample that eats the ARAM budget, and its long loop point must be found"), and **"Cursor" selection**, which
+*"sounds like the right sample but the note is off tune"*.
+
+Oracles: the 183 `.spc` captures in `I:\Music Work\SPC\CTSoundFX` (Dirtie/JLukas, Chrono Compendium 2005) played
+through the **Mesen 2 MCP** headless fork (`F:\InfinityTester\SNES Version\mesen-mcp`, port 12345, `get_state` /
+`read_memory` memory types 21 = ARAM and 23 = the 128-byte S-DSP register file, plus the recorder methods for a
+WAV of the emulator output), and 8Cetra's own **in-app MCP** (`--mcp-port`, `akseq_status` / `akseq_track` /
+`akseq_bank` / `akseq_cue_log` / `akseq_render` / `akseq_snapshot`). The 8Cetra side was verified in the
+canonical binary `build-ui\ui\akseq-qt.exe` and in the packaged build when it ships.
+
+---
+
+## 1. "Cursor selection": the right sample, the wrong note — a stored-rate fold the resident bank was missing
+
+**What the user described.** *"the sound effect Cursor sounds like the right sample but the note sounds off
+tune."* Both halves are literally true in the data: the effect selects the right DIR slot, and the row's tuning
+was wrong by a constant 413.6 cents.
+
+**The oracle.** Effect `0x00` is "Cursor selection" (`soundfx.txt`); its capture is `00.spc`. The saved DSP
+block holds KON=`0x80` pending on voice 7 with SRCN=2, PITCH=`0x1B76` (7,030), GAIN mode. A from-t0 probe (no
+transient discard) shows the pending KON is this effect's note: voice 7 is the only voice that ever sounds,
+dp `$8E`=`0x00`, dp `$20`=`0x3306` (the stream's End byte). The pitch series is an arithmetic sequence in the
+**register**: 8,348 → 9,666 → 10,984 → 12,302 → 13,620 (+1,318 per driver tick); the saved 7,030 is one tick
+into the slide. Extrapolated back, the note starts at 5,712 — and 5,716 is exactly slot 2's measured tuning
+word (unity 71, −23 cents) at key 77, so the decoded note is right. The user's reference WAV starts at the
+hardware's *second* tick (its first ~10 ms are missing), which is why a naive comparison made the whole effect
+look sharper than the note.
+
+**The defect, measured in the app.** The CT resident-SFX bank applied the cartridge's `$1F00` tuning word as
+`unityKey`/`fineTuneCents` with **no stored-rate fold**. The registers then match the hardware (the word law and
+the note ladder give the hardware register value), which is what the previous round measured and why it believed
+the bank was right — but a register is not an audible pitch: our chip consumes `(register/4096)*44100` **stored**
+frames a second, and the transcoder stores CT's resident rows at its own solved rates. Measured from the real
+bank builder: **slots 1,2,3,4,6,7,8 = 56,000 Hz; slots 0 and 5 = 28,000 Hz.** Without the fold:
+
+| rows | stored rate | error |
+|---|---|---|
+| slots 1,2,3,4,6,7,8 | 56,000 Hz | **−413.58 cents** (flat) |
+| slots 0, 5 | 28,000 Hz | **+786.42 cents** (sharp) |
+
+Cursor is slot 2 at 56,000 Hz: audible register 4,501.5 against the hardware's 5,716.2 = −413.6 cents. The
+octave copies had the same class of error whenever their own solved rate differed from their base row's
+(measured: 14 of 15 copies solve to 44,100 Hz; slot 0's +1 copy solves to 28,000 Hz).
+
+**The fix** (`core/src/play/snes_auto_bank.cpp`, `buildSnesResidentSfxBankForImport`): the base arm now folds
+each row's own rate — `unityKey = wordUnity − rateTuningShift(storedRate).semitones`, `fineTuneCents =
+wordCents + shift.cents + loopPitchCorrection` (the loop correction is the transcoder's separate term, added
+once; measured 0 on all nine base rows). The octave-copy arm folds by the COPY's own rate plus `12*octave`,
+which follows from the copy's decimation (`12*log2(factor * baseRate / copyRate)`); inheriting the base row's
+freported unity would detune slot 0's +1 copy by 8 semitones. Folded base rows: 79/−9, 70/+59, 67/−9, 67/−9,
+65/+14, 70/−11, 63/−25, 65/+14, 60/+36. The generated table's stale "NO rate fold" prose was corrected and the
+header re-stamped (data bytes unchanged).
+
+**Verified.** The canonical shell's render of effect `0x00` at t=0 moves **1097.8 Hz → 1394.7 Hz = +413.4 cents
+exactly**, and the app's NoteOn register is now 7,260 = 5,716 × 56,000/44,100, whose audible equivalent is
+5,716.2 — the hardware word law; the hardware trace's tick-0 pitch predicts/observes 1394–1396 Hz. The test
+`tests/ct_sfx_samples.cpp` (1,008 checks) pins the folded values and contains a no-fold control that names the
+−413.6/+786.4 cent errors; `tests/snes_sfx.cpp` and `tests/snes_noise_clock.cpp` stay green.
+
+**The effect also carried a second defect, the `$C8` slide.** The effect's pitch slide is *additive in the
+14-bit PITCH register* on the hardware (`countdown = L+1`, `target = P0*2^(S/12)`, constant register step —
+measured from four CT sites; Cursor's (12,+24) is +1,318 per tick) while our model's `0xA4` was a
+linear-in-semitone ramp (2 st/tick). After the fold the note START matched the hardware but the sweep lagged
+(−158 cents at tick 1, −536 at tick 3). The fix is a source-aware Player law (`PlayerOptions::
+snesAdditivePitchSlide`, set from the SOURCE family by `ui/playback.cpp`'s `applySourcePitchPolicy`, so it
+reaches monitor playback, the MCP render and the WAV export alike): for an S-DSP source the `0xA4` cue series
+is built as `units(k) = round(192*log2(1 + (2^(S/12)-1)*k/(L+1)))` at ticks `event.tick + k`, k = 1..L+1 —
+the hardware register law expressed in the model's 1/16-semitone pitch unit (≤3.1 cents quantisation); FF7/PSX
+sequences keep the old ramp byte-identically. **Verified in the canonical binary**: rendered per-tick f0
+1397.2 / 1721.5 / 2041.6 / 2368.9 / 2683.4 / 3014.8 Hz against hardware-derived expectations
+1392–1394 / 1717.7 / 2039.7 / 2361.7 / 2683.8 / 3005.8 Hz (+6.5 to −0.2 cents; the old build was −158 cents at
+tick 1); WAVs and the analysis script are in `scratch/lead/`.
+
+---
+
+## 2. Pitch modulation: the S-DSP's own law, and the 4-source-sample ceiling
+
+*(This section records the pitch-modulation round; final numbers are appended when the current measurement
+finishes.)* The previous round installed the S-DSP's PMON formula from the hardware emulator's source
+(`P = VxPITCH + (((OutX[x-1] >> 5) * VxPITCH) >> 10)`; the interpolation position then saturates at 0x7FFF) and
+made the Player wrap the 14-bit register instead of clamping it. The remaining defect is the **ceiling**: a
+reference simulation of Mesen's Step4 shows the S-DSP decodes at most ONE BRR group (4 source samples) per
+32 kHz DSP sample, so the hardware's effective advance is capped at 4 source samples/DSP sample (register
+0x4000) — a pitch register pushed above 0x4000 by PMON simply does not get faster than 4x. Our chip capped the
+*app step* at 0x7FFF, which is not the same quantity (the app's pitch is stored-rate-scaled), so PM-pushed
+voices over-advanced. Randomized comparison over (base pitch, modulator output):
+**before: p99 error 932 cents (max 1,094); after a per-voice cap of `0x4000*storedRateHz/outputRate`: p99
+3.9 cents** for a 32,000 Hz-stored row at 44,100 output. The cap is set per voice at note-on from the
+articulation's stored rate, and the PSX law keeps its old 0x4000 clip byte-identically.
+
+The measurable target is `CTSNES/999 Voice of Lavos.spc`, whose three PMON pairs (voices 1/3/5 carriers, even
+voices modulators) are captured: full-mix WAV + 128-byte DSP register file at ~9.5 kHz for 12 s, plus a
+pair-isolated recording (voices 2–7 muted by writing VxVOL/VxVOLR=0 through the MCP).
+
+**Measured results.** The PMON pairing and timing match: hardware PMON `0x2A` from t=0.083 s to 5.537 s, then
+`0x0A` → `0x02` → `0x00` by 5.584 s; the app emits the three `PitchModOn` cues on tracks/voices 1/3/5 (the same
+mask/pairing) but no `PitchModOff` (the converter emits no `$D3` sites — the app keeps PMON alive for the last
+~1 s of the song, a named residual). The cap bites exactly where predicted: pair v0→v1 writes registers
+1132..15103 and PMON pushes above 0x4000 on **25.4 % of PMON samples** (effective ceiling 16384 = 128 kHz fetch);
+pairs v2→v3 and v4→v5 never reach it.
+
+**A REAL REMAINING DEFECT, measured and named, not claimed fixed: Voice of Lavos' whole-song pitch is still
+wrong.** The app's track 1 (carrier) is pinned at the 0x3FFF app ceiling on 100 % of modulation steps while the
+hardware glides: audio-vs-hardware f0 corr 0.318, median −782 cents, p99 |error| 3,998 cents. Root cause is in
+the CT **music** `$C8` decode, not in the PM law or this round's fixes: an independent Python walk of the
+snapshot's song region (`scratch/lead/ct_spc_walk.py`) shows track 1 genuinely carries `$C8 0D 4E` (L=13,
+S=+78) then `$C8 84 F0` (L=132, S=−16), and the hardware's PITCH-register writes are a *wrapped additive
+sweep* (10345 → 14573 → 2417 → 6646 → 10875 → 15103, i.e. a per-tick step near +4228 modulo 16384) followed by
+a second downward sweep to 1280 — a scale the SFX-derived additive law at P0≈15029 does not reproduce (it
+would step by ≈96,000). The music driver's `$C8` accumulator scaling (docs/49 Q-9) therefore needs its own
+hardware fit; the four captured songs' register series are on disk for it. Until that fit, the audibly correct
+statement is: the **PM mechanism** is now exact (p99 3.9 cents randomized, cap measured on the 25.4 % of PMON
+samples where it engages), and **Voice of Lavos' decoded pitch slides** remain an open codec defect.
+
+Three further named residuals from the same measurement, not claimed fixed here: (a) the app keeps PMON alive
+for the song's last ~1 s where the hardware clears it (`0x2A`→`0x0A`→`0x02`→`0x00` at frames 334/335/337) —
+the converter emits no `$D3` sites; (b) FF6 "Strong Wind" app track 1's written-pitch span is 694 cents p-p
+against the hardware voice-1 register's 1,031 cents p-p — same direction, different range, which is the
+software vibrato-depth/lifetime item rather than the chip PM law; (c) `writePitch`'s `WrapSnes` ceiling is
+`0x3FFF` in app units where the rate-scaled value would be `0x3FFF*storedRate/outputRate` (second-order —
+~−2.6 st for a 56 kHz-stored row at 48 kHz — and masked by the larger slide defect on Lavos).
+
+---
+
+## 3. The backup / "secondary" noise: a driver feature on SNES, a real charged looping sample on PS1/PS2
+
+The user's follow-up made the trade explicit: *"there are also ARAM-updating streamed samples being used and
+the wav file in our workspace can be used to play the backup 'noise' sound that's used in FF5/FF6/CT as a
+secondary noise (because the noise clock would be reserved for SFX and this noise would be used as a secondary
+noise). If imported, it wouldn't affect our ARAM count because our output wouldn't encode it as a noise sample
+on SNES drivers like FF5/6/CT since it's a driver feature. On PS1 and PS2 though it should be used as a sample
+that eats the aram budget. And the long loop point needs to be found if used as a sample."*
+
+**The instrument.** The AKAO drivers' music noise is a resident 45-byte BRR sample (payload sha256
+`88e538cc12c650ed…`, loop at byte 27) whose CONTENTS the game CPU streams through ARAM; the S-DSP hardware
+noise generator is reserved for SFX. 8Cetra already streams the character in the Player from the user's
+reference recording; the missing half was the export trade.
+
+**The long loop point, measured.** `wave/noise2.wav` (sha256 `3a4c2629…`, 41,555 samples at 44.1 kHz mono,
+peak 30,654, rms 13,188.3) is APERIODIC noise (top autocorrelation 0.0796 at lag 7,429; ~0.01 % exact-equal
+runs), so content-continuation is not a discriminator; the wrap-step rule of docs/94 §6E is
+(|x[start]−x[end−1]| / median adjacent step; clean ≤ 2, click ≥ 4). Chosen, longest clean loop:
+**start 0, end 41,552** (3 samples trimmed to the 28-sample SPU-ADPCM block grid), **length 41,552 = 0.942222 s,
+1,484 blocks = 23,744 bytes, wrap 1,099 = 0.662 × median** (encoded seam through the real encoder 0.662 × median;
+0.682 after level matching). The next-longest candidates (starts 28/56/84/112) measure 4.81/8.50/12.33/4.27 ×
+median = clicks, so the longest representable loop is also the clean one. An earlier 30,632/41,328 candidate
+from an invalid window-content criterion is recorded and rejected (1.03 × median but 3.9× shorter). The point
+is baked with hard identity/drift checks in `tools/make_streamed_sample_table.py` and the generated header
+(`kStreamedNoiseLongLoopStartSample/EndSample/LengthSamples/Blocks/SampleBytes`).
+
+**The export trade, by target** (`play::buildStreamedSampleExportPlan`, one implementation for every writer):
+* **SNES (ff4/ff5/ff6/ct):** the exported bank is **byte-identical** to the loaded bank — the target's own
+  unmodified driver does the streaming and keeps the noise clock for SFX, so **zero sample bytes are added and
+  the ARAM budget is not charged**; the report says exactly that. Verified by a dual export of the real FF6
+  snapshot (bytes identical with and without the streamed row).
+* **PS1 (ff7 host image via `compactBankForExport` → `replaceBankInImage`; ff8; ff9) and PS2 (ffx PSF2):** the
+  exported bank carries the backup noise as **one real looping sample** — the whole reference recording,
+  44.1 kHz SPU-ADPCM, looped at the measured point — the streamed rows are redirected to it, and its exact byte
+  count is charged to the target's ARAM profile (PS1 512 KiB, PS2 2 MiB). Measured on the real CT Voice of
+  Lavos bank: sample bytes 17,472 → 41,216 (**+23,744 = 1,484 blocks × 16**), fits both budgets (7.9 % / 2.0 %);
+  the FF7 host-image splice lands at image +0x156000 with 128 records; the FFX PSF2 WD bank grows 18,432 →
+  43,008 (charge 23,744 + container padding). Reports state the trade and the charge.
+
+**A real generator bug found while measuring it.** The embedded `kStreamedNoiseReferencePcm[]` stored the WAV's
+raw BYTES one array element per byte (peak 255, rms 152.9) — that is the origin of the previous round's "the
+reference recording is very quiet" level story, not the file. It now emits signed int16 samples (rms 13,188.3),
+so the Player and the PS1/PS2 export carry the user's actual recording with ~unit gain; the level-match
+mechanism stays tested with a 1/64 quiet-reference negative control (matched to the captured row's level,
+unmatched −36.3 dB).
+
+**Verified.** `tests/streamed_samples.cpp`: 197 checks, 0 failures, including negative controls that fail on the
+old behaviour (a bank with no streamed row adds nothing; the old static 80-byte representative is not the long
+sample; the quiet-reference level control). Ten related suites green via `tools/devbuild.ps1`
+(`streamed_samples`, `snes_auto_bank`, `ffx_export`, `ffx_import`, `ff8_import`, `ff9_import`,
+`akao_bank_collections`, `akao_bank_import`, `psf_writer`, `ff5_bank`). Committed `45dd11e`.
+
+**Named limit.** The in-app ARAM meter still shows the LOADED bank (whose streamed row is the captured static
+byte count), not the export plan's added sample, so a PS1/PS2-target session's meter under-reports the exported
+charge by 23,744 bytes; the export report states the real number. Wiring the meter to the plan is a recorded
+follow-up.
+
+---
+
+## 4. The audit: all 183 captures against 8Cetra's imports
+
+**Coverage: 183/183 hardware captures and 183/183 app rows.** The hardware side polled the S-DSP register file
+from the resumed APU's first milliseconds (a `.spc` is the snapshot taken at the effect trigger, so a settle
+window would discard a short effect's note; `--from-t0`), one headless Mesen instance per capture, with the
+launcher's own pid recorded and a port-must-be-free precondition before launch. The app side opened every row
+through the shipped `--rom <CT.sfc> --snes-sfx <row>` path and read `akseq_status` / `akseq_track` /
+`akseq_cue_log` (the app's own played pitch and PITCH registers) / `akseq_render` + RMS analysis.
+
+**Verdicts (machine table: `scratch/ctsfx/audit/REPORT.md`, `audit_183.json`, `_summary.json`):**
+
+| verdict | count |
+|---|---|
+| MATCH | 22 |
+| MATCH-WITH-SCOPE-NOTE | 160 |
+| **MISMATCH** | **0** |
+| NOT-MEASURED | 1 (`0xAD`: probe socket reset on three attempts — named, never counted as a match) |
+| EXCLUDED | 0 (the 2005 pack's old id-mismatches are resolved by the measured attribution window: the live `dp $8E` timeline plus the next-effect boundary) |
+
+**Independent decode checks, not scored by the hardware verdicts:** 183/183 open as `SNES AKAO V4` / driver
+`ct` with the CT resident-SFX bank; app sequence loops **53 = the cartridge's 53 infinite `$E2` loops, zero set
+differences**; track count equals the cartridge's effect-stream count for every one; 66 effects are
+pitch-scored on their first note — **max |error| 59.4 cents, median 1.3 cents**; no hardware voice ever sounded
+a DIR slot the effect's programs do not select. The scope notes are causes, not fudges: 105 `$C8` slide effects
+(note START scored, glide is the Player model item — now implemented and verified on Cursor), 104 use the
+S-DSP noise generator (compared via NON/NoiseOn rather than SRCN), 9 the PWM slot 16 (served by the synthesised
+program-16 row), 7 per-song sample slots 32/33/34/38 (outside the resident bank), 5 first-register
+mid-phrase/vibrato cases (recorded, not scored), 3 startup SRCN transients, 2 loops whose own content has rests
+(`0xA0` Typing, `0xA7` Enemy sleeping).
+
+**The one remaining song defect, named.** Voice of Lavos' music `$C8` slides are additive in the 14-bit
+register like the SFX ones, but the music handler's scaling/countdown is not the SFX law: measured
+`C8 0D 4E` (L=13, S=+78) steps **+4228/tick mod 16384 for 5 steps** (SFX law predicts +66,141 and 14 steps),
+and `C8 84 F0` (L=132, S=−16) steps **−252/tick for ~59 steps** (SFX law −68.16); the two ratios (0.064 and
+3.70) are not one constant, so no single scale factor explains it. Named follow-up: disassemble the CT music
+`$C8` ramp routine (handler ARAM `$17F2` and its per-tick pitch update), emulate its 16-bit arithmetic against
+the raw series saved in `scratch/ctsfx/audit/lavos_music_c8.json`, and only then convert it — a guessed
+conversion would corrupt every CT song's slides.
+
+---
+
+## 5. Verification and limits
+
+* **The binary the user runs.** All app-side claims were verified in the canonical tree (`build-ui`), which was
+  fully built (`tools/devbuild.ps1 -All`, exit 0) and re-linked from this source; the packaged build is made in
+  the same round with `tools/package_dist.ps1 -BuildDir build-ui`.
+* **Full suite:** `ctest --test-dir build-ui` — **156/156 tests passed**, including every `gate_` test. CLI
+  selftests: `tools/selftests_all.ps1 -BuildDir build-ui` — **16 run, 0 failed, 0 skipped**, and
+  `--ui-strings` resolves in **en and ja** (`--locale en|ja --ui-strings`).
+* **Every fix carries a check that fails on the pre-fix behaviour:** the fold (`ct_sfx_samples`' no-fold control
+  names −413.6/+786.4 cents), the PM cap (the randomized 932-cent p99 case and a render-path 128-vs-179 sample
+  check), the slide law (Cursor's tick-1 1717.7 Hz expectation, the old 1567 Hz rejected), the export trade
+  (`streamed_samples` no-stream / static-representative / quiet-reference controls).
+* **Two independent witnesses for the Cursor fix:** the Lead's canonical-binary render
+  (1397.2/1721.5/2041.6/2368.9/2683.4/3014.8 Hz) and ct-sfx's build-verify render (tick 1 1722.0, tick 2
+  2038.0, tick 3 2366.0, tick 4 2682.0, tick 5 3010.0, tick 6 3338.0 Hz) both within 0.5 cents of each other
+  and within +6.5/−1.4 cents of the hardware-derived vector.
+* **Measurement artifacts are gitignored:** `scratch/ctsfx/audit/` (183 hardware traces + app rows + REPORT +
+  `lavos_music_c8.json`), `scratch/ctsfx/pm/` (Mesen reference simulator, captures, REPORT), `scratch/ctsfx/noise/`
+  (loop measurement, REPORT), `scratch/lead/baseline/` (before/after WAVs + per-tick f0 script). The committed
+  tools are `tools/mesen_sfx_loop_probe.py` (from-t0 / slim / own-instance guards) and
+  `tools/sfx_loop_compare.py` (cue-log pitch capture, 183-row sweep), `tools/make_ct_sfx_samples.py` and
+  `tools/make_streamed_sample_table.py`.
+* **Named limits:** Voice of Lavos' music `$C8` law and the PMON-off lifetime are §2's open items; the ARAM
+  meter shows the loaded bank rather than the export plan's added sample (§3); per-song sample slots
+  32/33/34/38 remain outside the resident bank (docs/131/132); the audit's scope notes in §4 are causes, not
+  matches.

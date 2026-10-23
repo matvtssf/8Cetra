@@ -222,7 +222,8 @@ def seconds_to_frames(seconds):
 # one probe
 # ----------------------------------------------------------------------------------------------------
 
-def probe_live(mcp, spc_path, rom_path, seconds, transient, poll_interval, watch_aram, id_window=True):
+def probe_live(mcp, spc_path, rom_path, seconds, transient, poll_interval, watch_aram, id_window=True,
+               from_t0=False, slim=False):
     """Probe one already-loaded .spc. Returns the evidence dict (also written by the caller)."""
     started = time.time()
     file_aram, file_dsp = read_spc(spc_path)
@@ -235,6 +236,18 @@ def probe_live(mcp, spc_path, rom_path, seconds, transient, poll_interval, watch
     # ---- 1. state and identity, read as early as possible ------------------------------------------
     state0 = mcp.state()
     live_dsp = mcp.dsp()
+    if from_t0:
+        # THE TIME-CRITICAL OBSERVATION: a .spc snapshot that was taken at an effect's trigger keys the note
+        # on when the APU resumes, so for a short effect the first milliseconds are the only evidence. This
+        # record is taken before the ARAM identity reads and before any settle sleep.
+        evidence["first_observation"] = {
+            "state": state0, "dsp": live_dsp.hex(),
+            "kon": live_dsp[DSP_GLOBAL["KON"]], "koff": live_dsp[DSP_GLOBAL["KOFF"]],
+            "endx": live_dsp[DSP_GLOBAL["ENDX"]], "dir": live_dsp[DSP_GLOBAL["DIR"]],
+            "voices": [{"srcn": live_dsp[v * 0x10 + VOICE_REG["SRCN"]],
+                        "pitch": (live_dsp[v * 0x10 + VOICE_REG["PITCHL"]] |
+                                  (live_dsp[v * 0x10 + VOICE_REG["PITCHH"]] << 8)) & 0x3FFF,
+                        "envx": live_dsp[v * 0x10 + VOICE_REG["ENVX"]]} for v in range(8)]}
     dir_page = live_dsp[DSP_GLOBAL["DIR"]] << 8
     live_dir = mcp.read_aram(dir_page, 1024)
     live_dp = mcp.read_aram(0x00, 0x100)
@@ -283,6 +296,21 @@ def probe_live(mcp, spc_path, rom_path, seconds, transient, poll_interval, watch
             ident["samples_rom_match_bytes"] = _common_prefix(live_samples, rom[CT_SAMPLES_ROM:CT_SAMPLES_ROM + CT_SAMPLES_SIZE])
         ident["aram_table_equals_file"] = live_table == file_aram[CT_TABLE_ARAM:CT_TABLE_ARAM + 0x400]
         ident["aram_samples_equals_file"] = live_samples == file_aram[CT_SAMPLES_ARAM:CT_SAMPLES_ARAM + CT_SAMPLES_SIZE]
+        # OWN-INSTANCE GUARD. A port that another agent's Mesen holds can accept this probe's socket; that
+        # produced a trace of 999 Voice of Lavos recorded as 08.spc once. The pre-launch free-port check is
+        # the real guard (launch_probe refuses a busy port); these two fields are the evidence that the
+        # instance this probe reached was running THIS capture's snapshot state, and the audit joins on them.
+        ident["live_dp_effect_id_equals_file"] = (
+            len(live_dp) > 0x8E and live_dp[0x8E] == file_aram[0x8E])
+        ident["live_dp_cursor0_equals_file"] = (
+            len(live_dp) > 0x1F and (live_dp[0x1E] | (live_dp[0x1F] << 8)) ==
+            (file_aram[0x1E] | (file_aram[0x1F] << 8)))
+        if len(live_dp) > 0x8E and live_dp[0x8E] != file_aram[0x8E]:
+            # NOT a failure by itself: the 2005 pack has captures whose driver had already advanced (e.g.
+            # 0A.spc runs effect 0x41) and those are excluded as capture attribution, not as transport
+            # failure. The field is recorded so the comparison can exclude them with a named reason.
+            ident["dp_id_mismatch_note"] = ("live dp $8E differs from the capture's own id: attribute the "
+                                            "trace to the live id, not the filename, or exclude the capture")
     # The DIR-page identity check is a CT-bank check: in CT every capture must carry the same page as the
     # file. FF4/FF6 captures run with --no-aram and the still-running drivers legitimately moved their DIR
     # pages, so there the difference is recorded but does not fail the probe.
@@ -310,7 +338,8 @@ def probe_live(mcp, spc_path, rom_path, seconds, transient, poll_interval, watch
     static["file_dir_slots_0_31"] = {str(k): v for k, v in sorted(slots_live.items())}
 
     # ---- 3. the watch ------------------------------------------------------------------------------
-    time.sleep(transient)
+    if not from_t0:
+        time.sleep(transient)
     watch = evidence["watch"]
     watch["polls"] = []
     watch["dp_samples"] = []
@@ -318,6 +347,8 @@ def probe_live(mcp, spc_path, rom_path, seconds, transient, poll_interval, watch
     end = watch["t0"] + seconds
     polls = watch["polls"]
     dp_samples = watch["dp_samples"]
+    last_register_file = None
+    raw_polls = 0
     while time.time() < end:
         poll_started = time.time()
         try:
@@ -346,7 +377,15 @@ def probe_live(mcp, spc_path, rom_path, seconds, transient, poll_interval, watch
                     "envx": dsp[base + VOICE_REG["ENVX"]], "outx": dsp[base + VOICE_REG["OUTX"]],
                     "voll": dsp[base + VOICE_REG["VOLL"]], "volr": dsp[base + VOICE_REG["VOLR"]],
                 })
-            polls.append(poll)
+            raw_polls += 1
+            if slim:
+                # A COMPACT CHANGE LOG: one record per CHANGED 128-byte register file, so a long batch is
+                # megabytes instead of gigabytes while every pitch/envelope/loop transition is kept verbatim.
+                if dsp != last_register_file:
+                    polls.append(poll)
+                    last_register_file = dsp
+            else:
+                polls.append(poll)
             # The direct page carries the driver's live effect id and cursors (HANDOFF.md section A). Sample
             # it a few times per watch: the driver can finish one effect and start another while the trace
             # runs, and a classification is only about this capture's effect if the id did not move.
@@ -366,6 +405,7 @@ def probe_live(mcp, spc_path, rom_path, seconds, transient, poll_interval, watch
                                         "polls_completed": len(polls)}
             break
         time.sleep(poll_interval)
+    watch["raw_polls"] = raw_polls
     watch["t1"] = time.time()
     watch["duration_s"] = round(watch["t1"] - watch["t0"], 3)
     framed = [poll["frame"] for poll in polls if poll["frame"] is not None]
@@ -430,8 +470,9 @@ def probe_live(mcp, spc_path, rom_path, seconds, transient, poll_interval, watch
     sounding_polls = sum(1 for poll in polls if any(voice["envx"] for voice in poll["voices"]))
     evidence["sounding_polls"] = sounding_polls
     evidence["probe_valid"] = True
-    if len(polls) < 50:
-        failures.append("PROBE-FAILED: only %d DSP polls (need 50); no classification accepted" % len(polls))
+    if watch.get("raw_polls", len(polls)) < 50:
+        failures.append("PROBE-FAILED: only %d DSP polls (need 50); no classification accepted" %
+                        watch.get("raw_polls", len(polls)))
         evidence["probe_valid"] = False
     if sounding_polls == 0:
         failures.append("PROBE-FAILED: no voice ever sounded after the transient; nothing to classify")
@@ -677,9 +718,99 @@ def wait_port_open(port, deadline):
     return False
 
 
+def find_own_mesen_pid(spc_path):
+    """The pid of the headless Mesen this probe started for `spc_path` (unique command line, Mesen.exe only).
+
+    The launch path below only ever starts an instance when the port was free, so a Mesen whose command line
+    names exactly this .spc file is the one this tool started. Used instead of blocking on the launcher's
+    stdout pipe, which the detached child inherits (measured: reading it waits for the watcher to stop Mesen).
+    """
+    script = ("Get-CimInstance Win32_Process | Where-Object { $_.Name -eq 'Mesen.exe' -and "
+              "$_.CommandLine -like '*%s*' } | Select-Object -ExpandProperty ProcessId" % spc_path)
+    found = subprocess.run(["pwsh", "-NoProfile", "-NonInteractive", "-Command", script],
+                           capture_output=True, text=True, timeout=30, cwd=REPO).stdout.split()
+    return int(found[0]) if found else None
+
+
+def stop_own_mesen(spc_path):
+    """Stop the Mesen this probe started for `spc_path`, re-checking the process name first."""
+    pid = find_own_mesen_pid(spc_path)
+    if pid is None:
+        return None
+    script = ("$p = Get-Process -Id %d -ErrorAction SilentlyContinue; "
+              "if ($p -and $p.ProcessName -eq 'Mesen') { Stop-Process -Id %d -Force; 'stopped' } else { 'gone' }"
+              % (pid, pid))
+    subprocess.run(["pwsh", "-NoProfile", "-NonInteractive", "-Command", script],
+                   capture_output=True, text=True, timeout=30, cwd=REPO)
+    return pid
+
+
 def launch_probe(spc_path, rom_path, launcher, port, timeout_seconds, seconds, transient,
-                 poll_interval, watch_aram, id_window=True):
-    """Launch one headless Mesen through the launcher, probe it, close the socket, let the watcher stop it."""
+                 poll_interval, watch_aram, id_window=True, from_t0=False, slim=False,
+                 stop_after_probe=False):
+    """Launch one headless Mesen through the launcher, probe it, close the socket, stop only our own pid.
+
+    TWO LAUNCH PATHS.
+      * default (settled): the launcher is run to completion, its READY line parsed for the pid, then the
+        probe connects -- correct for a multi-second window where the first second is discarded anyway;
+      * from_t0: the port must be free, then the launcher runs asynchronously and this function connects the
+        moment the port accepts, so the probe polls the S-DSP from the resumed APU's first milliseconds. The
+        pid is found afterwards by the process table (see find_own_mesen_pid); stop_after_probe stops it at
+        once instead of waiting for the launcher's watcher (the launcher documents that manual stop).
+    """
+    if from_t0:
+        if not wait_port_free(port, time.time() + 120.0):
+            raise RuntimeError("port %d stayed busy for 120 s; no probe attempted" % port)
+        command = ["pwsh", "-NoProfile", "-NonInteractive", "-File", launcher,
+                   "-Rom", spc_path, "-TimeoutSeconds", str(timeout_seconds), "-NoAudio"]
+        handle = subprocess.Popen(command, cwd=REPO, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                  text=True)
+        mcp = None
+        deadline = time.time() + 45.0
+        while time.time() < deadline:
+            if port_is_open(port):
+                try:
+                    mcp = Mcp(port)
+                    break
+                except OSError:
+                    pass
+            if handle.poll() is not None and not port_is_open(port):
+                output = handle.stdout.read() if handle.stdout else ""
+                raise RuntimeError("launcher exited %d before an MCP socket answered: %s" %
+                                   (handle.returncode, output.strip()[-800:]))
+            time.sleep(0.02)
+        if mcp is None:
+            raise RuntimeError("no MCP socket on port %d within 45 s of launch" % port)
+        evidence = None
+        error = None
+        try:
+            # One readiness RPC, because a listening socket can accept before the fork answers (measured).
+            for _ in range(200):
+                try:
+                    if mcp.state():
+                        break
+                except OSError:
+                    time.sleep(0.01)
+            evidence = probe_live(mcp, spc_path, rom_path, seconds, transient, poll_interval, watch_aram,
+                                  id_window=id_window, from_t0=True, slim=slim)
+        except Exception as exc:  # noqa: BLE001
+            error = "%s: %s" % (type(exc).__name__, exc)
+        finally:
+            if mcp is not None:
+                mcp.close()
+            pid = find_own_mesen_pid(spc_path)
+            if stop_after_probe:
+                stop_own_mesen(spc_path)
+            if evidence is not None:
+                evidence["pid"] = pid
+                evidence["stopped_own_instance"] = bool(stop_after_probe)
+        if not stop_after_probe:
+            wait_port_free(port, time.time() + timeout_seconds + 60)
+        else:
+            wait_port_free(port, time.time() + 30)
+        if error:
+            raise RuntimeError(error)
+        return evidence
     command = ["pwsh", "-NoProfile", "-NonInteractive", "-File", launcher,
                "-Rom", spc_path, "-TimeoutSeconds", str(timeout_seconds), "-NoAudio"]
     completed = subprocess.run(command, capture_output=True, text=True, cwd=REPO, timeout=timeout_seconds + 60)
@@ -701,7 +832,7 @@ def launch_probe(spc_path, rom_path, launcher, port, timeout_seconds, seconds, t
     try:
         mcp = Mcp(port)
         evidence = probe_live(mcp, spc_path, rom_path, seconds, transient, poll_interval, watch_aram,
-                              id_window=id_window)
+                              id_window=id_window, from_t0=from_t0, slim=slim)
         evidence["pid"] = pid
         evidence["launch_stdout_tail"] = completed.stdout.strip().splitlines()[-3:]
     except Exception as exc:  # noqa: BLE001 - a failed probe is data, not a crash of the batch
@@ -776,6 +907,14 @@ def main():
                              "--out/_all_summary.json (for citing a multi-batch run)")
     parser.add_argument("--no-aram", action="store_true",
                         help="skip the CT bank/table/sample identity reads (for FF4/FF5/FF6 captures)")
+    parser.add_argument("--from-t0", dest="from_t0", action="store_true",
+                        help="connect at once, poll the S-DSP before any ARAM read, and skip the load settle: "
+                             "for a short effect whose note is pending at the snapshot (Cursor selection)")
+    parser.add_argument("--slim", action="store_true",
+                        help="store only changed DSP register states (compact logs for audits)")
+    parser.add_argument("--stop-after-probe", action="store_true",
+                        help="with --from-t0: stop the instance this run started (pid verified: Mesen.exe and "
+                             "this .spc's command line) instead of waiting for the launcher's watcher")
     parser.add_argument("--no-id-window", dest="id_window", action="store_false",
                         help="classify the whole watch: for FF4/FF6 captures, whose drivers have no CT-style "
                              "dp $8E effect id (attributing by it would invent one)")
@@ -840,7 +979,7 @@ def main():
     if not chosen:
         print("mesen_sfx_loop_probe: no .spc files matched in %s" % batch_dir, file=sys.stderr)
         return 2
-    timeout_seconds = args.timeout or int(5 + args.transient + args.seconds + 4)
+    timeout_seconds = args.timeout or int(5 + (0.0 if args.from_t0 else args.transient) + args.seconds + 4)
     print("mesen_sfx_loop_probe: batch %d file(s) from %s; mesen bound %ds each" % (len(chosen), batch_dir, timeout_seconds))
     failures = 0
     for index, spc_path in enumerate(chosen, 1):
@@ -855,7 +994,8 @@ def main():
             try:
                 candidate = launch_probe(spc_path, rom_path, args.launcher, args.port, timeout_seconds,
                                          args.seconds, args.transient, args.poll, not args.no_aram,
-                                         id_window=args.id_window)
+                                         id_window=args.id_window, from_t0=args.from_t0, slim=args.slim,
+                                         stop_after_probe=args.stop_after_probe)
             except Exception as exc:  # noqa: BLE001
                 # The MCP fork occasionally accepts the launcher's readiness connection and then does not
                 # serve ours (measured); a relaunch is cheaper than losing the file.
