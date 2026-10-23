@@ -816,6 +816,62 @@ base::Result<akseq::codec::akao::Sequence> ff4DecodeRomSoundEffect(
   base::Result<akseq::codec::akao::Sequence> decoded =
       decodeSpcToFf7(spc, ff4Options(sfxDecodeOptions(options)));
   if (!decoded.ok()) return decoded;
+  // ---- `$D6` IS A PITCH ENVELOPE, AND SOUND EFFECTS USE THE DRIVER'S SFX PATH ----
+  //
+  // The static decoder treats the synthetic snapshot's streams as music tracks, so `$D6`'s third operand
+  // (the pitch-envelope amplitude) was being written to the model as a signed semitone count. For effect
+  // 108 that operand is `$80` (128), which the model played as a -128-semitone dive per note: the user's
+  // "the one from our app is just a mess". The driver does NOT read it as a semitone count. Its key-on
+  // pitch-envelope code ($0AB3-$0B14, annotated in the FF4 disassembly) converts the amplitude into a
+  // period DEPTH, and the tick update ($1166-$11B2) accumulates it linearly: at n ticks the period
+  // offset is n * operand2 / 65536 * depth, reaching `depth` at the length (operand2) ticks. The
+  // A4 model is a linear semitone ramp, so the equivalent endpoint is
+  //     S = (12/ln2) * (length^2 / 65536) * depthFraction
+  // which for effect 108's 255-tick, depth~1 envelope is about +17 semitones. That reproduces the
+  // driver's early slope instead of a -128 dive. Songs keep the decoder's existing music-path handling:
+  // this rewrite is applied only in the EFFECT decode path.
+  {
+    const auto sfxDepthFraction = [](std::uint8_t amplitude) -> double {
+      constexpr double kBase = 4096.0;
+      double p = kBase;
+      std::uint16_t acc = amplitude;
+      if (amplitude == 0) return 0.0;
+      std::uint8_t remainder = 0;
+      if ((amplitude & 0x80u) != 0) {  // negative amplitude: shift the period down (pitch up)
+        while (true) {
+          p = std::floor(p / 2.0);
+          acc = static_cast<std::uint16_t>(acc + 0x0C);
+          if (acc > 0xFF) break;
+          if (p < 1.0) break;
+        }
+        remainder = static_cast<std::uint8_t>(acc & 0xFF);
+      } else {  // positive amplitude: shift up (pitch down)
+        std::uint16_t a = amplitude;
+        while (a >= 12) {
+          p *= 2.0;
+          a = static_cast<std::uint16_t>(a - 12);
+        }
+        remainder = static_cast<std::uint8_t>(a & 0xFF);
+      }
+      const double target = p + (p / 12.0) * static_cast<double>(remainder);
+      return std::clamp(std::abs(kBase - target) / kBase, 0.0, 1.0);
+    };
+    for (auto& track : decoded.value.tracks) {
+      for (auto& e : track.events) {
+        if (e.opcode != 0xA4) continue;
+        const int length = e.raw[0] == 0 ? 256 : static_cast<int>(e.raw[0]);
+        const double depth = sfxDepthFraction(e.raw[1]);
+        const double magnitude =
+            (12.0 / std::log(2.0)) * (static_cast<double>(length) * length / 65536.0) * depth;
+        int semitones = static_cast<int>(std::lround(magnitude));
+        if ((e.raw[1] & 0x80u) == 0) semitones = -semitones;  // positive amplitude = pitch down
+        semitones = std::clamp(semitones, -24, 24);
+        e.raw[1] = static_cast<std::uint8_t>(static_cast<std::int8_t>(semitones));
+        e.signedOperand = semitones;
+        e.operand = semitones;
+      }
+    }
+  }
   decoded.value.diagnostics.push_back(
       "sound effect " + sfxTitle(found->index) +
       ": decoded from the resident FF4 effect bank at ARAM $B300 (ROM 0x022258), table at ROM "

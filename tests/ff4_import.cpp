@@ -56,6 +56,7 @@
 #include "akseq/codec/akao/akao_encode.h"
 #include "akseq/codec/akao/akao_seq.h"
 #include "akseq/codec/snes/akao_snes_v1.h"
+#include "akseq/codec/snes/akao_snes_import_driver.h"
 #include "akseq/edit/effect_lanes.h"
 #include "akseq/play/akao_bank.h"
 #include "akseq/play/lfo_forms.h"  // LfoForm: the emitted shape's loop length is part of the rate law
@@ -2856,6 +2857,47 @@ int main() {
       AKSEQ_CHECK_EQ(slidesOffNotes, std::size_t{0});
       AKSEQ_CHECK_EQ(encodeFailures, std::size_t{0});
       AKSEQ_CHECK_EQ(tickOrOperandMismatches, std::size_t{0});
+    }
+  }
+
+  // =============================================================================================
+  // [last] SOUND EFFECT `$D6` IS THE DRIVER'S PITCH ENVELOPE, NOT A SIGNED SEMITONE COUNT.
+  //
+  // The user, after the raw-SPC extraction was fixed: "the one from our app is just a mess". Effect 108
+  // (Sound Effect 6C) writes `$D6 03 FF 80`; the effect decoder used to hand the model `80` as a signed
+  // semitone count, i.e. a -128-semitone dive on every note. The driver's SFX pitch-envelope path turns
+  // the amplitude into a period depth and accumulates it linearly, which for a 255-tick envelope is about
+  // +17 semitones of slope. This pins the effect path: every slide is a small POSITIVE ramp, none is the
+  // old -128, and the song import path above is untouched (its own checks still run).
+  // =============================================================================================
+  if (const std::string effectRomPath = findFf4Rom(); !effectRomPath.empty()) {
+    const std::vector<std::uint8_t> effectRom = readAll(effectRomPath);
+    const auto* effectDriver = akseq::codec::snes::akaoSnesDriverForRom(effectRom);
+    if (effectDriver != nullptr && effectDriver->decodeRomSoundEffect != nullptr) {
+      akseq::codec::snes::SnesImportOptions effectOptions{};
+      effectOptions.reverbType = 7;
+      effectOptions.convertSwellsToExpressionFade = true;
+      const auto effect = effectDriver->decodeRomSoundEffect(effectRom, 108, effectOptions);
+      AKSEQ_CHECK(effect.ok());
+      if (effect.ok()) {
+        int slides = 0;
+        int positive = 0;
+        int oldDive = 0;
+        for (const auto& track : effect.value.tracks) {
+          for (const auto& e : track.events) {
+            if (e.opcode != 0xA4) continue;
+            ++slides;
+            const int semitones = static_cast<std::int8_t>(e.raw[1]);
+            if (semitones > 0 && semitones <= 24) ++positive;
+            if (semitones == -128) ++oldDive;
+          }
+        }
+        std::printf("  effect 108: %d pitch-envelope slide(s), %d positive ramps, %d old -128 dive(s)\n",
+                    slides, positive, oldDive);
+        AKSEQ_CHECK(slides > 10);
+        AKSEQ_CHECK_EQ(positive, slides);
+        AKSEQ_CHECK_EQ(oldDive, 0);
+      }
     }
   }
 
