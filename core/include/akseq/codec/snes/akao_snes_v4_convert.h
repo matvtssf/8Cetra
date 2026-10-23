@@ -404,6 +404,15 @@ struct Ff6ConvertOptions {
   // supplies nothing -- including every FF6 caller -- is unchanged.
   std::array<Ff6CtSlotEnvelope, kFf6CtSlotCount> ctSlotEnvelopes{};
 
+  // CHRONO TRIGGER'S PER-PROGRAM PITCH TUNING WORDS, keyed by the `$DC` operand (an S-DSP SRCN slot).
+  // The `.spc` route fills it from the loaded snapshot's own ARAM `$1F00` page inside
+  // `decodeFf6AramSongToFf7`; it is what the driver's pitch-target routine (`$06BD`) reads as
+  // `$F380+X`/`$F381+X`, i.e. the two bytes that scale a note's pitch-table entry. Without it the driver's
+  // own slide targets cannot be computed, so `ff6AnnotateCtDriverPitchSlides` does nothing and the
+  // converter keeps its historical semitone-ratio model for slides.
+  std::array<std::uint16_t, kFf6CtSlotCount> ctProgramTuning{};
+  bool haveCtProgramTuning = false;
+
   // THE TWO PATHS. False = CONVERT (carry FF6's LFO across, converted). True = ARRANGE (discard the FF6
   // LFO and use FF7's default vibrato, and map onto FF7's own samples).
   bool arrange = false;
@@ -510,6 +519,22 @@ struct Ff6ConvertCensus {
 
 [[nodiscard]] base::Result<akseq::codec::akao::Sequence> convertFf6SongToFf7(
     const Ff6Song& song, const Ff6ConvertOptions& options = {});
+
+// CHRONO TRIGGER'S `$C8` SLIDE TARGETS, COMPUTED BY THE DRIVER'S OWN ARITHMETIC.
+//
+// The V4-CT pitch-target routine (ARAM `$06BD`, ported as `ff6PitchTargetRoutine` in `akao_snes_v4.h`) turns
+// a virtual note number into a 16-bit pitch position through the driver's pitch table, its per-program
+// tuning word and a shift that WRAPS in sixteen bits. A `0xA4` slide can only say "by N semitones", which
+// cannot express a wrapped target (Lavos' `C8 0D 4E`, +78: the driver aims at 64,256 where the ratio model
+// aims at ~457,600). This walks the converted sequence track by track — following its notes (the slide's
+// origin is the note's pitch position), its program changes (which select the tuning word) and its
+// `0xA4` slides (which accumulate on the driver's virtual-note cell) — and fills
+// `Sequence::driverPitchSlides` so the Player can emit the driver's own trajectory.
+//
+// Does nothing (returns 0) unless `options.haveCtProgramTuning`; the caller (`decodeFf6AramSongToFf7`) fills
+// that from the snapshot's ARAM. Returns the number of slides annotated.
+[[nodiscard]] std::size_t ff6AnnotateCtDriverPitchSlides(akseq::codec::akao::Sequence& sequence,
+                                                         const Ff6ConvertOptions& options);
 
 // --- exposed for tests -----------------------------------------------------------------------
 

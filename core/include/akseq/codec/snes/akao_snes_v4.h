@@ -239,6 +239,13 @@ inline constexpr bool kFf6Index12IsTie = true;
 // silent carry-over from FF4 — a wrong octave origin transposes every track by whole octaves.
 inline constexpr int kFf6OctaveStartDefault = 6;
 
+// THE DRIVER'S OWN NOTE-INDEX OFFSET, measured: the note-on path at ARAM `$0547` computes
+// `$F3A1+X = note + transpose + cell - 10` (`SETC; SBC A,#$0A` at `$0552`), and the decoded model's absolute
+// note key is `note + transpose`, so the driver's pitch-table index for a model key `K` is `K - 10`. This is
+// what the `$C8` slide target routine (`$06BD`) receives as its virtual note. Verified on Voice of Lavos:
+// decoded key 69 -> driver virtual note 59 -> measured pitch position 5056 (docs/94 section 6C2).
+inline constexpr int kFf6DriverNoteOffset = 10;
+
 // Loop nesting, per track. docs/49 section 4 gives `$E2`/`$E3` a counted loop, and VGMTrans' V4 model
 // nests it four deep; the depth is used as a BOUND rather than as a claim.
 inline constexpr int kFf6LoopLevelMax = 4;

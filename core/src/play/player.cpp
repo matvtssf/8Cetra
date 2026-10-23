@@ -668,6 +668,11 @@ Player::Player(const Sequence& sequence, const PlayerOptions& options) {
 
   cues_.reserve(sequence.tracks.size() * 64);
 
+  // THE SOURCE DRIVER'S OWN SLIDE TRAJECTORIES, when the decoder recorded any (see
+  // `akai::DriverPitchSlide` and `snesDriverSlideSeries`). Empty for every AKAO/PSX/NES source, so the
+  // `0xA4` path below is unchanged for them.
+  const auto& driverSlides = sequence.driverPitchSlides;
+
   // Where each track's currently-sounding note will be stopped, so a tie can move it later. One
   // entry per track; a value past the end of cues_ means "nothing pending", which is also the state
   // after a tie that had no note to extend.
@@ -1047,6 +1052,31 @@ Player::Player(const Sequence& sequence, const PlayerOptions& options) {
           const int semitones = static_cast<int>(static_cast<std::int8_t>(e.raw[1]));
           const int target = start + semitones * 16;
           if (snesAdditivePitchSlide_) {
+            // THE DRIVER'S OWN TRAJECTORY, WHEN THE DECODER RECORDED ONE (docs/94 section 6C2). Its target is
+            // computed through the driver's pitch table with a 16-bit shift that WRAPS, so it is not
+            // `P0*2^(S/12)`: for Voice of Lavos' `C8 0D 4E` (+78) the driver aims at 64,256 where the ratio
+            // model aims at ~457,600. Reproduce the driver's register-space ramp instead; the write side
+            // masks the 14-bit register (`writePitch`'s WrapSnes path).
+            const akseq::codec::akao::DriverPitchSlide* driverSlide = nullptr;
+            for (const auto& candidate : driverSlides) {
+              if (candidate.track == t && candidate.tick == e.tick && candidate.length == e.raw[0]) {
+                driverSlide = &candidate;
+                break;
+              }
+            }
+            if (driverSlide != nullptr && driverSlide->base > 0) {
+              const std::vector<std::int32_t> driverSeries =
+                  snesDriverSlideSeries(driverSlide->base, driverSlide->from, driverSlide->to,
+                                        static_cast<int>(driverSlide->length));
+              for (std::size_t k = 0; k < driverSeries.size(); ++k) {
+                cues_.push_back(Cue{frameOf(e.tick + static_cast<std::int32_t>(k + 1)),
+                                    CueKind::PitchSlide, track, driverSeries[k], 0});
+              }
+              pitchSlideOfTrack[t] =
+                  driverSeries.empty() ? start : driverSeries.back();
+              slideCuedOnTrack[t] = true;
+              break;
+            }
             // THE S-DSP DRIVER'S `$C8` SHAPE, MEASURED RATHER THAN ASSUMED. The cartridge adds a CONSTANT
             // amount to the 14-bit pitch register on each of L+1 driver ticks (`pitch(k) = floor(P0 +
             // k*(target-P0)/(L+1))`, target = P0*2^(S/12)), which is geometric in time; this model's
@@ -1862,14 +1892,23 @@ void Player::applyModulation(std::uint64_t frame) noexcept {
     const auto writePitch = [this](chip::spu::Voice& target, std::uint16_t base, double pitchRatio) {
       const double pitched = static_cast<double>(base) * pitchRatio;
       if (pitchRange_ == PitchRange::WrapSnes) {
-        // THE 14-BIT REGISTER'S CEILING, NOT ITS WRAP. The S-DSP does mask a 16-bit write to 14 bits, but
-        // the hardware traces for the songs that matter here never reach the mask: `999 Voice of Lavos`'
-        // carrier stays at 1132..15103 and effect 0x00's sweep at 1009..13620, both inside 0x3FFF. Masking an
-        // OVER-RANGE model value therefore invents a discontinuity the hardware does not have - the user heard
-        // it as "the cursor sample ... sounds like the sample pitch wraps again". The ceiling is the addressable
-        // limit; the converter bounds the CT `$C8` slides so a decoded operand cannot drive a normal song into it.
-        target.pitch = static_cast<std::uint16_t>(
-            std::clamp(pitched, 1.0, static_cast<double>(0x3FFF)));
+        // THE 14-BIT REGISTER'S WRAP, in this model's pitch units. The S-DSP stores the driver's 16-bit pitch
+        // position MASKED to 14 bits, so an over-range slide cycles on hardware instead of stopping. This
+        // model's pitch unit is the register scaled by the sample's stored rate (`P = V * storedRate /
+        // outputRate`), so the mask's modulus in these units is `0x4000 * storedRate/outputRate` -- which is
+        // exactly `voice.stepLimit`, set at key-on by `applyVoiceStepLimit`. Using the raw 0x3FFF here was a
+        // dimension error: it masks a 56000-Hz-stored row 1.27x too early, and with the driver's real target
+        // (Lavos' 64,256) the ramp must wrap, not clamp. A missing limit keeps the old ceiling as a fallback.
+        const double modulus = static_cast<double>(target.stepLimit);
+        if (modulus > 1.0) {
+          double wrapped = std::fmod(pitched, modulus);
+          if (wrapped < 0.0) wrapped += modulus;
+          if (wrapped < 1.0) wrapped = 1.0;
+          target.pitch = static_cast<std::uint16_t>(std::clamp(wrapped, 1.0, 65535.0));
+        } else {
+          target.pitch = static_cast<std::uint16_t>(
+              std::clamp(pitched, 1.0, static_cast<double>(0x3FFF)));
+        }
       } else {
         target.pitch = static_cast<std::uint16_t>(std::clamp(pitched, 1.0, 65535.0));
       }

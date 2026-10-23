@@ -3287,6 +3287,62 @@ void ctPitchModulationPairing() {
             std::to_string(pairsNamed) + " pair(s), " + std::to_string(warnings) + " warning(s)");
 }
 
+// =============================================================================================
+// THE DRIVER'S OWN `$C8` SLIDE TARGETS, RECORDED BY THE DECODER (docs/94 section 6C2).
+//
+// Voice of Lavos is the song the user named. Its track 1 carries `C8 0D 4E` (L=13, +78) and, later and with
+// no note in between, `C8 84 F0` (L=132, −16). The driver computes each target through its pitch-target
+// routine with a 16-bit shift that WRAPS, so the target is not `P0*2^(S/12)`: the hardware values measured
+// from a live Mesen 2 MCP capture are 5056 (the note's position), 64256 (first target) and 50432 (second).
+// The converter now records those in `Sequence::driverPitchSlides` (the Player emits that trajectory); this
+// pins the SNAPSHOT-side half on the real file.
+void ctVoiceOfLavosPitchSlides() {
+  std::printf("X. the driver's own $C8 slide targets (999 Voice of Lavos)\n");
+  if (!std::filesystem::exists(fixturePath("999 Voice of Lavos.spc"))) {
+    std::printf("X. the pitch-slide table SKIPPED: 999 Voice of Lavos.spc is absent\n");
+    return;
+  }
+  const std::vector<std::uint8_t> bytes = readFile(fixturePath("999 Voice of Lavos.spc"));
+  const auto snapshot = snes::SpcSnapshot::fromBytes(bytes);
+  Check(snapshot.ok(), "999 Voice of Lavos.spc parses for the pitch-slide check");
+  if (!snapshot.ok()) return;
+  const auto model = snes::decodeFf6SpcToFf7(snapshot.value);
+  Check(model.ok(), "999 Voice of Lavos.spc decodes for the pitch-slide check");
+  if (!model.ok()) return;
+  const auto& slides = model.value.driverPitchSlides;
+  Check(slides.size() >= 2,
+        "the song's $C8 sites are recorded as driver-space slides; got " + std::to_string(slides.size()));
+  const akseq::codec::akao::DriverPitchSlide* first = nullptr;
+  const akseq::codec::akao::DriverPitchSlide* second = nullptr;
+  for (const auto& slide : slides) {
+    if (slide.track == 1 && slide.length == 13) first = &slide;
+    if (slide.track == 1 && slide.length == 132) second = &slide;
+  }
+  Check(first != nullptr, "track 1's C8 0D 4E is in the table");
+  Check(second != nullptr, "track 1's C8 84 F0 is in the table");
+  if (first != nullptr) {
+    Check(first->base == 5056, "its base is the measured note position 5056; got " +
+                                   std::to_string(first->base));
+    Check(first->from == 5056, "its start is the note's own position 5056");
+    Check(first->to == 64256, "its target is the measured 64256 (the ratio model would say ~457,600); got " +
+                                  std::to_string(first->to));
+  }
+  if (second != nullptr) {
+    Check(second->base == 5056, "the second slide keeps the same note position origin 5056");
+    Check(second->from == 64256, "the second slide starts where the first ended (64256, the measured 64151)");
+    Check(second->to == 50432, "its target is the measured 50432; got " + std::to_string(second->to));
+    Check(first != nullptr && first->tick < second->tick, "the two slides are in stream order");
+  }
+  bool tuningReported = false;
+  for (const std::string& line : model.value.diagnostics) {
+    if (line.find("CT program pitch tuning") != std::string::npos &&
+        line.find(std::to_string(slides.size()) + " slide(s)") != std::string::npos) {
+      tuningReported = true;
+    }
+  }
+  Check(tuningReported, "the conversion report names the tuning page and the two computed slide(s)");
+}
+
 }  // namespace
 
 int main() {
@@ -3304,6 +3360,7 @@ int main() {
   ctPanLfoConversion();
   ctWriterWritesPanLfoBack();
   ctPitchModulationPairing();
+  ctVoiceOfLavosPitchSlides();
   ctVoiceOfLavosNoiseClock();
   ctVoiceOfLavosRenderDump();
   if (fixturesPresent()) {

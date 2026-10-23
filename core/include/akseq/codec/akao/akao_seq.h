@@ -195,6 +195,29 @@ struct SequenceMarker {
   std::string description;
 };
 
+// A SOURCE DRIVER'S OWN PITCH-SLIDE TRAJECTORY, in the driver's PITCH-REGISTER units.
+//
+// Some drivers do not glide by a semitone ratio: they compute a target through their own note table (with
+// per-program tuning and a 16-BIT SHIFT THAT WRAPS) and then advance a register-space accumulator toward it
+// one command tick at a time. The AKAO SNES V4 `$C8` command is one of them (measured: docs/94 section 6C2;
+// the routine is `ff6PitchTargetRoutine` in the codec). A converted `0xA4` slide carries only
+// `(length, signed semitones)`, which cannot express a target that wrapped — `P0*2^(78/12)` is ~457k where
+// the driver's target is 64,256 — so the decoder records the driver's own trajectory here and the Player
+// plays THAT. The table is empty for every other kind of source.
+//
+// `base`/`from`/`to` are all in the driver's 16-bit pitch position: `base` is the note's own pitch (the
+// origin the model's slide offset is relative to), `from` the accumulator when the slide is armed and `to`
+// the target the driver computed. The ramp is linear in these units across `length + 1` command ticks, and
+// the S-DSP's 14-bit register write masks the accumulated value.
+struct DriverPitchSlide {
+  std::int32_t tick = 0;      // the tick the converting command occurs at
+  std::uint8_t track = 0;     // which track's slide this is
+  std::uint8_t length = 0;    // the command's written length; the ramp has length+1 ticks
+  std::uint16_t base = 0;     // P0: the note's pitch position (the offset origin)
+  std::uint16_t from = 0;     // A0: the accumulator at the slide's start
+  std::uint16_t to = 0;       // T: the target the driver computed (may exceed 14 bits)
+};
+
 // THE S-DSP ECHO STATE, when a song came from a Super Famicom AKAO driver (FF4/FF5/FF6).
 //
 // The PS1 model's reverb is ONE preset index (`Sequence::reverbType`), because that is all its header
@@ -241,6 +264,10 @@ struct Sequence {
   // The S-DSP echo state when this model came from (or is destined for) the SNES family; `present` is
   // false for every PlayStation source, so nothing existing changes. See `SnesEchoState` above.
   SnesEchoState snesEcho;
+  // ---- A SOURCE DRIVER'S REGISTER-SPACE PITCH-SLIDE TRAJECTORY, when the driver computes its own target
+  // instead of gliding by a semitone ratio. Empty for every AKAO/PSX/NES source, so every existing path is
+  // untouched. See `DriverPitchSlide` above.
+  std::vector<DriverPitchSlide> driverPitchSlides;
   std::vector<Track> tracks;
   std::vector<std::string> diagnostics;
   std::size_t noteCount = 0;

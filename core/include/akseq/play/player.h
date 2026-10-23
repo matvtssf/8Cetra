@@ -119,6 +119,44 @@ enum class PitchRange {
   return series;
 }
 
+// A SOURCE DRIVER'S OWN REGISTER-SPACE SLIDE (see `akai::DriverPitchSlide` and docs/94 section 6C2).
+//
+// Some drivers compute a slide's TARGET through their own note table — per-program tuning and a 16-BIT
+// SHIFT THAT WRAPS — so the target is not `P0 * 2^(S/12)` and cannot be expressed by the semitone operand at
+// all (Lavos' `C8 0D 4E`, +78: the driver aims at 64,256 where the ratio model aims at ~457,600). The decoder
+// records the driver's own `base`/`from`/`to` and this turns them into what the model knows: offsets in
+// SIXTEENTHS OF A SEMITONE, ABSOLUTE relative to `base`, for k = 1 .. lengthTicks+1.
+//
+// The arithmetic is the driver's own, reproduced: `step = trunc((to - from) << 16 / (L+1))` (its three DIVs
+// produce exactly that 24-bit fixed-point quotient, sign-corrected), the accumulator starts at `from << 8`
+// and adds `step` per tick, and the position is `accumulator >> 8`. The audible PITCH register is that
+// position MASKED to 14 bits — the Player's `writePitch` WrapSnes path applies that mask against
+// `voice.stepLimit`, so nothing is clamped here.
+[[nodiscard]] inline std::vector<std::int32_t> snesDriverSlideSeries(std::uint16_t base, std::uint16_t from,
+                                                                    std::uint16_t to, int lengthTicks) {
+  // The driver's countdown is `written length + 1` (a written 0 is ONE tick, not FF7's 256), capped so a
+  // 255-tick operand still yields at most 256 cues.
+  const int steps = lengthTicks <= 0 ? 1 : std::clamp(lengthTicks, 1, 255) + 1;
+  std::vector<std::int32_t> series(static_cast<std::size_t>(steps), 0);
+  if (base == 0) return series;
+  const std::int64_t diff = static_cast<std::int64_t>(to) - static_cast<std::int64_t>(from);
+  const std::int64_t sign = diff < 0 ? -1 : 1;
+  const std::int64_t magnitude = diff < 0 ? -diff : diff;
+  // The driver's three `DIV YA,X` calls produce `diff / countdown` as a 24-bit value in the accumulator's
+  // own units (pitch position << 8): `step24 = trunc(diff << 8 / countdown)`. Verified against the capture:
+  // slide A's first tick lands at 5056 + floor(59199/14 * 256)/256 = 9284, the measured value.
+  const std::int64_t step24 = sign * ((magnitude << 8) / steps);
+  std::int64_t accumulator = static_cast<std::int64_t>(from) << 8;
+  for (int k = 1; k <= steps; ++k) {
+    accumulator += step24;
+    const std::int64_t position = accumulator >> 8;  // from, to and the step keep this non-negative
+    const double ratio = static_cast<double>(position) / static_cast<double>(base);
+    series[static_cast<std::size_t>(k - 1)] =
+        static_cast<std::int32_t>(std::lround(192.0 * std::log2(ratio)));
+  }
+  return series;
+}
+
 struct PlayerOptions {
   unsigned sampleRate = 44100;  // the SPU's native rate
   // WHICH OF THE TWO RENDERING PATHS THIS PLAYER USES. Faithful by default, so a caller that does not

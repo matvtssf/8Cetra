@@ -15,6 +15,10 @@
 #include "akseq/codec/snes/akao_snes_v3_convert.h"  // kFf5AttackRateToFf7 / DecayRateToFf7 / SustainRateToFf7
 #include "akseq/codec/snes/ff6_slot_map_generated.h"  // ff6SlotAdsrFor: the cartridge's per-slot envelope
 
+// THE DRIVER'S PITCH-TARGET ROUTINE (`$06BD`): a `$C8` slide's target is computed through it rather than
+// through a semitone ratio. See docs/94 section 6C2 and `ff6AnnotateCtDriverPitchSlides` below.
+#include "akseq/codec/snes/akao_snes_v4.h"
+
 #include <algorithm>
 #include <cmath>
 #include <set>
@@ -2429,6 +2433,80 @@ std::size_t adsrSlotEvents = 0;
   base::Result<Sequence> result;
   result.value = std::move(seq);
   return result;
+}
+
+std::size_t ff6AnnotateCtDriverPitchSlides(Sequence& sequence, const Ff6ConvertOptions& options) {
+  // THE MEASURED LAW, APPLIED TO THE CONVERTED STREAM (docs/94 section 6C2). Every value below is in the
+  // driver's own 16-bit pitch position; the model's `0xA4` offset is a ratio in 1/16 semitones relative to
+  // the note's `base`, so the Player only needs `base`/`from`/`to` and the tick count to reproduce the
+  // hardware's linear-in-register ramp across the driver's own command ticks.
+  //
+  // THE DRIVER'S ORDER IS `$C8` THEN NOTE, and that is load-bearing: Lavos track 1's `C8 0D 4E` comes
+  // BEFORE the note it bends, so it arms a slide that the note's first tick then applies. The walk below
+  // therefore looks ahead for the coming note when a `$C8` has no note yet, and carries the accumulated
+  // virtual-note position THROUGH the note-on (the hardware's `$F3A1+X` cell keeps the value the armed slide
+  // put there: measured 137 after slide A, 121 after `C8 84 F0`).
+  if (!options.haveCtProgramTuning) return 0;
+  const std::span<const std::uint16_t> table = ff6DocumentedPitchTable();
+  std::size_t annotated = 0;
+  for (std::size_t t = 0; t < sequence.tracks.size(); ++t) {
+    const auto& events = sequence.tracks[t].events;
+    int program = -1;
+    int baseKey = -1;
+    // The driver's virtual-note cell `$F3A1+X`, relative to the note's own key: every `$C8` operand applied
+    // since the note-on, in the driver's note-index space (decoded key - 10; `SBC A,#$0A` at ARAM `$0552`).
+    int accum = 0;
+    bool haveNote = false;
+    for (std::size_t i = 0; i < events.size(); ++i) {
+      const Event& e = events[i];
+      if (e.opcode == 0xA1 && e.operandBytes == 1) {
+        program = e.operand;
+        continue;
+      }
+      if (e.category == Category::Note && e.key >= 0) {
+        baseKey = e.key;
+        // A new note re-establishes the virtual note at its own key -- except for the FIRST note, whose
+        // armed pre-note slide's accumulation must carry through (the driver adds it after this key-on).
+        accum = haveNote ? 0 : accum;
+        haveNote = true;
+        continue;
+      }
+      if (e.opcode != 0xA4 || e.operandBytes != 2) continue;
+      if (program < 0 || program >= static_cast<int>(kFf6CtSlotCount)) continue;
+      int base = baseKey;
+      if (!haveNote) {
+        // The `$C8` before the track's first note: its slide bends the note that follows it.
+        for (std::size_t j = i + 1; j < events.size(); ++j) {
+          if (events[j].category == Category::Note && events[j].key >= 0) {
+            base = events[j].key;
+            break;
+          }
+        }
+        if (base < 0) continue;
+      }
+      const int semitones = static_cast<int>(static_cast<std::int8_t>(e.raw[1]));
+      accum += semitones;
+      const std::uint16_t tuning = options.ctProgramTuning[static_cast<std::size_t>(program)];
+      const std::uint8_t scaleLow = static_cast<std::uint8_t>(tuning & 0xFF);
+      const std::uint8_t scaleHigh = static_cast<std::uint8_t>(tuning >> 8);
+      const int baseVirtual = base - kFf6DriverNoteOffset;
+      const std::uint16_t p0 = ff6PitchTargetRoutine(baseVirtual, scaleLow, scaleHigh, 0, table);
+      if (p0 == 0) continue;  // the routine can return 0 for a shift past the word; there is no origin then
+      const std::uint16_t target =
+          ff6PitchTargetRoutine(baseVirtual + accum, scaleLow, scaleHigh, 0, table);
+      // The accumulator at the arm: the note's own pitch for the first slide, or the previous slide's
+      // target for a slide with no note between them (the driver keeps accumulating; Lavos' `C8 84 F0`
+      // starts from the measured 64151, the first slide's end).
+      const std::uint16_t from =
+          accum == semitones
+              ? p0
+              : ff6PitchTargetRoutine(baseVirtual + accum - semitones, scaleLow, scaleHigh, 0, table);
+      sequence.driverPitchSlides.push_back(akseq::codec::akao::DriverPitchSlide{
+          e.tick, static_cast<std::uint8_t>(t), e.raw[0], p0, from, target});
+      ++annotated;
+    }
+  }
+  return annotated;
 }
 
 }  // namespace akseq::codec::snes

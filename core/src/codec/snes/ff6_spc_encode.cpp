@@ -607,6 +607,22 @@ base::Result<akao::Sequence> decodeFf6AramSongToFf7(std::span<const std::uint8_t
     ctSlotEnvelopes = ff6FillCtSlotEnvelopesFromAram(aram, probe.adsrTableAram, effective);
   }
 
+  // CHRONO TRIGGER'S PER-PROGRAM PITCH TUNING WORDS, from the same snapshot's ARAM `$1F00` page. The
+  // driver's instrument loader copies the word at `page + 2*program` into `$F380+X`/`$F381+X`, and its
+  // pitch-target routine (`$06BD`) uses those two bytes as the scale on a note's pitch-table entry. They are
+  // RUNTIME state (measured: the ROM at the same offset holds unrelated bytes, and Lavos' program 33 word
+  // is `$003C` = 60, the scale the live capture shows), so the snapshot is the only honest source. Without
+  // them the driver's `$C8` targets cannot be computed and the converter keeps the semitone-ratio model.
+  if (probe.variant == Ff6Variant::ChronoTrigger && probe.tuningTableAram != 0 &&
+      probe.tuningTableAram + 2 * kFf6CtSlotCount <= kAramBytes) {
+    for (std::size_t program = 0; program < kFf6CtSlotCount; ++program) {
+      effective.ctProgramTuning[program] = static_cast<std::uint16_t>(
+          aram[probe.tuningTableAram + 2 * program] |
+          (aram[probe.tuningTableAram + 2 * program + 1] << 8));
+    }
+    effective.haveCtProgramTuning = true;
+  }
+
   // THE SYNTHETIC IMAGE THE ROM DECODER WALKS. Its layout must satisfy `buildFf6AramImage`'s
   // conditions: the header sits 0x24 bytes BEFORE the region it describes, and `window + D` equals the
   // region's offset. `window` is the one unknown - in a cartridge it is the 64 KiB bank base - so it is
@@ -653,6 +669,16 @@ base::Result<akao::Sequence> decodeFf6AramSongToFf7(std::span<const std::uint8_t
   if (!converted.ok()) {
     return failed<akao::Sequence>(converted.error.code, converted.error.detail);
   }
+  // CT'S `$C8` SLIDE TARGETS, computed with the driver's own routine instead of a semitone ratio (see
+  // `ff6AnnotateCtDriverPitchSlides` and docs/94 section 6C2). Done AFTER conversion because the walk needs
+  // the model's absolute note keys (the note the slide bends and the note's program, which selects the
+  // tuning word); done HERE because only this entry point has the snapshot's ARAM, i.e. the tuning table the
+  // driver itself read. On Voice of Lavos track 1 this puts 5056/64256/50432 in the table -- the measured
+  // note-on base, first-slide target and second-slide target.
+  std::size_t ctPitchSlides = 0;
+  if (probe.variant == Ff6Variant::ChronoTrigger && effective.haveCtProgramTuning) {
+    ctPitchSlides = ff6AnnotateCtDriverPitchSlides(converted.value, effective);
+  }
   converted.value.diagnostics.push_back(
       std::string(probe.variant == Ff6Variant::ChronoTrigger
                       ? "decoded from a Chrono Trigger .spc snapshot's ARAM: the V4-CT driver at $"
@@ -670,6 +696,17 @@ base::Result<akao::Sequence> decodeFf6AramSongToFf7(std::span<const std::uint8_t
         " program slot(s) with a real (ADSR1, ADSR2) pair; each $DC/$E1 for such a program now emits the "
         "cartridge's own envelope through the docs/46 tables, and a slot holding 00/00, FF/FF or the "
         "C2/1F pointer filler emits nothing (the bank's envelope stands)");
+    if (effective.haveCtProgramTuning) {
+      converted.value.diagnostics.push_back(
+          "CT program pitch tuning: ARAM $" + hex16(probe.tuningTableAram) +
+              " (the page the driver's instrument loader names), 64 word(s) supplied to the converter; the "
+              "$C8 slide targets are computed with the driver's own routine (docs/94 6C2) for " +
+              std::to_string(ctPitchSlides) + " slide(s)");
+    } else {
+      converted.value.diagnostics.push_back(
+          "CT program pitch tuning: the snapshot's tuning page was not located, so $C8 slide targets keep "
+          "the converter's semitone-ratio model");
+    }
   }
   return converted;
 }

@@ -19,7 +19,10 @@
 // Fixture-free: the pitch table is the documented one and every expected value is a hard-coded 16-bit
 // number, so this test fails on the pre-fix (ratio-only) model by construction.
 #include "akseq/codec/snes/akao_snes_v4.h"
+#include "akseq/play/player.h"
 
+#include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <string>
@@ -103,6 +106,54 @@ int main() {
     (void)value;
   }
   check(allInRange, "every 8-bit virtual note runs without reading past the 12-entry table");
+
+  // ---- THE RAMP THE PLAYER EMITS FROM A RECORDED DRIVER SLIDE ------------------------------------
+  //
+  // The decoder records (base, from, to, length) and the Player turns it into 1/16-semitone offsets
+  // (snesDriverSlideSeries, player.h). The expected offsets below are the driver's own arithmetic applied to
+  // the measured Lavos values; the MASKED positions after each tick are the numbers the hardware capture
+  // shows the S-DSP PITCH register taking, so the chain measured-values -> table -> Player offsets -> register
+  // is pinned end to end.
+  {
+    const auto series = akseq::play::snesDriverSlideSeries(/*base=*/5056, /*from=*/5056, /*to=*/64256,
+                                                          /*length=*/13);
+    const std::int32_t expected[] = {168, 272, 348, 407, 456, 497, 533, 565, 594, 620, 643, 665, 685, 704};
+    check(series.size() == 14, "a written length of 13 runs 14 driver ticks (countdown = length + 1)");
+    bool offsetsMatch = series.size() == 14;
+    for (std::size_t i = 0; offsetsMatch && i < series.size(); ++i) {
+      offsetsMatch = series[i] == expected[i];
+    }
+    check(offsetsMatch, "Lavos slide A's offsets are the driver's measured register ramp");
+    if (series.size() == 14) {
+      check(series.back() == 704, "the last offset reaches the measured end (192*log2(64256/5056) = 703-704)");
+      // Reconstruct the driver's register position from the model's own unit (offset/16 semitones as a
+      // ratio) and compare with the positions the driver's integer arithmetic produces; the last column is
+      // the 14-bit value the hardware trace shows being written.
+      const int expectedPositions[] = {9284, 13513, 17741, 21970, 26198, 30427, 34655,
+                                       38884, 43112, 47341, 51569, 55798, 60026, 64255};
+      const int hardwareWrites[] = {9284, 13513, 1357, 5586, 9814, 14043, 1887,
+                                    6116, 10345, 14573, 2418, 6646, 10875, 15103};
+      bool positionsMatch = series.size() == 14;
+      bool writesMatch = series.size() == 14;
+      for (std::size_t i = 0; i < series.size(); ++i) {
+        const double ratio = std::pow(2.0, static_cast<double>(series[i]) / 192.0);
+        const int position = static_cast<int>(std::lround(5056.0 * ratio));
+        const int tolerance = std::max(8, expectedPositions[i] / 300);  // 1/16-semitone quantisation
+        if (std::abs(position - expectedPositions[i]) > tolerance) positionsMatch = false;
+        const int difference = std::abs((position & 0x3FFF) - hardwareWrites[i]);
+        if (difference > tolerance && difference < 0x4000 - tolerance) writesMatch = false;
+      }
+      check(positionsMatch, "the model's offsets reconstruct the driver's register positions (to 1/300)");
+      check(writesMatch,
+            "the 14-bit PITCH writes agree with the hardware trace (k=2 13513, k=4 5586, k=9 10345, "
+            "k=10 14573, k=14 15103)");
+    }
+    // A SECOND SLIDE WITH NO NOTE BETWEEN THEM CONTINUES FROM THE FIRST TARGET (Lavos `C8 84 F0`).
+    const auto second = akseq::play::snesDriverSlideSeries(5056, 64256, 50432, 132);
+    check(second.size() == 133, "the 132-tick slide runs 133 driver ticks");
+    check(!second.empty() && second.front() == 704 && second.back() == 637,
+          "the second slide starts where the first ended (704) and ends at 192*log2(50432/5056) = 637");
+  }
 
   std::printf("snes_pitch_target: %d checks, %d failures\n", g_checks, g_failures);
   return g_failures == 0 ? 0 : 1;
