@@ -1808,3 +1808,10 @@ by name. Tuning at register level: the oracle's PITCH registers imply root 48.00
 slot; our law says 48.31 — the residual is the SPC700 note-ladder quantisation the reference
 shares. Mix-FFT is recorded as NOT a tuning oracle (dense-mix peaks follow loudness balance).
 Full `ctest`: **155/155 green**.
+
+**Same-game export verified for all three N-SPC games (2026-10-23).** The `ninspc_spc` gate's
+round-trip phase now covers ActRaiser 2 "Title" and SMW "Overworld" beside ActRaiser "Opening":
+all three verbatim exports differ from the user's snapshot in the ID666 song-name field ALONE
+(0 bytes elsewhere). The Song List preview selftest covers all three games (actraiser peak 5065,
+actraiser2 4777, smw 7037, each at the output rate; SMW's song sets an echo state with no audible
+steps — its own `$F5` choice, carried as captured).

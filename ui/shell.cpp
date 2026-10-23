@@ -10853,6 +10853,11 @@ std::vector<std::string> MainWindow::songListPreviewSelfTest() {
     allCases.push_back({"actraiser2", "ActRaiser1and2/2/01 Title.spc"});
   }
 
+  // SUPER MARIO WORLD (2026-10-23), from the user's rip set when it is on this machine.
+  if (std::filesystem::exists("I:/music work/spc/smw/11a Overworld.spc")) {
+    allCases.push_back({"smw", "I:/music work/spc/smw/11a Overworld.spc"});
+  }
+
   for (const DriverCase& testCase : allCases) {
     QString error;
     if (!openSong(QString::fromUtf8(testCase.path), &error)) {
@@ -13140,6 +13145,31 @@ bool MainWindow::openSpcBytes(std::vector<std::uint8_t>& bytes, QString* error,
     }
   }
 
+  // ---- A SUZUKI SNAPSHOT: SEIKEN DENSETSU 3 / SUPER MARIO RPG (docs/134) ---------------------------
+  //
+  // Probed AFTER the N-SPC block and BEFORE the SD2/FF5 pair, for the same reason both of those
+  // blocks sit where they do: a snapshot that carries this driver must never fall through to a
+  // near-miss reader, and the Suzuki driver would fail the SD2 vcmd-table probe and the FF5
+  // image test alike. Bahamut Lagoon's BL shape (the same song-load pattern WITHOUT the
+  // byte[table+56] == 4 discriminator) is refused BY NAME — no BLSNES fixture set exists in
+  // this tree to check a decode against.
+  {
+    const akseq::codec::snes::SuzukiProbe suzuki = akseq::codec::snes::probeSuzukiSpc(spc.aram);
+    if (suzuki.isSuzuki) {
+      if (suzuki.version != akseq::codec::snes::SuzukiVersion::Sd3 &&
+          suzuki.version != akseq::codec::snes::SuzukiVersion::Smr) {
+        if (error) {
+          *error = QStringLiteral("%1: %2")
+                       .arg(label.isEmpty() ? QStringLiteral("this image") : label,
+                            QString::fromStdString(suzuki.reason));
+        }
+        return false;
+      }
+      return openSuzukiSpc(bytes, error,
+                            label.isEmpty() ? QString::fromStdString(spc.title) : label, fromRom);
+    }
+  }
+
   // ---- WHICH GAME? ASK THE DRIVER, NOT THE FILENAME -------------------------------------------------
   //
   // The extension cannot answer this: `.spc` is a CONTAINER, and the same container holds FF4's music and
@@ -13890,6 +13920,128 @@ bool MainWindow::openFf4Spc(std::vector<std::uint8_t>& bytes, QString* error, co
 // the matching N-SPC output writer all read it — and playback bridges at load time through
 // `ninspcToAkao` (the `nesToAkao` seam), which this route configures before the load. The default
 // output target resolves through the registry's same-id rule to the matching N-SPC writer.
+// =====================================================================================================
+// THE SUZUKI `.spc` ROUTE: SEIKEN DENSETSU 3 AND SUPER MARIO RPG (docs/134)
+// =====================================================================================================
+//
+// Cloned from `openNinSpcSpc` below, for the same architecture: the document IS the source-byte
+// model (`SourceDriver::SuzukiSnes`), the bank comes from the snapshot's own tables and DIR
+// page, playback re-bridges through `suzukiToAkao` at every later load, and the output target
+// resolves through the registry's same-id rule to the `sd3`/`smrpg` pending stubs (never ff7).
+bool MainWindow::openSuzukiSpc(std::vector<std::uint8_t>& bytes, QString* error, const QString& label,
+                               bool fromRom) {
+  namespace snes = akseq::codec::snes;
+  auto decoded = snes::decodeSuzukiSpc(bytes);
+  if (!decoded.ok()) {
+    if (error) {
+      *error = QStringLiteral("Suzuki decode: %1").arg(QString::fromStdString(decoded.error.detail));
+    }
+    return false;
+  }
+  snes::SuzukiSong song = std::move(decoded.value);
+  const std::string title = label.isEmpty() ? std::string() : label.toStdString();
+  const std::string driverId = snes::suzukiVersionId(song.version);
+
+  // ---- THE BANK, from the snapshot's instrument tables and DIR page (docs/134 §4) --------------------
+  std::string bankDetail;
+  akseq::play::SuzukiBankMaps bankMaps;
+  std::shared_ptr<const akseq::play::AkaoBank> bank =
+      akseq::play::buildSuzukiSpcBankForImport(bytes, song, &bankMaps, &bankDetail);
+  snesBankDetail_ = bankDetail;
+  // THE BRIDGE FOLLOWS THE BANK'S OWN ROWS (the N-SPC round's measured rule): a program or kit
+  // entry whose sample did not decode is -1 in THESE maps, and a bridge that followed the
+  // decode's assumption instead would sound the wrong row for everything after it.
+  replaceSnesBank_ = bank != nullptr && !bank->empty();
+  snesForceReplaceBank_ = false;
+  rememberedSnesMapping_.clear();
+  rememberedSnesTranspose_.clear();
+  rememberedSnesReverb_ = -1;
+
+  seq_ = std::move(song.sequence);
+
+  // THIS SONG IS ITS OWN MUSIC SYSTEM: no translation modal, and the output target resolves
+  // through the registry's same-id rule to the pending sd3/smrpg writer (docs/133/134 target
+  // policy — never an implicit ff7 fallback).
+  driverId_ = driverId;
+  snesMappingDecision_ = "skipped: Suzuki -> its own driver needs no translation (PASS)";
+  applyOutputTarget(outputTargetForLoadedSong(driverId_));
+
+  // ---- THE PLAYBACK BRIDGE OPTIONS, from the BANK's true maps and the decode's loop pair -------------
+  // The tables move into session members so the bridge's pointers outlive this route: every
+  // later `playback_.load(seq_, ...)` re-bridges through the controller's stored options
+  // without this route running again (the N-SPC comment's rule, same ownership).
+  snes::SuzukiTargetOptions bridge;
+  snesSuzukiProgramMap_ = std::move(bankMaps.programMap);
+  snesSuzukiKitMap_ = std::move(bankMaps.kitRow);
+  bridge.programMap = &snesSuzukiProgramMap_;
+  bridge.kitRow = &snesSuzukiKitMap_;
+  bridge.loopStartTick = song.loopsForever ? song.loopTick : -1;
+  bridge.loopEndTick = song.loopsForever ? song.loopEndTick : -1;
+  // The head tempo: the driver starts at spcTempo 0x81 (VGMTrans resetVars), overridden by the
+  // first absolute Tempo event in stream order when the song states one.
+  bridge.headTempoPeriod = snes::suzukiTempoPeriodFor(0x81);
+  for (const auto& track : seq_.tracks) {
+    bool found = false;
+    for (const auto& e : track.events) {
+      if (e.category == akseq::codec::akao::Category::Tempo && e.mnemonic != nullptr &&
+          std::string_view(e.mnemonic) == "Tempo") {
+        bridge.headTempoPeriod = snes::suzukiTempoPeriodFor(static_cast<std::uint8_t>(e.raw[0]));
+        found = true;
+        break;
+      }
+    }
+    if (found) break;
+  }
+  playback_.setSuzukiBridge(bridge);
+
+  // A REAL FF7 HOST IMAGE, the same resolution order every SNES route uses (see openFf4Spc's
+  // comment for the two symptoms its absence causes).
+  if (flattened_.empty()) {
+    std::filesystem::path defaultPsf = songFolder_.empty()
+                                           ? std::filesystem::path()
+                                           : (songFolder_ / "101 The Prelude.minipsf");
+    if (defaultPsf.empty() || !std::filesystem::exists(defaultPsf)) {
+      defaultPsf = "FF7PSF/101 The Prelude.minipsf";
+    }
+    if (std::filesystem::exists(defaultPsf)) {
+      auto hostChain = akseq::psf::loadChain(defaultPsf);
+      if (hostChain.ok()) {
+        auto hostFlat = akseq::psf::flatten(hostChain.value);
+        if (hostFlat.ok()) flattened_ = hostFlat.value.image;
+      }
+    }
+  }
+
+  std::string playError;
+  std::string bankLabel;
+  if (bank != nullptr && !bank->empty()) {
+    bankLabel = "Suzuki sample bank (" + std::to_string(bank->articulationCount()) +
+                " articulation" + (bank->articulationCount() == 1 ? "" : "s") +
+                ", from this snapshot)";
+  }
+  if (!playback_.load(seq_, flattened_, 0.0, 0.0, &playError, bank, bankLabel)) {
+    statusBar()->showMessage(uiText("status.playback.unavailable", {{"detail", playError}}));
+  }
+
+  undo_.reset(seq_);
+  selectedEditTrack_ = -1;
+  selectedEditIndex_ = 0;
+  refreshEditActions();
+  resetReverbPlaybackState();
+  songDisplayTitle_ = title;
+  songPath_ = QStringLiteral("[%1] %2")
+                  .arg(songSourceLabel_.isEmpty() ? QString::fromStdString(title) : songSourceLabel_)
+                  .arg(QString::fromStdString(title));
+  setLoadedDocument(bytes, label, "spc");
+  sourceSpcFromRom_ = fromRom;
+  refreshFromModel();
+
+  sourceSpcBytes_ = bytes;
+  sourceSpcDriverId_ = driverId;
+  hexSequenceMatchesImage_ = false;
+  return true;
+}
+
 bool MainWindow::openNinSpcSpc(std::vector<std::uint8_t>& bytes, QString* error, const QString& label,
                                bool fromRom) {
   namespace snes = akseq::codec::snes;

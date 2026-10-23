@@ -376,6 +376,65 @@ int main(int argc, char** argv) {
 
     logLine("phase: negative");
     // ---- D: the negative — a TAMPERED Standard snapshot is refused by name -------------------------
+    if (phase.empty() || phase == "roundtrip")
+    {
+        // THE SECOND GAME'S ROUND TRIP: ActRaiser 2 "Title", verbatim like Opening's.
+        const std::vector<std::uint8_t> bytes2 = readBytes(root / "2" / "01 Title.spc");
+        base::Result<NinSpcSong> song2 = decodeNinSpcSpc(bytes2);
+        if (song2.ok()) {
+            codec::snes::SpcExportOptions options;
+            options.title = "Title";
+            base::Result<codec::snes::SpcExportResult> exported =
+                codec::snes::exportNinSpcSpc("actraiser2", song2.value.sequence, bytes2, options);
+            check(exported.ok(), "Title exports: " +
+                                     (exported.ok() ? std::string() : exported.error.detail));
+            if (exported.ok()) {
+                std::size_t diffs = 0;
+                std::size_t nameDiffs = 0;
+                for (std::size_t i = 0; i < bytes2.size() && i < exported.value.spc.size(); ++i) {
+                    if (bytes2[i] != exported.value.spc[i]) {
+                        ++diffs;
+                        if (i >= 0x2e && i < 0x4e) ++nameDiffs;
+                    }
+                }
+                check(diffs == nameDiffs,
+                      "the ActRaiser 2 verbatim export differs only in the ID666 name (" +
+                          std::to_string(diffs) + " vs " + std::to_string(nameDiffs) + ")");
+            }
+        }
+#ifdef AKSEQ_SMW_DIR
+        // AND THE THIRD GAME'S, when the user's SMW rip set is on this machine.
+        const fs::path smwPath = AKSEQ_SMW_DIR;
+        if (fs::exists(smwPath)) {
+            const std::vector<std::uint8_t> bytes3 = readBytes(smwPath / "11a Overworld.spc");
+            base::Result<NinSpcSong> song3 = decodeNinSpcSpc(bytes3);
+            if (song3.ok()) {
+                codec::snes::SpcExportOptions options;
+                options.title = "Overworld";
+                base::Result<codec::snes::SpcExportResult> exported = codec::snes::exportNinSpcSpc(
+                    "smw", song3.value.sequence, bytes3, options);
+                check(exported.ok(),
+                      "SMW Overworld exports: " +
+                          (exported.ok() ? std::string() : exported.error.detail));
+                if (exported.ok()) {
+                    std::size_t diffs = 0;
+                    std::size_t nameDiffs = 0;
+                    for (std::size_t i = 0; i < bytes3.size() && i < exported.value.spc.size();
+                         ++i) {
+                        if (bytes3[i] != exported.value.spc[i]) {
+                            ++diffs;
+                            if (i >= 0x2e && i < 0x4e) ++nameDiffs;
+                        }
+                    }
+                    check(diffs == nameDiffs,
+                          "the SMW verbatim export differs only in the ID666 name (" +
+                              std::to_string(diffs) + " vs " + std::to_string(nameDiffs) + ")");
+                }
+            }
+        }
+#endif
+    }
+
     if (phase.empty() || phase == "negative")
     {
         std::vector<std::uint8_t> bytes = readBytes(root / "1" / "01 Opening.spc");
