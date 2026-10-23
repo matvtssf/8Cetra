@@ -287,3 +287,151 @@ So, from now on:
 words elsewhere are *"a diagnosis is not progress"* (section 4) and *"a list of requests is ONE job"* (section 1).
 An invented limit is the most convenient possible excuse to stop, and it reads as a fact. It is not one.
 
+## 11. Multiple LLMs share this checkout — claim your work in `AGENT_CHECKIN.md` first.
+
+**The user's instruction, 2026-10-23:** *"when I use multiple LLMs, the other LLMs know exactly what they're
+working on (this includes subagents) ... so they don't impede on each other's work or at the very least, know what
+each other are working on so they don't interrupt."*
+
+Four LLMs (and their subagents) can be editing this one working tree at the same time. There is **no lock**:
+`git status` is shared, the filesystem is shared, and an unannounced edit, revert, delete, build or process kill
+from one agent lands in the middle of another agent's task. The failure modes are concrete and have already
+happened here — the rewrite in section 9 destroyed another round's uncommitted `ui/io_dialogs.cpp`, and a probe
+script changed a source file while a build was running (section 6b).
+
+So the working tree carries a **live coordination board**: `AGENT_CHECKIN.md` at the repository root. It is the
+only place another agent can learn what you are doing, because separate LLM sessions cannot message each other.
+Treat it as the project's lock file, and follow the protocol exactly.
+
+### 11a. Identity
+
+Pick one **stable agent id** — `<model-or-tool>:<role>`, e.g. `deepseek-v4-flash:lead`, `sonnet:ui-audit`,
+`sub:decode-tests-1` — and reuse it for every row, journal entry and report you write. A subagent gets an id
+chosen by whoever spawned it, not one it invents. Do not reuse someone else's id.
+
+### 11b. Read it before you write anything
+
+- At the **start of every task**, and again at the start of every turn that follows a gap, read
+  `AGENT_CHECKIN.md` **in full**. It is kept short on purpose (section 11h).
+- If the file is missing, recreate it with the template in section 11i before doing anything else.
+- Also check `git status --short` and the modification times of the files you intend to touch. A file modified
+  recently, or dirty in `git status`, that no active claim covers is a **red flag**: stop and investigate before
+  editing it.
+
+### 11c. Claim before your first write
+
+Before the first file write of a task, append a row to the **Active claims** table with these columns:
+
+| column | meaning |
+|---|---|
+| `Claim` | short id: `<agent-id>/<slug>`, e.g. `sonnet:ui-audit/open-modal-focus` |
+| `Agent` | your stable agent id (section 11a) |
+| `Started` | ISO 8601 local time with offset, e.g. `2026-10-23T08:20:34-07:00` |
+| `Task` | one line: what you are doing and why |
+| `Write scope` | **exact** repo-relative paths or directory prefixes you expect to modify, comma-separated; `none` for read-only work |
+| `Status` | `in_progress` / `blocked: <reason>` / `released` / `done` / `stale` |
+| `Last update` | ISO 8601 local time |
+| `Handoff / notes` | what changed, how it was verified, what is half-done, what is next |
+
+Rules for the claim:
+
+- **Write scope must be honest and narrow.** `core/` when you will touch one file blocks everyone else in
+  `core/` for nothing; claim that file. Widen it only by editing the row before the extra write.
+- A read-only task (analysis, review, measurement) still gets a row, with `Write scope: none`. It tells others
+  not to rebuild, repackage, or kill processes while you are measuring.
+- **Before writing, compare your scope against every `in_progress` row.** If they overlap, do not edit the
+  overlapping paths. Choose one: shrink your scope; pick a different task; or, if the overlap is genuinely
+  required, append a `COORD` journal entry naming the other claim, set your status to `blocked: waiting on
+  <claim>`, and work on something else. Never assume the other agent is gone just because it is quiet.
+- **Stale claims are not yours to delete.** If a row says `in_progress` and has not moved for a long time, check
+  for evidence: recent mtimes under its scope, a running process, new commits, its own journal entries. If you
+  can show the owner is gone, change *only its Status cell* to `stale` and say why in the journal — then take
+  the scope. Never remove or rewrite another agent's row; only its owner marks it `done`/`released`.
+- The board is **advisory coordination, not permission**. It cannot make a destructive or unsafe action safe;
+  sections 5–7 still apply unchanged.
+
+### 11d. Update your row at every boundary
+
+- Every time your status changes (`in_progress` → `done` / `blocked` / `released`).
+- Before **ending a turn** — a row left `in_progress` with no handoff note is a lie the next agent will act on.
+- After each verified increment (pair it with the commit required by section 9). Keep `Handoff / notes` current:
+  which files changed, which check verified it, what is still half-done, what the next agent should do first.
+- **`done` means verified**, by the standard in section 5. A diagnosis, a partial edit, or "should work" goes in
+  the note as `in_progress` or `blocked`, not in `done`.
+
+### 11e. Journal the things others must not miss
+
+Append one-line, timestamped entries to the **Journal** section for: claiming/releasing scope, getting blocked or
+unblocked, and any command that touches shared state — a build in `build-*/`, `ctest`, `tools/package_dist.ps1`,
+starting or killing `akseq-qt.exe`, `git checkout/restore/reset/clean`, deleting untracked files or build dirs,
+running a registry-wide or generated-data rewrite. Journal entries are **append-only**; never edit or delete an
+older one, including your own.
+
+### 11f. Subagents are agents too
+
+- **The spawner writes the claim, not the subagent.** Before spawning, add a row for the subagent's agent id with
+  its exact write scope. Give parallel subagents **disjoint** write scopes; if two need the same file, run them in
+  sequence (a dependency) or split the file, never concurrently.
+- **Put the protocol in the subagent's prompt.** It may not read `AGENTS.md` on its own. Include: its agent id,
+  its claim id, its exact write scope, "read `AGENT_CHECKIN.md` before writing", "edit only your own row", "update
+  your row before you report", and "do not touch files outside your scope".
+- **A subagent's final report is not a board update.** On return, the spawner marks the row `done` (or `blocked`)
+  and records the result in `Handoff / notes`. A subagent that dies mid-task leaves the row for the spawner to
+  reconcile — and the files it half-changed must be named in the journal.
+
+### 11g. Respect claims, even when you are not the one who wrote them
+
+- Do not edit, format, refactor, revert, or "clean up" files under an active claim. Report the problem instead.
+- Do not commit another agent's in-flight work, and never `git checkout -- <path>` a path someone else is editing.
+- If a build, test run, or process is journaled as active, do not start a competing one. This tree has one
+  `build-ui`, one `akseq-qt.exe`, and a `package_dist.ps1` that refuses to run while the exe holds the link — for
+  the same reason, two agents must not drive them at once.
+- If you must make a change that invalidates another agent's claim (an interface change another task is coding
+  against), write a `COORD` entry first and keep the old behaviour until they acknowledge or finish.
+
+### 11h. Editing the board itself
+
+- Use a targeted edit against a **unique anchor** (your own row, or the end of the table/journal). Never rewrite
+  the whole file, never regenerate the table, never re-sort or prune rows you do not own.
+- If an edit fails or the file changed under you, **re-read it and re-apply only your change**. Do not retry with
+  a full-file overwrite — that is how another agent's claim disappears.
+- Keep it **under ~200 lines**: move `done` rows older than 48 hours (and their journal entries) to the
+  **Archive** section at the bottom, in one edit. A board nobody can read in full is not a board.
+
+### 11i. Format (recreate this if the file is missing)
+
+```markdown
+# AGENT_CHECKIN — live coordination board
+
+Read AGENTS.md section 11 before editing. One row per agent per task.
+Claim before your first write; update before your last. Never edit anyone else's row.
+
+## Active claims
+
+| Claim | Agent | Started | Task | Write scope | Status | Last update | Handoff / notes |
+|---|---|---|---|---|---|---|---|
+| <agent-id>/<slug> | <agent-id> | <ISO 8601> | <one line> | `path`, `dir/` | in_progress | <ISO 8601> | <files, verification, next step> |
+
+## Journal (append-only, newest last)
+
+- <ISO 8601> — <claim> (<agent-id>): <event>
+
+## Archive (done > 48h, newest last)
+
+- <ISO 8601> — <claim> (<agent-id>): done — <what landed, how verified>
+```
+
+### 11j. The board is machine-local, not source
+
+`AGENT_CHECKIN.md` is git-ignored on purpose: it is live state for the agents on **this** machine, it changes
+constantly, and committing it would put four agents' concurrent edits into the same file and produce merge
+conflicts in every push (section 9). **Never commit it, never stage it with a wildcard.** If a handoff must
+survive beyond this machine, copy the relevant facts into the commit message body or `docs/` — not into the
+board.
+
+**Why this rule exists:** with four LLMs and their subagents on one tree, the expensive failures are not bugs —
+they are collisions: duplicated work, edits made on top of a half-finished change, a rebuild or a kill that
+invalidates another agent's measurement, or a clean-up that deletes uncommitted work. Each of those is silent
+until it surfaces as a broken build hours later. A two-line claim row, written before the first keystroke, is
+the cheapest possible prevention.
+

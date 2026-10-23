@@ -118,6 +118,12 @@ tests/goldens/
 __pycache__/
 *.pyc
 
+# Live multi-agent coordination board (AGENTS.md section 11). Machine-local state, rewritten continuously by
+# every agent in the tree - committing it would put concurrent edits into every push and manufacture merge
+# conflicts. It is coordination, not source and not documentation; a handoff that must outlive the machine goes
+# in a commit message or docs/ instead.
+/AGENT_CHECKIN.md
+
 # Stray output from headless runs. `--shot-dialog <name>` with no `--shot-dialog-dir` writes `<name>.png`
 # into the WORKING DIRECTORY, so a check run leaves a screenshot at the repository root; testout.txt is the
 # same kind of leftover. Neither is source, and both otherwise reappear as untracked dirt every round.
