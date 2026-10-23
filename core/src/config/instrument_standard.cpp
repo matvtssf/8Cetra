@@ -361,7 +361,8 @@ constexpr DriverInstrumentProfile kFfx = makeProfile(
     "ffx", false,
     Methods{baked("0xA3 Volume baked from SquarePS2 0x22 channel volume"),
             baked("0xAA Pan baked from SquarePS2 0x26 signed pan"),
-            unsupportedWith("the Square PS2 BGM stream has no reverb-send command (docs/123 §123.3)"),
+            baked("0xC2 send defaulted ON for every track (no reverb opcode exists; the oracle "
+                  "shows the driver managing EON broadly)"),
             baked("0xAD AttackRate baked from WD region ADSR1"),
             baked("0xB1 SustainRate baked from WD region ADSR2"),
             baked("0xBB SustainMode baked from WD region ADSR2 mode"),
@@ -369,7 +370,8 @@ constexpr DriverInstrumentProfile kFfx = makeProfile(
             baked("0xA1 ProgramChange per WD instrument (regions flattened per key at import)")},
     Methods{baked("0xA3 Volume baked from SquarePS2 0x22 channel volume"),
             baked("0xAA Pan baked from SquarePS2 0x26 signed pan"),
-            unsupportedWith("the Square PS2 BGM stream has no reverb-send command (docs/123 §123.3)"),
+            baked("0xC2 send defaulted ON for every track (no reverb opcode exists; the oracle "
+                  "shows the driver managing EON broadly)"),
             baked("0xAD AttackRate baked from WD region ADSR1"),
             baked("0xB1 SustainRate baked from WD region ADSR2"),
             baked("0xBB SustainMode baked from WD region ADSR2 mode"),

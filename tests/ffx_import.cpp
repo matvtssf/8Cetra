@@ -179,6 +179,9 @@ int corpusSuite(const fs::path& dir) {
   std::set<std::string> droppedPrefixes;  // distinct dropped-opcode diagnostic prefixes
   std::map<std::string, int> droppedLines;
   int idMismatches = 0;
+  int a4Events = 0;   // 0xA4 PitchSlide events mapped from source 0x5C bends (P3)
+  int c2PerTrack = 0;  // tracks whose first event is 0xC2 ReverbOn (P3)
+  int tracksChecked = 0;
 
   for (const fs::path& mini : minis) {
     const auto parsed = parseFile(mini);
@@ -248,9 +251,36 @@ int corpusSuite(const fs::path& dir) {
         ++droppedLines[line];
       }
     }
+    // P3 counters: bends mapped to 0xA4, reverb send defaulted on per kept track.
+    for (const auto& track : song.sequence.tracks) {
+      ++tracksChecked;
+      bool firstIsC2 = false;
+      for (const auto& event : track.events) {
+        if (event.opcode == 0xA4) ++a4Events;
+        if (!firstIsC2 && event.category == akseq::codec::akao::Category::Control) {
+          firstIsC2 = event.opcode == 0xC2 && event.tick == 0;
+          if (firstIsC2) ++c2PerTrack;
+        }
+      }
+    }
   }
 
   check(imported == 92, "all 92 fixtures import OK (got " + std::to_string(imported) + ")");
+  // P3 (the user's reverb + pitch-bend reports): the mapping must be VISIBLE in the model.
+  check(a4Events > 0, "source 0x5C bends map to 0xA4 PitchSlide events (corpus total " +
+                          std::to_string(a4Events) + ")");
+  check(c2PerTrack == tracksChecked && tracksChecked > 0,
+        "every kept track opens with 0xC2 ReverbOn at tick 0 (" + std::to_string(c2PerTrack) +
+            " of " + std::to_string(tracksChecked) + ")");
+  {
+    bool bendStillDropped = false;
+    for (const auto& [line, count] : droppedLines) {
+      if (line.find("0x5C") != std::string::npos || line.find("0x5D") != std::string::npos) {
+        bendStillDropped = true;
+      }
+    }
+    check(!bendStillDropped, "0x5C/0x5D are no longer in the dropped-opcode set");
+  }
 
   // [3] the measured census laws.
   check(battleTracks == 20, "109 Battle has 20 model tracks (its BGM[8], measured; got " +

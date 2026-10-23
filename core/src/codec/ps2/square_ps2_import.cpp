@@ -313,6 +313,14 @@ struct TrackState {
   int prevVel = 0;   // last note-on velocity (0x10/0x12 read it)
   int currentProgram = -1;  // 0x20 operand, -1 = none seen
   int lastEmittedArt = -1;  // last 0xA1 operand, so the ProgramChange only lands on a change
+  // PITCH-BEND STATE (docs/123 §123.3 0x5C/0x5D; the oracle slope sweep in
+  // scratch/ps2/bend_slope.py). `bendSens` starts at the measured default of 2 (a bend with
+  // no prior 0x5D moved the pitch write by the sens≈2 amount; every song that cares sends
+  // 0x5D explicitly). The emitted states are in the model's units: whole signed semitones
+  // (0xA4) and the sixteenth-of-a-semitone residual (0xD8), both re-emitted only on change.
+  int bendSens = 2;
+  int emittedSemis = 0;
+  int emittedTuning16 = 0;
   PendingNote pending;
   std::vector<Event> events;
 };
@@ -614,6 +622,19 @@ codec::psx::Result<PsxImport> importSquarePs2(std::span<const std::uint8_t> bgm,
     const std::size_t trackEnd = pos + payloadSize;
     TrackState& st = tracks[static_cast<std::size_t>(t)];
 
+    // REVERB SEND, DEFAULTED ON (P3, the user's "I am not hearing reverb"). The corpus has no
+    // reverb-send opcode at all (docs/123 §123.3), but the oracle traces show the real driver
+    // writing EON (the per-voice send mask) broadly — 262 EON writes against 54 key-ons on
+    // 109 Battle — so the send is the DRIVER's default, not a command. One 0xC2 at tick 0
+    // turns the Player's per-track send on for the whole track, which is the same audible
+    // fact; the depth stays the sequence's reverbType preset (Hall), and exact wet parity is
+    // P3's oracle-comparison work.
+    if (t < keptTracks) {
+      st.events.push_back(
+          makeControlEvent(0, 0xC2, Category::Control, "ReverbOn", 0, 0));
+      ++stats.reverbEvents;
+    }
+
     // --- close-pending helper: emits the model Note when a note-off / re-trigger / end lands ---
     auto closePending = [&](int closeTick) {
       if (!st.pending.open) return;
@@ -802,6 +823,58 @@ codec::psx::Result<PsxImport> importSquarePs2(std::span<const std::uint8_t> bgm,
         }
         case 0x03: {
           st.events.push_back(makeControlEvent(st.tick, 0xCA, Category::Loop, "LoopAgain", 0, 0));
+          break;
+        }
+        // ---- pitch bend 0x5C / sensitivity 0x5D (P3: the user's "pitch bends aren't working") ------
+        //
+        // The driver stores `value = b0 + (b1 << 7) - 0x2000` and applies
+        // `(value * sensitivity) >> 5` SPU-pitch units to the voice's rate (docs/123 §123.3;
+        // byte-pair equivalence (128,71) == (0,72) measured through the oracle). The model has
+        // no continuous wheel: sony's mapping is the precedent (sony_seq_import.cpp:1946) —
+        // instant whole-semitone steps as 0xA4 plus the sixteenth-grid residual as 0xD8 — and
+        // the oracle slope sweep is linear in value x sensitivity at ~0.001888 sixteenths per
+        // unit (value 1024 x sens 1 -> 1.86 sixteenths, 1024 x 16 -> 31.7, 3200 x 16 -> 99.9;
+        // scratch/ps2/bend_slope.py). The Player's PitchSlide applies 2^(slide/192), the same
+        // ratio class as the oracle's register rewrite.
+        case 0x5D: {
+          st.bendSens = static_cast<int>(static_cast<std::int8_t>(operands[0]));
+          break;
+        }
+        case 0x5C: {
+          const int value =
+              static_cast<int>(operands[0]) + (static_cast<int>(operands[1]) << 7) - 0x2000;
+          const int total16 = static_cast<int>(std::llround(
+              static_cast<double>(value) * static_cast<double>(st.bendSens) * 0.001888));
+          const int semis = total16 / 16;          // truncates toward zero (signed steps)
+          const int resid = total16 - semis * 16;  // -15..15
+          if (semis != st.emittedSemis) {
+            Event step;
+            step.tick = st.tick;
+            step.opcode = 0xA4;
+            step.category = Category::Control;
+            step.mnemonic = "PitchSlide";
+            step.operandBytes = 2;
+            step.raw[0] = 1;  // instantaneous — sony's encoding (sony_seq_import.cpp:1946-1956)
+            step.raw[1] = static_cast<std::uint8_t>(static_cast<std::int8_t>(
+                std::clamp(semis - st.emittedSemis, -127, 127)));
+            step.operand = 1;
+            st.events.push_back(step);
+            st.emittedSemis = semis;
+            ++stats.vibratoCommands;  // reused as the bend-event counter (no dedicated field)
+          }
+          if (resid != st.emittedTuning16) {
+            Event tuning;
+            tuning.tick = st.tick;
+            tuning.opcode = 0xD8;
+            tuning.category = Category::Control;
+            tuning.mnemonic = "Tuning";
+            tuning.operandBytes = 1;
+            tuning.raw[0] = static_cast<std::uint8_t>(static_cast<std::int8_t>(resid));
+            tuning.operand = static_cast<int>(tuning.raw[0]);
+            st.events.push_back(tuning);
+            st.emittedTuning16 = resid;
+            ++stats.vibratoCommands;
+          }
           break;
         }
         // ---- 0x28 varlen: consumed above, store nothing (docs/123: "0x28 is varlen") ----------------
