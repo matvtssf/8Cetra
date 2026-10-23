@@ -1197,21 +1197,26 @@ void TrackEncoder::emitModulator(std::int64_t tick, std::uint8_t opcode, const s
     }
   }
   const int depth = operands > 2 ? raw[2] : 0;
+  // THE OPERAND ORDER IS FF4'S: DELAY, SCALE/DEPTH, DIVISOR/RATE. The converter now emits the measured
+  // order (docs/24 section 11.6): model raw[1] is the FF7 rate code and raw[2] is the FF4 SCALE/depth, so
+  // the driver gets the depth in operand 2 and the reconstructed rate divisor in operand 3. Writing the
+  // old order (delay, rate, depth) made an exported effect like 108 turn a slow vibrato of scale 2 into a
+  // fast one of depth 255 - the "pitch modulation" the user heard in the app.
   if (opcode == 0xB4) {
     if (depth > 0) {
       emitCommand(0xD8, static_cast<std::uint8_t>(std::clamp(delay, 0, 255)),
-                  static_cast<std::uint8_t>(std::clamp(rateOperand, 0, 255)),
-                  static_cast<std::uint8_t>(depth), 3);
+                  static_cast<std::uint8_t>(depth),
+                  static_cast<std::uint8_t>(std::clamp(rateOperand, 0, 255)), 3);
     }
   } else if (opcode == 0xB8) {
     if (depth > 0) {
       emitCommand(0xD7, static_cast<std::uint8_t>(std::clamp(delay, 0, 255)),
-                  static_cast<std::uint8_t>(std::clamp(rateOperand, 0, 255)),
-                  static_cast<std::uint8_t>(depth), 3);
+                  static_cast<std::uint8_t>(depth),
+                  static_cast<std::uint8_t>(std::clamp(rateOperand, 0, 255)), 3);
     }
-  } else {  // 0xBC: the converter passed the FF4 rate operand through unchanged; the delay is not in the model
-    emitCommand(0xD9, 0, static_cast<std::uint8_t>(raw[0] & 0xFF),
-                static_cast<std::uint8_t>(depth), 3);
+  } else {  // 0xBC: the converter passes the FF4 rate divisor (operand 3) through in raw[0]
+    emitCommand(0xD9, 0, static_cast<std::uint8_t>(depth),
+                static_cast<std::uint8_t>(raw[0] & 0xFF), 3);
   }
 }
 

@@ -1094,7 +1094,14 @@ void SongDecoder::convertCommand(TrackWalk& walk, std::uint8_t opcode,
       // THE RATE IS A DIVISOR ON THE SAME BASE as the vibrato's (docs/32: same block structure, the
       // same $10C7 divide - the law itself is [U] for the tremolo, no song window was measured), and
       // the emitted shape 0 loops over 2 entries, so the code is loop-aware like the vibrato's.
-      const int tremDivisor = static_cast<int>(args[1]) >> 1;
+      //
+      // THE OPERANDS ARE DELAY, SCALE, DIVISOR - NOT DELAY, RATE, DEPTH (docs/24 section 11.1/11.6).
+      // FF4's third operand is the one the $10C7 divide uses (the rate); its second operand is halved
+      // into $0400/$0401 and read only as an arm flag and as a scale. The old code read operand 2 as
+      // the rate and operand 3 as the depth, which for an effect like 108's `D8 00 02 FF` turned a
+      // slow vibrato of scale 2 into a FAST vibrato of MAXIMUM depth - the user's "it sounds like
+      // pitch modulation is on". The vibrato case below carries the full derivation.
+      const int tremDivisor = static_cast<int>(args[2]) >> 1;
       int tremCode = 1;
       if (tremDivisor > 0) {
         const double tremHz = kFf4VibratoRateK / static_cast<double>(tremDivisor);
@@ -1103,9 +1110,9 @@ void SongDecoder::convertCommand(TrackWalk& walk, std::uint8_t opcode,
       const std::array<std::uint8_t, 3> raw{static_cast<std::uint8_t>(delayTicks),
                                             static_cast<std::uint8_t>(tremCode), 0};
       pushFf7(walk, 0xB8, Category::Control, "Tremolo", tick, raw);
-      // 0xB8's third operand is the SHAPE, not the depth (player.cpp:839-846); FF4's third is the
-      // depth, so the depth goes to 0xB9 where the player reads it.
-      push1(0xB9, Category::Control, "TremoloDepth", args[2]);
+      // 0xB8's third operand is the SHAPE, not the depth (player.cpp:839-846); FF4's SCALE (operand 2)
+      // is the depth, so it goes to 0xB9 where the player reads it.
+      push1(0xB9, Category::Control, "TremoloDepth", args[1]);
       break;
     }
     case 0xD8: {
@@ -1170,26 +1177,41 @@ void SongDecoder::convertCommand(TrackWalk& walk, std::uint8_t opcode,
       // same day: FF7's rate-1 sine is 6.25 Hz where FF4's own vibrato is 4.29 Hz, and a fixed
       // 96-tick delay assumes FF7's tick domain - the same two mistakes the FF6 audit measured
       // (tests/ff6_lfo_audit.cpp). The arrangement changes the TIMBRE, not the song's expression.
+      //
+      // ---- THE OPERAND ORDER, AND THE DEFECT THE OLD ONE CAUSED (docs/24 section 11.1 / 11.6) ----
+      //
+      // FF4's `D8` takes DELAY, SCALE, DIVISOR. The driver's handler fetches all three with `$0C85`;
+      // operand 2 is halved into `$0400/$0401` (`$0EC4`/`$0EC8`) where it is read only as the LFO's
+      // ARM flag and as a scale on the phase increment; operand 3 is the DIVISOR of the reciprocal at
+      // `$10C7` whose quotient lands in `$0560/$0561`, i.e. it is the RATE. `$0390`, where operand 2's
+      // halved value also lands, is written and never read (docs/24 section 11.1.1). The old code read
+      // operand 2 as the rate and operand 3 as the depth, so an effect like 108's `D8 00 02 FF` became
+      // rate code for 2 with depth 0xFF: a fast, maximal wobble where the cartridge plays a slow one of
+      // scale 2 - the user's report that the app "sounds like pitch modulation is on".
       {
-        const std::uint8_t code = ff7VibratoCodeForFf4Rate(args[1], /*preferMusical=*/false);
+        const std::uint8_t rateDivisor = args[2];
+        const std::uint8_t depthOperand = args[1];
+        const std::uint8_t code = ff7VibratoCodeForFf4Rate(rateDivisor, /*preferMusical=*/false);
         const std::array<std::uint8_t, 3> raw{static_cast<std::uint8_t>(delayTicks), code, kFf7VibratoShapeUnipolar};
         pushFf7(walk, 0xB4, Category::Control, "Vibrato", tick, raw);
-        push1(0xB5, Category::Control, "VibratoDepth", args[2]);
+        push1(0xB5, Category::Control, "VibratoDepth", depthOperand);
         tally(folded_, 0xD8,
               "FF4's unipolar vibrato becomes FF7 shape 2 on the loop-aware rate code (docs/82); the "
-              "delay is operand1 + 1 ticks");
+              "delay is operand1 + 1 ticks, operand 3 is the rate divisor and operand 2 the scale/depth");
       }
-      if (args[1] != 0) {
+      if (args[2] != 0) {
         tally(clamped_, 0xD8,
-              "the FF4 rate is 107/(operand2>>1) Hz and FF7's 0xB4 rate is an integer 6.25/code, so the "
+              "the FF4 rate is 107/(operand3>>1) Hz and FF7's 0xB4 rate is an integer 6.25/code, so the "
               "rate lands on the nearest code by ratio and the residual is a documented loss (docs/32)");
       }
       break;
     }
     case 0xD9: {
-      const std::array<std::uint8_t, 2> raw{args[1], 0};
+      // Pan LFO: DELAY, SCALE, DIVISOR, like `D7`/`D8` - operand 2 is the depth (scale), operand 3 the
+      // rate divisor. The delay has no FF7 equivalent and is named as a loss.
+      const std::array<std::uint8_t, 2> raw{args[2], 0};
       pushFf7(walk, 0xBC, Category::Control, "PanLfo", tick, raw);
-      push1(0xBD, Category::Control, "PanLfoDepth", args[2]);
+      push1(0xBD, Category::Control, "PanLfoDepth", args[1]);
       tally(operandDropped_, 0xD9, "the pan-LFO delay has no FF7 equivalent");
       break;
     }

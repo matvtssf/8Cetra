@@ -152,6 +152,45 @@ int main() {
         "effect 52's model still reaches key 191 - the pitch-register ceiling case the emulator test "
         "exists for (got " + std::to_string(effect52MaxKey) + ")");
 
+  // THE VIBRATO OPERAND ORDER (docs/24 section 11.6, applied 2026-10-22). Effect 108's stream says
+  // `D8 00 02 FF`: delay 0, SCALE 2, DIVISOR 255. The driver's $10C7 divide uses operand 3 as the rate,
+  // so the model must carry rate code for divisor 255 (0x7F, the slowest) and depth 2 (and 10 on the
+  // second voice) - not the old reading's depth 255 with a fast code for 2, which made the app sound like
+  // pitch modulation was on. This check fails loudly if the operands are swapped back.
+  {
+    auto decoded = driver->decodeRomSoundEffect(rom, 108, decodeOptions);
+    check(decoded.ok(), "effect 108 decodes for the vibrato-operand check");
+    if (decoded.ok()) {
+      int b4 = 0;
+      int depth2 = 0;
+      int depth10 = 0;
+      int shape2 = 0;
+      int oldDepth = 0;
+      for (const auto& track : decoded.value.tracks) {
+        for (std::size_t i = 0; i < track.events.size(); ++i) {
+          const auto& event = track.events[i];
+          if (event.opcode != 0xB4) continue;
+          ++b4;
+          if (event.raw[1] != 0x7F) {
+            std::printf("  effect 108 B4 rate code 0x%02X (expected 0x7F for divisor 255)\n",
+                        event.raw[1]);
+          }
+          if (event.raw[2] == 2) ++shape2;
+          if (i + 1 < track.events.size() && track.events[i + 1].opcode == 0xB5) {
+            if (track.events[i + 1].raw[0] == 2) ++depth2;
+            if (track.events[i + 1].raw[0] == 10) ++depth10;
+            if (track.events[i + 1].raw[0] == 255) ++oldDepth;
+          }
+        }
+      }
+      check(b4 == 2, "effect 108 carries both voices' vibrato, got " + std::to_string(b4));
+      check(shape2 == b4, "effect 108 vibrato uses FF4's unipolar shape 2");
+      check(depth2 > 0 && depth10 > 0,
+            "effect 108's vibrato DEPTH is FF4's operand 2 (2 and 10), not operand 3");
+      check(oldDepth == 0, "effect 108 does not carry the old swapped depth 255");
+    }
+  }
+
   if (g_failures == 0) {
     std::printf("ff4_sfx_spc_export: PASS (%d checks)\n", g_checks);
     return 0;

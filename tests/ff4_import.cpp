@@ -1481,12 +1481,12 @@ int main() {
       ++songsDriven;
 
       std::vector<int> sourceOperands;      // D8's operand 1 (delay), in walk order
-      std::vector<int> sourceRates;         // D8's operand 2 (rate), in walk order
+      std::vector<int> sourceRates;         // D8's operand 3 (rate divisor), in walk order
       for (const auto& track : ff4.value.tracks) {
         for (const auto& event : track.events) {
           if (event.opcode == 0xD8) {
             sourceOperands.push_back(event.raw[0]);
-            sourceRates.push_back(event.raw[1]);
+            sourceRates.push_back(event.raw[2]);
           }
         }
       }

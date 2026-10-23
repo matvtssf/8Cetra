@@ -864,7 +864,16 @@ the emulator, or by driving the same DSP registers on the bench) and the per-voi
 honest check is a breakpoint on `$11D0` plus the peak-to-peak period of the pitch register on a long note.
 **No measurement is invented here.**
 
-### 11.6 The code change, NOT APPLIED
+### 11.6 The code change, APPLIED 2026-10-22 (was NOT APPLIED when written)
+
+> **APPLIED (2026-10-22).** The operand swap below is now in `akao_snes_v1.cpp` and its inverse in
+> `ff4_spc_encode.cpp`: `D7`/`D8`/`D9` read **operand 3 as the rate divisor** and **operand 2 as the
+> scale/depth**. The trigger was the user's report on FF4 effect 108 (`D8 00 02 FF`): the old order made the
+> app play a fast vibrato at depth 255, which they heard as "it sounds like it's enabling pitch modulation
+> when FF4 didn't have pitch modulation". The fixed model carries rate code 0x7F (slowest, divisor 255) and
+> depths 2/10; `tests/ff4_sfx_spc_export.cpp` pins those bytes, and `tests/ff4_import.cpp` section [5b]
+> checks the whole-ROM rate code against the operand-3 law.
+
 
 Two changes, and the second is deliberately left as a single tunable constant rather than a guess dressed up
 as a derivation. **Neither is applied — this round wrote only this document and the `scratch/mod_*` probes.**

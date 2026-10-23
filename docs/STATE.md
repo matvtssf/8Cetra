@@ -1582,3 +1582,29 @@ play our decoded **model** through the cartridge's own driver, so an emulator-vs
 player/bank fault while an emulator-vs-game difference is a decode fault; the user's duplicate/decimate-and-bake
 idea is the named next step if the ceiling belongs to the model. New `tests/ff4_sfx_spc_export.cpp` (639
 checks) pins the whole export pipeline and effect 52's key-191 case.
+
+### Follow-up 3 (2026-10-22): hardware SFX capture, and the vibrato operand order (docs/24 section 11.6)
+
+The user played FF4 in the Mesen 2 MCP build while `tools/snes_dsp_capture.py` watched the S-DSP read-only
+(the first attempt wrote voice volumes and froze the music; that mistake is recorded here rather than
+repeated: the capture is now read-only and triggers on the driver's own SFX start - a track pointer into the
+effect bank at ARAM `$B300-$C9FF`). Seven SFX bursts from ordinary battles, repeated attacks reproducing
+identical bursts, show: **every captured SFX voice runs in S-DSP GAIN mode (`ADSR1 = 0xFF`), with GAIN values
+in the exponential-decrease family `0xA0/$AD/$B0/$B1/$B4` (rates 0/13/16/17/20), i.e. an exponential GAIN
+decay rather than the ADSR our converter models; the voices are panned, not centred (VOLL/VOLR ratios such
+as 28:12, 42:14, 7:23, 11:34 that stay fixed while both values ramp with the volume).** That confirms the
+user's "missing GAIN envelope" and "missing pan" reports as real hardware properties. The capture also gives
+the per-effect SRCN/pitch/envelope table for comparing the app's playback after the translation fixes.
+
+The same round fixed the **vibrato operand order** the user's "pitch modulation" report exposed: docs/24
+section 11.6 had already established that FF4's `D8` operands are delay, SCALE (read only as the LFO's arm
+flag and a scale), DIVISOR (the $10C7 divide, i.e. the rate), and the shipped converter read operand 2 as the
+rate and operand 3 as the depth. Effect 108's `D8 00 02 FF` therefore played a fast vibrato at depth 255 in
+the app; it now converts to rate code 0x7F (divisor 255) with depth 2/10, exactly the cartridge's operands.
+`D7` and `D9` take the same swap, and the SPC writer's inverse writes FF4's order (delay, depth, divisor).
+Tests: `tests/ff4_import.cpp` [5b] now checks the whole-ROM rate against the operand-3 law and
+`tests/ff4_sfx_spc_export.cpp` pins effect 108's depth/rate bytes (old order fails). ctest 151/151 in
+build-tabs; docs/24 section 11.6 is marked APPLIED with the evidence.
+
+Still open from the capture: the GAIN-mode envelope translation (the app models ADSR) and the SFX start
+routine's per-voice pan/volume initialisation.
