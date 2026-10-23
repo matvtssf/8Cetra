@@ -182,6 +182,11 @@ enum class SourceDriver : std::uint8_t {
   // an N-SPC import is NOT mapped to FF7; its own output writer and the playback bridge
   // (`ninspc_to_akao.h`) are the only reinterpretations.
   NinSnes = 2,
+  // SQUARE'S SPC700 "SUZUKI" DRIVER (docs/134, 2026-10-23): Seiken Densetsu 3 and Super Mario
+  // RPG. Same contract as NinSnes: `Event::opcode` is the snapshot's OWN status byte and
+  // `category` is the canonical classification; the playback bridge (`suzuki_to_akao.h`) is the
+  // only reinterpretation.
+  SuzukiSnes = 3,
 };
 
 struct SequenceMarker {

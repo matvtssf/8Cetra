@@ -3046,4 +3046,293 @@ std::shared_ptr<const AkaoBank> buildNinSpcBankForImport(std::span<const std::ui
   return std::make_shared<const AkaoBank>(std::move(bank));
 }
 
+// ---- THE SUZUKI BANK (docs/134 sections 4 and 7) --------------------------------------------------
+//
+// Cloned from `buildNinSpcBankForImport` above — same DIR walk, same BRR/END refusal, same
+// transcode pipeline, same "the maps are the rows the bank ACTUALLY appended" contract — with
+// the Suzuki row laws swapped in: the probe's SRCN/volume/ADSR/tuning tables, unity 69 -
+// coarse with fine@+0 (VGMTrans `SuzukiSnesInstr.cpp:263-269`), and the drum-kit formula from
+// `initializePercussionRegion`.
+
+std::shared_ptr<const AkaoBank> buildSuzukiSpcBankForImport(
+    std::span<const std::uint8_t> spc, const akseq::codec::snes::SuzukiSong& song,
+    std::string* detail) {
+  return buildSuzukiSpcBankForImport(spc, song, nullptr, detail);
+}
+
+std::shared_ptr<const AkaoBank> buildSuzukiSpcBankForImport(std::span<const std::uint8_t> spc,
+                                                            const akseq::codec::snes::SuzukiSong& song,
+                                                            SuzukiBankMaps* mapsOut,
+                                                            std::string* detail) {
+  namespace snes = akseq::codec::snes;
+  const auto parsed = snes::SpcSnapshot::fromBytes(spc);
+  if (!parsed.ok()) {
+    if (detail != nullptr) *detail = "Suzuki bank: not a usable .spc (" + parsed.error.detail + ")";
+    return nullptr;
+  }
+  const std::span<const std::uint8_t> aram = parsed.value.aram();
+  const std::uint32_t dirPage = song.probe.dirPage;
+  if (dirPage == 0) {
+    if (detail != nullptr) *detail = "Suzuki bank: the loader's DIR page is zero";
+    return nullptr;
+  }
+
+  // The DIR walk and the BRR/END refusal: cloned from the N-SPC builder (one-shots carry
+  // loop == start; the honest byte bound is the next higher DIR start).
+  std::vector<std::uint32_t> dirStarts;
+  for (int slot = 0; slot < 0x40; ++slot) {
+    const std::uint32_t at = dirPage + 4u * slot;
+    if (at + 4 > aram.size()) break;
+    const std::uint32_t s = aram[at] | (aram[at + 1] << 8);
+    if (s >= 0x0100 && s < aram.size()) dirStarts.push_back(s);
+  }
+  std::sort(dirStarts.begin(), dirStarts.end());
+  dirStarts.erase(std::unique(dirStarts.begin(), dirStarts.end()), dirStarts.end());
+
+  auto dirEntry = [&](std::uint8_t srcn, std::uint32_t* start, std::uint32_t* loop,
+                      std::uint32_t* bound) -> bool {
+    const std::uint32_t at = dirPage + 4u * srcn;
+    if (at + 4 > aram.size()) return false;
+    const std::uint32_t s = aram[at] | (aram[at + 1] << 8);
+    const std::uint32_t l = aram[at + 2] | (aram[at + 3] << 8);
+    if (s < 0x0100 || l > aram.size()) return false;
+    if (l > s && (l - s) % 9 != 0) return false;
+    *start = s;
+    *loop = l;
+    *bound = static_cast<std::uint32_t>(aram.size());
+    const auto above = std::upper_bound(dirStarts.begin(), dirStarts.end(), s);
+    if (above != dirStarts.end()) *bound = *above;
+    return true;
+  };
+
+  AkaoBank bank;
+  bank.spuDest = 0x1000;
+  std::uint32_t cursor = bank.spuDest;
+  std::size_t tunedRows = 0;
+  std::size_t gainModeRows = 0;
+  std::size_t skipped = 0;
+  bool fatal = false;
+
+  SuzukiBankMaps mapsStorage;
+  SuzukiBankMaps* maps = mapsOut != nullptr ? mapsOut : &mapsStorage;
+  maps->programMap.assign(0x80, -1);
+  maps->kitRow.assign(128, -1);
+
+  // One row's inputs. `rootKey`/`fineCents` come from the TABLE LAW (melodic: 69 - coarse,
+  // fine/256 * 100 cents; kit: the VGMTrans drum formula), then the transcode's stored-rate
+  // shift is applied on top exactly as the N-SPC builder applies it.
+  struct RowSpec {
+    std::uint8_t srcn = 0;
+    std::uint8_t adsr1 = 0;
+    std::uint8_t adsr2 = 0;
+    int rootKey = 72;
+    int fineCents = 0;
+    std::string name;
+    int percussionIndex = -1;      // kit note index; -1 for melodic
+    std::int16_t percussionPan = -1;
+  };
+
+  auto appendRow = [&](const RowSpec& row) -> bool {
+    std::uint32_t start = 0;
+    std::uint32_t loop = 0;
+    std::uint32_t bound = 0;
+    if (!dirEntry(row.srcn, &start, &loop, &bound) || bound <= start) {
+      ++skipped;
+      return false;
+    }
+    const std::span<const std::uint8_t> brr = aram.subspan(start, bound - start);
+    const BrrStream decoded = decodeBrr(brr);
+    if (!decoded.ended || decoded.pcm.size() < kAutoMinPcmSamples) {
+      ++skipped;
+      return false;
+    }
+    const bool isLooped = decoded.looped;
+    const std::size_t sourceLoop =
+        !isLooped ? decoded.pcm.size()
+                  : (loop > start ? (loop - start) / 9u * 16u : 0u);
+    const SnesTranscodedSample transcoded =
+        transcodeSnesBrrSample(decoded, isLooped, sourceLoop, /*keepLoopStart=*/true);
+    if (transcoded.status == SnesTranscodeStatus::fatal) {
+      if (detail != nullptr) *detail = "Suzuki bank: " + transcoded.error;
+      fatal = true;
+      return false;
+    }
+    if (transcoded.status == SnesTranscodeStatus::unusable) {
+      ++skipped;
+      return false;
+    }
+    AkaoArticulation art;
+    art.spuStart = cursor;
+    art.spuLoop =
+        transcoded.looped
+            ? cursor + static_cast<std::uint32_t>(transcoded.loopBlock) * 16u
+            : cursor;
+    art.sourceBrrBytes =
+        (loop > start ? loop : start + static_cast<std::uint32_t>(decoded.blocks) * 9u) - start;
+    art.sourceBrrOffset = 0x100u + start;
+    art.sourceBrrLoop = loop > start ? loop - start : 0u;
+    art.storedRateHz = static_cast<std::uint32_t>(std::lround(transcoded.storedRateHz));
+    if ((row.adsr1 & 0x80) != 0) {
+      art.adsrFields = akaoSnesEnvelopeFor(row.adsr1, row.adsr2);
+    } else {
+      // A GAIN-MODE ROW'S TAIL IS THE SOUND: ADSR1's mode bit is clear, so the S-DSP hands the
+      // level to the second byte, which is then the GAIN register. The mapping below is the
+      // N-SPC builder's measured law (docs/132 section 2.5; cloned rather than re-derived so
+      // the two families' GAIN rows cannot drift apart).
+      const std::uint8_t gain = row.adsr2;
+      std::uint8_t adsr1 = 0;
+      std::uint8_t adsr2 = 0;
+      if ((gain & 0x80) != 0) {
+        const int level = (gain & 0x7f) * 7 / 127;
+        adsr1 = 0x00;
+        adsr2 = static_cast<std::uint8_t>((level & 7) << 5);
+      } else {
+        const unsigned rate = gain & 0x1f;
+        double targetMs = ff4GainDecayToSilenceMs(rate);
+        if (!std::isfinite(targetMs)) {
+          adsr1 = 0x00;
+          adsr2 = 0xE0;
+        } else {
+          int best = 1;
+          double bestErr = 1e30;
+          for (int d = 1; d <= 7; ++d) {
+            const double ms = ff4DecayToSilenceMs(44100, static_cast<unsigned>(d));
+            const double err = std::fabs(ms - targetMs);
+            if (err < bestErr) {
+              bestErr = err;
+              best = d;
+            }
+          }
+          adsr1 = static_cast<std::uint8_t>(0x80 | (best << 4));
+          adsr2 = 0x00;
+        }
+      }
+      art.adsrFields = akaoSnesEnvelopeFor(adsr1, adsr2);
+      ++gainModeRows;
+    }
+    art.adsr = adsrFromFields(art.adsrFields.data());
+    const RateTuningShift shift = rateTuningShift(transcoded.storedRateHz);
+    art.unityKey = row.rootKey - shift.semitones;
+    art.fineTuneCents = row.fineCents + shift.cents + transcoded.loopPitchCorrectionCents;
+    art.percussionIndex = static_cast<std::int16_t>(row.percussionIndex);
+    art.percussionPan = row.percussionPan;
+    ++tunedRows;
+    bank.articulations.push_back(art);
+    bank.articulationNames.push_back(row.name);
+    bank.samples.insert(bank.samples.end(), transcoded.blocks.begin(), transcoded.blocks.end());
+    cursor += static_cast<std::uint32_t>(transcoded.blocks.size());
+    return true;
+  };
+
+  // ---- the melodic rows, program 0..0x7F in order ---------------------------------------------------
+  std::size_t melodicRows = 0;
+  std::size_t validPrograms = 0;
+  for (int program = 0; program < 0x80; ++program) {
+    const auto& inst = song.instruments[static_cast<std::size_t>(program)];
+    if (!inst.valid) continue;
+    ++validPrograms;
+    maps->programMap[static_cast<std::size_t>(program)] =
+        static_cast<std::int32_t>(bank.articulations.size());
+    RowSpec row;
+    row.srcn = inst.srcn;
+    row.adsr1 = inst.adsr1;
+    row.adsr2 = inst.adsr2;
+    row.rootKey = 69 - static_cast<int>(inst.coarse);
+    row.fineCents = static_cast<int>(std::lround(inst.fine * 100.0 / 256.0));
+    row.name = "Instrument " + std::to_string(program);
+    if (appendRow(row)) {
+      ++melodicRows;
+    } else {
+      maps->programMap[static_cast<std::size_t>(program)] = -1;
+    }
+    if (fatal) return nullptr;
+  }
+
+  // ---- the kit rows, one per header entry, keyed by note index --------------------------------------
+  //
+  // VGMTrans `SuzukiSnesDrumKitRgn::initializePercussionRegion` (SuzukiSnesInstr.cpp:293-328):
+  // key = noteIndex + KEY_BIAS (60), unity = (commonUnity + 60) - entryUnityKey + noteIndex,
+  // volume = entryVolume / 256, pan only when the entry's pan byte < 0x80.
+  std::size_t kitRows = 0;
+  for (const snes::SuzukiKitEntry& entry : song.drumKit) {
+    const int noteIndex = entry.noteIndex;
+    if (noteIndex >= 128) continue;  // the parse only yields bytes < 0x80
+    auto invalid = [&]() { maps->kitRow[static_cast<std::size_t>(noteIndex)] = -1; ++skipped; };
+    if (entry.baseInstr >= 0x80) {
+      invalid();
+      continue;
+    }
+    const std::uint32_t srcnAt =
+        static_cast<std::uint32_t>(song.probe.srcnTable) + entry.baseInstr;
+    if (srcnAt >= aram.size()) {
+      invalid();
+      continue;
+    }
+    const std::uint8_t srcn = aram[srcnAt];
+    if (srcn >= 0x40) {
+      invalid();
+      continue;
+    }
+    const std::uint32_t tuneAt = static_cast<std::uint32_t>(song.probe.tuningTable) + 2u * srcn;
+    const std::uint32_t adsrAt = static_cast<std::uint32_t>(song.probe.adsrTable) + 2u * srcn;
+    if (tuneAt + 1 >= aram.size() || adsrAt + 1 >= aram.size()) {
+      invalid();
+      continue;
+    }
+    const std::uint8_t fine = aram[tuneAt];
+    const int coarse = static_cast<std::int8_t>(aram[tuneAt + 1]);
+    const std::uint8_t adsr1 = aram[adsrAt];
+    const std::uint8_t adsr2 = aram[adsrAt + 1];
+    if ((static_cast<std::uint16_t>(adsr1) | (adsr2 << 8)) == 0 ||
+        (fine == 0xff && aram[tuneAt + 1] == 0xff)) {
+      invalid();
+      continue;
+    }
+    const int commonUnity = 69 - coarse;
+    RowSpec row;
+    row.srcn = srcn;
+    row.adsr1 = adsr1;
+    row.adsr2 = adsr2;
+    row.rootKey = (commonUnity + 60) - static_cast<int>(entry.unityKey) + noteIndex;
+    row.fineCents = static_cast<int>(std::lround(fine * 100.0 / 256.0));
+    row.name = "Drum " + std::to_string(noteIndex);
+    row.percussionIndex = noteIndex;
+    row.percussionPan = entry.pan < 0x80 ? static_cast<std::int16_t>(entry.pan) : -1;
+    maps->kitRow[static_cast<std::size_t>(noteIndex)] =
+        static_cast<std::int32_t>(bank.articulations.size());
+    if (appendRow(row)) {
+      ++kitRows;
+    } else {
+      maps->kitRow[static_cast<std::size_t>(noteIndex)] = -1;
+    }
+    if (fatal) return nullptr;
+  }
+
+  bank.sampleSize = static_cast<std::uint32_t>(bank.samples.size());
+  bank.percussionFirstRow = melodicRows;
+  bank.percussionRows = bank.articulations.size() - melodicRows;
+
+  if (bank.articulations.empty()) {
+    if (detail != nullptr) {
+      *detail = "Suzuki bank: none of the song's instrument programs or kit entries decoded to "
+                "a playable sample (DIR page $" + std::to_string(dirPage) + ")";
+    }
+    return nullptr;
+  }
+  if (detail != nullptr) {
+    *detail = "Suzuki bank (" + std::string(snes::suzukiVersionName(song.version)) + "): " +
+              std::to_string(melodicRows) + " melodic row(s) of " +
+              std::to_string(validPrograms) + " valid program(s) + " + std::to_string(kitRows) +
+              " kit row(s); " + std::to_string(tunedRows) +
+              " tuned from the table's fine/coarse bytes; " + std::to_string(gainModeRows) +
+              " GAIN-mode row(s) keep the measured GAIN mapping; " + std::to_string(skipped) +
+              " row(s) skipped (no usable DIR entry / table refusal); " +
+              std::to_string(bank.samples.size()) + " bytes of SPU-ADPCM" +
+              (kitRows > 0
+                   ? "; kit entry volumes (vol/256) not applied — AkaoArticulation has no "
+                     "per-row volume field (docs/134 §8)"
+                   : "");
+  }
+  return std::make_shared<const AkaoBank>(std::move(bank));
+}
 }  // namespace akseq::play

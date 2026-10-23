@@ -34,6 +34,7 @@
 
 #include "akseq/chip/spu_voice.h"
 #include "akseq/codec/snes/ninspc_spc.h"
+#include "akseq/codec/snes/suzuki_spc.h"
 
 #include <algorithm>
 #include <array>
@@ -923,6 +924,37 @@ struct NinSpcBankMaps {
 [[nodiscard]] std::shared_ptr<const AkaoBank> buildNinSpcBankForImport(
     std::span<const std::uint8_t> spc, const codec::snes::NinSpcSong& song,
     NinSpcBankMaps* mapsOut, std::string* detail = nullptr);
+
+// THE SUZUKI BANK, from a decoded snapshot (docs/134 sections 4 and 7).
+//
+// One articulation per VALID melodic program (0..0x7F, the probe's tables — SRCN, the ADSR
+// pair, tuning fine@+0 / coarse@+1 per VGMTrans `SuzukiSnesInstr.cpp`, unity key 69 - coarse),
+// then one row per drum-kit entry (key 60 + noteIndex, unity (69 - coarse + 60) -
+// entryUnityKey + noteIndex, pan when the entry's pan byte < 0x80). The PCM comes from the
+// snapshot's DIR entry through the same transcode pipeline every SNES bank uses. Like the
+// N-SPC bank it carries NO `programMap` on purpose: the playback bridge emits articulation
+// indices directly, and an index below the row count resolves to itself through the FF7
+// modulo.
+//
+// `song` must be the decode OF `spc` — the rows are built from the tables the decode read.
+[[nodiscard]] std::shared_ptr<const AkaoBank> buildSuzukiSpcBankForImport(
+    std::span<const std::uint8_t> spc, const codec::snes::SuzukiSong& song,
+    std::string* detail = nullptr);
+
+// THE ROWS THE BANK ACTUALLY APPENDED: program 0..0x7F -> articulation (-1 = none), and kit
+// note index 0..127 -> articulation (-1 = none). The decode's instrument `valid` flags and the
+// kit list assume the tables read cleanly; a row whose DIR entry does not bound a real sample
+// is SKIPPED by the builder, and the bridge must follow THESE maps or every later program
+// sounds the wrong row (the measured N-SPC defect this struct exists for).
+struct SuzukiBankMaps {
+  std::vector<std::int32_t> programMap;  // program -> articulation (-1 = none)
+  std::vector<std::int32_t> kitRow;      // kit note index -> articulation (-1 = none)
+};
+
+// The same builder, handing back the true row maps.
+[[nodiscard]] std::shared_ptr<const AkaoBank> buildSuzukiSpcBankForImport(
+    std::span<const std::uint8_t> spc, const codec::snes::SuzukiSong& song,
+    SuzukiBankMaps* mapsOut, std::string* detail = nullptr);
 
 // THE SLOT-KEYED FORM FOR A CARTRIDGE WHOSE PER-SONG SLOT TABLE THE SNAPSHOTS PROVED: Chrono Trigger.
 //
