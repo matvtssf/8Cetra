@@ -50,7 +50,8 @@ QTableWidgetItem* cell(const QString& text, bool bold) {
 }  // namespace
 
 ReverbDialog::ReverbDialog(const Theme& theme, const QString& effectName, int currentType,
-                           bool derivedFromFf4Echo, double ff4EchoDelayMs, QWidget* parent)
+                           bool derivedFromFf4Echo, double ff4EchoDelayMs,
+                           const QString& sourceDriverId, QWidget* parent)
     : QDialog(parent), theme_(theme), currentType_(currentType) {
   setWindowTitle(text("reverb.title", {{"effect", effectName.toStdString()}}));
   setWindowFlags(Qt::Dialog | Qt::FramelessWindowHint);
@@ -152,6 +153,20 @@ ReverbDialog::ReverbDialog(const Theme& theme, const QString& effectName, int cu
     derived->setWordWrap(true);
     derived->setObjectName(QStringLiteral("dialogNote"));
     column->addWidget(derived);
+  }
+
+  // THE FFX DRIVER'S OWN REVERB, SHOWN NEXT TO THE PS1 PRESETS (the user, 2026-10-22: "if there's
+  // templates or presets used that the music driver lists, it will need to show those with the
+  // reverb settings too"). The real hardware is two independent SPU2 reverb units (one per 24-voice
+  // core) writing into the 2 MB sample RAM; the oracle measured 262 EON writes against 54 key-ons on
+  // 109 Battle, so the send is the driver's default rather than a per-note command. The presets this
+  // table lists are the PS1 unit's — the same Hall stand-in the player runs for an FFX song today —
+  // and the note names the difference rather than pretending they are the same chip.
+  if (sourceDriverId == QLatin1String("ffx")) {
+    auto* ffxNote = new QLabel(text("reverb.note.ffx"), this);
+    ffxNote->setWordWrap(true);
+    ffxNote->setObjectName(QStringLiteral("dialogNote"));
+    column->addWidget(ffxNote);
   }
 
   auto* buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel, this);

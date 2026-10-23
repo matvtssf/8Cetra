@@ -474,6 +474,11 @@ driver.title.nds = NINTENDO DS (2SF)
 #. The Square PS2 / SPU2 source row (2026-10-21, docs/122/123): PSF2 containers with a Square
 #. BGM + WD bank. A source until the ffx PSF2 writer registers; its songs convert to FF9 today.
 driver.title.ffx = FINAL FANTASY X (PLAYSTATION 2)
+#. The N-SPC (Nintendo SPC700) rows (2026-10-22, docs/132): Super Mario World's Earlier driver and
+#. Quintet's two Standard-base drivers, each with its own input reader and output writer.
+driver.title.actraiser = ACTRAISER (N-SPC)
+driver.title.actraiser2 = ACTRAISER 2 (N-SPC)
+driver.title.smw = SUPER MARIO WORLD (N-SPC)
 driver.alloc = CHANNEL MAPPING
 #. How the driver decides which hardware voice a track sounds on.
 driver.alloc.onetoone = tracks map to channels one to one
@@ -1094,6 +1099,9 @@ reverb.note.song = The preset is one halfword in the song's own header, so it ap
 #. Provenance for an FF4 import, where the preset is DERIVED from the S-DSP echo delay rather than authored.
 #. {delay} is the echo delay in milliseconds.
 reverb.note.derived = Chosen from the FF4 echo delay of {delay} ms. FF4's echo feedback and its 8-tap FIR have no PlayStation equivalent: the preset's own comb coefficients fix the decay, and the SPU has no user filter.
+#. Shown when the song is an FFX / Square PS2 import. Names the real driver's reverb so the PS1
+#. presets above are not mistaken for the SPU2 hardware (the user, 2026-10-22).
+reverb.note.ffx = This song is Final Fantasy X (SPU2). The real driver runs two independent reverb units, one per 24-voice core, writing into the 2 MB sample RAM. The presets above are the PlayStation 1 unit's — the same Hall stand-in this build plays for an FFX song — until the SPU2 reverb lands.
 reverb.col.preset = Preset
 #. The shortest delay path in the preset: what the ear hears as the effect's onset.
 reverb.col.tap = First tap

@@ -11757,7 +11757,10 @@ QWidget* MainWindow::dialogForCheck(const QString& which) {
     return new InsertMeterDialog(theme_, tpb, num, num, den, InsertPosition{}, this);
   }
   if (which == QLatin1String("reverb")) {
-    return new ReverbDialog(theme_, effectName(), static_cast<int>(seq_.reverbType), false, 0.0, this);
+    // THE SOURCE ID REACHES THE DIALOG so an FFX song's modal can name the SPU2 reverb next to the
+    // PS1 presets (the user, 2026-10-22: the selector must show the driver's own parameters too).
+    return new ReverbDialog(theme_, effectName(), static_cast<int>(seq_.reverbType), false, 0.0,
+                            QString::fromStdString(driverId_), this);
   }
   // THE EXPORT MODAL ITSELF. The label the user reported ("The export modal needs to show 'SPC' instead of
   // 'PSF' when exporting in FF4 5 or 6 drivers") can only be proven by looking at the real modal, so this
@@ -21215,7 +21218,7 @@ void MainWindow::onReverbPresetChange() {
     return;
   }
   ReverbDialog dialog(theme_, effectName(), static_cast<int>(seq_.reverbType), driverId_ == "ff4", 0.0,
-                      this);
+                      QString::fromStdString(driverId_), this);
   lastReverbSummary_ = dialog.summary();
   // A CANCEL IS A REAL ANSWER and changes nothing, so there is nothing to report: the dialog closes and the
   // song is exactly as it was. Only an actual change gets a status line and an undo entry.
