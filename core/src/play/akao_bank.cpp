@@ -6,6 +6,11 @@
 
 // THE EXACT LOOP SOLVE: the arithmetic that replaced the loop-point search in the FF6 builder below.
 #include "akseq/play/loop_alignment.h"
+// THE TARGET-AWARE EXPORT TRADE: the PS1 host-image export is this file's `compactBankForExport` ->
+// `replaceBankInImage` pair, so the user's "on PS1 and PS2 it should be used as a sample that eats the
+// aram budget" transform is applied at the top of `compactBankForExport`, from the one implementation in
+// `streamed_sample_animation.cpp` (never duplicated here).
+#include "akseq/play/streamed_sample_animation.h"
 #include "akseq/config/instrument_catalog.h"
 
 #include "akseq/chip/spu_adpcm.h"
@@ -3902,23 +3907,36 @@ AkaoBank compactBankForExport(const AkaoBank& bank, std::size_t programs) {
       bank.samples.empty()) {
     return out;
   }
+  // THE USER'S TRADE FOR THE FF7 HOST-IMAGE EXPORT (the user, 2026-10-22: "On PS1 and PS2 though it
+  // should be used as a sample that eats the aram budget. And the long loop point needs to be found if
+  // used as a sample."). This function is the PS1 export's bank builder -- the UI's `psfBankRewrite`
+  // passes its result to `replaceBankInImage` -- and there is no driver-side streaming on the
+  // PlayStation, so the backup-noise row must become a REAL looping sample here. The transform lives in
+  // `streamed_sample_animation.cpp` (one implementation for every target); a bank with no streamed row
+  // is copied through unchanged, which is what keeps every existing export byte-identical.
+  const AkaoBank* source = &bank;
+  StreamedSampleExportPlan streamedPlan;
+  if (!bank.streamedSamples.empty()) {
+    streamedPlan = buildStreamedSampleExportPlan(bank, StreamedSampleExportTarget::PlayStation1);
+    source = &streamedPlan.bank;
+  }
   // EVERYTHING EXCEPT THE ARTICULATION TABLE TRAVELS UNCHANGED. The samples are the imported bank itself,
   // not a selection: the export's job is to carry the samples, and a program the sequence never names is
   // unreachable in the file anyway.
-  out = bank;
+  out = *source;
   out.articulations.clear();
   out.articulationNames.clear();
   out.programMap.assign(programs, -1);
-  std::vector<int> oldToNew(bank.articulations.size(), -1);
+  std::vector<int> oldToNew(source->articulations.size(), -1);
   for (std::size_t p = 0; p < programs; ++p) {
-    const std::size_t old = bank.articulationForProgram(static_cast<std::int32_t>(p));
+    const std::size_t old = source->articulationForProgram(static_cast<std::int32_t>(p));
     if (old >= oldToNew.size()) return AkaoBank{};
     int& mapped = oldToNew[old];
     if (mapped < 0) {
       mapped = static_cast<int>(out.articulations.size());
-      out.articulations.push_back(bank.articulations[old]);
-      out.articulationNames.push_back(old < bank.articulationNames.size()
-                                          ? bank.articulationNames[old]
+      out.articulations.push_back(source->articulations[old]);
+      out.articulationNames.push_back(old < source->articulationNames.size()
+                                          ? source->articulationNames[old]
                                           : std::string());
     }
     out.programMap[p] = mapped;

@@ -191,7 +191,15 @@ class Ff8OutputDriver final : public OutputDriver {
         codec::akao::mapEffects(*request.sequence, config::AkaoVersion::V3_1, request.bank);
     fillReport(mapped.report, result.report);
 
-    auto encoded = codec::akao::encodeV3Song(mapped.sequence, *request.bank, options);
+    // THE USER'S TRADE FOR A PLAYSTATION TARGET (the user, 2026-10-22: "On PS1 and PS2 though it should
+    // be used as a sample that eats the aram budget"). No driver-side streaming exists on the
+    // PlayStation, so the exported collection carries the backup noise as a REAL sample: the whole
+    // reference recording, looped at the measured long loop point, its bytes charged to the ARAM
+    // profile. The plan's bank is what is written; its report lines state the trade and the charge.
+    const play::StreamedSampleExportPlan streamedPlan = play::buildStreamedSampleExportPlan(
+        *request.bank, play::StreamedSampleExportTarget::PlayStation1);
+
+    auto encoded = codec::akao::encodeV3Song(mapped.sequence, streamedPlan.bank, options);
     if (!encoded.ok()) {
       result.report.diagnostics.push_back("FF8 output: " + encoded.error.detail);
       return {.value = std::move(result), .error = encoded.error};
@@ -209,10 +217,8 @@ class Ff8OutputDriver final : public OutputDriver {
             std::to_string(encoded.value.collection.arts) + " art(s), " +
             std::to_string(encoded.value.collection.sampleSize) + " sample byte(s); place it in a " +
             "MiniPSF with _lib=ff8.psflib");
-    // THE USER'S TRADE FOR A PLAYSTATION TARGET: the static representative frame IS the collection's
-    // sample bytes (the bank's own sample), so the encoder above already wrote it; this states it.
-    for (std::string& line : play::streamedSampleExportReport(*request.bank, /*snesTarget=*/false)) {
-      result.report.diagnostics.push_back(std::move(line));
+    for (const std::string& line : streamedPlan.report) {
+      result.report.diagnostics.push_back(line);
     }
     return {.value = std::move(result), .error = {}};
   }
@@ -287,7 +293,12 @@ class Ff9OutputDriver final : public OutputDriver {
         codec::akao::mapEffects(*request.sequence, config::AkaoVersion::V3_2, request.bank);
     fillReport(mapped.report, result.report);
 
-    auto encoded = codec::akao::encodeV3Song(mapped.sequence, *request.bank, options);
+    // THE USER'S TRADE FOR A PLAYSTATION TARGET: the same target-aware plan as FF8 -- the backup noise
+    // becomes a REAL looping sample with its measured long loop point, charged to the ARAM profile.
+    const play::StreamedSampleExportPlan streamedPlan = play::buildStreamedSampleExportPlan(
+        *request.bank, play::StreamedSampleExportTarget::PlayStation1);
+
+    auto encoded = codec::akao::encodeV3Song(mapped.sequence, streamedPlan.bank, options);
     if (!encoded.ok()) {
       result.report.diagnostics.push_back("FF9 output: " + encoded.error.detail);
       return {.value = std::move(result), .error = encoded.error};
@@ -311,11 +322,12 @@ class Ff9OutputDriver final : public OutputDriver {
             " byte(s) of the driver base and wraps the PSF header; " +
             std::to_string(encoded.value.collection.arts) + " art(s), " +
             std::to_string(encoded.value.collection.sampleSize) + " sample byte(s)");
-    // THE USER'S TRADE FOR A PLAYSTATION TARGET (docs/94 section 6D4): no in-sample animator here, so a
-    // driver-streamed row is written as its static representative frame -- which is the bank's own sample
-    // bytes, i.e. exactly what the encoder above just emitted. The capture verdict travels with the bank.
-    for (std::string& line : play::streamedSampleExportReport(*request.bank, /*snesTarget=*/false)) {
-      result.report.diagnostics.push_back(std::move(line));
+    // THE USER'S TRADE FOR A PLAYSTATION TARGET (docs/94 section 6D4): no in-sample animator exists on
+    // the PlayStation, so a driver-streamed row is written as the real looping sample the target-aware
+    // plan adds (or, with no such row, the bank's own sample bytes) -- and the plan's report states the
+    // trade and the ARAM charge.
+    for (const std::string& line : streamedPlan.report) {
+      result.report.diagnostics.push_back(line);
     }
     return {.value = std::move(result), .error = {}};
   }
@@ -1037,7 +1049,13 @@ class FfxOutputDriver final : public OutputDriver {
     }
     codec::ps2::Psf2EncodeOptions options;
     options.title = request.title;
-    auto encoded = codec::ps2::encodePsf2Container(*request.sequence, *request.bank, options);
+    // THE USER'S TRADE ON PS2: "On PS1 and PS2 though it should be used as a sample that eats the aram
+    // budget." There is no driver-side streaming on the SPU2 side either, so the plan adds the backup
+    // noise as a REAL looping sample (the measured long loop, 44.1 kHz SPU-ADPCM) against the 2 MiB
+    // profile, and its report states the byte charge. The WD bank the writer builds is the plan's bank.
+    const play::StreamedSampleExportPlan streamedPlan = play::buildStreamedSampleExportPlan(
+        *request.bank, play::StreamedSampleExportTarget::PlayStation2);
+    auto encoded = codec::ps2::encodePsf2Container(*request.sequence, streamedPlan.bank, options);
     if (!encoded.ok()) {
       result.report.diagnostics.push_back("FFX output: " + encoded.error.detail);
       return {.value = std::move(result), .error = encoded.error};
@@ -1057,6 +1075,9 @@ class FfxOutputDriver final : public OutputDriver {
           line.rfind("square-ps2-out: 0xC2/0xC3", 0) == 0) {
         ++result.report.dropped;
       }
+    }
+    for (const std::string& line : streamedPlan.report) {
+      result.report.diagnostics.push_back(line);
     }
     return {.value = std::move(result), .error = {}};
   }

@@ -94,15 +94,81 @@ struct StreamedNoiseRequest {
 
 // Build the streaming frames for the noise instrument. The loop region is replaced once per emulated frame
 // with a fresh cut of the reference (the PSX loop length is exact: each frame encodes to the row's loop
-// block run), so the voice keeps its attack, pitch, envelope and pan and only its TIMBRE evolves -- the
-// static sample is what an export carries (the user's fair trade).
+// block run), so the voice keeps its attack, pitch, envelope and pan and only its TIMBRE evolves.
 [[nodiscard]] StreamedSampleAnimationResult buildStreamedNoiseAnimation(const StreamedNoiseRequest& request);
 
 // THE USER'S TRADE, AS EXPORT-REPORT LINES. For an SNES target the driver does the rewriting itself, so
 // nothing is written as animation and the base snapshot's bytes stay; for a PlayStation target there is
-// no in-sample animator, so the static representative frame the bank already carries IS the trade. The
+// no in-sample animator, so the target-aware plan below states what the exported file carries. The
 // capture's own verdict (every played slot static, for every song captured so far) is stated too, so an
 // export report never leaves the reader guessing which half applied.
+//
+// Kept with its original signature because the UI's FF7 host-image export calls it; it delegates to
+// `buildStreamedSampleExportPlan` so the report and the written bytes cannot disagree.
 [[nodiscard]] std::vector<std::string> streamedSampleExportReport(const AkaoBank& bank, bool snesTarget);
+
+// =============================================================================
+// THE TARGET-AWARE EXPORT: THE USER'S 2026-10-22 REQUEST, IMPLEMENTED
+// =============================================================================
+//
+// The user, verbatim: *"there are also ARAM-updating streamed samples being used and the wav file in our
+// workspace can be used to play the backup 'noise' sound that's used in FF5/FF6/CT as a secondary noise
+// (because the noise clock would be reserved for SFX and this noise would be used as a secondary noise).
+// If imported, it wouldn't affect our ARAM count because our output wouldn't encode it as a noise sample
+// on SNES drivers like FF5/6/CT since it's a driver feature. On PS1 and PS2 though it should be used as a
+// sample that eats the aram budget. And the long loop point needs to be found if used as a sample."*
+//
+// THE TWO HALVES ARE NOT THE SAME FILE. The bank the Player streams from is NOT the bank a PlayStation
+// target must carry:
+//   * SNES targets (ff4/ff5/ff6/ct): the backup noise is a DRIVER FEATURE. The target's own unmodified
+//     driver streams the sample's contents through ARAM itself and keeps the S-DSP noise clock for SFX,
+//     so the export must add NO sample and charge NO ARAM. The plan's bank is a byte-identical copy of
+//     the loaded bank (the captured static sample stays exactly as the driver expects it).
+//   * PS1 (ff7/ff8/ff9) and PS2 (ffx/SPU2) targets: neither driver has that feature, so the exported bank
+//     carries the backup noise as a REAL sample: the whole user reference recording, encoded to the
+//     target's SPU-ADPCM at 44.1 kHz and looped at the measured long loop point (the constants
+//     `kStreamedNoiseLongLoop*` in `codec/snes/streamed_samples_generated.h`, measured by
+//     tools/make_streamed_sample_table.py). The streamed rows are REDIRECTED to it, and its exact byte
+//     count is the ARAM charge the plan reports -- that is the trade the user asked for.
+enum class StreamedSampleExportTarget {
+  SnesDriver,    // ff4 / ff5 / ff6 / ct (also the ct ROM writer's snapshot)
+  PlayStation1,  // ff7 host image (compactBankForExport), ff8, ff9
+  PlayStation2,  // ffx PSF2 / SPU2 (2 MiB sample RAM profile)
+};
+
+[[nodiscard]] const char* streamedSampleExportTargetName(StreamedSampleExportTarget target) noexcept;
+
+// WHAT THE EXPORT COSTS. `addedSampleBytes` is the number the ARAM budget/meter must move by: exactly one
+// sample for a PS1/PS2 target (0 for SNES), its SPU-ADPCM block run. `bankSampleBytes` is the exported
+// bank's whole sample section, so `bankSampleBytes - addedSampleBytes` is the loaded bank's own bytes.
+struct StreamedSampleExportCost {
+  std::size_t addedSamples = 0;       // 0 on SNES (driver feature), 1 on PS1/PS2 when a row exists
+  std::size_t addedSampleBytes = 0;   // the ARAM charge; equals the encoded block run of the sample
+  std::size_t bankSampleBytes = 0;    // the exported bank's whole sample section
+  std::size_t aramBudgetBytes = 0;    // the target profile's sample RAM (0 = the SNES snapshot has none)
+  bool fitsAram = true;               // bankSampleBytes <= aramBudgetBytes (always true for SNES)
+  std::uint32_t loopStartSample = 0;  // the measured long loop start inside the reference recording
+  std::uint32_t loopLengthSamples = 0;// the measured loop length (whole 28-sample blocks)
+  double loopLengthSeconds = 0.0;
+  // THE ENCODED SEAM, not the source-domain one: |decoded[loopStart] - decoded[loopEnd-1]| divided by the
+  // median adjacent step of the decoded sample. This is the residual the exported file really has.
+  double encodedSeamStepResidual = 0.0;
+};
+
+struct StreamedSampleExportPlan {
+  // The bank the target's file must carry. SNES: a byte-identical copy of the input. PS1/PS2: the input
+  // plus the real looping backup-noise sample, with the streamed rows redirected to it.
+  AkaoBank bank;
+  StreamedSampleExportTarget target = StreamedSampleExportTarget::SnesDriver;
+  bool driverFeature = false;  // SNES and rows present: the driver does it, nothing is added
+  StreamedSampleExportCost cost;
+  std::vector<std::string> report;  // the user-visible trade lines, appended to the export diagnostics
+};
+
+// Build the target-aware export plan (and the report lines that state the trade). Pure: the input bank is
+// not modified; the result is deterministic, so the bytes a writer emits and the report a UI prints are
+// the same answer.
+[[nodiscard]] StreamedSampleExportPlan buildStreamedSampleExportPlan(
+    const AkaoBank& bank, StreamedSampleExportTarget target);
 
 }  // namespace akseq::play

@@ -36,14 +36,25 @@
 //       a sample, so there is no real song whose A/B could be claimed; the reference audio is the
 //       character the instrument must have, and the per-song capture behind [1]/[2] is what says no song
 //       currently needs it.
-//   [5] THE EXPORT TRADE, BOTH HALVES. An SNES target's report says the driver performs the rewrite and
-//       no animation is written, and an actual `ff6` export of the real fixture keeps the base snapshot's
-//       sample bytes; a PlayStation target's report says the STATIC representative frame is what the
-//       bank's sample bytes are (which is what the PSX writers emit), and attaching the animation does not
-//       change those bytes.
+//   [5] THE EXPORT TRADE, BOTH HALVES. An SNES target's report says the backup noise is a DRIVER FEATURE
+//       -- the target's own driver streams the contents and keeps the noise clock for SFX, so no sample is
+//       added and the ARAM budget is not charged -- and an actual `ff6` export of the real fixture keeps
+//       the base snapshot's sample bytes. A PS1/PS2 target has no such driver, so its export carries the
+//       backup noise as a REAL sample: the user's reference recording, looped at the measured long loop
+//       point, its exact byte count charged to the ARAM budget.
+//   [6] THE LONG LOOP POINT AND THE TARGET-AWARE PLAN. The loop point is re-derived from the embedded
+//       reference PCM (start sample 0, end 41552 = the file less 3 samples trimmed to the 28-sample block
+//       grid, 1484 blocks = 23744 bytes; seam step 0.662 x the median adjacent step, under the 2.0 clean
+//       bar and well under the 4.0 click rule), the next-longest candidates are measured to be clicks (so
+//       the point was FOUND, not assumed), the real encoder reproduces the loop, and the plan is checked on
+//       a real bank: SNES byte-identical/no charge; PS1/PS2 exactly one added sample, its bytes charged,
+//       the streamed row redirected to it, and -- when the fixtures exist -- an actual FF7 host-image splice
+//       and an actual FFX (PSF2) export whose WD bank grows by exactly that sample.
 //
 // SKIP_RETURN_CODE 3 only when NO fixture is present; a partial set still runs what it can. Section [4]
-// additionally needs `wave/noise2.wav` and is skipped (not failed) without it.
+// additionally needs `wave/noise2.wav` and is skipped (not failed) without it. The FF7/FFX end-to-end
+// checks locate their fixtures by walking up from the working directory/executable, so they skip rather
+// than fail outside the full checkout.
 
 #include "akseq/base/sha256.h"
 #include "akseq/codec/akao/akao_seq.h"
@@ -55,6 +66,7 @@
 #include "akseq/play/akao_bank.h"
 #include "akseq/play/player.h"
 #include "akseq/play/streamed_sample_animation.h"
+#include "akseq/psf/psf_file.h"
 
 #include <algorithm>
 #include <array>
@@ -62,6 +74,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <iterator>
 #include <memory>
@@ -269,9 +282,92 @@ std::size_t findArticulationBySlot(const play::AkaoBank& bank, int slot) {
   return bank.articulations.size();
 }
 
+// A REPOSITORY-RELATIVE FIXTURE, looked up from the working directory / the executable's directory and
+// their ancestors. The two end-to-end checks below need `FF7PSF/` and `FFXPS2/`, which this test target
+// does not take as compile definitions; walking up from inside the checkout finds them under any build
+// tree, and a checkout without them skips the check (it never invents a path).
+std::filesystem::path findRepoFile(const std::string& relativePath, const char* argv0) {
+  std::vector<std::filesystem::path> starts;
+  std::error_code ec;
+  const std::filesystem::path cwd = std::filesystem::current_path(ec);
+  if (!cwd.empty()) starts.push_back(cwd);
+  if (argv0 != nullptr) {
+    const std::filesystem::path exe = std::filesystem::absolute(argv0, ec);
+    if (!exe.empty()) starts.push_back(exe.parent_path());
+  }
+  for (const std::filesystem::path& start : starts) {
+    std::filesystem::path dir = start;
+    for (int depth = 0; depth < 8 && !dir.empty(); ++depth) {
+      const std::filesystem::path candidate = dir / relativePath;
+      if (std::filesystem::exists(candidate, ec)) return candidate;
+      const std::filesystem::path parent = dir.parent_path();
+      if (parent == dir) break;
+      dir = parent;
+    }
+  }
+  return {};
+}
+
+std::uint32_t readLe32At(const std::vector<std::uint8_t>& bytes, std::size_t at) {
+  return static_cast<std::uint32_t>(bytes[at]) | (static_cast<std::uint32_t>(bytes[at + 1]) << 8) |
+         (static_cast<std::uint32_t>(bytes[at + 2]) << 16) |
+         (static_cast<std::uint32_t>(bytes[at + 3]) << 24);
+}
+
+// THE EXPORTED WD BANK'S SIZE, READ FROM A PSF2 CONTAINER'S OWN FILESYSTEM. The reserved-area directory
+// stores each file's UNCOMPRESSED size (`codec/ps2/square_ps2_export.cpp`'s buildFs writes `wd.size()`),
+// so the bank's exact byte count can be checked without inflating it -- which keeps zlib out of this test
+// binary. The FS root sits at container +0x10 and every dirent offset is root-relative.
+bool psf2FileUncompressedSize(const std::vector<std::uint8_t>& file, const std::string& wantedPrefix,
+                              std::uint32_t* outSize) {
+  if (outSize == nullptr || file.size() < 0x20 || std::memcmp(file.data(), "PSF", 3) != 0 ||
+      file[3] != 0x02) {
+    return false;
+  }
+  const std::size_t root = 0x10;
+  const std::uint32_t rootCount = readLe32At(file, root);
+  if (rootCount == 0 || rootCount > 64) return false;
+  for (std::uint32_t i = 0; i < rootCount; ++i) {
+    const std::size_t at = root + 4 + static_cast<std::size_t>(i) * 48;
+    if (at + 48 > file.size()) return false;
+    std::string name(reinterpret_cast<const char*>(file.data() + at), 36);
+    name = name.substr(0, name.find('\0'));
+    if (name != "wave") continue;
+    const std::uint32_t dirOffset = readLe32At(file, at + 36);
+    const std::size_t dir = root + dirOffset;
+    if (dir + 4 > file.size()) return false;
+    const std::uint32_t count = readLe32At(file, dir);
+    if (count == 0 || count > 64) return false;
+    for (std::uint32_t f = 0; f < count; ++f) {
+      const std::size_t entry = dir + 4 + static_cast<std::size_t>(f) * 48;
+      if (entry + 48 > file.size()) return false;
+      std::string entryName(reinterpret_cast<const char*>(file.data() + entry), 36);
+      entryName = entryName.substr(0, entryName.find('\0'));
+      if (entryName.rfind(wantedPrefix, 0) != 0) continue;
+      *outSize = readLe32At(file, entry + 40);
+      return true;
+    }
+  }
+  return false;
+}
+
+// A decoded SPU-ADPCM block run's median adjacent step and wrap/seam step, the docs/94 6E click rule.
+double medianAdjacentStep(const std::vector<std::int16_t>& pcm) {
+  if (pcm.size() < 2) return 0.0;
+  std::vector<double> steps;
+  steps.reserve(pcm.size() - 1);
+  for (std::size_t i = 1; i < pcm.size(); ++i) {
+    steps.push_back(std::fabs(static_cast<double>(pcm[i]) - static_cast<double>(pcm[i - 1])));
+  }
+  const auto middle = steps.begin() + static_cast<std::ptrdiff_t>(steps.size() / 2);
+  std::nth_element(steps.begin(), middle, steps.end());
+  return *middle;
+}
+
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
+  const char* argv0 = argc > 0 ? argv[0] : nullptr;
   // =================================================================================================
   // [1] THE GENERATED TABLE IS THE MEASURED RESULT
   // =================================================================================================
@@ -690,18 +786,31 @@ int main() {
                       builtRms);
           check(builtRms > capturedRowRms * 0.6 && builtRms < capturedRowRms * 1.6,
                 "the built frames are at the captured sample's level (not the reference's raw level)");
-          play::StreamedNoiseRequest rawRequest = noiseRequest;
-          rawRequest.targetRms = 0.0;
-          const play::StreamedSampleAnimationResult rawBuilt =
-              play::buildStreamedNoiseAnimation(rawRequest);
-          check(rawBuilt.ok, "the same request without a level match still builds");
-          if (rawBuilt.ok) {
-            const double rawRms = framesRms(rawBuilt.sample.frames);
-            std::printf("      level without the match: %.1f (a %.1f dB drop)\n", rawRms,
-                        20.0 * std::log10(rawRms / std::max(builtRms, 1.0)));
-            check(rawRms < builtRms * 0.1,
-                  "NEGATIVE CONTROL: without the level match the stream is >20 dB quieter than the sample "
-                  "it replaces -- the measured defect this check exists for");
+          // LEVEL NEGATIVE CONTROL, HONEST ABOUT THE REFERENCE'S REAL LEVEL. The file's own rms (13,188) is
+          // already at the captured row's level (13,402.6), so the match is ~unit gain on this recording;
+          // what still has to be proven is that the MECHANISM pulls a quiet reference up and that removing
+          // it leaves the stream far below the sample it replaces. A copy scaled to 1/64 of the file is that
+          // control: matched it must land at the captured row's level, unmatched it is ~36 dB down.
+          std::vector<std::int16_t> quietReference;
+          quietReference.reserve(noiseRequest.referencePcm.size());
+          for (const std::int16_t sample : noiseRequest.referencePcm) quietReference.push_back(sample / 64);
+          play::StreamedNoiseRequest quietRequest = noiseRequest;
+          quietRequest.referencePcm = quietReference;
+          const play::StreamedSampleAnimationResult quietMatched = play::buildStreamedNoiseAnimation(quietRequest);
+          quietRequest.targetRms = 0.0;
+          const play::StreamedSampleAnimationResult quietRaw = play::buildStreamedNoiseAnimation(quietRequest);
+          check(quietMatched.ok && quietRaw.ok, "the quiet-reference level control builds both frames");
+          if (quietMatched.ok && quietRaw.ok) {
+            const double quietMatchedRms = framesRms(quietMatched.sample.frames);
+            const double quietRawRms = framesRms(quietRaw.sample.frames);
+            std::printf("      level match on a 1/64 reference: %.1f matched / %.1f raw (%.1f dB)\n",
+                        quietMatchedRms, quietRawRms,
+                        20.0 * std::log10(std::max(quietRawRms, 1.0) / std::max(quietMatchedRms, 1.0)));
+            check(quietMatchedRms > capturedRowRms * 0.6 && quietMatchedRms < capturedRowRms * 1.6,
+                  "the level match pulls a quiet reference up to the captured row's level");
+            check(quietRawRms < quietMatchedRms * 0.1,
+                  "NEGATIVE CONTROL: without the level match the quiet reference is >20 dB quieter than "
+                  "the sample it replaces -- the measured defect this check exists for");
           }
           if (!bank->streamedSamples.empty()) {
             const double bankRms = framesRms(bank->streamedSamples.front().frames);
@@ -915,41 +1024,109 @@ int main() {
   }
 
   // =================================================================================================
-  // [5] THE EXPORT TRADE
+  // [5] THE EXPORT TRADE: A DRIVER FEATURE ON SNES, A REAL CHARGED SAMPLE ON PS1/PS2
   // =================================================================================================
-  std::printf("== [5] the export trade: both targets ==\n");
+  std::printf("== [5] the export trade: driver feature vs real sample ==\n");
   {
-    play::AkaoBank bank;
-    bank.streamedCapture.emplace();
-    bank.streamedCapture->title = "Voice of Lavos";
-    bank.streamedCapture->playedSlots = 5;
-    bank.streamedCapture->staticPlayedSlots = 5;
-    bank.streamedCapture->framesCovered = 630;
-    bank.streamedCapture->samples = 122;
-    const std::vector<std::string> snesLines = play::streamedSampleExportReport(bank, true);
-    const std::vector<std::string> psxLines = play::streamedSampleExportReport(bank, false);
+    play::AkaoBank captureOnly;
+    captureOnly.streamedCapture.emplace();
+    captureOnly.streamedCapture->title = "Voice of Lavos";
+    captureOnly.streamedCapture->playedSlots = 5;
+    captureOnly.streamedCapture->staticPlayedSlots = 5;
+    captureOnly.streamedCapture->framesCovered = 630;
+    captureOnly.streamedCapture->samples = 122;
+    const std::vector<std::string> snesLines = play::streamedSampleExportReport(captureOnly, true);
+    const std::vector<std::string> psxLines = play::streamedSampleExportReport(captureOnly, false);
     check(!snesLines.empty() && snesLines[0].find("measured STATIC") != std::string::npos,
           "the SNES export report states the capture's static verdict");
     check(!psxLines.empty() && psxLines[0].find("measured STATIC") != std::string::npos,
           "the PSX export report states the capture's static verdict");
-    if (haveBuiltAnimation) {
-      bank.streamedSamples.push_back(builtAnimation);
-      const std::vector<std::string> withSampleSnes = play::streamedSampleExportReport(bank, true);
-      const std::vector<std::string> withSamplePsx = play::streamedSampleExportReport(bank, false);
-      bool snesTrade = false;
-      bool psxTrade = false;
-      for (const std::string& line : withSampleSnes) {
-        if (line.find("NOT written as animation") != std::string::npos &&
-            line.find("unmodified driver") != std::string::npos) {
-          snesTrade = true;
-        }
+    check(snesLines.size() == psxLines.size(),
+          "with no streamed row both targets report only the capture's verdict (no invented trade)");
+  }
+  {
+    // A SYNTHETIC BANK WITH ONE STREAMED ROW, so the trade can be checked without a fixture.
+    play::AkaoBank trade;
+    trade.spuDest = 0x2000;
+    trade.samples.assign(32, 0);  // two whole 16-byte SPU-ADPCM blocks
+    trade.sampleSize = 32;
+    play::AkaoArticulation row;
+    row.spuStart = 0x2000;
+    row.spuLoop = 0x2010;
+    trade.articulations.push_back(row);
+    play::AkaoBank::StreamedSample stream;
+    stream.startAddress = 0x2000;
+    stream.loopAddress = 0x2010;
+    stream.attackBytes = 16;
+    stream.updateHz = 60.0;
+    stream.frames.push_back(std::vector<std::uint8_t>(16, 0x11));
+    trade.streamedSamples.push_back(stream);
+
+    const play::StreamedSampleExportPlan snesPlan =
+        play::buildStreamedSampleExportPlan(trade, play::StreamedSampleExportTarget::SnesDriver);
+    check(snesPlan.bank.samples == trade.samples,
+          "SNES plan: the exported snapshot's sample bytes are byte-identical (the driver does the stream)");
+    check(snesPlan.bank.articulationCount() == trade.articulationCount() &&
+              snesPlan.bank.articulations[0].spuStart == row.spuStart &&
+              snesPlan.bank.articulations[0].spuLoop == row.spuLoop,
+          "SNES plan: every row keeps its captured sample and loop (driver feature, nothing rewritten)");
+    check(snesPlan.cost.addedSamples == 0 && snesPlan.cost.addedSampleBytes == 0,
+          "SNES plan: 0 sample bytes added, so the ARAM count is not charged");
+    check(snesPlan.driverFeature, "SNES plan: the streaming is marked as a driver feature");
+    bool snesDriverFeatureLine = false;
+    for (const std::string& line : snesPlan.report) {
+      if (line.find("DRIVER FEATURE") != std::string::npos &&
+          line.find("ARAM budget is NOT charged") != std::string::npos &&
+          line.find("NOT written as animation") != std::string::npos) {
+        snesDriverFeatureLine = true;
       }
-      for (const std::string& line : withSamplePsx) {
-        if (line.find("STATIC representative frame") != std::string::npos) psxTrade = true;
-      }
-      check(snesTrade, "the SNES trade is stated: the driver does the rewrite, no animation is written");
-      check(psxTrade, "the PSX trade is stated: the static representative frame is the sample");
     }
+    check(snesDriverFeatureLine,
+          "SNES report: says the backup noise is a driver feature and that ARAM is NOT charged");
+
+    const play::StreamedSampleExportPlan ps1Plan =
+        play::buildStreamedSampleExportPlan(trade, play::StreamedSampleExportTarget::PlayStation1);
+    check(ps1Plan.cost.addedSamples == 1, "PS1 plan: exactly ONE sample is added to the exported bank");
+    check(ps1Plan.cost.addedSampleBytes == codec::snes::kStreamedNoiseLongLoopSampleBytes,
+          "PS1 plan: the added sample is the measured long loop (" +
+              std::to_string(ps1Plan.cost.addedSampleBytes) + " byte(s))");
+    check(ps1Plan.bank.samples.size() == trade.samples.size() + codec::snes::kStreamedNoiseLongLoopSampleBytes,
+          "PS1 plan: the bank's sample bytes grow by exactly that charge (" +
+              std::to_string(trade.samples.size()) + " + " +
+              std::to_string(codec::snes::kStreamedNoiseLongLoopSampleBytes) + " = " +
+              std::to_string(ps1Plan.bank.samples.size()) + ")");
+    check(ps1Plan.bank.streamedSamples.empty(),
+          "PS1 plan: the animation is realised as the sample, not carried as a stream");
+    check(ps1Plan.bank.articulationCount() == 1 &&
+              ps1Plan.bank.articulations[0].spuStart == trade.spuDest + trade.samples.size() &&
+              ps1Plan.bank.articulations[0].spuLoop == ps1Plan.bank.articulations[0].spuStart,
+          "PS1 plan: the streamed row is REDIRECTED to the new sample at its measured loop point");
+    check(ps1Plan.cost.aramBudgetBytes == 512u * 1024u && ps1Plan.cost.fitsAram,
+          "PS1 plan: the charge is measured against the 512 KiB ARAM profile and fits");
+    bool ps1TradeLine = false;
+    for (const std::string& line : ps1Plan.report) {
+      if (line.find("REAL sample") != std::string::npos &&
+          line.find("charged to the ARAM budget") != std::string::npos &&
+          line.find(std::to_string(codec::snes::kStreamedNoiseLongLoopSampleBytes)) != std::string::npos &&
+          line.find("PlayStation 1") != std::string::npos) {
+        ps1TradeLine = true;
+      }
+    }
+    check(ps1TradeLine, "PS1 report: says the sample is real, states its byte count and the ARAM charge");
+    const play::StreamedSampleExportPlan ps2Plan =
+        play::buildStreamedSampleExportPlan(trade, play::StreamedSampleExportTarget::PlayStation2);
+    check(ps2Plan.cost.addedSampleBytes == ps1Plan.cost.addedSampleBytes &&
+              ps2Plan.cost.aramBudgetBytes == 2u * 1024u * 1024u && ps2Plan.cost.fitsAram,
+          "PS2 plan: the same real sample, charged against the 2 MiB SPU2 profile");
+    // NEGATIVE CONTROL: without the row's stream identity nothing is added -- the old export's behaviour,
+    // which is what the positive checks above FAIL on.
+    play::AkaoBank noTrade = trade;
+    noTrade.streamedSamples.clear();
+    const play::StreamedSampleExportPlan noTradePlan =
+        play::buildStreamedSampleExportPlan(noTrade, play::StreamedSampleExportTarget::PlayStation1);
+    check(noTradePlan.cost.addedSamples == 0 &&
+              noTradePlan.bank.samples.size() == noTrade.samples.size(),
+          "negative control: a bank with no streamed row adds nothing (the pre-change export)");
   }
 
   // AN ACTUAL SNES EXPORT OF A REAL SONG SNAPSHOT, WITH A STREAMED SAMPLE ATTACHED: the report must carry
@@ -996,10 +1173,32 @@ int main() {
                                                   : (" (it failed: " + exported.error.detail + ")")));
           if (exported.ok()) {
             bool tradeLine = false;
+            bool driverFeatureLine = false;
             for (const std::string& line : exported.value.report.diagnostics) {
               if (line.find("NOT written as animation") != std::string::npos) tradeLine = true;
+              if (line.find("DRIVER FEATURE") != std::string::npos &&
+                  line.find("ARAM budget is NOT charged") != std::string::npos) {
+                driverFeatureLine = true;
+              }
             }
             check(tradeLine, "the export report carries the SNES half of the trade");
+            check(driverFeatureLine,
+                  "the SNES export report says the backup noise is a driver feature and that ARAM is not "
+                  "charged");
+            // SNES OUTPUT IS BYTE-IDENTICAL WITH AND WITHOUT THE STREAMED ROW, which is the falsifiable
+            // form of the user's rule: the driver performs the streaming, so the export adds no sample and
+            // charges no ARAM. If the trade were implemented by writing the sample, these bytes would differ.
+            play::AkaoBank withoutStream = bank;
+            withoutStream.streamedSamples.clear();
+            driver::OutputRequest plainRequest = request;
+            plainRequest.bank = &withoutStream;
+            base::Result<driver::OutputResult> plainExport = writer->encode(plainRequest);
+            check(plainExport.ok(), "the same SNES export without the streamed row succeeds");
+            if (plainExport.ok()) {
+              check(plainExport.value.bytes == exported.value.bytes,
+                    "SNES export bytes are IDENTICAL with and without the streamed row: the noise is a "
+                    "driver feature, no sample is added and the ARAM count is not charged");
+            }
             // The writer emits the SPC snapshot proper (header + ARAM + DSP = 0x10180 bytes); a fixture
             // captured with extra ID666/tag tail bytes is longer than that, and the tail is not the
             // snapshot. What matters here is the ARAM.
@@ -1045,6 +1244,366 @@ int main() {
     }
   } else {
     std::printf("SKIP: no FF6 song snapshot for the export test\n");
+  }
+
+  // =================================================================================================
+  // [6] THE LONG LOOP POINT AND THE TARGET-AWARE EXPORT BANK
+  // =================================================================================================
+  std::printf("== [6] the measured long loop + the PS1/PS2 real sample ==\n");
+  {
+    namespace snes = codec::snes;
+    const std::size_t referenceCount = snes::kStreamedNoiseReferenceCount;
+    const std::size_t loopStart = snes::kStreamedNoiseLongLoopStartSample;
+    const std::size_t loopEnd = snes::kStreamedNoiseLongLoopEndSample;
+    const std::size_t loopLength = snes::kStreamedNoiseLongLoopLengthSamples;
+
+    // (a) THE BAKED LOOP POINT IS THE MEASUREMENT, re-derived here from the embedded reference PCM.
+    check(referenceCount == 41555,
+          "the reference holds 41555 sample(s) (" + std::to_string(referenceCount) + ")");
+    check(snes::kStreamedNoiseReferenceRateHz == 44100.0, "the reference is 44.1 kHz");
+    check(referenceCount - loopEnd == snes::kStreamedNoiseLongLoopTrimmedSamples &&
+              snes::kStreamedNoiseLongLoopTrimmedSamples == 3,
+          "3 tail sample(s) are trimmed so the loop end lands on the 28-sample SPU-ADPCM grid");
+    check(loopEnd % 28 == 0 && loopStart % 28 == 0,
+          "the loop start and end are whole SPU-ADPCM blocks");
+    check(loopLength == loopEnd - loopStart && loopLength == 41552,
+          "the loop is 41552 sample(s) (" + std::to_string(loopLength) + ")");
+    check(snes::kStreamedNoiseLongLoopBlocks == loopLength / 28 &&
+              snes::kStreamedNoiseLongLoopBlocks == 1484,
+          "the loop is 1484 SPU-ADPCM block(s)");
+    check(snes::kStreamedNoiseLongLoopSampleBytes == snes::kStreamedNoiseLongLoopBlocks * 16 &&
+              snes::kStreamedNoiseLongLoopSampleBytes == 23744,
+          "the sample is 23744 byte(s) -- the exact ARAM charge");
+
+    std::vector<double> steps(referenceCount > 1 ? referenceCount - 1 : 0);
+    for (std::size_t i = 0; i < steps.size(); ++i) {
+      steps[i] = std::fabs(static_cast<double>(snes::kStreamedNoiseReferencePcm[i + 1]) -
+                           static_cast<double>(snes::kStreamedNoiseReferencePcm[i]));
+    }
+    double power = 0.0;
+    std::vector<double> sortedSteps = steps;
+    for (const double step : steps) power += step * step;
+    const double rmsStep = steps.empty() ? 0.0 : std::sqrt(power / static_cast<double>(steps.size()));
+    std::nth_element(sortedSteps.begin(), sortedSteps.begin() + sortedSteps.size() / 2, sortedSteps.end());
+    const double medianStep = sortedSteps[sortedSteps.size() / 2];
+    const double seamStep = std::fabs(static_cast<double>(snes::kStreamedNoiseReferencePcm[loopStart]) -
+                                      static_cast<double>(snes::kStreamedNoiseReferencePcm[loopEnd - 1]));
+    const double ratioMedian = medianStep > 0.0 ? seamStep / medianStep : 0.0;
+    const double ratioRms = rmsStep > 0.0 ? seamStep / rmsStep : 0.0;
+    check(std::fabs(medianStep - snes::kStreamedNoiseLongLoopMedianStep) <= 0.5,
+          "the median adjacent step is " + std::to_string(static_cast<long long>(medianStep)) +
+              " (baked " + std::to_string(static_cast<long long>(snes::kStreamedNoiseLongLoopMedianStep)) + ")");
+    check(std::fabs(seamStep - snes::kStreamedNoiseLongLoopSeamStep) <= 0.5,
+          "the seam step is " + std::to_string(static_cast<long long>(seamStep)) +
+              " int16 unit(s) (no click: a click is a step >= 4x the median)");
+    check(std::fabs(ratioMedian - snes::kStreamedNoiseLongLoopSeamMedianRatio) <= 1e-3 &&
+              std::fabs(ratioRms - snes::kStreamedNoiseLongLoopSeamRmsRatio) <= 1e-3,
+          "the seam residual is " + std::to_string(ratioMedian) + " x median / " +
+              std::to_string(ratioRms) + " x rms adjacent step, as baked");
+    check(ratioMedian <= snes::kStreamedNoiseLongLoopCleanLimit,
+          "the seam is clean: " + std::to_string(ratioMedian) +
+              " x median is under the " + std::to_string(snes::kStreamedNoiseLongLoopCleanLimit) + " bar");
+    check(ratioMedian < snes::kStreamedNoiseLongLoopClickRule,
+          "and under the " + std::to_string(snes::kStreamedNoiseLongLoopClickRule) + " click rule");
+    // THE SEARCH IS WHY THE POINT IS "FOUND": the next-longest candidates (the loop start moved forward
+    // one..four blocks, same end) are CLICKS. A table that had not searched could not say that.
+    for (int block = 1; block <= 4; ++block) {
+      const std::size_t worseStart = static_cast<std::size_t>(block) * 28;
+      const std::size_t worseLength = loopEnd - worseStart;
+      const double worseSeam =
+          std::fabs(static_cast<double>(snes::kStreamedNoiseReferencePcm[worseStart]) -
+                    static_cast<double>(snes::kStreamedNoiseReferencePcm[worseStart + worseLength - 1]));
+      const double worseRatio = medianStep > 0.0 ? worseSeam / medianStep : 0.0;
+      check(worseRatio >= snes::kStreamedNoiseLongLoopClickRule,
+            "loop start block " + std::to_string(block) + " measures " + std::to_string(worseRatio) +
+                " x median = a click, so the whole-recording loop is the longest clean one");
+    }
+
+    // (b) THE REAL ENCODER REPRODUCES THE LOOP, and the encoded seam is still clean.
+    std::vector<std::int16_t> loopPcm(loopEnd);
+    std::copy_n(snes::kStreamedNoiseReferencePcm, loopEnd, loopPcm.begin());
+    const play::AdpcmStream encodedLoop = play::encodeSpuAdpcm(loopPcm, static_cast<std::int64_t>(loopStart));
+    check(encodedLoop.looped && encodedLoop.loopBlock == loopStart / 28,
+          "encodeSpuAdpcm puts the loop-start flag on block " + std::to_string(loopStart / 28) +
+              " (sample " + std::to_string(loopStart) + ")");
+    check(encodedLoop.blocks.size() == snes::kStreamedNoiseLongLoopSampleBytes,
+          "the encoded sample is " + std::to_string(encodedLoop.blocks.size()) + " byte(s)");
+    const std::vector<std::int16_t> decodedLoop = play::decodeSpuAdpcm(encodedLoop.blocks);
+    const double decodedMedian = medianAdjacentStep(decodedLoop);
+    const double decodedSeam = decodedLoop.empty()
+                                   ? 0.0
+                                   : std::fabs(static_cast<double>(decodedLoop.front()) -
+                                               static_cast<double>(decodedLoop.back()));
+    const double decodedRatio = decodedMedian > 0.0 ? decodedSeam / decodedMedian : 0.0;
+    check(decodedLoop.size() == loopLength,
+          "the encoded sample decodes to the measured loop length (" + std::to_string(decodedLoop.size()) +
+              ")");
+    std::printf("      encoded seam: %.1f / %.1f = %.3f x median (source %.3f)\n", decodedSeam,
+                decodedMedian, decodedRatio, ratioMedian);
+    check(decodedRatio <= snes::kStreamedNoiseLongLoopCleanLimit,
+          "the ENCODED seam is still clean (" + std::to_string(decodedRatio) + " x median)");
+
+    // (c) THE EMBEDDED PCM IS THE USER'S FILE, not a transcription that could drift.
+    unsigned wavRate = 0;
+    bool wavOk = false;
+    const std::vector<std::int16_t> wav = readWavMono(std::string(AKSEQ_WAVE_DIR) + "/noise2.wav",
+                                                      &wavRate, &wavOk);
+    if (wavOk) {
+      check(wavRate == 44100u && wav.size() == referenceCount,
+            "wave/noise2.wav is the 41555-sample 44.1 kHz file the table embeds");
+      bool same = wav.size() == referenceCount;
+      if (same) {
+        for (std::size_t i = 0; i < referenceCount; ++i) {
+          if (wav[i] != snes::kStreamedNoiseReferencePcm[i]) {
+            same = false;
+            break;
+          }
+        }
+      }
+      check(same, "the embedded reference PCM equals wave/noise2.wav sample for sample");
+    } else {
+      std::printf("SKIP: wave/noise2.wav not found; the reference-identity check is skipped\n");
+    }
+  }
+
+  // (d) THE TARGET-AWARE PLAN ON A REAL BANK: CT Voice of Lavos carries the streamed-noise row (slot 4).
+  std::vector<std::uint8_t> ctTradeSpc =
+      readFile(std::string(AKSEQ_CT_DIR) + "/999 Voice of Lavos.spc", &ok);
+  if (ok) {
+    anyFixture = true;
+    std::string detail;
+    const std::shared_ptr<const play::AkaoBank> built = play::buildSnesSpcSlotBankForImport(ctTradeSpc, &detail);
+    check(built != nullptr, "the CT Voice of Lavos bank builds for the plan checks");
+    if (built != nullptr && built->streamedSamples.size() == 1) {
+      const play::AkaoBank raw = *built;
+      const std::size_t slot4 = findArticulationBySlot(raw, 4);
+      check(slot4 < raw.articulations.size(), "the bank has the resident noise sample's slot-4 row");
+      const std::uint32_t staticRowBytes = slot4 < raw.articulations.size() ? rowPsxBytes(raw, slot4) : 0;
+      std::printf("      loaded CT bank: %zu sample byte(s); slot-4 static representative %u byte(s)\n",
+                  raw.samples.size(), staticRowBytes);
+      check(staticRowBytes == 80,
+            "the old export carried the 80-byte captured static representative, not a long sample");
+
+      // THE SNES HALF: BYTE-IDENTICAL, NO CHARGE.
+      const play::StreamedSampleExportPlan snesPlan =
+          play::buildStreamedSampleExportPlan(raw, play::StreamedSampleExportTarget::SnesDriver);
+      const auto printReport = [](const char* target, const std::vector<std::string>& lines) {
+        for (const std::string& line : lines) std::printf("      %s report| %s\n", target, line.c_str());
+      };
+      printReport("SNES", snesPlan.report);
+      check(snesPlan.bank.samples == raw.samples,
+            "SNES plan: the exported snapshot's sample bytes are byte-identical to the loaded bank's");
+      bool rowsIdentical = snesPlan.bank.articulationCount() == raw.articulationCount();
+      for (std::size_t i = 0; rowsIdentical && i < raw.articulations.size(); ++i) {
+        const play::AkaoArticulation& a = raw.articulations[i];
+        const play::AkaoArticulation& b = snesPlan.bank.articulations[i];
+        if (a.spuStart != b.spuStart || a.spuLoop != b.spuLoop || a.storedRateHz != b.storedRateHz ||
+            a.adsrFields != b.adsrFields) {
+          rowsIdentical = false;
+        }
+      }
+      check(rowsIdentical, "SNES plan: every articulation keeps its captured sample, loop and envelope");
+      check(snesPlan.cost.addedSamples == 0 && snesPlan.cost.addedSampleBytes == 0 &&
+                snesPlan.driverFeature,
+            "SNES plan: the noise is a driver feature, 0 sample bytes added, ARAM not charged");
+
+      // THE PS1 HALF: ONE REAL LONG LOOPING SAMPLE, CHARGED.
+      const play::StreamedSampleExportPlan ps1Plan =
+          play::buildStreamedSampleExportPlan(raw, play::StreamedSampleExportTarget::PlayStation1);
+      printReport("PS1", ps1Plan.report);
+      check(ps1Plan.cost.addedSamples == 1, "PS1 plan: exactly one sample is added");
+      check(ps1Plan.cost.addedSampleBytes == codec::snes::kStreamedNoiseLongLoopSampleBytes,
+            "PS1 plan: the added sample is the measured 23744-byte long loop");
+      check(ps1Plan.bank.samples.size() == raw.samples.size() + ps1Plan.cost.addedSampleBytes,
+            "PS1 plan: the bank's sample bytes grow by exactly the charge");
+      const std::size_t newSlot4 = findArticulationBySlot(ps1Plan.bank, 4);
+      check(newSlot4 < ps1Plan.bank.articulations.size(), "PS1 plan: the slot-4 row still exists");
+      if (newSlot4 < ps1Plan.bank.articulations.size()) {
+        const std::uint32_t expectedStart = raw.spuDest + static_cast<std::uint32_t>(raw.samples.size());
+        check(ps1Plan.bank.articulations[newSlot4].spuStart == expectedStart,
+              "PS1 plan: the slot-4 row points at the appended long sample");
+        check(ps1Plan.bank.articulations[newSlot4].spuLoop == expectedStart,
+              "PS1 plan: and loops at its start -- the measured loop point");
+        check(ps1Plan.bank.articulations[newSlot4].storedRateHz == 44100,
+              "PS1 plan: at 44.1 kHz, the reference recording's own rate");
+      }
+      check(ps1Plan.cost.loopStartSample == 0 &&
+                ps1Plan.cost.loopLengthSamples == codec::snes::kStreamedNoiseLongLoopLengthSamples,
+            "PS1 plan: the cost names the measured loop point (start 0, length 41552)");
+      check(ps1Plan.cost.encodedSeamStepResidual <= codec::snes::kStreamedNoiseLongLoopCleanLimit,
+            "PS1 plan: the encoded seam residual is " +
+                std::to_string(ps1Plan.cost.encodedSeamStepResidual) + " x median (clean)");
+      check(ps1Plan.cost.aramBudgetBytes == 512u * 1024u && ps1Plan.cost.fitsAram,
+            "PS1 plan: the charge is against the 512 KiB ARAM budget and fits");
+      const std::span<const std::uint8_t> addedBytes(
+          ps1Plan.bank.samples.data() + raw.samples.size(), ps1Plan.cost.addedSampleBytes);
+      // SPU-ADPCM block: byte 0 = shift/filter, byte 1 = flags (Loop-Start 0x04, End 0x01, Repeat 0x02).
+      check((addedBytes[1] & 0x04u) != 0, "the added sample's first block carries Loop-Start");
+      check((addedBytes[addedBytes.size() - 15] & 0x03u) == 0x03u,
+            "its last block carries End|Repeat");
+      const std::vector<std::int16_t> decodedAdded = play::decodeSpuAdpcm(addedBytes);
+      check(decodedAdded.size() == codec::snes::kStreamedNoiseLongLoopLengthSamples,
+            "the added sample decodes to the measured loop length");
+      check(ps1Plan.bank.streamedSamples.empty(),
+            "PS1 plan: the stream is realised as the sample (no animation left for the export to approximate)");
+      const play::StreamedSampleExportPlan ps2Plan =
+          play::buildStreamedSampleExportPlan(raw, play::StreamedSampleExportTarget::PlayStation2);
+      check(ps2Plan.cost.addedSampleBytes == ps1Plan.cost.addedSampleBytes &&
+                ps2Plan.cost.aramBudgetBytes == 2u * 1024u * 1024u && ps2Plan.cost.fitsAram,
+            "PS2 plan: the same real sample, charged against the 2 MiB SPU2 profile");
+
+      // NEGATIVE CONTROL: the pre-change export plan (no target-aware transform) does not add the sample.
+      play::AkaoBank rawWithout = raw;
+      rawWithout.streamedSamples.clear();
+      const play::StreamedSampleExportPlan oldPlan =
+          play::buildStreamedSampleExportPlan(rawWithout, play::StreamedSampleExportTarget::PlayStation1);
+      check(oldPlan.cost.addedSamples == 0 &&
+                oldPlan.bank.samples.size() == raw.samples.size(),
+            "negative control: without the streamed-row identity nothing is added -- the old behaviour "
+            "these positive checks fail on");
+
+      // (e) THE PS1 HOST-IMAGE PATH END TO END: compactBankForExport -> replaceBankInImage. This is the
+      // exact pair `MainWindow::psfBankRewrite` uses for the FF7 export.
+      const std::filesystem::path hostPsf = findRepoFile("FF7PSF/101 The Prelude.minipsf", argv0);
+      if (!hostPsf.empty()) {
+        auto chain = psf::loadChain(hostPsf);
+        check(chain.ok(), "the FF7 host container loads");
+        if (chain.ok()) {
+          auto flattened = psf::flatten(chain.value);
+          check(flattened.ok(), "the FF7 host flattens to an image");
+          if (flattened.ok()) {
+            std::vector<std::uint8_t> image = flattened.value.image;
+            const play::AkaoBank compact = play::compactBankForExport(raw, 128);
+            check(compact.samples.size() == raw.samples.size() + ps1Plan.cost.addedSampleBytes,
+                  "compactBankForExport (the FF7 host path) carries the long sample: " +
+                      std::to_string(compact.samples.size()) + " byte(s)");
+            play::BankSplice splice;
+            std::string spliceError;
+            const bool spliced = play::replaceBankInImage(image, compact, &splice, &spliceError);
+            check(spliced, "the target-aware bank splices into the FF7 host image: " + spliceError);
+            if (spliced) {
+              std::printf("      FF7 host splice: %zu sample byte(s) (was %zu), table at image +0x%X, "
+                          "%zu record(s)\n",
+                          static_cast<std::size_t>(splice.sampleBytes), raw.samples.size(),
+                          splice.tableImageOffset, splice.recordsWritten);
+              check(splice.sampleBytes == compact.samples.size(),
+                    "the PS1 image's sample section holds the charged bytes (" +
+                        std::to_string(splice.sampleBytes) + ")");
+              const std::size_t imageAt = splice.sampleImageOffset + raw.samples.size();
+              check(imageAt + ps1Plan.cost.addedSampleBytes <= image.size(), "the long sample fits the image");
+              bool bytesMatch = imageAt + ps1Plan.cost.addedSampleBytes <= image.size();
+              if (bytesMatch) {
+                bytesMatch = std::equal(addedBytes.begin(), addedBytes.end(),
+                                        image.begin() + static_cast<std::ptrdiff_t>(imageAt));
+              }
+              check(bytesMatch, "the exported PS1 image carries the long sample's bytes");
+              const auto splicedBank = play::AkaoBank::find(image);
+              check(splicedBank.has_value(), "the spliced FF7 image still carries a readable bank");
+              const std::uint32_t wantStart =
+                  splice.spuDest + static_cast<std::uint32_t>(raw.samples.size());
+              bool redirected = false;
+              if (splicedBank) {
+                for (const play::AkaoArticulation& art : splicedBank->articulations) {
+                  if (art.spuStart == wantStart && art.spuLoop == wantStart) redirected = true;
+                }
+              }
+              check(redirected,
+                    "an exported FF7 articulation points at the long sample and loops at its start");
+            }
+          }
+        }
+      } else {
+        std::printf("SKIP: FF7PSF/101 The Prelude.minipsf not found; the PS1 image splice is skipped\n");
+      }
+
+      // (f) THE PS2 WRITER END TO END: an actual .minipsf2 whose WD bank grows by the sample's bytes.
+      const std::filesystem::path ffxLib = findRepoFile("FFXPS2/ffx.psf2lib", argv0);
+      std::vector<std::uint8_t> ps2Song = readFile(std::string(AKSEQ_FF6_DIR) + "/102 The Mines of Narshe.spc", &ok);
+      if (!ok) ps2Song = readFile(std::string(AKSEQ_FF6_DIR) + "/ff6-102.spc", &ok);
+      if (!ffxLib.empty() && ok) {
+        bool libOk = false;
+        const std::vector<std::uint8_t> driverLib = readFile(ffxLib.string(), &libOk);
+        const base::Result<codec::snes::SpcSnapshot> parsedSong = codec::snes::SpcSnapshot::fromBytes(ps2Song);
+        check(libOk && parsedSong.ok(), "the FFX driver bundle and a song snapshot load for the PS2 export");
+        if (libOk && parsedSong.ok()) {
+          base::Result<codec::akao::Sequence> convertedPs2 = codec::snes::decodeFf6SpcToFf7(parsedSong.value);
+          check(convertedPs2.ok(), "the PS2 export fixture decodes to a model");
+          const driver::OutputDriver* ps2Writer = driver::outputDriverById("ffx");
+          check(ps2Writer != nullptr, "the ffx (PS2) writer is registered");
+          if (convertedPs2.ok() && ps2Writer != nullptr) {
+            const std::size_t articulationCount = ps1Plan.bank.articulations.size();
+            const auto wdSize = [articulationCount](std::size_t sampleBytes) {
+              std::size_t bytes = 0x20 + articulationCount * 4 + articulationCount * 0x20 + sampleBytes;
+              return ((bytes + 2047) / 2048) * 2048;
+            };
+            driver::OutputRequest request;
+            request.sequence = &convertedPs2.value;
+            request.bank = &raw;
+            request.sourceDriverId = "ffx";
+            request.driverBase = driverLib;
+            request.title = "ps2 streamed-sample trade test";
+            base::Result<driver::OutputResult> exported = ps2Writer->encode(request);
+            check(exported.ok(), "the PS2 export succeeds" +
+                                     (exported.ok() ? std::string()
+                                                    : (" (it failed: " + exported.error.detail + ")")));
+            if (exported.ok()) {
+              bool tradeLine = false;
+              for (const std::string& line : exported.value.report.diagnostics) {
+                if (line.find("REAL sample") != std::string::npos &&
+                    line.find("PlayStation 2") != std::string::npos &&
+                    line.find(std::to_string(codec::snes::kStreamedNoiseLongLoopSampleBytes)) !=
+                        std::string::npos) {
+                  tradeLine = true;
+                }
+              }
+              check(tradeLine, "the PS2 export report states the real sample and its byte charge");
+              for (const std::string& line : exported.value.report.diagnostics) {
+                if (line.find("REAL sample") != std::string::npos) {
+                  std::printf("      PS2 export report| %s\n", line.c_str());
+                }
+              }
+              std::uint32_t wdWithTrade = 0;
+              const bool parsedWith = psf2FileUncompressedSize(exported.value.bytes, "wave", &wdWithTrade);
+              check(parsedWith, "the PSF2 container names its WD bank");
+              const std::size_t expectedWith = wdSize(ps1Plan.bank.samples.size());
+              check(parsedWith && wdWithTrade == expectedWith,
+                    "the exported WD bank is the target-aware bank: " + std::to_string(wdWithTrade) +
+                        " byte(s) (" + std::to_string(expectedWith) + " expected)");
+              // The same export with no streamed row (the old behaviour): its WD is smaller by the charge.
+              play::AkaoBank noStreams = raw;
+              noStreams.streamedSamples.clear();
+              request.bank = &noStreams;
+              base::Result<driver::OutputResult> exportedNoTrade = ps2Writer->encode(request);
+              check(exportedNoTrade.ok(), "the PS2 export without the trade also succeeds");
+              if (exportedNoTrade.ok()) {
+                std::uint32_t wdNoTrade = 0;
+                const bool parsedNo = psf2FileUncompressedSize(exportedNoTrade.value.bytes, "wave", &wdNoTrade);
+                const std::size_t expectedNo = wdSize(raw.samples.size());
+                check(parsedNo && wdNoTrade == expectedNo,
+                      "the old export's WD bank is " + std::to_string(wdNoTrade) + " byte(s) (" +
+                          std::to_string(expectedNo) + " expected)");
+                if (parsedWith && parsedNo) {
+                  const std::size_t growth = static_cast<std::size_t>(wdWithTrade) - wdNoTrade;
+                  std::printf("      PS2 WD bank: %u byte(s) with the trade, %u without (loaded %zu + "
+                              "charge %zu); growth %zu byte(s)\n",
+                              wdWithTrade, wdNoTrade, raw.samples.size(),
+                              ps1Plan.cost.addedSampleBytes, growth);
+                  check(growth >= ps1Plan.cost.addedSampleBytes &&
+                            growth < ps1Plan.cost.addedSampleBytes + 2048,
+                        "the WD bank grows by the sample's byte count (plus the container's 2 KB padding)");
+                }
+              }
+            }
+          }
+        }
+      } else {
+        std::printf("SKIP: FFXPS2/ffx.psf2lib or the PS2 export fixture missing; PS2 end-to-end skipped\n");
+      }
+    } else {
+      std::printf("note: the CT bank did not carry the streamed row; real-bank plan checks skipped\n");
+    }
+  } else {
+    std::printf("SKIP: CTSNES/999 Voice of Lavos.spc not found; the real-bank plan checks are skipped\n");
   }
 
   std::printf("\n%d check(s), %d failure(s)\n", checks, failures);

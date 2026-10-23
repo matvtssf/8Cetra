@@ -3,10 +3,13 @@
 
 #include "akseq/play/streamed_sample_animation.h"
 
+#include "akseq/codec/snes/streamed_samples_generated.h"  // the measured long loop point + reference PCM
+
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <limits>
 
 namespace akseq::play {
 namespace {
@@ -228,43 +231,271 @@ StreamedSampleAnimationResult buildStreamedNoiseAnimation(const StreamedNoiseReq
   return result;
 }
 
-std::vector<std::string> streamedSampleExportReport(const AkaoBank& bank, bool snesTarget) {  std::vector<std::string> lines;
+std::vector<std::string> streamedSampleExportReport(const AkaoBank& bank, bool snesTarget) {
+  return buildStreamedSampleExportPlan(bank, snesTarget ? StreamedSampleExportTarget::SnesDriver
+                                                        : StreamedSampleExportTarget::PlayStation1)
+      .report;
+}
+
+namespace {
+
+constexpr std::size_t kPsxSampleBlockBytes = 16;     // SPU-ADPCM: 16-byte block
+constexpr std::size_t kPsxSampleBlockSamples = 28;   // 28 samples per block
+constexpr std::uint32_t kPs1SampleRamBytes = 512u * 1024u;  // the PS1 SPU's sample RAM
+constexpr std::uint32_t kPs2SampleRamBytes = 2u * 1024u * 1024u;  // the PS2 SPU2 profile (plan 122)
+
+// ONE ARTICULATION'S ENCODED SAMPLE BYTES: from its start to the next articulation's start (or the
+// section's end). The bank lays samples out contiguously, so there is no length field -- the same rule the
+// ARAM meter and the bank splice use.
+[[nodiscard]] std::span<const std::uint8_t> articulationSampleBytes(const AkaoBank& bank,
+                                                                    std::size_t articulation) {
+  if (articulation >= bank.articulations.size() || bank.samples.empty()) return {};
+  const std::uint32_t start = bank.articulations[articulation].spuStart;
+  if (start < bank.spuDest) return {};
+  const std::size_t offset = start - bank.spuDest;
+  if (offset >= bank.samples.size()) return {};
+  std::uint32_t end = bank.spuDest + static_cast<std::uint32_t>(bank.samples.size());
+  for (const AkaoArticulation& other : bank.articulations) {
+    if (other.spuStart > start && other.spuStart < end) end = other.spuStart;
+  }
+  return std::span<const std::uint8_t>(bank.samples.data() + offset, end - start);
+}
+
+[[nodiscard]] std::size_t articulationAtStart(const AkaoBank& bank, std::uint32_t startAddress) {
+  for (std::size_t i = 0; i < bank.articulations.size(); ++i) {
+    if (bank.articulations[i].spuStart == startAddress) return i;
+  }
+  return bank.articulations.size();
+}
+
+[[nodiscard]] double encodedRms(std::span<const std::uint8_t> blocks) {
+  const std::vector<std::int16_t> pcm = decodeSpuAdpcm(blocks);
+  if (pcm.empty()) return 0.0;
+  double power = 0.0;
+  for (const std::int16_t sample : pcm) power += static_cast<double>(sample) * sample;
+  return std::sqrt(power / static_cast<double>(pcm.size()));
+}
+
+// The median absolute adjacent step of a decoded sample: the denominator of the project's loop-seam rule
+// (docs/94 section 6E; a wrap step >= 4x the median is a click).
+[[nodiscard]] double medianAdjacentStep(std::span<const std::int16_t> pcm) {
+  if (pcm.size() < 2) return 0.0;
+  std::vector<double> steps;
+  steps.reserve(pcm.size() - 1);
+  for (std::size_t i = 1; i < pcm.size(); ++i) {
+    steps.push_back(std::fabs(static_cast<double>(pcm[i]) - static_cast<double>(pcm[i - 1])));
+  }
+  const auto middle = steps.begin() + static_cast<std::ptrdiff_t>(steps.size() / 2);
+  std::nth_element(steps.begin(), middle, steps.end());
+  return *middle;
+}
+
+// THE CAPTURE SUMMARY LINES survive unchanged in wording where they are still true. On a PlayStation
+// target the trade below replaces the old "static representative" sentence, so the first line must not
+// claim the exported bank carries only the snapshot's own bytes.
+void appendCaptureReport(const AkaoBank& bank, bool snesTarget, std::vector<std::string>* lines) {
+  if (!bank.streamedCapture.has_value()) return;
   char buf[900];
-  if (bank.streamedCapture.has_value()) {
-    const AkaoBank::StreamedSampleCaptureSummary& capture = *bank.streamedCapture;
+  const AkaoBank::StreamedSampleCaptureSummary& capture = *bank.streamedCapture;
+  std::snprintf(buf, sizeof buf,
+                "streamed-sample capture: %s -- %u played sample slot(s) measured STATIC over %u "
+                "emulated frame(s) (%u state samples); the driver rewrites none of them, so %s",
+                capture.title.empty() ? "this snapshot" : capture.title.c_str(), capture.playedSlots,
+                capture.framesCovered, capture.samples,
+                snesTarget ? "the exported snapshot carries the snapshot's own sample bytes"
+                           : "those played rows stay the captured static sample; the driver-level "
+                             "backup-noise trade is stated below");
+  lines->emplace_back(buf);
+  if (capture.residentPwmStates > 0) {
     std::snprintf(buf, sizeof buf,
-                  "streamed-sample capture: %s -- %u played sample slot(s) measured STATIC over %u "
-                  "emulated frame(s) (%u state samples); the driver rewrites none of them, so the %s "
-                  "carries the snapshot's own sample bytes",
-                  capture.title.empty() ? "this snapshot" : capture.title.c_str(), capture.playedSlots,
-                  capture.framesCovered, capture.samples, snesTarget ? "exported snapshot" : "exported bank");
-    lines.emplace_back(buf);
-    if (capture.residentPwmStates > 0) {
+                  "streamed-sample capture: the only animated ARAM payload in that snapshot is the "
+                  "resident PWM pulse (slot 16, %zu captured state(s), one write per emulated frame at "
+                  "%.2f Hz); it stays the PwmPulse row and is not part of the noise trade",
+                  capture.residentPwmStates, capture.residentPwmHz);
+    lines->emplace_back(buf);
+  }
+}
+
+}  // namespace
+
+const char* streamedSampleExportTargetName(StreamedSampleExportTarget target) noexcept {
+  switch (target) {
+    case StreamedSampleExportTarget::SnesDriver:
+      return "SNES";
+    case StreamedSampleExportTarget::PlayStation1:
+      return "PlayStation 1";
+    case StreamedSampleExportTarget::PlayStation2:
+      return "PlayStation 2";
+  }
+  return "unknown";
+}
+
+StreamedSampleExportPlan buildStreamedSampleExportPlan(const AkaoBank& bank,
+                                                       StreamedSampleExportTarget target) {
+  StreamedSampleExportPlan plan;
+  plan.target = target;
+  plan.bank = bank;
+  plan.cost.bankSampleBytes = plan.bank.samples.size();
+  char buf[1400];
+
+  // ---- THE SNES HALF: A DRIVER FEATURE, SO NOTHING IS ADDED AND NOTHING IS CHARGED ----------------
+  if (target == StreamedSampleExportTarget::SnesDriver) {
+    appendCaptureReport(bank, /*snesTarget=*/true, &plan.report);
+    plan.driverFeature = !bank.streamedSamples.empty();
+    if (plan.driverFeature) {
       std::snprintf(buf, sizeof buf,
-                    "streamed-sample capture: the only animated ARAM payload in that snapshot is the "
-                    "resident PWM pulse (slot 16, %zu captured state(s), one write per emulated frame at "
-                    "%.2f Hz); it stays the PwmPulse row and is not part of the noise trade",
-                    capture.residentPwmStates, capture.residentPwmHz);
-      lines.emplace_back(buf);
+                    "driver-streamed sample(s): %zu row(s) are NOT written as animation -- the backup "
+                    "noise is a DRIVER FEATURE on this target: the target's own unmodified driver streams "
+                    "the sample's contents through ARAM in real time and keeps the S-DSP noise clock for "
+                    "SFX, so NO sample is added (0 byte(s)) and the ARAM budget is NOT charged; the base "
+                    "snapshot's captured static sample stays byte for byte",
+                    bank.streamedSamples.size());
+      plan.report.emplace_back(buf);
+    }
+    plan.cost.aramBudgetBytes = 0;  // the SNES snapshot is the driver's own 64 KiB ARAM, which this adds to by 0
+    plan.cost.fitsAram = true;
+    return plan;
+  }
+
+  // ---- THE PLAYSTATION HALF: A REAL, LONG, LOOPING SAMPLE THAT EATS THE ARAM BUDGET -----------------
+  const bool ps2 = target == StreamedSampleExportTarget::PlayStation2;
+  plan.cost.aramBudgetBytes = ps2 ? kPs2SampleRamBytes : kPs1SampleRamBytes;
+  appendCaptureReport(bank, /*snesTarget=*/false, &plan.report);
+  if (bank.streamedSamples.empty()) {
+    plan.cost.fitsAram = plan.cost.bankSampleBytes <= plan.cost.aramBudgetBytes;
+    return plan;
+  }
+
+  // WHERE THE STREAMED ROWS ARE, and the level to keep. The reference is levelled to the captured row's
+  // own decoded level, exactly as the Player's stream is, so making the instrument a real sample does not
+  // change its loudness.
+  std::size_t levelRow = bank.articulations.size();
+  std::size_t matchedRows = 0;
+  for (const AkaoBank::StreamedSample& stream : bank.streamedSamples) {
+    if (levelRow == bank.articulations.size()) {
+      const std::size_t row = articulationAtStart(bank, stream.startAddress);
+      if (row < bank.articulations.size()) levelRow = row;
     }
   }
-  if (!bank.streamedSamples.empty()) {
-    if (snesTarget) {
-      std::snprintf(buf, sizeof buf,
-                    "driver-streamed sample(s): %zu row(s) are NOT written as animation -- the target's "
-                    "unmodified driver performs the real-time rewrite itself and the base snapshot's "
-                    "sample bytes stay, which is the user's trade",
-                    bank.streamedSamples.size());
-    } else {
-      std::snprintf(buf, sizeof buf,
-                    "driver-streamed sample(s): %zu row(s) are written as their STATIC representative "
-                    "frame (the bank's own sample bytes); the PlayStation has no in-sample animator, "
-                    "which is the user's trade",
-                    bank.streamedSamples.size());
+  for (const AkaoBank::StreamedSample& stream : bank.streamedSamples) {
+    for (const AkaoArticulation& art : bank.articulations) {
+      if (art.spuStart == stream.startAddress) ++matchedRows;
     }
-    lines.emplace_back(buf);
   }
-  return lines;
+  if (matchedRows == 0) {
+    std::snprintf(buf, sizeof buf,
+                  "driver-streamed sample(s): %zu row(s) are attached, but no articulation in this bank "
+                  "has their start address, so no sample was added and the ARAM budget is unchanged",
+                  bank.streamedSamples.size());
+    plan.report.emplace_back(buf);
+    plan.cost.fitsAram = plan.cost.bankSampleBytes <= plan.cost.aramBudgetBytes;
+    return plan;
+  }
+
+  // THE MEASURED LONG LOOP, from the baked table: the whole recording, trimmed to the SPU-ADPCM block
+  // grid, looped at the measured point. The numbers are the generator's hard-checked constants, not a
+  // guess repeated here.
+  const std::size_t referenceCount = codec::snes::kStreamedNoiseReferenceCount;
+  const std::size_t loopEnd = codec::snes::kStreamedNoiseLongLoopEndSample;
+  const std::size_t loopStart = codec::snes::kStreamedNoiseLongLoopStartSample;
+  const auto refuseAdd = [&plan, &buf](const char* why) {
+    std::snprintf(buf, sizeof buf,
+                  "driver-streamed sample(s): the PlayStation target could not be given the real looping "
+                  "sample (%s), so the bank keeps the captured static sample and the ARAM budget is "
+                  "unchanged", why);
+    plan.report.emplace_back(buf);
+    plan.cost.fitsAram = plan.cost.bankSampleBytes <= plan.cost.aramBudgetBytes;
+    return plan;
+  };
+  if (referenceCount < loopEnd ||
+      loopEnd != codec::snes::kStreamedNoiseLongLoopBlocks * kPsxSampleBlockSamples ||
+      loopEnd % kPsxSampleBlockSamples != 0 || loopStart % kPsxSampleBlockSamples != 0 ||
+      loopEnd > codec::snes::kStreamedNoiseLongLoopLengthSamples + loopStart) {
+    return refuseAdd("the baked long-loop constants do not describe whole SPU-ADPCM blocks");
+  }
+  double gain = 1.0;
+  if (levelRow < bank.articulations.size()) {
+    const std::span<const std::uint8_t> rowBytes = articulationSampleBytes(bank, levelRow);
+    const double targetRms = rowBytes.empty() ? 0.0 : encodedRms(rowBytes);
+    double referencePower = 0.0;
+    for (std::size_t i = 0; i < loopEnd; ++i) {
+      const double sample = codec::snes::kStreamedNoiseReferencePcm[i];
+      referencePower += sample * sample;
+    }
+    const double referenceRms = std::sqrt(referencePower / static_cast<double>(loopEnd));
+    if (targetRms > 0.0 && referenceRms > 0.0) gain = targetRms / referenceRms;
+  }
+  std::vector<std::int16_t> pcm(loopEnd);
+  for (std::size_t i = 0; i < loopEnd; ++i) {
+    const double scaled = static_cast<double>(codec::snes::kStreamedNoiseReferencePcm[i]) * gain;
+    pcm[i] = static_cast<std::int16_t>(std::clamp(scaled, -32000.0, 32000.0));
+  }
+  const AdpcmStream encoded = encodeSpuAdpcm(pcm, static_cast<std::int64_t>(loopStart));
+  if (!encoded.looped || encoded.loopBlock != loopStart / kPsxSampleBlockSamples ||
+      encoded.blocks.size() != codec::snes::kStreamedNoiseLongLoopBlocks * kPsxSampleBlockBytes) {
+    return refuseAdd("the reference recording did not encode to the measured block run");
+  }
+
+  // APPEND THE SAMPLE AND REDIRECT EVERY STREAMED ROW TO IT. Nothing else in the bank moves: the old
+  // captured static bytes stay where they were (an articulation outside the streamed set may share them),
+  // and the new bytes are appended on a block boundary, so the ARAM charge is exactly its block run.
+  const std::size_t baseOffset = plan.bank.samples.size();
+  plan.bank.samples.insert(plan.bank.samples.end(), encoded.blocks.begin(), encoded.blocks.end());
+  plan.bank.sampleSize = static_cast<std::uint32_t>(plan.bank.samples.size());
+  const std::uint32_t newStart = plan.bank.spuDest + static_cast<std::uint32_t>(baseOffset);
+  const std::uint32_t newLoop = newStart + static_cast<std::uint32_t>(encoded.loopBlock) *
+                                                 static_cast<std::uint32_t>(kPsxSampleBlockBytes);
+  std::size_t redirected = 0;
+  for (const AkaoBank::StreamedSample& stream : bank.streamedSamples) {
+    for (AkaoArticulation& art : plan.bank.articulations) {
+      if (art.spuStart != stream.startAddress) continue;
+      art.spuStart = newStart;
+      art.spuLoop = newLoop;
+      art.storedRateHz = 44100;  // the reference recording is native 44.1 kHz
+      // THE ROW IS NO LONGER THE CAPTURED BRR: the sample now in the bank is the reference recording, so
+      // the source-image fields that named the 45-byte resident payload are cleared rather than left to
+      // claim bytes this row no longer carries.
+      art.sourceBrrBytes = 0;
+      art.sourceBrrOffset = 0;
+      art.sourceBrrLoop = 0;
+      ++redirected;
+    }
+  }
+  // The animation is REALISED as the sample now; a second plan of this plan is therefore a no-op.
+  plan.bank.streamedSamples.clear();
+
+  const std::vector<std::int16_t> decoded = decodeSpuAdpcm(encoded.blocks);
+  const double medianStep = medianAdjacentStep(decoded);
+  const double seamStep =
+      decoded.empty() ? 0.0 : std::fabs(static_cast<double>(decoded.front()) -
+                                        static_cast<double>(decoded.back()));
+  const double seamResidual = medianStep > 0.0 ? seamStep / medianStep : 0.0;
+
+  plan.cost.addedSamples = 1;
+  plan.cost.addedSampleBytes = encoded.blocks.size();
+  plan.cost.bankSampleBytes = plan.bank.samples.size();
+  plan.cost.aramBudgetBytes = ps2 ? kPs2SampleRamBytes : kPs1SampleRamBytes;
+  plan.cost.fitsAram = plan.cost.bankSampleBytes <= plan.cost.aramBudgetBytes;
+  plan.cost.loopStartSample = static_cast<std::uint32_t>(loopStart);
+  plan.cost.loopLengthSamples = static_cast<std::uint32_t>(loopEnd - loopStart);
+  plan.cost.loopLengthSeconds = codec::snes::kStreamedNoiseLongLoopLengthSeconds;
+  plan.cost.encodedSeamStepResidual = seamResidual;
+
+  std::snprintf(buf, sizeof buf,
+                "driver-streamed sample(s): no driver-side streaming exists on the %s target, so the "
+                "exported bank carries the backup noise as a REAL sample -- %zu row(s) redirected to "
+                "%zu byte(s) of 44.1 kHz SPU-ADPCM (%zu block(s)), loop start sample %u, loop length %u "
+                "sample(s) = %.6f s, encoded seam step %.3f x the median adjacent step (a click is >= "
+                "%.1f); the bank's sample bytes rise from %zu to %zu and this is charged to the ARAM "
+                "budget (%zu of %zu bytes%s) -- the user's trade, and the sample the Player streams",
+                streamedSampleExportTargetName(target), redirected, plan.cost.addedSampleBytes,
+                encoded.blocks.size() / kPsxSampleBlockBytes, plan.cost.loopStartSample,
+                plan.cost.loopLengthSamples, plan.cost.loopLengthSeconds, seamResidual,
+                codec::snes::kStreamedNoiseLongLoopClickRule, bank.samples.size(),
+                plan.cost.bankSampleBytes, plan.cost.bankSampleBytes, plan.cost.aramBudgetBytes,
+                plan.cost.fitsAram ? "" : "; DOES NOT FIT");
+  plan.report.emplace_back(buf);
+  return plan;
 }
 
 }  // namespace akseq::play

@@ -115,14 +115,24 @@ MIN_EMULATED_SECONDS = 9.0
 # driver's resident bank -- measured in FF6 "Strong Wind" (slot 4, the PMON noise modulator), FF5 "Musica
 # Machina" (slot 4) and CT "999 Voice of Lavos" (slot 4, the voice the user called channel 5).
 #
-# THE FAIR TRADE, implemented from here: our Player STREAMS the sample's contents in real time (the driver
-# side of the trade, done by us because our player has no SNES CPU), while an exported SNES snapshot keeps
-# the game's own driver bytes and a PlayStation target carries the captured STATIC sample. The stream's
-# contents cannot be captured from a snapshot, so their CHARACTER is taken from the user's own reference
-# audio (`wave/noise2.wav`: 0.94 s, 44.1 kHz mono aperiodic noise) -- that is the character the instrument
-# must have, and the reference's sha256 is recorded here so the anchor is not a claim but a file identity.
-# Every frame is cut from that recording at a deterministic offset, so the stream does not repeat in
-# capture order and the bank build is reproducible.
+# THE FAIR TRADE BY TARGET, implemented from here (the user's 2026-10-22 follow-up: the imported backup
+# noise "wouldn't affect our ARAM count because our output wouldn't encode it as a noise sample on SNES
+# drivers like FF5/6/CT since it's a driver feature. On PS1 and PS2 though it should be used as a sample
+# that eats the aram budget. And the long loop point needs to be found if used as a sample."):
+#   * the PLAYER STREAMS the sample's contents in real time (the driver side of the trade, done by us
+#     because our player has no SNES CPU);
+#   * an SNES-target export is a DRIVER FEATURE: the driver streams the contents and keeps the S-DSP noise
+#     clock for SFX, so NO sample is added and the ARAM budget is NOT charged;
+#   * a PS1/PS2 export has no driver-side streaming, so its bank carries a REAL sample -- this recording,
+#     looped at the measured long loop point below -- and it IS charged to the ARAM budget.
+# The stream's contents cannot be captured from a snapshot, so their CHARACTER is taken from the user's own
+# reference audio (`wave/noise2.wav`: 0.94 s, 44.1 kHz mono aperiodic noise) -- that is the character the
+# instrument must have, and the reference's sha256 is recorded here so the anchor is not a claim but a file
+# identity. Every frame is cut from that recording at a deterministic offset, so the stream does not repeat
+# in capture order and the bank build is reproducible. THE PCM IS EMITTED AS SIGNED SAMPLES, one array
+# element per sample: an earlier revision emitted the WAV's bytes as elements (peak 255/32767, rms 152.9,
+# an ~87x gain), which is the defect the 2026-10-23 fix removes; the loop constants are measured on the
+# real samples, so the exported PS1/PS2 sample is the user's actual recording.
 NOISE_INSTRUMENT_SHA256 = "88e538cc12c650ed0e1f64f0a820d5a7983019337c9587962661bf704b89215d"
 NOISE_INSTRUMENT_BYTES = 45           # 5 BRR blocks = 80 samples
 NOISE_INSTRUMENT_LOOP_BYTES = 27      # the directory's loop minus start (block 3)
@@ -132,6 +142,46 @@ REFERENCE_SHA256 = "3a4c26292c0432a239f650a599d2e1c3e11ddfaf9dc3eff2255c0158af37
 REFERENCE_RATE_HZ = 44100.0
 STREAM_UPDATE_HZ = 60.0988            # the driver's own rewrite cadence (one write per emulated frame)
 STREAM_FRAME_COUNT = 64               # deterministic cuts from the reference; changed only with the C++ side
+
+# ---------------------------------------------------------------------------------------------------
+# THE LONG LOOP POINT OF THE REFERENCE (the user, 2026-10-22: "there are also ARAM-updating streamed
+# samples being used and the wav file in our workspace can be used to play the backup 'noise' sound ...
+# On PS1 and PS2 though it should be used as a sample that eats the aram budget. And the long loop point
+# needs to be found if used as a sample.")
+#
+# WHAT "THE LONG LOOP POINT" MEANS HERE. The reference is 0.94 s of APERIODIC noise (its top
+# autocorrelation is 0.08 at lag 7429 and 0.01 % of samples repeat at any candidate lag, so there is no
+# period to find -- a period detector would be measuring noise). What a listener hears at a loop seam in
+# noise is therefore the WRAP STEP (a click), not a content mismatch: the exported sample is the whole
+# recording and the loop point is where it jumps back, so the seam is measured as
+#   seamStepRatio = |x[start] - x[end-1]| / median(|adjacent steps|)
+# which is the project's own loop-seam rule in docs/94 section 6E (a ratio >= 4 is a click; the earlier
+# round used the same ratio form, |wrap step| / median |step|). The measured answer: the recording loops
+# onto ITSELF cleanly -- seamStepRatio 0.662 of the median step, well under the 2.0 "clean" bar and under
+# half the 4.0 click threshold -- so the LONGEST possible loop is also clean: loop start sample 0, loop
+# end sample 41552 (the file's 41555 samples trimmed 3 to the 28-sample SPU-ADPCM block grid, because a
+# loop end must be a whole block), 1484 blocks = 23744 bytes of PS1/PS2 SPU-ADPCM. Moving the loop start
+# forward makes the seam worse, not better: starts 28/56/84/112 measure 4.81/8.50/12.33/4.27 x median,
+# i.e. CLICKS. So the found point is the unique longest clean loop, which is what the table bakes below.
+#
+# These are hard-checked against the PCM measured from wave/noise2.wav on every run: if the recording is
+# replaced, or a later edit changes these values without a new measurement, the generator FAILS.
+LONG_LOOP_GRID = 28                   # PSX/SPU2 SPU-ADPCM block = 28 samples (16 bytes)
+LONG_LOOP_CLEAN_LIMIT = 2.0           # a seam step <= 2x the median adjacent step is not a click
+LONG_LOOP_CLICK_RULE = 4.0            # docs/94 6E: |wrap step| / median |step| >= 4 is a click
+LONG_LOOP_START_SAMPLE = 0            # the loop jumps back to the recording's first sample
+LONG_LOOP_END_SAMPLE = 41552          # 1484 whole 28-sample blocks; the file's 41555 samples less 3
+LONG_LOOP_LENGTH_SAMPLES = 41552      # end - start
+LONG_LOOP_TRIMMED_SAMPLES = 3         # file samples past the last whole block (not representable)
+LONG_LOOP_BLOCKS = 1484               # 41552 / 28
+LONG_LOOP_SAMPLE_BYTES = 23744        # 1484 x 16: the bytes this sample charges to the ARAM budget
+LONG_LOOP_SEAM_STEP = 1099.0          # |x[0] - x[41551]| in int16 units
+LONG_LOOP_SEAM_MEDIAN_RATIO = 0.6620  # / median(|adjacent steps|) = 1660.0
+LONG_LOOP_SEAM_RMS_RATIO = 0.537      # / rms(|adjacent steps|) = 2047.338
+# The next-longest candidates (the loop start moved forward one/two/three/four blocks, same end) are
+# CLICKS by the rule above. Baked so a replaced recording cannot silently change the argument.
+LONG_LOOP_WORSE_STARTS = (1, 2, 3, 4)   # block indices: samples 28, 56, 84, 112
+LONG_LOOP_WORSE_MIN_RATIO = 4.0
 
 # How many rows of each kind the table is expected to carry. Kind 1 (a captured streamed SAMPLE payload) is
 # zero in this corpus; the noise instrument above is not a CAPTURED stream (a snapshot cannot carry one), so
@@ -145,6 +195,78 @@ class Failure(Exception):
 
 def fail(message):
     raise Failure(message)
+
+
+def measure_long_loop(pcm):
+    """Measure + hard-check the long loop point of the reference recording (see the constants' block).
+
+    Returns the dict the header is rendered from. Every number here is an ASSERTION: a replaced
+    recording, or an edit that moves the loop point without a new measurement, fails this function.
+    """
+    import numpy as np
+    samples = np.asarray(pcm, dtype=np.float64)
+    n = len(samples)
+    steps = np.abs(np.diff(samples))
+    median_step = float(np.median(steps))
+    rms_step = float(np.sqrt(np.mean(steps * steps)))
+    if median_step <= 0.0:
+        fail("the reference recording has no sample-to-sample movement, so it has no seam to measure")
+
+    # 1. THE GRID TRIM. A loop end is a whole 28-sample SPU-ADPCM block, so the file's tail past the
+    # last whole block cannot be part of the loop.
+    grid_end = (n // LONG_LOOP_GRID) * LONG_LOOP_GRID
+    trimmed = n - grid_end
+    if trimmed != LONG_LOOP_TRIMMED_SAMPLES:
+        fail("%s is %d sample(s), which trims %d to the 28-sample grid; the table was measured with %d"
+             % (REFERENCE_WAV, n, trimmed, LONG_LOOP_TRIMMED_SAMPLES))
+    if grid_end != LONG_LOOP_END_SAMPLE:
+        fail("%s's grid end is sample %d, not the measured %d" % (REFERENCE_WAV, grid_end,
+                                                                  LONG_LOOP_END_SAMPLE))
+
+    # 2. THE WHOLE-FILE LOOP: the longest representable loop, measured at its seam.
+    start = LONG_LOOP_START_SAMPLE
+    length = grid_end - start
+    seam_step = abs(float(samples[start]) - float(samples[start + length - 1]))
+    ratio_median = seam_step / median_step
+    ratio_rms = seam_step / rms_step
+    if abs(seam_step - LONG_LOOP_SEAM_STEP) > 0.5:
+        fail("the loop seam step is %.1f, the table records %.1f (has %s changed?)"
+             % (seam_step, LONG_LOOP_SEAM_STEP, REFERENCE_WAV))
+    if abs(ratio_median - LONG_LOOP_SEAM_MEDIAN_RATIO) > 1e-3:
+        fail("the seam step is %.4f x the median adjacent step, the table records %.4f"
+             % (ratio_median, LONG_LOOP_SEAM_MEDIAN_RATIO))
+    if abs(ratio_rms - LONG_LOOP_SEAM_RMS_RATIO) > 1e-3:
+        fail("the seam step is %.4f x the rms adjacent step, the table records %.4f"
+             % (ratio_rms, LONG_LOOP_SEAM_RMS_RATIO))
+    if ratio_median > LONG_LOOP_CLEAN_LIMIT:
+        fail("the whole-file loop's seam measures %.3f x the median step, over the %.2f clean bar: the "
+             "longest clean loop is no longer the whole recording" % (ratio_median, LONG_LOOP_CLEAN_LIMIT))
+
+    # 3. THE SEARCH IS WHY THIS IS "FOUND", NOT ASSUMED. Moving the loop start forward shortens the loop
+    # and makes the seam WORSE; those next-longest candidates are clicks. If that ever stops being true,
+    # the chosen point is no longer the unique longest clean loop and this table must be re-measured.
+    worse = []
+    for block in LONG_LOOP_WORSE_STARTS:
+        worse_start = block * LONG_LOOP_GRID
+        worse_len = grid_end - worse_start
+        worse_step = abs(float(samples[worse_start]) - float(samples[worse_start + worse_len - 1]))
+        worse_ratio = worse_step / median_step
+        worse.append(worse_ratio)
+        if worse_ratio < LONG_LOOP_WORSE_MIN_RATIO:
+            fail("loop start block %d measures %.3f x median (not a click); the whole-recording loop is "
+                 "not the unique longest clean loop any more" % (block, worse_ratio))
+    blocks = length // LONG_LOOP_GRID
+    if length % LONG_LOOP_GRID != 0 or blocks != LONG_LOOP_BLOCKS:
+        fail("the long loop is %d sample(s), not %d whole %d-sample block(s)" % (length, blocks,
+                                                                                LONG_LOOP_GRID))
+    if blocks * 16 != LONG_LOOP_SAMPLE_BYTES:
+        fail("the long loop's SPU-ADPCM size moved: %d block(s) x 16 = %d, not %d"
+             % (blocks, blocks * 16, LONG_LOOP_SAMPLE_BYTES))
+    return {
+        "start": start, "end": grid_end, "length": length, "trimmed": trimmed, "blocks": blocks,
+        "bytes": blocks * 16, "seam_step": seam_step, "ratio_median": ratio_median,
+        "ratio_rms": ratio_rms, "worse": worse, "median_step": median_step, "rms_step": rms_step,
+    }
 
 
 def sha256_hex(data):
@@ -533,9 +655,13 @@ def run(args):
     # loop body is 2 BRR blocks = 32 samples at 32 kHz = 44 at 44.1 kHz; keep a margin).
     if len(reference_pcm) < 2048:
         fail("the reference recording is too short for deterministic frame cuts")
+    # THE LONG LOOP POINT (the PS1/PS2 export sample). Measured from the same PCM the header embeds, with
+    # hard checks against the baked constants; see the constants' block for what the numbers mean.
+    long_loop = measure_long_loop(reference_pcm)
 
     header = render_header(captures, played_rows, animated_rows, frame_refs, bytes(frame_blob),
-                           focus.get("fixture", {}).get("path", ""), noise_rows, reference_pcm)
+                           focus.get("fixture", {}).get("path", ""), noise_rows, reference_pcm,
+                           long_loop)
     # THE PROVENANCE STAMP IS check_generated_provenance.py's LINE, not this generator's: keep the one the
     # header already carries (its digest covers this generator's source, which did not change) so a
     # regenerate from new evidence does not silently drop the gate's line. `--check` compares without it.
@@ -554,7 +680,7 @@ def run(args):
             return 1
         print("ok: %s matches the capture evidence" % os.path.relpath(OUT, REPO))
         return 0
-    summary(captures, played_rows, animated_rows, noise_rows)
+    summary(captures, played_rows, animated_rows, noise_rows, long_loop)
     if args.report:
         print("\n--report: nothing written")
         return 0
@@ -565,7 +691,7 @@ def run(args):
     return 0
 
 
-def summary(captures, played_rows, animated_rows, noise_rows):
+def summary(captures, played_rows, animated_rows, noise_rows, long_loop):
     print("%-30s %-8s %-5s %-6s %-6s %-6s %s" %
           ("fixture", "game", "frame", "frames", "played", "static", "verdict"))
     for row in captures:
@@ -580,10 +706,18 @@ def summary(captures, played_rows, animated_rows, noise_rows):
     print("streamed noise instrument (cpu/ARAM streaming, synthesized from %s): %d row(s): %s" %
           (REFERENCE_WAV, len(noise_rows),
            ", ".join("%s slot %d" % (row["game"], row["slot"]) for row in noise_rows)))
+    print("long loop point of %s: start sample %d, end %d, length %d (%.6f s, %d blocks, %d bytes); "
+          "seam step %.1f = %.4f x median / %.4f x rms adjacent step (clean bar %.1f, click rule %.1f); "
+          "next-longest starts measure %s x median -> clicks; %d tail sample(s) trimmed to the grid"
+          % (REFERENCE_WAV, long_loop["start"], long_loop["end"], long_loop["length"],
+             long_loop["length"] / REFERENCE_RATE_HZ, long_loop["blocks"], long_loop["bytes"],
+             long_loop["seam_step"], long_loop["ratio_median"], long_loop["ratio_rms"],
+             LONG_LOOP_CLEAN_LIMIT, LONG_LOOP_CLICK_RULE,
+             "/".join("%.2f" % r for r in long_loop["worse"]), long_loop["trimmed"]))
 
 
 def render_header(captures, played_rows, animated_rows, frame_refs, frame_blob, focus_path, noise_rows,
-                  reference_pcm):
+                  reference_pcm, long_loop):
     out = []
     out.append("// GENERATED FILE -- do not edit by hand; edit tools/make_streamed_sample_table.py and re-run it.")
     out.append("//")
@@ -762,21 +896,34 @@ def render_header(captures, played_rows, animated_rows, frame_refs, frame_blob, 
     out.append("// slot 4, and CT \"999 Voice of Lavos\" slot 4 (the voice the user calls channel 5). The join is")
     out.append("// that payload sha256, so any game's snapshot carrying the same resident sample matches.")
     out.append("//")
-    out.append("// THE TRADE, IMPLEMENTED: our Player streams the sample's contents in real time (the driver's own")
-    out.append("// side of the trade, done by us because our player has no SNES CPU), while an exported SNES")
-    out.append("// snapshot keeps the game's driver bytes and a PlayStation target carries the captured STATIC")
-    out.append("// sample. The stream's contents cannot be captured from a snapshot, so their CHARACTER is the")
-    out.append("// user's own reference recording (%s, sha256 %s..." % (REFERENCE_WAV, REFERENCE_SHA256[:16]))
+    out.append("// THE TRADE BY TARGET (the user's 2026-10-22 follow-up: an imported backup-noise sample \"wouldn't")
+    out.append("// affect our ARAM count because our output wouldn't encode it as a noise sample on SNES drivers")
+    out.append("// like FF5/6/CT since it's a driver feature. On PS1 and PS2 though it should be used as a sample")
+    out.append("// that eats the aram budget\"):")
+    out.append("//   * the PLAYER streams the sample's contents in real time (the driver's own side of the trade,")
+    out.append("//     done by us because our player has no SNES CPU);")
+    out.append("//   * an SNES-target export is a DRIVER FEATURE: the target's unmodified driver performs the")
+    out.append("//     streaming itself and reserves the hardware noise clock for SFX, so NO sample is added and")
+    out.append("//     the ARAM budget is NOT charged (the captured static sample stays byte for byte);")
+    out.append("//   * a PS1/PS2 export has no driver-side streaming, so the bank carries it as a REAL sample: the")
+    out.append("//     reference recording below, looped at the measured long loop point (the constants under the")
+    out.append("//     reference PCM), and it IS charged to the ARAM budget by its byte count.")
+    out.append("// The stream's contents cannot be captured from a snapshot, so their CHARACTER is the user's own")
+    out.append("// reference recording (%s, sha256 %s..." % (REFERENCE_WAV, REFERENCE_SHA256[:16]))
     out.append("// at %.0f Hz): the reference PCM is embedded below and every frame is a deterministic cut from" % REFERENCE_RATE_HZ)
     out.append("// it, so the stream does not repeat in capture order and the bank build is reproducible. The C++")
     out.append("// side resamples each cut onto the row's own loop duration, applies ONE gain that matches the")
     out.append("// captured row's RMS, and re-encodes it as PSX-ADPCM; nothing here claims the driver's exact")
-    out.append("// bytes, only the user's stated character and cadence. THE GAIN IS NOT OPTIONAL: this reference")
-    out.append("// recording peaks at 255/32767, and writing it raw made the instrument ~39 dB quieter than the")
-    out.append("// sample it replaces -- measured 2026-10-20 as Singing Mountain's noise channel rendering rms 5.7")
-    out.append("// against 300..1000 for the tonal tracks (\"sounds like a tone and not a noise sound\") and as")
-    out.append("// Voice of Lavos losing the PMON modulation its sample-4 modulators feed (captured row rms")
-    out.append("// 13,402.6; level-matched frames 13,381.7; raw frames 153.5).")
+    out.append("// bytes, only the user's stated character and cadence. THE GAIN IS NOT OPTIONAL: it is what makes")
+    out.append("// the reference's raw level the instrument's level (measured on the current file: reference rms")
+    out.append("// 13,188.3 against the captured row's 13,402.6, so the gain is ~1.016). The earlier round's")
+    out.append("// \"very quiet reference (rms 152.9, -39 dB)\" was THIS GENERATOR'S OWN defect, not the audio:")
+    out.append("// it emitted the WAV's bytes as array elements, so the Player streamed a byte-split string and")
+    out.append("// the level match boosted it by ~87x. That rendered Singing Mountain's noise channel at rms 5.7")
+    out.append("// against 300..1000 for the tonal tracks and Voice of Lavos lost the PMON modulation its")
+    out.append("// sample-4 modulators feed. The samples below are signed int16 values, so the raw level is the")
+    out.append("// file's own and the gain is a no-op-scale correction; the match is kept so a replaced")
+    out.append("// reference cannot silence the instrument again.")
     out.append("struct StreamedNoiseInstrumentRow {")
     out.append("  const char* label;")
     out.append("  const std::uint8_t* payloadSha256;  // 32 bytes: the snapshot's resident-bank payload")
@@ -801,15 +948,56 @@ def render_header(captures, played_rows, animated_rows, frame_refs, frame_blob, 
     out.append("inline constexpr double kStreamedNoiseUpdateHz = %s;" % repr(STREAM_UPDATE_HZ))
     out.append("inline constexpr std::size_t kStreamedNoiseFrameCount = %d;" % STREAM_FRAME_COUNT)
     out.append("")
-    out.append("// THE REFERENCE CHARACTER: %s, mono, %d Hz, %d sample(s), int16 little-endian." %
+    out.append("// THE REFERENCE CHARACTER: %s, mono, %d Hz, %d sample(s), signed int16 PCM." %
                (REFERENCE_WAV, int(REFERENCE_RATE_HZ), len(reference_pcm)))
+    out.append("// EMITTED AS SIGNED SAMPLE VALUES, one array element per sample. (An earlier revision wrote")
+    out.append("// the WAV's BYTES as array elements here, so the 'reference' the Player streamed was a")
+    out.append("// byte-split string: peak 255/32767, rms 152.9, and the level match had to apply an ~87x")
+    out.append("// gain. Measured 2026-10-23 on the real file: peak 30654, rms 13188.3, adjacent-step rms")
+    out.append("// 2047.3 -- and the seam/loop constants below are measured on THESE samples, so the fixed")
+    out.append("// array is also what makes the exported PS1/PS2 sample the user's actual recording.)")
     out.append("inline constexpr std::int16_t kStreamedNoiseReferencePcm[] = {")
-    import struct as _struct
-    out.append(byte_array(_struct.pack("<%dh" % len(reference_pcm), *reference_pcm), 4))
+    for at in range(0, len(reference_pcm), 12):
+        chunk = ", ".join(str(int(value)) for value in reference_pcm[at:at + 12])
+        out.append("    " + chunk + ",")
     out.append("};")
     out.append("inline constexpr std::size_t kStreamedNoiseReferenceCount =")
     out.append("    sizeof(kStreamedNoiseReferencePcm) / sizeof(kStreamedNoiseReferencePcm[0]);")
     out.append("inline constexpr double kStreamedNoiseReferenceRateHz = %s;" % repr(REFERENCE_RATE_HZ))
+    out.append("")
+    out.append("// =============================================================================================")
+    out.append("// THE LONG LOOP POINT OF THE REFERENCE -- the PS1/PS2 export sample (the user, 2026-10-22:")
+    out.append("// \"On PS1 and PS2 though it should be used as a sample that eats the aram budget. And the long")
+    out.append("// loop point needs to be found if used as a sample.\")")
+    out.append("//")
+    out.append("// WHAT WAS MEASURED. The reference is APERIODIC noise (top autocorrelation 0.08 at lag 7429;")
+    out.append("// 0.01 % of samples repeat at any candidate lag), so there is no period to find and what a")
+    out.append("// listener hears at a loop seam is the WRAP STEP, not a content mismatch. Seam step ratio is")
+    out.append("// |x[start] - x[end-1]| / median(|adjacent steps|), the project's docs/94 section 6E rule (a")
+    out.append("// ratio >= 4 is a click). MEASURED: the recording loops onto ITSELF cleanly -- 0.662 x the")
+    out.append("// median step -- so the LONGEST representable loop is also clean: start sample 0, end sample")
+    out.append("// 41552 (the file's 41555 samples trimmed 3 to the 28-sample SPU-ADPCM block grid), 1484")
+    out.append("// blocks. Moving the loop start forward makes the seam worse and is what the search rejected:")
+    out.append("// starts 28/56/84/112 measure %s x median = CLICKS. So this is the unique longest clean"
+               % "/".join("%.2f" % r for r in long_loop["worse"]))
+    out.append("// loop, and that is the loop point the PS1/PS2 export sample carries. The same numbers are")
+    out.append("// asserted by tests/streamed_samples.cpp from these very PCM samples.")
+    out.append("inline constexpr std::size_t kStreamedNoiseLongLoopStartSample = %d;" % long_loop["start"])
+    out.append("inline constexpr std::size_t kStreamedNoiseLongLoopEndSample = %d;" % long_loop["end"])
+    out.append("inline constexpr std::size_t kStreamedNoiseLongLoopLengthSamples = %d;" % long_loop["length"])
+    out.append("inline constexpr std::size_t kStreamedNoiseLongLoopTrimmedSamples = %d;" % long_loop["trimmed"])
+    out.append("inline constexpr std::size_t kStreamedNoiseLongLoopBlocks = %d;" % long_loop["blocks"])
+    out.append("inline constexpr std::size_t kStreamedNoiseLongLoopSampleBytes = %d;" % long_loop["bytes"])
+    out.append("inline constexpr double kStreamedNoiseLongLoopLengthSeconds = %s;"
+               % repr(round(long_loop["length"] / REFERENCE_RATE_HZ, 6)))
+    out.append("inline constexpr double kStreamedNoiseLongLoopSeamStep = %s;" % repr(long_loop["seam_step"]))
+    out.append("inline constexpr double kStreamedNoiseLongLoopSeamMedianRatio = %s;"
+               % repr(round(long_loop["ratio_median"], 6)))
+    out.append("inline constexpr double kStreamedNoiseLongLoopSeamRmsRatio = %s;"
+               % repr(round(long_loop["ratio_rms"], 6)))
+    out.append("inline constexpr double kStreamedNoiseLongLoopCleanLimit = %s;" % repr(LONG_LOOP_CLEAN_LIMIT))
+    out.append("inline constexpr double kStreamedNoiseLongLoopClickRule = %s;" % repr(LONG_LOOP_CLICK_RULE))
+    out.append("inline constexpr double kStreamedNoiseLongLoopMedianStep = %s;" % repr(round(long_loop["median_step"], 3)))
     out.append("")
     out.append("}  // namespace akseq::codec::snes")
     out.append("")
