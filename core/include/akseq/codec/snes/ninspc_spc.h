@@ -55,6 +55,11 @@ struct NinSpcProbe {
     std::uint8_t bgmProgramBase = 0;
     // QuintetActR2: ARAM address of the program lookup table ($0FE0).
     std::uint16_t programLookupAram = 0;
+    // THE DRIVER'S OWN VCMD LENGTH TABLE, when the dispatch code names it (Earlier reads it from
+    // `ptnReadVcmdLengthSMW`; Standard's is byte-equal to the canonical set, but the address is
+    // recorded either way). 0 = use the canonical table for the profile.
+    std::uint16_t vcmdLengthTableAram = 0;
+    std::uint8_t firstVcmd = 0;
     // Zero-page percussion base VALUE (the snapshot's live $5F), and the SFX-path base ($39).
     std::uint8_t percussionBaseZp = 0x5F;
     std::uint8_t percussionBase = 0;

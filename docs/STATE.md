@@ -1773,3 +1773,18 @@ oracle capture is the open item.
 *"remember to tie their outputs to their drivers"* — asserted, not assumed: the gate checks, for every corpus
 song, that `outputTargetForSource(id)` resolves to the same id (never ff7) AND that
 `preferredOutputTargetForSource(id)` holds the same answer.
+
+**Second listening pass (2026-10-23).** *"the notes are far too staccato"* — GAIN-mode instrument slots carried the
+FF4 declick envelope (instant release), so notes stopped dead at the gate; they now derive their envelope from the
+GAIN byte through the measured GAIN timing (Fillmoa has seven such slots). *"so many of the notes are out of tune"*
+— drum rows were tuned to the melodic root, so percussion (key 60+slot) played an octave low; drum rows now sound
+at the sample's natural pitch. *"you also didn't make the song preview work in the song lists"* — two causes:
+`previewSpcRow` had no N-SPC branch, and `openSpc` never recorded `songFolder_`/`songPath_`, so the Song List
+could not even find the row it had just opened. Both fixed; `--selftest-songlist-preview` now covers actraiser and
+actraiser2 and passes (audio at the output rate, echo present). *"test with i:\music work\spc\smw"* — the gate now
+reads that set: **61 of 65 probed snapshots decode** (the four refusals are named in the gate log: the Nintendo logo
+capture with cursor $0, and three streams reaching `$F9`/`$FD`); one file is a Yoshi's Island Standard image and is
+refused by name. The Earlier section filter (track streams above their header) and the corrected `$ED` width are what
+the corpus measured. Full `ctest`: **155/155 green**. VGMTrans CLI: the tree has the **source** (with
+`src/ui/cli/main_cli.cpp`) and GUI binaries only — no built `vgmtrans-cli` exists on this machine, so the MIDI oracle
+the user suggested is the next round's build step.

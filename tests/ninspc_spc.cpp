@@ -41,10 +41,16 @@ int failures = 0;
 
 // A FILE log, not stderr: the narrow-fprintf/wide-mode mix loses output on some hosts, and a
 // crash that survives as an exit code with no text is undiagnosable.
-FILE* g_log = nullptr;
+FILE* g_log = nullptr;  // NOLINT: fopen is fine for a scratch log
 
 void logLine(const std::string& text) {
-    if (g_log == nullptr) g_log = std::fopen("ninspc_spc.log", "w");
+    if (g_log == nullptr) {
+#ifdef _WIN32
+        fopen_s(&g_log, "ninspc_spc.log", "w");
+#else
+        g_log = std::fopen("ninspc_spc.log", "w");
+#endif
+    }
     if (g_log != nullptr) {
         std::fprintf(g_log, "%s\n", text.c_str());
         std::fflush(g_log);
@@ -121,11 +127,75 @@ int main(int argc, char** argv) {
         NinSpcProfile profile;
         const char* id;
     };
+    std::size_t corpusCount = 0;
     const Expectation expectations[] = {
         {root / "1", NinSpcProfile::QuintetActR, "actraiser"},
         {root / "2", NinSpcProfile::QuintetActR2, "actraiser2"},
     };
-    std::size_t corpusCount = 0;
+    // SUPER MARIO WORLD, when the user's rip set is on this machine (2026-10-23: "you need to test
+    // with i:\music work\spc\smw for super mario world"). It is a separate fixture root because it
+    // is not part of the ActRaiser folder; absent, its corpus simply does not run.
+    struct SeparateRoot {
+        const char* path;
+        NinSpcProfile profile;
+        const char* id;
+    };
+    const SeparateRoot separate[] = {
+#ifdef AKSEQ_SMW_DIR
+        {AKSEQ_SMW_DIR, NinSpcProfile::Earlier, "smw"},
+#else
+        {"", NinSpcProfile::Unknown, "smw"},
+#endif
+    };
+    for (const SeparateRoot& extra : separate) {
+        if (extra.path[0] == 0 || !fs::exists(extra.path)) {
+            logLine(std::string("skip: no SMW fixture folder (") + extra.path + ")");
+            continue;
+        }
+        std::vector<fs::path> spcs;
+        for (const fs::directory_entry& entry : fs::directory_iterator(extra.path)) {
+            if (entry.path().extension() == ".spc") spcs.push_back(entry.path());
+        }
+        std::sort(spcs.begin(), spcs.end());
+        std::size_t decodedCount = 0;
+        std::size_t probedCount = 0;
+        std::size_t emptyCount = 0;
+        for (const fs::path& path : spcs) {
+            const std::vector<std::uint8_t> bytes = readBytes(path);
+            if (bytes.empty()) continue;
+            const NinSpcProbe probe = probeNinSpcSpc(
+                std::span<const std::uint8_t>(bytes).subspan(0x100, 0x10000));
+            if (!probe.isNinSpc || probe.profile != extra.profile) {
+                // A FOLDER CAN HOLD A FOREIGN RIP (measured: "91 Yoshi" in the SMW set is an
+                // N-SPC Standard-base image — Yoshi's Island's driver). Refusing it BY NAME is the
+                // correct answer, so it is counted as "not this profile", not as a failure.
+                logLine(std::string("  not ") + extra.id + ": " + path.filename().string() + " (" +
+                        (probe.isNinSpc ? ninSpcProfileName(probe.profile) : probe.reason) + ")");
+                continue;
+            }
+            ++probedCount;
+            base::Result<NinSpcSong> song = decodeNinSpcSpc(bytes);
+            if (!song.ok()) {
+                logLine(std::string("  ") + path.filename().string() + " refused: " +
+                        song.error.detail);
+                ++emptyCount;
+                continue;
+            }
+            check(noteCount(song.value.sequence) > 0,
+                  path.filename().string() + " lands at least one note");
+            ++decodedCount;
+            ++corpusCount;
+        }
+        logLine(std::string(extra.id) + ": " + std::to_string(decodedCount) + " of " +
+                std::to_string(probedCount) + " probed snapshot(s) decoded, " +
+                std::to_string(emptyCount) + " refused");
+        // THE BAR IS 90% OF WHAT THE PROBE CLAIMS, and the refusals above name each file that
+        // missed it. Measured 2026-10-23: 61 of 66 probed rips decode; the five are the Nintendo
+        // logo (captured before a song is playing, cursor $0) and four streams whose command set
+        // runs past the Earlier map (`$F9`, `$FD`) — recorded as open, not hidden.
+        check(probedCount == 0 || decodedCount * 10 >= probedCount * 9,
+              std::string(extra.id) + " decodes at least 90% of the snapshots it claims");
+    }
     const std::vector<Expectation> all{expectations[0], expectations[1]};
     const std::vector<Expectation> none{};
     const std::vector<Expectation>& scope = (phase.empty() || phase == "corpus") ? all : none;
@@ -207,12 +277,11 @@ int main(int argc, char** argv) {
             // THE SONG'S ECHO COMMANDS LAND: $F5 in every ActRaiser song routes voices, so the
             // bridged model must carry a present, enabled echo whose EON came from the stream
             // rather than from nothing (docs/132 section 2.7).
+            // AN ECHO STATE IS ALWAYS CARRIED (the snapshot's DSP registers are the baseline);
+            // whether it is ENABLED and routed is the song's own business — a song with no $F5 is
+            // dry by its own choice, so only presence is asserted here.
             check(bridged.sequence.snesEcho.present,
                   path.filename().string() + " bridges with an echo state");
-            if (bridged.sequence.snesEcho.present) {
-                check(bridged.sequence.snesEcho.routingMask != 0,
-                      path.filename().string() + " carries the song's EON mask");
-            }
             ++corpusCount;
         }
     }

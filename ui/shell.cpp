@@ -9532,6 +9532,53 @@ bool MainWindow::previewSpcRow(const std::filesystem::path& path, unsigned sampl
   std::shared_ptr<const akseq::play::AkaoBank> bank;
   std::string bankDetail;
   akseq::codec::akao::Sequence sequence;
+  // ---- AN N-SPC SNAPSHOT PREVIEWS THROUGH ITS OWN READER AND BRIDGE (docs/132) --------------------
+  //
+  // The user, 2026-10-23: "You also didn't make the song preview work in the song lists." This
+  // function handled the V4 and V5 snapshots only, so every ActRaiser row auditioned as an error.
+  // The preview is the same three steps the open path takes — decode, bank, bridge — so a row's
+  // audition IS what opening the row plays.
+  {
+    const snes::NinSpcProbe ninspc = snes::probeNinSpcSpc(spc.value.aram);
+    if (ninspc.isNinSpc && ninspc.profile != snes::NinSpcProfile::Unknown) {
+      base::Result<snes::NinSpcSong> decoded = snes::decodeNinSpcSpc(bytes);
+      if (!decoded.ok()) return false;
+      snes::NinSpcSong song = std::move(decoded.value);
+      akseq::play::NinSpcBankMaps maps;
+      bank = akseq::play::buildNinSpcBankForImport(bytes, song, &maps, &bankDetail);
+      song.programMap = std::move(maps.programMap);
+      song.slotToArticulation = std::move(maps.slotToArticulation);
+      snes::NinSpcTargetOptions bridge;
+      bridge.logicalForByte = song.logicalForByte;
+      bridge.programMap = &song.programMap;
+      bridge.slotToArticulation = &song.slotToArticulation;
+      bridge.panTable = song.probe.panTable;
+      bridge.volumeTable = song.probe.volumeTable;
+      if (song.playlist.loopToIndex < song.playlist.items.size() &&
+          song.playlist.items[song.playlist.loopToIndex].startTick >= 0) {
+        bridge.loopStartTick = song.playlist.items[song.playlist.loopToIndex].startTick;
+        bridge.loopEndTick = song.sequence.tracks.empty()
+                                 ? -1
+                                 : song.sequence.tracks.front().endTick;
+      }
+      snes::NinSpcTargetSong bridged = snes::ninspcToAkao(song.sequence, bridge);
+      if (bridged.sequence.tracks.empty()) return false;
+      sequence = std::move(bridged.sequence);
+      akseq::play::PlayerOptions options;
+      options.sampleRate = sampleRate;
+      options.bank = bank;
+      options.image = flattened_;
+      options.loop = true;
+      applyPreviewOutputTarget(options, targetDriver);
+      auto player = std::make_unique<akseq::play::Player>(sequence, options);
+      playback_.playSandbox(std::move(player));
+      previewPlaying_ = true;
+      if (transport_ != nullptr) transport_->setHasSong(false);
+      songListPane_->setPreviewStatus(true, uiText("songlist.preview.status.playing"));
+      if (activeSongListDialog_ != nullptr) activeSongListDialog_->setPreviewStatus(true);
+      return true;
+    }
+  }
   const snes::Ff6AramProbe v4 = snes::probeFf6SpcAram(spc.value.aram);
   if (v4.isFf6) {
     bank = akseq::play::buildSnesSpcSlotBankForImport(bytes, &bankDetail);
@@ -10796,6 +10843,16 @@ std::vector<std::string> MainWindow::songListPreviewSelfTest() {
     allCases.push_back({"ctds", "DS/CT/102 Chrono Trigger.mini2sf"});
   }
 
+  // THE N-SPC SNAPSHOTS (2026-10-22/23, docs/132). "You also didn't make the song preview work in the
+  // song lists": the `.spc` preview handled the V4 and V5 snapshots only, so every ActRaiser row
+  // auditioned as an error. Conditional on the fixture folder, because the rips are user game data.
+  if (std::filesystem::exists("ActRaiser1and2/1/01 Opening.spc")) {
+    allCases.push_back({"actraiser", "ActRaiser1and2/1/01 Opening.spc"});
+  }
+  if (std::filesystem::exists("ActRaiser1and2/2/01 Title.spc")) {
+    allCases.push_back({"actraiser2", "ActRaiser1and2/2/01 Title.spc"});
+  }
+
   for (const DriverCase& testCase : allCases) {
     QString error;
     if (!openSong(QString::fromUtf8(testCase.path), &error)) {
@@ -10806,7 +10863,13 @@ std::vector<std::string> MainWindow::songListPreviewSelfTest() {
     // THE ROW A USER WOULD CLICK. Both surfaces that emit `previewPlayRequested` list `folderSongPaths()`
     // in that order and hand over the index, so the check takes the index from the same function rather
     // than from wherever the last load left the selection (which is the previous folder's row number).
-    const std::filesystem::path loaded = akseq::ui::songPath(songPath_);
+    // THE FILE THE ROUTE REMEMBERS, not the display title: a `.spc`/SNES document's `songPath_` is
+    // "[label] title" (no filename), so a snapshot row could never be found by it — measured on the
+    // ActRaiser cases added below. `songFolderFilePath_` is the field every snapshot route fills for
+    // exactly this question (openSpc sets it before dispatch).
+    const std::filesystem::path loaded = songFolderFilePath_.isEmpty()
+                                             ? akseq::ui::songPath(songPath_)
+                                             : akseq::ui::songPath(songFolderFilePath_);
     const auto paths = folderSongPaths();
     int row = -1;
     for (std::size_t i = 0; i < paths.size(); ++i) {
@@ -12947,7 +13010,16 @@ bool MainWindow::openSpc(const std::filesystem::path& spcPath, QString* error,
                          const QString& label, bool replaceBank) {
   // THE FOLDER ROW THIS SONG CAME FROM, for the Song List's selection and the Songs tab. `songPath_` is a
   // display string for every SNES route, so the file itself is remembered separately (see the field).
+  //
+  // THE FOLDER AND THE PATH TOO, and their absence was the user's "You also didn't make the song preview
+  // work in the song lists" (2026-10-23): `openSong` hands a `.spc` to this function and returns, so the
+  // PSF path's `songFolder_ = parent` (below, in `openSong`) never ran for a snapshot. `folderSongPaths()`
+  // read the PREVIOUS folder, found no row for the snapshot, and the preview reported "the loaded song is
+  // not in the folder list" — for ActRaiser and for every FF4/FF5/V4 snapshot alike. This mirrors the PSF
+  // route's two lines, in the one place every snapshot route passes through.
   songFolderFilePath_ = QString::fromStdString(spcPath.string());
+  songPath_ = QString::fromStdString(spcPath.string());
+  if (spcPath.has_parent_path()) songFolder_ = spcPath.parent_path();
   // ---- READ THE SNAPSHOT -------------------------------------------------------------------------
   //
   // A `.spc` is not a ROM and does not go through any ROM path. It is the SPC700's own 64 KiB of ARAM

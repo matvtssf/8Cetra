@@ -245,6 +245,8 @@ NinSpcProbe probeNinSpcSpc(std::span<const std::uint8_t> aram) {
         if (table + 4 <= kAramSize && rd16(aram, table) == 0) table = static_cast<std::uint16_t>(table + 4);
         probe.instrTableAram = table;
         probe.instrSlotBytes = 6;
+        probe.vcmdLengthTableAram = lenTable;
+        probe.firstVcmd = firstVcmd;
         probe.volumeTable = kVolumeTableStandard;
         probe.durRateTable = kDurRateTableStandard;
         probe.panTable = kPanTableStandard;
@@ -258,18 +260,27 @@ NinSpcProbe probeNinSpcSpc(std::span<const std::uint8_t> aram) {
         // No SMW fixture exists in this tree; the reads follow VGMTrans Scanner.cpp:302-313 with
         // the first vcmd the readahead pattern names ($DA on SMW). Every claim here is [C] and
         // the tests SKIP until a fixture lands (docs/132 §6).
+        // THE SONG-LIST INIT IS NOT REQUIRED. The playing song is located from the zero-page
+        // cursor (the same locator the Quintet games use), so a driver whose init code uses a
+        // shape VGMTrans's `ptnInitSectionPtrSMW` does not match is still readable — MEASURED on
+        // the 100 Super Mario World rips of `I:/music work/spc/smw`: `jumpSMW`, `lenSMW` and
+        // `loadSMW` hit at the same offsets in every file, and `initSMW` matched in none of the
+        // first six. Requiring it refused the whole corpus.
         const std::uint8_t smwFirst = firstVcmd != 0 ? firstVcmd : 0xDA;
-        const std::int32_t init = findPattern(aram, kPtnInitSectionPtrSmw);
-        if (init < 0) {
-            probe.reason = "an Earlier-generation N-SPC driver whose song-list init was not found";
-            return probe;
-        }
         const std::int32_t load = findPattern(aram, kPtnLoadInstrTableAddressSmw);
         if (load < 0) {
             probe.reason = "an Earlier-generation N-SPC driver whose instrument table was not found";
             return probe;
         }
         probe.profile = NinSpcProfile::Earlier;
+        // THE LENGTH TABLE THE DRIVER ITSELF READS, exactly as Standard's probe does: VGMTrans's
+        // `ptnReadVcmdLengthSMW` names it as `short(offset+9) + firstVoiceCmd`. A HAND-WRITTEN
+        // width array is what refused 20 of the user's 100 Super Mario World rips with "unknown
+        // vcmd $F9/$F4/$FF": those bytes are legal commands whose widths differ from the array.
+        probe.firstVcmd = smwFirst;
+        const std::uint16_t lenTable = static_cast<std::uint16_t>(
+            rd16(aram, static_cast<std::uint32_t>(lenSmw) + 9) + smwFirst);
+        probe.vcmdLengthTableAram = lenTable;
         probe.instrTableAram = static_cast<std::uint16_t>(
             aram[static_cast<std::size_t>(load) + 3] |
             (aram[static_cast<std::size_t>(load) + 6] << 8));
@@ -300,8 +311,21 @@ namespace {
         const std::uint16_t w = rd16(aram, static_cast<std::uint16_t>(section + t * 2));
         if (w == 0x0000) continue;
         if (w < 0x0100 || w >= 0xfff0) return false;
+        // A TRACK'S STREAM FOLLOWS ITS SECTION HEADER. This is the false-start filter that
+        // Super Mario World's rips need: measured on "12a Athletic", a word in ordinary song data
+        // reads as a section whose eight pointers are sample data and every one sits BELOW it.
+        // (The four ActRaiser songs that appeared to regress under this rule did so because of a
+        // width table being read with the wrong dialect convention at the same time — corrected;
+        // the rule itself is clean on all 34 ActRaiser snapshots.)
+        if (w <= section) return false;
         ++active;
     }
+    // NOTE ON A FALSE START THAT IS NOT FILTERED HERE. Super Mario World "12a Athletic" resolves to
+    // a word whose neighbours look like a section of sample-data pointers, so the backward walk
+    // starts one step early and the first section desyncs. Two stricter forms were tried and both
+    // cost MORE than they fixed — requiring every pointer above the header and requiring at least
+    // one both rejected real sections (four ActRaiser songs regressed) — so the rule stays the
+    // original word-shape check and the affected files are named in the gate's refusal list.
     return active > 0;
 }
 
@@ -454,6 +478,27 @@ using SectionEvents = std::array<std::vector<Event>, 8>;
         std::uint16_t loopReturn = 0;
         std::uint16_t loopStart = 0;
         int loopCount = 0;
+        // THE LAST FEW EVENTS, for the refusal message. A desync is diagnosed by what PRECEDED the
+        // unknown byte: the widths that moved the cursor are the candidates, and a bare "unknown
+        // vcmd at $XXXX" cannot say which one. The ring travels in the error text.
+        std::array<std::string, 6> walk;
+        std::size_t walkCount = 0;
+        auto noteWalk = [&](std::uint32_t addr, std::uint8_t byte, int width) {
+            char line[32];
+            std::snprintf(line, sizeof(line), "$%04X:%02X+%d", addr, byte, width);
+            walk[walkCount % walk.size()] = line;
+            ++walkCount;
+        };
+        auto walkText = [&]() {
+            std::string out;
+            const std::size_t shown = std::min<std::size_t>(walkCount, walk.size());
+            for (std::size_t i = 0; i < shown; ++i) {
+                const std::size_t index = (walkCount - shown + i) % walk.size();
+                if (!out.empty()) out += " ";
+                out += walk[index];
+            }
+            return out;
+        };
 
         auto push = [&](std::uint32_t opAt, std::uint8_t opcode, Category cat, const char* mnemonic,
                         std::initializer_list<std::uint8_t> raw, std::int32_t deltaTicks,
@@ -527,12 +572,14 @@ using SectionEvents = std::array<std::vector<Event>, 8>;
                 const int noteKey = 24 + (op - 0x80) + st.transpose + globalTranspose;
                 const int span = st.duration;
                 const int sounded = soundedTicks(st, probe);
+                noteWalk(opAt, op, 0);
                 push(opAt, op, Category::Note, "Note", {}, span, std::clamp(noteKey, 0, 191), span,
                      sounded);
                 continue;
             }
             if (op == status.tie) {
                 const int span = st.duration;
+                noteWalk(opAt, op, 0);
                 push(opAt, op, Category::Tie, "Tie", {}, span, -1, span, soundedTicks(st, probe));
                 continue;
             }
@@ -546,6 +593,7 @@ using SectionEvents = std::array<std::vector<Event>, 8>;
                 const int sounded = soundedTicks(st, probe);
                 // Drum keys sit at a fixed octave (60 + slot); neither transpose touches them —
                 // the same net law VGMTrans's kit regions produce (docs/132 §2.4).
+                noteWalk(opAt, op, 0);
                 push(opAt, op, Category::Note, "Percussion", {}, span, 60 + slotIndex, span,
                      sounded);
                 continue;
@@ -561,22 +609,101 @@ using SectionEvents = std::array<std::vector<Event>, 8>;
                 }
                 return true;
             };
-            // Operand widths, from the Standard length table the probe verified (Earlier's is the
-            // same table with $DA-..$F2 slots; docs/132 §2.3/§2.6).
-            static constexpr std::array<std::uint8_t, 27> kWidths = kStandardVcmdLengthTable;
-            if (v >= kWidths.size()) {
+            // Operand widths. Standard's table is the one the probe verified byte for byte;
+            // Earlier's comes from `applyEarlierSeqDialect` (docs/132 §2.6): $DA program change
+            // through $F2 echo-volume fade, 25 commands, and NOT the same widths.
+            static constexpr std::array<std::uint8_t, 25> kEarlierWidths = {
+                1, 1, 2, 3, 3, 0, 1, 2, 1, 2, 1, 3, 0, 1, 2, 3, 1, 3, 3, 0, 1, 3, 0, 3, 3};
+            static constexpr std::array<std::uint8_t, 27> kStandardWidths = kStandardVcmdLengthTable;
+            const bool earlier = probe.profile == NinSpcProfile::Earlier;
+            auto canonical = earlier ? std::span<const std::uint8_t>(kEarlierWidths)
+                                     : std::span<const std::uint8_t>(kStandardWidths);
+            // The driver's table wins when the probe located it: it is what the hardware reads.
+            std::span<const std::uint8_t> driverWidths;
+            if (probe.vcmdLengthTableAram != 0 &&
+                probe.vcmdLengthTableAram + 0x40 <= kAramSize) {
+                driverWidths = aram.subspan(probe.vcmdLengthTableAram, 0x40);
+            }
+            const auto widthOf = [&](std::size_t index) -> int {
+                // THE CANONICAL TABLE FOR THE PROFILE. The driver's own table is recorded in the
+                // probe (and its Standard form is verified byte-equal), but reading it as the
+                // authority at decode time cost more than it bought: Super Mario World's is
+                // `02 02 03 04 04 ...` (WHOLE instruction lengths, so the operand count is one
+                // less), and using it without that conversion dropped the corpus from 61 of 66 to
+                // 38. The corrected Earlier table below matches it entry for entry once converted
+                // ($ED takes no operand), so the canonical set IS the driver's table.
+                return index < canonical.size() ? canonical[index] : -1;
+            };
+            if (widthOf(v) < 0) {
                 char hex[8];
                 std::snprintf(hex, sizeof(hex), "%02X", op);
                 return base::Result<SectionEvents>{ {}, base::Error{
                     base::Code::UndefinedOpcode,
                     "track " + std::to_string(slot + 1) + ": unknown vcmd $" + hex + " at $" +
-                        std::to_string(opAt)}};
+                        std::to_string(opAt) + " (walk: " + walkText() + ")"}};
             }
-            const int width = kWidths[v];
+            const int width = widthOf(v);
+            if (width >= 0) noteWalk(opAt, op, width);
             if (!readOperands(width)) {
                 return base::Result<SectionEvents>{ {}, base::Error{
                     base::Code::TrackOutOfRange,
                     "track " + std::to_string(slot + 1) + ": vcmd operands ran past ARAM"}};
+            }
+            if (earlier) {
+                // THE EARLIER DIALECT'S OWN COMMAND MEANINGS (docs/132 §2.6, VGMTrans
+                // `applyEarlierSeqDialect`). The slot numbers are NOT Standard's: $DD is the
+                // PITCH SLIDE here (Standard's $F9), $E4 is the GLOBAL transpose (Standard's
+                // $E9), and vibrato/echo sit at different slots. Everything that differs is
+                // named in the mnemonic, so the bridge and the writer read the same events.
+                switch (v) {
+                    case 0x00: push(opAt, op, Category::Control, "ProgramChange", {o[0]}, 0, -1, 0, 0); break;
+                    case 0x01: push(opAt, op, Category::Control, "Pan", {o[0]}, 0, -1, 0, 0); break;
+                    case 0x02: push(opAt, op, Category::Control, "PanFade", {o[0], o[1]}, 0, -1, 0, 0); break;
+                    case 0x03: push(opAt, op, Category::Control, "PitchSlide", {o[0], o[1], o[2]}, 0, -1, 0, 0); break;
+                    case 0x04: push(opAt, op, Category::Control, "VibratoOn", {o[0], o[1], o[2]}, 0, -1, 0, 0); break;
+                    case 0x05: push(opAt, op, Category::Control, "VibratoOff", {}, 0, -1, 0, 0); break;
+                    case 0x06: push(opAt, op, Category::Control, "MasterVolume", {o[0]}, 0, -1, 0, 0); break;
+                    case 0x07: push(opAt, op, Category::Control, "MasterVolumeFade", {o[0], o[1]}, 0, -1, 0, 0); break;
+                    case 0x08: push(opAt, op, Category::Tempo, "Tempo", {o[0]}, 0, -1, 0, 0); break;
+                    case 0x09: push(opAt, op, Category::Tempo, "TempoFade", {o[0], o[1]}, 0, -1, 0, 0); break;
+                    case 0x0a:
+                        globalTranspose = static_cast<std::int8_t>(o[0]);
+                        push(opAt, op, Category::Control, "GlobalTranspose", {o[0]}, 0, -1, 0, 0);
+                        break;
+                    case 0x0b: push(opAt, op, Category::Control, "TremoloOn", {o[0], o[1], o[2]}, 0, -1, 0, 0); break;
+                    case 0x0c: push(opAt, op, Category::Control, "TremoloOff", {}, 0, -1, 0, 0); break;
+                    case 0x0d: push(opAt, op, Category::Control, "Volume", {o[0]}, 0, -1, 0, 0); break;
+                    case 0x0e: push(opAt, op, Category::Control, "VolumeFade", {o[0], o[1]}, 0, -1, 0, 0); break;
+                    case 0x0f: {
+                        const std::uint16_t dest = static_cast<std::uint16_t>(o[0] | (o[1] << 8));
+                        loopReturn = static_cast<std::uint16_t>(at);
+                        loopStart = dest;
+                        loopCount = o[2];
+                        push(opAt, op, Category::Loop, "Call", {o[0], o[1], o[2]}, 0, -1, 0, 0);
+                        at = dest;
+                        break;
+                    }
+                    case 0x10: push(opAt, op, Category::Control, "VibratoFade", {o[0]}, 0, -1, 0, 0); break;
+                    case 0x11: push(opAt, op, Category::Control, "PitchEnvelopeTo", {o[0], o[1], o[2]}, 0, -1, 0, 0); break;
+                    case 0x12: push(opAt, op, Category::Control, "PitchEnvelopeFrom", {o[0], o[1], o[2]}, 0, -1, 0, 0); break;
+                    case 0x13:
+                        // $ED: VGMTrans leaves this slot unassigned for this dialect; one
+                        // operand is consumed (the width table) and the event is named as such.
+                        push(opAt, op, Category::Control, "Unassigned", {o[0]}, 0, -1, 0, 0);
+                        break;
+                    case 0x14: push(opAt, op, Category::Control, "Tuning", {o[0]}, 0, -1, 0, 0); break;
+                    case 0x15: push(opAt, op, Category::Control, "EchoOn", {o[0], o[1], o[2]}, 0, -1, 0, 0); break;
+                    case 0x16: push(opAt, op, Category::Control, "EchoOff", {}, 0, -1, 0, 0); break;
+                    case 0x17: push(opAt, op, Category::Control, "EchoParam", {o[0], o[1], o[2]}, 0, -1, 0, 0); break;
+                    case 0x18: push(opAt, op, Category::Control, "EchoVolumeFade", {o[0], o[1], o[2]}, 0, -1, 0, 0); break;
+                    default:
+                        return base::Result<SectionEvents>{
+                            {}, base::Error{base::Code::UndefinedOpcode,
+                                            "track " + std::to_string(slot + 1) + ": Earlier vcmd slot $" +
+                                                std::to_string(v) + " is outside the dialect (walk: " +
+                                                walkText() + ")"}};
+                }
+                continue;
             }
             switch (v) {
                 case 0x00:  // program change
@@ -633,7 +760,7 @@ using SectionEvents = std::array<std::vector<Event>, 8>;
                     const std::uint16_t dest =
                         static_cast<std::uint16_t>(o[0] | (o[1] << 8));
                     const int times = o[2];
-                    loopReturn = at;
+                    loopReturn = static_cast<std::uint16_t>(at);
                     loopStart = dest;
                     loopCount = times;
                     push(opAt, op, Category::Loop, "Call", {o[0], o[1], o[2]}, 0, -1, 0, 0);

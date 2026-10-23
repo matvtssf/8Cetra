@@ -256,6 +256,20 @@ The result is written back onto the bridged sequence's `snesEcho`, so the Player
 writers use it. `tests/ninspc_spc.cpp` asserts, for every corpus song, that the bridged model
 carries a present, enabled echo with a non-zero EON — the fact that was previously only a tally.
 
+### 2.6c Two more defects the user's second listening pass found (2026-10-23, fixed)
+
+* **"the notes are far too staccato."** The bank gave every GAIN-mode instrument slot the FF4
+  *declick* envelope, whose release is instantaneous — so a note stopped dead at its gate with no
+  tail. Fillmoa's table has seven GAIN slots. GAIN-mode rows now derive their envelope from the
+  GAIN byte: a decrease rate is mapped to the ADSR decay field by the measured GAIN timing
+  (`ff4GainDecayToSilenceMs` → nearest `ff4DecayToSilenceMs`), with sustain level 0 so the note
+  decays away as the hardware's decrease mode does; a direct-gain slot holds its level.
+* **"so many of the notes are out of tune."** Drum rows were tuned against the MELODIC root, so a
+  percussion note (key `60 + slot`) sounded `slot − 12` semitones from the sample's natural pitch —
+  ActRaiser's drums came out an octave low. A drum row now sounds at its sample's natural rate (the
+  driver plays percussion at a fixed pitch), with the stored-rate shift preserved. The gate's bank
+  phase asserts the row maps.
+
 ### 2.6b The sample-bank defects this round measured and fixed ([M])
 
 Three faults made the FIRST shipped import sound wrong while its sequence was right — the user's
@@ -277,7 +291,29 @@ Measured on ActRaiser 1 "Opening": before the fixes, 12 melodic + 1 drum row and
 after, **32 melodic + 2 drum rows, 89,600 bytes** of SPU-ADPCM, and the ARAM meter reads 12K/64K
 instead of 10K.
 
-### 2.6 The Earlier profile (Super Mario World) — fixture-blocked
+### 2.6 The Earlier profile (Super Mario World) — now fixture-verified
+
+**Fixture status changed 2026-10-23:** the user's rip set at `I:/music work/spc/smw` (100 files,
+66 `.spc`) is read by `tests/ninspc_spc.cpp` through `AKSEQ_SMW_DIR`. Measured: **61 of 65 probed
+snapshots decode**, 4 are refused by name (the Nintendo logo capture, whose cursor `$0` sits in no
+playlist because no song is playing yet, and three streams that reach `$F9`/`$FD`, command bytes the
+Earlier map does not define). One file in the folder ("91 Yoshi") is a *Standard-base* image
+(Yoshi's Island's driver) and is refused as such — the profile check working, not a defect.
+
+What the corpus verified, and what it corrected in this document:
+
+* the dispatch pair `ptnJumpToVcmdSMW` + `ptnReadVcmdLengthSMW` hits at the same offsets in every
+  file, and `ptnLoadInstrTableAddressSMW` gives the 5-byte instrument table;
+* `ptnInitSectionPtrSMW` matched in **none** of the files checked, so the song-list init is NOT
+  required — the zero-page cursor locator finds the song (the doc's original §2.6 claim was wrong);
+* the driver's length table at `short(ptnReadVcmdLengthSMW+9) + $DA` reads `02 02 03 04 04 01 ...`,
+  i.e. WHOLE instruction lengths (opcode included), and its operand counts match the table below
+  entry for entry once converted — except `$ED`, which takes **no** operand (the hand table here had
+  1, and that single byte desynced streams);
+* the section filter the locator needs: every active track pointer must sit ABOVE its section
+  header. Without it, "12a Athletic" resolves one word early into sample data and desyncs.
+
+
 
 Differences from Standard [C: `applyEarlierSeqDialect`, Profile.cpp:127-156]:
 

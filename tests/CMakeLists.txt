@@ -1610,7 +1610,10 @@ add_executable(ninspc_spc ninspc_spc.cpp)
 target_link_libraries(ninspc_spc PRIVATE akseq_core)
 target_compile_options(ninspc_spc PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
 target_compile_definitions(ninspc_spc PRIVATE
-  "AKSEQ_ACTRAISER_DIR=\"${CMAKE_SOURCE_DIR}/ActRaiser1and2\"")
+  "AKSEQ_ACTRAISER_DIR=\"${CMAKE_SOURCE_DIR}/ActRaiser1and2\""
+  # THE USER'S SUPER MARIO WORLD RIP SET (2026-10-23). An absolute path because the set lives on
+  # the user's music drive; absent, the corpus SKIPs in the log rather than failing.
+  "AKSEQ_SMW_DIR=\"I:/music work/spc/smw\"")
 add_test(NAME ninspc_spc COMMAND ninspc_spc)
 set_tests_properties(ninspc_spc PROPERTIES SKIP_RETURN_CODE 3)
 

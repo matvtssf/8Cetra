@@ -2876,7 +2876,13 @@ std::shared_ptr<const AkaoBank> buildNinSpcBankForImport(std::span<const std::ui
   maps->programMap.assign(0x80, -1);
   maps->slotToArticulation.assign(song.slotToArticulation.size(), -1);
 
-  auto appendRow = [&](const snes::NinSpcSong::InstrSlot& slot, const std::string& name) -> bool {
+  // `naturalKey` >= 0 forces the row to sound at ITS NATURAL PITCH when a note of that key is
+  // played — what a drum row needs. Without it a drum note (key 60 + slot) sounded at the melodic
+  // root's offset, which is the user's "so many of the notes are out of tune": ActRaiser's drums
+  // came out an octave low. A drum is unpitched material and the driver plays it at a fixed
+  // pitch, so the natural rate is the honest mapping (the slot's stored-rate shift is preserved).
+  auto appendRow = [&](const snes::NinSpcSong::InstrSlot& slot, const std::string& name,
+                       int naturalKey = -1) -> bool {
     std::uint32_t start = 0;
     std::uint32_t loop = 0;
     std::uint32_t bound = 0;
@@ -2927,7 +2933,44 @@ std::shared_ptr<const AkaoBank> buildNinSpcBankForImport(std::span<const std::ui
     if ((slot.adsr1 & 0x80) != 0) {
       art.adsrFields = akaoSnesEnvelopeFor(slot.adsr1, slot.adsr2);
     } else {
-      art.adsrFields = ff4AdsrFields();
+      // A GAIN-MODE SLOT'S TAIL IS THE SOUND. Its ADSR1 mode bit is clear, so the S-DSP hands the
+      // level to the GAIN byte: direct level, or a linear/exponential DECREASE whose rate sets how
+      // long the note rings. The FIRST version gave these rows the FF4 declick envelope, which
+      // releases instantly — measured by ear as the user's "the notes are far too staccato" on
+      // Fillmoa, whose table has seven GAIN-mode slots. Map the GAIN rate to the ADSR decay field
+      // with the measured GAIN timing (docs/132 section 2.5), sustain level 0 (decay to silence,
+      // which is what a decrease mode does), and let the release follow the same field.
+      const std::uint8_t gain = slot.gain;
+      std::uint8_t adsr1 = 0;
+      std::uint8_t adsr2 = 0;
+      if ((gain & 0x80) != 0) {
+        // Direct gain: a constant level — hold it, so the note lasts its gate with no decay.
+        const int level = (gain & 0x7f) * 7 / 127;
+        adsr1 = 0x00;  // attack 0, decay 0
+        adsr2 = static_cast<std::uint8_t>((level & 7) << 5);
+      } else {
+        const unsigned rate = gain & 0x1f;
+        double targetMs = ff4GainDecayToSilenceMs(rate);
+        if (!std::isfinite(targetMs)) {
+          // Rate 0 is a HOLD; the ADSR's own hold is decay 0 + sustain level 7.
+          adsr1 = 0x00;
+          adsr2 = 0xE0;
+        } else {
+          int best = 1;
+          double bestErr = 1e30;
+          for (int d = 1; d <= 7; ++d) {
+            const double ms = ff4DecayToSilenceMs(44100, static_cast<unsigned>(d));
+            const double err = std::fabs(ms - targetMs);
+            if (err < bestErr) {
+              bestErr = err;
+              best = d;
+            }
+          }
+          adsr1 = static_cast<std::uint8_t>(0x80 | (best << 4));  // ADSR mode, instant attack, decay
+          adsr2 = 0x00;  // sustain level 0, sustain rate 0: the note decays away
+        }
+      }
+      art.adsrFields = akaoSnesEnvelopeFor(adsr1, adsr2);
       ++gainModeRows;
     }
     art.adsr = adsrFromFields(art.adsrFields.data());
@@ -2936,7 +2979,7 @@ std::shared_ptr<const AkaoBank> buildNinSpcBankForImport(std::span<const std::ui
     int fineCents = 0;
     ninSpcTuningForScale(slot.pitchScale, rootKey, fineCents);
     const RateTuningShift shift = rateTuningShift(transcoded.storedRateHz);
-    art.unityKey = rootKey - shift.semitones;
+    art.unityKey = (naturalKey >= 0 ? naturalKey : rootKey) - shift.semitones;
     art.fineTuneCents = fineCents + shift.cents + transcoded.loopPitchCorrectionCents;
     ++tunedRows;
     bank.articulations.push_back(art);
@@ -2972,7 +3015,8 @@ std::shared_ptr<const AkaoBank> buildNinSpcBankForImport(std::span<const std::ui
     if (logical < 0 || logical >= static_cast<int>(song.instruments.size())) continue;
     maps->slotToArticulation[s] = static_cast<std::int32_t>(bank.articulations.size());
     if (!appendRow(song.instruments[static_cast<std::size_t>(logical)],
-                   "Drum " + std::to_string(s))) {
+                   "Drum " + std::to_string(s),
+                   /*naturalKey=*/static_cast<int>(60 + s))) {
       maps->slotToArticulation[s] = -1;
     }
     if (fatal) return nullptr;
