@@ -1558,3 +1558,27 @@ suite is 150/150. docs/128 records the evidence and the limits (the model's one 
 driver's two shadow halves; a converted SNES song exported to PSX still carries the flagged operand, which is
 pre-existing and orthogonal).
 
+
+### Follow-up 2 (2026-10-22): the FF4 effects as `.spc`, and the pitch ceiling (docs/129)
+
+The user, wanting to hear the converted effects through a hardware-accurate emulator: *"can you export the
+detected FF4 sound effects into a folder and make them all SPC?"* then *"can you export them to
+`I:\music work\SPC\ff4\sfx`?"*. The new CLI mode `--rom <snes rom> --snes-effects <dir>` decodes every
+detected effect through the Effects-tab entry point, writes each into the app's supplied FF4 reference
+snapshot with `exportSnesSpc`, and re-imports every written file with the project's own importer. Delivered
+**126/126** files `ff4_sfx_001..126.spc` + `manifest.tsv` to that folder (byte-identical SHA-256 copy; 65,920
+bytes each; 126/126 re-import with their notes; the writers drop 2 song-level anchor events per effect, 252
+total). Note: the app could not create files on the user's `I:`/`F:` "Work Drive" volumes from a freshly built
+unsigned native executable (PowerShell and `cmd.exe`/`certutil` can write; raw `CreateFileW` fails with
+access-denied for a locally compiled binary) - the export was written locally and copied with PowerShell, so
+the artifacts are identical, but that environment refusal is not fixed.
+
+The same round measured the user's pitch hypothesis: **12 of the 126 FF4 effects carry 144 notes above key
+96**, models reaching key 102-191 (effect 52 sweeps key 14..191; effect 98 has 120 notes up to 120). The clamp
+is `AkaoBank::pitchFor`'s register ceiling (`kPitchUnity 0x1000`, `kPitchMax 0x4000` -> 4x = unity+24
+semitones; the resident rows' unity keys are 68/80 with 56000/28000 Hz stored rates, so the ceiling lands near
+key 92-104). Every note past it plays at 4x. The `.spc` exports are the measurement the user asked for: they
+play our decoded **model** through the cartridge's own driver, so an emulator-vs-app difference is a
+player/bank fault while an emulator-vs-game difference is a decode fault; the user's duplicate/decimate-and-bake
+idea is the named next step if the ceiling belongs to the model. New `tests/ff4_sfx_spc_export.cpp` (639
+checks) pins the whole export pipeline and effect 52's key-191 case.

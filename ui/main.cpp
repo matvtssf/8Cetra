@@ -161,7 +161,8 @@ int main(int argc, char** argv) {
                         parser.isSet(opts.songTabsOption) ||
                         parser.isSet(opts.isoOption) ||
                         parser.isSet(opts.nesSfxOption) ||
-                        parser.isSet(opts.snesSfxOption);
+                        parser.isSet(opts.snesSfxOption) ||
+                        parser.isSet(opts.snesEffectsOption);
   window.setSuppressModals(checkRun);
 
   if (parser.isSet(opts.nesRomOption)) {
@@ -255,6 +256,22 @@ int main(int argc, char** argv) {
       // path (FF4/FF5/FF6 name their resident bank; a fallback says so instead).
       std::printf("snes-sfx bank: %s\n", window.snesBankDetail().c_str());
       std::fflush(stdout);
+    }
+    // EXPORT EVERY DETECTED EFFECT AS A .spc (2026-10-22, docs/128 follow-up). The user wants to hear the
+    // converted effects through the hardware driver in an accurate emulator, independent of this build's
+    // player and bank: `--rom <snes rom> --snes-effects <dir>` writes <driver>_sfx_NNN.spc + manifest.tsv
+    // and prints one line per effect (the summary names any failures and dropped events). A failure line
+    // makes the run exit 1, so a script cannot mistake a partial folder for a complete one.
+    if (parser.isSet(opts.snesEffectsOption)) {
+      const std::string outDir = parser.value(opts.snesEffectsOption).toStdString();
+      const std::vector<std::string> lines = window.exportSnesSoundEffects(outDir);
+      bool failed = false;
+      for (const std::string& line : lines) {
+        std::printf("%s\n", line.c_str());
+        if (line.rfind("FAIL", 0) == 0) failed = true;
+      }
+      std::fflush(stdout);
+      if (failed) return 1;
     }
   }
 

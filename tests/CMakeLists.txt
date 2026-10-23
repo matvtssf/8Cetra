@@ -1590,3 +1590,13 @@ target_compile_definitions(snes_noise_clock PRIVATE
   "AKSEQ_CTSNES_DIR=\"${CMAKE_SOURCE_DIR}/CTSNES\"")
 add_test(NAME snes_noise_clock COMMAND snes_noise_clock)
 set_tests_properties(snes_noise_clock PROPERTIES SKIP_RETURN_CODE 3)
+
+# THE FF4 SOUND-EFFECT .spc EXPORT (2026-10-22, docs/129): the user's emulator-test artifacts. Pins
+# ROM -> driver effect list/decode -> app-supplied base -> exportSnesSpc -> decodeSpcToFf7 for all 126
+# effects, including the extreme-pitch effect 52 (model key 191) the pitch investigation is about.
+add_executable(ff4_sfx_spc_export ff4_sfx_spc_export.cpp)
+target_link_libraries(ff4_sfx_spc_export PRIVATE akseq_core)
+target_compile_options(ff4_sfx_spc_export PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
+target_compile_definitions(ff4_sfx_spc_export PRIVATE "AKSEQ_FF4SNES_DIR=\"${CMAKE_SOURCE_DIR}/FF4SNES\"")
+add_test(NAME ff4_sfx_spc_export COMMAND ff4_sfx_spc_export)
+set_tests_properties(ff4_sfx_spc_export PROPERTIES SKIP_RETURN_CODE 3)

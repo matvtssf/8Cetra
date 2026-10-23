@@ -397,6 +397,14 @@ void registerOptions(QCommandLineParser& parser, CommandLineOptions& opts) {
       QStringLiteral("With --rom, open the Nth sound effect from the Sound Effects tab."),
       QStringLiteral("n"));
   parser.addOption(opts.snesSfxOption);
+  // EXPORT EVERY DETECTED EFFECT AS A .spc, for a hardware-accurate emulator (docs/128 follow-up: the user
+  // tests the converted effects outside this player). Writes into the given folder.
+  opts.snesEffectsOption = QCommandLineOption(
+      QStringLiteral("snes-effects"),
+      QStringLiteral("With --rom <snes rom>, decode every detected sound effect, write each as a "
+                     "standalone .spc into the given folder plus manifest.tsv, and report re-imports."),
+      QStringLiteral("dir"));
+  parser.addOption(opts.snesEffectsOption);
   parser.addPositionalArgument(QStringLiteral("song"), QStringLiteral("A .minipsf file to open."));
 }
 

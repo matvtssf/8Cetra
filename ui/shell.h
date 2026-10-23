@@ -790,6 +790,15 @@ class MainWindow : public QMainWindow {
   // The CLI prints it after `--snes-sfx` so the resident-SFX bank is evidenced on the shipped path, not
   // only in tests.
   [[nodiscard]] std::string snesBankDetail() const { return snesBankDetail_; }
+  // EXPORT EVERY DETECTED SOUND EFFECT OF THE OPEN SNES ROM AS A STANDALONE .spc (2026-10-22, docs/128
+  // follow-up). The user, after the noise fix: "as a scratch tester are you able to export the detected FF4
+  // sound effects into a folder and make them all SPC? then we can test them in a hardware accurate
+  // emulator." This decodes each effect through the SAME driver entry the Effects tab uses, writes it into
+  // the app's supplied reference snapshot with the SNES writer, and (for the drivers this build can
+  // re-import) re-decodes the written file to prove it carries the effect. Files go to `outDir` as
+  // `<driver>_sfx_<NNN>.spc` plus a `manifest.tsv`; the returned lines are the per-effect report (a line
+  // beginning "FAIL" is a real failure, a "note" line an honest limitation such as a dropped event).
+  [[nodiscard]] std::vector<std::string> exportSnesSoundEffects(const std::filesystem::path& outDir);
 
   // MOVING AND REMEMBERING EVERY DIVIDER. The user: *"I am wondering if we can turn on moving of the divider
   // for the track list pane and keep it persistent? all dividers need to be persistent."* Movement is

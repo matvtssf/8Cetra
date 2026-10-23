@@ -10338,6 +10338,184 @@ bool MainWindow::openSnesSoundEffectForCheck(int effectRow, QString* error) {
                              error);
 }
 
+// =============================================================================================
+// EXPORT EVERY DETECTED SNES SOUND EFFECT AS A .spc (docs/128 follow-up, 2026-10-22)
+// =============================================================================================
+//
+// WHY. The user, after the noise-clock fix: "as a scratch tester are you able to export the detected FF4
+// sound effects into a folder and make them all SPC? then we can test them in a hardware accurate
+// emulator". The app's own import plays through its Player; this writes the SAME decoded model into the
+// app's supplied reference snapshot with the game's own writer, so the file runs on the real S-DSP driver
+// in any SPC-capable emulator. That is the ground truth to compare a tone against, independent of this
+// build's player, bank or mixing.
+//
+// WHAT IT IS NOT. The written sequence is our converted MODEL of the effect (the same one the Effects tab
+// opens), not the game's SFX trigger routine: an emulator's SPC player resumes the snapshot's driver on the
+// written song region, so this proves what our decode sounds like when the hardware driver plays it. A
+// difference between this file and the game's in-menu effect is a decode difference; a difference between
+// this file and the app's own playback is a player/bank difference. Both are what the comparison is for.
+//
+// It re-decodes every written file with the project's own importer where that writer has a reader (FF4,
+// FF5, and FF6 through its RAM reader), so a corrupt file is reported instead of silently shipped.
+std::vector<std::string> MainWindow::exportSnesSoundEffects(const std::filesystem::path& outDir) {
+  std::vector<std::string> out;
+  const auto* driver = akseq::codec::snes::akaoSnesDriverForRom(romBytes_);
+  if (driver == nullptr || driver->listSoundEffects == nullptr ||
+      driver->decodeRomSoundEffect == nullptr) {
+    out.push_back("FAIL: no SNES sound-effect reader for this image (open an FF4/FF5/FF6 ROM with --rom)");
+    return out;
+  }
+  const std::string driverId(driver->id);
+  if (driverId != "ff4" && driverId != "ff5" && driverId != "ff6") {
+    out.push_back("FAIL: no SPC writer for driver '" + driverId + "'");
+    return out;
+  }
+  const std::span<const std::uint8_t> supplied = akseq::codec::snes::suppliedSnesExportBase(driverId);
+  if (supplied.empty()) {
+    out.push_back("FAIL: no supplied export base for driver '" + driverId + "'");
+    return out;
+  }
+  const auto base = akseq::codec::snes::SpcSnapshot::fromBytes(supplied);
+  if (!base.ok()) {
+    out.push_back("FAIL: the supplied export base for '" + driverId + "' does not parse: " +
+                  akseq::base::codeName(base.error.code));
+    return out;
+  }
+  std::error_code ec;
+  std::filesystem::create_directories(outDir, ec);
+  if (ec) {
+    out.push_back("FAIL: cannot create the output folder '" + outDir.string() + "': " + ec.message());
+    return out;
+  }
+
+  // THE SAME OPTIONS THE EFFECTS TAB'S DECODE USES. The driver's own `sfxDecodeOptions` turns
+  // `replaceSoundbank` on when the caller supplies no mapping, which keeps the source program numbers -
+  // exactly what the writer must emit for the resident SFX slots to name the right samples.
+  akseq::codec::snes::SnesImportOptions decodeOptions{};
+  decodeOptions.reverbType = 7;
+  decodeOptions.convertSwellsToExpressionFade = true;
+
+  std::ofstream manifest(outDir / "manifest.tsv");
+  manifest << "index\ttitle\tfile\ttracks\tnotes\tdroppedEvents\treimport\n";
+
+  const std::size_t effectCount = driver->listSoundEffects(romBytes_).size();
+  std::size_t written = 0;
+  std::size_t failed = 0;
+  std::size_t droppedTotal = 0;
+  for (const auto& effect : driver->listSoundEffects(romBytes_)) {
+    const std::string title =
+        effect.title.empty() ? ("Sound Effect " + std::to_string(effect.index)) : effect.title;
+    auto decoded = driver->decodeRomSoundEffect(romBytes_, effect.index, decodeOptions);
+    if (!decoded.ok()) {
+      ++failed;
+      out.push_back("FAIL: effect " + std::to_string(effect.index) + " (" + title +
+                    "): decode: " + akseq::base::codeName(decoded.error.code) + ": " +
+                    decoded.error.detail);
+      manifest << effect.index << '\t' << title << "\t-\t0\t0\t0\tdecode-failed\n";
+      continue;
+    }
+    std::size_t notes = 0;
+    for (const auto& track : decoded.value.tracks) {
+      for (const auto& event : track.events) {
+        if (event.category == akseq::codec::akao::Category::Note) ++notes;
+      }
+    }
+    akseq::codec::snes::SpcExportOptions exportOptions{};
+    exportOptions.maxTracks = 8;
+    exportOptions.title = title;
+    exportOptions.gameTitle = driver->displayName;
+    auto exported =
+        akseq::codec::snes::exportSnesSpc(driverId, decoded.value, supplied, exportOptions);
+    if (!exported.ok()) {
+      ++failed;
+      out.push_back("FAIL: effect " + std::to_string(effect.index) + " (" + title +
+                    "): export: " + akseq::base::codeName(exported.error.code) + ": " +
+                    exported.error.detail);
+      manifest << effect.index << '\t' << title << "\t-\t" << decoded.value.tracks.size() << '\t'
+               << notes << "\t0\texport-failed\n";
+      continue;
+    }
+    char fileName[80];
+    std::snprintf(fileName, sizeof fileName, "%s_sfx_%03d.spc", driverId.c_str(), effect.index);
+    const std::filesystem::path filePath = outDir / fileName;
+    {
+      std::ofstream file(filePath, std::ios::binary | std::ios::trunc);
+      file.write(reinterpret_cast<const char*>(exported.value.spc.data()),
+                 static_cast<std::streamsize>(exported.value.spc.size()));
+      if (!file) {
+        ++failed;
+        out.push_back("FAIL: effect " + std::to_string(effect.index) + ": cannot write '" +
+                      filePath.string() + "'");
+        manifest << effect.index << '\t' << title << '\t' << fileName << '\t'
+                 << decoded.value.tracks.size() << '\t' << notes << '\t'
+                 << exported.value.droppedEvents << "\twrite-failed\n";
+        continue;
+      }
+    }
+    ++written;
+    droppedTotal += static_cast<std::size_t>(exported.value.droppedEvents);
+
+    // THE FILE CARRIES THE EFFECT: re-read it through the project's own importer. A track/note count that
+    // is empty would mean we wrote a valid container around nothing, which is the failure this catches.
+    std::string reimport = "not re-read";
+    if (driverId == "ff4") {
+      auto again = akseq::codec::snes::decodeSpcToFf7(exported.value.spc);
+      if (again.ok()) {
+        std::size_t againNotes = 0;
+        for (const auto& track : again.value.tracks) {
+          for (const auto& event : track.events) {
+            if (event.category == akseq::codec::akao::Category::Note) ++againNotes;
+          }
+        }
+        reimport = "tracks=" + std::to_string(again.value.tracks.size()) +
+                   " notes=" + std::to_string(againNotes);
+        if (again.value.tracks.empty() || againNotes == 0) {
+          reimport += " (EMPTY: investigate)";
+        }
+      } else {
+        reimport = std::string("FAILED: ") + akseq::base::codeName(again.error.code);
+        out.push_back("note: effect " + std::to_string(effect.index) + " (" + title +
+                      "): written, but re-import failed: " + again.error.detail);
+      }
+    } else if (driverId == "ff5") {
+      auto again = akseq::codec::snes::decodeFf5SpcToFf7(exported.value.spc);
+      if (again.ok()) {
+        reimport = "tracks=" + std::to_string(again.value.tracks.size());
+      } else {
+        reimport = std::string("FAILED: ") + akseq::base::codeName(again.error.code);
+      }
+    } else {
+      // The FF6/CT reader takes a parsed snapshot (the writer's own container check already passed).
+      auto againSnapshot = akseq::codec::snes::SpcSnapshot::fromBytes(exported.value.spc);
+      if (!againSnapshot.ok()) {
+        reimport = std::string("FAILED: base: ") + akseq::base::codeName(againSnapshot.error.code);
+      } else {
+        auto again = akseq::codec::snes::decodeFf6SpcToFf7(againSnapshot.value,
+                                                           akseq::codec::snes::Ff6ConvertOptions{});
+        if (again.ok()) {
+          reimport = "tracks=" + std::to_string(again.value.tracks.size());
+        } else {
+          reimport = std::string("FAILED: ") + akseq::base::codeName(again.error.code);
+        }
+      }
+    }
+    out.push_back("ok: " + std::string(fileName) + "  \"" + title + "\": " +
+                  std::to_string(decoded.value.tracks.size()) + " track(s), " +
+                  std::to_string(notes) + " note(s), " +
+                  std::to_string(exported.value.droppedEvents) + " dropped, re-import " + reimport);
+    manifest << effect.index << '\t' << title << '\t' << fileName << '\t'
+             << decoded.value.tracks.size() << '\t' << notes << '\t'
+             << exported.value.droppedEvents << '\t' << reimport << '\n';
+  }
+  manifest.close();
+  out.push_back("snes-sfx export: " + std::to_string(written) + " of " +
+                std::to_string(effectCount) + " effect(s) written to '" + outDir.string() +
+                "' as " + driverId + "_sfx_NNN.spc (manifest.tsv beside them); " +
+                std::to_string(failed) + " failed, " + std::to_string(droppedTotal) +
+                " event(s) dropped by the writers");
+  return out;
+}
+
 std::vector<std::string> MainWindow::songListPreviewSelfTest() {
   std::vector<std::string> out;
 

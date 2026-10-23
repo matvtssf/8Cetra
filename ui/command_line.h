@@ -90,6 +90,10 @@ struct CommandLineOptions {
   // tab's decode path is reachable by a check, not only by a click.
   QCommandLineOption nesSfxOption{QStringLiteral("uninitialised")};
   QCommandLineOption snesSfxOption{QStringLiteral("uninitialised")};
+  // EVERY DETECTED SNES SOUND EFFECT AS A .spc (2026-10-22, docs/128 follow-up): with `--rom`, decode the
+  // ROM's effects through the Effects-tab entry point, write each into the app's supplied reference
+  // snapshot with the game's own writer, and put `<driver>_sfx_NNN.spc` + manifest.tsv in this folder.
+  QCommandLineOption snesEffectsOption{QStringLiteral("uninitialised")};
 };
 
 // Adds every option and the positional SONG argument to `parser`.
