@@ -102,8 +102,15 @@ pair-isolated recording (voices 2–7 muted by writing VxVOL/VxVOLR=0 through th
 
 **Measured results.** The PMON pairing and timing match: hardware PMON `0x2A` from t=0.083 s to 5.537 s, then
 `0x0A` → `0x02` → `0x00` by 5.584 s; the app emits the three `PitchModOn` cues on tracks/voices 1/3/5 (the same
-mask/pairing) but no `PitchModOff` (the converter emits no `$D3` sites — the app keeps PMON alive for the last
-~1 s of the song, a named residual). The cap bites exactly where predicted: pair v0→v1 writes registers
+mask/pairing). **The driver's clearing mechanism is now measured too (round 4):** the hardware's mask clears at
+emulated frames 333-336 (song ticks ~533-538, three bits two ticks apart), and the driver code says how — the
+End handler at ARAM `$1D4A` calls the noise-off handler (`$1A68`), the `$D3` handler (`$1AB5`, which clears the
+arch's bit from `dp $58`/`$59` and recomputes the PMON shadow `dp $8B`) and the mask-clear routine (`$1A2C`).
+The song itself contains no `$D3` commands, which is why the converter emits no `0xC7`: the clear is DRIVER
+behaviour, not a sequence command. The app therefore keeps its PM mask after the clearing point, but the
+carriers have already been released by then, so the difference is register-level and inaudible; reproducing it
+means modelling the driver's track-end/voice-free path in the Player (named residual, exact probe in the
+findings file). The cap bites exactly where predicted: pair v0→v1 writes registers
 1132..15103 and PMON pushes above 0x4000 on **25.4 % of PMON samples** (effective ceiling 16384 = 128 kHz fetch);
 pairs v2→v3 and v4→v5 never reach it.
 
@@ -122,7 +129,7 @@ converter records two track-1 slides — len 13, base 5056, 5056→64256, and le
 the Player's modulation trace shows plateaus 11837, 17231, 1866, 7247, 12676, 18026 app pitch units against
 the hardware's masked positions ×1.2706 = 11795, 17170, 1724, 7097, 12470, 17844 — including the wrap cycles
 (1724, 7097) the old model never produced. The carrier sweeps like the cartridge instead of sitting at the
-ceiling. Tests: `snes_pitch_target` (41 checks, driver ramp + hardware writes) and `ct_snes` (508 checks,
+ceiling. Tests: `snes_pitch_target` (41 checks, driver ramp + hardware writes) and `ct_snes` (505 checks,
 fixture-gated Lavos records), both green; full suite 157/157.
 
 Named residual from the same measurement, not part of the slide fix: the software vibrato's depth is relative

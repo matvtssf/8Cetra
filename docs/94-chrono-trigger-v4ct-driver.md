@@ -678,7 +678,7 @@ accumulator from `from<<8`, position `acc>>8`), and `Player::writePitch`'s `Wrap
 shipped shell's MCP seam on `999 Voice of Lavos.spc`: converter records for track 1 are len 13
 5056→64256 and len 132 64256→50432 (the measured values), and the Player's modulation trace plateaus are
 11837, 17231, 1866, 7247, 12676, 18026 against the hardware's masked positions ×1.2706 = 11795, 17170, 1724,
-7097, 12470, 17844 — the wraps included. Tests: `snes_pitch_target` (41 checks) and `ct_snes` (508 checks,
+7097, 12470, 17844 — the wraps included. Tests: `snes_pitch_target` (41 checks) and `ct_snes` (505 checks,
 fixture-gated) pin both halves. Named residual (not the slide target): the software vibrato's depth is
 relative to the note base while the driver's tracks the current register, so a large slide's vibrato swing is
 smaller than the hardware's. Plan/history: `scratch/lead/lavos_music_c8_FINDINGS.md`.
@@ -1514,6 +1514,19 @@ carrier on voice 2 must grant **voice 3** — with the rule disabled the same te
 2 checks (negative control run and recorded), and the existing 0xC6 render test still proves the cue
 reaches the chip and changes the audio. The remaining approximation is named, not hidden: two `$C9` sites
 in this song are too fast for any smooth FF7 LFO form and were forced onto the square form.
+
+**THE MASK'S LIFECYCLE, MEASURED (2026-10-23, round 4).** Section 6J above already said the driver "clears the
+mask with the pair's voice lifetime" — this is the code and the timing behind that. The hardware PMON register
+for `999 Voice of Lavos.spc` clears `0x2A` → `0x0A` → `0x02` → `0x00` at emulated frames **333-336** (measured
+with a frame-stamped Mesen capture; the three bits two frames apart), and the driver's End handler at ARAM
+`$1D4A` is the mechanism: it clears the arch's bit from `dp $58`/`$59` and recomputes the PMON shadow
+(`dp $8B`) through the `$D3` handler at `$1AB5`, and calls the noise-off handler (`$1A68`) and the
+mask-clear routine (`$1A2C`) in the same tail. The song contains **no `$D3` commands**, so this clear cannot
+come from the sequence: it is driver behaviour at track end. The model keeps its mask after that point; the
+carriers are released by then, so the difference is register-level and inaudible, and it is recorded as a named
+limit rather than papered over. (`scratch/lead/lavos_pmon.py` is the probe; the converted sequence's track end
+ticks are 492/576/608, so the frames alone do not identify WHICH track's end fires each clear — the exact
+mapping needs an SPC-side trace of X at `$1D4A` and is the next probe if this ever becomes audible.)
 
 ## 7. Where this deliberately stops
 

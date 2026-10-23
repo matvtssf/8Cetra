@@ -1998,3 +1998,16 @@ vibrato's depth is relative to the note base while the driver's is relative to t
 slide's vibrato swing is smaller than the hardware's; PMON stays on for the song's last ~1 s; per-song slots
 32/33/34/38 stay outside the resident bank. Docs/135 §2/§4 and docs/94 §6C2 carry the measured numbers;
 `scratch/lead/lavos_music_c8_FINDINGS.md` the full history.
+
+**Round 4: the two named residuals investigated; both are register-level, not the user's defects.** (a) The
+PMON mask's lifecycle is now measured rather than assumed: a frame-stamped Mesen capture shows the hardware
+clearing `0x2A`→`0x0A`→`0x02`→`0x00` at emulated frames 333-336, and the driver's End handler at ARAM `$1D4A`
+calls the `$D3` handler (`$1AB5`, clearing the voice's bit in `dp $58`/`$59` and recomputing the PMON shadow
+`dp $8B`), the noise-off handler (`$1A68`) and the mask-clear routine (`$1A2C`). The song has no `$D3`
+commands, which is why the converter emits no `0xC7`: the clear is driver behaviour at track end. The app keeps
+its mask afterwards, but the carriers are released by then, so the difference is inaudible (docs/94 §6J, docs/135
+§2). (b) The "vibrato depth base-vs-current" item needs its own isolated measurement: pm-hat's Strong Wind
+comparison was a written-pitch RANGE over a window (694 vs 1,031 cents p-p), which mixes note changes with the
+vibrato swing, so the difference is not attributable from that data; a dedicated single-note capture is the
+probe. No code changed in round 4; the shipped package
+(`dist/8Cetra-7a1e7aa-win64.zip`) already contains the Lavos fix and was verified with the packaged exe.
