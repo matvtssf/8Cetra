@@ -24,7 +24,9 @@
 // (exit 3), per the repository's verification bar - a skip is not a pass.
 
 #include "akseq/play/akao_bank.h"
+#include "akseq/play/loop_alignment.h"
 
+#include "akseq/chip/spu_rate.h"
 #include "akseq/codec/snes/ct_sfx_samples_generated.h"
 #include "akseq/codec/snes/ct_rom_slot_map_generated.h"
 #include "akseq/codec/snes/ff5_sample_library_generated.h"
@@ -83,6 +85,16 @@ void checkEq(long long actual, long long expected, const std::string& message) {
 double pitchRegisterFor(int key, const AkaoArticulation& art) {
   return 4096.0 * std::pow(2.0, (static_cast<double>(key) - static_cast<double>(art.unityKey)) / 12.0) *
          std::pow(2.0, static_cast<double>(art.fineTuneCents) / 1200.0);
+}
+
+// THE AUDIBLE PITCH a bank row actually produces, in the same register units so it can be compared with the
+// hardware traces directly. The chip consumes (pitch/4096)*44100 STORED frames a second; the transcoder may
+// have stored the row at a different rate, so a row stored at R Hz comes out 44100/R times fast. A correct
+// bank row therefore has to fold R into its unity key; this expression is what the user hears.
+double audibleRegisterFor(int key, const AkaoArticulation& art) {
+  if (art.storedRateHz == 0) return pitchRegisterFor(key, art);
+  return pitchRegisterFor(key, art) * static_cast<double>(akseq::chip::spu::kSpuNativeRate) /
+         static_cast<double>(art.storedRateHz);
 }
 
 // Cents from `measured` to `predicted` (positive = predicted is sharper).
@@ -715,17 +727,30 @@ void checkCtPwmMatchesMusicBank(std::span<const std::uint8_t> ctRom) {
         "the music bank names its PWM row the same way");
 }
 
-// THE TUNING WORDS + THE DEFAULT PROGRAM: the two pitch facts the first CT bank got wrong.
+// THE TUNING WORDS, THE STORED-RATE FOLD, AND THE DEFAULT PROGRAM: the three pitch facts the CT resident
+// bank has to get right. The user's report this section answers: "the sound effect 'Cursor' sounds like
+// it's the right sample but the note sounds off tune."
 //
-// Mesen measurements this pins against (mcp-sfx-verifier's traces quoted in docs/131):
-//   * effect 0x88 plays DIR slot 5 at pitch register 10832; a unity-72 row played 3898 (~17.7 semitones
-//     flat). The word 0x007A is unity 62 / -25 cents, and that predicts ~10778 for key 79.
-//   * effect 0x4B's voices play SRCN 2 at 4280 (key 72) and SRCN 6 at 10088 (key 83); words 0x00E1 (unity
-//     71 / -23) and 0x0019 (unity 67 / -39) predict 4282 and 10091.
-// The falsifiable half: the OLD formula (unity = 72 - rateTuningShift(storedRate)) cannot produce unity 62
-// for any stored rate a CT row can have, and its register for the same note is more than a semitone off.
+// THE LAW, and why the fold is not optional. The hardware plays a note at
+//     p_hw = 4096 * 2^((key - wordUnity)/12 + wordCents/1200)
+// (Mesen register traces: effect 0x88 slot 5 key 79 -> 10832; 0x4B slot 2 key 72 -> 4280 and slot 6 key 83
+// -> 10088). Our chip consumes (pitch/4096)*44100 STORED frames a second, while the transcoder may store a
+// row at a rate other than the chip's own 44100 clock, so the same register plays the row faster/slower:
+//     audible pitch = 4096 * 2^((key-unity)/12 + cents/1200) * 44100/storedRate
+// The bank row therefore needs the SAME `- rateTuningShift(storedRate)` fold every other SNES bank applies
+// (FF4/FF5/FF6 and the CT music slot bank). MEASURED row rates: seven of the nine CT rows are stored at
+// 56000 Hz (fold +4 semitones +14 cents) and two (slots 0 and 5) at 28000 Hz (fold -8 +14). With the word
+// applied but NOT folded, every non-44100 row plays 12*log2(44100/storedRate) cents wrong: -413.6 for the
+// seven 56000 rows (effect 0x00 Cursor, whose slot-2 note is key 77) and +786 for slots 0/5; the CT music
+// slot bank and the three other games' resident banks fold. THE NO-FOLD CHECK BELOW FAILS ON THAT BANK.
+//
+// The transcode's loop-length correction is measured ZERO on every base row (whole-block loops, exact plans),
+// so a base row's cents are the word's cents plus the fold's residual cents. The octave copies are stored at
+// 44100 (the small decimated bodies cannot solve on the 28-sample grid) except slot 0's +1 copy at 28000, so
+// each copy must fold by ITS OWN stored rate -- inheriting the base row's folded unity without the copy's
+// rate is wrong for exactly the copies whose rates differ.
 void checkCtTuningAndDefault(std::span<const std::uint8_t> ctRom) {
-  std::printf("\n[J] the CT resident bank's per-slot tuning words and the default program\n");
+  std::printf("\n[J] the CT resident bank's tuning words, stored-rate fold and default program\n");
   std::string detail;
   const std::shared_ptr<const AkaoBank> bank =
       buildSnesResidentSfxBankForImport("ct", ctRom, &detail);
@@ -734,66 +759,136 @@ void checkCtTuningAndDefault(std::span<const std::uint8_t> ctRom) {
   const ResidentBankFacts facts = census(*bank);
   checkEq(static_cast<long long>(facts.base.size()), 9, "nine base rows carry the tuning words");
   if (facts.base.size() < 9) return;
+
+  // THE MEASURED TRANSCODE RATE of every base row. These are not cartridge facts: they are what
+  // `planExactLoop` chooses for each row's loop body, and they are what makes the fold necessary. A change
+  // in the loop solver that moves one of these is a pitch change and must be re-measured, not absorbed.
+  constexpr std::uint32_t kPinnedStoredRate[9] = {28000, 56000, 56000, 56000, 56000,
+                                                  28000, 56000, 56000, 56000};
+  const auto shiftOf = [](std::uint32_t rateHz) {
+    return akseq::play::rateTuningShift(static_cast<double>(rateHz));
+  };
   for (std::size_t slot = 0; slot < 9; ++slot) {
     const AkaoArticulation& art = *facts.base[slot];
     const std::string label = "CT slot " + std::to_string(slot);
-    checkEq(static_cast<long long>(art.unityKey), static_cast<long long>(kPinnedTuningUnity[slot]),
-            label + ": the bank row's unity key is the word's law, NOT unity 72");
-    // The transcode's loop-length correction is measured to be ZERO on every CT row (whole-block loops,
-    // exact plans), so the row's cents ARE the word's cents; a nonzero correction would change the pitch.
-    checkEq(static_cast<long long>(art.fineTuneCents),
-            static_cast<long long>(kPinnedTuningCents[slot]),
-            label + ": the row's cents are the word's cents (loop correction 0)");
-    std::printf("  %s: word 0x%04X -> unity %d, cents %d\n", label.c_str(),
-                static_cast<unsigned>(kPinnedTuningWords[slot]), art.unityKey, art.fineTuneCents);
-  }
-  // THE OCTAVE COPIES INHERIT THE TUNING: base unity + 12*octave, same word cents.
-  for (const AkaoArticulation& art : bank->articulations) {
-    if (art.octaveCopyOf < 0) continue;
-    const AkaoArticulation& base = bank->articulations[static_cast<std::size_t>(art.octaveCopyOf)];
+    const akseq::play::RateTuningShift shift = shiftOf(art.storedRateHz);
+    checkEq(static_cast<long long>(art.storedRateHz),
+            static_cast<long long>(kPinnedStoredRate[slot]),
+            label + ": the transcode stored rate the fold is computed from");
     checkEq(static_cast<long long>(art.unityKey),
-            static_cast<long long>(base.unityKey + 12 * static_cast<int>(art.octaveShift)),
-            "an octave copy's unity key is its tuned base row's + 12*octave");
+            static_cast<long long>(kPinnedTuningUnity[slot] - shift.semitones),
+            label + ": unity key = the driver's word law MINUS the stored-rate fold");
+    checkEq(static_cast<long long>(art.fineTuneCents),
+            static_cast<long long>(kPinnedTuningCents[slot] + shift.cents),
+            label + ": cents = the word's residual + the fold's residual (base loop correction measured 0)");
+    std::printf("  %s: word 0x%04X -> unity %d, cents %d; stored %u Hz (fold %+d semis %+d cents)\n",
+                label.c_str(), static_cast<unsigned>(kPinnedTuningWords[slot]), art.unityKey,
+                art.fineTuneCents, static_cast<unsigned>(art.storedRateHz), shift.semitones, shift.cents);
   }
-  // THE MESEN CROSS-CHECK, per live pitch register (tolerances are the residual the traces show).
-  const auto checkRegister = [&](int slot, int key, double hardware, double toleranceCents) {
+  // THE OCTAVE COPIES FOLD BY THEIR OWN RATE. `kPinnedCopyLoopCents` is the transcode's loop-snap
+  // correction MEASURED per copy (not derived here): the decimated bodies mostly fall back to 44100 and the
+  // snap can be large, so it is pinned as the encoder's output, exactly like the PWM row's byte pin. The
+  // check that matters for this defect is the unity/cents arithmetic: word law + the COPY's rate fold.
+  constexpr int kPinnedCopyLoopCents[15] = {0, 418, 151, -574, 418, 1618, 418, 418,
+                                            418, 1618, 418, 1618, 418, 151, 418};
+  {
+    std::size_t copy = 0;
+    for (const AkaoArticulation& art : bank->articulations) {
+      if (art.octaveCopyOf < 0) continue;
+      if (copy >= 15) break;
+      const AkaoArticulation& base = bank->articulations[static_cast<std::size_t>(art.octaveCopyOf)];
+      const std::size_t baseSlot = static_cast<std::size_t>(base.sourceDirSlot);
+      const akseq::play::RateTuningShift shift = shiftOf(art.storedRateHz);
+      checkEq(static_cast<long long>(art.unityKey),
+              static_cast<long long>(kPinnedTuningUnity[baseSlot] - shift.semitones +
+                                     12 * static_cast<int>(art.octaveShift)),
+              "octave copy " + std::to_string(copy) +
+                  ": unity = word law - the COPY's rate fold + 12*octave");
+      checkEq(static_cast<long long>(art.fineTuneCents),
+              static_cast<long long>(kPinnedTuningCents[baseSlot] + shift.cents +
+                                     kPinnedCopyLoopCents[copy]),
+              "octave copy " + std::to_string(copy) +
+                  ": cents = word residual + the COPY's fold residual + its measured loop correction");
+      ++copy;
+    }
+    checkEq(static_cast<long long>(copy), 15, "all fifteen octave copies were checked");
+  }
+  // THE COPY RATES ARE NOT THE BASE ROWS' RATES. Printed because a copy arm that inherits the base row's
+  // folded unity is right only when the two rates agree: 14 copies solve at 44100 (fold 0) but slot 0's +1
+  // copy solves at 28000 (fold -8 +14), so it is the one visible case of that mistake.
+  std::printf("  [copies] idx baseSlot octave rateHz\n");
+  for (std::size_t i = 0; i < bank->articulations.size(); ++i) {
+    const AkaoArticulation& art = bank->articulations[i];
+    if (art.octaveCopyOf < 0) continue;
+    const std::size_t baseSlot =
+        static_cast<std::size_t>(bank->articulations[static_cast<std::size_t>(art.octaveCopyOf)]
+                                     .sourceDirSlot);
+    std::printf("  [copies] %2zu base %zu octave %u rate %6u\n", i, baseSlot,
+                static_cast<unsigned>(art.octaveShift), static_cast<unsigned>(art.storedRateHz));
+  }
+  // THE MESEN CROSS-CHECK, IN AUDIBLE TERMS. The live registers are compared through the row's stored rate,
+  // because that is what the user hears and what this bank originally got wrong.
+  const auto checkAudibleRegister = [&](int slot, int key, double hardware, double toleranceCents) {
     const AkaoArticulation& art = *facts.base[static_cast<std::size_t>(slot)];
-    const double predicted = pitchRegisterFor(key, art);
-    const double cents = centsBetween(predicted, hardware);
+    const double audible = audibleRegisterFor(key, art);
+    const double cents = centsBetween(audible, hardware);
     check(std::fabs(cents) <= toleranceCents,
           "CT slot " + std::to_string(slot) + ": key " + std::to_string(key) +
-              " predicts pitch register " + std::to_string(predicted) + ", hardware " +
+              " plays at audible register " + std::to_string(audible) + ", hardware " +
               std::to_string(hardware) + " (within tolerance)");
-    std::printf("  slot %d key %d: predicted register %.1f vs hardware %.0f (%.1f cents)\n", slot, key,
-                predicted, hardware, cents);
+    std::printf("  slot %d key %d: audible register %.1f vs hardware %.0f (%.1f cents; row stored %u Hz)\n",
+                slot, key, audible, hardware, cents, static_cast<unsigned>(art.storedRateHz));
   };
-  checkRegister(5, 79, 10832.0, 30.0);   // effect 0x88
-  checkRegister(2, 72, 4280.0, 10.0);    // effect 0x4B voice 0, SRCN 2
-  checkRegister(6, 83, 10088.0, 10.0);   // effect 0x4B voice 1, SRCN 6
-  // THE FALSIFIABLE OLD FORMULA: unity = 72 - rateTuningShift(storedRate), cents = its residual + loop
-  // correction. For the slot-5 row it cannot be unity 62, and its register for key 79 is > a semitone off.
+  checkAudibleRegister(5, 79, 10832.0, 30.0);  // effect 0x88
+  checkAudibleRegister(2, 72, 4280.0, 10.0);   // effect 0x4B voice 0, SRCN 2
+  checkAudibleRegister(6, 83, 10088.0, 10.0);  // effect 0x4B voice 1, SRCN 6
+  // THE LAW ACROSS THE ROWS: for each slot, the word-law register for three keys must come back out of the
+  // bank row's audible pitch (this is the check that is 413.6 cents off on the no-fold bank).
+  for (std::size_t slot = 0; slot < 9; ++slot) {
+    const AkaoArticulation& art = *facts.base[slot];
+    for (const int offset : {0, 7, 12}) {
+      const int key = kPinnedTuningUnity[slot] + offset;
+      const double hardware = 4096.0 *
+                              std::pow(2.0, (static_cast<double>(key) - kPinnedTuningUnity[slot]) / 12.0) *
+                              std::pow(2.0, kPinnedTuningCents[slot] / 1200.0);
+      const double cents = centsBetween(audibleRegisterFor(key, art), hardware);
+      check(std::fabs(cents) <= 25.0,
+            "CT slot " + std::to_string(slot) + " key " + std::to_string(key) +
+                ": the bank row's audible pitch is the hardware word law (off " +
+                std::to_string(cents) + " cents)");
+    }
+  }
+  // THE FALSIFIABLE NO-FOLD BANK: the word applied without the fold, which is what shipped. It plays every
+  // 56000 Hz row 413.6 cents flat and every 28000 Hz row 786 cents sharp -- and Cursor (slot 2, note key 77)
+  // is one of the flat ones: 4501.5 audible against the hardware's 5716.2.
   {
-    const AkaoArticulation& art = *facts.base[5];
-    const double rate = static_cast<double>(art.storedRateHz);
-    const double semitones = 12.0 * std::log2(rate / 44100.0);
-    const int shiftSemitones = static_cast<int>(std::lround(semitones));
-    const int shiftCents = static_cast<int>(std::lround((semitones - shiftSemitones) * 100.0));
-    const int oldUnity = 72 - shiftSemitones;
-    const double oldPredicted =
-        4096.0 * std::pow(2.0, (79.0 - oldUnity) / 12.0) *
-        std::pow(2.0, shiftCents / 1200.0);
-    const double oldCents = centsBetween(oldPredicted, 10832.0);
-    checkEq(static_cast<long long>(oldUnity != art.unityKey), 1,
-            "the old unity formula gives a different (wrong) key for slot 5");
-    check(std::fabs(oldCents) >= 100.0,
-          "the old unity formula is more than a semitone off the hardware for effect 0x88");
-    // THE PRE-FIX REGISTER IN THE WILD: the old bank played this note at ~3898 (the user's "an octave or
-    // two low"), and this reproduces it from the stored rate the transcoder chooses.
-    check(std::fabs(oldPredicted - 3898.0) <= 5.0,
-          "the old formula reproduces the 3898 pitch register Mesen measured in the shipped bank");
-    std::printf("  OLD formula on slot 5: stored %u Hz -> unity %d, register %.1f vs hardware 10832 "
-                "(%.1f cents; Mesen measured the shipped bank at 3898); the word gives unity %d\n",
-                static_cast<unsigned>(art.storedRateHz), oldUnity, oldPredicted, oldCents, art.unityKey);
+    const AkaoArticulation& art = *facts.base[2];
+    AkaoArticulation wordOnly;
+    wordOnly.unityKey = kPinnedTuningUnity[2];
+    wordOnly.fineTuneCents = kPinnedTuningCents[2];
+    wordOnly.storedRateHz = art.storedRateHz;
+    // The audible pitch the word-only (no-fold) row produces, against the hardware register the word law
+    // describes: both are "register units", so their ratio is the error the user hears.
+    const double noFold = audibleRegisterFor(77, wordOnly);
+    const double wordHardware = pitchRegisterFor(77, wordOnly);
+    const double cents = centsBetween(noFold, wordHardware);
+    check(cents <= -380.0 && cents >= -450.0,
+          "the NO-FOLD bank (word only, 56000 Hz storage) is 413.6 cents flat: Cursor's defect");
+    check(std::fabs(audibleRegisterFor(77, art) - 5716.2) <= 2.0,
+          "the FOLDED slot-2 row plays Cursor's key-77 note at the hardware's 5716 register");
+    std::printf("  Cursor (slot 2, key 77): no-fold audible %.1f, folded audible %.1f, hardware %.1f "
+                "(the fold recovers %.1f cents)\n", noFold, audibleRegisterFor(77, art), wordHardware,
+                -cents);
+    const AkaoArticulation& slot0 = *facts.base[0];
+    AkaoArticulation wordOnly0;
+    wordOnly0.unityKey = kPinnedTuningUnity[0];
+    wordOnly0.fineTuneCents = kPinnedTuningCents[0];
+    wordOnly0.storedRateHz = slot0.storedRateHz;
+    const double noFoldSlot0 = audibleRegisterFor(kPinnedTuningUnity[0] + 7, wordOnly0);
+    const double slot0Cents = centsBetween(noFoldSlot0,
+                                           pitchRegisterFor(kPinnedTuningUnity[0] + 7, wordOnly0));
+    check(slot0Cents >= 700.0 && slot0Cents <= 870.0,
+          "the NO-FOLD bank is 786 cents SHARP on the 28000 Hz slot 0 (per-row rate differences matter)");
   }
   // THE DEFAULT PROGRAM IS SLOT 2 (17 effects never issue $DC; hardware plays SRCN 2 for 0x4B and 0xFE).
   const std::size_t slot2Row =

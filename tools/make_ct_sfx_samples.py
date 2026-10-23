@@ -20,8 +20,14 @@ WHAT IS MEASURED, and each finding is a hard check rather than a printed observa
     slots 1,2,3,4,6,7,8 and 0 (loop == start, a whole-sample loop) for slots 0 and 5;
   * THE PER-SLOT TUNING WORDS at ARAM $1F00 are identical in all 183 captures: 00E1 C8C4 00E1 00E1 0000
     007A 0019 0000 005A. Under the format's law with base key 69 they are unity keys 71 74 71 71 69 62 67
-    69 64 with cents -23 45 -23 -23 0 -25 -39 0 22 - NOT unity 72. The resident SFX bank must apply them
-    with no rate fold (the hardware registers of effects 0x88/0x4B say so; docs/131 section 7.2);
+    69 64 with cents -23 45 -23 -23 0 -25 -39 0 22 - NOT unity 72. The live S-DSP registers prove that law
+    is the HARDWARE's pitch law (effect 0x88 slot 5 key 79 reads 10832; 0x4B slot 2 key 72 reads 4280 and
+    slot 6 key 83 reads 10088). The BANK row's unity is the word law with the transcoder's STORED-RATE FOLD
+    subtracted, because the chip consumes (pitch/4096)*44100 stored frames a second: measured stored rates
+    are 56000 Hz for seven rows (fold +4 semitones +14 cents) and 28000 Hz for slots 0/5 (-8 +14), so
+    without the fold every effect selecting them plays 12*log2(44100/storedRate) cents wrong - Cursor
+    (slot 2, key 77) played 413.6 cents flat before it. The rate is a property of the encoded bank row and
+    is deliberately NOT baked into this table;
   * THE DEFAULT PROGRAM for the 17 effects that never issue $DC is DIR slot 2 (hardware plays SRCN 2 for
     0x4B and 0xFE), so the bank's programMap[2] must be the slot-2 row; the decode side emits program 2;
   * the effect table at ROM 0x7430B lists 183 effects (181 first-word streams, 2 second-word-only, 170 with
@@ -582,17 +588,19 @@ def emit_header(oracle, census):
       % " ".join("%04X" % w for w in oracle["tuningWords"]))
     w("// Under the format's law with base key 69 (pitch_scale = (t1<=0x7F ? 1+t1/256 : t1/256) + t2/65536,")
     w("// semitones = 12*log2(scale), residual normalised into [-0.5,0.5)) they are unity keys")
-    w("// %s with fine cents %s - NOT unity 72. The bank applies exactly these"
+    w("// %s with fine cents %s - NOT unity 72. THE LIVE S-DSP REGISTERS"
       % (" ".join("%d" % u for u in EXPECTED_TUNING_KEYS),
          " ".join("%d" % c for c in EXPECTED_TUNING_CENTS)))
-    w("// values to each base row, with NO rate fold (the music banks fold the transcoder's stored rate in;")
-    w("// the live S-DSP registers say the effects bank must not). THE MESEN CROSS-CHECK: effect 0x88 plays")
-    w("// slot 5 at pitch register 10832; the word's law predicts 10778 for key 79 (10909 without the")
-    w("// -25-cent residual, the figure the hardware comparison quoted), i.e. within 9 cents. A unity-72")
-    w("// row plays that note at 3898 - about 17.7 semitones flat. For effect 0x4B the hardware registers")
-    w("// 4280 (SRCN 2, key 72) and 10088 (SRCN 6, key 83); the words predict 4282 and 10091. The row's")
-    w("// `unityKey` is the word's whole semitones and `fineTuneCents` its residual plus only the")
-    w("// loop-length correction.")
+    w("// PROVE THAT LAW IS THE HARDWARE's PITCH LAW: effect 0x88 slot 5 key 79 reads register 10832 (the")
+    w("// word gives 10778), and 0x4B slot 2 key 72 / slot 6 key 83 read 4280 / 10088 (the words give 4282 /")
+    w("// 10091). THE BANK'S ROW UNITY IS THAT WORD LAW WITH THE TRANSCODER'S STORED-RATE FOLD SUBTRACTED:")
+    w("// unityKey = wordKey - rateShift.semitones, fineTuneCents = wordCents + rateShift.cents + the")
+    w("// loop-length correction, because the chip consumes (pitch/4096)*44100 STORED frames a second and the")
+    w("// transcoder stores seven of these rows at 56000 Hz (fold +4 semitones +14 cents) and slots 0/5 at")
+    w("// 28000 Hz (-8 +14). MEASURED without the fold: Cursor (slot 2, key 77) played 413.6 cents flat - its")
+    w("// app audible register 4501.5 against the hardware's 5716.2 - and slots 0/5 played 786.4 cents sharp.")
+    w("// The rate is a property of the encoded BANK ROW, not of the cartridge sample, so it is deliberately")
+    w("// not part of this table.")
     w("//")
     w("// THE DEFAULT PROGRAM IS DIR SLOT 2. Seventeen listed effects never issue $DC (00 04 06 08 40 4B 5C")
     w("// 75 7B 88 94 9D B0 D7 DF E7 FE); the Mesen traces show the hardware playing SRCN 2 for them (0x4B")
@@ -729,7 +737,8 @@ def print_report(oracle, census):
     print("  tuning words (ARAM $%04X, identical in all %d captures): %s"
           % (TUNING_TABLE_ARAM, len(oracle["files"]),
              " ".join("%04X" % w for w in oracle["tuningWords"])))
-    print("  law: base key 69 -> unity %s, cents %s (NO rate fold)"
+    print("  law: base key 69 -> unity %s, cents %s (the BANK then subtracts the row's stored-rate fold; "
+          "this table records the word law only)"
           % (" ".join("%d" % u for u in EXPECTED_TUNING_KEYS),
              " ".join("%d" % c for c in EXPECTED_TUNING_CENTS)))
     print("  loop decision: %d of %d rows loop (hasLoop = the END block's LOOP bit); %d loop-at-start"

@@ -2572,17 +2572,24 @@ std::shared_ptr<const AkaoBank> buildSnesResidentSfxBankForImport(
     art.adsr = adsrFromFields(neutral.data());
     const RateTuningShift shift = rateTuningShift(transcoded.storedRateHz);
     if (row.tuningUnity != kNoResidentTuning) {
-      // THE CARTRIDGE'S OWN TUNING WORD, NOT A UNITY-72 DEFAULT AND NOT A RATE FOLD. CT's resident samples
-      // are tuned by the driver's ARAM $1F00 table (words 00E1 C8C4 00E1 00E1 0000 007A 0019 0000 005A ->
-      // unity 71 74 71 71 69 62 67 69 64), and the live S-DSP registers agree with the raw word law rather
-      // than with `72 - rateTuningShift(storedRate)`: effect 0x88's slot-5 note is pitch register 10832,
-      // the word's law gives 10778 for key 79 (10909 before the fine cents), and a unity-72 row plays 3898.
-      // The only extra term is the transcode's loop-length correction, which belongs to the stored bytes.
-      art.unityKey = row.tuningUnity;
-      art.fineTuneCents = row.tuningCents + transcoded.loopPitchCorrectionCents;
+      // THE CARTRIDGE'S OWN TUNING WORD **AND** THE TRANSCODER'S RATE FOLD. CT's resident samples are tuned
+      // by the driver's ARAM $1F00 table (words 00E1 C8C4 00E1 00E1 0000 007A 0019 0000 005A -> unity
+      // 71 74 71 71 69 62 67 69 64), and the live S-DSP registers agree with the raw word law: effect
+      // 0x88's slot-5 note is pitch register 10832 (the word's law gives 10778 for key 79), effect 0x4B's
+      // slot-2 voice is 4280 and slot-6 is 10088. But THE REGISTER IS NOT THE AUDIBLE PITCH: the chip
+      // consumes (register/0x1000)*44100 STORED frames per second while a BRR row is STORED at the rate the
+      // transcoder solved for, so a row stored at 56000 must ask for register x 56000/44100. MEASURED
+      // stored rates: slots 1,2,3,4,6,7,8 = 56000, slots 0 and 5 = 28000. Skipping the fold (the shipped
+      // behaviour) made every 56000 row -413.58 cents flat and slots 0/5 +786.42 cents sharp - the user's
+      // "Cursor sounds like the right sample but the note is off tune" (Cursor = slot 2, key 77: audible
+      // register 4501.5 against the hardware's 5716.2 = -413.6 cents). `12*log2(R/44100)` is exactly the
+      // fold every other SNES bank (and CT's own music slot bank) already applies; the loop-length
+      // correction is the transcoder's separate cents term and is added ONCE on top of the fold.
+      art.unityKey = row.tuningUnity - shift.semitones;
+      art.fineTuneCents = row.tuningCents + shift.cents + transcoded.loopPitchCorrectionCents;
       ++tunedRows;
-      tunedUnityMin = std::min(tunedUnityMin, row.tuningUnity);
-      tunedUnityMax = std::max(tunedUnityMax, row.tuningUnity);
+      tunedUnityMin = std::min(tunedUnityMin, art.unityKey);
+      tunedUnityMax = std::max(tunedUnityMax, art.unityKey);
     } else {
       art.unityKey = 72 - shift.semitones;
       art.fineTuneCents = shift.cents + transcoded.loopPitchCorrectionCents;
@@ -2633,21 +2640,19 @@ std::shared_ptr<const AkaoBank> buildSnesResidentSfxBankForImport(
       copyArt.sourceBrrBytes = 0;
       copyArt.sourceBrrLoop = 0;
       copyArt.sourceDirSlot = 0;
-      // THE COPY'S UNITY KEY MOVES UP BY THE SAME OCTAVES ITS CONTENT DID. The transcoder may solve a
-      // different storage rate for a decimated stream than for its base row (FF4's resident samples: base
-      // 56000 Hz, copy 44100 Hz), and an exact rate-ratio correction was tried here but made the copy
-      // sound LOWER than the clamped note at the test key. Until the copy encoding is exact, the simple
-      // octave-up unity is what the pitch-range check pins: the copy still halves/quarters the register,
-      // which is the job (keeping the note inside range instead of saturating it).
+      // THE COPY'S UNITY KEY MOVES UP BY THE SAME OCTAVES ITS CONTENT DID, AND IS FOLDED BY THE COPY'S OWN
+      // STORED RATE. The transcoder solves a storage rate per stream, so a copy can land on a different rate
+      // than its base row; MEASURED for CT: 14 of the 15 copies solve to 44100 (fold 0) and slot 0's
+      // +1-octave copy solves to 28000 (fold -8 semitones), so inheriting the base row's folded unity
+      // verbatim would detune that copy by eight semitones. The arithmetic: a copy is the base content
+      // decimated f = 2^octave, so playing it back at the base's pitch needs a unity offset of
+      // 12*log2(f * baseStoredRate / copyStoredRate) = 12*octave plus the copy's own rate fold. The word's
+      // cents carry over and the copy's own loop-length correction is added once.
+      const RateTuningShift copyShift = rateTuningShift(copyTranscoded.storedRateHz);
       if (row.tuningUnity != kNoResidentTuning) {
-        // A TUNED ROW'S COPIES INHERIT THE TUNING: the copy is the same content decimated 2x/4x, so its key
-        // is the base row's tuned key plus the octaves its content moved; the word's cents carry over and
-        // only the copy's own loop-length correction is added. (Leaving the copies on the unity-72 formula
-        // would have kept high notes of a tuned row off by the same 3-10 semitones.)
-        copyArt.unityKey = art.unityKey + 12 * octave;
-        copyArt.fineTuneCents = row.tuningCents + copyTranscoded.loopPitchCorrectionCents;
+        copyArt.unityKey = row.tuningUnity - copyShift.semitones + 12 * octave;
+        copyArt.fineTuneCents = row.tuningCents + copyShift.cents + copyTranscoded.loopPitchCorrectionCents;
       } else {
-        const RateTuningShift copyShift = rateTuningShift(copyTranscoded.storedRateHz);
         copyArt.unityKey = 72 - copyShift.semitones + 12 * octave;
         copyArt.fineTuneCents = copyShift.cents + copyTranscoded.loopPitchCorrectionCents;
       }
