@@ -466,31 +466,36 @@ int main() {
 
   std::printf("[8] the 32 kHz unit is stepped at the host rate\n");
   {
-    // AT 44.1 kHz the unit converts, so the echo carries the conversion's own group delay on top of EDL.
-    // The delay is measured at the impulse peak (the leading edge appears earlier because the input kernel
-    // is symmetric), which is why `wetDelayHostSamples()` exists rather than a hard-coded kernel length.
-    SnesEcho echo;
-    check(echo.configure(echoState(5, 0, 127, oneTap(7)), 44100.0), "configure() at 44.1 kHz");
-    check(echo.delaySamples() == 5 * kEdlSamples, "the DSP-side delay is still 2560 samples");
-    check(echo.hostRateConverted(), "44.1 kHz takes the band-limited conversion path");
-    check(echo.wetDelayHostSamples() > 40 && echo.wetDelayHostSamples() < 100,
-          "the reported conversion delay is tens of host samples, got " +
-              std::to_string(echo.wetDelayHostSamples()));
-    const double increment = 44100.0 / kDspRate;  // host samples per DSP step
-    const std::size_t delayed = static_cast<std::size_t>(5.0 * kEdlSamples * increment + 0.5);
-    const std::vector<float> wet = impulseResponse(echo, 0.5f, delayed + 400);
-    const std::size_t peak = argmaxAbs(wet);
-    const std::size_t expectedPeak = delayed + echo.wetDelayHostSamples();
-    check(peak + 4 >= expectedPeak && peak <= expectedPeak + 4,
-          "80 ms of DSP delay appears at " + std::to_string(expectedPeak) +
-              " host samples (peak), got " + std::to_string(peak));
-    // The leading edge cannot precede the EDL delay itself, and with the input kernel's half-length it
-    // starts about H_in host samples after the nominal EDL position.
-    const std::size_t first = firstNonZero(wet);
-    const std::size_t expectedFirst = delayed + akseq::chip::kSnesEchoInputHalf;
-    check(first + 3 >= expectedFirst && first <= expectedFirst + 3,
-          "the echo's leading edge is at " + std::to_string(expectedFirst) +
-              " host samples, got " + std::to_string(first));
+    // AT 44.1 AND 48 kHz the unit converts, so the echo carries the conversion's own group delay on top of
+    // EDL. The delay is measured at the impulse peak (the leading edge appears earlier because the input
+    // kernel is symmetric), which is why `wetDelayHostSamples()` exists rather than a hard-coded length.
+    for (const double rate : {44100.0, 48000.0}) {
+      SnesEcho echo;
+      check(echo.configure(echoState(5, 0, 127, oneTap(7)), rate),
+            "configure() at " + std::to_string(rate) + " Hz");
+      check(echo.delaySamples() == 5 * kEdlSamples, "the DSP-side delay is still 2560 samples");
+      check(echo.hostRateConverted(), "the host rate takes the band-limited conversion path");
+      check(echo.wetDelayHostSamples() > 40 && echo.wetDelayHostSamples() < 100,
+            "the reported conversion delay is tens of host samples, got " +
+                std::to_string(echo.wetDelayHostSamples()));
+      const double increment = rate / kDspRate;  // host samples per DSP step
+      const std::size_t delayed = static_cast<std::size_t>(5.0 * kEdlSamples * increment + 0.5);
+      const std::vector<float> wet = impulseResponse(echo, 0.5f, delayed + 400);
+      const std::size_t peak = argmaxAbs(wet);
+      const std::size_t expectedPeak = delayed + echo.wetDelayHostSamples();
+      check(peak + 4 >= expectedPeak && peak <= expectedPeak + 4,
+            "at " + std::to_string(rate) + " Hz, 80 ms of DSP delay appears at " +
+                std::to_string(expectedPeak) + " host samples (peak), got " + std::to_string(peak));
+      // The leading edge cannot precede the EDL delay itself, and with the input kernel's half-length it
+      // starts about H_in host samples after the nominal EDL position.
+      const std::size_t first = firstNonZero(wet);
+      const std::size_t expectedFirst = delayed + akseq::chip::kSnesEchoInputHalf;
+      // The threshold-crossing edge is within a few host samples: the kernels' leading taps are tiny, and at
+      // 48 kHz the step grid lands a little differently. Six samples is still far inside one DSP step.
+      check(first + 6 >= expectedFirst && first <= expectedFirst + 6,
+            "at " + std::to_string(rate) + " Hz, the echo's leading edge is at " +
+                std::to_string(expectedFirst) + " host samples, got " + std::to_string(first));
+    }
 
     // AT 32 kHz there is no conversion and no latency: the class runs the hardware arithmetic. This is
     // the control that keeps every sample-exact check above on the exact path.
@@ -719,6 +724,63 @@ int main() {
     check(late < early, "the 44.1 kHz echo tail decays (" + std::to_string(late) + " below " +
                             std::to_string(early) + ")");
     check(late > 0.0005, "the 44.1 kHz tail is still measurable, got " + std::to_string(late));
+  }
+
+  std::printf("[14] a real FF5 snapshot: the echo's level at 32, 44.1 and 48 kHz\n");
+  {
+    // The synthetic checks above are the unit's arithmetic. THIS is the real-song integration: the same
+    // FF5 import the app plays, rendered through the Player at the hardware rate and at the two host
+    // rates, with the echo soloed (wet only) and bypassed (dry reference). It catches the case the unit
+    // tests cannot: a host-rate conversion that is correct in isolation but wired at the wrong level or
+    // the wrong time in the Player.
+    const auto ff5 = readFixture(std::string(AKSEQ_FF5_DIR) + "/101 Ahead on our Way.spc");
+    if (ff5.size() < 0x10100) {
+      std::printf("  FF5 fixture unavailable: the real-song half of [14] is skipped\n");
+    } else {
+      const auto decoded = akseq::codec::snes::decodeFf5SpcToFf7(
+          ff5, akseq::codec::snes::Ff5ConvertOptions{});
+      check(decoded.ok(), "FF5 decodeFf5SpcToFf7 accepts the echo fixture");
+      if (decoded.ok()) {
+        const auto renderMode = [&](double rate, bool bypass, bool solo) {
+          akseq::play::PlayerOptions options;
+          options.sampleRate = static_cast<unsigned>(rate);
+          options.playbackSeconds = 0.0;
+          options.fadeSeconds = 0.0;
+          akseq::play::Player player(decoded.value, options);
+          player.setReverbBypassed(bypass);
+          player.setReverbSoloed(solo);
+          const std::size_t frames = static_cast<std::size_t>(rate) * 2;  // 2 s of the song
+          std::vector<std::int16_t> pcm(frames * 2, 0);
+          player.render(pcm.data(), frames);
+          return pcm;
+        };
+        double hardwareWet = 0.0;
+        for (const double rate : {32000.0, 44100.0, 48000.0}) {
+          const auto dry = renderMode(rate, /*bypass=*/true, /*solo=*/false);
+          const auto wet = renderMode(rate, /*bypass=*/false, /*solo=*/true);
+          const auto full = renderMode(rate, /*bypass=*/false, /*solo=*/false);
+          const std::size_t frames = dry.size() / 2;
+          const double dryRms = pcmRms(dry, 0, frames);
+          const double wetRms = pcmRms(wet, 0, frames);
+          const double fullRms = pcmRms(full, 0, frames);
+          std::printf("  at %.0f Hz: dry %.5f, echo-only %.5f (%.3f x dry), full %.5f\n", rate,
+                      dryRms, wetRms, wetRms / std::max(dryRms, 1.0e-9), fullRms);
+          check(wetRms > 0.001, "the real song's echo is audible at " + std::to_string(rate) +
+                                    " Hz (" + std::to_string(wetRms) + ")");
+          check(fullRms > dryRms * 1.01,
+                "the echo raises the whole render at " + std::to_string(rate) + " Hz (" +
+                    std::to_string(fullRms) + " against " + std::to_string(dryRms) + ")");
+          if (rate == 32000.0) {
+            hardwareWet = wetRms;
+          } else {
+            check(wetRms > hardwareWet * 0.5 && wetRms < hardwareWet * 2.0,
+                  "the converted echo's level at " + std::to_string(rate) +
+                      " Hz is within 6 dB of the 32 kHz path (" + std::to_string(wetRms) +
+                      " against " + std::to_string(hardwareWet) + ")");
+          }
+        }
+      }
+    }
   }
 
   std::printf("\nchecks: %d passed, %d failed\n", g_checks - g_failures, g_failures);

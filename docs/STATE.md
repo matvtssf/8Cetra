@@ -2039,3 +2039,39 @@ refusals proven. Full `ctest`: **158/158 green**. The full sequence-stream re-en
 §5's spec) remain the named Phase-C+ follow-up for edited songs.
 
 **SHIPPED: `dist/8Cetra-9548417-win64.zip` (SHA256 9F6E9239ECD8BD1B28EE1514C69F26AC79CA3E5A154358C8DDFF513955B5DCF4, 36 files).** The Cursor fix is verified IN THE PACKAGED BINARY, not only the build tree: launched `dist/8Cetra/8Cetra.exe` with `--rom CTSNES/Chrono Trigger (USA).sfc --snes-sfx 0` through the MCP seam, its first PitchSlideSlide cues are frame 0 value 58, frame 459 value 105, ... (the fixed series), and its offline render's per-tick f0 is 1,718.8/2,031.2/2,359.4/2,687.5/3,000.0/3,328.1 Hz against the user's reference WAV 1,734.4/2,062.5/2,375.0/2,703.1/3,015.6/3,328.1 Hz (-26..0 cents). The package was built from the clean commit 9548417 in a detached worktree (`C:\AI_Work\8Cetra-pkg-cursor`, `package_dist.ps1 -BuildDir build-pkg`) because the shared build-ui tree was being edited by another workstream mid-build (package_dist correctly refused twice); its isolation checks passed (launch, `--selftest-ui`, `--ui-strings` en+ja; the two FF7-fixture checks skipped because that worktree has no fixtures - the fixture-dependent music path is what the packaged-exe probe above covers). Earlier package labels in this file (7a1e7aa, 38fd8c9) are superseded by this one.
+
+**The SNES S-DSP echo's host-rate conversion is band-limited in BOTH quality modes (2026-10-24, docs/136,
+commit `2ab0239`).** The user: *"In 'High quality' mode the reverb sounds really nice ... any way we can make
+the SNES echo not alias in normal and high quality modes? (this shouldn't be an emulation, it's just high
+quality versions of what we have)"*. Two conversion defects were in `chip::SnesEcho`, both measured with the
+same probes: (1) the input was the BOX AVERAGE of the host samples between two 32 kHz steps, which is not a
+low-pass — a 19 kHz send folded to 13 kHz at only 0.9 dB below an 8 kHz passband control at 44.1 kHz (2.1 dB
+at 48 kHz) because a one-host-sample step passes the alias at unity; (2) the wet return was ZERO-ORDER HELD,
+putting a 20 kHz image of a 12 kHz tail at 4.8 dB below the tone. Now `SnesEcho` converts with the same
+`spu_sinc.h` Blackman kernels the voices and the PS1 reverb use: a 65-tap host-rate anti-alias kernel whose
+input is taken at the exact fractional host position (cutoff 16 kHz, stretched by hostRate/32000), and a
+49-tap reconstruction of the wet return. BOTH quality modes use it — the user asked for no aliasing in Normal
+and High and for a high-quality version of the effect rather than emulation; the deliberate exception is
+documented at `RenderQuality` in `play/player.h`. At exactly 32 kHz both conversions are bypassed, so the
+S-DSP arithmetic (FIR/EDL/EFB/EVOL/FLG/EON) is still sample-exact and every pinned 32 kHz render is unchanged.
+Fixed wet delay: 65 host samples = 1.47 ms at 44.1 kHz (68 = 1.42 ms at 48 kHz), reported by
+`wetDelayHostSamples()`. MEASURED AFTER (printed by `snes_echo`): 19 kHz fold 59.3 dB below the control at
+44.1 kHz / 51.2 dB at 48 kHz; 20 kHz image 57.2 / 82.1 dB down; 8 kHz and 12 kHz passband controls 0.347 and
+0.491 of full scale. A new fixture-backed section renders the real FF5 snapshot `101 Ahead on our Way.spc`
+through the shipping importer at 32/44.1/48 kHz with the echo bypassed, soloed and normal: echo-only
+0.1163/0.1162/0.1162 against dry 0.2520/0.2522/0.2520 — the converted echo's LEVEL is the hardware path's at
+every rate. `tests/snes_echo.cpp` 67 → 102 checks. FULL `ctest` 158/158; all 16 selftests against
+`build-ui/ui/akseq-verify.exe` (the user's shell held the canonical link; no process killed); zero warnings.
+The packaged binary was built from a clean worktree at `2ab0239` (the shared `build-ui` shell could not relink
+while the user's app was open): `dist/8Cetra-2ab0239-win64.zip` (SHA256
+`1D94B812AFF197D3E062FD41358DB5411810885A49C3A076E5DE477CB507C4CD`, 36 files), README-FIRST records the
+commit, isolation checks passed (import audit, launch+screenshot, `--selftest-ui`, both `--ui-strings`); its
+two FF7-fixture checks SKIPPED as in earlier clean-worktree packages, and `--selftest-hex` against the packaged
+exe exits 3 (its own SKIPPED contract: the compiled fixture path is in the fixture-less worktree). A clean A/B
+against the parent commit `d5adf60` (its own worktree) shows a PS1 song rendering **byte-identically** across
+both builds, and the FF5 full-mix RMS agreeing within ±0.3 dB in every measured window except one 3.2 dB
+beating window (1–4 s) — the wet return's new 1.4 ms offset changes its interference with the dry, not its
+level; [14] is the level measurement. One pre-existing, out-of-scope observation: the persisted
+`reverbWet` setting is never applied to playback at startup (only the Preferences apply path calls
+`Playback::setReverbWet`), so the settings file's documented "0 silences it" does not take effect on a fresh
+session; named here, not fixed in this round.

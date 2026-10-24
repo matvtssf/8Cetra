@@ -84,24 +84,51 @@ fixed number rather than a per-song approximation. It is about 4.3 million multi
 
 ## 4. Verification
 
-`tests/snes_echo.cpp` grew from 67 to **93 checks**; the new sections are the falsifiable ones:
+`tests/snes_echo.cpp` grew from 67 to **102 checks**; the new sections are the falsifiable ones:
 
-* **[8]** 44.1 kHz: the impulse's leading edge is at the nominal EDL delay + `kSnesEchoInputHalf`, and the
-  peak at EDL + `wetDelayHostSamples()`; the 32 kHz control has no conversion delay and its first wet
-  sample is still exactly `EDL × 512`.
+* **[8]** at 44.1 and 48 kHz: the impulse's leading edge is at the nominal EDL delay + `kSnesEchoInputHalf`,
+  and the peak at EDL + `wetDelayHostSamples()`; the 32 kHz control has no conversion delay and its first
+  wet sample is still exactly `EDL × 512`.
 * **[11]** a 19 kHz send must not fold to 13 kHz at either host rate, with an 8 kHz passband control that
   must pass at the unit's own level. A regression to the box average fails this by ~50 dB.
 * **[12]** a 12 kHz tail must not carry a 20 kHz image, and the tail itself must stay at unity. A
   regression to the zero-order hold fails this by ~35 dB.
 * **[13]** the Player at 44.1 kHz: the converted echo is audible, raises the peak, and its tail decays.
   This is the integration check — a conversion that returned zeros would pass [11]/[12] and fail here.
+* **[14]** a REAL FF5 snapshot (`101 Ahead on our Way.spc`, fixture-gated) decoded through the shipping FF5
+  importer and rendered at 32, 44.1 and 48 kHz with the Player's echo bypassed (dry), soloed (wet) and
+  normal. Measured: dry 0.2520/0.2522/0.2520, **echo-only 0.1163 / 0.1162 / 0.1162** — the converted echo's
+  level is the hardware path's at every rate, to the printed digits — and the full mix is 0.322/0.325/0.325.
+  This is the check that a host-rate conversion wired at the wrong level would fail.
 
-Also run in the same round: **full `ctest` 158/158** in `build-ui`; **all 16 selftests pass** against
-`build-ui/ui/akseq-verify.exe` linked from the same objects (the user's running shell held the canonical
-link); zero compiler warnings in the build log. The measurements in section 1 are the program's own printed
-figures, not a summary.
+Also run in the same round: **full `ctest` 158/158** in `build-ui` (twice: once on the code, once after the
+[14] addition); **all 16 selftests pass** against `build-ui/ui/akseq-verify.exe` linked from the same
+objects (the user's running shell held the canonical link); zero compiler warnings in the build log. The
+measurements in section 1 are the program's own printed figures, not a summary.
 
-## 5. Honest limits
+## 5. The packaged binary
+
+`tools/package_dist.ps1 -BuildDir build-pkg` was run from a CLEAN worktree at commit `2ab0239` (the shared
+`build-ui` shell could not relink while the user's own `akseq-qt.exe` was running; no process was killed).
+It produced `dist/8Cetra-2ab0239-win64.zip` (SHA256 `1D94B812AFF197D3E062FD41358DB5411810885A49C3A076E5DE477CB507C4CD`,
+36 files, 16.6 MB), whose README-FIRST records commit `2ab0239`, and whose isolation checks passed: import
+audit, launch + screenshot, `--selftest-ui`, and both `--ui-strings` locales. Its two FF7-fixture checks
+SKIPPED for the reason the earlier full-package rounds recorded (a clean worktree has no `FF7PSF/`; the
+package deliberately ships no fixtures). Running all 16 selftests against the PACKAGED exe from the
+repository's fixture workdir gives 15 passes and `--selftest-hex` exit 3, which is that check's own
+documented SKIPPED verdict (its compiled fixture path points into the fixture-less worktree; the package
+ships none), not a failure.
+
+**A/B against the parent commit (`d5adf60`), built cleanly in its own worktree.** A PS1 song renders
+byte-for-byte identically through both builds, so the change is confined to the S-DSP path. On the FF5
+fixture the full-mix RMS agrees within **±0.3 dB** in every measured window (10–13 s, 20–23 s, 30–33 s,
+40–43 s; 1.000–1.039× old), except the 1–4 s window where the old and new renders beat by 3.2 dB — the
+signature of the wet return's new 1.4 ms offset changing its interference with the dry, not a level change
+(the stereo echo level itself is measured in [14]). This also means the two builds are NOT a clean
+"listen to the echo difference" pair in that one window; the unit and real-song checks are the quantitative
+evidence, and the packaged-path claim is the provenance plus the identical engine tests.
+
+## 6. Honest limits
 
 * **The "before" numbers are reconstructed, not run from a binary.** The old implementation was replaced in
   place; the script re-derives its box-average/ZOH arithmetic with the identical probes. The probe geometry
@@ -117,4 +144,12 @@ figures, not a summary.
 * **The wet return is delayed by a constant 1.4–1.5 ms** relative to the dry signal. This is under 2% of an
   80 ms echo, and it is reported (`wetDelayHostSamples()`) so a future check cannot mistake it for an EDL
   error. It is not compensated in the delay line because that would make EDL's delay differ from the
-  hardware's at fractional rates, which is a worse trade for a sample-exact unit.
+  hardware's at fractional rates, which is a worse trade for a sample-exact unit. One audible consequence is
+  recorded honestly: because the wet now arrives 1.4 ms later, a passage where dry and echo beat can measure
+  ±3 dB differently from the old build in one window (measured 3.2 dB in 1–4 s of the FF5 fixture, with every
+  other window at ±0.3 dB). That is interference between the two signals, not a change to the echo's level —
+  [14] measures the echo at 0.461 × dry at all three rates, old and new alike at 32 kHz.
+* **`--selftest-hex` against the packaged exe is SKIPPED, not failed.** The packaged build was made from a
+  clean worktree without the user's fixtures, so the fixture path compiled into the exe points at a folder
+  that does not exist there; the check reports SKIPPED and exits 3 by its own contract (docs/89). The
+  build-tree binary, whose fixture path exists, passes it.
