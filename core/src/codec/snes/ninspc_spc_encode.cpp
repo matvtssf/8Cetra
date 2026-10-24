@@ -43,6 +43,10 @@ void wr16(std::vector<std::uint8_t>& b, std::size_t at, std::uint16_t v) {
             for (int i = 0; i < e.operandBytes; ++i) {
                 fp += static_cast<char>(e.raw[static_cast<std::size_t>(i)]);
             }
+            fp += static_cast<char>((static_cast<std::uint32_t>(e.key) >> 8) & 0xff);
+            fp += static_cast<char>(e.key & 0xff);
+            fp += static_cast<char>((static_cast<std::uint32_t>(e.deltaTime) >> 8) & 0xff);
+            fp += static_cast<char>(e.deltaTime & 0xff);
         }
         fp += '|';
     }

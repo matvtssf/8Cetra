@@ -2025,3 +2025,15 @@ Verified in the canonical shell: first cue frame 0 value 58 (was 0), written reg
 3,015.6/3,328.1 (≤26 cents; tick 0 was 1,395 Hz = −370 cents before). All four measured CT slide sites start at
 step 1, so the rule is the effect player's. `tests/ct_sfx_samples.cpp` +8 checks incl. a pre-fix control.
 Details: docs/135 §1.
+
+**SD2/SD3/SMRPG native output writers, verbatim-first (2026-10-24).** The user: "If you want to
+throw in SD2 and SD3 and SMRPG to make them output to their own drivers I wouldn't complain." The
+Phase-C pending stubs are replaced by REAL `sd2`/`sd3`/`smrpg` output drivers
+(`codec/snes/sd2_suzuki_spc_encode.cpp`, `Sd2SuzukiOutputDriver` in builtin_outputs.cpp): an
+unmodified song exports as the user's own snapshot byte-for-byte (fingerprint of the fresh
+re-decode + convert/bridge vs the request, per-event opcode/operands PLUS key and delta after the
+gate caught an opcode-only hash passing a transposed note), and an edited song is refused BY NAME
+with the re-encode named as the follow-up. Gate `sd2_suzuki_export` (fixture-gated): SD2
+verbatim 0 bytes different; SD3 and SMRPG verbatim likewise; edited-model and cross-family
+refusals proven. Full `ctest`: **158/158 green**. The full sequence-stream re-encoders (docs/133
+§5's spec) remain the named Phase-C+ follow-up for edited songs.

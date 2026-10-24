@@ -389,6 +389,17 @@ target_compile_definitions(sd2_decode PRIVATE
 add_test(NAME sd2_decode COMMAND sd2_decode)
 set_tests_properties(sd2_decode PROPERTIES SKIP_RETURN_CODE 3)
 
+# SD2/SD3/SMRPG NATIVE EXPORT (docs/133 section 5 Phase C): verbatim-first writers.
+add_executable(sd2_suzuki_export sd2_suzuki_export.cpp)
+target_link_libraries(sd2_suzuki_export PRIVATE akseq_core)
+target_compile_options(sd2_suzuki_export PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
+target_compile_definitions(sd2_suzuki_export PRIVATE
+  "AKSEQ_SD2_DIR=\"${CMAKE_SOURCE_DIR}/SD2SNES\""
+  "AKSEQ_SD3_DIR=\"${CMAKE_SOURCE_DIR}/SD3SNES\""
+  "AKSEQ_SMRPG_DIR=\"${CMAKE_SOURCE_DIR}/SMRPGSNES\"")
+add_test(NAME sd2_suzuki_export COMMAND sd2_suzuki_export)
+set_tests_properties(sd2_suzuki_export PROPERTIES SKIP_RETURN_CODE 3)
+
 # SUZUKI (AKAO SNES SuzukiSnes: SD3 / Super Mario RPG, docs/134): fixture-gated on SD3SNES/ and
 # SMRPGSNES/, clean SKIP without them; FF5SNES is the cross-misprobe control.
 add_executable(suzuki_spc suzuki_spc.cpp)

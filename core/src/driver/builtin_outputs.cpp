@@ -22,6 +22,7 @@
 #include "akseq/codec/ps2/square_ps2_export.h"  // the ffx PSF2 writer (docs/122 §122.2.8)
 #include "akseq/codec/snes/snes_spc.h"
 #include "akseq/codec/snes/ninspc_spc_encode.h"
+#include "akseq/codec/snes/sd2_suzuki_spc_encode.h"
 #include "akseq/codec/snes/snes_export_base.h"  // which supplied base (if any) the caller handed us
 #include "akseq/play/akao_bank.h"
 #include "akseq/play/ps1_sample_transcode.h"
@@ -1127,12 +1128,95 @@ class PendingSnesOutputDriver final : public OutputDriver {
   config::AkaoVersion version_;
 };
 
-const PendingSnesOutputDriver kSd2PendingOutput{"sd2", "Seiken Densetsu 2",
-                                                config::AkaoVersion::SnesV3};
-const PendingSnesOutputDriver kSd3PendingOutput{"sd3", "Seiken Densetsu 3",
-                                                config::AkaoVersion::SuzukiSnes};
-const PendingSnesOutputDriver kSmrpgPendingOutput{"smrpg", "Super Mario RPG",
-                                                  config::AkaoVersion::SuzukiSnes};
+// THE REAL WRITERS (docs/133 section 5 Phase C, docs/134) — the verbatim-first contract the
+// N-SPC writers use: an unmodified song exports as the user's own snapshot (fingerprint-proven),
+// an edited song is refused BY NAME with the native re-encode stated as the follow-up. The
+// `PendingSnesOutputDriver` stubs above are superseded for these three ids; the class stays for
+// any future family that needs the never-ff7 answer before its writer exists.
+class Sd2SuzukiOutputDriver final : public OutputDriver {
+ public:
+  Sd2SuzukiOutputDriver(const char* id, config::AkaoVersion version) : id_(id), version_(version) {}
+  [[nodiscard]] std::string_view id() const noexcept override { return id_; }
+  [[nodiscard]] config::AkaoVersion version() const noexcept override { return version_; }
+  [[nodiscard]] config::ChannelAllocation allocation() const noexcept override {
+    return config::ChannelAllocation::OneToOne;
+  }
+  [[nodiscard]] bool wantsDriverBase() const noexcept override { return true; }
+  [[nodiscard]] bool canEncode(const OutputRequest& request) const noexcept override {
+    return request.sequence != nullptr && !request.driverBase.empty();
+  }
+  [[nodiscard]] base::Result<OutputResult> encode(const OutputRequest& request) const override {
+    // The 16 MiB stack, same measured reason as the other SNES bodies: the writer parses and
+    // re-decodes the base by value.
+    struct Job {
+      const OutputRequest* request = nullptr;
+      std::string_view driverId;
+      OutputResult result;
+      std::string error;
+    };
+    Job job;
+    job.request = &request;
+    job.driverId = id_;
+    struct Trampoline {
+      static unsigned __stdcall run(void* raw) {
+        auto* work = static_cast<Job*>(raw);
+        const OutputRequest& req = *work->request;
+        codec::snes::SpcExportOptions options;
+        options.title = req.title;
+        auto exported = work->driverId == "sd2"
+                            ? codec::snes::exportSd2Spc(*req.sequence, req.driverBase, options)
+                            : codec::snes::exportSuzukiSpc(work->driverId, *req.sequence,
+                                                           req.driverBase, options);
+        if (!exported.ok()) {
+          work->error = std::string(work->driverId) + " output: " + exported.error.detail;
+          return 0u;
+        }
+        work->result.form = OutputForm::SpcSnapshot;
+        work->result.bytes = std::move(exported.value.spc);
+        work->result.report.converted += exported.value.eventsWritten;
+        work->result.report.dropped += exported.value.droppedEvents;
+        for (std::string& line : exported.value.diagnostics) {
+          work->result.report.diagnostics.push_back(std::move(line));
+        }
+        work->result.report.diagnostics.push_back(
+            std::string(work->driverId) + " snapshot: " +
+            std::to_string(exported.value.tracksWritten) + " track(s), " +
+            std::to_string(exported.value.notesWritten) + " note(s), " +
+            std::to_string(work->result.bytes.size()) +
+            " byte(s), built on the user's own unedited snapshot (driver and samples kept)");
+        return 0u;
+      }
+    };
+#if defined(_WIN32)
+    constexpr unsigned kSnesEncodeStackBytes = 16u * 1024u * 1024u;
+    const std::uintptr_t handle = _beginthreadex(nullptr, kSnesEncodeStackBytes,
+                                                 &Trampoline::run, &job, 0, nullptr);
+    if (handle == 0) {
+      Trampoline::run(&job);
+    } else {
+      WaitForSingleObject(reinterpret_cast<HANDLE>(handle), INFINITE);
+      CloseHandle(reinterpret_cast<HANDLE>(handle));
+    }
+#else
+    std::thread worker([&job] { Trampoline::run(&job); });
+    worker.join();
+#endif
+    if (job.error.empty()) {
+      return {.value = std::move(job.result), .error = {}};
+    }
+    job.result.report.diagnostics.push_back(job.error);
+    return {.value = std::move(job.result),
+            .error = {.code = base::Code::UnsupportedValue, .detail = job.error}};
+  }
+
+ private:
+  const char* id_;
+  config::AkaoVersion version_;
+};
+
+const Sd2SuzukiOutputDriver kSd2Output{"sd2", config::AkaoVersion::SnesV3};
+const Sd2SuzukiOutputDriver kSd3Output{"sd3", config::AkaoVersion::SuzukiSnes};
+const Sd2SuzukiOutputDriver kSmrpgOutput{"smrpg", config::AkaoVersion::SuzukiSnes};
 
 }  // namespace
 
@@ -1153,8 +1237,8 @@ std::span<const OutputDriver* const> builtinOutputDrivers() noexcept {
   static const OutputDriver* const kOutputs[] = {&kFf7Output, &kFf8Output,  &kFf9Output, &kFf4Output,
                                                  &kFf5Output, &kFf6Output,  &kCtOutput, &kFfxOutput,
                                                  &kActraiserOutput, &kActraiser2Output, &kSmwOutput,
-                                                 &kSd2PendingOutput, &kSd3PendingOutput,
-                                                 &kSmrpgPendingOutput};
+                                                 &kSd2Output, &kSd3Output,
+                                                 &kSmrpgOutput};
   return kOutputs;
 }
 

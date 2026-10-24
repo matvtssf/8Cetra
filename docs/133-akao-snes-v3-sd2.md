@@ -120,6 +120,27 @@ an encoder derived from the FF5 V3 writer with SD2's deltas —
 Same-game round-trip first, then cross-target with a diagnostics loss ledger. When it lands,
 replace the pending stub (first registration wins) and keep the default-target test.
 
+## 5.1 Phase C, step 1: the verbatim-first writer (2026-10-24)
+
+The `sd2` output driver is REAL now (the pending stub is replaced): `codec/snes/
+sd2_suzuki_spc_encode.cpp`'s `exportSd2Spc`. Contract, the docs/132 writer's verbatim-first mode:
+
+* the base must probe as SD2 (`probeSd2Spc`) AND re-decode with `profile = Sd2`;
+* the request is fingerprinted against a fresh `decodeFf5SpcSong(Sd2)` + `convertFf5SongToFf7`
+  of the base (per-event opcode/operands PLUS key and delta — the first version hashed opcodes
+  only and a transposed note passed through; the gate caught it);
+* equal → the base's own bytes back, ID666 song-name patched, echo registers untouched (the base
+  IS the song; measured 0 bytes different outside the name on `01 Fear of the Heavens`);
+* different → refused BY NAME: "the song was EDITED after import, and this family's native
+  re-encoder is PENDING (Phase C follows)". The sequence-stream re-encoder (the full §5 spec:
+  $FD=1 length table, $FC/$FD as themselves, $F5-$F7 policy, instrument tables at
+  $1800/$1880/$18C0) remains the follow-up for edited songs.
+
+The same contract covers `sd3`/`smrpg` through `exportSuzukiSpc` (docs/134): probe must match the
+game's Suzuki version, and the fingerprint compares the BRIDGED model (`suzukiToAkao` through the
+bank's own maps), since that is what an import loads. Gate: `tests/sd2_suzuki_export.cpp`
+(fixture-gated on SD2SNES/SD3SNES/SMRPGSNES).
+
 ## 6. Out of scope, refused by name
 
 V1-FF4, V2-RS1, V3-FFMQ, V3-Hanjuku Hero (indistinguishable from FF5 by bytes — VGMTrans
