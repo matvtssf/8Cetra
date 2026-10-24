@@ -1440,6 +1440,8 @@ class MainWindow : public QMainWindow {
   // APPLY A SYSTEM-MODE BUTTON PRESS (0=SFC, 1=PSX, 2=PS2): updates the session profile, the strip's
   // cell count, the ARAM limit/label and the Player's hardware voice ceiling.
   void applySessionSystemMode(int mode);
+  void addEffectToTrack(int track, akseq::edit::EffectKind kind);
+  void deleteEffectFromTrack(int track, akseq::edit::EffectKind kind);
   // IS THIS FOLDER-SHEET ROW THE LOADED SONG? A `.spc` row compares the file it came from, everything else
   // compares the display path, which for a PSF IS the file.
   [[nodiscard]] bool isFolderRowCurrent(const std::filesystem::path& path) const;

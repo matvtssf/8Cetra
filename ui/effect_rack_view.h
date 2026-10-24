@@ -49,6 +49,8 @@
 class QPushButton;
 class QStackedWidget;
 class QTabBar;
+class QComboBox;
+class QToolButton;
 
 namespace akseq::ui {
 
@@ -68,7 +70,8 @@ struct RackNodeEdit {
   enum class Action : std::uint8_t {
     Move,        // move the event to `targetTick` (the shell snaps to a legal note boundary)
     Delete,      // delete the event(s)
-    SetOperand   // write `value` into operand `operand` of the event at offsets[0]
+    SetOperand,  // write `value` into operand `operand` of the event at offsets[0]
+    Insert       // insert a new event at `targetTick`
   };
   Action action = Action::Move;
   int track = -1;
@@ -76,6 +79,9 @@ struct RackNodeEdit {
   int operand = 0;
   int value = 0;
   std::int32_t targetTick = 0;
+  std::uint8_t opcode = 0;
+  std::vector<std::uint8_t> operands;
+  std::string mnemonic;
 };
 
 using RackNodeEditHandler = std::function<bool(const RackNodeEdit&)>;
@@ -198,8 +204,21 @@ class EffectRackView : public QWidget {
   [[nodiscard]] QStackedWidget* stackWidget() const noexcept { return stack_; }
   [[nodiscard]] QTabBar* tabBar() const noexcept { return tabs_; }
 
+  void setSnapToNote(bool on);
+  void setGridSnapTicks(int ticks);
+  [[nodiscard]] bool snapToNote() const noexcept { return snapToNote_; }
+  [[nodiscard]] int gridSnapTicks() const noexcept { return gridSnapTicks_; }
+
+  void openAddEffectDialog();
+  void confirmDeleteEffectTab(int tabIndex);
+  void openEffectDirect(akseq::edit::EffectKind kind);
+  void setReverbTypeRequested(int type);
+
  signals:
   void tabChanged(int index);
+  void effectAddRequested(akseq::edit::EffectKind kind);
+  void effectDeleteRequested(akseq::edit::EffectKind kind);
+  void reverbTypeChanged(int type);
 
  private:
   // Rebuild the tab bar and the stack from `kinds_`. Called only from the constructor and `setTabs`, so the
@@ -247,6 +266,11 @@ class EffectRackView : public QWidget {
   double verticalZoom_ = 1.0;
   // The Cakewalk zoom widget on the bottom row for vertical zoom.
   CakewalkZoomWidget* vZoomWidget_ = nullptr;
+  QToolButton* snapToNoteBtn_ = nullptr;
+  QComboBox* snapGridCombo_ = nullptr;
+  QToolButton* addTabBtn_ = nullptr;
+  bool snapToNote_ = false;
+  int gridSnapTicks_ = 0;
   // The last paint any page did, in milliseconds. Written by the page, read by the self-test: a widget
   // that paints in 40 ms is a widget that will feel broken long before anyone can measure it by eye.
   double lastPaintMs_ = 0.0;

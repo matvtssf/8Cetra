@@ -1091,6 +1091,7 @@ undo.label.selected = note selected: track {track} event {event}
 undo.label.rackMove = Move effect node
 undo.label.rackDelete = Delete effect node
 undo.label.rackValue = Set effect node value
+undo.label.rackInsert = Insert effect node
 
 # The two ends of a modulation span, appended to status.modulation.applied.
 modulation.state.closed = closed by a matching off event
@@ -1290,6 +1291,7 @@ effect.page.adsrRail = ADSR edits: eight envelope fields, one marker per command
 #. node carries. These are the labels; the values are the model's own numbers (the format identifiers inside
 #. them are not translated, as everywhere else).
 effect.edit.tick = TICK
+effect.edit.position = POSITION (M:B:T)
 effect.edit.value = VALUE
 effect.edit.target = TARGET
 effect.edit.length = LENGTH
@@ -1314,6 +1316,14 @@ effect.edit.adsrDecay = Decay rate
 effect.edit.adsrSustainLevel = Sustain level
 effect.edit.adsrSustainRate = Sustain rate
 effect.edit.adsrRelease = Release rate
+effect.add.tab.hint = Add an effect lane to this track...
+effect.add.dialog.title = Add Effect Lane
+effect.add.dialog.prompt = Select an effect supported by the active driver:
+effect.delete.tab = Delete Effect Tab
+effect.delete.confirm.title = Delete Effect
+effect.delete.confirm.prompt = Are you sure you want to remove {effect} from Track {track}? This will delete all associated events on this track.
+effect.snap.notes = Snap to Notes
+effect.snap.notes.hint = Snap automation nodes directly to note attacks on this track
 # --- THE ON/OFF EFFECTS' LEFT-PANE DIAGRAM CAPTIONS (2026-10-20) -----------------------------------
 #. Each is one sentence about what the command does, shown beside a schematic of the mechanism.
 effect.switch.slur.name = Slur

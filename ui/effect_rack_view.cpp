@@ -2,6 +2,11 @@
 #include "cakewalk_zoom_widget.h"
 #include "knob.h"
 #include "lfo_picker.h"
+#include "dialog_chrome.h"
+#include <QListWidget>
+#include <QMenu>
+#include <QToolButton>
+#include <QWindow>
 
 #include "akseq/edit/effect_nodes.h"
 #include "akseq/edit/level_nodes.h"
@@ -25,6 +30,7 @@
 #include <QPainter>
 #include <QPainterPath>
 #include <QPolygonF>
+#include <QRegularExpression>
 #include <QResizeEvent>
 #include <QSignalBlocker>
 #include <QStringList>
@@ -84,6 +90,135 @@ constexpr int kTempoHeight = 30;
 // `RackNodeEdit` request a drag does.
 // -------------------------------------------------------------------------------------------------
 
+QString formatMbt(int tick, int tpb, int num) {
+  tpb = std::max(1, tpb);
+  num = std::max(1, num);
+  const int perBar = tpb * num;
+  const int bar = (tick / perBar) + 1;
+  const int beat = ((tick % perBar) / tpb) + 1;
+  const int within = tick % tpb;
+  return QStringLiteral("%1:%2:%3")
+      .arg(bar, 3, 10, QLatin1Char('0'))
+      .arg(beat, 2, 10, QLatin1Char('0'))
+      .arg(within, 3, 10, QLatin1Char('0'));
+}
+
+int parseMbt(const QString& str, int tpb, int num, int fallback) {
+  tpb = std::max(1, tpb);
+  num = std::max(1, num);
+  const int perBar = tpb * num;
+  const QString clean = str.trimmed();
+  const QStringList parts = clean.split(QRegularExpression(QStringLiteral("[:./ ]")), Qt::SkipEmptyParts);
+  if (parts.size() >= 3) {
+    bool ok1 = false, ok2 = false, ok3 = false;
+    const int bar = parts[0].toInt(&ok1);
+    const int beat = parts[1].toInt(&ok2);
+    const int within = parts[2].toInt(&ok3);
+    if (ok1 && ok2 && ok3) {
+      return std::max(0, (std::max(1, bar) - 1) * perBar + (std::max(1, beat) - 1) * tpb + std::max(0, within));
+    }
+  }
+  if (parts.size() == 2) {
+    bool ok1 = false, ok2 = false;
+    const int bar = parts[0].toInt(&ok1);
+    const int beat = parts[1].toInt(&ok2);
+    if (ok1 && ok2) {
+      return std::max(0, (std::max(1, bar) - 1) * perBar + (std::max(1, beat) - 1) * tpb);
+    }
+  }
+  bool ok = false;
+  const int raw = clean.toInt(&ok);
+  if (ok) return std::max(0, raw);
+  return fallback;
+}
+
+static QCursor makePencilCursor() {
+  QPixmap px(24, 24);
+  px.fill(Qt::transparent);
+  QPainter p(&px);
+  p.setRenderHint(QPainter::Antialiasing, true);
+  QPolygonF tip;
+  tip << QPointF(0, 0) << QPointF(6, 1) << QPointF(1, 6);
+  p.setPen(Qt::NoPen);
+  p.setBrush(QColor(25, 25, 25));
+  p.drawPolygon(tip);
+
+  QPolygonF wood;
+  wood << QPointF(6, 1) << QPointF(10, 5) << QPointF(5, 10) << QPointF(1, 6);
+  p.setBrush(QColor(225, 185, 135));
+  p.drawPolygon(wood);
+
+  QPolygonF body;
+  body << QPointF(10, 5) << QPointF(18, 13) << QPointF(13, 18) << QPointF(5, 10);
+  p.setBrush(QColor(245, 195, 35));
+  p.setPen(QPen(QColor(50, 40, 10), 1.0));
+  p.drawPolygon(body);
+
+  QPolygonF ferrule;
+  ferrule << QPointF(18, 13) << QPointF(20, 15) << QPointF(15, 20) << QPointF(13, 18);
+  p.setBrush(QColor(180, 185, 190));
+  p.setPen(QPen(QColor(70, 75, 80), 0.8));
+  p.drawPolygon(ferrule);
+
+  QPolygonF eraser;
+  eraser << QPointF(20, 15) << QPointF(23, 18) << QPointF(18, 23) << QPointF(15, 20);
+  p.setBrush(QColor(240, 110, 130));
+  p.setPen(QPen(QColor(80, 20, 30), 1.0));
+  p.drawPolygon(eraser);
+  return QCursor(px, 0, 0);
+}
+
+static const QCursor& getPencilCursor() {
+  static const QCursor cur = makePencilCursor();
+  return cur;
+}
+
+class EffectToolPopupWidget : public QWidget {
+ public:
+  EffectToolPopupWidget(const Theme& theme, QWidget* parent = nullptr)
+      : QWidget(parent, Qt::Popup | Qt::FramelessWindowHint), theme_(theme) {
+    setAttribute(Qt::WA_DeleteOnClose, true);
+    setFixedSize(140, 48);
+    auto* layout = new QHBoxLayout(this);
+    layout->setContentsMargins(6, 4, 6, 4);
+    layout->setSpacing(6);
+
+    const auto makeBtn = [this, layout](const QString& text, const QString& tip) {
+      auto* btn = new QPushButton(text, this);
+      btn->setFixedSize(36, 36);
+      btn->setToolTip(tip);
+      btn->setFont(theme_.uiFont(-1, true));
+      btn->setCursor(Qt::PointingHandCursor);
+      btn->setStyleSheet(QStringLiteral(
+          "QPushButton { background: %1; color: %2; border: 1px solid %3; border-radius: 3px; font-weight: bold; }"
+          "QPushButton:hover { background: %4; color: #ffffff; }")
+          .arg(theme_.controlBg.name(), theme_.textPrimary.name(), theme_.border.name(), theme_.accent.name()));
+      layout->addWidget(btn);
+      return btn;
+    };
+
+    auto* pencilBtn = makeBtn(QStringLiteral("✎"), QStringLiteral("Pencil tool (click to insert / drag to move)"));
+    connect(pencilBtn, &QPushButton::clicked, this, &QWidget::close);
+
+    auto* eraserBtn = makeBtn(QStringLiteral("⌫"), QStringLiteral("Eraser tool (right-click node to delete)"));
+    connect(eraserBtn, &QPushButton::clicked, this, &QWidget::close);
+
+    auto* closeBtn = makeBtn(QStringLiteral("✕"), QStringLiteral("Close popup"));
+    connect(closeBtn, &QPushButton::clicked, this, &QWidget::close);
+  }
+
+ protected:
+  void paintEvent(QPaintEvent* /*event*/) override {
+    QPainter p(this);
+    p.fillRect(rect(), theme_.panelBg);
+    p.setPen(QPen(theme_.borderStrong, 1.2));
+    p.drawRect(rect().adjusted(0, 0, -1, -1));
+  }
+
+ private:
+  Theme theme_;
+};
+
 struct EditorField {
   std::string id;
   QString label;
@@ -91,17 +226,10 @@ struct EditorField {
   int min = 0;
   int max = 0;
   bool combo = false;
-  // A FORM field is neither: a button whose modal shows the driver's own rendered modulator shapes (the
-  // 2026-10-20 follow-up). The button paints the current shape and index; the modal lists all sixteen with
-  // their index in the corner.
   bool formPicker = false;
-  // A READ-ONLY value (the fade's FROM level, its derived landing tick, its rate) is shown as a number the user
-  // can read but not type: it is not an operand of the event. A fade's direction is DERIVED from FROM and TO, so
-  // the editor shows it as a drop-down that writes the TARGET the chosen direction implies.
   bool readOnly = false;
-  // A KNOB field exists for the ADSR page: the user asked for knobs that "allow the user to modify ADSR
-  // settings", and the project already has one knob control (ui/knob.h). A knob commits like any other field.
   bool knob = false;
+  bool isTick = false;
   QStringList options;            // display text, parallel to optionValues
   std::vector<int> optionValues;  // the values the drop-down entries stand for
 };
@@ -134,6 +262,11 @@ class NodeEditorPanel : public QWidget {
     update();
   }
 
+  void setMeter(int tpb, int num) {
+    ticksPerBeat_ = std::max(1, tpb);
+    numerator_ = std::max(1, num);
+  }
+
   void setRows(const QString& title, const std::vector<EditorField>& fields,
                std::function<void(const std::string&, int)> onEdit) {
     onEdit_ = std::move(onEdit);
@@ -152,24 +285,60 @@ class NodeEditorPanel : public QWidget {
     edits_.clear();
     combos_.clear();
     pickers_.clear();
+    knobs_.clear();
+    bool knobsPlaced = false;
     for (const EditorField& field : fields) {
+      if (field.knob) {
+        if (!knobsPlaced) {
+          knobsPlaced = true;
+          auto* knobRowWidget = new QWidget(this);
+          auto* knobHBox = new QHBoxLayout(knobRowWidget);
+          knobHBox->setContentsMargins(0, 4, 0, 4);
+          knobHBox->setSpacing(4);
+          knobHBox->setAlignment(Qt::AlignLeft | Qt::AlignVCenter);
+
+          for (const EditorField& kf : fields) {
+            if (!kf.knob) continue;
+            auto* knobCol = new QVBoxLayout();
+            knobCol->setContentsMargins(0, 0, 0, 0);
+            knobCol->setSpacing(2);
+            knobCol->setAlignment(Qt::AlignHCenter);
+
+            QString shortLabel = kf.label;
+            if (kf.id == "adsrAttack") shortLabel = QStringLiteral("Att");
+            else if (kf.id == "adsrDecay") shortLabel = QStringLiteral("Dec");
+            else if (kf.id == "adsrSustainLevel") shortLabel = QStringLiteral("SusL");
+            else if (kf.id == "adsrSustainRate") shortLabel = QStringLiteral("SusR");
+            else if (kf.id == "adsrRelease") shortLabel = QStringLiteral("Rel");
+
+            auto* kLabel = new QLabel(shortLabel, knobRowWidget);
+            kLabel->setFont(theme_.uiFont(-4, true));
+            kLabel->setAlignment(Qt::AlignCenter);
+            kLabel->setStyleSheet(QStringLiteral("color: %1;").arg(theme_.textDim.name()));
+            kLabel->setToolTip(kf.label);
+            knobCol->addWidget(kLabel, 0, Qt::AlignHCenter);
+
+            auto* knob = new Knob(theme_, kf.max, [this, id = kf.id](int value) {
+              if (onEdit_ == nullptr) return;
+              onEdit_(id, value);
+            }, knobRowWidget, 28);
+            knob->setValue(std::clamp(kf.value, kf.min, kf.max));
+            knob->setTheme(theme_);
+            knob->setBodyVisible(false);  // remove black circular background
+            knob->setEnabled(!kf.readOnly);
+            knobs_.push_back(knob);
+            knobCol->addWidget(knob, 0, Qt::AlignHCenter);
+
+            knobHBox->addLayout(knobCol);
+          }
+          form_->addRow(knobRowWidget);
+        }
+        continue;
+      }
       auto* label = new QLabel(field.label, this);
       label->setFont(theme_.uiFont(-3));
       label->setStyleSheet(QStringLiteral("color: %1;").arg(theme_.textPrimary.name()));
-      if (field.knob) {
-        auto* knob = new Knob(theme_, field.max, [this, id = field.id](int value) {
-          if (onEdit_ == nullptr) return;
-          onEdit_(id, value);
-        }, this, 30);
-        knob->setValue(std::clamp(field.value, field.min, field.max));
-        knob->setTheme(theme_);
-        // A READ-ONLY knob has no command of its own to write at this point of the song (an ADSR field never set
-        // before the selected command). It shows where the envelope stands, but a control that silently refused
-        // would be a lie, so it is disabled. Found by the Fabul selftest: that track has no attack command at all.
-        knob->setEnabled(!field.readOnly);
-        knobs_.push_back(knob);
-        form_->addRow(label, knob);
-      } else if (field.formPicker) {
+      if (field.formPicker) {
         auto* picker = new LfoShapeButton(this);
         picker->setTheme(theme_);
         picker->setForm(field.value);
@@ -202,6 +371,29 @@ class NodeEditorPanel : public QWidget {
         combos_.push_back(combo);
         edits_.push_back(nullptr);
         form_->addRow(label, combo);
+      } else if (field.isTick) {
+        auto* edit = new QLineEdit(formatMbt(field.value, ticksPerBeat_, numerator_), this);
+        edit->setFont(theme_.uiFont(-3));
+        edit->setMaximumWidth(80);
+        edit->setToolTip(QStringLiteral("Measure:Beat:Tick (total ticks: %1)").arg(field.value));
+        if (field.readOnly) {
+          edit->setReadOnly(true);
+          edit->setStyleSheet(QStringLiteral("color: %1;").arg(theme_.textFaint.name()));
+        }
+        const std::string id = field.id;
+        connect(edit, &QLineEdit::editingFinished, this, [this, edit, id, field]() {
+          if (field.readOnly) return;
+          if (onEdit_ == nullptr) return;
+          int value = parseMbt(edit->text(), ticksPerBeat_, numerator_, field.value);
+          value = std::clamp(value, field.min, field.max);
+          edit->setText(formatMbt(value, ticksPerBeat_, numerator_));
+          edit->setToolTip(QStringLiteral("Measure:Beat:Tick (total ticks: %1)").arg(value));
+          if (value == field.value) return;
+          onEdit_(id, value);
+        });
+        combos_.push_back(nullptr);
+        edits_.push_back(edit);
+        form_->addRow(label, edit);
       } else {
         auto* edit = new QLineEdit(QString::number(field.value), this);
         edit->setFont(theme_.uiFont(-3));
@@ -266,9 +458,26 @@ class NodeEditorPanel : public QWidget {
 
   // Set a field programmatically (the self-test seam). Returns false when no such field exists.
   bool setFieldValue(const std::string& id, int value) {
-    for (EditorField& field : fields_) {
+    for (std::size_t i = 0; i < fields_.size(); ++i) {
+      EditorField& field = fields_[i];
       if (field.id != id) continue;
       field.value = std::clamp(value, field.min, field.max);
+      if (field.knob) {
+        int knobIdx = 0;
+        for (const EditorField& other : fields_) {
+          if (&other == &field) break;
+          if (other.knob) ++knobIdx;
+        }
+        if (knobIdx < static_cast<int>(knobs_.size()) && knobs_[static_cast<std::size_t>(knobIdx)] != nullptr) {
+          knobs_[static_cast<std::size_t>(knobIdx)]->setValue(field.value);
+        }
+      } else if (i < edits_.size() && edits_[i] != nullptr) {
+        if (field.isTick) {
+          edits_[i]->setText(formatMbt(field.value, ticksPerBeat_, numerator_));
+        } else {
+          edits_[i]->setText(QString::number(field.value));
+        }
+      }
       return true;
     }
     return false;
@@ -298,6 +507,8 @@ class NodeEditorPanel : public QWidget {
   std::vector<QComboBox*> combos_;
   std::vector<LfoShapeButton*> pickers_;
   std::vector<Knob*> knobs_;
+  int ticksPerBeat_ = 48;
+  int numerator_ = 4;
 };
 
 }  // namespace
@@ -446,67 +657,98 @@ class SwitchInfoPanel : public QWidget {
     switch (kind_) {
       case EffectKind::Slur:
       case EffectKind::Legato: {
-        // TWO NOTES: the slur ties them (curved arc above); the legato joins them (a straight beam).
-        const double y = mid + 4;
+        const double n1x = plot.left() + 10;
+        const double n2x = plot.left() + plot.width() - 14;
+        const double ny = mid + 5;
         p.setBrush(c);
-        p.drawEllipse(QPointF(plot.left() + 8, y), 4.0, 3.0);
-        p.drawEllipse(QPointF(plot.left() + 30, y), 4.0, 3.0);
-        p.setPen(QPen(c, 1.2, Qt::SolidLine));
-        p.drawLine(QPointF(plot.left() + 12, y + 6), QPointF(plot.left() + 18, y + 6));
-        p.drawLine(QPointF(plot.left() + 18, y + 6), QPointF(plot.left() + 24, y + 6));
+        p.save();
+        p.translate(n1x, ny);
+        p.rotate(-20);
+        p.drawEllipse(QPointF(0, 0), 4.5, 3.2);
+        p.restore();
+        p.save();
+        p.translate(n2x, ny);
+        p.rotate(-20);
+        p.drawEllipse(QPointF(0, 0), 4.5, 3.2);
+        p.restore();
+        p.setPen(QPen(c, 1.2));
+        p.drawLine(QPointF(n1x + 3.8, ny), QPointF(n1x + 3.8, ny - 14));
+        p.drawLine(QPointF(n2x + 3.8, ny), QPointF(n2x + 3.8, ny - 14));
         if (kind_ == EffectKind::Slur) {
           p.setBrush(Qt::NoBrush);
-          p.drawArc(QRectF(plot.left() + 6, mid - 10, 30, 16), 16 * 24, 148 * 24);
+          p.setPen(QPen(c, 1.5, Qt::SolidLine, Qt::RoundCap));
+          QPainterPath slurPath;
+          slurPath.moveTo(n1x + 4, ny - 15);
+          slurPath.quadTo((n1x + n2x) / 2 + 4, ny - 24, n2x + 4, ny - 15);
+          p.drawPath(slurPath);
         } else {
-          p.drawLine(QPointF(plot.left() + 12, y - 10), QPointF(plot.left() + 30, y - 10));
+          p.setPen(QPen(c, 3.0, Qt::SolidLine, Qt::FlatCap));
+          p.drawLine(QPointF(n1x + 3.8, ny - 13), QPointF(n2x + 3.8, ny - 13));
         }
         break;
       }
       case EffectKind::SampleOffset: {
-        // A WAVEFORM whose first part is chopped off by the loop point: the part before it is dashed and the
-        // loop line is drawn where the sample starts playing from.
-        p.setPen(QPen(theme_.textFaint, 1.0, Qt::DashLine));
-        QPainterPath before;
-        for (int i = 0; i <= 8; ++i) {
-          const double x = plot.left() + i * (plot.width() * 0.35) / 8;
-          const double y = mid + ((i % 2) ? -5 : 5);
-          if (i == 0) before.moveTo(x, y); else before.lineTo(x, y);
+        const double loopX = plot.left() + plot.width() * 0.38;
+        p.fillRect(QRectF(loopX, plot.top() + 1, plot.right() - loopX, plot.height() - 2),
+                   QColor(c.red(), c.green(), c.blue(), 30));
+        QPainterPath wave;
+        const int steps = 40;
+        for (int i = 0; i <= steps; ++i) {
+          const double x = plot.left() + (plot.width() * i) / steps;
+          const double env = (x < loopX) ? 0.35 : 1.0;
+          const double y = mid + std::sin(i * 0.75) * 8.0 * env;
+          if (i == 0) wave.moveTo(x, y); else wave.lineTo(x, y);
         }
-        p.drawPath(before);
-        p.setPen(QPen(c, 1.4));
-        const double loopX = plot.left() + plot.width() * 0.35;
+        p.setPen(QPen(c, 1.3));
+        p.drawPath(wave);
+        p.setPen(QPen(theme_.accentHover, 1.8));
         p.drawLine(QPointF(loopX, plot.top()), QPointF(loopX, plot.bottom()));
-        QPainterPath after;
-        for (int i = 0; i <= 8; ++i) {
-          const double x = loopX + i * (plot.width() - (loopX - plot.left())) / 8;
-          const double y = mid + ((i % 2) ? -4 : 4);
-          if (i == 0) after.moveTo(x, y); else after.lineTo(x, y);
-        }
-        p.drawPath(after);
         break;
       }
       case EffectKind::Sustaining: {
-        // ONE LONG BAR with a release marker: the note is held instead of decaying.
-        p.setBrush(c);
-        p.drawRoundedRect(QRectF(plot.left() + 6, mid - 6, plot.width() * 0.6, 12), 2.0, 2.0);
+        QPainterPath env;
+        const double x0 = plot.left() + 4;
+        const double xA = x0 + plot.width() * 0.15;
+        const double xD = xA + plot.width() * 0.15;
+        const double xR = x0 + plot.width() * 0.70;
+        const double xEnd = plot.right() - 4;
+        const double yTop = plot.top() + 4;
+        const double ySus = mid - 1;
+        const double yBot = plot.bottom() - 3;
+        env.moveTo(x0, yBot);
+        env.lineTo(xA, yTop);
+        env.lineTo(xD, ySus);
+        env.lineTo(xR, ySus);
+        env.lineTo(xEnd, yBot);
+        QPainterPath fill = env;
+        fill.lineTo(x0, yBot);
+        p.setBrush(QColor(c.red(), c.green(), c.blue(), 35));
+        p.setPen(Qt::NoPen);
+        p.drawPath(fill);
+        p.setBrush(Qt::NoBrush);
+        p.setPen(QPen(c, 1.5));
+        p.drawPath(env);
         p.setPen(QPen(theme_.textFaint, 1.0, Qt::DashLine));
-        p.drawLine(QPointF(plot.left() + 6 + plot.width() * 0.6, plot.top()),
-                   QPointF(plot.left() + 6 + plot.width() * 0.6, plot.bottom()));
+        p.drawLine(QPointF(xR, plot.top()), QPointF(xR, plot.bottom()));
         break;
       }
       case EffectKind::PitchMod: {
-        // TWO CHANNELS: the carrier (top) and the modulator (bottom), the second driving the first's pitch.
-        const double top = plot.top() + 7;
-        const double bottom = plot.bottom() - 7;
+        const double top = plot.top() + 8;
+        const double bottom = plot.bottom() - 6;
         QPainterPath carrier;
         QPainterPath modulator;
-        for (int i = 0; i <= 40; ++i) {
-          const double t = static_cast<double>(i) / 40.0;
+        const int steps = 60;
+        for (int i = 0; i <= steps; ++i) {
+          const double t = static_cast<double>(i) / steps;
           const double x = plot.left() + t * plot.width();
-          carrier.lineTo(x, top + std::sin(t * 20.0) * 3.0);
-          modulator.lineTo(x, bottom + std::sin(t * 20.0) * 4.0);
+          const double modVal = std::sin(t * 2.0 * 3.14159265);
+          const double modY = bottom + modVal * 4.0;
+          if (i == 0) modulator.moveTo(x, modY); else modulator.lineTo(x, modY);
+          const double phase = t * 18.0 + modVal * 2.8;
+          const double carY = top + std::sin(phase) * 5.0;
+          if (i == 0) carrier.moveTo(x, carY); else carrier.lineTo(x, carY);
         }
-        p.setPen(QPen(c, 1.3));
+        p.setPen(QPen(c, 1.4));
         p.drawPath(carrier);
         p.setPen(QPen(theme_.effectReverb, 1.2));
         p.drawPath(modulator);
@@ -514,24 +756,39 @@ class SwitchInfoPanel : public QWidget {
       }
       case EffectKind::Noise: {
         QPainterPath noise;
-        for (int i = 0; i <= 40; ++i) {
-          const double x = plot.left() + plot.width() * i / 40.0;
-          const double y = mid + ((i * 37) % 11 - 5) * 1.3;
+        const int steps = 40;
+        for (int i = 0; i <= steps; ++i) {
+          const double x = plot.left() + (plot.width() * i) / steps;
+          const double amp = (i % 2 == 0) ? 1.0 : -1.0;
+          const double env = std::sin(3.14159 * i / steps);
+          const double r = ((i * 37 + 13) % 19) / 19.0;
+          const double y = mid + amp * (env * 12.0 * (0.4 + 0.6 * r));
           if (i == 0) noise.moveTo(x, y); else noise.lineTo(x, y);
         }
+        p.setPen(QPen(c, 1.2));
         p.drawPath(noise);
         break;
       }
       case EffectKind::ReverbDepth: {
-        // DECAYING REFLECTIONS: a direct hit followed by smaller echo strokes.
-        p.setBrush(c);
-        p.drawEllipse(QPointF(plot.left() + 10, mid), 3.5, 3.5);
-        for (int i = 1; i <= 3; ++i) {
-          p.setBrush(Qt::NoBrush);
-          p.setPen(QPen(c, 1.2));
-          const double x = plot.left() + 10 + i * plot.width() * 0.2;
-          p.drawEllipse(QPointF(x, mid), 3.5 - i * 0.7, 3.5 - i * 0.7);
+        const double x0 = plot.left() + 8;
+        p.setPen(QPen(c, 2.0));
+        p.drawLine(QPointF(x0, plot.bottom() - 3), QPointF(x0, plot.top() + 3));
+        const int numReflections = 12;
+        p.setPen(QPen(c, 1.2));
+        for (int i = 1; i <= numReflections; ++i) {
+          const double rx = x0 + (plot.width() - 16) * (i / static_cast<double>(numReflections));
+          const double h = (plot.height() - 8) * std::exp(-i * 0.28) * (((i * 17) % 7 + 3) / 10.0);
+          p.drawLine(QPointF(rx, plot.bottom() - 3), QPointF(rx, plot.bottom() - 3 - h));
         }
+        QPainterPath decayEnv;
+        decayEnv.moveTo(x0, plot.top() + 3);
+        for (int i = 1; i <= 20; ++i) {
+          const double ex = x0 + (plot.width() - 16) * (i / 20.0);
+          const double ey = plot.bottom() - 3 - (plot.height() - 8) * std::exp(-i * 0.22);
+          decayEnv.lineTo(ex, ey);
+        }
+        p.setPen(QPen(theme_.textFaint, 1.0, Qt::DashLine));
+        p.drawPath(decayEnv);
         break;
       }
       default:
@@ -592,6 +849,9 @@ class LaneCanvas : public QWidget {
     family_ = family;
     update();
   }
+  void setSnapToNote(bool on) { snapToNote_ = on; }
+  void setGridSnapTicks(int ticks) { gridSnapTicks_ = ticks; }
+  void setRackView(EffectRackView* view) { rackView_ = view; }
   [[nodiscard]] QString effectName(EffectKind kind) const {
     return QString::fromLatin1(akseq::edit::effectKindName(kind, family_));
   }
@@ -846,8 +1106,12 @@ class LaneCanvas : public QWidget {
   [[nodiscard]] bool selectEffectNodeAt(const QPoint& pos);
   // ---- ON/OFF EFFECTS' LEFT PANE (2026-10-20) -------------------------------------------------------
   [[nodiscard]] bool isSwitchPage() const {
-    return page_ == 2 && akseq::edit::isSwitchEffect(kind_);
+    return page_ == 2 && akseq::edit::isSwitchEffect(kind_) && kind_ != EffectKind::ReverbDepth;
   }
+  [[nodiscard]] int snapTick(int rawTick) const;
+  [[nodiscard]] int valueForY(int y) const;
+  void insertNodeAt(int tick, int val);
+  void handleQuickAddClick(const QPoint& pos);
   [[nodiscard]] bool selectSwitchPointAt(const QPoint& pos);
   void updateSwitchInfo();
   void positionSwitchInfo();
@@ -939,6 +1203,9 @@ class LaneCanvas : public QWidget {
   // Set while an editor field is committing: the shell rebuilds the page inside the widget's own signal
   // handler, and the editor must not delete that widget until the signal has returned.
   bool suppressEditorRefresh_ = false;
+  bool snapToNote_ = false;
+  int gridSnapTicks_ = 0;
+  EffectRackView* rackView_ = nullptr;
 };
 
 QColor LaneCanvas::laneColour(EffectKind kind) const {
@@ -2480,6 +2747,11 @@ QString LaneCanvas::editorTitleForSelection() const {
     if (node.kind == akseq::edit::LevelNodeKind::ExpressionRamp) name += suffix(node.rampEnd);
     return name;
   }
+  if (kind_ == EffectKind::ReverbDepth) {
+    return (family_ == akseq::edit::EffectNameFamily::SuperFamicom)
+               ? QStringLiteral("ECHO SETTINGS")
+               : QStringLiteral("REVERB SETTINGS");
+  }
   if (selectedEffectNode_ < 0 || selectedEffectNode_ >= static_cast<int>(effectNodes_.size())) return QString();
   const auto& node = effectNodes_[static_cast<std::size_t>(selectedEffectNode_)];
   const auto& info = akseq::edit::effectNodeInfo(node.kind);
@@ -2494,7 +2766,8 @@ std::vector<EditorField> LaneCanvas::editorFieldsForSelection() const {
   const auto addInt = [&](const char* id, const char* labelKey, int value, int min, int max) {
     EditorField f;
     f.id = id;
-    f.label = text(labelKey);
+    f.isTick = (std::string_view(id) == "tick" || std::string_view(id) == "endTick");
+    f.label = text(f.isTick ? "effect.edit.position" : labelKey);
     f.value = value;
     f.min = min;
     f.max = max;
@@ -2503,7 +2776,8 @@ std::vector<EditorField> LaneCanvas::editorFieldsForSelection() const {
   const auto addReadOnly = [&](const char* id, const char* labelKey, int value, int min, int max) {
     EditorField f;
     f.id = id;
-    f.label = text(labelKey);
+    f.isTick = (std::string_view(id) == "tick" || std::string_view(id) == "endTick");
+    f.label = text(f.isTick ? "effect.edit.position" : labelKey);
     f.value = value;
     f.min = min;
     f.max = max;
@@ -2594,6 +2868,40 @@ std::vector<EditorField> LaneCanvas::editorFieldsForSelection() const {
         break;
     }
     return fields;
+  }
+
+  if (kind_ == EffectKind::ReverbDepth) {
+    if (!lanes_.empty() && selectedPoint_ >= 0 &&
+        selectedPoint_ < static_cast<int>(lanes_.front().points.size())) {
+      const auto& pt = lanes_.front().points[static_cast<std::size_t>(selectedPoint_)];
+      addInt("tick", "effect.edit.tick", pt.tick, 0, 1000000);
+      if (family_ == akseq::edit::EffectNameFamily::PlayStation) {
+        int currentReverbType = (seq_ != nullptr) ? seq_->reverbType : 5;
+        QStringList presetNames = {
+            QStringLiteral("0: None / Off"),
+            QStringLiteral("1: Room"),
+            QStringLiteral("2: Studio Small"),
+            QStringLiteral("3: Studio Medium"),
+            QStringLiteral("4: Studio Large"),
+            QStringLiteral("5: Hall"),
+            QStringLiteral("6: Space Echo"),
+            QStringLiteral("7: Echo"),
+            QStringLiteral("8: Delay"),
+            QStringLiteral("9: Half Echo")};
+        std::vector<int> presetValues = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9};
+        addCombo("reverbPreset", "reverb.dialog.title", currentReverbType, presetValues, presetNames);
+        addInt("value", "effect.edit.depth", pt.value, 0, 127);
+      } else {
+        addInt("value", "effect.edit.depth", pt.value, 0, 127);
+        int edl = (seq_ != nullptr) ? (seq_->snesEcho.delay & 0x0F) : 0;
+        int efb = (seq_ != nullptr) ? (seq_->snesEcho.feedback & 0x7F) : 0;
+        int evol = (seq_ != nullptr) ? (seq_->snesEcho.volume & 0x7F) : 0;
+        addInt("echoDelay", "effect.edit.delay", edl, 0, 15);
+        addInt("echoFeedback", "effect.edit.rate", efb, 0, 127);
+        addInt("echoVolume", "effect.edit.value", evol, 0, 127);
+      }
+      return fields;
+    }
   }
 
   if (selectedEffectNode_ < 0 || selectedEffectNode_ >= static_cast<int>(effectNodes_.size())) return fields;
@@ -2894,6 +3202,19 @@ bool LaneCanvas::requestFieldEdit(const std::string& fieldId, int value) {
       return false;
     }
     (void)node;
+  } else if (kind_ == EffectKind::ReverbDepth) {
+    if (fieldId == "reverbPreset") {
+      if (rackView_ != nullptr) {
+        rackView_->setReverbTypeRequested(value);
+      }
+      return true;
+    }
+    if (fieldId == "value") {
+      operand = 0;
+      byte = value & 0x7F;
+    } else {
+      return false;
+    }
   } else {
     if (selectedEffectNode_ < 0 || selectedEffectNode_ >= static_cast<int>(effectNodes_.size())) return false;
     const auto& node = effectNodes_[static_cast<std::size_t>(selectedEffectNode_)];
@@ -3058,13 +3379,17 @@ void LaneCanvas::updateEditor() {
   }
   if (switchInfo_ != nullptr) switchInfo_->hide();
   const bool editablePage =
-      page_ == 2 && (kind_ == EffectKind::Volume || akseq::edit::tabHasEffectNodes(kind_));
+      page_ == 2 && (kind_ == EffectKind::Volume || kind_ == EffectKind::ReverbDepth ||
+                     akseq::edit::tabHasEffectNodes(kind_));
   const QString title = editablePage ? editorTitleForSelection() : QString();
   if (!editablePage || title.isEmpty()) {
     editor_->clear();
     editor_->hide();
     return;
   }
+  int tpb = 48, num = 4, den = 4;
+  if (seq_ != nullptr) (void)akseq::edit::findTimeSignature(*seq_, &tpb, &num, &den);
+  editor_->setMeter(tpb, num);
   const std::vector<EditorField> fields = editorFieldsForSelection();
   positionEditor();
   editor_->setRows(title, fields, [this](const std::string& id, int value) {
@@ -3232,14 +3557,147 @@ QString LaneCanvas::mainRowsReport() const {
   return rows.join(QStringLiteral(","));
 }
 
+int LaneCanvas::snapTick(int rawTick) const {
+  int tick = rawTick;
+  if (snapToNote_) {
+    if (seq_ != nullptr && track_ >= 0 && track_ < static_cast<int>(seq_->tracks.size())) {
+      int bestTick = -1;
+      int bestDist = 1000000;
+      for (const auto& ev : seq_->tracks[track_].events) {
+        if (ev.category == akseq::codec::akao::Category::Note) {
+          const int dist = std::abs(ev.tick - rawTick);
+          if (dist < bestDist) {
+            bestDist = dist;
+            bestTick = ev.tick;
+          }
+        }
+      }
+      if (bestTick >= 0 && bestDist <= 48) {
+        return bestTick;
+      }
+    }
+  }
+  if (gridSnapTicks_ > 1) {
+    tick = ((tick + gridSnapTicks_ / 2) / gridSnapTicks_) * gridSnapTicks_;
+  }
+  return std::max(0, tick);
+}
+
+int LaneCanvas::valueForY(int y) const {
+  const QRect band = effectBandRect();
+  const int plotTop = band.top() + kPlotPad;
+  const int plotBottom = band.bottom() - kPlotPad;
+  const int plotH = std::max(1, plotBottom - plotTop);
+  if (akseq::edit::isSwitchEffect(kind_)) {
+    return y < (plotTop + plotBottom) / 2 ? 1 : 0;
+  }
+  if (kind_ == akseq::edit::EffectKind::PitchWheel) {
+    const int midY = (plotTop + plotBottom) / 2;
+    const double norm = std::clamp(static_cast<double>(midY - y) / (plotH / 2.0), -1.0, 1.0);
+    return static_cast<int>(std::lround(norm * 12.0));
+  }
+  const double f = std::clamp(static_cast<double>(plotBottom - y) / plotH, 0.0, 1.0);
+  return std::clamp(static_cast<int>(std::lround(f * kValueMax)), 0, 127);
+}
+
+void LaneCanvas::insertNodeAt(int tick, int val) {
+  if (editHandler_ == nullptr || track_ < 0) return;
+  RackNodeEdit edit;
+  edit.action = RackNodeEdit::Action::Insert;
+  edit.track = track_;
+  edit.targetTick = tick;
+  edit.value = val;
+
+  const bool isSnes = (family_ == akseq::edit::EffectNameFamily::SuperFamicom);
+
+  if (kind_ == EffectKind::Volume) {
+    edit.opcode = 0xE0;
+    edit.operands = {static_cast<std::uint8_t>(std::clamp(val, 0, 127))};
+    edit.mnemonic = "Expression";
+  } else if (kind_ == EffectKind::Pan) {
+    edit.opcode = isSnes ? 0xC6 : 0xAA;
+    edit.operands = {static_cast<std::uint8_t>(std::clamp(val, 0, 127))};
+    edit.mnemonic = "Pan";
+  } else if (kind_ == EffectKind::PitchWheel) {
+    edit.opcode = 0xCA;
+    edit.operands = {static_cast<std::uint8_t>(std::clamp(val, -128, 127) & 0xFF)};
+    edit.mnemonic = "PitchBend";
+  } else if (kind_ == EffectKind::ReverbDepth) {
+    if (isSnes) {
+      edit.opcode = (val > 0) ? 0xD4 : 0xD5;
+      edit.mnemonic = (val > 0) ? "EchoOn" : "EchoOff";
+    } else {
+      edit.opcode = 0xEA;
+      edit.operands = {static_cast<std::uint8_t>(std::clamp(val, 0, 127))};
+      edit.mnemonic = "ReverbDepth";
+    }
+  } else if (kind_ == EffectKind::VibratoDepth) {
+    edit.opcode = 0xB5;
+    edit.operands = {static_cast<std::uint8_t>(std::clamp(val, 0, 127))};
+    edit.mnemonic = "VibratoDepth";
+  } else if (kind_ == EffectKind::TremoloDepth) {
+    edit.opcode = 0xB9;
+    edit.operands = {static_cast<std::uint8_t>(std::clamp(val, 0, 127))};
+    edit.mnemonic = "TremoloDepth";
+  } else if (kind_ == EffectKind::Noise) {
+    edit.opcode = 0xAC;
+    edit.operands = {static_cast<std::uint8_t>(std::clamp(val, 0, 127))};
+    edit.mnemonic = "Noise";
+  } else if (kind_ == EffectKind::Slur) {
+    edit.opcode = (val > 0) ? 0xC2 : 0xC3;
+    edit.mnemonic = (val > 0) ? "SlurOn" : "SlurOff";
+  } else if (kind_ == EffectKind::Legato) {
+    edit.opcode = (val > 0) ? 0xC4 : 0xC5;
+    edit.mnemonic = (val > 0) ? "LegatoOn" : "LegatoOff";
+  } else if (kind_ == EffectKind::Sustaining) {
+    edit.opcode = (val > 0) ? 0xBE : 0xBF;
+    edit.mnemonic = (val > 0) ? "SustainingOn" : "SustainingOff";
+  } else {
+    edit.opcode = 0xB4;
+    edit.operands = {static_cast<std::uint8_t>(std::clamp(val, 0, 127))};
+    edit.mnemonic = "Control";
+  }
+
+  editHandler_(edit);
+}
+
+void LaneCanvas::handleQuickAddClick(const QPoint& pos) {
+  if (track_ < 0 || rackView_ == nullptr) return;
+  const int tileW = 96;
+  const int tileH = 26;
+  const int tileGap = 8;
+  const int totalW = 5 * tileW + 4 * tileGap;
+  const int tileStartX = std::max(originX_ + 8, (width() + originX_ - totalW) / 2);
+  const int tileY = kTempoHeight + kLaneGap + 36;
+
+  for (int i = 0; i < 5; ++i) {
+    const QRect tileRect(tileStartX + i * (tileW + tileGap), tileY, tileW, tileH);
+    if (tileRect.contains(pos)) {
+      if (i == 0) rackView_->openEffectDirect(EffectKind::Volume);
+      else if (i == 1) rackView_->openEffectDirect(EffectKind::Pan);
+      else if (i == 2) rackView_->openEffectDirect(EffectKind::ReverbDepth);
+      else if (i == 3) rackView_->openEffectDirect(EffectKind::VibratoDepth);
+      else if (i == 4) rackView_->openAddEffectDialog();
+      return;
+    }
+  }
+}
+
 void LaneCanvas::mousePressEvent(QMouseEvent* event) {
   if (page_ == 0 || page_ == 1 || page_ == 3) {
+    if (page_ == 0 && lanes_.empty() && event->button() == Qt::LeftButton) {
+      handleQuickAddClick(event->position().toPoint());
+    }
     QWidget::mousePressEvent(event);
     return;
   }
   const QPoint pos = event->position().toPoint();
-  // ON/OFF EFFECTS: their lane points ARE the commands (Slur/Legato/SampleOffset/Sustaining/PitchMod/Noise/
-  // Reverb). They select, drag and delete exactly like typed nodes; only the left pane differs.
+  if (event->button() == Qt::MiddleButton) {
+    auto* popup = new EffectToolPopupWidget(theme_, this);
+    popup->move(event->globalPosition().toPoint());
+    popup->show();
+    return;
+  }
   if (isSwitchPage()) {
     const bool hit = selectSwitchPointAt(pos);
     if (event->button() == Qt::RightButton) {
@@ -3255,6 +3713,12 @@ void LaneCanvas::mousePressEvent(QMouseEvent* event) {
     }
     if (!hit) {
       dragging_ = false;
+      if (pos.x() >= originX_) {
+        const int targetTick = snapTick(tickForX(pos.x()));
+        const int val = valueForY(pos.y());
+        insertNodeAt(targetTick, val);
+        return;
+      }
       QWidget::mousePressEvent(event);
       return;
     }
@@ -3268,11 +3732,11 @@ void LaneCanvas::mousePressEvent(QMouseEvent* event) {
     return;
   }
   if (event->button() == Qt::RightButton) {
-    // RIGHT-CLICK DELETES (item 2). A ramp's two glyphs are one event, so deleting either deletes both - which
-    // is what selection pairing has already shown the user before the click.
     bool hit = false;
     if (kind_ == EffectKind::Volume) {
       hit = selectLevelNodeAt(pos);
+    } else if (kind_ == EffectKind::ReverbDepth) {
+      hit = selectSwitchPointAt(pos);
     } else {
       hit = selectEffectNodeAt(pos);
     }
@@ -3289,22 +3753,30 @@ void LaneCanvas::mousePressEvent(QMouseEvent* event) {
   bool hit = false;
   if (kind_ == EffectKind::Volume) {
     hit = selectLevelNodeAt(pos);
+  } else if (kind_ == EffectKind::ReverbDepth) {
+    hit = selectSwitchPointAt(pos);
   } else {
     hit = selectEffectNodeAt(pos);
   }
   if (!hit) {
     dragging_ = false;
+    if (pos.x() >= originX_) {
+      const int targetTick = snapTick(tickForX(pos.x()));
+      const int val = valueForY(pos.y());
+      insertNodeAt(targetTick, val);
+      return;
+    }
     QWidget::mousePressEvent(event);
     return;
   }
   updateEditor();
-  // A DRAG STARTS HERE. The model is not touched until the button comes up; the ghost line shows where the
-  // node would land while the mouse moves.
   dragging_ = true;
   dragMoved_ = false;
   dragStartX_ = pos.x();
   if (kind_ == EffectKind::Volume) {
     dragTargetTick_ = levelNodes_[static_cast<std::size_t>(selectedLevelNode_)].tick;
+  } else if (kind_ == EffectKind::ReverbDepth) {
+    dragTargetTick_ = lanes_.front().points[static_cast<std::size_t>(selectedPoint_)].tick;
   } else {
     dragTargetTick_ = effectNodes_[static_cast<std::size_t>(selectedEffectNode_)].tick;
   }
@@ -3313,14 +3785,19 @@ void LaneCanvas::mousePressEvent(QMouseEvent* event) {
 }
 
 void LaneCanvas::mouseMoveEvent(QMouseEvent* event) {
+  const QPoint pos = event->position().toPoint();
   if (!dragging_) {
+    if (page_ >= 2 && pos.x() >= originX_) {
+      setCursor(getPencilCursor());
+    } else {
+      unsetCursor();
+    }
     QWidget::mouseMoveEvent(event);
     return;
   }
-  const QPoint pos = event->position().toPoint();
   if (std::abs(pos.x() - dragStartX_) > 2) dragMoved_ = true;
   if (dragMoved_) {
-    dragTargetTick_ = std::max<std::int32_t>(0, tickForX(pos.x()));
+    dragTargetTick_ = snapTick(std::max<std::int32_t>(0, tickForX(pos.x())));
     update();
   }
 }
@@ -3429,7 +3906,36 @@ void LaneCanvas::paintEvent(QPaintEvent* event) {
                                                     {{"effect", effectName(kind_).toStdString()}}));
     // THE TEMPO ROW KEEPS ITS PLACE ON MAIN even when the track touches no effects: it is the first row, and
     // the message sits in the room below it (not over it).
-    p.drawText(QRect(0, y, width(), std::max(0, height() - y)), Qt::AlignCenter, none);
+    if (page_ == 0) {
+      p.drawText(QRect(0, y + 10, width(), 22), Qt::AlignCenter, none);
+      const int tileW = 96;
+      const int tileH = 26;
+      const int tileGap = 8;
+      const int totalW = 5 * tileW + 4 * tileGap;
+      const int tileStartX = std::max(originX_ + 8, (width() + originX_ - totalW) / 2);
+      const int tileY = y + 36;
+      const QString tileLabels[5] = {
+          QStringLiteral("+ Volume"),
+          QStringLiteral("+ Pan"),
+          (family_ == akseq::edit::EffectNameFamily::SuperFamicom ? QStringLiteral("+ Echo") : QStringLiteral("+ Reverb")),
+          QStringLiteral("+ Vibrato"),
+          QStringLiteral("+ More...")
+      };
+      QFont tf = p.font();
+      tf.setBold(true);
+      tf.setPixelSize(10);
+      p.setFont(tf);
+      for (int i = 0; i < 5; ++i) {
+        const QRect tileRect(tileStartX + i * (tileW + tileGap), tileY, tileW, tileH);
+        p.setPen(QPen(theme_.border, 1.0));
+        p.setBrush(theme_.controlBg);
+        p.drawRoundedRect(tileRect, 3.0, 3.0);
+        p.setPen(theme_.textPrimary);
+        p.drawText(tileRect, Qt::AlignCenter, tileLabels[i]);
+      }
+    } else {
+      p.drawText(QRect(0, y, width(), std::max(0, height() - y)), Qt::AlignCenter, none);
+    }
     p.setPen(theme_.border);
     p.drawLine(originX_ - 1, 0, originX_ - 1, height());
     lastPaintMs_ = static_cast<double>(timer.nsecsElapsed()) / 1.0e6;
@@ -3515,6 +4021,8 @@ void LaneCanvas::paintTempoRow(QPainter& p, const QRect& band) {
 
     // The label column: the row's name at the top and the range it is drawn at at the bottom, so the plot is
     // readable without hovering and the two texts do not overlap.
+    const double dispMin = (driverTempoMin_ > 0.0) ? driverTempoMin_ : 20.0;
+    const double dispMax = (driverTempoMax_ > dispMin) ? driverTempoMax_ : 400.0;
     p.setPen(theme_.textDim);
     p.drawText(QRect(metrics::kPad, band.top() + 2, std::max(40, originX_ - metrics::kPad * 2),
                      band.height() - 4),
@@ -3524,20 +4032,15 @@ void LaneCanvas::paintTempoRow(QPainter& p, const QRect& band) {
     p.drawText(QRect(metrics::kPad, band.top() + 2, std::max(40, originX_ - metrics::kPad * 2),
                      band.height() - 4),
                Qt::AlignLeft | Qt::AlignBottom,
-               QStringLiteral("%1-%2").arg(static_cast<int>(tempoMin_ + 0.5))
-                   .arg(static_cast<int>(tempoMax_ + 0.5)));
+               QStringLiteral("%1-%2").arg(static_cast<int>(dispMin + 0.5))
+                   .arg(static_cast<int>(dispMax + 0.5)));
 
-    // The steps. The y scale pads by a tenth of the range so the first and last steps do not sit ON the
-    // band's edges; a flat map (min == max) is drawn as one CENTRED line, not a line glued to the bottom
-    // by a zero fraction.
-    const bool flat = tempoMax_ - tempoMin_ < 0.05;
-    const double span = flat ? 1.0 : (tempoMax_ - tempoMin_);
+    const double span = std::max(1.0, dispMax - dispMin);
     const int plotTop = band.top() + 4;
     const int plotBottom = band.bottom() - 3;
     const int plotH = std::max(1, plotBottom - plotTop);
     const auto yForBpm = [&](double bpm) {
-      if (flat) return (plotTop + plotBottom) / 2;
-      const double f = std::clamp((bpm - tempoMin_) / span, 0.0, 1.0);
+      const double f = std::clamp((bpm - dispMin) / span, 0.0, 1.0);
       return plotBottom - static_cast<int>(std::lround(f * plotH));
     };
     p.setClipRect(band.adjusted(0, 1, 0, 0));
@@ -3597,8 +4100,9 @@ void LaneCanvas::paintFullTempoPage(QPainter& p, const QRect& band) {
     p.drawLine(x, band.top() + 1, x, band.bottom());
   }
 
-  const bool flat = tempoMax_ - tempoMin_ < 0.05;
-  const double span = flat ? 1.0 : (tempoMax_ - tempoMin_);
+  const double dispMin = (driverTempoMin_ > 0.0) ? driverTempoMin_ : 20.0;
+  const double dispMax = (driverTempoMax_ > dispMin) ? driverTempoMax_ : 400.0;
+  const double span = std::max(1.0, dispMax - dispMin);
   const int plotTop = band.top() + kPlotPad;
   const int plotBottom = band.bottom() - kPlotPad;
   const int plotH = std::max(1, plotBottom - plotTop);
@@ -3608,19 +4112,16 @@ void LaneCanvas::paintFullTempoPage(QPainter& p, const QRect& band) {
   p.setPen(theme_.textFaint);
   const int leftGutterW = originX_ - metrics::kPad * 2;
   p.drawText(QRect(metrics::kPad, plotTop - 7, leftGutterW, 14), Qt::AlignRight | Qt::AlignVCenter,
-             QStringLiteral("%1 BPM").arg(static_cast<int>(tempoMax_ + 0.5)));
-  if (!flat) {
-    p.drawText(QRect(metrics::kPad, (plotTop + plotBottom) / 2 - 7, leftGutterW, 14),
-               Qt::AlignRight | Qt::AlignVCenter,
-               QStringLiteral("%1 BPM").arg(static_cast<int>((tempoMin_ + tempoMax_) / 2.0 + 0.5)));
-  }
+             QStringLiteral("%1 BPM").arg(static_cast<int>(dispMax + 0.5)));
+  p.drawText(QRect(metrics::kPad, (plotTop + plotBottom) / 2 - 7, leftGutterW, 14),
+             Qt::AlignRight | Qt::AlignVCenter,
+             QStringLiteral("%1 BPM").arg(static_cast<int>((dispMin + dispMax) / 2.0 + 0.5)));
   p.drawText(QRect(metrics::kPad, plotBottom - 7, leftGutterW, 14), Qt::AlignRight | Qt::AlignVCenter,
-             QStringLiteral("%1 BPM").arg(static_cast<int>(tempoMin_ + 0.5)));
+             QStringLiteral("%1 BPM").arg(static_cast<int>(dispMin + 0.5)));
   p.setFont(theme_.uiFont(-1));
 
   const auto yForBpm = [&](double bpm) {
-    if (flat) return (plotTop + plotBottom) / 2;
-    const double f = std::clamp((bpm - tempoMin_) / span, 0.0, 1.0);
+    const double f = std::clamp((bpm - dispMin) / span, 0.0, 1.0);
     return plotBottom - static_cast<int>(std::lround(f * plotH));
   };
 
@@ -3864,9 +4365,208 @@ class RackTabBar : public QTabBar {
     }
   }
 
+ public:
+  using ContextMenuCallback = std::function<void(int, const QPoint&)>;
+  void setContextMenuCallback(ContextMenuCallback cb) {
+    contextMenuCallback_ = std::move(cb);
+  }
+
+ protected:
+  void mousePressEvent(QMouseEvent* event) override {
+    if (event->button() == Qt::RightButton) {
+      const int idx = tabAt(event->position().toPoint());
+      if (idx >= 3 && contextMenuCallback_) {
+        contextMenuCallback_(idx, event->globalPosition().toPoint());
+        return;
+      }
+    }
+    QTabBar::mousePressEvent(event);
+  }
+
  private:
   Theme theme_ = Theme::dark();
   std::vector<EffectKind> kinds_;
+  ContextMenuCallback contextMenuCallback_;
+};
+
+// -------------------------------------------------------------------------------------------------
+// AddEffectDialog — popup modal offering effects supported by the active driver
+// -------------------------------------------------------------------------------------------------
+class AddEffectDialog : public QDialog {
+ public:
+  AddEffectDialog(const Theme& theme, akseq::edit::EffectNameFamily family,
+                  const std::vector<EffectKind>& existingKinds, QWidget* parent = nullptr)
+      : QDialog(parent), theme_(theme) {
+    setWindowTitle(QString::fromStdString(akseq::loc::tr("effect.add.dialog.title")));
+    setWindowFlags(Qt::Dialog | Qt::FramelessWindowHint);
+    setModal(true);
+    setFixedSize(360, 400);
+    setStyleSheet(theme_.dialogStyleSheet());
+
+    auto* col = new QVBoxLayout(this);
+    col->setContentsMargins(18, 16, 18, 18);
+    col->setSpacing(10);
+
+    auto* topRow = new QHBoxLayout();
+    topRow->setContentsMargins(0, 0, 0, 0);
+    auto* title = new QLabel(QString::fromStdString(akseq::loc::tr("effect.add.dialog.title")), this);
+    title->setObjectName(QStringLiteral("dialogHeaderTitle"));
+    topRow->addWidget(title);
+    topRow->addStretch(1);
+    auto* closeBtn = makeModalCloseButton(this);
+    topRow->addWidget(closeBtn);
+    col->addLayout(topRow);
+
+    auto* prompt = new QLabel(QString::fromStdString(akseq::loc::tr("effect.add.dialog.prompt")), this);
+    prompt->setObjectName(QStringLiteral("dialogNote"));
+    col->addWidget(prompt);
+
+    listWidget_ = new QListWidget(this);
+    listWidget_->setStyleSheet(QStringLiteral(
+        "QListWidget { background: %1; border: 1px solid %2; border-radius: 3px; color: %3; }"
+        "QListWidget::item { padding: 6px 10px; border-bottom: 1px solid %2; }"
+        "QListWidget::item:selected { background: %4; color: #ffffff; }")
+        .arg(theme_.paneBg.name(), theme_.border.name(), theme_.textPrimary.name(), theme_.accent.name()));
+
+    std::vector<EffectKind> candidates;
+    candidates.push_back(EffectKind::Volume);
+    candidates.push_back(EffectKind::Pan);
+    candidates.push_back(EffectKind::PitchWheel);
+    candidates.push_back(EffectKind::ReverbDepth);
+    candidates.push_back(EffectKind::VibratoDepth);
+    candidates.push_back(EffectKind::TremoloDepth);
+    if (family == akseq::edit::EffectNameFamily::PlayStation) {
+      candidates.push_back(EffectKind::Crossfade);
+    }
+    if (family == akseq::edit::EffectNameFamily::SuperFamicom) {
+      candidates.push_back(EffectKind::PitchMod);
+    }
+    candidates.push_back(EffectKind::Adsr);
+    candidates.push_back(EffectKind::Noise);
+    candidates.push_back(EffectKind::Slur);
+    candidates.push_back(EffectKind::Legato);
+
+    for (EffectKind cand : candidates) {
+      bool already = false;
+      for (EffectKind ek : existingKinds) {
+        if (ek == cand) { already = true; break; }
+      }
+      if (already) continue;
+
+      const QString name = QString::fromLatin1(akseq::edit::effectKindName(cand, family));
+      auto* item = new QListWidgetItem(name, listWidget_);
+      item->setData(Qt::UserRole, static_cast<int>(cand));
+    }
+    col->addWidget(listWidget_, 1);
+
+    auto* btnRow = new QHBoxLayout();
+    btnRow->addStretch(1);
+    auto* cancelBtn = new QPushButton(QStringLiteral("Cancel"), this);
+    connect(cancelBtn, &QPushButton::clicked, this, &QDialog::reject);
+    btnRow->addWidget(cancelBtn);
+
+    auto* addBtn = new QPushButton(QStringLiteral("Add Effect"), this);
+    addBtn->setObjectName(QStringLiteral("primaryButton"));
+    connect(addBtn, &QPushButton::clicked, this, [this]() {
+      auto* item = listWidget_->currentItem();
+      if (item != nullptr) {
+        chosenKind_ = static_cast<EffectKind>(item->data(Qt::UserRole).toInt());
+        accept();
+      }
+    });
+    btnRow->addWidget(addBtn);
+    col->addLayout(btnRow);
+
+    connect(listWidget_, &QListWidget::itemDoubleClicked, this, [this](QListWidgetItem* item) {
+      if (item != nullptr) {
+        chosenKind_ = static_cast<EffectKind>(item->data(Qt::UserRole).toInt());
+        accept();
+      }
+    });
+    if (listWidget_->count() > 0) listWidget_->setCurrentRow(0);
+  }
+
+  [[nodiscard]] EffectKind chosenKind() const noexcept { return chosenKind_; }
+
+ protected:
+  void mousePressEvent(QMouseEvent* event) override {
+    if (event->button() == Qt::LeftButton && event->position().y() < 36 &&
+        windowHandle() != nullptr) {
+      windowHandle()->startSystemMove();
+      event->accept();
+      return;
+    }
+    QDialog::mousePressEvent(event);
+  }
+
+ private:
+  Theme theme_;
+  QListWidget* listWidget_ = nullptr;
+  EffectKind chosenKind_ = EffectKind::Volume;
+};
+
+// -------------------------------------------------------------------------------------------------
+// ConfirmDeleteDialog — confirmation modal when removing an effect from a track
+// -------------------------------------------------------------------------------------------------
+class ConfirmDeleteDialog : public QDialog {
+ public:
+  ConfirmDeleteDialog(const Theme& theme, const QString& effectName, int trackNum, QWidget* parent = nullptr)
+      : QDialog(parent), theme_(theme) {
+    setWindowTitle(QString::fromStdString(akseq::loc::tr("effect.delete.confirm.title")));
+    setWindowFlags(Qt::Dialog | Qt::FramelessWindowHint);
+    setModal(true);
+    setFixedSize(380, 160);
+    setStyleSheet(theme_.dialogStyleSheet());
+
+    auto* col = new QVBoxLayout(this);
+    col->setContentsMargins(18, 16, 18, 18);
+    col->setSpacing(12);
+
+    auto* topRow = new QHBoxLayout();
+    auto* title = new QLabel(QString::fromStdString(akseq::loc::tr("effect.delete.confirm.title")), this);
+    title->setObjectName(QStringLiteral("dialogHeaderTitle"));
+    topRow->addWidget(title);
+    topRow->addStretch(1);
+    auto* closeBtn = makeModalCloseButton(this);
+    topRow->addWidget(closeBtn);
+    col->addLayout(topRow);
+
+    const QString promptText = QString::fromStdString(akseq::loc::tr(
+        "effect.delete.confirm.prompt",
+        {{"effect", effectName.toStdString()}, {"track", std::to_string(trackNum)}}));
+    auto* prompt = new QLabel(promptText, this);
+    prompt->setWordWrap(true);
+    col->addWidget(prompt);
+    col->addStretch(1);
+
+    auto* btnRow = new QHBoxLayout();
+    btnRow->addStretch(1);
+    auto* cancelBtn = new QPushButton(QStringLiteral("Cancel"), this);
+    connect(cancelBtn, &QPushButton::clicked, this, &QDialog::reject);
+    btnRow->addWidget(cancelBtn);
+
+    auto* deleteBtn = new QPushButton(QStringLiteral("Delete"), this);
+    deleteBtn->setStyleSheet(QStringLiteral(
+        "QPushButton { background: %1; color: #ffffff; border: 1px solid %1; font-weight: bold; }")
+        .arg(theme_.danger.name()));
+    connect(deleteBtn, &QPushButton::clicked, this, &QDialog::accept);
+    btnRow->addWidget(deleteBtn);
+    col->addLayout(btnRow);
+  }
+
+ protected:
+  void mousePressEvent(QMouseEvent* event) override {
+    if (event->button() == Qt::LeftButton && event->position().y() < 36 &&
+        windowHandle() != nullptr) {
+      windowHandle()->startSystemMove();
+      event->accept();
+      return;
+    }
+    QDialog::mousePressEvent(event);
+  }
+
+ private:
+  Theme theme_;
 };
 
 // -------------------------------------------------------------------------------------------------
@@ -3874,18 +4574,50 @@ class RackTabBar : public QTabBar {
 // -------------------------------------------------------------------------------------------------
 
 EffectRackView::EffectRackView(QWidget* parent) : QWidget(parent) {
-  // CONTENT ABOVE, TAB BAR LAST — so "tabs at the bottom" is a LAYOUT fact rather than a paint offset that
-  // can drift away from the bottom.
   auto* layout = new QVBoxLayout(this);
   layout->setContentsMargins(0, 0, 0, 0);
   layout->setSpacing(0);
 
-  // ITEM 6 OF THE 2026-10-20 ROUND: A HEADER BAR FOR THE EFFECT PANE. It is deliberately EMPTY - the user asked
-  // for the bar to exist now ("we do need a header bar for the effect pane.. put one in there and we'll start
-  // filling it with options later"). A real widget, so later options can simply be added to it.
   headerBar_ = new QWidget(this);
-  headerBar_->setFixedHeight(20);
+  headerBar_->setFixedHeight(24);
   headerBar_->setObjectName(QStringLiteral("effectRackHeader"));
+  auto* headerLayout = new QHBoxLayout(headerBar_);
+  headerLayout->setContentsMargins(8, 1, 8, 1);
+  headerLayout->setSpacing(8);
+
+  auto* titleLabel = new QLabel(QStringLiteral("AUTOMATION"), headerBar_);
+  titleLabel->setFont(theme_.uiFont(-3, true));
+  titleLabel->setStyleSheet(QStringLiteral("color: %1;").arg(theme_.textDim.name()));
+  headerLayout->addWidget(titleLabel);
+  headerLayout->addStretch(1);
+
+  snapToNoteBtn_ = new QToolButton(headerBar_);
+  snapToNoteBtn_->setCheckable(true);
+  snapToNoteBtn_->setChecked(snapToNote_);
+  snapToNoteBtn_->setText(QString::fromStdString(akseq::loc::tr("effect.snap.notes")));
+  snapToNoteBtn_->setToolTip(QString::fromStdString(akseq::loc::tr("effect.snap.notes.hint")));
+  snapToNoteBtn_->setFont(theme_.uiFont(-3));
+  snapToNoteBtn_->setStyleSheet(QStringLiteral(
+      "QToolButton { background: %1; color: %2; border: 1px solid %3; border-radius: 2px; padding: 1px 6px; font-weight: bold; }"
+      "QToolButton:checked { background: %4; color: #ffffff; border: 1px solid %4; }")
+      .arg(theme_.controlBg.name(), theme_.textPrimary.name(), theme_.border.name(), theme_.accent.name()));
+  connect(snapToNoteBtn_, &QToolButton::toggled, this, [this](bool on) {
+    setSnapToNote(on);
+  });
+  headerLayout->addWidget(snapToNoteBtn_);
+
+  snapGridCombo_ = new QComboBox(headerBar_);
+  snapGridCombo_->setFont(theme_.uiFont(-3));
+  snapGridCombo_->addItem(QStringLiteral("Grid: Off"), 0);
+  snapGridCombo_->addItem(QStringLiteral("Grid: 1/16"), 12);
+  snapGridCombo_->addItem(QStringLiteral("Grid: 1/8"), 24);
+  snapGridCombo_->addItem(QStringLiteral("Grid: 1/4 (Beat)"), 48);
+  snapGridCombo_->addItem(QStringLiteral("Grid: Bar"), 192);
+  connect(snapGridCombo_, QOverload<int>::of(&QComboBox::currentIndexChanged), this, [this]() {
+    const int gridTicks = snapGridCombo_->currentData().toInt();
+    setGridSnapTicks(gridTicks);
+  });
+  headerLayout->addWidget(snapGridCombo_);
   layout->addWidget(headerBar_, 0);
 
   stack_ = new QStackedWidget(this);
@@ -3896,12 +4628,29 @@ EffectRackView::EffectRackView(QWidget* parent) : QWidget(parent) {
   tabs_->setDrawBase(false);
   tabs_->setUsesScrollButtons(true);
 
-  // Bottom row contains the tab strip and the Cakewalk zoom widget.
+  auto* rackTabs = static_cast<RackTabBar*>(tabs_);
+  rackTabs->setContextMenuCallback([this](int tabIdx, const QPoint& /*globalPos*/) {
+    confirmDeleteEffectTab(tabIdx);
+  });
+
+  // Bottom row contains the tab strip, the '+' add-tab button, and the zoom widget.
   auto* bottomRow = new QWidget(this);
   auto* bottomLayout = new QHBoxLayout(bottomRow);
   bottomLayout->setContentsMargins(4, 1, 4, 1);
   bottomLayout->setSpacing(4);
   bottomLayout->addWidget(tabs_, 1);
+
+  addTabBtn_ = new QToolButton(bottomRow);
+  addTabBtn_->setText(QStringLiteral("+"));
+  addTabBtn_->setToolTip(QString::fromStdString(akseq::loc::tr("effect.add.tab.hint")));
+  addTabBtn_->setFixedSize(20, 20);
+  addTabBtn_->setFont(theme_.uiFont(-1, true));
+  addTabBtn_->setStyleSheet(QStringLiteral(
+      "QToolButton { background: %1; color: %2; border: 1px solid %3; border-radius: 2px; font-weight: bold; padding: 0px; }"
+      "QToolButton:hover { background: %4; color: #ffffff; border-color: %4; }")
+      .arg(theme_.controlBg.name(), theme_.textPrimary.name(), theme_.border.name(), theme_.accent.name()));
+  connect(addTabBtn_, &QToolButton::clicked, this, &EffectRackView::openAddEffectDialog);
+  bottomLayout->addWidget(addTabBtn_);
 
   vZoomWidget_ = new CakewalkZoomWidget(Qt::Horizontal, bottomRow);
   vZoomWidget_->setTheme(theme_);
@@ -4227,7 +4976,12 @@ void EffectRackView::rebuildTabs() {
 
   // EVERY page gets the current program names (a tab opened later must have them too).
   for (LaneCanvas* page : pages_) {
-    if (page != nullptr) page->setProgramLabels(programLabels_);
+    if (page != nullptr) {
+      page->setProgramLabels(programLabels_);
+      page->setRackView(this);
+      page->setSnapToNote(snapToNote_);
+      page->setGridSnapTicks(gridSnapTicks_);
+    }
   }
 
   const int index = std::clamp(keep, 0, std::max(0, tabs_->count() - 1));
@@ -4239,6 +4993,65 @@ void EffectRackView::rebuildTabs() {
     rackTabs->setTheme(theme_);
   }
   lastPaintMs_ = 0.0;
+}
+
+void EffectRackView::setSnapToNote(bool on) {
+  snapToNote_ = on;
+  if (snapToNoteBtn_ != nullptr && snapToNoteBtn_->isChecked() != on) {
+    snapToNoteBtn_->setChecked(on);
+  }
+  for (LaneCanvas* page : pages_) {
+    if (page != nullptr) page->setSnapToNote(on);
+  }
+}
+
+void EffectRackView::setGridSnapTicks(int ticks) {
+  gridSnapTicks_ = ticks;
+  for (LaneCanvas* page : pages_) {
+    if (page != nullptr) page->setGridSnapTicks(ticks);
+  }
+}
+
+void EffectRackView::openAddEffectDialog() {
+  if (track_ < 0) return;
+  AddEffectDialog dlg(theme_, effectNameFamily_, kinds_, this);
+  if (dlg.exec() == QDialog::Accepted) {
+    openEffectDirect(dlg.chosenKind());
+  }
+}
+
+void EffectRackView::openEffectDirect(EffectKind kind) {
+  if (track_ < 0) return;
+  for (std::size_t i = 0; i < kinds_.size(); ++i) {
+    if (kinds_[i] == kind) {
+      selectTab(static_cast<int>(i) + 3);
+      return;
+    }
+  }
+  emit effectAddRequested(kind);
+}
+
+void EffectRackView::confirmDeleteEffectTab(int tabIndex) {
+  const int effectIdx = tabIndex - 3;
+  if (effectIdx < 0 || effectIdx >= static_cast<int>(kinds_.size())) return;
+  const EffectKind kind = kinds_[static_cast<std::size_t>(effectIdx)];
+  const QString name = QString::fromLatin1(akseq::edit::effectKindName(kind, effectNameFamily_));
+
+  QMenu menu(this);
+  menu.setStyleSheet(theme_.dialogStyleSheet());
+  auto* delAction = menu.addAction(QStringLiteral("Delete %1 Tab...").arg(name));
+  QPoint mousePos = QCursor::pos();
+  auto* picked = menu.exec(mousePos);
+  if (picked == delAction) {
+    ConfirmDeleteDialog dlg(theme_, name, track_ + 1, this);
+    if (dlg.exec() == QDialog::Accepted) {
+      emit effectDeleteRequested(kind);
+    }
+  }
+}
+
+void EffectRackView::setReverbTypeRequested(int type) {
+  emit reverbTypeChanged(type);
 }
 
 bool EffectRackView::verticalButtonsReady() const {

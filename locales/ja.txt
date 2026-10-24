@@ -897,6 +897,7 @@ undo.label.selected = 音符を選択: トラック {track} イベント {event}
 undo.label.rackMove = エフェクトノードを移動
 undo.label.rackDelete = エフェクトノードを削除
 undo.label.rackValue = エフェクトノードの値を設定
+undo.label.rackInsert = エフェクトノードを挿入
 #. W（ライト）ボタンのバッジ。M / S と並ぶ 1 文字だが、描画側のリテラルではなくカタログで解決する。
 arrangement.write.badge = W
 #. W ボタンのステータス表示。オフの間はミキサー操作が曲に書き込まれず、オンのときだけ
@@ -1089,6 +1090,7 @@ effect.page.adsrRail = ADSR 編集: 8つのエンベロープフィールドを�
 #. エフェクトタブ左列はフォームになりました: 選択ノードが持つパラメータごとにラベル付きのコントロールが
 #. 並びます。値はモデル自身の数値です (書式の識別子は他の場所と同じく翻訳しません)。
 effect.edit.tick = ティック
+effect.edit.position = 位置 (M:B:T)
 effect.edit.value = 値
 effect.edit.target = 目標
 effect.edit.length = 長さ
@@ -1113,6 +1115,14 @@ effect.edit.adsrDecay = ディケイレート
 effect.edit.adsrSustainLevel = サステインレベル
 effect.edit.adsrSustainRate = サステインレート
 effect.edit.adsrRelease = リリースレート
+effect.add.tab.hint = このトラックにエフェクトレーンを追加...
+effect.add.dialog.title = エフェクトレーンの追加
+effect.add.dialog.prompt = 現在のドライバで対応しているエフェクトを選択:
+effect.delete.tab = エフェクトタブを削除
+effect.delete.confirm.title = エフェクトの削除
+effect.delete.confirm.prompt = トラック {track} から {effect} を削除してもよろしいですか？関連するすべてのイベントが削除されます。
+effect.snap.notes = ノートにスナップ
+effect.snap.notes.hint = オートメーションノードをこのトラックのノート発音位置に直接スナップ
 # --- ON/OFF エフェクト左ペインの図の説明 (2026-10-20) ------------------------------------------------
 effect.switch.slur.name = スラー
 effect.switch.slur.explain = 次のノートを前のノートに結びます。2音目はアタックし直さず、2音が1つの伸ばした音として鳴ります。

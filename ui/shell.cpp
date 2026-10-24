@@ -2458,6 +2458,16 @@ void MainWindow::buildUi() {
   rack_->setNodeEditHandler([this](const akseq::ui::RackNodeEdit& edit) {
     return applyRackNodeEdit(edit);
   });
+  connect(rack_, &EffectRackView::effectAddRequested, this, [this](akseq::edit::EffectKind kind) {
+    addEffectToTrack(selectedTrack(), kind);
+  });
+  connect(rack_, &EffectRackView::effectDeleteRequested, this, [this](akseq::edit::EffectKind kind) {
+    deleteEffectFromTrack(selectedTrack(), kind);
+  });
+  connect(rack_, &EffectRackView::reverbTypeChanged, this, [this](int type) {
+    seq_.reverbType = type;
+    applyModelChange("Change Reverb Preset");
+  });
   // THE ZOOM CONTROLS GO THROUGH THE ONE AXIS, not through a second scale of the rack's own. A zoom that
   // changed only the rack's drawing would make the three panes disagree about where a bar line is.
   connect(arrangement_, &ArrangementView::horizontalZoomRequested, this, [this](double factor) {
@@ -5157,7 +5167,9 @@ bool MainWindow::applyRackNodeEdit(const akseq::ui::RackNodeEdit& edit) {
     statusBar()->showMessage(uiText("status.nodeedit.refused", {{"detail", detail.toStdString()}}));
     return false;
   };
-  if (edit.offsets.empty()) return refuse(QStringLiteral("no node"));
+  if (edit.offsets.empty() && edit.action != RackNodeEdit::Action::Insert) {
+    return refuse(QStringLiteral("no node"));
+  }
   if (edit.track < 0 || edit.track >= static_cast<int>(seq_.tracks.size())) {
     return refuse(QStringLiteral("no such track"));
   }
@@ -5200,10 +5212,164 @@ bool MainWindow::applyRackNodeEdit(const akseq::ui::RackNodeEdit& edit) {
       labelKey = "undo.label.rackValue";
       break;
     }
+    case RackNodeEdit::Action::Insert: {
+      const auto& events = seq_.tracks[track].events;
+      std::size_t insertIndex = events.size();
+      for (std::size_t i = 0; i < events.size(); ++i) {
+        if (events[i].tick >= edit.targetTick) {
+          insertIndex = i;
+          break;
+        }
+      }
+      auto result = akseq::edit::insertControlEventBytes(
+          seq_, track, insertIndex, edit.opcode, edit.operands, edit.mnemonic.c_str(), &shifts);
+      ok = result.ok();
+      labelKey = "undo.label.rackInsert";
+      break;
+    }
   }
   if (!ok) return refuse(QStringLiteral("the model refused the edit"));
   applyModelChange(uiText(labelKey).toStdString().c_str(), std::move(shifts));
   return true;
+}
+
+void MainWindow::addEffectToTrack(int track, akseq::edit::EffectKind kind) {
+  if (track < 0 || track >= static_cast<int>(seq_.tracks.size())) return;
+  const auto family = akseq::config::akaoVersionFamily(this->runningDriver().akaoVersion);
+  const bool isSnes = (family == akseq::config::AkaoVersionFamily::Snes);
+  std::uint8_t opcode = 0;
+  std::vector<std::uint8_t> operands;
+  const char* mnemonic = "Control";
+
+  switch (kind) {
+    case akseq::edit::EffectKind::Volume:
+      opcode = 0xE0;
+      operands = {127};
+      mnemonic = "Expression";
+      break;
+    case akseq::edit::EffectKind::Pan:
+      opcode = isSnes ? 0xC6 : 0xAA;
+      operands = {64};
+      mnemonic = "Pan";
+      break;
+    case akseq::edit::EffectKind::PitchWheel:
+      opcode = 0xCA;
+      operands = {0};
+      mnemonic = "PitchBend";
+      break;
+    case akseq::edit::EffectKind::ReverbDepth:
+      if (isSnes) {
+        opcode = 0xD4;
+        mnemonic = "EchoOn";
+      } else {
+        opcode = 0xEA;
+        operands = {40};
+        mnemonic = "ReverbDepth";
+      }
+      break;
+    case akseq::edit::EffectKind::VibratoDepth:
+      opcode = 0xB4;
+      operands = {0, 32, 0};
+      mnemonic = "VibratoDepth";
+      break;
+    case akseq::edit::EffectKind::TremoloDepth:
+      opcode = 0xB8;
+      operands = {0, 32, 0};
+      mnemonic = "TremoloDepth";
+      break;
+    case akseq::edit::EffectKind::Noise:
+      opcode = 0xAC;
+      operands = {16};
+      mnemonic = "Noise";
+      break;
+    case akseq::edit::EffectKind::Slur:
+      opcode = 0xC2;
+      mnemonic = "SlurOn";
+      break;
+    case akseq::edit::EffectKind::Legato:
+      opcode = 0xC4;
+      mnemonic = "LegatoOn";
+      break;
+    case akseq::edit::EffectKind::Sustaining:
+      opcode = 0xBE;
+      mnemonic = "SustainingOn";
+      break;
+    case akseq::edit::EffectKind::Adsr:
+      opcode = 0xDD;
+      operands = {64};
+      mnemonic = "AdsrAttackRate";
+      break;
+    default:
+      return;
+  }
+
+  std::vector<akseq::edit::Shift> shifts;
+  auto result = akseq::edit::insertControlEventBytes(
+      seq_, static_cast<std::size_t>(track), 0, opcode, operands, mnemonic, &shifts);
+  if (result.ok()) {
+    applyModelChange("Insert Effect", std::move(shifts));
+  }
+}
+
+void MainWindow::deleteEffectFromTrack(int track, akseq::edit::EffectKind kind) {
+  if (track < 0 || track >= static_cast<int>(seq_.tracks.size())) return;
+  auto& trk = seq_.tracks[static_cast<std::size_t>(track)];
+
+  std::vector<std::size_t> indicesToDelete;
+  for (std::size_t i = 0; i < trk.events.size(); ++i) {
+    const auto& ev = trk.events[i];
+    if (ev.category == akseq::codec::akao::Category::Note) continue;
+    bool match = false;
+    switch (kind) {
+      case akseq::edit::EffectKind::Volume:
+        match = (ev.opcode == 0xE0 || ev.opcode == 0xA3 || ev.opcode == 0xA8);
+        break;
+      case akseq::edit::EffectKind::Pan:
+        match = (ev.opcode == 0xC6 || ev.opcode == 0xAA || ev.opcode == 0xE1 || (ev.opcode >= 0xBC && ev.opcode <= 0xBF));
+        break;
+      case akseq::edit::EffectKind::PitchWheel:
+        match = (ev.opcode == 0xCA || ev.opcode == 0x5C);
+        break;
+      case akseq::edit::EffectKind::ReverbDepth:
+        match = (ev.opcode == 0xEA || ev.opcode == 0xD4 || ev.opcode == 0xD5);
+        break;
+      case akseq::edit::EffectKind::VibratoDepth:
+        match = (ev.opcode >= 0xB4 && ev.opcode <= 0xB7);
+        break;
+      case akseq::edit::EffectKind::TremoloDepth:
+        match = (ev.opcode >= 0xB8 && ev.opcode <= 0xBB);
+        break;
+      case akseq::edit::EffectKind::Noise:
+        match = (ev.opcode == 0xAC || ev.opcode == 0xAD);
+        break;
+      case akseq::edit::EffectKind::Slur:
+        match = (ev.opcode == 0xC2 || ev.opcode == 0xC3);
+        break;
+      case akseq::edit::EffectKind::Legato:
+        match = (ev.opcode == 0xC4 || ev.opcode == 0xC5);
+        break;
+      case akseq::edit::EffectKind::Sustaining:
+        match = (ev.opcode == 0xBE || ev.opcode == 0xBF);
+        break;
+      case akseq::edit::EffectKind::Adsr:
+        match = (ev.opcode >= 0xDD && ev.opcode <= 0xE0) || (ev.opcode >= 0xEB && ev.opcode <= 0xEE);
+        break;
+      default:
+        break;
+    }
+    if (match) indicesToDelete.push_back(i);
+  }
+
+  if (indicesToDelete.empty()) return;
+
+  std::vector<akseq::edit::Shift> shifts;
+  for (auto it = indicesToDelete.rbegin(); it != indicesToDelete.rend(); ++it) {
+    if (*it < trk.events.size()) {
+      auto r = akseq::edit::deleteControlEvent(seq_, static_cast<std::size_t>(track), trk.events[*it].offset, &shifts);
+      (void)r;
+    }
+  }
+  applyModelChange("Delete Effect", std::move(shifts));
 }
 
 void MainWindow::refreshEditActions() {
