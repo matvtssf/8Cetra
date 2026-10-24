@@ -28,11 +28,11 @@ was wrong by a constant 413.6 cents.
 block holds KON=`0x80` pending on voice 7 with SRCN=2, PITCH=`0x1B76` (7,030), GAIN mode. A from-t0 probe (no
 transient discard) shows the pending KON is this effect's note: voice 7 is the only voice that ever sounds,
 dp `$8E`=`0x00`, dp `$20`=`0x3306` (the stream's End byte). The pitch series is an arithmetic sequence in the
-**register**: 8,348 → 9,666 → 10,984 → 12,302 → 13,620 (+1,318 per driver tick); the saved 7,030 is one tick
-into the slide. Extrapolated back, the note starts at 5,712 — and 5,716 is exactly slot 2's measured tuning
-word (unity 71, −23 cents) at key 77, so the decoded note is right. The user's reference WAV starts at the
-hardware's *second* tick (its first ~10 ms are missing), which is why a naive comparison made the whole effect
-look sharper than the note.
+**register**: 7,030 → 8,348 → 9,666 → 10,984 → 12,302 → 13,620 (+1,318 per driver tick). 5,716 is exactly
+slot 2's measured tuning word (unity 71, −23 cents) at key 77, so 5,716 is the note's own BASE and the saved
+7,030 is the base plus **one slide step**: the effect player has already advanced the slide once when it keys
+the note on. (The first version of this section read 7,030 as a capture artefact and treated 5,712 as the
+start; the third defect below corrects that.)
 
 **The defect, measured in the app.** The CT resident-SFX bank applied the cartridge's `$1F00` tuning word as
 `unityKey`/`fineTuneCents` with **no stored-rate fold**. The registers then match the hardware (the word law and
@@ -78,6 +78,27 @@ sequences keep the old ramp byte-identically. **Verified in the canonical binary
 1397.2 / 1721.5 / 2041.6 / 2368.9 / 2683.4 / 3014.8 Hz against hardware-derived expectations
 1392–1394 / 1717.7 / 2039.7 / 2361.7 / 2683.8 / 3005.8 Hz (+6.5 to −0.2 cents; the old build was −158 cents at
 tick 1); WAVs and the analysis script are in `scratch/lead/`.
+
+**The third defect (2026-10-23, round 5): the effect's first audible pitch is one slide step in.** The user
+still heard the Cursor "pitched downward" after the stored-rate fold, and said the WAV and the SPC both show
+the right pitch. They were right, and the missing fact was the oracle's saved state: the app's note-on was
+5,716 (the note's base) while `00.spc` saves PITCH 7,030 with KON pending and the from-t0 capture's first
+audible value is 7,030 — the base plus exactly one step of the effect's `$C8 (12,+24)` register slide. The app
+therefore played the first ~10.4 ms tick of a ~70 ms effect about **3.6 semitones flat** and then caught up
+(its end already matched, which is why the earlier per-tick comparison from tick 1 missed it). The fix is a
+model fact, not a tuning guess: `Sequence::snesSfxFirstSlideAtKeyOn`, set only by the CT resident-SFX decoder
+(`ctDecodeRomSoundEffect`), and the Player's `0xA4` additive AND driver-slide branches turn the series' first
+entry into the note-on's pitch reset value and slide the remaining steps one tick earlier. **Verified in the
+canonical shell** (MCP render, 00.spc's effect row): the first `PitchSlide` cue now lands on frame 0 with
+value 58 (the bare transpose 0 before), the written registers are 8,951 / 10,606 / 12,298 / 13,954 / 15,663 /
+17,329 app units = 7,049 / 8,352 / 9,685 / 10,989 / 12,334 / 13,646 hardware-equivalent against the oracle's
+7,030 / 8,348 / 9,666 / 10,984 / 12,302 / 13,620 (≤5 cents), and the rendered per-tick f0 is
+1,718.8 / 2,031.2 / 2,359.4 / 2,687.5 / 3,000.0 / 3,328.1 Hz against the user's reference WAV
+1,734.4 / 2,062.5 / 2,375.0 / 2,703.1 / 3,015.6 / 3,328.1 Hz (≤26 cents; tick 0 was 1,395 Hz = −370 cents
+before). The rule is the effect player's, not Cursor's: all four slide sites in `slide_law.json` start at
+step 1 (00: 7,030; 5E: 273 after p0 267.6; 4F: 4,269 after p0 4,282; B3: 1,099 after p0 608).
+`tests/ct_sfx_samples.cpp` gains 8 checks (decode flag, driver-slide record, first cue frame/value, plus a
+CONTROL that fails without the flag and would fail if the Player branch were removed).
 
 ---
 

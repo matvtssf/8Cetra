@@ -2011,3 +2011,17 @@ comparison was a written-pitch RANGE over a window (694 vs 1,031 cents p-p), whi
 vibrato swing, so the difference is not attributable from that data; a dedicated single-note capture is the
 probe. No code changed in round 4; the shipped package
 (`dist/8Cetra-7a1e7aa-win64.zip`) already contains the Lavos fix and was verified with the packaged exe.
+
+**Round 5: the Cursor effect's remaining "pitched downward" is fixed — the effect player applies the first
+slide step at key-on.** The user heard it after the stored-rate fold and was right: `00.spc` saves PITCH 7,030
+with KON pending, while the decoded note's own base is 5,716, and 7,030 − 5,716 is exactly one step of the
+effect's `$C8 (12,+24)` register slide — so the first audible pitch is step 1, not the base. The app started at
+the base (≈3.6 semitones flat for the first 10.4 ms of a ~70 ms effect) and caught up, which is why the earlier
+per-tick check from tick 1 missed it. Fix: `Sequence::snesSfxFirstSlideAtKeyOn` (set only by the CT resident-SFX
+decoder) + the Player's `0xA4` additive and driver-slide branches pre-step the series on the note-on frame.
+Verified in the canonical shell: first cue frame 0 value 58 (was 0), written registers 8,951..17,329 app units =
+7,049..13,646 hardware-equivalent vs oracle 7,030..13,620 (≤5 cents), rendered per-tick f0
+1,718.8/2,031.2/2,359.4/2,687.5/3,000.0/3,328.1 Hz vs the user's reference 1,734.4/2,062.5/2,375.0/2,703.1/
+3,015.6/3,328.1 (≤26 cents; tick 0 was 1,395 Hz = −370 cents before). All four measured CT slide sites start at
+step 1, so the rule is the effect player's. `tests/ct_sfx_samples.cpp` +8 checks incl. a pre-fix control.
+Details: docs/135 §1.
