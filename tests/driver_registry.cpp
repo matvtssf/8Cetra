@@ -200,7 +200,7 @@ int main() {
       if (label != psx && label != snes && label != "PS2") onlyKnown = false;
       if (label == psx) ++labelCount;
     }
-    // TWELVE OF SEVENTEEN DRIVERS TAKE THE PSX WORD: ff7/ff8/ff9 share the PlayStation account,
+    // THIRTEEN OF EIGHTEEN DRIVERS TAKE THE PSX WORD: ff7/ff8/ff9 share the PlayStation account,
     // ff4/ff5/ff6/ct the SNES one, and ff1/ff2/ff3 (whose 64 KiB-and-less budget is "not
     // established") fall on the SNES side rather than inventing a fourth word. The three NDS rows
     // sit on the PlayStation side and that is a measured choice, not a conflation: a DS has NO
@@ -210,10 +210,15 @@ int main() {
     // budget being drawn (docs/121 §5.4). The ffx row is the exception that PROVES the rule: its
     // 2 MB budget would read "PSX" by the old floor test, but the pane draws SPU2 numbers (48
     // voices, 2 MB) and the user reported the mislabel, so it says "PS2".
+    //
+    // IMPULSE TRACKER JOINS THE PLAYSTATION SIDE FOR THE SAME REASON AS THE NDS ROWS (docs/138, the
+    // `it` registry row's comment): a PC tracker has no sample-RAM figure at all, this build transcodes
+    // the module's samples to PSX ADPCM and uploads them into SPU ARAM, and the pane is drawing
+    // PlayStation bytes. Its 64-track/64-channel budget is the SOURCE's and does not change the label.
     Check(onlyKnown, "every driver's chip label is one of exactly three strings");
-    Check(labelCount == 12,
-          "the twelve PS1-budget drivers take the PSX label (FF7/8/9 + the four non-AKAO sources + "
-          "xgpsx + the four NDS rows) and ffx is NOT among them");
+    Check(labelCount == 13,
+          "the thirteen PS1-budget drivers take the PSX label (FF7/8/9 + the four non-AKAO sources + "
+          "xgpsx + the four NDS rows + `it`) and ffx is NOT among them");
     // AND WHAT A SESSION ACTUALLY SHOWS. The SNES card in the Open modal imports an FF4 song and stamps
     // `driverId_ = "ff4"` for PROVENANCE, but the song PLAYS through the FF7 engine, so the pane must draw
     // PlayStation numbers and say PSX. That is the whole point of the user's complaint quoted above: the

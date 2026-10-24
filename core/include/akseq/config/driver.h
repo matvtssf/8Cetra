@@ -147,6 +147,17 @@ enum class AkaoVersion : std::uint8_t {
   // N-SPC above: its imported songs carry the model with `SourceDriver::SuzukiSnes` bytes, and each
   // game targets its own pending native writer rather than ff7.
   SuzukiSnes = 43,
+  // IMPULSE TRACKER (2026-10-24, docs/138): Jeffrey Lim's PC tracker, the format the user asked for by
+  // name ("we need to start supporting impulse tracker files"). NOT an AKAO version in either series and
+  // not a console system at all: IT is a software mixer on a PC, so its "hardware" is 64 mixer channels
+  // with no fixed sample RAM. Family None, so every AKAO capability comparison (legato, multisample)
+  // answers None and no claim leaks. It is BOTH a source and a target: the import maps a module into the
+  // FF7-shaped model (through the same `ppqn`/tempo law every other imported source uses) and the
+  // `it` output writer turns the model back into a module, so the same-id target rule points an IT
+  // session at its own writer. The PLAYBACK path is the PlayStation SPU like every non-PSX source: the
+  // module's samples are transcoded to PSX ADPCM and uploaded to SPU ARAM, which is why the registry row's
+  // budget carries the PSX figures (the NDS rows' precedent).
+  ImpulseTracker = 44,
 };
 
 // WHICH VERSION SERIES A VALUE BELONGS TO. One predicate, so the range comparisons below cannot silently
@@ -182,8 +193,9 @@ enum class AkaoVersionFamily : std::uint8_t {
     case AkaoVersion::SquarePs2:
     case AkaoVersion::NinSpcSpc700:
     case AkaoVersion::SuzukiSnes:
-      // Not AKAO at all (docs/100-105, docs/118, docs/121, docs/123, docs/134): their imported
-      // songs carry their own source bytes, so the family predicate answers None and no AKAO
+    case AkaoVersion::ImpulseTracker:
+      // Not AKAO at all (docs/100-105, docs/118, docs/121, docs/123, docs/134, docs/138): their
+      // imported songs carry their own source bytes, so the family predicate answers None and no AKAO
       // capability comparison can accidentally treat them as AKAO.
       return AkaoVersionFamily::None;
     case AkaoVersion::Unknown:
@@ -615,6 +627,37 @@ inline constexpr MusicSystemDriver kDrivers[] = {
     // FF7's PlayStation figures, exactly the reason the named rows exist.
     {"nds", "driver.title.nds", AkaoVersion::NdsSdat, DriverStatus::Current,
      ChannelAllocation::OneToOne, {16, 512u * 1024u, 16}, false, false, false, false},
+
+    // IMPULSE TRACKER (.it) — THE PC TRACKER LINE (2026-10-24, docs/138). The user's request: "we need to
+    // start supporting impulse tracker files", with the requirements that it is an input AND output
+    // driver, that it carries 64 tracks, that vibrato/tremolo LFOs are translated, that volume/pitch
+    // envelopes are baked into the sequence, that every sample lands in the sample list and every
+    // instrument that uses them in the instrument list, that per-note Velocity arrives for IT (the model's
+    // Materia velocity extension, already implemented in `edit/effect_lanes.h`), and that it uses no
+    // reverb.
+    //
+    // IT IS `Current` AND THE STATUS IS EARNED: this build has an input reader (`codec::it::readItFile` +
+    // `codec::it::importIt`) and an output writer (`codec::it::writeItFile`), both registered through the
+    // plugin contract below, and both verified against the user's own 469-module corpus and by
+    // write -> read -> import round trips.
+    //
+    // WHY THE BUDGET IS THE PLAYSTATION'S AND NOT THE PC'S. Impulse Tracker is a software mixer: on a
+    // 1990s PC it sounds all 64 of its channels with no sample-RAM ceiling at all, so there is no true
+    // hardware figure to print for it. This build plays an imported IT song the way it plays every other
+    // non-PlayStation source (the NDS rows' precedent, docs/121): the module's samples are transcoded to
+    // PlayStation ADPCM and uploaded into SPU ARAM, and the Player mixes through the PS1's 24 voices with
+    // its dynamic allocator (`LowestPriority`, because 64 tracks are written over 24 voices). So the
+    // numbers a user reads are the numbers of the thing doing the playing: 512 KiB of sample RAM and the
+    // SPU's voice count, while `maxTracks` is IT's own 64-channel ceiling — the number the sequence
+    // really needs. `channels` (64) is the tracker's OWN channel budget, the number the Song Info and the
+    // New Song dialog show; the VU pane still draws the emulated hardware's voices.
+    //
+    // AKAO VERSION: `ImpulseTracker`, family None. `legatoMode`/`multisample` are FALSE because IT has
+    // neither mechanism: an IT note's length is the row span until the next note/off, and an instrument's
+    // key map is a transpose table, not a key-split multisample. The registry's compile-time checks
+    // therefore cannot let an AKAO capability claim leak out of this row.
+    {"it", "driver.title.it", AkaoVersion::ImpulseTracker, DriverStatus::Current,
+     ChannelAllocation::LowestPriority, {64, 512u * 1024u, 64}, false, false},
 };
 
 // The driver this build implements. Named once, so the fallback cannot differ between the New Song
@@ -719,6 +762,7 @@ inline constexpr std::string_view kDefaultDriverId = "ff7";
     case AkaoVersion::SquarePs2: return "SQUARE PS2 (FFX)";
     case AkaoVersion::NinSpcSpc700: return "NINTENDO SPC700 (N-SPC)";
     case AkaoVersion::SuzukiSnes: return "SUZUKI SPC700";
+    case AkaoVersion::ImpulseTracker: return "IMPULSE TRACKER IT2";
     case AkaoVersion::Unknown: break;
   }
   return "unknown";
@@ -753,11 +797,11 @@ inline constexpr std::string_view kDefaultDriverId = "ff7";
     case AkaoVersion::SquarePs2: return "SQUARE PS2 (FFX)";
     case AkaoVersion::NinSpcSpc700: return "NINTENDO SPC700 (N-SPC)";
     case AkaoVersion::SuzukiSnes: return "SUZUKI SPC700";
+    case AkaoVersion::ImpulseTracker: return "IMPULSE TRACKER IT2";
     case AkaoVersion::Unknown: break;
   }
   return "unknown";
 }
-
 // ---------------------------------------------------------------------------------------------
 // THE SOURCE-ONLY PLAYSTATION SYSTEMS' DEFAULT OUTPUT TARGET (docs/86, docs/104 §6.3)
 // ---------------------------------------------------------------------------------------------
@@ -806,6 +850,10 @@ inline constexpr SourceOutputTarget kSourceOutputTargets[] = {
     // RADICAL DREAMERS (docs/137): same-id already answers from the registered `rd` writer; the row
     // makes the "an RD session never falls back to ff7" contract visible as DATA in this table too.
     {"rd", "rd"},
+    // IMPULSE TRACKER (docs/138): the user's "input / output driver" requirement. The same-id rule
+    // answers from the registered `it` writer; the row states it as data as well, so an IT session can
+    // never silently fall back to ff7 (which cannot express 64 tracks or IT's baked automation).
+    {"it", "it"},
 };
 
 [[nodiscard]] constexpr std::string_view preferredOutputTargetForSource(

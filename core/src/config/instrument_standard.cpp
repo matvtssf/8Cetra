@@ -444,6 +444,41 @@ constexpr DriverInstrumentProfile kSd3 = makeProfile("sd3", false, kMelodicSuzuk
 constexpr DriverInstrumentProfile kSmrpg =
     makeProfile("smrpg", false, kMelodicSuzukiSnes, kMelodicSuzukiSnes);
 
+// ---- IMPULSE TRACKER: THE PC TRACKER (2026-10-24, docs/138) ---------------------------------------
+//
+// IT is the first row in this table that is NOT a console music system: a software mixer on a PC. Its
+// instrument data is rich — a 120-key map to samples, a global/default volume and pan, and three
+// multi-point envelopes — but this build does not PLAY an IT instrument directly: the import bakes every
+// one of those fields into the canonical sequence (docs/140), and the `.it` writer re-expresses the baked
+// model (docs/141). So every row is `SequenceEvent` (a declaration of what the import bakes), the
+// envelope fields name the volume envelope's segments, KeySplit is the per-note 0xA1 program that selects
+// the key map's sample, and `streamWritable` stays false: the writer produces a MODULE from the canonical
+// model, not a native instrument stream the bake could write into. Reverb is `Unsupported` for the user's
+// own reason — "No reverb is used in Impulse Tracker" — and the import emits no send, so a session reads
+// dry rather than showing a leftover preset.
+//
+// The melodic and drum rows are identical because IT draws no distinction at the instrument level: a
+// percussion instrument is just an instrument whose key map happens to be a kit, and the same baked
+// volume/pan/envelope/program law applies to it.
+constexpr DriverInstrumentProfile kIt = makeProfile(
+    "it", false,
+    Methods{baked("0xA3/0xA8 Volume baked from the volume column + envelope + channel/global volume"),
+            baked("0xAA/0xAB Pan baked from the pan envelope + Xxx / Pxy effect"),
+            unsupportedWith("Impulse Tracker has no reverb unit: the import is dry (no 0xC2 send)"),
+            baked("0xAD AttackRate baked from the volume envelope's attack segment"),
+            baked("0xB1 SustainRate baked from the volume envelope's sustain segment"),
+            baked("0xBB SustainMode baked from the envelope's sustain flag"),
+            baked("0xB2 ReleaseRate baked from the volume envelope's release segment"),
+            baked("0xA1 ProgramChange per key-map region / octave copy")},
+    Methods{baked("0xA3/0xA8 Volume baked from the volume column + envelope + channel/global volume"),
+            baked("0xAA/0xAB Pan baked from the pan envelope + Xxx / Pxy effect"),
+            unsupportedWith("Impulse Tracker has no reverb unit: the import is dry (no 0xC2 send)"),
+            baked("0xAD AttackRate baked from the volume envelope's attack segment"),
+            baked("0xB1 SustainRate baked from the volume envelope's sustain segment"),
+            baked("0xBB SustainMode baked from the envelope's sustain flag"),
+            baked("0xB2 ReleaseRate baked from the volume envelope's release segment"),
+            baked("0xA1 ProgramChange per key-map region / octave copy")});
+
 // The table, in the registry's own order (ff7, ff8, ff9, ff1..ff6, then the two PlayStation non-AKAO
 // systems and their per-game rows). Order is data so a caller that lists drivers and their profiles
 // cannot put them in two different orders.
@@ -452,7 +487,7 @@ constexpr DriverInstrumentProfile kProfiles[] = {kFf7,    kFf8,     kFf9,    kFf
                                                  kRd,     kFf5Psx,  kFf1Psx, kFf6Psx, kCtPsx,
                                                  kXgPsx,  kFfx,     kCtDs,   kFf3Ds,  kFf4Ds,
                                                  kNds,    kActraiser, kActraiser2, kSmw,
-                                                 kSd2,    kSd3,     kSmrpg};
+                                                 kSd2,    kSd3,     kSmrpg,  kIt};
 
 constexpr const DriverInstrumentProfile* findProfile(std::string_view id) noexcept {
   for (const DriverInstrumentProfile& profile : kProfiles) {

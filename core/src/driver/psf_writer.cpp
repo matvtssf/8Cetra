@@ -144,6 +144,13 @@ base::Result<PsfWriteResult> writePsf(const PsfWriteRequest& request) {
       return fail(Code::UnsupportedValue,
                   "writePsf: an SpcSnapshot output is written by the SPC export path, not as a PSF");
 
+    case OutputForm::ModuleFile:
+      // A standalone module (.it) is not a PSF either: the bytes ARE the file (docs/138), and the shell's
+      // module-export path writes them verbatim. Same refusal as SpcSnapshot, for the same reason — a
+      // PSF header around module bytes is a file that looks valid and plays nothing.
+      return fail(Code::UnsupportedValue,
+                  "writePsf: a ModuleFile output is written by the module export path, not as a PSF");
+
     case OutputForm::Psf2Container: {
       // The ffx writer's bytes already ARE the complete .minipsf2 (docs/122 §122.2.8): a PSF2
       // header + reserved-area filesystem + tags. Same pass-through contract as SpcSnapshot,

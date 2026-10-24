@@ -25,6 +25,8 @@
 #include "akseq/base/error.h"
 #include "akseq/codec/akao/akao_seq.h"
 #include "akseq/config/driver.h"
+#include "akseq/config/instrument_model.h"
+#include "akseq/edit/effect_lanes.h"
 #include "akseq/play/akao_bank.h"
 
 #include <cstdint>
@@ -43,6 +45,11 @@ enum class InputKind : std::uint8_t {
   PsfImage = 0,     // a flattened PSF program image (PS-X EXE text, loadVma = its address)
   SpcSnapshot = 1,  // a .spc SPC700 snapshot
   RomImage = 2,     // a cartridge ROM
+  // A STANDALONE MODULE FILE: the whole song is these bytes, with no container, no overlay and no
+  // library to pair it with. Impulse Tracker's `.it` is the first (docs/138); the enum member exists so
+  // a driver declares what it accepts and the shell can refuse to offer it for the wrong file, exactly
+  // as the three above do. A module file has no load address (loadVma = 0) and no overlay.
+  ModuleFile = 3,
 };
 
 // The bytes handed to an input driver.
@@ -86,6 +93,34 @@ struct ImportedSong {
   // Everything the driver wants the user to know about this import: dropped effects, clamped spans,
   // merged tracks, unresolved references. Ordered; deterministic.
   std::vector<std::string> report;
+  // =========================================================================
+  // THE SOURCE'S INSTRUMENT LIST AND PER-NOTE VELOCITY (2026-10-24, docs/138)
+  // =========================================================================
+  //
+  // Two model extensions a source can carry, both optional and both empty for every driver that does
+  // not fill them (so FF7/FF8/FF9/NDS sessions are unchanged):
+  //
+  //   * `instrumentModel` is what the Instruments tab lists — the source song's own instruments and the
+  //     samples they assign, names included. Impulse Tracker fills it from its 99 instruments and their
+  //     120-key maps; the FF8/FF9 path has always built this through `instrumentModelFromSourceInstruments`
+  //     in the shell, which is why it is a separate field here rather than a replacement for that path.
+  //     Empty means "this driver has no instrument list of its own" and the shell falls back to the
+  //     bank-derived model it built before this field existed.
+  //
+  //   * `velocities` is the per-note Velocity extension (`edit/effect_lanes.h`). AKAO has no velocity
+  //     byte, which is why it is a side table keyed by (track, note event byte offset). Impulse Tracker
+  //     fills it from the volume column's Set Volume, and the user's ruling is that the Velocity tab is
+  //     enabled for IT only for now: "We don't currently support note Velocity tabs. We should start
+  //     supporting that but only use it for Impulse Tracker for now". Empty = "no velocity state", which
+  //     is what every existing driver answers.
+  config::InstrumentModel instrumentModel;
+  edit::NoteVelocities velocities;
+  // The SOURCE FORMAT's own version text, for the Song Info provenance row ("IT 2.15", "OpenMPT 1.29").
+  // Untranslated like every format identifier; empty when the driver has nothing to add.
+  std::string versionText;
+  // The song's own title from the file, when the container carries one (an IT module's 26-byte song
+  // name). Empty means "the caller's file-name label stands", which is what every existing source does.
+  std::string songName;
 };
 
 class InputDriver {
@@ -120,6 +155,11 @@ enum class OutputForm : std::uint8_t {
   // `libraryName` names the driver bundle the file's `_lib` tag points at (ffx.psf2lib, user-supplied
   // beside the export; the app never emits Sony/Square code, docs/122 §122.2.8).
   Psf2Container = 4,
+  // A COMPLETE STANDALONE MODULE FILE — Impulse Tracker's `.it` today (docs/138). The bytes are the
+  // whole file: no container header, no host image, no library. The caller writes them verbatim, exactly
+  // like SpcSnapshot, and the file is self-contained by construction because the module carries its own
+  // orders, patterns, instruments and samples.
+  ModuleFile = 5,
 };
 
 struct OutputRequest {
