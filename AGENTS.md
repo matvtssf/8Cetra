@@ -355,6 +355,10 @@ subagent gets its id from whoever spawned it; do not invent a new one per task.
 
 Read `AGENTS.md` section 11. This is **check-in / check-out, NOT a log.**
 
+- Before your first write: add ONE short row — one line of work and the exact paths.
+- When you finish, are blocked, or release the work: **DELETE your row.**
+- The LAST agent out commits and pushes (section 11h) before deleting the final row.
+
 | Claim | Agent | Started | Working on (one line) | Write scope |
 |---|---|---|---|---|
 | <agent-id>/<slug> | <agent-id> | <ISO 8601> | <one short line> | <`path`, `dir/` or `none`> |
@@ -366,3 +370,29 @@ No other sections. An empty table means nobody is working.
 
 `AGENT_CHECKIN.md` is git-ignored and must never be committed. If a handoff has to survive beyond this machine,
 the facts belong in the commit message body or `docs/`, not in the board.
+
+### 11h. The last agent out commits and pushes
+
+**The user's instruction, 2026-10-24:** *"the last LLM to be working should always push and commit if others have
+not yet."*
+
+Uncommitted work is the failure section 9 exists to prevent, and with several agents on one tree it is the
+**last one still working** that has to save it — everyone else may already be gone, leaving finished work sitting
+unpushed in the working tree. So:
+
+- **Your own verified work is committed and pushed before you check out** (section 9, as always).
+- **Before deleting your row, check whether you are the last one.** If yours is the only row in
+  `AGENT_CHECKIN.md`, you are the last agent working. Run `git status --short` and `git log origin/main..HEAD`,
+  then:
+  - commit + push **your own** changes, with explicit paths;
+  - commit + push finished work left dirty by agents **whose rows are already gone** — explicit paths only, and
+    name each file and its owning claim in the message body (that is what makes section 9's "never sweep silently"
+    honest rather than a loophole). If you cannot tell whether that work is finished, leave it and report it;
+    never guess;
+  - push any local commits an earlier agent left unpushed.
+- **Never commit a file an active row still claims**, and never `git add -A` — a fixture or another agent's
+  half-finished edit goes permanent in history that way (section 9).
+- If the push is rejected because the remote moved, fetch, then rebase only if the conflicting files are yours;
+  otherwise stop and report exactly which files and claims are blocking.
+- Say in your final report what you committed for other agents and what you deliberately left dirty, so the user
+  and the next round can see the tree's state without reading `git status`.
