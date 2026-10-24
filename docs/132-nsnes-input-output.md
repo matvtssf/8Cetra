@@ -535,9 +535,10 @@ spans and ratios match the oracle exactly; the audible effect was the GAIN-envel
 
 Tuning, measured at the register level: the oracle's S-DSP PITCH registers at key-on imply a root
 of exactly 48.00 (zero spread, four samples) for the SRCN-18 slot played at key 48 — our law gives
-48.31 for that slot's pitch scale. The residual is the SPC700 note LADDER's own quantisation (the
-driver's base-note table is not exact 12-TET), which the reference implementation shares; not a
-bank defect. Mix-level FFT comparison is NOT a usable tuning oracle here (recorded so nobody
+48.31 for that slot's pitch scale. The residual was attributed to SPC700 note-ladder quantisation
+at the time this paragraph was written; the 2026-10-24 capture round (§8) disproved that — the
+ladder is exact 12-TET and the word→root map itself is the open question. Mix-level FFT comparison
+is NOT a usable tuning oracle here (recorded so nobody
 re-tries it as one): a dense multitrack mix's spectral peak is whichever voice is loudest, and our
 balance differs from the hardware's.
 
@@ -588,3 +589,33 @@ scan returns nothing for it either.
   line, never silence.
 * *Can SMW's Earlier express everything ActRaiser's Standard can?* No: per-track transpose and
   pitch-envelope-off are missing (§5.3).
+
+## 8. THE PITCH LAW AT THE BOUNDARY WORDS: OPEN, WITH THE RAW DATA (2026-10-24)
+
+The register-level parity round (a synthesized chromatic law probe written into the Opening base
+by the Mode B writer, played headless in Mesen, S-DSP registers read at ENVX rising edges; raw
+captures `scratch/nspcaudit/law_edges*.json`, fit scripts `fit_*.py` beside them) measured the
+driver's key→PITCH ladder directly and found the §2.5 law **incomplete**, not merely quantised:
+
+* The ladder is clean 12-TET per slot (one chromatic walk fit a single implied root with
+  ±0.09-semitone spread over 72 keys) — the docs' "31 cents of SPC700 ladder quantisation"
+  explanation above is wrong; there is no quantisation.
+* Words whose VGMTrans coarse falls below ~23 semitones (`$0380`, `$03C0` measured) match the
+  §2.5 law exactly. The boundary word `$07A8` (slot 18, the docs' own SRCN-18 example) measured
+  implied root **48.00** where the law says 59.98 — and patching the SAME slot's word `$0380` →
+  `$0280` did not move the root at all, so the two pitch bytes are NOT a plain 16-bit multiplier
+  across the whole range. The word→root map's true form (a driver ladder table, or a hi-byte
+  exponent with its own wrap) needs the driver's pitch arithmetic disassembled; a first attempt
+  that modelled it as a 14-bit register wrap was **reverted** (commit adac262) — the raw product
+  of `$0217 × $07A8` is 4096, far under the `$3FFF` register ceiling, so no wrap can occur and
+  the octave-down observation has another cause.
+* DRUM SLOTS: the capture shows hardware P(slot 0) = 4207 at our kit key 60 (−0.46 semitones
+  from the sample's natural rate) and slots 2–21 sounding ≈ `4096 · 2^((slot+0.5)/12)` — a
+  transposition spread — while the table's percussion entries are mostly `$FF` (empty) beyond
+  slot 1. The natural-rate drum rows the bank builds measured −0.5 semitone on the table-backed
+  slots; a "drums read the table" change was tried and **reverted** as measurably worse
+  (+15.6 semitones). The drum law's exact form shares the open question above.
+
+Not acted on further this round: the shipped bank keeps the §2.5 law and the natural-rate drum
+rows (the best measured behaviour available), and the raw captures above are the starting line
+for the disassembly round that settles it.
