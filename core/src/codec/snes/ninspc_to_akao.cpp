@@ -508,33 +508,80 @@ NinSpcTargetSong ninspcToAkao(const Sequence& landed, const NinSpcTargetOptions&
             }
         }
 
-        // The playlist loop, as the model's own pair, once per track.
-        if (options.loopStartTick >= 0 && options.loopEndTick > options.loopStartTick) {
+        // The playlist loop, as the model's own pair, once per track — and THE LOOP FIELDS THE
+        // PLAYER PAIRS THROUGH. The Player's loop region reads `Track::loopPoint`/`loopEnd`
+        // (player.cpp) — byte offsets into the track's own stream — and the AKAO decoders set
+        // them; this bridge never did, so every N-SPC song's loop region resolved to 0..0 and
+        // playback never wrapped to the loop point. Meanwhile the `0xC9` operand 0 the pair used
+        // to carry is AKAO's "256 passes" to `timeline_expand`'s unroller (countOf), so the
+        // expanded timeline became intro + the loop body 256 times — the user's "the sequence
+        // repeats and the order of everything" (measured on SMW 02 Title: a ~20000-tick song
+        // carried ~2M expanded ticks). THE NES BRIDGE SOLVED THIS SAME DEFECT FIRST
+        // (nes_to_akao.cpp: the FF2 round's "157-minute transport"): one counted pass in the
+        // stream, the forever handled by the loop REGION, and the fields re-found BY NAME after
+        // insertion because the region pairing is index-based. Empty tracks take no pair — an
+        // empty track's body-first-event probe would anchor the song's loop at its own end.
+        auto& track = out.tracks[t];
+        if (options.loopStartTick >= 0 && options.loopEndTick > options.loopStartTick &&
+            !out.tracks[t].events.empty()) {
             auto insertAt = [&events = out.tracks[t].events](Event e) {
                 auto at = std::lower_bound(events.begin(), events.end(), e.tick,
                                            [](const Event& a, std::int32_t tick) {
                                                return a.tick < tick;
                                            });
-                events.insert(at, e);
+                return events.insert(at, e);
             };
             Event loopStart;
             loopStart.opcode = 0xC8;
             loopStart.category = Category::Loop;
             loopStart.mnemonic = "LoopStart";
             loopStart.tick = options.loopStartTick;
-            insertAt(loopStart);
+            const auto startAt = insertAt(loopStart);
+            // THE SHARED LOOP POINT, ANCHORED PER TRACK. The Player derives the song's loop start
+            // from the LATEST track's body-first event, and a track that is inactive (or mid-note)
+            // across the first looped section's head would drag the wrap past that material every
+            // pass. The N-SPC loop is ONE playlist position for all eight tracks, so the body's
+            // first event sits AT the loop tick in every non-empty track: a restatement of the
+            // volume cell the track already carries — inaudible, and it re-applies the level at
+            // the wrap, which the cartridge's stream restart does anyway. Inserted AFTER the 0xC8
+            // (a lower_bound would put it before the marker and outside the body).
+            const int anchoredVolume =
+                std::clamp((build.masterVol * build.trackVol + 0x100) >> 9, 0, 0x7F);
+            Event anchor;
+            anchor.opcode = 0xA3;
+            anchor.category = Category::Control;
+            anchor.mnemonic = "Volume";
+            anchor.tick = options.loopStartTick;
+            anchor.operandBytes = 1;
+            anchor.raw = {static_cast<std::uint8_t>(anchoredVolume)};
+            anchor.operand = anchoredVolume;
+            out.tracks[t].events.insert(startAt + 1, anchor);
             Event loopEnd;
             loopEnd.opcode = 0xC9;
             loopEnd.category = Category::Loop;
             loopEnd.mnemonic = "LoopUntil";
             loopEnd.tick = options.loopEndTick;
             loopEnd.operandBytes = 1;
-            loopEnd.raw = {0};  // 0 = forever, the AKAO reader's own convention
-            loopEnd.operand = 0;
+            loopEnd.raw = {1};  // ONE pass in the expanded timeline; the loop REGION repeats it
+            loopEnd.operand = 1;
             insertAt(loopEnd);
+            // THE BRIDGED STREAM'S OFFSETS ARE EVENT INDICES (the Player pairs through them),
+            // re-found by tick+opcode: the pair this bridge inserts is the only 0xC8/0xC9 in the
+            // stream (the decode's unrolled pattern calls emit no loop events — see the Call case).
+            for (std::size_t i = 0; i < track.events.size(); ++i) {
+                track.events[static_cast<std::size_t>(i)].offset = static_cast<std::uint32_t>(i);
+            }
+            for (std::size_t i = 0; i < track.events.size(); ++i) {
+                const Event& e = track.events[static_cast<std::size_t>(i)];
+                // THE BODY'S FIRST EVENT, NOT THE LoopStart ITSELF — the expansion consumes the
+                // 0xC8, so pointing at it found nothing and the loop start fell to tick 0 (the
+                // NES bridge's measured form of the same mistake).
+                if (e.opcode == 0xC8) track.loopPoint = static_cast<std::uint32_t>(i + 1);
+                if (e.opcode == 0xC9) track.loopEnd = static_cast<std::uint32_t>(i);
+            }
+            track.loops = true;
         }
 
-        auto& track = out.tracks[t];
         track.endTick = build.tick;
         track.reachedEnd = true;
         track.voiceKind = landed.tracks[t].voiceKind;

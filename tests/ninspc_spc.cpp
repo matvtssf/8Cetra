@@ -305,17 +305,38 @@ int main(int argc, char** argv) {
             // only 0xC8 the bridge may emit is the playlist loop's, and every 0xC8 has its 0xC9 —
             // an unpaired 0xC8 pairs with the playlist's 0xC9 and the song loops from the call
             // site instead of its own loop point.
+            //
+            // AND THE LOOP FIELDS THE PLAYER PAIRS THROUGH. The bridged track must carry
+            // loopPoint/loopEnd (event indices) and a `0xC9` whose operand is ONE — a 0 count is
+            // AKAO's "256 passes" to the timeline unroller, which made every N-SPC song's
+            // expanded timeline 256 bodies long while the loop region resolved to 0..0: the
+            // user's "the sequence repeats and the order of everything" (2026-10-24).
             for (const auto& track : bridged.sequence.tracks) {
                 std::size_t starts = 0;
                 std::size_t untils = 0;
                 for (const auto& e : track.events) {
                     if (e.opcode == 0xC8) ++starts;
-                    if (e.opcode == 0xC9) ++untils;
+                    if (e.opcode == 0xC9) {
+                        ++untils;
+                        check(e.operand == 1,
+                              path.filename().string() +
+                                  " bridge LoopUntil carries ONE pass, not a 0 (256) count");
+                    }
                 }
                 check(starts == untils,
                       path.filename().string() + " bridge loop markers pair up (" +
                           std::to_string(starts) + " starts / " + std::to_string(untils) +
                           " untils)");
+                if (starts > 0) {
+                    check(track.loops && track.loopPoint != 0 && track.loopEnd != 0 &&
+                              track.loopPoint < track.events.size() &&
+                              track.loopEnd < track.events.size(),
+                          path.filename().string() +
+                              " looping track carries the Player's loop fields (point " +
+                              std::to_string(track.loopPoint) + ", end " +
+                              std::to_string(track.loopEnd) + ", " +
+                              std::to_string(track.events.size()) + " events)");
+                }
             }
             // THE SONG'S ECHO COMMANDS LAND: $F5 in every ActRaiser song routes voices, so the
             // bridged model must carry a present, enabled echo whose EON came from the stream

@@ -458,7 +458,16 @@ SuzukiTargetSong suzukiToAkao(const Sequence& landed, const SuzukiTargetOptions&
 
         // The D7 infinite loop, as the model's own pair, once per track — inserted BEFORE any
         // same-tick event (lower_bound), so the C9 beats the track's End at the loop tick.
-        if (options.loopStartTick >= 0 && options.loopEndTick > options.loopStartTick) {
+        //
+        // THE LOOP FIELDS THE PLAYER PAIRS THROUGH, and ONE counted pass — the same contract the
+        // N-SPC bridge carries (see its block) and the NES bridge solved first: `0xC9` operand 0
+        // is AKAO's "256 passes" to the timeline unroller, which made every Suzuki song's
+        // expanded timeline 256 bodies long, and `Track::loopPoint`/`loopEnd` were never set, so
+        // the loop region resolved to 0..0 and playback never wrapped. Empty tracks take no pair
+        // (an empty track's body-first-event probe would anchor the song's loop at its own end).
+        auto& track = out.tracks[t];
+        if (options.loopStartTick >= 0 && options.loopEndTick > options.loopStartTick &&
+            !out.tracks[t].events.empty()) {
             auto insertAt = [&events = out.tracks[t].events](Event e) {
                 auto at = std::lower_bound(events.begin(), events.end(), e.tick,
                                            [](const Event& a, std::int32_t tick) {
@@ -478,12 +487,24 @@ SuzukiTargetSong suzukiToAkao(const Sequence& landed, const SuzukiTargetOptions&
             loopEnd.mnemonic = "LoopUntil";
             loopEnd.tick = options.loopEndTick;
             loopEnd.operandBytes = 1;
-            loopEnd.raw = {0};  // 0 = forever, the AKAO reader's own convention
-            loopEnd.operand = 0;
+            loopEnd.raw = {1};  // ONE pass in the expanded timeline; the loop REGION repeats it
+            loopEnd.operand = 1;
             insertAt(loopEnd);
+            // THE BRIDGED STREAM'S OFFSETS ARE EVENT INDICES (the Player pairs through them);
+            // the pair is the only 0xC8/0xC9 in the stream, re-found by tick+opcode.
+            for (std::size_t i = 0; i < track.events.size(); ++i) {
+                track.events[static_cast<std::size_t>(i)].offset = static_cast<std::uint32_t>(i);
+            }
+            for (std::size_t i = 0; i < track.events.size(); ++i) {
+                const Event& e = track.events[static_cast<std::size_t>(i)];
+                // THE BODY'S FIRST EVENT, NOT THE LoopStart ITSELF (the expansion consumes the
+                // 0xC8; pointing at it dropped the loop start to tick 0).
+                if (e.opcode == 0xC8) track.loopPoint = static_cast<std::uint32_t>(i + 1);
+                if (e.opcode == 0xC9) track.loopEnd = static_cast<std::uint32_t>(i);
+            }
+            track.loops = true;
         }
 
-        auto& track = out.tracks[t];
         track.endTick = build.tick;
         track.reachedEnd = true;
         track.voiceKind = landed.tracks[t].voiceKind;
