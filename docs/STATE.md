@@ -2075,3 +2075,44 @@ level; [14] is the level measurement. One pre-existing, out-of-scope observation
 `reverbWet` setting is never applied to playback at startup (only the Preferences apply path calls
 `Playback::setReverbWet`), so the settings file's documented "0 silences it" does not take effect on a fresh
 session; named here, not fixed in this round.
+
+## Round 2026-10-24 (later) — the N-SPC full-driver audit (glm-5.3-flash:nspc-audit)
+
+The user's audit round: every N-SPC opcode checked against the VGMTrans reference per driver,
+effects incl. echo verified, master tuning questioned, Mesen/app parity, cross-song spill, ROM +
+SFX import. Commits **969a9b6** (four decode/bridge/writer defects fixed), **fc6e3b0 + adac262**
+(a tuning-law change and its revert — see docs/132 §8 for why), **392774c** (docs/132 §5.6
+correction + §8/§9/§10: the pitch-law open question with raw captures, the ROM/SFX assessment,
+the spill test).
+
+FIXED in 969a9b6, each with a gate check: (1) SMW's silent drums — the bridge hardcoded the
+Standard percussion base `$CA`, so every Earlier drum byte `$D0-$D9` resolved to slot 6..15 and
+no kit program was ever emitted; the base now travels on the probe through one source shared by
+bridge/bank/writer. (2) The unclosed pattern loop — the decode unrolls `$EF` calls but the
+bridge emitted a bare `0xC8`, which paired with the playlist loop's `0xC9` and looped the song
+from the call site; the bridge now emits nothing for a call (counted). (3) `$E5` master volume
+wrote the expression cell the note velocity also lives in (the next NoteParam erased it);
+master × track now multiply into the model's one volume cell, as the driver computes gain.
+(4) The edited-song re-encode was broken three ways: Standard operand widths written into
+Earlier streams, every per-section End written as a `$00` (ending the flattened track after
+section 1 — measured 229 of 1415 notes on SMW 02 Title), and the section header laid over the
+playlist's jump word (track 0 decoded the playlist itself: 1 of 159 notes). Profile widths,
+Ends dropped, section at region+6; an edited SMW song now round-trips every note.
+
+MEASURED, OPEN (docs/132 §8): the register-law round (synthesized chromatic probe played
+headless in Mesen, S-DSP registers at ENVX edges) proved the driver's ladder exact 12-TET and
+the §2.5 pitch law incomplete at words like `$07A8` (measured root 48.00, law 59.98; patching
+`$0380`→`$0280` on the same slot moved the root by zero, so the pitch bytes are not a plain
+multiplier across the range). The first fix modelled it as a register wrap and was REVERTED —
+its mechanism cannot occur (the `$0217` product never reaches `$3FFF` on any real word). The
+drum rows: hardware P(slot 0) = 4207 at kit key 60 = −0.46 semitone from natural rate; the
+natural-rate rows the bank already builds are the best measured behaviour and stay.
+
+TESTED, NO SPILL (docs/132 §10): sequential app loads Opening → Fillmoa → AR2 Title → Opening
+give 3 distinct track states with the reload byte-identical — the decode/bank/bridge path is
+clean in this build; a future report should name the song pair.
+
+VERIFIED: the full `ninspc_spc` gate green in an ISOLATED worktree build at 392774c (the shared
+`build-ui` produced self-contradictory runs of the same check during the round — a stale 09:08
+object and racing links while four agents build; the worktree is the authoritative bar).
+Full `ctest` and packaging follow below.

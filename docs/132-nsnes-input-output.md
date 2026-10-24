@@ -590,9 +590,7 @@ scan returns nothing for it either.
 * *Can SMW's Earlier express everything ActRaiser's Standard can?* No: per-track transpose and
   pitch-envelope-off are missing (§5.3).
 
-## 8. THE PITCH LAW AT THE BOUNDARY WORDS: OPEN, WITH THE RAW DATA (2026-10-24)
-
-The register-level parity round (a synthesized chromatic law probe written into the Opening base
+## 8. THE PITCH LAW AT THE BOUNDARY WORDS: OPEN, WITH THE RAW DATA (2026-10-24)The register-level parity round (a synthesized chromatic law probe written into the Opening base
 by the Mode B writer, played headless in Mesen, S-DSP registers read at ENVX rising edges; raw
 captures `scratch/nspcaudit/law_edges*.json`, fit scripts `fit_*.py` beside them) measured the
 driver's key→PITCH ladder directly and found the §2.5 law **incomplete**, not merely quantised:
@@ -619,3 +617,43 @@ driver's key→PITCH ladder directly and found the §2.5 law **incomplete**, not
 Not acted on further this round: the shipped bank keeps the §2.5 law and the natural-rate drum
 rows (the best measured behaviour available), and the raw captures above are the starting line
 for the disassembly round that settles it.
+
+## 9. ROM LOADING AND SOUND-EFFECT IMPORT: THE ASSESSMENT (2026-10-24)
+
+The user's round asked whether N-SPC games can load from the cartridge (`.sfc`) with a song list
+like FF4/FF5/FF6/CT, and whether sound effects can be scanned and imported. The honest answer,
+from the driver facts this document already measured:
+
+* **The same ARAM-assembly problem as FF5, but harder.** The SPC700 cannot read the cartridge:
+  the game CPU uploads the driver, the instrument tables, the sample directory and the song data
+  into ARAM at runtime, per scene. FF5's ROM path (docs/86) solved this for one game by
+  replaying its upload script from a generated table, and even that decodes 20 of 67 songs from
+  the ROM alone. ActRaiser's uploads are scene-driven (each stage re-uploads its song set), and
+  Super Mario World's song data is scattered through the ROM with pointer tables the SPC program
+  fixes up at upload time. A ROM song list for either needs per-game upload replay research of
+  the FF5 kind before a single song can be decoded honestly — the `.spc` route remains the
+  supported import path, and a ROM that carries an N-SPC driver is currently refused by name
+  through `openRom`'s registry chain rather than misread by a foreign reader.
+* **Sound effects ARE driver data the probe already sees.** The `$E0` handler's SFX path
+  (§2.1: zero-page `$34` selects it, `$39` is the SFX percussion base, read into
+  `NinSpcProbe::sfxPercussionBase`) and ActRaiser's live echo sweep (§2.6a) show the SFX engine
+  runs in the same ARAM with the same instrument tables. A scan-and-import round would decode
+  the SFX program range the way the CT SFX round (docs/130) did for AKAO V4: enumerate the SFX
+  program space from the snapshot's own tables, decode each entry's short stream, and land them
+  as resident-SFX rows. That is a self-contained future round; nothing in the current import
+  blocks it.
+* **What the user should use today**: the `.spc` snapshots for songs (all three games decode),
+  and the same-game `.spc` export for edits.
+
+## 10. THE CROSS-SONG SPILL REPORT: TESTED AT THE APP LEVEL (2026-10-24)
+
+The user reported "sequences from other songs spilling over to other songs". The app-level test
+(`scratch/nspcaudit/spill_test.py`): one app session loads Opening → Fillmoa → ActRaiser 2 Title
+→ Opening again, snapshotting each load's per-track musical state. Result: **3 distinct track
+states across 4 loads and the reload byte-identical to the first load** — no spill in the decode,
+bank or bridge path of this build (which carries the §4 drum-slot fix; the bridge's Earlier
+dialect repair ff35580 already fixed the loudest form of the report, "playing all the same
+sample"). Limits: the test covers sequential loads of three songs in one session; it cannot rule
+out a spill that needs a specific song pair, a song-list preview interleaved with an open song,
+or an export path. A future report should name the two songs involved so the pair can be driven
+directly.
