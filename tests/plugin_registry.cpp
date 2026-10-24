@@ -238,6 +238,13 @@ int main() {
     check(akseq::driver::outputTargetForSource("ff4") == ff4Out, "an FF4 song targets the FF4 output");
     check(akseq::driver::outputTargetForSource("ff5") == ff5Out, "an FF5 song targets the FF5 output");
     check(akseq::driver::outputTargetForSource("ff6") == ff6Out, "an FF6 song targets the FF6 output");
+    // INPUT AND OUTPUT MATCH BY ID for FFX (the user's 2026-10-22 ruling: "Get the input and output
+    // drivers to match ... NOT FF7 by default"). The same-id rule answers before the preference
+    // table, and the ffx PSF2 writer is registered — so an FFX source lands on its own writer.
+    const akseq::driver::OutputDriver* ffxOut = akseq::driver::outputDriverById("ffx");
+    check(ffxOut != nullptr, "the ffx PSF2 output driver is discoverable by id");
+    check(akseq::driver::outputTargetForSource("ffx") == ffxOut,
+          "an FFX song targets the ffx PSF2 output, not ff7 or ff9");
     // THE SOURCE-ONLY PLAYSTATION SYSTEMS ARE THE EXPLICIT EXCEPTION (docs/104 §6.3): they have no
     // writer of their own, but the user's default-target instruction is FF9 for all four, so they must
     // NOT fall through to the lowest target here.

@@ -961,6 +961,15 @@ bool SongListDialog::psxPreferredOutputTarget(const std::filesystem::path& path,
                                               std::string& sourceDriverId) {
   auto chain = akseq::psf::loadChain(path);
   if (!chain.ok()) return false;
+  // PSF2 / FFX: flatten refuses a 0x02 container, so the chain itself decides (the same
+  // structural fact openSong and parseSelectedFile key on). Input and output match: the
+  // ffx PSF2 writer is registered with the input driver.
+  if (std::any_of(chain.value.begin(), chain.value.end(),
+                  [](const akseq::psf::Psf& member) { return member.isPsf2; })) {
+    outputTargetId = "ffx";
+    sourceDriverId = "ffx";
+    return true;
+  }
   auto program = akseq::psf::flatten(chain.value);
   if (!program.ok()) return false;
   return psxPreferredOutputTargetForImage(program.value.image, program.value.loadVma, outputTargetId,
@@ -978,11 +987,11 @@ void SongListDialog::parseSelectedFile() {
   // state the Open itself reports when the user picks this file.
   auto chain = akseq::psf::loadChain(path);
   if (!chain.ok()) return;
-  auto program = akseq::psf::flatten(chain.value);
-  if (!program.ok()) return;
 
   // THE PSF'S OWN TAGS, which travel with the outermost file: the title it claims and the length its
   // player is told. Both are metadata, not measurements, so the column says what the FILE says.
+  // Read from the CHAIN rather than the flattened program so a PSF2 row gets them too (flatten
+  // refuses 0x02 by design — see below).
   if (!chain.value.empty()) {
     if (auto v = chain.value.front().tags.find("title")) {
       // The tag is a view into the chain's own storage; `fromStdString` needs a std::string, so copy it.
@@ -994,6 +1003,29 @@ void SongListDialog::parseSelectedFile() {
       }
     }
   }
+
+  // PSF2 / FFX (docs/122/123): flatten refuses a 0x02 container (the filesystem is not a program
+  // image), so without this branch the dialog returned above any suggestion and the output-driver
+  // combo sat on its ff7 default — the user's report: "importing FF10 music tries to play it
+  // through FF7's driver by default". The chain itself says what the file is: any member flagged
+  // isPsf2 (the same structural fact openSong keys on).
+  const bool isPsf2Chain =
+      std::any_of(chain.value.begin(), chain.value.end(),
+                  [](const akseq::psf::Psf& member) { return member.isPsf2; });
+  if (isPsf2Chain) {
+    if (const auto* d = akseq::config::driverById("ffx"); d != nullptr) {
+      infoRow(Field::Driver).value->setText(QString::fromStdString(akseq::loc::tr(d->title)));
+      infoRow(Field::Akao).value->setText(
+          QString::fromStdString(std::string(akseq::config::akaoVersionName(d->akaoVersion))));
+    }
+    // INPUT AND OUTPUT MATCH: the ffx PSF2 writer is registered with the input driver, so the
+    // same-id rule targets it — the combo says so before the user touches it.
+    suggestOutputDriver("ffx");
+    return;
+  }
+
+  auto program = akseq::psf::flatten(chain.value);
+  if (!program.ok()) return;
 
   // THE FILE'S OWN GAME DECIDES THE OUTPUT TARGET (the user's rule, docs/86). An FF8/FF9 document is not
   // VERSION_1_0, so the V1.0 decode below fails for it and this branch is the only place the dialog can

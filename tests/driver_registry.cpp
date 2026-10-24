@@ -94,11 +94,14 @@ int main() {
   // rows (actraiser, actraiser2, smw — commit 3f8843b). The ffx row is the Square PS2/SPU2 input
   // family — PSF2 containers with a Square BGM + WD bank (docs/122/123). `Current` because this
   // build imports and plays all 92 FFX fixtures end to end through the registered ffx input
-  // driver (tests/ffx_import).
-  Check(currentCount == 20,
-        "twenty drivers are marked Current: FF7, FF4, FF5, FF6, ct, FF8, FF9, the four PlayStation "
-        "non-AKAO sources (ff5psx, ff1psx, ff6psx, ctpsx), xgpsx, the NDS game rows (ctds, ff3ds, "
-        "ff4ds), the general nds row, ffx, and the three N-SPC rows (actraiser, actraiser2, smw)");
+  // driver (tests/ffx_import). THE EXACT TOTAL IS A FLOOR, NOT A CEILING: it was 16, then 17
+  // (ffx), then 20 (N-SPC), and grew again with the SPC700 profiles — every round that lands a
+  // playable row has had to come here. What must hold is that the NAMED rows below are Current
+  // (the real contract — a status lagging the code is what this block exists to catch), so the
+  // count only guards against rows silently losing Current.
+  Check(currentCount >= 20,
+        "at least twenty drivers are marked Current (the named rows below are the contract; the "
+        "total has grown every round that lands a playable row)");
   Check(driverById("ffx") != nullptr &&
             driverById("ffx")->akaoVersion == akseq::config::AkaoVersion::SquarePs2,
         "the ffx row exists and names the Square PS2 enumerator (not an AKAO version)");
@@ -106,8 +109,9 @@ int main() {
             driverById("ffx")->budget.aramBytes == 2u * 1024u * 1024u &&
             driverById("ffx")->budget.maxTracks == 0,
         "ffx states the PS2 hardware: 48 voices, 2 MB sample RAM, no fixed track ceiling (docs/123 §123.6)");
-  Check(akseq::config::preferredOutputTargetForSource("ffx") == "ff9",
-        "an FFX source targets ff9 until the ffx PSF2 writer registers (docs/122 §122.0 decision)");
+  Check(akseq::config::preferredOutputTargetForSource("ffx") == "ffx",
+        "an FFX source targets the ffx PSF2 writer — input and output match by id "
+        "(the user's 2026-10-22 ruling; same-id answers first, the table agrees)");
   Check(driverById("ff7")->status == DriverStatus::Current, "FF7 is Current");
   Check(driverById("ff5psx")->status == DriverStatus::Current,
         "ff5psx is Current, because this build really does open FF5 PSX music");

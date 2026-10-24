@@ -150,6 +150,26 @@ int main() {
             "the re-imported note count matches the source (" +
                 std::to_string(again.value.sequence.noteCount) + " vs " +
                 std::to_string(sourceNotes) + ")");
+      // AND THE DURATIONS SURVIVE (the user, 2026-10-22: FFX tracks are POLYPHONIC — chords on
+      // one track). The old exporter closed a note at its successor's onset, so a chord's earlier
+      // note shrank to the gap (often 1 tick) while the note COUNT stayed equal — count alone
+      // could not see it. The sum of written durations across every track is the cheap detector:
+      // equal sums with equal counts means the pairs came back at their written lengths.
+      long long durAgain = 0;
+      for (const auto& track : again.value.sequence.tracks) {
+        for (const auto& event : track.events) {
+          if (event.category == codec::akao::Category::Note) durAgain += event.duration;
+        }
+      }
+      long long durSource = 0;
+      for (const auto& track : imported.value.sequence.tracks) {
+        for (const auto& event : track.events) {
+          if (event.category == codec::akao::Category::Note) durSource += event.duration;
+        }
+      }
+      check(durAgain == durSource && durSource > 0,
+            "the re-imported note durations sum to the source (" + std::to_string(durAgain) +
+                " vs " + std::to_string(durSource) + ")");
       check(again.value.bank.articulations.size() == imported.value.bank.articulations.size(),
             "the re-imported bank has the same articulation count");
       // Bends survive the round trip (0xA4/0xD8 -> 0x5D/0x5C -> A4/D8). 109 Battle has no

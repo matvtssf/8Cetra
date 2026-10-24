@@ -77,34 +77,13 @@ struct TimedFragment {
 void encodeTrackPayload(const Track& track, std::vector<std::uint8_t>& out, Psf2EncodeResult& result,
                         int trackIndex) {
   std::vector<TimedFragment> frags;
-  bool sawEnd = false;
+  int modelEndTick = -1;  // the model's 0xA0 End, or -1 when the track has none
   // Bend state (docs/123 §123.3 importer law inverted; see square_ps2_wd_law.h).
   int bendSemis = 0;
   int bendResid16 = 0;
   int emittedBendTotal16 = 0;
   bool bendSensWritten = false;
   bool reverbNoted = false;
-  int openNoteTick = -1;
-  int openNoteKey = -1;
-
-  auto closeNote = [&](int closeTick) {
-    if (openNoteTick < 0) return;
-    const int dur = std::max(closeTick - openNoteTick, 1);
-    TimedFragment on;
-    on.tick = openNoteTick;
-    on.order = 1;
-    // The model's Note events carry key and duration; the level rides the track's 0xA22 volume
-    // (the importer emits it per note), so a fixed mid velocity matches the corpus's shape.
-    on.bytes = {0x11, static_cast<std::uint8_t>(openNoteKey & 0x7F), 100};
-    frags.push_back(std::move(on));
-    TimedFragment off;
-    off.tick = openNoteTick + dur;
-    off.order = 0;  // off BEFORE on when a pair coincides (the Player's measured rule)
-    off.bytes = {0x1A, static_cast<std::uint8_t>(openNoteKey & 0x7F)};
-    frags.push_back(std::move(off));
-    ++result.notesWritten;
-    openNoteTick = -1;
-  };
 
   auto pushControl = [&](int tick, std::initializer_list<std::uint8_t> bytes) {
     TimedFragment f;
@@ -116,16 +95,37 @@ void encodeTrackPayload(const Track& track, std::vector<std::uint8_t>& out, Psf2
 
   for (const Event& e : track.events) {
     if (e.category == Category::Note && e.key >= 0) {
-      closeNote(e.tick);
-      openNoteTick = e.tick;
-      openNoteKey = std::clamp(static_cast<int>(e.key), 0, 127);
+      // ONE ON/OFF PAIR PER NOTE, FROM THE EVENT'S OWN DURATION — not "close the previous note
+      // when the next one opens". FFX tracks are POLYPHONIC (the user, 2026-10-22: "some tracks
+      // have multiple notes"): the oracle shows 14 voices ringing at once on 102 In Zanarkand, and
+      // the corpus has 385 note-ons against 368 explicit note-offs — the remainder close at track
+      // end. The old single openNoteTick slot truncated a chord's earlier note to the gap to its
+      // successor (a 1-tick blip at the same onset), so every exported piano chord came back
+      // mutilated. The BGM driver keys a voice per 0x11 and releases by the 0x1A's key, so
+      // interleaved pairs are exactly what the format wants. No same-key overlap is possible:
+      // the decoder closes a key before re-opening it.
+      const int key = std::clamp(static_cast<int>(e.key), 0, 127);
+      const int dur = std::max(static_cast<int>(e.duration), 1);
+      TimedFragment on;
+      on.tick = e.tick;
+      on.order = 1;
+      // The model's Note events carry key and duration; the level rides the track's 0xA22 volume
+      // (the importer emits it per note), so a fixed mid velocity matches the corpus's shape.
+      on.bytes = {0x11, static_cast<std::uint8_t>(key), 100};
+      frags.push_back(std::move(on));
+      TimedFragment off;
+      off.tick = e.tick + dur;
+      off.order = 0;  // off BEFORE on when a pair coincides (the Player's measured rule)
+      off.bytes = {0x1A, static_cast<std::uint8_t>(key)};
+      frags.push_back(std::move(off));
+      ++result.notesWritten;
       continue;
     }
     switch (e.opcode) {
-      case 0xA0: {  // End -> 0x00
-        closeNote(e.tick);
-        pushControl(e.tick, {0x00});
-        sawEnd = true;
+      case 0xA0: {  // End -> 0x00; deferred so it lands AFTER every note-off (an off whose
+                    // duration runs past the End event must still be written before it, or the
+                    // driver stops reading and the re-import truncates the note).
+        modelEndTick = e.tick;
         break;
       }
       case 0xA1:
@@ -210,9 +210,13 @@ void encodeTrackPayload(const Track& track, std::vector<std::uint8_t>& out, Psf2
       emittedBendTotal16 = total16;
     }
   }
-  if (openNoteTick >= 0) closeNote(openNoteTick + 1);  // a hanging note gets a 1-tick tail
-  if (!sawEnd) {
+  // THE END MARKER LANDS LAST: every note-off is explicit now (duration-based pairs), so the only
+  // reason to defer the 0x00 is to keep it after an off whose (start + duration) runs past the
+  // model's own End event — the driver stops reading at 0x00, and a later off would be lost.
+  // A track with no model End still gets one, at the last fragment's tick.
+  {
     TimedFragment end;
+    end.tick = modelEndTick;
     for (const TimedFragment& f : frags) end.tick = std::max(end.tick, f.tick);
     end.order = 3;
     end.bytes = {0x00};

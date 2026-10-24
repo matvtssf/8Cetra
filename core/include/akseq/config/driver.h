@@ -130,10 +130,10 @@ enum class AkaoVersion : std::uint8_t {
   NdsSdat = 40,
   // SQUARE PS2 / SPU2 — FINAL FANTASY X (2026-10-21, docs/122/123): the Square PS2 engine over
   // Sony's libsd (BGM sequence + WD bank in a PSF2 container; the 128-opcode driver decoded in
-  // docs/123). A source-only system until the `ffx` PSF2 OUTPUT writer lands (the user's
-  // 2026-10-21 decision, docs/122 §122.0); imported songs target the FF9 writer by default
-  // (`kSourceOutputTargets`) exactly like the other source-only systems above. Not an AKAO
-  // version in either series — the family predicate answers None.
+  // docs/123). NOT source-only: the `ffx` PSF2 OUTPUT writer registered with the input (the user's
+  // 2026-10-21 decision, docs/122 §122.0), and the same-id rule routes an FFX import to it —
+  // input and output match by id, the user's 2026-10-22 ruling. Not an AKAO version in either
+  // series — the family predicate answers None.
   SquarePs2 = 41,
   // NINTENDO SPC700 "N-SPC" (2026-10-22, docs/132): Super Mario World's Earlier generation and
   // Quintet's ActRaiser / ActRaiser 2 Standard base. NOT an AKAO version in either series — the
@@ -529,12 +529,12 @@ inline constexpr MusicSystemDriver kDrivers[] = {
 
     // FINAL FANTASY X — SQUARE PS2 / SPU2 (2026-10-21, docs/122/123). The PSF2 input family's
     // catalogue row: PSF2 container, Square BGM + WD bank, id "ffx" (the game-style id the Song
-    // List and the target tables talk about, like ff5psx/xgpsx above). SOURCE-ONLY for now —
-    // `kSourceOutputTargets` sends its songs to ff9 until the user-decided `ffx` PSF2 writer
-    // registers (docs/122 §122.0), at which point outputTargetForSource's same-id rule picks the
-    // writer up with no edit here. Allocation is dynamic (the measured corpus reaches 37 tracks
-    // over up to 48 voices — docs/123 §123.6); the budget states the PS2 hardware: 48 voices,
-    // 2 MB sample RAM (kPs2Profile), no fixed track ceiling.
+    // List and the target tables talk about, like ff5psx/xgpsx above). NOT source-only — the
+    // `ffx` PSF2 writer registered with the input, so the same-id rule routes an FFX import to
+    // its own writer (the user's 2026-10-22 ruling: input and output drivers match; the
+    // kSourceOutputTargets row below agrees for table-only readers). Allocation is dynamic (the
+    // measured corpus reaches 37 tracks over up to 48 voices — docs/123 §123.6); the budget
+    // states the PS2 hardware: 48 voices, 2 MB sample RAM (kPs2Profile), no fixed track ceiling.
     {"ffx", "driver.title.ffx", AkaoVersion::SquarePs2, DriverStatus::Current,
      ChannelAllocation::LowestPriority, {48, 2u * 1024u * 1024u, 0}, false, false},
 
@@ -771,8 +771,10 @@ inline constexpr SourceOutputTarget kSourceOutputTargets[] = {
     {"ff3ds", "ff9"},   // Nitro 2SF/SDAT — Final Fantasy III DS
     {"ff4ds", "ff9"},   // Nitro 2SF/SDAT — Final Fantasy IV DS
     {"nds", "ff9"},     // Nitro 2SF/SDAT — a standard archive whose game is not identified
-    {"ffx", "ff9"},     // Square PS2 (FFX) — ff9 until the ffx PSF2 writer registers (same-id rule
-                        // takes over then; docs/122 §122.0 decision + docs/123 §123.8 item 9)
+    {"ffx", "ffx"},      // Square PS2 (FFX): its own PSF2 writer registered with the input
+                        // (docs/122 §122.0); same-id answers first, this row makes table-only
+                        // readers agree — input and output match by id (the user's 2026-10-22
+                        // ruling: "Get the input and output drivers to match").
     // N-SPC TARGETS ITS OWN DRIVERS (the user's 2026-10-22 ruling, docs/132 §1): "input drivers
     // must target same output target if it exists (ie: ActRaiser N-SPC targets ActRaiser N-SPC
     // if there's an output with it). NOT FF7 by default." The registry's same-id rule answers
