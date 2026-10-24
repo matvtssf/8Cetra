@@ -68,7 +68,8 @@ constexpr int kStatusHeight = 24;
 // the ribbon lines up with the body. Win32's 268 was a single flat tab strip; the rail costs 46px on
 // top of it. 210 rather than 268 because at 200% display scaling the whole window is only ~875
 // logical pixels wide — the fixture names still fit, and the extra 58px is worth more to the panes.
-constexpr int kRailWidth = 46;
+constexpr int kRailWidth = 48;
+constexpr int kRailIconSize = 21;
 constexpr int kSidebarWidth = kRailWidth + 210;
 constexpr int kAxisWidth = 56;
 constexpr int kArrangementRulerHeight = 22;

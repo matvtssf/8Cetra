@@ -277,6 +277,17 @@ class OpenChoiceDialog : public QDialog {
   OpenChoice choice_ = OpenChoice::Cancel;
 };
 
+// Modal listing driver implementation and testing status, opened from the Open modal's info button.
+class DriverStatusDialog : public QDialog {
+  Q_OBJECT
+
+ public:
+  explicit DriverStatusDialog(const Theme& theme, QWidget* parent = nullptr);
+
+ protected:
+  void mousePressEvent(QMouseEvent* event) override;
+};
+
 // Prompt shown when opening a new song while the current song has unsaved edits.
 class UnsavedChangesDialog : public QDialog {
   Q_OBJECT

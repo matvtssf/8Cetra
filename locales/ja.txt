@@ -387,6 +387,11 @@ driver.title.ff6 = ファイナルファンタジー VI
 #. 持ちます。書き出した .spc はゲーム自身のドライバーで動くので、CT 固有のパン効果・打楽器キット・PWM 音源は
 #. CT のドライバーでしか鳴りません。
 driver.title.ct = クロノ・トリガー (V4-CT)
+#. Radical Dreamers (2026-10-24, docs/137): AKAO SNES V4 の BSGAME マイナーバージョンです。スクウェアの
+#. サテラビュー系タイトル共通のプロファイル (ドライバー、ARAM ベース $2424、DT の vcmd 長テーブル、BS イベント
+#. マップ) を持ち、専用の入力リーダーと専用の .spc ライターを持ちます。RD セッションの出力先は `rd` で、
+#. ff7 が既定になることはありません。
+driver.title.rd = ラジカルドリーマーズ
 driver.title.ff7 = ファイナルファンタジー VII
 driver.title.ff8 = ファイナルファンタジー VIII
 driver.title.ff9 = ファイナルファンタジー IX
@@ -574,6 +579,8 @@ open.folder.desc = フォルダを開きます。その中の対応ファイル�
 #. 次にその系統のファイル形式。ゲーム名はすべてコード側で driver.title.* キーを解決して表示するため、
 #. この文が Song Info パンやドライバレジストリと食い違うことはない。末尾の一文はユーザー自身の言葉。
 open.info = このビルドで動作確認済みのゲーム（ハードウェア系統別）:\n\nNES (2A03): {nes}\nSNES (S-DSP): {snes}\nPlayStation (SPU): {psx}\nNintendo DS: {nds}\n\n対応形式: .nes、.sfc / .smc (SNES ROM)、.spc スナップショット、.psf / .minipsf、.2sf / .mini2sf。\n\n同系のドライバを使う他のゲームでも動く可能性があります。
+open.driver_status.title = ドライバーステータス
+open.driver_status.hint = ドライバーステータスレポートを表示
 #. 1ファイルだけ・このビルドが読める種類ならどれでも。1枚のカードが従来の FC/NES、SFC/SNES、ファイルの
 #. 3枚を置き換える: 選択画面にすべてのコンテナを並べ、拡張子がローダを決定する。したがって1曲分の
 #. (.spc、.psf / .minipsf) もカートリッジイメージ (.nes、.sfc / .smc) も同じ窓から開ける。ビルドが
@@ -688,6 +695,7 @@ transport.vu.vol = 音量
 transport.vu.vol.hint = チャンネル音量値
 transport.vu.full = 全音量
 transport.vu.full.hint = 全音量 VU (チャンネルの実効振幅レベル)
+transport.vu.playback_mode = 再生モード
 
 transport.meter.hint = 拍子（例: 4/4）。この曲の拍子をその場で変更します
 
@@ -844,6 +852,7 @@ status.rom.unsupported = 未対応の ROM、または FF4 / FF2 ではありま�
 status.rom.ff5NoTable = これはファイナルファンタジー V の ROM ですが、FF5 は ROM 内に曲リストを持ちません。曲は .spc サウンドスナップショットとして開いてください（同じ SFC/SNES カードで開けます）。
 status.rom.ff5BadImage = ファイナルファンタジー V のようですが、このビルドが対象とするイメージではありません（{reason}）。
 status.rom.ff5Loaded = {file} からファイナルファンタジー V の曲を {songs} 曲読み込みました
+status.rom.cartLoaded = {game} のカートリッジから {songs} 曲読み込みました
 status.rom.ff5SongNeedsSnapshot = 「{title}」は ROM だけからはまだ再現できません。.spc サウンドスナップショットとして開いてください。FF5 のドライバは実行時にサウンド RAM 上で曲を組み立てるため、その部分が未再現です。
 
 # 読み込み完了時に出す曲の概要行。

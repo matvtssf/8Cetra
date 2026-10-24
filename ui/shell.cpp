@@ -47,6 +47,7 @@
 #include "akseq/codec/snes/akao_snes_v3.h"
 #include "akseq/codec/snes/akao_snes_v3_convert.h"
 #include "akseq/codec/snes/akao_snes_v3_rom.h"
+#include "akseq/codec/snes/snescart_rom.h"   // SD2/SD3/SMRPG cartridge tables (docs/133/134)
 #include "akseq/codec/snes/ff5_sample_library_generated.h"
 // THE V4 PROBE: needed to tell Chrono Trigger's cartridge from FF6's while both are listed by the "ff6"
 // driver (the probe answers by CONTENT -- the driver's own tables -- never by the cartridge's name).
@@ -649,8 +650,10 @@ QWidget* MainWindow::buildRail() {
     auto* b = new QToolButton(rail);
     b->setCheckable(true);
     b->setAutoRaise(true);
+    b->setFocusPolicy(Qt::NoFocus);
+    b->installEventFilter(this);
     b->setFixedSize(metrics::kRailWidth - 10, metrics::kRailWidth - 10);
-    b->setIconSize(QSize(20, 20));
+    b->setIconSize(QSize(metrics::kRailIconSize, metrics::kRailIconSize));
     b->setToolTip(uiText(kRail[i].hintKey));
     b->setProperty("railIndex", i);
     // Text stays off the rail; it lives in the tooltip so the column is never clipped. The label is
@@ -670,15 +673,18 @@ QWidget* MainWindow::buildRail() {
   prefs->setObjectName(QStringLiteral("railPreferences"));
   prefs->setCheckable(false);
   prefs->setAutoRaise(true);
+  prefs->setFocusPolicy(Qt::NoFocus);
+  prefs->installEventFilter(this);
   prefs->setFixedSize(metrics::kRailWidth - 10, metrics::kRailWidth - 10);
-  prefs->setIconSize(QSize(20, 20));
+  prefs->setIconSize(QSize(metrics::kRailIconSize, metrics::kRailIconSize));
   prefs->setToolTip(uiText("app.rail.preferences.hint"));
   prefs->setAccessibleName(uiText("app.rail.preferences"));
   prefs->setProperty("railIndex", -1);
-  prefs->setIcon(sidebarIcon(SidebarIcon::Gear, theme_.textDim));
+  prefs->setIcon(sidebarIcon(SidebarIcon::Gear, theme_.textDim, metrics::kRailIconSize));
   connect(prefs, &QToolButton::clicked, this, &MainWindow::openPreferencesDialog);
   col->addWidget(prefs, 0, Qt::AlignHCenter);
   col->addSpacing(metrics::kPad);
+  rail->installEventFilter(this);
   return rail;
 }
 
@@ -690,7 +696,7 @@ void MainWindow::applyRailIcons() {
     const bool active = (i == railIndex_);
     // The glyph takes the selection colour when its tab is active, so the rail reads as a state
     // indicator without a second highlight box.
-    b->setIcon(sidebarIcon(kRail[i].icon, active ? theme_.accentHover : theme_.textDim));
+    b->setIcon(sidebarIcon(kRail[i].icon, active ? theme_.accentHover : theme_.textDim, metrics::kRailIconSize));
   }
 }
 
@@ -1836,30 +1842,27 @@ TransportBar::TransportBar(const Theme& theme, QWidget* parent) : QWidget(parent
     systemCol->setContentsMargins(0, 0, 0, 0);
     systemCol->setSpacing(2);
     const char* systemLabels[3] = {"SFC", "PSX", "PS2"};
-    const QString systemTips[3] = {
-        QStringLiteral("Super Famicom view: 8 voices, 64 KiB ARAM"),
-        QStringLiteral("PlayStation view: 24 voices, 512 KiB ARAM"),
-        QStringLiteral("PlayStation 2 view: 48 voices (2 cores), 2 MiB ARAM"),
-    };
     for (int i = 0; i < 3; ++i) {
       auto* b = new QPushButton(QString::fromLatin1(systemLabels[i]), channelPane);
       b->setCheckable(true);
       b->setChecked(i == systemProfileMode_);
-      b->setEnabled(false);  // indicator only — no click handler, no focus
       b->setFixedWidth(30);
       b->setSizePolicy(QSizePolicy::Preferred, QSizePolicy::Expanding);
       b->setMinimumHeight(11);
-      b->setToolTip(systemTips[i]);
+      b->setToolTip(uiText("transport.vu.playback_mode"));
       b->setFocusPolicy(Qt::NoFocus);
+      b->setCursor(Qt::ArrowCursor);
+      b->installEventFilter(this);
       QFont f = b->font();
       f.setPixelSize(7);
       f.setBold(true);
       b->setFont(f);
+      // No button fills, no button outlines. Only the active system mode label shows bright; the other two stay dim.
       b->setStyleSheet(QStringLiteral(
-          "QPushButton { background: %1; color: %2; border: 1px solid %3; border-radius: 2px; padding: 0px; font-weight: bold; }"
-          "QPushButton:checked { background: %4; color: %5; border: 1px solid %4; }")
-                            .arg(theme_.windowBg.name(), theme_.textFaint.name(), theme_.border.name(),
-                                 theme_.accent.name(), theme_.textPrimary.name()));
+          "QPushButton { background: transparent; color: %1; border: none; padding: 0px; font-weight: bold; }"
+          "QPushButton:hover { background: transparent; }"
+          "QPushButton:checked { background: transparent; color: %2; border: none; font-weight: bold; }")
+                            .arg(theme_.textFaint.name(), theme_.textPrimary.name()));
       vuSystemBtns_[i] = b;
       systemCol->addWidget(b);
     }
@@ -1965,6 +1968,15 @@ void TransportBar::setEffectName(const QString& name) {
 }
 
 bool TransportBar::eventFilter(QObject* watched, QEvent* event) {
+  for (int i = 0; i < 3; ++i) {
+    if (watched == vuSystemBtns_[i]) {
+      if (event->type() == QEvent::MouseButtonPress ||
+          event->type() == QEvent::MouseButtonRelease ||
+          event->type() == QEvent::MouseButtonDblClick) {
+        return true;  // consume mouse clicks so indicator cannot be toggled
+      }
+    }
+  }
   return QWidget::eventFilter(watched, event);
 }
 
@@ -2013,6 +2025,11 @@ void TransportBar::retranslate() {
   if (vuFullBtn_ != nullptr) {
     vuFullBtn_->setText(uiText("transport.vu.full"));
     vuFullBtn_->setToolTip(uiText("transport.vu.full.hint"));
+  }
+  for (int i = 0; i < 3; ++i) {
+    if (vuSystemBtns_[i] != nullptr) {
+      vuSystemBtns_[i]->setToolTip(uiText("transport.vu.playback_mode"));
+    }
   }
   if (progress_ != nullptr) progress_->retranslate();
   if (channels_ != nullptr) channels_->retranslate();
@@ -4501,7 +4518,7 @@ void MainWindow::resizeEvent(QResizeEvent* event) {
   // the data pane and the gaps — because the pane can only have what is left over.
   if (transport_ == nullptr) return;
   constexpr int kSingleRowW = 24 * 14 + 23 * 2 + 2;   // the strip's own single-row width
-  constexpr int kOthers = 46 + 150 + 248 + 5 * 16;    // rail + buttons + data pane + gaps
+  const int kOthers = metrics::kRailWidth + 150 + 248 + 5 * 16;    // rail + buttons + data pane + gaps
   transport_->setChannelColumns(event->size().width() - kOthers >= kSingleRowW ? 24 : 12);
   // THE AXIS RE-FITS, and the overlay re-covers. Both are here rather than on a timer because a resize is
   // exactly the event that invalidates them: a fitted axis that kept the width it was fitted at draws the
@@ -8561,6 +8578,7 @@ std::vector<std::string> MainWindow::uiStringsReport() const {
       // generated from the registry, so a game added to the catalogue and not to this list is exactly
       // what the user's "we've tested" wording would be lying about.
       "open.info",
+      "open.driver_status.title", "open.driver_status.hint", "transport.vu.playback_mode",
   };
   const std::size_t total = sizeof(keys) / sizeof(keys[0]);
   int failed = 0;
@@ -9370,8 +9388,22 @@ akseq::collection::SongCatalog MainWindow::snesCollectionCatalog() const {
   }
   // THE DRIVER ANSWERS FOR ITS OWN EFFECTS. A null member is the contract's "this driver cannot do
   // that"; the effects tab then shows its empty message, which is the same answer as an empty vector.
-  if (const auto* importDriver = akseq::codec::snes::akaoSnesDriverForRom(romBytes_);
-      importDriver != nullptr && importDriver->listSoundEffects != nullptr) {
+  //
+  // SD2/SD3/SMRPG ARE NOT IN `kDrivers` (openRom claims them by content probe and synthesises via
+  // `buildSnescartSpcFromRom`), so their effects come from the snescart layout rather than a
+  // registry row — same tab, same columns, same `openSnesSoundEffect` index space.
+  if (snescartRomGame_ >= 0) {
+    using akseq::codec::snes::SnescartGame;
+    const auto game = static_cast<SnescartGame>(snescartRomGame_);
+    for (const auto& effect : akseq::codec::snes::snescartListSoundEffects(game, romBytes_)) {
+      char buf[32];
+      std::snprintf(buf, sizeof buf, "Sound Effect %02X", effect.index);
+      catalog.soundEffects.push_back(catalogRow(akseq::collection::SongKind::SoundEffect, buf,
+                                                effect.index, effect.romAddress, effect.byteLength,
+                                                false, effect.verified));
+    }
+  } else if (const auto* importDriver = akseq::codec::snes::akaoSnesDriverForRom(romBytes_);
+             importDriver != nullptr && importDriver->listSoundEffects != nullptr) {
     for (const auto& effect : importDriver->listSoundEffects(romBytes_)) {
       catalog.soundEffects.push_back(catalogRow(akseq::collection::SongKind::SoundEffect,
                                                 effect.title, effect.index, effect.address,
@@ -9555,9 +9587,16 @@ static std::string spcPreviewSourceId(const std::filesystem::path& path) {
 
 bool MainWindow::previewSpcRow(const std::filesystem::path& path, unsigned sampleRate,
                                const akseq::config::MusicSystemDriver* targetDriver) {
-  namespace snes = akseq::codec::snes;
   std::vector<std::uint8_t> bytes;
   if (!akseq::play::readFileBytes(path.string(), bytes) || bytes.empty()) return false;
+  return previewSpcBytesCore(std::move(bytes), sampleRate, targetDriver);
+}
+
+// THE BYTES-LEVEL PREVIEW, so a synthesised cartridge image (docs/133/134) can audition through
+// the exact same decode/bank/bridge steps a file-backed row takes — one body, two entries.
+bool MainWindow::previewSpcBytesCore(std::vector<std::uint8_t> bytes, unsigned sampleRate,
+                                     const akseq::config::MusicSystemDriver* targetDriver) {
+  namespace snes = akseq::codec::snes;
   const auto spc = snes::loadSpc(bytes);
   if (!spc.ok()) return false;
   const auto snapshot = snes::SpcSnapshot::fromBytes(bytes);
@@ -9635,17 +9674,21 @@ bool MainWindow::previewSpcRow(const std::filesystem::path& path, unsigned sampl
       bridge.loopStartTick = song.loopsForever ? song.loopTick : -1;
       bridge.loopEndTick = song.loopsForever ? song.loopEndTick : -1;
       bridge.headTempoPeriod = snes::suzukiTempoPeriodFor(0x81);
-      for (const auto& track : song.sequence.tracks) {
-        bool found = false;
-        for (const auto& e : track.events) {
-          if (e.category == akseq::codec::akao::Category::Tempo && e.mnemonic != nullptr &&
-              std::string_view(e.mnemonic) == "Tempo") {
-            bridge.headTempoPeriod = snes::suzukiTempoPeriodFor(static_cast<std::uint8_t>(e.raw[0]));
-            found = true;
-            break;
+      {
+        // THE EARLIEST TEMPO IN TIME, not track order (see the N-SPC route's note).
+        const akseq::codec::akao::Event* head = nullptr;
+        for (const auto& track : song.sequence.tracks) {
+          for (const auto& e : track.events) {
+            if (e.category == akseq::codec::akao::Category::Tempo && e.mnemonic != nullptr &&
+                std::string_view(e.mnemonic) == "Tempo" &&
+                (head == nullptr || e.tick < head->tick)) {
+              head = &e;
+            }
           }
         }
-        if (found) break;
+        if (head != nullptr) {
+          bridge.headTempoPeriod = snes::suzukiTempoPeriodFor(static_cast<std::uint8_t>(head->raw[0]));
+        }
       }
       snes::SuzukiTargetSong bridged = snes::suzukiToAkao(song.sequence, bridge);
       if (bridged.sequence.tracks.empty()) return false;
@@ -9890,6 +9933,22 @@ void MainWindow::previewPlaySong(int row) {
         picked != nullptr && picked->kind == akseq::collection::SongKind::SoundEffect;
     if (snesIndex < 0) return;
     if (!snesEffect && snesIndex >= static_cast<int>(snesSongs_.size())) return;
+    // AN SD2/SD3/SMRPG CARTRIDGE ROW PREVIEWS THROUGH ITS OWN SYNTHESIS (docs/133/134): the same
+    // assembled SPC the open path uses, auditioned by the same bytes-level preview core — before
+    // the registry-driver check, because these games are not in that registry (they never decode
+    // through decodeRomSong; openSnesSong synthesises and calls openSpcBytes).
+    if (snescartRomGame_ >= 0) {
+      const auto game = static_cast<akseq::codec::snes::SnescartGame>(snescartRomGame_);
+      auto image = snesEffect
+                       ? akseq::codec::snes::buildSnescartSfxSpcFromRom(game, snesIndex, romBytes_)
+                       : akseq::codec::snes::buildSnescartSpcFromRom(
+                             game, static_cast<std::size_t>(snesIndex), romBytes_);
+      if (image.ok() && previewSpcBytesCore(std::move(*image), previewSampleRate, previewTargetDriver)) {
+        return;
+      }
+      songListPane_->setPreviewStatus(false, uiText("songlist.preview.status.error"));
+      return;
+    }
     const auto* importDriver = akseq::codec::snes::akaoSnesDriverForRom(romBytes_);
     if (importDriver == nullptr) {
       songListPane_->setPreviewStatus(false, uiText("songlist.preview.status.error"));
@@ -12940,6 +12999,45 @@ void MainWindow::openRom(const std::filesystem::path& romPath) {
   }
 
   ff5RomMode_ = false;
+  snescartRomGame_ = -1;
+
+  // ---- SD2 / SD3 / SMRPG CARTRIDGES (docs/133/134) ------------------------------------------------
+  //
+  // Content probes, asked before the FF6 registry branch: a Suzuki or SD2 image is not claimed by
+  // probeFf5Rom (different driver image) or the ff6 row, so without this block it fell to the FF4
+  // path and was refused. On a hit the song list is filled from the GENERATED corpus table — the
+  // same FF5 shape (ARAM address + length, addressIsAram) — and openSnesSong synthesises the
+  // chosen song's SPC from ROM + embedded structure and hands it to the ONE snapshot path.
+  {
+    using akseq::codec::snes::SnescartGame;
+    const std::pair<SnescartGame, const char*> games[] = {
+        {SnescartGame::Sd2, "sd2"}, {SnescartGame::Sd3, "sd3"}, {SnescartGame::Smrpg, "smrpg"}};
+    for (const auto& g : games) {
+      if (!akseq::codec::snes::probeSnescartRom(g.first, romBytes_)) continue;
+      const akseq::codec::snes::SnescartTable table = akseq::codec::snes::snescartTable(g.first);
+      snescartRomGame_ = static_cast<int>(g.first);
+      snesSongs_.clear();
+      for (std::size_t i = 0; i < table.rows.size(); ++i) {
+        const auto& s = table.rows[i];
+        akseq::codec::snes::SnesSongEntry entry;
+        entry.index = static_cast<int>(i);
+        entry.title = std::string(s.title);
+        entry.romOffset = s.songAram;  // ARAM address, the same fact FF5's rows report
+        entry.length = s.songLen;
+        entry.addressIsAram = true;
+        snesSongs_.push_back(std::move(entry));
+      }
+      driverId_ = g.second;
+      romRefusal_.clear();
+      statusBar()->showMessage(
+          uiText("status.rom.cartLoaded",
+                 {{"game", std::string(akseq::codec::snes::snescartGameName(g.first))},
+                  {"songs", std::to_string(snesSongs_.size())}}),
+          9000);
+      if (!suppressModals_) showSongListDialog(SongListDialog::Mode::Rom);
+      return;
+    }
+  }
 
   // ---- THE V4 CARTRIDGE: FF6'S DRIVER OR CHRONO TRIGGER'S REARRANGED COPY ("V4-CT") ------------------
   //
@@ -14223,17 +14321,21 @@ bool MainWindow::openSuzukiSpc(std::vector<std::uint8_t>& bytes, QString* error,
   // The head tempo: the driver starts at spcTempo 0x81 (VGMTrans resetVars), overridden by the
   // first absolute Tempo event in stream order when the song states one.
   bridge.headTempoPeriod = snes::suzukiTempoPeriodFor(0x81);
-  for (const auto& track : seq_.tracks) {
-    bool found = false;
-    for (const auto& e : track.events) {
-      if (e.category == akseq::codec::akao::Category::Tempo && e.mnemonic != nullptr &&
-          std::string_view(e.mnemonic) == "Tempo") {
-        bridge.headTempoPeriod = snes::suzukiTempoPeriodFor(static_cast<std::uint8_t>(e.raw[0]));
-        found = true;
-        break;
+  {
+    // THE EARLIEST TEMPO IN TIME, not track order (see the N-SPC route's note).
+    const akseq::codec::akao::Event* head = nullptr;
+    for (const auto& track : seq_.tracks) {
+      for (const auto& e : track.events) {
+        if (e.category == akseq::codec::akao::Category::Tempo && e.mnemonic != nullptr &&
+            std::string_view(e.mnemonic) == "Tempo" &&
+            (head == nullptr || e.tick < head->tick)) {
+          head = &e;
+        }
       }
     }
-    if (found) break;
+    if (head != nullptr) {
+      bridge.headTempoPeriod = snes::suzukiTempoPeriodFor(static_cast<std::uint8_t>(head->raw[0]));
+    }
   }
   playback_.setSuzukiBridge(bridge);
 
@@ -14344,18 +14446,24 @@ bool MainWindow::openNinSpcSpc(std::vector<std::uint8_t>& bytes, QString* error,
                              ? song.playlist.items[song.playlist.loopToIndex].startTick
                              : -1;
   bridge.loopEndTick = seq_.tracks.empty() ? -1 : seq_.tracks.front().endTick;
-  // The head tempo: the first Tempo vcmd in stream order, through the model's own law.
-  for (const auto& track : seq_.tracks) {
-    bool found = false;
-    for (const auto& e : track.events) {
-      if (e.category == akseq::codec::akao::Category::Tempo && e.mnemonic != nullptr &&
-          std::string_view(e.mnemonic) == "Tempo") {
-        bridge.headTempoPeriod = snes::ninSpcTempoPeriodFor(static_cast<std::uint8_t>(e.raw[0]));
-        found = true;
-        break;
+  // The head tempo: the EARLIEST Tempo vcmd in TIME, through the model's own law. The scan used
+  // to take the first tempo in TRACK order, so a song whose track 0 states its tempo late played
+  // the opening at another track's tempo (the driver's tempo cell is global: the first $E2 in
+  // time is the one the cartridge applies, whichever track carries it).
+  {
+    const akseq::codec::akao::Event* head = nullptr;
+    for (const auto& track : seq_.tracks) {
+      for (const auto& e : track.events) {
+        if (e.category == akseq::codec::akao::Category::Tempo && e.mnemonic != nullptr &&
+            std::string_view(e.mnemonic) == "Tempo" &&
+            (head == nullptr || e.tick < head->tick)) {
+          head = &e;
+        }
       }
     }
-    if (found) break;
+    if (head != nullptr) {
+      bridge.headTempoPeriod = snes::ninSpcTempoPeriodFor(static_cast<std::uint8_t>(head->raw[0]));
+    }
   }
   playback_.setNinSpcBridge(bridge);
 
@@ -15316,6 +15424,33 @@ bool MainWindow::openSnesSong(int songIndex, QString* error, bool replaceBankFor
                         /*fromRom=*/true);
   }
 
+  // ---- AN SD2/SD3/SMRPG ROM SONG: THE SAME SYNTHESISE-THEN-ONE-PATH SHAPE AS FF5 -------------------
+  //
+  // The generated table holds this game's rows; `buildSnescartSpcFromRom` assembles a real `.spc`
+  // (driver image from the cartridge, embedded song/DIR/instrument structure, samples from the ROM
+  // or the blob) and `openSpcBytes` takes it through probe, bank, target and — for the Suzuki
+  // games — the playback bridge, exactly as a `.spc` would. Nothing about the open path learns a
+  // fourth game id; only the synthesis is new (docs/133 §, docs/134).
+  if (snescartRomGame_ >= 0) {
+    rememberedSnesMapping_.clear();
+    rememberedSnesTranspose_.clear();
+    rememberedSnesReverb_ = -1;
+    const auto game = static_cast<akseq::codec::snes::SnescartGame>(snescartRomGame_);
+    auto image = akseq::codec::snes::buildSnescartSpcFromRom(
+        game, static_cast<std::size_t>(songIndex), romBytes_);
+    if (!image.ok()) {
+      if (error != nullptr) {
+        *error = QStringLiteral("%1 ROM image: %2")
+                     .arg(QString::fromUtf8(akseq::codec::snes::snescartGameName(game)))
+                     .arg(QString::fromStdString(image.error.detail));
+      }
+      return false;
+    }
+    songSourceLabel_ = QString::fromStdString(romPath_.stem().string());
+    return openSpcBytes(*image, error, QString::fromStdString(snesEntry.title), /*replaceBank=*/false,
+                        /*fromRom=*/true);
+  }
+
   // ---- AN FF6 ROM SONG: THE DRIVER'S OWN DECODE, ITS OWN ROWS, AND THE MODAL THE USER ASKS FOR ------
   //
   // The user's expectation, verbatim: "the user can open the FF6 rom, find the entire song list, select a
@@ -16021,6 +16156,25 @@ bool MainWindow::openSnesSong(int songIndex, QString* error, bool replaceBankFor
 // unusable. The source game's own bank is the faithful answer for a music song too - the modal only exists
 // for a CROSS-system conversion, which opening a one-shot is not.
 bool MainWindow::openSnesSoundEffect(int sfxIndex, QString* error) {
+  // SD2/SD3/SMRPG: synthesise the effect's SPC and take the ONE snapshot path, exactly as a
+  // music row does — bank, target and (for the Suzuki games) the playback bridge come free.
+  if (snescartRomGame_ >= 0) {
+    const auto game = static_cast<akseq::codec::snes::SnescartGame>(snescartRomGame_);
+    auto image = akseq::codec::snes::buildSnescartSfxSpcFromRom(game, sfxIndex, romBytes_);
+    if (!image.ok()) {
+      if (error != nullptr) {
+        *error = QStringLiteral("%1 SFX: %2")
+                     .arg(QString::fromUtf8(akseq::codec::snes::snescartGameName(game)),
+                          QString::fromStdString(image.error.detail));
+      }
+      return false;
+    }
+    char title[32];
+    std::snprintf(title, sizeof title, "Sound Effect %02X", sfxIndex);
+    songSourceLabel_ = QString::fromStdString(romPath_.stem().string());
+    return openSpcBytes(*image, error, QString::fromUtf8(title), /*replaceBank=*/false,
+                        /*fromRom=*/true);
+  }
   const auto* importDriver = akseq::codec::snes::akaoSnesDriverForRom(romBytes_);
   if (importDriver == nullptr || importDriver->decodeRomSoundEffect == nullptr) {
     if (error != nullptr) *error = QStringLiteral("this ROM's driver has no sound-effect reader");
@@ -19093,6 +19247,17 @@ void MainWindow::applyWindowTitle(const QString& title) {
 }
 
 bool MainWindow::eventFilter(QObject* watched, QEvent* event) {
+  // Never allow sidebar/rail buttons to consume Space: Space is reserved for play/stop.
+  if (event->type() == QEvent::KeyPress) {
+    auto* ke = static_cast<QKeyEvent*>(event);
+    if (ke->key() == Qt::Key_Space) {
+      if (watched == rail_ || (rail_ != nullptr && rail_->isAncestorOf(qobject_cast<const QWidget*>(watched)))) {
+        keyPressEvent(ke);
+        return true;
+      }
+    }
+  }
+
   // ================= THE TRACK LIST'S DIVIDER, DRAGGED BY US =================
   //
   // The user: *"the pane where the track list is to the timeline doesn't move"*. Measured, and they are

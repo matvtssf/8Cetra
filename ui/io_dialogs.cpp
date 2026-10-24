@@ -897,8 +897,13 @@ OpenChoiceDialog::OpenChoiceDialog(const Theme& theme, QWidget* parent)
   infoBtn->setObjectName(QStringLiteral("modalCloseButton"));
   infoBtn->setFixedSize(24, 24);
   infoBtn->setCursor(Qt::PointingHandCursor);
-  infoBtn->setToolTip(QString::fromStdString(infoTip));
-  infoBtn->setAccessibleName(QString::fromStdString(infoTip));
+  const QString infoHint = QString::fromStdString(akseq::loc::tr("open.driver_status.hint"));
+  infoBtn->setToolTip(infoHint);
+  infoBtn->setAccessibleName(infoHint);
+  connect(infoBtn, &QPushButton::clicked, this, [&theme, this]() {
+    DriverStatusDialog dlg(theme, this);
+    dlg.exec();
+  });
   topRow->addWidget(infoBtn);
 
   auto* closeBtn = makeModalCloseButton(this);
@@ -2552,6 +2557,148 @@ void InstrumentMappingDialog::mousePressEvent(QMouseEvent* event) {
 // A DRAG ON THE HEADER STRIP MOVES THE WINDOW. Bounded to the top 36px so a press that lands on a CARD
 // cannot be swallowed by the window manager - the defect that made the three choices unclickable.
 void OpenChoiceDialog::mousePressEvent(QMouseEvent* event) {
+  if (event->button() == Qt::LeftButton && event->position().y() < 36 &&
+      windowHandle() != nullptr) {
+    windowHandle()->startSystemMove();
+    event->accept();
+    return;
+  }
+  QDialog::mousePressEvent(event);
+}
+
+// ---------------------------------------------------------------------------
+// DriverStatusDialog — implementation
+// ---------------------------------------------------------------------------
+
+DriverStatusDialog::DriverStatusDialog(const Theme& theme, QWidget* parent)
+    : QDialog(parent) {
+  setWindowTitle(QString::fromStdString(akseq::loc::tr("open.driver_status.title")));
+  setWindowFlags(Qt::Dialog | Qt::FramelessWindowHint);
+  setModal(true);
+  setFixedSize(620, 560);
+  setStyleSheet(theme.dialogStyleSheet());
+
+  auto* col = new QVBoxLayout(this);
+  col->setContentsMargins(18, 16, 18, 18);
+  col->setSpacing(12);
+
+  auto* topRow = new QHBoxLayout();
+  topRow->setContentsMargins(0, 0, 0, 0);
+
+  auto* title = new QLabel(QString::fromStdString(akseq::loc::tr("open.driver_status.title")), this);
+  title->setObjectName(QStringLiteral("dialogHeaderTitle"));
+  topRow->addWidget(title);
+  topRow->addStretch(1);
+
+  auto* closeBtn = makeModalCloseButton(this);
+  topRow->addWidget(closeBtn);
+  col->addLayout(topRow);
+
+  auto* note = new QLabel(QStringLiteral("Driver development and implementation status by master music system:"), this);
+  note->setObjectName(QStringLiteral("dialogNote"));
+  col->addWidget(note);
+
+  auto* scrollArea = new QScrollArea(this);
+  scrollArea->setFrameShape(QFrame::NoFrame);
+  scrollArea->setWidgetResizable(true);
+  scrollArea->setStyleSheet(QStringLiteral("QScrollArea { background: transparent; border: none; }"));
+
+  auto* container = new QWidget();
+  container->setStyleSheet(QStringLiteral("background: transparent;"));
+  auto* containerLayout = new QVBoxLayout(container);
+  containerLayout->setContentsMargins(0, 0, 6, 0);
+  containerLayout->setSpacing(10);
+
+  struct StatusEntry {
+    const char* game;
+    const char* status;
+  };
+  struct GroupEntry {
+    const char* masterName;
+    std::vector<StatusEntry> entries;
+  };
+
+  const std::vector<GroupEntry> groups = {
+      {"Akao",
+       {
+           {"Final Fantasy 1/2/3 FC/NES", "mid to near completion, still issues / volume issues / sfx extraction issues"},
+           {"Final Fantasy 4/5/6 SFC/SNES", "mid to near completion, still issues / sfx extraction issues"},
+           {"Chrono Trigger SNES", "mid to near completion, noise issues / sfx not perfect yet"},
+           {"Final Fantasy 7", "near completion, needs deep audit"},
+           {"Final Fantasy 8", "near completion, needs deep audit"},
+           {"Final Fantasy 9", "mid to near completion, needs deep audit to find issues"},
+       }},
+      {"Suzuki SNES",
+       {
+           {"Seiken Densetsu 2 SNES", "mid to near completion, still issues with echo and some songs have corrupted pitches and sequences or using wrong samples"},
+           {"Seiken Densetsu 3 SNES", "mid to near completion, still issues with echo and some songs have corrupted pitches and sequences or using wrong samples"},
+           {"Super Mario RPG", "mid to near completion, still issues with echo and some songs have corrupted pitches and sequences or using wrong samples. Missing pitch slides"},
+       }},
+      {"N-SPC",
+       {
+           {"Super Mario World SNES", "very beta and not working fully yet, bad sequences"},
+           {"Super Mario All-Stars SNES", "very beta and not working fully yet, bad sequences"},
+           {"ActRaiser 1 and 2", "very beta and not working fully yet, bad sequences and tuning"},
+       }},
+      {"Sony SEQ/VAB",
+       {
+           {"Final Fantasy 1/2 PS1", "mid to near completion, needs deep audit to find issues."},
+       }},
+      {"TOSE SNTp",
+       {
+           {"Chrono Trigger PSX", "near completion. No output driver, mapped to FF9"},
+       }},
+      {"Nintendo DS (SDAT)",
+       {
+           {"Final Fantasy 3/4 DS", "mid to near completion, needs deep audit to find issues. Maps to FF9 driver"},
+           {"Chrono Trigger DS", "mid to near completion. Needs deep audit. Maps to FF9 driver"},
+       }},
+  };
+
+  for (const auto& grp : groups) {
+    auto* card = new QFrame(container);
+    card->setObjectName(QStringLiteral("dialogCard"));
+    auto* cardLayout = new QVBoxLayout(card);
+    cardLayout->setContentsMargins(14, 12, 14, 12);
+    cardLayout->setSpacing(8);
+
+    auto* grpTitle = new QLabel(QString::fromLatin1(grp.masterName), card);
+    grpTitle->setStyleSheet(QStringLiteral("font-weight: bold; font-size: 13px; color: %1;")
+                                .arg(theme.accent.name()));
+    cardLayout->addWidget(grpTitle);
+
+    for (const auto& item : grp.entries) {
+      auto* itemCol = new QVBoxLayout();
+      itemCol->setContentsMargins(0, 0, 0, 0);
+      itemCol->setSpacing(2);
+
+      auto* gameLabel = new QLabel(QString::fromLatin1(item.game), card);
+      QFont gf = gameLabel->font();
+      gf.setBold(true);
+      gf.setPixelSize(11);
+      gameLabel->setFont(gf);
+      gameLabel->setStyleSheet(QStringLiteral("color: %1;").arg(theme.textPrimary.name()));
+      itemCol->addWidget(gameLabel);
+
+      auto* statusLabel = new QLabel(QString::fromLatin1(item.status), card);
+      QFont sf = statusLabel->font();
+      sf.setPixelSize(10);
+      statusLabel->setFont(sf);
+      statusLabel->setWordWrap(true);
+      statusLabel->setStyleSheet(QStringLiteral("color: %1;").arg(theme.textDim.name()));
+      itemCol->addWidget(statusLabel);
+
+      cardLayout->addLayout(itemCol);
+    }
+    containerLayout->addWidget(card);
+  }
+
+  containerLayout->addStretch(1);
+  scrollArea->setWidget(container);
+  col->addWidget(scrollArea, 1);
+}
+
+void DriverStatusDialog::mousePressEvent(QMouseEvent* event) {
   if (event->button() == Qt::LeftButton && event->position().y() < 36 &&
       windowHandle() != nullptr) {
     windowHandle()->startSystemMove();

@@ -31,7 +31,7 @@ enum class SidebarIcon {
 
 // `colour` is the glyph colour; the icon is generated at `size` logical pixels and carries the
 // caller's device pixel ratio so it stays sharp on a scaled display.
-[[nodiscard]] QIcon sidebarIcon(SidebarIcon which, const QColor& colour, int size = 18);
+[[nodiscard]] QIcon sidebarIcon(SidebarIcon which, const QColor& colour, int size = 19);
 
 // ---------------------------------------------------------------------------------------------
 // Transport icons
