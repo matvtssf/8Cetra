@@ -58,6 +58,14 @@ constexpr std::array<std::uint8_t, 27> kWidths = {
     0x01, 0x01, 0x02, 0x03, 0x00, 0x01, 0x02, 0x01, 0x02, 0x01, 0x01, 0x03, 0x00, 0x01,
     0x02, 0x03, 0x01, 0x03, 0x03, 0x00, 0x01, 0x03, 0x00, 0x03, 0x03, 0x03, 0x01};
 
+// THE EARLIER (SMW) WIDTHS, slots $DA..$F2 — the decoder's own table (ninspc_spc.cpp), which is
+// the driver's length table once its whole-instruction counts are converted ($ED takes none).
+// Re-encoding an edited Earlier song through the Standard widths wrote the wrong operand count
+// for nearly every command — the streams desynced the moment one carried a 2- or 3-operand vcmd.
+constexpr std::array<std::uint8_t, 25> kEarlierWidths = {
+    0x01, 0x01, 0x02, 0x03, 0x03, 0x00, 0x01, 0x02, 0x01, 0x02, 0x01, 0x03, 0x00, 0x01,
+    0x02, 0x03, 0x01, 0x03, 0x03, 0x00, 0x01, 0x03, 0x00, 0x03, 0x03};
+
 }  // namespace
 
 base::Result<SpcExportResult> exportNinSpcSpc(std::string_view driverId,
@@ -224,6 +232,12 @@ base::Result<SpcExportResult> exportNinSpcSpc(std::string_view driverId,
     // (opcode + raw operands), so the stream is a transcription — with the state a fresh section
     // needs (the driver's defaults) written first where the model's first event assumes it.
     const std::uint8_t vcmdBase = probe.profile == NinSpcProfile::Earlier ? 0xDA : 0xE0;
+    // THE PROFILE'S OWN WIDTHS (see kEarlierWidths above): the Standard table mis-writes every
+    // Earlier stream that carries a multi-operand command.
+    const bool earlier = probe.profile == NinSpcProfile::Earlier;
+    const std::span<const std::uint8_t> widths =
+        earlier ? std::span<const std::uint8_t>(kEarlierWidths)
+                : std::span<const std::uint8_t>(kWidths);
     std::vector<std::vector<std::uint8_t>> streams(sequence.tracks.size());
     int eventsWritten = 0;
     int notesWritten = 0;
@@ -240,7 +254,14 @@ base::Result<SpcExportResult> exportNinSpcSpc(std::string_view driverId,
                     if (e.category == Category::Note) ++notesWritten;
                     break;
                 case Category::End:
-                    stream.push_back(0x00);
+                    // NOTHING IS WRITTEN FOR AN END EVENT. The landed model carries one End per
+                    // SECTION (each section's stream terminates), and this writer flattens all
+                    // sections into ONE stream: writing every End as its `$00` byte would end
+                    // the flattened track at the end of the first section — measured on SMW
+                    // "02 Title" (2026-10-24): the re-import landed 229 of 1415 notes, with the
+                    // one single-section track byte-exact. The section end is an execution fact
+                    // of the SOURCE layout, not an event of the flattened one, and the closing
+                    // `$00` below is the track's one real end.
                     break;
                 case Category::Loop:
                     // PATTERN LOOPS ARE DROPPED IN A RE-ENCODE, and their body plays once. A
@@ -254,7 +275,7 @@ base::Result<SpcExportResult> exportNinSpcSpc(std::string_view driverId,
                 case Category::Tempo: {
                     if (e.opcode >= vcmdBase) {
                         const std::uint8_t v = static_cast<std::uint8_t>(e.opcode - vcmdBase);
-                        const int width = v < kWidths.size() ? kWidths[v] : -1;
+                        const int width = v < widths.size() ? widths[static_cast<std::size_t>(v)] : -1;
                         if (width < 0) {
                             ++droppedEvents;
                             continue;
@@ -295,9 +316,13 @@ base::Result<SpcExportResult> exportNinSpcSpc(std::string_view driverId,
                        "; the export is refused rather than truncated (docs/132 §5.2)"};
         return r;
     }
+    // THE PLAYLIST IS SIX BYTES AND THE SECTION MUST CLEAR IT. `sectionAt = regionLo + 4` sat the
+    // section header's FIRST word — track 0's stream pointer — on top of the playlist's jump
+    // destination word (written last), so track 0 decoded THE PLAYLIST ITSELF: one misread note,
+    // then the jump byte's `$00` ended the track. Measured on SMW "02 Title" (2026-10-24): the
+    // re-import landed 1 of track 0's 159 notes and every multi-section track came back short.
     const std::uint16_t playlistAt = static_cast<std::uint16_t>(regionLo);
-    const std::uint16_t sectionAt =
-        static_cast<std::uint16_t>(regionLo + 4);  // playlist words first
+    const std::uint16_t sectionAt = static_cast<std::uint16_t>(regionLo + 6);
     std::size_t at = sectionAt + 16;
     std::vector<std::uint16_t> trackAddrs(sequence.tracks.size(), 0);
     for (std::size_t t = 0; t < streams.size(); ++t) {

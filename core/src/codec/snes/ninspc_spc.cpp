@@ -136,7 +136,6 @@ struct StatusLayout {
 };
 constexpr StatusLayout kStandardStatus{0xC8, 0xC9, 0xCA, 0xDF, 0xC7, 0xE0};
 constexpr StatusLayout kEarlierStatus{0xC6, 0xC7, 0xD0, 0xD9, 0xC5, 0xDA};
-
 [[nodiscard]] const StatusLayout& statusFor(NinSpcProfile profile) {
     return profile == NinSpcProfile::Earlier ? kEarlierStatus : kStandardStatus;
 }
@@ -247,6 +246,8 @@ NinSpcProbe probeNinSpcSpc(std::span<const std::uint8_t> aram) {
         probe.instrSlotBytes = 6;
         probe.vcmdLengthTableAram = lenTable;
         probe.firstVcmd = firstVcmd;
+        probe.percussionStatusMin = kStandardStatus.percussionMin;
+        probe.percussionStatusMax = kStandardStatus.percussionMax;
         probe.volumeTable = kVolumeTableStandard;
         probe.durRateTable = kDurRateTableStandard;
         probe.panTable = kPanTableStandard;
@@ -285,6 +286,8 @@ NinSpcProbe probeNinSpcSpc(std::span<const std::uint8_t> aram) {
             aram[static_cast<std::size_t>(load) + 3] |
             (aram[static_cast<std::size_t>(load) + 6] << 8));
         probe.instrSlotBytes = 5;
+        probe.percussionStatusMin = kEarlierStatus.percussionMin;
+        probe.percussionStatusMax = kEarlierStatus.percussionMax;
         probe.volumeTable = kVolumeTableEarlier;
         probe.durRateTable = kDurRateTableEarlier;
         probe.panTable = kPanTableStandard;
@@ -502,7 +505,7 @@ bool locateNinSpcPlaylist(std::span<const std::uint8_t> aram, const NinSpcProbe&
 namespace {
 
 struct TrackState {
-    std::uint8_t duration = 16;   // the note-param span, in ticks
+    std::uint8_t duration = 1;    // the note-param span, in ticks (the reference's own default)
     std::uint8_t rateIndex = 7;   // the duration-rate table index (max = full length)
     std::uint8_t velIndex = 15;   // the velocity table index
     int transpose = 0;            // per-track, folded into keys
@@ -771,9 +774,10 @@ struct SectionEvents {
                     case 0x11: push(opAt, op, Category::Control, "PitchEnvelopeTo", {o[0], o[1], o[2]}, 0, -1, 0, 0); break;
                     case 0x12: push(opAt, op, Category::Control, "PitchEnvelopeFrom", {o[0], o[1], o[2]}, 0, -1, 0, 0); break;
                     case 0x13:
-                        // $ED: VGMTrans leaves this slot unassigned for this dialect; one
-                        // operand is consumed (the width table) and the event is named as such.
-                        push(opAt, op, Category::Control, "Unassigned", {o[0]}, 0, -1, 0, 0);
+                        // $ED: this dialect's own length table gives it NO operand (measured —
+                        // the hand table's phantom byte desynced streams), and VGMTrans leaves
+                        // the slot unassigned. A zero-operand event lands; NOTHING is invented.
+                        push(opAt, op, Category::Control, "Unassigned", {}, 0, -1, 0, 0);
                         break;
                     case 0x14: push(opAt, op, Category::Control, "Tuning", {o[0]}, 0, -1, 0, 0); break;
                     case 0x15: push(opAt, op, Category::Control, "EchoOn", {o[0], o[1], o[2]}, 0, -1, 0, 0); break;

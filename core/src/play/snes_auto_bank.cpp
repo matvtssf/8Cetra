@@ -3049,9 +3049,10 @@ std::shared_ptr<const AkaoBank> buildNinSpcBankForImport(std::span<const std::ui
   }
 
   // ---- the drum rows, in slot order, skipping the holes -----------------------------------------
-  // THE PROFILE'S OWN PERCUSSION STATUS BASE: $CA Standard, $D0 Earlier. Hardcoding the Standard
-  // byte looked SMW's drum slots up against the wrong logicals.
-  const int percussionByteBase = song.probe.profile == snes::NinSpcProfile::Earlier ? 0xD0 : 0xCA;
+  // THE PROFILE'S OWN PERCUSSION STATUS BASE, from the probe (the one source every consumer
+  // shares): $CA Standard, $D0 Earlier. Hardcoding the Standard byte looked SMW's drum slots up
+  // against the wrong logicals.
+  const int percussionByteBase = song.probe.percussionStatusMin;
   for (std::size_t s = 0; s < song.slotToArticulation.size(); ++s) {
     const int byte = percussionByteBase + static_cast<int>(s);
     const int logical = byte < static_cast<int>(song.logicalForByte.size())

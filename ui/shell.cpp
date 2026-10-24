@@ -9588,6 +9588,7 @@ bool MainWindow::previewSpcRow(const std::filesystem::path& path, unsigned sampl
       bridge.slotToArticulation = &song.slotToArticulation;
       bridge.panTable = song.probe.panTable;
       bridge.volumeTable = song.probe.volumeTable;
+      bridge.percussionStatusMin = song.probe.percussionStatusMin;
       if (song.playlist.loopToIndex < song.playlist.items.size() &&
           song.playlist.items[song.playlist.loopToIndex].startTick >= 0) {
         bridge.loopStartTick = song.playlist.items[song.playlist.loopToIndex].startTick;
@@ -14335,6 +14336,9 @@ bool MainWindow::openNinSpcSpc(std::vector<std::uint8_t>& bytes, QString* error,
   bridge.slotToArticulation = &snesNinSpcSlotMap_;
   bridge.panTable = song.probe.panTable;
   bridge.volumeTable = song.probe.volumeTable;
+  // THE PROFILE'S OWN PERCUSSION BASE: $D0 on SMW. The Standard default made every Earlier drum
+  // note resolve to slot 6..15 and no kit program was ever emitted (the silent-drums defect).
+  bridge.percussionStatusMin = song.probe.percussionStatusMin;
   bridge.loopStartTick = song.playlist.loopToIndex < song.playlist.items.size() &&
                                  song.playlist.items[song.playlist.loopToIndex].startTick >= 0
                              ? song.playlist.items[song.playlist.loopToIndex].startTick

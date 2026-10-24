@@ -18,8 +18,6 @@ using akseq::codec::akao::Event;
 using akseq::codec::akao::Sequence;
 using akseq::codec::akao::Track;
 
-constexpr std::uint8_t kPercMin = 0xCA;
-
 // FF7's note-byte laws (akao_seq.cpp): a note is `key%12 * 11 + lengthIndex`, a tie is
 // `0x84 + lengthIndex` (0x84..0x8E), a rest is `13*11 + lengthIndex`.
 [[nodiscard]] constexpr std::uint8_t tieOpcode(int lengthIndex) noexcept {
@@ -37,6 +35,13 @@ struct Build {
     int program = -1;          // the mapped value the last 0xA1 carried
     int melodicProgram = -1;   // to restore after a percussion run
     bool lastWasPercussion = false;
+    // THE GAIN CHAIN, per factor (each 0..255, the driver's own scale). The model's volume cell
+    // is one number, so the factors it stands for are MULTIPLIED into it — the hardware computes
+    // the voice gain as the product of exactly these bytes, and letting any one of them overwrite
+    // the cell alone (what the first version did with the master volume: it wrote the expression
+    // cell the note velocity also lives in) makes the last writer win instead of the product.
+    int masterVol = 0xFF;
+    int trackVol = 0xFF;
 
     void pushRaw(std::uint8_t opcode, Category cat, const char* mnemonic,
                  std::initializer_list<std::uint8_t> raw) {
@@ -57,6 +62,31 @@ struct Build {
             e.operand = e.raw[0] | (e.raw[1] << 8);
         }
         out->events.push_back(e);
+    }
+
+    // The driver's `$E5`/`$ED` pair lands as ONE model volume: master x track, halved into the
+    // 0..127 operand the way VGMTrans halves each byte (`addMasterVol(newVol / 2)`). Rounded so a
+    // full-scale pair lands at 127, not 126.
+    void emitVolume() {
+        const int product = (masterVol * trackVol + 0x100) >> 9;
+        pushRaw(0xA3, Category::Control, "Volume",
+                {static_cast<std::uint8_t>(std::clamp(product, 0, 0x7F))});
+    }
+
+    void setMasterVol(int raw) {
+        masterVol = std::clamp(raw, 0, 0xFF);
+        emitVolume();
+    }
+
+    void setTrackVol(int raw) {
+        trackVol = std::clamp(raw, 0, 0xFF);
+        emitVolume();
+    }
+
+    // A fade target that rides the volume cell: the same product, at the fade's own target byte.
+    [[nodiscard]] std::uint8_t foldedTarget(int rawTarget) const {
+        const int product = (masterVol * std::clamp(rawTarget, 0, 0xFF) + 0x100) >> 9;
+        return static_cast<std::uint8_t>(std::clamp(product, 0, 0x7F));
     }
 
     void pushEvent(const Event& e) {
@@ -231,6 +261,7 @@ NinSpcTargetSong ninspcToAkao(const Sequence& landed, const NinSpcTargetOptions&
 
     std::size_t drumsEmitted = 0;
     std::size_t gateGaps = 0;
+    std::size_t patternCalls = 0;
 
     for (std::size_t t = 0; t < landed.tracks.size(); ++t) {
         Build build;
@@ -252,7 +283,9 @@ NinSpcTargetSong ninspcToAkao(const Sequence& landed, const NinSpcTargetOptions&
 
         for (const Event& e : landed.tracks[t].events) {
             // NOTE PARAMS first: they set the gate/velocity state the following notes read, and
-            // the velocity rides the expression cell exactly as VGMTrans's volume/2 law does.
+            // the velocity rides the expression cell exactly as VGMTrans's volume/2 law does —
+            // the expression cell is the velocity's ALONE now; the master volume multiplies into
+            // the volume cell with $ED (see Build::emitVolume).
             if (e.category == Category::Control && e.mnemonic != nullptr &&
                 std::string_view(e.mnemonic) == "NoteParam") {
                 if (e.operandBytes >= 1 && options.volumeTable.size() == 16) {
@@ -269,7 +302,7 @@ NinSpcTargetSong ninspcToAkao(const Sequence& landed, const NinSpcTargetOptions&
             switch (e.category) {
                 case Category::Note: {
                     if (e.mnemonic != nullptr && std::string_view(e.mnemonic) == "Percussion") {
-                        const int slot = e.opcode - kPercMin;
+                        const int slot = e.opcode - options.percussionStatusMin;
                         if (options.slotToArticulation != nullptr && slot >= 0 &&
                             slot < static_cast<int>(options.slotToArticulation->size())) {
                             // The DRUM ROW's own articulation index is what the 0xA1 carries —
@@ -309,15 +342,14 @@ NinSpcTargetSong ninspcToAkao(const Sequence& landed, const NinSpcTargetOptions&
                     break;
                 case Category::Loop: {
                     // KEYED ON THE CANONICAL MNEMONIC, NOT THE OPCODE BYTE: the call vcmd is $EF
-                    // in the Standard dialect and $E9 in Earlier, and a Standard-hardcoded byte
-                    // made every Earlier pattern loop vanish (the decode's mnemonics are the one
-                    // stable vocabulary — that is why the decoder sets them).
+                    // in the Standard dialect and $E9 in Earlier.
                     if (e.mnemonic != nullptr && std::string_view(e.mnemonic) == "Call") {
-                        // The pattern loop's LEFT EDGE; the pattern's events follow once, and the
-                        // pattern-end event below closes it with the count.
-                        build.pushRaw(0xC8, Category::Loop, "LoopStart", {});
-                    } else if (e.opcode == 0x00) {
-                        build.pushRaw(0xC9, Category::Loop, "LoopUntil", {e.raw[0]});
+                        // THE PATTERN CALL EMITS NOTHING. The decode UNROLLS the call — every pass
+                        // of the pattern is already in this track as ordinary events — so a loop
+                        // marker here would be a bare 0xC8 with no closing 0xC9: the Player pairs
+                        // it with the playlist loop's 0xC9 and the song loops from the call site
+                        // instead of its own loop point. Counted, not emitted.
+                        ++patternCalls;
                     }
                     break;
                 }
@@ -388,14 +420,19 @@ NinSpcTargetSong ninspcToAkao(const Sequence& landed, const NinSpcTargetOptions&
                     } else if (mn == "VibratoOff") {
                         build.pushRaw(0xB6, Category::Control, "VibratoOff", {});
                     } else if (mn == "MasterVolume") {
-                        build.setExpression(static_cast<std::uint8_t>((e.raw[0] / 2) & 0x7f));
+                        // THE MASTER VOLUME MULTIPLIES INTO THE VOLUME CELL with $ED's track
+                        // volume (Build::emitVolume) — the hardware computes the voice gain as
+                        // their product. Writing the expression cell (the old form) let the next
+                        // note velocity overwrite the master's level.
+                        build.setMasterVol(e.raw[0]);
                         result.tally.push_back(
-                            "a MASTER volume was applied to this track's expression (the model "
-                            "has one global cell per track, not a mix bus)");
+                            "a MASTER volume multiplies this track's volume cell with $ED's "
+                            "track volume (the model has one volume cell per track, not a mix "
+                            "bus)");
                     } else if (mn == "MasterVolumeFade") {
-                        build.setExpression(static_cast<std::uint8_t>((e.raw[1] / 2) & 0x7f));
+                        build.setMasterVol(e.raw[1]);
                         result.tally.push_back(
-                            "a master volume fade is stepped to its target on this track");
+                            "a master volume fade is stepped to its target in the volume cell");
                     } else if (mn == "TremoloOn") {
                         build.pushRaw(0xB8, Category::Control, "Tremolo", {9, e.raw[1], 0});
                         build.pushRaw(0xB9, Category::Control, "TremoloDepth",
@@ -403,14 +440,13 @@ NinSpcTargetSong ninspcToAkao(const Sequence& landed, const NinSpcTargetOptions&
                     } else if (mn == "TremoloOff") {
                         build.pushRaw(0xBA, Category::Control, "TremoloOff", {});
                     } else if (mn == "Volume") {
-                        build.pushRaw(0xA3, Category::Control, "Volume",
-                                      {static_cast<std::uint8_t>((e.raw[0] / 2) & 0x7f)});
+                        build.setTrackVol(e.raw[0]);
                     } else if (mn == "VolumeFade") {
                         build.pushRaw(0xA9, Category::Control, "ExpressionFade",
-                                      {e.raw[0], static_cast<std::uint8_t>((e.raw[1] / 2) & 0x7f)});
+                                      {e.raw[0], build.foldedTarget(e.raw[1])});
                         result.tally.push_back(
-                            "a volume fade rides the expression cell (the model's volume has no "
-                            "fade)");
+                            "a volume fade rides the expression cell at its master-scaled "
+                            "target (the model's volume has no fade)");
                     } else if (mn == "PitchEnvelopeTo" || mn == "PitchEnvelopeFrom") {
                         build.pushRaw(0xA4, Category::Control, "PitchSlide", {e.raw[1], e.raw[2]});
                         result.tally.push_back(
@@ -530,7 +566,11 @@ NinSpcTargetSong ninspcToAkao(const Sequence& landed, const NinSpcTargetOptions&
     result.tally.push_back("bridge: " + std::to_string(drumsEmitted) +
                            " percussion note(s) mapped to kit programs; " +
                            std::to_string(gateGaps) +
-                           " note(s) whose gate time is shorter than its span became note+rest");
+                           " note(s) whose gate time is shorter than its span became note+rest; " +
+                           std::to_string(patternCalls) +
+                           " pattern call(s) play as their unrolled passes (the decode already "
+                           "expanded them; no loop event is emitted, so the playlist loop stays "
+                           "the song's only 0xC8/0xC9 pair)");
     return result;
 }
 

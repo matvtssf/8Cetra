@@ -18,6 +18,7 @@
 #include <cstdio>
 #include <filesystem>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #ifdef _WIN32
@@ -268,6 +269,7 @@ int main(int argc, char** argv) {
             bridge.slotToArticulation = &song.value.slotToArticulation;
             bridge.panTable = song.value.probe.panTable;
             bridge.volumeTable = song.value.probe.volumeTable;
+            bridge.percussionStatusMin = song.value.probe.percussionStatusMin;
             if (song.value.playlist.loopToIndex < song.value.playlist.items.size() &&
                 song.value.playlist.items[song.value.playlist.loopToIndex].startTick >= 0) {
                 bridge.loopStartTick = song.value.playlist.items[song.value.playlist.loopToIndex].startTick;
@@ -283,6 +285,38 @@ int main(int argc, char** argv) {
                   path.filename().string() + " bridges with at least one note");
             check(bridged.tally.empty() || bridged.tally.front().rfind("REFUSED", 0) != 0,
                   path.filename().string() + " bridge does not refuse");
+            // THE DRUM SLOT THE BRIDGE RESOLVES. The profile's own percussion base is the only
+            // law: an event whose slot falls outside the map is a dropped kit program — the SMW
+            // silent-drums defect (measured 2026-10-24: the hardcoded Standard $CA byte made
+            // every Earlier drum byte $D0..$D9 resolve to slot 6..15 against a 10-slot table, so
+            // no kit program was ever emitted and the drums played the current melodic patch).
+            for (const auto& track : song.value.sequence.tracks) {
+                for (const auto& e : track.events) {
+                    if (e.category == codec::akao::Category::Note && e.mnemonic != nullptr &&
+                        std::string_view(e.mnemonic) == "Percussion") {
+                        const int slot = e.opcode - song.value.probe.percussionStatusMin;
+                        check(slot >= 0 && slot < static_cast<int>(song.value.slotToArticulation.size()),
+                              path.filename().string() + " percussion byte $" +
+                                  std::to_string(e.opcode) + " resolves to a real slot");
+                    }
+                }
+            }
+            // THE BRIDGE'S LOOP MARKERS COME IN PAIRS. The decode unrolls pattern calls, so the
+            // only 0xC8 the bridge may emit is the playlist loop's, and every 0xC8 has its 0xC9 —
+            // an unpaired 0xC8 pairs with the playlist's 0xC9 and the song loops from the call
+            // site instead of its own loop point.
+            for (const auto& track : bridged.sequence.tracks) {
+                std::size_t starts = 0;
+                std::size_t untils = 0;
+                for (const auto& e : track.events) {
+                    if (e.opcode == 0xC8) ++starts;
+                    if (e.opcode == 0xC9) ++untils;
+                }
+                check(starts == untils,
+                      path.filename().string() + " bridge loop markers pair up (" +
+                          std::to_string(starts) + " starts / " + std::to_string(untils) +
+                          " untils)");
+            }
             // THE SONG'S ECHO COMMANDS LAND: $F5 in every ActRaiser song routes voices, so the
             // bridged model must carry a present, enabled echo whose EON came from the stream
             // rather than from nothing (docs/132 section 2.7).
@@ -459,6 +493,68 @@ int main(int argc, char** argv) {
                               std::to_string(diffs) + " vs " + std::to_string(nameDiffs) + ")");
                 }
             }
+            // AN EDITED SMW SONG RE-ENCODES THROUGH THE PROFILE'S OWN WIDTHS. Mode B writes each
+            // vcmd with its profile's operand count; the Standard table (the only table the first
+            // version had) wrote wrong widths for nearly every Earlier command, and the
+            // re-import desynced the moment a multi-operand command was present. The edit
+            // appends one Earlier Volume vcmd ($E7, one operand) to track 0 — enough to leave
+            // verbatim mode — and the round trip must land every note plus the new event.
+            const std::vector<std::uint8_t> editedBytes = readBytes(smwPath / "02 Title.spc");
+            base::Result<NinSpcSong> editedSong = decodeNinSpcSpc(editedBytes);
+            if (editedSong.ok()) {
+                codec::akao::Sequence edited = editedSong.value.sequence;
+                const std::size_t volBefore = std::count_if(
+                    edited.tracks[0].events.begin(), edited.tracks[0].events.end(),
+                    [](const codec::akao::Event& e) {
+                        return e.category == codec::akao::Category::Control && e.opcode == 0xE7;
+                    });
+                codec::akao::Event vol;
+                vol.opcode = 0xE7;  // Earlier $E7: Volume, one operand
+                vol.category = codec::akao::Category::Control;
+                vol.mnemonic = "Volume";
+                vol.operandBytes = 1;
+                vol.raw = {100};
+                vol.operand = 100;
+                edited.tracks[0].events.insert(edited.tracks[0].events.begin() + 1, vol);
+                codec::snes::SpcExportOptions options;
+                options.title = "Title (edited)";
+                base::Result<codec::snes::SpcExportResult> reencoded =
+                    codec::snes::exportNinSpcSpc("smw", edited, editedBytes, options);
+                check(reencoded.ok(), "an edited SMW song re-encodes: " +
+                                          (reencoded.ok() ? std::string()
+                                                          : reencoded.error.detail));
+                if (reencoded.ok()) {
+                    for (const auto& line : reencoded.value.diagnostics) {
+                        logLine("  reencode: " + line);
+                    }
+                    logLine("  reencode budget: used " +
+                            std::to_string(reencoded.value.regionBytesUsed) + " of " +
+                            std::to_string(reencoded.value.regionBytesAvailable) +
+                            ", dropped " + std::to_string(reencoded.value.droppedEvents) +
+                            ", wrote " + std::to_string(reencoded.value.notesWritten) + " notes");
+                    base::Result<NinSpcSong> again = decodeNinSpcSpc(reencoded.value.spc);
+                    check(again.ok(), "the edited SMW export re-imports: " +
+                                          (again.ok() ? std::string() : again.error.detail));
+                    if (again.ok()) {
+                        const std::size_t volAfter = std::count_if(
+                            again.value.sequence.tracks[0].events.begin(),
+                            again.value.sequence.tracks[0].events.end(),
+                            [](const codec::akao::Event& e) {
+                                return e.category == codec::akao::Category::Control &&
+                                       e.opcode == 0xE7;
+                            });
+                        check(volAfter == volBefore + 1,
+                              "the appended volume event survives the Earlier re-encode (" +
+                                  std::to_string(volAfter) + " vs " +
+                                  std::to_string(volBefore + 1) + ")");
+                        check(noteCount(again.value.sequence) ==
+                                  noteCount(editedSong.value.sequence),
+                              "the Earlier re-encode keeps every note (" +
+                                  std::to_string(noteCount(again.value.sequence)) + " vs " +
+                                  std::to_string(noteCount(editedSong.value.sequence)) + ")");
+                    }
+                }
+            }
         }
 #endif
     }
@@ -553,6 +649,7 @@ int main(int argc, char** argv) {
             bridge.slotToArticulation = &song.value.slotToArticulation;
             bridge.panTable = song.value.probe.panTable;
             bridge.volumeTable = song.value.probe.volumeTable;
+            bridge.percussionStatusMin = song.value.probe.percussionStatusMin;
             codec::snes::NinSpcTargetSong bridged =
                 codec::snes::ninspcToAkao(song.value.sequence, bridge);
             // "OPENING" IS WHERE THE USER HEARD THE BEND (2026-10-23), so the order is checked on

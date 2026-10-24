@@ -39,6 +39,11 @@ struct NinSpcTargetOptions {
     std::span<const std::uint8_t> panTable;
     // The note tables, from the probe: the velocity table scales to the model's expression cell.
     std::span<const std::uint8_t> volumeTable;
+    // THE PROFILE'S PERCUSSION STATUS BASE: $CA on the Standard base, $D0 on Earlier/SMW. A
+    // percussion event's slot is `opcode - percussionStatusMin`; this was the Standard byte
+    // hardcoded and every Super Mario World drum note resolved to slot 6..15 against a 10-slot
+    // table — no kit program was ever emitted, which is the user's "SMW drums don't play".
+    std::uint8_t percussionStatusMin = 0xCA;
     // The playlist loop, in the landed model's ticks (-1 = the song does not loop). The bridge
     // emits the AKAO `0xC8`/`0xC9` pair from these; the landed model deliberately carries no
     // synthetic loop events (the source bytes stay clean — docs/132 §4).

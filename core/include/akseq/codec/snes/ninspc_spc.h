@@ -64,6 +64,12 @@ struct NinSpcProbe {
     std::uint8_t percussionBaseZp = 0x5F;
     std::uint8_t percussionBase = 0;
     std::uint8_t sfxPercussionBase = 0;
+    // THE PROFILE'S PERCUSSION STATUS RANGE ($CA-$DF Standard, $D0-$D9 Earlier): the single base
+    // every consumer (bridge, bank, writer) must share. Hardcoding the Standard byte in one of
+    // them is how Super Mario World's drums died silently — the bridge resolved slots 6..15
+    // against a 10-slot table.
+    std::uint8_t percussionStatusMin = 0xCA;
+    std::uint8_t percussionStatusMax = 0xDF;
 
     // The note tables, read from the addresses the dispatch code names, with the canonical
     // Standard/Earlier contents as fallback (docs/132 §2.3).
