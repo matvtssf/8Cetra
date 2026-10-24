@@ -179,7 +179,44 @@ What it did not settle (measured, not hidden):
 * The trace itself: 1920 rows / 1051 sounding / 3 KON onsets over 240 samples, srcn pitch
   sets recorded in `scratch/sd2/oracle_trace.json`.
 
-## 8. Open questions
+## 8. The user's three live defects (2026-10-23) — root causes and fixes
+
+Reported after the first landing: SD2 notes "completely off tune"; "echos playing in
+Final Fantasy VII driver mode when it's supposed to have reverb"; SD2/SD3 "defaulting to
+FF7's driver".
+
+**Off tune — measured cause and fix (`fd24a4c`).** The snapshot slot bank
+(`buildSnesSpcSlotBankForImport`) sourced its per-slot tuning ONLY from the V4/CT probe
+(`Ff6AramProbe::tuningTableAram`). That probe finds nothing on an SD2 image, so every
+row kept the auto bank's default unity while SD2's own words are worth −10.4..+7.0
+semitones per slot (the oracle printed them). The bank now falls back to the V3 tables
+when the V4/CT probe is empty — SD2 `$1800`, FF5 `$1A00` — and reads the per-slot
+envelope page (`$18C0`/`$1AC0`, indexed by slot−32). `sd2_decode` asserts the bank
+detail names `$1800` with a non-zero tuned-row count.
+
+**Echo in FF7 mode — measured cause and fix (`f6519c2` + `bdce014` + `fd24a4c`).**
+`convertFf5SongToFf7` stamps the snapshot's S-DSP echo onto every converted sequence
+(`Sequence::snesEcho.present = true`), and the Player treated that presence as the
+effect choice: the S-DSP unit ran and `if (!snesEcho_.present()) reverb_.setEnabled(...)`
+DISABLED the PS1 reverb. So an FF5/SD2 import under an ff7 target played echo, not
+reverb. The gate is now `PlayerOptions::snesEchoFromModel` (default true — every
+existing caller unchanged), set from the TARGET family in `applySourcePitchPolicy` and
+`applyPreviewOutputTarget`: SNES targets (ff4/ff5/ff6/ct/sd2) keep the snapshot's echo;
+PSX targets (ff7/ff8/ff9) run the PS1 reverb and the summary reports the model echo as
+`present,not-allowed-by-target`. Pinned by a selftest case (load SD2 → `onDriverChange`
+to ff7 → render → assert).
+
+**"Defaulting to FF7" — two surfaces, one fix each.** The SESSION already resolved
+sd2→sd2 correctly (measured: `target bake target=sd2 source=sd2`, and the family
+default-target selftests). The surface the user was reading was the Open dialog: its
+output-driver combo sits on index 0 (ff7) and nothing probed `.spc` folder rows, so the
+Driver row stayed blank until the load corrected the session. Folder `.spc` rows now
+probe the family and suggest the registry's same-id target; SNES ROM sessions get the
+same rule (a ROM preview used to fall back to the ff7 session because `openRom` applies
+no per-game target until a song loads — and the old always-on echo made that lie sound
+like it worked).
+
+## 9. Open questions
 
 * [?] The note-length ORDERING assumption (`docs/44` Q-10) carries over: the VALUES are
   measured for SD2 at `$152C`; the index-vs-length question is still untraced on hardware.
