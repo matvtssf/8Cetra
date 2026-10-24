@@ -309,6 +309,11 @@ Player::Player(const Sequence& sequence, const PlayerOptions& options) {
   pendingLayerVoice_.assign(trackCount, kNoOverlayVoice);
   overlayDisabled_ = options.disableOverlay;
   directArticulation_ = options.directArticulation;
+  // ---- POLYPHONIC TRACKS (FFX / SQUARE-PS2) -------------------------------------------------------
+  // Cached from the option so the render path reads one bool; the per-track
+  // active-note list is sized here alongside the other per-track state.
+  polyphonicTracks_ = options.polyphonicTracks;
+  activeNotesOfTrack_.assign(trackCount, {});
 
   alternateVoiceOfTrack_.assign(trackCount, kNoAlternateVoice);
   alternateOnOfTrack_.assign(trackCount, false);
@@ -573,6 +578,7 @@ Player::Player(const Sequence& sequence, const PlayerOptions& options) {
   // defaults true so every existing caller is unchanged; the shell clears it for a PlayStation-family
   // target, and then this block configures an inert unit and the PS1 reverb above is the only effect.
   snesEchoAllowed_ = options.snesEchoFromModel;
+  snesEchoModelPresent_ = sequence.snesEcho.present;
   snesEchoModelEnabled_ = sequence.snesEcho.present && sequence.snesEcho.enabled && snesEchoAllowed_;
   if (snesEchoAllowed_) {
     snesEcho_.configure(sequence.snesEcho, static_cast<double>(sampleRate_));
@@ -1464,7 +1470,7 @@ std::string Player::effectsDebugSummary() const {
   // model still carries the echo, but the target forbids the path, so the summary says so rather than
   // claiming either family is running it.
   std::string out = "snesEcho[";
-  if (snesEcho_.present() && !snesEchoAllowed_) {
+  if (snesEchoModelPresent_ && !snesEchoAllowed_) {
     out += "present,not-allowed-by-target";
   } else if (snesEcho_.present()) {
     out += snesEcho_.enabled() ? "present,enabled" : "present,disabled";
@@ -2200,8 +2206,15 @@ bool Player::allocateDynamicVoice(std::size_t track) noexcept {
   //    keeps its registers and runs its own ADSR release while no track points at it. Only the
   //    ownership is cleared, so the voice is a tail the allocator may later find free (level 0) or steal
   //    (quietest level). This is what staggers the channel assignment across notes.
+  //
+  //    THE FLUSH IS SKIPPED IN POLYPHONIC MODE (FFX / SQUARE-PS2). A piano chord is several notes on
+  //    one track: each NoteOn must get a FRESH voice that rings alongside the others, not key-off the
+  //    previous one. The previous voice keeps its ownership (voiceTrack_ still names this track) and
+  //    its place in activeNotesOfTrack_, so the next NoteOff can release it by key. voiceOfTrack_[track]
+  //    is still overwritten at the end of this function with the NEW grant — that slot is "the voice
+  //    control cues address", and the full list is activeNotesOfTrack_.
   const std::size_t previous = voiceOfTrack_[track];
-  if (previous < chip::spu::kVoiceCount) {
+  if (previous < chip::spu::kVoiceCount && !polyphonicTracks_) {
     auto& tail = chip_.voices[previous];
     if (tail.envelope.phase != chip::spu::Phase::Off &&
         tail.envelope.phase != chip::spu::Phase::Release) {
@@ -2286,6 +2299,15 @@ void Player::detachDynamicVoice(std::size_t voice) noexcept {
   if (owner != 0xFF && owner < voiceOfTrack_.size() && voiceOfTrack_[owner] == voice) {
     voiceOfTrack_[owner] = 0xFF;
   }
+  // POLYPHONIC MODE: a stolen or aged-off voice must leave the owner's
+  // active-note list too, or a later NoteOff for that key would key-off a
+  // voice now ringing someone else's note.
+  if (owner != 0xFF && polyphonicTracks_ && owner < activeNotesOfTrack_.size()) {
+    auto& notes = activeNotesOfTrack_[owner];
+    for (std::size_t i = notes.size(); i-- > 0;) {
+      if (notes[i].voice == voice) notes.erase(notes.begin() + static_cast<long>(i));
+    }
+  }
   voiceTrack_[voice].store(0xFF, std::memory_order_relaxed);
   // The register masks are per TRACK and are expanded onto whichever voice the track holds, so a voice
   // that stops serving a track loses the previous owner's bits. Without this a stolen voice would keep
@@ -2307,6 +2329,7 @@ void Player::resetDynamicVoiceState(bool resetCounters) noexcept {
   dynamicHeld_ = 0;
   reservedVoiceStart_ = 0;
   reservedVoicePermission_ = 0;
+  for (auto& notes : activeNotesOfTrack_) notes.clear();
   if (resetCounters) {
     for (auto& steals : voiceSteals_) steals.store(0, std::memory_order_relaxed);
     dynamicDrops_.store(0, std::memory_order_relaxed);
@@ -2772,7 +2795,15 @@ void Player::apply(const Cue& cue) noexcept {
       if (bank_ && !bank_->empty()) {
         programOfTrack_[cue.track] = static_cast<std::uint8_t>(resolveProgram(program));
         const AkaoArticulation& art = bank_->articulations[programOfTrack_[cue.track]];
-        if (hasVoice) {
+        // POLYPHONIC TRACKS (FFX): the voice-register writes are SKIPPED while
+        // the track holds notes. A program change arrives immediately before
+        // its note in FFX's stream; writing startBlock/ADPCM-loop to
+        // voiceOfTrack_ here would reconfigure the PREVIOUS note's ringing
+        // voice mid-release. The NoteOn path already does
+        // voice.configure(adsrFromFields(adsrOfTrack_)) with the fields this
+        // cue just stored, so the next note still gets the right envelope —
+        // the only thing skipped is the write to an already-sounding voice.
+        if (hasVoice && !polyphonicTracks_) {
           const std::uint32_t startAddr = (noAttackOfTrack_[cue.track] && art.spuLoop >= art.spuStart)
                                               ? art.spuLoop
                                               : art.spuStart;
@@ -2787,7 +2818,9 @@ void Player::apply(const Cue& cue) noexcept {
         programOfTrack_[cue.track] = static_cast<std::uint8_t>(resolveProgram(program));
         const PreviewInstrument& inst =
             instruments[static_cast<std::size_t>(programOfTrack_[cue.track])];
-        if (hasVoice) {
+        // Same polyphonic skip as the bank path above: a program change must
+        // not reconfigure a ringing chord note's voice.
+        if (hasVoice && !polyphonicTracks_) {
           voice.startBlock = static_cast<std::uint16_t>(inst.startBlock);
           voice.configure(inst.adsr);
         }
@@ -2797,7 +2830,7 @@ void Player::apply(const Cue& cue) noexcept {
         adsrOverrideOfTrack_[cue.track] = false;
       }
       const std::uint8_t alt = alternateVoiceOfTrack_[cue.track];
-      if (hasVoice && alt != kNoAlternateVoice && alt < chip::spu::kVoiceCount) {
+      if (hasVoice && !polyphonicTracks_ && alt != kNoAlternateVoice && alt < chip::spu::kVoiceCount) {
         chip_.voices[alt].startBlock = voice.startBlock;
         chip_.voices[alt].configure(voice.envelope.reg);
         chip_.voices[alt].loop.repeatAddress = voice.loop.repeatAddress;
@@ -3144,6 +3177,14 @@ void Player::apply(const Cue& cue) noexcept {
       // allocation, the 0xF8 alternate, and a layer keyed at the end of the frame.)
       voice.reverbSend = cue.track < reverbOnOfTrack_.size() && reverbOnOfTrack_[cue.track];
       voice.keyOn(chip_.ram);
+      // POLYPHONIC TRACKS (FFX): record this note (voice + key) so the NoteOff
+      // for `cue.a` releases exactly this voice, and a later chord note does
+      // not flush it. voiceOfTrack_[track] already points at `voice` (set by
+      // allocateDynamicVoice); this list is the full set the NoteOff searches.
+      if (polyphonicTracks_ && cue.track < activeNotesOfTrack_.size()) {
+        activeNotesOfTrack_[cue.track].push_back(
+            ActiveNote{static_cast<std::uint8_t>(voiceIndex), static_cast<std::uint8_t>(cue.a)});
+      }
       // A voice the dynamic allocator has just granted carries the TRACK's NON/PMON bits, not whatever the
       // previous owner left there (see applyDynamicVoiceMasks). OneToOne never needs this: its voice is
       // the track's own and the register bits were written by the track's own cues.
@@ -3249,10 +3290,28 @@ void Player::apply(const Cue& cue) noexcept {
       break;
     }
     case CueKind::NoteOff:
-      // WITH NO VOICE THERE IS NOTHING TO KEY OFF. Dynamic mode detaches a track whose voice was stolen,
-      // and the measured driver's release pass then has no mapping for it - the victim is silently cut and
-      // its old owner cannot KOFF the voice the thief is now using. This guard is that rule.
-      if (hasVoice) voice.keyOff();
+      // POLYPHONIC TRACKS (FFX): release EVERY voice this track holds for
+      // `cue.a` (the key), not just the newest. A piano chord is several
+      // notes on one track; each has its own voice in activeNotesOfTrack_,
+      // and each NoteOff releases the one whose key matches. A note already
+      // stolen is not in the list, so its NoteOff is a no-op rather than a
+      // key-off of whoever now owns the voice — the same rule the monophonic
+      // path gets from the `hasVoice` guard.
+      if (polyphonicTracks_ && cue.track < activeNotesOfTrack_.size()) {
+        auto& notes = activeNotesOfTrack_[cue.track];
+        for (std::size_t i = notes.size(); i-- > 0;) {
+          if (notes[i].key != cue.a) continue;
+          if (notes[i].voice < chip::spu::kVoiceCount) {
+            chip_.voices[notes[i].voice].keyOff();
+          }
+          notes.erase(notes.begin() + static_cast<long>(i));
+        }
+      } else {
+        // WITH NO VOICE THERE IS NOTHING TO KEY OFF. Dynamic mode detaches a track whose voice was stolen,
+        // and the measured driver's release pass then has no mapping for it - the victim is silently cut and
+        // its old owner cannot KOFF the voice the thief is now using. This guard is that rule.
+        if (hasVoice) voice.keyOff();
+      }
       {
         const std::uint8_t alt = alternateVoiceOfTrack_[cue.track];
         if (alt != kNoAlternateVoice && alt < chip::spu::kVoiceCount) {
@@ -3317,6 +3376,25 @@ void Player::apply(const Cue& cue) noexcept {
         voiceBaseLeft_[cue.track] = soundingVoice.volumeLeft.level;
         voiceBaseRight_[cue.track] = soundingVoice.volumeRight.level;
       }
+      // POLYPHONIC TRACKS (FFX): a fade or expression change must move EVERY
+      // note the track is holding, not just the newest. The chord's four
+      // held voices all take the same gain — the same arithmetic the single
+      // write above uses, applied to each entry in the active list.
+      if (polyphonicTracks_ && cue.track < activeNotesOfTrack_.size()) {
+        const std::int32_t pan = panOfTrack_[cue.track];
+        const double leftGain = pan <= 64 ? 1.0 : static_cast<double>(127 - pan) / 63.0;
+        const double rightGain = pan >= 64 ? 1.0 : static_cast<double>(pan) / 64.0;
+        for (const auto& held : activeNotesOfTrack_[cue.track]) {
+          if (held.voice >= chip_.voices.size()) continue;
+          auto& other = chip_.voices[held.voice];
+          other.volumeLeft.level = std::clamp(
+              static_cast<std::int32_t>(static_cast<double>(gainOfTrack_[cue.track]) * leftGain), 0,
+              kVolumeUnity);
+          other.volumeRight.level = std::clamp(
+              static_cast<std::int32_t>(static_cast<double>(gainOfTrack_[cue.track]) * rightGain), 0,
+              kVolumeUnity);
+        }
+      }
       // AND THE SECOND LAYER. `applyOverlayBalance` recomputes BOTH voices from the track's gain and the
       // 0xF6 balance, so with a layer open this one call is the whole of what the split needs - and it is
       // CALLED rather than the arithmetic repeated here, because this file has already been bitten once by
@@ -3347,6 +3425,16 @@ void Player::apply(const Cue& cue) noexcept {
         sounding.volumeRight.level = side(rightGain);
         voiceBaseLeft_[cue.track] = sounding.volumeLeft.level;
         voiceBaseRight_[cue.track] = sounding.volumeRight.level;
+      }
+      // POLYPHONIC TRACKS (FFX): a pan change moves every held note of the
+      // track, same as Volume — a held chord all takes the new balance.
+      if (polyphonicTracks_ && cue.track < activeNotesOfTrack_.size()) {
+        for (const auto& held : activeNotesOfTrack_[cue.track]) {
+          if (held.voice >= chip_.voices.size()) continue;
+          auto& other = chip_.voices[held.voice];
+          other.volumeLeft.level = side(leftGain);
+          other.volumeRight.level = side(rightGain);
+        }
       }
       // THE ALTERNATE VOICE THE TRACK ALTERNATES ONTO (0xF8) holds the note that is sounding from the
       // OTHER side of the pair, so it gets the same two levels and its own modulation bases.

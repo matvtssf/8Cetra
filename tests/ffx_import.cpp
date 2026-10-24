@@ -362,6 +362,59 @@ void renderSuite(const fs::path& dir) {
   check(maxVoices > 0, "player.soundingVoices() was non-zero at some point during the render");
 }
 
+// [6] POLYPHONIC TRACKS: render 102 In Zanarkand with polyphonicTracks=true and assert the player
+//     holds MULTIPLE simultaneous notes on one track. The piano theme's first chord is a
+//     multi-note stack on ONE track; the old allocator key-off'd the previous voice on every
+//     NoteOn, so heldNoteCount stayed at 1 even while the chord was "playing". The oracle
+//     (PSF-SPU-Player MCP snapshot_at) measures 10+ active voices at 0.3 s on this song, and the
+//     corpus census shows one track peaking at 7 overlapping notes.
+// ---------------------------------------------------------------------------------------------------
+void polyphonySuite(const fs::path& dir) {
+  std::printf("-- [6] 102 In Zanarkand polyphonic held-note count\n");
+  const auto parsed = parseFile(dir / "102 In Zanarkand.minipsf2");
+  check(parsed.ok(), "102 In Zanarkand.minipsf2 parses for the polyphony suite");
+  if (!parsed.ok()) return;
+  const auto [bgm, wd] = members(parsed.value);
+  if (bgm.empty() || wd.empty()) {
+    check(false, "102 In Zanarkand holds a BGM and a WD");
+    return;
+  }
+  PsxImportOptions options;
+  options.maxModelTracks = codec::akao::kMaxModelTracks;
+  const auto imported = importSquarePs2(bgm, wd, options);
+  check(imported.ok(), "102 In Zanarkand imports for the polyphony suite");
+  if (!imported.ok()) return;
+
+  constexpr int kSampleRate = 44100;
+  constexpr double kSeconds = 2.0;
+  play::PlayerOptions playerOptions;
+  playerOptions.sampleRate = kSampleRate;
+  playerOptions.allocation = config::ChannelAllocation::LowestPriority;
+  playerOptions.bank = std::make_shared<const play::AkaoBank>(imported.value.bank);
+  playerOptions.loop = false;
+  playerOptions.playbackSeconds = kSeconds;
+  playerOptions.polyphonicTracks = true;  // the flag under test
+  play::Player player(imported.value.sequence, playerOptions);
+
+  const std::size_t frames = static_cast<std::size_t>(kSeconds * kSampleRate);
+  std::vector<std::int16_t> stereo(frames * 2, 0);
+  constexpr std::size_t kChunk = 512;
+  std::size_t done = 0;
+  std::size_t maxHeld = 0;
+  while (done < frames) {
+    const std::size_t count = std::min(kChunk, frames - done);
+    player.render(stereo.data() + done * 2, count);
+    done += count;
+    maxHeld = std::max(maxHeld, player.heldNoteCount());
+  }
+  std::printf("  102 In Zanarkand: max held notes = %zu (polyphonicTracks=true)\n", maxHeld);
+  // The piano theme's first chord has at least four simultaneous notes on ONE track (census:
+  // one track peaks at 7 on this song). With the old flush-the-previous behaviour this number
+  // stayed at 1; the check fails if the flush comes back.
+  check(maxHeld >= 4, "102 In Zanarkand holds >= 4 simultaneous notes under polyphonicTracks (got " +
+                          std::to_string(maxHeld) + ")");
+}
+
 }  // namespace
 
 int main() {
@@ -374,6 +427,7 @@ int main() {
   std::printf("-- fixtures (%s)\n", dir.string().c_str());
   (void)corpusSuite(dir);
   renderSuite(dir);
+  polyphonySuite(dir);
   std::printf("-- %d passed, %d failed\n", g_passed, g_failed);
   return g_failed > 0 ? 1 : 0;
 }

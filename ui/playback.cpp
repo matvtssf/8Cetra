@@ -1080,6 +1080,13 @@ bool Playback::load(const akseq::codec::akao::Sequence& seq, const std::vector<s
   options.allocation = allocation_;
   options.reservedVoiceCursor = reservedVoiceCursor_;
   options.hardwareVoices = hardwareVoices_;
+  // POLYPHONIC TRACKS (FFX / SQUARE-PS2): the Square PS2 driver gives every
+  // source note its own voice from the 48-voice pool — a piano chord is
+  // seven overlapping notes on ONE track. PS1 AKAO is monophonic per track,
+  // so the flag stays false there and PS1 output is unchanged. Derived from
+  // the SOURCE driver: the polyphony is a property of the material, not of
+  // whichever output driver is playing it.
+  options.polyphonicTracks = (playbackSourceDriverId_ == "ffx");
   // ---- THE PITCH-RANGE POLICY, FROM THE SOURCE WHEN THE SOURCE IS AN S-DSP SONG ----
   //
   // The user, 2026-10-22: "Voice of Lavos' pitch modulation ... it's not working because the pitch is
@@ -1655,6 +1662,11 @@ void applySourcePitchPolicy(akseq::play::PlayerOptions& options, const std::stri
   // S-DSP-authored song's slides were produced by the additive law, so the same SOURCE-family rule decides
   // it; a PSX song keeps the historical ramp byte-identically.
   options.snesAdditivePitchSlide = isSnesFamily(sourceDriverId);
+  // AND WHETHER THE MODEL'S S-DSP ECHO IS THE EFFECT FOR THIS SESSION. The echo is the TARGET's
+  // effect vocabulary: a SNES target (ff4/ff5/ff6/ct/sd2) plays the snapshot's echo; a PlayStation
+  // target plays the PS1 reverb. Without this line an FF5/SD2 import switched to ff7 kept the
+  // S-DSP echo and the player disabled the PS1 reverb — the user's "echos in FF7 driver mode".
+  options.snesEchoFromModel = isSnesFamily(targetDriverId);
 }
 
 }  // namespace akseq::ui

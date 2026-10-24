@@ -277,6 +277,16 @@ struct PlayerOptions {
   // When set, resolveProgram always returns this articulation index directly.
   // Used for auditioning specific articulations from the instrument/sample panels.
   std::optional<std::size_t> directArticulation;
+  // FFX/SQUARE-PS2 (2026-10-23): a track may hold MULTIPLE simultaneous notes.
+  // The piano theme has a seven-note chord on ONE track (oracle 102 peaks at 7
+  // overlapping notes on a single track; the real driver allocates every one
+  // of them from the 48-voice pool — corpus census, docs/123). PS1 AKAO is
+  // monophonic per track, so the default stays false and PS1 output is
+  // byte-identical. When true, dynamic allocation NEVER flushes the track's
+  // previous voice on NoteOn — each NoteOn gets a fresh voice that rings
+  // until its own NoteOff — and Volume/Pan fan out to every active voice of
+  // the track.
+  bool polyphonicTracks = false;
 };
 
 // One entry of the synthetic bank. Public so a test can assert the mapping rather than trust it.
@@ -513,6 +523,19 @@ class Player {
   }
   [[nodiscard]] std::uint8_t primaryVoiceOf(std::size_t track) const noexcept {
     return track < voiceOfTrack_.size() ? voiceOfTrack_[track] : 0xFF;
+  }
+
+  // The total number of HELD (key-on, not yet released) notes across all
+  // tracks — the polyphony the player is actually sustaining. Zero in
+  // monophonic mode (PS1, where the track-to-voice mapping is one-to-one and
+  // voiceOfTrack_ is the whole story). Used by the FFX import test to assert
+  // that a seven-note chord really does hold seven voices: with the old
+  // flush-the-previous-voice behaviour, this number stayed at 1 even while
+  // the chord was "playing", because each new note key-off'd the last.
+  [[nodiscard]] std::size_t heldNoteCount() const noexcept {
+    std::size_t n = 0;
+    for (const auto& notes : activeNotesOfTrack_) n += notes.size();
+    return n;
   }
 
   // A VOICE'S PITCH, as the register value the chip is playing at.
@@ -1197,6 +1220,22 @@ class Player {
   std::vector<DrumKit> drumKits_;
   std::vector<int> drumKitOfTrack_;  // -1 when the track is not on a drum kit
   std::vector<std::uint8_t> voiceOfTrack_;
+  // ---- POLYPHONIC TRACKS (FFX / SQUARE-PS2) -------------------------------------------------------
+  //
+  // When PlayerOptions::polyphonicTracks is set, each track may have MULTIPLE
+  // notes sounding at once (the piano theme has a seven-note chord on one
+  // track). The single voiceOfTrack_ slot keeps the NEWEST voice for control
+  // cues, and this per-track list keeps every ringing voice with its key so
+  // NoteOff can release the right one. Empty in monophonic mode (PS1).
+  struct ActiveNote {
+    std::uint8_t voice = 0xFF;  // the chip voice this note rings on
+    std::uint8_t key = 0;       // the source key, matched by NoteOff
+  };
+  std::vector<std::vector<ActiveNote>> activeNotesOfTrack_;
+  // Cached from PlayerOptions::polyphonicTracks in prepare(); the render path
+  // reads this rather than re-reading the option so the monophonic branch is a
+  // single bool test.
+  bool polyphonicTracks_ = false;
   // ---- THE OVERLAY LAYER (0xF4) ------------------------------------------------------------------
   //
   // A track with 0xF4 in force sounds on TWO chip voices: its own, from `voiceOfTrack_`, and a second
@@ -1398,6 +1437,9 @@ class Player {
   // `snesEcho_.present()` gate in the cue and render paths reads this instead, so a PlayStation
   // target falls through to the PS1 reverb exactly as a PSX-sourced song does.
   bool snesEchoAllowed_ = true;
+  // The MODEL's echo presence, recorded even when the target forbids the path — the debug summary
+  // says "present,not-allowed-by-target" rather than "absent", which would hide the model fact.
+  bool snesEchoModelPresent_ = false;
   // NON (1F801D94h/96h) and PMON (1F801D90h/92h) as the driver set them: one bit per voice (64-bit
   // since the 48-voice PS2 profile). Kept here
   // rather than read back off the chip because a rewind and a seek REBUILD them from the cues up to the
