@@ -117,13 +117,17 @@ TargetBakeResult beginBakedResult(const codec::akao::Sequence& sequence,
 // --- target-identity helpers -------------------------------------------------------------------------
 
 bool isSnesWriterDriverId(std::string_view id) noexcept {
-  return id == "ff4" || id == "ff5" || id == "ff6";
+  // RADICAL DREAMERS' `rd` IS A V4 WRITER TOO (docs/137): its BSGAME minor keeps FF6's $C4-$F3 command
+  // set (slur/legato/ADSR/tremolo all exist) and has no drum mode, exactly the facts this bake's V4 rule
+  // set encodes, so it takes the FF6 rules under its own id and target label.
+  return id == "ff4" || id == "ff5" || id == "ff6" || id == "rd";
 }
 
 std::string bakeDriverLabel(std::string_view id) {
   if (id == "ff4") return "AKAO SNES V1";
   if (id == "ff5") return "AKAO SNES V3";
   if (id == "ff6") return "AKAO SNES V4";
+  if (id == "rd") return "AKAO SNES V4-BSGAME";
   return "unknown SNES driver";
 }
 
@@ -607,8 +611,8 @@ TargetBakeResult bakeForTargetDriver(const codec::akao::Sequence& sequence,
     return detail::unbakedResult(
         sequence, std::move(bank), targetDriverId,
         "the '" + std::string(targetDriverId) +
-            "' driver is not a Super Nintendo AKAO writer this bake owns (only ff4/ff5/ff6 need their "
-            "model baked); the model is used unchanged");
+            "' driver is not a Super Nintendo AKAO writer this bake owns (only ff4/ff5/ff6/rd need "
+            "their model baked); the model is used unchanged");
   }
   // 2. A SONG WHOSE OWN DRIVER IS THE TARGET IS ALREADY NATIVE: the import's model, bank and snapshot
   //    already sound like that driver, so a bake would only risk changing them.
@@ -627,8 +631,10 @@ TargetBakeResult bakeForTargetDriver(const codec::akao::Sequence& sequence,
   }
 #endif
 #if defined(AKSEQ_BAKE_HAVE_FF6)
-  if (targetDriverId == "ff6") {
-    return detail::bakeFf6Sequence(sequence, std::move(bank), sourceDriverId);
+  if (targetDriverId == "ff6" || targetDriverId == "rd") {
+    // `rd` is Radical Dreamers' V4-BSGAME writer (docs/137 §3.7): FF6's $C4-$F3 command set unchanged,
+    // no drum mode, so the V4 rule set applies under the target's own id and label.
+    return detail::bakeFf6Sequence(sequence, std::move(bank), sourceDriverId, targetDriverId);
   }
 #endif
   // The driver is a SNES writer but its rule file is not linked into this build (the FF5/FF6 rule files

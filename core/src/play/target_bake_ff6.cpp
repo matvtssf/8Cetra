@@ -219,17 +219,20 @@ int countAlreadyProgrammedPercussionTracks(const Sequence& sequence) {
 
 TargetBakeResult bakeFf6Sequence(const codec::akao::Sequence& sequence,
                                  std::shared_ptr<const AkaoBank> bank,
-                                 std::string_view sourceDriverId) {
+                                 std::string_view sourceDriverId,
+                                 std::string_view targetDriverId) {
   // SAME-GAME IS A NO-OP BY DEFINITION: a model that came from a V4 driver already sounds like V4 (its
-  // snapshot echo and its FF6 bank are what make it sound like FF6), so a bake would only risk changing
-  // it. The dispatcher filters this before calling us; the branch stays so the rule is local and testable.
-  if (sourceDriverMatchesTarget(sourceDriverId, "ff6")) {
-    return unbakedResult(sequence, std::move(bank), "ff6",
-                         "the song's own driver is already AKAO SNES V4 (FF6), so its model is native to "
-                         "the target and needs no bake");
+  // snapshot echo and its own bank are what make it sound like the game), so a bake would only risk
+  // changing it. The dispatcher filters this before calling us; the branch stays so the rule is local and
+  // testable. `targetDriverId` is FF6 by default and "rd" for Radical Dreamers' V4-BSGAME minor, which
+  // shares this V4 rule set (docs/137 §3.7: the $C4-$F3 commands are FF6's unchanged).
+  if (sourceDriverMatchesTarget(sourceDriverId, targetDriverId)) {
+    return unbakedResult(sequence, std::move(bank), targetDriverId,
+                         "the song's own driver is already " + bakeDriverLabel(targetDriverId) +
+                             ", so its model is native to the target and needs no bake");
   }
 
-  TargetBakeResult result = beginBakedResult(sequence, std::move(bank), "ff6");
+  TargetBakeResult result = beginBakedResult(sequence, std::move(bank), targetDriverId);
   Sequence& baked = result.sequence;
   TargetBakeReport& report = result.report;
 

@@ -1684,3 +1684,35 @@ target_compile_options(ff4_sfx_spc_export PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /perm
 target_compile_definitions(ff4_sfx_spc_export PRIVATE "AKSEQ_FF4SNES_DIR=\"${CMAKE_SOURCE_DIR}/FF4SNES\"")
 add_test(NAME ff4_sfx_spc_export COMMAND ff4_sfx_spc_export)
 set_tests_properties(ff4_sfx_spc_export PROPERTIES SKIP_RETURN_CODE 3)
+
+# RADICAL DREAMERS (2026-10-24, docs/137). AKAO SNES V4 with the `BSGAME` minor version: the `.spc`
+# decoder/probe, the headerless-cartridge route (music list + SFX table), the native `rd` `.spc` writer and
+# the BSGAME -> FF7 conversion/PSF path. All corpus sections are fixture-gated on `RDSNES/` (the user's 24
+# snapshots + ROM, gitignored) and exit 3 (SKIP) without it; the table/semantic pins are fixture-free.
+add_executable(rd_snes rd_snes.cpp)
+target_link_libraries(rd_snes PRIVATE akseq_core)
+target_compile_options(rd_snes PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
+target_compile_definitions(rd_snes PRIVATE "AKSEQ_RD_DIR=\"${CMAKE_SOURCE_DIR}/RDSNES\"")
+add_test(NAME rd_snes COMMAND rd_snes)
+set_tests_properties(rd_snes PROPERTIES SKIP_RETURN_CODE 3)
+
+add_executable(rd_rom rd_rom.cpp)
+target_link_libraries(rd_rom PRIVATE akseq_core)
+target_compile_options(rd_rom PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
+target_compile_definitions(rd_rom PRIVATE "AKSEQ_RD_DIR=\"${CMAKE_SOURCE_DIR}/RDSNES\"")
+add_test(NAME rd_rom COMMAND rd_rom)
+set_tests_properties(rd_rom PROPERTIES SKIP_RETURN_CODE 3)
+
+add_executable(rd_spc_export rd_spc_export.cpp)
+target_link_libraries(rd_spc_export PRIVATE akseq_core)
+target_compile_options(rd_spc_export PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
+target_compile_definitions(rd_spc_export PRIVATE "AKSEQ_RD_DIR=\"${CMAKE_SOURCE_DIR}/RDSNES\"")
+add_test(NAME rd_spc_export COMMAND rd_spc_export)
+set_tests_properties(rd_spc_export PROPERTIES SKIP_RETURN_CODE 3)
+
+add_executable(rd_convert rd_convert.cpp)
+target_link_libraries(rd_convert PRIVATE akseq_core)
+target_compile_options(rd_convert PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
+target_compile_definitions(rd_convert PRIVATE "AKSEQ_RD_DIR=\"${CMAKE_SOURCE_DIR}/RDSNES\"")
+add_test(NAME rd_convert COMMAND rd_convert)
+set_tests_properties(rd_convert PROPERTIES SKIP_RETURN_CODE 3)

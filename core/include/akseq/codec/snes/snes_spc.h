@@ -19,8 +19,10 @@
 //   FF4  docs/24, docs/27, docs/31, docs/45           akako_snes_v1.cpp / akako_snes_v1.h
 //   FF5  docs/44, docs/58, docs/52                    akako_snes_v3.cpp / v3_convert.cpp
 //   FF6  docs/49, docs/50, docs/55, docs/51           akako_snes_v4.cpp / v4_convert.cpp
+//   CT   docs/94                                      the same V4 writer, `Ff6Variant::ChronoTrigger`
+//   RD   docs/137                                     the same V4 writer, `Ff6Variant::BsGame`
 //
-// and the byte-level effect map is `docs/77-driver-effect-matrix.md` (the "chart" the user named). The
+// and the byte-level effect map is `docs/77-driver-effect-map.md` (the "chart" the user named). The
 // per-driver header comment in `ff4_spc_encode.cpp`, `ff5_spc_encode.cpp` and `ff6_spc_encode.cpp`
 // records which cells of docs/77 each encoder obeys.
 //
@@ -180,7 +182,9 @@ struct SpcExportResult {
 
 // THE PER-DRIVER ENCODERS. Each takes the canonical model and the caller's UNEDITED snapshot of the same
 // game, and returns a new snapshot. Declared here, together, so the dispatch below cannot silently omit
-// one and a test can call a single driver directly.
+// one and a test can call a single driver directly. `exportRdSpc` (the `rd` id) is the ct-shaped wrapper:
+// it validates the base as Radical Dreamers' own V4-BSGAME snapshot and binds the shared V4 encoder to
+// `Ff6Variant::BsGame` (`rd_spc_encode.cpp`), which is the same design `snes_spc.cpp` uses for `ct`.
 [[nodiscard]] base::Result<SpcExportResult> exportFf4Spc(const codec::akao::Sequence& sequence,
                                                          const SpcSnapshot& base,
                                                          const SpcExportOptions& options);
@@ -190,10 +194,14 @@ struct SpcExportResult {
 [[nodiscard]] base::Result<SpcExportResult> exportFf6Spc(const codec::akao::Sequence& sequence,
                                                          const SpcSnapshot& base,
                                                          const SpcExportOptions& options);
+[[nodiscard]] base::Result<SpcExportResult> exportRdSpc(const codec::akao::Sequence& sequence,
+                                                        const SpcSnapshot& base,
+                                                        const SpcExportOptions& options);
 
-// THE ONE ENTRY POINT the output drivers call. `driverId` is a stable driver id ("ff4", "ff5", "ff6");
-// an id this build has no encoder for is `UnsupportedValue` with the id named. `baseSpc` is the user's
-// unedited snapshot; the container is validated here and again structurally by the driver's own probe.
+// THE ONE ENTRY POINT the output drivers call. `driverId` is a stable driver id ("ff4", "ff5", "ff6",
+// "ct", "rd"); an id this build has no encoder for is `UnsupportedValue` with the id named. `baseSpc` is
+// the user's unedited snapshot; the container is validated here and again structurally by the driver's
+// own probe.
 [[nodiscard]] base::Result<SpcExportResult> exportSnesSpc(std::string_view driverId,
                                                           const codec::akao::Sequence& sequence,
                                                           std::span<const std::uint8_t> baseSpc,

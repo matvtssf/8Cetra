@@ -496,6 +496,21 @@ inline constexpr MusicSystemDriver kDrivers[] = {
     {"ct", "driver.title.ct", AkaoVersion::SnesV4, DriverStatus::Current,
      ChannelAllocation::OneToOne, {8, 64u * 1024u, 8}, false, false},
 
+    // RADICAL DREAMERS — AKAO SNES V4 with the `BSGAME` minor version (2026-10-24, docs/137). The id is
+    // `rd` because that is the game's own music-system name in this build, in the Song List and in the
+    // output-target rule: an RD session's default target is its OWN native `rd` writer, NOT ff7.
+    //
+    // WHY IT IS A SEPARATE ROW AND NOT A SECOND CT/FF6 ENTRY: BSGAME is a different V4 minor with its own
+    // vcmd length table (the DT/BSGAME table), its own ARAM bases (header $2400, song $2424), its own
+    // event map ($F4 Volume(Alternate), $F7 echo feedback, $F8 echo FIR, $F9/$FA CPU-controlled,
+    // $FB/$FC percussion on/off, $FD/$FE unknown) and its own driver image. An `.spc` written for it runs
+    // RD's unmodified driver only if the writer reproduces that profile, so the target must be its own row.
+    // The hardware numbers are the SPC700's, like FF6's and CT's: eight voices, 64 KiB of ARAM, eight
+    // tracks (the V4 header is eight pointers). `Current` because this round imports and plays its 24
+    // snapshot fixtures and writes its own `.spc`.
+    {"rd", "driver.title.rd", AkaoVersion::SnesV4, DriverStatus::Current,
+     ChannelAllocation::OneToOne, {8, 64u * 1024u, 8}, false, false},
+
     // THE PLAYSTATION NON-AKAO INPUT SYSTEMS (2026-10-20, docs/100-105). These are SOURCES, not output
     // formats: there is no Sony-libsnd writer and no TOSE writer, and their imported songs are the
     // FF7-shaped model from the moment they land. They are `Current` because this build now imports and
@@ -674,7 +689,7 @@ inline constexpr std::string_view kDefaultDriverId = "ff7";
 // several drivers (the PlayStation rows like "ff5psx"/"ff6psx") are PlayStation systems whose SOURCE is a
 // SNES game — they must not be treated as SNES writers. The id is the writer's own identity.
 [[nodiscard]] constexpr bool isSnesWriterDriverId(std::string_view id) noexcept {
-  return id == "ff4" || id == "ff5" || id == "ff6" || id == "ct";
+  return id == "ff4" || id == "ff5" || id == "ff6" || id == "ct" || id == "rd";
 }
 
 // The AKAO version's own name, for a provenance line in the UI. Untranslated, like an error code:
@@ -788,6 +803,9 @@ inline constexpr SourceOutputTarget kSourceOutputTargets[] = {
     {"sd2", "sd2"},
     {"sd3", "sd3"},
     {"smrpg", "smrpg"},
+    // RADICAL DREAMERS (docs/137): same-id already answers from the registered `rd` writer; the row
+    // makes the "an RD session never falls back to ff7" contract visible as DATA in this table too.
+    {"rd", "rd"},
 };
 
 [[nodiscard]] constexpr std::string_view preferredOutputTargetForSource(

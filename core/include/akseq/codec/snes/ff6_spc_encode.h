@@ -40,12 +40,14 @@
 // `probeFf6SpcAram` finds the V4 driver's own note ladder (`findFf6DriverRomBase`'s fingerprint,
 // searched over ARAM - the same 14 bytes docs/49 section 2.1 proves occur exactly once in the FF6
 // image and nowhere in FF4's or FF5's), then CHECKS that the driver's command-length and pitch tables
-// sit where the ladder implies under ONE OF THE TWO KNOWN V4 LAYOUTS: FF6's (base + $16F9/$158F) or
-// Chrono Trigger's rearranged copy (base + $13CC/$1B6D, docs/94). FF6's sequence-init immediate must
-// still read `$1C24`; CT's is located by its own pattern (`e8 24 8d 20 9a 00 da 00`, song base
-// $2024, measured in all 92 CT `.spc` rips in this tree). An FF5 (V3) or FF4 (V1) snapshot fails the
-// ladder search or every table check, and the probe reports which. Nothing here looks at the ID666
-// title: a renamed dump is still FF6 or CT.
+// sit where the ladder implies under ONE OF THE THREE KNOWN V4 LAYOUTS: FF6's (base + $16F9/$158F),
+// Chrono Trigger's rearranged copy (base + $13CC/$1B6D, docs/94), or BSGAME's (base + $1664/$1DF5, the
+// Radical Dreamers driver; docs/137). FF6's sequence-init immediate must still read `$1C24`; CT's and
+// BSGAME's are located by their own patterns (`e8 24 8d 20 9a 00 da 00`, song base $2024, measured in
+// all 92 CT `.spc` rips in this tree; and `e8 24 8d 24 9a 00`, song base $2424, measured in all 24
+// `RDSNES/*.spc` snapshots). An FF5 (V3) or FF4 (V1) snapshot fails the ladder search or every table
+// check, and the probe reports which. Nothing here looks at the ID666 title: a renamed dump is still
+// FF6, CT or BSGAME.
 #pragma once
 
 #include "akseq/base/error.h"
@@ -75,9 +77,10 @@ namespace akseq::codec::snes {
 // that only has a bool cannot tell a foreign snapshot from an FF6 one whose driver moved.
 struct Ff6AramProbe {
   bool isFf6 = false;
-  // WHICH V4 DRIVER THIS SNAPSHOT'S ARAM HOLDS. FF6's or Chrono Trigger's modified copy; the two are
-  // told apart by the driven tables' POSITIONS AND CONTENT (CT's are at +$1B6D/+$13CC where FF6's are
-  // at +$158F/+$16F9), never by the ID666 title. docs/94 records the measurement.
+  // WHICH V4 DRIVER THIS SNAPSHOT'S ARAM HOLDS: FF6's, Chrono Trigger's modified copy, or Radical
+  // Dreamers' BSGAME revision. The three are told apart by their tables' POSITIONS AND CONTENT (CT's are
+  // at +$1B6D/$13CC where FF6's are at +$158F/+$16F9 and BSGAME's at +$1DF5/+$1664), never by the ID666
+  // title. docs/94 and docs/137 record the measurements.
   Ff6Variant variant = Ff6Variant::FinalFantasy6;
   // THE V4 DRIVER'S BASE IN ARAM, found by the note-ladder search. The driver executes from ARAM
   // `$0200` in FF6's own snapshots (`kFf6DriverAramBase`); this field is where THIS image's copy was
@@ -109,6 +112,21 @@ struct Ff6AramProbe {
   // pointer filler. The `.spc` decode fills `Ff6ConvertOptions::ctSlotEnvelopes` from this page, which is
   // what gives a CT song its cartridge envelopes (the defect this field was added for).
   std::uint16_t adsrTableAram = 0;
+  // WHERE THE DRIVER'S STATIC TABLES WERE FOUND, in ARAM. The probe already proves the tables' CONTENT
+  // by matching the documented copies; these fields report the ADDRESSES it matched at, so a caller can
+  // read the very bytes the driver executes instead of re-deriving the position from the variant (which is
+  // how a wrong layout silently reads another stretch of ARAM). 0 = not checked/not present.
+  //
+  //   FF6     ladder $17D1, vcmd lengths $18F9, pitch table $178F, no handler table checked
+  //   CT      ladder $1DB3, vcmd lengths $15CC, pitch table $1D6D, no handler table checked
+  //   BSGAME  ladder $203B, vcmd lengths $1864, pitch table $1FF5, handler table $17EC
+  //
+  // `commandAddressTableAram` is VGMTrans' `addrVCmdAddrTable` (the 60 u16 handler addresses). BSGAME is
+  // the only layout this build identifies by it, so it stays 0 for FF6/CT.
+  std::uint16_t noteLadderAram = 0;
+  std::uint16_t commandLengthTableAram = 0;
+  std::uint16_t pitchTableAram = 0;
+  std::uint16_t commandAddressTableAram = 0;
   // The header's own fields: D (the track region address), E (the end address), and the eight pointers.
   std::uint16_t trackRegionAddr = 0;
   std::uint16_t endAddr = 0;
@@ -126,11 +144,41 @@ struct Ff6AramProbe {
 // snapshot comes back with `isFf6 == false` and a reason naming which test failed.
 [[nodiscard]] Ff6AramProbe probeFf6SpcAram(std::span<const std::uint8_t> aram);
 
-// Decode the song an FF6 snapshot holds to the FF7-shaped model every output driver consumes.
+// =============================================================================================
+// THE DECODER-LEVEL ENTRY POINTS: ARAM IMAGE IN, `Ff6Song` OUT (NO CONVERTER)
+// =============================================================================================
+//
+// WHAT THEY ARE FOR. `decodeFf6SpcToFf7` / `decodeFf6AramSongToFf7` below are the CONVERTER'S path: they
+// produce the FF7-shaped `akao::Sequence`. But three consumers need the decoder's own model instead, and
+// before these entries existed each would have had to rebuild it:
+//
+//   * the native `.spc` WRITER (round-trip tests: decode the emitted bytes and compare track/note/event
+//     counts and ticks against the source model);
+//   * the RD ROM module (assemble one song's ARAM image from the cartridge and decode it with the same
+//     walk the `.spc` route uses);
+//   * `tests/rd_snes.cpp` (per-song census pins with no converter involved).
+//
+// THE VARIANT IS THE PROBE'S, NOT THE OPTIONS'. `Ff6DecodeOptions::variant` is IGNORED here: the entry
+// point probes the image, so a caller cannot hand the decoder a variant that disagrees with the bytes.
+// `Ff6Song::variant` is the variant the probe established. Everything else in the options
+// (`cpuJumpBranch`, `initialProgram`, `maxEventsPerTrack`) is passed through.
+//
+// A caller that already has a `SpcSnapshot` uses `decodeFf6SpcSong`; a caller that assembled ARAM itself
+// (the ROM route) uses `decodeFf6AramSong`. Both share one walk with the converter path.
+[[nodiscard]] base::Result<Ff6Song> decodeFf6AramSong(
+    std::span<const std::uint8_t> aram, const Ff6DecodeOptions& options = {});
+[[nodiscard]] base::Result<Ff6Song> decodeFf6SpcSong(const SpcSnapshot& snapshot,
+                                                    const Ff6DecodeOptions& options = {});
+
+// Decode the song an FF6/CT/BSGAME snapshot holds to the FF7-shaped model every output driver consumes.
 // `options.cpuJumpBranch` is honoured (it is passed through to the ROM decoder); the per-song tables
 // (`songOrdinal`) are NOT, because an ARAM snapshot does not say which ROM song it came from - a caller
 // that knows must fill `options.songOrdinal` itself, and a caller that does not gets the converter's
 // "no per-slot envelope" path, which is its documented behaviour for an unknown ordinal.
+//
+// THE VARIANT-SPECIFIC ENVELOPE/TUNING PAGES COME FROM THE SNAPSHOT ITSELF: CT's from `$1F80`/`$1F00`
+// (unchanged), and BSGAME's from the pages its own instrument loader names (measured: tuning $2300,
+// ADSR $2380 in all 24 RDSNES snapshots) into `Ff6ConvertOptions::bsGameSlotEnvelopes`.
 [[nodiscard]] base::Result<akao::Sequence> decodeFf6AramSongToFf7(
     std::span<const std::uint8_t> aram, const Ff6ConvertOptions& options = {});
 
@@ -139,10 +187,17 @@ struct Ff6AramProbe {
     const SpcSnapshot& snapshot, const Ff6ConvertOptions& options = {});
 
 // THE SONG REGION'S CAPACITY, in bytes: how much room the snapshot has for a rewritten track region
-// before it would run into data that is not the song's. The song's region begins at `trackRegionAram`;
-// the bytes between its ORIGINAL end and the next non-`$FF` byte are free (they are the ROM's
-// two-byte inter-song gap followed by `$FF` fill - measured: most snapshots begin their uploaded
-// samples two bytes after E, a few have a longer fill run). 0 when the region is not available.
+// before it would run into data that is not the song's. The song's region begins at `trackRegionAram`.
+// TWO RULES, because the two corpora's snapshots are different kinds of capture:
+//   * FF6/CT (`.spc` rips): the bytes between the region's ORIGINAL end and the next non-`$FF` byte are
+//     free (they are the ROM's two-byte inter-song gap followed by `$FF` fill - measured: most snapshots
+//     begin their uploaded samples two bytes after E, a few have a longer fill run).
+//   * BSGAME (RD `.spc` rips): the `$FF` fill rule is WRONG there (it under-reports and can even stop on a
+//     pointer ladder). The RD rule is the driver's own sample directory: the S-DSP DIR page (DSP register
+//     `$5D`) lists every sample's start, so the first used start after the region is the first byte the
+//     driver will not read for the song. MEASURED on all 24 `RDSNES` snapshots: DIR page ARAM $2200,
+//     first used start $3F00, capacity $3F00-$2424 = **6876** bytes.
+// 0 when the region is not available.
 [[nodiscard]] std::uint16_t ff6SpcSongRegionCapacity(const SpcSnapshot& snapshot,
                                                      const Ff6AramProbe& probe) noexcept;
 

@@ -98,6 +98,10 @@ src/codec/snes/ff5_rom_songs_data.cpp
   src/codec/snes/akao_snes_v4.cpp
   src/codec/snes/akao_snes_v4_rom.cpp
   src/codec/snes/akao_snes_v4_convert.cpp
+  # RADICAL DREAMERS' HEADERLESS CARTRIDGE (2026-10-24, docs/137). AKAO SNES V4 with the `BSGAME`
+  # minor version: its own driver fingerprint, its own song table and its SFX table, found structurally
+  # because the image has no SNES header. Read-only with respect to the FF6/CT paths above.
+  src/codec/snes/akao_snes_rd_rom.cpp
   # The FF6 library's NAMES, read at run time from the manifest the user's namer writes. Kept out of the
   # generated table on purpose -- see the header: the table is facts, the names are the user's.
   src/codec/snes/ff6_sample_names.cpp
@@ -119,6 +123,10 @@ src/codec/snes/ff5_rom_songs_data.cpp
   src/codec/snes/ff4_sfx_raw_spc.cpp
   src/codec/snes/ff5_spc_encode.cpp
   src/codec/snes/ff6_spc_encode.cpp
+  # RADICAL DREAMERS' NATIVE `.spc` WRITER (the `rd` output driver, docs/137). AKAO SNES V4-BSGAME: it
+  # writes the DT/BSGAME command table and event map into a base RD snapshot's own song region and keeps
+  # the driver, tables and sample bank byte-identical -- FF6's writer cannot express this profile.
+  src/codec/snes/rd_spc_encode.cpp
   src/codec/snes/ninspc_spc.cpp
   src/codec/snes/ninspc_spc_encode.cpp
   src/codec/snes/ninspc_to_akao.cpp

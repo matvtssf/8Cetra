@@ -178,6 +178,26 @@ constexpr DriverInstrumentProfile kCt = makeProfile(
             baked("$DD AdsrAttackRate"), baked("$E0 AdsrSustainRate"), unsupported(), unsupported(),
             baked("$FB/$FC kit + $F120 12-entry [SRCN,key,pan] table")});
 
+// ---- AKAO V4-BSGAME: RADICAL DREAMERS AND THE SATELLAVIEW FAMILY (2026-10-24, docs/137) ---------------
+//
+// The same S-DSP hardware and the same V4 command family as FF6/CT, but the BSGAME minor's event map
+// replaces the top of the command space: `$F4` is Volume (Alternate) rather than FF6's MasterVolume,
+// `$F7`/`$F8` are ECHO FEEDBACK / ECHO FIR with ONE operand each (FF6's are two-byte fade forms),
+// `$F9`/`$FA` are CPU-controlled and therefore report-only, and `$FB`/`$FC` switch the driver's
+// percussion mode on and off (the CT mechanism; the kit itself is the driver's instrument definition the
+// user said they would write later). The per-region instrument commands are the V4-common set --
+// `$C4` Volume, `$C6` Pan, `$D4`/`$D5` EchoOn/Off, `$DD` AdsrAR, `$E0` AdsrSR, `$DC` ProgramChange --
+// measured across all 24 RD snapshots (docs/137 section 3) and identical in meaning to FF6's for the
+// $C4-$E3 range. Like the other SNES rows every effect is BAKED: the instrument data has no place for it.
+constexpr DriverInstrumentProfile kRd = makeProfile(
+    "rd", false,
+    Methods{baked("$C4 Volume"), baked("$C6 Pan"), baked("$D4/$D5 EchoOn/Off"),
+            baked("$DD AdsrAR"), baked("$E0 AdsrSR"), unsupported(), unsupported(),
+            baked("$DC ProgramChange per region")},
+    Methods{baked("$C4 Volume"), baked("$C6 Pan"), baked("$D4/$D5 EchoOn/Off"),
+            baked("$DD AdsrAR"), baked("$E0 AdsrSR"), unsupported(), unsupported(),
+            baked("$FB/$FC percussion mode + $DC ProgramChange per key record")});
+
 // ---- THE 2A03 LINE (FF1/FF2/FF3) --------------------------------------------------------------------
 //
 // Two squares, a triangle, a noise channel (and DPCM): no pan register and no echo unit anywhere in the
@@ -429,9 +449,9 @@ constexpr DriverInstrumentProfile kSmrpg =
 // cannot put them in two different orders.
 constexpr DriverInstrumentProfile kProfiles[] = {kFf7,    kFf8,     kFf9,    kFf1,    kFf2,
                                                  kFf3,    kFf4,     kFf5,    kFf6,    kCt,
-                                                 kFf5Psx, kFf1Psx,  kFf6Psx, kCtPsx,  kXgPsx,
-                                                 kFfx,    kCtDs,    kFf3Ds,  kFf4Ds,  kNds,
-                                                 kActraiser, kActraiser2, kSmw,
+                                                 kRd,     kFf5Psx,  kFf1Psx, kFf6Psx, kCtPsx,
+                                                 kXgPsx,  kFfx,     kCtDs,   kFf3Ds,  kFf4Ds,
+                                                 kNds,    kActraiser, kActraiser2, kSmw,
                                                  kSd2,    kSd3,     kSmrpg};
 
 constexpr const DriverInstrumentProfile* findProfile(std::string_view id) noexcept {

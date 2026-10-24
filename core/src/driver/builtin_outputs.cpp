@@ -11,8 +11,9 @@
 // bytes — the same rule as FF8/FF9: never emit Square's driver, always build on the user's container.
 //
 // THE IDS ARE STABLE (docs/83 Section 2 rule 2) and are what the export dialog and the settings file
-// persist: "ff7", "ff8", "ff9", "ff4", "ff5", "ff6", and "ct" (Chrono Trigger's V4-CT target, added by the
-// CT round — an id is APPENDED, never renamed, which is why FF4/FF5/FF6 keep the ids they shipped with).
+// persist: "ff7", "ff8", "ff9", "ff4", "ff5", "ff6", "ct" (Chrono Trigger's V4-CT target) and "rd"
+// (Radical Dreamers' V4-BSGAME target, docs/137) — an id is APPENDED, never renamed, which is why
+// FF4/FF5/FF6 keep the ids they shipped with.
 #include "akseq/driver/registry.h"
 
 #include "akseq/codec/akao/akao_encode.h"
@@ -481,10 +482,11 @@ base::Result<OutputResult> encodeSnesSnapshotBody(const OutputRequest& request, 
   // below 0x40 select a resident boot sample" warning disappear; for FF5/FF6 the operand is the SRCN/slot, the
   // same number `sourceDirSlot` records.
   const auto isSnesDriverId = [](std::string_view id) {
-    // "ct" IS THE FOURTH SNES WRITER ID: Chrono Trigger's V4-CT target. It shares the V4 encoder (and the
-    // S-DSP's eight voices / 64 KiB ARAM model) with FF6, and it must be named here so the cross-SNES and
-    // PS1 -> SNES sample routes recognise it as a Super Famicom target rather than treating it as a PSX one.
-    return id == "ff4" || id == "ff5" || id == "ff6" || id == "ct";
+    // "ct" AND "rd" ARE THE FOURTH AND FIFTH SNES WRITER IDS: Chrono Trigger's V4-CT target and Radical
+    // Dreamers' V4-BSGAME target. Both share the V4 encoder (and the S-DSP's eight voices / 64 KiB ARAM
+    // model) with FF6, and both must be named here so the cross-SNES and PS1 -> SNES sample routes
+    // recognise them as Super Famicom targets rather than treating them as PSX ones.
+    return id == "ff4" || id == "ff5" || id == "ff6" || id == "ct" || id == "rd";
   };
 
   // ---- PS1 -> SNES CONVERT: THE USED SOURCE SAMPLES, ENCODED AS BRR INTO THE TARGET SNAPSHOT --------------
@@ -867,6 +869,41 @@ class CtOutputDriver final : public OutputDriver {
 };
 
 // =============================================================================
+// RADICAL DREAMERS (AKAO SNES V4-BSGAME) — the V4 writer bound to RD's own unmodified driver
+// =============================================================================
+//
+// THE USER'S PHASE-C REQUEST (2026-10-24): Radical Dreamers must default to its OWN native `rd` output
+// driver, not FF7; FF7 stays selectable but is never the default. RD runs an AKAO SNES V4 variant that
+// VGMTrans calls `AKAOSNES_V4_BSGAME`: the same walk, note ladder, loop vocabulary and `$C4-$F3` commands
+// as FF6, but its own static-table positions, its own song location (header $2400, region $2424) and
+// seven different `$F4-$FF` commands (docs/137). That is the `ct` shape exactly, so the encoder is the
+// shared variant-aware V4 writer through `exportRdSpc` (rd_spc_encode.cpp), which REQUIRES an RD base —
+// a file written for another V4 driver would boot the wrong driver and misread those commands.
+//
+// SAMPLES: the exported file plays the supplied RD base snapshot's own sample bank. A same-game `.spc`
+// source is that song's own capture, so the samples are exact; a cross-source export keeps RD's bank and
+// its report names the trade (the Lead's 2026-10-24 scope decision: no PS1 -> BRR transcode for RD this
+// round, and nothing is silently substituted).
+class RdOutputDriver final : public OutputDriver {
+ public:
+  [[nodiscard]] std::string_view id() const noexcept override { return "rd"; }
+  [[nodiscard]] config::AkaoVersion version() const noexcept override {
+    return config::AkaoVersion::SnesV4;
+  }
+  // The S-DSP sounds eight voices, one per track; RD's driver is the same V4 family as FF6's (docs/77 §3.8).
+  [[nodiscard]] config::ChannelAllocation allocation() const noexcept override {
+    return config::ChannelAllocation::OneToOne;
+  }
+  [[nodiscard]] bool wantsDriverBase() const noexcept override { return true; }
+  [[nodiscard]] bool canEncode(const OutputRequest& request) const noexcept override {
+    return snesReadiness(request).ok && !request.driverBase.empty();
+  }
+  [[nodiscard]] base::Result<OutputResult> encode(const OutputRequest& request) const override {
+    return encodeSnesSnapshot(request, id(), OutputForm::SpcSnapshot);
+  }
+};
+
+// =============================================================================
 // N-SPC (Nintendo SPC700) — ActRaiser / ActRaiser 2 / Super Mario World (docs/132)
 // =============================================================================
 //
@@ -999,6 +1036,8 @@ const Ff4OutputDriver kFf4Output;
 const Ff5OutputDriver kFf5Output;
 const Ff6OutputDriver kFf6Output;
 const CtOutputDriver kCtOutput;
+// RADICAL DREAMERS' own native writer (the user's Phase-C default target for an RD session, docs/137).
+const RdOutputDriver kRdOutput;
 // The N-SPC writers (docs/132): one class, three profiles, one id each — the ids the source
 // drivers land under, so `outputTargetForSource`'s same-id rule answers the user's ruling.
 const NinSpcOutputDriver kActraiserOutput{"actraiser", config::AkaoVersion::NinSpcSpc700};
@@ -1235,9 +1274,9 @@ std::span<const OutputDriver* const> builtinOutputDrivers() noexcept {
   // themselves through the same-id rule — never ff7 — and an export through them reports the
   // native writer as pending.
   static const OutputDriver* const kOutputs[] = {&kFf7Output, &kFf8Output,  &kFf9Output, &kFf4Output,
-                                                 &kFf5Output, &kFf6Output,  &kCtOutput, &kFfxOutput,
-                                                 &kActraiserOutput, &kActraiser2Output, &kSmwOutput,
-                                                 &kSd2Output, &kSd3Output,
+                                                 &kFf5Output, &kFf6Output,  &kCtOutput, &kRdOutput,
+                                                 &kFfxOutput, &kActraiserOutput, &kActraiser2Output,
+                                                 &kSmwOutput, &kSd2Output, &kSd3Output,
                                                  &kSmrpgOutput};
   return kOutputs;
 }

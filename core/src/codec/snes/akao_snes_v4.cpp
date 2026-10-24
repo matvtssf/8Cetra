@@ -96,6 +96,49 @@ constexpr const char* kCtCommandFB = "PercussionOn";
 constexpr const char* kCtCommandFC = "PercussionOff";
 constexpr const char* kCtCommandFD = "VolumeAlt";
 
+// =============================================================================================
+// BSGAME (RADICAL DREAMERS' V4): THE COMMAND-LENGTH TABLE AND THE EIGHT COMMANDS IT CHANGES
+// =============================================================================================
+//
+// TRANSCRIBED FROM VGMTrans, THEN VERIFIED AGAINST THE CARTRIDGE. Source: `BSGAME_VCMD_LEN_TABLE` in
+// `AkaoSnesScanner.cpp` lines 476-480 (the BSGAME minor-version table the scanner matches at the
+// command-length table's ARAM address). Measured: byte-identical to the 60 bytes at ARAM $1864 in ALL 24
+// `RDSNES/*.spc` snapshots (24/24). The FF6/CT/BSGAME tables agree on 52 of 60 entries; BSGAME differs
+// from FF6 at:
+//
+//   index  opcode  FF6 len / FF6 meaning              BSGAME len / BSGAME meaning
+//     51    $F7     2  EchoFeedbackFade               1  EchoFeedback (ONE byte)
+//     52    $F8     2  EchoFirFade                    1  EchoFir (ONE byte, a filter index)
+//     53    $F9     0  IncCpuSharedCounter            1  CpuControlledSetValue
+//     54    $FA     0  ZeroCpuSharedCounter           3  CpuControlledJumpV2 (selector & $0F + u16 dest)
+//     56    $FC     2  CpuControlledJump             0  PercussionOff
+//     57    $FD     0  End                            1  Unknown1
+//     39    $EB     0  End                            1  End (CONSUMES ONE OPERAND BYTE -- see below)
+//
+// `$EB` IS THE ONE DISCREPANCY BETWEEN VGMTrans' OWN TWO TABLES, and this build follows the DRIVER's:
+// the BSGAME EVENT MAP still classes `$EB` as a zero-operand END (AkaoSnesSeq.cpp line 419), while the
+// BSGAME LENGTH TABLE gives it one operand. The walk must consume exactly what the driver's dispatcher
+// consumes -- the lengths ARE the driver's data, the event map is VGMTrans' interpretation -- so `$EB`
+// takes one operand byte and then ends the track. The 24-file corpus contains ZERO `$EB` occurrences
+// (every track ends on `$EC`, `$FF` or a loop), so no fixture can decide between the readings; the
+// synthetic-stream test in `tests/rd_snes.cpp` pins the table reading instead of a guess.
+constexpr std::array<std::uint8_t, 60> kBsGameCommandLengths = {
+    1, 2, 1, 2, 2, 3, 0, 3, 0, 2, 0, 1, 0, 0, 0, 0, 0, 0, 1, 0, 0, 1, 1, 1, 1, 1,
+    1, 1, 1, 0, 1, 0, 0, 0, 0, 0, 1, 1, 1, 1, 0, 0, 0, 0, 1, 2, 1, 2, 1, 3, 2, 1,
+    1, 1, 3, 0, 0, 1, 0, 0};
+
+// BSGAME's own names for the opcodes it redefines; every other name is FF6's. `$EB` keeps FF6's "End"
+// even though its WIDTH is BSGAME's (1) -- the name states the control flow, the width is the table's.
+constexpr const char* kBsGameCommandF4 = "VolumeAlt";
+constexpr const char* kBsGameCommandF7 = "EchoFeedback";
+constexpr const char* kBsGameCommandF8 = "EchoFir";
+constexpr const char* kBsGameCommandF9 = "CpuControlledSetValue";
+constexpr const char* kBsGameCommandFA = "CpuControlledJumpV2";
+constexpr const char* kBsGameCommandFB = "PercussionOn";
+constexpr const char* kBsGameCommandFC = "PercussionOff";
+constexpr const char* kBsGameCommandFD = "Unknown1";
+constexpr const char* kBsGameCommandFE = "Unknown0";
+
 [[nodiscard]] std::uint16_t readU16(std::span<const std::uint8_t> bytes, std::size_t at) {
   return static_cast<std::uint16_t>(bytes[at] | (static_cast<std::uint16_t>(bytes[at + 1]) << 8));
 }
@@ -179,7 +222,7 @@ constexpr std::int32_t kFf6JumpTickBudget = 200000;
 
 [[nodiscard]] const char* commandName(std::uint8_t opcode, Ff6Variant variant) noexcept {
   if (opcode < kFf6FirstCommand) return "Note";
-  // THE FOUR CT COMMANDS ARE NAMED BY THEIR OWN MEANING, not by FF6's name for the same byte. A
+  // THE CT COMMANDS ARE NAMED BY THEIR OWN MEANING, not by FF6's name for the same byte. A
   // decoder that stamped "IncCpuSharedCounter" on a CT `$F9` would make every report about this
   // driver read the wrong command.
   if (variant == Ff6Variant::ChronoTrigger) {
@@ -189,6 +232,24 @@ constexpr std::int32_t kFf6JumpTickBudget = 200000;
       case 0xFB: return kCtCommandFB;
       case 0xFC: return kCtCommandFC;
       case 0xFD: return kCtCommandFD;
+      default: break;
+    }
+  }
+  // THE BSGAME COMMANDS ARE DIFFERENT FROM BOTH FF6'S AND CT'S, and five of them share a byte with a CT
+  // command that means something else (`$F4` VolumeAlt vs CT's MasterVolume, `$F7`/`$F8` one-byte echo
+  // vs CT's two-byte fades, `$FD` Unknown1 vs CT's VolumeAlt). The names come from VGMTrans' BSGAME map
+  // (AkaoSnesSeq.cpp lines 531-543); `$EB`..`$EF` keep the FF6 End names.
+  if (variant == Ff6Variant::BsGame) {
+    switch (opcode) {
+      case 0xF4: return kBsGameCommandF4;
+      case 0xF7: return kBsGameCommandF7;
+      case 0xF8: return kBsGameCommandF8;
+      case 0xF9: return kBsGameCommandF9;
+      case 0xFA: return kBsGameCommandFA;
+      case 0xFB: return kBsGameCommandFB;
+      case 0xFC: return kBsGameCommandFC;
+      case 0xFD: return kBsGameCommandFD;
+      case 0xFE: return kBsGameCommandFE;
       default: break;
     }
   }
@@ -264,10 +325,17 @@ std::uint16_t ff6PitchTargetRoutine(int virtualNote, std::uint8_t scaleLow, std:
 }
 
 std::span<const std::uint8_t> ff6CtDocumentedCommandLengths() noexcept { return kCtCommandLengths; }
+std::span<const std::uint8_t> ff6BsGameDocumentedCommandLengths() noexcept {
+  return kBsGameCommandLengths;
+}
 
 std::span<const std::uint8_t> ff6DocumentedCommandLengthsForVariant(Ff6Variant variant) noexcept {
-  return variant == Ff6Variant::ChronoTrigger ? ff6CtDocumentedCommandLengths()
-                                              : ff6DocumentedCommandLengths();
+  switch (variant) {
+    case Ff6Variant::FinalFantasy6: return ff6DocumentedCommandLengths();
+    case Ff6Variant::ChronoTrigger: return ff6CtDocumentedCommandLengths();
+    case Ff6Variant::BsGame: return ff6BsGameDocumentedCommandLengths();
+  }
+  return ff6DocumentedCommandLengths();
 }
 
 const char* ff6CommandNameForVariant(std::uint8_t opcode, Ff6Variant variant) noexcept {
@@ -319,9 +387,9 @@ base::Result<Ff6AramImage> buildFf6AramImage(std::span<const std::uint8_t> rom,
   // the checks below enforce that either way.
   const bool haveDriver = driverRomBase != kFf6DriverBaseUnknown;
   // A CT driver image is LONGER than FF6's: its tables sit at +$1B6D/+$1BB3 in the image, where FF6's
-  // end at +$17B6. The window each variant's decode reads is what has to fit.
-  const std::uint32_t driverImageBytes =
-      variant == Ff6Variant::ChronoTrigger ? kCtDriverImageBytes : kFf6DriverImageBytes;
+  // end at +$17B6. BSGAME's ladder is higher still (+$1E3B). The window each variant's decode reads is
+  // what has to fit.
+  const std::uint32_t driverImageBytes = ff6DriverImageBytes(variant);
   if (haveDriver && rom.size() < static_cast<std::size_t>(driverRomBase) + driverImageBytes) {
     return failed<Ff6AramImage>(base::Code::CorruptHeader,
                                 "the image is too small to hold the driver window at the address the "
@@ -360,12 +428,13 @@ base::Result<Ff6AramImage> buildFf6AramImage(std::span<const std::uint8_t> rom,
   // instead of writing it. This check is duplicated in `ff6RomSongRegionProblem` deliberately: that one
   // refuses a ROM header with a caller-readable sentence, this one makes every other caller of the image
   // builder (tests, tools, the `.spc` route) safe by construction.
-  if (static_cast<std::uint64_t>(kFf6SongAramBase) + song.span > kAramBytes) {
-    const std::uint64_t overflow = static_cast<std::uint64_t>(kFf6SongAramBase) + song.span - kAramBytes;
+  if (static_cast<std::uint64_t>(ff6SongAramBase(variant)) + song.span > kAramBytes) {
+    const std::uint64_t overflow =
+        static_cast<std::uint64_t>(ff6SongAramBase(variant)) + song.span - kAramBytes;
     return failed<Ff6AramImage>(
         base::Code::CorruptHeader,
         "the song's track region (" + std::to_string(song.span) + " bytes) does not fit in the 64 KiB "
-        "ARAM image: the driver copies a region to $" + hexAddress(kFf6SongAramBase) +
+        "ARAM image: the driver copies a region to $" + hexAddress(ff6SongAramBase(variant)) +
         " and this one would write " + std::to_string(overflow) + " byte(s) past the end of ARAM");
   }
 
@@ -380,10 +449,11 @@ base::Result<Ff6AramImage> buildFf6AramImage(std::span<const std::uint8_t> rom,
 
   // The song, relocated. `delta` is the one number that relates the two views: every ROM-side pointer in
   // this song becomes an ARAM address by subtracting it, which is the same `subw ya,$00` the driver runs
-  // at ARAM $0AD1.
-  image.delta = static_cast<std::int32_t>(kFf6SongAramBase) -
+  // at ARAM $0AD1. The ARAM base is the VARIANT's own sequence-init immediate ($1C24/$2024/$2424).
+  const std::uint16_t songAramBase = ff6SongAramBase(variant);
+  image.delta = static_cast<std::int32_t>(songAramBase) -
                 static_cast<std::int32_t>(song.romTrackRegion);
-  std::memcpy(image.bytes.data() + kFf6SongAramBase, rom.data() + song.romTrackRegion, song.span);
+  std::memcpy(image.bytes.data() + songAramBase, rom.data() + song.romTrackRegion, song.span);
 
   // THE HEADER IS NOT COPIED, and that is deliberate: the driver reads it from `$1C00` before it relocates
   // the track pointers, and the decoder reads the same three fields out of the ROM directly. Copying it
@@ -398,15 +468,18 @@ base::Result<Ff6AramImage> buildFf6AramImage(std::span<const std::uint8_t> rom,
 std::string ff6RomSongRegionProblem(const Ff6RomSong& song, std::uint32_t driverRomBase,
                                     Ff6Variant variant) {
   const std::uint32_t span = song.span;
-  // 1. THE ARAM COPY CAPACITY. The driver's own sequence-init routine puts the region at $1C24, so this
-  //    is the exact room the format has -- not a chosen threshold. MEASURED: the twelve CT false
-  //    positives are 49088..65532 bytes, so nine of them overflow this by 5,850..7,200 bytes; the old
-  //    `memcpy` in `buildFf6AramImage` is what performed that out-of-bounds write.
-  if (span > kFf6SongRegionCapacity) {
+  // 1. THE ARAM COPY CAPACITY. The driver's own sequence-init routine puts the region at $1C24 (FF6),
+  //    $2024 (CT) or $2424 (BSGAME), so this is the exact room the format has for the variant -- not a
+  //    chosen threshold. MEASURED: the twelve CT false positives are 49088..65532 bytes, so nine of them
+  //    overflow this by 5,850..7,200 bytes; the old `memcpy` in `buildFf6AramImage` is what performed that
+  //    out-of-bounds write.
+  const std::uint32_t aramBase = ff6SongAramBase(variant);
+  const std::uint32_t aramCapacity = kAramBytes - aramBase;
+  if (span > aramCapacity) {
     return "its track region is " + std::to_string(span) +
            " bytes, but the driver copies the region into a 64 KiB ARAM image at $" +
-           hexAddress(kFf6SongAramBase) + " and at most " + std::to_string(kFf6SongRegionCapacity) +
-           " bytes fit there, so " + std::to_string(span - kFf6SongRegionCapacity) +
+           hexAddress(aramBase) + " and at most " + std::to_string(aramCapacity) +
+           " bytes fit there, so " + std::to_string(span - aramCapacity) +
            " byte(s) would be written past the end of ARAM";
   }
   // 2. THE PLAUSIBILITY BOUND. A song region that occupies half the sound RAM cannot be a song the V4
@@ -426,8 +499,7 @@ std::string ff6RomSongRegionProblem(const Ff6RomSong& song, std::uint32_t driver
   //    `.spc`/ARAM route passes `kFf6DriverBaseUnknown`; there the region address was checked as an ARAM
   //    address by `validateV4Song`).
   if (driverRomBase != kFf6DriverBaseUnknown) {
-    const std::uint32_t driverImageBytes =
-        variant == Ff6Variant::ChronoTrigger ? kCtDriverImageBytes : kFf6DriverImageBytes;
+    const std::uint32_t driverImageBytes = ff6DriverImageBytes(variant);
     const std::uint64_t regionStart = song.romTrackRegion;
     const std::uint64_t regionEnd = regionStart + span;
     const std::uint64_t driverStart = driverRomBase;
@@ -465,8 +537,36 @@ struct TrackState {
   bool noiseOn = false;
   bool pitchModOn = false;
   // CT's `$FB`/`$FC` percussion switch, as it stands at the current point of the walk (VGMTrans'
-  // AKAOSNES_V4_CT model). FF6's `$FB`/`$FC` are different commands and never touch it.
+  // AKAOSNES_V4_CT model). FF6's `$FB`/`$FC` are different commands and never touch it. BSGAME's
+  // `$FB`/`$FC` are the same pair as CT's and set the same flag.
   bool percussion = false;
+  // =============================================================================================
+  // BSGAME'S ONE-SHOT DURATION (`$E8`), AND WHY ONLY BSGAME APPLIES IT HERE
+  // =============================================================================================
+  //
+  // VGMTrans' `EVENT_ONETIME_DURATION` (`$E8`, one byte) stores the operand and the NEXT NOTE USES IT AS
+  // ITS LENGTH INSTEAD OF THE LADDER'S (`AkaoSnesSeq.cpp` EVENT_NOTE: `if (onetimeDuration != 0) { len =
+  // onetimeDuration; onetimeDuration = 0; }`), then time advances by that length, not the ladder entry.
+  // VGMTrans applies it for EVERY V4 minor version. This decoder did not, and for FF6 that is a recorded
+  // documented loss (docs/50, STATE.md: `$E8` one-time duration is a counted drop -- 228 sites in 17 FF6
+  // songs), not something to change this round: FF6 and CT decodes are pinned byte-for-byte by the
+  // existing test suite and this task's requirement is to keep them identical.
+  //
+  // BSGAME USES IT HEAVILY AND IT IS NOT A COSMETIC DIFFERENCE. MEASURED over the 24 RDSNES snapshots:
+  // 363 `$E8` sites; song 02 `Under the Moonlight` spends 169+ passes of a three-byte loop whose whole
+  // body is `E8 14 62` (set length 20, play one note), and with the ladder's 192 ticks for that note the
+  // track's max tick was 69,912 against VGMTrans' exported MIDI duration of 9,022; applying the override
+  // gives 9,024 (the MIDI's own -2 staging). So for BsGame the duration is correct and the note records
+  // `Ff6Note::durationOverridden` rather than silently carrying a ladder value that is not what plays.
+  int onetimeDuration = 0;
+  // Last values of the BSGAME one-byte commands, as the driver's shadows hold them at the current point.
+  int lastAltVolume = -1;
+  int lastEchoFeedback = -1;
+  int lastEchoFir = -1;
+  // One report-only diagnostic per track for the CPU-controlled/unknown BSGAME commands, so a song that
+  // uses them says so once instead of flooding the (bounded) diagnostic list.
+  bool cpuControlReported = false;
+  bool unknownCommandReported = false;
   // `$E2 LoopStart count` pushes; `$E3 LoopEnd` pops and jumps back while the count has not expired.
   // Count 0 means infinite. Depth is bounded rather than trusted.
   struct LoopFrame {
@@ -563,10 +663,15 @@ base::Result<Ff6Song> decodeFf6RomSong(std::span<const std::uint8_t> rom, const 
   // was the WRONG one for four opcodes.
   const bool haveDriver = driverRomBase != kFf6DriverBaseUnknown;
   const bool ct = options.variant == Ff6Variant::ChronoTrigger;
+  const bool bsg = options.variant == Ff6Variant::BsGame;
   out.variant = options.variant;
-  const std::uint32_t ladderInDriver = ct ? kCtNoteLadderInDriver : kFf6NoteLadderInDriver;
-  const std::uint32_t commandInDriver = ct ? kCtCommandLengthsInDriver : kFf6CommandLengthsInDriver;
-  const std::uint32_t pitchInDriver = ct ? kCtPitchTableInDriver : kFf6PitchTableInDriver;
+  // THE OFFSETS ARE THE VARIANT'S, in ONE dispatch (`ff6*InDriver` in the header): FF6's ladder/pitch/
+  // command tables are at +$15D1/+$158F/+$16F9, CT's rearranged copy at +$1BB3/+$1B6D/+$13CC, and
+  // BSGAME's at +$1E3B/+$1DF5/+$1664. A variant `if` chain written out here would be a second place for
+  // those numbers to drift; the header's helpers are the only copy.
+  const std::uint32_t ladderInDriver = ff6NoteLadderInDriver(options.variant);
+  const std::uint32_t commandInDriver = ff6CommandLengthsInDriver(options.variant);
+  const std::uint32_t pitchInDriver = ff6PitchTableInDriver(options.variant);
   const std::span<const std::uint8_t> documentedCommands =
       ff6DocumentedCommandLengthsForVariant(options.variant);
   const std::uint32_t ladderAt = driverRomBase + ladderInDriver;
@@ -762,7 +867,17 @@ base::Result<Ff6Song> decodeFf6RomSong(std::span<const std::uint8_t> rom, const 
         const int noteIndex = opcode / kFf6NoteDivisor;
         const int durIndex = opcode % kFf6NoteDivisor;
         const Ff6NoteClass cls = ff6ClassifyNoteOpcode(opcode);
-        const int duration = ff6LengthForIndex(out.tables.noteLengths, durIndex);
+        // BSGAME'S `$E8` ONE-SHOT DURATION: the operand replaces the ladder entry for exactly the next
+        // note byte, then is spent (VGMTrans EVENT_NOTE; see `TrackState::onetimeDuration` for the
+        // measurements). V4's own driver has the same command and FF6 uses it too, but the FF6/CT walks
+        // are pinned to their current (documented-loss) behaviour, so the override is BsGame-only.
+        int duration = ff6LengthForIndex(out.tables.noteLengths, durIndex);
+        bool durationOverridden = false;
+        if (bsg && state.onetimeDuration != 0) {
+          duration = state.onetimeDuration;
+          state.onetimeDuration = 0;
+          durationOverridden = true;
+        }
 
         // A REST CLEARS **BOTH** FLAGS, AND IT CLEARS THEM BEFORE THE BYTE IS STAMPED. That second half is
         // the fix for "the strings are over slurring when they're not supposed to": the driver's gate
@@ -795,6 +910,7 @@ base::Result<Ff6Song> decodeFf6RomSong(std::span<const std::uint8_t> rom, const 
         note.opcode = opcode;
         note.cls = cls;
         note.duration = duration;
+        note.durationOverridden = durationOverridden;
         note.noteIndex = noteIndex;
         note.durationIndex = durIndex;
         note.program = state.lastProgram;
@@ -1061,12 +1177,20 @@ base::Result<Ff6Song> decodeFf6RomSong(std::span<const std::uint8_t> rom, const 
           state.legato = false;
           state.slurGateArmed = 0;
           break;
-        case 0xE8: break;                                              // OnetimeDuration
+        case 0xE8:                                                     // OnetimeDuration
+          // BSGAME: the operand becomes the NEXT note byte's length instead of the ladder's (see
+          // `TrackState::onetimeDuration` for the corpus measurement that makes this non-cosmetic). FF6/CT
+          // stay no-ops here: their decodes are pinned to the documented "counted drop" behaviour.
+          if (bsg) state.onetimeDuration = raw[0];
+          break;
         case 0xE9: case 0xEA:                                          // JumpToSfxLo/Hi
           addDiagnostic(out, "track " + std::to_string(t) +
                                  ": an SFX jump, which no song in the 77-song census uses");
           break;
         case 0xEB: case 0xEC: case 0xED: case 0xEE: case 0xEF:         // End (duplicated)
+          // BSGAME'S `$EB` CARRIES ONE OPERAND BYTE (its length table says 1; FF6's says 0). The generic
+          // operand consume above has already taken it from the variant's table, so the control flow is
+          // the same End as the others -- see the length-table comment for the VGMTrans discrepancy.
           track.end = Ff6TrackEnd::End;
           track.endRomAddress = pc;
           done = true;
@@ -1077,7 +1201,20 @@ base::Result<Ff6Song> decodeFf6RomSong(std::span<const std::uint8_t> rom, const 
         case 0xF1: break;                                              // TempoFade
         case 0xF2: break;                                              // EchoVolume
         case 0xF3: break;                                              // PanFade
-        case 0xF4: break;                                              // MasterVolume
+        case 0xF4:                                                     // FF6 MasterVolume / BSGAME VolumeAlt
+          // THE SAME BYTE IS A DIFFERENT COMMAND ON BSGAME: FF6's `$F4` is the master volume; BSGAME's is
+          // `VolumeAlt`, a SECOND volume cell the driver masks to $7F and multiplies the `$C4` volume by
+          // (VGMTrans EVENT_VOLUME_ALT -> addExpression(vol & $7F)). Recorded typed and raw; the converter
+          // (which owns the model mapping) reads it from here. FF6/CT keep the no-op they always had.
+          if (bsg) {
+            Ff6VolumeAlt alt;
+            alt.tick = tick;
+            alt.address = pc;
+            alt.operand = raw[0];
+            track.altVolume.push_back(alt);
+            state.lastAltVolume = raw[0];
+          }
+          break;
         case 0xF5: {                                                   // LoopBreak count, u16 dest
           const std::uint32_t destination = relo(1, 2);
           // ---- THE BREAK IS TAKEN ON THE LOOP'S `count`-TH PASS, NOT ON THE SITE'S `count`-TH VISIT ----
@@ -1158,35 +1295,79 @@ base::Result<Ff6Song> decodeFf6RomSong(std::span<const std::uint8_t> rom, const 
           pc = destination;
           continue;
         }
-        case 0xF7: break;                                              // EchoFeedbackFade
-        case 0xF8: break;                                              // EchoFirFade
+        case 0xF7:                                                     // FF6 EchoFeedbackFade / BSGAME EchoFeedback
+          // BSGAME's `$F7` is ONE byte: the S-DSP echo feedback coefficient the source asks for (VGMTrans
+          // EVENT_ECHO_FEEDBACK; FF6's `$F7` is a TWO-byte FADE, i.e. the same byte is a different command
+          // with a different width). The FF7 model has no feedback command, so this is a typed record the
+          // converter can name as an approximation rather than a cue; it is also kept in `track.events`.
+          if (bsg) {
+            Ff6EchoSetting echo;
+            echo.tick = tick;
+            echo.address = pc;
+            echo.value = raw[0];
+            track.echoFeedback.push_back(echo);
+            state.lastEchoFeedback = raw[0];
+          }
+          break;
+        case 0xF8:                                                     // FF6 EchoFirFade / BSGAME EchoFir
+          // BSGAME's `$F8` is ONE byte: an INDEX into the driver's FIR filter table (VGMTrans
+          // EVENT_ECHO_FIR). The table itself is not located for BSGAME (FF6's is unfound too, Rule E-2), so
+          // the index is recorded and cannot be resolved to the eight coefficients here -- the converter
+          // reports exactly that instead of inventing a filter.
+          if (bsg) {
+            Ff6EchoSetting echo;
+            echo.tick = tick;
+            echo.address = pc;
+            echo.value = raw[0];
+            track.echoFir.push_back(echo);
+            state.lastEchoFir = raw[0];
+          }
+          break;
         case 0xF9:
           // FF6: IncCpuSharedCounter (no operand). CT: CpuControlledSetValue (ONE operand -- the value
-          // the game CPU compares in `$FA`'s conditional jump). The width comes from the variant's
-          // command table, so the operand has already been consumed; the value is runtime state the
-          // sequence does not carry further meaning for.
+          // the game CPU compares in `$FA`'s conditional jump). BSGAME: the SAME command as CT's.
+          // The width comes from the variant's command table, so the operand has already been consumed;
+          // the value is runtime state the sequence does not carry further meaning for. Counted (and
+          // reported once per track) rather than modelled: it is not music.
+          if (bsg) {
+            ++track.cpuSetValueSites;
+            if (!state.cpuControlReported) {
+              state.cpuControlReported = true;
+              addDiagnostic(out, "track " + std::to_string(t) +
+                                     ": BSGAME CPU-controlled commands are present ($F9 CpuControlledSetValue"
+                                     "/$FA CpuControlledJumpV2); they set runtime state the GAME CPU reads, so "
+                                     "the events are recorded and counted but no branch or value is modelled");
+            }
+          }
           break;
         case 0xFA:
-          // FF6: ZeroCpuSharedCounter (no operand). CT: CpuControlledJumpV2 -- one selector byte plus a
-          // u16 destination. THE JUMP IS NOT TAKEN, deliberately: like FF6's `$FC` the branch depends on
-          // a value the GAME CPU writes, and VGMTrans' CT model does not follow it either (it records
-          // the command and continues). Following it would decode a section the cartridge may never
-          // play; continuing gives one linear pass, which is what this decoder does for FF6's `$FC` in
-          // its fall-through mode. The event is kept in `track.events` so a report can count the sites.
-          if (ct) {
+          // FF6: ZeroCpuSharedCounter (no operand). CT/BSGAME: CpuControlledJumpV2 -- one selector byte
+          // plus a u16 destination. THE JUMP IS NOT TAKEN, deliberately: like FF6's `$FC` the branch depends
+          // on a value the GAME CPU writes, and VGMTrans' CT/BSGAME models do not follow it either (they
+          // record the command and continue). Following it would decode a section the cartridge may never
+          // play; continuing gives one linear pass, which is what this decoder does for FF6's `$FC` in its
+          // fall-through mode. The event is kept in `track.events` so a report can count the sites.
+          if (ct || bsg) {
             track.cpuJumpSites++;
             out.cpuJumpSites++;
+            if (bsg && !state.cpuControlReported) {
+              state.cpuControlReported = true;
+              addDiagnostic(out, "track " + std::to_string(t) +
+                                     ": BSGAME CPU-controlled commands are present ($F9 CpuControlledSetValue"
+                                     "/$FA CpuControlledJumpV2); they set runtime state the GAME CPU reads, so "
+                                     "the events are recorded and counted but no branch or value is modelled");
+            }
           }
           break;
         case 0xFB:
-          // FF6: IgnoreMasterVolume. CT: PercussionOn -- no operand; the driver switches the track's
-          // note interpretation to the percussion table.
-          if (ct) state.percussion = true;
+          // FF6: IgnoreMasterVolume. CT/BSGAME: PercussionOn -- no operand; the driver switches the
+          // track's note interpretation to the percussion table (the converter reuses the measured CT path).
+          if (ct || bsg) state.percussion = true;
           break;
         case 0xFC: {                                                   // CpuControlledJump (FF6)
-          if (ct) {
-            // CT: PercussionOff -- no operand (FF6's `$FC` takes a u16 destination, and the variant's
-            // table already gave this branch the right width).
+          if (ct || bsg) {
+            // CT/BSGAME: PercussionOff -- no operand (FF6's `$FC` takes a u16 destination, and the
+            // variant's table already gave this branch the right width).
             state.percussion = false;
             break;
           }
@@ -1231,9 +1412,34 @@ base::Result<Ff6Song> decodeFf6RomSong(std::span<const std::uint8_t> rom, const 
         case 0xFD:
           // FF6: End (one of the duplicated terminators). CT: VolumeAlt -- ONE operand (masked to $7F
           // by the driver), an alternate volume command the converter maps to the model's Expression.
+          // BSGAME: Unknown1 -- ONE operand, and it does NOT end the track (VGMTrans maps it to
+          // EVENT_UNKNOWN1 and continues the walk). Recorded and reported; no semantics are invented.
           if (ct) break;
+          if (bsg) {
+            if (!state.unknownCommandReported) {
+              state.unknownCommandReported = true;
+              addDiagnostic(out, "track " + std::to_string(t) +
+                                     ": BSGAME's $FD Unknown1 / $FE Unknown0 are present; VGMTrans records them "
+                                     "as unknown events and continues, so the site(s) are recorded/counted and "
+                                     "no model meaning is assumed");
+            }
+            break;
+          }
           [[fallthrough]];
-        case 0xFE: case 0xFF:                                          // End (duplicated)
+        case 0xFE:                                                     // FF6 End / BSGAME Unknown0
+          if (bsg) {
+            // BSGAME's `$FE` is Unknown0: no operands, but NOT a terminator (VGMTrans: EVENT_UNKNOWN0).
+            if (!state.unknownCommandReported) {
+              state.unknownCommandReported = true;
+              addDiagnostic(out, "track " + std::to_string(t) +
+                                     ": BSGAME's $FD Unknown1 / $FE Unknown0 are present; VGMTrans records them "
+                                     "as unknown events and continues, so the site(s) are recorded/counted and "
+                                     "no model meaning is assumed");
+            }
+            break;
+          }
+          [[fallthrough]];
+        case 0xFF:                                                     // End (duplicated / the last one)
           track.end = Ff6TrackEnd::End;
           track.endRomAddress = pc;
           done = true;
@@ -1257,7 +1463,26 @@ base::Result<Ff6Song> decodeFf6RomSong(std::span<const std::uint8_t> rom, const 
     track.noiseOn = state.noiseOn;
     track.pitchModOn = state.pitchModOn;
     track.percussion = state.percussion;
+    // BSGAME's typed one-byte command state, as the track left it. FF6/CT tracks leave every field at its
+    // default (-1 / 0), so their songs are unchanged.
+    if (bsg) {
+      track.lastAltVolume = state.lastAltVolume;
+      track.lastEchoFeedback = state.lastEchoFeedback;
+      track.lastEchoFir = state.lastEchoFir;
+    }
     out.maxTicks = std::max(out.maxTicks, tick);
+  }
+
+  // BSGAME's SONG-LEVEL last values: the driver's shadows are per song, so the last value any track left
+  // is the one the song ends holding. -1 when no track named one (which is every FF6/CT decode).
+  if (bsg) {
+    for (const Ff6Track& track : out.tracks) {
+      if (track.lastAltVolume >= 0) out.lastAltVolume = track.lastAltVolume;
+      if (track.lastEchoFeedback >= 0) out.lastEchoFeedback = track.lastEchoFeedback;
+      if (track.lastEchoFir >= 0) out.lastEchoFir = track.lastEchoFir;
+    }
+    out.cpuSetValueSites = 0;
+    for (const Ff6Track& track : out.tracks) out.cpuSetValueSites += track.cpuSetValueSites;
   }
 
   // --- the song-level summary ------------------------------------------------------------------------

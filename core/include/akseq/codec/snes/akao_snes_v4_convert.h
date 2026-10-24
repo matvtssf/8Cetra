@@ -238,6 +238,36 @@ struct Ff6LengthSplit {
 // orderings differ, so a set argument is not a substitute.
 [[nodiscard]] Ff6LengthSplit ff6SplitNoteLength(int length) noexcept;
 
+// --- ARBITRARY TICK COUNTS: BSGAME'S `$E8` AND FF7'S `0xA2 NextNoteLength` CUE -------------------
+//
+// FF6 and CT note lengths come from the 14-value ladder, and `ff6SplitNoteLength` above decomposes all
+// fourteen exactly into one or two FF7 lengths. RADICAL DREAMERS' `$E8 OnetimeDuration` breaks that
+// assumption: the BSGAME decoder applies the operand to the next note-like byte, so a BsGame note can
+// carry ANY length 1..255 (measured: 363 sites over the 24 snapshots, e.g. 5 and 7 ticks).
+//
+// THE MODEL KEEPS THE SOURCE FACT. A `$E8`-overridden note-like becomes ONE model event whose
+// `deltaTime` is the exact source tick count -- no split into parts, no rounding -- because the canonical
+// `akao::Sequence` is what EVERY output driver inverts: the native `rd` writer re-emits `$E8 <ticks>` from
+// that deltaTime byte-exactly, and rounding here would destroy information before any target could use it.
+//
+// FF7'S OWN WAY TO WRITE AN ARBITRARY SPAN is `0xA2 NextNoteLength`: its one operand is a RAW TICK COUNT
+// (`akao_seq.cpp`: `oneTimeDeltaTime = e.operand`), consumed by the NEXT note-like byte. So when a length
+// is not itself one of FF7's eleven duration values (192,96,48,24,12,6,3,32,16,8,4), the converter emits
+// `0xA2 <ticks>` immediately before the note-like event and the note byte carries the nearest legal
+// length index; every decoder then reads back the EXACT source span. FF7 can therefore express even 1, 2
+// and 5 ticks -- the three counts no sum of its duration table can make -- so this conversion rounds
+// NOTHING. The `0xA2` is a control event: a V4 writer drops it with its existing named tally and writes
+// the `$E8` from the deltaTime instead, which is why the native round trip is exact too.
+
+// True when `ticks` is exactly one of FF7's eleven duration lengths, so the note byte's own index writes
+// the span and no `0xA2` cue is needed.
+[[nodiscard]] bool ff6Ff7LengthIsDirect(int ticks) noexcept;
+
+// The FF7 length index whose VALUE is nearest to `ticks` (ties prefer the longer length). Used for the
+// note byte of an `0xA2`-cued event: the byte must name a legal length, and this is the closest one while
+// the cue carries the exact span.
+[[nodiscard]] int ff6NearestFf7LengthIndex(int ticks) noexcept;
+
 // --- LFO conversion (Rules V-1, V-2, V-3) ----------------------------------------------------
 
 // An LFO frequency converted for the target, WITH ITS ERROR. The error is the whole point of Rule V-1:
@@ -316,8 +346,162 @@ inline constexpr double kFf7TuningCentsPerUnit = 6.25;
 
 // THE VARIANT'S LAW. FF6 is the functions above; Chrono Trigger applies its timer `$2A` and its in-driver
 // +20/256 operand scale (see `ff6CtScaledTempoOperand` and the constants in `akao_snes_v4.h`).
+//
+// RADICAL DREAMERS' BSGAME MINOR USES FF6'S LAW UNCHANGED, AND THAT IS MEASURED RATHER THAN ASSUMED.
+// VGMTrans starts V4's timer 0 from a per-minor constant (AkaoSnesSeq.cpp `parseHeader`: `$2A` for FM/CT,
+// `$24` for RS2/LAL, the `else` branch `$27` for everything else, BSGAME included) and applies the +20/256
+// operand scale only to the FM/CT branch (`EVENT_TEMPO`); BSGAME is therefore timer `$27` with NO scale,
+// which is exactly the FF6 law above. CONFIRMED against VGMTrans' own MIDI export of
+// `RDSNES/01 Summer Day.spc` (`scratch/radicaldreamers/vgm/Day of Summer.mid`, PPQN 48): its tick-0 tempo
+// meta is 832000 us/quarter = 72.1154 BPM, and this law at the song's `$F0` operand 0x48 = 72 gives
+// 60000000/(48*125*$27) * (72/256) = 72.1153846 BPM = exactly 832000 us. Its mid-song tempo metas land on
+// integer operands 64/60/50/40 through the same expression. [M]
 [[nodiscard]] double ff6BpmForTempoOperand(int operand, Ff6Variant variant) noexcept;
 [[nodiscard]] std::uint16_t ff6PeriodForTempoOperand(int operand, Ff6Variant variant) noexcept;
+
+// =============================================================================================
+// THE BSGAME (RADICAL DREAMERS) COMMAND MAP, AND EVERY COMMAND'S ONE DISPOSITION
+// =============================================================================================
+//
+// BSGAME is a DIFFERENT V4 MINOR: the walk, the note ladder, the note/command split, the pitch table and
+// the `$C4-$F3` command family are FF6's, but `$F4-$FF` carry a re-arranged event map. This section names
+// what the CONVERTER does with each of the 60 commands (`$C4..$FF`), so a conversion can be checked for
+// silent drops instead of trusted: every opcode has exactly one class, and a test forbids `Unmapped` for
+// all 60.
+//
+// WHERE THE MAP COMES FROM. The authoritative reading is VGMTrans' `AkaoSnesSeq.cpp` BSGAME branch
+// (`else if (minorVersion == AKAOSNES_V4_BSGAME)`, its `EventMap` assignments for `$F4..$FF`), whose
+// `BSGAME_VCMD_LEN_TABLE` is byte-identical to the 60-byte table this build measured at ARAM **$1864**
+// (driver base $0200 + $1664) in the 24 `RDSNES/` snapshots. [M] The table's widths are what the decoder
+// walks with; the handler names are what the converter maps from. Where VGMTrans does not redefine a
+// command, the FF6 V4 map applies unchanged [M]:
+//
+//   $C4-$F3  SHARED WITH FF6's V4 (VGMTrans redefines only $F4-$FF). The converter's existing FF6 cases
+//            run unchanged, which is the requirement "keep identical behaviour where semantics are the
+//            same": Volume, VolumeFade, Pan/PanFade, PitchSlide, Vibrato, Tremolo, the pan LFO, Noise,
+//            PitchMod, EchoOn/Off, Octave/Transpose, Tuning, ProgramChange, the four explicit ADSR
+//            commands, LoopStart/End, Slur/Legato, OnetimeDuration, the two SFX jumps, Tempo/TempoFade,
+//            EchoVolume and the second PanFade all keep their measured FF6 mappings and their existing
+//            loss tallies. Two of them are counted drops there and stay counted drops HERE (never
+//            silent): `$E1` ADSR-default (FF6's table is runtime-built) and `$E9`/`$EA` SFX jumps.
+//            `$E8` OnetimeDuration is the exception the BSGAME DECODER removes: RD's driver really
+//            applies it (measured 363 sites; without it `02 Under the Moonlight`'s max tick is 69,912
+//            against VGMTrans' 9,022, with it 9,024), so the BSGAME decoder overrides the next note's
+//            length and the command itself is a LOSSLESS mapping -- no command-level drop
+//            (FF6/CT keep their counted drop, unchanged). [M rd-decode measurement] The CONVERTER keeps
+//            that exact span in the model (`deltaTime` = the source ticks) and, for FF7, writes a length
+//            that is not directly one of FF7's eleven duration values via the exact
+//            `0xA2 NextNoteLength` cue -- so NOTHING is rounded (see the cue block below).
+//
+// THE COMMANDS BSGAME REDEFINES (or that mean something new), EACH MAPPED TO EXACTLY ONE CLASS.
+// VGMTrans' BSGAME branch sets `$F4..$FF`; `$F5` LoopBreak, `$F6` Goto and `$FF` End keep FF6's meaning,
+// so nine commands carry new meanings and are listed here (the other three are the shared cases above):
+//
+//   $F4 Volume(Alternate), 1 byte masked $7F  -> MAPPED to an FF7 cue.
+//        VGMTrans: `EVENT_VOLUME_ALT` -> `addExpression(vol & 0x7f)`. That is the SAME second volume
+//        cell Chrono Trigger's `$FD` is (the two games use one driver design; the operand is 7-bit and
+//        multiplies the `$C4` volume in hardware), so the conversion reuses the CT path: `0xA8 Expression`
+//        carrying the PRODUCT of the two cells (`emitCombinedVolume`). [M VGMTrans; C reuses a measured law]
+//
+//   $F7 EchoFeedback, 1 byte  -> APPROXIMATION, named.
+//        VGMTrans: `EVENT_ECHO_FEEDBACK` (one byte, `Type::Reverb`). The FF7 target has NO echo feedback
+//        command at all -- its reverb is one preset index plus a wet depth -- so no FF7 cue can carry it.
+//        The converter keeps the value where it is truthful (the model's `SnesEchoState::feedback`, the
+//        S-DSP EFB register the source asked for) and names the loss in the report. It is NOT mapped onto
+//        `0xEA ReverbDepth`: depth is the amount of wet signal, not the feedback coefficient, and trading
+//        one for the other would be a wrong sound rather than a loss. [M VGMTrans; C target has no EFB]
+//
+//   $F8 EchoFIR, 1 byte (a filter TABLE INDEX)  -> APPROXIMATION, named.
+//        VGMTrans: `EVENT_ECHO_FIR`. The operand indexes the driver's FIR filter table; that table's
+//        address/content is NOT located for BSGAME (FF6's own is also unfound -- Rule E-2, docs/50
+//        section 14 item 4), so the eight coefficients cannot be recovered from the stream. The model's
+//        `SnesEchoState::fir` therefore keeps the identity vector and the report says the index was seen
+//        and could not be resolved. [M VGMTrans; C table unlocated]
+//
+//   $F9 CpuControlledSetValue, 1 byte  -> REPORT-ONLY.
+//        VGMTrans `addUnknown`: it sets the value the GAME CPU compares in its conditional jump. It is
+//        not music and the PSX sequence cannot carry it; counted once per site and named. [M]
+//
+//   $FA CpuControlledJumpV2, 1 selector + u16 destination (3 bytes)  -> REPORT-ONLY.
+//        The decoder reports the site; whether it branches is a value the GAME CPU writes, so the track
+//        continues linearly (VGMTrans does not follow it either). [M]
+//
+//   $FB/$FC PercussionOn/PercussionOff, no operand  -> APPROXIMATION (re-keyed through CT's kit path).
+//        VGMTrans: `EVENT_PERC_ON`/`EVENT_PERC_OFF` change what a note byte MEANS (a kit index, not a
+//        pitch; notes are emitted at `noteIndex + KEY_BIAS` with KEY_BIAS = 60). The converter's CT
+//        percussion path is exactly that: while the mode is on, a note becomes program
+//        64+drumIndex at key 60+drumIndex, and `$FC` restores the melodic program. THE KIT TABLE ITSELF
+//        -- the driver's instrument definition -- IS NOT ESTABLISHED for BSGAME (the CT kit's twelve
+//        entries were measured; RD's table address/format has not been found), so the kit mapping is an
+//        approximation with a named diagnostic, not a claim: the imported bank supplies the rows and a
+//        hole plays nothing. [M VGMTrans; U kit table]
+//
+//   $FD Unknown1 (1 byte), $FE Unknown0 (no operand)  -> REPORT-ONLY, with counts.
+//        VGMTrans maps both to `EVENT_UNKNOWN*` in its BSGAME branch, i.e. it continues the walk and
+//        records an unknown event rather than ending the track. No semantics are established, so nothing
+//        is invented: each site is counted and the report names it. [M VGMTrans; U meaning]
+//
+// THE TERMINATORS. `$FF End` ends the track. `$EB` is a terminator that CARRIES ONE OPERAND BYTE in
+// BSGAME's length table ($EB = 1 here, 0 in FF6's) -- the decoder consumes the byte and ends the walk; the
+// converter emits nothing for it, exactly as it emits nothing for `$FF`. `$EC-$EF` remain duplicated
+// FF6-style terminators (length 0). [M table]
+//
+// THE CENSUS. `Ff6ConvertCensus::bsGame*` below counts every command site by class for an RD song, and
+// `ff6BsGameCommandLedgerFor` is the same walk over a decoded song without converting it. FF6 and CT
+// songs never fill these fields, so their reports and tests are untouched.
+enum class Ff6BsGameCommandClass : std::uint8_t {
+  // The source command becomes an FF7 cue (directly, through the shared V4 case, or as note state).
+  Mapped = 0,
+  // An FF7 cue is emitted as a NAMED approximation, or the command is dropped WITH a named reason.
+  Approximation = 1,
+  // Non-musical CPU/unknown state: counted and named, no cue (and no lane: it has no musical effect).
+  ReportOnly = 2,
+  // A terminator. The track is closed by the emitter's own layout; no FF7 cue exists for an end.
+  End = 3,
+  // NOT CLASSIFIED. A test forbids this for every opcode in $C4..$FF of a BSGAME song.
+  Unmapped = 4,
+};
+
+struct Ff6BsGameCommandRule {
+  std::uint8_t opcode = 0;
+  Ff6BsGameCommandClass cls = Ff6BsGameCommandClass::Unmapped;
+  // One line naming what the converter does (for a report or a test failure). Untranslated, like an
+  // error code: it describes the format.
+  const char* detail = "";
+};
+
+// The 60 rules (`$C4..$FF`), in opcode order, with `Unmapped` for any hole. A test pins that there is no
+// hole and that the seven redefinitions carry the classes stated above.
+[[nodiscard]] std::span<const Ff6BsGameCommandRule> ff6BsGameCommandRules() noexcept;
+
+// One opcode's class under the BSGAME map; `Unmapped` for anything outside `$C4..$FF` or without a rule.
+[[nodiscard]] Ff6BsGameCommandClass ff6BsGameCommandClassFor(std::uint8_t opcode) noexcept;
+
+// The class's name, as the report prints it.
+[[nodiscard]] const char* ff6BsGameCommandClassName(Ff6BsGameCommandClass cls) noexcept;
+
+// WHAT A SONG'S COMMANDS ADD UP TO, by class. This is the loss ledger the report's summary line is built
+// from: every command site lands in exactly one bucket, so `unmapped == 0` plus `total() == the decoder's
+// command-site count` is the "no silent drop" proof. [C]
+struct Ff6BsGameCommandLedger {
+  std::size_t mapped = 0;
+  std::size_t approximated = 0;
+  std::size_t reportOnly = 0;
+  std::size_t ends = 0;
+  std::size_t unmapped = 0;
+  // The opcodes behind the two lossy classes, so the report can name WHICH commands were approximated /
+  // dropped rather than only how many. `ends` are not listed: a terminator is not a loss.
+  std::map<int, std::size_t> approximationByOpcode;
+  std::map<int, std::size_t> reportOnlyByOpcode;
+
+  [[nodiscard]] std::size_t total() const noexcept {
+    return mapped + approximated + reportOnly + ends + unmapped;
+  }
+};
+
+// Walk a decoded song's `Ff6Track::events` once and count every command by class. The function does not
+// care about the variant: it is meaningful for a BSGAME song, and the converter only calls it for one.
+[[nodiscard]] Ff6BsGameCommandLedger ff6BsGameCommandLedgerFor(const Ff6Song& song);
 
 // --- the noise generator: S-DSP `FLG.NCK` -> PSX SPUCNT noise clock ----------------------------
 //
@@ -413,6 +597,21 @@ struct Ff6ConvertOptions {
   std::array<std::uint16_t, kFf6CtSlotCount> ctProgramTuning{};
   bool haveCtProgramTuning = false;
 
+  // THE BSGAME (RADICAL DREAMERS) PER-PROGRAM ENVELOPE TABLE, from the snapshot's own ARAM $2380 page.
+  //
+  // The SAME object and the same filler rules as CT's table above (one S-DSP (ADSR1, ADSR2) pair per
+  // program; `ff6CtSlotEnvelopePresent` rejects the unused tail), but at a DIFFERENT ADDRESS: RD's
+  // instrument loader sits at ARAM `$1D33` and reads `$2300`/`$2380`, measured in 24 of 24 `RDSNES/`
+  // snapshots by the BSGAME probe (rd-decode's `Ff6AramProbe::adsrTableAram` = $2380 for BsGame).
+  //
+  // IT IS A SEPARATE FIELD FROM `ctSlotEnvelopes` ON PURPOSE: the two tables are different pages with
+  // different provenance, and reusing CT's field would either overwrite a CT song's own table or let a
+  // BSGAME page be read as a CT one -- a silent change to CT semantics, which the conversion must not
+  // have. Empty (`present == false` everywhere) means the bank's own envelope stands, which is the
+  // documented fallback and is COUNTED in the report so the loss is named.
+  std::array<Ff6CtSlotEnvelope, kFf6CtSlotCount> bsGameSlotEnvelopes{};
+  bool haveBsGameSlotEnvelopes = false;
+
   // THE TWO PATHS. False = CONVERT (carry FF6's LFO across, converted). True = ARRANGE (discard the FF6
   // LFO and use FF7's default vibrato, and map onto FF7's own samples).
   bool arrange = false;
@@ -465,6 +664,13 @@ struct Ff6ConvertOptions {
                                                         std::uint16_t adsrTableAram,
                                                         Ff6ConvertOptions& options) noexcept;
 
+// THE SAME FILL FOR BSGAME'S `$2380` PAGE. Shares the CT helper's body so the filler rules cannot drift
+// between the two tables; the count is returned and sets `options.haveBsGameSlotEnvelopes`. A zero page
+// is refused rather than read as if it were a table.
+[[nodiscard]] std::size_t ff6FillBsGameSlotEnvelopesFromAram(std::span<const std::uint8_t> aram,
+                                                            std::uint16_t adsrTableAram,
+                                                            Ff6ConvertOptions& options) noexcept;
+
 // --- the conversion census -------------------------------------------------------------------
 
 // What a conversion WOULD emit and what it would have to drop, gathered without producing a sequence, so
@@ -510,6 +716,19 @@ struct Ff6ConvertCensus {
   std::size_t reachedEnd = 0;
   std::size_t stoppedOnCpuJump = 0;
   std::size_t budgetExhausted = 0;
+
+  // THE BSGAME (RADICAL DREAMERS) LOSS LEDGER. Filled only for a `Ff6Variant::BsGame` song; every field
+  // stays 0 for FF6 and CT, so their reports and the tests that read them are byte-identical to before.
+  // `unmapped` must be 0: it is the "a command has no disposition" failure the classification exists to
+  // make impossible, and the corpus gate asserts it over all 24 RD snapshots.
+  Ff6BsGameCommandLedger bsGame;
+  // BSGAME'S `$E8`-OVERRIDDEN LENGTHS. The model keeps each one EXACTLY (one note-like event, deltaTime =
+  // the source tick count), so nothing is rounded; a length that is not one of FF7's eleven duration values
+  // additionally gets an `0xA2 NextNoteLength` cue so the FF7 target can write the exact span. These two
+  // counters are the report's ledger for that mechanism. Zero for FF6/CT (their lengths come from the
+  // ladder, which `ff6SplitNoteLength` expresses exactly).
+  std::size_t bsGameOverriddenDurations = 0;
+  std::size_t bsGameA2CueLengths = 0;  // overridden lengths not directly one of FF7's eleven values
 };
 
 [[nodiscard]] Ff6ConvertCensus ff6CensusForConversion(const Ff6Song& song);

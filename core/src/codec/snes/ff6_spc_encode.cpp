@@ -181,6 +181,27 @@ constexpr std::array<std::uint8_t, 16> kCtSongStartPattern = {
 constexpr std::array<std::uint8_t, 16> kCtSongLoadPattern = {
     0xE5, 0x00, 0x20, 0xC4, 0x00, 0xE5, 0x01, 0x20, 0xC4, 0x01, 0xE8, 0x24, 0x8D, 0x20, 0x9A, 0x00};
 
+// RADICAL DREAMERS' V4 (BSGAME) START PATH, MEASURED ON ALL 24 `RDSNES/*.spc` SNAPSHOTS.
+//
+// The RD driver's song-load routine is at ARAM **$0DE2** and its CALLER/entry is at **$0D4C** (`CALL
+// $0DE2`), 0x96 bytes above it. The loader body clears the driver's per-song state (dp $53 mask/fades,
+// $54/$56/$58/$22/$23/$24/$5A/$5C/$60/$7C/$7B/$D9), sets dp $47=1/$48=$FF, copies the sixteen header
+// bytes at `$2403 + dp $C2` into `dp $02..$11`, computes `dp $00/$01 = $2424 - D`, writes E to `dp $9C`,
+// then relocates each present pointer and calls `$0D78` to clear that track's state -- the exact shape of
+// FF6's `$0A3F -> $0AC3` reload half. The start tail after the CALL sets the volume/pan cells and ends
+// `MOV X,#$FF / MOV SP,X / MOV A,$FD / JMP $02A5`, i.e. it resets SP and enters the main loop itself, so
+// - like FF6's and CT's - redirecting the container's PC at the entry needs no captured caller.
+//
+// The two 16-byte blocks below are the entry and the loader body opening; `$0DE2 - $0D4C = 0x96` is
+// asserted by the finder, so a revision that moves either is REFUSED by name rather than redirected into
+// whatever happens to sit nearby.
+constexpr std::uint16_t kBsGameSongLoadOffset = 0x0DE2u - 0x0D4Cu;  // 0x96
+constexpr std::array<std::uint8_t, 16> kBsGameSongStartPattern = {
+    0x3F, 0xE2, 0x0D, 0x13, 0x89, 0x15, 0x33, 0x89, 0x0B, 0xCD, 0x82, 0x3F, 0xA8, 0x15, 0x8F, 0x00};
+constexpr std::array<std::uint8_t, 17> kBsGameSongLoadPattern = {
+    0xE8, 0x00, 0xFD, 0xC4, 0x53, 0xDA, 0x86, 0xC4, 0x54, 0xC4, 0x56, 0xC4,
+    0x58, 0xC4, 0x22, 0xC4, 0x23};
+
 struct Ff6SongStart {
   std::uint16_t entry = 0;   // ARAM $0A3F (FF6) / $0C08 (CT): the song-reload body
   std::uint16_t loader = 0;  // ARAM $0AC3 (FF6) / $0C8C (CT): the sequence-init routine it falls into
@@ -189,34 +210,42 @@ struct Ff6SongStart {
 [[nodiscard]] base::Result<Ff6SongStart> findV4SongStartLoader(std::span<const std::uint8_t> aram,
                                                               Ff6Variant variant) {
   const bool ct = variant == Ff6Variant::ChronoTrigger;
+  const bool bsg = variant == Ff6Variant::BsGame;
   const std::span<const std::uint8_t> startPattern =
-      ct ? std::span<const std::uint8_t>(kCtSongStartPattern)
-         : std::span<const std::uint8_t>(kFf6SongStartPattern);
+      bsg ? std::span<const std::uint8_t>(kBsGameSongStartPattern)
+          : (ct ? std::span<const std::uint8_t>(kCtSongStartPattern)
+                : std::span<const std::uint8_t>(kFf6SongStartPattern));
   const std::span<const std::uint8_t> loadPattern =
-      ct ? std::span<const std::uint8_t>(kCtSongLoadPattern)
-         : std::span<const std::uint8_t>(kFf6SongLoadPattern);
+      bsg ? std::span<const std::uint8_t>(kBsGameSongLoadPattern)
+          : (ct ? std::span<const std::uint8_t>(kCtSongLoadPattern)
+                : std::span<const std::uint8_t>(kFf6SongLoadPattern));
+  const std::size_t loadOffset = bsg ? kBsGameSongLoadOffset : kFf6SongLoadOffset;
   // 0x1A00 is above FF6's whole driver image ($0200 + $17F0) and above CT's ($0200 + the 16-bit image
   // these snapshots carry); a start path below the driver is impossible, and one beyond this is a match
-  // inside sample data, which is not accepted as a routine.
-  for (std::size_t at = 0x0200; at + kFf6SongLoadOffset + loadPattern.size() <= 0x1A00; ++at) {
+  // inside sample data, which is not accepted as a routine. BSGAME's start pair is at $0D4C/$0DE2, well
+  // inside the same bound (its own static tables run to $203B+14 but those are read by the PROBE, not
+  // searched for here).
+  for (std::size_t at = 0x0200; at + loadOffset + loadPattern.size() <= 0x1A00; ++at) {
     if (!std::equal(startPattern.begin(), startPattern.end(), aram.begin() + at)) continue;
-    const std::size_t load = at + kFf6SongLoadOffset;
+    const std::size_t load = at + loadOffset;
     if (std::equal(loadPattern.begin(), loadPattern.end(), aram.begin() + load)) {
       return {Ff6SongStart{static_cast<std::uint16_t>(at), static_cast<std::uint16_t>(load)}, {}};
     }
   }
-  const std::string which =
-      ct ? "Chrono Trigger (V4-CT)" : "FF6 (V4)";
+  const std::string which = ff6VariantName(variant);
   const std::string expectedBlocks =
-      ct ? "expected the CT block `e8 00 fd c4 86 b2 88 da d2 c4 d1 69 bc bb d0 46` at ARAM $0C08 and "
-           "`e5 00 20 ... e8 24 8d 20 9a 00` at $0C8C"
-         : "expected the FF6 block `e8 00 fd da 83 b2 86 72 85 da d9 c4 dd 69 c7 c6` at ARAM $0A3F and "
-           "`e5 00 1c ... e8 24 8d 1c 9a 00` at $0AC3";
+      bsg ? "expected the BSGAME block `3f e2 0d 13 89 15 33 89 0b cd 82 3f a8 15 8f 00` at ARAM $0D4C and "
+            "`e8 00 fd c4 53 ... c4 22 c4 23` 0x96 bytes later at $0DE2"
+          : (ct ? "expected the CT block `e8 00 fd c4 86 b2 88 da d2 c4 d1 69 bc bb d0 46` at ARAM $0C08 "
+                  "and `e5 00 20 ... e8 24 8d 20 9a 00` at $0C8C"
+                : "expected the FF6 block `e8 00 fd da 83 b2 86 72 85 da d9 c4 dd 69 c7 c6` at ARAM $0A3F "
+                  "and `e5 00 1c ... e8 24 8d 1c 9a 00` at $0AC3");
   return failed<Ff6SongStart>(
       base::Code::UnsupportedVersion,
       "the base snapshot does not carry the " + which +
-          " driver's song-reload routine (the 16-byte block that clears the driver's state and copies the "
-          "header's eight pointers into dp $02..$11, followed at +$84 by the sequence-init routine; " +
+          " driver's song-reload routine (the block that clears the driver's state and copies the "
+          "header's eight pointers into dp $02..$11, followed at a fixed distance by the sequence-init "
+          "routine; " +
           expectedBlocks +
           "). A `.spc` resumes the APU at its stored PC, which in a captured snapshot is mid-song, so "
           "without this block the export cannot make the driver start the exported song and this writer "
@@ -242,9 +271,17 @@ struct Ff6StartStatePatch {
 [[nodiscard]] Ff6StartStatePatch forceV4StartPath(SpcSnapshot& out, Ff6Variant variant) {
   Ff6StartStatePatch patch;
   const bool ct = variant == Ff6Variant::ChronoTrigger;
-  const std::uint16_t pointerSetDp = ct ? 0xB9u : 0xC4u;
-  const std::uint16_t songIdSourceDp = ct ? 0xBBu : 0xC6u;
-  const std::uint16_t songIdComparedDp = ct ? 0xBCu : 0xC7u;
+  const bool bsg = variant == Ff6Variant::BsGame;
+  // THE POINTER-SET CELL AND THE SONG-ID PAIR ARE THE DRIVER'S OWN ZERO-PAGE CELLS:
+  //   FF6    dp $C4 = pointer-set offset, dp $C6/$C7 = requested/current song id
+  //   CT     dp $B9,                   dp $BB/$BC
+  //   BSGAME dp $C2 (the loader's copy loop reads `$2403 + dp $C2`), dp $C4/$C5 (the body compares them)
+  // All three reload bodies only ACT when the song-id pair DIFFERS, and only copy the header pointer set
+  // the offset names; forcing both makes "reload this file's header" deterministic instead of "warm
+  // restart whatever the base was playing".
+  const std::uint16_t pointerSetDp = bsg ? 0xC2u : (ct ? 0xB9u : 0xC4u);
+  const std::uint16_t songIdSourceDp = bsg ? 0xC4u : (ct ? 0xBBu : 0xC6u);
+  const std::uint16_t songIdComparedDp = bsg ? 0xC5u : (ct ? 0xBCu : 0xC7u);
   const auto append = [&patch](const std::string& item) {
     if (!patch.detail.empty()) patch.detail += "; ";
     patch.detail += item;
@@ -265,6 +302,19 @@ struct Ff6StartStatePatch {
            " because it equalled dp $" + hex16(songIdComparedDp) + " ($" + hex16(requested) +
            "), which would take the driver's warm-restart path instead of the reload");
   }
+  if (bsg) {
+    // THE S-DSP KEY REGISTERS ARE NOT THE BASE'S TO KEEP FOR BSGAME. A `.spc` restores the whole 128-byte
+    // DSP block, and every RD capture carries a NONZERO KON (measured: $19, $C0, $48, $04, $10, ... across
+    // the 24 snapshots) because the dumper caught notes sounding. Without clearing it the exported file
+    // would key the BASE song's notes at power-on before the driver's own first KON. So: KON (reg $4C) = 0,
+    // KOFF (reg $5C) = $FF (explicit all-voice key-off). FLG $6C and every other register stay the base's
+    // / the writer's echo path, exactly as before.
+    out.setDsp(0x4C, 0x00);
+    out.setDsp(0x5C, 0xFF);
+    append("the base's S-DSP key state was cleared (KON $4C = $00, KOFF $5C = $FF): every RD capture's "
+           "KON is nonzero, and an exported file that kept it would key the base song's notes before the "
+           "driver's own first KON");
+  }
   return patch;
 }
 
@@ -282,11 +332,13 @@ bool driverTablesMatch(std::span<const std::uint8_t> aram, std::uint32_t base, F
                        std::string* reason) {
   const auto commandLengths = ff6DocumentedCommandLengthsForVariant(variant);
   const auto pitchTable = ff6DocumentedPitchTable();
-  const bool ct = variant == Ff6Variant::ChronoTrigger;
-  const std::uint32_t ladderInDriver = ct ? kCtNoteLadderInDriver : kFf6NoteLadderInDriver;
-  const std::uint32_t commandInDriver = ct ? kCtCommandLengthsInDriver : kFf6CommandLengthsInDriver;
-  const std::uint32_t pitchInDriver = ct ? kCtPitchTableInDriver : kFf6PitchTableInDriver;
-  const std::uint32_t imageBytes = ct ? kCtDriverImageBytes : kFf6DriverImageBytes;
+  // THE OFFSETS ARE THE VARIANT'S, through the one dispatch in akako_snes_v4.h: FF6 +$16F9/+$158F,
+  // CT +$13CC/+$1B6D, BSGAME +$1664/+$1DF5. The ladder's own position is what produced `base` in the
+  // caller, so it is not re-checked here.
+  const std::uint32_t ladderInDriver = ff6NoteLadderInDriver(variant);
+  const std::uint32_t commandInDriver = ff6CommandLengthsInDriver(variant);
+  const std::uint32_t pitchInDriver = ff6PitchTableInDriver(variant);
+  const std::uint32_t imageBytes = ff6DriverImageBytes(variant);
   if (base + imageBytes > aram.size()) {
     if (reason != nullptr) *reason = "the ladder is too near the end of ARAM to be the driver image";
     return false;
@@ -295,9 +347,9 @@ bool driverTablesMatch(std::span<const std::uint8_t> aram, std::uint32_t base, F
   if (!bytesEqual(aram, commandAt, commandLengths)) {
     if (reason != nullptr) {
       *reason = "the V4 note ladder is at ARAM $" + hex16(base + ladderInDriver) +
-                ", but the " + (ct ? std::string("Chrono Trigger") : std::string("FF6")) +
+                ", but the " + std::string(ff6VariantName(variant)) +
                 " command-length table is not at $" + hex16(commandAt) +
-                " -- this is not " + (ct ? "the Chrono Trigger (V4-CT) driver" : "the FF6 (V4) driver");
+                " -- this is not the " + std::string(ff6VariantName(variant)) + " driver";
     }
     return false;
   }
@@ -309,9 +361,9 @@ bool driverTablesMatch(std::span<const std::uint8_t> aram, std::uint32_t base, F
   if (!bytesEqual(aram, pitchAt, pitchBytes)) {
     if (reason != nullptr) {
       *reason = "the V4 note ladder is at ARAM $" + hex16(base + ladderInDriver) +
-                ", but the " + (ct ? std::string("Chrono Trigger") : std::string("FF6")) +
+                ", but the " + std::string(ff6VariantName(variant)) +
                 " pitch table is not at $" + hex16(pitchAt) +
-                " -- this is not " + (ct ? "the Chrono Trigger (V4-CT) driver" : "the FF6 (V4) driver");
+                " -- this is not the " + std::string(ff6VariantName(variant)) + " driver";
     }
     return false;
   }
@@ -463,48 +515,64 @@ Ff6AramProbe probeFf6SpcAram(std::span<const std::uint8_t> aram) {
   probe.driverAramBase = static_cast<std::uint16_t>(ladderAt);
 
   // 2. WHICH V4 DRIVER: the FF6 layout first (so every existing FF6 snapshot keeps its identity and
-  //    every existing test keeps its behaviour), then Chrono Trigger's rearranged copy.
+  //    every existing test keeps its behaviour), then Chrono Trigger's rearranged copy, then BSGAME's.
+  //    The ladder's position fixes a CANDIDATE base for each layout; what decides is whether that
+  //    layout's documented command-length and pitch tables are where the layout says they are (content
+  //    match, not position alone), so a foreign driver cannot be accepted by arithmetic.
   std::string ff6Reason;
   std::string ctReason;
-  bool foundDriver = false;
-  if (ladderAt >= kFf6NoteLadderInDriver) {
-    const std::uint32_t base = static_cast<std::uint32_t>(ladderAt - kFf6NoteLadderInDriver);
-    if (driverTablesMatch(aram, base, Ff6Variant::FinalFantasy6, &ff6Reason)) {
-      probe.variant = Ff6Variant::FinalFantasy6;
-      probe.driverAramBase = static_cast<std::uint16_t>(base);
-      foundDriver = true;
+  std::string bsgReason;
+  const auto tryLayout = [&](Ff6Variant candidate, std::string* reason) -> bool {
+    const std::uint32_t inDriver = ff6NoteLadderInDriver(candidate);
+    if (ladderAt < inDriver) {
+      *reason = std::string("the ladder is too low in ARAM to be the ") + ff6VariantName(candidate) +
+                " driver image at $0200";
+      return false;
     }
-  } else {
-    ff6Reason = "the ladder is too low in ARAM to be an FF6 driver image at $0200";
-  }
-  if (!foundDriver && ladderAt >= kCtNoteLadderInDriver) {
-    const std::uint32_t base = static_cast<std::uint32_t>(ladderAt - kCtNoteLadderInDriver);
-    if (driverTablesMatch(aram, base, Ff6Variant::ChronoTrigger, &ctReason)) {
-      probe.variant = Ff6Variant::ChronoTrigger;
-      probe.driverAramBase = static_cast<std::uint16_t>(base);
-      foundDriver = true;
-    }
-  } else if (!foundDriver) {
-    ctReason = "the ladder is too low in ARAM to be a Chrono Trigger driver image at $0200";
-  }
-  if (!foundDriver) {
+    const std::uint32_t base = static_cast<std::uint32_t>(ladderAt - inDriver);
+    if (!driverTablesMatch(aram, base, candidate, reason)) return false;
+    probe.variant = candidate;
+    probe.driverAramBase = static_cast<std::uint16_t>(base);
+    return true;
+  };
+  if (!tryLayout(Ff6Variant::FinalFantasy6, &ff6Reason) &&
+      !tryLayout(Ff6Variant::ChronoTrigger, &ctReason) &&
+      !tryLayout(Ff6Variant::BsGame, &bsgReason)) {
     probe.reason = "the V4 note ladder is at ARAM $" + hex16(static_cast<std::uint32_t>(ladderAt)) +
-                   ", but neither known V4 driver layout matches: FF6: " + ff6Reason +
-                   "; Chrono Trigger: " + ctReason;
+                   ", but no known V4 driver layout matches: FF6: " + ff6Reason +
+                   "; Chrono Trigger: " + ctReason + "; BSGAME: " + bsgReason;
     return probe;
   }
 
+  // WHERE THIS DRIVER'S STATIC TABLES ACTUALLY ARE, reported as facts (see `Ff6AramProbe`). The content
+  // was already matched by `driverTablesMatch`; these are the addresses the match happened at.
+  probe.noteLadderAram = static_cast<std::uint16_t>(
+      probe.driverAramBase + ff6NoteLadderInDriver(probe.variant));
+  probe.commandLengthTableAram = static_cast<std::uint16_t>(
+      probe.driverAramBase + ff6CommandLengthsInDriver(probe.variant));
+  probe.pitchTableAram = static_cast<std::uint16_t>(
+      probe.driverAramBase + ff6PitchTableInDriver(probe.variant));
+  if (ff6CommandAddressesInDriver(probe.variant) != 0) {
+    probe.commandAddressTableAram = static_cast<std::uint16_t>(
+        probe.driverAramBase + ff6CommandAddressesInDriver(probe.variant));
+  }
+
   // 3. THE SONG'S ARAM BASE, read from the driver's own sequence-init immediate. FF6's driver says
-  //    `#$24`/`#$1c` at a FIXED address (ARAM $0ACD). Chrono Trigger's says `#$24`/`#$yy` and the corpus
-  //    puts the routine at $0C96 or $0C99, so its immediate is SEARCHED for by its own bytes.
+  //    `#$24`/`#$1c` at a FIXED address (ARAM $0ACD). CT's and BSGAME's say `#$24`/`#$YY` and their
+  //    corpora put the routine at different addresses, so the immediate is SEARCHED for by its own bytes
+  //    (`e8 24 8d YY 9a 00`): $2024/$2000 for CT (92/92 rips), $2424/$2400 for BSGAME (24/24 snapshots,
+  //    ARAM $0E1E). Taking the byte the driver carries rather than a constant is what lets a revision
+  //    that relocates its song be located instead of refused.
   //
-  // AND THE PER-SLOT TUNING TABLE, from the same driver's instrument loader (FF6: $1A00, CT: $1F00). The
-  // bank builder uses it to give each slot its pitch instead of the bank's default unity key.
+  // AND THE PER-SLOT TUNING TABLE, from the same driver's instrument loader (FF6: $1A00, CT: $1F00,
+  // BSGAME: $2300). The bank builder uses it to give each slot its pitch instead of the bank's default
+  // unity key.
   //
   // THE SAME LOADER NAMES THE PER-PROGRAM ENVELOPE PAGE (its third/fourth `mov a,page+y` pair reads
-  // `$XX80`/`$XX81` -- FF6 `$1A80`, CT `$1F80`). That page is what gives a Chrono Trigger note its
-  // cartridge envelope: nothing in this tree read it before, so every CT note kept the bank's neutral
-  // `$FF/$E0` (sustain rate 0 = hold for ever). Recorded here and used by `decodeFf6AramSongToFf7`.
+  // `$XX80`/`$XX81` -- FF6 `$1A80`, CT `$1F80`, BSGAME `$2380`). That page is what gives a Chrono Trigger
+  // or BSGAME note its cartridge envelope: nothing in this tree read it before, so every CT note kept the
+  // bank's neutral `$FF/$E0` (sustain rate 0 = hold for ever). Recorded here and used by
+  // `decodeFf6AramSongToFf7`.
   {
     const CtInstrTables tables = findV4InstrumentTables(aram);
     probe.tuningTableAram = tables.tuning;
@@ -521,6 +589,10 @@ Ff6AramProbe probeFf6SpcAram(std::span<const std::uint8_t> aram) {
     probe.trackRegionAram = static_cast<std::uint16_t>(0x1C24);
     probe.headerAram = static_cast<std::uint16_t>(probe.trackRegionAram - kV4HeaderBytes);
   } else {
+    // CT and BSGAME share the immediate's SHAPE (`e8 24 8d YY 9a 00`, YY the region's high byte) but not
+    // its YY; both are located by a search, then validated through the common header predicate.
+    const std::string immediateText =
+        probe.variant == Ff6Variant::BsGame ? "e8 24 8d 24 9a 00" : "e8 24 8d 20 9a 00";
     bool located = false;
     std::string lastReason;
     for (std::size_t at = 0; at + 8 <= aram.size(); ++at) {
@@ -536,17 +608,17 @@ Ff6AramProbe probeFf6SpcAram(std::span<const std::uint8_t> aram) {
       }
     }
     if (!located) {
-      probe.reason =
-          std::string("the Chrono Trigger V4-CT driver is present at ARAM $") +
-          hex16(probe.driverAramBase) +
-          ", but no sequence-init immediate (`e8 24 8d 20 9a 00`) leads to a valid V4 song header";
+      probe.reason = std::string("the ") + ff6VariantName(probe.variant) +
+                     " driver is present at ARAM $" + hex16(probe.driverAramBase) +
+                     ", but no sequence-init immediate (`" + immediateText +
+                     "`) leads to a valid V4 song header";
       if (!lastReason.empty()) probe.reason += ": " + lastReason;
       return probe;
     }
   }
 
-  // 4. THE SONG HEADER, through the predicate both variants share. The FF6 branch has not validated it
-  //    yet; the CT branch has, but validating twice is harmless and keeps one exit path.
+  // 4. THE SONG HEADER, through the predicate every variant shares. The FF6 branch has not validated it
+  //    yet; the CT/BSGAME branches have, but validating twice is harmless and keeps one exit path.
   if (probe.tracksPresent == 0) {
     std::string reason;
     if (!validateV4Song(aram, probe.headerAram, probe.trackRegionAram, probe, &reason)) {
@@ -555,14 +627,22 @@ Ff6AramProbe probeFf6SpcAram(std::span<const std::uint8_t> aram) {
     }
   }
 
+  // 5. THE REPORT. The table addresses are named because a probe is how a caller LEARNS where this
+  //    image's driver keeps them (the RD ROM route and the writer both read this), and the tuning/ADSR
+  //    pages are named for the import bank's benefit.
   probe.isFf6 = true;
-  probe.reason =
-      std::string(probe.variant == Ff6Variant::ChronoTrigger
-                      ? "the Chrono Trigger (V4-CT) driver is at ARAM $"
-                      : "the V4 driver is at ARAM $") +
-      hex16(probe.driverAramBase) + " and the song header at $" + hex16(probe.headerAram) +
-      " names " + std::to_string(probe.tracksPresent) + " track(s), D = $" +
-      hex16(probe.trackRegionAddr) + ", span " + std::to_string(probe.span);
+  probe.reason = std::string("the ") + ff6VariantName(probe.variant) + " driver is at ARAM $" +
+                 hex16(probe.driverAramBase) + " (ladder $" + hex16(probe.noteLadderAram) +
+                 ", vcmd lengths $" + hex16(probe.commandLengthTableAram) + ", pitch $" +
+                 hex16(probe.pitchTableAram);
+  if (probe.commandAddressTableAram != 0) {
+    probe.reason += ", vcmd handlers $" + hex16(probe.commandAddressTableAram);
+  }
+  if (probe.tuningTableAram != 0) probe.reason += ", tuning $" + hex16(probe.tuningTableAram);
+  if (probe.adsrTableAram != 0) probe.reason += ", ADSR $" + hex16(probe.adsrTableAram);
+  probe.reason += "); the song header at $" + hex16(probe.headerAram) + " names " +
+                  std::to_string(probe.tracksPresent) + " track(s), D = $" +
+                  hex16(probe.trackRegionAddr) + ", span " + std::to_string(probe.span);
   return probe;
 }
 
@@ -573,6 +653,41 @@ std::uint16_t ff6SpcSongRegionCapacity(const SpcSnapshot& snapshot,
   if (!probe.isFf6) return 0;
   const std::span<const std::uint8_t> aram = snapshot.aram();
   const std::uint32_t regionStart = probe.trackRegionAram;
+
+  // BSGAME'S CAPACITY CANNOT USE THE FF6 FILL-SCAN. The FF6 rule ("the region ends where the `$FF`
+  // fill run stops") silently depends on the ROM's inter-song layout; RD's captures are `.spc` rips whose
+  // next data after the song is the sample directory and then the uploaded samples, and for the SMALL-song
+  // captures the fill scan even stops on a pointer ladder ($3300), under-reporting the capacity (song 15's
+  // base: FF6 rule 3937 bytes vs the real 6876). The RD rule is the SAME FACT the driver itself uses: the
+  // S-DSP's directory (DSP register `$5D` = the page) says where every sample starts, so the first used
+  // sample's start is the first byte after the song the driver will not read for it. MEASURED 24/24:
+  // DIR page $2200, first used start $3F00 => capacity $3F00-$2424 = 6876 bytes; the largest RD song span
+  // is 3935, well inside it.
+  if (probe.variant == Ff6Variant::BsGame) {
+    const std::span<const std::uint8_t> dsp = snapshot.dsp();
+    std::uint32_t limit = kAramBytes;
+    bool found = false;
+    if (dsp.size() >= 0x5E) {
+      const std::uint32_t dirPage = static_cast<std::uint32_t>(dsp[0x5D]) << 8;
+      for (std::uint32_t slot = 0; slot < 64; ++slot) {
+        const std::uint32_t entry = dirPage + 4 * slot;
+        if (entry + 4 > kAramBytes) break;
+        const std::uint16_t start = readU16(aram, entry);
+        if (start == 0 || start == 0xFFFF) continue;         // unused slot
+        if (start <= regionStart) continue;                  // not after this song
+        if (!found || start < limit) {
+          limit = start;
+          found = true;
+        }
+      }
+    }
+    // If no used sample start exists the region may use everything after the header (the driver reads
+    // nothing there) -- NOT 0, which a caller would read as "no room" and refuse a legitimate export.
+    const std::uint32_t capacity =
+        found ? limit - regionStart : kAramBytes - regionStart;
+    return static_cast<std::uint16_t>(capacity);
+  }
+
   std::uint32_t originalEnd = regionStart + probe.span;
   if (originalEnd > kAramBytes) originalEnd = kAramBytes;
   // The ROM's two-byte inter-song gap is the song's, not the driver's or the samples'; it is included
@@ -585,13 +700,86 @@ std::uint16_t ff6SpcSongRegionCapacity(const SpcSnapshot& snapshot,
   return static_cast<std::uint16_t>(scan - regionStart);
 }
 
+// --- the decoder-level reader ------------------------------------------------------------------
+
+namespace {
+
+// THE SHARED PROBE-AND-DECODE BODY, after the probe has established the driver and the song.
+//
+// THE SYNTHETIC IMAGE THE ROM DECODER WALKS. Its layout must satisfy `buildFf6AramImage`'s conditions:
+// the header sits 0x24 bytes BEFORE the region it describes, and `window + D` equals the region's
+// offset. `window` is the one unknown - in a cartridge it is the 64 KiB bank base - so it is DERIVED
+// from where the header has to sit: `headerLocal + 0x24 - D`, which is non-negative by construction
+// because `headerLocal = max(0, D - 0x24)`.
+//
+// THE VARIANT IS THE PROBE'S, NEVER THE OPTIONS'. The caller of the public entries cannot hand the
+// decoder a variant that disagrees with the bytes: an image is decoded as the driver its own tables
+// prove it holds. That is the same rule the converter path has always relied on.
+base::Result<Ff6Song> decodeFf6AramSongFromProbe(std::span<const std::uint8_t> aram,
+                                                 const Ff6AramProbe& probe,
+                                                 const Ff6DecodeOptions& options) {
+  const std::uint32_t d = probe.trackRegionAddr;
+  const std::uint32_t headerLocal = d >= kV4HeaderBytes ? d - kV4HeaderBytes : 0;
+  const std::uint32_t regionLocal = headerLocal + kV4HeaderBytes;
+  if (regionLocal < d) {
+    // Impossible by construction, but a reader must not rely on arithmetic it has not checked.
+    return failed<Ff6Song>(base::Code::CorruptHeader,
+                           "the ARAM song header cannot be placed in the decoder's ROM-shaped "
+                           "view (D = $" +
+                               hex16(d) + ")");
+  }
+  const std::uint32_t imageBytes = regionLocal + probe.span;
+  std::vector<std::uint8_t> image(imageBytes, 0);
+  std::memcpy(image.data() + headerLocal, aram.data() + probe.headerAram, kV4HeaderBytes);
+  std::memcpy(image.data() + regionLocal, aram.data() + probe.trackRegionAram, probe.span);
+
+  Ff6RomSong song;
+  song.title = "";
+  song.romHeader = headerLocal;
+  song.romTrackRegion = regionLocal;
+  song.window = regionLocal - d;  // derived: the synthetic image's "window base"
+  song.trackRegionAddr = probe.trackRegionAddr;
+  song.endAddr = probe.endAddr;
+  song.span = probe.span;
+  song.trackCount = static_cast<std::uint8_t>(probe.tracksPresent);
+  song.index12IsTie = 1;
+
+  Ff6DecodeOptions effective = options;
+  // THE VARIANT THE PROBE ESTABLISHED: FF6's table, CT's rearranged table + four CT meanings, or
+  // BSGAME's table + seven BSGAME meanings + its `$E8` one-shot duration.
+  effective.variant = probe.variant;
+  return decodeFf6RomSong(image, song, effective, kFf6DriverBaseUnknown);
+}
+
+}  // namespace
+
+base::Result<Ff6Song> decodeFf6AramSong(std::span<const std::uint8_t> aram,
+                                        const Ff6DecodeOptions& options) {
+  const Ff6AramProbe probe = probeFf6SpcAram(aram);
+  if (!probe.isFf6) {
+    return failed<Ff6Song>(
+        base::Code::BadSignature,
+        "not an AKAO SNES V4 snapshot this build can read (FF6, Chrono Trigger or BSGAME): " +
+            probe.reason);
+  }
+  return decodeFf6AramSongFromProbe(aram, probe, options);
+}
+
+base::Result<Ff6Song> decodeFf6SpcSong(const SpcSnapshot& snapshot,
+                                       const Ff6DecodeOptions& options) {
+  return decodeFf6AramSong(snapshot.aram(), options);
+}
+
+// --- the converter's reader ---------------------------------------------------------------------
+
 base::Result<akao::Sequence> decodeFf6AramSongToFf7(std::span<const std::uint8_t> aram,
                                                     const Ff6ConvertOptions& options) {
   const Ff6AramProbe probe = probeFf6SpcAram(aram);
   if (!probe.isFf6) {
     return failed<akao::Sequence>(
         base::Code::BadSignature,
-        "not an AKAO SNES V4 snapshot this build can read (FF6 or Chrono Trigger): " + probe.reason);
+        "not an AKAO SNES V4 snapshot this build can read (FF6, Chrono Trigger or BSGAME): " +
+            probe.reason);
   }
 
   // CHRONO TRIGGER'S PER-PROGRAM ENVELOPE TABLE, FROM THIS SNAPSHOT'S OWN ARAM. The driver's instrument
@@ -623,45 +811,27 @@ base::Result<akao::Sequence> decodeFf6AramSongToFf7(std::span<const std::uint8_t
     effective.haveCtProgramTuning = true;
   }
 
-  // THE SYNTHETIC IMAGE THE ROM DECODER WALKS. Its layout must satisfy `buildFf6AramImage`'s
-  // conditions: the header sits 0x24 bytes BEFORE the region it describes, and `window + D` equals the
-  // region's offset. `window` is the one unknown - in a cartridge it is the 64 KiB bank base - so it is
-  // DERIVED from where the header has to sit: `headerLocal + 0x24 - D`, which is non-negative by
-  // construction because `headerLocal = max(0, D - 0x24)`.
-  const std::uint32_t d = probe.trackRegionAddr;
-  const std::uint32_t headerLocal = d >= kV4HeaderBytes ? d - kV4HeaderBytes : 0;
-  const std::uint32_t regionLocal = headerLocal + kV4HeaderBytes;
-  if (regionLocal < d) {
-    // Impossible by construction, but a reader must not rely on arithmetic it has not checked.
-    return failed<akao::Sequence>(base::Code::CorruptHeader,
-                                  "the ARAM song header cannot be placed in the decoder's ROM-shaped "
-                                  "view (D = $" +
-                                      hex16(d) + ")");
+  // BSGAME'S PER-SLOT ENVELOPE PAGE, from the address the RD driver's own instrument loader names
+  // (measured: ARAM $2380 in all 24 `RDSNES/*.spc`, loader at $1D33's immediate `mov a,$23xx+y`). It is a
+  // DIFFERENT PAGE with different provenance from CT's `$1F80`, so it fills its own converter field
+  // (`bsGameSlotEnvelopes`); reusing CT's would be a silent change to CT semantics. The filler rules are
+  // shared with CT's helper (ff6CtSlotEnvelopePresent), so "00/00, FF/FF and the C2/1F pointer filler are
+  // not envelopes" cannot drift between the two. Without this every RD note keeps the bank's neutral
+  // `$FF/$E0` -- instant attack, sustain rate 0 = hold for ever (docs/46 section 2.2).
+  std::size_t bsgSlotEnvelopes = 0;
+  if (probe.variant == Ff6Variant::BsGame && effective.songOrdinal < 0 && probe.adsrTableAram != 0) {
+    bsgSlotEnvelopes = ff6FillBsGameSlotEnvelopesFromAram(aram, probe.adsrTableAram, effective);
   }
-  const std::uint32_t imageBytes = regionLocal + probe.span;
-  std::vector<std::uint8_t> image(imageBytes, 0);
-  std::memcpy(image.data() + headerLocal, aram.data() + probe.headerAram, kV4HeaderBytes);
-  std::memcpy(image.data() + regionLocal, aram.data() + probe.trackRegionAram, probe.span);
 
-  Ff6RomSong song;
-  song.title = "";
-  song.romHeader = headerLocal;
-  song.romTrackRegion = regionLocal;
-  song.window = regionLocal - d;  // derived: the synthetic image's "window base"
-  song.trackRegionAddr = probe.trackRegionAddr;
-  song.endAddr = probe.endAddr;
-  song.span = probe.span;
-  song.trackCount = static_cast<std::uint8_t>(probe.tracksPresent);
-  song.index12IsTie = 1;
-
+  // THE SYNTHETIC IMAGE AND THE WALK, one body shared with the decoder-level entries
+  // (`decodeFf6AramSong` / `decodeFf6SpcSong`), so the converter route and the model route cannot walk
+  // with different tables or a different variant.
   Ff6DecodeOptions decodeOptions;
   decodeOptions.cpuJumpBranch = options.cpuJumpBranch;
   // THE VOICE'S INITIAL SRCN: 0 for every existing caller (music is byte-identical); 2 for the CT
   // sound-effect decode, which reads the driver's SFX start. See Ff6ConvertOptions::initialProgram.
   decodeOptions.initialProgram = options.initialProgram;
-  // THE VARIANT THE PROBE ESTABLISHED: CT's command table and four CT command meanings, or FF6's.
-  decodeOptions.variant = probe.variant;
-  auto decoded = decodeFf6RomSong(image, song, decodeOptions, kFf6DriverBaseUnknown);
+  auto decoded = decodeFf6AramSongFromProbe(aram, probe, decodeOptions);
   if (!decoded.ok()) {
     return failed<akao::Sequence>(decoded.error.code, decoded.error.detail);
   }
@@ -680,11 +850,11 @@ base::Result<akao::Sequence> decodeFf6AramSongToFf7(std::span<const std::uint8_t
     ctPitchSlides = ff6AnnotateCtDriverPitchSlides(converted.value, effective);
   }
   converted.value.diagnostics.push_back(
-      std::string(probe.variant == Ff6Variant::ChronoTrigger
-                      ? "decoded from a Chrono Trigger .spc snapshot's ARAM: the V4-CT driver at $"
-                      : "decoded from a .spc snapshot's ARAM: the V4 driver at $") +
-      hex16(probe.driverAramBase) + ", the song header at $" + hex16(probe.headerAram) +
-      " and the track region at $" + hex16(probe.trackRegionAram) +
+      std::string("decoded from a .spc snapshot's ARAM: the ") + ff6VariantName(probe.variant) +
+      " driver at $" + hex16(probe.driverAramBase) + " (ladder $" +
+      hex16(probe.noteLadderAram) + ", vcmd lengths $" + hex16(probe.commandLengthTableAram) +
+      ", pitch $" + hex16(probe.pitchTableAram) + "), the song header at $" +
+      hex16(probe.headerAram) + " and the track region at $" + hex16(probe.trackRegionAram) +
       " (the driver's own sequence-init immediate), " + std::to_string(probe.tracksPresent) +
       " track(s), span " + std::to_string(probe.span) +
       " byte(s); the driver's static tables were checked against the documented copies before the "
@@ -707,6 +877,33 @@ base::Result<akao::Sequence> decodeFf6AramSongToFf7(std::span<const std::uint8_t
           "CT program pitch tuning: the snapshot's tuning page was not located, so $C8 slide targets keep "
           "the converter's semitone-ratio model");
     }
+  }
+  if (probe.variant == Ff6Variant::BsGame) {
+    // THE BSGAME-SPECIFIC FACTS, named in the report so a listener's question ("why is this note shaped
+    // like that / why does the reverb sound different") has a written answer:
+    //  * the per-slot envelope page is the RD driver's own $2380 page (its instrument loader names it), and
+    //    the converter now applies it per `$DC` slot;
+    //  * the per-slot tuning page at $2300 is reported for the import bank, and the `$C8` driver
+    //    pitch-target annotation stays CT-only (a second tuning-look-up path is out of this round's scope);
+    //  * `$F7`/`$F8` are echo feedback / FIR-index asks the FF7 target cannot carry (no feedback command),
+    //    so the values are named approximations, never mapped onto an unrelated cue.
+    Ff6Song& model = decoded.value;
+    converted.value.diagnostics.push_back(
+        "BSGAME envelope table: ARAM $" + hex16(probe.adsrTableAram) +
+        " (the page the RD driver's instrument loader names), " + std::to_string(bsgSlotEnvelopes) +
+        " program slot(s) with a real (ADSR1, ADSR2) pair; each $DC/$E1 for such a program emits the "
+        "cartridge's own envelope through the docs/46 tables, and a slot holding 00/00, FF/FF or the C2/1F "
+        "pointer filler emits nothing (the bank's envelope stands)");
+    converted.value.diagnostics.push_back(
+        "BSGAME echo commands seen: $F7 EchoFeedback " +
+        std::to_string(static_cast<int>(model.lastEchoFeedback < 0 ? 0 : 1)) +
+        " song-final value " +
+        (model.lastEchoFeedback < 0 ? std::string("(none)")
+                                    : "$" + hex16(static_cast<std::uint32_t>(model.lastEchoFeedback))) +
+        ", $F8 EchoFir " + (model.lastEchoFir < 0 ? std::string("(none)")
+                                                   : "$" + hex16(static_cast<std::uint32_t>(model.lastEchoFir))) +
+        "; the FF7 target has no echo feedback command and the FIR table is not located, so these are "
+        "named approximations");
   }
   return converted;
 }
@@ -790,9 +987,20 @@ using codec::akao::Track;
 // The ladder's longest entry; no single V4 note byte can carry more ticks.
 constexpr int kFf6MaxLadderTicks = 192;
 constexpr std::uint8_t kV4EndOpcode = 0xEB;
-// CHRONO TRIGGER'S PERCUSSION SWITCHES (`$FB` on, `$FC` off). FF6 gives these opcodes different meanings
-// (`$FB` IgnoreMasterVolume, `$FC` CpuControlledJump), so they are emitted for the CT variant only -- the
-// two drivers' command-length tables differ exactly here (docs/94 §2.2).
+// WHICH END BYTE THE TARGET'S OWN CORPUS USES. FF6 and CT end tracks with `$EB` (zero operands in both
+// variants' length tables), so that stays their byte. BSGAME's `$EB` carries ONE operand in its length
+// table and the RD corpus NEVER emits it: measured over the 24 `RDSNES` snapshots, the only track terminator
+// is **`$EC`** (32 sites; `$EB/$ED/$EE/$EF/$FF` occur ZERO times). The writer emits what the driver's own
+// data shows, so a BSGAME track ends with `$EC` -- a zero-operand, V4-map END whose width the BSGAME table
+// agrees with. (The decoder accepts `$EB..$EF` and `$FF` for every variant, so either reading round-trips;
+// the corpus is what picks the byte.)
+[[nodiscard]] constexpr std::uint8_t v4EndOpcodeFor(Ff6Variant variant) noexcept {
+  return variant == Ff6Variant::BsGame ? 0xEC : kV4EndOpcode;
+}
+// CHRONO TRIGGER'S AND BSGAME'S PERCUSSION SWITCHES (`$FB` on, `$FC` off). FF6 gives these opcodes different
+// meanings (`$FB` IgnoreMasterVolume, `$FC` CpuControlledJump), so they are emitted for the CT and BSGAME
+// variants only -- the drivers' command-length tables differ exactly here (V4-CT docs/94 §2.2; V4-BSGAME
+// docs/137, where the table's $F7-$FD row is the BSGAME one).
 constexpr std::uint8_t kV4PercussionOn = 0xFB;
 constexpr std::uint8_t kV4PercussionOff = 0xFC;
 
@@ -1215,6 +1423,12 @@ TrackEncoding encodeTrack(const Track& track, int trackIndex, const SpcExportOpt
   const std::vector<Event>& events = track.events;
   std::vector<char> consumed(events.size(), 0);
   const bool ctVariant = variant == Ff6Variant::ChronoTrigger;
+  // BSGAME HAS THE SAME PERCUSSION PAIR AS CT (`$FB` PercussionOn / `$FC` PercussionOff, VGMTrans' BSGAME
+  // minor-version map), so the measured CT re-keying path below is REUSED rather than a second one written:
+  // a drum-program change opens the driver's percussion mode, the note byte's pitch index names the kit
+  // entry, and `$FC` restores the melodic program. What differs is only the END byte (`$EC` for BSGAME).
+  const bool bsgVariant = variant == Ff6Variant::BsGame;
+  const bool percussionVariant = ctVariant || bsgVariant;
   // THE CT PAN LFO's PENDING HALF-DEPTH. The model expresses the effect as `0xBD depth` then `0xBC
   // rate/shape`; the driver's command carries BOTH operands at once (`$CD speed target`), so the depth is
   // held from the `0xBD` and written with the `0xBC`. `ctTickHz` is the model's tick rate at the head
@@ -1480,9 +1694,22 @@ TrackEncoding encodeTrack(const Track& track, int trackIndex, const SpcExportOpt
         }
       }
       if (!merged && !ladderIndexForTicks(ticks, &lengthIndex)) {
-        lengthIndex = nearestLadderIndex(ticks);
-        drop("a note/rest/tie duration the FF6 ladder cannot express was quantised to the nearest "
-             "ladder value");
+        // BSGAME'S `$E8` IS THE EXACT INVERSE OF THE DECODER'S ONE-SHOT DURATION. The RD corpus's
+        // `$E8 OnetimeDuration` notes carry lengths that are NOT on the 14-value ladder (measured: `$E8`
+        // appears at 363 sites, and e.g. song 01 track 1 has notes of 5 and 7 ticks). The decoder applies
+        // such a length to the next note byte; if the writer quantised it to the nearest ladder entry the
+        // re-decode would return 6/8, and EVERY later note on that track would drift by the difference
+        // (measured: +2 ticks at the end of song 01). So on BsGame a non-ladder length is written as
+        // `$E8 <ticks>` followed by any note byte (nearest ladder index), which re-decodes to exactly the
+        // source duration. FF6/CT keep the historical quantise-and-count path, byte-identical.
+        if (bsgVariant && ticks >= 1 && ticks <= 255) {
+          emit({0xE8, static_cast<std::uint8_t>(ticks)});
+          lengthIndex = nearestLadderIndex(ticks);
+        } else {
+          lengthIndex = nearestLadderIndex(ticks);
+          drop("a note/rest/tie duration the FF6 ladder cannot express was quantised to the nearest "
+               "ladder value");
+        }
       }
 
       if (e.category == codec::akao::Category::Rest) {
@@ -1493,8 +1720,8 @@ TrackEncoding encodeTrack(const Track& track, int trackIndex, const SpcExportOpt
         // THE PITCH INDEX IS RELATIVE TO THE ACTIVE TRANSPOSE, because the model's key ALREADY has it
         // applied (the importer emitted the note opcode from the transposed key AND the 0xC0 command).
         // Encoding the key absolute while also re-emitting the transpose would apply it twice.
-        // A DRUM NOTE IS THE EXCEPTION: CT's percussion dispatcher ignores the track transpose, so the
-        // model's own `60 + drumIndex` key is already the value the driver indexes the kit with.
+        // A DRUM NOTE IS THE EXCEPTION: CT's and BSGAME's percussion dispatcher ignores the track transpose,
+        // so the model's own `60 + drumIndex` key is already the value the driver indexes the kit with.
         int effectiveKey = percussionActive ? e.key : e.key - transpose;
         if (effectiveKey < 0) {
           drop("a note key below the bottom of the key range (after transpose) was clamped to octave 0");
@@ -1537,7 +1764,7 @@ TrackEncoding encodeTrack(const Track& track, int trackIndex, const SpcExportOpt
 
     // ---- the track's end, and the meter the V4 driver does not have --------------------------
     if (e.opcode == 0xA0) {
-      emit({kV4EndOpcode});
+      emit({v4EndOpcodeFor(variant)});
       ended = true;
       continue;
     }
@@ -1550,13 +1777,14 @@ TrackEncoding encodeTrack(const Track& track, int trackIndex, const SpcExportOpt
     switch (e.opcode) {
       case 0xA1: {  // ProgramChange: the operand IS the sample slot (FF6 writes it straight into SRCN)
         const int rawProgram = e.raw[0];
-        // CHRONO TRIGGER'S KIT PROGRAM IS NOT A SAMPLE SLOT. The CT converter re-keys each percussion note
-        // to `program = 64 + drumIndex` (a BANK row, docs/94 §6B) so playback can give each drum its sample,
-        // key and pan; the DRIVER's operand byte, however, is a 6-bit SRCN slot, so writing 64+index would
-        // select a resident sample at a melodic key. The driver's own percussion mode is the inverse: `$FB`
-        // opens it (the note's pitch index then names the `$F120` entry), `$FC` closes it. The kit table is
-        // the base snapshot's, copied byte for byte, so this writes the driver data the song already has.
-        if (ctVariant && rawProgram >= kFf6CtPercussionProgramBase &&
+        // THE KIT PROGRAM IS NOT A SAMPLE SLOT, AND BOTH PERCUSSION VARIANTS SHARE THE FIX. The CT/BSGAME
+        // converter re-keys each percussion note to `program = 64 + drumIndex` (a BANK row) so playback can
+        // give each drum its sample, key and pan; the DRIVER's operand byte, however, is a 6-bit SRCN slot,
+        // so writing 64+index would select a resident sample at a melodic key. The driver's own percussion
+        // mode is the inverse: `$FB` opens it (the note's pitch index then names the kit-table entry), `$FC`
+        // closes it. The kit table is the base snapshot's, copied byte for byte, so this writes the driver
+        // data the song already has.
+        if (percussionVariant && rawProgram >= kFf6CtPercussionProgramBase &&
             rawProgram < kFf6CtPercussionProgramBase + 12) {
           if (!percussionActive) {
             emit({kV4PercussionOn});
@@ -1590,6 +1818,19 @@ TrackEncoding encodeTrack(const Track& track, int trackIndex, const SpcExportOpt
         drop("NextNoteLength (0xA2): FF6's notes carry their own length and $E8 is its own command");
         break;
       case 0xA3:  // master Volume: the driver stores it verbatim in a chip-global cell
+        // BSGAME HAS NO MASTER-VOLUME COMMAND. Its `$F4` is VolumeAlt -- a PER-TRACK multiplicative volume
+        // cell, not the chip-global master volume FF6's `$F4` is. The BSGAME converter emits the product of
+        // the `$C4` cell and the `$F4` cell as a model 0xA8 Expression (rd-ff7's measured mapping), so a
+        // model 0xA3 has no BSGAME command to become; writing `$F4` here would turn a per-track duck into a
+        // chip-wide volume change AND multiply the alt cell a second time. Dropped WITH A NAMED TALLY: the
+        // exact `$C4`/`$F4` pair is not invertible from the product (two independently-changing cells), so
+        // the writer re-emits the product through `$C4` and this class of the source cannot be recovered.
+        if (bsgVariant) {
+          drop("BSGAME has no master-volume command: $F4 is VolumeAlt (a per-track multiplicative cell), "
+               "and the converter carries both volume cells as one 0xA8 product -- the per-cell split is "
+               "not invertible, so a model master-volume event is dropped rather than written as $F4");
+          break;
+        }
         emit({0xF4, static_cast<std::uint8_t>(std::clamp(e.raw[0] * 2, 0, 255))});
         break;
       case 0xA4:  // PitchSlide (length, signed semitones)
@@ -1642,7 +1883,8 @@ TrackEncoding encodeTrack(const Track& track, int trackIndex, const SpcExportOpt
           ++out.dropped;  // the class is counted once; the other seven are part of the same block
           ++drops[std::string("the importer's per-slot envelope block (0xAD/0xAE/0xAF/0xB1/0xB2/0xB7/0xBB/"
                               "0xBF after a ProgramChange): the snapshot's own ARAM ") +
-                  (ctVariant ? "$1F80 (CT per-program)" : "$1A80 (FF6 per-slot)") +
+                  (bsgVariant ? "$2380 (BSGAME per-program)"
+                              : (ctVariant ? "$1F80 (CT per-program)" : "$1A80 (FF6 per-slot)")) +
                   " envelope table is the driver's real source and is copied with the base"];
           break;
         }
@@ -1995,7 +2237,7 @@ TrackEncoding encodeTrack(const Track& track, int trackIndex, const SpcExportOpt
     // A TRACK THE MODEL DOES NOT SAY WHERE TO STOP GETS THE FORMAT'S OWN END. A stream that ran off
     // its last byte would be read as the next track's first command -- the class of defect docs/49
     // section 14.5t records for the import side.
-    emit({kV4EndOpcode});
+    emit({v4EndOpcodeFor(variant)});
   }
   return out;
 }
@@ -2226,33 +2468,36 @@ base::Result<SpcExportResult> exportFf6Spc(const codec::akao::Sequence& sequence
                                            const SpcSnapshot& base,
                                            const SpcExportOptions& options) {
   // 1. THE BASE IS THE USER'S OWN UNEDITED V4 SNAPSHOT, AND ITS DRIVER IS THE ONE THE FILE RUNS: the probe
-  //    accepts FF6's V4 and Chrono Trigger's rearranged V4-CT (docs/94), because each is the driver its own
-  //    songs must be written for. It checks the driver's three static tables and the song location the
-  //    driver's init routine hard-codes (see `probeFf6SpcAram`).
+  //    accepts FF6's V4, Chrono Trigger's rearranged V4-CT and Radical Dreamers' V4-BSGAME (docs/94,
+  //    docs/137), because each is the driver its own songs must be written for. It checks the driver's
+  //    static tables and the song location the driver's init routine hard-codes (see `probeFf6SpcAram`).
   const Ff6AramProbe probe = probeFf6SpcAram(base.aram());
   const bool ctDriver = probe.variant == Ff6Variant::ChronoTrigger;
+  const bool bsgDriver = probe.variant == Ff6Variant::BsGame;
   if (!probe.isFf6) {
     return failed<SpcExportResult>(
         base::Code::BadSignature,
-        "the FF6 output driver follows the user's own unedited V4 snapshot (FF6's driver, or Chrono "
-        "Trigger's V4-CT), and this base is not one: " +
+        "the V4 output driver follows the user's own unedited V4 snapshot (FF6's driver, Chrono Trigger's "
+        "V4-CT or Radical Dreamers' V4-BSGAME), and this base is not one: " +
             probe.reason);
   }
-  // THE TARGET'S DRIVER MUST BE THE BASE'S DRIVER. `ct` is CT's V4-CT target and requires a CT snapshot;
-  // `ff6` accepts either (writing a CT snapshot through the ff6 id was the documented route before the
-  // `ct` target existed, docs/94 section 6E). Refusing here is the difference between a file that runs the
-  // driver it was written for and one that boots the wrong game's driver and misreads CT's `$F9-$FD`.
+  // THE TARGET'S DRIVER MUST BE THE BASE'S DRIVER. `ct` is CT's V4-CT target, `rd` is BSGAME's, and `ff6`
+  // accepts either older V4 driver (writing a CT snapshot through the ff6 id was the documented route
+  // before the `ct` target existed, docs/94 section 6E). Refusing here is the difference between a file
+  // that runs the driver it was written for and one that boots a different game's driver and misreads the
+  // other variant's `$F9-$FD`/`$F7-$FE` command lengths.
   if (options.requireVariant && probe.variant != options.expectedVariant) {
-    const bool wantsCt = options.expectedVariant == Ff6Variant::ChronoTrigger;
+    const Ff6Variant wanted = options.expectedVariant;
+    const char* wantedId = wanted == Ff6Variant::ChronoTrigger
+                               ? "ct"
+                               : (wanted == Ff6Variant::BsGame ? "rd" : "ff6");
     return failed<SpcExportResult>(
         base::Code::BadSignature,
-        std::string("the ") + (wantsCt ? "ct" : "ff6") +
-            " output driver follows the user's own unedited " +
-            (wantsCt ? "Chrono Trigger (V4-CT)" : "FF6 (V4)") + " snapshot, and this base carries " +
-            (ctDriver ? "Chrono Trigger's V4-CT" : "FF6's V4") +
-            " driver instead. The wrong base would boot a different driver and misread the other variant's "
-            "`$F9-$FD` command lengths; no bytes were written. A `ct` export needs a Chrono Trigger .spc "
-            "snapshot as its driver base.");
+        std::string("the ") + wantedId + " output driver follows the user's own unedited " +
+            ff6VariantName(wanted) + " snapshot, and this base carries " + ff6VariantName(probe.variant) +
+            " instead. The wrong base would boot a different driver and misread the other variant's "
+            "command lengths; no bytes were written. An `" +
+            wantedId + "` export needs a " + ff6VariantName(wanted) + " snapshot as its driver base.");
   }
   if (sequence.tracks.empty()) {
     return failed<SpcExportResult>(base::Code::NoSequence,
@@ -2322,19 +2567,24 @@ base::Result<SpcExportResult> exportFf6Spc(const codec::akao::Sequence& sequence
     return failed<SpcExportResult>(valid.error.code, valid.error.detail);
   }
 
-  // 4. CAPACITY. The base's song region plus the `$FF` fill after it is the only room the writer may
-  //    use; beyond it are the snapshot's uploaded samples. The byte counts are in the error, because
-  //    "does not fit" without them is not a report a user can act on.
+  // 4. CAPACITY. The base's song region is the only room the writer may use; beyond it are the snapshot's
+  //    uploaded samples (FF6/CT: the `$FF` fill run before the sample data; BSGAME: the first used sample
+  //    start in the S-DSP's own directory). The byte counts are in the error, because "does not fit" without
+  //    them is not a report a user can act on.
   const std::uint16_t capacity = ff6SpcSongRegionCapacity(base, probe);
   if (layout.value.span > capacity) {
     return failed<SpcExportResult>(
         base::Code::EventLimit,
         "the encoded song needs " + std::to_string(layout.value.span) +
             " byte(s) of track region; the base snapshot's song region has " +
-            std::to_string(capacity) +
-            " byte(s) available (its own span " + std::to_string(probe.span) +
-            " plus the free `$FF` fill before the snapshot's sample data). Nothing was written; this is "
-            "the memory budget, and the writer never truncates a song to fit it.");
+            std::to_string(capacity) + " byte(s) available (" +
+            (bsgDriver ? std::string("from ARAM $") + hex16(probe.trackRegionAram) +
+                             " to the first used sample start in the S-DSP directory, minus its own span " +
+                             std::to_string(probe.span)
+                       : std::string("its own span ") + std::to_string(probe.span) +
+                             " plus the free `$FF` fill before the snapshot's sample data") +
+            "). Nothing was written; this is the memory budget, and the writer never truncates a song to "
+            "fit it.");
   }
 
   // 5. COPY THE BASE WHOLESALE, then replace only what the song owns. Every field of this object is
@@ -2388,9 +2638,10 @@ base::Result<SpcExportResult> exportFf6Spc(const codec::akao::Sequence& sequence
   std::vector<std::string> startDiagnostics;
   {
     // THE REPORT'S PREFIX NAMES THE BASE'S DRIVER: "FF6 song start" is the long-standing wording the
-    // ff6_spc_export gate reads (and stays byte-compatible with it); a CT base says which driver it
-    // entered instead of pretending to be FF6's.
-    const char* driverName = ctDriver ? "Chrono Trigger (V4-CT)" : "FF6";
+    // ff6_spc_export gate reads (and stays byte-compatible with it); a CT or BSGAME base says which driver
+    // it entered instead of pretending to be FF6's.
+    const char* driverName = bsgDriver ? "BSGAME (V4, Radical Dreamers)"
+                                       : (ctDriver ? "Chrono Trigger (V4-CT)" : "FF6");
     std::string startLine =
         std::string(driverName) + " song start: the driver's own song-reload routine is at ARAM $" +
         hex16(songStart.value.entry) + " (its sequence-init half is at $" + hex16(songStart.value.loader) +
@@ -2398,7 +2649,7 @@ base::Result<SpcExportResult> exportFf6Spc(const codec::akao::Sequence& sequence
         hex16(base.pc()) +
         ", so the driver clears its mid-song state and starts the exported song from tick 0 instead of "
         "resuming the base snapshot's runtime track cursors (dp $02+2t), active mask (dp " +
-        (ctDriver ? std::string("$53") : std::string("$52")) +
+        (ctDriver || bsgDriver ? std::string("$53") : std::string("$52")) +
         ") and per-track state. The routine sets SP = $FF and jumps to the main loop, so no captured caller "
         "is needed; SP, the registers and the stack are left untouched.";
     if (startPatch.patched) startLine += " Start-path flags forced: " + startPatch.detail + ".";
@@ -2544,8 +2795,10 @@ base::Result<SpcExportResult> exportFf6Spc(const codec::akao::Sequence& sequence
         "the sequencer plays)");
   }
   result.diagnostics.push_back(
-      std::string(ctDriver ? "CT (V4-CT)" : "FF6") + " output: " + std::to_string(tracksToWrite) +
-      " track(s), " + std::to_string(notesWritten) + " note(s), " + std::to_string(eventsWritten) +
+      std::string(bsgDriver ? "BSGAME (V4, Radical Dreamers)"
+                            : (ctDriver ? "CT (V4-CT)" : "FF6")) +
+      " output: " + std::to_string(tracksToWrite) + " track(s), " + std::to_string(notesWritten) +
+      " note(s), " + std::to_string(eventsWritten) +
       " V4 event(s) written into the base snapshot's song region at ARAM $" +
       hex16(probe.trackRegionAram) + " (used " + std::to_string(layout.value.span) + " of " +
       std::to_string(capacity) +
@@ -2554,55 +2807,94 @@ base::Result<SpcExportResult> exportFf6Spc(const codec::akao::Sequence& sequence
       "%); the driver image, tables, sample bank and directory are the base's, byte for byte, and the "
       "container's SPC700 PC is redirected to the driver's own song-reload routine (SP and the other "
       "captured registers are the base's)");
-  if (ctDriver) {
-    // CHRONO TRIGGER'S PERCUSSION AND ITS PER-PROGRAM TABLES, NAMED. Same-game CT export keeps the base
-    // snapshot's own `$F120` kit and `$1F00`/`$1F80` pages (the base IS this song's capture), so those IS
-    // what the file runs on; the counts make a silent kit or a lost envelope table visible rather than
-    // something the user has to hear to discover.
+  if (ctDriver || bsgDriver) {
+    // PERCUSSION AND THE PER-SLOT TABLES, NAMED. A same-game CT or RD export keeps the base snapshot's own
+    // kit table and tuning/envelope pages (the base IS this song's capture), so those ARE what the file runs
+    // on; the counts make a silent kit or a lost envelope table visible rather than something the user has to
+    // hear to discover.
     int percussionSections = 0;
     int drumNotes = 0;
     for (const TrackEncoding& track : layout.value.tracks) {
       percussionSections += track.percussionSections;
       drumNotes += track.drumNotes;
     }
+    const std::string variantLabel = bsgDriver ? "BSGAME" : "CT";
     if (drumNotes > 0) {
       result.diagnostics.push_back(
           std::to_string(drumNotes) + " drum note(s) written inside " + std::to_string(percussionSections) +
           " x $FB/$FC percussion section(s): the model's kit programs (64+drum index) are NOT written as "
-          "$DC (that operand is an S-DSP SRCN slot, not a bank row); the driver's own kit at ARAM $F120 "
-          "supplies each entry's sample, key and pan, and it is the base snapshot's table byte for byte");
+          "$DC (that operand is an S-DSP SRCN slot, not a bank row); the driver's own kit table (" +
+          (bsgDriver ? std::string("not located for BSGAME, VGMTrans' KEY_BIAS model; the base snapshot's "
+                                   "table fields are kept byte for byte")
+                     : std::string("ARAM $F120")) +
+          ") supplies each entry's sample, key and pan");
     } else {
       result.diagnostics.push_back(
-          "the model sounds no CT percussion kit (no program 64+drum index reaches a note), so no $FB/$FC "
-          "section was written; the base's $F120 table is kept unchanged");
+          "the model sounds no " + variantLabel +
+          " percussion kit (no program 64+drum index reaches a note), so no $FB/$FC section was written; "
+          "the base's kit table is kept unchanged");
     }
-    char tablesLine[512];
+    char tablesLine[640];
     std::snprintf(tablesLine, sizeof tablesLine,
-                  "CT per-program tables kept from the base snapshot: tuning page ARAM $%04X, envelope "
-                  "page ARAM $%04X (the driver's own instrument loader names both), and the twelve-entry "
-                  "$F120 kit; the DIR/sample slots the written programs address are the base's directory, "
-                  "unchanged. This is the driver's real data for a same-game export; the writer does not "
-                  "re-emit an approximation of it.",
-                  static_cast<unsigned>(probe.tuningTableAram), static_cast<unsigned>(probe.adsrTableAram));
+                  bsgDriver ? "BSGAME per-slot tables kept from the base snapshot: tuning page ARAM $%04X, "
+                              "envelope page ARAM $%04X (the RD driver's instrument loader names both at "
+                              "loader $1D33), and the DIR page DSP $5D -> ARAM $%04X; the sample slots the "
+                              "written programs address are the base's directory, unchanged. This is the "
+                              "driver's real data for a same-game export; the writer does not re-emit an "
+                              "approximation of it."
+                            : "CT per-program tables kept from the base snapshot: tuning page ARAM $%04X, "
+                              "envelope page ARAM $%04X (the driver's own instrument loader names both), "
+                              "and the twelve-entry $F120 kit; the DIR/sample slots the written programs "
+                              "address are the base's directory, unchanged. This is the driver's real data "
+                              "for a same-game export; the writer does not re-emit an approximation of it.",
+                  static_cast<unsigned>(probe.tuningTableAram), static_cast<unsigned>(probe.adsrTableAram),
+                  static_cast<unsigned>(static_cast<std::uint32_t>(base.dsp()[0x5D]) << 8));
     result.diagnostics.push_back(tablesLine);
     if (options.baseIsSuppliedReference) {
       // THE ONE CASE THE SENTENCE ABOVE WOULD OVERSTATE: the base is 8Cetra's own supplied reference
-      // snapshot, which is ANOTHER song of the game. Its `$1F00`/`$1F80` pages and `$F120` kit are that
-      // capture's, so a program whose envelope differs would take the base song's pair. Named, not hidden.
+      // snapshot, which is ANOTHER song of the game. Its tuning/envelope pages and kit are that capture's,
+      // so a program whose envelope differs would take the base song's pair. Named, not hidden.
       result.diagnostics.push_back(
-          "CT note: the driver base is 8Cetra's SUPPLIED CT reference snapshot (a different song, the one "
-          "with the largest usable song region). Its per-program pairs and percussion kit are that "
-          "capture's; this export does not rewrite them (the model's own bank rows are the truthful source "
-          "and the per-slot table write is not implemented yet). Open the song from its own CT `.spc` to "
-          "export against its own driver state.");
+          std::string(bsgDriver
+                          ? "BSGAME note: the driver base is 8Cetra's SUPPLIED RD reference snapshot (a "
+                            "different song). Its per-slot tuning/envelope pages and perf state are that "
+                            "capture's; this export does not rewrite them. Open the song from its own RD "
+                            "`.spc` to export against its own driver state."
+                          : "CT note: the driver base is 8Cetra's SUPPLIED CT reference snapshot (a "
+                            "different song, the one with the largest usable song region). Its per-program "
+                            "pairs and percussion kit are that capture's; this export does not rewrite them "
+                            "(the model's own bank rows are the truthful source and the per-slot table write "
+                            "is not implemented yet). Open the song from its own CT `.spc` to export against "
+                            "its own driver state."));
+    }
+    if (bsgDriver) {
+      // THE ONE WRITE-LOSS THE BSGAME MODEL FORCES, named. rd-ff7's converter carries the driver's two
+      // volume cells ($C4 and the per-track $F4 VolumeAlt) as ONE model 0xA8 Expression whose operand is
+      // their product, because the FF7 model has one volume lane; the writer re-emits that product through
+      // the driver's `$C4` cell and NEVER emits `$F4` (with the alt cell at unity that would multiply by
+      // the alt value a second time). The audible level is exact; the per-cell SPLIT is the unrecoverable
+      // part, and a model 0xA3 master-volume event is dropped with the same name.
+      result.diagnostics.push_back(
+          "BSGAME volume: the model carries the driver's $C4 volume and per-track $F4 VolumeAlt cells as "
+          "one combined expression value per change; the writer emits that product through the track's "
+          "$C4 command and never re-emits $F4 (a second multiplication). The two multiplicative cells "
+          "cannot be separated from their product, so the per-cell split is the one volume fact the model "
+          "does not preserve -- the audible level is exact; a model 0xA3 master-volume event has no BSGAME "
+          "command and is dropped with a named tally");
     }
   }
   result.diagnostics.push_back(
-      ctDriver ? "the CT stream contains no $FC CpuControlledJump (that is FF6's meaning): CT's $FB/$FC are "
-                 "PercussionOn/PercussionOff, which this writer emits around kit notes when the model "
-                 "sounds the percussion kit (docs/94 §2.2/§6B)"
-               : "the V4 stream never contains $FC CpuControlledJump: its destination is a bit the game CPU "
-                 "writes, not the file (docs/51)");
+      ctDriver
+          ? "the CT stream contains no $FC CpuControlledJump (that is FF6's meaning): CT's $FB/$FC are "
+            "PercussionOn/PercussionOff, which this writer emits around kit notes when the model sounds the "
+            "percussion kit (docs/94 §2.2/§6B)"
+          : (bsgDriver
+                 ? "the BSGAME stream contains no $FC CpuControlledJump (that is FF6's meaning): BSGAME's "
+                   "$FB/$FC are PercussionOn/PercussionOff, which this writer emits around kit notes when the "
+                   "model sounds the percussion kit; BSGAME's own CPU-controlled commands ($F9/$FA/$FD/$FE) "
+                   "are never emitted, and the corpus contains none of them"
+                 : "the V4 stream never contains $FC CpuControlledJump: its destination is a bit the game CPU "
+                   "writes, not the file (docs/51)"));
   // WHAT LOOP/JUMP MACHINERY WAS WRITTEN, named so an FF7->FF6 conversion says how it carried the
   // source's loops rather than leaving the user to guess (the user's 2026-10-18 conversion request).
   {
@@ -2637,18 +2929,20 @@ base::Result<SpcExportResult> exportFf6Spc(const codec::akao::Sequence& sequence
     }
     if (countedLoops + backEdges + jumps + loopBreaks == 0) {
       result.diagnostics.push_back(
-          "the model names no loop or branch: the written tracks play once and end with $EB");
+          "the model names no loop or branch: the written tracks play once and end with the variant's own "
+          "end byte ($EB for FF6/CT, $EC for BSGAME)");
     } else {
       // NAME THE V4 OPCODES THE LOOPS USED. V4 (FF6) spells its control flow `$E2 n` LoopStart,
-      // `$E3` LoopEnd, `$F6 u16` Goto, `$F5 count,u16` LoopBreak and `$EB` End (docs/49 section 4);
+      // `$E3` LoopEnd, `$F6 u16` Goto, `$F5 count,u16` LoopBreak and `$EB`/`$EC` End (docs/49 section 4);
       // FF4 (V1) spells the same three ideas `$E0`, `$F0`, `$F1`. An FF6 stream therefore loops with
       // `$F6`/`$E2`/`$E3`/`$F5` bytes and never with FF4's, and the in-track back-edge is the object a
       // .spc player hears wrap (Mesen: the exported file's eight pointers return to the loop point).
       result.diagnostics.push_back(
           "V4 loop/branch opcodes written: $E2/$E3 (counted LoopStart/LoopEnd), $F6 (Goto - the "
           "in-track back-edge that carries the model's loop), $F5 (LoopBreak); V4's loop vocabulary is "
-          "these, not FF4's $E0/$F0/$F1, and FF6's driver and Chrono Trigger's rearranged V4-CT agree on "
-          "every one of them (their command-length tables differ only on $F9..$FD). The start routine this "
+          "these, not FF4's $E0/$F0/$F1, and EACH of FF6's driver, Chrono Trigger's rearranged V4-CT and "
+          "Radical Dreamers' V4-BSGAME spells them the same way (their command-length tables differ only on "
+          "the rows each minor version redefines). The start routine this "
           "writer redirects to runs each loop from the exported header, so the loop is heard from the "
           "file's own bytes");
     }

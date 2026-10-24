@@ -147,6 +147,25 @@ enum class Ff6Variant : std::uint8_t {
   FinalFantasy6 = 0,
   // Chrono Trigger's modified V4. Same notes, different tables and four different commands.
   ChronoTrigger = 1,
+  // RADICAL DREAMERS' V4, VGMTrans' `AKAOSNES_V4_BSGAME` minor version (the "BS Satellite games"
+  // driver; `BS Radical Dreamers - Le Tresor Interdit` is the corpus this build was measured on).
+  // APPENDED, never renumbered: FF6 is the model every existing decode/test was pinned against and CT
+  // is a value callers already write into `Ff6DecodeOptions::variant`, so their values are frozen.
+  //
+  // IT IS A V4 WITH DIFFERENT TABLES, DIFFERENT SONG LOCATIONS AND SEVEN DIFFERENT COMMANDS. Measured
+  // on all 24 `RDSNES/*.spc` snapshots (2026-10-24) and cross-read against VGMTrans'
+  // `AkaoSnesScanner.cpp` BSGAME minor-version table:
+  //   * the note ladder is at ARAM **$203B** (driver base $0200 + $1E3B), not FF6's $17D1;
+  //   * the 12-word pitch table is at **$1FF5** (+$1DF5) and is byte-identical to FF6's;
+  //   * the 60-byte command-length table is at **$1864** (+$1664) and equals VGMTrans'
+  //     `BSGAME_VCMD_LEN_TABLE` byte for byte;
+  //   * the driver's command-HANDLER address table is at **$17EC** (+$15EC), the table VGMTrans'
+  //     scanner reads as `addrVCmdAddrTable`;
+  //   * the sequence-init routine's immediate sets the track region to **$2424** (`e8 24 8d 24 9a 00`
+  //     at ARAM $0E1E in every snapshot), so the 36-byte V4 song header sits at **$2400**;
+  //   * seven `$F4-$FF` commands differ from FF6's (see the BSGAME block below), and `$EB` carries ONE
+  //     operand byte in BSGAME's length table where FF6's `$EB` is a zero-operand terminator.
+  BsGame = 2,
 };
 
 // The CT driver's static-table offsets, relative to its ARAM load address ($0200). Measured, not
@@ -167,6 +186,10 @@ inline constexpr std::uint32_t kCtDriverImageBytes = 0x1E00 - 0x0200;
 // FF6's fixed $1C00 header address for a CT snapshot.
 inline constexpr std::uint16_t kCtSongAramBase = 0x2024;
 
+// ARAM base the FF6 song's own bytes relocate TO. The sequence-init routine at ARAM $0AC3 hard-codes
+// `#$24`/`#$1c` as the ARAM base, so this is the driver's own number and not a choice of ours.
+inline constexpr std::uint16_t kFf6SongAramBase = 0x1C24;
+
 // Chrono Trigger's SPC700 timer-0 target. FF6's is $27 (36.8664 Hz); CT's driver starts timer 0
 // with $2A (8000/(256-$2A) = 37.3832 Hz) and scales the tempo operand by +20/256 inside the driver
 // (VGMTrans' `EVENT_TEMPO` branch for AKAOSNES_V4_CT). The two together are why a CT tempo operand
@@ -175,16 +198,146 @@ inline constexpr std::uint16_t kCtSongAramBase = 0x2024;
 inline constexpr double kCtTimer0Hz = 8000.0 / (256.0 - 0x2A);
 inline constexpr int kCtTempoOperandScaleNumerator = 0x14;  // newTempo += (newTempo * 0x14) >> 8
 
+// =============================================================================================
+// THE THIRD VARIANT: RADICAL DREAMERS' V4 ("BSGAME")
+// =============================================================================================
+//
+// `BS Radical Dreamers - Le Tresor Interdit` (Japan, the DemiForce translation build supplied as
+// `RDSNES/`) runs a modified AKAO SNES V4 that VGMTrans calls `AKAOSNES_V4_BSGAME`. It keeps the whole V4
+// model -- PPQN 48, the non-monotone 14-value ladder, divisor 14 with index 12 = tie / 13 = rest, the
+// absolute octave, the measured LFO operand roles, `$C4-$F3` with FF6's meanings -- and differs in its
+// STATIC TABLE POSITIONS, its SONG LOCATIONS and the seven `$F4..$FF` commands below.
+//
+// EVERY ADDRESS BELOW WAS MEASURED, NOT TRANSCRIBED, on all 24 `RDSNES/*.spc` snapshots (the .spc's
+// 64 KiB ARAM is the driver's own image at the addresses the SPC700 executes from):
+//
+//   ARAM $0200  the driver's load base (same convention as FF6/CT; VGMTrans' `addrAPURelocBase` is $0200
+//               in the BSGAME scanner's convention). The ROM's copy is at file 0x0D0BFC in the supplied
+//               2 MiB cartridge (rd-rom-sfx measured that; ARAM $0200 + 0x0D09FC = ROM).
+//   +$1664 ($1864)  the 60-byte command-length table, == VGMTrans' `BSGAME_VCMD_LEN_TABLE`
+//               (AkaoSnesScanner.cpp lines 476-480) byte for byte in 24/24; also the table VGMTrans'
+//               `ptnVCmdExecRS3` read as `addrVCmdLenTable`.
+//   +$15EC ($17EC)  the command-HANDLER address table (`addrVCmdAddrTable`): 60 u16 handler addresses.
+//   +$1DF5 ($1FF5)  the 12-entry u16 pitch table; byte-identical to FF6's (and CT's) copy.
+//   +$1E3B ($203B)  the 14-byte note ladder; byte-identical to FF6's, and a SINGLE occurrence in the
+//               snapshot's 64 KiB in every one of the 24 files.
+//   +$1B33 ($1D33)  the instrument loader, whose immediates name the per-slot tuning page ARAM $2300 and
+//               the per-slot ADSR page ARAM $2380 (the same loader shape FF6/CT carry).
+//
+// The driver image window `$0200..$21C0` is the rd-rom-sfx-measured ROM block (0x0D0BFC, 0x1FC0 bytes);
+// only its tail above the ladder is unused by the decode. Its bound is used to refuse a "song" region
+// that is really the driver's own bytes.
+inline constexpr std::uint32_t kBsGameNoteLadderInDriver = 0x203B - kFf6DriverAramBase;      // +$1E3B
+inline constexpr std::uint32_t kBsGamePitchTableInDriver = 0x1FF5 - kFf6DriverAramBase;      // +$1DF5
+inline constexpr std::uint32_t kBsGameCommandLengthsInDriver = 0x1864 - kFf6DriverAramBase;  // +$1664
+inline constexpr std::uint32_t kBsGameCommandAddressesInDriver = 0x17EC - kFf6DriverAramBase;  // +$15EC
+inline constexpr std::uint32_t kBsGameDriverImageBytes = 0x21C0 - kFf6DriverAramBase;        // $0200..$21C0
+
+// THE SONG'S TWO LOCATIONS. The BSGAME driver's sequence-init immediate is `e8 24 8d 24 9a 00` at ARAM
+// $0E1E in every one of the 24 snapshots: `A = #$24`, `Y = #$24` => the region relocates to **$2424**, so
+// the 36-byte V4 header sits 0x24 bytes before it at **$2400** (the same `header, then region` layout
+// FF6's $1C00/$1C24 and CT's $2000/$2024 use; the region base is the driver's own number, not a choice).
+inline constexpr std::uint16_t kBsGameSongHeaderAram = 0x2400;
+inline constexpr std::uint16_t kBsGameSongAramBase = 0x2424;
+
+// THE BSGAME TIMER IS FF6's. VGMTrans' `LoadEventMap` starts timer 0 with `$27` for every V4 minor
+// version that is not RS2/LAL ($24) or FM/CT ($2A) -- BSGAME falls through to the FF6 branch -- and its
+// `EVENT_TEMPO` branch applies the +20/256 operand scale ONLY to FM/CT. So the tempo law is FF6's
+// unchanged: BPM = 6e7/(48*125*0x27) * (operand/256) = operand * 1.0016026. VERIFIED against VGMTrans'
+// exported MIDI for song 01: its first `$F0` operand is $48 and its tempo is 72.12 BPM.
+inline constexpr std::uint8_t kBsGameTimer0Frequency = 0x27;
+inline constexpr double kBsGameBpmPerTempoOperand =
+    60000000.0 / (kFf6Ppqn * (125.0 * kBsGameTimer0Frequency)) / 256.0;  // 1.0016026...
+
+// =============================================================================================
+// THE VARIANT-AWARE LAYOUTS, IN ONE PLACE SO NO CONSUMER RE-DERIVES THEM
+// =============================================================================================
+//
+// Every table's address is `driverBase + inDriver(variant)`; a caller that has located a driver in an
+// image (the `.spc` probe, the ROM probe, a test) must use THESE, not the FF6 constants, or it will read
+// another variant's bytes at a plausible-looking address. The FF6 and CT constants above stay as they
+// are -- `akao_snes_v4_rom.cpp` and its tests are pinned to them -- and the functions below are the
+// single dispatch every variant-aware caller uses.
+[[nodiscard]] constexpr const char* ff6VariantName(Ff6Variant variant) noexcept {
+  switch (variant) {
+    case Ff6Variant::FinalFantasy6: return "FF6 (V4)";
+    case Ff6Variant::ChronoTrigger: return "Chrono Trigger (V4-CT)";
+    case Ff6Variant::BsGame: return "BSGAME (V4, Radical Dreamers)";
+  }
+  return "?";
+}
+
+[[nodiscard]] constexpr std::uint32_t ff6NoteLadderInDriver(Ff6Variant variant) noexcept {
+  switch (variant) {
+    case Ff6Variant::FinalFantasy6: return kFf6NoteLadderInDriver;
+    case Ff6Variant::ChronoTrigger: return kCtNoteLadderInDriver;
+    case Ff6Variant::BsGame: return kBsGameNoteLadderInDriver;
+  }
+  return kFf6NoteLadderInDriver;
+}
+
+[[nodiscard]] constexpr std::uint32_t ff6PitchTableInDriver(Ff6Variant variant) noexcept {
+  switch (variant) {
+    case Ff6Variant::FinalFantasy6: return kFf6PitchTableInDriver;
+    case Ff6Variant::ChronoTrigger: return kCtPitchTableInDriver;
+    case Ff6Variant::BsGame: return kBsGamePitchTableInDriver;
+  }
+  return kFf6PitchTableInDriver;
+}
+
+[[nodiscard]] constexpr std::uint32_t ff6CommandLengthsInDriver(Ff6Variant variant) noexcept {
+  switch (variant) {
+    case Ff6Variant::FinalFantasy6: return kFf6CommandLengthsInDriver;
+    case Ff6Variant::ChronoTrigger: return kCtCommandLengthsInDriver;
+    case Ff6Variant::BsGame: return kBsGameCommandLengthsInDriver;
+  }
+  return kFf6CommandLengthsInDriver;
+}
+
+// The BSGAME layout is the only one this build identifies by a command-HANDLER address table; the FF6/CT
+// probes do not read their own copy, so these return 0 for them ("not checked"). Kept in the same
+// dispatch so a report can print the address without a variant `if` chain of its own.
+[[nodiscard]] constexpr std::uint32_t ff6CommandAddressesInDriver(Ff6Variant variant) noexcept {
+  return variant == Ff6Variant::BsGame ? kBsGameCommandAddressesInDriver : 0;
+}
+
+// How many bytes of the image a decode may treat as the driver's own. It is what the song-region
+// overlap test uses, so a "song" that points into the driver is refused by name.
+[[nodiscard]] constexpr std::uint32_t ff6DriverImageBytes(Ff6Variant variant) noexcept {
+  switch (variant) {
+    case Ff6Variant::FinalFantasy6: return kFf6DriverImageBytes;
+    case Ff6Variant::ChronoTrigger: return kCtDriverImageBytes;
+    case Ff6Variant::BsGame: return kBsGameDriverImageBytes;
+  }
+  return kFf6DriverImageBytes;
+}
+
+// The ARAM address a song's track REGION relocates to. This is the driver's own sequence-init immediate:
+// FF6 $1C24, CT $2024, BSGAME $2424. A caller must not use `kFf6SongAramBase` for a non-FF6 song.
+[[nodiscard]] constexpr std::uint16_t ff6SongAramBase(Ff6Variant variant) noexcept {
+  switch (variant) {
+    case Ff6Variant::FinalFantasy6: return kFf6SongAramBase;
+    case Ff6Variant::ChronoTrigger: return kCtSongAramBase;
+    case Ff6Variant::BsGame: return kBsGameSongAramBase;
+  }
+  return kFf6SongAramBase;
+}
+
+static_assert(kBsGameNoteLadderInDriver == 0x1E3B, "the BSGAME ladder's driver-relative offset moved");
+static_assert(kBsGamePitchTableInDriver == 0x1DF5, "the BSGAME pitch table's offset moved");
+static_assert(kBsGameCommandLengthsInDriver == 0x1664, "the BSGAME command table's offset moved");
+static_assert(kBsGameCommandAddressesInDriver == 0x15EC, "the BSGAME handler table's offset moved");
+static_assert(kBsGameSongAramBase == 0x2424, "the BSGAME song region's ARAM base moved");
+static_assert(kBsGameSongHeaderAram == kBsGameSongAramBase - 0x24, "the BSGAME header is region - 0x24");
+static_assert(kBsGameBpmPerTempoOperand > 1.0 && kBsGameBpmPerTempoOperand < 1.01,
+              "the BSGAME tempo law is FF6's operand * 1.0016 (timer $27)");
+
 // THE FF6 IMAGE'S OWN ADDRESSES ARE THE DERIVED ONES, and this is where a transcription error would be
 // caught: these are the numbers docs/49 section 2.1 records, written once, so moving a base without moving
 // a table cannot pass unnoticed.
 static_assert(kFf6RomNoteLadder == 0x051CE1, "the note ladder's derived address moved");
 static_assert(kFf6RomPitchTable == 0x051C9F, "the pitch table's derived address moved");
 static_assert(kFf6RomCommandLengths == 0x051E09, "the command-length table's derived address moved");
-
-// ARAM base the song's own bytes relocate TO. The sequence-init routine at ARAM $0AC3 hard-codes
-// `#$24`/`#$1c` as the ARAM base, so this is the driver's own number and not a choice of ours.
-inline constexpr std::uint16_t kFf6SongAramBase = 0x1C24;
 
 // =============================================================================================
 // THE V4 SONG-REGION VALIDITY RULE (item 2: the CT ROM's 13 non-song headers)
@@ -310,26 +463,53 @@ enum class Ff6NoteClass : std::uint8_t {
                                                   std::uint8_t scaleAddend = 0,
                                                   std::span<const std::uint16_t> pitchTable = {}) noexcept;
 
-// THE SAME TABLES FOR A VARIANT. The note ladder and pitch table are shared with FF6 (CT's are
-// byte-identical); ONLY the command-length table differs, in four entries. Measured from the CT
-// cartridge at ROM 0x73891 (driver base 0x724C5 + 0x13CC) and confirmed against all 92 CT `.spc`
-// rips in the tree, where it sits at ARAM $15CC.
+// =============================================================================================
+// THE COMMAND-LENGTH TABLES, ONE PER VARIANT (60 entries for `$C4..$FF`)
+// =============================================================================================
 //
-//   FF6  `$F9` len 0, `$FA` len 0, `$FB` len 0, `$FC` len 2, `$FD` len 0
-//   CT   `$F9` len 1, `$FA` len 3, `$FB` len 0, `$FC` len 0, `$FD` len 1
+// A LENGTH IS NOT A NAME, AND BOTH ARE VARIANT FACTS. The note ladder and pitch table are shared by all
+// three variants (byte-identical in all three corpora); the command-length tables are NOT:
 //
-// The command meanings that go with those widths are CT's own: `$F9` CPU-controlled SET VALUE (one
-// byte), `$FA` CPU-controlled conditional jump v2 (one selector byte + a u16 destination),
-// `$FB`/`$FC` percussion ON/OFF, `$FD` an alternate volume (one byte, masked to $7F). They are
-// registered in `ff6DocumentedCommandLengthsForVariant` and implemented in `ff6CommandNameForVariant`
-// and the decoder's command switch.
+//   FF6     60 bytes, measured from the cartridge at ROM 0x051E09 (ARAM $18F9).
+//   CT      differs in four entries (`$F9`..`$FD`); measured at ROM 0x73891 / ARAM $15CC, 92/92 rips.
+//           FF6 `$F9` 0, `$FA` 0, `$FB` 0, `$FC` 2, `$FD` 0
+//           CT  `$F9` 1, `$FA` 3, `$FB` 0, `$FC` 0, `$FD` 1
+//   BSGAME  differs from FF6 in EIGHT entries ($F7-$FD): transcribed byte-exact from VGMTrans'
+//           `BSGAME_VCMD_LEN_TABLE` (AkaoSnesScanner.cpp lines 476-480) and verified equal to the bytes at
+//           ARAM $1864 in all 24 `RDSNES/*.spc` snapshots. FF6 vs BSGAME:
+//           FF6     `$F7` 2, `$F8` 2, `$F9` 0, `$FA` 0, `$FB` 0, `$FC` 2, `$FD` 0, `$EB` 0
+//           BSGAME  `$F7` 1, `$F8` 1, `$F9` 1, `$FA` 3, `$FB` 0, `$FC` 0, `$FD` 1, `$EB` 1
+//           (`$EB` is the interesting one: VGMTrans' BSGAME EVENT MAP still calls it a zero-operand END,
+//           while the BSGAME LENGTH TABLE gives it one operand. THE TABLE IS THE DRIVER'S OWN DATA and the
+//           walk must consume what the driver consumes, so this build takes the width from the table: `$EB`
+//           eats one operand byte then ends the track. The 24-file corpus contains ZERO `$EB` occurrences
+//           (every track ends on `$EC`, `$FF` or a loop), so no fixture decides between the two readings;
+//           the discrepancy is documented here and pinned by a synthetic-stream test instead of guessed.)
+//
+// The meanings behind the widths are `ff6CommandNameForVariant`'s business; they are CT's own for the four
+// CT entries and BSGAME's own for the eight BSGAME entries, and FF6's otherwise.
 [[nodiscard]] std::span<const std::uint8_t> ff6CtDocumentedCommandLengths() noexcept;
+[[nodiscard]] std::span<const std::uint8_t> ff6BsGameDocumentedCommandLengths() noexcept;
 [[nodiscard]] std::span<const std::uint8_t> ff6DocumentedCommandLengthsForVariant(
     Ff6Variant variant) noexcept;
 
-// The mnemonic for an opcode under a variant. The four CT commands above carry CT's own names; every
-// other opcode is the FF6 name. Kept as one function so the decoder's diagnostic vocabulary cannot
-// disagree with the table it walked.
+// The mnemonic for an opcode under a variant. The CT/BSGAME commands carry their own names; every other
+// opcode is the FF6 name. Kept as one function so the decoder's diagnostic vocabulary cannot disagree with
+// the table it walked. BSGAME's names (AkaoSnesSeq.cpp lines 531-543, the BSGAME minor-version map):
+//
+//   $F4 VolumeAlt (1 byte, driver masks it to $7F -- NOT FF6's MasterVolume)
+//   $F5 LoopBreak (count + u16 destination, same shape as FF6's)
+//   $F6 Goto (u16 destination, same shape)
+//   $F7 EchoFeedback (ONE byte; FF6's `$F7` is a two-byte echo feedback FADE)
+//   $F8 EchoFir (ONE byte, a filter-table index; FF6's `$F8` is a two-byte FIR FADE)
+//   $F9 CpuControlledSetValue (one byte; FF6's is IncCpuSharedCounter with none)
+//   $FA CpuControlledJumpV2 (selector byte & $0F + u16 destination; FF6's is ZeroCpuSharedCounter)
+//   $FB PercussionOn (none; FF6's is IgnoreMasterVolume)
+//   $FC PercussionOff (none; FF6's is a two-byte CpuControlledJump)
+//   $FD Unknown1 (one byte; FF6's is a zero-operand End)
+//   $FE Unknown0 (none; FF6's is a zero-operand End)
+//   $FF End (none)
+//   `$EB..$EF` keep the FF6 names (End, End, End, End, End); `$EB`'s extra operand width is the table's.
 [[nodiscard]] const char* ff6CommandNameForVariant(std::uint8_t opcode, Ff6Variant variant) noexcept;
 
 // --- the decoded FF6 side --------------------------------------------------------------------
@@ -351,6 +531,11 @@ struct Ff6Note {
   std::uint32_t order = 0;
   std::int32_t key = 0;        // octave * 12 + noteIndex + transpose, for Ff6NoteClass::Note
   std::int32_t duration = 0;   // ticks from the ladder; NOT the sounding length
+  // WHETHER `duration` CAME FROM `$E8 OnetimeDuration` RATHER THAN THE LADDER. Only BSGAME sets it (the FF6
+  // and CT walks deliberately keep their pinned behaviour; see the `$E8` note in the decoder). It is on the
+  // note because a writer that re-encodes the note must know whether the ladder index is the duration's
+  // source or whether the source overrode it.
+  bool durationOverridden = false;
   std::uint8_t opcode = 0;
   Ff6NoteClass cls = Ff6NoteClass::Note;
   // The PROGRAM in force when this note was emitted: the `$DC` operand of the most recent ProgramChange
@@ -392,6 +577,33 @@ struct Ff6Event {
   std::uint8_t operandBytes = 0;
   std::array<std::uint8_t, 3> raw{};
   const char* mnemonic = "?";
+};
+
+// =============================================================================================
+// THE BSGAME-ONLY COMMANDS' TYPED RECORDS
+// =============================================================================================
+//
+// `$F4`/`$F7`/`$F8` are one-byte BSGAME commands whose FF6 namesakes are different commands with different
+// widths. They are always present in `Ff6Track::events` with their raw operands; these typed vectors exist
+// so the converter can map them without re-walking the event list, and so a test can pin the operand role.
+//
+//   `$F4 VolumeAlt` -- VGMTrans' `EVENT_VOLUME_ALT` reads `vol & 0x7F` and calls `addExpression`. It is a
+//   SECOND volume cell (the one CT's `$FD` is), not FF6's `$F4 MasterVolume`; the raw operand is kept
+//   exactly as the stream carried it (the mask is the driver's, so every consumer can see both).
+//   `$F7 EchoFeedback` -- one byte, signed in the driver's EFB register sense (VGMTrans reads it as
+//   `int8_t`), the S-DSP echo feedback coefficient the source asked for.
+//   `$F8 EchoFir` -- one byte, an INDEX into the driver's FIR filter table (that table is not located;
+//   the index is what the stream carries and cannot be resolved to coefficients here).
+struct Ff6VolumeAlt {
+  std::int32_t tick = 0;
+  std::uint32_t address = 0;
+  std::uint8_t operand = 0;   // raw; the driver masks $7F when it applies it
+};
+
+struct Ff6EchoSetting {
+  std::int32_t tick = 0;
+  std::uint32_t address = 0;
+  std::uint8_t value = 0;
 };
 
 // A pitch slide, decoded but NOT interpreted. `semitoneOperand` is the raw signed byte; no scaling is
@@ -516,7 +728,33 @@ struct Ff6Track {
   // sample, so the notes are EVENTS and their `key` is not a pitch. The model carries that as
   // `Track::voiceKind = Percussion`; the percussion TABLE itself is the "instrument definition" the
   // user said they would write later, so this round records the mode and does not invent a mapping.
+  //
+  // BSGAME's `$FB`/`$FC` are the SAME PAIR (VGMTrans' BSGAME map) and set this same flag, so the
+  // converter's measured CT percussion path is reused for RD rather than a second one being written.
   bool percussion = false;
+
+  // ---- BSGAME-ONLY FACTS -------------------------------------------------------------------------
+  //
+  // These are filled only when the song's variant is BsGame; every FF6/CT track leaves them at their
+  // defaults, so their decodes are byte-identical. The EVENTS themselves are always in `events` (with
+  // `raw` operands) -- these are the typed/last-value form the converter and the writer want, kept here
+  // so neither has to re-walk the event list to find one command's sites.
+
+  // `$F4 VolumeAlt` sites, in track order.
+  std::vector<Ff6VolumeAlt> altVolume;
+  // `$F7 EchoFeedback` / `$F8 EchoFir` sites, in track order.
+  std::vector<Ff6EchoSetting> echoFeedback;
+  std::vector<Ff6EchoSetting> echoFir;
+  // The LAST value each of the three one-byte echo/volume commands left in the driver's shadow, at the
+  // end of the track; -1 = the track issued none (which for `$F4` means "the `$C4` volume is the whole
+  // volume", and for `$F7`/`$F8` means the song never named a feedback/FIR).
+  int lastAltVolume = -1;
+  int lastEchoFeedback = -1;
+  int lastEchoFir = -1;
+
+  // `$F9 CpuControlledSetValue` sites. The value is CPU/MEMORY state the sequence does not branch on;
+  // the sites are counted here (and present in `events`) purely so a report can say what was seen.
+  int cpuSetValueSites = 0;
 };
 
 struct Ff6Tables {
@@ -590,6 +828,17 @@ struct Ff6Song {
   // and it is the decoder's own independent count rather than a second walker's.
   std::map<int, std::size_t> commandCounts;
 
+  // ---- BSGAME SONG-LEVEL FACTS (zero/-1 for FF6 and CT, i.e. no change to their decodes) ----------
+  //
+  // The driver's echo/volume shadows are per song, so the LAST value each one-byte command left across
+  // the whole decode is a song fact, not only a track fact. `-1` = "the stream never named it".
+  int lastAltVolume = -1;
+  int lastEchoFeedback = -1;
+  int lastEchoFir = -1;
+  // `$F9 CpuControlledSetValue` sites over the song; `$FA CpuControlledJumpV2` sites are counted in the
+  // existing `cpuJumpSites` (they are the BSGAME form of the same CPU-controlled branch).
+  int cpuSetValueSites = 0;
+
   // TRUE WHEN EVERY TRACK REACHED A TERMINATOR. False for the four songs docs/49 section 11 records as
   // unable to termininate, and the caller must present a false here as a LIMITATION rather than an error.
   bool complete = false;
@@ -655,9 +904,10 @@ struct Ff6DecodeOptions {
   // converter emits it as that track's first `0xA1 ProgramChange`.
   int initialProgram = 0;
   // WHICH V4 DRIVER THE BYTES CAME FROM. FF6's by default; a Chrono Trigger song needs this to be
-  // `ChronoTrigger`, which selects CT's command-length table and CT's four command meanings. The
-  // decoder records the variant on the `Ff6Song` it returns, so the converter cannot be handed the
-  // wrong law separately from the song.
+  // `ChronoTrigger`, which selects CT's command-length table and CT's four command meanings, and a
+  // Radical Dreamers song needs `BsGame`, which selects the BSGAME table, the BSGAME seven commands and
+  // BSGAME's `$E8` one-time-duration handling. The decoder records the variant on the `Ff6Song` it
+  // returns, so the converter cannot be handed the wrong law separately from the song.
   Ff6Variant variant = Ff6Variant::FinalFantasy6;
 };
 

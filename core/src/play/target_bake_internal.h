@@ -42,7 +42,8 @@ namespace akseq::play::detail {
                                                std::string_view sourceDriverId);
 [[nodiscard]] TargetBakeResult bakeFf6Sequence(const codec::akao::Sequence& sequence,
                                                std::shared_ptr<const AkaoBank> bank,
-                                               std::string_view sourceDriverId);
+                                               std::string_view sourceDriverId,
+                                               std::string_view targetDriverId = "ff6");
 
 // --- results the rules start from ---------------------------------------------------------------------
 //

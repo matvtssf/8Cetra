@@ -21,6 +21,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
 #include <set>
 
 namespace akseq::codec::snes {
@@ -31,6 +32,18 @@ using akseq::codec::akao::Event;
 using akseq::codec::akao::Sequence;
 using akseq::codec::akao::Track;
 using akseq::codec::akao::VoiceKind;
+
+// THE V4 MINORS WHOSE `$FB`/`$FC` SWITCH A NOTE BYTE'S MEANING TO A KIT INDEX.
+//
+// Chrono Trigger's V4-CT and Radical Dreamers' V4-BSGAME both carry PercussionOn/PercussionOff as a
+// zero-operand pair there. FF6's `$FB` is IgnoreMasterVolume and its `$FC` is CpuControlledJump, so FF6
+// must NEVER take this path -- which is why this is a predicate and not `variant != FinalFantasy6` that a
+// fourth variant would silently join. The converter's percussion emitter is one path (the CT-earned one):
+// the RD driver's own kit table is not located, so BSGAME's kit MAPPING is a named approximation while the
+// note re-keying (program 64+index, key 60+index) is the same mechanism CT proved.
+constexpr bool ff6VariantHasPercussionMode(Ff6Variant variant) noexcept {
+  return variant == Ff6Variant::ChronoTrigger || variant == Ff6Variant::BsGame;
+}
 
 // THE SONG'S OWN ECHO ROUTING, from the per-track `0xC2` events this converter emits for the source's
 // `$D4`/`$D5` echo on/off commands. That is the S-DSP's EON bit in the FF7-shaped model's vocabulary; it
@@ -263,18 +276,25 @@ constexpr int kFf7DepthMax = 127;  // bit 7 must stay clear: it selects FF7's 84
 // the header's, and the exporter links against them.
 
 
-// Emit one FF6 note/rest/tie as one or two FF7 events. `kind` decides what the PARTS mean: a split note
-// is note + TIE, a split rest is rest + rest, a split tie is tie + tie. `slurred` is the target's slur state
-// as of this event — see `Build::pushNote`, where it decides whether the two-tick cut applies.
-void emitNoteLike(Build& build, int ff6Ticks, Kind kind, int key, bool slurred, Tally& tally) {
-  const Ff6LengthSplit split = ff6SplitNoteLength(ff6Ticks);
-  const int parts = split.parts > 0 ? split.parts : 1;
-  if (split.parts <= 0) tally.bump("a duration the FF7 length table cannot express");
-  for (int part = 0; part < parts; ++part) {
-    const int index = split.parts > 0 ? split.index[part] : 0;
-    const int ticks = split.parts > 0 ? split.ticks[part] : std::max(1, ff6Ticks);
-
-    if (kind == Kind::Note && part == 0) {
+// Emit one source note/rest/tie as one or more FF7 events. `kind` decides what the PARTS mean for a split:
+// a split note is note + TIE(s), a split rest is rest(s), a split tie is tie(s). `slurred` is the target's
+// slur state as of this event — see `Build::pushNote`, where it decides whether the two-tick cut applies.
+//
+// `overriddenTicks > 0` IS BSGAME'S `$E8` CASE, AND IT IS ONE EVENT, NOT A SPLIT. The model keeps the exact
+// source span in `deltaTime` -- the canonical model is what every output driver inverts, and the native `rd`
+// writer re-emits `$E8 <ticks>` from it byte-exactly. FF7 gets the exact span too: when the length is not one
+// of its eleven duration values, an `0xA2 NextNoteLength <ticks>` cue precedes the event and the note byte's
+// own index is the nearest legal length (the cue overrides it at read time). Nothing rounds. FF6/CT (and
+// every ladder-length note) pass 0 and go through the exact two-part splitter unchanged.
+void emitNoteLike(Build& build, int ff6Ticks, Kind kind, int key, bool slurred, Tally& tally,
+                  int overriddenTicks = 0) {
+  // One event, the span stated exactly. The single emission body below is shared with the splitter so the
+  // note/rest/tie semantics cannot drift between the two paths. `firstPart` carries the rule a SPLIT note
+  // needs: its first part is the Note and its tail parts are TIES (the same voice, no re-attack), which is
+  // how FF6's 64/72/36 lengths have always been written; an `$E8`-overridden note is ONE part, so it is
+  // always a Note.
+  const auto emitOne = [&](int index, int ticks, bool firstPart) {
+    if (kind == Kind::Note && firstPart) {
       const int clamped = std::clamp(key, 0, kFf6Ff7KeyMax);
       if (clamped != key) tally.bump("note key clamped to FF7's 191 ceiling");
       ensureOctave(build, clamped / 12);
@@ -293,6 +313,26 @@ void emitNoteLike(Build& build, int ff6Ticks, Kind kind, int key, bool slurred, 
         build.pushNote(ff6Ff7TieOpcode(index), Category::Tie, "Tie", ticks, -1, slurred);
       }
     }
+  };
+
+  if (overriddenTicks > 0) {
+    if (!ff6Ff7LengthIsDirect(overriddenTicks)) {
+      build.pushRaw(0xA2, Category::Control, "NextNoteLength",
+                    {static_cast<std::uint8_t>(overriddenTicks & 0xFF)});
+      tally.bump("a BSGAME $E8-overridden length that is not one of FF7's duration values is carried by the "
+                 "exact 0xA2 NextNoteLength cue (raw ticks, no rounding)");
+    }
+    emitOne(ff6NearestFf7LengthIndex(overriddenTicks), overriddenTicks, true);
+    return;
+  }
+
+  const Ff6LengthSplit split = ff6SplitNoteLength(ff6Ticks);
+  const int parts = split.parts > 0 ? split.parts : 1;
+  if (split.parts <= 0) tally.bump("a duration the FF7 length table cannot express");
+  for (int part = 0; part < parts; ++part) {
+    const int index = split.parts > 0 ? split.index[part] : 0;
+    const int ticks = split.parts > 0 ? split.ticks[part] : std::max(1, ff6Ticks);
+    emitOne(index, ticks, part == 0);
   }
 }
 
@@ -404,6 +444,46 @@ Ff6LengthSplit ff6SplitNoteLength(int length) noexcept {
   out.ticks[0] = std::max(1, length);
   out.index[0] = 0;
   return out;
+}
+
+// --- ARBITRARY TICK COUNTS: BSGAME'S `$E8` AND FF7'S `0xA2 NextNoteLength` CUE ---------------------
+//
+// FF6/CT lengths come from the 14-value ladder and `ff6SplitNoteLength` writes all of them exactly. BSGAME'S
+// `$E8 OnetimeDuration` overrides the next note-like byte's length with an ARBITRARY 1..255 operand
+// (MEASURED: 363 sites over the 24 RDSNES snapshots, e.g. 5 and 7 ticks), and the canonical model must keep
+// that span as the SOURCE asked for it: the model is what every output driver inverts, and the native `rd`
+// writer re-emits `$E8 <ticks>` from the deltaTime byte-exactly. Splitting or rounding here would destroy
+// information before any target could use it (the earlier version did: a 7-tick note greeds to 6+1, whose
+// remainder 1 does not exist, and the old fallback then wrote a 192-tick byte -- MEASURED as 372 ticks of
+// drift in song 01's FF7 PSF).
+//
+// FF7'S WAY TO WRITE AN ARBITRARY SPAN IS `0xA2 NextNoteLength`: one operand, a RAW TICK COUNT
+// (`akao_seq.cpp`: `oneTimeDeltaTime = e.operand`) consumed by the NEXT note-like byte. When an overridden
+// length is not itself one of FF7's eleven duration values the converter emits `0xA2 <ticks>` immediately
+// before the note-like event, so the exact source span survives into the encoded bytes; the note byte's own
+// index is then the NEAREST legal length (it is overridden at read time). No rounding happens anywhere.
+//
+// `ff6Ff7LengthIsDirect` decides whether the cue is needed; `ff6NearestFf7LengthIndex` picks the legal index.
+bool ff6Ff7LengthIsDirect(int ticks) noexcept {
+  for (const int length : kFf7Lengths) {
+    if (length == ticks) return true;
+  }
+  return false;
+}
+
+int ff6NearestFf7LengthIndex(int ticks) noexcept {
+  int bestIndex = 0;
+  int bestDistance = -1;
+  for (std::size_t i = 0; i < kFf7Lengths.size(); ++i) {
+    const int distance = std::abs(kFf7Lengths[i] - ticks);
+    // Ties prefer the LONGER length, so a cued byte never reads as a shorter span than the source.
+    if (bestDistance < 0 || distance < bestDistance ||
+        (distance == bestDistance && kFf7Lengths[i] > kFf7Lengths[bestIndex])) {
+      bestDistance = distance;
+      bestIndex = static_cast<int>(i);
+    }
+  }
+  return bestIndex;
 }
 
 // --- the LFO (Rules V-1, V-2, V-3) -----------------------------------------------------------
@@ -520,6 +600,25 @@ double ff6BpmForTempoOperand(int operand) noexcept {
 
 double ff6BpmForTempoOperand(int operand, Ff6Variant variant) noexcept {
   if (operand <= 0) return 0.0;
+  // RADICAL DREAMERS' BSGAME MINOR: FF6'S LAW, STATED AS ITS OWN BRANCH RATHER THAN INHERITED.
+  //
+  // VGMTrans' `parseHeader` starts V4's timer 0 with `$27` for every minor version except RS2/LAL (`$24`)
+  // and FM/CT (`$2A`), and its `EVENT_TEMPO` handler applies the +20/256 operand scale only to FM/CT -- so
+  // BSGAME is timer `$27` with NO scale, i.e. exactly the FF6 expression below. MEASURED against
+  // VGMTrans' own MIDI export of `RDSNES/01 Summer Day.spc`: its tick-0 tempo meta is 832000 us/quarter =
+  // 72.1153846 BPM, which is `6e7/(48*125*$27) * (72/256)` for the song's `$F0` operand 0x48 = 72, and its
+  // mid-song operands 64/60/50/40 give 936000/998400/1198080/1497600 us through the same expression.
+  //
+  // THE BRANCH EXISTS SO THE LAW IS DECLARED. Without it BSGAME would answer through the "not CT" fall-through
+  // and be FF6's law by accident; a future V4 minor would then also borrow FF6's tempo silently. The test
+  // pins that `ff6BpmForTempoOperand(operand, BsGame)` is EXACTLY the FF6 overload (and that CT's differs).
+  if (variant == Ff6Variant::BsGame) {
+    constexpr double kSeqPpqn = 48.0;          // VGMTrans SEQ_PPQN, shared by every AKAO generation
+    constexpr double kTimer0Frequency = 0x27;  // BSGAME's timer target (VGMTrans' else branch)
+    constexpr double kTimerOverflowsPerTick = 1.0;
+    return 60000000.0 / (kSeqPpqn * (125.0 * kTimer0Frequency) * kTimerOverflowsPerTick) *
+           (static_cast<double>(operand) / 256.0);
+  }
   // Chrono Trigger: the operand the driver actually counts with is its in-driver scaled value, and its
   // timer target is `$2A` instead of FF6's `$27`. See `ff6CtScaledTempoOperand`'s comment for why the two
   // changes nearly cancel and why both must be applied.
@@ -586,6 +685,164 @@ std::uint16_t ff6PeriodForTempoOperand(int operand, Ff6Variant variant) noexcept
 }
 
 // --- the census ------------------------------------------------------------------------------
+
+// =============================================================================================
+// THE BSGAME (RADICAL DREAMERS) COMMAND MAP: ONE RULE PER OPCODE, AND THE LEDGER THAT PROVES IT
+// =============================================================================================
+//
+// The table below is the whole of what the converter promises for Radical Dreamers: every command the
+// BSGAME minor can carry ($C4..$FF, 60 opcodes) has exactly one class, and the header's BSGAME block
+// records where each mapping comes from ([M] VGMTrans' BSGAME event map and the measured ARAM $1864
+// length table; [C] a conclusion drawn from an existing measured conversion; [U] an unresolved fact that
+// is REPORTED rather than guessed). The classes are deliberately coarse -- Mapped / Approximation /
+// ReportOnly / End -- because that is the contract the report and the corpus gate speak.
+//
+// WHY IT IS A TABLE AND NOT A SWITCH. A switch answers "did I handle this opcode?" only for a reader who
+// reads the whole switch, and the converter's switch has ~60 cases with variant branches inside four of
+// them. The table is DATA: a test can enumerate all 60, a census can count them, and a future command
+// added to BSGAME's map fails the "no Unmapped" gate before it can be dropped silently.
+//
+// The three $C4-$F3 entries that the EXISTING FF6 path already counts as drops are classed Approximation,
+// not ReportOnly: they are musical commands whose effect the target cannot carry, and their drops are
+// named per class in the conversion's own tallies. ReportOnly is reserved for the CPU/unknown commands,
+// which have no musical effect and therefore no lane (docs/114-116's rule).
+#define AKSEQ_BSGAME_RULE(op, cls, text) \
+  Ff6BsGameCommandRule { static_cast<std::uint8_t>(op), Ff6BsGameCommandClass::cls, text }
+
+constexpr Ff6BsGameCommandRule kFf6BsGameCommandRules[] = {
+    AKSEQ_BSGAME_RULE(0xC4, Mapped, "$C4 Volume -> 0xA8 Expression (shared V4 path)"),
+    AKSEQ_BSGAME_RULE(0xC5, Mapped, "$C5 VolumeFade -> 0xA9 ExpressionFade (length, target)"),
+    AKSEQ_BSGAME_RULE(0xC6, Mapped, "$C6 Pan -> 0xAA Pan"),
+    AKSEQ_BSGAME_RULE(0xC7, Mapped, "$C7 PanFade -> 0xAB PanFade (length, target)"),
+    AKSEQ_BSGAME_RULE(0xC8, Mapped, "$C8 PitchSlide -> 0xA4 PitchSlide (length, semitones)"),
+    AKSEQ_BSGAME_RULE(0xC9, Mapped, "$C9 VibratoOn -> 0xB4/0xB5 through the measured FF6 LFO law"),
+    AKSEQ_BSGAME_RULE(0xCA, Mapped, "$CA VibratoOff -> 0xB6 VibratoOff"),
+    AKSEQ_BSGAME_RULE(0xCB, Mapped,
+                      "$CB TremoloOn -> 0xB8/0xB9; depth reuses the vibrato amplitude law (unmeasured unit)"),
+    AKSEQ_BSGAME_RULE(0xCC, Mapped, "$CC TremoloOff -> 0xBA TremoloOff"),
+    AKSEQ_BSGAME_RULE(0xCD, Mapped, "$CD PanLFO -> 0xBC/0xBD on the measured triangle form"),
+    AKSEQ_BSGAME_RULE(0xCE, Mapped, "$CE PanLFOOff -> 0xBE PanLfoOff"),
+    AKSEQ_BSGAME_RULE(0xCF, Mapped, "$CF NoiseFreq -> 0xAC carrying the S-DSP's own NCK"),
+    AKSEQ_BSGAME_RULE(0xD0, Mapped, "$D0 NoiseOn -> 0xC4 NoiseOn"),
+    AKSEQ_BSGAME_RULE(0xD1, Mapped, "$D1 NoiseOff -> 0xC5 NoiseOff"),
+    AKSEQ_BSGAME_RULE(0xD2, Mapped, "$D2 PitchModOn -> 0xC6 PitchModOn (pair check named per site)"),
+    AKSEQ_BSGAME_RULE(0xD3, Mapped, "$D3 PitchModOff -> 0xC7 PitchModOff"),
+    AKSEQ_BSGAME_RULE(0xD4, Mapped, "$D4 EchoOn -> 0xC2 ReverbOn (per-voice source, global target: Rule E-1)"),
+    AKSEQ_BSGAME_RULE(0xD5, Mapped, "$D5 EchoOff -> 0xC3 ReverbOff"),
+    AKSEQ_BSGAME_RULE(0xD6, Mapped, "$D6 Octave -> 0xA5 Octave"),
+    AKSEQ_BSGAME_RULE(0xD7, Mapped, "$D7 OctaveUp -> 0xA5 Octave"),
+    AKSEQ_BSGAME_RULE(0xD8, Mapped, "$D8 OctaveDown -> 0xA5 Octave"),
+    AKSEQ_BSGAME_RULE(0xD9, Mapped, "$D9 TransposeAbs folded into the absolute note keys (no 0xC0)"),
+    AKSEQ_BSGAME_RULE(0xDA, Mapped, "$DA TransposeRel folded into the absolute note keys"),
+    AKSEQ_BSGAME_RULE(0xDB, Mapped, "$DB Tuning -> 0xD8 Tuning through the register-addend law"),
+    AKSEQ_BSGAME_RULE(0xDC, Mapped,
+                      "$DC ProgramChange -> 0xA1 (+ the cartridge slot envelope when the table is known)"),
+    AKSEQ_BSGAME_RULE(0xDD, Mapped, "$DD AdsrAR -> 0xAD AdsrAttackRate (docs/46 table)"),
+    AKSEQ_BSGAME_RULE(0xDE, Mapped, "$DE AdsrDR -> 0xAE AdsrDecayRate"),
+    AKSEQ_BSGAME_RULE(0xDF, Mapped, "$DF AdsrSL -> 0xAF AdsrSustainLevel"),
+    AKSEQ_BSGAME_RULE(0xE0, Mapped, "$E0 AdsrSR -> 0xB1 AdsrSustainRate"),
+    AKSEQ_BSGAME_RULE(0xE1, Approximation,
+                      "$E1 AdsrDefault: the per-slot table is runtime state; dropped with a named reason"),
+    AKSEQ_BSGAME_RULE(0xE2, Mapped, "$E2 LoopStart -> the track's loop point, marked by the layout"),
+    AKSEQ_BSGAME_RULE(0xE3, Mapped, "$E3 LoopEnd -> the layout's loop close"),
+    AKSEQ_BSGAME_RULE(0xE4, Mapped, "$E4 SlurOn -> FF7 0xCC SlurOn at the notes it covers"),
+    AKSEQ_BSGAME_RULE(0xE5, Mapped, "$E5 SlurOff is a ret stub (Rule S-2): nothing to emit"),
+    AKSEQ_BSGAME_RULE(0xE6, Mapped, "$E6 LegatoOn -> FF7 0xD0 LegatoOn at the notes it covers"),
+    AKSEQ_BSGAME_RULE(0xE7, Mapped, "$E7 LegatoOff is a ret stub: nothing to emit"),
+    AKSEQ_BSGAME_RULE(0xE8, Mapped,
+                      "$E8 OnetimeDuration: the BSGAME decoder APPLIES it to the next note's length "
+                      "(Ff6Note::durationOverridden), so no command is dropped; the converter writes that "
+                      "length through FF7's duration table (exact note+ties plan; 1/2/5 ticks rounded and "
+                      "NAMED - FF6/CT keep their existing counted drop)"),
+    AKSEQ_BSGAME_RULE(0xE9, Approximation, "$E9 JumpToSfxLo: no FF7 cue; counted"),
+    AKSEQ_BSGAME_RULE(0xEA, Approximation, "$EA JumpToSfxHi: no FF7 cue; counted"),
+    AKSEQ_BSGAME_RULE(0xEB, End, "BSGAME $EB is a terminator with one operand byte: the track ends here"),
+    AKSEQ_BSGAME_RULE(0xEC, End, "$EC duplicated terminator (FF6-style)"),
+    AKSEQ_BSGAME_RULE(0xED, End, "$ED duplicated terminator (FF6-style)"),
+    AKSEQ_BSGAME_RULE(0xEE, End, "$EE duplicated terminator (FF6-style)"),
+    AKSEQ_BSGAME_RULE(0xEF, End, "$EF duplicated terminator (FF6-style)"),
+    AKSEQ_BSGAME_RULE(0xF0, Mapped, "$F0 Tempo -> 0xE8 Tempo through BSGAME's FF6 tempo law"),
+    AKSEQ_BSGAME_RULE(0xF1, Mapped, "$F1 TempoFade -> 0xE9 TempoFade (length, period)"),
+    AKSEQ_BSGAME_RULE(0xF2, Mapped, "$F2 EchoVolume -> 0xEA ReverbDepth (EVOL onto the player's wet range)"),
+    AKSEQ_BSGAME_RULE(0xF3, Mapped, "$F3 PanFade (second form) -> 0xAB PanFade"),
+    AKSEQ_BSGAME_RULE(0xF4, Mapped,
+                      "BSGAME $F4 Volume(Alternate) -> 0xA8 Expression as the PRODUCT with the $C4 cell "
+                      "(Chrono Trigger's measured $FD law)"),
+    AKSEQ_BSGAME_RULE(0xF5, Approximation,
+                      "BSGAME $F5 LoopBreak (count + destination) is a volta: dropped with the named "
+                      "reason; the song's loop is the layout's (docs/51)"),
+    AKSEQ_BSGAME_RULE(0xF6, Mapped, "$F6 Goto -> in-stream 0xC8 LoopStart / 0xCA LoopAgain"),
+    AKSEQ_BSGAME_RULE(0xF7, Approximation,
+                      "BSGAME $F7 EchoFeedback (EFB, absolute): FF7 has no echo feedback command; the value "
+                      "is recorded on the model's SnesEchoState and the loss is named"),
+    AKSEQ_BSGAME_RULE(0xF8, Approximation,
+                      "BSGAME $F8 EchoFIR (filter-table index): the FIR table is not located, so the taps "
+                      "cannot be recovered; the loss is named"),
+    AKSEQ_BSGAME_RULE(0xF9, ReportOnly,
+                      "BSGAME $F9 CpuControlledSetValue: game-CPU state, not music; counted and named"),
+    AKSEQ_BSGAME_RULE(0xFA, ReportOnly,
+                      "BSGAME $FA CpuControlledJumpV2: the branch condition is game-CPU state; not "
+                      "followed; counted and named"),
+    AKSEQ_BSGAME_RULE(0xFB, Approximation,
+                      "BSGAME $FB PercussionOn -> the notes are re-keyed through Chrono Trigger's kit path "
+                      "(program 64+index, key 60+index), but the driver's own kit table is NOT established, "
+                      "so the kit mapping is a named approximation (the driver's instrument definition)"),
+    AKSEQ_BSGAME_RULE(0xFC, Approximation,
+                      "BSGAME $FC PercussionOff -> closes the kit and restores the melodic program; the kit "
+                      "mapping itself is the same named approximation as $FB"),
+    AKSEQ_BSGAME_RULE(0xFD, ReportOnly,
+                      "BSGAME $FD Unknown1: no established semantics; counted and named"),
+    AKSEQ_BSGAME_RULE(0xFE, ReportOnly,
+                      "BSGAME $FE Unknown0: no established semantics; counted and named"),
+    AKSEQ_BSGAME_RULE(0xFF, End, "$FF End: the track ends here"),
+};
+
+#undef AKSEQ_BSGAME_RULE
+
+static_assert(sizeof(kFf6BsGameCommandRules) / sizeof(kFf6BsGameCommandRules[0]) == 0x3C,
+              "the BSGAME map must cover exactly $C4..$FF (60 opcodes)");
+
+std::span<const Ff6BsGameCommandRule> ff6BsGameCommandRules() noexcept {
+  return std::span<const Ff6BsGameCommandRule>(kFf6BsGameCommandRules);
+}
+
+Ff6BsGameCommandClass ff6BsGameCommandClassFor(std::uint8_t opcode) noexcept {
+  if (opcode < kFf6FirstCommand) return Ff6BsGameCommandClass::Unmapped;
+  return kFf6BsGameCommandRules[opcode - kFf6FirstCommand].cls;
+}
+
+const char* ff6BsGameCommandClassName(Ff6BsGameCommandClass cls) noexcept {
+  switch (cls) {
+    case Ff6BsGameCommandClass::Mapped: return "Mapped";
+    case Ff6BsGameCommandClass::Approximation: return "Approximation";
+    case Ff6BsGameCommandClass::ReportOnly: return "ReportOnly";
+    case Ff6BsGameCommandClass::End: return "End";
+    case Ff6BsGameCommandClass::Unmapped: return "Unmapped";
+  }
+  return "Unmapped";
+}
+
+Ff6BsGameCommandLedger ff6BsGameCommandLedgerFor(const Ff6Song& song) {
+  Ff6BsGameCommandLedger out;
+  for (const Ff6Track& track : song.tracks) {
+    for (const Ff6Event& event : track.events) {
+      switch (ff6BsGameCommandClassFor(event.opcode)) {
+        case Ff6BsGameCommandClass::Mapped: ++out.mapped; break;
+        case Ff6BsGameCommandClass::Approximation:
+          ++out.approximated;
+          ++out.approximationByOpcode[static_cast<int>(event.opcode)];
+          break;
+        case Ff6BsGameCommandClass::ReportOnly:
+          ++out.reportOnly;
+          ++out.reportOnlyByOpcode[static_cast<int>(event.opcode)];
+          break;
+        case Ff6BsGameCommandClass::End: ++out.ends; break;
+        case Ff6BsGameCommandClass::Unmapped: ++out.unmapped; break;
+      }
+    }
+  }
+  return out;
+}
 
 // Which waveform an emitted FF7 form carries: 0 = triangle (08/09), 1 = sine (0A/0B), 2 = square (00/01).
 // The ramped and plain variants of a waveform share their rate grid, so this is the classification the
@@ -669,6 +926,22 @@ Ff6ConvertCensus ff6CensusForConversion(const Ff6Song& song, const Ff6ConvertOpt
         case 0: ++out.lfoTriangleSites; break;
         case 1: ++out.lfoSineSites; break;
         default: ++out.lfoSquareSites; break;
+      }
+    }
+  }
+  // THE BSGAME LOSS LEDGER, filled only for a BSGAME song (FF6/CT leave every field 0, so their census is
+  // bit-identical to before). Every command site is counted by its classification; `unmapped` non-zero is
+  // the "a command has no disposition" defect, and the corpus gate asserts it is 0 over all 24 RD snapshots.
+  // The `$E8`-overridden lengths are counted here too: the model keeps each one EXACTLY, and a length that is
+  // not directly one of FF7's eleven duration values is written through the exact `0xA2` cue (so even 1, 2
+  // and 5 round nothing -- the FF7 target can express them).
+  if (song.variant == Ff6Variant::BsGame) {
+    out.bsGame = ff6BsGameCommandLedgerFor(song);
+    for (const Ff6Track& track : song.tracks) {
+      for (const Ff6Note& note : track.notes) {
+        if (!note.durationOverridden) continue;
+        ++out.bsGameOverriddenDurations;
+        if (!ff6Ff7LengthIsDirect(note.duration)) ++out.bsGameA2CueLengths;
       }
     }
   }
@@ -788,11 +1061,20 @@ void emitSnesSlotEnvelope(Build& build, std::uint8_t adsr1, std::uint8_t adsr2) 
 
 }  // namespace
 
-std::size_t ff6FillCtSlotEnvelopesFromAram(std::span<const std::uint8_t> aram,
-                                          std::uint16_t adsrTableAram, Ff6ConvertOptions& options) noexcept {
+namespace {
+
+// ONE PER-PROGRAM S-DSP ENVELOPE FILL, SHARED BY CHRONO TRIGGER'S `$1F80` PAGE AND BSGAME'S `$2380` PAGE.
+//
+// The pages have the same shape (one `(ADSR1, ADSR2)` pair per program at `table + 2*program`, an unused
+// tail of `00/00`, `FF/FF` or the repeated `C2/1F` pointer filler), so the filler rules live in ONE body:
+// a second copy is how CT's table and RD's table would drift apart, and `ff6CtSlotEnvelopePresent` is
+// already the single statement of what "a real envelope" means. Returns how many slots carry one.
+template <class ArrayType>
+std::size_t fillSlotEnvelopesFromAram(std::span<const std::uint8_t> aram, std::uint16_t adsrTableAram,
+                                      ArrayType& out) noexcept {
   if (adsrTableAram == 0) return 0;
   std::size_t filled = 0;
-  for (std::size_t slot = 0; slot < options.ctSlotEnvelopes.size(); ++slot) {
+  for (std::size_t slot = 0; slot < out.size(); ++slot) {
     const std::size_t at = static_cast<std::size_t>(adsrTableAram) + 2u * slot;
     if (at + 2 > aram.size()) break;
     Ff6CtSlotEnvelope entry;
@@ -804,8 +1086,27 @@ std::size_t ff6FillCtSlotEnvelopesFromAram(std::span<const std::uint8_t> aram,
       entry.present = true;
       ++filled;
     }
-    options.ctSlotEnvelopes[slot] = entry;
+    out[slot] = entry;
   }
+  return filled;
+}
+
+}  // namespace
+
+std::size_t ff6FillCtSlotEnvelopesFromAram(std::span<const std::uint8_t> aram,
+                                          std::uint16_t adsrTableAram, Ff6ConvertOptions& options) noexcept {
+  return fillSlotEnvelopesFromAram(aram, adsrTableAram, options.ctSlotEnvelopes);
+}
+
+std::size_t ff6FillBsGameSlotEnvelopesFromAram(std::span<const std::uint8_t> aram,
+                                               std::uint16_t adsrTableAram,
+                                               Ff6ConvertOptions& options) noexcept {
+  const std::size_t filled =
+      fillSlotEnvelopesFromAram(aram, adsrTableAram, options.bsGameSlotEnvelopes);
+  // THE FLAG IS "A TABLE WAS SUPPLIED", not "the table happened to be entirely filler": a caller that
+  // read the page has supplied it, and the per-program branch below then says per site whether the slot
+  // carried an envelope. A page of filler is refused as a table by the zero return.
+  options.haveBsGameSlotEnvelopes = filled > 0;
   return filled;
 }
 
@@ -836,25 +1137,63 @@ base::Result<Sequence> convertFf6SongToFf7(const Ff6Song& song, const Ff6Convert
   } else {
     seq.reverbType = static_cast<std::uint16_t>(std::clamp(options.reverbType, 0, 65535));
   }
-  seq.diagnostics.push_back(options.arrange
-                                ? "ARRANGE: FF6's LFO settings were discarded and FF7's default vibrato "
-                                  "was used, which is what 'as if you were listening to it in FF7 "
-                                  "itself' means"
-                                : "CONVERT: FF6's LFO settings were carried across through the MEASURED "
-                                  "cartridge laws (frequency = 102.63 / raw[1] Hz; amplitude = 0.7276 x "
-                                  "(raw[2] & $3F) units at C4, pitch-relative), re-quantised into FF7's "
-                                  "shape-aware rate grid and depth law");
-  seq.diagnostics.push_back(
-      variant == Ff6Variant::ChronoTrigger
-          ? "source driver: Chrono Trigger's modified AKAO SNES V4 (CT command lengths at ARAM $15CC, "
-            "CT meanings for $F9..$FD, timer 0 $2A with the +20/256 tempo scale); its `$C9`/`$CB` LFO rate "
-            "and depth routines are FF6's CODE (measured: CT ARAM $18DE/$1908 vs FF6 $133C/$1366 differ only "
-            "in scratch cells $98/$99 -> $9B/$9C and the output pointer $A2 -> $A5), so the FF6-measured law "
-            "applies to CT unchanged; its `$CF`/`$D0`/`$D1` noise commands are the same opcodes as V4's"
-          : "source driver: the AKAO SNES V4 (Final Fantasy VI) reference driver");
+  if (variant == Ff6Variant::BsGame) {
+    seq.diagnostics.push_back(
+        options.arrange
+            ? "ARRANGE: Radical Dreamers' LFO settings were discarded and FF7's default vibrato was used, "
+              "which is what 'as if you were listening to it in FF7 itself' means"
+            : "CONVERT: Radical Dreamers' LFO settings were carried across through the FF6-MEASURED cartridge "
+              "laws (BSGAME shares V4's `$C9`/`$CB` LFO code: frequency = 102.63 / raw[1] Hz; amplitude = "
+              "0.7276 x (raw[2] & $3F) units at C4, pitch-relative), re-quantised into FF7's shape-aware rate "
+              "grid and depth law");
+  } else {
+    seq.diagnostics.push_back(options.arrange
+                                  ? "ARRANGE: FF6's LFO settings were discarded and FF7's default vibrato "
+                                    "was used, which is what 'as if you were listening to it in FF7 "
+                                    "itself' means"
+                                  : "CONVERT: FF6's LFO settings were carried across through the MEASURED "
+                                    "cartridge laws (frequency = 102.63 / raw[1] Hz; amplitude = 0.7276 x "
+                                    "(raw[2] & $3F) units at C4, pitch-relative), re-quantised into FF7's "
+                                    "shape-aware rate grid and depth law");
+  }
+  if (variant == Ff6Variant::BsGame) {
+    seq.diagnostics.push_back(
+        "source driver: Radical Dreamers' AKAO SNES V4-BSGAME minor (driver at ARAM $0200; 60-byte "
+        "DT/BSGAME command-length table at ARAM $1864, byte-identical to VGMTrans' BSGAME_VCMD_LEN_TABLE; "
+        "note ladder $203B and pitch table $1FF5 shared with FF6; 36-byte song header at $2400 with the "
+        "track region at $2424 and the instrument pages $2300/$2380). Its $C4-$F3 commands are FF6's "
+        "unchanged; $F4 Volume(Alternate), $F7/$F8 absolute echo feedback/FIR, $F9/$FA CPU-controlled, "
+        "$FB/$FC percussion on/off and $FD/$FE unknown are the BSGAME event map, and its tempo is VGMTrans' "
+        "timer $27 law with no operand scale (== FF6's), measured against VGMTrans' MIDI for 01 Summer Day");
+  } else {
+    seq.diagnostics.push_back(
+        variant == Ff6Variant::ChronoTrigger
+            ? "source driver: Chrono Trigger's modified AKAO SNES V4 (CT command lengths at ARAM $15CC, "
+              "CT meanings for $F9..$FD, timer 0 $2A with the +20/256 tempo scale); its `$C9`/`$CB` LFO rate "
+              "and depth routines are FF6's CODE (measured: CT ARAM $18DE/$1908 vs FF6 $133C/$1366 differ only "
+              "in scratch cells $98/$99 -> $9B/$9C and the output pointer $A2 -> $A5), so the FF6-measured law "
+              "applies to CT unchanged; its `$CF`/`$D0`/`$D1` noise commands are the same opcodes as V4's"
+            : "source driver: the AKAO SNES V4 (Final Fantasy VI) reference driver");
+  }
   seq.tracks.resize(song.tracks.size());
 
   Tally tally;
+  // ---- THE BSGAME `$E8` DURATION PLAN, FOR THE ONE CASE THE FF6 LADDER CANNOT DESCRIBE -----------
+  //
+  // FF6/CT (and every ladder-length BSGAME note) passes 0 and keeps the exact two-part splitter, so their
+  // bytes are unchanged. A BSGAME note whose length came from `$E8` can be any 1..255 ticks, and the MODEL
+  // keeps that span exactly: the emitter writes ONE event with `deltaTime` = the source ticks, and only the
+  // FF7 byte gets an `0xA2 NextNoteLength` cue when the value is not directly a duration length. That is why
+  // the tally line below says "cue", not "rounded" -- nothing is rounded.
+  std::size_t bsGameOverriddenDurations = 0;
+  std::size_t bsGameA2CueLengths = 0;
+  const auto overriddenDurationFor = [variant, &bsGameOverriddenDurations, &bsGameA2CueLengths](
+                                         const Ff6Note& note) -> int {
+    if (variant != Ff6Variant::BsGame || !note.durationOverridden) return 0;
+    ++bsGameOverriddenDurations;
+    if (!ff6Ff7LengthIsDirect(note.duration)) ++bsGameA2CueLengths;
+    return note.duration;
+  };
   // HOW MANY TRACKS GOT AN IN-STREAM LOOP. Reported through the diagnostics (a `tally` line) so a
   // regression to metadata-only is visible in the conversion's own output rather than only in the probe.
   std::size_t loopsEmitted = 0;
@@ -898,13 +1237,23 @@ base::Result<Sequence> convertFf6SongToFf7(const Ff6Song& song, const Ff6Convert
 // commands survive", this is "did the slots' own envelopes reach the PSX side at all".
 std::size_t adsrSlotEvents = 0;
 
+  // ---- THE BSGAME ECHO STATE THE SONG ITSELF ASKS FOR -------------------------------------------
+  //
+  // BSGAME's `$F7 EchoFeedback` and `$F8 EchoFir` are ONE-byte absolute writes (FF6's `$F7`/`$F8` are
+  // two-byte FADES). FF7 HAS NO ECHO FEEDBACK OR FIR COMMAND AT ALL: its reverb is a preset index plus a wet
+  // depth, and docs/114 lists echo FIR/feedback as SNES-only, song-level state (`Sequence::snesEcho`) rather
+  // than a lane. So these sites cannot become a sequence cue; what they CAN do is make the model's echo state
+  // truthful instead of corpus-default. `bsGameLastEchoVolume` comes from `$F2 EchoVolume` (the S-DSP EVOL),
+  // which the converter already maps to `0xEA` as well. Each site is counted in the conversion's loss ledger.
+  int bsGameLastEchoVolume = -1;
+
   for (std::size_t t = 0; t < song.tracks.size(); ++t) {
     const Ff6Track& source = song.tracks[t];
     Build build;
     build.ff7 = &seq.tracks[t];
     build.octave = kFf6OctaveStartDefault;
     build.echoed = source.echoOn;
-    // ---- CHRONO TRIGGER'S PERCUSSION MODE, AS IT STANDS WHILE THE TRACK STREAM IS WALKED -----------------
+    // ---- THE CT/BSGAME PERCUSSION MODE, AS IT STANDS WHILE THE TRACK STREAM IS WALKED --------------
     //
     // `$FB PercussionOn` / `$FC PercussionOff` switch the note byte's meaning for the REST of the track, so
     // the state has to be tracked here rather than read from `Ff6Track::percussion` (which is only the value
@@ -913,7 +1262,9 @@ std::size_t adsrSlotEvents = 0;
     // percussion routine, which replaces it with the table entry's key byte and the S-DSP pitch table turns
     // THAT into the pitch. The track's transpose/octave are never on that path -- and VGMTrans' CT model's
     // `noteIndex + 60 - transpose` would also move the note out of the drum kit's own key range, so it is not
-    // copied. The emitted key is `60 + drumIndex`, and the bank row carries the entry's key.
+    // copied. The emitted key is `60 + drumIndex`, and the bank row carries the entry's key. Radical
+    // Dreamers' V4-BSGAME carries the same pair with the same zero-operand width, so it reuses this path;
+    // its own kit TABLE is not located, which is the named approximation the report carries.
     bool ctPercussion = false;
   // THE TRACK TRANSPOSE AS IT STANDS, tracked for the percussion mode only. Melodic notes have it folded
   // into their absolute keys (decoder), but a DRUM NOTE's pitch comes from the kit row plus whatever pitch
@@ -991,10 +1342,12 @@ std::size_t adsrSlotEvents = 0;
         build.pushRaw(0xE8, Category::Tempo, "Tempo",
                       {static_cast<std::uint8_t>(period & 0xFF),
                        static_cast<std::uint8_t>(period >> 8)});
-        seq.diagnostics.push_back("head tempo: FF6 $F0 operand " + std::to_string(headTempo) + " -> " +
-                                  std::to_string(static_cast<long long>(
-                                      ff6BpmForTempoOperand(headTempo, variant))) +
-                                  " BPM, FF7 period " + std::to_string(period));
+        seq.diagnostics.push_back(
+            std::string(variant == Ff6Variant::BsGame ? "head tempo: BSGAME $F0 operand "
+                                                      : "head tempo: FF6 $F0 operand ") +
+            std::to_string(headTempo) + " -> " +
+            std::to_string(static_cast<long long>(ff6BpmForTempoOperand(headTempo, variant))) +
+            " BPM, FF7 period " + std::to_string(period));
       } else if (headTempo == 0) {
         tally.bump("no $F0 in the stream: the FF7 header carries no tempo and the transport decides");
       }
@@ -1156,7 +1509,7 @@ std::size_t adsrSlotEvents = 0;
         // The bank row reached by that program carries the entry's own pitch (its unityKey is built from
         // `entry.key`) and its pan, so the note itself needs nothing else: the written duration, the tie and
         // the rest classes are the driver's own and stay on their normal path below.
-        if (variant == Ff6Variant::ChronoTrigger && ctPercussion && kind == Kind::Note) {
+        if (ff6VariantHasPercussionMode(variant) && ctPercussion && kind == Kind::Note) {
           const int drumIndex = note.noteIndex;  // 0..11: the only indices a note byte can name
           const int drumProgram = kFf6CtPercussionProgramBase + drumIndex;
           if (ctEmittedProgram != drumProgram) {
@@ -1166,8 +1519,12 @@ std::size_t adsrSlotEvents = 0;
           }
           // KEY_BIAS 60 only; the track's transpose is NOT applied (the driver's percussion dispatcher
           // hands the routine the raw index -- see the block above).
-          emitNoteLike(build, note.duration, kind, drumIndex + 60, false, tally);
-          tally.bump("a CT percussion-mode note emitted as the kit's PROGRAM 64+drumIndex at key 60+index");
+          emitNoteLike(build, note.duration, kind, drumIndex + 60, false, tally,
+                       overriddenDurationFor(note));
+          tally.bump(variant == Ff6Variant::BsGame
+                         ? "a BSGAME percussion-mode note emitted as the kit's PROGRAM 64+drumIndex at key "
+                           "60+index (the same path CT proved; the BSGAME kit table itself is a NAMED GAP)"
+                         : "a CT percussion-mode note emitted as the kit's PROGRAM 64+drumIndex at key 60+index");
           continue;
         }
 
@@ -1270,7 +1627,8 @@ std::size_t adsrSlotEvents = 0;
         // two emitted states, and splitting the `0xD0` emission above (which is legato-only now) does NOT
         // change one note's duration -- `tests/ff6_slur_windows.cpp` and the note counts per song hold.
         emitNoteLike(build, note.duration, kind, key,
-                     note.slur || note.legato || build.slurEmitted, tally);
+                     note.slur || note.legato || build.slurEmitted, tally,
+                     overriddenDurationFor(note));
         continue;
       }
 
@@ -1604,9 +1962,13 @@ std::size_t adsrSlotEvents = 0;
             build.pushRaw(0xC0, Category::Control, "Transpose",
                           {static_cast<std::uint8_t>(ctTransposePercussion & 0xFF)});
             ctPercussionOffsetEmitted = true;
-            tally.bump("a CT transpose inside a percussion section emitted as 0xC0: the driver's percussion "
-                       "path carries the track transpose (measured: the cartridge plays the drum +99.6 "
-                       "cents where the written file did not)");
+            tally.bump(variant == Ff6Variant::BsGame
+                           ? "a BSGAME transpose inside a percussion section emitted as 0xC0: the driver's "
+                             "percussion path carries the track transpose, and the model's offset is what the "
+                             "Player applies to the drum key"
+                           : "a CT transpose inside a percussion section emitted as 0xC0: the driver's percussion "
+                             "path carries the track transpose (measured: the cartridge plays the drum +99.6 "
+                             "cents where the written file did not)");
           } else {
             tally.bump("$D9 transpose folded into the note keys (the model's keys are absolute), not "
                        "emitted as 0xC0 -- emitting it played the track a transposition sharp");
@@ -1618,8 +1980,11 @@ std::size_t adsrSlotEvents = 0;
             build.pushRaw(0xC0, Category::Control, "Transpose",
                           {static_cast<std::uint8_t>(ctTransposePercussion & 0xFF)});
             ctPercussionOffsetEmitted = true;
-            tally.bump("a CT relative transpose inside a percussion section emitted as 0xC0 (the drum pitch "
-                       "keeps the track transpose)");
+            tally.bump(variant == Ff6Variant::BsGame
+                           ? "a BSGAME relative transpose inside a percussion section emitted as 0xC0 (the "
+                             "drum pitch keeps the track transpose)"
+                           : "a CT relative transpose inside a percussion section emitted as 0xC0 (the drum "
+                             "pitch keeps the track transpose)");
           } else {
             tally.bump("$DA transpose folded into the note keys (the model's keys are absolute), not "
                        "emitted as 0xC1 -- emitting it played the track a transposition sharp");
@@ -1770,6 +2135,31 @@ std::size_t adsrSlotEvents = 0;
             } else {
               tally.bump("$DC: this Chrono Trigger program has no envelope in the snapshot's $1F80 table, so "
                          "the bank's own envelope stands");
+            }
+          }
+          // ---- AND THE SAME GESTURE FOR RADICAL DREAMERS, FROM ITS OWN $2380 PAGE ---------------------
+          //
+          // BSGAME's instrument loader sits at ARAM $1D33 and reads the per-slot tuning page $2300 and the
+          // per-slot envelope page $2380 (measured by the probe in 24/24 RDSNES snapshots). The page has the
+          // same shape as CT's: one S-DSP (ADSR1, ADSR2) pair per program at `$2380 + 2*program`, filled by
+          // `ff6FillBsGameSlotEnvelopesFromAram` -- a SEPARATE option field on purpose, so a CT table can
+          // never be read as a BSGAME one. Without the page the bank's envelope stands and the loss is NAMED;
+          // nothing here is invented.
+          if (variant == Ff6Variant::BsGame) {
+            const Ff6CtSlotEnvelope* slot = nullptr;
+            if (options.haveBsGameSlotEnvelopes && a >= 0 &&
+                static_cast<std::size_t>(a) < options.bsGameSlotEnvelopes.size()) {
+              slot = &options.bsGameSlotEnvelopes[static_cast<std::size_t>(a)];
+            }
+            if (slot != nullptr && slot->present) {
+              emitSnesSlotEnvelope(build, slot->adsr1, slot->adsr2);
+              ++adsrSlotEvents;
+              tally.bump("$DC: BSGAME's per-program envelope (ARAM $2380 + 2*program, RD's instrument "
+                         "loader) was emitted as 0xAD/0xAE/0xAF/0xB1/0xB2 plus the mode bytes through the "
+                         "docs/46 tables");
+            } else {
+              tally.bump("$DC: no BSGAME slot envelope was supplied for this program (the $2380 page was "
+                         "not read, or the slot is filler), so the bank's own envelope stands - a NAMED gap");
             }
           }
           if (options.songOrdinal >= 0) {
@@ -1933,6 +2323,25 @@ std::size_t adsrSlotEvents = 0;
               tally.bump("$E1 ADSR default reload dropped: no Chrono Trigger envelope was supplied for the "
                          "program in force");
             }
+          } else if (variant == Ff6Variant::BsGame) {
+            // BSGAME's `$E1` is the same reload, and RD's table IS readable from the snapshot ($2380). When
+            // the page was supplied the cartridge's reload is reproduced exactly; when it was not, the site
+            // is a NAMED approximation rather than a silent drop (the classification table classes $E1
+            // Approximation because the no-table case is the conservative one).
+            const Ff6CtSlotEnvelope* slot = nullptr;
+            if (options.haveBsGameSlotEnvelopes && ctSourceProgram >= 0 &&
+                static_cast<std::size_t>(ctSourceProgram) < options.bsGameSlotEnvelopes.size()) {
+              slot = &options.bsGameSlotEnvelopes[static_cast<std::size_t>(ctSourceProgram)];
+            }
+            if (slot != nullptr && slot->present) {
+              emitSnesSlotEnvelope(build, slot->adsr1, slot->adsr2);
+              ++adsrSlotEvents;
+              tally.bump("$E1 ADSR default reload: the current program's envelope was re-emitted from "
+                         "Radical Dreamers' $2380 table");
+            } else {
+              tally.bump("$E1 ADSR default reload dropped for BSGAME: no $2380 envelope was supplied for the "
+                         "program in force - a NAMED approximation");
+            }
           } else {
             tally.bump("$E1 ADSR default reload: FF6's table is runtime-built and not in the image, and the "
                        "FF6 corpus issues this command 0 times");
@@ -1960,17 +2369,41 @@ std::size_t adsrSlotEvents = 0;
         case 0xE7:  // LegatoOff - the same stub
           break;
         case 0xE8:  // OnetimeDuration
-          tally.bump("$E8 one-time duration dropped: it overrides the next note's length in FF6's "
-                     "driver, and the notes here carry their own lengths");
+          if (variant == Ff6Variant::BsGame) {
+            // THE BSGAME DECODER APPLIES THIS ONE, SO THE CONVERTER LOSES NOTHING. RD's driver really does
+            // use `$E8` to override the next note's length (MEASURED by rd-decode: 363 sites, and without it
+            // `02 Under the Moonlight`'s max tick is 69,912 against VGMTrans' 9,022 -- with it, 9,024), so the
+            // decoder sets `Ff6Note::durationOverridden` and the note carries the overridden length into the
+            // converter's emitter. The command byte itself therefore emits nothing and drops nothing; that is
+            // why the BSGAME classification table classes `$E8` MAPPED rather than approximated.
+            tally.bump("a BSGAME $E8 OnetimeDuration was APPLIED by the decoder (the next note's length is "
+                       "its operand), so the converter emits nothing and loses nothing");
+          } else {
+            tally.bump("$E8 one-time duration dropped: it overrides the next note's length in FF6's "
+                       "driver, and the notes here carry their own lengths");
+          }
           break;
         case 0xE9: case 0xEA:
           tally.bump("an SFX jump: no song in the 77-song census uses one");
           break;
         case 0xEB: case 0xEC: case 0xED: case 0xEE: case 0xEF:
-        case 0xFE: case 0xFF:
           // A terminator. The walk has already stopped, so reaching here means the terminator sat between
-          // two notes; FF7 has no in-stream end, so it is dropped and counted. ($FD is NOT in this group:
-          // it is FF6's terminator but Chrono Trigger's VolumeAlt, and the variant decides.)
+          // two notes; FF7 has no in-stream end, so it is dropped and counted. ($EB carries ONE operand byte
+          // under BSGAME's length table and none under FF6's -- the decoder has already consumed it.)
+          tally.bump("an in-stream end opcode dropped: FF7 has no equivalent");
+          break;
+        case 0xFE:
+          if (variant == Ff6Variant::BsGame) {
+            // BSGAME's `$FE` is Unknown0 -- NO operands, and NOT a terminator (FF6's is an End, VGMTrans
+            // records BSGAME's as EVENT_UNKNOWN0 and continues the walk). No semantics are established, so
+            // the site is REPORT-ONLY: counted and named, given no model event (no known musical effect means
+            // no lane), and never treated as an end.
+            tally.bump("a BSGAME $FE Unknown0 is REPORT-ONLY: no semantics are established (VGMTrans records "
+                       "an unknown event and continues), so it is counted and named, not interpreted");
+            break;
+          }
+          [[fallthrough]];
+        case 0xFF:
           tally.bump("an in-stream end opcode dropped: FF7 has no equivalent");
           break;
         case 0xF0: {  // Tempo - EVERY site becomes its own 0xE8 at its own tick (R-7)
@@ -2044,6 +2477,10 @@ std::size_t adsrSlotEvents = 0;
         case 0xF2: {  // EchoVolume: FF6's EVOL 0..127 scaled ONTO the player's full-wet range, as FF4's
                       // $D4 does. The old `{a >> 1, 0}` peaked at 63 of 10240 = 0.6% wet, which is why the
                       // reverb flag was on and nothing was heard.
+          // BSGAME's `$F2` is the same EchoVolume command; remembering its operand lets the model's
+          // `SnesEchoState::volume` be the SONG's own EVOL rather than the corpus default (see the echo block
+          // at the end). FF6/CT do not read this variable, so their output is unchanged.
+          if (variant == Ff6Variant::BsGame) bsGameLastEchoVolume = static_cast<int>(a & 0x7F);
           const unsigned depth = static_cast<unsigned>(a) * chip::kPsxReverbDepthFullWet / 127u;
           build.pushRaw(0xEA, Category::Control, "ReverbDepth",
                         {static_cast<std::uint8_t>(depth & 0xFF),
@@ -2055,7 +2492,29 @@ std::size_t adsrSlotEvents = 0;
           // the operands swapped too.
           build.pushRaw(0xAB, Category::Control, "PanFade", {static_cast<std::uint8_t>(a), panToFf7(b)});
           break;
-        case 0xF4:  // MasterVolume: ONE operand to a CHIP-GLOBAL cell, so FF7's 0xA3 Volume is its neighbour
+        case 0xF4:
+          // ---- BSGAME'S `$F4` IS NOT FF6'S MASTER VOLUME -------------------------------------------------
+          //
+          // The same opcode is the SECOND 7-BIT VOLUME CELL on Radical Dreamers: VGMTrans' BSGAME branch
+          // maps `$F4` to `EVENT_VOLUME_ALT`, whose handler reads `vol & $7F` and calls `addExpression` --
+          // the SAME command CT's `$FD VolumeAlt` is (the two games share one driver design, and VGMTrans'
+          // CT branch maps `$FD` to the same `EVENT_VOLUME_ALT`). The hardware MULTIPLIES the two cells
+          // (`$C4` volume x `$F4` volume-alt), and the FF7-shaped model has ONE expression cell, so the
+          // conversion reuses the CT path verbatim: `emitCombinedVolume` writes their PRODUCT into
+          // `0xA8 Expression`, so neither write can silently replace the other. The CT defect this fixes
+          // (last-writer-wins flattening a sequenced delay track) is recorded on `emitCombinedVolume`.
+          //
+          // IT IS NOT `0xA3 Volume`: that opcode is the chip-GLOBAL master volume, while this cell is
+          // per-track and multiplicative, so writing it there would change the wrong quantity.
+          if (variant == Ff6Variant::BsGame) {
+            build.ctVolumeAlt = a & 0x7F;
+            emitCombinedVolume(build, "a BSGAME $F4 Volume(Alternate) multiplies the track volume, emitted "
+                                      "as the product in 0xA8 Expression (VGMTrans' EVENT_VOLUME_ALT, the "
+                                      "same cell CT's $FD is; the driver masks the operand to $7F)",
+                               tally);
+            break;
+          }
+          // MasterVolume: ONE operand to a CHIP-GLOBAL cell, so FF7's 0xA3 Volume is its neighbour
           // THE OLD REASON WAS WRONG. It said "FF7's master volume is not a sequence command" -- but
           // `0xA3 Volume` IS a sequence command and FF5's converter maps its own chip-global volume to it:
           // `akao_snes_v3_convert.cpp`'s `case 0xF8: build.pushRaw(0xA3, ..., {a >> 1})`. Bit-for-bit the
@@ -2085,18 +2544,50 @@ std::size_t adsrSlotEvents = 0;
         case 0xF6:  // Goto - the loop the layout marks
           tally.bump("$F6 goto: represented as the track's loop point");
           break;
-        case 0xF7:  // EchoFeedbackFade
-          tally.bump("$F7 echo feedback fade dropped: FF7 has no reverb feedback fade");
+        case 0xF7:  // FF6/CT: EchoFeedbackFade (two operands). BSGAME: EchoFeedback (ONE operand, absolute).
+          if (variant == Ff6Variant::BsGame) {
+            // ---- BSGAME'S `$F7` IS THE S-DSP EFB REGISTER, AND FF7 HAS NO EQUIVALENT -----------------
+            //
+            // VGMTrans' BSGAME map: `EVENT_ECHO_FEEDBACK`, one byte, the echo feedback coefficient the
+            // hardware writes to its EFB register (read there as a SIGNED byte). FF7's reverb is ONE preset
+            // index plus a wet depth (`Sequence::reverbType` + `0xEA`); there is no feedback coefficient in
+            // its sequence vocabulary at all, and docs/114 lists echo FIR/feedback as SNES-only, SONG-LEVEL
+            // state rather than a lane. So this is a NAMED APPROXIMATION, not a cue and not a silent drop:
+            // the last value is carried on the model's `SnesEchoState::feedback` (the echo block at the end
+            // of this function) so the state is truthful, and the loss is counted and named here. It is NOT
+            // mapped onto `0xEA ReverbDepth`: depth is the AMOUNT of wet signal, feedback is its decay, and
+            // trading one for the other would be a wrong sound rather than a loss.
+            tally.bump("a BSGAME $F7 EchoFeedback is an APPROXIMATION: FF7's reverb has no feedback "
+                       "parameter, so the value is carried on the model's song-level SnesEchoState instead "
+                       "of a sequence cue, and the loss is named here (docs/114: echo EFB/FIR are SNES-only)");
+          } else {
+            tally.bump("$F7 echo feedback fade dropped: FF7 has no reverb feedback fade");
+          }
           break;
-        case 0xF8:  // EchoFirFade
-          // Rule E-2, NOT implemented blindly: the FIR preset table's address is still unfound
-          // (docs/50 section 14 item 4), so FF6's filter indices cannot be named and mapping them onto an
-          // FF7 reverb type would be a guess. Counted rather than guessed.
-          tally.bump("$F8 echo FIR fade dropped: FF6's filter indices cannot yet be named, so mapping "
-                     "them onto an FF7 reverb type would be a guess (Rule E-2)");
+        case 0xF8:  // FF6/CT: EchoFirFade (two operands). BSGAME: EchoFir (ONE operand, a filter INDEX).
+          if (variant == Ff6Variant::BsGame) {
+            // BSGAME's `$F8` is an INDEX into the driver's FIR filter table. That table is NOT located for
+            // RD (FF6's is unfound too -- Rule E-2, docs/50 section 14 item 4), so the eight coefficients
+            // cannot be recovered from the stream and the model's `SnesEchoState::fir` keeps the identity
+            // vector instead of an invented filter. A NAMED APPROXIMATION, counted.
+            tally.bump("a BSGAME $F8 EchoFIR is an APPROXIMATION: the operand is an index into a driver FIR "
+                       "table that is not located, so the taps cannot be recovered and the model keeps the "
+                       "identity filter; the loss is named here (Rule E-2)");
+          } else {
+            // Rule E-2, NOT implemented blindly: the FIR preset table's address is still unfound
+            // (docs/50 section 14 item 4), so FF6's filter indices cannot be named and mapping them onto an
+            // FF7 reverb type would be a guess. Counted rather than guessed.
+            tally.bump("$F8 echo FIR fade dropped: FF6's filter indices cannot yet be named, so mapping "
+                       "them onto an FF7 reverb type would be a guess (Rule E-2)");
+          }
           break;
-        case 0xF9:  // FF6: IncCpuSharedCounter. CT: CpuControlledSetValue (one operand).
-          if (variant == Ff6Variant::ChronoTrigger) {
+        case 0xF9:  // FF6: IncCpuSharedCounter. CT/BSGAME: CpuControlledSetValue (one operand).
+          if (variant == Ff6Variant::BsGame) {
+            // REPORT-ONLY: the value the GAME CPU compares in its conditional jump (`$FA`). It is not music,
+            // the PSX sequence cannot carry it, and no branch is modelled; counted once per site and named.
+            tally.bump("a BSGAME $F9 CpuControlledSetValue is REPORT-ONLY: it sets the value the game CPU's "
+                       "conditional jump compares, which is runtime state the sequence cannot carry");
+          } else if (variant == Ff6Variant::ChronoTrigger) {
             tally.bump("a CT $F9 CpuControlledSetValue is dropped: it sets the value the game CPU's "
                        "conditional jump compares, which is runtime state the sequence cannot carry");
           } else {
@@ -2104,8 +2595,14 @@ std::size_t adsrSlotEvents = 0;
                        "(docs/51), and nothing in the sequence can resolve it");
           }
           break;
-        case 0xFA:  // FF6: ZeroCpuSharedCounter. CT: CpuControlledJumpV2 (selector + u16 destination).
-          if (variant == Ff6Variant::ChronoTrigger) {
+        case 0xFA:  // FF6: ZeroCpuSharedCounter. CT/BSGAME: CpuControlledJumpV2 (selector + u16 destination).
+          if (variant == Ff6Variant::BsGame) {
+            // REPORT-ONLY: the decoder reports the site and continues linearly; whether it branches is a
+            // value the GAME CPU writes. VGMTrans does not follow it either, so no model event is invented.
+            tally.bump("a BSGAME $FA CpuControlledJumpV2 is REPORT-ONLY: the branch condition is game-CPU "
+                       "state, so it is recorded/counted and the track continues linearly (VGMTrans' BSGAME "
+                       "model does the same)");
+          } else if (variant == Ff6Variant::ChronoTrigger) {
             tally.bump("a CT $FA CpuControlledJumpV2 is NOT followed -- whether it branches depends on "
                        "a value the GAME CPU writes -- so the track continues linearly, which is also "
                        "what VGMTrans' CT model does");
@@ -2114,12 +2611,14 @@ std::size_t adsrSlotEvents = 0;
                        "(docs/51), and nothing in the sequence can resolve it");
           }
           break;
-        case 0xFB:  // FF6: IgnoreMasterVolume. CT: PercussionOn.
-          if (variant == Ff6Variant::ChronoTrigger) {
-            // ---- CHRONO TRIGGER'S DRUM MODE, from here to the matching `$FC` --------------------------
+        case 0xFB:  // FF6: IgnoreMasterVolume. CT AND BSGAME: PercussionOn.
+          if (ff6VariantHasPercussionMode(variant)) {
+            // ---- THE DRUM MODE, from here to the matching `$FC` ------------------------------------------
             //
-            // The notes that follow are drum indices (see the note branch's percussion block). Two things
-            // have to be closed/opened at the SWITCH, not at the first drum note:
+            // CT's V4-CT and RD's V4-BSGAME both switch a note byte's meaning here: the byte selects a kit
+            // entry instead of a pitch (VGMTrans' CT/BSGAME maps both call it `EVENT_PERC_ON`, and the
+            // decoder sets `Ff6Track::percussion`). Two things have to be closed/opened at the SWITCH, not
+            // at the first drum note:
             //   * a slur or a legato hold the melodic path had open belongs to the melodic part; a drum hit
             //     is a plain cut note, and leaving the FF7 state open across the kit would retune or hold
             //     drum voices.
@@ -2143,15 +2642,20 @@ std::size_t adsrSlotEvents = 0;
               build.pushRaw(0xD1, Category::Control, "LegatoOff", {});
               build.legatoEmitted = false;
             }
-            tally.bump("a CT $FB PercussionOn: the notes that follow are re-keyed through the driver's "
-                       "percussion table (program 64+drum index, key 60+index, the kit row's own pitch and "
-                       "pan)");
+            tally.bump(variant == Ff6Variant::BsGame
+                           ? "a BSGAME $FB PercussionOn: the notes that follow are re-keyed through Chrono "
+                             "Trigger's proven percussion path (program 64+drum index, key 60+index); the "
+                             "RD driver's own kit table is NOT established, so the kit mapping is a NAMED "
+                             "APPROXIMATION"
+                           : "a CT $FB PercussionOn: the notes that follow are re-keyed through the driver's "
+                             "percussion table (program 64+drum index, key 60+index, the kit row's own pitch "
+                             "and pan)");
           } else {
             tally.bump("$FB ignore master volume dropped");
           }
           break;
-        case 0xFC:  // FF6: CpuControlledJump (the walk already stopped there). CT: PercussionOff.
-          if (variant == Ff6Variant::ChronoTrigger) {
+        case 0xFC:  // FF6: CpuControlledJump (the walk already stopped there). CT AND BSGAME: PercussionOff.
+          if (ff6VariantHasPercussionMode(variant)) {
             ctPercussion = false;
             // THE KIT'S TRANSPOSE ENDS WITH THE KIT. The melodic notes after `$FC` carry their own absolute
             // keys (the decoder folded the transpose into them), so the model's offset must return to 0 or
@@ -2168,14 +2672,24 @@ std::size_t adsrSlotEvents = 0;
                             {static_cast<std::uint8_t>(ctMelodicProgram & 0x7F)});
               ctEmittedProgram = ctMelodicProgram;
             }
-            tally.bump("a CT $FC PercussionOff: the track returns to melodic interpretation");
+            tally.bump(variant == Ff6Variant::BsGame
+                           ? "a BSGAME $FC PercussionOff: the track returns to melodic interpretation (the "
+                             "kit mapping itself is the same named approximation as $FB)"
+                           : "a CT $FC PercussionOff: the track returns to melodic interpretation");
           } else {
             tally.bump("stopped at an $FC whose destination the game CPU writes: this track's music after "
                        "that point is NOT in the sequence");
           }
           break;
         case 0xFD:
-          if (variant == Ff6Variant::ChronoTrigger) {
+          if (variant == Ff6Variant::BsGame) {
+            // BSGAME's `$FD` is Unknown1 (ONE operand) -- not FF6's terminator and not CT's VolumeAlt. The
+            // decoder records it and CONTINUES the walk (VGMTrans maps it to EVENT_UNKNOWN1), and no
+            // semantics are established, so the site is REPORT-ONLY: counted and named, with no model event
+            // (an unknown command has no known musical effect, so it gets no lane -- docs/114-116's rule).
+            tally.bump("a BSGAME $FD Unknown1 is REPORT-ONLY: no semantics are established (VGMTrans records "
+                       "an unknown event and continues), so it is counted and named, not interpreted");
+          } else if (variant == Ff6Variant::ChronoTrigger) {
             // CT's VolumeAlt: one operand, which the driver masks to $7F. IT IS THE SECOND INDEPENDENT
             // VOLUME CELL, not an alias of `$C4`: the hardware multiplies the two (VGMTrans maps `$C4` to
             // `addVol` and `$FD` to `addExpression`), so the model's one expression cell gets their PRODUCT
@@ -2200,17 +2714,23 @@ std::size_t adsrSlotEvents = 0;
     // A RUN THAT REACHES THE END OF THE TRACK IS CLOSED, so the emitted state never dangles. This costs
     // one byte and buys a sequence a reader can walk without carrying slur state into the next track —
     // the same reason every other opened construct here is closed explicitly.
-    // CHRONO TRIGGER'S PERCUSSION MODE. A track whose `$FB`/`$FC` pair leaves percussion ON at the end is a
-    // drum track. Its notes were RE-KEYED as they were emitted (see the note branch's percussion block): the
-    // program selects the bank's drum row for that index and the key is the driver's KEY_BIAS key, so the
-    // model's `VoiceKind::Percussion` here is a description of the track, not a promise about its notes --
-    // they are already the kit's. A kit row the bank does not hold (the kit's hole indices, or a song whose
-    // .spc/cartridge kit is absent) plays the bank's silent row, which is how the reference model treats a
-    // hole: no drum at that index.
-    if (variant == Ff6Variant::ChronoTrigger && source.percussion) {
+    // THE DRUM MODE AT THE END OF A TRACK (CT and BSGAME). A track whose `$FB`/`$FC` pair leaves percussion
+    // ON at the end is a drum track. Its notes were RE-KEYED as they were emitted (see the note branch's
+    // percussion block): the program selects the bank's drum row for that index and the key is the driver's
+    // KEY_BIAS key, so the model's `VoiceKind::Percussion` here is a description of the track, not a promise
+    // about its notes -- they are already the kit's. A kit row the bank does not hold (the kit's hole
+    // indices, or a song whose .spc/cartridge kit is absent) plays the bank's silent row, which is how the
+    // reference model treats a hole: no drum at that index. FOR BSGAME the kit table itself is the named gap,
+    // which is why the conversion calls the kit mapping an approximation rather than a claim.
+    if (ff6VariantHasPercussionMode(variant) && source.percussion) {
       build.ff7->voiceKind = VoiceKind::Percussion;
-      tally.bump("a CT track ends in percussion mode: marked VoiceKind::Percussion; its notes were re-keyed "
-                 "through the cartridge/snapshot percussion kit (program 64+index, key 60+index)");
+      tally.bump(variant == Ff6Variant::BsGame
+                     ? "a BSGAME track ends in percussion mode: marked VoiceKind::Percussion; its notes were "
+                       "re-keyed through the kit path (program 64+index, key 60+index) - the kit table is "
+                       "the named approximation"
+                     : "a CT track ends in percussion mode: marked VoiceKind::Percussion; its notes were "
+                       "re-keyed through the cartridge/snapshot percussion kit (program 64+index, key "
+                       "60+index)");
     }
     if (build.slurEmitted) {
       build.pushRaw(0xCD, Category::Control, "SlurOff", {});
@@ -2274,7 +2794,15 @@ std::size_t adsrSlotEvents = 0;
   }
 
   if (song.cpuJumpSites > 0) {
-    if (variant == Ff6Variant::ChronoTrigger) {
+    if (variant == Ff6Variant::BsGame) {
+      // BSGAME's CPU-controlled branch is `$FA CpuControlledJumpV2`, the same command shape CT's is, and the
+      // walk CONTINUES past it (VGMTrans' BSGAME model records the event and does not follow the branch).
+      // The FF6 `$FC` wording would read as truncated tracks that were never truncated.
+      seq.diagnostics.push_back(
+          "song has " + std::to_string(song.cpuJumpSites) +
+          " BSGAME $FA CpuControlledJumpV2 site(s) across tracks; they are NOT followed (their condition is "
+          "a value the GAME CPU writes), so each track continues linearly - REPORT-ONLY, not music lost");
+    } else if (variant == Ff6Variant::ChronoTrigger) {
       // CT's CPU-controlled branch is `$FA`, not FF6's `$FC`, and the walk CONTINUES past it. Saying
       // "$FC CpuControlledJump" here (the FF6 wording) read as eight truncated tracks in a CT song.
       seq.diagnostics.push_back(
@@ -2400,6 +2928,80 @@ std::size_t adsrSlotEvents = 0;
   for (const auto& [what, count] : tally.counts) {
     seq.diagnostics.push_back(std::to_string(count) + " x " + what);
   }
+  // ---- THE BSGAME COMMAND LEDGER, ONE SUMMARY LINE PER SONG -------------------------------------------
+  //
+  // The report must NAME what each command class did, not only count it: that is the deliverable's
+  // "every command -> exactly one of cue / named approximation / report-only" made checkable. The counts
+  // come from the same classification the census and the test read (`ff6BsGameCommandLedgerFor`), so the
+  // report, the census and the test cannot disagree about what happened. `unmapped` must be 0; if it is
+  // not, the summary SAYS SO in the user's report rather than hiding a silently-dropped command.
+  if (variant == Ff6Variant::BsGame) {
+    const Ff6BsGameCommandLedger ledger = ff6BsGameCommandLedgerFor(song);
+    const auto opcodeCount = [&](const std::map<int, std::size_t>& byOpcode, int opcode) {
+      const auto it = byOpcode.find(opcode);
+      return it == byOpcode.end() ? std::size_t{0} : it->second;
+    };
+    std::string line = "BSGAME command ledger: " + std::to_string(ledger.mapped) + " mapped (FF7 cue), " +
+                       std::to_string(ledger.approximated) + " approximated (named), " +
+                       std::to_string(ledger.reportOnly) + " report-only (non-musical), " +
+                       std::to_string(ledger.ends) + " terminator site(s), " +
+                       std::to_string(ledger.unmapped) + " UNMAPPED";
+    if (!ledger.approximationByOpcode.empty()) {
+      line += "; approximated:";
+      for (const auto& [opcode, count] : ledger.approximationByOpcode) {
+        char name[24];
+        std::snprintf(name, sizeof name, " $%02X x%zu", opcode, count);
+        line += name;
+      }
+    }
+    if (!ledger.reportOnlyByOpcode.empty()) {
+      line += "; report-only:";
+      for (const auto& [opcode, count] : ledger.reportOnlyByOpcode) {
+        char name[24];
+        std::snprintf(name, sizeof name, " $%02X x%zu", opcode, count);
+        line += name;
+      }
+    }
+    seq.diagnostics.push_back(line);
+    // THE ECHO CLASSES, NAMED WITH THE SONG'S OWN LAST VALUE. FF7 has no echo feedback/FIR command, so what
+    // the conversion can honestly say is which sites were seen and what the model now carries (docs/114
+    // lists these as SNES-only song-level state, not a lane).
+    const std::size_t feedbackSites = opcodeCount(ledger.approximationByOpcode, 0xF7);
+    const std::size_t firSites = opcodeCount(ledger.approximationByOpcode, 0xF8);
+    if (feedbackSites != 0 || firSites != 0) {
+      std::string echoLine = "BSGAME echo:";
+      if (feedbackSites != 0) {
+        echoLine += " $F7 EchoFeedback x" + std::to_string(feedbackSites) + " (last value " +
+                    std::to_string(song.lastEchoFeedback) +
+                    ", carried on the model's SnesEchoState::feedback)";
+      }
+      if (firSites != 0) {
+        echoLine += std::string(feedbackSites != 0 ? ";" : "") + " $F8 EchoFIR x" + std::to_string(firSites) +
+                    " (last index " + std::to_string(song.lastEchoFir) +
+                    ", UNRESOLVED: RD's FIR table is not located, so the taps cannot be recovered and the "
+                    "identity filter stands)";
+      }
+      echoLine += ". FF7 has no echo feedback/FIR command: these are NAMED approximations, not cues";
+      seq.diagnostics.push_back(echoLine);
+    }
+    // ---- THE `$E8` DURATION LEDGER ------------------------------------------------------------
+    //
+    // `$E8` is lossless end to end. The BSGAME decoder applies it, the MODEL keeps the exact source span as
+    // the note's `deltaTime` (which is what the native `rd` writer re-emits as `$E8 <ticks>`), and the FF7
+    // target writes a span that is not directly one of its eleven duration values through the exact
+    // `0xA2 NextNoteLength <ticks>` cue -- so even 1, 2 and 5 ticks, which no sum of FF7 lengths can make,
+    // are written exactly. NOTHING is rounded; this line says how many sites used the cue so the mechanism
+    // is visible in the report.
+    if (bsGameOverriddenDurations != 0) {
+      std::string durationLine = "BSGAME $E8 OnetimeDuration: " +
+                                 std::to_string(bsGameOverriddenDurations) +
+                                 " note-like byte(s) carry an overridden length, kept EXACTLY in the model; " +
+                                 std::to_string(bsGameA2CueLengths) +
+                                 " of them are not direct FF7 duration values and are written with the exact "
+                                 "0xA2 NextNoteLength cue (raw ticks, no rounding)";
+      seq.diagnostics.push_back(durationLine);
+    }
+  }
   // THE S-DSP ECHO STATE, FROM WHAT THIS PATH MEASURED. The FF6 import is ROM-side: `Ff6Song` is decoded
   // from the cartridge's own song data and carries no `.spc` register block, so the snapshot's EON/EFB/FIR
   // cannot be read here. What IS real is the caller's measured echo state in `options` (the shell's
@@ -2424,9 +3026,26 @@ std::size_t adsrSlotEvents = 0;
     echo.fir = {0x7F, 0, 0, 0, 0, 0, 0, 0};
     echo.routingMask = echoRoutingMaskFromTracks(seq);
     echo.enabled = true;
-    echo.source =
-        "FF6 converter: EDL/EVOL from the import's measured echo state; EFB corpus default, FIR identity "
-        "because FF6 animates its filter and a ROM import has no .spc snapshot (docs/50 9.2-9.3)";
+    if (variant == Ff6Variant::BsGame) {
+      // BSGAME'S OWN ECHO STATE, FROM THE SONG'S OWN COMMANDS. `$F7` is the absolute EFB register (last
+      // write wins, which is what the hardware holds once the stream has run) and `$F2` the EVOL; both are
+      // per-song facts the ROM-side FF6 path does not have. FF7 cannot REPRODUCE them (no EFB/FIR command),
+      // but the model can at least carry the truth, and the report names the two approximations. EDL has no
+      // BSGAME command, so it stays the caller's measured/default value; the FIR INDEX is unresolved (the
+      // table is not located), so the identity vector stands and the report says so.
+      if (song.lastEchoFeedback >= 0) {
+        echo.feedback = static_cast<std::uint8_t>(std::clamp(song.lastEchoFeedback, 0, 127));
+      }
+      if (bsGameLastEchoVolume >= 0) echo.volume = static_cast<std::uint8_t>(bsGameLastEchoVolume);
+      echo.source =
+          "Radical Dreamers BSGAME converter: EFB from the song's own last $F7 and EVOL from its last $F2; "
+          "EDL from the import's echo state (BSGAME has no delay command); FIR identity because $F8 is an "
+          "index into an unlocated driver table (named in the report). FF7 has no echo feedback/FIR command";
+    } else {
+      echo.source =
+          "FF6 converter: EDL/EVOL from the import's measured echo state; EFB corpus default, FIR identity "
+          "because FF6 animates its filter and a ROM import has no .spc snapshot (docs/50 9.2-9.3)";
+    }
     seq.snesEcho = echo;
   }
 

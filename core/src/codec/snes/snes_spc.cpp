@@ -1,9 +1,10 @@
-// Akao Sequencer — the .spc snapshot value type and the FF4/FF5/FF6 output-driver entry point.
+// Akao Sequencer — the .spc snapshot value type and the SNES output-driver entry point.
 //
 // See `akseq/codec/snes/snes_spc.h` for the design (follow the user's unedited driver; replace the
 // song's bytes only). This file is deliberately small: the container and the dispatch live here, and the
-// three per-driver encoders live in `ff4_spc_encode.cpp`, `ff5_spc_encode.cpp` and `ff6_spc_encode.cpp`
-// so each can be reviewed against its own reference document.
+// per-driver encoders live in `ff4_spc_encode.cpp`, `ff5_spc_encode.cpp`, `ff6_spc_encode.cpp` (the
+// shared variant-aware V4 writer that also serves `ct`/`rd`) and `rd_spc_encode.cpp` (the `rd` entry
+// point and its RD base probe), so each can be reviewed against its own reference document.
 #include "akseq/codec/snes/snes_spc.h"
 
 #include "akseq/codec/snes/akao_snes_v1.h"  // kSpc* layout constants and loadSpc's rules
@@ -183,6 +184,11 @@ base::Result<SpcExportResult> exportSnesSpc(std::string_view driverId,
     ctOptions.expectedVariant = Ff6Variant::ChronoTrigger;
     return exportFf6Spc(sequence, base.value, ctOptions);
   }
+  // RADICAL DREAMERS IS THE FIFTH SNES WRITER, the same ct-shaped route with its own base identity:
+  // `exportRdSpc` (rd_spc_encode.cpp) structurally validates the base as RD's V4-BSGAME snapshot, binds
+  // the shared V4 encoder to `Ff6Variant::BsGame` and appends the RD-specific report lines. The
+  // variant guard is inside that entry point because the RD capacity/probe facts live beside it.
+  if (driverId == "rd") return exportRdSpc(sequence, base.value, options);
   return {SpcExportResult{},
           base::Error{base::Code::UnsupportedValue,
                       "no SPC encoder for output driver '" + std::string(driverId) + "'"}};

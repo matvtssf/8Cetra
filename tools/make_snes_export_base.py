@@ -18,11 +18,12 @@ One committed header per game, beside the other generated SNES headers:
     core/include/akseq/codec/snes/ff5_export_base_generated.h
     core/include/akseq/codec/snes/ff6_export_base_generated.h
     core/include/akseq/codec/snes/ct_export_base_generated.h
+    core/include/akseq/codec/snes/rd_export_base_generated.h
 
-Each holds `kFf{4,5,6}ExportBase` / `kCtExportBase`, a `std::array<std::uint8_t, 65920>` = the FULL `.spc`
-image (0x100-byte header + 0x10000 ARAM + 0x80 DSP), plus a comment naming the source snapshot, its sha256
-and the free song region. The application exposes them through `suppliedSnesExportBase()` in
-`core/include/akseq/codec/snes/snes_export_base.h`.
+Each holds `kFf{4,5,6}ExportBase` / `kCtExportBase` / `kRdExportBase`, a `std::array<std::uint8_t, 65920>`
+= the FULL `.spc` image (0x100-byte header + 0x10000 ARAM + 0x80 DSP), plus a comment naming the source
+snapshot, its sha256 and the free song region. The application exposes them through
+`suppliedSnesExportBase()` in `core/include/akseq/codec/snes/snes_export_base.h`.
 
 WHICH SNAPSHOT IS CHOSEN
 ------------------------
@@ -49,6 +50,16 @@ encoder computes it, not guessed:
     V4 header is at $2000 and the capacity is the same "own span + two-byte gap + $FF fill" scan as FF6's.
     A snapshot is accepted as CT's only when that CT immediate is present AND FF6's `e8 24 8d 1c` is not,
     so an FF6 snapshot dropped into CTSNES/ can never become the CT base.
+  * RD (`rd_spc_encode.cpp::rdSpcSongRegionCapacity`/`probeRdSpc` and the shared V4 encoder's BsGame
+    branch): Radical Dreamers' AKAO SNES V4 **BSGAME** driver uploads the song to ARAM $2424 (header
+    $2400). Its captures do NOT put `$FF` fill after the base song's span - the game's sequence upload
+    window is reused, so the byte after E is routinely other data - so FF6's fill scan would understate
+    the region. The only boundary that must never be crossed is the resident sample bank: limit = the
+    smallest used S-DSP sample-directory START above $2424 (DIR page = DSP register $5D; the DIR entry is
+    START at +0 and LOOP at +2, so use the START word). Measured 24/24: region $2424..$3EFF, capacity
+    6876 bytes. A snapshot is accepted only when the BSGAME command-length table, the V4 pitch table and
+    the V4 note ladder are all at their measured driver-relative offsets and its own V4 header names 1..8
+    in-region tracks.
 
 The chosen snapshot is copied as-is. Nothing is synthesised, patched or re-sampled here: the application
 supplies the user's own unedited image, exactly as the writers require.
@@ -107,6 +118,32 @@ CT_INTER_SONG_GAP = 2
 # one CT rip's driver image sits $18 lower (docs/94 §2.4: $0C96 in 91 files, $0C99 in one).
 CT_SEQUENCE_INIT = bytes.fromhex("e8248d209a00")
 
+# RADICAL DREAMERS' AKAO SNES V4 **BSGAME** driver (the `rd` output driver). The driver image sits at
+# ARAM $0200 in all 24 reference captures and the four tables the writer's probe checks are at fixed
+# driver-relative offsets (measured on all 24; docs/137): command-length table at driver+$1664 = ARAM
+# $1864, V4 pitch table at driver+$1DF5 = $1FF5, V4 note ladder at driver+$1E3B = $203B, and the vcmd
+# address table at driver+$15EC = $17EC. The song is uploaded at ARAM $2424 with its 36-byte V4 header
+# directly below at $2400 (the driver's own sequence-init block `e5 00 24 ... e8 24 8d 24 9a 00 da 00`
+# relocates every track pointer against `$2424 - D`).
+RD_DRIVER_BASE = 0x0200
+RD_COMMAND_LENGTHS = 0x1664  # driver-relative
+RD_PITCH_TABLE = 0x1DF5
+RD_NOTE_LADDER = 0x1E3B
+RD_SONG_HEADER = 0x2400
+RD_TRACK_REGION = 0x2424
+RD_PITCH_VALUES = (0x0879, 0x08FA, 0x0983, 0x0A14, 0x0AAD, 0x0B50,
+                   0x0BFC, 0x0CB2, 0x0D74, 0x0E41, 0x0F1A, 0x1000)
+# The BSGAME command table, the driver's own bytes at ARAM $1864 (VGMTrans BSGAME_VCMD_LEN_TABLE);
+# verified 24/24 by `rd_region` below before a snapshot may become the base.
+RD_BSGAME_COMMAND_LENGTHS = bytes([
+    0x01, 0x02, 0x01, 0x02, 0x02, 0x03, 0x00, 0x03, 0x00, 0x02, 0x00, 0x01, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x00,
+    0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x01, 0x01, 0x01, 0x00, 0x00, 0x00, 0x00, 0x01,
+    0x02, 0x01, 0x02, 0x01, 0x03, 0x02, 0x01, 0x01, 0x01, 0x03, 0x00, 0x00, 0x01, 0x00, 0x00,
+])
+RD_V4_NOTE_LADDER = bytes([0xC0, 0x60, 0x40, 0x48, 0x30, 0x20, 0x24, 0x18, 0x10, 0x0C, 0x08, 0x06, 0x04, 0x03])
+
+
 OUT_DIR = REPO_ROOT / "core" / "include" / "akseq" / "codec" / "snes"
 
 FIXTURE_DIRS = {
@@ -114,6 +151,7 @@ FIXTURE_DIRS = {
     "ff5": REPO_ROOT / "FF5SNES",
     "ff6": REPO_ROOT / "FF6SNES",
     "ct": REPO_ROOT / "CTSNES",
+    "rd": REPO_ROOT / "RDSNES",
 }
 
 BASE_NAMES = {
@@ -121,12 +159,15 @@ BASE_NAMES = {
     "ff5": "kFf5ExportBase",
     "ff6": "kFf6ExportBase",
     "ct": "kCtExportBase",
+    "rd": "kRdExportBase",
 }
 
 # WHAT THE GENERATED HEADER CALLS EACH DRIVER. The three SNES bases keep their original prose word for
 # word, so regenerating them from an unchanged fixture set is a no-op in git.
-DRIVER_LABELS = {"ff4": "FF4", "ff5": "FF5", "ff6": "FF6", "ct": "CHRONO TRIGGER (V4-CT)"}
-DRIVER_SCAN_LABELS = {"ff4": "FF4", "ff5": "FF5", "ff6": "FF6", "ct": "CT (V4-CT)"}
+DRIVER_LABELS = {"ff4": "FF4", "ff5": "FF5", "ff6": "FF6", "ct": "CHRONO TRIGGER (V4-CT)",
+                 "rd": "RADICAL DREAMERS (V4-BSGAME)"}
+DRIVER_SCAN_LABELS = {"ff4": "FF4", "ff5": "FF5", "ff6": "FF6", "ct": "CT (V4-CT)",
+                      "rd": "RD (V4-BSGAME)"}
 # The one sentence that names the writer, wrapped exactly as the committed FF4/FF5/FF6 headers wrap it.
 BASE_SENTENCES = {
     "ff4": [
@@ -146,6 +187,11 @@ BASE_SENTENCES = {
     ],
     "ct": [
         '// its driver, why aren\'t we supplying it for them?" The Chrono Trigger (V4-CT) writer',
+        "// follows an UNEDITED .spc snapshot and replaces only the song's own bytes. This is that",
+        "// snapshot, supplied by the application so Export never asks the user for one.",
+    ],
+    "rd": [
+        '// its driver, why aren\'t we supplying it for them?" The Radical Dreamers (V4-BSGAME) writer',
         "// follows an UNEDITED .spc snapshot and replaces only the song's own bytes. This is that",
         "// snapshot, supplied by the application so Export never asks the user for one.",
     ],
@@ -277,6 +323,69 @@ def ff6_region(snapshot: bytes) -> Optional[tuple[int, int, str]]:
     return FF6_TRACK_REGION, scan, note
 
 
+def rd_region(snapshot: bytes) -> Optional[tuple[int, int, str]]:
+    """Radical Dreamers' song region, the V4-BSGAME sibling of `ff6_region`.
+
+    The base must be a snapshot of RD's own BSGAME driver. Python cannot port the whole probe, so it
+    checks the four tables the probe checks, at the driver-relative offsets measured on all 24 captures
+    (command lengths at driver+$1664, pitch table at +$1DF5, note ladder at +$1E3B), plus the V4 header at
+    $2400. The region rule is NOT FF6's `$FF`-fill scan: RD captures leave other data after the song and
+    the first byte after E is routinely not `$FF` (the game's sequence upload window is reused), so the
+    only boundary that must never be crossed is the resident sample bank. The S-DSP DIR page (DSP $5D =
+    $2200 in every capture) holds 4-byte entries: START at +0, LOOP at +2 (the Lead's correction of
+    2026-10-24 - slot 0's START is $3F00 and its LOOP is $3F1B; using the loop word would claim 27 bytes
+    of slot 0's sample). So limit = the smallest used DIR START above the region start, ignoring 0 and
+    $FFFF, and capacity = limit - $2424 = 6876 bytes in all 24 captures.
+    """
+    mem = aram(snapshot)
+    driver = RD_DRIVER_BASE
+    if mem[driver + RD_COMMAND_LENGTHS: driver + RD_COMMAND_LENGTHS + len(RD_BSGAME_COMMAND_LENGTHS)] != \
+            RD_BSGAME_COMMAND_LENGTHS:
+        return None
+    pitch = b"".join(struct.pack("<H", value) for value in RD_PITCH_VALUES)
+    if mem[driver + RD_PITCH_TABLE: driver + RD_PITCH_TABLE + len(pitch)] != pitch:
+        return None
+    if mem[driver + RD_NOTE_LADDER: driver + RD_NOTE_LADDER + len(RD_V4_NOTE_LADDER)] != RD_V4_NOTE_LADDER:
+        return None
+    d = u16(mem, RD_SONG_HEADER)
+    e = u16(mem, RD_SONG_HEADER + 2)
+    span = (e - d) & 0xFFFF
+    if span < 1 or RD_TRACK_REGION + span > ARAM_BYTES:
+        return None
+    present = 0
+    for track in range(8):
+        pointer = u16(mem, RD_SONG_HEADER + 4 + 2 * track)
+        if pointer == e:  # a pointer equal to E is this format's NULL
+            continue
+        if ((pointer - d) & 0xFFFF) >= span:
+            return None
+        present += 1
+    if present == 0:
+        return None
+    directory_page = dsp(snapshot)[0x5D] << 8
+    # The S-DSP sample directory is a 256-byte table at the page the DIR register ($5D) names: 64 entries
+    # of 4 bytes. It must NOT be iterated past slot 63: the next bytes ($2300/$2380) are the RD driver's
+    # per-slot tuning page and per-program envelope page, which are not sample starts.
+    if directory_page + 4 * 64 > ARAM_BYTES:
+        return None
+    starts = []
+    for slot in range(64):
+        at = directory_page + 4 * slot
+        sample_start = u16(mem, at)  # START word; the LOOP word at +2 is not a boundary
+        if sample_start in (0, 0xFFFF) or sample_start <= RD_TRACK_REGION:
+            continue
+        starts.append(sample_start)
+    if not starts:
+        return None
+    limit = min(starts)
+    if limit <= RD_TRACK_REGION:
+        return None
+    note = (f"first used S-DSP sample-directory START above the region: ${limit:04X} "
+            f"(DIR page ${directory_page:04X}, 64 slots; entry = START word at +0, LOOP at +2); "
+            f"own span {span} byte(s), which fits inside the {limit - RD_TRACK_REGION} byte(s) usable")
+    return RD_TRACK_REGION, limit, note
+
+
 def ct_region(snapshot: bytes) -> Optional[tuple[int, int, str]]:
     """Chrono Trigger's song region, the V4-CT sibling of `ff6_region`.
 
@@ -327,10 +436,11 @@ REGION_READERS: dict[str, Callable[[bytes], Optional[tuple[int, int, str]]]] = {
     "ff5": ff5_region,
     "ff6": ff6_region,
     "ct": ct_region,
+    "rd": rd_region,
 }
 
 # The order the tool writes them in (a stable listing; `--only` overrides it).
-DRIVERS = ("ff4", "ff5", "ff6", "ct")
+DRIVERS = ("ff4", "ff5", "ff6", "ct", "rd")
 
 
 def collect(driver: str) -> list[Candidate]:
