@@ -133,128 +133,129 @@ static const QCursor& getStopSignCursor() {
   return cur;
 }
 
-class ToolPopupWidget : public QWidget {
- public:
-  ToolPopupWidget(PianoRollView* roll, const Theme& theme, QWidget* parent = nullptr)
-      : QWidget(parent, Qt::Popup | Qt::FramelessWindowHint), roll_(roll), theme_(theme) {
-    setAttribute(Qt::WA_DeleteOnClose, true);
-    setFixedSize(230, 90);
-
-    auto* layout = new QVBoxLayout(this);
-    layout->setContentsMargins(6, 6, 6, 6);
-    layout->setSpacing(4);
-
-    auto* buttonRow = new QHBoxLayout();
-    buttonRow->setContentsMargins(0, 0, 0, 0);
-    buttonRow->setSpacing(4);
-
-    descLabel_ = new QLabel(this);
-    descLabel_->setAlignment(Qt::AlignCenter);
-    descLabel_->setFont(theme_.uiFont(-2));
-    descLabel_->setStyleSheet(QStringLiteral("color: %1; background: transparent;").arg(theme_.textDim.name()));
-
-    const auto makeToolBtn = [this](PianoRollTool tool, const std::string& descKey) {
-      auto* btn = new QPushButton(this);
-      btn->setFixedSize(50, 46);
-      btn->setFocusPolicy(Qt::NoFocus);
-      btn->setCursor(Qt::PointingHandCursor);
-      btn->setToolTip(QString::fromStdString(akseq::loc::tr(descKey)));
-
-      QPixmap px(32, 32);
-      px.fill(Qt::transparent);
-      {
-        QPainter p(&px);
-        p.setRenderHint(QPainter::Antialiasing, true);
-        if (tool == PianoRollTool::Pencil) {
-          p.setBrush(QColor(245, 195, 35));
-          p.setPen(Qt::black);
-          QPolygonF b;
-          b << QPointF(10, 6) << QPointF(22, 18) << QPointF(18, 22) << QPointF(6, 10);
-          p.drawPolygon(b);
-          p.setBrush(Qt::black);
-          QPolygonF tip;
-          tip << QPointF(3, 7) << QPointF(7, 3) << QPointF(2, 2);
-          p.drawPolygon(tip);
-        } else if (tool == PianoRollTool::Select) {
-          QPolygonF arr;
-          arr << QPointF(8, 6) << QPointF(8, 24) << QPointF(14, 19) << QPointF(22, 19);
-          p.setPen(QPen(Qt::white, 1.5));
-          p.setBrush(theme_.accent);
-          p.drawPolygon(arr);
-        } else if (tool == PianoRollTool::Move) {
-          p.setPen(QPen(theme_.accentHover, 2.5, Qt::SolidLine, Qt::RoundCap));
-          p.drawLine(16, 6, 16, 26);
-          p.drawLine(6, 16, 26, 16);
-          p.setPen(QPen(Qt::white, 1.2));
-          p.drawLine(16, 6, 16, 26);
-          p.drawLine(6, 16, 26, 16);
-        } else if (tool == PianoRollTool::Delete) {
-          p.setPen(QPen(QColor(235, 75, 90), 2.0));
-          p.setBrush(QColor(235, 75, 90, 80));
-          p.drawRoundedRect(QRectF(8, 10, 16, 16), 3, 3);
-          p.drawLine(6, 10, 26, 10);
-          p.drawLine(12, 6, 20, 6);
-        }
-      }
-      btn->setIcon(QIcon(px));
-      btn->setIconSize(QSize(28, 28));
-
-      const bool isCurrent = (roll_ != nullptr && roll_->currentTool() == tool);
-      btn->setStyleSheet(QStringLiteral(
-          "QPushButton { background: %1; border: 1.5px solid %2; border-radius: 4px; } "
-          "QPushButton:hover { background: %3; border: 1.5px solid %4; }")
-          .arg(isCurrent ? theme_.controlBgHover.name() : theme_.controlBg.name(),
-               isCurrent ? theme_.accent.name() : theme_.border.name(),
-               theme_.controlBgHover.name(),
-               theme_.accentHover.name()));
-
-      btn->installEventFilter(this);
-      btn->setProperty("tool_desc", QString::fromStdString(akseq::loc::tr(descKey)));
-
-      QObject::connect(btn, &QPushButton::clicked, [this, tool]() {
-        if (roll_ != nullptr) roll_->setTool(tool);
-        close();
-      });
-
-      return btn;
-    };
-
-    buttonRow->addWidget(makeToolBtn(PianoRollTool::Pencil, "tool.pencil.desc"));
-    buttonRow->addWidget(makeToolBtn(PianoRollTool::Select, "tool.select.desc"));
-    buttonRow->addWidget(makeToolBtn(PianoRollTool::Move, "tool.move.desc"));
-    buttonRow->addWidget(makeToolBtn(PianoRollTool::Delete, "tool.delete.desc"));
-
-    layout->addLayout(buttonRow);
-    layout->addWidget(descLabel_);
-
-    setStyleSheet(QStringLiteral(
-        "ToolPopupWidget { background: %1; border: 1.5px solid %2; border-radius: 6px; }")
-        .arg(theme_.windowBg.name(), theme_.accent.name()));
-
-    std::string initKey = "tool.pencil.desc";
-    if (roll_ != nullptr) {
-      if (roll_->currentTool() == PianoRollTool::Select) initKey = "tool.select.desc";
-      else if (roll_->currentTool() == PianoRollTool::Move) initKey = "tool.move.desc";
-      else if (roll_->currentTool() == PianoRollTool::Delete) initKey = "tool.delete.desc";
-    }
-    descLabel_->setText(QString::fromStdString(akseq::loc::tr(initKey)));
-  }
-
- protected:
-  bool eventFilter(QObject* watched, QEvent* event) override {
-    if (event->type() == QEvent::Enter) {
-      const QString desc = watched->property("tool_desc").toString();
-      if (!desc.isEmpty() && descLabel_ != nullptr) descLabel_->setText(desc);
-    }
-    return QWidget::eventFilter(watched, event);
-  }
-
- private:
-  PianoRollView* roll_ = nullptr;
-  Theme theme_;
-  QLabel* descLabel_ = nullptr;
-};
 }  // namespace
+
+ToolPopupWidget::ToolPopupWidget(const Theme& theme, ToolCallback onSelect,
+                                 PianoRollTool currentTool, QWidget* parent)
+    : QWidget(parent, Qt::Popup | Qt::FramelessWindowHint),
+      onSelect_(std::move(onSelect)),
+      currentTool_(currentTool),
+      theme_(theme) {
+  setAttribute(Qt::WA_DeleteOnClose, true);
+  setFixedSize(230, 90);
+
+  auto* layout = new QVBoxLayout(this);
+  layout->setContentsMargins(6, 6, 6, 6);
+  layout->setSpacing(4);
+
+  auto* buttonRow = new QHBoxLayout();
+  buttonRow->setContentsMargins(0, 0, 0, 0);
+  buttonRow->setSpacing(4);
+
+  descLabel_ = new QLabel(this);
+  descLabel_->setAlignment(Qt::AlignCenter);
+  descLabel_->setFont(theme_.uiFont(-2));
+  descLabel_->setStyleSheet(QStringLiteral("color: %1; background: transparent;").arg(theme_.textDim.name()));
+
+  const auto makeToolBtn = [this](PianoRollTool tool, const std::string& descKey) {
+    auto* btn = new QPushButton(this);
+    btn->setFixedSize(50, 46);
+    btn->setFocusPolicy(Qt::NoFocus);
+    btn->setCursor(Qt::PointingHandCursor);
+    btn->setToolTip(QString::fromStdString(akseq::loc::tr(descKey)));
+
+    QPixmap px(32, 32);
+    px.fill(Qt::transparent);
+    {
+      QPainter p(&px);
+      p.setRenderHint(QPainter::Antialiasing, true);
+      if (tool == PianoRollTool::Pencil) {
+        p.setBrush(QColor(245, 195, 35));
+        p.setPen(Qt::black);
+        QPolygonF b;
+        b << QPointF(10, 6) << QPointF(22, 18) << QPointF(18, 22) << QPointF(6, 10);
+        p.drawPolygon(b);
+        p.setBrush(Qt::black);
+        QPolygonF tip;
+        tip << QPointF(3, 7) << QPointF(7, 3) << QPointF(2, 2);
+        p.drawPolygon(tip);
+      } else if (tool == PianoRollTool::Select) {
+        QPolygonF arr;
+        arr << QPointF(8, 6) << QPointF(8, 24) << QPointF(14, 19) << QPointF(22, 19);
+        p.setPen(QPen(Qt::white, 1.5));
+        p.setBrush(theme_.accent);
+        p.drawPolygon(arr);
+      } else if (tool == PianoRollTool::Move) {
+        p.setPen(QPen(theme_.accentHover, 2.5, Qt::SolidLine, Qt::RoundCap));
+        p.drawLine(16, 6, 16, 26);
+        p.drawLine(6, 16, 26, 16);
+        p.setPen(QPen(Qt::white, 1.2));
+        p.drawLine(16, 6, 16, 26);
+        p.drawLine(6, 16, 26, 16);
+      } else if (tool == PianoRollTool::Delete) {
+        p.setPen(QPen(QColor(235, 75, 90), 2.0));
+        p.setBrush(QColor(235, 75, 90, 80));
+        p.drawRoundedRect(QRectF(8, 10, 16, 16), 3, 3);
+        p.drawLine(6, 10, 26, 10);
+        p.drawLine(12, 6, 20, 6);
+      }
+    }
+    btn->setIcon(QIcon(px));
+    btn->setIconSize(QSize(28, 28));
+
+    const bool isCurrent = (currentTool_ == tool);
+    btn->setStyleSheet(QStringLiteral(
+        "QPushButton { background: %1; border: 1.5px solid %2; border-radius: 4px; } "
+        "QPushButton:hover { background: %3; border: 1.5px solid %4; }")
+        .arg(isCurrent ? theme_.controlBgHover.name() : theme_.controlBg.name(),
+             isCurrent ? theme_.accent.name() : theme_.border.name(),
+             theme_.controlBgHover.name(),
+             theme_.accentHover.name()));
+
+    btn->installEventFilter(this);
+    btn->setProperty("tool_desc", QString::fromStdString(akseq::loc::tr(descKey)));
+
+    QObject::connect(btn, &QPushButton::clicked, [this, tool]() {
+      if (roll_ != nullptr) roll_->setTool(tool);
+      if (onSelect_) onSelect_(tool);
+      close();
+    });
+
+    return btn;
+  };
+
+  buttonRow->addWidget(makeToolBtn(PianoRollTool::Pencil, "tool.pencil.desc"));
+  buttonRow->addWidget(makeToolBtn(PianoRollTool::Select, "tool.select.desc"));
+  buttonRow->addWidget(makeToolBtn(PianoRollTool::Move, "tool.move.desc"));
+  buttonRow->addWidget(makeToolBtn(PianoRollTool::Delete, "tool.delete.desc"));
+
+  layout->addLayout(buttonRow);
+  layout->addWidget(descLabel_);
+
+  setStyleSheet(QStringLiteral(
+      "ToolPopupWidget { background: %1; border: 1.5px solid %2; border-radius: 6px; }")
+      .arg(theme_.windowBg.name(), theme_.accent.name()));
+
+  std::string initKey = "tool.pencil.desc";
+  if (currentTool_ == PianoRollTool::Select) initKey = "tool.select.desc";
+  else if (currentTool_ == PianoRollTool::Move) initKey = "tool.move.desc";
+  else if (currentTool_ == PianoRollTool::Delete) initKey = "tool.delete.desc";
+  descLabel_->setText(QString::fromStdString(akseq::loc::tr(initKey)));
+}
+
+ToolPopupWidget::ToolPopupWidget(PianoRollView* roll, const Theme& theme, QWidget* parent)
+    : ToolPopupWidget(theme, [roll](PianoRollTool t) { if (roll != nullptr) roll->setTool(t); },
+                      roll != nullptr ? roll->currentTool() : PianoRollTool::Pencil, parent) {
+  roll_ = roll;
+}
+
+bool ToolPopupWidget::eventFilter(QObject* watched, QEvent* event) {
+  if (event->type() == QEvent::Enter) {
+    const QString desc = watched->property("tool_desc").toString();
+    if (!desc.isEmpty() && descLabel_ != nullptr) descLabel_->setText(desc);
+  }
+  return QWidget::eventFilter(watched, event);
+}
 
 PianoRollView::PianoRollView(QWidget* parent) : QAbstractScrollArea(parent) {
   setFrameShape(QFrame::NoFrame);

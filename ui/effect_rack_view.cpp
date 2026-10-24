@@ -2,6 +2,7 @@
 #include "cakewalk_zoom_widget.h"
 #include "knob.h"
 #include "lfo_picker.h"
+#include "piano_roll_view.h"
 #include "dialog_chrome.h"
 #include <QListWidget>
 #include <QMenu>
@@ -172,52 +173,6 @@ static const QCursor& getPencilCursor() {
   static const QCursor cur = makePencilCursor();
   return cur;
 }
-
-class EffectToolPopupWidget : public QWidget {
- public:
-  EffectToolPopupWidget(const Theme& theme, QWidget* parent = nullptr)
-      : QWidget(parent, Qt::Popup | Qt::FramelessWindowHint), theme_(theme) {
-    setAttribute(Qt::WA_DeleteOnClose, true);
-    setFixedSize(140, 48);
-    auto* layout = new QHBoxLayout(this);
-    layout->setContentsMargins(6, 4, 6, 4);
-    layout->setSpacing(6);
-
-    const auto makeBtn = [this, layout](const QString& text, const QString& tip) {
-      auto* btn = new QPushButton(text, this);
-      btn->setFixedSize(36, 36);
-      btn->setToolTip(tip);
-      btn->setFont(theme_.uiFont(-1, true));
-      btn->setCursor(Qt::PointingHandCursor);
-      btn->setStyleSheet(QStringLiteral(
-          "QPushButton { background: %1; color: %2; border: 1px solid %3; border-radius: 3px; font-weight: bold; }"
-          "QPushButton:hover { background: %4; color: #ffffff; }")
-          .arg(theme_.controlBg.name(), theme_.textPrimary.name(), theme_.border.name(), theme_.accent.name()));
-      layout->addWidget(btn);
-      return btn;
-    };
-
-    auto* pencilBtn = makeBtn(QStringLiteral("✎"), QStringLiteral("Pencil tool (click to insert / drag to move)"));
-    connect(pencilBtn, &QPushButton::clicked, this, &QWidget::close);
-
-    auto* eraserBtn = makeBtn(QStringLiteral("⌫"), QStringLiteral("Eraser tool (right-click node to delete)"));
-    connect(eraserBtn, &QPushButton::clicked, this, &QWidget::close);
-
-    auto* closeBtn = makeBtn(QStringLiteral("✕"), QStringLiteral("Close popup"));
-    connect(closeBtn, &QPushButton::clicked, this, &QWidget::close);
-  }
-
- protected:
-  void paintEvent(QPaintEvent* /*event*/) override {
-    QPainter p(this);
-    p.fillRect(rect(), theme_.panelBg);
-    p.setPen(QPen(theme_.borderStrong, 1.2));
-    p.drawRect(rect().adjusted(0, 0, -1, -1));
-  }
-
- private:
-  Theme theme_;
-};
 
 struct EditorField {
   std::string id;
@@ -852,6 +807,7 @@ class LaneCanvas : public QWidget {
   void setSnapToNote(bool on) { snapToNote_ = on; }
   void setGridSnapTicks(int ticks) { gridSnapTicks_ = ticks; }
   void setRackView(EffectRackView* view) { rackView_ = view; }
+  void setTool(PianoRollTool tool) { currentTool_ = tool; }
   [[nodiscard]] QString effectName(EffectKind kind) const {
     return QString::fromLatin1(akseq::edit::effectKindName(kind, family_));
   }
@@ -1185,6 +1141,7 @@ class LaneCanvas : public QWidget {
   // A switch page's left pane: name + tick/state + one sentence + a schematic of the mechanism.
   SwitchInfoPanel* switchInfo_ = nullptr;
   int selectedPoint_ = -1;
+  PianoRollTool currentTool_ = PianoRollTool::Pencil;
   // A DRAG IN FLIGHT: which node, where the button went down, and the tick the ghost line is at. The commit
   // happens on release; the model is not touched before then.
   bool dragging_ = false;
@@ -3693,7 +3650,7 @@ void LaneCanvas::mousePressEvent(QMouseEvent* event) {
   }
   const QPoint pos = event->position().toPoint();
   if (event->button() == Qt::MiddleButton) {
-    auto* popup = new EffectToolPopupWidget(theme_, this);
+    auto* popup = new ToolPopupWidget(theme_, [this](PianoRollTool t) { setTool(t); }, currentTool_, this);
     popup->move(event->globalPosition().toPoint());
     popup->show();
     return;

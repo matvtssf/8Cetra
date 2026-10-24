@@ -32,6 +32,25 @@ class CakewalkZoomWidget;
 
 enum class PianoRollTool { Pencil, Select, Move, Delete };
 
+class ToolPopupWidget : public QWidget {
+ public:
+  using ToolCallback = std::function<void(PianoRollTool)>;
+
+  ToolPopupWidget(const Theme& theme, ToolCallback onSelect,
+                  PianoRollTool currentTool = PianoRollTool::Pencil, QWidget* parent = nullptr);
+  ToolPopupWidget(class PianoRollView* roll, const Theme& theme, QWidget* parent = nullptr);
+
+ protected:
+  bool eventFilter(QObject* watched, QEvent* event) override;
+
+ private:
+  class PianoRollView* roll_ = nullptr;
+  ToolCallback onSelect_;
+  PianoRollTool currentTool_ = PianoRollTool::Pencil;
+  Theme theme_;
+  class QLabel* descLabel_ = nullptr;
+};
+
 class PianoRollView : public QAbstractScrollArea {
   Q_OBJECT
 
