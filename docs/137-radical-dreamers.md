@@ -665,8 +665,14 @@ the baseline, emulator evidence is recorded with its exact command.
 ## 8. Verification record (2026-10-24)
 
 **Commits.** `c71fce3` is the RD core (decoder/profile, headerless-cartridge module, native `rd` writer +
-supplied base, FF7/PSF conversion, registry/target policy, CMake and the four tests below). The UI wiring
-and this document are the commit on top of it on `main`. Fixtures (`RDSNES/`, `FF7PSF/`, …) are
+supplied base, FF7/PSF conversion, registry/target policy, CMake and the four tests below); `b5db112` is
+the UI wiring, this document, the STATE/86 entries and the screenshots, on top of it on `main`. Both are
+pushed. A clean detached worktree at `b5db112` was built to prove the committed snapshot itself compiles:
+its core + tests build clean, and the full tree (Qt shell included) builds clean once the other
+workstream's still-uncommitted `snescart_rom.*` files — which an earlier multi-agent commit (`0d3fcc1`)
+had already referenced from `ui/shell.cpp` without committing them — are supplied locally in that
+worktree. That HEAD-of-main break therefore predates this round's commits and belongs to that
+workstream; it is recorded here rather than papered over. Fixtures (`RDSNES/`, `FF7PSF/`, …) are
 gitignored and appear in neither commit.
 
 **Suite — build-rd (Release/Ninja, `-DAKSEQ_FIXTURE_DIR=FF7PSF`), fixtures present:** `ctest` **163/163
