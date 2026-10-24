@@ -925,6 +925,13 @@ struct NinSpcBankMaps {
     std::span<const std::uint8_t> spc, const codec::snes::NinSpcSong& song,
     NinSpcBankMaps* mapsOut, std::string* detail = nullptr);
 
+// THE N-SPC SLOT TUNING LAW (docs/132 §2.5, register-measured 2026-10-24): a slot's pitch word
+// folds into the root key that sounds the sample at natural pitch, plus residual cents. The
+// word's product with the driver's $0217 constant crossing the S-DSP's 14-bit ceiling wraps ONE
+// octave on the cartridge (ActRaiser 1 word $07A8: root 48.00 measured, unwrapped law 59.98) —
+// the wrap VGMTrans's own unwrap mismeasures at the boundary.
+[[nodiscard]] bool ninSpcTuningForScale(std::uint16_t pitchScale, int& rootKey, int& fineCents);
+
 // THE SUZUKI BANK, from a decoded snapshot (docs/134 sections 4 and 7).
 //
 // One articulation per VALID melodic program (0..0x7F, the probe's tables — SRCN, the ADSR
