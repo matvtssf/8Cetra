@@ -23,11 +23,37 @@
 // S-DSP's signed 16-bit sample scale; the class converts from the normalised float the chip layer uses at
 // its two edges only.
 //
-// THE SAMPLE RATE. The S-DSP's echo runs at 32 kHz, while this project renders at the host rate (44.1 or
-// 48 kHz). Like `spu_reverb.h` the unit therefore keeps a FRACTIONAL STEP ACCUMULATOR: host samples are
-// box-averaged into one 32 kHz input sample and one DSP step runs per accumulated step, and the wet return
-// is a zero-order hold between steps (which is what the hardware does with its 32 kHz output too). There
-// is no allocation in `process()`: the delay line is sized once by `configure()`.
+// THE SAMPLE RATE, AND WHY THE CONVERSION IS BAND-LIMITED IN BOTH QUALITY MODES.
+//
+// The S-DSP member runs at 32 kHz; this project's output runs at the host rate (44.1 or 48 kHz - the
+// Preferences quality setting never changes that rate). The first version of this unit converted the two
+// ways naively: the host samples that arrived between steps were BOX-AVERAGED into one 32 kHz input sample,
+// and the wet return was ZERO-ORDER HELD between steps. Both alias. The box average is not a low-pass, so
+// bright material above 16 kHz folded back into the echo send; the hold put an image of every tail
+// component at 32000-f, and for the 10..16 kHz part of a tail that image lands inside the audible band.
+// The PS1 reverb in `spu_reverb.h` had already been given a windowed-sinc reconstruction for exactly this
+// reason; the user's report of 2026-10-24 ("the reverb sounds really nice ... make the SNES echo not alias
+// in normal and high quality modes") is the same complaint about the S-DSP side.
+//
+// The conversion is therefore BAND-LIMITED IN BOTH QUALITY MODES, deliberately. This is an effect, not an
+// emulation target, and the user asked for high-quality versions of what exists rather than a reproduction
+// of the console's own resampling. Host samples go through a 65-tap windowed-sinc low-pass (cutoff 16 kHz,
+// the S-DSP's Nyquist) and the step input is taken at the exact fractional host position, so nothing above
+// 16 kHz folds into the echo; the wet return is reconstructed with a 49-tap windowed-sinc kernel at the
+// exact fractional step position instead of being held, so the 32 kHz images are removed. Both kernels are
+// polyphase tables built by `spu_sinc.h`'s own code (256 phases, linear interpolation between adjacent
+// rows), and both are unity-DC, so the echo's level is the hardware's. `Faithful`/`High` still selects the
+// VOICE interpolation and the PS1 reverb's own reconstruction; it does not make the echo alias.
+//
+// AT A 32 kHz HOST RATE THERE IS NOTHING TO CONVERT: the unit then runs sample-for-sample the hardware
+// arithmetic in this class, which is why every sample-exact test uses `configure(..., 32000.0)` and stays
+// exact. The 32 kHz S-DSP arithmetic itself is never approximated at any rate.
+//
+// THE LATENCY is the conversion kernels' own group delay, H_in + H_out * (hostRate / 32000) host samples:
+// 65 host samples = 1.47 ms at 44.1 kHz (32 host samples for the input kernel plus 24 DSP steps for the
+// output kernel), and 0 at 32 kHz. It is a fixed delay on the wet return only, below 2% of the shortest
+// EDL the S-DSP offers (16 ms), and `wetDelayHostSamples()` reports it. There is no allocation in
+// `process()`: the delay line, the ring histories and the kernels are all sized once by `configure()`.
 //
 // WHAT IT IS NOT. It is not a reimplementation of the S-DSP as a whole: the voices are rendered by the
 // PlayStation-shaped engine and only the echo send is taken from the mix, exactly as the PS1 reverb path
@@ -53,6 +79,28 @@ inline constexpr double kSnesEchoRate = 32000.0;
 inline constexpr std::size_t kSnesEchoSamplesPerEdl = 512;
 inline constexpr std::size_t kSnesEchoMaxEdl = 15;
 inline constexpr std::size_t kSnesEchoFirTaps = 8;
+
+// THE HOST-RATE CONVERSION KERNELS. Both are odd-length, symmetric, Blackman-windowed sincs (the same
+// kernel `spu_sinc.h` builds for the voices and the PS1 reverb), held as Q20 polyphase tables.
+//
+//   * input: 65 taps at the HOST rate, cut off at 16 kHz (the S-DSP's Nyquist), so the decimation to
+//     32 kHz cannot fold anything above the echo unit's band. 65 taps put the stopband edge at about
+//     18 kHz at 44.1 kHz; the Blackman window's sidelobe floor is about -58 dB, which is the suppression a
+//     component in that stopband receives (measured on 19 kHz: 59 dB below the passband at 44.1 kHz).
+//   * output: 49 taps at the 32 kHz STEP rate, the plain reconstruction kernel for a 16 kHz-band signal.
+//     49 taps put its stopband edge at about 18 kHz, so every 32 kHz image of the 10..14 kHz part of a
+//     tail sits on the same -58 dB floor while the audible band stays flat (measured on a 12 kHz tail's
+//     20 kHz image: 57 dB below the tone at 44.1 kHz, against 4.8 dB for the old hold).
+//
+// Twenty-four output taps either side is the fixed reconstruction delay; thirty-two input taps either side
+// is what makes the input kernel causal at a host rate. See the class comment for the resulting latency.
+inline constexpr unsigned kSnesEchoSincPhases = 256;
+inline constexpr std::size_t kSnesEchoInputTaps = 65;
+inline constexpr std::size_t kSnesEchoInputHalf = 32;
+inline constexpr std::size_t kSnesEchoOutputTaps = 49;
+inline constexpr std::size_t kSnesEchoOutputHalf = 24;
+static_assert(kSnesEchoInputTaps == kSnesEchoInputHalf * 2 + 1, "an odd input kernel is symmetric");
+static_assert(kSnesEchoOutputTaps == kSnesEchoOutputHalf * 2 + 1, "an odd output kernel is symmetric");
 
 // THE S-DSP ECHO UNIT. Configure it once from `Sequence::snesEcho`; call `process` once per output frame.
 class SnesEcho {
@@ -99,10 +147,27 @@ class SnesEcho {
   [[nodiscard]] std::uint64_t processedSteps() const noexcept { return processedSteps_; }
   [[nodiscard]] std::uint64_t audibleSteps() const noexcept { return audibleSteps_; }
 
+  // THE HOST-RATE CONVERSION, and its latency in host samples. `hostRateConverted()` is false when the
+  // host rate IS 32 kHz (or when the unit is absent), i.e. when the class is running the hardware path
+  // sample for sample. `wetDelayHostSamples()` is the fixed delay the two conversion kernels put on the
+  // wet return, on top of EDL's own delay; a check uses it to locate the delayed copy without hard-coding
+  // the kernel lengths. Both are diagnostic readings, not audio-path branches.
+  [[nodiscard]] bool hostRateConverted() const noexcept { return hostRateConverted_; }
+  [[nodiscard]] std::size_t wetDelayHostSamples() const noexcept;
+
  private:
   // One 32 kHz step: FIR over the last eight echo-buffer reads, wet output, feedback write.
   void step(std::int32_t voiceLeft, std::int32_t voiceRight) noexcept;
   [[nodiscard]] std::int32_t firSum(const std::array<std::int16_t, kSnesEchoFirTaps>& history) const noexcept;
+
+  // HOST-RATE CONVERSION (used only when `hostRateConverted_`). The two helpers are the only float math
+  // in the unit: `resampledInput` is one band-limited input value at a fractional host position, and
+  // `reconstructedWet` is the wet return at a fractional step position. Both read the polyphase kernels
+  // built by `configure`; neither allocates.
+  [[nodiscard]] double resampledInput(const std::array<double, kSnesEchoInputTaps>& history,
+                                      std::uint64_t newestHostIndex, double stepTime) const noexcept;
+  [[nodiscard]] std::int32_t reconstructedWet(
+      const std::array<std::int16_t, kSnesEchoOutputTaps>& history, double phase) const noexcept;
 
   // The echo RAM delay line, one value per 32 kHz sample and per side, sized to EDL*512 by `configure`
   // (minimum one sample: EDL=0 is the hardware's documented errata case, not a division by zero).
@@ -133,13 +198,30 @@ class SnesEcho {
   std::uint64_t processedSteps_ = 0;
   std::uint64_t audibleSteps_ = 0;
 
-  // Host rate -> 32 kHz: one step per accumulated unit, and the box average of the host samples that
-  // arrived since the previous step.
+  // Host rate -> 32 kHz. `stepIncrement_` is host samples per DSP step, `nextStepTime_` the time (in host
+  // samples from the first frame) of the next step to run. When `hostRateConverted_` is true the polyphase
+  // kernels and ring histories below are populated; when it is false the unit steps once per frame with
+  // the current host sample, exactly as the hardware does at 32 kHz.
   double stepIncrement_ = 1.0;
-  double stepAccumulator_ = 0.0;
-  double inputSumLeft_ = 0.0;
-  double inputSumRight_ = 0.0;
-  std::size_t inputCount_ = 0;
+  double inverseIncrement_ = 1.0;
+  double nextStepTime_ = 0.0;
+  std::uint64_t hostFrames_ = 0;  // host frames pushed; the current frame's index is this - 1
+  std::uint64_t nextStep_ = 0;    // 32 kHz steps run so far, i.e. the index of the next one
+  bool hostRateConverted_ = false;
+
+  // THE TWO Q20 POLYPHASE KERNELS, row-major (phase x tap). Empty when the unit is absent or the host rate
+  // is exactly 32 kHz, so a PlayStation song and a sample-exact test pay nothing for them.
+  std::vector<std::int32_t> inputKernel_;
+  std::vector<std::int32_t> outputKernel_;
+
+  // The host-input history (counts) and the wet history, both circular. `inputWrite_`/`wetWrite_` are the
+  // next slots to write, so the oldest retained value of either ring is at its write slot.
+  std::array<double, kSnesEchoInputTaps> inputHistoryLeft_{};
+  std::array<double, kSnesEchoInputTaps> inputHistoryRight_{};
+  std::size_t inputWrite_ = 0;
+  std::array<std::int16_t, kSnesEchoOutputTaps> wetHistoryLeft_{};
+  std::array<std::int16_t, kSnesEchoOutputTaps> wetHistoryRight_{};
+  std::size_t wetWrite_ = 0;
 
   std::int16_t wetLeft_ = 0;
   std::int16_t wetRight_ = 0;

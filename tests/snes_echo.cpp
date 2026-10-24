@@ -23,14 +23,21 @@
 //   [7] EVOL=0 silences the wet path, and FLG's write-enable false does too - with an EVOL=127 control
 //       beside each, so neither check can pass because the processor was bypassed.
 //   [8] 44.1 kHz HOST RATE: the 32 kHz unit is stepped fractionally, so the same EDL must appear at
-//       2560 * 44100/32000 = 3528 host samples.
+//       2560 * 44100/32000 = 3528 host samples, plus the band-limited conversion's documented group delay.
 //   [9] PLAYER-LEVEL: a synthetic Sequence with `snesEcho.present` must render DIFFERENTLY from the same
 //       song without it (echo tail after the note-off, decaying), while an EVOL=0 or FLG-disabled model
 //       must render byte-identically to no effect at all. That last pair is the negative control for
 //       "the processor was bypassed / the wrong thing was switched on".
+//   [11] INPUT ANTI-ALIASING: at 44.1 and 48 kHz a 19 kHz send must NOT fold to 13 kHz. The first version
+//       of the unit box-averaged host samples into 32 kHz, which let a bright send alias straight into the
+//       echo; the band-limited decimation must put that fold far below the passband, while an 8 kHz control
+//       passes at the unit's own level. A regression to the box average fails the fold threshold.
+//   [12] WET RECONSTRUCTION: at 44.1 and 48 kHz a 12 kHz tail must NOT carry a 20 kHz image. The old
+//       zero-order hold put one there at about -4 dB relative to the tone; the sinc reconstruction must put
+//       it below -40 dB, and the 12 kHz component itself must stay at the unit's own level.
 //
 // The arithmetic and its sources are documented in `core/include/akseq/chip/snes_echo.h`. Fixture-free:
-// the sequence in [9] is hand-built, and every other check is a synthetic impulse.
+// the sequence in [9] is hand-built, and every other check is a synthetic impulse or sine.
 
 #include "akseq/chip/snes_echo.h"
 #include "akseq/codec/snes/akao_snes_v1.h"
@@ -155,6 +162,59 @@ double pcmRms(const std::vector<std::int16_t>& pcm, std::size_t frameBegin, std:
   return n == 0 ? 0.0 : std::sqrt(sum / static_cast<double>(n));
 }
 
+// ---- the host-rate conversion measurements ([11] and [12]) ------------------------------------
+constexpr double kPi = 3.14159265358979323846;
+
+// Feed a steady sine through the unit at a host rate and return the WET output after `skip` frames (the
+// delay line, the conversion kernels and the reconstruction all have to fill first).
+std::vector<float> steadyWet(SnesEcho& echo, double hz, double amplitude, double hostRate,
+                             std::size_t frames, std::size_t skip) {
+  std::vector<float> wet;
+  if (frames > skip) wet.reserve(frames - skip);
+  for (std::size_t f = 0; f < frames; ++f) {
+    const float in = static_cast<float>(
+        amplitude * std::sin(2.0 * kPi * hz * static_cast<double>(f) / hostRate));
+    float left = 0.0f;
+    float right = 0.0f;
+    echo.process(in, in, &left, &right);
+    if (f >= skip) wet.push_back(left);
+  }
+  return wet;
+}
+
+double rmsOf(const std::vector<float>& values) {
+  if (values.empty()) return 0.0;
+  double sum = 0.0;
+  for (const float v : values) sum += static_cast<double>(v) * static_cast<double>(v);
+  return std::sqrt(sum / static_cast<double>(values.size()));
+}
+
+// One Goertzel bin, normalised so a unit-amplitude sine at `cyclesPerSample` reads 1.0. Enough to ask
+// "is there energy at the frequency the fold/image lands on, and how much" without a library.
+double binMagnitude(const std::vector<float>& samples, double cyclesPerSample) {
+  if (samples.empty()) return 0.0;
+  const double omega = 2.0 * kPi * cyclesPerSample;
+  const double coeff = 2.0 * std::cos(omega);
+  double s1 = 0.0;
+  double s2 = 0.0;
+  for (const float v : samples) {
+    const double s0 = static_cast<double>(v) + coeff * s1 - s2;
+    s2 = s1;
+    s1 = s0;
+  }
+  const double real = s1 - s2 * std::cos(omega);
+  const double imag = s2 * std::sin(omega);
+  return std::sqrt(real * real + imag * imag) * 2.0 / static_cast<double>(samples.size());
+}
+
+std::size_t argmaxAbs(const std::vector<float>& values) {
+  std::size_t best = 0;
+  for (std::size_t i = 1; i < values.size(); ++i) {
+    if (std::fabs(values[i]) > std::fabs(values[best])) best = i;
+  }
+  return best;
+}
+
 // ---- the Player-level sequence ----------------------------------------------------------------
 // One track that turns its own echo send on (`0xC2` is the SNES converters' spelling of `$EA`) and plays
 // four short notes. 48 ticks per quarter, one tick per 1/96 s at the default 120 BPM: the song's last
@@ -199,9 +259,10 @@ Sequence echoSequence(const SnesEchoState& state) {
   return seq;
 }
 
-std::vector<std::int16_t> renderPcm(const Sequence& seq, std::size_t frames) {
+std::vector<std::int16_t> renderPcm(const Sequence& seq, std::size_t frames,
+                                    double sampleRate = kDspRate) {
   akseq::play::PlayerOptions options;
-  options.sampleRate = static_cast<unsigned>(kDspRate);  // the S-DSP's own rate keeps the echo steps exact
+  options.sampleRate = static_cast<unsigned>(sampleRate);  // the DSP's rate keeps the echo steps exact
   options.playbackSeconds = 0.0;
   options.fadeSeconds = 0.0;
   akseq::play::Player player(seq, options);
@@ -405,15 +466,41 @@ int main() {
 
   std::printf("[8] the 32 kHz unit is stepped at the host rate\n");
   {
+    // AT 44.1 kHz the unit converts, so the echo carries the conversion's own group delay on top of EDL.
+    // The delay is measured at the impulse peak (the leading edge appears earlier because the input kernel
+    // is symmetric), which is why `wetDelayHostSamples()` exists rather than a hard-coded kernel length.
     SnesEcho echo;
     check(echo.configure(echoState(5, 0, 127, oneTap(7)), 44100.0), "configure() at 44.1 kHz");
     check(echo.delaySamples() == 5 * kEdlSamples, "the DSP-side delay is still 2560 samples");
-    const std::size_t expected = static_cast<std::size_t>(5.0 * kEdlSamples * 44100.0 / kDspRate + 0.5);
-    const std::vector<float> wet = impulseResponse(echo, 0.5f, expected + 100);
+    check(echo.hostRateConverted(), "44.1 kHz takes the band-limited conversion path");
+    check(echo.wetDelayHostSamples() > 40 && echo.wetDelayHostSamples() < 100,
+          "the reported conversion delay is tens of host samples, got " +
+              std::to_string(echo.wetDelayHostSamples()));
+    const double increment = 44100.0 / kDspRate;  // host samples per DSP step
+    const std::size_t delayed = static_cast<std::size_t>(5.0 * kEdlSamples * increment + 0.5);
+    const std::vector<float> wet = impulseResponse(echo, 0.5f, delayed + 400);
+    const std::size_t peak = argmaxAbs(wet);
+    const std::size_t expectedPeak = delayed + echo.wetDelayHostSamples();
+    check(peak + 4 >= expectedPeak && peak <= expectedPeak + 4,
+          "80 ms of DSP delay appears at " + std::to_string(expectedPeak) +
+              " host samples (peak), got " + std::to_string(peak));
+    // The leading edge cannot precede the EDL delay itself, and with the input kernel's half-length it
+    // starts about H_in host samples after the nominal EDL position.
     const std::size_t first = firstNonZero(wet);
-    check(first + 3 >= expected && first <= expected + 3,
-          "80 ms of DSP delay appears at " + std::to_string(expected) +
+    const std::size_t expectedFirst = delayed + akseq::chip::kSnesEchoInputHalf;
+    check(first + 3 >= expectedFirst && first <= expectedFirst + 3,
+          "the echo's leading edge is at " + std::to_string(expectedFirst) +
               " host samples, got " + std::to_string(first));
+
+    // AT 32 kHz there is no conversion and no latency: the class runs the hardware arithmetic. This is
+    // the control that keeps every sample-exact check above on the exact path.
+    SnesEcho exact;
+    check(exact.configure(echoState(5, 0, 127, oneTap(7)), kDspRate), "configure() at 32 kHz");
+    check(!exact.hostRateConverted(), "32 kHz is the exact hardware path, not the conversion");
+    check(exact.wetDelayHostSamples() == 0, "the exact path has no conversion delay");
+    const std::vector<float> exactWet = impulseResponse(exact, 0.5f, exact.delaySamples() + 64);
+    check(firstNonZero(exactWet) == exact.delaySamples(),
+          "at 32 kHz the first wet sample is still exactly EDL*512");
   }
 
   std::printf("[9] Player: the model field ALONE switches the S-DSP echo on\n");
@@ -538,6 +625,100 @@ int main() {
       std::printf("  FF5 fixture unavailable: the snapshot half of [10] is skipped, the rest of this "
                   "test never skips\n");
     }
+  }
+
+  std::printf("[11] the host-rate input is anti-aliased: 19 kHz cannot fold to 13 kHz\n");
+  {
+    // A 19 kHz component in the echo send is above the S-DSP's 16 kHz Nyquist. Decimating to 32 kHz folds
+    // it to |32000 - 19000| = 13 kHz. The old box average let that fold through at almost the passband
+    // level - MEASURED from the old algorithm: 0.9 dB below an 8 kHz control at 44.1 kHz and 2.1 dB below
+    // at 48 kHz, because a step that received a single host sample passed the alias at unity. The
+    // band-limited input kernel must put it more than 45 dB below the control (Blackman's -58 dB
+    // sidelobe floor is what the kernel can reach, and 48 kHz has less room in the transition).
+    constexpr std::size_t kFrames = 30000;
+    constexpr std::size_t kSkip = 12000;
+    const auto wetRms = [](double hostRate, double hz) {
+      SnesEcho echo;
+      const bool ok = echo.configure(echoState(2, 0, 127, oneTap(7)), hostRate);
+      check(ok, "configure() for the anti-alias check");
+      return rmsOf(steadyWet(echo, hz, 0.5, hostRate, kFrames, kSkip));
+    };
+    for (const double rate : {44100.0, 48000.0}) {
+      const double pass = wetRms(rate, 8000.0);
+      const double fold = wetRms(rate, 19000.0);
+      std::printf("  at %.0f Hz: 8 kHz control rms %.4f; 19 kHz fold rms %.6f (%.1f dB below control)\n",
+                  rate, pass, fold,
+                  20.0 * std::log10(std::max(pass, 1.0e-12) / std::max(fold, 1.0e-12)));
+      check(pass > 0.30 && pass < 0.40,
+            "the 8 kHz control passes at the unit's own level (" + std::to_string(pass) + ")");
+      check(fold < pass * 0.0056,
+            "the 19 kHz fold is more than 45 dB below the passband control, got " +
+                std::to_string(fold));
+    }
+  }
+
+  std::printf("[12] the wet return is reconstructed: no 20 kHz image of a 12 kHz tail\n");
+  {
+    // The old zero-order hold emitted each 32 kHz wet value for one or two host samples, which put an
+    // image of a 12 kHz component at 20 kHz at -4.8 dB relative to the tone (measured from the old
+    // algorithm). The sinc reconstruction must put that image more than 40 dB down while leaving the
+    // 12 kHz component itself at unity.
+    constexpr std::size_t kFrames = 30000;
+    constexpr std::size_t kSkip = 12000;
+    for (const double rate : {44100.0, 48000.0}) {
+      SnesEcho echo;
+      check(echo.configure(echoState(2, 0, 127, oneTap(7)), rate),
+            "configure() for the wet-reconstruction check");
+      const std::vector<float> wet = steadyWet(echo, 12000.0, 0.5, rate, kFrames, kSkip);
+      const double signal = binMagnitude(wet, 12000.0 / rate);
+      const double image = binMagnitude(wet, (kDspRate - 12000.0) / rate);
+      const double imageDb =
+          20.0 * std::log10(std::max(image, 1.0e-12) / std::max(signal, 1.0e-12));
+      std::printf("  at %.0f Hz: 12 kHz tail %.4f, 20 kHz image %.6f (%.1f dB)\n", rate, signal,
+                  image, imageDb);
+      check(signal > 0.30, "the 12 kHz tail passes at the unit's own level (" +
+                               std::to_string(signal) + ")");
+      check(imageDb < -40.0,
+            "the 20 kHz image is more than 40 dB down, got " + std::to_string(imageDb) + " dB");
+    }
+  }
+
+  std::printf("[13] Player at 44.1 kHz: the converted echo is audible, decays, and the dry path stays\n");
+  {
+    // The unit's own checks above are synthetic; this is the integration one. At 44.1 kHz the Player
+    // renders through the band-limited conversion, so the echo must still be present, positive on the
+    // peak, and decaying after the notes - a conversion that accidentally returns zeros would pass all
+    // the arithmetic checks above and fail this.
+    const std::size_t frames = static_cast<std::size_t>(44100.0) * 2;
+    SnesEchoState state = echoState(5, 90, 127, oneTap(7));
+    const std::vector<std::int16_t> dry = renderPcm(echoSequence(SnesEchoState{}), frames, 44100.0);
+    const std::vector<std::int16_t> echo = renderPcm(echoSequence(state), frames, 44100.0);
+    check(peakPcm(dry) > 1000, "the 44.1 kHz dry reference is audible (peak " +
+                                   std::to_string(peakPcm(dry)) + ")");
+    check(differingSamples(dry, echo) > 1000,
+          "the 44.1 kHz echo render differs from the same song without the model (" +
+              std::to_string(differingSamples(dry, echo)) + " differing samples)");
+    check(peakPcm(echo) > peakPcm(dry) * 13 / 10,
+          "the converted echo raises the render's peak (" + std::to_string(peakPcm(echo)) +
+              " against " + std::to_string(peakPcm(dry)) + ")");
+    const auto diffWindowRms = [&](std::size_t begin, std::size_t end) {
+      double sum = 0.0;
+      std::size_t n = 0;
+      for (std::size_t frame = begin; frame < end && frame * 2 + 1 < echo.size(); ++frame) {
+        const double l = (static_cast<double>(echo[frame * 2]) - dry[frame * 2]) / 32768.0;
+        const double r =
+            (static_cast<double>(echo[frame * 2 + 1]) - dry[frame * 2 + 1]) / 32768.0;
+        sum += l * l + r * r;
+        n += 2;
+      }
+      return n == 0 ? 0.0 : std::sqrt(sum / static_cast<double>(n));
+    };
+    const double early = diffWindowRms(44100 + 1000, 44100 + 3000);  // 1.02..1.07 s
+    const double late = diffWindowRms(44100 + 6000, 44100 + 8000);   // 1.14..1.18 s
+    std::printf("  44.1 kHz echo tail: early %.5f, late %.5f\n", early, late);
+    check(late < early, "the 44.1 kHz echo tail decays (" + std::to_string(late) + " below " +
+                            std::to_string(early) + ")");
+    check(late > 0.0005, "the 44.1 kHz tail is still measurable, got " + std::to_string(late));
   }
 
   std::printf("\nchecks: %d passed, %d failed\n", g_checks - g_failures, g_failures);

@@ -70,6 +70,11 @@ using codec::akao::Sequence;
 // against an analytic signal and prints the figure — and it can render for ever without the accumulated
 // hiss of a hardware-faithful pass. What it does NOT do is invent detail: the source is still 4-bit
 // ADPCM at 44.1 kHz, and a High render is that data heard through a proper filter.
+//
+// THE S-DSP ECHO IS BAND-LIMITED IN BOTH MODES and is the one deliberate exception to the paragraph
+// above: `chip::SnesEcho` converts its 32 kHz I/O with windowed-sinc kernels whichever quality is
+// selected, because the user's ask (2026-10-24) was that the echo never alias in Normal or High. Its
+// 32 kHz arithmetic is untouched; only the host-rate conversion is filtered (see snes_echo.h).
 enum class RenderQuality { Faithful = 0, High = 1 };
 
 // WHAT HAPPENS WHEN A NOTE ASKS FOR A PITCH REGISTER ABOVE THE CHIP'S 4x UNITY. The user's rule

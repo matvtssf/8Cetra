@@ -1,8 +1,11 @@
 // Akao Sequencer — the S-DSP echo arithmetic. See `snes_echo.h` for the sources and the units.
 #include "akseq/chip/snes_echo.h"
 
+#include "akseq/chip/spu_sinc.h"
+
 #include <algorithm>
 #include <cmath>
+#include <memory>
 
 namespace akseq::chip {
 namespace {
@@ -18,10 +21,68 @@ namespace {
 // this range (docs/31 section 5.3), so this is the inverse of their scale.
 constexpr std::int64_t kModelFullWetDepth = 10240;
 
+// THE HOST-RATE KERNELS ARE THE SAME WINDOWED SINCS `spu_sinc.h` BUILDS for the voices and the PS1
+// reverb. `SincTable` is compile-time sized, so each kernel is built here and flattened into a flat
+// row-major vector the unit owns; keeping the table types local to this file keeps `spu_sinc.h` out of the
+// public header. `flattenKernel` is the only bridge, and it copies the coefficients verbatim.
+using InputSincTable = spu::SincTable<kSnesEchoSincPhases, kSnesEchoInputTaps, kSnesEchoInputHalf>;
+using OutputSincTable = spu::SincTable<kSnesEchoSincPhases, kSnesEchoOutputTaps, kSnesEchoOutputHalf>;
+
+template <typename Table>
+void flattenKernel(const Table& table, std::size_t taps, std::vector<std::int32_t>& out) {
+  out.resize(static_cast<std::size_t>(kSnesEchoSincPhases) * taps);
+  for (unsigned phase = 0; phase < kSnesEchoSincPhases; ++phase) {
+    for (std::size_t tap = 0; tap < taps; ++tap) {
+      out[static_cast<std::size_t>(phase) * taps + tap] = table.rows[phase][tap];
+    }
+  }
+}
+
+// SPLITTING A FRACTIONAL POSITION over a polyphase table: row `position * rows` truncated, the next row
+// (wrapping to zero: the table is one period of the kernel), and the blend between them. Linear
+// interpolation of adjacent rows is accurate to about -100 dB at 256 phases, well below the kernels' own
+// stopband, and it keeps the DC gain exact because BOTH rows sum to the scale factor.
+struct PhaseSplit {
+  unsigned row0;
+  unsigned row1;
+  double blend;
+};
+
+[[nodiscard]] PhaseSplit splitPhase(double phase, unsigned rows) noexcept {
+  const double position = std::clamp(phase, 0.0, 1.0) * static_cast<double>(rows);
+  unsigned row = static_cast<unsigned>(position);
+  if (row >= rows) row = rows - 1;  // clamps the exact 1.0 case onto the last row's blend into row 0
+  PhaseSplit split;
+  split.row0 = row;
+  split.row1 = (row + 1) % rows;
+  split.blend = position - static_cast<double>(row);
+  return split;
+}
+
 }  // namespace
 
 bool SnesEcho::configure(const codec::akao::SnesEchoState& state, double sampleRate) noexcept {
   present_ = state.present;
+
+  // The conversion state is reset whatever the presence answer: an absent unit (every PlayStation song)
+  // must leave no kernel allocated and no history that a later re-configure could read.
+  hostRateConverted_ = false;
+  stepIncrement_ = 1.0;
+  inverseIncrement_ = 1.0;
+  nextStepTime_ = 0.0;
+  hostFrames_ = 0;
+  nextStep_ = 0;
+  inputKernel_.clear();
+  outputKernel_.clear();
+  inputHistoryLeft_.fill(0.0);
+  inputHistoryRight_.fill(0.0);
+  inputWrite_ = 0;
+  wetHistoryLeft_.fill(0);
+  wetHistoryRight_.fill(0);
+  wetWrite_ = 0;
+  wetLeft_ = 0;
+  wetRight_ = 0;
+
   if (!present_) {
     delayLeft_.clear();
     delayRight_.clear();
@@ -35,13 +96,6 @@ bool SnesEcho::configure(const codec::akao::SnesEchoState& state, double sampleR
     volume_ = 0;
     initialVolume_ = 0;
     enabled_ = false;
-    stepIncrement_ = 1.0;
-    stepAccumulator_ = 0.0;
-    inputSumLeft_ = 0.0;
-    inputSumRight_ = 0.0;
-    inputCount_ = 0;
-    wetLeft_ = 0;
-    wetRight_ = 0;
     return false;
   }
   // EDL is the delay in 16 ms units, and the buffer length is EDL x 512 samples at the S-DSP's 32 kHz.
@@ -62,15 +116,26 @@ bool SnesEcho::configure(const codec::akao::SnesEchoState& state, double sampleR
   volume_ = signedRegister(state.volume);
   initialVolume_ = volume_;
   enabled_ = state.enabled;
-  // 32 kHz divided by the host rate: one step per accumulated unit. A host rate below 32 kHz steps more
-  // than once per frame, which the while-loop in `process` handles.
-  stepIncrement_ = kSnesEchoRate / (sampleRate > 0.0 ? sampleRate : kSnesEchoRate);
-  stepAccumulator_ = 0.0;
-  inputSumLeft_ = 0.0;
-  inputSumRight_ = 0.0;
-  inputCount_ = 0;
-  wetLeft_ = 0;
-  wetRight_ = 0;
+
+  // HOST RATE -> 32 kHz. `stepIncrement_` is how many host samples one DSP step spans (hostRate/32000),
+  // `inverseIncrement_` its reciprocal (steps per host sample). At exactly 32 kHz there is nothing to
+  // convert and the hardware path (one step per frame with the current sample) is the exact one.
+  const double rate = sampleRate > 0.0 ? sampleRate : kSnesEchoRate;
+  stepIncrement_ = rate / kSnesEchoRate;
+  inverseIncrement_ = kSnesEchoRate / rate;
+  hostRateConverted_ = std::fabs(rate - kSnesEchoRate) > 1.0e-9;
+  if (hostRateConverted_) {
+    // The input kernel's cutoff must be the S-DSP's Nyquist (16 kHz). Above 32 kHz that means stretching
+    // the plain reconstruction kernel by hostRate/32000; below 32 kHz no anti-alias filter can invent
+    // band the host samples do not carry, so the plain kernel is the widest correct one.
+    const double stretch = rate > kSnesEchoRate ? rate / kSnesEchoRate : 1.0;
+    auto inputTable = std::make_unique<InputSincTable>();
+    inputTable->build(stretch, spu::kSincScale);
+    flattenKernel(*inputTable, kSnesEchoInputTaps, inputKernel_);
+    auto outputTable = std::make_unique<OutputSincTable>();
+    outputTable->build(1.0, spu::kSincScale);
+    flattenKernel(*outputTable, kSnesEchoOutputTaps, outputKernel_);
+  }
   return true;
 }
 
@@ -87,6 +152,13 @@ void SnesEcho::setVolumeFromDepth(std::uint16_t depth) noexcept {
   volume_ = static_cast<std::int32_t>(std::clamp<std::int64_t>(scaled, 0, 127));
 }
 
+std::size_t SnesEcho::wetDelayHostSamples() const noexcept {
+  if (!hostRateConverted_) return 0;
+  const double delay = static_cast<double>(kSnesEchoInputHalf) +
+                       static_cast<double>(kSnesEchoOutputHalf) * stepIncrement_;
+  return static_cast<std::size_t>(std::lround(delay));
+}
+
 void SnesEcho::reset() noexcept {
   std::fill(delayLeft_.begin(), delayLeft_.end(), static_cast<std::int16_t>(0));
   std::fill(delayRight_.begin(), delayRight_.end(), static_cast<std::int16_t>(0));
@@ -97,12 +169,76 @@ void SnesEcho::reset() noexcept {
   // Back to the song's opening EVOL: an in-song EchoVolume cue re-applies its own value when the cue
   // stream is replayed, exactly like the PS1 path's setDepth.
   volume_ = initialVolume_;
-  stepAccumulator_ = 0.0;
-  inputSumLeft_ = 0.0;
-  inputSumRight_ = 0.0;
-  inputCount_ = 0;
   wetLeft_ = 0;
   wetRight_ = 0;
+  // The conversion's clocks and histories restart with the song; the kernels themselves are immutable and
+  // stay allocated.
+  hostFrames_ = 0;
+  nextStep_ = 0;
+  nextStepTime_ = 0.0;
+  inputHistoryLeft_.fill(0.0);
+  inputHistoryRight_.fill(0.0);
+  inputWrite_ = 0;
+  wetHistoryLeft_.fill(0);
+  wetHistoryRight_.fill(0);
+  wetWrite_ = 0;
+}
+
+double SnesEcho::resampledInput(const std::array<double, kSnesEchoInputTaps>& history,
+                                std::uint64_t newestHostIndex, double stepTime) const noexcept {
+  // Tap t multiplies the host sample at `floor(stepTime) - H_in + t`, i.e. the window is centred on the
+  // step's own time. `newestHostIndex` is the newest sample the caller has pushed, and the scheduler only
+  // runs a step when the whole window exists, so the two bounds below are guards against the opening
+  // frames rather than against a caller error.
+  const double base = std::floor(stepTime);
+  const auto first = static_cast<std::int64_t>(base) - static_cast<std::int64_t>(kSnesEchoInputHalf);
+  std::array<double, kSnesEchoInputTaps> window{};
+  for (std::size_t tap = 0; tap < kSnesEchoInputTaps; ++tap) {
+    const auto index = first + static_cast<std::int64_t>(tap);
+    if (index < 0 || static_cast<std::uint64_t>(index) > newestHostIndex) continue;
+    const std::uint64_t distance = newestHostIndex - static_cast<std::uint64_t>(index);
+    const std::size_t slot = (inputWrite_ + kSnesEchoInputTaps - 1 -
+                              (distance % kSnesEchoInputTaps)) % kSnesEchoInputTaps;
+    window[tap] = history[slot];
+  }
+  const PhaseSplit split = splitPhase(stepTime - base, kSnesEchoSincPhases);
+  const std::int32_t* row0 =
+      &inputKernel_[static_cast<std::size_t>(split.row0) * kSnesEchoInputTaps];
+  const std::int32_t* row1 =
+      &inputKernel_[static_cast<std::size_t>(split.row1) * kSnesEchoInputTaps];
+  double acc0 = 0.0;
+  double acc1 = 0.0;
+  for (std::size_t tap = 0; tap < kSnesEchoInputTaps; ++tap) {
+    acc0 += window[tap] * static_cast<double>(row0[tap]);
+    acc1 += window[tap] * static_cast<double>(row1[tap]);
+  }
+  return (acc0 + (acc1 - acc0) * split.blend) / static_cast<double>(spu::kSincScale);
+}
+
+std::int32_t SnesEcho::reconstructedWet(
+    const std::array<std::int16_t, kSnesEchoOutputTaps>& history, double phase) const noexcept {
+  // The window is the wet ring in time order: `wetWrite_` is the slot the next step overwrites, i.e. the
+  // oldest of the 49 retained steps, so `(wetWrite_ + t)` is the oldest-first window the kernel expects.
+  const PhaseSplit split = splitPhase(phase, kSnesEchoSincPhases);
+  const std::int32_t* row0 =
+      &outputKernel_[static_cast<std::size_t>(split.row0) * kSnesEchoOutputTaps];
+  const std::int32_t* row1 =
+      &outputKernel_[static_cast<std::size_t>(split.row1) * kSnesEchoOutputTaps];
+  std::int64_t acc0 = 0;
+  std::int64_t acc1 = 0;
+  for (std::size_t tap = 0; tap < kSnesEchoOutputTaps; ++tap) {
+    const std::int16_t sample = history[(wetWrite_ + tap) % kSnesEchoOutputTaps];
+    acc0 += static_cast<std::int64_t>(sample) * static_cast<std::int64_t>(row0[tap]);
+    acc1 += static_cast<std::int64_t>(sample) * static_cast<std::int64_t>(row1[tap]);
+  }
+  // Exact integer row blend: 1024 sub-phases are finer than the 256 table rows and keep the blend
+  // continuous between them. Both rows sum to kSincScale, so the blend keeps the unity DC gain.
+  constexpr std::int64_t kBlend = 1024;
+  const std::int64_t weight =
+      static_cast<std::int64_t>(std::llround(split.blend * static_cast<double>(kBlend)));
+  const std::int64_t acc = acc0 * (kBlend - weight) + acc1 * weight;
+  const std::int64_t scale = static_cast<std::int64_t>(spu::kSincScale) * kBlend;
+  return static_cast<std::int32_t>((acc + scale / 2) / scale);
 }
 
 void SnesEcho::process(float inLeft, float inRight, float* outLeft, float* outRight) noexcept {
@@ -112,26 +248,59 @@ void SnesEcho::process(float inLeft, float inRight, float* outLeft, float* outRi
     *outRight = 0.0f;
     return;
   }
-  // Host-rate input, box-averaged into one 32 kHz sample. At 32000 Hz this is exactly one host sample per
-  // step, so a test at the DSP's own rate sees the hardware response sample for sample.
-  inputSumLeft_ += static_cast<double>(inLeft) * 32768.0;
-  inputSumRight_ += static_cast<double>(inRight) * 32768.0;
-  ++inputCount_;
-  stepAccumulator_ += stepIncrement_;
-  while (stepAccumulator_ >= 1.0) {
-    stepAccumulator_ -= 1.0;
-    const double inverse = 1.0 / static_cast<double>(inputCount_);
-    step(static_cast<std::int32_t>(std::lround(inputSumLeft_ * inverse)),
-         static_cast<std::int32_t>(std::lround(inputSumRight_ * inverse)));
-    inputSumLeft_ = 0.0;
-    inputSumRight_ = 0.0;
-    inputCount_ = 0;
+
+  const float wetScale = static_cast<float>(wetPercent_);
+  if (!hostRateConverted_) {
+    // AT 32 kHz the hardware path is the exact one: one step per host frame, fed with this frame's
+    // sample, and the wet value held for exactly one frame. This is byte-for-byte what the pre-conversion
+    // implementation did, and what the sample-exact tests configure.
+    step(static_cast<std::int32_t>(std::lround(static_cast<double>(inLeft) * 32768.0)),
+         static_cast<std::int32_t>(std::lround(static_cast<double>(inRight) * 32768.0)));
+    *outLeft = enabled_ ? static_cast<float>(wetLeft_) / 32768.0f * wetScale : 0.0f;
+    *outRight = enabled_ ? static_cast<float>(wetRight_) / 32768.0f * wetScale : 0.0f;
+    return;
   }
-  // The dry signal is added by the caller; this is the wet return only, zero-order held between steps
-  // (the S-DSP emits one 32 kHz value per sample and the hardware holds it, as the PS1 reverb does).
-  const float scale = static_cast<float>(wetPercent_);
-  *outLeft = enabled_ ? static_cast<float>(wetLeft_) / 32768.0f * scale : 0.0f;
-  *outRight = enabled_ ? static_cast<float>(wetRight_) / 32768.0f * scale : 0.0f;
+
+  // Push this frame's host samples into the conversion's history. The current frame's index is
+  // `hostFrames_` (before the increment).
+  const std::uint64_t frame = hostFrames_;
+  inputHistoryLeft_[inputWrite_] = static_cast<double>(inLeft) * 32768.0;
+  inputHistoryRight_[inputWrite_] = static_cast<double>(inRight) * 32768.0;
+  inputWrite_ = (inputWrite_ + 1) % kSnesEchoInputTaps;
+  ++hostFrames_;
+
+  // RUN EVERY STEP WHOSE INPUT IS NOW FULLY AVAILABLE. The step at time `s` needs host samples up to
+  // floor(s) + H_in; the real-time test `s + H_in <= frame` guarantees that, and in particular it makes
+  // the newest computed step exactly floor((frame - H_in)/stepIncrement_), which is the invariant the
+  // output phase below relies on.
+  while (nextStepTime_ + static_cast<double>(kSnesEchoInputHalf) <= static_cast<double>(frame)) {
+    const double left = resampledInput(inputHistoryLeft_, frame, nextStepTime_);
+    const double right = resampledInput(inputHistoryRight_, frame, nextStepTime_);
+    step(static_cast<std::int32_t>(std::lround(left)),
+         static_cast<std::int32_t>(std::lround(right)));
+    ++nextStep_;
+    nextStepTime_ = static_cast<double>(nextStep_) * stepIncrement_;
+  }
+
+  if (!enabled_ || nextStep_ == 0) {
+    *outLeft = 0.0f;
+    *outRight = 0.0f;
+    return;
+  }
+
+  // THE WET RETURN AT THE EXACT FRACTIONAL POSITION. This frame's output is the wet signal at host time
+  // `frame - H_in - H_out*inc`, i.e. at `p = (frame - H_in)/inc - H_out` DSP steps. `nextStep_ - 1` is
+  // floor((frame - H_in)/inc), so floor(p) = nextStep_ - 1 - H_out - the kernel's centre tap - which is
+  // exactly the oldest slot of the 49-step wet ring. `phase` is the remaining fraction of a step.
+  const double steps = (static_cast<double>(frame) - static_cast<double>(kSnesEchoInputHalf)) *
+                       inverseIncrement_;
+  double phase = steps - static_cast<double>(nextStep_ - 1);
+  if (phase < 0.0) phase = 0.0;              // a rounding hair below a step boundary
+  else if (phase >= 1.0) phase = 1.0 - 1.0e-12;  // and the matching hair above it
+  const std::int32_t reconstructedLeft = reconstructedWet(wetHistoryLeft_, phase);
+  const std::int32_t reconstructedRight = reconstructedWet(wetHistoryRight_, phase);
+  *outLeft = static_cast<float>(reconstructedLeft) / 32768.0f * wetScale;
+  *outRight = static_cast<float>(reconstructedRight) / 32768.0f * wetScale;
 }
 
 std::int32_t SnesEcho::firSum(
@@ -169,6 +338,13 @@ void SnesEcho::step(std::int32_t voiceLeft, std::int32_t voiceRight) noexcept {
 
   wetLeft_ = static_cast<std::int16_t>(std::clamp((echoLeft * volume_) >> 7, -32768, 32767));
   wetRight_ = static_cast<std::int16_t>(std::clamp((echoRight * volume_) >> 7, -32768, 32767));
+
+  // Keep the wet history the host-rate reconstruction reads. It records the step's value even while the
+  // effect is disabled, exactly like the FIR ring keeps advancing, so re-enabling resumes from a coherent
+  // window rather than a burst of zeros.
+  wetHistoryLeft_[wetWrite_] = wetLeft_;
+  wetHistoryRight_[wetWrite_] = wetRight_;
+  wetWrite_ = (wetWrite_ + 1) % kSnesEchoOutputTaps;
 
   // Telemetry: a step that produced a non-zero wet return while the unit is enabled. Recorded even when
   // enabled (`processedSteps`) so "the unit is running but routed to silence" is distinguishable.
