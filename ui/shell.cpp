@@ -52,6 +52,10 @@
 // THE V4 PROBE: needed to tell Chrono Trigger's cartridge from FF6's while both are listed by the "ff6"
 // driver (the probe answers by CONTENT -- the driver's own tables -- never by the cartridge's name).
 #include "akseq/codec/snes/akao_snes_v4_rom.h"
+// RADICAL DREAMERS' HEADERLESS CARTRIDGE (2026-10-24, docs/137): the structural probe, the game's own 24x3
+// song table, the fixture-order list, the two synthesised-snapshot entry points the ROM rows open through,
+// and the resident-bank SFX list. Its `.spc` route is the same V4 path above (the probe returns BsGame).
+#include "akseq/codec/snes/akao_snes_rd_rom.h"
 // THE IMPORT-DRIVER REGISTRY. Adding a game means adding a registry entry, not another branch here.
 #include "akseq/codec/snes/akao_snes_import_driver.h"
 #include "akseq/codec/snes/ff6_rom_songs_generated.h"
@@ -9375,7 +9379,16 @@ akseq::collection::SongCatalog MainWindow::nesCollectionCatalog() const {
 akseq::collection::SongCatalog MainWindow::snesCollectionCatalog() const {
   akseq::collection::SongCatalog catalog;
   catalog.driverId = driverId_;
-  catalog.sourceName = romInfo_.title.empty() ? driverId_ : romInfo_.title;
+  // THE SOURCE NAME IS THE GAME when the image carries no readable title: a headerless RD cartridge has
+  // none (its only title text is the translation patch's), so fall back to the CATALOGUE title rather than
+  // showing the raw driver id in the Song List's source column.
+  if (!romInfo_.title.empty()) {
+    catalog.sourceName = romInfo_.title;
+  } else if (const auto* row = akseq::config::driverById(driverId_)) {
+    catalog.sourceName = akseq::loc::tr(row->title);
+  } else {
+    catalog.sourceName = driverId_;
+  }
   catalog.music.reserve(snesSongs_.size());
   for (std::size_t i = 0; i < snesSongs_.size(); ++i) {
     const auto& song = snesSongs_[i];
@@ -9401,6 +9414,16 @@ akseq::collection::SongCatalog MainWindow::snesCollectionCatalog() const {
       catalog.soundEffects.push_back(catalogRow(akseq::collection::SongKind::SoundEffect, buf,
                                                 effect.index, effect.romAddress, effect.byteLength,
                                                 false, effect.verified));
+    }
+  } else if (rdRomMode_) {
+    // RADICAL DREAMERS' EFFECTS COME FROM ITS RESIDENT BANK (docs/137 §4.7): the cartridge's boot-loaded
+    // stream bank, one row per populated slot. The row's `sourceIndex` is the driver's slot id, which is
+    // what `openSnesSoundEffect` takes back; `address` is the stream's ROM file offset and `length` its
+    // walked span, so the info column names something true instead of 0x0.
+    for (const auto& effect : akseq::codec::snes::listRdSoundEffects(romBytes_)) {
+      catalog.soundEffects.push_back(catalogRow(akseq::collection::SongKind::SoundEffect,
+                                                effect.title, effect.index, effect.address,
+                                                effect.length, effect.addressIsAram, effect.verified));
     }
   } else if (const auto* importDriver = akseq::codec::snes::akaoSnesDriverForRom(romBytes_);
              importDriver != nullptr && importDriver->listSoundEffects != nullptr) {
@@ -9575,7 +9598,15 @@ static std::string spcPreviewSourceId(const std::filesystem::path& path) {
   }
   const auto v4 = snes::probeFf6SpcAram(spc.value.aram);
   if (v4.isFf6) {
-    return v4.variant == snes::Ff6Variant::ChronoTrigger ? "ct" : "ff6";
+    // THE V4 FAMILY HAS THREE MINORS NOW (docs/94, docs/137), and this id is what the Song List's target
+    // suggestion and the preview's target read: a BSGAME row previews as `rd` (its own writer is the
+    // default), a V4-CT row as `ct`, and an FF6 row keeps `ff6`.
+    switch (v4.variant) {
+      case snes::Ff6Variant::ChronoTrigger: return "ct";
+      case snes::Ff6Variant::BsGame: return "rd";
+      case snes::Ff6Variant::FinalFantasy6: break;
+    }
+    return "ff6";
   }
   const auto sd2 = snes::probeSd2Spc(spc.value);
   if (sd2.isSd2) return "sd2";
@@ -10823,6 +10854,15 @@ bool MainWindow::openSnesSoundEffectForCheck(int effectRow, QString* error) {
 // FF5, and FF6 through its RAM reader), so a corrupt file is reported instead of silently shipped.
 std::vector<std::string> MainWindow::exportSnesSoundEffects(const std::filesystem::path& outDir) {
   std::vector<std::string> out;
+  // RADICAL DREAMERS' EFFECTS ARE RESIDENT-BANK STREAMS, not an import-driver table (docs/137 §4.7): the
+  // cartridge's boot-loaded bank at ARAM $3300 is decoded through the synthesised-snapshot path, which the
+  // Sound Effects tab and `--snes-sfx` use. There is no RD row in the FF4/FF5/FF6 import-driver registry, so
+  // this batch export route names the alternative rather than writing an empty folder that reads as success.
+  if (rdRomMode_) {
+    out.push_back("SKIP: Radical Dreamers effects play through the Sound Effects tab / --snes-sfx (resident "
+                  "bank streams); this batch .spc export route does not cover them yet");
+    return out;
+  }
   const auto* driver = akseq::codec::snes::akaoSnesDriverForRom(romBytes_);
   if (driver == nullptr || driver->listSoundEffects == nullptr ||
       driver->decodeRomSoundEffect == nullptr) {
@@ -13000,6 +13040,7 @@ void MainWindow::openRom(const std::filesystem::path& romPath) {
 
   ff5RomMode_ = false;
   snescartRomGame_ = -1;
+  rdRomMode_ = false;
 
   // ---- SD2 / SD3 / SMRPG CARTRIDGES (docs/133/134) ------------------------------------------------
   //
@@ -13033,6 +13074,47 @@ void MainWindow::openRom(const std::filesystem::path& romPath) {
           uiText("status.rom.cartLoaded",
                  {{"game", std::string(akseq::codec::snes::snescartGameName(g.first))},
                   {"songs", std::to_string(snesSongs_.size())}}),
+          9000);
+      if (!suppressModals_) showSongListDialog(SongListDialog::Mode::Rom);
+      return;
+    }
+  }
+
+  // ---- RADICAL DREAMERS' HEADERLESS CARTRIDGE (2026-10-24, docs/137) ---------------------------------
+  //
+  // RD IS THE THIRD AKAO SNES V4 CARTRIDGE AND THE FIRST WITH NO READABLE HEADER: the image is HiROM and
+  // even its HiROM title area carries the fan translation patch's text, so identity is STRUCTURAL — the
+  // BSGAME driver's own 60-byte command-length table occurs exactly once in the image (akao_snes_rd_rom.h).
+  // The game's own 24x3 song-pointer table at ROM 0x0D4208 lists 24 records; this list is in FIXTURE order
+  // 01..24 (the user's naming convention — the cartridge stores no titles, measured) and each row carries
+  // the game's record id as the decode handle. Opening a row synthesises that song's `.spc` from the
+  // cartridge (driver image + record + the measured resident blocks) and hands it to the ONE snapshot path,
+  // so probe, bank, target, playback and the export base are the same code the `.spc` route uses.
+  {
+    const akseq::codec::snes::RdRomProbe rd = akseq::codec::snes::probeRdRom(romBytes_);
+    if (rd.isRdRom) {
+      rdRomMode_ = true;
+      snesSongs_.clear();
+      for (const akseq::codec::snes::RdRomSong& song :
+           akseq::codec::snes::rdSongsForImage(romBytes_)) {
+        akseq::codec::snes::SnesSongEntry entry;
+        // THE DECODE HANDLE IS THE GAME'S RECORD ID, not the fixture number: a row that fails must be
+        // reported as the song it really is, the same table-order rule FF5's rows document.
+        entry.index = song.recordIndex;
+        entry.title = song.title;
+        entry.romOffset = song.regionRom;  // a real ROM file offset, like FF4's and FF6's rows
+        entry.length = song.span;
+        entry.addressIsAram = false;
+        snesSongs_.push_back(std::move(entry));
+      }
+      driverId_ = "rd";
+      // NO romInfo_ TITLE: the only title in the image is the translation patch's, and printing it over
+      // this game's music would be putting words in the wrong cartridge's mouth.
+      romInfo_ = {};
+      romRefusal_.clear();
+      statusBar()->showMessage(
+          uiText("status.rom.cartLoaded", {{"game", std::string("Radical Dreamers")},
+                                           {"songs", std::to_string(snesSongs_.size())}}),
           9000);
       if (!suppressModals_) showSongListDialog(SongListDialog::Mode::Rom);
       return;
@@ -13426,7 +13508,7 @@ bool MainWindow::openSpcBytes(std::vector<std::uint8_t>& bytes, QString* error,
   }
   const akseq::codec::snes::SpcFile& spc = loaded.value;
 
-  // ---- A V4 SNAPSHOT: FINAL FANTASY VI'S DRIVER, OR CHRONO TRIGGER'S MODIFIED COPY ------------------
+  // ---- A V4 SNAPSHOT: FF6'S DRIVER, CHRONO TRIGGER'S COPY, OR RADICAL DREAMERS' BSGAME MINOR ---------
   //
   // The user, 2026-10-19: Chrono Trigger "must be using a weird modified version of the Akao driver from
   // FF6 because it can't open the samples properly. Please get Chrono Trigger opened." The `.spc` route
@@ -13434,9 +13516,13 @@ bool MainWindow::openSpcBytes(std::vector<std::uint8_t>& bytes, QString* error,
   // FF4 or FF5 sound snapshot". The driver itself is now read (docs/94): CT's driver is a rearranged AKAO
   // SNES V4 whose note ladder, note/command split and pitch table are the V4 ones, whose command-length
   // table differs in four entries ($F9..$FD), and whose tempo law is its own. `probeFf6SpcAram` tells the
-  // two V4 variants apart by their tables' positions and content -- never by the ID666 title.
+  // V4 minors apart by their tables' positions and content -- never by the ID666 title.
   //
-  // FF6's own snapshots take the same branch: one V4 reader, two variants, exactly like the decoder.
+  // RADICAL DREAMERS IS THE THIRD MINOR (docs/137, 2026-10-24): AKAO SNES V4 with `BSGAME`'s
+  // command-length table and event map, `ARAMBase=$2424` and its own driver image. It takes the same
+  // branch and the same one V4 reader; the variant only selects the tables and the command meanings.
+  //
+  // FF6's own snapshots take the same branch: one V4 reader, three variants, exactly like the decoder.
   {
     const akseq::codec::snes::Ff6AramProbe v4 = akseq::codec::snes::probeFf6SpcAram(spc.aram);
     if (v4.isFf6) {
@@ -13454,8 +13540,9 @@ bool MainWindow::openSpcBytes(std::vector<std::uint8_t>& bytes, QString* error,
     // reader.
     if (v4.driverAramBase != 0) {
       if (error) {
-        *error = QStringLiteral("%1 carries a Chrono Trigger / FF6 (AKAO SNES V4) driver image, so it is "
-                                "not an FF4 or FF5 snapshot, but its song cannot be read: %2")
+        *error = QStringLiteral("%1 carries an AKAO SNES V4 driver image (FF6, Chrono Trigger or Radical "
+                                "Dreamers), so it is not an FF4 or FF5 snapshot, but its song cannot be "
+                                "read: %2")
                      .arg(label.isEmpty() ? QStringLiteral("this image") : label,
                           QString::fromStdString(v4.reason));
       }
@@ -14543,14 +14630,23 @@ bool MainWindow::openV4Spc(std::vector<std::uint8_t>& bytes, QString* error, con
   const snes::Ff6AramProbe probe = snes::probeFf6SpcAram(spc.aram);
   if (!probe.isFf6) {
     if (error != nullptr) {
-      *error = QStringLiteral("%1 is not an FF6 or Chrono Trigger sound snapshot (%2)")
+      *error = QStringLiteral("%1 is not an AKAO SNES V4 sound snapshot (FF6, Chrono Trigger or "
+                              "Radical Dreamers) (%2)")
                    .arg(label, QString::fromStdString(probe.reason));
     }
     return false;
   }
-  const bool chronoTrigger = probe.variant == snes::Ff6Variant::ChronoTrigger;
+  // WHICH V4 MINOR THIS SNAPSHOT RUNS, from the probe's own table evidence and never from a title: FF6's
+  // driver, Chrono Trigger's rearranged copy, or Radical Dreamers' BSGAME revision (docs/137). The variant
+  // decides the user-facing name, the session's source driver id and therefore the default output target --
+  // `rd` for RD, whose own native writer is this round's default (docs/137 §6.6), never ff7.
+  const snes::Ff6Variant variant = probe.variant;
+  const bool chronoTrigger = variant == snes::Ff6Variant::ChronoTrigger;
+  const bool radicalDreamers = variant == snes::Ff6Variant::BsGame;
   const std::string variantName =
-      chronoTrigger ? std::string("Chrono Trigger (SNES AKAO V4-CT)") : std::string("Final Fantasy VI (SNES AKAO V4)");
+      radicalDreamers ? std::string("Radical Dreamers (SNES AKAO V4 BSGAME)")
+                      : (chronoTrigger ? std::string("Chrono Trigger (SNES AKAO V4-CT)")
+                                       : std::string("Final Fantasy VI (SNES AKAO V4)"));
 
   // ---- THE BANK: THE SNAPSHOT'S OWN SAMPLES, KEYED BY THE SLOT THE SEQUENCE NAMES -------------------
   //
@@ -14620,13 +14716,16 @@ bool MainWindow::openV4Spc(std::vector<std::uint8_t>& bytes, QString* error, con
   seq_ = std::move(converted.value);
 
   // THIS SONG IS ITS OWN MUSIC SYSTEM: no translation modal, and the output target is the song's OWN
-  // driver — CT's `ct` for a V4-CT snapshot, `ff6` for an FF6 one. THE IDS DIFFER BECAUSE THE DRIVERS DO: an
-  // exported `.spc` runs the base snapshot's unmodified driver, and CT's V4-CT has effects FF6's driver
-  // cannot express (its pan effect, the 12-entry `$F120` kit, the PWM instrument) — which is the user's
-  // reason for wanting the native CT target (docs/94 §9). An FF6 source keeps `ff6` and its behaviour.
-  driverId_ = chronoTrigger ? "ct" : "ff6";
+  // driver — CT's `ct` for a V4-CT snapshot, `rd` for a BSGAME one, `ff6` for an FF6 one. THE IDS DIFFER
+  // BECAUSE THE DRIVERS DO: an exported `.spc` runs the base snapshot's unmodified driver, and CT's V4-CT
+  // has effects FF6's driver cannot express (its pan effect, the 12-entry `$F120` kit, the PWM instrument),
+  // while Radical Dreamers' V4-BSGAME has its own command-length table and its own top-of-map meanings
+  // (docs/137 §3.6-3.7) — which is exactly why RD has its own native `rd` writer and why `rd` must be the
+  // id here. An FF6 source keeps `ff6` and its behaviour.
+  driverId_ = radicalDreamers ? "rd" : (chronoTrigger ? "ct" : "ff6");
   snesMappingDecision_ = std::string("skipped: ") + variantName + " -> " +
-                         (chronoTrigger ? "ct" : "FF6") + " needs no translation (PASS)";
+                         (radicalDreamers ? "rd" : (chronoTrigger ? "ct" : "FF6")) +
+                         " needs no translation (PASS)";
   applyOutputTarget(outputTargetForLoadedSong(driverId_));
 
   std::string playError;
@@ -15451,6 +15550,43 @@ bool MainWindow::openSnesSong(int songIndex, QString* error, bool replaceBankFor
                         /*fromRom=*/true);
   }
 
+  // ---- A RADICAL DREAMERS ROM SONG: SYNTHESISE ITS SNAPSHOT, THEN THE ONE `.spc` PATH (docs/137) -----
+  //
+  // `buildRdSpcFromRom` assembles the driver image + the game's own record at ARAM $2400/$2424 + the
+  // measured boot blocks into a complete `.spc`, so the song goes through probe, bank, target, playback and
+  // the exported document's base exactly as a `.spc` file would. The synthesis detail (which parts are
+  // captured and which are reconstructed, and the resident-bank coverage limit) is prepended to the bank
+  // line so the import report says it rather than leaving a silent partial bank.
+  if (rdRomMode_) {
+    rememberedSnesMapping_.clear();
+    rememberedSnesTranspose_.clear();
+    rememberedSnesReverb_ = -1;
+    std::string detail;
+    auto image = akseq::codec::snes::buildRdSpcFromRom(romBytes_, snesEntry.index, &detail);
+    if (!image.ok()) {
+      if (error != nullptr) {
+        *error = QStringLiteral("Radical Dreamers ROM image: %1")
+                     .arg(QString::fromStdString(image.error.detail));
+      }
+      return false;
+    }
+    songSourceLabel_ = QString::fromStdString(romPath_.stem().string());
+    const bool opened = openSpcBytes(*image, error, QString::fromStdString(snesEntry.title),
+                                     /*replaceBank=*/false, /*fromRom=*/true);
+    if (opened && !detail.empty()) {
+      // THE ONE THING THE SYNTHESIS DOES NOT CARRY, said rather than implied: the per-slot tuning page at
+      // ARAM $2300 is per-song RUNTIME state (the game uploads it with the song), so a ROM song's bank
+      // rows fall back to the AKAO law's unity key instead of the capture's tuning. The matching `.spc`
+      // snapshot carries the real page; a ROM import cannot, and the gap is named here.
+      snesBankDetail_ = detail +
+                        "; per-slot tuning: the ARAM $2300 page is per-song runtime state and is NOT "
+                        "reconstructed for a ROM song [U], so these rows use the law's unity key rather "
+                        "than the capture's per-slot tuning (open the matching .spc for the real page); " +
+                        snesBankDetail_;
+    }
+    return opened;
+  }
+
   // ---- AN FF6 ROM SONG: THE DRIVER'S OWN DECODE, ITS OWN ROWS, AND THE MODAL THE USER ASKS FOR ------
   //
   // The user's expectation, verbatim: "the user can open the FF6 rom, find the entire song list, select a
@@ -16156,6 +16292,43 @@ bool MainWindow::openSnesSong(int songIndex, QString* error, bool replaceBankFor
 // unusable. The source game's own bank is the faithful answer for a music song too - the modal only exists
 // for a CROSS-system conversion, which opening a one-shot is not.
 bool MainWindow::openSnesSoundEffect(int sfxIndex, QString* error) {
+  // RADICAL DREAMERS: an effect is a stream in the cartridge's resident bank (docs/137 §4.7). Its
+  // synthesised snapshot carries the bank at ARAM $3300 and a fabricated V4 header whose track pointer
+  // resolves to the effect stream at $2424, so the SAME BSGAME decoder walks it and the slot-keyed bank
+  // carries the resident DIR slots — no new decoder and no second open path.
+  if (rdRomMode_) {
+    std::string detail;
+    auto image = akseq::codec::snes::buildRdSfxSpcFromRom(romBytes_, sfxIndex, &detail);
+    if (!image.ok()) {
+      if (error != nullptr) {
+        *error = QStringLiteral("Radical Dreamers sound effect %1: %2")
+                     .arg(sfxIndex)
+                     .arg(QString::fromStdString(image.error.detail));
+      }
+      return false;
+    }
+    // THE ACTIVE ROW IS THE ROW, NOT THE SLOT ID (the FF4 path's rule): the pane highlights a position in
+    // the populated-slot list, while `sfxIndex` is the driver's slot number.
+    activeSnesSfxRow_ = 0;
+    {
+      int localRow = 0;
+      for (const auto& effect : akseq::codec::snes::listRdSoundEffects(romBytes_)) {
+        if (effect.index == sfxIndex) break;
+        ++localRow;
+      }
+      activeSnesSfxRow_ = localRow;
+    }
+    char title[40];
+    std::snprintf(title, sizeof title, "Sound Effect %02X", sfxIndex);
+    songSourceLabel_ = QString::fromStdString(romPath_.stem().string());
+    const bool opened = openSpcBytes(*image, error, QString::fromUtf8(title), /*replaceBank=*/false,
+                                     /*fromRom=*/true);
+    if (opened) {
+      activeSnesSongIndex_ = -1;
+      if (!detail.empty()) snesBankDetail_ = detail + "; " + snesBankDetail_;
+    }
+    return opened;
+  }
   // SD2/SD3/SMRPG: synthesise the effect's SPC and take the ONE snapshot path, exactly as a
   // music row does — bank, target and (for the Suzuki games) the playback bridge come free.
   if (snescartRomGame_ >= 0) {

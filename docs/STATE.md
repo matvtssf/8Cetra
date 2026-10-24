@@ -2116,3 +2116,37 @@ VERIFIED: the full `ninspc_spc` gate green in an ISOLATED worktree build at 3927
 `build-ui` produced self-contradictory runs of the same check during the round — a stale 09:08
 object and racing links while four agents build; the worktree is the authoritative bar).
 Full `ctest` and packaging follow below.
+
+## Round 2026-10-24 — Radical Dreamers full support (docs/137)
+
+**VERIFIED AND CLOSED (commit `c71fce3` is the RD core; the UI wiring + docs commit follows it on
+`main`).** Full support for *BS Radical Dreamers — Le Trésor Interdit* — AKAO SNES V4 with the `BSGAME`
+minor version — input (`.spc` + the headerless cartridge's music list and SFX), the **native `rd` output
+driver as the RD session default**, and the **FF7 conversion path that PSF export uses** (`ff7` selectable,
+never default). All four workstreams are independently verified: `rd_snes` 446 checks, `rd_rom` 590,
+`rd_spc_export` 172, `rd_convert` 972 — 0 failures each; `ctest` **163/163**; `selftests_all` **16/16**;
+`--ui-strings` **81/81** in en and ja; zero warnings. Measured on the shipped path: RD `.spc` opens as
+driver `rd` with `target=rd` and the SNES/SFC hardware view; the ROM lists **24 songs** (fixture order) and
+opens "01 Summer Day" as 7 tracks / **934 notes** / 72.12 BPM; the Sound Effects tab lists **109** resident-
+bank effects and opens them; the native writer exports **65,920 bytes** (sha256 `9ed735c2…`) that re-imports
+exact and whose VGMTrans MIDI equals the source capture's; `--output-driver ff7 --export-psf` reloads as
+7 tracks / 934 notes / endTick 8160. Mesen 2 MCP (headless) shows the exported `.spc` playing non-silent
+(7 voices ENVX > 0, BSGAME table intact, DIR `$22`, timer cells `$F1=$03/$FA=$27`); 8Cetra MCP reports
+`driver=rd`, `format=SNES AKAO V4`, `bpm=72.1169`, 7 tracks. Screenshots: `docs/images/rd-spc-playing.png`,
+`rd-rom-songlist.png`, `rd-rom-sfx-tab.png`. Named limits (docs/137 §9): per-song sample packets `[U]` for
+the ROM route, RD FIR table unlocated, `$F9/$FA/$FD/$FE/$EB` plan-only with zero corpus sites, and the
+`$2380` per-program ADSR gate for the slot bank pending in another workstream's file.
+
+Measured and landed before the section was opened: the BSGAME profile (driver at ARAM `$0200`; command-length
+table `$1864`/driver+`0x1664`, note ladder `$203B`/`+0x1E3B`, pitch table `$1FF5`/`+0x1DF5`, command-address
+table `$17EC`; song header `$2400`, track region `$2424`; timer 0 `$27` with no operand scale — 24/24
+snapshots), the BSGAME event map (`$F4` VolumeAlt, `$F7`/`$F8` one-operand echo feedback/FIR, `$F9`/`$FA`
+CPU-controlled, `$FB`/`$FC` percussion, `$FD`/`$FE` unknown), and the cartridge: HiROM, 2 MiB, driver at ROM
+`0x0D0BFC`, a 24x3 song-pointer table at ROM `0x0D4208` (HiROM `$CD:4208`) resolving 24 contiguous
+length-prefixed records in bank `$CF`, no title table (titles from the fixture convention), and the eight
+"ambience" fixtures proved to be music records rather than SFX. The registry row `rd`, `isSnesWriterDriverId`,
+`kSourceOutputTargets {"rd","rd"}`, the instrument profile and the en+ja `driver.title.rd` strings are in.
+
+Still being verified as this section was written: the BSGAME decoder/probe (`rd_snes`), the headerless-ROM
+module and SFX list (`rd_rom`), the native writer + default-target test (`rd_spc_export`), the FF7
+conversion/PSF reload (`rd_convert`), shell wiring and the full gate run.

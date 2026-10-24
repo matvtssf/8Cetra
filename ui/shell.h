@@ -1434,6 +1434,9 @@ class MainWindow : public QMainWindow {
   // the usual preview error then.
   [[nodiscard]] bool previewSpcRow(const std::filesystem::path& path, unsigned sampleRate,
                                    const akseq::config::MusicSystemDriver* targetDriver);
+  // The bytes-level core of previewSpcRow (a synthesised cartridge image previews through it).
+  [[nodiscard]] bool previewSpcBytesCore(std::vector<std::uint8_t> bytes, unsigned sampleRate,
+                                         const akseq::config::MusicSystemDriver* targetDriver);
   // APPLY A SYSTEM-MODE BUTTON PRESS (0=SFC, 1=PSX, 2=PS2): updates the session profile, the strip's
   // cell count, the ARAM limit/label and the Player's hardware voice ceiling.
   void applySessionSystemMode(int mode);
@@ -1875,6 +1878,17 @@ class MainWindow : public QMainWindow {
   // the ROM's own catalogue, because FF5 stores no song table, so the import path has to know which
   // kind of entry it is holding.
   bool ff5RomMode_ = false;
+  // CARTRIDGE MODE FOR SD2/SD3/SMRPG (docs/133/134): -1 = not in this mode, otherwise the
+  // akseq::codec::snes::SnescartGame ordinal. Set by openRom's content probe; openSnesSong
+  // synthesises the chosen song's SPC and hands it to the ONE snapshot path, exactly as
+  // ff5RomMode_ does with buildFf5SpcFromRom. Kept as an int so shell.h needs no codec include.
+  int snescartRomGame_ = -1;
+  // RADICAL DREAMERS' HEADERLESS CARTRIDGE (docs/137): true when openRom identified the image structurally
+  // (the BSGAME driver's own command-length table). Its songs are the game's 24 records listed in fixture
+  // order; openSnesSong synthesises the chosen song's `.spc` from the cartridge and hands it to the ONE
+  // snapshot path, exactly as ff5RomMode_/snescartRomGame_ do. A bool (unlike snescartRomGame_'s int)
+  // because there is exactly one RD image, and the id `rd` already names its driver.
+  bool rdRomMode_ = false;
   // THE LOADED SONG'S OWN NAME, when it has one that is not its filename: an FF5 ROM song's table
   // title, or a `.spc`'s embedded title. Empty means "use the path", which is right for a PSF or a
   // plain file import.

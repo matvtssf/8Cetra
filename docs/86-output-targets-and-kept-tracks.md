@@ -185,3 +185,26 @@ app still never ships or embeds Square's driver: every byte of the base comes fr
   §9's limit is unchanged by this round.
 * The Song List's selected-row highlight does not follow a song opened from a path that differs in spelling
   from the folder listing (pre-existing, cosmetic, unrelated to the target rule).
+
+## 7. Radical Dreamers joins the rule (2026-10-24, docs/137)
+
+The round's target policy, applied to a game that had no driver at all before it:
+
+* **`rd` is a `Current` catalogue row and a registered `SpcSnapshot` output writer.** The catalogue row is
+  `{"rd", "driver.title.rd", AkaoVersion::SnesV4, DriverStatus::Current, ChannelAllocation::OneToOne,
+  {8, 64 KiB, 8}, ...}`; `isSnesWriterDriverId("rd")` is true; `config::kSourceOutputTargets` carries
+  `{"rd","rd"}` so a table-only reader agrees with the registry.
+* **The same-id rule does the work, unchanged:** `driver::outputTargetForSource("rd")` finds the registered
+  `rd` writer and answers `rd`. No special case was added to the rule, and the fallback order (ff7 first) is
+  untouched — so an RD session targets its own native writer by the SAME mechanism FF8/FF9/FF4/FF5/FF6/CT use.
+* **`ff7` is a first-class selectable target and never the default for an RD session.** The BSGAME -> FF7
+  conversion is what makes PSF export possible (docs/137 §5); it is reached by an explicit target choice
+  (`--output-driver ff7`, the Song List's target selector), not by falling through.
+* **Evidence (headless, `build-rd/ui/akseq-qt.exe`):** `--spc "RDSNES/01 Summer Day.spc" --report` prints
+  `spc-mapping: skipped: Radical Dreamers (SNES AKAO V4 BSGAME) -> rd needs no translation (PASS)`,
+  `target bake target=rd source=rd baked=no` and `hardware limits: output target 'rd' (chip SNES/SFC,
+  8 channel(s), 64 KiB ARAM)`; the Song List's TARGET DRIVER for an RD document is RADICAL DREAMERS
+  (`docs/images/rd-rom-songlist.png`). Forcing `--output-driver ff7` keeps FF7 first-class: it converts the
+  RD song and `--export-psf` writes a 377,216-byte PSF that `psfinfo` re-decodes as 7 tracks / 934 notes /
+  endTick 8160. `rd_spc_export` asserts the same-id rule, the never-ff7 default, and the negative check that
+  an unregistered source still falls back to ff7.
