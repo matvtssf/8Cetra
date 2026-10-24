@@ -219,6 +219,17 @@ struct PlayerOptions {
   // The shell sets this from the SOURCE family (an S-DSP-authored song's slides were produced by the
   // additive driver law). Field name for the ui seam: `PlayerOptions::snesAdditivePitchSlide`.
   bool snesAdditivePitchSlide = false;
+  // WHETHER THE MODEL'S OWN S-DSP ECHO STATE (`Sequence::snesEcho`) IS APPLIED AT ALL. True keeps
+  // every existing caller byte-identical — a SNES target (ff4/ff5/ff6/ct/sd2) plays the snapshot's
+  // echo, which IS that driver's effect. FALSE lets a PlayStation-family target (ff7/ff8/ff9) play
+  // the PS1 reverb network instead, even when the imported model still carries the SNES echo state.
+  // THE USER, 2026-10-23: "why there's echos playing in Final Fantasy VII driver mode when it's
+  // supposed to have reverb?" — an FF5/SD2 import stamps snesEcho on the converted sequence, and
+  // without this switch the player treated presence alone as the effect choice, so switching the
+  // output driver to ff7 kept the S-DSP echo and DISABLED the PS1 reverb (player.cpp's
+  // `if (!snesEcho_.present()) reverb_.setEnabled(...)`). The shell sets it from the TARGET
+  // family in `applySourcePitchPolicy`.
+  bool snesEchoFromModel = true;
   // The PSF's own playback window, from its `length` and `fade` tags: play for `playbackSeconds` and
   // then fade to silence over `fadeSeconds`. All 90 songs in the FF7 fixture set declare a length and
   // 80 declare a fade, and a player that ignores them plays a looping song for ever instead of ending
@@ -1382,6 +1393,11 @@ class Player {
   // Whether the song's own echo is switched on (the snapshot's FLG write-enable, gated by the model's
   // `present`). The per-chunk bypass/solo and the per-track 0xC2/0xC3 sends are applied beside it.
   bool snesEchoModelEnabled_ = false;
+  // PlayerOptions::snesEchoFromModel, cached: the TARGET family's permission for the echo path
+  // (false under an ff7/ff8/ff9 target even when the model carries snesEcho). Every
+  // `snesEcho_.present()` gate in the cue and render paths reads this instead, so a PlayStation
+  // target falls through to the PS1 reverb exactly as a PSX-sourced song does.
+  bool snesEchoAllowed_ = true;
   // NON (1F801D94h/96h) and PMON (1F801D90h/92h) as the driver set them: one bit per voice (64-bit
   // since the 48-voice PS2 profile). Kept here
   // rather than read back off the chip because a rewind and a seek REBUILD them from the cues up to the
