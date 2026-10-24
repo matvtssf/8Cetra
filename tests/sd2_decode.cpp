@@ -12,6 +12,7 @@
 #include "akseq/codec/snes/akao_snes_v3.h"
 #include "akseq/codec/snes/akao_snes_v3_convert.h"
 #include "akseq/driver/registry.h"
+#include "akseq/play/akao_bank.h"
 
 #include <algorithm>
 #include <cstdio>
@@ -262,6 +263,26 @@ int main(int argc, char** argv) {
       check(target->id() == "sd2",
             "an SD2 session's default output target is sd2, not " +
                 std::string(target->id()));
+    }
+  }
+
+  // ---- the slot bank reads SD2's OWN tuning table (the user's "completely off tune" report) ----------
+  // MEASURED cause of the off-tune import: `buildSnesSpcSlotBankForImport` only asked the V4/CT probe
+  // for the tuning table, found nothing on an SD2 snapshot, and left every row at the default unity —
+  // while SD2's words are worth -10..+7 semitones. The bank detail must now name $1800 and a non-zero
+  // tuned-row count for a real song.
+  {
+    bool ok = false;
+    const std::vector<std::uint8_t> bytes = readFile(kSd2Dir / "01 Fear of the Heavens.spc", &ok);
+    if (ok) {
+      std::string detail;
+      const auto bank = akseq::play::buildSnesSpcSlotBankForImport(bytes, &detail);
+      check(bank != nullptr && !bank->empty(), "the SD2 slot bank builds for Fear of the Heavens");
+      check(detail.find("$1800") != std::string::npos,
+            "the slot bank names SD2's tuning table at ARAM $1800 (detail: " + detail.substr(0, 180) + ")");
+      // A zero tuned-row count is the off-tune defect returning.
+      check(detail.find("per-slot tuning 0 row") == std::string::npos,
+            "the slot bank tuned a non-zero number of rows from the SD2 table");
     }
   }
 

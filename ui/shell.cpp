@@ -9453,6 +9453,9 @@ void MainWindow::applyPreviewOutputTarget(
   const bool targetIsSnes = akseq::config::akaoVersionFamily(targetDriver->akaoVersion) ==
                             akseq::config::AkaoVersionFamily::Snes;
   options.hardwareVoices = targetIsSnes ? static_cast<unsigned>(targetDriver->budget.channels) : 0u;
+  // THE ECHO FOLLOWS THE TARGET, not the model's leftovers: an FF5/SD2 import previewed through an
+  // ff7/ff8/ff9 target plays the PS1 reverb; a SNES target keeps the snapshot's S-DSP echo.
+  options.snesEchoFromModel = targetIsSnes;
   // THE PITCH-RANGE POLICY IS THE SOURCE'S, WHEN THE SOURCE IS AN S-DSP SONG (the user, 2026-10-22:
   // "Voice of Lavos' pitch modulation ... not working because the pitch is clamped, we really need to get
   // our SNES pitch limits right"). A native FF4/FF5/FF6/CT import was WRITTEN for the S-DSP's 14-bit pitch
@@ -9777,6 +9780,18 @@ void MainWindow::previewPlaySong(int row) {
           }
         }
       }
+    }
+  }
+  // A SNES ROM SESSION PREVIEWS ITS OWN DRIVER, the same rule one level up. `openRom` does not apply
+  // a per-game output target until a song loads, so a fresh session can still be ff7 while a native
+  // FF4/FF5/FF6/CT ROM sits open — and with the echo gate now honest (the user's FF7-mode report),
+  // such a preview would audition through the PS1 path with the S-DSP echo correctly refused. The
+  // ROM's own id (`driverId_`, set by openRom) resolves through the same same-id rule.
+  if (activeSongListDialog_ == nullptr && previewTargetDriverForCheck_.empty() && !isNesRomOpen() &&
+      !snesSongs_.empty()) {
+    const akseq::driver::OutputDriver* own = akseq::driver::outputTargetForSource(driverId_);
+    if (own != nullptr && own->id() == driverId_ && driverId_ != previewTargetDriverId_) {
+      previewTargetDriverId_ = driverId_;
     }
   }
   const akseq::config::MusicSystemDriver* previewTargetDriver =
@@ -11167,6 +11182,43 @@ std::vector<std::string> MainWindow::songListPreviewSelfTest() {
                           : std::string(" -> FAIL: expected preview target ") + fc.expect +
                                 ", started=" + std::to_string(started) +
                                 (started == 1 ? "" : " (the row did not start a preview)")));
+    }
+  }
+
+  // ---- ECHO VS REVERB: AN SD2 SONG SWITCHED TO THE FF7 TARGET MUST RUN THE PS1 REVERB ---------------
+  //
+  // The user, 2026-10-23: "why there's echos playing in Final Fantasy VII driver mode when it's
+  // supposed to have reverb?" The V3 converter stamps the snapshot's S-DSP echo onto the model, and
+  // the player used to treat presence alone as the effect choice — so an ff7 session kept the echo
+  // AND disabled the PS1 reverb. `PlayerOptions::snesEchoFromModel` (set from the TARGET family in
+  // `applySourcePitchPolicy`) now gates it; this case loads an SD2 song (echo present under its own
+  // sd2 target), switches the driver to ff7 through the shipped `onDriverChange` path, and demands
+  // the live effects summary report the echo as not-allowed and the PS1 reverb as enabled.
+  {
+    const char* echoPath = "SD2SNES/01 Fear of the Heavens.spc";
+    QString echoError;
+    if (!std::filesystem::exists(echoPath)) {
+      out.push_back("SKIP echo vs reverb: fixture absent");
+    } else if (!openSong(QString::fromUtf8(echoPath), &echoError)) {
+      out.push_back(std::string("echo vs reverb: FAIL: could not open ") + echoPath + " (" +
+                    echoError.toStdString() + ")");
+    } else {
+      const std::string underOwn = playback_.debugLiveEffectsSummary();
+      onDriverChange(QStringLiteral("ff7"));
+      // RENDER FIRST: the per-track reverb-on state is applied when cues fire, so reading the
+      // summary without rendering always shows songOn=0 (measured).
+      (void)playback_.debugRenderLivePeak(static_cast<int>(engineRate) * 2);
+      const std::string underFf7 = playback_.debugLiveEffectsSummary();
+      const bool ownHasEcho =
+          underOwn.find("snesEcho[present,enabled") != std::string::npos;
+      const bool ff7Rejected =
+          underFf7.find("snesEcho[present,not-allowed-by-target]") != std::string::npos;
+      const bool ff7ReverbOn = underFf7.find("psxReverb[enabled") != std::string::npos;
+      const bool pass = ownHasEcho && ff7Rejected && ff7ReverbOn;
+      out.push_back(std::string("echo vs reverb: own=") + underOwn + " | ff7=" + underFf7 +
+                    (pass ? " -> PASS: the ff7 target runs the PS1 reverb, not the S-DSP echo"
+                          : " -> FAIL: the ff7 target did not take the reverb path"));
+      onDriverChange(QStringLiteral("sd2"));
     }
   }
 

@@ -66,6 +66,7 @@
 #include "akseq/codec/snes/akao_snes_v4_convert.h"  // ff6CtSlotEnvelopePresent: CT's per-program envelope rule
 #include "akseq/codec/snes/akao_snes_v4_rom.h"  // probeFf6Rom: is this image Chrono Trigger's V4-CT?
 #include "akseq/codec/snes/akao_snes_v1.h"       // probeSnesRom (FF4 identity)
+#include "akseq/codec/snes/akao_snes_v3.h"       // probeSd2Spc / probeFf5Spc: the slot bank's V3 tuning fallback
 #include "akseq/codec/snes/akao_snes_v3_rom.h"   // probeFf5Rom (FF5 identity)
 #include "akseq/codec/snes/ff6_sample_library_generated.h"  // the eight resident rows
 #include "akseq/codec/snes/ct_sfx_samples_generated.h"  // CT's nine resident SFX rows (the oracle-measured set)
@@ -1254,10 +1255,37 @@ std::shared_ptr<const AkaoBank> buildSnesSpcSlotBankForImport(std::span<const st
   // THE GAME'S OWN PER-SLOT TUNING, when the probe located the driver's table: FF6's at $1A00 and
   // Chrono Trigger's at $1F00 are both read by the same finder (the loader shapes differ only in their
   // destinations), so the same law applies to both variants.
-  const std::uint32_t tuningAt = probe.tuningTableAram;
+  std::uint32_t tuningAt = probe.tuningTableAram;
   // AND THE PER-PROGRAM ENVELOPE PAGE the same instrument loader names (FF6 `$1A80`, CT `$1F80`), for the
   // variant whose cartridge envelope this builder can state. See the row loop below.
-  const std::uint32_t adsrAt = probe.adsrTableAram;
+  std::uint32_t adsrAt = probe.adsrTableAram;
+  // ---- THE V3 FALLBACK: FF5 AND SD2 SNAPSHOTS ARE NOT V4 IMAGES, SO THE V4/CT PROBE FINDS NOTHING ----
+  //
+  // THE USER, 2026-10-23: "A lot of the notes are completely off tune for SD2." Measured cause: with
+  // `tuningAt == 0` every row below keeps the auto bank's DEFAULT unity (72) and none of the game's
+  // own tuning words — and SD2's words are worth -10.4..+7.0 semitones per slot (the Mesen oracle
+  // printed them per instrument), so the whole song was flat or sharp by whole tones with nothing
+  // in the signal naming the error. The V3 drivers keep the same two-byte word law at their own
+  // addresses: FF5 $1A00 (docs/44 §2.5), SD2 $1800 (docs/133 §2.3). The per-slot envelope page is
+  // $1AC0 / $18C0 — TEN entries for song slots 32..41, indexed by (slot - 32), unlike CT's page
+  // which is indexed by the full slot number.
+  bool v3SlotIndexMinus32 = false;
+  if (tuningAt == 0 && spc.size() >= 0x10200) {
+    if (const auto v3File = snes::loadSpc(spc); v3File.ok()) {
+      const snes::Sd2Probe sd2 = snes::probeSd2Spc(*v3File);
+      if (sd2.isSd2) {
+        tuningAt = 0x1800u;
+        adsrAt = 0x18C0u;
+        v3SlotIndexMinus32 = true;
+      } else if (snes::probeFf5Spc(*v3File).isFf5) {
+        // The FF5 open path plays the CARTRIDGE library bank (tuned), but the song-list PREVIEW and
+        // any explicit slot-bank caller land here — same defect, same fix.
+        tuningAt = 0x1A00u;
+        adsrAt = 0x1AC0u;
+        v3SlotIndexMinus32 = true;
+      }
+    }
+  }
   const std::span<const std::uint8_t> aram = parsed.value.aram();
 
   AkaoBank bank;
@@ -1325,17 +1353,25 @@ std::shared_ptr<const AkaoBank> buildSnesSpcSlotBankForImport(std::span<const st
     // World 33 = $FF/$EA, Fanfare 1 34 = $FF/$EC, Peaceful Days 33 = $FF/$ED, song 24 slot 32 = $FE/$E0.
     // A slot holding 00/00, FF/FF or the repeated C2/1F pointer filler has no envelope and keeps the row's
     // own (the old behaviour), which is the honest answer for the seven 999 captures whose page is filler.
-    if (adsrAt != 0 && probe.variant == snes::Ff6Variant::ChronoTrigger &&
-        static_cast<std::uint32_t>(adsrAt) + 2u * static_cast<std::uint32_t>(piece.slot) + 2u <=
-            aram.size()) {
-      const std::uint32_t at =
-          static_cast<std::uint32_t>(adsrAt) + 2u * static_cast<std::uint32_t>(piece.slot);
-      const std::uint8_t adsr1 = aram[at];
-      const std::uint8_t adsr2 = aram[at + 1u];
-      if (snes::ff6CtSlotEnvelopePresent(adsr1, adsr2)) {
-        art.adsrFields = akaoSnesEnvelopeFor(adsr1, adsr2);
-        art.adsr = adsrFromFields(art.adsrFields.data());
-        ++envelopeRows;
+    if (adsrAt != 0 &&
+        (probe.variant == snes::Ff6Variant::ChronoTrigger || v3SlotIndexMinus32)) {
+      // CT's page is indexed by the FULL slot number; the V3 pages hold ten entries for song
+      // slots 32..41 and are indexed by (slot - 32) — the same table the converter reads as
+      // `Ff5InstrumentTables::slotAdsr` (docs/44, docs/133).
+      const std::uint32_t entry =
+          v3SlotIndexMinus32
+              ? (piece.slot >= 32u && piece.slot <= 41u ? piece.slot - 32u : 0xFFFFFFFFu)
+              : static_cast<std::uint32_t>(piece.slot);
+      if (entry != 0xFFFFFFFFu &&
+          static_cast<std::uint32_t>(adsrAt) + 2u * entry + 2u <= aram.size()) {
+        const std::uint32_t at = static_cast<std::uint32_t>(adsrAt) + 2u * entry;
+        const std::uint8_t adsr1 = aram[at];
+        const std::uint8_t adsr2 = aram[at + 1u];
+        if (snes::ff6CtSlotEnvelopePresent(adsr1, adsr2)) {
+          art.adsrFields = akaoSnesEnvelopeFor(adsr1, adsr2);
+          art.adsr = adsrFromFields(art.adsrFields.data());
+          ++envelopeRows;
+        }
       }
     }
     bank.articulations.push_back(art);

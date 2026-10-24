@@ -11,6 +11,10 @@
 #include "akseq/codec/nes/nes_rom.h"  // probeNesRom / nesGameId: a folder row whose file is a cartridge
 #include "akseq/codec/psx/sony_seq_import.h"  // the Sony SEQ+VAB PSX sets and their game ids
 #include "akseq/codec/snes/akao_snes_v1.h"
+#include "akseq/codec/snes/akao_snes_v3.h"     // probeSd2Spc / probeFf5Spc: a folder .spc row's own game
+#include "akseq/codec/snes/ff6_spc_encode.h"   // probeFf6SpcAram: FF6/CT snapshots
+#include "akseq/codec/snes/ninspc_spc.h"       // probeNinSpcSpc: N-SPC folder rows
+#include "akseq/codec/snes/suzuki_spc.h"       // probeSuzukiSpc: SD3/SMRPG folder rows
 #include "akseq/config/driver.h"
 #include "akseq/driver/registry.h"  // outputDrivers(): the writer list is the plugin registry's, not a literal
 #include "akseq/edit/song_edit.h"  // findTempo: the tempo an unselected file would open at
@@ -897,6 +901,68 @@ void SongListDialog::onRowChanged(int row) {
           // ff7 — the same rule `Mode::Nes` rows apply above, kept here so a folder row and a ROM-mode row
           // for the same image agree before the user touches the combo.
           suggestOutputDriver("ff7");
+        }
+      }
+    } else if (extension == ".spc") {
+      // A `.spc` ROW NAMES ITS OWN GAME — AND THE COMBO MUST SHOW IT BEFORE THE CLICK.
+      // The user, 2026-10-23: "why it's defaulting to FF7's driver ... SD2 and SD3 should be using
+      // their own drivers". The debounced PSF parse cannot read a snapshot, so this branch did
+      // nothing: the Driver row stayed blank and the output combo sat on index 0 (ff7) until the
+      // load corrected the SESSION target — which is exactly the surface the user was reading.
+      // The probe order is the open path's (N-SPC, Suzuki, V4/CT, SD2, FF5); the suggestion is the
+      // registry's same-id answer when one exists, so a game with a writer shows that writer and a
+      // game without one keeps whatever the combo already held.
+      std::ifstream spcFile(path, std::ios::binary);
+      if (spcFile) {
+        std::vector<std::uint8_t> spcBytes;
+        spcBytes.assign(std::istreambuf_iterator<char>(spcFile), std::istreambuf_iterator<char>());
+        if (spcBytes.size() >= 0x10200) {
+          const auto spc = akseq::codec::snes::loadSpc(spcBytes);
+          if (spc.ok()) {
+            const std::span<const std::uint8_t> aram =
+                std::span<const std::uint8_t>(spc.value.aram.data(), spc.value.aram.size());
+            std::string sourceId;
+            const auto ninspc = akseq::codec::snes::probeNinSpcSpc(aram);
+            if (ninspc.isNinSpc && ninspc.profile != akseq::codec::snes::NinSpcProfile::Unknown) {
+              sourceId = akseq::codec::snes::ninSpcProfileId(ninspc.profile);
+            }
+            if (sourceId.empty()) {
+              const auto suzuki = akseq::codec::snes::probeSuzukiSpc(aram);
+              if (suzuki.isSuzuki && suzuki.version != akseq::codec::snes::SuzukiVersion::Unknown) {
+                sourceId = akseq::codec::snes::suzukiVersionId(suzuki.version);
+              }
+            }
+            if (sourceId.empty()) {
+              const auto v4 = akseq::codec::snes::probeFf6SpcAram(aram);
+              if (v4.isFf6) {
+                sourceId = v4.variant == akseq::codec::snes::Ff6Variant::ChronoTrigger ? "ct" : "ff6";
+              }
+            }
+            if (sourceId.empty() && akseq::codec::snes::probeSd2Spc(spc.value).isSd2) {
+              sourceId = "sd2";
+            }
+            if (sourceId.empty() && akseq::codec::snes::probeFf5Spc(spc.value).isFf5) {
+              sourceId = "ff5";
+            }
+            if (!sourceId.empty()) {
+              if (const auto* sourceRow = akseq::config::driverById(sourceId); sourceRow != nullptr) {
+                const QString title = QString::fromStdString(akseq::loc::tr(sourceRow->title));
+                infoRow(Field::Driver).value->setText(title);
+                infoRow(Field::Akao).value->setText(QString::fromStdString(
+                    std::string(akseq::config::akaoVersionName(sourceRow->akaoVersion))));
+                infoRow(Field::Tracks).value->setText(QString::number(sourceRow->budget.maxTracks));
+                infoRow(Field::Channels).value->setText(
+                    QStringLiteral("%1 %2")
+                        .arg(sourceRow->budget.channels)
+                        .arg(QString::fromStdString(akseq::loc::tr(
+                            "song.channels.of", {{"count", std::to_string(sourceRow->budget.channels)}}))));
+              }
+              if (const auto* target = akseq::driver::outputTargetForSource(sourceId);
+                  target != nullptr) {
+                suggestOutputDriver(std::string(target->id()));
+              }
+            }
+          }
         }
       }
     }
