@@ -567,12 +567,18 @@ Player::Player(const Sequence& sequence, const PlayerOptions& options) {
   // leaves it absent, so for those songs this block configures an inert unit and the PS1 reverb above is
   // the only effect - the render path is byte-identical to before this feature existed.
   //
-  // THE WHOLE ECHO DECISION IS THE MODEL FIELD. There is no shell flag and no per-game switch: presence
-  // alone selects the S-DSP unit, so a PS1 song cannot reach it and a SNES import cannot forget it.
-  snesEchoModelEnabled_ = sequence.snesEcho.present && sequence.snesEcho.enabled;
-  snesEcho_.configure(sequence.snesEcho, static_cast<double>(sampleRate_));
-  // The Preferences "Echo wet level" is the same user scale the PS1 path applies to its depth.
-  snesEcho_.setWetPercent(options.reverbWetPercent);
+  // THE WHOLE ECHO DECISION IS THE MODEL FIELD, GATED BY THE TARGET'S PERMISSION. Presence alone
+  // used to select the S-DSP unit — which meant an FF5/SD2 import forced to the ff7 target kept the
+  // SNES echo AND disabled the PS1 reverb (the user's "echos in FF7 driver mode"). `snesEchoFromModel`
+  // defaults true so every existing caller is unchanged; the shell clears it for a PlayStation-family
+  // target, and then this block configures an inert unit and the PS1 reverb above is the only effect.
+  snesEchoAllowed_ = options.snesEchoFromModel;
+  snesEchoModelEnabled_ = sequence.snesEcho.present && sequence.snesEcho.enabled && snesEchoAllowed_;
+  if (snesEchoAllowed_) {
+    snesEcho_.configure(sequence.snesEcho, static_cast<double>(sampleRate_));
+    // The Preferences "Echo wet level" is the same user scale the PS1 path applies to its depth.
+    snesEcho_.setWetPercent(options.reverbWetPercent);
+  }
   // Loop range, in ticks.
   //
   // `loopPoint` and `loopEnd` are BYTE offsets within the sequence. The previous code assigned the
@@ -711,6 +717,20 @@ Player::Player(const Sequence& sequence, const PlayerOptions& options) {
   // slide back to this value, so a slide cannot leak into the next note while a transposed passage
   // stays transposed. See the note at the note-on path.
   std::vector<int> transposeOfTrack(trackCount, 0);
+  // ---- THE SOURCE EFFECT PLAYER'S SLIDE-AT-KEY-ON, when the sequence says so ------------------------
+  //
+  // `sequence.snesSfxFirstSlideAtKeyOn` is set by the CT resident-SFX decoder (measured on 00.spc: the
+  // note's own base is 5,716 but the first audible PITCH is 7,030, exactly one `$C8` step in). The four
+  // facts below implement it in the cue builder:
+  //   * `noteSeenOnTrack`: a slide is pre-stepped only when it is armed BEFORE the track's first note;
+  //   * `preStepArmed`/`preStepOffset`: the series' first entry becomes the note-on's pitch reset value,
+  //     and the remaining steps slide one tick earlier (tick+k instead of tick+k+1);
+  //   * `transposeAtPreStep` guards against a slide whose `start` already carries another offset.
+  const bool sfxPreStepAtKeyOn = sequence.snesSfxFirstSlideAtKeyOn;
+  std::vector<bool> noteSeenOnTrack(trackCount, false);
+  std::vector<bool> preStepArmed(trackCount, false);
+  std::vector<int> preStepOffset(trackCount, 0);
+  std::vector<int> transposeAtPreStep(trackCount, 0);
   std::vector<int> panDepthOfTrack(trackCount, 0);
   // 0xCC SlurOn / 0xCD SlurOff, sticky per track like every other driver register.
   std::vector<bool> slurOfTrack(trackCount, false);
@@ -1068,9 +1088,26 @@ Player::Player(const Sequence& sequence, const PlayerOptions& options) {
               const std::vector<std::int32_t> driverSeries =
                   snesDriverSlideSeries(driverSlide->base, driverSlide->from, driverSlide->to,
                                         static_cast<int>(driverSlide->length));
-              for (std::size_t k = 0; k < driverSeries.size(); ++k) {
-                cues_.push_back(Cue{frameOf(e.tick + static_cast<std::int32_t>(k + 1)),
-                                    CueKind::PitchSlide, track, driverSeries[k], 0});
+              // THE CT EFFECT PLAYER'S SLIDE-AT-KEY-ON also applies here: the SFX decoder records a
+              // driver-space slide for the effect, and the measured fact (00.spc's saved PITCH 7,030 with
+              // KON pending, one step above the note's 5,716 base) says the first step is already in force
+              // when the note keys on. The first entry becomes the note-on's pitch reset value and the
+              // remaining steps land one tick earlier.
+              const bool preStep = sfxPreStepAtKeyOn && !noteSeenOnTrack[t] && !preStepArmed[t] &&
+                                   !driverSeries.empty() && start == transposeOfTrack[t];
+              if (preStep) {
+                preStepArmed[t] = true;
+                transposeAtPreStep[t] = transposeOfTrack[t];
+                preStepOffset[t] = driverSeries.front() - transposeOfTrack[t];
+                for (std::size_t k = 1; k < driverSeries.size(); ++k) {
+                  cues_.push_back(Cue{frameOf(e.tick + static_cast<std::int32_t>(k)),
+                                      CueKind::PitchSlide, track, driverSeries[k], 0});
+                }
+              } else {
+                for (std::size_t k = 0; k < driverSeries.size(); ++k) {
+                  cues_.push_back(Cue{frameOf(e.tick + static_cast<std::int32_t>(k + 1)),
+                                      CueKind::PitchSlide, track, driverSeries[k], 0});
+                }
               }
               pitchSlideOfTrack[t] =
                   driverSeries.empty() ? start : driverSeries.back();
@@ -1087,10 +1124,31 @@ Player::Player(const Sequence& sequence, const PlayerOptions& options) {
             //
             // A tick is one sequencer tick: the cues land one tick apart (`e.tick + k`), which is exactly
             // how often the real driver updates the register.
+            //
+            // THE CT EFFECT PLAYER'S SLIDE-AT-KEY-ON (measured on 00.spc; see
+            // `Sequence::snesSfxFirstSlideAtKeyOn`). For an effect whose slide is armed BEFORE the track's
+            // first note, the driver has already advanced one step when it keys the note on, so the note's
+            // first audible pitch is step 1: the series' first entry must land ON the note-on's frame (as
+            // the reset value the note-on pushes), and the rest slide at tick+k instead of tick+k+1.
+            // Without this the effect starts one step (≈3.6 semitones on Cursor) flat for its first tick.
             const std::vector<std::int32_t> series = snesAdditiveSlideSeries(semitones, length);
-            for (std::size_t k = 0; k < series.size(); ++k) {
-              cues_.push_back(Cue{frameOf(e.tick + static_cast<std::int32_t>(k + 1)), CueKind::PitchSlide,
-                                  track, start + series[k], 0});
+            const bool preStep =
+                sfxPreStepAtKeyOn && !noteSeenOnTrack[t] && !preStepArmed[t] && !series.empty() &&
+                start == transposeOfTrack[t];
+            if (preStep) {
+              preStepArmed[t] = true;
+              transposeAtPreStep[t] = transposeOfTrack[t];
+              preStepOffset[t] = start + series.front() - transposeOfTrack[t];
+              // k = 1.. => hardware step 2.. at tick + 1, + 2, ...
+              for (std::size_t k = 1; k < series.size(); ++k) {
+                cues_.push_back(Cue{frameOf(e.tick + static_cast<std::int32_t>(k)), CueKind::PitchSlide,
+                                    track, start + series[k], 0});
+              }
+            } else {
+              for (std::size_t k = 0; k < series.size(); ++k) {
+                cues_.push_back(Cue{frameOf(e.tick + static_cast<std::int32_t>(k + 1)),
+                                    CueKind::PitchSlide, track, start + series[k], 0});
+              }
             }
             pitchSlideOfTrack[t] = target;
             slideCuedOnTrack[t] = true;
@@ -1281,9 +1339,20 @@ Player::Player(const Sequence& sequence, const PlayerOptions& options) {
         // The cue goes out at the note's own frame; a track that has never seen a slide gains none. The
         // sort is stable and keeps this after the ramp's final step when they share a frame, so the note
         // attacks at its written pitch.
-        if (slideCuedOnTrack[t]) {
-          cues_.push_back(Cue{frameOf(e.tick), CueKind::PitchSlide, track, transposeOfTrack[t], 0});
+        // And the CT EFFECT player's slide-at-key-on, measured on 00.spc: when the slide was armed before
+        // this track's first note, the driver keys the note on already one step into the slide, so the
+        // note-on's pitch reset carries that first step instead of the bare transpose. The remaining steps
+        // were scheduled one tick earlier by the 0xA4 branch above. Cleared here so only the first note of
+        // the effect gets it.
+        int resetOffset = transposeOfTrack[t];
+        if (preStepArmed[t]) {
+          resetOffset = transposeAtPreStep[t] + preStepOffset[t];
+          preStepArmed[t] = false;
         }
+        if (slideCuedOnTrack[t]) {
+          cues_.push_back(Cue{frameOf(e.tick), CueKind::PitchSlide, track, resetOffset, 0});
+        }
+        noteSeenOnTrack[t] = true;
         Cue noteOn{frameOf(e.tick), CueKind::NoteOn, track, e.key, 0};
         noteOn.slur = slurred;
         cues_.push_back(noteOn);
@@ -1391,9 +1460,13 @@ Player::Player(const Sequence& sequence, const PlayerOptions& options) {
 std::string Player::effectsDebugSummary() const {
   // BOTH EFFECT FAMILIES, because "the preview has no echo" means different things depending on which one
   // the song should be running. A PS1 song has no S-DSP state (the reverb is the effect); a SNES song has
-  // the S-DSP echo and the PS1 reverb is inert.
+  // the S-DSP echo and the PS1 reverb is inert. A SNES IMPORT UNDER A PS1 TARGET is the third case: the
+  // model still carries the echo, but the target forbids the path, so the summary says so rather than
+  // claiming either family is running it.
   std::string out = "snesEcho[";
-  if (snesEcho_.present()) {
+  if (snesEcho_.present() && !snesEchoAllowed_) {
+    out += "present,not-allowed-by-target";
+  } else if (snesEcho_.present()) {
     out += snesEcho_.enabled() ? "present,enabled" : "present,disabled";
     out += ",steps=" + std::to_string(snesEcho_.processedSteps());
     out += ",audible=" + std::to_string(snesEcho_.audibleSteps());
@@ -1739,13 +1812,13 @@ void Player::applyModulationCue(const Cue& cue) noexcept {
         // and the 0xC2 detail above is the only per-track fact it needs), so this line belongs to the PS1
         // path only. Writing it unconditionally would be harmless for the S-DSP unit - the chunk overrides
         // it - but keeping it here makes the PS1 render byte-identical to before `snesEcho` existed.
-        if (!snesEcho_.present()) reverb_.setEnabled(songReverbEnabled_);
+        if (!(snesEcho_.present() && snesEchoAllowed_)) reverb_.setEnabled(songReverbEnabled_);
       }
       if (cue.b >= 0) {
         // THE DEPTH CUE IS THE SONG'S OWN ECHO VOLUME in SNES terms: the FF4/FF5/FF6 converters write
         // `$D4`/`$F5`/`$F2 EchoVolume` here as EVOL scaled onto PSX's full-wet range. The S-DSP unit
         // inverts that scale; the PS1 path keeps using it as a wet depth.
-        if (snesEcho_.present()) {
+        if (snesEcho_.present() && snesEchoAllowed_) {
           snesEcho_.setVolumeFromDepth(static_cast<std::uint16_t>(cue.b));
         } else {
           reverb_.setDepth(static_cast<std::uint16_t>(cue.b));
@@ -3898,8 +3971,10 @@ void Player::render(std::int16_t* interleaved, std::size_t frames) noexcept {
     // Each effect is one global network on that summed send, and the dry signal is added back per frame
     // and clamped, because the wet can push a loud passage past full scale and wrapping there would be
     // audible as a click rather than as clipping.
-    if (snesEcho_.present()) {
-      // THE S-DSP ECHO REPLACES THE PS1 REVERB ENTIRELY for a song whose model carries one. The PS1 unit
+    if (snesEcho_.present() && snesEchoAllowed_) {
+      // THE S-DSP ECHO REPLACES THE PS1 REVERB ENTIRELY for a song whose model carries one AND whose
+      // TARGET allows it (`snesEchoFromModel`); a PlayStation-family target falls through to the PS1
+      // reverb below instead. The PS1 unit
       // above is inert for such a song (`reverbType` still indexes the table, but nothing processes it),
       // and the enabling rule is the PS1 path's: solo forces it on, bypass forces it off, otherwise the
       // song's own per-track sends decide. The SNES gain is the model's EVOL, so a track's `0xC2` only

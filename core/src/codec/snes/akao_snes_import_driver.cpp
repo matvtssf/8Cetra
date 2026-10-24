@@ -1416,6 +1416,19 @@ base::Result<akseq::codec::akao::Sequence> ctDecodeRomSoundEffect(
   if (!found->verified) {
     decoded.value.diagnostics.push_back("this effect is offered with a caveat: " + found->caveat);
   }
+  // THE EFFECT PLAYER APPLIES THE FIRST SLIDE STEP AT KEY-ON (CT ONLY, measured). Effect 0x00 "Cursor
+  // selection"'s 00.spc oracle saves KON=`0x80` PENDING on voice 7 with PITCH=7,030; the from-t0 capture says
+  // voice 7 is the only voice that sounds and its first audible pitch is 7,030; the decoded note's own base is
+  // 5,716 (slot 2's measured tuning word at key 77). 7,030 - 5,716 is exactly one step of the effect's `$C8
+  // (12,+24)` register slide, so the driver has advanced the slide once by the time the note keys on. Music
+  // decode does NOT set this (there the note starts at its own base; see the Lavos series in docs/94 6C2).
+  // The fact lives on the Sequence because the Player builds cues from the sequence alone, and monitor, MCP
+  // render and WAV export all use that same Player.
+  decoded.value.snesSfxFirstSlideAtKeyOn = true;
+  decoded.value.diagnostics.push_back(
+      "the effect player applies the first slide step at key-on (measured: the 00.spc oracle saves PITCH "
+      "7,030 with KON pending on voice 7, one $C8 step above the note's 5,716 base), so a slide armed before "
+      "the track's first note starts one step in");
   return decoded;
 }
 

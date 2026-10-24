@@ -268,6 +268,26 @@ struct Sequence {
   // instead of gliding by a semitone ratio. Empty for every AKAO/PSX/NES source, so every existing path is
   // untouched. See `DriverPitchSlide` above.
   std::vector<DriverPitchSlide> driverPitchSlides;
+  // ---- THE SOURCE'S EFFECT PLAYER APPLIES THE FIRST STEP OF A SLIDE AT KEY-ON ----
+  //
+  // True only for models decoded from Chrono Trigger's RESIDENT SOUND-EFFECT bank (ctDecodeRomSoundEffect);
+  // false for every music decode and every other driver, so songs are untouched.
+  //
+  // MEASURED, not assumed. The oracle snapshot `I:\Music Work\SPC\CTSoundFX\00.spc` ("Cursor selection")
+  // saves the S-DSP state at the trigger frame with KON=`0x80` PENDING on voice 7 and PITCH=`0x1B76` (7,030),
+  // and the from-t0 capture (`scratch/ctsfx/audit/hw183/00.json`) says voice 7 is the only voice that sounds
+  // and its first audible pitch is 7,030. The decoded note's pitch-table value is 5,716 (slot 2's measured
+  // tuning word at key 77), and 7,030 - 5,716 = +1,314..1,318 = exactly ONE step of the effect's `$C8
+  // (12,+24)` register slide. So the effect player has already advanced the slide once when it keys the note
+  // on: the first audible pitch is step 1, not the note's own base. The USER's reference WAV agrees - it
+  // starts at ~1,781 Hz (7,030 through the sample's rate law) and reaches the top in five ~10.4 ms steps -
+  // while the app, starting at the base, was one step (≈3.6 semitones) flat for the first tick of a ~70 ms
+  // effect, which is the "pitched downward" the user still heard after the stored-rate fold.
+  //
+  // THE PLAYER IMPLEMENTATION is in the 0xA4 additive branch: the series' first entry becomes the note-on's
+  // pitch reset value and the remaining steps slide one tick earlier (see `snesSfxFirstSlideAtKeyOn` use in
+  // player.cpp). Music keeps the measured `$C8`-then-note behaviour where the note starts at its own base.
+  bool snesSfxFirstSlideAtKeyOn = false;
   std::vector<Track> tracks;
   std::vector<std::string> diagnostics;
   std::size_t noteCount = 0;

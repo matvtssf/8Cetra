@@ -25,6 +25,8 @@
 
 #include "akseq/play/akao_bank.h"
 #include "akseq/play/loop_alignment.h"
+#include "akseq/play/player.h"
+#include "akseq/codec/snes/akao_snes_import_driver.h"
 
 #include "akseq/chip/spu_rate.h"
 #include "akseq/codec/snes/ct_sfx_samples_generated.h"
@@ -950,6 +952,73 @@ std::size_t runBank(const std::string& driverId, std::span<const std::uint8_t> r
   return copies;
 }
 
+// ---- THE CT EFFECT PLAYER APPLIES THE FIRST SLIDE STEP AT KEY-ON (docs/135 section 1, measured) ----------
+//
+// Effect 0x00 "Cursor selection": the 00.spc oracle saves KON=`0x80` PENDING on voice 7 with PITCH=7,030, and
+// the from-t0 capture says voice 7 is the only voice that sounds and its first audible pitch is 7,030. The
+// decoded note's own base is 5,716 (slot 2's measured tuning word at key 77), and 7,030 - 5,716 is exactly
+// one step of the effect's `$C8 (12,+24)` register slide. Starting at the base made the effect's first tick
+// ~3.6 semitones flat (the user's "still sounds pitched downward" after the stored-rate fold), so the model
+// carries the fact and the Player applies the first step on the note-on frame.
+//
+// BOTH HALVES ARE CHECKED WITH A CONTROL: without the flag the same Player puts the first slide cue at
+// value 0 (the bare transpose), which is the pre-fix behaviour, so a build that drops the flag or the
+// Player's pre-step branch fails these checks.
+std::pair<std::uint64_t, int> firstPitchSlideCue(const akseq::codec::akao::Sequence& sequence) {
+  using akseq::play::Player;
+  akseq::play::PlayerOptions options{};
+  options.sampleRate = 48000;
+  options.snesAdditivePitchSlide = true;
+  options.pitchRange = akseq::play::PitchRange::WrapSnes;
+  Player player(sequence, options);
+  player.startCueTrace();
+  std::vector<std::int16_t> buffer(4800 * 2, 0);
+  player.render(buffer.data(), 4800);
+  Player::CueRecord records[256];
+  std::uint64_t next = 0;
+  std::uint64_t skipped = 0;
+  const std::size_t count = player.peekCues(0, records, 256, &next, &skipped);
+  for (std::size_t i = 0; i < count; ++i) {
+    if (std::string(akseq::play::cueKindName(records[i].kind)) == "PitchSlide") {
+      return {records[i].frame, records[i].a};
+    }
+  }
+  return {~std::uint64_t{0}, 0};
+}
+
+void checkCursorSlideStartsAtKeyOn(const std::vector<std::uint8_t>& ct) {
+  const auto* driver = akseq::codec::snes::akaoSnesDriverForRom(ct);
+  check(driver != nullptr && driver->decodeRomSoundEffect != nullptr,
+        "CT SFX: the driver exposes a sound-effect decoder");
+  if (driver == nullptr || driver->decodeRomSoundEffect == nullptr) return;
+  akseq::codec::snes::SnesImportOptions importOptions{};
+  auto decoded = driver->decodeRomSoundEffect(ct, 0, importOptions);
+  check(decoded.ok(), std::string("CT effect 0x00 decodes: ") +
+                          (decoded.ok() ? "" : decoded.error.detail));
+  if (!decoded.ok()) return;
+  const akseq::codec::akao::Sequence& sequence = decoded.value;
+  check(sequence.snesSfxFirstSlideAtKeyOn,
+        "CT effect 0x00: the decoder marks the effect player's slide-at-key-on");
+  check(!sequence.driverPitchSlides.empty(),
+        "CT effect 0x00: the decoder records a driver-space slide for the pre-step");
+  const std::vector<std::int32_t> series = akseq::play::snesAdditiveSlideSeries(24, 12);
+  check(!series.empty(), "the additive slide law has an entry for length 12");
+  const auto first = firstPitchSlideCue(sequence);
+  check(first.first == 0, "CT effect 0x00: the first slide cue is on the note-on frame (got frame " +
+                              std::to_string(first.first) + ")");
+  check(!series.empty() && std::abs(first.second - series.front()) <= 2,
+        "CT effect 0x00: the first slide cue carries STEP 1 (" + std::to_string(series.front()) +
+            " units, got " + std::to_string(first.second) + ")");
+  // THE CONTROL: with the flag cleared the same Player's first cue is the bare transpose (0) - the pre-fix
+  // behaviour. This makes the two checks above falsifiable: drop the flag or the Player branch and they fail.
+  akseq::codec::akao::Sequence control = sequence;
+  control.snesSfxFirstSlideAtKeyOn = false;
+  const auto before = firstPitchSlideCue(control);
+  check(before.first == 0 && std::abs(before.second) <= 2,
+        "control: without the flag the first slide cue is the bare transpose (got " +
+            std::to_string(before.second) + ")");
+}
+
 }  // namespace
 
 int main() {
@@ -992,6 +1061,7 @@ int main() {
   checkCtTuningAndDefault(ct);
   checkCtPwmMatchesMusicBank(ct);
   checkCtTamperRefusal(ct);
+  checkCursorSlideStartsAtKeyOn(ct);
   // The CT bank is the nine base rows + their 15 octave copies + one PWM row = 25 articulations; the four
   // rows the copies of slots 6-8 cannot reach (their program would be >= 18) are why copies is 15, not 18.
   {
