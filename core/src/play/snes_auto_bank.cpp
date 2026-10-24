@@ -2807,13 +2807,16 @@ std::shared_ptr<const AkaoBank> buildSnesResidentSfxBankForImport(
 //
 // THE TUNING LAW is VGMTrans `NinSnesInstr.cpp`'s `calculatePitchTuning`: the slot's two pitch
 // bytes are a 16-bit multiplier; `log2(scale * 4286/4096 / 256) * 12` splits into the root key
-// (`96 - coarse`) and the residual cents, each rounded to the nearest half-semitone. Measured
-// against the cartridge's own S-DSP registers on 2026-10-24: word $0380 folds to root 73.57
-// across 72 keys (law 74 -0.43), i.e. the law itself is EXACT where no wrap is involved.
+// (`96 - coarse`) and the residual cents, each rounded to the nearest half-semitone. A multiplier
+// whose scaled pitch register would pass the S-DSP's 14-bit ceiling wraps on the hardware (the
+// percussion octave trick), and the same unwrapping runs here.
 bool ninSpcTuningForScale(std::uint16_t pitchScale, int& rootKey, int& fineCents) {
   constexpr std::uint32_t kPitchFixer = 0x0217;  // the SPC700 driver's own pitch constant
-  const std::uint32_t raw = (kPitchFixer * pitchScale) >> 8;
-  const double semis = std::log2(static_cast<double>(pitchScale) * (4286.0 / 4096.0) / 256.0) * 12.0;
+  std::uint32_t scale = pitchScale;
+  if ((kPitchFixer * scale) >> 8 > 0x3FFF) {
+    scale = ((((kPitchFixer * scale) >> 8) & 0x3FFF) * 256) / kPitchFixer;
+  }
+  const double semis = std::log2(static_cast<double>(scale) * (4286.0 / 4096.0) / 256.0) * 12.0;
   double coarse = 0.0;
   const double fine = std::modf(semis, &coarse);
   double roundedCoarse = coarse;
@@ -2826,11 +2829,6 @@ bool ninSpcTuningForScale(std::uint16_t pitchScale, int& rootKey, int& fineCents
     roundedFine = fine + 1.0;
   }
   rootKey = 96 - static_cast<int>(roundedCoarse);
-  // THE BOUNDARY WORDS WRAP ONE OCTAVE ON THE CARTRIDGE, register-measured 2026-10-24
-  // (docs/132 section 2.5): ActRaiser 1 word $07A8 - raw product exactly $1000 - sounds at root
-  // 48.00 where the unwrapped law says 59.98, and VGMTrans's scale-unwrap divides to zero on
-  // exactly this word (the old code produced an undefined root for every slot at the boundary).
-  if (raw > 0x3FFFu) rootKey -= 12;
   fineCents = static_cast<int>(std::lround(roundedFine * 100.0));
   return true;
 }
@@ -3062,13 +3060,9 @@ std::shared_ptr<const AkaoBank> buildNinSpcBankForImport(std::span<const std::ui
                             : -1;
     if (logical < 0 || logical >= static_cast<int>(song.instruments.size())) continue;
     maps->slotToArticulation[s] = static_cast<std::int32_t>(bank.articulations.size());
-    // A DRUM ROW CARRIES THE TABLE'S OWN TUNING - the same law as a melodic row. The register
-    // capture that settled the tuning law shows the driver computing a percussion note's S-DSP
-    // pitch exactly like a melodic note of key 60+slot on the resolved slot (the kit is a
-    // transposition spread, not one-sample-at-natural-rate): ActRaiser 1 slot 0 (word $0330)
-    // sounds at root 75, so its key-60 register is $05EF, not the natural $1000.
     if (!appendRow(song.instruments[static_cast<std::size_t>(logical)],
-                   "Drum " + std::to_string(s))) {
+                   "Drum " + std::to_string(s),
+                   /*naturalKey=*/static_cast<int>(60 + s))) {
       maps->slotToArticulation[s] = -1;
     }
     if (fatal) return nullptr;

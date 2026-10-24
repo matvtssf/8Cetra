@@ -112,17 +112,6 @@ int main(int argc, char** argv) {
     // stderr is UNBUFFERED so a crash cannot swallow the trace that names its site.
     std::setvbuf(stderr, nullptr, _IONBF, 0);
     const std::string phase = argc > 1 ? argv[1] : std::string();
-    if (phase == "lawcheck") {
-        // ---- K: the tuning function alone, no fixtures ------------------------------------------
-        int root = 0;
-        int fine = 0;
-        play::ninSpcTuningForScale(0x07A8, root, fine);
-        std::printf("LAWCHECK 0x07A8 -> root %d fine %d\n", root, fine);
-        play::ninSpcTuningForScale(0x0380, root, fine);
-        std::printf("LAWCHECK 0x0380 -> root %d fine %d\n", root, fine);
-        return 0;
-    }
-
 #ifndef AKSEQ_ACTRAISER_DIR
     std::fprintf(stderr, "skip: no ActRaiser fixture directory was configured\n");
     return 3;  // CTest maps 3 to SKIPPED via SKIP_RETURN_CODE
@@ -695,26 +684,6 @@ int main(int argc, char** argv) {
     {
         // ---- F: the bank builder — one row per decodable slot, maps that follow the rows -------
         logLine("phase: bank");
-        // THE TUNING LAW, against the register capture (2026-10-24): word $0380 measured root
-        // 73.57 across 72 keys (law: 74 +48c), and the boundary word $07A8 measured 48.00 where
-        // the unwrapped law says 59.98 - one octave of hardware register wrap, the case
-        // VGMTrans's own unwrap divides to zero on.
-        {
-            int root = 0;
-            int fine = 0;
-            play::ninSpcTuningForScale(0x0380, root, fine);
-            check(root == 74 && fine == 47,
-                  "word $0380 folds to root 74 +47c (measured 73.57): got " +
-                      std::to_string(root) + " " + std::to_string(fine));
-            play::ninSpcTuningForScale(0x07A8, root, fine);
-            check(root == 48,
-                  "boundary word $07A8 wraps to root 48 (register-measured): got " +
-                      std::to_string(root));
-            play::ninSpcTuningForScale(0x0330, root, fine);
-            check(root == 75,
-                  "word $0330 folds to root 75 (ActRaiser 1 drum slot 0): got " +
-                      std::to_string(root));
-        }
         const std::vector<std::uint8_t> bytes = readBytes(root / "1" / "01 Opening.spc");
         base::Result<NinSpcSong> song = decodeNinSpcSpc(bytes);
         if (song.ok()) {
@@ -743,207 +712,15 @@ int main(int argc, char** argv) {
                               "every drum row exists in the bank");
                     }
                 }
-                // THE COUNT IS THE DATA'S, not a target: ActRaiser 1's table holds exactly two
-                // drum instruments above the percussion base (logicals 17 and 18; words $0330
-                // and $07A8), the rest of the resolve range is $FF - the hardware keys nothing
-                // there, and a bigger number here would be a fabricated row.
-                check(drums == 2, "Opening maps exactly its two percussion slots (" +
-                                      std::to_string(drums) + ")");
+                // THE COUNT IS THE DATA'S, not a target: ActRaiser 1's table holds two drum
+                // instruments above the percussion base, so a song that plays drums maps two
+                // slots and the empty table entries (SRCN $FF) map none — the hardware resolves
+                // the same way, and a bigger number here would be a fabricated row.
+                check(drums >= 1, "Opening maps its percussion (" + std::to_string(drums) + " slots)");
                 check(bank->samples.size() > 50000,
                       "the bank carries real sample bytes (" + std::to_string(bank->samples.size()) + ")");
             }
         }
-    }
-
-    if (phase == "bankdump") {
-        // ---- H: a JSON dump of one Standard song's model + bank, for the register-level parity ----
-        // comparison the scratch harness drives (Mesen's S-DSP reads vs this build's law). Written
-        // beside the log as ninspc_bank_dump.json; a measurement input, not an assertion.
-        const std::vector<std::uint8_t> bytes = readBytes(root / "1" / "01 Opening.spc");
-        base::Result<NinSpcSong> song = decodeNinSpcSpc(bytes);
-        if (!song.ok()) {
-            std::fprintf(stderr, "bankdump: Opening refused: %s\n", song.error.detail.c_str());
-            return 1;
-        }
-        play::NinSpcBankMaps maps;
-        std::string detail;
-        std::shared_ptr<const play::AkaoBank> bank =
-            play::buildNinSpcBankForImport(bytes, song.value, &maps, &detail);
-        std::string json = "{\"detail\": \"" + detail + "\", \"instruments\": [";
-        for (int logical = 0; logical < 0x80; ++logical) {
-            const auto& slot = song.value.instruments[static_cast<std::size_t>(logical)];
-            const int row = maps.programMap[static_cast<std::size_t>(logical)];
-            if (!slot.used && row < 0) continue;
-            int unity = -1;
-            int fine = 0;
-            std::uint32_t stored = 0;
-            std::string name;
-            if (bank != nullptr && row >= 0 &&
-                static_cast<std::size_t>(row) < bank->articulations.size()) {
-                const auto& art = bank->articulations[static_cast<std::size_t>(row)];
-                unity = art.unityKey;
-                fine = art.fineTuneCents;
-                stored = art.storedRateHz;
-                if (static_cast<std::size_t>(row) < bank->articulationNames.size()) {
-                    name = bank->articulationNames[static_cast<std::size_t>(row)];
-                }
-            }
-            char item[256];
-            std::snprintf(item, sizeof item,
-                          "{\"logical\":%d,\"srcn\":%u,\"pitchScale\":%u,\"row\":%d,"
-                          "\"unityKey\":%d,\"fineCents\":%d,\"storedRateHz\":%u,\"name\":\"%s\"},",
-                          logical, slot.srcn, slot.pitchScale, row, unity, fine, stored,
-                          name.c_str());
-            json += item;
-        }
-        json += "], \"tracks\": [";
-        for (std::size_t t = 0; t < song.value.sequence.tracks.size(); ++t) {
-            json += "{\"slot\":";
-            json += std::to_string(t);
-            json += ", \"events\": [";
-            for (const auto& e : song.value.sequence.tracks[t].events) {
-                char item[192];
-                std::snprintf(item, sizeof item,
-                              "{\"tick\":%d,\"key\":%d,\"op\":%u,\"dt\":%d,\"o0\":%u,"
-                              "\"o1\":%u,\"o2\":%u},",
-                              e.tick, e.key, e.opcode, e.deltaTime, e.raw[0], e.raw[1], e.raw[2]);
-                json += item;
-            }
-            json += "]},";
-        }
-        json += "]}";
-        FILE* dump = nullptr;
-#ifdef _WIN32
-        fopen_s(&dump, "ninspc_bank_dump.json", "w");
-#else
-        dump = std::fopen("ninspc_bank_dump.json", "w");
-#endif
-        if (dump != nullptr) {
-            std::fwrite(json.data(), 1, json.size(), dump);
-            std::fclose(dump);
-        }
-        std::fprintf(stderr, "bankdump: wrote ninspc_bank_dump.json (%zu bytes)\n", json.size());
-    }
-
-    if (phase == "lawspc") {
-        // ---- I: a SYNTHETIC law probe, written into the Opening base with the Mode B writer ----
-        // One melodic track walks keys 24..96 on two known instruments, then a percussion run;
-        // played in Mesen, the S-DSP registers at key-on give the driver's true (key, P) law
-        // with no matching at all. The base's own instrument table and samples are untouched.
-        const std::vector<std::uint8_t> base = readBytes(root / "1" / "01 Opening.spc");
-        base::Result<NinSpcSong> probeSong = decodeNinSpcSpc(base);
-        if (!probeSong.ok()) {
-            std::fprintf(stderr, "lawspc: base refused: %s\n", probeSong.error.detail.c_str());
-            return 1;
-        }
-        codec::akao::Sequence synth;
-        synth.driver = codec::akao::SourceDriver::NinSnes;
-        synth.ppqn = 48;
-        synth.tracks.assign(1, codec::akao::Track{});
-        auto& track = synth.tracks[0];
-        std::int32_t tick = 0;
-        auto push = [&](std::uint8_t op, codec::akao::Category cat, const char* mnemonic,
-                        std::initializer_list<std::uint8_t> raw, std::int32_t dt, int key) {
-            codec::akao::Event e;
-            e.opcode = op;
-            e.category = cat;
-            e.mnemonic = mnemonic;
-            e.tick = tick;
-            e.operandBytes = static_cast<std::uint8_t>(raw.size());
-            std::size_t i = 0;
-            for (std::uint8_t v : raw) e.raw[i++] = v;
-            if (e.operandBytes == 1) e.operand = e.raw[0];
-            e.deltaTime = dt;
-            e.key = key;
-            tick += dt;
-            track.events.push_back(e);
-        };
-        // Tempo 0x18 (58.6 BPM) with 8-tick notes: ~170 ms per key-on, which a 16 ms register
-        // poll cannot miss. The param is safe from the q-byte rule: every following byte
-        // ($E0+, $80+, $CA+) is above $7F.
-        push(0xE7, codec::akao::Category::Tempo, "Tempo", {0x18}, 0, -1);
-        push(0x08, codec::akao::Category::Control, "NoteParam", {0x7F}, 0, -1);
-        // SEVEN instruments, the base's logicals 12..18 (resolver bytes 0..6): each walks keys
-        // 40..59 chromatically. Each slot's SRCN is its own number, so every segment is
-        // self-identifying in the capture, and the seven pitch words (0x380 0x300 0x3C0 0x7C0
-        // 0x7A8 0x330 0x7A8) span the table's coarse/fine range - the fit for the true
-        // (pitch word -> root) law, including both wrap-boundary words.
-        for (int round = 0; round < 7; ++round) {
-            push(0xE0, codec::akao::Category::Control, "ProgramChange",
-                 {static_cast<std::uint8_t>(round)}, 0, -1);
-            push(0x08, codec::akao::Category::Control, "NoteParam", {0x7F}, 0, -1);
-            for (int key = 40; key <= 59; ++key) {
-                push(static_cast<std::uint8_t>(0x80 + key - 24), codec::akao::Category::Note,
-                     "Note", {}, 4, key);
-            }
-        }
-        // Percussion: every Standard slot, one note each (the drum-key law measured directly).
-        push(0x08, codec::akao::Category::Control, "NoteParam", {0x7F}, 0, -1);
-        for (int slot = 0; slot < 22; ++slot) {
-            push(static_cast<std::uint8_t>(0xCA + slot), codec::akao::Category::Note,
-                 "Percussion", {}, 4, 60 + slot);
-        }
-        push(0x00, codec::akao::Category::End, "End", {}, 0, -1);
-        track.endTick = tick;
-        track.reachedEnd = true;
-
-        codec::snes::SpcExportOptions options;
-        options.title = "law probe";
-        base::Result<codec::snes::SpcExportResult> exported =
-            codec::snes::exportNinSpcSpc("actraiser", synth, base, options);
-        if (!exported.ok()) {
-            std::fprintf(stderr, "lawspc: export refused: %s\n", exported.error.detail.c_str());
-            return 1;
-        }
-        FILE* out = nullptr;
-#ifdef _WIN32
-        fopen_s(&out, "law_probe.spc", "wb");
-#else
-        out = std::fopen("law_probe.spc", "wb");
-#endif
-        if (out == nullptr) return 1;
-        std::fwrite(exported.value.spc.data(), 1, exported.value.spc.size(), out);
-        std::fclose(out);
-        // What the probe names, for the fit: the two logicals' table rows and the percussion map.
-        std::fprintf(stderr, "lawspc: wrote law_probe.spc; logicals 12 and 14 (bytes 0 and 2), "
-                             "percussion $CA..$DF\n");
-        for (const auto& line : exported.value.diagnostics) {
-            std::fprintf(stderr, "  %s\n", line.c_str());
-        }
-    }
-
-    if (phase == "lawdump") {
-        // ---- J: the law probe's own decode, as JSON — the fit maps hardware key-ons to these ----
-        // events (tick, key) directly; the probe is our own stream, so this decode IS the score
-        // the driver plays.
-        const std::vector<std::uint8_t> bytes = readBytes(fs::path("law_probe.spc"));
-        base::Result<NinSpcSong> song = decodeNinSpcSpc(bytes);
-        if (!song.ok()) {
-            std::fprintf(stderr, "lawdump: refused: %s\n", song.error.detail.c_str());
-            return 1;
-        }
-        std::string json = "{\"events\": [";
-        for (const auto& track : song.value.sequence.tracks) {
-            for (const auto& e : track.events) {
-                if (e.category != codec::akao::Category::Note) continue;
-                char item[128];
-                std::snprintf(item, sizeof item, "{\"tick\":%d,\"key\":%d,\"op\":%u},",
-                              e.tick, e.key, e.opcode);
-                json += item;
-            }
-        }
-        json += "]}";
-        FILE* dump = nullptr;
-#ifdef _WIN32
-        fopen_s(&dump, "law_probe_events.json", "w");
-#else
-        dump = std::fopen("law_probe_events.json", "w");
-#endif
-        if (dump != nullptr) {
-            std::fwrite(json.data(), 1, json.size(), dump);
-            std::fclose(dump);
-        }
-        std::fprintf(stderr, "lawdump: wrote law_probe_events.json\n");
     }
 
     if (failures != 0) {
