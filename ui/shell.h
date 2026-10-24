@@ -1889,6 +1889,12 @@ class MainWindow : public QMainWindow {
   // snapshot path, exactly as ff5RomMode_/snescartRomGame_ do. A bool (unlike snescartRomGame_'s int)
   // because there is exactly one RD image, and the id `rd` already names its driver.
   bool rdRomMode_ = false;
+  // SUPER MARIO WORLD'S CARTRIDGE (docs/132 §9): true when openRom found the SMW music layout
+  // (the N-SPC list tree + the driver image). Its songs are the stock soundtrack's 36, listed
+  // from the generated table; openSnesSong assembles the chosen song's ARAM image from the ROM
+  // and hands it to the ONE snapshot path, exactly as ff5RomMode_/snescartRomGame_ do.
+  bool ninspcSmwRom_ = false;
+  std::uint32_t ninspcSmwListBase_ = 0;  // the list tree's ROM offset from the same probe
   // THE LOADED SONG'S OWN NAME, when it has one that is not its filename: an FF5 ROM song's table
   // title, or a `.spc`'s embedded title. Empty means "use the path", which is right for a PSF or a
   // plain file import.

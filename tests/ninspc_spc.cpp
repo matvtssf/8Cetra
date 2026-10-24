@@ -7,6 +7,7 @@
 // file would assert about the Earlier profile is recorded in docs/132 section 6 as blocked, and
 // the smw reader is exercised only through the negative (refusal) checks that need no fixture.
 
+#include "akseq/codec/snes/ninspc_rom.h"
 #include "akseq/codec/snes/ninspc_spc.h"
 #include "akseq/codec/snes/ninspc_spc_encode.h"
 #include "akseq/codec/snes/ninspc_to_akao.h"
@@ -743,6 +744,78 @@ int main(int argc, char** argv) {
             }
         }
     }
+
+#ifdef AKSEQ_SMW_ROM
+    if (phase.empty() || phase == "smwrom") {
+        // ---- L: the SMW CARTRIDGE route (docs/132 §9, 2026-10-24) — probe, list, decode a ----
+        // song from the ROM through the synthetic image, and build its bank. Fixture-gated.
+        logLine("phase: smwrom");
+        const std::vector<std::uint8_t> rom = readBytes(AKSEQ_SMW_ROM);
+        check(!rom.empty(), "the SMW cartridge fixture reads");
+        if (!rom.empty()) {
+            const codec::snes::NinSpcRomProbe probe = codec::snes::probeNinSpcSmwRom(rom);
+            check(probe.isSmwRom,
+                  "the SMW cartridge probes as an SMW music ROM: " +
+                      (probe.isSmwRom ? std::string() : probe.reason));
+            if (probe.isSmwRom) {
+                check(codec::snes::ninSpcSmwRomSongCount() == 36,
+                      "the stock soundtrack table carries 36 songs");
+                // EVERY table song must assemble and decode — the fixture set named all of them.
+                std::size_t decoded = 0;
+                std::size_t notesLast = 0;
+                for (std::size_t i = 0; i < codec::snes::ninSpcSmwRomSongCount(); ++i) {
+                    const auto& song = codec::snes::ninSpcSmwRomSong(i);
+                    const auto spcResult =
+                        codec::snes::buildNinSpcSmwRomSpc(rom, probe.listRomBase, song.playlistAram);
+                    check(spcResult.ok(),
+                          std::string(song.title) + " assembles from the cartridge: " +
+                              (spcResult.ok() ? std::string() : spcResult.error.detail));
+                    if (!spcResult.ok()) continue;
+                    if (std::string_view(song.title) == "14a Swimming") {
+                        std::string dump = "  swimming assembled playlist bytes:";
+                        for (std::size_t b = 0; b < 32; ++b) {
+                            char hex[8];
+                            std::snprintf(hex, sizeof hex, " %02X",
+                                          spcResult.value[0x100 + song.playlistAram + b]);
+                            dump += hex;
+                        }
+                        logLine(dump);
+                    }
+                    base::Result<NinSpcSong> decodedSong = decodeNinSpcSpc(spcResult.value);
+                    check(decodedSong.ok(),
+                          std::string(song.title) + " decodes from the assembled image: " +
+                              (decodedSong.ok() ? std::string() : decodedSong.error.detail));
+                    if (!decodedSong.ok()) continue;
+                    if (std::string_view(song.title) == "14a Swimming") {
+                        std::string dump = "  swimming assembled playlist bytes:";
+                        for (std::size_t b = 0; b < 32; ++b) {
+                            char hex[8];
+                            std::snprintf(hex, sizeof hex, " %02X",
+                                          spcResult.value[0x100 + song.playlistAram + b]);
+                            dump += hex;
+                        }
+                        logLine(dump);
+                    }
+                    check(noteCount(decodedSong.value.sequence) > 0,
+                          std::string(song.title) + " lands at least one note");
+                    // the bank builds from the same synthetic image
+                    play::NinSpcBankMaps maps;
+                    std::string bankDetail;
+                    std::shared_ptr<const play::AkaoBank> bank =
+                        play::buildNinSpcBankForImport(spcResult.value, decodedSong.value, &maps,
+                                                       &bankDetail);
+                    check(bank != nullptr && !bank->empty(),
+                          std::string(song.title) + " builds a bank: " + bankDetail);
+                    ++decoded;
+                    notesLast = noteCount(decodedSong.value.sequence);
+                }
+                logLine("smwrom: " + std::to_string(decoded) + " of 36 songs decoded");
+                check(decoded == 36, "every stock song decodes from the cartridge");
+                check(notesLast > 0, "the last song carries notes");
+            }
+        }
+    }
+#endif
 
     if (failures != 0) {
         std::fprintf(stderr, "ninspc_spc: %d check(s) failed\n", failures);

@@ -618,28 +618,65 @@ Not acted on further this round: the shipped bank keeps the §2.5 law and the na
 rows (the best measured behaviour available), and the raw captures above are the starting line
 for the disassembly round that settles it.
 
-## 9. ROM LOADING AND SOUND-EFFECT IMPORT: THE ASSESSMENT (2026-10-24)
+## 9. ROM LOADING AND SOUND-EFFECT IMPORT: SMW SHIPPED, THE ASSESSMENT REVISED (2026-10-24)
 
 The user's round asked whether N-SPC games can load from the cartridge (`.sfc`) with a song list
-like FF4/FF5/FF6/CT, and whether sound effects can be scanned and imported. The honest answer,
-from the driver facts this document already measured:
+like FF4/FF5/FF6/CT, and whether sound effects can be scanned and imported. The first half is now
+SHIPPED for Super Mario World; the honest revision of the earlier assessment:
 
-* **The same ARAM-assembly problem as FF5, but harder.** The SPC700 cannot read the cartridge:
-  the game CPU uploads the driver, the instrument tables, the sample directory and the song data
-  into ARAM at runtime, per scene. FF5's ROM path (docs/86) solved this for one game by
-  replaying its upload script from a generated table, and even that decodes 20 of 67 songs from
-  the ROM alone. ActRaiser's uploads are scene-driven (each stage re-uploads its song set), and
-  Super Mario World's song data is scattered through the ROM with pointer tables the SPC program
-  fixes up at upload time. A ROM song list for either needs per-game upload replay research of
-  the FF5 kind before a single song can be decoded honestly — the `.spc` route remains the
-  supported import path, and a ROM that carries an N-SPC driver is currently refused by name
-  through `openRom`'s registry chain rather than misread by a foreign reader.
-* **Sound effects ARE driver data the probe already sees.** The `$E0` handler's SFX path
-  (§2.1: zero-page `$34` selects it, `$39` is the SFX percussion base, read into
-  `NinSpcProbe::sfxPercussionBase`) and ActRaiser's live echo sweep (§2.6a) show the SFX engine
-  runs in the same ARAM with the same instrument tables. A scan-and-import round would decode
-  the SFX program range the way the CT SFX round (docs/130) did for AKAO V4: enumerate the SFX
-  program space from the snapshot's own tables, decode each entry's short stream, and land them
+### 9.1 THE SMW CARTRIDGE ROUTE (SHIPPED, `ninspc_rom.h/.cpp`)
+
+The earlier "harder than FF5" assessment was wrong for SMW in one load-bearing way: **the game's
+uploads are verbatim copies**. Every upload — the driver, the song-list tree, each song's block,
+the shared instrument table, the sample bank — lands in ARAM byte-identical to its ROM source, so
+a song can be decoded from the cartridge by ASSEMBLING the ARAM image the driver would run and
+handing it to the ordinary `.spc` reader. The measured map (stock USA ROM, all derived at open
+time from the image itself, never hardcoded):
+
+| ARAM range | content | how the region is found |
+|---|---|---|
+| `$0400-$135F` | driver code and data | the driver's vcmd jump-table pattern |
+| `$12C7-$135F` | the shared instrument table (the game copies it to `$5F46` at load) | same upload as the list |
+| `$1360-$13FF` | the song-list tree (the runtime list, uploaded verbatim) | the stock list's own bytes |
+| `$1400-$7FFF` | the song blocks (three upload regions) | per song: the playlist bytes located + structure-validated |
+| `$8000-$BFFF` | the DSP directory + BRR sample bank (DSP `$5D` = `$80`) | the directory's head bytes |
+
+* **The song list**: the stock soundtrack's 36 songs, a generated table (playlist address +
+  title) built exactly like FF5's `kFf5RomSongs` — every row located by the `.spc` fixture set's
+  decode and validated against the cartridge at open time.
+* **The region derivation and its two traps, both measured**: (1) the walk that validates a
+  candidate region MUST start at the playlist's own address — the first version started at the
+  region base and "validated" whatever bytes sat there, so ~11,000 coincidental bases in the
+  game-code area outscored the real regions; (2) the scan window must only require the song
+  content's span, not a full 64 KB ARAM window — the bound cut region B (at `$71B7A`) off
+  entirely. Region candidates are scored by how many table songs they validate (a real region
+  takes a whole group; a coincidental base takes one or two) and the acceptance test is the
+  song's own DECODE with notes — a base a few bytes off the true one can validate a repetitive
+  playlist and then decode garbage (measured on Valley of Bowser at trueBase+4).
+* **The instrument table trap**: the driver reads its table at `$5F46`, but the table's bytes
+  live in the upload block at `$12C7` — the game copies them at load time. Without that copy
+  every slot's SRCN reads stream bytes and nothing decodes ("none of the instrument slots
+  decoded to a playable sample", the first ROM-route run's failure).
+* **The shell route**: `openRom` probes the SMW layout first, lists the 36 songs through the
+  ordinary Song List dialog, and `openSnesSong`/the preview path assemble the chosen song's
+  image into `openSpcBytes`/`previewSpcBytesCore` — the ONE snapshot path, with the ordinary
+  N-SPC decode, bank, same-driver target, bridge and playback. A dump that is not stock (the
+  list tree bytes missing) is refused by name.
+* **Verification**: the `ninspc_spc` gate's `smwrom` phase (fixture-gated on the cartridge):
+  probe, all 36 songs assembled, decoded (notes > 0) and bank-built from the ROM alone.
+
+### 9.2 SOUND EFFECTS: STILL OPEN, NOW WITH THE MEASURED STARTING LINE
+
+SMW's sound effects do NOT use the N-SPC vcmd space — the driver's sound-effect engine has its
+own command set, and no SMW SFX rows are offered (a list that cannot play would be worse than
+none). What this round measured for the future SFX round: the SFX library's ROM region
+(a snapshot captured during SFX-only playback correlates at delta `$6F268` relative to ARAM
+`$1F00`), and the game's own effect-selector lists live inside the list tree (`$1380/$1390/$13A0`
+pointing at the `$1Dxx` effect area). The `$E0` handler's SFX path (§2.1: zero-page `$34`/`$39`)
+and ActRaiser's live echo sweep (§2.6a) show the SFX engine runs in the same ARAM with the same
+instrument tables. The scan-and-import round would decode the SFX program space the way the CT
+SFX round (docs/130) did for AKAO V4: enumerate the SFX program space from the driver's own
+tables, decode each entry's short stream, and land them
   as resident-SFX rows. That is a self-contained future round; nothing in the current import
   blocks it.
 * **What the user should use today**: the `.spc` snapshots for songs (all three games decode),

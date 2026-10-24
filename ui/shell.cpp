@@ -47,6 +47,7 @@
 #include "akseq/codec/snes/akao_snes_v3.h"
 #include "akseq/codec/snes/akao_snes_v3_convert.h"
 #include "akseq/codec/snes/akao_snes_v3_rom.h"
+#include "akseq/codec/snes/ninspc_rom.h"   // SMW cartridge music (docs/132 section 9)
 #include "akseq/codec/snes/snescart_rom.h"   // SD2/SD3/SMRPG cartridge tables (docs/133/134)
 #include "akseq/codec/snes/ff5_sample_library_generated.h"
 // THE V4 PROBE: needed to tell Chrono Trigger's cartridge from FF6's while both are listed by the "ff6"
@@ -9980,6 +9981,18 @@ void MainWindow::previewPlaySong(int row) {
       songListPane_->setPreviewStatus(false, uiText("songlist.preview.status.error"));
       return;
     }
+    // AN SMW CARTRIDGE ROW: the same synthesis-then-audition shape, through the N-SPC route's
+    // own bridge (no effect rows exist for this cartridge — docs/132 §9).
+    if (ninspcSmwRom_ && !snesEffect && snesIndex < static_cast<int>(snesSongs_.size())) {
+      auto image = akseq::codec::snes::buildNinSpcSmwRomSpc(
+          romBytes_, ninspcSmwListBase_,
+          static_cast<std::uint16_t>(snesSongs_[static_cast<std::size_t>(snesIndex)].romOffset));
+      if (image.ok() && previewSpcBytesCore(std::move(*image), previewSampleRate, previewTargetDriver)) {
+        return;
+      }
+      songListPane_->setPreviewStatus(false, uiText("songlist.preview.status.error"));
+      return;
+    }
     const auto* importDriver = akseq::codec::snes::akaoSnesDriverForRom(romBytes_);
     if (importDriver == nullptr) {
       songListPane_->setPreviewStatus(false, uiText("songlist.preview.status.error"));
@@ -13041,6 +13054,47 @@ void MainWindow::openRom(const std::filesystem::path& romPath) {
   ff5RomMode_ = false;
   snescartRomGame_ = -1;
   rdRomMode_ = false;
+  ninspcSmwRom_ = false;
+
+  // ---- SUPER MARIO WORLD'S CARTRIDGE (docs/132 §9) ------------------------------------------------
+  //
+  // The user: "loading Super Mario World roms does not search for the music nor display a sound
+  // effect list." The music half is answered here: the SMW music layout (the N-SPC list tree and
+  // the driver image) is probed from the cartridge's own bytes, and the song list is the stock
+  // soundtrack's 36 — each validated against this image at open time. openSnesSong assembles the
+  // chosen song's ARAM image from the ROM and hands it to the ONE snapshot path (openSpcBytes),
+  // which runs the ordinary N-SPC decode, bank, bridge and playback. The SOUND-EFFECT half is
+  // deliberately absent: SMW's effects do not use the N-SPC vcmd space (the driver's own
+  // sound-effect command set, undecoded — docs/132 §9), so no effect rows are offered rather
+  // than a list that cannot play.
+  {
+    const akseq::codec::snes::NinSpcRomProbe smw =
+        akseq::codec::snes::probeNinSpcSmwRom(romBytes_);
+    if (smw.isSmwRom) {
+      ninspcSmwRom_ = true;
+      ninspcSmwListBase_ = smw.listRomBase;
+      snesSongs_.clear();
+      for (std::size_t i = 0; i < akseq::codec::snes::ninSpcSmwRomSongCount(); ++i) {
+        const auto& s = akseq::codec::snes::ninSpcSmwRomSong(i);
+        akseq::codec::snes::SnesSongEntry entry;
+        entry.index = static_cast<int>(i);
+        entry.title = std::string(s.title);
+        entry.romOffset = s.playlistAram;  // the song's playlist address, an ARAM fact
+        entry.length = 0;                  // the block length is derived at synthesis time
+        entry.addressIsAram = true;
+        snesSongs_.push_back(std::move(entry));
+      }
+      driverId_ = "smw";
+      romRefusal_.clear();
+      statusBar()->showMessage(
+          uiText("status.rom.cartLoaded",
+                 {{"game", std::string("Super Mario World")},
+                  {"songs", std::to_string(snesSongs_.size())}}),
+          9000);
+      if (!suppressModals_) showSongListDialog(SongListDialog::Mode::Rom);
+      return;
+    }
+  }
 
   // ---- SD2 / SD3 / SMRPG CARTRIDGES (docs/133/134) ------------------------------------------------
   //
@@ -15518,6 +15572,32 @@ bool MainWindow::openSnesSong(int songIndex, QString* error, bool replaceBankFor
     // code `openSpc` runs after reading a snapshot. One path, so the mapping modal, the conversion, the
     // bank choice and the per-import resets all apply to a ROM song exactly as they do to a `.spc`.
     //
+    songSourceLabel_ = QString::fromStdString(romPath_.stem().string());
+    return openSpcBytes(*image, error, QString::fromStdString(snesEntry.title), /*replaceBank=*/false,
+                        /*fromRom=*/true);
+  }
+
+  // ---- AN SMW ROM SONG: THE SAME SYNTHESISE-THEN-ONE-PATH SHAPE (docs/132 §9) ---------------------
+  //
+  // `buildNinSpcSmwRomSpc` assembles the chosen song's ARAM image from the cartridge (driver,
+  // list tree, the song's block, the shared instrument table, the sample bank) and
+  // `openSpcBytes` takes it through the ONE snapshot path: the ordinary N-SPC decode, bank,
+  // same-driver target, bridge and playback. The decode acceptance inside the synthesis is what
+  // keeps a song whose block cannot be located from opening as something wrong.
+  if (ninspcSmwRom_) {
+    rememberedSnesMapping_.clear();
+    rememberedSnesTranspose_.clear();
+    rememberedSnesReverb_ = -1;
+    auto image = akseq::codec::snes::buildNinSpcSmwRomSpc(
+        romBytes_, ninspcSmwListBase_,
+        static_cast<std::uint16_t>(snesEntry.romOffset));
+    if (!image.ok()) {
+      if (error != nullptr) {
+        *error = QStringLiteral("Super Mario World ROM image: %1")
+                     .arg(QString::fromStdString(image.error.detail));
+      }
+      return false;
+    }
     songSourceLabel_ = QString::fromStdString(romPath_.stem().string());
     return openSpcBytes(*image, error, QString::fromStdString(snesEntry.title), /*replaceBank=*/false,
                         /*fromRom=*/true);

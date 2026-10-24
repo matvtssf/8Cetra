@@ -127,6 +127,7 @@ src/codec/snes/ff5_rom_songs_data.cpp
   # writes the DT/BSGAME command table and event map into a base RD snapshot's own song region and keeps
   # the driver, tables and sample bank byte-identical -- FF6's writer cannot express this profile.
   src/codec/snes/rd_spc_encode.cpp
+  src/codec/snes/ninspc_rom.cpp
   src/codec/snes/ninspc_spc.cpp
   src/codec/snes/ninspc_spc_encode.cpp
   src/codec/snes/ninspc_to_akao.cpp

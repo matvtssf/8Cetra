@@ -1644,7 +1644,9 @@ target_compile_definitions(ninspc_spc PRIVATE
   "AKSEQ_ACTRAISER_DIR=\"${CMAKE_SOURCE_DIR}/ActRaiser1and2\""
   # THE USER'S SUPER MARIO WORLD RIP SET (2026-10-23). An absolute path because the set lives on
   # the user's music drive; absent, the corpus SKIPs in the log rather than failing.
-  "AKSEQ_SMW_DIR=\"I:/music work/spc/smw\"")
+  "AKSEQ_SMW_DIR=\"I:/music work/spc/smw\""
+  # THE SMW CARTRIDGE (2026-10-24, docs/132 section 9): the ROM fixture for the cartridge route.
+  "AKSEQ_SMW_ROM=\"${CMAKE_SOURCE_DIR}/SMW/Super Mario World (USA).sfc\"")
 add_test(NAME ninspc_spc COMMAND ninspc_spc)
 set_tests_properties(ninspc_spc PROPERTIES SKIP_RETURN_CODE 3)
 
