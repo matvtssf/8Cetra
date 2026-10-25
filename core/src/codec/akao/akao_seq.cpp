@@ -105,7 +105,7 @@ constexpr std::array<OpInfo, 96> kOpTable{{
     /* 0xDD */ {"VibratoDepthFade", Category::Control, 2},
     /* 0xDE */ {"TremoloDepthFade", Category::Control, 2},
     /* 0xDF */ {"PanLfoFade", Category::Control, 2},
-    /* 0xE0 */ {"SustainPedal", Category::Control, 1},  // model-only: the FFX/MIDI pedal (akao_seq.h)
+    /* 0xE0 */ {nullptr, Category::Unknown, 0},
     /* 0xE1 */ {nullptr, Category::Unknown, 0},
     /* 0xE2 */ {nullptr, Category::Unknown, 0},
     /* 0xE3 */ {nullptr, Category::Unknown, 0},

@@ -80,9 +80,9 @@ enum class Category : std::uint8_t {
 // pedal is down releases at the pedal-up tick, re-strikes key a second voice and all held voices
 // release together) and MIDI's control change 64 - which the future MIDI import will map here.
 //
-// The MODEL therefore carries the pedal as its own control event: model opcode 0xE0 (an AKAO byte
-// the format itself does not define - 0xE0..0xE7 are VGMTrans' unimplemented group - so it cannot be
-// confused with a note byte, which is what 0x3C would be), operand 1 = down / 0 = up,
+// The MODEL therefore carries the pedal as its own control event: model opcode 0xE0 (an AKAO byte the
+// format itself does not define - the decoder keeps 0xE0..0xE7 VGMTrans-unimplemented, so a real AKAO
+// file with 0xE0 still errors; only the MODEL and its importers use the byte), operand 1 = down / 0 = up,
 // Category::Control, mnemonic "SustainPedal". It is NOT an AKAO opcode: a byte 0x3C in an AKAO file is
 // a note, so an AKAO encoder must drop this event by name rather than write it (the FFX writer, which
 // can encode it, maps it back to the driver's own 0x3C).

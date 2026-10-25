@@ -2622,7 +2622,8 @@ void Player::applyTrackReverbSend(std::size_t track) noexcept {
 // through `cueKindName` so the core's own tests and the MCP server name a cue the same way.
 namespace {
 constexpr const char* kCueKindNames[] = {
-    "Program",        "Adsr",           "Drum",          "OverlayOff",    "OverlayOn",
+    "Program",        "Adsr",           "Drum",          "SustainPedal",  "OverlayOff",
+    "OverlayOn",
     "OverlayBalance", "AlternateVoiceOff", "AlternateVoiceOn", "Volume",    "Pan",
     "NoteOff",        "NoteOn",         "Tempo",         "Vibrato",       "VibratoOff",
     "Tremolo",        "TremoloOff",     "VibratoDepth",  "TremoloDepth",  "Reverb",
@@ -2630,7 +2631,7 @@ constexpr const char* kCueKindNames[] = {
     "NoiseOn",        "NoiseOff",       "PitchModOn",    "PitchModOff",   "NoiseClock",
     "ReservedVoices",
 };
-static_assert(std::size(kCueKindNames) == 31,
+static_assert(std::size(kCueKindNames) == 32,
               "the CueKind enum grew or shrank: add the name here in enum order");
 }  // namespace
 
