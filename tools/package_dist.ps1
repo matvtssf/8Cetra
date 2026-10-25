@@ -269,6 +269,10 @@ Step "Staging $pkg"
 if (Test-Path -LiteralPath $pkg) { Remove-Item -LiteralPath $pkg -Recurse -Force }
 New-Item -ItemType Directory -Path $pkg -Force | Out-Null
 Copy-Item -LiteralPath $srcExe -Destination (Join-Path $pkg $ExeName)
+$iconSrc = Join-Path $repo 'ui\8Cetra.ico'
+if (Test-Path -LiteralPath $iconSrc) {
+    Copy-Item -LiteralPath $iconSrc -Destination (Join-Path $pkg '8Cetra.ico')
+}
 
 # --- 3b. THE INSTRUMENT DEFINITIONS, WHICH ARE NOT FIXTURES --------------------------------------
 # These are the project's own per-game data (names, GM numbers, drum flags, the sample libraries),
