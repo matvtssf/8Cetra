@@ -1256,8 +1256,8 @@ std::shared_ptr<const AkaoBank> buildSnesSpcSlotBankForImport(std::span<const st
   // Chrono Trigger's at $1F00 are both read by the same finder (the loader shapes differ only in their
   // destinations), so the same law applies to both variants.
   std::uint32_t tuningAt = probe.tuningTableAram;
-  // AND THE PER-PROGRAM ENVELOPE PAGE the same instrument loader names (FF6 `$1A80`, CT `$1F80`), for the
-  // variant whose cartridge envelope this builder can state. See the row loop below.
+  // AND THE PER-PROGRAM ENVELOPE PAGE the same instrument loader names (FF6 `$1A80`, CT `$1F80`); the V3
+  // drivers keep theirs at `$1AC0`/`$18C0`, set by the fallback below. See the row loop.
   std::uint32_t adsrAt = probe.adsrTableAram;
   // ---- THE V3 FALLBACK: FF5 AND SD2 SNAPSHOTS ARE NOT V4 IMAGES, SO THE V4/CT PROBE FINDS NOTHING ----
   //
@@ -1301,6 +1301,10 @@ std::shared_ptr<const AkaoBank> buildSnesSpcSlotBankForImport(std::span<const st
   std::size_t untuned = 0;
   std::size_t namedRows = 0;
   std::size_t envelopeRows = 0;
+  // Among `envelopeRows`, the ones whose pair is NOT the family default `$FF/$E0`: the shaped pairs that
+  // actually change a note's decay. Kept apart so the FF6 report cannot call eight default rows the
+  // cartridge's shaped envelope.
+  std::size_t envelopeShapedRows = 0;
   // WHAT EACH ROW'S BYTES ARE, for the streamed-sample attach after the rows exist: the PSX run length is
   // the geometry the animator's frames must fit. Indexed in articulation order (the piece rows are
   // appended in this order and nothing is added before them).
@@ -1346,28 +1350,54 @@ std::shared_ptr<const AkaoBank> buildSnesSpcSlotBankForImport(std::span<const st
     } else {
       ++untuned;
     }
-    // ---- THE CARTRIDGE'S OWN ENVELOPE FOR THIS SLOT (Chrono Trigger) --------------------------------
+    // ---- THE SNAPSHOT'S OWN PER-SLOT ENVELOPE (Chrono Trigger, Final Fantasy VI, FF5/SD2) ----------
     //
     // THE PLACE THE `--report` SENTENCE WAS WRONG. A row's `adsrFields` are what the Player copies into a
     // track's envelope at every program change (`player.cpp`, `CueKind::Program`: "a program change resets
-    // the track's envelope to the new articulation's own fields"), so a CT row left at the neutral pair
-    // gave every note instant attack and sustain rate 0 = hold for ever: the reported "missing ADSR". The
-    // cartridge's pair per program is at ARAM `$1F80 + 2*program` (the driver's instrument loader names the
-    // page; `probe.adsrTableAram`), and MEASURED over the 92 snapshots the song's programs (32+) carry real
-    // per-song pairs -- Memories of Green 33 = $FF/$EE, Corridors 32 = $FF/$EE and 35 = $FF/$F0, Ruined
-    // World 33 = $FF/$EA, Fanfare 1 34 = $FF/$EC, Peaceful Days 33 = $FF/$ED, song 24 slot 32 = $FE/$E0.
-    // A slot holding 00/00, FF/FF or the repeated C2/1F pointer filler has no envelope and keeps the row's
-    // own (the old behaviour), which is the honest answer for the seven 999 captures whose page is filler.
-    if (adsrAt != 0 &&
-        (probe.variant == snes::Ff6Variant::ChronoTrigger || v3SlotIndexMinus32)) {
-      // CT's page is indexed by the FULL slot number; the V3 pages hold ten entries for song
-      // slots 32..41 and are indexed by (slot - 32) — the same table the converter reads as
-      // `Ff5InstrumentTables::slotAdsr` (docs/44, docs/133).
+    // the track's envelope to the new articulation's own fields"), so a row left at the neutral pair gave
+    // every note instant attack and sustain rate 0 = hold for ever: the reported "missing ADSR".
+    //
+    // CHRONO TRIGGER. The pair per program is at ARAM `$1F80 + 2*program` (the driver's instrument loader
+    // names the page; `probe.adsrTableAram`), and MEASURED over the 92 snapshots the song's programs (32+)
+    // carry real per-song pairs -- Memories of Green 33 = $FF/$EE, Corridors 32 = $FF/$EE and 35 = $FF/$F0,
+    // Ruined World 33 = $FF/$EA, Fanfare 1 34 = $FF/$EC, Peaceful Days 33 = $FF/$ED, song 24 slot 32 =
+    // $FE/$E0. A slot holding 00/00, FF/FF or the repeated C2/1F pointer filler has no envelope and keeps
+    // the row's own, which is the honest answer for the seven 999 captures whose page is filler.
+    //
+    // FINAL FANTASY VI. THE USER'S "the ADSR doesn't work" ON A SNAPSHOT WAS THIS GATE, NOT A MISSING TABLE.
+    // FF6's driver reads its envelope pair at key-on from `$1A80 + 2*program` (docs/49 section 14.5af: the
+    // `$1502` handler does `mov a,!$1A80+y` with `y = 2 x the program from $F601+x`), so the page is indexed
+    // by the FULL program/slot number exactly like CT's -- there is no `-32` here. This loop used to exclude
+    // it (only CT or the V3 fallback ran), which is why the ROM route sounded shaped and a lone `.spc` did
+    // not: the ROM route's converter applies the per-song table at every `$DC`, and this bank now reads the
+    // SAME page the snapshot holds. MEASURED over all 77 `FF6SNES/*.spc` fixtures: 1848 of 1848 real
+    // (slot, pair) pairs the page holds for a bank row are byte-identical to the `ff6SlotAdsrFor` rows the
+    // ROM route applies, with 0 mismatches. The page is the game CPU's RUNTIME per-song state (docs/49
+    // sections 14.5ae/14.5af: lazily filled as programs are assigned to voices), so the report names it as
+    // the snapshot's own page and never as an immutable cartridge table.
+    //
+    // THE V3 DRIVERS (FF5, SD2). Their pages hold ten entries for song slots 32..41 and are indexed by
+    // (slot - 32) -- the same table the converter reads as `Ff5InstrumentTables::slotAdsr` (docs/44,
+    // docs/133). They already landed on the rows; only the report sentence denied it.
+    // A DIR ENTRY ABOVE 63 IS NOT A PROGRAM, AND MUST NOT READ THE PAGE. The S-DSP's SRCN operand is six
+    // bits (`kFf6CtSlotCount`'s comment), so no program above 63 exists to key the table. A snapshot's
+    // directory can still name such a slot through a coincidental LOOP-address match (measured: `106
+    // Fanfare` has one at slot 233); reading `page + 2*entry` for it took unrelated ARAM as an envelope,
+    // which the regression test caught. `pageEntries` is what makes the bound explicit on both full-slot
+    // pages; the V3 page's `-32` index is already inside its own ten entries.
+    const bool fullSlotPage =
+        probe.isFf6 && (probe.variant == snes::Ff6Variant::ChronoTrigger ||
+                        probe.variant == snes::Ff6Variant::FinalFantasy6);
+    if (adsrAt != 0 && (fullSlotPage || v3SlotIndexMinus32)) {
+      // CT's and FF6's pages are indexed by the FULL slot number; the V3 pages are indexed by
+      // (slot - 32), because they hold ten entries for song slots 32..41.
       const std::uint32_t entry =
           v3SlotIndexMinus32
               ? (piece.slot >= 32u && piece.slot <= 41u ? piece.slot - 32u : 0xFFFFFFFFu)
               : static_cast<std::uint32_t>(piece.slot);
-      if (entry != 0xFFFFFFFFu &&
+      const std::uint32_t pageEntries =
+          v3SlotIndexMinus32 ? 10u : static_cast<std::uint32_t>(snes::kFf6CtSlotCount);
+      if (entry != 0xFFFFFFFFu && entry < pageEntries &&
           static_cast<std::uint32_t>(adsrAt) + 2u * entry + 2u <= aram.size()) {
         const std::uint32_t at = static_cast<std::uint32_t>(adsrAt) + 2u * entry;
         const std::uint8_t adsr1 = aram[at];
@@ -1376,6 +1406,10 @@ std::shared_ptr<const AkaoBank> buildSnesSpcSlotBankForImport(std::span<const st
           art.adsrFields = akaoSnesEnvelopeFor(adsr1, adsr2);
           art.adsr = adsrFromFields(art.adsrFields.data());
           ++envelopeRows;
+          // The $FF/$E0 pair IS the family default, so it is counted apart from the shaped pairs: a
+          // report that called 8 default rows "the cartridge's envelope" would overstate what a listener
+          // hears change (the shaped song-slot pairs are the audible ones).
+          if (adsr1 != 0xFFu || adsr2 != 0xE0u) ++envelopeShapedRows;
         }
       }
     }
@@ -1662,14 +1696,21 @@ std::shared_ptr<const AkaoBank> buildSnesSpcSlotBankForImport(std::span<const st
   }
 
   if (detail != nullptr) {
-    char line[2400];
+    char line[3200];
     // THE ENVELOPE SENTENCE, REWRITTEN FOR THE VARIANT. It used to say "the ADSR envelope is still the AKAO
     // family default $FF/$E0 (per-program envelopes are runtime state)" for EVERY snapshot; for Chrono
-    // Trigger that was false once the row loop above started reading the cartridge's own page, and it is the
-    // sentence the user's "some songs are missing adsr" report was pointing at. A CT song now states how many
-    // rows carry the cartridge's pair and how many do not (the seven 999 captures whose page is filler).
-    char envelopeNote[320];
-    if (probe.variant == snes::Ff6Variant::ChronoTrigger) {
+    // Trigger and FF5/SD2 that was false once the row loop above started reading the driver's own page, and
+    // for Final Fantasy VI it was BOTH false and the user's "the ADSR doesn't work" on a lone `.spc`: the
+    // loop excluded its `$1A80` page, so every row stayed neutral while the ROM route (which applies the
+    // same pairs from `ff6SlotAdsrFor`) sounded shaped. Each variant now names its own page and counts what
+    // the rows actually carry. The three sentences that cannot claim a page say WHY instead of defaulting
+    // to the old false one.
+    char envelopeNote[1024];
+    // `probe.isFf6` GUARDS the V4 branches: `Ff6AramProbe::variant` keeps its FF6 default when the probe
+    // found no V4 driver at all, and an FF5/SD2 image (which DOES reach the V3 page) must not be described
+    // with FF6's sentence. This ordering is what the regression test caught on `FF5SNES/101 Ahead on our
+    // Way` before the guard existed.
+    if (probe.isFf6 && probe.variant == snes::Ff6Variant::ChronoTrigger) {
       std::snprintf(envelopeNote, sizeof envelopeNote,
                     "%zu row(s) take the cartridge's own per-program envelope from ARAM $%04X (the ADSR1/"
                     "ADSR2 pair through docs/46's tables; a program change resets the track envelope to it), "
@@ -1677,10 +1718,36 @@ std::shared_ptr<const AkaoBank> buildSnesSpcSlotBankForImport(std::span<const st
                     "C2/1F pointer filler)",
                     envelopeRows, static_cast<unsigned>(adsrAt),
                     bank.articulations.size() - envelopeRows);
+    } else if (probe.isFf6 && probe.variant == snes::Ff6Variant::FinalFantasy6) {
+      std::snprintf(envelopeNote, sizeof envelopeNote,
+                    "%zu row(s) take the snapshot's own per-slot envelope from ARAM $%04X -- the page the "
+                    "driver's key-on reads at `$1A80 + 2*program`, indexed by the FULL slot number (no -32), "
+                    "so a program change resets the track envelope to it through docs/46's tables; %zu of "
+                    "those pairs are SHAPED and %zu are the driver's $FF/$E0 default; this is the game CPU's "
+                    "RUNTIME per-song state as captured in the file, not an immutable cartridge table, and "
+                    "measured over all 77 FF6SNES fixtures it reproduces the ROM route's per-song table "
+                    "exactly; %zu row(s) keep the bank default because their slot holds filler (00/00, FF/FF "
+                    "or the C2/1F pointer filler, or a DIR entry above the 64-program SRCN range)",
+                    envelopeRows, static_cast<unsigned>(adsrAt), envelopeShapedRows,
+                    envelopeRows - envelopeShapedRows, bank.articulations.size() - envelopeRows);
+    } else if (v3SlotIndexMinus32) {
+      std::snprintf(envelopeNote, sizeof envelopeNote,
+                    "%zu row(s) take the per-slot envelope from ARAM $%04X -- the V3 driver's own page, ten "
+                    "entries for song slots 32..41 indexed by (slot - 32) and read through docs/46's tables, "
+                    "so a program change resets the track envelope to it; %zu of those pairs are SHAPED; "
+                    "%zu row(s) keep the bank default because their slot holds no pair there",
+                    envelopeRows, static_cast<unsigned>(adsrAt), envelopeShapedRows,
+                    bank.articulations.size() - envelopeRows);
+    } else if (probe.isFf6 && probe.variant == snes::Ff6Variant::BsGame) {
+      std::snprintf(envelopeNote, sizeof envelopeNote,
+                    "no row takes a per-slot envelope from this builder: Radical Dreamers' per-program `$2380` "
+                    "page is applied by the decoder's `$DC` events instead (see the conversion diagnostic), "
+                    "so a row keeps the AKAO family default $FF/$E0 until such an event reaches its track");
     } else {
       std::snprintf(envelopeNote, sizeof envelopeNote,
-                    "the ADSR envelope is still the AKAO family default $FF/$E0 (per-program envelopes are "
-                    "runtime state)");
+                    "no row takes a per-slot envelope: this image is not one whose driver names an envelope "
+                    "page this builder reads, so every row keeps the AKAO family default $FF/$E0 (for these "
+                    "formats the per-program envelope is runtime state the file does not record)");
     }
     std::snprintf(line, sizeof line,
                   "slot bank: %zu articulation(s) for SRCN slot(s) %d..%d, built from the snapshot's own "
@@ -2261,7 +2328,7 @@ std::shared_ptr<const AkaoBank> buildFf4SpcBankForImport(std::span<const std::ui
   bank.programMapIsPerSong = true;
 
   if (detail != nullptr) {
-    char line[1280];
+    char line[2048];
     std::snprintf(
         line, sizeof line,
         "FF4 snapshot bank: %zu articulation(s) (%zu looped, %zu one-shot) from %zu record(s) read at ARAM "
@@ -2269,7 +2336,12 @@ std::shared_ptr<const AkaoBank> buildFf4SpcBankForImport(std::span<const std::ui
         "word is in a snapshot, so every row is the default unity key; no sample manifest or name table is "
         "in a snapshot either, so every row keeps the 'Sample NN' placeholder; %zu record(s) skipped (zero "
         "start %zu, no END block %zu, shorter than two BRR blocks %zu, not encodable %zu); %zu loop field(s) "
-        "ignored because they are not a whole BRR block inside the stream",
+        "ignored because they are not a whole BRR block inside the stream; the ENVELOPE's limit is stated "
+        "rather than left silent: the $1F00 record table carries each sample's START and LOOP point only "
+        "and has no envelope field, so no per-slot envelope is in this file -- every row keeps the AKAO "
+        "family default $FF/$E0 (the cartridge route's FF4 rows carry the same default; FF4's "
+        "per-instrument GAIN shape is applied by the FF4 output bake, not by a bank row), and the song's "
+        "own $DD-$E0 commands still shape a track at their own ticks",
         bank.articulations.size(), loopedRows, oneShotRows, recordsRead,
         terminated ? "0xFFFF terminator found" : "record table full with no terminator", bank.sampleSize,
         skippedZeroStart + skippedNoEnd + skippedShort + skippedUnusable, skippedZeroStart, skippedNoEnd,

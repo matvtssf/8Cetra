@@ -599,6 +599,19 @@ target_compile_options(ff6_slot_adsr PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissiv
 add_test(NAME ff6_slot_adsr COMMAND ff6_slot_adsr)
 set_tests_properties(ff6_slot_adsr PROPERTIES SKIP_RETURN_CODE 3)
 
+# THE USER'S OTHER HALF OF THE ADSR REPORT: "the ADSR doesn't work" when a lone FF6 `.spc` is opened, while
+# opening the FF6 ROM works. The `.spc` slot bank read the per-slot envelope page for CT ($1F80) and the V3
+# fallback ($1AC0/$18C0) but NOT for FF6 ($1A80), so every FF6 note kept the neutral $FF/$E0 while the ROM
+# route's converter applied the per-song table. This gate asserts the page and that table are the same data
+# on all 77 fixtures, that every bank row carries the ROM route's converted pair, and that the Player's
+# per-track ADSR fields change for Kefka's pizz. Fixture-backed: exits 3 (CTest SKIP) without FF6SNES/.
+add_executable(ff6_spc_slot_envelopes ff6_spc_slot_envelopes.cpp)
+target_link_libraries(ff6_spc_slot_envelopes PRIVATE akseq_core)
+target_compile_options(ff6_spc_slot_envelopes PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
+target_compile_definitions(ff6_spc_slot_envelopes PRIVATE "AKSEQ_FF6_DIR=\"${CMAKE_SOURCE_DIR}/FF6SNES\"")
+add_test(NAME ff6_spc_slot_envelopes COMMAND ff6_spc_slot_envelopes)
+set_tests_properties(ff6_spc_slot_envelopes PROPERTIES SKIP_RETURN_CODE 3)
+
 add_test(NAME ff5_adsr_conversion COMMAND ff5_adsr_conversion)
 set_tests_properties(ff5_adsr_conversion PROPERTIES SKIP_RETURN_CODE 3)
 
