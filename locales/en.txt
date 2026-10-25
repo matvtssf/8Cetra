@@ -1414,6 +1414,9 @@ effect.switch.noise.name = Noise
 effect.switch.noise.explain = Replaces the pitched waveform with the chip's noise generator, for percussion and sound effects.
 effect.switch.reverbDepth.name = Reverb depth
 effect.switch.reverbDepth.explain = Switches the reverb unit on and sets how deep the track is sent into it; the echoes are the decay of that send.
+
+effect.switch.sustain.name = Sustain
+effect.switch.sustain.explain = The song's sustain pedal, as the driver writes it (FFX 0x3C, carried in this model as SustainPedal events; MIDI CC64 lands here too). ON holds the voices whose note-off arrives while the pedal is down until the pedal is released; OFF is the pedal up. Click above the middle line to add a DOWN node, below it for UP.
 effect.edit.programOverlay = OVERLAY PROGRAM
 effect.node.crossfadeArm.name = Crossfade (overlay voice on)
 effect.node.crossfadeArm.explain = Opens a second chip voice for the track. It carries TWO program numbers: the primary voice's articulation and the overlay voice's - the samples the repeated notes play.
@@ -2149,14 +2152,3 @@ hexdoc.cart.romSramCoprocessor = ROM + SRAM + co-processor (0x03)
 hexdoc.cart.romRamCoprocessor = ROM + RAM + co-processor (0x05)
 hexdoc.cart.unknown = cartridge type {code} (not in the common set)
 
-# THE SUSTAIN TAB (the user, 2026-10-24): the driver's sustain pedal as its own view, with a per-song
-# On/Off switch. "On" plays the pedal as the driver wrote it; "Off" releases every note at its own
-# note-off. Sources: the FFX driver's per-track 0x3C, and MIDI CC64 when that import lands.
-app.tab.sustain = Sustain
-app.tab.sustain.hint = Sustain pedal: play the driver's pedal, or release every note dry
-sustain.title = Sustain Pedal
-sustain.explain = The FFX driver has a per-track sustain pedal (0x3C), carried in this song as SustainPedal events. ON plays them as the driver wrote them: a note released while the pedal is down keeps sounding until the pedal is raised. OFF ignores the pedal, so every note releases at its own note-off. MIDI CC64 maps onto the same events when a MIDI file is imported.
-sustain.on = Sustain: ON (pedal played as written)
-sustain.off = Sustain: OFF (release every note at its note-off)
-sustain.status.events = This song carries %1 sustain-pedal events (%2 down, %3 up).
-sustain.status.none = This song carries no sustain-pedal events, so the switch has nothing to act on.

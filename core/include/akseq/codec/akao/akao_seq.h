@@ -80,9 +80,10 @@ enum class Category : std::uint8_t {
 // pedal is down releases at the pedal-up tick, re-strikes key a second voice and all held voices
 // release together) and MIDI's control change 64 - which the future MIDI import will map here.
 //
-// The MODEL therefore carries the pedal as its own control event: model opcode 0xE0 (an AKAO byte the
-// format itself does not define - the decoder keeps 0xE0..0xE7 VGMTrans-unimplemented, so a real AKAO
-// file with 0xE0 still errors; only the MODEL and its importers use the byte), operand 1 = down / 0 = up,
+// The MODEL therefore carries the pedal as its own control event: model opcode 0xFB (an AKAO byte the
+// format does not define - the decoder keeps 0xFB VGMTrans-unimplemented, so a real AKAO file with 0xFB
+// still errors; only the MODEL and its importers use the byte; 0xE0 is avoided because the shell's
+// add-effect list already writes that byte for its Volume insert), operand 1 = down / 0 = up,
 // Category::Control, mnemonic "SustainPedal". It is NOT an AKAO opcode: a byte 0x3C in an AKAO file is
 // a note, so an AKAO encoder must drop this event by name rather than write it (the FFX writer, which
 // can encode it, maps it back to the driver's own 0x3C).
@@ -90,7 +91,7 @@ enum class Category : std::uint8_t {
 // Playback honours it in `play::Player` (`PlayerOptions::sustainEnabled`, default true): a note-off
 // that lands while the pedal is down is moved to the pedal-up tick when the cues are built, which is
 // the same timing the import used to bake into note durations - now a per-song switch instead.
-inline constexpr std::uint8_t kSustainPedalOpcode = 0xE0;
+inline constexpr std::uint8_t kSustainPedalOpcode = 0xFB;
 
 // THE SOURCE TARGET'S PITCH-MODULATION ENVELOPE, ON THE EVENT THAT ARMED IT.
 //

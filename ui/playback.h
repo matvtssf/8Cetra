@@ -298,8 +298,8 @@ class Playback {
   void setReverbSoloed(bool soloed);
   [[nodiscard]] bool reverbSoloed() const { return reverbSoloed_; }
   void setReverbWet(int percent);
-  // THE SUSTAIN SWITCH (the Sustain tab). Applies to the next load; `reloadPlaybackForSustain` in the
-  // shell re-loads the current song so the cue schedule is rebuilt with the new choice. Default on.
+  // THE SUSTAIN GATE. Default on; the pedal itself is edited in the effect rack's Sustain tab (model
+  // 0xFB events), so this exists for checks and for a caller that wants a dry render. Live, not next-load.
   void setSustainEnabled(bool enabled) {
     sustainEnabled_ = enabled;
     // LIVE, not next-load: the Player holds the pedal at render time, so the switch takes effect on the

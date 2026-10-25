@@ -710,12 +710,8 @@ constexpr RailEntry kRail[] = {
     {SidebarIcon::Sequencer, "app.tab.sequencer", "app.tab.sequencer.hint"},
     {SidebarIcon::Tracker, "app.tab.tracker", "app.tab.tracker.hint"},
     {SidebarIcon::Mml, "app.tab.mml", "app.tab.mml.hint"},
-    // THE SUSTAIN TAB (the user, 2026-10-24): the driver pedal as a first-class view, after the three
-    // sequence views so the existing rail indexes (and their separator groups) do not move.
-    {SidebarIcon::Sustain, "app.tab.sustain", "app.tab.sustain.hint"},
 };
 constexpr int kRailCount = static_cast<int>(sizeof(kRail) / sizeof(kRail[0]));
-constexpr int kSustainRailIndex = static_cast<int>(kRailCount) - 1;  // the Sustain entry
 // A rule goes AFTER these tab indexes: after Info (the song's own pages end) and after Samples (the bank's
 // pages end). Sequencer/Tracker/MML are the three views of the SEQUENCE and sit together below the second.
 constexpr int kRailSeparatorAfter[] = {1, 3};
@@ -809,82 +805,6 @@ void MainWindow::applyRailIcons() {
   }
 }
 
-QWidget* MainWindow::buildSustainPage() {
-  // A SMALL PAGE, DELIBERATELY: the user asked for "a new tab for that (on/off)". It states what the
-  // pedal is, what the switch does, whether THIS song carries pedal data, and offers one switch.
-  auto* page = new QWidget(mainStack_);
-  page->setObjectName(QStringLiteral("sustainPage"));
-  auto* layout = new QVBoxLayout(page);
-  const int pad = metrics::kPad * 2;
-  layout->setContentsMargins(pad, pad, pad, pad);
-  layout->setSpacing(metrics::kPad);
-
-  auto* title = new QLabel(uiText("sustain.title"), page);
-  QFont titleFont = title->font();
-  titleFont.setPointSizeF(titleFont.pointSizeF() * 1.5);
-  titleFont.setWeight(QFont::DemiBold);
-  title->setFont(titleFont);
-  layout->addWidget(title);
-
-  auto* explain = new QLabel(uiText("sustain.explain"), page);
-  explain->setWordWrap(true);
-  explain->setObjectName(QStringLiteral("dialogNote"));
-  layout->addWidget(explain);
-
-  sustainToggle_ = new QToolButton(page);
-  sustainToggle_->setObjectName(QStringLiteral("sustainToggle"));
-  sustainToggle_->setCheckable(true);
-  sustainToggle_->setToolButtonStyle(Qt::ToolButtonTextOnly);
-  sustainToggle_->setMinimumSize(280, 48);
-  QFont toggleFont = sustainToggle_->font();
-  toggleFont.setPointSizeF(toggleFont.pointSizeF() * 1.15);
-  sustainToggle_->setFont(toggleFont);
-  layout->addWidget(sustainToggle_, 0, Qt::AlignLeft);
-
-  sustainStatus_ = new QLabel(page);
-  sustainStatus_->setWordWrap(true);
-  sustainStatus_->setObjectName(QStringLiteral("dialogNote"));
-  layout->addWidget(sustainStatus_);
-  layout->addStretch(1);
-
-  connect(sustainToggle_, &QToolButton::clicked, this,
-          [this](bool checked) { onSustainToggled(checked); });
-  return page;
-}
-
-void MainWindow::refreshSustainPane() {
-  if (sustainToggle_ == nullptr || sustainStatus_ == nullptr) return;
-  int down = 0;
-  int up = 0;
-  for (const auto& track : seq_.tracks) {
-    for (const auto& event : track.events) {
-      if (event.opcode != akseq::codec::akao::kSustainPedalOpcode) continue;
-      if (event.category != akseq::codec::akao::Category::Control) continue;
-      if (event.operand != 0) {
-        ++down;
-      } else {
-        ++up;
-      }
-    }
-  }
-  sustainToggle_->setChecked(sustainEnabled_);
-  sustainToggle_->setText(uiText(sustainEnabled_ ? "sustain.on" : "sustain.off"));
-  sustainStatus_->setText(
-      (down + up) > 0
-          ? uiText("sustain.status.events").arg(down + up).arg(down).arg(up)
-          : uiText("sustain.status.none"));
-}
-
-void MainWindow::onSustainToggled(bool enabled) {
-  sustainEnabled_ = enabled;
-  // LIVE: the Player holds note-offs at render time (`Player::setSustainEnabled`), so the switch applies
-  // on the next block. It used to reload the Player here, which WEDGED the window when the click came
-  // through the in-app MCP seam (measured: Responding=false, every later tool call timing out); the
-  // render-time hold replaced that reload for exactly this reason.
-  playback_.setSustainEnabled(enabled);
-  refreshSustainPane();
-}
-
 void MainWindow::updateLoadedState() {
   // NO SONG, NO TABS — and the rail itself never hides.
   //
@@ -973,13 +893,7 @@ void MainWindow::onRailChanged(int index) {
         mainStack_->setCurrentWidget(trackerView_);
         trackerView_->setPlayheadTick(playback_.currentTick());
       }
-    } else if (index == kSustainRailIndex) {
-      // THE SUSTAIN TAB: a per-song switch, refreshed from the model every time it is shown.
-      if (sustainPage_ != nullptr && sustainPageIndex_ >= 0) {
-        mainStack_->setCurrentIndex(sustainPageIndex_);
-        refreshSustainPane();
-      }
-    } else if (mmlTab) {
+        } else if (mmlTab) {
       mainStack_->setCurrentIndex(2);
       // THE HEX VIEWER IS BUILT WHEN THE TAB THAT SHOWS IT IS SHOWN, not on every model change while the tab
       // is hidden: a 64 KiB SPC decode per keystroke would be work nobody can see. `refreshFromModel` sets the
@@ -3700,8 +3614,6 @@ void MainWindow::buildUi() {
     emptyColumn->addWidget(emptyHint_);
     emptyColumn->addStretch(1);
     mainStack_->addWidget(emptyPage_);  // index 4
-  sustainPage_ = buildSustainPage();
-  sustainPageIndex_ = mainStack_->addWidget(sustainPage_);
   }
 
   column->addWidget(bodyRow, 1);
@@ -5649,6 +5561,11 @@ void MainWindow::addEffectToTrack(int track, akseq::edit::EffectKind kind) {
       opcode = 0xAC;
       operands = {16};
       mnemonic = "Noise";
+      break;
+    case akseq::edit::EffectKind::Sustain:
+      opcode = akseq::codec::akao::kSustainPedalOpcode;
+      operands = {1};
+      mnemonic = "SustainPedal";
       break;
     case akseq::edit::EffectKind::Slur:
       opcode = 0xC2;
@@ -8998,9 +8915,7 @@ std::vector<std::string> MainWindow::uiSelfTest() {
                                                                 ? mainStack_->indexOf(trackerView_)
                                                                 : tab == mmlTabIndex_
                                                                       ? 2
-                                                                      : tab == kSustainRailIndex
-                                                                            ? sustainPageIndex_
-                                                                            : 0))
+                                                                      : 0))
             : (mainStack_ != nullptr ? mainStack_->indexOf(emptyPage_) : -1);
     const bool pageCorrect = (page == expectedPage);
     say("tab %d: rail=%d bodyPage=%d %s", tab + 1, railVisible ? 1 : 0, page,
@@ -11510,7 +11425,6 @@ void MainWindow::previewPlaySong(int row) {
       options.hardwareVoices = akseq::config::kPs2Profile.voices;
       options.noteVelocityLane = previewTargetDriverId_ == "ffx" || previewTargetDriverId_ == "it";
     }
-    options.sustainEnabled = sustainEnabled_;
     auto player = std::make_unique<akseq::play::Player>(sequence, options);
     playback_.playSandbox(std::move(player));
     previewPlaying_ = true;
