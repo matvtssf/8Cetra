@@ -70,6 +70,8 @@ struct CommandLineOptions {
   // Mute/solo tracks for a Tracker screenshot (`<mute>:<solo>`, 1-based, 0 = none), so the channel headers'
   // marks can be photographed: they are the only pixel difference the masks make in this pane.
   QCommandLineOption trackerMuteSoloOption{QStringLiteral("uninitialised")};
+  // The snapped guide line, for a screenshot: snap on, and every pane's guide at this pixel x.
+  QCommandLineOption snapGuideOption{QStringLiteral("uninitialised")};
   QCommandLineOption zoomOption{QStringLiteral("uninitialised")};
   QCommandLineOption scrollOption{QStringLiteral("uninitialised")};
   QCommandLineOption newSongOption{QStringLiteral("uninitialised")};

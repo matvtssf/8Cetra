@@ -32,6 +32,7 @@
 #pragma once
 
 #include "theme.h"
+#include "snap_grid.h"
 #include "timeline_scale.h"
 
 #include "akseq/codec/akao/akao_seq.h"
@@ -132,6 +133,13 @@ class ArrangementView : public QAbstractScrollArea {
   bool draggingSeek_ = false;
   [[nodiscard]] std::int32_t tickForX(int x) const;
   void seekFromX(int x);
+  // THE SNAP GUIDE (the user, 2026-10-24): while snap is on, a vertical line at the grid line nearest the
+  // pointer, so the user can see where a note edge will land. The grid is the shell's (the snap pane's), handed
+  // down so this pane's line and the piano roll's line are the same arithmetic.
+  void setSnapGrid(const akseq::ui::SnapGrid& grid, int ticksPerBeat, int beatsPerMeasure, double bpm);
+  // The tick the guide is drawn at, or -1. Exposed for the headless check.
+  [[nodiscard]] std::int32_t snapGuideTick() const { return snapGuideTick_; }
+  [[nodiscard]] std::int32_t snapGuideForCheck(int x);
   // The row's control rectangles, and the value a press at `x` would set. Exposed so the shell's
   // self-test can assert the row's LAYOUT and the bar's RANGE from the same numbers the painter uses,
   // rather than from a second copy of the arithmetic that could agree while the pane was wrong.
@@ -281,6 +289,14 @@ class ArrangementView : public QAbstractScrollArea {
   const akseq::codec::akao::Sequence* seq_ = nullptr;
   const akseq::play::ExpandedTimeline* timeline_ = nullptr;
   const TimelineScale* scale_ = nullptr;
+  // THE SNAP GUIDE's state: the shell's grid, the song's metre and tempo (a Measure or Seconds step needs them),
+  // and the tick the line is drawn at (-1 = no pointer / snap off).
+  akseq::ui::SnapGrid snapGrid_;
+  std::int32_t snapGuideTick_ = -1;
+  int snapTicksPerBeat_ = 48;
+  int snapBeatsPerMeasure_ = 4;
+  double snapBpm_ = 120.0;
+  void updateSnapGuide(int x);
   akseq::view::SongLayout layout_{};
   std::vector<RegionBox> regions_;
   // The region being dragged, and where the pointer has asked for it to start. Held across the gesture and

@@ -33,6 +33,7 @@
 #pragma once
 
 #include "theme.h"
+#include "snap_grid.h"
 
 #include "akseq/codec/akao/akao_seq.h"
 #include "akseq/edit/effect_lanes.h"
@@ -133,6 +134,21 @@ class EffectRackView : public QWidget {
   // Geometry the shell owns and pushes into every timed view. The view converts ticks with
   // `originX + (tick - scrollX) * pixelsPerTick` and nothing else.
   void setTimeline(int originX, double pixelsPerTick, int scrollX);
+  // THE SNAP GUIDE (the user, 2026-10-24): "all panes (sequencer/piano roll/effects) will have a snapped vertical
+  // line appear where the mouse is is closest to it". THIS is the effects pane the user sees — the rack's Main and
+  // per-effect pages replace the bare lanes view in the editor — so the guide is drawn here, from the same grid the
+  // other two panes use.
+  void setSnapGrid(const akseq::ui::SnapGrid& grid, int ticksPerBeat, int beatsPerMeasure, double bpm);
+  [[nodiscard]] std::int32_t snapGuideTick() const { return snapGuideTick_; }
+ protected:
+  // The pages get the pointer events first; the rack listens to them to place the guide (see eventFilter in the
+  // .cpp) and then passes the event on unchanged.
+  bool eventFilter(QObject* watched, QEvent* event) override;
+
+ public:
+  // Drive the guide the way a mouse move does and report the tick it resolved (a check that only read the member
+  // could not tell a working guide from one that never updates).
+  [[nodiscard]] std::int32_t snapGuideForCheck(int x);
   // The effects shown in the per-effect tabs, in tab order starting at page 1. Empty => only "Main".
   void setTabs(const std::vector<akseq::edit::EffectKind>& kinds);
   // WHICH HARDWARE'S VOCABULARY THE EFFECT NAMES ARE IN. The running driver decides: the PS1 SPU has a
@@ -272,6 +288,15 @@ class EffectRackView : public QWidget {
   // The shell's timeline geometry, kept here as well as in the pages because a page created later (a new
   // effect inserted while the song is open) must be told the CURRENT geometry rather than a default.
   int originX_ = 0;
+  // The snap guide: the shell's grid (with the song's metre/tempo), the tick the line is drawn at, and the pointer
+  // state. Same three numbers as the panes above, so the lines agree.
+  akseq::ui::SnapGrid snapGrid_;
+  std::int32_t snapGuideTick_ = -1;
+  int snapTicksPerBeat_ = 48;
+  int snapBeatsPerMeasure_ = 4;
+  double snapBpm_ = 120.0;
+  void updateSnapGuide(int x);
+  [[nodiscard]] std::int32_t tickForX(int x) const;
   double pixelsPerTick_ = 0.0;
   int scrollX_ = 0;
   std::vector<akseq::edit::EffectKind> kinds_;

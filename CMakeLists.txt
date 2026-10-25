@@ -139,6 +139,11 @@ set(AKSEQ_UI_SOURCES
   knob.cpp
   tracker_view.h
   tracker_view.cpp
+  # THE SNAP PANE (the user, 2026-10-24): the header's snap toggle + level dropdown + triplet/dotted modifiers,
+  # with `snap_grid.h` as the one model the pane that offers the levels and the three panes that snap share.
+  snap_grid.h
+  snap_pane.h
+  snap_pane.cpp
   mml_view.h
   mml_view.cpp
   # THE HEX VIEWER (docs/89): the MML tab's second pane. A view of the loaded document and the explanation of

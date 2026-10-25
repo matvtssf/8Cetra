@@ -1,0 +1,363 @@
+#include "snap_pane.h"
+
+#include "icons.h"
+
+#include "akseq/loc/loc.h"
+
+#include <QComboBox>
+#include <QHBoxLayout>
+#include <QLineEdit>
+#include <QToolButton>
+
+#include <algorithm>
+
+namespace akseq::ui {
+namespace {
+
+// The catalog lookup for this file. `uiText` is the shell's own helper and is not visible here; every string this
+// pane shows comes out of the same `loc::tr` the shell's helper wraps.
+QString text(std::string_view key) {
+  return QString::fromStdString(akseq::loc::tr(key));
+}
+
+QString text(std::string_view key, std::initializer_list<akseq::loc::Substitution> values) {
+  return QString::fromStdString(akseq::loc::tr(key, values));
+}
+
+// The dropdown's rows, in the user's own order (2026-10-24). The ORDER here IS the menu order, and the indexes
+// are what `selectLevelForCheck` and the settings file speak, so it must not be sorted by value.
+struct LevelRow {
+  SnapUnit unit;
+  const char* key;
+};
+constexpr LevelRow kLevels[] = {
+    {SnapUnit::Smart, "snap.level.smart"},
+    {SnapUnit::Whole, "snap.level.whole"},
+    {SnapUnit::Half, "snap.level.half"},
+    {SnapUnit::Quarter, "snap.level.quarter"},
+    {SnapUnit::Eighth, "snap.level.eighth"},
+    {SnapUnit::Sixteenth, "snap.level.sixteenth"},
+    {SnapUnit::ThirtySecond, "snap.level.thirtysecond"},
+    {SnapUnit::SixtyFourth, "snap.level.sixtyfourth"},
+    {SnapUnit::Measure, "snap.level.measure"},
+    {SnapUnit::Ticks, "snap.level.ticks"},
+    {SnapUnit::Seconds, "snap.level.seconds"},
+};
+constexpr int kLevelCount = static_cast<int>(sizeof(kLevels) / sizeof(kLevels[0]));
+
+// THE PANE IS TWO ROWS INSIDE kRibbonHeight, so these are small on purpose: 18 + 1 + 20 + 4 of margins = 43 of the
+// 52px ribbon, which leaves the frame breathing and matches the height of the panes beside it.
+constexpr int kToggleWidth = 19;
+constexpr int kToggleHeight = 17;
+constexpr int kLevelBoxHeight = 20;
+constexpr int kArrowWidth = 12;
+
+}  // namespace
+
+SnapPane::SnapPane(const Theme& theme, QWidget* parent) : QFrame(parent), theme_(theme) {
+  setObjectName(QStringLiteral("snapPane"));
+  // TWO ROWS IN ONE NARROW PANE (the user, 2026-10-24: "Let's move the Snap button and the 3 and . to be overtop of
+  // the dropdown to save some horizontal space"):
+  //
+  //   [snap] [3] [.]          <- the switch and the two modifiers, in a row ABOVE
+  //   [      Smart   v     ]  <- the level list underneath, full width
+  //
+  // The pane used to be one wide row (switch, list, 3, .) which cost 210px of header. Stacking the controls above the
+  // list costs nothing horizontally AND satisfies the earlier "extend the dropdown to the length of where those 2
+  // buttons were": the list already spans that width, and choosing a typed level hides the modifiers above it.
+  auto* column = new QVBoxLayout(this);
+  column->setContentsMargins(4, 2, 4, 2);
+  column->setSpacing(1);
+
+  auto* topRow = new QHBoxLayout();
+  topRow->setContentsMargins(0, 0, 0, 0);
+  topRow->setSpacing(2);
+
+  // THE SNAP SWITCH. The transport's own glyph (`TransportIcon::Snap`), drawn at this pane's small size and in the VU
+  // meter's language: no fill, no outline, dim when off, bright when engaged — the user: "The buttons should not be
+  // grey like that, they should follow the same button style as the VU meter."
+  snapButton_ = new QToolButton(this);
+  snapButton_->setObjectName(QStringLiteral("snapToggle"));
+  snapButton_->setCheckable(true);
+  snapButton_->setFocusPolicy(Qt::NoFocus);
+  snapButton_->setFixedSize(kToggleWidth, kToggleHeight);
+  snapButton_->setToolTip(text("snap.toggle.hint"));
+  connect(snapButton_, &QToolButton::clicked, this, [this](bool on) {
+    grid_.enabled = on;
+    emitChanged();
+  });
+  topRow->addWidget(snapButton_);
+
+  topRow->addStretch(1);
+
+  // THE MODIFIERS. "3" is the triplet (two thirds of the level) and "." the dotted one (one and a half times). Small
+  // square toggles, styled like the VU meter's ADSR/VOL/FULL column: transparent, dim when off, bright when engaged.
+  const auto makeModifier = [this, topRow](const char* key, const char* hintKey, const QString& glyph) {
+    auto* b = new QToolButton(this);
+    b->setCheckable(true);
+    b->setFocusPolicy(Qt::NoFocus);
+    b->setFixedSize(kToggleWidth, kToggleHeight);
+    b->setText(glyph);
+    b->setToolTip(text(hintKey));
+    b->setObjectName(QString::fromLatin1(key));
+    {
+      QFont f = b->font();
+      f.setBold(true);
+      f.setPixelSize(10);
+      b->setFont(f);
+    }
+    topRow->addWidget(b);
+    return b;
+  };
+  tripletButton_ = makeModifier("snapTriplet", "snap.triplet.hint", QStringLiteral("3"));
+  dottedButton_ = makeModifier("snapDotted", "snap.dotted.hint", QStringLiteral("."));
+
+  column->addLayout(topRow);
+
+  levelBox_ = new QComboBox(this);
+  levelBox_->setObjectName(QStringLiteral("snapLevelBox"));
+  levelBox_->setFocusPolicy(Qt::ClickFocus);
+  levelBox_->setToolTip(text("snap.level.hint"));
+  levelBox_->setFixedHeight(kLevelBoxHeight);
+  levelBox_->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
+  for (const auto& level : kLevels) {
+    levelBox_->addItem(QString::fromStdString(akseq::loc::tr(level.key)));
+  }
+  auto* listRow = new QHBoxLayout();
+  listRow->setContentsMargins(0, 0, 0, 0);
+  listRow->setSpacing(0);
+  listRow->addWidget(levelBox_, 1);
+
+  // THE CHEVRON. The list itself is bare (the VU meter's style), and Qt's stock arrow does not survive a transparent
+  // combo style — it was invisible in the screenshot, which left the pane looking like a label. This button is the
+  // affordance: it opens the same popup, and it is drawn only from Theme tokens.
+  arrowButton_ = new QToolButton(this);
+  arrowButton_->setObjectName(QStringLiteral("snapArrow"));
+  arrowButton_->setFocusPolicy(Qt::NoFocus);
+  arrowButton_->setFixedSize(kArrowWidth, kLevelBoxHeight);
+  arrowButton_->setText(QStringLiteral("\u25BE"));
+  arrowButton_->setToolTip(text("snap.level.hint"));
+  connect(arrowButton_, &QToolButton::clicked, this, [this]() {
+    if (levelBox_ != nullptr) levelBox_->showPopup();
+  });
+  listRow->addWidget(arrowButton_);
+
+  column->addLayout(listRow);
+
+  connect(tripletButton_, &QToolButton::clicked, this, [this](bool on) {
+    grid_.triplet = on;
+    emitChanged();
+  });
+  connect(dottedButton_, &QToolButton::clicked, this, [this](bool on) {
+    grid_.dotted = on;
+    emitChanged();
+  });
+
+  connect(levelBox_, &QComboBox::currentIndexChanged, this, [this](int index) {
+    if (updating_) return;
+    grid_.unit = levelAt(index);
+    updateQuantityMode();
+    emitChanged();
+  });
+  // THE TYPED QUANTITY. The dropdown is editable ONLY for Measure / Ticks / Seconds; the value is read on Enter and on
+  // focus loss, like the tempo field in the transport pane.
+  connect(levelBox_->lineEdit(), &QLineEdit::editingFinished, this, [this]() {
+    if (updating_ || !grid_.customQuantity()) return;
+    bool ok = false;
+    const int typed = levelBox_->lineEdit()->text().trimmed().toInt(&ok);
+    if (ok) grid_.quantity = std::clamp(typed, 1, 9999);
+    emitChanged();
+  });
+
+  // THE SAME VERTICAL SIZE AS THE PANES BESIDE IT (the user: "Make the pane the same vertical size as the other
+  // panes"). It is not given a fixed height: it fills the header's row exactly as the transport and VU panes do, so a
+  // change to the ribbon's height moves all of them together.
+  setSizePolicy(QSizePolicy::Preferred, QSizePolicy::Expanding);
+  setMinimumWidth(kToggleWidth * 3 + 40);
+
+  setTheme(theme);
+  applyGridToWidgets();
+}
+
+void SnapPane::setTheme(const Theme& theme) {
+  theme_ = theme;
+  if (levelBox_ != nullptr) {
+    // NO FILLS AND NO OUTLINES (the user: "The buttons should not be grey like that, they should follow the same
+    // button style as the VU meter"). The VU meter's ADSR/VOL/FULL column is a column of transparent labels that go
+    // bright when they are the active one; the level list and the two modifiers read the same way, and the list keeps
+    // only its arrow so it still says "there are more choices here".
+    levelBox_->setStyleSheet(
+        QStringLiteral(
+            "QComboBox { background: transparent; color: %1; border: none; padding: 0px 2px; }"
+            "QComboBox:hover { color: %2; }"
+            "QComboBox::drop-down { border: none; width: 0px; }"
+            "QComboBox QAbstractItemView { background: %3; color: %2; border: 1px solid %4;"
+            " selection-background-color: %5; selection-color: %6; }"
+            "QComboBox QLineEdit { background: transparent; color: %2; border: none; }")
+            .arg(theme_.textDim.name(), theme_.textPrimary.name(), theme_.controlBg.name(),
+                 theme_.border.name(), theme_.accent.name(), theme_.windowBg.name()));
+  }
+  const QString toggleSheet = QStringLiteral(
+      "QToolButton { background: transparent; color: %1; border: none; padding: 0px; font-weight: bold; }"
+      "QToolButton:hover { background: transparent; color: %2; }"
+      "QToolButton:checked { background: transparent; color: %2; border: none; font-weight: bold; }")
+                                  .arg(theme_.textFaint.name(), theme_.textPrimary.name());
+  if (tripletButton_ != nullptr) tripletButton_->setStyleSheet(toggleSheet);
+  if (dottedButton_ != nullptr) dottedButton_->setStyleSheet(toggleSheet);
+  if (arrowButton_ != nullptr) arrowButton_->setStyleSheet(toggleSheet);
+  if (snapButton_ != nullptr) {
+    snapButton_->setStyleSheet(QStringLiteral(
+        "QToolButton { background: transparent; border: none; padding: 0px; }"));
+    updateSnapIcon();
+  }
+}
+
+// The snap switch's glyph, coloured by its own state: faint when the grid is off, the primary text colour when it is
+// on — the same "only the engaged one is bright" rule the VU meter's mode column follows.
+void SnapPane::updateSnapIcon() {
+  if (snapButton_ == nullptr) return;
+  const QColor ink = snapButton_->isChecked() ? theme_.textPrimary : theme_.textFaint;
+  snapButton_->setIcon(transportIcon(TransportIcon::Snap, ink, kToggleHeight - 4,
+                                     snapButton_->isChecked()));
+  snapButton_->setIconSize(QSize(kToggleHeight - 4, kToggleHeight - 4));
+}
+
+QString SnapPane::levelText(SnapUnit unit) const {
+  for (const auto& level : kLevels) {
+    if (level.unit == unit) return text(level.key);
+  }
+  return text(kLevels[0].key);
+}
+
+SnapUnit SnapPane::levelAt(int index) const {
+  const int clamped = std::clamp(index, 0, kLevelCount - 1);
+  return kLevels[clamped].unit;
+}
+
+void SnapPane::retranslate() {
+  if (snapButton_ != nullptr) snapButton_->setToolTip(text("snap.toggle.hint"));
+  if (levelBox_ != nullptr) {
+    {
+      const bool wasUpdating = updating_;
+      updating_ = true;
+      for (int i = 0; i < kLevelCount; ++i) levelBox_->setItemText(i, text(kLevels[i].key));
+      updating_ = wasUpdating;
+    }
+    levelBox_->setToolTip(text("snap.level.hint"));
+  }
+  if (tripletButton_ != nullptr) tripletButton_->setToolTip(text("snap.triplet.hint"));
+  if (dottedButton_ != nullptr) dottedButton_->setToolTip(text("snap.dotted.hint"));
+  updateQuantityMode();
+}
+
+void SnapPane::applyGridToWidgets() {
+  updating_ = true;
+  if (snapButton_ != nullptr) {
+    snapButton_->setChecked(grid_.enabled);
+    updateSnapIcon();
+  }
+  if (levelBox_ != nullptr) {
+    for (int i = 0; i < kLevelCount; ++i) {
+      if (kLevels[i].unit == grid_.unit) {
+        levelBox_->setCurrentIndex(i);
+        break;
+      }
+    }
+  }
+  if (tripletButton_ != nullptr) tripletButton_->setChecked(grid_.triplet);
+  if (dottedButton_ != nullptr) dottedButton_->setChecked(grid_.dotted);
+  updating_ = false;
+  updateQuantityMode();
+}
+
+void SnapPane::updateQuantityMode() {
+  if (levelBox_ == nullptr) return;
+  const bool custom = grid_.customQuantity();
+  // THE MODIFIERS GO AWAY FOR A TYPED LEVEL and the list keeps the whole width. In the two-row layout the list already
+  // spans the space the modifiers sit above, so the earlier "extend the dropdown into their width" happens by
+  // construction rather than by resizing anything.
+  if (tripletButton_ != nullptr) tripletButton_->setVisible(!custom);
+  if (dottedButton_ != nullptr) dottedButton_->setVisible(!custom);
+
+  const bool wasUpdating = updating_;
+  updating_ = true;
+  levelBox_->setEditable(custom);
+  if (custom) {
+    if (QLineEdit* edit = levelBox_->lineEdit()) {
+      edit->setValidator(nullptr);
+      edit->setAlignment(Qt::AlignLeft | Qt::AlignVCenter);
+    }
+    // THE TEXT IS THE QUANTITY AND IT IS SELECTED, so the user types over it: "make the text highlight and editable
+    // after selecting it to enter measure quantity".
+    levelBox_->setEditText(QString::number(grid_.quantity));
+    if (QLineEdit* edit = levelBox_->lineEdit()) edit->selectAll();
+    levelBox_->setToolTip(text("snap.quantity.hint", {{"unit", levelText(grid_.unit).toStdString()}}));
+  } else {
+    levelBox_->setToolTip(text("snap.level.hint"));
+  }
+  updating_ = wasUpdating;
+}
+
+void SnapPane::emitChanged() {
+  if (updating_) return;
+  updateQuantityMode();
+  emit gridChanged();
+}
+
+void SnapPane::setGrid(const SnapGrid& grid) {
+  grid_ = grid;
+  applyGridToWidgets();
+}
+
+int SnapPane::levelCount() const noexcept { return kLevelCount; }
+
+int SnapPane::currentLevelIndex() const noexcept {
+  return levelBox_ != nullptr ? levelBox_->currentIndex() : -1;
+}
+
+void SnapPane::selectLevelForCheck(int index) {
+  if (levelBox_ == nullptr) return;
+  levelBox_->setCurrentIndex(std::clamp(index, 0, kLevelCount - 1));
+}
+
+void SnapPane::setTripletForCheck(bool on) {
+  if (tripletButton_ == nullptr) return;
+  tripletButton_->setChecked(on);
+  grid_.triplet = on;
+  emitChanged();
+}
+
+void SnapPane::setDottedForCheck(bool on) {
+  if (dottedButton_ == nullptr) return;
+  dottedButton_->setChecked(on);
+  grid_.dotted = on;
+  emitChanged();
+}
+
+QString SnapPane::quantityTextForCheck() const {
+  if (levelBox_ == nullptr) return QString();
+  if (QLineEdit* edit = levelBox_->lineEdit(); edit != nullptr && grid_.customQuantity()) {
+    return edit->text();
+  }
+  return levelBox_->currentText();
+}
+
+void SnapPane::setQuantityForCheck(int quantity) {
+  grid_.quantity = std::clamp(quantity, 1, 9999);
+  updateQuantityMode();
+  emitChanged();
+}
+
+bool SnapPane::quantityEditableForCheck() const {
+  return levelBox_ != nullptr && levelBox_->isEditable();
+}
+
+int SnapPane::modifiersVisibleForCheck() const {
+  int visible = 0;
+  if (tripletButton_ != nullptr && tripletButton_->isVisible()) ++visible;
+  if (dottedButton_ != nullptr && dottedButton_->isVisible()) ++visible;
+  return visible;
+}
+
+}  // namespace akseq::ui
+

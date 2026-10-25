@@ -319,6 +319,11 @@ void registerOptions(QCommandLineParser& parser, CommandLineOptions& opts) {
       QStringLiteral("Mute/solo tracks for a Tracker screenshot: <mute>:<solo>, 1-based, 0 for none."),
       QStringLiteral("mute:solo"));
   parser.addOption(opts.trackerMuteSoloOption);
+  opts.snapGuideOption = QCommandLineOption(
+      QStringLiteral("snap-guide"),
+      QStringLiteral("Draw the snapped guide line at this pixel x (turns snap on), for a screenshot."),
+      QStringLiteral("x"));
+  parser.addOption(opts.snapGuideOption);
   opts.zoomOption = QCommandLineOption(QStringLiteral("zoom"),
                                 QStringLiteral("Zoom the shared axis by this factor, for a headless check."),
                                 QStringLiteral("factor"));

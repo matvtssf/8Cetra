@@ -13,6 +13,7 @@
 #pragma once
 
 #include "theme.h"
+#include "snap_grid.h"
 
 #include "akseq/codec/akao/akao_seq.h"
 #include "akseq/view/piano_roll.h"
@@ -139,6 +140,16 @@ class PianoRollView : public QAbstractScrollArea {
   // The seek ruler at the top of the notation pane (docs/09 §9.7). A click or drag on it moves the
   // playhead; the view reports the tick it resolved so the shell can seek the player.
   void setSnapMode(int mode);  // 0 off, 1 beat, 2 measure
+  // THE SNAP GRID (the user, 2026-10-24). `setSnapMode`'s three states are superseded by the snap pane's eleven
+  // levels. This replaces it for the note edits AND for the snapped guide line — one grid, one arithmetic, so the
+  // line the user aims at and the tick the edit lands on cannot disagree.
+  void setSnapGrid(const akseq::ui::SnapGrid& grid, int ticksPerBeat, int beatsPerMeasure, double bpm);
+  // The tick the guide line is drawn at, or -1 when snap is off or the pointer is outside this pane. Exposed for
+  // the headless check: whether a line was DRAWN is otherwise invisible to a test.
+  [[nodiscard]] std::int32_t snapGuideTick() const { return snapGuideTick_; }
+  // Drive the guide the way a mouse move does, and report the tick it resolved. A check that only read
+  // `snapGuideTick()` could not tell a working guide from one that never updates.
+  [[nodiscard]] std::int32_t snapGuideForCheck(int x);
   // Note selection, by EVENT IDENTITY rather than screen position, so it survives scrolling, zooming
   // and editing — the property docs/09 §9.5 asks for.
   void setSelectedEvent(int track, std::size_t eventIndex);
@@ -268,6 +279,9 @@ class PianoRollView : public QAbstractScrollArea {
   void wheelEvent(QWheelEvent* event) override;
   void mousePressEvent(QMouseEvent* event) override;
   void mouseMoveEvent(QMouseEvent* event) override;
+  // The snap guide belongs to the pointer: when the pointer leaves the pane the line goes with it, or the pane
+  // would keep advertising a snap position the user is no longer pointing at.
+  void leaveEvent(QEvent* event) override;
   void mouseReleaseEvent(QMouseEvent* event) override;
   void keyPressEvent(QKeyEvent* event) override;
   void keyReleaseEvent(QKeyEvent* event) override;
@@ -363,6 +377,14 @@ class PianoRollView : public QAbstractScrollArea {
 
   std::int32_t playheadTick_ = 0;
   int snapMode_ = 0;
+  // THE SNAP GUIDE (the user, 2026-10-24): the tick the pointer is nearest on the grid, drawn as a vertical line
+  // while snap is on. -1 means no line: snap off, or the pointer has left the pane.
+  akseq::ui::SnapGrid snapGrid_;
+  std::int32_t snapGuideTick_ = -1;
+  int snapTicksPerBeat_ = 48;
+  int snapBeatsPerMeasure_ = 4;
+  double snapBpm_ = 120.0;
+  void updateSnapGuide(int x);
   std::string lastRefusal_;
   std::string lastRefusalMessage_;
   int lastRefusalCode_ = 0;

@@ -35,6 +35,26 @@ transport.snap.off = snap off
 transport.snap.beat = snap beat
 transport.snap.measure = snap measure
 transport.bpm = {value} bpm
+# --- the SNAP PANE (the user, 2026-10-24) ---------------------------------------------------------------
+#. The header pane between the transport pane and the VU meter: the snap switch, the level list, and the two
+#. modifiers beside it. The eleven levels are the user's own list, in their order.
+snap.toggle.hint = Snap on/off
+snap.level.hint = Snap grid level
+snap.triplet.hint = Triplet grid (two thirds of the level)
+snap.dotted.hint = Dotted grid (one and a half times the level)
+#. The dropdown's own text while Measure, Ticks or Seconds is selected: it becomes a number field.
+snap.quantity.hint = Type a number of {unit}
+snap.level.smart = Smart
+snap.level.whole = Whole
+snap.level.half = Half
+snap.level.quarter = Quarter
+snap.level.eighth = Eighth
+snap.level.sixteenth = Sixteenth
+snap.level.thirtysecond = Thirty-second
+snap.level.sixtyfourth = Sixty-fourth
+snap.level.measure = Measure
+snap.level.ticks = Ticks
+snap.level.seconds = Seconds
 transport.position = {elapsed} / {total}
 #. Two timecodes separated by a slash. Both are mm:ss.ss.
 transport.tick = tick {tick} / {last}

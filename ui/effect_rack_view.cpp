@@ -836,6 +836,10 @@ class LaneCanvas : public QWidget {
     verticalZoom_ = factor;
     update();
   }
+  // THE SNAP GUIDE (the user, 2026-10-24): the rack resolves the snapped tick and hands it here; the page draws the
+  // line with its own `xForTick`, so the guide and the lanes share one conversion.
+  void setSnapGuide(bool on, std::int32_t tick);
+  void paintSnapGuide(QPainter& p) const;
   void setTimeline(int originX, double pixelsPerTick, int scrollX) {
     originX_ = originX;
     pixelsPerTick_ = pixelsPerTick;
@@ -1171,6 +1175,9 @@ class LaneCanvas : public QWidget {
   int originX_ = 0;
   double pixelsPerTick_ = 1.0;
   int scrollX_ = 0;
+  // The snap guide's last resolved position, set by the rack (see setSnapGuide).
+  bool snapGuideOn_ = false;
+  std::int32_t snapGuideTick_ = -1;
   double lastPaintMs_ = 0.0;
   double verticalZoom_ = 1.0;
   // The typed level nodes, one per point of this page's Volume lane (empty on every other page). Rebuilt in
@@ -1224,6 +1231,35 @@ class LaneCanvas : public QWidget {
 
 QColor LaneCanvas::laneColour(EffectKind kind) const {
   return theme_.effectColour(kind, Theme::EffectSegmentType::Set);
+}
+
+// THE SNAP GUIDE, ONE PLACE. Every exit from `paintEvent` calls it, because a page showing its "select a track"
+// placeholder is still a pane the user is pointing at — the first screenshot of this feature had the line in the
+// two panes above and missing here, which is exactly the state this call order fixes.
+void LaneCanvas::paintSnapGuide(QPainter& p) const {
+  if (!snapGuideOn_ || snapGuideTick_ < 0) return;
+  const int gx = xForTick(snapGuideTick_);
+  if (gx < originX_ - 1 || gx >= width()) return;
+  QColor guide = theme_.accent;
+  guide.setAlpha(150);
+  p.setPen(QPen(guide, 1.0));
+  p.drawLine(gx, 0, gx, height());
+  const QFontMetrics fm(theme_.uiFont(-1));
+  const QString label = QString::number(snapGuideTick_);
+  const int w = fm.horizontalAdvance(label) + 6;
+  QRect tag(gx + 1, 0, w, fm.height());
+  if (tag.right() > width()) tag.moveLeft(gx - w - 1);
+  p.fillRect(tag, theme_.accent);
+  p.setPen(theme_.windowBg);
+  p.setFont(theme_.uiFont(-1));
+  p.drawText(tag, Qt::AlignCenter, label);
+}
+
+void LaneCanvas::setSnapGuide(bool on, std::int32_t tick) {
+  if (snapGuideOn_ == on && snapGuideTick_ == tick) return;
+  snapGuideOn_ = on;
+  snapGuideTick_ = tick;
+  update();
 }
 
 int LaneCanvas::xForTick(std::int32_t tick) const {
@@ -3975,6 +4011,7 @@ void LaneCanvas::paintEvent(QPaintEvent* event) {
     p.setPen(theme_.textFaint);
     p.drawText(rect(), Qt::AlignCenter,
                QString::fromStdString(akseq::loc::tr("status.nothing.loaded")));
+    paintSnapGuide(p);
     lastPaintMs_ = static_cast<double>(timer.nsecsElapsed()) / 1.0e6;
     return;
   }
@@ -4147,6 +4184,8 @@ void LaneCanvas::paintEvent(QPaintEvent* event) {
   // node EDITOR (item 4); nothing is painted there any more - the explanations are gone.
   p.setPen(theme_.border);
   p.drawLine(originX_ - 1, 0, originX_ - 1, height());
+
+  paintSnapGuide(p);
 
   lastPaintMs_ = static_cast<double>(timer.nsecsElapsed()) / 1.0e6;
 }
@@ -4878,6 +4917,71 @@ void EffectRackView::setVerticalZoom(double factor) {
   update();
 }
 
+void EffectRackView::setSnapGrid(const akseq::ui::SnapGrid& grid, int ticksPerBeat, int beatsPerMeasure,
+                                 double bpm) {
+  snapGrid_ = grid;
+  snapTicksPerBeat_ = std::max(1, ticksPerBeat);
+  snapBeatsPerMeasure_ = std::max(1, beatsPerMeasure);
+  snapBpm_ = bpm > 0.0 ? bpm : 120.0;
+  if (!grid.enabled) snapGuideTick_ = -1;
+  // EVERY PAGE IS TOLD, so switching tabs never leaves a stale line on the page that is drawn next.
+  for (LaneCanvas* page : pages_) {
+    if (page != nullptr) page->setSnapGuide(snapGrid_.enabled, snapGuideTick_);
+  }
+}
+
+std::int32_t EffectRackView::tickForX(int x) const {
+  const double ppt = pixelsPerTick_ > 0.0 ? pixelsPerTick_ : 1.0;
+  const double tick = static_cast<double>(x + scrollX_ - originX_) / ppt;
+  return static_cast<std::int32_t>(std::max(0.0, tick + 0.5));
+}
+
+void EffectRackView::updateSnapGuide(int x) {
+  if (!snapGrid_.enabled) {
+    if (snapGuideTick_ != -1) {
+      snapGuideTick_ = -1;
+      for (LaneCanvas* page : pages_) {
+        if (page != nullptr) page->setSnapGuide(false, -1);
+      }
+    }
+    return;
+  }
+  const std::int32_t snapped =
+      snapGrid_.snapTick(tickForX(x), snapTicksPerBeat_, snapBeatsPerMeasure_, snapBpm_, pixelsPerTick_);
+  if (snapped == snapGuideTick_) return;
+  snapGuideTick_ = snapped;
+  for (LaneCanvas* page : pages_) {
+    if (page != nullptr) page->setSnapGuide(true, snapGuideTick_);
+  }
+}
+
+std::int32_t EffectRackView::snapGuideForCheck(int x) {
+  updateSnapGuide(x);
+  return snapGuideTick_;
+}
+
+// THE PAGES OWN THE POINTER (they carry the node gestures), so the rack listens to them rather than fighting them
+// for the events: a move is translated into the rack's own coordinates and used for the guide, then passed on
+// untouched so every existing gesture behaves exactly as it did.
+bool EffectRackView::eventFilter(QObject* watched, QEvent* event) {
+  if (event->type() == QEvent::MouseMove) {
+    auto* widget = qobject_cast<QWidget*>(watched);
+    if (widget != nullptr) {
+      auto* me = static_cast<QMouseEvent*>(event);
+      const QPoint inRack = widget->mapTo(this, me->position().toPoint());
+      updateSnapGuide(inRack.x());
+    }
+  } else if (event->type() == QEvent::Leave) {
+    if (snapGuideTick_ != -1) {
+      snapGuideTick_ = -1;
+      for (LaneCanvas* page : pages_) {
+        if (page != nullptr) page->setSnapGuide(false, -1);
+      }
+    }
+  }
+  return QWidget::eventFilter(watched, event);
+}
+
 void EffectRackView::setTimeline(int originX, double pixelsPerTick, int scrollX) {
   originX_ = originX;
   pixelsPerTick_ = pixelsPerTick;
@@ -5100,6 +5204,7 @@ void EffectRackView::rebuildTabs() {
   // PAGE 0 IS "Main": every effect the selected track touches, each on its own lane.
   tabs_->addTab(QString::fromStdString(akseq::loc::tr("fx.tab.main")));
   auto* main = new LaneCanvas(0, stack_);
+  main->installEventFilter(this);
   main->setTheme(theme_);
   main->setEffectNameFamily(effectNameFamily_);
   main->setLevelTarget(levelTargetFamily_, levelTargetDriver_);
@@ -5114,6 +5219,7 @@ void EffectRackView::rebuildTabs() {
   // PAGE 1 IS "Tempo": dedicated full-height tempo envelope tab.
   tabs_->addTab(QString::fromStdString(akseq::loc::tr("rack.tempo")));
   auto* tempoPage = new LaneCanvas(1, stack_);
+  tempoPage->installEventFilter(this);
   tempoPage->setTheme(theme_);
   tempoPage->setEffectNameFamily(effectNameFamily_);
   tempoPage->setLevelTarget(levelTargetFamily_, levelTargetDriver_);
@@ -5128,6 +5234,7 @@ void EffectRackView::rebuildTabs() {
   // PAGE 2 IS "Markers": dedicated timeline markers tab.
   tabs_->addTab(QStringLiteral("Markers"));
   auto* markerPage = new LaneCanvas(3, stack_);
+  markerPage->installEventFilter(this);
   markerPage->setTheme(theme_);
   markerPage->setEffectNameFamily(effectNameFamily_);
   markerPage->setLevelTarget(levelTargetFamily_, levelTargetDriver_);

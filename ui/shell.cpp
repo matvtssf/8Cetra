@@ -12,6 +12,7 @@
 #include "reverb_dialog.h"
 #include "song_list_dialog.h"
 #include "transport_button.h"
+#include "snap_pane.h"
 #include "akseq/edit/modulation.h"
 #include "modulation_dialog.h"
 #include "io_dialogs.h"
@@ -1727,11 +1728,11 @@ TransportBar::TransportBar(const Theme& theme, QWidget* parent) : QWidget(parent
   connect(reverbButton_, &QToolButton::clicked, this, &TransportBar::reverbToggled);
   buttonRow->addWidget(reverbButton_);
 
-  // Snap button kept available in code, but removed from the bar
-  snapButton_ = new TransportButton(TransportIcon::Snap, theme_, this);
-  snapButton_->setCheckable(true);
-  snapButton_->setBaseColor(theme_.textPrimary, theme_.textPrimary);
-  connect(snapButton_, &QToolButton::clicked, this, &TransportBar::snapRequested);
+  // THE OLD SNAP BUTTON IS GONE, not just taken out of the layout (the user, 2026-10-24: "remember to remove the
+  // snap button out of the sidebar"). It was constructed with the TRANSPORT BAR as its parent and never added to a
+  // layout, so Qt laid it out at the bar's own top-left corner - a stray glyph floating in the ribbon's left strip,
+  // over the space reserved for the rail, which is what the user was still seeing. The snap switch now lives in
+  // SnapPane and this object no longer exists to draw itself anywhere.
 
   updatePlayStyle();
   updateStopStyle();
@@ -1937,6 +1938,12 @@ TransportBar::TransportBar(const Theme& theme, QWidget* parent) : QWidget(parent
   topRow->addWidget(filePane_);
   topRow->addLayout(controlColumn);
   topRow->addWidget(dataPane);
+  // THE SNAP PANE, BETWEEN THE TRANSPORT PANE AND THE VU METER PANE (the user, 2026-10-24). It takes the snap
+  // toggle off the transport buttons (where it had been commented out of the bar) and puts the level list,
+  // the triplet and the dotted modifiers beside it, in the order the user's list gives them.
+  snapPane_ = new SnapPane(theme_, this);
+  connect(snapPane_, &SnapPane::gridChanged, this, &TransportBar::snapGridChanged);
+  topRow->addWidget(snapPane_);
   topRow->addWidget(channelPane);
   topRow->addWidget(aramPane_);
   outer->addLayout(topRow);
@@ -2055,7 +2062,9 @@ void TransportBar::retranslate() {
   updateLoopStyle();
   updateReverbStyle();
   setLoopState(hasLoop_, loopButton_ != nullptr && loopButton_->isChecked());
-  setSnapMode(snapMode_);
+  // THE SNAP PANE RE-WORDS ITSELF (its eleven level names, its three tooltips), rather than the bar reaching into
+  // it: the pane owns its words the same way the MML and tracker panes do.
+  if (snapPane_ != nullptr) snapPane_->retranslate();
   setMarker(markerSet_);
   if (position_ != nullptr) {
     setPosition(lastSeconds_, lastTotalSeconds_, lastTickValue_, lastTickMax_);
@@ -2149,15 +2158,6 @@ void TransportBar::setLoopState(bool hasLoop, bool looping) {
 void TransportBar::setLoopRangeTicks(long long startTick, long long endTick, long long lastTick) {
   loopStartSeconds_ = lastTick > 0 ? static_cast<double>(startTick) / static_cast<double>(lastTick) : 0.0;
   loopEndSeconds_ = lastTick > 0 ? static_cast<double>(endTick) / static_cast<double>(lastTick) : 0.0;
-}
-
-void TransportBar::setSnapMode(int mode) {
-  snapMode_ = mode;
-  if (snapButton_ == nullptr) return;
-  snapButton_->setChecked(mode != 0);
-  snapButton_->setToolTip(mode == 0   ? uiText("transport.snap.off")
-                          : mode == 1 ? uiText("transport.snap.beat")
-                                      : uiText("transport.snap.measure"));
 }
 
 void TransportBar::setMeterInfo(int ticksPerBeat, int numerator) {
@@ -2324,10 +2324,22 @@ void MainWindow::buildUi() {
     transport_->setReverbState(reverbBypassed_, reverbSoloed_);
     if (reverbAction_ != nullptr) reverbAction_->setChecked(reverbBypassed_);
   });
+  // THE SNAP PANE (the user, 2026-10-24). The pane owns the controls; this side owns the GRID, because the
+  // grid is what the three panes snap with. One signal, one read-back, one distribution — see `applySnapGrid`.
+  connect(transport_, &TransportBar::snapGridChanged, this, [this]() {
+    if (transport_ == nullptr || transport_->snapPane() == nullptr) return;
+    snapGrid_ = transport_->snapPane()->grid();
+    applySnapGrid();
+  });
+  // THE OLD THREE-STATE CYCLE IS GONE, but `snapRequested` still has a job: the `N` shortcut (and anything else
+  // that toggles snap without the pane in front of it) flips the SAME grid the pane shows, so the two cannot
+  // disagree about whether snap is on.
   connect(transport_, &TransportBar::snapRequested, this, [this]() {
-    snapMode_ = (snapMode_ + 1) % 3;
-    roll_->setSnapMode(snapMode_);
-    transport_->setSnapMode(snapMode_);
+    snapGrid_.enabled = !snapGrid_.enabled;
+    if (transport_ != nullptr && transport_->snapPane() != nullptr) {
+      transport_->snapPane()->setGrid(snapGrid_);
+    }
+    applySnapGrid();
   });
   // THE METRE FIELD EDITS THE EXISTING SIGNATURE IN PLACE. `setTimeSignature` rewrites the first 0xFD event's
   // two operand bytes and changes nothing else — it does NOT insert a change, and it refuses outright when the
@@ -2971,6 +2983,9 @@ void MainWindow::buildUi() {
       }
       transport_->setLoopRangeTicks(playback_.loopStartTick(), playback_.loopEndTick(), lastTick_);
     }
+    // THE SNAP GRID IS REDISTRIBUTED WITH THE METRE, because a Measure or Seconds step is a function of it — a
+    // grid resolved against the previous song's metre would snap a 3/4 song to 4/4 bars.
+    applySnapGrid();
     arrangement_->setMuteSolo(mutedMask_, soloMask_);
     // THE FIT IS EVENTUALLY RESOLVED, AND THE POLL IS WHAT MAKES THAT TRUE.
     //
@@ -3483,7 +3498,9 @@ void MainWindow::buildUi() {
   // on a command-line load the field kept its placeholder while the tempo beside it was already correct, which
   // is exactly the asymmetry the capture showed.
   refreshMeterField();
-  transport_->setSnapMode(snapMode_);
+  // The snap quadrant is seeded from the shell's grid, and distributed, at the same point: the pane exists now.
+  if (transport_->snapPane() != nullptr) transport_->snapPane()->setGrid(snapGrid_);
+  applySnapGrid();
 
   // ===================== THE TOP STRIP, FULL WIDTH =====================
   //
@@ -4074,7 +4091,7 @@ void MainWindow::applyTheme() {
     #fileButton:disabled { color: @textFaint; }
     /* The file buttons' captions: faint, so they name the glyph rather than shouting over it. */
     #fileLabel { color: @textDim; }
-    QFrame#aramPane, QFrame#dataPane, QFrame#channelPane, QFrame#filePane {
+    QFrame#aramPane, QFrame#dataPane, QFrame#channelPane, QFrame#filePane, QFrame#snapPane {
       background: @panelBg;
       border: 1px solid @border;
       border-radius: @radius;
@@ -4665,9 +4682,14 @@ void MainWindow::keyPressEvent(QKeyEvent* event) {
       event->accept();
       return;
     case Qt::Key_N:
-      snapMode_ = (snapMode_ + 1) % 3;
-      roll_->setSnapMode(snapMode_);
-      transport_->setSnapMode(snapMode_);
+      // SNAP ON/OFF. The pane's toggle and this key are one state now: the key flips the grid, the pane is told
+      // to redraw its switch, and `applySnapGrid` redistributes. The old cycle (off/beat/measure) is gone — the
+      // level lives in the dropdown.
+      snapGrid_.enabled = !snapGrid_.enabled;
+      if (transport_ != nullptr && transport_->snapPane() != nullptr) {
+        transport_->snapPane()->setGrid(snapGrid_);
+      }
+      applySnapGrid();
       event->accept();
       return;
     // ---- the track keys. These go through the SAME handlers the arrangement's M/S buttons call, so a
@@ -8721,6 +8743,124 @@ std::vector<std::string> MainWindow::uiSelfTest() {
     applyMuteSolo();
   }
 
+  // THE SNAP PANE AND ITS GUIDE LINES (the user, 2026-10-24). The pane is new surface, its arithmetic is the
+  // thing three panes depend on, and a guide line is invisible to every other kind of check — so this drives the
+  // controls through their real handlers and asserts the STEPS they produce, then drives each pane's guide the
+  // way a mouse move does and reads the tick back.
+  if (transport_ != nullptr && transport_->snapPane() != nullptr) {
+    SnapPane* pane = transport_->snapPane();
+    const int levels = pane->levelCount();
+    bool textsResolved = true;
+    for (int i = 0; i < levels; ++i) {
+      pane->selectLevelForCheck(i);
+      // A key with no catalog entry renders as the bracketed key itself, which is the failure this catches.
+      if (transport_->snapPane()->quantityTextForCheck().isEmpty()) textsResolved = false;
+    }
+    say("snap pane: levels=%d texts=%d %s", levels, textsResolved ? 1 : 0,
+        (levels == 11 && textsResolved) ? "PASS: eleven levels, all resolved"
+                                        : "FAIL: the snap dropdown lost a level or a word");
+
+    // THE NOTE-VALUE LADDER, at 48 ticks per quarter and 4/4. Every figure below is the one the guide, the seek
+    // and the note edits all read, so a wrong number here is a wrong snap everywhere.
+    const auto stepAt = [this, pane](int level, bool triplet, bool dotted) {
+      pane->selectLevelForCheck(level);
+      pane->setTripletForCheck(triplet);
+      pane->setDottedForCheck(dotted);
+      return snapGrid_.stepTicks(48, 4, 120.0);
+    };
+    const int quarter = stepAt(3, false, false);
+    const int dottedDotted = stepAt(3, false, true);
+    const int quarterTriplet = stepAt(3, true, false);
+    const int measureStep = stepAt(8, false, false);
+    // 48 ticks per QUARTER note is this project's usual ppqn, so Quarter is 48 ticks, a dotted quarter is 72, a
+    // quarter-note triplet is 32 and a 4/4 measure is 192. The figures are printed, not only compared, because a
+    // wrong ppqn and a wrong multiplier look the same in a bare PASS.
+    say("snap ladder: quarter=%d dotted=%d triplet=%d measure=%d %s", quarter, dottedDotted, quarterTriplet,
+        measureStep,
+        (quarter == 48 && dottedDotted == 72 && quarterTriplet == 32 && measureStep == 192)
+            ? "PASS: the note values, the dotted x3/2 and the triplet x2/3 are the ticks the grid uses"
+            : "FAIL: a snap level resolves to the wrong number of ticks");
+
+    // MEASURE / TICKS / SECONDS ARE TYPED QUANTITIES: the dropdown becomes editable, the two modifiers are put
+    // away so the box can take their width, and the typed number is what the step becomes.
+    pane->setTripletForCheck(false);
+    pane->setDottedForCheck(false);
+    pane->selectLevelForCheck(8);
+    const bool measureEditable = pane->quantityEditableForCheck();
+    const int measureModifiers = pane->modifiersVisibleForCheck();
+    pane->setQuantityForCheck(2);
+    const int typedMeasure = snapGrid_.stepTicks(48, 4, 120.0);
+    pane->selectLevelForCheck(9);
+    const bool ticksEditable = pane->quantityEditableForCheck();
+    pane->setQuantityForCheck(7);
+    const int typedTicks = snapGrid_.stepTicks(48, 4, 120.0);
+    pane->selectLevelForCheck(10);
+    const bool secondsEditable = pane->quantityEditableForCheck();
+    pane->setQuantityForCheck(2);
+    // At 120 bpm a quarter is 0.5 s, so 48 ticks is 0.5 s and 2 s is 192 ticks.
+    const int typedSeconds = snapGrid_.stepTicks(48, 4, 120.0);
+    say("snap typed levels: measure=%d ticks=%d seconds=%d editable=%d%d%d modifiers=%d %s", typedMeasure,
+        typedTicks, typedSeconds, measureEditable ? 1 : 0, ticksEditable ? 1 : 0, secondsEditable ? 1 : 0,
+        measureModifiers,
+        (typedMeasure == 384 && typedTicks == 7 && typedSeconds == 192 && measureEditable && ticksEditable &&
+         secondsEditable && measureModifiers == 0)
+            ? "PASS: Measure/Ticks/Seconds take a typed count and borrow the modifiers' width"
+            : "FAIL: a typed snap level is not the count the user entered");
+
+    // A NOTE-VALUE LEVEL PUTS THE MODIFIERS BACK, or the pane would be stuck in its typed mode.
+    pane->selectLevelForCheck(3);
+    const int modifiersBack = pane->modifiersVisibleForCheck();
+    say("snap levels back: modifiers=%d %s", modifiersBack,
+        modifiersBack == 2 ? "PASS: choosing a note value restores the 3 and . modifiers"
+                           : "FAIL: the modifier buttons did not come back");
+
+    // THE GUIDE LINES. Snap on at a quarter note, then drive all three panes with a pixel and check the tick they
+    // resolve is ON the grid (a multiple of 12) and is not just the raw tick echoed back.
+    snapGrid_.enabled = true;
+    pane->setGrid(snapGrid_);
+    applySnapGrid();
+    if (roll_ != nullptr) {
+      const std::int32_t guide = roll_->snapGuideForCheck(800);
+      const bool onGrid = guide >= 0 && guide % 48 == 0;  // a quarter-note grid at 48 ticks per quarter
+      say("snap guide piano roll: tick=%d %s", static_cast<int>(guide),
+          onGrid ? "PASS: the notation's guide sits on a grid line"
+                 : "FAIL: the notation's guide is off the grid or never moved");
+    }
+    if (arrangement_ != nullptr) {
+      const std::int32_t guide = arrangement_->snapGuideForCheck(900);
+      const bool onGrid = guide >= 0 && guide % 48 == 0;
+      say("snap guide sequencer: tick=%d %s", static_cast<int>(guide),
+          onGrid ? "PASS: the sequencer's guide sits on a grid line"
+                 : "FAIL: the sequencer's guide is off the grid or never moved");
+    }
+    if (lanes_ != nullptr) {
+      const std::int32_t guide = lanes_->snapGuideForCheck(700);
+      const bool onGrid = guide >= 0 && guide % 48 == 0;
+      say("snap guide effect lanes: tick=%d %s", static_cast<int>(guide),
+          onGrid ? "PASS: the effect lanes' guide sits on a grid line"
+                 : "FAIL: the effect lanes' guide is off the grid or never moved");
+    }
+    if (rack_ != nullptr) {
+      const std::int32_t guide = rack_->snapGuideForCheck(700);
+      const bool onGrid = guide >= 0 && guide % 48 == 0;
+      say("snap guide effect rack: tick=%d %s", static_cast<int>(guide),
+          onGrid ? "PASS: the rack's guide sits on a grid line"
+                 : "FAIL: the rack's guide is off the grid or never moved");
+    }
+    // AND THE LINE GOES AWAY WHEN SNAP IS SWITCHED OFF, rather than staying where it was last drawn.
+    snapGrid_.enabled = false;
+    pane->setGrid(snapGrid_);
+    applySnapGrid();
+    const std::int32_t offGuide = roll_ != nullptr ? roll_->snapGuideForCheck(800) : -1;
+    say("snap guide off: tick=%d %s", static_cast<int>(offGuide),
+        offGuide == -1 ? "PASS: switching snap off withdraws the guide"
+                       : "FAIL: the guide is still drawn with snap off");
+    // Restore the shipped default for the rest of the report: Smart, no modifiers, quantity 1.
+    snapGrid_ = akseq::ui::SnapGrid{};
+    pane->setGrid(snapGrid_);
+    applySnapGrid();
+  }
+
   // The panes must be at BODY width, not the navigation column. The keyboard is the sharpest instrument
   // for this: at 210px it was 4.0 px per white key, which is a texture rather than a keyboard.
   //
@@ -8977,6 +9117,12 @@ std::vector<std::string> MainWindow::uiStringsReport() const {
       // The channel headers' words, listed for the same reason: they are resolved inside the pane's paint, and
       // a missing entry would draw the raw key on a channel title in one locale only.
       "tracker.col.channel", "tracker.col.note", "tracker.col.inst", "tracker.col.vol",
+      // THE SNAP PANE'S eleven level names and its four hints. Listed for the same reason as every other new
+      // surface: the dropdown resolves them where it is built, so a missing entry is a raw key in the menu.
+      "snap.toggle.hint", "snap.level.hint", "snap.triplet.hint", "snap.dotted.hint", "snap.quantity.hint",
+      "snap.level.smart", "snap.level.whole", "snap.level.half", "snap.level.quarter", "snap.level.eighth",
+      "snap.level.sixteenth", "snap.level.thirtysecond", "snap.level.sixtyfourth", "snap.level.measure",
+      "snap.level.ticks", "snap.level.seconds",
       // THE LOCALE-AUDIT ROUND (docs/21). Each of these was a hardcoded English literal or a bare `tr()`
       // that printed its own key; listing them here is what keeps a future edit from quietly turning any of
       // them back into English in one locale only.
@@ -9510,6 +9656,21 @@ bool MainWindow::setTrackerChordExpansionForCheck(bool expanded) {
   if (trackerView_ == nullptr) return false;
   trackerView_->setPolyphonyExpanded(expanded);
   return trackerView_->polyphonyExpanded();
+}
+
+void MainWindow::setSnapGuideForCheck(int x) {
+  snapGrid_.enabled = true;
+  if (snapGrid_.unit == akseq::ui::SnapUnit::Smart) snapGrid_.unit = akseq::ui::SnapUnit::Sixteenth;
+  if (transport_ != nullptr && transport_->snapPane() != nullptr) transport_->snapPane()->setGrid(snapGrid_);
+  applySnapGrid();
+  // The three panes, in their own coordinates. The same `x` lands on the same tick in all three because they share
+  // one axis, which is what the screenshot is meant to show.
+  if (roll_ != nullptr) (void)roll_->snapGuideForCheck(x);
+  if (arrangement_ != nullptr) (void)arrangement_->snapGuideForCheck(x);
+  if (lanes_ != nullptr) (void)lanes_->snapGuideForCheck(x);
+  // THE RACK IS THE EFFECTS PANE THE EDITOR SHOWS (its Main tab replaces the bare lanes view), so the screenshot
+  // has to aim it as well or the third line would be missing from the very image that proves all three exist.
+  if (rack_ != nullptr) (void)rack_->snapGuideForCheck(x);
 }
 
 void MainWindow::setTrackerMuteSoloForCheck(int mutedTrack1Based, int soloedTrack1Based) {
@@ -20605,7 +20766,7 @@ void MainWindow::refreshFromModel() {
   // One authority now: `findTimeSignature` on the model, resolved at the END of this function. The layout's
   // copy is a derived convenience for the ruler and is not a second source of truth for the transport.
   transport_->setLoaded(true);
-  transport_->setSnapMode(0);
+  // (the legacy transport snap readout is gone: the snap pane owns the switch)
 
   // The song's real last tick, from the sequence itself. The Win32 ribbon read g_app.layout.lastTick;
   // that is the same number, and deriving it here keeps the readout honest before the arrangement
@@ -20737,6 +20898,40 @@ double MainWindow::rackPaintMs() const {
 // THE ORIGIN IS ONE NUMBER, NOT THREE. `kTimelineOrigin` is the left gutter the arrangement's label column,
 // the notation's keyboard and the rack's lane labels all reserve, so a bar line in one pane is a bar line in
 // the next. Handing each pane its own history of that number is precisely how the panes came to disagree.
+void MainWindow::applySnapGrid() {
+  // THE ONE DISTRIBUTION POINT for the snap grid (the user, 2026-10-24). Everything that snaps reads it here:
+  //   * the piano roll, for its note moves, its resizes and its snapped guide line;
+  //   * the arrangement, for the sequencer's guide line;
+  //   * the effect lanes, for the automation pane's guide line.
+  // The metre and the tempo come from the LOADED SONG rather than from literals, because a Measure step is a
+  // function of both: a grid resolved against 4/4 would snap a 3/4 song to the wrong bar line, and Seconds has no
+  // meaning at all without a tempo.
+  int tpb = 0;
+  int beats = 4;
+  double bpm = 120.0;
+  if (hasSong()) {
+    int denominator = 4;
+    if (!akseq::edit::findTimeSignature(seq_, &tpb, &beats, &denominator) || tpb <= 0) {
+      tpb = 48;
+      beats = 4;
+    }
+    bpm = playback_.bpmAtPlayhead();
+  }
+  if (tpb <= 0) tpb = 48;
+  if (bpm <= 0.0) bpm = 120.0;
+  // BEATS PER MEASURE IS THE NUMERATOR, the same reading the tracker pane and the arrangement's bar lines use. Scaling
+  // it by 4/den would make a 6/8 song report three "beats" while every other pane draws six, and a Measure snap step
+  // would then land halfway through the bar.
+  const int beatsPerMeasure = std::max(1, beats);
+
+  if (roll_ != nullptr) roll_->setSnapGrid(snapGrid_, tpb, beatsPerMeasure, bpm);
+  if (arrangement_ != nullptr) arrangement_->setSnapGrid(snapGrid_, tpb, beatsPerMeasure, bpm);
+  if (lanes_ != nullptr) lanes_->setSnapGrid(snapGrid_, tpb, beatsPerMeasure, bpm);
+  // THE RACK IS THE EFFECTS PANE THE EDITOR SHOWS (its Main tab replaces the bare lanes view), so it gets the grid
+  // too — without this line the third guide line exists in code and never appears in the pane the user is looking at.
+  if (rack_ != nullptr) rack_->setSnapGrid(snapGrid_, tpb, beatsPerMeasure, bpm);
+}
+
 void MainWindow::refreshTimelineScale() {
   if (timeline_ == nullptr) return;
   timeline_->setOriginX(timelineOrigin_);

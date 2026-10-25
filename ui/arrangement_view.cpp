@@ -593,6 +593,37 @@ std::int32_t ArrangementView::tickForX(int x) const {
   return last > 0 && value > last ? last : value;
 }
 
+void ArrangementView::setSnapGrid(const akseq::ui::SnapGrid& grid, int ticksPerBeat, int beatsPerMeasure,
+                                  double bpm) {
+  snapGrid_ = grid;
+  snapTicksPerBeat_ = std::max(1, ticksPerBeat);
+  snapBeatsPerMeasure_ = std::max(1, beatsPerMeasure);
+  snapBpm_ = bpm > 0.0 ? bpm : 120.0;
+  if (!grid.enabled) snapGuideTick_ = -1;
+  viewport()->update();
+}
+
+void ArrangementView::updateSnapGuide(int x) {
+  if (!snapGrid_.enabled || scale_ == nullptr) {
+    if (snapGuideTick_ != -1) {
+      snapGuideTick_ = -1;
+      viewport()->update();
+    }
+    return;
+  }
+  const std::int32_t raw = tickForX(x);
+  const std::int32_t snapped = snapGrid_.snapTick(raw, snapTicksPerBeat_, snapBeatsPerMeasure_, snapBpm_,
+                                                  scale_->pixelsPerTick());
+  if (snapped == snapGuideTick_) return;
+  snapGuideTick_ = snapped;
+  viewport()->update();
+}
+
+std::int32_t ArrangementView::snapGuideForCheck(int x) {
+  updateSnapGuide(x);
+  return snapGuideTick_;
+}
+
 void ArrangementView::seekFromX(int x) {
   // THE RAW TICK, reported. Snapping is deliberately NOT done here: this pane does not hold the metre or the snap
   // mode, and a pane that guessed at them would disagree with the notation beside it. The shell owns both, so it
@@ -1049,6 +1080,30 @@ void ArrangementView::paintEvent(QPaintEvent* event) {
     p.fillRect(band, labelHover_ ? theme_.borderStrong : theme_.border);
   }
 
+  // ---- THE SNAP GUIDE (the user, 2026-10-24) ----
+  //
+  // A vertical line at the grid line nearest the pointer, drawn over everything so the user can see where a note's
+  // edge will land before committing the gesture. It is drawn from the SAME `SnapGrid` the piano roll's edits use,
+  // so the sequencer's line and the notation's line cannot promise different positions.
+  if (snapGrid_.enabled && snapGuideTick_ >= 0 && scale_ != nullptr) {
+    const int x = scale_->xForTick(snapGuideTick_);
+    if (x >= labelWidth_ && x < viewport()->width()) {
+      QColor guide = theme_.accent;
+      guide.setAlpha(150);
+      p.setPen(QPen(guide, 1.0));
+      p.drawLine(x, 0, x, viewport()->height());
+      const QFontMetrics fm(theme_.uiFont(-1));
+      const QString label = QString::number(snapGuideTick_);
+      const int w = fm.horizontalAdvance(label) + 6;
+      QRect tag(x + 1, 0, w, fm.height());
+      if (tag.right() > viewport()->width()) tag.moveLeft(x - w - 1);
+      p.fillRect(tag, theme_.accent);
+      p.setPen(theme_.windowBg);
+      p.setFont(theme_.uiFont(-1));
+      p.drawText(tag, Qt::AlignCenter, label);
+    }
+  }
+
   lastPaintMs_ = static_cast<double>(timer.nsecsElapsed()) / 1.0e6;
 }
 
@@ -1081,15 +1136,14 @@ void ArrangementView::setLabelWidth(int width) {
 }
 
 void ArrangementView::mousePressEvent(QMouseEvent* event) {
-  if (seq_ == nullptr || event->button() != Qt::LeftButton || scale_ == nullptr) {
-    QAbstractScrollArea::mousePressEvent(event);
-    return;
-  }
-  if (!hasLayout_) rebuildLayout();
-  {
+  // THE TRACK-LIST DIVIDER IS CHROME, NOT SONG CONTENT, so it is hit-tested BEFORE the "is there a sequence" guard
+  // below. It used to sit after it, which made the divider inert on an empty app — and `--selftest-dividers`, which
+  // deliberately loads nothing ("needs nothing" in tools/selftests_all.ps1), is exactly that state: the check
+  // reported a 263 -> 263 px no-op even though the drag works perfectly once a song is open. The pane is hidden
+  // with no song, so nothing else here can run anyway; moving one hit test above the guard costs nothing and makes
+  // the gesture's availability independent of the load state.
+  if (event->button() == Qt::LeftButton) {
     const QPoint pos = event->position().toPoint();
-    // THE DIVIDER IS TESTED FIRST: it overlaps the ruler strip and the top row's edge, so a press on it has to
-    // resize rather than seek, and the ruler's own test comes later in this handler.
     if (overLabelDivider(pos)) {
       labelDragActive_ = true;
       labelDragStartX_ = pos.x();
@@ -1098,6 +1152,11 @@ void ArrangementView::mousePressEvent(QMouseEvent* event) {
       return;
     }
   }
+  if (seq_ == nullptr || event->button() != Qt::LeftButton || scale_ == nullptr) {
+    QAbstractScrollArea::mousePressEvent(event);
+    return;
+  }
+  if (!hasLayout_) rebuildLayout();
 
   const QPoint pos = event->position().toPoint();
 
@@ -1255,6 +1314,9 @@ void ArrangementView::applyMixerDrag(const QPoint& pos) {
 }
 
 void ArrangementView::mouseMoveEvent(QMouseEvent* event) {
+  // THE SNAP GUIDE FIRST: it follows the pointer on every move, drag or hover, which is exactly when the user is
+  // deciding where an edge will land.
+  updateSnapGuide(event->position().toPoint().x());
   // THE DIVIDER DRAG OWNS THE GESTURE while it is active, and a bare hover near the edge offers the resize
   // cursor - a handle nobody can see is a handle nobody uses.
   if (labelDragActive_) {
@@ -1381,6 +1443,12 @@ void ArrangementView::leaveEvent(QEvent* event) {
   setCursor(Qt::ArrowCursor);
   if (hoverTrack_ != -1) {
     hoverTrack_ = -1;
+    viewport()->update();
+  }
+  // THE SNAP GUIDE BELONGS TO THE POINTER (the user, 2026-10-24), so it leaves with it: a line left behind would
+  // be advertising a snap position the user is no longer pointing at.
+  if (snapGuideTick_ != -1) {
+    snapGuideTick_ = -1;
     viewport()->update();
   }
   QAbstractScrollArea::leaveEvent(event);

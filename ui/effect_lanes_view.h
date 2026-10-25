@@ -14,6 +14,7 @@
 #pragma once
 
 #include "theme.h"
+#include "snap_grid.h"
 
 #include "akseq/codec/akao/akao_seq.h"
 #include "akseq/edit/effect_lanes.h"
@@ -55,6 +56,11 @@ class EffectLanesView : public QAbstractScrollArea {
   // The playhead, at the same tick and on the same axis as the two panes above, so the indicator bar
   // spans all three.
   void setPlayheadTick(std::int32_t tick);
+  // THE SNAP GUIDE (the user, 2026-10-24): while snap is on, a vertical line at the grid line nearest the pointer,
+  // so the user can see where an automation point will land before it is placed. Same grid as the two panes above.
+  void setSnapGrid(const akseq::ui::SnapGrid& grid, int ticksPerBeat, int beatsPerMeasure, double bpm);
+  [[nodiscard]] std::int32_t snapGuideTick() const { return snapGuideTick_; }
+  [[nodiscard]] std::int32_t snapGuideForCheck(int x);
 
   [[nodiscard]] int laneCount() const { return static_cast<int>(lanes_.size()); }
   [[nodiscard]] int track() const { return track_; }
@@ -63,6 +69,9 @@ class EffectLanesView : public QAbstractScrollArea {
  protected:
   void paintEvent(QPaintEvent* event) override;
   void resizeEvent(QResizeEvent* event) override;
+  // The pane had no pointer handling at all before the snap guide; these two are what let a line follow the mouse.
+  void mouseMoveEvent(QMouseEvent* event) override;
+  void leaveEvent(QEvent* event) override;
 
  private:
   void rebuildLanes();
@@ -70,6 +79,9 @@ class EffectLanesView : public QAbstractScrollArea {
   [[nodiscard]] int xForTick(std::int32_t tick) const;  // -1 when there is no shared scale
   // The shared left gutter: the scale origin when there is one, this view's own label column otherwise.
   [[nodiscard]] int originX() const;
+  // The pointer's x, turned into a tick on the same axis the lanes are drawn on.
+  [[nodiscard]] std::int32_t tickForX(int x) const;
+  void updateSnapGuide(int x);
 
   const akseq::codec::akao::Sequence* seq_ = nullptr;
   // The shell's per-note velocity table, when it has one. Not owned; see setNoteVelocities.
@@ -84,6 +96,13 @@ class EffectLanesView : public QAbstractScrollArea {
   std::int32_t playheadTick_ = 0;
   bool hasLanes_ = false;
   double lastPaintMs_ = 0.0;
+  // THE SNAP GUIDE (the user, 2026-10-24): the shell's grid, the song's metre/tempo, and the tick the line is drawn
+  // at (-1 = no pointer, or snap off).
+  akseq::ui::SnapGrid snapGrid_;
+  std::int32_t snapGuideTick_ = -1;
+  int snapTicksPerBeat_ = 48;
+  int snapBeatsPerMeasure_ = 4;
+  double snapBpm_ = 120.0;
 };
 
 }  // namespace akseq::ui

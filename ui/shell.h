@@ -21,6 +21,7 @@
 #include "song_list_pane.h"
 #include "song_panel.h"
 #include "piano_roll_view.h"
+#include "snap_grid.h"
 #include "timeline_scale.h"
 #include "playback.h"
 #include "theme.h"
@@ -188,7 +189,10 @@ class TransportBar : public QWidget {
   void setChannelColumns(int columns);
   [[nodiscard]] int channelStripWidth() const;
   [[nodiscard]] int channelStripHeight() const;
-  void setSnapMode(int mode);  // 0 off, 1 beat, 2 measure
+  // THE SNAP PANE (the user, 2026-10-24): a pane BETWEEN the transport pane and the VU meter pane, holding the
+  // snap toggle, the eleven-level snap dropdown and the triplet/dotted modifiers. The bar owns the widget
+  // because it owns the header's panes; the SHELL owns the grid, because the panes that snap are the shell's.
+  [[nodiscard]] class SnapPane* snapPane() const noexcept { return snapPane_; }
   void setInstrument(const QString& text, bool named);
   // Whether a sequence is loaded. The transport shows dead controls as dead rather than offering a Play that
   // cannot play, which is the same rule the rail follows for its tabs.
@@ -218,6 +222,9 @@ class TransportBar : public QWidget {
   void reverbToggled();
   void reverbSoloToggled();
   void snapRequested();
+  // The snap pane's grid changed. One signal for the whole pane (see SnapPane): the shell re-reads the grid
+  // rather than tracking five controls.
+  void snapGridChanged();
   void tempoCommitted(const QString& text);
   // A click or drag on the progress bar, as a fraction of the whole song. The widget knows pixels and not
   // ticks; the shell turns it into a position, which is where the tempo map is.
@@ -262,7 +269,9 @@ class TransportBar : public QWidget {
   // Loop and Snap are CHECKABLE ICON BUTTONS, not labels: both are modes the user changes, and the Win32
   // ribbon let them be changed from where they were shown.
   class TransportButton* loopButton_ = nullptr;
-  class TransportButton* snapButton_ = nullptr;
+  // The snap pane itself: the toggle, the level dropdown and the two modifiers. Its grid comes back to the
+  // shell through `snapGridChanged`.
+  class SnapPane* snapPane_ = nullptr;
   class TransportButton* reverbButton_ = nullptr;
   // The progress bar. Painted, because it also shows the loop region and a QProgressBar cannot carry a Theme
   // colour without a stylesheet full of literals.
@@ -294,7 +303,6 @@ class TransportBar : public QWidget {
   double loopStartSeconds_ = 0.0;
   double loopEndSeconds_ = 0.0;
   bool hasLoop_ = false;
-  int snapMode_ = 0;
   // THE LAST POSITION AND PLAY STATE, kept ONLY so `retranslate` can re-word the readouts that carry a word
   // rather than a number — the tick sentence is `tick {tick} / {last}`, so a language switch has to re-send the
   // same numbers through the same sentence to change the word (docs/21). `playing_` decides which of the two
@@ -575,6 +583,10 @@ class MainWindow : public QMainWindow {
   // MUTE/SOLO FOR A TRACKER SCREENSHOT. Applies the shell's real handlers, so the still image shows the state
   // the product would show, not a paint override. 0 means "that mask empty".
   void setTrackerMuteSoloForCheck(int mutedTrack1Based, int soloedTrack1Based);
+  // THE SNAP GUIDE FOR A SCREENSHOT (the user, 2026-10-24). A guide line follows the POINTER, which a headless
+  // screenshot does not have, so this turns snap on and asks all three panes for the guide at `x` — the same entry
+  // point a mouse move uses, not a paint override.
+  void setSnapGuideForCheck(int x);
 
   // ---- THE FF4 IMPORT, DRIVABLE WITHOUT A MOUSE ------------------------------------------------
   //
@@ -1524,6 +1536,13 @@ class MainWindow : public QMainWindow {
  private:
   void openAboutDialog();
   void openHelpDialog();
+  // THE SNAP GRID (the user, 2026-10-24): the level, the triplet/dotted modifiers, the typed quantity and the
+  // on/off switch, in ONE value that the snap pane edits and the three panes snap with. `SnapGrid` lives in
+  // `ui/snap_grid.h`, beside the arithmetic that turns it into ticks.
+  akseq::ui::SnapGrid snapGrid_;
+  // Distribute `snapGrid_` to every pane that snaps. One function, so the guide line, the edit and the pane's own
+  // readout cannot be reading three different grids.
+  void applySnapGrid();
   // (No `sidebarBody_`: the per-tab content column is gone along with the fixed left column. The rail
   // swaps tabs and the stack swaps panes, which is all the old column did.)
   int trackerTabIndex_ = 5;  // the rail's Tracker entry

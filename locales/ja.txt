@@ -22,6 +22,26 @@ transport.snap.off = スナップなし
 transport.snap.beat = スナップ:拍
 transport.snap.measure = スナップ:小節
 transport.bpm = {value} BPM
+# --- スナップペイン (ユーザー指示 2026-10-24) --------------------------------------------------------------
+#. トランスポートペインと VU メーターペインの間に置くヘッダー: スナップのスイッチ、レベル一覧、
+#. その右の 2 つの修飾ボタンです。11 のレベルはユーザー自身のリストの順序です。
+snap.toggle.hint = スナップのオン/オフ
+snap.level.hint = スナップのグリッド
+snap.triplet.hint = 3 連グリッド（値の 2/3）
+snap.dotted.hint = 付点グリッド（値の 1.5 倍）
+#. 小節・ティック・秒を選んでいるときのドロップダウン自身の文字。数値入力欄になります。
+snap.quantity.hint = {unit} の数値を入力
+snap.level.smart = スマート
+snap.level.whole = 全音符
+snap.level.half = 2 分音符
+snap.level.quarter = 4 分音符
+snap.level.eighth = 8 分音符
+snap.level.sixteenth = 16 分音符
+snap.level.thirtysecond = 32 分音符
+snap.level.sixtyfourth = 64 分音符
+snap.level.measure = 小節
+snap.level.ticks = ティック
+snap.level.seconds = 秒
 transport.position = {elapsed} / {total}
 transport.tick = ティック {tick} / {last}
 transport.meter.none = 拍子なし

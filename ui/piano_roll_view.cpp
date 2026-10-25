@@ -364,7 +364,55 @@ void PianoRollView::setSelectedEvent(int track, std::size_t eventIndex) {
 }
 
 void PianoRollView::setSnapMode(int mode) {
+  // SUPERSEDED BY `setSnapGrid`, kept because the mode is still part of the view's public surface and the old
+  // three-state ladder maps onto the new grid exactly: off -> disabled, beat -> quarter, measure -> measure.
+  snapGrid_.enabled = mode != 0;
+  snapGrid_.unit = mode == 0 ? akseq::ui::SnapUnit::Quarter
+                             : (mode == 1 ? akseq::ui::SnapUnit::Quarter : akseq::ui::SnapUnit::Measure);
   snapMode_ = std::clamp(mode, 0, 2);
+  viewport()->update();
+}
+
+void PianoRollView::setSnapGrid(const akseq::ui::SnapGrid& grid, int ticksPerBeat, int beatsPerMeasure,
+                                double bpm) {
+  snapGrid_ = grid;
+  snapTicksPerBeat_ = std::max(1, ticksPerBeat);
+  snapBeatsPerMeasure_ = std::max(1, beatsPerMeasure);
+  snapBpm_ = bpm > 0.0 ? bpm : 120.0;
+  snapMode_ = grid.enabled ? 1 : 0;  // the legacy readout, kept in step rather than left saying "off"
+  if (!grid.enabled) snapGuideTick_ = -1;
+  viewport()->update();
+}
+
+void PianoRollView::updateSnapGuide(int x) {
+  if (!snapGrid_.enabled) {
+    if (snapGuideTick_ != -1) {
+      snapGuideTick_ = -1;
+      viewport()->update();
+    }
+    return;
+  }
+  const std::int32_t raw = tickForX(x);
+  const std::int32_t snapped = snapGrid_.snapTick(raw, snapTicksPerBeat_, snapBeatsPerMeasure_, snapBpm_,
+                                                 pixelsPerTick());
+  if (snapped == snapGuideTick_) return;
+  snapGuideTick_ = snapped;
+  // A REPAINT OF THE LIVE LAYER ONLY. The line is not part of the cached static layer, so following the pointer
+  // costs the same as moving the selection rather than a full cache rebuild.
+  viewport()->update();
+}
+
+std::int32_t PianoRollView::snapGuideForCheck(int x) {
+  updateSnapGuide(x);
+  return snapGuideTick_;
+}
+
+void PianoRollView::leaveEvent(QEvent* event) {
+  if (snapGuideTick_ != -1) {
+    snapGuideTick_ = -1;
+    viewport()->update();
+  }
+  QAbstractScrollArea::leaveEvent(event);
 }
 
 void PianoRollView::setSoundingKeys(std::vector<int> keys) {
@@ -1542,11 +1590,13 @@ void PianoRollView::seekFromX(int x) {
   // sequence's own ticksPerBeat, measure is that times its beatsPerMeasure, both falling back to
   // ppqn and 4/4 when the sequence declares no meter — because the ruler still has to be usable on a
   // song that declares nothing.
-  if (snapMode_ != 0) {
+  if (snapGrid_.enabled) {
     const int perBeat = meterTicksPerBeat_ > 0 ? meterTicksPerBeat_ : seqPpqn_;
     const int beats = meterBeatsPerMeasure_ > 0 ? meterBeatsPerMeasure_ : 4;
-    const int step = snapMode_ == 1 ? perBeat : perBeat * beats;
-    if (step > 0) tick = (tick / step) * step;
+    // THE SNAP PANE'S OWN LADDER, not the old three-state one: the step is the same arithmetic the guide line
+    // uses, so a seek lands where the line was drawn.
+    const int step = snapGrid_.stepTicks(perBeat, beats, snapBpm_, pixelsPerTick());
+    if (step > 1) tick = (tick / step) * step;
   }
 
   tick = std::clamp<std::int32_t>(tick, 0, static_cast<std::int32_t>(sequenceLastTick()));
@@ -1898,11 +1948,11 @@ void PianoRollView::keyReleaseEvent(QKeyEvent* event) {
         viewport()->setCursor(Qt::SizeAllCursor);
         const QPoint pos = viewport()->mapFromGlobal(QCursor::pos());
         std::int32_t target = tickForX(pos.x()) - (dragOrigin_.x() - xForTick(dragOriginalStartTick_));
-        if (snapMode_ != 0) {
+        if (snapGrid_.enabled) {
           const int perBeat = meterTicksPerBeat_ > 0 ? meterTicksPerBeat_ : seqPpqn_;
           const int beats = meterBeatsPerMeasure_ > 0 ? meterBeatsPerMeasure_ : 4;
-          const int step = snapMode_ == 1 ? perBeat : perBeat * beats;
-          if (step > 0) target = (target / step) * step;
+          const int step = snapGrid_.stepTicks(perBeat, beats, snapBpm_, pixelsPerTick());
+          if (step > 1) target = (target / step) * step;
         }
         dragPendingTick_ = std::max<std::int32_t>(target, 0);
         viewport()->update();
@@ -2080,6 +2130,10 @@ void PianoRollView::mousePressEvent(QMouseEvent* event) {
 void PianoRollView::mouseMoveEvent(QMouseEvent* event) {
   const QPoint pos = event->position().toPoint();
 
+  // THE SNAP GUIDE FOLLOWS THE POINTER WHETHER OR NOT A DRAG IS IN PROGRESS: that is when the user most needs to
+  // see where the edge will land.
+  updateSnapGuide(pos.x());
+
   if (dragging_) {
     seekFromX(pos.x());
     return;
@@ -2119,11 +2173,11 @@ void PianoRollView::mouseMoveEvent(QMouseEvent* event) {
       const std::int32_t deltaTicks =
           ppt > 0.0 ? static_cast<std::int32_t>(std::lround(static_cast<double>(dx) / ppt)) : 0;
       std::int32_t target = dragOriginalStartTick_ + deltaTicks;
-      if (snapMode_ != 0) {
+      if (snapGrid_.enabled) {
         const int perBeat = meterTicksPerBeat_ > 0 ? meterTicksPerBeat_ : seqPpqn_;
         const int beats = meterBeatsPerMeasure_ > 0 ? meterBeatsPerMeasure_ : 4;
-        const int step = snapMode_ == 1 ? perBeat : perBeat * beats;
-        if (step > 0) target = (target / step) * step;
+        const int step = snapGrid_.stepTicks(perBeat, beats, snapBpm_, pixelsPerTick());
+        if (step > 1) target = (target / step) * step;
       }
       dragPendingTick_ = std::max<std::int32_t>(target, 0);
     }
@@ -2134,11 +2188,11 @@ void PianoRollView::mouseMoveEvent(QMouseEvent* event) {
   if (noteDrag_ == DragKind::ResizeStart) {
     viewport()->setCursor(Qt::SizeHorCursor);
     std::int32_t target = tickForX(pos.x());
-    if (snapMode_ != 0) {
+    if (snapGrid_.enabled) {
       const int perBeat = meterTicksPerBeat_ > 0 ? meterTicksPerBeat_ : seqPpqn_;
       const int beats = meterBeatsPerMeasure_ > 0 ? meterBeatsPerMeasure_ : 4;
-      const int step = snapMode_ == 1 ? perBeat : perBeat * beats;
-      if (step > 0) target = (target / step) * step;
+      const int step = snapGrid_.stepTicks(perBeat, beats, snapBpm_, pixelsPerTick());
+      if (step > 1) target = (target / step) * step;
     }
     dragPendingStartTick_ = std::clamp<std::int32_t>(target, 0, std::max(0, static_cast<int>(dragOriginalEndTick_ - 1)));
     dragPendingTicks_ = std::max(1, static_cast<int>(dragOriginalEndTick_ - dragPendingStartTick_));
@@ -2150,11 +2204,11 @@ void PianoRollView::mouseMoveEvent(QMouseEvent* event) {
   if (noteDrag_ == DragKind::Length) {
     viewport()->setCursor(Qt::SizeHorCursor);
     std::int32_t endTick = tickForX(pos.x());
-    if (snapMode_ != 0) {
+    if (snapGrid_.enabled) {
       const int perBeat = meterTicksPerBeat_ > 0 ? meterTicksPerBeat_ : seqPpqn_;
       const int beats = meterBeatsPerMeasure_ > 0 ? meterBeatsPerMeasure_ : 4;
-      const int step = snapMode_ == 1 ? perBeat : perBeat * beats;
-      if (step > 0) endTick = (endTick / step) * step;
+      const int step = snapGrid_.stepTicks(perBeat, beats, snapBpm_, pixelsPerTick());
+      if (step > 1) endTick = (endTick / step) * step;
     }
     const int newTicks = static_cast<int>(endTick) - static_cast<int>(dragOriginalStartTick_);
     if (newTicks > 0) {
@@ -2597,6 +2651,36 @@ void PianoRollView::paintEvent(QPaintEvent* event) {
                    QString::number(dragPendingTick_));
       }
       break;
+    }
+  }
+
+  // ---- THE SNAP GUIDE (the user, 2026-10-24) ----
+  //
+  // "when snap is enabled in the sequence view, all panes (sequencer/piano roll/effects) will have a snapped
+  // vertical line appear where the mouse is is closest to it. This will allow the user to see where the
+  // node/note edge/note itself will snap to."
+  //
+  // Drawn over the cache and over the drag preview, because it is the answer to "where will this land" and must
+  // be visible above both. The tick comes from the SAME `SnapGrid` the edits use, so the line cannot promise a
+  // position the commit then refuses.
+  if (snapGrid_.enabled && snapGuideTick_ >= 0) {
+    const int x = xForTick(snapGuideTick_);
+    if (x >= 0 && x < viewport()->width()) {
+      QColor guide = theme_.accent;
+      guide.setAlpha(150);
+      p.setPen(QPen(guide, 1.0));
+      p.drawLine(x, 0, x, viewport()->height());
+      // A tick label at the top of the line: the line says WHERE, the number says which tick, and a moved line
+      // with no number is a guess the user has to make twice.
+      const QFontMetrics fm(theme_.uiFont(-1));
+      const QString label = QString::number(snapGuideTick_);
+      const int w = fm.horizontalAdvance(label) + 6;
+      QRect tag(x + 1, 0, w, fm.height());
+      if (tag.right() > viewport()->width()) tag.moveLeft(x - w - 1);
+      p.fillRect(tag, theme_.accent);
+      p.setPen(theme_.windowBg);
+      p.setFont(theme_.uiFont(-1));
+      p.drawText(tag, Qt::AlignCenter, label);
     }
   }
 

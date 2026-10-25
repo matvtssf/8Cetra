@@ -510,6 +510,14 @@ int main(int argc, char** argv) {
       window.setTrackerMuteSoloForCheck(mute, solo);
     });
   }
+  // THE SNAP GUIDE, switched on and aimed before the screenshot fires (the still has no pointer of its own).
+  if (parser.isSet(opts.snapGuideOption)) {
+    bool ok = false;
+    const int x = parser.value(opts.snapGuideOption).toInt(&ok);
+    if (ok) {
+      QTimer::singleShot(1200, [&window, x]() { window.setSnapGuideForCheck(x); });
+    }
+  }
   if (parser.isSet(opts.newSongOption)) {
     const QString spec = parser.value(opts.newSongOption);
     const int colon = spec.indexOf(QLatin1Char(':'));

@@ -33,6 +33,9 @@ EffectLanesView::EffectLanesView(QWidget* parent) : QAbstractScrollArea(parent) 
   setVerticalScrollBarPolicy(Qt::ScrollBarAsNeeded);
   viewport()->setAutoFillBackground(false);
   viewport()->setAttribute(Qt::WA_OpaquePaintEvent, true);
+  // THE SNAP GUIDE NEEDS THE POINTER'S POSITION WITHOUT A BUTTON HELD, which is what tracking is for.
+  viewport()->setMouseTracking(true);
+  setMouseTracking(true);
 }
 
 void EffectLanesView::setTheme(const Theme& theme) {
@@ -123,6 +126,60 @@ int EffectLanesView::originX() const {
   // "This view will also match the zoom of the current views" is only half of it: it has to match the
   // ORIGIN too, or the same tick is at two different x's and the playhead lands in two places.
   return scale_ != nullptr ? scale_->originX() : kLabelWidth;
+}
+
+// THE INVERSE OF `xForTick`, from the same two numbers, so the guide line and the lanes cannot disagree about
+// where a tick is.
+std::int32_t EffectLanesView::tickForX(int x) const {
+  if (scale_ != nullptr) return scale_->tickForX(x);
+  if (sharedPpt_ <= 0.0) return 0;
+  const double tick = static_cast<double>(x - originX() + sharedScrollX_) / sharedPpt_;
+  return static_cast<std::int32_t>(std::max(0.0, tick + 0.5));
+}
+
+void EffectLanesView::setSnapGrid(const akseq::ui::SnapGrid& grid, int ticksPerBeat, int beatsPerMeasure,
+                                  double bpm) {
+  snapGrid_ = grid;
+  snapTicksPerBeat_ = std::max(1, ticksPerBeat);
+  snapBeatsPerMeasure_ = std::max(1, beatsPerMeasure);
+  snapBpm_ = bpm > 0.0 ? bpm : 120.0;
+  if (!grid.enabled) snapGuideTick_ = -1;
+  update();
+}
+
+void EffectLanesView::updateSnapGuide(int x) {
+  if (!snapGrid_.enabled) {
+    if (snapGuideTick_ != -1) {
+      snapGuideTick_ = -1;
+      update();
+    }
+    return;
+  }
+  const double ppt = scale_ != nullptr ? scale_->pixelsPerTick() : sharedPpt_;
+  const std::int32_t raw = tickForX(x);
+  const std::int32_t snapped =
+      snapGrid_.snapTick(raw, snapTicksPerBeat_, snapBeatsPerMeasure_, snapBpm_, ppt);
+  if (snapped == snapGuideTick_) return;
+  snapGuideTick_ = snapped;
+  update();
+}
+
+std::int32_t EffectLanesView::snapGuideForCheck(int x) {
+  updateSnapGuide(x);
+  return snapGuideTick_;
+}
+
+void EffectLanesView::mouseMoveEvent(QMouseEvent* event) {
+  updateSnapGuide(event->position().toPoint().x());
+  QWidget::mouseMoveEvent(event);
+}
+
+void EffectLanesView::leaveEvent(QEvent* event) {
+  if (snapGuideTick_ != -1) {
+    snapGuideTick_ = -1;
+    update();
+  }
+  QWidget::leaveEvent(event);
 }
 
 void EffectLanesView::paintEvent(QPaintEvent* event) {
@@ -542,6 +599,29 @@ void EffectLanesView::paintEvent(QPaintEvent* event) {
       p.drawLine(phx, 0, phx, viewport()->height());
       p.setPen(QPen(theme_.playhead, 1.5));
       p.drawLine(phx, 0, phx, viewport()->height());
+    }
+  }
+
+  // ---- THE SNAP GUIDE (the user, 2026-10-24) ----
+  //
+  // The line for the automation pane: drawn last, over the lanes and over the playhead highlight, at the grid line
+  // nearest the pointer. Same `SnapGrid` as the two panes above, so all three lines agree by construction.
+  if (snapGrid_.enabled && snapGuideTick_ >= 0) {
+    const int x = xForTick(snapGuideTick_);
+    if (x >= 0 && x < viewport()->width()) {
+      QColor guide = theme_.accent;
+      guide.setAlpha(150);
+      p.setPen(QPen(guide, 1.0));
+      p.drawLine(x, 0, x, viewport()->height());
+      const QFontMetrics fm(theme_.uiFont(-1));
+      const QString label = QString::number(snapGuideTick_);
+      const int w = fm.horizontalAdvance(label) + 6;
+      QRect tag(x + 1, 0, w, fm.height());
+      if (tag.right() > viewport()->width()) tag.moveLeft(x - w - 1);
+      p.fillRect(tag, theme_.accent);
+      p.setPen(theme_.windowBg);
+      p.setFont(theme_.uiFont(-1));
+      p.drawText(tag, Qt::AlignCenter, label);
     }
   }
 
