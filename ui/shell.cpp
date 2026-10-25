@@ -807,19 +807,22 @@ void MainWindow::applyRailIcons() {
 }
 
 void MainWindow::updateLoadedState() {
-  // NO SONG, NO TABS — and the rail itself never hides.
+  // NO SONG, NO TABS — AND, SINCE 2026-10-24, NO RAIL EITHER.
   //
-  // The user's framing, in two rounds. First: "all tabs except the song tab should be hidden if no sequence
+  // The user's framing, in three rounds. First: "all tabs except the song tab should be hidden if no sequence
   // is loaded" — every pane describes a sequence, so with nothing loaded they are blank or, as the MML tab
   // proved, a crash. The Song tab was the exception then because it was where a song was CHOSEN. The
   // overhaul moved that job into the SongListDialog modal, so the exception lost its reason: the Song tab
   // now describes the loaded song, and with no song there is nothing to describe. The tab hides with the
   // rest, and the body shows the empty-state page, which names the one way in (the ribbon's Open).
   //
-  // The rail itself stays visible — the user asked for the rail never to disappear, and hiding five buttons
-  // is not hiding the rail.
+  // The rail used to stay visible in that state, because it was read as "the rail never disappears". The
+  // user's 2026-10-24 instruction is the narrower, clearer rule: "make the sidebar disappear when no song
+  // is loaded". With no song the rail is a column of buttons that all do nothing, so it now hides with the
+  // tabs and the empty-state page — which carries the background artwork — owns the whole body. Loading a
+  // song calls this function again and the rail comes back with every tab.
   const bool loaded = hasSong();
-  rail_->setVisible(true);  // never hidden, whatever the load state
+  if (rail_ != nullptr) rail_->setVisible(loaded);
   for (QToolButton* b : rail_->findChildren<QToolButton*>()) {
     const int i = b->property("railIndex").toInt();
     if (i < 0 || i >= kRailCount) continue;
@@ -8797,6 +8800,8 @@ std::vector<std::string> MainWindow::uiSelfTest() {
   // renders a sample through the same QSvgRenderer the app uses. The expected ids are the user's genuine
   // assignments; the workbench's store bug had leaked earlier SVGs onto later clicks, and those files were
   // quarantined to tools/icon_workbench/svg/_leaked/ rather than installed (see the workbench fix).
+  // `transport.snap` is the user's later follow-up ("Change the snap icon to this SVG"), stored beside the
+  // rest, so it belongs in this list like every other assignment.
   {
     const QStringList ids = embeddedSvgIconIds();
     const QStringList expected = {
@@ -8808,7 +8813,7 @@ std::vector<std::string> MainWindow::uiSelfTest() {
         QStringLiteral("cursor.scissors"),        QStringLiteral("cursor.stopsign"),
         QStringLiteral("glyph.window.minimize"),  QStringLiteral("glyph.window.maximize"),
         QStringLiteral("glyph.window.restore"),   QStringLiteral("glyph.window.close"),
-        QStringLiteral("glyph.zoom.plus")};
+        QStringLiteral("glyph.zoom.plus"),        QStringLiteral("transport.snap")};
     int missing = 0;
     int unrenderable = 0;
     for (const QString& id : expected) {
@@ -8890,7 +8895,7 @@ std::vector<std::string> MainWindow::uiSelfTest() {
         (settled && monotone && anchorDrift <= 1 && frames > 0) ? "PASS: the wheel zoom glides to its target and holds its anchor"
                                                                 : "FAIL: the zoom animation is missing or drifts");
   }
-  // ---- THE NO-SONG RULE: no tab exists, the rail does, and the body is the empty state. ----
+  // ---- THE NO-SONG RULE: no tab exists, THE SIDEBAR IS GONE TOO, and the body is the empty state. ----
   {
     updateLoadedState();
     int visibleTabs = 0;
@@ -8910,9 +8915,9 @@ std::vector<std::string> MainWindow::uiSelfTest() {
       const bool emptyShown = mainStack_ != nullptr && mainStack_->currentWidget() == emptyPage_;
       say("no song: rail=%d tabs=%d emptyPage=%d %s", railVisible ? 1 : 0, visibleTabs,
           emptyShown ? 1 : 0,
-          railVisible && visibleTabs == 0 && emptyShown
-              ? "PASS: no tab is offered, the rail is still there, the body says why"
-              : "FAIL: the no-song tab policy is wrong");
+          !railVisible && visibleTabs == 0 && emptyShown
+              ? "PASS: no sidebar and no tab is offered, and the body says why"
+              : "FAIL: the no-song policy is wrong (the user asked the sidebar to disappear)");
     }
     // The Instrument pane says so too, rather than showing four empty columns.
     //
@@ -8932,11 +8937,14 @@ std::vector<std::string> MainWindow::uiSelfTest() {
     }
   }
 
-  // The tab loop: the rail must survive every tab change, and each tab must own the page it claims.
-  // With no song, every tab answers the empty-state page instead — that is the policy, not a defect.
+  // The tab loop: with a song, the rail must survive every tab change and each tab must own the page it
+  // claims. With no song the whole sidebar is hidden (the user, 2026-10-24: "make the sidebar disappear when
+  // no song is loaded"), and every tab — still reachable programmatically, as a real click cannot reach a
+  // hidden rail — answers the empty-state page instead.
   for (int tab = 0; tab < kRailCount; ++tab) {
     onRailChanged(tab);
     const bool railVisible = rail_ != nullptr && rail_->isVisible();
+    const bool railStateOk = hasSong() ? railVisible : !railVisible;
     const int page = mainStack_ == nullptr ? -1 : mainStack_->currentIndex();
     const int expectedPage =
         hasSong()
@@ -8951,8 +8959,10 @@ std::vector<std::string> MainWindow::uiSelfTest() {
             : (mainStack_ != nullptr ? mainStack_->indexOf(emptyPage_) : -1);
     const bool pageCorrect = (page == expectedPage);
     say("tab %d: rail=%d bodyPage=%d %s", tab + 1, railVisible ? 1 : 0, page,
-        (railVisible && pageCorrect) ? "PASS: navigation reachable, the tab owns its page"
-                                     : "FAIL: a tab change lost the navigation or its page");
+        (railStateOk && pageCorrect)
+            ? (hasSong() ? "PASS: navigation reachable, the tab owns its page"
+                         : "PASS: the hidden sidebar still resolves every tab to the empty state")
+            : "FAIL: a tab change lost the navigation, the rail policy or its page");
   }
 
   // THE TRACKER'S CHANNEL HEADERS, CLICKED (the user, 2026-10-24: "Left click = toggle mute. Middle Click =

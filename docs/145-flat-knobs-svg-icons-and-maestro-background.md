@@ -96,6 +96,24 @@ as `EmptyStatePage` (ui/shell.cpp) + `paintSvgBackgroundLeft` (ui/svg_icons.cpp)
 carried the same watermark and the user asked for it to be removed; `grep paintSvgBackground
 ui/piano_roll_view.cpp` returns nothing.
 
+## Follow-ups after the first commit (same night)
+
+Two further user instructions landed after the round above was committed:
+
+- **A Snap icon for the transport.** The user supplied an SVG ("Change the snap icon to this SVG (save it in
+  our svg folder)"). It is stored as `tools/icon_workbench/svg/transport.snap.svg` and therefore installs the
+  same way as every other assignment — `transportIcon(TransportIcon::Snap)` already asks for
+  `transport.snap`, the CMake glob picks the file up on the next configure, and the loader recolours its
+  `#000000` root fill to the theme colour. Verified by cropping the transport ribbon out of a screenshot of
+  the rebuilt binary.
+- **The sidebar disappears when no song is loaded.** The user: *"make the sidebar disappear when no song is
+  loaded."* This supersedes the older "the rail is always visible" convention (AGENTS.md §8 now records the
+  new rule). `MainWindow::updateLoadedState` hides the rail together with the tabs, so the no-song body — with
+  its left-anchored maestro background — fills the whole width; loading a song brings the rail back with
+  every tab. The `--selftest-ui` no-song and tab-loop checks were updated to assert the new policy (rail
+  hidden with no song, visible with a song) rather than the old one, and that is the check that would fail if
+  the rail were shown again with no song.
+
 ## Verification bar for this round
 
 - full build `exit 0`, `ui/` at `/W4 /WX` with zero warnings;

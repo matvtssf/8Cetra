@@ -215,7 +215,9 @@ user comes back to a modal they did not ask for. Concretely, for the SNES work:
 
 - **No emoji anywhere in the product.**
 - **One `Theme`** — no colour literals outside `theme.cpp` / `theme.h`.
-- The sidebar/rail is **always visible**; tabs are hidden when no song is loaded, but never the rail.
+- The sidebar/rail is shown **only when a song is loaded**; with no song it disappears together with the tabs,
+  and the no-song body (which carries the default background) takes the whole width. This supersedes the older
+  "always visible" rule — the user, 2026-10-24: *"make the sidebar disappear when no song is loaded"*.
 - Icons live in a side rail, not vertical tabs.
 - The product is **8Cetra** (the 8 is an octave mark, not a version); AKAO is the format it reads.
 
