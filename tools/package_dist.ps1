@@ -607,7 +607,7 @@ if ($dumpbin) {
                  '|ws2_32|bcrypt|ncrypt|dwmapi|uxtheme|version|winspool|netapi32|userenv|dnsapi|iphlpapi' +
                  '|secur32|crypt32|wtsapi32|shlwapi|msimg32|opengl32|imm32|rpcrt4|mpr|authz|setupapi' +
                  '|d3d9|d3d11|d3d12|dxgi|dwrite|uiautomationcore|winhttp|api-ms-win-' +
-                 '|ntdll|mscms|icuuc|icuin|icu-uc|icu-in)'
+                 '|ntdll|mscms|icuuc|icuin|icu-uc|icu-in|dbghelp)'
     $missing = [System.Collections.Generic.SortedSet[string]]::new()
     foreach ($f in (Get-ChildItem -LiteralPath $pkg -Recurse -Include *.exe, *.dll)) {
         $deps = & $dumpbin /DEPENDENTS $f.FullName 2>$null |

@@ -962,6 +962,8 @@ class MainWindow : public QMainWindow {
   // which is the single place that rebuilds the Player and re-commits the undo stack. That is what
   // stops one edit path from losing the undo record or the playback position while another keeps it.
   void deleteSelectedNote();
+  void deleteSelectedNotes();
+  [[nodiscard]] std::size_t resolveModelEventIndex(int track, std::size_t rollEventIndex) const;
   void insertNoteAtSelection();
   void transposeSelection(int semitones, bool wholeSong);
   void undoEdit();

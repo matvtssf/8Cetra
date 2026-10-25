@@ -4061,9 +4061,10 @@ void LaneCanvas::insertNodeAt(int tick, int val) {
     edit.operands = {static_cast<std::uint8_t>(std::clamp(val, 0, 127))};
     edit.mnemonic = "Pan";
   } else if (kind_ == EffectKind::PitchWheel) {
-    edit.opcode = 0xCA;
-    edit.operands = {static_cast<std::uint8_t>(std::clamp(val, -128, 127) & 0xFF)};
-    edit.mnemonic = "PitchBend";
+    edit.opcode = isSnes ? 0xD6 : 0xA4;
+    const std::uint8_t len = static_cast<std::uint8_t>(gridSnapTicks_ > 0 ? gridSnapTicks_ : 24);
+    edit.operands = {len, static_cast<std::uint8_t>(std::clamp(val, -128, 127) & 0xFF)};
+    edit.mnemonic = "PitchSlide";
   } else if (kind_ == EffectKind::ReverbDepth) {
     if (isSnes) {
       edit.opcode = (val > 0) ? 0xD4 : 0xD5;
@@ -5163,7 +5164,8 @@ EffectRackView::EffectRackView(QWidget* parent) : QWidget(parent) {
   auto* bottomLayout = new QHBoxLayout(bottomRow);
   bottomLayout->setContentsMargins(4, 1, 4, 1);
   bottomLayout->setSpacing(4);
-  bottomLayout->addWidget(tabs_, 1);
+  tabs_->setSizePolicy(QSizePolicy::Preferred, QSizePolicy::Fixed);
+  bottomLayout->addWidget(tabs_, 0);
 
   addTabBtn_ = new QToolButton(bottomRow);
   addTabBtn_->setText(QStringLiteral("+"));
@@ -5175,7 +5177,8 @@ EffectRackView::EffectRackView(QWidget* parent) : QWidget(parent) {
       "QToolButton:hover { background: %4; color: #ffffff; border-color: %4; }")
       .arg(theme_.controlBg.name(), theme_.textPrimary.name(), theme_.border.name(), theme_.accent.name()));
   connect(addTabBtn_, &QToolButton::clicked, this, &EffectRackView::openAddEffectDialog);
-  bottomLayout->addWidget(addTabBtn_);
+  bottomLayout->addWidget(addTabBtn_, 0);
+  bottomLayout->addStretch(1);
 
   vZoomWidget_ = new CakewalkZoomWidget(Qt::Horizontal, bottomRow);
   vZoomWidget_->setTheme(theme_);

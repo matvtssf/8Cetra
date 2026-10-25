@@ -502,11 +502,34 @@ void PianoRollView::setPlayheadTick(std::int32_t tick) {
 }
 
 void PianoRollView::setSelectedEvent(int track, std::size_t eventIndex) {
-  if (selectedEventTrack_ == track && selectedEventIndex_ == eventIndex) return;
-  selectedEventTrack_ = track;
-  selectedEventIndex_ = eventIndex;
+  if (track < 0) {
+    if (selectedEventTrack_ < 0 && selectedNotes_.empty()) return;
+    selectedEventTrack_ = -1;
+    selectedEventIndex_ = 0;
+    selectedNotes_.clear();
+  } else {
+    selectedEventTrack_ = track;
+    selectedEventIndex_ = eventIndex;
+    selectedNotes_.clear();
+    selectedNotes_.insert({track, eventIndex});
+  }
   invalidateStaticCache();  // the selection outline is drawn into the cached layer
   viewport()->update();
+}
+
+void PianoRollView::clearSelection() {
+  selectedEventTrack_ = -1;
+  selectedEventIndex_ = 0;
+  selectedNotes_.clear();
+  invalidateStaticCache();
+  viewport()->update();
+}
+
+bool PianoRollView::isNoteSelected(int track, std::size_t eventIndex) const {
+  if (!selectedNotes_.empty()) {
+    return selectedNotes_.count({track, eventIndex}) > 0;
+  }
+  return selectedEventTrack_ >= 0 && track == selectedEventTrack_ && eventIndex == selectedEventIndex_;
 }
 
 void PianoRollView::setSnapMode(int mode) {
@@ -1508,9 +1531,7 @@ void PianoRollView::ensureStaticCache() {
     // edge to edge. See the constants: this is a drawing convention, not a timing claim.
     QRect r = box.rect;
     if (note.slurredInto) r.setLeft(r.left() - kSlurOverlapPx);
-    const bool isSelected =
-        selectedEventTrack_ >= 0 && static_cast<int>(note.track) == selectedEventTrack_ &&
-        note.eventIndex == selectedEventIndex_;
+    const bool isSelected = isNoteSelected(static_cast<int>(note.track), note.eventIndex);
 
     // Glowing brighter when selected
     const QColor baseColor = isSelected ? base.lighter(165) : base;
@@ -2122,6 +2143,8 @@ void PianoRollView::updateHoverCursor(const QPoint& pos, Qt::KeyboardModifiers m
     viewport()->setCursor(pencilCursor(theme_));
   } else if (currentTool_ == PianoRollTool::Delete) {
     viewport()->setCursor(Qt::CrossCursor);
+  } else if (currentTool_ == PianoRollTool::Select) {
+    viewport()->setCursor(Qt::CrossCursor);
   } else {
     viewport()->setCursor(Qt::ArrowCursor);
   }
@@ -2240,6 +2263,32 @@ void PianoRollView::mousePressEvent(QMouseEvent* event) {
         return;
       }
 
+      // Shift + Click: Multi-selection toggle
+      if (event->modifiers() & Qt::ShiftModifier) {
+        auto keyPair = std::make_pair(static_cast<int>(it->track), it->eventIndex);
+        if (selectedNotes_.count(keyPair)) {
+          selectedNotes_.erase(keyPair);
+          if (selectedNotes_.empty()) {
+            selectedEventTrack_ = -1;
+            selectedEventIndex_ = 0;
+          } else {
+            selectedEventTrack_ = selectedNotes_.begin()->first;
+            selectedEventIndex_ = selectedNotes_.begin()->second;
+          }
+        } else {
+          selectedNotes_.insert(keyPair);
+          selectedEventTrack_ = keyPair.first;
+          selectedEventIndex_ = keyPair.second;
+        }
+        emit noteSelected(selectedEventTrack_, selectedEventIndex_);
+        if (it->key >= 0) auditionKey(it->key);
+        invalidateStaticCache();
+        viewport()->update();
+        return;
+      }
+
+      selectedNotes_.clear();
+      selectedNotes_.insert({static_cast<int>(it->track), it->eventIndex});
       setSelectedEvent(static_cast<int>(it->track), it->eventIndex);
       emit noteSelected(static_cast<int>(it->track), it->eventIndex);
       if (it->key >= 0) auditionKey(it->key);
@@ -2302,14 +2351,41 @@ void PianoRollView::mousePressEvent(QMouseEvent* event) {
     return;
   }
 
-  // Clicking on empty grid in Pencil mode creates a new note:
+  // Selection Tool: click on empty grid begins drawing a square selection
+  if (currentTool_ == PianoRollTool::Select) {
+    selectingMarquee_ = true;
+    marqueeStart_ = pos;
+    marqueeRect_ = QRect(pos, pos);
+    if (!(event->modifiers() & Qt::ShiftModifier)) {
+      clearSelection();
+      emit noteSelected(-1, 0);
+    }
+    viewport()->update();
+    return;
+  }
+
+  // Clicking on empty grid in Pencil mode starts creating a new note (drag to draw length):
   if (currentTool_ == PianoRollTool::Pencil) {
     const int key = pitchKeyAtY(pos.y());
     const std::int32_t tick = tickForX(pos.x());
     const int track = selectedTrack_ >= 0 ? selectedTrack_ : 0;
     if (key >= 0 && tick >= 0) {
-      emit noteCreateRequested(track, key, tick);
+      const std::int32_t startTick = std::max<std::int32_t>(0, applySnapToDrag(tick, 0));
       auditionKey(key);
+      noteDrag_ = DragKind::Create;
+      dragTrack_ = track;
+      dragEvent_ = 0;
+      dragOrigin_ = pos;
+      dragOriginalKey_ = key;
+      dragOriginalStartTick_ = startTick;
+      dragPendingKey_ = key;
+      dragPendingStartTick_ = startTick;
+      const int gridStep = snapGrid_.stepTicks(snapTicksPerBeat_, snapBeatsPerMeasure_, snapBpm_);
+      const int defaultDur = gridStep > 0 ? gridStep : (seqPpqn_ > 0 ? seqPpqn_ : 48);
+      dragOriginalDuration_ = defaultDur;
+      dragPendingTicks_ = defaultDur;
+      dragMoved_ = false;
+      viewport()->update();
       return;
     }
   }
@@ -2338,6 +2414,25 @@ void PianoRollView::mouseMoveEvent(QMouseEvent* event) {
     return;
   }
 
+  if (selectingMarquee_) {
+    marqueeRect_ = QRect(marqueeStart_, pos).normalized();
+    if (!(event->modifiers() & Qt::ShiftModifier)) {
+      selectedNotes_.clear();
+    }
+    for (const auto& note : layout_.notes) {
+      if (selectedTrack_ >= 0 && static_cast<int>(note.track) != selectedTrack_) continue;
+      const NoteBox box = noteBoxFor(note);
+      if (box.visible && marqueeRect_.intersects(box.rect)) {
+        selectedNotes_.insert({static_cast<int>(note.track), note.eventIndex});
+        selectedEventTrack_ = static_cast<int>(note.track);
+        selectedEventIndex_ = note.eventIndex;
+      }
+    }
+    invalidateStaticCache();
+    viewport()->update();
+    return;
+  }
+
   if (noteDrag_ == DragKind::None) {
     updateHoverCursor(pos, event->modifiers());
     QAbstractScrollArea::mouseMoveEvent(event);
@@ -2348,22 +2443,36 @@ void PianoRollView::mouseMoveEvent(QMouseEvent* event) {
   const int dx = pos.x() - dragOrigin_.x();
   if (std::abs(dy) > 2 || std::abs(dx) > 2) {
     dragMoved_ = true;
-    if (!soundingKeys_.empty()) {
-      soundingKeys_.clear();
-      viewport()->update();
-      emit pianoKeyReleased();
-    }
   }
   if (!dragMoved_) return;
 
   isDuplicateDrag_ = (event->modifiers() & Qt::ControlModifier) != 0;
+
+  if (noteDrag_ == DragKind::Create) {
+    viewport()->setCursor(pencilCursor(theme_));
+    const int rows = rowHeight_ > 0 ? -dy / rowHeight_ : 0;
+    const int newKey = std::clamp(dragOriginalKey_ + rows, 0, 127);
+    if (newKey != dragPendingKey_) {
+      dragPendingKey_ = newKey;
+      auditionKey(dragPendingKey_);
+    }
+    const std::int32_t endTick = applySnapToDrag(tickForX(pos.x()), dragOriginalStartTick_);
+    const int newTicks = static_cast<int>(endTick) - static_cast<int>(dragOriginalStartTick_);
+    dragPendingTicks_ = std::max(dragOriginalDuration_, newTicks);
+    viewport()->update();
+    return;
+  }
 
   if (noteDrag_ == DragKind::Move) {
     const bool shiftLocked = (event->modifiers() & Qt::ShiftModifier) != 0;
     viewport()->setCursor(shiftLocked ? Qt::SizeVerCursor : Qt::SizeAllCursor);
 
     const int rows = rowHeight_ > 0 ? -dy / rowHeight_ : 0;
-    dragPendingKey_ = std::clamp(dragOriginalKey_ + rows, 0, 127);
+    const int newKey = std::clamp(dragOriginalKey_ + rows, 0, 127);
+    if (newKey != dragPendingKey_) {
+      dragPendingKey_ = newKey;
+      auditionKey(dragPendingKey_);
+    }
 
     if (shiftLocked) {
       dragPendingTick_ = dragOriginalStartTick_;
@@ -2417,6 +2526,10 @@ void PianoRollView::commitNoteDrag() {
         emit noteStartMoved(dragTrack_, dragEvent_, dragPendingTick_, dragPendingTick_);
       }
     }
+  } else if (kind == DragKind::Create) {
+    emit noteCreateRequested(dragTrack_, dragPendingKey_, dragPendingStartTick_, dragPendingTicks_);
+    emit pianoKeyReleased();
+    soundingKeys_.clear();
   } else if (kind == DragKind::ResizeStart) {
     if (dragPendingStartTick_ != dragOriginalStartTick_ || dragPendingTicks_ != dragOriginalDuration_) {
       emit noteStartResized(dragTrack_, dragEvent_, dragPendingStartTick_, dragPendingTicks_);
@@ -2594,6 +2707,15 @@ void PianoRollView::mouseReleaseEvent(QMouseEvent* event) {
     emit pianoKeyReleased();
   }
 
+  if (selectingMarquee_) {
+    selectingMarquee_ = false;
+    marqueeRect_ = QRect();
+    emit noteSelected(selectedEventTrack_, selectedEventIndex_);
+    invalidateStaticCache();
+    viewport()->update();
+    return;
+  }
+
   if (event->button() == Qt::RightButton) {
     if (rightClickTrack_ >= 0) {
       emit noteDeleteRequested(rightClickTrack_, rightClickEvent_);
@@ -2610,7 +2732,7 @@ void PianoRollView::mouseReleaseEvent(QMouseEvent* event) {
   }
 
   if (noteDrag_ != DragKind::None) {
-    if (!dragMoved_) {
+    if (!dragMoved_ && noteDrag_ != DragKind::Create) {
       noteDrag_ = DragKind::None;
       isDuplicateDrag_ = false;
       QAbstractScrollArea::mouseReleaseEvent(event);
@@ -2833,6 +2955,45 @@ void PianoRollView::paintEvent(QPaintEvent* event) {
       }
       break;
     }
+  }
+
+  if (noteDrag_ == DragKind::Create && dragPendingTicks_ > 0) {
+    const int scrollY = verticalScrollBar() != nullptr ? verticalScrollBar()->value() : 0;
+    const int x = xForTick(dragPendingStartTick_);
+    const int w = std::max(4, xForTick(dragPendingStartTick_ + dragPendingTicks_) - x);
+    int y = -1;
+    for (const auto& row : layout_.rows) {
+      if (row.key == dragPendingKey_) {
+        y = kRulerHeight - scrollY + row.y;
+        break;
+      }
+    }
+    if (y >= 0 && w > 0) {
+      QRect r(x, y, w, rowHeight_);
+      p.save();
+      p.setPen(QPen(theme_.accent.lighter(130), 1));
+      QColor fill = theme_.accent;
+      fill.setAlpha(180);
+      p.setBrush(fill);
+      p.drawRoundedRect(r, metrics::kRadiusSmall, metrics::kRadiusSmall);
+      if (r.height() >= 11) {
+        p.setPen(theme_.textPrimary);
+        p.setFont(theme_.uiFont(-1));
+        p.drawText(r.adjusted(3, 0, -3, 0), Qt::AlignLeft | Qt::AlignVCenter,
+                   QString::number(dragPendingTicks_));
+      }
+      p.restore();
+    }
+  }
+
+  if (selectingMarquee_ && !marqueeRect_.isEmpty()) {
+    p.save();
+    p.setPen(QPen(theme_.accent, 1, Qt::DashLine));
+    QColor fill = theme_.accent;
+    fill.setAlpha(45);
+    p.setBrush(fill);
+    p.drawRect(marqueeRect_);
+    p.restore();
   }
 
   // ---- THE SNAP GUIDE (the user, 2026-10-24) ----

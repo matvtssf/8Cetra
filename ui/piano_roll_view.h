@@ -26,6 +26,7 @@
 #include <QPixmap>
 
 #include <vector>
+#include <set>
 
 namespace akseq::ui {
 
@@ -155,6 +156,9 @@ class PianoRollView : public QAbstractScrollArea {
   void setSelectedEvent(int track, std::size_t eventIndex);
   [[nodiscard]] int selectedEventTrack() const { return selectedEventTrack_; }
   [[nodiscard]] std::size_t selectedEventIndex() const { return selectedEventIndex_; }
+  [[nodiscard]] bool isNoteSelected(int track, std::size_t eventIndex) const;
+  [[nodiscard]] const std::set<std::pair<int, std::size_t>>& selectedNotes() const { return selectedNotes_; }
+  void clearSelection();
 
   [[nodiscard]] std::int32_t playheadTick() const { return playheadTick_; }
 
@@ -261,7 +265,7 @@ class PianoRollView : public QAbstractScrollArea {
   // Note deletion (Right-click release)
   void noteDeleteRequested(int track, std::size_t eventIndex);
   // Note creation on empty grid click
-  void noteCreateRequested(int track, int key, std::int32_t tick);
+  void noteCreateRequested(int track, int key, std::int32_t tick, int duration = 0);
   // Note extended over next note (slurring and tie)
   void noteLengthExtendedOverNext(int track, std::size_t eventIndex, int newDuration,
                                   std::size_t nextEventIndex);
@@ -401,7 +405,7 @@ class PianoRollView : public QAbstractScrollArea {
   // MOVE is the third kind: a horizontal drag changes WHEN the note sounds, which the format expresses
   // by handing time between the note and the event in front of it. Committed on release through
   // `akseq::edit::moveNoteStart`, one edit per gesture.
-  enum class DragKind { None, Pitch, Length, Move, ResizeStart };
+  enum class DragKind { None, Pitch, Length, Move, ResizeStart, Create };
   DragKind noteDrag_ = DragKind::None;
   int dragTrack_ = -1;
   std::size_t dragEvent_ = 0;
@@ -421,6 +425,10 @@ class PianoRollView : public QAbstractScrollArea {
   bool dragMoved_ = false;
   int selectedEventTrack_ = -1;
   std::size_t selectedEventIndex_ = 0;
+  std::set<std::pair<int, std::size_t>> selectedNotes_;
+  bool selectingMarquee_ = false;
+  QPoint marqueeStart_;
+  QRect marqueeRect_;
   PianoRollTool currentTool_ = PianoRollTool::Pencil;
 
   void updateHoverCursor(const QPoint& pos, Qt::KeyboardModifiers modifiers);
