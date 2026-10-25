@@ -71,16 +71,26 @@ std::string_view text(const Entry& entry, Locale locale) noexcept {
   return entry.en;
 }
 
-std::string tr(std::string_view key) { return tr(key, {}); }
-
-std::string tr(std::string_view key, std::initializer_list<Substitution> values) {
+// ONE IMPLEMENTATION, THREE ENTRY POINTS. `tr(key)` used to forward to the initializer-list overload as
+// `tr(key, {})`; with a span overload added, that call would be ambiguous, so the work lives here and every
+// public form forwards explicitly.
+std::string translate(std::string_view key, std::span<const Substitution> values) {
   const Entry* entry = find(key);
   if (entry == nullptr) {
     // Loud, not plausible. See the header: a silent fallback ships.
     return "\xE2\x9F\xA6" + std::string(key) + "\xE2\x9F\xA7";  // U+27E6 key U+27E7
   }
-  return substitute(text(*entry, g_locale), std::span<const Substitution>(values.begin(),
-                                                                         values.size()));
+  return substitute(text(*entry, g_locale), values);
+}
+
+std::string tr(std::string_view key) { return translate(key, {}); }
+
+std::string tr(std::string_view key, std::initializer_list<Substitution> values) {
+  return translate(key, std::span<const Substitution>(values.begin(), values.size()));
+}
+
+std::string tr(std::string_view key, std::span<const Substitution> values) {
+  return translate(key, values);
 }
 
 std::string trPlural(std::string_view key, long long count,

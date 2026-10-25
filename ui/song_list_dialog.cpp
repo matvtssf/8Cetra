@@ -496,9 +496,11 @@ void SongListDialog::setNesSongs(const std::vector<std::string>& titles, const s
   list_->clear();
   for (std::size_t i = 0; i < titles.size(); ++i) {
     // A row the research table does not reach says so: an unnamed row is honest, an invented title is
-    // not (docs/41 — the ROM stores no names, so every title here is an assignment).
-    const QString title = titles[i].empty() ? QStringLiteral("(unnamed)")
-                                            : QString::fromStdString(titles[i]);
+    // not (docs/41 — the ROM stores no names, so every title here is an assignment). The word is the
+    // catalog's, like the same state in the sidebar pane.
+    const QString title = titles[i].empty()
+                              ? QString::fromStdString(akseq::loc::tr("songlist.unnamed"))
+                              : QString::fromStdString(titles[i]);
     const QString label = QStringLiteral("%1: %2").arg(static_cast<int>(i), 2, 10, QChar('0')).arg(title);
     auto* item = new QListWidgetItem(label, list_);
     item->setData(Qt::UserRole, static_cast<int>(i));
@@ -597,12 +599,14 @@ void SongListDialog::rebuildCatalogTab() {
   for (const akseq::collection::CatalogSong& song : rows) {
     // The LIST SHOWS THE TITLE the catalogue supplies; `sourceIndex` is the family's handle and is
     // never displayed (song_catalog.h). The address goes in the tooltip - the info column already shows
-    // the selected row's numbers - and each answer appears only when the catalogue has it.
+    // the selected row's numbers - and each answer appears only when the catalogue has it. The byte count
+    // is a catalog sentence with the number as a placeholder, so Japanese can order the unit its own way.
     auto* item = new QListWidgetItem(QString::fromStdString(song.title), list_);
     QString tip = song.address != 0 ? QStringLiteral("0x%1").arg(song.address, 0, 16) : QString();
     if (song.length != 0) {
       if (!tip.isEmpty()) tip += QStringLiteral("  ");
-      tip += QStringLiteral("%1 bytes").arg(song.length);
+      tip += QString::fromStdString(akseq::loc::tr(
+          "songlist.tip.bytes", {{"bytes", std::to_string(song.length)}}));
     }
     if (!tip.isEmpty()) item->setToolTip(tip);
   }
@@ -776,7 +780,7 @@ void SongListDialog::onRowChanged(int row) {
     if (row >= static_cast<int>(nesTitles_.size())) return;
     infoRow(Field::Title)
         .value->setText(nesTitles_[static_cast<std::size_t>(row)].empty()
-                            ? QStringLiteral("(unnamed)")
+                            ? QString::fromStdString(akseq::loc::tr("songlist.unnamed"))
                             : QString::fromStdString(nesTitles_[static_cast<std::size_t>(row)]));
     infoRow(Field::File).value->setText(QString());
     const auto* driver = akseq::config::driverById(nesDriverId_);
@@ -855,6 +859,11 @@ void SongListDialog::onRowChanged(int row) {
       infoRow(Field::Tracks).value->setText(QString());
       infoRow(Field::Channels).value->setText(QString());
     }
+    // THE ECHO READOUT STAYS ENGLISH BY DECISION, and it is the qualified kind of "English": EDL, EFB and
+    // EVOL are the S-DSP's own echo register names (echo delay, echo feedback, echo volume), the same
+    // technical identifiers docs/07 section 7.9 keeps untranslated for hex values and opcode names - they
+    // have to match the dossier and any bug report verbatim. `songlist.echo` above is the caption and it
+    // IS catalogued (ECHO in English, エコー in Japanese).
     infoRow(Field::Reverb).caption->setText(QString::fromStdString(akseq::loc::tr("songlist.echo")));
     infoRow(Field::Reverb).value->setText(QStringLiteral("EDL: 80ms  EFB: 48  EVOL: 32"));
     return;
@@ -1187,6 +1196,9 @@ void SongListDialog::parseSelectedFile() {
       QString::fromStdString(std::string(akseq::config::akaoVersionName(driver.akaoVersion))));
 
   infoRow(Field::Reverb).caption->setText(QString::fromStdString(akseq::loc::tr("map.reverb")));
+  // THE PRESET'S NAME IS THE SPU TABLE'S OWN NAME ("Hall", "Studio Large"): the same identifier the reverb
+  // dialog lists and the Japanese notes quote, so it stays English in both locales like the register names
+  // (docs/07 section 7.9). The number in front is what the song header stores.
   if (seq.reverbType > 0 && seq.reverbType < akseq::chip::spu::kReverbPresetCount) {
     const char* pName = akseq::chip::spu::kReverbPresets[seq.reverbType].name;
     infoRow(Field::Reverb).value->setText(

@@ -53,51 +53,45 @@ QString kib(long long bytes) {
 // first: the FF6 TRUNCATED sentences can sit anywhere in a decoder's list) and keeps the full report in
 // the label's tooltip, where it stays available without occupying the page.
 //
-// The keywords are the vocabulary this project's drivers use for their user-facing lines (docs/83's
-// report contract), strongest first: a TRUNCATED warning outranks a reverb caveat outranks a tally. A
-// driver with none of them falls back to its first line, which is the summary line by convention (e.g.
-// the NDS importer prepends one).
-QString compactImportNote(const QString& full) {
-  constexpr int kMaxChars = 260;
-  const QStringList lines = full.split(QLatin1Char('\n'), Qt::SkipEmptyParts);
-  if (lines.isEmpty()) return QString();
-  static const char* const kPriority[][6] = {
-      // tier 1: the music itself is incomplete
-      {"TRUNCATED", "WARNING", "not in the sequence", "does not contain", "cannot be played", nullptr},
-      // tier 2: the mix cannot be reproduced exactly
-      {"no reverb", "dry", "cannot be represented", "approximated", "not carried", "reported"},
-      // tier 3: tallies and conversions the user may want to know
-      {"dropped", "NOT followed", "will not", "does not", nullptr, nullptr},
-  };
-  QString summary;
-  for (const auto& tier : kPriority) {
-    for (const QString& line : lines) {
-      for (const char* keyword : tier) {
-        if (keyword != nullptr && line.contains(QLatin1String(keyword), Qt::CaseInsensitive)) {
-          summary = line;
-          break;
-        }
-      }
-      if (!summary.isEmpty()) break;
+// THE SENTENCE ITSELF IS THE CATALOG'S NOW (docs/21 Part III). Before this round the classified line was
+// printed verbatim -- English decoder prose such as "decoder: song data region: $1B00..$49DE ... a track
+// is truncated if ..." -- inside an otherwise Japanese pane. The decoder's report is DIAGNOSTIC detail
+// (docs/07 §7.4/§7.9 keeps error/diagnostic text stable and untranslated so tests and bug reports can
+// match it), so the row shows a localized CLASSIFICATION and the full English report stays on the
+// tooltip. A user reading Japanese learns what matters -- the music is incomplete, or approximated, or
+// was converted -- and can still get the exact decoder sentence from the tooltip.
+const char* classifyImportNote(const QString& full) {
+  static const char* const kTruncation[] = {"TRUNCATED", "WARNING", "not in the sequence",
+                                            "does not contain", "cannot be played", nullptr};
+  static const char* const kApproximation[] = {"no reverb", "dry", "cannot be represented",
+                                               "approximated", "not carried", nullptr};
+  static const char* const kTally[] = {"dropped", "NOT followed", "will not", "reported", nullptr};
+  for (const char* keyword : kTruncation) {
+    if (full.contains(QLatin1String(keyword), Qt::CaseInsensitive)) {
+      return "song.importNote.class.truncated";
     }
-    if (!summary.isEmpty()) break;
   }
-  if (summary.isEmpty()) summary = lines.first();
-  summary = summary.simplified();
-  if (summary.size() > kMaxChars) {
-    int cut = summary.lastIndexOf(QLatin1Char(' '), kMaxChars);
-    if (cut < kMaxChars / 2) cut = kMaxChars;
-    summary = summary.left(cut).trimmed() + QStringLiteral("...");
+  for (const char* keyword : kApproximation) {
+    if (full.contains(QLatin1String(keyword), Qt::CaseInsensitive)) {
+      return "song.importNote.class.approximated";
+    }
   }
-  return summary;
+  for (const char* keyword : kTally) {
+    if (full.contains(QLatin1String(keyword), Qt::CaseInsensitive)) {
+      return "song.importNote.class.tally";
+    }
+  }
+  return "song.importNote.class.generic";
 }
 
 void markLabel(QLabel* label, std::string_view key) {
   label->setProperty("locKey", QString::fromLatin1(key.data(), static_cast<int>(key.size())));
 }
 
-// Helper to construct a modern card frame with a distinct header strip.
-QFrame* createCardFrame(QWidget* parent, const QString& titleText, std::string_view titleKey,
+// Helper to construct a modern card frame with a distinct header strip. The title is resolved through
+// the catalog from `titleKey`; pass an EMPTY key for a card whose title is not a catalog value (the
+// memory card names the budget's chip, the effect card names the running hardware) and fill it later.
+QFrame* createCardFrame(QWidget* parent, std::string_view titleKey,
                         QWidget** headerRightWidget = nullptr, QLabel** titleOut = nullptr) {
   auto* card = new QFrame(parent);
   card->setObjectName(QStringLiteral("songCard"));
@@ -112,9 +106,10 @@ QFrame* createCardFrame(QWidget* parent, const QString& titleText, std::string_v
   headerLayout->setContentsMargins(16, 10, 16, 10);
   headerLayout->setSpacing(8);
 
-  auto* title = new QLabel(titleText, header);
+  auto* title = new QLabel(header);
   title->setObjectName(QStringLiteral("songCardTitle"));
   if (!titleKey.empty()) {
+    title->setText(QString::fromStdString(akseq::loc::tr(titleKey)));
     markLabel(title, titleKey);
   }
   if (titleOut != nullptr) *titleOut = title;
@@ -129,13 +124,18 @@ QFrame* createCardFrame(QWidget* parent, const QString& titleText, std::string_v
   return card;
 }
 
-// Helper to construct a key-value row within a card.
+// Helper to construct a key-value row within a card. BOTH labels are resolved through the catalog and
+// remember their keys, so `retranslate()` re-words them on a live language switch -- the round that
+// translated this pane found five rows whose captions were English literals in a Japanese window.
+//
 // RETURNS THE ROW, so a caller can hide it. An empty value would still take a row's height and read as a
-// blank field, which is worse than no row: the "Import Note" row below is hidden whenever there is nothing
+// blank field, which is worse than no row: the import-note row below is hidden whenever there is nothing
 // to say, and that needs the row widget rather than only the value label.
-QWidget* addCardDetailRow(QVBoxLayout* layout, const QString& labelText, std::string_view labelKey,
-                          QWidget* valueWidget, const QString& hintText = QString(),
-                          QLabel** labelOut = nullptr) {
+//
+// An EMPTY `labelKey` leaves the caption for the caller (the two effect rows are worded from the
+// running hardware's own name, not a catalog value); `hintKey` may be empty for a row with no hint.
+QWidget* addCardDetailRow(QVBoxLayout* layout, std::string_view labelKey, QWidget* valueWidget,
+                          std::string_view hintKey = {}, QLabel** labelOut = nullptr) {
   auto* row = new QWidget();
   auto* rowLayout = new QHBoxLayout(row);
   rowLayout->setContentsMargins(0, 7, 0, 7);
@@ -145,17 +145,19 @@ QWidget* addCardDetailRow(QVBoxLayout* layout, const QString& labelText, std::st
   labelCol->setContentsMargins(0, 0, 0, 0);
   labelCol->setSpacing(2);
 
-  auto* label = new QLabel(labelText, row);
+  auto* label = new QLabel(row);
   label->setObjectName(QStringLiteral("songRowLabel"));
   if (!labelKey.empty()) {
+    label->setText(QString::fromStdString(akseq::loc::tr(labelKey)));
     markLabel(label, labelKey);
   }
   if (labelOut != nullptr) *labelOut = label;
   labelCol->addWidget(label);
 
-  if (!hintText.isEmpty()) {
-    auto* hint = new QLabel(hintText, row);
+  if (!hintKey.empty()) {
+    auto* hint = new QLabel(QString::fromStdString(akseq::loc::tr(hintKey)), row);
     hint->setObjectName(QStringLiteral("songRowHint"));
+    markLabel(hint, hintKey);
     labelCol->addWidget(hint);
   }
 
@@ -355,9 +357,8 @@ void SongPanel::build() {
   kpiRow->setContentsMargins(0, 0, 0, 0);
   kpiRow->setSpacing(14);
 
-  auto makeKpiTile = [this, kpiRow](std::string_view captionKey,
-                                    QLabel** valOut, QLabel** unitOut,
-                                    const QString& subtext) -> QFrame* {
+  auto makeKpiTile = [this, kpiRow](std::string_view captionKey, QLabel** valOut, QLabel** unitOut,
+                                    std::string_view subKey) -> QFrame* {
     auto* tile = new QFrame(contentWidget_);
     tile->setObjectName(QStringLiteral("songKpiCard"));
     auto* tileLayout = new QVBoxLayout(tile);
@@ -389,26 +390,23 @@ void SongPanel::build() {
     valRow->addStretch(1);
     tileLayout->addLayout(valRow);
 
-    auto* sub = new QLabel(subtext, tile);
+    auto* sub = new QLabel(QString::fromStdString(akseq::loc::tr(subKey)), tile);
     sub->setObjectName(QStringLiteral("songKpiSub"));
+    markLabel(sub, subKey);
     tileLayout->addWidget(sub);
 
     kpiRow->addWidget(tile, 1);
     return tile;
   };
 
-  makeKpiTile("song.section.timing", &kpiLengthValue_, &kpiLengthUnit_,
-              "Total playback duration");
+  makeKpiTile("song.section.timing", &kpiLengthValue_, &kpiLengthUnit_, "song.kpi.length.sub");
   // THE CAPTION IS A CAPTION, NOT A VALUE TEMPLATE. `transport.bpm` is "{value} bpm" - a string with a
   // placeholder for a formatted number - so using it as the tile's static caption printed the literal
   // "{value} bpm" above the value the code sets separately (`kpiTempoValue_->setText(number)`). The
   // catalog's plain-text tempo caption is the right key, and it already exists.
-  makeKpiTile("insert.tempo.bpm", &kpiTempoValue_, &kpiTempoUnit_,
-              "Master sequence tempo");
-  makeKpiTile("driver.score.tracks", &kpiTracksValue_, nullptr,
-              "Hardware channels allocated");
-  makeKpiTile("song.tracks", &kpiNotesValue_, nullptr,
-              "Across all sequence events");
+  makeKpiTile("insert.tempo.bpm", &kpiTempoValue_, &kpiTempoUnit_, "song.kpi.tempo.sub");
+  makeKpiTile("driver.score.tracks", &kpiTracksValue_, nullptr, "song.kpi.tracks.sub");
+  makeKpiTile("song.tracks", &kpiNotesValue_, nullptr, "song.kpi.notes.sub");
 
   mainCol->addLayout(kpiRow);
 
@@ -446,14 +444,12 @@ void SongPanel::build() {
   aramStatusBadge_ = new QLabel(contentWidget_);
   aramStatusBadge_->setObjectName(QStringLiteral("songBadgeGreen"));
   QWidget* aramBadgePtr = aramStatusBadge_;
-  aramCard_ = createCardFrame(contentWidget_, QStringLiteral("SPU SAMPLE MEMORY (ARAM)"),
-                              "song.section.memory", &aramBadgePtr, &aramCardTitle_);
+  // NO TITLE KEY: the title names the budget's CHIP (filled by `refresh`), so a keyed caption would be
+  // re-resolved to the generic word on a language switch and lose the machine's name.
+  aramCard_ = createCardFrame(contentWidget_, std::string_view(), &aramBadgePtr, &aramCardTitle_);
   // The heading's own hint: the badge next to it is the fit sentence, and "which memory" is the question a
   // bare "WITHIN BUDGET" cannot answer.
-  aramCard_->setToolTip(QStringLiteral(
-      "The loaded song's working set — the samples this song uses, plus its sequence, the driver's own runtime "
-      "and the echo buffer — against the maximum of the driver the badge names. The imported library's total is "
-      "named under the cells."));
+  aramCard_->setToolTip(QString::fromStdString(akseq::loc::tr("song.card.memory.hint")));
 
   auto* aramBody = new QWidget(aramCard_);
   auto* aramBodyLayout = new QVBoxLayout(aramBody);
@@ -464,8 +460,10 @@ void SongPanel::build() {
   auto* budgetRow = new QHBoxLayout();
   budgetRow->setContentsMargins(0, 0, 0, 0);
 
-  auto* budgetLabel = new QLabel(QStringLiteral("Allocation Budget"), aramBody);
+  auto* budgetLabel =
+      new QLabel(QString::fromStdString(akseq::loc::tr("song.row.allocBudget")), aramBody);
   budgetLabel->setObjectName(QStringLiteral("songRowLabel"));
+  markLabel(budgetLabel, "song.row.allocBudget");
   budgetRow->addWidget(budgetLabel);
   // WHOSE BUDGET, filled on every refresh from the driver the figures came from. The row above the meter is
   // the only place a reader can learn that the total belongs to the Super Famicom rather than to the
@@ -492,13 +490,16 @@ void SongPanel::build() {
   breakdownLayout->setContentsMargins(12, 10, 12, 10);
   breakdownLayout->setSpacing(8);
 
-  auto addBreakdownCell = [](QHBoxLayout* row, const QString& title, const QString& hint, QLabel** valOut) {
+  auto addBreakdownCell = [](QHBoxLayout* row, std::string_view titleKey, std::string_view hintKey,
+                             QLabel** valOut) {
     auto* cell = new QVBoxLayout();
     cell->setContentsMargins(0, 0, 0, 0);
     cell->setSpacing(2);
 
-    auto* k = new QLabel(title);
+    const QString hint = QString::fromStdString(akseq::loc::tr(hintKey));
+    auto* k = new QLabel(QString::fromStdString(akseq::loc::tr(titleKey)));
     k->setObjectName(QStringLiteral("songBreakdownKey"));
+    markLabel(k, titleKey);
     if (!hint.isEmpty()) k->setToolTip(hint);
     cell->addWidget(k);
 
@@ -515,24 +516,13 @@ void SongPanel::build() {
     row->addLayout(cell, 1);
   };
 
-  addBreakdownCell(breakdownLayout, QStringLiteral("SONG SAMPLES"),
-                   QStringLiteral("The samples THIS SONG uses, resolved through the driver's own program map "
-                                  "and summed to the end of the bank's layout — not the whole imported library, "
-                                  "and not the unused samples in the song. Re-evaluated on every refresh, so "
-                                  "re-mapping a slot moves it."),
+  addBreakdownCell(breakdownLayout, "song.breakdown.samples", "song.breakdown.samples.hint",
                    &aramBankVal_);
-  addBreakdownCell(breakdownLayout, QStringLiteral("OPCODES"),
-                   QStringLiteral("The sequence's own bytes (`Sequence::size`), so a longer song genuinely "
-                                  "occupies more of the budget. Measured."),
+  addBreakdownCell(breakdownLayout, "song.breakdown.opcodes", "song.breakdown.opcodes.hint",
                    &aramOpcodesVal_);
-  addBreakdownCell(breakdownLayout, QStringLiteral("DRIVER RUNTIME"),
-                   QStringLiteral("The driver's own resident footprint. This is an ESTIMATE and reads 0 KiB "
-                                  "until something measures it — not a number invented to fill the cell."),
+  addBreakdownCell(breakdownLayout, "song.breakdown.driver", "song.breakdown.driver.hint",
                    &aramDriverVal_);
-  addBreakdownCell(breakdownLayout, QStringLiteral("ECHO BUFFER"),
-                   QStringLiteral("The echo delay line's memory, derived from the delay field of the echo in "
-                                  "force (the preset's own delay fields on a PlayStation target, the S-DSP's "
-                                  "EDL on a Super Famicom one). Zero while nothing has measured it."),
+  addBreakdownCell(breakdownLayout, "song.breakdown.echo", "song.breakdown.echo.hint",
                    &aramEchoVal_);
 
   // NO EXPLANATORY SENTENCE UNDER THE CELLS. There used to be one — a hardcoded English paragraph
@@ -552,8 +542,7 @@ void SongPanel::build() {
   driverArchBadge_ = new QLabel(contentWidget_);
   driverArchBadge_->setObjectName(QStringLiteral("songBadgeAccent"));
   QWidget* driverBadgePtr = driverArchBadge_;
-  driverCard_ = createCardFrame(contentWidget_, QStringLiteral("SOUND ENGINE DRIVER"),
-                                "song.section.driver", &driverBadgePtr);
+  driverCard_ = createCardFrame(contentWidget_, "song.card.driver.title", &driverBadgePtr);
 
   auto* driverBody = new QWidget(driverCard_);
   auto* driverBodyLayout = new QVBoxLayout(driverBody);
@@ -592,15 +581,14 @@ void SongPanel::build() {
   // The label's text is the catalogue's own word rather than a literal that a later retranslate() corrects:
   // the hints and headings around it are Qt-era English replaced at runtime, and this row should not add
   // another one. The key travels with it so a language switch re-words it.
-  addCardDetailRow(driverBodyLayout, QString::fromStdString(akseq::loc::tr("driver.current")),
-                   "driver.current", driverValueRow);
+  addCardDetailRow(driverBodyLayout, "driver.current", driverValueRow);
 
   // Architecture version row
   driverAkaoVer_ = new QLabel(driverBody);
   driverAkaoVer_->setObjectName(QStringLiteral("songMonoValue"));
   driverAkaoVer_->setTextInteractionFlags(Qt::TextSelectableByMouse);
-  addCardDetailRow(driverBodyLayout, QStringLiteral("Driver Architecture"), "driver.version",
-                   driverAkaoVer_, QStringLiteral("Sound sequence instruction set"));
+  addCardDetailRow(driverBodyLayout, "song.row.driverArch", driverAkaoVer_,
+                   "song.row.driverArch.hint");
 
   // ---- THE IMPORT NOTE: WHAT THE SONG DOES NOT CONTAIN --------------------------------------------
   //
@@ -623,18 +611,18 @@ void SongPanel::build() {
   importNote_->setObjectName(QStringLiteral("songMonoValue"));
   importNote_->setWordWrap(true);
   importNote_->setTextInteractionFlags(Qt::TextSelectableByMouse);
-  importNoteRow_ = addCardDetailRow(driverBodyLayout, QStringLiteral("Import Note"), "song.importNote",
-                                    importNote_, QStringLiteral("Music this file does not contain"));
+  importNoteRow_ = addCardDetailRow(driverBodyLayout, "song.importNote", importNote_,
+                                    "song.importNote.hint");
   importNote_->setVisible(false);
   if (importNoteRow_ != nullptr) {
     importNoteRow_->setVisible(false);
   }
 
   // Channel allocation rule
-  auto* allocRule = new QLabel(QStringLiteral("Direct 1:1 Channel Allocation"), driverBody);
+  auto* allocRule = new QLabel(QString::fromStdString(akseq::loc::tr("song.value.allocRule.direct")),
+                               driverBody);
   allocRule->setObjectName(QStringLiteral("songMonoValue"));
-  addCardDetailRow(driverBodyLayout, QStringLiteral("Channel Allocation Rule"), "driver.alloc",
-                   allocRule, QStringLiteral("Track to voice mapping"));
+  addCardDetailRow(driverBodyLayout, "song.row.allocRule", allocRule, "song.row.allocRule.hint");
 
   driverCard_->layout()->addWidget(driverBody);
   leftCol->addWidget(driverCard_);
@@ -646,12 +634,15 @@ void SongPanel::build() {
   // THE CARD'S WORD FOLLOWS THE RUNNING HARDWARE, so the title is NOT given a catalog key here: a keyed
   // label is re-resolved by `retranslate()` from the format's word, which would overwrite the session's
   // (Reverb on PS1, Echo on SNES). `setEffectName`/`applyEffectNameLabels` own this label instead.
-  auto* dspBadge = new QLabel(QStringLiteral("HARDWARE DSP"), contentWidget_);
+  auto* dspBadge = new QLabel(QString::fromStdString(akseq::loc::tr("song.card.reverb.badge")),
+                              contentWidget_);
   dspBadge->setObjectName(QStringLiteral("songBadgeDim"));
+  markLabel(dspBadge, "song.card.reverb.badge");
   QWidget* dspBadgePtr = dspBadge;
   reverbCardTitle_ = nullptr;
-  reverbCard_ = createCardFrame(contentWidget_, QStringLiteral("DSP REVERB"), "",
-                                &dspBadgePtr, &reverbCardTitle_);
+  // NO TITLE KEY: the card's word follows the RUNNING hardware (Reverb on PS1, Echo on SNES) and is owned
+  // by `applyEffectNameLabels`, so a keyed caption would be re-resolved to a fixed word on a switch.
+  reverbCard_ = createCardFrame(contentWidget_, std::string_view(), &dspBadgePtr, &reverbCardTitle_);
   // NAMED FOR THE HEADLESS READBACK (`effectCardReport`), and because a card whose title is re-worded from
   // the running driver is exactly the kind of label a check has to be able to find.
   if (reverbCardTitle_ != nullptr) reverbCardTitle_->setObjectName(QStringLiteral("songReverbCardTitle"));
@@ -666,8 +657,10 @@ void SongPanel::build() {
   reverbButton_->setCursor(Qt::PointingHandCursor);
   connect(reverbButton_, &QPushButton::clicked, this, &SongPanel::reverbRequested);
 
-  addCardDetailRow(reverbBodyLayout, QStringLiteral("Reverb Preset"), "", reverbButton_,
-                   QStringLiteral("Delay line configuration"), &reverbPresetLabel_);
+  // The two effect rows' captions are worded from the running hardware's own name (set by
+  // `applyEffectNameLabels`), so they pass NO caption key and are not marked for the catalog walk.
+  addCardDetailRow(reverbBodyLayout, "", reverbButton_, "song.row.reverb.preset.hint",
+                   &reverbPresetLabel_);
   if (reverbPresetLabel_ != nullptr) {
     reverbPresetLabel_->setObjectName(QStringLiteral("songReverbPresetLabel"));
   }
@@ -675,17 +668,16 @@ void SongPanel::build() {
   reverbDelayVal_ = new QLabel(reverbBody);
   reverbDelayVal_->setObjectName(QStringLiteral("songMonoValue"));
   reverbDelayVal_->setTextInteractionFlags(Qt::TextSelectableByMouse);
-  addCardDetailRow(reverbBodyLayout, QStringLiteral("Reverb Delay Line"), "", reverbDelayVal_, QString(),
-                   &reverbDelayLabel_);
+  addCardDetailRow(reverbBodyLayout, "", reverbDelayVal_, std::string_view(), &reverbDelayLabel_);
 
   reverbBufferVal_ = new QLabel(reverbBody);
   reverbBufferVal_->setObjectName(QStringLiteral("songMonoValue"));
   reverbBufferVal_->setTextInteractionFlags(Qt::TextSelectableByMouse);
-  addCardDetailRow(reverbBodyLayout, QStringLiteral("Delay Line Buffer Size"), "", reverbBufferVal_);
+  addCardDetailRow(reverbBodyLayout, "song.row.reverb.buffer", reverbBufferVal_);
 
   reverbModeLabel_ = new QLabel(reverbBody);
   reverbModeLabel_->setObjectName(QStringLiteral("songMonoValue"));
-  addCardDetailRow(reverbBodyLayout, QStringLiteral("Processing Mode"), "", reverbModeLabel_);
+  addCardDetailRow(reverbBodyLayout, "song.row.reverb.mode", reverbModeLabel_);
 
   reverbCard_->layout()->addWidget(reverbBody);
   rightCol->addWidget(reverbCard_);
@@ -694,8 +686,7 @@ void SongPanel::build() {
   // ---------------------------------------------------------------------------------------------
   // Card D: Playback & Loop Structure (Right Column)
   // ---------------------------------------------------------------------------------------------
-  loopCard_ = createCardFrame(contentWidget_, QStringLiteral("PLAYBACK & LOOP STRUCTURE"),
-                              "song.section.timing");
+  loopCard_ = createCardFrame(contentWidget_, "song.card.loop.title");
 
   auto* loopBody = new QWidget(loopCard_);
   auto* loopBodyLayout = new QVBoxLayout(loopBody);
@@ -704,21 +695,21 @@ void SongPanel::build() {
 
   loopBadge_ = new QLabel(loopBody);
   loopBadge_->setObjectName(QStringLiteral("songBadgeDim"));
-  addCardDetailRow(loopBodyLayout, QStringLiteral("Looping State"), "instrument.loop", loopBadge_);
+  addCardDetailRow(loopBodyLayout, "song.row.loopState", loopBadge_);
 
   loopRangeVal_ = new QLabel(loopBody);
   loopRangeVal_->setObjectName(QStringLiteral("songMonoValue"));
   loopRangeVal_->setTextInteractionFlags(Qt::TextSelectableByMouse);
-  addCardDetailRow(loopBodyLayout, QStringLiteral("Loop Range"), "", loopRangeVal_);
+  addCardDetailRow(loopBodyLayout, "song.row.loopRange", loopRangeVal_);
 
   polyphonyVal_ = new QLabel(loopBody);
   polyphonyVal_->setObjectName(QStringLiteral("songMonoValue"));
   polyphonyVal_->setTextInteractionFlags(Qt::TextSelectableByMouse);
-  addCardDetailRow(loopBodyLayout, QStringLiteral("Hardware Polyphony"), "driver.score.channels", polyphonyVal_);
+  addCardDetailRow(loopBodyLayout, "song.row.polyphony", polyphonyVal_);
 
   docStateVal_ = new QLabel(loopBody);
   docStateVal_->setObjectName(QStringLiteral("songMonoValue"));
-  addCardDetailRow(loopBodyLayout, QStringLiteral("Document State"), "", docStateVal_);
+  addCardDetailRow(loopBodyLayout, "song.row.docState", docStateVal_);
 
   loopCard_->layout()->addWidget(loopBody);
   rightCol->addWidget(loopCard_);
@@ -851,7 +842,9 @@ void SongPanel::refresh() {
     aramBudgetVal_->setText(QStringLiteral("0 / 0 KiB"));
     // THE CARD'S TITLE FOLLOWS THE BUDGET'S CHIP (docs/87 §3); with no song there is no budget, so the generic
     // SAMPLE MEMORY wording avoids naming a machine nothing is loaded for.
-    if (aramCardTitle_ != nullptr) aramCardTitle_->setText(QStringLiteral("SAMPLE MEMORY (ARAM)"));
+    if (aramCardTitle_ != nullptr) {
+      aramCardTitle_->setText(QString::fromStdString(akseq::loc::tr("song.card.memory.title")));
+    }
     meter_->setReading(QString(), 0, 0);
     aramBankVal_->setText(QStringLiteral("0 KiB"));
     aramOpcodesVal_->setText(QStringLiteral("0 KiB"));
@@ -917,13 +910,16 @@ void SongPanel::refresh() {
   // its own music. Both the label and its row disappear when there is nothing to say, so a complete import
   // is unchanged rather than carrying a blank field.
   //
-  // THE PANE SHOWS ONE SENTENCE, NOT THE FULL REPORT. `compactImportNote` above picks the musical line and
-  // the complete driver report rides on the label's tooltip: the row stays a sentence and nothing is lost.
+  // THE PANE SHOWS A LOCALIZED CLASSIFICATION, NOT THE DECODER'S SENTENCE. `SongFacts::importNote` is the
+  // importer's own English report (docs/07 §7.4/§7.9 keeps that diagnostic text stable and untranslated so
+  // tests and bug reports can match it); printing it verbatim made an otherwise Japanese pane carry a
+  // paragraph of English, which is the defect the user reported. The row says in Japanese whether the music
+  // is incomplete / approximated / was converted, and the complete report rides on the tooltip.
   if (importNote_ != nullptr) {
-    const QString summary = compactImportNote(facts_.importNote);
-    importNote_->setText(summary);
-    importNote_->setToolTip(summary == facts_.importNote.simplified() ? QString() : facts_.importNote);
-    const bool hasNote = !summary.isEmpty();
+    const bool hasNote = !facts_.importNote.trimmed().isEmpty();
+    importNote_->setText(hasNote ? QString::fromStdString(akseq::loc::tr(classifyImportNote(facts_.importNote)))
+                                 : QString());
+    importNote_->setToolTip(hasNote ? facts_.importNote : QString());
     importNote_->setVisible(hasNote);
     if (importNoteRow_ != nullptr) importNoteRow_->setVisible(hasNote);
     // A WARNING COLOUR, NOT THE NEUTRAL ONE. This row says the music is incomplete, which is a different
@@ -1009,8 +1005,9 @@ void SongPanel::refresh() {
   if (aramCardTitle_ != nullptr) {
     aramCardTitle_->setText(
         facts_.aramChipLabel.isEmpty()
-            ? QStringLiteral("SAMPLE MEMORY (ARAM)")
-            : QStringLiteral("%1 SAMPLE MEMORY (ARAM)").arg(facts_.aramChipLabel));
+            ? QString::fromStdString(akseq::loc::tr("song.card.memory.title"))
+            : QString::fromStdString(akseq::loc::tr("song.card.memory.titleChip",
+                                                    {{"chip", facts_.aramChipLabel.toStdString()}})));
   }
   // THE BUDGET'S OWNER, beside the total it belongs to. The value is the driver's title, filled by the shell
   // from the driver `aramFigures` took the limit from — never typed here, so the name and the number cannot
@@ -1022,10 +1019,7 @@ void SongPanel::refresh() {
     aramBudgetOwnerVal_->setToolTip(
         facts_.aramBudgetOwner.isEmpty()
             ? QString()
-            : QStringLiteral("The limit above is this driver's own sample RAM — the driver the sequencer is "
-                             "running, which is the hardware the music is played through and exported to. It "
-                             "is 512 KiB for a PlayStation target and the Super Famicom's 64 KiB for an "
-                             "FF4/FF5/FF6 target."));
+            : QString::fromStdString(akseq::loc::tr("song.budget.owner.hint")));
   }
 
   meter_->setReading(QString(), facts_.aramUsedBytes, facts_.aramTotalBytes);
@@ -1066,22 +1060,24 @@ void SongPanel::refresh() {
         roomPreset != nullptr ? QString::fromUtf8(roomPreset->name) : QStringLiteral("Studio Large");
     const std::uint32_t span0 = akseq::chip::spu::spu2ReverbSpan(core0);
     const std::uint32_t span1 = akseq::chip::spu::spu2ReverbSpan(core1);
-    reverbButton_->setText(QStringLiteral("%1 (SPU2 core 0 + core 1)  •  Configure...").arg(roomName));
-    reverbButton_->setToolTip(QStringLiteral(
-        "Two independent SPU2 reverb units, one per 24-voice core, configured from the FFX driver's own "
-        "measured register writes for THIS song. Core 0 window ESA 0x%1 (%2 halfwords), core 1 window ESA "
-        "0x%3 (%4 halfwords); coefficients are the standard %5 room.")
-        .arg(core0.esa, 0, 16)
-        .arg(span0)
-        .arg(core1.esa, 0, 16)
-        .arg(span1)
-        .arg(roomName));
-    reverbDelayVal_->setText(QStringLiteral("%1 halfwords / core").arg(span0));
+    reverbButton_->setText(QString::fromStdString(akseq::loc::tr(
+        "song.value.reverb.buttonSpu2", {{"preset", roomName.toStdString()}})));
+    reverbButton_->setToolTip(QString::fromStdString(akseq::loc::tr(
+        "song.value.reverb.spu2hint",
+        {{"esa0", QString::number(core0.esa, 16).toStdString()},
+         {"span0", std::to_string(span0)},
+         {"esa1", QString::number(core1.esa, 16).toStdString()},
+         {"span1", std::to_string(span1)},
+         {"preset", roomName.toStdString()}})));
+    reverbDelayVal_->setText(
+        QString::fromStdString(akseq::loc::tr("song.value.reverb.halfwords", {{"count", std::to_string(span0)}})));
     // 16-bit samples: one window's byte size is span x 2; both cores are resident.
-    reverbBufferVal_->setText(QStringLiteral("%1 Bytes (2 x %2)")
-                                  .arg(static_cast<qulonglong>(span0) * 2ull * 2ull)
-                                  .arg(static_cast<qulonglong>(span0) * 2ull));
-    reverbModeLabel_->setText(QStringLiteral("Per-core SPU2 Hardware Reverb"));
+    reverbBufferVal_->setText(QString::fromStdString(akseq::loc::tr(
+        "song.value.reverb.bytes2x",
+        {{"bytes", std::to_string(static_cast<qulonglong>(span0) * 2ull * 2ull)},
+         {"span", std::to_string(static_cast<qulonglong>(span0) * 2ull)}})));
+    reverbModeLabel_->setText(QString::fromStdString(
+        akseq::loc::tr("song.value.reverb.modeSpu2", {{"effect", effectName_.toStdString()}})));
     reverbButton_->setEnabled(facts_.loaded);
   } else {
     const char* presetName = nullptr;
@@ -1094,12 +1090,12 @@ void SongPanel::refresh() {
     }
 
     if (presetName != nullptr) {
-      reverbButton_->setText(QStringLiteral("%1 (%2 ms)  •  Configure...")
-                                 .arg(QString::fromUtf8(presetName))
-                                 .arg(QString::number(extentMs, 'f', 1)));
+      reverbButton_->setText(QString::fromStdString(akseq::loc::tr(
+          "song.value.reverb.button",
+          {{"preset", std::string(presetName)}, {"delay", QString::number(extentMs, 'f', 1).toStdString()}})));
       reverbDelayVal_->setText(QStringLiteral("%1 ms").arg(QString::number(extentMs, 'f', 1)));
     } else {
-      reverbButton_->setText(QStringLiteral("None (Bypassed)  •  Configure..."));
+      reverbButton_->setText(QString::fromStdString(akseq::loc::tr("song.value.reverb.bypassed")));
       reverbDelayVal_->setText(QStringLiteral("0.0 ms"));
     }
     reverbButton_->setEnabled(facts_.loaded);
@@ -1107,7 +1103,8 @@ void SongPanel::refresh() {
     // two-window total; this line must stay inside the PS1 branch or it overwrites the SPU2 figure
     // (measured: the FFX card read 9,904 B - the import's backup-noise charge - instead of the two
     // 28,640-byte rooms).
-    reverbBufferVal_->setText(QStringLiteral("%1 Bytes").arg(facts_.aramEchoBytes));
+    reverbBufferVal_->setText(QString::fromStdString(akseq::loc::tr(
+        "song.value.reverb.bytes", {{"bytes", std::to_string(facts_.aramEchoBytes)}})));
   }
 
   // 6. Playback & Polyphony
@@ -1131,7 +1128,8 @@ void SongPanel::refresh() {
                     "song.channels.of", {{"count", std::to_string(facts_.channelsBudget)}})))
           : QString::number(facts_.channelsUsed));
 
-  docStateVal_->setText(facts_.dirty ? QStringLiteral("Modified (Unsaved)") : QStringLiteral("Clean (Saved)"));
+  docStateVal_->setText(QString::fromStdString(
+      akseq::loc::tr(facts_.dirty ? "song.value.doc.modified" : "song.value.doc.clean")));
 }
 
 void SongPanel::setEffectName(const QString& name, bool superFamicom) {
@@ -1155,21 +1153,27 @@ QString SongPanel::effectCardReport() const {
 
 void SongPanel::applyEffectNameLabels() {
   // "DSP REVERB"/"DSP ECHO" - the badge beside it says HARDWARE DSP, and the name follows the machine the
-  // session is playing through. `toUpper` is a no-op on the Japanese word, which is correct: it has no case.
+  // session is playing through. The two words are separate catalog entries rather than one template with
+  // `.toUpper()`, because Japanese has no case and a template would have to carry the Latin word's casing
+  // in a substitution.
   if (reverbCardTitle_ != nullptr) {
-    reverbCardTitle_->setText(QStringLiteral("DSP %1").arg(effectName_.toUpper()));
+    reverbCardTitle_->setText(QString::fromStdString(
+        akseq::loc::tr(effectIsSnes_ ? "song.card.reverb.titleEcho" : "song.card.reverb.titleReverb")));
   }
   if (reverbPresetLabel_ != nullptr) {
-    reverbPresetLabel_->setText(QStringLiteral("%1 Preset").arg(effectName_));
+    reverbPresetLabel_->setText(QString::fromStdString(akseq::loc::tr(
+        "song.row.reverb.preset", {{"effect", effectName_.toStdString()}})));
   }
   if (reverbDelayLabel_ != nullptr) {
-    reverbDelayLabel_->setText(QStringLiteral("%1 Delay Line").arg(effectName_));
+    reverbDelayLabel_->setText(QString::fromStdString(akseq::loc::tr(
+        "song.row.reverb.delay", {{"effect", effectName_.toStdString()}})));
   }
   if (reverbModeLabel_ != nullptr) {
     // NOT THE SAME UNIT with two words: the PlayStation SPU's effect is a global reverb network; the
     // Super Famicom's is the S-DSP's echo delay line. The row's sentence says which machine is doing it.
-    reverbModeLabel_->setText(effectIsSnes_ ? QStringLiteral("S-DSP Hardware %1").arg(effectName_)
-                                            : QStringLiteral("Global SPU Hardware %1").arg(effectName_));
+    reverbModeLabel_->setText(QString::fromStdString(akseq::loc::tr(
+        effectIsSnes_ ? "song.value.reverb.modeSnes" : "song.value.reverb.modePs1",
+        {{"effect", effectName_.toStdString()}})));
   }
   if (reverbButton_ != nullptr) {
     reverbButton_->setToolTip(QString::fromStdString(

@@ -323,7 +323,13 @@ InsertOutcome insertTempoEvent(akseq::codec::akao::Sequence& seq, int tick, doub
   const std::size_t index = indexForTick(seq, 0, tick);
   std::vector<akseq::edit::Shift> shifts;
   auto r = akseq::edit::insertControlEventBytes(seq, 0, index, 0xE8, operands, "Tempo", &shifts);
-  out = fromEdit(r, tick, "insert tempo " + std::to_string(static_cast<int>(bpm + 0.5)) + " bpm", "insertTempoEvent");
+  // THE UNDO LABEL IS USER-VISIBLE TEXT: `applyModelChange` shows it inside `status.undid`/`status.redid`
+  // ("{label} を元に戻しました"), so a literal here produced a half-English sentence in Japanese mode — the
+  // same defect class docs/21 Part II §10.4 records for the other undo labels.
+  out = fromEdit(r, tick,
+                 akseq::loc::tr("undo.label.tempoInsert",
+                                {{"bpm", std::to_string(static_cast<int>(bpm + 0.5))}}),
+                 "insertTempoEvent");
   out.tick = tick;
   // The tick of the event we just wrote, which is what the status line should report. Read back rather than
   // assumed: `insertControlEventBytes` shifts offsets, and a silent mismatch here would be a lie about where
@@ -366,7 +372,9 @@ InsertOutcome insertMeterEvent(akseq::codec::akao::Sequence& seq, int tick, int 
   const std::size_t index = indexForTick(seq, 0, tick);
   std::vector<akseq::edit::Shift> shifts;
   auto r = akseq::edit::insertControlEventBytes(seq, 0, index, 0xFD, operands, "TimeSignature", &shifts);
-  out = fromEdit(r, tick, "insert metre " + std::to_string(numerator) + "/" + std::to_string(denominator),
+  out = fromEdit(r, tick,
+                 akseq::loc::tr("undo.label.meterInsert", {{"beats", std::to_string(numerator)},
+                                                          {"unit", std::to_string(denominator)}}),
                  "insertMeterEvent");
   out.tick = tick;
   if (out.ok && seq.tracks[0].events.size() > out.eventIndex) {

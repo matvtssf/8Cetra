@@ -278,8 +278,8 @@ void registerOptions(QCommandLineParser& parser, CommandLineOptions& opts) {
   opts.shotDialogOption = QCommandLineOption(QStringLiteral("shot-dialog"),
                                       QStringLiteral("Show the named dialog, save its PNG, then exit.")
                                           + QStringLiteral(
-                                                " One of: open, songlist, tempo, meter, reverb, map, "
-                                                "ff8map, ff9map, instdest. Add ':driver-id' to instdest "
+                                                " One of: open, driverstatus, songlist, tempo, meter, reverb, "
+                                                "map, ff8map, ff9map, instdest. Add ':driver-id' to instdest "
                                                 "(e.g. instdest:ff4) to select that target driver."),
                                       QStringLiteral("name"));
   parser.addOption(opts.shotDialogOption);

@@ -748,8 +748,10 @@ void HexPane::Impl::retranslate() {
   sourceCombo->setToolTip(text("hex.source.hint"));
   followButton->setText(text("hex.follow"));
   followButton->setToolTip(text("hex.follow.hint"));
-  // A selected byte's explanation is diagnostic format text and stays as the core wrote it; only the
-  // placeholder and the status sentence belong to the catalog and are re-worded here.
+  // The SELECTED byte's explanation is not re-worded here: the core builds it from the catalog (`hexdoc.*`)
+  // in the language current when the document was built, and the shell rebuilds the documents on a language
+  // change (`refreshHexView`). What this re-words is the pane's OWN words: the placeholder and the status
+  // sentence.
   if (selected < 0) showPlaceholder();
   refreshStatus();
 }

@@ -142,6 +142,10 @@ NewSongDialog::NewSongDialog(const Theme& theme, QWidget* parent) : QDialog(pare
   column->addWidget(driverNote_);
 
   auto* buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel, this);
+  // NO qtbase_ja TRANSLATOR IS LOADED, so Qt's own standard-button text stays English. The catalog holds
+  // the words (`dialog.ok`, `dialog.cancel`) and every other dialog applies them the same way.
+  buttons->button(QDialogButtonBox::Ok)->setText(QString::fromStdString(akseq::loc::tr("dialog.ok")));
+  buttons->button(QDialogButtonBox::Cancel)->setText(QString::fromStdString(akseq::loc::tr("dialog.cancel")));
   connect(buttons, &QDialogButtonBox::accepted, this, &QDialog::accept);
   connect(buttons, &QDialogButtonBox::rejected, this, &QDialog::reject);
   column->addWidget(buttons);

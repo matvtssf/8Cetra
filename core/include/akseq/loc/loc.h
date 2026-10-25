@@ -52,6 +52,9 @@ struct Substitution {
 // Translate, with no substitutions. A key that is not in the catalog renders as `⟦key⟧`.
 [[nodiscard]] std::string tr(std::string_view key);
 [[nodiscard]] std::string tr(std::string_view key, std::initializer_list<Substitution> values);
+// The same, for a caller that builds its substitution list at runtime (the `--ui-strings` report does, so
+// one loop can fill every key's holes instead of a switch over the hole count).
+[[nodiscard]] std::string tr(std::string_view key, std::span<const Substitution> values);
 
 // Plural selection. `key` is the "other" form and `key.one` the singular; a catalog that does not
 // provide `key.one` uses `key` for every count, which is how Japanese works. The count itself is

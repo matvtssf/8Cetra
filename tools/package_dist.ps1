@@ -274,6 +274,24 @@ if (Test-Path -LiteralPath $iconSrc) {
     Copy-Item -LiteralPath $iconSrc -Destination (Join-Path $pkg '8Cetra.ico')
 }
 
+# --- 3a. THE EDITABLE DRIVER-STATUS DOCUMENT ------------------------------------------------------
+# The Help > Driver Status list is CONTENT the owner updates as drivers improve, and the app reads this
+# markdown document at runtime (docs/driver-status.md in a source run, beside $ExeName in the package). Shipping
+# it is what makes "edit the document, not the code" true; a package without it silently falls back to the
+# compiled catalog and stops being editable, which is exactly the kind of quiet difference this script's checks
+# exist to catch. The copy is required rather than guarded (audit 04: a guarded copy ships a broken claim).
+Step 'Copying the editable driver-status document (docs/driver-status.md)'
+$driverStatusSrc = Join-Path $repo 'docs\driver-status.md'
+if (-not (Test-Path -LiteralPath $driverStatusSrc)) {
+    Fail 'no docs/driver-status.md - the packaged driver-status list would not be editable'
+}
+Copy-Item -LiteralPath $driverStatusSrc -Destination (Join-Path $pkg 'driver-status.md')
+$driverStatusLines = @(Get-Content -LiteralPath (Join-Path $pkg 'driver-status.md'))
+if ($driverStatusLines.Count -lt 20) {
+    Fail "driver-status.md has only $($driverStatusLines.Count) line(s) - expected the full table"
+}
+Write-Host "  driver-status.md: $($driverStatusLines.Count) lines"
+
 # --- 3b. THE INSTRUMENT DEFINITIONS, WHICH ARE NOT FIXTURES --------------------------------------
 # These are the project's own per-game data (names, GM numbers, drum flags, the sample libraries),
 # committed under `instruments/` and keyed by the game id the input detectors emit. They ship BECAUSE
@@ -472,6 +490,8 @@ WHAT IS IN THE BOX
   third-party\        Qt 6.12.0 licensing notice (SPDX identifiers and links)
   instruments\        the per-game instrument definitions the app loads by detected game id
                       (program/sample names, GM numbers, drum flags, sample libraries)
+  driver-status.md    the editable driver-status list shown by Help > Driver Status: edit it beside the
+                      app and restart - no rebuild, no internet. Missing it falls back to the compiled list.
 
 TROUBLESHOOTING
   "Qt platform plugin could not be initialized"

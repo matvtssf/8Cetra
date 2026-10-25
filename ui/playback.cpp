@@ -9,6 +9,7 @@
 #include "akseq/codec/snes/snes_export_base.h"  // the supplied target-game snapshot (PS1 -> SNES playback)
 #include "akseq/config/driver.h"  // driverById/akaoVersionFamily: the pitch-range policy by source family
 #include "akseq/edit/effect_lanes.h"
+#include "akseq/loc/loc.h"  // the bank labels the transport and Song Info pane show (docs/21 Part III)
 
 // THE TARGET BAKE'S RULE FILES (`target_bake.cpp` + `target_bake_ff{4,5,6}.cpp`) belong to the FF4/FF5/FF6
 // encoder workstream and are being written against `target_bake.h`, which is already in the tree. The
@@ -38,10 +39,11 @@ namespace {
 // string. When playback for a PS1 source runs through the target game's own sample set (derived from the
 // supplied reference snapshot, see `Playback::load`), the transport says so instead.
 std::string targetGameBankLabel(const std::string& driverId) {
-  if (driverId == "ff4") return "FF4 sample bank (target)";
-  if (driverId == "ff5") return "FF5 sample bank (target)";
-  if (driverId == "ff6") return "FF6 sample bank (target)";
-  return "target sample bank";
+  // THE LABEL IS A CATALOG SENTENCE (docs/21 Part III): it is shown on the transport and the Song Info
+  // pane, so it was English prose inside a Japanese window. The VERSION/GAME name is data and stays.
+  const std::string game = driverId == "ff4" ? "FF4" : driverId == "ff5" ? "FF5" : driverId == "ff6" ? "FF6" : "";
+  if (game.empty()) return akseq::loc::tr("bank.name.target");
+  return akseq::loc::tr("bank.name.targetGame", {{"game", game}});
 }
 
 // THE RENDER RATE IS NOW A SETTING, AND ONE NUMBER STILL DRIVES BOTH SIDES.
@@ -1656,10 +1658,9 @@ bool Playback::load(const akseq::codec::akao::Sequence& seq, const std::vector<s
       if (!lastOverrideLabel_.empty()) {
         bankName_ = lastOverrideLabel_;
       } else {
-        char name[64];
-        std::snprintf(name, sizeof(name), "replaced sample bank (%zu articulation%s)",
-                      bank_->articulationCount(), bank_->articulationCount() == 1 ? "" : "s");
-        bankName_ = name;
+        const long long articulations = static_cast<long long>(bank_->articulationCount());
+        bankName_ = akseq::loc::trPlural("bank.name.replaced", articulations,
+                                         {{"count", std::to_string(articulations)}});
       }
     }
   } else if (derivedTargetBankUsed) {
@@ -1669,7 +1670,17 @@ bool Playback::load(const akseq::codec::akao::Sequence& seq, const std::vector<s
     bankName_ = targetGameBankLabel(playbackTargetDriverId_);
     lastOverrideLabel_.clear();
   } else {
-    bankName_ = player_->bankName();
+    // THE CORE'S OWN NAMES MAPPED TO THE CATALOG. `Player::bankName()` is a fixed English string in core
+    // (`player.h`), and core stays locale-neutral, so the two values it can return are translated here; a
+    // future name the UI does not know is passed through unchanged rather than guessed at.
+    const std::string coreBankName = player_->bankName();
+    if (coreBankName == "FF7 sample bank") {
+      bankName_ = akseq::loc::tr("bank.name.ff7");
+    } else if (coreBankName == "preview") {
+      bankName_ = akseq::loc::tr("bank.name.preview");
+    } else {
+      bankName_ = coreBankName;
+    }
     lastOverrideLabel_.clear();
   }
   // Cached here rather than read through the Player on demand: these are the render thread's fields, and the

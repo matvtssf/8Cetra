@@ -4099,6 +4099,9 @@ void MainWindow::retranslateUi() {
   // beside an otherwise Japanese window (docs/21).
   if (songPanel_ != nullptr) songPanel_->retranslate();
   if (songListPane_ != nullptr) songListPane_->retranslate();
+  // THE EFFECT RACK'S PERSISTENT FURNITURE (docs/21 Part III): its pages resolve at paint time, but the
+  // header bar, the snap controls and the three built-in tab names are built once in its constructor.
+  if (rack_ != nullptr) rack_->retranslate();
   // THE TRACKER PANE'S HEADER. Its title and its one control are catalog strings resolved when the pane was
   // built, so without this line a Japanese window would keep an English header over a translated rail.
   if (trackerView_ != nullptr) trackerView_->retranslate();
@@ -9610,6 +9613,47 @@ std::vector<std::string> MainWindow::uiStringsReport() const {
       // what the user's "we've tested" wording would be lying about.
       "open.info",
       "open.driver_status.title", "open.driver_status.hint", "transport.vu.playback_mode",
+      // THE BILINGUAL-AUDIT ROUND (docs/21 Part III, 2026-10-25). Every key added by the round that
+      // translated the Song Info pane, its driver modal and the rest of the app is listed here, so a call
+      // site that stops reaching the catalog is a FAIL line in both locales rather than an English word (or
+      // a bracketed key) on screen in one of them. Grouped by where the group lives, not alphabetised.
+      "bank.detail.noBank", "bank.name.ctSlotBank", "bank.name.ctSlotBank.one", "bank.name.driver",
+      "bank.name.driver.one", "bank.name.ff6", "bank.name.ff7", "bank.name.gameAuto", "bank.name.gameAuto.one",
+      "bank.name.gameSlotKeyed", "bank.name.gameSlotKeyed.one", "bank.name.preview", "bank.name.replaced",
+      "bank.name.replaced.one", "bank.name.target", "bank.name.targetGame", "song.breakdown.driver",
+      "song.breakdown.driver.hint", "song.breakdown.echo", "song.breakdown.echo.hint", "song.breakdown.opcodes",
+      "song.breakdown.opcodes.hint", "song.breakdown.samples", "song.breakdown.samples.hint",
+      "song.budget.owner.hint", "song.card.driver.title", "song.card.loop.title", "song.card.memory.hint",
+      "song.card.memory.title", "song.card.memory.titleChip", "song.card.reverb.badge", "song.card.reverb.titleEcho",
+      "song.card.reverb.titleReverb", "song.importNote", "song.importNote.class.approximated",
+      "song.importNote.class.generic", "song.importNote.class.tally", "song.importNote.class.truncated",
+      "song.importNote.hint", "song.kpi.length.sub", "song.kpi.notes.sub", "song.kpi.tempo.sub",
+      "song.kpi.tracks.sub", "song.row.allocBudget", "song.row.allocRule", "song.row.allocRule.hint",
+      "song.row.docState", "song.row.driverArch", "song.row.driverArch.hint", "song.row.loopRange",
+      "song.row.loopState", "song.row.polyphony", "song.row.reverb.buffer", "song.row.reverb.delay",
+      "song.row.reverb.mode", "song.row.reverb.preset", "song.row.reverb.preset.hint", "song.value.allocRule.direct",
+      "song.value.doc.clean", "song.value.doc.modified", "song.value.reverb.button", "song.value.reverb.buttonSpu2",
+      "song.value.reverb.bypassed", "song.value.reverb.bytes", "song.value.reverb.bytes2x",
+      "song.value.reverb.halfwords", "song.value.reverb.modePs1", "song.value.reverb.modeSnes",
+      "song.value.reverb.modeSpu2", "song.value.reverb.spu2hint", "arrangement.region.loopBadge",
+      "arrangement.row.channel", "effect.add.dialog.confirm", "effect.add.more", "effect.delete.confirm.action",
+      "effect.delete.tab.named", "effect.drag.length", "effect.drag.tick", "effect.edit.tickTooltip",
+      "effect.markers.badge", "effect.markers.badge.described", "effect.markers.count", "effect.markers.count.one",
+      "effect.markers.empty", "effect.markers.title", "effect.page.echoSettings", "effect.page.reverbSettings",
+      "effect.rack.automation", "effect.switch.program", "open.category.file", "open.category.folder",
+      "open.driver_status.heading", "rack.grid.bar", "rack.grid.eighth", "rack.grid.off", "rack.grid.quarter",
+      "rack.grid.sixteenth", "songlist.active", "songlist.tip.bytes", "songlist.unnamed", "undo.label.meterInsert",
+      "undo.label.tempoInsert",
+      "open.driver_status.game.ff123", "open.driver_status.game.ff456", "open.driver_status.game.ctSnes", 
+      "open.driver_status.game.ff7", "open.driver_status.game.ff8", "open.driver_status.game.ff9", 
+      "open.driver_status.game.sd2", "open.driver_status.game.sd3", "open.driver_status.game.smrpg", 
+      "open.driver_status.game.smw", "open.driver_status.game.smas", "open.driver_status.game.actraiser", 
+      "open.driver_status.game.ff12psx", "open.driver_status.game.ctpsx", "open.driver_status.game.ff34ds", 
+      "open.driver_status.game.ctds", "open.driver_status.ff123", "open.driver_status.ff456", 
+      "open.driver_status.ctNoise", "open.driver_status.nearAudit", "open.driver_status.midAudit", 
+      "open.driver_status.sdEcho", "open.driver_status.smrpg", "open.driver_status.beta", 
+      "open.driver_status.actraiser", "open.driver_status.ctpsx", "open.driver_status.ff34ds", 
+      "open.driver_status.ctds", "open.driver_status.editable",
   };
   const std::size_t total = sizeof(keys) / sizeof(keys[0]);
   int failed = 0;
@@ -9641,25 +9685,43 @@ std::vector<std::string> MainWindow::uiStringsReport() const {
         {"ps2", familyList({"ffx"})},
         {"nds", familyList({"ctds", "ff3ds", "ff4ds", "nds"})},
     };
-    // THE EFFECT'S OWN HOLE, kept as the same substitution every other key receives.
+    // THE EFFECT'S OWN HOLE, kept as the same substitution every other key receives, plus the holes the
+    // bilingual-audit round added (docs/21 Part III). `tr` takes a runtime span now, so one call fills every
+    // key's holes instead of the switch over the hole count this function used to carry.
     std::vector<akseq::loc::Substitution> subs = {
-        {"effect", effectName().toStdString()}};
+        {"effect", effectName().toStdString()},
+        {"count", "3"},
+        {"chip", "SNES/SFC"},
+        {"game", "FF4"},
+        {"preset", "Studio Large"},
+        {"delay", "504.5"},
+        {"bytes", "28640"},
+        {"span", "14320"},
+        {"span0", "14320"},
+        {"span1", "14320"},
+        {"esa0", "2E4C0"},
+        {"esa1", "2E4C0"},
+        {"file", "song.minipsf"},
+        {"detail", "detail"},
+        {"what", "WAV export"},
+        {"name", "name"},
+        {"value", "1"},
+        {"percent", "50"},
+        {"track", "1"},
+        {"tick", "0"},
+        {"ticks", "48"},
+        {"number", "1"},
+        {"bpm", "120"},
+        {"beats", "4"},
+        {"unit", "4"},
+        {"program", "0"},
+        {"desc", "description"},
+        {"length", "10048"},
+        {"min", "20.0"},
+        {"max", "304.82"},
+    };
     for (const auto& [name, value] : extra) subs.push_back({name, value});
-    // NO SPAN AND NO INITIALIZER-LIST TRICK HERE. `tr` takes an `initializer_list<Substitution>`, and a
-    // list built from a vector's iterators constructs a fresh `Substitution` from each element — which
-    // MSVC rejected outright (`Element '2': no conversion from 'initializer list' to 'Substitution'`).
-    // The `{name, value}` pushes above build the objects this loop copies by hand into exactly the list
-    // `tr` wants, so the call has one shape in both locales and under every compiler.
-    std::string text;
-    switch (subs.size()) {
-      case 1: text = akseq::loc::tr(key, {subs[0]}); break;
-      case 2: text = akseq::loc::tr(key, {subs[0], subs[1]}); break;
-      case 3: text = akseq::loc::tr(key, {subs[0], subs[1], subs[2]}); break;
-      case 4: text = akseq::loc::tr(key, {subs[0], subs[1], subs[2], subs[3]}); break;
-      case 5: text = akseq::loc::tr(key, {subs[0], subs[1], subs[2], subs[3], subs[4]}); break;
-      case 6: text = akseq::loc::tr(key, {subs[0], subs[1], subs[2], subs[3], subs[4], subs[5]}); break;
-      default: text = akseq::loc::tr(key); break;
-    }
+    const std::string text = akseq::loc::tr(key, std::span<const akseq::loc::Substitution>(subs));
     const bool unresolved = text == key;
     if (unresolved) ++failed;
     std::snprintf(buf, sizeof(buf), "  %-22s -> %s%s", key, text.c_str(),
@@ -13357,6 +13419,11 @@ QWidget* MainWindow::dialogForCheck(const QString& which) {
   if (which == QLatin1String("open")) {
     return new OpenChoiceDialog(theme_, this);
   }
+  // THE DRIVER-STATUS MODAL: reachable only from the Open modal's "i" button, so before this branch it could
+  // not be photographed at all — and a list whose content now lives in an editable document needs exactly that.
+  if (which == QLatin1String("driverstatus")) {
+    return new DriverStatusDialog(theme_, this);
+  }
   // THE SONG INFO PANE'S DRIVER MODAL: built with the driver in force selected, which is the state a user
   // pressing Change sees.
   if (which == QLatin1String("driver")) {
@@ -15398,7 +15465,7 @@ bool MainWindow::openSpcBytes(std::vector<std::uint8_t>& bytes, QString* error,
       // A REFUSAL IS REPORTED, NOT HIDDEN: the detail says why (wrong image, no library row matching this
       // song's loaded slots, or no builder for this driver), and playback falls back to the FF7 bank rather
       // than playing silence as though the replacement had worked.
-      if (snesBankDetail_.empty()) snesBankDetail_ = "no bank built; playing through the FF7 bank";
+      if (snesBankDetail_.empty()) snesBankDetail_ = akseq::loc::tr("bank.detail.noBank");
     }
   }
 
@@ -15490,11 +15557,18 @@ bool MainWindow::openSpcBytes(std::vector<std::uint8_t>& bytes, QString* error,
     // THE AUTO BANK NAMES ITSELF BY WHAT IT IS, not by the driver that happens to be registered. A foreign
     // game's samples are NOT "FF5's sample bank": labelling them that way would be the same wrong-name defect
     // this comment's paragraphs record, one layer further out.
-    bankLabel = (bankChoice.autoBuilt ? std::string("game sample bank (auto, ")
-                                      : std::string(driverId_ == "ff5" ? "FF5" : driverId_ == "sd2" ? "SD2" : "FF4") +
-                                            " sample bank (") +
-                std::to_string(bankOverride->articulationCount()) + " articulation" +
-                (bankOverride->articulationCount() == 1 ? "" : "s") + ")";
+    //
+    // THE LABEL IS A CATALOG SENTENCE (docs/21 Part III): it is shown on the Song Info pane and the transport,
+    // so it was English prose inside a Japanese window before this round.
+    const long long articulations = static_cast<long long>(bankOverride->articulationCount());
+    const std::string count = std::to_string(articulations);
+    if (bankChoice.autoBuilt) {
+      bankLabel = akseq::loc::trPlural("bank.name.gameAuto", articulations, {{"count", count}});
+    } else {
+      const std::string game = driverId_ == "ff5" ? "FF5" : driverId_ == "sd2" ? "SD2" : "FF4";
+      bankLabel = akseq::loc::trPlural("bank.name.driver", articulations,
+                                       {{"count", count}, {"game", game}});
+    }
   }
   if (!playback_.load(seq_, flattened_, 0.0, 0.0, &playError, bankOverride, bankLabel)) {
     statusBar()->showMessage(uiText("status.playback.unavailable", {{"detail", playError}}));
@@ -16048,9 +16122,9 @@ bool MainWindow::openV4Spc(std::vector<std::uint8_t>& bytes, QString* error, con
   std::string playError;
   std::string bankLabel;
   if (bank != nullptr && !bank->empty()) {
-    bankLabel = slotKeyed ? "game sample bank (slot-keyed, " : "game sample bank (auto, ";
-    bankLabel += std::to_string(bank->articulationCount()) + " articulation" +
-                 (bank->articulationCount() == 1 ? "" : "s") + ")";
+    const long long articulations = static_cast<long long>(bank->articulationCount());
+    bankLabel = akseq::loc::trPlural(slotKeyed ? "bank.name.gameSlotKeyed" : "bank.name.gameAuto",
+                                     articulations, {{"count", std::to_string(articulations)}});
   }
   if (!playback_.load(seq_, flattened_, 0.0, 0.0, &playError, bank, bankLabel)) {
     statusBar()->showMessage(uiText("status.playback.unavailable", {{"detail", playError}}));
@@ -17239,21 +17313,22 @@ bool MainWindow::openSnesSong(int songIndex, QString* error, bool replaceBankFor
       bankOverride = bankChoice.bank;
       snesBankDetail_ = bankChoice.detail;
       if (bankOverride == nullptr && snesBankDetail_.empty()) {
-        snesBankDetail_ = "no bank built; playing through the FF7 bank";
+        snesBankDetail_ = akseq::loc::tr("bank.detail.noBank");
       }
     }
     // THE LABEL NAMES WHAT IS ACTUALLY PLAYING. "FF6 sample bank" is right for FF6's cartridge; a foreign
     // image's own records are a different thing and say so, because a wrong name on the transport is the
     // defect the FF5 label was added to fix. Chrono Trigger's recorded slot bank is a THIRD thing again: its
     // rows are the game's own per-song slots (not an address-order list), so it says so.
-    std::string ff6BankLabel = "FF6 sample bank";
+    std::string ff6BankLabel = akseq::loc::tr("bank.name.ff6");
     if (bankChoice.romSlotBuilt && bankOverride != nullptr) {
-      ff6BankLabel = "Chrono Trigger slot bank (" +
-                     std::to_string(bankOverride->articulationCount()) + " articulation" +
-                     (bankOverride->articulationCount() == 1 ? "" : "s") + ", the game's own sample slots)";
+      const long long articulations = static_cast<long long>(bankOverride->articulationCount());
+      ff6BankLabel = akseq::loc::trPlural("bank.name.ctSlotBank", articulations,
+                                          {{"count", std::to_string(articulations)}});
     } else if (autoBank && bankOverride != nullptr) {
-      ff6BankLabel = "game sample bank (auto, " + std::to_string(bankOverride->articulationCount()) +
-                     " articulation" + (bankOverride->articulationCount() == 1 ? "" : "s") + ")";
+      const long long articulations = static_cast<long long>(bankOverride->articulationCount());
+      ff6BankLabel = akseq::loc::trPlural("bank.name.gameAuto", articulations,
+                                          {{"count", std::to_string(articulations)}});
     }
     // THE OUTPUT TARGET: FF6 has no writer, so ff7 is the lowest target that can play it (docs/86).
     applyOutputTarget(outputTargetForLoadedSong(driverId_));
@@ -17591,25 +17666,21 @@ bool MainWindow::openSnesSong(int songIndex, QString* error, bool replaceBankFor
     bankOverride = bankChoice.bank;
     snesBankDetail_ = bankChoice.detail;
     if (bankOverride == nullptr && snesBankDetail_.empty()) {
-      snesBankDetail_ = "no bank built; playing through the FF7 bank";
+      snesBankDetail_ = akseq::loc::tr("bank.detail.noBank");
     }
   }
   // THE FF4 BANK NAMES ITSELF, the same way the FF5 path does. Without this the transport reports a generic
   // "replaced sample bank" for a Super Famicom import that has a perfectly specific name, which is the same
   // defect the FF5 label fixed in the opposite direction -- and both were found by reading the transport
   // rather than by trusting that a bank had loaded.
-  char f4BankLabel[96];
-  f4BankLabel[0] = '\0';
+  std::string f4BankLabel;
   if (bankOverride != nullptr && !bankOverride->empty()) {
-    if (autoBank) {
-      std::snprintf(f4BankLabel, sizeof(f4BankLabel), "game sample bank (auto, %zu articulation%s)",
-                    bankOverride->articulationCount(),
-                    bankOverride->articulationCount() == 1 ? "" : "s");
-    } else {
-      std::snprintf(f4BankLabel, sizeof(f4BankLabel), "FF4 sample bank (%zu articulation%s)",
-                    bankOverride->articulationCount(),
-                    bankOverride->articulationCount() == 1 ? "" : "s");
-    }
+    const long long articulations = static_cast<long long>(bankOverride->articulationCount());
+    const std::string count = std::to_string(articulations);
+    f4BankLabel = autoBank
+                      ? akseq::loc::trPlural("bank.name.gameAuto", articulations, {{"count", count}})
+                      : akseq::loc::trPlural("bank.name.driver", articulations,
+                                             {{"count", count}, {"game", std::string("FF4")}});
   }
   // THE OUTPUT TARGET: FF4 has no writer, so ff7 is the lowest target that can play it (docs/86).
   applyOutputTarget(outputTargetForLoadedSong(driverId_));

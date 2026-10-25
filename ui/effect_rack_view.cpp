@@ -335,7 +335,8 @@ class NodeEditorPanel : public QWidget {
         auto* edit = new QLineEdit(formatMbt(field.value, ticksPerBeat_, numerator_), this);
         edit->setFont(theme_.uiFont(-3));
         edit->setMaximumWidth(80);
-        edit->setToolTip(QStringLiteral("Measure:Beat:Tick (total ticks: %1)").arg(field.value));
+        edit->setToolTip(QString::fromStdString(akseq::loc::tr(
+            "effect.edit.tickTooltip", {{"ticks", std::to_string(field.value)}})));
         if (field.readOnly) {
           edit->setReadOnly(true);
           edit->setStyleSheet(QStringLiteral("color: %1;").arg(theme_.textFaint.name()));
@@ -347,7 +348,8 @@ class NodeEditorPanel : public QWidget {
           int value = parseMbt(edit->text(), ticksPerBeat_, numerator_, field.value);
           value = std::clamp(value, field.min, field.max);
           edit->setText(formatMbt(value, ticksPerBeat_, numerator_));
-          edit->setToolTip(QStringLiteral("Measure:Beat:Tick (total ticks: %1)").arg(value));
+          edit->setToolTip(QString::fromStdString(akseq::loc::tr(
+              "effect.edit.tickTooltip", {{"ticks", std::to_string(value)}})));
           if (value == field.value) return;
           onEdit_(id, value);
         });
@@ -3183,9 +3185,11 @@ QString LaneCanvas::editorTitleForSelection() const {
     return name;
   }
   if (kind_ == EffectKind::ReverbDepth) {
-    return (family_ == akseq::edit::EffectNameFamily::SuperFamicom)
-               ? QStringLiteral("ECHO SETTINGS")
-               : QStringLiteral("REVERB SETTINGS");
+    // WHICH HARDWARE'S WORD: the page is the running driver's effect (Echo on SNES, Reverb on PS1), and the
+    // tab and the View menu use the same word; only the "settings" half is a catalog string.
+    return QString::fromStdString(akseq::loc::tr(
+        family_ == akseq::edit::EffectNameFamily::SuperFamicom ? "effect.page.echoSettings"
+                                                               : "effect.page.reverbSettings"));
   }
   if (selectedEffectNode_ < 0 || selectedEffectNode_ >= static_cast<int>(effectNodes_.size())) return QString();
   const auto& node = effectNodes_[static_cast<std::size_t>(selectedEffectNode_)];
@@ -3324,7 +3328,9 @@ std::vector<EditorField> LaneCanvas::editorFieldsForSelection() const {
             QStringLiteral("8: Delay"),
             QStringLiteral("9: Half Echo")};
         std::vector<int> presetValues = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9};
-        addCombo("reverbPreset", "reverb.dialog.title", currentReverbType, presetValues, presetNames);
+        // The label key used to be `reverb.dialog.title`, which exists in NEITHER catalog: the form rendered
+        // the raw key in brackets. `reverb.col.preset` is the translated "Preset" header this drop-down is.
+        addCombo("reverbPreset", "reverb.col.preset", currentReverbType, presetValues, presetNames);
         addInt("value", "effect.edit.depth", pt.value, 0, 127);
       } else {
         addInt("value", "effect.edit.depth", pt.value, 0, 127);
@@ -3904,7 +3910,8 @@ void LaneCanvas::updateSwitchInfo() {
       if (program >= 0 && program < programLabels_.size() && !programLabels_[program].trimmed().isEmpty()) {
         return programLabels_[program].trimmed();
       }
-      return QStringLiteral("program %1").arg(program);
+      return QString::fromStdString(
+          akseq::loc::tr("effect.switch.program", {{"program", std::to_string(program)}}));
     };
     const int carrierProgram =
         akseq::edit::programInForce(*seq_, static_cast<std::uint8_t>(std::max(0, track_)), tick);
@@ -4407,12 +4414,15 @@ void LaneCanvas::paintEvent(QPaintEvent* event) {
       const int totalW = 5 * tileW + 4 * tileGap;
       const int tileStartX = std::max(originX_ + 8, (width() + originX_ - totalW) / 2);
       const int tileY = y + 36;
+      // The effect names are the core's identifiers (L-10: the same class as an opcode and the word the tab
+      // strip uses), so they stay as they are; the hardware effect's name and "More..." are catalog strings.
       const QString tileLabels[5] = {
           QStringLiteral("+ Volume"),
           QStringLiteral("+ Pan"),
-          (family_ == akseq::edit::EffectNameFamily::SuperFamicom ? QStringLiteral("+ Echo") : QStringLiteral("+ Reverb")),
+          QStringLiteral("+ ") + QString::fromStdString(akseq::loc::tr(
+              family_ == akseq::edit::EffectNameFamily::SuperFamicom ? "effect.name.snes" : "effect.name.psx")),
           QStringLiteral("+ Vibrato"),
-          QStringLiteral("+ More...")
+          QString::fromStdString(akseq::loc::tr("effect.add.more"))
       };
       QFont tf = p.font();
       tf.setBold(true);
@@ -4477,9 +4487,11 @@ void LaneCanvas::paintEvent(QPaintEvent* event) {
         startTick = selectedNodeStartTick();
         if (landing) {
           const int length = std::clamp(static_cast<int>(dragTargetTick_ - startTick), 1, 256);
-          readout = QStringLiteral("LEN %1").arg(length);
+          readout = QString::fromStdString(
+              akseq::loc::tr("effect.drag.length", {{"length", std::to_string(length)}}));
         } else {
-          readout = QStringLiteral("TICK %1").arg(dragTargetTick_);
+          readout = QString::fromStdString(
+              akseq::loc::tr("effect.drag.tick", {{"tick", std::to_string(dragTargetTick_)}}));
         }
       }
       if (!readout.isEmpty()) {
@@ -4694,14 +4706,17 @@ void LaneCanvas::paintMarkersPage(QPainter& p) {
   // Header strip
   p.setPen(theme_.textDim);
   p.drawText(QRect(metrics::kPad, 0, std::max(40, originX_ - metrics::kPad * 2), kHeaderHeight),
-             Qt::AlignLeft | Qt::AlignVCenter, QStringLiteral("Markers"));
+             Qt::AlignLeft | Qt::AlignVCenter,
+             QString::fromStdString(akseq::loc::tr("effect.markers.title")));
 
   const int markerCount = (seq_ != nullptr) ? static_cast<int>(seq_->markers.size()) : 0;
   p.setPen(theme_.textPrimary);
   p.drawText(QRect(originX_, 0, bandW - metrics::kPad, kHeaderHeight),
              Qt::AlignLeft | Qt::AlignVCenter,
-             markerCount > 0 ? QStringLiteral("%1 timeline marker(s)").arg(markerCount)
-                             : QStringLiteral("No timeline markers in this sequence"));
+             markerCount > 0
+                 ? QString::fromStdString(akseq::loc::trPlural(
+                       "effect.markers.count", markerCount, {{"count", std::to_string(markerCount)}}))
+                 : QString::fromStdString(akseq::loc::tr("effect.markers.empty")));
 
   p.setPen(theme_.border);
   p.drawLine(originX_ - 1, 0, originX_ - 1, height());
@@ -4721,7 +4736,7 @@ void LaneCanvas::paintMarkersPage(QPainter& p) {
 
   if (seq_ == nullptr || seq_->markers.empty()) {
     p.setPen(theme_.textFaint);
-    p.drawText(band, Qt::AlignCenter, QStringLiteral("No timeline markers in this sequence"));
+    p.drawText(band, Qt::AlignCenter, QString::fromStdString(akseq::loc::tr("effect.markers.empty")));
     return;
   }
 
@@ -4741,11 +4756,19 @@ void LaneCanvas::paintMarkersPage(QPainter& p) {
       p.drawLine(x, band.top(), x, band.bottom());
     }
 
+    // The NAME and DESCRIPTION are the song's own marker text (data, never translated); only the frame
+    // around them is catalogued, so the word "tick" follows the language.
     const QString name = QString::fromStdString(marker.name);
     const QString desc = QString::fromStdString(marker.description);
-    const QString label = desc.isEmpty()
-                              ? QStringLiteral("%1 (tick %2)").arg(name).arg(marker.tick)
-                              : QStringLiteral("%1: %2 (tick %3)").arg(name).arg(desc).arg(marker.tick);
+    const QString label =
+        desc.isEmpty()
+            ? QString::fromStdString(akseq::loc::tr("effect.markers.badge",
+                                                    {{"name", name.toStdString()},
+                                                     {"tick", std::to_string(marker.tick)}}))
+            : QString::fromStdString(akseq::loc::tr("effect.markers.badge.described",
+                                                    {{"name", name.toStdString()},
+                                                     {"desc", desc.toStdString()},
+                                                     {"tick", std::to_string(marker.tick)}}));
 
     const int textW = p.fontMetrics().horizontalAdvance(label);
     const int badgeX = std::max(band.left() + 4, x);
@@ -4958,11 +4981,11 @@ class AddEffectDialog : public QDialog {
 
     auto* btnRow = new QHBoxLayout();
     btnRow->addStretch(1);
-    auto* cancelBtn = new QPushButton(QStringLiteral("Cancel"), this);
+    auto* cancelBtn = new QPushButton(QString::fromStdString(akseq::loc::tr("dialog.cancel")), this);
     connect(cancelBtn, &QPushButton::clicked, this, &QDialog::reject);
     btnRow->addWidget(cancelBtn);
 
-    auto* addBtn = new QPushButton(QStringLiteral("Add Effect"), this);
+    auto* addBtn = new QPushButton(QString::fromStdString(akseq::loc::tr("effect.add.dialog.confirm")), this);
     addBtn->setObjectName(QStringLiteral("primaryButton"));
     connect(addBtn, &QPushButton::clicked, this, [this]() {
       auto* item = listWidget_->currentItem();
@@ -5038,11 +5061,11 @@ class ConfirmDeleteDialog : public QDialog {
 
     auto* btnRow = new QHBoxLayout();
     btnRow->addStretch(1);
-    auto* cancelBtn = new QPushButton(QStringLiteral("Cancel"), this);
+    auto* cancelBtn = new QPushButton(QString::fromStdString(akseq::loc::tr("dialog.cancel")), this);
     connect(cancelBtn, &QPushButton::clicked, this, &QDialog::reject);
     btnRow->addWidget(cancelBtn);
 
-    auto* deleteBtn = new QPushButton(QStringLiteral("Delete"), this);
+    auto* deleteBtn = new QPushButton(QString::fromStdString(akseq::loc::tr("effect.delete.confirm.action")), this);
     deleteBtn->setStyleSheet(QStringLiteral(
         "QPushButton { background: %1; color: #ffffff; border: 1px solid %1; font-weight: bold; }")
         .arg(theme_.danger.name()));
@@ -5082,10 +5105,13 @@ EffectRackView::EffectRackView(QWidget* parent) : QWidget(parent) {
   headerLayout->setContentsMargins(8, 1, 8, 1);
   headerLayout->setSpacing(8);
 
-  auto* titleLabel = new QLabel(QStringLiteral("AUTOMATION"), headerBar_);
+  auto* titleLabel = new QLabel(QString::fromStdString(akseq::loc::tr("effect.rack.automation")), headerBar_);
   titleLabel->setFont(theme_.uiFont(-3, true));
   titleLabel->setStyleSheet(QStringLiteral("color: %1;").arg(theme_.textDim.name()));
   headerLayout->addWidget(titleLabel);
+  // Kept for `retranslate()`: the bar's caption is a caption, and a caption that only resolves in the
+  // constructor would stay in the launch language after F2.
+  automationLabel_ = titleLabel;
   headerLayout->addStretch(1);
 
   snapToNoteBtn_ = new QToolButton(headerBar_);
@@ -5105,11 +5131,13 @@ EffectRackView::EffectRackView(QWidget* parent) : QWidget(parent) {
 
   snapGridCombo_ = new QComboBox(headerBar_);
   snapGridCombo_->setFont(theme_.uiFont(-3));
-  snapGridCombo_->addItem(QStringLiteral("Grid: Off"), 0);
-  snapGridCombo_->addItem(QStringLiteral("Grid: 1/16"), 12);
-  snapGridCombo_->addItem(QStringLiteral("Grid: 1/8"), 24);
-  snapGridCombo_->addItem(QStringLiteral("Grid: 1/4 (Beat)"), 48);
-  snapGridCombo_->addItem(QStringLiteral("Grid: Bar"), 192);
+  // The grid captions are catalog strings: the level names are musical notation (1/16, Bar) and must read the
+  // same in both languages, but the surrounding words are prose.
+  snapGridCombo_->addItem(QString::fromStdString(akseq::loc::tr("rack.grid.off")), 0);
+  snapGridCombo_->addItem(QString::fromStdString(akseq::loc::tr("rack.grid.sixteenth")), 12);
+  snapGridCombo_->addItem(QString::fromStdString(akseq::loc::tr("rack.grid.eighth")), 24);
+  snapGridCombo_->addItem(QString::fromStdString(akseq::loc::tr("rack.grid.quarter")), 48);
+  snapGridCombo_->addItem(QString::fromStdString(akseq::loc::tr("rack.grid.bar")), 192);
   connect(snapGridCombo_, QOverload<int>::of(&QComboBox::currentIndexChanged), this, [this]() {
     const int gridTicks = snapGridCombo_->currentData().toInt();
     setGridSnapTicks(gridTicks);
@@ -5169,6 +5197,41 @@ EffectRackView::EffectRackView(QWidget* parent) : QWidget(parent) {
   });
 
   rebuildTabs();
+}
+
+void EffectRackView::retranslate() {
+  // THE WIDGETS, NOT THE PAGES. Every page resolves its own strings in its paint code (catalog lookup at
+  // paint time), and a language switch already repaints; what did NOT follow was this constructor-built
+  // furniture: the AUTOMATION caption, the two snap controls, the + button's tooltip and the three built-in
+  // tab names. The effect tabs are deliberately left alone — `effectKindName()` is a format identifier
+  // (docs/07 §7.9, L-10) and reads the same in both locales.
+  if (automationLabel_ != nullptr) {
+    automationLabel_->setText(QString::fromStdString(akseq::loc::tr("effect.rack.automation")));
+  }
+  if (snapToNoteBtn_ != nullptr) {
+    snapToNoteBtn_->setText(QString::fromStdString(akseq::loc::tr("effect.snap.notes")));
+    snapToNoteBtn_->setToolTip(QString::fromStdString(akseq::loc::tr("effect.snap.notes.hint")));
+  }
+  if (snapGridCombo_ != nullptr) {
+    static const char* const kGridKeys[] = {"rack.grid.off", "rack.grid.sixteenth", "rack.grid.eighth",
+                                            "rack.grid.quarter", "rack.grid.bar"};
+    const int gridCount = static_cast<int>(sizeof(kGridKeys) / sizeof(kGridKeys[0]));
+    const int count = std::min(snapGridCombo_->count(), gridCount);
+    for (int i = 0; i < count; ++i) {
+      snapGridCombo_->setItemText(i, QString::fromStdString(akseq::loc::tr(kGridKeys[i])));
+    }
+  }
+  if (addTabBtn_ != nullptr) {
+    addTabBtn_->setToolTip(QString::fromStdString(akseq::loc::tr("effect.add.tab.hint")));
+  }
+  if (tabs_ != nullptr) {
+    if (tabs_->count() > 0) tabs_->setTabText(0, QString::fromStdString(akseq::loc::tr("fx.tab.main")));
+    if (tabs_->count() > 1) tabs_->setTabText(1, QString::fromStdString(akseq::loc::tr("rack.tempo")));
+    if (tabs_->count() > 2) {
+      tabs_->setTabText(2, QString::fromStdString(akseq::loc::tr("effect.markers.title")));
+    }
+  }
+  update();
 }
 
 void EffectRackView::setTheme(const Theme& theme) {
@@ -5550,7 +5613,7 @@ void EffectRackView::rebuildTabs() {
   pages_.push_back(tempoPage);
 
   // PAGE 2 IS "Markers": dedicated timeline markers tab.
-  tabs_->addTab(QStringLiteral("Markers"));
+  tabs_->addTab(QString::fromStdString(akseq::loc::tr("effect.markers.title")));
   auto* markerPage = new LaneCanvas(3, stack_);
   markerPage->installEventFilter(this);
   markerPage->setTheme(theme_);
@@ -5650,7 +5713,8 @@ void EffectRackView::confirmDeleteEffectTab(int tabIndex) {
 
   QMenu menu(this);
   menu.setStyleSheet(theme_.dialogStyleSheet());
-  auto* delAction = menu.addAction(QStringLiteral("Delete %1 Tab...").arg(name));
+  auto* delAction = menu.addAction(QString::fromStdString(
+      akseq::loc::tr("effect.delete.tab.named", {{"effect", name.toStdString()}})));
   QPoint mousePos = QCursor::pos();
   auto* picked = menu.exec(mousePos);
   if (picked == delAction) {

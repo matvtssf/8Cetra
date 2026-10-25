@@ -7,6 +7,7 @@
 
 #include <QApplication>
 #include <QElapsedTimer>
+#include <QFontMetrics>
 #include <QMouseEvent>
 #include <QPainter>
 #include <QResizeEvent>
@@ -59,6 +60,20 @@ constexpr int kKnobMax = 16;
 // its parent rather than covering it. The Win32 shell used `2 + depth * 3`.
 constexpr int kRegionInsetBase = 2;
 constexpr int kRegionInsetStep = 3;
+
+// THE REGION BADGE'S RECT, SIZED FROM ITS OWN TEXT. Thirty pixels is the room "#4", "#256" and "#loop"
+// already had, so the English geometry is unchanged; the Japanese word for an uncounted region (`#ループ`) is
+// wider than its English one, and a label that spills out of its own dark pill is the clipping docs/07 §7.6
+// warns about. The extra width is taken only when the word needs it.
+//
+// THE PAINTER AND THE HIT TEST BOTH CALL THIS. The pane's rule for every control it draws is that the click
+// target IS the painted rect, so a second hard-coded `30` in the press handler would let the two drift apart
+// the moment a translation got wider.
+QRect regionBadgeRect(const QRect& box, const QString& badge, const QFontMetrics& metrics) {
+  constexpr int kMinBadgeWidth = 30;
+  const int width = std::max(kMinBadgeWidth, metrics.horizontalAdvance(badge) + 6);
+  return QRect(box.left() + 2, box.top() + 1, width, std::min(box.height() - 2, 12));
+}
 
 }  // namespace
 
@@ -526,7 +541,12 @@ QString ArrangementView::firstRegionBadge() const {
   // AN UNCOUNTED REGION GETS A WORD, NOT A NUMBER. FF6's `0xCA LoopAgain` repeats for ever, so `#loop` says
   // what is true and `#256` -- the format's ceiling for a counted `0xC9` -- would claim something the bytes do
   // not say. The `.count` path below is FF4/FF7's and is unchanged.
-  if (regions_.front().uncounted) return QStringLiteral("#loop");
+  //
+  // THE WORD IS THE CATALOG'S (`arrangement.region.loopBadge`): a count is notation and stays a number, but
+  // "loop" is prose, and it is the only English this badge could still show in a Japanese window.
+  if (regions_.front().uncounted) {
+    return QString::fromStdString(akseq::loc::tr("arrangement.region.loopBadge"));
+  }
   return QStringLiteral("#%1").arg(regions_.front().count);
 }
 
@@ -784,6 +804,10 @@ void ArrangementView::paintEvent(QPaintEvent* event) {
   const QString soloBadge = QString::fromStdString(akseq::loc::tr("mml.state.solo"));
   // The W badge, from the catalog like its two siblings, so the row's three badges resolve one way.
   const QString writeBadge = QString::fromStdString(akseq::loc::tr("arrangement.write.badge"));
+  // The face the region badge's rect is measured with, resolved once for the same reason the badges above
+  // are: the row loop below runs at frame rate, and the badge is drawn with this face explicitly so the
+  // measurement and the ink cannot disagree (a marker pass leaves its own bold face installed).
+  const QFontMetrics regionBadgeMetrics(theme_.uiFont(-1));
 
   // ---- measure ruler, pinned: it does not scroll vertically ------------------------------------
   p.fillRect(QRect(0, 0, viewW, kRulerHeight), theme_.headerBg);
@@ -894,16 +918,19 @@ void ArrangementView::paintEvent(QPaintEvent* event) {
     if (labelsFit) {
       // The INSTRUMENT NAME, which is what the user asked the row to carry. Falls back to the channel
       // number rather than to an empty field: a row whose name is blank reads as "no instrument", which is
-      // a different and usually wrong statement.
-      const std::string fallback = std::string("ch ") + row.label;
-      const std::string& name = (trackIndex < instrumentNames_.size() && !instrumentNames_[trackIndex].empty())
-                                    ? instrumentNames_[trackIndex]
-                                    : fallback;
+      // a different and usually wrong statement. The fallback's WORD comes from the catalog
+      // (`arrangement.row.channel`) — unlike the channel NUMBER beside it, "ch" is prose, and it was the one
+      // English word this column could still show in a Japanese window. The lookup happens only on the
+      // fallback branch, because this runs per row per paint.
+      const QString name =
+          (trackIndex < instrumentNames_.size() && !instrumentNames_[trackIndex].empty())
+              ? QString::fromStdString(instrumentNames_[trackIndex])
+              : QString::fromStdString(
+                    akseq::loc::tr("arrangement.row.channel", {{"number", row.label}}));
       p.setPen(muted ? theme_.textFaint : (selected ? theme_.textPrimary : theme_.textDim));
       if (parts.name.width() > 0) {
         p.drawText(parts.name, Qt::AlignLeft | Qt::AlignVCenter,
-                   QFontMetrics(theme_.uiFont(-1)).elidedText(QString::fromStdString(name),
-                                                             Qt::ElideRight, parts.name.width()));
+                   QFontMetrics(theme_.uiFont(-1)).elidedText(name, Qt::ElideRight, parts.name.width()));
       }
 
       // The per-track LEVEL, back in the row where the controls now live. NO COLOURS FOR VOLUME AMOUNTS —
@@ -1065,12 +1092,20 @@ void ArrangementView::paintEvent(QPaintEvent* event) {
         // invented. This is the badge the user actually sees (the `firstRegionBadge` seam is read by the
         // headless checks), so the wording has to live in BOTH places or the screen and the check disagree.
         if (pass == 0 && box.width() >= 18 && box.height() >= 10) {
-          const QString badge =
-              region.uncounted ? QStringLiteral("#loop") : QStringLiteral("#%1").arg(region.count);
-          const QRect badgeRect(box.left() + 2, box.top() + 1, 30, std::min(box.height() - 2, 12));
+          // Same catalog word as `firstRegionBadge()`; the two have to stay in step or the screen and the
+          // headless seam describe one badge two ways.
+          const QString badge = region.uncounted
+                                    ? QString::fromStdString(
+                                          akseq::loc::tr("arrangement.region.loopBadge"))
+                                    : QStringLiteral("#%1").arg(region.count);
+          const QRect badgeRect = regionBadgeRect(box, badge, regionBadgeMetrics);
           p.fillRect(badgeRect, theme_.windowBg);
           p.setPen(regionInk.lighter(170));
-          p.drawText(badgeRect.adjusted(2, 0, 0, 0), Qt::AlignLeft | Qt::AlignVCenter, badge);
+          // The face the rect was measured with, set explicitly (see `regionBadgeMetrics`).
+          p.save();
+          p.setFont(theme_.uiFont(-1));
+          p.drawText(badgeRect.adjusted(2, 0, -2, 0), Qt::AlignLeft | Qt::AlignVCenter, badge);
+          p.restore();
         }
       }
     }
@@ -1257,7 +1292,8 @@ void ArrangementView::mousePressEvent(QMouseEvent* event) {
   // the thing to grab.
   //
   // The click is tested against the BADGE first and the block second, because a region can be a few pixels
-  // wide at a low zoom and the badge is the part the user aimed at.
+  // wide at a low zoom and the badge is the part the user aimed at. The badge rect is the PAINTED one —
+  // `regionBadgeRect` with the same measuring face — so a click cannot land on the pill and miss it.
   for (const RegionBox& region : regions_) {
     if (region.track != trackRow.track) continue;
     bool onBadge = false;
@@ -1267,8 +1303,11 @@ void ArrangementView::mousePressEvent(QMouseEvent* event) {
       if (box.isEmpty()) continue;
       if (box.contains(pos)) onBlock = true;
       if (pass == 0 && box.width() >= 18 && box.height() >= 10) {
-        const QRect badgeRect(box.left() + 2, box.top() + 1, 30, std::min(box.height() - 2, 12));
-        if (badgeRect.contains(pos)) onBadge = true;
+        const QString badge = region.uncounted
+                                  ? QString::fromStdString(
+                                        akseq::loc::tr("arrangement.region.loopBadge"))
+                                  : QStringLiteral("#%1").arg(region.count);
+        if (regionBadgeRect(box, badge, QFontMetrics(theme_.uiFont(-1))).contains(pos)) onBadge = true;
       }
     }
     if (!onBadge && !onBlock) continue;

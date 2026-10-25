@@ -69,6 +69,11 @@ DriverChangeDialog::DriverChangeDialog(const Theme& theme, QWidget* parent) : QD
   column->addLayout(form);
 
   auto* buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel, this);
+  // QT'S OWN STANDARD-BUTTON TEXT IS ENGLISH HERE, because this build loads no qtbase_ja translator — the
+  // Japanese run otherwise shows a translated dialog with an English "OK"/"Cancel" row. The catalog already
+  // carries the words (`dialog.ok`, `dialog.cancel`), so resolve them explicitly.
+  buttons->button(QDialogButtonBox::Ok)->setText(QString::fromStdString(akseq::loc::tr("dialog.ok")));
+  buttons->button(QDialogButtonBox::Cancel)->setText(QString::fromStdString(akseq::loc::tr("dialog.cancel")));
   connect(buttons, &QDialogButtonBox::accepted, this, &QDialog::accept);
   connect(buttons, &QDialogButtonBox::rejected, this, &QDialog::reject);
   column->addWidget(buttons);

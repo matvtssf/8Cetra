@@ -41,6 +41,14 @@ QString formatTime(double seconds) {
   return QStringLiteral("%1:%2").arg(m, 2, 10, QChar('0')).arg(s, 2, 10, QChar('0'));
 }
 
+// THE LOADED ROW'S MARKER, appended to the row's own name. Only the WORD is the catalog's: the two spaces
+// and the brackets are layout, so a translation owns the word without having to preserve punctuation (the
+// same split `sample_view_pane`'s repeat suffix documents). ONE function, because the four places that
+// compose a row label - the three legacy lists and the catalogue - must mark the loaded row identically.
+QString activeSongMarker() {
+  return QStringLiteral("  [%1]").arg(QString::fromStdString(akseq::loc::tr("songlist.active")));
+}
+
 std::pair<QLabel*, QLabel*> addTile(QBoxLayout* parent, const char* locKey,
                                    const QString& tileObjectName) {
   auto* tile = new QFrame(parent->parentWidget());
@@ -139,7 +147,9 @@ void SongListPane::buildLeftColumn(QVBoxLayout* left) {
 
   countLabel_ = new QLabel(left->parentWidget());
   countLabel_->setObjectName(QStringLiteral("songListHeroSub"));
-  countLabel_->setText(QStringLiteral("0 songs"));
+  // The count line comes from the ONE helper the three legacy setters and the catalogue already use, so the
+  // empty state is the same sentence with 0 in it rather than a second English literal that never translated.
+  countLabel_->setText(songListCountText(akseq::collection::SongKind::Music, 0));
   metaRow->addWidget(countLabel_, 1);
 
   left->addLayout(metaRow);
@@ -408,18 +418,18 @@ void SongListPane::retranslate() {
       break;
     case Mode::Folder:
       badgeLabel_->setText(QString::fromStdString(akseq::loc::tr("songlist.badge.folder")));
-      countLabel_->setText(QString::fromStdString(akseq::loc::tr(
-          "songlist.count", {{"count", std::to_string(folderPaths_.size())}})));
+      countLabel_->setText(
+          songListCountText(akseq::collection::SongKind::Music, folderPaths_.size()));
       break;
     case Mode::Rom:
       badgeLabel_->setText(QString::fromStdString(akseq::loc::tr("songlist.badge.snes")));
-      countLabel_->setText(QString::fromStdString(akseq::loc::tr(
-          "songlist.count", {{"count", std::to_string(romSongs_.size())}})));
+      countLabel_->setText(
+          songListCountText(akseq::collection::SongKind::Music, romSongs_.size()));
       break;
     case Mode::Nes:
       badgeLabel_->setText(QString::fromStdString(akseq::loc::tr("songlist.badge.nes")));
-      countLabel_->setText(QString::fromStdString(akseq::loc::tr(
-          "songlist.count", {{"count", std::to_string(nesTitles_.size())}})));
+      countLabel_->setText(
+          songListCountText(akseq::collection::SongKind::Music, nesTitles_.size()));
       break;
     case Mode::Iso:
       badgeLabel_->setText(QString::fromStdString(akseq::loc::tr("songlist.badge.iso")));
@@ -429,6 +439,36 @@ void SongListPane::retranslate() {
   // legacy list. The badge above is the source's family and does not change with the tab.
   if (hasCatalog_) {
     countLabel_->setText(songListCountText(activeKind_, catalog_.rows(activeKind_).size()));
+  }
+
+  // THE ROWS AND THE INFO VALUES ARE RE-FILLED HERE TOO, and that is not a cosy extra: a row's label carries
+  // the loaded-row marker and the info column carries catalog sentences (the driver's title, the channel
+  // count), so re-wording only the captions above would leave the marker and every value in the previous
+  // locale after a runtime switch - the same defect docs/21 section 10.2 records for the panes that built
+  // their words once. The setters are idempotent by design: they take the row already selected and the row
+  // that is loaded, and recompose from the collection they are holding, so this is the one code path that
+  // knows how a row label is built rather than a second copy of it.
+  if (hasCatalog_) {
+    rebuildCatalogTab();
+  } else {
+    // Copies, not the stored members: each setter assigns its argument back into that same member, and an
+    // aliased argument would make the refill depend on self-assignment behaviour rather than on the copy.
+    const int row = list_ == nullptr ? -1 : list_->currentRow();
+    switch (mode_) {
+      case Mode::Folder:
+        setFolderSongs(std::vector<std::filesystem::path>(folderPaths_), row, activeSongRow_);
+        break;
+      case Mode::Rom:
+        setRomSongs(std::vector<akseq::codec::snes::SnesSongEntry>(romSongs_), rom_, romDriverId_, row,
+                    activeSongRow_);
+        break;
+      case Mode::Nes:
+        setNesSongs(std::vector<std::string>(nesTitles_), nesDriverId_, row, activeSongRow_);
+        break;
+      case Mode::Iso:
+      case Mode::Empty:
+        break;
+    }
   }
 }
 
@@ -480,8 +520,7 @@ void SongListPane::setFolderSongs(const std::vector<std::filesystem::path>& path
   folderPaths_ = paths;
   activeSongRow_ = activeRow;
   badgeLabel_->setText(QString::fromStdString(akseq::loc::tr("songlist.badge.folder")));
-  countLabel_->setText(QString::fromStdString(akseq::loc::tr(
-      "songlist.count", {{"count", std::to_string(paths.size())}})));
+  countLabel_->setText(songListCountText(akseq::collection::SongKind::Music, paths.size()));
 
   list_->blockSignals(true);
   list_->clear();
@@ -489,7 +528,7 @@ void SongListPane::setFolderSongs(const std::vector<std::filesystem::path>& path
     const auto& p = paths[i];
     QString label = QString::fromStdString(p.stem().string());
     if (static_cast<int>(i) == activeRow) {
-      label += QStringLiteral("  [Active]");
+      label += activeSongMarker();
     }
     auto* item = new QListWidgetItem(label, list_);
     item->setToolTip(QString::fromStdString(p.filename().string()));
@@ -529,8 +568,7 @@ void SongListPane::setRomSongs(const std::vector<akseq::codec::snes::SnesSongEnt
   romDriverId_ = driverId;
   activeSongRow_ = activeRow;
   badgeLabel_->setText(QString::fromStdString(akseq::loc::tr("songlist.badge.snes")));
-  countLabel_->setText(QString::fromStdString(akseq::loc::tr(
-      "songlist.count", {{"count", std::to_string(songs.size())}})));
+  countLabel_->setText(songListCountText(akseq::collection::SongKind::Music, songs.size()));
 
   list_->blockSignals(true);
   list_->clear();
@@ -540,7 +578,7 @@ void SongListPane::setRomSongs(const std::vector<akseq::codec::snes::SnesSongEnt
                         .arg(song.index, 2, 10, QChar('0'))
                         .arg(QString::fromStdString(song.title));
     if (static_cast<int>(i) == activeRow) {
-      label += QStringLiteral("  [Active]");
+      label += activeSongMarker();
     }
     auto* item = new QListWidgetItem(label, list_);
     item->setData(Qt::UserRole, song.index);
@@ -576,17 +614,17 @@ void SongListPane::setNesSongs(const std::vector<std::string>& titles, const std
   nesDriverId_ = driverId;
   activeSongRow_ = activeRow;
   badgeLabel_->setText(QString::fromStdString(akseq::loc::tr("songlist.badge.nes")));
-  countLabel_->setText(QString::fromStdString(akseq::loc::tr(
-      "songlist.count", {{"count", std::to_string(titles.size())}})));
+  countLabel_->setText(songListCountText(akseq::collection::SongKind::Music, titles.size()));
 
   list_->blockSignals(true);
   list_->clear();
   for (std::size_t i = 0; i < titles.size(); ++i) {
-    const QString title = titles[i].empty() ? QStringLiteral("(unnamed)")
-                                            : QString::fromStdString(titles[i]);
+    const QString title = titles[i].empty()
+                              ? QString::fromStdString(akseq::loc::tr("songlist.unnamed"))
+                              : QString::fromStdString(titles[i]);
     QString label = QStringLiteral("%1: %2").arg(static_cast<int>(i), 2, 10, QChar('0')).arg(title);
     if (static_cast<int>(i) == activeRow) {
-      label += QStringLiteral("  [Active]");
+      label += activeSongMarker();
     }
     auto* item = new QListWidgetItem(label, list_);
     item->setData(Qt::UserRole, static_cast<int>(i));
@@ -733,15 +771,17 @@ void SongListPane::rebuildCatalogTab() {
     QString label = QString::fromStdString(song.title);
     // THE LOADED ROW IS MARKED IN WHICHEVER TAB IT LIVES: the marker is per tab, so the music tab and
     // the sound-effect tab each remember their own loaded row.
-    if (static_cast<int>(i) == activeRow) label += QStringLiteral("  [Active]");
+    if (static_cast<int>(i) == activeRow) label += activeSongMarker();
     auto* item = new QListWidgetItem(label, list_);
     // The address in the tooltip, not in the label: the info column already shows the selected row's
     // numbers, and the list stays a list of names. Each answer is shown only if the catalogue has it -
-    // a family that does not measure its data's length gets no "0 bytes" tooltip.
+    // a family that does not measure its data's length gets no "0 bytes" tooltip. The unit is a catalog
+    // sentence with the number as a placeholder, so Japanese can put the count where it belongs.
     QString tip = song.address != 0 ? QStringLiteral("0x%1").arg(song.address, 0, 16) : QString();
     if (song.length != 0) {
       if (!tip.isEmpty()) tip += QStringLiteral("  ");
-      tip += QStringLiteral("%1 bytes").arg(song.length);
+      tip += QString::fromStdString(akseq::loc::tr(
+          "songlist.tip.bytes", {{"bytes", std::to_string(song.length)}}));
     }
     if (!tip.isEmpty()) item->setToolTip(tip);
   }
@@ -908,7 +948,7 @@ void SongListPane::updateInfoRow(int row) {
     if (row >= static_cast<int>(nesTitles_.size())) return;
     infoRow(Field::Title)
         .value->setText(nesTitles_[static_cast<std::size_t>(row)].empty()
-                            ? QStringLiteral("(unnamed)")
+                            ? QString::fromStdString(akseq::loc::tr("songlist.unnamed"))
                             : QString::fromStdString(nesTitles_[static_cast<std::size_t>(row)]));
     infoRow(Field::File).value->setText(QString());
     const auto* driver = akseq::config::driverById(nesDriverId_);

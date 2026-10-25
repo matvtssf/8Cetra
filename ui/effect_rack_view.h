@@ -52,6 +52,7 @@ class QStackedWidget;
 class QTabBar;
 class QComboBox;
 class QDialog;
+class QLabel;
 class QToolButton;
 
 namespace akseq::ui {
@@ -100,6 +101,11 @@ class EffectRackView : public QWidget {
   explicit EffectRackView(QWidget* parent = nullptr);
 
   void setTheme(const Theme& theme);
+  // Re-word the rack's PERSISTENT widgets (header bar, snap controls, tab strip) on a live language switch.
+  // The pages' own strings are resolved in their paint code and follow the next repaint; the widgets built in
+  // the constructor would otherwise keep the language the process started in — the docs/21 §10.2 defect class,
+  // found again for this pane by the bilingual-audit round.
+  void retranslate();
   void setSequence(const akseq::codec::akao::Sequence* seq);
   void setTrack(int track);
   // EVERY NODE GESTURE GOES THROUGH HERE (drag, right-click delete, editor field). The shell resolves the
@@ -315,6 +321,9 @@ class EffectRackView : public QWidget {
   // ITEM 6 (2026-10-20): the blank header strip above the pages. Empty on purpose - the user asked for the bar
   // to exist now and for its options to be filled in later.
   QWidget* headerBar_ = nullptr;
+  // The header's AUTOMATION caption: kept so `retranslate()` can re-word it (a local in the constructor could
+  // not follow a language switch).
+  QLabel* automationLabel_ = nullptr;
   // Every node gesture on every page is routed through this one handler (see setNodeEditHandler).
   RackNodeEditHandler editHandler_;
   QStringList programLabels_;  // the loaded bank's program names, for the crossfade editor

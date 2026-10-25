@@ -623,6 +623,8 @@ UpdateMessageDialog::UpdateMessageDialog(const Theme& theme, QWidget* parent, co
   body->setStyleSheet(QStringLiteral("QLabel { background: transparent; color: %1; }").arg(theme.textDim.name()));
   column->addWidget(body);
   auto* buttons = new QDialogButtonBox(QDialogButtonBox::Close, this);
+  // NO qtbase_ja TRANSLATOR IS LOADED, so Qt's standard Close text is English; use the catalog's word.
+  buttons->button(QDialogButtonBox::Close)->setText(locText("dialog.close"));
   connect(buttons, &QDialogButtonBox::rejected, this, &QDialog::reject);
   column->addWidget(buttons);
   adjustSize();

@@ -33,6 +33,8 @@
 #include <QCheckBox>  // the mapper's "noise" checkbox on the source's noise row
 #include <QComboBox>
 #include <QAbstractItemView>
+#include <QCoreApplication>  // the driver-status document is found beside the executable first
+#include <QDir>
 #include <QEvent>
 #include <QFile>
 #include <QFileDialog>
@@ -504,6 +506,141 @@ class SquarePlayButton : public QToolButton {
   return QString::fromStdString(akseq::loc::tr(key));
 }
 
+// ---- THE DRIVER-STATUS DOCUMENT (docs/driver-status.md) ------------------------------------------------
+//
+// THE STATUS LIST IS CONTENT, NOT CODE. It says how complete each game's driver is, and the owner updates it
+// as drivers improve. Burying those sentences in a C++ table meant a rebuild for every sentence change, which
+// is what leaves a status list stale. So the list lives in a markdown document that the app reads at runtime:
+// shipped beside `8Cetra.exe`, or `docs/driver-status.md` in a development run from the repository root.
+//
+// THE COMPILED TABLE BELOW IS THE FALLBACK, not the source: a source build with no document beside it still
+// draws the dialog (localized through the catalog), and the document takes precedence the moment it exists.
+// Format (see the document's own header): `## Group`, `### Game — ゲーム名`, then `en:` / `ja:` status lines.
+struct DriverStatusRow {
+  std::string gameEn;
+  std::string gameJa;
+  std::string statusEn;
+  std::string statusJa;
+};
+struct DriverStatusGroup {
+  std::string name;
+  std::vector<DriverStatusRow> rows;
+};
+
+[[nodiscard]] QString driverStatusDocPath() {
+  const QString appDir = QCoreApplication::applicationDirPath();
+  const QStringList candidates = {
+      appDir + QStringLiteral("/driver-status.md"),
+      QDir::current().filePath(QStringLiteral("driver-status.md")),
+      QDir::current().filePath(QStringLiteral("docs/driver-status.md")),
+  };
+  for (const QString& path : candidates) {
+    if (QFile::exists(path)) return path;
+  }
+  return QString();
+}
+
+[[nodiscard]] std::vector<DriverStatusGroup> loadDriverStatusDoc() {
+  std::vector<DriverStatusGroup> groups;
+  const QString path = driverStatusDocPath();
+  if (path.isEmpty()) return groups;
+  QFile file(path);
+  if (!file.open(QIODevice::ReadOnly)) return groups;
+  const QString text = QString::fromUtf8(file.readAll());
+  DriverStatusGroup* group = nullptr;
+  DriverStatusRow* row = nullptr;
+  for (const QString& rawLine : text.split(QLatin1Char('\n'))) {
+    const QString line = rawLine.trimmed();
+    if (line.startsWith(QLatin1String("## "))) {
+      group = &groups.emplace_back(DriverStatusGroup{line.mid(3).trimmed().toStdString(), {}});
+      row = nullptr;
+    } else if (line.startsWith(QLatin1String("### ")) && group != nullptr) {
+      DriverStatusRow entry;
+      const QString title = line.mid(4).trimmed();
+      // THE JAPANESE TITLE IS OPTIONAL: an English-only entry is shown in both locales rather than blanked.
+      const int dash = title.indexOf(QStringLiteral(" — "));
+      if (dash >= 0) {
+        entry.gameEn = title.left(dash).trimmed().toStdString();
+        entry.gameJa = title.mid(dash + 3).trimmed().toStdString();
+      } else {
+        entry.gameEn = title.toStdString();
+      }
+      group->rows.push_back(std::move(entry));
+      row = &group->rows.back();
+    } else if (row != nullptr && line.startsWith(QLatin1String("en:"))) {
+      row->statusEn = line.mid(3).trimmed().toStdString();
+    } else if (row != nullptr && line.startsWith(QLatin1String("ja:"))) {
+      row->statusJa = line.mid(3).trimmed().toStdString();
+    }
+  }
+  // A group with no entries would draw an empty card; a document with no entries at all uses the fallback.
+  groups.erase(std::remove_if(groups.begin(), groups.end(),
+                              [](const DriverStatusGroup& g) { return g.rows.empty(); }),
+               groups.end());
+  return groups;
+}
+
+// The compiled fallback: catalog KEYS (never English literals), so a source build without the document still
+// shows translated titles and sentences. The group names are technical family identifiers and stay as they are.
+[[nodiscard]] std::vector<DriverStatusGroup> fallbackDriverStatusGroups() {
+  struct FallbackRow {
+    const char* gameKey;
+    const char* statusKey;
+  };
+  struct FallbackGroup {
+    const char* name;
+    std::vector<FallbackRow> rows;
+  };
+  static const FallbackGroup kGroups[] = {
+      {"Akao",
+       {
+           {"open.driver_status.game.ff123", "open.driver_status.ff123"},
+           {"open.driver_status.game.ff456", "open.driver_status.ff456"},
+           {"open.driver_status.game.ctSnes", "open.driver_status.ctNoise"},
+           {"open.driver_status.game.ff7", "open.driver_status.nearAudit"},
+           {"open.driver_status.game.ff8", "open.driver_status.nearAudit"},
+           {"open.driver_status.game.ff9", "open.driver_status.midAudit"},
+       }},
+      {"Suzuki SNES",
+       {
+           {"open.driver_status.game.sd2", "open.driver_status.sdEcho"},
+           {"open.driver_status.game.sd3", "open.driver_status.sdEcho"},
+           {"open.driver_status.game.smrpg", "open.driver_status.smrpg"},
+       }},
+      {"N-SPC",
+       {
+           {"open.driver_status.game.smw", "open.driver_status.beta"},
+           {"open.driver_status.game.smas", "open.driver_status.beta"},
+           {"open.driver_status.game.actraiser", "open.driver_status.actraiser"},
+       }},
+      {"Sony SEQ/VAB",
+       {
+           {"open.driver_status.game.ff12psx", "open.driver_status.midAudit"},
+       }},
+      {"TOSE SNTp",
+       {
+           {"open.driver_status.game.ctpsx", "open.driver_status.ctpsx"},
+       }},
+      {"Nintendo DS (SDAT)",
+       {
+           {"open.driver_status.game.ff34ds", "open.driver_status.ff34ds"},
+           {"open.driver_status.game.ctds", "open.driver_status.ctds"},
+       }},
+  };
+  std::vector<DriverStatusGroup> groups;
+  for (const FallbackGroup& group : kGroups) {
+    DriverStatusGroup out;
+    out.name = group.name;
+    for (const FallbackRow& row : group.rows) {
+      const std::string game = locText(row.gameKey).toStdString();
+      const std::string status = locText(row.statusKey).toStdString();
+      out.rows.push_back(DriverStatusRow{game, game, status, status});
+    }
+    groups.push_back(std::move(out));
+  }
+  return groups;
+}
+
 // One filter per dialog, built as a list rather than a literal so the wildcard and the description
 // cannot drift apart. The "All files" tail is catalogued too: it is the second line of every one of these
 // dialogs, and it was the last English word in an otherwise translated dialog (docs/21).
@@ -938,7 +1075,7 @@ OpenChoiceDialog::OpenChoiceDialog(const Theme& theme, QWidget* parent)
   // A CARD: the PLATFORM on the left as plain bold text (no plate, no box), then the two sentences, then
   // a chevron marking it as a way in. The platform word is the one thing on the card that is not a
   // sentence, so it is the thing the eye lands on when scanning three choices.
-  const auto addCard = [&](const char* platform, const char* titleKey, const char* descKey,
+  const auto addCard = [&](const char* badgeKey, const char* titleKey, const char* descKey,
                            OpenChoice choice) {
     auto* card = new QFrame(this);
     card->setObjectName(QStringLiteral("openCard"));
@@ -950,7 +1087,10 @@ OpenChoiceDialog::OpenChoiceDialog(const Theme& theme, QWidget* parent)
     cardRow->setContentsMargins(16, 12, 16, 12);
     cardRow->setSpacing(14);
 
-    auto* badge = new QLabel(QString::fromLatin1(platform), card);
+    // THE BADGE IS A CATALOG WORD TOO. It used to be a raw English literal ("FILE"/"FOLDER") over an
+    // otherwise Japanese card; the badge is the card's one non-sentence word, so it is resolved from the
+    // catalog like every other piece of text in this dialog (docs/21 Part III).
+    auto* badge = new QLabel(locText(badgeKey), card);
     badge->setObjectName(QStringLiteral("openCardPlatformLabel"));
     badge->setMinimumWidth(82);
     badge->setAlignment(Qt::AlignLeft | Qt::AlignVCenter);
@@ -993,8 +1133,8 @@ OpenChoiceDialog::OpenChoiceDialog(const Theme& theme, QWidget* parent)
   // FILE / FOLDER — because with two cards the axis of choice is "one file I point at" versus "a folder
   // that holds the collection", not which console it came from. The old platforms are still reachable:
   // they live behind FILE, where the extension chooses the loader.
-  addCard("FILE", "open.file", "open.file.desc", OpenChoice::File);
-  addCard("FOLDER", "open.folder", "open.folder.desc", OpenChoice::Folder);
+  addCard("open.category.file", "open.file", "open.file.desc", OpenChoice::File);
+  addCard("open.category.folder", "open.folder", "open.folder.desc", OpenChoice::Folder);
 
   col->addSpacing(6);
   auto* cancelBtn = new QPushButton(QString::fromStdString(akseq::loc::tr("map.cancel")), this);
@@ -2606,7 +2746,10 @@ DriverStatusDialog::DriverStatusDialog(const Theme& theme, QWidget* parent)
   topRow->addWidget(closeBtn);
   col->addLayout(topRow);
 
-  auto* note = new QLabel(QStringLiteral("Driver development and implementation status by master music system:"), this);
+  // The one sentence in this report-shaped modal that is chrome rather than report data: it names what
+  // the cards below it are. The per-game status lines stay English on purpose (they are developer status
+  // text, the same policy docs/21 §14 records for diagnostic report bodies).
+  auto* note = new QLabel(locText("open.driver_status.heading"), this);
   note->setObjectName(QStringLiteral("dialogNote"));
   col->addWidget(note);
 
@@ -2621,52 +2764,13 @@ DriverStatusDialog::DriverStatusDialog(const Theme& theme, QWidget* parent)
   containerLayout->setContentsMargins(0, 0, 6, 0);
   containerLayout->setSpacing(10);
 
-  struct StatusEntry {
-    const char* game;
-    const char* status;
-  };
-  struct GroupEntry {
-    const char* masterName;
-    std::vector<StatusEntry> entries;
-  };
+  // THE DOCUMENT FIRST. `docs/driver-status.md` (or the copy beside the exe) is the editable source; the
+  // compiled fallback is only for a build that has no document at all. See the helpers above the dialog.
+  std::vector<DriverStatusGroup> groups = loadDriverStatusDoc();
+  const bool fromDocument = !groups.empty();
+  if (!fromDocument) groups = fallbackDriverStatusGroups();
 
-  const std::vector<GroupEntry> groups = {
-      {"Akao",
-       {
-           {"Final Fantasy 1/2/3 FC/NES", "mid to near completion, still issues / volume issues / sfx extraction issues"},
-           {"Final Fantasy 4/5/6 SFC/SNES", "mid to near completion, still issues / sfx extraction issues"},
-           {"Chrono Trigger SNES", "mid to near completion, noise issues / sfx not perfect yet"},
-           {"Final Fantasy 7", "near completion, needs deep audit"},
-           {"Final Fantasy 8", "near completion, needs deep audit"},
-           {"Final Fantasy 9", "mid to near completion, needs deep audit to find issues"},
-       }},
-      {"Suzuki SNES",
-       {
-           {"Seiken Densetsu 2 SNES", "mid to near completion, still issues with echo and some songs have corrupted pitches and sequences or using wrong samples"},
-           {"Seiken Densetsu 3 SNES", "mid to near completion, still issues with echo and some songs have corrupted pitches and sequences or using wrong samples"},
-           {"Super Mario RPG", "mid to near completion, still issues with echo and some songs have corrupted pitches and sequences or using wrong samples. Missing pitch slides"},
-       }},
-      {"N-SPC",
-       {
-           {"Super Mario World SNES", "very beta and not working fully yet, bad sequences"},
-           {"Super Mario All-Stars SNES", "very beta and not working fully yet, bad sequences"},
-           {"ActRaiser 1 and 2", "very beta and not working fully yet, bad sequences and tuning"},
-       }},
-      {"Sony SEQ/VAB",
-       {
-           {"Final Fantasy 1/2 PS1", "mid to near completion, needs deep audit to find issues."},
-       }},
-      {"TOSE SNTp",
-       {
-           {"Chrono Trigger PSX", "near completion. No output driver, mapped to FF9"},
-       }},
-      {"Nintendo DS (SDAT)",
-       {
-           {"Final Fantasy 3/4 DS", "mid to near completion, needs deep audit to find issues. Maps to FF9 driver"},
-           {"Chrono Trigger DS", "mid to near completion. Needs deep audit. Maps to FF9 driver"},
-       }},
-  };
-
+  const bool japanese = akseq::loc::locale() == akseq::loc::Locale::Japanese;
   for (const auto& grp : groups) {
     auto* card = new QFrame(container);
     card->setObjectName(QStringLiteral("dialogCard"));
@@ -2674,17 +2778,20 @@ DriverStatusDialog::DriverStatusDialog(const Theme& theme, QWidget* parent)
     cardLayout->setContentsMargins(14, 12, 14, 12);
     cardLayout->setSpacing(8);
 
-    auto* grpTitle = new QLabel(QString::fromLatin1(grp.masterName), card);
+    auto* grpTitle = new QLabel(QString::fromStdString(grp.name), card);
     grpTitle->setStyleSheet(QStringLiteral("font-weight: bold; font-size: 13px; color: %1;")
                                 .arg(theme.accent.name()));
     cardLayout->addWidget(grpTitle);
 
-    for (const auto& item : grp.entries) {
+    for (const auto& item : grp.rows) {
       auto* itemCol = new QVBoxLayout();
       itemCol->setContentsMargins(0, 0, 0, 0);
       itemCol->setSpacing(2);
 
-      auto* gameLabel = new QLabel(QString::fromLatin1(item.game), card);
+      const std::string& game = japanese && !item.gameJa.empty() ? item.gameJa : item.gameEn;
+      const std::string& status = japanese && !item.statusJa.empty() ? item.statusJa : item.statusEn;
+
+      auto* gameLabel = new QLabel(QString::fromStdString(game), card);
       QFont gf = gameLabel->font();
       gf.setBold(true);
       gf.setPixelSize(11);
@@ -2692,7 +2799,7 @@ DriverStatusDialog::DriverStatusDialog(const Theme& theme, QWidget* parent)
       gameLabel->setStyleSheet(QStringLiteral("color: %1;").arg(theme.textPrimary.name()));
       itemCol->addWidget(gameLabel);
 
-      auto* statusLabel = new QLabel(QString::fromLatin1(item.status), card);
+      auto* statusLabel = new QLabel(QString::fromStdString(status), card);
       QFont sf = statusLabel->font();
       sf.setPixelSize(10);
       statusLabel->setFont(sf);
@@ -2708,6 +2815,13 @@ DriverStatusDialog::DriverStatusDialog(const Theme& theme, QWidget* parent)
   containerLayout->addStretch(1);
   scrollArea->setWidget(container);
   col->addWidget(scrollArea, 1);
+
+  // WHERE THE LIST COMES FROM, so the owner can find the file instead of guessing that the text is compiled
+  // in. Shown whether or not the document was found: in the fallback case it is still where the list belongs.
+  auto* sourceHint = new QLabel(locText("open.driver_status.editable"), this);
+  sourceHint->setObjectName(QStringLiteral("dialogNote"));
+  sourceHint->setWordWrap(true);
+  col->addWidget(sourceHint);
 }
 
 void DriverStatusDialog::mousePressEvent(QMouseEvent* event) {
