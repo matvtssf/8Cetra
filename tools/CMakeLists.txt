@@ -35,6 +35,13 @@ target_link_libraries(snes_lfo_sweeps PRIVATE akseq_core)
 add_executable(ff6_spc_dump lfo_oracle/ff6_spc_dump.cpp)
 target_link_libraries(ff6_spc_dump PRIVATE akseq_core)
 
+# ittool - Impulse Tracker (.it) report: container, import census, export, round trip and corpus sweep
+# (docs/138). There is no IT player on this machine, so the user's own 469-module corpus plus
+# write->read->import round trips are the measurement; this tool prints WHICH file/column disagreed, which
+# a test can only report as "one of them did".
+add_executable(ittool ittool/main.cpp)
+target_link_libraries(ittool PRIVATE akseq_core)
+
 
 if(MSVC)
   target_compile_options(psfinfo PRIVATE /W4 /permissive-)
@@ -43,6 +50,7 @@ if(MSVC)
   target_compile_options(ff6census PRIVATE /W4 /permissive-)
   target_compile_options(snes_lfo_sweeps PRIVATE /W4 /permissive-)
   target_compile_options(ff6_spc_dump PRIVATE /W4 /permissive-)
+  target_compile_options(ittool PRIVATE /W4 /permissive-)
 else()
   target_compile_options(psfinfo PRIVATE -Wall -Wextra -Wpedantic)
   target_compile_options(ff4import PRIVATE -Wall -Wextra -Wpedantic)
@@ -50,4 +58,5 @@ else()
   target_compile_options(ff6census PRIVATE -Wall -Wextra -Wpedantic)
   target_compile_options(snes_lfo_sweeps PRIVATE -Wall -Wextra -Wpedantic)
   target_compile_options(ff6_spc_dump PRIVATE -Wall -Wextra -Wpedantic)
+  target_compile_options(ittool PRIVATE -Wall -Wextra -Wpedantic)
 endif()

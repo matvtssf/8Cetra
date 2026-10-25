@@ -1718,3 +1718,24 @@ target_compile_options(rd_convert PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,
 target_compile_definitions(rd_convert PRIVATE "AKSEQ_RD_DIR=\"${CMAKE_SOURCE_DIR}/RDSNES\"")
 add_test(NAME rd_convert COMMAND rd_convert)
 set_tests_properties(rd_convert PROPERTIES SKIP_RETURN_CODE 3)
+
+# ---------------------------------------------------------------------------------------------------
+# IMPULSE TRACKER (.it) — the user's 2026-10-24 request: input AND output driver, 64 tracks, LFOs,
+# envelopes baked into the sequence, samples+instruments in their lists, a per-note Velocity tab.
+# Four targets, one per codec file: the container reader, the bank build, the import and the writer.
+#
+# FIXTURES ARE THE USER'S MUSIC DRIVE, NEVER COMMITTED (dossier D9): `AKSEQ_IT_DIR` points at
+# `I:/music work`, where the 469-module corpus lives. Every corpus section exits 3 (CTest SKIP) when the
+# drive is absent, so the suite stays runnable on a box without the user's music; the synthetic
+# spec-derived cases in each target are fixture-free and always run.
+# ---------------------------------------------------------------------------------------------------
+foreach(it_target it_module it_bank it_import it_write)
+  add_executable(${it_target} ${it_target}.cpp)
+  target_link_libraries(${it_target} PRIVATE akseq_core)
+  target_compile_options(${it_target} PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
+  target_compile_definitions(${it_target} PRIVATE
+    "AKSEQ_IT_DIR=\"I:/music work\""
+    "AKSEQ_IT_SCRATCH=\"${CMAKE_CURRENT_BINARY_DIR}/it_scratch\"")
+  add_test(NAME ${it_target} COMMAND ${it_target})
+  set_tests_properties(${it_target} PROPERTIES SKIP_RETURN_CODE 3)
+endforeach()

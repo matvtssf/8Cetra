@@ -75,14 +75,24 @@ void EffectLanesView::setPlayheadTick(std::int32_t tick) {
   viewport()->update();
 }
 
+void EffectLanesView::setNoteVelocities(const akseq::edit::NoteVelocities* velocities) {
+  if (velocities_ == velocities) return;
+  velocities_ = velocities;
+  // Rebuild rather than repaint: the Velocity lane appears or disappears with the table, so the lane
+  // COUNT changes (the model reports no lane for a track with no non-default velocity).
+  hasLanes_ = false;
+  viewport()->update();
+}
+
 void EffectLanesView::rebuildLanes() {
   lanes_.clear();
   hasLanes_ = true;
   if (seq_ == nullptr || track_ < 0 || track_ >= static_cast<int>(seq_->tracks.size())) return;
 
-  // No velocity table: this front end has none yet, and the model is explicit that passing null means
-  // "no velocity lane" rather than one drawn at a fictional 127.
-  lanes_ = akseq::edit::effectLanes(*seq_, static_cast<std::uint8_t>(track_), nullptr);
+  // The velocity table is the ONLY source of the Velocity lane (`edit/effect_lanes.h`): null means "this
+  // front end has none", not "draw a fictional 127". The shell passes its table here once an IT import
+  // has filled it (docs/138 §4.6).
+  lanes_ = akseq::edit::effectLanes(*seq_, static_cast<std::uint8_t>(track_), velocities_);
 
   const int content = kRulerHeight + static_cast<int>(lanes_.size()) * (kLaneHeight + kLaneGap);
   const int avail = std::max(1, viewport()->height());

@@ -1033,6 +1033,10 @@ void Playback::stopAudio() {
 // the headless/check paths; otherwise they leave the request for renderForDevice.
 bool Playback::deviceRunning() const { return output_ != nullptr && output_->isRunning(); }
 
+void Playback::setNoteVelocities(std::shared_ptr<const akseq::edit::NoteVelocities> velocities) {
+  noteVelocities_ = std::move(velocities);
+}
+
 bool Playback::load(const akseq::codec::akao::Sequence& seq, const std::vector<std::uint8_t>& image,
                     double playbackSeconds, double fadeSeconds, std::string* error,
                     std::shared_ptr<const akseq::play::AkaoBank> bankOverride,
@@ -1255,9 +1259,25 @@ bool Playback::load(const akseq::codec::akao::Sequence& seq, const std::vector<s
     }
   }
 
+  // ---- PER-NOTE VELOCITY: THE RENDER-ONLY EXPANSION (docs/138 §4.6) --------------------------------
+  //
+  // AKAO has no velocity byte, so the model keeps per-note velocity in a SIDE TABLE
+  // (`edit::NoteVelocities`) and the renderer applies it by APPENDING the 0xA3 Volume / 0xA8 Expression
+  // pair at every note's tick (`edit::expandVelocityForPlayback`). That copy is for PLAYBACK ONLY and must
+  // never be exported — which is exactly why the expansion happens here, after every bake/bridge has
+  // produced the model this Player will walk, and on a COPY that only `playbackSequence_` holds.
+  //
+  // Empty or null is the ordinary case and costs the existing paths nothing: the caller's sequence reaches
+  // the Player unchanged, so FF7/FF8/FF9/SNES/NES playback stays byte-identical.
+  if (noteVelocities_ != nullptr && !noteVelocities_->empty()) {
+    const akseq::codec::akao::Sequence& base =
+        playbackSequence_ != nullptr ? *playbackSequence_ : seq;
+    playbackSequence_ = std::make_shared<const akseq::codec::akao::Sequence>(
+        akseq::edit::expandVelocityForPlayback(base, *noteVelocities_));
+  }
+
   player_ = std::make_unique<akseq::play::Player>(
-      playbackSequence_ != nullptr ? *playbackSequence_ : seq, options);
-  renderTarget_.self = this;
+      playbackSequence_ != nullptr ? *playbackSequence_ : seq, options);  renderTarget_.self = this;
   renderTarget_.player = player_.get();
   // THE BANK THE PLAYER ACTUALLY HOLDS. A bake may return a modified bank (FF4's GAIN envelopes are
   // written into a copy, target_bake.h); the transport and a later reload must describe and hand back THAT

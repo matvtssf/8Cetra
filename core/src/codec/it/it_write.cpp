@@ -1,0 +1,2174 @@
+// Akao Sequencer — Impulse Tracker (.it) OUTPUT writer: the canonical model back to a module.
+//
+// This file is the implementation of `it_write.h`. Two halves live here, and the split is the same one the
+// header describes:
+//
+//   * `moduleFromSong` — the semantic half. It walks the expanded timeline (the music the Player actually
+//     renders, counted loops unrolled), derives the tempo map from the model's 0xE8 period events, chooses
+//     the IT speed that fits the song inside 240 patterns, decodes every bank articulation's PSX ADPCM run
+//     to PCM, rebuilds the instrument keyboard maps, and places note/volume/pan/effect cells on rows.
+//   * `writeItFile` — the container half. A pure serialiser for a `Module`: file header, offset tables,
+//     packed S3M-style pattern cells, 554-byte IMPI instrument headers, 80-byte IMPS sample headers and the
+//     sample data. It sanitises everything the format bounds.
+//
+// SOURCES OF TRUTH
+//
+//   * ITTECH.TXT (Jeffrey Lim, IT 2.14p5): every offset, the pattern cell packing, the sample/instrument
+//     header layouts, the volume column, the effect letters. Quoted where a field's meaning is subtle.
+//   * OpenMPT `soundlib/ITTools.h`: the same layouts as C++ structs with explicit widths — used to confirm
+//     the field ORDER of fields ITTECH.TXT lays out as a hex diagram (notably that the modern instrument's
+//     four trailing bytes are padding, and that the sample header is 80 bytes with `filename[13]`).
+//   * `I:\music work\spc\it2amk\pyIT.py`: read for the ORDER the sections are written in and for a second
+//     opinion on the header defaults. Nothing is copied.
+//   * The project's own readers: `play::buildExpandedTimeline`, `edit::loopRegions`, `edit::bpmForPeriod`,
+//     `chip::spu::decodeBlock`, `AkaoBank::pitchFor`'s law. Re-using them is the point — a second expansion
+//     or a second tempo conversion is exactly how two halves of this app stop agreeing.
+//
+// Every judgement call the mapping makes (a rescaled LFO, a dropped ADSR command, a clamped count) is
+// counted and named in `ExportReport::diagnostics`; nothing is silent.
+
+#include "akseq/codec/it/it_write.h"
+
+#include "akseq/chip/spu_adpcm.h"
+#include "akseq/codec/it/it_bank.h"  // the ONE IT-note <-> model-key law (`itNoteForModelKey`)
+#include "akseq/edit/loop_regions.h"
+#include "akseq/edit/song_edit.h"
+#include "akseq/play/lfo_forms.h"
+#include "akseq/play/player.h"
+#include "akseq/play/timeline_expand.h"
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <cstdlib>
+#include <map>
+#include <string>
+#include <utility>
+#include <vector>
+
+namespace akseq::codec::it {
+namespace {
+
+using codec::akao::Category;
+using codec::akao::Event;
+using codec::akao::Sequence;
+
+// =============================================================================
+// SMALL UTILITIES
+// =============================================================================
+
+constexpr int kChannelsPerPattern = kMaxChannels;
+
+// play::kPitchRegisterRate: the SPU's own 44100 Hz clock, the rate at which register 0x1000 means one source
+// sample per output sample (chip/spu_pitch.h). C5Speed is stated in this reference's samples per second.
+constexpr double kC5ReferenceRate = 44100.0;
+
+constexpr int clampInt(int value, int low, int high) noexcept {
+  return value < low ? low : (value > high ? high : value);
+}
+
+constexpr std::uint32_t clampU32(std::uint32_t value, std::uint32_t low,
+                                 std::uint32_t high) noexcept {
+  return value < low ? low : (value > high ? high : value);
+}
+
+constexpr std::int64_t clamp64(std::int64_t value, std::int64_t low, std::int64_t high) noexcept {
+  return value < low ? low : (value > high ? high : value);
+}
+
+void tally(std::map<std::string, int>& counts, const std::string& key) { ++counts[key]; }
+
+// ITTECH.TXT's effect byte: 1 = 'A' .. 26 = 'Z'. A cell with no effect column is kNone, never 0.
+constexpr std::uint8_t effectByte(char letter) noexcept {
+  return static_cast<std::uint8_t>(letter - 'A' + 1);
+}
+
+constexpr std::uint8_t kEffectJump = effectByte('B');
+constexpr std::uint8_t kEffectBreak = effectByte('C');
+constexpr std::uint8_t kEffectGlide = effectByte('G');
+constexpr std::uint8_t kEffectVibrato = effectByte('H');
+constexpr std::uint8_t kEffectTremolo = effectByte('I');
+constexpr std::uint8_t kEffectTempo = effectByte('T');
+constexpr std::uint8_t kEffectPan = effectByte('X');
+constexpr std::uint8_t kEffectPanbrello = effectByte('Y');
+
+std::string hexByte(unsigned value) {
+  static constexpr char kHex[] = "0123456789ABCDEF";
+  std::string text = "0x";
+  text.push_back(kHex[(value >> 4) & 0x0F]);
+  text.push_back(kHex[value & 0x0F]);
+  return text;
+}
+
+// A deterministic label for a class of dropped events, so the report is stable across runs.
+std::string eventClassName(const Event& event) {
+  const std::string mnemonic = event.mnemonic != nullptr ? event.mnemonic : "?";
+  return mnemonic + " (" + hexByte(event.opcode) + ")";
+}
+
+// =============================================================================
+// THE BYTE WRITER
+// =============================================================================
+
+// Little-endian, append-only. The final layout pre-computes every offset, so no patching is needed; a
+// caller that builds a header first can still rewrite a field through `patchU32`.
+struct ByteWriter {
+  std::vector<std::uint8_t> bytes;
+
+  void u8(std::uint32_t value) { bytes.push_back(static_cast<std::uint8_t>(value & 0xFF)); }
+  void u16(std::uint32_t value) {
+    u8(value & 0xFF);
+    u8((value >> 8) & 0xFF);
+  }
+  void u32(std::uint32_t value) {
+    u8(value & 0xFF);
+    u8((value >> 8) & 0xFF);
+    u8((value >> 16) & 0xFF);
+    u8((value >> 24) & 0xFF);
+  }
+  void zero(std::size_t count) { bytes.insert(bytes.end(), count, std::uint8_t{0}); }
+  void append(const std::vector<std::uint8_t>& other) {
+    bytes.insert(bytes.end(), other.begin(), other.end());
+  }
+  void append(const std::uint8_t* data, std::size_t count) {
+    bytes.insert(bytes.end(), data, data + count);
+  }
+  void patchU32(std::size_t at, std::uint32_t value) {
+    if (at + 4 > bytes.size()) return;
+    bytes[at + 0] = static_cast<std::uint8_t>(value & 0xFF);
+    bytes[at + 1] = static_cast<std::uint8_t>((value >> 8) & 0xFF);
+    bytes[at + 2] = static_cast<std::uint8_t>((value >> 16) & 0xFF);
+    bytes[at + 3] = static_cast<std::uint8_t>((value >> 24) & 0xFF);
+  }
+  [[nodiscard]] std::size_t size() const noexcept { return bytes.size(); }
+};
+
+// A fixed-width IT name field. ITTECH.TXT: "max N characters, includes NULL" — so the field is `width`
+// bytes and at most width-1 characters are stored, NUL padded. Bytes above 0x7F are kept (a name is a byte
+// string by the format's definition); a caller's UTF-8 label therefore reaches the file as UTF-8, which is
+// what every modern tracker writes too.
+void writeNameField(ByteWriter& out, const std::string& text, std::size_t width) {
+  const std::size_t characters = width > 0 ? width - 1 : 0;
+  for (std::size_t i = 0; i < width; ++i) {
+    out.u8(i < characters && i < text.size() ? static_cast<std::uint8_t>(text[i]) : 0);
+  }
+}
+
+// =============================================================================
+// DECODING A BANK ARTICULATION'S PSX ADPCM RUN
+// =============================================================================
+//
+// An articulation record names a start and a loop SPU address and NOTHING about its end: the end is the
+// first block whose flags carry the end bit (which is also what the hardware plays). Two bounds make that
+// total — the next articulation start in the same collection, and the end of the collection's sample
+// section — so a malformed or unbounded run can never read past the bank.
+//
+// This is the same rule `sf2_export.cpp` uses for the SoundFont export; it is stated again here because the
+// two produce different containers and the rule is short. The loop is the final block's Loop-Repeat flag:
+// bit 0 = end, bit 1 = repeat (`chip/spu_adpcm.h`), so a final block with end set and repeat clear is an
+// End+Mute one-shot and gets no IT loop.
+struct DecodedRun {
+  std::vector<std::int16_t> pcm;
+  std::uint32_t loopBegin = 0;
+  std::uint32_t loopEnd = 0;
+  bool looped = false;
+  bool clipped = false;  // hit the writer's per-sample sample-count ceiling
+};
+
+constexpr std::size_t kMaxDecodedSamples = 4u * 1024u * 1024u;  // 8 MB of 16-bit PCM per sample
+
+DecodedRun decodeArticulationRun(const play::AkaoBank& bank, std::size_t index) {
+  DecodedRun run;
+  if (index >= bank.articulations.size()) return run;
+  const play::AkaoArticulation& articulation = bank.articulations[index];
+
+  const play::AkaoSampleCollection* collection = bank.collectionForArticulation(index);
+  const std::uint8_t* data = collection != nullptr ? collection->samples.data() : bank.samples.data();
+  const std::size_t sectionSize = collection != nullptr ? collection->samples.size() : bank.samples.size();
+  const std::uint32_t sectionStart = collection != nullptr ? collection->spuDest : bank.spuDest;
+  if (data == nullptr || sectionSize == 0 || articulation.spuStart < sectionStart) return run;
+  const std::size_t start = static_cast<std::size_t>(articulation.spuStart - sectionStart);
+  if (start >= sectionSize) return run;
+
+  std::size_t end = sectionSize;
+  const std::vector<play::AkaoArticulation>& siblings =
+      collection != nullptr ? collection->articulations : bank.articulations;
+  for (const play::AkaoArticulation& other : siblings) {
+    if (other.spuStart <= articulation.spuStart || other.spuStart < sectionStart) continue;
+    const std::size_t candidate = static_cast<std::size_t>(other.spuStart - sectionStart);
+    if (candidate < end) end = candidate;
+  }
+
+  chip::spu::History history;
+  std::int32_t loopEndSample = -1;
+  bool loopRepeat = false;
+  for (std::size_t pos = start; pos + chip::spu::kBlockBytes <= end; pos += chip::spu::kBlockBytes) {
+    if (run.pcm.size() >= kMaxDecodedSamples) {
+      run.clipped = true;
+      break;
+    }
+    chip::spu::Block block;
+    chip::spu::decodeBlock(data + pos, block, history);
+    run.pcm.insert(run.pcm.end(), block.samples.begin(), block.samples.end());
+    if (block.loopEnd) {
+      loopEndSample = static_cast<std::int32_t>(run.pcm.size());
+      loopRepeat = block.loopRepeat;
+      break;
+    }
+  }
+
+  if (loopEndSample > 0 && loopRepeat) {
+    // A PSX repeat address is a 16-byte block address and each block is 28 samples (chip/spu_adpcm.h).
+    const std::uint32_t loopBytes =
+        articulation.spuLoop >= articulation.spuStart ? articulation.spuLoop - articulation.spuStart : 0;
+    const std::uint32_t loopFrame =
+        static_cast<std::uint32_t>(loopBytes / chip::spu::kBlockBytes * chip::spu::kSamplesPerBlock);
+    if (loopFrame < static_cast<std::uint32_t>(loopEndSample)) {
+      run.loopBegin = loopFrame;
+      run.loopEnd = static_cast<std::uint32_t>(loopEndSample);
+      run.looped = true;
+    }
+  }
+  return run;
+}
+
+// =============================================================================
+// THE TIMING MAP
+// =============================================================================
+//
+// One IT tick lasts 2.5/IT_tempo seconds; the model's tick at ppqn P and tempo B lasts 60/(P*B). Making one
+// IT tick `tickScale` model ticks therefore fixes IT_tempo = P*B/(24*tickScale) — see it_write.h's header
+// comment for the derivation and the round-trip consequences.
+struct Timing {
+  int ppqn = 48;
+  int tickScale = 1;
+  int speed = 1;
+  int rowTicks = 1;
+  int rowsPerPattern = kDefaultRows;
+  int totalRows = 1;
+  std::int32_t lastTick = 0;
+
+  [[nodiscard]] int rowFor(std::int32_t tick) const noexcept {
+    if (tick <= 0) return 0;
+    const std::int64_t ticks = rowTicks;
+    return static_cast<int>((static_cast<std::int64_t>(tick) + ticks / 2) / ticks);
+  }
+  [[nodiscard]] int errorFor(std::int32_t tick) const noexcept {
+    if (tick < 0) return 0;
+    const std::int64_t quantised = static_cast<std::int64_t>(rowFor(tick)) * rowTicks;
+    return static_cast<int>(std::llabs(static_cast<std::int64_t>(tick) - quantised));
+  }
+  [[nodiscard]] static int rowsFor(std::int32_t tick, int rowTicksIn) noexcept {
+    if (tick <= 0) return 1;
+    const std::int64_t ticks = rowTicksIn > 0 ? rowTicksIn : 1;
+    return static_cast<int>((static_cast<std::int64_t>(tick) + ticks / 2) / ticks) + 1;
+  }
+};
+
+// =============================================================================
+// THE TEMPO MAP (model 0xE8 period -> BPM -> IT tempo)
+// =============================================================================
+
+struct TempoPoint {
+  std::int32_t tick = 0;
+  double bpm = 120.0;
+};
+
+// The model's 0xE8 carries a 16-bit SPU PERIOD, not a BPM, and `edit::bpmForPeriod` is the tree's one
+// conversion (the Player's tempo map uses the same law). Events are gathered from every track, in the
+// Player's own order, so a song with several tracks setting the tempo lands on the same map the app plays.
+std::vector<TempoPoint> collectTempoMap(const Sequence& sequence, int ppqn, double defaultBpm) {
+  std::vector<TempoPoint> points;
+  for (const codec::akao::Track& track : sequence.tracks) {
+    for (const Event& event : track.events) {
+      if (event.opcode != 0xE8) continue;
+      const std::uint16_t period = static_cast<std::uint16_t>(
+          static_cast<std::uint16_t>(event.raw[0]) | (static_cast<std::uint16_t>(event.raw[1]) << 8));
+      if (period == 0) continue;
+      const double bpm = edit::bpmForPeriod(period, ppqn);
+      // The Player's plausibility window (player.cpp): outside 20..400 the byte is not a tempo.
+      if (!(bpm >= 20.0) || bpm > 400.0) continue;
+      if (event.tick < 0) continue;
+      points.push_back(TempoPoint{event.tick, bpm});
+    }
+  }
+  std::stable_sort(points.begin(), points.end(),
+                   [](const TempoPoint& a, const TempoPoint& b) { return a.tick < b.tick; });
+
+  std::vector<TempoPoint> deduped;
+  for (const TempoPoint& point : points) {
+    if (!deduped.empty() && deduped.back().tick == point.tick) {
+      deduped.back() = point;  // several tracks can set it on one tick; the last read wins, as in the Player
+    } else {
+      deduped.push_back(point);
+    }
+  }
+  double opening = defaultBpm;
+  for (const TempoPoint& point : deduped) {
+    if (point.tick <= 0) opening = point.bpm;
+  }
+  std::vector<TempoPoint> map;
+  map.push_back(TempoPoint{0, opening});
+  for (const TempoPoint& point : deduped) {
+    if (point.tick > 0) map.push_back(point);
+  }
+  return map;
+}
+
+// =============================================================================
+// THE SONG -> MODULE BUILDER
+// =============================================================================
+
+// The report is built from plain counters and then rendered into deterministic sentences at the end, so the
+// same song always produces the same diagnostic list.
+struct BuildTally {
+  std::int64_t notes = 0;
+  std::int64_t noteOffs = 0;
+  std::int64_t volumeCells = 0;
+  std::int64_t panCells = 0;
+  std::int64_t velocitiesFolded = 0;
+  std::int64_t keysClamped = 0;
+  std::int64_t rowCollisions = 0;
+  std::int64_t droppedAfterEnd = 0;
+  std::int64_t droppedByBudget = 0;
+  std::int64_t notesWithoutInstrument = 0;
+  std::int64_t cuts = 0;
+  int effectColumnConflicts = 0;
+  int tempoChanges = 0;
+  int tempoClamped = 0;
+  int tempoRounded = 0;
+  int tempoPlacementFailures = 0;
+  int samplesWithoutData = 0;
+  int samplesClipped = 0;
+  int samplesDroppedByCeiling = 0;
+  int instrumentsDroppedByCeiling = 0;
+  int modelSampleUnresolved = 0;
+  int keyboardRemaps = 0;       // a source instrument map's blank key filled to the program's sample
+  int fallbackInstruments = 0;  // 1:1 instruments appended for maps that could not carry a program
+  int slurRuns = 0;             // 0xCC..0xCD pairs seen
+  int glideCells = 0;           // `G FF` target-note cells written for a slur run
+  int glideApproximations = 0;  // a glide target that had to re-attack (program changed) or lost its column
+  std::map<std::string, int> droppedControl;
+};
+
+// Per-track register state the model's AKAO commands mutate, exactly the registers the Player keeps.
+struct TrackState {
+  int volume = 127;      // 0xA3 Volume, 0..127
+  int expression = 127;  // 0xA8 Expression, 0..127
+  int pan = 64;          // 0xAA Pan, 0..127 (64 = centre)
+  int program = 0;       // 0xA1 / 0xF2 / 0xF4 primary
+  bool vibratoArmed = false;
+  int vibratoRate = 0;
+  int vibratoShape = 0;
+  int vibratoDepth = 0;
+  bool tremoloArmed = false;
+  int tremoloRate = 0;
+  int tremoloShape = 0;
+  int tremoloDepth = 0;
+  bool panLfoArmed = false;
+  int panRate = 0;
+  int panShape = 0;
+  int panDepth = 0;
+  // 0xCC SlurOn / 0xCD SlurOff: while slurred, a note is a GLIDE TARGET, not a re-attack. IT's `Gxx` on a
+  // note row is exactly that (tone portamento to the target), so the writer emits `G FF` for the second and
+  // later notes of a slur run and omits the instrument column (a glide keeps the sounding sample).
+  bool slur = false;
+  int slurNotes = 0;
+  int lastNoteProgram = -1;
+  std::vector<std::int32_t> instantReleaseTicks;  // the it-import 254 class lives here
+};
+
+// A note on one track of the expanded timeline, kept until the note-off pass (which needs to know what the
+// following row contains).
+struct PendingNote {
+  std::size_t track = 0;
+  int row = 0;
+  std::int32_t tick = 0;
+  std::int32_t endTick = 0;
+  bool slurred = false;  // part of a 0xCC..0xCD run: a glide target, so no note-off at its end
+};
+
+class SongBuilder {
+ public:
+  SongBuilder(const Sequence& sequence, const play::AkaoBank& bank, const config::InstrumentModel* model,
+              const edit::NoteVelocities* velocities, const WriteOptions& options, ExportReport& report)
+      : sequence_(sequence),
+        bank_(bank),
+        model_(model),
+        velocities_(velocities),
+        options_(options),
+        report_(report) {}
+
+  Result<Module> build() {
+    if (sequence_.tracks.empty()) {
+      return Result<Module>{{}, Error{Code::UnsupportedValue, "the sequence has no tracks", 0}};
+    }
+    buildTiming();
+    buildSamples();
+    buildInstruments();
+    buildPatterns();
+    finaliseHeader();
+    renderDiagnostics();
+    report_.ok = true;
+    return Result<Module>{std::move(module_), Error{}};
+  }
+
+ private:
+  // ---- timing: ppqn, tick scale, speed, row budget ---------------------------------------------
+  void buildTiming() {
+    const int ppqn = sequence_.ppqn > 0 ? sequence_.ppqn : codec::akao::kPpqn;
+    timing_.ppqn = ppqn;
+    timing_.rowsPerPattern = clampInt(options_.rowsPerPattern, 1, 200);
+
+    timeline_ = play::buildExpandedTimeline(sequence_);
+    std::int32_t endTick = timeline_.musicLastTick > 0 ? timeline_.musicLastTick : timeline_.lastTick;
+
+    // THE SONG LOOP. The canonical model states a song loop as the `0xC8 LoopStart` / `0xCA LoopAgain` pair
+    // the NDS importer established (it-import emits the same pair for an IT Bxx). The jump row is the row
+    // containing the LoopAgain tick and the destination is the order/row containing the LoopStart. Counted
+    // `0xC9 LoopUntil` regions need no jump: `buildExpandedTimeline` has already unrolled them into the
+    // timeline this writer walks, so they are reported as expanded rather than re-encoded (an IT row cannot
+    // state a repeat count anyway).
+    const std::vector<edit::LoopRegion> regions = edit::loopRegions(sequence_);
+    int countedRegions = 0;
+    trackLoopEnd_.assign(timeline_.tracks.size(), -1);
+    trackCountedLoops_.assign(timeline_.tracks.size(), 0);
+    for (const edit::LoopRegion& region : regions) {
+      if (!region.uncounted) {
+        ++countedRegions;
+        if (region.track < trackCountedLoops_.size()) ++trackCountedLoops_[region.track];
+        continue;
+      }
+      // THE PER-TRACK ONE-PASS BOUND. `buildExpandedTimeline` fills a track's infinite loop up to the
+      // song's longest track by repeating its body (that is what the Player needs to align the tracks). A
+      // written module must contain ONE pass: the song's `Bxx` performs the repeat. Without this bound the
+      // repeated padding notes are written too, and a re-import counts them as new notes — measured +6 on
+      // ff6_troian and smw_airship, one extra note per looping track at the last music tick.
+      if (region.track < trackLoopEnd_.size()) {
+        trackLoopEnd_[region.track] = std::max(trackLoopEnd_[region.track], region.endTick);
+      }
+      // The outermost (earliest) uncounted region is the song loop; a later one is reported instead.
+      if (!hasLoop_ || region.startTick < loopRegion_.startTick) {
+        loopRegion_ = region;
+        hasLoop_ = true;
+      }
+    }
+    if (hasLoop_ && loopRegion_.endTick > endTick) endTick = loopRegion_.endTick;
+    if (countedRegions > 0) {
+      report_.diagnostics.push_back(
+          std::to_string(countedRegions) +
+          " counted 0xC9 loop(s) expanded into the written timeline; an IT module cannot state a repeat "
+          "count, so the song is written as one expanded pass (playback-identical, not byte-identical)");
+    }
+
+    // THE TEMPO MAP and the tick scale. `itTempoForBpm` is clamped to IT's 32..255; when the exact tempo
+    // would exceed 255, one IT tick is made longer than one model tick (tickScale > 1), which lowers the
+    // tempo by the same factor without changing the musical speed.
+    tempoMap_ = collectTempoMap(sequence_, ppqn, options_.defaultBpm);
+    double maxBpm = 0.0;
+    for (const TempoPoint& point : tempoMap_) maxBpm = std::max(maxBpm, point.bpm);
+    int tickScale = 1;
+    for (int guard = 0; guard < 4096; ++guard) {
+      const double exact = static_cast<double>(ppqn) * maxBpm / (24.0 * static_cast<double>(tickScale));
+      if (exact <= static_cast<double>(kMaxItTempo) + 0.5) break;
+      ++tickScale;
+    }
+    timing_.tickScale = tickScale;
+    report_.tickScale = tickScale;
+    report_.tickScaleReason = tickScale > 1 ? 1 : 0;
+
+    // THE SPEED. Smallest Axx value whose row count fits the pattern budget: smallest is both the finest
+    // event resolution and the smallest quantisation error.
+    const int patternBudget = clampInt(static_cast<int>(options_.maxPatterns), 1, kMaxPatterns);
+    const int orderBudget = clampInt(static_cast<int>(options_.maxOrders) - 1, 1, kMaxOrders - 1);
+    const int patterns = std::min(patternBudget, orderBudget);
+    const int maxRows = patterns * timing_.rowsPerPattern;
+    timing_.lastTick = endTick > 0 ? endTick : 0;
+
+    int chosenSpeed = 0;
+    for (int choice : kSpeedChoices) {
+      const int rowTicks = choice * tickScale;
+      if (Timing::rowsFor(timing_.lastTick, rowTicks) <= maxRows) {
+        chosenSpeed = choice;
+        break;
+      }
+    }
+    if (chosenSpeed == 0) {
+      chosenSpeed = kSpeedChoices[kSpeedChoiceCount - 1];
+      report_.truncated = true;
+    }
+    timing_.speed = chosenSpeed;
+    timing_.rowTicks = chosenSpeed * tickScale;
+    const int neededRows = Timing::rowsFor(timing_.lastTick, timing_.rowTicks);
+    timing_.totalRows = std::min(neededRows, maxRows);
+    if (report_.truncated) {
+      report_.diagnostics.push_back(
+          "song needs " + std::to_string(neededRows) + " rows but the format budget is " +
+          std::to_string(maxRows) + " (" + std::to_string(patterns) + " patterns x " +
+          std::to_string(timing_.rowsPerPattern) + " rows); truncated at tick " +
+          std::to_string(static_cast<long long>(timing_.totalRows - 1) * timing_.rowTicks));
+    }
+
+    report_.ppqn = ppqn;
+    report_.speed = timing_.speed;
+    report_.rowsPerPattern = timing_.rowsPerPattern;
+    report_.songEndTick = timing_.lastTick;
+    report_.totalRows = timing_.totalRows;
+    report_.initialBpm = tempoMap_.front().bpm;
+    report_.initialTempo = itTempoForBpm(tempoMap_.front().bpm, ppqn, tickScale);
+  }
+
+  // ---- samples: every articulation's ADPCM run decoded and tuned --------------------------------
+  void buildSamples() {
+    const std::size_t available = bank_.articulationCount();
+    const std::size_t ceiling = std::min<std::size_t>(options_.maxSamples, 255);
+    const std::size_t count = std::min(available, ceiling);
+    if (available > ceiling) {
+      tally_.samplesDroppedByCeiling = static_cast<int>(available - ceiling);
+    }
+    articulationToSample_.assign(available, 0);
+    samples_.reserve(count);
+    for (std::size_t i = 0; i < count; ++i) {
+      Sample sample;
+      sample.present = true;  // corrected below when the run is empty
+      sample.name = sampleNameFor(i);
+      sample.globalVolume = 64;
+      sample.volume = 64;
+      sample.sixteenBit = true;
+      sample.stereo = false;
+      sample.compressed = false;
+      sample.convert = 1;  // signed samples (IT 2.02+)
+      sample.hasDefaultPan = false;
+      sample.defaultPan = 32;
+      sample.channels = 1;
+
+      const DecodedRun run = decodeArticulationRun(bank_, i);
+      sample.pcm = run.pcm;
+      if (run.clipped) ++tally_.samplesClipped;
+      if (sample.pcm.empty()) {
+        sample.present = false;
+        sample.lengthFrames = 0;
+        ++tally_.samplesWithoutData;
+      } else {
+        sample.lengthFrames = static_cast<std::uint32_t>(sample.pcm.size());
+        sample.looped = run.looped;
+        sample.loopBegin = run.loopBegin;
+        sample.loopEnd = run.loopEnd;
+      }
+      const play::AkaoArticulation* articulation =
+          i < bank_.articulations.size() ? &bank_.articulations[i] : nullptr;
+      sample.c5Speed = articulation != nullptr
+                           ? c5SpeedForUnity(articulation->unityKey, articulation->fineTuneCents)
+                           : 8363u;
+      articulationToSample_[i] = static_cast<int>(samples_.size()) + 1;
+      samples_.push_back(std::move(sample));
+    }
+    if (!bank_.streamedSamples.empty()) {
+      report_.diagnostics.push_back(
+          std::to_string(bank_.streamedSamples.size()) +
+          " streamed/animated bank sample(s) play in this app's player only; the export writes the sample "
+          "bytes' own static frame");
+    }
+  }
+
+  // ---- instruments: model regions/kits, or one per bank program --------------------------------
+  void buildInstruments() {
+    const std::size_t sampleCount = samples_.size();
+    if (sampleCount == 0) {
+      report_.diagnostics.push_back(
+          "no bank samples were decodable: the module is written with no samples and notes carry no "
+          "instrument column");
+      return;
+    }
+
+    const std::size_t instrumentCeiling = std::min<std::size_t>(options_.maxInstruments, 255);
+    if (model_ != nullptr && !model_->instruments.empty()) {
+      const std::size_t count = std::min(model_->instruments.size(), instrumentCeiling);
+      if (model_->instruments.size() > count) {
+        tally_.instrumentsDroppedByCeiling = static_cast<int>(model_->instruments.size() - count);
+      }
+      instruments_.reserve(count);
+      for (std::size_t i = 0; i < count; ++i) {
+        instruments_.push_back(instrumentFromModel(model_->instruments[i]));
+      }
+    } else {
+      // One IT instrument per bank program with a 1:1 keyboard map. `pitchFor`'s law plus the C5Speed
+      // derivation means written key n played on note n sounds at model key n+12's pitch, so a 1:1 map is
+      // the correct pitch relationship, not a simplification.
+      const std::size_t programCount =
+          std::min<std::size_t>(instrumentCeiling, 128);  // AKAO programs are 0..127
+      instruments_.reserve(programCount);
+      for (std::size_t program = 0; program < programCount; ++program) {
+        Instrument instrument;
+        instrument.present = true;
+        const std::size_t articulation = bank_.articulationForProgram(static_cast<std::int32_t>(program));
+        const int sampleNumber =
+            articulation < samples_.size() ? articulationToSample_[articulation] : 0;
+        for (int key = 0; key < kKeyboardKeys; ++key) {
+          instrument.keyboardNote[static_cast<std::size_t>(key)] = key;
+          instrument.keyboardSample[static_cast<std::size_t>(key)] = sampleNumber;
+        }
+        instrument.name = instrumentNameForProgram(static_cast<int>(program));
+        instrument.fadeOut = 0;
+        instrument.defaultPan = 128;
+        instrument.globalVolume = 128;
+        instruments_.push_back(std::move(instrument));
+      }
+    }
+    for (std::size_t i = 0; i < instruments_.size(); ++i) {
+      const int program = programOfInstrument(static_cast<int>(i));
+      if (program >= 0 && program <= 255 && programToInstrument_.count(program) == 0) {
+        programToInstrument_.emplace(program, static_cast<int>(i) + 1);
+      }
+    }
+  }
+
+  Instrument instrumentFromModel(const config::Instrument& source) {
+    Instrument instrument;
+    instrument.present = true;
+    instrument.name = source.name.empty() ? modelLabelForProgram(source.program) : source.name;
+    instrument.nna = 0;  // IT's default; the model has no new-note-action concept of its own
+    instrument.dct = 0;
+    instrument.dca = 0;
+    instrument.fadeOut = 0;
+    instrument.globalVolume = 128;
+    instrument.defaultPan = 128;
+    instrument.filterCutoff = 0;
+    instrument.filterResonance = 0;
+    instrument.midiChannel = clampInt(source.program / 16, 0, 15);
+    instrument.midiProgram = clampInt(source.program, 0, 127);
+    instrument.midiBank = source.generalMidiBank >= 0 ? source.generalMidiBank : 0;
+    instrument.volumeEnvelope.enabled = false;
+    instrument.panEnvelope.enabled = false;
+    instrument.pitchEnvelope.enabled = false;
+
+    const bool hasKit = !source.drumRecords.empty();
+    const bool hasRegions = !source.regions.empty();
+    for (int key = 0; key < kKeyboardKeys; ++key) {
+      const int modelKey = key + 12;  // the inverse of the note mapping (IT note n == model key n+12)
+      int sampleNumber = 0;
+      if (hasKit) {
+        // A written key's KIT RECORD is found by the model key this map entry names. The played pitch is NOT
+        // put here: the note column already carries the absolute model key, and an IT keyboard transpose on
+        // top of it would double-apply the record's pitch. So every entry is a 1:1 (note == key) map and the
+        // program column selects the sample; the pitch/transposition lives entirely in the note.
+        const config::InstrumentDrumRecord* record = source.drumRecordForKey(modelKey);
+        if (record != nullptr && record->sample >= 0) {
+          sampleNumber = sampleNumberForModelSample(record->sample);
+        }
+      } else if (hasRegions) {
+        const config::InstrumentRegion* region = source.regionForKey(modelKey);
+        if (region != nullptr && region->sample >= 0) {
+          sampleNumber = sampleNumberForModelSample(region->sample);
+        }
+      } else if (!source.samples.empty()) {
+        sampleNumber = sampleNumberForModelSample(source.samples.front());
+      }
+      instrument.keyboardNote[static_cast<std::size_t>(key)] = key;
+      instrument.keyboardSample[static_cast<std::size_t>(key)] = sampleNumber;
+    }
+    return instrument;
+  }
+
+  // ---- patterns: one placement pass over the expanded timeline ---------------------------------
+  void buildPatterns() {
+    trackCount_ = std::min<std::size_t>(timeline_.tracks.size(), static_cast<std::size_t>(kMaxChannels));
+    if (timeline_.tracks.size() > static_cast<std::size_t>(kMaxChannels)) {
+      report_.diagnostics.push_back(
+          std::to_string(timeline_.tracks.size() - static_cast<std::size_t>(kMaxChannels)) +
+          " track(s) dropped: IT has 64 pattern channels");
+    }
+    if (trackCount_ == 0) {
+      Pattern empty;
+      empty.present = false;
+      empty.rows = kDefaultRows;
+      empty.channels = 0;
+      module_.patterns.push_back(std::move(empty));
+      return;
+    }
+
+    grid_.assign(static_cast<std::size_t>(timing_.totalRows) * trackCount_, Cell{});
+    std::vector<PendingNote> pendingNotes;
+    std::vector<TrackState> states(trackCount_);
+
+    // Pass A: the note-off class hints. An instantaneous 0xB2 release at a tick is how it-import bakes a
+    // `^^^` cut; the writer emits 254 there rather than 255. It never invents 253: a fade is a baked volume
+    // ramp in the model, and the terminal event is a normal note off.
+    for (std::size_t t = 0; t < trackCount_; ++t) {
+      for (const Event& event : timeline_.tracks[t].events) {
+        if (event.opcode == 0xB2 && event.raw[0] <= 1) states[t].instantReleaseTicks.push_back(event.tick);
+      }
+    }
+    const auto hasInstantReleaseNear = [&states](std::size_t t, std::int32_t tick) {
+      for (const std::int32_t candidate : states[t].instantReleaseTicks) {
+        if (candidate >= tick - 2 && candidate <= tick + 2) return true;
+      }
+      return false;
+    };
+
+    for (std::size_t t = 0; t < trackCount_; ++t) {
+      TrackState& track = states[t];
+      const std::int32_t loopEnd = t < trackLoopEnd_.size() ? trackLoopEnd_[t] : -1;
+      const bool hasCountedLoop = t < trackCountedLoops_.size() && trackCountedLoops_[t] > 0;
+      // ONE PASS FOR A LOOPING TRACK. `buildExpandedTimeline` pads an infinite track to the song's longest
+      // track by repeating its body — including one repeat starting AT the LoopAgain tick, which lands a
+      // duplicate of the body's first event exactly on the loop end (measured: one extra note at tick 3744 on
+      // six tracks of ff6_troian, and the same +6 on smw_airship). A written module must carry the body once;
+      // `Bxx` performs the repeat. So a looping track with no counted loop inside it is walked from the MODEL
+      // events, which are already one pass, and stops at its own LoopAgain tick (inclusive — a note written on
+      // that row still sounds before the jump). A track that also carries a counted `0xC9` loop needs the
+      // expansion, and is cut one tick before its loop end instead (reported).
+      const bool onePassFromModel = loopEnd >= 0 && !hasCountedLoop && t < sequence_.tracks.size();
+      const std::vector<Event>& events =
+          onePassFromModel ? sequence_.tracks[t].events : timeline_.tracks[t].events;
+      std::int32_t trackLimit = timing_.lastTick;
+      if (loopEnd >= 0) {
+        trackLimit = onePassFromModel ? loopEnd : std::min(timing_.lastTick, loopEnd - 1);
+        if (trackLimit < 0) trackLimit = 0;
+      }
+      for (std::size_t i = 0; i < events.size(); ++i) {
+        const Event& event = events[i];
+        if (event.tick > trackLimit) {
+          ++tally_.droppedAfterEnd;
+          break;  // both event sources are tick-ordered per track
+        }
+        switch (event.opcode) {
+          case 0xA1:  // ProgramChange
+          case 0xF2:  // ProgramChangeNoAttack
+            track.program = event.operand & 0xFF;
+            break;
+          case 0xF4:  // OverlayVoiceOn: the primary program is what this writer can carry
+            track.program = event.raw[0];
+            tally(tally_.droppedControl, "overlay voice (0xF4-F7: second voice / balance)");
+            break;
+          case 0xA3:  // Volume
+            track.volume = event.operand & 0x7F;
+            placeVolumeCell(t, combinedLevel(track.volume, track.expression), event.tick);
+            break;
+          case 0xA8:  // Expression
+            track.expression = event.operand & 0x7F;
+            placeVolumeCell(t, combinedLevel(track.volume, track.expression), event.tick);
+            break;
+          case 0xA9: {  // ExpressionFade: expanded to the same linear run the Player emits
+            const int length = event.raw[0] == 0 ? 256 : static_cast<int>(event.raw[0]);
+            const int target = static_cast<int>(event.raw[1] & 0x7F);
+            placeVolumeFade(t, track, event.tick, length, target);
+            track.expression = target;
+            break;
+          }
+          case 0xAA:  // Pan
+            track.pan = event.operand & 0x7F;
+            placePanCell(t, track.pan, event.tick);
+            break;
+          case 0xAB: {  // PanFade
+            const int length = event.raw[0] == 0 ? 256 : static_cast<int>(event.raw[0]);
+            const int target = static_cast<int>(event.raw[1] & 0x7F);
+            placePanFade(t, event.tick, length, target, track.pan);
+            track.pan = target;
+            break;
+          }
+          case 0xB4:  // Vibrato: delay, rate, shape
+            if (event.raw[2] > 0) track.vibratoShape = event.raw[2];
+            track.vibratoRate = event.raw[1];
+            track.vibratoArmed = true;
+            placeLfo(t, event.tick, kEffectVibrato, track.vibratoRate, track.vibratoShape,
+                     track.vibratoDepth);
+            break;
+          case 0xB5:  // Vibrato depth
+            track.vibratoDepth = event.raw[0];
+            if (track.vibratoArmed) {
+              placeLfo(t, event.tick, kEffectVibrato, track.vibratoRate, track.vibratoShape,
+                       track.vibratoDepth);
+            }
+            break;
+          case 0xB6:  // Vibrato off
+            track.vibratoArmed = false;
+            placeLfoOff(t, event.tick, kEffectVibrato, "0xB6 vibrato off written as Hx0");
+            break;
+          case 0xB8:  // Tremolo: delay, rate, shape
+            if (event.raw[2] > 0) track.tremoloShape = event.raw[2];
+            track.tremoloRate = event.raw[1];
+            track.tremoloArmed = true;
+            placeLfo(t, event.tick, kEffectTremolo, track.tremoloRate, track.tremoloShape,
+                     track.tremoloDepth);
+            break;
+          case 0xB9:  // Tremolo depth
+            track.tremoloDepth = event.raw[0];
+            if (track.tremoloArmed) {
+              placeLfo(t, event.tick, kEffectTremolo, track.tremoloRate, track.tremoloShape,
+                       track.tremoloDepth);
+            }
+            break;
+          case 0xBA:  // Tremolo off
+            track.tremoloArmed = false;
+            placeLfoOff(t, event.tick, kEffectTremolo, "0xBA tremolo off written as Ix0");
+            break;
+          case 0xBC:  // Pan LFO: rate, shape (no delay)
+            if (event.raw[1] > 0) track.panShape = event.raw[1];
+            track.panRate = event.raw[0];
+            track.panLfoArmed = true;
+            placeLfo(t, event.tick, kEffectPanbrello, track.panRate, track.panShape, track.panDepth);
+            break;
+          case 0xBD:  // Pan LFO depth
+            track.panDepth = event.raw[0];
+            if (track.panLfoArmed) {
+              placeLfo(t, event.tick, kEffectPanbrello, track.panRate, track.panShape, track.panDepth);
+            }
+            break;
+          case 0xBE:  // Pan LFO off
+            track.panLfoArmed = false;
+            placeLfoOff(t, event.tick, kEffectPanbrello, "0xBE pan LFO off written as Yx0");
+            break;
+          // 0xCC SLUR ON / 0xCD SLUR OFF. The AKAO slur retunes the sounding voice instead of re-attacking it;
+          // the tracker equivalent is `Gxx` (tone portamento) on the target notes, so the state feeds
+          // `placeNote`, which emits `G FF` for every note after the first in the run. See docs/141 §3.7.
+          case 0xCC:  // SlurOn
+            track.slur = true;
+            track.slurNotes = 0;
+            break;
+          case 0xCD:  // SlurOff
+            if (track.slur) ++tally_.slurRuns;
+            track.slur = false;
+            track.slurNotes = 0;
+            break;
+          case 0xE8:  // Tempo: applied globally
+          case 0xC8:
+          case 0xC9:
+          case 0xCA:  // loop brackets: the loop is placed once, globally
+          case 0xA0:  // End
+            break;
+          default:
+            if (event.category == Category::Note) {
+              if (event.key >= 0) {
+                placeNote(t, track, events, i, event, pendingNotes);
+              } else {
+                tally(tally_.droppedControl, "note event with no key");
+              }
+            } else if (event.category == Category::Tie || event.category == Category::Rest ||
+                       event.category == Category::Meter) {
+              // A tie extends the previous note's sounding span (accounted by `audibleTicksOfNote`), a rest
+              // is silence, a meter marker has no IT cell.
+            } else if (event.category == Category::Control || event.category == Category::Loop ||
+                       event.category == Category::Jump || event.category == Category::Unknown) {
+              tally(tally_.droppedControl, eventClassName(event));
+            }
+            break;
+        }
+      }
+    }
+
+    // Note offs: at the end of each note that ends before the row of the next note/off on that track. The
+    // model's sounding length (`audibleTicksOfNote`: written span minus the driver's two-tick cut, plus any
+    // ties) is what a staccato part needs; a note whose end row is the next note's row needs nothing.
+    //
+    // A SLUR RUN HAS NO NOTE OFFS BETWEEN ITS NOTES: the AKAO slur keeps the voice sounding and retunes it, so
+    // the written `G FF` glides must not be cut by a `===` a couple of ticks before the target. The LAST note
+    // of the run still gets its normal off (a slur does not make a note infinite), identified by the next
+    // note on that track not being slurred or starting more than a couple of ticks later.
+    if (options_.writeNoteOffs) {
+      for (std::size_t i = 0; i < pendingNotes.size(); ++i) {
+        const PendingNote& note = pendingNotes[i];
+        if (note.endTick <= note.tick) continue;
+        const int endRow = rowForPlacement(note.endTick);
+        if (endRow <= note.row || endRow >= timing_.totalRows) continue;
+        Cell& cell = grid_[cellIndex(note.track, endRow)];
+        if (cell.note != kNone) continue;
+        bool midSlur = false;
+        if (note.slurred && i + 1 < pendingNotes.size() && pendingNotes[i + 1].track == note.track &&
+            pendingNotes[i + 1].slurred && pendingNotes[i + 1].tick <= note.endTick + 4) {
+          midSlur = true;
+        }
+        if (midSlur) continue;
+        const bool cut = hasInstantReleaseNear(note.track, note.endTick);
+        cell.note = cut ? static_cast<std::int16_t>(kNoteCut) : static_cast<std::int16_t>(kNoteOff);
+        ++tally_.noteOffs;
+        if (cut) ++tally_.cuts;
+      }
+    }
+
+    // Tempo changes: the header tempo covers tick 0, every later point becomes a Txx cell on a free channel.
+    int previousTempo = report_.initialTempo;
+    for (const TempoPoint& point : tempoMap_) {
+      if (point.tick <= 0) continue;
+      const int row = rowForPlacement(point.tick);
+      if (row >= timing_.totalRows) continue;
+      const int tempo = itTempoForBpm(point.bpm, timing_.ppqn, timing_.tickScale);
+      if (tempo == previousTempo) continue;
+      const double exact =
+          static_cast<double>(timing_.ppqn) * point.bpm / (24.0 * static_cast<double>(timing_.tickScale));
+      if (std::fabs(exact - static_cast<double>(tempo)) > 0.5) ++tally_.tempoRounded;
+      if (exact > static_cast<double>(kMaxItTempo) || exact < static_cast<double>(kMinItTempo)) {
+        ++tally_.tempoClamped;
+      }
+      bool placed = false;
+      for (std::size_t channel = 0; channel < trackCount_; ++channel) {
+        Cell& cell = grid_[cellIndex(channel, row)];
+        if (cell.effect == kNone) {
+          cell.effect = static_cast<std::int16_t>(kEffectTempo);
+          cell.param = static_cast<std::uint8_t>(tempo);
+          placed = true;
+          break;
+        }
+      }
+      if (placed) {
+        ++tally_.tempoChanges;
+        previousTempo = tempo;
+      } else {
+        ++tally_.tempoPlacementFailures;
+      }
+    }
+
+    // THE LOOP JUMP. Bxx = position jump to the order of the loop start; Cxx = the row inside that pattern
+    // when the loop does not start on a pattern boundary. Two channels are used when both are needed.
+    if (hasLoop_) {
+      const int loopStartRow = rowForPlacement(loopRegion_.startTick);
+      const int loopEndRow = rowForPlacement(loopRegion_.endTick);
+      if (loopStartRow >= 0 && loopEndRow < timing_.totalRows && loopStartRow < loopEndRow) {
+        const int destinationOrder = loopStartRow / timing_.rowsPerPattern;
+        const int destinationRow = loopStartRow % timing_.rowsPerPattern;
+        bool placedOrder = false;
+        for (std::size_t channel = 0; channel < trackCount_; ++channel) {
+          Cell& cell = grid_[cellIndex(channel, loopEndRow)];
+          if (cell.effect != kNone) continue;
+          cell.effect = static_cast<std::int16_t>(kEffectJump);
+          cell.param = static_cast<std::uint8_t>(destinationOrder & 0xFF);
+          placedOrder = true;
+          break;
+        }
+        bool placedRow = destinationRow == 0;
+        if (placedOrder && destinationRow != 0) {
+          for (std::size_t channel = 0; channel < trackCount_; ++channel) {
+            Cell& cell = grid_[cellIndex(channel, loopEndRow)];
+            if (cell.effect != kNone) continue;
+            cell.effect = static_cast<std::int16_t>(kEffectBreak);
+            cell.param = static_cast<std::uint8_t>(destinationRow & 0xFF);
+            placedRow = true;
+            break;
+          }
+        }
+        if (placedOrder && placedRow) {
+          report_.looped = true;
+          report_.loopRow = loopEndRow;
+        } else {
+          report_.diagnostics.push_back(
+              "the song loop could not be placed: no free effect column at the loop row");
+        }
+      } else {
+        report_.diagnostics.push_back(
+            "the song loop's rows are outside the written timeline; the export plays once and stops");
+      }
+    }
+
+    // Pack the grid into patterns. The last pattern carries only the rows that exist.
+    const int patternCount = (timing_.totalRows + timing_.rowsPerPattern - 1) / timing_.rowsPerPattern;
+    module_.patterns.reserve(static_cast<std::size_t>(patternCount));
+    for (int p = 0; p < patternCount; ++p) {
+      const int firstRow = p * timing_.rowsPerPattern;
+      const int rows = std::min(timing_.rowsPerPattern, timing_.totalRows - firstRow);
+      Pattern pattern;
+      pattern.present = false;
+      pattern.rows = rows;
+      pattern.channels = 0;
+      pattern.rowsData.resize(static_cast<std::size_t>(rows));
+      for (int r = 0; r < rows; ++r) {
+        Row& row = pattern.rowsData[static_cast<std::size_t>(r)];
+        row.cells.resize(trackCount_);
+        bool any = false;
+        for (std::size_t channel = 0; channel < trackCount_; ++channel) {
+          const Cell& source = grid_[cellIndex(channel, firstRow + r)];
+          row.cells[channel] = source;
+          if (!source.empty()) any = true;
+        }
+        while (!row.cells.empty() && row.cells.back().empty()) row.cells.pop_back();
+        if (any) pattern.present = true;
+      }
+      int channels = 0;
+      for (const Row& row : pattern.rowsData) {
+        channels = std::max(channels, static_cast<int>(row.cells.size()));
+      }
+      for (Row& row : pattern.rowsData) row.cells.resize(static_cast<std::size_t>(channels));
+      pattern.channels = channels;
+      module_.patterns.push_back(std::move(pattern));
+    }
+    report_.patternCount = static_cast<int>(module_.patterns.size());
+    report_.orderCount = report_.patternCount + 1;
+
+    // Cell census from the final pattern data (the authoritative numbers).
+    std::int64_t effectCells = 0;
+    std::int64_t lfoCells = 0;
+    for (const Pattern& pattern : module_.patterns) {
+      for (const Row& row : pattern.rowsData) {
+        for (const Cell& cell : row.cells) {
+          if (cell.effect == kNone) continue;
+          ++effectCells;
+          if (cell.effect == kEffectVibrato || cell.effect == kEffectTremolo ||
+              cell.effect == kEffectPanbrello) {
+            ++lfoCells;
+          }
+        }
+      }
+    }
+    report_.effectCells = effectCells;
+    report_.lfoCells = lfoCells;
+  }
+
+  // ---- helpers used by the placement pass -------------------------------------------------------
+
+  [[nodiscard]] std::size_t cellIndex(std::size_t track, int row) const noexcept {
+    return static_cast<std::size_t>(row) * trackCount_ + track;
+  }
+
+  // Every placement goes through this so the report's quantisation error is the worst error over the
+  // events that were actually written, not an estimate.
+  int rowForPlacement(std::int32_t tick) {
+    const int row = timing_.rowFor(tick);
+    const int error = timing_.errorFor(tick);
+    if (error > worstError_) worstError_ = error;
+    if (row >= timing_.totalRows && tick <= timing_.lastTick) ++tally_.droppedByBudget;
+    return row;
+  }
+
+  [[nodiscard]] static int combinedLevel(int volume, int expression) noexcept {
+    return (volume * expression + 63) / 127;  // 0..127, the Player's volume x expression law
+  }
+  [[nodiscard]] static int levelToItVolume(int level127) noexcept {
+    return clampInt((level127 * 64 + 63) / 127, 0, 64);
+  }
+
+  void placeVolumeCell(std::size_t track, int level127, std::int32_t tick) {
+    const int row = rowForPlacement(tick);
+    if (row < 0 || row >= timing_.totalRows) return;
+    Cell& cell = grid_[cellIndex(track, row)];
+    cell.volume = static_cast<std::int16_t>(levelToItVolume(level127));
+    ++tally_.volumeCells;
+  }
+
+  // 0xA9 ExpressionFade: the Player emits `steps = clamp(length,1,64)` instantaneous values. Writing one Set
+  // Volume cell per ROW the fade covers is the same ramp at the module's own resolution.
+  void placeVolumeFade(std::size_t track, const TrackState& state, std::int32_t tick, int length,
+                       int target) {
+    const int steps = clampInt(length, 1, 64);
+    const int startRow = rowForPlacement(tick);
+    const int endRow = rowForPlacement(tick + length);
+    for (int row = startRow + 1; row <= endRow && row < timing_.totalRows; ++row) {
+      const std::int32_t rowTick = static_cast<std::int32_t>(row) * timing_.rowTicks;
+      int step = static_cast<int>((static_cast<std::int64_t>(rowTick - tick) * steps) /
+                                  static_cast<std::int64_t>(length));
+      step = clampInt(step, 0, steps);
+      const int expression = state.expression + (target - state.expression) * step / steps;
+      placeVolumeCell(track, combinedLevel(state.volume, expression), rowTick);
+    }
+  }
+
+  void placePanCell(std::size_t track, int pan127, std::int32_t tick) {
+    const int row = rowForPlacement(tick);
+    if (row < 0 || row >= timing_.totalRows) return;
+    // IT's Xxx is 0..255 with centre at 128; the model's pan is 0..127 with centre at 64, so x2 is the exact
+    // linear map and centre lands on centre.
+    const int itPan = clampInt(pan127 * 2, 0, 255);
+    Cell& cell = grid_[cellIndex(track, row)];
+    if (cell.effect == kNone || cell.effect == static_cast<std::int16_t>(kEffectPan)) {
+      cell.effect = static_cast<std::int16_t>(kEffectPan);
+      cell.param = static_cast<std::uint8_t>(itPan);
+      ++tally_.panCells;
+      return;
+    }
+    if (cell.volume == kNone) {
+      // IT's volume-column pan: 128..192 maps 0..64 (centre 160). Fallback for a taken effect column.
+      const int volumePan = clampInt((pan127 * 64 + 63) / 127, 0, 64);
+      cell.volume = static_cast<std::int16_t>(128 + volumePan);
+      ++tally_.panCells;
+      return;
+    }
+    ++tally_.effectColumnConflicts;
+  }
+
+  void placePanFade(std::size_t track, std::int32_t tick, int length, int target, int startPan) {
+    const int startRow = rowForPlacement(tick);
+    const int endRow = rowForPlacement(tick + length);
+    for (int row = startRow + 1; row <= endRow && row < timing_.totalRows; ++row) {
+      const std::int32_t rowTick = static_cast<std::int32_t>(row) * timing_.rowTicks;
+      int step = static_cast<int>((static_cast<std::int64_t>(rowTick - tick) * 64) /
+                                  static_cast<std::int64_t>(length));
+      step = clampInt(step, 0, 64);
+      placePanCell(track, startPan + (target - startPan) * step / 64, rowTick);
+    }
+  }
+
+  // The AKAO LFO rate operand is converted through the tree's own `lfoRateHzForCode` and then into IT's Hxy
+  // speed. IT's vibrato position advances by speed*4 in a 256-entry table per tick, so one cycle is
+  // 64/speed ticks and speed = hz * 64 * secondsPerTick. THE DEPTH IS NOT EXACT: the AKAO depth is a driver
+  // register quantity and IT's field is 0..15, so the linear rescale is reported, never claimed exact.
+  void placeLfo(std::size_t track, std::int32_t tick, std::uint8_t effect, int rate, int shape,
+                int depth) {
+    const int row = rowForPlacement(tick);
+    if (row < 0 || row >= timing_.totalRows) return;
+    const double hz = play::lfoRateHzForCode(rate, shape);
+    const double secondsPerTick = 2.5 / static_cast<double>(itTempoAt(tick));
+    const int speed = clampInt(static_cast<int>(std::lround(hz * 64.0 * secondsPerTick)), 1, 15);
+    const int scaledDepth = depth <= 0 ? 0 : clampInt((depth * 15 + 63) / 127, 1, 15);
+    Cell& cell = grid_[cellIndex(track, row)];
+    const std::uint8_t param =
+        static_cast<std::uint8_t>((clampInt(speed, 0, 15) << 4) | clampInt(scaledDepth, 0, 15));
+    if (cell.effect == kNone || cell.effect == static_cast<std::int16_t>(effect)) {
+      cell.effect = static_cast<std::int16_t>(effect);
+      cell.param = param;
+    } else {
+      ++tally_.effectColumnConflicts;
+    }
+  }
+
+  void placeLfoOff(std::size_t track, std::int32_t tick, std::uint8_t effect, const char* note) {
+    const int row = rowForPlacement(tick);
+    if (row < 0 || row >= timing_.totalRows) return;
+    Cell& cell = grid_[cellIndex(track, row)];
+    if (cell.effect == kNone || cell.effect == static_cast<std::int16_t>(effect)) {
+      cell.effect = static_cast<std::int16_t>(effect);
+      cell.param = 0;  // y = 0: no depth, which is IT's "off" for H/I/Y
+      if (cell.effect == static_cast<std::int16_t>(effect)) {
+        // counted below; nothing else to do
+      }
+    } else {
+      ++tally_.effectColumnConflicts;
+    }
+    (void)note;
+  }
+
+  [[nodiscard]] int itTempoAt(std::int32_t tick) const {
+    int tempo = report_.initialTempo;
+    for (const TempoPoint& point : tempoMap_) {
+      if (point.tick <= tick) {
+        tempo = itTempoForBpm(point.bpm, timing_.ppqn, timing_.tickScale);
+      } else {
+        break;
+      }
+    }
+    return tempo > 0 ? tempo : 125;
+  }
+
+  void placeNote(std::size_t track, TrackState& state, const std::vector<Event>& events,
+                 std::size_t eventIndex, const Event& event, std::vector<PendingNote>& pending) {
+    const int row = rowForPlacement(event.tick);
+    if (row < 0 || row >= timing_.totalRows) return;
+    // The IT-note mapping is it_bank.h's law (IT note + kItNoteModelKeyOffset == model key); the clamp is
+    // the pattern cell's 0..119 space, and a model key outside it is counted rather than silently dropped.
+    const int rawNote = itNoteForModelKey(event.key);
+    const int clampedKey = clampInt(rawNote, kNoteMin, kNoteMax);
+    if (clampedKey != rawNote) ++tally_.keysClamped;
+
+    Cell& cell = grid_[cellIndex(track, row)];
+    if (cell.note != kNone) ++tally_.rowCollisions;  // quantisation put two notes on one row/channel
+    cell.note = static_cast<std::int16_t>(clampedKey);
+
+    // A NOTE INSIDE A 0xCC SLUR RUN IS A GLIDE TARGET, NOT A RE-ATTACK. The first note of the run attacks
+    // normally; every later one becomes `G FF` (tone portamento to the target at IT's fastest slide) with NO
+    // instrument column, so the sounding sample keeps running into the new pitch — the AKAO slur's behaviour.
+    // A program change inside the run cannot glide (the sample must change), so that note re-attacks and the
+    // approximation is counted rather than hidden.
+    const bool glideTarget = state.slur && state.slurNotes > 0;
+    const bool glideKeepsSample = glideTarget && state.lastNoteProgram == state.program;
+    if (glideKeepsSample) {
+      if (putEffectCell(track, row, kEffectGlide, 0xFF)) {
+        ++tally_.glideCells;
+      } else {
+        ++tally_.glideApproximations;  // the row's effect column carries something else; the note re-attacks
+      }
+    } else {
+      if (glideTarget) ++tally_.glideApproximations;
+      const int instrument = instrumentForStreamNote(state.program, clampedKey);
+      if (instrument > 0) {
+        cell.instrument = static_cast<std::int16_t>(instrument);
+      } else {
+        ++tally_.notesWithoutInstrument;
+      }
+    }
+    if (state.slur) ++state.slurNotes;
+    state.lastNoteProgram = state.program;
+
+    // THE TWO CONCEPTS THE MODEL KEEPS APART, AND IT'S VOLUME COLUMN DOES NOT.
+    //
+    // `NoteVelocities` is the editor's per-note velocity (a side table, no sequence byte). `0xA3`/`0xA8`
+    // Level is the sequence's own amplitude automation. IT has ONE volume-column byte and its tracker
+    // semantics are "the note's volume", which an importer reasonably reads as BOTH the note's level and its
+    // per-note velocity (it_import does: Set Volume -> noteVolume AND -> NoteVelocities). Folding the level
+    // into that byte turns baked envelope/amplitude automation into velocity entries on re-import — measured
+    // on the corpus: ff6_troian 312 -> 699, smw_airship 253 -> 1375, turittl 2943 -> 4809.
+    //
+    // So when the caller supplies the velocity table, the note row's volume column carries ONLY the
+    // velocity: `round(velocity * 64 / 127)`, empty when the velocity is the default 127 (IT then keeps the
+    // instrument's default, which is the model's neutral level for such a note). The sequence's level
+    // automation is still written as Set Volume cells at its OWN ticks (see placeVolumeCell), so the two
+    // directions stay separate; for an IT-imported model they are two views of the same original byte and
+    // the round trip is exact.
+    if (velocities_ != nullptr) {
+      const int velocity = clampInt(
+          velocities_->get(static_cast<std::uint8_t>(track), event.offset), 1,
+          edit::NoteVelocities::kMax);
+      if (velocity != edit::NoteVelocities::kDefault) {
+        // Inverse of it_import's velocityForVolumeColumn (0..64 -> 1..127) so the table survives the trip.
+        cell.volume = static_cast<std::int16_t>(levelToItVolume(velocity));
+        ++tally_.velocitiesFolded;
+      } else {
+        // A default-velocity note carries no volume cell. Clear any level-automation cell a same-tick 0xA3
+        // placed here, so automation can never be misread as this note's velocity.
+        cell.volume = kNone;
+      }
+    } else {
+      // No velocity table: this is the FF7-shaped export, where the model's effective level (Volume x
+      // Expression) is the only per-note amplitude there is. It goes on the note row because IT's own
+      // channel-volume state does not survive an instrument change (the importer's installInstrument resets it
+      // to the sample default), so a preceding automation row could not carry it into the note.
+      cell.volume = static_cast<std::int16_t>(
+          levelToItVolume(combinedLevel(state.volume, state.expression)));
+    }
+    ++tally_.notes;
+
+    PendingNote note;
+    note.track = track;
+    note.row = row;
+    note.tick = event.tick;
+    note.slurred = state.slur;
+    const std::int32_t audible = codec::akao::audibleTicksOfNote(events, eventIndex);
+    note.endTick = event.tick + std::max<std::int32_t>(audible, 1);
+    pending.push_back(note);
+  }
+
+  // Put one effect byte in a row's effect column, with no fallback: used where losing the cell would change
+  // the meaning (the slur glide) rather than where a second-best column exists (pan).
+  bool putEffectCell(std::size_t track, int row, std::uint8_t effect, std::uint8_t param) {
+    Cell& cell = grid_[cellIndex(track, row)];
+    if (cell.effect != kNone && cell.effect != static_cast<std::int16_t>(effect)) return false;
+    cell.effect = static_cast<std::int16_t>(effect);
+    cell.param = param;
+    return true;
+  }
+
+  // ---- names and mappings ------------------------------------------------------------------------
+
+  [[nodiscard]] std::string sampleNameFor(std::size_t articulation) const {
+    // `config::Sample::id` is the BANK ARTICULATION the slot produced (-1 for a slot with no PCM), not the
+    // slot's position: it_bank builds one config::Sample per module sample SLOT and the articulation is a
+    // subset. The name therefore has to be looked up by id, never by list position.
+    if (model_ != nullptr) {
+      for (const config::Sample& sample : model_->samples) {
+        if (sample.id != static_cast<int>(articulation)) continue;
+        if (!sample.name.empty()) return sample.name;
+        break;
+      }
+    }
+    const std::string bankName = bank_.nameForArticulation(articulation);
+    if (!bankName.empty()) return bankName;
+    return "Sample " + std::to_string(articulation + 1);
+  }
+
+  [[nodiscard]] std::string instrumentNameForProgram(int program) const {
+    const std::size_t articulation = bank_.articulationForProgram(program);
+    const std::string bankName = bank_.nameForArticulation(articulation);
+    if (!bankName.empty()) return bankName;
+    return "Program " + std::to_string(program);
+  }
+
+  [[nodiscard]] std::string modelLabelForProgram(int program) const {
+    return model_ != nullptr ? model_->labelForProgram(program) : ("Program " + std::to_string(program));
+  }
+
+  [[nodiscard]] int sampleNumberForModelSample(int sampleId) const {
+    // THE SAMPLE-ID LAW, and getting it wrong cost 77 notes in the corpus. `config::Sample::id` is the BANK
+    // ARTICULATION index (`it_bank.cpp`: `row.id = build.ok ? build.articulation : -1`), NOT the model
+    // sample-list position: it_bank emits one config::Sample per module sample SLOT, and only the slots with
+    // PCM become articulations. The writer emits one IT sample per articulation in articulation order, so an
+    // id maps to written sample number id+1. Mapping by list position instead put an articulation's id onto a
+    // slot number past the written sample count; the header then clamped the keyboard sample to 0 and the
+    // importer correctly dropped every note that landed on such a key.
+    if (sampleId < 0) return 0;
+    if (static_cast<std::size_t>(sampleId) < samples_.size()) return sampleId + 1;
+    return 0;
+  }
+
+  [[nodiscard]] int instrumentForProgram(int program) const {
+    const auto found = programToInstrument_.find(program);
+    if (found != programToInstrument_.end()) return found->second;
+    if (program >= 0 && static_cast<std::size_t>(program) < instruments_.size()) {
+      return program + 1;
+    }
+    return 0;
+  }
+
+  // THE NOTE'S INSTRUMENT: chosen so the written stream sounds the articulation the model's PROGRAM selects.
+  //
+  // The canonical model's only per-note sound selector is the 0xA1 program, and `AkaoBank::articulationForProgram`
+  // is what every Player path resolves it through. The IT import agrees: it emits a program per note and the
+  // bank's programMap is 1:1 with the articulation ladder. An IT instrument, by contrast, is a source KEYBOARD
+  // MAP — it can transpose, split by key and assign many samples — and that map cannot be inverted from the
+  // canonical model: the model keeps the note's ABSOLUTE key and the program, and `InstrumentRegion` has no
+  // transposition field (`it_bank.h` documents that the authoritative played pitch lives in ItInstrumentInfo,
+  // which the model does not carry). Measured on turittl: a transposing source map made 77 notes land on a
+  // written key that the rebuilt region map does not cover; the keyboard sample became 0 and the importer
+  // correctly dropped them.
+  //
+  // So the writer PREFERS the model's own instrument (name/keyboard map preserved) and proves its entry for
+  // this written key names the right sample; an unassigned key is filled in (a transposed map's blank), and a
+  // CONFLICTING entry (the same instrument+key needed for two different samples by two programs) falls back to
+  // a synthesised 1:1 instrument for that articulation. The result is always the right sample at the right
+  // absolute pitch, and the model's instrument list/count survives wherever the source map allowed it.
+  int instrumentForStreamNote(int program, int writtenNote) {
+    if (writtenNote < 0 || writtenNote > kNoteMax) return instrumentForProgram(program);
+    if (bank_.articulations.empty() || samples_.empty()) return instrumentForProgram(program);
+    const std::size_t articulation = bank_.articulationForProgram(program);
+    if (articulation >= samples_.size()) return instrumentForProgram(program);
+    const int targetSample = articulationToSample_[articulation];
+    if (targetSample <= 0) return instrumentForProgram(program);
+    const auto key = static_cast<std::size_t>(writtenNote);
+
+    const int candidate = instrumentForProgram(program);
+    if (candidate >= 1 && candidate <= static_cast<int>(instruments_.size())) {
+      Instrument& map = instruments_[static_cast<std::size_t>(candidate - 1)];
+      if (map.keyboardSample[key] == targetSample && map.keyboardNote[key] == writtenNote) return candidate;
+      if (map.keyboardSample[key] == 0) {
+        map.keyboardSample[key] = targetSample;
+        map.keyboardNote[key] = writtenNote;
+        ++tally_.keyboardRemaps;
+        return candidate;
+      }
+    }
+    for (std::size_t i = 0; i < instruments_.size(); ++i) {
+      if (instruments_[i].keyboardSample[key] == targetSample &&
+          instruments_[i].keyboardNote[key] == writtenNote) {
+        return static_cast<int>(i) + 1;
+      }
+    }
+    const auto existing = fallbackInstrumentBySample_.find(targetSample);
+    if (existing != fallbackInstrumentBySample_.end()) return existing->second;
+    if (instruments_.size() >= 255) {
+      ++tally_.notesWithoutInstrument;
+      return 0;
+    }
+    Instrument fallback;
+    fallback.present = true;
+    fallback.name = "Articulation " + std::to_string(articulation + 1);
+    fallback.globalVolume = 128;
+    fallback.defaultPan = 128;
+    for (int k = 0; k < kKeyboardKeys; ++k) {
+      fallback.keyboardNote[static_cast<std::size_t>(k)] = k;
+      fallback.keyboardSample[static_cast<std::size_t>(k)] = targetSample;
+    }
+    const int number = static_cast<int>(instruments_.size()) + 1;
+    instruments_.push_back(std::move(fallback));
+    fallbackInstrumentBySample_.emplace(targetSample, number);
+    ++tally_.fallbackInstruments;
+    return number;
+  }
+
+  [[nodiscard]] int programOfInstrument(int index) const {
+    if (model_ != nullptr && index >= 0 && static_cast<std::size_t>(index) < model_->instruments.size()) {
+      return model_->instruments[static_cast<std::size_t>(index)].program;
+    }
+    return index;  // the one-per-program fallback: instrument i is program i
+  }
+
+  // ---- header, diagnostics ----------------------------------------------------------------------
+
+  void finaliseHeader() {
+    Header& header = module_.header;
+    header.songName = options_.songName;
+    header.message = options_.message;
+    header.hasMessage = !options_.message.empty();
+    header.hasMidiConfig = false;
+    header.createdWithVersion = 0x0214;
+    header.compatibleWithVersion = 0x0214;
+    header.globalVolume = 128;
+    header.mixVolume = 48;
+    header.initialSpeed = timing_.speed;
+    header.initialTempo = report_.initialTempo;
+    header.separation = 128;
+    header.pitchWheelDepth = 0;
+    header.highlightMinor = 4;
+    header.highlightMajor = 16;
+    header.useInstruments = !instruments_.empty();
+    header.stereo = true;
+    header.linearSlides = true;
+    header.oldEffects = false;
+    header.linkEffectMemory = false;
+    header.midiPitchControllers = false;
+    header.flags = static_cast<std::uint16_t>(
+        (header.stereo ? 0x01u : 0u) | (header.useInstruments ? 0x04u : 0u) |
+        (header.linearSlides ? 0x08u : 0u) | (header.oldEffects ? 0x10u : 0u) |
+        (header.linkEffectMemory ? 0x20u : 0u) | (header.midiPitchControllers ? 0x40u : 0u));
+    header.special = static_cast<std::uint16_t>(header.hasMessage ? 0x01u : 0u);
+    header.channelPan.fill(32);
+    header.channelVolume.fill(64);
+    header.channelMuted.fill(false);
+
+    module_.orders.clear();
+    module_.orders.reserve(module_.patterns.size() + 1);
+    for (std::size_t i = 0; i < module_.patterns.size(); ++i) {
+      module_.orders.push_back(static_cast<std::uint8_t>(i));
+    }
+    module_.orders.push_back(kOrderEnd);
+    header.orderCount = static_cast<int>(module_.orders.size());
+    header.patternCount = static_cast<int>(module_.patterns.size());
+    header.instrumentCount = static_cast<int>(instruments_.size());
+    header.sampleCount = static_cast<int>(samples_.size());
+
+    module_.instruments = std::move(instruments_);
+    module_.samples = std::move(samples_);
+
+    report_.quantiseErrorTicks = worstError_;
+    report_.quantiseErrorMs = static_cast<double>(worstError_) * 60000.0 /
+                              (report_.initialBpm * static_cast<double>(timing_.ppqn));
+    report_.instrumentCount = static_cast<int>(module_.instruments.size());
+    report_.sampleCount = 0;
+    std::size_t dataBytes = 0;
+    for (const Sample& sample : module_.samples) {
+      if (!sample.pcm.empty()) {
+        ++report_.sampleCount;
+        dataBytes += sample.pcm.size() * sizeof(std::int16_t);
+      }
+    }
+    report_.sampleDataBytes = dataBytes;
+    report_.noteCells = tally_.notes;
+    report_.noteOffCells = tally_.noteOffs;
+    report_.volumeCells = tally_.volumeCells;
+    report_.panCells = tally_.panCells;
+    report_.velocitiesFolded = tally_.velocitiesFolded;
+    report_.tempoChanges = tally_.tempoChanges;
+  }
+
+  void renderDiagnostics() {
+    auto add = [this](std::string text) { report_.diagnostics.push_back(std::move(text)); };
+    for (const auto& [name, count] : tally_.droppedControl) {
+      add(std::to_string(count) + " control event(s) with no IT equivalent dropped: " + name);
+    }
+    if (tally_.keysClamped > 0) {
+      add(std::to_string(tally_.keysClamped) + " note key(s) clamped into IT's C-0..B-9 range");
+    }
+    if (tally_.rowCollisions > 0) {
+      add(std::to_string(tally_.rowCollisions) +
+          " note(s) shared a row/channel after quantisation; the later note was kept");
+    }
+    if (tally_.droppedAfterEnd > 0) {
+      add(std::to_string(tally_.droppedAfterEnd) +
+          " event(s) beyond the song's music end dropped (infinite-loop padding)");
+    }
+    if (tally_.droppedByBudget > 0) {
+      add(std::to_string(tally_.droppedByBudget) +
+          " event tick(s) fell past the last written row (the song was truncated)");
+    }
+    if (tally_.notesWithoutInstrument > 0) {
+      add(std::to_string(tally_.notesWithoutInstrument) +
+          " note(s) carry no instrument column (no program mapping to a written instrument)");
+    }
+    if (tally_.effectColumnConflicts > 0) {
+      add(std::to_string(tally_.effectColumnConflicts) +
+          " effect cell(s) shared a row with another effect; one was dropped or moved to the volume column");
+    }
+    if (tally_.tempoPlacementFailures > 0) {
+      add(std::to_string(tally_.tempoPlacementFailures) +
+          " tempo change(s) could not be placed (no free effect column on that row)");
+    }
+    if (tally_.tempoRounded > 0) {
+      add(std::to_string(tally_.tempoRounded) +
+          " tempo change(s) rounded to IT's whole-number tempo field");
+    }
+    if (tally_.tempoClamped > 0) {
+      add(std::to_string(tally_.tempoClamped) +
+          " tempo change(s) clamped into IT's 32..255 range (the model's BPM is outside it)");
+    }
+    if (tally_.velocitiesFolded > 0) {
+      add(std::to_string(tally_.velocitiesFolded) +
+          " per-note velocity value(s) folded into the note row's Set Volume cell");
+    }
+    if (tally_.cuts > 0) {
+      add(std::to_string(tally_.cuts) +
+          " note(s) ended by an instantaneous-release command written as `^^^` (cut) rather than `===`");
+    }
+    if (tally_.samplesWithoutData > 0) {
+      add(std::to_string(tally_.samplesWithoutData) + " articulation(s) had no decodable PSX ADPCM run");
+    }
+    if (tally_.samplesClipped > 0) {
+      add(std::to_string(tally_.samplesClipped) + " sample(s) clipped at the writer's sample-length ceiling");
+    }
+    if (tally_.samplesDroppedByCeiling > 0) {
+      add(std::to_string(tally_.samplesDroppedByCeiling) +
+          " articulation(s) beyond the 255 usable IT sample numbers were not written");
+    }
+    if (tally_.instrumentsDroppedByCeiling > 0) {
+      add(std::to_string(tally_.instrumentsDroppedByCeiling) +
+          " instrument(s) beyond IT's 255 were not written");
+    }
+    if (tally_.modelSampleUnresolved > 0) {
+      add(std::to_string(tally_.modelSampleUnresolved) +
+          " instrument region/record sample id(s) had no IT sample number and left the key unmapped");
+    }
+    if (tally_.keyboardRemaps > 0) {
+      add(std::to_string(tally_.keyboardRemaps) +
+          " instrument keyboard-map entr(ies) filled in: the source map left that written key unassigned "
+          "and the note's program names a sample, so the key was mapped 1:1 to that sample");
+    }
+    if (tally_.fallbackInstruments > 0) {
+      add(std::to_string(tally_.fallbackInstruments) +
+          " 1:1 instrument(s) appended after the model's instruments: two programs need different samples at "
+          "one written key of the same model instrument, which a single keyboard map cannot express");
+    }
+    if (tally_.glideCells > 0) {
+      add(std::to_string(tally_.glideCells) +
+          " slur target note(s) written as `G FF` with no instrument column (0xCC/0xCD slur run: the sounding "
+          "sample glides to the new pitch instead of re-attacking)");
+    }
+    if (tally_.glideApproximations > 0) {
+      add(std::to_string(tally_.glideApproximations) +
+          " slur target(s) could not glide (program change inside the run, or the effect column was taken); "
+          "those notes re-attack — an approximation");
+    }
+    if (report_.lfoCells > 0) {
+      add(std::to_string(report_.lfoCells) +
+          " vibrato/tremolo/pan-LFO cell(s) written as Hxy/Ixy/Yxy: the AKAO driver's own LFO waveforms are "
+          "approximated by IT's sine, the rate is converted through lfoRateForCode and the depth linearly "
+          "rescaled to IT's 0..15 field — audible, not sample-exact");
+    }
+    add("envelopes: OFF in every instrument. The canonical model bakes envelope behaviour into its event "
+        "stream (0xAD-0xB3, 0xA9 ramps), so the writer does not invent an envelope");
+    if (!module_.samples.empty()) {
+      add("samples: uncompressed signed 16-bit PCM, mono, decoded from each articulation's PSX ADPCM run");
+    }
+  }
+
+  // ---- state -------------------------------------------------------------------------------------
+  const Sequence& sequence_;
+  const play::AkaoBank& bank_;
+  const config::InstrumentModel* model_ = nullptr;
+  const edit::NoteVelocities* velocities_ = nullptr;
+  const WriteOptions& options_;
+  ExportReport& report_;
+
+  play::ExpandedTimeline timeline_;
+  Timing timing_;
+  std::vector<TempoPoint> tempoMap_;
+  edit::LoopRegion loopRegion_{};
+  bool hasLoop_ = false;
+
+  Module module_;
+  std::vector<Sample> samples_;
+  std::vector<Instrument> instruments_;
+  std::vector<int> articulationToSample_;
+  std::map<int, int> programToInstrument_;
+  std::map<int, int> fallbackInstrumentBySample_;  // written sample number -> appended 1:1 instrument
+  std::vector<Cell> grid_;
+  std::vector<std::int32_t> trackLoopEnd_;  // per track: its own 0xCA tick, -1 when it does not loop
+  std::vector<int> trackCountedLoops_;      // per track: counted 0xC9 regions (need the expansion)
+  std::size_t trackCount_ = 0;
+  int worstError_ = 0;
+  BuildTally tally_;
+};
+
+// =============================================================================
+// THE CONTAINER SERIALISER (stage 2)
+// =============================================================================
+//
+// Layout, in the order IT writes it (and pyIT mirrors):
+//
+//   192-byte file header
+//   order list (ordNum bytes)
+//   instrument parapointers (insNum * 4)
+//   sample-header parapointers (smpNum * 4)
+//   pattern parapointers (patNum * 4)
+//   song message, when the special bit says one is attached
+//   patterns, each an 8-byte header + packed cells
+//   sample headers (80 bytes each)
+//   instrument headers (554 bytes each)
+//   sample data (PCM)
+//
+// Every offset is absolute from the first byte of the file, so the whole layout is computed before a
+// single byte is written.
+
+struct SampleWrite {
+  std::string name;
+  std::string filename;
+  std::uint32_t lengthFrames = 0;
+  std::uint32_t loopBegin = 0;
+  std::uint32_t loopEnd = 0;
+  std::uint32_t c5Speed = 8363;
+  std::uint32_t sustainBegin = 0;
+  std::uint32_t sustainEnd = 0;
+  int globalVolume = 64;
+  int volume = 64;
+  int defaultPanByte = 0;
+  bool present = false;
+  bool sixteenBit = true;
+  bool stereo = false;
+  bool looped = false;
+  bool sustainLooped = false;
+  bool pingPongLoop = false;
+  bool pingPongSustain = false;
+  int vibratoSpeed = 0;
+  int vibratoDepth = 0;
+  int vibratoSweep = 0;
+  int vibratoWaveform = 0;
+  std::uint32_t dataBytes = 0;
+  std::size_t sourceIndex = 0;
+};
+
+std::uint8_t sampleFlagsByte(const SampleWrite& sample) {
+  std::uint8_t flags = 0;
+  if (sample.present) flags |= 0x01;
+  if (sample.present && sample.sixteenBit) flags |= 0x02;
+  if (sample.present && sample.stereo) flags |= 0x04;
+  if (sample.present && sample.looped) flags |= 0x10;
+  if (sample.present && sample.sustainLooped) flags |= 0x20;
+  if (sample.present && sample.looped && sample.pingPongLoop) flags |= 0x40;
+  if (sample.present && sample.sustainLooped && sample.pingPongSustain) flags |= 0x80;
+  return flags;
+}
+
+// One envelope, 82 bytes. `carry` is intentionally not re-emitted: the parser normalises `carry` nodes to
+// absolute values (`it_module.h`), so writing absolute nodes with the flag clear is the same envelope and
+// cannot double-apply a delta.
+void writeEnvelope(ByteWriter& out, const Envelope& envelope, bool isPitch) {
+  std::uint8_t flags = 0;
+  if (envelope.enabled) flags |= 0x01;
+  if (envelope.loopEnabled) flags |= 0x02;
+  if (envelope.sustainEnabled) flags |= 0x04;
+  if (isPitch && envelope.filter) flags |= 0x80;
+  out.u8(flags);
+  const int points = clampInt(envelope.pointCount, 0, kEnvelopePoints);
+  out.u8(static_cast<std::uint32_t>(points));
+  out.u8(static_cast<std::uint32_t>(clampInt(envelope.loopBegin, 0, std::max(points - 1, 0))));
+  out.u8(static_cast<std::uint32_t>(clampInt(envelope.loopEnd, 0, std::max(points - 1, 0))));
+  out.u8(static_cast<std::uint32_t>(clampInt(envelope.sustainBegin, 0, std::max(points - 1, 0))));
+  out.u8(static_cast<std::uint32_t>(clampInt(envelope.sustainEnd, 0, std::max(points - 1, 0))));
+  for (int i = 0; i < kEnvelopePoints; ++i) {
+    int value = 0;
+    int tick = 0;
+    if (i < points) {
+      value = envelope.points[static_cast<std::size_t>(i)].value;
+      tick = envelope.points[static_cast<std::size_t>(i)].tick;
+      switch (envelope.kind) {
+        case EnvelopeKind::Volume:
+          value = clampInt(value, 0, 64);
+          break;
+        case EnvelopeKind::Panning:
+          // ITTECH.TXT's pan envelope is 0..64 in IT 2.14's own files; a parser that keeps an older
+          // -32..+32 convention has its value preserved by the wider clamp below.
+          value = clampInt(value, -32, 64);
+          break;
+        case EnvelopeKind::Pitch:
+          value = clampInt(value, -32, 32);
+          break;
+      }
+    }
+    out.u8(static_cast<std::uint32_t>(static_cast<std::uint8_t>(static_cast<std::int8_t>(value))));
+    out.u16(static_cast<std::uint32_t>(clampInt(tick, 0, 9999)));
+  }
+  out.u8(0);  // reserved
+}
+
+void writeInstrumentHeader(ByteWriter& out, const Instrument& instrument, int sampleCount) {
+  // "IMPI" as four bytes in file order: 49 4D 50 49 -> little-endian 0x49504D49. (An integer written in
+  // hex big-endian order here would produce "IPMP"; the test pins the four file bytes for exactly this.)
+  out.u32(0x49504D49u);
+  writeNameField(out, "", 13);  // DOS filename: informational, left blank
+  out.u8(static_cast<std::uint32_t>(clampInt(instrument.nna, 0, 3)));
+  out.u8(static_cast<std::uint32_t>(clampInt(instrument.dct, 0, 3)));
+  out.u8(static_cast<std::uint32_t>(clampInt(instrument.dca, 0, 2)));
+  out.u16(static_cast<std::uint32_t>(clampInt(instrument.fadeOut, 0, 65535)));
+  out.u8(static_cast<std::uint32_t>(static_cast<std::uint8_t>(
+      static_cast<std::int8_t>(clampInt(instrument.pitchPanSeparation, -32, 32)))));
+  out.u8(static_cast<std::uint32_t>(clampInt(instrument.pitchPanCentre, 0, 119)));
+  out.u8(static_cast<std::uint32_t>(clampInt(instrument.globalVolume, 0, 128)));
+  // DfP: 0..64, or 128 = "do not use"; ITTECH.TXT writes the flag in the value's top bit for samples and
+  // inverts it for instruments, so for an instrument 128 is the neutral value.
+  out.u8(static_cast<std::uint32_t>(instrument.defaultPan >= 128 ? 128
+                                                                 : clampInt(instrument.defaultPan, 0, 64)));
+  out.u8(static_cast<std::uint32_t>(clampInt(instrument.randomVolume, 0, 100)));
+  out.u8(static_cast<std::uint32_t>(clampInt(instrument.randomPanning, 0, 100)));
+  out.u16(0x0214u);  // TrkVers: informational
+  out.u8(0);         // NoS: informational
+  out.u8(0);         // reserved
+  writeNameField(out, instrument.name, 26);
+  out.u8(static_cast<std::uint32_t>(clampInt(instrument.filterCutoff, 0, 127)));
+  out.u8(static_cast<std::uint32_t>(clampInt(instrument.filterResonance, 0, 127)));
+  out.u8(static_cast<std::uint32_t>(clampInt(instrument.midiChannel, 0, 15)));
+  out.u8(static_cast<std::uint32_t>(clampInt(instrument.midiProgram, 0, 127)));
+  out.u16(static_cast<std::uint32_t>(clampInt(instrument.midiBank, 0, 65535)));
+  for (int key = 0; key < kKeyboardKeys; ++key) {
+    out.u8(static_cast<std::uint32_t>(clampInt(instrument.keyboardNote[static_cast<std::size_t>(key)],
+                                               kNoteMin, kNoteMax)));
+    const int sampleNumber = instrument.keyboardSample[static_cast<std::size_t>(key)];
+    out.u8(static_cast<std::uint32_t>(sampleNumber >= 1 && sampleNumber <= sampleCount ? sampleNumber : 0));
+  }
+  writeEnvelope(out, instrument.volumeEnvelope, false);
+  writeEnvelope(out, instrument.panEnvelope, false);
+  writeEnvelope(out, instrument.pitchEnvelope, true);
+  // The four bytes after the pitch envelope: IT padding. The Module carries them raw so a parsed module
+  // round-trips them; a built module leaves them zero.
+  out.u8(static_cast<std::uint32_t>(instrument.vibratoSpeed & 0xFF));
+  out.u8(static_cast<std::uint32_t>(instrument.vibratoDepth & 0xFF));
+  out.u8(static_cast<std::uint32_t>(instrument.vibratoSweep & 0xFF));
+  out.u8(static_cast<std::uint32_t>(instrument.vibratoWaveform & 0xFF));
+}
+
+void writeSampleHeader(ByteWriter& out, const SampleWrite& sample, std::uint32_t dataOffset) {
+  out.u32(0x53504D49u);  // 'IMPS' little-endian
+  writeNameField(out, sample.filename, 13);
+  out.u8(static_cast<std::uint32_t>(clampInt(sample.globalVolume, 0, 64)));
+  out.u8(sampleFlagsByte(sample));
+  out.u8(static_cast<std::uint32_t>(clampInt(sample.volume, 0, 64)));
+  writeNameField(out, sample.name, 26);
+  out.u8(1);  // Cvt: bit 0 set = signed samples (IT 2.02+), every other bit 0 = plain PCM
+  out.u8(static_cast<std::uint32_t>(sample.defaultPanByte & 0xFF));
+  out.u32(sample.lengthFrames);
+  out.u32(sample.loopBegin);
+  out.u32(sample.loopEnd);
+  out.u32(sample.c5Speed);
+  out.u32(sample.sustainBegin);
+  out.u32(sample.sustainEnd);
+  out.u32(dataOffset);
+  out.u8(static_cast<std::uint32_t>(clampInt(sample.vibratoSpeed, 0, 64)));
+  out.u8(static_cast<std::uint32_t>(clampInt(sample.vibratoDepth, 0, 64)));
+  out.u8(static_cast<std::uint32_t>(clampInt(sample.vibratoSweep, 0, 64)));
+  out.u8(static_cast<std::uint32_t>(clampInt(sample.vibratoWaveform, 0, 3)));
+}
+
+// Pack one pattern: its 8-byte header plus the S3M-style cell stream. A pattern whose packed data cannot
+// fit the u16 length field (a 200-row, 64-channel pattern of dense cells is the only way there) is written
+// as empty rows with a diagnostic rather than producing a file with a wrong length.
+void packPattern(const Pattern& pattern, std::vector<std::uint8_t>& out,
+                 std::vector<std::string>& diagnostics, int patternIndex) {
+  const int rows = clampInt(pattern.rows, 1, 200);
+  int channels = 0;
+  for (const Row& row : pattern.rowsData) {
+    channels = std::max(channels, static_cast<int>(row.cells.size()));
+  }
+  channels = clampInt(channels, 0, kChannelsPerPattern);
+
+  std::vector<std::uint8_t> packed;
+  if (channels > 0) {
+    packed.reserve(static_cast<std::size_t>(rows) * 32);
+    for (int r = 0; r < rows; ++r) {
+      if (static_cast<std::size_t>(r) < pattern.rowsData.size()) {
+        const Row& row = pattern.rowsData[static_cast<std::size_t>(r)];
+        for (int channel = 0; channel < channels; ++channel) {
+          const Cell* cell = static_cast<std::size_t>(channel) < row.cells.size()
+                                 ? &row.cells[static_cast<std::size_t>(channel)]
+                                 : nullptr;
+          if (cell == nullptr || cell->empty()) continue;
+          std::uint8_t mask = 0;
+          if (cell->note != kNone) mask |= 0x01;
+          if (cell->instrument != kNone) mask |= 0x02;
+          if (cell->volume != kNone) mask |= 0x04;
+          if (cell->effect != kNone) mask |= 0x08;
+          if (mask == 0) continue;
+          // The mask is written EXPLICITLY every time (bit 7 set): no last-value-mask memory is relied on,
+          // so a reader needs no per-channel history to walk this stream. Correctness over size.
+          packed.push_back(static_cast<std::uint8_t>((channel + 1) | 0x80));
+          packed.push_back(mask);
+          if ((mask & 0x01) != 0) {
+            packed.push_back(static_cast<std::uint8_t>(clampInt(cell->note, kNoteMin, 255)));
+          }
+          if ((mask & 0x02) != 0) {
+            packed.push_back(static_cast<std::uint8_t>(clampInt(cell->instrument, 0, 255)));
+          }
+          if ((mask & 0x04) != 0) {
+            packed.push_back(static_cast<std::uint8_t>(clampInt(cell->volume, 0, 255)));
+          }
+          if ((mask & 0x08) != 0) {
+            packed.push_back(static_cast<std::uint8_t>(clampInt(cell->effect, 0, 255)));
+            packed.push_back(static_cast<std::uint8_t>(cell->param));
+          }
+        }
+      }
+      packed.push_back(0);  // end of row
+    }
+  } else {
+    packed.assign(static_cast<std::size_t>(rows), 0);  // every row empty
+  }
+  if (packed.size() > 0xFFFFu) {
+    diagnostics.push_back("pattern " + std::to_string(patternIndex) +
+                          " is too large for IT's 16-bit packed length and was written empty");
+    packed.assign(static_cast<std::size_t>(rows), 0);
+  }
+  out.clear();
+  out.reserve(packed.size() + 8);
+  const std::uint32_t length = static_cast<std::uint32_t>(packed.size());
+  out.push_back(static_cast<std::uint8_t>(length & 0xFF));
+  out.push_back(static_cast<std::uint8_t>((length >> 8) & 0xFF));
+  out.push_back(static_cast<std::uint8_t>(rows & 0xFF));
+  out.push_back(static_cast<std::uint8_t>((rows >> 8) & 0xFF));
+  out.insert(out.end(), 4, std::uint8_t{0});  // reserved
+  out.insert(out.end(), packed.begin(), packed.end());
+}
+
+}  // namespace
+
+// =============================================================================
+// THE LAWS THE HEADER EXPOSES
+// =============================================================================
+
+std::uint32_t c5SpeedForUnity(int unityKey, int fineTuneCents) noexcept {
+  const double semitones = (72.0 - static_cast<double>(unityKey)) +
+                           static_cast<double>(fineTuneCents) / 100.0;
+  const double rate = kC5ReferenceRate * std::pow(2.0, semitones / 12.0);
+  if (!(rate >= 1.0)) return 1;
+  if (rate > 9999999.0) return 9999999;
+  return static_cast<std::uint32_t>(std::llround(rate));
+}
+
+int itTempoForBpm(double bpm, int ppqn, int tickScale) noexcept {
+  const int scale = tickScale > 0 ? tickScale : 1;
+  const int p = ppqn > 0 ? ppqn : codec::akao::kPpqn;
+  const double exact = static_cast<double>(p) * bpm / (24.0 * static_cast<double>(scale));
+  if (!(exact > 0.0)) return kMinItTempo;
+  const long rounded = std::lround(exact);
+  return clampInt(static_cast<int>(clamp64(rounded, kMinItTempo, kMaxItTempo)), kMinItTempo,
+                  kMaxItTempo);
+}
+
+// =============================================================================
+// STAGE 1 — canonical model -> container module
+// =============================================================================
+
+Result<Module> moduleFromSong(const codec::akao::Sequence& sequence, const play::AkaoBank& bank,
+                              const config::InstrumentModel* model,
+                              const edit::NoteVelocities* velocities, const WriteOptions& options,
+                              ExportReport* report) {
+  ExportReport localReport;
+  ExportReport& outReport = report != nullptr ? *report : localReport;
+  outReport = ExportReport{};
+  SongBuilder builder(sequence, bank, model, velocities, options, outReport);
+  Result<Module> result = builder.build();
+  if (!result.ok()) {
+    outReport.ok = false;
+    outReport.error = result.error.detail;
+  }
+  return result;
+}
+
+Result<std::vector<std::uint8_t>> exportItFile(const codec::akao::Sequence& sequence,
+                                              const play::AkaoBank& bank,
+                                              const config::InstrumentModel* model,
+                                              const edit::NoteVelocities* velocities,
+                                              const WriteOptions& options, ExportReport* report) {
+  ExportReport localReport;
+  ExportReport& outReport = report != nullptr ? *report : localReport;
+  Result<Module> module = moduleFromSong(sequence, bank, model, velocities, options, &outReport);
+  if (!module.ok()) return Result<std::vector<std::uint8_t>>{{}, module.error};
+  std::vector<std::string> serialiseDiagnostics;
+  Result<std::vector<std::uint8_t>> bytes =
+      writeItFile(module.value, &serialiseDiagnostics);
+  for (std::string& text : serialiseDiagnostics) {
+    outReport.diagnostics.push_back(std::move(text));
+  }
+  if (bytes.ok()) {
+    outReport.fileBytes = bytes.value.size();
+    outReport.ok = true;
+  } else {
+    outReport.ok = false;
+    outReport.error = bytes.error.detail;
+  }
+  return bytes;
+}
+
+// =============================================================================
+// STAGE 2 — container module -> bytes
+// =============================================================================
+
+Result<std::vector<std::uint8_t>> writeItFile(const Module& module,
+                                              std::vector<std::string>* diagnostics) {
+  auto fail = [](Code code, std::string detail) {
+    return Result<std::vector<std::uint8_t>>{{}, Error{code, std::move(detail), 0}};
+  };
+  auto report = [diagnostics](std::string text) {
+    if (diagnostics != nullptr) diagnostics->push_back(std::move(text));
+  };
+
+  // ---- ceilings and consistency ----
+  if (module.patterns.size() > static_cast<std::size_t>(kMaxPatterns)) {
+    return fail(Code::UnsupportedValue,
+                "module has " + std::to_string(module.patterns.size()) + " patterns; IT holds at most " +
+                    std::to_string(kMaxPatterns));
+  }
+  if (module.instruments.size() > 255) {
+    return fail(Code::UnsupportedValue, "module has more than 255 instruments (the keyboard map's sample "
+                                        "byte addresses at most 255)");
+  }
+  if (module.samples.size() > 255) {
+    return fail(Code::UnsupportedValue, "module has more than 255 samples");
+  }
+
+  // ---- instrument mode and the sample list ----
+  std::vector<Instrument> synthesizedInstruments;
+  const std::vector<Instrument>* instruments = &module.instruments;
+  bool instrumentMode = module.header.useInstruments && !module.instruments.empty();
+  if (module.header.useInstruments && module.instruments.empty() && !module.samples.empty()) {
+    // A module that says "instruments" but carries none would leave every pattern instrument column
+    // dangling. Synthesise the 1:1 map (instrument i -> sample i) so the file is well-formed.
+    synthesizedInstruments.reserve(module.samples.size());
+    for (std::size_t i = 0; i < module.samples.size(); ++i) {
+      Instrument instrument;
+      instrument.present = true;
+      instrument.name = "Instrument " + std::to_string(i + 1);
+      instrument.globalVolume = 128;
+      instrument.defaultPan = 128;
+      for (int key = 0; key < kKeyboardKeys; ++key) {
+        instrument.keyboardNote[static_cast<std::size_t>(key)] = key;
+        instrument.keyboardSample[static_cast<std::size_t>(key)] = static_cast<int>(i) + 1;
+      }
+      synthesizedInstruments.push_back(std::move(instrument));
+    }
+    instruments = &synthesizedInstruments;
+    instrumentMode = true;
+    report("instrument mode was set with no instrument headers; 1:1 instruments were synthesised from the "
+           "samples");
+  }
+  const std::size_t instrumentCount = instrumentMode ? instruments->size() : 0;
+  if (!module.header.useInstruments && !module.instruments.empty()) {
+    report("the header is in sample mode but carried instrument headers; they were not written");
+  }
+  const std::size_t sampleCount = module.samples.size();
+
+  // ---- orders ----
+  std::vector<std::uint8_t> orders = module.orders;
+  const std::size_t patternCount = module.patterns.size();
+  int coercedOrderEntries = 0;
+  for (std::uint8_t& entry : orders) {
+    if (entry == kOrderEnd || entry == kOrderSkip) continue;
+    if (entry >= 240 || static_cast<std::size_t>(entry) >= patternCount) {
+      ++coercedOrderEntries;
+      entry = kOrderSkip;  // a reference to a pattern that is not in the file: skip the position
+    }
+  }
+  if (coercedOrderEntries > 0) {
+    report(std::to_string(coercedOrderEntries) +
+           " order entr(ies) referenced a pattern that is not in the module and were written as `+++`");
+  }
+  if (orders.empty()) {
+    if (patternCount > 0) orders.push_back(0);
+    orders.push_back(kOrderEnd);
+    report("the module had no order list; a minimal one was written");
+  }
+  if (orders.size() > static_cast<std::size_t>(kMaxOrders)) {
+    return fail(Code::UnsupportedValue, "module has more than " + std::to_string(kMaxOrders) + " orders");
+  }
+  if (orders.size() < static_cast<std::size_t>(kMaxOrders) && orders.back() != kOrderEnd) {
+    orders.push_back(kOrderEnd);  // always end the list, or a player that ignores the implicit end runs off
+  }
+
+  // ---- patterns ----
+  std::vector<std::vector<std::uint8_t>> packedPatterns;
+  packedPatterns.reserve(patternCount);
+  std::vector<std::string> discardedPatternDiagnostics;
+  std::size_t patternsBytes = 0;
+  for (std::size_t i = 0; i < patternCount; ++i) {
+    const Pattern& pattern = module.patterns[i];
+    const int rows = clampInt(pattern.rows, 1, 200);
+    const bool canBeNull = !pattern.present && rows == kDefaultRows;
+    std::vector<std::uint8_t> bytes;
+    if (canBeNull) {
+      // Offset 0 means "a 64-row empty pattern"; that is smaller than writing 64 empty rows, and every
+      // tracker reads it.
+      packedPatterns.push_back(bytes);
+      continue;
+    }
+    packPattern(pattern, bytes,
+                diagnostics != nullptr ? *diagnostics : discardedPatternDiagnostics,
+                static_cast<int>(i));
+    patternsBytes += bytes.size();
+    packedPatterns.push_back(std::move(bytes));
+  }
+
+  // ---- sample headers ----
+  std::vector<SampleWrite> samples;
+  samples.reserve(sampleCount);
+  std::size_t sampleDataBytes = 0;
+  for (std::size_t i = 0; i < sampleCount; ++i) {
+    const Sample& source = module.samples[i];
+    SampleWrite sample;
+    sample.sourceIndex = i;
+    sample.name = source.name;
+    sample.filename = source.filename;
+    sample.globalVolume = clampInt(source.globalVolume, 0, 64);
+    sample.volume = clampInt(source.volume, 0, 64);
+    sample.c5Speed = clampU32(source.c5Speed, 1, 9999999);
+    sample.defaultPanByte = source.hasDefaultPan ? (0x80 | clampInt(source.defaultPan, 0, 64)) : 0;
+    sample.vibratoSpeed = source.vibratoSpeed;
+    sample.vibratoDepth = source.vibratoDepth;
+    sample.vibratoSweep = source.vibratoSweep;
+    sample.vibratoWaveform = source.vibratoWaveform;
+
+    const int channels = (source.channels == 2 || source.stereo) ? 2 : 1;
+    std::size_t frames = source.pcm.empty() ? 0 : source.pcm.size() / static_cast<std::size_t>(channels);
+    if (!source.pcm.empty() && source.pcm.size() % static_cast<std::size_t>(channels) != 0) {
+      report("sample " + std::to_string(i) + " had a partial stereo frame dropped");
+    }
+    sample.present = source.present && frames > 0;
+    sample.sixteenBit = true;  // the writer always stores signed 16-bit PCM (see the diagnostics note)
+    sample.stereo = sample.present && channels == 2;
+    sample.lengthFrames = sample.present ? static_cast<std::uint32_t>(frames) : 0;
+    sample.looped = false;
+    sample.sustainLooped = false;
+    sample.pingPongLoop = false;
+    sample.pingPongSustain = false;
+    if (sample.present) {
+      if (source.looped && source.loopEnd > source.loopBegin) {
+        const std::uint32_t begin = clampU32(source.loopBegin, 0, sample.lengthFrames);
+        const std::uint32_t end = clampU32(source.loopEnd, begin, sample.lengthFrames);
+        if (end > begin) {
+          sample.looped = true;
+          sample.loopBegin = begin;
+          sample.loopEnd = end;
+          sample.pingPongLoop = source.pingPongLoop;
+        }
+      }
+      if (source.sustainLooped && source.sustainEnd > source.sustainBegin) {
+        const std::uint32_t begin = clampU32(source.sustainBegin, 0, sample.lengthFrames);
+        const std::uint32_t end = clampU32(source.sustainEnd, begin, sample.lengthFrames);
+        if (end > begin) {
+          sample.sustainLooped = true;
+          sample.sustainBegin = begin;
+          sample.sustainEnd = end;
+          sample.pingPongSustain = source.pingPongSustain;
+        }
+      }
+      sample.dataBytes = static_cast<std::uint32_t>(frames * static_cast<std::size_t>(channels) * 2);
+      sampleDataBytes += sample.dataBytes;
+    }
+    samples.push_back(sample);
+  }
+
+  // ---- layout ----
+  const std::size_t headerBytes = 192;
+  const std::size_t ordersPos = headerBytes;
+  const std::size_t instrumentOffsetsPos = ordersPos + orders.size();
+  const std::size_t sampleOffsetsPos = instrumentOffsetsPos + instrumentCount * 4;
+  const std::size_t patternOffsetsPos = sampleOffsetsPos + sampleCount * 4;
+
+  std::vector<std::uint8_t> messageBytes;
+  if (!module.header.message.empty()) {
+    for (const char c : module.header.message) {
+      if (c == '\r') continue;              // normalise CRLF to IT's single CR
+      messageBytes.push_back(c == '\n' ? 0x0D : static_cast<std::uint8_t>(c));
+    }
+    messageBytes.push_back(0);  // ITTECH.TXT: "EndOfMsg = 0", and MsgLgth counts it (pyIT does the same)
+  }
+  const std::size_t messagePos = patternOffsetsPos + patternCount * 4;
+  const std::size_t patternsPos = messagePos + messageBytes.size();
+  const std::size_t sampleHeadersPos = patternsPos + patternsBytes;
+  const std::size_t instrumentHeadersPos = sampleHeadersPos + sampleCount * 80;
+  const std::size_t sampleDataPos = instrumentHeadersPos + instrumentCount * 554;
+
+  // ---- header ----
+  ByteWriter out;
+  out.u32(0x4D504D49u);  // "IMPM" as four file bytes: 49 4D 50 4D
+  writeNameField(out, module.header.songName, 26);
+  out.u8(static_cast<std::uint32_t>(clampInt(module.header.highlightMinor, 0, 255)));
+  out.u8(static_cast<std::uint32_t>(clampInt(module.header.highlightMajor, 0, 255)));
+  out.u16(static_cast<std::uint32_t>(orders.size()));
+  out.u16(static_cast<std::uint32_t>(instrumentCount));
+  out.u16(static_cast<std::uint32_t>(sampleCount));
+  out.u16(static_cast<std::uint32_t>(patternCount));
+  out.u16(static_cast<std::uint32_t>(module.header.createdWithVersion != 0
+                                         ? module.header.createdWithVersion
+                                         : 0x0214));
+  out.u16(static_cast<std::uint32_t>(module.header.compatibleWithVersion != 0
+                                         ? module.header.compatibleWithVersion
+                                         : 0x0214));
+  std::uint16_t flags = module.header.flags;
+  flags &= static_cast<std::uint16_t>(~0x0480u);  // bit 7 request-MIDI-config, bit 10 unassigned: not written
+  flags = static_cast<std::uint16_t>(flags & ~0x04u);
+  if (instrumentCount > 0) flags |= 0x04u;  // "use instruments"
+  out.u16(flags);
+  std::uint16_t special = module.header.special;
+  special = static_cast<std::uint16_t>(special & ~0x08u);  // no MIDI configuration is written
+  if (messageBytes.empty()) {
+    special = static_cast<std::uint16_t>(special & ~0x01u);
+  } else {
+    special |= 0x01u;
+  }
+  out.u16(special);
+  out.u8(static_cast<std::uint32_t>(clampInt(module.header.globalVolume, 0, 128)));
+  out.u8(static_cast<std::uint32_t>(clampInt(module.header.mixVolume, 0, 128)));
+  out.u8(static_cast<std::uint32_t>(clampInt(module.header.initialSpeed, kMinItSpeed, kMaxItSpeed)));
+  out.u8(static_cast<std::uint32_t>(clampInt(module.header.initialTempo, kMinItTempo, kMaxItTempo)));
+  out.u8(static_cast<std::uint32_t>(clampInt(module.header.separation, 0, 128)));
+  out.u8(static_cast<std::uint32_t>(clampInt(module.header.pitchWheelDepth, 0, 255)));
+  out.u16(static_cast<std::uint32_t>(messageBytes.size()));
+  // ITTECH.TXT: the offset is only meaningful when the special bit says a message is attached. Writing 0
+  // for "no message" is the value every tracker's writer uses and keeps the header free of a dangling
+  // offset (some 1990s readers treat a non-zero offset as "a message might live there").
+  out.u32(static_cast<std::uint32_t>(messageBytes.empty() ? 0 : messagePos));
+  out.u32(0);  // reserved (IT's encrypted edit timer; "OMPT" for OpenMPT - no marker is written)
+  for (int channel = 0; channel < kMaxChannels; ++channel) {
+    int pan = clampInt(module.header.channelPan[static_cast<std::size_t>(channel)], 0, 255);
+    // The byte's low 7 bits are 0..64 / 100 (surround); bit 7 disables the channel.
+    pan &= 0x7F;
+    if (pan > 64 && pan != 100) pan = 100;
+    if (module.header.channelMuted[static_cast<std::size_t>(channel)]) pan |= 0x80;
+    out.u8(static_cast<std::uint32_t>(pan));
+  }
+  for (int channel = 0; channel < kMaxChannels; ++channel) {
+    out.u8(static_cast<std::uint32_t>(
+        clampInt(module.header.channelVolume[static_cast<std::size_t>(channel)], 0, 64)));
+  }
+
+  // ---- orders ----
+  for (const std::uint8_t entry : orders) out.u8(entry);
+
+  // ---- offset tables ----
+  for (std::size_t i = 0; i < instrumentCount; ++i) {
+    out.u32(static_cast<std::uint32_t>(instrumentHeadersPos + i * 554));
+  }
+  for (std::size_t i = 0; i < sampleCount; ++i) {
+    out.u32(static_cast<std::uint32_t>(sampleHeadersPos + i * 80));
+  }
+  std::size_t patternCursor = patternsPos;
+  for (std::size_t i = 0; i < patternCount; ++i) {
+    if (packedPatterns[i].empty()) {
+      out.u32(0);
+    } else {
+      out.u32(static_cast<std::uint32_t>(patternCursor));
+      patternCursor += packedPatterns[i].size();
+    }
+  }
+
+  // ---- message, patterns ----
+  out.append(messageBytes);
+  for (const std::vector<std::uint8_t>& packed : packedPatterns) out.append(packed);
+
+  // ---- sample headers ----
+  std::size_t sampleDataCursor = sampleDataPos;
+  for (const SampleWrite& sample : samples) {
+    writeSampleHeader(out, sample, sample.present ? static_cast<std::uint32_t>(sampleDataCursor)
+                                                  : 0u);
+    sampleDataCursor += sample.dataBytes;
+  }
+
+  // ---- instrument headers ----
+  for (std::size_t i = 0; i < instrumentCount; ++i) {
+    writeInstrumentHeader(out, (*instruments)[i], static_cast<int>(sampleCount));
+  }
+
+  // ---- sample data (signed 16-bit little-endian, interleaved when stereo) ----
+  for (std::size_t i = 0; i < samples.size(); ++i) {
+    const Sample& source = module.samples[samples[i].sourceIndex];
+    if (!samples[i].present) continue;
+    const int channels = samples[i].stereo ? 2 : 1;
+    const std::size_t values = static_cast<std::size_t>(samples[i].lengthFrames) *
+                               static_cast<std::size_t>(channels);
+    for (std::size_t v = 0; v < values; ++v) {
+      const std::int16_t value = v < source.pcm.size() ? source.pcm[v] : 0;
+      out.u8(static_cast<std::uint32_t>(static_cast<std::uint16_t>(value) & 0xFF));
+      out.u8(static_cast<std::uint32_t>((static_cast<std::uint16_t>(value) >> 8) & 0xFF));
+    }
+  }
+
+  if (out.size() != sampleDataPos + sampleDataBytes) {
+    return fail(Code::CorruptHeader, "internal layout error: wrote " + std::to_string(out.size()) +
+                                         " bytes but planned " +
+                                         std::to_string(sampleDataPos + sampleDataBytes));
+  }
+  return Result<std::vector<std::uint8_t>>{std::move(out.bytes), Error{}};
+}
+
+}  // namespace akseq::codec::it

@@ -290,3 +290,23 @@ else()
   target_compile_definitions(akseq_core PUBLIC AKSEQ_NO_CHIP=1)
   message(STATUS "akseq: AKSEQ_NO_CHIP is ON - the chip, the player and their callers are excluded")
 endif()
+
+# =====================================================================================================
+# IMPULSE TRACKER (.it) — THE USER'S 2026-10-24 REQUEST (docs/138): an input AND output driver, 64 tracks,
+# LFOs, volume/pitch envelopes baked into the sequence, samples and instruments in their lists, a per-note
+# Velocity tab, no reverb. Five files, the Nintendo-DS split: the container reader (`it_module`), the
+# sample/instrument build (`it_bank`), the model mapping (`it_import`), the output writer (`it_write`) and
+# the two plugin adapters (`it_drivers`).
+#
+# WHY `target_sources` HERE AND NOT IN `AKSEQ_CORE_SOURCES` ABOVE: this checkout is shared by several
+# agents, and the source list above is edited by other workstreams at the same time (the SNES cart-route
+# sources were in flight while this landed). Appending our five sources at the END keeps this round's change
+# a pure addition that cannot conflict with, or sweep in, another agent's in-flight lines; the target exists
+# by this point, so `target_sources` is the ordinary CMake way to extend it.
+target_sources(akseq_core PRIVATE
+  src/codec/it/it_module.cpp
+  src/codec/it/it_bank.cpp
+  src/codec/it/it_import.cpp
+  src/codec/it/it_write.cpp
+  src/driver/it_drivers.cpp
+)

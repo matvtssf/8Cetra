@@ -35,6 +35,12 @@ class EffectLanesView : public QAbstractScrollArea {
 
   void setSequence(const akseq::codec::akao::Sequence* seq);
   void setTheme(const Theme& theme);
+  // THE PER-NOTE VELOCITY EXTENSION (docs/138 §4.6). Null means "this front end has no velocity state",
+  // which is exactly what `edit::effectLanes` documents: no Velocity lane is reported at all, rather than
+  // one drawn at a fictional 127. A non-null table adds the Velocity lane for this track when the table
+  // has entries for it — the shell owns the table and must keep it alive for as long as this view reads
+  // it (the pointer is not copied; a rebuilt lane asks the current table).
+  void setNoteVelocities(const akseq::edit::NoteVelocities* velocities);
   // The lanes belong to the SELECTED track: a lane is per-track by construction.
   void setTrack(int track);
   // THE ONE SHARED AXIS, the same object the arrangement and the notation read. This view used to be
@@ -66,6 +72,8 @@ class EffectLanesView : public QAbstractScrollArea {
   [[nodiscard]] int originX() const;
 
   const akseq::codec::akao::Sequence* seq_ = nullptr;
+  // The shell's per-note velocity table, when it has one. Not owned; see setNoteVelocities.
+  const akseq::edit::NoteVelocities* velocities_ = nullptr;
   std::vector<akseq::edit::EffectLane> lanes_;
   Theme theme_ = Theme::dark();
   int track_ = -1;

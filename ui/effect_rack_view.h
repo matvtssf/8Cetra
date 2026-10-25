@@ -104,6 +104,32 @@ class EffectRackView : public QWidget {
   // offsets against the model, applies the core edit primitive, commits undo and refreshes the views; the
   // view only reports what the user asked for. Unset means the gestures are disabled (the pages still draw).
   void setNodeEditHandler(RackNodeEditHandler handler);
+  // =========================================================================
+  // THE PER-NOTE VELOCITY EXTENSION (docs/138 §4.6; the user's requirement 7)
+  // =========================================================================
+  //
+  // AKAO has no velocity byte, so per-note velocity is a SIDE TABLE (`edit::NoteVelocities`) keyed by
+  // (track, the note event's byte offset). The shell owns the table and pushes it here; null means "this
+  // session has no velocity state", and then `effectLanes`/`effectRack` report no Velocity lane or row at
+  // all — the model's own rule, and the reason an empty Velocity tab is never invented.
+  //
+  // A non-null table is what makes a Velocity page draw one bar per note. `setTabs` decides whether the tab
+  // exists (the shell adds `EffectKind::Velocity` when its table has an entry for the selected track).
+  void setNoteVelocities(const akseq::edit::NoteVelocities* velocities);
+  // A VELOCITY DRAG. This is NOT a `RackNodeEdit`: a velocity point is a NOTE named by its event offset, and
+  // reporting it through the effect-event primitives (move/insert/delete an event) would edit the wrong
+  // object. The shell writes the table entry, commits undo and reloads playback; returning false means the
+  // gesture was refused (e.g. no note at that offset any more), and the page then re-reads the model.
+  using VelocityEditHandler = std::function<bool(int track, std::uint32_t noteOffset, int velocity)>;
+  void setVelocityEditHandler(VelocityEditHandler handler);
+  // The Velocity page's own readback for the headless check: the number of bars the page draws and the
+  // selected bar's value, from the page's own lane list (a widget readback, not a recomputation).
+  [[nodiscard]] QString velocityPageReport(int index) const;
+  // Select the page's first velocity bar, for the self-test.
+  [[nodiscard]] bool selectFirstVelocityPointForCheck(int index);
+  // The velocity drag seam: set the selected bar to `velocity` through the same handler a mouse release
+  // calls. False when the page is not a Velocity page, has no selection, or the handler refused.
+  [[nodiscard]] bool setSelectedVelocityForCheck(int index, int velocity);
   // Geometry the shell owns and pushes into every timed view. The view converts ticks with
   // `originX + (tick - scrollX) * pixelsPerTick` and nothing else.
   void setTimeline(int originX, double pixelsPerTick, int scrollX);
@@ -232,10 +258,17 @@ class EffectRackView : public QWidget {
   void applyTrack();
   void applyTimeline();
   void applyTheme();
+  // Push the velocity table into every page (and the edit handler), like the four above: a page created by a
+  // later `setTabs` must be told the CURRENT table rather than a default.
+  void applyNoteVelocities();
 
   Theme theme_ = Theme::dark();
   const akseq::codec::akao::Sequence* seq_ = nullptr;
   int track_ = -1;
+  // THE SESSION'S PER-NOTE VELOCITY TABLE, when it has one (docs/138 §4.6). Not owned; see
+  // `setNoteVelocities`. Pushed into every page by `applyNoteVelocities`.
+  const akseq::edit::NoteVelocities* velocities_ = nullptr;
+  VelocityEditHandler velocityEditHandler_;
   // The shell's timeline geometry, kept here as well as in the pages because a page created later (a new
   // effect inserted while the song is open) must be told the CURRENT geometry rather than a default.
   int originX_ = 0;

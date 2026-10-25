@@ -23,6 +23,8 @@
 // fixture-backed tests here.
 #include "akseq/codec/akao/akao_ff8_import.h"
 #include "akseq/codec/akao/akao_ff9_import.h"
+#include "akseq/codec/it/it_module.h"   // looksLikeItFile (the it driver's canRead)
+#include "akseq/codec/it/it_write.h"    // writeItFile: the fixture-free minimal module
 #include "akseq/codec/psx/sntp_import.h"
 #include "akseq/codec/psx/sony_seq_import.h"
 #include "akseq/driver/registry.h"
@@ -130,6 +132,128 @@ int main() {
   if (ff9 != nullptr) {
     check(ff9->version() == AkaoVersion::V3_2, "ff9 input reports VERSION_3_2");
     check(ff9->kind() == InputKind::PsfImage, "ff9 input reads PSF images");
+  }
+  // IMPULSE TRACKER (2026-10-24, docs/138): the user's "it will be an input / output driver". The input
+  // claims a STANDALONE MODULE FILE (`InputKind::ModuleFile`), not a PSF/SPC/ROM image, which is what keeps
+  // it out of the other families' detection path; its version is the non-AKAO `ImpulseTracker`; and its
+  // output adapter is registered under the same id and resolves through the same-id target rule, so an IT
+  // session targets `it` rather than falling back to ff7.
+  {
+    const InputDriver* itInput = akseq::driver::inputDriverById("it");
+    check(itInput != nullptr, "it input driver is discoverable by id");
+    if (itInput != nullptr) {
+      check(itInput->version() == AkaoVersion::ImpulseTracker,
+            "it input reports the non-AKAO ImpulseTracker version");
+      check(itInput->kind() == InputKind::ModuleFile, "it input reads a standalone module file");
+      check(akseq::config::akaoVersionFamily(itInput->version()) ==
+                akseq::config::AkaoVersionFamily::None,
+            "Impulse Tracker is not an AKAO generation in either family");
+    }
+    const OutputDriver* itOutput = akseq::driver::outputDriverById("it");
+    check(itOutput != nullptr, "it output driver is discoverable by id");
+    if (itOutput != nullptr) {
+      check(itOutput->allocation() == ChannelAllocation::LowestPriority,
+            "it output publishes the dynamic channel-allocation policy (64 tracks, voice pool)");
+      check(!itOutput->wantsDriverBase(), "it output needs no driver base: a module is self-contained");
+    }
+    check(itInput != nullptr && itOutput != nullptr &&
+              akseq::driver::outputTargetForSource("it") == itOutput,
+          "an IT song targets its own writer, never the ff7 fallback");
+
+    // THE DETECTION ITSELF, on a minimal fixture-free module: the byte-level writer round-trips into the
+    // registry's structural predicate, which is the contract a third-party module driver would meet.
+    const akseq::codec::it::Module blank;
+    std::vector<std::string> diagnostics;
+    const auto moduleBytes = akseq::codec::it::writeItFile(blank, &diagnostics);
+    check(moduleBytes.ok(), "a minimal in-memory module serialises to IT bytes");
+    if (moduleBytes.ok()) {
+      check(akseq::codec::it::looksLikeItFile(moduleBytes.value),
+            "the written bytes pass the container's own structural predicate");
+      InputBytes moduleInput;
+      moduleInput.kind = InputKind::ModuleFile;
+      moduleInput.image = moduleBytes.value;
+      check(akseq::driver::detectInputDriver(moduleInput) == itInput,
+            "the registry detects the it driver for a module file");
+      // A PSF image span must NOT be claimed by this driver even though the bytes are a valid module:
+      // the kind is the declaration the shell filters on, so a wrong kind must be refused rather than
+      // imported through the wrong family.
+      InputBytes asPsf = moduleInput;
+      asPsf.kind = InputKind::PsfImage;
+      check(akseq::driver::detectInputDriver(asPsf) != itInput,
+            "the it driver does not claim a PSF-image span");
+    }
+
+    // THE OUTPUT CONTRACT, END TO END: a minimal canonical song encodes through the registered `it` output
+    // driver to `OutputForm::ModuleFile`, the bytes pass the container predicate, and reading them back
+    // through the registered `it` INPUT driver yields the same one-track song. That is the user's
+    // "input / output driver" requirement exercised through the plugin API rather than through codec calls.
+    if (itOutput != nullptr && itInput != nullptr) {
+      akseq::codec::akao::Sequence song;
+      song.ppqn = 24;
+      song.length = 0;  // an imported/created model has no source image
+      akseq::codec::akao::Track track;
+      track.offset = 0;
+      track.reachedEnd = true;
+      const auto ladder = akseq::codec::akao::deltaTimeTable();
+      const auto noteTicks = static_cast<std::int32_t>(ladder[3]);
+      akseq::codec::akao::Event note;
+      note.offset = 0;
+      note.opcode = 3;  // C, ladder index 3
+      note.category = akseq::codec::akao::Category::Note;
+      note.key = 72;
+      note.tick = 0;
+      note.deltaTime = noteTicks;
+      note.duration = noteTicks;
+      note.mnemonic = "Note";
+      track.events.push_back(note);
+      akseq::codec::akao::Event end;
+      end.offset = 1;
+      end.opcode = 0xA0;
+      end.category = akseq::codec::akao::Category::End;
+      end.tick = noteTicks + 1;
+      end.mnemonic = "End";
+      track.events.push_back(end);
+      track.endTick = end.tick;
+      song.tracks.push_back(std::move(track));
+
+      akseq::play::AkaoBank bank;  // an empty bank is legal: the writer counts the un-instrumented notes
+      akseq::driver::OutputRequest request;
+      request.sequence = &song;
+      request.bank = &bank;
+      request.title = "plugin registry IT";
+      check(itOutput->canEncode(request), "the it output driver can encode a sequence + bank");
+      akseq::driver::OutputRequest noBank = request;
+      noBank.bank = nullptr;
+      check(!itOutput->canEncode(noBank), "the it output driver refuses a request with no sample bank");
+      const auto encoded = itOutput->encode(request);
+      check(encoded.ok(), "the it output driver encodes a minimal song");
+      if (encoded.ok()) {
+        check(encoded.value.form == akseq::driver::OutputForm::ModuleFile,
+              "the it output's form is ModuleFile (a complete file, written verbatim)");
+        check(akseq::codec::it::looksLikeItFile(encoded.value.bytes),
+              "the encoded module passes the container predicate");
+        InputBytes bytes;
+        bytes.kind = InputKind::ModuleFile;
+        bytes.image = encoded.value.bytes;
+        const InputDriver* detected = akseq::driver::detectInputDriver(bytes);
+        check(detected == itInput, "the encoded module is detected as an it module");
+        if (detected == itInput) {
+          const auto imported = detected->read(bytes, ImportOptions{});
+          check(imported.ok(), "the encoded module reads back through the it input driver");
+          // A NOTE NEEDS A SAMPLE IN A MODULE. This minimal song has an EMPTY bank, so the writer reports
+          // "note without a bank articulation" and the node has no instrument column; the re-import then has
+          // no sample to resolve and drops the channel, which is the documented, diagnosed outcome rather
+          // than a silent one. The semantic round trip WITH a real bank is covered by the writer's own
+          // corpus round trips (`ittool --roundtrip` on the user's modules, docs/141), because a
+          // fixture-free PSX-ADPCM articulation would be test scaffolding, not a driver fact.
+          if (imported.ok()) {
+            check(imported.value.sourceDriverId == "it", "the re-import names the it source driver");
+            check(imported.value.bank.articulationCount() == 0,
+                  "the empty-bank encode/re-read carries no articulation (nothing was invented)");
+          }
+        }
+      }
+    }
   }
   // THE PLAYSTATION NON-AKAO INPUT DRIVERS (2026-10-20, docs/100-105). Four ids for two decoders; each
   // id must be discoverable and must publish its own non-AKAO version, and the plugin layer must not

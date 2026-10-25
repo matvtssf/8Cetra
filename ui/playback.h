@@ -22,6 +22,7 @@
 #include "akseq/codec/snes/ninspc_to_akao.h"
 #include "akseq/codec/snes/suzuki_to_akao.h"
 #include "akseq/config/driver.h"
+#include "akseq/edit/effect_lanes.h"  // NoteVelocities / expandVelocityForPlayback (docs/138 §4.6)
 #include "akseq/play/akao_bank.h"
 #include "akseq/play/player.h"
 #include "akseq/play/target_bake.h"  // TargetBakeReport: what the loaded Player's bake did
@@ -169,6 +170,27 @@ class Playback {
   // caller is unchanged. Changing it needs a reload to take effect, which `MainWindow` does by loading the
   // current song again.
   void setChannelAllocation(akseq::config::ChannelAllocation allocation) { allocation_ = allocation; }
+
+  // ===========================================================================================
+  // PER-NOTE VELOCITY (docs/138 §4.6) — the model's MATERIA extension, switched on for IT
+  // ===========================================================================================
+  //
+  // WHY HERE AND NOT AT THE CALL SITES. The shell has ~40 `playback_.load(...)` call sites (open, an edit,
+  // a reverb change, a target change, mute/solo reload, a seek…), and the user's velocity edits must reach
+  // EVERY one of them: a velocity that plays only after reopening the song is the "two opinions" failure
+  // this project keeps paying for. Load is the funnel every path already goes through, so the expansion is
+  // applied HERE, from a table the shell sets once and keeps current (a shared_ptr: the table is small, and
+  // the copy keeps the render path from observing a table the UI thread is editing).
+  //
+  // A null or empty table is the ordinary case and costs the existing paths nothing: the caller's sequence
+  // is handed to the Player exactly as before, so FF7/FF8/FF9/SNES/NES playback stays byte-identical.
+  void setNoteVelocities(std::shared_ptr<const akseq::edit::NoteVelocities> velocities);
+  [[nodiscard]] bool hasNoteVelocities() const noexcept { return noteVelocities_ != nullptr; }
+  // The velocity editing state the transport last applied, for a self-check / status line. Empty when the
+  // session has none.
+  [[nodiscard]] const akseq::edit::NoteVelocities* noteVelocities() const noexcept {
+    return noteVelocities_.get();
+  }
   // WHETHER 0xFE 10/11/1D/1E MEAN FF9'S RESERVED-VOICE CURSOR in this session (docs/82, docs/83 §3).
   // Set from the OUTPUT driver, never from song content: true for FF9, false for FF7 and FF8 (FF8 does not
   // use the mechanism; its identically numbered ops have no retail use). Needs a reload to take effect.
@@ -652,6 +674,11 @@ class Playback {
   // ff7/ff8/ff9, whose Player is built from the caller's sequence exactly as before - that is what keeps
   // the PS1 paths byte-identical.
   std::shared_ptr<const akseq::codec::akao::Sequence> playbackSequence_;
+  // THE PER-NOTE VELOCITY TABLE THIS SESSION IS PLAYING (docs/138 §4.6). Null or empty means "no velocity
+  // extension", so `load` hands the caller's sequence through unchanged. Set by the shell when an IT song
+  // is opened and on every velocity edit; the expanded copy is built in `load`, never here, because the
+  // table is UI-thread state and the expansion is per-load.
+  std::shared_ptr<const akseq::edit::NoteVelocities> noteVelocities_;
   std::shared_ptr<const akseq::play::AkaoBank> bakedBank_;
   akseq::play::TargetBakeReport bakeReport_;
   std::string foldReport_;

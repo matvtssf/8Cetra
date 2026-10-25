@@ -16,6 +16,8 @@
 // FF4/FF5/FF6 keep the ids they shipped with.
 #include "akseq/driver/registry.h"
 
+#include "it_drivers.h"  // the Impulse Tracker (.it) adapters (docs/138)
+
 #include "akseq/codec/akao/akao_encode.h"
 #include "akseq/codec/akao/akao_effect_map.h"
 #include "akseq/codec/akao/akao_ff8_import.h"
@@ -1277,7 +1279,7 @@ std::span<const OutputDriver* const> builtinOutputDrivers() noexcept {
                                                  &kFf5Output, &kFf6Output,  &kCtOutput, &kRdOutput,
                                                  &kFfxOutput, &kActraiserOutput, &kActraiser2Output,
                                                  &kSmwOutput, &kSd2Output, &kSd3Output,
-                                                 &kSmrpgOutput};
+                                                 &kSmrpgOutput, builtinItOutputDriver()};
   return kOutputs;
 }
 

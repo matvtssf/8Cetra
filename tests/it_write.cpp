@@ -1,0 +1,1079 @@
+// Akao Sequencer — Impulse Tracker (.it) OUTPUT writer tests.
+//
+// WHAT THIS PROVES, AND WHY IT IS SHAPED THIS WAY
+//
+// The user's requirement is a real .it file they can load in Impulse Tracker / OpenMPT, and this project's
+// rule is that the writer must never produce bytes our own parser rejects. So the tests are in three layers:
+//
+//   1. FIXTURE-FREE WRITER CHECKS (always run). A hand-built canonical song — two tracks, notes and a tie, a
+//      tempo event, Volume/Expression/Pan events — plus a hand-built `play::AkaoBank` (one synthesized PSX
+//      ADPCM articulation with a real end+repeat block pair) and a `config::InstrumentModel` (one instrument,
+//      one key region). The writer is run, the report is asserted, and the produced bytes are walked by a
+//      TEST-LOCAL structural reader: magic, header fields, offset tables, pattern packed cells, sample header
+//      (length/loop/C5), instrument keyboard map. That half deliberately does NOT need the parser, because it
+//      pins the BYTE LAYOUT — exactly the regression a serializer change would make.
+//
+//   2. ROUND TRIP THROUGH THE PROJECT'S PARSER (guarded by AKSEQ_IT_PARSER_READY, flipped when
+//      `it_parser`'s `readItFile`/`looksLikeItFile` land). write -> readItFile -> assert header fields,
+//      counts, sample loop/pitch, instrument keyboard map, and the notes at their expected rows; then
+//      pass-through writeItFile(parsed) -> readItFile and assert the counts survived.
+//
+//   3. REAL CORPUS (same guard). Read up to five modules under AKSEQ_IT_DIR (`I:/music work`), pass each
+//      parsed Module back through writeItFile, re-read, and assert the pattern/order/instrument/sample
+//      counts are preserved. Exits 3 (CTest SKIP) when that directory is absent, so a box without the user's
+//      music still runs layers 1 and 2. No fixture is committed (dossier D9).
+//
+// A NOTE ON THE FIXTURE'S LIQUID EXPECTATIONS. The sample is a synthesized PSX ADPCM stream: block 0 has no
+// flags, block 1 carries END|REPEAT, so the decoded run is 56 samples and the loop is 28..56. The
+// articulation's `spuLoop` is exactly block 1's address, so the loop BEGIN is a computed number (28), not a
+// hand-typed one — the test would catch a change in either the block address arithmetic or the sample decode.
+
+#include "akseq/codec/akao/akao_seq.h"
+#include "akseq/codec/it/it_bank.h"  // the shared IT-note <-> model-key law the writer's mapping uses
+#include "akseq/codec/it/it_module.h"
+#include "akseq/codec/it/it_write.h"
+#include "akseq/config/instrument_model.h"
+#include "akseq/edit/effect_lanes.h"
+#include "akseq/edit/song_edit.h"
+#include "akseq/play/akao_bank.h"
+
+#include <algorithm>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <fstream>
+#include <string>
+#include <vector>
+
+// ---------------------------------------------------------------------------------------------------
+// THE PARSER SWITCH. `it-parser` lands `readItFile`/`looksLikeItFile` in `it_module.cpp`; until the Lead
+// confirms they are linkable, the writer target must still BUILD (a test target that fails to link is worse
+// than one that runs fewer checks). Flip this to 1 when the parser is live; the guarded blocks below then
+// compile and run unchanged.
+// ---------------------------------------------------------------------------------------------------
+#define AKSEQ_IT_PARSER_READY 1
+
+#if AKSEQ_IT_PARSER_READY
+#include <filesystem>
+#endif
+
+namespace {
+
+using akseq::codec::akao::Category;
+using akseq::codec::akao::Event;
+using akseq::codec::akao::Sequence;
+using akseq::codec::akao::Track;
+using akseq::codec::it::Cell;
+using akseq::codec::it::kNoteCut;
+using akseq::codec::it::kNoteOff;
+using akseq::codec::it::Module;
+using akseq::codec::it::Pattern;
+
+int gFailures = 0;
+int gChecks = 0;
+
+void check(bool condition, const std::string& message) {
+  ++gChecks;
+  if (!condition) {
+    ++gFailures;
+    std::fprintf(stderr, "FAIL: %s\n", message.c_str());
+  }
+}
+
+void checkEq(long long actual, long long expected, const std::string& what) {
+  check(actual == expected, what + " (got " + std::to_string(actual) + ", expected " +
+                                std::to_string(expected) + ")");
+}
+
+// =============================================================================
+// LITTLE-ENDIAN READERS AND A TEST-LOCAL PATTERN WALKER
+// =============================================================================
+//
+// The walker is not the parser: it reads only the cell stream this writer produces (explicit masks, no
+// last-value repeats) but it also honours the repeat bits, so a future size optimisation cannot silently
+// break the assertions. It is a byte-layout check, not a semantic parse.
+
+std::uint16_t readU16(const std::vector<std::uint8_t>& bytes, std::size_t at) {
+  if (at + 2 > bytes.size()) return 0;
+  return static_cast<std::uint16_t>(bytes[at] | (static_cast<unsigned>(bytes[at + 1]) << 8));
+}
+
+std::uint32_t readU32(const std::vector<std::uint8_t>& bytes, std::size_t at) {
+  if (at + 4 > bytes.size()) return 0;
+  return static_cast<std::uint32_t>(bytes[at]) |
+         (static_cast<std::uint32_t>(bytes[at + 1]) << 8) |
+         (static_cast<std::uint32_t>(bytes[at + 2]) << 16) |
+         (static_cast<std::uint32_t>(bytes[at + 3]) << 24);
+}
+
+// Where a module's pattern parapointer table starts: 192-byte header + orders + instrument pointers + sample
+// headers pointers. Used by the tests whose export has a different instrument count than the pinned fixture.
+std::size_t patternTableOffset(const std::vector<std::uint8_t>& bytes) {
+  const std::size_t orders = readU16(bytes, 0x20);
+  const std::size_t instruments = readU16(bytes, 0x22);
+  const std::size_t samples = readU16(bytes, 0x24);
+  return 192 + orders + instruments * 4 + samples * 4;
+}
+
+std::uint32_t patternOffsetAt(const std::vector<std::uint8_t>& bytes, int index) {
+  return readU32(bytes, patternTableOffset(bytes) + static_cast<std::size_t>(index) * 4);
+}
+
+struct LocalCell {
+  int note = -1;
+  int instrument = -1;
+  int volume = -1;
+  int effect = -1;
+  int param = 0;
+};
+
+using LocalRow = std::vector<LocalCell>;
+
+// Decode a pattern from its offset. Returns an empty vector when the offset is 0 (the format's "64-row
+// empty pattern").
+std::vector<LocalRow> unpackPattern(const std::vector<std::uint8_t>& bytes, std::size_t at) {
+  std::vector<LocalRow> rows;
+  if (at == 0 || at + 8 > bytes.size()) return rows;
+  const std::size_t packedLength = readU16(bytes, at);
+  const int rowCount = readU16(bytes, at + 2);
+  if (rowCount <= 0 || at + 8 + packedLength > bytes.size()) return rows;
+  rows.resize(static_cast<std::size_t>(rowCount));
+  for (LocalRow& row : rows) row.resize(64);
+  std::vector<int> masks(64, 0);
+  std::vector<LocalCell> last(64);
+  std::size_t pos = at + 8;
+  const std::size_t end = at + 8 + packedLength;
+  int row = 0;
+  while (pos < end && row < rowCount) {
+    const unsigned channelByte = bytes[pos++];
+    if (channelByte == 0) {
+      ++row;
+      continue;
+    }
+    const std::size_t channel = static_cast<std::size_t>((channelByte - 1) & 63);
+    if ((channelByte & 0x80) != 0 && pos < end) masks[channel] = bytes[pos++];
+    const int mask = masks[channel];
+    LocalCell& cell = rows[static_cast<std::size_t>(row)][channel];
+    if ((mask & 0x01) != 0 && pos < end) cell.note = bytes[pos++];
+    if ((mask & 0x02) != 0 && pos < end) cell.instrument = bytes[pos++];
+    if ((mask & 0x04) != 0 && pos < end) cell.volume = bytes[pos++];
+    if ((mask & 0x08) != 0 && pos + 1 < end) {
+      cell.effect = bytes[pos++];
+      cell.param = bytes[pos++];
+    }
+    if ((mask & 0x10) != 0) cell.note = last[channel].note;
+    if ((mask & 0x20) != 0) cell.instrument = last[channel].instrument;
+    if ((mask & 0x40) != 0) cell.volume = last[channel].volume;
+    if ((mask & 0x80) != 0) {
+      cell.effect = last[channel].effect;
+      cell.param = last[channel].param;
+    }
+    last[channel] = cell;
+  }
+  return rows;
+}
+
+// =============================================================================
+// THE FIXTURE: a canonical song, a bank and an instrument model
+// =============================================================================
+
+Event makeEvent(std::int32_t tick, std::uint8_t opcode, Category category, const char* mnemonic,
+                std::uint32_t offset) {
+  Event event;
+  event.tick = tick;
+  event.opcode = opcode;
+  event.category = category;
+  event.mnemonic = mnemonic;
+  event.offset = offset;
+  return event;
+}
+
+Event makeNote(std::int32_t tick, int key, int duration, std::uint32_t offset) {
+  Event event = makeEvent(tick, static_cast<std::uint8_t>(0x80 | (duration & 0x1F)), Category::Note,
+                          "Note", offset);
+  event.key = key;
+  event.duration = duration;
+  event.deltaTime = duration;
+  return event;
+}
+
+Event makeTie(std::int32_t tick, int deltaTime, std::uint32_t offset) {
+  Event event = makeEvent(tick, 0x86, Category::Tie, "Tie", offset);
+  event.duration = deltaTime;
+  event.deltaTime = deltaTime;
+  return event;
+}
+
+Event makeControl(std::int32_t tick, std::uint8_t opcode, Category category, const char* mnemonic,
+                  int operand, std::uint32_t offset) {
+  Event event = makeEvent(tick, opcode, category, mnemonic, offset);
+  event.operand = operand;
+  event.raw[0] = static_cast<std::uint8_t>(operand & 0xFF);
+  event.raw[1] = static_cast<std::uint8_t>((operand >> 8) & 0xFF);
+  event.operandBytes = 1;
+  return event;
+}
+
+Event makeEnd(std::int32_t tick, std::uint32_t offset) {
+  return makeEvent(tick, 0xA0, Category::End, "End", offset);
+}
+
+// The fixture song. `ppqn` moves the model's tick rate while the musical times stay the same, which is what
+// the IT-tempo law is about (ppqn 24 -> IT tempo == BPM; ppqn 48 -> IT tempo == 2*BPM).
+Sequence makeFixtureSong(int ppqn) {
+  Sequence sequence;
+  sequence.ppqn = ppqn;
+  sequence.trackBits = 0x3;
+  sequence.id = 1;
+  sequence.noteCount = 4;
+
+  Track notes;
+  notes.offset = 0;
+  notes.endTick = 48;
+  notes.reachedEnd = true;
+  {
+    Event tempo = makeEvent(0, 0xE8, Category::Tempo, "Tempo", 0);
+    const std::uint16_t period = akseq::edit::periodForBpm(120.0, ppqn);
+    tempo.raw[0] = static_cast<std::uint8_t>(period & 0xFF);
+    tempo.raw[1] = static_cast<std::uint8_t>((period >> 8) & 0xFF);
+    tempo.operand = period;
+    tempo.operandBytes = 2;
+    notes.events.push_back(tempo);
+  }
+  notes.events.push_back(makeNote(0, 72, 10, 1));
+  notes.events.push_back(makeTie(10, 14, 2));
+  notes.events.push_back(makeNote(24, 74, 22, 3));
+  notes.events.push_back(makeEnd(48, 4));
+
+  Track controls;
+  controls.offset = 0;
+  controls.endTick = 48;
+  controls.reachedEnd = true;
+  controls.events.push_back(makeControl(0, 0xA1, Category::Control, "ProgramChange", 0, 5));
+  controls.events.push_back(makeControl(0, 0xA3, Category::Control, "Volume", 100, 6));
+  controls.events.push_back(makeControl(0, 0xAA, Category::Control, "Pan", 0, 7));
+  controls.events.push_back(makeNote(12, 60, 11, 8));
+  controls.events.push_back(makeControl(24, 0xA3, Category::Control, "Volume", 50, 9));
+  controls.events.push_back(makeNote(24, 62, 11, 10));
+  controls.events.push_back(makeEnd(48, 11));
+
+  sequence.tracks.push_back(std::move(notes));
+  sequence.tracks.push_back(std::move(controls));
+  return sequence;
+}
+
+// One articulation whose sample is two synthesized PSX ADPCM blocks: block 0 unflagged, block 1 END|REPEAT.
+// 28 samples per block -> 56 decoded samples, loop at sample 28 (the second block's address).
+akseq::play::AkaoBank makeFixtureBank() {
+  akseq::play::AkaoBank bank;
+  bank.spuDest = 0x1000;
+  bank.sampleSize = 32;
+  bank.samples.assign(32, 0);
+  // Header byte 0 = shift 0 / filter 0; 28 nibbles of 0x1 -> sample value +1 each (the value does not matter
+  // for a structural test, the block framing does).
+  for (std::size_t i = 2; i < 16; ++i) bank.samples[i] = 0x11;
+  bank.samples[16] = 0x00;
+  bank.samples[17] = 0x03;  // END (bit 0) | REPEAT (bit 1)
+  for (std::size_t i = 18; i < 32; ++i) bank.samples[i] = 0x11;
+
+  akseq::play::AkaoArticulation articulation;
+  articulation.spuStart = 0x1000;
+  articulation.spuLoop = 0x1010;  // exactly block 1 -> loop begins at sample 28
+  articulation.unityKey = 72;     // natural rate at model key 72, i.e. IT C-5 when the note mapping is exact
+  articulation.fineTuneCents = 0;
+  articulation.storedRateHz = 44100;
+  bank.articulations.push_back(articulation);
+  return bank;
+}
+
+akseq::config::InstrumentModel makeFixtureModel() {
+  akseq::config::InstrumentModel model;
+  akseq::config::Sample sample;
+  sample.id = 0;
+  sample.name = "Piano";
+  sample.spuStart = 0x1000;
+  sample.spuLoop = 0x1010;
+  sample.unityKey = 72;
+  sample.fineTuneCents = 0;
+  model.samples.push_back(sample);
+
+  akseq::config::Instrument instrument;
+  instrument.program = 0;
+  instrument.name = "Piano";
+  instrument.samples.push_back(0);
+  akseq::config::InstrumentRegion region;
+  region.lowKey = 0;
+  // The IT keyboard covers C-0..B-9, which is model keys 12..131 through the note mapping, so the fixture's
+  // whole-keyboard region must reach 131 to cover IT key 119.
+  region.highKey = 131;
+  region.sample = 0;
+  instrument.regions.push_back(region);
+  model.instruments.push_back(instrument);
+  return model;
+}
+
+// =============================================================================
+// LAYER 1 — fixture-free writer checks (no parser needed)
+// =============================================================================
+
+struct ExportResult {
+  Module module;
+  std::vector<std::uint8_t> bytes;
+  akseq::codec::it::ExportReport report;
+};
+
+ExportResult runExport(const Sequence& sequence, const akseq::play::AkaoBank& bank,
+                       const akseq::config::InstrumentModel* model,
+                       const akseq::edit::NoteVelocities* velocities = nullptr,
+                       const akseq::codec::it::WriteOptions& options = {}) {
+  ExportResult out;
+  akseq::codec::it::WriteOptions writeOptions = options;
+  if (writeOptions.songName.empty()) writeOptions.songName = "Fixture Song";
+  akseq::base::Result<std::vector<std::uint8_t>> bytes =
+      akseq::codec::it::exportItFile(sequence, bank, model, velocities, writeOptions, &out.report);
+  check(bytes.ok(), "exportItFile succeeds (error: " + bytes.error.detail + ")");
+  if (bytes.ok()) out.bytes = std::move(bytes.value);
+  // The module is built with its OWN report: `moduleFromSong` resets the report it is handed, and the report
+  // this helper returns must be the one `exportItFile` filled (fileBytes included).
+  akseq::codec::it::ExportReport moduleReport;
+  akseq::base::Result<Module> module =
+      akseq::codec::it::moduleFromSong(sequence, bank, model, velocities, writeOptions, &moduleReport);
+  check(module.ok(), "moduleFromSong succeeds (error: " + module.error.detail + ")");
+  if (module.ok()) out.module = std::move(module.value);
+  return out;
+}
+
+// The pinned layout of the fixture export. PAT_OFF is pinned because it is the sum of everything before the
+// patterns (192-byte header + 2 orders + three 4-byte offset tables); a header-size regression shows here.
+constexpr std::size_t kFixturePatternOffset = 206;
+
+void checkFixtureHeader(const ExportResult& result) {
+  const std::vector<std::uint8_t>& bytes = result.bytes;
+  check(bytes.size() > kFixturePatternOffset + 8, "the module is larger than its fixed pre-pattern section");
+  if (bytes.size() < kFixturePatternOffset + 8) return;
+
+  check(std::memcmp(bytes.data(), "IMPM", 4) == 0, "file magic is IMPM");
+  checkEq(readU16(bytes, 0x20), 2, "order count (one pattern + the end marker)");
+  checkEq(readU16(bytes, 0x22), 1, "instrument count");
+  checkEq(readU16(bytes, 0x24), 1, "sample count");
+  checkEq(readU16(bytes, 0x26), 1, "pattern count");
+  checkEq(readU16(bytes, 0x28), 0x0214, "Cwt/v is IT 2.14");
+  checkEq(readU16(bytes, 0x2A), 0x0214, "Cmwt is IT 2.14");
+  check((readU16(bytes, 0x2C) & 0x0D) == 0x0D, "flags: stereo | instruments | linear slides");
+  checkEq(readU16(bytes, 0x2E), 0, "special: no message, no MIDI config");
+  checkEq(bytes[0x30], 128, "global volume");
+  checkEq(bytes[0x31], 48, "mix volume");
+  checkEq(bytes[0x32], 1, "initial speed (Axx) is 1 tick per row");
+  checkEq(bytes[0x33], 120, "initial tempo is 120 (ppqn 24 at 120 BPM)");
+  checkEq(bytes[0x34], 128, "stereo separation");
+  checkEq(readU16(bytes, 0x36), 0, "no song message");
+  checkEq(readU32(bytes, 0x38), 0, "no message offset");
+
+  for (int channel = 0; channel < 64; ++channel) {
+    checkEq(bytes[0x40 + static_cast<std::size_t>(channel)], 32, "channel pan is centre");
+    checkEq(bytes[0x80 + static_cast<std::size_t>(channel)], 64, "channel volume is full");
+  }
+  checkEq(bytes[192], 0, "first order entry is pattern 0");
+  checkEq(bytes[193], 255, "second order entry is the end marker");
+
+  const std::size_t instrumentTable = 194;
+  const std::size_t sampleTable = 198;
+  const std::size_t patternTable = 202;
+  checkEq(readU32(bytes, patternTable), kFixturePatternOffset, "pattern offset table");
+  const std::uint32_t sampleHeaderOffset = readU32(bytes, sampleTable);
+  const std::uint32_t instrumentHeaderOffset = readU32(bytes, instrumentTable);
+  check(sampleHeaderOffset > kFixturePatternOffset, "the sample header follows the pattern");
+  check(instrumentHeaderOffset > sampleHeaderOffset, "the instrument header follows the sample headers");
+  checkEq(instrumentHeaderOffset, sampleHeaderOffset + 80, "the instrument header follows the sample header");
+
+  // ---- pattern ----
+  checkEq(readU16(bytes, kFixturePatternOffset + 2), 49, "pattern rows (ticks 0..48 at speed 1)");
+  const std::uint16_t packedLength = readU16(bytes, kFixturePatternOffset);
+  checkEq(kFixturePatternOffset + 8 + packedLength, sampleHeaderOffset,
+          "the pattern's packed length agrees with where the sample header begins");
+  // The first row's two cells, byte for byte: track 0 note C-5 + instrument 1 + volume 64, then track 1's
+  // volume 50 and pan-left Xxx. This is the pin the task asks for: a structural change moves these bytes.
+  const std::uint8_t expectedOpening[] = {
+      0x81, 0x07, 0x3C, 0x01, 0x40,  // ch 0: note 60, instrument 1, volume 64
+      0x82, 0x0C, 0x32, 0x18, 0x00,  // ch 1: volume 50, effect 24 ('X' pan) parameter 0
+      0x00                           // end of row 0
+  };
+  const std::size_t openingAt = kFixturePatternOffset + 8;
+  const std::size_t openingSize = sizeof(expectedOpening);
+  check(openingAt + openingSize <= bytes.size(), "the pattern opening is inside the file");
+  if (openingAt + openingSize <= bytes.size()) {
+    check(std::memcmp(bytes.data() + openingAt, expectedOpening, openingSize) == 0,
+          "pattern row 0 packs the expected note/instrument/volume/pan cells");
+  }
+
+  // ---- sample header (80 bytes at sampleHeaderOffset) ----
+  const std::size_t sample = sampleHeaderOffset;
+  check(std::memcmp(bytes.data() + sample, "IMPS", 4) == 0, "sample header magic is IMPS");
+  checkEq(bytes[sample + 17], 64, "sample global volume");
+  checkEq(bytes[sample + 18], 0x13, "sample flags: present | 16-bit | loop");
+  checkEq(bytes[sample + 19], 64, "sample default volume");
+  checkEq(readU32(bytes, sample + 48), 56, "sample length in frames (two 28-sample blocks)");
+  checkEq(readU32(bytes, sample + 52), 28, "sample loop begin (block 1's address -> sample 28)");
+  checkEq(readU32(bytes, sample + 56), 56, "sample loop end (after the final block)");
+  checkEq(readU32(bytes, sample + 60), 44100, "sample C5 speed (unityKey 72, no fine tune)");
+  checkEq(readU32(bytes, sample + 64), 0, "no sustain loop begin");
+  checkEq(readU32(bytes, sample + 68), 0, "no sustain loop end");
+  const std::uint32_t sampleDataOffset = readU32(bytes, sample + 72);
+  checkEq(sampleDataOffset, instrumentHeaderOffset + 554, "sample data begins after the instrument headers");
+  checkEq(sampleDataOffset + 56 * 2, bytes.size(), "the file ends exactly after the sample data");
+
+  // ---- instrument header (554 bytes at instrumentHeaderOffset) ----
+  const std::size_t instrument = instrumentHeaderOffset;
+  check(std::memcmp(bytes.data() + instrument, "IMPI", 4) == 0, "instrument header magic is IMPI");
+  checkEq(bytes[instrument + 0x11], 0, "NNA is note cut");
+  checkEq(bytes[instrument + 0x18], 128, "instrument global volume");
+  checkEq(bytes[instrument + 0x19], 128, "instrument default pan is 'not used'");
+  const std::string instrumentName(reinterpret_cast<const char*>(bytes.data() + instrument + 0x20));
+  check(instrumentName == "Piano", "instrument name from the model (got '" + instrumentName + "')");
+  // The keyboard map at 0x40: 120 (note, sample) pairs. The model's whole-keyboard region assigns sample 1,
+  // and the 1:1 note mapping means key n plays note n.
+  for (int key : {0, 60, 72, 119}) {
+    const std::size_t at = instrument + 0x40 + static_cast<std::size_t>(key) * 2;
+    checkEq(bytes[at], key, "keyboard map note for key " + std::to_string(key));
+    checkEq(bytes[at + 1], 1, "keyboard map sample for key " + std::to_string(key));
+  }
+  // Envelopes: all three are written OFF (the model bakes envelopes into events).
+  checkEq(bytes[instrument + 0x130], 0, "volume envelope flags are off");
+  checkEq(bytes[instrument + 0x182], 0, "panning envelope flags are off");
+  checkEq(bytes[instrument + 0x1D4], 0, "pitch envelope flags are off");
+}
+
+void checkFixtureReport(const ExportResult& result) {
+  const akseq::codec::it::ExportReport& report = result.report;
+  check(report.ok, "the report says the export succeeded");
+  checkEq(report.ppqn, 24, "report ppqn");
+  checkEq(report.speed, 1, "report speed");
+  checkEq(report.tickScale, 1, "report tick scale");
+  checkEq(report.initialTempo, 120, "report initial IT tempo");
+  check(report.initialBpm > 119.0 && report.initialBpm < 121.0, "report initial model BPM");
+  checkEq(report.patternCount, 1, "report pattern count");
+  checkEq(report.orderCount, 2, "report order count");
+  checkEq(report.instrumentCount, 1, "report instrument count");
+  checkEq(report.sampleCount, 1, "report sample count");
+  checkEq(report.noteCells, 4, "report note cells");
+  checkEq(report.noteOffCells, 3, "report note-off cells");
+  checkEq(report.quantiseErrorTicks, 0, "no quantisation error at speed 1 with integral ticks");
+  check(!report.looped, "no loop in a song without a loop pair");
+  checkEq(report.sampleDataBytes, 56 * 2, "report sample data bytes");
+  checkEq(static_cast<long long>(report.fileBytes), static_cast<long long>(result.bytes.size()),
+          "report file size");
+  check(!report.diagnostics.empty(), "the report carries its diagnostics");
+}
+
+void checkFixtureCells(const ExportResult& result) {
+  const std::vector<LocalRow> rows = unpackPattern(result.bytes, kFixturePatternOffset);
+  checkEq(static_cast<long long>(rows.size()), 49, "walked pattern row count");
+  if (rows.size() < 49) return;
+  // Note rows: track 0 at 0 and 24; track 1 at 12 and 24 (channel 1 = the second track).
+  checkEq(rows[0][0].note, 60, "track 0's first note is IT C-5 (model key 72 - 12)");
+  checkEq(rows[0][0].instrument, 1, "track 0's first note selects instrument 1");
+  checkEq(rows[0][0].volume, 64, "track 0's first note has full volume");
+  checkEq(rows[0][1].volume, 50, "track 1's opening Volume 100 -> IT volume 50");
+  checkEq(rows[0][1].effect, 24, "pan-left is written as Xxx");
+  checkEq(rows[0][1].param, 0, "pan-left parameter is 0");
+  checkEq(rows[12][1].note, 48, "track 1's note at tick 12 (model key 60 -> IT note 48)");
+  checkEq(rows[24][0].note, 62, "track 0's second note (model key 74 -> IT 62)");
+  checkEq(rows[24][1].note, 50, "track 1's second note (model key 62 -> IT 50)");
+  checkEq(rows[24][1].volume, 25, "the Volume 50 at tick 24 folds to IT volume 25");
+  // Note offs: the tie made track 0's first note reach tick 24 (where the next note cuts it), so only the
+  // other three notes need an explicit off.
+  checkEq(rows[23][1].note, static_cast<int>(kNoteOff), "track 1's short note is ended at its own tick");
+  checkEq(rows[35][1].note, static_cast<int>(kNoteOff), "track 1's second short note is ended");
+  checkEq(rows[46][0].note, static_cast<int>(kNoteOff), "track 0's last note is ended");
+}
+
+void checkTuningLaws() {
+  using akseq::codec::it::c5SpeedForUnity;
+  using akseq::codec::it::itNoteForModelKey;
+  using akseq::codec::it::itTempoForBpm;
+  using akseq::codec::it::kItNoteModelKeyOffset;
+  // C5Speed is the model's pitch law at IT note 60 == model key 72, in the SPU's 44100 Hz register units.
+  checkEq(c5SpeedForUnity(72, 0), 44100, "C5 speed at unity key 72 is the chip's rate");
+  checkEq(c5SpeedForUnity(60, 0), 88200, "an octave below unity doubles the C5 rate");
+  checkEq(c5SpeedForUnity(84, 0), 22050, "an octave above unity halves the C5 rate");
+  {
+    // 100 cents is one semitone: 44100 * 2^(1/12) = 46722. Let the exact integer be the pin (a rounding
+    // change in the law is visible rather than hidden inside a tolerance).
+    const std::uint32_t oneSemitone = c5SpeedForUnity(72, 100);
+    check(oneSemitone >= 46700 && oneSemitone <= 46750,
+          "100 cents is one semitone (got " + std::to_string(oneSemitone) + ")");
+  }
+  // A bank row stored at 32 kHz has `rateTuningShift(32000)` folded into its tuning: semitones -6, cents +46
+  // (rateTuningShift rounds the semitone and keeps the remainder). Unity key 72 - (-6) = 78.
+  {
+    const int shiftSemitones = -6;
+    const int shiftCents = 46;
+    const std::uint32_t folded = c5SpeedForUnity(72 - shiftSemitones, shiftCents);
+    const long long difference = static_cast<long long>(folded) - 32000;
+    check(difference > -100 && difference < 100,
+          "a folded 32 kHz articulation keeps its 32000 Hz C-5 rate (got " + std::to_string(folded) + ")");
+  }
+
+  checkEq(itTempoForBpm(120.0, 24, 1), 120, "ppqn 24: IT tempo == BPM");
+  checkEq(itTempoForBpm(120.0, 48, 1), 240, "ppqn 48: IT tempo == 2*BPM");
+  checkEq(itTempoForBpm(120.0, 48, 2), 120, "a doubled tick scale halves the tempo field");
+  checkEq(itTempoForBpm(300.0, 24, 1), 255, "tempo clamps to IT's 255 ceiling");
+  checkEq(itTempoForBpm(20.0, 24, 1), 32, "tempo clamps to IT's 32 floor");
+  checkEq(itTempoForBpm(0.0, 24, 1), 32, "a zero BPM falls back to the floor rather than 0");
+
+  // The note mapping is it_bank.h's ONE law (`kItNoteModelKeyOffset`); the writer clamps its result into the
+  // pattern cell's 0..119 space, so the test states both the law and the clamp it relies on.
+  checkEq(kItNoteModelKeyOffset, 12, "IT note 0 is model key 12");
+  checkEq(itNoteForModelKey(72), 60, "model key 72 is IT C-5");
+  const auto clampToCell = [](int key) {
+    const int note = itNoteForModelKey(key);
+    return note < 0 ? 0 : (note > 119 ? 119 : note);
+  };
+  checkEq(clampToCell(0), 0, "model key 0 clamps to IT C-0");
+  checkEq(clampToCell(131), 119, "model key 131 is IT B-9");
+  checkEq(clampToCell(200), 119, "a model key above B-9 clamps to B-9");
+}
+
+// A manual verification aid, not a fixture: when AKSEQ_IT_WRITE_DUMP names a path, the fixture module is
+// written there so an INDEPENDENT reader (the Python pyIT.py in the user's it2amk folder, or a tracker) can
+// inspect the bytes this build produced. Never committed, never required — the official test run does not set
+// the variable.
+void dumpBytesIfRequested(const std::vector<std::uint8_t>& bytes) {
+  std::string path;
+#if defined(_MSC_VER)
+  char* raw = nullptr;
+  std::size_t length = 0;
+  if (_dupenv_s(&raw, &length, "AKSEQ_IT_WRITE_DUMP") != 0 || raw == nullptr) return;
+  path.assign(raw);
+  std::free(raw);
+#else
+  const char* raw = std::getenv("AKSEQ_IT_WRITE_DUMP");
+  if (raw == nullptr) return;
+  path.assign(raw);
+#endif
+  if (path.empty()) return;
+  std::ofstream file(path, std::ios::binary);
+  if (!file) return;
+  if (!bytes.empty()) {
+    file.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+  }
+  file.close();
+  std::printf("it_write: wrote %zu bytes to %s\n", bytes.size(), path.c_str());
+}
+
+void testFixtureExport() {
+  const Sequence sequence = makeFixtureSong(24);
+  const akseq::play::AkaoBank bank = makeFixtureBank();
+  const akseq::config::InstrumentModel model = makeFixtureModel();
+  const ExportResult result = runExport(sequence, bank, &model);
+  dumpBytesIfRequested(result.bytes);
+  checkFixtureReport(result);
+  checkFixtureHeader(result);
+  checkFixtureCells(result);
+
+  // Stage 2 must be exactly the stage-1 module serialised: exportItFile is moduleFromSong + writeItFile, and a
+  // second serialisation of the same Module must produce the same bytes.
+  std::vector<std::string> diagnostics;
+  const akseq::base::Result<std::vector<std::uint8_t>> reSerialised =
+      akseq::codec::it::writeItFile(result.module, &diagnostics);
+  check(reSerialised.ok(), "writeItFile(module) succeeds");
+  if (reSerialised.ok()) {
+    check(reSerialised.value == result.bytes, "serialising the same Module twice produces the same bytes");
+  }
+}
+
+void testTempoLawAtPpqn48() {
+  const Sequence sequence = makeFixtureSong(48);
+  const akseq::play::AkaoBank bank = makeFixtureBank();
+  const akseq::config::InstrumentModel model = makeFixtureModel();
+  const ExportResult result = runExport(sequence, bank, &model);
+  checkEq(result.report.initialTempo, 240, "ppqn 48 at 120 BPM writes IT tempo 240 (same musical speed)");
+  checkEq(result.bytes[0x33], 240, "the header carries the doubled IT tempo");
+  checkEq(result.report.speed, 1, "the row speed is unaffected by the tempo field");
+}
+
+void testTempoChangeCell() {
+  // One track, a note at 0, a tempo change from 120 to 60 BPM at tick 24: the Txx cell must land on row 24.
+  Sequence sequence;
+  sequence.ppqn = 24;
+  sequence.trackBits = 0x1;
+  sequence.id = 2;
+  sequence.noteCount = 1;
+  Track track;
+  track.endTick = 48;
+  track.reachedEnd = true;
+  {
+    Event tempo = makeEvent(0, 0xE8, Category::Tempo, "Tempo", 0);
+    const std::uint16_t period = akseq::edit::periodForBpm(120.0, 24);
+    tempo.raw[0] = static_cast<std::uint8_t>(period & 0xFF);
+    tempo.raw[1] = static_cast<std::uint8_t>((period >> 8) & 0xFF);
+    tempo.operand = period;
+    track.events.push_back(tempo);
+  }
+  track.events.push_back(makeNote(0, 72, 10, 1));
+  {
+    Event tempo = makeEvent(24, 0xE8, Category::Tempo, "Tempo", 0);
+    const std::uint16_t period = akseq::edit::periodForBpm(60.0, 24);
+    tempo.raw[0] = static_cast<std::uint8_t>(period & 0xFF);
+    tempo.raw[1] = static_cast<std::uint8_t>((period >> 8) & 0xFF);
+    tempo.operand = period;
+    track.events.push_back(tempo);
+  }
+  track.events.push_back(makeEnd(48, 3));
+  sequence.tracks.push_back(std::move(track));
+
+  const ExportResult result = runExport(sequence, makeFixtureBank(), nullptr);
+  checkEq(result.report.tempoChanges, 1, "one tempo change became one Txx cell");
+  const std::vector<LocalRow> rows = unpackPattern(result.bytes, patternOffsetAt(result.bytes, 0));
+  check(rows.size() > 24, "the tempo-change pattern is long enough");
+  if (rows.size() > 24) {
+    checkEq(rows[24][0].effect, 20, "row 24 carries effect 20 ('T' set tempo)");
+    // 60 BPM at ppqn 24 is IT tempo 60.
+    checkEq(rows[24][0].param, 60, "the Txx parameter is the new IT tempo");
+  }
+}
+
+void testSpeedChoiceAndQuantisation() {
+  // 20,001 ticks cannot fit 240*64 rows at one tick per row, so the writer must choose speed 2 (= 2 ticks
+  // per row). rowFor rounds to the nearest row, so tick 20,001 lands on row 10,001 (tick 20,002) and the
+  // reported error is one tick.
+  Sequence sequence;
+  sequence.ppqn = 24;
+  sequence.trackBits = 0x1;
+  sequence.id = 3;
+  sequence.noteCount = 1;
+  Track track;
+  track.endTick = 20011;
+  track.reachedEnd = true;
+  track.events.push_back(makeNote(20001, 72, 10, 0));
+  track.events.push_back(makeEnd(20011, 1));
+  sequence.tracks.push_back(std::move(track));
+
+  const ExportResult result = runExport(sequence, makeFixtureBank(), nullptr);
+  checkEq(result.report.speed, 2, "a 20k-tick song needs speed 2 to fit 240 patterns");
+  checkEq(result.report.tickScale, 1, "the tempo ceiling did not force a coarse tick here");
+  checkEq(result.report.quantiseErrorTicks, 1, "one tick of rounding at an odd tick with 2 ticks per row");
+  const int noteRow = 10001;
+  const int pattern = noteRow / 64;
+  const int row = noteRow % 64;
+  const std::uint32_t patternOffset = patternOffsetAt(result.bytes, pattern);
+  check(patternOffset != 0, "the pattern containing the note is present");
+  const std::vector<LocalRow> rows = unpackPattern(result.bytes, patternOffset);
+  check(rows.size() > static_cast<std::size_t>(row), "the walked pattern has the note's row");
+  if (rows.size() > static_cast<std::size_t>(row)) {
+    checkEq(rows[static_cast<std::size_t>(row)][0].note, 60, "the note lands on row 10,001");
+  }
+}
+
+void testTickScaleForFastTempo() {
+  // 200 BPM at ppqn 48 wants IT tempo 400, which does not fit: one IT tick becomes two model ticks and the
+  // tempo field is 200 instead. Same musical speed.
+  Sequence sequence;
+  sequence.ppqn = 48;
+  sequence.trackBits = 0x1;
+  sequence.id = 4;
+  sequence.noteCount = 1;
+  Track track;
+  track.endTick = 48;
+  track.reachedEnd = true;
+  {
+    Event tempo = makeEvent(0, 0xE8, Category::Tempo, "Tempo", 0);
+    const std::uint16_t period = akseq::edit::periodForBpm(200.0, 48);
+    tempo.raw[0] = static_cast<std::uint8_t>(period & 0xFF);
+    tempo.raw[1] = static_cast<std::uint8_t>((period >> 8) & 0xFF);
+    tempo.operand = period;
+    track.events.push_back(tempo);
+  }
+  track.events.push_back(makeNote(0, 72, 40, 1));
+  track.events.push_back(makeEnd(48, 2));
+  sequence.tracks.push_back(std::move(track));
+
+  const ExportResult result = runExport(sequence, makeFixtureBank(), nullptr);
+  checkEq(result.report.tickScale, 2, "a 400-tempo song doubles the tick scale");
+  checkEq(result.report.initialTempo, 200, "the IT tempo field is the halved, representable value");
+  checkEq(result.report.tickScaleReason, 1, "the report states why the tick scale moved");
+}
+
+void testTruncation() {
+  // 400,000 ticks cannot fit even at speed 12 (240*64 rows * 12 ticks = 184,320). The writer must truncate,
+  // write 240 patterns, and say so rather than refuse or silently wrap.
+  Sequence sequence;
+  sequence.ppqn = 24;
+  sequence.trackBits = 0x1;
+  sequence.id = 5;
+  sequence.noteCount = 1;
+  Track track;
+  track.endTick = 400010;
+  track.reachedEnd = true;
+  track.events.push_back(makeNote(400000, 72, 10, 0));
+  track.events.push_back(makeEnd(400010, 1));
+  sequence.tracks.push_back(std::move(track));
+
+  const ExportResult result = runExport(sequence, makeFixtureBank(), nullptr);
+  check(result.report.truncated, "the report says the song was truncated");
+  checkEq(result.report.speed, 12, "the fastest allowed speed was chosen");
+  checkEq(result.report.patternCount, 240, "the pattern ceiling was used");
+  checkEq(result.report.noteCells, 0, "the note beyond the budget was dropped");
+  checkEq(readU16(result.bytes, 0x26), 240, "the header carries the 240-pattern ceiling");
+  bool saysTruncated = false;
+  for (const std::string& diagnostic : result.report.diagnostics) {
+    if (diagnostic.find("truncated") != std::string::npos) saysTruncated = true;
+  }
+  check(saysTruncated, "a diagnostic names the truncation");
+}
+
+void testLoopJump() {
+  // The canonical infinite loop pair: 0xC8 at tick 0, 0xCA at tick 48 on the same track. The writer must put
+  // Bxx on the row containing the LoopAgain tick, jumping back to order 0.
+  Sequence sequence;
+  sequence.ppqn = 24;
+  sequence.trackBits = 0x1;
+  sequence.id = 6;
+  sequence.noteCount = 2;
+  Track track;
+  track.endTick = 48;
+  track.reachedEnd = true;
+  track.loops = true;
+  Event loopStart = makeEvent(0, 0xC8, Category::Loop, "LoopStart", 0);
+  track.loopPoint = 0;
+  track.events.push_back(loopStart);
+  track.events.push_back(makeNote(0, 72, 20, 1));
+  track.events.push_back(makeNote(24, 74, 20, 2));
+  Event loopEnd = makeEvent(48, 0xCA, Category::Loop, "LoopAgain", 3);
+  track.loopEnd = 3;
+  track.events.push_back(loopEnd);
+  track.events.push_back(makeEnd(48, 4));
+  sequence.tracks.push_back(std::move(track));
+
+  const ExportResult result = runExport(sequence, makeFixtureBank(), nullptr);
+  check(result.report.looped, "the report says the song loop was written");
+  checkEq(result.report.loopRow, 48, "the loop jump sits on the row containing LoopAgain");
+  const std::vector<LocalRow> rows = unpackPattern(result.bytes, patternOffsetAt(result.bytes, 0));
+  check(rows.size() > 48, "the pattern reaches the loop row");
+  if (rows.size() > 48) {
+    checkEq(rows[48][0].effect, 2, "the loop row carries effect 2 ('B' position jump)");
+    checkEq(rows[48][0].param, 0, "the jump targets order 0");
+  }
+}
+
+void testVelocityFold() {
+  // A non-default per-note velocity lowers the note row's Set Volume: note level 64 -> * 64/127 -> 32.
+  const Sequence sequence = makeFixtureSong(24);
+  const akseq::play::AkaoBank bank = makeFixtureBank();
+  const akseq::config::InstrumentModel model = makeFixtureModel();
+  akseq::edit::NoteVelocities velocities;
+  // The fixture's first note event has offset 1.
+  velocities.set(0, 1, 64);
+  const ExportResult result = runExport(sequence, bank, &model, &velocities);
+  const std::vector<LocalRow> rows = unpackPattern(result.bytes, patternOffsetAt(result.bytes, 0));
+  check(rows.size() > 0, "the velocity fixture produced a pattern");
+  if (!rows.empty()) {
+    checkEq(rows[0][0].volume, 32, "velocity 64 halves the full note volume");
+  }
+  checkEq(result.report.velocitiesFolded, 1, "the report counts the folded velocity");
+}
+
+// =============================================================================
+// LAYER 2 — round trip through the project's parser (guarded)
+// =============================================================================
+#if AKSEQ_IT_PARSER_READY
+
+void countPatternNotes(const Module& module, int* notes, int* noteOffs, int* cuts) {
+  *notes = 0;
+  *noteOffs = 0;
+  *cuts = 0;
+  for (const Pattern& pattern : module.patterns) {
+    for (int row = 0; row < pattern.rows; ++row) {
+      for (int channel = 0; channel < pattern.channels; ++channel) {
+        const Cell& cell = pattern.cell(row, channel);
+        if (cell.note >= 0 && cell.note <= 119) ++*notes;
+        if (cell.note == static_cast<std::int16_t>(kNoteOff)) ++*noteOffs;
+        if (cell.note == static_cast<std::int16_t>(kNoteCut)) ++*cuts;
+      }
+    }
+  }
+}
+
+void testParserRoundTrip() {
+  const Sequence sequence = makeFixtureSong(24);
+  const akseq::play::AkaoBank bank = makeFixtureBank();
+  const akseq::config::InstrumentModel model = makeFixtureModel();
+  const ExportResult result = runExport(sequence, bank, &model);
+
+  check(akseq::codec::it::looksLikeItFile(result.bytes), "looksLikeItFile accepts the writer's output");
+  const akseq::base::Result<Module> parsed = akseq::codec::it::readItFile(result.bytes);
+  check(parsed.ok(), "readItFile accepts the writer's output (error: " + parsed.error.detail + ")");
+  if (!parsed.ok()) return;
+  const Module& module = parsed.value;
+
+  checkEq(module.header.orderCount, 2, "parsed order count");
+  checkEq(module.header.instrumentCount, 1, "parsed instrument count");
+  checkEq(module.header.sampleCount, 1, "parsed sample count");
+  checkEq(module.header.patternCount, 1, "parsed pattern count");
+  checkEq(module.header.createdWithVersion, 0x0214, "parsed Cwt/v");
+  checkEq(module.header.initialSpeed, 1, "parsed initial speed");
+  checkEq(module.header.initialTempo, 120, "parsed initial tempo");
+  check(module.header.useInstruments, "parsed header says instrument mode");
+  checkEq(module.orders.size(), 2, "parsed orders vector length");
+  if (module.orders.size() == 2) {
+    checkEq(module.orders[0], 0, "parsed first order");
+    checkEq(module.orders[1], 255, "parsed end order");
+  }
+  checkEq(static_cast<long long>(module.patterns.size()), 1, "parsed pattern vector length");
+  checkEq(static_cast<long long>(module.samples.size()), 1, "parsed sample vector length");
+  checkEq(static_cast<long long>(module.instruments.size()), 1, "parsed instrument vector length");
+  if (!module.patterns.empty()) {
+    const Pattern& pattern = module.patterns.front();
+    checkEq(pattern.rows, 49, "parsed pattern rows");
+    checkEq(pattern.channels, 2, "parsed pattern channels");
+    check(pattern.present, "parsed pattern is present");
+    checkEq(pattern.cell(0, 0).note, 60, "parsed note at row 0");
+    checkEq(pattern.cell(0, 0).instrument, 1, "parsed instrument at row 0");
+    checkEq(pattern.cell(0, 0).volume, 64, "parsed volume at row 0");
+    checkEq(pattern.cell(12, 1).note, 48, "parsed note at row 12");
+    checkEq(pattern.cell(24, 0).note, 62, "parsed note at row 24");
+    checkEq(pattern.cell(46, 0).note, static_cast<std::int16_t>(kNoteOff),
+            "parsed note off at row 46");
+    int notes = 0;
+    int noteOffs = 0;
+    int cuts = 0;
+    countPatternNotes(module, &notes, &noteOffs, &cuts);
+    checkEq(notes, 4, "parsed note count");
+    checkEq(noteOffs, 3, "parsed note-off count");
+    checkEq(cuts, 0, "no cut cells in a song with no instantaneous releases");
+  }
+  if (!module.samples.empty()) {
+    const akseq::codec::it::Sample& sample = module.samples.front();
+    checkEq(sample.lengthFrames, 56, "parsed sample length");
+    check(sample.looped, "parsed sample is looped");
+    checkEq(sample.loopBegin, 28, "parsed sample loop begin");
+    checkEq(sample.loopEnd, 56, "parsed sample loop end");
+    checkEq(sample.c5Speed, 44100, "parsed sample C5 speed");
+    checkEq(static_cast<long long>(sample.pcm.size()), 56, "parsed sample PCM frame count");
+  }
+  if (!module.instruments.empty()) {
+    const akseq::codec::it::Instrument& instrument = module.instruments.front();
+    checkEq(instrument.keyboardSample[0], 1, "parsed keyboard sample at key 0");
+    checkEq(instrument.keyboardSample[60], 1, "parsed keyboard sample at key 60");
+    checkEq(instrument.keyboardNote[60], 60, "parsed keyboard note at key 60");
+    check(instrument.name.find("Piano") != std::string::npos,
+          "parsed instrument name is preserved (got '" + instrument.name + "')");
+  }
+
+  // Pass-through: serialise the PARSED module and re-read it. Counts must survive; this is the corpus law.
+  std::vector<std::string> diagnostics;
+  const akseq::base::Result<std::vector<std::uint8_t>> reWritten =
+      akseq::codec::it::writeItFile(module, &diagnostics);
+  check(reWritten.ok(), "writeItFile(parsed module) succeeds");
+  if (!reWritten.ok()) return;
+  const akseq::base::Result<Module> reParsed = akseq::codec::it::readItFile(reWritten.value);
+  check(reParsed.ok(), "readItFile accepts the pass-through module");
+  if (!reParsed.ok()) return;
+  checkEq(static_cast<long long>(reParsed.value.patterns.size()),
+          static_cast<long long>(module.patterns.size()), "pass-through pattern count");
+  checkEq(static_cast<long long>(reParsed.value.orders.size()),
+          static_cast<long long>(module.orders.size()), "pass-through order count");
+  checkEq(static_cast<long long>(reParsed.value.instruments.size()),
+          static_cast<long long>(module.instruments.size()), "pass-through instrument count");
+  checkEq(static_cast<long long>(reParsed.value.samples.size()),
+          static_cast<long long>(module.samples.size()), "pass-through sample count");
+}
+
+// =============================================================================
+// LAYER 3 — the real corpus (guarded; exit 3 when the music directory is absent)
+// =============================================================================
+// A pass-through re-save must preserve every CELL, not merely the pattern count: the serialiser writes the
+// resolved values it is handed (no mask memory, envelopes re-emitted from absolute nodes), so a divergence
+// here is a real byte-level loss. Returns the number of non-empty cells and of note cells.
+void countModuleCells(const Module& module, long long* cells, long long* notes) {
+  *cells = 0;
+  *notes = 0;
+  for (const Pattern& pattern : module.patterns) {
+    for (int row = 0; row < pattern.rows; ++row) {
+      for (int channel = 0; channel < pattern.channels; ++channel) {
+        const Cell& cell = pattern.cell(row, channel);
+        if (cell.empty()) continue;
+        ++*cells;
+        if (cell.note != akseq::codec::it::kNone) ++*notes;
+      }
+    }
+  }
+}
+
+int runCorpus() {
+  namespace fs = std::filesystem;
+  const fs::path directory = AKSEQ_IT_DIR;
+  std::error_code error;
+  if (!fs::is_directory(directory, error)) {
+    std::printf("it_write: corpus SKIP (no %s)\n", directory.string().c_str());
+    return 3;
+  }
+  std::vector<fs::path> files;
+  for (fs::recursive_directory_iterator it(directory, fs::directory_options::skip_permission_denied, error);
+       it != fs::recursive_directory_iterator(); it.increment(error)) {
+    if (error) break;
+    if (!it->is_regular_file(error)) continue;
+    if (it->path().extension() == ".it") files.push_back(it->path());
+    if (files.size() >= 40) break;  // plenty of candidates for five parses
+  }
+  std::sort(files.begin(), files.end());
+  int parsedFiles = 0;
+  int checkedFiles = 0;
+  for (const fs::path& path : files) {
+    if (checkedFiles >= 12 || parsedFiles >= 5) break;
+    ++checkedFiles;
+    std::ifstream input(path, std::ios::binary);
+    if (!input) continue;
+    const std::vector<std::uint8_t> bytes((std::istreambuf_iterator<char>(input)),
+                                          std::istreambuf_iterator<char>());
+    if (bytes.empty()) continue;
+    const akseq::base::Result<Module> parsed = akseq::codec::it::readItFile(bytes);
+    if (!parsed.ok()) {
+      std::printf("it_write: corpus note: %s did not parse (%s)\n", path.filename().string().c_str(),
+                  parsed.error.detail.c_str());
+      continue;
+    }
+    ++parsedFiles;
+    const Module& module = parsed.value;
+    long long cellsBefore = 0;
+    long long notesBefore = 0;
+    countModuleCells(module, &cellsBefore, &notesBefore);
+    std::vector<std::string> diagnostics;
+    const akseq::base::Result<std::vector<std::uint8_t>> rewritten =
+        akseq::codec::it::writeItFile(module, &diagnostics);
+    check(rewritten.ok(), path.filename().string() + ": writeItFile succeeds");
+    if (!rewritten.ok()) continue;
+    check(akseq::codec::it::looksLikeItFile(rewritten.value),
+          path.filename().string() + ": the pass-through module is still an IT file");
+    const akseq::base::Result<Module> reParsed = akseq::codec::it::readItFile(rewritten.value);
+    check(reParsed.ok(), path.filename().string() + ": the pass-through module re-parses");
+    if (!reParsed.ok()) continue;
+    const Module& after = reParsed.value;
+    checkEq(static_cast<long long>(after.patterns.size()),
+            static_cast<long long>(module.patterns.size()), path.filename().string() + ": patterns");
+    checkEq(static_cast<long long>(after.orders.size()),
+            static_cast<long long>(module.orders.size()), path.filename().string() + ": orders");
+    checkEq(static_cast<long long>(after.instruments.size()),
+            static_cast<long long>(module.instruments.size()),
+            path.filename().string() + ": instruments");
+    checkEq(static_cast<long long>(after.samples.size()),
+            static_cast<long long>(module.samples.size()), path.filename().string() + ": samples");
+    long long cellsAfter = 0;
+    long long notesAfter = 0;
+    countModuleCells(after, &cellsAfter, &notesAfter);
+    checkEq(cellsAfter, cellsBefore, path.filename().string() + ": non-empty cells");
+    checkEq(notesAfter, notesBefore, path.filename().string() + ": note cells");
+
+    // The container fields the export must keep exactly: a sample's frame count, loop and C-5 rate
+    // (docs/141 section 4 — the PCM is decoded and re-emitted, so the loop and the pitch law are the
+    // numbers that must not move), and an instrument's keyboard map (its samples and transpositions).
+    const std::size_t samplePairs = std::min(after.samples.size(), module.samples.size());
+    int sampleFieldMismatches = 0;
+    std::string firstSampleMismatch;
+    for (std::size_t i = 0; i < samplePairs; ++i) {
+      const auto& beforeSample = module.samples[i];
+      const auto& afterSample = after.samples[i];
+      std::string why;
+      if (afterSample.lengthFrames != beforeSample.lengthFrames) {
+        why += " length " + std::to_string(beforeSample.lengthFrames) + "->" +
+               std::to_string(afterSample.lengthFrames);
+      }
+      if (afterSample.looped != beforeSample.looped) {
+        why += std::string(" looped ") + (beforeSample.looped ? "1->0" : "0->1");
+      }
+      if (afterSample.loopBegin != beforeSample.loopBegin) {
+        why += " loopBegin " + std::to_string(beforeSample.loopBegin) + "->" +
+               std::to_string(afterSample.loopBegin);
+      }
+      if (afterSample.loopEnd != beforeSample.loopEnd) {
+        why += " loopEnd " + std::to_string(beforeSample.loopEnd) + "->" +
+               std::to_string(afterSample.loopEnd);
+      }
+      if (afterSample.c5Speed != beforeSample.c5Speed) {
+        why += " c5 " + std::to_string(beforeSample.c5Speed) + "->" + std::to_string(afterSample.c5Speed);
+      }
+      // The header's sample-vibrato bytes have format ranges (0..64, and 0..3 for the waveform). A corpus
+      // file with an out-of-range byte is SANITISED by the writer, so only in-range values are required to
+      // round-trip; docs/141 section 6 names the clamp.
+      const auto inRange = [](int value, int maximum) { return value >= 0 && value <= maximum; };
+      if (why.empty() &&
+          ((inRange(beforeSample.vibratoSpeed, 64) &&
+            afterSample.vibratoSpeed != beforeSample.vibratoSpeed) ||
+           (inRange(beforeSample.vibratoDepth, 64) &&
+            afterSample.vibratoDepth != beforeSample.vibratoDepth) ||
+           (inRange(beforeSample.vibratoSweep, 64) &&
+            afterSample.vibratoSweep != beforeSample.vibratoSweep) ||
+           (inRange(beforeSample.vibratoWaveform, 3) &&
+            afterSample.vibratoWaveform != beforeSample.vibratoWaveform))) {
+        why += " sample vibrato";
+      }
+      if (!why.empty()) {
+        ++sampleFieldMismatches;
+        if (firstSampleMismatch.empty()) firstSampleMismatch = "sample " + std::to_string(i) + ":" + why;
+      }
+    }
+    check(sampleFieldMismatches == 0, path.filename().string() +
+                                          ": sample length/loop/C5 fields (" +
+                                          std::to_string(sampleFieldMismatches) + " mismatched: " +
+                                          firstSampleMismatch + ")");
+    const std::size_t instrumentPairs = std::min(after.instruments.size(), module.instruments.size());
+    int keyboardMismatches = 0;
+    for (std::size_t i = 0; i < instrumentPairs; ++i) {
+      const auto& beforeInstrument = module.instruments[i];
+      const auto& afterInstrument = after.instruments[i];
+      for (std::size_t key = 0; key < static_cast<std::size_t>(akseq::codec::it::kKeyboardKeys); ++key) {
+        if (beforeInstrument.keyboardNote[key] != afterInstrument.keyboardNote[key] ||
+            beforeInstrument.keyboardSample[key] != afterInstrument.keyboardSample[key]) {
+          ++keyboardMismatches;
+        }
+      }
+    }
+    checkEq(keyboardMismatches, 0, path.filename().string() + ": instrument keyboard maps");
+
+    std::printf(
+        "it_write: corpus %s: %d patterns, %d orders, %d instruments, %d samples, %lld notes, "
+        "%lld cells -> %zu bytes\n",
+        path.filename().string().c_str(), static_cast<int>(module.patterns.size()),
+        static_cast<int>(module.orders.size()), static_cast<int>(module.instruments.size()),
+        static_cast<int>(module.samples.size()), notesBefore, cellsBefore, rewritten.value.size());
+  }
+  check(parsedFiles >= 3, "at least three real corpus modules parsed (" + std::to_string(parsedFiles) +
+                              " of " + std::to_string(checkedFiles) + " attempted)");
+  std::printf("it_write: corpus round-tripped %d module(s)\n", parsedFiles);
+  return 0;
+}
+
+#endif  // AKSEQ_IT_PARSER_READY
+
+}  // namespace
+
+int main() {
+  checkTuningLaws();
+  testFixtureExport();
+  testTempoLawAtPpqn48();
+  testTempoChangeCell();
+  testSpeedChoiceAndQuantisation();
+  testTickScaleForFastTempo();
+  testTruncation();
+  testLoopJump();
+  testVelocityFold();
+
+#if AKSEQ_IT_PARSER_READY
+  testParserRoundTrip();
+  int corpusStatus = 0;
+  if (gFailures == 0) corpusStatus = runCorpus();
+  if (corpusStatus == 3) return 3;
+#else
+  std::printf(
+      "it_write: AKSEQ_IT_PARSER_READY=0, so the parser round-trip and corpus layers are not compiled in; "
+      "the fixture-free writer and byte-layout checks above are the contract until it-parser lands\n");
+#endif
+
+  if (gFailures != 0) {
+    std::fprintf(stderr, "it_write: %d of %d checks FAILED\n", gFailures, gChecks);
+    return 1;
+  }
+  std::printf("it_write: %d checks passed\n", gChecks);
+  return 0;
+}

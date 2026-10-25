@@ -6,6 +6,8 @@
 // against the same contract with no access to this file (docs/84).
 #include "akseq/driver/registry.h"
 
+#include "it_drivers.h"  // the Impulse Tracker (.it) adapters (docs/138)
+
 #include "akseq/codec/akao/akao_ff8_import.h"
 #include "akseq/codec/akao/akao_ff9_import.h"
 #include "akseq/codec/nds/nds_import.h"
@@ -365,7 +367,7 @@ std::span<const InputDriver* const> builtinInputDrivers() noexcept {
   // other structural predicates.
   static const InputDriver* const kInputs[] = {&kFf8,   &kFf9,   &kFf5Psx, &kFf1Psx, &kFf6Psx,
                                                &kCtPsx, &kXg,     &kCtDs,   &kFf3Ds,  &kFf4Ds,
-                                               &kNds,   &kFfx,    &kFf7};
+                                               &kNds,   &kFfx,    builtinItInputDriver(), &kFf7};
   return kInputs;
 }
 

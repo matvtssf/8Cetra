@@ -907,6 +907,49 @@ class LaneCanvas : public QWidget {
     editHandler_ = std::move(handler);
     update();
   }
+  // THE PER-NOTE VELOCITY EXTENSION (docs/138 §4.6): the shell's table, pushed into the page like the theme
+  // and the model. Null means "this session has no velocity state" and then `effectLanes` reports no Velocity
+  // lane at all, so the page is empty for the honest reason.
+  void setNoteVelocities(const akseq::edit::NoteVelocities* velocities) {
+    velocities_ = velocities;
+    rebuild();
+  }
+  void setVelocityEditHandler(EffectRackView::VelocityEditHandler handler) {
+    velocityEditHandler_ = std::move(handler);
+  }
+  // One velocity bar per note: the value the table holds for this track, at the note's tick. Read from the
+  // lane the model reports, so the bars and the playback expansion can never disagree about which notes
+  // carry a velocity.
+  [[nodiscard]] int velocityPointCount() const {
+    if (kind_ != EffectKind::Velocity || lanes_.empty()) return 0;
+    return static_cast<int>(lanes_.front().points.size());
+  }
+  [[nodiscard]] int selectedVelocityValue() const {
+    if (kind_ != EffectKind::Velocity || lanes_.empty() || selectedPoint_ < 0 ||
+        selectedPoint_ >= static_cast<int>(lanes_.front().points.size())) {
+      return -1;
+    }
+    return lanes_.front().points[static_cast<std::size_t>(selectedPoint_)].value;
+  }
+  // THE VELOCITY PAGE'S SELF-TEST SEAMS. `--selftest-ui` drives the same handler a mouse release does, so a
+  // drag that is not connected cannot pass by calling the model directly.
+  [[nodiscard]] bool selectFirstVelocityPoint() {
+    if (!isVelocityPage()) return false;
+    selectedPoint_ = 0;
+    update();
+    return true;
+  }
+  [[nodiscard]] bool setSelectedVelocity(int velocity) {
+    if (!isVelocityPage() || selectedPoint_ < 0 ||
+        selectedPoint_ >= static_cast<int>(lanes_.front().points.size()) ||
+        velocityEditHandler_ == nullptr) {
+      return false;
+    }
+    const int clamped = std::clamp(velocity, akseq::edit::NoteVelocities::kMin,
+                                   akseq::edit::NoteVelocities::kMax);
+    return velocityEditHandler_(track_, lanes_.front().points[static_cast<std::size_t>(selectedPoint_)].offset,
+                                clamped);
+  }
   // The gestures, as callables: mouse gestures and the self-test seam use the SAME functions, so a check
   // cannot pass through a path the user does not have.
   [[nodiscard]] bool moveSelectedNode(std::int32_t tick);
@@ -1069,6 +1112,12 @@ class LaneCanvas : public QWidget {
   void insertNodeAt(int tick, int val);
   void handleQuickAddClick(const QPoint& pos);
   [[nodiscard]] bool selectSwitchPointAt(const QPoint& pos);
+  // A velocity bar is hit-tested at its TOP CAP, not anywhere on the stem: the stem of a quiet note is a long
+  // line, and selecting by "nearest stem" would pick the wrong note whenever two notes are close in time.
+  [[nodiscard]] bool selectVelocityPointAt(const QPoint& pos);
+  [[nodiscard]] bool isVelocityPage() const {
+    return kind_ == EffectKind::Velocity && velocities_ != nullptr && !lanes_.empty();
+  }
   void updateSwitchInfo();
   void positionSwitchInfo();
   [[nodiscard]] int adsrLatchValue(akseq::edit::EffectNodeKind kind) const;
@@ -1149,6 +1198,14 @@ class LaneCanvas : public QWidget {
   int dragStartX_ = 0;
   std::int32_t dragTargetTick_ = 0;
   bool dragMoved_ = false;
+  // THE PER-NOTE VELOCITY TABLE (docs/138 §4.6), when the shell has one; not owned. Null means the Velocity
+  // page cannot exist (the model reports no lane), so this is also the "is this a velocity page" gate.
+  const akseq::edit::NoteVelocities* velocities_ = nullptr;
+  EffectRackView::VelocityEditHandler velocityEditHandler_;
+  // A VELOCITY DRAG IN FLIGHT: the value the bar started on and the value under the cursor. The commit
+  // happens on release, exactly like every other node gesture.
+  int dragStartValue_ = -1;
+  int dragValue_ = -1;
   // The selection to restore after the shell's synchronous rebuild replays the pages from the model.
   bool rememberSelection_ = false;
   bool rememberIsLevel_ = false;
@@ -1225,7 +1282,7 @@ void LaneCanvas::rebuild() {
     return;
   }
 
-  const auto all = akseq::edit::effectLanes(*seq_, static_cast<std::uint8_t>(track_), nullptr);
+  const auto all = akseq::edit::effectLanes(*seq_, static_cast<std::uint8_t>(track_), velocities_);
   if (page_ == 1 || page_ == 3) {
     // TEMPO / MARKERS TAB: uses tempo_ / markers and measureTicks_, already populated.
     updateEditor();
@@ -1238,7 +1295,7 @@ void LaneCanvas::rebuild() {
     // different pictures of the same song. The tempo map is the TOP row of these rows, not a band pinned to
     // the bottom of the pane (see paintEvent).
     lanes_.clear();
-    const auto rack = akseq::edit::effectRack(*seq_, static_cast<std::uint8_t>(track_), nullptr);
+    const auto rack = akseq::edit::effectRack(*seq_, static_cast<std::uint8_t>(track_), velocities_);
     for (const auto& row : rack) {
       if (!row.inUse) continue;
       EffectLane summary;
@@ -1298,6 +1355,24 @@ void LaneCanvas::rebuild() {
 }
 
 QString LaneCanvas::valuesText(const EffectLane& lane) const {
+  // THE VELOCITY PAGE'S STRIP COUNTS NOTES AND NAMES THE RANGE (docs/138 §4.6). A tick:value list of every
+  // note would be thousands of entries and would say nothing the bars do not: a velocity belongs to an onset,
+  // so the useful summary is how many onsets carry one and the span they cover.
+  if (lane.kind == EffectKind::Velocity) {
+    if (lane.points.empty()) {
+      return QString::fromStdString(akseq::loc::tr("effect.rack.noValues"));
+    }
+    int minimum = akseq::edit::NoteVelocities::kMax;
+    int maximum = akseq::edit::NoteVelocities::kMin;
+    for (const auto& point : lane.points) {
+      minimum = std::min(minimum, point.value);
+      maximum = std::max(maximum, point.value);
+    }
+    return QStringLiteral("%1 notes   velocity %2..%3")
+        .arg(static_cast<int>(lane.points.size()))
+        .arg(minimum)
+        .arg(maximum);
+  }
   // THE VOLUME PAGE'S STRIP SAYS WHAT IS ON THE LANE, not a bare tick:value list: the tab's whole point is
   // that the breakpoints are different KINDS, so the header counts them (the left pane explains one).
   if (lane.kind == EffectKind::Volume && !levelNodes_.empty()) return nodeSummaryText();
@@ -1445,6 +1520,10 @@ void LaneCanvas::paintLane(QPainter& p, const EffectLane& lane, const QRect& ban
   const int plotH = std::max(1, plotBottom - plotTop);
   const int midY = (plotTop + plotBottom) / 2;
   const bool isSwitch = akseq::edit::isSwitchEffect(lane.kind);
+  // THE PER-NOTE VELOCITY LANE IS A BAR CHART, NOT A CURVE (docs/138 §4.6): each point is ONE NOTE's
+  // velocity at the note's tick, so a line between two points would draw an interpolation the audio never
+  // plays. It is excluded from the generic curve paths below and drawn as bars further down.
+  const bool isVelocity = (lane.kind == akseq::edit::EffectKind::Velocity);
   const bool isPitchWheel = (lane.kind == akseq::edit::EffectKind::PitchWheel);
   constexpr double kPitchWheelMax = 12.0;
   const int yOn = plotTop + 4;
@@ -1496,6 +1575,33 @@ void LaneCanvas::paintLane(QPainter& p, const EffectLane& lane, const QRect& ban
     // A centre guide, so a pan/pitch-wheel lane's zero and a level lane's midpoint are readable without a grid.
     p.setPen(theme_.rowLine);
     p.drawLine(band.left() + 1, midY, band.right() - 1, midY);
+  }
+
+  // ---- THE VELOCITY BARS ------------------------------------------------------------------------
+  //
+  // One bar per note, from the lane's baseline to the note's velocity: the height IS the level the Player
+  // applies to that note (`edit::expandVelocityForPlayback` composes the same table), so the picture and the
+  // audio share one source. Selected bar gets the accent, and the bar is capped with a 3 px head so a bar
+  // whose top is hidden by the band edge is still readable.
+  if (isVelocity) {
+    const QColor barColour = theme_.effectColour(lane.kind, Theme::EffectSegmentType::Set);
+    for (std::size_t i = 0; i < lane.points.size(); ++i) {
+      const auto& pt = lane.points[i];
+      const int x = xForTick(pt.tick);
+      if (x < band.left() + 1 || x > band.right() - 1) continue;
+      const bool selected = page_ == 2 && static_cast<int>(i) == selectedPoint_;
+      // WHILE A DRAG IS IN FLIGHT the selected bar draws the value under the cursor, not the model's value:
+      // the page is the drag's feedback, and the model is not written until release.
+      const int shownValue = (selected && dragValue_ > 0) ? dragValue_ : pt.value;
+      const int y = yForValue(shownValue);
+      p.setPen(QPen(selected ? theme_.accent : barColour, selected ? 2.6 : 1.8, Qt::SolidLine,
+                    Qt::RoundCap));
+      p.drawLine(x, plotBottom, x, y);
+      p.setPen(Qt::NoPen);
+      p.setBrush(selected ? theme_.accent : barColour);
+      p.drawRect(QRect(x - 1, y - 1, 3, 2));
+    }
+    p.setBrush(Qt::NoBrush);
   }
 
   // Determine end of track for holding static envelope values.
@@ -1673,7 +1779,7 @@ void LaneCanvas::paintLane(QPainter& p, const EffectLane& lane, const QRect& ban
   // registers, and a line from an attack rate to a sustain level would draw an interpolation between two
   // different parameters. The band, grid, axis labels and typed glyphs carry the page; the rail's points
   // are the glyphs themselves.
-  if (!akseq::edit::isDiscreteEffect(lane.kind)) {
+  if (!akseq::edit::isDiscreteEffect(lane.kind) && !isVelocity) {
     if (lane.points.size() == 1) {
       const auto& pt = lane.points.front();
       const int xA = xForTick(pt.tick);
@@ -2653,6 +2759,30 @@ bool LaneCanvas::selectSwitchPointAt(const QPoint& pos) {
     const auto& point = lanes_.front().points[i];
     const int x = xForTick(point.tick);
     const int y = yForEffectNode(point.value, band);
+    const long long dx = x - pos.x();
+    const long long dy = y - pos.y();
+    const long long distance = dx * dx + dy * dy;
+    if (distance <= bestDistance) {
+      bestDistance = distance;
+      best = static_cast<int>(i);
+    }
+  }
+  if (best < 0) return false;
+  selectedPoint_ = best;
+  update();
+  return true;
+}
+
+bool LaneCanvas::selectVelocityPointAt(const QPoint& pos) {
+  if (!isVelocityPage()) return false;
+  const QRect band = effectBandRect();
+  if (pos.x() < band.left() - 8 || pos.x() > band.right() + 8) return false;
+  int best = -1;
+  long long bestDistance = 14LL * 14LL;
+  for (std::size_t i = 0; i < lanes_.front().points.size(); ++i) {
+    const auto& point = lanes_.front().points[i];
+    const int x = xForTick(point.tick);
+    const int y = yForLevel(point.value, band);
     const long long dx = x - pos.x();
     const long long dy = y - pos.y();
     const long long distance = dx * dx + dy * dy;
@@ -3688,6 +3818,32 @@ void LaneCanvas::mousePressEvent(QMouseEvent* event) {
     update();
     return;
   }
+  // A VELOCITY BAR: left-drag vertically sets that note's velocity. There is no insert/delete/move gesture on
+  // this page (a velocity belongs to a note that already exists), so the generic node gestures are skipped.
+  if (kind_ == EffectKind::Velocity) {
+    if (event->button() != Qt::LeftButton) {
+      QWidget::mousePressEvent(event);
+      return;
+    }
+    if (!selectVelocityPointAt(pos)) {
+      dragging_ = false;
+      QWidget::mousePressEvent(event);
+      return;
+    }
+    updateEditor();
+    dragging_ = true;
+    dragMoved_ = false;
+    dragStartX_ = pos.x();
+    dragStartValue_ = selectedVelocityValue();
+    dragValue_ = dragStartValue_;
+    if (selectedPoint_ >= 0 && !lanes_.empty() &&
+        selectedPoint_ < static_cast<int>(lanes_.front().points.size())) {
+      dragTargetTick_ = lanes_.front().points[static_cast<std::size_t>(selectedPoint_)].tick;
+    }
+    setCursor(Qt::SizeVerCursor);
+    update();
+    return;
+  }
   if (event->button() == Qt::RightButton) {
     bool hit = false;
     if (kind_ == EffectKind::Volume) {
@@ -3753,6 +3909,18 @@ void LaneCanvas::mouseMoveEvent(QMouseEvent* event) {
     return;
   }
   if (std::abs(pos.x() - dragStartX_) > 2) dragMoved_ = true;
+  if (kind_ == EffectKind::Velocity) {
+    // Vertical drag: the bar's value follows the cursor. `valueForY` is the same mapping the paint uses, so the
+    // bar under the cursor and the value committed on release cannot disagree.
+    const int value = std::clamp(valueForY(pos.y()), akseq::edit::NoteVelocities::kMin,
+                                 akseq::edit::NoteVelocities::kMax);
+    if (value != dragValue_) {
+      dragValue_ = value;
+      dragMoved_ = true;
+      update();
+    }
+    return;
+  }
   if (dragMoved_) {
     dragTargetTick_ = snapTick(std::max<std::int32_t>(0, tickForX(pos.x())));
     update();
@@ -3762,6 +3930,21 @@ void LaneCanvas::mouseMoveEvent(QMouseEvent* event) {
 void LaneCanvas::mouseReleaseEvent(QMouseEvent* event) {
   if (event->button() != Qt::LeftButton || !dragging_) {
     QWidget::mouseReleaseEvent(event);
+    return;
+  }
+  if (kind_ == EffectKind::Velocity) {
+    dragging_ = false;
+    unsetCursor();
+    const bool hasPoint = selectedPoint_ >= 0 && !lanes_.empty() &&
+                          selectedPoint_ < static_cast<int>(lanes_.front().points.size());
+    if (dragMoved_ && hasPoint && dragValue_ > 0 && velocityEditHandler_ != nullptr) {
+      const std::uint32_t offset =
+          lanes_.front().points[static_cast<std::size_t>(selectedPoint_)].offset;
+      (void)velocityEditHandler_(track_, offset, dragValue_);
+    }
+    dragValue_ = -1;
+    dragStartValue_ = -1;
+    update();
     return;
   }
   dragging_ = false;
@@ -4734,6 +4917,48 @@ void EffectRackView::setNodeEditHandler(RackNodeEditHandler handler) {
   }
 }
 
+void EffectRackView::setVelocityEditHandler(VelocityEditHandler handler) {
+  velocityEditHandler_ = std::move(handler);
+  applyNoteVelocities();
+}
+
+void EffectRackView::setNoteVelocities(const akseq::edit::NoteVelocities* velocities) {
+  velocities_ = velocities;
+  applyNoteVelocities();
+}
+
+void EffectRackView::applyNoteVelocities() {
+  // EVERY page, including the ones a later `rebuildTabs` creates (it calls this at the end), so a tab opened
+  // after an IT import draws its Velocity bars without any further wiring.
+  for (LaneCanvas* page : pages_) {
+    if (page == nullptr) continue;
+    page->setVelocityEditHandler(velocityEditHandler_);
+    page->setNoteVelocities(velocities_);
+  }
+  update();
+}
+
+QString EffectRackView::velocityPageReport(int index) const {
+  LaneCanvas* page = pageAt(index);
+  if (page == nullptr) return QString();
+  const int count = page->velocityPointCount();
+  const int selected = page->selectedVelocityValue();
+  return QStringLiteral("points=%1 selected=%2 value=%3")
+      .arg(count)
+      .arg(selected >= 0 ? QString::number(selected) : QStringLiteral("none"))
+      .arg(selected);
+}
+
+bool EffectRackView::selectFirstVelocityPointForCheck(int index) {
+  LaneCanvas* page = pageAt(index);
+  return page != nullptr && page->selectFirstVelocityPoint();
+}
+
+bool EffectRackView::setSelectedVelocityForCheck(int index, int velocity) {
+  LaneCanvas* page = pageAt(index);
+  return page != nullptr && page->setSelectedVelocity(velocity);
+}
+
 int EffectRackView::mainRowCount() const { return pages_.empty() ? 0 : pages_.front()->mainRowCountForCheck(); }
 
 QString EffectRackView::mainRowsReport() const {
@@ -4949,6 +5174,10 @@ void EffectRackView::rebuildTabs() {
     rackTabs->setKinds(kinds_);
     rackTabs->setTheme(theme_);
   }
+  // THE VELOCITY TABLE AND ITS HANDLER GO INTO THE PAGES A REBUILD JUST CREATED (docs/138 §4.6). Placed at
+  // the end so every page exists; a tab opened later than the shell's `setNoteVelocities` still draws its bars
+  // and still commits a drag.
+  applyNoteVelocities();
   lastPaintMs_ = 0.0;
 }
 

@@ -486,6 +486,11 @@ driver.title.sd2 = SEIKEN DENSETSU 2 (SECRET OF MANA)
 driver.title.sd3 = SEIKEN DENSETSU 3
 driver.title.smrpg = SUPER MARIO RPG
 driver.title.smw = SUPER MARIO WORLD (N-SPC)
+#. Impulse Tracker (2026-10-24, docs/138): the PC tracker, not a console system. An input AND output
+#. driver: a module imports into the sequencer (64 tracks, samples and instruments in their lists, LFOs
+#. translated, envelopes baked into the sequence) and the model writes back out as a module. The user
+#. asked for it by name; no reverb is used by the tracker.
+driver.title.it = IMPULSE TRACKER (IT2)
 driver.alloc = CHANNEL MAPPING
 #. How the driver decides which hardware voice a track sounds on.
 driver.alloc.onetoone = tracks map to channels one to one

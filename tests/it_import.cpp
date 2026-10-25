@@ -1,0 +1,1172 @@
+// Impulse Tracker import (codec::it::Module -> the canonical model): the spec-derived test suite.
+//
+// Fixture-free: every synthetic case builds a `codec::it::Module` in memory and asserts the mapped events,
+// the exact ITTECH.TXT/source per-tick laws, and the counts. The corpus section at the bottom imports real
+// modules from `AKSEQ_IT_DIR` ("I:/music work"); it exits 3 (CTest SKIP) when the drive is absent, and it
+// never copies a fixture into the repository (dossier D9).
+//
+// Run: `pwsh -File tools\devbuild.ps1 -Target it_import -Test "^it_import$"`.
+
+#include "akseq/codec/akao/akao_seq.h"
+#include "akseq/codec/it/it_import.h"
+#include "akseq/codec/it/it_module.h"
+#include "akseq/edit/song_edit.h"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cwctype>
+#include <filesystem>
+#include <fstream>
+#include <iostream>
+#include <string>
+#include <vector>
+
+namespace {
+
+int g_failures = 0;
+
+void check(bool condition, const std::string& what) {
+  if (condition) return;
+  ++g_failures;
+  std::cout << "FAIL: " << what << "\n";
+}
+
+void checkNear(double actual, double expected, double tolerance, const std::string& what) {
+  check(std::fabs(actual - expected) <= tolerance,
+        what + " (expected " + std::to_string(expected) + ", got " + std::to_string(actual) + ")");
+}
+
+using akseq::codec::akao::Event;
+using akseq::codec::akao::Sequence;
+using akseq::codec::akao::Track;
+using akseq::codec::it::Cell;
+using akseq::codec::it::Instrument;
+using akseq::codec::it::Module;
+using akseq::codec::it::Pattern;
+using akseq::codec::it::Sample;
+
+Module baseModule(int channels, int rows) {
+  Module module;
+  module.header.songName = "synthetic";
+  module.header.initialSpeed = 6;
+  module.header.initialTempo = 125;
+  module.header.globalVolume = 128;
+  module.header.separation = 128;
+  module.header.linearSlides = true;
+  module.header.useInstruments = true;
+  module.header.channelPan.fill(32);
+  module.header.channelVolume.fill(64);
+  module.header.channelMuted.fill(false);
+  module.header.sampleCount = 0;
+  module.header.instrumentCount = 0;
+  module.orders = {0, static_cast<std::uint8_t>(akseq::codec::it::kOrderEnd)};
+  Pattern pattern;
+  pattern.present = true;
+  pattern.rows = rows;
+  pattern.channels = channels;
+  pattern.rowsData.resize(static_cast<std::size_t>(rows));
+  for (auto& row : pattern.rowsData) row.cells.resize(static_cast<std::size_t>(channels));
+  module.patterns.push_back(std::move(pattern));
+  return module;
+}
+
+// One 32-frame ramp sample, so buildItBank has real PCM to encode.
+void addSample(Module& module) {
+  Sample sample;
+  sample.present = true;
+  sample.name = "ramp";
+  sample.filename = "RAMP.WAV";
+  sample.lengthFrames = 32;
+  sample.c5Speed = 8363;
+  sample.volume = 64;
+  sample.globalVolume = 64;
+  sample.channels = 1;
+  sample.pcm.resize(32);
+  for (int i = 0; i < 32; ++i) sample.pcm[static_cast<std::size_t>(i)] = static_cast<std::int16_t>((i - 16) * 512);
+  module.samples.push_back(std::move(sample));
+  module.header.sampleCount = static_cast<int>(module.samples.size());
+}
+
+// The identity instrument: written key k plays note k from sample 1.
+void addIdentityInstrument(Module& module) {
+  Instrument instrument;
+  instrument.present = true;
+  instrument.name = "ident";
+  for (int key = 0; key < akseq::codec::it::kKeyboardKeys; ++key) {
+    instrument.keyboardNote[static_cast<std::size_t>(key)] = key;
+    instrument.keyboardSample[static_cast<std::size_t>(key)] = 1;
+  }
+  module.instruments.push_back(std::move(instrument));
+  module.header.instrumentCount = static_cast<int>(module.instruments.size());
+}
+
+// Most mapping cases need an instrument to resolve a note (in instrument mode a note without a reachable
+// sample is silence, exactly as in the tracker). This gives the module one sample and one identity instrument.
+void addTone(Module& module) {
+  addSample(module);
+  addIdentityInstrument(module);
+}
+
+Cell& cell(Module& module, int pattern, int row, int channel) {
+  return module.patterns[static_cast<std::size_t>(pattern)]
+      .rowsData[static_cast<std::size_t>(row)]
+      .cells[static_cast<std::size_t>(channel)];
+}
+
+void setNote(Module& module, int row, int channel, int note, int instrument = 1) {
+  Cell& target = cell(module, 0, row, channel);
+  target.note = static_cast<std::int16_t>(note);
+  target.instrument = static_cast<std::int16_t>(instrument);
+}
+
+void setVolumeColumn(Module& module, int row, int channel, int volumeByte) {
+  cell(module, 0, row, channel).volume = static_cast<std::int16_t>(volumeByte);
+}
+
+void setEffect(Module& module, int row, int channel, int effect, int param) {
+  Cell& target = cell(module, 0, row, channel);
+  target.effect = static_cast<std::int16_t>(effect);
+  target.param = static_cast<std::uint8_t>(param);
+}
+
+std::vector<const Event*> eventsWithOpcode(const Track& track, std::uint8_t opcode) {
+  std::vector<const Event*> found;
+  for (const Event& event : track.events) {
+    if (event.opcode == opcode) found.push_back(&event);
+  }
+  return found;
+}
+
+int countOpcode(const Track& track, std::uint8_t opcode) {
+  return static_cast<int>(eventsWithOpcode(track, opcode).size());
+}
+
+// The decoded lane tables use (offset, operand) so a test can print what it found.
+std::vector<std::pair<std::int32_t, int>> lane(const Track& track, std::uint8_t opcode) {
+  std::vector<std::pair<std::int32_t, int>> points;
+  for (const Event& event : track.events) {
+    if (event.opcode == opcode) points.emplace_back(event.tick, static_cast<int>(event.operand & 0x7F));
+  }
+  return points;
+}
+
+bool anyNoteHasKey(const Track& track, int key) {
+  for (const Event& event : track.events) {
+    if (event.category == akseq::codec::akao::Category::Note && event.key == key) return true;
+  }
+  return false;
+}
+
+// =====================================================================================================
+// 1. The basic mapping: ppqn, tracks, note keys/durations, tempo, no reverb, End
+// =====================================================================================================
+void testBasicMapping() {
+  Module module = baseModule(2, 4);
+  addTone(module);
+  setNote(module, 0, 0, 60);  // C-5
+  setNote(module, 1, 0, 62);  // D-5 at tick 6
+  setNote(module, 0, 1, 72);  // C-6
+  akseq::codec::it::ItImportOptions options;
+  options.buildBank = false;  // the timeline mapping alone
+  const auto imported = akseq::codec::it::importIt(module, options);
+  check(imported.ok(), "basic: importIt succeeds");
+  if (!imported.ok()) return;
+  const Sequence& sequence = imported.value.sequence;
+  check(sequence.ppqn == 24, "basic: ppqn is IT's 24 ticks per beat");
+  check(sequence.tracks.size() == 2, "basic: one model track per sounding IT channel");
+  check(sequence.reverbType == 0, "basic: Impulse Tracker is dry (reverbType 0)");
+  check(!sequence.snesEcho.present, "basic: no SNES echo state on an IT import");
+  check(sequence.trackBits == 0x3ull, "basic: trackBits names the two kept tracks");
+  check(imported.value.stats.sourceChannels >= 2, "basic: source channel count");
+  check(imported.value.stats.notes == 3, "basic: three note events");
+  check(imported.value.stats.patternDelays == 0, "basic: no pattern delays");
+  if (sequence.tracks.size() != 2) return;
+
+  // Tempo: the initial tempo is one 0xE8 at tick 0 with edit::periodForBpm(125, 24).
+  const Track& first = sequence.tracks[0];
+  const auto tempo = eventsWithOpcode(first, 0xE8);
+  check(!tempo.empty(), "basic: the initial tempo event exists");
+  if (!tempo.empty()) {
+    const std::uint16_t period = static_cast<std::uint16_t>(tempo[0]->raw[0] | (tempo[0]->raw[1] << 8));
+    check(period == akseq::edit::periodForBpm(125.0, 24), "basic: the tempo period follows edit::periodForBpm");
+    check(tempo[0]->tick == 0, "basic: the initial tempo is at tick 0");
+  }
+  // The note keys are the IT note + 12 (the bank's key law) even without a bank: C-5 60 -> 72.
+  check(anyNoteHasKey(first, 72), "basic: IT note 60 maps to model key 72 (C-5)");
+  check(anyNoteHasKey(first, 74), "basic: IT note 62 maps to model key 74");
+  // Durations: the first note spans tick 0..6 (the next note's tick) -> the ladder's 6.
+  int noteIndex = 0;
+  for (const Event& event : first.events) {
+    if (event.category != akseq::codec::akao::Category::Note) continue;
+    if (noteIndex == 0) {
+      check(event.tick == 0, "basic: the first note is at tick 0");
+      check(event.duration == 6, "basic: the first note's span is six ticks");
+    } else if (noteIndex == 1) {
+      check(event.tick == 6, "basic: the second note is at the next row start (tick 6)");
+    }
+    ++noteIndex;
+  }
+  check(noteIndex == 2, "basic: two notes on the first track");
+  check(first.reachedEnd, "basic: the track reaches its End event");
+  check(!first.events.empty() && first.events.back().opcode == 0xA0, "basic: End is the last event");
+  check(imported.value.stats.tempoEvents == 1, "basic: one initial tempo event");
+}
+
+// =====================================================================================================
+// 2. Note spans longer than the ladder: the NDS scheme's Note + Tie
+// =====================================================================================================
+void testTieLadder() {
+  Module module = baseModule(1, 36);
+  addTone(module);
+  setNote(module, 0, 0, 60);
+  setNote(module, 34, 0, 64);  // tick 204: span 204 = 192 + a 12-tick tie
+  akseq::codec::it::ItImportOptions options;
+  options.buildBank = false;
+  const auto imported = akseq::codec::it::importIt(module, options);
+  check(imported.ok(), "ties: import succeeds");
+  if (!imported.ok() || imported.value.sequence.tracks.empty()) return;
+  const Track& track = imported.value.sequence.tracks[0];
+  const auto ties = [&]() {
+    std::vector<const Event*> result;
+    for (const Event& event : track.events) {
+      if (event.category == akseq::codec::akao::Category::Tie) result.push_back(&event);
+    }
+    return result;
+  }();
+  check(!ties.empty(), "ties: the long note is extended by ties");
+  if (!ties.empty()) {
+    check(ties[0]->tick == 0 + 192, "ties: the first tie follows the 192-tick note");
+    check(ties[0]->duration == 12, "ties: the tie carries the 12-tick remainder");
+  }
+  check(imported.value.stats.ties >= 1, "ties: the stats count the tie");
+  std::size_t noteEventIndex = 0;
+  for (std::size_t i = 0; i < track.events.size(); ++i) {
+    if (track.events[i].category == akseq::codec::akao::Category::Note) {
+      noteEventIndex = i;
+      break;
+    }
+  }
+  check(akseq::codec::akao::audibleTicksOfNote(track, noteEventIndex) == 204,
+        "ties: audibleTicksOfNote agrees with the encoded span");
+}
+
+// =====================================================================================================
+// 3. Tempo: Txx changes the model BPM; the seconds integration follows
+// =====================================================================================================
+void testTempoChange() {
+  Module module = baseModule(1, 4);
+  addTone(module);
+  setNote(module, 0, 0, 60);
+  setEffect(module, 1, 0, 20 /*T*/, 150);
+  akseq::codec::it::ItImportOptions options;
+  options.buildBank = false;
+  const auto imported = akseq::codec::it::importIt(module, options);
+  check(imported.ok(), "tempo: import succeeds");
+  if (!imported.ok() || imported.value.sequence.tracks.empty()) return;
+  const Track& track = imported.value.sequence.tracks[0];
+  const auto tempo = eventsWithOpcode(track, 0xE8);
+  check(tempo.size() == 2, "tempo: the initial event plus the Txx change");
+  if (tempo.size() == 2) {
+    const std::uint16_t period = static_cast<std::uint16_t>(tempo[1]->raw[0] | (tempo[1]->raw[1] << 8));
+    check(tempo[1]->tick == 6, "tempo: the change lands on its row's tick");
+    check(period == akseq::edit::periodForBpm(150.0, 24), "tempo: the change uses edit::periodForBpm");
+    checkNear(akseq::edit::bpmForPeriod(period, 24), 150.0, 0.6, "tempo: the period reads back as 150 BPM");
+  }
+  // 6 ticks at 125 BPM + 18 at 150 BPM (rows 2..3).
+  const double expected = 6.0 * 60.0 / (125.0 * 24.0) + 18.0 * 60.0 / (150.0 * 24.0);
+  checkNear(imported.value.stats.sequenceSeconds, expected, 0.001, "tempo: the seconds integration follows");
+}
+
+// =====================================================================================================
+// 4. The song loop: Bxx back to order 0 -> canonical 0xC8/0xCA, Track::loops, offsets
+// =====================================================================================================
+void testSongLoop() {
+  Module module = baseModule(1, 32);
+  addTone(module);
+  // A second pattern with the jump.
+  Pattern second = module.patterns[0];
+  module.patterns.push_back(std::move(second));
+  module.orders = {0, 1, static_cast<std::uint8_t>(akseq::codec::it::kOrderEnd)};
+  setNote(module, 0, 0, 60);                    // pattern 0, tick 0
+  setNote(module, 0, 0, 64);                    // (overwritten below: pattern 1 row 0)
+  module.patterns[1].rowsData[0].cells[0].note = akseq::codec::it::kNone;
+  setEffect(module, 2, 0, 2 /*B*/, 0);          // pattern 0's Bxx... moved below
+  // Put the jump in pattern 1, row 2, and give it a note so the track has a loop body.
+  module.patterns[0].rowsData[2].cells[0] = Cell{};
+  module.patterns[1].rowsData[0].cells[0].note = 67;
+  module.patterns[1].rowsData[0].cells[0].instrument = 1;
+  module.patterns[1].rowsData[2].cells[0].effect = 2;
+  module.patterns[1].rowsData[2].cells[0].param = 0;
+  // A note early in pattern 0 so the loop body (from tick 0) has music.
+  module.patterns[0].rowsData[0].cells[0].note = 60;
+  module.patterns[0].rowsData[0].cells[0].instrument = 1;
+
+  akseq::codec::it::ItImportOptions options;
+  options.buildBank = false;
+  const auto imported = akseq::codec::it::importIt(module, options);
+  check(imported.ok(), "loop: import succeeds");
+  if (!imported.ok()) return;
+  const Sequence& sequence = imported.value.sequence;
+  check(sequence.tracks.size() == 1, "loop: one track");
+  if (sequence.tracks.empty()) return;
+  const Track& track = sequence.tracks[0];
+  check(track.loops, "loop: the track declares the infinite loop");
+  const auto starts = eventsWithOpcode(track, 0xC8);
+  const auto agains = eventsWithOpcode(track, 0xCA);
+  check(starts.size() == 1, "loop: one 0xC8 LoopStart");
+  check(agains.size() == 1, "loop: one 0xCA LoopAgain");
+  if (starts.size() == 1 && agains.size() == 1) {
+    check(starts[0]->tick == 0, "loop: the loop starts at the first-pass tick of the target row");
+    // Pattern 1 starts at tick 32*6 = 192; row 2 ends at 192 + 3*6 = 210.
+    check(agains[0]->tick == 210, "loop: LoopAgain sits at the jump tick");
+    check(track.loopPoint == starts[0]->offset, "loop: Track::loopPoint names the 0xC8 event");
+    check(track.loopEnd == agains[0]->offset, "loop: Track::loopEnd names the 0xCA event");
+  }
+  check(imported.value.stats.loops == 1, "loop: the stats count the loop");
+}
+
+// =====================================================================================================
+// 5. The volume envelope bake: a 3-point curve (0,64) (10,32) (20,0) -> 0xA3 ticks 0/10/20
+// =====================================================================================================
+void testVolumeEnvelopeBake() {
+  Module module = baseModule(1, 12);
+  addSample(module);
+  addIdentityInstrument(module);
+  Instrument& instrument = module.instruments[0];
+  instrument.volumeEnvelope.enabled = true;
+  instrument.volumeEnvelope.pointCount = 3;
+  instrument.volumeEnvelope.points[0] = {0, 64};
+  instrument.volumeEnvelope.points[1] = {10, 32};
+  instrument.volumeEnvelope.points[2] = {20, 0};
+  setNote(module, 0, 0, 60);
+  akseq::codec::it::ItImportOptions options;
+  options.buildBank = false;
+  const auto imported = akseq::codec::it::importIt(module, options);
+  check(imported.ok(), "volume env: import succeeds");
+  if (!imported.ok() || imported.value.sequence.tracks.empty()) return;
+  const Track& track = imported.value.sequence.tracks[0];
+  const auto level = lane(track, 0xA3);
+  check(!level.empty(), "volume env: 0xA3 events are baked");
+  check(imported.value.stats.volumeEnvelopeNotes == 1, "volume env: the note is counted");
+  const auto levelAt = [&](std::int32_t tick) -> int {
+    int value = -1;
+    for (const auto& point : level) {
+      if (point.first == tick) value = point.second;
+    }
+    return value;
+  };
+  check(levelAt(0) == 127, "volume env: tick 0 is full scale");
+  check(levelAt(1) == 121, "volume env: tick 1 interpolates 64 -> 32 over ten ticks (121/127)");
+  check(levelAt(10) == 64, "volume env: tick 10 is the 32/64 point");
+  check(levelAt(21) == 0, "volume env: tick 21 is silence (the envelope ends at its last node)");
+}
+
+// =====================================================================================================
+// 6. Sustain loop: the envelope holds under the key and releases on note-off
+// =====================================================================================================
+void testSustainLoop() {
+  Module module = baseModule(1, 16);
+  addSample(module);
+  addIdentityInstrument(module);
+  Instrument& instrument = module.instruments[0];
+  instrument.volumeEnvelope.enabled = true;
+  instrument.volumeEnvelope.sustainEnabled = true;
+  instrument.volumeEnvelope.sustainBegin = 1;
+  instrument.volumeEnvelope.sustainEnd = 2;
+  instrument.volumeEnvelope.pointCount = 4;
+  instrument.volumeEnvelope.points[0] = {0, 64};
+  instrument.volumeEnvelope.points[1] = {5, 16};
+  instrument.volumeEnvelope.points[2] = {10, 16};
+  instrument.volumeEnvelope.points[3] = {20, 0};
+  setNote(module, 0, 0, 60);
+  cell(module, 0, 6, 0).note = static_cast<std::int16_t>(akseq::codec::it::kNoteOff);  // tick 36
+  akseq::codec::it::ItImportOptions options;
+  options.buildBank = false;
+  const auto imported = akseq::codec::it::importIt(module, options);
+  check(imported.ok(), "sustain env: import succeeds");
+  if (!imported.ok() || imported.value.sequence.tracks.empty()) return;
+  const Track& track = imported.value.sequence.tracks[0];
+  const auto level = lane(track, 0xA3);
+  const auto levelBefore = [&](std::int32_t tick) -> int {
+    int value = -1;
+    for (const auto& point : level) {
+      if (point.first <= tick) value = point.second;
+    }
+    return value;
+  };
+  check(levelBefore(20) == 32, "sustain env: the sustain loop holds 16/64 through the keyed note");
+  check(levelBefore(35) == 32, "sustain env: the sustain loop still holds at the last keyed tick");
+  int lastNonZero = -1;
+  for (const auto& point : level) {
+    if (point.second != 0) lastNonZero = std::max(lastNonZero, static_cast<int>(point.first));
+  }
+  check(lastNonZero >= 36, "sustain env: the release continues past the note-off");
+}
+
+// =====================================================================================================
+// 7. Pitch envelope bake -> 0xD8 Tuning: (0,0)..(10,4) is 0..2 semitones at 0.09375
+// =====================================================================================================
+void testPitchEnvelopeBake() {
+  Module module = baseModule(1, 12);
+  addSample(module);
+  addIdentityInstrument(module);
+  Instrument& instrument = module.instruments[0];
+  instrument.pitchEnvelope.enabled = true;
+  instrument.pitchEnvelope.pointCount = 2;
+  instrument.pitchEnvelope.points[0] = {0, 0};
+  instrument.pitchEnvelope.points[1] = {10, 4};  // half-semitone units: +2 semitones
+  setNote(module, 0, 0, 60);
+  akseq::codec::it::ItImportOptions options;
+  options.buildBank = false;
+  const auto imported = akseq::codec::it::importIt(module, options);
+  check(imported.ok(), "pitch env: import succeeds");
+  if (!imported.ok() || imported.value.sequence.tracks.empty()) return;
+  const Track& track = imported.value.sequence.tracks[0];
+  const auto tuning = eventsWithOpcode(track, 0xD8);
+  check(!tuning.empty(), "pitch env: 0xD8 Tuning events are baked");
+  check(imported.value.stats.pitchEnvelopeNotes == 1, "pitch env: the note is counted");
+  check(countOpcode(track, 0xA4) == 0, "pitch env: a two-semitone curve needs no 0xA4 gross slide");
+  if (!tuning.empty()) {
+    const Event* last = tuning.back();
+    check(last->tick >= 10, "pitch env: the curve reaches its last node");
+    check(static_cast<int>(last->operand) == 21, "pitch env: 2 semitones / 0.09375 = tuning raw 21");
+  }
+}
+
+// =====================================================================================================
+// 8. LFOs: vibrato is baked (never armed), the waveform table and the amplitude law are the source's
+// =====================================================================================================
+void testVibratoBake() {
+  Module module = baseModule(1, 8);
+  addSample(module);
+  addIdentityInstrument(module);
+  setNote(module, 0, 0, 60);
+  setEffect(module, 0, 0, 8 /*H*/, 0x48);  // speed 4, depth 8
+  for (int row = 0; row < 8; ++row) cell(module, 0, row, 0).effect = 8;
+  for (int row = 0; row < 8; ++row) cell(module, 0, row, 0).param = 0x48;
+  akseq::codec::it::ItImportOptions options;
+  options.buildBank = false;
+  const auto imported = akseq::codec::it::importIt(module, options);
+  check(imported.ok(), "vibrato: import succeeds");
+  if (!imported.ok() || imported.value.sequence.tracks.empty()) return;
+  const Track& track = imported.value.sequence.tracks[0];
+  check(countOpcode(track, 0xB4) == 0, "vibrato: no 0xB4 arm is emitted (baked instead)");
+  check(countOpcode(track, 0xB8) == 0, "vibrato: no 0xB8 arm is emitted");
+  check(countOpcode(track, 0xBC) == 0, "vibrato: no 0xBC arm is emitted");
+  const auto& lfo = imported.value.stats.lfos[static_cast<std::size_t>(
+      akseq::codec::it::ItLfoClass::Vibrato)];
+  check(lfo.sites == 8, "vibrato: every site is counted");
+  check(lfo.baked == 8, "vibrato: every site is baked");
+  check(lfo.armed == 0, "vibrato: nothing is armed");
+  const auto tuning = eventsWithOpcode(track, 0xD8);
+  check(!tuning.empty(), "vibrato: the pitch wobble is baked as 0xD8 Tuning");
+  if (!tuning.empty()) {
+    check(tuning[0]->tick == 1, "vibrato: the first non-row frame is tick 1");
+    check(static_cast<int>(tuning[0]->operand) == 2,
+          "vibrato: sine(16/256)*depth 32 gives 12 slide units = 0.1875 semitone = tuning 2");
+  }
+}
+
+// =====================================================================================================
+// 9. Program changes and the ADSR split, with the real bank
+// =====================================================================================================
+void testProgramChanges() {
+  Module module = baseModule(1, 2);
+  addSample(module);
+  addSample(module);
+  addIdentityInstrument(module);
+  // A second instrument maps to sample 2.
+  Instrument second = module.instruments[0];
+  second.name = "ident2";
+  for (int key = 0; key < akseq::codec::it::kKeyboardKeys; ++key) {
+    second.keyboardSample[static_cast<std::size_t>(key)] = 2;
+  }
+  module.instruments.push_back(std::move(second));
+  module.header.instrumentCount = 2;
+  for (Instrument& each : module.instruments) {
+    each.volumeEnvelope.enabled = true;
+    each.volumeEnvelope.pointCount = 2;
+    each.volumeEnvelope.points[0] = {0, 64};
+    each.volumeEnvelope.points[1] = {8, 0};
+  }
+  setNote(module, 0, 0, 60, 1);
+  setNote(module, 1, 0, 62, 2);
+  const auto imported = akseq::codec::it::importIt(module);
+  check(imported.ok(), "programs: import succeeds");
+  if (!imported.ok() || imported.value.sequence.tracks.empty()) return;
+  check(imported.value.hasBank, "programs: the bank built articulations");
+  check(!imported.value.bank.articulations.empty(), "programs: bank.articulations is not empty");
+  const Track& track = imported.value.sequence.tracks[0];
+  const auto programs = eventsWithOpcode(track, 0xA1);
+  check(!programs.empty(), "programs: 0xA1 events are emitted before notes");
+  if (programs.size() >= 2) {
+    check(programs[0]->operand == 0, "programs: the first note selects program 0 (sample 1)");
+    check(programs[1]->operand == 1, "programs: the second note selects program 1 (sample 2)");
+  }
+  check(imported.value.stats.programSwitches >= 2, "programs: the switch count is exact");
+  check(imported.value.stats.adsrResets > 0, "programs: the ADSR fields are re-stated after a program change");
+  check(!imported.value.instrumentModel.instruments.empty(), "programs: the InstrumentModel is filled");
+  check(!imported.value.instrumentModel.samples.empty(), "programs: the Samples list is filled");
+  check(imported.value.stats.bankPrograms >= 2, "programs: the bank census is copied into the stats");
+}
+
+// =====================================================================================================
+// 10. The Velocity tab's law: volume column Set Volume -> 1..127, 127 when absent
+// =====================================================================================================
+void testVelocityTable() {
+  Module module = baseModule(1, 8);
+  addSample(module);
+  addIdentityInstrument(module);
+  setNote(module, 0, 0, 60);
+  setVolumeColumn(module, 0, 0, 32);
+  setNote(module, 2, 0, 62);
+  setVolumeColumn(module, 2, 0, 64);
+  setNote(module, 4, 0, 64);  // no volume column -> 127
+  akseq::codec::it::ItImportOptions options;
+  options.buildBank = false;
+  const auto imported = akseq::codec::it::importIt(module, options);
+  check(imported.ok(), "velocity: import succeeds");
+  if (!imported.ok() || imported.value.sequence.tracks.empty()) return;
+  std::vector<std::uint32_t> noteOffsets;
+  for (const Event& event : imported.value.sequence.tracks[0].events) {
+    if (event.category == akseq::codec::akao::Category::Note) {
+      noteOffsets.push_back(event.offset);
+    }
+  }
+  check(noteOffsets.size() == 3, "velocity: three note events");
+  if (noteOffsets.size() == 3) {
+    check(imported.value.velocities.get(0, noteOffsets[0]) == 64, "velocity: volume 32 -> 64/127");
+    check(imported.value.velocities.get(0, noteOffsets[1]) == 127, "velocity: full volume stays the default 127");
+    check(imported.value.velocities.get(0, noteOffsets[2]) == 127, "velocity: no volume column -> 127");
+  }
+  check(imported.value.stats.volumeColumn[static_cast<std::size_t>(
+            akseq::codec::it::ItVolumeColumnClass::SetVolume)]
+                .seen == 2,
+        "velocity: both Set Volume sites are counted");
+}
+
+// =====================================================================================================
+// 11. 64 channels -> 64 model tracks, one note each
+// =====================================================================================================
+void testSixtyFourTracks() {
+  Module module = baseModule(akseq::codec::it::kMaxChannels, 1);
+  addTone(module);
+  for (int channel = 0; channel < akseq::codec::it::kMaxChannels; ++channel) {
+    setNote(module, 0, channel, 60 + (channel % 12));
+  }
+  akseq::codec::it::ItImportOptions options;
+  options.buildBank = false;
+  const auto imported = akseq::codec::it::importIt(module, options);
+  check(imported.ok(), "64 tracks: import succeeds");
+  if (!imported.ok()) return;
+  check(imported.value.sequence.tracks.size() == 64, "64 tracks: all 64 IT channels become tracks");
+  check(imported.value.sequence.trackBits == ~0ull, "64 tracks: trackBits covers all 64 bits");
+  check(imported.value.stats.keptTracks == 64, "64 tracks: the stats agree");
+  int ended = 0;
+  for (const Track& track : imported.value.sequence.tracks) {
+    if (track.reachedEnd && !track.events.empty() && track.events.back().opcode == 0xA0) ++ended;
+  }
+  check(ended == 64, "64 tracks: every track ends with the canonical End");
+}
+
+// =====================================================================================================
+// 12. The event-cap guard on a pathological 240k-tick track
+// =====================================================================================================
+void testEventCapGuard() {
+  Module module = baseModule(1, 40000);
+  addTone(module);
+  setNote(module, 0, 0, 60);
+  for (int row = 0; row < 40000; ++row) {
+    cell(module, 0, row, 0).effect = 8;   // H: vibrato on every row
+    cell(module, 0, row, 0).param = 0xFF;  // speed 15*4, depth 15*4: changes every tick
+  }
+  akseq::codec::it::ItImportOptions options;
+  options.buildBank = false;
+  const auto imported = akseq::codec::it::importIt(module, options);
+  check(imported.ok(), "cap: a pathological module still imports");
+  if (!imported.ok()) return;
+  check(imported.value.stats.tracksTruncated >= 1, "cap: the per-track event cap is reported");
+  check(imported.value.stats.capsBound, "cap: the stats say a cap bound");
+  check(imported.value.stats.emittedEvents <= akseq::codec::akao::kMaxEventsPerTrack,
+        "cap: the track does not exceed kMaxEventsPerTrack");
+}
+
+// =====================================================================================================
+// 13. The effect census invariant: carried + approximated + dropped == seen for every class
+// =====================================================================================================
+void testEffectCensus() {
+  Module module = baseModule(2, 6);
+  addSample(module);
+  addIdentityInstrument(module);
+  setNote(module, 0, 0, 60);
+  setEffect(module, 0, 0, 4 /*D*/, 0x21);
+  setEffect(module, 1, 0, 5 /*E*/, 0x10);
+  setEffect(module, 1, 1, 15 /*O*/, 0x01);
+  setEffect(module, 2, 0, 16 /*P*/, 0x0F);
+  setEffect(module, 2, 1, 26 /*Z*/, 0x01);
+  setEffect(module, 3, 0, 19 /*S*/, 0x31);  // S3x waveform: carried
+  setEffect(module, 3, 1, 19 /*S*/, 0x91);  // S9x surround: dropped, named
+  setEffect(module, 4, 0, 24 /*X*/, 0x80);
+  setEffect(module, 4, 1, 23 /*W*/, 0x02);
+  setEffect(module, 5, 0, 20 /*T*/, 0x96);
+  akseq::codec::it::ItImportOptions options;
+  options.buildBank = false;
+  const auto imported = akseq::codec::it::importIt(module, options);
+  check(imported.ok(), "census: import succeeds");
+  if (!imported.ok()) return;
+  for (int letter = 0; letter < akseq::codec::it::kItEffectLetters; ++letter) {
+    const auto& stat = imported.value.stats.effects[static_cast<std::size_t>(letter)];
+    check(stat.carried + stat.approximated + stat.dropped == stat.seen,
+          "census: effect " + std::string(akseq::codec::it::itEffectName(letter)) +
+              " dispositions sum to the sites seen");
+  }
+  for (int sub = 0; sub < akseq::codec::it::kItEffectSubcommands; ++sub) {
+    const auto& stat = imported.value.stats.subcommands[static_cast<std::size_t>(sub)];
+    check(stat.carried + stat.approximated + stat.dropped == stat.seen,
+          "census: S subcommand " + std::to_string(sub) + " dispositions sum to the sites seen");
+  }
+  check(imported.value.stats.undefinedEffects == 0, "census: a well-formed module has no undefined effect bytes");
+  // Every dropped class must be named in the diagnostics.
+  bool zNamed = false;
+  bool surroundNamed = false;
+  for (const std::string& line : imported.value.diagnostics) {
+    if (line.find("Z filter") != std::string::npos) zNamed = true;
+    if (line.find("S9x") != std::string::npos) surroundNamed = true;
+  }
+  check(zNamed, "census: the dropped Z filter class is named in the diagnostics");
+  check(surroundNamed, "census: the dropped S9x class is named in the diagnostics");
+}
+
+// =====================================================================================================
+// 14. Arpeggio, retrigger and tremor are baked (no dropped class, counts move)
+// =====================================================================================================
+void testBakedEffectClasses() {
+  Module module = baseModule(1, 10);
+  addSample(module);
+  addIdentityInstrument(module);
+  setNote(module, 0, 0, 60);
+  setEffect(module, 0, 0, 10 /*J*/, 0x47);
+  setNote(module, 3, 0, 62);
+  setEffect(module, 3, 0, 17 /*Q*/, 0x02);
+  setEffect(module, 6, 0, 9 /*I*/, 0x21);
+  akseq::codec::it::ItImportOptions options;
+  options.buildBank = false;
+  const auto imported = akseq::codec::it::importIt(module, options);
+  check(imported.ok(), "baked classes: import succeeds");
+  if (!imported.ok()) return;
+  check(imported.value.stats.arpeggioTicks > 0, "baked classes: arpeggio ticks are baked as pitch changes");
+  check(imported.value.stats.retriggersBaked > 0, "baked classes: Qxy retriggers are baked as note events");
+  check(imported.value.stats.tremorSites > 0, "baked classes: tremor is driven");
+  check(imported.value.stats.effects[9].dropped == 0, "baked classes: arpeggio is carried, not dropped");
+  check(imported.value.stats.effects[16].dropped == 0, "baked classes: retrigger is carried, not dropped");
+  check(imported.value.stats.effects[8].dropped == 0, "baked classes: tremor is carried, not dropped");
+}
+
+// =====================================================================================================
+// 15. Pattern break (Cxx) with an explicit break row, and pattern delay (S6x/SEx)
+// =====================================================================================================
+void testPatternBreakAndDelay() {
+  Module module = baseModule(1, 16);
+  module.orders = {0, 0, static_cast<std::uint8_t>(akseq::codec::it::kOrderEnd)};
+  setNote(module, 0, 0, 60);
+  setEffect(module, 1, 0, 3 /*C*/, 4);  // break to row 4 of the next order
+  setNote(module, 4, 0, 64);            // reached after the break (same pattern at row 4)
+  akseq::codec::it::ItImportOptions options;
+  options.buildBank = false;
+  const auto imported = akseq::codec::it::importIt(module, options);
+  check(imported.ok(), "break: import succeeds");
+  if (!imported.ok() || imported.value.sequence.tracks.empty()) return;
+  const Track& track = imported.value.sequence.tracks[0];
+  // Row 0 and row 1 at speed 6 (tick 0..12), then the break to row 4 of the next order (tick 12),
+  // so the second note starts at tick 12.
+  bool secondAtTwelve = false;
+  bool foundSecond = false;
+  for (const Event& event : track.events) {
+    if (event.category != akseq::codec::akao::Category::Note) continue;
+    if (event.key == 76) {
+      secondAtTwelve = event.tick == 12;
+      foundSecond = true;
+    }
+  }
+  check(foundSecond && secondAtTwelve, "break: Cxx jumps to the row (hex) in the next order");
+
+  // S6x extends a row by ticks; the next note therefore starts later than speed 6.
+  Module delayed = baseModule(1, 8);
+  addTone(delayed);
+  setNote(delayed, 0, 0, 60);
+  setEffect(delayed, 0, 0, 19 /*S*/, 0x62);  // S62: +2 ticks
+  setNote(delayed, 1, 0, 62);
+  const auto delayedImport = akseq::codec::it::importIt(delayed, options);
+  check(delayedImport.ok(), "delay: import succeeds");
+  if (delayedImport.ok() && !delayedImport.value.sequence.tracks.empty()) {
+    bool atEight = false;
+    for (const Event& event : delayedImport.value.sequence.tracks[0].events) {
+      if (event.category == akseq::codec::akao::Category::Note && event.key == 74) {
+        atEight = event.tick == 8;  // speed 6 + 2
+      }
+    }
+    check(atEight, "delay: S6x extends the row's tick span");
+    check(delayedImport.value.stats.patternDelays == 1, "delay: the pattern delay is counted");
+  }
+}
+
+// =====================================================================================================
+// 16. Sample mode: the instrument column is a sample number, no instrument envelopes
+// =====================================================================================================
+void testSampleMode() {
+  Module module = baseModule(1, 4);
+  addSample(module);
+  module.header.useInstruments = false;
+  module.instruments.clear();
+  module.header.instrumentCount = 0;
+  cell(module, 0, 0, 0).note = 60;
+  cell(module, 0, 0, 0).instrument = 1;  // sample number in sample mode
+  akseq::codec::it::ItImportOptions options;
+  options.buildBank = false;
+  const auto imported = akseq::codec::it::importIt(module, options);
+  check(imported.ok(), "sample mode: import succeeds");
+  if (!imported.ok()) return;
+  check(imported.value.sequence.tracks.size() == 1, "sample mode: the note sounds");
+  check(imported.value.stats.notes == 1, "sample mode: one note");
+}
+
+}  // namespace
+
+// =====================================================================================================
+// 17. A module with NO playable order ("play the pattern" test modules) plays pattern 0 once
+// =====================================================================================================
+void testEmptyOrderFallback() {
+  Module module = baseModule(2, 4);
+  addTone(module);
+  module.orders = {static_cast<std::uint8_t>(akseq::codec::it::kOrderEnd),
+                   static_cast<std::uint8_t>(akseq::codec::it::kOrderEnd)};
+  setNote(module, 0, 0, 60);
+  setNote(module, 0, 1, 64);
+  akseq::codec::it::ItImportOptions options;
+  options.buildBank = false;
+  const auto imported = akseq::codec::it::importIt(module, options);
+  check(imported.ok(), "fallback: import succeeds");
+  if (!imported.ok()) return;
+  check(imported.value.sequence.tracks.size() == 2,
+        "fallback: pattern 0 is played once when the order list has no playable entry");
+  check(imported.value.stats.notes == 2, "fallback: pattern 0's notes are imported");
+  check(!imported.value.sequence.tracks.empty() && imported.value.sequence.tracks[0].loops == false,
+        "fallback: the audition is a one-shot, not a loop");
+  bool named = false;
+  for (const std::string& line : imported.value.diagnostics) {
+    if (line.find("NO playable order") != std::string::npos) named = true;
+  }
+  check(named, "fallback: the diagnostic names the no-playable-order fallback");
+}
+
+// =====================================================================================================
+// 18. THE GFF SLUR RULE (the user, 2026-10-24): a note cell with effect G + param FF is a SLUR
+// =====================================================================================================
+void testGffSlur() {
+  Module module = baseModule(1, 8);
+  addTone(module);
+  setNote(module, 0, 0, 60);            // C-5 at tick 0
+  setNote(module, 2, 0, 64);            // E-5 at tick 12, reached by the slur
+  setEffect(module, 2, 0, 7 /*G*/, 0xFF);
+  akseq::codec::it::ItImportOptions options;
+  options.buildBank = false;
+  const auto imported = akseq::codec::it::importIt(module, options);
+  check(imported.ok(), "GFF: import succeeds");
+  if (!imported.ok() || imported.value.sequence.tracks.empty()) return;
+  const Track& track = imported.value.sequence.tracks[0];
+  const auto slurOn = eventsWithOpcode(track, 0xCC);
+  const auto slurOff = eventsWithOpcode(track, 0xCD);
+  check(imported.value.stats.slurNotes == 1, "GFF: the slur note is counted");
+  check(slurOn.size() == 1, "GFF: one 0xCC SlurOn is emitted");
+  check(slurOff.size() == 1, "GFF: one 0xCD SlurOff is emitted");
+  check(countOpcode(track, 0xA4) == 0, "GFF: no 0xA4 tone-portamento glide is emitted for a slur");
+  // The slur pair brackets the E-5 note: SlurOn at its tick, SlurOff where its span ends (the song end here).
+  std::size_t slurOnIndex = track.events.size();
+  std::size_t slurredNoteIndex = track.events.size();
+  std::size_t slurOffIndex = track.events.size();
+  for (std::size_t i = 0; i < track.events.size(); ++i) {
+    const Event& event = track.events[i];
+    if (event.opcode == 0xCC) slurOnIndex = i;
+    if (event.opcode == 0xCD) slurOffIndex = i;
+    if (event.category == akseq::codec::akao::Category::Note && event.key == 76) slurredNoteIndex = i;
+  }
+  check(slurredNoteIndex != track.events.size(), "GFF: the slurred note carries the TARGET pitch (E-5)");
+  if (slurOnIndex < track.events.size() && slurredNoteIndex < track.events.size()) {
+    check(slurOnIndex < slurredNoteIndex, "GFF: SlurOn is immediately before the slurred note");
+    check(track.events[slurOnIndex].tick == 12, "GFF: SlurOn lands on the slurred note's tick");
+    check(track.events[slurredNoteIndex].tick == 12, "GFF: the slurred note lands on its tick");
+  }
+  if (slurOffIndex < track.events.size() && slurredNoteIndex < track.events.size()) {
+    const Event& slurred = track.events[slurredNoteIndex];
+    check(slurOffIndex > slurredNoteIndex, "GFF: SlurOff comes after the slurred note");
+    check(track.events[slurOffIndex].tick ==
+              slurred.tick + akseq::codec::akao::writtenTicksOfNote(track, slurredNoteIndex),
+          "GFF: SlurOff lands where the slurred note's span ends");
+  }
+  check(imported.value.stats.effects[static_cast<std::size_t>(6)].carried >= 1,
+        "GFF: the G effect class counts the slur as carried");
+  check(imported.value.stats.effects[static_cast<std::size_t>(6)].approximated == 0,
+        "GFF: a GFF cell is not counted as an approximation");
+
+  // With the real bank, a slurred note must NOT change the articulation: only the first note has a 0xA1.
+  const auto banked = akseq::codec::it::importIt(module);
+  check(banked.ok(), "GFF: the banked import succeeds");
+  if (banked.ok() && !banked.value.sequence.tracks.empty()) {
+    const auto programs = eventsWithOpcode(banked.value.sequence.tracks[0], 0xA1);
+    int atSlurTick = 0;
+    for (const Event* program : programs) {
+      if (program->tick == 12) ++atSlurTick;
+    }
+    check(atSlurTick == 0, "GFF: no program change is sent for the slurred note");
+  }
+
+  // A normal G (not FF) keeps the existing tone-portamento approximation and emits no slur pair.
+  Module normal = baseModule(1, 8);
+  addTone(normal);
+  setNote(normal, 0, 0, 60);
+  setNote(normal, 2, 0, 64);
+  setEffect(normal, 2, 0, 7 /*G*/, 0x10);
+  const auto normalImport = akseq::codec::it::importIt(normal, options);
+  check(normalImport.ok(), "GFF: the normal-G import succeeds");
+  if (normalImport.ok() && !normalImport.value.sequence.tracks.empty()) {
+    const Track& normalTrack = normalImport.value.sequence.tracks[0];
+    check(countOpcode(normalTrack, 0xCC) == 0, "GFF: a non-FF G emits no SlurOn");
+    check(countOpcode(normalTrack, 0xCD) == 0, "GFF: a non-FF G emits no SlurOff");
+    check(normalImport.value.stats.slurNotes == 0, "GFF: a non-FF G is not counted as a slur");
+    check(normalImport.value.stats.effects[static_cast<std::size_t>(6)].approximated >= 1,
+          "GFF: a non-FF G still counts as the tone-portamento approximation");
+  }
+}
+
+// =====================================================================================================
+// THE CORPUS SECTION: real modules from I:/music work (never copied into the tree; SKIP without it)
+// =====================================================================================================
+namespace {
+
+// Extension test on the WIDE path: the corpus has file names that are not representable in the process ANSI
+// code page, and `path::string()` throws for those (measured: "No mapping for the Unicode character exists").
+bool isItFile(const std::filesystem::path& path) {
+  std::wstring extension = path.extension().wstring();
+  for (wchar_t& c : extension) c = static_cast<wchar_t>(std::towlower(c));
+  return extension == L".it";
+}
+
+std::string displayName(const std::filesystem::path& path) {
+  const std::u8string utf8 = path.filename().u8string();
+  return std::string(utf8.begin(), utf8.end());
+}
+
+struct CorpusStats {
+  int files = 0;
+  int parsed = 0;
+  int imported = 0;
+  int maxChannels = 0;
+  int maxTracks = 0;
+  int totalNotes = 0;
+  int totalBakedVolume = 0;
+  int totalBakedPan = 0;
+  int totalTuning = 0;
+  int totalSlides = 0;
+  int loopSongs = 0;
+  int modulesWithBank = 0;
+  int velocityNotes = 0;
+  int vibratoSites = 0;
+  int tremoloSites = 0;
+  int panbrelloSites = 0;
+  int autovibratoNotes = 0;
+  int envelopeNotes = 0;
+  int maxEventTrack = 0;
+  std::vector<std::string> effectClasses;
+};
+
+int runCorpus(const char* directory) {
+  namespace fs = std::filesystem;
+  if (directory == nullptr || !fs::exists(directory)) {
+    std::cout << "SKIP: the corpus directory (" << (directory == nullptr ? "" : directory)
+              << ") is absent; the synthetic cases above are the fixture-free part.\n";
+    return 3;
+  }
+  std::vector<fs::path> files;
+  const fs::path root(directory);
+  try {
+    // Depth <= 2, the same walk the Lead's `tools/ittool --corpus` uses (469 files on the user's drive).
+    const auto addFiles = [&files](const fs::path& base) {
+      for (const auto& entry : fs::directory_iterator(base)) {
+        if (entry.is_regular_file() && isItFile(entry.path())) files.push_back(entry.path());
+      }
+    };
+    addFiles(root);
+    for (const auto& entry : fs::directory_iterator(root)) {
+      if (!entry.is_directory()) continue;
+      addFiles(entry.path());
+      for (const auto& inner : fs::directory_iterator(entry.path())) {
+        if (inner.is_directory()) addFiles(inner.path());
+      }
+    }
+  } catch (const std::exception& error) {
+    std::cout << "SKIP: the corpus directory could not be listed: " << error.what() << "\n";
+    return 3;
+  }
+  std::sort(files.begin(), files.end());
+  if (files.size() < 10) {
+    std::cout << "SKIP: only " << files.size() << " .it file(s) under " << root.string() << "\n";
+    return 3;
+  }
+  // A deterministic spread: every max(1, size/16)-th file, capped at 16 imports. AKSEQ_FULL_CORPUS=1 walks
+  // the WHOLE corpus and prints the aggregate census docs/140 quotes (the 469-file measurement the Lead runs
+  // through tools/ittool; this keeps the numbers reproducible from the test target).
+#if defined(_MSC_VER)
+  char* fullCorpusEnv = nullptr;
+  std::size_t fullCorpusEnvSize = 0;
+  const bool fullCorpus = _dupenv_s(&fullCorpusEnv, &fullCorpusEnvSize, "AKSEQ_FULL_CORPUS") == 0 &&
+                           fullCorpusEnv != nullptr;
+  std::free(fullCorpusEnv);
+#else
+  const bool fullCorpus = std::getenv("AKSEQ_FULL_CORPUS") != nullptr;
+#endif
+  const std::size_t stride =
+      fullCorpus ? 1 : std::max<std::size_t>(1, files.size() / 16);
+  const std::size_t importCap = fullCorpus ? files.size() : 16;
+  CorpusStats census;
+  int zeroTrackFiles = 0;
+  int totalTracks = 0;
+  int totalDroppedTracks = 0;
+  int totalProgramSwitches = 0;
+  int totalTies = 0;
+  int totalTremor = 0;
+  int totalArpeggioTicks = 0;
+  int totalRetriggers = 0;
+  int totalSlurNotes = 0;
+  int totalUndefinedEffects = 0;
+  int undefinedFiles = 0;
+  int zeroTrackClassified = 0;
+  int zeroTrackUnclassified = 0;
+  for (std::size_t index = 0; index < files.size() && census.files < importCap; index += stride) {
+    ++census.files;
+    std::ifstream file(files[index], std::ios::binary);
+    if (!file) continue;
+    file.seekg(0, std::ios::end);
+    const std::streamoff size = file.tellg();
+    file.seekg(0, std::ios::beg);
+    if (size <= 0) continue;
+    std::vector<std::uint8_t> bytes(static_cast<std::size_t>(size));
+    file.read(reinterpret_cast<char*>(bytes.data()), size);
+    const std::string name = displayName(files[index]);
+    auto parsed = akseq::codec::it::readItFile(bytes);
+    if (!parsed.ok()) {
+      std::cout << "  [" << name << "] parser declined: " << parsed.error.detail << "\n";
+      continue;
+    }
+    ++census.parsed;
+    auto imported = akseq::codec::it::importIt(parsed.value);
+    if (!imported.ok()) {
+      std::cout << "  [" << name << "] import declined: " << imported.value.error << "\n";
+      continue;
+    }
+    ++census.imported;
+    const akseq::codec::it::ItImport& result = imported.value;
+    const akseq::codec::it::ItImportStats& stats = result.stats;
+    if (stats.undefinedEffects > 0) {
+      bool named = false;
+      for (const std::string& line : result.diagnostics) {
+        if (line.find("is not an IT effect letter") != std::string::npos) named = true;
+      }
+      check(named, "corpus: " + name + "'s undefined effect bytes are named in the diagnostics");
+      totalUndefinedEffects += stats.undefinedEffects;
+      if (undefinedFiles < 8) std::cout << "  [" << name << "] " << stats.undefinedEffects
+                                        << " undefined effect byte(s), each named in the diagnostics\n";
+      ++undefinedFiles;
+    }
+    check(result.sequence.ppqn == 24, "corpus: " + name + " uses 24 ppqn");
+    check(result.sequence.reverbType == 0, "corpus: " + name + " is dry");
+    check(result.sequence.tracks.size() <= 64, "corpus: " + name + " has at most 64 tracks");
+    for (int letter = 0; letter < akseq::codec::it::kItEffectLetters; ++letter) {
+      const auto& stat = stats.effects[static_cast<std::size_t>(letter)];
+      check(stat.carried + stat.approximated + stat.dropped == stat.seen,
+            "corpus: " + name + " effect dispositions sum for " +
+                std::string(akseq::codec::it::itEffectName(letter)));
+    }
+    census.maxChannels = std::max(census.maxChannels, stats.sourceChannels);
+    census.maxTracks = std::max(census.maxTracks, stats.keptTracks);
+    census.totalNotes += stats.notes;
+    census.totalBakedVolume += stats.volumeEvents;
+    census.totalBakedPan += stats.panEvents;
+    census.totalTuning += stats.tuningEvents;
+    census.totalSlides += stats.pitchSlideEvents;
+    census.loopSongs += stats.loops > 0 ? 1 : 0;
+    census.modulesWithBank += result.hasBank ? 1 : 0;
+    census.velocityNotes += stats.volumeColumn[static_cast<std::size_t>(
+        akseq::codec::it::ItVolumeColumnClass::SetVolume)]
+                                .seen;
+    census.vibratoSites += stats.lfos[0].sites;
+    census.tremoloSites += stats.lfos[1].sites;
+    census.panbrelloSites += stats.lfos[2].sites;
+    census.autovibratoNotes += stats.lfos[3].sites;
+    census.envelopeNotes += stats.volumeEnvelopeNotes;
+    if (stats.keptTracks == 0) ++zeroTrackFiles;
+    totalTracks += stats.keptTracks;
+    totalDroppedTracks += stats.droppedTracks;
+    totalProgramSwitches += stats.programSwitches;
+    totalTies += stats.ties;
+    totalTremor += stats.tremorSites;
+    totalArpeggioTicks += stats.arpeggioTicks;
+    totalRetriggers += stats.retriggersBaked;
+    totalSlurNotes += stats.slurNotes;
+    for (const akseq::codec::akao::Track& track : result.sequence.tracks) {
+      census.maxEventTrack = std::max(census.maxEventTrack, static_cast<int>(track.events.size()));
+    }
+    for (int letter = 0; letter < akseq::codec::it::kItEffectLetters; ++letter) {
+      if (stats.effects[static_cast<std::size_t>(letter)].seen > 0) {
+        census.effectClasses.push_back(akseq::codec::it::itEffectName(letter));
+      }
+    }
+    if (stats.keptTracks == 0) {
+      // A ZERO-TRACK IMPORT MUST SAY WHY. The reason sentence is part of the contract (docs/140 §11): count the
+      // file, classify it from the diagnostics and require the sentence to be present.
+      bool hasReason = false;
+      std::string reasonText;
+      for (const std::string& line : result.diagnostics) {
+        if (line.find("NO track was produced") != std::string::npos) {
+          hasReason = true;
+          reasonText = line;
+        }
+      }
+      if (!hasReason) {
+        ++zeroTrackUnclassified;
+        std::cout << "  [" << name << "] imports to 0 tracks WITHOUT a reason diagnostic\n";
+      } else {
+        ++zeroTrackClassified;
+        if (fullCorpus) std::cout << "  [" << name << "] 0 tracks — " << reasonText << "\n";
+      }
+    }
+  }
+  std::cout << "\nCORPUS CENSUS (" << root.string() << ")\n";
+  std::cout << "  files inspected: " << census.files << ", parsed: " << census.parsed
+            << ", imported: " << census.imported << "\n";
+  std::cout << "  max channels: " << census.maxChannels << ", max model tracks: " << census.maxTracks
+            << ", loops: " << census.loopSongs << ", with bank: " << census.modulesWithBank << "\n";
+  std::cout << "  notes: " << census.totalNotes << ", baked 0xA3: " << census.totalBakedVolume
+            << ", baked 0xAA: " << census.totalBakedPan << ", 0xD8 tuning: " << census.totalTuning
+            << ", 0xA4 slides: " << census.totalSlides << "\n";
+  std::cout << "  velocity (Set Volume) sites: " << census.velocityNotes
+            << ", volume-envelope notes: " << census.envelopeNotes << "\n";
+  std::cout << "  LFO sites — vibrato: " << census.vibratoSites << ", tremolo: " << census.tremoloSites
+            << ", panbrello: " << census.panbrelloSites << ", autovibrato: " << census.autovibratoNotes
+            << " (all baked)\n";
+  std::cout << "  largest track: " << census.maxEventTrack << " event(s)\n";
+  std::sort(census.effectClasses.begin(), census.effectClasses.end());
+  census.effectClasses.erase(std::unique(census.effectClasses.begin(), census.effectClasses.end()),
+                             census.effectClasses.end());
+  std::cout << "  effect classes seen:";
+  for (const std::string& name : census.effectClasses) std::cout << " " << name << ";";
+  std::cout << "\n";
+  // THE "PLAY THE PATTERN" MODULES the Lead measured: no playable order entry, so pattern 0 is the audition.
+  // They must import to a sounding track rather than silence.
+  for (const char* name : {"hihat.it", "hsnare.it", "fflbbass.it"}) {
+    const fs::path path = root / name;
+    if (!fs::exists(path)) continue;
+    std::ifstream file(path, std::ios::binary);
+    if (!file) continue;
+    file.seekg(0, std::ios::end);
+    const std::streamoff size = file.tellg();
+    file.seekg(0, std::ios::beg);
+    if (size <= 0) continue;
+    std::vector<std::uint8_t> bytes(static_cast<std::size_t>(size));
+    file.read(reinterpret_cast<char*>(bytes.data()), size);
+    auto parsed = akseq::codec::it::readItFile(bytes);
+    check(parsed.ok(), std::string("corpus fallback: ") + name + " parses");
+    if (!parsed.ok()) continue;
+    auto imported = akseq::codec::it::importIt(parsed.value);
+    check(imported.ok(), std::string("corpus fallback: ") + name + " imports");
+    if (!imported.ok()) continue;
+    check(!imported.value.sequence.tracks.empty(),
+          std::string("corpus fallback: ") + name + " plays pattern 0 (at least one track)");
+    check(imported.value.stats.notes > 0, std::string("corpus fallback: ") + name + " has notes");
+  }
+  // THE GFF SLUR CENSUS: the user's FF remixes use G+FF as a slur marker. Print the per-file count so docs/140
+  // can quote it (the Lead independently measured 719 in ff7_boss_redone and 33 in ff6_troian with pyIT).
+  for (const char* name : {"ff7_boss_redone.it", "ff5p_atma.it", "ff6_troian.it", "turittl.it", "smw_airship.it"}) {
+    const fs::path path = root / name;
+    if (!fs::exists(path)) continue;
+    std::ifstream file(path, std::ios::binary);
+    if (!file) continue;
+    file.seekg(0, std::ios::end);
+    const std::streamoff size = file.tellg();
+    file.seekg(0, std::ios::beg);
+    if (size <= 0) continue;
+    std::vector<std::uint8_t> bytes(static_cast<std::size_t>(size));
+    file.read(reinterpret_cast<char*>(bytes.data()), size);
+    auto parsed = akseq::codec::it::readItFile(bytes);
+    if (!parsed.ok()) continue;
+    auto imported = akseq::codec::it::importIt(parsed.value);
+    if (!imported.ok()) continue;
+    const auto& g = imported.value.stats.effects[static_cast<std::size_t>(6)];
+    std::cout << "  GFF census [" << name << "] G sites: " << g.seen << ", GFF slur notes: "
+              << imported.value.stats.slurNotes << ", GFF no-note fallbacks: "
+              << imported.value.stats.slurFallbacks << ", G carried/approximated/dropped: " << g.carried << "/"
+              << g.approximated << "/" << g.dropped << "\n";
+  }
+  if (fullCorpus) {
+    std::cout << "  FULL CENSUS: tracks kept " << totalTracks << ", channels dropped (no notes) "
+              << totalDroppedTracks << ", files with 0 tracks " << zeroTrackFiles << ", 0xA1 program switches "
+              << totalProgramSwitches << ", ties " << totalTies << ", tremor sites " << totalTremor
+              << ", arpeggio ticks " << totalArpeggioTicks << ", retriggers " << totalRetriggers
+              << ", GFF slur notes " << totalSlurNotes << ", files with undefined effect bytes "
+              << undefinedFiles << " (" << totalUndefinedEffects << " site(s), all named in the diagnostics)\n";
+    std::cout << "  0-track imports: " << zeroTrackClassified << " classified by reason, "
+              << zeroTrackUnclassified << " unclassified\n";
+  }
+  check(zeroTrackUnclassified == 0,
+        "corpus: every 0-track import carries the 'NO track was produced' reason diagnostic");
+  check(zeroTrackClassified == zeroTrackFiles,
+        "corpus: the 0-track count equals the number of files the diagnostics classify as no-playable-music");
+  check(census.imported >= 10, "corpus: at least ten real modules imported");
+  check(census.modulesWithBank >= 1, "corpus: at least one module built a non-empty bank");
+  check(census.totalNotes > 0, "corpus: the imported set carries notes");
+  return 0;
+}
+
+}  // namespace
+
+int main() {
+  const auto run = [](const char* name, void (*test)()) {
+    std::cout << "== " << name << std::endl;
+    test();
+  };
+  run("basic", testBasicMapping);
+  run("ties", testTieLadder);
+  run("tempo", testTempoChange);
+  run("loop", testSongLoop);
+  run("volume envelope", testVolumeEnvelopeBake);
+  run("sustain envelope", testSustainLoop);
+  run("pitch envelope", testPitchEnvelopeBake);
+  run("vibrato", testVibratoBake);
+  run("programs", testProgramChanges);
+  run("velocity", testVelocityTable);
+  run("64 tracks", testSixtyFourTracks);
+  run("event cap", testEventCapGuard);
+  run("effect census", testEffectCensus);
+  run("baked classes", testBakedEffectClasses);
+  run("break/delay", testPatternBreakAndDelay);
+  run("sample mode", testSampleMode);
+  run("empty orders", testEmptyOrderFallback);
+  run("GFF slur", testGffSlur);
+
+  int corpusCode = 0;
+#ifdef AKSEQ_IT_DIR
+  corpusCode = runCorpus(AKSEQ_IT_DIR);
+#else
+  std::cout << "SKIP: AKSEQ_IT_DIR is not defined for this target.\n";
+  corpusCode = 3;
+#endif
+
+  if (g_failures > 0) {
+    std::cout << "\n" << g_failures << " check(s) FAILED.\n";
+    return 1;
+  }
+  std::cout << "\nAll it_import checks passed.\n";
+  return corpusCode == 3 ? 3 : 0;
+}

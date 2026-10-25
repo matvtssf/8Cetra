@@ -172,6 +172,34 @@ model is FF7-shaped, so an IT→IT round trip preserves notes/orders/loops/tempo
 documented tolerance, while an arbitrary PlayStation song exported to `.it` is a conversion, not a
 reconstruction.
 
+### 4.10 `GFF` is a note slur — the user's 2026-10-24 rule
+
+The user's follow-up, verbatim:
+
+> put a detector in there that if a note uses the GFF (ie: full speed "G" command) then that should be a
+> note slur
+
+`Gxx` is IT's tone portamento: it glides the sounding voice to the note column's pitch without re-attacking
+it. `GFF` is that command at full speed, which in practice means "arrive immediately, do not re-attack" —
+a **slur**, and the user's remix corpus uses it as exactly that marker. Measured with the independent pyIT
+reader over the FF remixes:
+
+| file | `G` cells | `GFF` (param FF) | GFF with a note | GFF effect-only |
+|---|---|---|---|---|
+| `ff7_boss_redone.it` | 719 | 719 | 719 | 0 |
+| `ff5p_atma.it` | 512 | 500 | 500 | 0 |
+| `ff6_troian.it` | 33 | 33 | 33 | 0 |
+| `turittl.it` | 237 | 9 | 9 | 0 |
+
+So the detector is precise: **a note cell whose effect is `G` with param `0xFF`** (never effect-only).
+The import represents it with the canonical model's slur pair: `0xCC SlurOn` immediately before the note
+(the Player retunes the sounding voice instead of keying it on) and `0xCD SlurOff` at the end of that
+note's span; the note is NOT also approximated as a `0xA4` glide, and it does not emit a program change
+(IT's tone portamento keeps the sounding sample). Non-`FF` `G` params keep the existing tone-portamento
+approximation. The class is counted (`stats.slurNotes`) and named in docs/140 §5; the writer re-emits a
+`GFF` cell for a model `0xCC`/`0xCD` pair when it can (docs/141), so an IT→IT round trip preserves the
+marker.
+
 ## 5. Where the code lives
 
 | path | what |
@@ -204,8 +232,26 @@ SKIP) when the drive is absent, and the synthetic spec-derived cases always run.
 
 ## 7. Verification record
 
-Filled in as the workstreams land; the exact commands and results live in docs/139–142 and in the commit
-messages. The bar for this round:
+### 7.1 Measured so far (2026-10-24, in the order the work landed)
+
+Every figure below is a command output from this tree, not a claim. "Corpus" is `I:\music work` (the
+user's drive, read-only, never committed).
+
+| # | What | Command | Result |
+|---|---|---|---|
+| 1 | container reader, spec suite | `pwsh -File tools\devbuild.ps1 -Target it_module -Test "^it_module$"` | build exit 0, zero warnings, 1/1 passed, **326 checks / 0 failed**; 150-file corpus sweep 150/150 parsed, 0 structural failures (docs/139 §8) |
+| 2 | whole corpus, parse + import | `build-ui\tools\ittool.exe --corpus "I:\music work"` | **469 files: 469 parsed, 0 failed, 469 imported, 0 import failures**, 34 files with parser diagnostics, max 62 channels, 83,457,354 PCM frames |
+| 3 | driver registration + target policy | `pwsh -File tools\devbuild.ps1 -Target plugin_registry -Test "^plugin_registry$"` | green: `it` input/output discoverable, `InputKind::ModuleFile`, `outputTargetForSource("it") == it` (never ff7), fixture-free minimal module written by `writeItFile` is detected by the registry, and a PSF-kind span is NOT claimed by the `it` driver |
+| 4 | audio, real module | `ittool.exe --render "I:\music work\ff6_troian.it" …` | 8 tracks, 58.885 s rendered, peak 17016/32767, RMS 2548, 99.3 % non-silent — the bank, program selection and envelope bake make sound |
+| 5 | **timing vs the user's own reference render** (the strongest evidence this round) | `python tools\it_onset_compare.py "I:\music work\ff6_troian.wav" <our render> --seconds 55` | **PASS**: global lag **+0.0 ms**, 945/995 reference onsets matched within 40 ms = **95.0 %**, median error **15 ms**. That is the 24-ppqn timing law, the order walk (`Axx` speed changes, `Bxx` jmp, loop pair) and note placement verified against an independent tracker render. |
+| 6 | writer, semantic round trip | `ittool.exe --roundtrip <module>` on ccchime/ff6_troian/smw_airship/turittl | all four re-parse and **re-import to the same tracks/instruments/samples-with-PCM** (e.g. ff6_troian 8 tracks / 6 instruments / 6 samples; turittl 21 of 94 sample headers carry PCM and 21 round-trip), quantise error **0 ticks**; note-count drift and the velocity/volume conflation are recorded as defects at the time of writing and are being fixed (docs/141). |
+| 7 | GFF slur convention census (the user's 2026-10-24 rule) | pyIT walk over the FF remixes | `ff7_boss_redone` 719 GFF cells, `ff5p_atma` 500, `ff6_troian` 33, `turittl` 9 — **all on note cells, none effect-only**: GFF is a real, heavy slur convention in exactly the user's remix corpus (docs/140). |
+
+Known-in-flight at the time of writing (fixed before the round closes): `it_import`'s sustain-envelope
+checks, the empty-order-list fallback (`hihat.it`/`hsnare.it`/`fflbbass.it` are "play the pattern" test
+modules whose order list is 255), the GFF slur detector, and the writer's velocity/volume split.
+
+### 7.2 The bar for this round
 
 1. the four IT test targets build warning-free (`/W4 /permissive-`) and pass, including their
    fixture-free spec cases;
@@ -221,8 +267,10 @@ messages. The bar for this round:
 7. one packaged build (`tools/package_dist.ps1 -BuildDir build-ui`) so the user's binary carries it.
 
 There is no Impulse Tracker emulator/MCP tester on this machine and the user has accepted that limitation
-for this round; anything that would need a tracker reference render is listed under "open items" in the
-four sub-documents instead of being claimed.
+for this round. The reference-render onset comparison in row 5 is what replaces listening; a reference WAV
+is usable only when it is not older than the module it renders (`turittl.it`'s 2018 `.wav` predates its
+final save by two hours and has a 5.4 s lead-in the module does not contain — a **stale oracle**, not an
+import defect).
 
 ## 8. Open items
 
@@ -236,3 +284,103 @@ Tracked in the four sub-documents; the cross-cutting ones are:
   corpus census in docs/139 records how many of the user's files use it.
 * **Velocity semantics refinement** with imported MIDI (the user: "we'll support velocity in imported MIDI
   later but we need to refine it").
+* **Cross-target timing.** An IT document's model is at `ppqn = 24` (its native grid). Exporting it to a
+  PlayStation target that assumes the AKAO 48-ppqn grid is a conversion the bake layer has not been taught
+  yet; until it is, an IT session's default target is its own writer (the same-id rule) and a manual target
+  change should report the timing conversion rather than silently doubling the tempo. Named here so the
+  next round does not read a silent conversion as support.
+
+## 9. The UI plan (§9 is the Lead's own checklist; the codec files above are independent of it)
+
+The core part of this workstream is headless (container/import/export + the four test targets). The two
+user-facing surfaces are the **`.it` open path** and the **Velocity tab**, and both land in `ui/` after the
+core adapters are registered. The exact insertion points, from reading the current shell:
+
+### 9.1 Opening a module (shell + dialog)
+
+1. `MainWindow::openSong` (`ui/shell.cpp` ~18662): it already dispatches by extension before the PSF chain
+   (the `.spc` branch at ~18672). Add a sibling branch for `".it"` that calls a new
+   `bool MainWindow::openItModule(std::vector<std::uint8_t>& bytes, QString* error, const QString& label)`.
+2. `openItModule` — model it on `openNinSpcSpc` (~14697): read the bytes, then go through the DRIVER
+   REGISTRY rather than a direct codec call (`driver::detectInputDriver` with
+   `InputKind::ModuleFile`), so the plugin contract is what the app uses and a third-party module driver
+   would work too. From the `ImportedSong`:
+   * `seq_ = std::move(song.sequence)`, `bank = std::make_shared<const AkaoBank>(std::move(song.bank))`,
+   * `driverId_ = song.sourceDriverId` ("it"), `applyOutputTarget(outputTargetForLoadedSong("it"))` → it,
+   * `velocities_ = std::make_shared<edit::NoteVelocities>(std::move(song.velocities))`` (see 9.2),
+   * `importedInstrumentModel_ = std::move(song.instrumentModel)` (see 9.3),
+   * `playback_.load(seq_, flattened_, 0, 0, &error, bank, song.bankLabel)` (flattened_ may stay empty: an
+     IT document has no host PSF image),
+   * `undo_.reset(seq_, *velocities_)`, `songDisplayTitle_ = song.songName`, `songPath_`, `setLoadedDocument`,
+     `refreshFromModel()`; the source format text (`song.versionText`, e.g. "IT 2.15") goes to the Song Info
+     provenance row where the AKAO version badge is.
+3. The Open modal's filter (`ui/shell.cpp` ~5577-5680 comment list + the dialog filter near ~5650) gains
+   `*.it` with the catalogued description, and any drag-and-drop extension list gains the same. The shell
+   claims `.it` by CONTENT (`looksLikeItFile`), not by suffix, in `openSong`.
+
+### 9.2 The Velocity tab (the user's requirement 7)
+
+The model side already exists and is tested (`edit::NoteVelocities`, `edit::effectLanes`,
+`edit::effectRack`, `edit::expandVelocityForPlayback`; `tests/volume_lane.cpp`). The plumbing:
+
+1. **Shell state.** Two members: `std::shared_ptr<akseq::edit::NoteVelocities> velocities_;` (null for
+   every non-IT document) and `std::shared_ptr<const akseq::config::InstrumentModel>
+   importedInstrumentModel_;`. `undo_` already accepts/returns the table (`UndoStack::reset/commit` third
+   argument, `undo_.velocities()`), so every one of the shell's `undo_` calls passes `*velocities_` and a
+   non-IT open resets `velocities_` to null. `isSongUnsaved` stays correct because edits commit through
+   the same stack.
+2. **Playback.** `Playback::setNoteVelocities(shared_ptr<const NoteVelocities>)` (ALREADY IMPLEMENTED in
+   `ui/playback.{h,cpp}` by this round) stores the table; `Playback::load` applies
+   `edit::expandVelocityForPlayback` to a COPY just before constructing the Player, so every one of the
+   ~40 load call sites gets the expansion with no per-site edit, and a null/empty table leaves the
+   existing byte-identical paths untouched. The shell calls the setter whenever the table changes (open,
+   velocity edit) — assigning the same shared_ptr is enough because `load` reads it fresh each time.
+3. **Lanes.** `EffectLanesView::setNoteVelocities(const NoteVelocities*)` (ALREADY IMPLEMENTED in
+   `ui/effect_lanes_view.{h,cpp}`) is called from `refreshFromModel` next to `lanes_->setSequence(...)`
+   (~21127), and `EffectRackView` needs the same setter: its `LaneCanvas::rebuildLanes` calls
+   `effectLanes`/`effectRack` with `nullptr` today (~1228/1241) and must pass the table through, so the
+   Velocity lane/row exists on the page and in Main's summary exactly where the model says it does.
+4. **The tab strip.** `MainWindow` builds the rack's tab list (~21350-21370: `rack_->setTabs({})` /
+   `rack_->setTabs(kinds)` over `effectRack` rows). Add `EffectKind::Velocity` to that list only when the
+   selected track has any non-default velocity (`velocities_->hasAny(track)`), in the model's stable
+   order — a Velocity tab that is present on a song with no velocities would be the "empty lane means off"
+   lie `edit/effect_lanes.h` warns about.
+5. **Editing.** The Velocity page is per-note, not a breakpoint curve: dragging a bar sets the note's own
+   value (`NoteVelocities::set(track, noteEventOffset, value)`). Add a signal from the rack's lane canvas
+   (`velocityEditRequested(track, noteOffset, velocity)`), have the shell write the table, commit the undo
+   entry and reload the Player; the lane's bars are the note events at their own ticks, so the bar a user
+   drags and the note whose velocity changes are the same object. Right-click → "Reset to 127" removes the
+   entry (`set(..., kDefault)` deletes it, which is the model's documented "untouched" state).
+6. **Not in this round:** MIDI export's velocity column (~5468 still passes no table; the user's
+   "we'll support velocity in imported MIDI later" is the follow-up) and persistence (there is no project
+   file format yet).
+
+### 9.3 Samples and Instruments lists
+
+The panel's `instrumentModelFromSourceInstruments` path (~19962) is for the FF8/FF9 `SourceInstrumentSet`.
+For IT the importer returns a ready `config::InstrumentModel` (docs/142), so `applyInstrumentPanelContext`
+(~19950) uses `instruments_->setSourceModel(*importedInstrumentModel_)` when the member is set and falls
+back to the existing bank-derived model otherwise. That is the whole change: the panel already renders
+regions, names and the keyboard map, and the bank already carries all IT samples so the sample column and
+the sample view work with no new code.
+
+### 9.4 Exporting a module
+
+`exportPsfWithOutputDriver` (~6195) is the funnel for every non-ff7 target. Before its driver-base hunt
+(which would wrongly ask the user for a PSF base), add the `OutputForm::ModuleFile` branch: fill
+`OutputRequest` (sequence, `playback_.sharedBank().get()`, plus the new `velocities` and `instrumentModel`
+fields), call `encode()`, write `result.bytes` to the chosen path verbatim (the shell's existing SPC
+pass-through write is the precedent), and suggest `.it` in the interactive picker. `driver::writePsf`
+already refuses a ModuleFile by name, so a missed branch cannot wrap module bytes in a PSF header.
+
+### 9.5 Verification of the UI part
+
+* open each of the user's IT remixes (`ff5p_atma.it`, `ff6_troian.it`, `ff7_boss_redone.it`,
+  `smw_airship.it`, `CTTHEME.IT`, …) and check: Song Info says IMPULSE TRACKER IT2; the Samples list
+  holds the module's samples with their names; the Instruments list holds its instruments with key maps;
+  the arrangement shows ≤64 tracks with notes; the Velocity tab appears and its bars are the volume
+  column's values; playback is dry (no reverb);
+* edit one velocity bar, confirm the undo entry and that the note's level changes on reload;
+* export the open module to `.it`, reopen it, and compare the track/note/sample/instrument counts;
+* screenshot the two panes (`--screenshot <path> --exit-after <ms>`) and LOOK at them (AGENTS §6).
+
