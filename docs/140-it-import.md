@@ -184,6 +184,16 @@ Four LFO families exist in IT.
 > (rate within 20 %, depth within 2x, ratio within 50 cents, correlation >= 0.25). The residual is the documented
 > shape/phase approximation, not a missing law: the LFO now lands on the same beats, rate class and depth as the
 > tracker render.
+>
+> **SAMPLE AUTOVIBRATO was also wrongly gated on a row cell:** it was baked inside `updateTick`, which only runs on
+> non-row ticks of a row that HAS a cell, but IT's `UpdateVibrato` (IT_MUSIC.ASM 4275-4342) runs every tick while the
+> note sounds. Measured effect: `jp_title`'s 1,430 autovibrato notes moved for one row and then froze. It now
+> advances in the tick loop; `testEffectLawMatrix2` pins the baked pitch motion and the site count.
+>
+> The audit also added `testEffectLawMatrix` / `testEffectLawMatrix2`: D (slide and the immediate ±15 forms), EEx/EFx,
+> G tone-portamento glide amount, J arpeggio cycle, K/L combos, N channel volume, O reported-drop, P directions and
+> the both-nonzero no-op, Q retrigger, S3x waveform / S8x pan, T slide events, V, W fine-once, X, Old-Effects depth
+> doubling and Amiga-mode period math - one assertion per law, all against the official source.
 
 Four LFO families exist in IT; all four were **baked per tick** in the first implementation and counted. Arming the model's
 `0xB4`/`0xB8`/`0xBC` was evaluated against the Player's measured laws and rejected at the time — the reasons are

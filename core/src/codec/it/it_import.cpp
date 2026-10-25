@@ -2294,17 +2294,10 @@ Simulation simulateChannels(const Module& module, const TimelineWalk& walk, cons
     }
     // THE CHANNEL LFOs ARE NOT BAKED ANY MORE. H/U (vibrato), R (tremolo) and Y (panbrello) are emitted as the
     // model's own 0xB4/0xB8/0xBC families by `syncNativeLfos`, so they appear as their own rack tabs and use the
-    // Player's AKAO LFO path. Only the SAMPLE autovibrato (a different effect that the corpus does not use)
-    // remains baked, below.
-    if (state.autovibratoActive) {
-      state.autovibratoPosition = (state.autovibratoPosition + state.autovibratoSpeed) & 0xFF;
-      state.autovibratoAccum += state.autovibratoRate;
-      const int sweepDepth = clampInt(state.autovibratoAccum >> 8, 0, state.autovibratoDepth);
-      const int wave = itWaveValue(state.autovibratoWaveform, state.autovibratoPosition, channel, tick, 3);
-      state.autovibratoSemitones =
-          static_cast<double>(itLfoDelta(wave, sweepDepth)) / kItSlideUnitsPerSemitone;
-      ++stats.lfos[static_cast<std::size_t>(ItLfoClass::Autovibrato)].baked;
-    }
+    // Player's AKAO LFO path. THE SAMPLE AUTOVIBRATO IS ADVANCED IN THE TICK LOOP, not here: IT's UpdateVibrato
+    // runs every tick for as long as the note sounds, while `updateTick` only runs on ticks of a row WITH a cell,
+    // so baking it here made it stop after the first cell row (measured: jp_title's 1,430 autovibrato notes only
+    // moved for one row). See `advanceAutovibrato` below.
     if (state.arpeggioActive) {
       const int phase = (tick - state.arpeggioBase) % 3;
       state.arpeggioOffset = phase == 0 ? 0 : (phase == 1 ? state.arpeggioX : state.arpeggioY);
@@ -2469,6 +2462,21 @@ Simulation simulateChannels(const Module& module, const TimelineWalk& walk, cons
       if (!state.started) continue;
       if (!state.noteActive && tick > state.channelEndTick && state.nextSlot >= slots.size()) continue;
       state.globalVolume = globalVolume;
+      // SAMPLE AUTOVIBRATO ADVANCES EVERY TICK: IT's UpdateVibrato (IT_MUSIC.ASM 4275-4342) runs on every tick
+      // for as long as the note sounds, so it must not be gated on this row having a cell (that gate made it
+      // stop after the first cell row - measured on jp_title's 1,430 autovibrato notes). It stays BAKED as
+      // 0xD8 pitch because the driver has no per-sample LFO equivalent.
+      if (state.autovibratoActive && state.noteActive) {
+        state.autovibratoPosition = (state.autovibratoPosition + state.autovibratoSpeed) & 0xFF;
+        state.autovibratoAccum += state.autovibratoRate;
+        const int sweepDepth = clampInt(state.autovibratoAccum >> 8, 0, state.autovibratoDepth);
+        const int wave = itWaveValue(state.autovibratoWaveform, state.autovibratoPosition, channel, tick, 3);
+        state.autovibratoSemitones =
+            static_cast<double>(itLfoDelta(wave, sweepDepth)) / kItSlideUnitsPerSemitone;
+        ++stats.lfos[static_cast<std::size_t>(ItLfoClass::Autovibrato)].baked;
+      } else if (!state.noteActive) {
+        state.autovibratoSemitones = 0.0;
+      }
       if (!noteStartedThisTick) stepEnvelopes(channel, tick);
       if (!rowStarted && tick > state.rowTick && tick < state.rowTick + state.rowTicks) {
         updateTick(channel, tick);

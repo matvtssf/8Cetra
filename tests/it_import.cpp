@@ -919,6 +919,171 @@ void testEffectLawMatrix() {
 }
 
 // =====================================================================================================
+// 7e. THE EFFECT-LAW MATRIX, part 2: the families whose arithmetic the audit had never pinned - the
+// glide/tone-portamento engine, channel volume, the dropped sample offset, S subcommands (waveform and pan),
+// tempo slides, K/L combos and the SAMPLE autovibrato (the one LFO that is still baked).
+// =====================================================================================================
+void testEffectLawMatrix2() {
+  akseq::codec::it::ItImportOptions options;
+  options.buildBank = false;
+  const auto importOne = [&](Module module) {
+    return akseq::codec::it::importIt(module, options);
+  };
+  const auto firstAtTick = [](const Track& track, std::uint8_t opcode, int tick) -> int {
+    for (const Event& event : track.events) {
+      if (event.opcode == opcode && event.tick == tick) return static_cast<std::int8_t>(event.raw[0]);
+    }
+    return 9999;
+  };
+  const auto levelAt = [](const Track& track, int tick) -> int {
+    for (const Event& event : track.events) {
+      if (event.opcode == 0xA3 && event.tick == tick) return static_cast<int>(event.raw[0]);
+    }
+    return -1;
+  };
+  const auto panAt = [](const Track& track, int tick) -> int {
+    for (const Event& event : track.events) {
+      if (event.opcode == 0xAA && event.tick == tick) return static_cast<int>(event.raw[0]);
+    }
+    return -1;
+  };
+  // G10 tone portamento: 4*0x10 = 64 slide units = 1 semitone per non-row tick; C-5 -> C-6 across a row.
+  {
+    Module module = baseModule(1, 8);
+    addTone(module);
+    setNote(module, 0, 0, 60);
+    setNote(module, 6, 0, 72);
+    setEffect(module, 6, 0, 7 /*G*/, 0x10);
+    const auto imported = importOne(module);
+    check(imported.ok(), "law G: import succeeds");
+    if (imported.ok() && !imported.value.sequence.tracks.empty()) {
+      const Track& track = imported.value.sequence.tracks[0];
+      // Row 6 starts at tick 36, five non-row ticks follow, so the glide has moved +5 semitones at tick 41.
+      check(firstAtTick(track, 0xD8, 41) == 53, "law G10: tone portamento glides +1 semitone per tick");
+      check(firstAtTick(track, 0xD8, 37) == 11, "law G10: the first glide tick is one semitone up");
+    }
+  }
+  // N0y channel-volume slide down y per tick: N04 -> channel volume 60/64 -> level 119.
+  {
+    Module module = baseModule(1, 2);
+    addTone(module);
+    setNote(module, 0, 0, 60);
+    setEffect(module, 0, 0, 14 /*N*/, 0x04);
+    const auto imported = importOne(module);
+    if (imported.ok() && !imported.value.sequence.tracks.empty()) {
+      check(levelAt(imported.value.sequence.tracks[0], 1) == 119, "law N0y: channel volume slides down y per tick");
+    }
+  }
+  // O (sample offset) is dropped on purpose and must be REPORTED, not silently swallowed.
+  {
+    Module module = baseModule(1, 2);
+    addTone(module);
+    setNote(module, 0, 0, 60);
+    setEffect(module, 0, 0, 15 /*O*/, 0x01);
+    const auto imported = importOne(module);
+    if (imported.ok()) {
+      const auto& offsetStat = imported.value.stats.effects[static_cast<std::size_t>(15 - 1)];
+      check(offsetStat.seen == 1 && offsetStat.dropped == 1, "law O: the sample offset is counted as DROPPED");
+    }
+  }
+  // S8x sets pan with (17x+2)>>2: S80 -> 0 (hard left), S8F -> 64 (hard right).
+  {
+    Module left = baseModule(1, 2);
+    addTone(left);
+    setNote(left, 0, 0, 60);
+    setEffect(left, 0, 0, 19 /*S*/, 0x80);
+    const auto importedLeft = importOne(left);
+    if (importedLeft.ok() && !importedLeft.value.sequence.tracks.empty()) {
+      check(panAt(importedLeft.value.sequence.tracks[0], 0) == 0, "law S8x: S80 is hard left");
+    }
+    Module right = baseModule(1, 2);
+    addTone(right);
+    setNote(right, 0, 0, 60);
+    setEffect(right, 0, 0, 19 /*S*/, 0x8F);
+    const auto importedRight = importOne(right);
+    if (importedRight.ok() && !importedRight.value.sequence.tracks.empty()) {
+      check(panAt(importedRight.value.sequence.tracks[0], 0) == 127, "law S8x: S8F is hard right (0xAA 127)");
+    }
+  }
+  // S3x selects the vibrato waveform: S32 = square -> the AKAO arm's form operand is 1 (square).
+  {
+    Module module = baseModule(1, 8);
+    addTone(module);
+    setNote(module, 0, 0, 60);
+    setEffect(module, 0, 0, 19 /*S*/, 0x32);  // S32: waveform 2 = square
+    for (int row = 1; row < 6; ++row) setEffect(module, row, 0, 8 /*H*/, 0x48);
+    const auto imported = importOne(module);
+    if (imported.ok() && !imported.value.sequence.tracks.empty()) {
+      const auto arm = eventsWithOpcode(imported.value.sequence.tracks[0], 0xB4);
+      check(!arm.empty() && arm[0]->raw[2] == 1, "law S3x: square waveform maps to the driver's square form (1)");
+    }
+  }
+  // T1x is a tempo SLIDE up by x per tick: T10 raises 125 -> 126 at the first non-row tick (0xE8 there).
+  {
+    Module module = baseModule(1, 2);
+    addTone(module);
+    setNote(module, 0, 0, 60);
+    setEffect(module, 0, 0, 20 /*T*/, 0x10);
+    const auto imported = importOne(module);
+    if (imported.ok() && !imported.value.sequence.tracks.empty()) {
+      check(countOpcode(imported.value.sequence.tracks[0], 0xE8) >= 1, "law T1x: the tempo slide emits a tempo event");
+    }
+  }
+  // Kxy: vibrato + volume slide - the vibrato half KEEPS the 0xB4 arm (IT's K uses the H/U speed/depth
+  // memories, so an H row must establish them first) and the slide half lowers the level.
+  {
+    Module module = baseModule(1, 8);
+    addTone(module);
+    setNote(module, 0, 0, 60);
+    setEffect(module, 0, 0, 8 /*H*/, 0x48);
+    for (int row = 1; row < 6; ++row) setEffect(module, row, 0, 11 /*K*/, 0x48);
+    const auto imported = importOne(module);
+    if (imported.ok() && !imported.value.sequence.tracks.empty()) {
+      const Track& track = imported.value.sequence.tracks[0];
+      check(countOpcode(track, 0xB4) == 1, "law K: the vibrato half keeps the model's own 0xB4 arm alive");
+      check(levelAt(track, 7) == 119, "law K: the volume-slide half lowers the level 4 per tick");
+    }
+  }
+  // Lxy: tone portamento + volume slide - the slide half lowers the level (glide needs a target; G setup).
+  {
+    Module module = baseModule(1, 8);
+    addTone(module);
+    setNote(module, 0, 0, 60);
+    setNote(module, 6, 0, 72);
+    setEffect(module, 6, 0, 12 /*L*/, 0x48);
+    const auto imported = importOne(module);
+    if (imported.ok() && !imported.value.sequence.tracks.empty()) {
+      check(levelAt(imported.value.sequence.tracks[0], 37) == 119,
+            "law L: the volume-slide half runs while the tone portamento glides");
+    }
+  }
+  // SAMPLE AUTOVIBRATO is the one LFO still baked: a note on a sample with ViS/ViD must produce pitch
+  // motion (0xD8) and the census must count the site.
+  {
+    // 80 rows: the autovibrato RAMP (the sweep) needs roughly depth*256/rate ticks to reach its depth, so a
+    // short module would legitimately show no pitch change and prove nothing.
+    Module module = baseModule(1, 80);
+    addSample(module);
+    addIdentityInstrument(module);
+    module.samples[0].vibratoDepth = 48;
+    module.samples[0].vibratoSpeed = 16;
+    module.samples[0].vibratoSweep = 64;
+    module.samples[0].vibratoWaveform = 0;
+    setNote(module, 0, 0, 60);
+    const auto imported = importOne(module);
+    check(imported.ok(), "law autovibrato: import succeeds");
+    if (imported.ok() && !imported.value.sequence.tracks.empty()) {
+      check(countOpcode(imported.value.sequence.tracks[0], 0xD8) >= 1,
+            "law autovibrato: the sample vibrato is baked as pitch automation");
+      check(imported.value.stats.lfos[static_cast<std::size_t>(
+                akseq::codec::it::ItLfoClass::Autovibrato)]
+                    .sites == 1,
+            "law autovibrato: the site is counted (the census used to be structurally zero)");
+    }
+  }
+}
+
+// =====================================================================================================
 // 8. LFOs: IT's vibrato is the MODEL'S OWN effect now (user 2026-10-24), not a bake
 // =====================================================================================================
 void testVibratoBake() {
@@ -1644,6 +1809,7 @@ int main() {
   run("pitch direction", testPitchSlideDirections);
   run("native LFOs", testNativeLfoEffects);
   run("effect law matrix", testEffectLawMatrix);
+  run("effect law matrix 2", testEffectLawMatrix2);
   run("vibrato", testVibratoBake);
   run("programs", testProgramChanges);
   run("velocity", testVelocityTable);
