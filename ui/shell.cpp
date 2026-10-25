@@ -8866,7 +8866,11 @@ std::vector<std::string> MainWindow::uiSelfTest() {
                                    : (tab == 2 || tab == 3 ? 1
                                                           : tab == trackerTabIndex_
                                                                 ? mainStack_->indexOf(trackerView_)
-                                                                : tab == mmlTabIndex_ ? 2 : 0))
+                                                                : tab == mmlTabIndex_
+                                                                      ? 2
+                                                                      : tab == kSustainRailIndex
+                                                                            ? sustainPageIndex_
+                                                                            : 0))
             : (mainStack_ != nullptr ? mainStack_->indexOf(emptyPage_) : -1);
     const bool pageCorrect = (page == expectedPage);
     say("tab %d: rail=%d bodyPage=%d %s", tab + 1, railVisible ? 1 : 0, page,

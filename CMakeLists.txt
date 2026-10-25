@@ -116,6 +116,8 @@ set(AKSEQ_UI_SOURCES
   lfo_picker.cpp
   playhead_overlay.h
   playhead_overlay.cpp
+  # THE METRONOME: the beat-to-sound rule in one header, shared by the transport bar and the self-test.
+  metronome.h
   timeline_scale.h
   envelope_pane.h
   envelope_pane.cpp

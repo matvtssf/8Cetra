@@ -289,6 +289,23 @@ if ($catalogueFiles.Count -lt 5) {
 }
 Write-Host "  $($catalogueFiles.Count) catalogue file(s): $(($catalogueFiles | ForEach-Object { $_.Name }) -join ', ')"
 
+# --- 3c. THE METRONOME'S SOUNDS (sound/) ----------------------------------------------------------
+# The metronome (the user, 2026-10-24) clicks the Final Fantasy V metronome's own three WAVs, which live under `sound/`
+# at the repository root. They are the project's own assets, not third-party game data, so they ship — and without this
+# step the packaged app's metronome button would be a silent switch on every machine but this one, which is the same
+# defect the instrument definitions above had.
+Step 'Copying the metronome sounds (sound/)'
+$soundSrc = Join-Path $repo 'sound'
+if (-not (Test-Path -LiteralPath $soundSrc)) {
+    Fail 'no sound/ folder in the source tree - the packaged metronome would be silent'
+}
+Copy-Item -LiteralPath $soundSrc -Destination $pkg -Recurse
+$soundFiles = @(Get-ChildItem -LiteralPath (Join-Path $pkg 'sound') -Filter *.wav -File)
+if ($soundFiles.Count -lt 3) {
+    Fail "only $($soundFiles.Count) metronome wav(s) in sound/ - expected Beat1, Beat2 and Beat3_ding"
+}
+Write-Host "  $($soundFiles.Count) metronome sound(s): $(($soundFiles | ForEach-Object { $_.Name }) -join ', ')"
+
 # --- 4. Qt runtime + plugins ---------------------------------------------------------------------
 # windeployqt walks the exe's imports and copies the Qt DLLs and the plugin folders it needs
 # (platforms/qwindows.dll is the one that cannot be omitted: without it the app aborts with
