@@ -297,13 +297,21 @@ Event makeControlEvent(int tick, std::uint8_t opcode, Category category, const c
 }
 
 // ---------------------------------------------------------------------------------------------------
-// The one pending note per track (FFX tracks are monophonic event lanes)
+// One pending slot per open note (FFX is polyphonic: a chord is several notes on one track,
+// each with its own key and its own resolved articulation — b2f11bb + the chord-art fix).
 // ---------------------------------------------------------------------------------------------------
 
 struct PendingNote {
   bool open = false;
   int key = 0;
   int startTick = 0;
+  // THE ARTICULATION THIS NOTE RESOLVED TO at onset (the 0xA1 operand). Carried so the
+  // ProgramChange can be re-emitted IMMEDIATELY BEFORE this note's Event::Note at close.
+  // Without it, a same-tick chord's later 0xA1 overwrites the earlier note's program in
+  // programOfTrack_ (last-write-wins), and the first note plays the second's region — the
+  // user's "wrong notes especially the higher notes" (tick-1 key64 played region12 instead
+  // of region10, ~6 semitones off).
+  int art = 0;
 };
 
 // Per-track event-walk state.
@@ -312,7 +320,8 @@ struct TrackState {
   int prevKey = 0;   // last note-on key (0x10/0x13/0x1A read it)
   int prevVel = 0;   // last note-on velocity (0x10/0x12 read it)
   int currentProgram = -1;  // 0x20 operand, -1 = none seen
-  int lastEmittedArt = -1;  // last 0xA1 operand, so the ProgramChange only lands on a change
+  // (lastEmittedArt removed with the chord-art fix: the 0xA1 is now emitted at CLOSE,
+  // immediately before each Note, so there is no onset-time dedup to track.)
   // PITCH-BEND STATE (docs/123 §123.3 0x5C/0x5D; the oracle slope sweep in
   // scratch/ps2/bend_slope.py). `bendSens` starts at the measured default of 2 (a bend with
   // no prior 0x5D moved the pitch write by the sens≈2 amount; every song that cares sends
@@ -661,6 +670,15 @@ codec::psx::Result<PsxImport> importSquarePs2(std::span<const std::uint8_t> bgm,
     // "piano sample's getting cut short" (oracle: 14 voices ring at once on 102).
     auto emitNote = [&](const PendingNote& n, int closeTick) {
       const int duration = std::max(closeTick - n.startTick, 1);
+      // THE NOTE'S OWN 0xA1, IMMEDIATELY BEFORE ITS NOTE (chord-art fix). Both are stamped at
+      // n.startTick; the stable_sort below is by tick only and preserves insertion order, so
+      // the pair stays adjacent. The Player's Program cue then re-syncs programOfTrack_ (and
+      // the voice's ADSR/start) right before the NoteOn, so a same-tick chord gives each
+      // note ITS OWN articulation instead of the last 0xA1 that happened to land.
+      Event programEvent = makeControlEvent(n.startTick, 0xA1, Category::Control, "ProgramChange",
+                                            n.art, 1);
+      st.events.push_back(std::move(programEvent));
+      ++programSwitches;
       Event noteEvent;
       noteEvent.tick = n.startTick;
       noteEvent.key = std::clamp(n.key, 0, 127);
@@ -759,7 +777,10 @@ codec::psx::Result<PsxImport> importSquarePs2(std::span<const std::uint8_t> bgm,
           st.prevKey = std::clamp(key, 0, 127);
           st.prevVel = std::clamp(vel, 0, 127);
           closeKey(st.prevKey, st.tick);
-          // Resolve the articulation NOW so the 0xA1 can be stamped at this note's onset.
+          // Resolve the articulation NOW so it rides on the PendingNote; the 0xA1 is emitted
+          // at CLOSE (see emitNote), immediately before this note's Event::Note. That is the
+          // chord-art fix: a same-tick chord's later 0xA1 no longer overwrites an earlier
+          // note's program, because each note carries its own art to its own close.
           int art = 0;
           if (st.currentProgram >= 0 && static_cast<std::size_t>(st.currentProgram) < instrumentRegions.size()) {
             art = resolveRegion(regions, instrumentRegions[static_cast<std::size_t>(st.currentProgram)],
@@ -767,13 +788,7 @@ codec::psx::Result<PsxImport> importSquarePs2(std::span<const std::uint8_t> bgm,
           } else if (!regions.empty()) {
             art = regions.front().artIndex;
           }
-          if (st.lastEmittedArt != art) {
-            st.events.push_back(makeControlEvent(st.tick, 0xA1, Category::Control, "ProgramChange",
-                                                 art, 1));
-            st.lastEmittedArt = art;
-            ++programSwitches;
-          }
-          st.openNotes.push_back(PendingNote{true, st.prevKey, st.tick});
+          st.openNotes.push_back(PendingNote{true, st.prevKey, st.tick, art});
           ++sourceNoteOns;
           break;
         }

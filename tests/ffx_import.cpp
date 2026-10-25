@@ -182,6 +182,8 @@ int corpusSuite(const fs::path& dir) {
   int a4Events = 0;   // 0xA4 PitchSlide events mapped from source 0x5C bends (P3)
   int c2PerTrack = 0;  // tracks whose first event is 0xC2 ReverbOn (P3)
   int tracksChecked = 0;
+  int notesWithOwnProgram = 0;  // Notes immediately preceded by their own 0xA1 (chord-art fix)
+  int notesMissingProgram = 0;  // Notes whose previous event is NOT a 0xA1 — would be wrong-art
 
   for (const fs::path& mini : minis) {
     const auto parsed = parseFile(mini);
@@ -252,15 +254,29 @@ int corpusSuite(const fs::path& dir) {
       }
     }
     // P3 counters: bends mapped to 0xA4, reverb send defaulted on per kept track.
+    // CHORD-ART INVARIANT: every Note must be immediately preceded by its own 0xA1
+    // ProgramChange. The decoder emits the pair together (emitNote) and the stable_sort
+    // keeps same-tick pairs adjacent, so a same-tick chord gives each note its own
+    // articulation — the fix for "wrong notes especially the higher notes" (the old
+    // onset-only 0xA1 let a later note's program overwrite an earlier one).
     for (const auto& track : song.sequence.tracks) {
       ++tracksChecked;
       bool firstIsC2 = false;
+      const akseq::codec::akao::Event* prev = nullptr;
       for (const auto& event : track.events) {
         if (event.opcode == 0xA4) ++a4Events;
         if (!firstIsC2 && event.category == akseq::codec::akao::Category::Control) {
           firstIsC2 = event.opcode == 0xC2 && event.tick == 0;
           if (firstIsC2) ++c2PerTrack;
         }
+        if (event.category == akseq::codec::akao::Category::Note) {
+          if (prev != nullptr && prev->opcode == 0xA1) {
+            ++notesWithOwnProgram;
+          } else {
+            ++notesMissingProgram;
+          }
+        }
+        prev = &event;
       }
     }
   }
@@ -272,6 +288,14 @@ int corpusSuite(const fs::path& dir) {
   check(c2PerTrack == tracksChecked && tracksChecked > 0,
         "every kept track opens with 0xC2 ReverbOn at tick 0 (" + std::to_string(c2PerTrack) +
             " of " + std::to_string(tracksChecked) + ")");
+  // CHORD-ART FIX: every Note is immediately preceded by its own 0xA1 ProgramChange, so a
+  // same-tick chord gives each note its articulation instead of last-write-wins. This fails
+  // if the onset-only emission comes back (the old code let a later note's 0xA1 overwrite
+  // an earlier note's program in programOfTrack_).
+  check(notesMissingProgram == 0 && notesWithOwnProgram > 0,
+        "every Note is immediately preceded by its own 0xA1 ProgramChange (" +
+            std::to_string(notesWithOwnProgram) + " paired, " +
+            std::to_string(notesMissingProgram) + " unpaired)");
   {
     bool bendStillDropped = false;
     for (const auto& [line, count] : droppedLines) {
