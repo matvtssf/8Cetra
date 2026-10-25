@@ -1,4 +1,6 @@
 # 17 — Qt migration plan
+> **HISTORICAL (verified 2026-10-25): the Qt migration is COMPLETE. The file's own "IN PROGRESS" status is the 2026-10-08 state; the application is the Qt shell in ui/. This file is the migration log.**
+
 
 **Status: IN PROGRESS.** Decision made by the user: the desktop shell moves from raw Win32/GDI
 (`app/main.cpp`) to **Qt 6 Widgets + QPainter**. The requirement is explicit and strict:

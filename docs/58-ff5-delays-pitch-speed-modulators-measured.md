@@ -1,4 +1,4 @@
-# F### D5. Tremolo depth -- NOT resolved
+# 58 - FF5 delays, pitch and speed modulators, measured (2026-10-19)
 
 F5's delays, pitch, speed and modulators, measured off the cartridge
 
@@ -361,11 +361,11 @@ after the envelope has settled. **Reported as unresolved rather than as a law.**
 ## Re-running any number
 
 ```
-# 1. the songs (one note each), as a run list
+# 58 - FF5 delays, pitch and speed modulators, measured (2026-10-19)
 python tools/ff5/diagnostics/ff5_measure.py --section all --mode emit --out runs.json
-# 2. build, play and capture each (PowerShell owns the emulator)
+# 58 - FF5 delays, pitch and speed modulators, measured (2026-10-19)
 pwsh -File tools/ff5/diagnostics/ff5_measure_batch.ps1 -Runs runs.json -Synth scratch\lead\synth.exe
-# 3. the tables above
+# 58 - FF5 delays, pitch and speed modulators, measured (2026-10-19)
 python tools/ff5/diagnostics/ff5_measure.py --section all --mode analyse --out results.json
 ```
 

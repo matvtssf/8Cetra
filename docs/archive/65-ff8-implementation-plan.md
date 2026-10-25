@@ -1,4 +1,6 @@
 # 65 — FF8 as an input and output driver: the implementation plan
+> **PLAN EXECUTED (verified 2026-10-25): this plan was implemented - FF8 input (docs/68) and FF8 output (docs/83/85/86); config/driver.h marks FF8 Current in both directions. "Not implemented" below is the 2026-10-17 state.**
+
 
 **Status: final planning document (2026-10-17, closing pass). Not implemented. No product code was changed to
 write it, and none should be changed until the Lead merges this plan.** **All research docs (61-66) are

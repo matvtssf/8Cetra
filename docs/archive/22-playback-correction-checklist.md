@@ -1,4 +1,6 @@
 # 22 — Playback correction checklist
+> **HISTORICAL (verified 2026-10-25): this is the 2026-10-11 playback work list, not current. Its headline BLOCKED item - the 0xF4-0xF7 overlay voice - has since shipped in core/src/play/player.cpp, as have the PitchMod/alternate-voice paths. Use docs/STATE.md for current state.**
+
 
 The single working list for "what still plays wrong, and what to do about it".
 

@@ -1,4 +1,6 @@
 # 42 — The instrument-mapping modal: what a rewrite destroyed, and how to finish the rebuild
+> **HISTORICAL (verified 2026-10-25): the rebuild is COMPLETE and its "still open" notes were closed - output audition is docs/80, and the packaged binary was rebuilt for v0.8.0. Do not read them as outstanding work.**
+
 
 **Status: COMPLETE (2026-10-11).** Stage 1, the transpose column, is `b430cd1`. Stage 2, the two audition
 columns, landed in `9932216` and both buttons now render audible PCM — verified with

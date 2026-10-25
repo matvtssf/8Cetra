@@ -1,4 +1,6 @@
 # 08 — Workspace cleanup audit: `C:\AI_Work`, 2026-10-19
+> **HISTORICAL SNAPSHOT (2026-10-19; verified 2026-10-25): superseded for current state by docs/audits/09-workspace-cleanup-audit-2026-10-25.md. The 10-19 Tier 1 ran as §12 records; Tiers 2-4 in §10 were never executed as written - the 10-25 audit ran a different, repo-only Tier 2, and the owner declined the harness tmp/ tier.**
+
 
 **Report only. Nothing has been deleted, moved, renamed, built, launched or committed by this audit.**
 Deletion is proposed in §10 and requires the owner's approval; §12 records what was executed after that

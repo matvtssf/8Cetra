@@ -1,4 +1,6 @@
 # 27 — One bar, one scale: done
+> **HISTORICAL (verified 2026-10-25): complete; kept as the record of the shared-axis / one-playhead round. Its own movement-verified section is authoritative; ignore the stale "not verified" line at the end.**
+
 
 Supersedes the "STILL BROKEN" section of the earlier version of this file. The one-bar request is now
 working and verified by screenshot **and** by counters.

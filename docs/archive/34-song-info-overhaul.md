@@ -1,4 +1,6 @@
 # 34 — The Song Info tab: from a ported Win32 screen to a readout and a modal
+> **HISTORICAL (verified 2026-10-25): the Song Info round is complete; the two cosmetic opens were never blockers and screenshot paths moved to scratch/shots/ (audit 08 §12).**
+
 
 **Status: landed and verified.** The Songs tab (the user's "Song info" tab) was the Win32 shell's one-screen
 arrangement ported whole: Open/New buttons, a 220px file list, and a 27-element detail panel whose lower half

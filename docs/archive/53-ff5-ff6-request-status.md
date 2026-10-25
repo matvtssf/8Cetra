@@ -1,4 +1,6 @@
 # 53 — The FF5/FF6 music work: request-by-request status
+> **HISTORICAL (verified 2026-10-25): the FF5/FF6 round closed. Most items under "Open, with the exact next step" were fixed afterwards (docs/52, docs/57, docs/82-lfo-oracle, docs/88); this is the measured request record, not a live To-Do list.**
+
 
 Written for the user, so a glance answers "where is each thing I asked for". Every number here is measured and
 its instrument is named; every open item names the exact next step. The detailed records live in

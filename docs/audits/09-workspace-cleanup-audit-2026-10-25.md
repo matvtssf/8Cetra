@@ -163,7 +163,7 @@ though, is the citation trail: **93 current docs cite 597 distinct scratch paths
 | `lead` | 1,827.3 | lead-session evidence; includes `clean-head` worktree 586.8 | 18 | PRUNE-PART |
 | `ctsfx` | 1,599.7 | Chrono Trigger SFX hardware audit (docs/130–135); `audit2` 967.2 is uncited | 6 | KEEP, `audit2` INVESTIGATE |
 | `ff8` | 1,360.6 | FF8 bank/driver/sequence traces | 12 | KEEP (−78.7 MiB hash-proven duplicates) |
-| `lfo` | 1,323.7 | LFO measurement traces (LFO round still open) | 3 | KEEP |
+| `lfo` | 1,323.7 | LFO measurement traces (the LFO round shipped; docs/147) | 3 | KEEP |
 | `ds` | 1,201.4 | VGMTrans DS exports/MIDI oracle (docs/121) | 1 | KEEP |
 | `verify` | 997.4 | `psf-cache` 905.1 (delete) + 92.3 cited probes | 13 | PRUNE-PART |
 | `ps2` | 735.7 | PS2/FFX evidence (docs/122/123/144) | 4 | KEEP |
@@ -688,8 +688,8 @@ untracked: 7 docs icon images + the 3 tool scripts). Nothing outside `C:\AI_Work
   **New this round:** `tests/ct_snes.cpp:1545` hard-reads `scratch/ct/samples/brr/001.brr` — the earlier
   assumption that product code never reads scratch was wrong; that test must pass before and after any
   scratch removal.
-- The LFO and FFX rounds are open; `lfo/` and `PSF-SPU-Player/scratch/trace-cache` should not be touched until
-  they close.
+- The LFO and FFX rounds are closed (owner, 2026-10-25 — bug squashing only); `lfo/` and the PSF-SPU-Player
+  trace-cache are historical evidence, kept but not live work.
 - Test counts in §3 are static `add_test` registrations, not a ctest run; `build-midi`'s raw count is 5×
   inflated by the VS multi-config generator (165 distinct).
 - Locks are established from process paths + the `build-ui` `LNK1104` log + write times; no handle-level

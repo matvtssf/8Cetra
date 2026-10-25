@@ -2,10 +2,15 @@
 
 ## Start here
 
-- **[STATE.md](STATE.md)** — the one-page current state, where the code lives, and the canonical build/test
-  commands. Read this first.
-- **[audits/07-fix-status.md](audits/07-fix-status.md)** — the 2026-10 audit findings: what is closed, with
-  commits, evidence and what remains.
+- **[STATE.md](STATE.md)** — the current state, where the code lives, and the canonical build/test commands.
+  Read this first (its first sections are current; the rest is a dated round log).
+- **[audits/09-workspace-cleanup-audit-2026-10-25.md](audits/09-workspace-cleanup-audit-2026-10-25.md)** —
+  today's workspace audit and its executed record (§12).
+- **[audits/08-workspace-cleanup-audit.md](audits/08-workspace-cleanup-audit.md)** — the 2026-10-19 workspace
+  audit (historical).
+- **[audits/07-fix-status.md](audits/07-fix-status.md)** — the 2026-10-17 audit's fix tracker (historical; every
+  count there is that round's).
+- **[releases/0.8.0.md](releases/0.8.0.md)** — what v0.8.0 shipped.
 - **[../AGENTS.md](../AGENTS.md)** — workspace rules: how to verify, commit, search, and what not to do.
 - Historical round logs, plans and resumes are in **[archive/](archive/)**. They are evidence of what was
   tried, not current state; the table below keeps them for reference.
@@ -235,8 +240,23 @@ later.
 | [143-midi-import.md](143-midi-import.md) | **MIDI import: the target-aware overhaul (2026-10-24).** The audit (velocity read and discarded, CC 0/7/10 only, no drum channel, SMPTE silently collapsed to 48 PPQN, Format 2 stacked at tick 0, malformed files reporting success) and the rebuild behind a compatible shim: a strict SMF parser (Format 2/SMPTE/truncation rejected with the reason, `.rmi` unwrapped, ticks rescaled from the file's division to 48 PPQN), per-target conversion (`ffx` keeps velocity on the note byte, `it` fills the per-note `NoteVelocities` table keyed by event offset, everything else bakes `127·(v/127)²` into `0xA8` Expression at onset, the sony_seq law), the ramp detector for sub-FF10 targets (one-directional runs ≥ 3 events within 48-tick gaps and ≤ 24-level steps become `0xA3`/`0xA8`/`0xAA` + `0xA9 ExpressionFade` / `0xAB PanFade` with 255-tick chaining; everything else stays a single value set; wobble never becomes a ramp; redundant sets counted), pitch bend through the A4-instant-step + D8-residual nearest-grid law with RPN 0 sensitivity (coarse + fine/100, GM's 2-semitone default) applied to every sounding track of the channel and remembered for the next note-on, CC 64 sustain-pedal holds, bank MSB+LSB select, channel 10 routed to `kind == Drum` rows by `drumNote` (the inverse of export's `5c4a25c` law), patch resolution through `instrumentForGm` (the instrument definitions' own GM settings), track == channel identity restored with full empty-track trimming (the 16-track silence floor is gone), and event offsets assigned per the IT convention. Tests: `tests/midi_import.cpp` 62 checks (format 0/2, SMPTE, truncation, .rmi, velocity by target, ramp/wobble, RPN, sustain, bank, polyphony, shim), `test_midi_sf2` 43/43 with the stale ≥ 18-track expectation honestly updated to ≥ 3, full `build-midi` ctest 165/165. |
 | [142-it-bank.md](142-it-bank.md) | **Impulse Tracker samples → the PlayStation bank and the Samples/Instruments model (2026-10-24, implementation record).** `buildItBank`: every module sample with PCM → one PSX-ADPCM articulation (PCM → `play::encodeSpuAdpcm` with the per-sample rate fold, the 28-sample loop grid with body-length targeting, ping-pong reported/approximated, stereo downmix, the C5/unity-key tuning law), octave copies for the PSX 4x pitch ceiling, the 128-program space and its per-note resolver (`programFor`/`emittedKey`), and the `config::InstrumentModel` (one `Sample` per sample, one `Instrument` per module instrument with its 120-key map as key-range regions, names, sample-mode modules) that the Samples and Instruments tabs read; the articulation ADSR is derived from the volume envelope with the importer's baked events owning the audible shape. Measured on the 553-module corpus: 9,345 sample slots, 7,590 with PCM → 7,627 articulations (7,590 + 37 copies), 4,537 looped, 63 ping-pong, 832,011 notes scanned, 1,232 re-homed to copies, 0 above reach, 199.7 MB PCM → 54.2 MB ADPCM, worst SNR 16.2 dB, 0 encode failures, ARAM over the 512 KiB playback budget in 10 modules (reported, not enforced); 20,453 checks / 0 failures. §10 states what the bank refuses to invent (a sample with no PCM has no articulation). |
 
-> **The index table is complete.** If a document is added or renamed, keep it in this
-> table in the same change — an index that lags is worse than no index, because it is trusted.
+| [58-ff5-delays-pitch-speed-modulators-measured.md](58-ff5-delays-pitch-speed-modulators-measured.md) | **FF5 delays, pitch and speed modulators, measured (2026-10-19).** The cartridge-measured laws behind the FF5 playback fixes; companion to docs/52/57. |
+| [67-nes-pulse-noise-volume-audit.md](67-nes-pulse-noise-volume-audit.md) | **NES pulse/noise volume audit.** The 2A03 envelope, sweep and volume behaviour, measured and pinned for the NES drivers. |
+| [89-hex-viewer.md](89-hex-viewer.md) | **The MML tab's hex viewer (2026-10-19).** A read-only SPC/PSF byte view in the MML tab, with the selected event highlighted. |
+| [132-nsnes-input-output.md](132-nsnes-input-output.md) | **N-SPC (Super Mario World family) input and output (2026-10-24).** The N-SPC input driver and its native writer; see also docs/130/131 for CT SFX. |
+| [145-flat-knobs-svg-icons-and-maestro-background.md](145-flat-knobs-svg-icons-and-maestro-background.md) | **Flat knobs, the user's SVG icons/badges, the maestro background, and the rail hiding with no song (2026-10-24).** |
+| [146-self-update.md](146-self-update.md) | **The in-app self-updater.** Release feed, SHA-256 + manifest verification, in-place swap with rollback; the end-to-end proof and the four defects it found. |
+| [147-lfo-scope-performance-and-thinned-measure-numbers.md](147-lfo-scope-performance-and-thinned-measure-numbers.md) | **LFO scope performance and thinned ruler measure numbers (2026-10-24).** O(1)-per-pixel LFO painting and the ruler style change. |
+| [releases/0.8.0.md](releases/0.8.0.md) | **8Cetra 0.8.0 release notes (2026-10-25).** The shipped feature set, known limits, and the update mechanism. |
+
+> **The index is current as of 2026-10-25** (last row: the 0.8.0 release notes). If a document is added or
+> renamed, keep it in this table in the same change — an index that lags is worse than no index, because it is
+> trusted.
+
+**Numbering note.** Two files share `21-`, two share `82-` (`82-lfo-oracle` vs `82-ff9-dynamic-channel-allocation`)
+and two share `132-` (`132-mcp-sfx-verification` vs `132-nsnes-input-output`); bare `docs/82` / `docs/132` are
+ambiguous, so cite the full slug. Numbers `15, 17, 18, 22, 25, 26, 28, 30, 33, 34, 42, 53, 65` refer to documents
+moved to `archive/`. `docs/16` is never used (the Qt migration plan is `docs/17`).
 
 ## Verification legend
 

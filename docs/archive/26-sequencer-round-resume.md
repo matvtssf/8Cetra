@@ -1,4 +1,6 @@
 # 26 — Sequencer tab: what is done, what is left
+> **HISTORICAL (verified 2026-10-25): this round is complete and its three "Still open" items shipped - note-time drag (docs/33), region move (edit::moveLoopRegion) and editable effect tabs (docs/115/116). Not a live resume.**
+
 
 **Status: all four open items from the last round are done and verified.** Three items from the original
 six remain partly unexercised, and they are named at the foot of this file rather than implied.

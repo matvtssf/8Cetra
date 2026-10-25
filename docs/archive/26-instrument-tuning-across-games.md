@@ -1,4 +1,6 @@
 # 26 — Instrument tuning across the AKAO games (a global GM default)
+> **PARTIALLY ACTED ON (verified 2026-10-25): the blanket "NOTES ONLY" framing is no longer exact - §6.6's loop extension shipped and the FF5/FF6 per-instrument tables were measured later (docs/44, docs/49). The GM-default proposal itself was never implemented.**
+
 
 **STATUS: NOTES ONLY. Nothing in this document has been acted upon.** The user asked for the idea to be
 recorded, not implemented: *"The samples should be tuned the way they were in FF4 ... we might need to make

@@ -1,4 +1,6 @@
 # 18 — The 21 inventory defects: what the port did with each
+> **HISTORICAL (verified 2026-10-25): the Qt port is complete; this is its defect-acceptance ledger. No open work.**
+
 
 `docs/archive/15-qt-port-inventory.md` §F records 21 defects found by reading `app/main.cpp`. That inventory was
 read-only: it found them and fixed nothing. This is the ledger for what the Qt port did with each one.

@@ -1,4 +1,6 @@
-# Sequencer bugs — round resume (notation row height, loop rendering, seek)
+# 30 - Sequencer bugs — round resume (notation row height, loop rendering, seek)
+> **HISTORICAL (verified 2026-10-25): all three bugs were fixed and shipped; the "Known remaining defect" (inherited scale) was resolved later (ui/shell.cpp saveViewSettings uses userChoseScale_). This is the round record.**
+
 
 All three reported bugs are fixed and verified **against `dist\8Cetra\8Cetra.exe`** — the binary the user
 launches, not just `build-ui`.

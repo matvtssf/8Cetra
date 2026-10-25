@@ -1,4 +1,6 @@
-# 32 — The shell round: the layer `shell.h` declared and `shell.cpp` did not define
+# 33 — The shell round: the layer `shell.h` declared and `shell.cpp` did not define
+> **HISTORICAL (verified 2026-10-25): the shell round completed; its ctest 47/47 is from 2026-10-10 and the tree now registers 173 tests (2026-10-25). The H1 numbering is fixed below.**
+
 
 **Status: the tree builds, links, and every check passes except one pre-existing defect that is named at the
 foot of this file.** This round did not add a feature; it finished one that had been started and left

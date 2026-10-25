@@ -1,4 +1,6 @@
-# 07 — Bug-squash fix status (live tracker)
+# 07 — Bug-squash fix status (2026-10-17 snapshot)
+> **HISTORICAL SNAPSHOT (2026-10-17, commit da4ded4; verified 2026-10-25): this tracker stopped at that snapshot. The tree now registers 173 tests (2026-10-25, static count, not run) and the workspace cleanups it calls complete were redone twice (docs/audits/08 and 09). Counts and hashes here are historical.**
+
 
 **This file is the running answer to "which audit findings are actually fixed?"** It is updated as batches
 land. Every fix below was built with `build-ui` (Release/Ninja, `AKSEQ_FIXTURE_DIR=FF7PSF`), covered by a

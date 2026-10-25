@@ -1,4 +1,6 @@
 # 28 — Where the sequencer tab stands
+> **HISTORICAL (verified 2026-10-25): this is the sequencer tab's 2026-10-09 state snapshot. Its open items are closed (moveLoopRegion exists; the note-drag path is verified in docs/33) - do not read it as current state.**
+
 
 Round summary. Written to be read instead of re-deriving the state from the source.
 

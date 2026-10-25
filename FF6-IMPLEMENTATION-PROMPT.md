@@ -1,4 +1,6 @@
 # FF6 → FF7 implementation round — handoff prompt
+> **HISTORICAL (verified 2026-10-25): the FF6 import this prompt commissioned shipped (docs/49/50). Its LFO law was later measured and corrected - see docs/50 §3.1 / docs/82-lfo-oracle §3.1.**
+
 
 **How to use this.** Paste this entire file into a NEW chat as the first message. It is written to be
 self-contained: the research is finished and committed, and everything below is either a measured fact, a

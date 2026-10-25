@@ -8,6 +8,20 @@ the Win32 shell, which Q7 retired (docs/archive/17-qt-migration-plan.md); the ap
 (`ui/`, `build-ui/ui/akseq-qt.exe`). Leaving them as written is deliberate — they are the evidence for
 what was tried and what it cost.
 
+## 0. CURRENT OPEN WORK (2026-10-25)
+
+**Feature rounds are closed (owner, 2026-10-25) — bug squashing only.** Current open work:
+
+1. **Fixtures:** `FF123NES/` (the three NES ROMs) is absent, so `nes_volume`, `nes_notes` and
+   `selftest-nes-import` SKIP; the user must re-supply the ROMs. A skip is not a pass.
+2. **Workspace-cleanup follow-ups:** `docs/audits/09-workspace-cleanup-audit-2026-10-25.md` §14 lists the
+   uncertainties; `.mimocode/node_modules` and the band-D INVESTIGATE scratch items are owner decisions.
+3. **07-fix-status "Still open" remainder** (2026-10-17 round): S-09 per-archive digest, G-05 glob rescope,
+   H-06. H-04 is closed — the locked WAV is gone (audit 09 §12).
+4. **Archive/handover docs** are annotated historical where their rounds completed — do not restart them.
+
+Everything from §11.1 down is a dated running record (last round 2026-10-11/12), not current status.
+
 ---
 
 ## Contents
@@ -5728,7 +5742,8 @@ and the code reading was wrong.
 
 **(1) DONE** - the transpose column applies on Apply Mapping only, never on Replace Soundbank (af68f8).
 
-**(2) OPEN - the audition's reverb does not ring out for the user, though the gated demo measures a real tail.**
+**(2) CLOSED (2026-10-25) - the audition plays the row's chosen program with the song's own reverb (docs/80), and
+the bypass state is re-pushed after every rebuild (UI-07, `bda15d0`).** Historical measurement below.
 Measured in the packaged binary: output row 0 peak with reverb(2)=2863, with none=1638 ... after the STOP the
 audio still to play is 247138 through the reverb (ring-outs=4) vs 1816 dry. InstrumentMappingDialog::stopPreview
 calls the same Playback::stopAudition() the demo does, so the difference is state, not the call. Strongest
@@ -5740,6 +5755,7 @@ suspect: Playback::load() clearing the audition when the import lands on Apply. 
 transport's Reverb button is lit in the failing session.
 
 **(3) DIAGNOSED - the exported FF123 PSF is self-contained but may be NAMED .minipsf.**
+**STATUS 2026-10-25: UNVERIFIED whether the extension rule shipped — re-measure before keeping this open.**
 Tag evidence, same parser on both files: a stock FF7 file carries [TAG]utf8=1 / _lib=Final Fantasy 7.psflib,
 the NES export carries [TAG]utf8=1 and NO _lib. That is BY DESIGN:
 song_edit.cpp:684 forces the self-contained container whenever the sample bank is rewritten
@@ -6125,6 +6141,11 @@ over three rounds (a silent process, two wrong hypotheses, and two different pat
     # ...and the one that also needs the bank import flag it names
     --selftest-reverb-bank --rom "<rom.sfc>" --snes-song 13 --replace-bank
 
+**UPDATED 2026-10-25:** the build tree now carries its own Qt runtime (`akseq_deploy_qt_runtime` POST_BUILD,
+docs/57), so the build-tree exe starts without `devshell.ps1`; source it for `cl`/`cmake`/`ninja`. The
+`-1073741515 / 0xC0000135` signature only appears in a fresh tree before its first shell build. (The paragraph
+below is the historical state.)
+
 ALL OF THOSE NEED . tools\devshell.ps1 FIRST if the exe is the BUILD TREE's. Without the Qt environment it does
 not start at all: no output, no verdict, and Start-Process's ExitCode is **-1073741515 = 0xC0000135 =
 STATUS_DLL_NOT_FOUND**. That signature cost three rounds of reading silence as a code problem. --ui-strings
@@ -6136,7 +6157,7 @@ one is split and the app reports ROM not found or unreadable: ...\Final. The Mes
 trap for its own ROM argument; it applies to this binary too. Either quote it (" +  + "") or run the exe
 with the call operator &, which quotes for you.
 
-VERIFIED THIS ROUND, all green: ctest 55/55; --ui-strings 54/54 in en and ja; dividers PASS; ui PASS;
+VERIFIED 2026-10-11, all green: ctest 55/55; --ui-strings 54/54 in en and ja; dividers PASS; ui PASS;
 nes-import PASS (tracks 40/77/104, "every row names the bank in use"); edit PASS (delete/undo/redo/transpose);
 snes-modal PASS (mapping latch, target catalogue); transport exit 0 (	imelineOrigin arrangement=236
 pianoRoll=236 aligned=PASS); reverb-bank PASS on songs 13, 1 and 2.
@@ -6276,6 +6297,10 @@ tree, not named targets, before believing it is green.
 
 
 ### 44.17 Open Item: Investigate FF7 AKAO Vibrato Rate/Speed in PSF Exporter
+
+**ANSWERED 2026-10-18:** the FF7 rate law is `f = 6.53 ± 0.02 / code` Hz, measured through the headless PSX rig
+(docs/32); the old `6.25/code` was near-right and the 34× vibrato error was the FF4→FF7 operand copy. Confirm
+`player.cpp`'s `lfoRateHzForCode` against docs/32 before re-opening.
 
 **Flagged by the user (2026-10-12):** *"the vibrato speed plays incorrectly in the PSF exporter so we'll have to flag that we need to investigate that our FF7 Akao values might not be correct."*
 

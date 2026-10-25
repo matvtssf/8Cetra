@@ -1,4 +1,6 @@
 # 25 — The preview build, and how 34.7 MB of Qt DLLs got into the repository
+> **HISTORICAL (verified 2026-10-25): the dist/ incident is closed - /dist/ is gitignored and untracked, and v0.8.0 is released. The "preview build, not a release" text and the outstanding history rewrite describe 2026-10-09; the 48 dist files at f8a3d0a remain in history because no rewrite was done.**
+
 
 This records how the first runnable EXE was produced, and a repository-size problem found while doing
 it. Both matter more than usual because the tree is being edited by more than one agent at once.

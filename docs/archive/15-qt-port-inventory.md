@@ -1,4 +1,6 @@
 # 15 — Qt 6 Port Inventory: every visual function in `app/main.cpp`
+> **HISTORICAL (verified 2026-10-25): the Win32->Qt port is complete; this is the acceptance inventory, not work to do. The file it inventories now lives at legacy/win32-shell/main.cpp - app/main.cpp no longer exists.**
+
 
 **Status:** reconnaissance only. **No source file was modified.** This document is the acceptance
 checklist for the Win32 → Qt 6 port: a later port is verified 1:1 against the lists below, and

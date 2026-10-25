@@ -1,4 +1,6 @@
 # Hand-off: FF5 (SNES AKAO V3) import — two user-visible defects left
+> **HISTORICAL (verified 2026-10-25): this hand-off was consumed. §4a was fixed by 098e1bc (listed in the doc's own §6), the FF5 wrong-sample map by docs/44 §7.3i/j, and the bank-reachability defect by docs/57 §8. §4b has no later fix naming it (UNVERIFIED). Do not start a round from this brief.**
+
 
 You are taking over an in-progress task in an existing C++/Qt codebase. Read this whole brief before touching
 anything. It contains measured facts, the exact location of the two remaining bugs, and a list of dead ends

@@ -1,4 +1,6 @@
 # Chrono Trigger playback fidelity + AKAO V4-CT output — handoff prompt
+> **HISTORICAL (verified 2026-10-25): this was the 2026-10-20 hand-off prompt for the CT playback / V4-CT output round; that work shipped (v0.8.0, docs/94/130/131/135). Kept as a record, not a live brief.**
+
 
 **How to use this.** Paste this entire file into a NEW agent chat as the first message. It is written to be
 self-contained: the research, the fixes that already landed, the exact diagnostics for the new symptoms, the

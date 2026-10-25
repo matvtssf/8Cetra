@@ -14,19 +14,26 @@ AKAO/PSF (FF7–FF9)、スーパーファミコン AKAO (FF4–FF6)、そして 
 最も重要な制約は **忠実性** です。編集は、元のバイト列へ正確に再エンコードできるモデル上で
 行われるため、手を加えていない楽曲はバイト単位で完全にラウンドトリップします。
 
+## ダウンロード
+
+**8Cetra 0.8.0** (2026-10-25 リリース)。`8Cetra-0.8.0-win64.zip` を `dist/` (またはリリースページ) から
+取得し、隣の `.sha256` で検証して解凍し、`8Cetra.exe` を実行してください。ポータブル版
+(インストーラなし)、署名なしのため Windows で SmartScreen の警告が 1 回表示されます。リリースノート:
+`docs/releases/0.8.0.md`、自動更新: ヘルプ ▸ Check for Updates (docs/146)。
+
 ## 動作するもの
 
-これは試作ではなく、実用的なデスクトップアプリケーションです。FF7 の全 90 曲
-(96,411 ノート、245,107 イベント、未対応 0 件) に対して検証済みで、SNES・NES・FF8/FF9 の
-インポートにはそれぞれ専用のゲートスイートがあります。
+これは試作ではなく、実用的なデスクトップアプリケーションです。以下に挙げる全形式を読み込め、この
+ツリー同梱のゲートスイートで検証されています (`docs/STATE.md` 参照): FF7 の全 90 曲に加え、SNES・NES・
+PS1・PS2・NDS・トラッカー形式。
 
 | | |
 |---|---|
 | **読み込み** | PSF1 コンテナ、`_lib` チェーン、オーバーレイの平坦化、AKAO のデコード (PSX VERSION_1_0/3_1/3_2、SNES V1/V3/V4、NES FF1–FF3)、バイト単位で正確なラウンドトリップ |
-| **インポート** | FF4–FF6 は SNES ROM または `.spc` から、FF1–FF3 は NES ROM から、FF8/FF9 は各 PSF セットから (初期段階 — 下記参照) |
+| **インポート** | FF4–FF6 は SNES ROM または `.spc` から、FF1–FF3 は NES ROM から、FF8/FF9 は各 PSF セットから。さらに上記 **読み込み** の形式 |
 | **再生** | 実サンプルバンクを用いた SPU エミュレーション、曲ごとのテンポマップ、回数指定ループ、ビブラート、トレモロ、トラックごとのエコーとシーケンス自身のリバーブプリセット、ファイル自身が持つ `length` と `fade` |
 | **編集** | ノートをドラッグして音高を変更、端をドラッグして長さを変更、トラックまたは曲単位の移調、ノートの挿入と削除、拍子の変更、テンポの設定、無制限の undo/redo |
-| **書き出し** | PSF (オリジナルとバイト比較可能)、WAV (再生と同じ経路を使用) |
+| **書き出し** | PSF (オリジナルとバイト比較可能)、SPC (FF4/5/6、RD、N-SPC、CT)、PSF2 (FFX)、IT モジュール、WAV (再生と同じ経路を使用) |
 | **インターフェース** | ツーペインのアレンジメント / 譜面ビュー、トランスポートリボン、シークルーラー、スクロールバー、フォルダ選択 |
 | **言語** | 英語と日本語に対応 (完全)。F2 で切り替え |
 | **設定** | ウィンドウ位置、言語、コードページ、最後に開いた曲を `%APPDATA%\AkaoSequencer\settings.txt` に保存 |
@@ -35,9 +42,8 @@ AKAO/PSF (FF7–FF9)、スーパーファミコン AKAO (FF4–FF6)、そして 
 
 誇張した README は、存在しないより悪いため、率直に記載します。
 
-- **FF8 と FF9 のインポートは新しく、まだ荒削りです。** 楽曲は同じ再合成器でデコード・再生
-  されますが (トラックごとに 1 つの静的チャンネル)、ループマーカー、24 超のトラックを持つ曲、
-  一部のリージョン単位のダイナミクスは未実装です — `docs/68` と `docs/76` を参照してください。
+- **FF8 と FF9 は現行対応です。** 動的割り当てにより 26/27 トラックの曲も保持され、
+  リージョン単位のパン/音量/リバーブも引き継がれます — `docs/68`、`docs/76`、`docs/82`、`docs/86` を参照してください。
 - **日本語入力 (IME) は未実装です。** 日本語インターフェースは正しく表示されますが、
   テンポ欄に日本語を入力することはできません。
 - **カスタムサンプルバンクは引き続き対象外です。** このアプリはシーケンスを編集します。
@@ -78,61 +84,53 @@ NES ROM、FF8/FF9 の PSF セットを、**Folder...** またはコマンドラ�
 C++20 コンパイラと CMake 3.20 以上が必要です。zlib は存在すればシステムのものが使われ、
 無ければ configure 時に固定バージョンが取得されます。
 
-デスクトップアプリケーションは `ui/` にある **Qt 6 シェル** です。Qt 6 キットが必要で、
-CMake にその場所を指定します。
+デスクトップアプリケーションは `ui/` にある **Qt 6 シェル** です。Qt 6 キットが必要です。PowerShell から
+正規のツリー (`build-ui`) でビルドしてください。このマシンでは `tools/devshell.ps1` が
+`cl`/`cmake`/`ninja` を `PATH` に通します (`vcvars*.bat` や `.cmd` は使わない — AGENTS.md §7):
 
-```sh
-cmake -S . -B build -DCMAKE_PREFIX_PATH=/path/to/Qt/6.12.0/gcc_64
-cmake --build build
+```powershell
+. .\tools\devshell.ps1
+cmake -S . -B build-ui -G Ninja -DCMAKE_BUILD_TYPE=Release `
+      -DCMAKE_PREFIX_PATH=C:/Qt/6.12.0/win64_msvc2022_64
+cmake --build build-ui --parallel
 ```
 
 `ui/CMakeLists.txt` は Qt 6 キットが見つからない場合、configure を失敗させずに自身を
 スキップします。そのため、コアとゲートだけをビルドして実行したいマシンでも問題ありません。
 `app/audio/` のオーディオバックエンドは両者から独立しており、存在すれば常にビルドされます。
 
-アプリケーションは Windows では `build/ui/akseq-qt.exe`、その他の環境では
-`build/ui/akseq-qt` です。引数なしで起動すると、最後に使用したフォルダ (初回は `FF7PSF/`)
-を開きます。楽曲ファイルを渡すことも、`--folder` でフォルダを渡すこともできます。
+アプリケーションは Windows では `build-ui/ui/akseq-qt.exe` (Qt はビルド時に隣へ配置されます)、
+リリース版は `dist/8Cetra/8Cetra.exe` です。引数なしで起動すると、最後に使用したフォルダ
+(初回は `FF7PSF/`) を開きます。楽曲ファイルを渡すことも、`--folder` でフォルダを渡すこともできます。
 
-```sh
-build/ui/akseq-qt.exe "D:/games/ff7-psf/101 The Prelude.minipsf"
-build/ui/akseq-qt.exe --folder "D:/games/ff7-psf"
+```powershell
+build-ui/ui/akseq-qt.exe "D:/games/ff7-psf/101 The Prelude.minipsf"
+build-ui/ui/akseq-qt.exe --folder "D:/games/ff7-psf"
 ```
 
-Windows では、configure・差分ビルド・起動を 1 ステップで行う `run-cetra.cmd` があります。
-ビルドに失敗した場合は何も起動しません。`build*/` のバイナリを直接叩くよりもこちらを
-推奨します。このワークスペースには複数のビルドディレクトリが溜まっており、古い実行
-ファイルが修正済みと誤認された事例が既に一度あります。
-
-Windows では `cl.exe` を `PATH` に通すため、Visual Studio の開発者シェルから configure
-してください。CMake も `PATH` に無い場合は Visual Studio に同梱されています —
-`Common7/IDE/CommonExtensions/Microsoft/CMake/CMake/bin/cmake.exe` にあり、
-`vcvars64.bat` は開発者シェル無しでも動作します。
-
-```bat
-call "C:\Program Files\Microsoft Visual Studio\18\Community\VC\Auxiliary\Build\vcvars64.bat"
-cmake -S . -B build -G Ninja -DCMAKE_PREFIX_PATH=C:/Qt/6.12.0/msvc2022_64
-cmake --build build
-```
+Windows では PowerShell を使ってください。`run-cetra.cmd` と `vcvars64.bat` は使いません
+(AGENTS.md §7): `. .\tools\devshell.ps1` でツールチェーンを `PATH` に通し、
+`cmake --build build-ui --parallel` が唯一のビルド手順です。リリースは同じツリーから
+`tools/package_dist.ps1 -BuildDir build-ui` で作成します。
 
 ### 引退した Win32 シェル
 
-`app/` にはオリジナルの生 Win32/GDI シェル (単一の約 10,000 行の `app/main.cpp`) が
-入っています。**既定ではビルドされません**。Qt シェルがこれを置き換えました。移植の
-監査可能性を保つために残してあり、要求に応じてビルドできます。
+`legacy/win32-shell/main.cpp` (521,910 B) がオリジナルの生 Win32/GDI シェルです (監査 UI-26 で `app/` から
+移動)。`app/` には WASAPI オーディオバックエンドのみが残っています。**既定ではビルドされません**。
+Qt シェルがこれを置き換えました。移植の監査可能性を保つために残してあり、要求に応じてビルドできます。
 
-```sh
-cmake -S . -B build -DAKSEQ_BUILD_WIN32_SHELL=ON
+```powershell
+cmake -S . -B build-legacy -DAKSEQ_BUILD_WIN32_SHELL=ON
 ```
 
 ### テストの実行
 
-```sh
-cmake --build build --target test
+```powershell
+ctest --test-dir build-ui --output-on-failure
 ```
 
-この形式は `PATH` に `cmake` があれば十分です。`ctest` が利用できる場合、
-`ctest --test-dir build --output-on-failure` はテストごとの出力が得られる同じものです。
+`tools/devshell.ps1` でツールチェーンを `PATH` に通してから実行します。`ctest` が利用できる場合、
+`ctest --test-dir build-ui --output-on-failure` はテストごとの出力が得られる同じものです。
 なお CMake は `ctest` を `cmake` の *隣* にインストールするため、CMake をフルパスで
 呼んでいる場合、`ctest` は同じディレクトリにあり `PATH` には通っていない可能性があります。
 
@@ -141,7 +139,7 @@ cmake --build build --target test
 ありません。
 
 アプリケーション自体のスモークテストもあります。ゲートはどれもアプリを実行しないためです。
-ゲートはコアを対象にしており、`app/` に潜むバグはゲートからは見えません。
+ゲートはコアを対象にしており、`ui/` に潜むバグはゲートからは見えません。
 
 ```sh
 pwsh -File tools/smoke_app.ps1
