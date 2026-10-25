@@ -1118,6 +1118,10 @@ bool Playback::load(const akseq::codec::akao::Sequence& seq, const std::vector<s
   // the SOURCE driver: the polyphony is a property of the material, not of
   // whichever output driver is playing it.
   options.polyphonicTracks = (playbackSourceDriverId_ == "ffx");
+  // THE SPU2 REVERB UNIT (item 5): the session's effects hardware follows the SOURCE
+  // (cec3e48's rule) — an FFX import runs the SPU2 per-core reverb with the driver's
+  // measured area window, not the PS1 preset unit. PS1 sources keep SpuReverb.
+  options.useSpu2Reverb = (playbackSourceDriverId_ == "ffx");
   // PER-NOTE VELOCITY LANE (user directive 2026-10-24): "Velocity should be
   // limited to the Impulse Tracker and the FF10 output drivers (all other
   // drivers will merge it into the volume/expression levels)." The lane is a

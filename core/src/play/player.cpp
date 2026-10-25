@@ -329,6 +329,8 @@ Player::Player(const Sequence& sequence, const PlayerOptions& options) {
   // ---- PER-NOTE VELOCITY LANE (ffx/it output only; user directive 2026-10-24) ---------------------
   noteVelocityLane_ = options.noteVelocityLane;
   velocityOfVoice_.fill(127);  // unity: every voice starts as if vel=127 until a key-on says otherwise
+  // ---- THE SESSION'S REVERB UNIT (item 5) ----------------------------------------------------------
+  useSpu2Reverb_ = options.useSpu2Reverb;
 
   alternateVoiceOfTrack_.assign(trackCount, kNoAlternateVoice);
   alternateOnOfTrack_.assign(trackCount, false);
@@ -581,6 +583,16 @@ Player::Player(const Sequence& sequence, const PlayerOptions& options) {
     // full wet that image is mixed into the music; the sinc reconstruction removes it. Faithful keeps
     // the hold, which is the byte-identical hardware behaviour.
     reverb_.setHighQuality(options.quality == RenderQuality::High);
+    // ---- THE SPU2 UNIT (item 5) ---------------------------------------------------------------------
+    // Configured BESIDE the PS1 unit — both rooms exist, one is routed (useSpu2Reverb_). The
+    // FFX driver's own area window + the standard Studio Large coefficients, all measured
+    // (chip/spu2_reverb.h carries the extraction provenance). Starts disabled; 0xC2 turns it
+    // on exactly as the PS1 unit does.
+    if (useSpu2Reverb_) {
+      spu2Reverb_.configure(&chip::spu::kFfxSpu2ReverbCore0,
+                            static_cast<double>(sampleRate_));
+      spu2Reverb_.setWetPercent(options.reverbWetPercent);
+    }
   }
   // AND THE S-DSP ECHO, WHEN THE MODEL CARRIES ONE. FF4/FF5/FF6 imports fill `Sequence::snesEcho` from
   // the snapshot's own registers (docs/31, docs/44 section 5.2, docs/50); every PlayStation source
@@ -1506,7 +1518,7 @@ std::string Player::effectsDebugSummary() const {
     out += "absent";
   }
   out += "] psxReverb[";
-  out += reverb_.enabled() ? "enabled" : "disabled";
+  out += reverbUnitEnabled() ? "enabled" : "disabled";
   out += ",songOn=" + std::to_string(songReverbEnabled_ ? 1 : 0);
   out += "]";
   return out;
@@ -1691,7 +1703,7 @@ void Player::applyRewind() noexcept {
   // here; the cues replayed from tick 0 are what set it back.
   std::fill(reverbOnOfTrack_.begin(), reverbOnOfTrack_.end(), false);
   songReverbEnabled_ = false;
-  reverb_.setEnabled(false);
+  setReverbEnabled(false);
   chip_.setReverbSendMask(0);
   refreshModulationArmed();
   for (auto& voice : chip_.voices) {
@@ -1843,7 +1855,7 @@ void Player::applyModulationCue(const Cue& cue) noexcept {
         // and the 0xC2 detail above is the only per-track fact it needs), so this line belongs to the PS1
         // path only. Writing it unconditionally would be harmless for the S-DSP unit - the chunk overrides
         // it - but keeping it here makes the PS1 render byte-identical to before `snesEcho` existed.
-        if (!(snesEcho_.present() && snesEchoAllowed_)) reverb_.setEnabled(songReverbEnabled_);
+        if (!(snesEcho_.present() && snesEchoAllowed_)) setReverbEnabled(songReverbEnabled_);
       }
       if (cue.b >= 0) {
         // THE DEPTH CUE IS THE SONG'S OWN ECHO VOLUME in SNES terms: the FF4/FF5/FF6 converters write
@@ -1852,7 +1864,7 @@ void Player::applyModulationCue(const Cue& cue) noexcept {
         if (snesEcho_.present() && snesEchoAllowed_) {
           snesEcho_.setVolumeFromDepth(static_cast<std::uint16_t>(cue.b));
         } else {
-          reverb_.setDepth(static_cast<std::uint16_t>(cue.b));
+          setReverbDepth(static_cast<std::uint16_t>(cue.b));
         }
       }
       break;
@@ -3754,7 +3766,7 @@ void Player::resetToFrame(std::uint64_t frame) noexcept {
   for (Modulation& m : modulation_) m = Modulation{};
   songReverbEnabled_ = false;
   std::fill(reverbOnOfTrack_.begin(), reverbOnOfTrack_.end(), false);
-  reverb_.setEnabled(false);
+  setReverbEnabled(false);
   std::size_t index = 0;
   while (index < cues_.size() && cues_[index].frame < frame) {
     const Cue& cue = cues_[index];
@@ -4156,13 +4168,13 @@ void Player::render(std::int16_t* interleaved, std::size_t frames) noexcept {
       }
     } else {
       if (soloed) {
-        reverb_.setEnabled(true);
+        setReverbEnabled(true);
       } else if (bypassed) {
-        reverb_.setEnabled(false);
+        setReverbEnabled(false);
       } else {
-        reverb_.setEnabled(songReverbEnabled_);
+        setReverbEnabled(songReverbEnabled_);
       }
-      if (reverb_.enabled()) {
+      if (reverbUnitEnabled()) {
         std::int16_t* out = interleaved + done * 2;
         const std::int16_t* send = reverbSendBus_.data();
         for (std::size_t f = 0; f < chunk; ++f) {
@@ -4170,7 +4182,7 @@ void Player::render(std::int16_t* interleaved, std::size_t frames) noexcept {
           const float dryR = static_cast<float>(out[f * 2 + 1]) / 32768.0f;
           float wetL = 0.0f;
           float wetR = 0.0f;
-          reverb_.process(static_cast<float>(send[f * 2]) / 32768.0f,
+          processReverb(static_cast<float>(send[f * 2]) / 32768.0f,
                           static_cast<float>(send[f * 2 + 1]) / 32768.0f, &wetL, &wetR);
           const float mixL = soloed ? wetL : (dryL + wetL);
           const float mixR = soloed ? wetR : (dryR + wetR);
@@ -4186,7 +4198,7 @@ void Player::render(std::int16_t* interleaved, std::size_t frames) noexcept {
         float wetR = 0.0f;
         const std::int16_t* send = reverbSendBus_.data();
         for (std::size_t f = 0; f < chunk; ++f) {
-          reverb_.process(static_cast<float>(send[f * 2]) / 32768.0f,
+          processReverb(static_cast<float>(send[f * 2]) / 32768.0f,
                           static_cast<float>(send[f * 2 + 1]) / 32768.0f, &wetL, &wetR);
         }
       }

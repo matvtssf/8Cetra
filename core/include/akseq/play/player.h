@@ -36,6 +36,7 @@
 
 #include "akseq/chip/snes_echo.h"
 #include "akseq/chip/spu_reverb.h"
+#include "akseq/chip/spu2_reverb.h"
 #include "akseq/chip/spu_voice.h"
 #include "akseq/codec/akao/akao_seq.h"
 #include "akseq/config/driver.h"
@@ -305,6 +306,13 @@ struct PlayerOptions {
   // is unchanged everywhere; PS1-family imports carry none, so their output
   // is byte-identical regardless of this flag.
   bool noteVelocityLane = false;
+  // THE SESSION'S REVERB UNIT (item 5, 2026-10-24): false keeps the PS1 `SpuReverb`
+  // (PSX presets from the sequence's reverbType); true selects the SPU2 per-core port
+  // (chip/spu2_reverb.h — PCSX2's DoReverb algorithm with the FFX driver's MEASURED
+  // area window and Studio Large coefficients). Session profile follows the SOURCE
+  // (cec3e48), so playback.cpp sets this from the source driver id == "ffx". The PS1
+  // path is untouched either way — the flag only routes the call sites.
+  bool useSpu2Reverb = false;
 };
 
 // One entry of the synthetic bank. Public so a test can assert the mapping rather than trust it.
@@ -1453,6 +1461,29 @@ class Player {
   // the preset is per-song data, so rebuilding for a song with a different type must not leave the
   // previous room in place. Off until a 0xC2 turns it on, which is what the songs do.
   chip::spu::SpuReverb reverb_;
+  // THE SPU2 PER-CORE UNIT (item 5): same call shape as `reverb_`, selected by
+  // `useSpu2Reverb_` at the handful of call sites through the four helpers below. The
+  // PS1 unit is still CONFIGURED even in an SPU2 session (both configured, one routed)
+  // so switching modes never leaves a stale room, and so the PS1 path stays the exact
+  // code it always was — only the routing is new.
+  chip::spu::Spu2Reverb spu2Reverb_;
+  bool useSpu2Reverb_ = false;
+  // Routing helpers: the active unit is `spu2Reverb_` under useSpu2Reverb_, `reverb_`
+  // otherwise. Written once (prepare) and read on the render path; the ternaries in the
+  // bodies dispatch between two DIFFERENT types, hence statements rather than a ternary.
+  void setReverbEnabled(bool on) noexcept {
+    if (useSpu2Reverb_) { spu2Reverb_.setEnabled(on); } else { reverb_.setEnabled(on); }
+  }
+  [[nodiscard]] bool reverbUnitEnabled() const noexcept {
+    return useSpu2Reverb_ ? spu2Reverb_.enabled() : reverb_.enabled();
+  }
+  void setReverbDepth(std::uint16_t depth) noexcept {
+    if (useSpu2Reverb_) { spu2Reverb_.setDepth(depth); } else { reverb_.setDepth(depth); }
+  }
+  void processReverb(float inL, float inR, float* outL, float* outR) noexcept {
+    if (useSpu2Reverb_) { spu2Reverb_.process(inL, inR, outL, outR); }
+    else { reverb_.process(inL, inR, outL, outR); }
+  }
   // THE S-DSP ECHO, for a song whose model carries one (`Sequence::snesEcho`, i.e. every FF4/FF5/FF6
   // import). When it is PRESENT it replaces the PS1 reverb above entirely: the same per-voice send bus
   // feeds it (that bus is EON in the SNES drivers' terms), the dry signal is unchanged, and the PS1

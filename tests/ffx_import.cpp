@@ -530,6 +530,63 @@ void velocitySuite(const fs::path& dir) {
             std::to_string(sumOn) + ")");
 }
 
+// [8] REVERB UNIT ROUTING (item 5): the same song rendered twice, differing ONLY in
+//     PlayerOptions::useSpu2Reverb. The SPU2 unit runs the FFX driver's measured area window
+//     (PCSX2's algorithm); the PS1 path runs whatever the sequence's reverbType names — for an
+//     FFX container that is typically nothing, and never the SPU2 room. If the routing flag
+//     were never read, both renders would be byte-identical and this fails.
+// ---------------------------------------------------------------------------------------------------
+void reverbRouteSuite(const fs::path& dir) {
+  std::printf("-- [8] 109 Battle SPU2-reverb routing A/B\n");
+  const auto parsed = parseFile(dir / "109 Battle.minipsf2");
+  check(parsed.ok(), "109 Battle.minipsf2 parses for the reverb-route suite");
+  if (!parsed.ok()) return;
+  const auto [bgm, wd] = members(parsed.value);
+  if (bgm.empty() || wd.empty()) {
+    check(false, "109 Battle holds a BGM and a WD");
+    return;
+  }
+  PsxImportOptions options;
+  options.maxModelTracks = codec::akao::kMaxModelTracks;
+  const auto imported = importSquarePs2(bgm, wd, options);
+  check(imported.ok(), "109 Battle imports for the reverb-route suite");
+  if (!imported.ok()) return;
+
+  constexpr int kSampleRate = 44100;
+  constexpr double kSeconds = 3.0;
+  const auto renderWith = [&](bool spu2) {
+    play::PlayerOptions playerOptions;
+    playerOptions.sampleRate = kSampleRate;
+    playerOptions.allocation = config::ChannelAllocation::LowestPriority;
+    playerOptions.bank = std::make_shared<const play::AkaoBank>(imported.value.bank);
+    playerOptions.loop = false;
+    playerOptions.playbackSeconds = kSeconds;
+    playerOptions.reverbWetPercent = 100;
+    playerOptions.useSpu2Reverb = spu2;  // the flag under test
+    play::Player player(imported.value.sequence, playerOptions);
+    const std::size_t frames = static_cast<std::size_t>(kSeconds * kSampleRate);
+    std::vector<std::int16_t> stereo(frames * 2, 0);
+    constexpr std::size_t kChunk = 512;
+    std::size_t done = 0;
+    while (done < frames) {
+      const std::size_t count = std::min(kChunk, frames - done);
+      player.render(stereo.data() + done * 2, count);
+      done += count;
+    }
+    std::int64_t sum = 0;
+    for (std::int16_t s : stereo) sum += std::abs(static_cast<int>(s));
+    return sum;
+  };
+  const std::int64_t sumPsx = renderWith(false);
+  const std::int64_t sumSpu2 = renderWith(true);
+  std::printf("  109 reverb route A/B: sum|psx| = %lld, sum|spu2| = %lld\n",
+              static_cast<long long>(sumPsx), static_cast<long long>(sumSpu2));
+  check(sumPsx > 0 && sumSpu2 > 0, "both reverb-route renders are non-silent");
+  check(sumPsx != sumSpu2,
+        "useSpu2Reverb changes the render (psx=" + std::to_string(sumPsx) + " spu2=" +
+            std::to_string(sumSpu2) + ")");
+}
+
 }  // namespace
 
 int main() {
@@ -544,6 +601,7 @@ int main() {
   renderSuite(dir);
   polyphonySuite(dir);
   velocitySuite(dir);
+  reverbRouteSuite(dir);
   std::printf("-- %d passed, %d failed\n", g_passed, g_failed);
   return g_failed > 0 ? 1 : 0;
 }

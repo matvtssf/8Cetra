@@ -18,6 +18,7 @@
 //     conversion a fact rather than my reading of someone else's code.
 
 #include "akseq/chip/spu_reverb.h"
+#include "akseq/chip/spu2_reverb.h"
 
 #include <algorithm>
 #include <cmath>
@@ -263,6 +264,96 @@ int main() {
     check(at100 > 0.0, "the default 100% produces reverb");
     check(at0 == 0.0, "0% silences the reverb EXACTLY, which is how a listener checks what they hear");
     check(at200 > at100 * 1.5, "200% is roughly twice the reverb of 100%");
+  }
+
+  // -------------------------------------------------------------------------------------------------
+  // [n] THE SPU2 PER-CORE UNIT (item 5). PCSX2's DoReverb algorithm with the FFX driver's
+  // MEASURED area window. Three things are checked, all fixture-free:
+  //
+  //   * the WINDOW ARITHMETIC — every driver offset fits inside the span, the pairing law
+  //     (first u16 = HIGH halfword) is what makes the offsets land there, and
+  //     (first<<16)|second reproduces the ESA/EEA the trace wrote. If the pairing were
+  //     reversed the offsets would be enormous and this fails; that is the check existing.
+  //   * the COEFFICIENTS are byte-identical to the standard Studio Large PSX preset — the
+  //     dialog's claim ("FFX uses the standard Studio Large room") made testable.
+  //   * the unit RINGS: an impulse into the enabled unit produces wet energy, disabled is
+  //     exact silence, and 0% wet silences it — the same contract the PS1 unit has.
+  // -------------------------------------------------------------------------------------------------
+  std::printf("[spu2] the FFX per-core reverb window and network\n");
+  {
+    const Spu2ReverbConfig& c = kFfxSpu2ReverbCore0;
+    const std::uint32_t span = spu2ReverbSpan(c);
+    std::printf("      window: ESA=0x%08X EEA=0x%08X span=%u halfwords (%u bytes)\n", c.esa,
+                c.eea, span, span * 2u);
+    check(span == 0x37F0u, "the FFX core0 window span is 0x37F0 halfwords (0xFFFFF - 0xFC810 + 1)");
+    check((c.esa & 0xFFFFFu) < ((c.eea & 0xFFFFFu) | 0xFFFFu), "start is below end");
+    check(c.eea <= 0x000FFFFFu, "the window ends inside the 2 MB (halfword index <= 0xFFFFF)");
+    const std::uint32_t offsets[] = {
+        c.apf1Size,   c.apf2Size,   c.sameLSrc,   c.sameRSrc,   c.diffLSrc,   c.diffRSrc,
+        c.sameLDst,   c.sameRDst,   c.diffLDst,   c.diffRDst,   c.comb1LSrc,  c.comb1RSrc,
+        c.comb2LSrc,  c.comb2RSrc,  c.comb3LSrc,  c.comb3RSrc,  c.comb4LSrc,  c.comb4RSrc,
+        c.apf1LDst,   c.apf1RDst,   c.apf2LDst,   c.apf2RDst};
+    bool allFit = true;
+    std::uint32_t maxOffset = 0;
+    for (std::uint32_t o : offsets) {
+      if (o >= span) allFit = false;
+      maxOffset = std::max(maxOffset, o);
+    }
+    std::printf("      largest offset: 0x%X (%u), span-1 = 0x%X\n", maxOffset, maxOffset,
+                span - 1);
+    check(allFit, "every measured driver offset fits inside the span — the pairing law is right");
+    check(maxOffset == span - 4, "SAME_L_DST = span-4, the driver places its wall just inside the end");
+    check(c.sameLDst >= 1 && c.diffLDst >= 1 && c.apf1LDst >= 1 && c.apf2LDst >= 1,
+          "every destination offset is >= 1 so dst-1 (the prv read) stays defined");
+
+    // THE COEFFICIENTS ARE THE STANDARD STUDIO LARGE PRESET — asserted against the shipped PS1
+    // table rather than retyped: the dialog tells the user FFX uses Studio Large, and this is
+    // what makes that a fact.
+    const ReverbPreset* studioLarge = reverbPresetForType(3);  // index 3 = Studio Large
+    check(studioLarge != nullptr, "Studio Large exists in the shipped PSX table");
+    if (studioLarge != nullptr) {
+      check(c.iirVol == static_cast<std::int16_t>(studioLarge->vIIR), "IIR_VOL == Studio Large vIIR");
+      check(c.comb1Vol == static_cast<std::int16_t>(studioLarge->vCOMB1), "COMB1_VOL == vCOMB1");
+      check(c.comb2Vol == static_cast<std::int16_t>(studioLarge->vCOMB2), "COMB2_VOL == vCOMB2");
+      check(c.comb3Vol == static_cast<std::int16_t>(studioLarge->vCOMB3), "COMB3_VOL == vCOMB3");
+      check(c.comb4Vol == static_cast<std::int16_t>(studioLarge->vCOMB4), "COMB4_VOL == vCOMB4");
+      check(c.wallVol == static_cast<std::int16_t>(studioLarge->vWALL), "WALL_VOL == vWALL");
+      check(c.apf1Vol == static_cast<std::int16_t>(studioLarge->vAPF1), "APF1_VOL == vAPF1");
+      check(c.apf2Vol == static_cast<std::int16_t>(studioLarge->vAPF2), "APF2_VOL == vAPF2");
+      check(c.inCoefL == static_cast<std::int16_t>(studioLarge->vLIN), "IN_COEF_L == vLIN");
+      check(c.inCoefR == static_cast<std::int16_t>(studioLarge->vRIN), "IN_COEF_R == vRIN");
+    }
+    check(c.evoll == 0x2800 && c.evolr == 0x2800,
+          "EVOLL/EVOLR settle at 0x2800 = 10240, the measured full-wet figure");
+
+    // THE NETWORK RINGS. An impulse into the enabled unit must reach the output: the same/diff
+    // walls write from frame ~39 (the FIR window) and the comb reads catch the stream within
+    // (dst-src) ticks — one second of frames is far more than span, so energy is certain.
+    auto spu2Energy = [&](bool enable, int percent) {
+      Spu2Reverb unit;
+      check(unit.configure(&c, 44100.0), "the FFX core0 config configures");
+      unit.setEnabled(enable);
+      unit.setWetPercent(percent);
+      double energy = 0.0;
+      for (std::size_t i = 0; i < 44100; ++i) {
+        const float in = (i < 441) ? 1.0f : 0.0f;
+        float l = 0.0f;
+        float r = 0.0f;
+        unit.process(in, in, &l, &r);
+        energy += std::abs(l) + std::abs(r);
+      }
+      return energy;
+    };
+    const double on = spu2Energy(true, 100);
+    const double off = spu2Energy(false, 100);
+    const double zero = spu2Energy(true, 0);
+    std::printf("      energy: enabled=%.4f disabled=%.6f wet0=%.6f\n", on, off, zero);
+    check(on > 0.0, "the enabled SPU2 unit rings from an impulse");
+    check(off == 0.0, "the disabled unit is exact silence");
+    check(zero == 0.0, "0% wet silences the SPU2 unit exactly");
+    // The window must reconfigure cleanly between runs (reset of the span buffer), which the
+    // three sequential configure() calls above already exercised; assert span again after.
+    check(spu2ReverbSpan(c) == span, "the span is a pure function of the config");
   }
 
   std::printf("\nchecks: %d passed, %d failed\n", g_checks - g_failures, g_failures);
