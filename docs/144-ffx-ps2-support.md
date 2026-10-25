@@ -268,19 +268,17 @@ P4 inverse work, recorded in §144.8.
 
 ## 144.9 Verification record
 
-Executed 2026-10-24 ~20:20-20:40 on this tree.
+Executed 2026-10-24 ~20:20-20:40 on this tree, re-run on the settled canonical tree (`build-ui`) after the
+parallel Snap-pane work landed.
 
-* **Build.** `build-ui` was reconfigured and rebuilt from scratch (1136 targets): every library, tool
-  and test builds; **zero warnings in `ui/`**. The tree's only compiler warnings are pre-existing other
-  rounds' files (`core/src/codec/snes/ninspc_rom.cpp` C4189 ×3, `tests/sd2_suzuki_export.cpp` C4996,
-  `tests/nes_sfx.cpp` C4456). **The app link in `build-ui` is refused with `LNK1104`** because one
-  `akseq-qt.exe` instance (PID 54476, started 20:10, no command-line arguments - not this round's) holds
-  the file; AGENTS.md §7 forbids killing a running app to unlock the link, so it was reported instead of
-  worked around. The app was therefore built and verified from a fresh second tree, `build-verify`
-  (same sources, same Release/Ninja options, also warning-free), which was deleted after these runs so
-  the tree ends with one build tree. `build-ui/ui/akseq-qt.exe` remains the last successfully linked
-  binary (20:06:57); no source that reached the disk after that link affects the FFX surfaces below
-  except the DSP-card buffer figure, which was verified from `build-verify`.
+* **Build.** `build-ui` reconfigured from scratch and fully built (1136 targets): **exit 0, zero warnings
+  in `ui/`**. The tree's only compiler warnings are pre-existing other rounds' files
+  (`core/src/codec/snes/ninspc_rom.cpp` C4189 x3, `tests/sd2_suzuki_export.cpp` C4996,
+  `tests/nes_sfx.cpp` C4456). Mid-round the app link was refused with `LNK1104` while one unrelated
+  `akseq-qt.exe` instance held the file; per AGENTS.md §7 it was reported rather than killed, and the app
+  was verified from a temporary second tree for that window. The instance exited on its own, the canonical
+  link then succeeded (20:33:55), the whole tree rebuilt clean, and the temporary tree was deleted — the
+  tree ends with one build tree, `build-ui`, one `akseq-qt.exe`.
 * **`ctest`: 170/170 passed, 0 failed** (`ctest --test-dir build-ui -j 4`, exit 0). Every `gate_` test
   green. The FFX gates in that run: `ffx_import` 69, `ffx_export` 35, `ffx_effects` 53, `ffx_hardening`
   795, `psf_writer` 25, `spu_reverb` 142. (Mid-round the full tree was 169/170: `playback_window`
@@ -290,23 +288,24 @@ Executed 2026-10-24 ~20:20-20:40 on this tree.
   `playback_window` 124/124, and the suites that exercise the split were re-run: `spu_reverb` 142/0,
   `ffx_import` 69/0, `ffx_export` 35/0, `ffx_effects` 53/0, `ffx_hardening` 795/0,
   `player_dynamic_alloc` 300/0.)
-* **`tools/selftests_all.ps1 -BuildDir build-verify`: 16 run, 0 failed, 0 skipped** (every
+* **`tools/selftests_all.ps1 -BuildDir build-ui`: 16 run, 0 failed, 0 skipped** (every
   `--selftest-*` flag exits 0, including `--selftest-ui`).
 * **`--ui-strings` en and ja: unresolved = 0** (loc_catalog 11585/0; locgen reports 1652 keys, "en and ja
   complete"). The FFX Song tab's headless readback is `chip="PS2 SPU2" arch="PlayStation 2"`.
-* **Screenshots looked at** (`scratch/lead/shots/`, gitignored): `final_info2.png` - FFX 109 Battle on
-  the Info tab: `SQUARE PS2 (FFX) PS2 SPU2`, PLAYSTATION 2 driver, `ARAM PS2 470K/2048K`, DSP card
-  "Studio Large (SPU2 core 0 + core 1)", "14320 halfwords / core", "57280 Bytes (2 x 28640)",
-  "Per-core SPU2 Hardware Reverb"; `final_instruments.png` - bank-labelled rows
-  (`000 WD 16 region 0 (instr 0)`, ...); `reverb.png` - the dialog lists both measured cores (ESA
-  0x000FC810 and 0x000C810, 14,320 halfwords each); `ffx_seq_final.png` / `final_sequencer.png` - 48 VU
-  cells in two rows (1-24 over 25-48) with the PS2 highlighter lit and the ARAM 2048K card.
+* **Screenshots looked at** (`scratch/lead/shots/`, gitignored; the last set is from the settled
+  `build-ui`/verification binary of the same sources): `final_info2.png` - FFX 109 Battle on the Info
+  tab: `SQUARE PS2 (FFX) PS2 SPU2`, PLAYSTATION 2 driver, `ARAM PS2 470K/2048K`, DSP card "Studio Large
+  (SPU2 core 0 + core 1)", "14320 halfwords / core", "57280 Bytes (2 x 28640)", "Per-core SPU2 Hardware
+  Reverb"; `final_instruments.png` - bank-labelled rows (`000 WD 16 region 0 (instr 0)`, ...);
+  `reverb.png` - the dialog lists both measured cores (ESA 0x000FC810 and 0x000C810, 14,320 halfwords
+  each); `ffx_seq_final.png` / `final_sequencer.png` - 48 VU cells in two rows (1-24 over 25-48) with the
+  PS2 highlighter lit and the ARAM 2048K card.
 * **Named disclosure, not this round's**: `--selftest-ui` WITH a song loaded fails its effect-rack pane
   checks ("a blank header bar", the node move and the switch-node gestures), and an FF7 song fails
-  identically - it is a pre-existing effect-rack/test mismatch from an earlier round, while the
-  canonical no-song `--selftest-ui` gate is PASS.
-* **No stray processes of this round's**: the one running `akseq-qt.exe` predates this verification and
-  is disclosed above; the clean-build and verification jobs finished.
+  identically - it is a pre-existing effect-rack/test mismatch from an earlier round, while the canonical
+  no-song `--selftest-ui` gate is PASS.
+* **Tree state at the end**: no stray processes of this round's; one other workstream's uncommitted IT
+  files were present in the shared working tree and were deliberately left alone.
 
 ## 144.10 Reproducing
 
