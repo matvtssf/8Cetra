@@ -963,7 +963,7 @@ preferences.metronome.leadIn.hint = Clicks this many measures before the song st
 about.title = About 8Cetra
 about.description = 8Cetra began as an AKAO editor for Final Fantasy VII's music and became something much larger: a sequencer, instrument and sample tool, and an import/export workbench for the NES, Super Famicom, PlayStation, PlayStation 2 and Nintendo DS sound systems.
 about.version = Version {version}
-about.build = Pre-preview development build
+about.build = Release build
 about.ack.heading = Acknowledgements
 #. What was READ. No code from any of these is shipped; they are cited so a reader can check a claim.
 about.ack.sources = The PSF format was created and documented by Neill Corlett. Our AKAO knowledge owes the VGMTrans project (zlib licence), the Qhimm community's documentation, and psflib by Christopher Snowhill (MIT).

@@ -486,6 +486,13 @@ int main(int argc, char** argv) {
 
   window.show();
 
+  // THE CONFIRMATION HALF OF A SELF-UPDATE (docs/146). A swapped-in build counts as an update only once it
+  // STARTS: this is what removes the previous installation's "-old-" backup and any abandoned staging folder.
+  // If the new build cannot reach this line, the backup stays on disk for a human -- the other half of the
+  // rollback story the swap itself relies on. Runs for every launch, including build-tree runs (where no such
+  // folders exist, so it is a directory scan and nothing else).
+  akseq::update::confirmInstallation(akseq::update::resolveUpdatePaths().appDir);
+
   // THE AUTOMATIC UPDATE CHECK (docs/146). After the window is up, off the UI thread, and only for a packaged
   // public release: `shouldAutoCheckAtStartup` decides that inside ui/update_flow.cpp. Passing `checkRun` is
   // what keeps --screenshot/--selftest/--report runs off the network.

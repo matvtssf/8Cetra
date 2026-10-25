@@ -48,6 +48,12 @@ QString textStyle(const Theme& theme) {
   return QStringLiteral("QLabel { background: transparent; color: %1; }").arg(theme.textPrimary.name());
 }
 
+// THE AUTOMATION AID FOR THE END-TO-END UPDATE PROOF (docs/146). With AKSEQ_UPDATE_AUTO_ACCEPT set, this dialog
+// presses its own Download and then its own Restart: exactly the two clicks a person would make, so the
+// self-installer can be driven against a real package with nobody at the keyboard. Unset, none of it is
+// reachable; the environment-variable pattern is the same one the app's screenshot checks already use.
+bool autoAcceptUpdate() { return !qEnvironmentVariableIsEmpty("AKSEQ_UPDATE_AUTO_ACCEPT"); }
+
 // The transfer phases, in the order the worker walks them. Kept as plain integers in an atomic because the
 // worker must not touch Qt objects: the dialog polls this value on the UI thread instead.
 enum class Phase : int {
@@ -169,6 +175,12 @@ UpdateDialog::UpdateDialog(const Theme& theme, QWidget* parent, UpdateCheckOutco
     showErrorPage(locText("update.error.noPackage"));
   } else {
     showOfferPage();
+    // The automated proof clicks the same button a user would, once the offer page has been laid out.
+    if (autoAcceptUpdate()) {
+      QTimer::singleShot(600, this, [this]() {
+        if (downloadButton_ != nullptr) downloadButton_->click();
+      });
+    }
   }
 }
 
@@ -540,6 +552,10 @@ void UpdateDialog::pollDownload() {
     pollTimer_->stop();
     packageReady_ = true;
     showReadyPage();
+    // The second click of the automated proof: "Restart and install".
+    if (autoAcceptUpdate()) {
+      QTimer::singleShot(500, this, [this]() { accept(); });
+    }
     return;
   }
   phaseLabel_->setText(phaseText(phase));
