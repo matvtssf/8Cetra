@@ -5,6 +5,7 @@
 
 #include <QFrame>
 #include <QString>
+#include <utility>
 
 class QComboBox;
 class QPushButton;
@@ -45,6 +46,14 @@ class SnapPane : public QFrame {
   bool clickSnapToggleForCheck();
   // Press the To / By side the way a user does, so a check drives the control and not the field.
   void setWhenForCheck(SnapWhen when);
+  // The two rendered heights in the right-hand stack: the To/By row and the "3" / "." row. They must be equal — half
+  // each — and the self-test compares them, because "half" is a ratio that a screenshot can flatter and a number
+  // cannot.
+  [[nodiscard]] std::pair<int, int> switchRibbonHeightsForCheck() const;
+  // HOW MANY TIMES THE LIST'S EDIT MODE WAS ACTUALLY INSTALLED OR REMOVED. `setEditable` tears the combo's line edit down
+  // and rebuilds it, and doing that on every grid change is what made the dropdown flash on a click; the self-test holds
+  // this number still while levels are re-selected.
+  [[nodiscard]] int editModeChangesForCheck() const noexcept;
   void selectLevelForCheck(int index);
   void setTripletForCheck(bool on);
   void setDottedForCheck(bool on);
@@ -83,6 +92,7 @@ class SnapPane : public QFrame {
   QPushButton* arrowButton_ = nullptr;
 
   bool updating_ = false;
+  int editModeChanges_ = 0;  // see editModeChangesForCheck
 };
 
 }  // namespace akseq::ui

@@ -1666,7 +1666,9 @@ TransportBar::TransportBar(const Theme& theme, QWidget* parent) : QWidget(parent
   setFixedHeight(metrics::kHeaderHeight);
 
   auto* outer = new QHBoxLayout(this);
-  outer->setContentsMargins(0, 0, metrics::kPad, 0);
+  // EQUAL MARGINS ON BOTH SIDES, because the row is CENTRED (the user, 2026-10-24) and a right-only pad would bias it
+  // left by that many pixels. Measured from the pixels: the content gap was 18px left and 26px right before this.
+  outer->setContentsMargins(metrics::kPad, 0, metrics::kPad, 0);
   outer->setSpacing(metrics::kPad);
 
   // NO RESERVATION FOR THE RAIL ANY MORE (the user, 2026-10-24: "If you can somehow move the sidebar so that the
@@ -1951,6 +1953,9 @@ TransportBar::TransportBar(const Theme& theme, QWidget* parent) : QWidget(parent
   topRow->addWidget(snapPane_);
   topRow->addWidget(channelPane);
   topRow->addWidget(aramPane_);
+  // THE RIBBON IS CENTRED, NOT LEFT-ALIGNED (the user, 2026-10-24). Both sides get the same stretch, so the panes sit in
+  // the middle of the window at any width; this replaced a trailing stretch that pinned them to the left edge.
+  outer->addStretch(1);
   outer->addLayout(topRow);
   outer->addStretch(1);
 
@@ -8852,6 +8857,31 @@ std::vector<std::string> MainWindow::uiSelfTest() {
             ? "PASS: To locks the position onto the line, By moves by whole steps and keeps the offset"
             : "FAIL: the To/By switch or its arithmetic is wrong");
     pane->setGrid(akseq::ui::SnapGrid{});
+
+    // THE DROPDOWN MUST NOT REBUILD ITSELF ON EVERY CLICK (the user, 2026-10-24: "the snap dropdown seems to be blinking
+    // when someone clicks it"). Pressing a level that changes nothing re-selects the SAME level; if the pane re-installed
+    // its edit mode for that, the combo's line edit is torn down and rebuilt and the control flashes. The counter must not
+    // move while a list of already-current levels is re-selected.
+    {
+      // The eight NOTE-VALUE levels are the ones a click can cross without wanting an editor; walking all eleven would
+      // include Measure/Ticks/Seconds, whose whole job is to install one.
+      const int before = pane->editModeChangesForCheck();
+      for (int i = 0; i < 8; ++i) pane->selectLevelForCheck(i);
+      pane->selectLevelForCheck(3);
+      pane->selectLevelForCheck(3);
+      const int afterNoteValues = pane->editModeChangesForCheck();
+      // Choosing a typed level installs the editor ONCE, and choosing it again installs nothing.
+      pane->selectLevelForCheck(8);
+      const int afterTyped = pane->editModeChangesForCheck();
+      pane->selectLevelForCheck(8);
+      const int afterSameTyped = pane->editModeChangesForCheck();
+      say("snap dropdown rebuilds: %d -> %d (note values), -> %d (typed), -> %d (same typed) %s", before,
+          afterNoteValues, afterTyped, afterSameTyped,
+          (afterNoteValues == before && afterTyped == before + 1 && afterSameTyped == afterTyped)
+              ? "PASS: only a change of edit mode installs the list's editor (no blink per click)"
+              : "FAIL: choosing a level rebuilds the dropdown's editor");
+      pane->selectLevelForCheck(3);
+    }
 
     // THE RIGHT-HAND STACK IS HALF AND HALF (the user, 2026-10-24: "your to/by and "3" "." buttons are not halfed,
     // it's like 1/3 for the to/by and 2/3 for the 3 . can you please make them half like I asked"). Measured from the two

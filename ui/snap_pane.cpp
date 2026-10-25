@@ -55,7 +55,11 @@ constexpr int kModifierWidth = 20;
 constexpr int kSnapMinWidth = 54;
 // The To/By switch is a short strip; the modifiers under it take the rest of the tall row (and are therefore half the
 // height they had when they owned that row themselves).
-constexpr int kWhenHeight = 12;
+// NO FIXED HEIGHTS IN THE RIGHT-HAND STACK. The first attempt pinned the To/By row to 12px and let the modifiers take
+// the rest, which rendered as roughly a third and two thirds — the user's correction, 2026-10-24: "your to/by and
+// "3" "." buttons are not halfed, it's like 1/3 for the to/by and 2/3 for the 3 . can you please make them half like I
+// asked". Both rows now take an equal share of the stack, and the self-test compares their two heights so the ratio is
+// a measurement rather than a claim.
 constexpr int kLevelBoxHeight = 18;
 constexpr int kArrowWidth = 14;
 
@@ -111,13 +115,17 @@ SnapPane::SnapPane(const Theme& theme, QWidget* parent) : QFrame(parent), theme_
 
   auto* whenRow = new QHBoxLayout();
   whenRow->setContentsMargins(0, 0, 0, 0);
-  whenRow->setSpacing(1);
+  // ZERO SPACING: the two halves are one control (the user, 2026-10-24: "can you connect the to/by buttons so they're
+  // connected without inner borders?"). The seam is removed in the stylesheet as well, because a gap alone would still
+  // leave two 1px borders facing each other down the middle.
+  whenRow->setSpacing(0);
   const auto makeWhenButton = [this, whenRow](SnapWhen when, const char* labelKey, const char* hintKey) {
     auto* b = new QPushButton(text(labelKey), this);
     b->setCheckable(true);
     b->setFocusPolicy(Qt::NoFocus);
-    b->setFixedHeight(kWhenHeight);
-    b->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
+    // Half the stack, by policy rather than by a number: the row's two buttons expand vertically exactly as much as the
+    // modifier row below them.
+    b->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Expanding);
     b->setToolTip(text(hintKey));
     {
       QFont f = b->font();
@@ -142,7 +150,7 @@ SnapPane::SnapPane(const Theme& theme, QWidget* parent) : QFrame(parent), theme_
   };
   toButton_ = makeWhenButton(SnapWhen::To, "snap.when.to", "snap.when.to.hint");
   byButton_ = makeWhenButton(SnapWhen::By, "snap.when.by", "snap.when.by.hint");
-  rightStack->addLayout(whenRow);
+  rightStack->addLayout(whenRow, 1);
 
   // THE MODIFIERS, AT HALF HEIGHT now that the switch took the top half of the stack.
   auto* modifierRow = new QHBoxLayout();
@@ -253,8 +261,27 @@ void SnapPane::setTheme(const Theme& theme) {
       .arg(theme_.windowBg.name(), theme_.textFaint.name(), theme_.border.name(),
            theme_.controlBgHover.name(), theme_.textPrimary.name(), theme_.accent.name(),
            theme_.textPrimary.name());
-  if (toButton_ != nullptr) toButton_->setStyleSheet(buttonSheet);
-  if (byButton_ != nullptr) byButton_->setStyleSheet(buttonSheet);
+  // THE TO / BY PAIR IS ONE CONTROL (the user, 2026-10-24: "connect the to/by buttons so they're connected without inner
+  // borders"). Each half keeps the outer border on its own three sides and DROPS the side that faces its partner, so the
+  // middle is a single hairline of nothing rather than two borders butted together; only the two OUTER corners are
+  // rounded, which is what makes it read as one divided switch instead of two buttons that happen to touch.
+  const auto halfSheet = [&theme](bool leftHalf) {
+    const QString radius = leftHalf
+                               ? QStringLiteral("border-top-left-radius: 2px; border-bottom-left-radius: 2px;"
+                                                " border-top-right-radius: 0px; border-bottom-right-radius: 0px;")
+                               : QStringLiteral("border-top-left-radius: 0px; border-bottom-left-radius: 0px;"
+                                                " border-top-right-radius: 2px; border-bottom-right-radius: 2px;");
+    const QString openSide = leftHalf ? QStringLiteral("border-right: none;") : QStringLiteral("border-left: none;");
+    return QStringLiteral(
+               "QPushButton { background: %1; color: %2; border: 1px solid %3; %8 %9 padding: 0px;"
+               " font-weight: bold; }"
+               "QPushButton:hover { background: %4; color: %5; }"
+               "QPushButton:checked { background: %6; color: %7; border: 1px solid %6; %8 %9 }")
+        .arg(theme.windowBg.name(), theme.textFaint.name(), theme.border.name(), theme.controlBgHover.name(),
+             theme.textPrimary.name(), theme.accent.name(), theme.textPrimary.name(), radius, openSide);
+  };
+  if (toButton_ != nullptr) toButton_->setStyleSheet(halfSheet(true));
+  if (byButton_ != nullptr) byButton_->setStyleSheet(halfSheet(false));
   if (tripletButton_ != nullptr) tripletButton_->setStyleSheet(buttonSheet);
   if (dottedButton_ != nullptr) dottedButton_->setStyleSheet(buttonSheet);
   if (arrowButton_ != nullptr) arrowButton_->setStyleSheet(buttonSheet);
@@ -362,18 +389,34 @@ void SnapPane::updateQuantityMode() {
   if (tripletButton_ != nullptr) tripletButton_->setVisible(!custom);
   if (dottedButton_ != nullptr) dottedButton_->setVisible(!custom);
 
+  // THE MODE IS ONLY TOUCHED WHEN IT ACTUALLY CHANGES. `setEditable` installs or removes the list's line edit, and doing
+  // that on every grid change is what made the dropdown flash on a click that changed nothing about the edit mode.
+  if (levelBox_->isEditable() != custom) {
+    const bool wasUpdating = updating_;
+    updating_ = true;
+    levelBox_->setEditable(custom);
+    updating_ = wasUpdating;
+    ++editModeChanges_;
+  }
   const bool wasUpdating = updating_;
   updating_ = true;
-  levelBox_->setEditable(custom);
   if (custom) {
     if (QLineEdit* edit = levelBox_->lineEdit()) {
       edit->setValidator(nullptr);
       edit->setAlignment(Qt::AlignLeft | Qt::AlignVCenter);
     }
     // THE TEXT IS THE QUANTITY AND IT IS SELECTED, so the user types over it: "make the text highlight and editable
-    // after selecting it to enter measure quantity".
-    levelBox_->setEditText(QString::number(grid_.quantity));
-    if (QLineEdit* edit = levelBox_->lineEdit()) edit->selectAll();
+    // after selecting it to enter measure quantity". The selection is only refreshed when the shown number is stale —
+    // re-selecting on every repaint of the pane is the second half of the blink.
+    const QString wanted = QString::number(grid_.quantity);
+    if (QLineEdit* edit = levelBox_->lineEdit()) {
+      if (edit->text() != wanted) {
+        levelBox_->setEditText(wanted);
+        edit->selectAll();
+      }
+    } else {
+      levelBox_->setEditText(wanted);
+    }
     levelBox_->setToolTip(text("snap.quantity.hint", {{"unit", levelText(grid_.unit).toStdString()}}));
   } else {
     levelBox_->setToolTip(text("snap.level.hint"));
@@ -401,6 +444,14 @@ void SnapPane::setWhenForCheck(SnapWhen when) {
   } else {
     byButton_->click();
   }
+}
+
+int SnapPane::editModeChangesForCheck() const noexcept { return editModeChanges_; }
+
+std::pair<int, int> SnapPane::switchRibbonHeightsForCheck() const {
+  const int when = toButton_ != nullptr ? toButton_->height() : 0;
+  const int modifiers = tripletButton_ != nullptr ? tripletButton_->height() : 0;
+  return {when, modifiers};
 }
 
 bool SnapPane::clickSnapToggleForCheck() {
