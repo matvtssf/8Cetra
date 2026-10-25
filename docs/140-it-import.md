@@ -579,6 +579,12 @@ leftover preset. The report says so in one sentence.
   and `stats.capsBound` report it; the synthetic 240k-tick test exercises the guard.
 * **Every dropped class is named** in the diagnostics with its reason; every approximation is named; the
   zero-track reason is a sentence under all circumstances.
+* **THE EDITOR'S BYTE-OFFSET BOUND.** An IT song loop becomes the canonical `0xC8`/`0xCA` pair on every track
+  with music inside the loop body (§3), and the editor deliberately refuses edits that would reorder bytes on a
+  branch/counted-loop-addressed stream (`edit/song_edit.h`'s refusal). So on an imported IT song, note drag and
+  rack node delete are refused on such a track — the sequencer will not corrupt a byte-addressed stream. The
+  Velocity tab is unaffected: it edits a side table keyed by event offset, never the event stream (docs/138
+  §9.6). A track with no song loop in its body imports with no such marker and is editable like any other.
 
 ---
 

@@ -70,6 +70,16 @@ bool driverWritesSpc(const QString& driverId) {
          akseq::config::akaoVersionFamily(driver->version()) == akseq::config::AkaoVersionFamily::Snes;
 }
 
+// THE IMPULSE TRACKER WRITER PRODUCES A COMPLETE MODULE FILE, not a PSF (docs/138, `OutputForm::ModuleFile`),
+// so the modal must call the format "IT MODULE" for the same reason the user gave for the SPC writers:
+// "The export modal needs to show 'SPC' instead of 'PSF' when exporting in FF4 5 or 6 drivers". The predicate
+// is the registered driver's id, the same fact the shell's export branch keys on.
+bool driverWritesModule(const QString& driverId) {
+  if (driverId.isEmpty()) return false;
+  const akseq::driver::OutputDriver* driver = akseq::driver::outputDriverById(driverId.toStdString());
+  return driver != nullptr && driver->id() == "it";
+}
+
 }  // namespace
 
 // =============================================================================================
@@ -365,10 +375,14 @@ void ExportDialog::syncFormatLabels() {
   // and the header sentence would otherwise still promise that "PSF patches the edited song back into its
   // original container and needs a source file" while a `.spc` snapshot is what is about to be written.
   const bool spc = selectedDriverIsSnes();
+  // AND THE IT WRITER SAYS "IT MODULE": a complete module file is not a PSF either (docs/138).
+  const bool module = driverWritesModule(outputDriverId());
   if (tabs_ != nullptr && tabs_->count() > 0) {
-    tabs_->setTabText(0, text(spc ? "export.tab.spc" : "export.tab.psf"));
+    tabs_->setTabText(0, text(module ? "export.tab.it" : spc ? "export.tab.spc" : "export.tab.psf"));
   }
-  if (note_ != nullptr) note_->setText(text(spc ? "export.note.spc" : "export.note"));
+  if (note_ != nullptr) {
+    note_->setText(text(module ? "export.note.it" : spc ? "export.note.spc" : "export.note"));
+  }
   // THE MUSIC-SYSTEM ROW NAMES THE DRIVER THAT WILL WRITE, not the loaded document's source. The user's
   // 2026-10-19 report: with an FF7 song converted under the FF4 driver the modal said "Music system: FF7"
   // while the file about to be written was an FF4-driver `.spc`. The row is derived from the writer this
