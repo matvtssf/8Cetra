@@ -2223,3 +2223,23 @@ one On/Off switch (ON = play the pedal as written, OFF = release every note at i
 were looked at in both states. A first attempt that rebuilt the Player from the toggle WEDGED the window
 when the click came through the in-app MCP seam; the render-time hold replaced it, verified live (toggle
 while playing, app still answers, audio continues). MIDI CC64 is the documented lane this feeds.
+
+**Shipped-binary verification of the FFX fixes (2026-10-24, later the same night):** the packaged
+`dist/8Cetra/8Cetra.exe` (built 21:37) was opened on `FFXPS2/102 In Zanarkand.minipsf2` and the
+screenshots were looked at: the Song Info card reads `PS2 SPU2` / `ARAM PS2 486K/2048K`, and its DSP
+REVERB row now names `Hall (SPU2 core 0 + core 1)`, `22256 halfwords / core`, `89024 Bytes (2 x
+44512)` - the per-song room, not the battle default; `Playback & Loop Structure` says `NO LOOP DEFINED`
+for this song. The new Sustain tab (rail 8) in the same packaged binary reads `Sustain Pedal`, `This
+song carries 176 sustain-pedal events (88 down, 88 up)` and its On/Off button toggles
+(`Sustain: ON (pedal played as written)` / `Sustain: OFF (release every note at its note-off)`);
+`--ui-strings` in that binary is `113 of 113 resolved PASS`. The canonical tree bar after the fixes:
+full build exit 0 (no `ui/` warnings), `ctest` **170/170**, `selftests_all` **16 run, 0 failed, 0
+skipped**, full ctest was re-run after a8b2980 (cue-kind name table / AKAO 0xE0) because that commit
+fixed six tests the sustain commit had broken (pitch_slide_semantics, ff6_opcode_widths, cue_trace,
+ff4_import, ff6_loop_break, ct_sfx_samples). The user's other two reports could not be reproduced in
+the current engine and are reported as such rather than claimed fixed: a 130 s offline render of 102 has
+NO loop wrap (the model ends at ~98 s, `hasLoop()==0`, silence after; the song's C8/CA markers are
+per-track and the Player defines no song loop), and the high keys 76..91 all carry BOTH stereo-pair
+articulations (14/15, 16/17, 18/19) with the render balanced between channels (measured in the same
+probe; the oracle also keys two hard-panned voices for keys 85..91). The overlap-looping/high-note/
+right-only reports remain for the user to re-test on the packaged build.
