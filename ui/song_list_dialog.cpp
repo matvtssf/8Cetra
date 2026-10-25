@@ -1,6 +1,7 @@
 #include "song_list_dialog.h"
 #include "dialog_chrome.h"
 #include "io_dialogs.h"  // pathText/pathUtf8: the lossless path<->text conversion the folder list needs
+#include "it_preview.h"  // describeItModuleFile: a `.it` row's own name, tracks and tempo (docs/148)
 
 #include "akseq/chip/spu_reverb.h"
 #include "akseq/codec/akao/akao_ff8_import.h"  // looksLikeFf8Image: the file's own output target
@@ -979,6 +980,22 @@ void SongListDialog::onRowChanged(int row) {
           }
         }
       }
+    } else if (extension == ".it") {
+      // A STANDALONE MODULE ROW NAMES ITS OWN DRIVER BEFORE THE USER CLICKS (docs/148). `it` is both the
+      // input and the output driver (the registry's same-id rule), so the combo must say IMPULSE TRACKER
+      // now: a preview that started on the session's ff7 default would audition the module through the
+      // wrong allocator and effect vocabulary. The row's own title, track count and tempo arrive with the
+      // debounced describe below, which is also where the module's 26-byte name replaces the file stem.
+      if (const auto* target = akseq::driver::outputTargetForSource("it"); target != nullptr) {
+        suggestOutputDriver(std::string(target->id()));
+      }
+      if (const auto* driverRow = akseq::config::driverById("it"); driverRow != nullptr) {
+        infoRow(Field::Driver)
+            .value->setText(QString::fromStdString(akseq::loc::tr(driverRow->title)));
+        infoRow(Field::Akao)
+            .value->setText(QString::fromStdString(
+                std::string(akseq::config::akaoVersionName(driverRow->akaoVersion))));
+      }
     }
   }
   parseTimer_->start();
@@ -1061,6 +1078,38 @@ void SongListDialog::parseSelectedFile() {
   if (row < 0 || row >= static_cast<int>(folderPaths_.size()) || row == lastParsedRow_) return;
   lastParsedRow_ = row;
   const std::filesystem::path& path = folderPaths_[static_cast<std::size_t>(row)];
+
+  // A `.it` ROW IS NOT A PSF (docs/148): there is no chain to read, no tags, no flattened image. The
+  // module describes the column through the ONE registry read the open path and the preview also use, so
+  // the name/track/tempo the user reads here cannot disagree with what accepting the row loads. The cheap
+  // describe (no PSX-ADPCM bank) is what keeps an arrow-key walk over a folder of modules from transcoding
+  // every sample on every selection change.
+  {
+    std::string extension = akseq::ui::pathUtf8(path.extension());
+    std::transform(extension.begin(), extension.end(), extension.begin(),
+                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    if (extension == ".it") {
+      const auto info = akseq::ui::describeItModuleFile(path);
+      if (!info.ok()) return;
+      if (!info.value.title.empty()) {
+        infoRow(Field::Title).value->setText(QString::fromStdString(info.value.title));
+      }
+      if (info.value.tracks > 0) {
+        infoRow(Field::Tracks).value->setText(QString::number(info.value.tracks));
+      }
+      if (info.value.tempoFound) {
+        infoRow(Field::Tempo)
+            .value->setText(QString::fromStdString(
+                akseq::loc::tr("transport.bpm",
+                               {{"value", QString::number(info.value.bpm, 'f', 2).toStdString()}})));
+      }
+      // IMPULSE TRACKER HAS NO REVERB UNIT (docs/138): say "none" rather than leaving the row with the
+      // previous file's caption/value.
+      infoRow(Field::Reverb).caption->setText(QString::fromStdString(akseq::loc::tr("map.reverb")));
+      infoRow(Field::Reverb).value->setText(QString::fromStdString(akseq::loc::tr("map.reverb.none")));
+      return;
+    }
+  }
 
   // THE SAME THREE CORE CALLS `openSong` makes, minus the audio: read the container chain, flatten it
   // against its `_lib`, decode the AKAO image. A failure leaves what the path alone could answer — the

@@ -108,6 +108,20 @@ void stampNoteVelocityForLane(akseq::codec::akao::Sequence& sequence,
 
 }  // namespace
 
+akseq::codec::akao::Sequence prepareVelocityForPlayback(
+    const akseq::codec::akao::Sequence& sequence,
+    const akseq::edit::NoteVelocities& velocities, bool velocityLane) {
+  if (velocities.empty()) return sequence;
+  if (velocityLane) {
+    // ffx / it: keep velocity as its own factor, stamped on the note events for the Player's lane.
+    akseq::codec::akao::Sequence stamped = sequence;
+    stampNoteVelocityForLane(stamped, velocities);
+    return stamped;
+  }
+  // Every other target: merge the factor into the note's Volume/Expression level.
+  return akseq::edit::expandVelocityForPlayback(sequence, velocities);
+}
+
 void Playback::beginTail() {
   // THE TAIL HAS TO BE HEARD, not computed and discarded.
   //
@@ -1690,20 +1704,17 @@ bool Playback::load(const akseq::codec::akao::Sequence& seq, const std::vector<s
   //   * EVERY OTHER TARGET -> THE MERGE. `edit::expandVelocityForPlayback` folds the factor into the note's
   //     Volume/Expression level in the render copy, i.e. exactly the "merge it into the volume/expression
   //     levels" half of the directive.
+  //
+  // BOTH BRANCHES LIVE IN `prepareVelocityForPlayback`, because the Song List's sandbox preview builds its
+  // own Player (an `.it` row, docs/148) and must apply the same law. One implementation is what keeps the
+  // audition from playing a different mix than the load.
   if (noteVelocities_ != nullptr && !noteVelocities_->empty()) {
     const akseq::codec::akao::Sequence& base =
         playbackSequence_ != nullptr ? *playbackSequence_ : seq;
     const bool velocityLane =
         playbackTargetDriverId_ == "it" || playbackTargetDriverId_ == "ffx";
-    if (velocityLane) {
-      akseq::codec::akao::Sequence stamped = base;
-      stampNoteVelocityForLane(stamped, *noteVelocities_);
-      playbackSequence_ =
-          std::make_shared<const akseq::codec::akao::Sequence>(std::move(stamped));
-    } else {
-      playbackSequence_ = std::make_shared<const akseq::codec::akao::Sequence>(
-          akseq::edit::expandVelocityForPlayback(base, *noteVelocities_));
-    }
+    playbackSequence_ = std::make_shared<const akseq::codec::akao::Sequence>(
+        prepareVelocityForPlayback(base, *noteVelocities_, velocityLane));
   }
 
   player_ = std::make_unique<akseq::play::Player>(

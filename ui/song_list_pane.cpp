@@ -4,6 +4,7 @@
 #include "song_list_pane.h"
 
 #include "io_dialogs.h"  // pathText: the lossless path->text conversion every folder label uses
+#include "it_preview.h"  // describeItModuleFile: a `.it` row's own name, tracks and tempo (docs/148)
 
 #include "akseq/codec/akao/akao_seq.h"
 #include "akseq/config/driver.h"
@@ -1036,6 +1037,32 @@ void SongListPane::parseSelectedFile() {
   std::string extension = akseq::ui::pathUtf8(path.extension());
   std::transform(extension.begin(), extension.end(), extension.begin(),
                  [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+  // A STANDALONE MODULE ROW (docs/148). No chain, no tags, no flattened image: the module itself answers
+  // through the same registry read the open path and the Open modal's row use, so the name/driver/track
+  // count/tempo shown here cannot disagree with what opening the row loads. The describe is the cheap one
+  // (no PSX-ADPCM bank), because this runs on every selection change.
+  if (extension == ".it") {
+    const auto info = akseq::ui::describeItModuleFile(path);
+    if (!info.ok()) return;
+    if (!info.value.title.empty()) {
+      infoRow(Field::Title).value->setText(QString::fromStdString(info.value.title));
+    }
+    if (const auto* driverRow = akseq::config::driverById("it"); driverRow != nullptr) {
+      infoRow(Field::Driver).value->setText(QString::fromStdString(akseq::loc::tr(driverRow->title)));
+      infoRow(Field::Akao).value->setText(QString::fromStdString(
+          std::string(akseq::config::akaoVersionName(driverRow->akaoVersion))));
+    }
+    if (info.value.tracks > 0) {
+      infoRow(Field::Tracks).value->setText(QString::number(info.value.tracks));
+    }
+    if (info.value.tempoFound) {
+      infoRow(Field::Tempo)
+          .value->setText(QString::fromStdString(
+              akseq::loc::tr("transport.bpm",
+                             {{"value", QString::number(info.value.bpm, 'f', 2).toStdString()}})));
+    }
+    return;
+  }
   if (extension != ".psf" && extension != ".minipsf" && extension != ".mini2sf" && extension != ".2sf" &&
       extension != ".psf2" && extension != ".minipsf2") {
     return;

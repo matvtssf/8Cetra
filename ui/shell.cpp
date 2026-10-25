@@ -19,6 +19,7 @@
 #include "akseq/edit/modulation.h"
 #include "modulation_dialog.h"
 #include "io_dialogs.h"
+#include "it_preview.h"  // importItModuleBytes/describe: the `.it` folder row's ONE import route (docs/148)
 #include "tracker_view.h"
 
 #include "akseq/base/error.h"
@@ -52,7 +53,7 @@
 #include "akseq/codec/snes/akao_snes_v3.h"
 #include "akseq/codec/snes/akao_snes_v3_convert.h"
 #include "akseq/codec/snes/akao_snes_v3_rom.h"
-#include "akseq/codec/snes/ninspc_rom.h"   // SMW cartridge music (docs/132 section 9)
+#include "akseq/codec/snes/ninspc_cart.h"  // the N-SPC cartridges: music + SFX (docs/132 section 9)
 #include "akseq/codec/snes/snescart_rom.h"   // SD2/SD3/SMRPG cartridge tables (docs/133/134)
 #include "akseq/codec/snes/ff5_sample_library_generated.h"
 // THE V4 PROBE: needed to tell Chrono Trigger's cartridge from FF6's while both are listed by the "ff6"
@@ -10477,7 +10478,8 @@ void MainWindow::refreshSongListPane() {
     return;
   }
 
-  // 4. Folder mode (PSF-family files: .minipsf / .psf / .mini2sf / .2sf, plus .spc snapshots)
+  // 4. Folder mode (PSF-family files: .minipsf / .psf / .mini2sf / .2sf, plus .spc snapshots, `.nes`
+  //    cartridges and — since docs/148 — standalone Impulse Tracker `.it` modules)
   const auto paths = folderSongPaths();
   int current = songListPane_->currentRow();
   int active = -1;
@@ -10598,6 +10600,19 @@ akseq::collection::SongCatalog MainWindow::snesCollectionCatalog() const {
       catalog.soundEffects.push_back(catalogRow(akseq::collection::SongKind::SoundEffect,
                                                 effect.title, effect.index, effect.address,
                                                 effect.length, effect.addressIsAram, effect.verified));
+    }
+  } else if (ninspcCart_.game != akseq::codec::snes::NinSpcCartGame::None) {
+    // THE N-SPC CARTRIDGES' EFFECTS COME FROM THE DRIVER'S OWN TABLES (docs/132 §9.2). The façade
+    // answers both games that have them — Super Mario World's two sequence sets and the Quintet
+    // games' banks — and the row's `sourceIndex` is the driver's own handle, which
+    // `buildNinSpcCartSfxSpc` takes back. A cartridge whose effects this build cannot read answers
+    // empty HERE, so the tab shows "no sound effects detected" rather than rows that cannot play.
+    for (const auto& effect :
+         akseq::codec::snes::listNinSpcCartSoundEffects(romBytes_, ninspcCart_)) {
+      catalog.soundEffects.push_back(catalogRow(akseq::collection::SongKind::SoundEffect,
+                                                effect.title, effect.index, effect.address,
+                                                effect.length, effect.addressIsAram,
+                                                effect.verified));
     }
   } else if (const auto* importDriver = akseq::codec::snes::akaoSnesDriverForRom(romBytes_);
              importDriver != nullptr && importDriver->listSoundEffects != nullptr) {
@@ -11039,6 +11054,18 @@ void MainWindow::previewPlaySong(int row) {
             previewTargetDriverId_ = "ffx";
           }
         }
+        // IMPULSE TRACKER (.it, docs/148): the same same-id rule one branch up, for the same reason. `it` is
+        // registered as BOTH the input and the output driver, so a module row auditioned through the
+        // session's ff7 default would play it as a 24-voice PS1 song with no per-note velocity lane —
+        // exactly the "the preview sounds like a different song" defect this block exists to prevent.
+        // Without this, opening the row (which targets `it` by the same registry rule) and previewing it
+        // would disagree.
+        if (ext == ".it") {
+          const akseq::driver::OutputDriver* own = akseq::driver::outputTargetForSource("it");
+          if (own != nullptr && own->id() == "it" && previewTargetDriverId_ != "it") {
+            previewTargetDriverId_ = "it";
+          }
+        }
       }
     }
   }
@@ -11165,12 +11192,13 @@ void MainWindow::previewPlaySong(int row) {
       songListPane_->setPreviewStatus(false, uiText("songlist.preview.status.error"));
       return;
     }
-    // AN SMW CARTRIDGE ROW: the same synthesis-then-audition shape, through the N-SPC route's
-    // own bridge (no effect rows exist for this cartridge — docs/132 §9).
-    if (ninspcSmwRom_ && !snesEffect && snesIndex < static_cast<int>(snesSongs_.size())) {
-      auto image = akseq::codec::snes::buildNinSpcSmwRomSpc(
-          romBytes_, ninspcSmwListBase_,
-          static_cast<std::uint16_t>(snesSongs_[static_cast<std::size_t>(snesIndex)].romOffset));
+    // AN N-SPC CARTRIDGE ROW, MUSIC OR EFFECT (docs/132 §9): the same synthesis-then-audition shape
+    // as the SD2/SD3/SMRPG branch above, through the N-SPC route's own bridge. Both tabs come through
+    // ONE façade, so a music row and an effect row are one code path and cannot preview differently.
+    if (ninspcCart_.game != akseq::codec::snes::NinSpcCartGame::None && snesIndex >= 0) {
+      auto image = snesEffect
+                       ? akseq::codec::snes::buildNinSpcCartSfxSpc(romBytes_, ninspcCart_, snesIndex)
+                       : akseq::codec::snes::buildNinSpcCartSongSpc(romBytes_, ninspcCart_, snesIndex);
       if (image.ok() && previewSpcBytesCore(std::move(*image), previewSampleRate, previewTargetDriver)) {
         return;
       }
@@ -11366,6 +11394,54 @@ void MainWindow::previewPlaySong(int row) {
           return;
         }
       }
+    }
+    // ---- AN IMPULSE TRACKER MODULE ROW: THE OPEN PATH'S OWN IMPORT, AUDITIONED (docs/148) --------------
+    //
+    // A `.it` module is a STANDALONE FILE (docs/138): there is no PSF chain, no `_lib`, no host image and
+    // no flattened program, so without this branch every module row would fall through to `loadChain`
+    // below and report the generic preview error. The three steps are the ones `openItModule` runs (the
+    // registry's `it` input driver reads the bytes, then its PSX-ADPCM sample bank, then the per-note
+    // velocity table) followed by the same sandbox Player the other rows build, so what a folder row
+    // auditions is what accepting it plays. The bank build is the expensive half of a module import; it is
+    // done once per click, which is the honest price of previewing a file whose samples are not already in
+    // a host image (the FF8/FF9 preview pays the same for its synthesized bank).
+    if (extension == ".it") {
+      auto imported = akseq::ui::importItModuleFile(path);
+      if (!imported.ok()) {
+        songListPane_->setPreviewStatus(false, uiText("songlist.preview.status.error"));
+        return;
+      }
+      std::shared_ptr<const akseq::play::AkaoBank> moduleBank;
+      if (!imported.value.bank.empty()) {
+        moduleBank = std::make_shared<const akseq::play::AkaoBank>(std::move(imported.value.bank));
+      }
+      // THE PLAYBACK COPY, NOT THE DOCUMENT (docs/138 §4.6): the per-note velocity table is a side table,
+      // and the Player reads it only from the sequence it is handed. `Playback::load` performs exactly this
+      // expansion for the transport; the preview builds its own Player, so it calls the SAME function.
+      const bool velocityLane = previewTargetDriverId_ == "it" || previewTargetDriverId_ == "ffx";
+      akseq::codec::akao::Sequence moduleSequence = std::move(imported.value.sequence);
+      if (!imported.value.velocities.empty()) {
+        moduleSequence = akseq::ui::prepareVelocityForPlayback(moduleSequence,
+                                                               imported.value.velocities, velocityLane);
+      }
+      akseq::play::PlayerOptions options;
+      options.sampleRate = previewSampleRate;
+      options.bank = moduleBank;
+      options.image = flattened_;
+      options.loop = true;
+      options.noteVelocityLane = velocityLane;
+      applyPreviewOutputTarget(options, previewTargetDriver);
+      // THE SOURCE'S PITCH POLICY, as the transport derives it (a module is neither an S-DSP nor a
+      // PlayStation source, so this sets ExtendSamples and clears the S-DSP-only laws) — the preview must
+      // not audition a different pitch law than the loaded Player.
+      akseq::ui::applySourcePitchPolicy(options, previewTargetDriverId_, "it");
+      auto player = std::make_unique<akseq::play::Player>(moduleSequence, options);
+      playback_.playSandbox(std::move(player));
+      previewPlaying_ = true;
+      if (transport_ != nullptr) transport_->setHasSong(false);
+      songListPane_->setPreviewStatus(true, uiText("songlist.preview.status.playing"));
+      if (activeSongListDialog_ != nullptr) activeSongListDialog_->setPreviewStatus(true);
+      return;
     }
   }
   auto chain = akseq::psf::loadChain(path);
@@ -12074,6 +12150,75 @@ std::vector<std::string> MainWindow::exportSnesSoundEffects(const std::filesyste
                   "bank streams); this batch .spc export route does not cover them yet");
     return out;
   }
+  // THE N-SPC CARTRIDGES' EFFECTS (docs/132 §9.2, 2026-10-25): the synthesised image IS the reference
+  // artifact — the game's own driver, its own effect stream translated into a one-track song, its own
+  // instrument table and sample bank — so the batch export writes those bytes straight out and
+  // re-reads each through the ordinary N-SPC decoder (a file that stopped decoding is reported, not
+  // assumed good). Same shape as the SD2/SD3/SMRPG route below: nothing is re-encoded, so the
+  // model-export losses this function tolerates for FF4/FF5/FF6 cannot occur.
+  if (ninspcCart_.game != akseq::codec::snes::NinSpcCartGame::None) {
+    const std::string gameId(akseq::codec::snes::ninSpcCartDriverId(ninspcCart_.game));
+    std::error_code dirEc;
+    std::filesystem::create_directories(outDir, dirEc);
+    if (dirEc) {
+      out.push_back("FAIL: cannot create the output folder '" + akseq::ui::pathUtf8(outDir) + "': " +
+                    dirEc.message());
+      return out;
+    }
+    std::ofstream manifest(outDir / "manifest.tsv");
+    manifest << "index\ttitle\tfile\ttracks\tnotes\tdroppedEvents\treimport\n";
+    const auto effects = akseq::codec::snes::listNinSpcCartSoundEffects(romBytes_, ninspcCart_);
+    std::size_t written = 0;
+    std::size_t failed = 0;
+    for (const auto& effect : effects) {
+      const std::string title =
+          effect.title.empty() ? ("Sound Effect " + std::to_string(effect.index)) : effect.title;
+      auto image = akseq::codec::snes::buildNinSpcCartSfxSpc(romBytes_, ninspcCart_, effect.index);
+      if (!image.ok()) {
+        ++failed;
+        out.push_back("FAIL: effect " + std::to_string(effect.index) + " (" + title +
+                      "): synthesise: " + akseq::base::codeName(image.error.code) + ": " +
+                      image.error.detail);
+        manifest << effect.index << '\t' << title << "\t-\t0\t0\t0\tsynthesise-failed\n";
+        continue;
+      }
+      char fileName[80];
+      std::snprintf(fileName, sizeof fileName, "%s_sfx_%03d.spc", gameId.c_str(), effect.index);
+      const std::filesystem::path filePath = outDir / fileName;
+      {
+        std::ofstream file(filePath, std::ios::binary | std::ios::trunc);
+        file.write(reinterpret_cast<const char*>(image.value.data()),
+                   static_cast<std::streamsize>(image.value.size()));
+        if (!file) {
+          ++failed;
+          out.push_back("FAIL: effect " + std::to_string(effect.index) + " (" + title +
+                        "): cannot write '" + akseq::ui::pathUtf8(filePath) + "'");
+          manifest << effect.index << '\t' << title << '\t' << fileName << "\t0\t0\t0\twrite-failed\n";
+          continue;
+        }
+      }
+      ++written;
+      // THE FILE CARRIES THE EFFECT: re-read it with the same decoder the open path uses, and put
+      // its own track/note counts in the manifest rather than the counts the builder expected.
+      std::size_t tracks = 0;
+      std::size_t notes = 0;
+      std::string reimport = "decode-failed";
+      const auto decoded = akseq::codec::snes::decodeNinSpcSpc(image.value);
+      if (decoded.ok()) {
+        tracks = decoded.value.sequence.tracks.size();
+        notes = decoded.value.sequence.noteCount;
+        reimport = notes > 0 ? "ok" : "silent";
+      }
+      manifest << effect.index << '\t' << title << '\t' << fileName << '\t' << tracks << '\t'
+               << notes << "\t0\t" << reimport << '\n';
+      out.push_back("effect " + std::to_string(effect.index) + " (" + title + "): " + fileName +
+                    " " + std::to_string(tracks) + " track(s), " + std::to_string(notes) +
+                    " note(s), reimport=" + reimport);
+    }
+    out.push_back(std::to_string(written) + " effect(s) written, " + std::to_string(failed) +
+                  " failed, into '" + akseq::ui::pathUtf8(outDir) + "'");
+    return out;
+  }
   // THE SD2/SD3/SMRPG EFFECTS (docs/133/134): no registry row and no model round-trip — the
   // snescart cartridge route's synthesised image IS the reference artifact (the game's own driver,
   // own streams, own boot samples; `buildSnescartSfxSpcFromRom`), so the batch export writes those
@@ -12519,6 +12664,95 @@ std::vector<std::string> MainWindow::songListPreviewSelfTest() {
                                                       : "FAIL: the preview started but rendered silence"))));
     out.push_back(line);
     out.push_back(std::string("songlist preview ") + testCase.driver + ": effects " + effects);
+  }
+
+  // ---- THE IMPULSE TRACKER FOLDER PREVIEW (2026-10-25, docs/148) ------------------------------------
+  //
+  // The user's request: "Let's add music previewing for folders with impulse tracker files please", with
+  // "I:\music work is your best bet for that" naming the folder. Three things stood between that request
+  // and a sound, and this block measures all three through the SHIPPING surfaces rather than the slots
+  // behind them:
+  //   * `folderSongPaths` did not list `.it`, so a folder of modules was an EMPTY list (the dialog/status
+  //     bar said "0 songs" and nothing could be clicked) — the row is found here or the case fails;
+  //   * the Song List dialog's output-driver suggestion did not name `it`, so the combo sat on the session
+  //     default — this builds the real dialog, selects the module's row and reads the combo;
+  //   * `previewPlaySong` had no `.it` branch, so a click would have reported the generic preview error —
+  //     the Songs tab's own Preview button is clicked and the rendered peak is read, exactly like the
+  //     per-driver cases above.
+  // Fixture-gated: "I:\music work" is the user's music library, not repository data (D9). A checkout
+  // without the drive reports SKIP rather than failing.
+  {
+    const char* itFolder = "I:/music work";
+    const char* itSong = "I:/music work/ff7ct1.it";
+    if (!std::filesystem::exists(itSong)) {
+      out.push_back("SKIP it folder preview: fixture absent (I:/music work/ff7ct1.it)");
+    } else {
+      QString itError;
+      if (!openSong(QString::fromUtf8(itSong), &itError)) {
+        out.push_back(std::string("songlist preview it: FAIL: could not open ") + itSong + " (" +
+                      itError.toStdString() + ")");
+      } else {
+        // THE SESSION TARGET IS FORCED AWAY FROM `it`, the same shape as the PSX/family cases above: the
+        // FILE's own driver must pull the preview back, because opening the row does that through the
+        // registry's same-id rule. A session left on it would make the fallback untested.
+        applyOutputTarget("ff7");
+        previewTargetDriverForCheck_.clear();
+        stopSongListPreview();
+        setSongFolder(akseq::ui::songPath(QString::fromUtf8(itFolder)));
+        const std::vector<std::filesystem::path> itPaths = folderSongPaths();
+        int itRow = -1;
+        for (std::size_t i = 0; i < itPaths.size(); ++i) {
+          if (itPaths[i].filename() == std::filesystem::path(itSong).filename()) {
+            itRow = static_cast<int>(i);
+            break;
+          }
+        }
+        // THE DIALOG'S COMBO, through the widget itself: a fresh folder-mode dialog fed the folder list
+        // selects the module's row (the row update a click fires) and must then show IMPULSE TRACKER.
+        bool itSuggested = false;
+        if (itRow >= 0) {
+          SongListDialog itDialog(theme_, SongListDialog::Mode::Folder, this);
+          itDialog.setFolderSongs(itPaths, itRow);
+          itSuggested = itDialog.selectedOutputDriverId() == "it";
+        }
+        // THE SONGS TAB A CLICK USES: refresh it to the folder just set, then press the pane's own Preview
+        // button (`clickPreviewForCheck` drives the shipped connection, not `previewPlaySong` directly).
+        refreshSongListPane();
+        onRailChanged(0);
+        const int itPlaysBefore = playback_.sandboxPlayCount();
+        QElapsedTimer itClock;
+        itClock.start();
+        const bool itClicked = itRow >= 0 && songListPane_ != nullptr &&
+                               songListPane_->clickPreviewForCheck(itRow);
+        const qint64 itImportMs = itClock.elapsed();
+        const unsigned itRate = playback_.sandboxSampleRate();
+        const int itStarted = playback_.sandboxPlayCount() - itPlaysBefore;
+        const int itPeak =
+            itClicked ? playback_.debugRenderSandboxPeak(static_cast<int>(engineRate) * 2) : 0;
+        const std::string itTarget = previewTargetDriverId_;
+        stopSongListPreview();
+        const bool itPass = itClicked && itStarted == 1 && itPeak > 0 && itRate == engineRate &&
+                            itTarget == "it" && itSuggested;
+        char itLine[640];
+        std::snprintf(itLine, sizeof(itLine),
+                      "songlist preview it: folderRows=%d row=%d suggested=%d target=%s started=%d "
+                      "peak=%d rate=%u/%u click=%lldms -> %s",
+                      static_cast<int>(itPaths.size()), itRow, itSuggested ? 1 : 0, itTarget.c_str(),
+                      itStarted, itPeak, itRate, engineRate, static_cast<long long>(itImportMs),
+                      itPass ? "PASS: a folder of Impulse Tracker modules lists, suggests `it` and "
+                               "previews audible audio at the output rate"
+                             : (itRow < 0
+                                    ? "FAIL: folderSongPaths did not list the module (the folder has no rows)"
+                                    : (!itSuggested
+                                           ? "FAIL: the Song List dialog did not suggest the `it` target"
+                                           : (itStarted == 0
+                                                  ? "FAIL: the preview never reached the player"
+                                                  : (itPeak <= 0
+                                                         ? "FAIL: the preview started but rendered silence"
+                                                         : "FAIL: wrong rate or target")))));
+        out.push_back(itLine);
+      }
+    }
   }
 
   // THE PSX DEFAULT TARGET IN THE SONGS TAB (2026-10-20, the user: "make CTPSX, FF1/2 PSX, FF5/6PSX all
@@ -14474,41 +14708,42 @@ void MainWindow::openRom(const std::filesystem::path& romPath) {
   ff5RomMode_ = false;
   snescartRomGame_ = -1;
   rdRomMode_ = false;
-  ninspcSmwRom_ = false;
+  ninspcCart_ = {};
 
-  // ---- SUPER MARIO WORLD'S CARTRIDGE (docs/132 §9) ------------------------------------------------
+  // ---- THE N-SPC CARTRIDGES (docs/132 §9): ACTRAISER / ACTRAISER 2 / SUPER MARIO WORLD ------------
   //
-  // The user: "loading Super Mario World roms does not search for the music nor display a sound
-  // effect list." The music half is answered here: the SMW music layout (the N-SPC list tree and
-  // the driver image) is probed from the cartridge's own bytes, and the song list is the stock
-  // soundtrack's 36 — each validated against this image at open time. openSnesSong assembles the
-  // chosen song's ARAM image from the ROM and hands it to the ONE snapshot path (openSpcBytes),
-  // which runs the ordinary N-SPC decode, bank, bridge and playback. The SOUND-EFFECT half is
-  // deliberately absent: SMW's effects do not use the N-SPC vcmd space (the driver's own
-  // sound-effect command set, undecoded — docs/132 §9), so no effect rows are offered rather
-  // than a list that cannot play.
+  // The user's request (2026-10-25): "make the N-SPC drivers be able to load music and sound effects
+  // from the roms". ONE probe answers which of the family's three cartridges this image is — by the
+  // driver's own content, exactly as the FF4/FF5/FF6/SD2/RD probes do — and the SAME façade lists
+  // both tabs and synthesises the snapshot for either. The music half of Super Mario World shipped in
+  // the previous round through this same shape; this branch generalises it so a Quintet cartridge is
+  // not a special case and the SMW sound effects are no longer absent.
+  //
+  // WHY THE SYNTHETIC `.spc` AND NOT A SECOND DECODER: an N-SPC import lands with ITS OWN BYTES
+  // (`SourceDriver::NinSnes`, docs/132 §1), so its bank, bridge, target and output writer all read
+  // the driver's own ARAM. Assembling that ARAM from the cartridge and opening it through
+  // `openSpcBytes` means the ROM route and a `.spc` file run the SAME decode/bank/bridge/playback
+  // code — there is no second decode path to drift from the first.
   {
-    const akseq::codec::snes::NinSpcRomProbe smw =
-        akseq::codec::snes::probeNinSpcSmwRom(romBytes_);
-    if (smw.isSmwRom) {
-      ninspcSmwRom_ = true;
-      ninspcSmwListBase_ = smw.listRomBase;
+    const akseq::codec::snes::NinSpcCartProbe ninspc =
+        akseq::codec::snes::probeNinSpcCart(romBytes_);
+    if (ninspc.game != akseq::codec::snes::NinSpcCartGame::None) {
+      ninspcCart_ = ninspc;
       snesSongs_.clear();
-      for (std::size_t i = 0; i < akseq::codec::snes::ninSpcSmwRomSongCount(); ++i) {
-        const auto& s = akseq::codec::snes::ninSpcSmwRomSong(i);
+      for (const auto& row : akseq::codec::snes::listNinSpcCartSongs(romBytes_, ninspcCart_)) {
         akseq::codec::snes::SnesSongEntry entry;
-        entry.index = static_cast<int>(i);
-        entry.title = std::string(s.title);
-        entry.romOffset = s.playlistAram;  // the song's playlist address, an ARAM fact
-        entry.length = 0;                  // the block length is derived at synthesis time
-        entry.addressIsAram = true;
+        entry.index = row.index;
+        entry.title = row.title;
+        entry.romOffset = row.address;
+        entry.length = row.length;
+        entry.addressIsAram = row.addressIsAram;
         snesSongs_.push_back(std::move(entry));
       }
-      driverId_ = "smw";
+      driverId_ = akseq::codec::snes::ninSpcCartDriverId(ninspc.game);
       romRefusal_.clear();
       statusBar()->showMessage(
           uiText("status.rom.cartLoaded",
-                 {{"game", std::string("Super Mario World")},
+                 {{"game", std::string(akseq::codec::snes::ninSpcCartGameName(ninspc.game))},
                   {"songs", std::to_string(snesSongs_.size())}}),
           9000);
       if (!suppressModals_) showSongListDialog(SongListDialog::Mode::Rom);
@@ -16787,11 +17022,17 @@ std::vector<std::filesystem::path> MainWindow::folderSongPaths() const {  std::v
     // (a renamed dump, a different game) reports `status.rom.unsupported` in the status bar rather than
     // being silently skipped: the file was listed because its extension promised a cartridge, and the
     // user deserves to learn which cartridge it actually is.
+    // AN IMPULSE TRACKER MODULE (`.it`, 2026-10-25, docs/148) is a STANDALONE FILE (docs/138): the user's
+    // request is "music previewing for folders with impulse tracker files", and a folder of modules is
+    // exactly the collection this list exists for. The extension decides the row's weight, not whether it
+    // is listed: the open route is `openSong`'s `.it` branch and the preview route is `previewPlaySong`'s
+    // `.it` branch, both of which run the driver registry's own `it` input driver.
+    // Compared lowercased so a set unpacked with upper-case extensions is still listed.
     std::string ext = akseq::ui::pathUtf8(entry.path().extension());
     std::transform(ext.begin(), ext.end(), ext.begin(),
                    [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
     if (ext == ".minipsf" || ext == ".psf" || ext == ".spc" || ext == ".mini2sf" || ext == ".2sf" ||
-        ext == ".minipsf2" || ext == ".psf2" || ext == ".nes") {
+        ext == ".minipsf2" || ext == ".psf2" || ext == ".nes" || ext == ".it") {
       found.push_back(entry.path());
     }
   }
@@ -17012,23 +17253,28 @@ bool MainWindow::openSnesSong(int songIndex, QString* error, bool replaceBankFor
                         /*fromRom=*/true);
   }
 
-  // ---- AN SMW ROM SONG: THE SAME SYNTHESISE-THEN-ONE-PATH SHAPE (docs/132 §9) ---------------------
+  // ---- AN N-SPC CARTRIDGE SONG: THE SAME SYNTHESISE-THEN-ONE-PATH SHAPE (docs/132 §9) ---------------
   //
-  // `buildNinSpcSmwRomSpc` assembles the chosen song's ARAM image from the cartridge (driver,
-  // list tree, the song's block, the shared instrument table, the sample bank) and
-  // `openSpcBytes` takes it through the ONE snapshot path: the ordinary N-SPC decode, bank,
-  // same-driver target, bridge and playback. The decode acceptance inside the synthesis is what
+  // `buildNinSpcCartSongSpc` assembles the chosen song's ARAM image from the cartridge — the driver,
+  // the resident blocks, the shared instrument table, the sample bank, and this song's own upload
+  // block(s) — and `openSpcBytes` takes it through the ONE snapshot path: the ordinary N-SPC decode,
+  // bank, same-driver target, bridge and playback. The decode acceptance inside the synthesis is what
   // keeps a song whose block cannot be located from opening as something wrong.
-  if (ninspcSmwRom_) {
+  //
+  // IT IS THE SAME SHAPE FOR ALL THREE GAMES. ActRaiser and ActRaiser 2 were added 2026-10-25 to the
+  // route Super Mario World shipped with in the previous round; the façade decides which game's
+  // blocks to copy, and nothing below here knows a game name.
+  if (ninspcCart_.game != akseq::codec::snes::NinSpcCartGame::None) {
     rememberedSnesMapping_.clear();
     rememberedSnesTranspose_.clear();
     rememberedSnesReverb_ = -1;
-    auto image = akseq::codec::snes::buildNinSpcSmwRomSpc(
-        romBytes_, ninspcSmwListBase_,
-        static_cast<std::uint16_t>(snesEntry.romOffset));
+    auto image =
+        akseq::codec::snes::buildNinSpcCartSongSpc(romBytes_, ninspcCart_, snesEntry.index);
     if (!image.ok()) {
       if (error != nullptr) {
-        *error = QStringLiteral("Super Mario World ROM image: %1")
+        *error = QStringLiteral("%1 ROM image: %2")
+                     .arg(QString::fromUtf8(
+                         akseq::codec::snes::ninSpcCartGameName(ninspcCart_.game)))
                      .arg(QString::fromStdString(image.error.detail));
       }
       return false;
@@ -17804,6 +18050,45 @@ bool MainWindow::openSnesSong(int songIndex, QString* error, bool replaceBankFor
 // unusable. The source game's own bank is the faithful answer for a music song too - the modal only exists
 // for a CROSS-system conversion, which opening a one-shot is not.
 bool MainWindow::openSnesSoundEffect(int sfxIndex, QString* error) {
+  // THE N-SPC CARTRIDGES (docs/132 §9.2): an effect is assembled from the cartridge as a synthetic
+  // `.spc` and opened through the SAME snapshot path a music row uses, so the ordinary N-SPC decode,
+  // bank, bridge and playback do the work — there is no second effect decoder to drift. The row's
+  // handle is the DRIVER's own effect index (Super Mario World: set and id; the Quintet games: the
+  // bank's table index), never a music song index; `listNinSpcCartSoundEffects` is the list the tab
+  // shows, so the active row is resolved against it rather than against the raw index.
+  if (ninspcCart_.game != akseq::codec::snes::NinSpcCartGame::None) {
+    auto image = akseq::codec::snes::buildNinSpcCartSfxSpc(romBytes_, ninspcCart_, sfxIndex);
+    if (!image.ok()) {
+      if (error != nullptr) {
+        *error = QStringLiteral("%1 sound effect %2: %3")
+                     .arg(QString::fromUtf8(
+                         akseq::codec::snes::ninSpcCartGameName(ninspcCart_.game)))
+                     .arg(sfxIndex)
+                     .arg(QString::fromStdString(image.error.detail));
+      }
+      return false;
+    }
+    activeSnesSfxRow_ = 0;
+    std::string effectTitle;
+    {
+      int localRow = 0;
+      for (const auto& effect :
+           akseq::codec::snes::listNinSpcCartSoundEffects(romBytes_, ninspcCart_)) {
+        if (effect.index == sfxIndex) {
+          effectTitle = effect.title;
+          break;
+        }
+        ++localRow;
+      }
+      activeSnesSfxRow_ = localRow;
+    }
+    if (effectTitle.empty()) effectTitle = "Sound Effect " + std::to_string(sfxIndex);
+    songSourceLabel_ = akseq::ui::pathText(romPath_.stem());
+    const bool opened = openSpcBytes(*image, error, QString::fromStdString(effectTitle),
+                                     /*replaceBank=*/false, /*fromRom=*/true);
+    if (opened) activeSnesSongIndex_ = -1;
+    return opened;
+  }
   // RADICAL DREAMERS: an effect is a stream in the cartridge's resident bank (docs/137 §4.7). Its
   // synthesised snapshot carries the bank at ARAM $3300 and a fabricated V4 header whose track pointer
   // resolves to the effect stream at $2424, so the SAME BSGAME decoder walks it and the slot-keyed bank
@@ -19936,19 +20221,12 @@ bool MainWindow::cacheWasReused() const { return roll_ != nullptr && roll_->cach
 bool MainWindow::openItModule(std::vector<std::uint8_t>& bytes, QString* error, const QString& path,
                               const QString& label) {
   if (error != nullptr) error->clear();
-  akseq::driver::InputBytes input;
-  input.kind = akseq::driver::InputKind::ModuleFile;
-  input.image = bytes;
-  input.loadVma = 0;
-  input.path = path.toStdString();
-  const akseq::driver::InputDriver* driver = akseq::driver::detectInputDriver(input);
-  if (driver == nullptr) {
-    if (error != nullptr) {
-      *error = QStringLiteral("module: no input driver claims this file");
-    }
-    return false;
-  }
-  const auto imported = driver->read(input, akseq::driver::ImportOptions{});
+  // THE ONE IMPORT ROUTE (docs/148). `importItModuleBytes` is the same registry read the folder list's
+  // info column and the Song List preview use, so accepting a row and auditioning it cannot import the
+  // module differently — and a future module-file driver is picked up by all three at once, because the
+  // call is `detectInputDriver` + the driver contract rather than an `it`-only codec call.
+  const auto imported = akseq::ui::importItModuleBytes(std::span<const std::uint8_t>(bytes),
+                                                       akseq::ui::songPathString(path));
   if (!imported.ok()) {
     if (error != nullptr) {
       *error = QStringLiteral("module: %1: %2")

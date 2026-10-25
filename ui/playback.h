@@ -65,6 +65,24 @@ namespace akseq::ui {
 void applySourcePitchPolicy(akseq::play::PlayerOptions& options, const std::string& targetDriverId,
                             const std::string& sourceDriverId);
 
+// THE RENDER-ONLY PER-NOTE VELOCITY EXPANSION (docs/138 §4.6), for any Player built outside
+// `Playback::load`.
+//
+// WHY IT IS PUBLIC. AKAO has no velocity byte, so the model keeps per-note velocity in a SIDE TABLE
+// (`edit::NoteVelocities`) and the Player can only read it from the note events of the sequence it is
+// handed: the ffx/it lane reads `Event::operand`, and every other target folds the factor into the
+// Volume/Expression level. `Playback::load` builds that playback copy for the transport; the Song List's
+// SANDBOX PREVIEW builds its own Player (`previewPlaySong`), and without this call an Impulse Tracker
+// preview would play the notes at unity while opening the same row keeps the module's dynamics - a
+// preview that auditions a different mix is the "preview does not sound like the load" defect this
+// project keeps paying for. ONE implementation, so the two cannot drift.
+//
+// The input sequence is not modified: a prepared copy is returned. An empty table returns the sequence
+// unchanged (the ordinary case for every driver that has no velocity extension).
+[[nodiscard]] akseq::codec::akao::Sequence prepareVelocityForPlayback(
+    const akseq::codec::akao::Sequence& sequence, const akseq::edit::NoteVelocities& velocities,
+    bool velocityLane);
+
 class Playback {
  public:
   // THE MCP OFFLINE RENDER'S FIXED RATE - NOT THE LIVE ONE. Live audio (the transport, the auditions and the

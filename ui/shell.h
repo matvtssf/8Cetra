@@ -37,6 +37,10 @@
 #include "akseq/codec/psx/ff7_iso.h"  // FF7 disc images: probe/scan/decode (docs/124 W4)
 #include "akseq/collection/song_catalog.h"  // the Music / Sound Effects catalogue both lists show (docs/124)
 #include "akseq/codec/snes/akao_snes_v1.h"
+// THE N-SPC CARTRIDGES (docs/132 §9): ActRaiser / ActRaiser 2 / Super Mario World, music AND sound
+// effects. One façade so the shell never branches on a game: probe, list both tabs, build the
+// synthetic snapshot that the ONE `.spc` path opens.
+#include "akseq/codec/snes/ninspc_cart.h"
 #include "akseq/config/instrument_model.h"
 #include "akseq/config/instrument_names.h"
 #include "akseq/config/driver.h"  // `MusicSystemDriver`: `runningDriver()` returns one by reference
@@ -2004,12 +2008,15 @@ class MainWindow : public QMainWindow {
   // snapshot path, exactly as ff5RomMode_/snescartRomGame_ do. A bool (unlike snescartRomGame_'s int)
   // because there is exactly one RD image, and the id `rd` already names its driver.
   bool rdRomMode_ = false;
-  // SUPER MARIO WORLD'S CARTRIDGE (docs/132 §9): true when openRom found the SMW music layout
-  // (the N-SPC list tree + the driver image). Its songs are the stock soundtrack's 36, listed
-  // from the generated table; openSnesSong assembles the chosen song's ARAM image from the ROM
-  // and hands it to the ONE snapshot path, exactly as ff5RomMode_/snescartRomGame_ do.
-  bool ninspcSmwRom_ = false;
-  std::uint32_t ninspcSmwListBase_ = 0;  // the list tree's ROM offset from the same probe
+  // THE N-SPC CARTRIDGES (docs/132 §9), after the user's request (2026-10-25): "make the N-SPC
+  // drivers be able to load music and sound effects from the roms". ONE probe answers which of the
+  // family's cartridges `openRom` holds (ActRaiser / ActRaiser 2 / Super Mario World) and carries the
+  // per-game probe the builders need; nothing downstream branches on a filename or a game guess.
+  // `game == None` means the image is not an N-SPC cartridge. Its music AND its sound effects are
+  // listed from this probe, and both are opened by synthesising the ARAM image the driver would run
+  // and handing it to the ONE snapshot path (`openSpcBytes`), exactly as ff5RomMode_ /
+  // snescartRomGame_ / rdRomMode_ do.
+  akseq::codec::snes::NinSpcCartProbe ninspcCart_;
   // THE LOADED SONG'S OWN NAME, when it has one that is not its filename: an FF5 ROM song's table
   // title, or a `.spc`'s embedded title. Empty means "use the path", which is right for a PSF or a
   // plain file import.

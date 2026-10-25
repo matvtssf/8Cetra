@@ -7,7 +7,8 @@ namespace akseq::ui {
 
 void registerOptions(QCommandLineParser& parser, CommandLineOptions& opts) {
   opts.folderOption = QCommandLineOption(QStringLiteral("folder"),
-                                  QStringLiteral("Folder of .minipsf songs to list."),
+                                  QStringLiteral("Folder of songs to list (PSF, SPC, 2SF, .nes and "
+                                                 "Impulse Tracker .it files)."),
                                   QStringLiteral("path"));
   parser.addOption(opts.folderOption);
   // THE FF4 SIDE, on the command line. Without these the SNES import could only be reached by two file
