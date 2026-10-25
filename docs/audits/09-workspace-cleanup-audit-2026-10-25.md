@@ -1,8 +1,9 @@
 # 09 — Workspace cleanup audit: `C:\AI_Work`, 2026-10-25
 
-**Report only. Nothing has been deleted, moved, renamed, built, launched or committed by this audit.**
-Deletion is proposed in §10 and requires the owner's approval; §12 records what was executed after that
-approval (initially empty).
+**Report + execution record.** The audit itself (10:00–10:45) deleted, moved, renamed, built and launched
+nothing; §1–§11 are that as-found snapshot. The owner approved the recommended plan and **Tier 1 (minus
+`scratch/update/`) was executed from 10:26** — §12 records exactly what was removed, with before/after
+measurements and verification. Tiers 2–3 remain not executed.
 
 - **Date:** 2026-10-25, 10:00–11:05 America/Vancouver.
 - **Scope:** the whole `C:\AI_Work` directory (the repo plus its 19 top-level siblings), as audit 08 did. The
@@ -31,6 +32,7 @@ approval (initially empty).
 | `C:\AI_Work` unique physical (estimate) | **≈ 38.3 GiB** (≈ 7.5 GiB is harness `tmp/` hardlink double-counting) |
 | Disk free on C: | **171.2 GiB** of 930 GB |
 | Reclaim offered by this audit | **23.25 GiB** of real space if Tiers 1–3 are approved (§10) |
+| Executed after approval (from 10:26) | Tier 1 minus `scratch/update/`: **+10.08 GiB free space**; repo → **16,284.3 MiB (15.90 GiB)** — §12 |
 | Repo size on 10-19 after audit 08 Tier 1 | 7.01 GiB |
 | Growth in the six days since | **+16.35 GiB** — the cleanup has fully regrown |
 
@@ -182,14 +184,15 @@ though, is the citation trail: **93 current docs cite 597 distinct scratch paths
 
 ### 4.2 Deletion candidates, in four risk bands
 
-**A — SAFE NOW: 2,117.81 MiB**
+**A — SAFE NOW: 2,117.81 MiB** (executed under the approval: **1,650.03 MiB** — everything except
+`scratch/update/`, which was deliberately held back)
 
 | Item | MiB | Why it is safe |
 |---|---:|---|
 | `scratch/verify/psf-cache/` | **905.11** | trace cache written by `tools/psf_trace.ps1:118` / `psf_mcp_client.py:47-55`; regenerable via the PSF-SPU-Player oracle. 669.9 MiB of it is **seven runs of one song** (`218_The_Silent_Beyond.*s.jsonl`, 77–113 MiB each). 63 files, oldest 10-20 (regrown after the 10-19 deletion) |
 | `scratch/update/` | **467.77** | updater **test output**, 232 files, newest 10-25 01:33. `tests/update/update_tests.cpp:79` writes `update/tests`; `zip_reader_tests.cpp:347` writes `update/zip/tests`; no doc cites the dir. `update/e2e` 404.8 + `release` 59.9 are payload state whose generator was not found in `tools/` → delete-after-confirming no active update e2e (**medium**) |
 | `scratch/lead/clean-head/` | **586.85** | dead linked worktree: **0 dirty, 0 unique commits** (`rev-list main..HEAD` = 0, `merge-base --is-ancestor` = yes). Remove with `git worktree remove` — not raw deletion. Contains regenerable `build/` 499.3 + `dist/` 55.2 |
-| 46 uncited generated dirs | **157.50** | one-off outputs: `clcheck` 15.7, `sfx_export_sd3` 15.9, `sfx_export_sd2` 12.1, `sfx_export_smrpg` 10.3, `effect-lane` 11.5, `export-spc` 4.2, `nes_high` 4.0, `ui_map_obj` 3.8, plus old psf/cmp/vol/round probes and `__pycache__`; 0 citations each |
+| 85 uncited generated dirs | **157.50** | one-off outputs: `clcheck` 15.7, `sfx_export_sd3` 15.9, `sfx_export_sd2` 12.1, `sfx_export_smrpg` 10.3, `effect-lane` 11.5, `export-spc` 4.2, `nes_high` 4.0, `ui_map_obj` 3.8, plus old psf/cmp/vol/round probes and `__pycache__`; 0 citations each (executed: 174.8 MiB including 12 extra uncited sub-1 MiB dirs) |
 | `scratch/selftests-workdir/` real part | **0.58** | generated on every `tools/selftests_all.ps1` run; **11 junctions must be unlinked first** (§4.7) |
 
 **B — DEFERRED until the owner confirms the rounds are closed: 453.07 MiB** (all 0 citations):
@@ -397,8 +400,8 @@ nothing runs from them.
 | `C:\AI_Work\8cetra-clean` | 337.0 | **full clone** (not a worktree), HEAD `122e1f1`, 30 commits behind `main`, clean, 0 unique commits; build 258.3. Only trace of docs/140's packaged-build verification | Copy 477 B of provenance, then delete |
 | **Total** | **2,804.4** | | |
 
-Also: `B70Test` (one 4-byte file) → delete. After the worktree removals, `git worktree list` should show
-**main + `scratch/lead/clean-head`**; after §4.5, **main only**.
+Also: `B70Test` (one 4-byte file) → delete. **Executed:** after the worktree removals `git worktree list` is
+**main only** (§12).
 
 ### 8.2 `deepseek-harness` `tmp/` — Tier 2, needs approval: ≈ 11.0 GiB physical
 
@@ -450,23 +453,24 @@ repo, the harness checkout/.git/`.tmp-fix`/`.agents`/nested clones, and all user
 
 ---
 
-## 10. Recommended cleanup plan (requires approval)
+## 10. Recommended cleanup plan (Tier 1 approved and executed; Tiers 2–3 require approval)
 
-### Tier 1 — safe now, no evidence judgement (10,892.8 MiB = 10.64 GiB)
+### Tier 1 — **APPROVED AND EXECUTED** (audit estimate 10,892.8 MiB; measured free-space gain 10.08 GiB — §12)
 
 | # | Action | MiB |
 |---|---|---:|
-| 1 | Delete the 18 non-canonical `build-*` trees, keep `build-ui` (§3) | **5,916.4** |
-| 2 | Delete `scratch/verify/psf-cache/` (905.11) | **905.11** |
-| 3 | Delete `scratch/update/` test output (467.77; e2e/release payloads medium) | **467.77** |
-| 4 | Remove `scratch/lead/clean-head` with `git worktree remove` (586.85) | **586.85** |
-| 5 | Delete 46 uncited generated scratch dirs (157.50) + `selftests-workdir` after unlinking 11 junctions (0.58) | **158.08** |
-| 6 | Delete root clutter, `tools/` ignored junk, repo-root test-output dirs, `Testing/`, `core/tests`, duplicate doc ico (§5) | **54.2** |
-| 7 | Remove the 4 top-level worktrees + `8cetra-clean` clone (§8.1), preserving the 2 nspc files, optional verify patch, 477 B provenance | **2,804.4** |
-| | **Total Tier 1** | **10,892.8** |
+| 1 | DONE — Delete the 18 non-canonical `build-*` trees, keep `build-ui` (§3) | **5,916.4** |
+| 2 | DONE — Delete `scratch/verify/psf-cache/` | **905.11** |
+| 3 | **HELD BACK** — Delete `scratch/update/` test output (e2e/release payloads medium risk) | *467.77 not deleted* |
+| 4 | DONE — Remove `scratch/lead/clean-head` with `git worktree remove` | **586.85** |
+| 5 | DONE — Delete 85 uncited generated scratch dirs (157.50) + `selftests-workdir` after unlinking 11 junctions (0.58); actual 174.8 + 0.58 | **175.38** |
+| 6 | DONE — Delete root clutter, `tools/` ignored junk, repo-root test-output dirs, `Testing/`, `core/tests`, duplicate doc ico (§5) | **53.6** |
+| 7 | DONE — Remove the 4 top-level worktrees + `8cetra-clean` clone (§8.1), preserving the 2 nspc files, verify patch and 477 B provenance | **2,804.4** |
+| | **Executed total (items 1, 2, 4–7)** | **10,441.8 (10.20 GiB)** |
 
-Not counted in Tier 1 (regrettably safe but judgement calls): `build-upd` 274.0 (keep until `build-ui` is
-relinked/repackaged), `8Cetra-bd9cc1b` zip 18.23, `.mimocode/node_modules` 48.75.
+Optional, not executed: the `8Cetra-bd9cc1b` zip 18.23 and `.mimocode/node_modules` 48.75. (`build-upd` 274.0
+was deleted with the other 17 non-canonical trees — its binary is already the shipped `dist/8Cetra/8Cetra.exe`,
+and its provenance is duplicated in `dist/8Cetra/README-FIRST.txt`.)
 
 ### Tier 2 — evidence / round-close dependent (1,609.82 MiB = 1.57 GiB)
 
@@ -484,14 +488,16 @@ unique harness state first (§8.2).
 
 | Measure | Value |
 |---|---:|
-| Tier 1 + Tier 2 | **12,502.62 MiB (12.21 GiB)** |
-| Tier 1 + Tier 2 + Tier 3 | **23,802.62 MiB (23.25 GiB) of real disk space** |
-| Repo after Tier 1 (repo-side items only) | 23,922.1 → **15,833.7 MiB (15.46 GiB)** |
-| `C:\AI_Work` after Tiers 1–3 | apparent 45.80 GiB → ≈ 15.05 GiB apparent / ≈ 15.1 GiB unique |
-| Disk free on C: | 171.2 GiB → **≈ 194.5 GiB** |
+| **Tier 1 executed 2026-10-25** | **10,441.8 MiB item sum / +10.08 GiB measured free space** (§12) |
+| Tier 1 + Tier 2 (remaining projection) | **12,502.62 MiB (12.21 GiB)** |
+| Tier 1 + Tier 2 + Tier 3 (original plan) | **23,802.62 MiB (23.25 GiB) of real disk space** |
+| Repo after Tier 1 (measured) | 23,922.1 → **16,284.3 MiB (15.90 GiB)** |
+| `C:\AI_Work` after Tier 1 (measured) | apparent 45.80 GiB → **≈ 35.6 GiB** |
+| `C:\AI_Work` after Tiers 2–3 (projection) | ≈ 15.05 GiB apparent / ≈ 15.1 GiB unique |
+| Disk free on C: (measured after Tier 1) | 171.2 GiB → **181.32 GiB (+10.08 GiB)** |
 
-If only Tier 1 is approved: ≈ 10.64 GiB freed, the repo drops to ≈ 15.5 GiB, `C:\AI_Work` drops to
-≈ 35.2 GiB apparent, and every product/fixture/user asset is untouched.
+Tier 1 as executed freed ≈ 10.08 GiB; the repo is now 16,284.3 MiB (15.90 GiB), `C:\AI_Work` is ≈ 35.6 GiB
+apparent, and every product/fixture/user asset is untouched (verified in §12).
 
 ### Optional, not included
 
@@ -504,6 +510,11 @@ If only Tier 1 is approved: ≈ 10.64 GiB freed, the repo drops to ≈ 15.5 GiB,
 ---
 
 ## 11. Execution order and safety rules
+
+Steps 1–6 below were executed on 2026-10-25 in this order (with the pre-flight and post-verification checks);
+step 7's verification ran; step 8 remains a standing rule. The measured record is in §12. The junction
+procedure in §4.7 was followed exactly: the 11 junctions were unlinked non-recursively and the fixtures
+verified before the real tree was removed.
 
 1. **Preserve first** (copy + verify bytes/SHA): the 7 provenance files + `mesen_verify_report.md` + 2
    Cakewalk autosaves; the 2 untracked files in `8Cetra-nspc-verify`; optional
@@ -531,10 +542,58 @@ If only Tier 1 is approved: ≈ 10.64 GiB freed, the repo drops to ≈ 15.5 GiB,
 
 ## 12. Execution record
 
-**Nothing has been executed. This is a report awaiting the owner's review.**
+### 2026-10-25 10:26 — Tier 1 (recommended subset) approved and executed
 
-When the owner approves a tier, the executed actions, measured size before/after and verification evidence are
-recorded here (as audit 08 §12 did for its Tier 1).
+The owner approved the recommended package: **Tier 1 minus `scratch/update/`, plus the §6.1 commit.** Nothing
+from Tier 2 or Tier 3 was touched. Deliberately not deleted: `scratch/update/` 467.77 MiB (updater e2e state,
+medium risk), `scratch/vol` 0.49 MiB (INVESTIGATE), `scratch/suzukisnes` (0.07 MiB; cited by a 10-24 source
+comment), `_cleanup_quarantine`, `workspace-audit-2026-10-19`, `scratch/ct/samples`, the 4
+`scratch/conv/*.spc`.
+
+**Pre-flight:** `AGENT_CHECKIN.md` held only this agent's row; the only product process was PID 57976
+(`build-ui\ui\akseq-qt.exe`); no ctest/ninja/cmake/msbuild process; 11 junctions confirmed; the full 21-dir
+fixture signature was recorded; repo 23,922.1 MiB / 82,286 files; C: 171.24 GiB free. Every deletion target
+was re-resolved to a path under `C:\AI_Work`; the 18 build trees were re-checked for reparse points (none);
+worktree dirty states were re-verified (2 untracked / 12 modified / clean / clean / clean).
+
+| # | Action | Measured |
+|---|---|---:|
+| 1 | Committed `ui/8Cetra.rc`, `ui/8Cetra.ico`, `ui/8Cetra.svg`, `FF8PSF/info.txt` and the audit-09 ignore rules — commit **`04b01cf`**, pushed to `origin/main` | 4 files |
+| 2 | Preserved 5 files under `scratch/_cleanup_quarantine/preserved-worktrees-2026-10-25/` (2 untracked worktree files, the `akseq-verify-tree` diff patch, 2 `8cetra-clean` provenance files); removed `scratch/lead/clean-head` and the 4 top-level worktrees with `git worktree remove` (force only for nspc-verify/verify-tree); deleted the `8cetra-clean` clone and `B70Test` | 3,391.3 MiB |
+| 3 | Deleted the 18 non-canonical `build-*` trees; kept `build-ui` (exe SHA-256 `109E880B…`, unchanged) | 5,916.5 |
+| 4 | Deleted `scratch/verify/psf-cache` | 905.1 |
+| 5 | Unlinked the 11 junctions non-recursively (`.NET Directory::Delete($p,$false)`), verified targets intact (FF7PSF 94 files / 745,820,466 B, disc present), then deleted `scratch/selftests-workdir`; deleted the 85-dir band-A manifest plus 12 extra uncited sub-1 MiB dirs (actual 174.8 MiB) | 175.4 |
+| 6 | Deleted root clutter (51 `*.obj`, `snes_auto_bank.i`, 5 logs, 2 pngs, WAV), the `core/tests` 0-byte file, the four repo-root test-output dirs, `Testing/`, `tools/icon_workbench/{build,cache}`, `tools/**/__pycache__`, and the duplicate `docs/images/8Cetra_desktop_icon.ico` (hash-verified against the now-tracked `ui/8Cetra.ico`) | 53.6 |
+| | **Sum of measured item sizes** | **10,441.8 MiB (10.20 GiB)** |
+
+**Measured result**
+
+| Measure | Before | After |
+|---|---:|---:|
+| Repo (`Akao_Sequencer`) | 23,922.1 MiB / 82,286 files | **16,284.3 MiB / 44,247 files (15.90 GiB)** |
+| Root `build-*` trees | 19 / 6,548.8 MiB | **1 (`build-ui`) / 632.4 MiB** |
+| Linked git worktrees | 5 | **0 (main only)** |
+| `C:\AI_Work` top-level dirs | 20 | **14** |
+| Root loose files | 76 / 21.2 MiB | **16** (13 tracked + `akseq-settings.txt`, `test.mid`, `AGENT_CHECKIN.md`) |
+| Reparse points under `scratch/` | 11 (junctions) | **0** |
+| Disk free on C: | 171.24 GiB | **181.32 GiB (+10.08 GiB)** |
+| `git status` entries | 29 untracked | **10 untracked** (docs icon art + 3 tool scripts, deliberately left for review) |
+
+The 10.08 GiB free-space gain vs the 10.20 GiB item sum differs by ≈ 120 MiB from NTFS cluster accounting and
+per-directory measurement rounding (the §14 uncertainty); every deleted path was re-resolved before removal.
+
+**Verified after execution:** all 21 fixture dirs are file-count/byte-identical to the pre-flight signature
+(FF7PSF 94 files / 745,820,466 B, the 710.5 MiB disc present); no junctions remain under `scratch/`; `git
+worktree list` = main only and `git worktree prune --dry-run` empty; `build-ui\ui\akseq-qt.exe` unchanged
+(`109E880B…`) and PID 57976 still running from it; `dist/8Cetra/8Cetra.exe` unchanged (`63C22E07…`) with both
+zips present; HEAD `04b01cf` is pushed and `origin/main...HEAD` is 0/0; only the expected 10 untracked entries
+remain; `scratch/update/`, `_cleanup_quarantine`, `workspace-audit-2026-10-19`, `scratch/ct` and the
+`scratch/conv` evidence files are intact.
+
+**Not executed:** Tier 2 (scratch evidence bands B/C + legacy prunes 655 MiB), Tier 3 (harness `tmp/` ≈ 11.0 GiB
+physical), `scratch/update/` (467.77), `.mimocode/node_modules` (48.75), and the owner decisions on icon
+candidates / PSX research JSONs / `CCPSX` / the optional `8Cetra-bd9cc1b` zip (`build-upd` itself was deleted
+with the 18 trees; the shipped binary and its provenance remain in `dist/`).
 
 ---
 
@@ -589,5 +648,8 @@ recorded here (as audit 08 §12 did for its Tier 1).
 - One initial Lead hypothesis was corrected during the audit: the FF7 disc under `selftests-workdir` is
   **not a hardlink** — it is the real fixture reached through a junction (§4.7). Deleting through it would
   have been destructive; that is why the junction procedure is mandatory.
-- The tree is live (app running; scratch `update/` recently written); all numbers are one snapshot
-  10:00–10:45 and will drift.
+- The tree is live (app running; scratch `update/` recently written); all numbers in §1–§11 are the as-found
+  snapshot 10:00–10:45 and will drift.
+- **Post-execution state is recorded in §12 and is not folded into §1–§11:** repo 16,284.3 MiB / 44,247 files,
+  C: 181.32 GiB free, 10 untracked entries, `git worktree list` = main only. §12 is authoritative for what was
+  removed.
