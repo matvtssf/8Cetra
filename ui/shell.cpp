@@ -13,6 +13,7 @@
 #include "reverb_dialog.h"
 #include "song_list_dialog.h"
 #include "transport_button.h"
+#include "update_flow.h"
 #include "snap_pane.h"
 #include "akseq/edit/modulation.h"
 #include "modulation_dialog.h"
@@ -3903,6 +3904,17 @@ void MainWindow::buildUi() {
     helpAction->setShortcut(QKeySequence::HelpContents);
     connect(helpAction, &QAction::triggered, this, &MainWindow::openHelpDialog);
 
+    // THE MANUAL UPDATE CHECK (docs/146). The same flow as the automatic launch check, but user-initiated:
+    // it reports failures, says "up to date" when asked, and shows the feed's answer even for a version the
+    // user once skipped.
+    auto* checkUpdatesAction = menuText(helpMenu, "menu.help.updates");
+    connect(checkUpdatesAction, &QAction::triggered, this, [this]() {
+      akseq::ui::checkForUpdatesAsync(this, updateSourceOverride_, true,
+                                      [this](akseq::ui::UpdateCheckOutcome outcome) {
+                                        akseq::ui::presentUpdateCheckResult(this, theme_, std::move(outcome));
+                                      });
+    });
+
     helpMenu->addSeparator();
 
     auto* aboutAction = menuText(helpMenu, "menu.help.about");
@@ -5172,6 +5184,26 @@ void MainWindow::applyPreferences(const PreferencesState& state) {
   if (!mcpStatus_.empty()) {
     statusBar()->showMessage(QString::fromStdString("MCP: " + mcpStatus_), 4000);
   }
+}
+
+// THE AUTOMATIC UPDATE CHECK (docs/146).
+//
+// The policy lives in ui/update_flow.cpp (`shouldAutoCheckAtStartup`): a packaged release only, at most once a
+// day, never during a screenshot/selftest/report run. The timer is deliberately not zero: the first paint and
+// the window becoming usable must win over a network round trip, and a check that finished before the shell
+// was drawn would put a modal on top of a half-built window.
+void MainWindow::maybeAutoCheckForUpdates(bool checkRun, bool disabledByFlag, const std::string& sourceOverride) {
+  updateSourceOverride_ = sourceOverride;
+  if (disabledByFlag) return;
+  if (!akseq::ui::shouldAutoCheckAtStartup(checkRun)) return;
+  QTimer::singleShot(2500, this, [this, sourceOverride]() {
+    akseq::ui::checkForUpdatesAsync(this, sourceOverride, false,
+                                    [this](akseq::ui::UpdateCheckOutcome outcome) {
+                                      if (outcome.kind == akseq::ui::UpdateCheckOutcome::Kind::Available) {
+                                        akseq::ui::presentUpdateCheckResult(this, theme_, std::move(outcome));
+                                      }
+                                    });
+  });
 }
 
 void MainWindow::openAboutDialog() {

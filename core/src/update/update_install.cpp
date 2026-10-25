@@ -213,6 +213,38 @@ std::string readSmallFile(const std::filesystem::path& path) {
   return std::string(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
 }
 
+// A RUNNABLE 64-BIT WINDOWS IMAGE, CHECKED FROM ITS HEADERS BEFORE ANY CreateProcess.
+//
+// WHY THIS EXISTS. Windows does not fail silently for every invalid .exe: a file it interprets as a 16-bit
+// application pops the system "Unsupported 16-Bit Application" dialog, which needs a human to click OK. That
+// dialog appeared on the user's desktop during the updater's own rollback test, where a fake "8Cetra.exe" was
+// staged on purpose to force a failed launch. A corrupt or hostile download must never be able to do that:
+// reading the MZ/PE headers is a few bytes, needs no OS call, and turns "the new build cannot start" into a
+// silent, loggable rollback.
+bool isRunnable64BitExecutable(const std::filesystem::path& path) {
+  std::ifstream in(path, std::ios::binary);
+  if (!in) return false;
+  unsigned char dos[64] = {};
+  in.read(reinterpret_cast<char*>(dos), static_cast<std::streamsize>(sizeof(dos)));
+  if (in.gcount() != static_cast<std::streamsize>(sizeof(dos))) return false;
+  if (dos[0] != 'M' || dos[1] != 'Z') return false;
+  const std::uint32_t peOffset = static_cast<std::uint32_t>(dos[0x3C]) |
+                                 (static_cast<std::uint32_t>(dos[0x3D]) << 8) |
+                                 (static_cast<std::uint32_t>(dos[0x3E]) << 16) |
+                                 (static_cast<std::uint32_t>(dos[0x3F]) << 24);
+  // A sanity bound: the COFF header cannot live inside the DOS header, and a corrupt offset must not seek to 4 GB.
+  if (peOffset < 64 || peOffset > 1024u * 1024u) return false;
+  in.seekg(static_cast<std::streamoff>(peOffset), std::ios::beg);
+  unsigned char coff[6] = {};  // "PE\0\0" + the Machine field
+  in.read(reinterpret_cast<char*>(coff), static_cast<std::streamsize>(sizeof(coff)));
+  if (in.gcount() != static_cast<std::streamsize>(sizeof(coff))) return false;
+  if (coff[0] != 'P' || coff[1] != 'E' || coff[2] != 0 || coff[3] != 0) return false;
+  const std::uint16_t machine = static_cast<std::uint16_t>(coff[4]) | (static_cast<std::uint16_t>(coff[5]) << 8);
+  // IMAGE_FILE_MACHINE_AMD64. A 32-bit image is refused as firmly as garbage: this application is 64-bit, so a
+  // 32-bit payload is the wrong build, not an older one.
+  return machine == 0x8664u;
+}
+
 }  // namespace
 
 std::filesystem::path stagingDirFor(const std::filesystem::path& appDir, std::string_view version) {
@@ -381,6 +413,14 @@ bool validateStagedPayload(const std::filesystem::path& stagingDir, std::string_
     if (detail != nullptr) *detail = "the update package does not contain " + std::string(kAppExeName);
     return false;
   }
+  // BEFORE probeExeVersion, which is the first thing that would CreateProcess it: see isRunnable64BitExecutable
+  // for the system dialog an invalid image produces.
+  if (!isRunnable64BitExecutable(exe)) {
+    if (detail != nullptr) {
+      *detail = std::string(kAppExeName) + " in the update package is not a runnable 64-bit executable";
+    }
+    return false;
+  }
   const std::string probed = probeExeVersion(exe);
   if (probed.empty()) {
     if (detail != nullptr) *detail = "the updated 8Cetra.exe could not be run to confirm its version";
@@ -482,6 +522,9 @@ std::string probeExeVersion(const std::filesystem::path& exePath) {
 #ifdef _WIN32
   std::error_code ec;
   if (!std::filesystem::is_regular_file(exePath, ec)) return std::string();
+  // Never CreateProcess an image that is not a PE64: Windows answers some invalid files with a modal
+  // "Unsupported 16-Bit Application" dialog, which a background update has no business showing anyone.
+  if (!isRunnable64BitExecutable(exePath)) return std::string();
   const std::filesystem::path tempRoot = std::filesystem::temp_directory_path(ec);
   if (ec) return std::string();
   const std::filesystem::path capture =
@@ -623,21 +666,32 @@ ApplyResult applyUpdate(const ApplyRequest& request) {
     return result;
   }
 
-  const std::filesystem::path newExe = request.appDir / kAppExeName;
-  std::string startDetail;
-  const DWORD pid = startProcess(newExe, L"", request.appDir, nullptr, &startDetail);
-  if (pid == 0) {
-    // The new build cannot even start: put the old one back and say so. This is the difference between a
-    // failed update and a broken installation.
+  // ONE ROLLBACK PATH, used by every way the new build can fail to run. It renames the moved-aside installation
+  // back and reports why; the rejected folder is kept as "-failed-" so the log (and a human) can see what it was.
+  const auto rollback = [&result, &request, &backup, &parent](const std::string& message) {
     std::filesystem::path failed = parent / (request.appDir.filename().string() + "-failed-" + std::to_string(nowUnixSeconds()));
     std::error_code moveError;
     std::filesystem::rename(request.appDir, failed, moveError);
     std::filesystem::rename(backup, request.appDir, moveError);
     result.rolledBack = true;
-    result.detail = "the new build could not start (" + startDetail + "); the old installation was restored";
     result.ok = false;
+    result.detail = message + "; the old installation was restored";
     logLine(request.logFile, "apply-update rollback: " + result.detail);
     return result;
+  };
+
+  const std::filesystem::path newExe = request.appDir / kAppExeName;
+  // Header check before CreateProcess: an invalid image can produce the modal "Unsupported 16-Bit Application"
+  // dialog instead of a clean failure (see isRunnable64BitExecutable).
+  if (!isRunnable64BitExecutable(newExe)) {
+    return rollback("the new build is not a runnable 64-bit executable");
+  }
+  std::string startDetail;
+  const DWORD pid = startProcess(newExe, L"", request.appDir, nullptr, &startDetail);
+  if (pid == 0) {
+    // The new build cannot even start: put the old one back and say so. This is the difference between a
+    // failed update and a broken installation.
+    return rollback("the new build could not start (" + startDetail + ")");
   }
 
   // A new build that dies within a few seconds is a broken build, not a slow start: roll back and keep the
@@ -654,16 +708,8 @@ ApplyResult applyUpdate(const ApplyRequest& request) {
     CloseHandle(process);
   }
   if (diedEarly) {
-    std::filesystem::path failed = parent / (request.appDir.filename().string() + "-failed-" + std::to_string(nowUnixSeconds()));
-    std::error_code moveError;
-    std::filesystem::rename(request.appDir, failed, moveError);
-    std::filesystem::rename(backup, request.appDir, moveError);
-    result.rolledBack = true;
-    result.detail = "the new build exited immediately (code " + std::to_string(static_cast<unsigned long>(exitCode)) +
-                    "); the old installation was restored";
-    result.ok = false;
-    logLine(request.logFile, "apply-update rollback: " + result.detail);
-    return result;
+    return rollback("the new build exited immediately (code " +
+                    std::to_string(static_cast<unsigned long>(exitCode)) + ")");
   }
 
   result.ok = true;

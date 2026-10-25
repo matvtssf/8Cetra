@@ -2152,3 +2152,33 @@ hexdoc.cart.romSramCoprocessor = ROM + SRAM + co-processor (0x03)
 hexdoc.cart.romRamCoprocessor = ROM + RAM + co-processor (0x05)
 hexdoc.cart.unknown = cartridge type {code} (not in the common set)
 
+
+# --- the self-updater (docs/146) ------------------------------------------------------------------------
+#. The release check, its download/install dialog and the Help-menu entry. Placeholders are named.
+update.title = Update available
+update.available = 8Cetra {version} is available. You have {current}.
+update.notes.heading = What's new
+update.notes.empty = This release has no notes.
+update.download = Download and install
+update.later = Later
+update.skip = Skip this version
+update.cancel = Cancel
+update.cancelling = Cancelling...
+update.close = Close
+update.restart = Restart and install
+update.ready = 8Cetra {version} is ready to install. The application will close and restart.
+update.phase.download = Downloading the update...
+update.phase.verify = Checking the download...
+update.phase.extract = Unpacking the update...
+update.phase.validate = Verifying the package...
+update.phase.preserve = Keeping your own files...
+update.phase.ready = Ready to install
+update.phase.failed = Update failed
+update.phase.cancelled = Cancelled
+update.checkFailed = Could not check for updates
+update.error.disabled = This build does not check for updates. Published releases will offer them when a new version is available.
+update.error.noPackage = This release does not publish an update package, so it cannot be installed automatically.
+update.error.noChecksum = This release does not publish a checksum for its package, so the update was not installed.
+update.upToDate = 8Cetra is up to date (version {current}).
+update.installFailed = The update could not be installed
+menu.help.updates = Check for Updates...

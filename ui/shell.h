@@ -350,6 +350,11 @@ class MainWindow : public QMainWindow {
   // when any check flag is present.
   void setSuppressModals(bool suppress) { suppressModals_ = suppress; }
 
+  // THE UPDATE CHECK (docs/146). Called once from main() after the window is shown; the policy (packaged
+  // release only, once a day, never during a screenshot/selftest run) lives in ui/update_flow.cpp. The Help
+  // menu's manual check goes through the same flow with `userInitiated` set.
+  void maybeAutoCheckForUpdates(bool checkRun, bool disabledByFlag, const std::string& sourceOverride);
+
   void setShowKeyboardVelocityMeter(bool show) {
     if (instruments_ != nullptr) instruments_->setShowVelocityMeter(show);
   }
@@ -1357,6 +1362,8 @@ class MainWindow : public QMainWindow {
   QWidget* buildRail();
   void applyRailIcons();
 
+  // The --update-source value, kept so the Help menu's manual check uses the same feed as the launch check.
+  std::string updateSourceOverride_;
   Theme theme_ = Theme::dark();
   akseq::codec::akao::Sequence seq_;
   // The flattened program image, kept because the Player needs the sequence overlay for its drum kits

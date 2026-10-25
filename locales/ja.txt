@@ -1939,3 +1939,33 @@ hexdoc.cart.romSramCoprocessor = ROM + SRAM + コプロセッサ（0x03）
 hexdoc.cart.romRamCoprocessor = ROM + RAM + コプロセッサ（0x05）
 hexdoc.cart.unknown = カートリッジ種別 {code}（一般的な組み合わせではありません）
 
+
+# --- セルフアップデーター (docs/146) ----------------------------------------------------------------------
+#. リリース確認、ダウンロード/インストールダイアログ、ヘルプメニューの項目。
+update.title = アップデートがあります
+update.available = 8Cetra {version} が利用可能です。お使いのバージョンは {current} です。
+update.notes.heading = 変更内容
+update.notes.empty = このリリースには変更内容の記載がありません。
+update.download = ダウンロードしてインストール
+update.later = 後で
+update.skip = このバージョンをスキップ
+update.cancel = キャンセル
+update.cancelling = キャンセルしています...
+update.close = 閉じる
+update.restart = 再起動してインストール
+update.ready = 8Cetra {version} の準備ができました。アプリケーションを終了して再起動します。
+update.phase.download = アップデートをダウンロードしています...
+update.phase.verify = ダウンロードを確認しています...
+update.phase.extract = アップデートを展開しています...
+update.phase.validate = パッケージを検証しています...
+update.phase.preserve = お使いのファイルを保持しています...
+update.phase.ready = インストールの準備ができました
+update.phase.failed = アップデートに失敗しました
+update.phase.cancelled = キャンセルしました
+update.checkFailed = アップデートを確認できませんでした
+update.error.disabled = このビルドはアップデートを確認しません。公開リリースでは、新しいバージョンが利用可能になると通知します。
+update.error.noPackage = このリリースはアップデートパッケージを公開していないため、自動でインストールできません。
+update.error.noChecksum = このリリースはパッケージのチェックサムを公開していないため、アップデートはインストールされませんでした。
+update.upToDate = 8Cetra は最新です（バージョン {current}）。
+update.installFailed = アップデートをインストールできませんでした
+menu.help.updates = アップデートを確認...

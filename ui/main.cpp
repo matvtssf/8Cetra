@@ -12,9 +12,15 @@
 #include "mcp/akseq_mcp.h"
 #include "theme.h"
 #include "command_line.h"
+#include "akseq/update/http_client.h"
+#include "akseq/update/update_feed.h"
+#include "akseq/update/update_install.h"
+#include "akseq/update/update_state.h"
 
 #include <QApplication>
 #include <QCommandLineParser>
+#include <QFile>
+#include <QIcon>
 #include <QStatusBar>
 #include <QTabWidget>
 #include <QTimer>
@@ -23,13 +29,49 @@
 #include "akseq/version.h"
 
 #include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <string>
 #include <utility>
 #include <vector>
 
+namespace {
+
+// THE UPDATER'S OWN MODE (docs/146).
+//
+// When an update is applied, `spawnSwapper` copies THIS executable to %TEMP% and starts it with
+// `--apply-update`. That copy does its filesystem work and exits: it must not construct a QApplication, must
+// not open a window, and must not depend on the Qt runtime being resolvable from %TEMP%. So this scan happens
+// on raw argv before the QApplication line, and the paths travel in a UTF-8 JSON file beside the copy (a
+// non-ASCII %TEMP% path would be mangled by the narrow argv CreateProcess receives).
+bool hasApplyUpdateArgument(int argc, char** argv) {
+  for (int i = 1; i < argc; ++i) {
+    if (argv[i] != nullptr && std::strcmp(argv[i], "--apply-update") == 0) return true;
+  }
+  return false;
+}
+
+int runSwapperMode() {
+  akseq::update::ApplyRequest request;
+  std::string detail;
+  const std::filesystem::path config = akseq::update::swapperConfigPathForCurrentExe();
+  if (!akseq::update::readSwapperConfig(config, &request, &detail)) {
+    akseq::update::appendUpdateLog(akseq::update::resolveUpdatePaths().logFile,
+                                   "swapper: cannot read its configuration: " + detail);
+    return 1;
+  }
+  const akseq::update::ApplyResult result = akseq::update::applyUpdate(request);
+  if (!result.detail.empty()) akseq::update::appendUpdateLog(request.logFile, "swapper: " + result.detail);
+  return result.ok ? 0 : 1;
+}
+
+}  // namespace
+
 int main(int argc, char** argv) {
+  // BEFORE QApplication, deliberately. See runSwapperMode.
+  if (hasApplyUpdateArgument(argc, argv)) return runSwapperMode();
+
   QApplication app(argc, argv);
   // THE APPLICATION IS 8CETRA. "We called this Cetra, why is it called Akao sequencer?" — AKAO is the FORMAT the
   // songs are in; the program is 8Cetra. The window title in `ui/shell.cpp` says the same name, which is why
@@ -41,6 +83,16 @@ int main(int argc, char** argv) {
   QApplication::setOrganizationName(QStringLiteral("8Cetra"));
   QApplication::setApplicationVersion(QString::fromUtf8(akseq::version::kDisplayString));
 
+  // The application desktop icon: embedded via Qt resource and Windows .rc, with fallback to exe directory.
+  QIcon appIcon(QStringLiteral(":/app/8Cetra.ico"));
+  if (appIcon.isNull()) {
+    const QString beside = QCoreApplication::applicationDirPath() + QStringLiteral("/8Cetra.ico");
+    if (QFile::exists(beside)) appIcon = QIcon(beside);
+  }
+  if (!appIcon.isNull()) {
+    QApplication::setWindowIcon(appIcon);
+  }
+
   QCommandLineParser parser;
   parser.setApplicationDescription(QStringLiteral("8Cetra — Akao Sequencer"));
   parser.addHelpOption();
@@ -48,6 +100,53 @@ int main(int argc, char** argv) {
   akseq::ui::CommandLineOptions opts;
   akseq::ui::registerOptions(parser, opts);
   parser.process(app);
+
+  // THE HEADLESS UPDATE CHECK (docs/146). Runs before the window is constructed: the ctest and a support script
+  // need a deterministic textual answer, not GUI startup. Exit codes are the contract (stdout is a WIN32
+  // subsystem binary's, so a check must not depend on capturing it): 0 = a newer version is available,
+  // 3 = up to date (or the release is filtered out by the channel), 2 = the check itself failed.
+  if (parser.isSet(opts.checkUpdatesOption)) {
+    const std::string sourceOverride = parser.value(opts.updateSourceOption).toStdString();
+    const akseq::update::UpdatePaths paths = akseq::update::resolveUpdatePaths();
+    std::string gateError;
+    const akseq::update::ReleaseGate gate = akseq::update::readReleaseGate(paths.appDir, &gateError);
+    std::string source = sourceOverride;
+    const bool allowPrerelease = gate.channel == "beta";
+    if (source.empty()) {
+      if (!gate.enabled) {
+        std::printf("update-check: FAIL no release gate beside the executable (%s)\n", gateError.c_str());
+        std::fflush(stdout);
+        return 2;
+      }
+      source = akseq::update::effectiveFeedUrl(gate);
+    }
+    std::string body;
+    std::string fetchError;
+    const akseq::update::HttpOutcome fetched =
+        akseq::update::fetchText(source, akseq::update::kMaxFeedBytes, &body, &fetchError);
+    if (fetched != akseq::update::HttpOutcome::Ok) {
+      std::printf("update-check: FAIL %s\n", fetchError.c_str());
+      std::fflush(stdout);
+      return 2;
+    }
+    akseq::update::ReleaseInfo release;
+    std::string feedError;
+    if (!akseq::update::parseReleaseFeed(body, &release, &feedError)) {
+      std::printf("update-check: FAIL %s\n", feedError.c_str());
+      std::fflush(stdout);
+      return 2;
+    }
+    const akseq::update::Version current = akseq::update::currentVersion();
+    const akseq::update::UpdateDecision decision =
+        akseq::update::decideUpdate(current, release, allowPrerelease, std::string_view());
+    std::printf("update-check: current=%s feed=%s decision=%s available=%s\n",
+                current.display().c_str(), source.c_str(), akseq::update::decisionName(decision),
+                release.version.display().c_str());
+    const akseq::update::ReleaseAsset* zip = release.zipAsset();
+    if (zip != nullptr) std::printf("update-check: package=%s\n", zip->url.c_str());
+    std::fflush(stdout);
+    return decision == akseq::update::UpdateDecision::Newer ? 0 : 3;
+  }
 
 
   // ⚠ THE LOCALE IS SET BEFORE THE WINDOW IS CONSTRUCTED — which is what the comment below always CLAIMED and
@@ -386,6 +485,12 @@ int main(int argc, char** argv) {
   }
 
   window.show();
+
+  // THE AUTOMATIC UPDATE CHECK (docs/146). After the window is up, off the UI thread, and only for a packaged
+  // public release: `shouldAutoCheckAtStartup` decides that inside ui/update_flow.cpp. Passing `checkRun` is
+  // what keeps --screenshot/--selftest/--report runs off the network.
+  window.maybeAutoCheckForUpdates(checkRun, parser.isSet(opts.noUpdateCheckOption),
+                                  parser.value(opts.updateSourceOption).toStdString());
 
   if (parser.isSet(QStringLiteral("width")) || parser.isSet(QStringLiteral("height"))) {
     const int w = parser.value(QStringLiteral("width")).toInt();
