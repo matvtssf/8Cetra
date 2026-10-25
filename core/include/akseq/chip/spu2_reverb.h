@@ -31,7 +31,17 @@
 // register carries only the upper halfword ("upper part of address only!", regs.h) with
 // the low half staying 0xFFFF.
 //
-// The PS1 `SpuReverb` stays the PS1 unit; this one is selected for PS2/SPU2 sessions
+// PER-CORE SPLIT. A SPU2 runs one of these units per core and the wet send is per core too: the
+// chip's `render` sums voices 0..23 into the first send bus and 24..47 into a second
+// (`reverbSendCore1`), and the Player configures one unit from each entry of
+// `kFfxSpu2ReverbConfigs` and feeds it that core's bus. The oracle evidence for the split
+// (scratch/ps2/reverb_cores.py, 4 s traces of 109/110/221/412) is that on hardware the per-core
+// EON-equivalent is VMIXEL/VMIXER, which the FFX driver writes per core: core 1's mask follows
+// core 1's own keyed voices (110: bits 0..5 as its six voices key on), core 1's mask is cleared to
+// zero in songs that never use it (109), and both cores' FxEnable bit (ATTR bit 7) is set at
+// 0.145 s and their EVOLL/EVOLR settle at 0x2800.
+//
+// The PS1 `SpuReverb` stays the PS1 unit; these are selected for PS2/SPU2 sessions
 // (PlayerOptions::useSpu2Reverb, set from the source driver id in playback.cpp).
 
 #ifndef AKSEQ_CHIP_SPU2_REVERB_H
@@ -39,6 +49,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <vector>
@@ -129,9 +140,9 @@ inline constexpr Spu2ReverbConfig kFfxSpu2ReverbCore0 = {
 };
 
 // FFX core 1 — the driver writes the SAME offsets and coefficients but its own window
-// (ESA 0x0000C810 after the second pass, EEA upper 0x0000 → 0x0000FFFF). Recorded because
-// 3 of 92 songs key core-1 voices (census); the single-wet-path wiring currently uses
-// core0, and this exists so the per-core split has the measured second config in hand.
+// (ESA 0x0000C810 after the second pass, EEA upper 0x0000 → 0x0000FFFF). Needed because 3 of 92
+// songs key core-1 voices (census, docs/123 §123.6) and the chip's wet send is split per core
+// (spu_voice.h's `render` second bus): voices 0..23 feed the core-0 unit, 24..47 the core-1 one.
 inline constexpr Spu2ReverbConfig kFfxSpu2ReverbCore1 = {
     "FFX core1 (Studio Large coefficients, driver area window)",
     /* esa            */ 0x0000C810u,
@@ -150,6 +161,19 @@ inline constexpr Spu2ReverbConfig kFfxSpu2ReverbCore1 = {
     static_cast<std::int16_t>(0x8000), static_cast<std::int16_t>(0x8000),
     static_cast<std::int16_t>(0x2800), static_cast<std::int16_t>(0x2800),
 };
+
+// A SPU2 runs ONE REVERB UNIT PER CORE. The per-core split is the chip's too: `render`'s
+// `reverbSendCore1` out-parameter sums only voices `kVoicesPerCore..kVoiceCount` (24..47) into the
+// second bus, so a session indexes these exactly as the chip numbers voices
+// (`voice / chip::spu::kVoicesPerCore`).
+inline constexpr std::size_t kSpu2ReverbCores = 2;
+
+// The MEASURED configuration of each core, in core order. A caller configures/steps the units
+// through this table rather than hard-coding which config belongs to which core, and the reverb
+// dialog reads the same entries (through Player::spu2ReverbConfig) so the parameters it prints are
+// the ones actually running.
+inline constexpr const Spu2ReverbConfig* kFfxSpu2ReverbConfigs[kSpu2ReverbCores] = {
+    &kFfxSpu2ReverbCore0, &kFfxSpu2ReverbCore1};
 
 // The window span PCSX2's RevbGetIndexer uses: end = (eea & 0xFFFFF) | 0xFFFF.
 [[nodiscard]] inline std::uint32_t spu2ReverbSpan(const Spu2ReverbConfig& c) noexcept {
@@ -186,12 +210,25 @@ class Spu2Reverb {
     (void)sampleRate;
     outL_ = 0;
     outR_ = 0;
+    wetEnergy_ = 0.0;
     enabled_ = false;  // the song turns it on with 0xC2 (spu_reverb.h's same contract)
     return true;
   }
 
   void setEnabled(bool on) noexcept { enabled_ = on; }
   [[nodiscard]] bool enabled() const noexcept { return enabled_ && cfg_ != nullptr && span_ > 0; }
+
+  // THE CONFIGURATION THIS UNIT RUNS, or null before configure(). The per-core split has two
+  // units whose rooms are byte-identical except for the area window, so "which config is this
+  // core running" is a fact a caller (the reverb dialog, a test) must be able to read rather than
+  // guess.
+  [[nodiscard]] const Spu2ReverbConfig* config() const noexcept { return cfg_; }
+
+  // CUMULATIVE WET ENERGY (sum of |L|+|R| of every wet sample this unit has emitted since
+  // configure()/reset()). Verification access: the two rooms' transfer functions are numerically
+  // identical, so the MIXED output cannot prove which core's room carried a given wet tail -
+  // seeing which unit produced the energy can. Not used by the audio path's decisions.
+  [[nodiscard]] double wetEnergy() const noexcept { return wetEnergy_; }
 
   // The user's wet scale on top of the driver's EVOLL/EVOLR, same control as SpuReverb
   // (the ReverbDialog slider keeps one meaning across both units).
@@ -243,6 +280,7 @@ class Spu2Reverb {
                static_cast<float>(scale);
     *outRight = static_cast<float>((static_cast<std::int32_t>(cfg_->evolr) * wetR) >> 15) / 32768.0f *
                 static_cast<float>(scale);
+    wetEnergy_ += static_cast<double>(std::abs(*outLeft)) + static_cast<double>(std::abs(*outRight));
   }
 
   void reset() noexcept {
@@ -257,6 +295,7 @@ class Spu2Reverb {
     lastOut_ = 0;
     outL_ = 0;
     outR_ = 0;
+    wetEnergy_ = 0.0;
   }
 
   [[nodiscard]] std::uint32_t windowSpan() const noexcept { return span_; }
@@ -371,6 +410,8 @@ class Spu2Reverb {
   std::int16_t outR_ = 0;
   double wetPercent_ = 1.0;
   double depth_ = 1.0;
+  // sum of |wet L|+|wet R| emitted since configure()/reset(); see wetEnergy().
+  double wetEnergy_ = 0.0;
   bool enabled_ = false;
 };
 

@@ -16,15 +16,25 @@
 //     which independently confirms that an `m` field is in 8-byte units. That check is the reason this
 //     file exists: it caught nothing when written, and that is the point - it is what makes the unit
 //     conversion a fact rather than my reading of someone else's code.
+//
+// [spu2]/[spu2-core] additionally cover the SPU2 per-core unit (item 5, P3 follow-up): the two
+// measured configs, the CHIP's per-core wet send split (voices 0..23 vs 24..47), and an end-to-end
+// play::Player check on a constructed 48-voice sequence. The wet split is not audible in the mixed
+// output - both measured rooms have the same span and coefficients - so the checks read the send
+// buses and each unit's own wet energy (`Spu2Reverb::wetEnergy` / `Player::spu2ReverbWetEnergy`)
+// rather than pretending a PCM difference can prove which core's room ran.
 
 #include "akseq/chip/spu_reverb.h"
 #include "akseq/chip/spu2_reverb.h"
+#include "akseq/play/player.h"
 
 #include <algorithm>
+#include <bit>
 #include <cmath>
 #include <cstdio>
 #include <cstdint>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -52,6 +62,121 @@ constexpr Declared kDeclared[] = {
     {"Studio Large", 0x6FE0}, {"Hall", 0xADE0},        {"Space Echo", 0xF6C0},
     {"Half Echo", 0x3C00},
 };
+
+// ---- the constructed 48-voice sequence and the chip-level helpers (the [spu2-core] sections) ------
+//
+// These mirror tests/player_dynamic_alloc.cpp's synthetic sequences: a model sequence whose events
+// carry their own ticks, and the Player's cue builder reads them exactly as it reads an import's.
+using akseq::codec::akao::Category;
+using akseq::codec::akao::Event;
+using akseq::codec::akao::Sequence;
+using akseq::codec::akao::Track;
+
+// A two-operand control event (the shape the cue builder reads: `raw[]` carries the operands and
+// `operand` the first one, as in tests/player_dynamic_alloc.cpp).
+Event control(std::uint8_t opcode, int a, int b, std::int32_t tick) {
+  Event e;
+  e.opcode = opcode;
+  e.operandBytes = 2;
+  e.category = Category::Control;
+  e.mnemonic = "Control";
+  e.tick = tick;
+  e.raw[0] = static_cast<std::uint8_t>(a & 0xFF);
+  e.raw[1] = static_cast<std::uint8_t>(b & 0xFF);
+  e.operand = a;
+  return e;
+}
+
+Event note(int key, std::int32_t tick, std::int32_t duration) {
+  Event e;
+  e.opcode = 0x0B;  // a note byte; the decoded model carries the pitch in `key`
+  e.category = Category::Note;
+  e.mnemonic = "Note";
+  e.tick = tick;
+  e.duration = duration;
+  e.deltaTime = duration;
+  e.key = key;
+  return e;
+}
+
+Track makeTrack(std::uint32_t offset, std::vector<Event> events) {
+  Track track;
+  track.offset = offset;
+  for (Event& e : events) {
+    e.offset = offset + static_cast<std::uint32_t>(track.events.size()) * 8u;
+    track.events.push_back(e);
+  }
+  track.reachedEnd = true;
+  return track;
+}
+
+Sequence makeSequence(std::vector<Track> tracks) {
+  Sequence seq;
+  seq.ppqn = 48;
+  seq.length = 4096;
+  seq.size = 4096 - 0x10;
+  seq.tracks = std::move(tracks);
+  return seq;
+}
+
+// One preview-bank voice keyed the way `Player::prepare` keys one when no bank is loaded (the
+// preview path is what makes a Player-level check audible with no fixture). Same start block,
+// envelope and pitch helper the Player itself uses.
+void keyPreviewVoice(akseq::chip::spu::ChipState& chip, std::size_t voiceIndex, bool send) {
+  using namespace akseq::chip::spu;
+  const akseq::play::PreviewInstrument& instrument = akseq::play::previewInstruments()[0];
+  Voice& voice = chip.voices[voiceIndex];
+  voice.startBlock = static_cast<std::uint16_t>(instrument.startBlock);
+  voice.configure(instrument.adsr);
+  voice.pitch = akseq::play::pitchFor(60, instrument, 44100);
+  voice.pitchCounter = Pitch{};
+  voice.volumeLeft.level = 0x3FFF;
+  voice.volumeRight.level = 0x3FFF;
+  voice.reverbSend = send;
+  voice.keyOn(chip.ram);
+}
+
+double busEnergy(const std::vector<std::int16_t>& interleaved) {
+  double energy = 0.0;
+  for (std::int16_t sample : interleaved) {
+    energy += std::abs(static_cast<int>(sample));
+  }
+  return energy;
+}
+
+// A fresh chip with the preview bank uploaded (the same six waveforms the Player uses when no
+// bank is loaded), so a hand-keyed voice is audible without any fixture. The main volume is set
+// because the chip's reset value is silence - the Player sets the same unity level (0x3FFF).
+akseq::chip::spu::ChipState makeChip() {
+  akseq::chip::spu::ChipState chip;
+  akseq::play::uploadPreviewBank(chip.ram);
+  chip.setMainVolume(0x3FFF, 0x3FFF);
+  return chip;
+}
+
+// 0.25 s at 44.1 kHz: enough for the SPU2 network's first wet samples (its shortest comb delay
+// is a few thousand steps) and cheap enough to run several times.
+constexpr std::size_t kChipRenderFrames = 11025;
+
+// One tick at the Player's defaults (120 BPM, 48 PPQN), in 44.1 kHz frames - the same arithmetic
+// tests/player_dynamic_alloc.cpp uses, so a constructed note lands where that file's do.
+std::uint64_t frameAtTick(std::int32_t tick) noexcept {
+  const double seconds = static_cast<double>(tick) * 60.0 / (120.0 * 48.0);
+  return static_cast<std::uint64_t>(seconds * 44100.0 + 0.5);
+}
+
+// Render `frames` in 512-frame chunks, the size the audio backend uses; a Player must not care how
+// its output is chopped, and the device path is the one that matters.
+void renderFrames(akseq::play::Player& player, std::size_t frames) {
+  constexpr std::size_t kChunk = 512;
+  std::vector<std::int16_t> pcm(kChunk * 2, 0);
+  std::size_t done = 0;
+  while (done < frames) {
+    const std::size_t count = std::min(kChunk, frames - done);
+    player.render(pcm.data(), count);
+    done += count;
+  }
+}
 
 }  // namespace
 
@@ -354,6 +479,282 @@ int main() {
     // The window must reconfigure cleanly between runs (reset of the span buffer), which the
     // three sequential configure() calls above already exercised; assert span again after.
     check(spu2ReverbSpan(c) == span, "the span is a pure function of the config");
+  }
+
+  // -------------------------------------------------------------------------------------------------
+  // [spu2-core] THE PER-CORE WET SPLIT — the P3 follow-up to 17bbfe0 ("two cores still share ONE
+  // wet path"). A SPU2 has two independent reverb units and the driver writes the EON-equivalent
+  // wet mask per core (VMIXEL/VMIXER; scratch/ps2/reverb_cores.py measures it as per-voice bits on
+  // core 1 that track core 1's keyed voices). So voices 0..23 must feed unit 0 and 24..47 unit 1.
+  //
+  // WHAT EACH CHECK WOULD DO IF THE SPLIT WERE ABSENT OR WRONG:
+  //   * core-1-only render + unit1 enabled: a global send bus puts the voice in the FIRST bus, so
+  //     unit 1's wet energy is 0 and unit 0's is not - both directions asserted below.
+  //   * a swapped split (voices 0..23 -> bus 1) fails the core-0-only check the same way.
+  //   * the four-argument (PS1) call shape is compared byte-for-byte against the five-argument
+  //     one with a null second bus: if the new parameter changed existing renders, they differ.
+  //   * the Player-level checks read each unit's own wet energy, the only observable that can tell
+  //     the two rooms apart (their spans and coefficients are identical, see the section above).
+  // -------------------------------------------------------------------------------------------------
+  std::printf("[spu2-core] two measured configs, one room each\n");
+  {
+    check(kSpu2ReverbCores == 2, "a SPU2 runs two reverb units, one per core");
+    check(kFfxSpu2ReverbConfigs[0] == &kFfxSpu2ReverbCore0 &&
+              kFfxSpu2ReverbConfigs[1] == &kFfxSpu2ReverbCore1,
+          "the config table is core-ordered: index 0 -> core0 window, index 1 -> core1 window");
+    const Spu2ReverbConfig& core0 = kFfxSpu2ReverbCore0;
+    const Spu2ReverbConfig& core1 = kFfxSpu2ReverbCore1;
+    const std::uint32_t span0 = spu2ReverbSpan(core0);
+    const std::uint32_t span1 = spu2ReverbSpan(core1);
+    std::printf("      core0 ESA=0x%08X EEA=0x%08X span=%u; core1 ESA=0x%08X EEA=0x%08X span=%u\n",
+                core0.esa, core0.eea, span0, core1.esa, core1.eea, span1);
+    check(span1 == span0, "both core windows have the same span - one network, two placements");
+    check((core1.esa & 0xFFFFFu) == 0x0000C810u,
+          "core1's window starts at the driver's second ESA (0x0000C810)");
+    check((core1.eea & 0xFFFFFu) == 0x0000FFFFu, "core1's EEA upper halfword is 0x0000");
+    check(core1.sameLDst == core0.sameLDst && core1.sameRSrc == core0.sameRSrc &&
+              core1.diffLDst == core0.diffLDst && core1.comb4RSrc == core0.comb4RSrc &&
+              core1.apf1Size == core0.apf1Size && core1.apf2RDst == core0.apf2RDst,
+          "core1's driver offsets are byte-identical to core0's (measured)");
+    check(core1.iirVol == core0.iirVol && core1.comb1Vol == core0.comb1Vol &&
+              core1.comb2Vol == core0.comb2Vol && core1.comb3Vol == core0.comb3Vol &&
+              core1.comb4Vol == core0.comb4Vol && core1.wallVol == core0.wallVol &&
+              core1.apf1Vol == core0.apf1Vol && core1.apf2Vol == core0.apf2Vol &&
+              core1.inCoefL == core0.inCoefL && core1.inCoefR == core0.inCoefR,
+          "and its coefficients are the same Studio Large set (both cores, measured)");
+    check(core1.evoll == 0x2800 && core1.evolr == 0x2800,
+          "core1's EVOLL/EVOLR settle at 0x2800 like core0's (oracle: both cores, all 4 songs)");
+    bool core1Fits = true;
+    for (const std::uint32_t offset :
+         {core1.apf1Size, core1.apf2Size, core1.sameLSrc, core1.sameRSrc, core1.diffLSrc,
+          core1.diffRSrc, core1.sameLDst, core1.sameRDst, core1.diffLDst, core1.diffRDst,
+          core1.comb1LSrc, core1.comb1RSrc, core1.comb2LSrc, core1.comb2RSrc, core1.comb3LSrc,
+          core1.comb3RSrc, core1.comb4LSrc, core1.comb4RSrc, core1.apf1LDst, core1.apf1RDst,
+          core1.apf2LDst, core1.apf2RDst}) {
+      if (offset >= span1) core1Fits = false;
+    }
+    check(core1Fits, "every core1 offset fits inside core1's window");
+  }
+
+  std::printf("[spu2-core] the chip splits the wet send by core (voices 0..23 vs 24..47)\n");
+  {
+    using akseq::chip::spu::ChipState;
+    using akseq::chip::spu::Spu2Reverb;
+
+    const std::size_t frames = kChipRenderFrames;
+    const auto renderChip = [frames](ChipState& chip, std::vector<std::int16_t>& out,
+                                     std::vector<std::int16_t>& bus0,
+                                     std::vector<std::int16_t>& bus1) {
+      out.assign(frames * 2, 0);
+      bus0.assign(frames * 2, 0);
+      bus1.assign(frames * 2, 0);
+      akseq::chip::spu::render(chip, out.data(), frames, bus0.data(), bus1.data());
+    };
+
+    // A. only voice 0 (core 0) sounds and sends.
+    ChipState core0Only = makeChip();
+    keyPreviewVoice(core0Only, 0, true);
+    std::vector<std::int16_t> out0;
+    std::vector<std::int16_t> bus0Core0;
+    std::vector<std::int16_t> bus1Core0;
+    renderChip(core0Only, out0, bus0Core0, bus1Core0);
+    check(busEnergy(out0) > 0.0, "core-0-only render: the dry mix is non-silent");
+    check(busEnergy(bus0Core0) > 0.0, "core-0-only render: core0's send bus carries the voice");
+    check(busEnergy(bus1Core0) == 0.0,
+          "core-0-only render: core1's send bus is EXACTLY zero (voice 0 does not leak into it)");
+
+    // B. only voice 24 (core 1) sounds and sends - the check the follow-up exists for.
+    ChipState core1Only = makeChip();
+    keyPreviewVoice(core1Only, 24, true);
+    std::vector<std::int16_t> out1;
+    std::vector<std::int16_t> bus0Core1;
+    std::vector<std::int16_t> bus1Core1;
+    renderChip(core1Only, out1, bus0Core1, bus1Core1);
+    check(busEnergy(out1) > 0.0, "core-1-only render: the dry mix is non-silent");
+    check(busEnergy(bus0Core1) == 0.0,
+          "core-1-only render: core0's send bus is EXACTLY zero (voice 24 is not routed to core 0)");
+    check(busEnergy(bus1Core1) > 0.0, "core-1-only render: core1's send bus carries the voice");
+
+    // C. both cores at once: each bus is the SUM of its own core's voices, not a share of both.
+    ChipState both = makeChip();
+    keyPreviewVoice(both, 0, true);
+    keyPreviewVoice(both, 24, true);
+    std::vector<std::int16_t> outBoth;
+    std::vector<std::int16_t> bus0Both;
+    std::vector<std::int16_t> bus1Both;
+    renderChip(both, outBoth, bus0Both, bus1Both);
+    check(bus0Both == bus0Core0, "core0's bus with both voices == the core0-only bus (no cross-core share)");
+    check(bus1Both == bus1Core1, "core1's bus with both voices == the core1-only bus (no cross-core share)");
+
+    // D. THE PS1 CALL SHAPE IS UNTOUCHED. Two identical states render once with four arguments
+    // (every pre-existing call site) and once with the fifth pointer null; both outputs and the
+    // first send bus must be byte-identical.
+    ChipState fourArgState = makeChip();
+    keyPreviewVoice(fourArgState, 0, true);
+    keyPreviewVoice(fourArgState, 24, true);
+    ChipState nullBusState = fourArgState;  // copy BEFORE either one renders
+    std::vector<std::int16_t> fourArgOut(frames * 2, 0);
+    std::vector<std::int16_t> fourArgBus0(frames * 2, 0);
+    std::vector<std::int16_t> nullBusOut(frames * 2, 0);
+    std::vector<std::int16_t> nullBusBus0(frames * 2, 0);
+    akseq::chip::spu::render(fourArgState, fourArgOut.data(), frames, fourArgBus0.data());
+    akseq::chip::spu::render(nullBusState, nullBusOut.data(), frames, nullBusBus0.data(), nullptr);
+    check(fourArgOut == nullBusOut,
+          "a null core-1 bus leaves the dry output byte-identical (PS1 call sites unchanged)");
+    check(fourArgBus0 == nullBusBus0,
+          "and the first send bus byte-identical, so the PS1 reverb's input is unchanged");
+    check(busEnergy(fourArgBus0) > 0.0, "the four-argument call still produces its send bus");
+
+    // ---- THE UNITS: the core-1-only render must make wet through unit1 and EXACTLY none through
+    // unit0, and the core-0-only render the reverse. This is the "would fail if voice 24+ went to
+    // core 0" check at the unit level: the buses above are the only input either unit sees.
+    Spu2Reverb unit0;
+    Spu2Reverb unit1;
+    check(unit0.configure(kFfxSpu2ReverbConfigs[0], 44100.0),
+          "core0's unit configures from the measured window");
+    check(unit1.configure(kFfxSpu2ReverbConfigs[1], 44100.0),
+          "core1's unit configures from the measured window");
+    check(unit1.config() == &kFfxSpu2ReverbCore1, "and reports which config it is running");
+    unit0.setEnabled(false);  // the check's stated shape: unit1 enabled, unit0 disabled
+    unit1.setEnabled(true);
+    for (std::size_t f = 0; f < frames; ++f) {
+      float l0 = 0.0f;
+      float r0 = 0.0f;
+      float l1 = 0.0f;
+      float r1 = 0.0f;
+      unit0.process(static_cast<float>(bus0Core1[f * 2]) / 32768.0f,
+                    static_cast<float>(bus0Core1[f * 2 + 1]) / 32768.0f, &l0, &r0);
+      unit1.process(static_cast<float>(bus1Core1[f * 2]) / 32768.0f,
+                    static_cast<float>(bus1Core1[f * 2 + 1]) / 32768.0f, &l1, &r1);
+    }
+    std::printf("      core-1-only wet energy: unit0=%.6f unit1=%.4f\n", unit0.wetEnergy(),
+                unit1.wetEnergy());
+    check(unit0.wetEnergy() == 0.0,
+          "core-1-only render produces EXACTLY zero wet through core0's unit");
+    check(unit1.wetEnergy() > 0.0,
+          "and non-zero wet through core1's unit (this is what a global send bus breaks)");
+
+    Spu2Reverb unit0b;
+    Spu2Reverb unit1b;
+    unit0b.configure(kFfxSpu2ReverbConfigs[0], 44100.0);
+    unit1b.configure(kFfxSpu2ReverbConfigs[1], 44100.0);
+    unit0b.setEnabled(true);
+    unit1b.setEnabled(true);
+    for (std::size_t f = 0; f < frames; ++f) {
+      float l0 = 0.0f;
+      float r0 = 0.0f;
+      float l1 = 0.0f;
+      float r1 = 0.0f;
+      unit0b.process(static_cast<float>(bus0Core0[f * 2]) / 32768.0f,
+                     static_cast<float>(bus0Core0[f * 2 + 1]) / 32768.0f, &l0, &r0);
+      unit1b.process(static_cast<float>(bus1Core0[f * 2]) / 32768.0f,
+                     static_cast<float>(bus1Core0[f * 2 + 1]) / 32768.0f, &l1, &r1);
+    }
+    std::printf("      core-0-only wet energy: unit0=%.4f unit1=%.6f\n", unit0b.wetEnergy(),
+                unit1b.wetEnergy());
+    check(unit1b.wetEnergy() == 0.0,
+          "core-0-only render produces EXACTLY zero wet through core1's unit");
+    check(unit0b.wetEnergy() > 0.0, "and non-zero through core0's unit");
+  }
+
+  // -------------------------------------------------------------------------------------------------
+  // [spu2-core] END TO END THROUGH play::Player. A constructed model sequence with 30 held parts:
+  // the dynamic allocator places parts 24..29 on voices 24..29 (the two-core 48-voice profile),
+  // so with a 0xC2 send on every track this exercises EON -> chip split -> per-core unit for both
+  // cores through the real render path. The control cases prove the energy is attributable.
+  // -------------------------------------------------------------------------------------------------
+  std::printf("[spu2-core] play::Player: core-1 voices drive core1's room, not core0's\n");
+  {
+    using akseq::play::Player;
+    using akseq::play::PlayerOptions;
+    const auto ps2Options = [](bool spu2) {
+      PlayerOptions options;
+      options.sampleRate = 44100;
+      options.playbackSeconds = 2.0;
+      options.fadeSeconds = 0.0;
+      options.loop = false;
+      options.allocation = akseq::config::ChannelAllocation::LowestPriority;
+      options.hardwareVoices = akseq::config::kPs2Profile.voices;  // 48: the two-core profile
+      options.useSpu2Reverb = spu2;
+      return options;
+    };
+    constexpr std::size_t kHalfSecond = 22050;
+    const auto noteTracks = [](int count, bool sendOnEveryTrack, int sendOnlyTrack) {
+      std::vector<Track> tracks;
+      for (int t = 0; t < count; ++t) {
+        std::vector<Event> events;
+        if ((sendOnEveryTrack && t < count) || t == sendOnlyTrack) {
+          events.push_back(control(0xC2, 1, 0, 0));  // ReverbOn for this track
+        }
+        events.push_back(note(48 + t, 2, 2000));
+        tracks.push_back(makeTrack(0x20u + static_cast<std::uint32_t>(t) * 0x40u, std::move(events)));
+      }
+      return tracks;
+    };
+
+    // A. thirty parts, every track sending. Parts 24..29 are core 1.
+    {
+      Player player(makeSequence(noteTracks(30, true, -1)), ps2Options(true));
+      renderFrames(player, kHalfSecond);
+      const std::uint64_t mask = player.soundingVoices();
+      const double wet0 = player.spu2ReverbWetEnergy(0);
+      const double wet1 = player.spu2ReverbWetEnergy(1);
+      std::printf("      30 parts: mask=0x%llx popcount=%d  wet core0=%.3f core1=%.3f\n",
+                  static_cast<unsigned long long>(mask), std::popcount(mask), wet0, wet1);
+      check(std::popcount(mask) > 24, "the session sounds more voices than a PS1 player holds");
+      check((mask >> 24) != 0, "core-1 voices (>= 24) are sounding - the setup for the split check");
+      check(player.spu2ReverbConfig(0) == &kFfxSpu2ReverbCore0,
+            "the session runs core0's measured room on the first unit");
+      check(player.spu2ReverbConfig(1) == &kFfxSpu2ReverbCore1,
+            "and core1's measured room on the second");
+      check(wet0 > 0.0, "core0's room produced wet energy");
+      check(wet1 > 0.0,
+            "core1's room produced wet energy from voices >= 24 (zero here means they fed core0's room)");
+    }
+
+    // B. twenty parts - no core-1 voice exists, so core1's room must stay exactly silent.
+    {
+      Player player(makeSequence(noteTracks(20, true, -1)), ps2Options(true));
+      renderFrames(player, kHalfSecond);
+      const std::uint64_t mask = player.soundingVoices();
+      const double wet0 = player.spu2ReverbWetEnergy(0);
+      const double wet1 = player.spu2ReverbWetEnergy(1);
+      std::printf("      20 parts (control): mask=0x%llx  wet core0=%.3f core1=%.6f\n",
+                  static_cast<unsigned long long>(mask), wet0, wet1);
+      check((mask >> 24) == 0, "the 20-part control never keys a core-1 voice");
+      check(wet0 > 0.0, "core0's room still produced wet from the core-0 voices");
+      check(wet1 == 0.0,
+            "core1's room produced EXACTLY zero wet - its send bus is silent for the whole render");
+    }
+
+    // C. only the LAST track sends, and that track's note lands on a core-1 voice: a track's send
+    // must turn on ITS core's room, not the other one.
+    {
+      Player player(makeSequence(noteTracks(30, false, 29)), ps2Options(true));
+      renderFrames(player, kHalfSecond);
+      const std::size_t sendingVoice = player.voiceOfTrack(29);
+      const double wet0 = player.spu2ReverbWetEnergy(0);
+      const double wet1 = player.spu2ReverbWetEnergy(1);
+      std::printf("      only track 29 sends: its voice=%zu  wet core0=%.6f core1=%.3f\n", sendingVoice,
+                  wet0, wet1);
+      check(sendingVoice >= 24, "the sending track landed on a core-1 voice");
+      check(player.trackReverbSend(29), "the track's 0xC2 send is in force");
+      check(wet0 == 0.0,
+            "only a core-1 track sends -> core0's room has a silent bus and EXACTLY zero wet");
+      check(wet1 > 0.0, "and core1's room carries that track's send");
+    }
+
+    // D. THE PS1 SESSION IS UNCHANGED: the routing flag off means the SPU2 architecture does not
+    // exist for that render - no SPU2 unit is configured or processed, and the PS1 path still plays.
+    {
+      Player player(makeSequence(noteTracks(30, true, -1)), ps2Options(false));
+      renderFrames(player, static_cast<std::size_t>(frameAtTick(30)));
+      check(player.spu2ReverbConfig(0) == nullptr,
+            "a PS1 session has NO SPU2 room configured - the PS1 reverb path is the one that runs");
+      check(player.spu2ReverbWetEnergy(0) == 0.0 && player.spu2ReverbWetEnergy(1) == 0.0,
+            "and neither SPU2 unit processed a sample");
+      check(player.notesTriggered() > 24, "the PS1 session still plays all thirty parts");
+    }
   }
 
   std::printf("\nchecks: %d passed, %d failed\n", g_checks - g_failures, g_failures);

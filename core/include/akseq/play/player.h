@@ -936,6 +936,21 @@ class Player {
   [[nodiscard]] bool trackReverbSend(std::size_t track) const noexcept {
     return track < reverbOnOfTrack_.size() && reverbOnOfTrack_[track];
   }
+  // THE SPU2 ROOMS THIS SESSION RUNS (per-core reverb, item 5). Core 0 is voices 0..23, core 1 is
+  // voices 24..47; each unit is configured from the FFX driver's own measured area window
+  // (kFfxSpu2ReverbConfigs) and fed that core's wet send bus. Returns null under a PS1 session
+  // (`useSpu2Reverb == false`), whose only room is the PS1 unit - so a caller can tell which
+  // architecture the session is running rather than assuming.
+  //
+  // Verification and dialog access: `spu2ReverbConfig` is the configuration actually in force
+  // (ESA/EEA/span, coefficients, EVOLL/EVOLR), and the wet energy is what the unit has emitted
+  // since it was configured. Read single-threaded after a render, like the reverb getters above.
+  [[nodiscard]] const chip::spu::Spu2ReverbConfig* spu2ReverbConfig(std::size_t core) const noexcept {
+    return core < spu2Reverbs_.size() ? spu2Reverbs_[core].config() : nullptr;
+  }
+  [[nodiscard]] double spu2ReverbWetEnergy(std::size_t core) const noexcept {
+    return core < spu2Reverbs_.size() ? spu2Reverbs_[core].wetEnergy() : 0.0;
+  }
 
   void releaseAllVoices(double seconds) noexcept {
     ringOutSeconds_.store(seconds, std::memory_order_relaxed);
@@ -1461,28 +1476,40 @@ class Player {
   // the preset is per-song data, so rebuilding for a song with a different type must not leave the
   // previous room in place. Off until a 0xC2 turns it on, which is what the songs do.
   chip::spu::SpuReverb reverb_;
-  // THE SPU2 PER-CORE UNIT (item 5): same call shape as `reverb_`, selected by
-  // `useSpu2Reverb_` at the handful of call sites through the four helpers below. The
-  // PS1 unit is still CONFIGURED even in an SPU2 session (both configured, one routed)
-  // so switching modes never leaves a stale room, and so the PS1 path stays the exact
-  // code it always was — only the routing is new.
-  chip::spu::Spu2Reverb spu2Reverb_;
+  // THE SPU2 PER-CORE UNITS (item 5, P3 follow-up): a SPU2 has one reverb unit PER CORE, and the
+  // chip's wet send is split the same way (voices 0..23 -> `spu2Reverbs_[0]`, 24..47 ->
+  // `spu2Reverbs_[1]`; see chip/spu_voice.h's `reverbSendCore1`). Configured from
+  // `kFfxSpu2ReverbConfigs` and fed each core's own send bus, then summed into the mix. The PS1
+  // unit above stays configured as well (both architectures configured, one routed) so switching
+  // modes never leaves a stale room, and so the PS1 render path is the exact code it always was.
+  std::array<chip::spu::Spu2Reverb, chip::spu::kSpu2ReverbCores> spu2Reverbs_{};
   bool useSpu2Reverb_ = false;
-  // Routing helpers: the active unit is `spu2Reverb_` under useSpu2Reverb_, `reverb_`
-  // otherwise. Written once (prepare) and read on the render path; the ternaries in the
-  // bodies dispatch between two DIFFERENT types, hence statements rather than a ternary.
+  // Routing helpers for the PS1 path, and for the song/UI enable in either architecture. A PS1
+  // session's active unit is `reverb_`; an SPU2 session's are the two above. Written once (prepare)
+  // and read on the render path; the bodies dispatch between two DIFFERENT types.
   void setReverbEnabled(bool on) noexcept {
-    if (useSpu2Reverb_) { spu2Reverb_.setEnabled(on); } else { reverb_.setEnabled(on); }
+    if (useSpu2Reverb_) {
+      for (auto& unit : spu2Reverbs_) unit.setEnabled(on);
+    } else {
+      reverb_.setEnabled(on);
+    }
   }
   [[nodiscard]] bool reverbUnitEnabled() const noexcept {
-    return useSpu2Reverb_ ? spu2Reverb_.enabled() : reverb_.enabled();
+    if (!useSpu2Reverb_) return reverb_.enabled();
+    for (const auto& unit : spu2Reverbs_) {
+      if (unit.enabled()) return true;
+    }
+    return false;
   }
   void setReverbDepth(std::uint16_t depth) noexcept {
-    if (useSpu2Reverb_) { spu2Reverb_.setDepth(depth); } else { reverb_.setDepth(depth); }
+    if (useSpu2Reverb_) {
+      for (auto& unit : spu2Reverbs_) unit.setDepth(depth);
+    } else {
+      reverb_.setDepth(depth);
+    }
   }
   void processReverb(float inL, float inR, float* outL, float* outR) noexcept {
-    if (useSpu2Reverb_) { spu2Reverb_.process(inL, inR, outL, outR); }
-    else { reverb_.process(inL, inR, outL, outR); }
+    reverb_.process(inL, inR, outL, outR);
   }
   // THE S-DSP ECHO, for a song whose model carries one (`Sequence::snesEcho`, i.e. every FF4/FF5/FF6
   // import). When it is PRESENT it replaces the PS1 reverb above entirely: the same per-voice send bus
@@ -1629,6 +1656,11 @@ class Player {
   // in the constructor, so the audio path never allocates.
   static constexpr std::size_t kReverbSendChunkFrames = 4096;
   std::vector<std::int16_t> reverbSendBus_;
+  // CORE 1'S WET SEND BUS, for the SPU2 profile: the chip fills it with the voices 24..47 send sum
+  // only (chip/spu_voice.h), and `spu2Reverbs_[1]` processes it. Allocated and filled only for a
+  // `useSpu2Reverb_` session; a PS1 render never passes it to `render`, so none of its cost (or its
+  // decimator's state) exists on that path.
+  std::vector<std::int16_t> reverbSendBusCore1_;
   // The ring-out, written by the UI thread and applied by the device thread.
   std::atomic<bool> ringOutRequested_{false};
   std::atomic<bool> ringOutActive_{false};

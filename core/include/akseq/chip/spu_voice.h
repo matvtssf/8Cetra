@@ -344,6 +344,16 @@ struct ChipState {
   // in lockstep with `decimator`, so when every voice sends (EON = all) the send bus is sample-for-
   // sample the dry mix and the reverb input is exactly what it was before EON was modelled.
   Decimator reverbSendDecimator;
+  // AND ON THE TWO-CORE PROFILE A SECOND, SEPARATE WET SEND BUS FOR CORE 1. The SPU2 has two
+  // independent reverb units with independent wet inputs (the driver writes a wet mix mask per
+  // core: VMIXEL/VMIXER, measured per-voice in scratch/ps2/reverb_cores.py), so voices 24..47
+  // must sum into their own bus and voices 0..23 into `reverbSendDecimator`'s. The P3 follow-up
+  // defect this fixes was a single global send bus: core-1 voices fed core 0's room.
+  //
+  // IT COSTS NOTHING WHEN UNUSED: render() only configures/pushes this decimator when its
+  // `reverbSendCore1` out-parameter is non-null. A PS1 session (and every existing call site that
+  // passes four arguments) never touches it, so its output is bit-identical to before.
+  Decimator reverbSendCore1Decimator;
 
   void setMainVolume(std::uint16_t left, std::uint16_t right) noexcept {
     mainVolumeLeft = VoiceVolume::fromRegister(left).level;
@@ -407,6 +417,7 @@ struct ChipState {
     nativeClock.reset();
     decimator.configure(oversample);
     reverbSendDecimator.configure(oversample);
+    reverbSendCore1Decimator.configure(oversample);
     noise.resetState();
   }
 };
@@ -442,11 +453,18 @@ struct ChipState {
 // so that an all-voices-send bus is sample-for-sample the dry output. That equality is what keeps the
 // reverb's input exactly what it was before the send became per-voice. Pass nullptr to skip the work.
 //
+// `reverbSendCore1`, when non-null, receives the SECOND CORE's wet send bus: the same sum over voices
+// 24..47 only (`kVoicesPerCore`..`kVoiceCount`), decimated by its own filter. The PS2's two cores have
+// independent reverb units, so a caller running the two-core profile passes both pointers; a caller
+// that leaves this null (every PS1 session, every existing test) gets output and a first send bus
+// bit-identical to before this parameter existed.
+//
 // The reconstruction mode is `state.interpolation`: Hardware reproduces the chip, Sinc is the High
 // render quality (spu_sinc.h) and makes each voice decode one block ahead so its kernel has samples
 // on both sides of the read position.
 void render(ChipState& state, std::int16_t* out, std::size_t frames,
-            std::int16_t* reverbSend = nullptr) noexcept;
+            std::int16_t* reverbSend = nullptr,
+            std::int16_t* reverbSendCore1 = nullptr) noexcept;
 
 // Pure-DSP channel mixer: sum already-rendered voice samples with per-voice and main volume, with
 // saturation. Kept separate from Voice so the mixing rules are testable without any decoding.

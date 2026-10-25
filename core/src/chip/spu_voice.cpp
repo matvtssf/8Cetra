@@ -313,7 +313,7 @@ Frame mixFrame(const ChipState& state) noexcept {
 }
 
 void render(ChipState& state, std::int16_t* out, std::size_t frames,
-            std::int16_t* reverbSend) noexcept {
+            std::int16_t* reverbSend, std::int16_t* reverbSendCore1) noexcept {
   const unsigned oversample = normalizeOversample(state.oversample);
   state.decimator.ensureConfigured(oversample);
   // THE SEND BUS IS DECIMATED BY ITS OWN FILTER, pushed in lockstep with the dry path. `configure` is
@@ -321,6 +321,8 @@ void render(ChipState& state, std::int16_t* out, std::size_t frames,
   // gets both filters re-selected together - a mismatch would make an all-voices-send bus differ from
   // the dry output by the filter's transient alone.
   if (reverbSend != nullptr) state.reverbSendDecimator.ensureConfigured(oversample);
+  // The second core's bus has its own filter too, and - like the first - only when asked for.
+  if (reverbSendCore1 != nullptr) state.reverbSendCore1Decimator.ensureConfigured(oversample);
   const unsigned outputRate = state.outputRate == 0 ? kSpuNativeRate : state.outputRate;
   const unsigned internalRate = outputRate * oversample;
 
@@ -338,7 +340,14 @@ void render(ChipState& state, std::int16_t* out, std::size_t frames,
       // is what makes an all-send mask produce a send bus identical to `out` sample for sample.
       std::int32_t sendLeft = 0;
       std::int32_t sendRight = 0;
-      for (Voice& voice : state.voices) {
+      // AND THE SECOND CORE'S SEND IS ITS OWN SUM. On the two-core SPU2 profile voices 24..47 are
+      // core 1 and feed that core's reverb unit; adding them to the first bus was the P3 follow-up
+      // defect (both cores shared core 0's room). Only summed when the caller passed the second
+      // pointer, so a PS1 render does exactly the work it did before.
+      std::int32_t sendCore1Left = 0;
+      std::int32_t sendCore1Right = 0;
+      for (std::size_t voiceIndex = 0; voiceIndex < state.voices.size(); ++voiceIndex) {
+        Voice& voice = state.voices[voiceIndex];
         voice.lastVolume = voice.rendered(noiseSample, state.interpolation);
         if (!voice.audible()) continue;
         const std::int32_t vl = applyVolume(voice.lastVolume, voice.volumeLeft.level);
@@ -346,8 +355,18 @@ void render(ChipState& state, std::int16_t* out, std::size_t frames,
         left += vl;
         right += vr;
         if (voice.reverbSend) {
-          sendLeft += vl;
-          sendRight += vr;
+          // In two-bus (SPU2) mode the buses are DISJOINT: a voice belongs to exactly one core's
+          // reverb input, and summing core-1 voices into the first bus as well was the bug this
+          // split exists to remove. Without the second pointer (every PS1 call site) the first bus
+          // keeps its historical meaning: the sum over all sending voices.
+          if (reverbSendCore1 == nullptr || voiceIndex < kVoicesPerCore) {
+            sendLeft += vl;
+            sendRight += vr;
+          }
+          if (reverbSendCore1 != nullptr && voiceIndex >= kVoicesPerCore) {
+            sendCore1Left += vl;
+            sendCore1Right += vr;
+          }
         }
         const std::int32_t amp = std::max(std::abs(vl), std::abs(vr));
         if (amp > voice.peakLevel) {
@@ -361,6 +380,10 @@ void render(ChipState& state, std::int16_t* out, std::size_t frames,
       if (reverbSend != nullptr) {
         const Frame send = mixChain(sendLeft, sendRight, state);
         (void)state.reverbSendDecimator.push(send.left, send.right);
+      }
+      if (reverbSendCore1 != nullptr) {
+        const Frame send1 = mixChain(sendCore1Left, sendCore1Right, state);
+        (void)state.reverbSendCore1Decimator.push(send1.left, send1.right);
       }
 
       // 2. One internal tick of pitch and envelope.
@@ -383,6 +406,10 @@ void render(ChipState& state, std::int16_t* out, std::size_t frames,
     if (reverbSend != nullptr) {
       reverbSend[frame * 2] = state.reverbSendDecimator.left();
       reverbSend[frame * 2 + 1] = state.reverbSendDecimator.right();
+    }
+    if (reverbSendCore1 != nullptr) {
+      reverbSendCore1[frame * 2] = state.reverbSendCore1Decimator.left();
+      reverbSendCore1[frame * 2 + 1] = state.reverbSendCore1Decimator.right();
     }
   }
 }

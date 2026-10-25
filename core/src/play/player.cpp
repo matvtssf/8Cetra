@@ -206,6 +206,9 @@ Player::Player(const Sequence& sequence, const PlayerOptions& options) {
   // The reverb send scratch bus is allocated ONCE, here, so the render path only ever writes into it.
   // See the member's comment for why it is not an inline array.
   reverbSendBus_.assign(kReverbSendChunkFrames * 2, 0);
+  // AND THE SECOND CORE'S BUS, for the SPU2 profile. Allocated here for the same reason (no
+  // allocation on the audio path); only a `useSpu2Reverb_` session ever passes it to the chip.
+  reverbSendBusCore1_.assign(kReverbSendChunkFrames * 2, 0);
   isOwa_ = (sequence.id == 82);
   // HOW MANY TRACKS THIS PLAYER RUNS. The ceiling is the OUTPUT DRIVER's allocation policy, not one
   // number: `LowestPriority` (FF8/FF9) is a dynamic allocator, so the music may be written in the model's
@@ -583,15 +586,18 @@ Player::Player(const Sequence& sequence, const PlayerOptions& options) {
     // full wet that image is mixed into the music; the sinc reconstruction removes it. Faithful keeps
     // the hold, which is the byte-identical hardware behaviour.
     reverb_.setHighQuality(options.quality == RenderQuality::High);
-    // ---- THE SPU2 UNIT (item 5) ---------------------------------------------------------------------
-    // Configured BESIDE the PS1 unit — both rooms exist, one is routed (useSpu2Reverb_). The
-    // FFX driver's own area window + the standard Studio Large coefficients, all measured
-    // (chip/spu2_reverb.h carries the extraction provenance). Starts disabled; 0xC2 turns it
+    // ---- THE SPU2 UNITS (item 5) --------------------------------------------------------------------
+    // Configured BESIDE the PS1 unit — both architectures exist, one is routed (useSpu2Reverb_).
+    // ONE UNIT PER CORE: the FFX driver's own area window + the standard Studio Large coefficients,
+    // all measured (chip/spu2_reverb.h carries the extraction provenance; the per-core send split
+    // and its oracle evidence are in scratch/ps2/reverb_cores.py). Starts disabled; 0xC2 turns it
     // on exactly as the PS1 unit does.
     if (useSpu2Reverb_) {
-      spu2Reverb_.configure(&chip::spu::kFfxSpu2ReverbCore0,
-                            static_cast<double>(sampleRate_));
-      spu2Reverb_.setWetPercent(options.reverbWetPercent);
+      for (std::size_t core = 0; core < spu2Reverbs_.size(); ++core) {
+        spu2Reverbs_[core].configure(chip::spu::kFfxSpu2ReverbConfigs[core],
+                                     static_cast<double>(sampleRate_));
+        spu2Reverbs_[core].setWetPercent(options.reverbWetPercent);
+      }
     }
   }
   // AND THE S-DSP ECHO, WHEN THE MODEL CARRIES ONE. FF4/FF5/FF6 imports fill `Sequence::snesEcho` from
@@ -4115,7 +4121,15 @@ void Player::render(std::int16_t* interleaved, std::size_t frames) noexcept {
           static_cast<std::size_t>(totalFrames_ - (elapsedFrames_ + done));
       chunk = std::min<std::size_t>(chunk, std::max<std::size_t>(remaining, 1));
     }
-    chip::spu::render(chip_, interleaved + done * 2, chunk, reverbSendBus_.data());
+    // THE CHIP RENDERS ONE DRY MIX AND (ON THE SPU2 PROFILE) TWO WET SEND BUSES. Core 1's pointer
+    // is passed only for an SPU2 session, so a PS1 render is the same four-argument call it always
+    // was: no second decimator configured, no second sum accumulated, bit-identical output.
+    if (useSpu2Reverb_) {
+      chip::spu::render(chip_, interleaved + done * 2, chunk, reverbSendBus_.data(),
+                        reverbSendBusCore1_.data());
+    } else {
+      chip::spu::render(chip_, interleaved + done * 2, chunk, reverbSendBus_.data());
+    }
     // THE BYPASS IS RE-ASSERTED EVERY CHUNK, NOT READ ONCE PER render() CALL.
     //
     // It used to be checked once, at the top of this function, which made it a no-op for any 0xC2 the
@@ -4137,9 +4151,11 @@ void Player::render(std::int16_t* interleaved, std::size_t frames) noexcept {
     // converters emit a track's `$EA`/`$EB` as `0xC2`/`0xC3`, so a track's echo send is its own bit. With
     // every voice sending, the bus equals the dry mix sample for sample (see `chip::spu::render`).
     //
-    // Each effect is one global network on that summed send, and the dry signal is added back per frame
-    // and clamped, because the wet can push a loud passage past full scale and wrapping there would be
-    // audible as a click rather than as clipping.
+    // On the SPU2 profile there is ONE SEND BUS PER CORE (chip/spu_voice.h's `reverbSendCore1`), so
+    // each core's room is fed only by that core's voices; the three branches below spell out the three
+    // architectures (S-DSP echo, SPU2 per-core, PS1 unit). In every case the dry signal is added back
+    // per frame and clamped, because the wet can push a loud passage past full scale and wrapping there
+    // would be audible as a click rather than as clipping.
     if (snesEcho_.present() && snesEchoAllowed_) {
       // THE S-DSP ECHO REPLACES THE PS1 REVERB ENTIRELY for a song whose model carries one AND whose
       // TARGET allows it (`snesEchoFromModel`); a PlayStation-family target falls through to the PS1
@@ -4159,6 +4175,56 @@ void Player::render(std::int16_t* interleaved, std::size_t frames) noexcept {
         float wetR = 0.0f;
         snesEcho_.process(static_cast<float>(send[f * 2]) / 32768.0f,
                           static_cast<float>(send[f * 2 + 1]) / 32768.0f, &wetL, &wetR);
+        const float mixL = soloed ? wetL : (dryL + wetL);
+        const float mixR = soloed ? wetR : (dryR + wetR);
+        out[f * 2] = static_cast<std::int16_t>(std::clamp(
+            static_cast<int>(mixL * 32768.0f), -32768, 32767));
+        out[f * 2 + 1] = static_cast<std::int16_t>(std::clamp(
+            static_cast<int>(mixR * 32768.0f), -32768, 32767));
+      }
+    } else if (useSpu2Reverb_) {
+      // ---- THE SPU2 PATH: ONE UNIT PER CORE, EACH FED ITS OWN SEND BUS ----------------------------
+      //
+      // The chip filled `reverbSendBus_` with the sum over core-0 voices (0..23) and
+      // `reverbSendBusCore1_` with core 1's (24..47); see chip/spu_voice.h's `reverbSendCore1`.
+      // Each core's room processes only its own bus and the two WET outputs are summed, which is
+      // the hardware's structure (two independent reverb units). The defect this replaced was one
+      // global room: core-1 voices fed core 0's reverb, so 110/221/412 got the wrong core's tail.
+      //
+      // ENABLING keeps the 0xC2/0xC3 command path: a track's send turns the room of ITS core on.
+      // `chip_.voices[].reverbSend` is the per-voice EON bit the Player writes from those cues, so
+      // "some voice in this core sends" is read off exactly the register the chip summed. A core
+      // with no sending voice has an exactly-zero bus, so gating its unit off cannot change the
+      // output - and it saves the work on the 89 core-0-only songs. Solo and bypass still override
+      // the music, as on the PS1 path.
+      bool anyCoreSend[chip::spu::kSpu2ReverbCores] = {false, false};
+      for (std::size_t voice = 0; voice < chip_.voices.size(); ++voice) {
+        if (chip_.voices[voice].reverbSend) {
+          anyCoreSend[voice / chip::spu::kVoicesPerCore] = true;
+        }
+      }
+      const bool reverbRunning = soloed || (!bypassed && songReverbEnabled_);
+      for (std::size_t core = 0; core < spu2Reverbs_.size(); ++core) {
+        spu2Reverbs_[core].setEnabled(reverbRunning && anyCoreSend[core]);
+      }
+      std::int16_t* out = interleaved + done * 2;
+      const std::int16_t* send0 = reverbSendBus_.data();
+      const std::int16_t* send1 = reverbSendBusCore1_.data();
+      for (std::size_t f = 0; f < chunk; ++f) {
+        const float dryL = static_cast<float>(out[f * 2]) / 32768.0f;
+        const float dryR = static_cast<float>(out[f * 2 + 1]) / 32768.0f;
+        float wetL = 0.0f;
+        float wetR = 0.0f;
+        float unitL = 0.0f;
+        float unitR = 0.0f;
+        spu2Reverbs_[0].process(static_cast<float>(send0[f * 2]) / 32768.0f,
+                                static_cast<float>(send0[f * 2 + 1]) / 32768.0f, &unitL, &unitR);
+        wetL += unitL;
+        wetR += unitR;
+        spu2Reverbs_[1].process(static_cast<float>(send1[f * 2]) / 32768.0f,
+                                static_cast<float>(send1[f * 2 + 1]) / 32768.0f, &unitL, &unitR);
+        wetL += unitL;
+        wetR += unitR;
         const float mixL = soloed ? wetL : (dryL + wetL);
         const float mixR = soloed ? wetR : (dryR + wetR);
         out[f * 2] = static_cast<std::int16_t>(std::clamp(
