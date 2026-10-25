@@ -13,6 +13,9 @@
 #include "akseq/play/streamed_sample_animation.h"
 #include "akseq/config/instrument_catalog.h"
 
+// THE MODEL the ff9 bank fit reads: which program each note actually sounds (see fitBankToSampleBudget).
+#include "akseq/codec/akao/akao_seq.h"
+
 #include "akseq/chip/spu_adpcm.h"
 #include "akseq/chip/spu_adsr.h"
 // THE FF5 BANK READS THE CARTRIDGE THROUGH THE SNES CODEC, which is the layer that knows the ROM's layout.
@@ -3942,6 +3945,317 @@ AkaoBank compactBankForExport(const AkaoBank& bank, std::size_t programs) {
     out.programMap[p] = mapped;
   }
   return out;
+}
+
+// =============================================================================
+// FIT A BANK INTO A TARGET'S SAMPLE-RAM BUDGET (see akako_bank.h; plan 122 §122.2.8's ff9 trim)
+// =============================================================================
+namespace {
+
+// One articulation's place in the bank's sample image, BEFORE the fit.
+struct FitArticulationSlot {
+  const AkaoSampleCollection* section = nullptr;  // null = the primary/merged section
+  std::uint32_t rel = 0;                          // byte offset inside that section
+  std::uint32_t extent = 0;                       // to the next distinct sample start, or section end
+  bool valid = false;
+};
+
+const std::vector<std::uint8_t>& fitSectionSamples(const AkaoBank& bank,
+                                                   const AkaoSampleCollection* section) noexcept {
+  return section != nullptr ? section->samples : bank.samples;
+}
+
+std::uint32_t fitAlign16(std::uint32_t value) noexcept { return (value + 15u) & ~15u; }
+
+}  // namespace
+
+AkaoBank fitBankToSampleBudget(const AkaoBank& bank, const codec::akao::Sequence& sequence,
+                               std::size_t sampleBudgetBytes, BankFitReport* out) {
+  BankFitReport report;
+  report.sampleBudgetBytes = sampleBudgetBytes;
+  report.sampleBytesBefore = bank.samples.size();
+  report.sampleBytesAfter = bank.samples.size();
+  report.artsBefore = bank.articulations.size();
+  report.artsAfter = bank.articulations.size();
+  if (sampleBudgetBytes == 0 || bank.samples.empty() || bank.articulations.empty()) {
+    if (out != nullptr) *out = std::move(report);
+    return bank;
+  }
+  const std::size_t artCount = bank.articulations.size();
+
+  // ---- 1. THE SONG'S PROGRAM USE, exactly as the Player and the target driver resolve it ----------
+  // A track starts on program 0; an `0xA1` sets its program; a note sounds whatever is in force. The
+  // sounding program is what a trimmed bank must keep, not "every program the bank lists".
+  std::vector<std::size_t> usage(artCount, 0);
+  std::set<int> usedPrograms;
+  for (const codec::akao::Track& track : sequence.tracks) {
+    int program = 0;
+    for (const codec::akao::Event& event : track.events) {
+      if (event.opcode == 0xA1) {
+        program = event.operandBytes > 0 ? static_cast<int>(event.raw[0]) : event.operand;
+        usedPrograms.insert(program);
+        continue;
+      }
+      if (event.category != codec::akao::Category::Note) continue;
+      usedPrograms.insert(program);
+      const std::size_t art = bank.articulationForProgram(program);
+      if (art < usage.size()) ++usage[art];
+    }
+  }
+
+  // ---- 2. EACH ARTICULATION'S SAMPLE EXTENT; shared samples are one slot --------------------------
+  // The bank has no per-articulation length field: an articulation's bytes run to the next DISTINCT
+  // start in its own section (or the section's end). That is the same rule the ARAM meter charges by,
+  // so a key-split bank's shared sample is copied once.
+  std::vector<FitArticulationSlot> slots(artCount);
+  std::map<std::pair<const AkaoSampleCollection*, std::uint32_t>, std::uint32_t> extentBySlot;
+  for (std::size_t i = 0; i < artCount; ++i) {
+    const AkaoArticulation& art = bank.articulations[i];
+    const AkaoSampleCollection* section = bank.collectionForArticulation(i);
+    const std::uint32_t dest = section != nullptr ? section->spuDest : bank.spuDest;
+    const std::uint32_t size = section != nullptr ? section->sampleSize : bank.sampleSize;
+    const std::vector<std::uint8_t>& bytes = fitSectionSamples(bank, section);
+    if (art.spuStart < dest || art.spuStart - dest >= size) continue;  // no sample of its own
+    const std::uint32_t rel = art.spuStart - dest;
+    const std::size_t available = bytes.size() > rel ? bytes.size() - rel : 0;
+    std::uint32_t extent = size - rel;
+    if (available > 0 && static_cast<std::size_t>(extent) > available) {
+      extent = static_cast<std::uint32_t>(available);
+    }
+    for (std::size_t j = 0; j < artCount; ++j) {
+      if (j == i) continue;
+      if (bank.collectionForArticulation(j) != section) continue;
+      const std::uint32_t other = bank.articulations[j].spuStart;
+      if (other <= art.spuStart || other < dest || other - dest >= size) continue;
+      const std::uint32_t delta = other - art.spuStart;
+      if (delta < extent) extent = delta;
+    }
+    if (extent == 0) continue;
+    slots[i] = FitArticulationSlot{section, rel, extent, true};
+    extentBySlot[{section, art.spuStart}] = extent;
+  }
+
+  // ---- 3. KEEP THE USED ARTS; THEN TRIM THE LEAST-USED UNTIL THE BYTES FIT ------------------------
+  std::vector<bool> keep(artCount, false);
+  std::size_t usedArts = 0;
+  for (std::size_t i = 0; i < artCount; ++i) {
+    if (usage[i] > 0) {
+      keep[i] = true;
+      ++usedArts;
+    }
+  }
+  if (usedArts == 0) {
+    // NO NOTES AT ALL: keep one row so the collection is well formed (the writers refuse an empty
+    // articulation list). There is no music to trim, so this is the honest minimum, not a filter of a
+    // real song.
+    keep[0] = true;
+    usedArts = 1;
+  }
+  std::size_t keptCount = usedArts;
+
+  const auto fittedSampleBytes = [&](const std::vector<bool>& mask) {
+    std::size_t bytes = 0;
+    std::map<std::pair<const AkaoSampleCollection*, std::uint32_t>, bool> counted;
+    for (std::size_t i = 0; i < artCount; ++i) {
+      if (!mask[i] || !slots[i].valid) continue;
+      const std::pair<const AkaoSampleCollection*, std::uint32_t> key{
+          slots[i].section, bank.articulations[i].spuStart};
+      if (!counted.emplace(key, true).second) continue;
+      const auto extent = extentBySlot.find(key);
+      if (extent != extentBySlot.end()) {
+        bytes += static_cast<std::size_t>(fitAlign16(extent->second));
+      }
+    }
+    return bytes;
+  };
+
+  std::size_t fittedBytes = fittedSampleBytes(keep);
+  std::vector<std::size_t> dropOrder;
+  dropOrder.reserve(keptCount);
+  for (std::size_t i = 0; i < artCount; ++i) {
+    if (keep[i]) dropOrder.push_back(i);
+  }
+  std::sort(dropOrder.begin(), dropOrder.end(), [&usage](std::size_t a, std::size_t b) {
+    if (usage[a] != usage[b]) return usage[a] < usage[b];
+    return a < b;
+  });
+  std::size_t nextDrop = 0;
+  while (fittedBytes > sampleBudgetBytes && keptCount > 1 && nextDrop < dropOrder.size()) {
+    const std::size_t candidate = dropOrder[nextDrop++];
+    if (!keep[candidate]) continue;
+    keep[candidate] = false;
+    --keptCount;
+    fittedBytes = fittedSampleBytes(keep);
+  }
+
+  // ---- 4. WHAT WAS LOST, COUNTED AGAINST THE SONG -------------------------------------------------
+  std::vector<std::size_t> keptOrder;
+  keptOrder.reserve(keptCount);
+  for (std::size_t i = 0; i < artCount; ++i) {
+    if (keep[i]) keptOrder.push_back(i);
+  }
+  std::vector<int> oldToNew(artCount, -1);
+  for (std::size_t newIndex = 0; newIndex < keptOrder.size(); ++newIndex) {
+    oldToNew[keptOrder[newIndex]] = static_cast<int>(newIndex);
+  }
+  // The nearest kept articulation (by original index; the lower index wins a tie) is the replacement.
+  std::vector<int> replacement(artCount, -1);
+  for (std::size_t i = 0; i < artCount; ++i) {
+    if (keep[i]) {
+      replacement[i] = static_cast<int>(i);
+      continue;
+    }
+    int best = -1;
+    std::size_t bestDistance = 0;
+    for (const std::size_t candidate : keptOrder) {
+      const long long difference = static_cast<long long>(candidate) - static_cast<long long>(i);
+      const std::size_t distance =
+          static_cast<std::size_t>(difference < 0 ? -difference : difference);
+      if (best < 0 || distance < bestDistance) {
+        best = static_cast<int>(candidate);
+        bestDistance = distance;
+      }
+    }
+    replacement[i] = best;
+  }
+  for (std::size_t i = 0; i < artCount; ++i) {
+    if (keep[i]) continue;
+    if (usage[i] > 0) {
+      ++report.usedArticulationsDropped;
+      report.notesRepointed += static_cast<int>(usage[i]);
+    } else {
+      ++report.unusedArticulationsDropped;
+    }
+  }
+
+  // ---- 5. REBUILD THE SAMPLE SECTION AND THE ARTICULATION LIST ------------------------------------
+  AkaoBank fitted = bank;
+  fitted.samples.clear();
+  fitted.articulations.clear();
+  fitted.articulationNames.clear();
+  fitted.collections.clear();  // the fitted bank is ONE section, which is what the V3 collection writes
+  fitted.spuDest = bank.spuDest;
+  fitted.sampleOffsetInImage = 0;
+  fitted.articulationTableOffsetInImage = 0;
+  fitted.percussionRows = 0;
+  fitted.percussionFirstRow = 0;
+  std::map<std::pair<const AkaoSampleCollection*, std::uint32_t>, std::uint32_t> newStarts;
+  for (const std::size_t oldArt : keptOrder) {
+    AkaoArticulation art = bank.articulations[oldArt];
+    const FitArticulationSlot& slot = slots[oldArt];
+    if (slot.valid) {
+      const std::pair<const AkaoSampleCollection*, std::uint32_t> key{
+          slot.section, bank.articulations[oldArt].spuStart};
+      auto found = newStarts.find(key);
+      if (found == newStarts.end()) {
+        const std::vector<std::uint8_t>& bytes = fitSectionSamples(bank, slot.section);
+        const std::size_t available = bytes.size() > slot.rel ? bytes.size() - slot.rel : 0;
+        const std::size_t length =
+            std::min<std::size_t>(static_cast<std::size_t>(slot.extent), available);
+        const std::uint32_t offset =
+            fitAlign16(static_cast<std::uint32_t>(fitted.samples.size()));
+        if (fitted.samples.size() < offset) fitted.samples.resize(offset, 0);
+        if (length > 0) {
+          fitted.samples.insert(
+              fitted.samples.end(),
+              bytes.begin() + static_cast<std::ptrdiff_t>(slot.rel),
+              bytes.begin() + static_cast<std::ptrdiff_t>(slot.rel + length));
+        }
+        while (fitted.samples.size() % 16u != 0) fitted.samples.push_back(0);
+        report.largestKeptSampleBytes =
+            std::max(report.largestKeptSampleBytes,
+                     static_cast<std::size_t>(fitAlign16(slot.extent)));
+        const std::uint32_t start = fitted.spuDest + offset;
+        found = newStarts.emplace(key, start).first;
+      }
+      std::uint32_t loopDelta = art.spuLoop > art.spuStart ? art.spuLoop - art.spuStart : 0;
+      if (static_cast<std::size_t>(loopDelta) >= slot.extent) loopDelta = 0;
+      art.spuStart = found->second;
+      art.spuLoop = found->second + loopDelta;
+    } else {
+      art.spuStart = fitted.spuDest;
+      art.spuLoop = fitted.spuDest;
+    }
+    // AN OCTAVE COPY NAMES ITS BASE ROW BY INDEX; the base row may have been dropped, so follow it
+    // through the same replacement map rather than leaving a dangling index.
+    if (art.octaveCopyOf >= 0 && static_cast<std::size_t>(art.octaveCopyOf) < artCount) {
+      const int base = replacement[static_cast<std::size_t>(art.octaveCopyOf)];
+      const int newBase =
+          base >= 0 ? oldToNew[static_cast<std::size_t>(base)] : -1;
+      art.octaveCopyOf = static_cast<std::int16_t>(newBase);
+    }
+    if (art.percussionIndex >= 0) {
+      if (fitted.percussionRows == 0) fitted.percussionFirstRow = fitted.articulations.size();
+      ++fitted.percussionRows;
+    }
+    fitted.articulations.push_back(art);
+    fitted.articulationNames.push_back(bank.nameForArticulation(oldArt));
+  }
+  fitted.sampleSize = static_cast<std::uint32_t>(fitted.samples.size());
+
+  // ---- 6. THE PROGRAM MAP: EVERY PROGRAM 0..255 SELECTS WHAT IT SELECTED BEFORE, OR THE REPLACEMENT --
+  // A `0xA1` operand is one byte, so 0..255 is the target's whole program space. Keeping the map complete
+  // is what re-points a dropped articulation WITHOUT rewriting the song's bytes: the exported sequence
+  // stays the song, and the fitted bank carries the redirection.
+  fitted.programMap.assign(256, -1);
+  fitted.programMapIsPerSong = false;
+  std::vector<int> inverse(fitted.articulations.size(), -1);
+  for (int program = 0; program < 256; ++program) {
+    const std::size_t oldArt = bank.articulationForProgram(program);
+    if (oldArt >= artCount) continue;
+    const int viaReplacement = replacement[oldArt];
+    if (viaReplacement < 0) continue;
+    const int newIndex = oldToNew[static_cast<std::size_t>(viaReplacement)];
+    if (newIndex < 0) continue;
+    fitted.programMap[static_cast<std::size_t>(program)] = newIndex;
+    if (inverse[static_cast<std::size_t>(newIndex)] < 0) {
+      inverse[static_cast<std::size_t>(newIndex)] = program;
+    }
+  }
+  for (const int program : usedPrograms) {
+    if (program < 0 || program > 255) continue;
+    const std::size_t oldArt = bank.articulationForProgram(program);
+    if (oldArt >= artCount || keep[oldArt]) continue;  // this program's articulation survived whole
+    const int viaReplacement = replacement[oldArt];
+    if (viaReplacement < 0) continue;
+    const int newIndex = oldToNew[static_cast<std::size_t>(viaReplacement)];
+    if (newIndex < 0) continue;
+    ++report.programsRemapped;
+    report.droppedPrograms.emplace_back(program, newIndex);
+  }
+
+  // ---- 7. THE LEDGER LINES THE EXPORT DIALOG SHOWS ------------------------------------------------
+  report.sampleBytesAfter = fitted.samples.size();
+  report.artsAfter = fitted.articulations.size();
+  const auto line = [&report](std::string text) {
+    report.diagnostics.push_back(std::move(text));
+  };
+  if (report.trimmed() || !report.fits()) {
+    line("bank fit: sample section " + std::to_string(report.sampleBytesBefore) + " -> " +
+         std::to_string(report.sampleBytesAfter) + " B against the " +
+         std::to_string(report.sampleBudgetBytes) + "-byte usable profile; articulations " +
+         std::to_string(report.artsBefore) + " -> " + std::to_string(report.artsAfter));
+  }
+  if (report.unusedArticulationsDropped > 0) {
+    line("bank fit: dropped " + std::to_string(report.unusedArticulationsDropped) +
+         " articulation(s) the song's notes never address (no audible change)");
+  }
+  if (report.usedArticulationsDropped > 0) {
+    line("bank fit: still over budget with the used set, dropped " +
+         std::to_string(report.usedArticulationsDropped) + " least-used articulation(s); " +
+         std::to_string(report.notesRepointed) +
+         " note(s) now sound the nearest kept sample (timbre change) and " +
+         std::to_string(report.programsRemapped) +
+         " program number(s) are re-pointed in the fitted bank");
+  }
+  if (!report.fits() && report.sampleBytesAfter > 0) {
+    line("bank fit: STILL OVER BUDGET: " + std::to_string(report.sampleBytesAfter) + " B > " +
+         std::to_string(report.sampleBudgetBytes) + " B even after keeping " +
+         std::to_string(report.artsAfter) +
+         " articulation(s); this target cannot hold the song's samples");
+  }
+  if (out != nullptr) *out = std::move(report);
+  return fitted;
 }
 
 }  // namespace akseq::play

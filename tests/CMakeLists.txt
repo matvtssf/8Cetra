@@ -104,6 +104,33 @@ target_compile_definitions(ffx_export PRIVATE
 add_test(NAME ffx_export COMMAND ffx_export)
 set_tests_properties(ffx_export PROPERTIES SKIP_RETURN_CODE 3 TIMEOUT 180)
 
+# THE FFX P4/P5 HARDENING GATE (plan 122 §122.4 P4/P5): the ffx -> ff9 24-voice downsizing
+# path with its per-song loss ledger, and the PS2 performance/memory measurement
+# (48 voices / 2 MB / 64 tracks). Fixture-gated on FFXPS2/ and exits 3 (SKIP) without it.
+if(NOT AKSEQ_NO_CHIP)
+  add_executable(ffx_hardening ffx_hardening.cpp)
+  target_link_libraries(ffx_hardening PRIVATE akseq_core)
+  target_compile_options(ffx_hardening PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
+  target_compile_definitions(ffx_hardening PRIVATE
+      "AKSEQ_FFXPS2_DIR=\"${CMAKE_SOURCE_DIR}/FFXPS2\"")
+  add_test(NAME ffx_hardening COMMAND ffx_hardening)
+  set_tests_properties(ffx_hardening PROPERTIES SKIP_RETURN_CODE 3 TIMEOUT 300)
+endif()
+
+# THE FFX P3 EFFECT GATE (plan 122 §122.4 P3 / docs/123 §123.8 item 5): the sustain pedal and the
+# LFO/vibrato family the P2 decoder first consumed-and-dropped, plus the oracle-measured classification
+# of the remaining audible-effect candidates. Fixture-gated on FFXPS2/ and exits 3 (SKIP) without it.
+if(NOT AKSEQ_NO_CHIP)
+  add_executable(ffx_effects ffx_effects.cpp)
+  target_link_libraries(ffx_effects PRIVATE akseq_core)
+  target_compile_options(ffx_effects PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
+  target_compile_definitions(ffx_effects PRIVATE
+      "AKSEQ_FFXPS2_DIR=\"${CMAKE_SOURCE_DIR}/FFXPS2\""
+      "AKSEQ_SPU_TRACE=\"C:/AI_Work/PSF-SPU-Player/source/build/mingw32-release/psf_spu_trace.exe\"")
+  add_test(NAME ffx_effects COMMAND ffx_effects)
+  set_tests_properties(ffx_effects PROPERTIES SKIP_RETURN_CODE 3 TIMEOUT 300)
+endif()
+
 add_executable(unit_checks unit_checks.cpp)
 target_link_libraries(unit_checks PRIVATE akseq_core)
 

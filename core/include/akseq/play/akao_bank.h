@@ -48,6 +48,13 @@
 #include <string_view>
 #include <vector>
 
+// The song model, forward-declared: `fitBankToSampleBudget` rewrites its program changes, and this header
+// must not drag the codec's sequence definition into every play/ consumer (the function's definition in
+// akako_bank.cpp includes the real header).
+namespace akseq::codec::akao {
+struct Sequence;
+}
+
 namespace akseq::play {
 
 struct AkaoArticulation {
@@ -1147,6 +1154,84 @@ struct BankSplice {
 // kept: the export is the sample bank, not a guess at which samples are referenced. Returns an empty bank
 // when `programs` is 0 or exceeds the host table size.
 [[nodiscard]] AkaoBank compactBankForExport(const AkaoBank& bank, std::size_t programs);
+
+// =============================================================================
+// FIT A BANK INTO A TARGET'S SAMPLE-RAM BUDGET (plan 122 §122.2.8, the P4 ff9 downsize)
+// =============================================================================
+//
+// THE PROBLEM, measured. An FFX (Square PS2) import carries the song's whole WD sample section: 324 KB
+// to 1,004 KB over the 92-song fixture corpus (median 498 KB). The ff9 target is a PlayStation SPU with
+// a 512 KB ARAM and this plan's usable sample profile is 448 KiB (458,752 B); 24 of the 92 songs are
+// over it, and the ff9 V3_2 collection writer carries every sample byte it is handed, so those exports
+// would need more sample RAM than the target has. The old plan text ("trims the bank to the target's
+// 448 KB profile where necessary") had no implementation; this is that transform.
+//
+// THE POLICY (lossless first, never silent):
+//   1. Walk the SONG (`sequence`) and find the articulation each sounding note actually uses (a track's
+//      `0xA1 ProgramChange` sets its program; a note sounds the program in force, default 0). Keep every
+//      articulation any note addresses.
+//   2. Drop the rest: their samples are not heard by this song, so nothing musical changes. Their bytes
+//      are removed from the rebuilt sample section and the kept samples are re-laid-out contiguously
+//      (16-byte aligned), with each kept articulation's `spuStart`/`spuLoop` re-pointed.
+//   3. If the used set STILL does not fit, drop the least-used articulations (deterministic: usage
+//      ascending, then original index ascending) until it does. Every note that used a dropped
+//      articulation is re-pointed to the nearest kept articulation by index: the fitted bank's
+//      `programMap` carries that redirection (the sequence's own bytes are NOT rewritten, so the export
+//      stays a picture of the song), and the report counts the notes and program numbers whose
+//      articulation -- i.e. timbre -- changed. The loss is named, not hidden.
+//   4. `programMap` is rebuilt for the fitted articulation list so every program 0..255 selects the
+//      articulation it selected before (dropped ones select their replacement), which is what lets a
+//      bank with no explicit map (the FF7 modulo rule) survive a shrink.
+//
+// WHAT THIS IS NOT. It does not decode, re-encode, resample or shorten a sample: the surviving bytes are
+// copied verbatim, so the music keeps its timbre wherever its own samples fit. A single sample that is
+// itself larger than the budget cannot be trimmed by this function; the report says so instead of
+// producing a file that will not load, and the writer refuses the export. A MULTI-SECTION source bank
+// (the FF7 image's two collections, which overlap in SPU RAM) is rebuilt as ONE contiguous section --
+// which is what the V3 collection writer emits -- by copying each kept articulation's bytes out of its
+// own section. The target-aware streamed-sample reserve (the PS1 export's real looping backup-noise
+// sample, docs/94 6D4) is the CALLER's business: it passes an effective budget with that reserve
+// subtracted (psf_writer.cpp does).
+//
+// `report` may be null. Returns the input unchanged (with a report that states the no-op) when the bank
+// has no samples/articulations or the budget is zero.
+struct BankFitReport {
+  std::size_t sampleBudgetBytes = 0;   // the budget the caller supplied
+  std::size_t sampleBytesBefore = 0;   // the bank's sample section as it stands
+  std::size_t sampleBytesAfter = 0;    // the fitted section (<= budget unless the report says otherwise)
+  std::size_t artsBefore = 0;
+  std::size_t artsAfter = 0;
+  int unusedArticulationsDropped = 0;  // no note in the song addresses them (no audible change)
+  int usedArticulationsDropped = 0;    // least-used rows dropped because the used set did not fit
+  int notesRepointed = 0;              // notes whose sounding articulation became the nearest kept one
+  int programsRemapped = 0;            // distinct program numbers whose articulation changed
+  // The largest single sample the fitted bank still carries (16-byte aligned as the collection writes
+  // it). When `fits()` is false this is usually the reason: one sample larger than the whole profile
+  // cannot be made to fit by this function, and a writer must refuse rather than emit a file that cannot
+  // load on the target.
+  std::size_t largestKeptSampleBytes = 0;
+  std::vector<std::pair<int, int>> droppedPrograms;  // (old program, fitted articulation index it now selects)
+  std::vector<std::string> diagnostics;  // printable, untranslated ledger lines (empty on a no-op)
+  [[nodiscard]] bool trimmed() const noexcept {
+    return sampleBytesAfter < sampleBytesBefore || artsAfter < artsBefore;
+  }
+  [[nodiscard]] bool fits() const noexcept {
+    return sampleBytesAfter <= sampleBudgetBytes && sampleBytesAfter != 0;
+  }
+};
+
+// Trim `bank` to fit `sampleBudgetBytes`, re-pointing the articulations in the fitted copy through its
+// rebuilt program map. Deterministic: the same input always produces the same fitted bank and report.
+//
+// `sequence` is read, never modified (a null sequence is refused by the caller before this point).
+[[nodiscard]] AkaoBank fitBankToSampleBudget(const AkaoBank& bank,
+                                             const codec::akao::Sequence& sequence,
+                                             std::size_t sampleBudgetBytes,
+                                             BankFitReport* report = nullptr);
+
+// The plan's usable ff9 sample profile (plan 122 §122.2.8): 448 KiB of the SPU's 512 KiB ARAM, leaving
+// the driver's own work area/reserve. Named here so the writer and its tests cannot drift from the plan.
+inline constexpr std::size_t kFf9UsableSampleBudgetBytes = 448u * 1024u;
 
 // The 12-entry base-pitch table a record carries, for an articulation whose natural rate is
 // `unityKey` plus `fineTuneCents`. Measured against the driver's own records: the driver plays key K

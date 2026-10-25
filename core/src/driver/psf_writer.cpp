@@ -2,6 +2,7 @@
 #include "akseq/driver/psf_writer.h"
 
 #include "akseq/codec/akao/akao_ff8_import.h"
+#include "akseq/play/streamed_sample_animation.h"
 #include "akseq/psf/psf_file.h"
 
 #include <algorithm>
@@ -84,9 +85,71 @@ base::Result<PsfWriteResult> writePsf(const PsfWriteRequest& request) {
   if (request.outputPath.empty()) return fail(Code::Io, "writePsf: no output path");
   if (request.song.sequence == nullptr) return fail(Code::UnsupportedValue, "writePsf: no song");
 
-  auto encoded = request.driver->encode(request.song);
+  // =============================================================================================
+  // THE ff9 TARGET'S USABLE SAMPLE PROFILE (plan 122 §122.2.8; P4's bank trim)
+  // =============================================================================================
+  //
+  // The plan's downsize row says an FFX -> ff9 export "trims the bank to the target's 448 KB profile
+  // where necessary, and emits a loss ledger". Measured before this existed: 24 of the 92 FFX songs
+  // carry a WD bank over 448 KiB (max 980 KiB), and the V3_2 collection writer carries every byte it is
+  // handed, so those exports needed more sample RAM than the target has -- and 10 of them could not even
+  // be re-read because the PSF1 program outgrew this project's decompressor bound. This is that trim,
+  // applied only to the ff9 target (ffx/PSF2 has 2 MB and every other target is untouched): a local copy
+  // of the bank is fitted to the profile, the SONG model is read (never rewritten) so the fitted bank can
+  // re-point the programs whose articulation was dropped, and the fit's ledger lines travel to the
+  // export report.
+  //
+  // The target-aware streamed sample is part of the same budget: the ff9 driver adds the real looping
+  // backup-noise sample INSIDE `encode()` (docs/94 6D4), after this fit, so its bytes are reserved out of
+  // the 448 KiB before the bank is fitted.
+  OutputRequest effective = request.song;
+  play::AkaoBank fittedBank;
+  std::vector<std::string> fitLines;
+  if (request.driver->id() == "ff9" && effective.bank != nullptr) {
+    const play::AkaoBank& sourceBank = *effective.bank;
+    std::size_t budget = play::kFf9UsableSampleBudgetBytes;
+    if (!sourceBank.streamedSamples.empty()) {
+      const play::StreamedSampleExportPlan plan = play::buildStreamedSampleExportPlan(
+          sourceBank, play::StreamedSampleExportTarget::PlayStation1);
+      budget = plan.cost.addedSampleBytes >= budget ? 0 : budget - plan.cost.addedSampleBytes;
+      if (plan.cost.addedSampleBytes > 0) {
+        fitLines.push_back("bank fit: reserved " + std::to_string(plan.cost.addedSampleBytes) +
+                           " B of the " + std::to_string(play::kFf9UsableSampleBudgetBytes) +
+                           "-byte ff9 profile for the target-aware streamed sample");
+      }
+    }
+    if (sourceBank.samples.size() > budget) {
+      play::BankFitReport fit;
+      fittedBank = play::fitBankToSampleBudget(sourceBank, *effective.sequence, budget, &fit);
+      effective.bank = &fittedBank;
+      fitLines.insert(fitLines.begin(), fit.diagnostics.begin(), fit.diagnostics.end());
+      if (!fit.fits()) {
+        // A FIT THAT STILL DOES NOT FIT MUST FAIL THE EXPORT, not hand the user a file the target cannot
+        // load -- the same precedent as the PS1->SNES transcode ("a transcode that cannot be done FAILS
+        // the export with its reason"). The ledger lines and the size that blocks it travel with the
+        // error, so the dialog can say which sample is the problem.
+        PsfWriteResult refused;
+        refused.report.diagnostics = fitLines;
+        const std::string reason =
+            "ff9 bank fit: this song's samples cannot fit the target's " + std::to_string(budget) +
+            "-byte usable sample profile: the fitted bank still needs " +
+            std::to_string(fit.sampleBytesAfter) + " B (largest surviving sample " +
+            std::to_string(fit.largestKeptSampleBytes) + " B) even after keeping " +
+            std::to_string(fit.artsAfter) +
+            " articulation(s); the export was NOT written because it could not load on the target";
+        refused.report.diagnostics.push_back(reason);
+        return Result<PsfWriteResult>{std::move(refused),
+                                      Error{Code::UnsupportedValue, reason}};
+      }
+    }
+  }
+
+  auto encoded = request.driver->encode(effective);
   if (!encoded.ok()) return Result<PsfWriteResult>{PsfWriteResult{}, encoded.error};
   OutputResult& output = encoded.value;
+  // THE FIT LEDGER IS PART OF THE EXPORT REPORT, not a log: the export dialog shows what the target made
+  // the song give up (plan 122 §122.4 P4's "per-song ledgers").
+  output.report.diagnostics.insert(output.report.diagnostics.end(), fitLines.begin(), fitLines.end());
   if (output.bytes.empty()) {
     return fail(Code::CorruptHeader, "writePsf: the driver produced no bytes");
   }
