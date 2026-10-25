@@ -299,7 +299,7 @@ void registerOptions(QCommandLineParser& parser, CommandLineOptions& opts) {
   parser.addOption(opts.trackOption);
   opts.railOption = QCommandLineOption(QStringLiteral("rail"),
                                 QStringLiteral("Select a 1-based rail tab (1 Song List, 2 Info, 3 Instruments, "
-                                               "4 Samples, 5 Sequencer, 6 Tracker, 7 MML, 8 Sustain)."),
+                                               "4 Samples, 5 Sequencer, 6 Tracker, 7 MML)."),
                                 QStringLiteral("n"));
   parser.addOption(opts.railOption);
   opts.rackTabOption = QCommandLineOption(

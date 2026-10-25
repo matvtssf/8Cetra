@@ -24,4 +24,7 @@ else()
 endif()
 
 add_test(NAME update_logic COMMAND akseq_update_tests)
-set_tests_properties(update_logic PROPERTIES TIMEOUT 120)
+# MEASURED at 91 s when another agent's build shared the machine; a timeout that tight turns machine load into a
+# test failure. The test itself performs real folder swaps and archive work, so give it the same 300 s bound the
+# long decoder tests use.
+set_tests_properties(update_logic PROPERTIES TIMEOUT 300)

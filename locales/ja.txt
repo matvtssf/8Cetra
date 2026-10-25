@@ -1198,6 +1198,9 @@ effect.switch.noise.name = ノイズ
 effect.switch.noise.explain = ピッチのある波形をチップのノイズ発生器に置き換えます。打楽器や効果音に使います。
 effect.switch.reverbDepth.name = リバーブ深度
 effect.switch.reverbDepth.explain = リバーブユニットをオンにし、そのトラックをどれだけ深く送るかを設定します。残響はその送りの減衰です。
+
+effect.switch.sustain.name = サステイン
+effect.switch.sustain.explain = 曲のサステインペダルをドライバーの記述どおりに扱います（FFX 0x3C、このモデルでは SustainPedal イベント。MIDI CC64 もここに入ります）。ON ではペダルを踏んでいる間にノートオフした音をペダルを戻すまで保持し、OFF はペダルを戻した状態です。中央線より上をクリックすると DOWN、下をクリックすると UP のノードを追加します。
 effect.edit.programOverlay = オーバーレイ プログラム
 effect.node.crossfadeArm.name = クロスフェード (オーバーレイ音源オン)
 effect.node.crossfadeArm.explain = トラックに2つ目のチップ音源を開きます。2つのプログラム番号 (プライマリ音源の音色とオーバーレイ音源の音色) を持ち、繰り返されるノートがどのサンプルを鳴らすかを決めます。
@@ -1936,13 +1939,3 @@ hexdoc.cart.romSramCoprocessor = ROM + SRAM + コプロセッサ（0x03）
 hexdoc.cart.romRamCoprocessor = ROM + RAM + コプロセッサ（0x05）
 hexdoc.cart.unknown = カートリッジ種別 {code}（一般的な組み合わせではありません）
 
-# THE SUSTAIN TAB (the user, 2026-10-24): the driver's sustain pedal as its own view, with a per-song
-# On/Off switch.
-app.tab.sustain = サステイン
-app.tab.sustain.hint = サステインペダル: ドライバーのペダルを再生するか、各音をナチュラルに離す
-sustain.title = サステインペダル
-sustain.explain = FFX ドライバーにはトラックごとのサステインペダル（0x3C）があり、この曲では SustainPedal イベントとして保持されています。ON ではドライバーどおりに再生し、ペダルを踏んでいる間に離した音はペダルを戻すまで鳴り続けます。OFF ではペダルを無視し、各音は自身のノートオフで離れます。MIDI を取り込むと CC64 が同じイベントに対応します。
-sustain.on = サステイン: ON（記述どおりにペダルを再生）
-sustain.off = サステイン: OFF（各音をノートオフで離す）
-sustain.status.events = この曲にはサステインペダルイベントが %1 個あります（ダウン %2、アップ %3）。
-sustain.status.none = この曲にはサステインペダルイベントがないため、このスイッチは効果を持ちません。

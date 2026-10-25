@@ -2214,13 +2214,14 @@ table is carried in `core/include/akseq/codec/ps2/square_ps2_reverb.h`; the impo
 reverb dialog name the song's room. `spu_reverb` is 159/159.
 
 **FFX sustain as a model event + the Sustain tab (2026-10-24, next round):** the pedal is no
-longer baked into note durations; it is a model event (0xE0 `SustainPedal`, FFX writer maps it back to
+longer baked into note durations; it is a model event (0xFB `SustainPedal`, FFX writer maps it back to
 the driver's 0x3C) and the Player holds a note-off that lands under the pedal until the pedal-up
-(`PlayerOptions::sustainEnabled`, live `Player::setSustainEnabled`). The measured ledger is unchanged
-(524 sites / 1,086 deferred / 1,480 model notes; 102 alone 176 sites) and ffx_import/ffx_effects/
-ffx_export are 69/56/35 green. There is a new rail tab (8th, `--rail 8`) with the song's pedal count and
-one On/Off switch (ON = play the pedal as written, OFF = release every note at its note-off); the screens
-were looked at in both states. A first attempt that rebuilt the Player from the toggle WEDGED the window
+(`PlayerOptions::sustainEnabled`). The measured ledger is unchanged (524 sites / 1,086 deferred / 1,480
+model notes; 102 alone 176 sites) and ffx_import/ffx_effects/ffx_export are 69/60/35 green. The tab is in
+the EFFECT RACK with all the other effect tabs (the user's correction: it must not be a sidebar rail tab):
+`EffectKind::Sustain` is a switch page like Echo/Reverb, so the rack Main page shows `Sustain 88 pts` for
+102 track 1 and the tab strip reads Main | Tempo | Markers | Volume | Reverb | Sustain, with the pedal
+ON/OFF lane and switch page inside; screenshots looked at on 102 track 1. A first attempt that rebuilt the Player from the toggle WEDGED the window
 when the click came through the in-app MCP seam; the render-time hold replaced it, verified live (toggle
 while playing, app still answers, audio continues). MIDI CC64 is the documented lane this feeds.
 
