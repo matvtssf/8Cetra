@@ -29,7 +29,6 @@
 // runs fixture-free and prints the oracle numbers the docs cite (scratch/ps2/effects/*.jsonl).
 #include "akseq/codec/ps2/square_ps2_export.h"
 #include "akseq/codec/ps2/square_ps2_import.h"
-#include "akseq/edit/effect_lanes.h"
 #include "akseq/play/akao_bank.h"
 #include "akseq/play/player.h"
 #include "akseq/psf/psf_file.h"
@@ -202,7 +201,7 @@ std::vector<NoteView> notesOfTrack(const codec::akao::Sequence& sequence, int tr
 }
 
 void sustainSuite(const fs::path& dir) {
-  // THE PEDAL IS A MODEL EVENT NOW (0xFB SustainPedal, the effect rack's Sustain tab), not a baked note duration: the import keeps
+  // THE PEDAL IS A MODEL EVENT NOW (0xE0 SustainPedal), not a baked note duration: the import keeps
   // the source's own note lengths and `play::Player` moves the release of a note whose note-off lands
   // under the pedal to the pedal-up tick (`PlayerOptions::sustainEnabled`, the Sustain tab's switch).
   // So this suite now checks BOTH halves: the model carries the measured pedal sites, and the Player
@@ -293,46 +292,6 @@ void sustainSuite(const fs::path& dir) {
   std::printf("  212 sustain deferred note-offs: ON=%u OFF=%u\n", aurOn, aurOff);
   check(aurOn >= 20 && aurOff == 0,
         "212: the Player defers with sustain ON and schedules source lengths with it OFF");
-
-  // THE EFFECT RACK'S SUSTAIN TAB: the pedal is an EffectKind now, not just a playback flag, so the
-  // rack must SEE it (row `inUse`, ON state) and the lane must carry one point per model event. This is
-  // what puts the tab in the effect pane beside Volume/Reverb and draws the ON/OFF envelope.
-  {
-    using akseq::edit::EffectKind;
-    int pedalEvents = 0;
-    int lastPedalOperand = -1;
-    for (const auto& event : zanarkand.value.sequence.tracks[1].events) {
-      if (codec::akao::isSustainPedalEvent(event)) {
-        ++pedalEvents;
-        lastPedalOperand = event.operand;
-      }
-    }
-    check(pedalEvents > 0, "102 track 1 carries the pedal as model events (got " +
-                               std::to_string(pedalEvents) + ")");
-    const auto rack = akseq::edit::effectRack(zanarkand.value.sequence, 1, nullptr);
-    bool sustainRowInUse = false;
-    bool sustainRowOn = false;
-    for (const auto& row : rack) {
-      if (row.kind == EffectKind::Sustain) {
-        sustainRowInUse = row.inUse;
-        sustainRowOn = row.on;
-      }
-    }
-    check(sustainRowInUse, "the effect rack marks the Sustain tab in use for a pedal track");
-    check(sustainRowOn == (lastPedalOperand != 0),
-          "and reports the pedal's END state from the model's last event (" +
-              std::string(lastPedalOperand != 0 ? "ON" : "OFF") + ")");
-    const auto lanes = akseq::edit::effectLanes(zanarkand.value.sequence, 1, nullptr);
-    int sustainPoints = -1;
-    for (const auto& lane : lanes) {
-      if (lane.kind == EffectKind::Sustain) sustainPoints = static_cast<int>(lane.points.size());
-    }
-    std::printf("  102 track 1 sustain: %d model events, lane points %d\n", pedalEvents,
-                sustainPoints);
-    check(sustainPoints == pedalEvents,
-          "the Sustain lane draws exactly one point per model pedal event (" +
-              std::to_string(sustainPoints) + " vs " + std::to_string(pedalEvents) + ")");
-  }
 }
 
 // ---- [2][3] LFO mapping --------------------------------------------------------------------------

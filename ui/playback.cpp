@@ -1401,9 +1401,10 @@ bool Playback::load(const akseq::codec::akao::Sequence& seq, const std::vector<s
   // (cec3e48's rule) — an FFX import runs the SPU2 per-core reverb with the driver's
   // measured area window, not the PS1 preset unit. PS1 sources keep SpuReverb.
   options.useSpu2Reverb = (playbackSourceDriverId_ == "ffx");
-  // THE SUSTAIN PEDAL (model 0xFB SustainPedal, edited in the effect rack's Sustain tab). The Player
-  // moves a note-off that lands under the pedal to the pedal-up tick at cue-build time; the option is
-  // on by default and exists so a check can prove the flag changes the schedule (ffx_effects does).
+  // THE SUSTAIN TAB'S SWITCH. The model carries the pedal as 0xE0 events; the Player moves a note-off
+  // that lands under the pedal to the pedal-up tick at cue-build time, so this option decides the
+  // schedule and the switch is applied by reloading the Player (the shell's onSustainToggled).
+  options.sustainEnabled = sustainEnabled_;
   // PER-NOTE VELOCITY LANE (user directive 2026-10-24): "Velocity should be
   // limited to the Impulse Tracker and the FF10 output drivers (all other
   // drivers will merge it into the volume/expression levels)." The lane is a

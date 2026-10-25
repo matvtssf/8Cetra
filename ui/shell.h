@@ -1587,6 +1587,18 @@ class MainWindow : public QMainWindow {
   QString songFolderFilePath_;
   std::filesystem::path songFolder_;
   int railIndex_ = 4;  // Sequencer tab is default (SongList=0, Info=1 | Instruments=2, Samples=3 | Sequencer=4, Tracker=5, MML=6)
+  // THE SUSTAIN TAB (the user, 2026-10-24): a per-song On/Off switch for the driver's sustain pedal.
+  // The model carries the pedal as its own event (0xE0 SustainPedal; FFX's 0x3C; MIDI CC64 later), and
+  // the switch decides whether the Player honours it - On moves a note-off under the pedal to the
+  // pedal-up tick, Off releases every note at its own note-off. Per song: a load resets it to On.
+  QWidget* sustainPage_ = nullptr;
+  QToolButton* sustainToggle_ = nullptr;
+  QLabel* sustainStatus_ = nullptr;
+  bool sustainEnabled_ = true;
+  int sustainPageIndex_ = -1;
+  QWidget* buildSustainPage();
+  void refreshSustainPane();
+  void onSustainToggled(bool enabled);
   int snapMode_ = 0;
   // THE SESSION'S HARDWARE PROFILE VIEW (the user, 2026-10-22): set when a song's SOURCE names one
   // (an FFX/PS2 import carries kPs2Profile — it plays on 48 voices/2 MB, not on the export target's

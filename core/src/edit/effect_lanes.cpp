@@ -111,8 +111,6 @@ const char* effectKindName(EffectKind kind, EffectNameFamily family) {
       return "PMOD";
     case EffectKind::Noise:
       return "Noise";
-    case EffectKind::Sustain:
-      return "Sustain";
     case EffectKind::Count:
       break;
   }
@@ -210,8 +208,6 @@ std::vector<EffectLane> effectLanes(const Sequence& sequence, std::uint8_t track
   pitchMod.kind = EffectKind::PitchMod;
   EffectLane noise;
   noise.kind = EffectKind::Noise;
-  EffectLane sustain;
-  sustain.kind = EffectKind::Sustain;
 
   bool havePan = false;
   bool haveVibrato = false;
@@ -226,7 +222,6 @@ std::vector<EffectLane> effectLanes(const Sequence& sequence, std::uint8_t track
   bool haveCrossfade = false;
   bool havePitchMod = false;
   bool haveNoise = false;
-  bool haveSustain = false;
 
   // The values in force, so a fade knows where it starts.
   int panValue = 64;        // centred, the driver's own default
@@ -390,15 +385,6 @@ std::vector<EffectLane> effectLanes(const Sequence& sequence, std::uint8_t track
       // docs/31 §31.2 records that a stock FF7 song carries one per track). So the lane is the same step shape
       // Slur and Legato draw, and the width of the OFF stretch before the first command is the view's faded
       // line - no invented points.
-      // THE SUSTAIN PEDAL (the model's 0xFB SustainPedal; FFX driver 0x3C): a two-state step like the
-      // echo switch above. Operand 1 = down, 0 = up; the view draws the OFF stretch before the first
-      // command as the faded off line, so no invented points.
-      case akseq::codec::akao::kSustainPedalOpcode: {
-        const int pedal = e.operand != 0 ? 1 : 0;
-        addPoint(sustain.points, e, e.tick, pedal, pedal);
-        haveSustain = true;
-        break;
-      }
       case 0xC2:  // Per-track send ON / echo-on (EON set)
         addPoint(reverb.points, e, e.tick, 1, 1);
         haveReverb = true;
@@ -702,7 +688,6 @@ std::vector<EffectLane> effectLanes(const Sequence& sequence, std::uint8_t track
   if (haveCrossfade) lanes.push_back(std::move(crossfade));
   if (havePitchMod) lanes.push_back(std::move(pitchMod));
   if (haveNoise) lanes.push_back(std::move(noise));
-  if (haveSustain) lanes.push_back(std::move(sustain));
 
   for (auto& lane : lanes) {
     std::stable_sort(lane.points.begin(), lane.points.end(),
@@ -803,7 +788,7 @@ std::vector<EffectRackEntry> effectRack(const Sequence& sequence, std::uint8_t t
                               EffectKind::Slur,         EffectKind::Legato,
                               EffectKind::PitchWheel,   EffectKind::Sustaining,
                               EffectKind::Crossfade,    EffectKind::PitchMod,
-                              EffectKind::Noise,        EffectKind::Sustain};
+                              EffectKind::Noise};
 
   bool panSeen = false;
   bool vibratoOn = false;
@@ -832,8 +817,6 @@ std::vector<EffectRackEntry> effectRack(const Sequence& sequence, std::uint8_t t
   bool pitchModOn = false;
   bool noiseSeen = false;
   bool noiseOn = false;
-  bool sustainSeen = false;
-  bool sustainOn = false;
   if (track < sequence.tracks.size()) {
     for (const Event& e : sequence.tracks[track].events) {
       switch (e.opcode) {
@@ -864,10 +847,6 @@ std::vector<EffectRackEntry> effectRack(const Sequence& sequence, std::uint8_t t
         case 0xBA:
           tremoloOn = false;
           tremoloSeen = true;
-          break;
-        case akseq::codec::akao::kSustainPedalOpcode:
-          sustainSeen = true;
-          sustainOn = e.operand != 0;
           break;
         case 0xC2:
           reverbOn = true;
@@ -1081,10 +1060,6 @@ std::vector<EffectRackEntry> effectRack(const Sequence& sequence, std::uint8_t t
         row.inUse = noiseSeen;
         row.on = noiseOn;
         break;
-      case EffectKind::Sustain:
-        row.inUse = sustainSeen;
-        row.on = sustainOn;
-        break;
       case EffectKind::Count:
         break;
     }
@@ -1180,11 +1155,6 @@ std::vector<EffectEvent> effectOnEvents(EffectKind kind, int program) {
       // - and no operand in the format either.
       events.push_back(EffectEvent{0xC6, {0, 0, 0}, 0, "PitchModOn"});
       break;
-    case EffectKind::Sustain:
-      // The pedal needs only the byte: 1 = down. It is the model's own 0xFB event, so the FFX writer
-      // maps it back to the driver's 0x3C and a MIDI CC64 lane can feed the same event.
-      events.push_back(EffectEvent{akseq::codec::akao::kSustainPedalOpcode, {1, 0, 0}, 1, "SustainPedal"});
-      break;
     case EffectKind::Noise:
       // BOTH, for the reason reverb's on-event carries a depth: the switch alone can be inaudible. NON
       // routes the chip's generator into the voice, but the generator's rate is 0xAC's operand, and the
@@ -1237,9 +1207,6 @@ std::vector<EffectEvent> effectOffEvents(EffectKind kind, int program) {
       break;
     case EffectKind::PitchMod:
       events.push_back(EffectEvent{0xC7, {0, 0, 0}, 0, "PitchModOff"});
-      break;
-    case EffectKind::Sustain:
-      events.push_back(EffectEvent{akseq::codec::akao::kSustainPedalOpcode, {0, 0, 0}, 1, "SustainPedal"});
       break;
     case EffectKind::Noise:
       // The clock register is left alone: it is chip-wide and switching one voice out of noise has no

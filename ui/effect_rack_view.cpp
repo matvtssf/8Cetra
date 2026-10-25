@@ -499,7 +499,6 @@ namespace switch_info {
     case EffectKind::PitchMod: return "pitchMod";
     case EffectKind::Noise: return "noise";
     case EffectKind::ReverbDepth: return "reverbDepth";
-    case EffectKind::Sustain: return "sustain";
     default: return "unknown";
   }
 }
@@ -724,25 +723,6 @@ class SwitchInfoPanel : public QWidget {
         }
         p.setPen(QPen(c, 1.2));
         p.drawPath(noise);
-        break;
-      }
-      case EffectKind::Sustain: {
-        // THE PEDAL IS A TWO-STATE STEP: down while the pedal is held, up when it is released. Drawn like
-        // the other switch pages, with the pedal's plate at the foot so the diagram names the control.
-        const double x0 = plot.left() + 8;
-        const double xMid = plot.center().x();
-        const double x1 = plot.right() - 8;
-        const double yDown = plot.top() + 4;
-        const double yUp = plot.bottom() - 3;
-        p.setPen(QPen(c, 2.0));
-        p.drawLine(QPointF(x0, yUp), QPointF(xMid, yUp));
-        p.drawLine(QPointF(xMid, yUp), QPointF(xMid, yDown));
-        p.drawLine(QPointF(xMid, yDown), QPointF(x1, yDown));
-        // the pedal plate under the step
-        QRectF pedal(xMid - plot.width() * 0.10, plot.bottom() - 10, plot.width() * 0.20, 6);
-        p.setBrush(QColor(c.red(), c.green(), c.blue(), 60));
-        p.setPen(Qt::NoPen);
-        p.drawRoundedRect(pedal, 2.0, 2.0);
         break;
       }
       case EffectKind::ReverbDepth: {
@@ -3783,10 +3763,6 @@ void LaneCanvas::insertNodeAt(int tick, int val) {
     edit.opcode = 0xB9;
     edit.operands = {static_cast<std::uint8_t>(std::clamp(val, 0, 127))};
     edit.mnemonic = "TremoloDepth";
-  } else if (kind_ == EffectKind::Sustain) {
-    edit.opcode = akseq::codec::akao::kSustainPedalOpcode;
-    edit.operands = {static_cast<std::uint8_t>(val > 0 ? 1 : 0)};
-    edit.mnemonic = "SustainPedal";
   } else if (kind_ == EffectKind::Noise) {
     edit.opcode = 0xAC;
     edit.operands = {static_cast<std::uint8_t>(std::clamp(val, 0, 127))};
@@ -4648,7 +4624,6 @@ class AddEffectDialog : public QDialog {
     }
     candidates.push_back(EffectKind::Adsr);
     candidates.push_back(EffectKind::Noise);
-    candidates.push_back(EffectKind::Sustain);
     candidates.push_back(EffectKind::Slur);
     candidates.push_back(EffectKind::Legato);
 

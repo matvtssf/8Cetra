@@ -298,9 +298,8 @@ struct PlayerOptions {
   // HONOUR THE SUSTAIN PEDAL (the model's 0xE0 SustainPedal event; the FFX driver's per-track 0x3C,
   // and MIDI CC64 when that import lands). True by default: a note-off that lands while the pedal is
   // down is released at the pedal-up tick when the cues are built - the timing the FFX import used to
-  // bake into note durations. The pedal itself is EDITED in the effect rack's Sustain tab (the model's
-  // 0xFB SustainPedal events); this flag is the player-side gate, on by default, and exists so a check
-  // can prove OFF is the dry performance (source note lengths) rather than a mute.
+  // bake into note durations. The Sustain tab turns this off per song, which is the same flag: the
+  // model keeps its source note lengths either way, so OFF is the dry performance, not a mute.
   bool sustainEnabled = true;
   // PER-NOTE VELOCITY AS ITS OWN GAIN LANE (2026-10-24, user directive):
   // "Velocity should be limited to the Impulse Tracker and the FF10 output
@@ -529,9 +528,9 @@ class Player {
   [[nodiscard]] std::uint32_t sustainDeferredOffs() const noexcept {
     return sustainDeferredOffs_;
   }
-  // THE SUSTAIN GATE AT RENDER TIME. Held voices are tracked here, so turning this off releases the
-  // notes the pedal was holding and every later note-off applies at its own frame. No rebuild involved.
-  // The user-facing switch is the effect rack's Sustain page, whose ON/OFF nodes are the pedal events.
+  // THE SUSTAIN SWITCH AT RENDER TIME (the Sustain tab). Unlike the cue-built remap, held voices are
+  // tracked here, so the switch is LIVE: turning it off releases the notes the pedal was holding and
+  // every later note-off applies at its own frame. No Player rebuild is involved.
   void setSustainEnabled(bool enabled) noexcept { sustainEnabled_ = enabled; }
   // The policy this Player is running, so a caller can say which mode the meters reflect.
   [[nodiscard]] config::ChannelAllocation allocationPolicy() const noexcept { return allocationPolicy_; }

@@ -371,10 +371,9 @@ sites, and 102 In Zanarkand alone has 176 (88 down / 88 up on tracks 1-2; the fi
 **Why the model needed a new event.** Until now the FFX import BAKED the pedal into note durations (the
 P3 law: a note-off under the pedal is deferred to the pedal-up). That reproduced the driver's audio but
 threw the information away - the pedal could not be shown, switched, exported back, or fed by MIDI. The
-model now carries the pedal itself: opcode `0xFB` (NOT `0x3C`, which is a note byte in the AKAO model,
-and not `0xE0`, which the shell's add-effect list already writes for its Volume insert; the FFX writer maps
-`0xFB` back to the driver's `0x3C`, and an AKAO encoder must drop it by name because AKAO has no pedal
-opcode). Operand 1 = down / 0 = up, category Control,
+model now carries the pedal itself: opcode `0xE0` in the empty `0xE0..0xE7` group (NOT `0x3C`, which is a
+note byte in the AKAO model; the FFX writer maps `0xE0` back to the driver's `0x3C`, and an AKAO encoder
+must drop it by name because AKAO has no pedal opcode). Operand 1 = down / 0 = up, category Control,
 mnemonic `SustainPedal`, constant + helper in `akao_seq.h`.
 
 **Playback.** `play::Player` carries the pedal as a cue (`CueKind::SustainPedal`, ordered BEFORE the note
@@ -387,28 +386,20 @@ was MEASURED to wedge the window (Responding=false, every later MCP call timing 
 replaced it. `Player::sustainDeferredOffs()` reports how many note-offs the pedal held, which is the
 check's observable.
 
-**The tab lives in the EFFECT RACK, with all the other effect tabs** (the user's correction, 2026-10-24:
-"why did you think making a sustain tab in the sidebar was what I meant? I wanted the sustain tab in the
-EFFECT pane with ALL the other tabs"). The pedal is `EffectKind::Sustain` in `core/edit/effect_lanes`: a
-SWITCH page exactly like the Echo/Reverb tab, so the rack's Main page gains a Sustain lane (one point per
-model event, ON/OFF step shape) and the tab strip gains **Sustain** beside Volume/Reverb with its own ON/OFF
-lane and switch page (pedal diagram, explanation, ON/OFF state) in both locales; "Add Effect" offers
-Sustain too, so a track with no pedal can be given one. Verified by screenshot on 102 track 1: Main shows
-`Sustain 88 pts` and the tab strip is `Main | Tempo | Markers | Volume | Reverb | Sustain`, and the Sustain
-page shows the pedal lane with its ON stretches and OFF gaps. `ffx_effects` asserts the rack row is `inUse`,
-the end state equals the model's last event, and the lane has one point per event (60/60).
+**The tab.** A new rail tab (8th, `--rail 8`; rail icon is a drawn pedal) with: the measured event count
+for the loaded song ("This song carries 176 sustain-pedal events (88 down, 88 up)"), a one-line
+explanation, and one On/Off switch: ON plays the pedal as the driver wrote it, OFF releases every note at
+its own note-off. A song with no pedal events says so instead of pretending the switch does something.
+The dialog strings are in both locales.
 
 **The import/export round trip.** The importer emits the event at the source tick and keeps the source's
 own note lengths (the measured ledger still counts 524 sites / 1,086 deferred note-offs / 1,480 model
-notes); the FFX writer maps `0xFB` back to `0x3C` at the same tick. `ffx_import` 69/69, `ffx_effects`
-60/60 (pedal sites, note durations, Player hold ON=44 vs OFF=0 in the first 6 s of 102, the effect rack's
-Sustain row/lane), `ffx_export` 35/35 (the pedal bytes survive import -> export -> re-import).
+notes); the FFX writer maps `0xE0` back to `0x3C` at the same tick. `ffx_import` 69/69, `ffx_effects`
+56/56 (pedal sites, note durations, Player hold ON=44 vs OFF=0 in the first 6 s of 102, live-switch
+groundwork), `ffx_export` 35/35 (the pedal bytes survive import -> export -> re-import).
 
-**MIDI.** A MIDI importer landed in a parallel round (docs/143) and currently BAKES CC64 into note
-durations, the way the FFX import used to. The Sustain lane is the model path it should feed instead
-(CC64 -> the same `0xFB` SustainPedal events at the CC's own tick), after which the Player, the rack page
-and the FFX writer work unchanged; switching the MIDI importer over is recorded here as the remaining
-follow-up rather than claimed.
+**MIDI.** No MIDI importer exists yet; this section is the lane it will feed: CC64 -> the same `0xE0`
+SustainPedal events, at the CC's own tick. The Player, the tab and the FFX writer then work unchanged.
 
 ## 144.13 The Song List preview was half-stereo: the sandbox Player was missing the source material flags
 

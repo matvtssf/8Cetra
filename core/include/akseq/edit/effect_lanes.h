@@ -109,13 +109,6 @@ enum class EffectKind : std::uint8_t {
   // PMOD)"), because fifteen full effect names do not fit the tab strip and this one is an identifier in
   // the format's own vocabulary.
   PitchMod,
-  // THE SUSTAIN PEDAL (model 0xFB SustainPedal; the FFX driver's per-track 0x3C; MIDI CC64 when that
-  // import lands). A SWITCH like the echo/reverb one: the model carries the pedal as its own event, one
-  // operand (1 = down, 0 = up), and this is its canonical tab in the effect rack. The tab exists for a
-  // track that touches the pedal at all; its lane is the ON/OFF step shape and its left pane is the
-  // switch page with the pedal's own explanation. Until 2026-10-24 the pedal was baked into note lengths
-  // by the FFX import, so there was nothing to show here.
-  Sustain,
   // 0xC4 NoiseOn / 0xC5 NoiseOff: the SPU's NON bits (1F801D94h/96h), one per VOICE, set for the TRACK's
   // voice. Also a SWITCH, but one whose pitch is not a per-voice field: 0xAC NoiseClock writes the
   // chip-WIDE generator rate (SPUCNT bits 8..13), so a track turning noise on without a clock gets the
@@ -133,7 +126,7 @@ enum class EffectKind : std::uint8_t {
   return kind == EffectKind::Slur || kind == EffectKind::Legato ||
          kind == EffectKind::SampleOffset || kind == EffectKind::Sustaining ||
          kind == EffectKind::PitchMod || kind == EffectKind::Noise ||
-         kind == EffectKind::ReverbDepth || kind == EffectKind::Sustain;
+         kind == EffectKind::ReverbDepth;
 }
 
 // Whether a lane carries DISCRETE COMMANDS rather than one continuous parameter, so a line joining two
