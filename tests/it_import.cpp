@@ -517,7 +517,195 @@ void testPitchResetsOnNewNote() {
 }
 
 // =====================================================================================================
-// 8. LFOs: vibrato is baked (never armed), the waveform table and the amplitude law are the source's
+// 7b. PITCH BEND DIRECTIONS. ITTECH: "For command Exx, SlideValue = -4*EffectValue; For command Fxx,
+// SlideValue = 4*EffectValue", and one SlideValue unit is 1/768 octave (768 = one octave). The model's
+// positive tuning is sharp, so F must produce a POSITIVE 0xD8 operand and E a NEGATIVE one. The gross path
+// used to feed `down` as positive (the fine path fed it negative), which ran gross E/F slides BACKWARDS - the
+// user's 2026-10-24 "pitch bends seem very wrong". Volume-column pitch slides (105..124) share the bug path.
+// =====================================================================================================
+void testPitchSlideDirections() {
+  akseq::codec::it::ItImportOptions options;
+  options.buildBank = false;
+  const auto firstTuningAfterNote = [](const Track& track) -> const Event* {
+    for (const Event& event : track.events) {
+      if (event.opcode == 0xD8 && event.tick > 0) return &event;
+    }
+    return nullptr;
+  };
+  // F10 (gross up): 4*0x10 = 64 slide units per tick = +1 semitone; the model's 0xD8 unit is 0.09375 st, so
+  // the first tick's tuning raw is round(1 / 0.09375) = 11.
+  {
+    Module module = baseModule(1, 4);
+    addTone(module);
+    setNote(module, 0, 0, 60);
+    setEffect(module, 0, 0, 6 /*F*/, 0x10);
+    const auto imported = akseq::codec::it::importIt(module, options);
+    check(imported.ok(), "pitch slide: F import succeeds");
+    if (!imported.ok() || imported.value.sequence.tracks.empty()) return;
+    const Event* tuning = firstTuningAfterNote(imported.value.sequence.tracks[0]);
+    check(tuning != nullptr, "pitch slide: F10 bakes a tuning event");
+    if (tuning != nullptr) {
+      check(static_cast<std::int8_t>(tuning->raw[0]) == 11,
+            "pitch slide: F10 (up) produces POSITIVE tuning (+1 semitone at tick 1)");
+    }
+  }
+  // E10 (gross down): -1 semitone per tick -> raw -11 (0xF5).
+  {
+    Module module = baseModule(1, 4);
+    addTone(module);
+    setNote(module, 0, 0, 60);
+    setEffect(module, 0, 0, 5 /*E*/, 0x10);
+    const auto imported = akseq::codec::it::importIt(module, options);
+    check(imported.ok(), "pitch slide: E import succeeds");
+    if (!imported.ok() || imported.value.sequence.tracks.empty()) return;
+    const Event* tuning = firstTuningAfterNote(imported.value.sequence.tracks[0]);
+    check(tuning != nullptr, "pitch slide: E10 bakes a tuning event");
+    if (tuning != nullptr) {
+      check(static_cast<std::int8_t>(tuning->raw[0]) == -11,
+            "pitch slide: E10 (down) produces NEGATIVE tuning (-1 semitone at tick 1)");
+    }
+  }
+  // Volume column: 116 = pitch slide up by 1 (4 slide units/tick = +0.0625 st = raw +1); 106 = down -> -1.
+  {
+    Module module = baseModule(1, 4);
+    addTone(module);
+    setNote(module, 0, 0, 60);
+    setVolumeColumn(module, 0, 0, 116);
+    const auto imported = akseq::codec::it::importIt(module, options);
+    check(imported.ok(), "pitch slide: volume-column up import succeeds");
+    if (!imported.ok() || imported.value.sequence.tracks.empty()) return;
+    const Event* tuning = firstTuningAfterNote(imported.value.sequence.tracks[0]);
+    check(tuning != nullptr, "pitch slide: volume-column up bakes a tuning event");
+    if (tuning != nullptr) {
+      check(static_cast<std::int8_t>(tuning->raw[0]) == 1,
+            "pitch slide: volume-column pitch slide UP is positive");
+    }
+  }
+  {
+    Module module = baseModule(1, 4);
+    addTone(module);
+    setNote(module, 0, 0, 60);
+    setVolumeColumn(module, 0, 0, 106);
+    const auto imported = akseq::codec::it::importIt(module, options);
+    check(imported.ok(), "pitch slide: volume-column down import succeeds");
+    if (!imported.ok() || imported.value.sequence.tracks.empty()) return;
+    const Event* tuning = firstTuningAfterNote(imported.value.sequence.tracks[0]);
+    check(tuning != nullptr, "pitch slide: volume-column down bakes a tuning event");
+    if (tuning != nullptr) {
+      check(static_cast<std::int8_t>(tuning->raw[0]) == -1,
+            "pitch slide: volume-column pitch slide DOWN is negative");
+    }
+  }
+}
+
+// =====================================================================================================
+// 7c. IT'S LFOs ARE THE MODEL'S OWN EFFECTS (user 2026-10-24: "vibrato should be mapping to its own effect
+// not baking to the pitch wheel (tremolo and vibrato should be their own effects with their own tabs which
+// we should be able to wire to)"). H/U -> 0xB4/0xB5/0xB6, R -> 0xB8/0xB9/0xBA, Y -> 0xBC/0xBD/0xBE, and
+// nothing from them may be baked into 0xD8/0xA3/0xAA automation any more.
+// =====================================================================================================
+void testNativeLfoEffects() {
+  akseq::codec::it::ItImportOptions options;
+  options.buildBank = false;
+  // ---- VIBRATO H48: x = 4 (speed), y = 8 (depth), on rows 0..5; row 6 has no H and must turn it off.
+  {
+    Module module = baseModule(1, 12);
+    addTone(module);
+    setNote(module, 0, 0, 60);
+    for (int row = 0; row < 6; ++row) setEffect(module, row, 0, 8 /*H*/, 0x48);
+    const auto imported = akseq::codec::it::importIt(module, options);
+    check(imported.ok(), "native vibrato: import succeeds");
+    if (!imported.ok() || imported.value.sequence.tracks.empty()) return;
+    const Track& track = imported.value.sequence.tracks[0];
+    const auto arm = eventsWithOpcode(track, 0xB4);
+    check(arm.size() == 1, "native vibrato: exactly one 0xB4 arm");
+    if (!arm.empty()) {
+      check(arm[0]->raw[0] == 0, "native vibrato: delay operand 0 (no IT delay)");
+      // 125 BPM, speed nibble 4 -> 4*125/160 = 3.125 Hz; sine form 6 -> round(6.25/3.125) = 2.
+      check(arm[0]->raw[1] == 2, "native vibrato: H speed 4 maps to rate code 2 (3.125 Hz at 125 BPM)");
+      check(arm[0]->raw[2] == 6, "native vibrato: sine maps to the driver's sine form (6)");
+    }
+    const auto depth = eventsWithOpcode(track, 0xB5);
+    check(depth.size() == 1, "native vibrato: exactly one depth event");
+    if (!depth.empty()) {
+      check(depth[0]->raw[0] == 32, "native vibrato: H depth 8 (=32 1/64-semitone units) -> depth code 32");
+    }
+    check(countOpcode(track, 0xD8) == 0, "native vibrato: NOT baked into 0xD8 pitch automation");
+    const auto off = eventsWithOpcode(track, 0xB6);
+    check(off.size() == 1, "native vibrato: a row without H emits one 0xB6");
+    if (!off.empty()) check(off[0]->tick == 36, "native vibrato: 0xB6 lands on the first H-less row");
+  }
+  // ---- FINE VIBRATO U: same speed law, depth = y (not y*4), so U18 is 4x shallower than H48's y=8.
+  {
+    Module module = baseModule(1, 12);
+    addTone(module);
+    setNote(module, 0, 0, 60);
+    for (int row = 0; row < 6; ++row) setEffect(module, row, 0, 21 /*U*/, 0x18);
+    const auto imported = akseq::codec::it::importIt(module, options);
+    check(imported.ok(), "native fine vibrato: import succeeds");
+    if (!imported.ok() || imported.value.sequence.tracks.empty()) return;
+    const Track& track = imported.value.sequence.tracks[0];
+    const auto depth = eventsWithOpcode(track, 0xB5);
+    check(!depth.empty(), "native fine vibrato: a depth event is emitted");
+    if (!depth.empty()) {
+      // U depth = y = 8 units -> round(8*1.5625/1.586) = 8 (four times smaller than H48's 32).
+      check(depth[0]->raw[0] == 8, "native fine vibrato: U depth 8 -> depth code 8 (U is 4x finer than H)");
+    }
+    check(countOpcode(track, 0xB4) == 1, "native fine vibrato: one arm");
+  }
+  // ---- TREMOLO R48: depth = y*2 = 16 -> swing depth code 32; same rate law as vibrato.
+  {
+    Module module = baseModule(1, 12);
+    addTone(module);
+    setNote(module, 0, 0, 60);
+    for (int row = 0; row < 6; ++row) setEffect(module, row, 0, 18 /*R*/, 0x48);
+    const auto imported = akseq::codec::it::importIt(module, options);
+    check(imported.ok(), "native tremolo: import succeeds");
+    if (!imported.ok() || imported.value.sequence.tracks.empty()) return;
+    const Track& track = imported.value.sequence.tracks[0];
+    const auto arm = eventsWithOpcode(track, 0xB8);
+    check(arm.size() == 1, "native tremolo: one 0xB8 arm");
+    if (!arm.empty()) {
+      check(arm[0]->raw[1] == 2, "native tremolo: R speed 4 -> rate code 2");
+      check(arm[0]->raw[2] == 6, "native tremolo: sine maps to form 6");
+    }
+    const auto depth = eventsWithOpcode(track, 0xB9);
+    check(!depth.empty(), "native tremolo: a depth event is emitted");
+    if (!depth.empty()) {
+      check(depth[0]->raw[0] == 32, "native tremolo: R depth 8 (=16 range units) -> swing code 32");
+    }
+    check(countOpcode(track, 0xBA) == 1, "native tremolo: 0xBA off on the first R-less row");
+    // The swing must NOT be baked as per-tick level automation: the only 0xA3 is the note's own initial level.
+    for (const Event* event : eventsWithOpcode(track, 0xA3)) {
+      check(event->tick == 0, "native tremolo: no per-tick 0xA3 level swinging is baked");
+    }
+  }
+  // ---- PANBRELLO Y48: speed nibble is raw x (4x-slower table) -> 4*125/2560 = 0.195 Hz -> code 32;
+  //      depth = y*2 = 16 -> pan swing code 32.
+  {
+    Module module = baseModule(1, 12);
+    addTone(module);
+    setNote(module, 0, 0, 60);
+    for (int row = 0; row < 6; ++row) setEffect(module, row, 0, 25 /*Y*/, 0x48);
+    const auto imported = akseq::codec::it::importIt(module, options);
+    check(imported.ok(), "native panbrello: import succeeds");
+    if (!imported.ok() || imported.value.sequence.tracks.empty()) return;
+    const Track& track = imported.value.sequence.tracks[0];
+    const auto arm = eventsWithOpcode(track, 0xBC);
+    check(arm.size() == 1, "native panbrello: one 0xBC arm");
+    if (!arm.empty()) check(arm[0]->raw[0] == 32, "native panbrello: Y speed 4 -> rate code 32");
+    const auto depth = eventsWithOpcode(track, 0xBD);
+    check(!depth.empty(), "native panbrello: a pan depth event is emitted");
+    if (!depth.empty()) check(depth[0]->raw[0] == 32, "native panbrello: Y depth 8 -> pan depth code 32");
+    check(countOpcode(track, 0xBE) == 1, "native panbrello: 0xBE off on the first Y-less row");
+    for (const Event* event : eventsWithOpcode(track, 0xAA)) {
+      check(event->tick == 0, "native panbrello: no per-tick 0xAA pan swinging is baked");
+    }
+  }
+}
+
+// =====================================================================================================
+// 8. LFOs: IT's vibrato is the MODEL'S OWN effect now (user 2026-10-24), not a bake
 // =====================================================================================================
 void testVibratoBake() {
   Module module = baseModule(1, 8);
@@ -533,21 +721,24 @@ void testVibratoBake() {
   check(imported.ok(), "vibrato: import succeeds");
   if (!imported.ok() || imported.value.sequence.tracks.empty()) return;
   const Track& track = imported.value.sequence.tracks[0];
-  check(countOpcode(track, 0xB4) == 0, "vibrato: no 0xB4 arm is emitted (baked instead)");
-  check(countOpcode(track, 0xB8) == 0, "vibrato: no 0xB8 arm is emitted");
-  check(countOpcode(track, 0xBC) == 0, "vibrato: no 0xBC arm is emitted");
+  // THE CORRECTION (user 2026-10-24): the LFO is ARMED as the driver's own vibrato, not baked into pitch.
+  check(countOpcode(track, 0xB4) == 1, "vibrato: one 0xB4 arm is emitted (the model's own effect)");
+  check(countOpcode(track, 0xB5) == 1, "vibrato: the depth is a 0xB5 event");
+  check(countOpcode(track, 0xD8) == 0, "vibrato: nothing is baked as 0xD8 pitch automation");
+  check(countOpcode(track, 0xB8) == 0, "vibrato: no tremolo arm is emitted");
+  check(countOpcode(track, 0xBC) == 0, "vibrato: no pan-LFO arm is emitted");
   const auto& lfo = imported.value.stats.lfos[static_cast<std::size_t>(
       akseq::codec::it::ItLfoClass::Vibrato)];
   check(lfo.sites == 8, "vibrato: every site is counted");
-  check(lfo.baked == 8, "vibrato: every site is baked");
-  check(lfo.armed == 0, "vibrato: nothing is armed");
-  const auto tuning = eventsWithOpcode(track, 0xD8);
-  check(!tuning.empty(), "vibrato: the pitch wobble is baked as 0xD8 Tuning");
-  if (!tuning.empty()) {
-    check(tuning[0]->tick == 1, "vibrato: the first non-row frame is tick 1");
-    check(static_cast<int>(tuning[0]->operand) == 2,
-          "vibrato: sine(16/256)*depth 32 gives 12 slide units = 0.1875 semitone = tuning 2");
+  check(lfo.armed == 8, "vibrato: every site is armed as the model's own LFO effect");
+  check(lfo.baked == 0, "vibrato: nothing is baked any more");
+  const auto arm = eventsWithOpcode(track, 0xB4);
+  if (!arm.empty()) {
+    check(arm[0]->raw[1] == 2, "vibrato: H speed 4 -> rate code 2 (3.125 Hz at 125 BPM)");
+    check(arm[0]->raw[2] == 6, "vibrato: sine waveform -> the driver's sine form 6");
   }
+  const auto depth = eventsWithOpcode(track, 0xB5);
+  if (!depth.empty()) check(depth[0]->raw[0] == 32, "vibrato: H depth 8 -> depth code 32");
 }
 
 // =====================================================================================================
@@ -659,9 +850,12 @@ void testEventCapGuard() {
   Module module = baseModule(1, 40000);
   addTone(module);
   setNote(module, 0, 0, 60);
+  // J (arpeggio) is still baked as pitch content and J12 changes the tuning on every tick, so it drives a
+  // track into the per-track ceiling. (This used H vibrato before the 2026-10-24 change that made H/U/R/Y the
+  // model's own LFO effects - those emit a handful of events per row, not one per tick.)
   for (int row = 0; row < 40000; ++row) {
-    cell(module, 0, row, 0).effect = 8;   // H: vibrato on every row
-    cell(module, 0, row, 0).param = 0xFF;  // speed 15*4, depth 15*4: changes every tick
+    cell(module, 0, row, 0).effect = 10;   // J: arpeggio +1/+2 semitones
+    cell(module, 0, row, 0).param = 0x12;
   }
   akseq::codec::it::ItImportOptions options;
   options.buildBank = false;
@@ -1135,7 +1329,7 @@ int runCorpus(const char* directory) {
             << ", volume-envelope notes: " << census.envelopeNotes << "\n";
   std::cout << "  LFO sites — vibrato: " << census.vibratoSites << ", tremolo: " << census.tremoloSites
             << ", panbrello: " << census.panbrelloSites << ", autovibrato: " << census.autovibratoNotes
-            << " (all baked)\n";
+            << " (vibrato/tremolo/panbrello -> the model's own 0xB4/0xB8/0xBC effects; autovibrato baked)\n";
   std::cout << "  largest track: " << census.maxEventTrack << " event(s)\n";
   std::sort(census.effectClasses.begin(), census.effectClasses.end());
   census.effectClasses.erase(std::unique(census.effectClasses.begin(), census.effectClasses.end()),
@@ -1233,6 +1427,8 @@ int main() {
   run("sustain envelope", testSustainLoop);
   run("pitch envelope", testPitchEnvelopeBake);
   run("pitch reset", testPitchResetsOnNewNote);
+  run("pitch direction", testPitchSlideDirections);
+  run("native LFOs", testNativeLfoEffects);
   run("vibrato", testVibratoBake);
   run("programs", testProgramChanges);
   run("velocity", testVelocityTable);

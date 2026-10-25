@@ -54,12 +54,16 @@
 // one-note-per-track rule the user asked for), DCT/DCA, MIDI macros (`Zxx`, `SFx`), `S9x` surround, and the
 // `S1x`/`S2x` S3M leftovers IT itself ignores.
 //
-// ARMING THE MODEL LFOs: 0xB4/0xB8/0xBC are deliberately NOT used. docs/140 §4 records the measured reasons:
-// the PSX driver's vibrato depth law is ASYMMETRIC (positive offsets are doubled: +2x/-1x) while IT's LFO is
-// symmetric; its sine form (lfo_forms.h `kForm06`) plays three amplitude-ramping cycles before its steady
-// loop (117 of 159 entries), so arming it ramps the depth in over ~1 second; and its rate operand is a
-// quantised divisor (`6.25/code` Hz). Baking with 0xD8 is finer (9.375 cents, exact phase and rate) than any
-// armed approximation, so every LFO site is counted as baked and the diagnostic says why.
+// ARMING THE MODEL LFOs: 0xB4/0xB8/0xBC ARE used, by the user's 2026-10-24 ruling: "vibrato should be mapping
+// to its own effect not baking to the pitch wheel (tremolo and vibrato should be their own effects with their
+// own tabs which we should be able to wire to)". H/U vibrato becomes 0xB4/0xB5/0xB6, R tremolo becomes
+// 0xB8/0xB9/0xBA and Y panbrello becomes 0xBC/0xBD/0xBE, all emitted at row boundaries by
+// `syncNativeLfos`; the rack's Vibrato/Tremolo/Pan rows then exist and are editable, and the Player uses its
+// own AKAO LFO path. `it_lfo_map.h` holds the one forward+inverse mapping (shared with the writer) and docs/140
+// §4 records the laws and the documented approximations: the PSX vibrato depth is asymmetric (+2x/-1x) where
+// IT's is symmetric, the sine form ramps in over three cycles, and the rate operand is a quantised divisor
+// (6.25/code) - so the RATE and PEAK DEPTH are matched, not the shape. The sample autovibrato (a per-sample
+// effect the corpus does not use) is still baked.
 //
 // =============================================================================
 // NO REVERB
@@ -153,8 +157,8 @@ enum class ItLfoClass : std::uint8_t {
 // One LFO class's tally.
 struct ItLfoStat {
   int sites = 0;      // sites seen in the module (cells / notes / samples)
-  int armed = 0;      // written as a model 0xB4/0xB8/0xBC arm (always 0; docs/140 §4 has the reason)
-  int baked = 0;      // written as per-tick pitch/volume/pan events
+  int armed = 0;      // written as the model's own 0xB4/0xB8/0xBC LFO effect (the user's 2026-10-24 ruling)
+  int baked = 0;      // written as per-tick pitch/volume/pan events (sample autovibrato only now)
   int dropped = 0;    // could not be represented at all (reported)
 };
 

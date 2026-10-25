@@ -144,8 +144,37 @@ Every zero-track import carries a printed reason (§11.4); the corpus test asser
 
 ## 4. The LFOs — user item 4 ("all vibrato / tremolo LFOs / speeds / depths")
 
-Four LFO families exist in IT; all four are **baked per tick** and counted. Arming the model's
-`0xB4`/`0xB8`/`0xBC` was evaluated against the Player's measured laws and rejected every time — the reasons are
+Four LFO families exist in IT.
+
+> **SUPERSEDED 2026-10-24, by the user's ruling (verbatim): "vibrato should be mapping to its own effect not baking
+> to the pitch wheel (tremolo and vibrato should be their own effects with their own tabs which we should be able
+> to wire to)". The channel LFOs are NO LONGER baked:** H/U vibrato become the model's own `0xB4`/`0xB5`/`0xB6`,
+> R tremolo becomes `0xB8`/`0xB9`/`0xBA`, and Y panbrello becomes `0xBC`/`0xBD`/`0xBE`, emitted at row boundaries
+> by `syncNativeLfos`; the rack's Vibrato/Tremolo/Pan rows then exist and are editable, and playback uses the
+> Player's AKAO LFO path. The one mapping (forward in the importer, inverse in the writer) is
+> `core/include/akseq/codec/it/it_lfo_map.h`:
+>
+> | IT | model | mapping |
+> |---|---|---|
+> | `Hxy` speed 4x, depth 4y (Old Effects depth x2) | `0xB4` delay 0 + rate code + shape, `0xB5` depth | rate_Hz = x*BPM/160 (tick = 2.5/BPM s, 256-entry table); depth code ≈ 4y (peak cents / 1.586) |
+> | `Uxy` speed 4x, depth y (Old Effects depth x2) | same `0xB4`/`0xB5` | same rate; depth code ≈ y (U is 4x finer than H) |
+> | `Rxy` speed 4x, depth 2y | `0xB8` + `0xB9` | rate as H; swing depth code = 4y |
+> | `Yxy` speed x on the 4x-larger table, depth 2y | `0xBC` + `0xBD` | rate_Hz = x*BPM/2560; pan depth code = 4y |
+> | waveforms 0 sine, 1 ramp, 2 square, 3 random | shapes 6, 8, 1, 12 | nearest AKAO form (IT's square page is unipolar 64/0; AKAO form 1 is its square) |
+> | a later row without the effect | `0xB6` / `0xBA` / `0xBE` off | IT's InitNoCommand clears the update flag, so the boundary row turns it off |
+>
+> DOCUMENTED APPROXIMATIONS (why the bake was chosen first, and still true): the PSX vibrato depth is asymmetric
+> (+2x/-1x where IT's is symmetric), the driver's sine form (`kForm06`) ramps in over three cycles before its
+> steady loop, its rate is a quantised divisor (`6.25/code` Hz), and Old Effects' phase inversion and slower
+> cadence (Speed−1 advances per row) cannot be represented. The mapping matches RATE and PEAK DEPTH, not
+> shape/phase; the sample autovibrato (a per-sample effect the corpus does not use) is still baked. The writer
+> inverts the same mapping, so an `.it` round trip keeps the LFO family (a fine U returns as an H of equivalent
+> audible depth because IT's H/U share one depth register). Pinned by `tests/it_import.cpp`:
+> `testNativeLfoEffects` and `testVibratoBake`. The paragraphs below describe the SUPERSEDED bake rationale and are
+> kept for the measurement history they record.
+
+Four LFO families exist in IT; all four were **baked per tick** in the first implementation and counted. Arming the model's
+`0xB4`/`0xB8`/`0xBC` was evaluated against the Player's measured laws and rejected at the time — the reasons are
 measurements, not preference:
 
 ### 4.1 The sources and their exact laws (ITTECH.TXT + IT_M_EFF.INC)

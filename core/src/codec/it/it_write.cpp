@@ -31,6 +31,7 @@
 
 #include "akseq/chip/spu_adpcm.h"
 #include "akseq/codec/it/it_bank.h"  // the ONE IT-note <-> model-key law (`itNoteForModelKey`)
+#include "akseq/codec/it/it_lfo_map.h"  // the ONE IT <-> AKAO LFO mapping (shared with the importer)
 #include "akseq/edit/loop_regions.h"
 #include "akseq/edit/song_edit.h"
 #include "akseq/play/lfo_forms.h"
@@ -1098,17 +1099,30 @@ class SongBuilder {
   }
 
   // The AKAO LFO rate operand is converted through the tree's own `lfoRateHzForCode` and then into IT's Hxy
-  // speed. IT's vibrato position advances by speed*4 in a 256-entry table per tick, so one cycle is
-  // 64/speed ticks and speed = hz * 64 * secondsPerTick. THE DEPTH IS NOT EXACT: the AKAO depth is a driver
-  // register quantity and IT's field is 0..15, so the linear rescale is reported, never claimed exact.
+  // speed. Vibrato/tremolo advance a 256-entry table by speed*4 per tick, so one cycle is 64/speed ticks and
+  // speed = hz*64*secondsPerTick. PANBRELLO IS FOUR TIMES SLOWER (a 1024-entry table): speed = hz*256*tick.
+  // The depth goes through `it_lfo_map.h`'s inverse of the importer's own depth mapping, so a module that the
+  // importer armed at depth code D round-trips to the IT nibble that re-imports to the same audible depth
+  // (a fine-vibrato U becomes an H of equivalent depth - IT's H/U share one depth register).
   void placeLfo(std::size_t track, std::int32_t tick, std::uint8_t effect, int rate, int shape,
                 int depth) {
     const int row = rowForPlacement(tick);
     if (row < 0 || row >= timing_.totalRows) return;
     const double hz = play::lfoRateHzForCode(rate, shape);
     const double secondsPerTick = 2.5 / static_cast<double>(itTempoAt(tick));
-    const int speed = clampInt(static_cast<int>(std::lround(hz * 64.0 * secondsPerTick)), 1, 15);
-    const int scaledDepth = depth <= 0 ? 0 : clampInt((depth * 15 + 63) / 127, 1, 15);
+    const double tableTicks = effect == static_cast<std::uint8_t>(kEffectPanbrello) ? 256.0 : 64.0;
+    const int speed = clampInt(static_cast<int>(std::lround(hz * tableTicks * secondsPerTick)), 1, 15);
+    int scaledDepth = 1;
+    if (depth > 0) {
+      if (effect == static_cast<std::uint8_t>(kEffectVibrato)) {
+        scaledDepth = itHDepthForAkaoVibratoDepth(depth);
+      } else {
+        scaledDepth = itTremoloDepthForAkaoDepth(depth);
+      }
+      scaledDepth = clampInt(scaledDepth, 1, 15);
+    } else {
+      scaledDepth = 0;
+    }
     Cell& cell = grid_[cellIndex(track, row)];
     const std::uint8_t param =
         static_cast<std::uint8_t>((clampInt(speed, 0, 15) << 4) | clampInt(scaledDepth, 0, 15));

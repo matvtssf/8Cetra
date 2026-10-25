@@ -24,6 +24,7 @@
 // direction (it_write.cpp). This file is the only one that knows the canonical model.
 
 #include "akseq/codec/it/it_import.h"
+#include "akseq/codec/it/it_lfo_map.h"
 
 #include "akseq/codec/akao/akao_seq.h"
 #include "akseq/edit/song_edit.h"  // edit::periodForBpm: the one tempo law
@@ -480,6 +481,33 @@ struct ChannelState {
   double vibratoSemitones = 0.0;
   int tremoloVolume = 0;
   int panbrelloPan = 0;
+
+  // THE NATIVE LFO MAPPING (user 2026-10-24: "vibrato should be mapping to its own effect not baking to the
+  // pitch wheel (tremolo and vibrato should be their own effects with their own tabs which we should be able
+  // to wire to)"). These fields describe what the row ASKS FOR; `syncNativeLfos` turns the difference against
+  // what has already been emitted into 0xB4/0xB5/0xB6 (vibrato), 0xB8/0xB9/0xBA (tremolo) and
+  // 0xBC/0xBD/0xBE (pan LFO) events, which is what gives the rack its own Vibrato/Tremolo/Pan tabs.
+  bool vibratoWanted = false;
+  int vibratoWantedSpeed = 0;        // IT's x nibble (H/U/R)
+  int vibratoWantedDepthUnits = 0;   // IT's depth after its own init (y*4 for H, y for U, Old Effects doubled)
+  bool nativeVibratoActive = false;
+  int nativeVibratoRate = -1;
+  int nativeVibratoShape = -1;
+  int nativeVibratoDepth = -1;
+  bool tremoloWanted = false;
+  int tremoloWantedSpeed = 0;
+  int tremoloWantedDepthUnits = 0;   // y*2 (InitCommandR: ShL AH,1)
+  bool nativeTremoloActive = false;
+  int nativeTremoloRate = -1;
+  int nativeTremoloShape = -1;
+  int nativeTremoloDepth = -1;
+  bool panLfoWanted = false;
+  int panLfoWantedSpeed = 0;
+  int panLfoWantedDepthUnits = 0;    // y*2 (InitCommandY: ShL AH,1)
+  bool nativePanLfoActive = false;
+  int nativePanLfoRate = -1;
+  int nativePanLfoShape = -1;
+  int nativePanLfoDepth = -1;
 
   bool autovibratoActive = false;
   int autovibratoWaveform = 0;
@@ -949,9 +977,18 @@ TimelineWalk walkTimeline(const Module& module, ItImportStats& stats, std::vecto
         }
       };
       if (y == 0) {
-        for (int t = (x == 0x0F ? 0 : 1); t < rowTicks; ++t) applyGlobal(rowStart + t, x);
+        // WxF is "add x straight away" ONCE (ITTECH W section), not +15 on every tick of the row.
+        if (x == 0x0F) {
+          applyGlobal(rowStart, x);
+        } else {
+          for (int t = 1; t < rowTicks; ++t) applyGlobal(rowStart + t, x);
+        }
       } else if (x == 0) {
-        for (int t = (y == 0x0F ? 0 : 1); t < rowTicks; ++t) applyGlobal(rowStart + t, -y);
+        if (y == 0x0F) {
+          applyGlobal(rowStart, -y);
+        } else {
+          for (int t = 1; t < rowTicks; ++t) applyGlobal(rowStart + t, -y);
+        }
       } else if (y == 0x0F) {
         applyGlobal(rowStart, x);
       } else if (x == 0x0F) {
@@ -1277,6 +1314,92 @@ Simulation simulateChannels(const Module& module, const TimelineWalk& walk, cons
     ++stats.adsrResets;
   };
 
+  // ---- THE NATIVE LFO MAPPING ----------------------------------------------------------------------------
+  //
+  // User, 2026-10-24: "vibrato should be mapping to its own effect not baking to the pitch wheel (tremolo and
+  // vibrato should be their own effects with their own tabs which we should be able to wire to)". So the IT
+  // LFOs become the model's own effects, emitted at row boundaries:
+  //   0xB4 (delay, rate, shape) + 0xB5 depth, 0xB6 off   -> Vibrato tab (0xB4/0xB5/0xB6 = VibratoDepth kind)
+  //   0xB8 (delay, rate, shape) + 0xB9 depth, 0xBA off   -> Tremolo tab
+  //   0xBC (rate, shape)        + 0xBD depth, 0xBE off   -> Pan tab's Pan LFO nodes
+  // The arm event is re-emitted only when the rate or shape changes; the depth only when it changes. The rate
+  // code is derived from the ROW'S BPM because the driver's rate is code-relative, so a tempo change re-arms.
+  // The approximation (AKAO's table and asymmetric vibrato vs IT's symmetric sine) is documented in
+  // it_lfo_map.h and docs/140 §4.
+  const auto syncNativeLfos = [&](int channel, int tick, int bpm) {
+    ChannelState& state = states[static_cast<std::size_t>(channel)];
+    const auto shaped = [&](int itWaveform) { return akaoShapeForItWaveform(itWaveform); };
+    // VIBRATO ---------------------------------------------------------------
+    if (state.vibratoWanted) {
+      const int shape = shaped(state.vibrato.waveform);
+      const double hz = itVibratoHzForSpeedNibble(state.vibratoWantedSpeed, bpm);
+      const int rate = akaoRateCodeForHz(hz, shape);
+      const int depth = akaoVibratoDepthForIt(state.vibratoWantedDepthUnits);
+      if (!state.nativeVibratoActive || rate != state.nativeVibratoRate ||
+          shape != state.nativeVibratoShape) {
+        pushBaked(channel, tick, 0xB4, Category::Control, "Vibrato", {0, rate, shape});
+        state.nativeVibratoActive = true;
+        state.nativeVibratoRate = rate;
+        state.nativeVibratoShape = shape;
+        state.nativeVibratoDepth = -1;  // the arm was re-sent; a depth follows below
+      }
+      if (depth != state.nativeVibratoDepth) {
+        pushBaked(channel, tick, 0xB5, Category::Control, "VibratoDepth", {depth});
+        state.nativeVibratoDepth = depth;
+      }
+    } else if (state.nativeVibratoActive) {
+      pushBaked(channel, tick, 0xB6, Category::Control, "VibratoOff", {});
+      state.nativeVibratoActive = false;
+      state.nativeVibratoDepth = -1;
+    }
+    // TREMOLO ---------------------------------------------------------------
+    if (state.tremoloWanted) {
+      const int shape = shaped(state.tremolo.waveform);
+      const double hz = itVibratoHzForSpeedNibble(state.tremoloWantedSpeed, bpm);
+      const int rate = akaoRateCodeForHz(hz, shape);
+      const int depth = akaoVolumeSwingDepthForIt(state.tremoloWantedDepthUnits);
+      if (!state.nativeTremoloActive || rate != state.nativeTremoloRate ||
+          shape != state.nativeTremoloShape) {
+        pushBaked(channel, tick, 0xB8, Category::Control, "Tremolo", {0, rate, shape});
+        state.nativeTremoloActive = true;
+        state.nativeTremoloRate = rate;
+        state.nativeTremoloShape = shape;
+        state.nativeTremoloDepth = -1;
+      }
+      if (depth != state.nativeTremoloDepth) {
+        pushBaked(channel, tick, 0xB9, Category::Control, "TremoloDepth", {depth});
+        state.nativeTremoloDepth = depth;
+      }
+    } else if (state.nativeTremoloActive) {
+      pushBaked(channel, tick, 0xBA, Category::Control, "TremoloOff", {});
+      state.nativeTremoloActive = false;
+      state.nativeTremoloDepth = -1;
+    }
+    // PAN LFO (panbrello) ---------------------------------------------------
+    if (state.panLfoWanted) {
+      const int shape = shaped(state.panbrello.waveform);
+      const double hz = itPanbrelloHzForSpeedNibble(state.panLfoWantedSpeed, bpm);
+      const int rate = akaoRateCodeForHz(hz, shape);
+      const int depth = akaoVolumeSwingDepthForIt(state.panLfoWantedDepthUnits);
+      if (!state.nativePanLfoActive || rate != state.nativePanLfoRate ||
+          shape != state.nativePanLfoShape) {
+        pushBaked(channel, tick, 0xBC, Category::Control, "PanLfo", {rate, shape});
+        state.nativePanLfoActive = true;
+        state.nativePanLfoRate = rate;
+        state.nativePanLfoShape = shape;
+        state.nativePanLfoDepth = -1;
+      }
+      if (depth != state.nativePanLfoDepth) {
+        pushBaked(channel, tick, 0xBD, Category::Control, "PanLfoDepth", {depth});
+        state.nativePanLfoDepth = depth;
+      }
+    } else if (state.nativePanLfoActive) {
+      pushBaked(channel, tick, 0xBE, Category::Control, "PanLfoOff", {});
+      state.nativePanLfoActive = false;
+      state.nativePanLfoDepth = -1;
+    }
+  };
+
   const auto endCurrentNote = [&](int channel, int tick) {
     ChannelState& state = states[static_cast<std::size_t>(channel)];
     if (!state.noteActive) return;
@@ -1314,15 +1437,28 @@ Simulation simulateChannels(const Module& module, const TimelineWalk& walk, cons
     state.writtenNote = writtenKey;
     state.modelKey = resolution.modelKey;
     state.velocity = velocity;
+    // SAMPLE AUTOVIBRATO SITES ARE COUNTED PER NOTE HERE: the install helper does not carry the stats, and the
+    // census field used to be incremented only as `baked`, so its "sites" figure was structurally zero.
+    if (resolution.sampleIndex >= 0 && resolution.sampleIndex < static_cast<int>(module.samples.size())) {
+      const Sample& installed = module.samples[static_cast<std::size_t>(resolution.sampleIndex)];
+      if (installed.vibratoDepth > 0 && installed.vibratoSpeed > 0) {
+        ++stats.lfos[static_cast<std::size_t>(ItLfoClass::Autovibrato)].sites;
+      }
+    }
     state.glideTargetKey = -1;
     state.glideActive = false;
     state.glideSemitones = 0.0;
     state.linearPitch = 0.0;
     state.pitchSlideUnits = 0;
     state.amigaGlide = false;
-    state.amigaPeriod = 1.0;
-    state.amigaBasePeriod = 1.0;
-    state.amigaTargetPeriod = 1.0;
+    // ITTECH: C-5 is period 1712 and a semitone is a factor of 2^(1/12); Amiga-mode slides are in PERIOD units,
+    // so the base period must be the note's own. It used to be 1.0, which made a gross Exx/Fxx slide (4*p period
+    // units) a dimension error: p=1 added 4 to a period of 1.0 and the note played ~27.9 semitones flat.
+    const int periodNote = writtenKey >= 0 ? writtenKey : 60;
+    const double notePeriod = 1712.0 * std::pow(2.0, -static_cast<double>(periodNote - 60) / 12.0);
+    state.amigaPeriod = notePeriod;
+    state.amigaBasePeriod = notePeriod;
+    state.amigaTargetPeriod = notePeriod;
     state.arpeggioActive = false;
     state.arpeggioOffset = 0;
     state.volumeSlidePerTick = 0;
@@ -1632,12 +1768,14 @@ Simulation simulateChannels(const Module& module, const TimelineWalk& walk, cons
           ++stats.volumeColumn[static_cast<std::size_t>(ItVolumeColumnClass::VolumeSlideDown)].carried;
           break;
         case 4:
-          state.pitchSlideUnits += value * 4;
+          // Pitch slide DOWN (volume column 105..114): negative = down in `pitchSlideUnits` (see Exx/Fxx).
+          state.pitchSlideUnits -= value * 4;
           ++stats.volumeColumn[static_cast<std::size_t>(ItVolumeColumnClass::PitchSlideDown)].seen;
           ++stats.volumeColumn[static_cast<std::size_t>(ItVolumeColumnClass::PitchSlideDown)].carried;
           break;
         case 5:
-          state.pitchSlideUnits -= value * 4;
+          // Pitch slide UP (115..124).
+          state.pitchSlideUnits += value * 4;
           ++stats.volumeColumn[static_cast<std::size_t>(ItVolumeColumnClass::PitchSlideUp)].seen;
           ++stats.volumeColumn[static_cast<std::size_t>(ItVolumeColumnClass::PitchSlideUp)].carried;
           break;
@@ -1672,10 +1810,14 @@ Simulation simulateChannels(const Module& module, const TimelineWalk& walk, cons
       if (value > 0) state.vibratoDepthMemory = 4 * value;
       state.vibrato.depth = state.vibratoDepthMemory;
       state.vibrato.speed = state.vibratoSpeedMemory;
-      if (state.vibrato.speed > 0) state.vibrato.active = true;
+      // Volume-column vibrato is the same per-tick vibrato (VolumeEffectTable maps it to CommandH), so it
+      // wants the model's own vibrato effect as well.
+      state.vibratoWanted = state.vibratoSpeedMemory > 0 && state.vibratoDepthMemory > 0;
+      state.vibratoWantedSpeed = state.vibratoSpeedMemory / 4;
+      state.vibratoWantedDepthUnits = state.vibratoDepthMemory;
       state.volumeColumnVibrato = true;
       ++stats.lfos[static_cast<std::size_t>(ItLfoClass::Vibrato)].sites;
-      ++stats.lfos[static_cast<std::size_t>(ItLfoClass::Vibrato)].baked;
+      ++stats.lfos[static_cast<std::size_t>(ItLfoClass::Vibrato)].armed;
       ++stats.volumeColumn[static_cast<std::size_t>(ItVolumeColumnClass::VibratoDepth)].seen;
       ++stats.volumeColumn[static_cast<std::size_t>(ItVolumeColumnClass::VibratoDepth)].carried;
       return;
@@ -1727,21 +1869,25 @@ Simulation simulateChannels(const Module& module, const TimelineWalk& walk, cons
         const int high = (p >> 4) & 0x0F;
         const int low = p & 0x0F;
         if (high >= 0x0E) {
-          if (low == 0) break;
-          const int units = high == 0x0F ? low * 4 : low;
-          const double semitones = static_cast<double>(units) / kItSlideUnitsPerSemitone;
-          if (state.linearSlides) {
-            state.linearPitch += down ? -semitones : semitones;
-          } else {
-            state.amigaPeriod += down ? static_cast<double>(units) : -static_cast<double>(units);
+          // A FINE/EXTRA-FINE SLIDE WITH A ZERO AMOUNT IS STILL A SEEN SITE (audit finding): the old code
+          // `break`ed here, before countEffect, so those cells vanished from the effect census. The site is now
+          // counted below like every other E/F cell; only its arithmetic is skipped.
+          if (low != 0) {
+            const int units = high == 0x0F ? low * 4 : low;
+            const double semitones = static_cast<double>(units) / kItSlideUnitsPerSemitone;
+            if (state.linearSlides) {
+              state.linearPitch += down ? -semitones : semitones;
+            } else {
+              state.amigaPeriod += down ? static_cast<double>(units) : -static_cast<double>(units);
+            }
           }
         } else {
           const int units = p * 4;  // ITTECH: Exx slide value = 4 * effect value
-          if (state.linearSlides) {
-            state.pitchSlideUnits += down ? units : -units;
-          } else {
-            state.amigaPeriod += down ? static_cast<double>(units) : -static_cast<double>(units);
-          }
+          // POSITIVE = PITCH UP in `pitchSlideUnits` (ITTECH: Exx SlideValue = -4*EffectValue, Fxx = +).
+          // The old code fed DOWN as positive here while the fine path above fed it as negative, so gross E/F
+          // slides ran BACKWARDS (the user's "pitch bends seem very wrong"). One convention, one application
+          // in `updateTick` (linear: += units/64 semitones; Amiga: period -= units).
+          state.pitchSlideUnits += down ? -units : units;
         }
         countEffect(stats.effects[static_cast<std::size_t>(letter - 1)], Disposition::Carried);
         break;
@@ -1771,24 +1917,30 @@ Simulation simulateChannels(const Module& module, const TimelineWalk& walk, cons
       case kFxH:
       case kFxU: {
         const int p = param;
-        if (p == 0) {
-          state.vibrato.active = state.vibratoSpeedMemory > 0;
-        } else {
+        if (p != 0) {
           const int speed = (p >> 4) & 0x0F;
           const int depth = p & 0x0F;
           if (speed > 0) state.vibratoSpeedMemory = speed * 4;
           if (depth > 0) {
+            // ITTECH: Hxy depth = y*4, Uxy depth = y; InitCommandH/InitCommandU: Old Effects doubles the
+            // depth (`Add AH, AH` in the official source). The old code only doubled H's, which made U in
+            // Old-Effects songs half depth.
             int scaled = letter == kFxH ? depth * 4 : depth;
-            if (state.oldEffects && letter == kFxH) scaled *= kOldEffectsVibratoDepthScale;
+            if (state.oldEffects) scaled *= kOldEffectsVibratoDepthScale;
             state.vibratoDepthMemory = scaled;
           }
-          state.vibrato.active = state.vibratoSpeedMemory > 0;
         }
         state.vibrato.speed = state.vibratoSpeedMemory;
         state.vibrato.depth = state.vibratoDepthMemory;
+        // NOT BAKED ANY MORE (user 2026-10-24): IT's vibrato becomes the model's own 0xB4/0xB5/0xB6 effect,
+        // which is what gives the rack its Vibrato tab. The row only says WHAT it wants; `syncNativeLfos`
+        // turns the difference against what was already emitted into events.
+        state.vibratoWanted = state.vibratoSpeedMemory > 0 && state.vibratoDepthMemory > 0;
+        state.vibratoWantedSpeed = state.vibratoSpeedMemory / 4;
+        state.vibratoWantedDepthUnits = state.vibratoDepthMemory;
         state.volumeColumnVibrato = false;
         ++stats.lfos[static_cast<std::size_t>(ItLfoClass::Vibrato)].sites;
-        ++stats.lfos[static_cast<std::size_t>(ItLfoClass::Vibrato)].baked;
+        ++stats.lfos[static_cast<std::size_t>(ItLfoClass::Vibrato)].armed;
         countEffect(stats.effects[static_cast<std::size_t>(letter - 1)], Disposition::Carried);
         break;
       }
@@ -1823,19 +1975,34 @@ Simulation simulateChannels(const Module& module, const TimelineWalk& walk, cons
         break;
       }
       case kFxK: {
+        // Kxx is vibrato + volume slide: the vibrato half is the same per-note vibrato as H, so it wants the
+        // native effect too; the slide half is baked into 0xA3 as before.
         state.vibrato.active = state.vibratoSpeedMemory > 0;
         state.vibrato.speed = state.vibratoSpeedMemory;
         state.vibrato.depth = state.vibratoDepthMemory;
+        state.vibratoWanted = state.vibratoSpeedMemory > 0 && state.vibratoDepthMemory > 0;
+        state.vibratoWantedSpeed = state.vibratoSpeedMemory / 4;
+        state.vibratoWantedDepthUnits = state.vibratoDepthMemory;
         ++stats.lfos[static_cast<std::size_t>(ItLfoClass::Vibrato)].sites;
-        ++stats.lfos[static_cast<std::size_t>(ItLfoClass::Vibrato)].baked;
+        ++stats.lfos[static_cast<std::size_t>(ItLfoClass::Vibrato)].armed;
         int p = param;
         if (p == 0) p = state.memoryD;
         else state.memoryD = p;
         const int x = (p >> 4) & 0x0F;
         const int y = p & 0x0F;
-        if (y == 0) state.volumeSlidePerTick = x;
-        else if (x == 0) state.volumeSlidePerTick = -y;
-        else state.volumeSlidePerTick = x - y;
+        if (y == 0) {
+          state.volumeSlidePerTick = x;
+          if (x == 0x0F) state.noteVolume = clampInt(state.noteVolume + x, 0, 64);
+        } else if (x == 0) {
+          state.volumeSlidePerTick = -y;
+          if (y == 0x0F) state.noteVolume = clampInt(state.noteVolume - y, 0, 64);
+        } else if (y == 0x0F) {
+          state.noteVolume = clampInt(state.noteVolume + x, 0, 64);
+        } else if (x == 0x0F) {
+          state.noteVolume = clampInt(state.noteVolume - y, 0, 64);
+        } else {
+          state.volumeSlidePerTick = x - y;
+        }
         countEffect(stats.effects[static_cast<std::size_t>(kFxK - 1)], Disposition::Carried);
         break;
       }
@@ -1847,9 +2014,19 @@ Simulation simulateChannels(const Module& module, const TimelineWalk& walk, cons
         else state.memoryD = p;
         const int x = (p >> 4) & 0x0F;
         const int y = p & 0x0F;
-        if (y == 0) state.volumeSlidePerTick = x;
-        else if (x == 0) state.volumeSlidePerTick = -y;
-        else state.volumeSlidePerTick = x - y;
+        if (y == 0) {
+          state.volumeSlidePerTick = x;
+          if (x == 0x0F) state.noteVolume = clampInt(state.noteVolume + x, 0, 64);
+        } else if (x == 0) {
+          state.volumeSlidePerTick = -y;
+          if (y == 0x0F) state.noteVolume = clampInt(state.noteVolume - y, 0, 64);
+        } else if (y == 0x0F) {
+          state.noteVolume = clampInt(state.noteVolume + x, 0, 64);
+        } else if (x == 0x0F) {
+          state.noteVolume = clampInt(state.noteVolume - y, 0, 64);
+        } else {
+          state.volumeSlidePerTick = x - y;
+        }
         countEffect(stats.effects[static_cast<std::size_t>(kFxL - 1)], Disposition::Approximated);
         ++stats.approximatedEvents;
         break;
@@ -1888,13 +2065,17 @@ Simulation simulateChannels(const Module& module, const TimelineWalk& walk, cons
         break;
       }
       case kFxP: {
+        // ITTECH/IT_M_EFF.INC InitCommandP: **Px0 slides LEFT by x, P0y slides RIGHT by y** (official:
+        // `[DI+40h] = -x` for x0 and `+y` for 0y; pan 0 = left, 64 = right). PxF pans LEFT by x once, PFx
+        // pans RIGHT by y once. A Pxy with BOTH nibbles non-F is a NO-OP in IT (InitCommandP7 returns), which
+        // this used to get wrong twice: the two per-tick directions were inverted and the both-nonzero case
+        // slid x-y per tick. (Audit finding, docs/140 §9.)
         const int x = (param >> 4) & 0x0F;
         const int y = param & 0x0F;
-        if (y == 0) state.panSlide = x;
-        else if (x == 0) state.panSlide = -y;
-        else if (y == 0x0F) state.panBase = clampDouble(state.panBase + x, 0.0, 64.0);
-        else if (x == 0x0F) state.panBase = clampDouble(state.panBase - y, 0.0, 64.0);
-        else state.panSlide = x - y;
+        if (y == 0) state.panSlide = -x;                              // Px0: left
+        else if (x == 0) state.panSlide = y;                          // P0y: right
+        else if (y == 0x0F) state.panBase = clampDouble(state.panBase - x, 0.0, 64.0);  // PxF: left now
+        else if (x == 0x0F) state.panBase = clampDouble(state.panBase + y, 0.0, 64.0);  // PFx: right now
         countEffect(stats.effects[static_cast<std::size_t>(kFxP - 1)], Disposition::Carried);
         break;
       }
@@ -1933,19 +2114,21 @@ Simulation simulateChannels(const Module& module, const TimelineWalk& walk, cons
       }
       case kFxR: {
         const int p = param;
-        if (p == 0) {
-          state.tremolo.active = state.tremoloSpeedMemory > 0;
-        } else {
+        if (p != 0) {
           const int speed = (p >> 4) & 0x0F;
           const int depth = p & 0x0F;
           if (speed > 0) state.tremoloSpeedMemory = speed * 4;
+          // InitCommandR: `ShL AH,1` -> depth = y*2 (no Old-Effects doubling for tremolo).
           if (depth > 0) state.tremoloDepthMemory = depth * 2;
-          state.tremolo.active = state.tremoloSpeedMemory > 0;
         }
         state.tremolo.speed = state.tremoloSpeedMemory;
         state.tremolo.depth = state.tremoloDepthMemory;
+        // The model's own tremolo effect (0xB8/0xB9/0xBA); see syncNativeLfos.
+        state.tremoloWanted = state.tremoloSpeedMemory > 0 && state.tremoloDepthMemory > 0;
+        state.tremoloWantedSpeed = state.tremoloSpeedMemory / 4;
+        state.tremoloWantedDepthUnits = state.tremoloDepthMemory;
         ++stats.lfos[static_cast<std::size_t>(ItLfoClass::Tremolo)].sites;
-        ++stats.lfos[static_cast<std::size_t>(ItLfoClass::Tremolo)].baked;
+        ++stats.lfos[static_cast<std::size_t>(ItLfoClass::Tremolo)].armed;
         countEffect(stats.effects[static_cast<std::size_t>(kFxR - 1)], Disposition::Carried);
         break;
       }
@@ -2033,19 +2216,21 @@ Simulation simulateChannels(const Module& module, const TimelineWalk& walk, cons
       }
       case kFxY: {
         const int p = param;
-        if (p == 0) {
-          state.panbrello.active = state.panbrelloSpeedMemory > 0;
-        } else {
+        if (p != 0) {
           const int speed = (p >> 4) & 0x0F;
           const int depth = p & 0x0F;
+          // InitCommandY: speed is the raw x nibble (a 4x larger table = 4x slower); depth = y*2.
           if (speed > 0) state.panbrelloSpeedMemory = speed;
           if (depth > 0) state.panbrelloDepthMemory = depth * 2;
-          state.panbrello.active = state.panbrelloSpeedMemory > 0;
         }
         state.panbrello.speed = state.panbrelloSpeedMemory;
         state.panbrello.depth = state.panbrelloDepthMemory;
+        // The model's own pan LFO (0xBC/0xBD/0xBE), so the Pan tab carries the panbrello nodes.
+        state.panLfoWanted = state.panbrelloSpeedMemory > 0 && state.panbrelloDepthMemory > 0;
+        state.panLfoWantedSpeed = state.panbrelloSpeedMemory;
+        state.panLfoWantedDepthUnits = state.panbrelloDepthMemory;
         ++stats.lfos[static_cast<std::size_t>(ItLfoClass::Panbrello)].sites;
-        ++stats.lfos[static_cast<std::size_t>(ItLfoClass::Panbrello)].baked;
+        ++stats.lfos[static_cast<std::size_t>(ItLfoClass::Panbrello)].armed;
         countEffect(stats.effects[static_cast<std::size_t>(kFxY - 1)], Disposition::Carried);
         break;
       }
@@ -2078,7 +2263,9 @@ Simulation simulateChannels(const Module& module, const TimelineWalk& walk, cons
       if (state.linearSlides) {
         state.linearPitch += static_cast<double>(state.pitchSlideUnits) / kItSlideUnitsPerSemitone;
       } else {
-        state.amigaPeriod += static_cast<double>(state.pitchSlideUnits);
+        // `pitchSlideUnits` is POSITIVE = PITCH UP (the linear-slide convention); an Amiga-mode slide raises
+        // the period when the pitch goes down, hence the negation.
+        state.amigaPeriod -= static_cast<double>(state.pitchSlideUnits);
       }
     }
     if (state.glideActive) {
@@ -2105,30 +2292,10 @@ Simulation simulateChannels(const Module& module, const TimelineWalk& walk, cons
         }
       }
     }
-    if (state.vibrato.active) {
-      state.vibrato.position = (state.vibrato.position + state.vibrato.speed) & 0xFF;
-      const int wave = itWaveValue(state.vibrato.waveform, state.vibrato.position, channel, tick, 0);
-      int delta = itLfoDelta(wave, state.vibrato.depth);
-      if (state.oldEffects) delta = -delta;
-      state.vibratoSemitones = static_cast<double>(delta) / kItSlideUnitsPerSemitone;
-    }
-    if (state.tremolo.active) {
-      state.tremolo.position = (state.tremolo.position + state.tremolo.speed) & 0xFF;
-      const int wave = itWaveValue(state.tremolo.waveform, state.tremolo.position, channel, tick, 1);
-      state.tremoloVolume = itLfoDelta(wave, state.tremolo.depth);
-    }
-    if (state.panbrello.active && state.panbrello.depth > 0) {
-      if ((state.panbrello.waveform & 3) == 3) {
-        if (--state.panbrello.position <= 0) {
-          state.panbrello.position = std::max(1, state.panbrello.speed);
-          state.panbrelloPan = itRandomWave(channel, tick, 2) * state.panbrello.depth / 64;
-        }
-      } else {
-        state.panbrello.position = (state.panbrello.position + state.panbrello.speed) & 0xFF;
-        const int wave = itWaveValue(state.panbrello.waveform, state.panbrello.position, channel, tick, 2);
-        state.panbrelloPan = itLfoDelta(wave, state.panbrello.depth);
-      }
-    }
+    // THE CHANNEL LFOs ARE NOT BAKED ANY MORE. H/U (vibrato), R (tremolo) and Y (panbrello) are emitted as the
+    // model's own 0xB4/0xB8/0xBC families by `syncNativeLfos`, so they appear as their own rack tabs and use the
+    // Player's AKAO LFO path. Only the SAMPLE autovibrato (a different effect that the corpus does not use)
+    // remains baked, below.
     if (state.autovibratoActive) {
       state.autovibratoPosition = (state.autovibratoPosition + state.autovibratoSpeed) & 0xFF;
       state.autovibratoAccum += state.autovibratoRate;
@@ -2201,9 +2368,17 @@ Simulation simulateChannels(const Module& module, const TimelineWalk& walk, cons
   // ---- the tick loop ----
   int globalVolume = clampInt(module.header.globalVolume, 0, 128);
   std::size_t globalVolumeIndex = 0;
+  // THE ROW'S TEMPO, for the native LFO rate mapping: IT's speed nibble is per-tick and the driver's rate
+  // code is in Hz, so the arm code depends on the tempo in force at that row.
+  int currentBpm = clampInt(module.header.initialTempo, 32, 255);
+  std::size_t tempoIndex = 0;
   const int songEnd = std::max(walk.songEndTick, 1);
 
   for (int tick = 0; tick <= songEnd; ++tick) {
+    while (tempoIndex < walk.tempoChanges.size() && walk.tempoChanges[tempoIndex].first <= tick) {
+      currentBpm = clampInt(walk.tempoChanges[tempoIndex].second, 32, 255);
+      ++tempoIndex;
+    }
     while (globalVolumeIndex < walk.globalVolumeChanges.size() &&
            walk.globalVolumeChanges[globalVolumeIndex].first <= tick) {
       globalVolume = walk.globalVolumeChanges[globalVolumeIndex].second;
@@ -2238,6 +2413,11 @@ Simulation simulateChannels(const Module& module, const TimelineWalk& walk, cons
         state.tremolo.active = false;
         state.panbrello.active = false;
         state.volumeColumnVibrato = false;
+        // A ROW WITHOUT THE EFFECT TURNS IT OFF (IT's InitNoCommand clears the update flag), so the wanted
+        // state is cleared here and re-armed only by this row's H/U/R/Y, K or volume-column vibrato.
+        state.vibratoWanted = false;
+        state.tremoloWanted = false;
+        state.panLfoWanted = false;
         state.rowSlurred = false;
         state.vibratoSemitones = 0.0;
         state.tremoloVolume = 0;
@@ -2261,6 +2441,31 @@ Simulation simulateChannels(const Module& module, const TimelineWalk& walk, cons
         applyNoteData(channel, tick, state.pendingNote, state.pendingInstrument, state.pendingVolume);
         noteStartedThisTick = state.noteActive && state.noteStartTick == tick;
       }
+      // AN EMPTY ROW ENDS THE ROW-SCOPED EFFECTS. IT's InitNoCommand clears the channel's update state, so a
+      // row without a cell stops the LFOs and the other per-row effects; the boundary tick is known from the
+      // last row that had a cell. This used to leave the modulation state FROZEN at its last non-row-tick value
+      // (arpeggio stuck at +x, tremor stuck off = silence) for the rest of the note, because `updateTick` only
+      // runs on ticks inside a row that had a cell. (Audit finding Q7.)
+      if (!rowStarted && state.started && tick == state.channelEndTick && tick > state.rowTick) {
+        state.vibratoWanted = false;
+        state.tremoloWanted = false;
+        state.panLfoWanted = false;
+        state.arpeggioActive = false;
+        state.arpeggioOffset = 0;
+        state.tremorActive = false;
+        state.retriggerActive = false;
+        state.volumeSlidePerTick = 0;
+        state.fineVolume = 0;
+        state.channelVolumeSlide = 0;
+        state.panSlide = 0;
+        state.pitchSlideUnits = 0;
+        state.glideActive = false;
+        state.amigaGlide = false;
+        syncNativeLfos(channel, tick, currentBpm);
+      }
+      // THE NATIVE LFO EVENTS GO OUT AT THE ROW BOUNDARY, after this row's effect/volume-column/note data has
+      // said what it wants (0xB4/0xB8/0xBC families, see syncNativeLfos).
+      if (rowStarted) syncNativeLfos(channel, tick, currentBpm);
       if (!state.started) continue;
       if (!state.noteActive && tick > state.channelEndTick && state.nextSlot >= slots.size()) continue;
       state.globalVolume = globalVolume;
@@ -2639,22 +2844,29 @@ Result<ItImport> importIt(const Module& module, const ItImportOptions& options) 
                         std::to_string(stats.adsrResets) + " transparent-ADSR re-statement(s)");
   {
     int lfoArmedTotal = 0;
-    for (const ItLfoStat& lfo : stats.lfos) lfoArmedTotal += lfo.armed;
+    int lfoBakedTotal = 0;
+    for (const ItLfoStat& lfo : stats.lfos) {
+      lfoArmedTotal += lfo.armed;
+      lfoBakedTotal += lfo.baked;
+    }
     std::string line = "LFOs: ";
     for (int i = 0; i < static_cast<int>(kLfoNames.size()); ++i) {
       if (i > 0) line += ", ";
+      const ItLfoStat& lfo = stats.lfos[static_cast<std::size_t>(i)];
       line += std::string(kLfoNames[static_cast<std::size_t>(i)]) + " " +
-              std::to_string(stats.lfos[static_cast<std::size_t>(i)].sites) + " site(s) baked";
+              std::to_string(lfo.sites) + " site(s) " +
+              std::to_string(lfo.armed) + " armed / " + std::to_string(lfo.baked) + " baked";
     }
-    line += "; armed 0 (";
-    line += lfoArmedTotal == 0
-                ? "0xB4/0xB8/0xBC are not used: the PSX driver's depth law is asymmetric (positive offsets "
-                  "doubled) and its sine form ramps in over 117 of 159 entries, so a per-tick bake at 9.375 "
-                  "cents reproduces the source's rate/shape/phase more closely than any armed approximation "
-                  "(docs/140 §4)"
-                : "see the diagnostics";
-    line += ")";
-    diagnostics.push_back(line);
+    // THE USER'S 2026-10-24 RULING (docs/140 §4): H/U vibrado, R tremolo and Y panbrello are the MODEL'S OWN
+    // effects (0xB4/0xB8/0xBC families) so they get their own rack tabs and are editable; only the sample
+    // autovibrato (which the corpus does not use) is still baked. The rate and peak depth are matched against
+    // the driver's measured laws; the shape/phase are approximations and docs/140 §4 says which.
+    line += "; " + std::to_string(lfoArmedTotal) + " site(s) armed as 0xB4/0xB8/0xBC, " +
+            std::to_string(lfoBakedTotal) + " baked (docs/140 §4)";
+    if (lfoArmedTotal > 0 && lfoBakedTotal > 0) {
+      line += "; the baked ones are the sample autovibrato";
+    }
+    diagnostics.push_back(std::move(line));
   }
   // The effect census: every class that appeared, with its disposition and, for a dropped class, the reason.
   for (int letter = 1; letter <= 26; ++letter) {
