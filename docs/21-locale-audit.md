@@ -721,8 +721,9 @@ all in english). We need to audit all text in the app and see what's appropriate
 Part I/II above were audited at 451–483 keys; since then the app grew to **1,713 keys** (FF8/FF9/FFX/NDS/IT/SFX
 rounds), and the newest surfaces were written after the last locale pass.
 
-**Snapshot.** 1,713 → **1,844 catalogue keys**, `en` and `ja` identical (checked by `loc_catalog` and by parsing
-both files). **131 new keys** were added by this round; **zero** keys are missing from either catalogue.
+**Snapshot.** 1,713 → **1,853 catalogue keys**, `en` and `ja` identical (checked by `loc_catalog` and by parsing
+both files). **140 new keys** were added by this round; **zero** keys are missing from either catalogue.
+(The 131 of the first pass + 9 of the effect-name follow-up in §20.)
 
 ## 16. Method (four parallel audits + one integration pass)
 
@@ -737,6 +738,7 @@ one place only):
 | Song list / instrument / samples | song_list_pane.cpp, song_list_dialog.cpp, instrument_panel.cpp, sample_view_pane.cpp | 3 |
 | Editor views | piano roll, arrangement, tracker, MML, hex, aram, envelope, snap, keyboard | 2 |
 | Lead scope | song_panel.cpp, shell.cpp, playback.cpp, driver modal, driver-status document | 99 |
+| Follow-up (owner's second report) | effect display names: lane labels, rack tabs, Add Effect list | 9 |
 
 The scan covered `setText`/`setTitle`/`setToolTip`/`setPlaceholderText`, widget constructors, painted strings
 (`drawText`), context-menu actions, `QStringLiteral(...).arg(...)` templates, and the QDialogButtonBox standard
@@ -817,8 +819,12 @@ It is now:
 |---|---|
 | Opcode/register names, hex, MML/IT token dialects, note letter names, format acronyms (PSF/SPC/PSF2/WAV/MIDI/SF2/ARAM/ADSR), units, file paths | docs/07 §7.9/L-10: technical identifiers must match the docs and bug reports verbatim |
 | SPU reverb preset names (`Studio Large`, `Hall`, `Half Echo`, …) | the driver's own preset-table identifiers; the Reverb modal shows the same names |
-| **Effect names in the rack / Add Effect** (`Volume`, `Pan`, `Pitch Wheel`, `Reverb`, `Vibrato`, `Tremolo`, `ADSR`) | the rack's own design note treats them as format terms (L-10). This is the largest English group still on screen; translating it also means the tab strip, lane labels, add dialog and the self-test's expected tab text. Recorded as the next candidate for the owner to decide on — **not** silently ignored |
 | Importer reports, `--report`/`--selftest-*` output, import-note tooltip body, core error-detail strings, CLI `--help`, the driver-status compiled fallback | diagnostic output; localizing it would make error codes/tests locale-dependent (docs/07 §7.4) |
+
+**Effect names moved out of this table in §20.** They were the one non-technical group listed here, and the
+owner's second report was exactly that they were still English on the automation lanes. The core's
+`effectKindName()` remains the FORMAT identifier (docs, `--report`), but every UI surface now reads
+`effectDisplayName()` from the catalogue; only the `ADSR` acronym is identical in both languages by nature.
 
 Two of the audit groups also confirmed panes that needed **nothing**: `instrument_panel.cpp`,
 `sample_view_pane.cpp`, `effect_lanes_view.cpp` (no longer shown by the shell), tracker, MML, hex, ARAM,
@@ -829,15 +835,50 @@ built in core and was already translated).
 
 | What | Result |
 |---|---|
-| `ninja -C build-ui` (Release, full tree) | exit 0, **zero warnings/errors** in the log |
-| `ctest --test-dir build-ui` | **173 / 173 passed** (includes `loc_catalog`: key parity, no empty values, placeholder parity, generated table == catalogues) |
-| `--locale en --ui-strings` | **252 of 252 resolved PASS**, exit 0 |
-| `--locale ja --ui-strings` | **252 of 252 resolved PASS**, exit 0 (the report now fills every new hole through a runtime `std::span` substitution overload added to `akseq::loc::tr`) |
-| Japanese screenshots looked at | Song Info pane (fully Japanese, incl. bank name and import note), Driver Status modal (fully Japanese; English variant checked too), Open modal (`ファイル`/`フォルダ`), Add Effect dialog, effect rack (オートメーション / ノート / スナップ / グリッド: オフ / メイン / テンポ), Songs tab |
+| `ninja -C build-ui` (Release, full tree) | exit 0, **zero warnings/errors** in the log (re-run after §20) |
+| `ctest --test-dir build-ui` | **175 / 175 passed** (includes `loc_catalog`: key parity, no empty values, placeholder parity, generated table == catalogues) |
+| `--locale en --ui-strings` | **261 of 261 resolved PASS**, exit 0 |
+| `--locale ja --ui-strings` | **261 of 261 resolved PASS**, exit 0 (the report now fills every new hole through a runtime `std::span` substitution overload added to `akseq::loc::tr`) |
+| Japanese screenshots looked at | Song Info pane (fully Japanese, incl. bank name and import note), Driver Status modal (fully Japanese; English variant checked too), Open modal (`ファイル`/`フォルダ`), Add Effect dialog, effect rack (オートメーション / ノート / スナップ / グリッド: オフ / メイン / テンポ), **automation lanes (音量 / パン / リバーブ / スラー) and the rack tab strip in §20**, Songs tab |
 | Editable document | read from `docs/driver-status.md` in a source run; `--shot-dialog driverstatus` renders its rows and its "edit driver-status.md" footer |
 
-**The honest limit.** This round did not localize the effect names (table above), and it did not translate the
-long-form help/about prose — those were already Japanese from earlier rounds. It also cannot make the
-catalogue itself a build gate against *English that has no key*: the new `--ui-strings` entries only cover keys
-someone listed. The defence that would catch the next hardcoded literal remains the pseudo-locale idea from
-docs/07 §7.10, which the project still does not implement.
+## 20. Follow-up — the owner's "automation lanes are still English" report
+
+**Symptom.** The user's next report: *"I'm still seeing automation lanes that don't have japanese
+translations"*, with a screenshot of the Sequencer tab showing lane labels `Volume`, `Pan`, `Reverb`, `Slur`
+and the rack tab strip `Volume Pan Reverb Slur Crossfade` under an otherwise Japanese window.
+
+**Cause.** The rack and the lanes view labelled their lanes with the CORE's `effectKindName()` — the stable
+format identifier used by the documentation and `--report` (L-10). That is the wrong call for a UI label, and
+the earlier audit round had accepted it as a deliberate decision rather than a defect; the owner's screenshot
+settled the argument.
+
+**Fix.** New `ui/effect_names.h` holds the single mapping `effectDisplayName(EffectKind, EffectNameFamily)`
+to the catalogue. It is used by:
+
+* the automation lane labels (rack `LaneCanvas::paintLane` and `effect_lanes_view.cpp`),
+* the rack tab strip (`rebuildTabs`) and its `retranslate()` pass (so F2 re-words the tabs too),
+* the Add Effect list, the quick-add tiles, page headers and the delete-confirm menu/dialog.
+
+`ReverbDepth` picks `effect.name.psx` / `effect.name.snes` by the running family (Reverb vs Echo); the switch
+effects reuse their existing `effect.switch.<kind>.name` keys; **9 new keys** cover the rest:
+`effect.kind.volume` (音量), `.pan` (パン), `.vibrato` (ビブラート), `.tremolo` (トレモロ), `.adsr` (ADSR),
+`.velocity` (ベロシティ (マテリア)), `.pitchWheel` (ピッチホイール), `.crossfade` (クロスフェード), `.other`
+(エフェクト). The `--selftest-ui` tab probes (Volume/Pan/Tremolo/ADSR/Velocity/Crossfade) were changed to
+compare against the SAME helper — otherwise a correctly-localized Japanese run would have reported FAIL on its
+own tabs. Diagnostic/report seams keep `effectKindName()` and stay English.
+
+**Verified, packaged binary included.** Full Release build zero warnings; **ctest 175/175** (2 more tests are
+registered in this tree than the first pass measured); `--ui-strings` **261/261** in both locales on
+`build-ui\ui\akseq-qt.exe`; Japanese screenshots looked at for the Sequencer automation lanes (音量 / パン /
+リバーブ / スラー), the rack tab strip and the Add Effect dialog (音量 / パン / ピッチホイール / リバーブ /
+ビブラート / トレモロ). The packaged dist binary was rebuilt and re-checked in `§19`'s terms before commit.
+
+**Note on the changelog.** `docs/releases/0.8.1.md` was being edited by another workstream during this
+follow-up (the checkin board recorded that claim), so the follow-up's bullet was added to that file only when
+it was free; this section is the audit-of-record either way.
+
+**The honest limit.** This round did not translate the long-form help/about prose — those were already
+Japanese from earlier rounds. It also cannot make the catalogue itself a build gate against *English that has
+no key*: the new `--ui-strings` entries only cover keys someone listed. The defence that would catch the next
+hardcoded literal remains the pseudo-locale idea from docs/07 §7.10, which the project still does not implement.
