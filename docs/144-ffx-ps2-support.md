@@ -397,6 +397,11 @@ Sustain too, so a track with no pedal can be given one. Verified by screenshot o
 `Sustain 88 pts` and the tab strip is `Main | Tempo | Markers | Volume | Reverb | Sustain`, and the Sustain
 page shows the pedal lane with its ON stretches and OFF gaps. `ffx_effects` asserts the rack row is `inUse`,
 the end state equals the model's last event, and the lane has one point per event (60/60).
+The switch page's LEFT PANE carries the same **ON / OFF** legend the lanes draw (the user, 2026-10-24:
+"ensure you add the on / off labels in the left pane of the effect pane like the others"): the labels
+sit against the schematic's right edge, ON above OFF, faint until a node is selected and then highlighting
+that node's state; this is generic for every switch page, not special-cased for Sustain. Screenshot:
+`scratch/lead/shots/sustain_labels_check.png` (Sustain page, labels present in the left pane).
 
 **The import/export round trip.** The importer emits the event at the source tick and keeps the source's
 own note lengths (the measured ledger still counts 524 sites / 1,086 deferred note-offs / 1,480 model

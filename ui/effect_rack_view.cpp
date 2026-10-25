@@ -589,6 +589,25 @@ class SwitchInfoPanel : public QWidget {
     // THE PREVIEW DRAWING. Schematic on purpose: it explains the mechanism, not the song's values.
     const QRectF picture(4, y, w - 8, 40);
     paintPreview(p, picture);
+    // THE ON/OFF LEGEND, IN THE LEFT PANE. The lane's own ON/OFF labels live in the gutter the pane covers on a
+    // per-effect page, so a switch page showed two states in its lane and neither word here; the user asked for
+    // them "in the left pane ... like the others". Drawn against the picture's right edge, ON above OFF, with
+    // the node's state highlighted when one is selected.
+    if (akseq::edit::isSwitchEffect(kind_)) {
+      const QString onText = QString::fromStdString(akseq::loc::tr("effect.rack.on"));
+      const QString offText = QString::fromStdString(akseq::loc::tr("effect.rack.off"));
+      const QFontMetrics small(theme_.uiFont(-3));
+      const int textW = std::max(small.horizontalAdvance(onText), small.horizontalAdvance(offText)) + 4;
+      const QRect onRect(static_cast<int>(picture.right()) - textW, static_cast<int>(picture.top()) + 1,
+                         textW, small.height());
+      const QRect offRect(static_cast<int>(picture.right()) - textW,
+                          static_cast<int>(picture.bottom()) - small.height() - 1, textW, small.height());
+      p.setFont(theme_.uiFont(-3));
+      p.setPen(hasSelection_ && on_ ? theme_.accent : theme_.textFaint);
+      p.drawText(onRect, Qt::AlignRight | Qt::AlignVCenter, onText);
+      p.setPen(hasSelection_ && !on_ ? theme_.accent : theme_.textFaint);
+      p.drawText(offRect, Qt::AlignRight | Qt::AlignVCenter, offText);
+    }
     // THE ONE SENTENCE. Wrapped by hand against the widget's width so the panel needs no child labels.
     const QString explain = QString::fromStdString(akseq::loc::tr(
         std::string("effect.switch.") + switch_info::keyFor(kind_) + ".explain"));
