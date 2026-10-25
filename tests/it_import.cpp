@@ -705,6 +705,220 @@ void testNativeLfoEffects() {
 }
 
 // =====================================================================================================
+// 7d. THE EFFECT-LAW MATRIX (audit round 2): one assertion per family, each against the law the official
+// Impulse Tracker 2.14 source implements (see scratch/itref_IT_M_EFF.INC / scratch/itref_IT_MUSIC.ASM and
+// docs/140 §9/§15). These are the checks the first audit round found MISSING - the families existed but no
+// test pinned their arithmetic, which is how the inverted pitch slides survived.
+// =====================================================================================================
+void testEffectLawMatrix() {
+  akseq::codec::it::ItImportOptions options;
+  options.buildBank = false;
+  const auto importOne = [&](Module module) {
+    return akseq::codec::it::importIt(module, options);
+  };
+  // AT the first non-row tick: the baked 0xA3 level, 0xAA pan or 0xD8 tuning value.
+  const auto firstAtTick = [](const Track& track, std::uint8_t opcode, int tick) -> int {
+    for (const Event& event : track.events) {
+      if (event.opcode == opcode && event.tick == tick) return static_cast<std::int8_t>(event.raw[0]);
+    }
+    return 9999;
+  };
+  const auto levelAt = [](const Track& track, int tick) -> int {
+    for (const Event& event : track.events) {
+      if (event.opcode == 0xA3 && event.tick == tick) return static_cast<int>(event.raw[0]);
+    }
+    return -1;
+  };
+  const auto panAt = [](const Track& track, int tick) -> int {
+    for (const Event& event : track.events) {
+      if (event.opcode == 0xAA && event.tick == tick) return static_cast<int>(event.raw[0]);
+    }
+    return -1;
+  };
+  // D0y: slide down y per tick (D04 -> volume 64-4 = 60 -> 60/64*127 = 119).
+  {
+    Module module = baseModule(1, 2);
+    addTone(module);
+    setNote(module, 0, 0, 60);
+    setEffect(module, 0, 0, 4 /*D*/, 0x04);
+    const auto imported = importOne(module);
+    check(imported.ok(), "law D: import succeeds");
+    if (imported.ok() && !imported.value.sequence.tracks.empty()) {
+      check(levelAt(imported.value.sequence.tracks[0], 1) == 119, "law D0y: volume slides down y per tick");
+    }
+  }
+  // D0F is the immediate -15: 64-15 = 49 -> 49/64*127 = 97 at the row tick.
+  {
+    Module module = baseModule(1, 2);
+    addTone(module);
+    setNote(module, 0, 0, 60);
+    setEffect(module, 0, 0, 4 /*D*/, 0x0F);
+    const auto imported = importOne(module);
+    if (imported.ok() && !imported.value.sequence.tracks.empty()) {
+      check(levelAt(imported.value.sequence.tracks[0], 0) == 97, "law D0F: the -15 is applied immediately");
+    }
+  }
+  // EEx fine: E4 -> SlideValue -4 = -1/16 semitone ONCE -> tuning raw round(-0.0625/0.09375) = -1.
+  {
+    Module module = baseModule(1, 2);
+    addTone(module);
+    setNote(module, 0, 0, 60);
+    setEffect(module, 0, 0, 5 /*E*/, 0xE4);
+    const auto imported = importOne(module);
+    if (imported.ok() && !imported.value.sequence.tracks.empty()) {
+      const int tuning = firstAtTick(imported.value.sequence.tracks[0], 0xD8, 0);
+      check(tuning == -1, "law EEx: fine portamento down x is one-shot (-x/64 semitone)");
+    }
+  }
+  // EFx is x*4 units (code-derived, undocumented in ITTECH): EF4 = 16 units = -0.25 st -> raw -3.
+  {
+    Module module = baseModule(1, 2);
+    addTone(module);
+    setNote(module, 0, 0, 60);
+    setEffect(module, 0, 0, 5 /*E*/, 0xF4);
+    const auto imported = importOne(module);
+    if (imported.ok() && !imported.value.sequence.tracks.empty()) {
+      check(firstAtTick(imported.value.sequence.tracks[0], 0xD8, 0) == -3,
+            "law EFx: extra-fine is FOUR TIMES the fine step (BL = x*4 in InitCommandE)");
+    }
+  }
+  // J arpeggio: base, +x, +y in WHOLE semitones on consecutive ticks (J12 -> 0, +1, +2).
+  {
+    Module module = baseModule(1, 4);
+    addTone(module);
+    setNote(module, 0, 0, 60);
+    setEffect(module, 0, 0, 10 /*J*/, 0x12);
+    const auto imported = importOne(module);
+    if (imported.ok() && !imported.value.sequence.tracks.empty()) {
+      const Track& track = imported.value.sequence.tracks[0];
+      check(firstAtTick(track, 0xD8, 1) == 11, "law J: arpeggio tick 1 is +x semitones");
+      check(firstAtTick(track, 0xD8, 2) == 21, "law J: arpeggio tick 2 is +y semitones");
+    }
+  }
+  // P an IT pan slide: Px0 goes LEFT by x (P40 -> 32-4 = 28 -> 28/64*127 = 56), P0y goes RIGHT.
+  {
+    Module left = baseModule(1, 2);
+    addTone(left);
+    setNote(left, 0, 0, 60);
+    setEffect(left, 0, 0, 16 /*P*/, 0x40);
+    const auto importedLeft = importOne(left);
+    if (importedLeft.ok() && !importedLeft.value.sequence.tracks.empty()) {
+      check(panAt(importedLeft.value.sequence.tracks[0], 1) == 56, "law Px0: pan slides LEFT");
+    }
+    Module right = baseModule(1, 2);
+    addTone(right);
+    setNote(right, 0, 0, 60);
+    setEffect(right, 0, 0, 16 /*P*/, 0x04);
+    const auto importedRight = importOne(right);
+    if (importedRight.ok() && !importedRight.value.sequence.tracks.empty()) {
+      check(panAt(importedRight.value.sequence.tracks[0], 1) == 71, "law P0y: pan slides RIGHT");
+    }
+    // Pxy with BOTH nibbles non-F is a NO-OP in IT (InitCommandP7 returns).
+    Module noop = baseModule(1, 2);
+    addTone(noop);
+    setNote(noop, 0, 0, 60);
+    setEffect(noop, 0, 0, 16 /*P*/, 0x24);
+    const auto importedNoop = importOne(noop);
+    if (importedNoop.ok() && !importedNoop.value.sequence.tracks.empty()) {
+      check(countOpcode(importedNoop.value.sequence.tracks[0], 0xAA) == 1,
+            "law Pxy: both nonzero nibbles do NOT slide (only the initial pan event exists)");
+    }
+  }
+  // V sets the global volume (V40 -> 64 of 128 -> level 64/128*127 = 64).
+  {
+    Module module = baseModule(1, 2);
+    addTone(module);
+    setNote(module, 0, 0, 60);
+    setEffect(module, 0, 0, 22 /*V*/, 0x40);
+    const auto imported = importOne(module);
+    if (imported.ok() && !imported.value.sequence.tracks.empty()) {
+      check(levelAt(imported.value.sequence.tracks[0], 0) == 64, "law V: global volume 64/128 halves the level");
+    }
+  }
+  // X maps pan with (param+2)>>2: X00 -> 0 (hard left), XFC -> 63.5 -> clamped 64? (0xFE>>2 = 63)
+  {
+    Module module = baseModule(1, 2);
+    addTone(module);
+    setNote(module, 0, 0, 60);
+    setEffect(module, 0, 0, 24 /*X*/, 0x00);
+    const auto imported = importOne(module);
+    if (imported.ok() && !imported.value.sequence.tracks.empty()) {
+      check(panAt(imported.value.sequence.tracks[0], 0) == 0, "law X: X00 is hard left");
+    }
+  }
+  // Q retriggers every y ticks (Q04 -> notes on ticks 0,4,8,12,16,20 in a 24-tick module).
+  {
+    Module module = baseModule(1, 4);
+    addTone(module);
+    setNote(module, 0, 0, 60);
+    setEffect(module, 0, 0, 17 /*Q*/, 0x04);
+    const auto imported = importOne(module);
+    if (imported.ok() && !imported.value.sequence.tracks.empty()) {
+      int notes = 0;
+      for (const Event& event : imported.value.sequence.tracks[0].events) {
+        if (event.category == akseq::codec::akao::Category::Note) ++notes;
+      }
+      // Q runs only during its own row's non-row ticks: interval 4 => one retrigger at tick 4 (the note at
+      // tick 0 plus one), not one per subsequent row.
+      check(notes == 2, "law Q: Q04 retriggers once inside its 5-tick row (tick 4)");
+    }
+  }
+  // T sets the tempo (T150 -> 80 BPM) as a 0xE8 event on the row.
+  {
+    Module module = baseModule(1, 2);
+    addTone(module);
+    setNote(module, 0, 0, 60);
+    setEffect(module, 0, 0, 20 /*T*/, 0x50);
+    const auto imported = importOne(module);
+    if (imported.ok() && !imported.value.sequence.tracks.empty()) {
+      check(countOpcode(imported.value.sequence.tracks[0], 0xE8) >= 1, "law T: a tempo event is written");
+    }
+  }
+  // W0F is the immediate -15 on the global volume: 128-15 = 113 -> 113/128*127 = 112.
+  {
+    Module module = baseModule(1, 2);
+    addTone(module);
+    setNote(module, 0, 0, 60);
+    setEffect(module, 0, 0, 23 /*W*/, 0x0F);
+    const auto imported = importOne(module);
+    if (imported.ok() && !imported.value.sequence.tracks.empty()) {
+      check(levelAt(imported.value.sequence.tracks[0], 0) == 112,
+            "law W0F: the -15 is applied once, not every tick");
+    }
+  }
+  // Hxy under OLD EFFECTS: depth is doubled (depth code 64 instead of 32 for H48).
+  {
+    Module module = baseModule(1, 8);
+    addTone(module);
+    module.header.oldEffects = true;
+    setNote(module, 0, 0, 60);
+    for (int row = 0; row < 6; ++row) setEffect(module, row, 0, 8 /*H*/, 0x48);
+    const auto imported = importOne(module);
+    if (imported.ok() && !imported.value.sequence.tracks.empty()) {
+      const auto depth = eventsWithOpcode(imported.value.sequence.tracks[0], 0xB5);
+      // Depth units become y*4*2 = 64; akaoVibratoDepthForIt(64) = round(64*1.5625/1.586) = 63.
+      check(!depth.empty() && depth[0]->raw[0] == 63,
+            "law OldEffects: H depth is doubled (y*4 -> *2 -> depth code 63)");
+    }
+  }
+  // AMIGA MODE: a gross E10 slide is a PERIOD delta on the note's own period, not on 1.0. Base period for
+  // C-5 is 1712, so one tick of 16 period units is -0.161 semitones -> tuning raw -2, NOT a 27-semitone jump.
+  {
+    Module module = baseModule(1, 2);
+    addTone(module);
+    module.header.linearSlides = false;
+    setNote(module, 0, 0, 60);
+    setEffect(module, 0, 0, 5 /*E*/, 0x10);
+    const auto imported = importOne(module);
+    if (imported.ok() && !imported.value.sequence.tracks.empty()) {
+      const int tuning = firstAtTick(imported.value.sequence.tracks[0], 0xD8, 1);
+      check(tuning <= 0 && tuning >= -8,
+            "law Amiga: E10 period slide is a fine DOWNWARD bend on the note's own period");
+    }
+  }
+}
+
+// =====================================================================================================
 // 8. LFOs: IT's vibrato is the MODEL'S OWN effect now (user 2026-10-24), not a bake
 // =====================================================================================================
 void testVibratoBake() {
@@ -1429,6 +1643,7 @@ int main() {
   run("pitch reset", testPitchResetsOnNewNote);
   run("pitch direction", testPitchSlideDirections);
   run("native LFOs", testNativeLfoEffects);
+  run("effect law matrix", testEffectLawMatrix);
   run("vibrato", testVibratoBake);
   run("programs", testProgramChanges);
   run("velocity", testVelocityTable);

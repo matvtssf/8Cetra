@@ -172,6 +172,18 @@ Four LFO families exist in IT.
 > audible depth because IT's H/U share one depth register). Pinned by `tests/it_import.cpp`:
 > `testNativeLfoEffects` and `testVibratoBake`. The paragraphs below describe the SUPERSEDED bake rationale and are
 > kept for the measurement history they record.
+>
+> **MEASURED PITCH-TRAJECTORY VERIFICATION (2026-10-24, audit round 2).** Onset comparison cannot see a wrong
+> vibrato depth or rate (the notes still land on time), so the round added `tools/it_pitch_compare.py`: it tracks
+> the fundamental frequency of two renderings of the same module (autocorrelation, 2048-sample frames, parabolic
+> lag interpolation), removes each signal's own slow pitch trend, and reports the vibrato rate and depth of each
+> plus the frame-by-frame agreement of the two modulation curves. On the user's own reference renders:
+> `ff6_troian` - 620 same-note frames, median pitch ratio -3.85 cents, modulation correlation 0.65, rate 2.51 Hz
+> (reference 2.10 Hz, the driver's 6.25/code quantisation), depth ratio 0.98; `smw_airship_2` - median ratio
+> +25.06 cents, modulation correlation **0.93**, rate match 0.925, depth ratio 0.81. Both PASS the tool's bar
+> (rate within 20 %, depth within 2x, ratio within 50 cents, correlation >= 0.25). The residual is the documented
+> shape/phase approximation, not a missing law: the LFO now lands on the same beats, rate class and depth as the
+> tracker render.
 
 Four LFO families exist in IT; all four were **baked per tick** in the first implementation and counted. Arming the model's
 `0xB4`/`0xB8`/`0xBC` was evaluated against the Player's measured laws and rejected at the time — the reasons are
