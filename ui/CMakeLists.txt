@@ -22,9 +22,23 @@ if(NOT DEFINED AKSEQ_UI_SOURCES)
                       "before add_subdirectory(ui)")
 endif()
 
+set(AKSEQ_WIN32_RESOURCES "")
+if(WIN32)
+  set(AKSEQ_WIN32_RESOURCES "${CMAKE_CURRENT_SOURCE_DIR}/8Cetra.rc")
+endif()
+
 add_executable(akseq-qt WIN32
   main.cpp
+  ${AKSEQ_UI_SOURCES}
+  ${AKSEQ_WIN32_RESOURCES}
 )
+
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/8Cetra.ico")
+  qt6_add_resources(akseq-qt "akseq_app_icon"
+    PREFIX "/app"
+    BASE "${CMAKE_CURRENT_SOURCE_DIR}"
+    FILES "${CMAKE_CURRENT_SOURCE_DIR}/8Cetra.ico" "${CMAKE_CURRENT_SOURCE_DIR}/8Cetra.svg")
+endif()
 
 # THE IN-APP MCP SERVER (docs/47). Winsock + std::thread rather than QTcpServer, deliberately: a Qt network
 # class would add a runtime DLL that `tools/package_dist.ps1` does not ship today, and a missing runtime DLL
