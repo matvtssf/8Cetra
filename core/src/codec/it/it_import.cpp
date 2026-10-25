@@ -1337,6 +1337,17 @@ Simulation simulateChannels(const Module& module, const TimelineWalk& walk, cons
     state.autovibratoAccum = 0;
     state.volumeEnv.restart();
     state.panEnv.restart();
+    // A NEW NOTE STARTS AT ITS OWN PITCH. IT's pitch modulation — the pitch envelope, vibrato/arpeggio/glide
+    // state, and the slides above — belongs to the note it was baked for. When the previous note ended with a
+    // nonzero 0xD8 still in force, the next note keyed on bent by it; the user's report is exactly that:
+    // "pitch bends need to automatically reset back to 0 on a new note". 0xD8 is absolute, so the reset is an
+    // explicit zero event, pushed BEFORE this note's own first pitch sample (an envelope that starts
+    // off-centre emits its value in `emitState` later in this same tick, so it wins).
+    if (state.lastTuning != 0) {
+      pushBaked(channel, tick, 0xD8, Category::Control, "Tuning", {0});
+      state.lastTuning = 0;
+      ++stats.tuningEvents;
+    }
     state.pitchEnv.restart();
     state.volumeBaked = options.bakeAutomation && state.volumeEnv.enabled;
     if (state.volumeBaked) ++stats.volumeEnvelopeNotes;
@@ -1356,7 +1367,11 @@ Simulation simulateChannels(const Module& module, const TimelineWalk& walk, cons
         pushBaked(channel, tick, 0xA3, Category::Control, "Volume", {0});
         state.lastLevel = 0;
         state.lastPan = -1;
-        state.lastTuning = 0;
+        // `lastTuning` IS NOT RESET HERE (the user's 2026-10-24 report: "pitch bends need to automatically
+        // reset back to 0 on a new note"). 0xD8 is an ABSOLUTE register, and this branch writes no 0xD8: the
+        // render is still holding whatever pitch the last baked sample left, so pretending the bake's change
+        // detector reads zero is exactly how the next note skipped its own reset and keyed on detuned. The
+        // reset belongs at the next note's start, where it is emitted.
         ++stats.volumeEvents;
       }
       return;

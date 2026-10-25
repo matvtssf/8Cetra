@@ -278,6 +278,28 @@ multiply with the baked curve (that would square the shape). When a note's envel
 envelope), the articulation's own derived ADSR is left in force. `ItImportStats::adsrResets` counts the
 re-statements.
 
+### 5.6 A new note starts at its own pitch (the user's 2026-10-24 follow-up)
+
+The user, after the first round of testing, verbatim: *"pitch bends need to automatically reset back to 0 on a new
+note"*. In IT every pitch modulation is per-note — the pitch envelope, vibrato/arpeggio, the `Exx`/`Fxx` slides and
+the `Gxx` glide state all belong to the note that is sounding; a new note starts at its written period. `0xD8` is an
+ABSOLUTE register in the model, so the bake has to state the reset itself. Two changes make that true:
+
+* At a note start (`startNote`), if the previous note left a nonzero tuning in force, an explicit
+  `0xD8` 0 event is emitted at the new note's tick, BEFORE its `Note` event (`eventRank`: baked control 3 < Note 4)
+  and before the new note's own first pitch sample (a pitch envelope that starts off-centre emits its value later in
+  the same tick and therefore wins).
+* The note-off path no longer zeroes the bake's change detector without emitting anything. It writes only the
+  `0xA3` 0 silence; the detector keeps describing what the render is actually holding, which is what lets the next
+  note know a reset is needed.
+
+Without this, a note following a released pitch-bent note keyed on detuned by the previous note's last envelope
+value (the change detector read zero while the absolute register did not). Regression test:
+`tests/it_import.cpp::testPitchResetsOnNewNote` builds note → note-cut → silence → note and asserts the second note's
+tick carries `0xD8` 0 before its Note event; it fails if either half of the fix is removed. Full-corpus effect: the
+only measured change is `0xD8` events 705,490 → 715,219 (+9,729 resets); notes, `0xA3`/`0xAA` bakes and every other
+count are unchanged (§15.2).
+
 ---
 
 ## 6. Notes, spans, and the note column's command bytes
@@ -662,7 +684,7 @@ The importer's own full-corpus walk (`AKSEQ_FULL_CORPUS=1 build-ui\tests\it_impo
 | `0xA1` program changes | 56,493 |
 | baked `0xA3` level events | 3,926,576 |
 | baked `0xAA` pan events | 474,143 |
-| `0xD8` tuning / `0xA4` slide events | 705,490 / 16,548 |
+| `0xD8` tuning / `0xA4` slide events | 715,219 / 16,548 |
 | velocity (Set Volume) sites | 426,702 |
 | notes with a baked volume envelope | 429,785 |
 | GFF slur notes | 26,551 |

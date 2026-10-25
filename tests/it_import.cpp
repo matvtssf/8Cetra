@@ -437,6 +437,86 @@ void testPitchEnvelopeBake() {
 }
 
 // =====================================================================================================
+// 7a. A NEW NOTE RESETS THE BAKED PITCH. The user's 2026-10-24 report, verbatim: "pitch bends need to
+// automatically reset back to 0 on a new note". The first note's pitch envelope is left at a nonzero value
+// when it is released, and the silence between the notes writes NO 0xD8 (only a 0xA3 silence), so the bake's
+// change detector used to be zeroed there; the second note's own first sample of 0 was then suppressed and
+// the new note keyed on still bent by the first note's envelope. The second note's tick must carry an
+// explicit 0xD8 0 BEFORE its Note event.
+// =====================================================================================================
+void testPitchResetsOnNewNote() {
+  Module module = baseModule(1, 24);
+  addTone(module);
+  Instrument& instrument = module.instruments[0];
+  instrument.pitchEnvelope.enabled = true;
+  instrument.pitchEnvelope.pointCount = 2;
+  instrument.pitchEnvelope.points[0] = {0, 0};
+  instrument.pitchEnvelope.points[1] = {10, 4};  // +2 semitones, held after the last node
+  setNote(module, 0, 0, 60);
+  // NOTE CUT (not key-off): the note ends AT the cut row, so the ticks before the next note are a real
+  // silence - the branch that writes 0xA3 0 and nothing else. That is the exact case the bug needed.
+  cell(module, 0, 6, 0).note = static_cast<std::int16_t>(akseq::codec::it::kNoteCut);  // tick 36
+  setNote(module, 12, 0, 67);  // tick 72 at speed 6: the note that must start at its own pitch
+  akseq::codec::it::ItImportOptions options;
+  options.buildBank = false;
+  const auto imported = akseq::codec::it::importIt(module, options);
+  check(imported.ok(), "pitch reset: import succeeds");
+  if (!imported.ok() || imported.value.sequence.tracks.empty()) return;
+  const Track& track = imported.value.sequence.tracks[0];
+
+  // The scenario needs the previous note to have left a nonzero tuning in force, and the track does have it.
+  std::int32_t secondNoteTick = -1;
+  int secondNoteIndex = -1;
+  int notesSeen = 0;
+  for (int i = 0; i < static_cast<int>(track.events.size()); ++i) {
+    const Event& event = track.events[static_cast<std::size_t>(i)];
+    if (event.category != akseq::codec::akao::Category::Note) continue;
+    if (++notesSeen == 2) {
+      secondNoteTick = event.tick;
+      secondNoteIndex = i;
+      break;
+    }
+  }
+  check(secondNoteTick > 0, "pitch reset: the second note is in the model");
+  std::int32_t lastBefore = 0;
+  int lastBeforeIndex = -1;
+  for (int i = 0; i < static_cast<int>(track.events.size()); ++i) {
+    const Event& event = track.events[static_cast<std::size_t>(i)];
+    if (event.opcode != 0xD8 || event.tick >= secondNoteTick) continue;
+    lastBefore = event.tick;
+    lastBeforeIndex = i;
+  }
+  check(lastBeforeIndex >= 0, "pitch reset: the first note baked 0xD8 tuning before the second note");
+  if (lastBeforeIndex >= 0) {
+    const Event& previous = track.events[static_cast<std::size_t>(lastBeforeIndex)];
+    check((previous.operand & 0x7F) != 0, "pitch reset: the tuning left in force is NOT zero (the bug case)");
+  }
+  check(secondNoteIndex > 0, "pitch reset: the second note event index is known");
+  // The reset: a 0xD8 event at the second note's tick, operand 0, ordered before the Note event.
+  int resetIndex = -1;
+  for (int i = 0; i < secondNoteIndex; ++i) {
+    const Event& event = track.events[static_cast<std::size_t>(i)];
+    if (event.opcode == 0xD8 && event.tick == secondNoteTick && (event.operand & 0xFF) == 0) {
+      resetIndex = i;
+    }
+  }
+  check(resetIndex >= 0,
+        "pitch reset: a new note emits an explicit 0xD8 0 before its own Note event");
+  if (resetIndex >= 0) {
+    check(resetIndex < secondNoteIndex,
+          "pitch reset: the reset is ordered before the Note event (the note starts at its written pitch)");
+  }
+  // And with no pitch modulation on the second note, nothing re-bends it after the reset at that tick.
+  for (std::size_t i = static_cast<std::size_t>(resetIndex < 0 ? 0 : resetIndex);
+       i < track.events.size(); ++i) {
+    const Event& event = track.events[i];
+    if (event.tick != secondNoteTick) continue;
+    check(event.opcode != 0xD8 || (event.operand & 0xFF) == 0,
+          "pitch reset: no nonzero tuning lands on the new note's own tick");
+  }
+}
+
+// =====================================================================================================
 // 8. LFOs: vibrato is baked (never armed), the waveform table and the amplitude law are the source's
 // =====================================================================================================
 void testVibratoBake() {
@@ -1152,6 +1232,7 @@ int main() {
   run("volume envelope", testVolumeEnvelopeBake);
   run("sustain envelope", testSustainLoop);
   run("pitch envelope", testPitchEnvelopeBake);
+  run("pitch reset", testPitchResetsOnNewNote);
   run("vibrato", testVibratoBake);
   run("programs", testProgramChanges);
   run("velocity", testVelocityTable);
