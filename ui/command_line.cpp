@@ -298,8 +298,8 @@ void registerOptions(QCommandLineParser& parser, CommandLineOptions& opts) {
                                  QStringLiteral("n"));
   parser.addOption(opts.trackOption);
   opts.railOption = QCommandLineOption(QStringLiteral("rail"),
-                                QStringLiteral("Select a 1-based rail tab (1 Songs, 2 Instruments, "
-                                               "3 Sequencer, 4 MML, 5 Samples)."),
+                                QStringLiteral("Select a 1-based rail tab (1 Song List, 2 Info, 3 Instruments, "
+                                               "4 Sequencer, 5 Tracker, 6 MML, 7 Samples)."),
                                 QStringLiteral("n"));
   parser.addOption(opts.railOption);
   opts.rackTabOption = QCommandLineOption(
@@ -307,6 +307,10 @@ void registerOptions(QCommandLineParser& parser, CommandLineOptions& opts) {
       QStringLiteral("Select a 0-based effect rack tab (0 Main, 1..N inserted effects)."),
       QStringLiteral("n"));
   parser.addOption(opts.rackTabOption);
+  opts.trackerExpandOption = QCommandLineOption(
+      QStringLiteral("tracker-expand"),
+      QStringLiteral("Open the Tracker tab with chord expansion ON, for a headless check."));
+  parser.addOption(opts.trackerExpandOption);
   opts.zoomOption = QCommandLineOption(QStringLiteral("zoom"),
                                 QStringLiteral("Zoom the shared axis by this factor, for a headless check."),
                                 QStringLiteral("factor"));

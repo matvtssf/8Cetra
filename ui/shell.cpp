@@ -15,6 +15,7 @@
 #include "akseq/edit/modulation.h"
 #include "modulation_dialog.h"
 #include "io_dialogs.h"
+#include "tracker_view.h"
 
 #include "akseq/base/error.h"
 #include "akseq/chip/spu_reverb.h"
@@ -634,6 +635,7 @@ constexpr RailEntry kRail[] = {
     {SidebarIcon::Info, "app.tab.info", "app.tab.info.hint"},
     {SidebarIcon::Instruments, "app.tab.instruments", "app.tab.instruments.hint"},
     {SidebarIcon::Sequencer, "app.tab.sequencer", "app.tab.sequencer.hint"},
+    {SidebarIcon::Tracker, "app.tab.tracker", "app.tab.tracker.hint"},
     {SidebarIcon::Mml, "app.tab.mml", "app.tab.mml.hint"},
     {SidebarIcon::Samples, "app.tab.samples", "app.tab.samples.hint"},
 };
@@ -761,8 +763,9 @@ void MainWindow::onRailChanged(int index) {
   const bool songListTab = (index == 0);
   const bool infoTab = (index == 1);
   const bool instrumentsTab = (index == 2);
-  const bool mmlTab = (index == mmlTabIndex_);  // 4
-  const bool samplesTab = (index == 5);
+  const bool trackerTab = (index == trackerTabIndex_);  // 4
+  const bool mmlTab = (index == mmlTabIndex_);          // 5
+  const bool samplesTab = (index == 6);
 
   // Page 0 is always the editor, so the tabs that own no pane of their own (Sequencer) show it rather
   // than a blank region — a blank body would read as "this tab is broken".
@@ -782,6 +785,11 @@ void MainWindow::onRailChanged(int index) {
       mainStack_->setCurrentIndex(1);
       // 0 = by program, 1 = by articulation id. The two tabs are the same model read two ways.
       instruments_->setTab(instrumentsTab ? 0 : 1);
+    } else if (trackerTab) {
+      if (trackerView_ != nullptr) {
+        mainStack_->setCurrentWidget(trackerView_);
+        trackerView_->setPlayheadTick(playback_.currentTick());
+      }
     } else if (mmlTab) {
       mainStack_->setCurrentIndex(2);
       // THE HEX VIEWER IS BUILT WHEN THE TAB THAT SHOWS IT IS SHOWN, not on every model change while the tab
@@ -2866,6 +2874,7 @@ void MainWindow::buildUi() {
     // The MML pane highlights the token under the playhead. Only when it is the visible tab: an extra
     // selection over a hidden document is work nobody can see.
     if (mml_ != nullptr && mml_->isVisible()) mml_->setPlayheadTick(tick);
+    if (trackerView_ != nullptr && trackerView_->isVisible()) trackerView_->setPlayheadTick(tick);
     // THE HEX GRID'S "REAL TIME" HALF (docs/89): the same tick, but resolved to the BYTES of the events the
     // document says are executing. Only the visible tab, for the same reason as the MML line above — the
     // span lookup is a binary search per track, but a hidden 64 KiB SPC has nothing to show.
@@ -3372,6 +3381,13 @@ void MainWindow::buildUi() {
   });
   mainStack_->addWidget(songListPane_);  // index 4
 
+  trackerView_ = new TrackerView(mainStack_);
+  trackerView_->setTheme(theme_);
+  connect(trackerView_, &TrackerView::seekRequested, this, [this](std::int32_t tick) {
+    seekTo(tick);
+  });
+  mainStack_->addWidget(trackerView_);  // index 5
+
   // ---- the empty-state page: what the body shows when every tab is hidden ----------------
   //
   // The old rule kept the Songs tab alive without a song because it was where a song was chosen. The
@@ -3868,6 +3884,9 @@ void MainWindow::retranslateUi() {
   // beside an otherwise Japanese window (docs/21).
   if (songPanel_ != nullptr) songPanel_->retranslate();
   if (songListPane_ != nullptr) songListPane_->retranslate();
+  // THE TRACKER PANE'S HEADER. Its title and its one control are catalog strings resolved when the pane was
+  // built, so without this line a Japanese window would keep an English header over a translated rail.
+  if (trackerView_ != nullptr) trackerView_->retranslate();
   // THE EMPTY-STATE PAGE. The two labels remember their catalog keys (set where they are built), so the
   // no-song body follows the language switch like everything else.
   if (emptyLabel_ != nullptr && emptyHint_ != nullptr) {
@@ -4041,6 +4060,7 @@ void MainWindow::applyTheme() {
   if (instruments_ != nullptr) instruments_->setTheme(theme_);
   if (songPanel_ != nullptr) songPanel_->setTheme(theme_);
   if (songListPane_ != nullptr) songListPane_->setTheme(theme_);
+  if (trackerView_ != nullptr) trackerView_->setTheme(theme_);
 }
 
 void MainWindow::reloadUiTheme() {
@@ -4069,6 +4089,7 @@ void MainWindow::reloadUiTheme() {
   if (instruments_ != nullptr) instruments_->setTheme(theme_);
   if (songPanel_ != nullptr) songPanel_->setTheme(theme_);
   if (songListPane_ != nullptr) songListPane_->setTheme(theme_);
+  if (trackerView_ != nullptr) trackerView_->setTheme(theme_);
 
   statusBar()->showMessage(QStringLiteral("UI theme refreshed (F5)"), 4000);
 }
@@ -8444,8 +8465,8 @@ std::vector<std::string> MainWindow::uiSelfTest() {
     const int page = mainStack_ == nullptr ? -1 : mainStack_->currentIndex();
     const int expectedPage =
         hasSong()
-            ? (tab == 0 ? 4 : tab == 1 ? 3 : (tab == 2 || tab == 5 ? 1 : tab == mmlTabIndex_ ? 2 : 0))
-            : 5;
+            ? (tab == 0 ? 4 : tab == 1 ? 3 : (tab == 2 || tab == 6 ? 1 : tab == trackerTabIndex_ ? mainStack_->indexOf(trackerView_) : tab == mmlTabIndex_ ? 2 : 0))
+            : (mainStack_ != nullptr ? mainStack_->indexOf(emptyPage_) : -1);
     const bool pageCorrect = (page == expectedPage);
     say("tab %d: rail=%d bodyPage=%d %s", tab + 1, railVisible ? 1 : 0, page,
         (railVisible && pageCorrect) ? "PASS: navigation reachable, the tab owns its page"
@@ -8548,7 +8569,7 @@ std::vector<std::string> MainWindow::uiSelfTest() {
                              : "FAIL: the loaded playback is not running the target's echo"));
       }
     }
-    onRailChanged(5);  // Samples, same panel read the other way
+    onRailChanged(6);  // Samples, same panel read the other way
     say("samples model: %s", instruments_->summary().toStdString().c_str());
   }
 
@@ -8698,7 +8719,10 @@ std::vector<std::string> MainWindow::uiStringsReport() const {
       // The RAIL, added because it was the one piece of navigation the user always sees and it was the
       // one piece that did not translate — its labels were English literals in the entry table. These
       // four lines are what stops that regressing unnoticed.
-      "app.tab.songlist",    "app.tab.info",       "app.tab.mml.hint",   "app.tab.samples.hint", "help.bindings",
+      "app.tab.songlist",    "app.tab.info",       "app.tab.tracker",    "app.tab.tracker.hint", "app.tab.mml.hint",   "app.tab.samples.hint", "help.bindings",
+      // AND THE TRACKER PANE'S OWN HEADER. A key that no call site reaches is a bracketed key on screen, so the
+      // two words the pane resolves for itself are listed here like every other new surface's.
+      "tracker.header.title", "tracker.header.expandChords", "tracker.header.expandChords.hint",
       // THE LOCALE-AUDIT ROUND (docs/21). Each of these was a hardcoded English literal or a bare `tr()`
       // that printed its own key; listing them here is what keeps a future edit from quietly turning any of
       // them back into English in one locale only.
@@ -9226,6 +9250,12 @@ void MainWindow::selectRackTabForCheck(int tabIndex) {
   if (rack_ != nullptr) {
     rack_->selectTab(tabIndex);
   }
+}
+
+bool MainWindow::setTrackerChordExpansionForCheck(bool expanded) {
+  if (trackerView_ == nullptr) return false;
+  trackerView_->setPolyphonyExpanded(expanded);
+  return trackerView_->polyphonyExpanded();
 }
 
 namespace {
@@ -20083,6 +20113,10 @@ void MainWindow::refreshFromModel() {
   refreshExpandedForViews();
   // The MML text IS the sequence, so any change to the model invalidates it.
   mml_->setSequence(&seq_);
+  if (trackerView_ != nullptr) {
+    trackerView_->setSequence(&seq_);
+    trackerView_->setDriver(&runningDriver());
+  }
   // THE HEX VIEWER SHOWS THE EDITED BYTES, not a copy taken at load. Rebuilt here — the one place every load
   // and every edit reaches — and only immediately when the MML tab is on screen; otherwise the dirty flag is
   // consumed by `onRailChanged` when the user opens the tab. That split is what makes "real time changes" cost

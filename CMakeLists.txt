@@ -137,6 +137,8 @@ set(AKSEQ_UI_SOURCES
   keyboard_pane.cpp
   knob.h
   knob.cpp
+  tracker_view.h
+  tracker_view.cpp
   mml_view.h
   mml_view.cpp
   # THE HEX VIEWER (docs/89): the MML tab's second pane. A view of the loaded document and the explanation of

@@ -64,6 +64,9 @@ struct CommandLineOptions {
   QCommandLineOption trackOption{QStringLiteral("uninitialised")};
   QCommandLineOption railOption{QStringLiteral("uninitialised")};
   QCommandLineOption rackTabOption{QStringLiteral("uninitialised")};
+  // THE TRACKER'S CHORD EXPANSION, for a before/after screenshot: the collapsed grid and the expanded one
+  // differ only in what the cells say, which a single still cannot show.
+  QCommandLineOption trackerExpandOption{QStringLiteral("uninitialised")};
   QCommandLineOption zoomOption{QStringLiteral("uninitialised")};
   QCommandLineOption scrollOption{QStringLiteral("uninitialised")};
   QCommandLineOption newSongOption{QStringLiteral("uninitialised")};

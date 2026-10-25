@@ -808,6 +808,15 @@ app.tab.tracker.hint = Tracker - Amiga-style pattern grid view
 app.tab.mml.hint = MML - the sequence as text
 app.tab.samples.hint = Samples - the bank's articulations
 
+# --- the Tracker tab (2026-10-24) ---------------------------------------------------------
+#. The pane's header strip, and its one control: the user asked for "an option to go one level deeper
+#. to show all the notes playing on that track" when a channel carries simultaneous notes (a MIDI file,
+#. FFX's piano music). The hint states the exclusion the user stated too: slurs and overlapping effects
+#. are NOT polyphony, so they never open a second sub-column.
+tracker.header.title = TRACKER PATTERN STREAM
+tracker.header.expandChords = Show Chords
+tracker.header.expandChords.hint = Show every note sounding at once on a channel (MIDI or FFX overlays). Slurs and overlapping effects do not count.
+
 
 #. The ARAM/memory size unit. The Win32 shell hardcoded the English "KiB" (inventory F4); the panel needs
 #. it as a catalog word so the figures are not unitless in a locale that spells it differently.

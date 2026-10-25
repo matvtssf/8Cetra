@@ -79,6 +79,33 @@ void drawSequencer(QPainter& p, qreal s, const QColor& c) {
   p.drawRect(QRectF(s * 0.62, s * 0.18, s * 0.035, s * 0.64));
 }
 
+void drawTracker(QPainter& p, qreal s, const QColor& c) {
+  // Amiga tracker pattern grid: vertical channel columns with discrete pattern rows.
+  p.setPen(Qt::NoPen);
+  const qreal colW = s * 0.18;
+  const qreal cols[3] = {s * 0.16, s * 0.41, s * 0.66};
+  const qreal rowH = s * 0.09;
+  const qreal rows[4] = {s * 0.20, s * 0.35, s * 0.50, s * 0.65};
+
+  for (int col = 0; col < 3; ++col) {
+    for (int row = 0; row < 4; ++row) {
+      if (row == 1 && col == 1) {
+        p.setBrush(c.lighter(150));
+      } else if (row == 2 && col != 1) {
+        p.setBrush(c);
+      } else {
+        QColor dim = c;
+        dim.setAlpha(120);
+        p.setBrush(dim);
+      }
+      p.drawRoundedRect(QRectF(cols[col], rows[row], colW, rowH), s * 0.02, s * 0.02);
+    }
+  }
+  // Subtle cursor line across row 1
+  p.setBrush(c);
+  p.drawRect(QRectF(s * 0.10, s * 0.44, s * 0.80, s * 0.025));
+}
+
 void drawMml(QPainter& p, qreal s, const QColor& c) {
   // A text cursor in a line of text: three faint rules and one bright caret.
   p.setPen(Qt::NoPen);
@@ -344,6 +371,7 @@ QIcon sidebarIcon(SidebarIcon which, const QColor& colour, int size) {  const qr
     case SidebarIcon::Info:        drawInfo(p, s, colour); break;
     case SidebarIcon::Instruments: drawInstruments(p, s, colour); break;
     case SidebarIcon::Sequencer:   drawSequencer(p, s, colour); break;
+    case SidebarIcon::Tracker:     drawTracker(p, s, colour); break;
     case SidebarIcon::Mml:         drawMml(p, s, colour); break;
     case SidebarIcon::Samples:     drawSamples(p, s, colour); break;
     case SidebarIcon::Gear:        drawGear(p, s, colour); break;

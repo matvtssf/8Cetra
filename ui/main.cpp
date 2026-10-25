@@ -494,6 +494,11 @@ int main(int argc, char** argv) {
     const int n = parser.value(opts.rackTabOption).toInt(&ok);
     if (ok) QTimer::singleShot(800, [&window, n]() { window.selectRackTabForCheck(n); });
   }
+  // THE TRACKER'S CHORD EXPANSION, turned on before the screenshot fires. `--rail 5` selects the tab; this
+  // only asks the pane for the deeper view, so the two images differ by exactly the option under test.
+  if (parser.isSet(opts.trackerExpandOption)) {
+    QTimer::singleShot(1100, [&window]() { (void)window.setTrackerChordExpansionForCheck(true); });
+  }
   if (parser.isSet(opts.newSongOption)) {
     const QString spec = parser.value(opts.newSongOption);
     const int colon = spec.indexOf(QLatin1Char(':'));

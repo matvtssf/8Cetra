@@ -20,6 +20,7 @@ enum class SidebarIcon {
   Info,         // an info mark (circle with 'i')
   Instruments,  // a piano key
   Sequencer,    // note blocks on a grid
+  Tracker,      // amiga tracker pattern columns grid
   Mml,          // a text cursor in a line
   Samples,      // a waveform
   // THE GEAR THAT OPENS PREFERENCES, pinned to the BOTTOM of the rail rather than in the tab column:

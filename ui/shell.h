@@ -567,6 +567,11 @@ class MainWindow : public QMainWindow {
   void selectRailForCheck(int index);
   // Select an effect rack tab by index, for a headless check.
   void selectRackTabForCheck(int tabIndex);
+  // THE TRACKER'S CHORD EXPANSION, drivable without a mouse. The user asked for "an option to go one level
+  // deeper to show all the notes playing on that track" when a channel carries simultaneous notes; a still
+  // image of the collapsed grid cannot show that the option changes the grid, so the flag exists to take
+  // the second image. Returns the pane's own readback, so a check can assert what was actually set.
+  bool setTrackerChordExpansionForCheck(bool expanded);
 
   // ---- THE FF4 IMPORT, DRIVABLE WITHOUT A MOUSE ------------------------------------------------
   //
@@ -1370,6 +1375,7 @@ class MainWindow : public QMainWindow {
   // user's "show real time changes". The loaded container's own bytes do not change while editing, so they
   // are kept in `documentBytes_` and only re-described when the load changes them.
   HexPane* hex_ = nullptr;
+  class TrackerView* trackerView_ = nullptr;
   // The documents currently offered, in selector order, and the same documents' stable ids (the pane's rows
   // carry their labels; the check needs to know which row is which kind).
   std::vector<HexPane::Source> hexSources_;
@@ -1483,7 +1489,8 @@ class MainWindow : public QMainWindow {
   void openHelpDialog();
   // (No `sidebarBody_`: the per-tab content column is gone along with the fixed left column. The rail
   // swaps tabs and the stack swaps panes, which is all the old column did.)
-  int mmlTabIndex_ = 4;  // the rail's MML entry (Song List=0, Info=1, Instruments=2, Sequencer=3, MML=4, Samples=5)
+  int trackerTabIndex_ = 4;  // the rail's Tracker entry
+  int mmlTabIndex_ = 5;  // the rail's MML entry (Song List=0, Info=1, Instruments=2, Sequencer=3, Tracker=4, MML=5, Samples=6)
   QString songPath_;
   // THE FOLDER ROW A `.spc` SONG WAS OPENED FROM. `songPath_` is a DISPLAY string for every SNES import
   // ("[source] title", the shape the FF4/FF5 routes write so the title bar and Song Info show a name), which
