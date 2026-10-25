@@ -167,3 +167,22 @@ DS/
 *.psf2lib
 tags_elpenguino.bat
 tags_manakoat.bat
+
+# AUDIT 09 (2026-10-25): regenerable local dirt that repeatedly surfaced as untracked status.
+# Every rule below covers machine-local output or a fixture extension, never source. The two PSX
+# research JSON dirs are byte-identical copies of scratch/psxresearch lists (docs/117 §117.7 says
+# they are not part of the move) - ignore them until they are deliberately promoted or deleted.
+/*.i
+/*.log
+/ninspc_*
+/*_err.txt
+/*.png
+/Testing/
+*.srm
+/CTPSX/*.json
+/FFAPSX/FF6/*.json
+/ff7-export-scratch/
+/ffx_export_oracle_tmp/
+/ffx_hardening_tmp/
+/rd-convert-scratch/
+/.mimocode/
