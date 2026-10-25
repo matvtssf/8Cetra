@@ -8,6 +8,7 @@
 #include <QHBoxLayout>
 #include <QLineEdit>
 #include <QPushButton>
+#include <QResizeEvent>
 
 #include <algorithm>
 
@@ -45,29 +46,30 @@ constexpr LevelRow kLevels[] = {
 };
 constexpr int kLevelCount = static_cast<int>(sizeof(kLevels) / sizeof(kLevels[0]));
 
-// THE PANE IS TWO ROWS INSIDE kRibbonHeight, so these are small on purpose: 18 + 1 + 20 + 4 of margins = 43 of the
-// 52px ribbon, which leaves the frame breathing and matches the height of the panes beside it.
-constexpr int kToggleWidth = 19;
-constexpr int kToggleHeight = 17;
-constexpr int kLevelBoxHeight = 20;
-constexpr int kArrowWidth = 12;
+// THE PANE IS TWO ROWS INSIDE the ribbon's height. The TOP row is the tall one — the user, 2026-10-24: "Snap button
+// must be large, top left. "3" and "." button must be as tall as one of the vu meter channels" — so nothing in that
+// row has a fixed height: the row takes everything the level list below it does not, and the two modifiers stretch to
+// fill it exactly as a VU channel stretches to fill its strip. Only the level list is a fixed height, and it is pushed
+// against the pane's BOTTOM edge ("The smart dropdown should be aligned to the button of the pane if possible").
+constexpr int kModifierWidth = 20;
+constexpr int kSnapMinWidth = 54;
+constexpr int kLevelBoxHeight = 18;
+constexpr int kArrowWidth = 14;
 
 }  // namespace
 
 SnapPane::SnapPane(const Theme& theme, QWidget* parent) : QFrame(parent), theme_(theme) {
   setObjectName(QStringLiteral("snapPane"));
-  // TWO ROWS IN ONE NARROW PANE (the user, 2026-10-24: "Let's move the Snap button and the 3 and . to be overtop of
-  // the dropdown to save some horizontal space"):
+  // TWO ROWS, WITH THE CONTROLS IN THE PROPORTIONS THE USER SPECIFIED (2026-10-24):
   //
-  //   [snap] [3] [.]          <- the switch and the two modifiers, in a row ABOVE
-  //   [      Smart   v     ]  <- the level list underneath, full width
+  //   [ SNAP (large) ][3][.]     <- the tall row: the switch is big and top-left, 3 and . are full-height like VU channels
+  //   [ Smart        v ]         <- the level list, flush to the pane's BOTTOM edge
   //
-  // The pane used to be one wide row (switch, list, 3, .) which cost 210px of header. Stacking the controls above the
-  // list costs nothing horizontally AND satisfies the earlier "extend the dropdown to the length of where those 2
-  // buttons were": the list already spans that width, and choosing a typed level hides the modifiers above it.
+  // No bottom margin on purpose: "The smart dropdown should be aligned to the button of the pane if possible" — the
+  // list sits on the pane's own bottom border rather than floating a couple of pixels above it.
   auto* column = new QVBoxLayout(this);
-  column->setContentsMargins(4, 2, 4, 2);
-  column->setSpacing(1);
+  column->setContentsMargins(4, 2, 4, 1);
+  column->setSpacing(2);
 
   auto* topRow = new QHBoxLayout();
   topRow->setContentsMargins(0, 0, 0, 0);
@@ -82,7 +84,10 @@ SnapPane::SnapPane(const Theme& theme, QWidget* parent) : QFrame(parent), theme_
   snapButton_->setObjectName(QStringLiteral("snapToggle"));
   snapButton_->setCheckable(true);
   snapButton_->setFocusPolicy(Qt::NoFocus);
-  snapButton_->setFixedSize(kToggleWidth, kToggleHeight);
+  // LARGE, AND TOP LEFT: no fixed size — it takes the tall row's height and shares the row's width with nothing but the
+  // two narrow modifiers, so it is the biggest control in the header apart from the transport buttons.
+  snapButton_->setMinimumWidth(kSnapMinWidth);
+  snapButton_->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Expanding);
   snapButton_->setToolTip(text("snap.toggle.hint"));
   connect(snapButton_, &QPushButton::clicked, this, [this](bool on) {
     grid_.enabled = on;
@@ -92,23 +97,22 @@ SnapPane::SnapPane(const Theme& theme, QWidget* parent) : QFrame(parent), theme_
     updateSnapIcon();
     emitChanged();
   });
-  topRow->addWidget(snapButton_);
+  topRow->addWidget(snapButton_, 1);
 
-  topRow->addStretch(1);
-
-  // THE MODIFIERS. "3" is the triplet (two thirds of the level) and "." the dotted one (one and a half times). Small
-  // square toggles, styled like the VU meter's ADSR/VOL/FULL column: transparent, dim when off, bright when engaged.
+  // THE MODIFIERS. "3" is the triplet (two thirds of the level) and "." the dotted one. They are NARROW AND TALL — the
+  // row's full height, like one of the VU meter's channel cells — rather than the tiny squares of the first draft.
   const auto makeModifier = [this, topRow](const char* key, const char* hintKey, const QString& glyph) {
     auto* b = new QPushButton(glyph, this);
     b->setCheckable(true);
     b->setFocusPolicy(Qt::NoFocus);
-    b->setFixedSize(kToggleWidth, kToggleHeight);
+    b->setFixedWidth(kModifierWidth);
+    b->setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Expanding);
     b->setToolTip(text(hintKey));
     b->setObjectName(QString::fromLatin1(key));
     {
       QFont f = b->font();
       f.setBold(true);
-      f.setPixelSize(9);
+      f.setPixelSize(11);
       b->setFont(f);
     }
     topRow->addWidget(b);
@@ -117,7 +121,7 @@ SnapPane::SnapPane(const Theme& theme, QWidget* parent) : QFrame(parent), theme_
   tripletButton_ = makeModifier("snapTriplet", "snap.triplet.hint", QStringLiteral("3"));
   dottedButton_ = makeModifier("snapDotted", "snap.dotted.hint", QStringLiteral("."));
 
-  column->addLayout(topRow);
+  column->addLayout(topRow, 1);
 
   levelBox_ = new QComboBox(this);
   levelBox_->setObjectName(QStringLiteral("snapLevelBox"));
@@ -178,7 +182,7 @@ SnapPane::SnapPane(const Theme& theme, QWidget* parent) : QFrame(parent), theme_
   // panes"). It is not given a fixed height: it fills the header's row exactly as the transport and VU panes do, so a
   // change to the ribbon's height moves all of them together.
   setSizePolicy(QSizePolicy::Preferred, QSizePolicy::Expanding);
-  setMinimumWidth(kToggleWidth * 3 + 40);
+  setMinimumWidth(kSnapMinWidth + kModifierWidth * 2 + 16);
 
   setTheme(theme);
   applyGridToWidgets();
@@ -227,9 +231,16 @@ void SnapPane::updateSnapIcon() {
   if (snapButton_ == nullptr) return;
   // Same two inks as the ADSR button's text: faint off, primary on. `on` also lets the glyph gain its engaged weight.
   const QColor ink = snapButton_->isChecked() ? theme_.textPrimary : theme_.textFaint;
-  const int glyph = kToggleHeight - 5;
+  // THE GLYPH IS DERIVED FROM THE BUTTON'S BOX, and the pane recomputes it on every resize (see resizeEvent): the switch
+  // is large now, and a 12px icon floating in a 40px button would read as a small control in a big frame.
+  const int glyph = std::clamp(std::min(snapButton_->width(), snapButton_->height()) - 8, 10, 32);
   snapButton_->setIcon(transportIcon(TransportIcon::Snap, ink, glyph, snapButton_->isChecked()));
   snapButton_->setIconSize(QSize(glyph, glyph));
+}
+
+void SnapPane::resizeEvent(QResizeEvent* event) {
+  QFrame::resizeEvent(event);
+  updateSnapIcon();
 }
 
 QString SnapPane::levelText(SnapUnit unit) const {

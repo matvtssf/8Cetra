@@ -761,6 +761,11 @@ void MainWindow::updateLoadedState() {
     b->setVisible(loaded);
     if (!loaded) b->setChecked(false);  // no tab exists to be selected
   }
+  // THE GROUPING RULES GO WITH THE TABS. A divider between nothing and nothing is furniture: with no song there are
+  // no tabs for the two rules to separate, and the user asked for them to be hidden in exactly that state.
+  for (QFrame* rule : rail_->findChildren<QFrame*>(QStringLiteral("railSeparator"))) {
+    rule->setVisible(loaded);
+  }
 
   // The panes that own an empty state get told, so "no song loaded" is said in the pane rather than only by
   // an absent tab. The instrument panel is one; the Song tab is not any more — it is hidden.
@@ -1664,11 +1669,11 @@ TransportBar::TransportBar(const Theme& theme, QWidget* parent) : QWidget(parent
   outer->setContentsMargins(0, 0, metrics::kPad, 0);
   outer->setSpacing(metrics::kPad);
 
-  // The RAIL's width is reserved, so the ribbon's controls start where the work area does. This used to
-  // reserve `kSidebarWidth` — the rail PLUS the 210px song-list column — and that column no longer exists, so
-  // reserving it indented every transport control by 210px of nothing. The alignment rule still holds; only
-  // the quantity changed, and it changed because the layout did.
-  outer->addSpacing(metrics::kRailWidth);
+  // NO RESERVATION FOR THE RAIL ANY MORE (the user, 2026-10-24: "If you can somehow move the sidebar so that the
+  // header pane is overtop it, that would be better than what we have because what we have looks a bit messy").
+  // The ribbon used to indent itself by `kRailWidth` so its controls lined up with the work area beside the rail,
+  // which left a 48px empty corner above the rail — the mess the user meant. The header now starts at the window's
+  // left edge and runs over the rail's column; the rail itself begins under the ribbon.
 
   // THE TRANSPORT IS TWO ROWS. The user: "Put the progress bar under the rewind/play/stop/loop/snap button
   // please." Inline, the bar competed with the buttons for the same strip and read as a fourth control; under

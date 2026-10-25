@@ -51,6 +51,9 @@ class SnapPane : public QFrame {
   [[nodiscard]] bool quantityEditableForCheck() const;
   [[nodiscard]] int modifiersVisibleForCheck() const;  // 2 when both buttons are shown, 0 when the typed level hides them
 
+ protected:
+  void resizeEvent(QResizeEvent* event) override;
+
  signals:
   // ONE signal: every control here edits the same SnapGrid, and the shell only ever needs to re-read it. A
   // signal per control would invite a caller to listen to three of five and act on a stale grid.
