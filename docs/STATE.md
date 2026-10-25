@@ -8,12 +8,25 @@ Long-form history lives in `docs/` and `docs/archive/`; the closed 2026-10-17 au
 current, this file wins; if it disagrees about a measurement, the measurement's own document wins.
 
 Snapshot: **2026-10-25** (after the workspace cleanup; `git log` is authoritative for the commit). **v0.8.0 is
-released** (tag `bd9cc1b`; notes `docs/releases/0.8.0.md`; artifacts in `dist/`). The 2026-10-17 audit-fix
+released** (tag `bd9cc1b`; notes `docs/releases/0.8.0.md`; artifacts in `dist/`) and **v0.8.1 is unreleased**
+(bilingual audit round — see the section below; notes `docs/releases/0.8.1.md`). The 2026-10-17 audit-fix
 programme is **closed out**. The owner's instruction of 2026-10-25: **all feature rounds are closed — bug
 squashing only.**
 Closed before the release: **SD2** (docs/133) and the **SuzukiSnes** family SD3/SMRPG (docs/134) land and play
 (native `sd2`/`sd3`/`smrpg` writers remain Phase-C stubs, so those games never default to ff7), and
 **FFX / PS2-SPU2** is executed (docs/144; round section at the end of this file). Nothing below is a work plan.
+
+## Unreleased — 0.8.1 (bilingual audit round, 2026-10-25)
+
+`core/include/akseq/version.h` is bumped to **0.8.1**; the changelog entry is `docs/releases/0.8.1.md`
+(publish with `tools/publish_release.ps1 -NotesFile docs/releases/0.8.1.md` once committed). A full EN/JA
+localization audit fixed the **Song Info pane**, the **Driver Status / driver-change modals** and the rest of
+the UI text that bypassed the catalog (details: `docs/21-locale-audit.md` Part III). Catalogue: **1,713 → 1,844
+keys**, en/ja identical. New: the driver-status list is an **editable document** (`docs/driver-status.md`, shipped
+beside `8Cetra.exe`; `package_dist.ps1` fails if it is missing). Verified: full Release build zero warnings,
+**ctest 173/173**, `--ui-strings` **252/252** in `en` and `ja`, Japanese screenshots looked at. Still English by
+decision: effect names in the rack/Add Effect (L-10 format terms — the next candidate if the owner wants them
+Japanese), preset names, opcode/hex/notation tokens and diagnostic output.
 
 ## Released — 0.8.0 (2026-10-25)
 

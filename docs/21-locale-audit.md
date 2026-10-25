@@ -709,3 +709,135 @@ user sees nothing rather than English), so it is recorded here and not invented 
   another agent was editing it. When it was finally edited, each change was small, anchored, and read back.
   `ui/io_dialogs.cpp`, `ui/song_panel.cpp` and `ui/shell.cpp` all changed underneath this round; every one of
   this round's edits was re-verified as still present at the end.
+
+---
+---
+
+# Part III — Second fix round: the bilingual audit (2026-10-25, for 0.8.1)
+
+**Written by the round that acted on the user's report:** *"I'm noticing some parts in the English version that
+are not being translated to japanese. Song info pane, song opening in its info modal (ie the driver progress is
+all in english). We need to audit all text in the app and see what's appropriate for japanese translation."*
+Part I/II above were audited at 451–483 keys; since then the app grew to **1,713 keys** (FF8/FF9/FFX/NDS/IT/SFX
+rounds), and the newest surfaces were written after the last locale pass.
+
+**Snapshot.** 1,713 → **1,844 catalogue keys**, `en` and `ja` identical (checked by `loc_catalog` and by parsing
+both files). **131 new keys** were added by this round; **zero** keys are missing from either catalogue.
+
+## 16. Method (four parallel audits + one integration pass)
+
+Because `ui/` is ~4 MB of code, the tree was split into four disjoint file groups, each audited by its own
+pass and reported back for integration (no two groups could write the same file; the catalogue was edited in
+one place only):
+
+| Group | Files | New keys |
+|---|---|---|
+| Dialogs | io/new-song/insert/reverb/export/lfo/modulation/instdest/update/help dialogs | 5 |
+| Rack | effect_rack_view.cpp, effect_lanes_view.cpp | 22 |
+| Song list / instrument / samples | song_list_pane.cpp, song_list_dialog.cpp, instrument_panel.cpp, sample_view_pane.cpp | 3 |
+| Editor views | piano roll, arrangement, tracker, MML, hex, aram, envelope, snap, keyboard | 2 |
+| Lead scope | song_panel.cpp, shell.cpp, playback.cpp, driver modal, driver-status document | 99 |
+
+The scan covered `setText`/`setTitle`/`setToolTip`/`setPlaceholderText`, widget constructors, painted strings
+(`drawText`), context-menu actions, `QStringLiteral(...).arg(...)` templates, and the QDialogButtonBox standard
+buttons. Each literal was classified as UI text (translate), technical identifier (keep), or diagnostic (keep,
+with the reason recorded). Every file was also checked for the docs/21 §10.2 class: a string resolved once at
+construction that a live language switch never re-resolves.
+
+## 17. What was actually broken
+
+### 17.1 The Song Info pane — the reported surface
+
+`ui/song_panel.cpp` had been rebuilt into a dashboard (docs/145) *after* the last locale pass, and most of its
+labels were English literals with a catalogue key passed to `markLabel` only sometimes:
+
+* card titles: `SOUND ENGINE DRIVER`, `PLAYBACK & LOOP STRUCTURE`, `HARDWARE DSP`, `SAMPLE MEMORY (ARAM)`;
+* rows: `Allocation Budget`, `Driver Architecture`, `Import Note`, `Channel Allocation Rule`, `Looping State`,
+  `Loop Range`, `Hardware Polyphony`, `Document State`, the four ARAM breakdown cells and the effect rows;
+* values: `Clean (Saved)` / `Modified (Unsaved)`, `Direct 1:1 Channel Allocation`, the reverb button/readouts;
+* KPI sub-captions: `Total playback duration`, `Master sequence tempo`, `Hardware channels allocated`,
+  `Across all sequence events`;
+* long tooltips (ARAM card, the four breakdown cells, the budget owner, the FFX SPU2 room).
+
+All of these are now catalogue sentences, and both the caption and its tooltip are marked for the
+`retranslate()` walk. The pane's helpers were changed to resolve their label text **from the key** (rather than
+taking an English literal plus a key), so a label cannot be marked and still hold another language's text.
+
+### 17.2 The import note was raw decoder English — and one key did not exist
+
+`SongFacts::importNote` is the importer's full English report. The pane printed its first selected line
+verbatim, so a Japanese window showed paragraphs such as `decoder: song data region: $1B00..$49DE ... a track
+is truncated if ...`. Its row label also carried `markLabel("song.importNote")`, a key present in **neither**
+catalogue — so a live F2 switch would have replaced the label with `⟦song.importNote⟧`.
+
+Decision: the decoder's report is diagnostic text (docs/07 §7.4/§7.9 keeps it stable and untranslated so bug
+reports and tests match), so the **row now shows a localized classification** — music incomplete / playback
+approximated / data converted / generic — and the complete report remains on the tooltip. The dangling key was
+created (`song.importNote`), so the row label is a real catalogue string in both languages.
+
+### 17.3 The driver-status modal — and the user's second report
+
+The next report was *"then why is this still in english?"* with the Driver Status modal: Japanese title and
+heading over English per-game sentences. That list had been written as a literal table in `ui/io_dialogs.cpp`.
+It is now:
+
+* **translated** (all 16 game titles and all 12 distinct status sentences, with shared sentences shared by key);
+* **driven by a document** — `docs/driver-status.md`, a bilingual markdown file the app reads at runtime
+  (beside the executable, then the working directory, then `docs/`), with the compiled catalogue table only as
+  a fallback when no document exists. Editing the document and restarting updates the in-app list with no
+  rebuild. `tools/package_dist.ps1` ships the file and **fails** when it is missing, so the packaged app cannot
+  silently lose the editable path;
+* **photographable headlessly** — `--shot-dialog driverstatus` was added, because the modal was previously
+  reachable only by clicking the Open modal's `i` button and therefore could not be verified by screenshot.
+
+### 17.4 Standard dialog buttons, and the rest
+
+* `QDialogButtonBox` standard buttons render with Qt's **English** defaults in this build (no `qtbase_ja`
+  translator is loaded). New Song (OK/Cancel), the Update dialog (Close) and the driver-change modal
+  (OK/Cancel) were affected; every one now sets `dialog.ok` / `dialog.cancel` / `dialog.close`.
+* Open modal: `FILE` / `FOLDER` badges → `ファイル` / `フォルダ`.
+* Insert Tempo/Meter wrote English undo labels that are substituted into `status.undid` → half-Japanese
+  sentences; catalogued.
+* Effect rack: AUTOMATION header, snap/grid controls, ECHO/REVERB SETTINGS, Markers page (title/count/empty
+  state/badges), LEN/TICK ghosts, measure:beat:tick tooltips, Add Effect and delete-confirm dialogs — 22 keys.
+  A latent missing-key bug (`⟦reverb.dialog.title⟧` in the Reverb editor) was fixed on the way.
+* Song list pane: `0 songs`, `(Active)`, `(unnamed)`, bytes tooltip; its `retranslate()` now re-fills rows and
+  info values, so a runtime switch no longer leaves the previous language behind.
+* Arrangement view: `#loop` region badge and the `ch N` fallback; the badge pill is measured from its text so
+  `#ループ` does not spill.
+* Bank names shown in the Song Info pane and transport were English prose built in `shell.cpp`/`playback.cpp`
+  (`game sample bank (auto, 18 articulations)`, `FF7 sample bank`, `replaced sample bank (...)`, …): now
+  catalogue sentences with `trPlural` for the singular form.
+* `retranslate()` coverage extended by one class: `EffectRackView::retranslate()` re-words its constructor-built
+  furniture (header caption, snap controls, the three built-in tab names), called from `retranslateUi()`.
+
+## 18. Still English, deliberately (with the reason)
+
+| Group | Why |
+|---|---|
+| Opcode/register names, hex, MML/IT token dialects, note letter names, format acronyms (PSF/SPC/PSF2/WAV/MIDI/SF2/ARAM/ADSR), units, file paths | docs/07 §7.9/L-10: technical identifiers must match the docs and bug reports verbatim |
+| SPU reverb preset names (`Studio Large`, `Hall`, `Half Echo`, …) | the driver's own preset-table identifiers; the Reverb modal shows the same names |
+| **Effect names in the rack / Add Effect** (`Volume`, `Pan`, `Pitch Wheel`, `Reverb`, `Vibrato`, `Tremolo`, `ADSR`) | the rack's own design note treats them as format terms (L-10). This is the largest English group still on screen; translating it also means the tab strip, lane labels, add dialog and the self-test's expected tab text. Recorded as the next candidate for the owner to decide on — **not** silently ignored |
+| Importer reports, `--report`/`--selftest-*` output, import-note tooltip body, core error-detail strings, CLI `--help`, the driver-status compiled fallback | diagnostic output; localizing it would make error codes/tests locale-dependent (docs/07 §7.4) |
+
+Two of the audit groups also confirmed panes that needed **nothing**: `instrument_panel.cpp`,
+`sample_view_pane.cpp`, `effect_lanes_view.cpp` (no longer shown by the shell), tracker, MML, hex, ARAM,
+envelope, snap and keyboard panes are fully catalogue-routed (the hex viewer's prose is 558 `hexdoc.*` keys
+built in core and was already translated).
+
+## 19. Verification performed
+
+| What | Result |
+|---|---|
+| `ninja -C build-ui` (Release, full tree) | exit 0, **zero warnings/errors** in the log |
+| `ctest --test-dir build-ui` | **173 / 173 passed** (includes `loc_catalog`: key parity, no empty values, placeholder parity, generated table == catalogues) |
+| `--locale en --ui-strings` | **252 of 252 resolved PASS**, exit 0 |
+| `--locale ja --ui-strings` | **252 of 252 resolved PASS**, exit 0 (the report now fills every new hole through a runtime `std::span` substitution overload added to `akseq::loc::tr`) |
+| Japanese screenshots looked at | Song Info pane (fully Japanese, incl. bank name and import note), Driver Status modal (fully Japanese; English variant checked too), Open modal (`ファイル`/`フォルダ`), Add Effect dialog, effect rack (オートメーション / ノート / スナップ / グリッド: オフ / メイン / テンポ), Songs tab |
+| Editable document | read from `docs/driver-status.md` in a source run; `--shot-dialog driverstatus` renders its rows and its "edit driver-status.md" footer |
+
+**The honest limit.** This round did not localize the effect names (table above), and it did not translate the
+long-form help/about prose — those were already Japanese from earlier rounds. It also cannot make the
+catalogue itself a build gate against *English that has no key*: the new `--ui-strings` entries only cover keys
+someone listed. The defence that would catch the next hardcoded literal remains the pseudo-locale idea from
+docs/07 §7.10, which the project still does not implement.

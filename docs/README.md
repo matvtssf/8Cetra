@@ -11,6 +11,10 @@
 - **[audits/07-fix-status.md](audits/07-fix-status.md)** — the 2026-10-17 audit's fix tracker (historical; every
   count there is that round's).
 - **[releases/0.8.0.md](releases/0.8.0.md)** — what v0.8.0 shipped.
+- **[releases/0.8.1.md](releases/0.8.1.md)** — the next release's changelog (unreleased): the bilingual
+  EN/JA audit, the Song Info pane and driver-status fixes, and the editable `driver-status.md` document.
+- **[driver-status.md](driver-status.md)** — the editable, bilingual driver-status list the app shows in
+  Help ▸ Driver Status (edit the file, restart; no rebuild).
 - **[../AGENTS.md](../AGENTS.md)** — workspace rules: how to verify, commit, search, and what not to do.
 - Historical round logs, plans and resumes are in **[archive/](archive/)**. They are evidence of what was
   tried, not current state; the table below keeps them for reference.
