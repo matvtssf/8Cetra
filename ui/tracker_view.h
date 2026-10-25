@@ -38,9 +38,26 @@ class TrackerView : public QWidget {
   [[nodiscard]] bool polyphonyExpanded() const noexcept;
   void setPolyphonyExpanded(bool expanded);
 
+  // THE CHANNEL HEADERS' STATE (the user, 2026-10-24): a muted channel's title is struck through and dimmed,
+  // a soloed one carries the solo colour. The masks are the SHELL's own — the same pair the arrangement's M/S
+  // buttons and the mixer drive — so this pane cannot show a mute the Player is not applying.
+  void setMuteSoloState(std::uint64_t mutedMask, std::uint64_t soloMask);
+
+  // HEADLESS SEAMS FOR THE CHANNEL HEADERS (the user, 2026-10-24, gave them three mouse gestures). A check
+  // that only called the shell's mute handler would prove the HANDLER works, not that a click on a header
+  // reaches it — so these post a REAL QMouseEvent to the grid's viewport at the header's centre and let the
+  // normal event path run. `track` is the 0-based model track; the button is Qt::LeftButton /
+  // Qt::MiddleButton / Qt::RightButton. False when that track has no column in this view.
+  [[nodiscard]] bool clickHeaderForCheck(int track, int button);
+
  signals:
   void seekRequested(std::int32_t tick);
   void trackSelected(int track);
+  // A channel-header gesture: "Left click = toggle mute. Middle Click = Solo that channel. Right click =
+  // unmute all channels." The shell applies them through its existing M/S handlers.
+  void muteToggleRequested(int track);
+  void soloToggleRequested(int track);
+  void clearMutesRequested();
 
  private:
   Theme theme_ = Theme::dark();

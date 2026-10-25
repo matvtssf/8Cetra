@@ -499,6 +499,17 @@ int main(int argc, char** argv) {
   if (parser.isSet(opts.trackerExpandOption)) {
     QTimer::singleShot(1100, [&window]() { (void)window.setTrackerChordExpansionForCheck(true); });
   }
+  // MUTE/SOLO FOR A TRACKER SCREENSHOT (`<mute>:<solo>`, 1-based, 0 = none). Applied through the real handlers
+  // so the image shows what the product shows.
+  if (parser.isSet(opts.trackerMuteSoloOption)) {
+    const QString spec = parser.value(opts.trackerMuteSoloOption);
+    const int colon = spec.indexOf(QLatin1Char(':'));
+    const int mute = colon > 0 ? spec.left(colon).toInt() : 0;
+    const int solo = colon > 0 ? spec.mid(colon + 1).toInt() : 0;
+    QTimer::singleShot(1100, [&window, mute, solo]() {
+      window.setTrackerMuteSoloForCheck(mute, solo);
+    });
+  }
   if (parser.isSet(opts.newSongOption)) {
     const QString spec = parser.value(opts.newSongOption);
     const int colon = spec.indexOf(QLatin1Char(':'));

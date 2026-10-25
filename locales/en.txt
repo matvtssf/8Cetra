@@ -816,6 +816,13 @@ app.tab.samples.hint = Samples - the bank's articulations
 tracker.header.title = TRACKER PATTERN STREAM
 tracker.header.expandChords = Show Chords
 tracker.header.expandChords.hint = Show every note sounding at once on a channel (MIDI or FFX overlays). Slurs and overlapping effects do not count.
+#. THE CHANNEL HEADER'S WORDS. The user asked for the LONG form of the channel name ("Write out CHANNEL 1,
+#. CHANNEL 2, etc no shortforms for that") and for the field captions to exist as translatable strings, so a
+#. JP session reads them in Japanese. {number} is the 1-based channel number the sequencer shows everywhere.
+tracker.col.channel = CHANNEL {number}
+tracker.col.note = NOTE
+tracker.col.inst = IN
+tracker.col.vol = VL
 
 
 #. The ARAM/memory size unit. The Win32 shell hardcoded the English "KiB" (inventory F4); the panel needs

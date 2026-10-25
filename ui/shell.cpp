@@ -3412,6 +3412,23 @@ void MainWindow::buildUi() {
   connect(trackerView_, &TrackerView::seekRequested, this, [this](std::int32_t tick) {
     seekTo(tick);
   });
+  // THE CHANNEL HEADERS' THREE GESTURES (the user, 2026-10-24): "Left click = toggle mute. Middle Click =
+  // Solo that channel. Right click = unmute all channels." They go through the SAME handlers the
+  // arrangement's M/S buttons call — a header click and a mixer button cannot leave the mixer in two states —
+  // and "unmute all" is the full reset the MML pane's `#track` right-click already performs: the song's own
+  // mutes cleared, and any solo with them.
+  connect(trackerView_, &TrackerView::muteToggleRequested, this, [this](int track) {
+    onMuteToggled(track);
+  });
+  connect(trackerView_, &TrackerView::soloToggleRequested, this, [this](int track) {
+    onSoloToggled(track);
+  });
+  connect(trackerView_, &TrackerView::clearMutesRequested, this, [this]() {
+    mutedMask_ = 0;
+    soloMask_ = 0;
+    applyMuteSolo();
+    statusBar()->showMessage(uiText("mml.track.unmute.all"), 4000);
+  });
   mainStack_->addWidget(trackerView_);  // index 5
 
   // ---- the empty-state page: what the body shows when every tab is hidden ----------------
@@ -7817,6 +7834,9 @@ void MainWindow::applyMuteSolo() {
   if (soloMask_ != 0) effective |= ~soloMask_;
   playback_.setMutedMask(effective);
   arrangement_->setMuteSolo(mutedMask_, soloMask_);
+  // THE TRACKER'S CHANNEL HEADERS show the same two masks: a muted channel's title is dimmed and struck
+  // through, a soloed one is marked, so the pane says what the Player is doing rather than keeping its own idea.
+  if (trackerView_ != nullptr) trackerView_->setMuteSoloState(mutedMask_, soloMask_);
 }
 
 void MainWindow::onMuteToggled(int track) {
@@ -8507,6 +8527,46 @@ std::vector<std::string> MainWindow::uiSelfTest() {
                                      : "FAIL: a tab change lost the navigation or its page");
   }
 
+  // THE TRACKER'S CHANNEL HEADERS, CLICKED (the user, 2026-10-24: "Left click = toggle mute. Middle Click =
+  // Solo that channel. Right click = unmute all channels"). A REAL QMouseEvent is posted at each header's
+  // centre — the point is derived from the grid's own column geometry — and the SHELL's masks are read back,
+  // so this proves the whole path (hit test -> grid callback -> TrackerView signal -> MainWindow handler ->
+  // mask -> header state) rather than any one link of it. The masks are restored before the check returns.
+  if (trackerView_ != nullptr && hasSong()) {
+    selectRailForCheck(trackerTabIndex_);
+    const std::uint64_t mutedBefore = mutedMask_;
+    const std::uint64_t soloBefore = soloMask_;
+
+    const bool leftPosted = trackerView_->clickHeaderForCheck(0, Qt::LeftButton);
+    const bool mutedAfterLeft = (mutedMask_ & 1ULL) != 0;
+    say("tracker header left click: posted=%d muted=%d %s", leftPosted ? 1 : 0,
+        mutedAfterLeft ? 1 : 0,
+        (leftPosted && mutedAfterLeft)
+            ? "PASS: a header left click toggles that channel's mute"
+            : "FAIL: a header left click did not reach the mute handler");
+
+    const bool middlePosted = trackerView_->clickHeaderForCheck(1, Qt::MiddleButton);
+    const bool soloedAfterMiddle = (soloMask_ & 2ULL) != 0;
+    say("tracker header middle click: posted=%d soloed=%d %s", middlePosted ? 1 : 0,
+        soloedAfterMiddle ? 1 : 0,
+        (middlePosted && soloedAfterMiddle)
+            ? "PASS: a header middle click solos that channel"
+            : "FAIL: a header middle click did not reach the solo handler");
+
+    const bool rightPosted = trackerView_->clickHeaderForCheck(0, Qt::RightButton);
+    const bool clearedAfterRight = mutedMask_ == 0 && soloMask_ == 0;
+    say("tracker header right click: posted=%d cleared=%d %s", rightPosted ? 1 : 0,
+        clearedAfterRight ? 1 : 0,
+        (rightPosted && clearedAfterRight)
+            ? "PASS: a header right click clears every mute and solo"
+            : "FAIL: a header right click did not clear the masks");
+
+    // Put the session back exactly as it was, so this check cannot colour the rest of the report.
+    mutedMask_ = mutedBefore;
+    soloMask_ = soloBefore;
+    applyMuteSolo();
+  }
+
   // The panes must be at BODY width, not the navigation column. The keyboard is the sharpest instrument
   // for this: at 210px it was 4.0 px per white key, which is a texture rather than a keyboard.
   //
@@ -8515,7 +8575,10 @@ std::vector<std::string> MainWindow::uiSelfTest() {
   // check makes is about the pane's own layout, which does not change with the load state; the load-state
   // claim is asserted by the no-song block above.
   if (instruments_ != nullptr && hasSong()) {
-    for (int tab : {2, 5}) {
+    // THE TWO TABS THAT SHOW THE BANK: Instruments (2) and Samples (3). This list was {2, 5} before the
+    // 2026-10-24 rail regrouping, when Samples was index 5; a stale index here would have measured the MML
+    // pane's visibility and called it the instrument pane.
+    for (int tab : {2, 3}) {
       onRailChanged(tab);
       const bool visible = instruments_->isVisible();
       const int w = instruments_->width();
@@ -8757,6 +8820,9 @@ std::vector<std::string> MainWindow::uiStringsReport() const {
       // AND THE TRACKER PANE'S OWN HEADER. A key that no call site reaches is a bracketed key on screen, so the
       // two words the pane resolves for itself are listed here like every other new surface's.
       "tracker.header.title", "tracker.header.expandChords", "tracker.header.expandChords.hint",
+      // The channel headers' words, listed for the same reason: they are resolved inside the pane's paint, and
+      // a missing entry would draw the raw key on a channel title in one locale only.
+      "tracker.col.channel", "tracker.col.note", "tracker.col.inst", "tracker.col.vol",
       // THE LOCALE-AUDIT ROUND (docs/21). Each of these was a hardcoded English literal or a bare `tr()`
       // that printed its own key; listing them here is what keeps a future edit from quietly turning any of
       // them back into English in one locale only.
@@ -9290,6 +9356,18 @@ bool MainWindow::setTrackerChordExpansionForCheck(bool expanded) {
   if (trackerView_ == nullptr) return false;
   trackerView_->setPolyphonyExpanded(expanded);
   return trackerView_->polyphonyExpanded();
+}
+
+void MainWindow::setTrackerMuteSoloForCheck(int mutedTrack1Based, int soloedTrack1Based) {
+  mutedMask_ = 0;
+  soloMask_ = 0;
+  if (mutedTrack1Based > 0 && mutedTrack1Based <= 64) {
+    mutedMask_ = std::uint64_t{1} << (mutedTrack1Based - 1);
+  }
+  if (soloedTrack1Based > 0 && soloedTrack1Based <= 64) {
+    soloMask_ = std::uint64_t{1} << (soloedTrack1Based - 1);
+  }
+  applyMuteSolo();
 }
 
 namespace {
@@ -20150,6 +20228,9 @@ void MainWindow::refreshFromModel() {
   if (trackerView_ != nullptr) {
     trackerView_->setSequence(&seq_);
     trackerView_->setDriver(&runningDriver());
+    // The masks are the shell's, and a LOAD can leave them as they were; the headers are told every refresh so
+    // they can never show the previous song's mute.
+    trackerView_->setMuteSoloState(mutedMask_, soloMask_);
   }
   // THE HEX VIEWER SHOWS THE EDITED BYTES, not a copy taken at load. Rebuilt here — the one place every load
   // and every edit reaches — and only immediately when the MML tab is on screen; otherwise the dirty flag is

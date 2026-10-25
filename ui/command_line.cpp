@@ -311,6 +311,14 @@ void registerOptions(QCommandLineParser& parser, CommandLineOptions& opts) {
       QStringLiteral("tracker-expand"),
       QStringLiteral("Open the Tracker tab with chord expansion ON, for a headless check."));
   parser.addOption(opts.trackerExpandOption);
+  // THE TRACKER'S CHANNEL-HEADER STATE, set before a screenshot: `<mute>:<solo>` as 1-based track numbers, 0
+  // for none. The header's mute/solo marks are the ONLY thing this pane draws differently for the masks, so a
+  // still image is the way to show they are drawn at all.
+  opts.trackerMuteSoloOption = QCommandLineOption(
+      QStringLiteral("tracker-mute-solo"),
+      QStringLiteral("Mute/solo tracks for a Tracker screenshot: <mute>:<solo>, 1-based, 0 for none."),
+      QStringLiteral("mute:solo"));
+  parser.addOption(opts.trackerMuteSoloOption);
   opts.zoomOption = QCommandLineOption(QStringLiteral("zoom"),
                                 QStringLiteral("Zoom the shared axis by this factor, for a headless check."),
                                 QStringLiteral("factor"));

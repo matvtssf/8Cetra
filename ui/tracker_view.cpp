@@ -5,6 +5,7 @@
 #include "akseq/loc/loc.h"
 
 #include <QAbstractScrollArea>
+#include <QApplication>  // the headless check posts a real mouse press at a channel header
 #include <QFontMetrics>
 #include <QHBoxLayout>
 #include <QKeyEvent>
@@ -43,7 +44,27 @@ QString formatHexByte(int val) {
 }
 
 constexpr int kHeaderHeight = 26;
-constexpr int kRowNumberWidth = 84;
+// THE ROW GUTTER, IN CHARACTER SLOTS. The user, 2026-10-24: "widen the column so people can read the
+// MMM:BB:TTT better", and the shape the example rows set:
+//
+//     0000 001:01:000     <- a MEASURE row: row index, then measure:beat:tick
+//     0001     01:012     <- any other row: the measure field is BLANK, beat:tick still prints
+//
+// so the gutter must hold "0000 " + "000:" + "01:000" = 15 slots. The width is computed from the font once
+// (`rowHeaderWidth_`) and every column width is a count of slots, never a measured string, which is what the
+// user asked for when they said the columns "should not shift if a font changes or text changes".
+constexpr int kRowGutterSlots = 15;
+// The data fields of one channel, in slots: NOTE, INST, VOL. The polyphonic NOTE sub-columns are 4 slots
+// each; a one-slot gutter separates every field, so the column is `4*polyphony + 1 + 4 + 1 + 4` slots.
+//
+// INST AND VOL ARE FOUR SLOTS, NOT TWO, AND THAT IS A LOCALISATION DECISION: their data is two hex digits,
+// but the Japanese captions (音色 / 音量) are two full-width glyphs — a full-width glyph is about two mono
+// slots, so two of them need four. At three slots they elided to "音…", a channel header that says nothing.
+// The count is FIXED, so the columns are identical in en and ja (the user's "columns static if text changes").
+constexpr int kNoteSlots = 4;
+constexpr int kInstSlots = 4;
+constexpr int kVolSlots = 4;
+constexpr int kFieldGapSlots = 1;
 
 struct TrackColumn {
   int trackIndex = 0;
@@ -89,7 +110,18 @@ class TrackerGrid : public QAbstractScrollArea {
     charW_ = std::max(1, metrics.horizontalAdvance(QLatin1Char('0')));
     rowHeight_ = metrics.height() + 3;
     baseline_ = (rowHeight_ + metrics.ascent() - metrics.descent()) / 2;
+    // THE GUTTER IS A SLOT COUNT (see kRowGutterSlots): widening it is one number, and the draw code and the
+    // scroll range read the same value so a longer stamp can never be clipped by a stale constant.
+    rowHeaderWidth_ = charW_ * kRowGutterSlots + 10;
     updateScrollBars();
+    viewport()->update();
+  }
+
+  // MUTE / SOLO AS THE HEADERS SHOW THEM. The masks are the shell's own (the same pair the arrangement's M/S
+  // buttons drive), so a header's state and a mixer button's state cannot disagree.
+  void setMuteSoloState(std::uint64_t muted, std::uint64_t solo) {
+    mutedMask_ = muted;
+    soloMask_ = solo;
     viewport()->update();
   }
 
@@ -136,6 +168,12 @@ class TrackerGrid : public QAbstractScrollArea {
   [[nodiscard]] bool autoFollow() const noexcept { return autoFollow_; }
 
   std::function<void(std::int32_t)> seekCallback;
+  // THE CHANNEL HEADER'S THREE GESTURES (the user, 2026-10-24): "Left click = toggle mute. Middle Click =
+  // Solo that channel. Right click = unmute all channels." The grid reports; the shell applies, through the
+  // same handlers the arrangement's M/S buttons and the MML pane's `#track` headers call.
+  std::function<void(int)> muteToggleCallback;
+  std::function<void(int)> soloToggleCallback;
+  std::function<void()> clearMutesCallback;
 
  protected:
   void resizeEvent(QResizeEvent* event) override {
@@ -144,8 +182,25 @@ class TrackerGrid : public QAbstractScrollArea {
   }
 
   void mousePressEvent(QMouseEvent* event) override {
+    const QPoint pos = event->position().toPoint();
+    // A CLICK IN THE HEADER STRIP IS A CHANNEL GESTURE, not a seek. The gutter (row stamps) is not a channel,
+    // so a click there falls through to the seek path below rather than muting channel 1.
+    if (pos.y() < kHeaderHeight) {
+      const int track = columnAtX(pos.x() + horizontalScrollBar()->value());
+      if (track >= 0) {
+        if (event->button() == Qt::LeftButton && muteToggleCallback) {
+          muteToggleCallback(track);
+        } else if (event->button() == Qt::MiddleButton && soloToggleCallback) {
+          soloToggleCallback(track);
+        } else if (event->button() == Qt::RightButton && clearMutesCallback) {
+          clearMutesCallback();
+        }
+        event->accept();
+        return;
+      }
+    }
     if (event->button() == Qt::LeftButton) {
-      const int clickY = event->position().toPoint().y();
+      const int clickY = pos.y();
       if (clickY >= kHeaderHeight && rowHeight_ > 0) {
         const int row = (clickY - kHeaderHeight + verticalScrollBar()->value()) / rowHeight_;
         if (row >= 0 && row < totalRows_) {
@@ -193,8 +248,10 @@ class TrackerGrid : public QAbstractScrollArea {
 
       const std::int32_t rowTick = r * ticksPerRow_;
       const bool isPlayhead = (r == currentPlayheadRow_);
-      const bool isMeasure = (r % (beatsPerMeasure_ * 4) == 0);
-      const bool isBeat = (r % 4 == 0);
+      // MEASURE AND BEAT LINES COME FROM THE TICK, not from a row count: a song whose metre changes still
+      // draws its bar lines where the metre puts them.
+      const bool isMeasure = (rowTick % ticksPerMeasure) == 0;
+      const bool isBeat = (rowTick % ticksPerBeat_) == 0;
 
       // Background row tint
       QRect rowRect(0, rowY, viewW, rowHeight_);
@@ -216,30 +273,41 @@ class TrackerGrid : public QAbstractScrollArea {
         p.drawLine(0, rowY, viewW, rowY);
       }
 
-      // Row number and Bar.Beat column (leftmost, fixed to scrollX)
+      // THE ROW STAMP (the user, 2026-10-24). A measure row carries its measure as well:
+      //     0000 001:01:000
+      //     0001     01:012      <- the measure field is BLANK, beat:tick still print
+      // The measure field is FOUR slots ("001:") on every row — filled on a bar line, spaces elsewhere — which
+      // is what keeps the beats and ticks of every row in one column.
       const int measureNum = (rowTick / ticksPerMeasure) + 1;
       const int beatNum = ((rowTick % ticksPerMeasure) / ticksPerBeat_) + 1;
-      const int subBeat = (rowTick % ticksPerBeat_) / ticksPerRow_;
+      const int tickInBeat = rowTick % ticksPerBeat_;
 
       p.setPen(isPlayhead ? theme_.textPrimary : (isMeasure ? theme_.textDim : theme_.textFaint));
-      const QString rowLabel = QStringLiteral("%1 %2.%3.%4")
-                                   .arg(r, 4, 10, QLatin1Char('0'))
-                                   .arg(measureNum, 2, 10, QLatin1Char('0'))
-                                   .arg(beatNum)
-                                   .arg(subBeat);
-      p.drawText(QRect(6 - scrollX, rowY, kRowNumberWidth - 10, rowHeight_),
+      const QString rowLabel =
+          isMeasure
+              ? QStringLiteral("%1 %2:%3:%4")
+                    .arg(r, 4, 10, QLatin1Char('0'))
+                    .arg(measureNum, 3, 10, QLatin1Char('0'))
+                    .arg(beatNum, 2, 10, QLatin1Char('0'))
+                    .arg(tickInBeat, 3, 10, QLatin1Char('0'))
+              : QStringLiteral("%1     %2:%3")
+                    .arg(r, 4, 10, QLatin1Char('0'))
+                    .arg(beatNum, 2, 10, QLatin1Char('0'))
+                    .arg(tickInBeat, 3, 10, QLatin1Char('0'));
+      p.drawText(QRect(6 - scrollX, rowY, rowHeaderWidth_ - 10, rowHeight_),
                  Qt::AlignLeft | Qt::AlignVCenter, rowLabel);
 
       // Data cells
       const auto rowIt = rowData_.find(r);
       const bool hasData = (rowIt != rowData_.end());
 
-      int curX = kRowNumberWidth - scrollX;
+      int curX = rowHeaderWidth_ - scrollX;
       int subColIndex = 0;
 
       for (std::size_t c = 0; c < columns_.size(); ++c) {
         const auto& col = columns_[c];
         const int colW = columnWidth(col);
+        const Fields f = fieldsFor(col, curX);
 
         // Draw vertical channel separator
         p.setPen(theme_.border);
@@ -252,13 +320,13 @@ class TrackerGrid : public QAbstractScrollArea {
           }
           ++subColIndex;
 
-          const int noteX = curX + 6 + pSub * (charW_ * 4);
+          const int noteX = f.noteX + pSub * (charW_ * kNoteSlots);
           // Note
           if (cell.key >= 0) {
             p.setPen(theme_.textPrimary);
             QString noteStr = formatTrackerNote(cell.key);
             if (cell.hasMultiple && !expandPolyphony_) noteStr += QLatin1Char('+');
-            p.drawText(QRect(noteX, rowY, charW_ * 4, rowHeight_), Qt::AlignLeft | Qt::AlignVCenter, noteStr);
+            p.drawText(QRect(noteX, rowY, charW_ * kNoteSlots, rowHeight_), Qt::AlignLeft | Qt::AlignVCenter, noteStr);
           } else if (cell.key == -2) {
             p.setPen(theme_.textDim);
             p.drawText(QRect(noteX, rowY, charW_ * 4, rowHeight_), Qt::AlignLeft | Qt::AlignVCenter, QStringLiteral("==="));
@@ -268,9 +336,10 @@ class TrackerGrid : public QAbstractScrollArea {
           }
         }
 
-        // Instrument & Volume columns at the right of the channel
-        const int instX = curX + 6 + col.polyphony * (charW_ * 4) + charW_;
-        const int volX = instX + charW_ * 3;
+        // Instrument & Volume: their positions come from the SAME `Fields` the column width is made of, so a
+        // caption, a polyphonic sub-column or a font cannot move them independently of the column.
+        const int instX = f.instX;
+        const int volX = f.volX;
 
         CellEntry firstCell;
         if (hasData && (subColIndex - col.polyphony) < static_cast<int>(rowIt->second.size())) {
@@ -280,75 +349,164 @@ class TrackerGrid : public QAbstractScrollArea {
         // Inst
         if (firstCell.program >= 0) {
           p.setPen(theme_.accent);
-          p.drawText(QRect(instX, rowY, charW_ * 2, rowHeight_), Qt::AlignLeft | Qt::AlignVCenter,
+          p.drawText(QRect(instX, rowY, charW_ * kInstSlots, rowHeight_), Qt::AlignLeft | Qt::AlignVCenter,
                      formatHexByte(firstCell.program));
         } else {
           p.setPen(theme_.textFaint);
-          p.drawText(QRect(instX, rowY, charW_ * 2, rowHeight_), Qt::AlignLeft | Qt::AlignVCenter, QStringLiteral(".."));
+          p.drawText(QRect(instX, rowY, charW_ * kInstSlots, rowHeight_), Qt::AlignLeft | Qt::AlignVCenter,
+                     QStringLiteral(".."));
         }
 
         // Vol
         if (firstCell.velocity >= 0) {
           p.setPen(theme_.accentHover);
-          p.drawText(QRect(volX, rowY, charW_ * 2, rowHeight_), Qt::AlignLeft | Qt::AlignVCenter,
+          p.drawText(QRect(volX, rowY, charW_ * kVolSlots, rowHeight_), Qt::AlignLeft | Qt::AlignVCenter,
                      formatHexByte(firstCell.velocity));
         } else {
           p.setPen(theme_.textFaint);
-          p.drawText(QRect(volX, rowY, charW_ * 2, rowHeight_), Qt::AlignLeft | Qt::AlignVCenter, QStringLiteral(".."));
+          p.drawText(QRect(volX, rowY, charW_ * kVolSlots, rowHeight_), Qt::AlignLeft | Qt::AlignVCenter,
+                     QStringLiteral(".."));
         }
 
         curX += colW;
       }
     }
 
-    // 2. Draw Column Headers (pinned to top)
+    // 2. THE HEADER STRIP (pinned to the top). The user asked for the ROW / BAR.BT captions to GO, so the
+    // gutter's header is left blank — the row stamps in the gutter say what they are.
     p.fillRect(QRect(0, 0, viewW, kHeaderHeight), theme_.panelBg);
     p.setPen(theme_.borderStrong);
     p.drawLine(0, kHeaderHeight - 1, viewW, kHeaderHeight - 1);
+    p.setPen(theme_.border);
+    p.drawLine(rowHeaderWidth_ - scrollX, 0, rowHeaderWidth_ - scrollX, kHeaderHeight);
 
-    // Leftmost header: ROW
-    p.setPen(theme_.textDim);
-    p.drawText(QRect(6, 0, kRowNumberWidth - 10, kHeaderHeight), Qt::AlignLeft | Qt::AlignVCenter,
-               QStringLiteral("ROW  BAR.BT"));
-
-    int headerX = kRowNumberWidth - scrollX;
+    int headerX = rowHeaderWidth_ - scrollX;
     for (std::size_t c = 0; c < columns_.size(); ++c) {
       const auto& col = columns_[c];
       const int colW = columnWidth(col);
+      const Fields f = fieldsFor(col, headerX);
+      const std::uint64_t bit = (col.trackIndex >= 0 && col.trackIndex < 64)
+                                    ? (std::uint64_t{1} << col.trackIndex)
+                                    : 0;
+      const bool muted = bit != 0 && (mutedMask_ & bit) != 0;
+      const bool soloed = bit != 0 && (soloMask_ & bit) != 0;
 
       p.setPen(theme_.border);
       p.drawLine(headerX, 0, headerX, kHeaderHeight);
-
-      // Title line: CH N
-      p.setPen(theme_.accent);
-      p.drawText(QRect(headerX + 4, 1, colW - 8, 12), Qt::AlignLeft | Qt::AlignVCenter,
-                 QStringLiteral("CH %1").arg(col.trackIndex + 1));
-
-      // Subheader: NOTE INST VOL
-      p.setPen(theme_.textFaint);
-      QString subHeader;
-      for (int pSub = 0; pSub < col.polyphony; ++pSub) {
-        if (col.polyphony > 1) {
-          subHeader += QStringLiteral("N%1 ").arg(pSub + 1);
-        } else {
-          subHeader += QStringLiteral("NOTE ");
-        }
+      if (soloed) {
+        // A SOLOED CHANNEL'S HEADER IS MARKED ACROSS ITS TOP, the way the mixer's S button reads: the strip
+        // is only 26px, so the state has to be a colour and a rule rather than another line of text.
+        p.fillRect(QRect(headerX + 1, 0, std::max(0, colW - 2), 2), theme_.soloed);
       }
-      subHeader += QStringLiteral("IN VL");
-      p.drawText(QRect(headerX + 4, 13, colW - 8, 11), Qt::AlignLeft | Qt::AlignVCenter, subHeader);
+
+      // "CHANNEL n" — the user asked for the long form: "Write out CHANNEL 1, CHANNEL 2, etc no shortforms".
+      p.setPen(muted ? theme_.textFaint : theme_.accent);
+      p.drawText(QRect(headerX + 4, 1, std::max(0, colW - 8), 12), Qt::AlignLeft | Qt::AlignVCenter,
+                 QString::fromStdString(akseq::loc::tr(
+                     "tracker.col.channel", {{"number", std::to_string(col.trackIndex + 1)}})));
+
+      // THE FIELD CAPTIONS, in the running language: the user asked for "NOTE IN VL" to be the Japanese
+      // equivalents under a JP locale. Each caption is CLIPPED to its own field's rect, so a translation
+      // longer than its slot is cut rather than painted over the next field — and because the geometry above
+      // is slot arithmetic that never reads the text, no translation can move a column.
+      p.setPen(theme_.textFaint);
+      const auto caption = [&](const QString& text, const QRect& rect) {
+        p.save();
+        p.setClipRect(rect);
+        p.drawText(rect, Qt::AlignLeft | Qt::AlignVCenter, text);
+        p.restore();
+      };
+      for (int pSub = 0; pSub < col.polyphony; ++pSub) {
+        const QString noteCaption =
+            col.polyphony > 1
+                ? QStringLiteral("%1%2").arg(QString::fromStdString(akseq::loc::tr("tracker.col.note")))
+                      .arg(pSub + 1)
+                : QString::fromStdString(akseq::loc::tr("tracker.col.note"));
+        caption(noteCaption,
+                QRect(f.noteX + pSub * (charW_ * kNoteSlots), 13, charW_ * kNoteSlots, 12));
+      }
+      caption(QString::fromStdString(akseq::loc::tr("tracker.col.inst")),
+              QRect(f.instX, 13, charW_ * kInstSlots, 12));
+      caption(QString::fromStdString(akseq::loc::tr("tracker.col.vol")),
+              QRect(f.volX, 13, charW_ * kVolSlots, 12));
+      if (muted) {
+        // A MUTED CHANNEL IS STRUCK THROUGH ITS TITLE, the one mark the strip has room for.
+        const int strikeY = 7;
+        p.setPen(theme_.textFaint);
+        p.drawLine(headerX + 4, strikeY, headerX + std::max(0, colW - 8), strikeY);
+      }
 
       headerX += colW;
     }
   }
 
  private:
-  [[nodiscard]] int columnWidth(const TrackColumn& col) const {
-    const int chars = col.polyphony * 4 + 3 + 2;
-    return chars * charW_ + 14;
+  // WHERE A CHANNEL'S THREE FIELDS START, in viewport pixels, for a column whose left edge is `curX`. One
+  // statement of the layout, read by the row painter AND the header painter, so a field caption can never sit
+  // over the wrong field — and every offset is a slot count, so no text can move it.
+  struct Fields {
+    int noteX = 0;
+    int instX = 0;
+    int volX = 0;
+  };
+
+  [[nodiscard]] Fields fieldsFor(const TrackColumn& col, int curX) const {
+    Fields f;
+    const int pad = 4;
+    f.noteX = curX + pad;
+    f.instX = f.noteX + charW_ * (kNoteSlots * col.polyphony + kFieldGapSlots);
+    f.volX = f.instX + charW_ * (kInstSlots + kFieldGapSlots);
+    return f;
   }
 
+  [[nodiscard]] int columnWidth(const TrackColumn& col) const {
+    // NOT `slots`: Qt defines `slots` as a macro, so a local of that name compiles to `const int = ...`.
+    const int slotCount =
+        kNoteSlots * col.polyphony + kFieldGapSlots + kInstSlots + kFieldGapSlots + kVolSlots;
+    return charW_ * slotCount + 8;  // 4px of padding at each end of the channel
+  }
+
+  // The track whose header contains viewport x `x` (already in content coordinates), or -1 for the gutter and
+  // for the empty space past the last channel.
+  [[nodiscard]] int columnAtX(int x) const {
+    if (x < rowHeaderWidth_) return -1;
+    int curX = rowHeaderWidth_;
+    for (const auto& col : columns_) {
+      const int w = columnWidth(col);
+      if (x >= curX && x < curX + w) return col.trackIndex;
+      curX += w;
+    }
+    return -1;
+  }
+
+  // THE HEADER'S CENTRE FOR A TRACK, in viewport coordinates, and a REAL click posted there. Used by the
+  // headless check: the point is derived from the SAME geometry the painter uses, so a hit test that agreed
+  // with a hand-written coordinate but disagreed with the drawing would fail here.
+  //
+  // PUBLIC because TrackerView's seam forwards to it; the two are a test surface, not part of the paint.
+ public:
+  [[nodiscard]] QPoint headerCenterForTrack(int track) const {
+    int curX = rowHeaderWidth_ - horizontalScrollBar()->value();
+    for (const auto& col : columns_) {
+      const int w = columnWidth(col);
+      if (col.trackIndex == track) return QPoint(curX + w / 2, kHeaderHeight / 2);
+      curX += w;
+    }
+    return QPoint(-1, -1);
+  }
+
+  bool postHeaderClick(int track, int button) {
+    const QPoint centre = headerCenterForTrack(track);
+    if (centre.x() < 0) return false;
+    QMouseEvent press(QEvent::MouseButtonPress, QPointF(centre), QPointF(centre),
+                      static_cast<Qt::MouseButton>(button), Qt::NoButton, Qt::NoModifier);
+    QApplication::sendEvent(viewport(), &press);
+    return true;
+  }
+
+ private:
   [[nodiscard]] int totalWidth() const {
-    int w = kRowNumberWidth;
+    int w = rowHeaderWidth_;
     for (const auto& col : columns_) {
       w += columnWidth(col);
     }
@@ -503,6 +661,9 @@ class TrackerGrid : public QAbstractScrollArea {
   int charW_ = 8;
   int rowHeight_ = 18;
   int baseline_ = 14;
+  // The row gutter's width in pixels: `kRowGutterSlots` characters plus a little air. Measured once per font
+  // and reused by the painter, the hit test and the scroll range.
+  int rowHeaderWidth_ = 130;
 
   const akseq::codec::akao::Sequence* seq_ = nullptr;
   const akseq::config::MusicSystemDriver* driver_ = nullptr;
@@ -516,6 +677,10 @@ class TrackerGrid : public QAbstractScrollArea {
 
   bool expandPolyphony_ = false;
   bool autoFollow_ = true;
+
+  // The shell's mute/solo masks, as the headers show them (see setMuteSoloState).
+  std::uint64_t mutedMask_ = 0;
+  std::uint64_t soloMask_ = 0;
 
   std::vector<TrackColumn> columns_;
   std::unordered_map<int, std::vector<CellEntry>> rowData_;
@@ -562,6 +727,11 @@ TrackerView::TrackerView(QWidget* parent) : QWidget(parent) {
   grid_->seekCallback = [this](std::int32_t tick) {
     emit seekRequested(tick);
   };
+  // THE CHANNEL HEADER'S GESTURES. The grid tells which TRACK was hit; the shell applies the mute/solo
+  // through its own handlers, so a header click and the arrangement's M button cannot end up in two states.
+  grid_->muteToggleCallback = [this](int track) { emit muteToggleRequested(track); };
+  grid_->soloToggleCallback = [this](int track) { emit soloToggleRequested(track); };
+  grid_->clearMutesCallback = [this]() { emit clearMutesRequested(); };
   layout->addWidget(grid_, 1);
 }
 
@@ -621,6 +791,14 @@ void TrackerView::setPolyphonyExpanded(bool expanded) {
     expandChordsBtn_->setChecked(expanded);
   }
   if (grid_ != nullptr) grid_->setPolyphonyExpanded(expanded);
+}
+
+void TrackerView::setMuteSoloState(std::uint64_t mutedMask, std::uint64_t soloMask) {
+  if (grid_ != nullptr) grid_->setMuteSoloState(mutedMask, soloMask);
+}
+
+bool TrackerView::clickHeaderForCheck(int track, int button) {
+  return grid_ != nullptr && grid_->postHeaderClick(track, button);
 }
 
 }  // namespace akseq::ui

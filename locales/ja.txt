@@ -658,6 +658,12 @@ app.tab.samples.hint = サンプル - バンクのアーティキュレーショ
 tracker.header.title = トラッカーパターンストリーム
 tracker.header.expandChords = コードを表示
 tracker.header.expandChords.hint = チャンネルで同時に鳴っているすべてのノートを表示します（MIDI や FFX の重ね）。スラーや重なったエフェクトは対象外です。
+#. チャンネルヘッダーの語。ユーザーの指示: チャンネル名は短縮せず「CHANNEL 1」のように書き出す。
+#. 各フィールドの見出しも翻訳対象で、日本語セッションではノート／音色／音量と表示します。
+tracker.col.channel = チャンネル {number}
+tracker.col.note = ノート
+tracker.col.inst = 音色
+tracker.col.vol = 音量
 
 
 song.aram.unit = KiB

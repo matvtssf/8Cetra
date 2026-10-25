@@ -67,6 +67,9 @@ struct CommandLineOptions {
   // THE TRACKER'S CHORD EXPANSION, for a before/after screenshot: the collapsed grid and the expanded one
   // differ only in what the cells say, which a single still cannot show.
   QCommandLineOption trackerExpandOption{QStringLiteral("uninitialised")};
+  // Mute/solo tracks for a Tracker screenshot (`<mute>:<solo>`, 1-based, 0 = none), so the channel headers'
+  // marks can be photographed: they are the only pixel difference the masks make in this pane.
+  QCommandLineOption trackerMuteSoloOption{QStringLiteral("uninitialised")};
   QCommandLineOption zoomOption{QStringLiteral("uninitialised")};
   QCommandLineOption scrollOption{QStringLiteral("uninitialised")};
   QCommandLineOption newSongOption{QStringLiteral("uninitialised")};

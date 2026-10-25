@@ -572,6 +572,9 @@ class MainWindow : public QMainWindow {
   // image of the collapsed grid cannot show that the option changes the grid, so the flag exists to take
   // the second image. Returns the pane's own readback, so a check can assert what was actually set.
   bool setTrackerChordExpansionForCheck(bool expanded);
+  // MUTE/SOLO FOR A TRACKER SCREENSHOT. Applies the shell's real handlers, so the still image shows the state
+  // the product would show, not a paint override. 0 means "that mask empty".
+  void setTrackerMuteSoloForCheck(int mutedTrack1Based, int soloedTrack1Based);
 
   // ---- THE FF4 IMPORT, DRIVABLE WITHOUT A MOUSE ------------------------------------------------
   //
