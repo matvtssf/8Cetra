@@ -619,6 +619,33 @@ class MainWindow : public QMainWindow {
   bool openSpcBytes(std::vector<std::uint8_t>& bytes, QString* error, const QString& label = {},
                     bool replaceBank = false, bool fromRom = false);
 
+  // ---- IMPULSE TRACKER (.it) — THE USER'S 2026-10-24 REQUEST (docs/138) ----------------------------
+  //
+  // A .it module is a STANDALONE FILE, not a PSF/SPC/ROM container: the driver registry's `it` input driver
+  // decodes and imports it through the same plugin contract every other source uses (64 channels -> tracks,
+  // envelopes/LFOs baked into the sequence, samples + instruments into the bank and the InstrumentModel, the
+  // volume column's per-note velocity into `velocities_`). This is the one route the file dialog, a command
+  // line and the song list all take.
+  bool openItModule(std::vector<std::uint8_t>& bytes, QString* error, const QString& path,
+                    const QString& label);
+  // THE .it OUTPUT DRIVER. The model + bank + the session's two side tables encode to a complete module and
+  // the bytes ARE the file (`OutputForm::ModuleFile`); `driver::writePsf` refuses them by name, so this is a
+  // verbatim write and NOT a PSF wrapper.
+  bool exportItModule(const QString& outPath, QString* error);
+  // A Velocity-tab drag: write the note's entry in the side table (the model is untouched — AKAO has no
+  // velocity byte), snapshot undo and rebuild the Player so the edit is audible immediately.
+  bool commitVelocityEdit(int track, std::uint32_t noteOffset, int velocity);
+  // Push the current velocity state into the two lane views. Null is the ordinary non-IT case; the rack then
+  // reports no Velocity lane at all, which is the model's own "no velocity state" answer.
+  void applyVelocityExtensionToViews();
+  // A DOCUMENT THAT IS NOT AN IT MODULE HAS NO VELOCITY EXTENSION. Called by every non-.it open path and by
+  // New Song, so a velocity table cannot survive into an FF7/SNES/NES document.
+  void clearVelocityExtension();
+  [[nodiscard]] const akseq::edit::NoteVelocities* noteVelocities() const { return velocities_.get(); }
+  // What the undo stack should snapshot with the sequence: the live table, or the empty extension for the
+  // documents that have none (the default argument every existing commit site passes explicitly).
+  [[nodiscard]] const akseq::edit::NoteVelocities& undoVelocities() const;
+
   // A V4 SNAPSHOT (Final Fantasy VI's driver, or Chrono Trigger's modified copy of it), opened from a
   // `.spc`. Separate from `openSpcBytes` so the FF5 path keeps its shape: this route does not need the FF5
   // driver probe, the FF5 mapping source or the FF5 converter, and it builds a SLOT-KEYED sample bank
@@ -1307,6 +1334,13 @@ class MainWindow : public QMainWindow {
   // The flattened program image, kept because the Player needs the sequence overlay for its drum kits
   // (0xEC) and because an export has to preserve the bytes the model does not determine.
   std::vector<std::uint8_t> flattened_;
+  // THE IMPULSE TRACKER PER-NOTE VELOCITY TABLE (docs/138 §4.6), and the import's own instrument list.
+  // Both are null for every document that is not an IT import: per-note velocity is an EDITOR EXTENSION the
+  // model deliberately does not carry (AKAO has no velocity byte), and the instrument list is the source's
+  // own key-split map. The Velocity tab exists only while `velocities_` is non-null, which is the user's
+  // "only use it for Impulse Tracker for now".
+  std::shared_ptr<akseq::edit::NoteVelocities> velocities_;
+  std::shared_ptr<const akseq::config::InstrumentModel> importedInstrumentModel_;
   Playback playback_;
   // The FF7 PC port's articulation names, read from names.json beside the bank. Empty until the user
   // supplies them, in which case every label falls back to the number — which is an honest fallback,

@@ -189,6 +189,24 @@ int importFile(const fs::path& path, bool verbose) {
   std::printf("  velocities     %zu per-note entries\n", song.velocities.size());
   std::printf("  diagnostics    %zu\n", song.diagnostics.size());
   if (verbose) {
+    // WHICH TRACKS THE VELOCITY EXTENSION ACTUALLY REACHES, and which rack tabs that gives them. A table that
+    // is not empty but whose entries do not land on note events draws no Velocity tab and no bars - the one
+    // failure mode a total count cannot show, so the verbose report names it per track.
+    for (std::size_t t = 0; t < song.sequence.tracks.size(); ++t) {
+      const auto trackIndex = static_cast<std::uint8_t>(t);
+      int count = 0;
+      for (const auto& event : song.sequence.tracks[t].events) {
+        if (event.category != akseq::codec::akao::Category::Note) continue;
+        if (song.velocities.get(trackIndex, event.offset) != akseq::edit::NoteVelocities::kDefault) {
+          ++count;
+        }
+      }
+      if (!song.velocities.hasAny(trackIndex)) continue;
+      std::printf("    track %zu: %d velocity entries resolved on note events\n", t, count);
+      for (const auto& row : akseq::edit::effectRack(song.sequence, trackIndex, &song.velocities)) {
+        if (row.inUse) std::printf("      rack row: %s\n", akseq::edit::effectKindName(row.kind));
+      }
+    }
     for (const std::string& line : song.diagnostics) std::printf("    %s\n", line.c_str());
   }
   return kExitOk;
