@@ -1,0 +1,8 @@
+{
+  "version": "9.9.9",
+  "name": "8Cetra 9.9.9 (update-check fixture)",
+  "notes": "A static feed fixture. The CLI update-check test points --update-source here, so the whole 'is there a new version?' path is exercised offline.",
+  "release_url": "https://example.invalid/8Cetra/releases/tag/v9.9.9",
+  "zip_url": "https://example.invalid/8Cetra-9.9.9-win64.zip",
+  "zip_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+}

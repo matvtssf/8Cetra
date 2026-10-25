@@ -312,3 +312,33 @@ target_sources(akseq_core PRIVATE
   src/codec/it/it_write.cpp
   src/driver/it_drivers.cpp
 )
+
+# =====================================================================================================
+# THE SELF-UPDATER (docs/146): feed parsing, the WinHTTP download, ZIP staging, the in-place swap and its
+# rollback. Appended with `target_sources` for the same reason the Impulse Tracker block above is: the big
+# source list at the top of this file is edited by other workstreams at the same time, and an append cannot
+# conflict with, or sweep in, another agent's in-flight lines.
+#
+# `src/update/zip_reader.cpp` is the archive half; it compiles only when present, so a checkout that has the
+# updater's other files but not that one still configures (the same rule `target_bake_ff5.cpp` follows). The
+# caller's includes are guarded by the update module's own build notes, and the installer refuses an update it
+# cannot verify rather than half-installing it.
+# =====================================================================================================
+set(AKSEQ_UPDATE_SOURCES
+  src/update/json.cpp
+  src/update/update_feed.cpp
+  src/update/http_client.cpp
+  src/update/update_state.cpp
+  src/update/update_install.cpp
+)
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/update/zip_reader.cpp")
+  list(APPEND AKSEQ_UPDATE_SOURCES src/update/zip_reader.cpp)
+  target_compile_definitions(akseq_core PRIVATE AKSEQ_HAVE_UPDATE_ZIP=1)
+endif()
+target_sources(akseq_core PRIVATE ${AKSEQ_UPDATE_SOURCES})
+if(WIN32)
+  # WinHTTP is the updater's network client. PUBLIC for the same reason akseq_chip's link is: anything linking
+  # akseq_core and reaching the update module (the shell, the update test binary) needs the import library, and
+  # a second declaration in each consumer is how one of them ends up without it.
+  target_link_libraries(akseq_core PUBLIC winhttp)
+endif()

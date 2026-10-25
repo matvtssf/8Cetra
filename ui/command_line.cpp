@@ -422,6 +422,23 @@ void registerOptions(QCommandLineParser& parser, CommandLineOptions& opts) {
                      "standalone .spc into the given folder plus manifest.tsv, and report re-imports."),
       QStringLiteral("dir"));
   parser.addOption(opts.snesEffectsOption);
+  // THE SELF-UPDATE SURFACE (docs/146). `--check-updates` is the headless answer used by ctest; `--update-source`
+  // feeds it (and the automatic check) from a local JSON file, which is how the flow is verified before the
+  // release repository exists; `--no-update-check` is the one-run opt-out. The environment variable
+  // AKSEQ_NO_UPDATE_CHECK does the same opt-out for tools that cannot pass flags.
+  opts.checkUpdatesOption = QCommandLineOption(
+      QStringLiteral("check-updates"),
+      QStringLiteral("Check the update feed, print the answer and exit without opening the window."));
+  parser.addOption(opts.checkUpdatesOption);
+  opts.updateSourceOption = QCommandLineOption(
+      QStringLiteral("update-source"),
+      QStringLiteral("Update feed URL or local JSON file (default: the packaged release's feed)."),
+      QStringLiteral("source"));
+  parser.addOption(opts.updateSourceOption);
+  opts.noUpdateCheckOption = QCommandLineOption(
+      QStringLiteral("no-update-check"),
+      QStringLiteral("Do not run the automatic update check on this launch."));
+  parser.addOption(opts.noUpdateCheckOption);
   parser.addPositionalArgument(QStringLiteral("song"), QStringLiteral("A .minipsf file to open."));
 }
 

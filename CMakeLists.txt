@@ -1,5 +1,24 @@
 cmake_minimum_required(VERSION 3.20...3.31)
-project(AkaoSequencer VERSION 0.7.2 LANGUAGES CXX)
+
+# THE VERSION HAS ONE SOURCE OF TRUTH: core/include/akseq/version.h.
+#
+# It used to be written twice -- once in `project()` here and once in the header -- and two copies of "0.7.2"
+# is how the About dialog, the git tag and the update check start disagreeing about what build this is. The
+# header is the copy the binary compiles, so CMake reads the numbers out of it; `tools/publish_release.ps1`
+# parses the same header to name the tag and the assets. The stage name ("pre-preview") deliberately stays in
+# the header only: CMake's project version has no place for it.
+file(READ "${CMAKE_CURRENT_LIST_DIR}/core/include/akseq/version.h" AKSEQ_VERSION_HEADER)
+foreach(_version_part Major Minor Patch)
+  string(TOUPPER "${_version_part}" _version_part_upper)
+  if(NOT AKSEQ_VERSION_HEADER MATCHES "k${_version_part} = ([0-9]+)")
+    message(FATAL_ERROR
+      "core/include/akseq/version.h: k${_version_part} is missing or not a plain number. "
+      "The version is read from that header so the tag and the binary cannot drift apart.")
+  endif()
+  set(AKSEQ_VERSION_${_version_part_upper} "${CMAKE_MATCH_1}")
+endforeach()
+
+project(AkaoSequencer VERSION ${AKSEQ_VERSION_MAJOR}.${AKSEQ_VERSION_MINOR}.${AKSEQ_VERSION_PATCH} LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -203,6 +222,13 @@ set(AKSEQ_UI_SOURCES
   help_dialogs.cpp
   piano_roll_view.h
   piano_roll_view.cpp
+  # THE SELF-UPDATER'S UI HALF (docs/146): the release check's dialog, its download/progress page and the
+  # "restart to install" hand-off. The install logic itself is Qt-free in core/update, because the swapper runs
+  # before any QApplication exists.
+  update_flow.h
+  update_flow.cpp
+  update_dialog.h
+  update_dialog.cpp
   # THE IN-APP MCP SERVER (docs/47): the transport and the one seams header.
   mcp/akseq_debug_seams.h
   mcp/akseq_mcp.h
@@ -307,6 +333,24 @@ endif()
 # (audit 04 B-09); the acceptance-gate registrations at the bottom are inside the same guard.
 if(BUILD_TESTING)
   add_subdirectory(tests)
+
+  # THE SELF-UPDATER'S OWN SUITE (docs/146). The logic is Qt-free and tested in a temporary folder: the feed
+  # parser, the version decision, the state file and the in-place swap/rollback all run there, with no network
+  # and no GUI. The two CLI tests below drive the REAL application binary against LOCAL feeds, so the whole
+  # "is there a new version?" path is covered before the release repository exists.
+  add_subdirectory(tests/update)
+  if(TARGET akseq-qt)
+    add_test(NAME update_feed_cli
+             COMMAND $<TARGET_FILE:akseq-qt> --check-updates
+                     --update-source "${CMAKE_CURRENT_SOURCE_DIR}/tests/update/fixtures/newer.json")
+    set_tests_properties(update_feed_cli PROPERTIES TIMEOUT 60)
+    # A malformed feed must be a FAILURE, not a silent "up to date": --check-updates exits 2 (the documented
+    # failure code), and WILL_FAIL is how ctest asserts that a non-zero code is the expected outcome.
+    add_test(NAME update_feed_cli_bad
+             COMMAND $<TARGET_FILE:akseq-qt> --check-updates
+                     --update-source "${CMAKE_CURRENT_SOURCE_DIR}/tests/update/fixtures/malformed.json")
+    set_tests_properties(update_feed_cli_bad PROPERTIES TIMEOUT 60 WILL_FAIL TRUE)
+  endif()
 
 # ---------------------------------------------------------------------------
 # Acceptance gates (docs/04-verification-and-testing.md).

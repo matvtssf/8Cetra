@@ -102,6 +102,15 @@ struct CommandLineOptions {
   // ROM's effects through the Effects-tab entry point, write each into the app's supplied reference
   // snapshot with the game's own writer, and put `<driver>_sfx_NNN.spc` + manifest.tsv in this folder.
   QCommandLineOption snesEffectsOption{QStringLiteral("uninitialised")};
+  // ---- the self-updater's CLI surface (docs/146) ----
+  // `--check-updates` answers the feed question and exits before the window exists: the ctest uses it, and so
+  // can a support script. `--update-source` points the check at a local JSON feed or any URL, which is how the
+  // whole flow is testable before the release repository is public. `--no-update-check` suppresses the automatic
+  // launch check for one run. (`--apply-update` is deliberately NOT declared here: the swapper reads raw argv
+  // before QApplication exists, because it must not construct a GUI.)
+  QCommandLineOption checkUpdatesOption{QStringLiteral("uninitialised")};
+  QCommandLineOption updateSourceOption{QStringLiteral("uninitialised")};
+  QCommandLineOption noUpdateCheckOption{QStringLiteral("uninitialised")};
 };
 
 // Adds every option and the positional SONG argument to `parser`.

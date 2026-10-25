@@ -1,0 +1,160 @@
+# 146 — Update checking, and how 8Cetra installs a new build over itself
+
+This records what the self-updater does, why the swap is shaped the way it is, how the release side produces the
+artifacts it consumes, and what is deliberately not done yet. The code lives in `core/update/` (Qt-free:
+parsing, network, staging, swap) and `ui/update_flow.cpp` + `ui/update_dialog.cpp` (the offer, the progress and the
+restart hand-off). The release step is `tools/publish_release.ps1`.
+
+## 1. What the user sees
+
+In a **packaged public release**, at most once a day, a few seconds after the window is up, the application asks
+the release feed whether a newer version exists. If one does, a themed dialog offers it: version, release notes,
+and `Download and install` / `Later` / `Skip this version`. Downloading shows a progress bar; when the package is
+downloaded, verified, unpacked and validated, the dialog says it is ready. `Restart and install` then closes the
+window through the **normal close path** (an unsaved song gets its save prompt, never skipped), hands the staged
+folder to a tiny swapper copy of the executable, and quits. The swapper replaces the folder and starts the new
+build.
+
+There is also `Help → Check for Updates...`, which asks immediately, reports failures, says "up to date" when it
+is, and deliberately ignores a skipped version (the user asked, so they get the answer).
+
+**Development builds never check.** The gate is a file: `release.json` beside the executable, written only by the
+publish script. A build run from a build tree has no such file, so it does not phone home, does not prompt, and
+does not make a screenshot/selftest run depend on the network. `--no-update-check` and
+`AKSEQ_NO_UPDATE_CHECK=1` suppress even that one check.
+
+## 2. The feed
+
+`GET https://api.github.com/repos/matvtssf/8Cetra/releases/latest` — a public repository's latest release. Two
+properties of the GitHub API shape the code:
+
+* `/releases/latest` ignores drafts and **prereleases**. A beta is therefore published with
+  `prerelease: true`, which also means the endpoint keeps returning the last stable release; the in-app check on
+  the beta channel reads the same endpoint and would not see a newer beta. That is a known limitation of this
+  first version: beta users get stable releases, and beta-to-beta is not offered yet. (A `/releases?per_page=…`
+  scan is the fix when a beta channel is actually used.)
+* Asset URLs **redirect** to GitHub's CDN. WinHTTP follows redirects but is configured to refuse an https→http
+  downgrade, and plain-http feed URLs are refused outright: the payload is executable.
+
+The parser also accepts a **static feed** (`version`, `notes`, `release_url`, `zip_url`, `zip_sha256`) so the
+whole path is testable with a local file: `--check-updates --update-source tests/update/fixtures/newer.json`, or
+the same `--update-source` for the interactive flow. That is how the feature was verified while the repository is
+still private.
+
+## 3. The package and what is trusted
+
+A release carries three assets produced by `tools/publish_release.ps1` from the same `dist\8Cetra` folder that
+`package_dist.ps1` already verifies:
+
+| asset | purpose |
+|---|---|
+| `8Cetra-<version>-win64.zip` | the portable folder, unchanged in layout |
+| `8Cetra-<version>-win64.zip.sha256` | SHA-256 of the archive, published over the same TLS connection |
+| `files.json` | version + every shipped file with its SHA-256 |
+
+`release.json` and `files.json` are also **inside** the zip: the first is the gate that makes the installed copy a
+release build, the second lets the next update tell shipped files from the user's own.
+
+The install sequence, in order, refuses to proceed at any step that fails:
+
+1. download the archive (512 MB cap) — refuse if the release publishes no checksum at all;
+2. SHA-256 the archive against the published checksum;
+3. unpack into a staging folder **that is a sibling of the application folder**, so the final move is a rename on
+   one volume (a cross-volume copy can half-finish);
+4. run `<staging>\8Cetra.exe --version` and require the version the release advertised (a truncated or
+   wrong-architecture download fails here, while the old build is intact);
+5. verify every file in `files.json` against its SHA-256 (the unpacked bytes are what gets hashed, not the zip);
+6. copy the old installation's **non-shipped** files into the staging folder (a user's `theme.qss`, a portable
+   settings file) — the old package's `files.json` says which old files were shipped, so a dropped shipped file is
+   not mistaken for a user file;
+7. swap, relaunch, and — if the new build exits within five seconds — roll back by renaming the old folder back.
+
+Step 4 is what makes an unsigned portable application self-updatable with reasonable integrity: it proves the
+payload is an 8Cetra build of the expected version before anything is replaced. It is not a substitute for code
+signing; see section 6.
+
+## 4. Why a swapper copy of the executable
+
+Windows keeps the running image and every loaded DLL mapped, so the process that swaps the files cannot be the
+process using them. The design that follows:
+
+* the running application copies **itself** to `%TEMP%\8Cetra-update-<pid>-<time>\8CetraUpdater.exe`;
+* it writes `apply-update.json` beside that copy with the staging folder, target folder, log path, the pid to wait
+  for and whether to relaunch (paths travel in UTF-8 JSON, not argv: a non-ASCII `%TEMP%` or install folder would
+  be mangled by CreateProcess's narrow argv);
+* it starts the copy with the single ASCII argument `--apply-update` and quits;
+* the copy reads its config before any `QApplication` exists, waits for the parent pid to exit, renames
+  `<app>` → `<app>-old-<timestamp>`, renames the staging folder into place, starts the new executable, watches it
+  for five seconds, and logs everything to `%LOCALAPPDATA%\8Cetra\update.log`;
+* on the new build's next successful start, `confirmInstallation` deletes the backup and any stale staging
+  folders. If the new build never reaches that point, the backup is still there for a human.
+
+The per-file hand-off (`--apply-update <staging> --target <dir> ...`) was moved into the JSON file for one
+concrete reason: `CreateProcess` hands a child a **narrow** `argv`, which converts through the ANSI code page, so
+an install folder or `%TEMP%` path with a non-ASCII character would arrive mangled and the update would fail at
+the last step, after the user had already downloaded 18 MB.
+
+## 5. Failure behaviour
+
+| failure | behaviour |
+|---|---|
+| offline / feed unreachable | automatic check silent; manual check reports it; nothing is downloaded |
+| malformed feed | same as unreachable; the parser names the byte offset in the log |
+| release publishes no package/checksum | dialog explains; nothing is installed |
+| download corrupt / wrong version | refused before the swap |
+| app folder not writable (e.g. Program Files) | dialog says so; the user is pointed at the download page (no elevation) |
+| new build will not start | rollback: the old folder is renamed back, log names the exit code |
+| user cancels the song-save prompt | the update is not applied; the staging folder is cleaned up at next launch |
+| power loss mid-swap | the old folder is still on disk (`-old-`); the next launch's `confirmInstallation` only removes a backup after a successful start |
+
+The update is never silent and never automatic: every install is a click, and the app is signed... see next
+section.
+
+## 6. What is deliberately not done yet
+
+* **Code signing.** The artifacts are unsigned, so Windows SmartScreen warns on first run (as it already does for
+  the preview zips) and nothing strongly authenticates the publisher. The SHA-256 + version-probe chain defends
+  against a corrupted or swapped payload served over TLS, not against a compromised host that can rewrite both
+  the feed and the assets. Authenticode (with `WinVerifyTrust` in the swapper) is the fix and needs a signing
+  identity; until then the update should be described as verified, not as signed.
+* **An installer.** The package is portable, so an in-place folder replacement is the whole install. A proper
+  installer (Inno Setup, and then WinSparkle or an MSIX path) would remove the write-permission limitation and
+  handle Start Menu/uninstall, but it is a distribution change, not a small feature.
+* **A beta channel endpoint.** `channel` is stored and passed but only `stable` is actually served (see §2).
+  `--check-updates` uses the packaged gate's channel; a user can set `channel=beta` in
+  `%LOCALAPPDATA%\8Cetra\update-state.txt`, and a beta-tagged release **is** accepted then, but the feed query
+  itself would need a release-list scan.
+* **Delta updates.** The package is ~18 MB; a full download is cheaper than maintaining a patcher.
+
+## 7. Testing and verification
+
+`ctest` additions:
+
+* `update_logic` — `tests/update/update_tests.cpp` plus the archive tests from `tests/update/zip_reader_tests.cpp`.
+  Runs with no network and no window: JSON, version parsing, feed parsing (GitHub + static), the skip/prerelease
+  decisions, the state file, the release gate, SHA-256 verification, manifest traversal rejection, user-file
+  preservation, a real folder swap in `%TEMP%`, a dry run, and the rollback path (a staged "exe" that is not a
+  runnable image must leave the old installation in place).
+* `update_feed_cli` — the real `akseq-qt.exe --check-updates --update-source tests/update/fixtures/newer.json`
+  must exit 0 (a newer version is available).
+* `update_feed_cli_bad` — the same against a truncated fixture must exit non-zero (`WILL_FAIL`), so a broken feed
+  cannot be mistaken for "up to date".
+
+Manual/end-to-end checks worth repeating after a change to the swap: run the app from a copy of `dist\8Cetra`,
+point `--update-source` at a feed whose `zip_url` is a **local** copy of a newer package, accept the dialog, and
+watch `%LOCALAPPDATA%\8Cetra\update.log` and the folder layout (`-old-` backup, new exe, user files preserved).
+Then confirm the next start removes the backup.
+
+## 8. Release checklist (the human steps)
+
+1. Bump `kMajor/kMinor/kPatch` in `core/include/akseq/version.h` (and, for a public release, `kStage` empty).
+2. Commit and push everything; the publish script refuses a dirty tree because the tag would not reproduce the
+   package.
+3. `pwsh -File tools/publish_release.ps1 -DryRun` — check the version probe, the asset list and the hash.
+4. `pwsh -File tools/publish_release.ps1` with `$env:GITHUB_TOKEN` set (repository write access). This packages,
+   writes `release.json` + `files.json`, zips it, tags `v<version>`, pushes the tag, creates the release and
+   uploads the three assets.
+5. **Make the repository public.** While it is private, the release exists but a shipped client cannot read it;
+   the script prints this explicitly.
+6. Verify `https://api.github.com/repos/matvtssf/8Cetra/releases/latest` anonymously returns the new tag, then
+   update an old install through the UI.
