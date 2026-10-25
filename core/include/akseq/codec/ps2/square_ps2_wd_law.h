@@ -59,9 +59,11 @@ inline std::uint16_t packAdsR2(const chip::spu::EnvelopeRegister& r) {
                                     (r.releaseExponential ? 0x0020u : 0u) | (r.releaseShift & 0x1Fu));
 }
 
-// The PITCH-BEND slope (docs/123 §123.8 item 9 follow-up; measured in
-// scratch/ps2/bend_slope.py through the oracle): the model's total sixteenth-of-a-
-// semitone offset = value x sensitivity x kBendSlopeSixteenths.
-inline constexpr double kBendSlopeSixteenths = 0.001888;
+// THE PITCH-BEND LAW (docs/123 §123.3/§123.4, pinned by the P3 measurement): the driver stores
+// value = b0 + (b1 << 7) - 0x2000 and applies a1 = (value * sensitivity) >> 5; 0x13E4 turns a1
+// into 2^(a1/3072), i.e. a1/16 sixteenths of a semitone. So the model's total sixteenth-of-a-
+// semitone offset is a1 / 16, and the EXACT inverse is value = total16 * 512 / sensitivity.
+// (The old 0.001888 slope was a low fit to the oracle rows and made the ffx->PSF2->ffx bend
+// round trip drift: 750 re-imported 0xA4 events against the source's 400.)
 
 }  // namespace akseq::codec::ps2

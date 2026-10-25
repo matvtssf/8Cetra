@@ -18,12 +18,21 @@
 //     source driver does (region covering the key, else nearest) and a 0xA1 lands before the
 //     next note only when the resolved articulation changes;
 //   * volume/expression/pan pass through as raw model 0xA3/0xA8/0xAA operands (the FFX f() law
-//     is measured in docs/123 §123.4 but fidelity is P3's job — P2 is honest-and-labelled);
+//     is measured in docs/123 §123.4);
 //   * tempo 0x08 becomes a model 0xE8 period through the FF7 divisor (sony's tempoPeriodForUs
 //     law duplicated here because that helper is file-local to sony_seq_import.cpp);
 //   * loop markers 0x02/0x03 become 0xC8/0xCA on the track that carries them;
-//   * every other opcode is CONSUMED at its docs/123 width and counted into diagnostics — no
-//     silent drops; ops whose width is only known as "1 + varlen-helper" FAIL the import.
+//   * P3 EFFECTS, all measured through the PSF-SPU-Player oracle (docs/123 §123.4/§123.8 item 5;
+//     probe scratch/ps2/effects_probe.py): the sustain pedal 0x3C is BAKED INTO NOTE DURATIONS
+//     (a note-off while the pedal is down releases at the pedal-up or track-end tick), LFO #1
+//     0x40/0x41/0x47 becomes the Player's 0xB4/0xB5/0xB6 vibrato vocabulary, the pan LFO 0x50
+//     becomes 0xBC/0xBD, the ADSR field overrides 0x31/0x34/0x35 become 0xAD/0xB1/0xB2, and the
+//     per-track wet sends 0x60/0x61 become 0xC2/0xC3 at the event tick (a track with no 0x60 is
+//     DRY). Anything approximated is counted and named in the diagnostics;
+//   * the remaining corpus opcodes are REPORT-ONLY with their measurement (0x0A tick-inert,
+//     0x0D audibly inert on single-WD containers, 0x3E the source allocator's note-slot pool,
+//     0x28/0x29 unread scratch store, 0x7F a documented no-op). No corpus opcode is "dropped";
+//     ops whose width is only known as "1 + varlen-helper" FAIL the import by name.
 #pragma once
 
 #include "akseq/codec/psx/psx_common.h"

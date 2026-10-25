@@ -5,6 +5,7 @@
 #include <zlib.h>
 
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <span>
@@ -29,9 +30,6 @@ constexpr std::size_t kFilePad = 2048;
 // The measured driver maximum (docs/123 §123.6). Track storage beyond it is [U], so the
 // writer refuses rather than producing a file whose playback is unknown.
 constexpr int kMaxPsf2Tracks = 37;
-// The bend sensitivity the exporter pins (docs/123 §123.8: the slope is linear in
-// value x sensitivity; 16 keeps reconstructed values inside the representable range).
-constexpr int kExportBendSens = 16;
 
 void put32(std::vector<std::uint8_t>& b, std::size_t off, std::uint32_t v) {
   b[off + 0] = static_cast<std::uint8_t>(v & 0xFF);
@@ -78,12 +76,36 @@ void encodeTrackPayload(const Track& track, std::vector<std::uint8_t>& out, Psf2
                         int trackIndex) {
   std::vector<TimedFragment> frags;
   int modelEndTick = -1;  // the model's 0xA0 End, or -1 when the track has none
-  // Bend state (docs/123 §123.3 importer law inverted; see square_ps2_wd_law.h).
+  // Bend state (docs/123 §123.3 importer law inverted). The model carries the writer's total
+  // offset as: accumulated 0xA4 whole semitones plus the 0xD8 residual, where the Player reads a
+  // 0xD8 byte as lround(byte * 1.5) sixteenths (player.cpp's tuning cue). The driver's law is
+  // a1 = (value * sensitivity) >> 5 and total16 = a1 / 16, so the exact inverse is
+  // value = total16 * 512 / sensitivity; the sensitivity is chosen per track so the largest
+  // offset the track needs still fits the 14-bit 0x5C value (corpus bends fit sens 16, a 24-
+  // semitone slide would not).
   int bendSemis = 0;
   int bendResid16 = 0;
   int emittedBendTotal16 = 0;
   bool bendSensWritten = false;
-  bool reverbNoted = false;
+  auto d8Sixteenths = [](std::uint8_t raw) {
+    return static_cast<int>(
+        std::lround(static_cast<double>(static_cast<std::int8_t>(raw)) * 1.5));
+  };
+  int maxAbsTotal16 = 0;
+  {
+    int semis = 0;
+    int resid = 0;
+    for (const Event& e : track.events) {
+      if (e.opcode == 0xA4 && e.operandBytes >= 2 && e.raw[0] == 1) {
+        semis += static_cast<int>(static_cast<std::int8_t>(e.raw[1]));
+      } else if (e.opcode == 0xD8) {
+        resid = d8Sixteenths(e.raw[0]);
+      }
+      maxAbsTotal16 = std::max(maxAbsTotal16, std::abs(semis * 16 + resid));
+    }
+  }
+  const int exportBendSens = std::clamp(
+      static_cast<int>(std::ceil(512.0 * static_cast<double>(maxAbsTotal16) / 8191.0)), 1, 127);
 
   auto pushControl = [&](int tick, std::initializer_list<std::uint8_t> bytes) {
     TimedFragment f;
@@ -164,15 +186,12 @@ void encodeTrackPayload(const Track& track, std::vector<std::uint8_t>& out, Psf2
         break;
       case 0xC2:
       case 0xC3: {
-        // The Square PS2 driver defaults the per-voice send ON at runtime (the oracle's EON
-        // writes; docs/123 §123.8 item 9) — there is no reverb opcode to write. Consumed by
-        // name, not silently.
-        if (!reverbNoted) {
-          reverbNoted = true;
-          result.diagnostics.push_back(
-              "square-ps2-out: 0xC2/0xC3 on track " + std::to_string(trackIndex) +
-              " consumed (the driver defaults the send on; no opcode is written)");
-        }
+        // MEASURED P3 LAW (2026-10-24): 0x60/0x61 ARE the per-track wet send. The driver's mask
+        // routine turns trk+0xe8 bits 0x3C00 into VMIXEL/VMIXER = 1 (0x60) and 0x61 clears them;
+        // no event means DRY. So the model's 0xC2/0xC3 map back to 0x60/0x61 EXACTLY, at the same
+        // tick - the round trip preserves the send sites (tests/ffx_effects.cpp asserts the count).
+        pushControl(e.tick, {static_cast<std::uint8_t>(e.opcode == 0xC2 ? 0x60 : 0x61)});
+        ++result.reverbSendEvents;
         break;
       }
       case 0xA4: {  // instant PitchSlide: raw[0]==1, raw[1]=signed semitone delta
@@ -184,8 +203,8 @@ void encodeTrackPayload(const Track& track, std::vector<std::uint8_t>& out, Psf2
         bendSemis += std::clamp(static_cast<int>(static_cast<std::int8_t>(e.raw[1])), -127, 127);
         break;
       }
-      case 0xD8:  // absolute sixteenth-grid residual
-        bendResid16 = std::clamp(static_cast<int>(static_cast<std::int8_t>(e.raw[0])), -15, 15);
+      case 0xD8:  // absolute sixteenth-grid residual: the Player reads lround(byte * 1.5)
+        bendResid16 = d8Sixteenths(e.raw[0]);
         break;
       default:
         result.diagnostics.push_back(
@@ -197,11 +216,14 @@ void encodeTrackPayload(const Track& track, std::vector<std::uint8_t>& out, Psf2
     const int total16 = bendSemis * 16 + bendResid16;
     if (total16 != emittedBendTotal16) {
       if (!bendSensWritten) {
-        pushControl(e.tick, {0x5D, static_cast<std::uint8_t>(static_cast<std::int8_t>(kExportBendSens))});
+        pushControl(e.tick, {0x5D, static_cast<std::uint8_t>(static_cast<std::int8_t>(exportBendSens))});
         bendSensWritten = true;
       }
-      const double valueD =
-          static_cast<double>(total16) / (static_cast<double>(kExportBendSens) * kBendSlopeSixteenths);
+      // EXACT INVERSE of a1 = (value * sensitivity) >> 5 with total16 = a1 / 16:
+      // value = total16 * 512 / sensitivity. (The old 0.001888 slope was a low fit to the
+      // oracle rows: it made the re-imported pitch-slide count drift 750 vs 400.)
+      const double valueD = static_cast<double>(total16) * 512.0 /
+                           static_cast<double>(exportBendSens);
       const int value = std::clamp(static_cast<int>(std::lround(valueD)), -8192, 8191);
       const int u = value + 8192;
       pushControl(e.tick, {0x5C, static_cast<std::uint8_t>(u & 0x7F),
@@ -480,7 +502,8 @@ Result<Psf2EncodeResult> encodePsf2Container(const Sequence& sequence, const Aka
       "square-ps2-out: music" + std::string(num) + " (" + std::to_string(result.tracksWritten) +
       " tracks, " + std::to_string(result.notesWritten) + " notes, " +
       std::to_string(result.bendEvents) + " bends, " + std::to_string(result.tempoEvents) +
-      " tempos); place it beside your ffx.psf2lib");
+      " tempos, " + std::to_string(result.reverbSendEvents) +
+      " reverb-send events); place it beside your ffx.psf2lib");
   return Result<Psf2EncodeResult>{std::move(result), Error{}};
 }
 

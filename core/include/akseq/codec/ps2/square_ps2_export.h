@@ -38,8 +38,9 @@ struct Psf2EncodeResult {
   std::vector<std::uint8_t> file;  // the complete .minipsf2
   int tracksWritten = 0;
   int notesWritten = 0;
-  int bendEvents = 0;   // 0x5C events written
-  int tempoEvents = 0;  // 0x08 events written
+  int bendEvents = 0;        // 0x5C events written
+  int tempoEvents = 0;       // 0x08 events written
+  int reverbSendEvents = 0;  // 0x60/0x61 wet-send events written (from model 0xC2/0xC3)
   std::vector<std::string> diagnostics;
 };
 

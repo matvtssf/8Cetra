@@ -11,9 +11,14 @@
 //       desyncs or a bank that comes out empty fails here for every affected song.
 //   [3] SPECIFIC: 109 Battle -> 10 tracks; the max-track song == 37; bank.id matches BGM+6 on
 //       every song; ntracks range 2..37 across the corpus (the measured census law).
-//   [4] diagnostics discipline: EVERY dropped-opcode diagnostic starts with "square-ps2: dropped
-//       0x"; count distinct dropped opcodes > 0 (the corpus uses 0x0A/0x0D/etc) and print them.
-//       A diagnostic that forgot its prefix, or a silent drop, fails here.
+//   [4] diagnostics discipline (P3, plan 122 §122.4): the mapped effect opcodes have LEFT the
+//       dropped set (0x3C/0x40/0x41/0x47/0x50/0x31/0x34/0x35/0x60/0x61 now produce model events),
+//       so the corpus produces ZERO "square-ps2: dropped 0x" lines; every remaining corpus opcode
+//       carries a "square-ps2: report-only 0x.. (measured: ...)" line and the report-only SET is
+//       exactly {0x0A,0x0D,0x28,0x29,0x3E,0x7F}. The mapped diagnostics carry the corpus counts
+//       (524 sustain sites / 1086 notes held, 17+2+17 LFO #1, 11 LFO #2, 13+13+33 ADSR fields,
+//       940+44 reverb-send sites) and the model-event totals must equal them. A silent drop, a
+//       stale "dropped" line, or a lost mapping fails here.
 //   [5] RENDER ONE SONG NON-SILENT: build a play::Player over imported 109 Battle, render 2 s,
 //       assert some non-zero sample AND soundingVoices() > 0 at some point. A conversion that is
 //       structurally perfect but silent (wrong sample addresses, a bank the Player cannot upload)
@@ -112,6 +117,24 @@ int countNotes(const PsxImport& song) {
     }
   }
   return n;
+}
+
+// The P3 diagnostics carry their measured counts as "sites=17/2/17" / "deferred=1086" /
+// "model-notes=1480". Parse the /-separated integers after `key`; returns false when the key is
+// absent or the digits are missing.
+bool intsAfter(const std::string& line, const std::string& key, int* out, int want) {
+  const std::size_t at = line.find(key);
+  if (at == std::string::npos) return false;
+  std::size_t i = at + key.size();
+  for (int k = 0; k < want; ++k) {
+    while (i < line.size() && line[i] == '/') ++i;
+    if (i >= line.size() || line[i] < '0' || line[i] > '9') return false;
+    std::size_t j = i;
+    while (j < line.size() && line[j] >= '0' && line[j] <= '9') ++j;
+    out[k] = std::stoi(line.substr(i, j - i));
+    i = j;
+  }
+  return true;
 }
 
 // ---------------------------------------------------------------------------------------------------
@@ -327,16 +350,32 @@ int corpusSuite(const fs::path& dir) {
   int zanarkandNotes = -1;
   int maxTrackSongTracks = 0;
   std::string maxTrackSongName;
-  std::set<std::string> droppedPrefixes;  // distinct dropped-opcode diagnostic prefixes
+  std::set<std::string> droppedPrefixes;  // distinct dropped-opcode diagnostic prefixes (must be empty)
   std::map<std::string, int> droppedLines;
+  std::set<std::string> reportOnlyOps;  // distinct report-only opcodes ("3E", "0A", ...)
+  std::map<std::string, int> reportOnlyLines;
   int idMismatches = 0;
   int a4Events = 0;   // 0xA4 PitchSlide events mapped from source 0x5C bends (P3)
-  int c2PerTrack = 0;  // tracks whose first event is 0xC2 ReverbOn (P3)
   int tracksChecked = 0;
   int notesWithOwnProgram = 0;  // Notes immediately preceded by their own 0xA1 (chord-art fix)
   int notesMissingProgram = 0;  // Notes whose previous event is NOT a 0xA1 — would be wrong-art
   int notesWithVelocity = 0;    // Notes carrying operandBytes==1, operand 0..127
   int notesBelowFullVelocity = 0;  // ... of those, operand < 127 (so the lane A/B can differ)
+  // [4] P3 MAPPED-EFFECT COUNTS, summed from the per-song "square-ps2: mapped ..." diagnostics
+  // (the importer reports each family's source-site counts; the corpus totals are measured and
+  // asserted below). The model-event totals are counted independently so a diagnostic that lies
+  // about what was emitted cannot pass.
+  long long mappedSustainSites = 0;
+  long long mappedSustainDeferred = 0;
+  long long mappedSustainHeld = 0;
+  long long mappedLfo1[3]{};   // 0x40 setups / 0x41 clears / 0x47 amplitude sites
+  long long mappedLfo2 = 0;
+  long long mappedAdsr[3]{};   // 0x31 / 0x34 / 0x35
+  long long mappedSends[2]{};  // 0x60 / 0x61
+  long long modelC2 = 0;  // 0xC2 ReverbOn events in the model (= source 0x60 sites)
+  long long modelC3 = 0;  // 0xC3 ReverbOff events (= source 0x61 sites)
+  int tracksWithSend = 0;       // model tracks carrying at least one 0xC2/0xC3
+  int tracksWithSendNotAt0 = 0;  // ... whose first send is not at tick 0 (measured: zero of these)
   // [9] BANK-LABELLED ROWS (plan 122 §122.2.4/§122.2.6; docs/123 §123.8 item 4). The model's
   // AkaoBank::id is the song's WD id, and the browser can only show bank + program if the row
   // labels carry it: "WD <id> region N (instr M)" / "WD <id> instrument I (...)".
@@ -412,11 +451,41 @@ int corpusSuite(const fs::path& dir) {
       zanarkandNotes = notes;
     }
 
-    // [4] diagnostics discipline.
+    // [4] diagnostics discipline: mapped families report their source counts; the remaining
+    // opcodes report their measured classification; nothing is "dropped".
     for (const std::string& line : song.stats.diagnostics) {
       if (line.rfind("square-ps2: dropped 0x", 0) == 0) {
         droppedPrefixes.insert(line.substr(0, 22));  // "square-ps2: dropped 0x" is 22 chars
         ++droppedLines[line];
+      } else if (line.rfind("square-ps2: report-only 0x", 0) == 0) {
+        reportOnlyOps.insert(line.substr(26, 2));  // two hex digits after the prefix
+        ++reportOnlyLines[line];
+      } else if (line.rfind("square-ps2: mapped ", 0) == 0) {
+        int a[3] = {0, 0, 0};
+        if (line.find("mapped sustain (0x3C)") != std::string::npos) {
+          if (intsAfter(line, "sites=", a, 1)) mappedSustainSites += a[0];
+          if (intsAfter(line, "deferred=", a, 1)) mappedSustainDeferred += a[0];
+          if (intsAfter(line, "model-notes=", a, 1)) mappedSustainHeld += a[0];
+        } else if (line.find("mapped LFO #1") != std::string::npos) {
+          if (intsAfter(line, "sites=", a, 3)) {
+            mappedLfo1[0] += a[0];
+            mappedLfo1[1] += a[1];
+            mappedLfo1[2] += a[2];
+          }
+        } else if (line.find("mapped LFO #2") != std::string::npos) {
+          if (intsAfter(line, "sites=", a, 1)) mappedLfo2 += a[0];
+        } else if (line.find("mapped ADSR fields") != std::string::npos) {
+          if (intsAfter(line, "sites=", a, 3)) {
+            mappedAdsr[0] += a[0];
+            mappedAdsr[1] += a[1];
+            mappedAdsr[2] += a[2];
+          }
+        } else if (line.find("mapped reverb send") != std::string::npos) {
+          if (intsAfter(line, "sites=", a, 2)) {
+            mappedSends[0] += a[0];
+            mappedSends[1] += a[1];
+          }
+        }
       }
     }
     // [9] BANK-LABELLED ROWS: the bank id is the WD id, prefixed on every articulation and
@@ -448,13 +517,19 @@ int corpusSuite(const fs::path& dir) {
     // onset-only 0xA1 let a later note's program overwrite an earlier one).
     for (const auto& track : song.sequence.tracks) {
       ++tracksChecked;
-      bool firstIsC2 = false;
+      // [4] THE PER-TRACK SEND LAW (measured; replaces the P2 "every track opens 0xC2" default):
+      // a track's 0xC2/0xC3 events are EXACTLY its source 0x60/0x61 sites, so a track with no
+      // source send carries none, and the first send of a sending track is at tick 0 (every one of
+      // the corpus's 968 sending tracks first arms the send at tick 0 - scratch/ps2/_send_stats.py).
+      int sendsOnThisTrack = 0;
+      int firstSendTick = -1;
       const akseq::codec::akao::Event* prev = nullptr;
       for (const auto& event : track.events) {
         if (event.opcode == 0xA4) ++a4Events;
-        if (!firstIsC2 && event.category == akseq::codec::akao::Category::Control) {
-          firstIsC2 = event.opcode == 0xC2 && event.tick == 0;
-          if (firstIsC2) ++c2PerTrack;
+        if (event.opcode == 0xC2 || event.opcode == 0xC3) {
+          if (event.opcode == 0xC2) ++modelC2; else ++modelC3;
+          ++sendsOnThisTrack;
+          if (firstSendTick < 0) firstSendTick = event.tick;
         }
         if (event.category == akseq::codec::akao::Category::Note) {
           if (prev != nullptr && prev->opcode == 0xA1) {
@@ -471,6 +546,10 @@ int corpusSuite(const fs::path& dir) {
           }
         }
         prev = &event;
+      }
+      if (sendsOnThisTrack > 0) {
+        ++tracksWithSend;
+        if (firstSendTick != 0) ++tracksWithSendNotAt0;
       }
     }
 
@@ -506,9 +585,25 @@ int corpusSuite(const fs::path& dir) {
   // P3 (the user's reverb + pitch-bend reports): the mapping must be VISIBLE in the model.
   check(a4Events > 0, "source 0x5C bends map to 0xA4 PitchSlide events (corpus total " +
                           std::to_string(a4Events) + ")");
-  check(c2PerTrack == tracksChecked && tracksChecked > 0,
-        "every kept track opens with 0xC2 ReverbOn at tick 0 (" + std::to_string(c2PerTrack) +
-            " of " + std::to_string(tracksChecked) + ")");
+  // [4a] THE PER-TRACK SEND LAW (measured 2026-10-24, replaces the false "defaulted on" model):
+  // 0x60/0x61 are the source's per-track wet send, so model 0xC2/0xC3 counts equal the source
+  // sites (940/44 over the corpus) and only the 968 tracks that carry a source send carry one.
+  std::printf("  reverb sends: model 0xC2=%lld 0xC3=%lld; tracks with a send=%d of %d, "
+              "first send not at tick 0=%d\n",
+              modelC2, modelC3, tracksWithSend, tracksChecked, tracksWithSendNotAt0);
+  check(mappedSends[0] == 940 && mappedSends[1] == 44,
+        "source 0x60/0x61 sites are 940/44 (got " + std::to_string(mappedSends[0]) + "/" +
+            std::to_string(mappedSends[1]) + ")");
+  check(modelC2 == mappedSends[0] && modelC3 == mappedSends[1],
+        "every source reverb send becomes a model 0xC2/0xC3 at its tick (model " +
+            std::to_string(modelC2) + "/" + std::to_string(modelC3) + ")");
+  check(tracksWithSend == 968 && tracksWithSend != tracksChecked,
+        "only the tracks carrying a source 0x60/0x61 send are wet (got " +
+            std::to_string(tracksWithSend) + " of " + std::to_string(tracksChecked) +
+            "); the rest stay DRY");
+  check(tracksWithSendNotAt0 == 0,
+        "every sending track's first send lands at tick 0 (got " +
+            std::to_string(tracksWithSendNotAt0) + " later)");
   // CHORD-ART FIX: every Note is immediately preceded by its own 0xA1 ProgramChange, so a
   // same-tick chord gives each note its articulation instead of last-write-wins. This fails
   // if the onset-only emission comes back (the old code let a later note's 0xA1 overwrite
@@ -535,6 +630,30 @@ int corpusSuite(const fs::path& dir) {
     }
     check(!bendStillDropped, "0x5C/0x5D are no longer in the dropped-opcode set");
   }
+  // [4b] THE P3 MAPPED FAMILIES, against the measured corpus counts (docs/123 §123.8 item 5):
+  // sustain pedal 524 sites, 1086 source note-off events deferred and 1480 model Notes held (each
+  // deferred source note-on can carry the measured stereo-pair second voice, so the model's note
+  // count is larger); LFO #1 17 setups + 2 clears + 17 amplitude sites; LFO #2 11; ADSR field
+  // overrides 13/13/33. If any mapping is lost the count moves and this fails; the model-event
+  // totals are what the Player consumes.
+  std::printf("  P3 mapped sites: sustain=%lld deferred=%lld held=%lld lfo1=%lld/%lld/%lld "
+              "lfo2=%lld adsr=%lld/%lld/%lld\n",
+              mappedSustainSites, mappedSustainDeferred, mappedSustainHeld, mappedLfo1[0],
+              mappedLfo1[1], mappedLfo1[2], mappedLfo2, mappedAdsr[0], mappedAdsr[1],
+              mappedAdsr[2]);
+  check(mappedSustainSites == 524 && mappedSustainDeferred == 1086 && mappedSustainHeld == 1480,
+        "sustain maps all 524 sites, defers 1086 note-offs and holds 1480 model notes (got " +
+            std::to_string(mappedSustainSites) + "/" + std::to_string(mappedSustainDeferred) + "/" +
+            std::to_string(mappedSustainHeld) + ")");
+  check(mappedLfo1[0] == 17 && mappedLfo1[1] == 2 && mappedLfo1[2] == 17,
+        "LFO #1 maps 17 setups / 2 clears / 17 amplitude sites (got " +
+            std::to_string(mappedLfo1[0]) + "/" + std::to_string(mappedLfo1[1]) + "/" +
+            std::to_string(mappedLfo1[2]) + ")");
+  check(mappedLfo2 == 11, "LFO #2 maps all 11 sites (got " + std::to_string(mappedLfo2) + ")");
+  check(mappedAdsr[0] == 13 && mappedAdsr[1] == 13 && mappedAdsr[2] == 33,
+        "ADSR overrides map 13 attack-rate / 13 sustain-rate / 33 release-rate sites (got " +
+            std::to_string(mappedAdsr[0]) + "/" + std::to_string(mappedAdsr[1]) + "/" +
+            std::to_string(mappedAdsr[2]) + ")");
 
   // [3] the measured census laws.
   check(battleTracks == 20, "109 Battle has 20 model tracks (its BGM[8], measured; got " +
@@ -568,15 +687,36 @@ int corpusSuite(const fs::path& dir) {
         "no stereo pair's right half is sounded less than its left (" +
             std::to_string(stereoPairsUnbalanced) + " short)");
 
-  // [4] the distinct dropped opcodes are real and the lines carry the prefix.
-  std::printf("  dropped-opcode lines (distinct): %zu\n", droppedLines.size());
-  for (const auto& [line, count] : droppedLines) {
+  // [4c] THE DROPPED SET IS EMPTY, AND THE REPORT-ONLY SET IS EXACTLY THE MEASURED ONE.
+  // P3 mapped every audible effect opcode, so no corpus diagnostic may say "dropped"; the six
+  // opcodes that remain carry their measurement instead. This is the "no silent support" contract
+  // in its final form: nothing dropped, everything either mapped or honestly report-only.
+  std::printf("  dropped-opcode lines (distinct): %zu  report-only opcodes: %zu\n",
+              droppedLines.size(), reportOnlyOps.size());
+  for (const auto& [line, count] : reportOnlyLines) {
     std::printf("    %s (seen in %d song-diagnostic sets)\n", line.c_str(), count);
   }
-  check(!droppedLines.empty(),
-        "the corpus produces at least one dropped-opcode diagnostic (0x0A/0x0D/etc)");
-  // Every dropped line already matched the prefix filter above; assert the set is non-empty.
-  check(!droppedPrefixes.empty(), "every dropped diagnostic starts with \"square-ps2: dropped 0x\"");
+  for (const auto& [line, count] : droppedLines) {
+    std::printf("    DROPPED: %s (seen in %d song-diagnostic sets)\n", line.c_str(), count);
+  }
+  check(droppedLines.empty(),
+        "no corpus opcode remains in the dropped set (" + std::to_string(droppedLines.size()) +
+            " distinct dropped line(s)); the mapped effects left it entirely");
+  const std::set<std::string> expectedReportOnly = {"0A", "0D", "28", "29", "3E", "7F"};
+  check(reportOnlyOps == expectedReportOnly,
+        "the report-only set is exactly {0x0A,0x0D,0x28,0x29,0x3E,0x7F} (got " +
+            std::to_string(reportOnlyOps.size()) + " opcode(s))");
+  {
+    bool mappedStillReported = false;
+    for (const std::string& op : reportOnlyOps) {
+      if (op == "3C" || op == "40" || op == "41" || op == "47" || op == "50" || op == "31" ||
+          op == "34" || op == "35" || op == "60" || op == "61") {
+        mappedStillReported = true;
+      }
+    }
+    check(!mappedStillReported, "no audibly-mapped opcode (0x3C/0x40/0x41/0x47/0x50/0x31/0x34/"
+                                "0x35/0x60/0x61) appears in the report-only set");
+  }
 
   // [6] loose sanity bands with exact numbers printed.
   std::printf("  109 Battle notes = %d\n", battleNotes);

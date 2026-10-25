@@ -18,6 +18,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <initializer_list>
 #include <map>
 #include <string>
 #include <vector>
@@ -154,30 +155,31 @@ constexpr std::array<std::uint8_t, 128> makeWidths() {
 }
 constexpr std::array<std::uint8_t, 128> kWidths = makeWidths();
 
-// A short human name for a dropped opcode's diagnostic line ("square-ps2: dropped 0x5C (2-byte
-// pitch bend) x2170"). Plain English, no emoji; unknown ops fall back to the width.
-const char* droppedName(std::uint8_t op) {
+// THE REPORT-ONLY CLASSIFICATION. Every corpus opcode the decoder cannot put into the model now
+// carries the measurement that makes it report-only instead of "dropped" (plan 122 §122.4 P3:
+// "anything approximated/dropped is named in the report"). The text is printed verbatim as
+// "square-ps2: report-only 0x.. (<this>) x<count>", and tests/ffx_import.cpp asserts the whole set.
+const char* reportOnlyReason(std::uint8_t op) {
   switch (op) {
-    case 0x0A: return "second tempo group (tick-inert)";
-    case 0x0D: return "wave/bank slot";
-    case 0x19: return "unread 2-byte body";
-    case 0x28: return "varlen store";
-    case 0x29: return "clear varlen store";
-    case 0x31: return "ADSR1 field";
-    case 0x34: return "ADSR2 field A";
-    case 0x35: return "ADSR2 field B";
-    case 0x3C: return "sustain pedal";
-    case 0x3E: return "track flag toggle";
-    case 0x40: return "LFO #1 setup";
-    case 0x41: return "clear LFO #1 shape";
-    case 0x47: return "LFO #1 amplitudes";
-    case 0x50: return "LFO #2 setup";
-    case 0x5C: return "pitch bend";
-    case 0x5D: return "bend sensitivity";
-    case 0x60: return "track flag set";
-    case 0x61: return "track flag mix";
-    case 0x7F: return "no-op padding";
-    default: return "unmapped";
+    case 0x0A:
+      return "second tempo group; measured tick-inert (alone it starts no ticks, beside 0x08 the "
+             "key-on time is identical for operand 30 and 250)";
+    case 0x0D:
+      return "wave/bank slot; measured audibly inert on single-WD containers (slots 0/1/15/16/31 "
+             "and omitted all key the same voice: SSA 69632, pitch 1625)";
+    case 0x28:
+      return "varlen scratch store into a driver-internal field no opcode handler reads; no voice "
+             "register change in the measured scenarios";
+    case 0x29:
+      return "clear of the 0x28 scratch store; same measurement";
+    case 0x3E:
+      return "note-slot pool selector in the driver's shared note-on routine (ctx+0x180 vs +0x300); "
+             "the measured single-note A/B is register-identical, so it is audible only through the "
+             "source driver's own voice allocator, which the model does not reproduce";
+    case 0x7F:
+      return "documented pure no-op (its handler is `jr ra; nop`)";
+    default:
+      return "unclassified body (consumed at its measured width, no audible effect measured)";
   }
 }
 
@@ -279,6 +281,148 @@ double finetuneCents(std::uint8_t idx) {
 int unityKeyFor(std::uint8_t unityByte) { return (0x3A - static_cast<int>(unityByte)) & 0xFF; }
 
 // ---------------------------------------------------------------------------------------------------
+// P3 EFFECT LAWS (measured through the PSF-SPU-Player oracle; scratch/ps2/effects_probe.py,
+// groups sustain/lfo1/lfo2/adsr/flags; raw traces under scratch/ps2/effects/*.jsonl).
+//
+// LFO #1 (0x40 setup / 0x41 clear / 0x47 amplitudes) IS the vibrato family:
+//   * RATE: the shape phase advances 0x10000/rateByte per driver update at the driver's measured
+//     4000 Hz, and one shape cycle is 1024 phase units -> the audible period is exactly
+//     rateByte/62.5 seconds (rateByte 0 means 256, i.e. 4.096 s). Measured periods:
+//     1/2/4/8/16/32/64 -> 0.0159/0.0319/0.0640/0.1277/0.2560/0.5111/1.0226 s.
+//   * DEPTH: a peak PITCH-register offset of base * (2^(A/3072) - 1), i.e. A * 0.390625 cents on
+//     the positive half, where A = 2*(depth+1) for depth < 0x80 and 24*((depth & 0x7F) + 1) for
+//     depth >= 0x80. The negative half is HALVED by the driver (`sra v0, 1` for negative offsets),
+//     so the swing is 2:1 asymmetric. Measured for depth 32: +25.32 / -12.80 cents.
+//   * SHAPE: the 16-entry table at 0x174C0 is a table of FUNCTION pointers (not waveforms); shape
+//     0 = the 512-entry sine table at 0x16CC0 (peak 65536), shape 1 = triangle. The corpus uses
+//     only shapes 0 and 1.
+//   * 0x47 byte0 = LFO start delay in source ticks (measured b0 -> b0 ticks: 16/32/64/127 ->
+//     15.5/31.5/63.5/127.6). byte1 = depth fade-in: the driver ramps the depth over
+//     b1*4*(0x100/max(1,(0x10000/rateByte)>>12)) updates = ~0.256*b1 s at rate 16.
+//
+// LFO #2 (0x50) IS the PAN/BALANCE LFO: it moves the two sides in opposite directions (VOLL falls
+// while VOLR rises) and leaves PITCH untouched. Same rate law. The left-side swing fraction is
+// depth/64 (measured depth 8/16/32/64 -> 0.143/0.269/0.517/1.0, clamped at 1). Shape 0 = sine;
+// shape 4 = a stepped/random pattern (the corpus uses both).
+//
+// SUSTAIN (0x3C): per-track pedal. A note-off while the pedal is down does NOT release the voice;
+// the voice releases at the PEDAL-UP tick (all held notes together) or at the TRACK-END tick when
+// the pedal is never raised. A re-strike while held keys a SECOND voice and both release at
+// pedal-up. Measured timelines: scratch/ps2/effects/sustain.json.
+//
+// ADSR FIELD OVERRIDES: 0x31 = ADSR1 attack rate (7 bits, bits 8-14), 0x34 = ADSR2 sustain rate
+// (7 bits, bits 6-12), 0x35 = ADSR2 release rate (5 bits, bits 0-4). The driver caches the byte
+// and pushes the edited register word to the owner voices. Measured: 0x31 0x7F turns ADSR1
+// 0x00FF into 0x7FFF (attack rate 127); 0x34 0 changes ADSR2 0x5FC8 -> 0x4008 (sustain rate 0);
+// 0x35 0 changes it to 0x5FC0 (release rate 0). They map onto the model's existing ADSR cues
+// 0xAD/0xB1/0xB2 (one field each, exactly the same register bits).
+//
+// REVERB SEND: 0x60 sets trk+0xe8 |= 0x3C00, which the driver's per-voice mask routine turns into
+// VMIXEL/VMIXER = 1 (the SPU2 wet-send masks) for that voice; 0x61 clears them. Measured: with no
+// event the voice is DRY-ONLY (VMIXEL/VMIXER = 0, VMIXL/VMIXR = 1); 0x60 flips the wet masks on
+// for later key-ons AND for a voice already sounding (dry at 0.178 s, wet at 0.414 s = tick 24);
+// 0x61 flips them off again (0.647 s). Corpus: 940 0x60 in 77 songs and 44 0x61 in 18 songs; this
+// is the per-track send the old "the driver defaults the send on" reading got backwards.
+// ---------------------------------------------------------------------------------------------------
+
+// The FF7/Player LFO rate law (player.h: rendered Hz = 243.75 / (rate code * form loop length)).
+constexpr double kFf7LfoStepHz = 243.75;
+double modelLfoLoopLength(int shape) {
+  switch (shape) {
+    case 0x00:  // staircase, loops over its last two entries
+    case 0x01:  // bipolar square
+    case 0x03:
+    case 0x05:
+      return 2.0;
+    case 0x02:
+    case 0x04:
+      return 5.0;
+    case 0x09:  // triangle: 16-entry whole-form loop
+      return 16.0;
+    case 0x0B:  // sine-like single cycle: 20-entry loop
+      return 20.0;
+    case 0x0C:  // deterministic noise form: 256 entries
+      return 256.0;
+    default:
+      return 39.0;
+  }
+}
+
+struct LfoRateChoice {
+  int code = 1;
+  int shape = 0x0B;
+  double hz = 0.0;
+  double error = 1.0;
+};
+
+// Picks the model (shape, rate code) whose rendered frequency is closest to the measured source
+// frequency. Candidates are ordered by waveform similarity; the first one within 5% wins, else the
+// closest of the whole list. Shapes with short loops (0x01 square, loop 2) have the finest rate
+// grid and serve as the last resort - the approximation is named in the diagnostics.
+LfoRateChoice chooseModelLfoRate(double targetHz, std::initializer_list<int> preferred) {
+  LfoRateChoice best;
+  bool haveBest = false;
+  auto evaluate = [&](int shape) {
+    const double loop = modelLfoLoopLength(shape);
+    int code = std::clamp(
+        static_cast<int>(std::lround(kFf7LfoStepHz / (targetHz * loop))), 1, 127);
+    const double hz = kFf7LfoStepHz / (static_cast<double>(code) * loop);
+    const double error = targetHz > 0.0 ? std::fabs(hz - targetHz) / targetHz : 0.0;
+    return LfoRateChoice{code, shape, hz, error};
+  };
+  for (const int shape : preferred) {
+    const LfoRateChoice candidate = evaluate(shape);
+    if (!haveBest || candidate.error < best.error) {
+      best = candidate;
+      haveBest = true;
+    }
+    if (candidate.error <= 0.05) return candidate;
+  }
+  const LfoRateChoice square = evaluate(0x01);
+  if (!haveBest || square.error < best.error) return square;
+  return best;
+}
+
+// FFX LFO depth byte -> the positive-half peak in cents (A * 1200/3072).
+double ffxLfoPeakCents(int depthByte) {
+  const int d = depthByte & 0xFF;
+  const int a = d < 0x80 ? 2 * (d + 1) : 24 * ((d & 0x7F) + 1);
+  return static_cast<double>(a) * (1200.0 / 3072.0);
+}
+
+// Cents -> the model's 0xB5 vibrato-depth operand. The model's depth law (player.cpp): peak
+// positive register delta = floor(depth * floor(basePitch*15/256) / 128), so the ratio
+// delta/base is base-pitch independent in the fine range and the inverse is
+//   r = 2^(cents/1200) - 1 ; depth = r * 128 * 256 / 15.
+// The model's own negative half is halved exactly like the driver's, so the 2:1 asymmetry is
+// preserved. Depths above the model's 7-bit range clamp to 127 and are named.
+int modelVibratoDepthForCents(double cents, bool* clamped) {
+  if (cents <= 0.0) {
+    if (clamped != nullptr) *clamped = false;
+    return 0;
+  }
+  const double r = std::exp2(cents / 1200.0) - 1.0;
+  const double depth = r * (128.0 * 256.0 / 15.0);
+  const long rounded = std::lround(depth);
+  if (clamped != nullptr) *clamped = rounded > 127;
+  return static_cast<int>(std::clamp<long>(rounded, 0, 127));
+}
+
+// FFX LFO2 pan depth byte -> the model 0xBD pan-depth operand (swing is depth/64, clamped).
+int modelPanLfoDepthForByte(int depthByte) {
+  const double swing = std::min(1.0, static_cast<double>(depthByte) / 64.0);
+  return std::clamp(static_cast<int>(std::lround(128.0 * swing)), 0, 127);
+}
+
+// The source tick length in seconds at a given 0x08 tempo byte, from the measured tick law
+// (96 ticks = 0.957 s at byte 120; docs/123 §123.4). Used only to convert the LFO fade-in time
+// into model ticks for 0xDD.
+double sourceTickSeconds(int tempoByte) {
+  const int bpm = tempoByte > 0 ? tempoByte : 120;
+  return 1.19625 / static_cast<double>(bpm);
+}
+
+// ---------------------------------------------------------------------------------------------------
 // Control-event helper (sony's makeControlEvent shape)
 // ---------------------------------------------------------------------------------------------------
 
@@ -318,6 +462,10 @@ struct PendingNote {
   // decoder used to drop it here (st.prevVel was written, never emitted). The Player applies
   // it only under its velocity lane (ffx/it output drivers — user directive 2026-10-24).
   int vel = 127;
+  // THE SUSTAIN PEDAL DEFERS THIS NOTE'S RELEASE (measured law, 0x3C): a note-off that lands
+  // while the pedal is down does not release the voice; the slot stays open, flagged here, and is
+  // emitted at the pedal-up tick (or the track-end tick when the pedal is never raised).
+  bool heldByPedal = false;
 };
 
 // Per-track event-walk state.
@@ -345,6 +493,25 @@ struct TrackState {
   // close the matching key; end-of-track closes everything still open.
   std::vector<PendingNote> openNotes;
   std::vector<Event> events;
+
+  // ---- P3 EFFECT STATE (laws measured through the oracle; see the P3 block above) ------------------
+  bool sustainHeld = false;  // 0x3C != 0 (per track, like trk+0xe8 bit 2)
+  // LFO #1 (0x40/0x41/0x47). The setup is emitted once, at the tick of the LAST setup event (0x47
+  // usually lands 1-2 ticks after 0x40), so a 0x40+0x47 pair produces one arm rather than two.
+  bool lfo1Active = false;
+  bool lfo1Dirty = false;
+  int lfo1SetupTick = 0;
+  int lfo1Depth = 0;
+  int lfo1Rate = 0;
+  int lfo1Shape = 0;
+  int lfo1Delay = 0;  // 0x47 byte 0, source ticks
+  int lfo1Ramp = 0;   // 0x47 byte 1, fade-in length unit
+  // LFO #2 (0x50) - the pan LFO. Emitted immediately; 0x50 carries all three operands.
+  bool lfo2Active = false;
+  int lfo2Depth = 0;
+  int lfo2Rate = 0;
+  int lfo2Shape = 0;
+  int tempoByte = 120;  // latest 0x08 value (source tick length for the LFO fade conversion)
 };
 
 struct WdRegion {
@@ -698,13 +865,33 @@ codec::psx::Result<PsxImport> importSquarePs2(std::span<const std::uint8_t> bgm,
                " tracks (the target's " + std::to_string(maxTracks) + "-track ceiling)");
   }
 
-  // Dropped-opcode census: one diagnostic line per distinct opcode, sorted.
-  std::map<std::uint8_t, std::uint32_t> droppedCounts;
+  // Opcode classification census. EVERY opcode the corpus uses is now either mapped into the model
+  // or REPORT-ONLY with the measurement that makes it so - the "dropped" line that P2 emitted is
+  // gone from the corpus (the mapped set leaves it entirely, per plan 122 §122.4 P3). A genuinely
+  // unknown opcode still fails the import by name (the width table above), so nothing is silent.
+  std::map<std::uint8_t, std::uint32_t> reportOnlyCounts;
   int tempoClamped = 0;
   int panClamped = 0;
   int programSwitches = 0;
   int sourceNoteOns = 0;
   int stereoPairNotes = 0;  // second voices emitted by the measured stereo-pair law
+  // P3 mapped-effect counters (the corpus totals are asserted by tests/ffx_import.cpp and
+  // reported in the diagnostics so the report can state them without re-deriving them).
+  int sustainSites = 0;
+  int sustainHeldNotes = 0;       // model Notes whose release the pedal deferred
+  int sustainDeferredNotes = 0;   // source note-off events that were deferred
+  int lfo1Setups = 0;
+  int lfo1Clears = 0;
+  int lfo1AmpSites = 0;
+  int lfo1Approximations = 0;
+  int lfo2Setups = 0;
+  int lfo2Approximations = 0;
+  int adsr1Sites = 0;
+  int adsr2aSites = 0;
+  int adsr2bSites = 0;
+  int adsrApproximations = 0;
+  int reverbOnSites = 0;
+  int reverbOffSites = 0;
 
   std::size_t pos = 0x20;
   for (int t = 0; t < ntracksHeader; ++t) {
@@ -724,29 +911,6 @@ codec::psx::Result<PsxImport> importSquarePs2(std::span<const std::uint8_t> bgm,
     }
     const std::size_t trackEnd = pos + payloadSize;
     TrackState& st = tracks[static_cast<std::size_t>(t)];
-
-    // REVERB SEND, DEFAULTED ON (P3, the user's "I am not hearing reverb"). The corpus has no
-    // reverb-send opcode at all (docs/123 §123.3), so the send is the DRIVER's default, not a
-    // command. One 0xC2 at tick 0 turns the Player's per-track send on for the whole track,
-    // which is the same audible fact; the depth stays the sequence's reverbType preset (Hall),
-    // and exact wet parity is P3's oracle-comparison work.
-    //
-    // THE REGISTER EVIDENCE IS SPU2'S OWN, NOT EON (corrected 2026-10-24 by the ffx-reverb
-    // measurement; the earlier "262 EON writes vs 54 key-ons" line cited the wrong registers -
-    // SPU2 has no EON. PCSX2 maps the PS1 EON writes onto VMIXEL/VMIXER). Measured on the
-    // oracle traces: 109 Battle writes the ATTR/MMIX registers at 0x198/0x19A (core 0) 262
-    // times and VMIXEL/VMIXER (0x18C/0x18E; 0x194/0x196 for the right channel, +0x400 for
-    // core 1) 216 times; VMIXEL/VMIXER are the per-voice wet send. All four traced songs
-    // (109/110/221/412) have the reverb enabled on BOTH cores (ATTR FxEnable, ~0.145 s) with
-    // EVOLL = EVOLR = 0x2800, and 109's core-0 wet mask ends at 0x0EFFFF (one voice off) with
-    // its core-1 mask cleared, while 110/221/412's per-core sends match their core-1 key-ons.
-    // The modelling decision stands - every kept track sends - because that is the driver's
-    // default send state, not a sequence command.
-    if (t < keptTracks) {
-      st.events.push_back(
-          makeControlEvent(0, 0xC2, Category::Control, "ReverbOn", 0, 0));
-      ++stats.reverbEvents;
-    }
 
     // --- close-pending helpers: emit the model Note when a note-off / re-key / end lands ---
     //
@@ -783,20 +947,125 @@ codec::psx::Result<PsxImport> importSquarePs2(std::span<const std::uint8_t> bgm,
       ++stats.notes;
     };
     auto closeKey = [&](int key, int closeTick) {
+      bool deferredHere = false;
       for (std::size_t n = 0; n < st.openNotes.size(); ++n) {
         if (st.openNotes[n].open && st.openNotes[n].key == key) {
-          emitNote(st.openNotes[n], closeTick);
-          st.openNotes[n].open = false;
+          if (st.sustainHeld) {
+            // THE MEASURED SUSTAIN LAW: with the pedal down the note-off is deferred, not applied.
+            st.openNotes[n].heldByPedal = true;
+            deferredHere = true;
+          } else {
+            emitNote(st.openNotes[n], closeTick);
+            st.openNotes[n].open = false;
+          }
+        }
+      }
+      if (deferredHere) ++sustainDeferredNotes;
+    };
+    // The pedal-up tick releases every deferred note at once (measured: 0x3C 0 at tick T puts the
+    // KOFF for all held voices at T - scratch/ps2/effects/sustain.json).
+    auto releasePedalHeld = [&](int releaseTick) {
+      for (PendingNote& n : st.openNotes) {
+        if (n.open && n.heldByPedal) {
+          emitNote(n, releaseTick);
+          n.open = false;
+          n.heldByPedal = false;
+          ++sustainHeldNotes;
         }
       }
     };
     auto closeAll = [&](int closeTick) {
       for (PendingNote& n : st.openNotes) {
         if (n.open) {
+          // A note still deferred at the track end is released by the end (measured: the only
+          // 0x00 of a track sends the KOFF when the pedal is never raised).
+          if (n.heldByPedal) ++sustainHeldNotes;
           emitNote(n, closeTick);
           n.open = false;
+          n.heldByPedal = false;
         }
       }
+    };
+
+    // --- P3 mapped-effect emission -------------------------------------------------------------------
+    //
+    // LFO #1: one 0xB5 VibratoDepth (+ 0xDD fade when 0x47's byte1 arms a depth ramp) and one
+    // 0xB4 Vibrato arm (delay, rate code, shape) per setup. The model's own 0xB4/0xB5/0xB6 is the
+    // only LFO vocabulary the Player renders (player.cpp's CueKind::Vibrato path), and the Player's
+    // depth law shares the source's 2:1 positive/negative asymmetry, so the measured peak in cents
+    // converts exactly; the waveform/rate pair is the nearest of the Player's forms and any
+    // deviation is counted and named once per song.
+    auto flushLfo1 = [&]() {
+      if (!st.lfo1Dirty) return;
+      st.lfo1Dirty = false;
+      if (!st.lfo1Active) return;
+      const int tick = st.lfo1SetupTick;
+      const double sourceHz =
+          62.5 / static_cast<double>(st.lfo1Rate == 0 ? 256 : st.lfo1Rate);
+      // Preferred waveform: shape 0 is the driver's sine, shape 1 its triangle.
+      const LfoRateChoice choice =
+          st.lfo1Shape == 1 ? chooseModelLfoRate(sourceHz, {0x09, 0x0B})
+                            : chooseModelLfoRate(sourceHz, {0x0B, 0x09});
+      bool depthClamped = false;
+      const int depth = modelVibratoDepthForCents(ffxLfoPeakCents(st.lfo1Depth), &depthClamped);
+      if (depthClamped || choice.error > 0.05 ||
+          (st.lfo1Shape == 1 ? choice.shape != 0x09 : choice.shape != 0x0B)) {
+        ++lfo1Approximations;
+      }
+      if (st.lfo1Ramp > 0 && depth > 0) {
+        // 0xDD: fade the depth in from 0 over the measured ramp length. The source restarts the
+        // ramp on every note; the model's fade is one track-level run (named approximation).
+        Event zero =
+            makeControlEvent(tick, 0xB5, Category::Control, "VibratoDepth", 0, 1);
+        st.events.push_back(std::move(zero));
+        const double rampSeconds = 0.256 * static_cast<double>(st.lfo1Ramp);
+        const int rampTicks = std::clamp(
+            static_cast<int>(std::lround(rampSeconds / sourceTickSeconds(st.tempoByte))), 1, 255);
+        Event fade = makeControlEvent(tick, 0xDD, Category::Control, "VibratoDepthFade",
+                                      rampTicks | (depth << 8), 2);
+        st.events.push_back(std::move(fade));
+        ++lfo1Approximations;  // the fade is once-per-track, not once-per-note
+      } else {
+        Event depthEvent =
+            makeControlEvent(tick, 0xB5, Category::Control, "VibratoDepth", depth, 1);
+        st.events.push_back(std::move(depthEvent));
+      }
+      Event arm;
+      arm.tick = tick;
+      arm.opcode = 0xB4;
+      arm.category = Category::Control;
+      arm.mnemonic = "Vibrato";
+      arm.operandBytes = 3;
+      arm.raw[0] = static_cast<std::uint8_t>(std::clamp(st.lfo1Delay, 0, 255));  // source ticks
+      arm.raw[1] = static_cast<std::uint8_t>(choice.code);
+      arm.raw[2] = static_cast<std::uint8_t>(choice.shape);
+      arm.operand = static_cast<int>(arm.raw[1]) |
+                     (static_cast<int>(arm.raw[2]) << 8);  // mnemonic table pagination
+      st.events.push_back(std::move(arm));
+    };
+    auto emitLfo2 = [&]() {
+      const double sourceHz =
+          62.5 / static_cast<double>(st.lfo2Rate == 0 ? 256 : st.lfo2Rate);
+      // Shape 0 is the driver's sine; shape 4 is its stepped/random form (the noise form 0x0C is
+      // the nearest model vocabulary). A rate-code miss is named.
+      const LfoRateChoice choice =
+          st.lfo2Shape == 4 ? chooseModelLfoRate(sourceHz, {0x0C, 0x0B})
+                            : chooseModelLfoRate(sourceHz, {0x0B, 0x09});
+      if (choice.error > 0.05) ++lfo2Approximations;
+      Event depthEvent = makeControlEvent(st.tick, 0xBD, Category::Control, "PanLfoDepth",
+                                          modelPanLfoDepthForByte(st.lfo2Depth), 1);
+      st.events.push_back(std::move(depthEvent));
+      Event setup;
+      setup.tick = st.tick;
+      setup.opcode = 0xBC;
+      setup.category = Category::Control;
+      setup.mnemonic = "PanLfo";
+      setup.operandBytes = 2;
+      setup.raw[0] = static_cast<std::uint8_t>(choice.code);
+      setup.raw[1] = static_cast<std::uint8_t>(choice.shape);
+      setup.operand = static_cast<int>(setup.raw[0]) | (static_cast<int>(setup.raw[1]) << 8);
+      st.events.push_back(std::move(setup));
+      ++lfo2Setups;
     };
 
     // --- pitch offset emission (0x5C/0x5D): THE MEASURED LAW -----------------------------------------
@@ -916,6 +1185,7 @@ codec::psx::Result<PsxImport> importSquarePs2(std::span<const std::uint8_t> bgm,
       // End of track (docs/123 §123.2: "Track ends with opcode 0x00").
       if (op == 0x00) {
         st.tick += static_cast<int>(delta);
+        flushLfo1();  // an LFO armed on the last events still has to reach the model
         closeAll(st.tick);
         // The model's End event is added in the final assembly (sony's pattern at :2158-2233).
         break;
@@ -953,6 +1223,11 @@ codec::psx::Result<PsxImport> importSquarePs2(std::span<const std::uint8_t> bgm,
       }
       st.tick += static_cast<int>(delta);
 
+      // A pending LFO #1 setup is flushed before the next non-LFO event, so the 0x40/0x47 pair the
+      // corpus writes 1-2 ticks apart becomes ONE arm stamped at the 0x47 tick (the last setup
+      // event) - and it lands before the notes it shapes.
+      if (op != 0x40 && op != 0x41 && op != 0x47) flushLfo1();
+
       switch (op) {
         // ---- note-on --------------------------------------------------------------------------------
         case 0x10:
@@ -973,7 +1248,11 @@ codec::psx::Result<PsxImport> importSquarePs2(std::span<const std::uint8_t> bgm,
           }
           st.prevKey = std::clamp(key, 0, 127);
           st.prevVel = std::clamp(vel, 0, 127);
-          closeKey(st.prevKey, st.tick);
+          // A RE-KEY CLOSES THE OLD SLOT - EXCEPT UNDER THE PEDAL. The measured sustain law: a
+          // re-strike while the pedal holds the old voice keys a SECOND voice and both release at
+          // pedal-up (scratch/ps2/effects/sustain.json, sus2_restrike: KON 0.178/0.647 s, one
+          // KOFF mask for both at 1.135 s), so the deferred slot must not be closed here.
+          if (!st.sustainHeld) closeKey(st.prevKey, st.tick);
           // Resolve the articulation NOW so it rides on the PendingNote; the 0xA1 is emitted
           // at CLOSE (see emitNote), immediately before this note's Event::Note. That is the
           // chord-art fix: a same-tick chord's later 0xA1 no longer overwrites an earlier
@@ -1012,6 +1291,96 @@ codec::psx::Result<PsxImport> importSquarePs2(std::span<const std::uint8_t> bgm,
         case 0x1A: {
           closeKey(std::clamp(static_cast<int>(operands[0]), 0, 127), st.tick);
           st.prevKey = std::clamp(static_cast<int>(operands[0]), 0, 127);
+          break;
+        }
+        // ---- P3 MAPPED EFFECTS (measured laws in the block above; docs/123 §123.8 item 5) --------
+        //
+        // SUSTAIN PEDAL (0x3C): per-track state; the note-offs it defers are released by the
+        // pedal-up or by the track end (closeAll), never by their own note-off.
+        case 0x3C: {
+          const bool down = operands[0] != 0;
+          const bool wasDown = st.sustainHeld;
+          st.sustainHeld = down;
+          if (wasDown && !down) releasePedalHeld(st.tick);
+          ++sustainSites;
+          break;
+        }
+        // LFO #1 setup (0x40): depth, rate byte, shape index. Emitted at the next event boundary
+        // (0x47 usually follows 1-2 ticks later and carries the delay/fade operands).
+        case 0x40: {
+          st.lfo1Depth = static_cast<int>(operands[0]);
+          st.lfo1Rate = static_cast<int>(operands[1]);
+          st.lfo1Shape = static_cast<int>(operands[2] & 0x0F);
+          st.lfo1Active = true;
+          st.lfo1Dirty = true;
+          st.lfo1SetupTick = st.tick;
+          ++lfo1Setups;
+          break;
+        }
+        // 0x41 clears the LFO #1 shape -> the model's off opcode. The source's LFO phase resets
+        // with it; the model's 0xB6 stops the running vibrato (2 corpus sites).
+        case 0x41: {
+          flushLfo1();
+          if (st.lfo1Active) {
+            st.events.push_back(
+                makeControlEvent(st.tick, 0xB6, Category::Control, "VibratoOff", 0, 0));
+            st.lfo1Active = false;
+          }
+          ++lfo1Clears;
+          break;
+        }
+        // 0x47: byte0 = LFO start delay in source ticks, byte1 = depth fade-in length. Re-arms the
+        // LFO so both reach the model's 0xB4 delay and 0xDD fade.
+        case 0x47: {
+          st.lfo1Delay = static_cast<int>(operands[0]);
+          st.lfo1Ramp = static_cast<int>(operands[1]);
+          st.lfo1Dirty = st.lfo1Active;
+          if (st.lfo1Active) st.lfo1SetupTick = st.tick;
+          ++lfo1AmpSites;
+          break;
+        }
+        // LFO #2 (0x50): the PAN/BALANCE LFO -> the model's 0xBC PanLfo + 0xBD depth vocabulary.
+        case 0x50: {
+          st.lfo2Depth = static_cast<int>(operands[0]);
+          st.lfo2Rate = static_cast<int>(operands[1]);
+          st.lfo2Shape = static_cast<int>(operands[2] & 0x0F);
+          st.lfo2Active = true;
+          emitLfo2();
+          break;
+        }
+        // ADSR FIELD OVERRIDES: the driver caches the byte and pushes the edited SPU register word
+        // to the owner voices. They are exactly the model's per-field ADSR cues.
+        case 0x31: {  // ADSR1 bits 8-14 = attack rate (0..127)
+          st.events.push_back(makeControlEvent(st.tick, 0xAD, Category::Control, "AttackRate",
+                                               operands[0] & 0x7F, 1));
+          ++adsr1Sites;
+          break;
+        }
+        case 0x34: {  // ADSR2 bits 6-12 = sustain rate (0..127)
+          st.events.push_back(makeControlEvent(st.tick, 0xB1, Category::Control, "SustainRate",
+                                               operands[0] & 0x7F, 1));
+          ++adsr2aSites;
+          break;
+        }
+        case 0x35: {  // ADSR2 bits 0-4 = release rate (0..31); higher operand bits are unmeasured
+          if ((operands[0] & 0xE0) != 0) ++adsrApproximations;
+          st.events.push_back(makeControlEvent(st.tick, 0xB2, Category::Control, "ReleaseRate",
+                                               operands[0] & 0x1F, 1));
+          ++adsr2bSites;
+          break;
+        }
+        // REVERB SEND (0x60/0x61): the driver's per-track wet-send flags -> the model's existing
+        // per-track 0xC2/0xC3 cues. A track with no 0x60 STAYS DRY (measured: no event = VMIXEL/
+        // VMIXER 0), so no blanket send is emitted anywhere (see the P3 law block above).
+        case 0x60: {
+          st.events.push_back(makeControlEvent(st.tick, 0xC2, Category::Control, "ReverbOn", 0, 0));
+          ++reverbOnSites;
+          ++stats.reverbEvents;
+          break;
+        }
+        case 0x61: {
+          st.events.push_back(makeControlEvent(st.tick, 0xC3, Category::Control, "ReverbOff", 0, 0));
+          ++reverbOffSites;
           break;
         }
         // ---- program --------------------------------------------------------------------------------
@@ -1053,6 +1422,7 @@ codec::psx::Result<PsxImport> importSquarePs2(std::span<const std::uint8_t> bgm,
         case 0x08: {
           if (t == 0) {
             const std::uint8_t bpm = operands[0];
+            st.tempoByte = static_cast<int>(bpm);
             const std::uint32_t tempoUs =
                 bpm == 0 ? 0u : static_cast<std::uint32_t>(kSourceTempoUnit / bpm);
             bool clamped = false;
@@ -1111,31 +1481,75 @@ codec::psx::Result<PsxImport> importSquarePs2(std::span<const std::uint8_t> bgm,
           applyBend();
           break;
         }
-        // ---- 0x28 varlen: consumed above, store nothing (docs/123: "0x28 is varlen") ----------------
-        case 0x28: {
-          ++droppedCounts[op];
+        // ---- REPORT-ONLY effects: consumed at their measured width, no model representation, and
+        //      the measurement that classifies them is in the diagnostic (never a silent drop) ------
+        case 0x0A:   // second tempo group: tick-inert (re-measured below)
+        case 0x0D:   // wave/bank slot: audibly inert on single-WD containers
+        case 0x28:   // varlen scratch store, read by no opcode handler
+        case 0x29:   // clear the 0x28 scratch store
+        case 0x3E:   // note-slot pool selector in the driver's allocator
+        case 0x7F: {  // documented pure no-op (handler is `jr ra; nop`)
+          ++reportOnlyCounts[op];
           break;
         }
-        // ---- everything else: consume (already done) and count -------------------------------------
+        // ---- everything else: consume (already done) and classify as report-only -----------------
         default: {
-          ++droppedCounts[op];
+          ++reportOnlyCounts[op];
           break;
         }
       }
     }
     // Track payload consumed exactly; a missing terminal 0x00 is tolerated when pos==trackEnd
     // (docs/123 measured zero desyncs with 0x00, so this is belt-and-braces for a truncated file).
+    flushLfo1();
   }
 
-  // ---- one diagnostic line per distinct dropped opcode, sorted --------------------------------------
-  for (const auto& [op, count] : droppedCounts) {
-    stats.droppedEvents += static_cast<int>(count);
-    std::string line = "square-ps2: dropped 0x";
+  // ---- P3 report: mapped effects (corpus counts) and report-only classifications --------------------
+  //
+  // The corpus's whole opcode set is now classified: the mapped ops have left the dropped set (they
+  // exist as model events), and every remaining opcode carries a measurement. Tests assert the
+  // counts below against the 92-song corpus and the report-only SET; the "dropped" line P2 emitted
+  // no longer appears for any FFX document.
+  if (sustainSites > 0) {
+    stats.note("square-ps2: mapped sustain (0x3C) sites=" + std::to_string(sustainSites) +
+               " deferred=" + std::to_string(sustainDeferredNotes) + " model-notes=" +
+               std::to_string(sustainHeldNotes) +
+               " (note-offs deferred to the pedal-up/track-end tick)");
+  }
+  if (lfo1Setups + lfo1Clears + lfo1AmpSites > 0) {
+    stats.note("square-ps2: mapped LFO #1 (0x40/0x41/0x47) sites=" +
+               std::to_string(lfo1Setups) + "/" + std::to_string(lfo1Clears) + "/" +
+               std::to_string(lfo1AmpSites) + " approximated=" +
+               std::to_string(lfo1Approximations) +
+               " -> 0xB4 Vibrato + 0xB5 VibratoDepth + 0xB6 VibratoOff");
+  }
+  if (lfo2Setups > 0) {
+    stats.note("square-ps2: mapped LFO #2 (0x50) sites=" + std::to_string(lfo2Setups) +
+               " approximated=" + std::to_string(lfo2Approximations) +
+               " -> 0xBC PanLfo + 0xBD PanLfoDepth (pan/balance LFO)");
+  }
+  if (adsr1Sites + adsr2aSites + adsr2bSites > 0) {
+    stats.note("square-ps2: mapped ADSR fields (0x31/0x34/0x35) sites=" +
+               std::to_string(adsr1Sites) + "/" + std::to_string(adsr2aSites) + "/" +
+               std::to_string(adsr2bSites) + " approximated=" +
+               std::to_string(adsrApproximations) +
+               " -> 0xAD AttackRate / 0xB1 SustainRate / 0xB2 ReleaseRate");
+  }
+  if (reverbOnSites + reverbOffSites > 0) {
+    stats.note("square-ps2: mapped reverb send (0x60/0x61) sites=" +
+               std::to_string(reverbOnSites) + "/" + std::to_string(reverbOffSites) +
+               " -> 0xC2 ReverbOn / 0xC3 ReverbOff at the event tick (measured: no event = DRY; "
+               "0x60 = wet send on; 0x61 = off)");
+  }
+  for (const auto& [op, count] : reportOnlyCounts) {
+    // REPORT-ONLY, NOT DROPPED: `droppedEvents` intentionally stays 0 for an FFX song - these
+    // opcodes are classified by measurement, not lost. Their count is in the line below.
+    std::string line = "square-ps2: report-only 0x";
     char hex[3];
     std::snprintf(hex, sizeof(hex), "%02X", op);
     line += hex;
     line += " (";
-    line += droppedName(op);
+    line += reportOnlyReason(op);
     line += ") x";
     line += std::to_string(count);
     stats.note(line);
