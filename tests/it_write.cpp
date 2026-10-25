@@ -30,6 +30,7 @@
 
 #include "akseq/codec/akao/akao_seq.h"
 #include "akseq/codec/it/it_bank.h"  // the shared IT-note <-> model-key law the writer's mapping uses
+#include "akseq/codec/it/it_import.h"
 #include "akseq/codec/it/it_module.h"
 #include "akseq/codec/it/it_write.h"
 #include "akseq/config/instrument_model.h"
@@ -69,6 +70,7 @@ using akseq::codec::it::kNoteCut;
 using akseq::codec::it::kNoteOff;
 using akseq::codec::it::Module;
 using akseq::codec::it::Pattern;
+using akseq::codec::it::Row;
 
 int gFailures = 0;
 int gChecks = 0;
@@ -758,7 +760,8 @@ void testLoopJump() {
 }
 
 void testVelocityFold() {
-  // A non-default per-note velocity lowers the note row's Set Volume: note level 64 -> * 64/127 -> 32.
+  // A non-default per-note velocity becomes the note row's Set Volume byte (velocity 64 -> round(64*64/127)
+  // = 32); the sequence's own level automation is NOT folded into it (that is the conflation regression).
   const Sequence sequence = makeFixtureSong(24);
   const akseq::play::AkaoBank bank = makeFixtureBank();
   const akseq::config::InstrumentModel model = makeFixtureModel();
@@ -774,10 +777,237 @@ void testVelocityFold() {
   checkEq(result.report.velocitiesFolded, 1, "the report counts the folded velocity");
 }
 
+void testSlurGlide() {
+  // 0xCC SlurOn .. 0xCD SlurOff: the first note of the run attacks, later notes are GLIDE TARGETS written
+  // as `G FF` with no instrument column (the sounding sample keeps running into the new pitch), and no note
+  // off is placed between two slur notes.
+  Sequence sequence;
+  sequence.ppqn = 24;
+  sequence.trackBits = 0x1;
+  sequence.id = 7;
+  sequence.noteCount = 2;
+  Track track;
+  track.endTick = 60;
+  track.reachedEnd = true;
+  track.events.push_back(makeControl(0, 0xCC, Category::Control, "SlurOn", 0, 0));
+  track.events.push_back(makeNote(0, 72, 22, 1));
+  track.events.push_back(makeNote(24, 74, 22, 2));
+  track.events.push_back(makeControl(40, 0xCD, Category::Control, "SlurOff", 0, 3));
+  track.events.push_back(makeEnd(60, 4));
+  sequence.tracks.push_back(std::move(track));
+
+  const ExportResult result = runExport(sequence, makeFixtureBank(), nullptr);
+  checkEq(result.report.glideCells, 1, "the report counts the glide cell");
+  const std::vector<LocalRow> rows = unpackPattern(result.bytes, patternOffsetAt(result.bytes, 0));
+  check(rows.size() > 24, "the slur fixture produced a pattern long enough");
+  if (rows.size() > 24) {
+    check(rows[0][0].instrument >= 1, "the first note of a slur run carries its instrument (it attacks)");
+    // Effect 7 is 'G' (tone portamento); parameter 0xFF is IT's fastest glide.
+    checkEq(rows[24][0].effect, 7, "the slur target note carries Gxx");
+    checkEq(rows[24][0].param, 0xFF, "the glide parameter is FF (fastest)");
+    checkEq(rows[24][0].instrument, -1,
+            "the glide target carries no instrument column (the sounding sample is kept)");
+    checkEq(rows[22][0].note, -1, "no note off is placed between two slur notes");
+  }
+}
+
 // =============================================================================
 // LAYER 2 — round trip through the project's parser (guarded)
 // =============================================================================
 #if AKSEQ_IT_PARSER_READY
+
+// A hand-built Module used by the velocity regression: one instrument, one sample, one pattern. Row 0 is a
+// NOTE with volume-column velocity 32 (Set Volume 16 = round(32*64/127)); rows 8/16/32 are LEVEL automation
+// cells (a baked amplitude ramp); row 24 is a note with no volume cell (default velocity 127).
+Module makeVelocityModule() {
+  Module module;
+  module.header.songName = "Velocity fixture";
+  module.header.createdWithVersion = 0x0214;
+  module.header.compatibleWithVersion = 0x0214;
+  module.header.useInstruments = true;
+  module.header.stereo = true;
+  module.header.linearSlides = true;
+  module.header.flags = 0x0D;
+  module.header.globalVolume = 128;
+  module.header.mixVolume = 48;
+  module.header.initialSpeed = 6;
+  module.header.initialTempo = 125;
+  module.header.separation = 128;
+  module.header.highlightMinor = 4;
+  module.header.highlightMajor = 16;
+  module.header.channelPan.fill(32);
+  module.header.channelVolume.fill(64);
+  module.header.orderCount = 2;
+  module.orders = {0, 255};
+
+  akseq::codec::it::Sample sample;
+  sample.present = true;
+  sample.name = "Piano";
+  sample.sixteenBit = true;
+  sample.lengthFrames = 16;
+  sample.c5Speed = 8363;
+  sample.volume = 64;
+  sample.globalVolume = 64;
+  sample.pcm.assign(16, 1000);
+  module.samples.push_back(std::move(sample));
+  module.header.sampleCount = 1;
+
+  akseq::codec::it::Instrument instrument;
+  instrument.present = true;
+  instrument.name = "Piano";
+  instrument.globalVolume = 128;
+  instrument.defaultPan = 128;
+  for (int key = 0; key < akseq::codec::it::kKeyboardKeys; ++key) {
+    instrument.keyboardNote[static_cast<std::size_t>(key)] = key;
+    instrument.keyboardSample[static_cast<std::size_t>(key)] = 1;
+  }
+  module.instruments.push_back(std::move(instrument));
+  module.header.instrumentCount = 1;
+
+  Pattern pattern;
+  pattern.present = true;
+  pattern.rows = 64;
+  pattern.channels = 1;
+  pattern.rowsData.resize(64);
+  for (Row& row : pattern.rowsData) row.cells.resize(1);
+  {
+    Cell& cell = pattern.rowsData[0].cells[0];
+    cell.note = 60;
+    cell.instrument = 1;
+    cell.volume = 16;  // -> velocity 32 through it_import's 0..64 -> 1..127 law
+  }
+  pattern.rowsData[8].cells[0].volume = 32;   // level automation only
+  pattern.rowsData[16].cells[0].volume = 64;  // level automation only
+  pattern.rowsData[24].cells[0].note = 62;
+  pattern.rowsData[24].cells[0].instrument = 1;  // default velocity: no volume cell
+  pattern.rowsData[32].cells[0].volume = 16;     // level automation only
+  module.patterns.push_back(std::move(pattern));
+  module.header.patternCount = 1;
+  return module;
+}
+
+// THE VELOCITY REGRESSION the Lead asked for: a Module with a volume-column velocity of 32 on one note and a
+// baked level ramp around it must round-trip with the SAME velocity table (size and value), not with the
+// level folded into velocity.
+void testVelocityThroughImport() {
+  const Module source = makeVelocityModule();
+  const akseq::base::Result<akseq::codec::it::ItImport> imported =
+      akseq::codec::it::importIt(source);
+  check(imported.ok(), "the velocity fixture imports (error: " + imported.error.detail + ")");
+  if (!imported.ok()) return;
+  const akseq::codec::it::ItImport& song = imported.value;
+  checkEq(static_cast<long long>(song.velocities.size()), 1,
+          "the source import has exactly one velocity entry (the note with Set Volume 16)");
+
+  akseq::codec::it::ExportReport report;
+  const akseq::base::Result<std::vector<std::uint8_t>> exported = akseq::codec::it::exportItFile(
+      song.sequence, song.bank, &song.instrumentModel, &song.velocities,
+      akseq::codec::it::WriteOptions{}, &report);
+  check(exported.ok(), "the velocity fixture exports (error: " + exported.error.detail + ")");
+  if (!exported.ok()) return;
+  const akseq::base::Result<Module> reparsed = akseq::codec::it::readItFile(exported.value);
+  check(reparsed.ok(), "the velocity fixture module re-parses");
+  if (!reparsed.ok()) return;
+  const akseq::base::Result<akseq::codec::it::ItImport> reimported =
+      akseq::codec::it::importIt(reparsed.value);
+  check(reimported.ok(), "the written velocity module re-imports");
+  if (!reimported.ok()) return;
+
+  checkEq(static_cast<long long>(reimported.value.velocities.size()), 1,
+          "the velocity TABLE SIZE survives the round trip (the level ramp did not become velocity)");
+  // The first note of track 0: its velocity must still be 32, not the baked level.
+  for (const akseq::codec::akao::Track& track : reimported.value.sequence.tracks) {
+    for (const Event& event : track.events) {
+      if (event.category != Category::Note) continue;
+      if (event.tick != 0) continue;
+      const int velocity = reimported.value.velocities.get(0, event.offset);
+      checkEq(velocity, 32, "the note's per-note velocity is still 32 after write -> read -> import");
+      return;
+    }
+  }
+  check(false, "the re-imported sequence has the expected first note");
+}
+
+// NOTES + TIE + REST: the writer must not invent or drop a note at a tie/rest boundary. Counts are asserted
+// through the whole write -> read -> import chain, not only through the writer's own report.
+void testNoteCountThroughImport() {
+  Sequence sequence;
+  sequence.ppqn = 24;
+  sequence.trackBits = 0x1;
+  sequence.id = 8;
+  sequence.noteCount = 3;
+  Track track;
+  track.endTick = 60;
+  track.reachedEnd = true;
+  track.events.push_back(makeNote(0, 72, 10, 0));
+  track.events.push_back(makeTie(10, 14, 1));
+  track.events.push_back(makeNote(24, 74, 10, 2));
+  Event rest = makeEvent(34, 0x84, Category::Rest, "Rest", 3);
+  rest.duration = 14;
+  rest.deltaTime = 14;
+  track.events.push_back(rest);
+  track.events.push_back(makeNote(48, 76, 10, 4));
+  track.events.push_back(makeEnd(60, 5));
+  sequence.tracks.push_back(std::move(track));
+
+  const ExportResult result = runExport(sequence, makeFixtureBank(), nullptr);
+  checkEq(result.report.noteCells, 3, "the writer placed exactly three notes (tie and rest emit no cell)");
+  const akseq::base::Result<Module> reparsed = akseq::codec::it::readItFile(result.bytes);
+  check(reparsed.ok(), "the notes/tie/rest module re-parses");
+  if (!reparsed.ok()) return;
+  const akseq::base::Result<akseq::codec::it::ItImport> reimported =
+      akseq::codec::it::importIt(reparsed.value);
+  check(reimported.ok(), "the notes/tie/rest module re-imports");
+  if (!reimported.ok()) return;
+  int notes = 0;
+  for (const akseq::codec::akao::Track& reimportedTrack : reimported.value.sequence.tracks) {
+    for (const Event& event : reimportedTrack.events) {
+      if (event.category == Category::Note) ++notes;
+    }
+  }
+  checkEq(notes, 3, "the note count survives write -> read -> import (no invented notes at tie/rest)");
+}
+
+// THE LOOP REGRESSION: `buildExpandedTimeline` repeats an infinite track's body starting AT the LoopAgain
+// tick, and that padding produced one duplicate note per looping track (the +6 class measured on the corpus).
+// A written module carries the body once, so re-import must see the model's note count.
+void testLoopNoteCountThroughImport() {
+  Sequence sequence;
+  sequence.ppqn = 24;
+  sequence.trackBits = 0x1;
+  sequence.id = 9;
+  sequence.noteCount = 2;
+  Track track;
+  track.endTick = 48;
+  track.reachedEnd = true;
+  track.loops = true;
+  track.loopPoint = 0;
+  track.events.push_back(makeEvent(0, 0xC8, Category::Loop, "LoopStart", 0));
+  track.events.push_back(makeNote(0, 72, 20, 1));
+  track.events.push_back(makeNote(24, 74, 20, 2));
+  track.loopEnd = 3;
+  track.events.push_back(makeEvent(48, 0xCA, Category::Loop, "LoopAgain", 3));
+  track.events.push_back(makeEnd(48, 4));
+  sequence.tracks.push_back(std::move(track));
+
+  const ExportResult result = runExport(sequence, makeFixtureBank(), nullptr);
+  check(result.report.looped, "the loop fixture reports a written loop");
+  checkEq(result.report.noteCells, 2, "the writer wrote one pass of the loop body (2 notes)");
+  const akseq::base::Result<Module> reparsed = akseq::codec::it::readItFile(result.bytes);
+  check(reparsed.ok(), "the loop fixture module re-parses");
+  if (!reparsed.ok()) return;
+  const akseq::base::Result<akseq::codec::it::ItImport> reimported =
+      akseq::codec::it::importIt(reparsed.value);
+  check(reimported.ok(), "the loop fixture module re-imports");
+  if (!reimported.ok()) return;
+  int notes = 0;
+  for (const akseq::codec::akao::Track& reimportedTrack : reimported.value.sequence.tracks) {
+    for (const Event& event : reimportedTrack.events) {
+      if (event.category == Category::Note) ++notes;
+    }
+  }
+  checkEq(notes, 2, "the loop body's note count survives (no padding duplicate at the LoopAgain tick)");
+}
 
 void countPatternNotes(const Module& module, int* notes, int* noteOffs, int* cuts) {
   *notes = 0;
@@ -1031,6 +1261,59 @@ int runCorpus() {
     }
     checkEq(keyboardMismatches, 0, path.filename().string() + ": instrument keyboard maps");
 
+    // THE CANONICAL ROUND TRIP (the Lead's ittool measure): import -> export -> parse -> import must bring
+    // back the same SONG. Tracks and note count are the criterion ittool uses; the velocity-table size is the
+    // regression the velocity/level split exists for. A file the importer refuses is a NOTE in the log, not a
+    // failure of the writer (import coverage is it-import's acceptance), but every file it accepts must
+    // round-trip.
+    const akseq::base::Result<akseq::codec::it::ItImport> sourceSong =
+        akseq::codec::it::importIt(module);
+    if (!sourceSong.ok()) {
+      std::printf("it_write: corpus note: %s does not import (%s); writer round trip not checked\n",
+                  path.filename().string().c_str(), sourceSong.error.detail.c_str());
+    } else {
+      int sourceNotes = 0;
+      for (const auto& track : sourceSong.value.sequence.tracks) {
+        for (const auto& event : track.events) {
+          if (event.category == akseq::codec::akao::Category::Note) ++sourceNotes;
+        }
+      }
+      akseq::codec::it::ExportReport canonicalReport;
+      const akseq::base::Result<std::vector<std::uint8_t>> canonical = akseq::codec::it::exportItFile(
+          sourceSong.value.sequence, sourceSong.value.bank, &sourceSong.value.instrumentModel,
+          &sourceSong.value.velocities, akseq::codec::it::WriteOptions{}, &canonicalReport);
+      check(canonical.ok(), path.filename().string() + ": canonical export succeeds");
+      if (canonical.ok()) {
+        const akseq::base::Result<Module> canonicalParsed =
+            akseq::codec::it::readItFile(canonical.value);
+        check(canonicalParsed.ok(), path.filename().string() + ": canonical module re-parses");
+        if (canonicalParsed.ok()) {
+          const akseq::base::Result<akseq::codec::it::ItImport> canonicalSong =
+              akseq::codec::it::importIt(canonicalParsed.value);
+          check(canonicalSong.ok(), path.filename().string() + ": canonical module re-imports");
+          if (canonicalSong.ok()) {
+            int writtenNotes = 0;
+            for (const auto& track : canonicalSong.value.sequence.tracks) {
+              for (const auto& event : track.events) {
+                if (event.category == akseq::codec::akao::Category::Note) ++writtenNotes;
+              }
+            }
+            checkEq(writtenNotes, sourceNotes,
+                    path.filename().string() + ": note count survives import -> export -> import");
+            checkEq(static_cast<long long>(canonicalSong.value.sequence.tracks.size()),
+                    static_cast<long long>(sourceSong.value.sequence.tracks.size()),
+                    path.filename().string() + ": track count survives import -> export -> import");
+            checkEq(static_cast<long long>(canonicalSong.value.velocities.size()),
+                    static_cast<long long>(sourceSong.value.velocities.size()),
+                    path.filename().string() + ": velocity table size survives the round trip");
+            checkEq(static_cast<long long>(canonicalSong.value.instrumentModel.instruments.size()),
+                    static_cast<long long>(sourceSong.value.instrumentModel.instruments.size()),
+                    path.filename().string() + ": instrument list size survives the round trip");
+          }
+        }
+      }
+    }
+
     std::printf(
         "it_write: corpus %s: %d patterns, %d orders, %d instruments, %d samples, %lld notes, "
         "%lld cells -> %zu bytes\n",
@@ -1058,9 +1341,15 @@ int main() {
   testTruncation();
   testLoopJump();
   testVelocityFold();
+  testSlurGlide();
 
 #if AKSEQ_IT_PARSER_READY
   testParserRoundTrip();
+  // THE ROUND-TRIP REGRESSIONS the Lead's ittool runs found (velocity/volume conflation, the loop-padding
+  // duplicate note class), asserted through the whole import -> write -> parse -> import chain.
+  testVelocityThroughImport();
+  testNoteCountThroughImport();
+  testLoopNoteCountThroughImport();
   int corpusStatus = 0;
   if (gFailures == 0) corpusStatus = runCorpus();
   if (corpusStatus == 3) return 3;

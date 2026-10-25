@@ -79,25 +79,34 @@
 // becomes IT note 60, which is exactly the "C-5" that `C5Speed` is defined at. A tie or rest emits no
 // cell (IT notes last until the next note/note-off), and `writeNoteOffs` emits a `===` Note Off cell at
 // the tick where the model's note actually ends (including its ties), which is what preserves staccato
-// lengths through an export. A model event that already carries an IT command byte (253/254/255 in a
-// note's key field — the importer's convention for a cut/fade/off) is written as that command.
+// lengths through an export. A `^^^` Note Cut is written where an instantaneous-release command ends the
+// note; `~~~` Note Fade is never invented (the model bakes a fade as a volume ramp).
 //
-// Volume: 0xA3 Volume and 0xA8 Expression fold into an IT Set Volume (0..64) cell at note rows, with the
-// per-note `NoteVelocities` value folded in last; later volume/expression events become Set Volume cells
-// at their own rows and 0xA9 fades are expanded the same way the Player emits them (a run of instant
-// values at its measured step count). Pan: 0xAA Set Pan / 0xAB Pan Fade become `Xxx` cells; a row whose
-// effect column is already taken uses the volume column's Pan command instead. 0xB4/0xB5 vibrato,
-// 0xB8/0xB9 tremolo and 0xBC/0xBD pan LFO become `Hxy`/`Ixy`/`Yxy` where the shape is close enough to be
-// audible (the AKAO driver's own 16 LFO wave tables are NOT IT's four waveforms, so the waveform is
-// approximated to sine and the speed is converted through `play::lfoRateHzForCode`; both are reported).
+// Volume — THE TWO CONCEPTS THE MODEL KEEPS APART: a `NoteVelocities` table is the editor's per-note
+// velocity, while 0xA3 Volume / 0xA8 Expression are the sequence's own amplitude automation. IT has ONE
+// volume-column byte and an importer reads it as both, so folding them together turns automation into
+// velocity on re-import (measured on the corpus: 312 -> 699 velocity entries). When the table is passed,
+// a note row carries ONLY `round(velocity * 64 / 127)` (empty at the default 127) and the automation stays
+// on its own rows as Set Volume cells; when it is not passed (the FF7-shaped export) the note row carries
+// the effective level, because IT's channel-volume state does not survive an instrument change. 0xA9 fades
+// are expanded to one cell per row with the Player's own linear law. Pan: 0xAA Set Pan / 0xAB Pan Fade
+// become `Xxx` cells; a row whose effect column is already taken uses the volume column's Pan command
+// instead. 0xB4/0xB5 vibrato, 0xB8/0xB9 tremolo and 0xBC/0xBD pan LFO become `Hxy`/`Ixy`/`Yxy` where the
+// shape is close enough to be audible (the AKAO driver's own 16 LFO wave tables are NOT IT's four
+// waveforms, so the waveform is approximated to sine and the speed is converted through
+// `play::lfoRateHzForCode`; both are reported). 0xCC SlurOn / 0xCD SlurOff: the first note of a run
+// attacks, later notes become `G FF` glide targets with no instrument column and no note-off inside the
+// run — the AKAO slur's "retune, do not re-attack".
 //
 // Tempo: timeline tempo events (0xE8, a 16-bit SPU period read back through `edit::bpmForPeriod`) become
 // header tempo + `Txx` cells at their rows. A song loop the model carries as an uncounted loop region
 // (`0xCA LoopAgain`) becomes a `Bxx` (and, when the loop does not start on a pattern boundary, a
-// `Cxx`) at the song's last row. Envelopes: the canonical model bakes them into events, so the writer
-// writes all three envelopes OFF and says so — it does not invent an envelope. The Module serialiser
-// (stage 2) DOES round-trip envelopes that a parsed module carries; only the model -> module path turns
-// them off.
+// `Cxx`) at the song's last row; a looping track is written as ONE PASS (its model events, cut at its own
+// LoopAgain tick), because `Bxx` performs the repeat and the expanded timeline's padding would otherwise
+// duplicate the body's first note on the loop-end row. Envelopes: the canonical model bakes them into
+// events, so the writer writes all three envelopes OFF and says so — it does not invent an envelope. The
+// Module serialiser (stage 2) DOES round-trip envelopes that a parsed module carries; only the model ->
+// module path turns them off.
 //
 // Samples: one IT sample per bank articulation. The PSX ADPCM run is decoded with the project's own
 // `chip::spu::decodeBlock` (the same decoder the player and the SF2 exporter use), the end is the
@@ -112,11 +121,15 @@
 // rate and the chip's 44100 into `unityKey`/`fineTuneCents` (`play::rateTuningShift`), so multiplying it
 // again would detune the sample by that same offset. A test pins this against a folded 32 kHz row.
 //
-// Instruments: with a `config::InstrumentModel` (the IT import path) every model instrument is rebuilt
-// with its regions' key ranges, sample assignment and (for a kit) the record's played pitch; without one
-// there is one IT instrument per bank program with a 1:1 keyboard map, which is the FF7-shaped export.
-// The AKAO per-instrument autovibrato and the baked ADSR events have no home in an envelope-off module
-// and are reported, not invented.
+// Instruments: with a `config::InstrumentModel` (the IT import path) every model instrument becomes an
+// `IMPI` header, so the instrument list/names/count survive; the PATTERN's instrument column, however, is
+// chosen by PROGRAM: the canonical model selects sound by 0xA1 program, and a source IT keyboard map
+// (with transposition) cannot be inverted from the model. The writer proves the chosen model instrument's
+// written-key entry names the program's articulation, fills an unassigned key in (a transposed map's
+// blank), and appends a synthesised 1:1 instrument only on a genuine conflict — all counted. Without a
+// model there is one IT instrument per bank program with a 1:1 keyboard map, which is the FF7-shaped
+// export. The AKAO per-instrument autovibrato and the baked ADSR events have no home in an envelope-off
+// module and are reported, not invented.
 //
 // =============================================================================
 // NEVER PRODUCE A FILE OUR OWN PARSER REJECTS
@@ -234,7 +247,9 @@ struct ExportReport {
   std::int64_t panCells = 0;
   std::int64_t effectCells = 0;   // Hxy/Ixy/Yxy/Xxx/Txx/Axx total
   std::int64_t lfoCells = 0;      // subset of effectCells: H/I/Y
-  std::int64_t velocitiesFolded = 0;  // per-note velocities folded into Set Volume cells
+  std::int64_t velocitiesFolded = 0;  // per-note velocities written into Set Volume cells
+  int glideCells = 0;             // `G FF` slur-target cells (they are effect cells too)
+  int glideApproximations = 0;    // slur targets that could not glide (program change / column taken)
   std::size_t sampleDataBytes = 0;
   std::size_t fileBytes = 0;
 

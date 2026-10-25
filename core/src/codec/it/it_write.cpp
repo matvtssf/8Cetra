@@ -1434,6 +1434,8 @@ class SongBuilder {
     report_.panCells = tally_.panCells;
     report_.velocitiesFolded = tally_.velocitiesFolded;
     report_.tempoChanges = tally_.tempoChanges;
+    report_.glideCells = tally_.glideCells;
+    report_.glideApproximations = tally_.glideApproximations;
   }
 
   void renderDiagnostics() {
