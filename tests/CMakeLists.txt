@@ -612,6 +612,23 @@ target_compile_definitions(ff6_spc_slot_envelopes PRIVATE "AKSEQ_FF6_DIR=\"${CMA
 add_test(NAME ff6_spc_slot_envelopes COMMAND ff6_spc_slot_envelopes)
 set_tests_properties(ff6_spc_slot_envelopes PROPERTIES SKIP_RETURN_CODE 3)
 
+# THE USER'S "the samples don't load correctly" HALF (2026-10-25): a lone FF5/FF6 `.spc` whose music samples sit
+# behind a gap in ARAM built a slot bank holding ONLY the eight resident SFX slots, because the extractor took
+# the single longest packed BRR chain. `program % articulationCount()` then played the wrong sample with no
+# error (10/68 FF5 and 22/84 FF6 fixtures measured; FF5 "Pirates Ahoy!" and FF6 "The Phantom Forest" are the
+# named cases). This gate recomputes each snapshot's valid DIR slots independently and asserts EVERY one resolves
+# to its own row, and that no bank is the 8-row resident-only one. Fixture-backed: exits 3 (CTest SKIP) with no
+# fixture directories.
+add_executable(spc_slot_bank_completeness spc_slot_bank_completeness.cpp)
+target_link_libraries(spc_slot_bank_completeness PRIVATE akseq_core)
+target_compile_options(spc_slot_bank_completeness PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
+target_compile_definitions(spc_slot_bank_completeness PRIVATE
+    "AKSEQ_FF5_DIR=\"${CMAKE_SOURCE_DIR}/FF5SNES\""
+    "AKSEQ_FF6_DIR=\"${CMAKE_SOURCE_DIR}/FF6SNES\""
+    "AKSEQ_CT_DIR=\"${CMAKE_SOURCE_DIR}/CTSNES\"")
+add_test(NAME spc_slot_bank_completeness COMMAND spc_slot_bank_completeness)
+set_tests_properties(spc_slot_bank_completeness PROPERTIES SKIP_RETURN_CODE 3)
+
 add_test(NAME ff5_adsr_conversion COMMAND ff5_adsr_conversion)
 set_tests_properties(ff5_adsr_conversion PROPERTIES SKIP_RETURN_CODE 3)
 

@@ -862,7 +862,32 @@ std::shared_ptr<const AkaoBank> buildSnesAutoBankForImport(std::span<const std::
     image = rom;
     route = "packed cartridge records";
   } else if (!spc.empty()) {
-    extracted = snes::extractSnesBrrBankFromSpc(spc);
+    // WHICH DIRECTORY SCOPE THIS IMAGE NEEDS (snes_brr_bank.h). MEASURED 2026-10-25: the packed-chain selector
+    // built a bank with only the eight resident SFX slots on 10 of 68 FF5 and 22 of 84 FF6 snapshots, because
+    // their music samples sit behind a gap in ARAM -- the user's "samples don't load correctly". Those two
+    // families therefore read EVERY addressable directory slot. Chrono Trigger and Radical Dreamers keep the
+    // chain: their slot banks are pinned row-for-row against the cartridge by `ct_snes` and `rd_rom`, and their
+    // per-song evidence is what makes the chain's selection the right one there. An unknown image keeps it too,
+    // because nothing establishes that its directory page is a complete program set.
+    snes::SpcDirectoryScope scope = snes::SpcDirectoryScope::PackedChain;
+    std::uint16_t lastProgramSlot = 47u;
+    if (const auto parsed = snes::SpcSnapshot::fromBytes(spc); parsed.ok()) {
+      const snes::Ff6AramProbe v4 = snes::probeFf6SpcAram(parsed.value.aram());
+      if (v4.isFf6) {
+        if (v4.variant == snes::Ff6Variant::FinalFantasy6) {
+          scope = snes::SpcDirectoryScope::AllProgramSlots;
+          lastProgramSlot = 47u;  // V4's directory reaches 0..47
+        }
+      } else if (const auto file = snes::loadSpc(spc); file.ok()) {
+        // NOT A V4 IMAGE: the V3 family (FF5/SD2) is the other one the census found losing its music bank, and
+        // its driver addresses 42 slots (0..41) -- above that the page holds filler on some rips.
+        if (snes::probeFf5Spc(*file).isFf5 || snes::probeSd2Spc(*file).isSd2) {
+          scope = snes::SpcDirectoryScope::AllProgramSlots;
+          lastProgramSlot = 41u;  // V3's driver addresses 0..41
+        }
+      }
+    }
+    extracted = snes::extractSnesBrrBankFromSpc(spc, scope, lastProgramSlot);
     image = spc;
     route = "the snapshot's DSP sample directory";
   } else {
@@ -1011,7 +1036,12 @@ std::shared_ptr<const AkaoBank> buildSnesAutoBankForImport(std::span<const std::
     // Known only on the `.spc` route: `record.offset` there is the payload's file offset, and the ARAM address
     // the snapshot's own loader used is that minus the 0x100-byte container header.
     constexpr std::uint32_t kContainerHeaderBytes = 0x100u;
-    if (!dirSlotByStart.empty() && record.offset >= kContainerHeaderBytes) {
+    if (record.dirSlot >= 0) {
+      // THE EXTRACTOR'S SLOT WINS. It comes from the directory entry that produced this sample, so it survives
+      // two slots naming the SAME start address -- an alias/second loop view, which the address lookup below
+      // cannot tell apart because both entries find the first slot that owns that address.
+      art.sourceDirSlot = static_cast<std::uint16_t>(record.dirSlot);
+    } else if (!dirSlotByStart.empty() && record.offset >= kContainerHeaderBytes) {
       const auto found = dirSlotByStart.find(record.offset - kContainerHeaderBytes);
       if (found != dirSlotByStart.end()) art.sourceDirSlot = found->second;
     }

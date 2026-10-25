@@ -167,7 +167,8 @@ SnesBrrBank extractSnesBrrBankFromRom(std::span<const std::uint8_t> rom) {
   return out;
 }
 
-SnesBrrBank extractSnesBrrBankFromSpc(std::span<const std::uint8_t> spc) {
+SnesBrrBank extractSnesBrrBankFromSpc(std::span<const std::uint8_t> spc, SpcDirectoryScope scope,
+                                          std::uint16_t lastProgramSlot) {
   SnesBrrBank out;
   out.source = "spc-directory";
   if (spc.size() < kSpcMinSize) return out;
@@ -192,11 +193,16 @@ SnesBrrBank extractSnesBrrBankFromSpc(std::span<const std::uint8_t> spc) {
   // MEASURED against the snapshots: the longest chain reproduces the loaded set (18 samples for "101 Ahead on
   // our Way", 10 for "218 The Silent Beyond") where an unfiltered walk produced junk instruments.
   constexpr std::uint32_t kChainGapBytes = 64u;
+  // THE LAST DIRECTORY SLOT THAT CAN BE A PROGRAM is the caller's (`lastProgramSlot`: V3 41, V4 47). The S-DSP's
+  // SRCN operand is six bits, but a page entry above the DRIVER's range is debris: MEASURED, the old longest-
+  // chain selector took slots 98/165/219 in FF6 "102 The Mines of Narshe", and two FF5 snapshots hold 0x5555
+  // filler at 42..47 that walks to a valid END.
 
   struct Walked {
     std::uint32_t start = 0;
     std::uint32_t length = 0;
     std::uint32_t loop = 0;
+    std::uint16_t slot = 0;
     std::uint8_t endHeader = 0;
   };
   std::vector<Walked> walked;
@@ -226,60 +232,96 @@ SnesBrrBank extractSnesBrrBankFromSpc(std::span<const std::uint8_t> spc) {
     w.start = start;
     w.length = length;
     w.loop = loop;
+    w.slot = static_cast<std::uint16_t>(entry);
     w.endHeader = lastHeader;
     walked.push_back(w);
   }
   if (walked.empty()) return out;
 
-  // ONE ENTRY PER DISTINCT START, in address order. The directory can name the same start more than once.
-  std::sort(walked.begin(), walked.end(),
-            [](const Walked& a, const Walked& b) { return a.start < b.start; });
-  walked.erase(std::unique(walked.begin(), walked.end(),
-                           [](const Walked& a, const Walked& b) { return a.start == b.start; }),
-               walked.end());
-
-  // THE LONGEST PACKED CHAIN, with entries that fall INSIDE an accepted sample skipped rather than treated as
-  // a break. Both allowances are measured: FF5's directory lists some slots that begin inside another
-  // sample's bytes (a second loop view of the same loaded sample), and a walk that simply took "the next
-  // sorted entry" stopped at the first such alias and lost two thirds of the bank.
-  std::vector<std::size_t> bestChain;
-  for (std::size_t i = 0; i < walked.size(); ++i) {
-    std::vector<std::size_t> chain{i};
-    std::uint32_t end = walked[i].start + walked[i].length;
-    for (std::size_t j = i + 1; j < walked.size(); ++j) {
-      if (walked[j].start < end) continue;  // inside the current sample: not a next sample
-      if (walked[j].start - end > kChainGapBytes) break;
-      chain.push_back(j);
-      end = walked[j].start + walked[j].length;
-    }
-    if (chain.size() > bestChain.size()) bestChain = std::move(chain);
+  // ADDRESS ORDER, and (for the chain scope) one entry per distinct start, lowest slot first: the directory can
+  // name the same start more than once and the chain is a property of the byte ranges, not of the slots. The
+  // ALL-SLOTS scope keeps every duplicate-start entry: the hardware addresses the SLOT, and a second slot
+  // naming the same bytes is a second program (`SnesBrrSample::dirSlot` carries which one).
+  std::sort(walked.begin(), walked.end(), [](const Walked& a, const Walked& b) {
+    if (a.start != b.start) return a.start < b.start;
+    return a.slot < b.slot;
+  });
+  if (scope == SpcDirectoryScope::PackedChain) {
+    walked.erase(std::unique(walked.begin(), walked.end(),
+                             [](const Walked& a, const Walked& b) { return a.start == b.start; }),
+                 walked.end());
   }
-  if (bestChain.size() < kMinRunRecords) return out;
 
-  for (const std::size_t index : bestChain) {
-    const Walked& w = walked[index];
+  std::vector<const Walked*> chosen;
+  if (scope == SpcDirectoryScope::AllProgramSlots) {
+    // EVERY SLOT THE HARDWARE CAN ADDRESS. See the header: the longest-chain selector lost the music bank on
+    // 10 of 68 FF5 and 22 of 84 FF6 snapshots (their samples are not packed flush behind the boot block), and
+    // the slots it DID pick beyond 47 were page debris. The directory names which samples the game's loader
+    // placed; the slot bound is what separates them from the page's stale entries. Entries that begin inside
+    // another accepted sample are KEPT: a second loop view of the same bytes is still its own SRCN slot with
+    // its own loop point, and dropping it left that program with no row at all.
+    for (const Walked& w : walked) {
+      if (w.slot > lastProgramSlot) continue;
+      chosen.push_back(&w);
+    }
+  } else {
+    // THE LONGEST PACKED CHAIN, with entries that fall INSIDE an accepted sample skipped rather than treated
+    // as a break. Both allowances are measured: FF5's directory lists some slots that begin inside another
+    // sample's bytes (a second loop view of the same loaded sample), and a walk that simply took "the next
+    // sorted entry" stopped at the first such alias and lost two thirds of the bank. Callers with per-song
+    // evidence (the CT/BSGAME slot banks) rely on this selection, and `ct_snes` pins that parity.
+    std::vector<const Walked*> bestChain;
+    for (std::size_t i = 0; i < walked.size(); ++i) {
+      std::vector<const Walked*> chain{&walked[i]};
+      std::uint32_t end = walked[i].start + walked[i].length;
+      for (std::size_t j = i + 1; j < walked.size(); ++j) {
+        if (walked[j].start < end) continue;  // inside the current sample: not a next sample
+        if (walked[j].start - end > kChainGapBytes) break;
+        chain.push_back(&walked[j]);
+        end = walked[j].start + walked[j].length;
+      }
+      if (chain.size() > bestChain.size()) bestChain = std::move(chain);
+    }
+    chosen = std::move(bestChain);
+  }
+  if (chosen.size() < kMinRunRecords) return out;
+
+  std::uint32_t maxEnd = 0;
+  for (const Walked* w : chosen) {
     SnesBrrSample sample;
-    sample.offset = kSpcAramOffset + w.start;
-    sample.lengthBytes = w.length;
+    sample.offset = kSpcAramOffset + w->start;
+    sample.lengthBytes = w->length;
+    sample.dirSlot = static_cast<std::int32_t>(w->slot);
     // THE DIRECTORY'S CONVENTION, which is the same one docs/49 recorded for FF6: a loop INSIDE the stream
     // is a loop, `loop == start` means no loop, and `loop >= end` means parked at the end (also no loop).
     // The END block's loop flag has to agree: the hardware repeats only when bit 1 is set on it.
-    const bool brrLoops = (w.endHeader & 2u) != 0u;
-    const std::uint32_t end = w.start + w.length;
-    if (brrLoops && w.loop > w.start && w.loop < end) {
+    const bool brrLoops = (w->endHeader & 2u) != 0u;
+    const std::uint32_t end = w->start + w->length;
+    if (brrLoops && w->loop > w->start && w->loop < end) {
       sample.hasLoop = 1;
-      sample.loopOffset = w.loop - w.start;
+      sample.loopOffset = w->loop - w->start;
       sample.loopIsRecorded = 1;
     }
     out.samples.push_back(sample);
+    if (end > maxEnd) maxEnd = end;
   }
   if (out.samples.size() < kMinSamples) {
     out.samples.clear();
     return out;
   }
   out.firstOffset = out.samples.front().offset;
-  out.lastEnd = out.samples.back().offset + out.samples.back().lengthBytes;
-  out.runCount = 1;  // the packed chain is the one run this route is built on
+  out.lastEnd = kSpcAramOffset + maxEnd;
+  // HOW MANY CONTIGUOUS RUNS the chosen slots form, for the report's "one run" sentence: a loader that packed
+  // its bank gives one; the snapshots the AllProgramSlots scope exists for give several, which is the fact
+  // that used to be lost. The packed-chain scope is one run by construction.
+  std::size_t runs = 1;
+  if (scope == SpcDirectoryScope::AllProgramSlots) {
+    for (std::size_t i = 1; i < chosen.size(); ++i) {
+      const std::uint32_t previousEnd = chosen[i - 1]->start + chosen[i - 1]->length;
+      if (chosen[i]->start >= previousEnd && chosen[i]->start - previousEnd > kChainGapBytes) ++runs;
+    }
+  }
+  out.runCount = runs;
   return out;
 }
 

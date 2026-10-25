@@ -56,6 +56,11 @@ struct SnesBrrSample {
   std::uint8_t hasLoop = 0;
   // Whether `loopOffset` came from the image rather than from a guess. False on the cartridge route.
   std::uint8_t loopIsRecorded = 0;
+  // The snapshot DIR slot this sample came from (-1 when unknown, which is every cartridge record). The slot
+  // is the hardware PROGRAM: two slots can name the SAME start address (a second loop view or an alias), so a
+  // rebuild keyed on the start address alone cannot say which slot a row belongs to. Carrying the slot here is
+  // what lets the slot bank give every program its own row.
+  std::int32_t dirSlot = -1;
 };
 
 // WHAT THE EXTRACTOR FOUND, with the facts the import report needs to state rather than imply.
@@ -112,26 +117,47 @@ inline constexpr std::size_t kMinSamples = 4;
 // is used when no cartridge is open -- the Open modal's own `.spc` entry -- and it needs no per-game knowledge
 // at all: the loop points, the loop flags and the lengths are the snapshot's own.
 //
-// TWO THINGS THE RAW DIRECTORY CANNOT BE TAKEN AT FACE VALUE FOR, both measured on this tree's FF5 snapshots
-// (scratch/generic_bank/ff5_chain*.py):
+// THREE THINGS THE RAW DIRECTORY CANNOT BE TAKEN AT FACE VALUE FOR, all measured on this tree's snapshots
+// (scratch/generic_bank/ff5_chain*.py, and the 2026-10-25 census):
 //
 //   * THE SLOTS A GAME DOES NOT USE ARE NOT ZEROED. FF5's driver writes 42 entries and leaves the rest of the
 //     page holding whatever was there; reading all 256 slots "successfully" walked 210 of them, most landing in
 //     the echo ring, and produced 37 instruments where the song loads 18.
 //   * THE ECHO RING IS NOT SAMPLE DATA. Register $6D (`ESA`) names the echo buffer's page; any entry whose
 //     stream would run into that region is rejected, which is what removes the ring's false walks.
-//   * THE ANCHOR IS A PACKED CHAIN: the loader copies samples back to back, so one sample's end is the next
-//     sample's start. Only the longest such chain is taken, and entries that begin inside an accepted sample
-//     (a second loop view of the same bytes) are skipped rather than treated as a break. MEASURED, the longest
-//     chain reproduces the loaded set -- 18 samples for "101 Ahead on our Way", 10 for "218 The Silent Beyond"
-//     -- while an unfiltered walk of the same directory gave 37 junk-polluted ones.
+//   * ONLY SLOTS THE HARDWARE CAN ADDRESS ARE SAMPLES. The S-DSP's SRCN operand is six bits (slots 0..63) and
+//     the AKAO V3/V4 drivers use slots 0..47 at most (V3 addresses 0..42), so an entry above slot 47 is page
+//     debris: measured, the old longest-chain selector pulled slots 98/165/219 out of FF6 "102 The Mines of
+//     Narshe"'s directory page and called them samples.
 //
-// The consequence to state rather than hide: a game whose loader does NOT pack its samples contiguously will
-// yield only the packed part of its bank here. The report says how many samples were found; nothing invents
-// the missing ones.
+// TWO SCOPES, because the directory means two different things to two different callers:
+//
+//   * `PackedChain` -- one contiguous run of samples anchored on the loader's back-to-back copies. The
+//     longest such chain, with entries that begin inside an accepted sample skipped as a second loop view.
+//     MEASURED: 18 samples for FF5 "101 Ahead on our Way", 10 for "218 The Silent Beyond". This is what a
+//     caller with per-song evidence (the CT/BSGAME slot banks) expects, and `ct_snes` pins that parity.
+//   * `AllProgramSlots` -- EVERY slot in 0..47 the directory names with a valid BRR stream. MEASURED DEFECT
+//     this exists for (2026-10-25): the chain anchored on the run packed flush behind the boot block, so 10 of
+//     68 FF5 and 22 of 84 FF6 snapshots -- whose music samples sit behind a gap in ARAM -- built a bank with
+//     only the eight resident SFX slots, and `program % articulationCount()` then played the wrong sample
+//     instead of silence. FF5 "Pirates Ahoy!" and FF6 "The Phantom Forest" are the measured cases
+//     (scratch/spc-parity/bank-census-*.json). Entries that begin inside an accepted sample are KEPT here:
+//     a second loop view is its own SRCN slot with its own loop point, and dropping it left that program
+//     without a row.
 //
 // Fails empty on a short or malformed snapshot, and when the directory resolves to fewer than
-// `kMinRunRecords` chained samples (a snapshot with no instrument bank is not one this can serve).
-[[nodiscard]] SnesBrrBank extractSnesBrrBankFromSpc(std::span<const std::uint8_t> spc);
+// `kMinRunRecords` samples (a snapshot with no instrument bank is not one this can serve).
+enum class SpcDirectoryScope {
+  PackedChain,
+  AllProgramSlots,
+};
+
+// `lastProgramSlot` is the highest DIR slot THIS GAME'S DRIVER can address as a program: the AKAO V3 family
+// (FF5, SD2) reaches 0..41, V4 (FF6) 0..47. It is IGNORED by `PackedChain` (the chain says what it says), and
+// it is what stops a stale page entry above the driver's range from becoming a bank row: MEASURED, two FF5
+// snapshots (`123 Run!`, `233 Piano Lesson 8`) hold 0x5555 filler in slots 42..47 that walks to a valid END.
+[[nodiscard]] SnesBrrBank extractSnesBrrBankFromSpc(
+    std::span<const std::uint8_t> spc, SpcDirectoryScope scope = SpcDirectoryScope::PackedChain,
+    std::uint16_t lastProgramSlot = 47u);
 
 }  // namespace akseq::codec::snes
