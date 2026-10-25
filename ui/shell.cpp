@@ -109,6 +109,9 @@
 #include <QButtonGroup>
 #include <QComboBox>
 #include <QCloseEvent>
+#include <QCheckBox>
+#include <QSpinBox>
+#include <QComboBox>
 #include <QCoreApplication>
 #include <QDir>
 #include <QFileSystemWatcher>
@@ -1922,13 +1925,14 @@ TransportBar::TransportBar(const Theme& theme, QWidget* parent) : QWidget(parent
   // buttons (it will be the width of that column they're in and it will not be too tall to knock the other rows off)").
   // It is the column's width and deliberately SHORT, and the two rows above it are given fixed heights so the three fit
   // the ribbon without moving anything: tempo 15 + metre 14 + button 14 + two 1px gaps = 45 of the 46 the pane offers.
-  tempo_->setFixedHeight(15);
+  tempo_->setFixedHeight(16);
   meter_->setFixedHeight(14);
   metronomeButton_ = new QPushButton(this);
   metronomeButton_->setObjectName(QStringLiteral("metronomeButton"));
   metronomeButton_->setCheckable(true);
   metronomeButton_->setFocusPolicy(Qt::NoFocus);
-  metronomeButton_->setFixedSize(46, 14);
+  // TWICE THE HEIGHT (the user, 2026-10-24: "give it twice the height please"), which is what the ribbon grew for.
+  metronomeButton_->setFixedSize(46, 28);
   metronomeButton_->setToolTip(uiText("transport.metronome.hint"));
   connect(metronomeButton_, &QPushButton::clicked, this, [this](bool on) {
     setMetronomeState(on);
@@ -2219,6 +2223,9 @@ void TransportBar::setHasSong(bool loaded) {
   if (progress_ != nullptr) progress_->setEnabled(loaded);
   if (reverbButton_ != nullptr) reverbButton_->setEnabled(loaded);
   if (loopButton_ != nullptr) loopButton_->setEnabled(loaded);
+  // THE METRONOME ONLY EXISTS FOR A LOADED SONG (the user, 2026-10-24): it clicks the song's beats, so with nothing loaded
+  // there is no beat to click. Hidden rather than greyed, like the rail's own tabs.
+  if (metronomeButton_ != nullptr) metronomeButton_->setVisible(loaded);
   if (!loaded) {
     if (bars_ != nullptr) bars_->setValues(1, 1, 0, false);
     if (position_ != nullptr) position_->setText(QStringLiteral("— / —"));
@@ -3040,23 +3047,12 @@ void MainWindow::buildUi() {
     // THE BAR GETS EVERY POLL. It early-outs on sub-pixel movement internally, so a paused transport
     // costs one double compare here; the heavy work below stays gated on the whole tick.
     if (playhead_ != nullptr) playhead_->setPlayheadTickF(tickF);
-    // ---- THE METRONOME'S BEAT CLOCK (the user, 2026-10-24) ----
-    //
-    // On the SAME 8 ms poll as the playhead, from the SAME smoothed audio cursor: a click and the position under the
-    // playhead therefore come from one reading, and the beat sounds once per beat because `metronomeLastBeat_` remembers
-    // the last one sounded. Each beat is resolved through `ui/metronome.h`, where the user's rule lives as arithmetic
-    // ("Beat 1 will always be beat 1, beat 2 for every subsequent beat, except in 4/4 where beat 3 is the ding").
-    if (metronomeOn_ && playback_.isPlaying() && metronomeTicksPerBeat_ > 0) {
-      const int beat = tick / metronomeTicksPerBeat_;
-      if (beat != metronomeLastBeat_) {
-        metronomeLastBeat_ = beat;
-        const int beatInMeasure = beat % std::max(1, metronomeBeatsPerMeasure_);
-        const auto sound = metronomeSoundAtBeat(beatInMeasure, metronomeBeatsPerMeasure_);
-        playback_.triggerMetronomeClick(static_cast<int>(sound));
-      }
-    } else if (!playback_.isPlaying()) {
-      metronomeLastBeat_ = -1;  // a stop or a seek re-arms the next beat
-    }
+    // THE METRONOME'S BEAT CLOCK IS NO LONGER HERE. It used to be driven from this 8 ms poll off the smoothed tick and
+    // mixed at the start of the next device buffer, which is what made it drag: the user's report, "it sounds like it's
+    // dragging sometimes.. the metronome is the one sound that needs to be exact". `Playback::scheduleMetronome` now places
+    // each beat inside the buffer at the frame `Player::tickAtFrameF` puts it on. This poll only forgets the beat when the
+    // transport stops, so a resumed play starts the count cleanly.
+    if (!playback_.isPlaying()) metronomeLastBeat_ = -1;
 
     if (tick != playheadTick_) {
       playheadTick_ = tick;
@@ -5026,6 +5022,10 @@ PreferencesState MainWindow::preferencesState() const {
   state.vstBridgeInstallPath = vstBridgeInstallPath_;
   state.locale = akseq::loc::locale() == akseq::loc::Locale::Japanese ? "ja" : "en";
   state.reverbWet = playback_.reverbWetPercent();
+  state.metronomeOn = metronomeOn_;
+  state.metronomeSounds =
+      playback_.metronomeSoundSet() == akseq::ui::MetronomeSoundSet::Beep ? "beep" : "nostalgic";
+  state.metronomeLeadIn = metronomeLeadInMeasures_;
   return state;
 }
 
@@ -5038,6 +5038,13 @@ void MainWindow::applyPersistedPreferences() {
     const auto loaded = akseq::config::loadSettings(activeSettingsPath());
     if (loaded.ok()) settings = loaded.value;
   }
+
+  // THE METRONOME'S PERSISTED PREFERENCES. The sounds are loaded lazily by `setMetronomeEnabled`, so the sound set is
+  // restored first and the switch second — the other order would load the default set and then swap it.
+  playback_.setMetronomeSoundSet(settings.metronomeSounds == "beep" ? akseq::ui::MetronomeSoundSet::Beep
+                                                                   : akseq::ui::MetronomeSoundSet::Nostalgic);
+  metronomeLeadInMeasures_ = std::clamp(settings.metronomeLeadIn, 0, 8);
+  metronomeOn_ = settings.metronomeOn;
 
   audioSettings_.driver = settings.audioDriver == "asio" ? akseq::audio::DriverKind::Asio
                                                          : akseq::audio::DriverKind::Wasapi;
@@ -5169,6 +5176,12 @@ void MainWindow::applyPreferences(const PreferencesState& state) {
   if (state.reverbWet != playback_.reverbWetPercent()) {
     playback_.setReverbWet(state.reverbWet);
   }
+
+  // ---- THE METRONOME'S THREE PREFERENCES ----
+  playback_.setMetronomeSoundSet(state.metronomeSounds == "beep" ? akseq::ui::MetronomeSoundSet::Beep
+                                                                : akseq::ui::MetronomeSoundSet::Nostalgic);
+  metronomeLeadInMeasures_ = std::clamp(state.metronomeLeadIn, 0, 8);
+  if (state.metronomeOn != metronomeOn_) setMetronomeEnabled(state.metronomeOn);
 
   const bool localeChanged = (state.locale == "ja") !=
                              (akseq::loc::locale() == akseq::loc::Locale::Japanese);
@@ -8995,12 +9008,74 @@ std::vector<std::string> MainWindow::uiSelfTest() {
           ruleOk ? "PASS: beat 1 is Beat1, the rest are Beat2, and 4/4's beat 3 is the ding"
                  : "FAIL: the beat-to-sound mapping does not match the rule");
       // A CLICK IN THE MIXER, on this thread: the mixer is what is checked, not the device.
+      // THE PLACEMENT, as arithmetic: a beat half way through a buffer must land half way in, and one at either end at
+      // that end — this is the term that was missing when the click dragged, because it used to start at frame 0 of
+      // whichever buffer the poll happened to fall in.
+      const int atStart = Playback::metronomeFrameOffset(0.0, 10.0, 0, 1000);
+      const int atMid = Playback::metronomeFrameOffset(0.0, 10.0, 5, 1000);
+      const int atEnd = Playback::metronomeFrameOffset(0.0, 10.0, 10, 1000);
+      const int late = Playback::metronomeFrameOffset(7.0, 10.0, 9, 1000);
+      say("metronome placement: start=%d mid=%d end=%d late=%d %s", atStart, atMid, atEnd, late,
+          (atStart == 0 && atMid == 500 && atEnd == 999 && late > 500 && late < 999)
+              ? "PASS: a beat is placed at its own frame inside the buffer, not at the buffer's start"
+              : "FAIL: the beat placement is not interpolating inside the buffer");
       playback_.triggerMetronomeClick(static_cast<int>(akseq::ui::MetronomeSound::Beat1));
       const int clickPeak = playback_.debugRenderMetronomePeak(4096);
       say("metronome click: loaded=%d peak=%d %s", playback_.hasMetronomeSounds() ? 1 : 0, clickPeak,
           (playback_.hasMetronomeSounds() && clickPeak > 1000)
               ? "PASS: the FF5 metronome is loaded and a click is audible in the mix"
               : "FAIL: the metronome's sounds did not load or the click mixes nothing");
+    }
+
+    // THE METRONOME'S PREFERENCES (the user, 2026-10-24: "Under Preferences 'Interface' you can also add an enable
+    // metronome button too, and a selection for using nostalgic sounds, or regular beep track. Also add an option for a
+    // measure/bar lead in and let the user enter a number"). Built, driven and read back through the REAL dialog, because a
+    // row that exists in the locale catalog and does not reach the shell is the failure this is for.
+    {
+      PreferencesDialog dialog(theme_, preferencesState(), QString(), QString(), effectName(), this);
+      auto* onBox = dialog.findChild<QCheckBox*>(QStringLiteral("preferencesMetronomeOn"));
+      auto* sounds = dialog.findChild<QComboBox*>(QStringLiteral("preferencesMetronomeSounds"));
+      auto* leadIn = dialog.findChild<QSpinBox*>(QStringLiteral("preferencesMetronomeLeadIn"));
+      const bool haveRows = onBox != nullptr && sounds != nullptr && leadIn != nullptr;
+      bool applied = false;
+      bool setOk = false;
+      if (haveRows) {
+        const int beepIndex = sounds->findData(QStringLiteral("beep"));
+        setOk = beepIndex >= 0 && leadIn->maximum() == 8;
+        onBox->setChecked(true);
+        if (beepIndex >= 0) sounds->setCurrentIndex(beepIndex);
+        leadIn->setValue(2);
+        // THE APPLY BUTTON IS PRESSED, not `accept()` called directly: the collection step
+        // (`readWidgetsIntoState`) hangs off that button's handler, so calling accept() would read the state the dialog
+        // was BUILT with — which is exactly how this check first reported collected=0 against a working dialog.
+        if (auto* applyButton = dialog.findChild<QPushButton*>(QStringLiteral("primaryButton"))) {
+          applyButton->click();
+        } else {
+          dialog.accept();
+        }
+        PreferencesState state = dialog.state();
+        const bool collected = state.metronomeOn && state.metronomeSounds == "beep" && state.metronomeLeadIn == 2;
+        // APPLY IT THE WAY THE SHELL DOES when the dialog is accepted.
+        playback_.setMetronomeSoundSet(state.metronomeSounds == "beep" ? akseq::ui::MetronomeSoundSet::Beep
+                                                                     : akseq::ui::MetronomeSoundSet::Nostalgic);
+        metronomeLeadInMeasures_ = state.metronomeLeadIn;
+        applied = collected && playback_.metronomeSoundSet() == akseq::ui::MetronomeSoundSet::Beep &&
+                  metronomeLeadInMeasures_ == 2;
+        // A BEEP CLICK IS AUDIBLE, through the same mixer the WAVs use.
+        playback_.triggerMetronomeClick(static_cast<int>(akseq::ui::MetronomeSound::Beat1));
+        const int beepPeak = playback_.debugRenderMetronomePeak(4096);
+        say("metronome preferences: rows=%d ranges=%d collected=%d applied=%d beepPeak=%d %s", haveRows ? 1 : 0,
+            setOk ? 1 : 0, collected ? 1 : 0, applied ? 1 : 0, beepPeak,
+            (haveRows && setOk && applied && beepPeak > 500)
+                ? "PASS: the enable switch, the sound set and the lead-in reach the shell, and the beep set is audible"
+                : "FAIL: a metronome preference row does not reach the shell");
+        // Restore the shipped defaults for the rest of the report.
+        playback_.setMetronomeSoundSet(akseq::ui::MetronomeSoundSet::Nostalgic);
+        metronomeLeadInMeasures_ = 0;
+        metronomeOn_ = false;
+      } else {
+        say("metronome preferences: rows=%d FAIL: the three Interface rows are not in the dialog", haveRows ? 1 : 0);
+      }
     }
 
     // SNAP TO vs SNAP BY (the user, 2026-10-24). Pressed through the buttons, then checked by ARITHMETIC: at a quarter
@@ -9399,6 +9474,11 @@ std::vector<std::string> MainWindow::uiStringsReport() const {
       "snap.when.to", "snap.when.by", "snap.when.to.hint", "snap.when.by.hint",
       // The metronome button and its two status lines.
       "transport.metronome.hint", "status.metronome.on", "status.metronome.off",
+      "status.metronome.countIn",
+      // The Preferences > Interface rows for the metronome: the switch, the sound set and the count-in.
+      "preferences.metronome", "preferences.metronome.sounds", "preferences.metronome.nostalgic",
+      "preferences.metronome.beep", "preferences.metronome.leadIn", "preferences.metronome.leadIn.unit",
+      "preferences.metronome.leadIn.hint",
       // THE LOCALE-AUDIT ROUND (docs/21). Each of these was a hardcoded English literal or a bare `tr()`
       // that printed its own key; listing them here is what keeps a future edit from quietly turning any of
       // them back into English in one locale only.
@@ -13104,6 +13184,15 @@ QWidget* MainWindow::dialogForCheck(const QString& which) {
     }
     return pane;
   }
+  if (which == QLatin1String("preferences-interface")) {
+    // THE INTERFACE PAGE, for a capture of the metronome's three rows (the user, 2026-10-24). Same dialog, tab 3 —
+    // built and shown without exec(), like every other capture here.
+    auto* dialog = new PreferencesDialog(theme_, preferencesState(),
+                                        QString::fromStdString(playback_.describeAudioStream()),
+                                        QString::fromStdString(mcpStatus_), effectName(), this);
+    if (auto* tabs = dialog->findChild<QTabWidget*>()) tabs->setCurrentIndex(3);
+    return dialog;
+  }
   if (which == QLatin1String("preferences")) {
     // THE SAME DIALOG THE MENU AND THE RAIL OPEN, with the session's live state — a --shot-dialog
     // capture that built a blank or differently-populated pane would be evidence about a dialog the
@@ -13624,6 +13713,36 @@ QWidget* MainWindow::dialogForCheck(const QString& which) {
     }
     std::fflush(stdout);
     return mapDlg;
+  }
+  // THE MODALS THAT WERE NOT PHOTOGRAPHABLE BEFORE (the 2026-10-24 black-pane audit). The user's instruction
+  // is "go through every modal and look for black filled panes", and a modal that cannot be photographed is a
+  // modal nobody can look at: these are the same dialogs their buttons open, built without exec() so the
+  // capture timer can run. `modulation-tremolo` is the second variant because the two share one dialog but not
+  // one curve, and a photograph of only the vibrato form would miss half the surfaces.
+  if (which == QLatin1String("newsong")) {
+    return new NewSongDialog(theme_, this);
+  }
+  if (which == QLatin1String("modulation") || which == QLatin1String("modulation-tremolo")) {
+    akseq::edit::ModulationSpan span;
+    span.track = 0;
+    span.isTremolo = which.endsWith(QLatin1String("tremolo"));
+    span.startTick = 0;
+    span.endTick = std::max<std::int32_t>(seq_.ppqn * 4, 1);
+    span.stillOn = true;
+    span.delay = 0;
+    span.rate = 8;
+    span.shape = 6;
+    span.depth = 40;
+    return new ModulationDialog(theme_, span, this);
+  }
+  if (which == QLatin1String("lfopicker")) {
+    return makeLfoPickerDialogForCheck(6, theme_, this);
+  }
+  if (which == QLatin1String("addeffect")) {
+    return makeAddEffectDialogForCheck(theme_, this);
+  }
+  if (which == QLatin1String("deleteconfirm")) {
+    return makeConfirmDeleteEffectDialogForCheck(theme_, this);
   }
   return nullptr;
 }
@@ -20533,6 +20652,10 @@ void MainWindow::transportPlayPause() {
   if (!hasSong() || !playback_.hasPlayer()) return;
   if (playback_.isPlaying()) {
     playback_.pause();
+  } else if (metronomeOn_ && metronomeLeadInMeasures_ > 0 && playback_.displayTick() == 0) {
+    // A LEAD-IN ONLY ON A FRESH START FROM THE TOP: counting in before a RESUME would interrupt the song the user is
+    // already inside, which is not what a count-in is for.
+    startCountInThenPlay();
   } else {
     // THE MARKER IS SET WHERE PLAYBACK ACTUALLY STARTS, and only on a fresh start: pausing and resuming must
     // not move it, or Stop would creep forward every time.
@@ -21204,6 +21327,8 @@ void MainWindow::setMetronomeEnabled(bool on) {
   metronomeOn_ = on;
   metronomeLastBeat_ = -1;
   if (on) ensureMetronomeSounds();
+  // THE AUDIO PATH OWNS THE BEAT NOW: it gets the switch and the metre, and nothing on this thread schedules a click.
+  playback_.setMetronome(on, metronomeTicksPerBeat_, metronomeBeatsPerMeasure_);
   if (transport_ != nullptr) transport_->setMetronomeState(on);
   statusBar()->showMessage(uiText(on ? "status.metronome.on" : "status.metronome.off",
                                     {{"detail", playback_.hasMetronomeSounds() ? "" : "no sound folder"}}),
@@ -21226,6 +21351,44 @@ QString MainWindow::metronomeReportForCheck() const {
              .arg(playback_.hasMetronomeSounds() ? 1 : 0)
              .arg(playback_.metronomeClickCount());
   return out;
+}
+
+// THE LEAD-IN (the user, 2026-10-24: "add an option for a measure/bar lead in and let the user enter a number"). A
+// count-in is clicks BEFORE the song plays, so it cannot come from the render path's beat clock (which only runs while
+// playing): the clicks are triggered here on a timer at the song's own beat interval, and playback starts when the last
+// measure has been counted. The interval is the tempo's, so the count-in is in time with the music it introduces.
+void MainWindow::startCountInThenPlay() {
+  const int beatsPerBar = std::max(1, metronomeBeatsPerMeasure_);
+  const int totalBeats = std::max(1, metronomeLeadInMeasures_) * beatsPerBar;
+  const double bpm = playback_.bpmAtPlayhead() > 0.0 ? playback_.bpmAtPlayhead() : 120.0;
+  const int beatMs = std::max(60, static_cast<int>(std::lround(60000.0 / bpm)));
+  countInBeatsLeft_ = totalBeats;
+  countInBeatIndex_ = 0;
+  if (countInTimer_ == nullptr) {
+    countInTimer_ = new QTimer(this);
+    countInTimer_->setTimerType(Qt::PreciseTimer);
+    connect(countInTimer_, &QTimer::timeout, this, [this]() {
+      if (countInBeatsLeft_ <= 0) {
+        countInTimer_->stop();
+        playback_.play();
+        return;
+      }
+      const int beatInBar = countInBeatIndex_ % std::max(1, metronomeBeatsPerMeasure_);
+      const auto sound = metronomeSoundAtBeat(beatInBar, metronomeBeatsPerMeasure_);
+      playback_.triggerMetronomeClick(static_cast<int>(sound));
+      ++countInBeatIndex_;
+      --countInBeatsLeft_;
+    });
+  }
+  countInTimer_->setInterval(beatMs);
+  statusBar()->showMessage(uiText("status.metronome.countIn", {{"bars", std::to_string(metronomeLeadInMeasures_)}}),
+                           4000);
+  countInTimer_->start();
+  // The first beat sounds immediately rather than one interval late, so pressing Play is the downbeat.
+  const auto sound = metronomeSoundAtBeat(0, metronomeBeatsPerMeasure_);
+  playback_.triggerMetronomeClick(static_cast<int>(sound));
+  ++countInBeatIndex_;
+  --countInBeatsLeft_;
 }
 
 void MainWindow::applySnapGrid() {
@@ -21258,6 +21421,9 @@ void MainWindow::applySnapGrid() {
   // a measure is `beatsPerMeasure` of them.
   metronomeTicksPerBeat_ = tpb;
   metronomeBeatsPerMeasure_ = beatsPerMeasure;
+  // The render path's copy of the metre is refreshed on every load and every metre change, so a 3/4 song cannot keep
+  // clicking 4/4 beats after it is opened.
+  playback_.setMetronome(metronomeOn_, metronomeTicksPerBeat_, metronomeBeatsPerMeasure_);
   if (roll_ != nullptr) roll_->setSnapGrid(snapGrid_, tpb, beatsPerMeasure, bpm);
   if (arrangement_ != nullptr) arrangement_->setSnapGrid(snapGrid_, tpb, beatsPerMeasure, bpm);
   if (lanes_ != nullptr) lanes_->setSnapGrid(snapGrid_, tpb, beatsPerMeasure, bpm);
@@ -21851,6 +22017,10 @@ void MainWindow::saveViewSettings() {
   }
 
   const bool wroteFit = !userChoseScale_;
+  settings.metronomeOn = metronomeOn_;
+  settings.metronomeSounds =
+      playback_.metronomeSoundSet() == akseq::ui::MetronomeSoundSet::Beep ? "beep" : "nostalgic";
+  settings.metronomeLeadIn = metronomeLeadInMeasures_;
   settings.timelineFit = wroteFit;
   settings.timelinePixelsPerTick = wroteFit ? 0.0 : (timeline_ == nullptr ? 0.0 : timeline_->pixelsPerTick());
   if (arrangement_ != nullptr) settings.zoomArrangementV = arrangement_->verticalZoom();

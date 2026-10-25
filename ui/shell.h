@@ -1557,6 +1557,12 @@ class MainWindow : public QMainWindow {
   int metronomeTicksPerBeat_ = 48;
   int metronomeBeatsPerMeasure_ = 4;
   bool metronomeSoundsTried_ = false;
+  // The lead-in: measures to count before a fresh start, and the count-in's own clock (a QTimer at the song's beat).
+  int metronomeLeadInMeasures_ = 0;
+  int countInBeatsLeft_ = 0;
+  int countInBeatIndex_ = 0;
+  class QTimer* countInTimer_ = nullptr;
+  void startCountInThenPlay();
   void setMetronomeEnabled(bool on);
   void ensureMetronomeSounds();
   // The beat the clock must sound next, from the tick the playhead is at. Split out so the self-test can ask for the

@@ -736,6 +736,8 @@ transport.snap.hint = 編集をグリッドにスナップ (N)
 transport.metronome.hint = メトロノーム (FF5)
 status.metronome.on = メトロノーム オン
 status.metronome.off = メトロノーム オフ
+#. カウントインの状態表示。{bars} は曲の開始前に数える小節数です。
+status.metronome.countIn = {bars} 小節をカウントイン中
 transport.bars.hint = 小節.拍（曲の拍子による）
 transport.progress.hint = 曲中の位置。網掛けはループ区間
 transport.stop.marker.hint = 停止 (Esc)
@@ -1334,6 +1336,14 @@ preferences.language = 言語
 preferences.language.en = 英語
 preferences.language.ja = 日本語
 preferences.reverb = {effect} のウェット量
+preferences.metronome = メトロノームを有効化
+preferences.metronome.sounds = メトロノーム音
+preferences.metronome.nostalgic = ノスタルジック (FF5)
+preferences.metronome.beep = ビープ
+preferences.metronome.leadIn = カウントイン
+preferences.metronome.leadIn.unit = 小節
+#. カウントインの回数。曲が始まる前にこの小節数だけ拍が鳴ります。
+preferences.metronome.leadIn.hint = 曲の開始前にこの小節数だけ拍を鳴らします
 preferences.interface.hint = 言語はすぐに反映されます。{effect} のウェット量は、曲の{effect}命令が要求する深さに対する割合です。100がプレイヤーの既定値です。
 preferences.reset = 既定に戻す
 preferences.apply = 適用

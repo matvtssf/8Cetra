@@ -56,6 +56,13 @@ struct Settings {
   // Index of the song last shown, or -1.
   int lastSong = -1;
 
+  // ---- THE METRONOME (the user, 2026-10-24) ----
+  // The switch, the sound set ("nostalgic" for the FF5 WAVs, "beep" for the synthesised tones) and the count-in in
+  // MEASURES. They live here rather than in the UI so a preference survives a launch like every other one.
+  bool metronomeOn = false;
+  std::string metronomeSounds = "nostalgic";
+  int metronomeLeadIn = 0;
+
   // Window geometry. -1 means "no saved position", which is NOT the same as 0: 0 is a real screen
   // coordinate and treating it as absent would force the window to the default corner every launch.
   int windowX = -1;

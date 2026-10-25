@@ -416,6 +416,34 @@ void PreferencesDialog::buildInterfaceTab(QWidget* page) {
   reverb->setObjectName(QStringLiteral("preferencesReverbWet"));
   form->addRow(locText("preferences.reverb", {{"effect", effectName_.toStdString()}}), reverb);
 
+  // ---- THE METRONOME (the user, 2026-10-24) ----
+  // Three rows, in the order the user asked for them: the switch, the sound set, then the count-in. They are the same
+  // three things the transport's metronome button is: a switch, a sound and a start.
+  auto* metronomeOn = new QCheckBox(locText("preferences.metronome"), page);
+  metronomeOn->setObjectName(QStringLiteral("preferencesMetronomeOn"));
+  metronomeOn->setChecked(state_.metronomeOn);
+  form->addRow(QString(), metronomeOn);
+
+  auto* metronomeSounds = new QComboBox(page);
+  metronomeSounds->setObjectName(QStringLiteral("preferencesMetronomeSounds"));
+  metronomeSounds->addItem(locText("preferences.metronome.nostalgic"), QStringLiteral("nostalgic"));
+  metronomeSounds->addItem(locText("preferences.metronome.beep"), QStringLiteral("beep"));
+  {
+    const int index = metronomeSounds->findData(QString::fromStdString(state_.metronomeSounds));
+    metronomeSounds->setCurrentIndex(index >= 0 ? index : 0);
+  }
+  form->addRow(locText("preferences.metronome.sounds"), metronomeSounds);
+
+  auto* leadIn = new QSpinBox(page);
+  leadIn->setObjectName(QStringLiteral("preferencesMetronomeLeadIn"));
+  leadIn->setRange(0, 8);
+  leadIn->setValue(state_.metronomeLeadIn);
+  // THE SPACE IS IN THE CODE, not in the catalog: catalog values are trimmed, so a leading space in the string
+  // arrives as "0bar(s)".
+  leadIn->setSuffix(QStringLiteral(" ") + locText("preferences.metronome.leadIn.unit"));
+  leadIn->setToolTip(locText("preferences.metronome.leadIn.hint"));
+  form->addRow(locText("preferences.metronome.leadIn"), leadIn);
+
   layout->addLayout(form);
 
   auto* note = new QLabel(locText("preferences.interface.hint", {{"effect", effectName_.toStdString()}}),
@@ -601,6 +629,15 @@ void PreferencesDialog::readWidgetsIntoState() {
   }
   if (auto* reverb = findChild<QSpinBox*>(QStringLiteral("preferencesReverbWet"))) {
     state_.reverbWet = reverb->value();
+  }
+  if (auto* on = findChild<QCheckBox*>(QStringLiteral("preferencesMetronomeOn"))) {
+    state_.metronomeOn = on->isChecked();
+  }
+  if (auto* sounds = findChild<QComboBox*>(QStringLiteral("preferencesMetronomeSounds"))) {
+    state_.metronomeSounds = sounds->currentData().toString().toStdString();
+  }
+  if (auto* leadIn = findChild<QSpinBox*>(QStringLiteral("preferencesMetronomeLeadIn"))) {
+    state_.metronomeLeadIn = leadIn->value();
   }
 
   // WHETHER THE STREAM HAS TO BE RE-OPENED. A rate, a device, a driver, a width, a period or a quality

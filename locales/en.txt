@@ -907,6 +907,8 @@ transport.snap.hint = Snap edits to the grid (N)
 transport.metronome.hint = Metronome (FF5)
 status.metronome.on = metronome on
 status.metronome.off = metronome off
+#. Count-in status: the bars counted before the song starts. {bars} is that number.
+status.metronome.countIn = counting in {bars} bar(s)
 transport.bars.hint = bar.beat, from the song's own time signature
 transport.progress.hint = position in the song; the shaded band is the loop region
 transport.stop.marker.hint = Stop (Esc)
@@ -945,6 +947,14 @@ dialog.close = Close
 
 # Preferences dialog.
 preferences.title = Preferences
+preferences.metronome = Enable metronome
+preferences.metronome.sounds = Metronome sound
+preferences.metronome.nostalgic = Nostalgic (FF5)
+preferences.metronome.beep = Beep
+preferences.metronome.leadIn = Lead-in
+preferences.metronome.leadIn.unit = bar(s)
+#. Shown on the lead-in spinner: the clicks play before the song starts.
+preferences.metronome.leadIn.hint = Clicks this many measures before the song starts
 
 # About dialog.
 about.title = About 8Cetra

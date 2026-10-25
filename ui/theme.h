@@ -57,7 +57,12 @@ constexpr int kToolbarHeight = 40;
 // 48 still clipped, reported from the sequencer view: the data pane's bottom rim sat on the ribbon's edge. 52
 // gives the row four more pixels of clearance — the padding the user asked for — without recomputing anything
 // from the pane, which is the trap the paragraph above records.
-constexpr int kRibbonHeight = 52;
+// 64 SINCE THE METRONOME BUTTON (the user, 2026-10-24: "it needs to be a taller button than that, give it twice the
+// height please"). The tempo column now stacks three things — the tempo field, the metre and a 28px metronome — which
+// needs 58px of pane content plus the pane's margins, and the pane grows with the ribbon, so the ribbon is what had to
+// move. The transport and file buttons are CAPPED at their old height (see TransportButton), so the extra 12px goes to
+// the panes and the buttons do not grow with them.
+constexpr int kRibbonHeight = 64;
 constexpr int kTitleHeight = 26;
 constexpr int kHeaderHeight = kTitleHeight + kRibbonHeight;
 // The frameless window's top strip: the menu bar plus the drag area beside it. This REPLACES the OS caption,

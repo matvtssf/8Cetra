@@ -157,7 +157,12 @@ void Playback::renderForDevice(std::int16_t* interleaved, std::size_t frames) {
   }
 
   if (playing_.load(std::memory_order_relaxed)) {
-    if (renderTarget_.player != nullptr) renderTarget_.player->render(interleaved, frames);
+    // THE BEATS ARE PLACED BEFORE THE SONG IS RENDERED, from the frames this buffer is about to cover, so a click lands on
+    // the frame of the beat rather than at the start of the buffer that happens to contain it.
+    if (renderTarget_.player != nullptr) {
+      scheduleMetronome(renderTarget_.player->positionFrames(), frames);
+      renderTarget_.player->render(interleaved, frames);
+    }
     // A CLICK IS AUDIBLE OVER THE SONG, which is what auditioning a key while a track plays means. Mixed
     // after the song's own render so the audition is added to it rather than replacing it.
     // THE METRONOME CLICK IS MIXED THE SAME WAY, so the beat is heard over the music rather than instead of it.
@@ -201,6 +206,10 @@ void Playback::renderForDevice(std::int16_t* interleaved, std::size_t frames) {
   // A PENDING STOP REWIND IS APPLIED HERE TOO, not only where a ring-out ends. Making the rewind depend on
   // a tail having run meant a stop with no tail running left the request pending forever, and the transport
   // reported the tail's end position instead of zero.
+  // A COUNT-IN CLICK IS AUDIBLE BEFORE THE SONG STARTS (the user's lead-in): the transport is not playing yet, so this is
+  // the silence branch — the click is mixed into the empty buffer and that is all that is heard.
+  mixMetronome(interleaved, frames);
+
   if (renderTarget_.player != nullptr) {
     // A pending stop rewind is asked for HERE, immediately before the drain that applies it, and never
     // earlier. Asking for it and draining in the same pass is what makes the reset land: a rewind requested
@@ -1007,6 +1016,39 @@ void Playback::loadMetronomeSounds(const std::string& folder) {
   metronomeLoaded_ = metronomePcm_[0].empty() == false;
 }
 
+void Playback::setMetronomeSoundSet(akseq::ui::MetronomeSoundSet set) {
+  metronomeSoundSet_ = set;
+  if (set == akseq::ui::MetronomeSoundSet::Nostalgic) {
+    // Back to the FF5 WAVs. Re-runs the loader from the folder that worked last time, if one did.
+    metronomeLoaded_ = false;
+    if (!metronomeLoadFolder_.empty()) loadMetronomeSounds(metronomeLoadFolder_);
+    return;
+  }
+  // THE BEEP SET, SYNTHESISED: two short tones at the live rate, the first higher so a downbeat is still
+  // distinguishable. No asset, no new dependency — a user who switches the easter egg off still gets a click that is
+  // sample-accurate, because it goes through exactly the same render-path scheduling as the WAVs.
+  const unsigned rate = std::max(1u, audioSampleRate());
+  for (int i = 0; i < kMetronomeSoundCount; ++i) {
+    // Beat3_ding is only ever played in 4/4 on beat 3; in the beep set it is simply the downbeat tone again.
+    const bool accent = (i == 0 || i == 2);
+    const double freq = accent ? 1568.0 : 988.0;  // G6 / B5: a fifth apart, so the bar is audible as a shape
+    const double seconds = accent ? 0.055 : 0.040;
+    const std::size_t frames = static_cast<std::size_t>(seconds * static_cast<double>(rate));
+    metronomePcm_[i].assign(frames * 2, 0);
+    for (std::size_t f = 0; f < frames; ++f) {
+      const double t = static_cast<double>(f) / static_cast<double>(rate);
+      // A SHORT ATTACK AND AN EXPONENTIAL DECAY: a square edge clicks digitally, and a long tone would still be ringing
+      // under the next beat at fast tempos.
+      const double envelope = std::exp(-t / 0.012) * std::min(1.0, t / 0.0015);
+      const double v = std::sin(6.283185307179586 * freq * t) * envelope * 0.55;
+      const auto sample = static_cast<std::int16_t>(std::lround(std::clamp(v, -1.0, 1.0) * 32767.0));
+      metronomePcm_[i][f * 2] = sample;
+      metronomePcm_[i][f * 2 + 1] = sample;
+    }
+  }
+  metronomeLoaded_ = !metronomePcm_[0].empty();
+}
+
 void Playback::triggerMetronomeClick(int sound) {
   if (sound < 0 || sound >= kMetronomeSoundCount) return;
   if (metronomePcm_[sound].empty()) return;
@@ -1014,20 +1056,79 @@ void Playback::triggerMetronomeClick(int sound) {
   metronomeClickCount_.fetch_add(1, std::memory_order_relaxed);
 }
 
+void Playback::setMetronome(bool on, int ticksPerBeat, int beatsPerMeasure) {
+  metronomeTicksPerBeat_.store(std::max(1, ticksPerBeat), std::memory_order_relaxed);
+  metronomeBeatsPerMeasure_.store(std::max(1, beatsPerMeasure), std::memory_order_relaxed);
+  metronomeEnabled_.store(on, std::memory_order_relaxed);
+  if (!on) {
+    metronomePending_.store(-1, std::memory_order_relaxed);
+    // NOT the device thread here, so only the REQUEST is cleared: a click already mixing finishes its buffer and stops.
+    metronomeStopRequested_.store(true, std::memory_order_relaxed);
+  }
+}
+
+int Playback::metronomeFrameOffset(double tickStart, double tickEnd, std::int32_t beatTick,
+                                   std::size_t frames) noexcept {
+  // THE PLACEMENT, in one place. The buffer's tick span is known exactly (`tickAtFrameF` at both ends), so the beat's
+  // position inside it is a linear interpolation — the tempo cannot change meaningfully inside one device buffer, and the
+  // player's own tempo map is what the two ends already encode.
+  if (frames == 0) return 0;
+  const double span = tickEnd - tickStart;
+  if (span <= 0.0) return 0;
+  const double where = (static_cast<double>(beatTick) - tickStart) / span;
+  const int offset = static_cast<int>(std::llround(where * static_cast<double>(frames)));
+  if (offset < 0) return 0;
+  return std::min(offset, static_cast<int>(frames) - 1);
+}
+
+void Playback::scheduleMetronome(const std::uint64_t framesBefore, std::size_t frames) noexcept {
+  if (!metronomeEnabled_.load(std::memory_order_relaxed)) return;
+  if (frames == 0 || renderTarget_.player == nullptr) return;
+  const int tpb = std::max(1, metronomeTicksPerBeat_.load(std::memory_order_relaxed));
+  const int beats = std::max(1, metronomeBeatsPerMeasure_.load(std::memory_order_relaxed));
+  const double tickStart = renderTarget_.player->tickAtFrameF(static_cast<double>(framesBefore));
+  const double tickEnd = renderTarget_.player->tickAtFrameF(static_cast<double>(framesBefore + frames));
+  if (tickEnd <= tickStart) return;
+  // THE FIRST BEAT STRICTLY INSIDE (tickStart, tickEnd] — `+ 1` after the floor, because a beat exactly at the buffer's
+  // first frame belongs to the PREVIOUS buffer and has already sounded.
+  long long beat = static_cast<long long>(std::floor(tickStart / static_cast<double>(tpb))) + 1;
+  for (; static_cast<double>(beat * tpb) <= tickEnd; ++beat) {
+    const auto sound = metronomeSoundForBeat(static_cast<int>(beat % beats), beats);
+    if (metronomePcm_[static_cast<int>(sound)].empty()) continue;
+    metronomePlaying_ = static_cast<int>(sound);
+    metronomePos_ = 0;
+    // The frame offset only applies to the FIRST click placed in this buffer; a second beat in the same buffer (a very
+    // fast tempo) would have to queue, which this does not do — one click per buffer is the whole practical range.
+    metronomeStartFrame_ = static_cast<std::size_t>(
+        metronomeFrameOffset(tickStart, tickEnd, static_cast<std::int32_t>(beat * tpb), frames));
+    metronomeClickCount_.fetch_add(1, std::memory_order_relaxed);
+    return;
+  }
+}
+
 void Playback::mixMetronome(std::int16_t* interleaved, std::size_t frames) noexcept {
   if (interleaved == nullptr || frames == 0) return;
+  if (metronomeStopRequested_.exchange(false, std::memory_order_relaxed)) {
+    metronomePlaying_ = -1;
+    metronomePos_ = 0;
+    metronomeStartFrame_ = 0;
+  }
   // A NEW CLICK REPLACES THE ONE PLAYING: a metronome never overlaps itself, and at fast tempos the tail of the previous
-  // 0.9-second bell would otherwise still be ringing under the next beat.
+  // 0.9-second bell would otherwise still be ringing under the next beat. (This is the UI-triggered path, used by the
+  // self-test and by nothing else now that the render path schedules the beats.)
   const int pending = metronomePending_.exchange(-1, std::memory_order_relaxed);
   if (pending >= 0 && pending < kMetronomeSoundCount && !metronomePcm_[pending].empty()) {
     metronomePlaying_ = pending;
     metronomePos_ = 0;
+    metronomeStartFrame_ = 0;
   }
   if (metronomePlaying_ < 0) return;
   const std::vector<std::int16_t>& pcm = metronomePcm_[metronomePlaying_];
   const std::size_t total = pcm.size() / 2;
   std::size_t pos = metronomePos_;
-  for (std::size_t f = 0; f < frames; ++f) {
+  const std::size_t start = std::min(metronomeStartFrame_, frames);
+  metronomeStartFrame_ = 0;  // the placement applies to this buffer only
+  for (std::size_t f = start; f < frames; ++f) {
     if (pos >= total) {
       metronomePlaying_ = -1;
       break;

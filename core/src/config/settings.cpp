@@ -379,6 +379,13 @@ Settings parseSettings(std::string_view text) {
           settings.locale = value;
         } else if (key == "tagCodePage") {
           settings.tagCodePage = value;
+        } else if (key == "metronomeOn") {
+          ok = parseBool(value, settings.metronomeOn);
+        } else if (key == "metronomeSounds") {
+          settings.metronomeSounds = value == "beep" ? "beep" : "nostalgic";
+        } else if (key == "metronomeLeadIn") {
+          ok = parseInt(value, settings.metronomeLeadIn);
+          settings.metronomeLeadIn = std::clamp(settings.metronomeLeadIn, 0, 8);
         } else if (key == "songFolder") {
           settings.songFolder = value;
         } else if (key == "lastSong") {
@@ -483,6 +490,12 @@ std::string formatSettings(const Settings& settings) {
   out += "# player does by default. The number it is a percentage OF is an inference rather than a\n";
   out += "# reading - the driver sets the reverb up when a song starts, which the emulation never\n";
   out += "# reaches - so if the reverb sounds too loud or too quiet, change this. 0 silences it.\n";
+  out += "#\n";
+  out += "# THE METRONOME. `metronomeOn` is the transport switch, `metronomeSounds` is `nostalgic` (the\n";
+  out += "# Final Fantasy V metronome in sound/) or `beep`, and `metronomeLeadIn` is the count-in in measures.\n";
+  appendBool(out, "metronomeOn", value.metronomeOn);
+  appendStr(out, "metronomeSounds", value.metronomeSounds);
+  appendInt(out, "metronomeLeadIn", value.metronomeLeadIn);
   appendStr(out, "locale", value.locale);
   appendStr(out, "tagCodePage", value.tagCodePage);
   // THE LINE THAT USED TO LOSE DATA. A folder called `#songs`, one with a trailing space, or one containing a

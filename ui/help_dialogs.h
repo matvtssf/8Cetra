@@ -43,6 +43,12 @@ struct PreferencesState {
   // ---- interface ----
   std::string locale = "en";        // "en" | "ja"
   int reverbWet = 100;
+
+  // ---- the metronome (the user, 2026-10-24: "add an enable metronome button too, and a selection for using nostalgic
+  // sounds, or regular beep track. Also add an option for a measure/bar lead in and let the user enter a number") ----
+  bool metronomeOn = false;
+  std::string metronomeSounds = "nostalgic";  // "nostalgic" (the FF5 WAVs) | "beep"
+  int metronomeLeadIn = 0;                    // measures of count-in before the song starts, 0 = none
 };
 
 // The Preferences dialog, opened from the side rail's gear and from Options -> Preferences.

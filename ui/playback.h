@@ -395,6 +395,26 @@ class Playback {
 // The mixing happens on the device thread and takes no lock: the decoded buffers are written once, before any click can
 // be asked for, and only the PENDING index is atomic. A new click REPLACES the one playing, because a metronome that
 // overlapped itself would be a mistake, not a feature.
+// THE BEAT CLOCK MOVED INTO THE RENDER PATH (the user, 2026-10-24: "are we sure it's following the timing of the song?
+// like it sounds like it's dragging sometimes.. the metronome is the one sound that needs to be exact").
+//
+// It used to be scheduled from the UI's 8 ms poll off the SMOOTHED playhead tick, then mixed at the start of whatever
+// device buffer came next. Two error terms: the poll's own jitter, and the wait for the boundary. Both are gone now —
+// the click is placed INSIDE the buffer at the frame the beat falls on, computed from the Player's own
+// `tickAtFrameF()` on the exact frames this buffer renders. Nothing on the UI thread can move it.
+void setMetronome(bool on, int ticksPerBeat, int beatsPerMeasure);
+// Which sound set the click uses. Switching reloads the three buffers: the WAVs for `Nostalgic`, two synthesised tones
+// for `Beep`. Called from Preferences and at startup.
+void setMetronomeSoundSet(akseq::ui::MetronomeSoundSet set);
+[[nodiscard]] akseq::ui::MetronomeSoundSet metronomeSoundSet() const noexcept { return metronomeSoundSet_; }
+[[nodiscard]] bool metronomeEnabled() const noexcept {
+  return metronomeEnabled_.load(std::memory_order_relaxed);
+}
+// Where inside a buffer a beat falls, in frames. Split out because it is the arithmetic that makes the click exact, and
+// a check can drive it without a device: `tickStart`/`tickEnd` are the buffer's own tick span, `beatTick` the beat.
+[[nodiscard]] static int metronomeFrameOffset(double tickStart, double tickEnd, std::int32_t beatTick,
+                                             std::size_t frames) noexcept;
+
 void loadMetronomeSounds(const std::string& folder);
 [[nodiscard]] bool hasMetronomeSounds() const noexcept { return metronomeLoaded_; }
 // `sound` is the index of `MetronomeSound` (see ui/metronome.h).
@@ -687,7 +707,17 @@ void triggerMetronomeClick(int sound);
   std::vector<std::int16_t> metronomePcm_[kMetronomeSoundCount];
   bool metronomeLoaded_ = false;
   std::string metronomeLoadFolder_;
-  std::atomic<int> metronomePending_{-1};   // the sound the UI asked for, -1 when none
+  std::atomic<int> metronomePending_{-1};   // the sound the UI asked for, -1 when none (the self-test's path)
+  std::atomic<bool> metronomeEnabled_{false};
+  std::atomic<bool> metronomeStopRequested_{false};
+  akseq::ui::MetronomeSoundSet metronomeSoundSet_ = akseq::ui::MetronomeSoundSet::Nostalgic;
+  std::atomic<int> metronomeTicksPerBeat_{48};
+  std::atomic<int> metronomeBeatsPerMeasure_{4};
+  // DEVICE THREAD ONLY: the frame inside the CURRENT buffer where the click starts, when a beat was placed in this
+  // buffer rather than by the UI.
+  std::size_t metronomeStartFrame_ = 0;
+  // Schedule the beats that fall inside this buffer, at their exact frames.
+  void scheduleMetronome(const std::uint64_t framesBefore, std::size_t frames) noexcept;
   std::atomic<int> metronomeClickCount_{0}; // started clicks
   // DEVICE THREAD ONLY: which buffer is playing and how far into it, in frames.
   int metronomePlaying_ = -1;

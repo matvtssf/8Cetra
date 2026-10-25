@@ -24,7 +24,9 @@ class TransportButton : public QToolButton {
 
   TransportButton(TransportIcon icon, const Theme& theme, QWidget* parent = nullptr)
       : QToolButton(parent), iconType_(icon), theme_(theme) {
-    setFixedSize(30, metrics::kRibbonHeight - 12);
+    // CAPPED: the ribbon is tall enough for the metronome now, and without this the play/stop/loop and File buttons would
+    // grow with it. 40 is what they were at the 52px ribbon, so the controls stay the size the user has been looking at.
+    setFixedSize(30, std::min(40, metrics::kRibbonHeight - 12));
     setFocusPolicy(Qt::NoFocus);
   }
 
