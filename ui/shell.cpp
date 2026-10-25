@@ -5780,12 +5780,26 @@ void MainWindow::onFileOpenRequested() {
     };
     QStringList harvestedWildcards;
     for (const QString& family : familyFilters) {
-      const qsizetype open = family.indexOf(QLatin1Char('('));
+      // THE LAST '(', NOT THE FIRST — MEASURED 2026-10-24, and the bug was the user's own report:
+      // "SPCs aren't being listed in the 'All Supported' filter ... When I select SPC on the list it
+      // does show." A family row can carry parentheses in its DESCRIPTION — `driver.title.it` is
+      // "IMPULSE TRACKER (IT2)", so its row is "IMPULSE TRACKER (IT2) (*.it)" — and harvesting from
+      // the FIRST '(' read "IT2) (*.it" into the wildcard list. That did not just add noise: the
+      // merged entry became "All Supported (*.spc ... *.img IT2) (*.it)", and Qt's own filter
+      // parser (`^(.*)\((.*)\)$`, greedy) hands the native dialog the spec between the LAST '(' and
+      // the LAST ')' — so the dialog Windows actually ran filtered by "*.it" ALONE while the label
+      // still listed every extension. Measured with the real title over FF4SNES: "All Supported"
+      // listed zero of the 67 .spc files (only folders); taking the wildcards from the last
+      // parenthesised group, the same dialog lists them all. The token guard below is the belt to
+      // those braces: a wildcard here is always extension-shaped, so nothing that is not
+      // `*.something` can enter the merged entry even if a future description grows more parens.
+      const qsizetype open = family.lastIndexOf(QLatin1Char('('));
       const qsizetype close = family.lastIndexOf(QLatin1Char(')'));
       if (open < 0 || close <= open) continue;
       const QStringList wildcards =
           family.mid(open + 1, close - open - 1).split(QLatin1Char(' '), Qt::SkipEmptyParts);
       for (const QString& wildcard : wildcards) {
+        if (!wildcard.startsWith(QStringLiteral("*."))) continue;
         if (!harvestedWildcards.contains(wildcard)) harvestedWildcards.append(wildcard);
       }
     }
@@ -8812,6 +8826,33 @@ std::vector<std::string> MainWindow::uiSelfTest() {
             ? "PASS: Measure/Ticks/Seconds take a typed count and borrow the modifiers' width"
             : "FAIL: a typed snap level is not the count the user entered");
 
+    // SNAP TO vs SNAP BY (the user, 2026-10-24). Pressed through the buttons, then checked by ARITHMETIC: at a quarter
+    // grid a position that is 5 ticks past a line lands ON the line under "To", while a 50-tick move becomes one whole
+    // step under "By" and keeps the 5-tick offset.
+    // THE PANE'S GRID WITH SNAP ON AND A QUARTER LEVEL, before the switch is pressed: without `enabled` the model is
+    // the identity function and this check would "fail" on arithmetic it never ran.
+    akseq::ui::SnapGrid armed;
+    armed.enabled = true;
+    armed.unit = akseq::ui::SnapUnit::Quarter;
+    pane->setGrid(armed);
+    const int toStep = armed.stepTicks(48, 4, 120.0);
+    // PRESSED IN THE ORDER A USER WOULD: the switch starts on "To", so the first press that actually CHANGES the mode is
+    // "By" — pressing the already-active side is a no-op by design (there is no third state). Each press goes through the
+    // button, so the shell's copy of the grid is refreshed by the signal rather than by this function writing it.
+    pane->setWhenForCheck(akseq::ui::SnapWhen::By);
+    const bool byMode = snapGrid_.when == akseq::ui::SnapWhen::By;
+    const int byMoved = snapGrid_.snapDelta(50, 48, 4, 120.0);
+    const std::int32_t byPlaced = 53 + byMoved;
+    pane->setWhenForCheck(akseq::ui::SnapWhen::To);
+    const bool toMode = snapGrid_.when == akseq::ui::SnapWhen::To;
+    const std::int32_t toPlaced = snapGrid_.snapTick(53, 48, 4, 120.0);
+    say("snap to/by: step=%d toMode=%d toPlaced=%d | byMode=%d byDelta=%d byPlaced=%d %s", toStep,
+        toMode ? 1 : 0, static_cast<int>(toPlaced), byMode ? 1 : 0, byMoved, static_cast<int>(byPlaced),
+        (toMode && byMode && toPlaced == 48 && byMoved == 48 && byPlaced == 101)
+            ? "PASS: To locks the position onto the line, By moves by whole steps and keeps the offset"
+            : "FAIL: the To/By switch or its arithmetic is wrong");
+    pane->setGrid(akseq::ui::SnapGrid{});
+
     // THE SNAP SWITCH ITSELF. The user's report: "the snap button seems disabled and doesn't work". The check presses
     // the BUTTON (not the field) and reads the grid back, so a dead control, a missing connect and a switch that never
     // redraws its own state are all distinguishable failures.
@@ -9140,6 +9181,8 @@ std::vector<std::string> MainWindow::uiStringsReport() const {
       "snap.level.smart", "snap.level.whole", "snap.level.half", "snap.level.quarter", "snap.level.eighth",
       "snap.level.sixteenth", "snap.level.thirtysecond", "snap.level.sixtyfourth", "snap.level.measure",
       "snap.level.ticks", "snap.level.seconds",
+      // The To / By switch's four strings.
+      "snap.when.to", "snap.when.by", "snap.when.to.hint", "snap.when.by.hint",
       // THE LOCALE-AUDIT ROUND (docs/21). Each of these was a hardcoded English literal or a bare `tr()`
       // that printed its own key; listing them here is what keeps a future edit from quietly turning any of
       // them back into English in one locale only.

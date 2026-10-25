@@ -39,6 +39,12 @@ snap.level.eighth = 1/8
 snap.level.sixteenth = 1/16
 snap.level.thirtysecond = 1/32
 snap.level.sixtyfourth = 1/64
+#. スナップスイッチ（ユーザー指示 2026-10-24）。To は位置を最寄りのグリッド線に合わせ、By はグリッド幅単位で
+#. 移動して現在のオフセットを保ちます。
+snap.when.to = To
+snap.when.to.hint = スナップ To: ノートやノードを最寄りのグリッド線に合わせます
+snap.when.by = By
+snap.when.by.hint = スナップ By: グリッド幅の整数倍だけ移動し、現在のオフセットを保ちます
 snap.level.measure = 小節
 snap.level.ticks = ティック
 snap.level.seconds = 秒

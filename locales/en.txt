@@ -52,6 +52,12 @@ snap.level.eighth = 1/8
 snap.level.sixteenth = 1/16
 snap.level.thirtysecond = 1/32
 snap.level.sixtyfourth = 1/64
+#. THE SNAP SWITCH (the user, 2026-10-24). "To" rounds the position onto the nearest line; "By" moves the data by
+#. whole steps and keeps its offset. Both are three characters of room, so the words are the user's own.
+snap.when.to = To
+snap.when.to.hint = Snap To: align the note or node onto the nearest grid line
+snap.when.by = By
+snap.when.by.hint = Snap By: move by whole grid steps, keeping the current offset
 snap.level.measure = Measure
 snap.level.ticks = Ticks
 snap.level.seconds = Seconds

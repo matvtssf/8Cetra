@@ -53,6 +53,9 @@ constexpr int kLevelCount = static_cast<int>(sizeof(kLevels) / sizeof(kLevels[0]
 // against the pane's BOTTOM edge ("The smart dropdown should be aligned to the button of the pane if possible").
 constexpr int kModifierWidth = 20;
 constexpr int kSnapMinWidth = 54;
+// The To/By switch is a short strip; the modifiers under it take the rest of the tall row (and are therefore half the
+// height they had when they owned that row themselves).
+constexpr int kWhenHeight = 12;
 constexpr int kLevelBoxHeight = 18;
 constexpr int kArrowWidth = 14;
 
@@ -99,9 +102,53 @@ SnapPane::SnapPane(const Theme& theme, QWidget* parent) : QFrame(parent), theme_
   });
   topRow->addWidget(snapButton_, 1);
 
-  // THE MODIFIERS. "3" is the triplet (two thirds of the level) and "." the dotted one. They are NARROW AND TALL — the
-  // row's full height, like one of the VU meter's channel cells — rather than the tiny squares of the first draft.
-  const auto makeModifier = [this, topRow](const char* key, const char* hintKey, const QString& glyph) {
+  // THE RIGHT-HAND STACK: the To/By switch on top, the two modifiers at HALF their former height underneath (the user,
+  // 2026-10-24: "half the height of "3" and "." and above it put a toggle switch "To" and "By""). The switch is above
+  // them and both rows live in the space the big Snap button spans, so the pane's height is unchanged.
+  auto* rightStack = new QVBoxLayout();
+  rightStack->setContentsMargins(0, 0, 0, 0);
+  rightStack->setSpacing(1);
+
+  auto* whenRow = new QHBoxLayout();
+  whenRow->setContentsMargins(0, 0, 0, 0);
+  whenRow->setSpacing(1);
+  const auto makeWhenButton = [this, whenRow](SnapWhen when, const char* labelKey, const char* hintKey) {
+    auto* b = new QPushButton(text(labelKey), this);
+    b->setCheckable(true);
+    b->setFocusPolicy(Qt::NoFocus);
+    b->setFixedHeight(kWhenHeight);
+    b->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
+    b->setToolTip(text(hintKey));
+    {
+      QFont f = b->font();
+      f.setBold(true);
+      f.setPixelSize(8);
+      b->setFont(f);
+    }
+    connect(b, &QPushButton::clicked, this, [this, when, b](bool on) {
+      // A TOGGLE, NOT A RADIO GROUP THAT CAN EMPTY ITSELF: pressing the active side keeps it active, because "neither
+      // To nor By" is not a state this grid has. Pressing the other side moves the mode and unchecks this one.
+      if (!on) {
+        b->setChecked(true);
+        return;
+      }
+      grid_.when = when;
+      if (toButton_ != nullptr) toButton_->setChecked(when == SnapWhen::To);
+      if (byButton_ != nullptr) byButton_->setChecked(when == SnapWhen::By);
+      emitChanged();
+    });
+    whenRow->addWidget(b);
+    return b;
+  };
+  toButton_ = makeWhenButton(SnapWhen::To, "snap.when.to", "snap.when.to.hint");
+  byButton_ = makeWhenButton(SnapWhen::By, "snap.when.by", "snap.when.by.hint");
+  rightStack->addLayout(whenRow);
+
+  // THE MODIFIERS, AT HALF HEIGHT now that the switch took the top half of the stack.
+  auto* modifierRow = new QHBoxLayout();
+  modifierRow->setContentsMargins(0, 0, 0, 0);
+  modifierRow->setSpacing(1);
+  const auto makeModifier = [this, modifierRow](const char* key, const char* hintKey, const QString& glyph) {
     auto* b = new QPushButton(glyph, this);
     b->setCheckable(true);
     b->setFocusPolicy(Qt::NoFocus);
@@ -112,14 +159,17 @@ SnapPane::SnapPane(const Theme& theme, QWidget* parent) : QFrame(parent), theme_
     {
       QFont f = b->font();
       f.setBold(true);
-      f.setPixelSize(11);
+      f.setPixelSize(10);
       b->setFont(f);
     }
-    topRow->addWidget(b);
+    modifierRow->addWidget(b);
     return b;
   };
   tripletButton_ = makeModifier("snapTriplet", "snap.triplet.hint", QStringLiteral("3"));
   dottedButton_ = makeModifier("snapDotted", "snap.dotted.hint", QStringLiteral("."));
+  rightStack->addLayout(modifierRow, 1);
+
+  topRow->addLayout(rightStack);
 
   column->addLayout(topRow, 1);
 
@@ -203,6 +253,8 @@ void SnapPane::setTheme(const Theme& theme) {
       .arg(theme_.windowBg.name(), theme_.textFaint.name(), theme_.border.name(),
            theme_.controlBgHover.name(), theme_.textPrimary.name(), theme_.accent.name(),
            theme_.textPrimary.name());
+  if (toButton_ != nullptr) toButton_->setStyleSheet(buttonSheet);
+  if (byButton_ != nullptr) byButton_->setStyleSheet(buttonSheet);
   if (tripletButton_ != nullptr) tripletButton_->setStyleSheet(buttonSheet);
   if (dottedButton_ != nullptr) dottedButton_->setStyleSheet(buttonSheet);
   if (arrowButton_ != nullptr) arrowButton_->setStyleSheet(buttonSheet);
@@ -266,6 +318,14 @@ void SnapPane::retranslate() {
     }
     levelBox_->setToolTip(text("snap.level.hint"));
   }
+  if (toButton_ != nullptr) {
+    toButton_->setText(text("snap.when.to"));
+    toButton_->setToolTip(text("snap.when.to.hint"));
+  }
+  if (byButton_ != nullptr) {
+    byButton_->setText(text("snap.when.by"));
+    byButton_->setToolTip(text("snap.when.by.hint"));
+  }
   if (tripletButton_ != nullptr) tripletButton_->setToolTip(text("snap.triplet.hint"));
   if (dottedButton_ != nullptr) dottedButton_->setToolTip(text("snap.dotted.hint"));
   updateQuantityMode();
@@ -285,6 +345,8 @@ void SnapPane::applyGridToWidgets() {
       }
     }
   }
+  if (toButton_ != nullptr) toButton_->setChecked(grid_.when == SnapWhen::To);
+  if (byButton_ != nullptr) byButton_->setChecked(grid_.when == SnapWhen::By);
   if (tripletButton_ != nullptr) tripletButton_->setChecked(grid_.triplet);
   if (dottedButton_ != nullptr) dottedButton_->setChecked(grid_.dotted);
   updating_ = false;
@@ -331,6 +393,15 @@ void SnapPane::setGrid(const SnapGrid& grid) {
 }
 
 int SnapPane::levelCount() const noexcept { return kLevelCount; }
+
+void SnapPane::setWhenForCheck(SnapWhen when) {
+  if (toButton_ == nullptr || byButton_ == nullptr) return;
+  if (when == SnapWhen::To) {
+    toButton_->click();
+  } else {
+    byButton_->click();
+  }
+}
 
 bool SnapPane::clickSnapToggleForCheck() {
   if (snapButton_ == nullptr) return grid_.enabled;

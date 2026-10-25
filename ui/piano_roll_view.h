@@ -385,6 +385,9 @@ class PianoRollView : public QAbstractScrollArea {
   int snapBeatsPerMeasure_ = 4;
   double snapBpm_ = 120.0;
   void updateSnapGuide(int x);
+  // Snap To rounds `raw` onto the grid; Snap By rounds the distance from `anchor`. One helper, so a move, a resize and
+  // the arrow-key nudge cannot apply the two modes differently.
+  [[nodiscard]] std::int32_t applySnapToDrag(std::int32_t raw, std::int32_t anchor) const;
   std::string lastRefusal_;
   std::string lastRefusalMessage_;
   int lastRefusalCode_ = 0;

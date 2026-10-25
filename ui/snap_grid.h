@@ -36,6 +36,26 @@ enum class SnapUnit {
 
 inline constexpr int kSnapUnitCount = 11;
 
+// SNAP TO / SNAP BY (the user, 2026-10-24, in their own words):
+//
+//   "Snap To - What it does: Aligns the starting point or boundary of your data directly to the nearest grid line
+//    or selected landmark. Best used for: Snapping the front edge of a clip, a MIDI note, or an automation node
+//    right onto a specific beat, measure, or marker."
+//
+//   "Snap By - What it does: Moves your data by the amount of the grid resolution, keeping its current relative
+//    offset intact. Best used for: Shifting a note or clip forward or backward by a fixed musical interval (like an
+//    eighth note or a quarter note) rather than forcing it to lock onto an exact grid line."
+//
+// They are two ways to apply the SAME step, which is why they live in this model: `To` rounds an absolute position,
+// `By` rounds the DISTANCE the gesture asked for. A grid that got this wrong in one pane and right in another would
+// be the same class of bug the guide line had.
+enum class SnapWhen {
+  To,  // round the position to the nearest line
+  By,  // round the movement to a whole number of steps, keeping the offset
+};
+
+inline constexpr int kSnapWhenCount = 2;
+
 // The finest on-screen spacing a grid line may have before "Smart" steps up to the next coarser level. Ten
 // pixels is about one note head: below that the lines are a picket fence rather than a guide.
 inline constexpr double kSmartMinPixels = 10.0;
@@ -48,6 +68,7 @@ struct SnapGrid {
   int quantity = 1;
   bool triplet = false;  // x 2/3
   bool dotted = false;   // x 3/2
+  SnapWhen when = SnapWhen::To;
 
   // THE MODIFIER. Both together cancel out to 1 (2/3 * 3/2), which is the only honest reading of a grid that is
   // asked to be dotted AND triplet at once; the pane lets the user press both, so the arithmetic has to say
@@ -119,6 +140,20 @@ struct SnapGrid {
     const double modified = static_cast<double>(base) * modifier();
     const int step = static_cast<int>(std::llround(modified));
     return std::max(1, step);
+  }
+
+  // SNAP BY: a DISTANCE rounded to a whole number of steps. The offset is what survives — a note 5 ticks after the
+  // beat stays 5 ticks after it when the gesture asks for one step, which is exactly what "keeping its current
+  // relative offset intact" means. Rounds to the nearest step so a drag back to where it started lands back where it
+  // started rather than one step on.
+  [[nodiscard]] int snapDelta(int delta, int ticksPerBeat, int beatsPerMeasure, double bpm,
+                              double pixelsPerTick = 0.0) const {
+    if (!enabled) return delta;
+    const int step = stepTicks(ticksPerBeat, beatsPerMeasure, bpm, pixelsPerTick);
+    if (step <= 1) return delta;
+    const int half = step / 2;
+    const int biased = delta >= 0 ? delta + half : delta - half;
+    return (biased / step) * step;
   }
 
   // THE NEAREST SNAPPED TICK to `raw`. Rounds to the closest grid line rather than down, because the guide

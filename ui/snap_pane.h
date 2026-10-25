@@ -43,6 +43,8 @@ class SnapPane : public QFrame {
   // Clicks the snap switch through the button and reports the grid's enabled state afterwards. The user's report was
   // a switch that "seems disabled", so a check must press the control rather than write the field.
   bool clickSnapToggleForCheck();
+  // Press the To / By side the way a user does, so a check drives the control and not the field.
+  void setWhenForCheck(SnapWhen when);
   void selectLevelForCheck(int index);
   void setTripletForCheck(bool on);
   void setDottedForCheck(bool on);
@@ -73,6 +75,8 @@ class SnapPane : public QFrame {
 
   QPushButton* snapButton_ = nullptr;
   QComboBox* levelBox_ = nullptr;
+  QPushButton* toButton_ = nullptr;
+  QPushButton* byButton_ = nullptr;
   QPushButton* tripletButton_ = nullptr;
   QPushButton* dottedButton_ = nullptr;
   // The chevron that opens the level list (see the .cpp: Qt's stock arrow is invisible on a transparent combo here).

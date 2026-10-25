@@ -384,6 +384,24 @@ void PianoRollView::setSnapGrid(const akseq::ui::SnapGrid& grid, int ticksPerBea
   viewport()->update();
 }
 
+// THE ONE PLACE A DRAG ASKS THE GRID WHAT TO DO (the user's Snap To / Snap By, 2026-10-24). `raw` is where the
+// pointer would put the edge; `anchor` is where that edge started the gesture. Snap To rounds `raw` onto the grid; Snap
+// By rounds the DISTANCE travelled and keeps the anchor's offset — "moves your data by the amount of the grid
+// resolution, keeping its current relative offset intact".
+std::int32_t PianoRollView::applySnapToDrag(std::int32_t raw, std::int32_t anchor) const {
+  if (!snapGrid_.enabled) return raw;
+  const int perBeat = meterTicksPerBeat_ > 0 ? meterTicksPerBeat_ : seqPpqn_;
+  const int beats = meterBeatsPerMeasure_ > 0 ? meterBeatsPerMeasure_ : 4;
+  if (snapGrid_.when == akseq::ui::SnapWhen::By) {
+    const std::int32_t delta = raw - anchor;
+    const int stepped = snapGrid_.snapDelta(static_cast<int>(delta), perBeat, beats, snapBpm_, pixelsPerTick());
+    return anchor + stepped;
+  }
+  const int step = snapGrid_.stepTicks(perBeat, beats, snapBpm_, pixelsPerTick());
+  if (step <= 1) return raw;
+  return (raw / step) * step;
+}
+
 void PianoRollView::updateSnapGuide(int x) {
   if (!snapGrid_.enabled) {
     if (snapGuideTick_ != -1) {
@@ -393,8 +411,20 @@ void PianoRollView::updateSnapGuide(int x) {
     return;
   }
   const std::int32_t raw = tickForX(x);
-  const std::int32_t snapped = snapGrid_.snapTick(raw, snapTicksPerBeat_, snapBeatsPerMeasure_, snapBpm_,
-                                                 pixelsPerTick());
+  std::int32_t snapped = snapGrid_.snapTick(raw, snapTicksPerBeat_, snapBeatsPerMeasure_, snapBpm_,
+                                            pixelsPerTick());
+  // SNAP BY IS RELATIVE, so while a drag is in flight the line belongs at the position the drag has already resolved —
+  // that is the tick the note will actually move to. Without a drag there is no offset to keep, and the nearest line is
+  // the honest reference.
+  if (snapGrid_.when == akseq::ui::SnapWhen::By && noteDrag_ != DragKind::None) {
+    if (noteDrag_ == DragKind::Move) {
+      snapped = dragPendingTick_;
+    } else if (noteDrag_ == DragKind::ResizeStart) {
+      snapped = dragPendingStartTick_;
+    } else if (dragPendingTicks_ > 0) {
+      snapped = dragOriginalStartTick_ + dragPendingTicks_;
+    }
+  }
   if (snapped == snapGuideTick_) return;
   snapGuideTick_ = snapped;
   // A REPAINT OF THE LIVE LAYER ONLY. The line is not part of the cached static layer, so following the pointer
@@ -1947,13 +1977,9 @@ void PianoRollView::keyReleaseEvent(QKeyEvent* event) {
       if (!(event->modifiers() & Qt::ShiftModifier)) {
         viewport()->setCursor(Qt::SizeAllCursor);
         const QPoint pos = viewport()->mapFromGlobal(QCursor::pos());
-        std::int32_t target = tickForX(pos.x()) - (dragOrigin_.x() - xForTick(dragOriginalStartTick_));
-        if (snapGrid_.enabled) {
-          const int perBeat = meterTicksPerBeat_ > 0 ? meterTicksPerBeat_ : seqPpqn_;
-          const int beats = meterBeatsPerMeasure_ > 0 ? meterBeatsPerMeasure_ : 4;
-          const int step = snapGrid_.stepTicks(perBeat, beats, snapBpm_, pixelsPerTick());
-          if (step > 1) target = (target / step) * step;
-        }
+        const std::int32_t rawTarget =
+            tickForX(pos.x()) - (dragOrigin_.x() - xForTick(dragOriginalStartTick_));
+        const std::int32_t target = applySnapToDrag(rawTarget, dragOriginalStartTick_);
         dragPendingTick_ = std::max<std::int32_t>(target, 0);
         viewport()->update();
       }
@@ -2172,13 +2198,7 @@ void PianoRollView::mouseMoveEvent(QMouseEvent* event) {
       const double ppt = pixelsPerTick();
       const std::int32_t deltaTicks =
           ppt > 0.0 ? static_cast<std::int32_t>(std::lround(static_cast<double>(dx) / ppt)) : 0;
-      std::int32_t target = dragOriginalStartTick_ + deltaTicks;
-      if (snapGrid_.enabled) {
-        const int perBeat = meterTicksPerBeat_ > 0 ? meterTicksPerBeat_ : seqPpqn_;
-        const int beats = meterBeatsPerMeasure_ > 0 ? meterBeatsPerMeasure_ : 4;
-        const int step = snapGrid_.stepTicks(perBeat, beats, snapBpm_, pixelsPerTick());
-        if (step > 1) target = (target / step) * step;
-      }
+      const std::int32_t target = applySnapToDrag(dragOriginalStartTick_ + deltaTicks, dragOriginalStartTick_);
       dragPendingTick_ = std::max<std::int32_t>(target, 0);
     }
     viewport()->update();
@@ -2187,13 +2207,7 @@ void PianoRollView::mouseMoveEvent(QMouseEvent* event) {
 
   if (noteDrag_ == DragKind::ResizeStart) {
     viewport()->setCursor(Qt::SizeHorCursor);
-    std::int32_t target = tickForX(pos.x());
-    if (snapGrid_.enabled) {
-      const int perBeat = meterTicksPerBeat_ > 0 ? meterTicksPerBeat_ : seqPpqn_;
-      const int beats = meterBeatsPerMeasure_ > 0 ? meterBeatsPerMeasure_ : 4;
-      const int step = snapGrid_.stepTicks(perBeat, beats, snapBpm_, pixelsPerTick());
-      if (step > 1) target = (target / step) * step;
-    }
+    const std::int32_t target = applySnapToDrag(tickForX(pos.x()), dragOriginalStartTick_);
     dragPendingStartTick_ = std::clamp<std::int32_t>(target, 0, std::max(0, static_cast<int>(dragOriginalEndTick_ - 1)));
     dragPendingTicks_ = std::max(1, static_cast<int>(dragOriginalEndTick_ - dragPendingStartTick_));
     dragPendingTick_ = dragPendingStartTick_;
@@ -2203,13 +2217,7 @@ void PianoRollView::mouseMoveEvent(QMouseEvent* event) {
 
   if (noteDrag_ == DragKind::Length) {
     viewport()->setCursor(Qt::SizeHorCursor);
-    std::int32_t endTick = tickForX(pos.x());
-    if (snapGrid_.enabled) {
-      const int perBeat = meterTicksPerBeat_ > 0 ? meterTicksPerBeat_ : seqPpqn_;
-      const int beats = meterBeatsPerMeasure_ > 0 ? meterBeatsPerMeasure_ : 4;
-      const int step = snapGrid_.stepTicks(perBeat, beats, snapBpm_, pixelsPerTick());
-      if (step > 1) endTick = (endTick / step) * step;
-    }
+    const std::int32_t endTick = applySnapToDrag(tickForX(pos.x()), dragOriginalEndTick_);
     const int newTicks = static_cast<int>(endTick) - static_cast<int>(dragOriginalStartTick_);
     if (newTicks > 0) {
       dragPendingTicks_ = newTicks;
