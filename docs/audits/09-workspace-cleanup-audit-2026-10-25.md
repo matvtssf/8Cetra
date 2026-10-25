@@ -32,7 +32,7 @@ measurements and verification. Tiers 2–3 remain not executed.
 | `C:\AI_Work` unique physical (estimate) | **≈ 38.3 GiB** (≈ 7.5 GiB is harness `tmp/` hardlink double-counting) |
 | Disk free on C: | **171.2 GiB** of 930 GB |
 | Reclaim offered by this audit | **23.25 GiB** of real space if Tiers 1–3 are approved (§10) |
-| Executed after approval (from 10:26) | Tier 1 minus `scratch/update/`: **+10.08 GiB free space**; repo → **16,284.3 MiB (15.90 GiB)** — §12 |
+| Executed 2026-10-25 (Tier 1 + repo-only Tier 2) | **+11.41 GiB free space**; repo → **14,928.8 MiB (14.58 GiB)** — §12 |
 | Repo size on 10-19 after audit 08 Tier 1 | 7.01 GiB |
 | Growth in the six days since | **+16.35 GiB** — the cleanup has fully regrown |
 
@@ -195,8 +195,8 @@ though, is the citation trail: **93 current docs cite 597 distinct scratch paths
 | 85 uncited generated dirs | **157.50** | one-off outputs: `clcheck` 15.7, `sfx_export_sd3` 15.9, `sfx_export_sd2` 12.1, `sfx_export_smrpg` 10.3, `effect-lane` 11.5, `export-spc` 4.2, `nes_high` 4.0, `ui_map_obj` 3.8, plus old psf/cmp/vol/round probes and `__pycache__`; 0 citations each (executed: 174.8 MiB including 12 extra uncited sub-1 MiB dirs) |
 | `scratch/selftests-workdir/` real part | **0.58** | generated on every `tools/selftests_all.ps1` run; **11 junctions must be unlinked first** (§4.7) |
 
-**B — DEFERRED until the owner confirms the rounds are closed: 453.07 MiB** (all 0 citations):
-`lead-verify` 99.69, `bake` 91.17, `lead-round2` 62.54, `crash` 48.37, `lead-landing` 48.11,
+**B — EXECUTED 2026-10-25 after the owner confirmed all feature rounds are closed: 453.07 MiB** (all 0
+citations): `lead-verify` 99.69, `bake` 91.17, `lead-round2` 62.54, `crash` 48.37, `lead-landing` 48.11,
 `lead-ff9audit` 43.53, `ff3fix` 33.53, `lead-ff9` 26.12.
 
 **C — DELETE AFTER PRESERVING: 501.75 MiB**
@@ -216,10 +216,13 @@ user/session data); `dq4` 84.4; `restore-origins` 29.5 (2025 mtimes — possible
 `vol_spc`/`spc_rydia`/`mesen_verify_spc` 0.18 (2009 mtimes).
 
 **Scratch deletion totals:** A **2,117.81 MiB**; A+B **2,570.88 MiB**; A+B+C **3,072.63 MiB (3.00 GiB)**,
-leaving ≈ 12.7 GiB of scratch (≈ 11.07 GiB judged KEEP + 1.64 GiB INVESTIGATE). If the owner wants scratch
-gone entirely, that is an **archive-first** decision: it frees the remaining ≈ 12.7 GiB but breaks 505
-currently-resolving cited paths, 93 docs' reproduction trail **and the `tests/ct_snes.cpp` hard read** —
-audit 08 §10 Tier 4 laid out the same choice, and this audit recommends the cull, not the wholesale delete.
+leaving ≈ 12.7 GiB of scratch (≈ 11.07 GiB judged KEEP + 1.64 GiB INVESTIGATE). **Executed 2026-10-25:
+3,005.5 MiB** — all of A, all of B, and the hash-duplicate + uncited-loose-file parts of C; the remaining
+≈ 67 MiB of C (`workspace-audit-2026-10-19` 50.87, `conv` 10.8, quarantine 5.3) and band D were kept. If the
+owner wants scratch gone entirely, that is an **archive-first** decision: it frees the remaining ≈ 13.0 GiB but
+breaks 505 currently-resolving cited paths, 93 docs' reproduction trail **and the `tests/ct_snes.cpp` hard
+read** — audit 08 §10 Tier 4 laid out the same choice, and this audit recommends the cull, not the wholesale
+delete.
 
 ### 4.3 Duplicate correctness
 
@@ -385,6 +388,11 @@ file.
 
 ## 8. Outside the repo (`C:\AI_Work` siblings) — 22,973.4 MiB
 
+**Owner decision 2026-10-25: the workspace is `C:\AI_Work\Akao_Sequencer` only; nothing outside it is to be
+touched.** Everything in §8.2–§8.3 (harness `tmp/`, legacy prunes) is recorded for history but is **out of
+scope and will not be executed**. The worktree/clone removals in §8.1 were approved and executed earlier the
+same day, before this decision.
+
 ### 8.1 Worktrees and the clean clone — remove now: 2,804.4 MiB
 
 All five linked worktrees are detached HEADs whose commits are **all ancestors of `main`**; no unique commits
@@ -453,7 +461,7 @@ repo, the harness checkout/.git/`.tmp-fix`/`.agents`/nested clones, and all user
 
 ---
 
-## 10. Recommended cleanup plan (Tier 1 approved and executed; Tiers 2–3 require approval)
+## 10. Recommended cleanup plan (Tier 1 and repo-only Tier 2 executed; Tier 3 declined; outside-repo items out of scope)
 
 ### Tier 1 — **APPROVED AND EXECUTED** (audit estimate 10,892.8 MiB; measured free-space gain 10.08 GiB — §12)
 
@@ -472,32 +480,42 @@ Optional, not executed: the `8Cetra-bd9cc1b` zip 18.23 and `.mimocode/node_modul
 was deleted with the other 17 non-canonical trees — its binary is already the shipped `dist/8Cetra/8Cetra.exe`,
 and its provenance is duplicated in `dist/8Cetra/README-FIRST.txt`.)
 
-### Tier 2 — evidence / round-close dependent (1,609.82 MiB = 1.57 GiB)
+### Tier 2 — repo-only scope, **APPROVED AND EXECUTED** (1,355.5 MiB measured; 1,361.9 MiB free-space gain)
+
+After the owner confirmed all feature rounds are closed, the repo-only Tier 2 subset was executed. The
+sibling/legacy prune rows were explicitly ruled out of scope (see §8).
 
 | # | Action | MiB |
 |---|---|---:|
-| 8 | Scratch safety band B (453.07) after round sign-off + band C after preserving (501.75) | **954.82** |
-| 9 | Legacy prunes (§8.3): Kikuta dupes 300, PSF trace-cache 167, dsh-custom-backup 115.3, Sarah 54.1, `_external` 13.8, rename-tools 3.4, destmodal 0.8 | **655.0** |
+| 8 | DONE — `scratch/update` updater end-to-end test output (round closed) | **467.8** |
+| 9 | DONE — band B uncited evidence dirs: `lead-verify` 99.7, `bake` 91.2, `lead-round2` 62.5, `crash` 48.4, `lead-landing` 48.1, `lead-ff9audit` 43.5, `ff3fix` 33.5, `lead-ff9` 26.1 | **453.0** |
+| 10 | DONE — hash-verified duplicate copies: `nspcaudit/exe3.asm`, two `ff8` 102-trace copies, one `ff8` 908-trace copy | **78.7** |
+| 11 | DONE — uncited loose root scratch files: 2,092 of 2,232 deleted; 140 kept (69 doc-cited, 49 song/user formats, 21 notes, 1 live qss) | **356.0** |
+| | **Total Tier 2 executed (repo-only)** | **1,355.5** |
 
-### Tier 3 — harness `tmp/` (≈ 11.0 GiB physical; 18.54 GiB apparent)
+**Kept by design:** `workspace-audit-2026-10-19` (50.87, audit provenance), `scratch/conv` evidence remainder
+(≈10.8, includes the 4 test-read `.spc`), `_cleanup_quarantine` remainder (≈5.3, provenance/user autosaves),
+and the whole band-D INVESTIGATE list (1,678.9: `ctsfx/audit2` 967.2 + `lead/live-continuous.jsonl` 468.8 +
+`lead_tmp`, `dq4`, `restore-origins`, …) which was **not** approved for deletion.
 
-Approval required because it re-downloads ~11.85 GB of model/venv data. Preserve the nested-clone sources and
-unique harness state first (§8.2).
+### Tier 3 — harness `tmp/` — **DECLINED BY OWNER 2026-10-25**
+
+The owner is still using the TTS/voice experiments under `deepseek-harness\tmp/`; it is left untouched.
+The ≈ 11.0 GiB physical reclaim is therefore not part of this cleanup, and nothing outside
+`C:\AI_Work\Akao_Sequencer` is to be touched.
 
 ### Totals and projections
 
 | Measure | Value |
 |---|---:|
 | **Tier 1 executed 2026-10-25** | **10,441.8 MiB item sum / +10.08 GiB measured free space** (§12) |
-| Tier 1 + Tier 2 (remaining projection) | **12,502.62 MiB (12.21 GiB)** |
-| Tier 1 + Tier 2 + Tier 3 (original plan) | **23,802.62 MiB (23.25 GiB) of real disk space** |
-| Repo after Tier 1 (measured) | 23,922.1 → **16,284.3 MiB (15.90 GiB)** |
-| `C:\AI_Work` after Tier 1 (measured) | apparent 45.80 GiB → **≈ 35.6 GiB** |
-| `C:\AI_Work` after Tiers 2–3 (projection) | ≈ 15.05 GiB apparent / ≈ 15.1 GiB unique |
-| Disk free on C: (measured after Tier 1) | 171.2 GiB → **181.32 GiB (+10.08 GiB)** |
+| **Tier 2 (repo-only) executed 2026-10-25** | **1,355.5 MiB item sum / +1.33 GiB measured free space** (§12) |
+| Cumulative executed | **+11.41 GiB free space; repo 23,922.1 → 14,928.8 MiB (14.58 GiB)** |
+| Tier 3 (declined by owner) | ≈ 11.0 GiB physical — not executed, harness `tmp/` left alone |
+| Disk free on C: (measured after Tier 2) | 171.24 GiB → **182.65 GiB** |
 
-Tier 1 as executed freed ≈ 10.08 GiB; the repo is now 16,284.3 MiB (15.90 GiB), `C:\AI_Work` is ≈ 35.6 GiB
-apparent, and every product/fixture/user asset is untouched (verified in §12).
+Tier 1 + repo-only Tier 2 freed ≈ 11.41 GiB; the repo is now 14,928.8 MiB (14.58 GiB) / 41,237 files, and
+every product/fixture/user asset is untouched (verified in §12).
 
 ### Optional, not included
 
@@ -590,10 +608,40 @@ zips present; HEAD `04b01cf` is pushed and `origin/main...HEAD` is 0/0; only the
 remain; `scratch/update/`, `_cleanup_quarantine`, `workspace-audit-2026-10-19`, `scratch/ct` and the
 `scratch/conv` evidence files are intact.
 
-**Not executed:** Tier 2 (scratch evidence bands B/C + legacy prunes 655 MiB), Tier 3 (harness `tmp/` ≈ 11.0 GiB
-physical), `scratch/update/` (467.77), `.mimocode/node_modules` (48.75), and the owner decisions on icon
-candidates / PSX research JSONs / `CCPSX` / the optional `8Cetra-bd9cc1b` zip (`build-upd` itself was deleted
-with the 18 trees; the shipped binary and its provenance remain in `dist/`).
+**Not executed (by owner decision / not approved):** outside-repo legacy prunes and harness `tmp/` (Tier 3 —
+the owner is still using those experiments; §8/§10), the band-D INVESTIGATE scratch items (`ctsfx/audit2`
+967.2, `lead/live-continuous.jsonl` 468.8, …), `workspace-audit-2026-10-19` 50.87, `scratch/conv` remainder
+≈ 10.8, `_cleanup_quarantine` remainder ≈ 5.3, `.mimocode/node_modules` 48.75, and the owner decisions on
+icon candidates / PSX research JSONs / `CCPSX` / the optional `8Cetra-bd9cc1b` zip. (`build-upd` was deleted
+with the 18 trees; the shipped binary and its provenance remain in `dist/`.)
+
+### 2026-10-25 10:38 — Tier 2 (repo-only) approved and executed
+
+Owner: all feature rounds are closed (bug squashing only), the workspace is `Akao_Sequencer` only, and the
+harness `tmp/` is to be left alone. Pre-flight: the board held only this agent's row; only PID 57976 running;
+no ctest/ninja/cmake process; no reparse points in the targets; fixture signature recorded.
+
+| # | Action | Measured |
+|---|---|---:|
+| 1 | Deleted `scratch/update/` (updater end-to-end test output; round closed) | 467.8 |
+| 2 | Deleted 8 band-B evidence dirs: `lead-verify`, `bake`, `lead-round2`, `crash`, `lead-landing`, `lead-ff9audit`, `ff3fix`, `lead-ff9` | 453.0 |
+| 3 | Deleted 4 hash-verified duplicate copies (re-hashed immediately before deletion): `nspcaudit/exe3.asm`; `ff8/driver/atrace/102-60s-spu.jsonl`; `ff8/audit/traces/102_Balamb_Garden-60.jsonl`; `ff8/audit/traces/908_Choir_Chant-40.jsonl` | 78.7 |
+| 4 | Deleted uncited loose root scratch files: 2,092 of 2,232 files; kept 140 (69 doc-cited, 49 song/user formats, 21 Markdown notes, `live_theme.qss`) | 356.0 |
+| | **Sum of measured item sizes** | **1,355.5 MiB** |
+
+**Measured result**
+
+| Measure | Before Tier 2 | After Tier 2 |
+|---|---:|---:|
+| Repo | 16,284.3 MiB / 44,247 files | **14,928.8 MiB / 41,237 files (14.58 GiB)** |
+| `scratch/` | ≈ 14,420.8 MiB | **13,065.3 MiB / 29,630 files** |
+| Disk free on C: | 181.32 GiB | **182.65 GiB** (+1.33 GiB) |
+| Cumulative from audit start | 171.24 GiB | **+11.41 GiB** |
+
+**Verified after Tier 2:** fixture signature unchanged (FF7PSF 94 / 745,820,466 B, disc present); zero reparse
+points under `scratch/`; `scratch/ct/samples/brr/001.brr`, the `conv` evidence files and
+`mesen_verify_report.md` intact; `scratch/update` gone; PID 57976 still running; `git status` unchanged (7
+untracked docs images). Nothing outside `C:\AI_Work\Akao_Sequencer` was touched.
 
 ---
 
@@ -650,6 +698,9 @@ with the 18 trees; the shipped binary and its provenance remain in `dist/`).
   have been destructive; that is why the junction procedure is mandatory.
 - The tree is live (app running; scratch `update/` recently written); all numbers in §1–§11 are the as-found
   snapshot 10:00–10:45 and will drift.
-- **Post-execution state is recorded in §12 and is not folded into §1–§11:** repo 16,284.3 MiB / 44,247 files,
-  C: 181.32 GiB free, 10 untracked entries, `git worktree list` = main only. §12 is authoritative for what was
-  removed.
+- **Post-execution state is recorded in §12 and is not folded into §1–§11:** after Tier 1 + repo-only Tier 2,
+  repo 14,928.8 MiB / 41,237 files, C: 182.65 GiB free, `git worktree list` = main only, 7 untracked docs
+  images. §12 is authoritative for what was removed.
+- **Owner scope decisions (2026-10-25):** the workspace is `Akao_Sequencer` only — nothing outside it is to be
+  touched (so §8.2–§8.3 are out of scope); the harness `tmp/` is left alone (Tier 3 declined); all feature
+  rounds are closed, bug squashing only.
