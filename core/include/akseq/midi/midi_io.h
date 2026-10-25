@@ -17,7 +17,6 @@
 namespace akseq::edit {
 class NoteVelocities;
 }
-
 namespace akseq::midi {
 
 // Export an AKAO Sequence to a Standard MIDI File (.mid, Format 1).
@@ -32,10 +31,15 @@ bool exportMidi(const std::string& path,
 // Import a Standard MIDI File (.mid, Format 0 or 1) into an AKAO Sequence.
 // Channels map 1:1 to sequence tracks.
 // Program changes map GM bank + patch to instruments via the InstrumentModel.
+// `velocities` optionally receives the per-note velocity table (the Impulse Tracker writer's
+// input) and `report` the deterministic import diagnostics; both may be null. The conversion
+// itself lives in midi_import.cpp (docs/143); this signature is the compatibility shim.
 bool importMidi(const std::string& path,
                 codec::akao::Sequence& outSeq,
                 const config::InstrumentModel& model,
-                std::string* error = nullptr);
+                std::string* error = nullptr,
+                edit::NoteVelocities* velocities = nullptr,
+                std::vector<std::string>* report = nullptr);
 
 }  // namespace akseq::midi
 

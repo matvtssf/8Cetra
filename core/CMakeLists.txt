@@ -83,6 +83,7 @@ set(AKSEQ_CORE_SOURCES
   # but the driver registry.
   src/config/instrument_standard.cpp
   src/midi/midi_io.cpp
+  src/midi/midi_import.cpp
   src/sf2/sf2_export.cpp
   src/codec/snes/akao_snes_v1.cpp
   # THE IMPORT-DRIVER SCHEMA: one registry, so a new SNES input driver is added by implementing the

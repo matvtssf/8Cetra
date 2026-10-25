@@ -1,0 +1,551 @@
+// Tests for the target-aware MIDI import pipeline (docs/143).
+// Builds SMF files in memory, writes them to a temp path, and asserts the conversion laws:
+// strict parsing, target-driven velocity, the ramp detector, RPN 0 sensitivity, the sustain
+// pedal, drum-channel routing and GM-definition patch matching.
+
+#include "akseq/config/instrument_model.h"
+#include "akseq/midi/midi_import.h"
+#include "akseq/midi/midi_io.h"
+
+#include <cstdint>
+#include <cstdio>
+#include <filesystem>
+#include <fstream>
+#include <string>
+#include <vector>
+
+namespace fs = std::filesystem;
+
+namespace {
+
+int g_checks = 0;
+int g_failures = 0;
+
+void check(bool cond, const std::string& what) {
+  ++g_checks;
+  if (!cond) {
+    ++g_failures;
+    std::printf("  FAIL: %s\n", what.c_str());
+  }
+}
+
+std::vector<std::uint8_t> vlq(std::uint32_t value) {
+  std::vector<std::uint8_t> out;
+  std::uint32_t buffer = value & 0x7F;
+  while ((value >>= 7) > 0) {
+    buffer <<= 8;
+    buffer |= 0x80;
+    buffer += (value & 0x7F);
+  }
+  while (true) {
+    out.push_back(static_cast<std::uint8_t>(buffer & 0xFF));
+    if ((buffer & 0x80) != 0) {
+      buffer >>= 8;
+    } else {
+      break;
+    }
+  }
+  return out;
+}
+
+// One MTrk under construction: events added in tick order.
+struct TrackBuilder {
+  std::vector<std::uint8_t> bytes;
+  std::uint32_t tick = 0;
+
+  void add(std::uint32_t at, const std::vector<std::uint8_t>& event) {
+    const std::uint32_t delta = at - tick;
+    for (std::uint8_t b : vlq(delta)) bytes.push_back(b);
+    tick = at;
+    bytes.insert(bytes.end(), event.begin(), event.end());
+  }
+  void noteOn(std::uint32_t at, std::uint8_t ch, std::uint8_t key, std::uint8_t vel) {
+    add(at, {static_cast<std::uint8_t>(0x90 | ch), key, vel});
+  }
+  void noteOff(std::uint32_t at, std::uint8_t ch, std::uint8_t key) {
+    add(at, {static_cast<std::uint8_t>(0x80 | ch), key, 64});
+  }
+  void cc(std::uint32_t at, std::uint8_t ch, std::uint8_t controller, std::uint8_t value) {
+    add(at, {static_cast<std::uint8_t>(0xB0 | ch), controller, value});
+  }
+  void pc(std::uint32_t at, std::uint8_t ch, std::uint8_t patch) {
+    add(at, {static_cast<std::uint8_t>(0xC0 | ch), patch});
+  }
+  void bend(std::uint32_t at, std::uint8_t ch, std::uint16_t value) {
+    add(at, {static_cast<std::uint8_t>(0xE0 | ch), static_cast<std::uint8_t>(value & 0x7F),
+             static_cast<std::uint8_t>((value >> 7) & 0x7F)});
+  }
+  void tempo(std::uint32_t at, std::uint32_t usPerBeat) {
+    std::vector<std::uint8_t> event = {0xFF, 0x51, 0x03,
+                                       static_cast<std::uint8_t>((usPerBeat >> 16) & 0xFF),
+                                       static_cast<std::uint8_t>((usPerBeat >> 8) & 0xFF),
+                                       static_cast<std::uint8_t>(usPerBeat & 0xFF)};
+    add(at, event);
+  }
+};
+
+void appendU32(std::vector<std::uint8_t>& out, std::uint32_t v) {
+  out.push_back(static_cast<std::uint8_t>((v >> 24) & 0xFF));
+  out.push_back(static_cast<std::uint8_t>((v >> 16) & 0xFF));
+  out.push_back(static_cast<std::uint8_t>((v >> 8) & 0xFF));
+  out.push_back(static_cast<std::uint8_t>(v & 0xFF));
+}
+
+std::vector<std::uint8_t> assemble(std::uint16_t format, std::uint16_t division,
+                                   const std::vector<std::vector<std::uint8_t>>& tracks) {
+  std::vector<std::uint8_t> out = {'M', 'T', 'h', 'd'};
+  appendU32(out, 6);
+  out.push_back(static_cast<std::uint8_t>(format >> 8));
+  out.push_back(static_cast<std::uint8_t>(format & 0xFF));
+  out.push_back(static_cast<std::uint8_t>((tracks.size() >> 8) & 0xFF));
+  out.push_back(static_cast<std::uint8_t>(tracks.size() & 0xFF));
+  out.push_back(static_cast<std::uint8_t>(division >> 8));
+  out.push_back(static_cast<std::uint8_t>(division & 0xFF));
+  for (const auto& track : tracks) {
+    out.insert(out.end(), {'M', 'T', 'r', 'k'});
+    appendU32(out, static_cast<std::uint32_t>(track.size()));
+    out.insert(out.end(), track.begin(), track.end());
+  }
+  return out;
+}
+
+bool writeBytes(const std::string& path, const std::vector<std::uint8_t>& bytes) {
+  std::ofstream out(path, std::ios::binary);
+  out.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+  return out.good();
+}
+
+// A finished MTrk: the builder's bytes plus the End-of-Track meta.
+std::vector<std::uint8_t> finish(TrackBuilder& b) {
+  b.add(b.tick + 0, {0xFF, 0x2F, 0x00});
+  return b.bytes;
+}
+
+const akseq::codec::akao::Event* findEvent(const akseq::codec::akao::Track& track,
+                                           std::uint8_t opcode,
+                                           akseq::codec::akao::Category category) {
+  for (const auto& e : track.events) {
+    if (e.opcode == opcode && e.category == category) return &e;
+  }
+  return nullptr;
+}
+
+// A note's opcode is (key % 12) * 11 — decorative in the model — so notes are found by category.
+const akseq::codec::akao::Event* findNote(const akseq::codec::akao::Track& track) {
+  for (const auto& e : track.events) {
+    if (e.category == akseq::codec::akao::Category::Note) return &e;
+  }
+  return nullptr;
+}
+
+int countEvents(const akseq::codec::akao::Track& track, std::uint8_t opcode,
+                akseq::codec::akao::Category category) {
+  int n = 0;
+  for (const auto& e : track.events) {
+    if (e.opcode == opcode && e.category == category) ++n;
+  }
+  return n;
+}
+
+struct Fixture {
+  akseq::config::InstrumentNames names;
+  akseq::config::InstrumentModel model;
+
+  Fixture() {
+    using namespace akseq::config;
+    model = modelFromBank(10, names);
+    if (auto* i = const_cast<Instrument*>(model.instrumentForProgram(0))) {
+      i->name = "Grand Piano";
+      i->generalMidiPatch = 0;
+      i->generalMidiBank = 0;
+    }
+    if (auto* i = const_cast<Instrument*>(model.instrumentForProgram(1))) {
+      i->name = "Violin";
+      i->generalMidiPatch = 40;
+      i->generalMidiBank = 0;
+    }
+    if (auto* i = const_cast<Instrument*>(model.instrumentForProgram(2))) {
+      i->name = "Bank 1 Piano";
+      i->generalMidiPatch = 0;
+      i->generalMidiBank = 1;
+    }
+    if (auto* i = const_cast<Instrument*>(model.instrumentForProgram(3))) {
+      i->name = "Kick";
+      i->kind = InstrumentKind::Drum;
+      i->drumNote = 35;
+    }
+    if (auto* i = const_cast<Instrument*>(model.instrumentForProgram(4))) {
+      i->name = "Crash";
+      i->kind = InstrumentKind::Drum;
+      i->drumNote = 49;
+    }
+  }
+};
+
+const char* kTmp = "test_midi_import_tmp.mid";
+
+bool runImport(const std::vector<std::uint8_t>& bytes, akseq::midi::MidiImportResult& result,
+               const std::string& target = "", std::string* error = nullptr) {
+  Fixture fix;
+  if (!writeBytes(kTmp, bytes)) return false;
+  akseq::midi::MidiImportOptions options;
+  options.targetDriverId = target;
+  const bool ok = akseq::midi::importMidiFile(kTmp, fix.model, options, result, error);
+  fs::remove(kTmp);
+  return ok;
+}
+
+// ---------------------------------------------------------------------------
+// The tests
+// ---------------------------------------------------------------------------
+
+void testFormat0MultiChannel() {
+  using namespace akseq::codec::akao;
+  TrackBuilder t;  // events in tick order: the format is a delta-time stream
+  t.pc(0, 0, 0);
+  t.noteOn(0, 0, 60, 100);
+  t.pc(0, 1, 40);           // GM 40 = violin, mapped through the model definition
+  t.noteOn(0, 9, 35, 110);  // channel 10: the kick
+  t.noteOff(24, 9, 35);
+  t.noteOn(24, 1, 67, 90);
+  t.noteOff(48, 0, 60);
+  t.noteOff(96, 1, 67);
+  std::string err;
+  akseq::midi::MidiImportResult result;
+  check(runImport(assemble(0, 48, {finish(t)}), result, "", &err), "format 0 imports: " + err);
+
+  const auto& seq = result.sequence;
+  check(seq.tracks.size() == 3, "three channels become exactly three tracks, got " +
+                                    std::to_string(seq.tracks.size()));
+  check(seq.noteCount == 3, "three notes counted");
+
+  // Track 0: channel 0, piano program, the note.
+  const Event* pc0 = findEvent(seq.tracks[0], 0xA1, Category::Control);
+  check(pc0 != nullptr && pc0->operand == 0, "channel 0 resolves GM 0 to the model's program 0");
+  const Event* note0 = findNote(seq.tracks[0]);
+  check(note0 != nullptr && note0->key == 60 && note0->duration == 48, "note 60 lasts 48 ticks");
+
+  // Track 1: channel 1, violin program from the instrument definition.
+  const Event* pc1 = findEvent(seq.tracks[1], 0xA1, Category::Control);
+  check(pc1 != nullptr && pc1->operand == 1,
+        "channel 1's GM 40 matches the instrument definition (program 1)");
+
+  // Track 2: channel 10 routed to the kick by drum note number.
+  const Event* pc2 = findEvent(seq.tracks[2], 0xA1, Category::Control);
+  check(pc2 != nullptr && pc2->operand == 3, "channel 10's note 35 selects the Kick row");
+  const Event* note2 = findNote(seq.tracks[2]);
+  check(note2 != nullptr && note2->key == 35, "the drum note keeps its kit-piece key");
+
+  // The merged default stamps reverb on note tracks.
+  check(findEvent(seq.tracks[0], 0xC2, Category::Control) != nullptr,
+        "merged default stamps ReverbOn on note tracks");
+  check(findEvent(seq.tracks[0], 0xEA, Category::Control) != nullptr, "and a reverb depth");
+
+  bool hasReport = false;
+  for (const auto& line : result.report) {
+    if (line.find("format 0") != std::string::npos) hasReport = true;
+  }
+  check(hasReport, "the report names the format");
+}
+
+void testFormat2AndSmpteRejected() {
+  TrackBuilder t;
+  t.tempo(0, 500000);
+  t.noteOn(0, 0, 60, 100);
+  t.noteOff(48, 0, 60);
+
+  std::string err;
+  akseq::midi::MidiImportResult result;
+  check(!runImport(assemble(2, 48, {finish(t)}), result, "", &err),
+        "format 2 is rejected, not stacked at tick 0");
+  check(err.find("Format 2") != std::string::npos, "the error names the format: " + err);
+
+  err.clear();
+  check(!runImport(assemble(0, 0xE728, {finish(t)}), result, "", &err),
+        "SMPTE division is rejected, not collapsed to 48 PPQN");
+  check(err.find("SMPTE") != std::string::npos, "the error names SMPTE: " + err);
+}
+
+void testTruncationFails() {
+  std::vector<std::uint8_t> bytes = assemble(0, 48, {{0x00, 0x90, 60, 100}});
+  bytes.resize(bytes.size() - 2);  // cut the event short
+  bytes[12] = 0;
+  bytes[13] = 48;
+  std::string err;
+  akseq::midi::MidiImportResult result;
+  check(!runImport(bytes, result, "", &err), "a truncated file fails");
+  check(err.find("truncated") != std::string::npos || err.find("Truncated") != std::string::npos,
+        "the error says what is wrong: " + err);
+}
+
+void testRmiAccepted() {
+  TrackBuilder t;
+  t.noteOn(0, 0, 60, 100);
+  t.noteOff(48, 0, 60);
+  std::vector<std::uint8_t> midi = assemble(0, 48, {finish(t)});
+  std::vector<std::uint8_t> riff = {'R', 'I', 'F', 'F'};
+  appendU32(riff, static_cast<std::uint32_t>(4 + 8 + midi.size()));
+  riff.insert(riff.end(), {'R', 'M', 'I', 'D'});
+  riff.insert(riff.end(), {'d', 'a', 't', 'a'});
+  appendU32(riff, static_cast<std::uint32_t>(midi.size()));
+  riff.insert(riff.end(), midi.begin(), midi.end());
+
+  std::string err;
+  akseq::midi::MidiImportResult result;
+  check(runImport(riff, result, "", &err), "a RIFF-wrapped .rmi imports: " + err);
+  check(result.sequence.noteCount == 1, "its note arrives");
+}
+
+void testVelocityByTarget() {
+  using namespace akseq::codec::akao;
+  TrackBuilder t;
+  t.noteOn(0, 0, 60, 40);
+  t.noteOff(48, 0, 60);
+
+  // Impulse Tracker: the per-note table, keyed by the note event's offset.
+  akseq::midi::MidiImportResult result;
+  check(runImport(assemble(0, 48, {finish(t)}), result, "it"), "it target imports");
+  check(result.velocities.size() == 1, "the velocity table has one entry");
+  const Event* note = findNote(result.sequence.tracks[0]);
+  check(note != nullptr, "the note exists");
+  check(result.velocities.get(0, note->offset) == 40,
+        "velocity 40 lands in the table at the note's offset");
+  check(findEvent(result.sequence.tracks[0], 0xA8, Category::Control) == nullptr,
+        "no Expression is baked when the target keeps velocity");
+
+  // FF10: the velocity rides the note event, Cue::b's source.
+  result = akseq::midi::MidiImportResult{};
+  check(runImport(assemble(0, 48, {finish(t)}), result, "ffx"), "ffx target imports");
+  const Event* ffxNote = findNote(result.sequence.tracks[0]);
+  check(ffxNote != nullptr && ffxNote->operandBytes == 1 && ffxNote->operand == 40,
+        "velocity 40 rides the FF10 note byte");
+
+  // Merged default: baked into Expression, the sony_seq law 127*(v/127)^2.
+  result = akseq::midi::MidiImportResult{};
+  check(runImport(assemble(0, 48, {finish(t)}), result, ""), "merged default imports");
+  const Event* baked = findEvent(result.sequence.tracks[0], 0xA8, Category::Control);
+  check(baked != nullptr && baked->operand == 13,
+        "velocity 40 bakes Expression 13 (127*(40/127)^2), got " +
+            std::to_string(baked ? baked->operand : -1));
+}
+
+void testRampDetector() {
+  using namespace akseq::codec::akao;
+  TrackBuilder t;
+  t.pc(0, 0, 0);
+  t.noteOn(0, 0, 60, 100);
+  // A one-directional drift: five events, 16 ticks apart, 5 levels each.
+  t.cc(0, 0, 7, 100);
+  t.cc(16, 0, 7, 95);
+  t.cc(32, 0, 7, 90);
+  t.cc(48, 0, 7, 85);
+  t.cc(64, 0, 7, 80);
+  t.noteOff(200, 0, 60);
+  // An isolated jump afterwards: a single value set, not a ramp.
+  t.cc(300, 0, 7, 30);
+
+  akseq::midi::MidiImportResult result;
+  check(runImport(assemble(0, 48, {finish(t)}), result, ""), "the ramp file imports");
+  const auto& track = result.sequence.tracks[0];
+  const Event* set = nullptr;
+  for (const auto& e : track.events) {
+    if (e.opcode == 0xA3 && e.category == Category::Control && e.tick == 0) set = &e;
+  }
+  check(set != nullptr && set->operand == 100, "the ramp starts with a Volume 100 set");
+  const Event* fade = findEvent(track, 0xA9, Category::Control);
+  check(fade != nullptr, "the drift became an ExpressionFade");
+  check(fade != nullptr && fade->raw[0] == 64, "the fade spans 64 ticks");
+  check(fade != nullptr && fade->raw[1] == 80, "the fade lands on 80");
+  check(countEvents(track, 0xA9, Category::Control) == 1, "exactly one fade");
+  const Event* jump = nullptr;
+  for (const auto& e : track.events) {
+    if (e.opcode == 0xA3 && e.category == Category::Control && e.tick == 300) jump = &e;
+  }
+  check(jump != nullptr && jump->operand == 30, "the isolated jump is a single value set");
+
+  // A wobble is not a slide: big steps both ways stay three sets, no fade.
+  TrackBuilder w;
+  w.pc(0, 0, 0);
+  w.noteOn(0, 0, 60, 100);
+  w.cc(0, 0, 7, 100);
+  w.cc(10, 0, 7, 30);
+  w.cc(20, 0, 7, 100);
+  w.noteOff(64, 0, 60);
+  result = akseq::midi::MidiImportResult{};
+  check(runImport(assemble(0, 48, {finish(w)}), result, ""), "the wobble file imports");
+  check(findEvent(result.sequence.tracks[0], 0xA9, Category::Control) == nullptr,
+        "a wobble never becomes a ramp");
+  check(countEvents(result.sequence.tracks[0], 0xA3, Category::Control) == 3,
+        "the wobble is three sets");
+
+  // Native targets get 1:1 translation: every change is a set, never a fade.
+  TrackBuilder o;
+  o.pc(0, 0, 0);
+  o.noteOn(0, 0, 60, 100);
+  o.cc(0, 0, 7, 100);
+  o.cc(16, 0, 7, 95);
+  o.cc(32, 0, 7, 90);
+  o.noteOff(64, 0, 60);
+  result = akseq::midi::MidiImportResult{};
+  check(runImport(assemble(0, 48, {finish(o)}), result, "ffx"), "the 1:1 file imports");
+  check(countEvents(result.sequence.tracks[0], 0xA3, Category::Control) == 3,
+        "ffx gets every volume change as a set");
+  check(findEvent(result.sequence.tracks[0], 0xA9, Category::Control) == nullptr,
+        "ffx never gets fades");
+}
+
+void testRpnSensitivity() {
+  using namespace akseq::codec::akao;
+  // RPN 0, coarse 12: a half-range bend is 6 semitones.
+  TrackBuilder t;
+  t.pc(0, 0, 0);
+  t.noteOn(0, 0, 60, 100);
+  t.cc(0, 0, 101, 0);
+  t.cc(0, 0, 100, 0);
+  t.cc(0, 0, 6, 12);
+  t.bend(16, 0, 8192 + 4096);
+  t.noteOff(200, 0, 60);
+  akseq::midi::MidiImportResult result;
+  check(runImport(assemble(0, 48, {finish(t)}), result, ""), "the RPN file imports");
+  const Event* slide = findEvent(result.sequence.tracks[0], 0xA4, Category::Control);
+  check(slide != nullptr, "the bend became a PitchSlide");
+  check(slide != nullptr && slide->raw[0] == 1, "the slide is instantaneous");
+  check(slide != nullptr && static_cast<std::int8_t>(slide->raw[1]) == 6,
+        "RPN 0 coarse 12 makes a half-range bend 6 semitones, got " +
+            std::to_string(slide ? static_cast<int>(static_cast<std::int8_t>(slide->raw[1])) : -99));
+
+  // GM's own default: the same bend without RPN is 1 semitone.
+  TrackBuilder d;
+  d.pc(0, 0, 0);
+  d.noteOn(0, 0, 60, 100);
+  d.bend(16, 0, 8192 + 4096);
+  d.noteOff(200, 0, 60);
+  result = akseq::midi::MidiImportResult{};
+  check(runImport(assemble(0, 48, {finish(d)}), result, ""), "the default-sensitivity file imports");
+  const Event* defaultSlide = findEvent(result.sequence.tracks[0], 0xA4, Category::Control);
+  check(defaultSlide != nullptr && static_cast<std::int8_t>(defaultSlide->raw[1]) == 1,
+        "GM's 2-semitone default makes the same bend 1 semitone");
+
+  // A bend with nothing sounding is applied at the next note onset.
+  TrackBuilder h;
+  h.pc(0, 0, 0);
+  h.cc(0, 0, 101, 0);
+  h.cc(0, 0, 100, 0);
+  h.cc(0, 0, 6, 12);
+  h.bend(0, 0, 8192 + 4096);
+  h.noteOn(48, 0, 60, 100);
+  h.noteOff(200, 0, 60);
+  result = akseq::midi::MidiImportResult{};
+  check(runImport(assemble(0, 48, {finish(h)}), result, ""), "the held-bend file imports");
+  const Event* held = findEvent(result.sequence.tracks[0], 0xA4, Category::Control);
+  check(held != nullptr && held->tick == 48 && static_cast<std::int8_t>(held->raw[1]) == 6,
+        "a bend held before a note-on plays the note bent");
+}
+
+void testSustainPedal() {
+  using namespace akseq::codec::akao;
+  TrackBuilder t;
+  t.pc(0, 0, 0);
+  t.noteOn(0, 0, 60, 100);
+  t.cc(24, 0, 64, 127);
+  t.noteOff(48, 0, 60);   // the key lifts, the pedal holds
+  t.cc(96, 0, 64, 0);     // the pedal lifts: the note closes here
+  akseq::midi::MidiImportResult result;
+  check(runImport(assemble(0, 48, {finish(t)}), result, ""), "the sustain file imports");
+  const Event* note = findNote(result.sequence.tracks[0]);
+  check(note != nullptr && note->duration == 96,
+        "the pedal holds the note to the pedal release, got duration " +
+            std::to_string(note ? note->duration : -1));
+
+  // Without the pedal the same file gives the plain key-off.
+  TrackBuilder p;
+  p.pc(0, 0, 0);
+  p.noteOn(0, 0, 60, 100);
+  p.noteOff(48, 0, 60);
+  result = akseq::midi::MidiImportResult{};
+  check(runImport(assemble(0, 48, {finish(p)}), result, ""), "the plain file imports");
+  const Event* plain = findNote(result.sequence.tracks[0]);
+  check(plain != nullptr && plain->duration == 48, "without the pedal the key-off ends the note");
+}
+
+void testBankSelectAndTrimming() {
+  using namespace akseq::codec::akao;
+  TrackBuilder t;
+  t.cc(0, 0, 0, 1);  // bank MSB 1
+  t.cc(0, 0, 32, 0); // bank LSB (kept, the match is by MSB)
+  t.pc(0, 0, 0);     // GM 0 on bank 1 = the model's Bank 1 Piano
+  t.noteOn(0, 0, 60, 100);
+  t.noteOff(48, 0, 60);
+  TrackBuilder u;
+  u.pc(0, 1, 40);
+  u.noteOn(0, 1, 67, 100);
+  u.noteOff(48, 1, 67);
+  akseq::midi::MidiImportResult result;
+  check(runImport(assemble(1, 48, {finish(t), finish(u)}), result, ""), "the bank file imports");
+  check(result.sequence.tracks.size() == 2,
+        "two channels give two tracks — empty tracks are trimmed away entirely, got " +
+            std::to_string(result.sequence.tracks.size()));
+  const Event* pc = findEvent(result.sequence.tracks[0], 0xA1, Category::Control);
+  check(pc != nullptr && pc->operand == 2,
+        "bank MSB 1 + patch 0 matches the bank-1 instrument definition, got " +
+            std::to_string(pc ? pc->operand : -1));
+}
+
+void testPolyphonyAndStealing() {
+  using namespace akseq::codec::akao;
+  TrackBuilder t;
+  t.pc(0, 0, 0);
+  t.noteOn(0, 0, 60, 100);
+  t.noteOn(0, 0, 64, 100);
+  t.noteOn(0, 0, 67, 100);
+  t.noteOff(48, 0, 60);
+  t.noteOff(48, 0, 64);
+  t.noteOff(48, 0, 67);
+  akseq::midi::MidiImportResult result;
+  check(runImport(assemble(0, 48, {finish(t)}), result, ""), "the chord imports");
+  check(result.sequence.tracks.size() == 3, "a three-note chord splits into three tracks");
+}
+
+void testOldApiShim() {
+  Fixture fix;
+  TrackBuilder t;
+  t.tempo(0, 500000);
+  t.noteOn(0, 0, 60, 100);
+  t.noteOff(48, 0, 60);
+  check(writeBytes(kTmp, assemble(0, 48, {finish(t)})), "temp file written");
+  akseq::codec::akao::Sequence seq;
+  std::string err;
+  akseq::edit::NoteVelocities velocities;
+  std::vector<std::string> report;
+  const bool ok = akseq::midi::importMidi(kTmp, seq, fix.model, &err, &velocities, &report);
+  fs::remove(kTmp);
+  check(ok, "the old importMidi signature still works: " + err);
+  check(seq.noteCount == 1, "and imports the note");
+  check(!report.empty(), "and hands back the report");
+}
+
+}  // namespace
+
+int main() {
+  try {
+    testFormat0MultiChannel();
+    testFormat2AndSmpteRejected();
+    testTruncationFails();
+    testRmiAccepted();
+    testVelocityByTarget();
+    testRampDetector();
+    testRpnSensitivity();
+    testSustainPedal();
+    testBankSelectAndTrimming();
+    testPolyphonyAndStealing();
+    testOldApiShim();
+  } catch (const std::exception& e) {
+    std::printf("THREW std::exception: %s\n", e.what());
+    return 2;
+  } catch (...) {
+    std::printf("THREW a non-standard exception\n");
+    return 3;
+  }
+  std::printf("midi_import: %d checks, %d failures\n", g_checks, g_failures);
+  return g_failures == 0 ? 0 : 1;
+}

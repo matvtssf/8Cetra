@@ -393,9 +393,10 @@ void testPolyphonySplitting() {
   bool importOk = importMidi(tmpMidi, imported, model, &err);
   check(importOk, "importMidi with chord succeeded");
 
-  // Verify that the chord was split across multiple tracks (up to 24)
-  // Track 0 should have 1 note, and additional tracks should have the remaining notes
-  check(imported.tracks.size() >= 18, "additional tracks allocated for chord voices (up to 24)");
+  // The chord is split across one track per sounding voice. The import used to keep a floor of
+  // sixteen tracks (one per MIDI channel) whether or not they carried anything; docs/143 trims
+  // empty tracks away entirely, so three voices are exactly three tracks.
+  check(imported.tracks.size() >= 3, "additional tracks allocated for chord voices");
 
   int totalNotesImported = 0;
   bool foundC = false, foundE = false, foundG = false;

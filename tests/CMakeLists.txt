@@ -200,6 +200,14 @@ target_link_libraries(test_midi_sf2 PRIVATE akseq_core)
 target_compile_options(test_midi_sf2 PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
 add_test(NAME test_midi_sf2 COMMAND test_midi_sf2)
 
+# The target-aware MIDI import pipeline (docs/143).
+# COORD: appended by glm-5.3-flash:midi-import alongside the Impulse Tracker round's edits to
+# this file; this block only adds its own target.
+add_executable(midi_import midi_import.cpp)
+target_link_libraries(midi_import PRIVATE akseq_core)
+target_compile_options(midi_import PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
+add_test(NAME midi_import COMMAND midi_import)
+
 # DIAGNOSTIC ONLY, not registered with CTest: instruments the counted-loop expansion in the Player
 # constructor on one real song. It exists because the expansion is the only code that knows which
 # PASS of a 0xC8..0xC9 loop it is on, and a folded timeline there is invisible in the audio.

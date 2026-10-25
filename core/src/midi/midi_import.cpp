@@ -1,0 +1,1107 @@
+// Akao Sequencer — Standard MIDI File (SMF) import, the target-aware pipeline.
+// docs/143: strict parser, target-driven velocity, ramp detection for the merged mode,
+// pitch bend through the sony_seq_import A4+D8 law, GM drum-channel routing.
+
+#include "akseq/midi/midi_import.h"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <fstream>
+#include <map>
+#include <sstream>
+
+namespace akseq::midi {
+namespace {
+
+using codec::akao::Category;
+using codec::akao::Event;
+using codec::akao::kMaxModelTracks;
+using codec::akao::kPpqn;
+using codec::akao::Sequence;
+using codec::akao::Track;
+
+// ---------------------------------------------------------------------------
+// Laws shared with the rest of the codebase (duplicated deliberately and small:
+// the V1_0 tempo law lives in midi_io.cpp, the velocity law in sony_seq_import.cpp).
+// ---------------------------------------------------------------------------
+
+constexpr double kFreqV1 = 0x43D1;
+constexpr double kClockPer8 = 33868800.0 / 8.0;
+
+std::uint16_t bpmToAkaoPeriod(double bpm, std::int32_t ppqn) {
+  if (bpm <= 0.0) return 25800;
+  const double period = (bpm * ppqn * 65536.0 * (kFreqV1 / kClockPer8)) / 60.0;
+  return static_cast<std::uint16_t>(
+      std::clamp<int>(static_cast<int>(std::lround(period)), 1, 65535));
+}
+
+// The ramp detector's law (docs/143 §4). A "run" is a sustained one-directional drift: the
+// neighbours are close in time and step, the run has enough events and span to be a gesture, and
+// every nonzero step moves the same way (a wobble is not a slide).
+constexpr std::int32_t kRampGapTicks = 48;   // one beat at 48 PPQN
+constexpr int kRampMaxStep = 24;             // levels per event
+constexpr std::size_t kRampMinEvents = 3;
+constexpr std::int32_t kRampMinSpan = 6;
+constexpr double kBendSkipCents = 5.0;       // below the D8 grid
+constexpr double kDefaultBendSemitones = 2.0;
+constexpr int kDrumChannel = 9;              // "channel 10" in every MIDI document
+
+// ---------------------------------------------------------------------------
+// The SMF parser. Everything structural that the old importer tolerated into silence is an
+// error here: a partial import must never report success.
+// ---------------------------------------------------------------------------
+
+enum class EvKind : std::uint8_t { NoteOn, NoteOff, Control, Program, Bend };
+
+struct RawEvent {
+  std::int32_t tick = 0;
+  EvKind kind = EvKind::NoteOn;
+  std::uint8_t ch = 0;
+  std::uint8_t a = 0;  // key / cc number / patch / bend LSB
+  std::uint8_t b = 0;  // velocity / cc value / bend MSB
+};
+
+struct TempoChange {
+  std::int32_t tick = 0;
+  std::uint32_t usPerBeat = 500000;
+};
+
+struct ParsedFile {
+  std::uint16_t format = 0;
+  std::uint16_t division = 48;
+  std::vector<RawEvent> events;  // stable-sorted by tick
+  std::vector<TempoChange> tempos;
+  std::string songName;
+};
+
+bool readVLQ(const std::uint8_t* data, std::size_t size, std::size_t& pos, std::uint32_t& out) {
+  out = 0;
+  for (int i = 0; i < 4; ++i) {
+    if (pos >= size) return false;
+    const std::uint8_t b = data[pos++];
+    out = (out << 7) | (b & 0x7F);
+    if ((b & 0x80) == 0) return true;
+  }
+  return true;
+}
+
+bool parseSmf(const std::vector<std::uint8_t>& data, ParsedFile& out, std::string* error) {
+  auto fail = [error](const std::string& what) {
+    if (error != nullptr) *error = what;
+    return false;
+  };
+
+  std::size_t pos = 0;
+  // RIFF-wrapped RMID (.rmi): the MIDI data starts at the MThd signature past the RIFF header.
+  if (data.size() >= 4 && data[0] == 'R' && data[1] == 'I' && data[2] == 'F' && data[3] == 'F') {
+    bool found = false;
+    const std::size_t scanEnd = std::min<std::size_t>(data.size(), 1024);
+    for (std::size_t i = 4; i + 4 <= scanEnd; ++i) {
+      if (data[i] == 'M' && data[i + 1] == 'T' && data[i + 2] == 'h' && data[i + 3] == 'd') {
+        pos = i;
+        found = true;
+        break;
+      }
+    }
+    if (!found) return fail("RIFF container carries no MThd chunk: not a MIDI file");
+  }
+
+  if (data.size() < pos + 14 || data[pos] != 'M' || data[pos + 1] != 'T' || data[pos + 2] != 'h' ||
+      data[pos + 3] != 'd') {
+    return fail("Not a valid MIDI file (missing MThd header)");
+  }
+  const std::uint32_t headerLen = (static_cast<std::uint32_t>(data[pos + 4]) << 24) |
+                                  (static_cast<std::uint32_t>(data[pos + 5]) << 16) |
+                                  (static_cast<std::uint32_t>(data[pos + 6]) << 8) |
+                                  static_cast<std::uint32_t>(data[pos + 7]);
+  if (headerLen < 6) return fail("MThd chunk is shorter than the six bytes every SMF must have");
+  out.format = static_cast<std::uint16_t>((data[pos + 8] << 8) | data[pos + 9]);
+  const std::uint16_t numTracks = static_cast<std::uint16_t>((data[pos + 10] << 8) | data[pos + 11]);
+  const std::uint16_t division = static_cast<std::uint16_t>((data[pos + 12] << 8) | data[pos + 13]);
+  pos += 8 + headerLen;
+
+  if (out.format == 2) {
+    return fail("Format 2 MIDI files are a collection of independent sequences, not one song; "
+                "8Cetra does not stack them on top of each other");
+  }
+  if ((division & 0x8000) != 0) {
+    return fail("SMPTE-timed MIDI file (division has the high bit): its ticks are timecode "
+                "frames, not quarter-note divisions, and importing it at 48 PPQN would play it "
+                "at the wrong speed");
+  }
+  if (division == 0) return fail("MIDI file declares a zero time division");
+  out.division = division;
+  // The model runs at 48 PPQN whatever the file says; every tick below is rescaled.
+  const double tickScale = static_cast<double>(kPpqn) / static_cast<double>(division);
+
+  std::size_t tracksFound = 0;
+  while (pos + 8 <= data.size()) {
+    const std::uint32_t chunkLen = (static_cast<std::uint32_t>(data[pos + 4]) << 24) |
+                                   (static_cast<std::uint32_t>(data[pos + 5]) << 16) |
+                                   (static_cast<std::uint32_t>(data[pos + 6]) << 8) |
+                                   static_cast<std::uint32_t>(data[pos + 7]);
+    const bool isTrack = data[pos] == 'M' && data[pos + 1] == 'T' && data[pos + 2] == 'r' &&
+                         data[pos + 3] == 'k';
+    pos += 8;
+    if (pos + chunkLen > data.size()) {
+      return fail("MIDI file is truncated: the chunk at byte " + std::to_string(pos - 8) +
+                  " declares " + std::to_string(chunkLen) + " bytes but the file ends early");
+    }
+    const std::size_t trackEnd = pos + chunkLen;
+    if (!isTrack) {
+      pos = trackEnd;  // an unknown chunk is skipped whole, never interpreted
+      continue;
+    }
+    ++tracksFound;
+
+    std::uint32_t currentTick = 0;
+    std::uint8_t runningStatus = 0;
+    while (pos < trackEnd) {
+      std::uint32_t delta = 0;
+      if (!readVLQ(data.data(), trackEnd, pos, delta)) {
+        return fail("Truncated VLQ delta-time in MTrk chunk " + std::to_string(tracksFound - 1));
+      }
+      currentTick += delta;
+      const std::int32_t tick = static_cast<std::int32_t>(std::lround(static_cast<double>(currentTick) * tickScale));
+      if (pos >= trackEnd) {
+        return fail("MTrk chunk " + std::to_string(tracksFound - 1) +
+                    " ends after a delta-time with no event");
+      }
+      std::uint8_t status = data[pos];
+      if ((status & 0x80) != 0) {
+        runningStatus = status;
+        ++pos;
+      } else {
+        if (runningStatus == 0) {
+          return fail("MIDI data byte with no running status in MTrk chunk " +
+                      std::to_string(tracksFound - 1));
+        }
+        status = runningStatus;
+      }
+
+      if (status == 0xFF) {
+        if (pos >= trackEnd) return fail("Truncated meta event");
+        const std::uint8_t metaType = data[pos++];
+        std::uint32_t metaLen = 0;
+        if (!readVLQ(data.data(), trackEnd, pos, metaLen) || pos + metaLen > trackEnd) {
+          return fail("Truncated meta event in MTrk chunk " + std::to_string(tracksFound - 1));
+        }
+        if (metaType == 0x51 && metaLen == 3) {
+          TempoChange tempo;
+          tempo.tick = tick;
+          tempo.usPerBeat = (static_cast<std::uint32_t>(data[pos]) << 16) |
+                            (static_cast<std::uint32_t>(data[pos + 1]) << 8) | data[pos + 2];
+          if (tempo.usPerBeat > 0) out.tempos.push_back(tempo);
+        } else if (metaType == 0x03 && out.songName.empty() && metaLen > 0) {
+          out.songName.assign(reinterpret_cast<const char*>(data.data() + pos), metaLen);
+        } else if (metaType == 0x2F) {
+          pos = trackEnd;
+          break;
+        }
+        pos += metaLen;
+        continue;
+      }
+
+      if (status == 0xF0 || status == 0xF7) {
+        std::uint32_t sysexLen = 0;
+        if (!readVLQ(data.data(), trackEnd, pos, sysexLen) || pos + sysexLen > trackEnd) {
+          return fail("Truncated SysEx event in MTrk chunk " + std::to_string(tracksFound - 1));
+        }
+        pos += sysexLen;
+        continue;
+      }
+      if (status >= 0xF0) {
+        // System common (F1/F2/F3 carry 1/2/1 data bytes; the rest carry none in a file).
+        static constexpr int kSystemBytes[16] = {1, 2, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+        const int extra = kSystemBytes[status & 0x0F];
+        if (pos + extra > trackEnd) return fail("Truncated system event");
+        pos += static_cast<std::size_t>(extra);
+        continue;
+      }
+
+      const std::uint8_t type = status & 0xF0;
+      const std::uint8_t ch = status & 0x0F;
+      const int dataBytes = (type == 0xC0 || type == 0xD0) ? 1 : 2;
+      if (pos + dataBytes > trackEnd) {
+        return fail("Truncated channel event in MTrk chunk " + std::to_string(tracksFound - 1));
+      }
+
+      RawEvent ev;
+      ev.tick = tick;
+      ev.ch = ch;
+      ev.a = data[pos];
+      ev.b = dataBytes > 1 ? data[pos + 1] : 0;
+      pos += static_cast<std::size_t>(dataBytes);
+
+      if (type == 0x80) {
+        ev.kind = EvKind::NoteOff;
+      } else if (type == 0x90) {
+        ev.kind = ev.b == 0 ? EvKind::NoteOff : EvKind::NoteOn;  // velocity 0 IS a note-off
+      } else if (type == 0xB0) {
+        ev.kind = EvKind::Control;
+      } else if (type == 0xC0) {
+        ev.kind = EvKind::Program;
+      } else if (type == 0xE0) {
+        ev.kind = EvKind::Bend;
+      } else {
+        continue;  // aftertouch (A0/D0): parsed past, not modelled
+      }
+      out.events.push_back(ev);
+    }
+    pos = trackEnd;
+  }
+
+  if (tracksFound == 0) return fail("MIDI file declares tracks but carries no MTrk chunk");
+  if (tracksFound < numTracks) {
+    return fail("MIDI file declares " + std::to_string(numTracks) + " tracks but carries " +
+                std::to_string(tracksFound));
+  }
+
+  std::stable_sort(out.events.begin(), out.events.end(),
+                   [](const RawEvent& a, const RawEvent& b) { return a.tick < b.tick; });
+  return true;
+}
+
+// ---------------------------------------------------------------------------
+// The level streams: the ramp detector (docs/143 §4).
+// ---------------------------------------------------------------------------
+
+struct LevelChange {
+  std::int32_t tick = 0;
+  int value = 0;      // a set's new level, a fade's target
+  bool fade = false;  // true: glide from the level in force to `value` over `length` ticks
+  int length = 0;     // fade only, 1..255 (the length byte saturates at 255)
+};
+
+struct LevelStats {
+  int collapses = 0;  // consecutive equal values collapsed before detection
+  int ramps = 0;
+  int sets = 0;
+  int fades = 0;
+};
+
+// One linear glide of at most 255 ticks: the length byte cannot say more, so a longer ramp is
+// chained segments with linearly interpolated landing values.
+void emitFade(std::vector<LevelChange>& out, std::int32_t t0, int v0, std::int32_t t1, int v1,
+              LevelStats& stats) {
+  const std::int32_t total = std::max<std::int32_t>(t1 - t0, 1);
+  std::int32_t done = 0;
+  while (done < total) {
+    const std::int32_t len = std::min<std::int32_t>(total - done, 255);
+    LevelChange change;
+    change.tick = t0 + done;
+    change.value = std::clamp(v0 + (v1 - v0) * (done + len) / total, 0, 127);
+    change.fade = true;
+    change.length = static_cast<int>(len);
+    out.push_back(change);
+    ++stats.fades;
+    done += len;
+  }
+}
+
+void buildLevels(const std::vector<std::pair<std::int32_t, int>>& stream, bool allowFades,
+                 std::vector<LevelChange>& out, LevelStats& stats) {
+  if (stream.empty()) return;
+  // Consecutive equal values collapse first: DAW-rendered automation repeats its level a lot.
+  // A→B→A stays three real changes; per-track redundancy is decided at fan-out.
+  std::vector<std::pair<std::int32_t, int>> pts;
+  for (const auto& point : stream) {
+    if (!pts.empty() && point.second == pts.back().second) {
+      ++stats.collapses;
+      continue;
+    }
+    pts.push_back(point);
+  }
+
+  std::size_t i = 0;
+  while (i < pts.size()) {
+    if (allowFades) {
+      std::size_t j = i;
+      int direction = 0;
+      bool directionFlip = false;
+      while (j + 1 < pts.size() && pts[j + 1].first - pts[j].first <= kRampGapTicks &&
+             std::abs(pts[j + 1].second - pts[j].second) <= kRampMaxStep) {
+        const int step = pts[j + 1].second - pts[j].second;
+        if (step != 0) {
+          if (direction == 0) direction = step > 0 ? 1 : -1;
+          if ((step > 0 ? 1 : -1) != direction) directionFlip = true;
+        }
+        ++j;
+      }
+      const bool isRun = (j - i + 1) >= kRampMinEvents &&
+                         (pts[j].first - pts[i].first) >= kRampMinSpan &&
+                         pts[j].second != pts[i].second && !directionFlip;
+      if (isRun) {
+        LevelChange set;
+        set.tick = pts[i].first;
+        set.value = pts[i].second;
+        out.push_back(set);
+        ++stats.sets;
+        emitFade(out, pts[i].first, pts[i].second, pts[j].first, pts[j].second, stats);
+        ++stats.ramps;
+        i = j + 1;
+        continue;
+      }
+    }
+    LevelChange set;
+    set.tick = pts[i].first;
+    set.value = pts[i].second;
+    out.push_back(set);
+    ++stats.sets;
+    ++i;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// The pitch bend law (sony_seq_import.cpp's, in its standalone shape): each gesture becomes an
+// instant A4 whole-semitone step (RELATIVE to the step already in force) plus an ABSOLUTE D8
+// residual, chosen together so the pair lands closest to the gesture's cents on the player's
+// grid (D8 moves raw * 1.5 / 16 semitones per unit, about 9.4 cents).
+// ---------------------------------------------------------------------------
+
+void emitBend(std::vector<Event>& events, std::int32_t tick, double cents, int& emittedStep,
+              int& emittedRaw) {
+  int bestStep = emittedStep;
+  int bestRaw = emittedRaw;
+  double bestError = 1e9;
+  const int centerStep = static_cast<int>(std::lround(cents / 100.0));
+  for (int step = std::max(centerStep - 1, -127); step <= std::min(centerStep + 1, 127); ++step) {
+    const double residual = cents - static_cast<double>(step) * 100.0;
+    for (int raw = -127; raw <= 127; ++raw) {
+      const double applied = static_cast<double>(std::llround(static_cast<double>(raw) * 1.5)) /
+                             16.0 * 100.0;
+      const double err = std::abs(residual - applied);
+      if (err < bestError) {
+        bestError = err;
+        bestStep = step;
+        bestRaw = raw;
+      }
+    }
+  }
+  if (bestStep != emittedStep) {
+    Event slide;
+    slide.tick = tick;
+    slide.opcode = 0xA4;
+    slide.category = Category::Control;
+    slide.mnemonic = "PitchSlide";
+    slide.operandBytes = 2;
+    slide.raw[0] = 1;  // instantaneous: the bend is a step, not a glide
+    slide.raw[1] = static_cast<std::uint8_t>(
+        static_cast<std::int8_t>(std::clamp(bestStep - emittedStep, -127, 127)));
+    slide.operand = 1;
+    events.push_back(slide);
+    emittedStep = bestStep;
+  }
+  if (bestRaw != emittedRaw) {
+    Event tuning;
+    tuning.tick = tick;
+    tuning.opcode = 0xD8;
+    tuning.category = Category::Control;
+    tuning.mnemonic = "Tuning";
+    tuning.operandBytes = 1;
+    tuning.raw[0] = static_cast<std::uint8_t>(static_cast<std::int8_t>(bestRaw));
+    tuning.operand = bestRaw;
+    events.push_back(tuning);
+    emittedRaw = bestRaw;
+  }
+}
+
+Event makeControl(std::int32_t tick, std::uint8_t opcode, const char* mnemonic,
+                  std::initializer_list<std::uint8_t> raw, int operand = 0) {
+  Event ev;
+  ev.tick = tick;
+  ev.opcode = opcode;
+  ev.category = Category::Control;
+  ev.mnemonic = mnemonic;
+  int i = 0;
+  for (std::uint8_t b : raw) ev.raw[static_cast<std::size_t>(i++)] = b;
+  if (i > 0) {
+    ev.operandBytes = static_cast<std::uint8_t>(i);
+    ev.operand = operand;
+  }
+  return ev;
+}
+
+// Controls before notes at the same tick: a program change, a level or a bend that lands on a
+// note's own tick shapes that note. Among controls the push order (stable) decides.
+int eventRank(const Event& e) { return e.category == Category::Note ? 1 : 0; }
+
+// ---------------------------------------------------------------------------
+// The conversion.
+// ---------------------------------------------------------------------------
+
+struct SoundingNote {
+  int track = 0;
+  int key = 0;
+  std::int32_t startTick = 0;
+  bool sustained = false;
+};
+
+struct ChannelState {
+  int bankMsb = 0;
+  int bankLsb = 0;
+  int program = 0;               // resolved through the model's GM definitions
+  bool programKnown = false;
+  double bendSemitones = kDefaultBendSemitones;  // GM's own default, overridable by RPN 0
+  int bendValue = 8192;
+  int rpnMsb = -1;               // the RPN number being selected, CC 101/100
+  int rpnLsb = -1;
+  int rpnValue = -1;             // MSB<<7 | LSB of the selected RPN, -1 = none/null
+  bool rpnUsed = false;          // RPN 0 actually set a sensitivity
+  bool sustain = false;
+  int bendCoarse = 0;
+  int bendFine = 0;
+  std::vector<int> tracks;       // allocated track indices, in allocation order
+  std::vector<SoundingNote> sounding;
+  std::map<int, std::vector<std::pair<std::int32_t, int>>> ccStream;  // CC 7/10/11
+  bool receivedLevel[128] = {};
+};
+
+struct ImportStats {
+  int notes = 0;
+  int drumNotes = 0;
+  int drumMisses = 0;
+  int ignoredDrumPCs = 0;
+  int patchMatches = 0;
+  int patchTotal = 0;
+  int bendsCarried = 0;
+  int bendsDropped = 0;
+  int rpnChannels = 0;
+  int sustained = 0;
+  int flushed = 0;
+  int stolen = 0;
+  int droppedCC[128] = {};
+  int collapsed = 0;
+  int redundant = 0;
+  int ramps = 0;
+  int sets = 0;
+  int fades = 0;
+  int pcEvents = 0;
+};
+
+}  // namespace
+
+bool importMidiFile(const std::string& path, const config::InstrumentModel& model,
+                    const MidiImportOptions& options, MidiImportResult& out, std::string* error) {
+  auto fail = [error](const std::string& what) {
+    if (error != nullptr) *error = what;
+    return false;
+  };
+
+  std::ifstream in(path, std::ios::binary);
+  if (!in) return fail("Failed to open MIDI file: " + path);
+  std::vector<std::uint8_t> data((std::istreambuf_iterator<char>(in)),
+                                 std::istreambuf_iterator<char>());
+
+  ParsedFile parsed;
+  if (!parseSmf(data, parsed, error)) return false;
+
+  const std::string& target = options.targetDriverId;
+  const bool nativeVelocity = target == "ffx" || target == "it";
+  const bool oneToOne = nativeVelocity;
+  const bool keepReverb = !nativeVelocity;
+
+  Sequence& seq = out.sequence;
+  seq = Sequence{};
+  seq.ppqn = kPpqn;
+  seq.reverbType = target == "it" ? 0 : 1;
+  seq.tracks.resize(kMaxModelTracks);
+
+  int defaultPiano = 0;
+  if (const auto* inst = model.instrumentForGm(0, 0)) defaultPiano = inst->program;
+
+  std::vector<ChannelState> channels(16);
+  for (auto& ch : channels) ch.program = defaultPiano;
+
+  // Per-track conversion state, indexed by track. -1 means "never set" for the levels.
+  std::vector<std::vector<Event>> trackEvents(kMaxModelTracks);
+  std::vector<std::vector<int>> trackVelocities(kMaxModelTracks);
+  std::vector<int> lastVolume(kMaxModelTracks, -1);
+  std::vector<int> lastExpression(kMaxModelTracks, -1);
+  std::vector<int> lastPan(kMaxModelTracks, -1);
+  std::vector<int> lastProgram(kMaxModelTracks, -1);
+  std::vector<int> lastBendStep(kMaxModelTracks, 0);
+  std::vector<int> lastBendRaw(kMaxModelTracks, 0);
+  std::vector<int> lastReverbDepth(kMaxModelTracks, -1);
+  std::vector<int> trackChannel(kMaxModelTracks, -1);
+  std::vector<bool> trackUsed(kMaxModelTracks, false);
+  int totalTracks = 0;
+  ImportStats stats;
+
+  auto setLevelAt = [&](int track, std::int32_t tick, std::uint8_t opcode, int value) {
+    int& last = opcode == 0xA3   ? lastVolume[static_cast<std::size_t>(track)]
+                : opcode == 0xA8 ? lastExpression[static_cast<std::size_t>(track)]
+                                 : lastPan[static_cast<std::size_t>(track)];
+    if (value == last) return;
+    const char* mnemonic = opcode == 0xA3 ? "Volume" : opcode == 0xA8 ? "Expression" : "Pan";
+    trackEvents[static_cast<std::size_t>(track)].push_back(
+        makeControl(tick, opcode, mnemonic, {static_cast<std::uint8_t>(value)}, value));
+    last = value;
+  };
+
+  auto closeNote = [&](int track, std::int32_t startTick, std::int32_t endTick) {
+    for (Event& e : trackEvents[static_cast<std::size_t>(track)]) {
+      if (e.category == Category::Note && e.tick == startTick && e.duration == 0) {
+        e.duration = std::max<std::int32_t>(endTick - startTick, 1);
+        e.deltaTime = e.duration;
+        break;
+      }
+    }
+  };
+
+  auto allocateTrack = [&](ChannelState& ch, std::int32_t tick) -> int {
+    // A channel's first track takes the channel's own index when it can (the old importer's
+    // track == channel identity), then the lowest free slot.
+    const int channelIndex = static_cast<int>(&ch - channels.data());
+    int track = -1;
+    if (channelIndex < kMaxModelTracks && !trackUsed[static_cast<std::size_t>(channelIndex)]) {
+      track = channelIndex;
+    } else {
+      for (int candidate = 0; candidate < kMaxModelTracks; ++candidate) {
+        if (!trackUsed[static_cast<std::size_t>(candidate)]) {
+          track = candidate;
+          break;
+        }
+      }
+    }
+    if (track == -1) return -1;
+    trackUsed[static_cast<std::size_t>(track)] = true;
+    totalTracks = std::max(totalTracks, track + 1);
+    ch.tracks.push_back(track);
+    trackChannel[static_cast<std::size_t>(track)] = channelIndex;
+    // Inherit the channel's state: a track born mid-song plays the program and the levels in
+    // force, not the file's defaults.
+    if (ch.programKnown) {
+      trackEvents[static_cast<std::size_t>(track)].push_back(
+          makeControl(tick, 0xA1, "ProgramChange", {static_cast<std::uint8_t>(ch.program & 0xFF)},
+                      ch.program));
+      lastProgram[static_cast<std::size_t>(track)] = ch.program;
+    }
+    if (ch.receivedLevel[7]) setLevelAt(track, tick, 0xA3, 100);
+    if (ch.receivedLevel[11]) setLevelAt(track, tick, 0xA8, 127);
+    if (ch.receivedLevel[10]) setLevelAt(track, tick, 0xAA, 64);
+    return track;
+  };
+
+  auto resolveProgram = [&](ChannelState& ch, int patch) {
+    ++stats.patchTotal;
+    if (const auto* inst = model.instrumentForGm(ch.bankMsb, patch)) {
+      ++stats.patchMatches;
+      return inst->program;
+    }
+    if (const auto* s = model.sampleForGm(ch.bankMsb, patch)) {
+      ++stats.patchMatches;
+      return s->id;
+    }
+    return patch;
+  };
+
+  // ---- the walk ---------------------------------------------------------------------------
+  for (const RawEvent& raw : parsed.events) {
+    ChannelState& ch = channels[static_cast<std::size_t>(raw.ch)];
+
+    switch (raw.kind) {
+      case EvKind::Program: {
+        if (raw.ch == kDrumChannel) {
+          // A channel-10 Program Change is honoured only when it names a drum row; the kit is
+          // otherwise chosen per note (docs/143 §6).
+          const auto* inst = model.instrumentForGm(ch.bankMsb, raw.a);
+          if (inst != nullptr && inst->kind == config::InstrumentKind::Drum) {
+            ch.program = inst->program;
+            ch.programKnown = true;
+          } else {
+            ++stats.ignoredDrumPCs;
+          }
+          break;
+        }
+        const int program = resolveProgram(ch, raw.a);
+        if (!ch.programKnown || program != ch.program) {
+          ch.program = program;
+          ch.programKnown = true;
+          ++stats.pcEvents;
+          for (const int track : ch.tracks) {
+            if (lastProgram[static_cast<std::size_t>(track)] == program) continue;
+            trackEvents[static_cast<std::size_t>(track)].push_back(makeControl(
+                raw.tick, 0xA1, "ProgramChange", {static_cast<std::uint8_t>(program & 0xFF)},
+                program));
+            lastProgram[static_cast<std::size_t>(track)] = program;
+          }
+        }
+        break;
+      }
+
+      case EvKind::Control: {
+        const std::uint8_t cc = raw.a;
+        switch (cc) {
+          case 0: ch.bankMsb = raw.b; break;
+          case 32: ch.bankLsb = raw.b; break;
+          case 6:
+            if (ch.rpnValue == 0) {
+              ch.bendCoarse = raw.b;
+              ch.bendSemitones = std::clamp(
+                  static_cast<double>(ch.bendCoarse) + static_cast<double>(ch.bendFine) / 100.0,
+                  0.0, 24.0);
+              ch.rpnUsed = true;
+            }
+            break;
+          case 38:
+            if (ch.rpnValue == 0) {
+              ch.bendFine = raw.b;
+              ch.bendSemitones = std::clamp(
+                  static_cast<double>(ch.bendCoarse) + static_cast<double>(ch.bendFine) / 100.0,
+                  0.0, 24.0);
+              ch.rpnUsed = true;
+            }
+            break;
+          case 100:
+            ch.rpnLsb = raw.b;
+            ch.rpnValue = ch.rpnMsb >= 0 ? (ch.rpnMsb << 7) | ch.rpnLsb : -1;
+            if (ch.rpnValue == (0x7F << 7 | 0x7F)) ch.rpnValue = -1;  // the null RPN
+            break;
+          case 101:
+            ch.rpnMsb = raw.b;
+            ch.rpnValue = ch.rpnLsb >= 0 ? (ch.rpnMsb << 7) | ch.rpnLsb : -1;
+            if (ch.rpnValue == (0x7F << 7 | 0x7F)) ch.rpnValue = -1;  // the null RPN
+            break;
+          case 64: {
+            const bool down = raw.b >= 64;
+            if (ch.sustain && !down) {
+              for (SoundingNote& note : ch.sounding) {
+                if (note.sustained) {
+                  closeNote(note.track, note.startTick, raw.tick);
+                  ++stats.sustained;
+                }
+              }
+              ch.sounding.erase(std::remove_if(ch.sounding.begin(), ch.sounding.end(),
+                                               [](const SoundingNote& n) { return n.sustained; }),
+                                ch.sounding.end());
+            }
+            ch.sustain = down;
+            break;
+          }
+          case 7:
+          case 10:
+          case 11:
+            ch.ccStream[cc].emplace_back(raw.tick, raw.b);
+            ch.receivedLevel[cc] = true;
+            break;
+          case 91: {
+            if (!keepReverb) {
+              ++stats.droppedCC[cc];
+              break;
+            }
+            const int depth = raw.b << 7;
+            for (const int track : ch.tracks) {
+              if (lastReverbDepth[static_cast<std::size_t>(track)] == depth) continue;
+              auto& events = trackEvents[static_cast<std::size_t>(track)];
+              if (depth > 0 && lastReverbDepth[static_cast<std::size_t>(track)] <= 0) {
+                events.push_back(makeControl(raw.tick, 0xC2, "ReverbOn", {}));
+              }
+              if (depth > 0) {
+                events.push_back(makeControl(raw.tick, 0xEA, "ReverbDepth",
+                                             {static_cast<std::uint8_t>(depth & 0xFF),
+                                              static_cast<std::uint8_t>((depth >> 8) & 0xFF)},
+                                             depth));
+              }
+              lastReverbDepth[static_cast<std::size_t>(track)] = depth;
+            }
+            break;
+          }
+          case 121:  // reset all controllers: the MIDI defaults come back
+            ch.bendValue = 8192;
+            ch.bendSemitones = kDefaultBendSemitones;
+            ch.rpnValue = -1;
+            ch.ccStream[7].emplace_back(raw.tick, 100);
+            ch.ccStream[11].emplace_back(raw.tick, 127);
+            ch.ccStream[10].emplace_back(raw.tick, 64);
+            break;
+          default:
+            ++stats.droppedCC[cc];
+            break;
+        }
+        break;
+      }
+
+      case EvKind::Bend: {
+        ch.bendValue = static_cast<int>(raw.a) | (static_cast<int>(raw.b) << 7);
+        const double cents =
+            (static_cast<double>(ch.bendValue) - 8192.0) / 8192.0 * ch.bendSemitones * 100.0;
+        if (std::abs(cents) < kBendSkipCents) {
+          ++stats.bendsDropped;
+          break;
+        }
+        // A bend is per channel; AKAO pitch state is per track. Every track sounding on the
+        // channel carries it; with nothing sounding it is remembered and the next note-on
+        // re-emits it before the note.
+        for (const SoundingNote& note : ch.sounding) {
+          if (note.sustained) continue;
+          emitBend(trackEvents[static_cast<std::size_t>(note.track)], raw.tick, cents,
+                   lastBendStep[static_cast<std::size_t>(note.track)],
+                   lastBendRaw[static_cast<std::size_t>(note.track)]);
+          ++stats.bendsCarried;
+        }
+        break;
+      }
+
+      case EvKind::NoteOn: {
+        int track = -1;
+        for (const int candidate : ch.tracks) {
+          const bool busy = std::any_of(ch.sounding.begin(), ch.sounding.end(),
+                                        [candidate](const SoundingNote& n) {
+                                          return n.track == candidate;
+                                        });
+          if (!busy) {
+            track = candidate;
+            break;
+          }
+        }
+        if (track == -1) {
+          track = allocateTrack(ch, raw.tick);
+          if (track == -1) {
+            // Voice stealing, the old importer's law: the oldest sounding note on the channel
+            // ends where the new one begins. Sustained notes are the first to go.
+            const SoundingNote* chosen = nullptr;
+            for (int pass = 0; pass < 2 && chosen == nullptr; ++pass) {
+              for (const SoundingNote& n : ch.sounding) {
+                if (pass == 0 && n.sustained) continue;
+                if (chosen == nullptr || n.startTick < chosen->startTick) chosen = &n;
+              }
+            }
+            if (chosen == nullptr) break;
+            const int stolenTrack = chosen->track;
+            const std::int32_t stolenStart = chosen->startTick;
+            closeNote(stolenTrack, stolenStart, raw.tick);
+            ch.sounding.erase(std::find_if(ch.sounding.begin(), ch.sounding.end(),
+                                           [stolenTrack, stolenStart](const SoundingNote& n) {
+                                             return n.track == stolenTrack &&
+                                                    n.startTick == stolenStart;
+                                           }),
+                              ch.sounding.end());
+            track = stolenTrack;
+            ++stats.stolen;
+          }
+        }
+
+        // A track's pitch state resets at key-on: the driver does not carry a wheel position
+        // into a note (sony_seq_import.cpp measured exactly that). Reset, then re-emit the
+        // wheel's current offset so a note started under a held bend plays bent.
+        if (lastBendStep[static_cast<std::size_t>(track)] != 0 ||
+            lastBendRaw[static_cast<std::size_t>(track)] != 0) {
+          emitBend(trackEvents[static_cast<std::size_t>(track)], raw.tick, 0.0,
+                   lastBendStep[static_cast<std::size_t>(track)],
+                   lastBendRaw[static_cast<std::size_t>(track)]);
+        }
+        if (ch.bendValue != 8192) {
+          const double heldCents =
+              (static_cast<double>(ch.bendValue) - 8192.0) / 8192.0 * ch.bendSemitones * 100.0;
+          if (std::abs(heldCents) >= kBendSkipCents) {
+            emitBend(trackEvents[static_cast<std::size_t>(track)], raw.tick, heldCents,
+                     lastBendStep[static_cast<std::size_t>(track)],
+                     lastBendRaw[static_cast<std::size_t>(track)]);
+          }
+        }
+
+        int program = ch.program;
+        if (raw.ch == kDrumChannel) {
+          // THE KIT PIECE, resolved by note number (the inverse of export's drumNoteForProgram).
+          bool matched = false;
+          for (const auto& inst : model.instruments) {
+            if (inst.kind != config::InstrumentKind::Drum) continue;
+            if (model.drumNoteForProgram(inst.program) != raw.a) continue;
+            program = inst.program;
+            matched = true;
+            break;
+          }
+          if (matched) {
+            ++stats.drumNotes;
+            if (lastProgram[static_cast<std::size_t>(track)] != program) {
+              trackEvents[static_cast<std::size_t>(track)].push_back(makeControl(
+                  raw.tick, 0xA1, "ProgramChange", {static_cast<std::uint8_t>(program & 0xFF)},
+                  program));
+              lastProgram[static_cast<std::size_t>(track)] = program;
+            }
+          } else {
+            ++stats.drumMisses;
+          }
+        }
+
+        // Velocity (docs/143 §3): the FF10 driver reads it off the note event, the Impulse
+        // Tracker writer reads the per-note table, everything else gets it baked into the
+        // expression level, the sony_seq law.
+        const int vel = std::clamp<int>(raw.b, 1, 127);
+        if (target == "it") trackVelocities[static_cast<std::size_t>(track)].push_back(vel);
+        if (!nativeVelocity) {
+          const int expression = std::clamp(
+              static_cast<int>(
+                  std::lround(127.0 * std::pow(static_cast<double>(vel) / 127.0, 2.0))),
+              1, 127);
+          setLevelAt(track, raw.tick, 0xA8, expression);
+        }
+
+        Event note;
+        note.tick = raw.tick;
+        note.category = Category::Note;
+        note.mnemonic = "Note";
+        note.key = raw.a;
+        note.opcode = static_cast<std::uint8_t>((raw.a % 12) * 11);
+        if (target == "ffx") {
+          note.operand = vel;  // the FF10 note byte, Cue::b's source
+          note.operandBytes = 1;
+        }
+        trackEvents[static_cast<std::size_t>(track)].push_back(note);
+        ch.sounding.push_back(SoundingNote{track, raw.a, raw.tick, false});
+        ++stats.notes;
+        break;
+      }
+
+      case EvKind::NoteOff: {
+        SoundingNote* match = nullptr;
+        for (int pass = 0; pass < 2 && match == nullptr; ++pass) {
+          for (SoundingNote& n : ch.sounding) {
+            if (n.key != raw.a || (pass == 0 && n.sustained)) continue;
+            if (match == nullptr || n.startTick < match->startTick) match = &n;
+          }
+        }
+        if (match == nullptr) break;
+        if (ch.sustain) {
+          match->sustained = true;  // the pedal holds it; closed when the pedal lifts
+          break;
+        }
+        const int offTrack = match->track;
+        const std::int32_t offStart = match->startTick;
+        closeNote(offTrack, offStart, raw.tick);
+        ch.sounding.erase(std::find_if(ch.sounding.begin(), ch.sounding.end(),
+                                       [offTrack, offStart](const SoundingNote& n) {
+                                         return n.track == offTrack && n.startTick == offStart;
+                                       }),
+                          ch.sounding.end());
+        break;
+      }
+    }
+  }
+
+  // ---- the level streams (after the walk, so the detector sees whole channels) -------------
+  for (const int cc : {7, 11, 10}) {
+    for (ChannelState& ch : channels) {
+      const auto it = ch.ccStream.find(cc);
+      if (it == ch.ccStream.end() || ch.tracks.empty()) continue;
+      std::vector<LevelChange> changes;
+      LevelStats levelStats;
+      buildLevels(it->second, !oneToOne, changes, levelStats);
+      stats.collapsed += levelStats.collapses;
+      stats.ramps += levelStats.ramps;
+      stats.sets += levelStats.sets;
+      stats.fades += levelStats.fades;
+
+      const std::uint8_t setOp = cc == 10 ? 0xAA : (cc == 11 ? 0xA8 : 0xA3);
+      const std::uint8_t fadeOp = cc == 10 ? 0xAB : 0xA9;
+      const char* setMnemonic = cc == 10 ? "Pan" : (cc == 11 ? "Expression" : "Volume");
+      const char* fadeMnemonic = cc == 10 ? "PanFade" : "ExpressionFade";
+      for (const LevelChange& change : changes) {
+        bool allSkipped = true;
+        for (const int track : ch.tracks) {
+          int& last = setOp == 0xA3   ? lastVolume[static_cast<std::size_t>(track)]
+                      : setOp == 0xA8 ? lastExpression[static_cast<std::size_t>(track)]
+                                      : lastPan[static_cast<std::size_t>(track)];
+          if (change.value != last) {
+            allSkipped = false;
+            if (change.fade) {
+              trackEvents[static_cast<std::size_t>(track)].push_back(makeControl(
+                  change.tick, fadeOp, fadeMnemonic,
+                  {static_cast<std::uint8_t>(change.length),
+                   static_cast<std::uint8_t>(change.value & 0x7F)},
+                  change.value));
+            } else {
+              trackEvents[static_cast<std::size_t>(track)].push_back(
+                  makeControl(change.tick, setOp, setMnemonic,
+                              {static_cast<std::uint8_t>(change.value)}, change.value));
+            }
+          }
+          last = change.value;
+        }
+        if (allSkipped) ++stats.redundant;
+      }
+    }
+  }
+
+  // ---- tempo, on the first track ------------------------------------------------------------
+  std::uint16_t lastPeriod = 0;
+  for (const TempoChange& tempo : parsed.tempos) {
+    const double bpm = 60000000.0 / static_cast<double>(tempo.usPerBeat);
+    const std::uint16_t period = bpmToAkaoPeriod(bpm, kPpqn);
+    if (period == lastPeriod) continue;
+    Event ev;
+    ev.tick = tempo.tick;
+    ev.opcode = 0xE8;
+    ev.category = Category::Tempo;
+    ev.mnemonic = "Tempo";
+    ev.raw = {static_cast<std::uint8_t>(period & 0xFF),
+              static_cast<std::uint8_t>((period >> 8) & 0xFF), 0};
+    trackEvents[0].push_back(ev);
+    lastPeriod = period;
+  }
+
+  // ---- flush notes the file never closed ----------------------------------------------------
+  for (ChannelState& ch : channels) {
+    for (SoundingNote& note : ch.sounding) {
+      closeNote(note.track, note.startTick, note.startTick + 24);
+      ++stats.flushed;
+    }
+  }
+
+  // ---- per-track finalization ---------------------------------------------------------------
+  // Compact away empty tracks first, so the velocity table and the report never reference
+  // indices that do not exist.
+  std::vector<std::size_t> remap(static_cast<std::size_t>(totalTracks), SIZE_MAX);
+  std::size_t kept = 0;
+  for (int t = 0; t < totalTracks; ++t) {
+    if (trackEvents[static_cast<std::size_t>(t)].empty()) continue;
+    remap[static_cast<std::size_t>(t)] = kept++;
+  }
+  seq.tracks.assign(kept, Track{});
+  std::int32_t maxEnd = 0;
+  std::size_t totalNotes = 0;
+  for (int t = 0; t < totalTracks; ++t) {
+    const std::size_t oldT = static_cast<std::size_t>(t);
+    if (remap[oldT] == SIZE_MAX) continue;
+    Track& track = seq.tracks[remap[oldT]];
+
+    bool hasNotes = false;
+    bool hasPc = false;
+    for (const Event& e : trackEvents[oldT]) {
+      if (e.category == Category::Note) hasNotes = true;
+      if (e.category == Category::Control && e.opcode == 0xA1) hasPc = true;
+    }
+    if (hasNotes && !hasPc && trackChannel[oldT] >= 0) {
+      const int program = channels[static_cast<std::size_t>(trackChannel[oldT])].program;
+      trackEvents[oldT].push_back(makeControl(
+          0, 0xA1, "ProgramChange", {static_cast<std::uint8_t>(program & 0xFF)}, program));
+    }
+    // The merged default keeps the old reverb stamp on note tracks that CC 91 never reached.
+    if (keepReverb && hasNotes && lastReverbDepth[oldT] <= 0) {
+      trackEvents[oldT].push_back(makeControl(0, 0xC2, "ReverbOn", {}));
+      trackEvents[oldT].push_back(makeControl(0, 0xEA, "ReverbDepth", {0x00, 0x28, 0}, 10240));
+      lastReverbDepth[oldT] = 10240;
+    }
+
+    std::stable_sort(trackEvents[oldT].begin(), trackEvents[oldT].end(),
+                     [](const Event& a, const Event& b) {
+                       if (a.tick != b.tick) return a.tick < b.tick;
+                       return eventRank(a) < eventRank(b);
+                     });
+    for (std::size_t i = 0; i < trackEvents[oldT].size(); ++i) {
+      trackEvents[oldT][i].offset = static_cast<std::uint32_t>(i);
+    }
+
+    if (target == "it") {
+      const std::vector<int>& velocities = trackVelocities[oldT];
+      std::size_t velocityIndex = 0;
+      for (const Event& e : trackEvents[oldT]) {
+        if (e.category != Category::Note) continue;
+        if (velocityIndex >= velocities.size()) break;
+        out.velocities.set(static_cast<std::uint8_t>(remap[oldT]), e.offset,
+                           std::clamp(velocities[velocityIndex++], edit::NoteVelocities::kMin,
+                                      edit::NoteVelocities::kMax));
+      }
+    }
+
+    track.events = std::move(trackEvents[oldT]);
+    std::int32_t tEnd = 0;
+    for (const Event& e : track.events) {
+      if (e.category == Category::Note) {
+        tEnd = std::max(tEnd, e.tick + e.duration);
+        ++totalNotes;
+      } else {
+        tEnd = std::max(tEnd, e.tick);
+      }
+    }
+    track.endTick = tEnd;
+    track.reachedEnd = true;
+    maxEnd = std::max(maxEnd, tEnd);
+  }
+  seq.noteCount = static_cast<std::uint32_t>(totalNotes);
+  seq.length = static_cast<std::uint32_t>(maxEnd);
+  if (!parsed.songName.empty()) out.songName = parsed.songName;
+  for (const ChannelState& ch : channels) {
+    if (ch.rpnUsed) ++stats.rpnChannels;
+  }
+
+  // ---- the report ----------------------------------------------------------------------------
+  {
+    int activeChannels = 0;
+    for (const ChannelState& ch : channels) {
+      if (!ch.tracks.empty()) ++activeChannels;
+    }
+    std::ostringstream line;
+    line << "format " << parsed.format << ", " << parsed.division << " ticks per quarter, "
+         << activeChannels << " channel(s), " << kept << " track(s) after import";
+    out.report.push_back(line.str());
+  }
+  {
+    std::ostringstream line;
+    line << "notes: " << stats.notes << " (drum channel: " << stats.drumNotes << ")";
+    if (stats.stolen > 0) line << ", " << stats.stolen << " voice-steal(s) at the track ceiling";
+    out.report.push_back(line.str());
+  }
+  if (target == "ffx") {
+    out.report.push_back("velocity: on each note event (the FF10 note byte), target ffx");
+  } else if (target == "it") {
+    out.report.push_back("velocity: in the per-note velocity table, target it");
+  } else {
+    out.report.push_back("velocity: baked into Expression at note onset, 127*(v/127)^2 "
+                         "(merged default; aim the import at ffx or it to keep it per note)");
+  }
+  {
+    std::ostringstream line;
+    line << "levels: " << stats.sets << " set(s), " << stats.ramps << " ramp(s) (" << stats.fades
+         << " fade segment(s)), " << stats.collapsed << " repeat(s) collapsed, "
+         << stats.redundant << " redundant change(s) skipped";
+    out.report.push_back(line.str());
+  }
+  {
+    std::ostringstream line;
+    line << "pitch bend: " << stats.bendsCarried
+         << " gesture(s) carried (A4 step + D8 residual), " << stats.bendsDropped << " below "
+         << static_cast<int>(kBendSkipCents) << " cents";
+    if (stats.rpnChannels > 0) {
+      line << ", sensitivity from RPN 0 on " << stats.rpnChannels << " channel(s)";
+    }
+    out.report.push_back(line.str());
+  }
+  if (stats.sustained > 0 || stats.flushed > 0) {
+    std::ostringstream line;
+    line << "holds: " << stats.sustained << " note(s) held by the sustain pedal, "
+         << stats.flushed << " never closed by the file";
+    out.report.push_back(line.str());
+  }
+  if (stats.drumMisses > 0 || stats.ignoredDrumPCs > 0) {
+    std::ostringstream line;
+    line << "drum channel: " << stats.drumMisses
+         << " note(s) matched no drum-kind instrument (played melodic), " << stats.ignoredDrumPCs
+         << " program change(s) ignored";
+    out.report.push_back(line.str());
+  }
+  {
+    int dropped = 0;
+    for (int cc = 0; cc < 128; ++cc) dropped += stats.droppedCC[cc];
+    if (dropped > 0) {
+      std::ostringstream line;
+      line << "controllers with no AKAO correspondence, dropped and counted:";
+      for (int cc = 0; cc < 128; ++cc) {
+        if (stats.droppedCC[cc] > 0) line << " CC " << cc << " x" << stats.droppedCC[cc];
+      }
+      out.report.push_back(line.str());
+    }
+  }
+  {
+    std::ostringstream line;
+    line << "patches: " << stats.patchMatches << " of " << stats.patchTotal
+         << " program change(s) resolved from the instrument definitions' GM settings";
+    out.report.push_back(line.str());
+  }
+
+  return true;
+}
+
+}  // namespace akseq::midi
