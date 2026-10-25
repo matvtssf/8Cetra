@@ -1097,6 +1097,22 @@ class Player {
     // the delay is. `c` is also 0xB4's own "unused" field elsewhere, so it is documented here rather
     // than left for a reader to guess.
     std::int32_t c = 0;
+    // PER-NOTE ARTICULATION: the program/articulation this ONE NoteOn must play, or -1 (the default,
+    // meaning "the track's current program"). Filled by the cue builder ONLY when a `0xA1`
+    // ProgramChange immediately precedes the note in the event stream at the SAME tick, so every
+    // source whose notes have no such neighbour builds byte-identical cues to before.
+    //
+    // WHY IT MUST LIVE ON THE NOTE. The render applies same-frame cues grouped by kind, and
+    // ProgramChange sorts BEFORE NoteOn (the enum order is the within-frame order). A same-tick chord
+    // whose notes carry different articulations - FFX's stereo pairs, and the per-note `0xA1` the
+    // Square-PS2 decoder emits immediately before each note (ac92a40) - therefore had every note of
+    // the frame resolve to the LAST program of that frame: both halves of a stereo pair played the
+    // right half's sample at its hard-right pan, and the chord-art model fix was inaudible. Attaching
+    // the program to its own note makes the ordering irrelevant for those notes.
+    //
+    // The value is a PROGRAM operand (resolved through resolveProgram at key-on), not a raw
+    // articulation index, so banks with a programMap keep working.
+    std::int16_t art = -1;
   };
 
   void apply(const Cue& cue) noexcept;

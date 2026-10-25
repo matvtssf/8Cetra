@@ -791,7 +791,14 @@ Player::Player(const Sequence& sequence, const PlayerOptions& options) {
 
   // The cue build reads the EXPANDED timeline, so the extra loop passes get their cues too.
   for (std::size_t t = 0; t < trackCount; ++t) {
+    // THE IMMEDIATELY PRECEDING EVENT, for per-note articulation attachment (Cue::art below): a
+    // NoteOn takes the program of a `0xA1`/`0xF2` that comes right before it at the same tick.
+    // Tracked by hand because the body uses `continue` for the slur/portamento state opcodes, so
+    // an end-of-body assignment would miss events.
+    const Event* previousEvent = nullptr;
     for (const Event& e : expandedEvents(t)) {
+      const Event* const previous = previousEvent;
+      previousEvent = &e;
       const auto track = static_cast<std::uint8_t>(t);
       switch (e.opcode) {
         case 0xA1:  // ProgramChange
@@ -1404,6 +1411,15 @@ Player::Player(const Sequence& sequence, const PlayerOptions& options) {
         Cue noteOn{frameOf(e.tick), CueKind::NoteOn, track, e.key,
                    e.operandBytes > 0 ? std::clamp(e.operand, 0, 127) : -1};
         noteOn.slur = slurred;
+        // PER-NOTE ARTICULATION: a ProgramChange IMMEDIATELY before this note at the SAME tick
+        // belongs to this note, not merely to the track. Same-frame cues are applied grouped by
+        // kind, and Program sorts before NoteOn, so without this the last Program of the frame
+        // would be the one every same-tick note resolved to - which made FFX's stereo-pair halves
+        // (and ac92a40's per-note chord art) play the wrong sample. See Cue::art in player.h.
+        if (previous != nullptr && previous->tick == e.tick &&
+            (previous->opcode == 0xA1 || previous->opcode == 0xF2)) {
+          noteOn.art = static_cast<std::int16_t>(std::clamp(previous->operand, 0, 0x7FFF));
+        }
         cues_.push_back(noteOn);
         // A SLUR IS ONE VOICE, SO IT GETS ONE NOTE-OFF. The note-off already scheduled for the note
         // being slurred away from is RETARGETED to the end of this note, and no second one is pushed.
@@ -3087,6 +3103,13 @@ void Player::apply(const Cue& cue) noexcept {
       }
 
       if (!drumHandled) {
+        // PER-NOTE ARTICULATION (Cue::art): this NOTE's own program when the event stream placed
+        // an 0xA1 immediately before it at its tick (FFX stereo pairs and per-note chord art).
+        // -1 means "the track's current program", i.e. the pre-existing behaviour for every
+        // source whose notes carry no such neighbour.
+        const std::size_t noteProgram =
+            cue.art >= 0 ? resolveProgram(cue.art)
+                         : static_cast<std::size_t>(programOfTrack_[cue.track]);
         if (bank_ && !bank_->empty()) {
           // ---- THE PITCH-RANGE POLICY (PlayerOptions::PitchRange) ----
           //
@@ -3096,7 +3119,7 @@ void Player::apply(const Cue& cue) noexcept {
           // (bank articulations carrying `octaveCopyOf`) and play it 12/24 semitones lower. The absolute
           // pitch is unchanged and the register stays inside its range. Clamp keeps the historical
           // behaviour for every caller that did not ask.
-          std::size_t artIndex = programOfTrack_[cue.track];
+          std::size_t artIndex = noteProgram;
           int noteKey = cue.a;
           if (pitchRange_ == PitchRange::ExtendSamples) {
             const AkaoArticulation& baseArt = bank_->articulations[artIndex];
@@ -3139,8 +3162,12 @@ void Player::apply(const Cue& cue) noexcept {
                                               : art.spuStart;
           voice.startBlock = static_cast<std::uint16_t>(startAddr / 16u);
           // Compose from the TRACK's fields, which a sequence ADSR event may have changed since the
-          // program change - not from the articulation's stored register.
-          voice.configure(adsrFromFields(adsrOfTrack_[cue.track].data()));
+          // program change - not from the articulation's stored register. WITH A PER-NOTE
+          // ARTICULATION the note belongs to its own articulation, so the fields of THAT
+          // articulation are the right ones (they are what its Program cue would have installed
+          // before the note if the frame's cue ordering did not group all Program cues first).
+          voice.configure(adsrFromFields((cue.art >= 0 ? art.adsrFields : adsrOfTrack_[cue.track])
+                                             .data()));
           // The rate is passed because the register is a step per OUTPUT sample - see the note on
           // AkaoBank::pitchFor. Without it the bank path is 147 cents sharp at 48000 Hz.
           voice.pitch = bank_->pitchFor(noteKey, artIndex, sampleRate_,
@@ -3166,8 +3193,12 @@ void Player::apply(const Cue& cue) noexcept {
           // the entry's pan byte asked to leave the pan alone (bit 7 set).
           if (art.percussionPan >= 0) pan = art.percussionPan;
         } else {
-          const PreviewInstrument& inst =
-              instruments[static_cast<std::size_t>(programOfTrack_[cue.track])];
+          // Per-note art (FFX pairs) is meaningless without a bank, but the index must stay in range;
+          // with no per-note art this is exactly the old `programOfTrack_` lookup (inert default).
+          const std::size_t previewIndex =
+              cue.art >= 0 ? noteProgram % instruments.size()
+                           : static_cast<std::size_t>(programOfTrack_[cue.track]);
+          const PreviewInstrument& inst = instruments[previewIndex];
           voice.startBlock = static_cast<std::uint16_t>(inst.startBlock);
           // THE SEQUENCE'S OWN ENVELOPE WINS ON THIS PATH TOO. It used to compose `inst.adsr` here, so a
           // song's ADSR events reached the voice only when a sample bank was loaded -- which is why an

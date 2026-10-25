@@ -328,14 +328,15 @@ struct TrackState {
   int currentProgram = -1;  // 0x20 operand, -1 = none seen
   // (lastEmittedArt removed with the chord-art fix: the 0xA1 is now emitted at CLOSE,
   // immediately before each Note, so there is no onset-time dedup to track.)
-  // PITCH-BEND STATE (docs/123 §123.3 0x5C/0x5D; the oracle slope sweep in
-  // scratch/ps2/bend_slope.py). `bendSens` starts at the measured default of 2 (a bend with
-  // no prior 0x5D moved the pitch write by the sens≈2 amount; every song that cares sends
-  // 0x5D explicitly). The emitted states are in the model's units: whole signed semitones
-  // (0xA4) and the sixteenth-of-a-semitone residual (0xD8), both re-emitted only on change.
+  // PITCH-BEND STATE (docs/123 §123.3 0x5C/0x5D; the law is now measured, not fitted — see
+  // applyBend below). `bendSens` starts at the measured default of 2 (a bend with no prior 0x5D
+  // moved the raw pitch write by the sens=2 amount: (0,72) -> 1514 vs 1493 at zero bend). The
+  // emitted states are in the model's units: whole signed semitones (0xA4) and the
+  // sixteenth-of-a-semitone residual (0xD8), both re-emitted only on change.
   int bendSens = 2;
+  int bendValue = 0;  // the current raw bend (b0 + (b1<<7) - 0x2000); 0x5D rescales it live
   int emittedSemis = 0;
-  int emittedTuning16 = 0;
+  int emittedD8Raw = 0;  // the last 0xD8 byte emitted (absolute tuning, Player unit 1.5 sixteenths)
   // POLYPHONIC OPEN NOTES (the user, 2026-10-22: "that piano sample's getting cut short").
   // The oracle shows 14 voices ringing at once on 102 In Zanarkand — each note-on gets a NEW
   // SPU2 voice and rings via its own ADSR. The old one-pending-note-per-track model closed
@@ -351,6 +352,13 @@ struct WdRegion {
   int instrument = 0;   // owning instrument
   int keyLow = 0;
   int keyHigh = 127;
+  // RAW flag bytes, kept because the driver's STEREO PAIR law is expressed in them (see
+  // isStereoPairLeft()): region[+0] bit0 = bStereoRegion, region[+1] bit0 = bFirstRegion,
+  // region[+0x14] = the raw key-high byte. The adjusted key ranges above lose the pair
+  // relation (a `last` half has its high forced to 127), so the pair test uses these.
+  bool stereoRegion = false;  // region[+0] & 0x01 (VGMTrans WDRgn::bStereoRegion)
+  bool firstRegion = false;   // region[+1] & 0x01 (VGMTrans WDRgn::bFirstRegion)
+  std::uint8_t rawKeyHigh = 0;  // region[+0x14] before the bLastRegion -> 127 adjustment
   std::uint32_t sampleOffset = 0;  // section-relative, 16-aligned (region[+4] & ~0xF)
   std::uint32_t loopOffset = 0;    // section-relative, region[+8] as stored
   int sampleIndex = -1;  // into the sample-spec array, filled after the sample list is built
@@ -360,7 +368,55 @@ struct WdRegion {
   double fineTuneCents = 0.0;
   std::uint8_t attenuation = 127;
   std::uint8_t pan = 0;
+  // THE REGION'S PAN IN THE PLAYER'S PER-NOTE UNITS (0 = hard left, 64 = centre, 127 = hard
+  // right), through VGMTrans WD.cpp's region-pan law: a byte <= 127 is centre (0.5); above it
+  // the position is (byte - 128)/127, with 128 = hard left, 192 = centre, 255 = hard right.
+  // MEASURED against the oracle: 109 Battle instrument 5 art19's pan byte 188 -> (188-128)/127
+  // = 0.472, just LEFT of centre, and the driver's voice measured VOLL 5595 / VOLR 5142 (left
+  // bias) - the direction the law predicts. The 0x26 event pan curve is asymmetric (docs/123
+  // §123.4); this is the region's key-on pan, which the driver writes into the voice from the
+  // region record, and the model's only per-note pan channel is AkaoArticulation::percussionPan.
+  int voicePan = 64;
 };
+
+// VGMTrans SquarePS2/WD.cpp's region-pan law, converted to the Player's 0..127 per-note pan.
+int voicePanFor(std::uint8_t panByte) {
+  if (panByte <= 127) return 64;  // VGMTrans: "else pan = 0.5" (centre)
+  return std::min<int>(static_cast<int>(panByte) - 128, 127);
+}
+
+// IS THIS REGION THE LEFT HALF OF A STEREO PAIR, i.e. does the driver key a SECOND voice for
+// the region after it? [M] MEASURED through the oracle (scratch/ps2/layers_probe.py):
+//   * 102 In Zanarkand program 0, key 20/57/69/120: ONE note-on writes a KEYON mask of TWO
+//     voices; voice 0 plays the resolved region's sample hard LEFT (VOLL 4863 / VOLR 0), voice 1
+//     plays the NEXT region's sample hard RIGHT (VOLL 0 / VOLR 4863). The pair carries each
+//     region's OWN pitch law and fields - on key 69 the two voices' PITCH writes differ (3448 vs
+//     3437, the pair's two finetune bytes), which is only possible if the second voice uses the
+//     second region's record, not a copy.
+//   * 219 Djose Temple program 0 key 20: the SAME two-voice key-on where only the FIRST region
+//     carries bStereoRegion (10 such mixed-flag pairs exist in the corpus) - so the trigger is
+//     the RESOLVED region's flag, not a property of both halves.
+//   * 106 Hurry!! program 2 key 38: the pair's halves have DIFFERENT adjusted key ranges
+//     (37-38 and 37-127, because the right half is also the instrument's `last` region) and the
+//     driver still keys both - so the test is the raw pair relation, not equal key ranges.
+//   * 109 Battle program 5 key 20 (two overlapping region CHAINS, no bStereoRegion) and 211
+//     Blitz Off program 4 key 20: ONE voice. So bStereoRegion is what selects the two-voice
+//     path, not merely an overlapping key range.
+// The raw pair relation is the same one the region walk above uses to give the right half its
+// left half's keyLow: the right half is NOT a first region and repeats the left half's raw
+// key-high byte. It must also be in the SAME instrument: a pair is the two halves of one
+// VGMTrans WDInstr's record, and a global region+1 read would otherwise step into the next
+// instrument's chain (corpus cases: 418 Decisive Battle instrument 4's last region, 116 Enemy
+// Attack instrument 7's, and 5 more are stereo-flagged RIGHT halves whose successor is the next
+// instrument's first region; none of them are ever the first match for a key, but the pairing
+// must not depend on that accident).
+bool isStereoPairLeft(const std::vector<WdRegion>& regions, int art) {
+  if (art < 0 || static_cast<std::size_t>(art) + 1 >= regions.size()) return false;
+  const WdRegion& left = regions[static_cast<std::size_t>(art)];
+  const WdRegion& right = regions[static_cast<std::size_t>(art) + 1];
+  return left.stereoRegion && !right.firstRegion && right.rawKeyHigh == left.rawKeyHigh &&
+         right.instrument == left.instrument;
+}
 
 // The resolved articulation for a key under program p: the WD instrument p's regions, the one
 // covering the key, else the nearest (sony_seq_import.cpp:1221-1239's rule, over this format's
@@ -491,6 +547,9 @@ codec::psx::Result<PsxImport> importSquarePs2(std::span<const std::uint8_t> bgm,
         WdRegion r;
         r.artIndex = static_cast<int>(regions.size());
         r.instrument = static_cast<int>(i);
+        r.stereoRegion = (wd[off] & 0x01u) != 0;  // VGMTrans WDRgn::bStereoRegion
+        r.firstRegion = first;
+        r.rawKeyHigh = wd[off + 0x14];
         // Key range (docs/123 §123.5 / VGMTrans WDRgn::loadInstr): first -> low 0; else if the
         // RAW +0x14 byte equals the previous region's RAW byte it is a STEREO PAIR (same range,
         // different pan — the corpus pairs every piano layer L/R) so low copies the previous low;
@@ -514,6 +573,7 @@ codec::psx::Result<PsxImport> importSquarePs2(std::span<const std::uint8_t> bgm,
         r.fineTuneCents = finetuneCents(wd[off + 0x12]);
         r.attenuation = wd[off + 0x16];
         r.pan = wd[off + 0x17];
+        r.voicePan = voicePanFor(r.pan);
         instrumentRegions[i].push_back(r.artIndex);
         regions.push_back(r);
       }
@@ -599,8 +659,8 @@ codec::psx::Result<PsxImport> importSquarePs2(std::span<const std::uint8_t> bgm,
     art.adsr2 = r.adsr2;
     art.unityKey = r.unityKey;
     art.fineTuneCents = r.fineTuneCents;
-    art.label = "WD region " + std::to_string(r.artIndex) + " (instr " + std::to_string(r.instrument) +
-                ")";
+    art.label = "WD " + std::to_string(wdId) + " region " + std::to_string(r.artIndex) +
+                " (instr " + std::to_string(r.instrument) + ")";
     artSpecs.push_back(std::move(art));
   }
   // buildPsxBank indexes the WD as a bounded Image at base VMA 0, so imageOffsets above (which
@@ -608,6 +668,16 @@ codec::psx::Result<PsxImport> importSquarePs2(std::span<const std::uint8_t> bgm,
   const codec::psx::Image wdImage(wd, 0);
   PsxBankBuild built = codec::psx::buildPsxBank(wdImage, sampleSpecs, artSpecs);
   out.bank = std::move(built.bank);
+  // THE REGION'S KEY-ON PAN TRAVELS ON THE ROW (measured law, see WdRegion::voicePan). The
+  // Player reads `AkaoArticulation::percussionPan` at key-on and uses it over the track's pan
+  // for that note only (player.cpp's NoteOn: "if (art.percussionPan >= 0) pan =
+  // art.percussionPan"). That per-note channel is what lets a stereo pair's two voices come out
+  // hard left and hard right while they are the same note on the same track: a 0xAA event could
+  // not (it is track state, and the second layer would overwrite the first's pan).
+  for (std::size_t i = 0; i < out.bank.articulations.size() && i < regions.size(); ++i) {
+    out.bank.articulations[i].percussionPan =
+        static_cast<std::int16_t>(regions[i].voicePan);
+  }
   out.samples = std::move(built.origins);
   out.bank.id = wdId;
   out.bankLabel = "FFX WD bank (" + std::to_string(nInstr) + " instruments, " +
@@ -634,6 +704,7 @@ codec::psx::Result<PsxImport> importSquarePs2(std::span<const std::uint8_t> bgm,
   int panClamped = 0;
   int programSwitches = 0;
   int sourceNoteOns = 0;
+  int stereoPairNotes = 0;  // second voices emitted by the measured stereo-pair law
 
   std::size_t pos = 0x20;
   for (int t = 0; t < ntracksHeader; ++t) {
@@ -655,12 +726,22 @@ codec::psx::Result<PsxImport> importSquarePs2(std::span<const std::uint8_t> bgm,
     TrackState& st = tracks[static_cast<std::size_t>(t)];
 
     // REVERB SEND, DEFAULTED ON (P3, the user's "I am not hearing reverb"). The corpus has no
-    // reverb-send opcode at all (docs/123 §123.3), but the oracle traces show the real driver
-    // writing EON (the per-voice send mask) broadly — 262 EON writes against 54 key-ons on
-    // 109 Battle — so the send is the DRIVER's default, not a command. One 0xC2 at tick 0
-    // turns the Player's per-track send on for the whole track, which is the same audible
-    // fact; the depth stays the sequence's reverbType preset (Hall), and exact wet parity is
-    // P3's oracle-comparison work.
+    // reverb-send opcode at all (docs/123 §123.3), so the send is the DRIVER's default, not a
+    // command. One 0xC2 at tick 0 turns the Player's per-track send on for the whole track,
+    // which is the same audible fact; the depth stays the sequence's reverbType preset (Hall),
+    // and exact wet parity is P3's oracle-comparison work.
+    //
+    // THE REGISTER EVIDENCE IS SPU2'S OWN, NOT EON (corrected 2026-10-24 by the ffx-reverb
+    // measurement; the earlier "262 EON writes vs 54 key-ons" line cited the wrong registers -
+    // SPU2 has no EON. PCSX2 maps the PS1 EON writes onto VMIXEL/VMIXER). Measured on the
+    // oracle traces: 109 Battle writes the ATTR/MMIX registers at 0x198/0x19A (core 0) 262
+    // times and VMIXEL/VMIXER (0x18C/0x18E; 0x194/0x196 for the right channel, +0x400 for
+    // core 1) 216 times; VMIXEL/VMIXER are the per-voice wet send. All four traced songs
+    // (109/110/221/412) have the reverb enabled on BOTH cores (ATTR FxEnable, ~0.145 s) with
+    // EVOLL = EVOLR = 0x2800, and 109's core-0 wet mask ends at 0x0EFFFF (one voice off) with
+    // its core-1 mask cleared, while 110/221/412's per-core sends match their core-1 key-ons.
+    // The modelling decision stands - every kept track sends - because that is the driver's
+    // default send state, not a sequence command.
     if (t < keptTracks) {
       st.events.push_back(
           makeControlEvent(0, 0xC2, Category::Control, "ReverbOn", 0, 0));
@@ -716,6 +797,112 @@ codec::psx::Result<PsxImport> importSquarePs2(std::span<const std::uint8_t> bgm,
           n.open = false;
         }
       }
+    };
+
+    // --- pitch offset emission (0x5C/0x5D): THE MEASURED LAW -----------------------------------------
+    //
+    // The driver (0x52B0 bend / 0x5314 sensitivity handlers -> 0x51DC -> 0x13E4) stores
+    //   value = b0 + (b1 << 7) - 0x2000,            // -8192..8191
+    //   a1    = (value * sensitivity) >> 5,         // arithmetic shift, the scaled bend
+    // and 0x13E4 turns a pitch position P into 2^(P / 3072): its semitone table is
+    // 0x20000 * 2^(semitone/12) shifted by (10 - octave), and the fractional table is indexed
+    // by the low byte of P. So a1 is a position step of a1/3072 octaves = a1/256 semitones =
+    // a1/16 sixteenths of a semitone, i.e. total16 = a1/16.
+    //
+    // MEASURED, raw PITCH register writes of voice 0 (key 60, 109 Battle instrument 0) through
+    // the oracle - every value below is a psf_spu_trace JSONL 'w' row, trace files under
+    // scratch/ps2/partb/ (scratch/ps2/partb_probe.py):
+    //   no bend                 -> 1493
+    //   0x5C (0,64) zero bend   -> 1493  (before/after/mid-note: the SAME value, so a zero bend
+    //                                     is not a pitch change; docs/123's open "1493 vs 1625"
+    //                                     was a unit mix-up, see below)
+    //   value 1024, sens 1/2/4/8/16 -> 1503 / 1514 / 1536 / 1581 / 1675   (a1 = 32/64/128/256/512)
+    //   value 2048, sens 2      -> 1536     (a1 = 128, same as 1024x4: value*sens is the law)
+    //   value -1024/-2048, s2   -> 1471 / 1450
+    //   value 3200, sens 16     -> 2142     (a1 = 1600; 1493*2^(1600/3072) = 2143, one LSB of
+    //                                        truncation in the register write)
+    // The old 0.001888 coefficient was a fit to those rows and is low: it gives 31 sixteenths
+    // where the measured law gives exactly 32 for (1024, 16), and 186 vs 384 for 308 Pursuit's
+    // (value -8192, sensitivity 24) - 0.8 semitone of error on a real song. The exact integer
+    // law above reproduces every measured row.
+    //
+    // THE 1625 IS NOT A PITCH. The voice-table pitch the oracle reports for the same voice is
+    // 1625 = 1493 * 48000/44100: PeOPS2's SetPitch() (registers.cc: intr = 48000.0/44100.0 * NP)
+    // stores the 48 kHz hardware register in a 44.1 kHz render's units, and the MCP snapshot
+    // reads that stored value. The driver writes 1493 at BOTH the note-on and the zero-bend
+    // path; the two paths agree, and our Player's 1625 (44100 Hz output, AkaoBank::pitchFor) is
+    // the same physical pitch. The A4/D8 offsets below are relative, so they carry over exactly.
+    // The A4/D8 model has ONE-SIXTEENTH-OF-A-SEMITONE resolution but the two opcodes do not carry
+    // it the same way, and that is the second half of this fix:
+    //   * 0xA4 PitchSlide is a DELTA in whole semitones (raw[1], signed; raw[0] is the length, and
+    //     the length-1 slides the importer emits all land one tick after the event's tick);
+    //   * 0xD8 Tuning is ABSOLUTE and its byte spans ONE OCTAVE over 128 units - the Player's own
+    //     builder turns it into `lround(raw / 128 * 12 * 16)` sixteenths = `lround(raw * 1.5)`
+    //     (player.cpp's 0xD8 case; apply keeps it in `Modulation::tuning`). Writing the
+    //     sixteenth residual straight into raw[0] - what this importer used to do - made every
+    //     residual 1.5x too large: the measured (value 1024, sensitivity 2) slide of 3.87
+    //     sixteenths came out as 4 units = 6 sixteenths = 13 cents sharp.
+    // encodeModelPitchOffset below picks the semitone step and the D8 byte so the pair lands on
+    // the target sixteenth exactly wherever the 1.5-unit grid allows, and within half a unit
+    // (0.75 sixteenth = 4.7 cents) where it does not.
+    const auto d8UnitSixteenths = [](int raw) {
+      return static_cast<int>(std::lround(static_cast<double>(raw) * 1.5));
+    };
+    const auto encodeModelPitchOffset = [&](int total16) {
+      const int baseSemis = total16 / 16;  // truncates toward zero, so residual is 0..15 / -15..0
+      // A residual that is not on the D8 grid is made representable by moving one semitone and
+      // carrying the sixteenths into the absolute D8 value (exactly: resid +- 16 is always a
+      // grid point; e.g. 4 sixteenths -> 16*1 - 12).
+      for (const int shift : {0, 1, -1}) {
+        const int semis = baseSemis + shift;
+        const int resid = total16 - semis * 16;
+        for (int raw = 0; raw <= 128; ++raw) {
+          for (const int candidate : {raw, -raw}) {
+            if (d8UnitSixteenths(candidate) == resid) {
+              return std::pair<int, int>{semis, candidate};
+            }
+          }
+        }
+      }
+      return std::pair<int, int>{baseSemis, 0};  // unreachable for |total16| < 2000
+    };
+    auto emitPitchOffset = [&](int total16) {
+      const auto [semis, d8Raw] = encodeModelPitchOffset(total16);
+      if (semis != st.emittedSemis) {
+        Event step;
+        step.tick = st.tick;
+        step.opcode = 0xA4;
+        step.category = Category::Control;
+        step.mnemonic = "PitchSlide";
+        step.operandBytes = 2;
+        step.raw[0] = 1;  // instantaneous (min length): sony's encoding (sony_seq_import.cpp:1946)
+        step.raw[1] = static_cast<std::uint8_t>(
+            static_cast<std::int8_t>(std::clamp(semis - st.emittedSemis, -127, 127)));
+        step.operand = 1;
+        st.events.push_back(step);
+        st.emittedSemis = semis;
+        ++stats.vibratoCommands;  // reused as the bend-event counter (no dedicated field)
+      }
+      if (d8Raw != st.emittedD8Raw) {
+        Event tuning;
+        tuning.tick = st.tick;
+        tuning.opcode = 0xD8;
+        tuning.category = Category::Control;
+        tuning.mnemonic = "Tuning";
+        tuning.operandBytes = 1;
+        tuning.raw[0] = static_cast<std::uint8_t>(static_cast<std::int8_t>(d8Raw));
+        tuning.operand = static_cast<int>(tuning.raw[0]);
+        st.events.push_back(tuning);
+        st.emittedD8Raw = d8Raw;
+        ++stats.vibratoCommands;
+      }
+    };
+    auto applyBend = [&]() {
+      const int scaled = st.bendValue * st.bendSens;
+      // (value * sensitivity) >> 5 as an ARITHMETIC shift: floor for negatives, not C++'s
+      // truncation-toward-zero (they differ for e.g. -100: floor gives -4, truncation -3).
+      const int a1 = scaled >= 0 ? scaled / 32 : -((-scaled + 31) / 32);
+      emitPitchOffset(static_cast<int>(std::llround(static_cast<double>(a1) / 16.0)));
     };
 
     // --- the event loop ------------------------------------------------------------------------------
@@ -799,6 +986,20 @@ codec::psx::Result<PsxImport> importSquarePs2(std::span<const std::uint8_t> bgm,
             art = regions.front().artIndex;
           }
           st.openNotes.push_back(PendingNote{true, st.prevKey, st.tick, art, st.prevVel});
+          // THE STEREO PAIR'S SECOND VOICE (measured; see isStereoPairLeft). FFX's WD pairs
+          // L/R halves of a piano/element layer as two adjacent regions and the driver keys
+          // BOTH on one note-on, hard-panned, each using its own region record. Resolving one
+          // articulation per note played only the left half at centre - one layer of every pair
+          // was silent and the image was mono. The right-half note is a SECOND PendingNote at
+          // the same tick/key carrying the next region's articulation; the Player's polyphonic
+          // FFX tracks give it its own voice (each note's own 0xA1 lands immediately before it,
+          // ac92a40's chord-art rule), and each articulation's per-row pan (128 -> hard left,
+          // 255 -> hard right) is applied per note by the Player.
+          if (isStereoPairLeft(regions, art)) {
+            const int rightArt = regions[static_cast<std::size_t>(art) + 1].artIndex;
+            st.openNotes.push_back(PendingNote{true, st.prevKey, st.tick, rightArt, st.prevVel});
+            ++stereoPairNotes;
+          }
           ++sourceNoteOns;
           break;
         }
@@ -889,54 +1090,25 @@ codec::psx::Result<PsxImport> importSquarePs2(std::span<const std::uint8_t> bgm,
         }
         // ---- pitch bend 0x5C / sensitivity 0x5D (P3: the user's "pitch bends aren't working") ------
         //
-        // The driver stores `value = b0 + (b1 << 7) - 0x2000` and applies
-        // `(value * sensitivity) >> 5` SPU-pitch units to the voice's rate (docs/123 §123.3;
-        // byte-pair equivalence (128,71) == (0,72) measured through the oracle). The model has
-        // no continuous wheel: sony's mapping is the precedent (sony_seq_import.cpp:1946) —
-        // instant whole-semitone steps as 0xA4 plus the sixteenth-grid residual as 0xD8 — and
-        // the oracle slope sweep is linear in value x sensitivity at ~0.001888 sixteenths per
-        // unit (value 1024 x sens 1 -> 1.86 sixteenths, 1024 x 16 -> 31.7, 3200 x 16 -> 99.9;
-        // scratch/ps2/bend_slope.py). The Player's PitchSlide applies 2^(slide/192), the same
-        // ratio class as the oracle's register rewrite.
+        // The law and its oracle evidence live on applyBend above. The model has no continuous
+        // wheel: sony's mapping is the precedent (sony_seq_import.cpp:1946) - instant
+        // whole-semitone steps as 0xA4 plus the sixteenth-grid residual as 0xD8 - and the
+        // Player's PitchSlide applies 2^(slide/192), exactly the oracle's 2^(a1/3072) ratio law
+        // when slide = a1/16 sixteenths.
         case 0x5D: {
+          // THE SENSITIVITY HANDLER RESCALES THE BEND THAT IS ALREADY IN FORCE. The driver's
+          // 0x5314 handler reads the stored raw bend, multiplies it by the new byte and re-runs
+          // 0x51DC immediately, so a sensitivity change moves a sounding bend without a new
+          // 0x5C. The corpus does this 4 times (scratch/ps2/bend_census.py); emitting nothing
+          // here left those four bends at the old scale for the rest of the track.
           st.bendSens = static_cast<int>(static_cast<std::int8_t>(operands[0]));
+          if (st.bendValue != 0) applyBend();
           break;
         }
         case 0x5C: {
-          const int value =
+          st.bendValue =
               static_cast<int>(operands[0]) + (static_cast<int>(operands[1]) << 7) - 0x2000;
-          const int total16 = static_cast<int>(std::llround(
-              static_cast<double>(value) * static_cast<double>(st.bendSens) * 0.001888));
-          const int semis = total16 / 16;          // truncates toward zero (signed steps)
-          const int resid = total16 - semis * 16;  // -15..15
-          if (semis != st.emittedSemis) {
-            Event step;
-            step.tick = st.tick;
-            step.opcode = 0xA4;
-            step.category = Category::Control;
-            step.mnemonic = "PitchSlide";
-            step.operandBytes = 2;
-            step.raw[0] = 1;  // instantaneous — sony's encoding (sony_seq_import.cpp:1946-1956)
-            step.raw[1] = static_cast<std::uint8_t>(static_cast<std::int8_t>(
-                std::clamp(semis - st.emittedSemis, -127, 127)));
-            step.operand = 1;
-            st.events.push_back(step);
-            st.emittedSemis = semis;
-            ++stats.vibratoCommands;  // reused as the bend-event counter (no dedicated field)
-          }
-          if (resid != st.emittedTuning16) {
-            Event tuning;
-            tuning.tick = st.tick;
-            tuning.opcode = 0xD8;
-            tuning.category = Category::Control;
-            tuning.mnemonic = "Tuning";
-            tuning.operandBytes = 1;
-            tuning.raw[0] = static_cast<std::uint8_t>(static_cast<std::int8_t>(resid));
-            tuning.operand = static_cast<int>(tuning.raw[0]);
-            st.events.push_back(tuning);
-            st.emittedTuning16 = resid;
-            ++stats.vibratoCommands;
-          }
+          applyBend();
           break;
         }
         // ---- 0x28 varlen: consumed above, store nothing (docs/123: "0x28 is varlen") ----------------
@@ -1067,8 +1239,15 @@ codec::psx::Result<PsxImport> importSquarePs2(std::span<const std::uint8_t> bgm,
   for (std::uint32_t i = 0; i < nInstr; ++i) {
     SourceInstrument instrument;
     instrument.row = static_cast<int>(i);
-    instrument.label = "WD instrument " + std::to_string(i) + " (" +
-                       std::to_string(instrumentRegions[i].size()) + " region(s))";
+    // THE BANK ID IS IN THE LABEL (plan 122 §122.2.4/§122.2.6: instrument identity is bank +
+    // program; docs/123 §123.8 item 4 resolved the bank to the song's WD id). The bank's id
+    // field alone is invisible to the instrument browser, so it is carried in the row text
+    // ("WD 109 instrument 0 (3 region(s))"), and the same string is used for the two consumers
+    // (the pane's row and the source-instrument set) so a label cannot disagree with the model.
+    const std::string instrumentLabel =
+        "WD " + std::to_string(wdId) + " instrument " + std::to_string(i) + " (" +
+        std::to_string(instrumentRegions[i].size()) + " region(s))";
+    instrument.label = instrumentLabel;
     instrument.program = instrumentRegions[i].empty() ? -1 : instrumentRegions[i].front();
     for (const int art : instrumentRegions[i]) {
       const WdRegion& r = regions[static_cast<std::size_t>(art)];
@@ -1085,10 +1264,8 @@ codec::psx::Result<PsxImport> importSquarePs2(std::span<const std::uint8_t> bgm,
       region.volume = r.attenuation;
       instrument.regions.push_back(region);
     }
-    out.instrumentRows.push_back(PsxInstrumentRow{
-        static_cast<int>(i), instrument.program,
-        "WD instrument " + std::to_string(i) + " (" +
-            std::to_string(instrumentRegions[i].size()) + " region(s))"});
+    out.instrumentRows.push_back(PsxInstrumentRow{static_cast<int>(i), instrument.program,
+                                                 instrumentLabel});
     out.sourceInstruments.instruments.push_back(std::move(instrument));
   }
 
@@ -1108,7 +1285,9 @@ codec::psx::Result<PsxImport> importSquarePs2(std::span<const std::uint8_t> bgm,
              " (association BGM+4 == BGM+6 == WD+2 is checked by the caller/tests)");
   stats.note("square-ps2: " + std::to_string(stats.sourceTracks) + " source track(s), " +
              std::to_string(stats.keptTracks) + " kept, " + std::to_string(sourceNoteOns) +
-             " source note-on(s) paired into " + std::to_string(stats.notes) + " model note(s), " +
+             " source note-on(s) paired into " + std::to_string(stats.notes) + " model note(s) " +
+             "(+ " + std::to_string(stereoPairNotes) +
+             " stereo-pair second voice(s)), " +
              std::to_string(stats.emittedEvents) + " emitted event(s), " +
              std::to_string(stats.programs) + " articulation(s) from " +
              std::to_string(regions.size()) + " WD region(s), " + std::to_string(stats.samples) +

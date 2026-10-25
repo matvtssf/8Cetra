@@ -22,6 +22,17 @@
 //       [50, 5000], 102 In Zanarkand in [100, 8000] — with the exact numbers printed so the
 //       report can cite them. (docs/123 counts 147k note-ONS pre-pairing; after pairing the
 //       model carries fewer, so the bands are deliberately wide.)
+//   [7] velocity lane A/B, [8] SPU2 reverb routing A/B (both: two renders differing only in
+//       one PlayerOptions flag must not be byte-identical).
+//   [9] BANK-LABELLED ROWS: every articulation label starts "WD <id> region ...", every
+//       instrument row "WD <id> instrument ...", the id read from the WD itself (plan 122
+//       §122.2.4/§122.2.6, docs/123 §123.8 item 4). Pre-fix the labels had no id.
+//   [10] STEREO PAIR: one note on 102 In Zanarkand's piano pair yields TWO model notes with
+//       two different articulations and the measured hard-L/hard-R pans, and the rendered
+//       stereo image is L/R distinct. Measured through the oracle; pre-fix one voice, mono.
+//   [11] PITCH BEND: the measured 0x13E4 law (a1 = (value*sensitivity)>>5, a1/16 sixteenths)
+//       for a normal and an extreme corpus bend, the live 0x5D rescale, and the
+//       1493-vs-1625 reconciliation (1493 raw at 48 kHz == 1625 in our 44.1 kHz Player).
 //
 // Fixture-gated on AKSEQ_FFXPS2_DIR: exits 3 (CTest SKIP) when FFXPS2/ is absent, like
 // psf2_container. The [1] synthetic half runs first and is fixture-free; a synthetic failure
@@ -32,6 +43,8 @@
 #include "akseq/psf/psf_file.h"
 
 #include <algorithm>
+#include <bit>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -100,6 +113,144 @@ int countNotes(const PsxImport& song) {
   }
   return n;
 }
+
+// ---------------------------------------------------------------------------------------------------
+// Synthetic BGM builder: a real song's header (so +9..+B / PPQN keep the corpus values) with a
+// hand-written ONE-track event stream, in the docs/123 §123.2 layout (sequential u32-sized tracks,
+// varlen delta + opcode + operands, final 0x00). Used by the stereo-pair and pitch-bend suites to
+// play ONE measured case through the real importer without a synthesised WD: the fixture song's
+// WD (samples, regions, pans) is reused unchanged, so the case under test is the only variable.
+// ---------------------------------------------------------------------------------------------------
+struct SynthEvent {
+  int delta = 0;                      // ticks since the previous event
+  std::uint8_t op = 0;
+  std::vector<std::uint8_t> operands;  // docs/123 §123.3 widths; empty for 0-operand ops
+};
+
+void appendVarlen(std::vector<std::uint8_t>& out, std::uint32_t value) {
+  std::uint8_t chunks[5] = {};
+  int n = 0;
+  chunks[n++] = static_cast<std::uint8_t>(value & 0x7F);
+  value >>= 7;
+  while (value != 0) {
+    chunks[n++] = static_cast<std::uint8_t>(0x80 | (value & 0x7F));
+    value >>= 7;
+  }
+  for (int i = n - 1; i >= 0; --i) out.push_back(chunks[i]);
+}
+
+std::vector<std::uint8_t> buildSyntheticBgm(std::span<const std::uint8_t> baseBgm,
+                                            const std::vector<SynthEvent>& events) {
+  if (baseBgm.size() < 0x20) return {};
+  std::vector<std::uint8_t> out(baseBgm.begin(), baseBgm.begin() + 0x20);
+  out[8] = 1;  // one track
+  std::vector<std::uint8_t> payload;
+  for (const SynthEvent& event : events) {
+    appendVarlen(payload, static_cast<std::uint32_t>(event.delta));
+    payload.push_back(event.op);
+    payload.insert(payload.end(), event.operands.begin(), event.operands.end());
+  }
+  const std::uint32_t size = static_cast<std::uint32_t>(payload.size());
+  for (int shift = 0; shift < 32; shift += 8) {
+    out.push_back(static_cast<std::uint8_t>((size >> shift) & 0xFF));
+  }
+  out.insert(out.end(), payload.begin(), payload.end());
+  const std::uint32_t scoreLen = static_cast<std::uint32_t>(out.size());
+  for (int shift = 0; shift < 32; shift += 8) {
+    out[0x10 + static_cast<std::size_t>(shift / 8)] =
+        static_cast<std::uint8_t>((scoreLen >> shift) & 0xFF);
+  }
+  return out;
+}
+
+// THE MODEL'S PITCH OFFSET IN SIXTEENTHS OF A SEMITONE, decoded through the Player's own
+// semantics so the check reads the same number the audio path applies:
+//   * 0xA4 PitchSlide raw[1] is a DELTA in whole semitones (`start + semitones * 16` in
+//     player.cpp's 0xA4 case), so the cumulative A4 sum is the slide in sixteenths;
+//   * 0xD8 Tuning raw[0] is ABSOLUTE and spans one octave over 128 units:
+//     cue.a = lround(raw / 128 * 12 * 16) = lround(raw * 1.5) sixteenths.
+// The render's offset is pitchSlide + tuning (both semitone offsets in the modulation state).
+struct ModelPitchOffset {
+  int sixteenths = 0;   // A4 cumulative + the last D8
+  int a4Cumulative = 0; // A4 alone
+  int d8Applied = 0;    // the last D8 in sixteenths
+  int a4Count = 0;
+  int d8Count = 0;
+  std::int32_t lastChangeTick = -1;
+};
+
+ModelPitchOffset decodeModelPitchOffset(const PsxImport& song) {
+  ModelPitchOffset offset;
+  for (const auto& track : song.sequence.tracks) {
+    for (const auto& event : track.events) {
+      if (event.opcode == 0xA4) {
+        offset.a4Cumulative += static_cast<int>(static_cast<std::int8_t>(event.raw[1])) * 16;
+        ++offset.a4Count;
+        offset.lastChangeTick = event.tick;
+      } else if (event.opcode == 0xD8) {
+        const int raw = static_cast<int>(static_cast<std::int8_t>(event.raw[0]));
+        offset.d8Applied = static_cast<int>(std::lround(static_cast<double>(raw) * 1.5));
+        ++offset.d8Count;
+        offset.lastChangeTick = event.tick;
+      }
+    }
+  }
+  offset.sixteenths = offset.a4Cumulative + offset.d8Applied;
+  return offset;
+}
+
+// RAW WD REGION FLAGS, same chain walk order as the importer (`sampColl = ptr[0] +
+// nRegions*0x20`, per-instrument runs). The stereo-pair invariant below needs the three raw
+// fields the driver's pair law is expressed in; it does NOT re-derive the adjusted key ranges.
+struct WdRegionFlags {
+  bool stereo = false;
+  bool first = false;
+  std::uint8_t rawKeyHigh = 0;
+  std::uint32_t instrument = 0;
+};
+
+std::vector<WdRegionFlags> readWdRegionFlags(std::span<const std::uint8_t> wd) {
+  const auto rd32 = [&](std::size_t at) -> std::uint32_t {
+    if (at + 4 > wd.size()) return 0;
+    return static_cast<std::uint32_t>(wd[at]) | (static_cast<std::uint32_t>(wd[at + 1]) << 8) |
+           (static_cast<std::uint32_t>(wd[at + 2]) << 16) |
+           (static_cast<std::uint32_t>(wd[at + 3]) << 24);
+  };
+  std::vector<WdRegionFlags> out;
+  if (wd.size() < 0x20 || wd[0] != 'W' || wd[1] != 'D') return out;
+  const std::uint32_t nInstr = rd32(8);
+  const std::uint32_t nRegions = rd32(0x0C);
+  if (nInstr == 0 || nInstr > 256 || nRegions == 0 || 0x20 + nInstr * 4 > wd.size()) return out;
+  std::vector<std::uint32_t> pointers(nInstr);
+  for (std::uint32_t i = 0; i < nInstr; ++i) pointers[i] = rd32(0x20 + i * 4);
+  const std::uint32_t sampColl = pointers[0] + nRegions * 0x20;
+  if (pointers[0] > wd.size() || sampColl > wd.size()) return out;
+  for (std::uint32_t i = 0; i < nInstr; ++i) {
+    const std::uint32_t begin = pointers[i];
+    const std::uint32_t end = (i + 1 < nInstr) ? pointers[i + 1] : sampColl;
+    if (begin > wd.size() || end > wd.size() || end < begin) return {};
+    for (std::size_t off = begin; off + 0x20 <= end; off += 0x20) {
+      WdRegionFlags flags;
+      flags.stereo = (wd[off] & 0x01u) != 0;
+      flags.first = (wd[off + 1] & 0x01u) != 0;
+      flags.rawKeyHigh = wd[off + 0x14];
+      flags.instrument = i;
+      out.push_back(flags);
+    }
+  }
+  return out;
+}
+
+// THE MEASURED STEREO-PAIR LAW (the importer's isStereoPairLeft): the resolved region carries
+// bStereoRegion, the next region is not a first region, repeats the same raw key-high byte, and
+// belongs to the SAME instrument (a pair is the two halves of one instrument's region record).
+bool isMeasuredStereoPairLeft(const std::vector<WdRegionFlags>& flags, std::size_t art) {
+  if (art + 1 >= flags.size()) return false;
+  return flags[art].stereo && !flags[art + 1].first &&
+         flags[art + 1].rawKeyHigh == flags[art].rawKeyHigh &&
+         flags[art + 1].instrument == flags[art].instrument;
+}
+
 
 // ---------------------------------------------------------------------------------------------------
 // [1] detection (fixture-free half + one real file)
@@ -186,6 +337,19 @@ int corpusSuite(const fs::path& dir) {
   int notesMissingProgram = 0;  // Notes whose previous event is NOT a 0xA1 — would be wrong-art
   int notesWithVelocity = 0;    // Notes carrying operandBytes==1, operand 0..127
   int notesBelowFullVelocity = 0;  // ... of those, operand < 127 (so the lane A/B can differ)
+  // [9] BANK-LABELLED ROWS (plan 122 §122.2.4/§122.2.6; docs/123 §123.8 item 4). The model's
+  // AkaoBank::id is the song's WD id, and the browser can only show bank + program if the row
+  // labels carry it: "WD <id> region N (instr M)" / "WD <id> instrument I (...)".
+  int artLabelsChecked = 0;
+  int artLabelFailures = 0;
+  int instrLabelsChecked = 0;
+  int instrLabelFailures = 0;
+  // [10-corpus] STEREO PAIRS: every pair-left region under the measured law (the raw WD flags,
+  // read independently below) must be sounded by the same number of model notes on BOTH halves.
+  // Pre-fix the importer resolved ONE articulation per note, so only left halves sounded.
+  int stereoPairsChecked = 0;
+  int stereoPairsUnbalanced = 0;
+  int stereoPairNotes = 0;
 
   for (const fs::path& mini : minis) {
     const auto parsed = parseFile(mini);
@@ -255,6 +419,27 @@ int corpusSuite(const fs::path& dir) {
         ++droppedLines[line];
       }
     }
+    // [9] BANK-LABELLED ROWS: the bank id is the WD id, prefixed on every articulation and
+    // every source-instrument row. The check reads the id from the WD itself (WD+2), so it
+    // fails if the importer leaves it out of the label ("WD region 0 ...", the pre-fix text).
+    // Articulation labels live in `AkaoBank::articulationNames` (parallel to `articulations`;
+    // buildPsxBank fills it from PsxArtSpec::label), which is what the instrument panel shows.
+    const std::string bankPrefix = "WD " + std::to_string(static_cast<unsigned>(wdId));
+    if (song.bank.articulationNames.size() != song.bank.articulations.size()) {
+      ++artLabelFailures;  // the label vector must be parallel: one name per articulation
+    }
+    for (std::size_t art = 0; art < song.bank.articulations.size(); ++art) {
+      ++artLabelsChecked;
+      const bool labelled = art < song.bank.articulationNames.size() &&
+                            song.bank.articulationNames[art].starts_with(bankPrefix + " region ");
+      if (!labelled) ++artLabelFailures;
+    }
+    for (const auto& row : song.instrumentRows) {
+      ++instrLabelsChecked;
+      if (!row.label.starts_with(bankPrefix + " instrument ")) ++instrLabelFailures;
+    }
+
+    std::map<int, int> notesByArt;  // articulation -> model notes that carried it
     // P3 counters: bends mapped to 0xA4, reverb send defaulted on per kept track.
     // CHORD-ART INVARIANT: every Note must be immediately preceded by its own 0xA1
     // ProgramChange. The decoder emits the pair together (emitNote) and the stable_sort
@@ -274,6 +459,7 @@ int corpusSuite(const fs::path& dir) {
         if (event.category == akseq::codec::akao::Category::Note) {
           if (prev != nullptr && prev->opcode == 0xA1) {
             ++notesWithOwnProgram;
+            ++notesByArt[prev->operand];
           } else {
             ++notesMissingProgram;
           }
@@ -286,6 +472,33 @@ int corpusSuite(const fs::path& dir) {
         }
         prev = &event;
       }
+    }
+
+    // [10-corpus] the stereo-pair invariant, against the WD's own raw flags.
+    const std::vector<WdRegionFlags> regionFlags = readWdRegionFlags(wd);
+    for (std::size_t art = 0; art + 1 < regionFlags.size(); ++art) {
+      if (!isMeasuredStereoPairLeft(regionFlags, art)) continue;
+      ++stereoPairsChecked;
+      const auto countOf = [&](std::size_t index) {
+        const auto it = notesByArt.find(static_cast<int>(index));
+        return it == notesByArt.end() ? 0 : it->second;
+      };
+      const int left = countOf(art);
+      const int right = countOf(art + 1);
+      // INVARIANT: the right half can never be sounded LESS than the left (every left note emits
+      // its right-half partner; a right-half region that is itself stereo-flagged may additionally
+      // be a resolved articulation for keys outside the left half's range, which only adds notes).
+      // Pre-fix the right count was 0 for every pair the corpus actually sounds.
+      if (right < left) {
+        ++stereoPairsUnbalanced;
+        if (stereoPairsUnbalanced <= 12) {
+          std::printf("    unbalanced pair: %s arts %zu/%zu notes %d/%d (pan %d/%d)\n",
+                      mini.filename().string().c_str(), art, art + 1, left, right,
+                      static_cast<int>(song.bank.articulations[art].percussionPan),
+                      static_cast<int>(song.bank.articulations[art + 1].percussionPan));
+        }
+      }
+      stereoPairNotes += left + right;
     }
   }
 
@@ -333,6 +546,27 @@ int corpusSuite(const fs::path& dir) {
                                                std::to_string(minTracks) + ".." +
                                                std::to_string(maxTracks) + ")");
   check(idMismatches == 0, "bank.id matches BGM+6 (== WD+2) on every song");
+
+  // [9] BANK-LABELLED ROWS: the id is in the text the instrument browser shows.
+  std::printf("  bank-labelled rows: %d articulations, %d instrument rows checked\n",
+              artLabelsChecked, instrLabelsChecked);
+  check(artLabelsChecked > 0 && artLabelFailures == 0,
+        "every articulation label is bank-labelled with the WD id (\"WD <id> region ...\"; " +
+            std::to_string(artLabelFailures) + " without it)");
+  check(instrLabelsChecked > 0 && instrLabelFailures == 0,
+        "every instrument row label is bank-labelled with the WD id (\"WD <id> instrument ...\"; " +
+            std::to_string(instrLabelFailures) + " without it)");
+
+  // [10-corpus] STEREO PAIRS: each pair-left region sounds on BOTH halves, equally often.
+  std::printf("  stereo pairs: %d checked, %d unbalanced, %d notes on pair halves\n",
+              stereoPairsChecked, stereoPairsUnbalanced, stereoPairNotes);
+  check(stereoPairsChecked > 0 && stereoPairNotes > 0,
+        "the corpus has stereo pairs sounded as two voices (" +
+            std::to_string(stereoPairsChecked) + " pair(s) checked, " +
+            std::to_string(stereoPairNotes) + " notes on pair halves)");
+  check(stereoPairsUnbalanced == 0,
+        "no stereo pair's right half is sounded less than its left (" +
+            std::to_string(stereoPairsUnbalanced) + " short)");
 
   // [4] the distinct dropped opcodes are real and the lines carry the prefix.
   std::printf("  dropped-opcode lines (distinct): %zu\n", droppedLines.size());
@@ -587,6 +821,253 @@ void reverbRouteSuite(const fs::path& dir) {
             std::to_string(sumSpu2) + ")");
 }
 
+// [10] STEREO PAIR: ONE NOTE -> TWO SOUNDING VOICES, HARD LEFT / HARD RIGHT.
+//      MEASURED through the PSF-SPU-Player oracle (scratch/ps2/layers_probe.py): 102 In Zanarkand
+//      program 0 key 57 writes a KEYON mask of TWO voices; voice 0 plays the left region's sample
+//      with VOLL 4863 / VOLR 0, voice 1 the next region's sample with VOLL 0 / VOLR 4863. The
+//      importer used to resolve ONE articulation per note, so the right half never sounded. The
+//      synthetic score below is a REAL 102 BGM header + one hand-written track through the real
+//      102 WD: program 0, key 57 (a piano stereo pair), so the only variable is the pairing law.
+//      Pre-fix this suite fails three ways: one Note at tick 0, no per-note pans, one sounding
+//      voice, and the two output channels identical. It also fails if the PLAYER loses the
+//      per-note articulation (Cue::art, player.h): same-frame cues are applied grouped by kind
+//      and ProgramChange sorts before NoteOn, so both halves of the pair would take the LAST
+//      program of the frame - measured before that fix: 2 voices audible, both hard right,
+//      sum|L| = 0. The render is DRY so the reverb's own L/R asymmetry cannot fake the check.
+// ---------------------------------------------------------------------------------------------------
+void stereoPairSuite(const fs::path& dir) {
+  std::printf("-- [10] 102 In Zanarkand stereo-pair note -> two voices L/R\n");
+  const auto parsed = parseFile(dir / "102 In Zanarkand.minipsf2");
+  check(parsed.ok(), "102 In Zanarkand.minipsf2 parses for the stereo-pair suite");
+  if (!parsed.ok()) return;
+  const auto [bgm, wd] = members(parsed.value);
+  if (bgm.empty() || wd.empty()) {
+    check(false, "102 In Zanarkand holds a BGM and a WD");
+    return;
+  }
+  // The measured scenario: tempo 120, wave slot 0, program 0, volume 127, ONE note key 57
+  // vel 127, released 192 ticks later. 102's program 0 is the 20-region piano: key 57 sits in
+  // the 55-60 stereo pair.
+  const std::vector<std::uint8_t> synthetic =
+      buildSyntheticBgm(bgm, {
+                                  {0, 0x08, {120}},
+                                  {0, 0x0D, {0}},
+                                  {0, 0x20, {0}},
+                                  {0, 0x22, {127}},
+                                  {0, 0x11, {57, 127}},
+                                  {192, 0x1A, {57}},
+                                  {0, 0x00, {}},
+                              });
+  check(!synthetic.empty(), "the synthetic stereo-pair BGM is non-empty");
+  PsxImportOptions options;
+  options.maxModelTracks = codec::akao::kMaxModelTracks;
+  const auto imported = importSquarePs2(synthetic, wd, options);
+  check(imported.ok(), "the synthetic stereo-pair score imports (" +
+                           (imported.ok() ? std::string("ok")
+                                          : psf::codeName(imported.error.code)) + ")");
+  if (!imported.ok()) return;
+  const PsxImport& song = imported.value;
+
+  // ONE note-on must produce TWO model notes at tick 0 with two different articulations and the
+  // measured pans (region pan bytes 128 -> hard left 0, 255 -> hard right 127).
+  std::vector<const akseq::codec::akao::Event*> notesAtZero;
+  std::vector<int> artsAtZero;
+  for (const auto& track : song.sequence.tracks) {
+    const akseq::codec::akao::Event* previous = nullptr;
+    for (const auto& event : track.events) {
+      if (event.category == akseq::codec::akao::Category::Note && event.tick == 0) {
+        notesAtZero.push_back(&event);
+        artsAtZero.push_back(previous != nullptr && previous->opcode == 0xA1 ? previous->operand : -1);
+      }
+      previous = &event;
+    }
+  }
+  std::printf("  tick-0 notes = %zu, articulations = %d/%d\n", notesAtZero.size(),
+              artsAtZero.empty() ? -1 : artsAtZero[0],
+              artsAtZero.size() > 1 ? artsAtZero[1] : -1);
+  check(notesAtZero.size() == 2, "one stereo-pair note-on yields TWO model notes (got " +
+                                     std::to_string(notesAtZero.size()) + ")");
+  if (notesAtZero.size() == 2) {
+    check(artsAtZero[0] >= 0 && artsAtZero[1] >= 0 && artsAtZero[0] != artsAtZero[1],
+          "the two notes carry two DIFFERENT articulations (" + std::to_string(artsAtZero[0]) +
+              " and " + std::to_string(artsAtZero[1]) + ")");
+    check(notesAtZero[0]->key == 57 && notesAtZero[1]->key == 57,
+          "both notes carry the source key 57");
+    if (artsAtZero[0] >= 0 && artsAtZero[1] >= 0 &&
+        static_cast<std::size_t>(std::max(artsAtZero[0], artsAtZero[1])) <
+            song.bank.articulations.size()) {
+      const int leftPan =
+          song.bank.articulations[static_cast<std::size_t>(artsAtZero[0])].percussionPan;
+      const int rightPan =
+          song.bank.articulations[static_cast<std::size_t>(artsAtZero[1])].percussionPan;
+      std::printf("  pair pans: art%d=%d (hard left 0), art%d=%d (hard right 127)\n",
+                  artsAtZero[0], leftPan, artsAtZero[1], rightPan);
+      check(leftPan == 0 && rightPan == 127,
+            "the measured pans land on the two rows (got " + std::to_string(leftPan) + " and " +
+                std::to_string(rightPan) + ")");
+      check(song.bank.articulations[static_cast<std::size_t>(artsAtZero[0])].spuStart !=
+                song.bank.articulations[static_cast<std::size_t>(artsAtZero[1])].spuStart,
+            "the two rows key DIFFERENT samples (the pair's L and R bodies)");
+    } else {
+      check(false, "both pair articulations are inside the bank");
+    }
+  }
+
+  // THE RENDER: two voices sounding at once and the stereo image distinct. Pre-fix: one centred
+  // voice, so the two channels are identical by construction.
+  constexpr int kSampleRate = 44100;
+  constexpr double kSeconds = 0.5;
+  play::PlayerOptions playerOptions;
+  playerOptions.sampleRate = kSampleRate;
+  playerOptions.allocation = config::ChannelAllocation::LowestPriority;
+  playerOptions.bank = std::make_shared<const play::AkaoBank>(song.bank);
+  playerOptions.loop = false;
+  playerOptions.playbackSeconds = kSeconds;
+  playerOptions.polyphonicTracks = true;  // the FFX session setting (ui/playback.cpp)
+  // DRY, so "L/R distinct" can only come from the pair's own pans: the PS1 reverb tail is itself
+  // L/R asymmetric (measured on the pre-fix code: a lone centred voice showed a non-zero L-R
+  // difference through the reverb), and a wet path would let a mono voice pass the check.
+  playerOptions.reverbWetPercent = 0;
+  play::Player player(song.sequence, playerOptions);
+  const std::size_t frames = static_cast<std::size_t>(kSeconds * kSampleRate);
+  std::vector<std::int16_t> stereo(frames * 2, 0);
+  constexpr std::size_t kChunk = 512;
+  std::size_t done = 0;
+  std::uint64_t maxVoices = 0;
+  while (done < frames) {
+    const std::size_t count = std::min(kChunk, frames - done);
+    player.render(stereo.data() + done * 2, count);
+    done += count;
+    maxVoices = std::max(maxVoices, player.soundingVoices());
+  }
+  std::int64_t sumLeft = 0;
+  std::int64_t sumRight = 0;
+  std::int64_t maxChannelDiff = 0;
+  for (std::size_t frame = 0; frame < frames; ++frame) {
+    sumLeft += std::abs(static_cast<int>(stereo[frame * 2]));
+    sumRight += std::abs(static_cast<int>(stereo[frame * 2 + 1]));
+    maxChannelDiff = std::max<std::int64_t>(
+        maxChannelDiff, std::abs(static_cast<int>(stereo[frame * 2]) -
+                                 static_cast<int>(stereo[frame * 2 + 1])));
+  }
+  const int voiceCount = std::popcount(maxVoices);
+  std::printf("  render: max sounding voices = %d (mask 0x%llX), sum|L| = %lld, sum|R| = %lld, "
+              "max|L-R| = %lld\n",
+              voiceCount, static_cast<unsigned long long>(maxVoices),
+              static_cast<long long>(sumLeft), static_cast<long long>(sumRight),
+              static_cast<long long>(maxChannelDiff));
+  check(voiceCount >= 2, "the stereo-pair note sounds TWO voices at once (max " +
+                             std::to_string(voiceCount) + ")");
+  check(sumLeft > 0 && sumRight > 0, "both output channels are non-silent");
+  check(maxChannelDiff > 0, "the rendered stereo image is L/R distinct (max |L-R| = " +
+                               std::to_string(maxChannelDiff) + ")");
+}
+
+// ---------------------------------------------------------------------------------------------------
+// [11] PITCH BEND: THE MEASURED 0x13E4 LAW, AND THE 1493-vs-1625 RECONCILIATION.
+//      MEASURED (scratch/ps2/partb_probe.py, traces under scratch/ps2/partb/): the driver stores
+//      value = b0 + (b1<<7) - 0x2000, applies a1 = (value * sensitivity) >> 5, and 0x13E4 turns
+//      a1 into a pitch step of a1/16 sixteenths of a semitone. Raw PITCH writes of voice 0, key
+//      60 on 109 Battle program 0: no bend 1493; (value 1024, sens 16) 1675 = 1493 * 2^(512/3072);
+//      (value -8192, sens 24) 373 = 1493 * 2^(-6144/3072) = two octaves down. The zero-bend 0x5C
+//      writes 1493 - the SAME value as no bend, so there is no 0x5C-vs-note-on divergence. The
+//      1625 the P0 doc quoted is the ORACLE's voice-table pitch: PeOPS2's SetPitch() stores the
+//      register scaled by 48000/44100 (1493 * 48/44.1 = 1625), and our 44.1 kHz Player's 1625 is
+//      the same physical pitch. The old 0.001888 coefficient AND a wrong 0xD8 unit made the old
+//      model land at -373 sixteenths where the driver moves -384 (0.7 semitone off on 308
+//      Pursuit's maximum bend).
+// ---------------------------------------------------------------------------------------------------
+void pitchBendSuite(const fs::path& dir) {
+  std::printf("-- [11] pitch-bend law (0x5C/0x5D -> A4/D8) and the 1493/1625 reconciliation\n");
+  const auto parsed = parseFile(dir / "109 Battle.minipsf2");
+  check(parsed.ok(), "109 Battle.minipsf2 parses for the pitch-bend suite");
+  if (!parsed.ok()) return;
+  const auto [bgm, wd] = members(parsed.value);
+  if (bgm.empty() || wd.empty()) {
+    check(false, "109 Battle holds a BGM and a WD");
+    return;
+  }
+  PsxImportOptions options;
+  options.maxModelTracks = codec::akao::kMaxModelTracks;
+  const auto importCase = [&](const std::vector<SynthEvent>& events) {
+    const std::vector<std::uint8_t> synthetic = buildSyntheticBgm(bgm, events);
+    if (synthetic.empty()) return codec::psx::Result<PsxImport>{};
+    return importSquarePs2(synthetic, wd, options);
+  };
+  // value 1024 = bytes (0,72); sensitivity 16: a1 = 1024*16 >> 5 = 512 -> 32.0 sixteenths
+  // = exactly two semitones, which the old 0.001888 coefficient turned into 31.
+  {
+    const auto imported = importCase({
+        {0, 0x5D, {16}},
+        {0, 0x5C, {0, 72}},
+        {0, 0x11, {60, 127}},
+        {192, 0x1A, {60}},
+        {0, 0x00, {}},
+    });
+    check(imported.ok(), "the (value 1024, sensitivity 16) bend score imports");
+    if (imported.ok()) {
+      const ModelPitchOffset offset = decodeModelPitchOffset(imported.value);
+      std::printf("  (1024, sens 16): A4 x%d, D8 x%d, offset = %d sixteenths\n", offset.a4Count,
+                  offset.d8Count, offset.sixteenths);
+      check(offset.sixteenths == 32,
+            "value 1024 x sensitivity 16 maps to 32 sixteenths = 2 semitones (got " +
+                std::to_string(offset.sixteenths) + ")");
+      // THE RECONCILIATION PIN: the importer's bank plays key 60 at 1625 on a 44.1 kHz render,
+      // which is the driver's 1493 raw write at the PS2's 48 kHz: 1493 * 48000/44100 = 1625.
+      const int playerPitch = imported.value.bank.pitchFor(60, 0, 44100);
+      std::printf("  1493 raw (48 kHz) * 48000/44100 = %d; bank.pitchFor(60, art0, 44100) = %d\n",
+                  static_cast<int>(std::lround(1493.0 * 48000.0 / 44100.0)), playerPitch);
+      check(playerPitch == 1625,
+            "the bank's key-60 pitch is 1625 at 44.1 kHz = the measured 1493 raw write at "
+            "48 kHz (got " + std::to_string(playerPitch) + ")");
+    }
+  }
+  // The maximum real-corpus bend (308 Pursuit: value -8192, sensitivity 24) is TWO OCTAVES:
+  // a1 = -6144 -> -384 sixteenths. The old coefficient + D8 unit produced -373.
+  {
+    const auto imported = importCase({
+        {0, 0x5D, {24}},
+        {0, 0x5C, {0, 0}},  // value -8192: 0 + 0 - 0x2000
+        {0, 0x11, {60, 127}},
+        {192, 0x1A, {60}},
+        {0, 0x00, {}},
+    });
+    check(imported.ok(), "the (value -8192, sensitivity 24) bend score imports");
+    if (imported.ok()) {
+      const ModelPitchOffset offset = decodeModelPitchOffset(imported.value);
+      std::printf("  (-8192, sens 24): offset = %d sixteenths (A4 %d, D8 %d)\n", offset.sixteenths,
+                  offset.a4Cumulative, offset.d8Applied);
+      check(offset.sixteenths == -384,
+            "value -8192 x sensitivity 24 maps to -384 sixteenths = -24 semitones (got " +
+                std::to_string(offset.sixteenths) + ")");
+    }
+  }
+  // 0x5D WHILE A BEND IS LIVE resales it: the driver's 0x5314 handler re-runs 0x51DC.
+  // (value 1024, sensitivity 2) = 4 sixteenths, then sensitivity 16 at tick 24 = 32 sixteenths.
+  {
+    const auto imported = importCase({
+        {0, 0x5D, {2}},
+        {0, 0x5C, {0, 72}},
+        {24, 0x5D, {16}},
+        {0, 0x11, {60, 127}},
+        {192, 0x1A, {60}},
+        {0, 0x00, {}},
+    });
+    check(imported.ok(), "the live sensitivity-rescale score imports");
+    if (imported.ok()) {
+      const ModelPitchOffset offset = decodeModelPitchOffset(imported.value);
+      std::printf("  live rescale: offset = %d sixteenths, last change tick = %d\n",
+                  offset.sixteenths, offset.lastChangeTick);
+      check(offset.sixteenths == 32,
+            "a 0x5D while a bend is live rescales it to 32 sixteenths (got " +
+                std::to_string(offset.sixteenths) + ")");
+      check(offset.lastChangeTick == 24,
+            "the rescale is emitted at the 0x5D's tick 24 (got " +
+                std::to_string(offset.lastChangeTick) + ")");
+    }
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -602,6 +1083,8 @@ int main() {
   polyphonySuite(dir);
   velocitySuite(dir);
   reverbRouteSuite(dir);
+  stereoPairSuite(dir);
+  pitchBendSuite(dir);
   std::printf("-- %d passed, %d failed\n", g_passed, g_failed);
   return g_failed > 0 ? 1 : 0;
 }
