@@ -221,6 +221,19 @@ struct OutputRequest {
   // NORMAL CASE and means "the model's numbers already are the target's", which is what the converters do
   // when no mapping was applied (their documented default). Drivers other than the SNES trio ignore it.
   std::map<int, int> programMap;
+  // =========================================================================
+  // THE SESSION'S TWO MODEL EXTENSIONS, when the target can carry them (docs/138)
+  // =========================================================================
+  //
+  // Most writers ignore both. The Impulse Tracker writer is the one that consumes them today: an `.it`
+  // export from an IT document must keep the per-note Velocity table (the tab the user edits — requirement
+  // 7) and the source instrument list (its key-split regions and names — requirement 6), and neither lives
+  // in `Sequence`/`AkaoBank`. Null is the ordinary FF7/FF8/FF9/SNES/NES case and changes nothing: those
+  // writers read exactly the fields they read before these existed.
+  //
+  // LIFETIME: borrowed for the duration of `encode()` only; the caller owns both and must keep them alive.
+  const edit::NoteVelocities* velocities = nullptr;
+  const config::InstrumentModel* instrumentModel = nullptr;
   // The song title, already resolved by the caller. Used only for the tag it writes (never for logic).
   std::string title;
 };
