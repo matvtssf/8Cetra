@@ -54,6 +54,8 @@
 #include <cstdint>
 #include <vector>
 
+#include "akseq/chip/spu_reverb.h"  // the seven standard PSX presets the driver selects from
+
 namespace akseq::chip::spu {
 
 // One core's complete reverb configuration: the absolute area window (halfword indices into
@@ -175,11 +177,96 @@ inline constexpr std::size_t kSpu2ReverbCores = 2;
 inline constexpr const Spu2ReverbConfig* kFfxSpu2ReverbConfigs[kSpu2ReverbCores] = {
     &kFfxSpu2ReverbCore0, &kFfxSpu2ReverbCore1};
 
-// The window span PCSX2's RevbGetIndexer uses: end = (eea & 0xFFFFF) | 0xFFFF.
+// THE WINDOW SPAN PCSX2's RevbGetIndexer uses: end = (eea & 0xFFFFF) | 0xFFFF.
 [[nodiscard]] inline std::uint32_t spu2ReverbSpan(const Spu2ReverbConfig& c) noexcept {
   const std::uint32_t start = c.esa & 0xFFFFFu;
   const std::uint32_t end = (c.eea & 0xFFFFFu) | 0xFFFFu;
   return end >= start ? (end - start) + 1u : 0u;
+}
+
+// ---- THE SONG'S OWN ROOM: THE DRIVER CONFIGURES A PRESET PER SONG --------------------------------
+//
+// MEASURED (oracle traces of all 92 FFX fixtures; scratch/ps2/zan/songs.py classifies each one, and
+// scratch/ps2/reverb_full_dump.txt / zan/102_4s.jsonl carry the register dumps): the driver does NOT
+// use one fixed room. At startup it writes the standard PSX preset from libsd.irx, scaling every
+// area offset by 4 (Studio Large's mLSAME 0x0DFB lands as 0x37EC) and sizing the area window from the
+// largest offset: span = align16(4 * (largestOffsetUnit + 1)) halfwords, ESA = top of core 0's half.
+// Two presets appear in the corpus:
+//   * Studio Large (type 3, the driver's startup default): 109 Battle writes 0x6F60/0x4FA8/... and
+//     ESA 0x000FC810 (core 1 0x0000C810) - the values kFfxSpu2ReverbCore0/1 carry;
+//   * Hall (type 4): 102 In Zanarkand re-writes the whole area at 0.172 s with 0x6000/0x5000/...,
+//     offsets 0x56E8 (mLSAME 0x15BA * 4) and ESA 0x000FA910 (core 1 0x0000A910) - a LONGER room
+//     (0x56F0 halfwords vs 0x37F0), which is the reported "the reverb should be longer".
+// Both cores' windows are the same span; core 1's ESA drops the 0xF0000 base and its EEA is the
+// upper halfword 0xFFFF (PCSX2's per-core register block).
+//
+// This builds a core's configuration from the preset table by the law above. It reproduces the two
+// measured constants FIELD FOR FIELD (tests/spu_reverb.cpp asserts it), so the measured tables stay
+// the oracle and this is the generalisation. Preset types the FFX corpus never selects are computed
+// by the same law but remain [U]: no fixture exercises them.
+[[nodiscard]] inline Spu2ReverbConfig spu2ReverbConfigForPreset(int type, int core) noexcept {
+  using std::max;
+  Spu2ReverbConfig c{};
+  const ReverbPreset* p = reverbPresetForType(static_cast<unsigned>(type));
+  if (p == nullptr || core < 0 || core >= static_cast<int>(kSpu2ReverbCores)) return c;
+  const std::uint16_t largest = max({p->mLSAME, p->mRSAME, p->mLCOMB1, p->mRCOMB1, p->mLCOMB2,
+                                     p->mRCOMB2, p->mLCOMB3, p->mRCOMB3, p->mLCOMB4, p->mRCOMB4,
+                                     p->mLDIFF, p->mRDIFF, p->mLAPF1, p->mRAPF1, p->mLAPF2,
+                                     p->mRAPF2});
+  const std::uint32_t span = (4u * (static_cast<std::uint32_t>(largest) + 1u) + 15u) & ~15u;
+  c.name = "FFX SPU2 room";
+  if (core == 0) {
+    c.esa = 0x100000u - span;
+    c.eea = 0x000FFFFFu;
+  } else {
+    c.esa = 0x010000u - span;
+    c.eea = 0x0000FFFFu;
+  }
+  const auto x4 = [](std::uint16_t v) noexcept -> std::uint32_t {
+    return static_cast<std::uint32_t>(v) * 4u;
+  };
+  // Register order and field names are the ones kFfxSpu2ReverbCore0/1 record from the trace; the
+  // preset field each register came from is proven by comparing the two measured configs (Studio
+  // Large and Hall) against the dumps - see the comment above.
+  c.apf1Size = x4(p->dAPF1);
+  c.apf2Size = x4(p->dAPF2);
+  // The register each field sits in is proven by the two measured rooms (see above). The `m` fields are
+  // the IIR/comb DESTINATIONS and the `d` fields the SOURCES; the preset struct's own declaration order
+  // groups them differently from the driver's write order, so this mapping is by name.
+  c.sameLSrc = x4(p->dLSAME);
+  c.sameRSrc = x4(p->dRSAME);
+  c.diffLSrc = x4(p->dLDIFF);
+  c.diffRSrc = x4(p->dRDIFF);
+  c.sameLDst = x4(p->mLSAME);
+  c.sameRDst = x4(p->mRSAME);
+  c.diffLDst = x4(p->mLDIFF);
+  c.diffRDst = x4(p->mRDIFF);
+  c.comb1LSrc = x4(p->mLCOMB1);
+  c.comb1RSrc = x4(p->mRCOMB1);
+  c.comb2LSrc = x4(p->mLCOMB2);
+  c.comb2RSrc = x4(p->mRCOMB2);
+  c.comb3LSrc = x4(p->mLCOMB3);
+  c.comb3RSrc = x4(p->mRCOMB3);
+  c.comb4LSrc = x4(p->mLCOMB4);
+  c.comb4RSrc = x4(p->mRCOMB4);
+  c.apf1LDst = x4(p->mLAPF1);
+  c.apf1RDst = x4(p->mRAPF1);
+  c.apf2LDst = x4(p->mLAPF2);
+  c.apf2RDst = x4(p->mRAPF2);
+  c.iirVol = static_cast<std::int16_t>(p->vIIR);
+  c.comb1Vol = static_cast<std::int16_t>(p->vCOMB1);
+  c.comb2Vol = static_cast<std::int16_t>(p->vCOMB2);
+  c.comb3Vol = static_cast<std::int16_t>(p->vCOMB3);
+  c.comb4Vol = static_cast<std::int16_t>(p->vCOMB4);
+  c.wallVol = static_cast<std::int16_t>(p->vWALL);
+  c.apf1Vol = static_cast<std::int16_t>(p->vAPF1);
+  c.apf2Vol = static_cast<std::int16_t>(p->vAPF2);
+  c.inCoefL = static_cast<std::int16_t>(p->vLIN);
+  c.inCoefR = static_cast<std::int16_t>(p->vRIN);
+  // The FFX driver settles EVOLL/EVOLR at 0x2800 on both cores (measured on 109 and 102).
+  c.evoll = static_cast<std::int16_t>(0x2800);
+  c.evolr = static_cast<std::int16_t>(0x2800);
+  return c;
 }
 
 // THE UNIT. Interface mirrors SpuReverb so the Player's call sites are the same shape:

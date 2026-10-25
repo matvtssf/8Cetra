@@ -599,8 +599,18 @@ Player::Player(const Sequence& sequence, const PlayerOptions& options) {
       // Players in one 1 MB thread stack, and the inline array tipped that frame into a stack overflow.
       spu2Reverbs_ =
           std::make_unique<std::array<chip::spu::Spu2Reverb, chip::spu::kSpu2ReverbCores>>();
+      // THE SONG'S OWN ROOM, not one fixed room for every FFX song. The driver configures a preset
+      // per song (measured: 68 of 92 keep the startup Studio Large, 24 switch the whole area to Hall
+      // - square_ps2_reverb.h carries the table and its provenance), and the import stores the
+      // measured preset in `sequence.reverbType`. The generator reproduces the two measured windows
+      // field for field (tests/spu_reverb.cpp): Studio Large = 0xFC810/0xC810, Hall = 0xFA910/0xA910.
+      // A sequence that names no usable preset keeps the driver's startup default (Studio Large, 3).
+      const int roomPreset =
+          (sequence.reverbType >= 1 && sequence.reverbType < 7) ? sequence.reverbType : 3;
       for (std::size_t core = 0; core < spu2Reverbs_->size(); ++core) {
-        (*spu2Reverbs_)[core].configure(chip::spu::kFfxSpu2ReverbConfigs[core],
+        spu2ReverbConfigs_[core] =
+            chip::spu::spu2ReverbConfigForPreset(roomPreset, static_cast<int>(core));
+        (*spu2Reverbs_)[core].configure(&spu2ReverbConfigs_[core],
                                         static_cast<double>(sampleRate_));
         (*spu2Reverbs_)[core].setWetPercent(options.reverbWetPercent);
       }

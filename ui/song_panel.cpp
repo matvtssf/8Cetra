@@ -1051,19 +1051,31 @@ void SongPanel::refresh() {
   // Reverb" beside the SPU2's 2 MB sample budget — the PS1 model's numbers for a machine that is not
   // playing. Read the MEASURED configs, so the card and the modal cannot describe different rooms.
   if (facts_.driverId == QStringLiteral("ffx")) {
-    const akseq::chip::spu::Spu2ReverbConfig& core0 = akseq::chip::spu::kFfxSpu2ReverbCore0;
-    const akseq::chip::spu::Spu2ReverbConfig& core1 = akseq::chip::spu::kFfxSpu2ReverbCore1;
+    // THE SONG'S OWN ROOM, not one fixed room for every FFX song: the driver selects a preset per song
+    // (measured: 68 of 92 keep the startup Studio Large, 24 switch the whole area to Hall), the import
+    // stores it in `sequence.reverbType`, and the Player configures the two SPU2 units from it. The card
+    // must name what is sounding, so the config is GENERATED from that same field (chip/spu2_reverb.h).
+    const int roomType = (facts_.reverbType >= 1 && facts_.reverbType < 7) ? facts_.reverbType : 3;
+    const akseq::chip::spu::Spu2ReverbConfig core0 =
+        akseq::chip::spu::spu2ReverbConfigForPreset(roomType, 0);
+    const akseq::chip::spu::Spu2ReverbConfig core1 =
+        akseq::chip::spu::spu2ReverbConfigForPreset(roomType, 1);
+    const akseq::chip::spu::ReverbPreset* roomPreset =
+        akseq::chip::spu::reverbPresetForType(static_cast<unsigned>(roomType));
+    const QString roomName =
+        roomPreset != nullptr ? QString::fromUtf8(roomPreset->name) : QStringLiteral("Studio Large");
     const std::uint32_t span0 = akseq::chip::spu::spu2ReverbSpan(core0);
     const std::uint32_t span1 = akseq::chip::spu::spu2ReverbSpan(core1);
-    reverbButton_->setText(QStringLiteral("Studio Large (SPU2 core 0 + core 1)  •  Configure..."));
+    reverbButton_->setText(QStringLiteral("%1 (SPU2 core 0 + core 1)  •  Configure...").arg(roomName));
     reverbButton_->setToolTip(QStringLiteral(
         "Two independent SPU2 reverb units, one per 24-voice core, configured from the FFX driver's own "
-        "measured register writes. Core 0 window ESA 0x%1 (%2 halfwords), core 1 window ESA 0x%3 (%4 "
-        "halfwords); coefficients are the standard Studio Large room.")
+        "measured register writes for THIS song. Core 0 window ESA 0x%1 (%2 halfwords), core 1 window ESA "
+        "0x%3 (%4 halfwords); coefficients are the standard %5 room.")
         .arg(core0.esa, 0, 16)
         .arg(span0)
         .arg(core1.esa, 0, 16)
-        .arg(span1));
+        .arg(span1)
+        .arg(roomName));
     reverbDelayVal_->setText(QStringLiteral("%1 halfwords / core").arg(span0));
     // 16-bit samples: one window's byte size is span x 2; both cores are resident.
     reverbBufferVal_->setText(QStringLiteral("%1 Bytes (2 x %2)")

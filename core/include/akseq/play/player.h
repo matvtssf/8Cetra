@@ -1509,6 +1509,11 @@ class Player {
   // now pays one pointer, not two rooms it never runs; the SPU2 session allocates them in the
   // constructor and the pointer is never null on any path that reads it (`useSpu2Reverb_` gates all).
   std::unique_ptr<std::array<chip::spu::Spu2Reverb, chip::spu::kSpu2ReverbCores>> spu2Reverbs_;
+  // The configuration each unit was built from: the song's measured room (Studio Large or Hall)
+  // from `sequence.reverbType`, generated per core by spu2ReverbConfigForPreset. Stored here
+  // because the unit holds the pointer; small enough to be inline (the units themselves are
+  // heap-allocated for the stack reason above).
+  std::array<chip::spu::Spu2ReverbConfig, chip::spu::kSpu2ReverbCores> spu2ReverbConfigs_{};
   bool useSpu2Reverb_ = false;
   // Routing helpers for the PS1 path, and for the song/UI enable in either architecture. A PS1
   // session's active unit is `reverb_`; an SPU2 session's are the two above. Written once (prepare)

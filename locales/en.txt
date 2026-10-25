@@ -1164,7 +1164,7 @@ reverb.note.song = The preset is one halfword in the song's own header, so it ap
 reverb.note.derived = Chosen from the FF4 echo delay of {delay} ms. FF4's echo feedback and its 8-tap FIR have no PlayStation equivalent: the preset's own comb coefficients fix the decay, and the SPU has no user filter.
 #. Shown when the song is an FFX / Square PS2 import. Names the real driver's reverb so the PS1
 #. presets above are not mistaken for the SPU2 hardware (the user, 2026-10-22).
-reverb.note.ffx = This song is Final Fantasy X (SPU2). The real driver runs two independent reverb units, one per 24-voice core, writing into the 2 MB sample RAM — and this build plays that SPU2 reverb now, using the driver's own measured settings shown below. Its coefficients are the standard Studio Large room (type 3 above).
+reverb.note.ffx = This song is Final Fantasy X (SPU2). The real driver runs two independent reverb units, one per 24-voice core, writing into the 2 MB sample RAM — and this build plays that SPU2 reverb now, using the driver's own measured settings shown below. The driver picks the room PER SONG: most songs keep the startup Studio Large room (type 3 above), and this one's measured setting is named under its two core parameter blocks (Hall is the longer room, type 4 above).
 reverb.col.preset = Preset
 #. The shortest delay path in the preset: what the ear hears as the effect's onset.
 reverb.col.tap = First tap

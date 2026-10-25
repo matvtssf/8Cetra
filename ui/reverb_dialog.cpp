@@ -173,8 +173,15 @@ ReverbDialog::ReverbDialog(const Theme& theme, const QString& effectName, int cu
     // the FFX driver writes TWO independent windows (core 0 and core 1), and the Player now runs both
     // units, each fed its own core's voice sends (the P3 per-core split), so the dialog lists both. It
     // used to print core 0 alone, which read as if the second core's room existed only on paper.
+    // THE SONG'S ROOM (measured per music id; the import stores it in `reverbType`, which this
+    // dialog's `currentType_` is). Generated from the same field the Player reads, so the dialog and
+    // the audio cannot describe different rooms: 102 In Zanarkand shows the longer Hall window
+    // (0xFA910 / 0x56F0 halfwords) instead of the 109 Battle startup default it used to print.
+    const int roomType =
+        (currentType_ >= 1 && currentType_ < 7) ? currentType_ : 3;
     for (std::size_t core = 0; core < akseq::chip::spu::kSpu2ReverbCores; ++core) {
-      const akseq::chip::spu::Spu2ReverbConfig& rc = *akseq::chip::spu::kFfxSpu2ReverbConfigs[core];
+      const akseq::chip::spu::Spu2ReverbConfig rc =
+          akseq::chip::spu::spu2ReverbConfigForPreset(roomType, static_cast<int>(core));
       const quint32 span = akseq::chip::spu::spu2ReverbSpan(rc);
       QString params;
       params += QStringLiteral("%1\n").arg(QString::fromUtf8(rc.name));

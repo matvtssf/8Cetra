@@ -26,6 +26,7 @@
 
 #include "akseq/chip/spu_reverb.h"
 #include "akseq/chip/spu2_reverb.h"
+#include "akseq/codec/ps2/square_ps2_reverb.h"
 #include "akseq/play/player.h"
 
 #include <algorithm>
@@ -703,9 +704,13 @@ int main() {
                   static_cast<unsigned long long>(mask), std::popcount(mask), wet0, wet1);
       check(std::popcount(mask) > 24, "the session sounds more voices than a PS1 player holds");
       check((mask >> 24) != 0, "core-1 voices (>= 24) are sounding - the setup for the split check");
-      check(player.spu2ReverbConfig(0) == &kFfxSpu2ReverbCore0,
+      check(player.spu2ReverbConfig(0) != nullptr &&
+                player.spu2ReverbConfig(0)->esa == kFfxSpu2ReverbCore0.esa &&
+                player.spu2ReverbConfig(0)->sameLDst == kFfxSpu2ReverbCore0.sameLDst,
             "the session runs core0's measured room on the first unit");
-      check(player.spu2ReverbConfig(1) == &kFfxSpu2ReverbCore1,
+      check(player.spu2ReverbConfig(1) != nullptr &&
+                player.spu2ReverbConfig(1)->esa == kFfxSpu2ReverbCore1.esa &&
+                player.spu2ReverbConfig(1)->sameLDst == kFfxSpu2ReverbCore1.sameLDst,
             "and core1's measured room on the second");
       check(wet0 > 0.0, "core0's room produced wet energy");
       check(wet1 > 0.0,
@@ -754,6 +759,101 @@ int main() {
       check(player.spu2ReverbWetEnergy(0) == 0.0 && player.spu2ReverbWetEnergy(1) == 0.0,
             "and neither SPU2 unit processed a sample");
       check(player.notesTriggered() > 24, "the PS1 session still plays all thirty parts");
+    }
+  }
+
+  // -------------------------------------------------------------------------------------------------
+  // [room] THE SONG'S OWN ROOM. The driver configures the SPU2 units from the standard PSX preset
+  // table, so the same generator must reproduce BOTH measured windows field for field: Studio Large
+  // (109 Battle's startup default) and Hall (the room 102 In Zanarkand switches to at 0.172 s - the
+  // user's "the reverb should be longer (hall maybe?)"). The expected Hall numbers come from
+  // scratch/ps2/zan/102_4s.jsonl (registers 0x2E0..0x33F, core 1 at +0x400); the Studio Large
+  // expectation is the measured constant itself.
+  // -------------------------------------------------------------------------------------------------
+  std::printf("[room] the driver's preset -> SPU2 window generator\n");
+  {
+    using akseq::chip::spu::Spu2ReverbConfig;
+    const auto sameFields = [](const Spu2ReverbConfig& a, const Spu2ReverbConfig& b) {
+      return a.esa == b.esa && a.eea == b.eea && a.apf1Size == b.apf1Size &&
+             a.apf2Size == b.apf2Size && a.sameLSrc == b.sameLSrc && a.sameRSrc == b.sameRSrc &&
+             a.diffLSrc == b.diffLSrc && a.diffRSrc == b.diffRSrc && a.sameLDst == b.sameLDst &&
+             a.sameRDst == b.sameRDst && a.diffLDst == b.diffLDst && a.diffRDst == b.diffRDst &&
+             a.comb1LSrc == b.comb1LSrc && a.comb1RSrc == b.comb1RSrc && a.comb2LSrc == b.comb2LSrc &&
+             a.comb2RSrc == b.comb2RSrc && a.comb3LSrc == b.comb3LSrc && a.comb3RSrc == b.comb3RSrc &&
+             a.comb4LSrc == b.comb4LSrc && a.comb4RSrc == b.comb4RSrc && a.apf1LDst == b.apf1LDst &&
+             a.apf1RDst == b.apf1RDst && a.apf2LDst == b.apf2LDst && a.apf2RDst == b.apf2RDst &&
+             a.iirVol == b.iirVol && a.comb1Vol == b.comb1Vol && a.comb2Vol == b.comb2Vol &&
+             a.comb3Vol == b.comb3Vol && a.comb4Vol == b.comb4Vol && a.wallVol == b.wallVol &&
+             a.apf1Vol == b.apf1Vol && a.apf2Vol == b.apf2Vol && a.inCoefL == b.inCoefL &&
+             a.inCoefR == b.inCoefR && a.evoll == b.evoll && a.evolr == b.evolr;
+    };
+    // 3 = Studio Large: the generator must BE the measured 109 configuration (both cores).
+    check(sameFields(akseq::chip::spu::spu2ReverbConfigForPreset(3, 0), kFfxSpu2ReverbCore0),
+          "generated Studio Large core0 equals the measured 109 configuration field for field");
+    check(sameFields(akseq::chip::spu::spu2ReverbConfigForPreset(3, 1), kFfxSpu2ReverbCore1),
+          "generated Studio Large core1 equals the measured 109 configuration field for field");
+    // 4 = Hall: the 102 In Zanarkand trace values (0xFA910 / 0xA910, span 0x56F0 halfwords, mLSAME
+    // 0x15BA*4 = 0x56E8 as sameLDst, and the Hall coefficient set).
+    const Spu2ReverbConfig hall0 = akseq::chip::spu::spu2ReverbConfigForPreset(4, 0);
+    const Spu2ReverbConfig hall1 = akseq::chip::spu::spu2ReverbConfigForPreset(4, 1);
+    std::printf("      Hall: esa0=0x%X esa1=0x%X span=0x%X halfwords\n", hall0.esa, hall1.esa,
+                akseq::chip::spu::spu2ReverbSpan(hall0));
+    check(hall0.esa == 0x000FA910u, "Hall core0 window starts at 0xFA910 (102's trace)");
+    check(hall1.esa == 0x0000A910u, "Hall core1 window starts at 0xA910 (102's trace)");
+    check(hall0.eea == 0x000FFFFFu && hall1.eea == 0x0000FFFFu, "both Hall EEA halves are measured");
+    check(akseq::chip::spu::spu2ReverbSpan(hall0) == 0x56F0u,
+          "Hall window span is 0x56F0 halfwords (22,256) - the longer room");
+    check(akseq::chip::spu::spu2ReverbSpan(kFfxSpu2ReverbCore0) == 0x37F0u,
+          "and Studio Large stays at 0x37F0 halfwords (14,320)");
+    check(hall0.apf1Size == 0x694u && hall0.apf2Size == 0x4E4u, "Hall APF sizes match the trace");
+    check(hall0.sameLDst == 0x56E8u && hall0.sameRDst == 0x46ECu && hall0.comb1LSrc == 0x5308u &&
+              hall0.comb1RSrc == 0x42F4u,
+          "Hall delay offsets match the trace (0x2EC..0x2F8)");
+    check(hall0.iirVol == static_cast<std::int16_t>(0x6000) &&
+              hall0.comb1Vol == static_cast<std::int16_t>(0x5000) &&
+              hall0.comb2Vol == static_cast<std::int16_t>(0x4C00) &&
+              hall0.comb3Vol == static_cast<std::int16_t>(0xB800) &&
+              hall0.comb4Vol == static_cast<std::int16_t>(0xBC00) &&
+              hall0.wallVol == static_cast<std::int16_t>(0xC000) &&
+              hall0.apf1Vol == static_cast<std::int16_t>(0x6000) &&
+              hall0.apf2Vol == static_cast<std::int16_t>(0x5C00),
+          "Hall coefficients are the standard Hall set");
+    // The importer's music-id law: 102 In Zanarkand (music id 130) is Hall; 109 Battle (16) and
+    // 111 Game Over's music id 140 (Hall in the trace) must agree; unknown ids keep Studio Large.
+    check(akseq::codec::ps2::ffxReverbPresetForMusicId(130) == 4,
+          "music id 130 (102 In Zanarkand) selects Hall");
+    check(akseq::codec::ps2::ffxReverbPresetForMusicId(140) == 4,
+          "music id 140 (111 Game Over) selects Hall (trace agrees)");
+    check(akseq::codec::ps2::ffxReverbPresetForMusicId(16) == 3,
+          "music id 16 (109 Battle) keeps Studio Large");
+    check(akseq::codec::ps2::ffxReverbPresetForMusicId(0) == 3 &&
+              akseq::codec::ps2::ffxReverbPresetForMusicId(65535) == 3,
+          "an unknown music id keeps the driver's startup default (Studio Large)");
+    int hallIds = 0;
+    for (std::uint16_t id = 0; id < 2048; ++id) {
+      if (akseq::codec::ps2::ffxReverbPresetForMusicId(id) == 4) ++hallIds;
+    }
+    check(hallIds == 24, "exactly the 24 measured songs ask for Hall");
+    // PLAYER PATH: the session's units must be built from the SONG's room (sequence.reverbType, which
+    // the FFX import sets from the measured music id), not from a fixed build constant. Two sequences
+    // that differ only in reverbType must produce different windows.
+    {
+      using akseq::play::Player;
+      using akseq::play::PlayerOptions;
+      const auto playerEsa = [&](std::uint8_t room) {
+        Sequence seq = makeSequence({makeTrack(0x20, {note(60, 0, 96)})});
+        seq.reverbType = room;
+        PlayerOptions options;
+        options.sampleRate = 44100;
+        options.loop = false;
+        options.useSpu2Reverb = true;
+        options.hardwareVoices = akseq::config::kPs2Profile.voices;
+        Player player(seq, options);
+        return player.spu2ReverbConfig(0) == nullptr ? 0u : player.spu2ReverbConfig(0)->esa;
+      };
+      check(playerEsa(4) == 0x000FA910u, "a Hall song's Player runs the Hall window (0xFA910)");
+      check(playerEsa(3) == 0x000FC810u,
+            "a Studio Large song's Player runs the measured 109 window (0xFC810)");
     }
   }
 

@@ -2202,3 +2202,13 @@ only for an SPU2 session, `player.cpp`), `--ui-strings` en+ja unresolved=0 (1652
 11585/0), canonical `--selftest-ui` PASS, and the FFX Song tab reports `chip="PS2 SPU2" arch="PlayStation
 2"` and `ARAM PS2 470K/2048K`. Note: `--selftest-ui` WITH a song loaded still fails its effect-rack pane
 checks on an FF7 song identically — pre-existing and not this round's (docs/144 §144.9).
+
+**FFX reverb room (2026-10-24, after the P5 round):** the user reported To Zanarkand's reverb
+should be longer ("hall maybe?"). The driver selects the SPU2 room PER SONG: oracle traces of all 92
+fixtures show 68 songs keep the startup Studio Large window (ESA 0xFC810/0xC810, span 0x37F0 hw) and
+24 switch the whole area to Hall (102 In Zanarkand: ESA 0xFA910/0xA910, span 0x56F0 hw = 22,256 vs
+14,320 halfwords). The selection lives in driver code, not in the BGM/WD bytes, so the measured 24-id
+table is carried in `core/include/akseq/codec/ps2/square_ps2_reverb.h`; the import stores the preset in
+`Sequence::reverbType` and the Player generates both core windows from it
+(`spu2ReverbConfigForPreset`, which reproduces both measured configs field for field). DSP card and
+reverb dialog name the song's room. `spu_reverb` is 159/159.

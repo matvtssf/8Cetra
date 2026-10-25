@@ -9,6 +9,7 @@
 // consumed is either mapped or in the diagnostics" — no silent drops.
 #include "akseq/codec/ps2/square_ps2_import.h"
 
+#include "akseq/codec/ps2/square_ps2_reverb.h"
 #include "akseq/config/instrument_standard.h"
 
 #include <algorithm>
@@ -1622,7 +1623,12 @@ codec::psx::Result<PsxImport> importSquarePs2(std::span<const std::uint8_t> bgm,
   sequence.size = static_cast<std::uint16_t>(std::min<std::uint32_t>(scoreLen, 0xFFFFu));
   sequence.ppqn = codec::akao::kPpqn;
   sequence.driver = SourceDriver::Akao;
-  sequence.reverbType = codec::psx::kPsxAkaoDefaultReverbType;  // Hall; FFX has no reverb field
+  // THE SONG'S OWN ROOM, from the measured per-music-id table (square_ps2_reverb.h): the driver
+  // writes the standard PSX preset for the song - Studio Large stays for 68 of 92 songs, 24 switch
+  // the whole area to Hall (102 In Zanarkand is one of them; the user's "the reverb should be
+  // longer (hall maybe?)"). The sequence field is what Player's SPU2 path configures the two units
+  // from, so storing it here is what makes the room a property of the song rather than of the build.
+  sequence.reverbType = static_cast<std::uint8_t>(ffxReverbPresetForMusicId(bgmId));
   {
     const std::size_t n = sequence.tracks.size();
     sequence.trackBits = n >= 64 ? ~0ull : ((1ull << n) - 1ull);

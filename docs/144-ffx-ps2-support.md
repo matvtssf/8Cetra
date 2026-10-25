@@ -318,3 +318,45 @@ build-ui\tests\ffx_hardening.exe
 build-ui\tests\ffx_effects.exe
 ```
 Oracle: `C:/AI_Work/PSF-SPU-Player` tracer + MCP (§123.10); probes under `scratch/ps2/`.
+
+## 144.11 The song's own reverb room: the driver picks a preset per song (Hall)
+
+**The defect the user heard.** "The reverb on this song should be longer (hall maybe?)" - and they were
+right: 102 In Zanarkand does not use the room 109 Battle starts with. Until this section the Player
+configured BOTH SPU2 units with the single Studio Large window measured from 109 Battle for every FFX
+song, so To Zanarkand played the battle room.
+
+**Measured.** The driver writes the standard PSX preset from `libsd.irx`, scaling every area offset by 4
+(Studio Large `mLSAME` 0x0DFB lands as 0x37EC) and sizing the area window from the largest offset:
+`span = align16(4 * (maxOffsetUnit + 1))` halfwords, core 0 at `ESA = 0x100000 - span`, core 1 with the
+same span at `ESA = 0x10000 - span`. Two presets appear across the 92 fixtures:
+
+| room | type | core 0 window | core 1 window | span | songs |
+|---|---|---|---|---|---|
+| Studio Large (startup default) | 3 | ESA 0x000FC810 / EEA 0x000FFFFF | ESA 0x0000C810 / EEA 0x0000FFFF | 0x37F0 hw (14,320) | 68 |
+| Hall | 4 | ESA 0x000FA910 / EEA 0x000FFFFF | ESA 0x0000A910 / EEA 0x0000FFFF | 0x56F0 hw (22,256) | 24 |
+
+102 In Zanarkand (music id 130) re-writes its whole area with the Hall coefficient set at 0.172 s - after
+the driver's startup Studio Large write at 0.116 s and before the first note. The Hall register dump is
+in `scratch/ps2/zan/102_4s.jsonl`; the per-song classification script is `scratch/ps2/zan/songs.py`.
+
+**The selection is not in the data.** No BGM header byte, WD header byte, or music-id formula separates
+the two groups (checked byte-by-byte over the corpus), and no plain music-id table exists in
+`ffxpatch.irx`/`ffx.irx` (the selector is computed in the driver's code). So the 24 Hall music ids are
+stored as the measured corpus law in `core/include/akseq/codec/ps2/square_ps2_reverb.h`, and any other
+music id keeps the driver's startup default (Studio Large).
+
+**What changed.** `chip/spu2_reverb.h` gained `spu2ReverbConfigForPreset(type, core)`, which reproduces
+the two measured windows FIELD FOR FIELD from the standard preset table (asserted by `spu_reverb`); the
+FFX import stores the measured preset in `Sequence::reverbType` (it used to hard-code Hall, which the
+Player ignored); and `Player` builds its two units from that field, so the room is a property of the song.
+The DSP card and the reverb dialog now name the song's room and print its generated window
+(Hall: `89,024 Bytes (2 x 44,512)`; Studio Large: `57,280 Bytes (2 x 28,640)`) instead of retyping the
+battle room. `--report`, the card text and the unit tests all read the same generated configuration.
+
+**Verification.** `tests/spu_reverb.cpp` now checks the generator against BOTH measured configs (all 35
+fields each, core 0 and core 1), the Hall constants from 102's trace, the 24-id table, and Player-level
+windows for a Hall song and a Studio Large song: **159/159**. A caveat, named per section 5 of
+AGENTS.md: the card/modal text change is verified through those generated values and the code path, not
+by a screenshot in this increment.
+
