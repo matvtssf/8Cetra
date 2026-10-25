@@ -80,6 +80,28 @@ inline double zoomFactorForWheelDelta(double delta) noexcept {
   return std::pow(kStepFactor, notches);
 }
 
+// THE MEASURE-NUMBER STRIDE FOR THE RULERS.
+//
+// A ruler labels every measure at a readable zoom. Zoomed out a measure can be a handful of pixels wide,
+// so every number would overlap its neighbours and the header becomes a smear. The user (2026-10-24):
+// "we should definitely work on the sequencer header measure numbers to only show certain groups of
+// numbers so when someone zooms out the numbers don't all get mashed together."
+//
+// The stride is the smallest power of two whose on-screen spacing is at least `minSpacingPx` apart — 1,
+// 2, 4, 8, 16 … measures between labels. Labels are the measures where (number - 1) % stride == 0, so
+// measure 1 is always labelled and the numbers come in groups (1, 5, 9, 13 at stride 4; 1, 9, 17 at 8).
+// An overlap guard in each painter remains the last line of defence, because a metre change or a
+// four-digit number can still eat the chosen spacing.
+[[nodiscard]] inline int measureLabelStride(double pixelsPerMeasure, int minSpacingPx = 34) noexcept {
+  if (!(pixelsPerMeasure > 0.0) || !std::isfinite(pixelsPerMeasure)) return 1;
+  int stride = 1;
+  while (pixelsPerMeasure * static_cast<double>(stride) < static_cast<double>(minSpacingPx) &&
+         stride < 4096) {
+    stride *= 2;
+  }
+  return stride;
+}
+
 class TimelineScale {
  public:
   [[nodiscard]] int originX() const noexcept { return originX_; }

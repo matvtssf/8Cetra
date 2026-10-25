@@ -1686,15 +1686,37 @@ void PianoRollView::ensureStaticCache() {
     }
 
     // ---- THE MEASURE NUMBERS ----
+    //
+    // ONLY CERTAIN GROUPS ARE LABELLED. The user (2026-10-24): "we should definitely work on the
+    // sequencer header measure numbers to only show certain groups of numbers so when someone zooms
+    // out the numbers don't all get mashed together." At a readable zoom every measure is numbered;
+    // zoomed out the labels are thinned to the smallest power of two whose spacing fits the text
+    // (1 → 2 → 4 → 8 … measures between labels, keeping measure 1 as the first label), and a
+    // last-resort overlap guard covers a metre change or a four-digit number. Tick lines are unchanged.
+    double pixelsPerMeasure = 0.0;
+    for (std::size_t i = 1; i < measures_.size(); ++i) {
+      const std::int32_t gap = measures_[i].tick - measures_[i - 1].tick;
+      if (gap > 0) {
+        pixelsPerMeasure = static_cast<double>(gap) * pixelsPerTick();
+        break;
+      }
+    }
+    const int labelStride = measureLabelStride(pixelsPerMeasure);
+    int lastLabelRight = -1000000;
     for (const auto& mark : measures_) {
       const int x = xForTick(mark.tick);
       if (x < axisW - 1 || x > w) continue;
       constexpr int kLabelRoom = 22;
       if (x + kLabelRoom > w) continue;
-      const bool strong = mark.number > 0 && (mark.number % 4 == 1);
+      if (mark.number <= 0 || (mark.number - 1) % labelStride != 0) continue;
+      const bool strong = (mark.number % 4 == 1);
+      const QString label = QString::number(mark.number);
+      const int labelWidth = p.fontMetrics().horizontalAdvance(label);
+      if (x + 3 <= lastLabelRight + 2) continue;
       p.setPen(strong ? theme_.textDim : theme_.textFaint);
-      p.drawText(QRect(x + 3, 0, kLabelRoom, kRulerHeight), Qt::AlignLeft | Qt::AlignVCenter,
-                 QString::number(mark.number));
+      p.drawText(QRect(x + 3, 0, std::max(kLabelRoom, labelWidth + 2), kRulerHeight),
+                 Qt::AlignLeft | Qt::AlignVCenter, label);
+      lastLabelRight = x + 3 + labelWidth;
     }
 
     if (seq_ != nullptr && !seq_->markers.empty()) {

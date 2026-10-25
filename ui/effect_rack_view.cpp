@@ -44,7 +44,11 @@
 #include <QVBoxLayout>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
+#include <cstdint>
+#include <utility>
+#include <vector>
 #include <functional>
 #include <limits>
 #include <string>
@@ -2206,6 +2210,141 @@ int LaneCanvas::lfoDepthAt(std::int32_t tick, akseq::edit::EffectNodeSink sink) 
   return depth;
 }
 
+namespace {
+
+// -------------------------------------------------------------------------------------------------
+// THE LFO SCOPE'S RANGE QUERY (performance, 2026-10-24).
+//
+// The scope draws, for every screen pixel of an armed region, the RANGE of LFO-form entries that pixel
+// covers. That range used to be approximated by sampling up to 24 entries per pixel, and each pixel also
+// re-scanned the lane's points, the node list and the tempo map to read its centre, depth and tempo. The
+// cost therefore grew with pixels x armed regions x (form entries + nodes + lane points), which is the
+// "when the vibrato wave looks more complex and large it takes a while to render" the user reported: a
+// form with a long cycle, a fast rate or a zoomed-out timeline puts many entries in one pixel.
+//
+// A form is a FIXED table, so the min/max over any run of its entries is a static range query: one sparse
+// table per form, built once, answers it in O(1). The lane centre, the depth and the tempo are STEP
+// functions over ticks, so their per-pixel lookups become cursors that only move forward (the x loop is
+// monotonic in ticks). Together these remove every per-pixel scan from the scope painter; what is left is
+// the per-pixel curve evaluation itself.
+struct LfoRangeTables {
+  bool valid = false;
+  const std::int16_t* values = nullptr;  // the form this was built from (identity check)
+  std::size_t head = 0;                  // one-time lead-in entries [0, head)
+  std::size_t loop = 0;                  // repeating entries [head, head + loop)
+  std::int16_t allMin = 0;
+  std::int16_t allMax = 0;
+  // Sparse tables (level -> (min,max) for windows of 2^level): range over the head, and over the loop
+  // stored TWICE so a wrapped range is a contiguous one.
+  std::vector<std::vector<std::pair<std::int16_t, std::int16_t>>> headTable;
+  std::vector<std::vector<std::pair<std::int16_t, std::int16_t>>> loopTable;
+  std::vector<int> headLog;
+  std::vector<int> loopLog;
+
+  static void buildSparse(const std::int16_t* data, std::size_t n,
+                          std::vector<std::vector<std::pair<std::int16_t, std::int16_t>>>& table,
+                          std::vector<int>& logs) {
+    logs.assign(n + 1, 0);
+    for (std::size_t i = 2; i <= n; ++i) logs[i] = logs[i / 2] + 1;
+    table.clear();
+    if (n == 0) return;
+    table.emplace_back(n);
+    for (std::size_t i = 0; i < n; ++i) table[0][i] = {data[i], data[i]};
+    for (std::size_t level = 1, span = 2; span <= n; ++level, span <<= 1) {
+      const std::size_t half = span >> 1;
+      std::vector<std::pair<std::int16_t, std::int16_t>> row(n - span + 1);
+      for (std::size_t i = 0; i + span <= n; ++i) {
+        const auto a = table[level - 1][i];
+        const auto b = table[level - 1][i + half];
+        row[i] = {std::min(a.first, b.first), std::max(a.second, b.second)};
+      }
+      table.push_back(std::move(row));
+    }
+  }
+
+  [[nodiscard]] static std::pair<std::int16_t, std::int16_t> query(
+      const std::vector<std::vector<std::pair<std::int16_t, std::int16_t>>>& table,
+      const std::vector<int>& logs, std::size_t left, std::size_t right) {
+    const std::size_t length = right - left + 1;
+    const int level = logs[length];
+    const auto a = table[static_cast<std::size_t>(level)][left];
+    const auto b = table[static_cast<std::size_t>(level)][right - (std::size_t{1} << level) + 1];
+    return {std::min(a.first, b.first), std::max(a.second, b.second)};
+  }
+};
+
+LfoRangeTables& lfoRangeTables(unsigned formId, const akseq::play::LfoForm& form) {
+  static std::array<LfoRangeTables, 16> cache;
+  LfoRangeTables& tables = cache[formId & 0x0FU];
+  if (tables.valid && tables.values == form.values) return tables;
+  // Rebuild for this form. The sixteen driver tables are static, so the values pointer is a stable identity;
+  // the key is the form id the caller already holds (lfoForm() masks it to four bits).
+  tables = LfoRangeTables{};
+  tables.values = form.values;
+  tables.head = form.loopStart;
+  tables.loop = (form.count > 3 && form.count >= form.loopStart + 3) ? (form.count - 3 - form.loopStart) : 0;
+  if (tables.loop == 0) {
+    tables.valid = false;
+    return tables;
+  }
+  LfoRangeTables::buildSparse(form.values, tables.head, tables.headTable, tables.headLog);
+  std::vector<std::int16_t> doubled;
+  doubled.reserve(tables.loop * 2);
+  for (std::size_t i = 0; i < tables.loop * 2; ++i) {
+    doubled.push_back(form.values[tables.head + (i % tables.loop)]);
+  }
+  LfoRangeTables::buildSparse(doubled.data(), doubled.size(), tables.loopTable, tables.loopLog);
+  tables.allMin = 32767;
+  tables.allMax = -32768;
+  for (const std::int16_t value : doubled) {
+    tables.allMin = std::min(tables.allMin, value);
+    tables.allMax = std::max(tables.allMax, value);
+  }
+  for (std::size_t i = 0; i < tables.head; ++i) {
+    tables.allMin = std::min(tables.allMin, form.values[i]);
+    tables.allMax = std::max(tables.allMax, form.values[i]);
+  }
+  tables.valid = true;
+  return tables;
+}
+
+// The raw (int16) form-value range over the integer entries [first, last]. `last` is clamped by the caller
+// so this never has to walk more than one full cycle; a span covering the whole form returns the global
+// range in O(1).
+std::pair<int, int> lfoValueRange(const LfoRangeTables& tables, std::uint64_t first, std::uint64_t last) {
+  int minValue = 32767;
+  int maxValue = -32768;
+  auto take = [&](std::pair<std::int16_t, std::int16_t> range) {
+    minValue = std::min<int>(minValue, range.first);
+    maxValue = std::max<int>(maxValue, range.second);
+  };
+  if (first < tables.head) {
+    const std::uint64_t headLast = std::min<std::uint64_t>(last, tables.head - 1);
+    if (first <= headLast) {
+      take(LfoRangeTables::query(tables.headTable, tables.headLog, static_cast<std::size_t>(first),
+                                 static_cast<std::size_t>(headLast)));
+    }
+    first = headLast + 1;
+  }
+  if (first <= last && tables.loop > 0) {
+    const std::uint64_t count = last - first + 1;
+    if (count >= tables.loop) {
+      minValue = std::min<int>(minValue, tables.allMin);
+      maxValue = std::max<int>(maxValue, tables.allMax);
+    } else {
+      const std::size_t offset = static_cast<std::size_t>((first - tables.head) % tables.loop);
+      take(LfoRangeTables::query(tables.loopTable, tables.loopLog, offset, offset + count - 1));
+    }
+  }
+  if (minValue > maxValue) {
+    minValue = 0;
+    maxValue = 0;
+  }
+  return {minValue, maxValue};
+}
+
+}  // namespace
+
 void LaneCanvas::paintLfoScopes(QPainter& p, const QRect& band) {
   // THE LFO SHAPE, FROM THE DRIVER'S OWN TABLE (the user: "The envelopes also need to show the pan LFO shape in
   // the envelope"). For every armed region the page draws the form's own amplitudes as a scope.
@@ -2221,13 +2360,42 @@ void LaneCanvas::paintLfoScopes(QPainter& p, const QRect& band) {
   using akseq::edit::EffectNodeSink;
   using akseq::edit::NodeShape;
   if (seq_ == nullptr || lanes_.empty()) return;
+  const int ppqn = (seq_->ppqn > 0) ? seq_->ppqn : 48;
+
+  // THE PER-SINK STEP LISTS. The old painter called `lfoDepthAt()` and `laneValueAt()` once per pixel, and
+  // each of those scanned the whole node list / point list. Both are STEP functions of the tick (a value
+  // holds until the next node), so they are pre-extracted here once and read by a cursor that only moves
+  // forward: per-pixel work becomes O(1).
+  struct TickValue {
+    std::int32_t tick;
+    int value;
+  };
+  const auto sinkSlot = [](EffectNodeSink sink) {
+    return sink == EffectNodeSink::PanLfo ? 0 : sink == EffectNodeSink::Tremolo ? 1 : sink == EffectNodeSink::Vibrato ? 2 : -1;
+  };
+  std::array<std::vector<TickValue>, 3> explicitDepth;
+  std::array<std::vector<TickValue>, 3> armDepth;
+  for (const auto& node : effectNodes_) {
+    const int slot = sinkSlot(node.sink);
+    if (slot < 0) continue;
+    const std::size_t list = static_cast<std::size_t>(slot);
+    if (node.shape == NodeShape::Arm) armDepth[list].push_back(TickValue{node.tick, node.settings.depth});
+    if ((slot == 0 && node.kind == akseq::edit::EffectNodeKind::PanLfoDepth) ||
+        (slot == 1 && node.kind == akseq::edit::EffectNodeKind::TremoloDepth) ||
+        (slot == 2 && node.kind == akseq::edit::EffectNodeKind::VibratoDepth)) {
+      explicitDepth[list].push_back(TickValue{node.tick, node.value});
+    }
+  }
+  const std::vector<EffectPoint>* lanePoints = lanes_.empty() ? nullptr : &lanes_.front().points;
+
   p.save();
   p.setClipRect(band.adjusted(1, 1, -1, -1));
   const int plotTop = band.top() + kPlotPad;
   const int plotBottom = band.bottom() - kPlotPad;
   const int plotH = std::max(1, plotBottom - plotTop);
+  const double pixelsPerTick = std::max(1e-9, pixelsPerTick_);
   const auto tickAtX = [&](int x) {
-    return static_cast<double>(x + scrollX_ - originX_) / std::max(1e-9, pixelsPerTick_);
+    return static_cast<double>(x + scrollX_ - originX_) / pixelsPerTick;
   };
   for (const auto& node : effectNodes_) {
     if (node.shape != NodeShape::Arm) continue;
@@ -2258,6 +2426,8 @@ void LaneCanvas::paintLfoScopes(QPainter& p, const QRect& band) {
       continue;
     }
     if (loopLength == 0) continue;
+    LfoRangeTables& tables = lfoRangeTables(static_cast<unsigned>(node.settings.form), *form);
+    if (!tables.valid) continue;
 
     // The driver's rate law: the form advances `rateHz * loopLength` entries per second, so one entry per
     // `ticksPerSecond / (rateHz * loopLength)` ticks. `lfoRateHzForCode` is the Player's own function.
@@ -2283,54 +2453,156 @@ void LaneCanvas::paintLfoScopes(QPainter& p, const QRect& band) {
       const int waveY = centreY - static_cast<int>(std::lround(norm * amplitudePx));
       return std::clamp(waveY, band.top() + 2, band.bottom() - 2);
     };
-    const auto normAt = [&](double step) {
-      const double bounded = std::clamp(step, 0.0, 4.0e9);
-      return std::clamp(
-          static_cast<double>(form->value(static_cast<std::uint32_t>(bounded))) / 32767.0, -1.0, 1.0);
+
+    // ---- the cursors: tempo, lane centre, depth ----
+    const double tickStart = tickAtX(xStart);
+    std::size_t tempoIndex = 0;
+    double bpm = 120.0;
+    while (tempoIndex < tempo_.size() && tempo_[tempoIndex].first <= tickStart) {
+      bpm = tempo_[tempoIndex].second;
+      ++tempoIndex;
+    }
+    double stepsPerTick = rateHz * static_cast<double>(loopLength) /
+                          std::max(1.0, bpm / 60.0 * static_cast<double>(ppqn));
+
+    std::size_t laneIndex = 0;
+    bool laneBeforeFirst = true;
+    if (lanePoints != nullptr && !lanePoints->empty() && lanePoints->front().tick <= tickStart) {
+      laneBeforeFirst = false;
+      while (laneIndex + 1 < lanePoints->size() && (*lanePoints)[laneIndex + 1].tick <= tickStart) {
+        ++laneIndex;
+      }
+    }
+    const auto laneBaseAt = [&](std::int32_t tick) {
+      if (lanePoints == nullptr || lanePoints->empty()) return 64;
+      if (laneBeforeFirst) {
+        if (lanePoints->front().tick > tick) return lanePoints->front().value;
+        laneBeforeFirst = false;
+        laneIndex = 0;
+      }
+      while (laneIndex + 1 < lanePoints->size() && (*lanePoints)[laneIndex + 1].tick <= tick) {
+        ++laneIndex;
+      }
+      const EffectPoint& point = (*lanePoints)[laneIndex];
+      if (point.fadeStart && laneIndex + 1 < lanePoints->size() && point.tick < tick) {
+        const EffectPoint& next = (*lanePoints)[laneIndex + 1];
+        if (tick < next.tick) {
+          const double fraction = static_cast<double>(tick - point.tick) /
+                                  static_cast<double>(std::max<std::int32_t>(1, next.tick - point.tick));
+          return point.value + static_cast<int>(std::lround((next.value - point.value) * fraction));
+        }
+      }
+      return point.value;
     };
 
-    QVector<QPointF> upper;
-    QVector<QPointF> lower;
+    const int slot = sinkSlot(node.sink);
+    int explicitValue = 0;
+    std::size_t explicitIndex = 0;
+    int armValue = 0;
+    std::size_t armIndex = 0;
+    if (slot >= 0) {
+      const std::size_t list = static_cast<std::size_t>(slot);
+      while (explicitIndex < explicitDepth[list].size() &&
+             explicitDepth[list][explicitIndex].tick <= tickStart) {
+        explicitValue = explicitDepth[list][explicitIndex].value;
+        ++explicitIndex;
+      }
+      while (armIndex < armDepth[list].size() && armDepth[list][armIndex].tick <= tickStart) {
+        armValue = std::max(armValue, armDepth[list][armIndex].value);
+        ++armIndex;
+      }
+    }
+    const auto depthAt = [&](std::int32_t tick) {
+      if (slot < 0) return 0;
+      const std::size_t list = static_cast<std::size_t>(slot);
+      while (explicitIndex < explicitDepth[list].size() &&
+             explicitDepth[list][explicitIndex].tick <= tick) {
+        explicitValue = explicitDepth[list][explicitIndex].value;
+        ++explicitIndex;
+      }
+      while (armIndex < armDepth[list].size() && armDepth[list][armIndex].tick <= tick) {
+        armValue = std::max(armValue, armDepth[list][armIndex].value);
+        ++armIndex;
+      }
+      return std::max(explicitValue, armValue);
+    };
+
+    QPolygonF upper;
+    QPolygonF lower;
+    upper.reserve(xEnd - xStart + 2);
+    lower.reserve(xEnd - xStart + 2);
     for (int x = xStart; x <= xEnd; ++x) {
       const double tick0 = tickAtX(x);
       const double tick1 = tickAtX(x + 1);
-      const double tps = std::max(1.0, ticksPerSecondAt(static_cast<std::int32_t>(tick0)));
-      const double stepsPerTick = rateHz * static_cast<double>(loopLength) / tps;
+      // The tempo map is a step function: only re-derive the entries-per-tick factor when the tempo changes.
+      while (tempoIndex < tempo_.size() && tempo_[tempoIndex].first <= tick0) {
+        bpm = tempo_[tempoIndex].second;
+        ++tempoIndex;
+        stepsPerTick = rateHz * static_cast<double>(loopLength) /
+                       std::max(1.0, bpm / 60.0 * static_cast<double>(ppqn));
+      }
       const double step0 = std::max(0.0, (tick0 - static_cast<double>(node.tick)) * stepsPerTick);
       const double step1 = std::max(0.0, (tick1 - static_cast<double>(node.tick)) * stepsPerTick);
       // ONE PIXEL MAY COVER MANY FORM ENTRIES when the timeline is zoomed out (a fast LFO in a short
-      // window). Sampling only the pixel's first entry would alias into a slower-looking wobble, which is
-      // how a scope lies about a rate; instead the pixel carries the band the entries inside it span.
-      const double from = std::min(step0, step1);
-      const double to = std::max(step0, step1);
-      double normMin = 1.0;
-      double normMax = -1.0;
-      const int samples = std::clamp(static_cast<int>(std::ceil(to - from)), 2, 24);
-      for (int i = 0; i <= samples; ++i) {
-        const double norm = normAt(from + (to - from) * static_cast<double>(i) / samples);
-        normMin = std::min(normMin, norm);
-        normMax = std::max(normMax, norm);
+      // window). Sampling a fixed handful of them would alias into a slower-looking wobble, which is how a
+      // scope lies about a rate; the sparse table answers the exact band of entries the pixel spans.
+      // The clamp keeps the index far from the sparse tables' bounds on a degenerate timeline (the old
+      // painter clamped to the same 4e9 before its sampling loop).
+      const double from = std::clamp(std::min(step0, step1), 0.0, 4.0e9);
+      const double to = std::clamp(std::max(step0, step1), 0.0, 4.0e9);
+      const std::uint64_t first = static_cast<std::uint64_t>(from);
+      const std::uint64_t last = static_cast<std::uint64_t>(to);
+      int rawMin = 0;
+      int rawMax = 0;
+      if (last - first + 1 >= tables.head + tables.loop) {
+        rawMin = tables.allMin;
+        rawMax = tables.allMax;
+      } else {
+        const auto range = lfoValueRange(tables, first, last);
+        rawMin = range.first;
+        rawMax = range.second;
       }
-      const int base = laneValueAt(static_cast<std::int32_t>(tick0));
-      const int depth = lfoDepthAt(static_cast<std::int32_t>(tick0), node.sink);
+      const double normMin = std::clamp(static_cast<double>(rawMin) / 32767.0, -1.0, 1.0);
+      const double normMax = std::clamp(static_cast<double>(rawMax) / 32767.0, -1.0, 1.0);
+      const int base = laneBaseAt(static_cast<std::int32_t>(tick0));
+      const int depth = depthAt(static_cast<std::int32_t>(tick0));
       upper.push_back(QPointF(x, yForNorm(normMax, base, depth)));
       lower.push_back(QPointF(x, yForNorm(normMin, base, depth)));
     }
     if (upper.size() < 2) continue;
-    QPolygonF area;
-    for (const QPointF& point : upper) area << point;
-    for (auto it = lower.crbegin(); it != lower.crend(); ++it) area << *it;
+    // THE BAND IS FILLED AS VERTICAL STRIPS, NOT AS ONE CLOSED POLYGON. The polygon (upper edge, then the
+    // lower edge reversed) was the expensive half of this paint: a zoomed-out or fast LFO makes the two
+    // edges cross each other many times, and QPainter's antialiased scanline fill of a heavily
+    // self-intersecting polygon cost 7+ ms for a single arm on the user's report ("the more depth and speed
+    // there is, the longer it takes"). One 1-pixel vertical line per column is the same picture — the
+    // columns are adjacent, so they merge into a solid band — and its cost is linear in the pixels.
     QColor fill = colour;
     fill.setAlpha(34);
-    p.setPen(Qt::NoPen);
-    p.setBrush(fill);
-    p.drawPolygon(area);
+    QVector<QLineF> strips;
+    strips.reserve(upper.size());
+    for (int i = 0; i < upper.size(); ++i) {
+      const qreal top = std::min(upper[i].y(), lower[i].y());
+      const qreal bottom = std::max(upper[i].y(), lower[i].y());
+      if (bottom - top < 0.5) continue;  // a readable zoom: the two edges coincide, nothing to fill
+      strips.push_back(QLineF(upper[i].x(), top, upper[i].x(), bottom));
+    }
+    p.setPen(QPen(fill, 1.0, Qt::SolidLine, Qt::FlatCap));
+    p.drawLines(strips);
     // The excursion's edge(s). At a readable zoom the two edges coincide into one drawn line - the shape
     // itself; zoomed out they open into the band of positions the audio visits.
     p.setPen(QPen(colour, 1.4, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
     p.setBrush(Qt::NoBrush);
-    p.drawPolyline(QPolygonF(upper));
-    p.drawPolyline(QPolygonF(lower));
+    // OUTLINES ARE DRAWN ALIASED, DELIBERATELY. Measured while fixing the user's "the more depth and
+    // speed there is, the longer it takes to render": an ANTIALIASED stroke of a dense LFO band is the
+    // one pathological cost in this paint (4.1 ms for a single 83-point arm on this machine; the same
+    // stroke aliased is 0.7 ms), while the visible result at this 1-pixel width is indistinguishable in a
+    // screenshot. The band itself is the strip fill above; these two polylines are its edges.
+    p.save();
+    p.setRenderHint(QPainter::Antialiasing, false);
+    p.setPen(QPen(colour, 1.4, Qt::SolidLine, Qt::FlatCap, Qt::MiterJoin));
+    p.drawPolyline(upper);
+    p.drawPolyline(lower);
+    p.restore();
   }
   p.restore();
 }

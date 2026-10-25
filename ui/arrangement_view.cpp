@@ -790,16 +790,38 @@ void ArrangementView::paintEvent(QPaintEvent* event) {
   p.setPen(theme_.border);
   p.drawLine(0, kRulerHeight - 1, viewW, kRulerHeight - 1);
 
+  // HOW MANY MEASURES BETWEEN NUMBER LABELS. At a readable zoom that is one; zoomed out the labels are
+  // thinned to the smallest power of two whose spacing fits the text, so the header never turns into a
+  // smear (the user, 2026-10-24: "only show certain groups of numbers so when someone zooms out the
+  // numbers don't all get mashed together"). Tick LINES are untouched — they are one pixel and carry the
+  // grid; only the numerals are thinned.
+  double pixelsPerMeasure = 0.0;
+  for (std::size_t i = 1; i < layout_.measures.size(); ++i) {
+    const std::int32_t gap = layout_.measures[i].tick - layout_.measures[i - 1].tick;
+    if (gap > 0) {
+      pixelsPerMeasure = static_cast<double>(gap) * scale_->pixelsPerTick();
+      break;
+    }
+  }
+  const int labelStride = measureLabelStride(pixelsPerMeasure);
+  int lastLabelRight = -1000000;
   for (const auto& mark : layout_.measures) {
     const int x = scale_->xForTick(mark.tick);
     if (x < labelWidth_ - 1 || x > viewW) continue;
     const bool strong = mark.number > 0 && (mark.number % 4 == 1);
     p.setPen(strong ? theme_.gridLineStrong : theme_.gridLine);
     p.drawLine(x, strong ? 0 : kRulerHeight / 2, x, kRulerHeight - 1);
-    if (mark.number > 0) {
-      p.setPen(strong ? theme_.textDim : theme_.textFaint);
-      p.drawText(QRect(x + 3, 0, 46, kRulerHeight), Qt::AlignLeft | Qt::AlignVCenter,
-                 QString::number(mark.number));
+    if (mark.number > 0 && (mark.number - 1) % labelStride == 0) {
+      const QString label = QString::number(mark.number);
+      const int labelWidth = p.fontMetrics().horizontalAdvance(label);
+      // The stride is chosen so this should hold; the guard is what makes the "no mash" rule true even
+      // when a metre change squeezes one interval or the number grows a digit.
+      if (x + 3 > lastLabelRight + 2) {
+        p.setPen(strong ? theme_.textDim : theme_.textFaint);
+        p.drawText(QRect(x + 3, 0, labelWidth + 2, kRulerHeight), Qt::AlignLeft | Qt::AlignVCenter,
+                   label);
+        lastLabelRight = x + 3 + labelWidth;
+      }
     }
   }
 
