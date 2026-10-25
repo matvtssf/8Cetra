@@ -1,5 +1,6 @@
 // Akao Sequencer — the PSF container writer for output drivers (docs/83 §6).
 #include "akseq/driver/psf_writer.h"
+#include "akseq/base/path_text.h"  // pathText: UTF-8 text for a native path
 
 #include "akseq/codec/akao/akao_ff8_import.h"
 #include "akseq/play/streamed_sample_animation.h"
@@ -229,10 +230,10 @@ base::Result<PsfWriteResult> writePsf(const PsfWriteRequest& request) {
                     "writePsf: a Psf2Container output does not start with a PSF2 header");
       }
       std::ofstream out(request.outputPath, std::ios::binary | std::ios::trunc);
-      if (!out) return fail(Code::Io, "writePsf: cannot open " + request.outputPath.string());
+      if (!out) return fail(Code::Io, "writePsf: cannot open " + akseq::base::pathText(request.outputPath));
       out.write(reinterpret_cast<const char*>(output.bytes.data()),
                 static_cast<std::streamsize>(output.bytes.size()));
-      if (!out) return fail(Code::Io, "writePsf: writing " + request.outputPath.string() + " failed");
+      if (!out) return fail(Code::Io, "writePsf: writing " + akseq::base::pathText(request.outputPath) + " failed");
       PsfWriteResult written;
       written.outputPath = request.outputPath;
       written.form = OutputForm::Psf2Container;
@@ -255,10 +256,10 @@ base::Result<PsfWriteResult> writePsf(const PsfWriteRequest& request) {
   if (!bytes.ok()) return Result<PsfWriteResult>{PsfWriteResult{}, bytes.error};
 
   std::ofstream out(request.outputPath, std::ios::binary | std::ios::trunc);
-  if (!out) return fail(Code::Io, "writePsf: cannot open " + request.outputPath.string());
+  if (!out) return fail(Code::Io, "writePsf: cannot open " + akseq::base::pathText(request.outputPath));
   out.write(reinterpret_cast<const char*>(bytes.value.data()),
             static_cast<std::streamsize>(bytes.value.size()));
-  if (!out) return fail(Code::Io, "writePsf: write failed for " + request.outputPath.string());
+  if (!out) return fail(Code::Io, "writePsf: write failed for " + akseq::base::pathText(request.outputPath));
 
   PsfWriteResult result;
   result.outputPath = request.outputPath;

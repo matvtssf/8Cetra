@@ -1,4 +1,5 @@
 #include "akseq/edit/song_edit.h"
+#include "akseq/base/path_text.h"  // pathText: UTF-8 text for a native path
 
 #include "akseq/codec/akao/akao_encode.h"
 #include "akseq/psf/psf_file.h"
@@ -824,20 +825,20 @@ Result<ExportReport> exportSong(const std::filesystem::path& sourcePath, const S
     const std::filesystem::path original = writePath;
     writePath.replace_extension(".psf");
     renameNote = "the sample bank was rewritten, so this file is SELF-CONTAINED (no `_lib`): it was written as " +
-                 writePath.filename().string() + " rather than " + original.filename().string() +
+                 akseq::base::pathText(writePath.filename()) + " rather than " + akseq::base::pathText(original.filename()) +
                  ", because a .minipsf name promises a library this container does not have";
   }
 
   std::ofstream out(writePath, std::ios::binary);
   if (!out) {
     return Result<ExportReport>{ExportReport{},
-                                Error{Code::Io, "cannot write " + writePath.string()}};
+                                Error{Code::Io, "cannot write " + akseq::base::pathText(writePath)}};
   }
   out.write(reinterpret_cast<const char*>(bytes.value.data()),
             static_cast<std::streamsize>(bytes.value.size()));
   if (!out.good()) {
     return Result<ExportReport>{ExportReport{},
-                                Error{Code::Io, "write failed for " + writePath.string()}};
+                                Error{Code::Io, "write failed for " + akseq::base::pathText(writePath)}};
   }
 
   ExportReport report;

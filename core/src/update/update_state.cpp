@@ -1,6 +1,7 @@
 // Update state, paths, release gate and logging. See update_state.h for the two questions this answers.
 
 #include "akseq/update/update_state.h"
+#include "akseq/base/path_text.h"  // pathText: UTF-8 text for a native path
 
 #include "akseq/update/json.h"
 
@@ -103,7 +104,7 @@ bool loadUpdatePreferences(const std::filesystem::path& file, UpdatePreferences*
   if (!std::filesystem::exists(file, ec)) return true;  // first run: defaults are correct
   std::ifstream in(file, std::ios::binary);
   if (!in) {
-    if (error != nullptr) *error = "cannot read " + file.string();
+    if (error != nullptr) *error = "cannot read " + akseq::base::pathText(file);
     return false;
   }
   std::string line;
@@ -135,14 +136,14 @@ bool saveUpdatePreferences(const std::filesystem::path& file, const UpdatePrefer
   std::error_code ec;
   if (!file.parent_path().empty()) std::filesystem::create_directories(file.parent_path(), ec);
   if (ec) {
-    if (error != nullptr) *error = "cannot create " + file.parent_path().string() + " (" + ec.message() + ")";
+    if (error != nullptr) *error = "cannot create " + akseq::base::pathText(file.parent_path()) + " (" + ec.message() + ")";
     return false;
   }
-  const std::filesystem::path temp = file.string() + ".tmp";
+  const std::filesystem::path temp = akseq::base::pathText(file) + ".tmp";
   {
     std::ofstream out(temp, std::ios::binary | std::ios::trunc);
     if (!out) {
-      if (error != nullptr) *error = "cannot write " + temp.string();
+      if (error != nullptr) *error = "cannot write " + akseq::base::pathText(temp);
       return false;
     }
     out << "# 8Cetra update state. Written by the application; not a user-edited file.\n";
@@ -150,7 +151,7 @@ bool saveUpdatePreferences(const std::filesystem::path& file, const UpdatePrefer
     out << "skippedVersion=" << prefs.skippedVersion << "\n";
     out << "channel=" << prefs.channel << "\n";
     if (!out) {
-      if (error != nullptr) *error = "cannot write " + temp.string();
+      if (error != nullptr) *error = "cannot write " + akseq::base::pathText(temp);
       return false;
     }
   }
@@ -162,7 +163,7 @@ bool saveUpdatePreferences(const std::filesystem::path& file, const UpdatePrefer
     ec.clear();
     std::filesystem::rename(temp, file, ec);
     if (ec) {
-      if (error != nullptr) *error = "cannot replace " + file.string() + " (" + ec.message() + ")";
+      if (error != nullptr) *error = "cannot replace " + akseq::base::pathText(file) + " (" + ec.message() + ")";
       std::filesystem::remove(temp, ec);
       return false;
     }
@@ -200,7 +201,7 @@ void appendUpdateLog(const std::filesystem::path& logFile, std::string_view line
   constexpr std::uintmax_t kMaxLogBytes = 256u * 1024u;
   const std::uintmax_t size = std::filesystem::file_size(logFile, ec);
   if (!ec && size > kMaxLogBytes) {
-    const std::filesystem::path oldLog = logFile.string() + ".old";
+    const std::filesystem::path oldLog = akseq::base::pathText(logFile) + ".old";
     std::filesystem::remove(oldLog, ec);
     std::filesystem::rename(logFile, oldLog, ec);
     ec.clear();

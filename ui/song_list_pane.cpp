@@ -3,6 +3,8 @@
 
 #include "song_list_pane.h"
 
+#include "io_dialogs.h"  // pathText: the lossless path->text conversion every folder label uses
+
 #include "akseq/codec/akao/akao_seq.h"
 #include "akseq/config/driver.h"
 #include "akseq/edit/song_edit.h"
@@ -526,12 +528,12 @@ void SongListPane::setFolderSongs(const std::vector<std::filesystem::path>& path
   list_->clear();
   for (std::size_t i = 0; i < paths.size(); ++i) {
     const auto& p = paths[i];
-    QString label = QString::fromStdString(p.stem().string());
+    QString label = akseq::ui::pathText(p.stem());
     if (static_cast<int>(i) == activeRow) {
       label += activeSongMarker();
     }
     auto* item = new QListWidgetItem(label, list_);
-    item->setToolTip(QString::fromStdString(p.filename().string()));
+    item->setToolTip(akseq::ui::pathText(p.filename()));
     item->setData(Qt::UserRole, static_cast<int>(i));
   }
   list_->blockSignals(false);
@@ -1002,9 +1004,9 @@ void SongListPane::updateInfoRow(int row) {
   // Folder mode
   if (row >= static_cast<int>(folderPaths_.size())) return;
   const std::filesystem::path& path = folderPaths_[static_cast<std::size_t>(row)];
-  infoRow(Field::File).value->setText(QString::fromStdString(path.filename().string()));
-  infoRow(Field::Folder).value->setText(QString::fromStdString(path.parent_path().string()));
-  infoRow(Field::Title).value->setText(QString::fromStdString(path.stem().string()));
+  infoRow(Field::File).value->setText(akseq::ui::pathText(path.filename()));
+  infoRow(Field::Folder).value->setText(akseq::ui::pathText(path.parent_path()));
+  infoRow(Field::Title).value->setText(akseq::ui::pathText(path.stem()));
   for (Field f : {Field::Driver, Field::Akao, Field::Tracks, Field::Length, Field::Tempo}) {
     infoRow(f).value->setText(QString());
   }
@@ -1024,6 +1026,20 @@ void SongListPane::parseSelectedFile() {
   if (row < 0 || row >= static_cast<int>(folderPaths_.size()) || row == lastParsedRow_) return;
   lastParsedRow_ = row;
   const std::filesystem::path& path = folderPaths_[static_cast<std::size_t>(row)];
+
+  // ONLY THE PSF FAMILY GOES THROUGH THE PSF READER. A folder collection can hold `.spc` snapshots and NES
+  // cartridges too; `loadChain` cannot read either, and its FAILURE path builds a sentence from
+  // `path.string()` -- which THROWS for a name outside the ANSI code page, aborting the process (the reported
+  // "opening an SPC folder crashes", measured 2026-10-25: a Japanese filename in the folder crashed 250 ms
+  // after any load, when this debounce fired). A `.spc` row's own facts come from `updateInfoRow`'s probes;
+  // the PSF chain has nothing to add.
+  std::string extension = akseq::ui::pathUtf8(path.extension());
+  std::transform(extension.begin(), extension.end(), extension.begin(),
+                 [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+  if (extension != ".psf" && extension != ".minipsf" && extension != ".mini2sf" && extension != ".2sf" &&
+      extension != ".psf2" && extension != ".minipsf2") {
+    return;
+  }
 
   auto chain = akseq::psf::loadChain(path);
   if (!chain.ok()) return;

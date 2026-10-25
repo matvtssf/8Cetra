@@ -2,6 +2,7 @@
 // happens in a copy of the executable running from outside the folder it replaces.
 
 #include "akseq/update/update_install.h"
+#include "akseq/base/path_text.h"  // pathText: UTF-8 text for a native path
 
 #include "akseq/base/sha256.h"
 #include "akseq/update/json.h"
@@ -86,7 +87,7 @@ std::string utf8OfPath(const std::filesystem::path& path) {
 #ifdef _WIN32
   return utf8FromWide(path.wstring());
 #else
-  return path.string();
+  return akseq::base::pathText(path);
 #endif
 }
 
@@ -254,7 +255,7 @@ std::filesystem::path stagingDirFor(const std::filesystem::path& appDir, std::st
     if (!keep) c = '_';
   }
   if (safeVersion.empty()) safeVersion = "next";
-  return appDir.parent_path() / (appDir.filename().string() + ".update-" + safeVersion);
+  return appDir.parent_path() / (akseq::base::pathText(appDir.filename()) + ".update-" + safeVersion);
 }
 
 bool appDirIsWritable(const std::filesystem::path& appDir, std::string* why) {
@@ -690,9 +691,9 @@ ApplyResult applyUpdate(const ApplyRequest& request) {
 
   // The backup lives beside the application, so the rename stays on one volume and cannot half-copy.
   const std::filesystem::path parent = request.appDir.parent_path();
-  std::filesystem::path backup = parent / (request.appDir.filename().string() + "-old-" + std::to_string(nowUnixSeconds()));
+  std::filesystem::path backup = parent / (akseq::base::pathText(request.appDir.filename()) + "-old-" + std::to_string(nowUnixSeconds()));
   for (int attempt = 0; attempt < 100 && std::filesystem::exists(backup, ec); ++attempt) {
-    backup = parent / (request.appDir.filename().string() + "-old-" + std::to_string(nowUnixSeconds()) + "-" +
+    backup = parent / (akseq::base::pathText(request.appDir.filename()) + "-old-" + std::to_string(nowUnixSeconds()) + "-" +
                        std::to_string(attempt));
     ec.clear();
   }
@@ -738,7 +739,7 @@ ApplyResult applyUpdate(const ApplyRequest& request) {
   // ONE ROLLBACK PATH, used by every way the new build can fail to run. It renames the moved-aside installation
   // back and reports why; the rejected folder is kept as "-failed-" so the log (and a human) can see what it was.
   const auto rollback = [&result, &request, &backup, &parent](const std::string& message) {
-    std::filesystem::path failed = parent / (request.appDir.filename().string() + "-failed-" + std::to_string(nowUnixSeconds()));
+    std::filesystem::path failed = parent / (akseq::base::pathText(request.appDir.filename()) + "-failed-" + std::to_string(nowUnixSeconds()));
     std::error_code moveError;
     std::filesystem::rename(request.appDir, failed, moveError);
     std::filesystem::rename(backup, request.appDir, moveError);
@@ -821,7 +822,7 @@ bool spawnSwapper(const std::filesystem::path& currentExe, const ApplyRequest& r
     if (ec) break;
     std::error_code entryError;
     if (!it->is_regular_file(entryError) || entryError) continue;
-    std::string extension = it->path().extension().string();
+    std::string extension = akseq::base::pathText(it->path().extension());
     for (char& c : extension) {
       if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
     }
@@ -916,14 +917,14 @@ void confirmInstallation(const std::filesystem::path& appDir) {
   std::error_code ec;
   const std::filesystem::path parent = appDir.parent_path();
   if (parent.empty()) return;
-  const std::string base = appDir.filename().string();
+  const std::string base = akseq::base::pathText(appDir.filename());
   std::vector<std::filesystem::path> doomed;
   for (std::filesystem::directory_iterator it(parent, std::filesystem::directory_options::skip_permission_denied, ec), end;
        it != end; it.increment(ec)) {
     if (ec) break;
     std::error_code entryError;
     if (!it->is_directory(entryError) || entryError) continue;
-    const std::string name = it->path().filename().string();
+    const std::string name = akseq::base::pathText(it->path().filename());
     const bool oldBackup = name.rfind(base + "-old-", 0) == 0;
     const bool failedAttempt = name.rfind(base + "-failed-", 0) == 0;
     // Stale staging folders belong to an attempt that never completed; the current launch means it did not.

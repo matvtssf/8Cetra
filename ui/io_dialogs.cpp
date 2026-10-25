@@ -727,6 +727,38 @@ std::filesystem::path songPath(const QString& path) {
   return std::filesystem::path(path.toStdWString());
 }
 
+QString pathText(const std::filesystem::path& path) {
+  // THE ONLY LOSSLESS DIRECTION. `path::string()` is the reverse conversion and is documented to throw
+  // when the native name cannot be represented in the narrow encoding - on Windows that is the process
+  // ANSI code page, so a Japanese folder name throws on a Western machine and mis-decodes on a Japanese
+  // one. `wstring()` has no such loss, and Qt's QString is UTF-16 natively, which is what Windows uses.
+#ifdef _WIN32
+  return QString::fromStdWString(path.wstring());
+#else
+  return QString::fromStdString(path.string());
+#endif
+}
+
+std::string pathUtf8(const std::filesystem::path& path) {
+  // UTF-8 on every platform: the core's text APIs and the settings file are UTF-8 by convention, and
+  // `path::string()`'s narrow native encoding is neither UTF-8 nor guaranteed not to throw.
+#ifdef _WIN32
+  return pathText(path).toUtf8().toStdString();
+#else
+  return path.string();
+#endif
+}
+
+std::filesystem::path pathFromUtf8(const std::string& text) {
+  // The inverse of `pathUtf8()`. Going through QString::fromUtf8 is what makes a UTF-8 settings value a
+  // real native path; `std::filesystem::path(std::string)` would re-read it through the ANSI code page.
+#ifdef _WIN32
+  return songPath(QString::fromUtf8(text.data(), static_cast<qsizetype>(text.size())));
+#else
+  return std::filesystem::path(text);
+#endif
+}
+
 // ---------------------------------------------------------------------------
 // Import
 // ---------------------------------------------------------------------------
@@ -2625,8 +2657,8 @@ bool exportPsfToPath(const QString& sourcePath, const akseq::codec::akao::Sequen
   }
 
   const akseq::base::Result<akseq::edit::ExportReport> report = akseq::edit::exportSong(
-      std::filesystem::path(absSourcePath.toStdString()), *toExport,
-      std::span<const std::uint8_t>(flattened), std::filesystem::path(outPath.toStdString()),
+      akseq::ui::songPath(absSourcePath), *toExport,
+      std::span<const std::uint8_t>(flattened), akseq::ui::songPath(outPath),
       std::span<const akseq::edit::Shift>(shifts), rewriteImage, tagOverrides);
   if (!report.ok()) {
     setError(report.error.detail.empty() ? std::string("PSF export failed") : report.error.detail);

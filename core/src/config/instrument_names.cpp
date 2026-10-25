@@ -104,6 +104,13 @@ std::string InstrumentNames::defaultPathFor(const std::string& bankDir) {
   return bankDir + "/names.json";
 }
 
+std::filesystem::path InstrumentNames::defaultPathFor(const std::filesystem::path& bankDir) {
+  // The native-path form: no narrowing, so a song folder whose name is outside the ANSI code page still
+  // reaches the file.
+  if (bankDir.empty()) return std::filesystem::path("names.json");
+  return bankDir / "names.json";
+}
+
 void InstrumentNames::set(int index, std::string name) { names_[index] = std::move(name); }
 
 const std::string& InstrumentNames::find(int index) const {
@@ -113,6 +120,17 @@ const std::string& InstrumentNames::find(int index) const {
 }
 
 bool InstrumentNames::loadFile(const std::string& path) {
+  std::ifstream in(path, std::ios::binary);
+  if (!in) return false;
+  std::ostringstream buffer;
+  buffer << in.rdbuf();
+  loadText(buffer.str());
+  return true;
+}
+
+bool InstrumentNames::loadFile(const std::filesystem::path& path) {
+  // Native-path overload: ifstream's path constructor is the wide Win32 open, so the name is not narrowed
+  // through the ANSI code page the way the std::string overload's is. Same body otherwise, deliberately.
   std::ifstream in(path, std::ios::binary);
   if (!in) return false;
   std::ostringstream buffer;

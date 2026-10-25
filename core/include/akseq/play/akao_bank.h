@@ -42,6 +42,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <filesystem>
 #include <memory>
 #include <optional>
 #include <span>
@@ -744,6 +745,13 @@ struct Ff4Bank {
 
 // Read a whole file into memory. False when the file cannot be read.
 [[nodiscard]] bool readFileBytes(const std::string& path, std::vector<std::uint8_t>& out);
+
+// Read a whole file into memory from a NATIVE path. The std::string overload above opens through the
+// narrow C library path, which on Windows converts through the process ANSI code page and therefore
+// cannot open a file whose name is not representable there (a Japanese song title on a Western machine,
+// an emoji folder anywhere). A caller that already holds a `std::filesystem::path` - every caller that
+// got the name from a Qt picker or the folder list - must pass it here instead.
+[[nodiscard]] bool readFileBytes(const std::filesystem::path& path, std::vector<std::uint8_t>& out);
 
 // =============================================================================
 // THE BANK AN FF4 IMPORT PLAYS THROUGH

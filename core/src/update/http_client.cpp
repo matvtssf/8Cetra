@@ -1,6 +1,7 @@
 // WinHTTP implementation of the updater's network half. See http_client.h for the contract.
 
 #include "akseq/update/http_client.h"
+#include "akseq/base/path_text.h"  // pathText: UTF-8 text for a native path
 
 #include <algorithm>
 #include <cstddef>
@@ -340,7 +341,7 @@ HttpOutcome downloadUrl(std::string_view url, const std::filesystem::path& desti
   if (!destination.parent_path().empty()) std::filesystem::create_directories(destination.parent_path(), ec);
   std::ofstream out(destination, std::ios::binary | std::ios::trunc);
   if (!out) {
-    if (error != nullptr) *error = "cannot write " + destination.string();
+    if (error != nullptr) *error = "cannot write " + akseq::base::pathText(destination);
     return HttpOutcome::Failed;
   }
   const HttpOutcome outcome = receiveBody(

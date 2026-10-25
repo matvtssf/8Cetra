@@ -17,6 +17,7 @@
 // from narrowing conversions and reads every field explicitly.
 
 #include "akseq/codec/psx/ff7_iso.h"
+#include "akseq/base/path_text.h"  // pathText: UTF-8 text for a native path
 
 #include <zlib.h>
 
@@ -144,7 +145,7 @@ base::Result<std::uint64_t> fileSizeOf(const fs::path& path) {
   std::error_code error;
   const std::uintmax_t bytes = fs::file_size(path, error);
   if (error) {
-    return fail<std::uint64_t>(base::Code::Io, "cannot stat " + path.string() + ": " + error.message());
+    return fail<std::uint64_t>(base::Code::Io, "cannot stat " + akseq::base::pathText(path) + ": " + error.message());
   }
   return success(static_cast<std::uint64_t>(bytes));
 }
@@ -154,15 +155,15 @@ base::Result<ByteVec> readWholeFile(const fs::path& path, std::size_t cap) {
   if (!bytes.ok()) return fail<ByteVec>(bytes.error.code, bytes.error.detail);
   if (bytes.value > cap) {
     return fail<ByteVec>(base::Code::CorruptHeader,
-                         path.string() + " is " + sizeText(bytes.value) + " bytes, beyond the " +
+                         akseq::base::pathText(path) + " is " + sizeText(bytes.value) + " bytes, beyond the " +
                              sizeText(cap) + "-byte cap this reader accepts");
   }
   std::ifstream in(path, std::ios::binary);
-  if (!in) return fail<ByteVec>(base::Code::Io, "cannot open " + path.string());
+  if (!in) return fail<ByteVec>(base::Code::Io, "cannot open " + akseq::base::pathText(path));
   ByteVec content(static_cast<std::size_t>(bytes.value));
   if (!content.empty()) {
     in.read(reinterpret_cast<char*>(content.data()), static_cast<std::streamsize>(content.size()));
-    if (!in) return fail<ByteVec>(base::Code::Io, "cannot read " + path.string());
+    if (!in) return fail<ByteVec>(base::Code::Io, "cannot read " + akseq::base::pathText(path));
   }
   return success(std::move(content));
 }
@@ -186,13 +187,13 @@ base::Result<ByteVec> readUserRange(const fs::path& imagePath, const SectorLayou
                                     std::uint64_t userByteOffset, std::uint64_t size, std::size_t cap) {
   if (size > cap) {
     return fail<ByteVec>(base::Code::CorruptHeader,
-                         "reading " + sizeText(size) + " bytes from " + imagePath.string() +
+                         "reading " + sizeText(size) + " bytes from " + akseq::base::pathText(imagePath) +
                              " exceeds the " + sizeText(cap) + "-byte read cap");
   }
   auto fileBytes = fileSizeOf(imagePath);
   if (!fileBytes.ok()) return fail<ByteVec>(fileBytes.error.code, fileBytes.error.detail);
   std::ifstream in(imagePath, std::ios::binary);
-  if (!in) return fail<ByteVec>(base::Code::Io, "cannot open " + imagePath.string());
+  if (!in) return fail<ByteVec>(base::Code::Io, "cannot open " + akseq::base::pathText(imagePath));
 
   ByteVec out(static_cast<std::size_t>(size));
   std::size_t done = 0;
@@ -212,14 +213,14 @@ base::Result<ByteVec> readUserRange(const fs::path& imagePath, const SectorLayou
     }
     if (absolute + take > fileBytes.value) {
       return fail<ByteVec>(base::Code::CorruptHeader,
-                           "a file extent runs past the end of " + imagePath.string() + " (" +
+                           "a file extent runs past the end of " + akseq::base::pathText(imagePath) + " (" +
                                sizeText(fileBytes.value) + " bytes)",
                            position);
     }
     in.seekg(static_cast<std::streamoff>(absolute), std::ios::beg);
-    if (!in) return fail<ByteVec>(base::Code::Io, "cannot seek in " + imagePath.string());
+    if (!in) return fail<ByteVec>(base::Code::Io, "cannot seek in " + akseq::base::pathText(imagePath));
     in.read(reinterpret_cast<char*>(out.data() + done), static_cast<std::streamsize>(take));
-    if (!in) return fail<ByteVec>(base::Code::Io, "cannot read " + imagePath.string());
+    if (!in) return fail<ByteVec>(base::Code::Io, "cannot read " + akseq::base::pathText(imagePath));
     done += take;
   }
   return success(std::move(out));
@@ -290,7 +291,7 @@ base::Result<CueChoice> parseCue(const fs::path& cuePath) {
         const std::size_t close = rest.find('"', 1);
         if (close == std::string::npos) {
           return fail<CueChoice>(base::Code::CorruptHeader,
-                                 "unterminated quoted FILE name in " + cuePath.string());
+                                 "unterminated quoted FILE name in " + akseq::base::pathText(cuePath));
         }
         name = rest.substr(1, close - 1);
       } else {
@@ -323,7 +324,7 @@ base::Result<CueChoice> parseCue(const fs::path& cuePath) {
         candidate = SectorLayout{DiscImageFormat::Iso9660, 0, kIsoSector, 0, kIsoSector};
       } else {
         return fail<CueChoice>(base::Code::UnsupportedVersion,
-                               "the first data track of " + cuePath.string() + " is " + type +
+                               "the first data track of " + akseq::base::pathText(cuePath) + " is " + type +
                                    ", which this reader does not handle (expected MODE1/2352, MODE2/2352, "
                                    "MODE1/2048 or MODE2/2048)");
       }
@@ -340,7 +341,7 @@ base::Result<CueChoice> parseCue(const fs::path& cuePath) {
       auto offset = parseMsf(time, trackLayout.sectorBytes);
       if (!offset.has_value()) {
         return fail<CueChoice>(base::Code::CorruptHeader,
-                               "cannot read INDEX 01 time \"" + time + "\" in " + cuePath.string());
+                               "cannot read INDEX 01 time \"" + time + "\" in " + akseq::base::pathText(cuePath));
       }
       trackLayout.baseOffset = *offset;
       choice.imagePath = currentFile;
@@ -350,12 +351,12 @@ base::Result<CueChoice> parseCue(const fs::path& cuePath) {
   }
 
   if (!choice.valid) {
-    return fail<CueChoice>(base::Code::BadSignature, cuePath.string() + " names no data track");
+    return fail<CueChoice>(base::Code::BadSignature, akseq::base::pathText(cuePath) + " names no data track");
   }
   std::error_code error;
   if (!fs::is_regular_file(choice.imagePath, error)) {
     return fail<CueChoice>(base::Code::Io,
-                           "the cue's data track names " + choice.imagePath.string() + ", which does not exist");
+                           "the cue's data track names " + akseq::base::pathText(choice.imagePath) + ", which does not exist");
   }
   return success(std::move(choice));
 }
@@ -389,7 +390,7 @@ base::Result<DiscImage> walkIso(const fs::path& imagePath, const SectorLayout& l
   if (!pvd.ok()) return fail<DiscImage>(pvd.error.code, pvd.error.detail);
   if (!looksLikePrimaryVolumeDescriptor(pvd.value)) {
     return fail<DiscImage>(base::Code::BadSignature,
-                           imagePath.string() + " does not hold an ISO9660 primary volume descriptor at LBA 16");
+                           akseq::base::pathText(imagePath) + " does not hold an ISO9660 primary volume descriptor at LBA 16");
   }
   const std::span<const std::uint8_t> descriptor(pvd.value);
   disc.volumeLabel = trimSpaces(std::string(reinterpret_cast<const char*>(descriptor.data() + 40), 32));
@@ -432,7 +433,7 @@ base::Result<DiscImage> walkIso(const fs::path& imagePath, const SectorLayout& l
       const std::size_t recordBytes = data.value[at];
       if (recordBytes < 34 || at + recordBytes > data.value.size()) {
         return fail<DiscImage>(base::Code::CorruptHeader,
-                               "malformed ISO9660 directory record in " + imagePath.string() + " at directory " +
+                               "malformed ISO9660 directory record in " + akseq::base::pathText(imagePath) + " at directory " +
                                    hex32(task.extent),
                                at);
       }
@@ -443,7 +444,7 @@ base::Result<DiscImage> walkIso(const fs::path& imagePath, const SectorLayout& l
       const std::uint8_t nameBytes = record[32];
       if (static_cast<std::size_t>(33) + nameBytes > recordBytes) {
         return fail<DiscImage>(base::Code::CorruptHeader,
-                               "malformed ISO9660 file name in " + imagePath.string() + " at directory " +
+                               "malformed ISO9660 file name in " + akseq::base::pathText(imagePath) + " at directory " +
                                    hex32(task.extent),
                                at);
       }
@@ -522,7 +523,7 @@ base::Result<DiscImage> walkIso(const fs::path& imagePath, const SectorLayout& l
 base::Result<DiscImage> openDiscImage(const fs::path& imagePath) {
   std::error_code error;
   if (!fs::is_regular_file(imagePath, error)) {
-    return fail<DiscImage>(base::Code::Io, "cannot open " + imagePath.string() + ": not a regular file");
+    return fail<DiscImage>(base::Code::Io, "cannot open " + akseq::base::pathText(imagePath) + ": not a regular file");
   }
   auto openedBytes = fileSizeOf(imagePath);
   if (!openedBytes.ok()) return fail<DiscImage>(openedBytes.error.code, openedBytes.error.detail);
@@ -530,7 +531,7 @@ base::Result<DiscImage> openDiscImage(const fs::path& imagePath) {
   // A `.cue` resolves to the file holding its first data track; the track's mode fixes the sector layout.
   fs::path resolvedPath = imagePath;
   std::optional<SectorLayout> cueLayout;
-  if (lowerAscii(imagePath.extension().string()) == ".cue") {
+  if (lowerAscii(akseq::base::pathText(imagePath.extension())) == ".cue") {
     auto cue = parseCue(imagePath);
     if (!cue.ok()) return fail<DiscImage>(cue.error.code, cue.error.detail);
     resolvedPath = cue.value.imagePath;
@@ -551,7 +552,7 @@ base::Result<DiscImage> openDiscImage(const fs::path& imagePath) {
     if (!pvdLooksValid(*layout)) {
       return fail<DiscImage>(
           base::Code::BadSignature,
-          imagePath.string() +
+          akseq::base::pathText(imagePath) +
               " names a data track, but its LBA 16 is not an ISO9660 primary volume descriptor");
     }
   } else {
@@ -570,7 +571,7 @@ base::Result<DiscImage> openDiscImage(const fs::path& imagePath) {
     if (!layout.has_value()) {
       return fail<DiscImage>(
           base::Code::BadSignature,
-          imagePath.string() +
+          akseq::base::pathText(imagePath) +
               " is not an ISO9660 disc image this reader recognises (no \"CD001\" primary volume descriptor at "
               "LBA 16 in either 2048-byte or raw-2352 form)");
     }

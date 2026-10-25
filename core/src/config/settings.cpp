@@ -1,4 +1,5 @@
 #include "akseq/config/settings.h"
+#include "akseq/base/path_text.h"  // pathText: UTF-8 text for a native path
 
 #include <algorithm>
 #include <cstdio>
@@ -560,7 +561,7 @@ Result<Settings> loadSettings(const std::filesystem::path& path) {
   // by defaults for that run. A real error is reported; only an absent file is a first run.
   if (ec) {
     return Result<Settings>{
-        Settings{}, Error{Code::Io, "cannot stat settings: " + path.string() + " (" + ec.message() + ")"}};
+        Settings{}, Error{Code::Io, "cannot stat settings: " + akseq::base::pathText(path) + " (" + ec.message() + ")"}};
   }
   if (!exists) {
     // The normal first run. Not a failure: defaults are a valid answer and reporting an error would
@@ -570,7 +571,7 @@ Result<Settings> loadSettings(const std::filesystem::path& path) {
   std::ifstream in(path, std::ios::binary);
   if (!in) {
     return Result<Settings>{
-        Settings{}, Error{Code::Io, "cannot read settings: " + path.string()}};
+        Settings{}, Error{Code::Io, "cannot read settings: " + akseq::base::pathText(path)}};
   }
   std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
   return Result<Settings>{parseSettings(text), Error{}};
@@ -583,7 +584,7 @@ Result<bool> saveSettings(const std::filesystem::path& path, const Settings& set
     // Reported rather than ignored: when the directory cannot be made, the failure that surfaces is
     // "cannot open the file", which points at the wrong thing entirely.
     if (!std::filesystem::is_directory(path.parent_path())) {
-      return Result<bool>{false, Error{Code::Io, "cannot create " + path.parent_path().string() +
+      return Result<bool>{false, Error{Code::Io, "cannot create " + akseq::base::pathText(path.parent_path()) +
                                                     ": " + ec.message()}};
     }
     ec.clear();
@@ -599,20 +600,20 @@ Result<bool> saveSettings(const std::filesystem::path& path, const Settings& set
       // rename-failure path already did.
       std::error_code removeEc;
       std::filesystem::remove(temp, removeEc);
-      return Result<bool>{false, Error{Code::Io, "cannot write settings: " + temp.string()}};
+      return Result<bool>{false, Error{Code::Io, "cannot write settings: " + akseq::base::pathText(temp)}};
     }
     const std::string text = formatSettings(settings);
     out.write(text.data(), static_cast<std::streamsize>(text.size()));
     if (!out.good()) {
       std::error_code removeEc;
       std::filesystem::remove(temp, removeEc);
-      return Result<bool>{false, Error{Code::Io, "write failed for " + temp.string()}};
+      return Result<bool>{false, Error{Code::Io, "write failed for " + akseq::base::pathText(temp)}};
     }
   }
   std::filesystem::rename(temp, path, ec);
   if (ec) {
     std::filesystem::remove(temp, ec);
-    return Result<bool>{false, Error{Code::Io, "cannot replace " + path.string()}};
+    return Result<bool>{false, Error{Code::Io, "cannot replace " + akseq::base::pathText(path)}};
   }
   return Result<bool>{true, Error{}};
 }

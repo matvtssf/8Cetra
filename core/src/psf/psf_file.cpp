@@ -1,6 +1,7 @@
 // Akao Sequencer — PSF1 container implementation. See psf_file.h for design notes.
 
 #include "akseq/psf/psf_file.h"
+#include "akseq/base/path_text.h"  // pathText: UTF-8 text for a native path
 
 #include <zlib.h>
 
@@ -602,20 +603,20 @@ Result<Psf> parse(std::span<const std::uint8_t> fileBytes) {
 Result<Psf> parseFile(const std::filesystem::path& path) {
   std::ifstream in(path, std::ios::binary | std::ios::ate);
   if (!in) {
-    return failResult<Psf>(Code::Io, "cannot open " + path.string());
+    return failResult<Psf>(Code::Io, "cannot open " + akseq::base::pathText(path));
   }
   const std::streamoff size = in.tellg();
-  if (size < 0) return failResult<Psf>(Code::Io, "cannot size " + path.string());
+  if (size < 0) return failResult<Psf>(Code::Io, "cannot size " + akseq::base::pathText(path));
   in.seekg(0);
 
   std::vector<std::uint8_t> bytes(static_cast<std::size_t>(size));
   if (size > 0 && !in.read(reinterpret_cast<char*>(bytes.data()), size)) {
-    return failResult<Psf>(Code::Io, "short read on " + path.string());
+    return failResult<Psf>(Code::Io, "short read on " + akseq::base::pathText(path));
   }
 
   auto result = parse(bytes);
   if (!result.ok()) {
-    result.error.detail = path.filename().string() + ": " + result.error.detail;
+    result.error.detail = akseq::base::pathText(path.filename()) + ": " + result.error.detail;
   }
   return result;
 }
@@ -740,7 +741,7 @@ bool libNameStaysInDirectory(const std::string& name) {
 constexpr int kLibrarySearchEntryBudget = 4000;
 
 bool heavyLibrarySearchDirectory(const std::filesystem::path& path) {
-  const std::string name = path.filename().string();
+  const std::string name = akseq::base::pathText(path.filename());
   if (name.empty() || name == "." || name == "..") return true;
   if (name.front() == '.') return true;  // .git, .cache, ...
   return name == "build" || name == "dist" || name == "scratch" || name == "node_modules" ||
@@ -824,7 +825,7 @@ Result<std::vector<Psf>> loadChainRec(const std::filesystem::path& path, int max
   if (depth > maxDepth) {
     return failResult<std::vector<Psf>>(
         Code::LibDepthExceeded,
-        "`_lib` recursion exceeded " + std::to_string(maxDepth) + " levels at " + path.filename().string());
+        "`_lib` recursion exceeded " + std::to_string(maxDepth) + " levels at " + akseq::base::pathText(path.filename()));
   }
 
   auto selfResult = parseFile(path);
@@ -845,7 +846,7 @@ Result<std::vector<Psf>> loadChainRec(const std::filesystem::path& path, int max
   for (const std::string& libName : libNames) {
     if (!libNameStaysInDirectory(libName)) {
       return failResult<std::vector<Psf>>(
-          Code::CorruptHeader, path.filename().string() + " references `" + libName +
+          Code::CorruptHeader, akseq::base::pathText(path.filename()) + " references `" + libName +
                                    "`, which leaves the PSF's own directory; a library reference must "
                                    "name a sibling file");
     }
@@ -853,9 +854,9 @@ Result<std::vector<Psf>> loadChainRec(const std::filesystem::path& path, int max
     if (libPath.empty()) {
       if (!options.allowMissingLibraries) {
         return failResult<std::vector<Psf>>(
-            Code::LibMissing, path.filename().string() + " references `" + libName +
+            Code::LibMissing, akseq::base::pathText(path.filename()) + " references `" + libName +
                                   "`, which is not beside it and could not be found in the folders around "
-                                  "it (" + (dir / libName).string() + ")");
+                                  "it (" + akseq::base::pathText(dir / libName) + ")");
       }
       // Tolerant: skip and report, in encounter order. This is the ONLY branch the two forms differ in.
       if (options.report != nullptr) options.report->missingLibraries.push_back(libName);

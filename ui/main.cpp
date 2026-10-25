@@ -5,6 +5,7 @@
 // migration: the Win32 version had all of this in a 9,883-line main.cpp.
 
 #include "shell.h"
+#include "io_dialogs.h"  // songPath: a CLI path argument is a QString, and path() must not narrow it
 #include "akseq/config/settings.h"
 #include "akseq/config/instrument_catalog.h"
 #include "akseq/loc/loc.h"
@@ -168,7 +169,7 @@ int main(int argc, char** argv) {
   // articulation names in its own startup and those come from the same folder.
   {
     std::vector<std::filesystem::path> catalogDirs;
-    std::filesystem::path dir(QCoreApplication::applicationDirPath().toStdString());
+    std::filesystem::path dir = akseq::ui::songPath(QCoreApplication::applicationDirPath());
     for (int depth = 0; depth < 4 && !dir.empty(); ++depth) {
       catalogDirs.push_back(dir / "instruments");
       const std::filesystem::path parent = dir.parent_path();
@@ -198,7 +199,7 @@ int main(int argc, char** argv) {
   }
 
   if (parser.isSet(opts.folderOption)) {
-    window.setSongFolder(parser.value(opts.folderOption).toStdString());
+    window.setSongFolder(akseq::ui::songPath(parser.value(opts.folderOption)));
   }
 
   // THE SESSION'S DRIVER, BEFORE ANY SONG. Printed because the measurement this exists for is "which catalogue
@@ -271,7 +272,7 @@ int main(int argc, char** argv) {
     // sentence, which is what makes this a check rather than a demonstration.
     const int index = parser.isSet(opts.nesSongOption) ? parser.value(opts.nesSongOption).toInt() : 0;
     QString nesError;
-    if (!window.openNesRomForCheck(parser.value(opts.nesRomOption).toStdString(), index, &nesError)) {
+    if (!window.openNesRomForCheck(akseq::ui::songPath(parser.value(opts.nesRomOption)), index, &nesError)) {
       std::fprintf(stderr, "--nes-rom: %s\n", nesError.toUtf8().constData());
       return 1;
     }
@@ -323,7 +324,7 @@ int main(int argc, char** argv) {
 
   if (parser.isSet(opts.romOption)) {
     QString romError;
-    if (!window.openSnesRomForCheck(parser.value(opts.romOption).toStdString(), &romError)) {
+    if (!window.openSnesRomForCheck(akseq::ui::songPath(parser.value(opts.romOption)), &romError)) {
       std::fprintf(stderr, "--rom: %s\n", romError.toUtf8().constData());
       return 1;
     }
@@ -382,7 +383,7 @@ int main(int argc, char** argv) {
   // stdout, which is what a check of "the disc was recognised" needs.
   if (parser.isSet(opts.isoOption)) {
     QString isoError;
-    if (!window.openIsoDiscForCheck(parser.value(opts.isoOption).toStdString(), &isoError)) {
+    if (!window.openIsoDiscForCheck(akseq::ui::songPath(parser.value(opts.isoOption)), &isoError)) {
       std::fprintf(stderr, "--iso: %s\n", isoError.toUtf8().constData());
       return 1;
     }
@@ -409,7 +410,7 @@ int main(int argc, char** argv) {
 
   if (parser.isSet(opts.spcOption)) {
     QString spcError;
-    if (!window.openSpc(parser.value(opts.spcOption).toStdString(), &spcError, /*label=*/QString(),
+    if (!window.openSpc(akseq::ui::songPath(parser.value(opts.spcOption)), &spcError, /*label=*/QString(),
                         /*replaceBank=*/parser.isSet(opts.replaceBankOption))) {
       // THE SHELL'S OWN SENTENCE, so a refusal a script reads is the refusal a user sees.
       std::fprintf(stderr, "--spc: %s\n", spcError.toUtf8().constData());
@@ -1155,6 +1156,9 @@ int main(int argc, char** argv) {
     // `stop()` is a no-op when nothing started, so the connect is unconditional.
     QObject::connect(&app, &QCoreApplication::aboutToQuit, [] { akseq::mcp::stop(); });
   }
+
+
+  std::fflush(stderr);
 
   return app.exec();
 }

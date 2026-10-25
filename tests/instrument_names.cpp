@@ -99,16 +99,16 @@ int main() {
 
   // Where the app looks by default: beside the bank, never in the repository.
   {
-    checkEquals(InstrumentNames::defaultPathFor("C:/bank"), "C:/bank/names.json", "plain directory");
-    checkEquals(InstrumentNames::defaultPathFor("C:/bank/"), "C:/bank/names.json",
+    checkEquals(InstrumentNames::defaultPathFor(std::string("C:/bank")), "C:/bank/names.json", "plain directory");
+    checkEquals(InstrumentNames::defaultPathFor(std::string("C:/bank/")), "C:/bank/names.json",
                 "a trailing separator is not doubled");
-    checkEquals(InstrumentNames::defaultPathFor(""), "names.json", "an empty bank directory");
+    checkEquals(InstrumentNames::defaultPathFor(std::string()), "names.json", "an empty bank directory");
   }
 
   // A file that does not exist is a false, not a crash - the app must open a song without one.
   {
     InstrumentNames names;
-    check(!names.loadFile("no/such/file/names.json"), "a missing file reports false");
+    check(!names.loadFile(std::string("no/such/file/names.json")), "a missing file reports false");
   }
 
   std::printf("\nchecks: %d passed, %d failed\n", g_checks - g_failures, g_failures);

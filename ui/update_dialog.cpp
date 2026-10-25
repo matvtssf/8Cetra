@@ -2,6 +2,7 @@
 
 #include "update_dialog.h"
 
+#include "io_dialogs.h"  // pathUtf8: the update paths are logs, never narrowed
 #include "theme.h"
 
 #include "akseq/loc/loc.h"
@@ -414,12 +415,12 @@ void UpdateDialog::startDownload() {
       job->phase.store(static_cast<int>(Phase::Cancelled), std::memory_order_release);
     };
     std::error_code ec;
-    log("update: version " + download.version + ", staging " + download.stagingDir.string() + ", downloads " +
-        download.updatesDir.string());
+    log("update: version " + download.version + ", staging " + akseq::ui::pathUtf8(download.stagingDir) + ", downloads " +
+        akseq::ui::pathUtf8(download.updatesDir));
     const std::filesystem::path downloadDir = download.updatesDir / download.version;
     std::filesystem::create_directories(downloadDir, ec);
     if (ec) {
-      fail("cannot create the download folder '" + downloadDir.string() + "' (" + ec.message() + ")");
+      fail("cannot create the download folder '" + akseq::ui::pathUtf8(downloadDir) + "' (" + ec.message() + ")");
       return;
     }
     const std::filesystem::path packagePath =
@@ -530,7 +531,7 @@ void UpdateDialog::startDownload() {
       return;
     }
 
-    log("update: staged and verified " + download.version + " at " + download.stagingDir.string());
+    log("update: staged and verified " + download.version + " at " + akseq::ui::pathUtf8(download.stagingDir));
     job->phase.store(static_cast<int>(Phase::Ready), std::memory_order_release);
   }).detach();
 

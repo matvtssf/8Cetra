@@ -1350,6 +1350,21 @@ bool readFileBytes(const std::string& path, std::vector<std::uint8_t>& out) {
   return true;
 }
 
+bool readFileBytes(const std::filesystem::path& path, std::vector<std::uint8_t>& out) {
+  // THE NATIVE-PATH OVERLOAD. `std::ifstream(const std::string&)` narrows through the C locale's ANSI code
+  // page on Windows, so a non-ASCII name cannot be opened through the string form; the `std::filesystem::
+  // path` overload of ifstream uses the wide Win32 call and has no such limit. Same body, one conversion
+  // removed - deliberately not delegating to the string overload, which is the conversion being avoided.
+  std::ifstream in(path, std::ios::binary | std::ios::ate);
+  if (!in) return false;
+  const std::streamoff size = in.tellg();
+  if (size < 0) return false;
+  in.seekg(0);
+  out.resize(static_cast<std::size_t>(size));
+  if (size > 0 && !in.read(reinterpret_cast<char*>(out.data()), size)) return false;
+  return true;
+}
+
 // =============================================================================
 // THE FF4 BANK
 // =============================================================================

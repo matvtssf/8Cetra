@@ -18,6 +18,7 @@
 #define AKSEQ_CONFIG_INSTRUMENT_NAMES_H
 
 #include <cstddef>
+#include <filesystem>
 #include <map>
 #include <string>
 
@@ -28,6 +29,10 @@ class InstrumentNames {
   // A flat JSON object of {"<index>": "<name>"}. Returns false only when the file cannot be read at
   // all; a file that exists but parses to nothing usable still returns true, with `skipped()` set.
   bool loadFile(const std::string& path);
+  // The same read from a NATIVE path: the string overload opens through the narrow C library path, which
+  // cannot reach a name outside the process ANSI code page on Windows. A caller with a real path (the
+  // song folder beside the bank) uses this one.
+  bool loadFile(const std::filesystem::path& path);
   bool loadText(const std::string& text);
 
   void set(int index, std::string name);
@@ -43,6 +48,7 @@ class InstrumentNames {
   // Where the app looks when no path is given: the bank's own directory, because the names describe
   // that bank and a different bank would use different names.
   static std::string defaultPathFor(const std::string& bankDir);
+  static std::filesystem::path defaultPathFor(const std::filesystem::path& bankDir);
 
  private:
   std::map<int, std::string> names_;

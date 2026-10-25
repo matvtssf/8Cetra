@@ -95,7 +95,7 @@ int main() {
 
     akseq::config::InstrumentNames names;
     const fs::path namesPath = instrumentCatalogPath("ff7", "names");
-    check(!namesPath.empty() && names.loadFile(namesPath.string()), "instruments/ff7.names.json loads");
+    check(!namesPath.empty() && names.loadFile(namesPath), "instruments/ff7.names.json loads");
     check(names.size() >= 90, "instruments/ff7.names.json names at least 90 articulations (" +
                                   std::to_string(names.size()) + ")");
     check(!names.find(1).empty(), "articulation 1 has a name");

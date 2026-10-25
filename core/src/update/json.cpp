@@ -1,6 +1,7 @@
 // The update feed's JSON reader. See json.h for why it exists and what it deliberately does not accept.
 
 #include "akseq/update/json.h"
+#include "akseq/base/path_text.h"  // pathText: UTF-8 text for a native path
 
 #include <charconv>
 #include <cstddef>
@@ -329,22 +330,22 @@ bool parseJsonFile(const std::filesystem::path& path, JsonValue* out, std::strin
   std::error_code ec;
   const std::uintmax_t size = std::filesystem::file_size(path, ec);
   if (ec) {
-    if (error != nullptr) *error = "json: cannot read " + path.string() + " (" + ec.message() + ")";
+    if (error != nullptr) *error = "json: cannot read " + akseq::base::pathText(path) + " (" + ec.message() + ")";
     return false;
   }
   if (size > kMaxJsonBytes) {
-    if (error != nullptr) *error = "json: " + path.string() + " is larger than the document limit";
+    if (error != nullptr) *error = "json: " + akseq::base::pathText(path) + " is larger than the document limit";
     return false;
   }
   std::ifstream in(path, std::ios::binary);
   if (!in) {
-    if (error != nullptr) *error = "json: cannot open " + path.string();
+    if (error != nullptr) *error = "json: cannot open " + akseq::base::pathText(path);
     return false;
   }
   std::string text(static_cast<std::size_t>(size), '\0');
   if (size > 0) in.read(text.data(), static_cast<std::streamsize>(size));
   if (!in && size > 0) {
-    if (error != nullptr) *error = "json: short read on " + path.string();
+    if (error != nullptr) *error = "json: short read on " + akseq::base::pathText(path);
     return false;
   }
   return parseJson(text, out, error);

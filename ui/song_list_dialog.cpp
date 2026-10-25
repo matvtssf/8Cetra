@@ -1,5 +1,6 @@
 #include "song_list_dialog.h"
 #include "dialog_chrome.h"
+#include "io_dialogs.h"  // pathText/pathUtf8: the lossless path<->text conversion the folder list needs
 
 #include "akseq/chip/spu_reverb.h"
 #include "akseq/codec/akao/akao_ff8_import.h"  // looksLikeFf8Image: the file's own output target
@@ -420,8 +421,8 @@ void SongListDialog::setFolderSongs(const std::vector<std::filesystem::path>& pa
   folderPaths_ = paths;
   list_->clear();
   for (const auto& p : paths) {
-    auto* item = new QListWidgetItem(QString::fromStdString(p.stem().string()), list_);
-    item->setToolTip(QString::fromStdString(p.filename().string()));
+    auto* item = new QListWidgetItem(akseq::ui::pathText(p.stem()), list_);
+    item->setToolTip(akseq::ui::pathText(p.filename()));
   }
   // FOLDER MODE hides what a file on disk has no answer for, and shows what a ROM song has none for.
   setRowVisible(Field::Game, false);
@@ -872,9 +873,9 @@ void SongListDialog::onRowChanged(int row) {
   // FOLDER MODE: the path's own facts answer immediately, the parse follows debounced (see the header).
   if (row >= static_cast<int>(folderPaths_.size())) return;
   const std::filesystem::path& path = folderPaths_[static_cast<std::size_t>(row)];
-  infoRow(Field::File).value->setText(QString::fromStdString(path.filename().string()));
-  infoRow(Field::Folder).value->setText(QString::fromStdString(path.parent_path().string()));
-  infoRow(Field::Title).value->setText(QString::fromStdString(path.stem().string()));
+  infoRow(Field::File).value->setText(akseq::ui::pathText(path.filename()));
+  infoRow(Field::Folder).value->setText(akseq::ui::pathText(path.parent_path()));
+  infoRow(Field::Title).value->setText(akseq::ui::pathText(path.stem()));
   for (Field f : {Field::Driver, Field::Akao, Field::Tracks, Field::Length, Field::Tempo}) {
     infoRow(f).value->setText(QString());
   }
@@ -885,7 +886,7 @@ void SongListDialog::onRowChanged(int row) {
   // load will not use. An image the build does not recognise keeps the blank state — the open route
   // will say `status.rom.unsupported` when the user actually picks it.
   {
-    std::string extension = path.extension().string();
+    std::string extension = akseq::ui::pathUtf8(path.extension());
     std::transform(extension.begin(), extension.end(), extension.begin(),
                    [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
     if (extension == ".nes") {
@@ -925,7 +926,11 @@ void SongListDialog::onRowChanged(int row) {
       if (spcFile) {
         std::vector<std::uint8_t> spcBytes;
         spcBytes.assign(std::istreambuf_iterator<char>(spcFile), std::istreambuf_iterator<char>());
-        if (spcBytes.size() >= 0x10200) {
+        // THE SNAPSHOT'S OWN MINIMUM, NOT THE 0x10200 WITH-TAG SIZE. `loadSpc` accepts from
+        // `kSpcMinSize` (header + ARAM + DSP, 0x10180): a valid no-ID666 snapshot opens fine from the
+        // File card but its row showed no driver here, so the combo kept a stale default until the load
+        // corrected it. Same guard the bank builder documents (`snes_auto_bank.cpp`).
+        if (spcBytes.size() >= akseq::codec::snes::kSpcMinSize) {
           const auto spc = akseq::codec::snes::loadSpc(spcBytes);
           if (spc.ok()) {
             const std::span<const std::uint8_t> aram =

@@ -83,6 +83,21 @@ struct Theme;
 // argument is a path rather than a string.
 [[nodiscard]] std::filesystem::path songPath(const QString& path);
 
+// A native path as the `QString` the UI shows and stores. THE INVERSE OF `songPath()`, and the ONLY
+// lossless way to turn a path into text on Windows: `std::filesystem::path::string()` narrows through
+// the process ANSI code page, which THROWS `filesystem_error` for any name it cannot encode and silently
+// mis-decodes the rest. An uncaught throw inside a Qt slot is `std::terminate` -> abort 0xC0000409, which
+// is the measured "opening an SPC folder crashes the app" report (a Japanese filename or folder in the
+// path); the same narrowing is why the developer's ASCII fixture paths never reproduced it. Never call
+// `path::string()` for anything a user's file or folder name can reach.
+[[nodiscard]] QString pathText(const std::filesystem::path& path);
+
+// A native path as a UTF-8 `std::string`, for a core API that takes text (never `path::string()`).
+[[nodiscard]] std::string pathUtf8(const std::filesystem::path& path);
+
+// A UTF-8 `std::string` (a settings value, a UTF-8 log line) as a native path. The inverse of `pathUtf8()`.
+[[nodiscard]] std::filesystem::path pathFromUtf8(const std::string& text);
+
 // ---------------------------------------------------------------------------
 // Import
 // ---------------------------------------------------------------------------
