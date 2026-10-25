@@ -158,3 +158,36 @@ Then confirm the next start removes the backup.
    the script prints this explicitly.
 6. Verify `https://api.github.com/repos/matvtssf/8Cetra/releases/latest` anonymously returns the new tag, then
    update an old install through the UI.
+
+## 9. Verification record — the first real end-to-end update (2026-10-25)
+
+The updater was proved on a real pair of builds, not just unit tests: **0.8.2 updated itself in place to 0.8.3**
+from a local feed, through the shipping dialog (auto-accepting its own two buttons), keeping the user's
+`theme.qss` and preset file, and removing the old folder after the new build confirmed its start. The log read:
+*old installation moved aside -> new build staged in place -> updated in place; the new build is running.*
+
+THE PROOF FOUND FOUR REAL DEFECTS THAT THE UNIT TESTS COULD NOT, all fixed and covered by tests:
+
+1. **The published zip wraps the package in an `8Cetra/` directory.** `package_dist.ps1` and the release script
+   archive the folder itself, so entries are `8Cetra/8Cetra.exe`; the installer validated a payload ROOT and
+   refused every real release. `normalizeStagedPayload` unwraps exactly one such directory (a flat archive is
+   left untouched; two top-level directories are not guessed at).
+2. **`basenameOf` split only on `/`.** For a local/static feed naming a Windows path it returned the whole path
+   as the asset name, so the download destination resolved back onto the source file and the copy failed with
+   "the file is being used by another process".
+3. **The version probe took the first digit in `--version` output.** The banner is `8Cetra 0.8.x`, so the
+   leading 8 of the product name parsed as a bare major version and every payload was refused with "could not be
+   run to confirm its version". The probe now scans for a major.minor[.patch] token.
+4. **The `%TEMP%` swapper was started without its runtime DLLs.** The copied updater sits alone in the temporary
+   folder and its Qt/MSVC imports resolve from its own directory, so it never started: the application quit and
+   nothing was swapped, silently. `spawnSwapper` now copies the application's `*.dll` files beside it (plugins are
+   not needed: the swapper's mode runs before any QApplication exists).
+
+Two supporting changes came out of it: **every install failure is appended to `update.log`** (the dialog can only
+show a sentence, and a support report needs the record), and the version probe writes its capture **beside the
+payload** instead of `%TEMP%`, so a profile with an unwritable temporary directory cannot refuse a good package.
+
+`AKSEQ_UPDATE_STATE_DIR` (see `update_state.h`) redirects the updater's state root. It exists because the
+repository's end-to-end test runs under a sandbox that denies child processes writes to `%LOCALAPPDATA%`; it is
+also the honest escape hatch for a locked-down profile. The application never sets it itself.
+

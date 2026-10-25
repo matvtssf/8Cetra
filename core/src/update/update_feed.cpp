@@ -81,7 +81,11 @@ bool isHex64(std::string_view text) {
 }
 
 [[nodiscard]] std::string basenameOf(std::string_view url) {
-  const std::size_t slash = url.find_last_of('/');
+  // BOTH SEPARATORS, because a static/local feed names a file and Windows paths use '\\'. Splitting only on '/'
+  // made the "name" of a local package the whole absolute path -- and the installer then joined that name onto
+  // the download folder, landing back on the source file and failing with "the file is being used by another
+  // process". That is exactly how the end-to-end update test failed until this was found.
+  const std::size_t slash = url.find_last_of("/\\");
   if (slash == std::string_view::npos) return std::string(url);
   return std::string(url.substr(slash + 1));
 }

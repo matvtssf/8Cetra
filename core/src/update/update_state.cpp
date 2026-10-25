@@ -70,11 +70,21 @@ UpdatePaths resolveUpdatePaths() {
   paths.appDir = appDirectory();
   std::filesystem::path stateRoot;
 #ifdef _WIN32
-  const std::wstring localAppData = environmentWide(L"LOCALAPPDATA");
-  if (!localAppData.empty()) stateRoot = std::filesystem::path(localAppData) / L"8Cetra";
+  // THE OVERRIDE FIRST (see kUpdateStateDirEnv): verification and support only, and it is read here so every
+  // consumer -- check, download, state and log -- moves together rather than three of them pointing elsewhere.
+  const std::wstring overrideRoot = environmentWide(L"AKSEQ_UPDATE_STATE_DIR");
+  if (!overrideRoot.empty()) stateRoot = std::filesystem::path(overrideRoot);
+  if (stateRoot.empty()) {
+    const std::wstring localAppData = environmentWide(L"LOCALAPPDATA");
+    if (!localAppData.empty()) stateRoot = std::filesystem::path(localAppData) / L"8Cetra";
+  }
 #else
-  const std::string home = environmentUtf8("HOME");
-  if (!home.empty()) stateRoot = std::filesystem::path(home) / ".local" / "share" / "8Cetra";
+  const std::string overrideRoot = environmentUtf8("AKSEQ_UPDATE_STATE_DIR");
+  if (!overrideRoot.empty()) stateRoot = std::filesystem::path(overrideRoot);
+  if (stateRoot.empty()) {
+    const std::string home = environmentUtf8("HOME");
+    if (!home.empty()) stateRoot = std::filesystem::path(home) / ".local" / "share" / "8Cetra";
+  }
 #endif
   // A machine with no writable %LOCALAPPDATA% still has to be able to check: fall back beside the
   // application rather than failing, and log why.

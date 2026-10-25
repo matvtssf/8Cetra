@@ -40,6 +40,11 @@ struct UpdatePaths {
   std::filesystem::path logFile;    // %LOCALAPPDATA%\8Cetra\update.log
 };
 
+// `AKSEQ_UPDATE_STATE_DIR`, when set, replaces the state root above. It exists for verification and support: a
+// locked-down profile (or the end-to-end update test, which runs under this repository's sandbox) can point the
+// updater's state at a folder it can actually write. Unset, the platform location applies and nothing changes.
+inline constexpr char kUpdateStateDirEnv[] = "AKSEQ_UPDATE_STATE_DIR";
+
 // The directory of the running executable. This is the folder the updater swaps; it is NOT the working
 // directory, which a shortcut or a check can set elsewhere.
 [[nodiscard]] std::filesystem::path appDirectory();

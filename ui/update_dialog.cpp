@@ -136,6 +136,7 @@ struct UpdateDialog::DownloadJob {
   std::filesystem::path stagingDir;
   std::filesystem::path updatesDir;
   std::filesystem::path appDir;
+  std::filesystem::path logFile;
 };
 
 UpdateDialog::UpdateDialog(const Theme& theme, QWidget* parent, UpdateCheckOutcome outcome)
@@ -395,9 +396,17 @@ void UpdateDialog::startDownload() {
   download.stagingDir = stagingDir_;
   download.updatesDir = updatesDir_;
   download.appDir = appDir_;
+  download.logFile = logFile_;
 
   std::thread([job, download]() {
-    const auto fail = [&job](const std::string& message) {
+    // EVERY FAILURE IS WRITTEN TO update.log, because the dialog can only show a sentence and this is the
+    // record a support report needs. The same log carries the swapper's steps, so a failed update reads as one
+    // story: what was attempted, which path was refused, and what the operating system said.
+    const auto log = [&download](const std::string& message) {
+      if (!download.logFile.empty()) update::appendUpdateLog(download.logFile, message);
+    };
+    const auto fail = [&job, &log](const std::string& message) {
+      log("update failed: " + message);
       job->error = message;
       job->phase.store(static_cast<int>(Phase::Failed), std::memory_order_release);
     };
@@ -405,10 +414,12 @@ void UpdateDialog::startDownload() {
       job->phase.store(static_cast<int>(Phase::Cancelled), std::memory_order_release);
     };
     std::error_code ec;
+    log("update: version " + download.version + ", staging " + download.stagingDir.string() + ", downloads " +
+        download.updatesDir.string());
     const std::filesystem::path downloadDir = download.updatesDir / download.version;
     std::filesystem::create_directories(downloadDir, ec);
     if (ec) {
-      fail("cannot create the download folder (" + ec.message() + ")");
+      fail("cannot create the download folder '" + downloadDir.string() + "' (" + ec.message() + ")");
       return;
     }
     const std::filesystem::path packagePath =
@@ -519,6 +530,7 @@ void UpdateDialog::startDownload() {
       return;
     }
 
+    log("update: staged and verified " + download.version + " at " + download.stagingDir.string());
     job->phase.store(static_cast<int>(Phase::Ready), std::memory_order_release);
   }).detach();
 

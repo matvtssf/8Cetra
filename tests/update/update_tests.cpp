@@ -196,6 +196,17 @@ void testFeed() {
   check(akseq::update::parseReleaseFeed(staticFeed, &staticRelease, &error), "feed: static feed parses");
   check(staticRelease.zipAsset() != nullptr, "feed: static feed synthesises the package asset");
 
+  // A LOCAL FEED NAMES A WINDOWS PATH. The asset name must be the basename, or the installer joins the whole
+  // path onto the download folder and ends up copying the package onto itself (the end-to-end test's bug).
+  std::string windowsStatic = R"({"version": "1.2.3", "zip_url": "C:\\downloads\\payload.zip", )"
+                              R"("zip_sha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"})";
+  akseq::update::ReleaseInfo windowsRelease;
+  check(akseq::update::parseReleaseFeed(windowsStatic, &windowsRelease, &error),
+        "feed: a static feed with a Windows path parses");
+  const akseq::update::ReleaseAsset* windowsZip = windowsRelease.zipAsset();
+  check(windowsZip != nullptr && windowsZip->name == "payload.zip",
+        "feed: a Windows path asset is named by its basename");
+
   akseq::update::ReleaseInfo newer;
   check(akseq::update::parseReleaseFeed(github, &newer, &error), "feed: newer release re-parses");
   check(akseq::update::decideUpdate(current, newer, false, "") == akseq::update::UpdateDecision::Newer,

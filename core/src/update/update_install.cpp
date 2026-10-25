@@ -575,10 +575,12 @@ std::string probeExeVersion(const std::filesystem::path& exePath) {
   // Never CreateProcess an image that is not a PE64: Windows answers some invalid files with a modal
   // "Unsupported 16-Bit Application" dialog, which a background update has no business showing anyone.
   if (!isRunnable64BitExecutable(exePath)) return std::string();
-  const std::filesystem::path tempRoot = std::filesystem::temp_directory_path(ec);
-  if (ec) return std::string();
+  // THE CAPTURE FILE LIVES BESIDE THE EXE BEING PROBED, not in %TEMP%. The staged payload is already a folder
+  // the update owns and can write, and a temporary directory is not guaranteed writable to the application on
+  // every profile (the end-to-end test's environment denies it) -- a probe that needs a writable %TEMP% would
+  // refuse a perfectly good payload for a reason that has nothing to do with the payload.
   const std::filesystem::path capture =
-      tempRoot / ("8cetra-version-" + std::to_string(GetCurrentProcessId()) + ".txt");
+      exePath.parent_path() / (".8cetra-version-" + std::to_string(GetCurrentProcessId()) + ".txt");
   std::string detail;
   const DWORD pid = startProcess(exePath, L"--version", exePath.parent_path(), &capture, &detail);
   if (pid == 0) return std::string();
@@ -604,20 +606,37 @@ std::string probeExeVersion(const std::filesystem::path& exePath) {
   }
   const std::string output = readSmallFile(capture);
   std::filesystem::remove(capture, ec);
-  // The banner is "8Cetra 0.7.2 (pre-preview)"; take the first version-shaped token so a changed banner
-  // wording does not break the install path silently.
-  const std::size_t begin = output.find_first_of("0123456789");
-  if (begin == std::string::npos) return std::string();
-  std::size_t end = begin;
-  while (end < output.size()) {
-    const char c = output[end];
-    const bool keep = (c >= '0' && c <= '9') || c == '.';
-    if (!keep) break;
-    ++end;
+  // THE BANNER STARTS WITH THE PRODUCT NAME, WHOSE "8" IS NOT A VERSION DIGIT. `--version` prints
+  // "8Cetra 0.8.2"; taking the first digit found parsed that leading 8 as a bare major version and failed --
+  // which is how the first real end-to-end update refused its own correctly built payload with "could not be
+  // run to confirm its version". Scan for a major.minor[.patch] token instead, starting at a digit that is not
+  // embedded in a word.
+  const auto isDigit = [](char c) { return c >= '0' && c <= '9'; };
+  const auto isWordChar = [](char c) {
+    return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z');
+  };
+  for (std::size_t start = 0; start < output.size(); ++start) {
+    if (!isDigit(output[start])) continue;
+    if (start > 0 && isWordChar(output[start - 1])) continue;
+    std::size_t end = start;
+    int dots = 0;
+    while (end < output.size()) {
+      const char c = output[end];
+      if (isDigit(c)) {
+        ++end;
+      } else if (c == '.' && dots < 2) {
+        ++dots;
+        ++end;
+      } else {
+        break;
+      }
+    }
+    if (dots < 1) continue;  // a bare number ("8") is not a version
+    Version parsed;
+    if (parseVersion(std::string_view(output).substr(start, end - start), &parsed)) return parsed.string();
+    start = end > start ? end - 1 : start;
   }
-  Version parsed;
-  if (!parseVersion(std::string_view(output).substr(begin, end - begin), &parsed)) return std::string();
-  return parsed.string();
+  return std::string();
 #else
   (void)exePath;
   return std::string();
@@ -789,6 +808,33 @@ bool spawnSwapper(const std::filesystem::path& currentExe, const ApplyRequest& r
   if (ec) {
     if (detail != nullptr) *detail = "cannot copy the updater (" + ec.message() + ")";
     return false;
+  }
+  // THE SWAPPER MUST BE RUNNABLE FROM ITS TEMPORARY FOLDER. This copy is not the package: it sits alone in the
+  // temporary directory, and the executable's Qt/MSVC imports resolve from ITS OWN folder, not from the
+  // application's. The first end-to-end update died here silently -- the swapper never started, so the
+  // application quit and nothing was swapped. Copy the runtime DLLs beside it; the plugins are not needed
+  // because the swapper's mode runs before any QApplication exists.
+  for (std::filesystem::directory_iterator it(request.appDir,
+                                             std::filesystem::directory_options::skip_permission_denied, ec),
+       end;
+       it != end; it.increment(ec)) {
+    if (ec) break;
+    std::error_code entryError;
+    if (!it->is_regular_file(entryError) || entryError) continue;
+    std::string extension = it->path().extension().string();
+    for (char& c : extension) {
+      if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+    }
+    if (extension != ".dll") continue;
+    std::filesystem::copy_file(it->path(), swapperDir / it->path().filename(),
+                               std::filesystem::copy_options::overwrite_existing, entryError);
+    if (entryError) {
+      if (detail != nullptr) {
+        *detail = "cannot copy the update helper's runtime (" + utf8OfPath(it->path().filename()) + ": " +
+                  entryError.message() + ")";
+      }
+      return false;
+    }
   }
   const std::filesystem::path configPath = swapperDir / kSwapperConfigName;
   if (!writeSwapperConfig(configPath, request, detail)) return false;
