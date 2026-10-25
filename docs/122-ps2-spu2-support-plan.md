@@ -1,9 +1,12 @@
 # 122 — PS2 / SPU2 support: the plan
 
-**Status: PLAN, executed through P0 → see docs/123-ffx-square-ps2-format.md for the completed
-P0 research (opcode table, measured laws, census, voice findings, plan deltas — including the
-correction that core 1 IS used by three songs, and the user's VU-meter button spec which
-supersedes §122.2.6's split shape).**
+**Status: EXECUTED THROUGH P5 (2026-10-21 → 2026-10-24).** P0's research report is
+docs/123-ffx-square-ps2-format.md; the implementation record with every measured number, the mapped
+effect laws and the named residuals is **docs/144-ffx-ps2-support.md**; the one-page round summary is
+docs/STATE.md. The phase table in §122.4 is the plan as written; §122.6a records the resolutions, and
+the deltas found while executing (the VU-meter buttons, the output-target reversal, the 0x60/0x61
+reverb-send correction, stereo-pair layers, the per-core reverb split, the 448 KiB ff9 bank fit) are in
+docs/144.
 
 **⚠ DECISION CHANGE, the user, 2026-10-21 (this session): PS2 becomes a real OUTPUT target.**
 Verbatim: *"the previous instructions said this was not going to be an output driver, but we

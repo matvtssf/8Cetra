@@ -4,11 +4,13 @@
 findings and their commits live in `docs/audits/07-fix-status.md`. If a document disagrees with this file about
 what is current, this file wins; if it disagrees about a measurement, the measurement's own document wins.
 
-Snapshot: 2026-10-23. The audit-fix programme remains current (`docs/audits/00-*.md` … `07-fix-status.md`).
+Snapshot: 2026-10-24. The audit-fix programme remains current (`docs/audits/00-*.md` … `07-fix-status.md`).
 This week's input-family rounds: **SD2 (Seiken Densetsu 2, AKAO SNES V3-SD2)** lands, plays and
 defaults to the `sd2` target (docs/133, commits `1257c10`/`38c1172`); the **SuzukiSnes** family
 (SD3 / SMRPG, docs/134) is landing in the same week. Native `sd2`/`sd3`/`smrpg` output writers are
-Phase C follow-ups, registered as pending stubs so those games never default to ff7.
+Phase C follow-ups, registered as pending stubs so those games never default to ff7. **FFX / PS2-SPU2
+(docs/122's P0–P5) is executed: docs/144 is the implementation record; the round section is at the end
+of this file.**
 
 ## What the product is
 
@@ -2150,3 +2152,53 @@ length-prefixed records in bank `$CF`, no title table (titles from the fixture c
 Still being verified as this section was written: the BSGAME decoder/probe (`rd_snes`), the headerless-ROM
 module and SFX list (`rd_rom`), the native writer + default-target test (`rd_spc_export`), the FF7
 conversion/PSF reload (`rd_convert`), shell wiring and the full gate run.
+
+## Round 2026-10-21/24 — FFX / PS2-SPU2 support, plan 122 executed through P5 (docs/144)
+
+**EXECUTED AND VERIFIED.** The user's FFX ambition became a first-class **PS2/SPU2 session profile** and
+input/output family: a 48-voice (2 cores × 24), 2 MB, two-core hardware profile; a 64-track model
+ceiling; bank identity (`AkaoBank::id`); the VU's 8/24/48 SFC-PSX-PS2 views with the PS2 ARAM budget;
+PSF2 container + SquarePS2 BGM/WD input (`ffx`, 92/92 corpus); the **`ffx` PSF2 output writer** (the
+user's 2026-10-21 decision reversal — data-only, the user's own `ffx.psf2lib`, never emitted); the
+**ffx→ff9 24-lane downsize with a per-song loss ledger and the 448 KiB usable bank fit**; and the
+**per-core SPU2 reverb** measured from the oracle's register dump and split per core. `docs/123` is the
+P0 research report; `docs/144` is the implementation record with every measured number.
+
+Landing commits (in order): `ce5ca62` (64-track ceiling) · `12fc18b` (48-voice two-core profile, 2 MB,
+`HardwareProfile`) · `5837b3b` (`AkaoBank::id`) · `472452a` (48-voice session proof) · `8323526`
+(model-wide 64 ceiling) · `cec3e48` (SFC/PSX/PS2 system-mode buttons, PS2 chip label) · `f119bda`,
+`66ec3da`, `b2f11bb`, `6e271f8` (stereo pairs, polyphony, WD loop) · `ff1fd87` (PSF2 container) ·
+`c0bdfed` (FFX input driver) · `6f3bb88` (bends + reverb map) · `c732e11` (reverb modal names SPU2) ·
+`7382500` (polyphonic export) · `ac92a40` (chord art) · `169bf27`/`5381a4b` (per-note velocity) ·
+`17bbfe0` (SPU2 reverb unit, measured room) · this round: per-core wet split (`spu_voice` second bus +
+two Player units), the P3 effect completion (sustain/LFO/pan-LFO/ADSR mapped by measurement, **and the
+reverb-send correction: 0x60/0x61 ARE the per-track send** — the earlier "no reverb opcode / send is a
+driver default" model was wrong and over-sent reverb on every track; now 0x60→0xC2, 0x61→0xC3 at the
+event tick, 137 of 1105 tracks dry), the ff9 bank fit (`fitBankToSampleBudget` + `psf_writer` wiring),
+and the P5 hardening gates `ffx_hardening` + `ffx_effects`.
+
+Measured highlights (full numbers and every measured effect law in docs/144): **92/92 FFX songs
+import**, 1105 tracks zero desync; the import/render gate `ffx_import` **69/69** (stereo-pair halves,
+bank-labelled rows, the exact bend law), the new `ffx_effects` gate **53/53** (sustain baked into note
+durations; LFO #1 → `0xB4/0xB5/0xDD`, LFO #2 pan → `0xBC/0xBD`, ADSR fields → `0xAD/0xB1/0xB2`;
+report-only set `{0x0A,0x0D,0x28,0x29,0x3E,0x7F}` with 0 dropped diagnostics), `ffx_export` **35/35**
+(the oracle plays the exported `.minipsf2`; bendy round trip 400 vs 400; C2/C3 ↔ 0x60/0x61 send round
+trips equal), `spu_reverb` 142/142, `ffx_hardening` **795/795** (down-size ledgers, 92-song ff9 write
+corpus, perf, memory). PS2 performance: densest song 105a Other World (37 tracks) renders **15–19×
+realtime**, a 48-held-note worst case **8–11×**, bank 933 KB = 44.5 % of the 2 MB profile. ff9 downsize:
+76/92 songs need the bank fit, 61 fit after trimming, **15 fail by name** (one sample alone is larger
+than the 448 KiB usable profile: 12 Hymns ~460–500 KiB, 105c 794,336 B, 902 478,544 B, 903 867,280 B) —
+never a silent write. Reverb parity is structural (oracle per-core VMIXEL/VMIXER masks, now explained by
+the 0x60 sites, vs the app's per-core wet energy); wet-audio parity is NOT claimed because the oracle
+traces registers, not PCM. Named limits: FFX `0x02` loop-count law [U], FFX-unused opcode bodies [U],
+flat-overlapping region resolution [U], the `ffx` writer has no effect-event inverse yet (named per
+event), PS2 output requires the user's own `ffx.psf2lib`, and the Info card/modals were corrected to
+name the SPU2's measured rooms instead of the PS1 Hall preset.
+
+Also verified in this round's tree: full `ctest` **170/170 passed** (the one failure found mid-round,
+`playback_window`'s stack-overflow segfault, was this round's own regression — two inline `Spu2Reverb`
+units grew every `play::Player` and tipped the test's ~1 MB main frame; the units are now heap-allocated
+only for an SPU2 session, `player.cpp`), `--ui-strings` en+ja unresolved=0 (1652 locale keys, loc_catalog
+11585/0), canonical `--selftest-ui` PASS, and the FFX Song tab reports `chip="PS2 SPU2" arch="PlayStation
+2"` and `ARAM PS2 470K/2048K`. Note: `--selftest-ui` WITH a song loaded still fails its effect-rack pane
+checks on an FF7 song identically — pre-existing and not this round's (docs/144 §144.9).
