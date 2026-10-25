@@ -137,15 +137,33 @@ Full details in docs/142.
 
 ### 4.6 The Velocity tab — the model's Materia extension, switched on for IT
 
-The per-note velocity table already exists (`edit::NoteVelocities`, `edit::expandVelocityForPlayback`,
-`EffectKind::Velocity`) and was deliberately left unused: "this front end has no velocity extension"
-(`ui/effect_lanes_view.cpp`), and the shell passes nullptr. IT is the first source that fills it: the
-volume column's Set Volume (0..64) at a note row maps to the note's velocity (→1..127, 127 when absent),
-and the result travels in `driver::ImportedSong::velocities`. The shell then (a) keeps the table in its
-document state and undo snapshots, (b) passes it to `effectLanes`/`effectRack` so a **Velocity tab**
-appears, (c) applies it at render time through `expandVelocityForPlayback`, and (d) edits it by dragging
-in that lane. The user's ruling is that this is IT-only for now; imported MIDI velocity comes later after
-the semantics are refined.
+The per-note velocity table already exists (`edit::NoteVelocities`, `EffectKind::Velocity`) and was
+deliberately left unused: "this front end has no velocity extension" (`ui/effect_lanes_view.cpp`), and the
+shell passed nullptr. IT is the first source that fills it: the volume column's Set Volume (0..64) at a
+note row maps to the note's velocity (→1..127, 127 when absent), and the result travels in
+`driver::ImportedSong::velocities`. The shell then (a) keeps the table in its document state and undo
+snapshots, (b) passes it to `effectLanes`/`effectRack` so a **Velocity tab** appears, (c) applies it at
+render time, and (d) edits it by dragging in that lane. The user's ruling is that this is IT-only for now;
+imported MIDI velocity comes later after the semantics are refined.
+
+**How the velocity reaches the audio (the user's directive of 2026-10-24, quoted by the driver round:
+"Velocity should be limited to the Impulse Tracker and the FF10 output drivers (all other drivers will
+merge it into the volume/expression levels)").** There are two render paths in `Playback::load`, split by
+the OUTPUT target:
+
+* **ffx / it target — the velocity LANE.** `PlayerOptions::noteVelocityLane` keeps the note's
+  `f(velocity)/f(127)` factor as its own per-voice gain, re-applied by every later Volume/Pan write, so a
+  baked envelope fade does not erase the note's velocity. The Player reads the factor from a NoteOn cue
+  built from `Event::operand` when `operandBytes > 0` (the FFX decoder's convention), so the playback copy
+  stamps each note's table value there (`stampNoteVelocityForLane`, in `ui/playback.cpp`). The DOCUMENT is
+  untouched — the model never gains bytes a format did not have, which is the whole reason the velocity is
+  a side table.
+* **every other target — the MERGE.** `edit::expandVelocityForPlayback` folds the factor into the note's
+  Volume/Expression level on the render copy, exactly the directive's "merge it into the
+  volume/expression levels" half.
+
+Both paths act on a playback-only copy: nothing about velocity is exportable. 127 = unity is never
+stamped, so an untouched note sounds bit-identically to a build without this path.
 
 ### 4.7 No reverb
 

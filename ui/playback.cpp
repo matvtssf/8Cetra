@@ -73,6 +73,33 @@ void renderThunk(void* user, std::int16_t* interleaved, std::size_t frames) {
   }
 }
 
+// STAMP THE PER-NOTE VELOCITY ONTO A PLAYBACK COPY'S NOTE EVENTS (the ffx/it velocity lane).
+//
+// WHY THE EVENTS AND NOT A SIDE LOOKUP. The Player builds its NoteOn cues from the model, and its velocity
+// lane reads the cue's factor from `Event::operand` when `operandBytes > 0` — the FFX decoder's convention
+// for a velocity byte. The Impulse Tracker velocity is a side table (`edit::NoteVelocities`) keyed by the
+// note event's byte offset, so the playback copy is where the two meet. The DOCUMENT is untouched: the
+// model must not gain bytes a format did not have (the reason the table exists at all).
+//
+// 127 IS UNITY AND IS NOT STAMPED: leaving `operandBytes == 0` gives the Player's "no velocity data" state
+// (-1), whose gain factor is exactly 1, so an untouched note plays bit-identically to before this path
+// existed, and a velocity the user really set to 127 means the same thing as "never touched".
+void stampNoteVelocityForLane(akseq::codec::akao::Sequence& sequence,
+                              const akseq::edit::NoteVelocities& velocities) {
+  const std::size_t tracks = std::min<std::size_t>(sequence.tracks.size(), 255);
+  for (std::size_t track = 0; track < tracks; ++track) {
+    const auto trackId = static_cast<std::uint8_t>(track);
+    if (!velocities.hasAny(trackId)) continue;
+    for (akseq::codec::akao::Event& event : sequence.tracks[track].events) {
+      if (event.category != akseq::codec::akao::Category::Note) continue;
+      const int velocity = velocities.get(trackId, event.offset);
+      if (velocity == akseq::edit::NoteVelocities::kDefault) continue;
+      event.operand = velocity;
+      event.operandBytes = 1;
+    }
+  }
+}
+
 }  // namespace
 
 void Playback::beginTail() {
@@ -1272,20 +1299,41 @@ bool Playback::load(const akseq::codec::akao::Sequence& seq, const std::vector<s
   // AKAO has no velocity byte, so the model keeps per-note velocity in a SIDE TABLE
   // (`edit::NoteVelocities`) and the renderer applies it by APPENDING the 0xA3 Volume / 0xA8 Expression
   // pair at every note's tick (`edit::expandVelocityForPlayback`). That copy is for PLAYBACK ONLY and must
-  // never be exported — which is exactly why the expansion happens here, after every bake/bridge has
+  // never be exported — which is exactly why the transformation happens here, after every bake/bridge has
   // produced the model this Player will walk, and on a COPY that only `playbackSequence_` holds.
   //
-  // Empty or null is the ordinary case and costs the existing paths nothing: the caller's sequence reaches
-  // the Player unchanged, so FF7/FF8/FF9/SNES/NES playback stays byte-identical.
+  // TWO PATHS, AND THE USER'S 2026-10-24 DIRECTIVE IS THE SPLIT ("Velocity should be limited to the Impulse
+  // Tracker and the FF10 output drivers (all other drivers will merge it into the volume/expression
+  // levels)"):
+  //
+  //   * ffx / it OUTPUT target -> THE VELOCITY LANE. `PlayerOptions::noteVelocityLane` (set above from the
+  //     same target) keeps velocity as its own per-voice gain factor that survives later Volume/Pan writes.
+  //     The Player reads the factor from a NoteOn cue built from `Event::operand` when `operandBytes > 0`
+  //     (the FFX decoder's convention), so the copy stamps each note's velocity there. Stamping is on the
+  //     PLAYBACK copy only: the document model never gains bytes a format did not have, which is what the
+  //     Velocity tab's side-table design exists to protect.
+  //   * EVERY OTHER TARGET -> THE MERGE. `edit::expandVelocityForPlayback` folds the factor into the note's
+  //     Volume/Expression level in the render copy, i.e. exactly the "merge it into the volume/expression
+  //     levels" half of the directive.
   if (noteVelocities_ != nullptr && !noteVelocities_->empty()) {
     const akseq::codec::akao::Sequence& base =
         playbackSequence_ != nullptr ? *playbackSequence_ : seq;
-    playbackSequence_ = std::make_shared<const akseq::codec::akao::Sequence>(
-        akseq::edit::expandVelocityForPlayback(base, *noteVelocities_));
+    const bool velocityLane =
+        playbackTargetDriverId_ == "it" || playbackTargetDriverId_ == "ffx";
+    if (velocityLane) {
+      akseq::codec::akao::Sequence stamped = base;
+      stampNoteVelocityForLane(stamped, *noteVelocities_);
+      playbackSequence_ =
+          std::make_shared<const akseq::codec::akao::Sequence>(std::move(stamped));
+    } else {
+      playbackSequence_ = std::make_shared<const akseq::codec::akao::Sequence>(
+          akseq::edit::expandVelocityForPlayback(base, *noteVelocities_));
+    }
   }
 
   player_ = std::make_unique<akseq::play::Player>(
-      playbackSequence_ != nullptr ? *playbackSequence_ : seq, options);  renderTarget_.self = this;
+      playbackSequence_ != nullptr ? *playbackSequence_ : seq, options);
+  renderTarget_.self = this;
   renderTarget_.player = player_.get();
   // THE BANK THE PLAYER ACTUALLY HOLDS. A bake may return a modified bank (FF4's GAIN envelopes are
   // written into a copy, target_bake.h); the transport and a later reload must describe and hand back THAT
