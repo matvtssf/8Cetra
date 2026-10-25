@@ -10834,6 +10834,17 @@ void MainWindow::previewPlaySong(int row) {
             }
           }
         }
+        // SQUARE PS2 (.minipsf2/.psf2): the same same-id rule - the container IS the source, and its own
+        // writer is ffx. A fresh session is ff7, so without this an FFX row auditioned through the PS1
+        // target: one-to-one allocation (a stereo pair collapsed onto one voice) and the PS1 reverb. The
+        // user's 2026-10-24 report was exactly that sound ("all I can hear is the right channel with
+        // reverb" on 102 In Zanarkand).
+        if (ext == ".minipsf2" || ext == ".psf2") {
+          const akseq::driver::OutputDriver* own = akseq::driver::outputTargetForSource("ffx");
+          if (own != nullptr && own->id() == "ffx" && previewTargetDriverId_ != "ffx") {
+            previewTargetDriverId_ = "ffx";
+          }
+        }
       }
     }
   }
@@ -11368,6 +11379,21 @@ void MainWindow::previewPlaySong(int row) {
     options.loop = true;
     applyPreviewTargetEffects(sequence, previewTargetDriverId_);
     applyPreviewOutputTarget(options, previewTargetDriver);
+    // THE SOURCE'S OWN MATERIAL, exactly as `Playback::load` derives it (a Square-PS2 source is polyphonic
+    // and runs the SPU2 per-core rooms; the shell derives both from the SOURCE driver there, not the
+    // target). The preview used to skip these two, and the measured consequence on 102 In Zanarkand was a
+    // HALF-STEREO preview with the PS1 reverb - the user's "all I can hear is the right channel with
+    // reverb": with one-to-one/monophonic playback the stereo pair's same-tick second note re-keys the
+    // left half's voice away, leaving only the hard-right half, and the PS1 Hall reverb runs in place of
+    // the song's SPU2 room. The 48-voice profile and the velocity lane follow the same rule as the load
+    // path; the sustain switch is the session's.
+    if (isFfx) {
+      options.polyphonicTracks = true;
+      options.useSpu2Reverb = true;
+      options.hardwareVoices = akseq::config::kPs2Profile.voices;
+      options.noteVelocityLane = previewTargetDriverId_ == "ffx" || previewTargetDriverId_ == "it";
+    }
+    options.sustainEnabled = sustainEnabled_;
     auto player = std::make_unique<akseq::play::Player>(sequence, options);
     playback_.playSandbox(std::move(player));
     previewPlaying_ = true;
@@ -12186,6 +12212,15 @@ std::vector<std::string> MainWindow::songListPreviewSelfTest() {
     allCases.push_back({"smw", "I:/music work/spc/smw/11a Overworld.spc"});
   }
 
+  // FFX / SQUARE PS2 (docs/122/123): same rule as the families above - the preview must run the import
+  // path the open path runs, and its sandbox must carry the SOURCE's material flags. The user's 2026-10-24
+  // report on 102 In Zanarkand was not silence but a HALF-STEREO preview: "all I can hear is the right
+  // channel with reverb", which is a same-tick stereo pair collapsing to its hard-right half plus the PS1
+  // reverb. Fixture-gated: the FFX set is user game data.
+  if (std::filesystem::exists("FFXPS2/102 In Zanarkand.minipsf2")) {
+    allCases.push_back({"ffx", "FFXPS2/102 In Zanarkand.minipsf2"});
+  }
+
   for (const DriverCase& testCase : allCases) {
     QString error;
     if (!openSong(QString::fromUtf8(testCase.path), &error)) {
@@ -12247,11 +12282,37 @@ std::vector<std::string> MainWindow::songListPreviewSelfTest() {
     // THE EFFECT ACCOUNT, read from the sandbox Player itself while it still exists. For a PS1 song this
     // should report `psxReverb[...]`; a SNES song must never reach this branch (it has its own below).
     const std::string effects = playback_.debugSandboxEffectsSummary();
+    // A HALF-STEREO PREVIEW PASSES THE PEAK CHECK. The user's FFX report ("all I can hear is the right
+    // channel with reverb") is audible, so the check has to measure BOTH channels and the session flags
+    // that produced them: the source material flags main playback derives from the SOURCE (polyphonic
+    // tracks, the SPU2 rooms) are exactly what a preview can forget.
+    double leftEnergy = 0.0;
+    double rightEnergy = 0.0;
+    playback_.debugRenderSandboxChannels(static_cast<int>(engineRate) * 2, &leftEnergy, &rightEnergy);
+    const std::string session = playback_.debugSandboxSession();
     stopSongListPreview();
 
     char line[512];
     const bool rateOk = previewRate == engineRate;
-    const bool pass = playing && started == 1 && peak > 0 && rateOk;
+    bool sourceOk = true;
+    const bool isFfxCase = std::string(testCase.driver) == "ffx";
+    if (isFfxCase) {
+      const bool polyphonic = session.find("polyphonic=1") != std::string::npos;
+      const bool spu2 = session.find("spu2=1") != std::string::npos;
+      const bool bothChannels = leftEnergy > 0.0 && rightEnergy > 0.0;
+      const double ratio = rightEnergy > 0.0 ? leftEnergy / rightEnergy : 0.0;
+      const bool balanced = bothChannels && ratio > 0.25 && ratio < 4.0;
+      sourceOk = polyphonic && spu2 && balanced;
+      char detail[384];
+      std::snprintf(detail, sizeof(detail),
+                    "songlist preview ffx: session %s L=%.0f R=%.0f (L/R=%.2f) %s", session.c_str(),
+                    leftEnergy, rightEnergy, ratio,
+                    sourceOk ? "PASS: the preview keeps the stereo pair and runs the SPU2 rooms"
+                             : "FAIL: the preview lost the source material flags (polyphonic/spu2) "
+                               "or a channel");
+      out.push_back(detail);
+    }
+    const bool pass = playing && started == 1 && peak > 0 && rateOk && sourceOk;
     std::snprintf(line, sizeof(line),
                   "songlist preview %s: started=%d playing=%d peak=%d rate=%u/%u %s", testCase.driver,
                   started, playing ? 1 : 0, peak, previewRate, engineRate,

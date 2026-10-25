@@ -952,6 +952,15 @@ class Player {
   [[nodiscard]] bool trackReverbSend(std::size_t track) const noexcept {
     return track < reverbOnOfTrack_.size() && reverbOnOfTrack_[track];
   }
+  // THE SESSION'S MATERIAL FLAGS, for a preview/self-test that must prove it built the SAME Player the
+  // main load does. Both are derived from the SOURCE in the shell (a Square-PS2 import is polyphonic and
+  // runs the SPU2 rooms; a PS1/SNES source does neither), and a preview that forgets them plays a
+  // different song (measured: the FFX Song List preview played only the right channel with reverb
+  // until the preview branch carried these flags; docs/144 §144.13).
+  [[nodiscard]] bool polyphonicTracksEnabled() const noexcept { return polyphonicTracks_; }
+  [[nodiscard]] bool spu2ReverbActive() const noexcept {
+    return useSpu2Reverb_ && spu2Reverbs_ != nullptr;
+  }
   // THE SPU2 ROOMS THIS SESSION RUNS (per-core reverb, item 5). Core 0 is voices 0..23, core 1 is
   // voices 24..47; each unit is configured from the FFX driver's own measured area window
   // (kFfxSpu2ReverbConfigs) and fed that core's wet send bus. Returns null under a PS1 session

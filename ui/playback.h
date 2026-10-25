@@ -509,6 +509,13 @@ void triggerMetronomeClick(int sound);
   // in the song list ... are not previewing music" - is a silence report, so the check that verifies the
   // fix has to measure sound, not a flag.
   [[nodiscard]] int debugRenderSandboxPeak(int frames);
+  // PER-CHANNEL ENERGY OF THE SANDBOX PREVIEW, for the songlist-preview gate: a preview that plays the
+  // stereo pair's right half only is audible in the peak check but wrong, and the user's report was
+  // exactly that ("all I can hear is the right channel"). Renders `frames` and sums |L| and |R|.
+  void debugRenderSandboxChannels(int frames, double* leftEnergy, double* rightEnergy);
+  // WHAT THE SANDBOX WAS BUILT AS, from the Player itself (polyphonic=, spu2=), so a check can fail when
+  // the preview forgot the source material flags rather than only when it is silent.
+  [[nodiscard]] std::string debugSandboxSession();
   // A CHECK HOOK: what the sandbox preview's Player says about its effects ("snesEcho[...] psxReverb[...]"),
   // or "(no sandbox player)". The preview Player is constructed by the shell, so this is how a check tells
   // "the model carries no echo" apart from "the echo is present but never audible" - the user's "the preview

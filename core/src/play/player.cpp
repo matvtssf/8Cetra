@@ -3462,7 +3462,7 @@ void Player::apply(const Cue& cue) noexcept {
         // and the measured driver's release pass then has no mapping for it - the victim is silently cut and
         // its old owner cannot KOFF the voice the thief is now using. This guard is that rule.
         if (pedalHolds && voiceIndex < chip::spu::kVoiceCount && cue.track < pedalHeldVoices_.size()) {
-          pedalHeldVoices_[cue.track].push_back(voiceIndex);
+          pedalHeldVoices_[cue.track].push_back(static_cast<std::uint8_t>(voiceIndex));
           ++sustainDeferredOffs_;
         } else {
           voice.keyOff();

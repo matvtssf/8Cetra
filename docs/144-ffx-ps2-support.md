@@ -400,3 +400,46 @@ groundwork), `ffx_export` 35/35 (the pedal bytes survive import -> export -> re-
 
 **MIDI.** No MIDI importer exists yet; this section is the lane it will feed: CC64 -> the same `0xE0`
 SustainPedal events, at the CC's own tick. The Player, the tab and the FFX writer then work unchanged.
+
+## 144.13 The Song List preview was half-stereo: the sandbox Player was missing the source material flags
+
+**The report:** "might want to check FFX import songlist music previewing, all I can hear is the right
+channel with reverb."
+
+**The cause, measured.** `MainWindow::previewPlaySong` builds its own sandbox `Player`, and the shared
+branch for the non-AKAO sources (`isFf8 || isFf9 || isPsxSony || isPsxSntp || isXg || isNds || isFfx`)
+called `applyPreviewOutputTarget` (the TARGET's allocator, voice ceiling and pitch policy) but never set
+the two options `Playback::load` derives from the **SOURCE**:
+
+  * `polyphonicTracks` - false for a Square-PS2 import, so the stereo pair's same-tick second note re-keys
+    the left half's voice away (PS1 monophonic track behaviour) and only the hard-RIGHT half survives;
+  * `useSpu2Reverb` - false, so the PS1 reverb ran instead of the song's own SPU2 room (Hall).
+
+Audibly those two are exactly the report: right channel only, with reverb. A fresh session is ff7, and
+the `.minipsf2`/`.psf2` row also had no same-id default target, so an FFX row auditioned through the PS1
+target as well (one-to-one allocation, 24-voice profile); the FFX target is its own writer, like the
+PSX/SNES families already got.
+
+**The fix.** The FFX preview branch now derives its session options the way the load path does:
+`polyphonicTracks = true`, `useSpu2Reverb = true`, the 48-voice PS2 profile, the velocity lane when the
+target is ffx/it (the load path's rule), and the session's sustain switch; `.minipsf2`/`.psf2` rows
+default their preview target to their own ffx writer through the same same-id rule the `.spc` rows use.
+
+**The check, and its falsification.** `--selftest-songlist-preview` gained an FFX fixture case
+(`FFXPS2/102 In Zanarkand.minipsf2`, fixture-gated) and, for it, renders the sandbox and measures BOTH
+channels plus the session flags from the Player itself (new `Player::polyphonicTracksEnabled` /
+`spu2ReverbActive`, `Playback::debugRenderSandboxChannels` / `debugSandboxSession`). The check was run
+BEFORE the fix (material flags temporarily disabled) and failed with the report's own numbers:
+
+      songlist preview ffx: session polyphonic=0 spu2=0 voices=3 L=2650624 R=12357764 (L/R=0.21)
+      FAIL: the preview lost the source material flags (polyphonic/SPU2) or one channel
+
+and after it:
+
+      songlist preview ffx: session polyphonic=1 spu2=1 voices=3 L=14643390 R=20931893 (L/R=0.70)
+      PASS: the preview keeps the stereo pair and runs the SPU2 rooms
+
+The whole `--selftest-songlist-preview` suite (ff7/ff8/ff9, the non-AKAO PSX sets, DS, the SPC
+families, the target-change cases and the ROM previews) stays green, and the peak check for the FFX row
+now runs on a preview that is actually stereo. This is the same class of defect as §144.3's "preview
+through a different import path": a preview must be the SAME Player the open path builds.

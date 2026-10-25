@@ -2243,3 +2243,14 @@ per-track and the Player defines no song loop), and the high keys 76..91 all car
 articulations (14/15, 16/17, 18/19) with the render balanced between channels (measured in the same
 probe; the oracle also keys two hard-panned voices for keys 85..91). The overlap-looping/high-note/
 right-only reports remain for the user to re-test on the packaged build.
+
+**FFX Song List preview fix (2026-10-24, next round):** the user's "all I can hear is the right
+channel with reverb" on 102 In Zanarkand was the preview sandbox Player built without the SOURCE's
+material flags: `polyphonicTracks` false collapsed each stereo pair to its hard-right half, and
+`useSpu2Reverb` false ran the PS1 reverb instead of the song's SPU2 room (Hall). The FFX preview branch
+now derives those two (plus the 48-voice profile, the target's velocity lane and the sustain switch)
+the way `Playback::load` does, and `.minipsf2`/`.psf2` rows default their preview target to their own
+ffx writer. `--selftest-songlist-preview` gained a fixture-gated FFX case that measures BOTH channels
+and the session flags; run before the fix it failed with the report's own numbers
+(`polyphonic=0 spu2=0 L/R=0.21 FAIL`) and after it passes (`polyphonic=1 spu2=1 L/R=0.70 PASS`), with
+the rest of that suite still green.

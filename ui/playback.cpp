@@ -835,6 +835,32 @@ int Playback::debugRenderSandboxPeak(int frames) {
   return peak;
 }
 
+void Playback::debugRenderSandboxChannels(int frames, double* leftEnergy, double* rightEnergy) {
+  if (leftEnergy != nullptr) *leftEnergy = 0.0;
+  if (rightEnergy != nullptr) *rightEnergy = 0.0;
+  if (frames <= 0) return;
+  std::lock_guard<std::mutex> lock(sandboxMutex_);
+  if (sandboxPlayer_ == nullptr) return;
+  std::vector<std::int16_t> buffer(static_cast<std::size_t>(frames) * 2, 0);
+  sandboxPlayer_->render(buffer.data(), static_cast<std::size_t>(frames));
+  double left = 0.0;
+  double right = 0.0;
+  for (std::size_t i = 0; i < static_cast<std::size_t>(frames); ++i) {
+    left += std::abs(static_cast<double>(buffer[i * 2]));
+    right += std::abs(static_cast<double>(buffer[i * 2 + 1]));
+  }
+  if (leftEnergy != nullptr) *leftEnergy = left;
+  if (rightEnergy != nullptr) *rightEnergy = right;
+}
+
+std::string Playback::debugSandboxSession() {
+  std::lock_guard<std::mutex> lock(sandboxMutex_);
+  if (sandboxPlayer_ == nullptr) return "(no sandbox player)";
+  return std::string("polyphonic=") + (sandboxPlayer_->polyphonicTracksEnabled() ? "1" : "0") +
+         " spu2=" + (sandboxPlayer_->spu2ReverbActive() ? "1" : "0") +
+         " voices=" + std::to_string(sandboxPlayer_->voiceCount());
+}
+
 std::string Playback::debugSandboxEffectsSummary() {
   std::lock_guard<std::mutex> lock(sandboxMutex_);
   if (sandboxPlayer_ == nullptr) return "(no sandbox player)";
