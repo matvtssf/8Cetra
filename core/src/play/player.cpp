@@ -35,6 +35,18 @@ constexpr std::uint8_t kLoopStartFlag = 0x04;             // flags bit 2
 constexpr std::uint8_t kLoopEndRepeatFlags = 0x03;        // flags bits 0 and 1
 constexpr std::int32_t kVolumeUnity = 0x3FFF;             // per spu_voice.h
 
+// PER-NOTE VELOCITY AS THE MEASURED f() RATIO (docs/123 §123.4): the real driver feeds
+// velocity, volume and expression through ONE function — VOLL = f(vel)·f(vol)·f(expr)/f(127)²,
+// f(x) ≈ 43.02x + 42 for x>0 (residual ≤2 LSB), f(0)=0, f(127)=5505 — all three inputs agree
+// exactly on the measured points. This returns the RATIO f(vel)/f(127), so 127 is exactly
+// unity (a full-velocity note under the lane is bit-identical to lane-off output) and 0 is
+// silence, the driver's own answer for a zero-velocity note.
+double velocityScalar(int vel) noexcept {
+  if (vel <= 0) return 0.0;
+  if (vel >= 127) return 1.0;
+  return (43.02 * static_cast<double>(vel) + 42.0) / (43.02 * 127.0 + 42.0);
+}
+
 // A modulation start time, in seconds, for an LFO that has been ARMED BUT HAS NOT PLAYED A NOTE YET.
 // The start is `noteOn + delay`, and there is no note-on to count from, so no delay has begun: an
 // armed-and-unplayed vibrato must modulate nothing. Large enough that every `seconds - start` the
@@ -314,6 +326,9 @@ Player::Player(const Sequence& sequence, const PlayerOptions& options) {
   // active-note list is sized here alongside the other per-track state.
   polyphonicTracks_ = options.polyphonicTracks;
   activeNotesOfTrack_.assign(trackCount, {});
+  // ---- PER-NOTE VELOCITY LANE (ffx/it output only; user directive 2026-10-24) ---------------------
+  noteVelocityLane_ = options.noteVelocityLane;
+  velocityOfVoice_.fill(127);  // unity: every voice starts as if vel=127 until a key-on says otherwise
 
   alternateVoiceOfTrack_.assign(trackCount, kNoAlternateVoice);
   alternateOnOfTrack_.assign(trackCount, false);
@@ -1291,7 +1306,9 @@ Player::Player(const Sequence& sequence, const PlayerOptions& options) {
               const std::uint64_t frame =
                   startFrame + (span * static_cast<std::uint64_t>(s)) /
                                    static_cast<std::uint64_t>(steps);
-              Cue glide{frame, CueKind::NoteOn, track, key, 0};
+              // b = −1: a glide/retune is not a new attack, so no velocity rides it — the
+              // ringing voice keeps the factor its own key-on set (velocity lane).
+              Cue glide{frame, CueKind::NoteOn, track, key, -1};
               glide.slur = true;  // retune, no new attack - the same path a slur uses
               cues_.push_back(glide);
             }
@@ -1359,7 +1376,15 @@ Player::Player(const Sequence& sequence, const PlayerOptions& options) {
           cues_.push_back(Cue{frameOf(e.tick), CueKind::PitchSlide, track, resetOffset, 0});
         }
         noteSeenOnTrack[t] = true;
-        Cue noteOn{frameOf(e.tick), CueKind::NoteOn, track, e.key, 0};
+        // NOTE VELOCITY IN `b` (−1 = the source note carries none). The SquarePS2 decoder
+        // puts the 0x11/0x12/0x13 byte on Event::operand; every other importer leaves
+        // operandBytes=0 and keeps the historical b=0 cue — the Player's velocity lane
+        // (PlayerOptions::noteVelocityLane, set for ffx/it OUTPUT drivers only, user
+        // directive 2026-10-24) ignores those. -1 rather than 0 so a source that really
+        // says velocity 0 (f(0)=0, silent by the measured law) is distinguishable from
+        // "no velocity data".
+        Cue noteOn{frameOf(e.tick), CueKind::NoteOn, track, e.key,
+                   e.operandBytes > 0 ? std::clamp(e.operand, 0, 127) : -1};
         noteOn.slur = slurred;
         cues_.push_back(noteOn);
         // A SLUR IS ONE VOICE, SO IT GETS ONE NOTE-OFF. The note-off already scheduled for the note
@@ -2330,6 +2355,7 @@ void Player::resetDynamicVoiceState(bool resetCounters) noexcept {
   reservedVoiceStart_ = 0;
   reservedVoicePermission_ = 0;
   for (auto& notes : activeNotesOfTrack_) notes.clear();
+  velocityOfVoice_.fill(127);  // rewound voices carry no note's velocity any more
   if (resetCounters) {
     for (auto& steals : voiceSteals_) steals.store(0, std::memory_order_relaxed);
     dynamicDrops_.store(0, std::memory_order_relaxed);
@@ -3151,6 +3177,24 @@ void Player::apply(const Cue& cue) noexcept {
       // Per-voice volumes from the current gain and pan.
       const double leftGain = pan <= 64 ? 1.0 : static_cast<double>(127 - pan) / 63.0;
       const double rightGain = pan >= 64 ? 1.0 : static_cast<double>(pan) / 64.0;
+      // ---- PER-NOTE VELOCITY, TWO TIERS (user directive 2026-10-24) --------------------------------
+      // "Velocity should be limited to the Impulse Tracker and the FF10 output drivers
+      // (all other drivers will merge it into the volume/expression levels)."
+      //   * EVERY target: the note's own f(vel)/f(127) scales the keyon gain when the note
+      //     carries one — that is the merge: velocity influences the level the note starts
+      //     at, and later Volume/Pan writes (which carry no velocity) take over, exactly as
+      //     a driver with no velocity lane behaves.
+      //   * Lane (ffx/it output): the factor is ALSO stored per voice, so every later
+      //     Volume/Pan write re-applies it — the oracle's persistent product
+      //     VOLL = f(vel)·f(vol)·f(expr)/f(127)² (docs/123 §123.4) through a fade.
+      // A source note with no velocity (cue.b < 0) resets the voice to unity — a fresh
+      // key-on never inherits the previous note's velocity — and a velocity-0 note is
+      // silent (f(0)=0), the driver's own answer.
+      if (voiceIndex < velocityOfVoice_.size()) {
+        velocityOfVoice_[voiceIndex] =
+            cue.b >= 0 ? static_cast<std::uint8_t>(std::clamp(cue.b, 0, 127)) : std::uint8_t{127};
+      }
+      const double velFactor = cue.b >= 0 ? velocityScalar(cue.b) : 1.0;
       // WHERE THE OVERLAY IS IN FORCE THE PRIMARY IS NO LONGER AT FULL GAIN: the 0xF6 balance splits the
       // track's own gain between the two layers, so `gain` becomes the pair's total and each side takes
       // its share. With no layer open the two assignments below are character-for-character what they
@@ -3166,11 +3210,11 @@ void Player::apply(const Cue& cue) noexcept {
       std::int32_t secondaryGain = 0;
       if (layered) overlayGains(cue.track, &primaryGain, &secondaryGain);
       voice.volumeLeft.level =
-          std::clamp(static_cast<std::int32_t>(static_cast<double>(primaryGain) * leftGain), 0,
-                     kVolumeUnity);
+          std::clamp(static_cast<std::int32_t>(static_cast<double>(primaryGain) * velFactor * leftGain),
+                     0, kVolumeUnity);
       voice.volumeRight.level =
-          std::clamp(static_cast<std::int32_t>(static_cast<double>(primaryGain) * rightGain), 0,
-                     kVolumeUnity);
+          std::clamp(static_cast<std::int32_t>(static_cast<double>(primaryGain) * velFactor * rightGain),
+                     0, kVolumeUnity);
       // THE SEND IS A VOICE REGISTER TOO, so a note keyed on a voice that was claimed after the track's
       // last `0xC2`/`0xC3` still gets the track's current state. (The cue path sets it on the voices
       // that existed when the command arrived; this covers one claimed later - the on-demand primary
@@ -3366,13 +3410,21 @@ void Player::apply(const Cue& cue) noexcept {
         const std::int32_t pan = panOfTrack_[cue.track];
         const double leftGain = pan <= 64 ? 1.0 : static_cast<double>(127 - pan) / 63.0;
         const double rightGain = pan >= 64 ? 1.0 : static_cast<double>(pan) / 64.0;
+        // VELOCITY STAYS IN THE PRODUCT: this voice's own f(vel)/f(127) rides every Volume
+        // write under the lane, the oracle's VOLL = f(vel)·f(vol)·f(expr)/f(127)² shape —
+        // a fade re-scales the note, it does not erase its velocity. Lane off (or a voice
+        // never keyed under it) the factor is unity and the arithmetic below is unchanged.
+        const double velFactor =
+            noteVelocityLane_ && voiceIndex < velocityOfVoice_.size()
+                ? velocityScalar(velocityOfVoice_[voiceIndex])
+                : 1.0;
         auto& soundingVoice = chip_.voices[voiceIndex];
         soundingVoice.volumeLeft.level = std::clamp(
-            static_cast<std::int32_t>(static_cast<double>(gainOfTrack_[cue.track]) * leftGain), 0,
-            kVolumeUnity);
+            static_cast<std::int32_t>(static_cast<double>(gainOfTrack_[cue.track]) * velFactor * leftGain),
+            0, kVolumeUnity);
         soundingVoice.volumeRight.level = std::clamp(
-            static_cast<std::int32_t>(static_cast<double>(gainOfTrack_[cue.track]) * rightGain), 0,
-            kVolumeUnity);
+            static_cast<std::int32_t>(static_cast<double>(gainOfTrack_[cue.track]) * velFactor * rightGain),
+            0, kVolumeUnity);
         voiceBaseLeft_[cue.track] = soundingVoice.volumeLeft.level;
         voiceBaseRight_[cue.track] = soundingVoice.volumeRight.level;
       }
@@ -3386,13 +3438,19 @@ void Player::apply(const Cue& cue) noexcept {
         const double rightGain = pan >= 64 ? 1.0 : static_cast<double>(pan) / 64.0;
         for (const auto& held : activeNotesOfTrack_[cue.track]) {
           if (held.voice >= chip_.voices.size()) continue;
+          // EACH HELD NOTE KEEPS ITS OWN VELOCITY: the chord's notes may have been keyed
+          // at different velocities, and the fade scales every one by its own factor.
+          const double heldVel =
+              noteVelocityLane_ && held.voice < velocityOfVoice_.size()
+                  ? velocityScalar(velocityOfVoice_[held.voice])
+                  : 1.0;
           auto& other = chip_.voices[held.voice];
           other.volumeLeft.level = std::clamp(
-              static_cast<std::int32_t>(static_cast<double>(gainOfTrack_[cue.track]) * leftGain), 0,
-              kVolumeUnity);
+              static_cast<std::int32_t>(static_cast<double>(gainOfTrack_[cue.track]) * heldVel * leftGain),
+              0, kVolumeUnity);
           other.volumeRight.level = std::clamp(
-              static_cast<std::int32_t>(static_cast<double>(gainOfTrack_[cue.track]) * rightGain), 0,
-              kVolumeUnity);
+              static_cast<std::int32_t>(static_cast<double>(gainOfTrack_[cue.track]) * heldVel * rightGain),
+              0, kVolumeUnity);
         }
       }
       // AND THE SECOND LAYER. `applyOverlayBalance` recomputes BOTH voices from the track's gain and the
@@ -3415,25 +3473,36 @@ void Player::apply(const Cue& cue) noexcept {
       const double leftGain = pan <= 64 ? 1.0 : static_cast<double>(127 - pan) / 63.0;
       const double rightGain = pan >= 64 ? 1.0 : static_cast<double>(pan) / 64.0;
       const std::int32_t gain = gainOfTrack_[cue.track];
-      const auto side = [gain](double scale) {
-        return std::clamp(static_cast<std::int32_t>(static_cast<double>(gain) * scale), 0,
+      // VELOCITY FACTOR PER VOICE (lane): each side() call folds the voice's own
+      // f(vel)/f(127), so a pan write keeps the note's velocity exactly as Volume does.
+      // Default 1.0 = the pre-velocity arithmetic, which is what every lane-off session gets.
+      const auto side = [gain](double scale, double vel = 1.0) {
+        return std::clamp(static_cast<std::int32_t>(static_cast<double>(gain) * vel * scale), 0,
                           kVolumeUnity);
       };
       if (voiceIndex < chip_.voices.size()) {
         auto& sounding = chip_.voices[voiceIndex];
-        sounding.volumeLeft.level = side(leftGain);
-        sounding.volumeRight.level = side(rightGain);
+        const double vf =
+            noteVelocityLane_ && voiceIndex < velocityOfVoice_.size()
+                ? velocityScalar(velocityOfVoice_[voiceIndex])
+                : 1.0;
+        sounding.volumeLeft.level = side(leftGain, vf);
+        sounding.volumeRight.level = side(rightGain, vf);
         voiceBaseLeft_[cue.track] = sounding.volumeLeft.level;
         voiceBaseRight_[cue.track] = sounding.volumeRight.level;
       }
       // POLYPHONIC TRACKS (FFX): a pan change moves every held note of the
-      // track, same as Volume — a held chord all takes the new balance.
+      // track, same as Volume — each with its own velocity factor.
       if (polyphonicTracks_ && cue.track < activeNotesOfTrack_.size()) {
         for (const auto& held : activeNotesOfTrack_[cue.track]) {
           if (held.voice >= chip_.voices.size()) continue;
+          const double heldVel =
+              noteVelocityLane_ && held.voice < velocityOfVoice_.size()
+                  ? velocityScalar(velocityOfVoice_[held.voice])
+                  : 1.0;
           auto& other = chip_.voices[held.voice];
-          other.volumeLeft.level = side(leftGain);
-          other.volumeRight.level = side(rightGain);
+          other.volumeLeft.level = side(leftGain, heldVel);
+          other.volumeRight.level = side(rightGain, heldVel);
         }
       }
       // THE ALTERNATE VOICE THE TRACK ALTERNATES ONTO (0xF8) holds the note that is sounding from the

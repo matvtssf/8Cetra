@@ -292,6 +292,19 @@ struct PlayerOptions {
   // until its own NoteOff — and Volume/Pan fan out to every active voice of
   // the track.
   bool polyphonicTracks = false;
+  // PER-NOTE VELOCITY AS ITS OWN GAIN LANE (2026-10-24, user directive):
+  // "Velocity should be limited to the Impulse Tracker and the FF10 output
+  // drivers (all other drivers will merge it into the volume/expression
+  // levels)." TWO TIERS, both implemented in the Player: every target applies
+  // the note's f(vel)/f(127) at KEY-ON when the note carries a velocity —
+  // that is the merge into the level the note starts at — and only when this
+  // flag is true (ffx/it OUTPUT targets) is the factor stored per voice and
+  // re-applied by later Volume/Pan writes, the oracle's persistent product
+  // VOLL = f(vel)·f(vol)·f(expr)/f(127)² with the measured f() of docs/123
+  // §123.4 (f(0)=0, f(127)=5505). A source note with no velocity (Cue::b<0)
+  // is unchanged everywhere; PS1-family imports carry none, so their output
+  // is byte-identical regardless of this flag.
+  bool noteVelocityLane = false;
 };
 
 // One entry of the synthetic bank. Public so a test can assert the mapping rather than trust it.
@@ -1047,7 +1060,9 @@ class Player {
     CueKind kind = CueKind::Program;
     std::uint8_t track = 0;
     std::int32_t a = 0;  // key / program / value
-    std::int32_t b = 0;  // end frame for NoteOff, else unused
+    // End frame for NoteOff; NOTE VELOCITY for NoteOn (0..127, or −1 when the source note
+    // carries none — only the ffx/it velocity lane reads it, see PlayerOptions).
+    std::int32_t b = 0;
     // 0xCC SlurOn / 0xCD SlurOff were in force when this NoteOn was built. A slurred note does NOT
     // retrigger: the voice that is already sounding is bent to the new key instead, so the envelope,
     // the sample and the loop carry over - which is the entire audible point of a slur. Marked at BUILD
@@ -1241,6 +1256,16 @@ class Player {
   // reads this rather than re-reading the option so the monophonic branch is a
   // single bool test.
   bool polyphonicTracks_ = false;
+  // THE VELOCITY FACTOR PER VOICE, as the raw 0..127 velocity the note keyed on
+  // (127 = unity, the default and the value every non-lane voice keeps). The
+  // factor must live per VOICE, not per track: a polyphonic track holds several
+  // notes with different velocities ringing at once, and Volume/Pan writes have
+  // to re-apply each voice's OWN f(vel)/f(127) — which is how the real driver's
+  // product VOLL = f(vel)·f(vol)·f(expr)/f(127)² keeps velocity through a fade.
+  // Set at key-on only; a voice whose lane is off, or a source note with no
+  // velocity (cue.b < 0), stays 127 so existing output is unchanged.
+  std::array<std::uint8_t, chip::spu::kVoiceCount> velocityOfVoice_{};
+  bool noteVelocityLane_ = false;
   // ---- THE OVERLAY LAYER (0xF4) ------------------------------------------------------------------
   //
   // A track with 0xF4 in force sounds on TWO chip voices: its own, from `voiceOfTrack_`, and a second

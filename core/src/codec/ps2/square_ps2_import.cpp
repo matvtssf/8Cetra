@@ -312,6 +312,12 @@ struct PendingNote {
   // user's "wrong notes especially the higher notes" (tick-1 key64 played region12 instead
   // of region10, ~6 semitones off).
   int art = 0;
+  // THE NOTE'S VELOCITY (the 0x11/0x12/0x13 byte), carried to close so it can ride the
+  // Event::Note as its operand. The SquarePS2 driver feeds velocity, volume and expression
+  // through ONE f() scalar (docs/123 §123.4: VOLL = f(vel)·f(vol)·f(expr)/f(127)²); the
+  // decoder used to drop it here (st.prevVel was written, never emitted). The Player applies
+  // it only under its velocity lane (ffx/it output drivers — user directive 2026-10-24).
+  int vel = 127;
 };
 
 // Per-track event-walk state.
@@ -687,7 +693,11 @@ codec::psx::Result<PsxImport> importSquarePs2(std::span<const std::uint8_t> bgm,
       noteEvent.mnemonic = "Note";
       noteEvent.duration = duration;
       noteEvent.deltaTime = duration;
-      noteEvent.operandBytes = 0;
+      // VELOCITY RIDES THE NOTE (0x11/0x12/0x13 byte): operandBytes=1 marks the note as
+      // carrying it; the cue builder copies it into Cue::b, and the Player's velocity lane
+      // (ffx/it output) scales the keyon gain by f(vel)/f(127) per docs/123 §123.4.
+      noteEvent.operand = std::clamp(n.vel, 0, 127);
+      noteEvent.operandBytes = 1;
       st.events.push_back(std::move(noteEvent));
       ++stats.notes;
     };
@@ -788,7 +798,7 @@ codec::psx::Result<PsxImport> importSquarePs2(std::span<const std::uint8_t> bgm,
           } else if (!regions.empty()) {
             art = regions.front().artIndex;
           }
-          st.openNotes.push_back(PendingNote{true, st.prevKey, st.tick, art});
+          st.openNotes.push_back(PendingNote{true, st.prevKey, st.tick, art, st.prevVel});
           ++sourceNoteOns;
           break;
         }

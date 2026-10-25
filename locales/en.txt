@@ -175,6 +175,7 @@ app.tab.info = INFO
 app.tab.instruments = INSTRUMENTS
 #. The instrument bank: the 93 articulations the songs address, and the names for them.
 app.tab.sequencer = SEQUENCER
+app.tab.tracker = TRACKER
 #. The song's own channels, with their instrument, mute and solo state.
 instrument.name = Name
 #. A label in the instrument detail panel.
@@ -803,6 +804,7 @@ app.tab.info.hint = Info - song details, driver and hardware budget
 app.tab.songs.hint = Songs - the folder's .minipsf files
 app.tab.instruments.hint = Instruments - the bank's programs
 app.tab.sequencer.hint = Sequencer - tracks and notes
+app.tab.tracker.hint = Tracker - Amiga-style pattern grid view
 app.tab.mml.hint = MML - the sequence as text
 app.tab.samples.hint = Samples - the bank's articulations
 

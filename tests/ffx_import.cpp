@@ -184,6 +184,8 @@ int corpusSuite(const fs::path& dir) {
   int tracksChecked = 0;
   int notesWithOwnProgram = 0;  // Notes immediately preceded by their own 0xA1 (chord-art fix)
   int notesMissingProgram = 0;  // Notes whose previous event is NOT a 0xA1 — would be wrong-art
+  int notesWithVelocity = 0;    // Notes carrying operandBytes==1, operand 0..127
+  int notesBelowFullVelocity = 0;  // ... of those, operand < 127 (so the lane A/B can differ)
 
   for (const fs::path& mini : minis) {
     const auto parsed = parseFile(mini);
@@ -275,6 +277,12 @@ int corpusSuite(const fs::path& dir) {
           } else {
             ++notesMissingProgram;
           }
+          // VELOCITY CARRIED (docs/123 §123.4 f() law): the SquarePS2 decoder used to
+          // drop the 0x11 byte; it now rides Event::operand with operandBytes=1.
+          if (event.operandBytes == 1 && event.operand >= 0 && event.operand <= 127) {
+            ++notesWithVelocity;
+            if (event.operand < 127) ++notesBelowFullVelocity;
+          }
         }
         prev = &event;
       }
@@ -296,6 +304,15 @@ int corpusSuite(const fs::path& dir) {
         "every Note is immediately preceded by its own 0xA1 ProgramChange (" +
             std::to_string(notesWithOwnProgram) + " paired, " +
             std::to_string(notesMissingProgram) + " unpaired)");
+  // VELOCITY IS NO LONGER DROPPED (user scope 2026-10-24: IT + FF10 output drivers get the
+  // lane; others merge at key-on). Every FFX note must carry its 0x11 byte as the operand,
+  // and the corpus must contain notes below 127 so a lane A/B can ever differ.
+  check(notesWithVelocity > 0,
+        "notes carry velocity on Event::operand (" + std::to_string(notesWithVelocity) +
+            " with operandBytes=1)");
+  check(notesBelowFullVelocity > 0,
+        "the corpus has notes below full velocity (" + std::to_string(notesBelowFullVelocity) +
+            " with operand < 127)");
   {
     bool bendStillDropped = false;
     for (const auto& [line, count] : droppedLines) {
@@ -439,6 +456,80 @@ void polyphonySuite(const fs::path& dir) {
                           std::to_string(maxHeld) + ")");
 }
 
+// [7] VELOCITY LANE A/B: the same song rendered twice, differing ONLY in
+//     PlayerOptions::noteVelocityLane (the ffx/it output-driver lane). Both tiers apply the
+//     note's velocity at key-on; the lane's distinguishing behaviour is that later Volume/Pan
+//     writes RE-APPLY each voice's f(vel)/f(127) (the oracle's persistent product
+//     VOLL = f(vel)·f(vol)·f(expr)/f(127)²), while a non-lane target lets those writes take
+//     the level over, velocity merged in once. If the lane flag were never read, the two
+//     renders would be byte-identical and this check fails.
+// ---------------------------------------------------------------------------------------------------
+void velocitySuite(const fs::path& dir) {
+  std::printf("-- [7] 109 Battle velocity-lane A/B\n");
+  const auto parsed = parseFile(dir / "109 Battle.minipsf2");
+  check(parsed.ok(), "109 Battle.minipsf2 parses for the velocity suite");
+  if (!parsed.ok()) return;
+  const auto [bgm, wd] = members(parsed.value);
+  if (bgm.empty() || wd.empty()) {
+    check(false, "109 Battle holds a BGM and a WD");
+    return;
+  }
+  PsxImportOptions options;
+  options.maxModelTracks = codec::akao::kMaxModelTracks;
+  const auto imported = importSquarePs2(bgm, wd, options);
+  check(imported.ok(), "109 Battle imports for the velocity suite");
+  if (!imported.ok()) return;
+  {
+    int volCues = 0, exprCues = 0, panCues = 0;
+    for (const auto& track : imported.value.sequence.tracks) {
+      for (const auto& ev : track.events) {
+        if (ev.opcode == 0xA3) ++volCues;
+        if (ev.opcode == 0xA8) ++exprCues;
+        if (ev.opcode == 0xAA) ++panCues;
+      }
+    }
+    std::printf("  109 control events: Volume(0xA3)=%d Expression(0xA8)=%d Pan(0xAA)=%d\n",
+                volCues, exprCues, panCues);
+  }
+
+  constexpr int kSampleRate = 44100;
+  // FULL SONG, not a window: the two renders differ wherever a Volume/Pan write lands under
+  // a note whose velocity is not 127 (the lane re-applies f(vel)/f(127); a non-lane target
+  // lets the write take the level over). An 8-second window produced byte-identical sums —
+  // the intro carries no such write in that span — so the whole sequence is the honest A/B.
+  const auto renderWith = [&](bool lane) {
+    play::PlayerOptions playerOptions;
+    playerOptions.sampleRate = kSampleRate;
+    playerOptions.allocation = config::ChannelAllocation::LowestPriority;
+    playerOptions.bank = std::make_shared<const play::AkaoBank>(imported.value.bank);
+    playerOptions.loop = false;
+    playerOptions.playbackSeconds = 0.0;     // no window: play the sequence to its own end
+    playerOptions.polyphonicTracks = true;   // fixed: the lane is the ONLY difference
+    playerOptions.noteVelocityLane = lane;   // the flag under test
+    play::Player player(imported.value.sequence, playerOptions);
+    const std::size_t frames = static_cast<std::size_t>(player.totalFrames());
+    std::vector<std::int16_t> stereo(frames * 2, 0);
+    constexpr std::size_t kChunk = 512;
+    std::size_t done = 0;
+    while (done < frames) {
+      const std::size_t count = std::min(kChunk, frames - done);
+      player.render(stereo.data() + done * 2, count);
+      done += count;
+    }
+    std::int64_t sum = 0;
+    for (std::int16_t s : stereo) sum += std::abs(static_cast<int>(s));
+    return sum;
+  };
+  const std::int64_t sumOff = renderWith(false);
+  const std::int64_t sumOn = renderWith(true);
+  std::printf("  109 velocity-lane A/B: sum|off| = %lld, sum|on| = %lld\n",
+              static_cast<long long>(sumOff), static_cast<long long>(sumOn));
+  check(sumOff > 0 && sumOn > 0, "both velocity-lane renders are non-silent");
+  check(sumOff != sumOn,
+        "noteVelocityLane changes the render (off=" + std::to_string(sumOff) + " on=" +
+            std::to_string(sumOn) + ")");
+}
+
 }  // namespace
 
 int main() {
@@ -452,6 +543,7 @@ int main() {
   (void)corpusSuite(dir);
   renderSuite(dir);
   polyphonySuite(dir);
+  velocitySuite(dir);
   std::printf("-- %d passed, %d failed\n", g_passed, g_failed);
   return g_failed > 0 ? 1 : 0;
 }

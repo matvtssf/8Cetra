@@ -144,6 +144,7 @@ app.tab.info = 情報
 app.tab.instruments = 音色
 #. The instrument bank: the 93 articulations the songs address, and the names for them.
 app.tab.sequencer = シーケンサー
+app.tab.tracker = トラッカー
 #. The song's own channels, with their instrument, mute and solo state.
 instrument.name = 名前
 #. A label in the instrument detail panel.
@@ -646,6 +647,7 @@ app.tab.info.hint = 情報 - 曲の詳細、ドライバー、ハードウェア
 app.tab.songs.hint = 曲一覧 - フォルダ内の .minipsf
 app.tab.instruments.hint = 音色 - バンクのプログラム
 app.tab.sequencer.hint = シーケンサー - トラックとノート
+app.tab.tracker.hint = トラッカー - Amigaスタイルのパターングリッド表示
 app.tab.mml.hint = MML - テキスト形式のシーケンス
 app.tab.samples.hint = サンプル - バンクのアーティキュレーション
 
