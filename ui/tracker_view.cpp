@@ -393,17 +393,52 @@ class TrackerGrid : public QAbstractScrollArea {
 
       p.setPen(theme_.border);
       p.drawLine(headerX, 0, headerX, kHeaderHeight);
-      if (soloed) {
-        // A SOLOED CHANNEL'S HEADER IS MARKED ACROSS ITS TOP, the way the mixer's S button reads: the strip
-        // is only 26px, so the state has to be a colour and a rule rather than another line of text.
-        p.fillRect(QRect(headerX + 1, 0, std::max(0, colW - 2), 2), theme_.soloed);
-      }
+
+      // THE M / S BADGE, TOP RIGHT (the user, 2026-10-24): "Match the mute and solo colours from the
+      // sequencer. Instead of striking out the text and using the orange border, just put a red 'M' or orange
+      // 'S' badge in the top right corner of the channel header, utilizing the same colours as the sequencer
+      // tab." The colours ARE the sequencer's — `theme_.muted` / `theme_.soloed`, the same two brushes the
+      // arrangement's [M] and [S] panels use — and so are the letters (`mml.state.muted` / `mml.state.solo`),
+      // so the badge says exactly what the mixer button says. A muted AND soloed channel shows both, in the
+      // sequencer's own [M][S] order, right-aligned.
+      const int badgeSize = 11;
+      const int badgeTop = 1;
+      const QString muteBadge = QString::fromStdString(akseq::loc::tr("mml.state.muted"));
+      const QString soloBadge = QString::fromStdString(akseq::loc::tr("mml.state.solo"));
+      int badgeRight = headerX + std::max(0, colW - 3);
+      const auto drawBadge = [&](bool lit, const QColor& litColour, const QString& letter) {
+        if (!lit) return;
+        const QRect r(badgeRight - badgeSize, badgeTop, badgeSize, badgeSize);
+        p.setPen(Qt::NoPen);
+        p.setBrush(litColour);
+        p.setRenderHint(QPainter::Antialiasing, true);
+        p.drawRoundedRect(r, 2, 2);
+        p.setRenderHint(QPainter::Antialiasing, false);
+        // The letter in the window's own background colour, the same contrast rule the arrangement uses
+        // (`theme_.windowBg` over the lit panel).
+        p.setPen(theme_.windowBg);
+        QFont badgeFont = font_;
+        badgeFont.setBold(true);
+        p.setFont(badgeFont);
+        p.drawText(r, Qt::AlignCenter, letter);
+        p.setFont(font_);
+        badgeRight -= badgeSize + 2;
+      };
+      drawBadge(muted, theme_.muted, muteBadge);
+      drawBadge(soloed, theme_.soloed, soloBadge);
 
       // "CHANNEL n" — the user asked for the long form: "Write out CHANNEL 1, CHANNEL 2, etc no shortforms".
-      p.setPen(muted ? theme_.textFaint : theme_.accent);
-      p.drawText(QRect(headerX + 4, 1, std::max(0, colW - 8), 12), Qt::AlignLeft | Qt::AlignVCenter,
+      // The title is CLIPPED short of the badges so the two can never overlap; the state is the badge's job now,
+      // not the title's colour, so the text stays the accent colour whether or not the channel is muted.
+      const int reservedRight = (muted ? badgeSize + 2 : 0) + (soloed ? badgeSize + 2 : 0);
+      p.setPen(theme_.accent);
+      p.save();
+      p.setClipRect(QRect(headerX + 4, 1, std::max(0, colW - 8 - reservedRight), 12));
+      p.drawText(QRect(headerX + 4, 1, std::max(0, colW - 8 - reservedRight), 12),
+                 Qt::AlignLeft | Qt::AlignVCenter,
                  QString::fromStdString(akseq::loc::tr(
                      "tracker.col.channel", {{"number", std::to_string(col.trackIndex + 1)}})));
+      p.restore();
 
       // THE FIELD CAPTIONS, in the running language: the user asked for "NOTE IN VL" to be the Japanese
       // equivalents under a JP locale. Each caption is CLIPPED to its own field's rect, so a translation
@@ -429,12 +464,6 @@ class TrackerGrid : public QAbstractScrollArea {
               QRect(f.instX, 13, charW_ * kInstSlots, 12));
       caption(QString::fromStdString(akseq::loc::tr("tracker.col.vol")),
               QRect(f.volX, 13, charW_ * kVolSlots, 12));
-      if (muted) {
-        // A MUTED CHANNEL IS STRUCK THROUGH ITS TITLE, the one mark the strip has room for.
-        const int strikeY = 7;
-        p.setPen(theme_.textFaint);
-        p.drawLine(headerX + 4, strikeY, headerX + std::max(0, colW - 8), strikeY);
-      }
 
       headerX += colW;
     }
