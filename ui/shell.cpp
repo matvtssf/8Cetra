@@ -9505,7 +9505,13 @@ std::vector<std::string> MainWindow::viewPersistenceSelfTestLines() {
 
 std::vector<std::string> MainWindow::uiStringsReport() const {
   std::vector<std::string> out;
-  char buf[256];
+  // 4096, NOT 256. Every sentence used to be cut at 255 characters, and `open.info` -- one tooltip with a
+  // line per hardware family -- is longer than that. The tail was therefore never printed, so this report
+  // could not verify it: adding the PlayStation 2 / FINAL FANTASY X row to the catalog and the tooltip
+  // left the flag showing only the tooltip's first three lines. The same truncation defect was fixed in
+  // two other reports (see the "every line longer than 255" notes below): a report that cannot print a
+  // line cannot check it.
+  char buf[4096];
 
   std::snprintf(buf, sizeof(buf), "locale: %s", akseq::loc::localeName(akseq::loc::locale()));
   out.push_back(buf);
@@ -9596,7 +9602,7 @@ std::vector<std::string> MainWindow::uiStringsReport() const {
       // call site that resolved it through something else would show a raw key under the status bar in one
       // locale only, which no screenshot of an English run would catch.
       "open.file",           "open.file.desc",     "io.filter.individual", "status.enclosedSamples",
-      // THE OPEN MODAL'S INFO TOOLTIP (2026-10-21) — and its four substitution holes as well. Listing a
+      // THE OPEN MODAL'S INFO TOOLTIP (2026-10-21) — and its five substitution holes as well. Listing a
       // key that takes substitutions proves only that the sentence resolves; a call site that forgot to
       // fill one leaves a visible `{nes}` on screen in BOTH locales, and this report passes a substitution
       // for every key so each hole is answered here. The list itself is written by hand rather than
@@ -9613,7 +9619,7 @@ std::vector<std::string> MainWindow::uiStringsReport() const {
     // is harmless — a key without the placeholder ignores it — and it keeps this report showing the sentence
     // the session would actually render instead of a literal `{effect}`.
     //
-    // THE SAME APPLIES TO THE FOUR FAMILIES `open.info` NAME, and those are not harmless to omit: a hole
+    // THE SAME APPLIES TO THE FIVE FAMILIES `open.info` NAME, and those are not harmless to omit: a hole
     // this loop does not fill prints its own `{nes}` inside the tooltip the user hovers over. Each is
     // answered with the catalogue's own game list for that family — built here from the registry where a
     // registry exists — so the tooltip cannot claim a game the build has no driver for, and cannot quietly
@@ -9632,6 +9638,7 @@ std::vector<std::string> MainWindow::uiStringsReport() const {
         {"nes", familyList({"ff1", "ff2", "ff3"})},
         {"snes", familyList({"ff4", "ff5", "ff6", "ct"})},
         {"psx", familyList({"ff7", "ff8", "ff9", "ff5psx", "ff1psx", "ff6psx", "ctpsx", "xgpsx"})},
+        {"ps2", familyList({"ffx"})},
         {"nds", familyList({"ctds", "ff3ds", "ff4ds", "nds"})},
     };
     // THE EFFECT'S OWN HOLE, kept as the same substitution every other key receives.

@@ -835,7 +835,7 @@ OpenChoiceDialog::OpenChoiceDialog(const Theme& theme, QWidget* parent)
   // was asked for). The list itself is `open.info` — one entry per hardware family, in the catalogue, so
   // it translates with the rest and cannot become a hardcoded English block in one locale.
   //
-  // THE FOUR SUBSTITUTIONS ARE BUILT HERE, FROM THE REGISTRY THE APPLICATION ITSELF READS — and this is
+  // THE FIVE SUBSTITUTIONS ARE BUILT HERE, FROM THE REGISTRY THE APPLICATION ITSELF READS — and this is
   // the defect the first version of this button shipped with: it called `tr("open.info")` with NO
   // substitutions, and `loc::tr` leaves an unanswered hole VISIBLE (`{nes}` on screen), so the tooltip
   // the user hovered read "NES (2A03): {nes}". Every game name below is the registry's own `driver.title`
@@ -884,14 +884,23 @@ OpenChoiceDialog::OpenChoiceDialog(const Theme& theme, QWidget* parent)
     const auto* driver = akseq::config::driverById(id);
     return driver != nullptr && driver->akaoVersion == akseq::config::AkaoVersion::NdsSdat;
   };
+  // THE PS2/SPU2 FAMILY (FINAL FANTASY X). A second PlayStation-class chip with its own driver, named as its
+  // own hardware family in the tooltip rather than folded into PlayStation (SPU): what the build tested is the
+  // SPU2 driver, and saying "PlayStation" alone would be claiming less than the truth (the user, 2026-10-24).
+  const auto isPs2System = [](std::string_view id) {
+    const auto* driver = akseq::config::driverById(id);
+    return driver != nullptr && driver->akaoVersion == akseq::config::AkaoVersion::SquarePs2;
+  };
   const std::string nesList = registryList(isFamily(akseq::config::AkaoVersionFamily::Nes));
   const std::string snesList = registryList(isFamily(akseq::config::AkaoVersionFamily::Snes));
   const std::string psxList = registryList(isPsxSystem);
+  const std::string ps2List = registryList(isPs2System);
   const std::string ndsList = registryList(isNdsSystem);
   const std::string infoTip = akseq::loc::tr(
       "open.info", {{"nes", nesList},
                     {"snes", snesList},
                     {"psx", psxList},
+                    {"ps2", ps2List},
                     {"nds", ndsList}});
   auto* infoBtn = new QPushButton(QStringLiteral("i"), this);
   infoBtn->setObjectName(QStringLiteral("modalCloseButton"));

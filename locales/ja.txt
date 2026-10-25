@@ -610,7 +610,9 @@ open.folder.desc = フォルダを開きます。その中の対応ファイル�
 #. 一覧はツールチップ1枚なので、ツールチップ寸法で読める長さに保つ: ハードウェア系統ごとに1行、次にゲーム名、
 #. 次にその系統のファイル形式。ゲーム名はすべてコード側で driver.title.* キーを解決して表示するため、
 #. この文が Song Info パンやドライバレジストリと食い違うことはない。末尾の一文はユーザー自身の言葉。
-open.info = このビルドで動作確認済みのゲーム（ハードウェア系統別）:\n\nNES (2A03): {nes}\nSNES (S-DSP): {snes}\nPlayStation (SPU): {psx}\nNintendo DS: {nds}\n\n対応形式: .nes、.sfc / .smc (SNES ROM)、.spc スナップショット、.psf / .minipsf、.2sf / .mini2sf。\n\n同系のドライバを使う他のゲームでも動く可能性があります。
+#. PlayStation 2 の行は FINAL FANTASY X（ユーザー指示 2026-10-24「FFX を動作確認済みゲームに追加」）。SPU2 は
+#. 独自ドライバを持つ2つ目の PlayStation 系チップなので、PlayStation (SPU) にまとめず独立した系統として明記する。
+open.info = このビルドで動作確認済みのゲーム（ハードウェア系統別）:\n\nNES (2A03): {nes}\nSNES (S-DSP): {snes}\nPlayStation (SPU): {psx}\nPlayStation 2 (SPU2): {ps2}\nNintendo DS: {nds}\n\n対応形式: .nes、.sfc / .smc (SNES ROM)、.spc スナップショット、.psf / .minipsf、.psf2 / .minipsf2、.2sf / .mini2sf。\n\n同系のドライバを使う他のゲームでも動く可能性があります。
 open.driver_status.title = ドライバーステータス
 open.driver_status.hint = ドライバーステータスレポートを表示
 #. 1ファイルだけ・このビルドが読める種類ならどれでも。1枚のカードが従来の FC/NES、SFC/SNES、ファイルの
@@ -779,7 +781,7 @@ preferences.title = 環境設定
 
 # About dialog.
 about.title = 8Cetra について
-about.description = スクウェアのPlayStation、スーパーファミコン、ファミコン用サウンドフォーマット（AKAO）向けシーケンサー＆サウンドドライバツール。
+about.description = 8Cetra はファイナルファンタジーVII の音楽のための AKAO エディターとして始まり、今ではずっと大きなものになりました: NES、スーパーファミコン、PlayStation、PlayStation 2、ニンテンドーDS のサウンドシステムに対応するシーケンサー／インストゥルメント＆サンプルツール、そしてインポート／エクスポートのワークベンチです。
 about.version = バージョン {version}
 about.build = プレビュー前 開発ビルド
 about.ack.heading = 謝辞
@@ -793,6 +795,7 @@ about.dev.line = 開発: tssf。AI と共に作られました — コードで�
 about.more.link = 詳しい経緯を読む
 about.less.link = 折りたたむ
 about.story.heading = このプロジェクトの作られ方
+about.story.origin = AKAO シーケンス — ファイナルファンタジーVII の音楽が使う PlayStation フォーマット — のエディターとして始まり、リバースエンジニアリングしたドライバーをひとつずつ重ねながら、5つのハードウェア系統の音楽を開き、再生し、編集し、変換し、書き出せるツールへと育ちました。AKAO の知識が中心にあり続け、そのまわりに製品が育った形です。
 about.story.dev = 8Cetra は tssf が開発し、AI と共に作られました: DeepSeek、Gemini、GLM、MiMo、その他もう数社、もう名前が混ざってくるあたりです。長年私の作品を見守ってくださった方の中には、その仕事を認めてくださりながら、AI とは関わりたくない方も大勢います。その敬意は当然であり、大切なことだからこそ、脚注に隠さずここにはっきり書いておきます。
 about.story.slop = はっきり言います。コードを書いたのは AI であり、このプロジェクトの創作的な部分は一切 AI に生成されていません — 扱う音楽も、存在する理由も、やらないと決めたことも。8Cetra が良いものなら、それは何十年もの地味で丁寧なリバースエンジニアリングで道を開いてきた、下記の開発者たちのおかげです。そして、ここに AI スロップ（AI slop）と呼びたくなる部分があれば、それは出荷を選んだ私の責任です。
 about.story.tools = このツールは、熱心に開発を続ける方々のアプリケーションを置き換えるためのものではありません。関わるとすれば、それらを支援する形で開発します — 特に、あのスーパーファミコン系 VST のために。

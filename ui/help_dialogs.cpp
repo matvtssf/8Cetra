@@ -801,7 +801,7 @@ AboutDialog::AboutDialog(const Theme& theme, QWidget* parent, bool expandStory)
   {
     QString html = QStringLiteral("<html><body>");
     html += QStringLiteral("<b>%1</b>").arg(locText("about.story.heading").toHtmlEscaped());
-    for (const char* k : {"about.story.dev", "about.story.slop", "about.story.tools"}) {
+    for (const char* k : {"about.story.origin", "about.story.dev", "about.story.slop", "about.story.tools"}) {
       html += QStringLiteral("<p>%1</p>").arg(locText(k).toHtmlEscaped());
     }
     // ONE ENTRY PER KIND OF DEBT, and the three that matter are separated because they are not the

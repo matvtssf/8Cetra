@@ -753,7 +753,10 @@ open.folder.desc = Open a folder; the collection is the supported files inside i
 #. is a `driver.title.*` key resolved in code rather than written here, so this sentence cannot drift from
 #. the catalogue the Song Info pane and the driver registry read. The trailing caveat is the user's own
 #. words and belongs in the tooltip, not in a comment.
-open.info = Games this build has been tested with, by hardware family:\n\nNES (2A03): {nes}\nSNES (S-DSP): {snes}\nPlayStation (SPU): {psx}\nNintendo DS: {nds}\n\nFile types: .nes, .sfc / .smc (SNES ROM), .spc snapshot, .psf / .minipsf, .2sf / .mini2sf.\n\nMore games that use a similar driver may also open.
+#. THE PLAYSTATION 2 ROW IS FINAL FANTASY X (the user, 2026-10-24: "add FFX as a tested game"). The SPU2 is a
+#. second PlayStation-class chip with its own driver, so it is named as its own hardware family instead of being
+#. folded into PlayStation (SPU): the tooltip has to say what was actually tested.
+open.info = Games this build has been tested with, by hardware family:\n\nNES (2A03): {nes}\nSNES (S-DSP): {snes}\nPlayStation (SPU): {psx}\nPlayStation 2 (SPU2): {ps2}\nNintendo DS: {nds}\n\nFile types: .nes, .sfc / .smc (SNES ROM), .spc snapshot, .psf / .minipsf, .psf2 / .minipsf2, .2sf / .mini2sf.\n\nMore games that use a similar driver may also open.
 open.driver_status.title = Driver Status
 open.driver_status.hint = Show driver status reports
 #. A SINGLE FILE, OF ANY TYPE THE BUILD CAN READ. One card replaces the old FC/NES, SFC/SNES and File
@@ -958,7 +961,7 @@ preferences.metronome.leadIn.hint = Clicks this many measures before the song st
 
 # About dialog.
 about.title = About 8Cetra
-about.description = Sequencer and sound driver tool for Squaresoft PlayStation, Super Famicom, and NES sound formats (AKAO).
+about.description = 8Cetra began as an AKAO editor for Final Fantasy VII's music and became something much larger: a sequencer, instrument and sample tool, and an import/export workbench for the NES, Super Famicom, PlayStation, PlayStation 2 and Nintendo DS sound systems.
 about.version = Version {version}
 about.build = Pre-preview development build
 about.ack.heading = Acknowledgements
@@ -976,6 +979,7 @@ about.dev.line = Developed by tssf. Created with AI — the code, not the creati
 about.more.link = Read the full story
 about.less.link = Fold it back up
 about.story.heading = How this was made
+about.story.origin = It started as an editor for AKAO sequences — the PlayStation format Final Fantasy VII's music uses — and grew from there, one reverse-engineered driver at a time, into a tool that opens, plays, edits, converts and exports music from five hardware families. The AKAO knowledge stayed at the heart of it; the product grew around it.
 about.story.dev = 8Cetra is developed by tssf, and it was created with AI: DeepSeek, Gemini, GLM, MiMo, and a couple more whose names blur together at this point. Some of you have followed my work over the years, and a good number of you respect that work and want nothing to do with AI. That respect is earned and it matters, so this is said plainly here instead of buried in a footnote.
 about.story.slop = So, plainly: the AI wrote the code, and none of the creative aspects of this project are AI-generated — not the music it opens, not why it exists, not what it refuses to do. If 8Cetra is good, that belongs to the developers credited below, whose decades of hard, unglamorous reverse engineering made it possible. And if anything here reads like AI slop, that is mine to own: I chose to ship it.
 about.story.tools = This tool is not meant to replace any hard-working developer's application. Where it goes near them at all, it is being developed around supporting them — especially a certain Super Famicom-based VST.
