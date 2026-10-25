@@ -3324,7 +3324,7 @@ the output at `$F8C0+x`. The measurement above is the ground truth it must repro
 
 
 > **[M] 2026-10-19: R-1 AND R-2 ARE CLOSED, AND THE MODEL IN THE SECTION ABOVE IS RETIRED.** A
-> frame-stamped measurement of the unmodified driver (docs/82-ff6-lfo-oracle.md §3.1: 43 traces, 113
+> frame-stamped measurement of the unmodified driver (docs/82-lfo-oracle.md §3.1: 43 traces, 113
 > one-note fixtures on `FF6SNES/316 The Prelude.spc`) shows the frequency is `f = 102.63 / raw[1]` Hz,
 > tempo-independent and independent of raw[2]; the amplitude is a pitch-relative p-p of
 > `0.7276 × (raw[2] & $3F)` register units at C4 (≈0.783 cents/step), a triangle, unipolar UP from the

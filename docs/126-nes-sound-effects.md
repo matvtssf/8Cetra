@@ -336,10 +336,13 @@ every entry's count for a doubtful run.
 
 ## 4. Verification
 
+**Measured 2026-10-22 in `build-verify` (a session tree deleted on 2026-10-25); re-run in `build-ui`:**
+`cmake --build build-ui --parallel` then `ctest --test-dir build-ui -R nes_sfx --output-on-failure`.
+
 ```
 . .\tools\devshell.ps1
-cmake --build build-verify --parallel 8
-ctest --test-dir build-verify -R nes_sfx --output-on-failure
+cmake --build build-ui --parallel 8
+ctest --test-dir build-ui -R nes_sfx --output-on-failure
 ```
 
 Result on 2026-10-22 (build tree `build-verify`, MSVC 14.51, C++20): `nes_sfx` **passed**, 805 checks,

@@ -287,18 +287,18 @@ survivors.
 ```
 # 1. Build (the ISO source and its test are already registered):
 . .\tools\devshell.ps1
-cmake --build build-smd --parallel 8
+cmake --build build-ui --parallel 8
 
 # 2. The FF7 disc-image check (exit 3 if the gitignored FF7PSF/ fixture is absent):
-ctest --test-dir build-smd -R 'ff7_iso|psf_' --output-on-failure
+ctest --test-dir build-ui -R 'ff7_iso|psf_' --output-on-failure
 
 # 3. Point the reader at any image without the app (probe + scan + decode every row):
-build-smd\tests\ff7_iso.exe --iso <path>
+build-ui\tests\ff7_iso.exe --iso <path>
 
 # 4. Build a synthetic FF7 disc from FF7PSF/ and exercise the SHIPPING app on it:
 python tools/make_ff7_test_iso.py scratch/lead/ff7-synthetic.iso --raw-bin
-build-smd\ui\akseq-qt.exe --iso scratch\lead\ff7-synthetic.iso --exit-after 2500
-build-smd\ui\akseq-qt.exe --iso scratch\lead\ff7-synthetic.iso --iso-sfx 0 --exit-after 2500
+build-ui\ui\akseq-qt.exe --iso scratch\lead\ff7-synthetic.iso --exit-after 2500
+build-ui\ui\akseq-qt.exe --iso scratch\lead\ff7-synthetic.iso --iso-sfx 0 --exit-after 2500
 ```
 
 `tools/make_ff7_test_iso.py` is **test-only** and documented as such: it writes exactly the output path

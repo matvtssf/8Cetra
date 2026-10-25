@@ -1,7 +1,7 @@
 # 98 — PSX input → Final Fantasy IX AKAO VERSION_3_2: conversion-feasibility and mapping specification
 
-**Status:** research and specification only. Nothing in `core/`, `ui/`, `tests/`, `app/`, CMake or any
-fixture was changed by this round; every measurement is in `scratch/psxresearch/ff9map/`.
+**Status:** **specification written 2026-10-19/20; implemented and shipped 2026-10-20 — see §10 and docs/107.**
+The header above is the round's own draft state; this document is kept as the mapping specification of record.
 
 **Question this document answers.** The user's chosen default output target is the **FF9 AKAO
 `VERSION_3_2` driver** (`config::MusicDriver{"ff9", V3_2, ...}`, `core/include/akseq/config/driver.h:304`;

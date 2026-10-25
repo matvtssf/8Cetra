@@ -1,8 +1,9 @@
 # 09 — The editor interface
 
-**Status: specified, not built.** This document is the agreed design for the editing surface. It
-supersedes the single-piano-roll view in `app/main.cpp`, which was a deliberate first cut to get
-something real in front of the user and is not the target.
+**Status: design of record (2026-10-04). The editing surface is BUILT** — U1–U7 were completed and verified in
+this document's later sections, and later rounds added the hex view (docs/89), volume/effect lanes (docs/91,
+93) and the effect tabs (docs/114–116). What follows is the agreed design, kept as the specification the UI is
+measured against.
 
 The specification in §9.3–§9.8 is the user's, recorded as given. §9.9 onward is what the format and
 the existing code say about how to build it, with the measurements that back each claim.

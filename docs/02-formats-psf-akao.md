@@ -971,9 +971,8 @@ Channel-4 DMA, readable I/O registers, VBlank and the sampling instrumentation a
 verified individually. The driver still stalls at `0x800294AC`, with its `SPU:T/O [wait (dmaf
 clear/W)]` message still firing, so the transfer completion path is still not satisfied.
 
-Next: trace the `dmaf` wait specifically. It is not a poll of any I/O address (only 3 distinct I/O
-reads occur, each once) and it is not SPUSTAT (never read), so it is polling memory — and the
-hot-PC method above is how to find which address.
+**Answered below** — the wait is served by the driver's own IRQ handler table (the DMA handler at
+`0x8003D948`); see the next section.
 
 #### The interrupt architecture, fully traced — and the cause of the stall
 

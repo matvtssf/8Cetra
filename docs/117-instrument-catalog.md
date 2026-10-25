@@ -120,6 +120,10 @@ startup, before any song is opened; no locking is provided or needed for that co
 
 ## 117.6 Verification
 
+**Measured 2026-10-21 in `build-catalog` (a session tree deleted on 2026-10-25); re-run in `build-ui`:**
+`cmake --build build-ui --parallel`, `ctest --test-dir build-ui -R gate_instrument_catalog`, and
+`tools/package_dist.ps1 -BuildDir build-ui`. The record below is the round's own measurement.
+
 * `build-catalog` configured against Qt 6.12.0; full build zero warnings in `ui/`.
 * `ctest --test-dir build-catalog` — every test, including `gate_instrument_catalog`.
 * The packaged build: `tools/package_dist.ps1 -BuildDir build-catalog` (the canonical `build-ui` link was

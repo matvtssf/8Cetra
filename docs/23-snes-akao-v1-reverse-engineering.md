@@ -1,6 +1,7 @@
 # SNES AKAO V1 (Final Fantasy IV / Final Fantasy II) Reverse Engineering & Roadmap
 
-**Status:** Reverse engineering in progress. Phase 1 active.
+**Status: research complete; FF4 (AKAO SNES V1) input and SPC output shipped** — see docs/24 (reference),
+docs/87 (SPC output) and docs/90 (convert/sample manifest). The round this document opened is closed.
 **Target Systems:** Final Fantasy IV (SFC 1.0/1.1), Final Fantasy II (SNES 1.0/1.1), extensible to FF5 (AKAO V3) and FF6 (AKAO V4).
 
 ---

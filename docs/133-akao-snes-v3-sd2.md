@@ -1,7 +1,8 @@
 # 133 — AKAO SNES V3-SD2: Seiken Densetsu 2 (Secret of Mana) input
 
-Round date: 2026-10-23. Status: **Phase B implemented** (commit `1257c10`); Phase C (native `sd2`
-output writer) pending. Input prompt: `scratch/sd2/akao-v3-sd2-input-prompt.md`.
+Round date: 2026-10-23. Status: **Phase B implemented** (commit `1257c10`); **Phase C step 1 (verbatim-first
+native `sd2` writer) landed 2026-10-24 — see §5.1**; the full edited-song sequence re-encoder remains the
+follow-up. Input prompt: `scratch/sd2/akao-v3-sd2-input-prompt.md`.
 
 ## 1. Why
 

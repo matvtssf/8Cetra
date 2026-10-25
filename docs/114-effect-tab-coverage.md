@@ -368,8 +368,7 @@ it.
 
 ## 6. Recommended next tabs
 
-1. **Ship the ADSR tab (in flight).** Nothing in this audit changes its scope, and no other tab is
-   needed now.
+1. ~~Ship the ADSR tab.~~ **Shipped 2026-10-20 — docs/115, docs/116.** No other tab was needed at the time.
 2. **Next increment, optional: a Tuning annotation in the Pitch tab.** Show the `0xD8`/`0xD9` state as a
    read-only annotation band or typed node beside the slide/portamento nodes: the model and Player already
    carry it, the counts are real (FF8 213, Sony 1,013, FF7 42, FF6 3), and docs/93 §7 already reserved a

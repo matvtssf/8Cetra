@@ -17,7 +17,8 @@ it, and the two directions are the same table of token spellings read backwards.
 
 ## 1. MML is an OUTPUT format here, not a container
 
-`docs/13` §16.1: **AKAO VERSION_1_0 has no MML in the file at all** — the format is binary, `0x00-0x99`
+**AKAO VERSION_1_0 has no MML in the file at all** (format documented in docs/02; the old `docs/13` reference was
+never written) — the format is binary, `0x00-0x99`
 note bytes and `0xA0-0xFF` opcodes. A song can never be *read* as MML; the text is generated from the
 decoded model and edited as a view of it. That is why the MML tab was added empty and why this work is
 a renderer plus a parser rather than an importer.

@@ -120,7 +120,8 @@ ROM sets; **1,829 checks, 0 failures** at the time of writing):
 
 The rest of the suite is unaffected: the SNES→SNES export tests still round-trip their operands (a flagged
 NCK writes the same `$CF`/`$DF`/`$DD` operand a bare one wrote; only the model encoding changed), and
-`ctest` is 150/150.
+`ctest` was 150/150 at this round (2026-10-22); the registered count has since grown (173 on 2026-10-25) —
+`ctest -N` is the contract.
 
 ## 128.7 Not claimed / limits
 

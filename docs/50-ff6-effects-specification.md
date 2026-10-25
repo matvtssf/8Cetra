@@ -182,7 +182,7 @@ from reading the wrong register. The table above is the corrected derivation.)*
 ### 2.1a The measured LFO rate law (2026-10-13)
 
 > **[M] 2026-10-19: THIS SECTION'S `increment -> Hz` READING IS SUPERSEDED, AND SO IS THE `.4847 Hz`
-> POINT.** A frame-stamped measurement of the unmodified cartridge driver (docs/82-ff6-lfo-oracle.md
+> POINT.** A frame-stamped measurement of the unmodified cartridge driver (docs/82-lfo-oracle.md
 > §3.1, 43 traces, fixtures on `FF6SNES/316 The Prelude.spc`) shows the frequency is set by `$C9`
 > operand 2 ALONE: **`f = 102.63 / op2` Hz**, independent of operand 3 and of tempo (5.7048/5.7041/5.6981
 > Hz at tempo operands 46/70/140; 25.67/12.83/5.705/2.15 Hz at op2 = 4/8/18/48). The `$F7C0` increment

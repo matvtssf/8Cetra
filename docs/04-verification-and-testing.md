@@ -103,6 +103,10 @@ what G2 then formalizes.
 - A **manifest** of expected file names and content hashes, committed, so the harness can verify
   the user's fixture set is the expected one without containing it
 
+**Updated 2026-10-25:** fixtures now live in per-game sets (`FF7PSF/`, `FF123NES/`, `FF4SNES/`, `FF5SNES/`,
+`FF6SNES/`, `FF9PSF/`, `FFXPS2/`, …); `testdata/` and its README are retired, and `tests/goldens/` is generated
+locally on demand (`.gitignore` ignores it).
+
 Testing that cannot run without fixtures must **skip loudly**, not silently pass. A skipped
 round-trip test that reports success is the most dangerous artifact this project could produce.
 

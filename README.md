@@ -14,19 +14,26 @@ samples, and exports the edited result as a valid PSF — or as a WAV.
 The defining constraint is **fidelity**: editing happens on a model that re-encodes to the
 original bytes exactly, so an untouched song round-trips byte-for-byte.
 
+## Download
+
+**8Cetra 0.8.0** (released 2026-10-25). Get `8Cetra-0.8.0-win64.zip` from `dist/` (or the release page),
+verify it with the sibling `.sha256`, unzip and run `8Cetra.exe`. Portable — no installer; the binary is
+unsigned, so Windows shows one SmartScreen warning. Release notes: `docs/releases/0.8.0.md`; self-update:
+Help ▸ Check for Updates (docs/146).
+
 ## What works
 
-This is a working desktop application, not a prototype. Verified against all 90 FF7 songs
-(96,411 notes, 245,107 events, 0 unmodelled), with the SNES, NES and FF8/FF9 imports covered by
-their own gate suites:
+This is a working desktop application, not a prototype. It reads every format below and is verified by the
+gate suite this tree ships (see `docs/STATE.md`): all 90 FF7 songs plus the SNES, NES, PS1, PS2, NDS and
+tracker formats listed.
 
 | | |
 |---|---|
-| **Read** | PSF1 container, `_lib` chain, overlay flattening, AKAO decode (PSX VERSION_1_0/3_1/3_2, SNES V1/V3/V4, NES FF1–FF3), byte-exact round-trip |
-| **Import** | FF4–FF6 from an SNES ROM or `.spc`, FF1–FF3 from an NES ROM, FF8/FF9 from their PSF sets (early — see below) |
+| **Read** | PSF1 container, `_lib` chain, overlay flattening, AKAO decode (PSX VERSION_1_0/3_1/3_2, SNES V1/V3/V4, NES FF1–FF3), PSF2/SPU2 (FFX), 2SF/SDAT (NDS), SMD/WDS (Xenogears), MIDI, Impulse Tracker, byte-exact round-trip |
+| **Import** | FF4–FF6 from an SNES ROM or `.spc`, FF1–FF3 from an NES ROM, FF8/FF9 from their PSF sets, plus the formats under **Read** |
 | **Play** | Emulated SPU with the real sample bank, per-song tempo map, counted loops, vibrato, tremolo, per-track echo and the sequence's own reverb preset, the file's own `length` and `fade` |
 | **Edit** | Drag a note to change pitch; drag its edge to change duration; transpose a track or the song; insert and delete notes; change the meter; set the tempo; unlimited undo/redo |
-| **Export** | PSF, byte-diffable against the original; WAV, through the same path that playback uses |
+| **Export** | PSF, byte-diffable against the original; SPC (FF4/5/6, RD, N-SPC, CT), PSF2 (FFX), IT module, WAV — through the same path that playback uses |
 | **Interface** | Two-pane arrangement and notation view, transport ribbon, seek ruler, scrollbars, folder picker |
 | **Language** | English and Japanese, complete — switch with F2 |
 | **Settings** | Window geometry, language, code page and last song persist to `%APPDATA%\AkaoSequencer\settings.txt` |
@@ -35,9 +42,8 @@ their own gate suites:
 
 Stated plainly, because a README that oversells is worse than none:
 
-- **FF8 and FF9 import is new and rough.** Their songs decode and play through the same
-  re-synthesiser with one static channel per track, but loop markers, songs with more than
-  24 tracks, and some per-region dynamics are not there yet — see `docs/68` and `docs/76`.
+- **FF8 and FF9 are current, not early.** Dynamic allocation keeps 26- and 27-track songs, and per-region
+  pan/attenuation/reverb are carried — see `docs/68`, `docs/76`, `docs/82`, `docs/86`.
 - **Japanese text input (IME) is not wired up.** The Japanese interface renders correctly; you
   cannot type Japanese into the tempo field.
 - **Custom sample banks remain out of scope.** The app edits sequences; it does not re-lay-out
@@ -91,41 +97,33 @@ catalogue).
 Requires a C++20 compiler and CMake 3.20+. zlib is used from the system if present; otherwise a
 pinned zlib is fetched at configure time.
 
-The desktop application is the **Qt 6 shell** in `ui/`. It needs a Qt 6 kit; point CMake at it:
+The desktop application is the **Qt 6 shell** in `ui/`. It needs a Qt 6 kit. Build it in the canonical tree
+(`build-ui`) from PowerShell; on this machine `tools/devshell.ps1` puts `cl`, `cmake` and `ninja` on PATH
+(never use `vcvars*.bat` or a `.cmd` launcher — AGENTS.md §7):
 
-```sh
-cmake -S . -B build -DCMAKE_PREFIX_PATH=/path/to/Qt/6.12.0/gcc_64
-cmake --build build
+```powershell
+. .\tools\devshell.ps1
+cmake -S . -B build-ui -G Ninja -DCMAKE_BUILD_TYPE=Release `
+      -DCMAKE_PREFIX_PATH=C:/Qt/6.12.0/win64_msvc2022_64
+cmake --build build-ui --parallel
 ```
 
 `ui/CMakeLists.txt` skips itself when no Qt 6 kit is found rather than failing the configure, so a
 machine that only wants to build the core and run the gates still can. The audio backend in
 `app/audio/` is separate from both and is built whenever it is present.
 
-The application is `build/ui/akseq-qt.exe` on Windows and `build/ui/akseq-qt` elsewhere. Start it with
-no arguments — it opens the folder you last used, or `FF7PSF/` the first time — or pass a song file, or
-a folder with `--folder`:
+The application is `build-ui/ui/akseq-qt.exe` on Windows (Qt is deployed beside it by the build); the released
+copy is `dist/8Cetra/8Cetra.exe`. Start it with no arguments — it opens the folder you last used, or `FF7PSF/`
+the first time — or pass a song file, or a folder with `--folder`:
 
-```sh
-build/ui/akseq-qt.exe "D:/games/ff7-psf/101 The Prelude.minipsf"
-build/ui/akseq-qt.exe --folder "D:/games/ff7-psf"
+```powershell
+build-ui/ui/akseq-qt.exe "D:/games/ff7-psf/101 The Prelude.minipsf"
+build-ui/ui/akseq-qt.exe --folder "D:/games/ff7-psf"
 ```
 
-On Windows, `run-cetra.cmd` does the configure, the incremental build and the launch in one step, and
-refuses to launch anything if the build fails. Prefer it to invoking a `build*/` binary by hand: this
-workspace has accumulated several build directories, and a stale executable has already been mistaken
-for a broken fix once.
-
-On Windows, configure from a Visual Studio developer shell so `cl.exe` is on `PATH`. If CMake is
-not on your `PATH` either, it ships with Visual Studio — under
-`Common7/IDE/CommonExtensions/Microsoft/CMake/CMake/bin/cmake.exe` — and `vcvars64.bat` works
-without a developer shell:
-
-```bat
-call "C:\Program Files\Microsoft Visual Studio\18\Community\VC\Auxiliary\Build\vcvars64.bat"
-cmake -S . -B build -G Ninja -DCMAKE_PREFIX_PATH=C:/Qt/6.12.0/msvc2022_64
-cmake --build build
-```
+On Windows use PowerShell, never `run-cetra.cmd` or `vcvars64.bat` (AGENTS.md §7):
+`. .\tools\devshell.ps1` puts the toolchain on PATH, and `cmake --build build-ui --parallel` is the one-tree
+build. The release packages from that tree with `tools/package_dist.ps1 -BuildDir build-ui`.
 
 ### The retired Win32 shell
 
@@ -139,12 +137,12 @@ cmake -S . -B build -DAKSEQ_BUILD_WIN32_SHELL=ON
 
 ### Running the tests
 
-```sh
-cmake --build build --target test
+```powershell
+ctest --test-dir build-ui --output-on-failure
 ```
 
-That form needs only `cmake` on your `PATH`. If `ctest` is available, `ctest --test-dir build
---output-on-failure` is the same thing with per-test output; note that CMake installs `ctest`
+That needs the toolchain from `tools/devshell.ps1` on `PATH`. If `ctest` is available, `ctest --test-dir
+build-ui --output-on-failure` is the same thing with per-test output; note that CMake installs `ctest`
 *beside* `cmake`, so if you are invoking CMake by full path, `ctest` is in that same directory
 and is probably not on your `PATH`.
 
@@ -152,7 +150,7 @@ and is probably not on your `PATH`.
 Both configurations are required to pass: a check that only holds in one of them is not a check.
 
 There is also a smoke test for the application itself, because none of the gates execute it — they
-cover the core, and every bug that lives in `app/` is invisible to them:
+cover the core, and every bug that lives in `ui/` is invisible to them:
 
 ```sh
 pwsh -File tools/smoke_app.ps1

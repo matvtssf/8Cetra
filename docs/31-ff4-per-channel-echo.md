@@ -8,11 +8,9 @@ on it without this document having acted first.
 Task: `task-2` on the team board. Writer: `echo-researcher`. Probes: `scratch/eon_*.py` (this file's
 only other output).
 
-**Numbering collision, recorded rather than hidden:** `docs/archive/28-state-of-the-sequencer-tab.md` already
-exists, so this file makes a second `28-` document. The requested path was
-`docs/28-ff4-per-channel-echo.md` and that is what was written; if the reader prefers one number per
-document, `31-` is free and this file should be renamed — `docs/README.md` already has a note about
-exactly this kind of prefix collision.
+**Numbering (resolved):** written as `docs/28-ff4-per-channel-echo.md` (colliding with
+`docs/archive/28-state-of-the-sequencer-tab.md`), then renamed to `docs/31-…`; no top-level `28-` document
+exists.
 
 **Count correction:** `docs/24` §8 and §1 call it "70 song snapshots". `I:\music work\spc\ff4`
 contains **67** `.spc` files, recursively (measured: `(Get-ChildItem 'I:\music work\spc\ff4' -Recurse

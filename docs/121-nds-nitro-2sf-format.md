@@ -4,7 +4,7 @@
 round's implementation follows; it is a research document, not an implementation record. The only product
 code it describes as landed is the PSF-family container extension of §1.4 (landed earlier in this round)
 and the registry/profile scaffolding of §7.1. Everything in §7 is a **plan**, and §8 is the Lead's
-verification record, deliberately left empty here.
+verification record (filled 2026-10-21, extended with the §8.6–8.9 follow-ups).
 
 **Scope.** The three shipped 2SF sets — *Chrono Trigger DS* (JP), *Final Fantasy III DS* (US) and
 *Final Fantasy IV DS* (US): 71 + 59 + 56 = **186 `.mini2sf` songs** and three `.2sflib` libraries. The

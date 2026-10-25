@@ -1,9 +1,10 @@
 # 09 — Workspace cleanup audit: `C:\AI_Work`, 2026-10-25
 
 **Report + execution record.** The audit itself (10:00–10:45) deleted, moved, renamed, built and launched
-nothing; §1–§11 are that as-found snapshot. The owner approved the recommended plan and **Tier 1 (minus
-`scratch/update/`) was executed from 10:26** — §12 records exactly what was removed, with before/after
-measurements and verification. Tiers 2–3 remain not executed.
+nothing; §1–§11 are that as-found snapshot. The owner approved the recommended plan; **Tier 1 was executed from
+10:26 and the repo-only Tier 2 from 10:38** — §12 records exactly what was removed, with before/after
+measurements and verification. Tier 3 (harness `tmp/`) was declined by the owner, and the outside-repo items
+are out of scope (the workspace is `Akao_Sequencer` only).
 
 - **Date:** 2026-10-25, 10:00–11:05 America/Vancouver.
 - **Scope:** the whole `C:\AI_Work` directory (the repo plus its 19 top-level siblings), as audit 08 did. The
@@ -640,8 +641,8 @@ no ctest/ninja/cmake process; no reparse points in the targets; fixture signatur
 
 **Verified after Tier 2:** fixture signature unchanged (FF7PSF 94 / 745,820,466 B, disc present); zero reparse
 points under `scratch/`; `scratch/ct/samples/brr/001.brr`, the `conv` evidence files and
-`mesen_verify_report.md` intact; `scratch/update` gone; PID 57976 still running; `git status` unchanged (7
-untracked docs images). Nothing outside `C:\AI_Work\Akao_Sequencer` was touched.
+`mesen_verify_report.md` intact; `scratch/update` gone; PID 57976 still running; `git status` unchanged (10
+untracked: 7 docs icon images + the 3 tool scripts). Nothing outside `C:\AI_Work\Akao_Sequencer` was touched.
 
 ---
 

@@ -1,16 +1,34 @@
 # STATE — where 8Cetra is right now
 
-**This file is the one-page current state.** Long-form history lives in `docs/` and `docs/archive/`; audit
-findings and their commits live in `docs/audits/07-fix-status.md`. If a document disagrees with this file about
-what is current, this file wins; if it disagrees about a measurement, the measurement's own document wins.
+**The first sections of this file are the current state** (through "Where the audit stands"); everything from
+"Where the output-driver round stands (started 2026-10-18)" down is a dated round log kept as evidence.
+Long-form history lives in `docs/` and `docs/archive/`; the closed 2026-10-17 audit programme is
+`docs/audits/07-fix-status.md`, and today's workspace record is
+`docs/audits/09-workspace-cleanup-audit-2026-10-25.md` §12. If a document disagrees with this file about what is
+current, this file wins; if it disagrees about a measurement, the measurement's own document wins.
 
-Snapshot: 2026-10-24. The audit-fix programme remains current (`docs/audits/00-*.md` … `07-fix-status.md`).
-This week's input-family rounds: **SD2 (Seiken Densetsu 2, AKAO SNES V3-SD2)** lands, plays and
-defaults to the `sd2` target (docs/133, commits `1257c10`/`38c1172`); the **SuzukiSnes** family
-(SD3 / SMRPG, docs/134) is landing in the same week. Native `sd2`/`sd3`/`smrpg` output writers are
-Phase C follow-ups, registered as pending stubs so those games never default to ff7. **FFX / PS2-SPU2
-(docs/122's P0–P5) is executed: docs/144 is the implementation record; the round section is at the end
-of this file.**
+Snapshot: **2026-10-25** (after the workspace cleanup; `git log` is authoritative for the commit). **v0.8.0 is
+released** (tag `bd9cc1b`; notes `docs/releases/0.8.0.md`; artifacts in `dist/`). The 2026-10-17 audit-fix
+programme is **closed out**. The owner's instruction of 2026-10-25: **all feature rounds are closed — bug
+squashing only.**
+Closed before the release: **SD2** (docs/133) and the **SuzukiSnes** family SD3/SMRPG (docs/134) land and play
+(native `sd2`/`sd3`/`smrpg` writers remain Phase-C stubs, so those games never default to ff7), and
+**FFX / PS2-SPU2** is executed (docs/144; round section at the end of this file). Nothing below is a work plan.
+
+## Released — 0.8.0 (2026-10-25)
+
+Tag `v0.8.0` = commit `bd9cc1b`; release notes `docs/releases/0.8.0.md`. Artifacts: the portable folder
+`dist/8Cetra/` (the app is `8Cetra.exe`, renamed from `akseq-qt.exe`) and `dist/8Cetra-0.8.0-win64.zip` +
+`.sha256`; the dev package is `dist/8Cetra-bd9cc1b-win64.zip`. The binary is **unsigned** (one SmartScreen
+warning) and there is **no installer** (portable folder). **Caveat:** `tools/package_dist.ps1` prunes every
+older `8Cetra-*.zip`, including the release asset — copy it out before the next packaging run (audit 09
+§3.1). Self-update: docs/146. Test registration at this snapshot: **173** in `build-ui` (`ctest -N`; a static
+registration count, not a ctest run — `nes_volume`/`nes_notes` SKIP while `FF123NES/` is absent, and a skip is
+not a pass).
+
+Build-tree names other than `build-ui` in the log below (`build-lead`, `build-ctdrv`, `build-crash`,
+`build-verify`, `build-mcp`, `build-check`) were session trees deleted on 2026-10-25 (audit 09 §12) — history,
+not paths to use.
 
 ## What the product is
 
@@ -47,15 +65,19 @@ unlock the link — report the `LNK1104` instead (AGENTS.md §7, §9).
 
 ## Where the audit stands
 
-`docs/audits/07-fix-status.md` is authoritative for counts and commit hashes. As of the snapshot:
+`git log` is authoritative for commits; `docs/audits/09-workspace-cleanup-audit-2026-10-25.md` §12 for the
+workspace record. `07-fix-status.md` is the closed-out tracker for the 2026-10-17 audit round — every count in
+it is that round's. As of this snapshot:
 
 - Core findings: **all closed** (CORE-01…20; CORE-11's generated table now lives behind one data `.cpp`).
-- UI: every finding closed except the off-thread half of **UI-04** (the key-off render no longer holds the
-  audio mutex; it still runs on the GUI thread).
+- UI: every finding closed, **UI-04's off-thread half included** (`f48db1c`) — the key-off render no longer
+  holds the audio mutex.
 - Tests/tools/build: the verification-honesty findings, packaging order, Qt-kit guard and repo hazards are
   closed; the remaining items are LOW/hygiene or deletion-only.
-- Cleanup executed: ~5.6 GB reclaimed (dist rotation to newest, stale build trees, root `.obj`, quarantined
-  root audio, archived docs). `scratch/` is retained because its large traces are cited evidence.
+- Cleanup executed twice — 2026-10-17 (~5.6 GB) and **2026-10-25 (audit 09: +11.41 GiB free; repo 14,928.8 MiB
+  / 41,237 files; one build tree; zero linked worktrees; zero junctions under `scratch/`)**. `scratch/` is
+  retained as evidence (~13.1 GiB) but is pruned by class — do not cite a scratch path as durable; audit 09
+  §12 records exactly what was removed.
 
 ## Where the output-driver round stands (started 2026-10-18)
 
@@ -237,9 +259,9 @@ automatic headless target-bank binding remains off after it stalled even without
 (interactive Change/load offer remains); imported-sample BRR transcode into the exported ARAM is still staged;
 no emulator launched.
 
-## Verification bar
+## 2026-10-19 report (999 demo + Final Battle re-export; docs/88 §10, commit 852732c)
 
-**2026-10-19 report (999 demo + Final Battle re-export; docs/88 §10, commit 852732c).** Two fixes. (1) The SNES export path did not bake a foreign model for the target (playback did), so a converted FF7 999 export lost its drums; OutputRequest::sourceDriverId + baking in ncodeSnesSnapshot (with a target bank built from the supplied snapshot when the caller's bank has no percussion rows) makes ff4/ff5/ff6 exports report aked the model ... 125 drum hit(s) as notes and write them into the 65,920-byte .spc; driver_fit gates the writer path. (2) The FF4 writer refused songs larger than the supplied base's 4,080-byte song region (out of memory after a few edits); it now fills that region and spills track streams into free ARAM spans computed from the base's own DSP directory and BRR END flags, leaving every sample/driver byte identical - new fixture-free test f4_free_space proves a long song exports with 13 samples byte-identical and 1,440 notes re-decoding. Open: bug 2 (FF7->FF4 Convert performing an arrangement) needs the observable named by the user; the ARAM pane's 96KiB reading on an FF4 import is the PSX-ADPCM playback bank, not the writer, and should quote the song's original BRR bytes next. Full-tree packaging was blocked by another agent's in-flight hex-viewer files in the shared tree; this commit was verified in a clean worktree at HEAD.
+**Two fixes. (1) The SNES export path did not bake a foreign model for the target (playback did), so a converted FF7 999 export lost its drums; OutputRequest::sourceDriverId + baking in ncodeSnesSnapshot (with a target bank built from the supplied snapshot when the caller's bank has no percussion rows) makes ff4/ff5/ff6 exports report aked the model ... 125 drum hit(s) as notes and write them into the 65,920-byte .spc; driver_fit gates the writer path. (2) The FF4 writer refused songs larger than the supplied base's 4,080-byte song region (out of memory after a few edits); it now fills that region and spills track streams into free ARAM spans computed from the base's own DSP directory and BRR END flags, leaving every sample/driver byte identical - new fixture-free test f4_free_space proves a long song exports with 13 samples byte-identical and 1,440 notes re-decoding. Open: bug 2 (FF7->FF4 Convert performing an arrangement) needs the observable named by the user; the ARAM pane's 96KiB reading on an FF4 import is the PSX-ADPCM playback bank, not the writer, and should quote the song's original BRR bytes next. Full-tree packaging was blocked by another agent's in-flight hex-viewer files in the shared tree; this commit was verified in a clean worktree at HEAD.
 
 ## The MML tab's hex viewer (2026-10-19, docs/89)
 

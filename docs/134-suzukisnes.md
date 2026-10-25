@@ -1,7 +1,8 @@
 # 134 — SuzukiSnes: Seiken Densetsu 3 and Super Mario RPG `.spc` input
 
-Round date: 2026-10-23. Status: **Phase B implemented** (this round); Phase C (native `sd3` /
-`smrpg` output writers) pending on the stubs docs/133 registered. Format authority: VGMTrans
+Round date: 2026-10-23. Status: **Phase B implemented** (this round); the native `sd3`/`smrpg` writers now
+register and export verbatim-first through the same contract (docs/133 §5.1); the full edited-song re-encoder
+remains the follow-up. Format authority: VGMTrans
 `formats/SuzukiSnes/` (zlib), cited per claim; every detection pattern and address below was
 replayed against the two corpora before it shipped.
 

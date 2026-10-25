@@ -6,7 +6,8 @@ without it and rebuilt panes that contradicted it. It is written down here, in t
 happen again.
 
 **Status: current.** Not a plan, not a proposal — a requirements list. Where a Qt pane disagrees with this
-file, the pane is wrong.
+file, the pane is wrong. **Last revised 2026-10-18;** later rounds supersede details here — flat knobs
+everywhere (docs/145 §2) and the rail hiding when no song is loaded (docs/145, AGENTS.md §8).
 
 ---
 

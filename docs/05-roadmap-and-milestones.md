@@ -126,6 +126,9 @@ dramatically cheaper.
 out new ADPCM in SPU RAM and rewriting instrument pointers. Deferred, and the largest deferred
 feature.
 
+**Executed later (2026-10-25 note):** this §5.6 text is the 2026-10-04 plan, kept as the milestone record.
+SPC import *and* export shipped (docs/87, docs/108), and the sample-bank builders exist (docs/81, 118, 142).
+
 ## 5.7 Standing practice for the whole marathon
 
 - Gates G1–G4, once green, run on every change and are never skipped (§4.11).

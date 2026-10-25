@@ -113,12 +113,13 @@ So, in addition to rule 1:
 Three claims of "it's fixed" in one session were all wrong, for three different reasons. Each is a distinct trap:
 
 - **You tested a different file than the user runs.** Every fix was verified in `build-ui\ui\akseq-qt.exe` while
-  the user was launching `dist\8Cetra\8Cetra.exe` — **19 hours older, with none of the fixes**. Before claiming
-  anything, confirm which binary the user actually runs (`run-cetra.cmd` names the canonical one) and verify
-  against **that**.
+  the user was launching `dist\8Cetra\8Cetra.exe` — **19 hours older, with none of the fixes**. Since v0.8.0 the
+  user runs **`dist\8Cetra\8Cetra.exe`**; `build-ui\ui\akseq-qt.exe` is the development build (`run-cetra.cmd`
+  launches that one). Before claiming anything, confirm which binary the user runs and verify against **that**.
 
-  This includes packaging: `tools/package_dist.ps1` defaults to `-BuildDir build-release`, a tree that can be
-  days stale. Pass `-BuildDir build-ui` explicitly, and repackage when a fix must reach the user.
+  This includes packaging: `tools/package_dist.ps1` now defaults to `-BuildDir build-ui` and refuses a tree whose
+  Qt kit differs from the one it would deploy (audit 07 H-03). Pass `-BuildDir build-ui` explicitly anyway — and
+  remember the run **prunes every older `8Cetra-*.zip`, including a release asset** (copy that out first).
 
 - **The check could not detect the bug.** The zoom persistence was "verified" four times by checks that
   confirmed the value was *saved and read* — never that the pane *drew* at it. A check that passes before and
@@ -153,16 +154,18 @@ So:
 
 ### 6a. Never run recursive searches over the generated-data directories (audit 04 H-02)
 
-`scratch/` is ~3 GB (multi-hundred-MB JSONL traces), `dist/` holds ~2 GB of zips, and `build*/` holds several
-GB of objects. A `Select-String -Recurse`, `rg` or `Get-ChildItem -Recurse` from the repository root reads
-those before it reaches source, which is slow and is how a search for a symbol ends in an emulator trace.
+`scratch/` is ~13 GiB (multi-hundred-MB JSONL traces), `dist/` ~38 MB, and `build-ui/` ~630 MiB of objects (the
+other session build trees were deleted on 2026-10-25). A `Select-String -Recurse`, `rg` or `Get-ChildItem
+-Recurse` from the repository root reads those before it reaches source, which is slow and is how a search for a
+symbol ends in an emulator trace.
 Scope searches to `core/`, `ui/`, `tests/`, `tools/`, `docs/` (or use the glob/grep tools, which take an
 explicit path), and leave `legacy/` alone unless the question is about the retired shell. The repository's
 `.ignore` lists these for tools that honour it. Audit report 00 section 2 records the sizes.
 
 ### 6b. `scratch/` scripts are not product tools (audit 04 S-02)
 
-`scratch/` contains ~73 one-off `patch_*.py` / probe scripts that REWRITE `core/` and `ui/` sources in place.
+`scratch/` contains one-off `patch_*.py` / probe scripts that REWRITE `core/` and `ui/` sources in place (2,092
+uncited loose files were deleted on 2026-10-25; the rule stands for what remains).
 They are untracked, unreviewed, and written for a single measurement; several were used during the audit itself
 and two of them changed a file while a build was running. They are not shipped, not tested, and not safe to run
 against a checkout without reading them first. Never add them to `tools/`, never invoke one as part of a build
@@ -176,11 +179,10 @@ Leave the tree in this state before reporting done:
 
 - zero warnings in `ui/` (the bar is zero-warning, not zero-error — warnings have found real bugs here);
 - `ctest` — **every** test listed by `ctest -N --test-dir build-<tree>` passes, and **every `gate_` test is
-  green**. The count is not the contract and a number written here goes stale: **[measured 2026-10-12 in
-  `build-mcp`: 64 tests, 6 of them `gate_`]** — and it was **62** at the start of that same round, which is the
-  point. The MCP track adds `gate_mcp_transport` plus its helpers on top of that. `ctest -N` is the list; this
-  line is only a snapshot of it, so do not treat a stale count as a reason to skip the suite: run it and read
-  what it says;
+  green**. The count is not the contract and a number written here goes stale: **[last measured 2026-10-25 in
+  `build-ui`: 173 registered tests — a static `add_test` count, not a ctest run; it was 64 in the now-deleted
+  `build-mcp` on 2026-10-12, which is the point]**. `ctest -N` is the list; this line is only a snapshot of it,
+  so do not treat a stale count as a reason to skip the suite: run it and read what it says;
 - every `--selftest-*` flag exits 0;
 - `--ui-strings` resolves in both `en` and `ja`;
 - one build tree (`build-ui`), one `akseq-qt.exe`, no stray processes.
@@ -201,8 +203,8 @@ time."* A MOTW prompt needs a human to click **Run**, so any agent that launches
 user comes back to a modal they did not ask for. Concretely, for the SNES work:
 
 - **Mesen must not be launched windowed, and must not be launched from a downloaded/copied path that carries a
-  Zone.Identifier stream.** `tools/mesen_run.ps1` and `tools/mesen_launch.ps1` are the launchers the FF4 round
-  added; every invocation is a window the user may have to click through.
+  Zone.Identifier stream.** `tools/mesen_launch.ps1` is the launcher (the older `tools/mesen_run.ps1` is gone);
+  every invocation is a window the user may have to click through.
 - If an emulator is genuinely needed for verification, it must run **headless** (the `mesen-mcp` fork's native
   MCP endpoint, no window), from a path already trusted on this machine, and never as a fresh download.
 - **Check before launching**, every time: `Get-Item <exe> -Stream Zone.Identifier` — if that stream exists, the

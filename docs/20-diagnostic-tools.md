@@ -493,7 +493,8 @@ original lib+minipsf pair across all four channels.
 
 `tools\psf_mcp_client.py` is the stdio MCP client the wrapper calls; it can also be used directly
 (`--summary` / `--all`), and it defaults `AKSEQ_SPU_CACHE` to `scratch\verify\psf-cache` so a bare run does
-not try to write into the (often read-only) player checkout.
+not try to write into the (often read-only) player checkout. (The directory is created on demand; the previous
+copy was removed in the 2026-10-25 cleanup.)
 
 ## 20.9 The ordered sequence for validating an FF4 import
 

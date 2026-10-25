@@ -1,7 +1,7 @@
 # 137 — Radical Dreamers: AKAO SNES V4-BSGAME input, native `rd` writer, FF7/PSF conversion
 
-Round date: 2026-10-24. Status: **Phase A research** (this document, being filled by the round's
-workstreams), **Phase B/C/D implementation in progress**, Phase E verification at the end.
+Round date: 2026-10-24. Status: **shipped and verified 2026-10-24** — commits `c71fce3` (core/tests) and
+`b5db112` (UI/docs), both pushed; verification record in §8.
 Input prompt: `scratch/radicaldreamers/rd-input-output-prompt.md` (gitignored scratch copy of the
 user's request). Fixtures: `RDSNES/`, gitignored, never committed.
 

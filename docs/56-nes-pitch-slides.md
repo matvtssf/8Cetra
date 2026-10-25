@@ -236,6 +236,9 @@ pwsh -File tools\build_nes.ps1 -Target nes_slide_diag
 scratch\nes\a2_probe.exe                            # §7.2's filler probe (compile line in the file)
 ```
 
+This is the 2026-10-16 recipe. `build-nes` no longer exists (deleted 2026-10-25); use `build-ui` (all tests
+registered) and keep `tools/build_nes.ps1` only for a core-only tree.
+
 ---
 
 ## 7. The PSF EXPORT: the user's three reports, measured and repaired
