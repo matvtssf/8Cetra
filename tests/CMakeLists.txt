@@ -1741,6 +1741,55 @@ target_compile_definitions(ninspc_spc PRIVATE
 add_test(NAME ninspc_spc COMMAND ninspc_spc)
 set_tests_properties(ninspc_spc PROPERTIES SKIP_RETURN_CODE 3)
 
+# THE N-SPC CARTRIDGE GATES (2026-10-25, docs/132 §9): the user's request "make the N-SPC drivers
+# be able to load music and sound effects from the roms". Three gates, each fixture-gated on the
+# user's own set and each exiting 3 (SKIP) while its reader is in flight, so the suite cannot be
+# green over a feature that does not exist yet.
+#
+# ActRaiser / ActRaiser 2 MUSIC from the cartridge: probe, the fixtures' song table, every song
+# assembled from the ROM alone and decoded, and parity against the fixture snapshot's own decode.
+add_executable(ninspc_actr_rom ninspc_actr_rom.cpp)
+target_link_libraries(ninspc_actr_rom PRIVATE akseq_core)
+target_compile_options(ninspc_actr_rom PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
+target_compile_definitions(ninspc_actr_rom PRIVATE
+  "AKSEQ_ACTRAISER_DIR=\"${CMAKE_SOURCE_DIR}/ActRaiser1and2\"")
+add_test(NAME ninspc_actr_rom COMMAND ninspc_actr_rom)
+set_tests_properties(ninspc_actr_rom PROPERTIES SKIP_RETURN_CODE 3)
+
+# Super Mario World SOUND EFFECTS from the cartridge: both sequence sets, walked lengths, every
+# effect assembled and decoded, the music list's invariance, and the foreign-image refusal.
+add_executable(ninspc_smw_sfx ninspc_smw_sfx.cpp)
+target_link_libraries(ninspc_smw_sfx PRIVATE akseq_core)
+target_compile_options(ninspc_smw_sfx PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
+target_compile_definitions(ninspc_smw_sfx PRIVATE
+  "AKSEQ_SMW_ROM=\"${CMAKE_SOURCE_DIR}/SMW/Super Mario World (USA).sfc\"")
+add_test(NAME ninspc_smw_sfx COMMAND ninspc_smw_sfx)
+set_tests_properties(ninspc_smw_sfx PROPERTIES SKIP_RETURN_CODE 3)
+
+# ActRaiser / ActRaiser 2 SOUND EFFECTS from the cartridge: each image's own collection, walked
+# lengths, every effect assembled and decoded, and the truncated-image refusal.
+add_executable(ninspc_actr_sfx ninspc_actr_sfx.cpp)
+target_link_libraries(ninspc_actr_sfx PRIVATE akseq_core)
+target_compile_options(ninspc_actr_sfx PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
+target_compile_definitions(ninspc_actr_sfx PRIVATE
+  "AKSEQ_ACTRAISER_DIR=\"${CMAKE_SOURCE_DIR}/ActRaiser1and2\"")
+add_test(NAME ninspc_actr_sfx COMMAND ninspc_actr_sfx)
+set_tests_properties(ninspc_actr_sfx PROPERTIES SKIP_RETURN_CODE 3)
+
+# THE N-SPC CARTRIDGE FAÇADE GATE: the user's request as one acceptance test — probe each of the
+# three cartridges through the ONE surface the shell calls, list its music and sound effects, build
+# and decode EVERY row from the cartridge alone, and prove the music list is invariant to the effect
+# reader. The per-family gates above test the readers; this tests that the application's view of them
+# is coherent, which is where a row index or a game identification can disagree with a family.
+add_executable(ninspc_cart ninspc_cart.cpp)
+target_link_libraries(ninspc_cart PRIVATE akseq_core)
+target_compile_options(ninspc_cart PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
+target_compile_definitions(ninspc_cart PRIVATE
+  "AKSEQ_ACTRAISER_DIR=\"${CMAKE_SOURCE_DIR}/ActRaiser1and2\""
+  "AKSEQ_SMW_ROM=\"${CMAKE_SOURCE_DIR}/SMW/Super Mario World (USA).sfc\"")
+add_test(NAME ninspc_cart COMMAND ninspc_cart)
+set_tests_properties(ninspc_cart PROPERTIES SKIP_RETURN_CODE 3)
+
 # FF7 ON A DISC IMAGE (2026-10-22, docs/124): ISO9660 (2048- and raw-2352 forms), FF7 identification from the
 # disc's own SOUND/INSTR content, AKAO discovery/dedupe/title parity, decode parity against FF7PSF/, and the
 # playback image whose 0x801d0000 slot + INSTR tables make `AkaoBank::find` work. Builds its own synthetic

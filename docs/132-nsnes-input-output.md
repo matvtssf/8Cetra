@@ -1,6 +1,13 @@
 # 132 — N-SPC (NinSnes) input and output drivers: ActRaiser, ActRaiser 2, Super Mario World
 
 Status: research verified against fixtures 2026-10-22; implementation landed the same round.
+**2026-10-25: the CARTRIDGE round (§9 rewritten)** — music and sound effects now load from all
+three `.sfc` images (ActRaiser, ActRaiser 2, Super Mario World) through one façade
+(`ninspc_cart.h`) and the one `.spc` decode path; 19/19 + 15/15 + 36/36 songs and 39/39 + 39/39 +
+92/92 effects build and decode from the cartridges, and the application path is verified headless.
+Music FIDELITY is not claimed: the user's 2026-10-25 report ("ActRaiser music and SMW music is
+bad") is deferred to their own audit — the loaders reproduce the cartridge uploads byte-for-byte,
+so the open pitch/drum laws of §2.5/§8 are where that audit should look.
 Fixtures: `ActRaiser1and2/1/*.spc` (19 ActRaiser songs + the USA ROM), `ActRaiser1and2/2/*.spc`
 (15 ActRaiser 2 songs + the USA ROM). **No Super Mario World fixture exists** — the `smw` profile is
 implemented from the reference and refuses nothing it cannot prove, but every SMW-shaped claim below
@@ -618,20 +625,55 @@ Not acted on further this round: the shipped bank keeps the §2.5 law and the na
 rows (the best measured behaviour available), and the raw captures above are the starting line
 for the disassembly round that settles it.
 
-## 9. ROM LOADING AND SOUND-EFFECT IMPORT: SMW SHIPPED, THE ASSESSMENT REVISED (2026-10-24)
+## 9. ROM LOADING AND SOUND-EFFECT IMPORT: ALL THREE CARTRIDGES (2026-10-25)
 
 The user's round asked whether N-SPC games can load from the cartridge (`.sfc`) with a song list
-like FF4/FF5/FF6/CT, and whether sound effects can be scanned and imported. The first half is now
-SHIPPED for Super Mario World; the honest revision of the earlier assessment:
+like FF4/FF5/FF6/CT, and whether sound effects can be scanned and imported. Super Mario World's
+**music** shipped in the 2026-10-24 round; this round (2026-10-25) finishes the answer:
 
-### 9.1 THE SMW CARTRIDGE ROUTE (SHIPPED, `ninspc_rom.h/.cpp`)
+> "make the N-SPC drivers be able to load music and sound effects from the roms"
 
-The earlier "harder than FF5" assessment was wrong for SMW in one load-bearing way: **the game's
-uploads are verbatim copies**. Every upload — the driver, the song-list tree, each song's block,
-the shared instrument table, the sample bank — lands in ARAM byte-identical to its ROM source, so
-a song can be decoded from the cartridge by ASSEMBLING the ARAM image the driver would run and
-handing it to the ordinary `.spc` reader. The measured map (stock USA ROM, all derived at open
-time from the image itself, never hardcoded):
+Now shipped: **music from all three cartridges** (ActRaiser, ActRaiser 2 — new; Super Mario World —
+already shipped) and **sound effects from all three cartridges** (all new). The readers and the
+application path are separate files so each game's map is reviewable on its own:
+
+| file | what it reads |
+|---|---|
+| `ninspc_rom.h/.cpp` | SMW music (2026-10-24; unchanged this round) |
+| `ninspc_actr_rom.h/.cpp` | ActRaiser + ActRaiser 2 music (new) |
+| `ninspc_smw_sfx.h/.cpp` | SMW sound effects, both sequence sets (new) |
+| `ninspc_actr_sfx.h/.cpp` | ActRaiser + ActRaiser 2 sound effects (new) |
+| `ninspc_cart.h/.cpp` | the ONE façade the shell calls: probe → list both tabs → build the snapshot |
+
+### 9.1 THE ROUTE, AND WHY IT IS ONE ROUTE
+
+Every N-SPC campaign here uploads its data from the cartridge with **verbatim copies**: the driver,
+the resident blocks, each song's own block(s) and the sample bank land in ARAM byte-identical to
+their ROM source. So a song or an effect is decoded from the cartridge by ASSEMBLING the ARAM image
+the driver would run and handing it to the ordinary `.spc` reader (`decodeNinSpcSpc`) — the SAME
+decode, bank builder, bridge, output target and playback a `.spc` file's song gets. There is no
+second decoder for the ROM route, which is the property that keeps the two containers from drifting.
+
+The shell wiring is one branch: `openRom` asks `probeNinSpcCart`, stores the probe, and fills the
+Music tab from `listNinSpcCartSongs`; the Sound Effects tab comes from `listNinSpcCartSoundEffects`
+through the same `romCatalog()`; `openSnesSong`/`openSnesSoundEffect` build the chosen row's image
+(`buildNinSpcCartSongSpc`/`buildNinSpcCartSfxSpc`) and call `openSpcBytes`, and the Song List's
+preview does the same through `previewSpcBytesCore`. `--snes-effects <dir>` batch-exports every
+effect as a standalone `.spc` and re-reads each one through the ordinary decoder, reporting
+`synthesise-failed`/`decode-failed`/`silent` per row (measured: SMW 92 files + manifest, ActRaiser 39).
+
+**Verification gates** (each fixture-gated, exit 3 = SKIP without the user's set; all green in
+`build-ui`, 2026-10-25): `ninspc_actr_rom`, `ninspc_actr_sfx`, `ninspc_smw_sfx` and the façade gate
+`ninspc_cart`, beside the existing `ninspc_spc`. The façade gate is the user's request as one test:
+each cartridge probes to the right game, its whole music table and effect table build AND decode
+from the ROM alone, the music list is invariant to reading the effects, and a truncated image is
+refused by name. Measured: **19/19 + 15/15 + 36/36 songs** and **39/39 + 39/39 + 92/92 effects**.
+
+### 9.2 SUPER MARIO WORLD MUSIC (shipped 2026-10-24, `ninspc_rom.h/.cpp`)
+
+The earlier "harder than FF5" assessment was wrong for SMW in one load-bearing way: the uploads are
+verbatim. The measured map (stock USA ROM, all derived at open time from the image itself, never
+hardcoded):
 
 | ARAM range | content | how the region is found |
 |---|---|---|
@@ -657,30 +699,189 @@ time from the image itself, never hardcoded):
   live in the upload block at `$12C7` — the game copies them at load time. Without that copy
   every slot's SRCN reads stream bytes and nothing decodes ("none of the instrument slots
   decoded to a playable sample", the first ROM-route run's failure).
-* **The shell route**: `openRom` probes the SMW layout first, lists the 36 songs through the
-  ordinary Song List dialog, and `openSnesSong`/the preview path assemble the chosen song's
-  image into `openSpcBytes`/`previewSpcBytesCore` — the ONE snapshot path, with the ordinary
-  N-SPC decode, bank, same-driver target, bridge and playback. A dump that is not stock (the
-  list tree bytes missing) is refused by name.
-* **Verification**: the `ninspc_spc` gate's `smwrom` phase (fixture-gated on the cartridge):
-  probe, all 36 songs assembled, decoded (notes > 0) and bank-built from the ROM alone.
 
-### 9.2 SOUND EFFECTS: STILL OPEN, NOW WITH THE MEASURED STARTING LINE
+### 9.3 ACTRAISER AND ACTRAISER 2 MUSIC (new, 2026-10-25, `ninspc_actr_rom.h/.cpp`)
 
-SMW's sound effects do NOT use the N-SPC vcmd space — the driver's sound-effect engine has its
-own command set, and no SMW SFX rows are offered (a list that cannot play would be worse than
-none). What this round measured for the future SFX round: the SFX library's ROM region
-(a snapshot captured during SFX-only playback correlates at delta `$6F268` relative to ARAM
-`$1F00`), and the game's own effect-selector lists live inside the list tree (`$1380/$1390/$13A0`
-pointing at the `$1Dxx` effect area). The `$E0` handler's SFX path (§2.1: zero-page `$34`/`$39`)
-and ActRaiser's live echo sweep (§2.6a) show the SFX engine runs in the same ARAM with the same
-instrument tables. The scan-and-import round would decode the SFX program space the way the CT
-SFX round (docs/130) did for AKAO V4: enumerate the SFX program space from the driver's own
-tables, decode each entry's short stream, and land them
-  as resident-SFX rows. That is a self-contained future round; nothing in the current import
-  blocks it.
-* **What the user should use today**: the `.spc` snapshots for songs (all three games decode),
-  and the same-game `.spc` export for edits.
+The Quintet games are better documented than SMW in one respect: **they name their own uploads.** A
+sound is loaded by a descriptor list of `u16 length, u16 ARAM destination, payload` entries ending
+at a zero entry, and this round decoded those lists rather than only correlating fixture pages. The
+measured map (stock USA images; every offset derived at probe time, nothing taken from the file
+name):
+
+* **ActRaiser 1** (LoROM 1 MiB): a sound-id → list table at stock file `0x147E5` (22 entries of
+  3-byte long pointers). Each per-sound list carries five blocks: `$2E48` instrument slots, `$2F00`
+  the note tables, `$1200` the music (playlist `$1202`; "01 Opening" is ROM `0xD1506`, `0x639`
+  bytes), `$2C30` the per-song DIR entries, and `$11FD` the per-song sample-bank END address. The
+  boot list at file `0x11ACD` uploads the driver (`$0400`, len `0xB4D`, source `0x11AD1`) and the
+  resident blocks (`$2E00` instrument head, `$2F00` tables, `$2400` SFX bank, `$2C00` DIR head,
+  `$11FF` = the BGM program base byte, 12).
+* **ActRaiser 2** (LoROM 1.5 MiB): the sound-id pointer table was NOT located (named limit). The
+  per-sound lists were recovered from the music blocks themselves — seven blocks each: `$1248`
+  instrument, `$1300` tables, `$63F1` music (playlist `$63F3`), `$1030` DIR, `$0FFC/$0FFE` sample
+  start/end, `$0FE0` program lookup (the QuintetActR2 resolver's table). Boot list at file `0xD177`
+  uploads the driver (`$0400`, len `0xB73`, source `0xD17B`); `0xE3087` uploads `$1200/$1300/$1400/$1000`.
+* **Per-song sample banks are not in those lists** — a separate loader copies packed `u16 length,
+  BRR payload` chains to the song's DIR-patched addresses. They are taken from the fixture
+  correlation and AUDITED: for all 19 ActRaiser songs the per-list `$11FD` write equals the highest
+  byte the derived per-song blocks occupy (e.g. Opening `$C480`, Ending `$CF54`), every named BRR
+  chain walks to an END block, and the reconstructed uploads are byte-identical to the fixtures'
+  (the only differing instrument/DIR slots are those BEYOND the song's own patch — the previous
+  scene's leftovers — which the reader leaves zeroed; that audit caught and fixed a real defect in
+  ActRaiser's "02 Sky Palast" and "99 Level Up", whose 4-byte DIR + 6-byte instrument patches sit
+  below a page-correlation chunk).
+* **Block boundaries are not page-aligned**: one ARAM page can hold the tail of one upload and the
+  head of another (A1 song 1 ends at `$1838`; A2 music starts at `$63F1`).
+* **The table**: A1 21 shared blocks (23,526 B) + 209 per-song blocks across 19 songs; A2 19 shared
+  (23,538 B) + 201 across 15. Titles are the fixture stems (the soundtrack's own order; the
+  cartridge names no songs), which is provenance, not a ROM fact.
+* **Validation is strict, never a guess**: the probe finds the driver's `$E0` handler by its unique
+  bytes (A1 ARAM `$07DF`/ROM `0x11EB0`, A2 `$0891`/`0xD60C`), rebases the stock table onto the image
+  in hand, then REQUIRES the DIR head (`0x30`) and instrument head (`0x40`) bytes to match,
+  `probeNinSpcSpc` to classify the profile, every listed song's playlist to walk, and every
+  referenced BRR chain to reach its END block. If any listed song fails, the image is refused BY
+  NAME (measured: a flipped DIR start → "…1 of its 19 listed songs do not validate ('01 Opening':
+  the per-song sample directory entry 12 does not walk to a BRR END block)"). `buildNinSpcActrRomSpc`
+  accepts an assembly only if `decodeNinSpcSpc` reads it with notes.
+* **Verification**: the gate compares every ROM-assembled decode against the fixture `.spc` decode
+  (notes, track count, end tick): **ActRaiser 19/19, ActRaiser 2 15/15**, 34/34 total.
+
+### 9.4 SUPER MARIO WORLD SOUND EFFECTS (new, 2026-10-25, `ninspc_smw_sfx.h/.cpp`)
+
+**The layout is resident, and the earlier "starting line" was a misreading — corrected here.** The
+cartridge has ONE verbatim upload block, ROM `$70E46-$718B0` = ARAM `$5570-$5FDA` (all 65 SMW driver
+fixtures carry it byte-identical; only the 4 bytes `$5FDB-$5FDE` are runtime state). It contains:
+
+| ARAM (ROM = ARAM + `$6B8D6`) | content |
+|---|---|
+| `$5570-$561A` | 19 × 9-byte SFX instruments (PITCH `$1000` in all 19; the pitch-base byte is 02-06) |
+| `$561B-$5682` | **SET 2** pointer table, 52 words, ids `$01-$34` |
+| `$5683-$56D6` | **SET 1** pointer table, 42 words, ids `$01-$2A` |
+| `$56D7-$5F45` | 94 effect streams (listed rows point into `$56D7-$5F45`; walked lengths 7-105 B) |
+| `$5F46-$5FDA` | the music instrument table's tail (same bytes the music route copies) |
+
+Measured, so the old anchors are not repeated: the `$1F00`/`$6F268` correlation points INTO this
+block (the block model is the truth); the list-tree words at ARAM `$1380/$1390/$13A0` → `$1Dxx` are
+MUSIC — entries 10-13 of the per-level song table at `$1360`, whose streams live in the per-song
+upload region — not effect selectors. The driver code is the authority for the tables and the
+player chain (SET 1 handler `$06AE` → player `$071A`; SET 2 handler `$0816` → player `$087D`; both
+index 16-bit tables at the bases above; `$DA` finds the 9-byte records at `$5570` via `Y=9`/`MUL`).
+
+* **The id space is the cartridge's tables, not the CPUIO ports' 7/8 bits**: SET 1 `$01-$2A`,
+  SET 2 `$01-$34` — 94 rows, 92 populated. Excluded, by name: SET 1 `$22` (points at a lone `$00`
+  — the constants' `SFX_RUMBLINGOFF`) and SET 1 `$24` (the disassembly's documented "unused SFX
+  that doesn't actually exist"). Duplicate ids are real rows (SET1 `$12=$11`, `$22=$24` shared
+  silent, SET2 `$0D=$0C`, `$10=$09`). The docs' "channel 5/7" are 1-based voices 4/6 (the driver
+  writes DSP `$40`/`$60`); CPUIO1's hard-coded jump/two-note effects have no id table and so are
+  not listable rows.
+* **The streams are the Earlier MUSIC dialect's siblings**, headerless and one-channel, so the
+  reader translates each into the music dialect and writes a one-track synthetic song into a
+  music snapshot (`buildNinSpcSmwRomSpc`'s output, cached). The translation table, measured over
+  the 94 rows (408 durations, 570 note bytes, 60 `$DD`, 35 `$EB`, 1 retrigger, 2 `$FF` endings,
+  23 noise-form `$DA`, 0 percussion): `$00`→`$00`; `$01-$7F` duration + its 0-2 volume bytes →
+  duration + `$70|velocity` NoteParam (rate index 7); notes `$80-$C5`, percussion `$D0-$D9` and
+  `$DA id` pass through (the SFX records are converted into the music table's 5-byte slots: SRCN,
+  ADSR1, ADSR2, GAIN, pitch-base are the same fields, PITCH `$1000` = identity); `$C6-$CF` retrigger
+  → the previous note again; `$DD xx yy zz aa` → note `xx` + music `$DD yy zz aa`; `$EB` 1:1;
+  `$FF` ends the stream after one pass.
+* **Approximations, all counted**: volume → velocity through the Earlier 16-entry ladder (nearest
+  to 2×max(VOL_L,VOL_R); the dialect's ceiling is 89/127, so full-scale effects top out there);
+  L/R imbalance → one `$DB` pan when off-centre, nothing when centred; 2 looping rows (SET1 `$21`,
+  SET2 `$11`) play once (the dialect cannot jump from inside a track); the **23 SET 2 noise-form
+  `$DA` instruments cannot address the S-DSP noise generator** through the music dialect (no
+  FLG/noise vcmd), so they play the named record's BRR sample at the stream's pitch instead of
+  noise; the `$DD` starting note is emitted as a note before the music `$DD`. No id failed and no
+  other drops.
+* **Verification**: the gate (92 listed, 92/92 built and decoded with notes) plus an independent
+  cross-check against the `IsoFrieze/SMWDisX` disassembly: its `SFXPtrs1DF9` (42 dw), `SFXPtrs1DFC`
+  (52 dw), `SFXDSPSettings` (19 records) and the effect block match the ROM bytes, and of its 90
+  extracted effect files 86 are byte-identical to this reader's streams (3 are extraction
+  prefixes, 1 spans more than its row, 0 contradictions; the 4 missing are the duplicate ids).
+
+### 9.5 ACTRAISER AND ACTRAISER 2 SOUND EFFECTS (new, 2026-10-25, `ninspc_actr_sfx.h/.cpp`)
+
+Both Quintet games have a **resident sound-effect bank**, uploaded by the same
+`[u16 length][u16 ARAM destination][payload]` script as the music:
+
+| | bank | ROM source | ARAM | length |
+|---|---|---|---|---|
+| ActRaiser 1 | boot-resident | `0x032C6C` | `$2400` | `0x068B` |
+| ActRaiser 2 | boot-resident | `0x0E30F3` | `$1400` | `0x06FE` |
+
+* **Table semantics**: word *i* at the bank base is effect *i*'s stream address. Word 0 is a
+  HEADER pointing at the table itself (`base+2`), not an effect — A2's header walk reaches a lone
+  `$FF`, A1's walks through the table and ends inside effect 1's stream. Entries **1..39 are all
+  real** in BOTH games: each walks to `$00` under the Standard vcmd widths and carries 1-96 notes.
+  ActRaiser 1's start routine clamps ids `>= 39` (`cmp a,#$4E`), ActRaiser 2's does not; the reader
+  lists the driver's table indexes 1..39.
+* **The streams are literally the Standard music dialect** (`$FA/$E0/$E7/$ED`, duration + note
+  param, notes, tie, rest) — the ORDINARY decoder reads them, so there is no translation step
+  because none is needed. No stream contains `$EF`, so the walked ROM lengths are authoritative.
+* **The SFX program path is proved from the driver, not assumed**: the `$E0` handler's SFX branch
+  (`$34 != 0`) skips ActRaiser 1's BGM base `[$11FF]` and ActRaiser 2's `$0FE0` lookup; over all 39
+  effects per game the `$E0` programs are 0..11 and NO effect uses percussion notes. The synthetic
+  snapshot therefore carries the measured SFX-path state (`$34=$FF`, `$39=0`, `$5F=0`, `$11FF=0` on
+  A1; an identity `$0FE0` window below the DIR page on A2, covering programs < `$20` — measured max
+  is 11). Zero approximations on the stock data.
+* **The sample bank is rebuilt without hardcoded ROM offsets**: the boot DIR block gives 12 sample
+  starts/loops; the BRR record chain is found by matching the DIR start deltas (A1 ROM `0x040000`,
+  A2 ROM `0x0B8000`), and the sample-ORDER table is the UNIQUE 12-byte window whose record lengths
+  match every delta — ActRaiser 1 `[0,1,2,3,4,5,6,7,8,14,9,10]` at ROM `0x033333` (a naive
+  in-order copy is WRONG for sample 9), ActRaiser 2 `[0..11]` at ROM `0x0E382A`. Replaying that
+  order reproduces each fixture's resident sample bank BYTE FOR BYTE.
+* **Verification**: 39/39 effects per game assemble and decode with notes; beyond the gate, all 78
+  images decode with the cartridge's exact note count, `buildNinSpcBankForImport` yields A1 42
+  articulations/91,552 sample bytes and A2 46/95,584, every effect's 12 named programs reach a
+  playable banked row, and `ninspcToAkao` bridges all notes 1:1. Index 0 and 40 and the wrong
+  profile are refused with named reasons. Banking note: the extra 8/12 rows the bank reports are
+  unreachable junk the game's OWN ARAM layout produces (the instrument-table page crosses the
+  sample bank at `$3000`/`$1400`; the music snapshot route has the same overlap) — the effects name
+  only rows 0..11.
+
+### 9.6 THE APPLICATION PATH, MEASURED ON THE SHIPPED ROUTE
+
+Headless, through the same functions a user's clicks call (`--rom`/`--snes-song`/`--snes-sfx`/
+`--report` and `--snes-effects`; the user's own `akseq-qt.exe` was running, so the verified binary
+was `akseq-verify.exe`, linked from the SAME objects):
+
+* `--rom "ActRaiser (USA).sfc"` → `rom: … (19 song(s))`; `--snes-song 0` → `[ActRaiser (USA)] 01
+  Opening`, **8 tracks / 1224 notes**, session driver `actraiser`, bank 54 articulations / 146,176
+  bytes SPU-ADPCM, ARAM `12K / 64K`.
+* `--rom "ActRaiser 2 (USA).sfc"` → 15 songs; `--snes-song 0` → `01 Title`, 8 tracks / 915 notes,
+  driver `actraiser2`, bank 52 articulations / 155,200 bytes.
+* `--rom "Super Mario World (USA).sfc"` → 36 songs; `--snes-song 6` → `02 Title`, 8 tracks / 7452
+  notes, driver `smw`, N-SPC bank 10 articulations.
+* `--snes-sfx 0` opens a sound effect on both SMW and ActRaiser (the effect loads through
+  `openSpcBytes`, so its bank/bridge/playback are the ordinary ones).
+* `--snes-effects <dir>` writes SMW 92 + `manifest.tsv` and ActRaiser 39 + `manifest.tsv`, every
+  row `reimport=ok`.
+* The Song List pane shows `SNES ROM / 36 songs in collection`, the Music | Sound Effects strip and
+  the driver `SUPER MARIO WORLD (N-SPC)`; screenshots were looked at for the ActRaiser list, a
+  loaded ActRaiser song (piano roll + tempo lane populated) and the SMW pane.
+
+**Music fidelity is NOT claimed by this round, per the user's instruction.** Their report on this
+build: "ActRaiser music and SMW music is bad, but we will fix that later just finish what you're
+doing and then I'll do a full audit with a different LLM". The loaders are not the suspect: they
+reproduce the cartridge's uploads byte-for-byte (34/34 fixture parity for the Quintet songs; the
+`ninspc_spc` gate unchanged for the snapshots), so any wrong sound is in the shared N-SPC
+decode/bank/playback path — the open pitch law (§8) and the drum-slot law (§2.5) are exactly the
+places this document already records as open. That audit is the next round's, by the user's choice.
+
+### 9.7 WHAT IS NOT CLAIMED
+
+* **No effect NAMES.** None of the three cartridges names its sound effects; rows are titled by set
+  and id ("Sound Effect 1:01", "Sound Effect 01"), which is what is actually known.
+* **Audible SFX playback was not verified on an emulator** (no Mesen was launched for this round).
+  Decode, bank and bridge are verified per row; the approximations in §9.4 are counted, not hidden.
+* **ActRaiser 2's sound-id pointer table is not located** (named limit); ActRaiser 2's per-sound
+  blocks were recovered from the music blocks, and its per-song sample-bank LOADER is not decoded
+  (banks derived from the fixture correlation and audited, §9.3).
+* **Stale ARAM regions are not reconstructed**: slots beyond a song's own descriptor patch keep
+  the previous scene's rows in a snapshot and are zeroed here — nothing in the decoded song
+  references them (§9.3).
+* **The DSP register block is a canonical capture** (song 1's, the SMW route's precedent); its DIR
+  byte is the game's own (`$2C`/`$10`), which is what the bank builder reads.
+* **The `.spc` fixtures remain an oracle, not an input**: the app opens the cartridge; the fixtures
+  are used to derive and to verify.
 
 ## 10. THE CROSS-SONG SPILL REPORT: TESTED AT THE APP LEVEL (2026-10-24)
 

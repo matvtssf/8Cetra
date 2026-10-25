@@ -2293,3 +2293,54 @@ ffx writer. `--selftest-songlist-preview` gained a fixture-gated FFX case that m
 and the session flags; run before the fix it failed with the report's own numbers
 (`polyphonic=0 spu2=0 L/R=0.21 FAIL`) and after it passes (`polyphonic=1 spu2=1 L/R=0.70 PASS`), with
 the rest of that suite still green.
+
+## Round 2026-10-25 (later) — the N-SPC CARTRIDGE round: music AND sound effects from the ROMs
+
+**IMPLEMENTED AND VERIFIED.** The user's request: *"make the N-SPC drivers be able to load music and
+sound effects from the roms"*. Delivered as one façade (`ninspc_cart.h/.cpp`) plus three game
+readers — `ninspc_actr_rom` (ActRaiser + ActRaiser 2 music, new), `ninspc_smw_sfx` (Super Mario
+World effects, new), `ninspc_actr_sfx` (both Quintet games' effects, new) — with Super Mario World's
+2026-10-24 music route (`ninspc_rom`) folded into the same shell branch. Every row is assembled from
+the cartridge into the ARAM image the driver would run and decoded through the ONE `.spc` path, so
+the ROM route and a `.spc` snapshot share decode, bank, bridge, output target and playback by
+construction. docs/132 §9 is rewritten as the measured record (schemas for each game, the corrected
+SMW SFX layout, every approximation counted).
+
+Measured: **19/19 ActRaiser + 15/15 ActRaiser 2 + 36/36 Super Mario World songs** and **39/39 +
+39/39 + 92/92 sound effects** build and decode from the `.sfc` images alone. The ActRaiser music
+gate compares every decode against the fixture snapshot (notes/tracks/endTick): 34/34. `docs/132`
+§9.4 records the SMW SFX block (ROM `$70E46` = ARAM `$5570`, 19 nine-byte instruments, SET1 42 ids
+/ SET2 52 ids, 94 streams, 92 rows; SET1 `$22`/`$24` excluded by name) and the correction that the
+old `$1380/$1390/$13A0 → $1Dxx` words are per-level MUSIC, not effect selectors. §9.5 records the
+Quintet resident banks (A1 ROM `$32C6C` → ARAM `$2400`; A2 ROM `$E30F3` → ARAM `$1400`), the
+`word 0 = header` table rule, the driver-proved SFX program path (A1 skips the `$11FF` BGM base, A2
+skips the `$0FE0` lookup; programs 0..11 only) and the sample-ORDER tables (A1 `[0..8,14,9,10]` at
+ROM `$33333`, A2 `[0..11]` at ROM `$E382A`; a naive in-order copy is wrong for A1 sample 9).
+
+**Shell path verified on the shipped route** (the user's `akseq-qt.exe` held the canonical link, so
+the verified binary is `akseq-verify.exe` linked from the same objects): `--rom` lists 19/15/36
+songs; `--snes-song 0` opens ActRaiser "01 Opening" (8 tracks / 1224 notes, driver `actraiser`, bank
+54 articulations / 146,176 B SPU-ADPCM), ActRaiser 2 "01 Title" (8 / 915, 52 / 155,200 B) and SMW
+"02 Title" (8 / 7452); `--snes-sfx 0` opens an effect on SMW and ActRaiser (through `openSpcBytes`,
+so bank/bridge/playback are the ordinary ones); `--snes-effects <dir>` wrote SMW 92 + manifest and
+ActRaiser 39 + manifest, every row `reimport=ok`. The Sound Effects tab is fed by the same
+`romCatalog()`; screenshots were looked at (ActRaiser list, loaded song with tempo lane, SMW pane,
+SMW and ActRaiser effects opened — status bar reads `Sound Effect 1:01`, 8 tracks / 1 note and
+`Sound Effect 06`, 8 tracks / 20 notes).
+
+**Verification bar for this round:** full Release build (only the expected `LNK1104` for the running
+`akseq-qt.exe`; no warnings), `ctest` **179/179 passed** (the four new gates `ninspc_actr_rom`,
+`ninspc_smw_sfx`, `ninspc_actr_sfx`, `ninspc_cart` included, beside the existing `ninspc_spc`),
+`selftests_all` **16 run, 0 failed, 0 skipped** against `akseq-verify.exe`, `--ui-strings` en+ja
+resolved.
+
+**NOT CLAIMED — the user's audit is next.** Music FIDELITY: the user reported on 2026-10-25 that
+"ActRaiser music and SMW music is bad" and asked for this round to finish the loading work only.
+The loaders are not the suspect — they reproduce the cartridge uploads byte-for-byte (34/34 fixture
+parity for the Quintet songs; the snapshot gate unchanged) — so that audit should look at the
+shared N-SPC decode/bank/playback path, i.e. the open pitch law (docs/132 §8) and the drum-slot law
+(§2.5). Named limits of this round: SMW's excluded silent rows, ActRaiser 2's unlocated sound-id
+pointer table and undecoded per-song sample loader (fixture-derived, audited), no effect names
+(the cartridges name none), audible SFX playback not emulator-verified, and the SMW SFX
+approximations in docs/132 §9.4 (volume→velocity quantisation, 23 SET-2 noise-form effects play
+their BRR record instead of the noise generator, 2 looping rows play once).

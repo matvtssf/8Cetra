@@ -130,6 +130,16 @@ src/codec/snes/ff5_rom_songs_data.cpp
   # the driver, tables and sample bank byte-identical -- FF6's writer cannot express this profile.
   src/codec/snes/rd_spc_encode.cpp
   src/codec/snes/ninspc_rom.cpp
+  # THE N-SPC CARTRIDGE READERS (2026-10-25, docs/132 §9): Super Mario World's music already reads
+  # from its cartridge here; these four files add the rest of the family's ROM routes — ActRaiser /
+  # ActRaiser 2 music (`ninspc_actr_rom`), the sound-effect readers for both Quintet games and
+  # for SMW (`ninspc_actr_sfx`, `ninspc_smw_sfx`), and the ONE façade (`ninspc_cart`) the shell
+  # asks. Each assembles the ARAM image the driver would run and hands it to the ONE `.spc` reader,
+  # so bank/bridge/playback stay single-sourced.
+  src/codec/snes/ninspc_actr_rom.cpp
+  src/codec/snes/ninspc_actr_sfx.cpp
+  src/codec/snes/ninspc_cart.cpp
+  src/codec/snes/ninspc_smw_sfx.cpp
   src/codec/snes/ninspc_spc.cpp
   src/codec/snes/ninspc_spc_encode.cpp
   src/codec/snes/ninspc_to_akao.cpp
