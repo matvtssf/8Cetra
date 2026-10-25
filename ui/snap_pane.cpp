@@ -7,7 +7,7 @@
 #include <QComboBox>
 #include <QHBoxLayout>
 #include <QLineEdit>
-#include <QToolButton>
+#include <QPushButton>
 
 #include <algorithm>
 
@@ -73,17 +73,23 @@ SnapPane::SnapPane(const Theme& theme, QWidget* parent) : QFrame(parent), theme_
   topRow->setContentsMargins(0, 0, 0, 0);
   topRow->setSpacing(2);
 
-  // THE SNAP SWITCH. The transport's own glyph (`TransportIcon::Snap`), drawn at this pane's small size and in the VU
-  // meter's language: no fill, no outline, dim when off, bright when engaged — the user: "The buttons should not be
-  // grey like that, they should follow the same button style as the VU meter."
-  snapButton_ = new QToolButton(this);
+  // THE SNAP SWITCH, IN THE ADSR / VOL / FULL IDIOM (the user, 2026-10-24: "Model them after the ADSR / VOL / FULL
+  // buttons please"). Those three are REAL buttons — a 1px border over the window background, grey text when off, an
+  // ACCENT FILL when on — and my first version copied the SFC/PSX/PS2 labels beside them, which are indicators with no
+  // fill and no border at all. The user's words for that: "You modeled after the buttons in the VU Meter that weren't
+  // actually buttons."
+  snapButton_ = new QPushButton(this);
   snapButton_->setObjectName(QStringLiteral("snapToggle"));
   snapButton_->setCheckable(true);
   snapButton_->setFocusPolicy(Qt::NoFocus);
   snapButton_->setFixedSize(kToggleWidth, kToggleHeight);
   snapButton_->setToolTip(text("snap.toggle.hint"));
-  connect(snapButton_, &QToolButton::clicked, this, [this](bool on) {
+  connect(snapButton_, &QPushButton::clicked, this, [this](bool on) {
     grid_.enabled = on;
+    // THE GLYPH IS REPAINTED HERE, not only in `applyGridToWidgets`. The switch's icon colour is its only state readout
+    // on a one-glyph control, and leaving it to the apply path made a click look like nothing happened — which is
+    // exactly what "the snap button seems disabled" was.
+    updateSnapIcon();
     emitChanged();
   });
   topRow->addWidget(snapButton_);
@@ -93,17 +99,16 @@ SnapPane::SnapPane(const Theme& theme, QWidget* parent) : QFrame(parent), theme_
   // THE MODIFIERS. "3" is the triplet (two thirds of the level) and "." the dotted one (one and a half times). Small
   // square toggles, styled like the VU meter's ADSR/VOL/FULL column: transparent, dim when off, bright when engaged.
   const auto makeModifier = [this, topRow](const char* key, const char* hintKey, const QString& glyph) {
-    auto* b = new QToolButton(this);
+    auto* b = new QPushButton(glyph, this);
     b->setCheckable(true);
     b->setFocusPolicy(Qt::NoFocus);
     b->setFixedSize(kToggleWidth, kToggleHeight);
-    b->setText(glyph);
     b->setToolTip(text(hintKey));
     b->setObjectName(QString::fromLatin1(key));
     {
       QFont f = b->font();
       f.setBold(true);
-      f.setPixelSize(10);
+      f.setPixelSize(9);
       b->setFont(f);
     }
     topRow->addWidget(b);
@@ -131,24 +136,24 @@ SnapPane::SnapPane(const Theme& theme, QWidget* parent) : QFrame(parent), theme_
   // THE CHEVRON. The list itself is bare (the VU meter's style), and Qt's stock arrow does not survive a transparent
   // combo style — it was invisible in the screenshot, which left the pane looking like a label. This button is the
   // affordance: it opens the same popup, and it is drawn only from Theme tokens.
-  arrowButton_ = new QToolButton(this);
+  arrowButton_ = new QPushButton(this);
   arrowButton_->setObjectName(QStringLiteral("snapArrow"));
   arrowButton_->setFocusPolicy(Qt::NoFocus);
   arrowButton_->setFixedSize(kArrowWidth, kLevelBoxHeight);
   arrowButton_->setText(QStringLiteral("\u25BE"));
   arrowButton_->setToolTip(text("snap.level.hint"));
-  connect(arrowButton_, &QToolButton::clicked, this, [this]() {
+  connect(arrowButton_, &QPushButton::clicked, this, [this]() {
     if (levelBox_ != nullptr) levelBox_->showPopup();
   });
   listRow->addWidget(arrowButton_);
 
   column->addLayout(listRow);
 
-  connect(tripletButton_, &QToolButton::clicked, this, [this](bool on) {
+  connect(tripletButton_, &QPushButton::clicked, this, [this](bool on) {
     grid_.triplet = on;
     emitChanged();
   });
-  connect(dottedButton_, &QToolButton::clicked, this, [this](bool on) {
+  connect(dottedButton_, &QPushButton::clicked, this, [this](bool on) {
     grid_.dotted = on;
     emitChanged();
   });
@@ -181,45 +186,50 @@ SnapPane::SnapPane(const Theme& theme, QWidget* parent) : QFrame(parent), theme_
 
 void SnapPane::setTheme(const Theme& theme) {
   theme_ = theme;
-  if (levelBox_ != nullptr) {
-    // NO FILLS AND NO OUTLINES (the user: "The buttons should not be grey like that, they should follow the same
-    // button style as the VU meter"). The VU meter's ADSR/VOL/FULL column is a column of transparent labels that go
-    // bright when they are the active one; the level list and the two modifiers read the same way, and the list keeps
-    // only its arrow so it still says "there are more choices here".
-    levelBox_->setStyleSheet(
-        QStringLiteral(
-            "QComboBox { background: transparent; color: %1; border: none; padding: 0px 2px; }"
-            "QComboBox:hover { color: %2; }"
-            "QComboBox::drop-down { border: none; width: 0px; }"
-            "QComboBox QAbstractItemView { background: %3; color: %2; border: 1px solid %4;"
-            " selection-background-color: %5; selection-color: %6; }"
-            "QComboBox QLineEdit { background: transparent; color: %2; border: none; }")
-            .arg(theme_.textDim.name(), theme_.textPrimary.name(), theme_.controlBg.name(),
-                 theme_.border.name(), theme_.accent.name(), theme_.windowBg.name()));
-  }
-  const QString toggleSheet = QStringLiteral(
-      "QToolButton { background: transparent; color: %1; border: none; padding: 0px; font-weight: bold; }"
-      "QToolButton:hover { background: transparent; color: %2; }"
-      "QToolButton:checked { background: transparent; color: %2; border: none; font-weight: bold; }")
-                                  .arg(theme_.textFaint.name(), theme_.textPrimary.name());
-  if (tripletButton_ != nullptr) tripletButton_->setStyleSheet(toggleSheet);
-  if (dottedButton_ != nullptr) dottedButton_->setStyleSheet(toggleSheet);
-  if (arrowButton_ != nullptr) arrowButton_->setStyleSheet(toggleSheet);
+  if (levelBox_ == nullptr) return;
+  // THE ADSR / VOL / FULL STYLESHEET, COPIED IN ITS PARTS (the user, 2026-10-24: "Model them after the ADSR / VOL /
+  // FULL buttons please"): window background, 1px border and grey text when off; an ACCENT FILL with primary text
+  // when on; a hover that lifts the border. My first version copied the SFC/PSX/PS2 labels to their right instead —
+  // and those are disabled indicators with no border and no fill, which is why the pane read as a row of dead text.
+  const QString buttonSheet = QStringLiteral(
+      "QPushButton { background: %1; color: %2; border: 1px solid %3; border-radius: 2px; padding: 0px;"
+      " font-weight: bold; }"
+      "QPushButton:hover { background: %4; color: %5; }"
+      "QPushButton:checked { background: %6; color: %7; border: 1px solid %6; }")
+      .arg(theme_.windowBg.name(), theme_.textFaint.name(), theme_.border.name(),
+           theme_.controlBgHover.name(), theme_.textPrimary.name(), theme_.accent.name(),
+           theme_.textPrimary.name());
+  if (tripletButton_ != nullptr) tripletButton_->setStyleSheet(buttonSheet);
+  if (dottedButton_ != nullptr) dottedButton_->setStyleSheet(buttonSheet);
+  if (arrowButton_ != nullptr) arrowButton_->setStyleSheet(buttonSheet);
   if (snapButton_ != nullptr) {
-    snapButton_->setStyleSheet(QStringLiteral(
-        "QToolButton { background: transparent; border: none; padding: 0px; }"));
+    snapButton_->setStyleSheet(buttonSheet);
     updateSnapIcon();
   }
+  // THE LIST IS A CONTROL TOO, so it takes the same border and fill as the buttons beside and above it. Only its own
+  // drop-down box is flattened, because the chevron is a separate button at its right end.
+  levelBox_->setStyleSheet(
+      QStringLiteral(
+          "QComboBox { background: %1; color: %2; border: 1px solid %3; border-radius: 2px; padding: 0px 2px; }"
+          "QComboBox:hover { border: 1px solid %4; color: %5; }"
+          "QComboBox::drop-down { border: none; width: 0px; }"
+          "QComboBox QAbstractItemView { background: %6; color: %5; border: 1px solid %3;"
+          " selection-background-color: %7; selection-color: %5; }"
+          "QComboBox QLineEdit { background: transparent; color: %5; border: none; }")
+          .arg(theme_.windowBg.name(), theme_.textFaint.name(), theme_.border.name(),
+               theme_.borderStrong.name(), theme_.textPrimary.name(), theme_.controlBg.name(),
+               theme_.accent.name()));
 }
 
 // The snap switch's glyph, coloured by its own state: faint when the grid is off, the primary text colour when it is
 // on — the same "only the engaged one is bright" rule the VU meter's mode column follows.
 void SnapPane::updateSnapIcon() {
   if (snapButton_ == nullptr) return;
+  // Same two inks as the ADSR button's text: faint off, primary on. `on` also lets the glyph gain its engaged weight.
   const QColor ink = snapButton_->isChecked() ? theme_.textPrimary : theme_.textFaint;
-  snapButton_->setIcon(transportIcon(TransportIcon::Snap, ink, kToggleHeight - 4,
-                                     snapButton_->isChecked()));
-  snapButton_->setIconSize(QSize(kToggleHeight - 4, kToggleHeight - 4));
+  const int glyph = kToggleHeight - 5;
+  snapButton_->setIcon(transportIcon(TransportIcon::Snap, ink, glyph, snapButton_->isChecked()));
+  snapButton_->setIconSize(QSize(glyph, glyph));
 }
 
 QString SnapPane::levelText(SnapUnit unit) const {
@@ -310,6 +320,14 @@ void SnapPane::setGrid(const SnapGrid& grid) {
 }
 
 int SnapPane::levelCount() const noexcept { return kLevelCount; }
+
+bool SnapPane::clickSnapToggleForCheck() {
+  if (snapButton_ == nullptr) return grid_.enabled;
+  // A REAL click through the button, not a direct write to `grid_`: the failure the user reported was a switch that
+  // looked disabled, so the check has to press the control itself and read the grid back.
+  snapButton_->click();
+  return grid_.enabled;
+}
 
 int SnapPane::currentLevelIndex() const noexcept {
   return levelBox_ != nullptr ? levelBox_->currentIndex() : -1;

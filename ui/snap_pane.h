@@ -7,7 +7,7 @@
 #include <QString>
 
 class QComboBox;
-class QToolButton;
+class QPushButton;
 
 namespace akseq::ui {
 
@@ -40,6 +40,9 @@ class SnapPane : public QFrame {
   // so a check has to be able to drive each of them and read back what the pane then says.
   [[nodiscard]] int currentLevelIndex() const noexcept;  // the dropdown row, 0 = Smart
   [[nodiscard]] int levelCount() const noexcept;        // the eleven levels the user listed
+  // Clicks the snap switch through the button and reports the grid's enabled state afterwards. The user's report was
+  // a switch that "seems disabled", so a check must press the control rather than write the field.
+  bool clickSnapToggleForCheck();
   void selectLevelForCheck(int index);
   void setTripletForCheck(bool on);
   void setDottedForCheck(bool on);
@@ -65,12 +68,12 @@ class SnapPane : public QFrame {
   Theme theme_;
   SnapGrid grid_;
 
-  QToolButton* snapButton_ = nullptr;
+  QPushButton* snapButton_ = nullptr;
   QComboBox* levelBox_ = nullptr;
-  QToolButton* tripletButton_ = nullptr;
-  QToolButton* dottedButton_ = nullptr;
+  QPushButton* tripletButton_ = nullptr;
+  QPushButton* dottedButton_ = nullptr;
   // The chevron that opens the level list (see the .cpp: Qt's stock arrow is invisible on a transparent combo here).
-  QToolButton* arrowButton_ = nullptr;
+  QPushButton* arrowButton_ = nullptr;
 
   bool updating_ = false;
 };

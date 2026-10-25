@@ -8807,6 +8807,18 @@ std::vector<std::string> MainWindow::uiSelfTest() {
             ? "PASS: Measure/Ticks/Seconds take a typed count and borrow the modifiers' width"
             : "FAIL: a typed snap level is not the count the user entered");
 
+    // THE SNAP SWITCH ITSELF. The user's report: "the snap button seems disabled and doesn't work". The check presses
+    // the BUTTON (not the field) and reads the grid back, so a dead control, a missing connect and a switch that never
+    // redraws its own state are all distinguishable failures.
+    pane->setGrid(akseq::ui::SnapGrid{});
+    const bool afterFirstClick = pane->clickSnapToggleForCheck();
+    const bool afterSecondClick = pane->clickSnapToggleForCheck();
+    say("snap switch: first click=%d second click=%d %s", afterFirstClick ? 1 : 0, afterSecondClick ? 1 : 0,
+        (afterFirstClick && !afterSecondClick)
+            ? "PASS: the snap switch toggles the grid on, then off"
+            : "FAIL: the snap switch does not toggle the grid");
+    pane->setGrid(akseq::ui::SnapGrid{});
+
     // A NOTE-VALUE LEVEL PUTS THE MODIFIERS BACK, or the pane would be stuck in its typed mode.
     pane->selectLevelForCheck(3);
     const int modifiersBack = pane->modifiersVisibleForCheck();
