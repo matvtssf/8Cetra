@@ -3824,28 +3824,6 @@ void MainWindow::buildUi() {
   });
 
   viewMenu->addSeparator();
-  // THE REVERB TOGGLE LIVES HERE NOW. The user: "The reverb button in the top right can also go away, it will
-  // live in the effects lane." Until the lane carries it, the state has to stay reachable — a feature that is
-  // removed from one place and not yet added to the other is a feature that is gone. Checkable, so the menu
-  // reports whether the SPU's reverb is bypassed rather than being a blind switch.
-  reverbAction_ = menuText(viewMenu, "transport.reverb");
-  reverbAction_->setToolTip(uiText("transport.reverb.hint"));
-  reverbAction_->setCheckable(true);
-  reverbAction_->setChecked(reverbBypassed_);
-  connect(reverbAction_, &QAction::toggled, this, [this](bool on) {
-    if (reverbBypassed_ == on) return;
-    reverbBypassed_ = on;
-    if (reverbBypassed_) {
-      reverbSoloed_ = false;
-      playback_.setReverbSoloed(false);
-    }
-    playback_.setReverbBypassed(reverbBypassed_);
-    transport_->setReverbState(reverbBypassed_, reverbSoloed_);
-    statusBar()->showMessage(
-        uiText(reverbBypassed_ ? "status.reverb.off" : "status.reverb.on", {{"effect", effectName().toStdString()}}), 5000);
-  });
-
-  viewMenu->addSeparator();
   // LANGUAGE. The user: "The shortcuts are all gone, F2 doesn't change language. Why isn't Language listed
   // under the view menu?" — so it is listed here, with F2 on the menu itself so the key is discoverable
   // rather than folklore. The two entries are the catalog's own names for the languages.
@@ -3904,6 +3882,23 @@ void MainWindow::buildUi() {
 
   // The Options menu.
   auto* optionsMenu = submenuText(menuBarForStrip_, "menu.options");
+  reverbAction_ = menuText(optionsMenu, "transport.reverb");
+  reverbAction_->setToolTip(uiText("transport.reverb.hint"));
+  reverbAction_->setCheckable(true);
+  reverbAction_->setChecked(reverbBypassed_);
+  connect(reverbAction_, &QAction::toggled, this, [this](bool on) {
+    if (reverbBypassed_ == on) return;
+    reverbBypassed_ = on;
+    if (reverbBypassed_) {
+      reverbSoloed_ = false;
+      playback_.setReverbSoloed(false);
+    }
+    playback_.setReverbBypassed(reverbBypassed_);
+    transport_->setReverbState(reverbBypassed_, reverbSoloed_);
+    statusBar()->showMessage(
+        uiText(reverbBypassed_ ? "status.reverb.off" : "status.reverb.on", {{"effect", effectName().toStdString()}}), 5000);
+  });
+  optionsMenu->addSeparator();
   {
     auto* prefsAction = menuText(optionsMenu, "menu.options.preferences");
     prefsAction->setShortcut(QKeySequence::Preferences);
