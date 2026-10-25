@@ -349,11 +349,14 @@ The model side already exists and is tested (`edit::NoteVelocities`, `edit::effe
    non-IT open resets `velocities_` to null. `isSongUnsaved` stays correct because edits commit through
    the same stack.
 2. **Playback.** `Playback::setNoteVelocities(shared_ptr<const NoteVelocities>)` (ALREADY IMPLEMENTED in
-   `ui/playback.{h,cpp}` by this round) stores the table; `Playback::load` applies
-   `edit::expandVelocityForPlayback` to a COPY just before constructing the Player, so every one of the
-   ~40 load call sites gets the expansion with no per-site edit, and a null/empty table leaves the
-   existing byte-identical paths untouched. The shell calls the setter whenever the table changes (open,
-   velocity edit) — assigning the same shared_ptr is enough because `load` reads it fresh each time.
+   `ui/playback.{h,cpp}` by this round, commit `5381a4b`) stores the table. `Playback::load` then splits by
+   the OUTPUT target exactly as §4.6 describes: ffx/it get the Player's per-note velocity LANE
+   (`PlayerOptions::noteVelocityLane` + `stampNoteVelocityForLane` onto the playback copy's Note events,
+   127/unity left unstamped) and every other target gets `edit::expandVelocityForPlayback`'s merge into the
+   note's Volume/Expression level. Either way it happens in the one funnel the shell's ~40 `load` call sites
+   already go through, and a null/empty table leaves the existing byte-identical paths untouched. The shell
+   calls the setter whenever the table changes (open, velocity edit) — assigning the same shared_ptr is
+   enough because `load` reads it fresh each time.
 3. **Lanes.** `EffectLanesView::setNoteVelocities(const NoteVelocities*)` (ALREADY IMPLEMENTED in
    `ui/effect_lanes_view.{h,cpp}`) is called from `refreshFromModel` next to `lanes_->setSequence(...)`
    (~21127), and `EffectRackView` needs the same setter: its `LaneCanvas::rebuildLanes` calls
