@@ -441,6 +441,21 @@ using chip::reverbTypeForDelay;
 [[nodiscard]] base::Result<akseq::codec::akao::Sequence> decodeSpcToFf7(
     std::span<const std::uint8_t> spcBytes, const SnesConvertOptions& options = {});
 
+// THE FF4 V1 DRIVER IMAGE TEST for a 64 KiB ARAM image: the 20-byte VCmdExec fingerprint (docs/24
+// section 1.2) AT ITS DOCUMENTED ADDRESS `kDriverPatternAram` ($0C71) — the driver uploads to a
+// fixed base, so the address is part of the identity, not an optimisation. Censused 2026-10-24 over
+// every corpus in this tree: 67 of 67 FF4 snapshots match, 0 of 802 non-FF4 snapshots (a looser
+// whole-image pattern search plus a table-plausibility gate matched 180 of the 802 — the shared
+// AKAO dispatcher makes the loose form useless as identity). The shared SNES probes use it to
+// accept FF4's SPARSE song headers: 35 of 67 FF4 snapshots use fewer than eight tracks and the
+// driver zeroes (or leaves stale words in) the unused $2000 pointer slots, so the
+// eight-in-range-pointer shape alone refused a third of the FF4 soundtrack — "Theme of Love",
+// "Rydia", "Cry in Sorrow", "Fanfare" among them — as an "unsupported V3 minor" while the ROM
+// route, which never reads $2000, played them. The fingerprint is the discriminator that makes
+// the sparse header safe to claim: an FF5 image's $2000 is shared sample data that can parse as
+// pointers, but it cannot carry FF4's driver code at FF4's driver address.
+[[nodiscard]] bool ff4DriverImageInAram(std::span<const std::uint8_t> aram) noexcept;
+
 // The FF4 short names, mirroring FF4SNES/names.json (which is owned elsewhere in the tree and may be
 // extended: pass SnesConvertOptions::ff4SampleNames to override). Empty for an unknown id.
 [[nodiscard]] std::string ff4SampleName(int sampleId);

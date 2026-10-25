@@ -13,6 +13,8 @@
 
 #include "akseq/codec/snes/akao_snes_v3.h"
 
+#include "akseq/codec/snes/akao_snes_v1.h"  // ff4DriverImageInAram: the FF4-image gate both probes share
+
 // THE DRIVER IMAGE, for the one discriminator the zero-page shape cannot supply (see Ff5Probe's
 // `driverImageBytesDiffering`): an FF4 snapshot has an eight-pointer dp array too, so "FF5-shaped
 // pointers" is not identity. This is the same generated image `probeFf5Rom` matches byte for byte.
@@ -858,12 +860,24 @@ Ff5Probe probeFf5Spc(const SpcFile& spc) noexcept {
   // FF4's shape: eight u16 at ARAM $2000 that are pointers into the sequence area. In an FF5
   // snapshot this region is SHARED SAMPLE DATA, so this test alone would give a false positive
   // on many songs — which is exactly why the second half below exists.
+  //
+  // AND A THIRD OF THE FF4 SOUNDTRACK HAS A SPARSE HEADER (measured 2026-10-24): 35 of the 67 FF4
+  // snapshots use fewer than eight tracks, and the driver zeroes the unused pointer slots —
+  // "Theme of Love" and "Fanfare" have six, "Cry in Sorrow (part 2)" two, "Crickets" one, and
+  // "Join the Party!" even carries a stale in-area word after a zeroed gap — so the strict
+  // eight-pointer shape refused them (as an "unsupported V3 minor", through `probeSd2Spc`) while
+  // the ROM route, which never reads $2000, played them. The sparse case is claimed ONLY when the
+  // FF4 V1 driver's own image is in the snapshot (`ff4DriverImageInAram`, the VCmdExec fingerprint
+  // of docs/24 section 1.2; measured present in every FF4 snapshot and in no FF5/SD2/FF6/CT
+  // image), which FF5's sample bytes cannot fake: with the driver present, `decodeAram` is the
+  // authority on the header and refuses an unusable one with its own named reason ("no track
+  // pointers at ARAM $2000"), which is the honest sentence for the empty sound-effect dumps.
   int ff4Looking = 0;
   for (int i = 0; i < 8; ++i) {
     const std::uint16_t v = rd16(spc.aram, 0x2000u + 2u * static_cast<std::uint32_t>(i));
     if (v >= 0x2000 && v < 0xD200) ++ff4Looking;
   }
-  p.looksLikeFf4Header = (ff4Looking == 8);
+  p.looksLikeFf4Header = ff4Looking == 8 || ff4DriverImageInAram(spc.aram);
 
   // FF5's shape: the zero-page array. Count how many of the eight land in a plausible sequence
   // region, and measure the minimum gap — the SHIFT TEST.
@@ -999,15 +1013,24 @@ Sd2Probe probeSd2Spc(const SpcFile& spc) noexcept {
     // an unsupported minor. The unsupported-minor claim therefore requires the FF4 header shape
     // at $2000 to be ABSENT (eight in-range pointers); with it present, this is FF4/V1/V2
     // territory and the caller falls through to the FF4 path.
+    //
+    // THE ABSENCE TEST HAD TO LEARN THE SPARSE HEADER (2026-10-24): 35 of the 67 FF4 snapshots
+    // use fewer than eight tracks and zero their unused pointer slots, so `ff4Looking == 8` alone
+    // still claimed "unsupported minor" for a third of the FF4 soundtrack ("Theme of Love",
+    // "Rydia", "Cry in Sorrow", "Fanfare"...) while the ROM route played them. The escape now
+    // also fires on the FF4 V1 driver's own image (`ff4DriverImageInAram`: the VCmdExec
+    // fingerprint at its documented $0C71; 67 of 67 FF4 snapshots, 0 of 802 non-FF4) — the same
+    // discriminator `probeFf5Spc`'s `looksLikeFf4Header` uses, so the two probes cannot disagree
+    // about what an FF4 snapshot is.
     int ff4Looking = 0;
     for (int i = 0; i < 8; ++i) {
       const std::uint16_t v = rd16(spc.aram, 0x2000u + 2u * static_cast<std::uint32_t>(i));
       if (v >= 0x2000 && v < 0xD200) ++ff4Looking;
     }
-    if (ff4Looking == 8) {
+    if (ff4Looking == 8 || ff4DriverImageInAram(spc.aram)) {
       p.reason = "the vcmd length table at ARAM " + hex4(len) +
-                 " is neither FF5's nor SD2's, but ARAM $2000 has FF4's header shape — not an "
-                 "SD2 snapshot";
+                 " is neither FF5's nor SD2's, but ARAM $2000 has FF4's header shape or the FF4 "
+                 "V1 driver's own image is present — not an SD2 snapshot";
       return p;
     }
     // An unsupported V3 minor: FFMQ's table is FF5's, so a NEITHER match without FF4's header is

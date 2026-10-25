@@ -37,6 +37,7 @@
 // file the test prints "SKIP: ..." and returns 3, which CTest reports as SKIPPED -- never a pass.
 #include "akseq/codec/akao/akao_seq.h"
 #include "akseq/codec/snes/akao_snes_v1.h"
+#include "akseq/codec/snes/akao_snes_v3.h"  // probeSd2Spc/probeFf5Spc: the dispatch gates section [6] pins
 #include "akseq/codec/snes/snes_spc.h"
 #include "akseq/play/akao_bank.h"
 
@@ -856,6 +857,139 @@ int main(int argc, char** argv) {
       const auto bogusBank = play::buildFf4SpcBankForImport(bogus, &bogusDetail);
       check(bogusBank == nullptr, "a cleared ARAM with only the terminator returns null, not a crash");
       check(!bogusDetail.empty(), "that refusal carries a detail line");
+    }
+  }
+
+  // ===========================================================================
+  // [6] THE SPARSE-HEADER CORPUS GATE (2026-10-24) — every FF4 snapshot is claimed by the FF4 reader
+  // ===========================================================================
+  //
+  // THE DEFECT THIS SECTION PINS. 35 of the 67 FF4 snapshots in this tree use FEWER THAN EIGHT
+  // tracks; the driver zeroes the unused $2000 pointer slots ("Theme of Love" and "Fanfare" have
+  // six, "Cry in Sorrow (part 2)" two, "Crickets" one) and "Join the Party!" even carries a stale
+  // in-area word after a zeroed gap. The strict eight-in-range-pointer shape therefore failed for
+  // them, `probeSd2Spc` claimed the file as an "unsupported V3 minor (FFMQ / Hanjuku Hero)" — a
+  // misdiagnosis of Final Fantasy IV's own snapshots — and the `.spc` open path refused a third of
+  // the soundtrack while the ROM route (which never reads $2000) played the same songs. The probes
+  // now accept the sparse header when the FF4 V1 driver's own image is in the snapshot
+  // (`ff4DriverImageInAram`), and this section measures that claim over the whole corpus:
+  //   * `probeSd2Spc` NEVER reports `isUnsupportedV3Minor` for an FF4 fixture;
+  //   * `probeFf5Spc` reports `looksLikeFf4Header` for EVERY fixture;
+  //   * `decodeSpcToFf7` decodes every fixture with a non-empty header, and the all-zero-header
+  //     dump is refused with the decoder's OWN sentence ("no track pointers"), not a family claim.
+  // Plus the user's comparison made exact: a sparse-header song's SPC decode and ROM decode must
+  // hold the same number of notes.
+  std::printf("\n=== [6] sparse headers: every FF4 snapshot claims the FF4 reader ===\n");
+  {
+    std::size_t sparse = 0;
+    std::size_t minorClaims = 0;
+    std::size_t headerClaims = 0;
+    std::size_t decodedWithNotes = 0;
+    std::size_t emptyHeaderRefusals = 0;
+    std::size_t silentEffectDumps = 0;
+    std::size_t unexpectedRefusals = 0;
+    for (const std::string& path : snapshots) {
+      const std::vector<std::uint8_t> bytes = readAll(path);
+      if (bytes.size() < snes::kSpcAramOffset + snes::kSpcAramSize) continue;
+      const std::string shortName = std::filesystem::path(path).filename().string();
+      // THE TREE'S OWN GROUPING (section [4] uses it too): numbered names are the soundtrack; `99 `
+      // is the sound-effect group, whose dumps can hold a track with tempo and rests and no notes
+      // (measured: `99 Crickets.spc` decodes to one track of tempo + a 192-tick rest + End).
+      const bool effectGroup = shortName.rfind("99 ", 0) == 0;
+      const auto loaded = snes::loadSpc(bytes);
+      check(loaded.ok(), shortName + ": loads as a snapshot");
+      if (!loaded.ok()) continue;
+      int nonZeroWords = 0;
+      for (int i = 0; i < 8; ++i) {
+        const unsigned v = static_cast<unsigned>(loaded.value.aram[0x2000u + 2u * i]) |
+                           (static_cast<unsigned>(loaded.value.aram[0x2001u + 2u * i]) << 8);
+        if (v != 0) ++nonZeroWords;
+      }
+      const bool emptyHeader = nonZeroWords == 0;
+      if (nonZeroWords < 8) ++sparse;
+
+      const snes::Sd2Probe sd2 = snes::probeSd2Spc(loaded.value);
+      if (sd2.isUnsupportedV3Minor) {
+        ++minorClaims;
+        std::printf("  unsupported-minor claim: %s (%s)\n", shortName.c_str(), sd2.reason.c_str());
+      }
+      const snes::Ff5Probe ff5 = snes::probeFf5Spc(loaded.value);
+      if (ff5.looksLikeFf4Header) {
+        ++headerClaims;
+      } else {
+        std::printf("  no FF4 header claim: %s (%s)\n", shortName.c_str(), ff5.reason.c_str());
+      }
+
+      const auto decoded = snes::decodeSpcToFf7(bytes);
+      if (decoded.ok()) {
+        if (decoded.value.noteCount > 0) {
+          ++decodedWithNotes;
+        } else if (effectGroup) {
+          ++silentEffectDumps;
+          std::printf("  effect dump decodes with no notes (the dump's own content): %s\n",
+                      shortName.c_str());
+        } else {
+          ++unexpectedRefusals;
+          std::printf("  decoded with zero notes: %s\n", shortName.c_str());
+        }
+      } else if (emptyHeader &&
+                 decoded.error.detail.find("no track pointers") != std::string::npos) {
+        ++emptyHeaderRefusals;
+      } else {
+        ++unexpectedRefusals;
+        std::printf("  unexpected decode refusal: %s (%s)\n", shortName.c_str(),
+                    decoded.error.detail.c_str());
+      }
+    }
+    std::printf("  %zu fixture(s): %zu with a sparse header (<8 non-zero pointers), %zu minor "
+                "claim(s), %zu FF4-header claim(s), %zu decoded with notes, %zu empty-header "
+                "refusal(s), %zu silent effect dump(s), %zu unexpected\n",
+                snapshots.size(), sparse, minorClaims, headerClaims, decodedWithNotes,
+                emptyHeaderRefusals, silentEffectDumps, unexpectedRefusals);
+    check(sparse >= 30, "the corpus still holds its sparse-header fixtures (measured 35; got " +
+                            std::to_string(sparse) + ")");
+    check(minorClaims == 0,
+          "no FF4 fixture is claimed as an unsupported V3 minor (the 'FFMQ / Hanjuku' misroute)");
+    check(headerClaims == snapshots.size(),
+          "every FF4 fixture is claimed by the FF4 header test (dense or sparse with the driver image)");
+    check(decodedWithNotes + emptyHeaderRefusals + silentEffectDumps + unexpectedRefusals ==
+              snapshots.size(),
+          "every fixture either decodes or is a measured, named exception");
+    check(unexpectedRefusals == 0, "no unexpected decode refusal anywhere in the corpus");
+
+    // ---- ROM PARITY, THE USER'S OWN COMPARISON -------------------------------------------------
+    // "SPCs don't play the songs like if you were to load the ROM": for a sparse-header song the
+    // two routes must agree note for note. The ROM decode is the ground truth the Song List plays.
+    const std::string romPath = findFf4Rom(dir);
+    const std::string themePath = findSnapshot(snapshots, "04 Theme of Love.spc");
+    if (romPath.empty() || themePath.empty()) {
+      std::printf("  (ROM parity for '04 Theme of Love' skipped: %s)\n",
+                  romPath.empty() ? "the cartridge fixture is absent" : "the snapshot is absent");
+    } else {
+      const std::vector<std::uint8_t> theme = readAll(themePath);
+      const auto spcDecoded = snes::decodeSpcToFf7(theme);
+      const std::vector<std::uint8_t> rom = readAll(romPath);
+      int romIndex = -1;
+      for (const snes::SnesSongEntry& entry : snes::listSnesSongs(rom)) {
+        if (entry.title == "Theme of Love") romIndex = entry.index;
+      }
+      check(spcDecoded.ok() && spcDecoded.value.noteCount > 0,
+            "'04 Theme of Love.spc' (six tracks, two zeroed slots) decodes with notes");
+      check(romIndex >= 0, "the cartridge lists 'Theme of Love'");
+      if (spcDecoded.ok() && romIndex >= 0) {
+        const auto romDecoded = snes::decodeSnesSongToFf7(rom, romIndex);
+        check(romDecoded.ok(), "the ROM route decodes the same song");
+        if (romDecoded.ok()) {
+          std::printf("  'Theme of Love': .spc %zu note(s), cartridge %zu note(s)\n",
+                      spcDecoded.value.noteCount, romDecoded.value.noteCount);
+          check(spcDecoded.value.noteCount == romDecoded.value.noteCount,
+                "the sparse-header snapshot and the cartridge decode the same number of notes");
+          check(spcDecoded.value.tracks.size() == romDecoded.value.tracks.size(),
+                "the two routes agree on the track count (" +
+                    std::to_string(spcDecoded.value.tracks.size()) + " vs " +
+                    std::to_string(romDecoded.value.tracks.size()) + ")");
+        }
+      }
     }
   }
 

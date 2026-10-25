@@ -2576,6 +2576,22 @@ int closestFf7ProgramForName(const std::map<int, std::string>& programs,
 // ---------------------------------------------------------------------------
 // Public: the SPC entry points
 // ---------------------------------------------------------------------------
+bool ff4DriverImageInAram(std::span<const std::uint8_t> aram) noexcept {
+  // THE PATTERN AT ITS DOCUMENTED ADDRESS, NOTHING LOOSER. `kDriverPattern` (docs/24 section 1.2)
+  // is the FF4 V1 driver's VCmdExec code, and the driver uploads to a FIXED ARAM base, so the
+  // fingerprint sits at `kDriverPatternAram` ($0C71) in every FF4 snapshot. Searching the whole
+  // 64 KiB for the 20 bytes is NOT the same test and was measured to fail as one: with a
+  // whole-image search plus a table-plausibility gate, 180 of 802 NON-FF4 snapshots in this tree
+  // matched (79 SD3, 58 CT, 21 FF5, 18 FF6, 4 SD2 — the shared AKAO dispatcher and low bytes in
+  // sample data produce both the pattern hit and a plausible-looking table). At the fixed address
+  // the census is exact: 67 of 67 FF4 snapshots match, 0 of 802 others (2026-10-24, all eleven
+  // corpora in this tree). This is the sparse-header discriminator the SNES probes need — see the
+  // header's own comment for why they need it.
+  if (aram.size() != static_cast<std::size_t>(kAramSize)) return false;
+  const std::size_t at = kDriverPatternAram;
+  return std::equal(kDriverPattern.begin(), kDriverPattern.end(), aram.begin() + at);
+}
+
 Result<Ff4Song> decodeSpcSong(std::span<const std::uint8_t> spcBytes) {
   const Result<SpcFile> spc = loadSpc(spcBytes);
   if (!spc.ok()) return fail<Ff4Song>(spc.error.code, spc.error.detail, spc.error.offset);
