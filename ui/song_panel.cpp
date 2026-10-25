@@ -1091,9 +1091,12 @@ void SongPanel::refresh() {
       reverbDelayVal_->setText(QStringLiteral("0.0 ms"));
     }
     reverbButton_->setEnabled(facts_.loaded);
+    // THE PS1 UNIT'S BUFFER IS THE SEQUENCE'S CHARGED ECHO AREA. The SPU2 branch above sets its own
+    // two-window total; this line must stay inside the PS1 branch or it overwrites the SPU2 figure
+    // (measured: the FFX card read 9,904 B - the import's backup-noise charge - instead of the two
+    // 28,640-byte rooms).
+    reverbBufferVal_->setText(QStringLiteral("%1 Bytes").arg(facts_.aramEchoBytes));
   }
-
-  reverbBufferVal_->setText(QStringLiteral("%1 Bytes").arg(facts_.aramEchoBytes));
 
   // 6. Playback & Polyphony
   if (facts_.hasLoop) {

@@ -593,10 +593,16 @@ Player::Player(const Sequence& sequence, const PlayerOptions& options) {
     // and its oracle evidence are in scratch/ps2/reverb_cores.py). Starts disabled; 0xC2 turns it
     // on exactly as the PS1 unit does.
     if (useSpu2Reverb_) {
-      for (std::size_t core = 0; core < spu2Reverbs_.size(); ++core) {
-        spu2Reverbs_[core].configure(chip::spu::kFfxSpu2ReverbConfigs[core],
-                                     static_cast<double>(sampleRate_));
-        spu2Reverbs_[core].setWetPercent(options.reverbWetPercent);
+      // HEAP ALLOCATED HERE, NOT AN INLINE MEMBER: two Spu2Reverb units are ~2.2 KB, and every
+      // play::Player that does not run an SPU2 session (every PS1/SNES/IT song) should not carry
+      // them. The allocation also keeps Player's own size down: playback_window.cpp builds dozens of
+      // Players in one 1 MB thread stack, and the inline array tipped that frame into a stack overflow.
+      spu2Reverbs_ =
+          std::make_unique<std::array<chip::spu::Spu2Reverb, chip::spu::kSpu2ReverbCores>>();
+      for (std::size_t core = 0; core < spu2Reverbs_->size(); ++core) {
+        (*spu2Reverbs_)[core].configure(chip::spu::kFfxSpu2ReverbConfigs[core],
+                                        static_cast<double>(sampleRate_));
+        (*spu2Reverbs_)[core].setWetPercent(options.reverbWetPercent);
       }
     }
   }
@@ -4213,7 +4219,7 @@ void Player::render(std::int16_t* interleaved, std::size_t frames) noexcept {
         out[f * 2 + 1] = static_cast<std::int16_t>(std::clamp(
             static_cast<int>(mixR * 32768.0f), -32768, 32767));
       }
-    } else if (useSpu2Reverb_) {
+    } else if (useSpu2Reverb_ && spu2Reverbs_ != nullptr) {
       // ---- THE SPU2 PATH: ONE UNIT PER CORE, EACH FED ITS OWN SEND BUS ----------------------------
       //
       // The chip filled `reverbSendBus_` with the sum over core-0 voices (0..23) and
@@ -4235,8 +4241,8 @@ void Player::render(std::int16_t* interleaved, std::size_t frames) noexcept {
         }
       }
       const bool reverbRunning = soloed || (!bypassed && songReverbEnabled_);
-      for (std::size_t core = 0; core < spu2Reverbs_.size(); ++core) {
-        spu2Reverbs_[core].setEnabled(reverbRunning && anyCoreSend[core]);
+      for (std::size_t core = 0; core < spu2Reverbs_->size(); ++core) {
+        (*spu2Reverbs_)[core].setEnabled(reverbRunning && anyCoreSend[core]);
       }
       std::int16_t* out = interleaved + done * 2;
       const std::int16_t* send0 = reverbSendBus_.data();
@@ -4248,12 +4254,12 @@ void Player::render(std::int16_t* interleaved, std::size_t frames) noexcept {
         float wetR = 0.0f;
         float unitL = 0.0f;
         float unitR = 0.0f;
-        spu2Reverbs_[0].process(static_cast<float>(send0[f * 2]) / 32768.0f,
-                                static_cast<float>(send0[f * 2 + 1]) / 32768.0f, &unitL, &unitR);
+        (*spu2Reverbs_)[0].process(static_cast<float>(send0[f * 2]) / 32768.0f,
+                                   static_cast<float>(send0[f * 2 + 1]) / 32768.0f, &unitL, &unitR);
         wetL += unitL;
         wetR += unitR;
-        spu2Reverbs_[1].process(static_cast<float>(send1[f * 2]) / 32768.0f,
-                                static_cast<float>(send1[f * 2 + 1]) / 32768.0f, &unitL, &unitR);
+        (*spu2Reverbs_)[1].process(static_cast<float>(send1[f * 2]) / 32768.0f,
+                                   static_cast<float>(send1[f * 2 + 1]) / 32768.0f, &unitL, &unitR);
         wetL += unitL;
         wetR += unitR;
         const float mixL = soloed ? wetL : (dryL + wetL);

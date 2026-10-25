@@ -43,6 +43,8 @@
 #include "akseq/play/akao_bank.h"
 #include "akseq/play/timeline_expand.h"
 
+#include <memory>
+
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -946,10 +948,12 @@ class Player {
   // (ESA/EEA/span, coefficients, EVOLL/EVOLR), and the wet energy is what the unit has emitted
   // since it was configured. Read single-threaded after a render, like the reverb getters above.
   [[nodiscard]] const chip::spu::Spu2ReverbConfig* spu2ReverbConfig(std::size_t core) const noexcept {
-    return core < spu2Reverbs_.size() ? spu2Reverbs_[core].config() : nullptr;
+    return spu2Reverbs_ != nullptr && core < spu2Reverbs_->size() ? (*spu2Reverbs_)[core].config()
+                                                                   : nullptr;
   }
   [[nodiscard]] double spu2ReverbWetEnergy(std::size_t core) const noexcept {
-    return core < spu2Reverbs_.size() ? spu2Reverbs_[core].wetEnergy() : 0.0;
+    return spu2Reverbs_ != nullptr && core < spu2Reverbs_->size() ? (*spu2Reverbs_)[core].wetEnergy()
+                                                                  : 0.0;
   }
 
   void releaseAllVoices(double seconds) noexcept {
@@ -1493,33 +1497,39 @@ class Player {
   // previous room in place. Off until a 0xC2 turns it on, which is what the songs do.
   chip::spu::SpuReverb reverb_;
   // THE SPU2 PER-CORE UNITS (item 5, P3 follow-up): a SPU2 has one reverb unit PER CORE, and the
-  // chip's wet send is split the same way (voices 0..23 -> `spu2Reverbs_[0]`, 24..47 ->
-  // `spu2Reverbs_[1]`; see chip/spu_voice.h's `reverbSendCore1`). Configured from
+  // chip's wet send is split the same way (voices 0..23 -> `(*spu2Reverbs_)[0]`, 24..47 ->
+  // `(*spu2Reverbs_)[1]`; see chip/spu_voice.h's `reverbSendCore1`). Configured from
   // `kFfxSpu2ReverbConfigs` and fed each core's own send bus, then summed into the mix. The PS1
   // unit above stays configured as well (both architectures configured, one routed) so switching
   // modes never leaves a stale room, and so the PS1 render path is the exact code it always was.
-  std::array<chip::spu::Spu2Reverb, chip::spu::kSpu2ReverbCores> spu2Reverbs_{};
+  //
+  // HEAP-ALLOCATED, AND ONLY FOR AN SPU2 SESSION. Two units are ~2.2 KB of object; held inline they
+  // made every `play::Player` that much larger, and a 1 MB thread stack that already carried dozens of
+  // Players in one frame (tests/playback_window.cpp) tipped into STATUS_STACK_OVERFLOW. A PS1 session
+  // now pays one pointer, not two rooms it never runs; the SPU2 session allocates them in the
+  // constructor and the pointer is never null on any path that reads it (`useSpu2Reverb_` gates all).
+  std::unique_ptr<std::array<chip::spu::Spu2Reverb, chip::spu::kSpu2ReverbCores>> spu2Reverbs_;
   bool useSpu2Reverb_ = false;
   // Routing helpers for the PS1 path, and for the song/UI enable in either architecture. A PS1
   // session's active unit is `reverb_`; an SPU2 session's are the two above. Written once (prepare)
   // and read on the render path; the bodies dispatch between two DIFFERENT types.
   void setReverbEnabled(bool on) noexcept {
-    if (useSpu2Reverb_) {
-      for (auto& unit : spu2Reverbs_) unit.setEnabled(on);
+    if (useSpu2Reverb_ && spu2Reverbs_ != nullptr) {
+      for (auto& unit : *spu2Reverbs_) unit.setEnabled(on);
     } else {
       reverb_.setEnabled(on);
     }
   }
   [[nodiscard]] bool reverbUnitEnabled() const noexcept {
-    if (!useSpu2Reverb_) return reverb_.enabled();
-    for (const auto& unit : spu2Reverbs_) {
+    if (!useSpu2Reverb_ || spu2Reverbs_ == nullptr) return reverb_.enabled();
+    for (const auto& unit : *spu2Reverbs_) {
       if (unit.enabled()) return true;
     }
     return false;
   }
   void setReverbDepth(std::uint16_t depth) noexcept {
-    if (useSpu2Reverb_) {
-      for (auto& unit : spu2Reverbs_) unit.setDepth(depth);
+    if (useSpu2Reverb_ && spu2Reverbs_ != nullptr) {
+      for (auto& unit : *spu2Reverbs_) unit.setDepth(depth);
     } else {
       reverb_.setDepth(depth);
     }
