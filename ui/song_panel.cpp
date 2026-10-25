@@ -1,6 +1,7 @@
 #include "song_panel.h"
 
 #include "akseq/config/driver.h"
+#include "akseq/chip/spu2_reverb.h"  // the measured FFX SPU2 room the DSP card names for an ffx song
 #include "akseq/codec/snes/akao_snes_v1.h"
 #include "akseq/loc/loc.h"
 #include "aram_pane.h"
@@ -898,6 +899,12 @@ void SongPanel::refresh() {
   if (driverId == "ff4" || driverId == "ff5" || driverId == "ff6") {
     heroSystemBadge_->setText(QString::fromStdString(akseq::loc::tr("song.badge.snes")));
     driverArchBadge_->setText(QString::fromStdString(akseq::loc::tr("song.arch.snes")));
+  } else if (driverId == "ffx") {
+    // THE PS2 IS ITS OWN CHIP, not a PS1 with more memory. The user's plan §122.2.6 asks for a "PS2
+    // chip label"; before this branch every non-SNES song badged "PS1 SPU", so an FFX import showed
+    // PlayStation 1 hardware beside the SPU2's 2 MB sample budget.
+    heroSystemBadge_->setText(QString::fromStdString(akseq::loc::tr("song.badge.ps2")));
+    driverArchBadge_->setText(QString::fromStdString(akseq::loc::tr("song.arch.ps2")));
   } else {
     heroSystemBadge_->setText(QString::fromStdString(akseq::loc::tr("song.badge.ps1")));
     driverArchBadge_->setText(QString::fromStdString(akseq::loc::tr("song.arch.ps1")));
@@ -1036,25 +1043,55 @@ void SongPanel::refresh() {
   // see the note where its label was created. Nothing replaces it: the cells and the badge carry the facts.)
 
   // 5. DSP Reverb
-  const char* presetName = nullptr;
-  double extentMs = 0.0;
-  for (const akseq::chip::PsxReverbPreset& preset : akseq::chip::psxPresets()) {
-    if (static_cast<int>(preset.type) == facts_.reverbType) {
-      presetName = preset.name;
-      extentMs = preset.longestPathMs;
-    }
-  }
-
-  if (presetName != nullptr) {
-    reverbButton_->setText(QStringLiteral("%1 (%2 ms)  •  Configure...")
-                               .arg(QString::fromUtf8(presetName))
-                               .arg(QString::number(extentMs, 'f', 1)));
-    reverbDelayVal_->setText(QStringLiteral("%1 ms").arg(QString::number(extentMs, 'f', 1)));
+  //
+  // AN FFX SONG RUNS THE SPU2'S OWN REVERB, NOT THE PS1 PRESET in the sequence header. The FFX driver's
+  // room was measured from the oracle's register dump (docs/123, commit 17bbfe0: two independent per-core
+  // units, Studio Large coefficients, one 14,320-halfword area window each) and the Player runs it for an
+  // ffx source (`useSpu2Reverb`). Before this branch the card said "Hall (504.5 ms)" / "Global SPU Hardware
+  // Reverb" beside the SPU2's 2 MB sample budget — the PS1 model's numbers for a machine that is not
+  // playing. Read the MEASURED configs, so the card and the modal cannot describe different rooms.
+  if (facts_.driverId == QStringLiteral("ffx")) {
+    const akseq::chip::spu::Spu2ReverbConfig& core0 = akseq::chip::spu::kFfxSpu2ReverbCore0;
+    const akseq::chip::spu::Spu2ReverbConfig& core1 = akseq::chip::spu::kFfxSpu2ReverbCore1;
+    const std::uint32_t span0 = akseq::chip::spu::spu2ReverbSpan(core0);
+    const std::uint32_t span1 = akseq::chip::spu::spu2ReverbSpan(core1);
+    reverbButton_->setText(QStringLiteral("Studio Large (SPU2 core 0 + core 1)  •  Configure..."));
+    reverbButton_->setToolTip(QStringLiteral(
+        "Two independent SPU2 reverb units, one per 24-voice core, configured from the FFX driver's own "
+        "measured register writes. Core 0 window ESA 0x%1 (%2 halfwords), core 1 window ESA 0x%3 (%4 "
+        "halfwords); coefficients are the standard Studio Large room.")
+        .arg(core0.esa, 0, 16)
+        .arg(span0)
+        .arg(core1.esa, 0, 16)
+        .arg(span1));
+    reverbDelayVal_->setText(QStringLiteral("%1 halfwords / core").arg(span0));
+    // 16-bit samples: one window's byte size is span x 2; both cores are resident.
+    reverbBufferVal_->setText(QStringLiteral("%1 Bytes (2 x %2)")
+                                  .arg(static_cast<qulonglong>(span0) * 2ull * 2ull)
+                                  .arg(static_cast<qulonglong>(span0) * 2ull));
+    reverbModeLabel_->setText(QStringLiteral("Per-core SPU2 Hardware Reverb"));
+    reverbButton_->setEnabled(facts_.loaded);
   } else {
-    reverbButton_->setText(QStringLiteral("None (Bypassed)  •  Configure..."));
-    reverbDelayVal_->setText(QStringLiteral("0.0 ms"));
+    const char* presetName = nullptr;
+    double extentMs = 0.0;
+    for (const akseq::chip::PsxReverbPreset& preset : akseq::chip::psxPresets()) {
+      if (static_cast<int>(preset.type) == facts_.reverbType) {
+        presetName = preset.name;
+        extentMs = preset.longestPathMs;
+      }
+    }
+
+    if (presetName != nullptr) {
+      reverbButton_->setText(QStringLiteral("%1 (%2 ms)  •  Configure...")
+                                 .arg(QString::fromUtf8(presetName))
+                                 .arg(QString::number(extentMs, 'f', 1)));
+      reverbDelayVal_->setText(QStringLiteral("%1 ms").arg(QString::number(extentMs, 'f', 1)));
+    } else {
+      reverbButton_->setText(QStringLiteral("None (Bypassed)  •  Configure..."));
+      reverbDelayVal_->setText(QStringLiteral("0.0 ms"));
+    }
+    reverbButton_->setEnabled(facts_.loaded);
   }
-  reverbButton_->setEnabled(facts_.loaded);
 
   reverbBufferVal_->setText(QStringLiteral("%1 Bytes").arg(facts_.aramEchoBytes));
 
@@ -1089,10 +1126,15 @@ void SongPanel::setEffectName(const QString& name, bool superFamicom) {
 }
 
 QString SongPanel::effectCardReport() const {
-  return QStringLiteral("title='%1' preset='%2' delay='%3' mode='%4'")
+  // THE VALUES, NOT THE ROW LABELS: `--selftest-ui` asks whether the card names the running hardware's
+  // effect, and for the PS2's card the delivered fact is the measured room ("Studio Large (SPU2 core 0 +
+  // core 1)", "Per-core SPU2 Hardware Reverb"), not the word "Reverb Preset". Both are read back from the
+  // rendered widgets, so a card that was built but never fed shows up here.
+  return QStringLiteral("title='%1' preset='%2' delay='%3' buffer='%4' mode='%5'")
       .arg(reverbCardTitle_ != nullptr ? reverbCardTitle_->text() : QStringLiteral("?"))
-      .arg(reverbPresetLabel_ != nullptr ? reverbPresetLabel_->text() : QStringLiteral("?"))
-      .arg(reverbDelayLabel_ != nullptr ? reverbDelayLabel_->text() : QStringLiteral("?"))
+      .arg(reverbButton_ != nullptr ? reverbButton_->text() : QStringLiteral("?"))
+      .arg(reverbDelayVal_ != nullptr ? reverbDelayVal_->text() : QStringLiteral("?"))
+      .arg(reverbBufferVal_ != nullptr ? reverbBufferVal_->text() : QStringLiteral("?"))
       .arg(reverbModeLabel_ != nullptr ? reverbModeLabel_->text() : QStringLiteral("?"));
 }
 
@@ -1146,6 +1188,14 @@ QString SongPanel::summary() const {
           .arg(facts_.noteCount)
           .arg(facts_.channelsUsed)
           .arg(facts_.channelsBudget);
+  // THE CHIP BADGE AS RENDERED. `--report`/`--selftest-ui` read this line, and the chip is the one row that
+  // must not disagree with the hardware the budget belongs to: a PS2 song badged "PS1 SPU" is the defect
+  // plan 122 §122.2.6's "PS2 chip label" exists to prevent. Read from the LABEL, not from the driver id, so
+  // a missing branch in setFacts shows up here as the wrong word.
+  const QString chip =
+      QStringLiteral(" chip=\"%1\" arch=\"%2\"")
+          .arg(heroSystemBadge_ != nullptr ? heroSystemBadge_->text() : QStringLiteral("-"))
+          .arg(driverArchBadge_ != nullptr ? driverArchBadge_->text() : QStringLiteral("-"));
   // TEN VALUES, CHAINED IN TWO CALLS ON PURPOSE: a single `.arg(a…j)` cannot serve `%10` — Qt resolves the
   // lowest placeholder first and `%1` is a prefix of `%10`, which is the classic way to print a number in the
   // wrong slot. Splitting keeps every placeholder unambiguous.
@@ -1190,7 +1240,7 @@ QString SongPanel::summary() const {
           .arg((importNoteRow_ != nullptr && importNoteRow_->isVisibleTo(const_cast<SongPanel*>(this)))
                    ? 1
                    : 0);
-  return counts + memory + reverb + derived + importNote;
+  return counts + chip + memory + reverb + derived + importNote;
 }
 
 }  // namespace akseq::ui

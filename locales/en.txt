@@ -1217,6 +1217,11 @@ song.badge.snes = SNES S-DSP
 song.arch.snes = Super Nintendo
 song.badge.ps1 = PS1 SPU
 song.arch.ps1 = PlayStation 1
+# THE SECOND PLAYSTATION CHIP (plan 122 §122.2.6 "PS2 chip label"): an FFX / Square PS2 import runs on
+# the SPU2 (48 voices, 2 MB), not the PS1's SPU. Until these keys existed the Song tab badged every
+# non-SNES song "PS1 SPU", so 109 Battle reported PlayStation 1 hardware beside a PS2 sample budget.
+song.badge.ps2 = PS2 SPU2
+song.arch.ps2 = PlayStation 2
 song.badge.modified = MODIFIED
 song.badge.clean = CLEAN DECODED
 song.unit.length = m:ss

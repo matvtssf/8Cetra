@@ -169,39 +169,45 @@ ReverbDialog::ReverbDialog(const Theme& theme, const QString& effectName, int cu
     ffxNote->setObjectName(QStringLiteral("dialogNote"));
     column->addWidget(ffxNote);
 
-    // THE MEASURED PARAMETERS, straight from the config the Player runs — never retyped.
-    const akseq::chip::spu::Spu2ReverbConfig& rc = akseq::chip::spu::kFfxSpu2ReverbCore0;
-    const quint32 span = akseq::chip::spu::spu2ReverbSpan(rc);
-    QString params;
-    params += QStringLiteral("%1\n").arg(QString::fromUtf8(rc.name));
-    params += QStringLiteral("ESA 0x%1  EEA 0x%2  window %3 halfwords (%4 KiB)\n")
-                  .arg(rc.esa, 8, 16, QLatin1Char('0'))
-                  .arg(rc.eea, 8, 16, QLatin1Char('0'))
-                  .arg(span)
-                  .arg(span * 2.0 / 1024.0, 0, 'f', 1);
-    params += QStringLiteral("IIR 0x%1  COMB 0x%2 0x%3 0x%4 0x%5  WALL 0x%6  APF 0x%7 0x%8\n")
-                  .arg(rc.iirVol & 0xFFFF, 4, 16, QLatin1Char('0'))
-                  .arg(rc.comb1Vol & 0xFFFF, 4, 16, QLatin1Char('0'))
-                  .arg(rc.comb2Vol & 0xFFFF, 4, 16, QLatin1Char('0'))
-                  .arg(rc.comb3Vol & 0xFFFF, 4, 16, QLatin1Char('0'))
-                  .arg(rc.comb4Vol & 0xFFFF, 4, 16, QLatin1Char('0'))
-                  .arg(rc.wallVol & 0xFFFF, 4, 16, QLatin1Char('0'))
-                  .arg(rc.apf1Vol & 0xFFFF, 4, 16, QLatin1Char('0'))
-                  .arg(rc.apf2Vol & 0xFFFF, 4, 16, QLatin1Char('0'));
-    params += QStringLiteral("IN_COEF 0x%1 0x%2  EVOLL/R 0x%3  APF sizes %4 / %5")
-                  .arg(rc.inCoefL & 0xFFFF, 4, 16, QLatin1Char('0'))
-                  .arg(rc.inCoefR & 0xFFFF, 4, 16, QLatin1Char('0'))
-                  .arg(rc.evoll & 0xFFFF, 4, 16, QLatin1Char('0'))
-                  .arg(rc.apf1Size)
-                  .arg(rc.apf2Size);
-    auto* paramLabel = new QLabel(params, this);
-    paramLabel->setWordWrap(true);
-    paramLabel->setObjectName(QStringLiteral("dialogNote"));
-    QFont mono = paramLabel->font();
-    mono.setFamily(QStringLiteral("Consolas"));
-    mono.setStyleHint(QFont::Monospace);
-    paramLabel->setFont(mono);
-    column->addWidget(paramLabel);
+    // THE MEASURED PARAMETERS, straight from the configs the Player runs — never retyped. ONE PER CORE:
+    // the FFX driver writes TWO independent windows (core 0 and core 1), and the Player now runs both
+    // units, each fed its own core's voice sends (the P3 per-core split), so the dialog lists both. It
+    // used to print core 0 alone, which read as if the second core's room existed only on paper.
+    for (std::size_t core = 0; core < akseq::chip::spu::kSpu2ReverbCores; ++core) {
+      const akseq::chip::spu::Spu2ReverbConfig& rc = *akseq::chip::spu::kFfxSpu2ReverbConfigs[core];
+      const quint32 span = akseq::chip::spu::spu2ReverbSpan(rc);
+      QString params;
+      params += QStringLiteral("%1\n").arg(QString::fromUtf8(rc.name));
+      params += QStringLiteral("ESA 0x%1  EEA 0x%2  window %3 halfwords (%4 KiB)\n")
+                    .arg(rc.esa, 8, 16, QLatin1Char('0'))
+                    .arg(rc.eea, 8, 16, QLatin1Char('0'))
+                    .arg(span)
+                    .arg(span * 2.0 / 1024.0, 0, 'f', 1);
+      params += QStringLiteral("IIR 0x%1  COMB 0x%2 0x%3 0x%4 0x%5  WALL 0x%6  APF 0x%7 0x%8\n")
+                    .arg(rc.iirVol & 0xFFFF, 4, 16, QLatin1Char('0'))
+                    .arg(rc.comb1Vol & 0xFFFF, 4, 16, QLatin1Char('0'))
+                    .arg(rc.comb2Vol & 0xFFFF, 4, 16, QLatin1Char('0'))
+                    .arg(rc.comb3Vol & 0xFFFF, 4, 16, QLatin1Char('0'))
+                    .arg(rc.comb4Vol & 0xFFFF, 4, 16, QLatin1Char('0'))
+                    .arg(rc.wallVol & 0xFFFF, 4, 16, QLatin1Char('0'))
+                    .arg(rc.apf1Vol & 0xFFFF, 4, 16, QLatin1Char('0'))
+                    .arg(rc.apf2Vol & 0xFFFF, 4, 16, QLatin1Char('0'));
+      params += QStringLiteral("IN_COEF 0x%1 0x%2  EVOLL/R 0x%3 / 0x%4  APF sizes %5 / %6")
+                    .arg(rc.inCoefL & 0xFFFF, 4, 16, QLatin1Char('0'))
+                    .arg(rc.inCoefR & 0xFFFF, 4, 16, QLatin1Char('0'))
+                    .arg(rc.evoll & 0xFFFF, 4, 16, QLatin1Char('0'))
+                    .arg(rc.evolr & 0xFFFF, 4, 16, QLatin1Char('0'))
+                    .arg(rc.apf1Size)
+                    .arg(rc.apf2Size);
+      auto* paramLabel = new QLabel(params, this);
+      paramLabel->setWordWrap(true);
+      paramLabel->setObjectName(QStringLiteral("dialogNote"));
+      QFont mono = paramLabel->font();
+      mono.setFamily(QStringLiteral("Consolas"));
+      mono.setStyleHint(QFont::Monospace);
+      paramLabel->setFont(mono);
+      column->addWidget(paramLabel);
+    }
   }
 
   auto* buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel, this);

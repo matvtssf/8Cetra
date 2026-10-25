@@ -39,9 +39,12 @@ model ceiling, **bank numbers**, **more effects** where the PS2 driver has them,
 second 24 channels, and a research round that maps the FFX BGM opcodes with the **PSF-SPU-Player MCP** as the
 oracle. This is a multi-round effort; this document fixes the shape before code.
 
-The target list from docs/120 (D5) is unchanged: PS2 is **playback/session hardware and an input family**, not a
+~~The target list from docs/120 (D5) is unchanged: PS2 is playback/session hardware and an input family, not a
 new export target. FFX converts outward to `ff9` (24-voice downsizing, loss ledger) until the user decides a PS2
-writer is worth a separate round.
+writer is worth a separate round.~~ — **superseded by the decision block at the top of this document
+(2026-10-21): PS2 IS an output target.** The `ffx` writer exports PSF2 (data-only, user-supplied
+`ffx.psf2lib`, §122.2.8), FFX importing defaults to it, and `ff9` remains available as the 24-voice downsize
+target with its loss ledger.
 
 ## 122.1 Measured facts (2026-10-21)
 
@@ -103,7 +106,8 @@ output rate, reverb architecture, channel-strip size. Two profiles at first:
 
 The profile drives the Player (voice arrays, core grouping, allocation), the ARAM budget, the audio-rate
 handling, the VU strip and the tests. Song imports declare which profile they need; the shell switches profiles
-when the session/import does. A PS2 session is playback hardware, not an export target.
+when the session/import does. ~~A PS2 session is playback hardware, not an export target.~~ — **reversed
+2026-10-21 (§122.0): the `ffx` writer exports PSF2 and an FFX import targets it by default.**
 
 ### 122.2.2 Model capacity: tracks up to 64
 
@@ -261,6 +265,43 @@ while") — each phase is independently verifiable and committed.
    list (currently no, D5).
 10. ~~**No PS2 output target.**~~ **REVERSED by the user, 2026-10-21** (decision block at the top):
     PS2 IS an output target; an FF10 output driver exports PSF2 (§122.2.8, docs/123 §123.8 item 9).
+
+### 122.6a Resolution status (executed 2026-10-21 → 2026-10-24)
+
+Each risk above is closed or has a named, measured residual. The implementation record is
+docs/144-ffx-ps2-support.md; the round summary is docs/STATE.md.
+
+1. **Oracle dependency** — closed. The write decoder was extended for SPU2 in the external MCP build
+   (docs/123 §123.7: `0xBF900xxx` space, 2×24 voice snapshots, per-core control); no oracle code is in
+   this repository. The remaining limit is honest: `psf_spu_trace` logs registers/snapshots, not PCM, so
+   "reverb wet-audio parity" is not measurable with it (docs/123 §123.7, docs/144 §3).
+2. **IRX roles** — closed. `ffxpatch.irx` (141 KB) owns the BGM interpreter; the dispatcher is at
+   `0x6314` with its 128-entry table at `0x17500`; `libsd.irx` is Sony's library (docs/123 §123.3).
+3. **Synthetic PSF2 repacking** — closed. `scratch/ps2/psf2tool.py` rebuilds a minipsf2; an unmodified
+   repack produced a byte-identical oracle trace (docs/123 intro), which is what makes the synthetic-law
+   measurements admissible.
+4. **Core usage** — measured and corrected. **Core 1 IS used by 3 songs** (110 Victory!, 221 Ride ze
+   Shoopuf, 412 Darkness, max 6 simultaneous); max simultaneous on core 0 = 24; no song exceeds 24
+   core-0-only distinct voices (docs/123 §123.6). The 48-voice profile therefore serves real songs, and the
+   ff9 downsize touches 3 songs plus two at-exactly-24 cases.
+5. **Rate** — decided in P1: the mix stays at the session's output rate; the SPU pitch unit is
+   44100-referenced on both chips, so native-48k mixing was measured to change nothing audible. Recorded in
+   `config/driver.h` (`HardwareProfile::dacRate` comment) and pinned by `tests/player_dynamic_alloc.cpp`.
+6. **Track ceiling** — landed as `kMaxModelTracks = 64` + `uint64_t trackBits` (commits `ce5ca62`,
+   `8323526`), writer caps unchanged at their own formats' limits.
+7. **Bank numbers** — landed as `AkaoBank::id` (commit `5837b3b`); FFX sets it to the WD id (92/92 checked)
+   and the instrument rows are bank-labelled (docs/144 §2). The FFX format has one WD per song (docs/123
+   §123.8 item 4), so the multi-bank machinery is unnecessary for FFX but the identity slots into FF9's
+   `FE 14` semantics.
+8. **Effect coverage** — every FFX-used command maps or is dropped with a `square-ps2: dropped 0xNN` line
+   (docs/123 §123.3, docs/144 §3); the P3 effect set (sustain, bend+sensitivity, LFO 1/2, ADSR fields, track
+   flags, tempo map) is carried into the model's existing vocabulary. The FFX-unused [U] opcode bodies are
+   listed for completeness and cannot be reached by the 92-song corpus.
+9. **Open decisions for the user** — all four answered by later instructions: the VU views became the
+   SFC/PSX/PS2 system-mode buttons (8/24/48 cells) at the user's 2026-10-22 request (docs/144 §2); the rate
+   is the session rate (risk 5); the buttons make the PS2 view selectable on any song, with an FFX import
+   defaulting to it; and the PS2 output writer was ordered on 2026-10-21 (risk 10).
+10. **No PS2 output target** — reversed; the `ffx` writer landed (commit `bb421c0`, docs/144 §4).
 
 ## 122.7 Non-goals
 
