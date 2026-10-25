@@ -10,6 +10,27 @@ if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
 endif()
 
 # ---------------------------------------------------------------------------
+# THE SVG ASSETS, LISTED ONCE FOR BOTH CONSUMERS.
+#
+# The user assigned replacement SVGs to 8Cetra's drawn glyphs through `tools/icon_workbench` (the workbench
+# stores one `<icon-id>.svg` per glyph there, with `currentColor` so the theme still tints it). "Any chance we
+# can install them?" — installing means the app RENDERS those files instead of painting the glyph, so they are
+# compiled into the binary as Qt resources (no asset path to lose at run time, no installer question).
+#
+# The list lives here, at the top level, because TWO targets must embed the same files: the shell
+# (`ui/CMakeLists.txt`) and the MCP gate (`tests/CMakeLists.txt`), which compiles the real shell sources.
+# `CONFIGURE_DEPENDS` means a new stored SVG is picked up by the next build without a hand-edited file list —
+# the workbench's whole workflow is "paste an SVG, store it, rebuild", and a stale list would silently ignore
+# the newest assignment.
+#
+# The background is embedded beside them: `ui/maestro.svg` is the user's requested default background, painted
+# through the same Qt SVG renderer (see `ui/svg_icons.cpp`). Both lists are empty-safe: a checkout without the
+# assets (or a kit without Qt6::Svg) simply keeps the painted glyphs.
+set(AKSEQ_SVG_ICON_DIR "${CMAKE_SOURCE_DIR}/tools/icon_workbench/svg")
+file(GLOB AKSEQ_SVG_ICON_FILES CONFIGURE_DEPENDS "${AKSEQ_SVG_ICON_DIR}/*.svg")
+set(AKSEQ_SVG_BACKGROUND_FILES "${CMAKE_SOURCE_DIR}/ui/maestro.svg")
+
+# ---------------------------------------------------------------------------
 # zlib: use the system copy if there is one, otherwise fetch a pinned release.
 # Pinned so builds are reproducible and independent of the host's packages.
 # ---------------------------------------------------------------------------
@@ -100,6 +121,10 @@ set(AKSEQ_UI_SOURCES
   cakewalk_zoom_widget.cpp
   icons.h
   icons.cpp
+  # THE SVG ASSETS (the user's workbench assignments): the loader for the embedded icon SVGs and the default
+  # background. CMake embeds the files as Qt resources; this target compiles the render side.
+  svg_icons.h
+  svg_icons.cpp
   shell.h
   shell.cpp
   playback.h

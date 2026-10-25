@@ -1,4 +1,5 @@
 #include "cakewalk_zoom_widget.h"
+#include "svg_icons.h"
 
 #include <QApplication>
 #include <QCursor>
@@ -6,12 +7,30 @@
 #include <QMouseEvent>
 #include <QPainter>
 #include <QPainterPath>
+#include <QPixmap>
 #include <QScreen>
 
 #include <algorithm>
 #include <cmath>
 
 namespace akseq::ui {
+
+namespace {
+
+// THE PLUS GLYPH. The user assigned `glyph.zoom.plus` in the workbench; there is no assignment for the minus
+// (`glyph.zoom.minus` has never been stored), so the minus keeps its drawn form. Returns a null pixmap when
+// this build carries no asset, and every caller then keeps the drawn glyph — an unassigned control must never
+// become an empty square.
+//
+// The text path below is deliberately kept as well: the ZoomTrackModal's two +/- labels needed a character
+// before this, and the modal is the one place where the plus is a LABEL rather than a hit area.
+QPixmap plusGlyph(const Theme& theme, int size, qreal dpr) {
+  const QString id = QStringLiteral("glyph.zoom.plus");
+  if (!svgIconAvailable(id)) return {};
+  return svgIconPixmap(id, theme.textPrimary, size, dpr);
+}
+
+}  // namespace
 
 // -------------------------------------------------------------------------------------------------
 // ZoomTrackModal — the click-and-hold zoom track modal popup.
@@ -61,11 +80,25 @@ class ZoomTrackModal : public QWidget {
 
     p.setFont(theme_.uiFont(0, true));
 
+    // Draws an assigned glyph (a pixmap that carries its own device pixel ratio) centred in `r`.
+    const auto drawGlyph = [&p](const QPixmap& glyph, const QRect& r) {
+      const QSizeF g = glyph.deviceIndependentSize();
+      p.drawPixmap(QPointF(r.left() + (r.width() - g.width()) / 2.0,
+                           r.top() + (r.height() - g.height()) / 2.0),
+                   glyph);
+    };
+
     if (orientation_ == Qt::Vertical) {
-      // Top "-" label, bottom "+" label:
+      // Top "-" label, bottom "+" label. The plus is the user's assigned SVG when this build carries it; the
+      // minus has no assignment and keeps the text character.
       p.setPen(theme_.textPrimary);
       p.drawText(QRect(0, 5, width(), 16), Qt::AlignCenter, QStringLiteral("−"));
-      p.drawText(QRect(0, height() - 21, width(), 16), Qt::AlignCenter, QStringLiteral("+"));
+      const QPixmap plus = plusGlyph(theme_, 16, p.device()->devicePixelRatioF());
+      if (!plus.isNull()) {
+        drawGlyph(plus, QRect(0, height() - 21, width(), 16));
+      } else {
+        p.drawText(QRect(0, height() - 21, width(), 16), Qt::AlignCenter, QStringLiteral("+"));
+      }
 
       // Central track groove:
       const int trackX = width() / 2;
@@ -87,10 +120,15 @@ class ZoomTrackModal : public QWidget {
       p.setBrush(theme_.accent);
       p.drawRoundedRect(thumb, 3.0, 3.0);
     } else {
-      // Left "-" label, right "+" label:
+      // Left "-" label, right "+" label. Same rule: assigned SVG for the plus, text character for the minus.
       p.setPen(theme_.textPrimary);
       p.drawText(QRect(5, 0, 16, height()), Qt::AlignCenter, QStringLiteral("−"));
-      p.drawText(QRect(width() - 21, 0, 16, height()), Qt::AlignCenter, QStringLiteral("+"));
+      const QPixmap plus = plusGlyph(theme_, 16, p.device()->devicePixelRatioF());
+      if (!plus.isNull()) {
+        drawGlyph(plus, QRect(width() - 21, 0, 16, height()));
+      } else {
+        p.drawText(QRect(width() - 21, 0, 16, height()), Qt::AlignCenter, QStringLiteral("+"));
+      }
 
       // Central track groove:
       const int trackY = height() / 2;
@@ -248,9 +286,19 @@ void CakewalkZoomWidget::paintEvent(QPaintEvent* /*event*/) {
     p.setPen(QPen(theme_.border, 1.0));
     p.drawRect(r.adjusted(0, 0, -1, -1));
 
-    // Glyph
+    // Glyph. The "+" is the user's assigned `glyph.zoom.plus` SVG when this build carries it, drawn at the
+    // glyph's own catalog size; otherwise — and always for the minus, which has no assignment — the drawn
+    // arms. The buttons' hit areas are the rects above and are untouched by this.
     const int cx = r.center().x();
     const int cy = r.center().y();
+    if (isPlus) {
+      const QPixmap plus = plusGlyph(theme_, 16, p.device()->devicePixelRatioF());
+      if (!plus.isNull()) {
+        const QSizeF g = plus.deviceIndependentSize();
+        p.drawPixmap(QPointF(cx - g.width() / 2.0, cy - g.height() / 2.0), plus);
+        return;
+      }
+    }
     const int arm = std::max(2, (std::min(r.width(), r.height()) - 6) / 2);
     p.setPen(QPen(theme_.textPrimary, 1.2));
     p.drawLine(cx - arm, cy, cx + arm, cy);

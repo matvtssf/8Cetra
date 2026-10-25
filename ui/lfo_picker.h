@@ -70,6 +70,11 @@ class LfoShapeButton : public QAbstractButton {
 // the button opens, so the picture cannot be of a look-alike. Only written when a check asks for it.
 [[nodiscard]] bool writeLfoPickerDialogShotForCheck(const Theme& theme, int currentForm, const QString& path);
 
+// THE MODAL, CONSTRUCTED BUT NOT SHOWN, for `--shot-dialog lfopicker`. The dialog's class lives in the .cpp, so
+// the shell cannot name it; this factory hands back the same instance the Form button opens, which is what a
+// photograph of the modal must be. See `dialogForCheck` in shell.cpp.
+[[nodiscard]] QDialog* makeLfoPickerDialogForCheck(int currentForm, const Theme& theme, QWidget* parent);
+
 }  // namespace akseq::ui
 
 #endif  // AKSEQ_UI_LFO_PICKER_H

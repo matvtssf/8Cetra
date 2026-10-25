@@ -1103,7 +1103,10 @@ InstrumentMappingDialog::InstrumentMappingDialog(
                                "QSpinBox#mapTransposeBox:focus { border: 1px solid %5; }"
                                "QSpinBox#mapTransposeBox::up-button, QSpinBox#mapTransposeBox::down-button { width: 0px; height: 0px; border: none; }"
                                "QSpinBox#mapTransposeBox QLineEdit { background: transparent; border: none; padding: 0px; margin: 0px; min-height: 0px; color: %2; }")
-                    .arg(theme.textDim.name(), theme.textPrimary.name(), theme.paneBg.name(),
+                    // %3 IS THE CONTROL SURFACE, not `paneBg`. The transpose box is an input, and paneBg is
+                    // the near-black the user reported as a black box; every other input in every modal now
+                    // takes controlBg from the shared sheet, so this local override matches it.
+                    .arg(theme.textDim.name(), theme.textPrimary.name(), theme.controlBg.name(),
                          theme.border.name(), theme.accent.name()));
 
   auto* col = new QVBoxLayout(this);

@@ -1820,10 +1820,8 @@ QWidget* InstrumentPanel::buildStrip(int row, akseq::config::InstrumentKind kind
     }, strip, kStripKnobDiameter);
     knob->setValue(value);
     if (formatter) knob->setValueFormatter(std::move(formatter));
-    // NO BODY FILL ON A STRIP: the user asked for "no background colours for the knobs ... or at least
-    // make it the same colour as the row", and with the disc off the strip's own background (selected or
-    // not) shows through, which is exactly "the same colour as the row".
-    knob->setBodyVisible(false);
+    // NO BODY FILL TO TURN OFF ANY MORE: the knob itself paints only its track and value arc (the user's
+    // 2026-10-24 redesign), so the strip's own background — selected or not — shows through unchanged.
     knob->setToolTip(QString::fromStdString(akseq::loc::tr(tipKey)));
     layout->addWidget(knobCell(knob), 0, Qt::AlignVCenter);
   };

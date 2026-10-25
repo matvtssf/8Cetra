@@ -145,6 +145,12 @@ class LfoPickerDialog : public QDialog {
   LfoPickerDialog(int currentForm, const Theme& theme, QWidget* parent) : QDialog(parent) {
     setWindowTitle(QString::fromStdString(akseq::loc::tr("effect.edit.formPickerTitle")));
     setWindowFlags(windowFlags() & ~Qt::WindowContextHelpButtonHint);
+    // THE SHARED DIALOG SHEET, because this modal had none. Its body and the gaps between the cells fell
+    // through to the shell's global `QWidget { background: @window; }` and were painted windowBg #0e1015 -
+    // the 18% near-black measured around the 16 control-faced cells before this line. The cells paint their
+    // own faces, so the sheet changes nothing about them; it gives the surrounding surface the theme's
+    // dialog panel instead of the shell's darkest one.
+    setStyleSheet(theme.dialogStyleSheet());
     auto* layout = new QVBoxLayout(this);
     layout->setContentsMargins(6, 6, 6, 6);
     layout->setSpacing(4);
@@ -232,6 +238,10 @@ bool writeLfoPickerDialogShotForCheck(const Theme& theme, int currentForm, const
   QApplication::processEvents();
   dialog.close();
   return !shot.isNull() && shot.save(path, "PNG");
+}
+
+QDialog* makeLfoPickerDialogForCheck(int currentForm, const Theme& theme, QWidget* parent) {
+  return new LfoPickerDialog(currentForm, theme, parent);
 }
 
 QImage renderLfoFormGridForCheck(const Theme& theme, QSize cell, int columns) {

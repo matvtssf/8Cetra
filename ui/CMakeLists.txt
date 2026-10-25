@@ -3,7 +3,7 @@
 # This target is ADDITIVE. The Win32 shell in app/ keeps building until the Qt shell reaches parity
 # (phase Q7), so the project is never without a working UI. Nothing in core/ changes for this.
 
-find_package(Qt6 QUIET COMPONENTS Core Gui Widgets)
+find_package(Qt6 QUIET COMPONENTS Core Gui Widgets Svg)
 
 if(NOT Qt6_FOUND)
   message(STATUS "akseq-ui: Qt6 not found; the Qt shell is skipped (set CMAKE_PREFIX_PATH to your Qt kit)")
@@ -24,7 +24,6 @@ endif()
 
 add_executable(akseq-qt WIN32
   main.cpp
-  ${AKSEQ_UI_SOURCES}
 )
 
 # THE IN-APP MCP SERVER (docs/47). Winsock + std::thread rather than QTcpServer, deliberately: a Qt network
@@ -47,6 +46,32 @@ endif()
 
 target_include_directories(akseq-qt PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 target_link_libraries(akseq-qt PRIVATE akseq_core Qt6::Core Qt6::Gui Qt6::Widgets)
+
+# THE SVG ICON ASSETS (the user's workbench assignments) AND THE DEFAULT BACKGROUND.
+#
+# Qt6::Svg is the renderer `ui/svg_icons.cpp` uses; the kit has it, but a kit without it must still configure —
+# so the compile definition is what the source tests, and without it every icon keeps its painted form. The
+# resources are embedded from the top-level lists so the shell and the MCP gate embed exactly the same bytes;
+# `qt6_add_resources` keeps the resource alias equal to the file name (`:/icons/<icon-id>.svg`), which is the
+# lookup key `svg_icons.cpp` derives from the icon id.
+if(TARGET Qt6::Svg)
+  target_link_libraries(akseq-qt PRIVATE Qt6::Svg)
+  target_compile_definitions(akseq-qt PRIVATE AKSEQ_HAS_QT_SVG=1)
+  if(AKSEQ_SVG_ICON_FILES)
+    qt6_add_resources(akseq-qt "akseq_svg_icons"
+      PREFIX "/icons"
+      BASE "${AKSEQ_SVG_ICON_DIR}"
+      FILES ${AKSEQ_SVG_ICON_FILES})
+  endif()
+  if(EXISTS "${AKSEQ_SVG_BACKGROUND_FILES}")
+    qt6_add_resources(akseq-qt "akseq_svg_background"
+      PREFIX "/background"
+      BASE "${CMAKE_SOURCE_DIR}/ui"
+      FILES ${AKSEQ_SVG_BACKGROUND_FILES})
+  endif()
+else()
+  message(STATUS "akseq-ui: Qt6::Svg not found; icons keep their painted forms and the SVG background is off")
+endif()
 
 # THE FIXTURE DIRECTORIES, for `--selftest-hex` (docs/89). They are the SAME user-supplied directories the core
 # gates compile in (never committed): FF7PSF for the PSF half and FF5SNES for the .spc half. Compiled in rather

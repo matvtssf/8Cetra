@@ -1,5 +1,6 @@
 #include "piano_roll_view.h"
 #include "cakewalk_zoom_widget.h"
+#include "svg_icons.h"
 
 #include "akseq/loc/loc.h"
 #include "akseq/edit/song_edit.h"
@@ -8,6 +9,8 @@
 #include <QElapsedTimer>
 #include <QGuiApplication>
 #include <QHBoxLayout>
+#include <QHash>
+#include <QImage>
 #include <QLabel>
 #include <QLinearGradient>
 #include <QPainter>
@@ -133,6 +136,130 @@ static const QCursor& getStopSignCursor() {
   return cur;
 }
 
+// ---- THE USER'S ASSIGNED CURSOR SVGs ----------------------------------------------------------
+//
+// The three custom cursors above are PAINTED in code, and the user replaced each through
+// tools/icon_workbench (`cursor.pencil`, `cursor.scissors`, `cursor.stopsign`). A cursor with an assignment
+// renders its SVG; one without keeps the painting — and so does a kit without Qt6::Svg, so the viewport never
+// loses its cursor.
+//
+// ORIENTATION IS NOT COSMETIC HERE. The stored SVGs are 24x24 lucide drawings whose action point is not where
+// the workbench recorded the painted cursor's hotspot: the pencil's tip is at the BOTTOM-left and the
+// scissors' blades point RIGHT, while the painted cursors' tips are at the top-left (hotspots (0,0)/(2,2)).
+// Rendered as-is, the pixels the user aims with would sit up to 20px from the click point — the note would be
+// drawn 20px away from where the pencil looks. Each flag below flips the glyph so its action point lands on
+// the recorded hotspot:
+//   * pencil: flip vertically -> tip at the top-left, shifted (-2,-2) so the tip sits ON (0,0);
+//   * scissors: flip horizontally -> blades left and loops right, like the painted cursor, shifted (-2,-2) so
+//     the upper blade tip sits on (2,2);
+//   * stop sign: symmetric; its centre already is the recorded (12,12).
+//
+// COLOUR: the stored SVGs are monochrome, so each takes the theme colour its painted twin's ink used —
+// textPrimary for the pencil and scissors, warning for the stop sign (the painted one is red). A 1px halo in
+// the shell's darkest surface colour is drawn under the glyph, because a cursor has to stay visible over BOTH
+// the dark panes and the light note rectangles; the painted cursors solved the same problem with light cores.
+static QPixmap assignedCursorPixmap(const Theme& theme, const char* id, const QColor& ink, bool flipX,
+                                    bool flipY, const QPoint& shift) {
+  if (id == nullptr) return {};
+  const QString name = QString::fromLatin1(id);
+  if (!svgIconAvailable(name)) return {};
+  // A mouse-move must not rasterise an SVG, so the composed cursor is cached. The key covers everything that
+  // changes a pixel: the id, the theme colour (a theme switch must recolour), the flips and the shift.
+  static QHash<QString, QPixmap> cache;
+  const QString key = QStringLiteral("%1|%2|%3|%4|%5|%6")
+                          .arg(name, ink.name(QColor::HexArgb))
+                          .arg(flipX)
+                          .arg(flipY)
+                          .arg(shift.x())
+                          .arg(shift.y());
+  if (const auto it = cache.constFind(key); it != cache.constEnd()) return it.value();
+
+  constexpr int kCursorSize = 24;
+  const QPixmap plain = svgIconPixmap(name, ink, kCursorSize, 1.0);
+  if (plain.isNull()) return {};
+  QImage glyph = plain.toImage();
+  if (flipX || flipY) {
+    // Qt 6.12's spelling: `QImage::mirrored` is deprecated (C4996 + /WX) in favour of `flipped`. The flags
+    // mean the same thing — Horizontal mirrors about the vertical axis, Vertical about the horizontal one.
+    Qt::Orientations flip;
+    if (flipX) flip |= Qt::Horizontal;
+    if (flipY) flip |= Qt::Vertical;
+    glyph = glyph.flipped(flip);
+  }
+  QImage halo(glyph.size(), QImage::Format_ARGB32_Premultiplied);
+  halo.fill(Qt::transparent);
+  {
+    QPainter hp(&halo);
+    hp.drawImage(0, 0, glyph);
+    hp.setCompositionMode(QPainter::CompositionMode_SourceIn);
+    hp.fillRect(halo.rect(), theme.windowBg);
+  }
+  QPixmap pixmap(kCursorSize, kCursorSize);
+  pixmap.fill(Qt::transparent);
+  {
+    QPainter p(&pixmap);
+    p.setRenderHint(QPainter::SmoothPixmapTransform, false);
+    const QPoint neighbours[] = {QPoint(-1, 0), QPoint(1, 0), QPoint(0, -1), QPoint(0, 1)};
+    for (const QPoint& offset : neighbours) p.drawImage(shift + offset, halo);
+    p.drawImage(shift, glyph);
+  }
+  cache.insert(key, pixmap);
+  return pixmap;
+}
+
+// The tool popup's glyph id + ink colour, kept beside the popup that uses them. The four ids are individual
+// workbench entries (`tool.pencil` ... `tool.delete`), so the user can assign one shape and leave the others
+// painted. The SVG is monochrome, so it is recoloured to the colour the painted glyph's dominant ink used.
+const char* toolSvgId(PianoRollTool tool) {
+  switch (tool) {
+    case PianoRollTool::Pencil: return "tool.pencil";
+    case PianoRollTool::Select: return "tool.select";
+    case PianoRollTool::Move:   return "tool.move";
+    case PianoRollTool::Delete: return "tool.delete";
+  }
+  return nullptr;
+}
+
+QColor toolSvgInk(PianoRollTool tool, const Theme& theme) {
+  switch (tool) {
+    case PianoRollTool::Pencil: return theme.textPrimary;  // the painted pencil is yellow, but its SVG is a
+                                                           // monochrome line drawing: white ink reads at 28px
+    case PianoRollTool::Select: return theme.accent;
+    case PianoRollTool::Move:   return theme.accentHover;
+    case PianoRollTool::Delete: return theme.warning;
+  }
+  return theme.textPrimary;
+}
+
+// The cursor the viewport gets: the assigned SVG (oriented onto the recorded hotspot) when present, else the
+// painted cursor from above.
+static QCursor pencilCursor(const Theme& theme) {
+  if (const QPixmap px = assignedCursorPixmap(theme, "cursor.pencil", theme.textPrimary, /*flipX=*/false,
+                                              /*flipY=*/true, QPoint(-2, -2));
+      !px.isNull()) {
+    return QCursor(px, 0, 0);  // the workbench's recorded hotspot
+  }
+  return getPencilCursor();
+}
+
+static QCursor scissorsCursor(const Theme& theme) {
+  if (const QPixmap px = assignedCursorPixmap(theme, "cursor.scissors", theme.textPrimary, /*flipX=*/true,
+                                              /*flipY=*/false, QPoint(-2, -2));
+      !px.isNull()) {
+    return QCursor(px, 2, 2);  // the workbench's recorded hotspot
+  }
+  return getScissorsCursor();
+}
+
+static QCursor stopSignCursor(const Theme& theme) {
+  if (const QPixmap px = assignedCursorPixmap(theme, "cursor.stopsign", theme.warning, /*flipX=*/false,
+                                              /*flipY=*/false, QPoint(0, 0));
+      !px.isNull()) {
+    return QCursor(px, 12, 12);  // the workbench's recorded hotspot (the circle's centre)
+  }
+  return getStopSignCursor();
+}
+
 }  // namespace
 
 ToolPopupWidget::ToolPopupWidget(const Theme& theme, ToolCallback onSelect,
@@ -164,43 +291,62 @@ ToolPopupWidget::ToolPopupWidget(const Theme& theme, ToolCallback onSelect,
     btn->setCursor(Qt::PointingHandCursor);
     btn->setToolTip(QString::fromStdString(akseq::loc::tr(descKey)));
 
-    QPixmap px(32, 32);
-    px.fill(Qt::transparent);
-    {
-      QPainter p(&px);
-      p.setRenderHint(QPainter::Antialiasing, true);
-      if (tool == PianoRollTool::Pencil) {
-        p.setBrush(QColor(245, 195, 35));
-        p.setPen(Qt::black);
-        QPolygonF b;
-        b << QPointF(10, 6) << QPointF(22, 18) << QPointF(18, 22) << QPointF(6, 10);
-        p.drawPolygon(b);
-        p.setBrush(Qt::black);
-        QPolygonF tip;
-        tip << QPointF(3, 7) << QPointF(7, 3) << QPointF(2, 2);
-        p.drawPolygon(tip);
-      } else if (tool == PianoRollTool::Select) {
-        QPolygonF arr;
-        arr << QPointF(8, 6) << QPointF(8, 24) << QPointF(14, 19) << QPointF(22, 19);
-        p.setPen(QPen(Qt::white, 1.5));
-        p.setBrush(theme_.accent);
-        p.drawPolygon(arr);
-      } else if (tool == PianoRollTool::Move) {
-        p.setPen(QPen(theme_.accentHover, 2.5, Qt::SolidLine, Qt::RoundCap));
-        p.drawLine(16, 6, 16, 26);
-        p.drawLine(6, 16, 26, 16);
-        p.setPen(QPen(Qt::white, 1.2));
-        p.drawLine(16, 6, 16, 26);
-        p.drawLine(6, 16, 26, 16);
-      } else if (tool == PianoRollTool::Delete) {
-        p.setPen(QPen(QColor(235, 75, 90), 2.0));
-        p.setBrush(QColor(235, 75, 90, 80));
-        p.drawRoundedRect(QRectF(8, 10, 16, 16), 3, 3);
-        p.drawLine(6, 10, 26, 10);
-        p.drawLine(12, 6, 20, 6);
+    // THE ASSIGNED SVG FIRST (ui/svg_icons.h), then the painted glyph. Each tool is a separate workbench id,
+    // so one can be assigned while another stays painted; the monochrome SVG takes the tool's semantic theme
+    // colour, and the 2x pixmap keeps it sharp on a scaled display. All four are painted today — the four
+    // stored tool.* files were duplicates made by the workbench's 2026-10-21 auto-store bug and are
+    // quarantined in tools/icon_workbench/svg/_leaked/ — but a future store installs itself with no code change.
+    QIcon toolIcon;
+    if (const char* svgId = toolSvgId(tool); svgId != nullptr) {
+      const QString id = QString::fromLatin1(svgId);
+      const QColor ink = toolSvgInk(tool, theme_);
+      const QPixmap normal = svgIconPixmap(id, ink, 32, 1.0);
+      if (!normal.isNull()) {
+        toolIcon = QIcon(normal);
+        const QPixmap hidpi = svgIconPixmap(id, ink, 32, 2.0);
+        if (!hidpi.isNull()) toolIcon.addPixmap(hidpi);
       }
     }
-    btn->setIcon(QIcon(px));
+    if (toolIcon.isNull()) {
+      QPixmap px(32, 32);
+      px.fill(Qt::transparent);
+      {
+        QPainter p(&px);
+        p.setRenderHint(QPainter::Antialiasing, true);
+        if (tool == PianoRollTool::Pencil) {
+          p.setBrush(QColor(245, 195, 35));
+          p.setPen(Qt::black);
+          QPolygonF b;
+          b << QPointF(10, 6) << QPointF(22, 18) << QPointF(18, 22) << QPointF(6, 10);
+          p.drawPolygon(b);
+          p.setBrush(Qt::black);
+          QPolygonF tip;
+          tip << QPointF(3, 7) << QPointF(7, 3) << QPointF(2, 2);
+          p.drawPolygon(tip);
+        } else if (tool == PianoRollTool::Select) {
+          QPolygonF arr;
+          arr << QPointF(8, 6) << QPointF(8, 24) << QPointF(14, 19) << QPointF(22, 19);
+          p.setPen(QPen(Qt::white, 1.5));
+          p.setBrush(theme_.accent);
+          p.drawPolygon(arr);
+        } else if (tool == PianoRollTool::Move) {
+          p.setPen(QPen(theme_.accentHover, 2.5, Qt::SolidLine, Qt::RoundCap));
+          p.drawLine(16, 6, 16, 26);
+          p.drawLine(6, 16, 26, 16);
+          p.setPen(QPen(Qt::white, 1.2));
+          p.drawLine(16, 6, 16, 26);
+          p.drawLine(6, 16, 26, 16);
+        } else if (tool == PianoRollTool::Delete) {
+          p.setPen(QPen(QColor(235, 75, 90), 2.0));
+          p.setBrush(QColor(235, 75, 90, 80));
+          p.drawRoundedRect(QRectF(8, 10, 16, 16), 3, 3);
+          p.drawLine(6, 10, 26, 10);
+          p.drawLine(12, 6, 20, 6);
+        }
+      }
+      toolIcon = QIcon(px);
+    }
+    btn->setIcon(toolIcon);
     btn->setIconSize(QSize(28, 28));
 
     const bool isCurrent = (currentTool_ == tool);
@@ -1339,6 +1485,11 @@ void PianoRollView::ensureStaticCache() {
     p.drawLine(x, kRulerHeight, x, h);
   }
 
+  // NOTE: the default background watermark (ui/maestro.svg) is deliberately NOT painted here. The user wants
+  // it ONLY on the page shown when no song is loaded ("not all the other tabs"), and the empty state is the
+  // Lead's EmptyStatePage in ui/shell.cpp. This pane must paint exactly what it painted before the SVG round:
+  // rows, grid, notes.
+
   const double layoutPpt = static_cast<double>(layout_.rollWidth) / sequenceLastTick();
   (void)layoutPpt;  // noteBoxFor derives the width from the same quantity
   for (const auto& note : layout_.notes) {
@@ -1898,18 +2049,18 @@ void PianoRollView::updateHoverCursor(const QPoint& pos, Qt::KeyboardModifiers m
 
   // Dead area by the piano roll before the song starts:
   if (pos.x() < xForTick(0)) {
-    viewport()->setCursor(getStopSignCursor());
+    viewport()->setCursor(stopSignCursor(theme_));
     return;
   }
 
   if (modifiers & Qt::AltModifier) {
-    viewport()->setCursor(getScissorsCursor());
+    viewport()->setCursor(scissorsCursor(theme_));
     return;
   }
 
   if (!hasLayout_ && seq_ != nullptr) rebuildLayout();
   if (!hasLayout_) {
-    viewport()->setCursor(currentTool_ == PianoRollTool::Pencil ? getPencilCursor() : Qt::ArrowCursor);
+    viewport()->setCursor(currentTool_ == PianoRollTool::Pencil ? pencilCursor(theme_) : Qt::ArrowCursor);
     return;
   }
 
@@ -1946,7 +2097,7 @@ void PianoRollView::updateHoverCursor(const QPoint& pos, Qt::KeyboardModifiers m
 
   // Over empty grid on piano roll:
   if (currentTool_ == PianoRollTool::Pencil) {
-    viewport()->setCursor(getPencilCursor());
+    viewport()->setCursor(pencilCursor(theme_));
   } else if (currentTool_ == PianoRollTool::Delete) {
     viewport()->setCursor(Qt::CrossCursor);
   } else {

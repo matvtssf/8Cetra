@@ -159,12 +159,18 @@ QColor ModulationShapeView::curveColour() const {
 }
 
 void ModulationShapeView::paintEvent(QPaintEvent*) {
-  // The Win32 modal's shapeArea: a darker well, a centre axis, then one cycle of the driver's form.
+  // The Win32 modal's shapeArea: a well, a centre axis, then one cycle of the driver's form.
   const QRect area = rect();
   if (area.width() < 2 || area.height() < 2) return;
 
   QPainter p(this);
-  p.fillRect(area, theme_.windowBg);  // RGB(14,16,22) in Win32 — the theme's darkest surface
+  // THE WELL IS A CARD SURFACE, NOT THE WINDOW'S DARKEST. Win32 filled it with RGB(14,16,22) - which is
+  // this theme's windowBg, i.e. the near-black the user asked to remove. The curve pane is a readout, so it
+  // takes `panelAltBg` (the same surface a dialog card uses) and a hairline rim to keep it reading as a
+  // distinct pane on the panel behind it. The curve colour itself is unchanged.
+  p.fillRect(area, theme_.panelAltBg);
+  p.setPen(QPen(theme_.border, 1));
+  p.drawRect(area.adjusted(0, 0, -1, -1));
 
   const int midY = area.top() + area.height() / 2;
   p.setPen(QPen(theme_.gridLineStrong, 1));
@@ -386,20 +392,28 @@ void ModulationDialog::buildLayout() {
 }
 
 void ModulationDialog::applyStyle() {
-  // One stylesheet for the whole dialog, so a surface is named once.
+  // THE SHARED DIALOG SHEET, THEN THIS MODAL'S OWN TWO DIFFERENCES. This dialog used to carry a
+  // buttons-only stylesheet and no dialog rule at all, so the shell's global
+  // `QMainWindow, QWidget { background: @window; }` filled the whole 440x300 panel and every layout row
+  // with windowBg #0e1015 - the "huge black body/curve pane" in the before screenshots. Applying the
+  // shared sheet brings the dialog surface, the transparent child containers and the text colours; the
+  // rules appended below keep the two things this modal deliberately does differently from other dialogs
+  // (a borderless value readout and a compact square stepper).
   //
-  // Every token goes in ONE multi-argument arg() chain on purpose: a chained single-argument arg()
-  // replaces the LOWEST-numbered placeholder, so inserting a token silently renumbers every later one
-  // — the failure docs/17 §17.9.1 records from applyTheme().
-  setStyleSheet(QStringLiteral("QPushButton { background: %1; color: %2; border: none;"
+  // Every token goes in ONE multi-argument arg() chain on purpose, in the SAME order the shared sheet
+  // documents: a chained single-argument arg() replaces the LOWEST-numbered placeholder, so inserting a
+  // token silently renumbers every later one - the failure docs/17 §17.9.1 records from applyTheme().
+  setStyleSheet(theme_.dialogStyleSheet() +
+                QStringLiteral("QPushButton { background: %1; color: %2; border: none;"
                                " border-radius: %3px; padding: 0px; }"
                                "QPushButton:hover { background: %4; }"
                                "QPushButton:pressed { background: %5; }"
                                // The value readout was TEXT on the panel in Win32, with no box: it had
-                               // no frame, so this spin box has none either.
+                               // no frame, so this spin box has none either - and no near-black fill.
                                "QSpinBox { background: transparent; color: %2; border: none;"
                                " padding: 0px; }"
-                               "QLabel { background: transparent; } QLabel#modHeading { color: %2; }"
+                               "QSpinBox:focus { border: none; }"
+                               "QLabel#modHeading { color: %2; }"
                                "QLabel#modSetting { color: %6; }"
                                "QLabel#modHint { color: %6; }")
                     .arg(theme_.controlBg.name(), theme_.textPrimary.name())

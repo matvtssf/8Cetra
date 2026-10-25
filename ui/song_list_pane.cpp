@@ -357,7 +357,11 @@ void SongListPane::applyStyles() {
                theme_.accent.name(),           // %5
                theme_.panelBg.name(),          // %6
                theme_.panelAltBg.lighter(115).name(), // %7
-               theme_.windowBg.name(),         // %8
+               // %8 IS TEXT ON THE ACCENT FILL. It was `windowBg` (#0e1015, near-black) — the selected row's
+               // text was drawn near-black on the accent plate, which read as a black smear in the round's
+               // "black backgrounds behind text" audit. The Theme has carried `textOnAccent` for exactly this
+               // since the UI-10 audit; the row is one more place that needed it.
+               theme_.textOnAccent.name(),     // %8
                theme_.accentHover.name())      // %9
       // THE EMPTY-TAB SENTENCE, a quiet line where the list would be.
       + QStringLiteral(

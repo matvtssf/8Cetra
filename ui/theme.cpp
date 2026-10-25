@@ -5,6 +5,7 @@
 
 #include <QFontDatabase>
 #include <array>
+#include <utility>
 
 namespace akseq::ui {
 
@@ -344,92 +345,184 @@ QColor Theme::slurHeldInstrumentColour(int program) const {
 }
 
 QString Theme::dialogStyleSheet() const {
-  // Colours come from this Theme and nowhere else: %1 panel, %2 text, %3 pane, %4 border, %5 control,
-  // %6 control hover, %7 textDim, %8 accent, %9 panelAlt, %10 accentHover, %11 textFaint.
-  return QStringLiteral(
-             // The dialog and its plain surfaces.
-             "QDialog { background: %1; color: %2; border: 1px solid %4; border-radius: 4px; }"
-             "QLabel { background: transparent; color: %2; border: none; }"
-             "QLabel#dialogNote { color: %7; font-size: " AKSEQ_QSS_PX_11 "; }"
+  // Colours come from this Theme and nowhere else. They are NAMED TOKENS (`@panel`, `@text`, ...) rather
+  // than `%1`-style placeholders; the last paragraph of this comment records the screenshot that made that
+  // a requirement.
+  //
+  // THE BLACK FILLED PANES THIS SHEET NOW PREVENTS (the user, 2026-10-24: "go through every modal and look
+  // for black filled panes. Remove the black colour ... there are black boxes in the export and black
+  // backgrounds behind text in check boxes ... yes Preferences is also a big one").
+  //
+  // Two different causes, both fixed here rather than one modal at a time:
+  //
+  //   * FALL-THROUGH. MainWindow::applyTheme sets `QMainWindow, QWidget { background: @window; }` on the
+  //     shell, and a dialog is its child, so every widget inside a modal that this sheet did not name was
+  //     filled with `windowBg` (#0e1015, the near-black the user calls black). That is what painted the
+  //     Preferences page, the Export format strip, the Modulation dialog's row containers and every
+  //     checkbox's own rectangle. The first rule below gives every widget in a modal NO background, so the
+  //     dialog's own surface shows through; the rules after it then hand back only the surfaces a modal
+  //     needs.
+  //   * THIS SHEET'S OWN SURFACES. Inputs, lists, tables, tabs and the checkbox indicator used `paneBg`
+  //     (#13161d) as a fill, which is the second near-black. They are now `controlBg` (a control's face)
+  //     or `panelAltBg` (a content surface) - never a near-black surface.
+  //
+  // ORDER IS LOAD-BEARING. Qt merges equal-specificity declarations in source order, the last one winning,
+  // so the catch-all MUST stay first: each later `QPushButton`/`QLineEdit`/... rule overrides it. A
+  // descendant selector such as `QDialog QWidget` would outrank those plain type selectors and strip the
+  // controls' faces - which is exactly the trap this paragraph exists to stop the next editor walking into.
+  //
+  // NAMED TOKENS, NOT `%1`, AND THAT IS A DEFECT FIX. The first version of this round kept `.arg(...)`
+  // placeholders and got the Preferences/Export tab pages painted SOLID ACCENT BLUE: one token in the middle
+  // (`paneBg`) stopped being used, so every later `%N` slid one slot and `%9` - meant to be the card surface
+  // - received accent #5894e8. QString's multi-argument arg() replaces the lowest-numbered placeholder on
+  // each pass, so an unused token silently renumbers everything after it, with no compile error and a
+  // plausible-looking colour. Named tokens cannot shift under each other, and a misspelt one leaves a
+  // visible `@token` in the sheet instead of a wrong colour. The replacement loop below is longest-token-first
+  // so that `@text` cannot eat the prefix of `@textDim`, and `@panel` is replaced before `@panelAlt`.
+  QString sheet = QStringLiteral(
+             "QWidget { background: transparent; }"
+             "QDialog { background: @panel; color: @text; border: 1px solid @border; border-radius: 4px; }"
+
+             // ---- text and labels (transparent: only the card or dialog behind them carries a surface) ----
+             "QLabel { background: transparent; color: @text; border: none; }"
+             "QLabel#dialogNote { color: @textDim; font-size: " AKSEQ_QSS_PX_11 "; }"
              // The About modal's expandable story pane: a read-only text browser that must disappear
              // into the card it scrolls inside, not draw its own surface over it.
-             "QTextBrowser#aboutStory { background: transparent; color: %2; border: none; }"
-             "QLabel#dialogHeaderTitle { font-weight: bold; font-size: " AKSEQ_QSS_PX_14 "; color: %2; }"
-             "QLabel#openPrompt { font-weight: bold; font-size: " AKSEQ_QSS_PX_14 "; color: %2; }"
-             "QLabel#openCardTitle { font-weight: bold; font-size: " AKSEQ_QSS_PX_13 "; color: %2; }"
-             "QLabel#openCardDesc { font-size: " AKSEQ_QSS_PX_11 "; color: %7; }"
-             "QLabel#openCardPlatformLabel { background: transparent; border: none; font-size: " AKSEQ_QSS_PX_14 "; font-weight: bold; color: %8; }"
-             "QLabel#openCardBadge { background: %1; border: 1px solid %4; border-radius: 2px;"
-             " padding: 2px 7px; font-weight: bold; font-size: " AKSEQ_QSS_PX_10 "; color: %8; }"
-             "QLabel#openCardArrow { font-size: " AKSEQ_QSS_PX_14 "; font-weight: bold; color: %7; }"
-             "QFrame#openCard:hover QLabel#openCardArrow { color: %10; }"
-             "QPushButton#modalCloseButton { background: transparent; border: none; color: %7; font-size: " AKSEQ_QSS_PX_13 "; font-weight: bold; padding: 0px; border-radius: 2px; }"
-             "QPushButton#modalCloseButton:hover { background: %6; color: #ffffff; }"
+             "QTextBrowser#aboutStory { background: transparent; color: @text; border: none; }"
+             "QLabel#dialogHeaderTitle { font-weight: bold; font-size: " AKSEQ_QSS_PX_14 "; color: @text; }"
+             "QLabel#openPrompt { font-weight: bold; font-size: " AKSEQ_QSS_PX_14 "; color: @text; }"
+             "QLabel#openCardTitle { font-weight: bold; font-size: " AKSEQ_QSS_PX_13 "; color: @text; }"
+             "QLabel#openCardDesc { font-size: " AKSEQ_QSS_PX_11 "; color: @textDim; }"
+             "QLabel#openCardPlatformLabel { background: transparent; border: none; font-size: " AKSEQ_QSS_PX_14 "; font-weight: bold; color: @accent; }"
+             "QLabel#openCardBadge { background: @panel; border: 1px solid @border; border-radius: 2px;"
+             " padding: 2px 7px; font-weight: bold; font-size: " AKSEQ_QSS_PX_10 "; color: @accent; }"
+             "QLabel#openCardArrow { font-size: " AKSEQ_QSS_PX_14 "; font-weight: bold; color: @textDim; }"
+             "QFrame#openCard:hover QLabel#openCardArrow { color: @accentHover; }"
+             "QPushButton#modalCloseButton { background: transparent; border: none; color: @textDim; font-size: " AKSEQ_QSS_PX_13 "; font-weight: bold; padding: 0px; border-radius: 2px; }"
+             "QPushButton#modalCloseButton:hover { background: @controlHover; color: #ffffff; }"
 
-             // Inputs.
-             "QSpinBox { background: %3; color: %2; border: 1px solid %4; border-radius: 2px; padding: 1px 4px; selection-background-color: %8; min-height: 22px; }"
-             "QSpinBox QLineEdit { background: transparent; border: none; padding: 0px; margin: 0px; min-height: 0px; color: %2; selection-background-color: %8; selection-color: #ffffff; }"
-             "QLineEdit, QComboBox { background: %3; color: %2; border: 1px solid %4; border-radius: 2px; padding: 4px 8px; selection-background-color: %8; min-height: 22px; }"
-             "QSpinBox:focus, QLineEdit:focus, QComboBox:focus { border: 1px solid %8; }"
-             "QComboBox QAbstractItemView { background: %1; color: %2; border: 1px solid %4;"
-             " selection-background-color: %8; selection-color: #ffffff; padding: 4px; }"
+             // ---- popups ----
+             // The effect rack's tab context menu is built with this same sheet, and a QMenu is a QWidget:
+             // without these rules the catch-all above would make the popup itself transparent.
+             "QMenu { background: @panel; color: @text; border: 1px solid @border; padding: 4px; }"
+             "QMenu::item { background: transparent; padding: 4px 22px 4px 18px; }"
+             "QMenu::item:selected { background: @accent; color: #ffffff; }"
+             "QMenu::item:disabled { color: @textFaint; }"
+             "QMenu::separator { height: 1px; background: @border; margin: 4px 6px; }"
 
-             // Plain buttons and dialog actions.
-             "QPushButton { background: %5; color: %2; border: 1px solid %4;"
+             // ---- inputs: the CONTROL surface, never a near-black well ----
+             "QLineEdit, QComboBox { background: @control; color: @text; border: 1px solid @border; border-radius: 2px;"
+             " padding: 4px 8px; selection-background-color: @accent; min-height: 22px; }"
+             "QSpinBox { background: @control; color: @text; border: 1px solid @border; border-radius: 2px;"
+             " padding: 1px 4px; selection-background-color: @accent; min-height: 22px; }"
+             "QSpinBox QLineEdit { background: transparent; border: none; padding: 0px; margin: 0px;"
+             " min-height: 0px; color: @text; selection-background-color: @accent; selection-color: #ffffff; }"
+             "QSpinBox:focus, QLineEdit:focus, QComboBox:focus { border: 1px solid @accent; }"
+             // THE STEPPER AND DROP-DOWN BOXES ARE DELIBERATELY NOT STYLED HERE. Qt's stylesheet engine
+             // (qstylesheetstyle.cpp, CC_SpinBox/CC_ComboBox) draws a styled sub-control box ITSELF and then
+             // draws the arrow from the `::up-arrow`/`::down-arrow` rule's `image` - once the box has a
+             // background or border, the base style is never asked for the glyph, so styling the box without
+             // shipping arrow image assets produced two blank tabs and a combo box with no drop-down arrow.
+             // Left unstyled, `QWindowsStyle` draws the whole button, and it takes its palette from this very
+             // rule (`configurePalette(ButtonText, Button)`), so the plate is the field's control surface and
+             // the glyph is the field's text ink. That is the only arrangement that gives a visible arrow
+             // without an image file, and images are outside the theme's one-source-of-colour rule.
+             "QComboBox QAbstractItemView { background: @panelAlt; color: @text; border: 1px solid @border;"
+             " selection-background-color: @accent; selection-color: #ffffff; padding: 4px; outline: none; }"
+
+             // ---- buttons and dialog actions ----
+             "QPushButton { background: @control; color: @text; border: 1px solid @border;"
              " border-radius: 2px; padding: 5px 16px; min-height: 22px; font-weight: 600; font-size: " AKSEQ_QSS_PX_12 "; }"
-             "QPushButton:hover { background: %6; border-color: %8; color: #ffffff; }"
-             "QPushButton:pressed { background: %9; }"
-             "QPushButton:disabled { background: %3; color: %11; border-color: %4; }"
-             "QPushButton:default, QPushButton#primaryButton { background: %8; color: #ffffff; border: 1px solid %8; }"
-             "QPushButton:default:hover, QPushButton#primaryButton:hover { background: %10; border-color: %10; }"
+             "QPushButton:hover { background: @controlHover; border-color: @accent; color: #ffffff; }"
+             "QPushButton:pressed { background: @panelAlt; }"
+             // A DISABLED BUTTON IS A QUIET CONTROL, not a black hole: the dialog's own surface with faint
+             // ink, so the Preferences > VST "Install" button (disabled while its switch is off) cannot read
+             // as a filled black box.
+             "QPushButton:disabled { background: @panel; color: @textFaint; border-color: @border; }"
+             "QPushButton:default, QPushButton#primaryButton { background: @accent; color: #ffffff; border: 1px solid @accent; }"
+             "QPushButton:default:hover, QPushButton#primaryButton:hover { background: @accentHover; border-color: @accentHover; }"
 
+             // ---- cards and headers ----
              // A PASSIVE CARD — a dialog's header strip. No hover state at all, so a pane the user can
              // only read cannot be mistaken for a control.
-             "QFrame#dialogCard { background: %9; border: 1px solid %4; border-radius: 2px; }"
+             "QFrame#dialogCard { background: @panelAlt; border: 1px solid @border; border-radius: 2px; }"
              // A DIALOG HEADER IS A TITLE AREA, NOT A PANEL: no face, no rim, so the prompt and its
              // sentence read as the top of the dialog instead of a box sitting inside it. Content cards
              // keep `dialogCard`; only the strip carrying the title and the ✕ is this.
              "QFrame#dialogHeaderStrip { background: transparent; border: none; }"
-
              // THE CLICKABLE CHOICE CARD in the Open modal — the ONLY `openCard` left, now that every
              // passive header is a `dialogCard`. This one IS a button, so it keeps its hover lift.
-             "QFrame#openCard { background: %9; border: 1px solid %4;"
+             "QFrame#openCard { background: @panelAlt; border: 1px solid @border;"
              " border-radius: 3px; padding: 0px; }"
-             "QFrame#openCard:hover { background: %6; border: 1px solid %8; }"
-             "QFrame#openCard:focus { border: 1px solid %8; }"
+             "QFrame#openCard:hover { background: @controlHover; border: 1px solid @accent; }"
+             "QFrame#openCard:focus { border: 1px solid @accent; }"
 
-             // Tables in modals.
-             "QTableWidget { background: %3; border: 1px solid %4; border-radius: 3px;"
-             " gridline-color: %4; selection-background-color: %6; color: %2; }"
-             "QTableWidget::item { padding: 6px 10px; border-bottom: 1px solid %4; color: %2; }"
-             "QTableWidget::item:selected { background: %9; color: %2; }"
-             "QHeaderView::section { background: %1; color: %7; border: none; border-bottom: 1px solid %4;"
-             " border-right: 1px solid %4; padding: 7px 10px; font-weight: bold; font-size: " AKSEQ_QSS_PX_11 "; }"
+             // ---- content surfaces: tables and lists are CARDS, so they take panelAlt ----
+             "QTableWidget { background: @panelAlt; border: 1px solid @border; border-radius: 3px;"
+             " gridline-color: @border; selection-background-color: @controlHover; color: @text; }"
+             "QTableWidget::item { padding: 6px 10px; border-bottom: 1px solid @border; color: @text; }"
+             "QTableWidget::item:selected { background: @controlHover; color: @text; }"
+             "QHeaderView::section { background: @panel; color: @textDim; border: none; border-bottom: 1px solid @border;"
+             " border-right: 1px solid @border; padding: 7px 10px; font-weight: bold; font-size: " AKSEQ_QSS_PX_11 "; }"
+             "QListWidget { background: @panelAlt; border: 1px solid @border; border-radius: 3px; color: @text; }"
+             "QListWidget::item { padding: 6px 10px; border-bottom: 1px solid rgba(255,255,255,0.03); color: @text; }"
+             "QListWidget::item:hover { background: @control; }"
+             "QListWidget::item:selected { background: @controlHover; color: #ffffff; }"
 
-             // Lists in modals.
-             "QListWidget { background: %3; border: 1px solid %4; border-radius: 3px; color: %2; }"
-             "QListWidget::item { padding: 6px 10px; border-bottom: 1px solid rgba(255,255,255,0.03); color: %2; }"
-             "QListWidget::item:selected { background: %6; color: #ffffff; }"
-             "QListWidget::item:hover { background: %9; }"
-
-             // Scroll areas.
+             // ---- scroll areas and their bars ----
              "QScrollArea { background: transparent; border: none; }"
              "QScrollArea > QWidget > QWidget { background: transparent; }"
+             // The shell's bars use paneBg for the track, which is a near-black strip inside a modal. A
+             // dialog's track is a card surface, its handle a control.
+             "QScrollBar:vertical { background: @panelAlt; width: 12px; margin: 0px; }"
+             "QScrollBar:horizontal { background: @panelAlt; height: 12px; margin: 0px; }"
+             "QScrollBar::handle:vertical { background: @controlHover; border-radius: 2px; min-height: 20px; }"
+             "QScrollBar::handle:horizontal { background: @controlHover; border-radius: 2px; min-width: 20px; }"
+             "QScrollBar::handle:hover { background: @accentHover; }"
+             "QScrollBar::add-line, QScrollBar::sub-line { width: 0px; height: 0px; background: transparent; }"
+             "QScrollBar::add-page, QScrollBar::sub-page { background: transparent; }"
 
-             // Tabs in modals.
-             "QTabWidget::pane { background: %9; border: 1px solid %4; border-radius: 3px; padding: 8px; }"
-             "QTabBar::tab { background: %3; color: %7; border: 1px solid %4; border-top-left-radius: 2px;"
+             // ---- tabs ----
+             // THE PAGE IS THE POINT: the tab widget's page widgets are ordinary QWidgets, so before the
+             // catch-all above they were filled with the shell's windowBg - the black Export strip and the
+             // black Preferences pane. The stack rule gives the surface explicitly, and the page rule styles
+             // the page widgets themselves (a direct child of the stack only, so no control inside a page is
+             // reached) with the same card surface. Belt and braces on purpose: a page that failed to be
+             // found by one selector must not fall back to the shell's windowBg.
+             "QTabWidget::pane { background: @panelAlt; border: 1px solid @border; border-radius: 3px; padding: 8px; }"
+             "QTabWidget > QStackedWidget { background: @panelAlt; }"
+             "QDialog QTabWidget > QStackedWidget > QWidget { background: @panelAlt; }"
+             "QTabBar::tab { background: @panel; color: @textDim; border: 1px solid @border; border-top-left-radius: 2px;"
              " border-top-right-radius: 2px; padding: 6px 16px; font-weight: bold; font-size: " AKSEQ_QSS_PX_11 "; margin-right: 2px; }"
-             "QTabBar::tab:selected { background: %9; color: %2; border-bottom: 1px solid %9; }"
-             "QTabBar::tab:hover { background: %6; }"
+             "QTabBar::tab:selected { background: @panelAlt; color: @text; border-bottom: 1px solid @panelAlt; }"
+             "QTabBar::tab:hover { background: @controlHover; }"
 
-             // Checkboxes in modals.
-             "QCheckBox { color: %2; font-size: " AKSEQ_QSS_PX_12 "; spacing: 8px; }"
-             "QCheckBox::indicator { width: 15px; height: 15px; border: 1px solid %4; border-radius: 2px; background: %3; }"
-             "QCheckBox::indicator:checked { background: %8; border-color: %8; }")
-      .arg(panelBg.name(), textPrimary.name(), paneBg.name(), border.name(), controlBg.name(),
-           controlBgHover.name(), textDim.name(), accent.name(), panelAltBg.name(), accentHover.name())
-      .arg(textFaint.name());
+             // ---- checkboxes ----
+             // The ROW is transparent (no black rectangle behind the words) and the INDICATOR is a control
+             // face that turns accent when checked - it used to be a near-black square, the other half of
+             // the user's "black backgrounds behind text in check boxes".
+             "QCheckBox { background: transparent; color: @text; font-size: " AKSEQ_QSS_PX_12 "; spacing: 8px; }"
+             "QCheckBox:disabled { color: @textFaint; }"
+             "QCheckBox::indicator { width: 15px; height: 15px; border: 1px solid @border; border-radius: 2px;"
+             " background: @control; }"
+             "QCheckBox::indicator:hover { border-color: @accent; }"
+             "QCheckBox::indicator:checked { background: @accent; border-color: @accent; }"
+             "QCheckBox::indicator:checked:hover { background: @accentHover; border-color: @accentHover; }");
+
+  // THE REPLACEMENT TABLE, longest token first. `@text` is a prefix of `@textDim`/`@textFaint`, `@panel` of
+  // `@panelAlt`, `@control` of `@controlHover`, `@accent` of `@accentHover` and `@pane` of `@panel`, so
+  // replacing a short token before its longer siblings would corrupt the longer one (`#20252fAlt`). Keep
+  // this order if a token is ever added.
+  const std::pair<const char*, QString> tokens[] = {
+      {"@controlHover", controlBgHover.name()}, {"@accentHover", accentHover.name()},
+      {"@textFaint", textFaint.name()},         {"@textDim", textDim.name()},
+      {"@panelAlt", panelAltBg.name()},         {"@panel", panelBg.name()},
+      {"@control", controlBg.name()},           {"@accent", accent.name()},
+      {"@border", border.name()},               {"@text", textPrimary.name()},
+      {"@pane", paneBg.name()},
+  };
+  for (const auto& [token, value] : tokens) sheet.replace(QLatin1String(token), value);
+  return sheet;
 }
 
 }  // namespace akseq::ui

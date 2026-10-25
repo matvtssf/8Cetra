@@ -523,6 +523,48 @@ def ref_png(png_id: str) -> Image.Image:
 
 
 # ---------------------------------------------------------------------------------------------
+# The auto-store rule — ONE place, and a selftest that pins it
+# ---------------------------------------------------------------------------------------------
+#
+# THE BUG THIS CODE EXISTS FOR (the user's 2026-10-21 assignment session, mtimes 22:14-22:32). The
+# workbench stores every valid paste automatically, because the whole workflow is "paste an SVG and it
+# is in". Two lines made that dangerous:
+#
+#   * `_user_edited` was set True by a paste and NEVER reset after the store, and
+#   * `_on_select` loaded a stored file but left the PREVIOUS icon's editor text in place when the
+#     newly selected icon had no stored file.
+#
+# So after one paste, clicking the next icon called `render_candidate()` with `_user_edited` still
+# True and the previous icon's SVG still in the box — and the automatic store wrote that same SVG
+# into the newly selected icon. Click through ten icons and the first SVG is stamped into all ten.
+# The evidence is 14 stored files that are byte-identical to an earlier one (quarantined in
+# svg/_leaked/ with hash proof): sidebar.sequencer/mml = sidebar.instruments, transport.* and
+# sidebar.gear = sidebar.samples, tool.* = chip, glyph.placeholder = glyph.zoom.plus,
+# glyph.window = cursor.stopsign.
+#
+# THE RULE, as two pure functions so `--selftest` can prove it without a Tk window:
+#   * selecting an icon shows ITS stored file, or the starter when it has none — never the old text;
+#   * the automatic store fires only for content the user contributed to THIS icon.
+
+
+def editor_text_on_select(stored_text: str | None) -> str:
+    """What `_on_select` puts in the editor: the icon's stored replacement, or the starter SVG.
+
+    `None` means the icon has no stored file. It must NOT mean "leave whatever was in the box": that
+    is the click-through leak (the previous icon's SVG then auto-stores into this one)."""
+    return STARTER_SVG if stored_text is None else stored_text
+
+
+def may_auto_store(user_edited: bool, edited_id: str | None, current_id: str) -> bool:
+    """Whether `render_candidate()` may store the editor's text for the CURRENT icon.
+
+    Both halves are required: the text must be user-contributed (`user_edited`), and it must have been
+    contributed to the icon that is selected now (`edited_id == current_id`). The second half is what
+    the 2026-10-21 bug was missing — a click moves the selection without clearing the first."""
+    return bool(user_edited) and edited_id is not None and edited_id == current_id
+
+
+# ---------------------------------------------------------------------------------------------
 # The app
 # ---------------------------------------------------------------------------------------------
 
@@ -535,8 +577,11 @@ class Workbench:
         self.current: dict | None = None
         self._render_job = None
         # False while the editor shows programmatic content (starter, a stored file); a store must
-        # never fire for those — only for what the user actually pasted or typed.
+        # never fire for those — only for what the user actually pasted or typed. `_edited_id` is WHICH
+        # icon that content was contributed to: a selection change resets it, so clicking on to another
+        # icon cannot auto-store the previous icon's SVG there (see `may_auto_store`).
         self._user_edited = False
+        self._edited_id: str | None = None
 
         root.title("8Cetra icon workbench")
         root.configure(bg=DARK_BG)
@@ -667,12 +712,19 @@ class Workbench:
         fi, ii = sel[0][1:].split("_")
         item = FAMILIES[int(fi)]["items"][int(ii)]
         self.current = item
+        # A pending debounce from the PREVIOUS icon must not fire against this one.
+        if self._render_job is not None:
+            self.root.after_cancel(self._render_job)
+            self._render_job = None
         stored = self._stored_path(item)
-        if item["size"] and stored.exists():
-            # Revisiting an icon loads its stored replacement, so past work is never hidden.
-            self.svg_text.delete("1.0", tk.END)
-            self.svg_text.insert("1.0", stored.read_text(encoding="utf-8"))
-            self._user_edited = False
+        stored_text = stored.read_text(encoding="utf-8") if item["size"] and stored.exists() else None
+        # THE CLICK-THROUGH LEAK LIVES HERE. Loading only when a stored file exists used to leave the
+        # previous icon's SVG in the editor for icons that had none; the auto-store then wrote it into
+        # this icon. Reset to the starter instead, and clear the edit ownership.
+        self.svg_text.delete("1.0", tk.END)
+        self.svg_text.insert("1.0", editor_text_on_select(stored_text))
+        self._user_edited = False
+        self._edited_id = None
         fam = FAMILIES[int(fi)]
         self.header.config(text=item["label"])
         src = fam.get("source", "")
@@ -717,12 +769,17 @@ class Workbench:
     def _show_menu(self, event) -> None:
         self._menu.tk_popup(event.x_root, event.y_root)
 
-    def _on_paste(self, _event=None) -> None:
+    def _mark_edited(self) -> None:
+        """The editor now holds content the user contributed to the CURRENT icon."""
         self._user_edited = True
+        self._edited_id = self.current["id"] if self.current is not None else None
+
+    def _on_paste(self, _event=None) -> None:
+        self._mark_edited()
         self.root.after(60, self.render_candidate)
 
     def _on_typed(self, _event=None) -> None:
-        self._user_edited = True
+        self._mark_edited()
         if self._render_job is not None:
             self.root.after_cancel(self._render_job)
         self._render_job = self.root.after(500, self.render_candidate)
@@ -742,10 +799,14 @@ class Workbench:
         item = self.current
         if item is None or not item["size"]:
             return
-        if not self._user_edited:
-            self._status("nothing new to store — paste or edit an SVG first")
+        if not may_auto_store(self._user_edited, self._edited_id, item["id"]):
+            self._status("nothing new to store for this icon — paste or edit an SVG first")
             return
         self._write_stored(item)
+        # Stored: the editor is no longer dirty, and it belongs to no icon until the user edits again.
+        # Without this reset the next icon's automatic store repeated this one's SVG (2026-10-21 leak).
+        self._user_edited = False
+        self._edited_id = None
         self._refresh_marks()
         self._status(f"stored: svg/{item['id']}.svg")
 
@@ -781,10 +842,15 @@ class Workbench:
                     continue
                 self._tile_label(self._strip_row, self.renderer.render(svg, s), 1, str(s))
             # A successful render means the pasted SVG is valid and "in": store it. Only for content
-            # the user actually contributed — never for the starter or a freshly-loaded stored file.
-            if self._user_edited:
+            # the user actually contributed to THIS icon — never for the starter, a freshly-loaded
+            # stored file, or the previous icon's text after a selection change (`may_auto_store`).
+            if may_auto_store(self._user_edited, self._edited_id, item["id"]):
                 try:
                     self._write_stored(item)
+                    # The store consumed the edit: clear it, or the next click would repeat the SVG
+                    # into the next icon — the whole 2026-10-21 leak.
+                    self._user_edited = False
+                    self._edited_id = None
                     self._refresh_marks()
                     self._status(f"stored: svg/{item['id']}.svg")
                 except OSError as exc:
@@ -799,7 +865,7 @@ class Workbench:
         if path:
             self.svg_text.delete("1.0", tk.END)
             self.svg_text.insert("1.0", Path(path).read_text(encoding="utf-8"))
-            self._user_edited = True
+            self._mark_edited()
             self.render_candidate()
 
     def save_pngs(self) -> None:
@@ -848,6 +914,23 @@ def run_selftest() -> int:
                     missing.append(png_id)
     if missing:
         failures.append(f"{len(missing)} reference PNGs missing, first: {missing[0]} — run icon_dump")
+    # THE 2026-10-21 AUTO-STORE LEAK, pinned. If these fail, one paste will again be stamped into every
+    # icon clicked afterwards, which is what produced the 14 byte-identical files in svg/_leaked/.
+    if editor_text_on_select(None) != STARTER_SVG:
+        failures.append("auto-store leak: selecting an unstored icon must show the starter SVG")
+    if editor_text_on_select("<svg/>") != "<svg/>":
+        failures.append("selecting a stored icon must show ITS stored SVG")
+    cases = [
+        (False, None, "sidebar.info", False),              # programmatic content never stores
+        (True, None, "sidebar.info", False),               # unowned content never stores
+        (True, "sidebar.song_list", "sidebar.info", False),  # PREVIOUS icon's paste, click-through
+        (True, "sidebar.info", "sidebar.info", True),      # the user's paste for the selected icon
+    ]
+    for user_edited, edited_id, current_id, expected in cases:
+        if may_auto_store(user_edited, edited_id, current_id) is not expected:
+            failures.append(
+                f"auto-store rule wrong for user_edited={user_edited} edited_id={edited_id} "
+                f"current={current_id}: expected {expected}")
     renderer = SvgRenderer()
     if not renderer.available:
         failures.append(f"svg_render.exe missing at {SVG_EXE}")

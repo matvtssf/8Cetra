@@ -51,6 +51,7 @@ class QPushButton;
 class QStackedWidget;
 class QTabBar;
 class QComboBox;
+class QDialog;
 class QToolButton;
 
 namespace akseq::ui {
@@ -333,5 +334,12 @@ class EffectRackView : public QWidget {
   // that paints in 40 ms is a widget that will feel broken long before anyone can measure it by eye.
   double lastPaintMs_ = 0.0;
 };
+
+// THE RACK'S TWO MODALS, CONSTRUCTED BUT NOT SHOWN, for `--shot-dialog addeffect|deleteconfirm`. Their classes
+// are defined in the .cpp, so the shell cannot name them; these factories hand back the same dialogs the + and
+// trash buttons open, which is the only honest subject for a photograph of those modals. See `dialogForCheck`
+// in shell.cpp.
+[[nodiscard]] QDialog* makeAddEffectDialogForCheck(const Theme& theme, QWidget* parent);
+[[nodiscard]] QDialog* makeConfirmDeleteEffectDialogForCheck(const Theme& theme, QWidget* parent);
 
 }  // namespace akseq::ui

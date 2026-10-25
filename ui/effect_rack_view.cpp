@@ -279,7 +279,8 @@ class NodeEditorPanel : public QWidget {
             }, knobRowWidget, 28);
             knob->setValue(std::clamp(kf.value, kf.min, kf.max));
             knob->setTheme(theme_);
-            knob->setBodyVisible(false);  // remove black circular background
+            // (The body disc this used to switch off is gone from the knob itself as of the 2026-10-24 flat
+            // redesign; the comment that lived here said "remove black circular background".)
             knob->setEnabled(!kf.readOnly);
             knobs_.push_back(knob);
             knobCol->addWidget(knob, 0, Qt::AlignHCenter);
@@ -4601,11 +4602,12 @@ class AddEffectDialog : public QDialog {
     col->addWidget(prompt);
 
     listWidget_ = new QListWidget(this);
-    listWidget_->setStyleSheet(QStringLiteral(
-        "QListWidget { background: %1; border: 1px solid %2; border-radius: 3px; color: %3; }"
-        "QListWidget::item { padding: 6px 10px; border-bottom: 1px solid %2; }"
-        "QListWidget::item:selected { background: %4; color: #ffffff; }")
-        .arg(theme_.paneBg.name(), theme_.border.name(), theme_.textPrimary.name(), theme_.accent.name()));
+    // THE SHARED SHEET ALREADY OWNS THIS LIST. This widget used to carry its own QSS, and the fill it chose
+    // was `paneBg` #13161d - the near-black that filled 47% of the Add Effect modal in the before
+    // screenshots (the user's "black boxes ... remove the black colour"). The dialog's
+    // `Theme::dialogStyleSheet()` now styles every QListWidget in a modal as a `panelAltBg` card with a
+    // controlBg selection, so a second copy of those rules here would only be a place for the two to drift
+    // apart. Removed rather than recoloured, which also keeps this file free of colour decisions.
 
     std::vector<EffectKind> candidates;
     candidates.push_back(EffectKind::Volume);
@@ -5413,6 +5415,16 @@ double EffectRackView::lastPaintMs() const {
     if (page != nullptr) worst = std::max(worst, page->lastPaintMs());
   }
   return worst;
+}
+
+QDialog* makeAddEffectDialogForCheck(const Theme& theme, QWidget* parent) {
+  // The capture has no session track, so the Photoshop vocabulary and no existing kinds: the dialog's LIST is
+  // what the photograph is for, and it is the same widget `openAddEffectDialog` builds.
+  return new AddEffectDialog(theme, akseq::edit::EffectNameFamily::PlayStation, {}, parent);
+}
+
+QDialog* makeConfirmDeleteEffectDialogForCheck(const Theme& theme, QWidget* parent) {
+  return new ConfirmDeleteDialog(theme, QStringLiteral("Volume"), 1, parent);
 }
 
 }  // namespace akseq::ui

@@ -732,7 +732,7 @@ include(signal_audit.cmake)
 # line, HTTP framing, inertness by an actual connect) and is run by `tools/akseq_mcp_probe.ps1`. A ctest case
 # that opened a port would depend on a free port and could collide with a developer's running app, which is
 # the flakiness this project has been bitten by.
-find_package(Qt6 QUIET COMPONENTS Core Gui Widgets)
+find_package(Qt6 QUIET COMPONENTS Core Gui Widgets Svg)
 if(Qt6_FOUND AND TARGET akseq-qt AND DEFINED AKSEQ_UI_SOURCES_ABS)
   add_executable(gate_mcp_transport gate_mcp_transport.cpp ${AKSEQ_UI_SOURCES_ABS})
   # AUTOMOC FOR THIS TARGET, and it is required rather than tidy: the shell's classes declare Q_OBJECT, and
@@ -743,6 +743,25 @@ if(Qt6_FOUND AND TARGET akseq-qt AND DEFINED AKSEQ_UI_SOURCES_ABS)
   set_target_properties(gate_mcp_transport PROPERTIES AUTOMOC ON)
   target_include_directories(gate_mcp_transport PRIVATE ${CMAKE_SOURCE_DIR}/ui)
   target_link_libraries(gate_mcp_transport PRIVATE akseq_core Qt6::Core Qt6::Gui Qt6::Widgets)
+  # THE SAME SVG RESOURCES THE PRODUCT EMBEDS. The gate compiles the real shell sources, and a shell whose
+  # icons came from one resource set in the app and another (or none) in the gate would be exactly the
+  # "gate that measures a different program" this project forbids. Top-level lists, one definition.
+  if(TARGET Qt6::Svg)
+    target_link_libraries(gate_mcp_transport PRIVATE Qt6::Svg)
+    target_compile_definitions(gate_mcp_transport PRIVATE AKSEQ_HAS_QT_SVG=1)
+    if(AKSEQ_SVG_ICON_FILES)
+      qt6_add_resources(gate_mcp_transport "akseq_svg_icons"
+        PREFIX "/icons"
+        BASE "${AKSEQ_SVG_ICON_DIR}"
+        FILES ${AKSEQ_SVG_ICON_FILES})
+    endif()
+    if(EXISTS "${AKSEQ_SVG_BACKGROUND_FILES}")
+      qt6_add_resources(gate_mcp_transport "akseq_svg_background"
+        PREFIX "/background"
+        BASE "${CMAKE_SOURCE_DIR}/ui"
+        FILES ${AKSEQ_SVG_BACKGROUND_FILES})
+    endif()
+  endif()
   if(WIN32)
     target_link_libraries(gate_mcp_transport PRIVATE ws2_32)
   endif()

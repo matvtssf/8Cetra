@@ -1,4 +1,5 @@
 #include "icons.h"
+#include "svg_icons.h"
 
 #include <QPainter>
 #include <QPainterPath>
@@ -11,6 +12,82 @@
 namespace akseq::ui {
 
 namespace {
+
+// ---------------------------------------------------------------------------------------------
+// THE ASSIGNED SVG FIRST, THE PAINTED GLYPH AS THE FALLBACK
+// ---------------------------------------------------------------------------------------------
+//
+// THE USER'S REQUEST (2026-10-24): *"the other day I was assigning SVGs to icons, any chance we can
+// install them?"* They spent an evening in `tools/icon_workbench` storing one replacement SVG per glyph
+// (`tools/icon_workbench/svg/<icon-id>.svg`, authored with `currentColor`). Installing means the app
+// renders those files instead of painting the glyph.
+//
+// EVERY FACTORY BELOW ASKS THIS ONE RULE, which is why it is one function rather than a copy in each:
+//
+//   * `svgIconAvailable(id)` is true only when THIS build embedded that id (Qt6::Svg linked and the file
+//     present). The user's assignment wins, and the loader recolours the file's `currentColor` to the
+//     theme colour the caller passes, so an affected icon still takes the palette.
+//   * Otherwise — a glyph with no assignment, or a kit without Qt6::Svg — a null QIcon comes back and the
+//     painted drawing below runs exactly as it did before the assets existed. An unassigned glyph must
+//     never become an empty slot; that is the whole reason the fallback is not optional.
+//   * The 2x pixmap is added so QIcon HAS a 2x representation on a scaled display. Without it a 19px rail
+//     glyph is an upscaled 1x bitmap at 150% scaling, which is exactly the blur the painted glyphs avoided.
+//
+// `id == nullptr` means the glyph has no workbench catalog item at all, so only the painted form exists.
+QIcon assignedSvgIcon(const char* id, const QColor& colour, int size) {
+  if (id == nullptr || size <= 0) return {};
+  const QString name = QString::fromLatin1(id);
+  if (!svgIconAvailable(name)) return {};
+  const QPixmap normal = svgIconPixmap(name, colour, size, 1.0);
+  if (normal.isNull()) return {};
+  QIcon icon(normal);
+  const QPixmap hidpi = svgIconPixmap(name, colour, size, 2.0);
+  if (!hidpi.isNull()) icon.addPixmap(hidpi);
+  return icon;
+}
+
+// The enum -> workbench id tables, kept beside each other so a missing/renamed asset is one grep away.
+// nullptr is deliberate: Tracker and Sustain have no workbench item, so they stay painted.
+const char* sidebarSvgId(SidebarIcon which) {
+  switch (which) {
+    case SidebarIcon::SongList:    return "sidebar.song_list";
+    case SidebarIcon::Info:        return "sidebar.info";
+    case SidebarIcon::Instruments: return "sidebar.instruments";
+    case SidebarIcon::Sequencer:   return "sidebar.sequencer";
+    case SidebarIcon::Tracker:     return nullptr;  // no workbench item: painted only
+    case SidebarIcon::Mml:         return "sidebar.mml";
+    case SidebarIcon::Samples:     return "sidebar.samples";
+    case SidebarIcon::Sustain:     return nullptr;  // no workbench item: painted only
+    case SidebarIcon::Gear:        return "sidebar.gear";
+  }
+  return nullptr;
+}
+
+// The metronome came to the app as the user's SVG, but the workbench has no catalog id for it, so it is
+// painted (ui/icons.cpp drawMetronome) and cannot be replaced through the store yet.
+const char* transportSvgId(TransportIcon which) {
+  switch (which) {
+    case TransportIcon::RewindToStart: return "transport.rewind";
+    case TransportIcon::Play:          return "transport.play";
+    case TransportIcon::Pause:         return "transport.pause";
+    case TransportIcon::Stop:          return "transport.stop";
+    case TransportIcon::Loop:          return "transport.loop";
+    case TransportIcon::Snap:          return "transport.snap";
+    case TransportIcon::Reverb:        return "transport.reverb";
+    case TransportIcon::Metronome:     return nullptr;  // no workbench item: painted only
+  }
+  return nullptr;
+}
+
+const char* fileSvgId(FileIcon which) {
+  switch (which) {
+    case FileIcon::New:    return "file.new";
+    case FileIcon::Open:   return "file.open";
+    case FileIcon::Save:   return "file.save";
+    case FileIcon::Export: return "file.export";
+  }
+  return nullptr;
+}
 
 void drawSongs(QPainter& p, qreal s, const QColor& c) {
   // A list: three rows, each a bullet and a bar.
@@ -426,7 +503,12 @@ void drawSustain(QPainter& p, qreal s, const QColor& c) {
 
 }  // namespace
 
-QIcon sidebarIcon(SidebarIcon which, const QColor& colour, int size) {  const qreal s = size;
+QIcon sidebarIcon(SidebarIcon which, const QColor& colour, int size) {
+  // THE USER'S ASSIGNMENT WINS. A glyph with no stored SVG falls through to the painted switch below.
+  if (const QIcon assigned = assignedSvgIcon(sidebarSvgId(which), colour, size); !assigned.isNull()) {
+    return assigned;
+  }
+  const qreal s = size;
   QPixmap pm(static_cast<int>(s), static_cast<int>(s));
   pm.fill(Qt::transparent);
 
@@ -449,6 +531,12 @@ QIcon sidebarIcon(SidebarIcon which, const QColor& colour, int size) {  const qr
 }
 
 QIcon transportIcon(TransportIcon which, const QColor& colour, int size, bool on) {
+  // THE USER'S ASSIGNMENT WINS. The assigned SVG cannot show the `on` state the painted Loop/Snap do; the
+  // state is still readable from the colour the caller passes (engaged = the accent colour), and the painted
+  // form remains the fallback for the unassigned ids (Metronome, and Pause/Loop/Snap until assigned).
+  if (const QIcon assigned = assignedSvgIcon(transportSvgId(which), colour, size); !assigned.isNull()) {
+    return assigned;
+  }
   // DRAWN AT EXACTLY `size`, WITH NO DEVICE PIXEL RATIO ON THE PIXMAP — and that is the fix for a bug the user
   // caught on sight: "the transport buttons have the top left quadrant of the icon in it and that's all."
   //
@@ -517,6 +605,10 @@ void drawChip(QPainter& p, qreal s, const QColor& c) {
 }
 
 QIcon fileIcon(FileIcon which, const QColor& colour, int size) {
+  // THE USER'S ASSIGNMENT WINS; otherwise the painted folded-page family below, unchanged.
+  if (const QIcon assigned = assignedSvgIcon(fileSvgId(which), colour, size); !assigned.isNull()) {
+    return assigned;
+  }
   // Drawn at exactly `size` with no device-pixel-ratio, for the reason recorded at length on `transportIcon`
   // above: setting the ratio AND scaling the painter cancels into a quarter-size glyph. One rule, applied again
   // rather than rediscovered.
@@ -530,6 +622,10 @@ QIcon fileIcon(FileIcon which, const QColor& colour, int size) {
 }
 
 QIcon chipIcon(const QColor& colour, int size) {
+  // The ARAM pane's opcode readout: the user's assigned `chip` SVG when present, the painted IC otherwise.
+  if (const QIcon assigned = assignedSvgIcon("chip", colour, size); !assigned.isNull()) {
+    return assigned;
+  }
   QPixmap pm(size, size);
   pm.fill(Qt::transparent);
   QPainter p(&pm);

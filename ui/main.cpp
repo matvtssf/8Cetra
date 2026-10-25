@@ -16,6 +16,7 @@
 #include <QApplication>
 #include <QCommandLineParser>
 #include <QStatusBar>
+#include <QTabWidget>
 #include <QTimer>
 
 #include <cstdio>
@@ -759,6 +760,17 @@ int main(int argc, char** argv) {
     QTimer::singleShot(900, &window, [&window, which]() {
       if (QWidget* dlg = window.dialogForCheck(which)) {
         dialogHolder = dlg;
+        // A TABBED MODAL'S OTHER PAGES ARE PART OF THE MODAL. A capture that can only ever show tab 0 is how
+        // the Preferences round photographed a dialog whose three other pages were never looked at; the env
+        // var selects the page (0-based) for the run, so every page can be photographed. It changes nothing
+        // a user can reach without setting it, the same rule as the app's other capture hooks.
+        bool tabOk = false;
+        const int tab = qEnvironmentVariableIntValue("AKSEQ_SHOT_TAB", &tabOk);
+        if (tabOk) {
+          if (auto* tabs = dlg->findChild<QTabWidget*>(); tabs != nullptr && tab >= 0 && tab < tabs->count()) {
+            tabs->setCurrentIndex(tab);
+          }
+        }
         dlg->show();
         // CENTRE IT OVER THE SHELL, which is where a real modal appears. Shown without this it lands at
         // the window manager's default offset and is clipped by the grab, which made the first review

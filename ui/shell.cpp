@@ -5,6 +5,7 @@
 #include "export_dialog.h"
 #include "help_dialogs.h"
 #include "icons.h"
+#include "svg_icons.h"
 #include "insert_dialogs.h"
 #include "instrument_destinations_dialog.h"
 #include "lfo_picker.h"  // kLfoFormCount: the form picker's entry count, asserted by --selftest-ui
@@ -117,6 +118,7 @@
 #include <QFileSystemWatcher>
 #include <QFile>
 #include <QGuiApplication>
+#include <QIcon>
 #include <QProcess>
 #include <QEventLoop>
 #include <QStandardPaths>
@@ -327,6 +329,7 @@ class WindowButtons : public QWidget {
     row->setSpacing(0);
 
     minimize_ = makeButton(QStringLiteral("\u2212"), words("window.minimize"));
+    setSvgOrGlyph(minimize_, "glyph.window.minimize", QStringLiteral("\u2212"));
     connect(minimize_, &QToolButton::clicked, this, [this]() { window()->showMinimized(); });
     row->addWidget(minimize_);
 
@@ -335,6 +338,7 @@ class WindowButtons : public QWidget {
     row->addWidget(maximize_);
 
     close_ = makeButton(QStringLiteral("\u2715"), words("window.close"));
+    setSvgOrGlyph(close_, "glyph.window.close", QStringLiteral("\u2715"));
     // The one control that reads red on hover. It is the destructive one, and every platform marks it.
     close_->setStyleSheet(
         QStringLiteral("QToolButton { background: transparent; border: none; color: %1; }"
@@ -353,7 +357,12 @@ class WindowButtons : public QWidget {
   // the icon cannot disagree with what a click will do.
   void windowStateChanged() {
     const bool maximized = window() != nullptr && window()->isMaximized();
-    maximize_->setText(maximized ? QStringLiteral("\u2750") : QStringLiteral("\u25A1"));
+    // THE USER'S ASSIGNED SVG FAMILY OWNS THESE FOUR, when it is installed: `glyph.window.minimize` /
+    // `.maximize` / `.restore` / `.close` (tools/icon_workbench). The painted text glyphs stay as the
+    // fallback, so a build without Qt6::Svg — or a checkout whose assignments were never made — still has
+    // window controls. One decision point, so the icon cannot disagree with what a click will do.
+    setSvgOrGlyph(maximize_, maximized ? "glyph.window.restore" : "glyph.window.maximize",
+                  maximized ? QStringLiteral("\u2750") : QStringLiteral("\u25A1"));
     maximize_->setToolTip(maximized ? words("window.restore") : words("window.maximize"));
   }
 
@@ -404,6 +413,28 @@ class WindowButtons : public QWidget {
     return b;
   }
 
+  // THE ASSIGNED SVG, WHEN THERE IS ONE; THE TEXT GLYPH OTHERWISE. `svg_icons` renders the stored
+  // `currentColor` SVG in the theme's text colour at 2x for a scaled display. A null/empty assignment
+  // leaves the character in place — that keeps this class working on a kit without Qt6::Svg.
+  void setSvgOrGlyph(QToolButton* button, const char* id, const QString& glyph) {
+    if (button == nullptr) return;
+    if (svgIconAvailable(QString::fromLatin1(id))) {
+      QIcon icon;
+      const QPixmap one = svgIconPixmap(QString::fromLatin1(id), theme_.textPrimary, 14, 1.0);
+      const QPixmap two = svgIconPixmap(QString::fromLatin1(id), theme_.textPrimary, 14, 2.0);
+      if (!one.isNull()) icon.addPixmap(one);
+      if (!two.isNull()) icon.addPixmap(two);
+      if (!icon.isNull()) {
+        button->setIcon(icon);
+        button->setIconSize(QSize(14, 14));
+        button->setText(QString());
+        return;
+      }
+    }
+    button->setIcon(QIcon());
+    button->setText(glyph);
+  }
+
   void toggleMaximize() {
     QWidget* top = window();
     top->setWindowState(top->isMaximized() ? Qt::WindowNoState : Qt::WindowMaximized);
@@ -415,6 +446,36 @@ class WindowButtons : public QWidget {
   QToolButton* minimize_ = nullptr;
   QToolButton* maximize_ = nullptr;
   QToolButton* close_ = nullptr;
+};
+
+// ---------------------------------------------------------------------------------------------
+// EmptyStatePage — the body shown when no song is loaded.
+// ---------------------------------------------------------------------------------------------
+//
+// THE DEFAULT BACKGROUND. The user asked for `ui/maestro.svg` to be the application's default background,
+// with its black changed to "one of the lighter blue colours used ... low key and subtle". THE USER'S
+// FOLLOW-UPS SET THE PLACEMENT: "The maestro SVG should be enlarged and ONLY shown on the background of when
+// no song is loaded, not all the other tabs please" and "please place it on the left side not middle (the
+// words are making it look weird)". So this page is the one surface that paints it, it is scaled up relative
+// to the body height, and it sits on the left so the centred "no song" sentences read beside it. Nothing else
+// in the app paints it: the tab views keep their own surfaces.
+//
+// A custom page widget rather than a stylesheet `background-image`: the asset is an SVG rendered at an
+// opacity and a position, and a Qt stylesheet cannot express "render this vector at 7%, left, enlarged".
+class EmptyStatePage : public QWidget {
+ public:
+  EmptyStatePage(const Theme& theme, QWidget* parent) : QWidget(parent), theme_(theme) {}
+
+ protected:
+  void paintEvent(QPaintEvent* event) override {
+    Q_UNUSED(event);
+    QPainter p(this);
+    p.fillRect(rect(), theme_.windowBg);
+    paintSvgBackgroundLeft(p, rect());
+  }
+
+ private:
+  Theme theme_;
 };
 
 // ---------------------------------------------------------------------------------------------
@@ -3619,7 +3680,7 @@ void MainWindow::buildUi() {
   // lines remember their catalog key for the runtime language switch, the same `locKey` walk the Song
   // panel's labels use.
   {
-    emptyPage_ = new QWidget(mainStack_);
+    emptyPage_ = new EmptyStatePage(theme_, mainStack_);
     auto* emptyColumn = new QVBoxLayout(emptyPage_);
     emptyColumn->setContentsMargins(0, 0, 0, 0);
     emptyColumn->setSpacing(metrics::kPadSmall);
@@ -8778,6 +8839,62 @@ std::vector<std::string> MainWindow::uiSelfTest() {
     out.push_back(std::move(line));
   };
 
+  // ---- THE INSTALLED SVG ASSETS (the user's workbench assignments) -------------------------------
+  //
+  // The user spent an evening assigning replacement SVGs through tools/icon_workbench and asked "any
+  // chance we can install them?". Installed means: the files are embedded in the binary (Qt resources),
+  // the assigned glyph ids render from them, and an unassigned id keeps its painted form. A check that
+  // only printed "svg ok" would prove none of that, so this line counts what is actually embedded and
+  // renders a sample through the same QSvgRenderer the app uses. The expected ids are the user's genuine
+  // assignments; the workbench's store bug had leaked earlier SVGs onto later clicks, and those files were
+  // quarantined to tools/icon_workbench/svg/_leaked/ rather than installed (see the workbench fix).
+  {
+    const QStringList ids = embeddedSvgIconIds();
+    const QStringList expected = {
+        QStringLiteral("sidebar.song_list"),      QStringLiteral("sidebar.info"),
+        QStringLiteral("sidebar.instruments"),    QStringLiteral("sidebar.samples"),
+        QStringLiteral("file.new"),               QStringLiteral("file.open"),
+        QStringLiteral("file.save"),              QStringLiteral("file.export"),
+        QStringLiteral("chip"),                   QStringLiteral("cursor.pencil"),
+        QStringLiteral("cursor.scissors"),        QStringLiteral("cursor.stopsign"),
+        QStringLiteral("glyph.window.minimize"),  QStringLiteral("glyph.window.maximize"),
+        QStringLiteral("glyph.window.restore"),   QStringLiteral("glyph.window.close"),
+        QStringLiteral("glyph.zoom.plus")};
+    int missing = 0;
+    int unrenderable = 0;
+    for (const QString& id : expected) {
+      if (!ids.contains(id)) {
+        ++missing;
+        continue;
+      }
+      const QPixmap pixmap = svgIconPixmap(id, theme_.textPrimary, 18, 1.0);
+      const QImage image = pixmap.toImage();
+      bool ink = false;
+      for (int y = 0; y < image.height() && !ink; ++y) {
+        for (int x = 0; x < image.width(); ++x) {
+          if (qAlpha(image.pixel(x, y)) > 0) {
+            ink = true;
+            break;
+          }
+        }
+      }
+      // A rendered icon must carry SOME ink: an all-transparent pixmap is the failure mode a file that
+      // failed to parse would produce, and an icon that draws nothing is an icon that is not installed.
+      if (!ink) ++unrenderable;
+    }
+    // The quarantined store-bug copies must NOT be assigned: installing one of them would put a single glyph
+    // on seven buttons. This asserts the embedded file set, the same set that ships.
+    const bool leakedEmbedded = ids.contains(QStringLiteral("transport.play")) ||
+                                ids.contains(QStringLiteral("tool.pencil")) ||
+                                ids.contains(QStringLiteral("sidebar.gear"));
+    say("svg assets: renderer=%s embedded=%d assigned=%d missing=%d unrenderable=%d leaked=%s %s",
+        svgAssetsAvailable() ? "QSvgRenderer" : "OFF", ids.size(), expected.size(), missing, unrenderable,
+        leakedEmbedded ? "YES" : "no",
+        (svgAssetsAvailable() && missing == 0 && unrenderable == 0 && !leakedEmbedded)
+            ? "PASS: the user's assigned SVGs are embedded and render"
+            : "FAIL: the SVG icon install is incomplete");
+  }
+
   // THE INVARIANT CHANGED AGAIN, and the check changes with it. It used to assert that the rail AND the song
   // list stayed visible on every tab (the list lived in a fixed left column); then that the list lived on its
   // own tab. The overhaul moved the list into the SongListDialog modal and hid the Songs tab with the rest,
@@ -12321,7 +12438,9 @@ std::vector<std::string> MainWindow::songListPreviewSelfTest() {
                               ? "FAIL: the preview never reached the player"
                               : (!rateOk ? "FAIL: the preview renders at a different rate than the output, "
                                            "so it plays at the wrong speed"
-                                         : "FAIL: the preview started but rendered silence")));
+                                         : (!sourceOk ? "FAIL: the preview lost the source material flags "
+                                                        "(polyphonic/SPU2) or one channel"
+                                                      : "FAIL: the preview started but rendered silence"))));
     out.push_back(line);
     out.push_back(std::string("songlist preview ") + testCase.driver + ": effects " + effects);
   }

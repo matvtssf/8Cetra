@@ -1,9 +1,17 @@
-// Sidebar icons, drawn in code rather than shipped as image files.
+// Sidebar icons: the user's workbench-assigned SVG when there is one, a glyph painted in code otherwise.
 //
-// WHY DRAWN. Three reasons that all matter here: the icons take the theme's colours, so the rail
-// cannot drift out of the palette; there is no asset pipeline, so the tree stays portable and a
-// HiDPI build needs no @2x copies; and there is no binary blob in the repository, which keeps the
-// distribution rules in docs/06 §6.2 trivially satisfied.
+// WHY PAINTED AT ALL. Three reasons that all still matter here: the icons take the theme's colours, so the
+// rail cannot drift out of the palette; there is no asset pipeline, so the tree stays portable and a HiDPI
+// build needs no @2x copies; and there is no binary blob in the repository, which keeps the distribution
+// rules in docs/06 §6.2 trivially satisfied.
+//
+// THE USER'S SWITCH (2026-10-24). They assigned replacement SVGs to selected glyphs through
+// `tools/icon_workbench`, which stores `tools/icon_workbench/svg/<icon-id>.svg` with `currentColor`; the
+// build embeds those files (top-level CMakeLists) and `ui/svg_icons.h` renders them. Every factory in
+// `icons.cpp` therefore asks `svgIconAvailable(<id>)` FIRST and returns the SVG as a QIcon (1x + 2x), and
+// only falls through to the painted drawing here when that id has no assignment. An unassigned glyph keeps
+// exactly the painting it had before; a glyph with no workbench catalog item (Tracker, Sustain, Metronome)
+// is painted always. The ids are the workbench catalog ids.
 //
 // These are silhouettes: one colour, no interior detail. At 18px in a rail that is what reads
 // cleanly, and it is what every DAW's left rail does.
