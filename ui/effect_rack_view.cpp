@@ -5182,7 +5182,7 @@ EffectRackView::EffectRackView(QWidget* parent) : QWidget(parent) {
   bottomLayout->addWidget(addTabBtn_, 0);
   bottomLayout->addStretch(1);
 
-  vZoomWidget_ = new CakewalkZoomWidget(Qt::Horizontal, bottomRow);
+  vZoomWidget_ = new CakewalkZoomWidget(Qt::Vertical, bottomRow);
   vZoomWidget_->setTheme(theme_);
   vZoomWidget_->setZoomRange(0.5, 3.0);
   vZoomWidget_->setZoomQuery([this]() { return verticalZoom_; });
@@ -5192,7 +5192,7 @@ EffectRackView::EffectRackView(QWidget* parent) : QWidget(parent) {
   vZoomWidget_->setZoomContinuous([this](double z) {
     setVerticalZoom(z);
   });
-  bottomLayout->addWidget(vZoomWidget_);
+  bottomLayout->addWidget(vZoomWidget_, 0, Qt::AlignRight | Qt::AlignBottom);
 
   layout->addWidget(bottomRow, 0);
 

@@ -964,6 +964,16 @@ class MainWindow : public QMainWindow {
   void deleteSelectedNote();
   void deleteSelectedNotes();
   [[nodiscard]] std::size_t resolveModelEventIndex(int track, std::size_t rollEventIndex) const;
+  struct TrackAuditionState {
+    int program = 0;
+    int volume = 127;
+    int expression = 127;
+    int pan = 64;
+    int reverbType = 0;
+    int transpose = 0;
+    int tuning = 0;
+  };
+  [[nodiscard]] TrackAuditionState auditionStateForTrack(int track) const;
   void insertNoteAtSelection();
   void transposeSelection(int semitones, bool wholeSong);
   void undoEdit();

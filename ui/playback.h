@@ -467,15 +467,21 @@ void triggerMetronomeClick(int sound);
   // because the source is not processed and the input column must keep sounding like the chip.
   void playAuditionFromBank(const std::shared_ptr<const akseq::play::AkaoBank>& bank,
                             const std::vector<std::uint8_t>& image, int program, int key,
-                            int velocity = 100, int reverbType = -1, bool noiseFlag = false);
+                            int velocity = 100, int reverbType = -1, bool noiseFlag = false,
+                            int volume = 127, int expression = 127, int pan = 64,
+                            int transpose = 0, int tuning = 0);
 
   // Audition a specific sample (articulation id) with the given ADSR fields.
   void playAuditionForSample(int sampleId, int key, int velocity,
-                             const std::array<std::uint8_t, 8>& adsr);
+                             const std::array<std::uint8_t, 8>& adsr,
+                             int reverbType = -1, int volume = 127, int pan = 64);
   void playAuditionSampleFromBank(const std::shared_ptr<const akseq::play::AkaoBank>& bank,
                                   const std::vector<std::uint8_t>& image, int sampleId, int key,
-                                  int velocity, const std::array<std::uint8_t, 8>& adsr);
+                                  int velocity, const std::array<std::uint8_t, 8>& adsr,
+                                  int reverbType = -1, int volume = 127, int pan = 64);
   void stopAudition();
+  [[nodiscard]] bool isReverbBypassed() const noexcept { return reverbBypassed_; }
+  [[nodiscard]] const std::vector<std::uint8_t>& image() const noexcept { return image_; }
 
   // ---------------------------------------------------------------------------
   // SANDBOX PREVIEW PLAYBACK (Song List tab)

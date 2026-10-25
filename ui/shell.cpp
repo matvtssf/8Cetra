@@ -2722,26 +2722,38 @@ void MainWindow::buildUi() {
           [this](int track, std::size_t eventIndex, std::int32_t /*requestedTick*/,
                  std::int32_t landedTick) {
             if (track < 0 || track >= static_cast<int>(seq_.tracks.size())) return;
+            eventIndex = resolveModelEventIndex(track, eventIndex);
+            if (eventIndex == static_cast<std::size_t>(-1)) return;
             auto& trk = seq_.tracks[track];
-            if (eventIndex >= trk.events.size()) return;
+            if (trk.events[eventIndex].tick == landedTick) return;
+            const std::int32_t oldTick = trk.events[eventIndex].tick;
+            const std::int32_t delta = landedTick - oldTick;
             trk.events[eventIndex].tick = std::max<std::int32_t>(0, landedTick);
-            std::stable_sort(trk.events.begin(), trk.events.end(),
-                             [](const auto& a, const auto& b) { return a.tick < b.tick; });
             for (std::size_t i = 0; i < trk.events.size(); ++i) {
-              if (i + 1 < trk.events.size()) {
-                trk.events[i].deltaTime = std::max(0, trk.events[i + 1].tick - trk.events[i].tick);
+              if (i != eventIndex && trk.events[i].category == akseq::codec::akao::Category::Control &&
+                  trk.events[i].tick == oldTick) {
+                trk.events[i].tick = std::max<std::int32_t>(0, trk.events[i].tick + delta);
               }
             }
+            std::stable_sort(trk.events.begin(), trk.events.end(),
+                             [](const auto& a, const auto& b) {
+                               if (a.tick != b.tick) return a.tick < b.tick;
+                               const bool aNote = (a.category == akseq::codec::akao::Category::Note);
+                               const bool bNote = (b.category == akseq::codec::akao::Category::Note);
+                               if (aNote != bNote) return !aNote;
+                               return false;
+                             });
             checkSlurTrimmed(track, eventIndex, trk.events[eventIndex].duration);
             applyModelChange("Move note");
           });
   connect(roll_, &PianoRollView::noteMoved, this,
           [this](int track, std::size_t eventIndex, int newKey, std::int32_t newTick) {
             if (track < 0 || track >= static_cast<int>(seq_.tracks.size())) return;
+            eventIndex = resolveModelEventIndex(track, eventIndex);
+            if (eventIndex == static_cast<std::size_t>(-1)) return;
             auto& trk = seq_.tracks[track];
-            if (eventIndex >= trk.events.size()) return;
 
-            if (newKey != trk.events[eventIndex].key) {
+            if (newKey != trk.events[eventIndex].key && newKey >= 0) {
               std::vector<akseq::edit::Shift> shifts;
               auto rKey = akseq::edit::setNoteKeyAcrossOctaves(seq_, static_cast<std::size_t>(track),
                                                                eventIndex, newKey, &shifts);
@@ -2749,29 +2761,23 @@ void MainWindow::buildUi() {
             }
 
             if (newTick != trk.events[eventIndex].tick) {
+              const std::int32_t oldTick = trk.events[eventIndex].tick;
+              const std::int32_t delta = newTick - oldTick;
               trk.events[eventIndex].tick = std::max<std::int32_t>(0, newTick);
-              std::stable_sort(trk.events.begin(), trk.events.end(),
-                               [](const auto& a, const auto& b) { return a.tick < b.tick; });
-              const auto table = akseq::edit::deltaTimeTable();
               for (std::size_t i = 0; i < trk.events.size(); ++i) {
-                auto& ev = trk.events[i];
-                if (i + 1 < trk.events.size()) {
-                  ev.deltaTime = std::max(0, trk.events[i + 1].tick - ev.tick);
-                }
-                if (ev.category == akseq::codec::akao::Category::Note && ev.key >= 0) {
-                  int bestIdx = 0;
-                  int bestErr = 1 << 30;
-                  for (std::size_t d = 0; d < table.size(); ++d) {
-                    int err = std::abs(static_cast<int>(table[d]) - (ev.duration > 0 ? ev.duration : ev.deltaTime));
-                    if (err < bestErr) {
-                      bestErr = err;
-                      bestIdx = static_cast<int>(d);
-                    }
-                  }
-                  const int pitchClass = ev.key % 12;
-                  ev.opcode = static_cast<std::uint8_t>(pitchClass * 11 + bestIdx);
+                if (i != eventIndex && trk.events[i].category == akseq::codec::akao::Category::Control &&
+                    trk.events[i].tick == oldTick) {
+                  trk.events[i].tick = std::max<std::int32_t>(0, trk.events[i].tick + delta);
                 }
               }
+              std::stable_sort(trk.events.begin(), trk.events.end(),
+                               [](const auto& a, const auto& b) {
+                                 if (a.tick != b.tick) return a.tick < b.tick;
+                                 const bool aNote = (a.category == akseq::codec::akao::Category::Note);
+                                 const bool bNote = (b.category == akseq::codec::akao::Category::Note);
+                                 if (aNote != bNote) return !aNote;
+                                 return false;
+                               });
             }
 
             checkSlurTrimmed(track, eventIndex, trk.events[eventIndex].duration);
@@ -2780,36 +2786,35 @@ void MainWindow::buildUi() {
   connect(roll_, &PianoRollView::noteStartResized, this,
           [this](int track, std::size_t eventIndex, std::int32_t newStartTick, int newDuration) {
             if (track < 0 || track >= static_cast<int>(seq_.tracks.size())) return;
+            eventIndex = resolveModelEventIndex(track, eventIndex);
+            if (eventIndex == static_cast<std::size_t>(-1)) return;
             auto& trk = seq_.tracks[track];
-            if (eventIndex >= trk.events.size()) return;
 
             trk.events[eventIndex].tick = std::max<std::int32_t>(0, newStartTick);
             trk.events[eventIndex].duration = std::max(1, newDuration);
             trk.events[eventIndex].deltaTime = trk.events[eventIndex].duration;
 
-            std::stable_sort(trk.events.begin(), trk.events.end(),
-                             [](const auto& a, const auto& b) { return a.tick < b.tick; });
-
             const auto table = akseq::edit::deltaTimeTable();
-            for (std::size_t i = 0; i < trk.events.size(); ++i) {
-              auto& ev = trk.events[i];
-              if (i + 1 < trk.events.size()) {
-                ev.deltaTime = std::max(0, trk.events[i + 1].tick - ev.tick);
-              }
-              if (ev.category == akseq::codec::akao::Category::Note && ev.key >= 0) {
-                int bestIdx = 0;
-                int bestErr = 1 << 30;
-                for (std::size_t d = 0; d < table.size(); ++d) {
-                  int err = std::abs(static_cast<int>(table[d]) - ev.duration);
-                  if (err < bestErr) {
-                    bestErr = err;
-                    bestIdx = static_cast<int>(d);
-                  }
-                }
-                const int pitchClass = ev.key % 12;
-                ev.opcode = static_cast<std::uint8_t>(pitchClass * 11 + bestIdx);
+            int bestIdx = 0;
+            int bestErr = 1 << 30;
+            for (std::size_t d = 0; d < table.size(); ++d) {
+              int err = std::abs(static_cast<int>(table[d]) - newDuration);
+              if (err < bestErr) {
+                bestErr = err;
+                bestIdx = static_cast<int>(d);
               }
             }
+            const int pitchClass = trk.events[eventIndex].key >= 0 ? (trk.events[eventIndex].key % 12) : 0;
+            trk.events[eventIndex].opcode = static_cast<std::uint8_t>(pitchClass * 11 + bestIdx);
+
+            std::stable_sort(trk.events.begin(), trk.events.end(),
+                             [](const auto& a, const auto& b) {
+                               if (a.tick != b.tick) return a.tick < b.tick;
+                               const bool aNote = (a.category == akseq::codec::akao::Category::Note);
+                               const bool bNote = (b.category == akseq::codec::akao::Category::Note);
+                               if (aNote != bNote) return !aNote;
+                               return false;
+                             });
 
             checkSlurTrimmed(track, eventIndex, newDuration);
             applyModelChange("Resize note start");
@@ -3239,7 +3244,9 @@ void MainWindow::buildUi() {
           [this](const QString& text) { statusBar()->showMessage(text, 5000); });
   connect(instruments_, &InstrumentPanel::auditionRequested, this,
           [this](int sampleId, int key, int velocity, const std::array<std::uint8_t, 8>& adsr) {
-            playback_.playAuditionForSample(sampleId, key, velocity, adsr);
+            const int track = selectedTrack();
+            const TrackAuditionState st = auditionStateForTrack(track);
+            playback_.playAuditionForSample(sampleId, key, velocity, adsr, st.reverbType, st.volume, st.pan);
           });
   connect(instruments_, &InstrumentPanel::auditionStopped, this,
           [this]() { playback_.stopAudition(); });
@@ -3501,10 +3508,12 @@ void MainWindow::buildUi() {
   // to catch.
   connect(roll_, &PianoRollView::pianoKeyClicked, this, [this](int key) {
     const int track = selectedTrack();
-    const int program = track < 0 ? 0 : programAtPlayhead(static_cast<std::size_t>(track));
-    playback_.playAudition(program, key);
+    const TrackAuditionState st = auditionStateForTrack(track);
+    playback_.playAuditionFromBank(playback_.sharedBank(), playback_.image(), st.program, key,
+                                   akseq::edit::NoteVelocities::kDefault, st.reverbType, false,
+                                   st.volume, st.expression, st.pan, st.transpose, st.tuning);
     statusBar()->showMessage(uiText("keyboard.audition", {{"key", std::to_string(key)},
-                                                          {"program", std::to_string(program)}}),
+                                                          {"program", std::to_string(st.program)}}),
                              3000);
   });
   // THE RELEASE IS THE KEY-OFF. The audition slot keeps sounding until this fires, so a held key sounds
@@ -21674,6 +21683,7 @@ QString MainWindow::metronomeReportForCheck() const {
 // playing): the clicks are triggered here on a timer at the song's own beat interval, and playback starts when the last
 // measure has been counted. The interval is the tempo's, so the count-in is in time with the music it introduces.
 void MainWindow::startCountInThenPlay() {
+  ensureMetronomeSounds();
   const int beatsPerBar = std::max(1, metronomeBeatsPerMeasure_);
   const int totalBeats = std::max(1, metronomeLeadInMeasures_) * beatsPerBar;
   const double bpm = playback_.bpmAtPlayhead() > 0.0 ? playback_.bpmAtPlayhead() : 120.0;
@@ -21687,6 +21697,8 @@ void MainWindow::startCountInThenPlay() {
       if (countInBeatsLeft_ <= 0) {
         countInTimer_->stop();
         playback_.play();
+        playbackStartTick_ = playback_.displayTick();
+        markerSet_ = true;
         return;
       }
       const int beatInBar = countInBeatIndex_ % std::max(1, metronomeBeatsPerMeasure_);
@@ -22727,6 +22739,32 @@ int MainWindow::programAtPlayhead(std::size_t track) const {
     return live;
   }
   return 0;
+}
+
+MainWindow::TrackAuditionState MainWindow::auditionStateForTrack(int track) const {
+  TrackAuditionState state;
+  state.program = track < 0 ? 0 : programAtPlayhead(static_cast<std::size_t>(track));
+  state.reverbType = (seq_.reverbType > 0 && !playback_.isReverbBypassed()) ? seq_.reverbType : 0;
+  const akseq::codec::akao::Sequence& s = hasExpandedSeq_ ? expandedSeq_ : seq_;
+  if (track >= 0 && static_cast<std::size_t>(track) < s.tracks.size()) {
+    const auto& trk = s.tracks[track];
+    bool reverbActive = true;
+    for (const auto& e : trk.events) {
+      if (e.tick > playheadTick_) break;
+      if (e.opcode == 0xA1 && e.category == akseq::codec::akao::Category::Control) state.program = e.operand & 0x7F;
+      else if (e.opcode == 0xA3) state.volume = e.operand & 0x7F;
+      else if (e.opcode == 0xA8) state.expression = e.operand & 0x7F;
+      else if (e.opcode == 0xAA || e.opcode == 0xC6) state.pan = e.operand & 0x7F;
+      else if (e.opcode == 0xC0) state.transpose = static_cast<int>(static_cast<std::int8_t>(e.raw[0]));
+      else if (e.opcode == 0xC1) state.transpose += static_cast<int>(static_cast<std::int8_t>(e.raw[0]));
+      else if (e.opcode == 0xD8) state.tuning = static_cast<int>(e.raw[0]);
+      else if (e.opcode == 0xD9) state.tuning += static_cast<int>(static_cast<std::int8_t>(e.raw[0]));
+      else if (e.opcode == 0xC2) reverbActive = true;
+      else if (e.opcode == 0xC3) reverbActive = false;
+    }
+    if (!reverbActive) state.reverbType = 0;
+  }
+  return state;
 }
 
 // FF5'S OWN NAMES, ATTACHED TO THE BANK'S ARTICULATIONS. See the declaration in shell.h for why this is

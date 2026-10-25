@@ -2522,9 +2522,6 @@ void PianoRollView::commitNoteDrag() {
       if (dragPendingKey_ != dragOriginalKey_ || dragPendingTick_ != dragOriginalStartTick_) {
         emit noteMoved(dragTrack_, dragEvent_, dragPendingKey_, dragPendingTick_);
       }
-      if (dragPendingTick_ != dragOriginalStartTick_) {
-        emit noteStartMoved(dragTrack_, dragEvent_, dragPendingTick_, dragPendingTick_);
-      }
     }
   } else if (kind == DragKind::Create) {
     emit noteCreateRequested(dragTrack_, dragPendingKey_, dragPendingStartTick_, dragPendingTicks_);

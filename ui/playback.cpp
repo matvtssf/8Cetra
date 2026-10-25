@@ -210,6 +210,7 @@ void Playback::renderForDevice(std::int16_t* interleaved, std::size_t frames) {
   // reported the tail's end position instead of zero.
   // A COUNT-IN CLICK IS AUDIBLE BEFORE THE SONG STARTS (the user's lead-in): the transport is not playing yet, so this is
   // the silence branch — the click is mixed into the empty buffer and that is all that is heard.
+  std::fill(interleaved, interleaved + frames * 2, std::int16_t{0});
   mixMetronome(interleaved, frames);
 
   if (renderTarget_.player != nullptr) {
@@ -222,7 +223,6 @@ void Playback::renderForDevice(std::int16_t* interleaved, std::size_t frames) {
     }
     renderTarget_.player->render(nullptr, 0);
   }
-  std::fill(interleaved, interleaved + frames * 2, std::int16_t{0});
   // A STOPPED TRANSPORT STILL AUDITIONS. A key click with the transport stopped is the common case — that
   // is what "audition the instrument" means before you play — and the silence written just above is what
   // the audition is mixed into.
@@ -239,7 +239,8 @@ void Playback::playAudition(int program, int key, int velocity) {
 
 void Playback::playAuditionFromBank(const std::shared_ptr<const akseq::play::AkaoBank>& bank,
                                     const std::vector<std::uint8_t>& image, int program, int key,
-                                    int velocity, int reverbType, bool noiseFlag) {
+                                    int velocity, int reverbType, bool noiseFlag,
+                                    int volume, int expression, int pan, int transpose, int tuning) {
   // THE BANK IS THE ONLY REQUIREMENT. It and the image are what make a click sound like the instrument
   // rather than like a tone, so without a bank there is nothing honest to render and silence is better than
   // a beep. A PLAYER is not required: the device renders the audition over silence when no song is loaded,
@@ -278,6 +279,67 @@ void Playback::playAuditionFromBank(const std::shared_ptr<const akseq::play::Aka
   programEvent.tick = 0;
   programEvent.operand = program & 0x7F;
   track.events.push_back(programEvent);
+
+  if (volume > 0 && volume <= 127) {
+    akseq::codec::akao::Event volEv;
+    volEv.offset = 0;
+    volEv.opcode = 0xA3;
+    volEv.operandBytes = 1;
+    volEv.raw[0] = static_cast<std::uint8_t>(volume);
+    volEv.category = akseq::codec::akao::Category::Control;
+    volEv.mnemonic = "Volume";
+    volEv.tick = 0;
+    volEv.operand = volume;
+    track.events.push_back(volEv);
+  }
+  if (expression > 0 && expression <= 127) {
+    akseq::codec::akao::Event expEv;
+    expEv.offset = 0;
+    expEv.opcode = 0xA8;
+    expEv.operandBytes = 1;
+    expEv.raw[0] = static_cast<std::uint8_t>(expression);
+    expEv.category = akseq::codec::akao::Category::Control;
+    expEv.mnemonic = "Expression";
+    expEv.tick = 0;
+    expEv.operand = expression;
+    track.events.push_back(expEv);
+  }
+  if (pan >= 0 && pan <= 127) {
+    akseq::codec::akao::Event panEv;
+    panEv.offset = 0;
+    panEv.opcode = 0xAA;
+    panEv.operandBytes = 1;
+    panEv.raw[0] = static_cast<std::uint8_t>(pan);
+    panEv.category = akseq::codec::akao::Category::Control;
+    panEv.mnemonic = "Pan";
+    panEv.tick = 0;
+    panEv.operand = pan;
+    track.events.push_back(panEv);
+  }
+  if (transpose != 0) {
+    akseq::codec::akao::Event transEv;
+    transEv.offset = 0;
+    transEv.opcode = 0xC0;
+    transEv.operandBytes = 1;
+    transEv.raw[0] = static_cast<std::uint8_t>(transpose & 0xFF);
+    transEv.category = akseq::codec::akao::Category::Control;
+    transEv.mnemonic = "Transpose";
+    transEv.tick = 0;
+    transEv.operand = transpose;
+    track.events.push_back(transEv);
+  }
+  if (tuning != 0) {
+    akseq::codec::akao::Event tuneEv;
+    tuneEv.offset = 0;
+    tuneEv.opcode = 0xD8;
+    tuneEv.operandBytes = 1;
+    tuneEv.raw[0] = static_cast<std::uint8_t>(tuning & 0xFF);
+    tuneEv.category = akseq::codec::akao::Category::Control;
+    tuneEv.mnemonic = "Tuning";
+    tuneEv.tick = 0;
+    tuneEv.operand = tuning;
+    track.events.push_back(tuneEv);
+  }
 
   // THE NOISE FLAG, when the caller asked for it: the same two events the import emits for a noise row
   // (`0xC4 NoiseOn` + `0xAC NoiseClock`), so what the user hears is what the imported song will play. The user:
@@ -380,30 +442,14 @@ void Playback::playAuditionFromBank(const std::shared_ptr<const akseq::play::Aka
   options.image = image;
   options.loop = false;
 
-  // How long this rate's eight-second slot actually is. The buffer is allocated for the highest rate
-  // the pane offers so a rate change never reallocates, and only this many frames are filled.
-  const std::size_t auditionFrames = static_cast<std::size_t>(audioRate_) * 8;
+  // Render 1.5 seconds upfront for instant response; stopAudition handles key-off release tail asynchronously.
+  const std::size_t auditionFrames = std::min<std::size_t>(static_cast<std::size_t>(audioRate_) * 3 / 2, kMaxAuditionFrames);
 
-  // THE RING-OUT BUFFER, rendered here because this is the only moment a Player is alive for this note: the SAME
-  // note RELEASED EARLY, through the same preset and flags, so that a stop has a tail to hand over to. Rendered
-  // only when a reverb preset is in force — a dry audition has no tail to ring — and stored under the lock the
-  // device thread reads, so a stop either sees the whole buffer or none of it.
   if (auditionReverb > 0) {
-    akseq::codec::akao::Sequence ringOut = toPlay;
-    if (!ringOut.tracks.empty()) {
-      for (akseq::codec::akao::Event& event : ringOut.tracks[0].events) {
-        if (event.category == akseq::codec::akao::Category::Note) event.duration = kRingOutReleaseTicks;
-      }
-    }
-    akseq::play::Player ringOutPlayer(ringOut, options);
-    std::vector<std::int16_t> ringOutPcm(kMaxAuditionFrames * 2, 0);
-    ringOutPlayer.render(ringOutPcm.data(), auditionFrames);
     std::lock_guard<std::mutex> lock(auditionMutex_);
-    auditionRingOutPcm_ = std::move(ringOutPcm);
-    auditionRingOutStart_ = static_cast<std::size_t>(auditionSampleRate_);
+    auditionRingOutPcm_.clear();
+    auditionRingOutStart_ = static_cast<std::size_t>(audioRate_);
     auditionReverb_ = auditionReverb;
-    // ...AND THE SOURCE ITSELF, so a stop can be a KEY OFF (see `stopAudition`): the sequence as it will be
-    // played, plus the bank, image and rate needed to re-render it with the note released at the cursor.
     auditionSource_ = toPlay;
     hasAuditionSource_ = true;
     auditionBank_ = bank;
@@ -463,14 +509,16 @@ void Playback::playAuditionFromBank(const std::shared_ptr<const akseq::play::Aka
 }
 
 void Playback::playAuditionForSample(int sampleId, int key, int velocity,
-                                     const std::array<std::uint8_t, 8>& adsr) {
-  playAuditionSampleFromBank(bank_, image_, sampleId, key, velocity, adsr);
+                                     const std::array<std::uint8_t, 8>& adsr,
+                                     int reverbType, int volume, int pan) {
+  playAuditionSampleFromBank(bank_, image_, sampleId, key, velocity, adsr, reverbType, volume, pan);
 }
 
 void Playback::playAuditionSampleFromBank(const std::shared_ptr<const akseq::play::AkaoBank>& bank,
                                          const std::vector<std::uint8_t>& image, int sampleId,
                                          int key, int velocity,
-                                         const std::array<std::uint8_t, 8>& adsr) {
+                                         const std::array<std::uint8_t, 8>& adsr,
+                                         int reverbType, int volume, int pan) {
   if (bank == nullptr) return;
   if (output_ == nullptr) startAudio();
   if (key < 0 || key > 127) return;
@@ -516,6 +564,31 @@ void Playback::playAuditionSampleFromBank(const std::shared_ptr<const akseq::pla
   addAdsr(0xBB, adsr[6]);
   addAdsr(0xBF, adsr[7]);
 
+  if (volume > 0 && volume <= 127) {
+    akseq::codec::akao::Event volEv;
+    volEv.offset = offset++;
+    volEv.opcode = 0xA3;
+    volEv.operandBytes = 1;
+    volEv.raw[0] = static_cast<std::uint8_t>(volume);
+    volEv.category = akseq::codec::akao::Category::Control;
+    volEv.mnemonic = "Volume";
+    volEv.tick = 0;
+    volEv.operand = volume;
+    track.events.push_back(volEv);
+  }
+  if (pan >= 0 && pan <= 127) {
+    akseq::codec::akao::Event panEv;
+    panEv.offset = offset++;
+    panEv.opcode = 0xAA;
+    panEv.operandBytes = 1;
+    panEv.raw[0] = static_cast<std::uint8_t>(pan);
+    panEv.category = akseq::codec::akao::Category::Control;
+    panEv.mnemonic = "Pan";
+    panEv.tick = 0;
+    panEv.operand = pan;
+    track.events.push_back(panEv);
+  }
+
   const std::uint32_t noteOffset = static_cast<std::uint32_t>(offset++);
   akseq::codec::akao::Event note;
   note.offset = noteOffset;
@@ -536,6 +609,19 @@ void Playback::playAuditionSampleFromBank(const std::shared_ptr<const akseq::pla
   track.events.push_back(end);
   track.endTick = 800;
   track.reachedEnd = true;
+
+  const int auditionReverb = reverbBypassed_ ? -1 : reverbType;
+  if (auditionReverb > 0) {
+    akseq::codec::akao::Event reverbOn;
+    reverbOn.offset = 0;
+    reverbOn.opcode = 0xC2;
+    reverbOn.category = akseq::codec::akao::Category::Control;
+    reverbOn.mnemonic = "ReverbOn";
+    reverbOn.tick = 0;
+    track.events.insert(track.events.begin(), reverbOn);
+    one.reverbType = static_cast<std::uint16_t>(auditionReverb);
+  }
+
   one.tracks.push_back(std::move(track));
 
   akseq::codec::akao::Sequence toPlay = one;
@@ -554,7 +640,7 @@ void Playback::playAuditionSampleFromBank(const std::shared_ptr<const akseq::pla
   options.directArticulation = static_cast<std::size_t>(sampleId);
 
   akseq::play::Player auditioner(toPlay, options);
-  const std::size_t auditionFrames = static_cast<std::size_t>(audioRate_) * 8;
+  const std::size_t auditionFrames = std::min<std::size_t>(static_cast<std::size_t>(audioRate_) * 3 / 2, kMaxAuditionFrames);
   std::vector<std::int16_t> pcm(kMaxAuditionFrames * 2, 0);
   auditioner.render(pcm.data(), auditionFrames);
 
@@ -1080,6 +1166,7 @@ void Playback::setMetronomeSoundSet(akseq::ui::MetronomeSoundSet set) {
 void Playback::triggerMetronomeClick(int sound) {
   if (sound < 0 || sound >= kMetronomeSoundCount) return;
   if (metronomePcm_[sound].empty()) return;
+  if (output_ == nullptr || !output_->isRunning()) startAudio();
   metronomePending_.store(sound, std::memory_order_relaxed);
   metronomeClickCount_.fetch_add(1, std::memory_order_relaxed);
 }
