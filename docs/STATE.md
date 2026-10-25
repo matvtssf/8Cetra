@@ -2344,3 +2344,54 @@ pointer table and undecoded per-song sample loader (fixture-derived, audited), n
 (the cartridges name none), audible SFX playback not emulator-verified, and the SMW SFX
 approximations in docs/132 §9.4 (volume→velocity quantisation, 23 SET-2 noise-form effects play
 their BRR record instead of the noise generator, 2 looping rows play once).
+
+## Round 2026-10-25 (later) — Impulse Tracker folders: song-list rows and preview (docs/148)
+
+**IMPLEMENTED AND VERIFIED.** The user's request: *"Let's add music previewing for folders with
+impulse tracker files please"*, with *"i:\music work is your best bet for that"* naming the folder.
+`.it` input/output itself landed in docs/138–142; this round adds the folder surface the request is
+about: a folder of modules is a song-list collection now, and clicking a row auditions it.
+
+Three gaps were measured and closed. (1) `folderSongPaths()` did not list `.it`, so `I:\music work`
+— 80 `.IT` modules + 3 `.spc` + 1 `.minipsf2` at its root, with 31 `.it~` backups correctly ignored —
+listed **4** files and now lists **84**. (2) `previewPlaySong`'s folder branch had `.spc`/`.nes`/PSF
+routes only, so a module row fell into `loadChain` and reported the preview error. (3) the Song List
+dialog/pane read a folder row through the PSF reader, so a `.it` row's driver/tracks/tempo were blank
+and the output combo stayed on the session default.
+
+Implementation: `ui/it_preview.h` (header-only) holds the ONE registry import route
+(`importItModuleBytes`/`importItModuleFile` — the same `detectInputDriver` + driver `read` the open
+path runs, now also used by `openItModule` so the two cannot diverge) and a cheap
+`describeItModuleFile` for the info column (container parse + a no-bank import: track count and first
+tempo, no PSX-ADPCM transcode on every arrow-key move). `previewPlaySong` gains an `.it` branch that
+imports the module, hands the Player its sample bank, expands the per-note velocity table through the
+new shared `ui::prepareVelocityForPlayback` (now also behind `Playback::load`, so the audition and the
+load play the same velocity law), sets the sandbox rate to `audioSampleRate()`, and applies
+`applyPreviewOutputTarget` + `applySourcePitchPolicy`. The row's default target is `it` (the
+registry's same-id rule: `it` is both input and output driver) on both surfaces: the dialog suggests
+it on the row change, and the shell's folder fallback pulls it when no dialog is open. The info card
+shows the module's own 26-byte song name, `IMPULSE TRACKER (IT2)` driver/version, tracks, tempo and
+`None (Bypassed)` reverb; Length stays blank because a module carries no length tag (named limit,
+docs/148 §5).
+
+**Measured through the shipped path.** `--selftest-songlist-preview` (new `.it` case, fixture-gated on
+`I:\music work/ff7ct1.it`): `folderRows=84 row=43 suggested=1 target=it started=1 peak=16574
+rate=44100/44100 click=55ms -> PASS` — the folder lists the modules, the dialog names `it`, the
+session target was forced to ff7 first and the row pulled it back to `it`, and the Songs tab's own
+Preview button produced audio at the device rate (55 ms import+bank cost for that 142 KB module).
+Falsifiable: reverting only the listing gives `row=-1`; only the preview branch gives
+`started=0 peak=0`; only the dialog suggestion gives `suggested=0`.
+
+**Verification bar:** Release build zero warnings (`/W4 /WX`; the canonical link was held by a
+running `akseq-qt.exe`, so the app-side checks ran against `akseq-verify.exe`/`akseq-itverify.exe`
+linked from the same objects); `ctest` **179/179 passed**; `selftests_all` **16 run, 0 failed,
+0 skipped**; `--ui-strings` en+ja resolved. The packaged binary the user runs was then verified
+directly: `dist\8Cetra\8Cetra.exe --selftest-songlist-preview` printed the `.it` PASS line above and
+exited 0 (22 PASS lines, no FAIL). Screenshots looked at: the Open modal over `I:\music work`
+(EN and JA) and the Songs tab after opening `I:\music work\ff7ct1.it` (`shots/it-folder-preview/`,
+git-ignored). `--folder "I:\music work" --song 43` printed `songSwitch 43: opened`, so the new row is
+not audition-only — accepting it opens the module through docs/138's route.
+
+**Concurrent-commit note:** the UI half of this feature was swept into commit `0ef66c6` by the
+parallel N-SPC round, whose message names these files explicitly; this round's docs commit adds
+docs/148 and the index/STATE records only.
