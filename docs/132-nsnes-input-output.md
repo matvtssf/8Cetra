@@ -844,10 +844,10 @@ Headless, through the same functions a user's clicks call (`--rom`/`--snes-song`
 was `akseq-verify.exe`, linked from the SAME objects):
 
 * `--rom "ActRaiser (USA).sfc"` → `rom: … (19 song(s))`; `--snes-song 0` → `[ActRaiser (USA)] 01
-  Opening`, **8 tracks / 1224 notes**, session driver `actraiser`, bank 54 articulations / 146,176
+  Opening`, **8 tracks / 1224 notes**, session driver `actraiser`, bank 54 articulations / 154,464
   bytes SPU-ADPCM, ARAM `12K / 64K`.
 * `--rom "ActRaiser 2 (USA).sfc"` → 15 songs; `--snes-song 0` → `01 Title`, 8 tracks / 915 notes,
-  driver `actraiser2`, bank 52 articulations / 155,200 bytes.
+  driver `actraiser2`, bank 52 articulations / 183,360 bytes.
 * `--rom "Super Mario World (USA).sfc"` → 36 songs; `--snes-song 6` → `02 Title`, 8 tracks / 7452
   notes, driver `smw`, N-SPC bank 10 articulations.
 * `--snes-sfx 0` opens a sound effect on both SMW and ActRaiser (the effect loads through

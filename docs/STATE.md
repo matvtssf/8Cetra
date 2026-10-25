@@ -2320,7 +2320,7 @@ ROM `$33333`, A2 `[0..11]` at ROM `$E382A`; a naive in-order copy is wrong for A
 **Shell path verified on the shipped route** (the user's `akseq-qt.exe` held the canonical link, so
 the verified binary is `akseq-verify.exe` linked from the same objects): `--rom` lists 19/15/36
 songs; `--snes-song 0` opens ActRaiser "01 Opening" (8 tracks / 1224 notes, driver `actraiser`, bank
-54 articulations / 146,176 B SPU-ADPCM), ActRaiser 2 "01 Title" (8 / 915, 52 / 155,200 B) and SMW
+54 articulations / 154,464 B SPU-ADPCM), ActRaiser 2 "01 Title" (8 / 915, 52 / 183,360 B) and SMW
 "02 Title" (8 / 7452); `--snes-sfx 0` opens an effect on SMW and ActRaiser (through `openSpcBytes`,
 so bank/bridge/playback are the ordinary ones); `--snes-effects <dir>` wrote SMW 92 + manifest and
 ActRaiser 39 + manifest, every row `reimport=ok`. The Sound Effects tab is fed by the same
