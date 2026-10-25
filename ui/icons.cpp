@@ -220,6 +220,51 @@ void drawSnap(QPainter& p, qreal s, const QColor& c, bool on) {
   }
 }
 
+void drawMetronome(QPainter& p, qreal s, const QColor& c, bool on) {
+  // A METRONOME, from the SVG the user supplied: a body that tapers from a wide base to a narrow crown, a pendulum arm
+  // leaning out of it and a scale on the face. Engaged (`on`) the body is filled and the arm swings the other way, which
+  // is what makes the button read as running rather than merely present — the same trick Loop and Snap use.
+  const QColor ink = c;
+  p.setRenderHint(QPainter::Antialiasing, true);
+
+  // THE BODY: a trapezoid, narrow at the top, on a wider foot.
+  QPolygonF body;
+  body << QPointF(s * 0.36, s * 0.14) << QPointF(s * 0.64, s * 0.14) << QPointF(s * 0.78, s * 0.80)
+       << QPointF(s * 0.22, s * 0.80);
+  QPen outline(ink, std::max<qreal>(1.2, s * 0.10));
+  outline.setJoinStyle(Qt::RoundJoin);
+  p.setPen(outline);
+  p.setBrush(on ? QBrush(ink) : Qt::NoBrush);
+  p.drawPolygon(body);
+
+  // THE FOOT: a bar under the body, so the glyph sits on something.
+  p.setPen(Qt::NoPen);
+  p.setBrush(ink);
+  p.drawRect(QRectF(s * 0.16, s * 0.82, s * 0.68, s * 0.10));
+
+  // THE SCALE, on the face: three ticks down the left of the body. Drawn in the BACKGROUND colour when the body is
+  // filled, or they would be invisible against it.
+  const QColor tickInk = on ? QColor(0, 0, 0, 110) : ink;
+  p.setPen(QPen(tickInk, std::max<qreal>(1.0, s * 0.06)));
+  for (int i = 0; i < 3; ++i) {
+    const qreal y = s * (0.30 + 0.16 * i);
+    p.drawLine(QPointF(s * 0.36, y), QPointF(s * 0.48, y));
+  }
+
+  // THE PENDULUM ARM: from the crown's pivot out of the body, leaning right when idle and left when engaged.
+  QPen arm(ink, std::max<qreal>(1.4, s * 0.10));
+  arm.setCapStyle(Qt::RoundCap);
+  p.setPen(arm);
+  const QPointF pivot(s * 0.50, s * 0.22);
+  const QPointF tip = on ? QPointF(s * 0.30, s * 0.66) : QPointF(s * 0.70, s * 0.62);
+  p.drawLine(pivot, tip);
+  // THE WEIGHT on the arm, a small blob, so the arm is not a bare line.
+  p.setPen(Qt::NoPen);
+  p.setBrush(ink);
+  const QPointF weight = pivot + (tip - pivot) * 0.62;
+  p.drawEllipse(weight, s * 0.075, s * 0.075);
+}
+
 void drawReverb(QPainter& p, qreal s, const QColor& c, bool on) {
   Q_UNUSED(on);
   // Reverb / reflection waves: sound source dot at bottom-left and 3 expanding reflection arcs
@@ -358,6 +403,27 @@ void drawGear(QPainter& p, qreal s, const QColor& c) {
   p.setCompositionMode(QPainter::CompositionMode_SourceOver);
 }
 
+
+void drawSustain(QPainter& p, qreal s, const QColor& c) {
+  // A PIANO SUSTAIN PEDAL: the pedal plate at the foot, its hinge stem rising to a small cap. Drawn as
+  // shapes rather than a font glyph for the same reason as every other icon here - theme colour, sharp at
+  // any size.
+  p.setPen(Qt::NoPen);
+  p.setBrush(c);
+  // The pedal plate: a wide rounded bar along the foot of the glyph.
+  p.drawRoundedRect(QRectF(s * 0.16, s * 0.70, s * 0.68, s * 0.16), s * 0.05, s * 0.05);
+  // The hinge stem and its cap.
+  p.drawRect(QRectF(s * 0.46, s * 0.34, s * 0.08, s * 0.36));
+  p.drawRoundedRect(QRectF(s * 0.32, s * 0.24, s * 0.36, s * 0.12), s * 0.04, s * 0.04);
+  // Two short toe marks on the plate, so it reads as a pedal rather than a bar.
+  p.setBrush(Qt::NoBrush);
+  QPen pen(c);
+  pen.setWidthF(s * 0.05);
+  p.setPen(pen);
+  p.drawLine(QPointF(s * 0.30, s * 0.78), QPointF(s * 0.30, s * 0.80));
+  p.drawLine(QPointF(s * 0.70, s * 0.78), QPointF(s * 0.70, s * 0.80));
+}
+
 }  // namespace
 
 QIcon sidebarIcon(SidebarIcon which, const QColor& colour, int size) {  const qreal s = size;
@@ -374,6 +440,7 @@ QIcon sidebarIcon(SidebarIcon which, const QColor& colour, int size) {  const qr
     case SidebarIcon::Tracker:     drawTracker(p, s, colour); break;
     case SidebarIcon::Mml:         drawMml(p, s, colour); break;
     case SidebarIcon::Samples:     drawSamples(p, s, colour); break;
+    case SidebarIcon::Sustain:     drawSustain(p, s, colour); break;
     case SidebarIcon::Gear:        drawGear(p, s, colour); break;
   }
   p.end();
@@ -413,6 +480,7 @@ QIcon transportIcon(TransportIcon which, const QColor& colour, int size, bool on
     case TransportIcon::Loop:          drawLoop(p, s, colour, on); break;
     case TransportIcon::Snap:          drawSnap(p, s, colour, on); break;
     case TransportIcon::Reverb:        drawReverb(p, s, colour, on); break;
+    case TransportIcon::Metronome:     drawMetronome(p, s, colour, on); break;
   }
   p.end();
 

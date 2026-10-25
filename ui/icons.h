@@ -23,6 +23,7 @@ enum class SidebarIcon {
   Tracker,      // amiga tracker pattern columns grid
   Mml,          // a text cursor in a line
   Samples,      // a waveform
+  Sustain,      // a piano sustain pedal (the Sustain tab)
   // THE GEAR THAT OPENS PREFERENCES, pinned to the BOTTOM of the rail rather than in the tab column:
   // it is not a view of the song, it is a property of the application, and the rail's own order is the
   // views'. The user asked for it by name — "add a gear icon at the bottom of the side bar".
@@ -58,6 +59,9 @@ enum class TransportIcon {
   Loop,           // a closed arrow circuit
   Snap,           // a ruler tick with a magnet bar
   Reverb,         // reflection / echo waves
+  // THE METRONOME (the user, 2026-10-24, supplied a metronome SVG and asked for this button). Drawn in the same painted
+  // vocabulary as every other glyph here: a tapering body, a base, the pendulum arm and its scale ticks.
+  Metronome,
 };
 
 // `on` lets a stateful glyph (Loop, Snap) read as engaged without a second icon; it is ignored by the

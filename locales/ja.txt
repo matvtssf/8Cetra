@@ -732,6 +732,10 @@ transport.pause.hint = 一時停止 (Shift+Space)
 transport.rewind.hint = 曲の先頭へ戻る (W)
 transport.loop.hint = ループ (L)
 transport.snap.hint = 編集をグリッドにスナップ (N)
+#. メトロノーム ボタン（ユーザー指示 2026-10-24）。テンポ／拍子欄の下に置き、FF5 のメトロノーム音を拍に合わせて鳴らします。
+transport.metronome.hint = メトロノーム (FF5)
+status.metronome.on = メトロノーム オン
+status.metronome.off = メトロノーム オフ
 transport.bars.hint = 小節.拍（曲の拍子による）
 transport.progress.hint = 曲中の位置。網掛けはループ区間
 transport.stop.marker.hint = 停止 (Esc)
@@ -1921,3 +1925,14 @@ hexdoc.cart.romSram = ROM + SRAM（0x02）
 hexdoc.cart.romSramCoprocessor = ROM + SRAM + コプロセッサ（0x03）
 hexdoc.cart.romRamCoprocessor = ROM + RAM + コプロセッサ（0x05）
 hexdoc.cart.unknown = カートリッジ種別 {code}（一般的な組み合わせではありません）
+
+# THE SUSTAIN TAB (the user, 2026-10-24): the driver's sustain pedal as its own view, with a per-song
+# On/Off switch.
+app.tab.sustain = サステイン
+app.tab.sustain.hint = サステインペダル: ドライバーのペダルを再生するか、各音をナチュラルに離す
+sustain.title = サステインペダル
+sustain.explain = FFX ドライバーにはトラックごとのサステインペダル（0x3C）があり、この曲では SustainPedal イベントとして保持されています。ON ではドライバーどおりに再生し、ペダルを踏んでいる間に離した音はペダルを戻すまで鳴り続けます。OFF ではペダルを無視し、各音は自身のノートオフで離れます。MIDI を取り込むと CC64 が同じイベントに対応します。
+sustain.on = サステイン: ON（記述どおりにペダルを再生）
+sustain.off = サステイン: OFF（各音をノートオフで離す）
+sustain.status.events = この曲にはサステインペダルイベントが %1 個あります（ダウン %2、アップ %3）。
+sustain.status.none = この曲にはサステインペダルイベントがないため、このスイッチは効果を持ちません。

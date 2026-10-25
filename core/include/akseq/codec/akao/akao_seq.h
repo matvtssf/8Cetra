@@ -73,6 +73,25 @@ enum class Category : std::uint8_t {
   Unknown,   // recognised as an opcode, meaning not established
 };
 
+// ---- THE SUSTAIN PEDAL AS A MODEL EVENT (FFX / MIDI) ---------------------------------------------
+//
+// AKAO VERSION_1_0 has no sustain-pedal opcode, but two of this program's source formats do: the FFX
+// driver's per-track `0x3C` (measured: 524 pedal sites over the 92-song corpus, a note-off while the
+// pedal is down releases at the pedal-up tick, re-strikes key a second voice and all held voices
+// release together) and MIDI's control change 64 - which the future MIDI import will map here.
+//
+// The MODEL therefore carries the pedal as its own control event: model opcode 0xE0 (an AKAO byte
+// the format itself does not define - 0xE0..0xE7 are VGMTrans' unimplemented group - so it cannot be
+// confused with a note byte, which is what 0x3C would be), operand 1 = down / 0 = up,
+// Category::Control, mnemonic "SustainPedal". It is NOT an AKAO opcode: a byte 0x3C in an AKAO file is
+// a note, so an AKAO encoder must drop this event by name rather than write it (the FFX writer, which
+// can encode it, maps it back to the driver's own 0x3C).
+//
+// Playback honours it in `play::Player` (`PlayerOptions::sustainEnabled`, default true): a note-off
+// that lands while the pedal is down is moved to the pedal-up tick when the cues are built, which is
+// the same timing the import used to bake into note durations - now a per-song switch instead.
+inline constexpr std::uint8_t kSustainPedalOpcode = 0xE0;
+
 // THE SOURCE TARGET'S PITCH-MODULATION ENVELOPE, ON THE EVENT THAT ARMED IT.
 //
 // The AKAO vocabulary has vibrato opcodes (0xB4/0xB5/0xB6) and this model has always been able to
@@ -132,6 +151,11 @@ struct Event {
   VibratoShape vibrato{};
   bool hasVibrato = false;
 };
+// Whether an event is the model's sustain-pedal event.
+[[nodiscard]] inline bool isSustainPedalEvent(const Event& event) noexcept {
+  return event.opcode == kSustainPedalOpcode && event.category == Category::Control;
+}
+
 
 // How deep counted `0xC8`..`0xC9` loops nest. The reference implementation keeps a fixed four-layer
 // stack, and the player's unroller honours the same limit, so a fifth nested LoopStart is read as a

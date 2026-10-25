@@ -21,8 +21,12 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
+#include <fstream>
+#include <iterator>
 
 namespace akseq::ui {
 
@@ -146,6 +150,7 @@ void Playback::renderForDevice(std::int16_t* interleaved, std::size_t frames) {
       }
       sandboxPeak_.store(std::max(sandboxPeak_.load(std::memory_order_relaxed), peak),
                          std::memory_order_relaxed);
+      mixMetronome(interleaved, frames);
       mixAudition(interleaved, frames);
       return;
     }
@@ -155,6 +160,8 @@ void Playback::renderForDevice(std::int16_t* interleaved, std::size_t frames) {
     if (renderTarget_.player != nullptr) renderTarget_.player->render(interleaved, frames);
     // A CLICK IS AUDIBLE OVER THE SONG, which is what auditioning a key while a track plays means. Mixed
     // after the song's own render so the audition is added to it rather than replacing it.
+    // THE METRONOME CLICK IS MIXED THE SAME WAY, so the beat is heard over the music rather than instead of it.
+    mixMetronome(interleaved, frames);
     mixAudition(interleaved, frames);
     return;
   }
@@ -167,6 +174,7 @@ void Playback::renderForDevice(std::int16_t* interleaved, std::size_t frames) {
       if (renderTarget_.player != nullptr) {
         // Into the OUTPUT buffer, not a scratch one — that is the whole fix.
         renderTarget_.player->render(interleaved, frames);
+        mixMetronome(interleaved, frames);
         mixAudition(interleaved, frames);
         return;
       }
@@ -902,6 +910,150 @@ std::string Playback::debugLiveEffectsSummary() const {
   return player_->effectsDebugSummary();
 }
 
+namespace {
+
+// A MINIMAL RIFF/WAVE READER for the metronome's three files (16-bit PCM, mono or stereo). The project already writes
+// WAVs; this is the only place one is read, and it exists so the metronome needs no new dependency — the app's audio is
+// the project's own backend, not a toolkit class (docs/03 section 3.8).
+[[nodiscard]] bool readWavPcm16(const std::string& path, std::vector<std::int16_t>* interleavedStereo,
+                                int* sourceChannels, int* sourceRate) {
+  std::ifstream in(path, std::ios::binary);
+  if (!in) return false;
+  std::vector<char> bytes((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+  if (bytes.size() < 44) return false;
+  const auto u16 = [&](std::size_t at) {
+    return static_cast<std::uint16_t>(static_cast<unsigned char>(bytes[at]) |
+                                      (static_cast<unsigned char>(bytes[at + 1]) << 8));
+  };
+  const auto u32 = [&](std::size_t at) {
+    return static_cast<std::uint32_t>(static_cast<unsigned char>(bytes[at]) |
+                                      (static_cast<unsigned char>(bytes[at + 1]) << 8) |
+                                      (static_cast<unsigned char>(bytes[at + 2]) << 16) |
+                                      (static_cast<unsigned char>(bytes[at + 3]) << 24));
+  };
+  if (std::memcmp(bytes.data(), "RIFF", 4) != 0 || std::memcmp(bytes.data() + 8, "WAVE", 4) != 0) return false;
+  int channels = 0;
+  int rate = 0;
+  int bits = 0;
+  std::size_t dataAt = 0;
+  std::size_t dataBytes = 0;
+  // WALK THE CHUNKS: a `LIST` or `fact` chunk before `data` is legal, so the reader must not assume 44 bytes.
+  std::size_t at = 12;
+  while (at + 8 <= bytes.size()) {
+    const std::size_t size = u32(at + 4);
+    if (std::memcmp(bytes.data() + at, "fmt ", 4) == 0 && at + 8 + 16 <= bytes.size()) {
+      channels = u16(at + 10);
+      rate = static_cast<int>(u32(at + 12));
+      bits = u16(at + 22);
+    } else if (std::memcmp(bytes.data() + at, "data", 4) == 0) {
+      dataAt = at + 8;
+      dataBytes = std::min(size, bytes.size() - dataAt);
+      break;
+    }
+    at += 8 + size + (size & 1);
+  }
+  if (channels < 1 || channels > 2 || rate <= 0 || bits != 16 || dataAt == 0) return false;
+  const std::size_t frames = dataBytes / (static_cast<std::size_t>(channels) * 2);
+  interleavedStereo->assign(frames * 2, 0);
+  for (std::size_t i = 0; i < frames; ++i) {
+    const char* p = bytes.data() + dataAt + i * static_cast<std::size_t>(channels) * 2;
+    const auto l = static_cast<std::int16_t>(u16(static_cast<std::size_t>(p - bytes.data())));
+    const std::int16_t r =
+        channels == 2 ? static_cast<std::int16_t>(u16(static_cast<std::size_t>(p - bytes.data()) + 2)) : l;
+    (*interleavedStereo)[i * 2] = l;
+    (*interleavedStereo)[i * 2 + 1] = r;
+  }
+  *sourceChannels = channels;
+  *sourceRate = rate;
+  return true;
+}
+
+}  // namespace
+
+void Playback::loadMetronomeSounds(const std::string& folder) {
+  if (folder.empty()) return;
+  const unsigned target = audioSampleRate();
+  for (int i = 0; i < kMetronomeSoundCount; ++i) {
+    const std::string path = folder + "/" + metronomeFileName(static_cast<MetronomeSound>(i));
+    std::vector<std::int16_t> decoded;
+    int channels = 0;
+    int rate = 0;
+    if (!readWavPcm16(path, &decoded, &channels, &rate) || decoded.empty()) {
+      metronomePcm_[i].clear();
+      continue;
+    }
+    // RESAMPLE TO THE LIVE RATE with a linear interpolation, once, here — the device callback must not resample.
+    if (static_cast<unsigned>(rate) == target || target == 0) {
+      metronomePcm_[i] = std::move(decoded);
+      continue;
+    }
+    const std::size_t inFrames = decoded.size() / 2;
+    const double step = static_cast<double>(rate) / static_cast<double>(target);
+    const std::size_t outFrames = static_cast<std::size_t>(std::llround(static_cast<double>(inFrames) / step));
+    metronomePcm_[i].assign(outFrames * 2, 0);
+    for (std::size_t f = 0; f < outFrames; ++f) {
+      const double src = static_cast<double>(f) * step;
+      const std::size_t a = static_cast<std::size_t>(src);
+      const std::size_t b = std::min(a + 1, inFrames - 1);
+      const double t = src - static_cast<double>(a);
+      for (int ch = 0; ch < 2; ++ch) {
+        const double v = static_cast<double>(decoded[a * 2 + static_cast<std::size_t>(ch)]) * (1.0 - t) +
+                         static_cast<double>(decoded[b * 2 + static_cast<std::size_t>(ch)]) * t;
+        metronomePcm_[i][f * 2 + static_cast<std::size_t>(ch)] = static_cast<std::int16_t>(std::lround(v));
+      }
+    }
+  }
+  metronomeLoadFolder_ = folder;
+  metronomeLoaded_ = metronomePcm_[0].empty() == false;
+}
+
+void Playback::triggerMetronomeClick(int sound) {
+  if (sound < 0 || sound >= kMetronomeSoundCount) return;
+  if (metronomePcm_[sound].empty()) return;
+  metronomePending_.store(sound, std::memory_order_relaxed);
+  metronomeClickCount_.fetch_add(1, std::memory_order_relaxed);
+}
+
+void Playback::mixMetronome(std::int16_t* interleaved, std::size_t frames) noexcept {
+  if (interleaved == nullptr || frames == 0) return;
+  // A NEW CLICK REPLACES THE ONE PLAYING: a metronome never overlaps itself, and at fast tempos the tail of the previous
+  // 0.9-second bell would otherwise still be ringing under the next beat.
+  const int pending = metronomePending_.exchange(-1, std::memory_order_relaxed);
+  if (pending >= 0 && pending < kMetronomeSoundCount && !metronomePcm_[pending].empty()) {
+    metronomePlaying_ = pending;
+    metronomePos_ = 0;
+  }
+  if (metronomePlaying_ < 0) return;
+  const std::vector<std::int16_t>& pcm = metronomePcm_[metronomePlaying_];
+  const std::size_t total = pcm.size() / 2;
+  std::size_t pos = metronomePos_;
+  for (std::size_t f = 0; f < frames; ++f) {
+    if (pos >= total) {
+      metronomePlaying_ = -1;
+      break;
+    }
+    for (int ch = 0; ch < 2; ++ch) {
+      const int mixed = static_cast<int>(interleaved[f * 2 + static_cast<std::size_t>(ch)]) +
+                        static_cast<int>(pcm[pos * 2 + static_cast<std::size_t>(ch)]);
+      interleaved[f * 2 + static_cast<std::size_t>(ch)] =
+          static_cast<std::int16_t>(std::clamp(mixed, -32768, 32767));
+    }
+    ++pos;
+  }
+  metronomePos_ = pos;
+}
+
+int Playback::debugRenderMetronomePeak(int frames) {
+  if (frames <= 0) return 0;
+  // ON THIS THREAD, with an otherwise silent buffer: the device owns the real one, so a check renders the click alone and
+  // measures it. The mixer is what is being checked, not the device.
+  std::vector<std::int16_t> buffer(static_cast<std::size_t>(frames) * 2, 0);
+  mixMetronome(buffer.data(), static_cast<std::size_t>(frames));
+  int peak = 0;
+  for (const std::int16_t sample : buffer) peak = std::max(peak, std::abs(static_cast<int>(sample)));
+  return peak;
+}
+
 void Playback::mixAudition(std::int16_t* interleaved, std::size_t frames) noexcept {
   if (!auditionActive_.load(std::memory_order_relaxed)) return;
   // TRY-LOCK, NOT LOCK: this is the device thread (see `audio_output.h`). Losing the race to the UI thread
@@ -1122,6 +1274,10 @@ bool Playback::load(const akseq::codec::akao::Sequence& seq, const std::vector<s
   // (cec3e48's rule) — an FFX import runs the SPU2 per-core reverb with the driver's
   // measured area window, not the PS1 preset unit. PS1 sources keep SpuReverb.
   options.useSpu2Reverb = (playbackSourceDriverId_ == "ffx");
+  // THE SUSTAIN TAB'S SWITCH. The model carries the pedal as 0xE0 events; the Player moves a note-off
+  // that lands under the pedal to the pedal-up tick at cue-build time, so this option decides the
+  // schedule and the switch is applied by reloading the Player (the shell's onSustainToggled).
+  options.sustainEnabled = sustainEnabled_;
   // PER-NOTE VELOCITY LANE (user directive 2026-10-24): "Velocity should be
   // limited to the Impulse Tracker and the FF10 output drivers (all other
   // drivers will merge it into the volume/expression levels)." The lane is a

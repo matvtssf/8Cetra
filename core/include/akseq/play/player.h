@@ -295,6 +295,12 @@ struct PlayerOptions {
   // until its own NoteOff — and Volume/Pan fan out to every active voice of
   // the track.
   bool polyphonicTracks = false;
+  // HONOUR THE SUSTAIN PEDAL (the model's 0xE0 SustainPedal event; the FFX driver's per-track 0x3C,
+  // and MIDI CC64 when that import lands). True by default: a note-off that lands while the pedal is
+  // down is released at the pedal-up tick when the cues are built - the timing the FFX import used to
+  // bake into note durations. The Sustain tab turns this off per song, which is the same flag: the
+  // model keeps its source note lengths either way, so OFF is the dry performance, not a mute.
+  bool sustainEnabled = true;
   // PER-NOTE VELOCITY AS ITS OWN GAIN LANE (2026-10-24, user directive):
   // "Velocity should be limited to the Impulse Tracker and the FF10 output
   // drivers (all other drivers will merge it into the volume/expression
@@ -518,6 +524,14 @@ class Player {
   [[nodiscard]] std::uint32_t dynamicDrops() const noexcept {
     return dynamicDrops_.load(std::memory_order_relaxed);
   }
+  // How many note-offs the cue builder moved to the pedal-up tick because the sustain flag was ON.
+  [[nodiscard]] std::uint32_t sustainDeferredOffs() const noexcept {
+    return sustainDeferredOffs_;
+  }
+  // THE SUSTAIN SWITCH AT RENDER TIME (the Sustain tab). Unlike the cue-built remap, held voices are
+  // tracked here, so the switch is LIVE: turning it off releases the notes the pedal was holding and
+  // every later note-off applies at its own frame. No Player rebuild is involved.
+  void setSustainEnabled(bool enabled) noexcept { sustainEnabled_ = enabled; }
   // The policy this Player is running, so a caller can say which mode the meters reflect.
   [[nodiscard]] config::ChannelAllocation allocationPolicy() const noexcept { return allocationPolicy_; }
   // A CHECK SEAM: which effects this Player is running and whether they produced output. The Song List
@@ -996,6 +1010,10 @@ class Player {
   // fine for the first three tenths of a second and then zero.
   enum class CueKind : std::uint8_t {
     Program, Adsr, Drum,
+    // THE SUSTAIN PEDAL (model 0xE0). Inserted BEFORE the note kinds so that on a shared frame the
+    // pedal state is updated before a NoteOff is applied: a note-off landing on the pedal-down tick
+    // must be held, and one landing on the pedal-up tick is released by the pedal anyway.
+    SustainPedal,
     // 0xF4 OverlayVoiceOn, 0xF5 OverlayVoiceOff and 0xF6/0xF7 OverlayVolumeBalance(+Fade).
     //
     // INSERTED HERE RATHER THAN APPENDED, and that is the one place in this enum where the rule below
@@ -1299,6 +1317,13 @@ class Player {
   // reads this rather than re-reading the option so the monophonic branch is a
   // single bool test.
   bool polyphonicTracks_ = false;
+  bool sustainEnabled_ = true;
+  // Note-offs moved from their own tick to the pedal-up tick (or the track end) during cue building.
+  // Published so the Sustain check can prove the flag changes the SCHEDULE, not merely a register.
+  std::uint32_t sustainDeferredOffs_ = 0;
+  // Per-track pedal state and the voices the pedal is holding (render-time, see setSustainEnabled).
+  std::vector<bool> pedalDownOfTrack_;
+  std::vector<std::vector<std::uint8_t>> pedalHeldVoices_;
   // THE VELOCITY FACTOR PER VOICE, as the raw 0..127 velocity the note keyed on
   // (127 = unity, the default and the value every non-lane voice keeps). The
   // factor must live per VOICE, not per track: a polyphonic track holds several

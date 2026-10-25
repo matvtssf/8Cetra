@@ -646,8 +646,12 @@ constexpr RailEntry kRail[] = {
     {SidebarIcon::Sequencer, "app.tab.sequencer", "app.tab.sequencer.hint"},
     {SidebarIcon::Tracker, "app.tab.tracker", "app.tab.tracker.hint"},
     {SidebarIcon::Mml, "app.tab.mml", "app.tab.mml.hint"},
+    // THE SUSTAIN TAB (the user, 2026-10-24): the driver pedal as a first-class view, after the three
+    // sequence views so the existing rail indexes (and their separator groups) do not move.
+    {SidebarIcon::Sustain, "app.tab.sustain", "app.tab.sustain.hint"},
 };
 constexpr int kRailCount = static_cast<int>(sizeof(kRail) / sizeof(kRail[0]));
+constexpr int kSustainRailIndex = static_cast<int>(kRailCount) - 1;  // the Sustain entry
 // A rule goes AFTER these tab indexes: after Info (the song's own pages end) and after Samples (the bank's
 // pages end). Sequencer/Tracker/MML are the three views of the SEQUENCE and sit together below the second.
 constexpr int kRailSeparatorAfter[] = {1, 3};
@@ -741,6 +745,82 @@ void MainWindow::applyRailIcons() {
   }
 }
 
+QWidget* MainWindow::buildSustainPage() {
+  // A SMALL PAGE, DELIBERATELY: the user asked for "a new tab for that (on/off)". It states what the
+  // pedal is, what the switch does, whether THIS song carries pedal data, and offers one switch.
+  auto* page = new QWidget(mainStack_);
+  page->setObjectName(QStringLiteral("sustainPage"));
+  auto* layout = new QVBoxLayout(page);
+  const int pad = metrics::kPad * 2;
+  layout->setContentsMargins(pad, pad, pad, pad);
+  layout->setSpacing(metrics::kPad);
+
+  auto* title = new QLabel(uiText("sustain.title"), page);
+  QFont titleFont = title->font();
+  titleFont.setPointSizeF(titleFont.pointSizeF() * 1.5);
+  titleFont.setWeight(QFont::DemiBold);
+  title->setFont(titleFont);
+  layout->addWidget(title);
+
+  auto* explain = new QLabel(uiText("sustain.explain"), page);
+  explain->setWordWrap(true);
+  explain->setObjectName(QStringLiteral("dialogNote"));
+  layout->addWidget(explain);
+
+  sustainToggle_ = new QToolButton(page);
+  sustainToggle_->setObjectName(QStringLiteral("sustainToggle"));
+  sustainToggle_->setCheckable(true);
+  sustainToggle_->setToolButtonStyle(Qt::ToolButtonTextOnly);
+  sustainToggle_->setMinimumSize(280, 48);
+  QFont toggleFont = sustainToggle_->font();
+  toggleFont.setPointSizeF(toggleFont.pointSizeF() * 1.15);
+  sustainToggle_->setFont(toggleFont);
+  layout->addWidget(sustainToggle_, 0, Qt::AlignLeft);
+
+  sustainStatus_ = new QLabel(page);
+  sustainStatus_->setWordWrap(true);
+  sustainStatus_->setObjectName(QStringLiteral("dialogNote"));
+  layout->addWidget(sustainStatus_);
+  layout->addStretch(1);
+
+  connect(sustainToggle_, &QToolButton::clicked, this,
+          [this](bool checked) { onSustainToggled(checked); });
+  return page;
+}
+
+void MainWindow::refreshSustainPane() {
+  if (sustainToggle_ == nullptr || sustainStatus_ == nullptr) return;
+  int down = 0;
+  int up = 0;
+  for (const auto& track : seq_.tracks) {
+    for (const auto& event : track.events) {
+      if (event.opcode != akseq::codec::akao::kSustainPedalOpcode) continue;
+      if (event.category != akseq::codec::akao::Category::Control) continue;
+      if (event.operand != 0) {
+        ++down;
+      } else {
+        ++up;
+      }
+    }
+  }
+  sustainToggle_->setChecked(sustainEnabled_);
+  sustainToggle_->setText(uiText(sustainEnabled_ ? "sustain.on" : "sustain.off"));
+  sustainStatus_->setText(
+      (down + up) > 0
+          ? uiText("sustain.status.events").arg(down + up).arg(down).arg(up)
+          : uiText("sustain.status.none"));
+}
+
+void MainWindow::onSustainToggled(bool enabled) {
+  sustainEnabled_ = enabled;
+  // LIVE: the Player holds note-offs at render time (`Player::setSustainEnabled`), so the switch applies
+  // on the next block. It used to reload the Player here, which WEDGED the window when the click came
+  // through the in-app MCP seam (measured: Responding=false, every later tool call timing out); the
+  // render-time hold replaced that reload for exactly this reason.
+  playback_.setSustainEnabled(enabled);
+  refreshSustainPane();
+}
+
 void MainWindow::updateLoadedState() {
   // NO SONG, NO TABS — and the rail itself never hides.
   //
@@ -828,6 +908,12 @@ void MainWindow::onRailChanged(int index) {
       if (trackerView_ != nullptr) {
         mainStack_->setCurrentWidget(trackerView_);
         trackerView_->setPlayheadTick(playback_.currentTick());
+      }
+    } else if (index == kSustainRailIndex) {
+      // THE SUSTAIN TAB: a per-song switch, refreshed from the model every time it is shown.
+      if (sustainPage_ != nullptr && sustainPageIndex_ >= 0) {
+        mainStack_->setCurrentIndex(sustainPageIndex_);
+        refreshSustainPane();
       }
     } else if (mmlTab) {
       mainStack_->setCurrentIndex(2);
@@ -1831,6 +1917,27 @@ TransportBar::TransportBar(const Theme& theme, QWidget* parent) : QWidget(parent
     meter_->setFont(f);
   }
   tempoColumn->addWidget(meter_);
+
+  // THE METRONOME BUTTON (the user, 2026-10-24: "add a button in the transport pane ... under the BPM/time signature
+  // buttons (it will be the width of that column they're in and it will not be too tall to knock the other rows off)").
+  // It is the column's width and deliberately SHORT, and the two rows above it are given fixed heights so the three fit
+  // the ribbon without moving anything: tempo 15 + metre 14 + button 14 + two 1px gaps = 45 of the 46 the pane offers.
+  tempo_->setFixedHeight(15);
+  meter_->setFixedHeight(14);
+  metronomeButton_ = new QPushButton(this);
+  metronomeButton_->setObjectName(QStringLiteral("metronomeButton"));
+  metronomeButton_->setCheckable(true);
+  metronomeButton_->setFocusPolicy(Qt::NoFocus);
+  metronomeButton_->setFixedSize(46, 14);
+  metronomeButton_->setToolTip(uiText("transport.metronome.hint"));
+  connect(metronomeButton_, &QPushButton::clicked, this, [this](bool on) {
+    setMetronomeState(on);
+    emit metronomeToggled(on);
+  });
+  tempoColumn->addWidget(metronomeButton_);
+  // SEEDED OFF, AND THAT CALL IS NOT COSMETIC: without it the button exists with no icon and no stylesheet until the first
+  // click, which is the empty rectangle the first screenshot of it showed.
+  setMetronomeState(false);
   dataRow->addLayout(tempoColumn);
 
   // ---- THE CHANNEL VISUALIZER PANE ----
@@ -2170,6 +2277,23 @@ void TransportBar::setLoopRangeTicks(long long startTick, long long endTick, lon
   loopEndSeconds_ = lastTick > 0 ? static_cast<double>(endTick) / static_cast<double>(lastTick) : 0.0;
 }
 
+void TransportBar::setMetronomeState(bool on) {
+  if (metronomeButton_ == nullptr) return;
+  metronomeButton_->setChecked(on);
+  // The glyph fills when the beat is running, the same "engaged is filled" rule Loop and Snap follow. The ink is the
+  // theme's own text colour in both states — no colour literals.
+  const QColor ink = on ? theme_.accent : theme_.textDim;
+  metronomeButton_->setIcon(transportIcon(TransportIcon::Metronome, ink, 12, on));
+  metronomeButton_->setIconSize(QSize(12, 12));
+  metronomeButton_->setStyleSheet(
+      QStringLiteral(
+          "QPushButton { background: %1; color: %2; border: 1px solid %3; border-radius: 2px; padding: 0px; }"
+          "QPushButton:hover { background: %4; }"
+          "QPushButton:checked { background: %5; border: 1px solid %5; }")
+          .arg(theme_.windowBg.name(), theme_.textDim.name(), theme_.border.name(),
+               theme_.controlBgHover.name(), theme_.controlBg.name()));
+}
+
 void TransportBar::setMeterInfo(int ticksPerBeat, int numerator) {
   ticksPerBeat_ = ticksPerBeat;
   numerator_ = numerator;
@@ -2336,6 +2460,9 @@ void MainWindow::buildUi() {
   });
   // THE SNAP PANE (the user, 2026-10-24). The pane owns the controls; this side owns the GRID, because the
   // grid is what the three panes snap with. One signal, one read-back, one distribution — see `applySnapGrid`.
+  connect(transport_, &TransportBar::metronomeToggled, this, [this](bool on) {
+    setMetronomeEnabled(on);
+  });
   connect(transport_, &TransportBar::snapGridChanged, this, [this]() {
     if (transport_ == nullptr || transport_->snapPane() == nullptr) return;
     snapGrid_ = transport_->snapPane()->grid();
@@ -2913,6 +3040,24 @@ void MainWindow::buildUi() {
     // THE BAR GETS EVERY POLL. It early-outs on sub-pixel movement internally, so a paused transport
     // costs one double compare here; the heavy work below stays gated on the whole tick.
     if (playhead_ != nullptr) playhead_->setPlayheadTickF(tickF);
+    // ---- THE METRONOME'S BEAT CLOCK (the user, 2026-10-24) ----
+    //
+    // On the SAME 8 ms poll as the playhead, from the SAME smoothed audio cursor: a click and the position under the
+    // playhead therefore come from one reading, and the beat sounds once per beat because `metronomeLastBeat_` remembers
+    // the last one sounded. Each beat is resolved through `ui/metronome.h`, where the user's rule lives as arithmetic
+    // ("Beat 1 will always be beat 1, beat 2 for every subsequent beat, except in 4/4 where beat 3 is the ding").
+    if (metronomeOn_ && playback_.isPlaying() && metronomeTicksPerBeat_ > 0) {
+      const int beat = tick / metronomeTicksPerBeat_;
+      if (beat != metronomeLastBeat_) {
+        metronomeLastBeat_ = beat;
+        const int beatInMeasure = beat % std::max(1, metronomeBeatsPerMeasure_);
+        const auto sound = metronomeSoundAtBeat(beatInMeasure, metronomeBeatsPerMeasure_);
+        playback_.triggerMetronomeClick(static_cast<int>(sound));
+      }
+    } else if (!playback_.isPlaying()) {
+      metronomeLastBeat_ = -1;  // a stop or a seek re-arms the next beat
+    }
+
     if (tick != playheadTick_) {
       playheadTick_ = tick;
       roll_->setPlayheadTick(tick);
@@ -3498,6 +3643,8 @@ void MainWindow::buildUi() {
     emptyColumn->addWidget(emptyHint_);
     emptyColumn->addStretch(1);
     mainStack_->addWidget(emptyPage_);  // index 4
+  sustainPage_ = buildSustainPage();
+  sustainPageIndex_ = mainStack_->addWidget(sustainPage_);
   }
 
   column->addWidget(bodyRow, 1);
@@ -8831,6 +8978,27 @@ std::vector<std::string> MainWindow::uiSelfTest() {
             ? "PASS: Measure/Ticks/Seconds take a typed count and borrow the modifiers' width"
             : "FAIL: a typed snap level is not the count the user entered");
 
+    // THE METRONOME (the user, 2026-10-24). Three claims, each able to fail on its own: the beat-to-sound RULE (the
+    // user's sentence, as file names), the SOUND FILES (found and decoded), and the CLICK (a triggered click is audible
+    // in the mixer). The mapping is printed rather than only compared, because the rule is the point.
+    {
+      ensureMetronomeSounds();
+      const QString report = metronomeReportForCheck();
+      // 4/4: beat 1 -> Beat1, beat 2 -> Beat2, beat 3 -> Beat3_ding, beat 4 -> Beat2. 3/4: the ding does NOT appear.
+      const bool ruleOk = report.contains(QStringLiteral("4/4: 1=Beat1.wav 2=Beat2.wav 3=Beat3_ding.wav 4=Beat2.wav")) &&
+                          report.contains(QStringLiteral("3/4: 1=Beat1.wav 2=Beat2.wav 3=Beat2.wav"));
+      say("metronome rule: %s %s", report.toStdString().c_str(),
+          ruleOk ? "PASS: beat 1 is Beat1, the rest are Beat2, and 4/4's beat 3 is the ding"
+                 : "FAIL: the beat-to-sound mapping does not match the rule");
+      // A CLICK IN THE MIXER, on this thread: the mixer is what is checked, not the device.
+      playback_.triggerMetronomeClick(static_cast<int>(akseq::ui::MetronomeSound::Beat1));
+      const int clickPeak = playback_.debugRenderMetronomePeak(4096);
+      say("metronome click: loaded=%d peak=%d %s", playback_.hasMetronomeSounds() ? 1 : 0, clickPeak,
+          (playback_.hasMetronomeSounds() && clickPeak > 1000)
+              ? "PASS: the FF5 metronome is loaded and a click is audible in the mix"
+              : "FAIL: the metronome's sounds did not load or the click mixes nothing");
+    }
+
     // SNAP TO vs SNAP BY (the user, 2026-10-24). Pressed through the buttons, then checked by ARITHMETIC: at a quarter
     // grid a position that is 5 ticks past a line lands ON the line under "To", while a 50-tick move becomes one whole
     // step under "By" and keeps the 5-tick offset.
@@ -9225,6 +9393,8 @@ std::vector<std::string> MainWindow::uiStringsReport() const {
       "snap.level.ticks", "snap.level.seconds",
       // The To / By switch's four strings.
       "snap.when.to", "snap.when.by", "snap.when.to.hint", "snap.when.by.hint",
+      // The metronome button and its two status lines.
+      "transport.metronome.hint", "status.metronome.on", "status.metronome.off",
       // THE LOCALE-AUDIT ROUND (docs/21). Each of these was a hardcoded English literal or a bare `tr()`
       // that printed its own key; listing them here is what keeps a future edit from quietly turning any of
       // them back into English in one locale only.
@@ -21000,6 +21170,60 @@ double MainWindow::rackPaintMs() const {
 // THE ORIGIN IS ONE NUMBER, NOT THREE. `kTimelineOrigin` is the left gutter the arrangement's label column,
 // the notation's keyboard and the rack's lane labels all reserve, so a bar line in one pane is a bar line in
 // the next. Handing each pane its own history of that number is precisely how the panes came to disagree.
+// THE BEAT -> SOUND RULE, as the shell applies it. It delegates to `ui/metronome.h` rather than repeating the branch, so
+// the check and the audio path cannot drift apart: the whole point of that header is that the user's sentence exists in
+// exactly one place.
+akseq::ui::MetronomeSound MainWindow::metronomeSoundAtBeat(int beatInMeasure, int beatsPerMeasure) {
+  return akseq::ui::metronomeSoundForBeat(beatInMeasure, beatsPerMeasure);
+}
+
+void MainWindow::ensureMetronomeSounds() {
+  if (metronomeSoundsTried_) return;
+  metronomeSoundsTried_ = true;
+  // THE SOUND FOLDER, in the order a run can be: beside the executable (the packaged layout), the repository root from
+  // the build tree (`build-ui/ui` -> `../..`), and the working directory. `sound/` is where the FF5 metronome WAVs live.
+  const QString exeDir = QCoreApplication::applicationDirPath();
+  QStringList candidates;
+  candidates << exeDir + QStringLiteral("/sound")
+             << exeDir + QStringLiteral("/../sound")
+             << exeDir + QStringLiteral("/../../sound")
+             << QDir::currentPath() + QStringLiteral("/sound");
+  for (const QString& candidate : candidates) {
+    const QDir dir(candidate);
+    if (!dir.exists(QStringLiteral("Beat1.wav"))) continue;
+    playback_.loadMetronomeSounds(dir.absolutePath().toStdString());
+    if (playback_.hasMetronomeSounds()) return;
+  }
+}
+
+void MainWindow::setMetronomeEnabled(bool on) {
+  metronomeOn_ = on;
+  metronomeLastBeat_ = -1;
+  if (on) ensureMetronomeSounds();
+  if (transport_ != nullptr) transport_->setMetronomeState(on);
+  statusBar()->showMessage(uiText(on ? "status.metronome.on" : "status.metronome.off",
+                                    {{"detail", playback_.hasMetronomeSounds() ? "" : "no sound folder"}}),
+                           4000);
+}
+
+QString MainWindow::metronomeReportForCheck() const {
+  // The mapping for the two metres the user's rule distinguishes, printed as file names: the check compares these
+  // against the sentence, not against a copy of the branch.
+  QString out;
+  for (const int beats : {4, 3}) {
+    out += QStringLiteral("%1/4:").arg(beats);
+    for (int beat = 0; beat < beats; ++beat) {
+      const auto sound = akseq::ui::metronomeSoundForBeat(beat, beats);
+      out += QStringLiteral(" %1=%2").arg(beat + 1).arg(QString::fromLatin1(akseq::ui::metronomeFileName(sound)));
+    }
+    out += QLatin1Char(' ');
+  }
+  out += QStringLiteral("| loaded=%1 clicks=%2")
+             .arg(playback_.hasMetronomeSounds() ? 1 : 0)
+             .arg(playback_.metronomeClickCount());
+  return out;
+}
+
 void MainWindow::applySnapGrid() {
   // THE ONE DISTRIBUTION POINT for the snap grid (the user, 2026-10-24). Everything that snaps reads it here:
   //   * the piano roll, for its note moves, its resizes and its snapped guide line;
@@ -21026,6 +21250,10 @@ void MainWindow::applySnapGrid() {
   // would then land halfway through the bar.
   const int beatsPerMeasure = std::max(1, beats);
 
+  // THE METRONOME NEEDS THE SAME METRE, cached here rather than re-derived every 8 ms: a beat is `ticksPerBeat` ticks and
+  // a measure is `beatsPerMeasure` of them.
+  metronomeTicksPerBeat_ = tpb;
+  metronomeBeatsPerMeasure_ = beatsPerMeasure;
   if (roll_ != nullptr) roll_->setSnapGrid(snapGrid_, tpb, beatsPerMeasure, bpm);
   if (arrangement_ != nullptr) arrangement_->setSnapGrid(snapGrid_, tpb, beatsPerMeasure, bpm);
   if (lanes_ != nullptr) lanes_->setSnapGrid(snapGrid_, tpb, beatsPerMeasure, bpm);

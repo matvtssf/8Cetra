@@ -328,7 +328,11 @@ Player::Player(const Sequence& sequence, const PlayerOptions& options) {
   // Cached from the option so the render path reads one bool; the per-track
   // active-note list is sized here alongside the other per-track state.
   polyphonicTracks_ = options.polyphonicTracks;
+  sustainEnabled_ = options.sustainEnabled;
   activeNotesOfTrack_.assign(trackCount, {});
+  // Sustain pedal state, sized with the track state (render-time; see setSustainEnabled).
+  pedalDownOfTrack_.assign(trackCount, false);
+  pedalHeldVoices_.assign(trackCount, {});
   // ---- PER-NOTE VELOCITY LANE (ffx/it output only; user directive 2026-10-24) ---------------------
   noteVelocityLane_ = options.noteVelocityLane;
   velocityOfVoice_.fill(127);  // unity: every voice starts as if vel=127 until a key-on says otherwise
@@ -1117,6 +1121,12 @@ Player::Player(const Sequence& sequence, const PlayerOptions& options) {
           }
           break;
         }
+        case akseq::codec::akao::kSustainPedalOpcode:  // model 0xE0 SustainPedal (FFX 0x3C)
+          // The PEDAL ITSELF IS A CUE, not a note-duration bake: the render holds a note-off that
+          // arrives while the pedal is down and releases those voices at the pedal-up (the measured
+          // driver law). That keeps the switch live (`Player::setSustainEnabled`).
+          cues_.push_back(Cue{frameOf(e.tick), CueKind::SustainPedal, track, e.operand != 0 ? 1 : 0, 0});
+          break;
         // 0xA4 PITCHSLIDE: glide the note's pitch BY `semitones` over `length` ticks. 164 events across
         // 12 songs, and the common shape is `length 42, semitones 12` - a full octave. The operand is
         // SIGNED (the set contains -24 and -5), so it is read through int8_t.
@@ -3398,7 +3408,28 @@ void Player::apply(const Cue& cue) noexcept {
       ++notesTriggered_;
       break;
     }
-    case CueKind::NoteOff:
+    case CueKind::SustainPedal:
+      // THE PEDAL (model 0xE0). Down: later NoteOffs are HELD instead of released (the measured driver
+      // law: all held notes release together at the pedal-up, a re-strike keys a second voice, and a
+      // pedal never raised releases at the track end via the normal end-of-track release). Up: release
+      // every voice this track's pedal is holding, at this frame. `sustainEnabled_` is read live, so the
+      // Sustain tab's switch applies without rebuilding the Player.
+      if (cue.track < pedalDownOfTrack_.size()) {
+        if (cue.a != 0) {
+          pedalDownOfTrack_[cue.track] = true;
+        } else {
+          pedalDownOfTrack_[cue.track] = false;
+          if (cue.track < pedalHeldVoices_.size()) {
+            for (const std::uint8_t held : pedalHeldVoices_[cue.track]) {
+              if (held < chip_.voices.size()) chip_.voices[held].keyOff();
+              ++notesEnded_;
+            }
+            pedalHeldVoices_[cue.track].clear();
+          }
+        }
+      }
+      break;
+    case CueKind::NoteOff: {
       // POLYPHONIC TRACKS (FFX): release EVERY voice this track holds for
       // `cue.a` (the key), not just the newest. A piano chord is several
       // notes on one track; each has its own voice in activeNotesOfTrack_,
@@ -3406,22 +3437,37 @@ void Player::apply(const Cue& cue) noexcept {
       // stolen is not in the list, so its NoteOff is a no-op rather than a
       // key-off of whoever now owns the voice — the same rule the monophonic
       // path gets from the `hasVoice` guard.
+      // THE PEDAL TURNS THIS RELEASE INTO A HOLD. The voice keeps sounding (no keyOff) and is released
+      // by the pedal-up cue; that is the measured driver law, and it is what makes the Sustain switch a
+      // live flag rather than a rebuild.
+      const bool pedalHolds = sustainEnabled_ && cue.track < pedalDownOfTrack_.size() &&
+                              pedalDownOfTrack_[cue.track];
       if (polyphonicTracks_ && cue.track < activeNotesOfTrack_.size()) {
         auto& notes = activeNotesOfTrack_[cue.track];
         for (std::size_t i = notes.size(); i-- > 0;) {
           if (notes[i].key != cue.a) continue;
-          if (notes[i].voice < chip::spu::kVoiceCount) {
+          if (pedalHolds) {
+            if (notes[i].voice < chip::spu::kVoiceCount && cue.track < pedalHeldVoices_.size()) {
+              pedalHeldVoices_[cue.track].push_back(notes[i].voice);
+              ++sustainDeferredOffs_;
+            }
+          } else if (notes[i].voice < chip::spu::kVoiceCount) {
             chip_.voices[notes[i].voice].keyOff();
           }
           notes.erase(notes.begin() + static_cast<long>(i));
         }
-      } else {
+      } else if (hasVoice) {
         // WITH NO VOICE THERE IS NOTHING TO KEY OFF. Dynamic mode detaches a track whose voice was stolen,
         // and the measured driver's release pass then has no mapping for it - the victim is silently cut and
         // its old owner cannot KOFF the voice the thief is now using. This guard is that rule.
-        if (hasVoice) voice.keyOff();
+        if (pedalHolds && voiceIndex < chip::spu::kVoiceCount && cue.track < pedalHeldVoices_.size()) {
+          pedalHeldVoices_[cue.track].push_back(voiceIndex);
+          ++sustainDeferredOffs_;
+        } else {
+          voice.keyOff();
+        }
       }
-      {
+      if (!pedalHolds) {
         const std::uint8_t alt = alternateVoiceOfTrack_[cue.track];
         if (alt != kNoAlternateVoice && alt < chip::spu::kVoiceCount) {
           chip_.voices[alt].keyOff();
@@ -3434,14 +3480,16 @@ void Player::apply(const Cue& cue) noexcept {
       // NOT GATED ON `overlayOnOfTrack_`. If an 0xF5 arrived while this note was held, the layer was
       // already released by that cue; a second release on an already-released voice is harmless, whereas
       // testing the flag here would leave a layer sounding if the flag were ever cleared by anything else.
-      {
+      if (!pedalHolds) {
         const std::uint8_t layer = overlayVoiceOfTrack_[cue.track];
         if (layer != kNoOverlayVoice && layer < chip::spu::kVoiceCount) {
           chip_.voices[layer].keyOff();
         }
       }
-      ++notesEnded_;
+      if (!pedalHolds) ++notesEnded_;
       break;
+    }
+
     case CueKind::Volume: {
       // Volume x Expression, then scaled to the chip's unity. AKAO's 0xA3 and 0xA8 are separate
       // controllers that multiply, as MIDI CC7 and CC11 do; treating them as one value that the
@@ -3775,6 +3823,10 @@ void Player::resetToFrame(std::uint64_t frame) noexcept {
   // between a first play and a replay of the same pass, and 0 with it. As in applyRewind it resets the
   // output stage only; resetting the voices too made the replay worse, 232 samples instead of 58.
   chip_.resetRenderState();
+  // THE PEDAL IS POSITIONAL TOO: the state cues replayed below re-arm it, and a held voice list from the
+  // previous pass would release voices the replay has not re-keyed.
+  for (auto& held : pedalHeldVoices_) held.clear();
+  std::fill(pedalDownOfTrack_.begin(), pedalDownOfTrack_.end(), false);
   // THE DYNAMIC ALLOCATOR'S STATE IS POSITIONAL TOO. The grants and the per-pass held mask describe the
   // instant the playhead was at, and the FF9 cursor/permission are driver registers set by events before
   // it; both are rebuilt by the state cues replayed below and by the notes the cursor will trigger. A

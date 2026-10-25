@@ -902,6 +902,11 @@ transport.pause.hint = Pause (shift+Space)
 transport.rewind.hint = Rewind to the start of the song (W)
 transport.loop.hint = Loop (L)
 transport.snap.hint = Snap edits to the grid (N)
+#. THE METRONOME BUTTON (the user, 2026-10-24): under the tempo / time-signature column. It clicks the FF5 metronome's
+#. own three WAVs on the beat — the user called it an easter egg.
+transport.metronome.hint = Metronome (FF5)
+status.metronome.on = metronome on
+status.metronome.off = metronome off
 transport.bars.hint = bar.beat, from the song's own time signature
 transport.progress.hint = position in the song; the shaded band is the loop region
 transport.stop.marker.hint = Stop (Esc)
@@ -2133,3 +2138,15 @@ hexdoc.cart.romSram = ROM + SRAM (0x02)
 hexdoc.cart.romSramCoprocessor = ROM + SRAM + co-processor (0x03)
 hexdoc.cart.romRamCoprocessor = ROM + RAM + co-processor (0x05)
 hexdoc.cart.unknown = cartridge type {code} (not in the common set)
+
+# THE SUSTAIN TAB (the user, 2026-10-24): the driver's sustain pedal as its own view, with a per-song
+# On/Off switch. "On" plays the pedal as the driver wrote it; "Off" releases every note at its own
+# note-off. Sources: the FFX driver's per-track 0x3C, and MIDI CC64 when that import lands.
+app.tab.sustain = Sustain
+app.tab.sustain.hint = Sustain pedal: play the driver's pedal, or release every note dry
+sustain.title = Sustain Pedal
+sustain.explain = The FFX driver has a per-track sustain pedal (0x3C), carried in this song as SustainPedal events. ON plays them as the driver wrote them: a note released while the pedal is down keeps sounding until the pedal is raised. OFF ignores the pedal, so every note releases at its own note-off. MIDI CC64 maps onto the same events when a MIDI file is imported.
+sustain.on = Sustain: ON (pedal played as written)
+sustain.off = Sustain: OFF (release every note at its note-off)
+sustain.status.events = This song carries %1 sustain-pedal events (%2 down, %3 up).
+sustain.status.none = This song carries no sustain-pedal events, so the switch has nothing to act on.

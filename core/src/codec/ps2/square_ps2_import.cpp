@@ -497,6 +497,7 @@ struct TrackState {
 
   // ---- P3 EFFECT STATE (laws measured through the oracle; see the P3 block above) ------------------
   bool sustainHeld = false;  // 0x3C != 0 (per track, like trk+0xe8 bit 2)
+  int pendingPedalHeldNotes = 0;  // notes a pedal-down note-off held; counted at pedal-up/end
   // LFO #1 (0x40/0x41/0x47). The setup is emitted once, at the tick of the LAST setup event (0x47
   // usually lands 1-2 ticks after 0x40), so a 0x40+0x47 pair produces one arm rather than two.
   bool lfo1Active = false;
@@ -948,44 +949,36 @@ codec::psx::Result<PsxImport> importSquarePs2(std::span<const std::uint8_t> bgm,
       ++stats.notes;
     };
     auto closeKey = [&](int key, int closeTick) {
+      // THE NOTE KEEPS ITS OWN (SOURCE) OFF TICK. The pedal is a MODEL EVENT now (0x3C
+      // SustainPedal; akap_seq.h), and `play::Player` moves a note-off that lands while the pedal is
+      // down to the pedal-up tick when it builds its cues (PlayerOptions::sustainEnabled). The two
+      // counts below are kept for the measured corpus ledger the tests assert: a note-off that falls
+      // under the pedal is "deferred" (the Player will move it) and the note is a "model note" whose
+      // playable length is the pedal-held one.
       bool deferredHere = false;
       for (std::size_t n = 0; n < st.openNotes.size(); ++n) {
         if (st.openNotes[n].open && st.openNotes[n].key == key) {
           if (st.sustainHeld) {
-            // THE MEASURED SUSTAIN LAW: with the pedal down the note-off is deferred, not applied.
             st.openNotes[n].heldByPedal = true;
+            ++st.pendingPedalHeldNotes;
             deferredHere = true;
-          } else {
-            emitNote(st.openNotes[n], closeTick);
-            st.openNotes[n].open = false;
           }
+          emitNote(st.openNotes[n], closeTick);
+          st.openNotes[n].open = false;
         }
       }
       if (deferredHere) ++sustainDeferredNotes;
     };
-    // The pedal-up tick releases every deferred note at once (measured: 0x3C 0 at tick T puts the
-    // KOFF for all held voices at T - scratch/ps2/effects/sustain.json).
-    auto releasePedalHeld = [&](int releaseTick) {
-      for (PendingNote& n : st.openNotes) {
-        if (n.open && n.heldByPedal) {
-          emitNote(n, releaseTick);
-          n.open = false;
-          n.heldByPedal = false;
-          ++sustainHeldNotes;
-        }
-      }
-    };
     auto closeAll = [&](int closeTick) {
       for (PendingNote& n : st.openNotes) {
         if (n.open) {
-          // A note still deferred at the track end is released by the end (measured: the only
-          // 0x00 of a track sends the KOFF when the pedal is never raised).
-          if (n.heldByPedal) ++sustainHeldNotes;
           emitNote(n, closeTick);
           n.open = false;
-          n.heldByPedal = false;
         }
       }
+      // A pedal never raised still holds every note it caught until the track end.
+      sustainHeldNotes += st.pendingPedalHeldNotes;
+      st.pendingPedalHeldNotes = 0;
     };
 
     // --- P3 mapped-effect emission -------------------------------------------------------------------
@@ -1296,13 +1289,21 @@ codec::psx::Result<PsxImport> importSquarePs2(std::span<const std::uint8_t> bgm,
         }
         // ---- P3 MAPPED EFFECTS (measured laws in the block above; docs/123 §123.8 item 5) --------
         //
-        // SUSTAIN PEDAL (0x3C): per-track state; the note-offs it defers are released by the
-        // pedal-up or by the track end (closeAll), never by their own note-off.
+        // SUSTAIN PEDAL (0x3C): the pedal is emitted as a MODEL event so playback can honour it and
+        // the Sustain tab can switch it off; note durations stay the source's own. 1 = down, 0 = up,
+        // measured timelines in scratch/ps2/effects/sustain.json (a re-strike while held keys a second
+        // voice and every held voice releases at the pedal-up tick).
         case 0x3C: {
-          const bool down = operands[0] != 0;
-          const bool wasDown = st.sustainHeld;
-          st.sustainHeld = down;
-          if (wasDown && !down) releasePedalHeld(st.tick);
+          st.sustainHeld = operands[0] != 0;
+          Event pedal = makeControlEvent(st.tick, codec::akao::kSustainPedalOpcode,
+                                         Category::Control, "SustainPedal",
+                                         st.sustainHeld ? 1 : 0, 1);
+          st.events.push_back(std::move(pedal));
+          if (!st.sustainHeld) {
+            // Pedal up: release every note it held (the measured all-at-once KOFF).
+            sustainHeldNotes += st.pendingPedalHeldNotes;
+            st.pendingPedalHeldNotes = 0;
+          }
           ++sustainSites;
           break;
         }
@@ -1515,7 +1516,8 @@ codec::psx::Result<PsxImport> importSquarePs2(std::span<const std::uint8_t> bgm,
     stats.note("square-ps2: mapped sustain (0x3C) sites=" + std::to_string(sustainSites) +
                " deferred=" + std::to_string(sustainDeferredNotes) + " model-notes=" +
                std::to_string(sustainHeldNotes) +
-               " (note-offs deferred to the pedal-up/track-end tick)");
+               " (emitted as 0x3C SustainPedal model events; the Player moves a note-off under the "
+               "pedal to the pedal-up tick, or honours none of them when the Sustain tab is Off)");
   }
   if (lfo1Setups + lfo1Clears + lfo1AmpSites > 0) {
     stats.note("square-ps2: mapped LFO #1 (0x40/0x41/0x47) sites=" +

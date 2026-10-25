@@ -31,6 +31,8 @@
 #include <future>
 #include <memory>
 #include <span>
+#include "metronome.h"
+
 #include <string>
 #include <atomic>
 #include <cstddef>
@@ -296,6 +298,16 @@ class Playback {
   void setReverbSoloed(bool soloed);
   [[nodiscard]] bool reverbSoloed() const { return reverbSoloed_; }
   void setReverbWet(int percent);
+  // THE SUSTAIN SWITCH (the Sustain tab). Applies to the next load; `reloadPlaybackForSustain` in the
+  // shell re-loads the current song so the cue schedule is rebuilt with the new choice. Default on.
+  void setSustainEnabled(bool enabled) {
+    sustainEnabled_ = enabled;
+    // LIVE, not next-load: the Player holds the pedal at render time, so the switch takes effect on the
+    // next rendered block without a rebuild (a rebuild from inside an MCP-dispatched click wedged the
+    // window, measured 2026-10-24 - that is why this is a forwarding setter).
+    if (player_ != nullptr) player_->setSustainEnabled(enabled);
+  }
+  [[nodiscard]] bool sustainEnabled() const { return sustainEnabled_; }
   // The level currently in force, as the Preferences pane's control needs to show it.
   [[nodiscard]] int reverbWetPercent() const { return reverbWet_; }
 
@@ -373,7 +385,29 @@ class Playback {
   std::string lastOverrideLabel_;
 
   // ---------------------------------------------------------------------------
-  // NOTE AUDITIONING (a piano-key click)
+  // ---- THE METRONOME (the user, 2026-10-24) -----------------------------------------------------------
+//
+// The three sounds live in the song's `sound/` folder (Beat1.wav, Beat2.wav, Beat3_ding.wav — the FF5 metronome, which
+// is why the user called it an easter egg). They are DECODED ONCE into the live audio rate and mixed into whatever the
+// render path is producing, so a click is heard over the song, over an audition and over a ring-out instead of replacing
+// them — the same rule `mixAudition` follows.
+//
+// The mixing happens on the device thread and takes no lock: the decoded buffers are written once, before any click can
+// be asked for, and only the PENDING index is atomic. A new click REPLACES the one playing, because a metronome that
+// overlapped itself would be a mistake, not a feature.
+void loadMetronomeSounds(const std::string& folder);
+[[nodiscard]] bool hasMetronomeSounds() const noexcept { return metronomeLoaded_; }
+// `sound` is the index of `MetronomeSound` (see ui/metronome.h).
+void triggerMetronomeClick(int sound);
+// How many clicks have been STARTED, for the self-test: a trigger that never reached the mixer is otherwise invisible.
+[[nodiscard]] int metronomeClickCount() const noexcept {
+  return metronomeClickCount_.load(std::memory_order_relaxed);
+}
+// Render `frames` of the metronome ALONE on the calling thread and return the peak, so a check can prove the samples
+// are audible without a device. 0 when nothing has been triggered.
+[[nodiscard]] int debugRenderMetronomePeak(int frames);
+
+// NOTE AUDITIONING (a piano-key click)
   // ---------------------------------------------------------------------------
   //
   // A KEY CLICK MUST SOUND, and it must sound like the instrument the selected track is playing at the
@@ -648,12 +682,25 @@ class Playback {
   // (Declared PUBLIC because the mapping modal's gated check reads it, the same way it reads `auditionPeak`.)
   std::size_t auditionPos_ = 0;            // the device thread's cursor, guarded by the mutex
   std::atomic<bool> auditionActive_{false};
+  // THE METRONOME's decoded sounds, at `audioRate_`, interleaved stereo. Written once by the UI thread before any click
+  // exists and read only by the device thread afterwards.
+  std::vector<std::int16_t> metronomePcm_[kMetronomeSoundCount];
+  bool metronomeLoaded_ = false;
+  std::string metronomeLoadFolder_;
+  std::atomic<int> metronomePending_{-1};   // the sound the UI asked for, -1 when none
+  std::atomic<int> metronomeClickCount_{0}; // started clicks
+  // DEVICE THREAD ONLY: which buffer is playing and how far into it, in frames.
+  int metronomePlaying_ = -1;
+  std::size_t metronomePos_ = 0;
+  void mixMetronome(std::int16_t* interleaved, std::size_t frames) noexcept;
+
   int auditionCount_ = 0;       // UI thread only
   int lastAuditionProgram_ = 0;  // UI thread only, for the headless check's verdict line
   int lastAuditionKey_ = 0;
   std::array<std::uint8_t, 8> lastAuditionAdsr_{};
   bool hasAuditionAdsr_ = false;
   int auditionPeak_ = 0;  // the last slot's peak sample, so "it played" can be told from "it was silent"
+  bool sustainEnabled_ = true;
   bool reverbBypassed_ = false;
   bool reverbSoloed_ = false;
   int reverbWet_ = 100;

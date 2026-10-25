@@ -2212,3 +2212,14 @@ table is carried in `core/include/akseq/codec/ps2/square_ps2_reverb.h`; the impo
 `Sequence::reverbType` and the Player generates both core windows from it
 (`spu2ReverbConfigForPreset`, which reproduces both measured configs field for field). DSP card and
 reverb dialog name the song's room. `spu_reverb` is 159/159.
+
+**FFX sustain as a model event + the Sustain tab (2026-10-24, next round):** the pedal is no
+longer baked into note durations; it is a model event (0xE0 `SustainPedal`, FFX writer maps it back to
+the driver's 0x3C) and the Player holds a note-off that lands under the pedal until the pedal-up
+(`PlayerOptions::sustainEnabled`, live `Player::setSustainEnabled`). The measured ledger is unchanged
+(524 sites / 1,086 deferred / 1,480 model notes; 102 alone 176 sites) and ffx_import/ffx_effects/
+ffx_export are 69/56/35 green. There is a new rail tab (8th, `--rail 8`) with the song's pedal count and
+one On/Off switch (ON = play the pedal as written, OFF = release every note at its note-off); the screens
+were looked at in both states. A first attempt that rebuilt the Player from the toggle WEDGED the window
+when the click came through the in-app MCP seam; the render-time hold replaced it, verified live (toggle
+while playing, app still answers, audio continues). MIDI CC64 is the documented lane this feeds.

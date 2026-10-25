@@ -360,3 +360,43 @@ windows for a Hall song and a Studio Large song: **159/159**. A caveat, named pe
 AGENTS.md: the card/modal text change is verified through those generated values and the code path, not
 by a screenshot in this increment.
 
+## 144.12 The Sustain tab, and the pedal as a first-class model event
+
+**The user's ask:** "because FF10 supports Sustain we should probably make a new tab for that (on/off),
+especially since MIDI import should support it too" - and, asked whether To Zanarkand actually uses the
+pedal, "when I convert it to MIDI with VGMTrans it does." It does: the measured corpus carries 524 pedal
+sites, and 102 In Zanarkand alone has 176 (88 down / 88 up on tracks 1-2; the first cycle runs tick
+12..153, so the first note's own off at tick 26 is held to 153).
+
+**Why the model needed a new event.** Until now the FFX import BAKED the pedal into note durations (the
+P3 law: a note-off under the pedal is deferred to the pedal-up). That reproduced the driver's audio but
+threw the information away - the pedal could not be shown, switched, exported back, or fed by MIDI. The
+model now carries the pedal itself: opcode `0xE0` in the empty `0xE0..0xE7` group (NOT `0x3C`, which is a
+note byte in the AKAO model; the FFX writer maps `0xE0` back to the driver's `0x3C`, and an AKAO encoder
+must drop it by name because AKAO has no pedal opcode). Operand 1 = down / 0 = up, category Control,
+mnemonic `SustainPedal`, constant + helper in `akao_seq.h`.
+
+**Playback.** `play::Player` carries the pedal as a cue (`CueKind::SustainPedal`, ordered BEFORE the note
+kinds so a same-frame pedal change lands before the release). A NoteOff whose frame is under the pedal
+does not key the voice off: the voice is moved to the track's held list and released by the pedal-up cue
+(or by the ordinary end-of-track release if the pedal is never raised). `PlayerOptions::sustainEnabled`
+(default true) and the live `Player::setSustainEnabled(bool)` gate the hold, so the switch changes the
+SCHEDULE without rebuilding the Player - after a first attempt that rebuilt the Player from the click slot
+was MEASURED to wedge the window (Responding=false, every later MCP call timing out), the live hold
+replaced it. `Player::sustainDeferredOffs()` reports how many note-offs the pedal held, which is the
+check's observable.
+
+**The tab.** A new rail tab (8th, `--rail 8`; rail icon is a drawn pedal) with: the measured event count
+for the loaded song ("This song carries 176 sustain-pedal events (88 down, 88 up)"), a one-line
+explanation, and one On/Off switch: ON plays the pedal as the driver wrote it, OFF releases every note at
+its own note-off. A song with no pedal events says so instead of pretending the switch does something.
+The dialog strings are in both locales.
+
+**The import/export round trip.** The importer emits the event at the source tick and keeps the source's
+own note lengths (the measured ledger still counts 524 sites / 1,086 deferred note-offs / 1,480 model
+notes); the FFX writer maps `0xE0` back to `0x3C` at the same tick. `ffx_import` 69/69, `ffx_effects`
+56/56 (pedal sites, note durations, Player hold ON=44 vs OFF=0 in the first 6 s of 102, live-switch
+groundwork), `ffx_export` 35/35 (the pedal bytes survive import -> export -> re-import).
+
+**MIDI.** No MIDI importer exists yet; this section is the lane it will feed: CC64 -> the same `0xE0`
+SustainPedal events, at the CC's own tick. The Player, the tab and the FFX writer then work unchanged.

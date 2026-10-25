@@ -194,6 +194,13 @@ void encodeTrackPayload(const Track& track, std::vector<std::uint8_t>& out, Psf2
         ++result.reverbSendEvents;
         break;
       }
+      case codec::akao::kSustainPedalOpcode: {
+        // THE SUSTAIN PEDAL (model 0xE0; FFX driver 0x3C, operand 1=down/0=up): the import keeps the
+        // source's own note lengths and carries the pedal as this event, so the inverse is one byte
+        // for one byte at the same tick. A song that had no pedal gets none back.
+        pushControl(e.tick, {0x3C, static_cast<std::uint8_t>(e.operand != 0 ? 1 : 0)});
+        break;
+      }
       case 0xA4: {  // instant PitchSlide: raw[0]==1, raw[1]=signed semitone delta
         if (e.operandBytes < 2 || e.raw[0] != 1) {
           result.diagnostics.push_back(

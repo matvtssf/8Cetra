@@ -30,11 +30,13 @@
 #include "akseq/codec/ps2/square_ps2_export.h"
 #include "akseq/codec/ps2/square_ps2_import.h"
 #include "akseq/play/akao_bank.h"
+#include "akseq/play/player.h"
 #include "akseq/psf/psf_file.h"
 
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <memory>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
@@ -199,7 +201,12 @@ std::vector<NoteView> notesOfTrack(const codec::akao::Sequence& sequence, int tr
 }
 
 void sustainSuite(const fs::path& dir) {
-  std::printf("-- [1] sustain 0x3C baked into note durations (102 In Zanarkand, 212 Auron's Theme)\n");
+  // THE PEDAL IS A MODEL EVENT NOW (0xE0 SustainPedal), not a baked note duration: the import keeps
+  // the source's own note lengths and `play::Player` moves the release of a note whose note-off lands
+  // under the pedal to the pedal-up tick (`PlayerOptions::sustainEnabled`, the Sustain tab's switch).
+  // So this suite now checks BOTH halves: the model carries the measured pedal sites, and the Player
+  // honours/moves them (and ignores them when the switch is off).
+  std::printf("-- [1] sustain 0x3C as model SustainPedal events + Player remap (102, 212)\n");
   PsxImportOptions options;
   options.maxModelTracks = codec::akao::kMaxModelTracks;
   const Imported zanarkand = importSong(dir / "102 In Zanarkand.minipsf2", options);
@@ -208,74 +215,83 @@ void sustainSuite(const fs::path& dir) {
   check(auron.ok, "212 Auron's Theme imports");
   if (!zanarkand.ok || !auron.ok) return;
 
-  // 102: track 1's pedal goes down at tick 12 and up at tick 153 (176 sites over 2 tracks, 44
-  // pedal-up ticks). The first note-on (key 88, tick 0) has its note-off at tick 26, which the
-  // pedal DEFERS to 153: the measured-law duration is 153 ticks, not 26. The pre-fix decoder
-  // emitted 26.
-  const auto zan = notesOfTrack(zanarkand.value.sequence, 1);
-  std::map<int, int> zanEnds;
-  int endAt26 = 0;
-  bool firstKey88 = false;
-  for (const NoteView& n : zan) {
-    ++zanEnds[n.end()];
-    if (n.end() == 26) ++endAt26;
-    if (n.key == 88 && n.start == 0) firstKey88 = n.duration == 153;
-  }
-  std::vector<std::pair<int, int>> zanTop(zanEnds.begin(), zanEnds.end());
-  std::sort(zanTop.begin(), zanTop.end(),
-            [](const auto& a, const auto& b) { return a.second > b.second; });
-  int zanGrouped = 0;  // notes whose end tick is shared by >= 5 notes (a pedal-up group)
-  int zanGroups = 0;
-  for (const auto& [tick, count] : zanEnds) {
-    if (count >= 5) {
-      zanGrouped += count;
-      ++zanGroups;
+  const auto pedalEvents = [](const codec::akao::Sequence& sequence, const std::vector<int>& tracks) {
+    int down = 0;
+    int up = 0;
+    for (const int track : tracks) {
+      if (track < 0 || static_cast<std::size_t>(track) >= sequence.tracks.size()) continue;
+      for (const auto& event : sequence.tracks[static_cast<std::size_t>(track)].events) {
+        if (!codec::akao::isSustainPedalEvent(event)) continue;
+        if (event.operand != 0) ++down; else ++up;
+      }
     }
-  }
-  std::printf("  102 track 1: %zu notes, %zu distinct end ticks, %d in %d pedal-up groups; top:",
-              zan.size(), zanEnds.size(), zanGrouped, zanGroups);
-  for (std::size_t i = 0; i < zanTop.size() && i < 6; ++i) {
-    std::printf(" %d(at %d)", zanTop[i].second, zanTop[i].first);
-  }
-  std::printf("\n");
-  for (std::size_t i = 0; i < zan.size() && i < 8; ++i) {
-    std::printf("    note key %d start %d duration %d end %d\n", zan[i].key, zan[i].start,
-                zan[i].duration, zan[i].end());
-  }
-  check(firstKey88,
-        "102 track 1's first note (key 88, tick 0) is held to the pedal-up tick 153 (duration 153)");
-  check(zanGrouped >= 300 && zanGroups >= 20,
-        "102 track 1 holds >= 300 notes in >= 20 pedal-up groups (got " +
-            std::to_string(zanGrouped) + " in " + std::to_string(zanGroups) +
-            "; the pre-fix decoder ended them at their note-offs)");
-  check(endAt26 == 0,
-        "no 102 track-1 note still ends at the ignored note-off tick 26 (got " +
-            std::to_string(endAt26) + ")");
+    return std::pair<int, int>{down, up};
+  };
 
-  // 212 Auron's Theme: track 12's first pedal cycle runs 0..50 (348 sites over 2 tracks). The first
-  // two notes (keys 58 and 63, tick 0) have note-offs at 15 and are held to 50: duration 50.
-  const auto aur = notesOfTrack(auron.value.sequence, 12);
-  std::map<int, int> aurEnds;
-  bool firstPair = false;
-  for (const NoteView& n : aur) {
-    ++aurEnds[n.end()];
-    if (n.start == 0 && (n.key == 58 || n.key == 63) && n.duration == 50) firstPair = true;
+  // 102: the pedal sites measured on tracks 1/2 (176 total, the first cycle 12..153 on track 1).
+  const auto [zanDown, zanUp] = pedalEvents(zanarkand.value.sequence, {1, 2});
+  std::printf("  102 model pedal events: %d down / %d up\n", zanDown, zanUp);
+  check(zanDown == 88 && zanUp == 88, "102 carries its 176 measured pedal sites as model events (88/88)");
+  const auto zan = notesOfTrack(zanarkand.value.sequence, 1);
+  bool firstKey88Source = false;
+  int endAt26 = 0;
+  for (const NoteView& n : zan) {
+    if (n.key == 88 && n.start == 0) firstKey88Source = n.duration == 26;
+    if (n.end() == 26) ++endAt26;
   }
-  int aurGrouped = 0;
-  int aurGroups = 0;
-  for (const auto& [tick, count] : aurEnds) {
-    if (count >= 5) {
-      aurGrouped += count;
-      ++aurGroups;
-    }
+  check(firstKey88Source,
+        "102 track 1's first note keeps its SOURCE duration 26 (the pedal is no longer baked in)");
+  check(endAt26 >= 1, "and the source's own note-off tick 26 is still a real end tick in the model");
+
+  // The Player HOLDS those releases at render time now (the pedal is a cue, so the switch is live):
+  // ON holds them at the pedal-up, OFF applies the source lengths. The counter is read after rendering,
+  // and 6 s covers the opening pedal cycles of both songs.
+  const auto deferCount = [&](const codec::akao::Sequence& sequence,
+                              const akseq::play::AkaoBank& bank, bool sustain) {
+    akseq::play::PlayerOptions po;
+    po.sampleRate = 44100;
+    po.allocation = akseq::config::ChannelAllocation::LowestPriority;
+    po.bank = std::make_shared<const akseq::play::AkaoBank>(bank);
+    po.loop = false;
+    po.playbackSeconds = 6.0;
+    po.hardwareVoices = 48;
+    po.polyphonicTracks = true;
+    po.useSpu2Reverb = true;
+    po.sustainEnabled = sustain;
+    akseq::play::Player player(sequence, po);
+    std::vector<std::int16_t> block(1024 * 2);
+    constexpr int kFrames = 44100 * 6;
+    for (int done = 0; done < kFrames; done += 1024) player.render(block.data(), 1024);
+    return player.sustainDeferredOffs();
+  };
+  const std::uint32_t zanOn = deferCount(zanarkand.value.sequence, zanarkand.value.bank, true);
+  const std::uint32_t zanOff = deferCount(zanarkand.value.sequence, zanarkand.value.bank, false);
+  std::printf("  102 sustain deferred note-offs in 6 s: ON=%u OFF=%u\n", zanOn, zanOff);
+  check(zanOn >= 40, "the Player holds >= 40 note-offs at the pedal-up with sustain ON (got " +
+                          std::to_string(zanOn) + ")");
+  check(zanOff == 0, "and holds NONE with the Sustain switch OFF (got " +
+                         std::to_string(zanOff) + ")");
+
+  // 212 Auron's Theme: the same law on a second song (348 measured sites over 2 tracks).
+  const auto [aurDown, aurUp] = pedalEvents(auron.value.sequence, {12});
+  std::printf("  212 model pedal events (track 12): %d down / %d up\n", aurDown, aurUp);
+  check(aurDown == aurUp && aurDown >= 40,
+        "212 track 12 carries its pedal sites as model events (down == up, got " +
+            std::to_string(aurDown) + "/" + std::to_string(aurUp) + ")");
+  // Whole-song measured ledger: 348 sites over the song's two pedal tracks (docs/144 §144.7).
+  int aurTotal = 0;
+  for (std::size_t t = 0; t < auron.value.sequence.tracks.size(); ++t) {
+    const auto [d, u] = pedalEvents(auron.value.sequence, {static_cast<int>(t)});
+    aurTotal += d + u;
   }
-  std::printf("  212 track 12: %zu notes, %zu distinct end ticks, %d in %d pedal-up groups\n",
-              aur.size(), aurEnds.size(), aurGrouped, aurGroups);
-  check(firstPair,
-        "212 track 12's first notes (keys 58/63, tick 0) are held to the pedal-up tick 50");
-  check(aurGrouped >= 100 && aurGroups >= 10,
-        "212 track 12 holds >= 100 notes in >= 10 pedal-up groups (got " +
-            std::to_string(aurGrouped) + " in " + std::to_string(aurGroups) + ")");
+  std::printf("  212 model pedal events (all tracks): %d (measured 348)\n", aurTotal);
+  check(aurTotal == 348, "212 carries all 348 measured pedal sites as model events (got " +
+                             std::to_string(aurTotal) + ")");
+  const std::uint32_t aurOn = deferCount(auron.value.sequence, auron.value.bank, true);
+  const std::uint32_t aurOff = deferCount(auron.value.sequence, auron.value.bank, false);
+  std::printf("  212 sustain deferred note-offs: ON=%u OFF=%u\n", aurOn, aurOff);
+  check(aurOn >= 20 && aurOff == 0,
+        "212: the Player defers with sustain ON and schedules source lengths with it OFF");
 }
 
 // ---- [2][3] LFO mapping --------------------------------------------------------------------------

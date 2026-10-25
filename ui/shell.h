@@ -193,6 +193,10 @@ class TransportBar : public QWidget {
   // snap toggle, the eleven-level snap dropdown and the triplet/dotted modifiers. The bar owns the widget
   // because it owns the header's panes; the SHELL owns the grid, because the panes that snap are the shell's.
   [[nodiscard]] class SnapPane* snapPane() const noexcept { return snapPane_; }
+  // THE METRONOME BUTTON (the user, 2026-10-24): under the tempo / time-signature column, the same width as that column
+  // and short enough not to push its two rows. The transport owns the control; the SHELL owns the beat clock and the
+  // sounds, because it is the side that knows the song's metre and the playhead.
+  void setMetronomeState(bool on);
   void setInstrument(const QString& text, bool named);
   // Whether a sequence is loaded. The transport shows dead controls as dead rather than offering a Play that
   // cannot play, which is the same rule the rail follows for its tabs.
@@ -225,6 +229,8 @@ class TransportBar : public QWidget {
   // The snap pane's grid changed. One signal for the whole pane (see SnapPane): the shell re-reads the grid
   // rather than tracking five controls.
   void snapGridChanged();
+  // The metronome switch was pressed. The shell starts or stops the beat clock and the clicks.
+  void metronomeToggled(bool on);
   void tempoCommitted(const QString& text);
   // A click or drag on the progress bar, as a fraction of the whole song. The widget knows pixels and not
   // ticks; the shell turns it into a position, which is where the tempo map is.
@@ -273,6 +279,8 @@ class TransportBar : public QWidget {
   // shell through `snapGridChanged`.
   class SnapPane* snapPane_ = nullptr;
   class TransportButton* reverbButton_ = nullptr;
+  // The metronome switch, in the tempo column under the metre.
+  class QPushButton* metronomeButton_ = nullptr;
   // The progress bar. Painted, because it also shows the loop region and a QProgressBar cannot carry a Theme
   // colour without a stylesheet full of literals.
   class TransportProgress* progress_ = nullptr;
@@ -1540,6 +1548,21 @@ class MainWindow : public QMainWindow {
   // on/off switch, in ONE value that the snap pane edits and the three panes snap with. `SnapGrid` lives in
   // `ui/snap_grid.h`, beside the arithmetic that turns it into ticks.
   akseq::ui::SnapGrid snapGrid_;
+  // ---- THE METRONOME (the user, 2026-10-24) ----
+  // The clock runs on the SAME 8 ms poll the playhead uses, so a click and the position the user sees come from one
+  // reading of the audio cursor. `metronomeLastBeat_` is the beat the clock has already sounded, which is how a beat is
+  // sounded once and not once per poll.
+  bool metronomeOn_ = false;
+  int metronomeLastBeat_ = -1;
+  int metronomeTicksPerBeat_ = 48;
+  int metronomeBeatsPerMeasure_ = 4;
+  bool metronomeSoundsTried_ = false;
+  void setMetronomeEnabled(bool on);
+  void ensureMetronomeSounds();
+  // The beat the clock must sound next, from the tick the playhead is at. Split out so the self-test can ask for the
+  // mapping the transport would apply at a given beat.
+  [[nodiscard]] static akseq::ui::MetronomeSound metronomeSoundAtBeat(int beatInMeasure, int beatsPerMeasure);
+  [[nodiscard]] QString metronomeReportForCheck() const;
   // Distribute `snapGrid_` to every pane that snaps. One function, so the guide line, the edit and the pane's own
   // readout cannot be reading three different grids.
   void applySnapGrid();
@@ -1558,6 +1581,18 @@ class MainWindow : public QMainWindow {
   QString songFolderFilePath_;
   std::filesystem::path songFolder_;
   int railIndex_ = 4;  // Sequencer tab is default (SongList=0, Info=1 | Instruments=2, Samples=3 | Sequencer=4, Tracker=5, MML=6)
+  // THE SUSTAIN TAB (the user, 2026-10-24): a per-song On/Off switch for the driver's sustain pedal.
+  // The model carries the pedal as its own event (0xE0 SustainPedal; FFX's 0x3C; MIDI CC64 later), and
+  // the switch decides whether the Player honours it - On moves a note-off under the pedal to the
+  // pedal-up tick, Off releases every note at its own note-off. Per song: a load resets it to On.
+  QWidget* sustainPage_ = nullptr;
+  QToolButton* sustainToggle_ = nullptr;
+  QLabel* sustainStatus_ = nullptr;
+  bool sustainEnabled_ = true;
+  int sustainPageIndex_ = -1;
+  QWidget* buildSustainPage();
+  void refreshSustainPane();
+  void onSustainToggled(bool enabled);
   int snapMode_ = 0;
   // THE SESSION'S HARDWARE PROFILE VIEW (the user, 2026-10-22): set when a song's SOURCE names one
   // (an FFX/PS2 import carries kPs2Profile — it plays on 48 voices/2 MB, not on the export target's
