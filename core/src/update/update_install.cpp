@@ -379,6 +379,50 @@ bool loadPackageManifest(const std::filesystem::path& manifestPath, PackageManif
   return true;
 }
 
+bool normalizeStagedPayload(const std::filesystem::path& stagingDir, std::string* detail) {
+  std::error_code ec;
+  if (std::filesystem::is_regular_file(stagingDir / kAppExeName, ec)) return true;  // already a payload root
+  std::vector<std::filesystem::path> directories;
+  for (std::filesystem::directory_iterator it(stagingDir, std::filesystem::directory_options::skip_permission_denied, ec), end;
+       it != end; it.increment(ec)) {
+    if (ec) {
+      if (detail != nullptr) *detail = "cannot read the unpacked update (" + ec.message() + ")";
+      return false;
+    }
+    std::error_code entryError;
+    if (it->is_directory(entryError) && !entryError) directories.push_back(it->path());
+  }
+  // A flat archive with several top-level entries is not the wrapped shape; the validation step names what is
+  // actually missing. Only the unambiguous single-wrapper case is rewritten here.
+  if (directories.size() != 1) return true;
+  const std::filesystem::path root = directories.front();
+  if (!std::filesystem::is_regular_file(root / kAppExeName, ec)) return true;
+  std::vector<std::filesystem::path> entries;
+  for (std::filesystem::directory_iterator it(root, std::filesystem::directory_options::skip_permission_denied, ec), end;
+       it != end; it.increment(ec)) {
+    if (ec) {
+      if (detail != nullptr) *detail = "cannot read the unpacked update's wrapper folder (" + ec.message() + ")";
+      return false;
+    }
+    entries.push_back(it->path());
+  }
+  for (const std::filesystem::path& entry : entries) {
+    const std::filesystem::path destination = stagingDir / entry.filename();
+    std::error_code existsError;
+    if (std::filesystem::exists(destination, existsError)) {
+      if (detail != nullptr) *detail = "the unpacked update has a duplicate entry: " + utf8OfPath(entry.filename());
+      return false;
+    }
+    std::filesystem::rename(entry, destination, existsError);
+    if (existsError) {
+      if (detail != nullptr) *detail = "cannot unwrap " + utf8OfPath(entry.filename()) + " (" + existsError.message() + ")";
+      return false;
+    }
+  }
+  std::filesystem::remove(root, ec);
+  return true;
+}
+
 bool extractPackage(const std::filesystem::path& packagePath, const std::filesystem::path& stagingDir,
                     std::string* detail) {
   std::error_code ec;
@@ -392,6 +436,12 @@ bool extractPackage(const std::filesystem::path& packagePath, const std::filesys
   const ZipResult result = extractArchiveFile(packagePath, stagingDir);
   if (!result) {
     if (detail != nullptr) *detail = "cannot unpack the update (" + zipErrorName(result.error) + ": " + result.detail + ")";
+    std::filesystem::remove_all(stagingDir, ec);
+    return false;
+  }
+  // The published archive wraps its contents in an `8Cetra/` directory; the rest of the installer wants the
+  // payload at the root, so unwrap that one level here rather than teaching every step about it.
+  if (!normalizeStagedPayload(stagingDir, detail)) {
     std::filesystem::remove_all(stagingDir, ec);
     return false;
   }

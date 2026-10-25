@@ -121,7 +121,7 @@ void testJson() {
   akseq::update::JsonValue escaped;
   check(akseq::update::parseJson(R"({"s":"a\"b\\c\u00e9"})", &escaped, &error), "json: escapes parse");
   std::string escapedText;
-  escaped.findString("s", &escapedText);
+  (void)escaped.findString("s", &escapedText);
   check(escapedText == "a\"b\\c\xc3\xa9", "json: escaped string decodes to UTF-8");
 
   akseq::update::JsonValue bad;
@@ -156,11 +156,22 @@ void testVersions() {
 }
 
 void testFeed() {
+  // THE FIXTURES ARE RELATIVE TO THIS BUILD'S VERSION. Hard-coded tags made every decision test fail the moment
+  // the version was bumped for the 0.8.0 release; "the next version" is computed here instead, so the tests
+  // describe the rule rather than one release's number.
+  const akseq::update::Version current = akseq::update::currentVersion();
+  const std::string newerVersion =
+      std::to_string(current.major) + "." + std::to_string(current.minor + 1) + ".0";
+  std::string github(kReleaseGithubJson);
+  for (std::size_t at = github.find("0.8.0"); at != std::string::npos; at = github.find("0.8.0", at)) {
+    github.replace(at, 5, newerVersion);
+    at += newerVersion.size();
+  }
+
   akseq::update::ReleaseInfo release;
   std::string error;
-  check(akseq::update::parseReleaseFeed(kReleaseGithubJson, &release, &error), "feed: GitHub release parses");
-  check(release.version.major == 0 && release.version.minor == 8 && release.version.patch == 0,
-        "feed: tag becomes a version");
+  check(akseq::update::parseReleaseFeed(github, &release, &error), "feed: GitHub release parses");
+  check(release.version.string() == newerVersion, "feed: tag becomes a version");
   check(release.notes == "The first public release.", "feed: body becomes the notes");
   check(release.prerelease == false, "feed: prerelease flag");
   check(release.publishedUnix > 0, "feed: published_at is parsed");
@@ -170,30 +181,34 @@ void testFeed() {
   check(release.checksumAsset() != nullptr, "feed: checksum asset is found");
   check(release.manifestAsset() != nullptr, "feed: files.json asset is found");
 
-  const std::string staticFeed = R"({
+  std::string staticFeed = R"({
     "version": "9.9.9",
     "notes": "fixture",
     "release_url": "https://example.invalid/releases/v9.9.9",
     "zip_url": "https://example.invalid/8Cetra-9.9.9-win64.zip",
     "zip_sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
   })";
+  for (std::size_t at = staticFeed.find("9.9.9"); at != std::string::npos; at = staticFeed.find("9.9.9", at)) {
+    staticFeed.replace(at, 5, newerVersion);
+    at += newerVersion.size();
+  }
   akseq::update::ReleaseInfo staticRelease;
   check(akseq::update::parseReleaseFeed(staticFeed, &staticRelease, &error), "feed: static feed parses");
   check(staticRelease.zipAsset() != nullptr, "feed: static feed synthesises the package asset");
 
-  akseq::update::Version current = akseq::update::currentVersion();
   akseq::update::ReleaseInfo newer;
-  akseq::update::parseReleaseFeed(kReleaseGithubJson, &newer, &error);
+  check(akseq::update::parseReleaseFeed(github, &newer, &error), "feed: newer release re-parses");
   check(akseq::update::decideUpdate(current, newer, false, "") == akseq::update::UpdateDecision::Newer,
-        "decision: 0.8.0 is newer than this build");
-  check(akseq::update::decideUpdate(current, newer, false, "0.8.0") == akseq::update::UpdateDecision::Skipped,
+        "decision: the next version is newer than this build");
+  check(akseq::update::decideUpdate(current, newer, false, newerVersion) == akseq::update::UpdateDecision::Skipped,
         "decision: a skipped version is not offered again");
-  check(akseq::update::decideUpdate(current, newer, false, "v0.8.0") == akseq::update::UpdateDecision::Skipped,
+  check(akseq::update::decideUpdate(current, newer, false, "v" + newerVersion) == akseq::update::UpdateDecision::Skipped,
         "decision: the tag form also counts as skipped");
 
   akseq::update::ReleaseInfo beta;
   std::string betaError;
-  check(akseq::update::parseReleaseFeed(R"({"tag_name":"v0.8.0-beta.1","prerelease":true})", &beta, &betaError),
+  const std::string betaTag = "v" + newerVersion + "-beta.1";
+  check(akseq::update::parseReleaseFeed(R"({"tag_name":")" + betaTag + R"(","prerelease":true})", &beta, &betaError),
         "feed: prerelease parses");
   check(akseq::update::decideUpdate(current, beta, false, "") == akseq::update::UpdateDecision::Prerelease,
         "decision: a prerelease is withheld on the stable channel");
@@ -201,7 +216,8 @@ void testFeed() {
         "decision: a prerelease is offered on the beta channel");
 
   akseq::update::ReleaseInfo same;
-  akseq::update::parseReleaseFeed(R"({"tag_name":"v0.7.2-pre-preview"})", &same, &error);
+  check(akseq::update::parseReleaseFeed(R"({"tag_name":"v)" + std::string(current.string()) + R"("})", &same, &error),
+        "feed: the current version parses");
   check(akseq::update::decideUpdate(current, same, false, "") == akseq::update::UpdateDecision::UpToDate,
         "decision: the same version is up to date");
 
@@ -350,6 +366,38 @@ void testInstall() {
   fs::remove_all(root, ec);
 }
 
+void testWrappedPayload() {
+  const fs::path root = makeRoot("wrapped");
+  // THE REAL RELEASE SHAPE. `tools/package_dist.ps1` archives the `8Cetra` directory itself, so a published
+  // zip's entries are `8Cetra/8Cetra.exe`, not `8Cetra.exe`. The installer works on a payload root, so it must
+  // unwrap exactly one such wrapper before validating -- this is the defect the first real end-to-end update
+  // caught, and the test pins both the wrapped and the flat shapes.
+  const fs::path wrapped = root / "staging";
+  writeText(wrapped / "8Cetra" / "8Cetra.exe", "wrapped-exe");
+  writeText(wrapped / "8Cetra" / "instruments" / "data.json", "data");
+  std::string detail;
+  check(akseq::update::normalizeStagedPayload(wrapped, &detail), "install: a wrapped payload unwraps");
+  check(fs::is_regular_file(wrapped / "8Cetra.exe"), "install: unwrapped executable at the payload root");
+  check(fs::is_regular_file(wrapped / "instruments" / "data.json"), "install: unwrapped subfolder kept");
+  check(!fs::exists(wrapped / "8Cetra"), "install: wrapper folder removed");
+
+  // Idempotent: a flat payload is left exactly as it is.
+  const fs::path flat = root / "flat";
+  writeText(flat / "8Cetra.exe", "flat-exe");
+  check(akseq::update::normalizeStagedPayload(flat, &detail), "install: a flat payload is accepted");
+  check(fs::is_regular_file(flat / "8Cetra.exe"), "install: flat payload untouched");
+
+  // Two top-level directories are not the wrapped shape; nothing may be rewritten.
+  const fs::path ambiguous = root / "ambiguous";
+  writeText(ambiguous / "one" / "x.txt", "x");
+  writeText(ambiguous / "two" / "y.txt", "y");
+  check(akseq::update::normalizeStagedPayload(ambiguous, &detail), "install: an ambiguous payload is not rewritten");
+  check(fs::exists(ambiguous / "one" / "x.txt") && fs::exists(ambiguous / "two" / "y.txt"),
+        "install: ambiguous entries left alone");
+  std::error_code ec;
+  fs::remove_all(root, ec);
+}
+
 }  // namespace
 
 int main() {
@@ -359,6 +407,7 @@ int main() {
   testState();
   testHashAndManifest();
   testInstall();
+  testWrappedPayload();
 #ifdef AKSEQ_UPDATE_HAVE_ZIP_TESTS
   failures += runZipReaderTests();
 #endif

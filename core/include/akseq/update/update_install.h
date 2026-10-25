@@ -65,6 +65,13 @@ bool loadPackageManifest(const std::filesystem::path& manifestPath, PackageManif
 [[nodiscard]] bool extractPackage(const std::filesystem::path& packagePath, const std::filesystem::path& stagingDir,
                                   std::string* detail);
 
+// THE SHIPPED ZIP WRAPS THE FOLDER. `tools/package_dist.ps1` archives the `8Cetra` directory itself, so a real
+// release's entries are `8Cetra/8Cetra.exe` rather than `8Cetra.exe`; the installer works on a payload root.
+// This unwraps exactly one leading directory when it is the only entry and contains the executable, and leaves
+// a flat archive alone. It is idempotent, and it is what makes the archive this project actually publishes
+// installable -- the first real end-to-end update refused the wrapped zip until this existed.
+[[nodiscard]] bool normalizeStagedPayload(const std::filesystem::path& stagingDir, std::string* detail);
+
 // The payload is not trusted until it proves what it is: the executable exists, running `<staged>\8Cetra.exe
 // --version` answers the version the release advertises, and (when a manifest is available) every shipped
 // file's SHA-256 matches. This catches a truncated download, a wrong architecture and a malicious mirror
