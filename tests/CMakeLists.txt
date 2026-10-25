@@ -389,6 +389,13 @@ target_compile_definitions(sd2_decode PRIVATE
 add_test(NAME sd2_decode COMMAND sd2_decode)
 set_tests_properties(sd2_decode PROPERTIES SKIP_RETURN_CODE 3)
 
+# Cartridge route for SD2/SD3/SMRPG (docs/133/134): fixture-gated on the three ROMs.
+add_executable(snescart_rom snescart_rom.cpp)
+target_link_libraries(snescart_rom PRIVATE akseq_core)
+target_compile_options(snescart_rom PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
+add_test(NAME snescart_rom COMMAND snescart_rom WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
+set_tests_properties(snescart_rom PROPERTIES SKIP_RETURN_CODE 3)
+
 # SD2/SD3/SMRPG NATIVE EXPORT (docs/133 section 5 Phase C): verbatim-first writers.
 add_executable(sd2_suzuki_export sd2_suzuki_export.cpp)
 target_link_libraries(sd2_suzuki_export PRIVATE akseq_core)

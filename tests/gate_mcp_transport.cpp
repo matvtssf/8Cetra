@@ -23,9 +23,38 @@
 #include <QThread>
 #include <QTimer>
 
+#include <atomic>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <string>
+#include <thread>
+
+namespace {
+// HARD DEADLINE FOR THE WHOLE GATE. MEASURED, 2026-10-24: a GUI-thread deadlock left this process alive
+// with the Prelude still audible and the window frozen — the user had to force-close it, and ctest's own
+// timeout (when present) only reported the hang after the music had already interrupted their work. Every
+// wait in this file is bounded, so an overrun means the GUI thread is wedged inside a shell/player call;
+// the only safe response is to leave. `_Exit` bypasses atexit/static destructors on purpose: a deadlocked
+// mutex must not be joined during shutdown.
+std::atomic<bool> g_watchdogArmed{false};
+constexpr int kHardDeadlineSeconds = 45;
+void armHardDeadline() {
+  g_watchdogArmed.store(true, std::memory_order_relaxed);
+  std::thread([] {
+    for (int i = 0; i < kHardDeadlineSeconds * 10; ++i) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(100));
+      if (!g_watchdogArmed.load(std::memory_order_relaxed)) return;
+    }
+    std::fprintf(stderr,
+                 "gate_mcp_transport: HARD DEADLINE after %d s — GUI thread wedged; exiting without "
+                 "destructors so a frozen transport cannot keep playing\n",
+                 kHardDeadlineSeconds);
+    std::fflush(stderr);
+    std::_Exit(99);
+  }).detach();
+}
+}  // namespace
 
 namespace {
 
@@ -132,6 +161,7 @@ std::string callStatus() {
 }  // namespace
 
 int main(int argc, char** argv) {
+  armHardDeadline();
   QApplication app(argc, argv);
   std::printf("gate_mcp_transport: the in-app MCP seam, in process\n");
 
@@ -142,6 +172,7 @@ int main(int argc, char** argv) {
   if (!window.openSong(QString::fromUtf8(songPath), &error)) {
     std::printf("gate_mcp_transport: SKIP - could not open the fixture %s (%s)\n", songPath,
                 error.toUtf8().constData());
+    g_watchdogArmed.store(false, std::memory_order_relaxed);
     return 3;  // a skipped run is never a pass; ctest treats 3 as SKIP
   }
   window.show();
@@ -162,6 +193,7 @@ int main(int argc, char** argv) {
   check(seam != nullptr, "the shell supplies a debug seam");
   if (seam == nullptr) {
     std::printf("gate_mcp_transport: FAIL - no seam\n");
+    g_watchdogArmed.store(false, std::memory_order_relaxed);
     return 1;
   }
   // ATTACH THE SEAM WITHOUT A LISTENER. `start()` is what attaches it in production, and this gate
@@ -449,6 +481,7 @@ int main(int argc, char** argv) {
   seam->setTraceEnabled(false);
   delete seam;
 
+  g_watchdogArmed.store(false, std::memory_order_relaxed);
   std::printf("\n");
   if (g_failures == 0) {
     std::printf("gate_mcp_transport: PASS (%d checks)\n", g_checks);

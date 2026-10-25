@@ -1270,7 +1270,12 @@ std::shared_ptr<const AkaoBank> buildSnesSpcSlotBankForImport(std::span<const st
   // $1AC0 / $18C0 — TEN entries for song slots 32..41, indexed by (slot - 32), unlike CT's page
   // which is indexed by the full slot number.
   bool v3SlotIndexMinus32 = false;
-  if (tuningAt == 0 && spc.size() >= 0x10200) {
+  // >= header+ARAM+DSP, NOT 0x10200: a synthesised image (buildFf5SpcFromRom,
+  // buildSnescartSpcFromRom) is exactly 0x10180 bytes — the old 0x10200 guard silently skipped
+  // every synthesised SD2/FF5 image and left the bank untuned (measured: ROM-opened SD2 rows
+  // reported "tuning 0 rows at ARAM $0000").
+  constexpr std::size_t kMinSpcBytes = 0x100 + 0x10000 + 0x80;
+  if (tuningAt == 0 && spc.size() >= kMinSpcBytes) {
     if (const auto v3File = snes::loadSpc(spc); v3File.ok()) {
       const snes::Sd2Probe sd2 = snes::probeSd2Spc(*v3File);
       if (sd2.isSd2) {

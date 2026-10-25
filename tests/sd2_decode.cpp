@@ -11,6 +11,8 @@
 
 #include "akseq/codec/snes/akao_snes_v3.h"
 #include "akseq/codec/snes/akao_snes_v3_convert.h"
+#include "akseq/codec/snes/ff6_spc_encode.h"
+#include "akseq/codec/snes/snescart_rom.h"
 #include "akseq/driver/registry.h"
 #include "akseq/play/akao_bank.h"
 
@@ -250,6 +252,77 @@ int main(int argc, char** argv) {
           check(after.isUnsupportedV3Minor,
                 "a corrupted vcmd table is refused as an unsupported V3 minor: " +
                     after.reason);
+        }
+      }
+    }
+  }
+
+  // ---- the cartridge route: synthesize from ROM, decode, and tune the bank (docs/133) ---------------
+  {
+    const std::filesystem::path romPath = kSd2Dir / "Seiken Densetsu 2 (Japan).sfc";
+    if (!std::filesystem::is_directory(kSd2Dir) || !std::filesystem::exists(romPath)) {
+      std::printf("SKIP cartridge route: ROM fixture absent\n");
+    } else {
+      bool rok = false;
+      const std::vector<std::uint8_t> rom = readFile(romPath, &rok);
+      check(rok, "the SD2 ROM reads");
+      if (rok) {
+        check(akseq::codec::snes::probeSnescartRom(akseq::codec::snes::SnescartGame::Sd2, rom),
+              "probeSnescartRom claims the SD2 ROM");
+        const auto table = akseq::codec::snes::snescartTable(akseq::codec::snes::SnescartGame::Sd2);
+        check(table.rows.size() == files.size(),
+              "the generated table has one row per corpus song (" +
+                  std::to_string(table.rows.size()) + " vs " + std::to_string(files.size()) + ")");
+        auto image = akseq::codec::snes::buildSnescartSpcFromRom(
+            akseq::codec::snes::SnescartGame::Sd2, 0, rom);
+        check(image.ok(), "song 0 synthesises from the ROM");
+        if (image.ok()) {
+          snes::Ff5DecodeOptions opts;
+          opts.profile = snes::AkaoV3Profile::Sd2;
+          auto decodedSong = snes::decodeFf5SpcSong(image.value, opts);
+          check(decodedSong.ok(), "the synthesised image decodes as SD2");
+          if (decodedSong.ok()) {
+            std::size_t notes = 0;
+            for (const auto& t : decodedSong.value.tracks) notes += t.notes.size();
+            check(notes > 0, "the synthesised song 0 is non-silent");
+            std::printf("  info  cartridge song 0 decodes with %zu notes\n", notes);
+          }
+          std::string detail;
+          const auto bank = akseq::play::buildSnesSpcSlotBankForImport(image.value, &detail);
+          check(bank != nullptr && !bank->empty(), "the synthesised image yields a slot bank");
+          // DIAGNOSTICS for the tuning assertion: what the probes say about the synthesised image.
+          {
+            const auto synthSpc = snes::loadSpc(image.value);
+            if (synthSpc.ok()) {
+              const auto sd2p = snes::probeSd2Spc(synthSpc.value);
+              const auto v4p = snes::probeFf6SpcAram(synthSpc.value.aram);
+              const int isSd2 = sd2p.isSd2 ? 1 : 0;
+              const unsigned v4tune = static_cast<unsigned>(v4p.tuningTableAram);
+              const unsigned dsp5d =
+                  image.value.size() > 0x1015D ? static_cast<unsigned>(image.value[0x1015D]) : 0xFFu;
+              const std::string why = sd2p.reason.substr(0, 90);
+              std::printf("  info  synth probe: isSd2=%d v4tuning=%u dsp5D=$%X reason=%s\n",
+                          isSd2, v4tune, dsp5d, why.c_str());
+            } else {
+              const std::string why = synthSpc.error.detail.substr(0, 90);
+              std::printf("  info  synth loadSpc FAILED: %s\n", why.c_str());
+            }
+          }
+          check(detail.find("$1800") != std::string::npos,
+                "the synthesised image's bank reads the SD2 tuning table");
+          if (detail.find("$1800") == std::string::npos) {
+            std::printf("  info  full bank detail: %s\n", detail.c_str());
+          }
+        }
+        // A foreign ROM is refused by the probe.
+        const std::filesystem::path ff5Rom = std::filesystem::path(AKSEQ_FF5_DIR) /
+                                            "Final Fantasy V (Japan).sfc";
+        if (std::filesystem::exists(ff5Rom)) {
+          bool fok = false;
+          const std::vector<std::uint8_t> fRom = readFile(ff5Rom, &fok);
+          check(fok && !akseq::codec::snes::probeSnescartRom(
+                          akseq::codec::snes::SnescartGame::Sd2, fRom),
+                "the FF5 ROM is not claimed as SD2");
         }
       }
     }
