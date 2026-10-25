@@ -8853,6 +8853,18 @@ std::vector<std::string> MainWindow::uiSelfTest() {
             : "FAIL: the To/By switch or its arithmetic is wrong");
     pane->setGrid(akseq::ui::SnapGrid{});
 
+    // THE RIGHT-HAND STACK IS HALF AND HALF (the user, 2026-10-24: "your to/by and "3" "." buttons are not halfed,
+    // it's like 1/3 for the to/by and 2/3 for the 3 . can you please make them half like I asked"). Measured from the two
+    // buttons' rendered heights after a layout pass, because the ratio is the request and a screenshot can flatter it.
+    QApplication::processEvents();
+    const auto ribbon = pane->switchRibbonHeightsForCheck();
+    const int whenHeight = ribbon.first;
+    const int modifierHeight = ribbon.second;
+    say("snap stack: to/by=%dpx 3/dot=%dpx %s", whenHeight, modifierHeight,
+        (whenHeight > 0 && std::abs(whenHeight - modifierHeight) <= 1)
+            ? "PASS: the To/By row and the 3/. row are half the stack each"
+            : "FAIL: the To/By and 3/. rows are not equal halves");
+
     // THE SNAP SWITCH ITSELF. The user's report: "the snap button seems disabled and doesn't work". The check presses
     // the BUTTON (not the field) and reads the grid back, so a dead control, a missing connect and a switch that never
     // redraws its own state are all distinguishable failures.
