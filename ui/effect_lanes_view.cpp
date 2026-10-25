@@ -1,5 +1,6 @@
 #include "effect_lanes_view.h"
 
+#include "effect_names.h"  // the effect words the user reads (catalog), not the format identifiers
 #include "akseq/loc/loc.h"
 
 #include <QElapsedTimer>
@@ -247,13 +248,13 @@ void EffectLanesView::paintEvent(QPaintEvent* event) {
     p.setPen(theme_.border);
     p.drawLine(band.left(), band.top(), band.right(), band.top());
 
-    // The lane's label, in the left column, so it is never drawn over the data. The name comes from
-    // the core's `effectKindName` (a name for an AKAO effect, the same class of term as an opcode or
-    // a register name), so it is NOT translated here: L-10 keeps those identifiers as they are.
+    // The lane's label, in the left column, so it is never drawn over the data. The WORD comes from the
+    // catalog through `effect_names.h`; the core's `effectKindName()` is the format identifier used by the
+    // documentation and --report, not UI text (docs/21 Part III follow-up: these lanes read English).
     p.setPen(ink);
     p.drawText(QRect(metrics::kPad, y, origin - metrics::kPad * 2, kLaneHeight),
                Qt::AlignLeft | Qt::AlignVCenter,
-               QString::fromLatin1(akseq::edit::effectKindName(lane.kind)));
+               effectDisplayName(lane.kind, akseq::edit::EffectNameFamily::PlayStation));
     p.setPen(theme_.textFaint);
     // The one/many pair: `lanes.points.one` for a single breakpoint, `lanes.points` otherwise. The
     // count is passed as a substitution as well, so the sentence owns its own word order (L-2).

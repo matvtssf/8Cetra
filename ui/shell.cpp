@@ -2,6 +2,7 @@
 
 #include "aram_pane.h"
 #include "driver_change_dialog.h"
+#include "effect_names.h"  // the catalog's effect words: the rack tabs and lanes now show these
 #include "export_dialog.h"
 #include "help_dialogs.h"
 #include "icons.h"
@@ -9694,6 +9695,12 @@ std::vector<std::string> MainWindow::uiStringsReport() const {
       "open.driver_status.sdEcho", "open.driver_status.smrpg", "open.driver_status.beta", 
       "open.driver_status.actraiser", "open.driver_status.ctpsx", "open.driver_status.ff34ds", 
       "open.driver_status.ctds", "open.driver_status.editable",
+      // THE EFFECT DISPLAY NAMES (docs/21 Part III follow-up): the automation lane labels, rack tabs and
+      // Add Effect list were still reading the core's format identifiers (Volume/Pan/Reverb...). These are
+      // the catalogue's words, checked in both languages like every other new surface.
+      "effect.kind.volume", "effect.kind.pan", "effect.kind.vibrato", "effect.kind.tremolo",
+      "effect.kind.adsr", "effect.kind.velocity", "effect.kind.pitchWheel", "effect.kind.crossfade",
+      "effect.kind.other",
   };
   const std::size_t total = sizeof(keys) / sizeof(keys[0]);
   int failed = 0;
@@ -24210,8 +24217,7 @@ std::vector<std::string> MainWindow::effectRackSelfTest() {
   }
   bool namesMatch = rack_->tabCount() == 3 + static_cast<int>(expectedKinds.size());
   for (std::size_t j = 0; namesMatch && j < expectedKinds.size(); ++j) {
-    const QString wanted = QString::fromLatin1(
-        akseq::edit::effectKindName(expectedKinds[j], effectNameFamily()));
+    const QString wanted = akseq::ui::effectDisplayName(expectedKinds[j], effectNameFamily());
     if (rack_->tabText(3 + static_cast<int>(j)) != wanted) namesMatch = false;
   }
   std::snprintf(line, sizeof(line), "effect rack: session hardware=%s effect name='%s' view-menu='%s'",
@@ -24250,7 +24256,7 @@ std::vector<std::string> MainWindow::effectRackSelfTest() {
   {
     int volumeTab = -1;
     for (int i = 3; i < rack_->tabCount(); ++i) {
-      if (rack_->tabText(i) == QLatin1String("Volume")) {
+      if (rack_->tabText(i) == effectDisplayName(akseq::edit::EffectKind::Volume, effectNameFamily())) {
         volumeTab = i;
         break;
       }
@@ -24290,7 +24296,7 @@ std::vector<std::string> MainWindow::effectRackSelfTest() {
   {
     int panTab = -1;
     for (int i = 3; i < rack_->tabCount(); ++i) {
-      if (rack_->tabText(i) == QLatin1String("Pan")) {
+      if (rack_->tabText(i) == effectDisplayName(akseq::edit::EffectKind::Pan, effectNameFamily())) {
         panTab = i;
         break;
       }
@@ -24332,7 +24338,7 @@ std::vector<std::string> MainWindow::effectRackSelfTest() {
   {
     int tremoloTab = -1;
     for (int i = 3; i < rack_->tabCount(); ++i) {
-      if (rack_->tabText(i) == QLatin1String("Tremolo")) {
+      if (rack_->tabText(i) == effectDisplayName(akseq::edit::EffectKind::TremoloDepth, effectNameFamily())) {
         tremoloTab = i;
         break;
       }
@@ -24379,7 +24385,7 @@ std::vector<std::string> MainWindow::effectRackSelfTest() {
     for (int i = 3; i < rack_->tabCount(); ++i) {
       const QString tab = rack_->tabText(i);
       if (tab == QLatin1String("Pan LFO")) panLfoTabPresent = true;
-      if (tab == QLatin1String("Pan") && panTabIndex < 0) panTabIndex = i;
+      if (tab == effectDisplayName(akseq::edit::EffectKind::Pan, effectNameFamily()) && panTabIndex < 0) panTabIndex = i;
     }
     std::snprintf(line, sizeof(line), "effect rack pan lfo: panTab=%d panLfoTab=%d",
                   panTabIndex, panLfoTabPresent ? 1 : 0);
@@ -24414,7 +24420,7 @@ std::vector<std::string> MainWindow::effectRackSelfTest() {
   {
     int adsrTab = -1;
     for (int i = 3; i < rack_->tabCount(); ++i) {
-      if (rack_->tabText(i) == QLatin1String("ADSR")) {
+      if (rack_->tabText(i) == effectDisplayName(akseq::edit::EffectKind::Adsr, effectNameFamily())) {
         adsrTab = i;
         break;
       }
@@ -24514,7 +24520,7 @@ std::vector<std::string> MainWindow::effectRackSelfTest() {
     }
     bool rackHasVelocityTab = false;
     for (int tab = 0; tab < rack_->tabCount(); ++tab) {
-      if (rack_->tabText(tab).startsWith(QStringLiteral("Velocity"))) rackHasVelocityTab = true;
+      if (rack_->tabText(tab).startsWith(effectDisplayName(akseq::edit::EffectKind::Velocity, effectNameFamily()))) rackHasVelocityTab = true;
     }
     const bool itDocument = importedInstrumentModel_ != nullptr;
     std::snprintf(line, sizeof(line),
@@ -24736,7 +24742,7 @@ std::vector<std::string> MainWindow::effectRackSelfTest() {
   {
     int panTab = -1;
     for (int i = 3; i < rack_->tabCount(); ++i) {
-      if (rack_->tabText(i) == QLatin1String("Pan")) {
+      if (rack_->tabText(i) == effectDisplayName(akseq::edit::EffectKind::Pan, effectNameFamily())) {
         panTab = i;
         break;
       }
@@ -24976,7 +24982,7 @@ std::vector<std::string> MainWindow::effectRackSelfTest() {
   {
     int adsrTab = -1;
     for (int i = 3; i < rack_->tabCount(); ++i) {
-      if (rack_->tabText(i) == QLatin1String("ADSR")) {
+      if (rack_->tabText(i) == effectDisplayName(akseq::edit::EffectKind::Adsr, effectNameFamily())) {
         adsrTab = i;
         break;
       }
@@ -25057,7 +25063,7 @@ std::vector<std::string> MainWindow::effectRackSelfTest() {
   {
     bool measured = false;
     for (int i = 3; i < rack_->tabCount(); ++i) {
-      if (rack_->tabText(i) != QLatin1String("Crossfade")) continue;
+      if (rack_->tabText(i) != effectDisplayName(akseq::edit::EffectKind::Crossfade, effectNameFamily())) continue;
       if (!rack_->selectFirstCrossfadeNodeForCheck(i)) continue;
       measured = true;
       rack_->selectTab(i);
@@ -25103,7 +25109,7 @@ std::vector<std::string> MainWindow::effectRackSelfTest() {
         // before reading back; a cached index would read whichever page now sits there.
         int crossfadeTab = -1;
         for (int t = 3; t < rack_->tabCount(); ++t) {
-          if (rack_->tabText(t) == QLatin1String("Crossfade")) {
+          if (rack_->tabText(t) == effectDisplayName(akseq::edit::EffectKind::Crossfade, effectNameFamily())) {
             crossfadeTab = t;
             break;
           }

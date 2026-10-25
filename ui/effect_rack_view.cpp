@@ -1,5 +1,6 @@
 #include "effect_rack_view.h"
 #include "cakewalk_zoom_widget.h"
+#include "effect_names.h"  // the effect words the user reads (catalog), not the format identifiers
 #include "knob.h"
 #include "lfo_picker.h"
 #include "piano_roll_view.h"
@@ -854,9 +855,10 @@ class LaneCanvas : public QWidget {
   void setGridSnapTicks(int ticks) { gridSnapTicks_ = ticks; }
   void setRackView(EffectRackView* view) { rackView_ = view; }
   void setTool(PianoRollTool tool) { currentTool_ = tool; }
-  [[nodiscard]] QString effectName(EffectKind kind) const {
-    return QString::fromLatin1(akseq::edit::effectKindName(kind, family_));
-  }
+  // THE USER-FACING WORD for an effect kind comes from `effect_names.h` (catalog), not from the core's
+  // `effectKindName()`: that one is the format identifier the docs and --report use (L-10). The two must not
+  // be interchanged — a lane label is UI text, a report field is not.
+  [[nodiscard]] QString effectName(EffectKind kind) const { return effectDisplayName(kind, family_); }
   // THE VOLUME PAGE'S OUTPUT TARGET, for the left pane's "what this event becomes" sentence: the running
   // driver's AKAO version selects the export outcome (docs/91 §4), and its title is the word in the sentence.
   // THE PROGRAM NAMES the editor's program fields show, pushed by the shell from the loaded bank's name table.
@@ -1581,9 +1583,9 @@ void LaneCanvas::paintLane(QPainter& p, const EffectLane& lane, const QRect& ban
   }
 
   if (page_ == 0) {
-    // The lane's label, in the left column, so it is never drawn over the data. The name comes from the
-    // core's `effectKindName` (a name for an AKAO effect, the same class of term as an opcode or a
-    // register name), so it is NOT translated here: L-10 keeps those identifiers as they are.
+    // The lane's label, in the left column, so it is never drawn over the data. The WORD is the catalog's
+    // (`effect_names.h`): the user reported these lanes still reading Volume / Pan / Reverb after the
+    // bilingual round, because they were taking the core's format identifier instead of a UI string.
     p.setPen(ink);
     p.drawText(QRect(metrics::kPad, band.top(), originX_ - metrics::kPad * 2, band.height()),
                Qt::AlignLeft | Qt::AlignVCenter,
@@ -4974,7 +4976,7 @@ class AddEffectDialog : public QDialog {
       }
       if (already) continue;
 
-      const QString name = QString::fromLatin1(akseq::edit::effectKindName(cand, family));
+      const QString name = effectDisplayName(cand, family);
       auto* item = new QListWidgetItem(name, listWidget_);
       item->setData(Qt::UserRole, static_cast<int>(cand));
     }
@@ -5205,9 +5207,8 @@ EffectRackView::EffectRackView(QWidget* parent) : QWidget(parent) {
 void EffectRackView::retranslate() {
   // THE WIDGETS, NOT THE PAGES. Every page resolves its own strings in its paint code (catalog lookup at
   // paint time), and a language switch already repaints; what did NOT follow was this constructor-built
-  // furniture: the AUTOMATION caption, the two snap controls, the + button's tooltip and the three built-in
-  // tab names. The effect tabs are deliberately left alone — `effectKindName()` is a format identifier
-  // (docs/07 §7.9, L-10) and reads the same in both locales.
+  // furniture: the AUTOMATION caption, the two snap controls, the + button's tooltip, the three built-in tab
+  // names, and (since the follow-up round made effect names UI text) one tab per inserted effect.
   if (automationLabel_ != nullptr) {
     automationLabel_->setText(QString::fromStdString(akseq::loc::tr("effect.rack.automation")));
   }
@@ -5232,6 +5233,11 @@ void EffectRackView::retranslate() {
     if (tabs_->count() > 1) tabs_->setTabText(1, QString::fromStdString(akseq::loc::tr("rack.tempo")));
     if (tabs_->count() > 2) {
       tabs_->setTabText(2, QString::fromStdString(akseq::loc::tr("effect.markers.title")));
+    }
+    for (int i = 0; i < static_cast<int>(kinds_.size()); ++i) {
+      const int tabIndex = 3 + i;
+      if (tabIndex >= tabs_->count()) break;
+      tabs_->setTabText(tabIndex, effectDisplayName(kinds_[static_cast<std::size_t>(i)], effectNameFamily_));
     }
   }
   update();
@@ -5632,7 +5638,7 @@ void EffectRackView::rebuildTabs() {
 
   // AND ONE TAB PER INSERTED EFFECT, beside Main, Tempo and Markers, in the order the shell gave.
   for (const EffectKind kind : kinds_) {
-    tabs_->addTab(QString::fromLatin1(akseq::edit::effectKindName(kind, effectNameFamily_)));
+    tabs_->addTab(effectDisplayName(kind, effectNameFamily_));
     auto* page = new LaneCanvas(2, stack_);
     page->setTheme(theme_);
     page->setEffectNameFamily(effectNameFamily_);
@@ -5712,7 +5718,7 @@ void EffectRackView::confirmDeleteEffectTab(int tabIndex) {
   const int effectIdx = tabIndex - 3;
   if (effectIdx < 0 || effectIdx >= static_cast<int>(kinds_.size())) return;
   const EffectKind kind = kinds_[static_cast<std::size_t>(effectIdx)];
-  const QString name = QString::fromLatin1(akseq::edit::effectKindName(kind, effectNameFamily_));
+  const QString name = effectDisplayName(kind, effectNameFamily_);
 
   QMenu menu(this);
   menu.setStyleSheet(theme_.dialogStyleSheet());
@@ -5807,7 +5813,9 @@ QDialog* makeAddEffectDialogForCheck(const Theme& theme, QWidget* parent) {
 }
 
 QDialog* makeConfirmDeleteEffectDialogForCheck(const Theme& theme, QWidget* parent) {
-  return new ConfirmDeleteDialog(theme, QStringLiteral("Volume"), 1, parent);
+  return new ConfirmDeleteDialog(
+      theme, effectDisplayName(akseq::edit::EffectKind::Volume, akseq::edit::EffectNameFamily::PlayStation), 1,
+      parent);
 }
 
 }  // namespace akseq::ui
