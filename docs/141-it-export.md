@@ -1,10 +1,12 @@
 # 141 — Impulse Tracker (.it) export: the output writer
 
-**Status:** landed 2026-10-24 with the `.it` input+output round. `core/include/akseq/codec/it/it_write.h`,
+**Status:** landed 2026-10-24 with the `.it` input+output round; corrected the same day after the Lead's
+`ittool --roundtrip` found the velocity/volume conflation and the loop-padding note duplicates (both fixed and
+regression-tested, §3.4/§3.6/§7.4). `core/include/akseq/codec/it/it_write.h`,
 `core/src/codec/it/it_write.cpp`, `tests/it_write.cpp`. Acceptance: `pwsh -File tools\devbuild.ps1 -Target
-it_write -Test "^it_write$"` is green (380 checks; parser round-trip + 5-module `I:/music work` corpus
-pass-through). This is the implementation record and the encode law; the container FORMAT is docs/139, the
-canonical import is docs/140, the sample/instrument direction is docs/142.
+it_write -Test "^it_write$"` is green (**444 checks**; parser round-trip, import→export→import regressions and
+the 5-module `I:/music work` corpus pass-through). This is the implementation record and the encode law; the
+container FORMAT is docs/139, the canonical import is docs/140, the sample/instrument direction is docs/142.
 
 **Scope.** One direction: `codec::akao::Sequence` + `play::AkaoBank` (+ optional `config::InstrumentModel` and
 `edit::NoteVelocities`) → a valid IT 2.14/2.15 module. The input side (`.it` → model) is another workstream and
@@ -108,6 +110,18 @@ and the diagnostic names the first tick not written. A clipped file the user can
 considered better than no export; 240 patterns at 12 ticks/row covers 184,320 model ticks (≈1,024 seconds at
 24 ppqn/120 BPM) [D/M: `testTruncation` writes exactly 240 patterns and drops the beyond-budget note].
 
+### 2.2a Why the written module has more patterns than the source
+
+A source tracker pattern is 64 ROWS, and an IT row at speed `S` covers `S` ticks; the writer chooses `S` for
+row budget and resolution, not to reproduce the source's row grouping. An imported `.it` arrives at
+`ppqn = 24`, speed-1-equivalent ticks, so a 58-second song at the source's tempo is ~9,600 model ticks and the
+writer MUST place one row per tick at `S = 1` — that is 150 patterns where the source had 62. The export is
+therefore longer in PATTERNS but identical in TIME: pattern boundaries are a storage detail, the order list
+plays them back to back, and the tempo law keeps each row's duration exact (measured: `turittl` 62 source
+patterns → 151 written, both 24 ppqn, tempo 180, quantise error 0 ticks; `ff6_troian` 12 → 59). A caller that
+wants the source's grouping back is asking for a different (lossy) remap of the music onto 64-row blocks, not
+for correctness; docs/140 owns that decision on the import side.
+
 ### 2.3 Tempo changes
 
 The model's `0xE8 Tempo` operand is a 16-bit SPU period, not a BPM; the writer converts it with
@@ -160,20 +174,49 @@ middle-C key 72 is IT note 60, which is exactly the "C-5" that `C5Speed` is stat
 makes the sample pitch law in §4.2 exact. A key that clamps is counted (`ExportReport` + a diagnostic). Ties
 and rests emit no cell: IT notes last until the next note/off, and a tie only extends the previous note.
 
-### 3.4 Volume, pan, and the note row's Set Volume
+### 3.4 Level automation vs per-note velocity — two concepts, one IT byte
 
-* `0xA3 Volume` and `0xA8 Expression` fold into the Player's combined level `volume × expression / 127`, then
-  into IT's Set Volume (0..64) in the **volume column**. A per-note `edit::NoteVelocities` value is folded in
-  last for note rows only (`level × velocity / 127`), because velocity is an editor extension with no byte in
-  the sequence; the count is reported.
-* Every note row carries its effective level as a Set Volume cell, so IT's own sample default volume cannot
-  silently override the model's level.
-* `0xA9 ExpressionFade` is expanded into one Set Volume cell per row it covers, with the Player's own
-  `value = start + (target − start)·s/steps` law (`steps = clamp(length, 1, 64)`). This is a ceiling on
-  resolution, not a change of curve: IT has no "fade to" command.
-* `0xAA Pan` becomes `Xxx` with `param = model_pan · 2` (0..127 → 0..254, centre 64 → 128), and `0xAB PanFade`
-  is expanded the same way as the volume fade. When a row's effect column is already used by another effect,
-  pan falls back to the volume column's Pan command (128..192, centre 160) and the count is reported.
+This is the round's central mapping decision, and getting it wrong was MEASURED: the first version folded the
+sequence's effective level (`0xA3 Volume × 0xA8 Expression`) into every note row's Set Volume cell. An importer
+reasonably reads that cell as the note's VELOCITY too (`it_import`: Set Volume → `noteVolume` AND →
+`NoteVelocities`), so on re-import every baked amplitude automation became a velocity entry — ff6_troian
+312 → 699, smw_airship 253 → 1375, turittl 2943 → 4809. The two meanings are now kept apart:
+
+* **When a `NoteVelocities` table is supplied** (the `.it` import path, where the model really has per-note
+  velocity data): a note row's volume column carries ONLY the velocity,
+  `Set Volume = round(velocity · 64 / 127)` — the inverse of `it_import`'s `velocityForVolumeColumn` — and a
+  default (127) note leaves the column empty. Measured after the fix: 312 → 312, 253 → 253, 2947 → 2947, and
+  the table's size is asserted unchanged by `testVelocityThroughImport`.
+* **When no table is supplied** (the FF7-shaped export, where the model's only per-note amplitude IS the
+  Volume/Expression level): the note row carries the effective level, `round(level · 64 / 127)`. It must go on
+  the note row because IT's channel-volume state does not survive an instrument change (the importer's
+  `installInstrument` resets it to the sample default), so a preceding automation row could not carry it in.
+* **Level automation is always written at its own tick** as a Set Volume cell, never folded into a note row:
+  `0xA3`/`0xA8` events and the `0xA9` expression fade. The fade is expanded to one cell per row it covers with
+  the Player's own `value = start + (target − start)·s/steps` law (`steps = clamp(length, 1, 64)`) — a ceiling
+  on resolution, not a change of curve, because IT has no "fade to" command.
+* **Pan**: `0xAA` becomes `Xxx` with `param = model_pan · 2` (0..127 → 0..254, centre 64 → 128), and `0xAB
+  PanFade` expands like the volume fade. When a row's effect column is already used by another effect, pan
+  falls back to the volume column's Pan command (128..192, centre 160) and the count is reported.
+
+`testVelocityThroughImport` is the regression for this: a synthetic module with a Set Volume velocity of 32 on
+one note and a baked level ramp around it must import with ONE velocity entry, and after write → read → import
+the entry must still be 32 — not the level.
+
+### 3.4a Instrument selection: the program is the selector, the keyboard map is a source artifact
+
+The canonical model's only per-note sound selector is the `0xA1` program; `AkaoBank::articulationForProgram` is
+what every Player path resolves it through, and it-import emits one program per note (its bank `programMap` is
+1:1 with the articulation ladder). An IT instrument, by contrast, is a source KEYBOARD MAP (transpose, key
+splits, many samples) and that map CANNOT be inverted from the model: the model keeps the note's absolute key
+and the program, and `InstrumentRegion` has no transposition field (`it_bank.h` says the authoritative played
+pitch lives in `ItInstrumentInfo`, which the model does not carry).
+
+So the writer prefers the model's own instrument (its name and map survive), proves its entry for the written
+key names the program's articulation, fills an unassigned key in (a transposed map's blank), and appends a
+synthesised 1:1 instrument only when two programs need different samples at the same instrument+key. The
+cascade is counted (`keyboardRemaps`, `fallbackInstruments`). Measured consequence: turittl's transposing maps
+(the class that cost 77 notes) now round-trips 5600 → 5600 notes with its 47 instrument headers intact.
 
 ### 3.5 Note offs: reconstructing lengths the format cannot store
 
@@ -206,6 +249,28 @@ Both are placed on free effect columns (possibly two different channels on the s
 **Counted** `0xC9 LoopUntil` regions are already unrolled into the expanded timeline this writer walks (that is
 the timeline the Player renders), so they are written as the expanded music and reported: an IT row cannot
 state a repeat count. Playback is identical; the repeat count is not preserved as a number.
+
+**ONE PASS, NOT THE PLAYER'S PADDING.** `buildExpandedTimeline` is the Player's walk and it PADS an infinite
+track to the song's longest track by repeating its body — and the repeat starts AT the LoopAgain tick, so the
+body's first event lands exactly on the loop end. Writing that timeline verbatim invented one extra note at
+the loop-end row of every looping track: measured +6 notes on ff6_troian and +6 on smw_airship (the Lead's
+`ittool --roundtrip`). The writer therefore walks a looping track's MODEL events — already exactly one pass —
+and stops at its own LoopAgain tick (inclusive: a note on that row still sounds before the jump); a track that
+also carries a counted loop inside it needs the expansion and is cut one tick before its loop end, reported.
+After the fix both files round-trip with identical note counts.
+
+### 3.7 Slur: `G FF` glide targets (0xCC SlurOn / 0xCD SlurOff)
+
+The AKAO slur retunes the sounding voice instead of re-attacking it. In a tracker the same statement is
+`Gxx` (tone portamento) on the TARGET note: the cell names the note, the effect glides the running sample to it,
+and no instrument column is written (an instrument column would re-key the sample). So, while the model's
+`0xCC SlurOn` is in force, the FIRST note of the run attacks normally and every later note becomes
+`G FF` — IT's fastest glide — with its instrument column omitted. No `===` is placed between two slur notes
+(the glide must not be cut two ticks early); the run's last note still gets its normal off. Counts:
+`ExportReport::glideCells` and `glideApproximations` (a program change inside the run cannot glide — the sample
+must change — and a row whose effect column is already taken keeps its other effect; both are named in the
+diagnostics). [M: `testSlurGlide` — second note's row has effect 7 (`G`), param `0xFF`, no instrument, and no
+note-off between the two notes.]
 
 ## 4. Samples
 
@@ -272,27 +337,37 @@ reproducing IT 2.14/2.15 compression is a later optimisation with its own tests,
 
 ### 5.1 With an `InstrumentModel` (the `.it` import path)
 
-Every model instrument becomes one 554-byte `IMPI` header, in model order, so pattern instrument numbers are
-the model instrument number (`program` → header order where the program map is one-to-one; the writer also
-builds a program→instrument map so a reordered model still selects the right instrument).
+Every model instrument becomes one 554-byte `IMPI` header, in model order, so the instrument LIST and count
+survive (measured: ff6_troian 6 → 6, smw_airship 19 → 19, turittl 47 → 47). The pattern's instrument column is
+NOT simply "model instrument N" — the canonical model selects sound by PROGRAM, not by IT instrument identity,
+so the selected instrument is proven to carry the program's articulation at the written key (§3.4a). When the
+source keyboard map is a plain 1:1 map the model instrument is used directly; an unassigned key is filled in;
+a genuine conflict appends a synthesised 1:1 instrument and is counted.
 
 The keyboard map is rebuilt from the instrument's own data instead of invented:
 
-* a **kit** (`drumRecords`): the record for the written key provides the sample and its played pitch
-  (`keyboardNote = relUnityKey − 12`, clamped into 0..119; the clamp is counted). `drumRecordForKey` applies
-  the FF7 twelve-record `24 + key % 12` rule, so both kit shapes work.
+* a **kit** (`drumRecords`): the record for the written model key provides the sample; every entry is a 1:1
+  note/key map (the note column already carries the absolute pitch, so a keyboard transpose would apply the
+  record's pitch twice). `drumRecordForKey` applies the FF7 twelve-record `24 + key % 12` rule, so both kit
+  shapes work.
 * a **region map** (`regions`): the first region whose `[lowKey, highKey]` contains the written key's model key
-  provides the sample; `keyboardNote = the written key` (no transposition — the model's regions carry none).
+  provides the sample; `keyboardNote = the written key` (the model's regions carry no transposition).
 * a plain `samples` list: its first sample answers every key.
-* an unassigned key gets keyboard sample 0 ("no sample") rather than a guessed sample.
+* an unassigned key gets keyboard sample 0 ("no sample") rather than a guessed sample; a note that needs that
+  key is filled in by §3.4a when the program selects a sample there.
 
 The model-key range is 0..131 (IT key + 12), so a whole-keyboard region must reach **131**, not 127, to cover
-IT's B-9. The fixture's model region is written that way; a corpus module's keys 116..119 without a region are
-honestly silent rather than mis-assigned.
+IT's B-9. The fixture's model region is written that way.
 
-Sample numbers are the model sample list's position + 1: the IT import builds one model sample per module
-sample in order (docs/142), so position is the sample number. A region/record naming an id with no written
-sample leaves the key unmapped and is counted.
+Sample numbers are the BANK ARTICULATION index + 1, not a model-list position: `it_bank` emits one
+`config::Sample` per module sample SLOT with `Sample::id` = the articulation that slot produced (or −1 for a
+slot with no PCM), and the writer emits one IT sample per articulation in articulation order. Mapping by list
+position instead is what dropped 77 turittl notes (the keyboard sample landed past the written sample count and
+was clamped to 0); mapping by id round-trips correctly. CONSEQUENCE, documented not hidden: the model path
+writes only the slots that HAVE an articulation, so a module with empty sample slots re-imports with fewer
+sample headers (turittl: 94 source sample slots → 21 written samples-with-PCM, the Lead's own acceptance
+criterion; the 21 are the ones that make sound). The container pass-through path (`writeItFile` of a parsed
+Module) preserves every slot.
 
 ### 5.2 Without a model (the FF7-shaped export)
 
@@ -344,7 +419,23 @@ Everything below is counted in `ExportReport` and/or named in `diagnostics`; not
   volume ramp, a plain release is indistinguishable from a key-off). Documented and asserted as a tolerance.
 * **Sample storage flags**: 8-bit/compressed/stereo source samples are re-written as uncompressed signed 16-bit
   (stereo kept); size grows, length/loop/C5 do not move (asserted on the corpus).
+* **Empty module sample SLOTS** are not written by the model path (the bank only carries articulations): a
+  94-slot module writes its 21 sounding samples and re-imports with 21 headers. The container pass-through path
+  keeps every slot.
 * **Counted `0xC9` loops**: unrolled into the written timeline instead of a repeat count.
+* **Per-key keyboard transposition**: the model cannot carry it (`InstrumentRegion` has no transpose field), so
+  the writer reconstructs each note from its PROGRAM instead. Sound (sample + absolute pitch) is preserved;
+  the source's transposed keyboard table is not reproduced verbatim.
+* **Instrument list vs program**: the model instrument headers/names/count survive, but the pattern's
+  instrument column is chosen by program + articulation proof (§3.4a), not by "the source had instrument 3
+  here". A module whose source maps are ambiguous in the model can therefore differ in which header a note
+  names while sounding the same.
+* **Note-row velocity vs level** (§3.4): one IT byte carries both concepts; with a velocity table the note row
+  is velocity and automation lives on its own rows, so a model whose LEVEL at a note disagrees with its
+  VELOCITY (a mixed origin: FF7 level automation plus editor velocities) cannot express both at that row.
+  IT-imported models are consistent by construction and round-trip exactly.
+* **Slur runs**: `G FF` is written for glide targets; a program change inside a run cannot glide (it
+  re-attacks), and a run's last note gets a normal note off rather than an infinite sustain.
 * **Sample-vibrato header bytes outside the format ranges** (e.g. `0xFF` in a 0..64 field) are clamped.
 * **Pattern bytes**: a parsed module's last-value mask memory is re-written explicitly (semantics identical).
 
@@ -380,10 +471,11 @@ caps what it builds and reports.
 pwsh -File tools\devbuild.ps1 -Target it_write -Test "^it_write$"
 ```
 
-green, `/W4 /permissive-`, zero warnings. The test executable reports **380 checks passed** and prints the
-corpus lines below. (The parser round-trip sections are behind a local `AKSEQ_IT_PARSER_READY` switch that is
-**1** now that `it_module.cpp` defines `readItFile`/`looksLikeItFile`; it was 0 while the parser was landing so
-the target never failed to link.)
+green, `/W4 /permissive-`, zero warnings. The test executable reports **444 checks passed** and prints the
+corpus lines below. (The parser round-trip and import-regression sections are behind a local
+`AKSEQ_IT_PARSER_READY` switch that is **1** now that `it_module.cpp` defines `readItFile`/`looksLikeItFile`
+and `it_import.cpp` defines `importIt`; it was 0 while those were landing so the target never failed to
+link.)
 
 ### 7.2 Fixture-free writer checks (the byte-layout pin)
 
@@ -406,8 +498,9 @@ sample is a synthesized two-block PSX ADPCM run (block 1 END|REPEAT, `spuLoop` =
 | speed choice | 20,001 ticks → speed 2, row 10,001, quantisation error 1 tick |
 | tick scale | 200 BPM/ppqn 48 → tickScale 2, tempo 200 |
 | truncation | 400,010 ticks → 240 patterns, speed 12, note dropped, report says truncated |
-| loop | C8@0/CA@48 → `B00` on row 48, report looped |
-| velocity | per-note velocity 64 halves the full note volume to 32; report counts it |
+| loop | C8@0/CA@48 → `B00` on row 48, report looped; the body is written ONCE |
+| velocity | a velocity of 64 writes Set Volume 32 (round(64·64/127)); the level automation is not folded in |
+| slur | 0xCC/0xCD: second note row carries effect 7 (`G`), param `0xFF`, no instrument column, no note-off between the run's notes |
 
 ### 7.3 Parser round-trip and corpus pass-through (measured)
 
@@ -431,24 +524,44 @@ pattern/order/instrument/sample counts, every sample's length/loop/C5, and every
 map survive. The `compare.it` size growth is its compressed samples being written uncompressed (§4.3); the
 others are mostly 8-bit samples widened to 16-bit. The test exits **3 (SKIP)** when `I:/music work` is absent.
 
+### 7.4 Canonical round trip (`readItFile → importIt → exportItFile → readItFile → importIt`)
+
+This is the chain the Lead's `build-ui\tools\ittool.exe --roundtrip` exercises and the one (§3.4, §3.6, §3.4a)
+exist for. Measured after the fixes, on the five-module set the Lead reported (all PASS: same tracks, same note
+count, same velocity-table size):
+
+| file | source notes | re-imported | source velocity entries | re-imported | written instruments |
+|---|---:|---:|---:|---:|---:|
+| `ff6_troian (1).it` | 842 | **842** | 312 | **312** | 6 |
+| `smw_airship_2.it` | 2123 | **2123** | 253 | **253** | 19 |
+| `turittl.it` | 5600 | **5600** | 2947 | **2947** | 47 |
+| `ccchime.it` | 3 | **3** | 0 | **0** | 2 |
+
+(The source counts here are what it-import produces at this commit; the Lead's earlier run saw 807/2123/5592
+with 312/253/2943 because the importer changed in between. Instrument counts are the written module's model
+instruments — preserved — and sample-with-PCM counts are 6/19/21/2, matching §5.1's documented slot drop.)
+
+`testVelocityThroughImport`, `testNoteCountThroughImport` and `testLoopNoteCountThroughImport` assert the three
+defect classes the Lead measured (velocity/level conflation, +6 invented loop-padding notes, and note counts at
+tie/rest boundaries) at the level of the whole chain, so a regression cannot hide behind the writer's own
+report.
+
 ## 8. Open items
 
-1. **Import → export round trip in the test** is not yet wired: the corpus section is `readItFile` → parsed
-   Module → `writeItFile` → `readItFile` (the task's documented fallback while `it_import` was landing), which
-   exercises the container half cell-exactly but not the canonical mapping. When `it_import`'s API freezes,
-   the same five files should go `readItFile → importIt → exportItFile → readItFile` with note/instrument/
-   sample counts compared; the expected tolerances are the ones in §6.1/§6.2.
-2. **Effects fidelity through the model** is one-directional so far: the writer can emit H/I/Y/X/T/A/B/C and
+1. **Effects fidelity through the model** is one-directional so far: the writer can emit H/I/Y/X/T/A/B/C/G and
    volume/pan cells, but no test yet imports a module whose LFOs were exactly expressible and checks they come
    back. The importer's "arm where exact / bake where not" split (docs/140) is what will make that a number.
-3. **Compression**: output is always uncompressed 16-bit. IT 2.14/2.15 sample compression (ITTECH.TXT "Sample
+2. **Compression**: output is always uncompressed 16-bit. IT 2.14/2.15 sample compression (ITTECH.TXT "Sample
    Compression Schemes", `pyitcompress.py` as an independent decoder) is available if export size matters; it
    changes no semantics and would need its own decode-back assertion.
-4. **Tracker-application open check**: the bytes are verified against this project's parser and an
+3. **Tracker-application open check**: the bytes are verified against this project's parser and an
    independent structural walk; loading the fixture into a real tracker (OpenMPT/IT) is a manual step this
    round did not run. `pyIT.py` in the user's it2amk folder was the intended second reader but it is Python 2
    source and the box has Python 3.13 only. The test can dump the fixture module for a manual check:
    `AKSEQ_IT_WRITE_DUMP=<path> build-ui\tests\it_write.exe`.
+4. **Slur is one-directional so far**: the export writes `G FF` (§3.7) and the test proves the cells, but the
+   IMPORT side of the user's new rule is it-import's work (docs/140); a written slur run is not yet asserted to
+   come back as a 0xCC/0xCD model pair.
 5. **Shell wiring** (Save-as-.it through the output-driver registry, the `NoteVelocities`/`InstrumentModel`
    side tables in `driver::OutputRequest`, the velocity tab) is the Lead's driver-registration work, not this
    file's.

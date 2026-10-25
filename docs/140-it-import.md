@@ -326,16 +326,18 @@ that should be a note slur."* Their FF remixes written/converted for IT use `GFF
 Corpus evidence (the user's own files; the Lead measured the first two columns with the independent `pyIT`
 parser):
 
-| file | pyIT G cells | pyIT GFF (param FF) | our G sites | our GFF slurs | GFF with no note | our other G |
-|---|---:|---:|---:|---:|---:|---:|
-| `ff7_boss_redone.it` | 719 | 719 | 759 | 759 | 0 | 0 |
-| `ff5p_atma.it` | 512 | 500 | 630 | 615 | 3 | 15 |
-| `ff6_troian.it` | 33 | 33 | 36 | 36 | 0 | 0 |
-| `turittl.it` | 237 | 9 | 8 | 8 | 0 | 0 |
-| `smw_airship.it` | 0 | 0 | 0 | 0 | 0 | 0 |
+| file | pyIT G cells | pyIT GFF (param FF) | our parser's stored GFF | our PLAYED G sites | our GFF slurs | GFF with no note | our other G |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `ff7_boss_redone.it` | 719 | 719 | 719 | 759 | 759 | 0 | 0 |
+| `ff5p_atma.it` | 512 | 500 | 500 | 630 | 615 | 3 | 15 |
+| `ff6_troian.it` | 33 | 33 | 33 | 36 | 36 | 0 | 0 |
+| `turittl.it` | 237 | 9 | 9 | 8 | 8 | 0 | 0 |
+| `smw_airship.it` | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
 
-The counts measure different things and are quoted side by side on purpose: `pyIT` scans the CELLS THE FILE
-STORES; this import counts the cells the ORDER WALK PLAYS. They agree when the order list plays each pattern
+**The stored-cell counts agree with pyIT EXACTLY on all five files** (719 / 500 / 33 / 9 / 0), which is the
+strongest form the cross-check can take: two independent parsers see the same cells and the same GFF detector.
+The counts then diverge only where the ORDER WALK differs from a whole-file scan — this import counts the cells
+the ORDER WALK PLAYS, `pyIT` scans the CELLS THE FILE STORES. They agree when the order list plays each pattern
 once (the detector itself is identical — every GFF in the FF remixes is on a note cell). They differ when:
 
 * the order list REPEATS patterns — `ff7_boss_redone.it` plays 759 G cells against 719 stored, `ff6_troian.it`
@@ -416,7 +418,7 @@ found later as a loudness bug.
   the PROGRAM, never the key (the bank's law), so the two calls are always written together.
 * The bank's transcode laws (storage-rate fold, loop forwarding, ping-pong approximation, sustain-loop
   resolution, stereo mix-down) are docs/142's subject, not this file's.
-* `ItImportStats::programSwitches` counts the `0xA1` events; the corpus has 56,491 across 469 modules.
+* `ItImportStats::programSwitches` counts the `0xA1` events; the corpus has 56,493 across 469 modules.
 
 ---
 
@@ -456,7 +458,7 @@ that a listener would not call it wrong; "approximated" means represented with a
 | W | global volume slide | carried | same |
 | X | set pan | carried | `0xAA` |
 | Y | panbrello | carried | baked into `0xAA`, §4 |
-| Z | filter / MIDI macro | dropped | the PSX SPU has no per-voice filter; macros have no model sink; named |
+| Z | filter / MIDI macro | dropped | `Zxx` is IT's per-voice resonant filter: a signal-path feature no canonical-model opcode, bank field or chip voice carries (the PSX SPU and the S-DSP have no per-voice filter). The macro form drives the tracker's MIDI output, not the model's chip voices, so it has no sink either. Named per occurrence |
 
 ### 9.2 The S subcommands
 
@@ -469,13 +471,13 @@ that a listener would not call it wrong; "approximated" means represented with a
 | S6x | pattern delay, x ticks | carried (row span) |
 | S7x | instrument controls | S70-72 past-note cut/off/fade: dropped (one-note-per-track cuts them anyway); S73-76 NNA set: approximated (the model is one note per track); S77/S78 volume-envelope off/on: carried; S79/S7A pan-envelope off/on: carried; S7B/S7C pitch-envelope off/on: carried |
 | S8x | set pan | carried |
-| S9x | surround / reverb switches | dropped — the model's pan has no surround value and IT has no reverb |
+| S9x | surround / reverb switches | dropped — the model's pan is one 0..127 value with no SURROUND state (the PS1 SPU's surround is a hardware flag this model does not carry), and IT has no reverb unit (user item 8), so the switch has nothing to switch |
 | SAx | high sample offset | dropped (as O) |
 | SBx | pattern loop | carried (walk, capped/diagnosed) |
 | SCx | note cut after x ticks | carried (note span ends there) |
 | SDx | note delay x ticks | carried (cell data delayed; effect starts at the row) |
 | SEx | pattern delay x rows | approximated — the row's span is extended by `x` rows; IT's re-init of the effect columns per delayed pass is not repeated |
-| SFx | MIDI macro select | dropped (no model sink; named) |
+| SFx | MIDI macro select | dropped — it picks one of the tracker's MIDI macros, which only affect the tracker's MIDI output; the canonical model has no MIDI sink (an imported song plays through the chip voices, not MIDI), so there is nothing to select |
 
 ### 9.3 What the corpus actually uses
 
@@ -484,10 +486,17 @@ N, O, P, Q, R, S, T, U, V, W, X, Y and Z. (I — tremor — and the S subcommand
 in the ledger above; a class with `seen > 0` is printed with its carried/approximated/dropped split in the
 report, and every dropped class names its reason (§13).
 
-One corpus file, `ff7lb3-m.it`, carries 4 effect-column bytes outside IT's 1..26 space (a malformed/corrupt
-cell). They are NOT silently swallowed: each is named in the diagnostics
-("effect byte N is not an IT effect letter (1..26); the cell has no effect") and the corpus test checks the
-sentence for every such file. This is the only file in the 469 with such bytes.
+### 9.4 Undefined effect bytes (outside A..Z)
+
+| class | disposition | reason |
+|---|---|---|
+| any effect-column byte outside 1..26 | dropped, per occurrence | it is not an IT command (ITTECH.TXT's valid range is 1..26 = A..Z), so there is nothing to map; the cell has no effect and the byte is NAMED in the diagnostics |
+
+One corpus file, `ff7lb3-m.it`, carries 4 such bytes — the only file in the 469. They are NOT silently
+swallowed: the diagnostics say "effect byte N is not an IT effect letter (1..26); the cell has no effect", and
+the corpus test checks that sentence for every file with undefined bytes
+(`AKSEQ_FULL_CORPUS=1`: "files with undefined effect bytes 1 (4 site(s), all named in the diagnostics)").
+This row is the evidence that the class is real and handled, not theoretical.
 
 ---
 
@@ -539,13 +548,13 @@ run" rule). The count is reported.
 If no track was produced, the report carries a sentence naming the reason and the counts:
 
 * `the module declares no samples, so nothing can sound` (BM.IT: 7 instruments, 0 samples);
-* `the timeline walk visited no pattern row (the order list has no usable entry)` (HISS.IT's siblings where
-  pattern 0 is also empty);
+
 * `no pattern cell carries data (an empty/sample-only module)`;
-* `every channel that carries pattern data is disabled (muted) by the module`;
-* `no note cell resolved to a sample the module maps` (k1200_str.it: notes name an instrument whose map
-  resolves no sample);
-* `no pattern cell carries a playable note (an empty/sample-only module)` (ff7opp.it.AutoSave…).
+* `every channel that carries pattern data is disabled (muted) by the module` (the OpenMPT autosave
+  `ff7opp.it.AutoSave.20180315.153918.it`: 15 instruments / 14 samples, all note channels muted);
+* `no note cell resolved to a sample the module maps` (k1200_str.it: 11 samples and a broken instrument map,
+  so no note resolves);
+* `no pattern cell carries a playable note (an empty/sample-only module)`.
 
 The corpus test asserts that EVERY 0-track import carries that sentence and that the count of 0-track imports
 equals the number of files the diagnostics classify as no-playable-music.
@@ -638,23 +647,25 @@ The importer's own full-corpus walk (`AKSEQ_FULL_CORPUS=1 build-ui\tests\it_impo
 | measure | value |
 |---|---:|
 | files / parsed / imported / import failures | 469 / 469 / 469 / 0 |
-| max source channels (the patterns address) | 34 (the IT format allows 64; the 64-track path is covered synthetically) |
-| model tracks kept | 3,967 |
+| max source channels | 62 (the container's pattern span; the IT format allows 64) |
+| max channels with simulatable data in one import | 34 (the corpus never reaches 64; the 64-track path is covered synthetically) |
+| model tracks kept | 3,969 |
 | channels dropped (no notes) | 85 |
-| files with 0 tracks | 5, each with a reason sentence (§11.4) |
-| note events / ties | 720,091 / 310,787 |
-| `0xA1` program changes | 56,491 |
-| baked `0xA3` level events | 3,926,548 |
-| baked `0xAA` pan events | 474,129 |
+| files with 0 tracks | 3, each with a reason sentence (§11.4) |
+| note events / ties | 720,105 / 310,805 |
+| `0xA1` program changes | 56,493 |
+| baked `0xA3` level events | 3,926,576 |
+| baked `0xAA` pan events | 474,143 |
 | `0xD8` tuning / `0xA4` slide events | 705,490 / 16,548 |
 | velocity (Set Volume) sites | 426,702 |
 | notes with a baked volume envelope | 429,785 |
 | GFF slur notes | 26,551 |
 | LFO sites — vibrato / tremolo / panbrello / sample autovibrato | 267,110 / 456 / 0 / 0 (all baked) |
-| largest single track | 13,818 events (under the 200,000 cap) |
+| loops emitted (0xC8/0xCA pairs) | 235 |\n| largest single track | 13,818 events (under the 200,000 cap) |
 | effect classes seen | A B C D E F G H J K L M N O P Q R S T U V W X Y Z |
 
-The zero-track five are classified in §11.4 by name and reason; none is a silent drop. One file
+The zero-track three are classified in §11.4 by name and reason (`BM.IT`, `k1200_str.it`, one OpenMPT
+autosave), and the corpus test asserts the count equals the number classified; none is a silent drop. One file
 (`ff7lb3-m.it`) has 4 undefined effect bytes, each named in its diagnostics.
 
 ### 15.3 The GFF census
@@ -682,6 +693,18 @@ it renders, and its lead-in matches. Two exceptions found in the corpus:
   the module's pattern 0 does not contain — do not treat its onset mismatch as an import defect;
 * `hihat.wav` was written 45 s BEFORE `hihat.it`, and `hihat.it` has no pattern data at all — its reference is
   a SAMPLE AUDITION, which is exactly why the import's patternless fallback emits one audition note (§3.5).
+
+**The fallback modules were rendered through the Player** (`ittool --render`; peak/RMS/non-silent are the
+render's own audio, not a claim):
+
+| module | tracks | render length | peak / RMS | non-silent |
+|---|---:|---|---|---:|
+| `hihat.it` | 1 | 0.480 s (the sample's own length) | 7073/32767, RMS 623.6 | 54.3% |
+| `hsnare.it` | 4 | 7.700 s | 18725/32767, RMS 1382.5 | 5.0% |
+| `fflbbass.it` | 1 | 2.696 s | 1500/32767, RMS 719.3 | 83.8% |
+| `HISS.IT` | 1 | 5.764 s | 8237/32767, RMS 874.2 | 39.0% |
+
+None is silent, which is the property the fallback exists for.
 
 ---
 

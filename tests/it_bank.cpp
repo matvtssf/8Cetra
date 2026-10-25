@@ -898,8 +898,8 @@ int runCorpus() {
     ++modules;
     const ItBankResult build = akseq::codec::it::buildItBank(parsed.value);
     check(build.ok(), path.filename().string() + ": buildItBank");
-    ++samples += static_cast<std::uint64_t>(build.stats.moduleSamples);
-    ++samplesWithPcm += static_cast<std::uint64_t>(build.stats.samplesWithPcm);
+    samples += static_cast<std::uint64_t>(build.stats.moduleSamples);
+    samplesWithPcm += static_cast<std::uint64_t>(build.stats.samplesWithPcm);
     articulations += static_cast<std::uint64_t>(build.stats.articulations);
     copies += static_cast<std::uint64_t>(build.stats.octaveCopies);
     looped += static_cast<std::uint64_t>(build.stats.loopedSamples);

@@ -1104,10 +1104,19 @@ int runCorpus(const char* directory) {
     auto imported = akseq::codec::it::importIt(parsed.value);
     if (!imported.ok()) continue;
     const auto& g = imported.value.stats.effects[static_cast<std::size_t>(6)];
+    int storedGff = 0;
+    for (const akseq::codec::it::Pattern& pattern : parsed.value.patterns) {
+      for (const akseq::codec::it::Row& rowData : pattern.rowsData) {
+        for (const Cell& entry : rowData.cells) {
+          if (entry.effect == 7 && entry.param == 0xFF) ++storedGff;
+        }
+      }
+    }
     std::cout << "  GFF census [" << name << "] G sites: " << g.seen << ", GFF slur notes: "
               << imported.value.stats.slurNotes << ", GFF no-note fallbacks: "
-              << imported.value.stats.slurFallbacks << ", G carried/approximated/dropped: " << g.carried << "/"
-              << g.approximated << "/" << g.dropped << "\n";
+              << imported.value.stats.slurFallbacks << ", stored GFF cells: " << storedGff
+              << ", G carried/approximated/dropped: " << g.carried << "/" << g.approximated << "/" << g.dropped
+              << "\n";
   }
   if (fullCorpus) {
     std::cout << "  FULL CENSUS: tracks kept " << totalTracks << ", channels dropped (no notes) "
