@@ -38,12 +38,20 @@
 //   [11] PITCH BEND: the measured 0x13E4 law (a1 = (value*sensitivity)>>5, a1/16 sixteenths)
 //       for a normal and an extreme corpus bend, the live 0x5D rescale, and the
 //       1493-vs-1625 reconciliation (1493 raw at 48 kHz == 1625 in our 44.1 kHz Player).
+//   [12] INSTRUMENT GROUPING: the bank declares one instrument per WD instrument
+//       (`AkaoBank::instrumentLayout`), every bank articulation reached from exactly one region, and
+//       on 102 In Zanarkand that is ONE instrument with 20 regions = 10 stereo pairs whose pans are
+//       hard LEFT (0) / hard RIGHT (127). The model built from it (as the Instruments pane builds it)
+//       has 1 instrument with 20 assigned samples and 20 region rows, and the SAME bank WITHOUT the
+//       layout still builds the 20-instrument shape the user reported - the contrast is what makes
+//       this check non-vacuous. Pre-fix the list read "INSTRUMENTS (20)" with one row per region.
 //
 // Fixture-gated on AKSEQ_FFXPS2_DIR: exits 3 (CTest SKIP) when FFXPS2/ is absent, like
 // psf2_container. The [1] synthetic half runs first and is fixture-free; a synthetic failure
 // outranks a fixture skip.
 
 #include "akseq/codec/ps2/square_ps2_import.h"
+#include "akseq/config/instrument_model.h"
 #include "akseq/play/player.h"
 #include "akseq/psf/psf_file.h"
 
@@ -389,6 +397,12 @@ int corpusSuite(const fs::path& dir) {
   int stereoPairsChecked = 0;
   int stereoPairsUnbalanced = 0;
   int stereoPairNotes = 0;
+  // [12] BANK INSTRUMENT GROUPING (config/instrument_layout.h): every song's WD instruments must be
+  // described as their own instruments in `bank.instrumentLayout`, with the layout's regions covering
+  // exactly the flat bank's articulations and carrying the same pan the articulation sounds with.
+  // Pre-fix the layout did not exist, so the model was 1:1 and a 20-region piano listed as 20 rows.
+  int groupingSongs = 0;
+  int groupingFailures = 0;
 
   for (const fs::path& mini : minis) {
     const auto parsed = parseFile(mini);
@@ -506,6 +520,68 @@ int corpusSuite(const fs::path& dir) {
     for (const auto& row : song.instrumentRows) {
       ++instrLabelsChecked;
       if (!row.label.starts_with(bankPrefix + " instrument ")) ++instrLabelFailures;
+    }
+
+    // [12] THE BANK'S GROUPING, per song: one layout entry per WD instrument, its name carrying the
+    // bank id exactly as the row labels do ("WD <id> instrument <i>"), and its regions covering every
+    // bank articulation once (each stereo half is its own articulation). The pan on the layout region
+    // must be the number the note sounds with - `percussionPan`, which is the same byte converted - so a
+    // region row cannot show a pan the audio does not use.
+    // THE KEY RANGE IS THE SOURCE'S, NOT A NORMALISED ONE: a region that is a stereo pair's right half
+    // can carry an EMPTY range of its own (it sounds because the left half's key-on keys it, not because
+    // a key selects it), so `keyLow` may exceed `keyHigh` here. The model keeps that as the source states
+    // it; see [12b] for the pair rows and modelFromBank for why it is not "repaired".
+    ++groupingSongs;
+    std::string groupingWhy;
+    bool layoutOk = !song.bank.instrumentLayout.empty() &&
+                    song.bank.instrumentLayout.size() == song.instrumentRows.size();
+    if (!layoutOk) groupingWhy = "layout size != instrument rows";
+    std::size_t layoutRegions = 0;
+    for (std::size_t i = 0; layoutOk && i < song.bank.instrumentLayout.size(); ++i) {
+      const config::BankInstrumentLayout& group = song.bank.instrumentLayout[i];
+      if (group.name != bankPrefix + " instrument " + std::to_string(i)) {
+        layoutOk = false;
+        groupingWhy = "name '" + group.name + "' for instrument " + std::to_string(i);
+        break;
+      }
+      for (const config::BankRegionLayout& region : group.regions) {
+        ++layoutRegions;
+        if (region.articulation < 0 ||
+            static_cast<std::size_t>(region.articulation) >= song.bank.articulations.size()) {
+          layoutOk = false;
+          groupingWhy = "articulation " + std::to_string(region.articulation) + " of " +
+                        std::to_string(song.bank.articulations.size());
+          break;
+        }
+        if (region.keyLow < 0 || region.keyLow > 128 || region.keyHigh < 0 || region.keyHigh > 127) {
+          layoutOk = false;
+          groupingWhy = "key range " + std::to_string(region.keyLow) + ".." +
+                        std::to_string(region.keyHigh) + " (instrument " + std::to_string(i) + ")";
+          break;
+        }
+        if (region.pan < 0 || region.pan > 127 ||
+            region.pan != song.bank.articulations[static_cast<std::size_t>(region.articulation)]
+                              .percussionPan) {
+          layoutOk = false;
+          groupingWhy = "pan " + std::to_string(region.pan) + " != percussionPan " +
+                        std::to_string(song.bank.articulations[static_cast<std::size_t>(
+                                                                  region.articulation)]
+                                           .percussionPan);
+          break;
+        }
+      }
+    }
+    if (layoutOk && layoutRegions != song.bank.articulations.size()) {
+      layoutOk = false;
+      groupingWhy = std::to_string(layoutRegions) + " region(s) for " +
+                    std::to_string(song.bank.articulations.size()) + " articulation(s)";
+    }
+    if (!layoutOk) {
+      ++groupingFailures;
+      if (groupingFailures <= 8) {
+        std::printf("    grouping mismatch: %s: %s\n", mini.filename().string().c_str(),
+                    groupingWhy.c_str());
+      }
     }
 
     std::map<int, int> notesByArt;  // articulation -> model notes that carried it
@@ -675,6 +751,16 @@ int corpusSuite(const fs::path& dir) {
   check(instrLabelsChecked > 0 && instrLabelFailures == 0,
         "every instrument row label is bank-labelled with the WD id (\"WD <id> instrument ...\"; " +
             std::to_string(instrLabelFailures) + " without it)");
+
+  // [12] THE INSTRUMENT GROUPING: every song declares one layout entry per WD instrument, with every
+  // bank articulation reached from exactly one region. That is the half the Instruments tab reads; the
+  // model half (one instrument with 20 regions, hard-L/hard-R pairs) is asserted on 102 in [12b].
+  std::printf("  bank grouping: %d song(s) checked, %d mismatch(es)\n", groupingSongs,
+              groupingFailures);
+  check(groupingSongs == 92 && groupingFailures == 0,
+        "every song groups its WD instruments (one layout entry per instrument, every articulation in "
+        "one region; " + std::to_string(groupingFailures) + " mismatch(es) over " +
+            std::to_string(groupingSongs) + " song(s))");
 
   // [10-corpus] STEREO PAIRS: each pair-left region sounds on BOTH halves, equally often.
   std::printf("  stereo pairs: %d checked, %d unbalanced, %d notes on pair halves\n",
@@ -1208,6 +1294,145 @@ void pitchBendSuite(const fs::path& dir) {
   }
 }
 
+// ---------------------------------------------------------------------------------------------------
+// [12b] ONE INSTRUMENT, NOT TWENTY: the user's "fix the way these instruments are parsed ... it should
+//      be one piano instrument with all samples assigned to it (and if it's a stereo pair, the samples
+//      should be listed in rows hard panned left and right)".
+//
+// The bank half is asserted corpus-wide in [12]; this is the MODEL half on the fixture that prompted
+// the report (102 In Zanarkand: ONE WD instrument, 20 regions = 10 stereo pairs). Three things are
+// measured, and each fails in a different way if the change is wrong:
+//   * the bank's layout (what the importer parsed): 1 instrument, 20 regions, pans 0/127 per pair;
+//   * the model built from it AS THE PANE BUILDS IT (bank articulation names, its own layout): 1
+//     instrument with 20 assigned samples and 20 regions, labelled "WD 130 instrument 0";
+//   * the OLD path (no layout) on the same bank: 20 instruments, no regions - which is what the user
+//     saw. A run where this contrast disappears means the grouped path stopped being reached.
+// ---------------------------------------------------------------------------------------------------
+void instrumentGroupingSuite(const fs::path& dir) {
+  std::printf("-- [12b] one instrument with its regions: 102 In Zanarkand\n");
+  const auto parsed = parseFile(dir / "102 In Zanarkand.minipsf2");
+  check(parsed.ok(), "102 In Zanarkand.minipsf2 parses for the grouping suite");
+  if (!parsed.ok()) return;
+  const auto [bgm, wd] = members(parsed.value);
+  if (bgm.empty() || wd.empty()) {
+    check(false, "102 In Zanarkand holds a BGM and a WD");
+    return;
+  }
+  const std::uint16_t wdId = static_cast<std::uint16_t>(wd[2] | (wd[3] << 8));
+  PsxImportOptions options;
+  options.maxModelTracks = codec::akao::kMaxModelTracks;
+  const auto imported = importSquarePs2(bgm, wd, options);
+  check(imported.ok(), "102 In Zanarkand imports for the grouping suite");
+  if (!imported.ok()) return;
+  const PsxImport& song = imported.value;
+
+  // ---- 1. THE BANK'S OWN GROUPING ------------------------------------------------------------------
+  std::printf("  bank: %zu articulation(s), %zu instrument layout entr(y/ies)\n",
+              song.bank.articulations.size(), song.bank.instrumentLayout.size());
+  check(song.bank.articulations.size() == 20,
+        "the flat bank still has 20 articulations (the Player sounds one region per note; got " +
+            std::to_string(song.bank.articulations.size()) + ")");
+  check(song.bank.instrumentLayout.size() == 1,
+        "the bank declares ONE instrument (got " + std::to_string(song.bank.instrumentLayout.size()) +
+            ")");
+  if (song.bank.instrumentLayout.size() != 1) return;
+  const config::BankInstrumentLayout& group = song.bank.instrumentLayout.front();
+  const std::string wantName = "WD " + std::to_string(wdId) + " instrument 0";
+  check(group.name == wantName, "the instrument is named '" + wantName + "' (got '" + group.name + "')");
+  check(group.regions.size() == 20, "the instrument owns all 20 WD regions (got " +
+                                        std::to_string(group.regions.size()) + ")");
+
+  // THE STEREO PAIRS, which is what the user asked to see as rows: consecutive regions are one pair,
+  // the halves cover the same keys, and the pans are hard LEFT (0) and hard RIGHT (127).
+  int pairs = 0;
+  int pairRangeFailures = 0;
+  int pairPanFailures = 0;
+  int leftPans = 0;
+  int rightPans = 0;
+  for (std::size_t i = 0; i + 1 < group.regions.size(); i += 2) {
+    ++pairs;
+    const config::BankRegionLayout& left = group.regions[i];
+    const config::BankRegionLayout& right = group.regions[i + 1];
+    if (left.keyLow != right.keyLow || left.keyHigh != right.keyHigh) ++pairRangeFailures;
+    if (left.pan != 0) ++pairPanFailures; else ++leftPans;
+    if (right.pan != 127) ++pairPanFailures; else ++rightPans;
+    std::printf("    pair %d: regions %zu/%zu keys %d..%d, pans %d/%d (raw %d/%d)\n", pairs, i, i + 1,
+                left.keyLow, left.keyHigh, left.pan, right.pan, left.rawPan, right.rawPan);
+  }
+  check(pairs == 10, "20 regions are 10 stereo pairs (got " + std::to_string(pairs) + ")");
+  check(pairRangeFailures == 0, "every pair's two halves cover the same key range (" +
+                                    std::to_string(pairRangeFailures) + " differ)");
+  check(pairPanFailures == 0, "every left half is hard LEFT (0) and every right half hard RIGHT (127); " +
+                                  std::to_string(leftPans) + " left and " + std::to_string(rightPans) +
+                                  " right correct, " + std::to_string(pairPanFailures) + " wrong");
+
+  // ---- 2. THE MODEL THE PANE BUILDS ----------------------------------------------------------------
+  //
+  // `InstrumentPanel::setBank` prefers the bank's own articulation names over the FF7 catalogue
+  // ("WD 130 region N (instr 0)"), then hands the bank's layout to `modelFromBank`. Mirror exactly that,
+  // so the labels asserted here are the ones the screenshot shows.
+  config::InstrumentNames names;
+  for (std::size_t i = 0; i < song.bank.articulationNames.size(); ++i) {
+    if (!song.bank.articulationNames[i].empty()) {
+      names.set(static_cast<int>(i), song.bank.articulationNames[i]);
+    }
+  }
+  const config::InstrumentModel grouped =
+      config::modelFromBank(song.bank.articulationCount(), names, 128, song.bank.instrumentLayout);
+  check(grouped.samples.size() == 20, "grouped model: the Samples list is still 20 rows (got " +
+                                          std::to_string(grouped.samples.size()) + ")");
+  check(grouped.instruments.size() == 1, "grouped model: ONE instrument in the list, not 20 (got " +
+                                             std::to_string(grouped.instruments.size()) + ")");
+  if (grouped.instruments.size() == 1) {
+    const config::Instrument& instrument = grouped.instruments.front();
+    check(instrument.program == 0, "grouped model: the instrument is program 0 (got " +
+                                       std::to_string(instrument.program) + ")");
+    check(instrument.regions.size() == 20, "grouped model: 20 region rows on the instrument (got " +
+                                               std::to_string(instrument.regions.size()) + ")");
+    check(instrument.samples.size() == 20, "grouped model: all 20 samples assigned to it (got " +
+                                               std::to_string(instrument.samples.size()) + ")");
+    int modelPanFailures = 0;
+    for (std::size_t i = 0; i + 1 < instrument.regions.size(); i += 2) {
+      if (instrument.regions[i].pan != 0) ++modelPanFailures;
+      if (instrument.regions[i + 1].pan != 127) ++modelPanFailures;
+      if (instrument.regions[i].sample != static_cast<int>(i)) ++modelPanFailures;
+      if (instrument.regions[i + 1].sample != static_cast<int>(i + 1)) ++modelPanFailures;
+    }
+    check(modelPanFailures == 0,
+          "grouped model: region rows alternate hard LEFT/hard RIGHT and name their articulation (" +
+              std::to_string(modelPanFailures) + " wrong)");
+    check(grouped.labelForProgram(0) == wantName,
+          "grouped model: the list row reads '" + wantName + "' (got '" +
+              grouped.labelForProgram(0) + "')");
+    check(grouped.labelForSample(0) == "WD " + std::to_string(wdId) + " region 0 (instr 0)",
+          "grouped model: sample 0 keeps the bank's label (got '" + grouped.labelForSample(0) + "')");
+  }
+
+  // ---- 3. THE OLD PATH, FOR CONTRAST ----------------------------------------------------------------
+  //
+  // Without the layout the model is the 1:1 one: one instrument per program and no key map. And the
+  // pane's LIST for this bank comes from `programMap` (identity, one entry per articulation), so it
+  // read "INSTRUMENTS (20)" with a row per region - the user's report. A run where these contrasts
+  // disappear means the grouped path stopped being reachable and the screenshot would be a coincidence.
+  const config::InstrumentModel flat = config::modelFromBank(song.bank.articulationCount(), names);
+  check(flat.instruments.size() == 128,
+        "without the layout the model is the 1:1 one (one instrument per program; got " +
+            std::to_string(flat.instruments.size()) + ")");
+  bool flatHasRegions = false;
+  for (const config::Instrument& instrument : flat.instruments) {
+    if (!instrument.regions.empty()) flatHasRegions = true;
+  }
+  check(!flatHasRegions,
+        "without the layout no instrument has a key map (got " +
+            std::string(flatHasRegions ? "regions" : "no regions") + ")");
+  std::printf("  old list source: programMap has %zu entr(y/ies), the grouping has %zu\n",
+              song.bank.programMap.size(), song.bank.instrumentLayout.size());
+  check(song.bank.programMap.size() == song.bank.articulations.size() &&
+            song.bank.instrumentLayout.size() == 1,
+        "the pane's old list source (programMap) had 20 rows while the bank declares 1 instrument (" +
+            std::to_string(song.bank.programMap.size()) + " map entr(y/ies))");
+}
+
 }  // namespace
 
 int main() {
@@ -1225,6 +1450,7 @@ int main() {
   reverbRouteSuite(dir);
   stereoPairSuite(dir);
   pitchBendSuite(dir);
+  instrumentGroupingSuite(dir);
   std::printf("-- %d passed, %d failed\n", g_passed, g_failed);
   return g_failed > 0 ? 1 : 0;
 }

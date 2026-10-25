@@ -35,6 +35,7 @@
 #include "akseq/chip/spu_voice.h"
 #include "akseq/codec/snes/ninspc_spc.h"
 #include "akseq/codec/snes/suzuki_spc.h"
+#include "akseq/config/instrument_layout.h"
 
 #include <algorithm>
 #include <array>
@@ -257,6 +258,28 @@ struct AkaoBank {
   // the user's report: "the names of the instruments are just ch1 ch2 etc and not using the instrument
   // names like they do in FF7". Parallel to `articulations`; a name may be empty.
   std::vector<std::string> articulationNames;
+
+  // =============================================================================
+  // THE BANK'S OWN INSTRUMENT GROUPING (config/instrument_layout.h)
+  // =============================================================================
+  //
+  // ONE ENTRY PER SOURCE INSTRUMENT, each owning the regions that select its samples. It exists because
+  // one instrument is NOT always one articulation: FFX's WD bank (the measured case, docs/123 §123.5)
+  // has ONE instrument with a chain of key regions, and a stereo piano is ten L/R pairs of them. A
+  // bank read 1:1 therefore lists "20 instruments" for one piano in the Instruments tab - the user's
+  // "not 20 different regions in the list.. it should be one piano instrument with all samples assigned
+  // to it", with the stereo halves "listed in rows hard panned left and right".
+  //
+  // EMPTY FOR EVERY BANK WHOSE FORMAT HAS NO SUCH RECORD, and that is the default rather than an
+  // omission: FF7/FF8/FF9 PSF banks and the FF4/FF5/FF6 cartridge builds are one sample per program, so
+  // their model is the 1:1 one it has always been. `modelFromBank` treats an empty list that way, which
+  // is why no existing caller had to change.
+  //
+  // IT DOES NOT CHANGE PLAYBACK. The Player resolves programs through `articulations`/`programMap`
+  // exactly as before; this is the description the interface and the model builder read. The region
+  // pan is carried from the same byte the articulation's `percussionPan` came from, so the two cannot
+  // disagree about which half of a pair is hard left.
+  std::vector<config::BankInstrumentLayout> instrumentLayout;
 
   // CHRONO TRIGGER'S PWM INSTRUMENT (instrument 16), when this bank is a CT snapshot's.
   //

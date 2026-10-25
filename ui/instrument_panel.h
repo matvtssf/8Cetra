@@ -182,6 +182,12 @@ class InstrumentPanel : public QWidget {
   // catalogue - so this is the one question that decides whose names the instrument list and the Name field
   // show, and it is asked in one place.
   [[nodiscard]] bool bankCarriesNames() const;
+  // WHETHER THE LOADED BANK DECLARES ITS OWN INSTRUMENT GROUPING (`AkaoBank::instrumentLayout`): one
+  // instrument owning many key regions, as FFX's WD bank does. When it does, THAT is the instrument list -
+  // one row per source instrument, not one per program the `programMap` walk reaches - and the row names
+  // come from the model's instruments (the names the importer read) rather than from the articulation at
+  // the row's program. False for every PSF bank and cartridge build, which is why nothing else changes.
+  [[nodiscard]] bool bankDeclaresInstrumentGroups() const;
   // THE PROGRAMS THE INSTRUMENT LIST SHOWS, in order: the bank's own when it carries names (one per program
   // its `programMap` selects - the FF4 sample ids an imported song's ProgramChange carries), otherwise every
   // program the model records. ONE derivation, because the rows and the "(n)" in the heading are the same

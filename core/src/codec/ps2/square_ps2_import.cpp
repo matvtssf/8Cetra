@@ -1658,6 +1658,19 @@ codec::psx::Result<PsxImport> importSquarePs2(std::span<const std::uint8_t> bgm,
   }
   out.sourceInstruments.hasInstrumentSet = true;
   out.sourceInstruments.hasDrumKit = false;
+  // ---- the BANK'S OWN INSTRUMENT GROUPING: one instrument, its regions -----------------------------
+  //
+  // FILLED IN THE SAME WALK AS THE SOURCE-INSTRUMENT SET, because the two describe the same records:
+  // this one is what the Instruments tab lists. The flat bank above has one articulation per WD region
+  // (the player needs that: a note sounds ONE region, and a stereo pair's second voice is the next
+  // region's articulation), so a bank read 1:1 lists a stereo piano as twenty instruments.
+  // `instrumentLayout` is the grouping the model builder needs to list it as the ONE instrument it is,
+  // with its pairs as rows hard panned left and right.
+  //
+  // THE KEY RANGES AND PANS ARE THE REGION WALK'S OWN VALUES (`keyLow`/`keyHigh`, `voicePan`), not a
+  // second derivation: `keyHigh` is the adjusted high (a `last` region's 127 included) and `voicePan`
+  // is the same number written into the articulation's `percussionPan` a few lines above, so a row
+  // cannot show a pan the note will not sound. `rawPan` keeps the byte the law was applied to.
   for (std::uint32_t i = 0; i < nInstr; ++i) {
     SourceInstrument instrument;
     instrument.row = static_cast<int>(i);
@@ -1666,11 +1679,17 @@ codec::psx::Result<PsxImport> importSquarePs2(std::span<const std::uint8_t> bgm,
     // field alone is invisible to the instrument browser, so it is carried in the row text
     // ("WD 109 instrument 0 (3 region(s))"), and the same string is used for the two consumers
     // (the pane's row and the source-instrument set) so a label cannot disagree with the model.
+    const std::string instrumentName =
+        "WD " + std::to_string(wdId) + " instrument " + std::to_string(i);
     const std::string instrumentLabel =
-        "WD " + std::to_string(wdId) + " instrument " + std::to_string(i) + " (" +
-        std::to_string(instrumentRegions[i].size()) + " region(s))";
+        instrumentName + " (" + std::to_string(instrumentRegions[i].size()) + " region(s))";
     instrument.label = instrumentLabel;
     instrument.program = instrumentRegions[i].empty() ? -1 : instrumentRegions[i].front();
+    config::BankInstrumentLayout layout;
+    // THE NAME WITHOUT THE REGION COUNT: the model's instrument row already sits above the region
+    // rows, so repeating "(20 region(s))" there would be a number the pane can read off the table.
+    // The count stays on the source-instrument label, where a flat list needs it.
+    layout.name = instrumentName;
     for (const int art : instrumentRegions[i]) {
       const WdRegion& r = regions[static_cast<std::size_t>(art)];
       const config::InstrumentEnvelope envelope =
@@ -1685,10 +1704,18 @@ codec::psx::Result<PsxImport> importSquarePs2(std::span<const std::uint8_t> bgm,
       region.releaseRate = envelope.releaseRate;
       region.volume = r.attenuation;
       instrument.regions.push_back(region);
+      config::BankRegionLayout layoutRegion;
+      layoutRegion.articulation = r.artIndex;
+      layoutRegion.keyLow = r.keyLow;
+      layoutRegion.keyHigh = r.keyHigh;
+      layoutRegion.pan = r.voicePan;
+      layoutRegion.rawPan = r.pan;
+      layout.regions.push_back(layoutRegion);
     }
     out.instrumentRows.push_back(PsxInstrumentRow{static_cast<int>(i), instrument.program,
                                                  instrumentLabel});
     out.sourceInstruments.instruments.push_back(std::move(instrument));
+    out.bank.instrumentLayout.push_back(std::move(layout));
   }
 
   // ---- the report ------------------------------------------------------------------------------------

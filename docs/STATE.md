@@ -2245,6 +2245,8 @@ articulations (14/15, 16/17, 18/19) with the render balanced between channels (m
 probe; the oracle also keys two hard-panned voices for keys 85..91). The overlap-looping/high-note/
 right-only reports remain for the user to re-test on the packaged build.
 
+**THE INSTRUMENTS TAB LISTS THE FFX WD BANK AS ONE INSTRUMENT (2026-10-24, 144.14).** The user: "not 20 different regions in the list.. it should be one piano instrument with all samples assigned to it (and if it's a stereo pair, the samples should be listed in rows hard panned left and right)". The flat bank was always right; the model the pane built was FF4-7's one-instrument-per-program shape. `config/instrument_layout.h` + `AkaoBank::instrumentLayout` now carry the source's own grouping, the FFX importer fills it in its region walk, and `modelFromBank`'s layout overload builds ONE instrument with its 20 regions/samples; an empty layout is the exact old 1:1 model (all PSF/cartridge banks). Screenshot on 102: `INSTRUMENTS (1)`, `000 WD 130 instrument 0`, KEY MAP REGIONS with PAN alternating 0/127. `ffx_import` 90/90, `instrument_model` 400 checks, `instrument_standard` 330, `ffx_hardening` 795/795.
+
 **FFX Song List preview fix (2026-10-24, next round):** the user's "all I can hear is the right
 channel with reverb" on 102 In Zanarkand was the preview sandbox Player built without the SOURCE's
 material flags: `polyphonicTracks` false collapsed each stereo pair to its hard-right half, and

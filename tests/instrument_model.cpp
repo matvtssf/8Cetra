@@ -1080,6 +1080,144 @@ void testShortAbbreviationsDoNotFireInsideWords() {
         none != nullptr ? std::to_string(none->program) : "nullptr", "nullptr");
 }
 
+// --- THE GROUPED MODEL: one source instrument owning many regions -----------------------------------
+//
+// The user's report that produced this path: FFX's piano read as "20 different regions in the list"
+// instead of "one piano instrument with all samples assigned to it", with a stereo pair's halves
+// "listed in rows hard panned left and right". The FFX importer now carries `AkaoBank::instrumentLayout`
+// (config/instrument_layout.h); this is the model half, tested fixture-free because it is pure
+// bookkeeping over the layout.
+
+void testNoLayoutKeepsTheOneToOneModel() {
+  // THE REGRESSION GUARD, and the reason the grouped path is an OVERLOAD rather than a replacement: the
+  // FF7 name catalog's 93-articulation model is asserted all over this file, and every PSF bank and
+  // cartridge build still builds it. An EMPTY layout must produce that model from the same code.
+  InstrumentNames names;
+  names.set(0, "kick");
+  names.set(92, "last");
+  const InstrumentModel plain = modelFromBank(93, names);  // 3-arg, default program count
+  const InstrumentModel emptyLayout = modelFromBank(93, names, 128, {});
+  CHECK(emptyLayout.samples.size() == 93, "empty layout: one sample per articulation",
+        std::to_string(emptyLayout.samples.size()), "93");
+  CHECK(emptyLayout.instruments.size() == 128, "empty layout: one instrument per program",
+        std::to_string(emptyLayout.instruments.size()), "128");
+  bool sameShape = plain.instruments.size() == emptyLayout.instruments.size() &&
+                   plain.samples.size() == emptyLayout.samples.size();
+  bool sameAssignments = sameShape;
+  bool anyRegions = false;
+  for (std::size_t i = 0; sameAssignments && i < emptyLayout.instruments.size(); ++i) {
+    const Instrument& want = plain.instruments[i];
+    const Instrument& got = emptyLayout.instruments[i];
+    sameAssignments = want.program == got.program && want.samples == got.samples &&
+                      want.name == got.name && want.regions.empty() && got.regions.empty();
+    if (!got.regions.empty()) anyRegions = true;
+  }
+  CHECK(sameShape, "empty layout: the same sample/instrument counts as the 3-arg call",
+        std::to_string(emptyLayout.instruments.size()) + "/" +
+            std::to_string(emptyLayout.samples.size()),
+        std::to_string(plain.instruments.size()) + "/" + std::to_string(plain.samples.size()));
+  CHECK(sameAssignments, "empty layout: the same program/sample assignment, and NO regions",
+        sameAssignments ? "same" : "differs", "same");
+  CHECK(!anyRegions, "empty layout: no instrument grew a key map", anyRegions ? "yes" : "no", "no");
+  // And the FF7 93-articulation shape the name tests rely on, read directly.
+  CHECK(plain.instruments[42].samples.size() == 1 && plain.instruments[42].samples[0] == 42,
+        "FF7 shape: program 42 still owns sample 42",
+        std::to_string(plain.instruments[42].samples.size()), "1");
+}
+
+void testGroupedLayoutBuildsOneInstrumentWithItsRegions() {
+  InstrumentNames names;
+  names.set(0, "piano L");
+  names.set(1, "piano R");
+  std::vector<akseq::config::BankInstrumentLayout> layout(1);
+  layout[0].name = "WD 130 instrument 0";
+  // A stereo pair over the low keys and a single centred region above it, in the layout's own order:
+  // left hard LEFT (0), right hard RIGHT (127), then centre (64).
+  layout[0].regions.push_back({0, 0, 59, 0, 128});
+  layout[0].regions.push_back({1, 0, 59, 127, 255});
+  layout[0].regions.push_back({2, 60, 127, 64, 200});
+  // A pair half with NO key range of its own (low 128, high 127): the driver still keys it as the
+  // second voice of the left half, so the row is kept exactly as the source states it - not clamped
+  // into 127..127, which would make `regionForKey(127)` select a region no key on the source selects.
+  layout[0].regions.push_back({2, 128, 127, 127, 255});
+  // A sample named by a region the bank does not have is dropped rather than turned into a dead id.
+  layout[0].regions.push_back({99, 0, 127, 64, 0});
+
+  const InstrumentModel model = modelFromBank(3, names, 128, layout);
+  CHECK(model.samples.size() == 3, "grouped: the sample list is still one per articulation",
+        std::to_string(model.samples.size()), "3");
+  CHECK(model.instruments.size() == 1, "grouped: ONE instrument, not one per articulation",
+        std::to_string(model.instruments.size()), "1");
+  if (model.instruments.size() != 1) return;
+  const Instrument& instrument = model.instruments[0];
+  CHECK(instrument.program == 0, "grouped: the instrument's program is its index",
+        std::to_string(instrument.program), "0");
+  CHECK(instrument.name == "WD 130 instrument 0", "grouped: the source's name is the instrument's",
+        instrument.name, "WD 130 instrument 0");
+  CHECK(instrument.regions.size() == 4,
+        "grouped: the layout's regions (the pair half included), minus the unplayable one",
+        std::to_string(instrument.regions.size()), "4");
+  CHECK(instrument.samples.size() == 3 && instrument.samples[0] == 0 && instrument.samples[1] == 1 &&
+            instrument.samples[2] == 2,
+        "grouped: all its samples attached once each, in region order",
+        std::to_string(instrument.samples.size()), "3");
+  if (instrument.regions.size() == 4) {
+    // THE STEREO PAIR, which is the user-visible half of the request: the two rows are the SAME key
+    // range and the pans are hard LEFT and hard RIGHT.
+    const akseq::config::InstrumentRegion& left = instrument.regions[0];
+    const akseq::config::InstrumentRegion& right = instrument.regions[1];
+    CHECK(left.lowKey == 0 && left.highKey == 59 && right.lowKey == 0 && right.highKey == 59,
+          "grouped: the pair's two rows cover the same keys", "0..59 / 0..59", "0..59 / 0..59");
+    CHECK(left.pan == 0, "grouped: the left half is hard LEFT (0)", std::to_string(left.pan), "0");
+    CHECK(right.pan == 127, "grouped: the right half is hard RIGHT (127)", std::to_string(right.pan),
+          "127");
+    CHECK(instrument.regions[2].pan == 64, "grouped: a centred region stays centred",
+          std::to_string(instrument.regions[2].pan), "64");
+    CHECK(left.sample == 0 && right.sample == 1 && instrument.regions[2].sample == 2,
+          "grouped: each region names its articulation as the sample id", "0/1/2", "0/1/2");
+    // THE EMPTY RANGE IS PRESERVED, and the first-match rule still skips it.
+    const akseq::config::InstrumentRegion& half = instrument.regions[3];
+    CHECK(half.lowKey == 128 && half.highKey == 127 && half.pan == 127,
+          "grouped: a pair half's empty range is kept as the source states it",
+          std::to_string(half.lowKey) + ".." + std::to_string(half.highKey), "128..127");
+    const akseq::config::InstrumentRegion* atTop = instrument.regionForKey(127);
+    CHECK(atTop != nullptr && atTop->pan == 64,
+          "grouped: the empty-range half is never the key's region (the centred row wins instead)",
+          atTop != nullptr ? std::to_string(atTop->pan) : "nullptr", "64");
+    // The driver's first-match rule resolves a note through the map, and the pane's keyboard shading
+    // uses the same call, so this is what a key on the pair actually gets.
+    const akseq::config::InstrumentRegion* atKey = instrument.regionForKey(30);
+    CHECK(atKey != nullptr && atKey->pan == 0,
+          "grouped: a key on the pair resolves to the left row (first match wins)",
+          atKey != nullptr ? std::to_string(atKey->pan) : "nullptr", "0");
+  }
+  // ONE ROW IN THE LIST. `labelForProgram` is what the list and the track rows read.
+  CHECK(model.labelForProgram(0) == "WD 130 instrument 0", "grouped: the list label is the name",
+        model.labelForProgram(0), "WD 130 instrument 0");
+  CHECK(model.instrumentForProgram(1) == nullptr,
+        "grouped: programs the source does not declare are not padded with silent rows",
+        model.instrumentForProgram(1) != nullptr ? "a record" : "nullptr", "nullptr");
+}
+
+void testGroupedLayoutDeduplicatesASampleNamedTwice() {
+  // A region map may name one articulation from two key zones (the same sample split around a gap). The
+  // instrument ASSIGNS that sample once: listing the id twice would make the tooltip and the manifest
+  // claim two samples where the bank has one.
+  std::vector<akseq::config::BankInstrumentLayout> layout(1);
+  layout[0].name = "one sample, two zones";
+  layout[0].regions.push_back({7, 0, 20, 0, 128});
+  layout[0].regions.push_back({7, 40, 60, 127, 255});
+  const InstrumentModel model = modelFromBank(8, InstrumentNames{}, 128, layout);
+  CHECK(model.instruments.size() == 1, "dedupe: one instrument",
+        std::to_string(model.instruments.size()), "1");
+  if (model.instruments.size() != 1) return;
+  CHECK(model.instruments[0].regions.size() == 2, "dedupe: both key zones are kept",
+        std::to_string(model.instruments[0].regions.size()), "2");
+  CHECK(model.instruments[0].samples.size() == 1 && model.instruments[0].samples[0] == 7,
+        "dedupe: the sample is assigned once", std::to_string(model.instruments[0].samples.size()),
+        "1");
+}
+
 }  // namespace
 
 int main() {
@@ -1105,6 +1243,9 @@ int main() {
   testTheRealFf7DrumRowsCarryKitPieces();
   testTheDrumDPrefixIsHandledAndOnlyForDrums();
   testShortAbbreviationsDoNotFireInsideWords();
+  testNoLayoutKeepsTheOneToOneModel();
+  testGroupedLayoutBuildsOneInstrumentWithItsRegions();
+  testGroupedLayoutDeduplicatesASampleNamedTwice();
 
   std::printf("instrument_model: %d checks, %d failures\n", checks, failures);
   return failures == 0 ? 0 : 1;

@@ -26,6 +26,7 @@
 #include <string>
 #include <vector>
 
+#include "akseq/config/instrument_layout.h"
 #include "akseq/config/instrument_names.h"
 #include "akseq/config/instrument_standard.h"
 
@@ -342,6 +343,35 @@ bool loadInstrumentJson(const std::string& jsonText, InstrumentModel& model, std
 // select any of them and an absent record is indistinguishable from a silent one.
 [[nodiscard]] InstrumentModel modelFromBank(std::size_t articulationCount, const InstrumentNames& names,
                                             int programCount = 128);
+
+// THE GROUPED FORM: one Instrument per SOURCE instrument instead of one per articulation.
+//
+// WHY. "One sample per program" is FF4-FF7's shape, not every bank's. FFX's WD bank gives one
+// instrument a chain of key regions (a stereo piano is ten L/R pairs), and the 1:1 model above lists
+// that as twenty instruments - the user's "not 20 different regions in the list.. it should be one
+// piano instrument with all samples assigned to it", with the pair halves "listed in rows hard panned
+// left and right". `layout` is the source's own grouping (`AkaoBank::instrumentLayout`,
+// config/instrument_layout.h).
+//
+// WHAT IT BUILDS, when `layout` is NON-EMPTY:
+//   * samples: one per articulation, named from `names` - UNCHANGED, so the Samples tab is the same
+//     list it was;
+//   * instruments: one per layout entry, `program` 0..N-1 in layout order (the bank's program numbers
+//     are still what a `ProgramChange` carries, and for FFX they are articulation indices: the model
+//     DESCRIBES the grouping, it does not renumber the stream);
+//   * `Instrument::regions`: the entry's regions, `sample` = the articulation index, the key range and
+//     the pan the source's driver writes at key-on. `Instrument::samples` lists the same articulation
+//     ids once each, in region order, so "all samples assigned to it" is readable without walking the
+//     region map;
+//   * `Instrument::name`: the layout's name, or empty when the source has none (the model's numbered
+//     label then answers, as it does for an unnamed articulation).
+//
+// AN EMPTY `layout` RETURNS EXACTLY WHAT THE ONE-ABOVE RETURNS, from the same code path. That is not a
+// convenience: every PSF bank and every cartridge build has no grouping to carry, and the FF7 name
+// catalog's 93-articulation tests assert today's shape (128 programs, one sample each) byte for byte.
+[[nodiscard]] InstrumentModel modelFromBank(std::size_t articulationCount, const InstrumentNames& names,
+                                            int programCount,
+                                            const std::vector<BankInstrumentLayout>& layout);
 
 }  // namespace akseq::config
 

@@ -250,6 +250,15 @@ std::string InstrumentModel::labelForSample(int id) const {
 
 InstrumentModel modelFromBank(std::size_t articulationCount, const InstrumentNames& names,
                              int programCount) {
+  // ONE implementation, so the grouped path below and this one cannot disagree about the SAMPLES a
+  // bank has: an empty layout is the "one sample per program" shape every existing caller gets.
+  return modelFromBank(articulationCount, names, programCount,
+                       std::vector<BankInstrumentLayout>{});
+}
+
+InstrumentModel modelFromBank(std::size_t articulationCount, const InstrumentNames& names,
+                             int programCount,
+                             const std::vector<BankInstrumentLayout>& layout) {
   InstrumentModel model;
 
   // SAMPLES. One per bank articulation, carrying its name. The address and pitch fields are left at
@@ -263,15 +272,74 @@ InstrumentModel modelFromBank(std::size_t articulationCount, const InstrumentNam
     model.samples.push_back(std::move(sample));
   }
 
-  // INSTRUMENTS. One per program. While the assignment is one-to-one (FF4-7, the user's stated
-  // assumption) each melodic instrument takes the sample with the same index - which is the mapping the
-  // player already applies, so the model AGREES with playback rather than describing something else.
-  model.instruments.reserve(static_cast<std::size_t>(programCount));
-  for (int program = 0; program < programCount; ++program) {
+  // NO GROUPING: INSTRUMENTS, one per program. While the assignment is one-to-one (FF4-7, the user's
+  // stated assumption) each melodic instrument takes the sample with the same index - which is the
+  // mapping the player already applies, so the model AGREES with playback rather than describing
+  // something else. This branch is the model every PSF bank and cartridge build has always had.
+  if (layout.empty()) {
+    model.instruments.reserve(static_cast<std::size_t>(programCount));
+    for (int program = 0; program < programCount; ++program) {
+      Instrument instrument;
+      instrument.program = program;
+      if (static_cast<std::size_t>(program) < articulationCount) {
+        instrument.samples.push_back(program);
+      }
+      model.instruments.push_back(std::move(instrument));
+    }
+
+    return model;
+  }
+
+  // THE SOURCE'S OWN GROUPING: ONE INSTRUMENT PER LAYOUT ENTRY, with its regions and samples.
+  //
+  // THE PROGRAM IS THE ENTRY'S INDEX (0..N-1), which is the number the source's own rows carry: for FFX
+  // the bank's program numbers ARE articulation indices (the flat 1:1 bank is what the Player sounds),
+  // so this model is a DESCRIPTION of those rows grouped, not a renumbering of the stream. A caller that
+  // asked for more instruments than the source declares gets the source's count - padding to
+  // `programCount` would put 100+ silent rows back in the list the grouping exists to shorten.
+  model.instruments.reserve(layout.size());
+  for (std::size_t index = 0; index < layout.size(); ++index) {
+    const BankInstrumentLayout& group = layout[index];
     Instrument instrument;
-    instrument.program = program;
-    if (static_cast<std::size_t>(program) < articulationCount) {
-      instrument.samples.push_back(program);
+    instrument.program = static_cast<int>(index);
+    instrument.name = group.name;
+    instrument.regions.reserve(group.regions.size());
+    for (const BankRegionLayout& region : group.regions) {
+      // A REGION NAMING NO SAMPLE IS KEPT, as a hole in the map: the source record exists and a note
+      // there sounds nothing, which is a fact rather than an absent row. A region naming an
+      // articulation this bank does not have cannot be played, so it is dropped rather than turned into
+      // a sample id that resolves to nothing.
+      const bool playable = region.articulation >= 0 &&
+                            static_cast<std::size_t>(region.articulation) < articulationCount;
+      if (!playable && region.articulation >= 0) continue;
+      InstrumentRegion modelRegion;
+      // THE KEY RANGE IS THE SOURCE'S, including an EMPTY one. A stereo pair's right half can carry a
+      // range of its own that no key reaches (measured: 106 Hurry!!'s pair is 37-38 and 37-127 on halves
+      // whose raw bytes differ), and the driver still keys it - because the LEFT half's key-on keys it,
+      // not because a key selects it. Clamping such a range into 0..127 would turn 128..127 into
+      // 127..127 and make `regionForKey(127)` select a region the driver never selects, which is a
+      // silent change to what a bake writes. So the numbers pass through as the source states them; the
+      // pane's key fields clamp only what they DISPLAY.
+      modelRegion.lowKey = std::max(0, std::min(region.keyLow, 128));
+      modelRegion.highKey = std::max(0, std::min(region.keyHigh, 127));
+      modelRegion.sample = playable ? region.articulation : -1;
+      // THE REGION'S KEY-ON PAN, in the model's own units (0 hard left, 64 centre, 127 hard right;
+      // -1 would mean "inherit the track's pan", which is NOT what the source says for a region the
+      // driver pans). The volume/envelope bytes are deliberately left at the model's defaults: the FFX
+      // WD attenuation byte is NOT this model's 0..127 volume scale (that scale's 0 means "no scaling",
+      // config/instrument_standard.h), and asserting a conversion nothing measured here would bake a
+      // gain into an export. The pan is carried because it IS measured (the same byte the
+      // articulation's percussionPan comes from).
+      modelRegion.pan = std::max(0, std::min(region.pan, 127));
+      instrument.regions.push_back(modelRegion);
+      // THE SAMPLE LIST IS THE REGION SET, once each and in region order. A region map can name one
+      // articulation from two key zones; listing the id twice would make the tooltip and any
+      // assigned-sample count claim two samples where the bank has one.
+      if (playable &&
+          std::find(instrument.samples.begin(), instrument.samples.end(), region.articulation) ==
+              instrument.samples.end()) {
+        instrument.samples.push_back(region.articulation);
+      }
     }
     model.instruments.push_back(std::move(instrument));
   }

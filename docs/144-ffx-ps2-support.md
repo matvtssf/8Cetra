@@ -457,3 +457,46 @@ The whole `--selftest-songlist-preview` suite (ff7/ff8/ff9, the non-AKAO PSX set
 families, the target-change cases and the ROM previews) stays green, and the peak check for the FFX row
 now runs on a preview that is actually stereo. This is the same class of defect as §144.3's "preview
 through a different import path": a preview must be the SAME Player the open path builds.
+
+## 144.14 The Instruments tab lists the WD bank as ONE instrument with its regions (the user, 2026-10-24)
+
+The user's report, in their words: *"fix the way these instruments are parsed. We need them parsed properly,
+not 20 different regions in the list.. it should be one piano instrument with all samples assigned to it (and
+if it's a stereo pair, the samples should be listed in rows hard panned left and right like they should be)."*
+
+**What was wrong was the MODEL the pane was given, not the WD parser.** `102 In Zanarkand` had always been
+imported correctly: one WD instrument, ten stereo regions = twenty region records, and the flat
+`AkaoBank` carries one articulation per region because the PLAYER needs that (a note sounds one region; the
+second half of a stereo pair is the next region's articulation). But the Instruments tab built its model with
+`config::modelFromBank`, whose contract was "one instrument per program, one sample each" - FF4-FF7's shape.
+Read against FFX it turned one instrument into twenty rows named `WD 130 region N (instr 0)`.
+
+**The fix is a grouping the SOURCE declares, carried to the model.**
+`core/include/akseq/config/instrument_layout.h` adds `BankInstrumentLayout` (a name and an ordered list of
+`BankRegionLayout`: articulation/sample id, key range, the region's key-on pan in the player's 0..127 units,
+and the raw source pan byte). `AkaoBank::instrumentLayout` carries it; the FFX importer fills it during the
+SAME region walk that builds the articulations, using the walk's own `keyLow`/`keyHigh`/`voicePan` values, so a
+row cannot show a pan the note will not sound. `modelFromBank` gained a layout overload: non-empty layout ->
+ONE `Instrument` per source instrument, its 20 regions on `Instrument::regions`, all 20 samples on
+`Instrument::samples`; empty layout -> the exact old 1:1 model from the same code path, which is what every PSF
+bank and every cartridge build still gets. The instrument is honestly named `WD 130 instrument 0` because the
+WD format carries no program names (it does not invent "Piano").
+
+**What the user sees on 102 now** (screenshot `scratch/lead/shots/instruments_grouped2.png`, taken from the
+same objects as the packaged build): the Instruments tab reads `INSTRUMENTS (1)` with the row
+`000 WD 130 instrument 0`; its detail page shows the KEY MAP REGIONS table with 20 rows and the PAN column
+alternating `0` / `127` - hard LEFT / hard RIGHT for the ten stereo pairs - with sample 000..019, ascending key
+ranges (0-36, 0-36, 37-42, 37-42, ...) and the envelope preview `R1 SAMPLE 0 KEYS 0-36`. The Samples tab is
+still the 20 samples it always was.
+
+**Playback, export and every other format are untouched:** the Player resolves programs through
+`articulations`/`programMap` as before; `instrumentLayout` is a description for the interface and the model
+builder only. The FF7 `instruments.json` catalogue is deliberately NOT applied over a bank that declares its own
+instruments (it would re-add 127 invented rows and rename the piano with FF7's "Sine Wave Mid" - measured), so
+the pane shows the source document's own records.
+
+**Verification.** `ffx_import` 90/90 (including the new grouping assertions on the corpus), `instrument_model`
+400 checks including the grouped-model and empty-layout-equivalence cases, `instrument_standard` 330,
+`ffx_hardening` 795/795; FF7's 93-articulation model shape asserted unchanged. The screenshot was looked at, not
+just the tests.
+

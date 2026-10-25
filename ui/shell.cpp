@@ -21232,8 +21232,16 @@ void MainWindow::refreshFromModel() {
   // the manifest) and the pane's copy is the pane's. Built from the bank the Player parsed, the same way
   // the pane builds its own — one construction, two owners, which is what keeps an export in step with
   // what the application is showing.
+  //
+  // THE BANK'S GROUPING GOES WITH IT, for the same reason: when the loaded bank declares its instruments
+  // (FFX's WD bank: one instrument, a chain of key regions, stereo pairs as hard L/R rows) the shell's
+  // copy describes them the way the pane does. A bank with no layout — every FF7/FF8/FF9 PSF bank and
+  // every cartridge build — passes an empty list and gets the 1:1 model it always had.
+  const akseq::play::AkaoBank* modelBank = playback_.bank();
   instrumentModel_ = akseq::config::modelFromBank(
-      playback_.bank() == nullptr ? 0 : playback_.bank()->articulationCount(), instrumentNames_);
+      modelBank == nullptr ? 0 : modelBank->articulationCount(), instrumentNames_, 128,
+      modelBank == nullptr ? std::vector<akseq::config::BankInstrumentLayout>{}
+                           : modelBank->instrumentLayout);
 
   // THE GM PATCHES THAT WERE "LOST" WERE NEVER READ. The user: "Why are the GM values empty? We had an LLM
   // auto assign them all before, was that lost?" — `instruments.json` beside the bank carries `gm_patch`,

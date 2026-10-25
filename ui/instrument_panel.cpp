@@ -694,7 +694,17 @@ void InstrumentPanel::setBank(const akseq::play::AkaoBank* bank,
 
   // ONE call builds the model, so the names.json migration cannot be half-applied: every name attaches
   // to the SAMPLE at its index, and each instrument then defaults to its single assigned sample's name.
-  model_ = akseq::config::modelFromBank(count, effective);
+  //
+  // THE BANK'S OWN GROUPING, WHEN IT HAS ONE (config/instrument_layout.h): FFX's WD bank owns one
+  // instrument with a chain of key regions - a stereo piano is ten L/R pairs - so a 1:1 model lists
+  // twenty rows ("WD 130 region 0 (instr 0)"...) for one instrument. Passing the layout makes the list
+  // ONE instrument with its regions on `Instrument::regions`, which is what the KEY MAP section below
+  // (and `pushKeyboardAssignments`) already renders; a bank with no grouping passes an empty list and
+  // gets exactly the 1:1 model it always had.
+  model_ = akseq::config::modelFromBank(
+      count, effective, 128,
+      bank == nullptr ? std::vector<akseq::config::BankInstrumentLayout>{}
+                      : bank->instrumentLayout);
 
   // The bank's own hardware numbers are copied into the sample records so a view can report them
   // without holding the bank — the same thing the Win32 shell did, for the same reason.
@@ -766,6 +776,21 @@ void InstrumentPanel::setSourceModel(const akseq::config::InstrumentModel& model
 void InstrumentPanel::applyInstrumentJson(const std::string& jsonText) {
   if (jsonText.empty()) {
     jsonStatus_ = QStringLiteral("(no file)");
+    return;
+  }
+  // A BANK THAT DECLARES ITS OWN INSTRUMENTS DOES NOT TAKE A FOREIGN CATALOGUE.
+  //
+  // `instruments.json` is the FF7 TARGET catalogue: keyed by PROGRAM, with one entry per Akao program,
+  // and `loadInstrumentJson` CREATES an instrument for every key the model does not already have (that
+  // is what the file is for - an FF4/FF5 bank's programs). Applied to a bank whose ONE instrument owns
+  // a chain of regions, it puts 127 invented rows back beside it and renames that instrument to FF7's
+  // sample name: measured on FFX 102 In Zanarkand, where the pane went straight back to "INSTRUMENTS
+  // (128)" with "Sine Wave Mid" over the piano's 20 key-map rows. The bank's instruments are the source
+  // document's own records, so they are what the pane shows; the catalogue still reaches the shell's
+  // model, which is the set a conversion maps INTO.
+  if (bankDeclaresInstrumentGroups()) {
+    jsonStatus_ = QStringLiteral("skipped (the bank declares its own instruments)");
+    updateSummary();
     return;
   }
   std::string error;
@@ -1022,7 +1047,7 @@ void InstrumentPanel::rebuildList() {
       // else the number) is the fallback, and falling back to the number is honest while showing nothing is
       // not.
       QString name;
-      if (bankOwnsTheList) {
+      if (bankOwnsTheList && !bankDeclaresInstrumentGroups()) {
         // A PER-SONG MAP HAS NO SAY IN THE LIBRARY LIST: the row IS an articulation index there, so asking
         // `articulationForProgram` would answer with a different song's slot for that number and put the wrong
         // name on the row. See `listedPrograms`.
@@ -1087,9 +1112,29 @@ bool InstrumentPanel::bankCarriesNames() const {
   return false;
 }
 
+bool InstrumentPanel::bankDeclaresInstrumentGroups() const {
+  // THE SOURCE'S OWN GROUPING, not a guess from the names: `instrumentLayout` is filled only by an
+  // importer that read such records (FFX's WD bank today). It says "this bank's instruments own key
+  // regions", which is the one fact that decides whether one row per program is a lie.
+  return bank_ != nullptr && !bank_->instrumentLayout.empty();
+}
+
 std::vector<int> InstrumentPanel::listedPrograms() const {
   std::vector<int> programs;
   if (bankCarriesNames()) {
+    // A DECLARED GROUPING IS THE LIST, ONE ROW PER SOURCE INSTRUMENT. This is the user's "not 20
+    // different regions in the list.. it should be one piano instrument with all samples assigned to
+    // it": FFX's WD bank carries names AND a layout, so the name branch below used to walk `programMap`
+    // - which is identity, one entry per articulation - and list 20 rows for one piano. The model already
+    // holds the grouping (one instrument per layout entry, in layout order), so its programs ARE the
+    // rows and no second derivation can disagree with the heading's count.
+    if (bankDeclaresInstrumentGroups()) {
+      programs.reserve(model_.instruments.size());
+      for (const akseq::config::Instrument& instrument : model_.instruments) {
+        programs.push_back(instrument.program);
+      }
+      return programs;
+    }
     // A PER-SONG MAP CANNOT DESCRIBE THE BANK, so the LIBRARY is the list. FF6 fills `programMap` from ONE
     // song's slot table (`$DC`'s operand is an SRCN and its meaning is per song), so walking the map showed the
     // 15 programs that song names and hid the other 56 of the bank's 71 samples -- the user's "the instrument
@@ -1135,9 +1180,14 @@ void InstrumentPanel::showInstrument(int row) {
   // articulation names, the list shows those; a field beside it still reading the FF7 catalogue would make
   // the two controls disagree about the instrument the user just clicked — the "still showing FF7's
   // instrument names" report, one control over.
+  //
+  // A DECLARED GROUPING IS THE ONE EXCEPTION: the row IS an instrument there, so its NAME is the source's
+  // instrument name ("WD 130 instrument 0"), not the name of the articulation its program happens to
+  // resolve to (region 0, which is one row of the key map below). The list row and this field would
+  // otherwise disagree about the very instrument that was just selected.
   {
     std::string shown = instrument.name;
-    if (bankCarriesNames()) {
+    if (bankCarriesNames() && !bankDeclaresInstrumentGroups()) {
       shown = displayedSampleName(bank_, bank_->articulationForProgram(instrument.program), shown);
     }
     name_->setText(QString::fromStdString(shown));

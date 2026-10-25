@@ -299,16 +299,16 @@ void sustainSuite(const fs::path& dir) {
   // what puts the tab in the effect pane beside Volume/Reverb and draws the ON/OFF envelope.
   {
     using akseq::edit::EffectKind;
-    int pedalEvents = 0;
+    int pedalModelEvents = 0;
     int lastPedalOperand = -1;
     for (const auto& event : zanarkand.value.sequence.tracks[1].events) {
       if (codec::akao::isSustainPedalEvent(event)) {
-        ++pedalEvents;
+        ++pedalModelEvents;
         lastPedalOperand = event.operand;
       }
     }
-    check(pedalEvents > 0, "102 track 1 carries the pedal as model events (got " +
-                               std::to_string(pedalEvents) + ")");
+    check(pedalModelEvents > 0, "102 track 1 carries the pedal as model events (got " +
+                               std::to_string(pedalModelEvents) + ")");
     const auto rack = akseq::edit::effectRack(zanarkand.value.sequence, 1, nullptr);
     bool sustainRowInUse = false;
     bool sustainRowOn = false;
@@ -327,11 +327,11 @@ void sustainSuite(const fs::path& dir) {
     for (const auto& lane : lanes) {
       if (lane.kind == EffectKind::Sustain) sustainPoints = static_cast<int>(lane.points.size());
     }
-    std::printf("  102 track 1 sustain: %d model events, lane points %d\n", pedalEvents,
+    std::printf("  102 track 1 sustain: %d model events, lane points %d\n", pedalModelEvents,
                 sustainPoints);
-    check(sustainPoints == pedalEvents,
+    check(sustainPoints == pedalModelEvents,
           "the Sustain lane draws exactly one point per model pedal event (" +
-              std::to_string(sustainPoints) + " vs " + std::to_string(pedalEvents) + ")");
+              std::to_string(sustainPoints) + " vs " + std::to_string(pedalModelEvents) + ")");
   }
 }
 
