@@ -1103,6 +1103,185 @@ int main() {
     }
   }
 
+  // ---- [8] the loop seam audit ----------------------------------------------------------------
+  // WHAT THIS CATCHES. A looped NDS wave is re-encoded as PSX ADPCM, and the SPU repeats between the
+  // articulation's loop address and the sample's end. Two defects live at that seam, and both are the
+  // "clicking/bad loops" class: (a) the encoder ZERO-PADS the final 28-sample block, and those zeros sit
+  // INSIDE the loop, so every wrap plays a burst of silence before jumping back into the material (the
+  // loop_alignment.h defect: "the loop must not fall off the value"); (b) the loop's length is not an
+  // exact number of source body periods, so the wrap lands out of phase and the pitch is folded into
+  // fineTuneCents instead of being right. The audit decodes every looped articulation through the real
+  // decoder and measures both, against the project's own yardstick (a seam step no worse than twice the
+  // body's median sample step).
+  std::printf("[8] loop seam audit: every looped articulation of a per-game song sample\n");
+  {
+    struct SeamStats {
+      int loopedRows = 0;
+      int zeroTailRows = 0;      // a decoded loop tail that ends in encoder padding zeros
+      int worstZeroTail = 0;
+      int seamYardstickRows = 0;  // wrap step > 2x the body's median step ...
+      double worstSeam = 0.0;
+      int seamDefectRows = 0;     // ... AND worse than the source's own wrap: a real transcode defect
+      std::string worstDefectWhere;
+      std::string worstYardstickWhere;
+      int foldRows = 0;           // a residual loop pitch fold (the loop length is not exact)
+      int worstFold = 0;
+      long long bodySamplesTotal = 0;
+      std::string worstZeroTailWhere;
+    };
+    const auto auditGame = [&](const GameCensus& census, SeamStats* out) {
+      const fs::path gameDir = dsDir / census.folder;
+      if (!fs::exists(gameDir)) return;
+      const std::vector<fs::path> songs = songsOf(gameDir);
+      if (songs.empty()) return;
+      std::vector<fs::path> pick;
+      const std::size_t stride = std::max<std::size_t>(1, songs.size() / 12);
+      for (std::size_t i = 0; i < songs.size() && pick.size() < 12; i += stride) {
+        pick.push_back(songs[i]);
+      }
+      for (const fs::path& path : pick) {
+        const LoadedSong song = loadSong(path);
+        if (!song.ok()) continue;
+        akseq::codec::nds::NdsSongSelection selection;
+        selection.overlayVma = song.overlayVma;
+        selection.overlay = song.overlay;
+        auto imported = akseq::codec::nds::importNds(song.image, song.loadVma, selection);
+        if (!imported.ok()) continue;
+        const auto& model = imported.value;
+        // The per-program loop facts, and the distinct sample extents (articulations share slots).
+        // NOTE the address law: `spuStart`/`spuLoop` are SPU addresses (bank base included); the byte
+        // range inside `bank.samples` is the address MINUS the base. Indexing the vector by the raw
+        // address reads 0x2000 bytes into the wrong slot - exactly the kind of check that "passes"
+        // while measuring garbage.
+        const std::uint32_t spuBase = model.bank.spuDest;
+        std::map<int, const akseq::codec::nds::NdsTranscodedSample*> facts;
+        for (const auto& sample : model.samples) {
+          if (sample.modelProgram >= 0) facts[sample.modelProgram] = &sample;
+        }
+        std::vector<std::pair<std::uint32_t, std::uint32_t>> slots;
+        for (const auto& articulation : model.bank.articulations) {
+          if (articulation.spuStart >= spuBase) {
+            slots.emplace_back(articulation.spuStart - spuBase, articulation.spuLoop - spuBase);
+          }
+        }
+        std::sort(slots.begin(), slots.end());
+        slots.erase(std::unique(slots.begin(), slots.end()), slots.end());
+        for (std::size_t program = 0; program < model.bank.articulations.size(); ++program) {
+          const auto& articulation = model.bank.articulations[program];
+          const auto factIt = facts.find(static_cast<int>(program));
+          if (factIt == facts.end() || !factIt->second->looped) continue;
+          if (articulation.spuStart < spuBase) continue;
+          const std::uint32_t start = articulation.spuStart - spuBase;
+          const std::uint32_t loop = articulation.spuLoop - spuBase;
+          if (loop < start || (loop - start) % 16 != 0) continue;
+          std::size_t extent = model.bank.samples.size();
+          for (const auto& [slotStart, slotLoop] : slots) {
+            if (slotStart > start) {
+              extent = std::min(extent, static_cast<std::size_t>(slotStart));
+              break;
+            }
+          }
+          if (extent <= start || extent - start < 16) continue;
+          const std::vector<std::int16_t> decoded = akseq::play::decodeSpuAdpcm(
+              std::span<const std::uint8_t>(model.bank.samples.data() + start, extent - start));
+          const std::size_t loopAt = static_cast<std::size_t>((loop - start) / 16) * 28;
+          if (decoded.size() < loopAt + 28) continue;
+          // (a) the trailing zero run: encoder padding that the loop plays on every wrap.
+          std::size_t zeroTail = 0;
+          while (zeroTail < decoded.size() && decoded[decoded.size() - 1 - zeroTail] == 0) ++zeroTail;
+          // (b) the seam step against the body's own median step (loop_alignment.h's yardstick).
+          const std::size_t bodySamples = decoded.size() - loopAt;
+          std::vector<int> steps;
+          steps.reserve(bodySamples - 1);
+          for (std::size_t i = loopAt; i + 1 < decoded.size(); ++i) {
+            steps.push_back(std::abs(static_cast<int>(decoded[i + 1]) - static_cast<int>(decoded[i])));
+          }
+          if (steps.empty()) continue;
+          std::nth_element(steps.begin(), steps.begin() + static_cast<std::ptrdiff_t>(steps.size() / 2),
+                           steps.end());
+          const int medianStep = std::max(1, steps[steps.size() / 2]);
+          const int seamStep = std::abs(static_cast<int>(decoded[loopAt]) -
+                                        static_cast<int>(decoded[decoded.size() - 1]));
+          const double ratio = static_cast<double>(seamStep) / static_cast<double>(medianStep);
+          const int fold = std::abs(factIt->second->loopPitchCorrectionCents);
+          // THE YARDSTICK AND ITS HONEST CEILING. The 2x-median-step bar is the project's loop standard,
+          // but a DS loop of an EVOLVING texture (strings with slow chorus, anything not strictly
+          // periodic) fails it in the SOURCE: the DS hardware itself wraps pcm[loop] after pcm[end-1]
+          // with whatever step that is. A row is a DEFECT only when the transcode's wrap is worse than
+          // the source's own wrap by more than the phase the block grid costs (the flat floor covers
+          // near-silent bodies, whose own steps are tiny).
+          const int sourceSeam = factIt->second->sourceSeamStep;
+          const int tolerance = std::max(1024, 4 * medianStep);
+          const bool overYardstick = ratio > 2.0;
+          const bool worseThanSource = seamStep > sourceSeam + tolerance;
+          const std::string where = std::string(census.folder) + " " + path.filename().string() +
+                                    " program " + std::to_string(program) + " (body " +
+                                    std::to_string(bodySamples) + " samples, seam " +
+                                    std::to_string(seamStep) + " vs source " +
+                                    std::to_string(sourceSeam) + ", median step " +
+                                    std::to_string(medianStep) + ")";
+          ++out->loopedRows;
+          out->bodySamplesTotal += static_cast<long long>(bodySamples);
+          if (zeroTail > 0) {
+            ++out->zeroTailRows;
+            if (static_cast<int>(zeroTail) > out->worstZeroTail) {
+              out->worstZeroTail = static_cast<int>(zeroTail);
+              out->worstZeroTailWhere = where;
+            }
+          }
+          if (overYardstick) {
+            ++out->seamYardstickRows;
+            if (ratio > out->worstSeam) {
+              out->worstSeam = ratio;
+              out->worstYardstickWhere = where + " ratio " + std::to_string(ratio);
+            }
+            if (worseThanSource) {
+              ++out->seamDefectRows;
+              if (out->worstDefectWhere.empty()) out->worstDefectWhere = where;
+            }
+          }
+          if (fold > 0) {
+            ++out->foldRows;
+            out->worstFold = std::max(out->worstFold, fold);
+          }
+        }
+      }
+    };
+    for (const GameCensus& census : kCensus) {
+      SeamStats stats;
+      auditGame(census, &stats);
+      const std::string game(census.folder);
+      std::printf("  %s: %d looped rows; zero-tail rows %d (worst %d); seam defects %d"
+                  " (worse than the source's own wrap; %d rows over the 2x yardstick the source itself"
+                  " fails, worst %.2fx); pitch-fold rows %d (worst %d cents); median body %.0f samples\n",
+                  game.c_str(), stats.loopedRows, stats.zeroTailRows, stats.worstZeroTail,
+                  stats.seamDefectRows, stats.seamYardstickRows, stats.worstSeam, stats.foldRows,
+                  stats.worstFold,
+                  stats.loopedRows > 0
+                      ? static_cast<double>(stats.bodySamplesTotal) / static_cast<double>(stats.loopedRows)
+                      : 0.0);
+      if (!stats.worstZeroTailWhere.empty()) {
+        std::printf("    worst zero tail: %s\n", stats.worstZeroTailWhere.c_str());
+      }
+      if (!stats.worstYardstickWhere.empty()) {
+        std::printf("    worst yardstick row: %s\n", stats.worstYardstickWhere.c_str());
+      }
+      if (!stats.worstDefectWhere.empty()) {
+        std::printf("    worst defect: %s\n", stats.worstDefectWhere.c_str());
+      }
+      check(stats.loopedRows > 0, game + ": the audit sample contains looped rows");
+      check(stats.zeroTailRows == 0,
+            game + ": no encoder zero-padding inside a loop tail (worst " +
+                std::to_string(stats.worstZeroTail) + " samples)");
+      check(stats.seamDefectRows == 0,
+            game + ": every loop wrap is no worse than the source's own wrap (worst defect: " +
+                (stats.worstDefectWhere.empty() ? std::string("none") : stats.worstDefectWhere) + ")");
+      check(stats.foldRows == 0,
+            game + ": no residual loop pitch fold (worst " + std::to_string(stats.worstFold) +
+                " cents)");
+    }
+  }
+
   std::printf("nds_import: %d passed, %d failed\n", g_passed, g_failed);
   return g_failed == 0 ? 0 : 1;
 }

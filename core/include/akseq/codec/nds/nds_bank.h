@@ -52,14 +52,19 @@
 // budget: resampling every wave to 44.1 kHz makes 6 of the 186 fixture songs exceed it, native-rate
 // storage makes all 186 fit (the biggest is FF3's `58 Ending Theme -2-`, 761,776 bytes resampled).
 //
-// THE LOOP. The PSX ADPCM repeat address is a 28-sample block. `encodeSpuAdpcm` floors the loop start to a
-// block (<=27 samples early: a phase shift, no pitch change) and pads the tail; the harm is that the LOOP
-// BODY then mismatches the ideal body, and a snapped loop is audibly out of tune (median 9.55/3.38/6.32
-// cents, max 1005 on CT). The fix, as `bank.md` measured it: repeat the loop body up to 4 times so
-// `body * n` lands nearest a 28-sample grid multiple, then fold the residual `1200*log2(ideal/encoded)`
-// into `fineTuneCents` — residual median 0.84/0.70/0.69 cents, max 43/10/11, at +496/423/578 KB total.
-// (`chooseLoopRepeats` in `core/src/play/akao_bank.cpp` is the same solver but file-static; the bank
-// builder keeps its own copy so this module stays a pure function of the archive.)
+// THE LOOP, ON THE PSX GRID EXACTLY. A PSX repeat address is a 28-sample block and the SPU repeats between
+// it and the sample's end, so an NDS loop transcodes two ways badly if the rate is kept: the block snap
+// detunes the loop (the first law's folded residual: median ~0.8, max 43 cents), and because an IMA wave's
+// sample count is 1 mod 8 the encoder's final-block ZERO PADDING is never empty - 3..27 zeros inside the
+// loop, played on every wrap (the "falls off the value" defect the SNES round's loop_alignment.h records).
+// The builder therefore SOLVES the storage rate per looped sample: R = sourceRate * 28k / (n*body) for
+// integers k,n (n <= 8, the loop stored as n whole body copies), which puts the loop's LENGTH exactly on
+// the block grid in exact source time (no pitch fold), keeps the tail material (the resampler pads with the
+// loop's own continuation), and leaves only the loop START's sub-block phase - minimised over the k window,
+// the same order of phase shift the block snap always cost. The solved rate stays within the band
+// 0.70..1.40x of the target (native rate by default; a fold via `rateTuningShift` preserves pitch, and the
+// corpus's median ~11k-sample bodies sit within half a percent of native). The ARAM downshift ladder
+// re-solves the same law at each smaller target, so the grid is exact at every budget step.
 //
 // PSG SYNTHESIS (4 songs across the three sets need it: CT `224 Battle With Magus` noise, FF3 50/56/59
 // tone+noise): a tone is a band-limited one-period pulse of `168` samples (six PSX blocks = 262.5 Hz at
@@ -131,8 +136,10 @@ struct NdsTranscodedSample {
   int encodedRateHz = 44100;
   int unityKey = 60;
   int fineTuneCents = 0;
-  int loopRepeats = 1;                 // how many times a short loop body was repeated onto the PSX grid
-  int loopPitchCorrectionCents = 0;    // the grid's pitch consequence, cancelled on the articulation
+  int loopRepeats = 1;                 // whole loop-body copies stored (the exact-grid solver's n; 1 is common)
+  int loopPitchCorrectionCents = 0;    // residual loop-length correction; 0 on the exact grid by construction
+  int sourceSeamStep = 0;              // the SOURCE's own wrap step |pcm[loop] - pcm[end-1]| (the DS's own loop)
+  int bodyMedianStep = 0;              // the source loop body's median sample-to-sample step (the yardstick)
   double snrDb = 0.0;                  // PSX encode round-trip SNR (100 = the project's silence convention)
   int psgDuty = -1;                    // PSG tone: the record's duty code (measured 0..7); -1 for other types
   std::string label;                   // "bank 0 program 12" / "drum 3 (key 38)" for the instrument pane

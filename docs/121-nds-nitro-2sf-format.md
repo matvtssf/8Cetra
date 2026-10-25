@@ -2505,3 +2505,65 @@ notes have a release tail that overlaps the next note on their own track, and ke
 often than one-voice-per-track does. The user's "hard cut" was the bank-envelope fallback (2) above, which
 is fixed; per-note channel emulation or track splitting to preserve source tails is a separate feature and
 is not claimed here.
+
+### 8.9 The loop transcode defect and the exact-grid law (follow-up, 2026-10-24)
+
+**The user's report:** "The DS importer seems to have some clicking and bad loops for its samples … I'm
+noticing it more in FF3 and FF4 than CT."
+
+**The defect, measured.** The original loop law (§5.5) repeated the loop body and folded the block-grid
+residual into `fineTuneCents`, but two things were wrong with what actually landed in the SPU:
+
+* **Encoder zero-padding INSIDE the loop.** `encodeSpuAdpcm` zero-pads the final 28-sample block, and the
+  native-rate path handed it unpadded PCM. An NDS IMA wave's geometry makes that padding never empty: the
+  predictor word counts, so the sample total is `1 + 8*(words-1)` — always `1 mod 8`, and `1 mod 8` can
+  never be `0 mod 28`. Every looped sample carried 3..27 zeros at the tail of its loop, played on every
+  wrap — the "falls off the value" defect `play/loop_alignment.h` records from the SNES round, re-introduced
+  on the DS path because the native-rate path bypasses `resamplePcm` (whose loop padding is the loop's own
+  continuation).
+* **A snapped loop start and a folded pitch.** The loop start was rounded to a block (up to ±14 samples of
+  phase at the wrap) and the loop's length was off the source's period by the snap + the tail padding,
+  "corrected" by detuning the note (median ~0.8, worst 66 cents on the corpus sample).
+
+The audit (`tests/nds_import.cpp` [8], added with this fix) decodes every looped articulation of a 12-song
+sample per game back through the real decoder. Measured BEFORE the fix, with the loop's own median sample
+step as the yardstick:
+
+| set | looped rows | zero-padding tails (worst) | wraps over 2x yardstick (worst) | pitch folds |
+|---|---|---|---|---|
+| CT | 138 | 40 (27 samples) | 122 (73.6x) | 97 (66 cents) |
+| FF3 | 151 | 44 (27 samples) | 123 (92.6x) | 107 (3 cents) |
+| FF4 | 189 | 49 (27 samples) | 144 (102.3x) | 133 (12 cents) |
+
+**The fix: the storage rate is SOLVED, not snapped.** A PSX repeat address is a 28-sample block and the SPU
+repeats between it and the sample's end, so the builder now picks `R = sourceRate * 28k / (n*body)` for
+integers k ≥ 1, n ≤ 8 (`solveLoopGrid` in `nds_bank.cpp`): the stored loop is exactly n whole body copies —
+its LENGTH is exact in source time (no pitch fold, by construction), its tail is material (the resampler's
+loop-aware reads and continuation padding), and the loop start's sub-block phase is minimised over the k
+window plus a PERIOD MENU (the loop may start whole measured periods later — inaudible on sustained
+material — which breaks the near-commensurate residue clusters the k window alone can freeze in). The
+rounding the grid cannot absorb lands in the attack, never inside the loop. The ARAM downshift ladder
+re-solves the same law at each smaller rate target, so the grid stays exact at every budget step, and the
+solved rate stays within ±40 % of the target (measured: within half a percent of native for the corpus's
+median ~10-13k-sample bodies). The byte leash keeps the copy count honest: extra copies may only refine
+the seam on bodies whose own bytes are small.
+
+**Why native rate could never work:** the loop start is `8*PNT - 7` (odd, the predictor word counts) and
+the body is a multiple of 8, so no whole number of body copies lands on the 28-sample grid at ρ = 1 — an
+exact-grid solution *requires* the small per-sample rate change, with pitch preserved by the storage-rate
+fold (`rateTuningShift`) the ARAM policy already used.
+
+**AFTER the fix** (same audit, same corpus sample): zero-padding tails 0, pitch folds 0, and every wrap is
+within the source's own seam step plus the block-grid tolerance on all three sets (the remaining >2x rows
+— 36/34/34 of CT/FF3/FF4 — are wraps the DS itself makes: looped bodies of evolving texture whose source
+`|pcm[loop] - pcm[end-1]|` fails the yardstick before any transcode). The per-row source seam and body
+median step are now carried on `NdsTranscodedSample` so the import report and future audits can grade
+against what the game itself does.
+`nds_import` gate: 163/163; the loop/bank test group: 12/12; isolated full-tree ctest 164/167 with the
+three failures attributed (ffx_import/ffx_export: the FFX round's in-flight work; playback_window: segfaults
+identically without this change in the isolated tree — environmental, not this diff).
+
+**One honest correction from the round:** the first version of the audit indexed `bank.samples` by the
+articulation's raw SPU address (base included) and measured the wrong slots — every early "defect" number
+in this section's drafts was garbage until the address law was fixed. The numbers above are from the
+corrected measurement, before and after.

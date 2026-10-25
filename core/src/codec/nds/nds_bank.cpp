@@ -73,10 +73,11 @@
 // THE TRANSCODE LAW
 // ============================================================================
 //
-// Per used source: decode -> repeat the loop body N times (so the PSX block grid's quantisation of the
-// loop's DURATION falls as 1/N; bank.md sec 4.4's measured law, `chooseLoopRepeats` in ak_bank.cpp) ->
-// resample to 44100 with loop-aware reads -> encode PSX ADPCM with the loop start rounded to the nearest
-// 28-sample block -> fold the remaining loop-length error into the articulation's `fineTuneCents`.
+// Per used source: decode -> put the loop on the PSX 28-sample block grid EXACTLY by solving the storage
+// rate (`solveLoopGrid`: R = sourceRate * 28k / (n*body), whole body copies, the seam's residual phase
+// minimised over the k window) -> resample to that rate with loop-aware reads so the encoded loop's tail
+// is the loop's own continuation, never encoder padding -> encode PSX ADPCM. The loop-length correction
+// is zero by construction; the storage-rate fold (`play::rateTuningShift`) carries the pitch.
 //
 // THE LOOP START IS THE BLOCK-SNAPPED ONE. `encodeSpuAdpcm` rounds a loop start DOWN to a block; this
 // module passes it the already-snapped block start so the articulation's `spuLoop` and the ADPCM data's
@@ -164,9 +165,6 @@ constexpr std::size_t kPsgToneBodySamples = 6 * kBlockSamples;
 constexpr std::size_t kPsgNoiseBodySamples = 1170 * kBlockSamples;
 // A hard bound on one bank's instrument table, so a corrupt u32 count cannot allocate unboundedly.
 constexpr std::uint32_t kMaxInstrumentsPerBank = 4096;
-// The loop-repeat search depth (bank.md sec 4.4's measured law: n <= 4 removes the pathological cases;
-// the byte cost of the table is reported by the build's diagnostics).
-constexpr int kMaxLoopRepeats = 4;
 // The DS ADPCM tables, verbatim from GBATEK's nocash description (the same table VGMTrans ships in
 // NDSInstrSet.h). Exact integers, not a formula: the table's published approximation is != the hardware's
 // first entries.
@@ -748,44 +746,197 @@ struct NdsSwar {
 // ===================================================================================================
 namespace {
 
-// How many times the loop body is repeated before encoding, and what that leaves. `errorCents` is the
-// n=1 (unextended) grid error in cents: the ARAM budget policy uses it to decide which loops most need
-// their body extended, so it is always the n=1 quantity rather than the chosen n's residual.
-struct LoopPlan {
-  int repeats = 1;
-  double errorCents = 0.0;
+// THE EXACT LOOP GRID. A PSX repeat address is a 28-sample block and the SPU repeats between it and the
+// sample's end, so two things must hold for a looped wave or the wrap is audible:
+//
+//   * the loop's LENGTH is a whole number of 28-sample blocks, AND a whole number of SOURCE body periods.
+//     If it is not, the pitch is folded into `fineTuneCents` (the old law: median ~0.8, max 43 cents) and
+//     the wrap lands out of phase once per loop - the "clicking" the loop_alignment.h header describes;
+//   * the loop's TAIL must be material, not the encoder's zero padding. `encodeSpuAdpcm` zero-pads the
+//     final block, and an NDS IMA wave's geometry (its total is 1 mod 8 samples: the predictor word
+//     counts) means that padding is NEVER empty - 3..27 zeros played inside the loop on every wrap,
+//     "falling off the value" in the SNES round's words.
+//
+// Both hold by construction when the storage rate is R = sourceRate * 28k / (n*B) for integers k >= 1 and
+// n >= 1 (B = the source loop body): the stored loop is then exactly n whole body copies, 28k output
+// samples in total, and the resampler pads with the loop's own continuation rather than silence. The
+// rounding the grid cannot absorb lands in the ATTACK region before the loop, never inside the loop: with
+// T_ext = T + (n-1)*B, outputLength = ceil(T_ext * rho) = rho*S + 28k exactly, so the loop start is
+// L = pad28(ceil(rho*S)) and the seam's only residual is the phase error L - rho*S in [0, 28) output
+// samples - a start the OLD law also had (its round() snapped by up to 14), but which the search below
+// now minimises over the k window.
+//
+// THE NDS GEOMETRY MAKES A NATIVE-RATE SOLUTION IMPOSSIBLE, which is why the rate is solved rather than
+// kept: the loop start is 8*PNT - 7 (odd) and the body is a multiple of 8, so no whole number of body
+// copies ever lands on the 28 grid at rho = 1 (28 | n*B needs 7 | n*LEN; even then the odd loop start
+// cannot be a block). The nearest in-band rho is |28k/(nB) - 1| <= 14/(nB) - under half a percent for the
+// corpus's median ~11k-sample bodies - and a sinc resample of that size is transparent; the pitch is
+// preserved exactly by the storage-rate fold (`rateTuningShift`), not by the old cents correction.
+//
+// WHY n > 1 EXISTS: a body too short for any k at n = 1 (28k/B overshoots the band) repeats the body
+// first - 28k/(nB) comes into band from n = 2..8. n > 1 is otherwise REFUSED BY THE BYTE LEASH below:
+// the k window already offers ~33 seam candidates at every n, so extra copies refine little and cost
+// (n-1) whole bodies; only a body whose own bytes are small may spend them.
+struct LoopGridPlan {
+  bool solved = false;
+  int copies = 1;                // n: whole body copies stored (1 = the source's own loop)
+  int loopBlocks = 0;            // k: the WHOLE stored loop's length in 28-sample blocks (28k samples)
+  double storageRateHz = 0.0;    // sourceRateHz * 28k / (n*B); the articulation is tuned for this
+  double ratio = 1.0;            // storageRateHz / sourceRateHz, == 28k / (n*B) exactly
+  std::size_t loopStartOut = 0;  // the planned loop start in output samples (a multiple of 28)
+  std::size_t outputSamples = 0; // the planned total, in output samples (a multiple of 28)
+  std::size_t startShiftSource = 0;  // q*p: the whole-period start shift the period menu chose
+  double seamPhaseSamples = 0.0; // the wrap's residual phase in SOURCE samples mod the period (report)
+  std::size_t bytes = 0;         // planned PSX-ADPCM bytes (one block of slack included, see below)
 };
 
-// The measured law of `scratch/nds/research/bank/probe7.py`, restated over this module's geometry: the
-// quantity placed on the PSX grid is the LOOP BODY's duration (`body * rateRatio * n` against the nearest
-// 28-sample multiple). The smallest n whose body lands within 2 cents wins, and only a body that will not
-// get there is extended; n=1 therefore keeps every loop that is already aligned (the research's measured
-// outcome: 258/489 CT, 423/650 FF4 looped samples unchanged, +7.5 %/+2.8 % bytes overall). Taking the
-// global minimum instead would extend a perfectly good sample 2-4x to shave a cent, and every note playing
-// it pays those bytes.
-[[nodiscard]] LoopPlan planLoopRepeats(std::size_t sourceLoop, std::size_t sourceCount,
-                                       double rateRatio) {
-  LoopPlan plan;
-  const std::size_t body = sourceCount > sourceLoop ? sourceCount - sourceLoop : 0;
-  if (body == 0 || !(rateRatio > 0.0)) return plan;
-  const auto centsFor = [&](int repeats) {
-    const double ideal = static_cast<double>(body) * rateRatio * static_cast<double>(repeats);
-    const double encoded = kBlockSamples * std::round(ideal / static_cast<double>(kBlockSamples));
-    if (!(encoded > 0.0)) return 0.0;
-    return 1200.0 * std::log2(ideal / encoded);
+constexpr int kLoopKWindow = 16;       // k candidates each side of the target: the seam-phase search
+constexpr int kLoopMaxCopies = 8;      // n cap: enough for an 8-sample body (8*8 = 64 -> k=2)
+constexpr double kLoopBandMin = 0.70;  // the storage-rate band, RELATIVE TO THE TARGET: outside it the
+constexpr double kLoopBandMax = 1.40;  // bandwidth or byte cost is worse than the defect it fixes
+constexpr double kLoopByteLeashX = 1.5;      // n > 1 may cost this multiple of the smallest n's bytes ...
+constexpr std::size_t kLoopByteLeashFlat = 2048;  // ... plus this many flat bytes (a small body's licence)
+constexpr std::size_t kLoopPeriodWindow = 16384;  // how much of the body the period measurement reads
+constexpr std::size_t kLoopPeriodMenuMax = 16;    // whole-period starts the menu offers per candidate
+
+[[nodiscard]] LoopGridPlan solveLoopGrid(std::size_t sourceTotal, std::size_t sourceLoop,
+                                         double sourceRateHz, double rateTargetHz,
+                                         std::size_t periodSource) {
+  LoopGridPlan plan;
+  if (sourceLoop >= sourceTotal || !(sourceRateHz > 0.0) || !(rateTargetHz > 0.0)) return plan;
+  const std::size_t body = sourceTotal - sourceLoop;  // B
+  if (body == 0) return plan;
+  const double target = rateTargetHz / sourceRateHz;
+  const double bandMin = target * kLoopBandMin;
+  const double bandMax = target * kLoopBandMax;
+  // THE PERIOD MENU. The loop may start at S + q*p for any whole period p of the body - the sustained
+  // material is phase-shifted, which is inaudible, and the extra freedom is what breaks the bad luck
+  // below. Without it the k window alone can freeze: the residues pad28(ceil(rho*S)) - rho*S step by
+  // 28S/B mod 28 as k moves, and when that step is near-commensurate with 28 (measured on the corpus:
+  // 28*6385/19176 mod 28 = 9.32, three steps of which is 27.96) every candidate sits in one of three
+  // clusters and the best seam is a third of a block however wide the window. With the menu, q moves the
+  // start by whole periods and the residues re-scatter.
+  const std::size_t periodsPerBody = periodSource > 0 ? body / periodSource : 1;
+  const std::size_t menuMax =
+      periodSource > 0 ? std::min(periodsPerBody, kLoopPeriodMenuMax) : 0;
+
+  // Integer-exact loop-start arithmetic: rho*S' = (28k*S')/(nB), so q/r are exact and ceil never rounds a
+  // whole number up. pad28(ceil(rho*S')) - rho*S' is the seam phase delta, in output samples.
+  const auto startBlockOf = [&](std::int64_t k, std::int64_t n, std::int64_t startShifted) {
+    const std::int64_t denom = n * static_cast<std::int64_t>(body);
+    const std::int64_t scaled = k * startShifted * 28;
+    const std::int64_t q = scaled / denom;
+    const std::int64_t r = scaled % denom;
+    const std::int64_t ceiled = q + (r > 0 ? 1 : 0);
+    const std::int64_t blocks = (ceiled + 27) / 28;  // pad28(ceil(rho*S')) / 28
+    return std::pair<std::int64_t, std::int64_t>{blocks, blocks * 28 * denom - scaled};
+    // first: the loop start in BLOCKS; second: (L - rho*S') * (nB), exact
   };
-  plan.errorCents = centsFor(1);
-  double best = std::fabs(plan.errorCents);
-  for (int repeats = 1; repeats <= kMaxLoopRepeats; ++repeats) {
-    const double cents = centsFor(repeats);
-    if (std::fabs(cents) < best) {
-      best = std::fabs(cents);
-      plan.repeats = repeats;
+
+  struct Candidate {
+    int n = 1;
+    std::int64_t k = 1;
+    std::size_t startShift = 0;  // q*p: the whole-period start shift the menu chose
+    double seam = 0.0;           // the wrap's phase error, in OUTPUT samples (menu-scored, see below)
+    double drift = 0.0;
+    std::uint64_t bytes = 0;
+  };
+  std::vector<Candidate> candidates;
+  std::size_t smallestN = kLoopMaxCopies + 1;
+  std::uint64_t smallestNBytes = ~0ull;
+  for (std::int64_t n = 1; n <= kLoopMaxCopies; ++n) {
+    const double nb = static_cast<double>(n) * static_cast<double>(body);
+    const std::int64_t kNom =
+        std::max<std::int64_t>(1, static_cast<std::int64_t>(std::llround(target * nb / 28.0)));
+    for (std::int64_t k = std::max<std::int64_t>(1, kNom - kLoopKWindow);
+         k <= kNom + kLoopKWindow; ++k) {
+      const double ratio = 28.0 * static_cast<double>(k) / nb;
+      if (ratio < bandMin || ratio > bandMax) continue;
+      // Keep the solved rate near the caller's target: the ARAM budget is planned at the target, and a
+      // drift bigger than the k grid's own granularity would silently unbalance it.
+      const double granularity = 28.0 / nb;
+      if (std::fabs(ratio - target) > 17.0 * granularity) continue;
+      for (std::size_t menu = 0; menu <= menuMax; ++menu) {
+        const std::int64_t startShifted = static_cast<std::int64_t>(sourceLoop) +
+                                          static_cast<std::int64_t>(menu) *
+                                              static_cast<std::int64_t>(periodSource);
+        const auto [startBlocks, seamScaled] = startBlockOf(k, n, startShifted);
+        if (startBlocks < 1) continue;  // no attack left: the loop would eat the whole sample
+        const double seamOut =
+            static_cast<double>(seamScaled) / nb;  // L - rho*S', in output samples, in [0, 28)
+        // SCORE IN SOURCE SAMPLES MODULO THE PERIOD, which is what the ear hears: an error of exactly p
+        // (or 2p, ...) is a whole period off and wraps seamlessly. With no measured period the output
+        // sample error stands in for it.
+        double seam = seamOut / ratio;
+        if (periodSource > 0) {
+          const double f = std::fmod(seam, static_cast<double>(periodSource));
+          seam = std::min(f, static_cast<double>(periodSource) - f);
+        }
+        const std::uint64_t bytes =
+            static_cast<std::uint64_t>(startBlocks + k) * kBlockBytes;  // pad28(ceil(rho*T_ext)) = L + 28k
+        candidates.push_back({static_cast<int>(n), k, menu * periodSource, seam,
+                              std::fabs(ratio - target), bytes});
+        if (static_cast<std::size_t>(n) < smallestN) {
+          smallestN = static_cast<std::size_t>(n);
+          smallestNBytes = bytes;
+          for (Candidate& seen : candidates) {
+            if (seen.n == static_cast<int>(n)) smallestNBytes = std::min(smallestNBytes, seen.bytes);
+          }
+        }
+        if (menuMax == 0) break;
+      }
     }
-    if (std::fabs(cents) <= 2.0) {
-      plan.repeats = repeats;
-      break;
+  }
+  // THE BYTE LEASH: candidates may spend at most smallestN's cheapest bytes x 1.5 + 2 KiB on refining
+  // the seam with extra copies, so a long body never trades kilobytes for a phase residual while a tiny
+  // body (a 56-sample wavetable loop) still may.
+  const std::uint64_t leash = smallestNBytes == ~0ull
+                                  ? ~0ull
+                                  : static_cast<std::uint64_t>(
+                                        static_cast<double>(smallestNBytes) * kLoopByteLeashX) +
+                                        kLoopByteLeashFlat;
+  double bestSeam = 1e30;
+  double bestDrift = 1e30;
+  std::uint64_t bestBytes = ~0ull;
+  int bestN = kLoopMaxCopies + 1;
+  std::int64_t bestK = 0;
+  std::size_t bestShift = 0;
+  std::int64_t bestStartBlocks = 0;
+  for (const Candidate& candidate : candidates) {
+    if (candidate.bytes > leash) continue;
+    if (candidate.seam < bestSeam - 1e-9 ||
+        (std::fabs(candidate.seam - bestSeam) <= 1e-9 &&
+         (candidate.drift < bestDrift - 1e-12 ||
+          (std::fabs(candidate.drift - bestDrift) <= 1e-12 &&
+           (candidate.bytes < bestBytes ||
+            (candidate.bytes == bestBytes && candidate.n < bestN)))))) {
+      bestSeam = candidate.seam;
+      bestDrift = candidate.drift;
+      bestBytes = candidate.bytes;
+      bestN = candidate.n;
+      bestK = candidate.k;
+      bestShift = candidate.startShift;
+      bestStartBlocks = startBlockOf(candidate.k, candidate.n,
+                                     static_cast<std::int64_t>(sourceLoop) +
+                                         static_cast<std::int64_t>(candidate.startShift))
+                           .first;
     }
+  }
+  if (bestN <= kLoopMaxCopies) {
+    const double nb = static_cast<double>(bestN) * static_cast<double>(body);
+    plan.solved = true;
+    plan.copies = bestN;
+    plan.loopBlocks = static_cast<int>(bestK);
+    plan.ratio = 28.0 * static_cast<double>(bestK) / nb;
+    plan.storageRateHz = sourceRateHz * plan.ratio;
+    plan.loopStartOut = static_cast<std::size_t>(bestStartBlocks * 28);
+    plan.outputSamples = static_cast<std::size_t>(bestStartBlocks + bestK) * kBlockSamples;
+    plan.seamPhaseSamples = bestSeam;
+    plan.startShiftSource = bestShift;
+    // ONE BLOCK OF SLACK on the planned bytes: `resamplePcm`'s double ceil can round an exactly-whole
+    // output length up by one sample where the integer-exact model says it is aligned, so the honest
+    // ARAM accounting keeps a block in hand rather than trusting the last ulp.
+    plan.bytes = static_cast<std::size_t>(bestBytes + kBlockBytes);
   }
   return plan;
 }
@@ -799,6 +950,8 @@ struct EncodedRow {
   bool looped = false;
   int loopRepeats = 1;
   int loopPitchCorrectionCents = 0;
+  int sourceSeamStep = 0;   // |pcm[loop] - pcm[end-1]|: the wrap the DS itself plays (report/audit)
+  int bodyMedianStep = 0;   // the source body's median sample step, the seam yardstick's denominator
   double snrDb = 100.0;
   std::uint32_t sourcePcmSamples = 0;
   int encodedRateHz = chip::spu::kSpuNativeRate;
@@ -829,20 +982,24 @@ struct EncodedRow {
 //
 // `pcm` is the decoded PCM at `sourceRateHz`. `sourceLoop` is the loop start in those samples (ignored
 // for a one-shot). `nativeKey` is the region's Note byte, the key at which the wave plays at sourceRate.
-// `storageRateHz` is the rate the produced PSX-ADPCM bytes are meant to be played at; the difference from
-// `sourceRateHz` is folded into unity key/fine tune (the FF6 builder's law), so a caller can either keep
-// the DS rate (native storage), resample to the SPU's 44100 Hz, or - since this build enforces the ARAM
-// window - store at a FRACTION of the native rate and lose only bandwidth, never pitch. `repeats` is the
-// loop-body repeat count the ARAM budget policy assigned to this slot (1 = the source's own loop).
+// `storageRateTargetHz` is the rate POLICY the bytes are wanted at (the DS's own rate by default, the
+// SPU's 44100 Hz under `resampleTo44100`, or a fraction of the native rate when the ARAM window forces
+// it): for a looped source the EXACT-GRID SOLVER picks the storage rate nearest that target which puts
+// the loop on the PSX block grid with whole body copies (`solveLoopGrid` above), so the loop's length is
+// exact in time, its tail is the loop's own continuation rather than encoder zeros, and the pitch fold
+// is zero. `periodSource` is the loop body's measured waveform period (0 when aperiodic): the solver's
+// period menu may start the stored loop whole periods later than the source's own loop point - the same
+// sustained material, phase-shifted inaudibly - to land the wrap's phase on the block grid.
+// A one-shot is stored at the target rate itself.
 [[nodiscard]] EncodedRow encodeSource(const std::vector<std::int16_t>& pcm, double sourceRateHz,
                                       std::size_t sourceLoop, bool looped, int nativeKey,
-                                      double storageRateHz, int repeats) {
+                                      double storageRateTargetHz, std::size_t periodSource) {
   EncodedRow out;
   if (pcm.empty()) {
     out.error = "the source decoded to no PCM";
     return out;
   }
-  if (!(sourceRateHz > 0.0) || !(storageRateHz > 0.0)) {
+  if (!(sourceRateHz > 0.0) || !(storageRateTargetHz > 0.0)) {
     out.error = "the source has no usable rate";
     return out;
   }
@@ -851,37 +1008,54 @@ struct EncodedRow {
                 std::to_string(pcm.size()) + "-sample source";
     return out;
   }
-  const int bodyRepeats = std::max(1, repeats);
-  const double ratio = storageRateHz / sourceRateHz;
-  const bool needsResample = std::fabs(ratio - 1.0) > 1e-9;
 
-  // 1. The loop body is repeated before encoding: a PSX repeat address is a whole number of 28-sample
-  //    blocks, and repeating the (periodic) body first shrinks the grid's pitch error as 1/N. The loop's
-  //    START is untouched; only its body is lengthened, so the sustained waveform is unchanged.
+  const LoopGridPlan grid =
+      looped ? solveLoopGrid(pcm.size(), sourceLoop, sourceRateHz, storageRateTargetHz, periodSource)
+             : LoopGridPlan{};
+  if (looped && !grid.solved) {
+    // No in-band grid solution (a body so short that even 8 copies cannot reach the band, at a target
+    // rate the band excludes). Refuse rather than ship a loop that clicks: the corpus has none.
+    out.error = "no exact-grid storage rate in [" +
+                std::to_string(static_cast<int>(kLoopBandMin * 100)) + "%..+" +
+                std::to_string(static_cast<int>(kLoopBandMax * 100)) + "% of the target rate for a " +
+                std::to_string(pcm.size() - sourceLoop) + "-sample loop body at target rate " +
+                std::to_string(static_cast<int>(storageRateTargetHz)) + " Hz";
+    return out;
+  }
+
+  // 1. Build the stored material: the attack up to the (possibly period-shifted) loop start, then n
+  //    whole body copies TILED with the shift - the stored loop replays the DS's own looping of the
+  //    body, phase-shifted by whole periods, so the wrap seam is the source's own seam plus only the
+  //    block-grid residue the solver minimised. A one-copy unshifted plan is the source itself.
+  const std::size_t body = looped ? pcm.size() - sourceLoop : 0;
+  const std::size_t storeLoop = looped ? sourceLoop + grid.startShiftSource : 0;
   std::vector<std::int16_t> extended;
   std::span<const std::int16_t> encodePcm(pcm);
-  std::size_t encodeLoop = sourceLoop;
   out.sourcePcmSamples = static_cast<std::uint32_t>(pcm.size());
-  out.loopRepeats = bodyRepeats;
-  if (looped && bodyRepeats > 1) {
-    extended.assign(pcm.begin(), pcm.end());
-    const std::size_t body = pcm.size() - sourceLoop;
-    extended.reserve(pcm.size() + body * static_cast<std::size_t>(bodyRepeats - 1));
-    for (int copy = 1; copy < bodyRepeats; ++copy) {
-      extended.insert(extended.end(), pcm.begin() + static_cast<std::ptrdiff_t>(sourceLoop),
-                      pcm.end());
+  out.loopRepeats = grid.solved ? grid.copies : 1;
+  if (looped && (grid.copies > 1 || grid.startShiftSource > 0)) {
+    extended.assign(pcm.begin(), pcm.begin() + static_cast<std::ptrdiff_t>(storeLoop));
+    const std::size_t loopSamples = body * static_cast<std::size_t>(grid.copies);
+    extended.reserve(storeLoop + loopSamples);
+    for (std::size_t i = 0; i < loopSamples; ++i) {
+      const std::size_t phase = (grid.startShiftSource + i) % body;
+      extended.push_back(pcm[sourceLoop + phase]);
     }
     encodePcm = extended;
   }
 
-  // 2. Resample to the storage rate (loop-aware reads wrap inside the loop so the seam is continuous), or
-  //    keep the native samples when the storage rate IS the source rate. `resamplePcm` pads the output to a
-  //    whole block; the native path lets the encoder pad.
+  // 2. Resample to the storage rate. `resamplePcm`'s reads wrap inside the loop and its tail padding is
+  //    the loop's own continuation, never silence - that is what keeps the encoded loop's tail material.
+  //    A one-shot at its own rate skips the filter (the encoder's zero pad sits after the end, where
+  //    silence is what the release plays anyway).
+  const double storageRateHz = grid.solved ? grid.storageRateHz : storageRateTargetHz;
+  const double ratio = storageRateHz / sourceRateHz;
+  const bool needsResample = std::fabs(ratio - 1.0) > 1e-9;
   std::vector<std::int16_t> resampled;
   std::span<const std::int16_t> encodedInput;
-  if (needsResample) {
+  if (needsResample || grid.solved) {
     resampled = play::resamplePcm(encodePcm, sourceRateHz, storageRateHz,
-                                  looped ? static_cast<std::int64_t>(encodeLoop) : -1, looped);
+                                  looped ? static_cast<std::int64_t>(storeLoop) : -1, looped);
     if (resampled.empty()) {
       out.error = "the resampler produced no output";
       return out;
@@ -893,43 +1067,33 @@ struct EncodedRow {
   }
   out.encodedRateHz = static_cast<int>(std::lround(storageRateHz));
 
-  // 3. The loop start on the PSX grid: the encoder rounds DOWN to a block, so pass the already-snapped
-  //    block start; the articulation's `spuLoop` is then that same address, and no split can disagree.
-  //
-  //    THE ENCODED LENGTH IS THE PADDED ONE. `resamplePcm` already pads to a whole block, but the native
-  //    path hands `encodeSpuAdpcm` the raw PCM and THE ENCODER pads it - so the loop body's true encoded
-  //    duration is measured against the padded total, never against the unpadded vector.
-  const std::size_t paddedTotalSamples =
-      ((resampled.size() + kBlockSamples - 1) / kBlockSamples) * kBlockSamples;
+  // 3. The loop start: the solver's geometry puts it at `outputSamples - 28*k` (the WHOLE stored loop is
+  //    28k samples - n copies of the body at ratio 28k/(nB)); take it from the ACTUAL resampled length
+  //    (whose double ceil can differ from the integer-exact model by one block) and verify it is the
+  //    planned block, on the grid, and not into the attack by more than the model says.
+  const std::size_t paddedTotalSamples = resampled.size();  // resamplePcm pads to a whole block
   std::size_t loopBlock = 0;
   std::size_t actualBody = 0;
   double idealBody = 0.0;
   if (looped) {
-    const std::size_t totalBlocks = paddedTotalSamples / kBlockSamples;
-    if (totalBlocks == 0) {
-      out.error = "the encoded input is shorter than one PSX block";
+    const std::size_t loopSamples = static_cast<std::size_t>(grid.loopBlocks) * kBlockSamples;
+    if (paddedTotalSamples < loopSamples + kBlockSamples) {
+      out.error = "the encoded input is shorter than its planned loop";
       return out;
     }
-    const std::size_t body = encodePcm.size() > encodeLoop ? encodePcm.size() - encodeLoop : 0;
-    idealBody = static_cast<double>(body) * ratio;
-    // THE LOOP ADDRESS IS CHOSEN SO THE LOOP'S LENGTH IS RIGHT, not so its start is nearest the source
-    // loop point. A PSX repeat address is a block address, so the encoded loop length is
-    // `paddedTotal - startBlock*28`; putting the start at the block nearest the SOURCE loop point instead
-    // would be wrong by the tail padding (up to 27 samples) as well as the snap, and on the corpus's tiny
-    // wavetable loops (a 56-sample body is two blocks) that turned a perfect 2-block loop into 3 blocks,
-    // 702 cents flat. Targeting the length costs only a PHASE shift of the loop start (bank.md: "a phase
-    // shift, no pitch change") and is what makes the folded residual small.
-    const double idealStart =
-        static_cast<double>(paddedTotalSamples) - idealBody;
-    auto startBlock = static_cast<std::size_t>(
-        std::llround(std::max(0.0, idealStart) / static_cast<double>(kBlockSamples)));
-    if (startBlock >= totalBlocks) startBlock = totalBlocks - 1;
-    loopBlock = startBlock;
-    actualBody = paddedTotalSamples - loopBlock * kBlockSamples;
-    if (actualBody == 0) {
-      out.error = "the snapped loop leaves no loop body";
+    const std::size_t loopStart = paddedTotalSamples - loopSamples;
+    if (loopStart % kBlockSamples != 0 || loopStart + kBlockSamples > paddedTotalSamples) {
+      out.error = "the resampler left the loop start off the block grid";
       return out;
     }
+    if (loopStart > grid.loopStartOut + kBlockSamples) {
+      out.error = "the resampler's output is " + std::to_string(loopStart - grid.loopStartOut) +
+                  " samples longer than the exact-grid plan";
+      return out;
+    }
+    loopBlock = loopStart / kBlockSamples;
+    actualBody = paddedTotalSamples - loopStart;
+    idealBody = static_cast<double>(body) * ratio * static_cast<double>(grid.copies);
   }
 
   const play::AdpcmStream encoded = play::encodeSpuAdpcm(
@@ -951,12 +1115,29 @@ struct EncodedRow {
   out.looped = looped;
   out.loopBlock = loopBlock;
 
-  // 4. The residual loop-length error, folded into `fineTuneCents` so the note sounds at the wave's
-  //    recorded pitch. A looped tone's pitch is periods / loop duration, so a loop that came out long
-  //    plays flat by exactly this many cents (the FF4 builder's `loopPitchCorrectionCents` law).
-  if (looped && idealBody > 0.0) {
-    const double cents = 1200.0 * std::log2(idealBody / static_cast<double>(actualBody));
-    out.loopPitchCorrectionCents = -static_cast<int>(std::llround(cents));
+  // 4. The residual loop-length error, folded into `fineTuneCents`. On the exact grid this is zero by
+  //    construction (the loop is n whole body copies); the formula stays so a future plan shape that is
+  //    not exact would report its pitch consequence instead of hiding it. The SOURCE's own wrap step and
+  //    the body's median step are recorded beside it: a DS loop of an evolving texture wraps with a step
+  //    many times the body's median, and the transcode must not be blamed (nor graded) against a
+  //    yardstick the source itself fails - the audit compares the two.
+  if (looped) {
+    if (idealBody > 0.0) {
+      const double cents = 1200.0 * std::log2(idealBody / static_cast<double>(actualBody));
+      out.loopPitchCorrectionCents = -static_cast<int>(std::llround(cents));
+    }
+    out.sourceSeamStep = std::abs(static_cast<int>(pcm[sourceLoop]) -
+                                  static_cast<int>(pcm[pcm.size() - 1]));
+    std::vector<int> steps;
+    steps.reserve(pcm.size() - sourceLoop - 1);
+    for (std::size_t i = sourceLoop; i + 1 < pcm.size(); ++i) {
+      steps.push_back(std::abs(static_cast<int>(pcm[i + 1]) - static_cast<int>(pcm[i])));
+    }
+    if (!steps.empty()) {
+      std::nth_element(steps.begin(), steps.begin() + static_cast<std::ptrdiff_t>(steps.size() / 2),
+                       steps.end());
+      out.bodyMedianStep = steps[steps.size() / 2];
+    }
   }
 
   // 5. THE STORAGE-RATE FOLD, for every rate the bytes are not stored at 44100 Hz: a row stored at S
@@ -1184,17 +1365,17 @@ struct ArticulationFacts {
 // ===================================================================================================
 //
 // The SPU's 512 KiB sample RAM must hold this song's bank plus its 0x2000-byte base, and four fixture
-// songs' native-rate flat sizes (one copy per source, no loop repeats) came close enough to the window
-// that a policy is needed. The policy works on ANALYTIC sizes so no sample is encoded twice:
+// songs' native-rate flat sizes came close enough to the window that a policy is needed. The policy works
+// on ANALYTIC sizes so no sample is encoded twice:
 //
-//   * every slot's size at repeats 1..4 is `ceil(ceil(total*storageRate/sourceRate)/28)*16` bytes
-//     (`encodedBytesFor`), where `total` is the source extended by (repeats-1) loop bodies;
-//   * if the FLAT total (repeats 1) does not fit, the song's storage rate is downshifted by the largest
-//     factor from {3/4, 1/2, 3/8, 1/4} whose flat total fits. The rate difference is folded into
-//     unityKey/fineTuneCents by `encodeSource`, so pitch is preserved and only bandwidth drops;
-//   * the remaining headroom is then spent on loop-body repeats, in deterministic order: the largest n=1
-//     grid error first (the loops whose pitch most needs the extension), ties by first use. Each slot is
-//     upgraded to the largest repeat count from the probe7 plan it can afford.
+//   * a looped wave slot's size is the EXACT-GRID solution's bytes (`solveLoopGrid` at the slot's rate
+//     target, one block of slack in hand for the resampler's double ceil) - the same pure function
+//     `encodeSource` runs, so plan and encode cannot disagree;
+//   * every other slot's size is the pad-to-block law `ceil(ceil(total*storageRate/sourceRate)/28)*16`;
+//   * if the FLAT total does not fit, the song's rate TARGET is downshifted by the largest factor from
+//     {3/4, 1/2, 3/8, 1/4} whose total fits; the solver re-solves each loop at the new target, so the
+//     grid stays exact at every step. The rate difference is folded into unityKey/fineTuneCents, so pitch
+//     is preserved and only bandwidth drops.
 //
 // A caller that wants the exact transcription (and accepts an over-budget section) sets
 // `NdsBankOptions::fitAram = false`; the policy is then skipped and `fitsAram` reports the truth.
@@ -1206,34 +1387,31 @@ struct SlotPlan {
   detail::NdsWave wave{};
   int duty = -1;
   double sourceRateHz = 0.0;
-  double baseStorageRateHz = 0.0;  // the storage rate before any ARAM downshift
-  double storageRateHz = 0.0;
+  double baseStorageRateHz = 0.0;  // the storage rate target before any ARAM downshift
+  double storageRateHz = 0.0;      // the CURRENT target (base x the downshift factor)
   std::size_t sourceSamples = 0;
   std::size_t loopStart = 0;
   std::size_t body = 0;  // sourceSamples - loopStart for a looped source
   bool looped = false;
   int nativeKey = 60;
   int sourceType = 0;
-  int repeats = 1;          // the budget's chosen repeat count
-  int desiredRepeats = 1;   // the probe7 plan's repeat count (the target)
-  double errorCents = 0.0;  // the n=1 grid error, used to order the repeat budget
-  int order = 0;            // first-use index, deterministic tie-break
-  std::array<std::size_t, 5> sizeFor{};  // encoded bytes at repeats 1..4
+  std::size_t period = 0;     // the loop body's measured waveform period (0 = aperiodic/unknown)
+  int order = 0;              // first-use index, deterministic tie-break
+  std::size_t plannedBytes = 0;  // encoded bytes `encodeSource` will produce at the current target
 };
 
-// The source's length after `repeats` body copies are appended.
-[[nodiscard]] std::size_t extendedSamples(const SlotPlan& plan, int repeats) noexcept {
-  if (!plan.looped || plan.body == 0) return plan.sourceSamples;
-  return plan.sourceSamples + plan.body * static_cast<std::size_t>(repeats - 1);
-}
-
-// The PSX-ADPCM bytes `encodeSource` will produce for this plan at `repeats`.
-[[nodiscard]] std::size_t encodedBytesFor(const SlotPlan& plan, int repeats) noexcept {
-  const std::size_t total = extendedSamples(plan, repeats);
-  const double ratio = plan.storageRateHz / plan.sourceRateHz;
-  const double outputLength = std::ceil(static_cast<double>(total) * ratio);
-  const double blocks =
-      std::ceil(outputLength / static_cast<double>(kBlockSamples));
+// Re-solve a slot's plan at the CURRENT rate target: the exact-grid bytes for a looped wave (the solver
+// and `encodeSource` are the same pure function of (total, loop, rates, period), so the plan and the
+// encode cannot disagree), the pad-to-block law for everything else.
+[[nodiscard]] std::size_t encodedBytesFor(const SlotPlan& plan) noexcept {
+  if (plan.looped && plan.body > 0) {
+    const LoopGridPlan grid = solveLoopGrid(plan.sourceSamples, plan.loopStart, plan.sourceRateHz,
+                                            plan.storageRateHz, plan.period);
+    if (grid.solved) return grid.bytes;
+  }
+  const double ratio = plan.sourceRateHz > 0.0 ? plan.storageRateHz / plan.sourceRateHz : 1.0;
+  const double outputLength = std::ceil(static_cast<double>(plan.sourceSamples) * ratio);
+  const double blocks = std::ceil(outputLength / static_cast<double>(kBlockSamples));
   return static_cast<std::size_t>(blocks) * kBlockBytes;
 }
 
@@ -1584,6 +1762,20 @@ Result<NdsBankBuild> buildNdsBank(const Sdat& sdat, std::span<const NdsProgramUs
     SlotPlan candidate = planFromUse(resolved[u]);
     candidate.key = sampleIdentity(resolved[u]);
     if (planIndexBySample.find(candidate.key) != planIndexBySample.end()) continue;
+    // THE LOOP PERIOD, measured once per distinct sample: the exact-grid solver's period menu needs it,
+    // and the encode re-runs the same solver with the same measured value, so plan and encode cannot
+    // disagree. The measurement reads at most kLoopPeriodWindow samples of the body - the period is a
+    // stationary property of the sustain, and the cap keeps the corpus test's runtime bounded.
+    if (candidate.kind == SlotKind::wave && candidate.looped && candidate.body > 0) {
+      const auto swarBytes = sdat.waveArchiveFile(resolved[u].waveArchiveRecord);
+      const std::vector<std::int16_t> pcm = detail::decodeWave(swarBytes, candidate.wave);
+      if (pcm.size() > candidate.loopStart) {
+        const std::size_t window =
+            std::min(candidate.body, kLoopPeriodWindow);
+        candidate.period = play::measureLoopPeriodSource(
+            std::span<const std::int16_t>(pcm.data() + candidate.loopStart, window));
+      }
+    }
     candidate.order = static_cast<int>(slotPlans.size());
     planIndexBySample.emplace(candidate.key, static_cast<int>(slotPlans.size()));
     slotPlans.push_back(candidate);
@@ -1595,8 +1787,8 @@ Result<NdsBankBuild> buildNdsBank(const Sdat& sdat, std::span<const NdsProgramUs
       // block at 44100 Hz, so there is no DS rate to scale for them; they keep their construction.
       plan.storageRateHz = plan.kind == SlotKind::wave ? plan.baseStorageRateHz * scale
                                                        : plan.sourceRateHz;
-      plan.sizeFor[1] = encodedBytesFor(plan, 1);
-      total += plan.sizeFor[1];
+      plan.plannedBytes = encodedBytesFor(plan);
+      total += plan.plannedBytes;
     }
     return total;
   };
@@ -1615,46 +1807,10 @@ Result<NdsBankBuild> buildNdsBank(const Sdat& sdat, std::span<const NdsProgramUs
     }
     aramPolicyExhausted = !fitted;
   }
-  for (SlotPlan& plan : slotPlans) {
-    if (plan.kind == SlotKind::wave) {
-      const LoopPlan repeats = planLoopRepeats(
-          plan.loopStart, plan.sourceSamples, plan.storageRateHz / plan.sourceRateHz);
-      plan.desiredRepeats = repeats.repeats;
-      plan.errorCents = repeats.errorCents;
-    } else {
-      plan.desiredRepeats = 1;
-      plan.errorCents = 0.0;
-    }
-    for (int repeats = 2; repeats <= kMaxLoopRepeats; ++repeats) {
-      plan.sizeFor[static_cast<std::size_t>(repeats)] = encodedBytesFor(plan, repeats);
-    }
-  }
-  std::size_t aramUsedBytes = aramFlatBytes;
-  std::size_t aramHeadroom =
-      options.fitAram
-          ? (aramUsableBytes > aramUsedBytes ? aramUsableBytes - aramUsedBytes : 0)
-          : std::numeric_limits<std::size_t>::max();
-  std::vector<std::size_t> aramOrder(slotPlans.size());
-  for (std::size_t i = 0; i < aramOrder.size(); ++i) aramOrder[i] = i;
-  std::stable_sort(aramOrder.begin(), aramOrder.end(),
-                   [&slotPlans](std::size_t a, std::size_t b) {
-                     return std::fabs(slotPlans[a].errorCents) >
-                            std::fabs(slotPlans[b].errorCents);
-                   });
-  for (const std::size_t index : aramOrder) {
-    SlotPlan& plan = slotPlans[index];
-    for (int repeats = plan.desiredRepeats; repeats >= 2; --repeats) {
-      const std::size_t delta =
-          plan.sizeFor[static_cast<std::size_t>(repeats)] - plan.sizeFor[1];
-      if (delta <= aramHeadroom) {
-        plan.repeats = repeats;
-        aramHeadroom -= delta;
-        aramUsedBytes += delta;
-        break;
-      }
-    }
-  }
-  const std::size_t aramPlannedBytes = aramUsedBytes;
+  // The loop's whole-grid law replaced the old headroom spending on body repeats: the exact-grid solver
+  // already picks the smallest copy count whose rate lands in band, so the bytes the plan quotes are the
+  // bytes the encode produces and there is nothing left to trade headroom for.
+  const std::size_t aramPlannedBytes = aramFlatBytes;
   int aramDownshiftedPlans = 0;
   for (const SlotPlan& plan : slotPlans) {
     if (plan.kind == SlotKind::wave &&
@@ -1785,7 +1941,7 @@ Result<NdsBankBuild> buildNdsBank(const Sdat& sdat, std::span<const NdsProgramUs
         }
         const SlotPlan& plan = slotPlans[static_cast<std::size_t>(planIt->second)];
         encoded = encodeSource(pcm, plan.sourceRateHz, plan.loopStart, plan.looped,
-                               plan.nativeKey, plan.storageRateHz, plan.repeats);
+                               plan.nativeKey, plan.storageRateHz, plan.period);
         if (!encoded.ok) {
           unresolved(u, "sample transcode failed: " + encoded.error);
           ++failedEncodes;
@@ -1858,6 +2014,8 @@ Result<NdsBankBuild> buildNdsBank(const Sdat& sdat, std::span<const NdsProgramUs
     sample.fineTuneCents = articulation.fineTuneCents;
     sample.loopRepeats = slot.encoded.loopRepeats;
     sample.loopPitchCorrectionCents = slot.encoded.loopPitchCorrectionCents;
+    sample.sourceSeamStep = slot.encoded.sourceSeamStep;
+    sample.bodyMedianStep = slot.encoded.bodyMedianStep;
     sample.snrDb = slot.encoded.snrDb;
     sample.psgDuty = use.sourceType == 4 ? use.duty : -1;
     sample.label = useLabel(use, uses[u].bankRecordId, uses[u].program);
@@ -1989,12 +2147,12 @@ Result<NdsBankBuild> buildNdsBank(const Sdat& sdat, std::span<const NdsProgramUs
                                   "song (drum-set/key-split keys and melodic keys share)");
     }
     if (build.loopedSamples > 0) {
-      build.diagnostics.push_back("loop grid: worst loop-length correction " +
-                                  std::to_string(build.worstLoopCents) +
-                                  " cent(s), folded into fineTuneCents (a PSX repeat address is a "
-                                  "28-sample block, so the last few samples of a loop body cannot be "
-                                  "expressed exactly; the body was repeated up to " +
-                                  std::to_string(kMaxLoopRepeats) + "x to shrink that residual)");
+      build.diagnostics.push_back(
+          "loop grid: every loop stored on the PSX 28-sample block grid with whole body copies (the "
+          "storage rate solved per sample, within " +
+          std::to_string(static_cast<int>(kLoopBandMax * 100)) +
+          "% of the target rate); worst loop-length correction " + std::to_string(build.worstLoopCents) +
+          " cent(s)");
     }
     char snr[32];
     std::snprintf(snr, sizeof(snr), "%.1f", build.worstSnrDb);
