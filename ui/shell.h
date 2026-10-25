@@ -1489,8 +1489,10 @@ class MainWindow : public QMainWindow {
   void openHelpDialog();
   // (No `sidebarBody_`: the per-tab content column is gone along with the fixed left column. The rail
   // swaps tabs and the stack swaps panes, which is all the old column did.)
-  int trackerTabIndex_ = 4;  // the rail's Tracker entry
-  int mmlTabIndex_ = 5;  // the rail's MML entry (Song List=0, Info=1, Instruments=2, Sequencer=3, Tracker=4, MML=5, Samples=6)
+  int trackerTabIndex_ = 5;  // the rail's Tracker entry
+  int mmlTabIndex_ = 6;  // the rail's MML entry. The order is the user's 2026-10-24 grouping:
+                         // SongList=0, Info=1 | Instruments=2, Samples=3 | Sequencer=4, Tracker=5, MML=6
+                         // (the two bars are layout-only -- `kRailSeparatorAfter` -- and take no index)
   QString songPath_;
   // THE FOLDER ROW A `.spc` SONG WAS OPENED FROM. `songPath_` is a DISPLAY string for every SNES import
   // ("[source] title", the shape the FF4/FF5 routes write so the title bar and Song Info show a name), which
@@ -1499,7 +1501,7 @@ class MainWindow : public QMainWindow {
   // that row selected instead of silently dropping the marker.
   QString songFolderFilePath_;
   std::filesystem::path songFolder_;
-  int railIndex_ = 3;  // Sequencer tab is default
+  int railIndex_ = 4;  // Sequencer tab is default (SongList=0, Info=1 | Instruments=2, Samples=3 | Sequencer=4, Tracker=5, MML=6)
   int snapMode_ = 0;
   // THE SESSION'S HARDWARE PROFILE VIEW (the user, 2026-10-22): set when a song's SOURCE names one
   // (an FFX/PS2 import carries kPs2Profile — it plays on 48 voices/2 MB, not on the export target's

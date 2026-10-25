@@ -620,7 +620,14 @@ QMenu* submenuText(QMenuBar* bar, const char* key) {
   return menu;
 }
 
-// One entry per sidebar tab, in the Win32 shell's own order (sidebarTab: 0 songs … 4 samples).
+// One entry per sidebar tab, in the order the USER set on 2026-10-24, which groups the rail by what it
+// describes rather than by when each tab was written:
+//
+//   Song List, Info  |  Instruments, Samples  |  Sequencer, Tracker, MML      (+ the gear, pinned below)
+//
+// The two bars are `kRailSeparatorAfter` below. The indexes here ARE the tab indexes `onRailChanged` takes,
+// so a reorder is this table plus the index constants it feeds — and the separators are LAYOUT only, never
+// table entries, or every index after them would shift for a divider that does nothing when clicked.
 //
 // The label and hint are CATALOG KEYS, not English text — they were literals here, which meant the one
 // piece of navigation the user always sees was the one piece that did not translate. `app.songs` and
@@ -634,12 +641,15 @@ constexpr RailEntry kRail[] = {
     {SidebarIcon::SongList, "app.tab.songlist", "app.tab.songlist.hint"},
     {SidebarIcon::Info, "app.tab.info", "app.tab.info.hint"},
     {SidebarIcon::Instruments, "app.tab.instruments", "app.tab.instruments.hint"},
+    {SidebarIcon::Samples, "app.tab.samples", "app.tab.samples.hint"},
     {SidebarIcon::Sequencer, "app.tab.sequencer", "app.tab.sequencer.hint"},
     {SidebarIcon::Tracker, "app.tab.tracker", "app.tab.tracker.hint"},
     {SidebarIcon::Mml, "app.tab.mml", "app.tab.mml.hint"},
-    {SidebarIcon::Samples, "app.tab.samples", "app.tab.samples.hint"},
 };
 constexpr int kRailCount = static_cast<int>(sizeof(kRail) / sizeof(kRail[0]));
+// A rule goes AFTER these tab indexes: after Info (the song's own pages end) and after Samples (the bank's
+// pages end). Sequencer/Tracker/MML are the three views of the SEQUENCE and sit together below the second.
+constexpr int kRailSeparatorAfter[] = {1, 3};
 
 }  // namespace
 
@@ -669,6 +679,22 @@ QWidget* MainWindow::buildRail() {
     b->setAccessibleName(uiText(kRail[i].labelKey));
     connect(b, &QToolButton::clicked, this, [this, i]() { onRailChanged(i); });
     col->addWidget(b, 0, Qt::AlignHCenter);
+    // THE GROUPING RULES (the user, 2026-10-24: "Let's separate the tabs a bit vertically" with Song List /
+    // Song Info | Instruments / Samples | Sequencer / Tracker / MML). A rule is a one-pixel QFrame with a
+    // little air above and below it, so the groups read as groups without spending a whole empty button's
+    // height on the gap. It carries no `railIndex`, so `updateLoadedState` and `onRailChanged` never treat it
+    // as a tab — it is the rail's own chrome, like the seam under the transport ribbon.
+    for (const int after : kRailSeparatorAfter) {
+      if (after != i) continue;
+      col->addSpacing(metrics::kPadSmall);
+      auto* rule = new QFrame(rail);
+      rule->setObjectName(QStringLiteral("railSeparator"));
+      rule->setFixedHeight(1);
+      rule->setFixedWidth(metrics::kRailWidth - 18);
+      rule->setAttribute(Qt::WA_TransparentForMouseEvents, true);
+      col->addWidget(rule, 0, Qt::AlignHCenter);
+      col->addSpacing(metrics::kPadSmall);
+    }
   }
   col->addStretch(1);
 
@@ -763,9 +789,9 @@ void MainWindow::onRailChanged(int index) {
   const bool songListTab = (index == 0);
   const bool infoTab = (index == 1);
   const bool instrumentsTab = (index == 2);
-  const bool trackerTab = (index == trackerTabIndex_);  // 4
-  const bool mmlTab = (index == mmlTabIndex_);          // 5
-  const bool samplesTab = (index == 6);
+  const bool samplesTab = (index == 3);
+  const bool trackerTab = (index == trackerTabIndex_);  // 5
+  const bool mmlTab = (index == mmlTabIndex_);          // 6
 
   // Page 0 is always the editor, so the tabs that own no pane of their own (Sequencer) show it rather
   // than a blank region — a blank body would read as "this tab is broken".
@@ -3377,7 +3403,7 @@ void MainWindow::buildUi() {
         }
       }
     }
-    onRailChanged(3);  // Switch to Sequencer tab
+    onRailChanged(4);  // Switch to Sequencer tab
   });
   mainStack_->addWidget(songListPane_);  // index 4
 
@@ -3930,6 +3956,9 @@ void MainWindow::applyTheme() {
     #emptyStateLabel { color: @dim; }
     #emptyStateHint { color: @faint; }
     #iconRail { background: @sidebar; border-right: 1px solid @border; }
+    /* THE GROUPING RULES between the rail's groups (the user, 2026-10-24). One pixel of @border with a little
+       air top and bottom; a rule is chrome, not a control, so it never takes a hover or a checked state. */
+    #railSeparator { background: @border; border: none; }
     #iconRail QToolButton {
       background: transparent; border: none;
       border-radius: @radius; }
@@ -8465,7 +8494,12 @@ std::vector<std::string> MainWindow::uiSelfTest() {
     const int page = mainStack_ == nullptr ? -1 : mainStack_->currentIndex();
     const int expectedPage =
         hasSong()
-            ? (tab == 0 ? 4 : tab == 1 ? 3 : (tab == 2 || tab == 6 ? 1 : tab == trackerTabIndex_ ? mainStack_->indexOf(trackerView_) : tab == mmlTabIndex_ ? 2 : 0))
+            ? (tab == 0 ? 4
+                        : tab == 1 ? 3
+                                   : (tab == 2 || tab == 3 ? 1
+                                                          : tab == trackerTabIndex_
+                                                                ? mainStack_->indexOf(trackerView_)
+                                                                : tab == mmlTabIndex_ ? 2 : 0))
             : (mainStack_ != nullptr ? mainStack_->indexOf(emptyPage_) : -1);
     const bool pageCorrect = (page == expectedPage);
     say("tab %d: rail=%d bodyPage=%d %s", tab + 1, railVisible ? 1 : 0, page,
@@ -8569,7 +8603,7 @@ std::vector<std::string> MainWindow::uiSelfTest() {
                              : "FAIL: the loaded playback is not running the target's echo"));
       }
     }
-    onRailChanged(6);  // Samples, same panel read the other way
+    onRailChanged(3);  // Samples, same panel read the other way
     say("samples model: %s", instruments_->summary().toStdString().c_str());
   }
 
