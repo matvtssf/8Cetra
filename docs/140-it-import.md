@@ -183,7 +183,18 @@ Four LFO families exist in IT.
 > +25.06 cents, modulation correlation **0.93**, rate match 0.925, depth ratio 0.81. Both PASS the tool's bar
 > (rate within 20 %, depth within 2x, ratio within 50 cents, correlation >= 0.25). The residual is the documented
 > shape/phase approximation, not a missing law: the LFO now lands on the same beats, rate class and depth as the
-> tracker render.
+> tracker render. `jp_title` (the sample-autovibrato module) also PASSES after the round-3 fix: 210 same-note
+> frames, median ratio -18.62 cents, modulation correlation 0.49, rate match 0.90, depth ratio 1.18.
+>
+> **PACKAGED-BUILD VERIFICATION (2026-10-24).** The fixes were packaged from a clean checkout of commit 122e1f1
+> (`dist/8Cetra-122e1f1-win64.zip`, SHA256 BDD23669F2B03321BF238B49FB3AA45031D0BC6BBE809B8F831CE4BAA7D66CAC,
+> `dist/8Cetra/8Cetra.exe`) and the packaged binary itself was driven with a real IT module and
+> `--selftest-ui`: `ff6_troian.it` track 1 reports rack tabs Main, Tempo, Markers, Volume, Pan, **Vibrato**, ADSR
+> (the Vibrato page is the model's own 0xB4/0xB5 rows, not a bake), track 4 adds Slur and Pitch Wheel; `Ff7ad2.it`
+> (the one corpus module with tremolo) reports a **Tremolo** page with its 32 depth nodes; track 8 of ff6_troian
+> shows the Velocity (Materia) tab. That is the user's "their own effects with their own tabs which we should be
+> able to wire to", measured on the file the user runs rather than on the importer's model. Full ctest in
+> build-ui: 170/170; `selftests_all.ps1`: 16 run, 0 failed (en and ja ui-strings resolve).
 >
 > **SAMPLE AUTOVIBRATO was also wrongly gated on a row cell:** it was baked inside `updateTick`, which only runs on
 > non-row ticks of a row that HAS a cell, but IT's `UpdateVibrato` (IT_MUSIC.ASM 4275-4342) runs every tick while the
@@ -348,8 +359,10 @@ Without this, a note following a released pitch-bent note keyed on detuned by th
 value (the change detector read zero while the absolute register did not). Regression test:
 `tests/it_import.cpp::testPitchResetsOnNewNote` builds note → note-cut → silence → note and asserts the second note's
 tick carries `0xD8` 0 before its Note event; it fails if either half of the fix is removed. Full-corpus effect: the
-only measured change is `0xD8` events 705,490 → 715,219 (+9,729 resets); notes, `0xA3`/`0xAA` bakes and every other
-count are unchanged (§15.2).
+measured change was `0xD8` events 705,490 → 715,219 (+9,729 resets); notes, `0xA3`/`0xAA` bakes and every other
+count were unchanged at that point (§15.2). AFTER the 2026-10-24 native-LFO round the same census reads 541,037
+`0xD8` events: vibrato/tremolo/panbrello are no longer baked at all (they are the model's own 0xB4/0xB8/0xBC
+effects), so the fall is the expected one.
 
 ---
 
@@ -733,14 +746,15 @@ The importer's own full-corpus walk (`AKSEQ_FULL_CORPUS=1 build-ui\tests\it_impo
 | files with 0 tracks | 3, each with a reason sentence (§11.4) |
 | note events / ties | 720,105 / 310,805 |
 | `0xA1` program changes | 56,493 |
-| baked `0xA3` level events | 3,926,576 |
-| baked `0xAA` pan events | 474,143 |
-| `0xD8` tuning / `0xA4` slide events | 715,219 / 16,548 |
+| baked `0xA3` level events | 3,926,722 |
+| baked `0xAA` pan events | 474,267 |
+| `0xD8` tuning / `0xA4` slide events | 541,037 / 15,545 |
 | velocity (Set Volume) sites | 426,702 |
 | notes with a baked volume envelope | 429,785 |
 | GFF slur notes | 26,551 |
-| LFO sites — vibrato / tremolo / panbrello / sample autovibrato | 267,110 / 456 / 0 / 0 (all baked) |
-| loops emitted (0xC8/0xCA pairs) | 235 |\n| largest single track | 13,818 events (under the 200,000 cap) |
+| LFO sites — vibrato / tremolo / panbrello / sample autovibrato | 267,110 / 456 / 0 / 29,861 (the first three are ARMED as 0xB4/0xB8/0xBC, the sample autovibrato is baked; §4) |
+| loops emitted (0xC8/0xCA pairs) | 235 |
+| largest single track | 13,818 events (under the 200,000 cap) |
 | effect classes seen | A B C D E F G H J K L M N O P Q R S T U V W X Y Z |
 
 The zero-track three are classified in §11.4 by name and reason (`BM.IT`, `k1200_str.it`, one OpenMPT
