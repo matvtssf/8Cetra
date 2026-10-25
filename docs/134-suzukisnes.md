@@ -244,3 +244,46 @@ families (their own readers), N-SPC (docs/132), the hub/`.8CT` work, GUI emulato
   the place to look.
 * [?] **Kit entry volumes** (§6) await a per-row volume field on `AkaoArticulation` (or a
   per-note expression ride in the bridge); they are named in the bank detail, never silent.
+
+## 13. The cartridge route and the Sound Effects tab (2026-10-24)
+
+The user's request: scan SD3/SMRPG from their Super Nintendo ROMs like FF4/5/6/CT, and
+include the sound effects tab. Both shipped through `snescart_rom.{h,cpp}` (committed
+`edfb4c7`; the `ui/shell.cpp` wiring was already in HEAD). The song route is the FF5
+architecture — corpus-generated tables (`tools/make_snescart_tables.py` is the generator of
+record; `sd3_cart_songs_generated.h` 79 rows, `smrpg_cart_songs_generated.h` 103 rows, each
+with driver constants and a base64(zlib) blob), driver image from the ROM at synthesis
+(SD3 `0x506BF`, SMRPG `0x40B0F`), embedded song/DIR/instr bytes, samples ROM-or-blob, DSP
+`$5D = dirPage>>8`, **PC = 0** (synthesised provenance) — then the ONE snapshot open path.
+
+**The resident SFX banks** (measured 2026-10-24):
+
+| Game | Table ROM | Table ARAM | Stream delta (ROM = ARAM +) | DIR page | Census | End |
+|------|-----------|------------|------------------------------|----------|--------|-----|
+| SD3 | `0x52149` | `$4000` | `0x4E149` | `$5E00` | **253** ids | `$D0` |
+| SMRPG | `0x42826` | `$3000` | `0x3F826` | `$4600` | **163** ids | `$D0` |
+
+Stream widths are `SUZUKI_CMD_W` from the generator (`$C4`-indexed 60-byte arrays; the two
+games differ at `F6`/`FC`), plus the note-length form `$B6..$C3` (2 bytes, `op/14 == 13`).
+`buildSnescartSfxSpcFromRom` writes driver + table + every named stream + the boot
+DIR/samples (per-slot ROM offsets verified at generation) + the sequence header at `$2000`
+(SD3: eight LE16 track pointers then kit terminator `$FF` at `$2010`; SMRPG: kit first,
+then pointers), PC = 0.
+
+**The bank an opened effect plays (fixed 2026-10-24).** The SFX image carries no song
+instrument/kit tables, so `buildSuzukiSpcBankForImport` first answered "none of the song's
+instrument programs or kit entries decoded to a playable sample" — the effect opened and
+decoded but previewed silent. The builder now recognises the resident-SFX shape (zero
+valid programs, empty kit) and walks the boot DIR itself: one melodic row per decodable
+slot, **program == slot** (the streams' `$DE` programs index the DIR directly — the same
+convention the SD2/V3 slot bank documents), family default envelope `$FF/$E0`. Measured:
+sd3 effect 1 banks 8 rows, smrpg 10 (the slots whose ROM slice did not verify stay empty
+by design). Real songs are untouched: they have valid instruments, so the fallback never
+fires.
+
+**Batch export.** `--rom <rom> --snes-effects <dir>` writes every effect as the
+synthesised cartridge `.spc` — the reference artifact itself (the game's own driver,
+streams and boot samples; nothing re-encoded), each re-read through `decodeSuzukiSpc`.
+Measured: SD3 253/253 and SMRPG 163/163 written, 0 failures; 14/20 files re-read as
+`tracks=8 notes=0` (streams that walk and verify but carry no melodic Note events — the
+manifest says so rather than claiming notes).

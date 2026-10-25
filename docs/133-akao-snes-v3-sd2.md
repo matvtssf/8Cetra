@@ -226,3 +226,45 @@ like it worked).
   `01 Fear of the Heavens`); whether any song varies it beyond the snapshot state is untested.
 * [?] The relocation header recovery rate on SD2 specifically was not tabulated separately
   (it runs; the corpus decodes — the rate will be read from diagnostics when a song fails).
+
+## 10. The cartridge route and the Sound Effects tab (2026-10-24)
+
+The user's request: scan these games from their Super Nintendo ROMs like FF4/5/6/CT, and
+include the sound effects tab. Both shipped through `snescart_rom.{h,cpp}` (committed
+`edfb4c7`; the UI wiring — `openRom` probe, `openSnesSong`, `openSnesSoundEffect`, preview,
+catalog rows — was already in HEAD's `ui/shell.cpp`).
+
+**Why a generated table, not a ROM scan.** A snapshot's ARAM song region is NOT a verbatim
+ROM copy (measured: 93..4602-byte matching prefixes, then divergence — the game assembles
+the region from multiple ROM fragments plus runtime-written bytes), and no song-pointer
+table exists under LE16/LE24/LoROM24/le16hi. So the FF5 architecture applies: structure
+comes from the snapshot corpus (`tools/make_snescart_tables.py` is the generator of record;
+`sd2_cart_songs_generated.h` carries 69 rows + driver constants + a base64(zlib) blob),
+samples come from the ROM at generation-verified offsets (embedded only when the ROM copy
+does not verify), and the driver image comes from the ROM at synthesis time
+(`0x3054A`). `buildSnescartSpcFromRom` assembles a real `.spc` — zero ARAM, driver from
+ROM, embedded song/DIR/instr/zero-page, samples ROM-or-blob, DSP `$5D = dirPage>>8`,
+**PC = 0** (the synthesised-provenance marker, `buildFf5SpcFromRom`'s rule) — and the open
+is the ONE snapshot path (`openSpcBytes(..., fromRom=true)`): probe, bank, bridge.
+
+**The V3 tuning guard had a size bug this route exposed.** `buildSnesSpcSlotBankForImport`'s
+V3 fallback required `spc.size() >= 0x10200`; a synthesised image is exactly `0x10180`
+bytes (header+ARAM+DSP), so every ROM-opened SD2/FF5 song silently skipped the `$1800`
+tuning read. The guard is now `>= 0x10180` (`kMinSpcBytes`), and `sd2_decode` pins the
+cartridge route end to end: song 0 decodes (1101 notes) and the bank detail names `$1800`.
+
+**The Effects tab.** SD2's resident SFX bank (measured 2026-10-24): pointer table at ROM
+`0x32139` (ARAM `$2C00`, 256 `(u16,u16)` entries whose words are ARAM stream starts),
+streams verbatim in the cartridge at **ROM = ARAM + `0x2F539`**, boot DIR page `$1900`
+with samples at `$4800+` (one contiguous ROM run at `0x31AE4`). Stream walk: the same
+46-byte width table the driver uses (driver+`$1484`); the End opcodes are `$FE`/`$FF` —
+**not** `$FC`/`$FD`, which are LoopRestart/IgnoreMasterVolume and carry operands. Census:
+**193 populated ids**; `snescartListSoundEffects` cross-refuses the SD3/SMRPG cartridges.
+`buildSnescartSfxSpcFromRom` writes driver + table + every named stream + the boot
+DIR/samples + two zero-page track pointers at `$0C` (the `probeSd2Spc` contract needs two
+distinct in-region pointers), PC = 0, DSP `$5D = $19`. The opened effect banks through the
+SD2 slot-bank path (PROGRAM == SLOT, tuning at `$1800` — measured: effect 1 opens with 11
+articulations). `--rom <rom> --snes-effects <dir>` writes every effect as a synthesised
+cartridge `.spc` (193 files + `manifest.tsv`, each re-read through the SD2 decoder); the
+registry FF4/5/6 model-export route does not apply — nothing is re-encoded, so its losses
+cannot occur.

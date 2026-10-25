@@ -11042,6 +11042,101 @@ std::vector<std::string> MainWindow::exportSnesSoundEffects(const std::filesyste
                   "bank streams); this batch .spc export route does not cover them yet");
     return out;
   }
+  // THE SD2/SD3/SMRPG EFFECTS (docs/133/134): no registry row and no model round-trip — the
+  // snescart cartridge route's synthesised image IS the reference artifact (the game's own driver,
+  // own streams, own boot samples; `buildSnescartSfxSpcFromRom`), so the batch export writes those
+  // bytes straight out. What an emulator plays is what the cartridge plays; the model-export
+  // losses this function tolerates for FF4/FF5/FF6 cannot occur because nothing is re-encoded.
+  if (snescartRomGame_ >= 0) {
+    const auto game = static_cast<akseq::codec::snes::SnescartGame>(snescartRomGame_);
+    const std::string gameId(akseq::codec::snes::snescartGameId(game));
+    std::error_code dirEc;
+    std::filesystem::create_directories(outDir, dirEc);
+    if (dirEc) {
+      out.push_back("FAIL: cannot create the output folder '" + outDir.string() + "': " +
+                    dirEc.message());
+      return out;
+    }
+    std::ofstream manifest(outDir / "manifest.tsv");
+    manifest << "index\ttitle\tfile\ttracks\tnotes\tdroppedEvents\treimport\n";
+    const auto effects = akseq::codec::snes::snescartListSoundEffects(game, romBytes_);
+    std::size_t written = 0;
+    std::size_t failed = 0;
+    for (const auto& effect : effects) {
+      const std::string title = "SFX " + std::to_string(effect.index);
+      auto image = akseq::codec::snes::buildSnescartSfxSpcFromRom(game, effect.index, romBytes_);
+      if (!image.ok()) {
+        ++failed;
+        out.push_back("FAIL: effect " + std::to_string(effect.index) + " (" + title +
+                      "): synthesise: " + akseq::base::codeName(image.error.code) + ": " +
+                      image.error.detail);
+        manifest << effect.index << '\t' << title << "\t-\t0\t0\t0\tsynthesise-failed\n";
+        continue;
+      }
+      char fileName[80];
+      std::snprintf(fileName, sizeof fileName, "%s_sfx_%03d.spc", gameId.c_str(), effect.index);
+      const std::filesystem::path filePath = outDir / fileName;
+      {
+        std::ofstream file(filePath, std::ios::binary | std::ios::trunc);
+        file.write(reinterpret_cast<const char*>(image.value.data()),
+                   static_cast<std::streamsize>(image.value.size()));
+        if (!file) {
+          ++failed;
+          out.push_back("FAIL: effect " + std::to_string(effect.index) + " (" + title +
+                        "): cannot write '" + filePath.string() + "'");
+          manifest << effect.index << '\t' << title << '\t' << fileName << "\t0\t0\t0\twrite-failed\n";
+          continue;
+        }
+      }
+      ++written;
+      // THE FILE CARRIES THE EFFECT: re-read it through the same decoder the open path uses. An
+      // image that stopped decoding would still be the cartridge's bytes, but the line must say so.
+      std::size_t tracks = 0;
+      std::size_t notes = 0;
+      std::string reimport = "not re-read";
+      if (game == akseq::codec::snes::SnescartGame::Sd2) {
+        akseq::codec::snes::Ff5DecodeOptions opts;
+        opts.profile = akseq::codec::snes::AkaoV3Profile::Sd2;
+        const auto again = akseq::codec::snes::decodeFf5SpcSong(image.value, opts);
+        if (again.ok()) {
+          tracks = again.value.tracks.size();
+          for (const auto& track : again.value.tracks) notes += track.notes.size();
+          reimport = "tracks=" + std::to_string(tracks) + " notes=" + std::to_string(notes);
+          if (tracks == 0 || notes == 0) reimport += " (EMPTY: investigate)";
+        } else {
+          reimport = std::string("FAILED: ") + akseq::base::codeName(again.error.code);
+        }
+      } else {
+        const auto again = akseq::codec::snes::decodeSuzukiSpc(image.value);
+        if (again.ok()) {
+          tracks = again.value.sequence.tracks.size();
+          for (const auto& track : again.value.sequence.tracks) {
+            for (const auto& event : track.events) {
+              if (event.category == akseq::codec::akao::Category::Note) ++notes;
+            }
+          }
+          reimport = "tracks=" + std::to_string(tracks) + " notes=" + std::to_string(notes);
+          if (tracks == 0 || notes == 0) reimport += " (EMPTY: investigate)";
+        } else {
+          reimport = std::string("FAILED: ") + akseq::base::codeName(again.error.code);
+        }
+      }
+      if (reimport.rfind("FAILED", 0) == 0 || reimport.find("EMPTY") != std::string::npos) {
+        out.push_back("note: effect " + std::to_string(effect.index) + " (" + title +
+                      "): written, but re-read: " + reimport);
+      }
+      out.push_back("ok: " + std::string(fileName) + "  \"" + title + "\": " +
+                    std::to_string(image.value.size()) + " bytes, stream walk " +
+                    std::to_string(effect.byteLength) + " byte(s)" +
+                    (effect.verified ? "" : ", UNVERIFIED walk") + ", re-import " + reimport);
+      manifest << effect.index << '\t' << title << '\t' << fileName << '\t' << tracks << '\t'
+               << notes << "\t0\t" << reimport << '\n';
+    }
+    out.push_back("wrote " + std::to_string(written) + " of " + std::to_string(effects.size()) + " " +
+                  gameId + " effect(s) as synthesised cartridge .spc images");
+    if (failed > 0) out.push_back("FAIL: " + std::to_string(failed) + " effect(s) failed");
+    return out;
+  }
   const auto* driver = akseq::codec::snes::akaoSnesDriverForRom(romBytes_);
   if (driver == nullptr || driver->listSoundEffects == nullptr ||
       driver->decodeRomSoundEffect == nullptr) {

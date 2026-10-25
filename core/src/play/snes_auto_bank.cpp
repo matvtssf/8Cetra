@@ -3359,6 +3359,35 @@ std::shared_ptr<const AkaoBank> buildSuzukiSpcBankForImport(std::span<const std:
     if (fatal) return nullptr;
   }
 
+  // ---- THE RESIDENT SFX SHAPE (docs/133/134 Effects tab): no song tables, only the boot DIR --------
+  //
+  // A synthesised sound-effect image (buildSnescartSfxSpcFromRom) carries the boot DIR + samples that
+  // the streams' program ops index DIRECTLY — program == slot, the same convention the SD2/V3 slot
+  // bank documents — and none of the instrument/kit tables a music snapshot decodes, so every program
+  // is invalid and the kit is empty. Answering "no bank" leaves the effect's preview silent (measured:
+  // sd3/smrpg effect 1 opened but reported zero playable rows), so walk the DIR itself: one melodic row
+  // per decodable slot, named by slot, program == slot, the family default envelope $FF/$E0 (per-program
+  // envelopes are runtime state the image cannot carry — the SD2 slot bank's own rule).
+  std::size_t residentSfxRows = 0;
+  if (bank.articulations.empty() && validPrograms == 0 && song.drumKit.empty()) {
+    for (int slot = 0; slot < 0x40; ++slot) {
+      RowSpec row;
+      row.srcn = static_cast<std::uint8_t>(slot);
+      row.adsr1 = 0xFF;
+      row.adsr2 = 0xE0;
+      row.name = "SFX slot " + std::to_string(slot);
+      maps->programMap[static_cast<std::size_t>(slot)] =
+          static_cast<std::int32_t>(bank.articulations.size());
+      if (appendRow(row)) {
+        ++melodicRows;
+        ++residentSfxRows;
+      } else {
+        maps->programMap[static_cast<std::size_t>(slot)] = -1;
+      }
+      if (fatal) return nullptr;
+    }
+  }
+
   bank.sampleSize = static_cast<std::uint32_t>(bank.samples.size());
   bank.percussionFirstRow = melodicRows;
   bank.percussionRows = bank.articulations.size() - melodicRows;
@@ -3379,6 +3408,11 @@ std::shared_ptr<const AkaoBank> buildSuzukiSpcBankForImport(std::span<const std:
               " GAIN-mode row(s) keep the measured GAIN mapping; " + std::to_string(skipped) +
               " row(s) skipped (no usable DIR entry / table refusal); " +
               std::to_string(bank.samples.size()) + " bytes of SPU-ADPCM" +
+              (residentSfxRows > 0
+                   ? "; resident SFX slot bank: " + std::to_string(residentSfxRows) +
+                         " row(s) walked straight from the boot DIR (program == slot; the image "
+                         "carries no song tables)"
+                   : "") +
               (kitRows > 0
                    ? "; kit entry volumes (vol/256) not applied — AkaoArticulation has no "
                      "per-row volume field (docs/134 §8)"
