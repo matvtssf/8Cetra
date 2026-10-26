@@ -444,6 +444,10 @@ driver.title.sd2 = 聖剣伝説2 (Secret of Mana)
 driver.title.sd3 = 聖剣伝説3
 driver.title.smrpg = スーパーマリオRPG
 driver.title.smw = スーパーマリオワールド (N-SPC)
+#. スーパーマリオコレクション（2026-10-25 監査ラウンド）: 同じ N-SPC ファミリーのもう一つの
+#. カートリッジ（SnesLab の Prototype 版 SMAS コピー）。Earlier 方言で、独自のカートリッジ
+#. リーダーを持ちます。既定の出力先は `smw` の Earlier ライターです。
+driver.title.smas = スーパーマリオコレクション (N-SPC)
 driver.alloc = チャンネル割り当て
 driver.alloc.onetoone = トラックとチャンネルは 1 対 1 で対応します
 driver.alloc.alterning = トラックとチャンネルは 1 対 1 ですが、ADSR リリースが鳴っている間は別のチャンネルを使うことがあります
@@ -2033,6 +2037,22 @@ song.row.reverb.delay = {effect}遅延ライン
 song.row.reverb.mode = 処理モード
 song.row.reverb.preset = {effect}プリセット
 song.row.reverb.preset.hint = 遅延ラインの構成
+#. S-DSP エコーレジスタ（2026-10-25 監査ラウンド）: N-SPC ファミリーの Song Info は、曲自身の
+#. $F5/$F6/$F7/$F8 コマンドが設定するエコーを、PlayStation のリバーブプリセットの代わりに表示します。
+#. ハードウェアを設定するレジスタごとに 1 行です。
+song.row.reverb.echoEnabled = ディレイライン有効
+song.row.reverb.echoEnabled.hint = S-DSP の FLG エコー書き込みビット
+song.row.reverb.echoDelay = ディレイ (EDL)
+song.row.reverb.echoDelay.hint = EDL × 16 ms
+song.row.reverb.echoFeedback = フィードバック (EFB)
+song.row.reverb.echoFeedback.hint = 符号付き 8 ビットレジスタ（0xA6 = -90）
+song.row.reverb.echoVolume = エコー音量 (EVOL)
+song.row.reverb.echoVolume.hint = 0..127
+song.row.reverb.echoRouting = ボイスルーティング (EON)
+song.row.reverb.echoRouting.hint = ビット v がボイス v を送ります
+song.row.reverb.echoFir = FIR フィルター
+song.row.reverb.echoFir.hint = 8 個の符号付き係数
+song.row.reverb.echoSource = 状態のソース
 song.value.allocRule.direct = ダイレクト 1:1 チャンネル割り当て
 song.value.doc.clean = 変更なし (保存済み)
 song.value.doc.modified = 変更あり (未保存)
@@ -2044,6 +2064,8 @@ song.value.reverb.bytes2x = {bytes} バイト (2 x {span})
 song.value.reverb.halfwords = {count} ハーフワード / コア
 song.value.reverb.modePs1 = SPU ハードウェア{effect}
 song.value.reverb.modeSnes = S-DSP ハードウェア{effect}
+song.value.reverb.echoDelay = {edl} × 16 ms = {ms} ms
+song.value.reverb.echoFirFlat = フラット
 song.value.reverb.modeSpu2 = コアごとの SPU2 ハードウェア{effect}
 song.value.reverb.spu2hint = 24ボイスのコアごとに1基ずつ、独立した SPU2 リバーブユニットを、この曲のために FFX ドライバーが実際に書き込む計測済みのレジスタ値から構成します。コア0 のウィンドウ ESA 0x{esa0}（{span0} ハーフワード）、コア1 のウィンドウ ESA 0x{esa1}（{span1} ハーフワード）。係数は標準の {preset} ルームです。
 

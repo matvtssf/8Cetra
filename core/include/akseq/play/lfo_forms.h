@@ -63,6 +63,16 @@ struct LfoForm {
   }
 };
 
+// THE S-DSP DRIVER-SOFTWARE LFO SHAPE CODE (N-SPC family; measured 2026-10-25, docs/82 section 3,
+// scratch/nspc_audit2/vibrato/). The model's 0xB4/0xB8 `shape` operand indexes FF7's 16 driver wave
+// forms (0..15). This code is NOT one of them and NO AKAO converter emits it: it says the event armed
+// the SOURCE DRIVER's own software LFO, whose operands are the N-SPC driver's own (delay in ticks from
+// key-on, rate in 1/256 of a phase cycle per driver tick, depth in 1/256-semitone units of the
+// driver's pitch word). The Player renders that law - an 8-bit phase accumulator, a triangle, and a
+// constant-CENT symmetric excursion - instead of FF7's clock and asymmetric depth. Only
+// `codec/snes/ninspc_to_akao.cpp` emits it, so every other driver's LFO is byte-identical.
+inline constexpr int kSdspSoftwareLfoShape = 16;
+
 inline constexpr std::int16_t LFO_FORM_00[] = {
     0x1FFF, -0x1FFF, 0x3FFF, -0x3FFF, 0x5FFF, -0x5FFF, 0x7FFF, -0x7FFF,
     0x0000, 0x0000, -0x0002,

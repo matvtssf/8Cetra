@@ -774,7 +774,7 @@ base::Result<std::vector<std::uint8_t>> buildNinSpcSmwRomSfxSpc(std::span<const 
                       "the cartridge's Set " + std::to_string(setId) + " entry $" +
                           std::to_string(sfxId) + " is a silent stream ($00) and is not listed");
     }
-    if (translation.music.size() > static_cast<std::size_t>(kSynthHi - kStreamAram)) {
+    if (translation.music.size() + 2 > static_cast<std::size_t>(kSynthHi - kStreamAram)) {
         return refuse(base::Code::EventLimit,
                       "the translated effect does not fit the synthetic song area");
     }
@@ -802,7 +802,17 @@ base::Result<std::vector<std::uint8_t>> buildNinSpcSmwRomSfxSpc(std::span<const 
     for (int slot = 1; slot < 8; ++slot) {
         put16(static_cast<std::uint16_t>(kSectionAram + 2 * slot), 0x0000);
     }
-    std::memcpy(aram.data() + kStreamAram, translation.music.data(), translation.music.size());
+    // THE EFFECT ENGINE'S OWN RATE, stated as the song's tempo (2026-10-25 audit round). SMW's
+    // headerless SFX streams carry NO tempo command — the driver plays them at its SFX tempo $38:
+    // SnesLab's SMW "SFX Sequence Format" page says all SFX are initially handled at tempo $38, and
+    // the driver's own song-start init writes exactly that value into the tempo cell at $0A82/$0A8B
+    // (`MOV A,#$38 / MOV $10,A`). Without this the synthetic song had no Tempo event, so the
+    // transport used its 120 BPM default and every translated effect played ~12% slow. The law is
+    // the family's own: 625*operand/256 at 48 PPQN -> 136.72 BPM, which is what the ordinary
+    // Earlier tempo path computes from $E2 (Earlier "Tempo", vcmd code 0x08).
+    aram[kStreamAram] = 0xE2;  // Earlier Tempo command
+    aram[kStreamAram + 1] = 0x38;
+    std::memcpy(aram.data() + kStreamAram + 2, translation.music.data(), translation.music.size());
     // The zero-page section cursor: the ordinary locator finds the playlist from here.
     aram[kCursorZp] = static_cast<std::uint8_t>(kPlaylistAram & 0xFF);
     aram[static_cast<std::size_t>(kCursorZp) + 1] = static_cast<std::uint8_t>(kPlaylistAram >> 8);

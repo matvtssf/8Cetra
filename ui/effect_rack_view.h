@@ -281,6 +281,11 @@ class EffectRackView : public QWidget {
   void applyTrack();
   void applyTimeline();
   void applyTheme();
+  // THE MARKERS TAB IS HIDDEN WHEN THERE IS NOTHING IN IT (the user's audit, 2026-10-25: "markers is
+  // showing but no markers in"). The tab is kept in the strip as index 2 - so every later tab index stays what
+  // the shell and the checks know - but for an N-SPC document with an empty `Sequence::markers` it is not
+  // offered. Called from rebuildTabs and from setSequence, because a load does not always rebuild the tabs.
+  void applyMarkersTabVisibility();
   // Push the velocity table into every page (and the edit handler), like the four above: a page created by a
   // later `setTabs` must be told the CURRENT table rather than a default.
   void applyNoteVelocities();

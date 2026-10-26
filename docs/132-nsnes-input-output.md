@@ -94,9 +94,20 @@ Playlists → sections → tracks [C: `NinSnesSeq.cpp:115-250, 295-351`; M on bo
   Playlists may START AT ODD ADDRESSES (ActRaiser 2 "Title" plays from `$63F3`) [M].
 * **Section**: eight 16-bit track pointers; a pointer with a zero high byte marks an inactive slot
   [C: `NinSnesSection::parseTrackPointers`; M: "Opening" = `$1214` has 7 active + `$0000`].
-* **Tracks**: eight concurrent voices. A section plays until every active track reaches `$00`
-  (`STATUS_END`); then the playlist cursor moves on. Track state (volume, duration, transpose,
-  vibrato…) PERSISTS across sections — VGMTrans models this with per-slot shared state
+* **Tracks**: eight concurrent voices. A section plays until the **FIRST** active track reaches `$00`
+  (`STATUS_END`) — the driver's playlist advance is driven by the first voice that ends, and that voice
+  loads the next playlist word and replaces all eight track pointers (SMW driver `APU_0C57`-`0C7A` →
+  `APU_0C01`; VGMTrans `NinSnesSeq.cpp:570-590` `EVENT_END` → `deactivateAllTracks()` +
+  `limitPrevDurNoteEnd()`) [C: `ninspc_spc.cpp` since the 2026-10-25 audit round; M: VGMTrans MIDI].
+  **The shipped decode claimed "until every active track ends" (max over tracks) and that was wrong**:
+  every multi-section song ran each section to its LONGEST track, so songs were 2–4x too long and their
+  later sections repeated the previous section's material — the user's "sequences are repeating
+  themselves". Measured: SMW "02 Title" 20304 ticks / 1415 notes → **4968 / 662**, exactly VGMTrans's
+  per-track counts `[159,262,64,132,38,0,7,0]`; "Forest of Illusion" 5960 → **792** (VGMTrans 790);
+  "Athletic" 22476 → **4800** (VGMTrans 4798); ActRaiser "01 Opening" 7776/1224 → **6240/1208**
+  (VGMTrans 6238/1208). Events past the boundary are dropped, a note sounding at it is clamped, and a
+  same-tick boundary event is decided by the driver's slot order [M]. Track state (volume, duration,
+  transpose, vibrato…) PERSISTS across sections — VGMTrans models this with per-slot shared state
   (`sharedTrackData[8]`, `NinSnesSeq.h:47`) [C].
 
 **Where the playing song starts — the snapshot's cursor problem.** A snapshot captures the
@@ -324,9 +335,19 @@ What the corpus verified, and what it corrected in this document:
 
 Differences from Standard [C: `applyEarlierSeqDialect`, Profile.cpp:127-156]:
 
-* status ranges: notes `$80-$C5`, tie `$C6`, rest `$C7`, percussion `$D0-$D9`;
+* status ranges: notes `$80-$C5`, tie `$C6`, **rest `$C7-$CF`**, percussion `$D0-$D9` — the whole
+  `$C6-$CF` tie/rest status range is real: the driver's `HandleVCmd` returns without keying for
+  `$C6-$CF` and the caller arms the duration counter (SMW driver `bank_0E.asm:131-136`, caller
+  `:1079-1093`; SnesLab N-SPC/Prototype "$C6 Tie, $C7-$CF Rest") [C: `ninspc_spc.cpp`, fixed
+  2026-10-25; M: Forest of Illusion's missing 25 ticks]. The shipped decode treated `$C8-$CF` as
+  zero-time unknown skips, which is why it lost those ticks and produced phantom "unmapped Earlier
+  vcmd" reports [C/M];
 * vcmds from `$DA` (see the map in the profile source; `$DD` is pitch slide, `$ED` unassigned,
   no pitch-envelope-off, no percussion-patch-base, no transpose vcmds other than `$E4` global);
+  **`$E4` global transpose applies at its own stream position** (the shipped decode instead ran a
+  post-section scan that read `vcmdBase + 9` — `$E3`, TEMPO FADE — as a transpose and shifted the
+  next sections' keys by up to ±120 semitones in 13 SMW files) [C: `ninspc_spc.cpp` 2026-10-25,
+  VGMTrans `NinSnesProfile.cpp:138`, `NinSnesSeq.cpp:746-751`; M: VGMTrans MIDI keys];
 * tables: volume `08 12 1B 24 2C 35 3E 47 51 5A 62 6B 7D 8F A1 B3`, dur `33 66 80 99 B3 CC E6 FF`;
 * 5-byte instrument slots, signed pitch high byte;
 * song list from `ptnInitSectionPtrSMW` (ScannerPatterns.cpp:43-50); DIR from the DSP-defaults
@@ -671,34 +692,46 @@ refused by name. Measured: **19/19 + 15/15 + 36/36 songs** and **39/39 + 39/39 +
 
 ### 9.2 SUPER MARIO WORLD MUSIC (shipped 2026-10-24, `ninspc_rom.h/.cpp`)
 
-The earlier "harder than FF5" assessment was wrong for SMW in one load-bearing way: the uploads are
-verbatim. The measured map (stock USA ROM, all derived at open time from the image itself, never
-hardcoded):
+**Corrected map (2026-10-25 audit round; every anchor derived at open time from the image itself,
+never hardcoded).** The 2026-10-24 table below was wrong in two load-bearing ways — it read the
+instrument table from the LIST upload's `$12C7`, and it treated the song blocks as three interchangeable
+"upload regions" whose batch could be guessed by testing whether a song decodes. Both are corrected and
+pinned by `tests/ninspc_smw_rom_audit.cpp`:
 
-| ARAM range | content | how the region is found |
+| ROM / ARAM | content | how it is found |
 |---|---|---|
-| `$0400-$135F` | driver code and data | the driver's vcmd jump-table pattern |
-| `$12C7-$135F` | the shared instrument table (the game copies it to `$5F46` at load) | same upload as the list |
-| `$1360-$13FF` | the song-list tree (the runtime list, uploaded verbatim) | the stock list's own bytes |
-| `$1400-$7FFF` | the song blocks (three upload regions) | per song: the playlist bytes located + structure-validated |
-| `$8000-$BFFF` | the DSP directory + BRR sample bank (DSP `$5D` = `$80`) | the directory's head bytes |
+| ROM `$70000` → ARAM `$0500` | driver payload (`len 0x0E3E`, payload at ROM `$70004`) | the driver's vcmd jump-table pattern |
+| ROM `$70000+` → ARAM `$5570` | the resident sound-effect block (`len 0x0A6B`); **the MUSIC INSTRUMENT TABLE is at ARAM `$5F46` = offset `$9D6` inside this block** | the driver's own instrument-table load pattern |
+| ROM `$70000+` → ARAM `$1360` | song-list tree **+ batch A** (`len 0x161D`) | the stock list's own bytes |
+| ROM `$718B1` (`len 0x161D`, tag `$14AA`) | song batch **A** | its list-tree content tag |
+| ROM `$72ED6` (`len 0x41FD`, tag `$1618`) | song batch **B** | its tag |
+| ROM `$1E400` (`len 0x19C6`, tag `$1378`) | song batch **C** | its tag |
+| ROM `$78000` (`len 0x50`) → ARAM `$8000` | sample DIR, 20 entries | the directory's head bytes; DSP `$5D` |
+| ROM `$78000+` (`len 0x6F20`) → ARAM `$8100` | BRR bank, **28,440 bytes** | the DIR's start deltas |
 
-* **The song list**: the stock soundtrack's 36 songs, a generated table (playlist address +
-  title) built exactly like FF5's `kFf5RomSongs` — every row located by the `.spc` fixture set's
-  decode and validated against the cartridge at open time.
-* **The region derivation and its two traps, both measured**: (1) the walk that validates a
-  candidate region MUST start at the playlist's own address — the first version started at the
-  region base and "validated" whatever bytes sat there, so ~11,000 coincidental bases in the
-  game-code area outscored the real regions; (2) the scan window must only require the song
-  content's span, not a full 64 KB ARAM window — the bound cut region B (at `$71B7A`) off
-  entirely. Region candidates are scored by how many table songs they validate (a real region
-  takes a whole group; a coincidental base takes one or two) and the acceptance test is the
-  song's own DECODE with notes — a base a few bytes off the true one can validate a repetitive
-  playlist and then decode garbage (measured on Valley of Bowser at trueBase+4).
-* **The instrument table trap**: the driver reads its table at `$5F46`, but the table's bytes
-  live in the upload block at `$12C7` — the game copies them at load time. Without that copy
-  every slot's SRCN reads stream bytes and nothing decodes ("none of the instrument slots
-  decoded to a playable sample", the first ROM-route run's failure).
+* **The song list**: 36 songs. Each row's `batchTag` (a list-tree content tag) pins WHICH of the three
+  upload batches the song's bytes come from — A: Star Road, Valley of Bowser, Wandering the Plains,
+  Yoshi's Island, Vanilla Dome, Title, Bowser's Castle Emerges, Special World; C: Yoshis are Home, Cast
+  List 37a/37b; B: the other 25. The 2026-10-24 route could not tell the batches apart (they overwrite
+  the SAME ARAM window) and accepted a song when "a playlist validates and the decode has notes" — so
+  **14 of 36 songs were assembled from the wrong batch and decoded into long garbage**: "04 Wandering
+  the Plains" 11,092 notes vs the hardware capture's 297, "03 Yoshi's Island" 8,928 vs 282, "05 Vanilla
+  Dome" 6,255 vs 845, "29 Game Over" 29,524 vs 122, "10a Special World" 322 vs 29,524 (batches
+  swapped). That is the user's "sequences are repeating themselves" **[measured, fixed]**: 36/36
+  ROM-vs-fixture parity in notes/tracks/endTick/playlist items, invariant to decoder changes.
+* **The sample-bank defects, both measured and fixed**: (1) the bank was ONE contiguous copy at
+  `dirHit-$8000`, but the DIR block's payload is followed by the NEXT block's descriptor, so every
+  sample landed **`$58` bytes early** — the DIR still read, the BRR chains did not; (2) the instrument
+  table was copied from the list upload's `$12C7`, which is not its source (the music table is the
+  resident block's ARAM `$5F46`, offset `$9D6` inside it). Before: **13 melodic + 8 drum rows / 768
+  bytes** of SPU-ADPCM; after: **20 DIR entries / 28,440 BRR bytes, byte-identical to the fixtures'
+  resident bank**, and `buildNinSpcBankForImport` yields **124 melodic + 10 drum rows / 252,240 sample
+  bytes** (every reached ProgramChange in every song resolves to a banked row). This is the user's
+  "wrong samples everywhere" — and the truncated bank is also the measured explanation for the
+  "all notes too staccato" on the build they tested (352-byte samples = clicks, not envelopes).
+* **The region derivation trap** (still true): the walk that validates a candidate song region must
+  start at the playlist's own address, and the acceptance test cannot be "it decodes with notes" —
+  score candidates by how many table songs they validate instead.
 
 ### 9.3 ACTRAISER AND ACTRAISER 2 MUSIC (new, 2026-10-25, `ninspc_actr_rom.h/.cpp`)
 
@@ -791,6 +824,13 @@ index 16-bit tables at the bases above; `$DA` finds the 9-byte records at `$5570
   FLG/noise vcmd), so they play the named record's BRR sample at the stream's pitch instead of
   noise; the `$DD` starting note is emitted as a note before the music `$DD`. No id failed and no
   other drops.
+* **THE EFFECT TEMPO IS STATED, NOT INHERITED (2026-10-25 audit round)**: the headerless streams
+  carry no tempo command, and the driver's song-start init writes tempo `$38` (`MOV A,#$38 / MOV
+  $10,A` at driver `$0A82`/`$0A8B`; SnesLab's SMW "SFX Sequence Format": all SFX are initially
+  handled at tempo `$38`). The synthetic song therefore starts with Earlier `$E2 $38`, which the
+  ordinary tempo path turns into **136.72 BPM** (`625*56/256` at 48 PPQN). Without it the transport
+  fell back to its 120 BPM default and every translated effect played ~12% slow — the user's
+  "sound effects tempo seems slow" on the SMW side [M: transport readback].
 * **Verification**: the gate (92 listed, 92/92 built and decoded with notes) plus an independent
   cross-check against the `IsoFrieze/SMWDisX` disassembly: its `SFXPtrs1DF9` (42 dw), `SFXPtrs1DFC`
   (52 dw), `SFXDSPSettings` (19 records) and the effect block match the ROM bytes, and of its 90
@@ -836,6 +876,21 @@ Both Quintet games have a **resident sound-effect bank**, uploaded by the same
   unreachable junk the game's OWN ARAM layout produces (the instrument-table page crosses the
   sample bank at `$3000`/`$1400`; the music snapshot route has the same overlap) — the effects name
   only rows 0..11.
+* **THE EFFECT TEMPO IS THE DRIVER'S SFX TICK, NOT THE STREAM'S `$E7` (2026-10-25 audit round,
+  measured in the driver's disassembly)**: on the Quintet games the `$E7` tempo handler is
+  **SFX-gated** — `A1 $08B3: mov A,$34 / bne +4 / mov A,#0 / movw $52,YA / ret` — so with `$34=$FF`
+  (SFX mode) it never writes the music tempo cell. All 39 effect streams carry the composer default
+  `$E7 34` (126.95 BPM), which the driver does NOT apply on hardware. The SFX stream advances on a
+  SEPARATE timer accumulator (`$0DA0` called every 4 timer0 steps; timer0 target `$10`) at ≈8.5 ms
+  per duration unit ≈ **147.06 BPM at 48 PPQN**. The bridge's `fixedTempoPeriod` option is set by
+  the Quintet effect route only (`ninSpcSfxFixedTempoPeriod()` = period 31,618), so effects now
+  transport at 147.06 BPM — the user's "sound effects tempo seems slow" (the old route honoured the
+  stream's 126.95 BPM, ~16% slow). The suppressed source tempo events are COUNTED in the bridge
+  tally, not silently dropped. Caveat, named: the 8.5 ms step is derived from the driver's timer
+  arithmetic, not frame-traced — there is no bootable effect `.spc` (the assembled image's PC=0 makes
+  the driver idle in Mesen, proven), so if a bootable image ever exists this is the number to verify
+  first. SMW's translated effects are unaffected: their engine really does run at its stream tempo
+  `$38` (see §9.4).
 
 ### 9.6 THE APPLICATION PATH, MEASURED ON THE SHIPPED ROUTE
 
@@ -844,14 +899,20 @@ Headless, through the same functions a user's clicks call (`--rom`/`--snes-song`
 was `akseq-verify.exe`, linked from the SAME objects):
 
 * `--rom "ActRaiser (USA).sfc"` → `rom: … (19 song(s))`; `--snes-song 0` → `[ActRaiser (USA)] 01
-  Opening`, **8 tracks / 1224 notes**, session driver `actraiser`, bank 54 articulations / 154,464
-  bytes SPU-ADPCM, ARAM `12K / 64K`.
+  Opening`, **8 tracks / 1208 notes** (VGMTrans 1208), session driver `actraiser`, bank 54
+  articulations / 154,464 bytes SPU-ADPCM, ARAM `12K / 64K`; `--snes-song 1` BF=`02 Sky Palast`; the
+  Song Info card shows BPM 119.63, Loop `0..6240` and the captured echo state (EDL 2 = 32 ms, EFB
+  -90, EVOL 48, EON `$7F`, FIR flat).
 * `--rom "ActRaiser 2 (USA).sfc"` → 15 songs; `--snes-song 0` → `01 Title`, 8 tracks / 915 notes,
   driver `actraiser2`, bank 52 articulations / 183,360 bytes.
-* `--rom "Super Mario World (USA).sfc"` → 36 songs; `--snes-song 6` → `02 Title`, 8 tracks / 7452
-  notes, driver `smw`, N-SPC bank 10 articulations.
-* `--snes-sfx 0` opens a sound effect on both SMW and ActRaiser (the effect loads through
-  `openSpcBytes`, so its bank/bridge/playback are the ordinary ones).
+* `--rom "Super Mario World (USA).sfc"` → 36 songs; `--snes-song 6` → `02 Title`, 8 tracks / 662
+  notes / 4968 ticks (`42.39 s` at 146.48 BPM; VGMTrans's own MIDI is 662 notes / 4960 ticks), driver
+  `smw`, N-SPC bank **124 melodic + 10 drum rows / 252,240 sample bytes**.
+* `--rom "Super Mario All-Stars (USA).sfc"` → **95 songs** listed (3 front-end, 24 SMB1, 2 Lost
+  Levels, 16 SMB2, 50 SMB3); `--snes-song 0` → `Title`, 8 tracks / 177 notes, driver `smas`.
+* `--snes-sfx 0` opens a sound effect on SMW and ActRaiser (the effect loads through `openSpcBytes`,
+  so its bank/bridge/playback are the ordinary ones); ActRaiser effects transport at **147.06 BPM**
+  (the driver's own SFX tick, §9.8.5), SMW effects at **136.72 BPM** (their engine's tempo `$38`).
 * `--snes-effects <dir>` writes SMW 92 + `manifest.tsv` and ActRaiser 39 + `manifest.tsv`, every
   row `reimport=ok`.
 * The Song List pane shows `SNES ROM / 36 songs in collection`, the Music | Sound Effects strip and
@@ -882,6 +943,205 @@ places this document already records as open. That audit is the next round's, by
   byte is the game's own (`$2C`/`$10`), which is what the bank builder reads.
 * **The `.spc` fixtures remain an oracle, not an input**: the app opens the cartridge; the fixtures
   are used to derive and to verify.
+
+## 9.8 THE 2026-10-25 SECOND-PASS AUDIT: THE USER'S REPORT, MEASURED AND FIXED
+
+The user's list (verbatim intent): *ActRaiser 1/2* — no echo (support it + Song Info details + a tab);
+FF7 "Crossfade" wrongly detected + spurious effect tabs ("Are the opcodes wrong? vgmtrans may help but
+we may need to redo our research on the formats"); "ALL NOTES ARE TOO STACATTO … they stop short" (4th
+report); "no pitch bends in any of the songs or sound effects. The pitch tab is there but it's being
+misinterpreted"; "sound effects tempo seems slow"; SFX 00 "faster echo and the echos are getting
+quieter but in the sequencer, there's no Volume tab? and markers is showing but no markers in? our
+opcode detection is all off here". *SMW* — "sequences are repeating themselves", "Wrong samples
+everywhere", "all the above issues". *Super Mario All-Stars* — "Not even loading or working". Plus a
+dedicated vibrato/tremolo LFO audit ("I am hearing issues with vibrato too") and the standing rule
+**"use Mesen 2 MCP as your oracle of truth"**.
+
+This round used: headless **Mesen 2** captures of the full 128-byte S-DSP register file per emulated
+frame (plus audio where needed), **VGMTrans** (its decoder source and its MIDI export) as the format
+reference, and the user's `.spc`/ROM fixture sets. Five owners worked disjoint files; every fix below
+is pinned by a gate (`ninspc_decode_audit`, `ninspc_convert_audit`, `ninspc_lanes_audit`,
+`ninspc_smw_rom_audit`, `ninspc_vibrato_audit`, beside the five existing N-SPC gates).
+
+### 9.8.1 Decode laws that were wrong (and are now pinned)
+
+The vcmd MAP itself was right for every command; the defects were status ranges, state application,
+playlist section semantics, the echo register map, and the writer. Corrected (each cited in
+`tests/ninspc_decode_audit.cpp`, which checks all 27 Standard + 25 Earlier vcmds event-by-event
+against VGMTrans and the drivers' own tables):
+
+| defect | wrong | corrected | measured evidence |
+|---|---|---|---|
+| section length | max over tracks ("until every track ends") | **first active track's `$00`** ends the section; events past it dropped, sounding note clamped, boundary tick in slot order | SMW Title 20304/1415 → **4968/662** = VGMTrans per-track `[159,262,64,132,38,0,7,0]`; Forest 5960→792 (VGMTrans 790); Athletic 22476→4800 (4798); ActRaiser Opening 7776/1224→6240/1208 (6238/1208) |
+| Earlier status `$C8-$CF` | zero-time Unknown skips | full-duration **Rest** events | driver `bank_0E.asm:131-136` + caller `:1079-1093`; SnesLab "$C6 Tie, $C7-$CF Rest"; Forest's missing 25 ticks |
+| global transpose `$E9`/`$E4` | post-section scan read `vcmdBase+9` = `$E3` (TEMPO FADE) as a transpose | applied at the command's own position, by reference | 13 SMW files had keys shifted up to ±120 semitones and clamped to 0/191 |
+| playlist locator | backward walk started 1-2 entries early on 3 SMW files; Cast List loop entry refused | clean-decode candidate start named in diagnostics; jump-destination extension | 37 unknown-opcode events removed from the SMW corpus; Forest start `$136E`→`$1372` |
+| S-DSP echo registers | EDL from `$6D` (ESA), EFB from `$6E`, EVOL from `$7C` (ENDX), FLG bit inverted | **EDL `$7D` (low nibble), EFB `$0D` raw signed, EVOL-L `$2C` raw, EON `$4D`, FLG `$6C` bit5 = write DISABLE, ESA `$6D`, FIR `$0F/$1F/…/$7F`** | Mesen: Opening constant FLG=`$00`, EON=`$7F`, EVOL 48/48, EDL=2, EFB=`$A6`, ESA=`$EF`, FIR flat |
+| playlist loop markers | not filled | document markers from the playlist jump (UI lanes/tabs read them) | Opening Loop Start t96 / End t6240; Title t360/t4968 |
+| writer round-trip | echo document-to-document mismatch; event-less slots wrote a lone `$00`; flattened timing from model deltas | verbatim echo comparison, zero section pointers, model-tick timing with padding | `ninspc_spc` re-encode 662/662, verbatim diff 0 |
+| SMAS profile | no profile → All-Stars refused | `NinSpcProfile::Smas` claimed by CONTENT (Standard gate + canonical table + layout + instr-table load, and neither Quintet `$E0` handler) | 94/94 SMAS-shape rips decode; no injected anchors |
+
+### 9.8.2 Echo: hardware truth, the bridge, and the UI
+
+The user said "no echo being used". The root causes were three, all measured on hardware:
+
+1. **The send was per-track instead of per-voice.** `$F5`'s EON byte is the S-DSP **EON register** — a
+   global voice mask. The old bridge emitted one `0xC2` on the track that happened to carry `$F5`
+   (and only when that track's own bit was set), so on Opening only voice 0 reached the echo. Now the
+   mask is applied globally: Opening gets sends on tracks 0-6 and off on 7, exactly `EON=$7F`.
+2. **The feedback byte lost its sign.** EFB is a signed 8-bit register; hardware Opening is `$A6` =
+   **-90** (a decaying echo). The old law masked `& 0x7F` → +38 — a GROWING echo. Fixed in the
+   decoder, the bridge, the model doc and the UI (Song Info shows `-90`; the rack Echo page is
+   `-128..127`).
+3. **`$F8` forced the unit on**; it now only sets the EVOL target (the driver does not enable echo
+   there). EVOL rides an `0xEA` depth cue.
+
+Hardware registers for ActRaiser "01 Opening", constant over 4,507 frames: `FLG=$00` (echo write
+enabled), `EON=$7F`, `EVOL L/R 48/48`, `EDL=2` (=32 ms), `EFB=$A6` (-90), `ESA=$EF`, FIR flat
+`7F 00 00 00 00 00 00 00`. The bridged model now reports `enabled=1 EON=$7F EDL=2 EFB=-90 EVOL=48`,
+and the Player's echo unit reports audible. Control: SMW "02 Title" is DRY on hardware by the song's
+own command (`FLG=$20` = echo write disabled, `EON=$00`, `EVOL 0/0`) — the document's `$F0` EchoOff is
+faithful, SMW Title is not an echo song.
+
+The UI: the effects rack is **driver-aware** now (`ninSpcDialectOf`), so the FF7 typed effect kinds
+(Crossfade, Sustaining, SampleOffset, …) can never appear on an N-SPC document — that is the "FF7
+Crossfade wrongly detected" fix; N-SPC gets its own **Tempo** page (from the driver's own tempo
+command), **Volume**, **Pan**, **Vibrato/Tremolo** and **Echo** pages. Song Info gained a seven-row
+**DSP ECHO** card (Enabled, EDL, Signed EFB, EVOL, EON with the voice list, FIR, State Source); the
+EDL row's value column was measured blank and fixed. **Markers** appear only when the document carries
+a real playlist loop (the old phantom "markers but no markers in"). The Song Info BPM reads the
+driver's own tempo law, and the missing **Volume tab on the SFX pages** now exists (the SFX 01 shot
+shows `Main | Tempo | Volume` with a real Volume lane).
+
+### 9.8.3 Pitch bends: the delay and the absolute target
+
+The user: "no pitch bends in any of the songs or sound effects … the pitch tab is there but it's
+being misinterpreted". Root cause, measured on Opening's `$F9 1E 12 BA` at t6912 (delay 30, length 18,
+**absolute target note 58**): the bridge emitted `0xA4 {length, target-0x80}` AT THE COMMAND TICK, so
+the same-tick note-on cleared the wheel → **zero audible bend**, and the absolute target was read as
+"+58 semitones". Now the bend is scheduled at `commandTick + delay` (t6942) with the delta between the
+absolute target and the note the bend starts from (**-3 semitones** here), and `$F1`/`$F2` keep their
+delays. The pitch lane is derived from these commands; the AKAO-family answer is removed from
+`applySourcePitchPolicy` for S-DSP-hardware sessions (WrapSnes + S-DSP PMON + S-DSP echo), which is
+what made an N-SPC session ask FF7/PSX questions about pitch range.
+
+**`$F4` TUNING (the user's "detune in Sky Palast is far too deep")**: the N-SPC operand is
+`newTuning/256 × 100` CENTS (VGMTrans `NinSnesSeq.cpp` EVENT_TUNING) — Sky Palast's `$F4 0A` is +3.9
+cents — but the bridge passed the byte through RAW into the model's `0xD8` tuning command, whose FF7
+unit is 1/128 octave = **9.375 cents per step**, so the app played +93.75 cents: 24x too deep. The
+bridge now rescales to the nearest model step (Sky Palast's byte → 0, error < 4.7 cents) and counts
+the rescale in its tally; `ninspc_convert_audit` [3b] pins it.
+
+### 9.8.4 Staccato: measured, not claimed
+
+The 4th report "ALL NOTES ARE TOO STACATTO". The bridge's gate was `sounded - 2` ticks — the FF7
+delta-2 convention imposed on a driver that key-offs AT the sounded tick; it now gates the whole
+sounded length. Measured on ActRaiser Opening against a Mesen audio capture (RMS-aligned, 734 matched
+notes): the app's audible length was already within 1% of hardware (median app/hw 0.99; 0.995
+hardware-audible/app-gate), so Opening was NOT badly staccato — the catastrophic staccato the user
+heard is best explained by the SMW capture's 352-byte truncated sample bank on the build they tested
+(now 252,240 bytes, §9.2), where truncated samples sound as clicks rather than held notes. Stated as
+measured, not claimed fixed for their ears. Named candidate if staccato persists: VGMTrans's
+`getEffectiveNoteDuration` keeps a span-2 UPPER clamp while the SMW driver's own law has none
+(`bank_0E.asm VCmdLens` path), so our full-length notes can be up to 2 ticks shorter; that clamp is
+the documented model law (§2.3/§4) and changing it is a measured follow-up, not a guess.
+
+### 9.8.5 Tempo: the transport was right, the report line was wrong, and the SFX tempo was gated off
+
+* **SMW music**: Mesen onset fit over 1,229 note onsets = **150.24 BPM** (sharp: median fit error
+  0.00 ms). The Player/transport at 146.48 BPM is 2.5% away, inside the 16.6 ms frame quantisation.
+  The old `--report` line said 114.53 BPM (31% off) because it read AKAO `0xE8` as a tempo period on
+  an N-SPC document — where `0xE8` is the Earlier **volume fade** — and its earliest-tempo scan also
+  kept the FIRST track at a same-tick tie instead of the driver's last writer. Both fixed (the report
+  now uses the N-SPC tempo law; same-tick tie = later track, matching the Player and the hardware).
+* **ActRaiser SFX**: `$E7` is SFX-gated (see §9.5) — the stream's 126.95 BPM is never applied on
+  hardware. The effect engine runs on its own timer at ≈147.06 BPM; the app now plays there, the
+  bridge counts the suppressed source tempo events, and **the Sound Effect's Song Info card shows the
+  played 147.06 BPM** (the user's "why don't SFX show tempos?" — the old card read no tempo at all for
+  any SFX, because the facts fill only understood AKAO `0xE8`; it now reads the N-SPC law and, for
+  this route, the fixed SFX rate the transport uses). **SMW SFX**: the streams carry no tempo; the
+  driver's `$38` is now stated in the synthetic song → 136.72 BPM (was the 120 BPM transport default),
+  and the card shows it.
+* **Open**: no bootable effect `.spc` exists (the assembled effect image has PC=0 and the driver
+  idles in Mesen — proven), so the 8.5 ms SFX step is a derivation from the timer arithmetic, not a
+  frame trace. The music tempo law itself is hardware-verified.
+
+### 9.8.6 Vibrato and tremolo: the measured LFO law
+
+Audited against three headless Mesen captures (full S-DSP register file per frame). The measured law:
+an 8-bit phase accumulator adds `rate` per driver tick (f = rate × ticks/s / 256); the triangle index
+is `(phase<<2)` with the bit-6 inversion and sign from bit 7; the offset is
+`±(depth*index)>>8` units of the driver pitch word, 256 units = 1 semitone, so **peak-to-peak =
+0.778 × depth cents** (constant in cents across octaves); the delay is in ticks from each key-on and
+the phase restarts every note; `$F0` is a per-note **fade-IN** over its operand, not a fade-to-target.
+
+| fixture | hardware (Mesen) | app after fix | old app |
+|---|---|---|---|
+| ActRaiser "04 Fillmoa" `$E3 20 30 100` | 5.464 Hz, p-p 75.6 cents, delay 20 ticks | 5.474 Hz, 77.4 c, 20.2 ticks, triangle corr 0.996 | ~0.6 Hz FF7 grid, asymmetric |
+| SMW "02 Title" `$DE 35 17-19 64` | 8.586/7.51 Hz, 46.4 c, delay 35 | 8.152 Hz, 48.9 c, 35.3, corr 0.995 | inert |
+| ActRaiser "13 Satan" `$E3 36 13 120` + `$F0 60` | 5.464 Hz, 93.1 c, fade 0→full over 60 ticks | matches law, fade rendered | fade dropped |
+
+Fixed in three layers: the bridge (`$E3`→`0xB4 {delay, rate, shape 16}` + `0xB5`, `$EB` likewise,
+`$F0`→`0xDD` fade; the old emission was hardcoded delay 9 + FF7 shape), the Player (a shape-16 S-DSP
+LFO renderer + a `SdspVibratoFade` cue, unreachable for every other driver so FF7/FF8/FF9/FFX/FF4-6
+are untouched), and `ui/playback.cpp` (the S-DSP-hardware predicate). `tests/ninspc_vibrato_audit.cpp`
+measures the app's render against the law and the three hardware numbers and asserts the bridge's
+(delay, rate, depth) multiset equals the source commands. Named approximations: tremolo amplitude
+still uses FF7's depth/128 swing (its rate and triangle are the driver's; the S-DSP volume law was not
+measurable at 60 Hz), the fade's terminal integer step, and a tempo change inside one armed note.
+
+### 9.8.7 SMW and Super Mario All-Stars: see §9.2 and the numbers here
+
+* **SMW "Wrong samples everywhere"**: the DIR+BRR now match the fixtures byte-for-byte (20 entries /
+  28,440 bytes) and the bank yields 134 articulations / 252,240 sample bytes (was 13 rows / 768 B).
+  Root causes: contiguous copy shifted every BRR `$58` early; instrument table read from `$12C7`
+  instead of the resident block at `$5F46`.
+* **SMW "sequences repeating themselves"**: the upload-batch defect in §9.2 — 14 of 36 songs from the
+  wrong batch, some 3-370x too long. Now 36/36 parity; the remaining question is the SONG LOOP LENGTH
+  on hardware (an 80 s actr-trace shows a real 38.6 s structural period and no restart; a ≥180 s
+  capture is the one named follow-up before claiming that item closed end-to-end).
+* **Super Mario All-Stars "not even loading or working"**: new reader `ninspc_smas_rom.h/.cpp` probes
+  the cartridge BY CONTENT (no injected anchor bytes): driver blocks ARAM `$0500`/`0x340` and
+  `$0840`/`0x1DC0`, instrument table `$3D00`/`0x9C` (the driver's own `$E0`-handler load resolves it),
+  DIR+BRR chain `$3C00`/`$4000`, five song upload blocks landing at `$C000` (tags `$C004/$E1AC/$CC3F/
+  $C224/$C0CF`, lengths `0x47E/0x3761/0x2CCE/0x346D/0x1CF6`), song area `$C000-$F7FF`. The shell
+  probes it after SMW, lists **95 songs** (3 front-end, 24 SMB1, 2 Lost Levels, 16 SMB2, 50 SMB3) with
+  driver id `smas`, and opens a row through the ordinary snapshot path (`buildNinSpcSmasRomSpc` +
+  `decodeNinSpcSpc`, with the SMAS profile). Measured: **92/95 assemble and decode with notes, 92/92
+  equal their rip's decode** (notes/tracks/endTick/playlist items). The 3 named refusals (rips 114/336
+  "Time Up Warning", 329 "Chamber Open") hold a section cursor that does not point at a playlist, so
+  the decoder meets `$FF` outside the driver's 27-command table — the gate asserts the RIP itself
+  refuses with the same reason, so the cause is the capture, not the assembly; a locator improvement
+  could open them (named follow-up). Four further rips are excluded by name (cursor `$0000` = no song
+  playing: Nintendo logo, two intro chatters, Screen Down). All-Stars SOUND EFFECTS are not read this
+  round (named limit: no effect table decoded).
+
+### 9.8.8 Verification of this round
+
+* Gates (all green in `build-ui`): `ninspc_spc` (verbatim round trip, re-encode 662/662),
+  `ninspc_cart`, `ninspc_actr_rom`, `ninspc_actr_sfx`, `ninspc_smw_sfx`, `ninspc_decode_audit`
+  (0 failures), `ninspc_convert_audit` (28 checks: staccato/echo/pitch/SFX-tempo/loop),
+  `ninspc_lanes_audit` (117 documents: lane/tab sets, echo values against the EON history, markers),
+  `ninspc_smw_rom_audit` (36/36 parity, DIR+BRR byte-identical, 92/95 All-Stars + 92/92 parity,
+  negatives refused by name), `ninspc_vibrato_audit` (measured law vs three Mesen numbers), and
+  `effect_nodes` 221/221 (the non-N-SPC effect vocabularies are byte-identical).
+* The app was verified on the shipping binary `build-ui/ui/akseq-qt.exe` (the canonical link was free
+  this round) and on `dist/8Cetra/8Cetra.exe` after packaging: SMW Title 662 notes/4968 ticks at
+  146.48 BPM, ActRaiser Opening 1208 notes with the Song Info echo card reading `EDL 2 x 16 ms = 32 ms,
+  EFB -90, EVOL 48, EON $7F (1..7), FIR flat`, ActRaiser SFX at 147.06 BPM, SMW SFX at 136.72 BPM,
+  All-Stars listing 95 songs and opening `Title` (177 notes, driver `smas`). Screenshots were looked
+  at, not just captured (Song Info cards, effect rack tabs/lanes, SFX Volume tab, All-Stars list).
+* Mesen evidence is on disk under `scratch/nspc_audit2/**` (per-frame DSP register JSONL for
+  Opening (4,507 frames, plus a same-run audio capture), SMW Title (4,804 frames/79.9 s), Fillmoa,
+  SMW Title LFO, Satan, and the idle-driver All-Stars effect proof). One instance at a time, headless,
+  every launch through `tools/mesen_launch.ps1` with the MOTW precheck; none left running.
+* **Not claimed**: music fidelity (the user's explicit "we will fix that later"); the SMW loop-length
+  hardware verdict (≥180 s capture); the 8.5 ms ActRaiser SFX rate (derived, not frame-traced);
+  `$F7` FIR-index resolution from a snapshot (captured curve kept, substitution counted); the
+  per-song `$FA` percussion map (all 34 ActRaiser songs agree with the captured `$ZP5F`); tremolo
+  amplitude; the 3 All-Stars `$FF` captures and All-Stars SFX; Suzuki drivers deliberately untouched
+  (they are S-DSP hardware too but unmeasured — the playback predicate change names them as an open
+  item rather than changing them blind).
 
 ## 10. THE CROSS-SONG SPILL REPORT: TESTED AT THE APP LEVEL (2026-10-24)
 

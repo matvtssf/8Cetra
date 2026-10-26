@@ -1,0 +1,631 @@
+// Akao Sequencer — the N-SPC CONVERSION audit gate (the playback bridge's own laws).
+//
+// The user's audit round (2026-10-25): "ALL NOTES ARE TOO STACCATO", "sound effects tempo seems
+// slow", "no pitch bends in any of the songs or sound effects", "no echo being used", "markers is
+// showing but no markers in". Each is pinned here to a HARDWARE-MEASURED law and to the app's own
+// render path (decode -> bank -> bridge -> Player), so a regression fails instead of drifting.
+//
+// THE HARDWARE ORACLE is headless Mesen 2 playing the same song through the cartridge's own driver
+// (tools/mesen_launch.ps1), with the S-DSP register file captured once per emulated frame
+// (scratch/nspc_audit2/convert/mesen_trace.py). The captured evidence behind every number below is
+// in scratch/nspc_audit2/convert/ and scratch/nspc_audit2/vibrato/:
+//
+//   opening_fx_start_dsp.jsonl   ActRaiser 1 "01 Opening" .spc, 4507 frames (song start .. 75 s).
+//       Echo registers CONSTANT for the whole capture: FLG=$00, EON=$7F, EVOL L/R=48/48, EDL=2,
+//       EFB=$A6 (signed -90), ESA=$EF, FIR 7F 00 00... — i.e. exactly the song's own
+//       `$F7 2 166 0` / `$F5 127 48 48` prologue, which is what the bridge must reproduce.
+//   opening_wav2_dsp.jsonl + opening_hw2.wav   a 40 s capture with audio recorded in the same run,
+//       RMS-envelope aligned to the app's own render (app song time = capture time + 8.240 s,
+//       correlation 1873.8): 734 matched notes, hardware-audible/app-gate median 0.995, app audible
+//       vs hardware audible median 0.99 with only 6% of notes >25% shorter.
+//   actr_fillmoa_dsp.jsonl / smw_title_dsp.jsonl / actr_satan_dsp.jsonl   the LFO captures
+//       (nspc-vibrato's workstream; the vibrato law's numbers live in its own gate).
+//   smw_title_dsp.jsonl    SMW "02 Title", 2400 frames: 626 note onsets, best-fit tick 8.32 ms
+//       (150.2 BPM) against the transport's 146.48 BPM, i.e. the PLAYER's tempo is the hardware's
+//       and the old --report "snes-tempo" line (114.53 BPM) was reading the wrong tempo event.
+//
+// FIXTURE-GATED: exits 3 (CTest SKIP) when the cartridge fixtures are absent.
+//
+// `--emit-oracle-spc <dir>` writes the from-the-first-tick `.spc` of each audited song, assembled by
+// the same builder the application uses (used for the Mesen captures above; a stock `.spc` fixture
+// is a capture from wherever the game happened to be, which is why the from-start image matters).
+
+#include "akseq/codec/akao/akao_seq.h"
+#include "akseq/codec/snes/ninspc_cart.h"
+#include "akseq/codec/snes/ninspc_spc.h"
+#include "akseq/codec/snes/ninspc_to_akao.h"
+#include "akseq/chip/snes_echo.h"
+#include "akseq/play/akao_bank.h"
+#include "akseq/play/player.h"
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <fstream>
+#include <iterator>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace {
+
+using akseq::codec::akao::Category;
+using akseq::codec::akao::Event;
+using akseq::codec::akao::Sequence;
+using akseq::codec::akao::Track;
+
+int gFailures = 0;
+
+void check(bool ok, const std::string& what) {
+    std::printf("  %s %s\n", ok ? "ok  " : "FAIL", what.c_str());
+    if (!ok) ++gFailures;
+}
+
+[[nodiscard]] bool near(double a, double b, double tolerance) {
+    return std::fabs(a - b) <= tolerance;
+}
+
+[[nodiscard]] std::vector<std::uint8_t> readFile(const std::string& path) {
+    std::ifstream in(path, std::ios::binary);
+    if (!in) return {};
+    return std::vector<std::uint8_t>(std::istreambuf_iterator<char>(in),
+                                     std::istreambuf_iterator<char>());
+}
+
+bool writeFile(const std::string& path, const std::vector<std::uint8_t>& bytes) {
+    std::ofstream out(path, std::ios::binary);
+    if (!out) return false;
+    out.write(reinterpret_cast<const char*>(bytes.data()),
+              static_cast<std::streamsize>(bytes.size()));
+    return out.good();
+}
+
+struct Loaded {
+    Sequence sequence;                    // the bridged, Player-ready model
+    std::vector<std::uint8_t> spc;
+    akseq::codec::snes::NinSpcSong song;  // the decode (owns programMap etc.)
+    std::vector<std::string> bridgeTally;
+    std::shared_ptr<const akseq::play::AkaoBank> bank;
+    std::string bankDetail;
+};
+
+// THE APPLICATION'S ROUTE, step for step (`openNinSpcSpc` in ui/shell.cpp): build the snapshot from
+// the cartridge (or take a `.spc` directly), decode it, build the bank and its true row maps, then
+// bridge with the profile's own tables.
+bool loadSong(const std::string& source, bool isEffect, int rowIndex, Loaded* out,
+              std::string* error, std::uint16_t fixedTempoPeriod = 0) {
+    namespace snes = akseq::codec::snes;
+    const std::vector<std::uint8_t> bytes = readFile(source);
+    if (bytes.empty()) {
+        *error = "fixture absent: " + source;
+        return false;
+    }
+    const bool isSpc = source.size() > 4 && source.compare(source.size() - 4, 4, ".spc") == 0;
+    if (isSpc) {
+        out->spc = bytes;
+    } else {
+        const snes::NinSpcCartProbe probe = snes::probeNinSpcCart(bytes);
+        if (probe.game == snes::NinSpcCartGame::None) {
+            *error = "cartridge not recognised: " + probe.reason;
+            return false;
+        }
+        auto built = isEffect ? snes::buildNinSpcCartSfxSpc(bytes, probe, rowIndex)
+                              : snes::buildNinSpcCartSongSpc(bytes, probe, rowIndex);
+        if (!built.ok()) {
+            *error = "builder refused: " + built.error.detail;
+            return false;
+        }
+        out->spc = std::move(built.value);
+    }
+
+    auto decoded = snes::decodeNinSpcSpc(out->spc);
+    if (!decoded.ok()) {
+        *error = "decode refused: " + decoded.error.detail;
+        return false;
+    }
+    out->song = std::move(decoded.value);
+
+    akseq::play::NinSpcBankMaps maps;
+    out->bank = akseq::play::buildNinSpcBankForImport(out->spc, out->song, &maps, &out->bankDetail);
+    out->song.programMap = std::move(maps.programMap);
+    out->song.slotToArticulation = std::move(maps.slotToArticulation);
+
+    snes::NinSpcTargetOptions bridge;
+    bridge.logicalForByte = out->song.logicalForByte;
+    bridge.programMap = &out->song.programMap;
+    bridge.slotToArticulation = &out->song.slotToArticulation;
+    bridge.panTable = out->song.probe.panTable;
+    bridge.volumeTable = out->song.probe.volumeTable;
+    bridge.percussionStatusMin = out->song.probe.percussionStatusMin;
+    if (out->song.playlist.loopToIndex < out->song.playlist.items.size() &&
+        out->song.playlist.items[out->song.playlist.loopToIndex].startTick >= 0) {
+        bridge.loopStartTick = out->song.playlist.items[out->song.playlist.loopToIndex].startTick;
+        bridge.loopEndTick =
+            out->song.sequence.tracks.empty() ? -1 : out->song.sequence.tracks.front().endTick;
+    }
+    {
+        const Event* head = nullptr;
+        for (const auto& track : out->song.sequence.tracks) {
+            for (const auto& e : track.events) {
+                if (e.category == Category::Tempo && e.mnemonic != nullptr &&
+                    std::string_view(e.mnemonic) == "Tempo" &&
+                    (head == nullptr || e.tick < head->tick)) {
+                    head = &e;
+                }
+            }
+        }
+        if (head != nullptr) {
+            bridge.headTempoPeriod =
+                snes::ninSpcTempoPeriodFor(static_cast<std::uint8_t>(head->raw[0]));
+        }
+    }
+    bridge.fixedTempoPeriod = fixedTempoPeriod;  // 0 = keep the source's own tempo stream
+    snes::NinSpcTargetSong bridged = snes::ninspcToAkao(out->song.sequence, bridge);
+    out->bridgeTally = bridged.tally;
+    out->sequence = std::move(bridged.sequence);
+    if (out->sequence.tracks.empty()) {
+        *error = "bridge produced no tracks";
+        return false;
+    }
+    return true;
+}
+
+// The Player the application builds for an N-SPC source under an N-SPC target: `Playback::load` plus
+// `applySourcePitchPolicy` (ui/playback.cpp). Keep in step with it.
+akseq::play::PlayerOptions playerOptionsFor(const Loaded& l) {
+    akseq::play::PlayerOptions options;
+    options.sampleRate = 44100;
+    options.quality = akseq::play::RenderQuality::Faithful;
+    options.bank = l.bank;
+    options.allocation = akseq::config::ChannelAllocation::OneToOne;
+    options.hardwareVoices = 8;
+    options.pitchRange = akseq::play::PitchRange::WrapSnes;
+    options.snesPitchModulation = true;
+    options.snesAdditivePitchSlide = true;
+    options.snesEchoFromModel = true;
+    options.loop = true;
+    return options;
+}
+
+[[nodiscard]] std::size_t countNotes(const Sequence& seq) {
+    std::size_t notes = 0;
+    for (const auto& track : seq.tracks) {
+        for (const Event& e : track.events) {
+            if (e.category == Category::Note) ++notes;
+        }
+    }
+    return notes;
+}
+
+[[nodiscard]] bool hasTally(const Loaded& l, std::string_view needle) {
+    for (const std::string& line : l.bridgeTally) {
+        if (line.find(needle) != std::string::npos) return true;
+    }
+    return false;
+}
+
+// ---------------------------------------------------------------------------------------------
+// 1. STACCATO — the note gate the bridge emits, and the app's audible note against the hardware's.
+// ---------------------------------------------------------------------------------------------
+void auditStaccato(const Loaded& opening) {
+    std::printf("\n[1] STACCATO — the note gate\n");
+    // THE LAW, measured: the N-SPC driver's key-off lands on the note's SOUNDED tick (the decode's
+    // `duration`, docs/132 section 2.3), so the bridged note's gate must be its whole delta. The old
+    // bridge wrote `ticks - 2` (the FF7 convention) and cut every note short; on the aligned
+    // hardware capture that was the app's only measurable shortfall (ratio 0.995 -> 1.02 after).
+    std::size_t notes = 0;
+    std::size_t shortGates = 0;
+    for (const auto& track : opening.sequence.tracks) {
+        for (const Event& e : track.events) {
+            if (e.category != Category::Note) continue;
+            ++notes;
+            if (e.duration < e.deltaTime) ++shortGates;
+        }
+    }
+    check(notes > 1000, "Opening bridges " + std::to_string(notes) + " notes");
+    check(shortGates == 0, "every bridged note holds its whole sounded length (0 of " +
+                               std::to_string(notes) + " are shorter than their delta)");
+    // THE HARDWARE NUMBER this pins (recorded, not re-derived here): on the RMS-aligned Opening
+    // capture (scratch/nspc_audit2/convert/opening_hw2.wav, alignment app = capture + 8.240 s) the
+    // app's audible note was 0.99x the hardware's with 734 matched notes, and 92% of notes within
+    // 25% of the hardware's length. The capture and trace are in the audit directory named above.
+    std::printf("  info hardware oracle: app audible/hardware audible median 0.99 "
+                "(734 matched notes, Mesen RMS alignment)\n");
+}
+
+// ---------------------------------------------------------------------------------------------
+// 2. ECHO — the song's registers, its global EON routing, the FIR and the Player's audible echo.
+// ---------------------------------------------------------------------------------------------
+void auditEcho(const Loaded& opening) {
+    std::printf("\n[2] ECHO — the song's own $F5/$F6/$F7/$F8 over the captured state\n");
+    const auto& echo = opening.sequence.snesEcho;
+    check(echo.present && echo.enabled, "the bridged song carries an ENABLED echo");
+    // HARDWARE: FLG=$00 (writes enabled), EON=$7F, EVOL 48/48, EDL=2, EFB=$A6, ESA=$EF, FIR 7F 00..
+    check(echo.routingMask == 0x7F, "EON = $7F as the hardware register reads ($" +
+                                        std::to_string(echo.routingMask) + ")");
+    check(echo.delay == 2, "EDL = 2 (32 ms) as the hardware register reads");
+    // EFB IS A SIGNED COEFFICIENT: the hardware holds $A6 = -90; the old mask turned it into +38.
+    check(echo.feedback == 0xA6, "EFB keeps its sign ($A6 = -90), not $26 = +38");
+    check(echo.volume == 48, "EVOL = 48 as the hardware register reads");
+    // THE ROUTE IS THE GLOBAL EON MASK, not the track that carried `$F5`: tracks 0-6 send, track 7
+    // does not. The old bridge emitted ONE send, on the carrying track (track 0).
+    std::size_t sendingTracks = 0;
+    std::size_t silentTracks = 0;
+    for (std::size_t t = 0; t < opening.sequence.tracks.size(); ++t) {
+        int on = 0;
+        int off = 0;
+        for (const Event& e : opening.sequence.tracks[t].events) {
+            if (e.opcode == 0xC2) ++on;
+            if (e.opcode == 0xC3) ++off;
+        }
+        if (on > 0) ++sendingTracks;
+        if (off > 0) ++silentTracks;
+    }
+    check(sendingTracks == 7, std::to_string(sendingTracks) +
+                                  " tracks carry an echo SEND (the mask says voices 0-6)");
+    check(silentTracks >= 1, "the unmasked voice (7) carries an echo-off");
+    check(hasTally(opening, "echo sends:"), "the bridge counts the per-voice route it applied");
+}
+
+void auditEchoAudible(const Loaded& opening) {
+    // THE END-TO-END FACT: the Player's echo unit leaves silence while the song plays. "present +
+    // enabled" can be true with a dead route (the user's "no echo being used"), which is why the
+    // unit's own processed/audible counters are the check.
+    akseq::play::Player player(opening.sequence, playerOptionsFor(opening));
+    std::vector<std::int16_t> pcm(1024, 0);
+    for (int i = 0; i < 200; ++i) player.render(pcm.data(), 512);  // >= 2 s
+    const std::string summary = player.effectsDebugSummary();
+    const bool enabled = summary.find("snesEcho[present,enabled") != std::string::npos;
+    std::size_t audible = 0;
+    const std::size_t at = summary.find(",audible=");
+    if (at != std::string::npos) audible = static_cast<std::size_t>(std::stoul(summary.substr(at + 9)));
+    check(enabled, std::string("the Player runs the S-DSP echo: ") + summary);
+    check(audible > 1000, "the echo unit has produced " + std::to_string(audible) +
+                              " audible step(s) (a dead route reads 0)");
+    // THE FIR: the snapshot's coefficients are the honest fallback (a $F7 index names driver code);
+    // the hardware capture's FIR for this song IS the flat 7F 00... curve, so it matches here.
+    check(opening.sequence.snesEcho.fir[0] == 0x7F, "the captured FIR is kept (tap0 $7F, flat curve)");
+}
+
+// ---------------------------------------------------------------------------------------------
+// 3. PITCH — the delayed, absolute-target $F9 / $F1 / $F2 bends.
+// ---------------------------------------------------------------------------------------------
+void auditPitch(const Loaded& opening) {
+    std::printf("\n[3] PITCH — $F9's delay and absolute target\n");
+    // THE FIXTURE FACT (transcription of the source stream): Opening track 5's `$F9 1E 12 BA` =
+    // delay 30, length 18, absolute target note $BA-$80 = 58. The bend must land at
+    // commandTick + delay, over 18 ticks, to the delta between target 58 and the note it starts
+    // from. The old bridge put it at the command tick with a raw +58 semitones, where the
+    // same-tick note-on cleared the wheel — zero audible bend (the user's "no pitch bends").
+    // NO ABSOLUTE TICK IS PINNED: the decode's timeline is a moving target in this round (its
+    // section-length fix moved every tick after a section boundary), so the expected tick is
+    // derived from the source command itself.
+    struct SourceBend {
+        std::int32_t commandTick = 0;
+        int delay = 0;
+        int length = 0;
+    };
+    std::vector<SourceBend> source;
+    for (const auto& track : opening.song.sequence.tracks) {
+        for (const Event& e : track.events) {
+            if (e.category != Category::Control || e.mnemonic == nullptr) continue;
+            const std::string_view mn(e.mnemonic);
+            if (mn != "PitchSlide" && mn != "PitchEnvelopeTo" && mn != "PitchEnvelopeFrom") {
+                continue;
+            }
+            source.push_back(SourceBend{e.tick, static_cast<int>(e.raw[0]),
+                                        static_cast<int>(e.raw[1])});
+        }
+    }
+    std::vector<const Event*> bridged;
+    for (const auto& track : opening.sequence.tracks) {
+        for (const Event& e : track.events) {
+            if (e.opcode == 0xA4) bridged.push_back(&e);
+        }
+    }
+    check(!source.empty(), "Opening's source stream carries a pitch command");
+    check(bridged.size() == source.size(), "every source pitch command bridges (" +
+                                               std::to_string(bridged.size()) + " of " +
+                                               std::to_string(source.size()) + ")");
+    bool delayKept = true;
+    bool lengthKept = true;
+    bool musicalDelta = true;
+    for (std::size_t i = 0; i < std::min(bridged.size(), source.size()); ++i) {
+        const Event& e = *bridged[i];
+        const SourceBend& s = source[i];
+        if (e.tick != s.commandTick + s.delay) delayKept = false;
+        if (static_cast<int>(e.raw[0]) != s.length) lengthKept = false;
+        // A musical delta, not the raw target byte: $F9's third operand is an ABSOLUTE note byte,
+        // so the bridge resolves it against the note the bend starts from (the old +58 form is the
+        // defect). Three octaves is the ceiling a delta should need.
+        const int delta = static_cast<int>(static_cast<std::int8_t>(e.raw[1]));
+        if (delta <= -36 || delta >= 36) musicalDelta = false;
+    }
+    check(delayKept, "every bend starts at command tick + its delay (the $F9/$F1/$F2 delay is kept)");
+    check(lengthKept, "every bend keeps the driver's own ramp length");
+    check(musicalDelta, "every bend is a musical delta, not the raw target byte (+58 was the defect)");
+    check(hasTally(opening, "pitch slide is scheduled at command tick + its delay"),
+          "the bridge states the bend representation it chose");
+}
+
+// ---------------------------------------------------------------------------------------------
+// 3b. TUNING — the N-SPC `$F4` byte is 1/256 SEMITONE, not the model's 0xD8 unit.
+// ---------------------------------------------------------------------------------------------
+void auditTuning(const std::string& romA1) {
+    std::printf("\n[3b] TUNING — $F4's unit (the user's \"detune in Sky Palast is far too deep\")\n");
+    // Sky Palast (ActRaiser 1, ROM song 1) carries `$F4 0A` on one track: +3.91 CENTS on hardware
+    // (VGMTrans NinSnesSeq.cpp EVENT_TUNING: addFineTuning((newTuning/256)*100) cents). The model's
+    // 0xD8 is FF7's tuning command whose documented unit is 1/128 octave = 9.375 cents per step, so
+    // the bridged value must be the NEAREST step (0 here) — never the raw byte 0x0A, which the old
+    // bridge passed through and the Player then played as +93.75 cents: 24x too deep.
+    Loaded sky;
+    std::string error;
+    if (!loadSong(romA1, false, 1, &sky, &error)) {
+        std::printf("  info Sky Palast could not be loaded (%s); the tuning pin is skipped\n",
+                    error.c_str());
+        return;
+    }
+    std::size_t tuningEvents = 0;
+    long units = 0;
+    for (const auto& track : sky.sequence.tracks) {
+        for (const auto& event : track.events) {
+            if (event.category != Category::Control || event.opcode != 0xD8) continue;
+            ++tuningEvents;
+            units = static_cast<int>(static_cast<std::int8_t>(event.raw[0]));
+        }
+    }
+    check(tuningEvents == 1, "Sky Palast's $F4 bridges as exactly one 0xD8 tuning event");
+    check(units == 0, "the raw $F4 0A byte is RESCALED to the model step (" + std::to_string(units) +
+                          "), not passed through as the raw +10 (which played 24x too deep)");
+    bool tallied = false;
+    for (const std::string& line : sky.bridgeTally) {
+        if (line.find("tuning byte was rescaled") != std::string::npos) tallied = true;
+    }
+    check(tallied, "the rescale is counted in the bridge tally");
+}
+
+// ---------------------------------------------------------------------------------------------
+// 4. TEMPO — the law, the transport, and the hardware's own onset spacing.
+// ---------------------------------------------------------------------------------------------
+void auditTempo(const Loaded& opening, const Loaded& smw) {
+    std::printf("\n[4] TEMPO — the $E7/$E2 law and the transport\n");
+    // N-SPC: BPM = 625 * operand / 256 at 48 PPQN (VGMTrans NinSnesSeq::getTempoInBPM). The model's
+    // own law is period = round(bpm / kBpmPerPeriod); check the round trip on the fixture's operand.
+    const std::uint16_t period = akseq::codec::snes::ninSpcTempoPeriodFor(49);
+    const double bpm = static_cast<double>(period) * 0.0046511628;
+    check(near(bpm, 119.63, 0.05), "operand 49 -> 119.63 BPM (hardware law 625*49/256) through the "
+                                   "model's period (" + std::to_string(bpm) + ")");
+    // THE PLAYER'S TRANSPORT IS THE HARDWARE'S TEMPO: the aligned Opening capture (tick 10.449 ms,
+    // 734 notes) and SMW Title's 626 hardware onsets (best-fit tick 8.32 ms = 150.2 BPM) both agree
+    // with the transport, not with the old --report scan (114.53 BPM on SMW).
+    akseq::play::Player player(smw.sequence, playerOptionsFor(smw));
+    const double transportBpm = player.bpmAtTick(0);
+    check(transportBpm > 140.0 && transportBpm < 155.0,
+          "SMW Title's transport tempo is the hardware's (" + std::to_string(transportBpm) +
+              " BPM; hardware onset fit 150.2 BPM)");
+    akseq::play::Player openingPlayer(opening.sequence, playerOptionsFor(opening));
+    check(near(openingPlayer.bpmAtTick(0), 119.63, 0.1), "Opening's transport is 119.63 BPM");
+}
+
+// ---------------------------------------------------------------------------------------------
+// 5. LOOP / MARKERS — the loop pair must sit on material, and the Player must find the region.
+// ---------------------------------------------------------------------------------------------
+// ---------------------------------------------------------------------------------------------
+// 4b. SFX TEMPO — the gated `$E7` and the driver's fixed timer rate.
+// ---------------------------------------------------------------------------------------------
+void auditSfxTempo(const std::string& romA1) {
+    namespace snes = akseq::codec::snes;
+    std::printf("\n[4b] SFX TEMPO — the gated $E7 and the driver's fixed tick\n");
+    Loaded normal;
+    std::string error;
+    if (!loadSong(romA1, /*isEffect=*/true, 1, &normal, &error)) {
+        std::printf("  info SFX fixture unavailable (%s); the music tempo law above still pins "
+                    "the converter\n",
+                    error.c_str());
+        return;
+    }
+    // THE HARDWARE'S SFX PATH DOES NOT READ THE STREAM'S TEMPO: the ActRaiser `$E7` handler is
+    // SFX-gated (returns without writing the music tempo cell `$52/$53`), and the effect loop is
+    // advanced by the timer path at ~8.5 ms per duration unit (~147.06 BPM at 48 PPQN). All 39
+    // ActRaiser effects carry the composer default `$E7 34` (= 126.95 BPM). Honouring it — what
+    // every bridge caller does by default — is the user's "sound effects tempo seems slow".
+    {
+        akseq::play::Player player(normal.sequence, playerOptionsFor(normal));
+        check(near(player.bpmAtTick(0), 126.95, 0.5),
+              "the source-faithful effect plays its stream's $E7 34 (126.95 BPM) — the "
+              "behaviour the effect route must override");
+    }
+    Loaded fixed;
+    if (!loadSong(romA1, /*isEffect=*/true, 1, &fixed, &error,
+                  snes::ninSpcSfxFixedTempoPeriod())) {
+        check(false, std::string("the fixed-rate effect bridges: ") + error);
+        return;
+    }
+    // The option replaces the tempo stream with ONE head period: the driver's fixed rate.
+    std::size_t bridgedTempoEvents = 0;
+    for (const auto& track : fixed.sequence.tracks) {
+        for (const Event& e : track.events) {
+            if (e.opcode == 0xE8) ++bridgedTempoEvents;
+        }
+    }
+    check(bridgedTempoEvents == 1,
+          "the fixed-rate bridge emits ONE tempo event (the driver's rate), not the stream's");
+    check(hasTally(fixed, "sound-effect tempo:"),
+          "the bridge states that the effect's $E7 is SFX-gated and reports the rate it used");
+    akseq::play::Player player(fixed.sequence, playerOptionsFor(fixed));
+    check(near(player.bpmAtTick(0), 147.06, 0.3),
+          "the effect's transport is the driver's fixed SFX rate (~147.06 BPM), not 126.95");
+    // And the stream's Tempo events are counted as suppressed, never silently dropped.
+    check(hasTally(fixed, "Tempo event(s) are the composer default"),
+          "the suppressed source tempo event(s) are counted in the tally");
+}
+
+// ---------------------------------------------------------------------------------------------
+// 5. LOOP / MARKERS — the loop pair must sit on material, and the Player must find the region.
+// ---------------------------------------------------------------------------------------------
+void auditLoop(const Loaded& opening, const Loaded& smw) {
+    std::printf("\n[5] LOOP — the 0xC8/0xC9 pair and the Player's loop region\n");
+    std::size_t tracksWithPair = 0;
+    std::size_t badPairs = 0;
+    for (std::size_t t = 0; t < opening.sequence.tracks.size(); ++t) {
+        const Track& track = opening.sequence.tracks[t];
+        bool hasStart = false;
+        bool hasEnd = false;
+        std::int32_t startTick = 0;
+        for (const Event& e : track.events) {
+            if (e.opcode == 0xC8) {
+                hasStart = true;
+                startTick = e.tick;
+            }
+            if (e.opcode == 0xC9) hasEnd = true;
+        }
+        if (!hasStart && !hasEnd) continue;
+        ++tracksWithPair;
+        // THE PAIR MUST SIT BEYOND NO MATERIAL: the loop start has to be at or before the track's
+        // last tick, or loopPoint points past the end and the region resolves to nothing.
+        const std::int32_t lastTick = track.events.empty() ? 0 : track.events.back().tick;
+        if (!hasStart || !hasEnd || startTick > lastTick || track.loopPoint == 0 ||
+            track.loopPoint >= track.events.size() || track.loopEnd >= track.events.size()) {
+            ++badPairs;
+        }
+    }
+    check(tracksWithPair > 0 && badPairs == 0,
+          "every bridged loop pair sits on real material and indexes in range (" +
+              std::to_string(tracksWithPair) + " track(s))");
+    akseq::play::Player player(opening.sequence, playerOptionsFor(opening));
+    check(player.hasLoop(), "the Player resolves Opening's loop region");
+    // The hardware's playlist jump resumes at the section that starts at tick 96 in the model.
+    check(player.loopStartTick() == 96,
+          "the loop starts at tick 96 as the playlist jump does (" +
+              std::to_string(player.loopStartTick()) + ")");
+    // SMW's playlist loop start (23940) lies beyond some tracks' material (track 0 ends at 7544):
+    // those tracks must take NO pair, which is what keeps the marker lane honest.
+    std::size_t smwBad = 0;
+    for (const Track& track : smw.sequence.tracks) {
+        for (const Event& e : track.events) {
+            if (e.opcode != 0xC8) continue;
+            const std::int32_t lastTick = track.events.empty() ? 0 : track.events.back().tick;
+            if (e.tick > lastTick) ++smwBad;
+        }
+    }
+    check(smwBad == 0, "SMW Title's loop markers are never placed past their track's material");
+    // MARKERS ARE THE DOCUMENT'S (nspc-decode fills Sequence::markers from the playlist jump); this
+    // gate asserts the bridged PLAYBACK side, which is what the markers lane and transport use.
+}
+
+// ---------------------------------------------------------------------------------------------
+// The media: one song from each audited route + the sound-effect template.
+// ---------------------------------------------------------------------------------------------
+void auditSongs() {
+    const std::string romA1 = std::string(AKSEQ_ACTRAISER_DIR) + "/1/ActRaiser (USA).sfc";
+    const std::string romSmw = AKSEQ_SMW_ROM;
+    const std::string openingSpc = std::string(AKSEQ_ACTRAISER_DIR) + "/1/01 Opening.spc";
+    Loaded opening;
+    Loaded smw;
+    std::string error;
+    std::printf("N-SPC conversion audit (bridge / bank / Player)\n");
+    if (!loadSong(openingSpc, false, 0, &opening, &error)) {
+        std::printf("skip: %s\n", error.c_str());
+        std::exit(3);
+    }
+    if (!loadSong(romSmw, false, 6, &smw, &error)) {
+        std::printf("skip: %s\n", error.c_str());
+        std::exit(3);
+    }
+    std::printf("Opening: %zu track(s), %zu note(s), %zu bank row(s) — %s\n",
+                opening.sequence.tracks.size(), countNotes(opening.sequence),
+                opening.bank != nullptr ? opening.bank->articulations.size() : 0,
+                opening.bankDetail.c_str());
+    std::printf("SMW Title: %zu track(s), %zu note(s)\n", smw.sequence.tracks.size(),
+                countNotes(smw.sequence));
+    auditStaccato(opening);
+    auditEcho(opening);
+    auditEchoAudible(opening);
+    auditPitch(opening);
+    auditTuning(romA1);
+    auditTempo(opening, smw);
+    auditSfxTempo(romA1);
+    auditLoop(opening, smw);
+    // The ActRaiser CTX fixtures exist too (the cartridge's own song), so a ROM-only build still
+    // exercises the assembly path: both routes must agree on the melodic bank.
+    Loaded cart;
+    if (loadSong(romA1, false, 0, &cart, &error)) {
+        check(countNotes(cart.sequence) == countNotes(opening.sequence),
+              "the ROM route and the .spc fixture decode the same note count (" +
+                  std::to_string(countNotes(cart.sequence)) + ")");
+    }
+}
+
+int emitOracleSpc(const std::string& dir) {
+    namespace snes = akseq::codec::snes;
+    struct Emit {
+        const char* file;
+        const char* rom;
+        int index;
+        bool effect;
+        int game;
+    };
+    const std::string romA1 = std::string(AKSEQ_ACTRAISER_DIR) + "/1/ActRaiser (USA).sfc";
+    const std::string romSmw = AKSEQ_SMW_ROM;
+    const Emit emits[] = {
+        {"actr_opening_oracle.spc", romA1.c_str(), 0, false, 1},
+        {"smw_title_oracle.spc", romSmw.c_str(), 6, false, 3},
+        {"actr_sfx01_oracle.spc", romA1.c_str(), 1, true, 1},
+    };
+    int written = 0;
+    for (const Emit& e : emits) {
+        const std::vector<std::uint8_t> rom = readFile(e.rom);
+        if (rom.empty()) {
+            std::printf("emit: SKIP %s (fixture absent)\n", e.rom);
+            continue;
+        }
+        const snes::NinSpcCartProbe probe = snes::probeNinSpcCart(rom);
+        if (static_cast<int>(probe.game) != e.game) {
+            std::printf("emit: SKIP %s (cartridge is not the expected game)\n", e.rom);
+            continue;
+        }
+        auto built = e.effect ? snes::buildNinSpcCartSfxSpc(rom, probe, e.index)
+                              : snes::buildNinSpcCartSongSpc(rom, probe, e.index);
+        if (!built.ok()) {
+            std::printf("emit: FAIL %s: %s\n", e.file, built.error.detail.c_str());
+            continue;
+        }
+        const std::string path = dir + "/" + e.file;
+        if (!writeFile(path, built.value)) {
+            std::printf("emit: FAIL could not write %s\n", path.c_str());
+            continue;
+        }
+        auto decoded = snes::decodeNinSpcSpc(built.value);
+        if (!decoded.ok()) {
+            std::printf("emit: FAIL %s does not decode: %s\n", e.file, decoded.error.detail.c_str());
+            continue;
+        }
+        std::size_t notes = 0;
+        for (const auto& track : decoded.value.sequence.tracks) {
+            for (const auto& event : track.events) {
+                if (event.category == Category::Note) ++notes;
+            }
+        }
+        std::printf("emit: %s (%zu bytes, %zu note(s))\n", path.c_str(), built.value.size(), notes);
+        ++written;
+    }
+    return written > 0 ? 0 : 3;
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+    if (argc >= 3 && std::strcmp(argv[1], "--emit-oracle-spc") == 0) {
+        return emitOracleSpc(argv[2]);
+    }
+    auditSongs();
+    if (gFailures != 0) {
+        std::printf("\nFAILED: %d check(s)\n", gFailures);
+        return 1;
+    }
+    std::printf("\nPASS\n");
+    return 0;
+}

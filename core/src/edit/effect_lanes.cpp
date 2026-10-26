@@ -1,8 +1,10 @@
 #include "akseq/edit/effect_lanes.h"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstddef>
+#include <string_view>
 #include <utility>
 
 #include "akseq/edit/volume_lane.h"
@@ -126,6 +128,553 @@ const char* effectKindName(EffectKind kind) {
 }
 
 // ---------------------------------------------------------------------------
+// THE N-SPC DIALECT (docs/132 §2.3 / §2.6) — the driver-aware derivation
+// ---------------------------------------------------------------------------
+//
+// WHY THIS IS A SEPARATE WALK AND NOT A SECOND TABLE. `effectLanes`' AKAO walk switches on `Event::opcode`
+// because an AKAO document's opcode IS the AKAO opcode. An N-SPC document's opcode is the SNAPSHOT's own
+// status/vcmd byte (docs/132 §4), so the same switch reads it as a different machine's language: N-SPC `$F4`
+// (tuning) is FF7 `$F4` OverlayVoiceOn, which is where the bogus "Crossfade" tab came from; `$C8/$C9`
+// (tie/rest) look like FF7 loop markers; and the N-SPC volume commands `$E5/$E6/$ED/$EE` match no FF7 volume
+// opcode at all, which is why ActRaiser's sound effects had no Volume tab. The fix is to derive from the
+// dialect the document's bytes are actually written in - the user's question "Are the opcodes wrong?" has
+// the answer "the opcodes are right, the READER was FF7-only".
+//
+// THE DECODER HAS ALREADY NAMED EACH EVENT. `ninspc_spc.cpp` sets `Event::mnemonic` per PROFILE: "$E7 Tempo"
+// on Standard is "$E2 Tempo" on Earlier, "$ED Volume" is "$E7 Volume", and so on. So the walk below is keyed
+// on the mnemonic (dialect-independent) and the operands are the source bytes kept in `Event::raw`. That is
+// why no profile has to be threaded through the API: the document carries its own decoded dialect.
+//
+// THE VALUES ARE THE ONES THE PLAYER IS HANDED. Where the bridge (`ninspc_to_akao.cpp`) converts a command
+// before the Player sees it, this walk applies the SAME law, because "a lane is honest only when the value it
+// draws is a value the audio uses":
+//   * volume: the bridge folds master x track into ONE model volume, `(master*track + 0x100) >> 9`
+//     (`Build::emitVolume`); the lane uses that product. A master-volume FADE is stepped to its target by the
+//     bridge, a track-volume FADE is a real ramp (`0xA9`); the lane follows each.
+//   * pan: the bridge's `panValueFor` read of the driver's 21-entry balance table; the table is byte-identical
+//     in both dialects (VGMTrans `kPanTableStandard` == `kPanTableEarlier`) and is not carried on the
+//     `Sequence`, so the canonical copy from docs/132 §2.3 is the only one a document read can use.
+//   * echo: the per-track send is the track's bit of the `$F5`/`$EF` EON mask, exactly as the bridge emits
+//     its per-track `0xC2`/`0xC3` from that bit. `$F6`/`$F0` switches every track off.
+//   * pitch: `$F9`/`$DD` and `$F1-$F3`/`$EB/$EC` are emitted by the bridge as the model's additive `0xA4`
+//     ramp (length, delta semitones; a note-on clears the accumulated offset). The lane mirrors the Player's
+//     own law for that event: the ramp starts at the offset in force, lands `delta` away, is CUT by a note or
+//     a later slide, and a note resets it to 0. The SOURCE operand's absolute-target reading is not
+//     established (docs/132 §5.4 only fixes the operand ORDER), so the lane deliberately follows playback
+//     rather than inventing a pitch; reported as an open item with nspc-convert.
+//
+// WHAT IS NOT OFFERED. The FF7-only kinds (Crossfade, Sustaining, SampleOffset, Slur, Legato, Noise, Sustain)
+// can never appear for an N-SPC document, and neither can the AKAO Volume/ADSR command rails, because the
+// snapshot has no such commands: an N-SPC instrument's envelope lives in the bank, not in the stream.
+//
+// THE VELOCITY LANE IS NOT REPORTED for this driver: it is a Materia extension whose playback expansion
+// writes AKAO `0xA3`/`0xA8` events, which cannot go into a source-byte document without changing what the
+// N-SPC writer re-emits. Offering a tab that edits a side table no N-SPC render path applies would be the
+// fiction this model warns against.
+
+namespace {
+
+using akseq::codec::akao::SourceDriver;
+
+// The canonical pan table (docs/132 §2.3), byte-identical to VGMTrans's `kPanTableStandard` and
+// `kPanTableEarlier`. The importer prefers the driver's own copy read out of the snapshot; the `Sequence`
+// does not carry that table, so a lane read on the DOCUMENT has only this one - which the corpus measured
+// identical on every fixture.
+constexpr std::array<std::uint8_t, 21> kNinSpcPanTable = {
+    0x00, 0x01, 0x03, 0x07, 0x0D, 0x15, 0x1E, 0x29, 0x34, 0x42, 0x51,
+    0x5E, 0x67, 0x6E, 0x73, 0x77, 0x7A, 0x7C, 0x7D, 0x7E, 0x7F};
+
+// The bridge starts a track at full master and full track volume (its `Build` does), so a track whose stream
+// never writes a volume is at the top of the range, not silent - the same statement the AKAO volume lane's
+// 127 start makes.
+constexpr int kNinSpcFullVolume = 0xFF;
+
+// The bridge's volume law (`ninspc_to_akao.cpp: Build::emitVolume`): master x track, halved into the model's
+// 0..127 cell the way VGMTrans halves each byte, rounded so a full-scale pair lands at 127.
+[[nodiscard]] int ninSpcVolumeProduct(int master, int track) {
+  return std::clamp((master * track + 0x100) >> 9, 0, 127);
+}
+
+// The bridge's pan read (`ninspc_to_akao.cpp: panValueFor`, mirroring VGMTrans `getNinSnesVolumeBalance`):
+// the table is symmetric, the L reading at the index and the R reading at its mirror, and bits 7/6 of the
+// operand swap them. The model's pan unit is 0..127 with 64 the centre.
+[[nodiscard]] int ninSpcPanValue(std::uint8_t operand) {
+  const bool reverseLeft = (operand & 0x80) != 0;
+  const bool reverseRight = (operand & 0x40) != 0;
+  constexpr int kMaxIndex = static_cast<int>(kNinSpcPanTable.size()) - 1;
+  const int index = std::clamp<int>(operand & 0x1F, 0, kMaxIndex);
+  int left = kNinSpcPanTable[static_cast<std::size_t>(index)];
+  int right = kNinSpcPanTable[static_cast<std::size_t>(kMaxIndex - index)];
+  if (reverseLeft != reverseRight) std::swap(left, right);
+  const int sum = left + right;
+  if (sum <= 0) return 64;
+  return static_cast<int>(std::llround(127.0 * right / sum));
+}
+
+// AN IN-FLIGHT FADE, CUT BY THE NEXT COMMAND. The AKAO walk already had to learn this (docs/93 §4): an
+// interrupted ramp is not a destination, it is cut at the interrupting tick with the value the audio had
+// reached. Same rule here, for the bridge's volume/pan ramps and the pitch slides.
+struct NinSpcFade {
+  bool active = false;
+  std::size_t landingIndex = 0;
+  std::int32_t startTick = 0;
+  std::int32_t landTick = 0;
+  int from = 0;
+  int target = 0;
+};
+
+void ninSpcCutFade(NinSpcFade& fade, std::vector<EffectPoint>& points, std::int32_t tick) {
+  if (!fade.active) return;
+  if (tick >= fade.landTick) {
+    fade.active = false;
+    return;
+  }
+  // A command that arrives BEFORE the fade's own delayed start cancels it without any movement: the cut lands
+  // at the start tick with the value it was going to leave from, not at a tick before the ramp exists.
+  const std::int32_t cutTick = std::max(tick, fade.startTick);
+  EffectPoint& landing = points[fade.landingIndex];
+  const double fraction = fade.landTick > fade.startTick
+                              ? std::clamp(static_cast<double>(cutTick - fade.startTick) /
+                                               static_cast<double>(fade.landTick - fade.startTick),
+                                           0.0, 1.0)
+                              : 1.0;
+  landing.tick = cutTick;
+  landing.value = fade.from + static_cast<int>(std::lround((fade.target - fade.from) * fraction));
+  landing.cut = true;
+  landing.fadeEnd = true;
+  landing.offset = 0xFFFFFFFFu;
+  landing.rawValue = landing.value;
+  fade.active = false;
+}
+
+void ninSpcAddPoint(std::vector<EffectPoint>& points, const Event& e, std::int32_t tick, int value,
+                    int raw, bool editable = true) {
+  EffectPoint point;
+  point.tick = tick;
+  point.value = value;
+  point.offset = editable ? e.offset : 0xFFFFFFFFu;
+  point.rawValue = raw;
+  points.push_back(point);
+}
+
+// A fade's two points: where it starts (the level in force) and where it lands. A length of 0 is drawn as an
+// instant step - the N-SPC driver's own length is the written byte and no measured law gives 0 a special
+// meaning, unlike AKAO's "0 means 256", so a zero-length ramp is not stretched into one.
+//
+// `startRaw` is the operand the START point owns: the ramp's LENGTH for a volume/pan fade (`$EE $DC ...`: length
+// is operand 0) and the ramp's length for a pitch gesture too, where the delay is operand 0 and the length is
+// operand 1, so the caller passes the right one.
+void ninSpcFadePoints(std::vector<EffectPoint>& points, const Event& e, std::int32_t tick,
+                      std::int32_t lengthTicks, int from, int target, int startRaw, NinSpcFade* fade,
+                      bool editable = true) {
+  if (lengthTicks <= 0) {
+    ninSpcAddPoint(points, e, tick, target, target, editable);
+    return;
+  }
+  EffectPoint start;
+  start.tick = tick;
+  start.value = from;
+  start.offset = editable ? e.offset : 0xFFFFFFFFu;
+  start.rawValue = startRaw;
+  start.fadeStart = true;
+  points.push_back(start);
+
+  EffectPoint end;
+  end.tick = tick + lengthTicks;
+  end.value = target;
+  end.offset = editable ? e.offset : 0xFFFFFFFFu;
+  end.rawValue = target;
+  end.fadeEnd = true;
+  points.push_back(end);
+  if (fade != nullptr) {
+    fade->active = true;
+    fade->landingIndex = points.size() - 1;
+    fade->startTick = tick;
+    fade->landTick = tick + lengthTicks;
+    fade->from = from;
+    fade->target = target;
+  }
+}
+
+// The standing pitch registers, recorded during the walk and turned into a lane only when the track has no
+// pitch GESTURE (the same rule the AKAO walk applies to 0xC0/0xC1/0xD8/0xD9, docs/121 §6.4.1).
+struct NinSpcStandingPitch {
+  std::int32_t tick = 0;
+  std::uint32_t offset = 0xFFFFFFFFu;
+  int value = 0;  // semitones, on the Pitch page's +/-12 scale
+};
+
+// One echo command, from ANY track: `$F5`/`$EF` carries a PER-VOICE mask, so the snapshot's echo commands are
+// song-level facts even though they are written into one track's stream.
+struct NinSpcEchoCommand {
+  std::int32_t tick = 0;
+  std::uint8_t track = 0;       // which model track's stream wrote it
+  std::size_t order = 0;        // document order, for commands on one tick
+  std::uint32_t offset = 0;     // the event's byte offset (an edit handle only for its own track)
+  std::string_view mnemonic;
+  std::uint8_t mask = 0;        // $F5/$EF operand 0: EON
+  bool on = false;
+  bool off = false;
+  bool volumeFade = false;      // $F8/$F2: the bridge treats it as enabling the echo at its target EVOL
+};
+
+struct NinSpcLanes {
+  std::vector<EffectLane> lanes;
+  bool volumeUsed = false;
+  bool panUsed = false;
+  bool vibratoUsed = false;
+  bool vibratoOn = false;
+  bool tremoloUsed = false;
+  bool tremoloOn = false;
+  bool echoUsed = false;
+  bool echoOn = false;
+  bool pitchUsed = false;
+};
+
+// Whether this event is one of the two dialect's echo commands. Keyed on the mnemonic because the slot
+// numbers are dialect-specific.
+[[nodiscard]] bool isNinSpcEchoCommand(std::string_view mnemonic) noexcept {
+  return mnemonic == "EchoOn" || mnemonic == "EchoOff" || mnemonic == "EchoParam" ||
+         mnemonic == "EchoVolumeFade";
+}
+
+NinSpcLanes deriveNinSpcLanes(const Sequence& sequence, std::uint8_t track) {
+  NinSpcLanes out;
+  if (track >= sequence.tracks.size()) return out;
+
+  EffectLane volume;
+  volume.kind = EffectKind::Volume;
+  EffectLane pan;
+  pan.kind = EffectKind::Pan;
+  EffectLane vibrato;
+  vibrato.kind = EffectKind::VibratoDepth;
+  EffectLane tremolo;
+  tremolo.kind = EffectKind::TremoloDepth;
+  EffectLane echo;
+  echo.kind = EffectKind::ReverbDepth;
+  EffectLane pitch;
+  pitch.kind = EffectKind::PitchWheel;
+
+  // ---- per-track state ------------------------------------------------------------------------
+  int masterVolume = kNinSpcFullVolume;
+  int trackVolume = kNinSpcFullVolume;
+  int volumeProduct = ninSpcVolumeProduct(masterVolume, trackVolume);
+  NinSpcFade volumeFade;
+
+  int panValue = 64;  // the driver's centre
+  NinSpcFade panFade;
+
+  int vibratoDepth = 0;
+  int tremoloDepth = 0;
+
+  int pitchOffset = 0;  // the accumulated slide offset the Player carries, in semitones
+  NinSpcFade pitchFade;
+  std::vector<NinSpcStandingPitch> standingPitch;
+  int standingTranspose = 0;  // semitones: Transpose sets it, GlobalTranspose sets the shared part
+  int standingTuning = 0;     // the $F4/$EE raw byte, on the model's tuning scale
+  const auto standingPitchValue = [&]() {
+    const int tuningByte = static_cast<std::int8_t>(standingTuning);
+    return std::clamp(static_cast<int>(std::lround(static_cast<double>(standingTranspose) +
+                                                   static_cast<double>(tuningByte) * 0.09375)),
+                      -12, 12);
+  };
+
+  // ---- echo, collected across tracks (the mask is per-voice, not per-track) ---------------------
+  std::vector<NinSpcEchoCommand> echoCommands;
+  for (std::size_t trackIndex = 0; trackIndex < sequence.tracks.size(); ++trackIndex) {
+    if (trackIndex >= 8) break;  // the S-DSP has eight voices; the mask's low byte names them
+    const auto& events = sequence.tracks[trackIndex].events;
+    for (std::size_t i = 0; i < events.size(); ++i) {
+      const Event& e = events[i];
+      const std::string_view mnemonic = e.mnemonic != nullptr ? std::string_view(e.mnemonic)
+                                                             : std::string_view();
+      if (!isNinSpcEchoCommand(mnemonic)) continue;
+      NinSpcEchoCommand command;
+      command.tick = e.tick;
+      command.track = static_cast<std::uint8_t>(trackIndex);
+      command.order = i;
+      command.offset = e.offset;
+      command.mnemonic = mnemonic;
+      command.mask = e.raw[0];
+      command.on = mnemonic == "EchoOn";
+      command.off = mnemonic == "EchoOff";
+      command.volumeFade = mnemonic == "EchoVolumeFade";
+      echoCommands.push_back(command);
+    }
+  }
+  std::stable_sort(echoCommands.begin(), echoCommands.end(),
+                   [](const NinSpcEchoCommand& a, const NinSpcEchoCommand& b) {
+                     if (a.tick != b.tick) return a.tick < b.tick;
+                     if (a.track != b.track) return a.track < b.track;
+                     return a.order < b.order;
+                   });
+
+  // ---- the track's own stream -------------------------------------------------------------------
+  for (const Event& e : sequence.tracks[track].events) {
+    const std::string_view mnemonic =
+        e.mnemonic != nullptr ? std::string_view(e.mnemonic) : std::string_view();
+
+    // ---- VOLUME: the bridge's master x track product -------------------------------------------
+    if (mnemonic == "Volume") {
+      ninSpcCutFade(volumeFade, volume.points, e.tick);
+      trackVolume = e.raw[0];
+      volumeProduct = ninSpcVolumeProduct(masterVolume, trackVolume);
+      ninSpcAddPoint(volume.points, e, e.tick, volumeProduct, e.raw[0]);
+      out.volumeUsed = true;
+    } else if (mnemonic == "VolumeFade") {
+      ninSpcCutFade(volumeFade, volume.points, e.tick);
+      const int targetVolume = static_cast<int>(e.raw[1]) & 0xFF;
+      const int target = ninSpcVolumeProduct(masterVolume, targetVolume);
+      ninSpcFadePoints(volume.points, e, e.tick, static_cast<std::int32_t>(e.raw[0]), volumeProduct,
+                       target, static_cast<int>(e.raw[0]), &volumeFade);
+      trackVolume = targetVolume;
+      volumeProduct = target;
+      out.volumeUsed = true;
+    } else if (mnemonic == "MasterVolume") {
+      ninSpcCutFade(volumeFade, volume.points, e.tick);
+      masterVolume = e.raw[0];
+      volumeProduct = ninSpcVolumeProduct(masterVolume, trackVolume);
+      ninSpcAddPoint(volume.points, e, e.tick, volumeProduct, e.raw[0]);
+      out.volumeUsed = true;
+    } else if (mnemonic == "MasterVolumeFade") {
+      // The bridge STEPS a master-volume fade to its target ("a master volume fade is stepped to its target
+      // in the volume cell"), so the lane is a step, not a ramp: the audio makes no intermediate levels.
+      ninSpcCutFade(volumeFade, volume.points, e.tick);
+      masterVolume = e.raw[1];
+      volumeProduct = ninSpcVolumeProduct(masterVolume, trackVolume);
+      ninSpcAddPoint(volume.points, e, e.tick, volumeProduct, e.raw[1]);
+      out.volumeUsed = true;
+    }
+    // ---- PAN ------------------------------------------------------------------------------------
+    else if (mnemonic == "Pan") {
+      ninSpcCutFade(panFade, pan.points, e.tick);
+      panValue = ninSpcPanValue(e.raw[0]);
+      ninSpcAddPoint(pan.points, e, e.tick, panValue, static_cast<int>(e.raw[0]));
+      out.panUsed = true;
+    } else if (mnemonic == "PanFade") {
+      ninSpcCutFade(panFade, pan.points, e.tick);
+      const int target = ninSpcPanValue(e.raw[1]);
+      ninSpcFadePoints(pan.points, e, e.tick, static_cast<std::int32_t>(e.raw[0]), panValue, target,
+                       static_cast<int>(e.raw[0]), &panFade);
+      panValue = target;
+      out.panUsed = true;
+    }
+    // ---- VIBRATO / TREMOLO: the depth the arm command carries is the lane's value -----------------
+    else if (mnemonic == "VibratoOn") {
+      vibratoDepth = static_cast<int>(e.raw[2]) & 0x7F;
+      ninSpcAddPoint(vibrato.points, e, e.tick, vibratoDepth, vibratoDepth);
+      out.vibratoUsed = true;
+      out.vibratoOn = true;
+    } else if (mnemonic == "VibratoOff") {
+      vibratoDepth = 0;
+      ninSpcAddPoint(vibrato.points, e, e.tick, 0, 0);
+      out.vibratoUsed = true;
+      out.vibratoOn = false;
+    } else if (mnemonic == "VibratoFade") {
+      // The command carries a LENGTH and no target (VGMTrans `EVENT_VIBRATO_FADE` reads one byte and calls it
+      // a length). What depth it fades TO is not established, so the lane writes no point - the tab still
+      // exists because the track has shown an opinion about vibrato, the same rule the AKAO 0xEA/0xEB depth
+      // events follow.
+      out.vibratoUsed = true;
+    } else if (mnemonic == "TremoloOn") {
+      tremoloDepth = static_cast<int>(e.raw[2]) & 0x7F;
+      ninSpcAddPoint(tremolo.points, e, e.tick, tremoloDepth, tremoloDepth);
+      out.tremoloUsed = true;
+      out.tremoloOn = true;
+    } else if (mnemonic == "TremoloOff") {
+      tremoloDepth = 0;
+      ninSpcAddPoint(tremolo.points, e, e.tick, 0, 0);
+      out.tremoloUsed = true;
+      out.tremoloOn = false;
+    }
+    // ---- PITCH: the source's own delayed ramp, drawn at the tick the driver runs it ------------------
+    else if (mnemonic == "PitchSlide") {
+      // $F9 is (DELAY, LENGTH, target note - $80). The delay is part of the command: the driver's slide
+      // begins `delay` ticks after the command and runs `length` ticks to the target. The bridge drops the
+      // delay (0xA4 has no such field) and that is why the app currently plays NO bend on a slide that sits
+      // at the same tick as its note (Opening track 5 is the measured case) - reported as a bridge defect.
+      // The lane draws the SOURCE's ramp, at the source's own start tick, because the pitch page exists to
+      // show what the stream commands do. A later gesture cuts an in-flight slide (the same CUT rule every
+      // other lane uses); a note-on does not, because the slide is a scheduled gesture, not an accumulated
+      // offset that a key-on clears.
+      ninSpcCutFade(pitchFade, pitch.points, e.tick);
+      const std::int32_t startTick = e.tick + static_cast<std::int32_t>(e.raw[0]);
+      const int target = static_cast<int>(static_cast<std::int8_t>(
+          static_cast<std::uint8_t>(e.raw[2] - 0x80)));
+      ninSpcFadePoints(pitch.points, e, startTick, static_cast<std::int32_t>(e.raw[1]), pitchOffset,
+                       target, static_cast<int>(e.raw[1]), &pitchFade);
+      pitchOffset = target;
+      out.pitchUsed = true;
+    } else if (mnemonic == "PitchEnvelopeTo" || mnemonic == "PitchEnvelopeFrom") {
+      // (DELAY, LENGTH, signed semitones). Both map to the model's one-shot 0xA4 ramp in the bridge, so both
+      // are drawn as a ramp from the offset in force to the command's own target, starting after the delay.
+      ninSpcCutFade(pitchFade, pitch.points, e.tick);
+      const std::int32_t startTick = e.tick + static_cast<std::int32_t>(e.raw[0]);
+      const int target = static_cast<int>(static_cast<std::int8_t>(e.raw[2]));
+      ninSpcFadePoints(pitch.points, e, startTick, static_cast<std::int32_t>(e.raw[1]), pitchOffset,
+                       target, static_cast<int>(e.raw[1]), &pitchFade);
+      pitchOffset = target;
+      out.pitchUsed = true;
+    } else if (mnemonic == "PitchEnvelopeOff") {
+      // The bridge DROPS this command ("a pitch-envelope-off needs no target event"), so nothing states where
+      // the pitch goes. The tab exists; the lane writes no point it cannot source.
+      out.pitchUsed = true;
+    }
+    // ---- THE STANDING PITCH REGISTERS (state, not gesture) --------------------------------------
+    else if (mnemonic == "Transpose") {
+      standingTranspose = static_cast<int>(static_cast<std::int8_t>(e.raw[0]));
+      standingPitch.push_back({e.tick, e.offset, standingPitchValue()});
+    } else if (mnemonic == "GlobalTranspose") {
+      standingTranspose = static_cast<int>(static_cast<std::int8_t>(e.raw[0]));
+      standingPitch.push_back({e.tick, e.offset, standingPitchValue()});
+    } else if (mnemonic == "Tuning") {
+      standingTuning = e.raw[0];
+      standingPitch.push_back({e.tick, e.offset, standingPitchValue()});
+    }
+  }
+
+  // The track started at full volume; a lane needs more than that one implicit state to be a lane (the same
+  // "more than the starting state" rule the AKAO volume lane uses).
+  if (out.volumeUsed) {
+    if (volume.points.empty() || volume.points.front().tick > 0) {
+      EffectPoint start;
+      start.tick = 0;
+      start.value = 127;
+      start.rawValue = kNinSpcFullVolume;
+      start.offset = 0xFFFFFFFFu;
+      volume.points.push_back(start);
+    }
+  }
+
+  // ---- the standing pitch lane, only when there is no gesture ----------------------------------
+  if (!out.pitchUsed && !standingPitch.empty()) {
+    if (standingPitch.front().tick > 0) {
+      EffectPoint anchor;
+      anchor.tick = 0;
+      anchor.value = 0;
+      anchor.rawValue = 0;
+      anchor.offset = 0xFFFFFFFFu;
+      pitch.points.push_back(anchor);
+    }
+    bool anyNonZero = false;
+    for (const NinSpcStandingPitch& transition : standingPitch) {
+      EffectPoint point;
+      point.tick = transition.tick;
+      point.value = transition.value;
+      point.rawValue = transition.value;
+      point.offset = transition.offset;
+      if (point.value != 0) anyNonZero = true;
+      if (!pitch.points.empty() && pitch.points.back().tick == point.tick) {
+        pitch.points.back() = point;
+      } else {
+        pitch.points.push_back(point);
+      }
+    }
+    // A fine-tuning register that rounds to zero on the page's integer semitone scale would be an empty tab
+    // with a flat line - the user's exact complaint about tabs that should not be there. The transposes are
+    // already folded into the note keys by the decode (ninspc_spc.cpp reads them into `noteKey`), so a
+    // standing lane is only offered when it has a value the page can show.
+    if (anyNonZero) out.pitchUsed = true;
+  }
+
+  // ---- echo: this track's send is its bit of the song's EON mask --------------------------------
+  {
+    bool enabled = false;
+    std::uint8_t mask = 0;
+    bool havePoint = false;
+    bool lastValue = false;  // the S-DSP starts with every voice out of the echo
+    for (const NinSpcEchoCommand& command : echoCommands) {
+      if (command.on) {
+        enabled = true;
+        mask = command.mask;
+      } else if (command.off) {
+        enabled = false;
+        mask = 0;
+      } else if (command.volumeFade) {
+        // The bridge turns the echo ON at a volume fade's target EVOL, with whatever mask is in force.
+        enabled = true;
+      }
+      const bool routed = enabled && track < 8 && (mask & (1u << track)) != 0;
+      if (routed != lastValue || (!havePoint && routed)) {
+        EffectPoint point;
+        point.tick = command.tick;
+        point.value = routed ? 1 : 0;
+        point.rawValue = point.value;
+        // An edit handle only when THIS track's stream wrote the command: an offset from another track's
+        // event would be written back against the wrong track by the rack's edit request.
+        point.offset = command.track == track ? command.offset : 0xFFFFFFFFu;
+        if (!echo.points.empty() && echo.points.back().tick == point.tick) {
+          echo.points.back() = point;
+        } else {
+          echo.points.push_back(point);
+        }
+        havePoint = true;
+        lastValue = routed;
+      }
+      if (command.track == track) out.echoUsed = true;
+    }
+    out.echoOn = lastValue;
+    if (havePoint) out.echoUsed = true;
+  }
+
+  // ---- assemble ---------------------------------------------------------------------------------
+  if (out.volumeUsed) out.lanes.push_back(std::move(volume));
+  if (out.panUsed) out.lanes.push_back(std::move(pan));
+  if (out.vibratoUsed) out.lanes.push_back(std::move(vibrato));
+  if (out.tremoloUsed) out.lanes.push_back(std::move(tremolo));
+  if (out.echoUsed) out.lanes.push_back(std::move(echo));
+  if (out.pitchUsed) out.lanes.push_back(std::move(pitch));
+
+  for (auto& lane : out.lanes) {
+    std::stable_sort(lane.points.begin(), lane.points.end(),
+                     [](const EffectPoint& a, const EffectPoint& b) { return a.tick < b.tick; });
+    lane.banded = false;
+  }
+  return out;
+}
+
+}  // namespace
+
+NinSpcDialect ninSpcDialectOf(const Sequence& sequence) noexcept {
+  // The decoder has already resolved each event's meaning per profile (ninspc_spc.cpp: "$E7 Tempo" on
+  // Standard is "$E2 Tempo" on Earlier), so the FIRST event whose mnemonic + opcode can only be one dialect
+  // settles it. A document with no discriminating command at all reports Standard: there is then nothing the
+  // answer reinterprets, and the base family is the honest default.
+  constexpr struct {
+    const char* mnemonic;
+    std::uint8_t standardOpcode;
+    std::uint8_t earlierOpcode;
+  } kVotes[] = {
+      {"ProgramChange", 0xE0, 0xDA}, {"Pan", 0xE1, 0xDB},        {"PanFade", 0xE2, 0xDC},
+      {"PitchSlide", 0xF9, 0xDD},    {"VibratoOn", 0xE3, 0xDE},  {"VibratoOff", 0xE4, 0xDF},
+      {"MasterVolume", 0xE5, 0xE0},  {"MasterVolumeFade", 0xE6, 0xE1}, {"Tempo", 0xE7, 0xE2},
+      {"TempoFade", 0xE8, 0xE3},     {"GlobalTranspose", 0xE9, 0xE4}, {"TremoloOn", 0xEB, 0xE5},
+      {"TremoloOff", 0xEC, 0xE6},    {"Volume", 0xED, 0xE7},     {"VolumeFade", 0xEE, 0xE8},
+      {"Call", 0xEF, 0xE9},          {"VibratoFade", 0xF0, 0xEA}, {"PitchEnvelopeTo", 0xF1, 0xEB},
+      {"PitchEnvelopeFrom", 0xF2, 0xEC}, {"Tuning", 0xF4, 0xEE}, {"EchoOn", 0xF5, 0xEF},
+      {"EchoOff", 0xF6, 0xF0},       {"EchoParam", 0xF7, 0xF1},  {"EchoVolumeFade", 0xF8, 0xF2},
+  };
+  for (const auto& track : sequence.tracks) {
+    for (const Event& e : track.events) {
+      if (e.mnemonic == nullptr) continue;
+      const std::string_view mnemonic(e.mnemonic);
+      // Mnemonics only ONE dialect defines: an Earlier-only skip, or the Standard-only commands.
+      if (mnemonic == "Unassigned") return NinSpcDialect::Earlier;
+      if (mnemonic == "PercussionBase" || mnemonic == "PitchEnvelopeOff" || mnemonic == "Transpose") {
+        return NinSpcDialect::Standard;
+      }
+      for (const auto& vote : kVotes) {
+        if (mnemonic != vote.mnemonic) continue;
+        if (e.opcode == vote.standardOpcode) return NinSpcDialect::Standard;
+        if (e.opcode == vote.earlierOpcode) return NinSpcDialect::Earlier;
+        break;
+      }
+    }
+  }
+  return NinSpcDialect::Standard;
+}
+
+// ---------------------------------------------------------------------------
 // NoteVelocities
 // ---------------------------------------------------------------------------
 
@@ -179,6 +728,12 @@ bool NoteVelocities::hasAny(std::uint8_t track) const noexcept {
 
 std::vector<EffectLane> effectLanes(const Sequence& sequence, std::uint8_t track,
                                     const NoteVelocities* velocities) {
+  // THE DRIVER-AWARE BRANCH (`Sequence::driver`, the document's own field). Everything below this line is
+  // the AKAO vocabulary and stays exactly as it was for every AKAO-sourced document; an N-SPC document's
+  // bytes are a different language and are read by deriveNinSpcLanes instead.
+  if (sequence.driver == akseq::codec::akao::SourceDriver::NinSnes) {
+    return deriveNinSpcLanes(sequence, track).lanes;
+  }
   std::vector<EffectLane> lanes;
   if (track >= sequence.tracks.size()) return lanes;
 
@@ -794,6 +1349,27 @@ Sequence expandVelocityForPlayback(const Sequence& sequence, const NoteVelocitie
 
 std::vector<EffectRackEntry> effectRack(const Sequence& sequence, std::uint8_t track,
                                         const NoteVelocities* velocities) {
+  // THE DRIVER-AWARE BRANCH, same rule as effectLanes: an N-SPC document gets the six effects its own
+  // dialect can express, never one of the FF7-only rows (a row the source cannot carry is a tab that cannot
+  // be true). Every other driver keeps the AKAO table below byte for byte.
+  if (sequence.driver == akseq::codec::akao::SourceDriver::NinSnes) {
+    const NinSpcLanes state = deriveNinSpcLanes(sequence, track);
+    std::vector<EffectRackEntry> rows;
+    const auto addRow = [&rows](EffectKind kind, bool inUse, bool on) {
+      EffectRackEntry row;
+      row.kind = kind;
+      row.inUse = inUse;
+      row.on = on;
+      rows.push_back(row);
+    };
+    addRow(EffectKind::Volume, state.volumeUsed, state.volumeUsed);
+    addRow(EffectKind::Pan, state.panUsed, state.panUsed);
+    addRow(EffectKind::VibratoDepth, state.vibratoUsed, state.vibratoOn);
+    addRow(EffectKind::TremoloDepth, state.tremoloUsed, state.tremoloOn);
+    addRow(EffectKind::ReverbDepth, state.echoUsed, state.echoOn);
+    addRow(EffectKind::PitchWheel, state.pitchUsed, state.pitchUsed);
+    return rows;
+  }
   // One row per effect, always, so the rack can ADD one as well as switch one off. A rack that listed
   // only what a track already used could never be the place a user reaches to add an effect.
   const EffectKind kinds[] = {EffectKind::Volume,       EffectKind::Pan,

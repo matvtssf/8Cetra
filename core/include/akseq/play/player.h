@@ -1107,7 +1107,15 @@ class Player {
     // inserted where it logically belongs, because `CueRecord::kind` is the numeric CueKind value and the
     // MCP tool reports it as a stable number — renumbering the kinds after the insertion point would
     // change what a caller's log says. `a` is the sub-opcode (0x10/0x11/0x1D/0x1E) and `b` its operand.
-    ReservedVoices
+    ReservedVoices,
+    // THE S-DSP SOFTWARE LFO'S $F0 FADE (the N-SPC family; measured 2026-10-25, docs/82 section 3).
+    // APPENDED even though it belongs beside the vibrato kinds, because `CueRecord::kind` is the
+    // numeric CueKind value and the MCP tool reports it as a stable number - the same rule the
+    // reserved-voice block above documents. `a` is the fade LENGTH in ticks; the depth target is the
+    // vibrato's own depth. Only the N-SPC bridge emits it, so no other driver's cue stream can
+    // contain it; its position after every other kind also means it applies after the 0xB4/0xB5 arm
+    // when both land on one frame.
+    SdspVibratoFade
   };
 
   struct Cue {
@@ -1493,6 +1501,11 @@ class Player {
     // the LFO carries on, which is what the reference shows for the 94-tick note tied to 46 more.
     double vibratoDelaySeconds = 0.0;
     double tremoloDelaySeconds = 0.0;
+    // THE S-DSP SOFTWARE LFO (shape `kSdspSoftwareLfoShape`, the N-SPC family). That LFO is TICK-locked,
+    // so the tick length in force when the vibrato was armed is carried beside the rate; and the
+    // driver's $F0 fade is a PER-NOTE FADE-IN over `vibratoFadeTicks` ticks (0 = no fade command).
+    double vibratoTickSeconds = 0.0;
+    int vibratoFadeTicks = 0;
     // The onset of this track's most recent key-on, or -1 while it has not played one. Shared by both
     // modulators because it is a fact about the track, not about either LFO, and reset with the rest
     // of the per-track state so a seek cannot inherit a position from before it.

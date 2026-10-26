@@ -41,6 +41,9 @@
 // effects. One façade so the shell never branches on a game: probe, list both tabs, build the
 // synthetic snapshot that the ONE `.spc` path opens.
 #include "akseq/codec/snes/ninspc_cart.h"
+// SUPER MARIO ALL-STARS (2026-10-25 audit round): the family's other Nintendo N-SPC cartridge —
+// same Earlier dialect, its own cartridge reader and its own driver id (`smas`).
+#include "akseq/codec/snes/ninspc_smas_rom.h"
 #include "akseq/config/instrument_model.h"
 #include "akseq/config/instrument_names.h"
 #include "akseq/config/driver.h"  // `MusicSystemDriver`: `runningDriver()` returns one by reference
@@ -2017,6 +2020,24 @@ class MainWindow : public QMainWindow {
   // and handing it to the ONE snapshot path (`openSpcBytes`), exactly as ff5RomMode_ /
   // snescartRomGame_ / rdRomMode_ do.
   akseq::codec::snes::NinSpcCartProbe ninspcCart_;
+  // SUPER MARIO ALL-STARS' CARTRIDGE (2026-10-25 audit round): "Super Mario All-Stars is not even
+  // loading or working". Its own reader (`ninspc_smas_rom`) — the SMW reader cannot claim the image
+  // (measured: none of the SMW anchors exist in it), and this build had no other path to it. The
+  // songs open through the SAME synthetic-snapshot route; the driver id is `smas` (the catalogue's
+  // own row), whose output target is the family's Earlier writer.
+  akseq::codec::snes::NinSpcSmasRomProbe ninspcSmasRom_;
+  // THE QUINTET SOUND-EFFECT ROUTE'S TEMPO (docs/132 §9.5, 2026-10-25 audit round). Set for exactly one
+  // `openSpcBytes` call by `openSnesSoundEffect` when the row belongs to `actraiser`/`actraiser2`, then
+  // consumed and cleared by `openNinSpcSpc`: the ActRaiser driver's `$E7` is SFX-gated (a no-op in SFX
+  // mode), so an effect's own `$E7 34` is not its playing rate — the bridge is given the driver's fixed
+  // SFX-tick period instead. SMW effects are untouched (their engine does use the stream's tempo).
+  bool snesStandaloneSfx_ = false;
+  // THE TEMPO THE SOUND-EFFECT ROUTE ACTUALLY PLAYS AT, in BPM, when it overrides the stream's own tempo
+  // (docs/132 §9.5): the Quintet effect engine runs on its own sync timer, not the SFX-gated `$E7`, so
+  // the Song Info KPI would otherwise print the composer default (83.01 BPM for `$E7 34`) while the
+  // transport played 147.06. Zero means "use the document's own tempo" (every music row and SMW's
+  // translated effects). Set/consumed by `openNinSpcSpc`, read by the Song Facts fill.
+  double snesSfxFixedBpm_ = 0.0;
   // THE LOADED SONG'S OWN NAME, when it has one that is not its filename: an FF5 ROM song's table
   // title, or a `.spc`'s embedded title. Empty means "use the path", which is right for a PSF or a
   // plain file import.

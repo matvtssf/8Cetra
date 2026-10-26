@@ -255,19 +255,23 @@ struct DriverPitchSlide {
 //
 // The units are the S-DSP's own, not seconds or decibels, because both consumers want the register value:
 //   * EDL `delay`: 16 ms units, 0..15 (the driver's own `$F5`/`$D4`-class operand carries this);
-//   * EFB `feedback`: 0..127, the feedback volume;
+//   * EFB `feedback`: the RAW SIGNED 8-bit register, -128..127 (the S-DSP stores it signed; ActRaiser's
+//     "01 Opening" hardware value is $A6 = -90, and masking it to 0..127 turned a decaying echo into a
+//     growing one — the 2026-10-25 audit round's measured defect);
 //   * EVOL `volume`: 0..127, the echo's output volume (both channels; FF4/FF5/FF6 write L == R);
 //   * FIR: the eight signed coefficients, as the hardware's `$0F`..`$7F` FIR registers store them;
 //   * EON `routingMask`: bit v set means voice v's output is fed to the echo;
-//   * `enabled`: the FLG echo-enable bit, as measured at the time the state was captured.
+//   * `enabled`: the FLG echo-enable state (FLG bit 5 SET means echo writes are DISABLED, so enabled is
+//     the bit CLEAR), as measured at the time the state was captured and then updated by the song's own
+//     $F5/$F6/$F7/$F8 commands where the source dialect has them.
 struct SnesEchoState {
   bool present = false;
   std::uint8_t delay = 0;       // EDL, 16 ms units (0..15)
-  std::uint8_t feedback = 0;    // EFB, 0..127
+  std::uint8_t feedback = 0;    // EFB, raw signed 8-bit register ($A6 = -90)
   std::uint8_t volume = 0;      // EVOL, 0..127
   std::array<std::uint8_t, 8> fir{};
   std::uint8_t routingMask = 0;  // EON: bit v = voice v sends to the echo
-  bool enabled = false;          // FLG bit 5 (echo write disabled when clear)
+  bool enabled = false;          // FLG bit 5 SET = echo write DISABLED; enabled == bit clear
   // Where the state came from, for the report ("Ff5Song echo registers"). Untranslated diagnostic text.
   std::string source;
 };

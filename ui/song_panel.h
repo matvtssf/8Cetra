@@ -12,6 +12,7 @@
 #pragma once
 
 #include "theme.h"
+#include "akseq/codec/akao/akao_seq.h"
 
 #include <QString>
 #include <QWidget>
@@ -71,6 +72,12 @@ struct SongFacts {
   int reverbType = 0;
   bool reverbDerived = false;
   double reverbDerivedDelayMs = 80.0;
+  // THE S-NES S-DSP ECHO STATE (docs/132 §2.6a), carried straight off the loaded document. The PS1 reverb is
+  // one preset index (`reverbType` above); the Super Famicom echo is a different unit with its own EDL/EFB/
+  // EVOL/EON/FIR registers. `present == false` for every PlayStation source, so nothing in the PS1 rows
+  // changes; when it IS present the pane shows these registers INSTEAD of a PS1 preset, because a preset
+  // number would name a machine that is not making the sound.
+  akseq::codec::akao::SnesEchoState snesEcho;
   int maxTracks = 0;               // the driver's limit
   double lengthSeconds = 0.0;
   double bpm = 0.0;
@@ -125,6 +132,9 @@ class SongPanel : public QWidget {
   // processing-mode row) and the preset button's tooltip. Separate from `setEffectName` because `retranslate`
   // must re-apply them after the locale-keyed labels are re-resolved.
   void applyEffectNameLabels();
+  // The S-DSP echo rows: their values, and which machine's rows (PS1 preset vs S-DSP echo) are visible.
+  // One place, so the two hardware effects can never be shown beside each other.
+  void applyEchoRows();
   // The "Current Driver System" row's value and the Change button's word. Separate from `refresh()` because
   // `refresh()` has an unloaded branch that returns early, and the driver is a SESSION fact that exists
   // whether or not a song is open.
@@ -202,6 +212,26 @@ class SongPanel : public QWidget {
   QPushButton* reverbButton_ = nullptr;
   QLabel* reverbDelayVal_ = nullptr;
   QLabel* reverbBufferVal_ = nullptr;
+  // THE S-DSP ECHO DETAILS (2026-10-25 audit: "put the details in the Song Info menu as well"). One row per
+  // register the echo is configured by, plus where the state was read from. They are shown only when the
+  // loaded song carries a present `Sequence::snesEcho`; the two PS1-only rows (preset button, echo buffer
+  // size) are hidden then, so the card never mixes the two machines.
+  QWidget* reverbPresetRow_ = nullptr;
+  QWidget* reverbBufferRow_ = nullptr;
+  QWidget* echoEnabledRow_ = nullptr;
+  QLabel* echoEnabledVal_ = nullptr;
+  QWidget* echoDelayRow_ = nullptr;
+  QLabel* echoDelayVal_ = nullptr;
+  QWidget* echoFeedbackRow_ = nullptr;
+  QLabel* echoFeedbackVal_ = nullptr;
+  QWidget* echoVolumeRow_ = nullptr;
+  QLabel* echoVolumeVal_ = nullptr;
+  QWidget* echoRoutingRow_ = nullptr;
+  QLabel* echoRoutingVal_ = nullptr;
+  QWidget* echoFirRow_ = nullptr;
+  QLabel* echoFirVal_ = nullptr;
+  QWidget* echoSourceRow_ = nullptr;
+  QLabel* echoSourceVal_ = nullptr;
 
   // Playback & Loop Structure Card
   QFrame* loopCard_ = nullptr;

@@ -23,6 +23,7 @@
 // used to sit here were for the driver dropdown and its pop-up menu, both of which are gone: the choice is
 // a modal the shell owns now, and the row is a label and a button.
 #include <algorithm>
+#include <array>
 #include <string>
 #include <string_view>
 
@@ -659,8 +660,8 @@ void SongPanel::build() {
 
   // The two effect rows' captions are worded from the running hardware's own name (set by
   // `applyEffectNameLabels`), so they pass NO caption key and are not marked for the catalog walk.
-  addCardDetailRow(reverbBodyLayout, "", reverbButton_, "song.row.reverb.preset.hint",
-                   &reverbPresetLabel_);
+  reverbPresetRow_ = addCardDetailRow(reverbBodyLayout, "", reverbButton_, "song.row.reverb.preset.hint",
+                                      &reverbPresetLabel_);
   if (reverbPresetLabel_ != nullptr) {
     reverbPresetLabel_->setObjectName(QStringLiteral("songReverbPresetLabel"));
   }
@@ -673,11 +674,44 @@ void SongPanel::build() {
   reverbBufferVal_ = new QLabel(reverbBody);
   reverbBufferVal_->setObjectName(QStringLiteral("songMonoValue"));
   reverbBufferVal_->setTextInteractionFlags(Qt::TextSelectableByMouse);
-  addCardDetailRow(reverbBodyLayout, "song.row.reverb.buffer", reverbBufferVal_);
+  reverbBufferRow_ = addCardDetailRow(reverbBodyLayout, "song.row.reverb.buffer", reverbBufferVal_);
 
   reverbModeLabel_ = new QLabel(reverbBody);
   reverbModeLabel_->setObjectName(QStringLiteral("songMonoValue"));
   addCardDetailRow(reverbBodyLayout, "song.row.reverb.mode", reverbModeLabel_);
+
+  // THE S-DSP ECHO DETAILS (the user's audit, 2026-10-25: "no echo being used. We need to support the echo
+  // it has and put the details in the Song Info menu"). The S-DSP's echo is a delay line with feedback, an
+  // output volume, a per-voice routing mask and an eight-tap FIR - a different object from the PS1 preset
+  // above (docs/132 §2.6a), so its registers get their own rows. `applyEchoRows()` shows them only when the
+  // loaded document carries a present `Sequence::snesEcho`, and hides the two PS1-only rows at the same
+  // time; a card can therefore never show a PlayStation preset beside an echo delay line.
+  const auto makeEchoValue = [reverbBody]() {
+    auto* value = new QLabel(reverbBody);
+    value->setObjectName(QStringLiteral("songMonoValue"));
+    value->setTextInteractionFlags(Qt::TextSelectableByMouse);
+    return value;
+  };
+  echoEnabledVal_ = makeEchoValue();
+  echoEnabledRow_ = addCardDetailRow(reverbBodyLayout, "song.row.reverb.echoEnabled", echoEnabledVal_,
+                                     "song.row.reverb.echoEnabled.hint");
+  echoDelayVal_ = makeEchoValue();
+  echoDelayRow_ = addCardDetailRow(reverbBodyLayout, "song.row.reverb.echoDelay", echoDelayVal_,
+                                   "song.row.reverb.echoDelay.hint");
+  echoFeedbackVal_ = makeEchoValue();
+  echoFeedbackRow_ = addCardDetailRow(reverbBodyLayout, "song.row.reverb.echoFeedback", echoFeedbackVal_,
+                                      "song.row.reverb.echoFeedback.hint");
+  echoVolumeVal_ = makeEchoValue();
+  echoVolumeRow_ = addCardDetailRow(reverbBodyLayout, "song.row.reverb.echoVolume", echoVolumeVal_,
+                                    "song.row.reverb.echoVolume.hint");
+  echoRoutingVal_ = makeEchoValue();
+  echoRoutingRow_ = addCardDetailRow(reverbBodyLayout, "song.row.reverb.echoRouting", echoRoutingVal_,
+                                     "song.row.reverb.echoRouting.hint");
+  echoFirVal_ = makeEchoValue();
+  echoFirRow_ = addCardDetailRow(reverbBodyLayout, "song.row.reverb.echoFir", echoFirVal_,
+                                 "song.row.reverb.echoFir.hint");
+  echoSourceVal_ = makeEchoValue();
+  echoSourceRow_ = addCardDetailRow(reverbBodyLayout, "song.row.reverb.echoSource", echoSourceVal_);
 
   reverbCard_->layout()->addWidget(reverbBody);
   rightCol->addWidget(reverbCard_);
@@ -853,6 +887,9 @@ void SongPanel::refresh() {
     reverbButton_->setText(QStringLiteral("—"));
     reverbDelayVal_->setText(QStringLiteral("—"));
     reverbBufferVal_->setText(QStringLiteral("—"));
+    // WITH NO SONG there is no echo state either: the S-DSP rows hide and the PS1-only rows come back, so an
+    // empty session's card is the shape it always had.
+    applyEchoRows();
     loopBadge_->setText(QStringLiteral("—"));
     loopRangeVal_->setText(QStringLiteral("—"));
     polyphonyVal_->setText(QStringLiteral("0"));
@@ -1079,6 +1116,21 @@ void SongPanel::refresh() {
     reverbModeLabel_->setText(QString::fromStdString(
         akseq::loc::tr("song.value.reverb.modeSpu2", {{"effect", effectName_.toStdString()}})));
     reverbButton_->setEnabled(facts_.loaded);
+  } else if (effectIsSnes_ && facts_.snesEcho.present) {
+    // THE S-DSP ECHO (the user's audit, 2026-10-25: "no echo being used. We need to support the echo it has
+    // and put the details in the Song Info menu"). The loaded document carries the whole echo unit
+    // (`Sequence::snesEcho`, docs/132 §2.6a), so the card shows THAT instead of a PlayStation preset: the
+    // delay row is the EDL in its own 16 ms units, and `applyEchoRows()` fills the register rows below
+    // (enabled, EDL, EFB, EVOL, EON, FIR and the state's source). The PS1 preset button and its buffer-size
+    // row are hidden by that call - the S-DSP echo has no preset, and its buffer IS the delay line the EDL
+    // states. The button is disabled while it is hidden so a stale tab order cannot click it.
+    reverbButton_->setEnabled(false);
+    reverbButton_->setText(QString::fromStdString(
+        akseq::loc::tr(facts_.snesEcho.enabled ? "instrument.switch.on" : "instrument.switch.off")));
+    const int edl = static_cast<int>(facts_.snesEcho.delay & 0x0F);
+    reverbDelayVal_->setText(QString::fromStdString(akseq::loc::tr(
+        "song.value.reverb.echoDelay", {{"edl", std::to_string(edl)}, {"ms", std::to_string(edl * 16)}})));
+    reverbBufferVal_->setText(QStringLiteral("—"));
   } else {
     const char* presetName = nullptr;
     double extentMs = 0.0;
@@ -1106,6 +1158,9 @@ void SongPanel::refresh() {
     reverbBufferVal_->setText(QString::fromStdString(akseq::loc::tr(
         "song.value.reverb.bytes", {{"bytes", std::to_string(facts_.aramEchoBytes)}})));
   }
+  // THE ECHO REGISTERS' VALUES AND THE TWO MACHINES' ROWS ARE DECIDED IN ONE PLACE, so a tab order or a
+  // language switch cannot leave a PS1 preset row beside an S-DSP echo (see applyEchoRows).
+  applyEchoRows();
 
   // 6. Playback & Polyphony
   if (facts_.hasLoop) {
@@ -1130,6 +1185,102 @@ void SongPanel::refresh() {
 
   docStateVal_->setText(QString::fromStdString(
       akseq::loc::tr(facts_.dirty ? "song.value.doc.modified" : "song.value.doc.clean")));
+}
+
+// THE S-DSP ECHO ROWS' CONTENT AND VISIBILITY, ONE PLACE.
+//
+// WHY IT IS ONE FUNCTION. The card carries two DIFFERENT hardware effects (docs/132 §2.6a): the PlayStation
+// SPU's global reverb (a preset index) and the Super Famicom S-DSP's echo (a delay line with feedback, an
+// output volume, a per-voice routing mask and an eight-tap FIR). A card that showed a preset number beside
+// an echo delay line would be two machines in one pane, which is the defect class this project shipped once
+// already when the pane named a PS1 preset for every SNES import. So the same call that fills the echo
+// registers also decides which machine's rows are visible: the echo rows when the loaded document carries a
+// present `Sequence::snesEcho`, the PS1 rows otherwise (and with no song, the PS1 rows, so an empty session
+// looks as it always did).
+//
+// THE UNITS ARE THE REGISTERS', because both consumers (the Player and the `.spc` writers) want the register
+// value: EDL is the delay in 16 ms units, EFB is a SIGNED 8-bit amount (0xA6 = -90, negative = attenuation),
+// EVOL is 0..127, EON is a bit per voice. EDL is shown with its equivalent delay as well - "15" alone does not
+// say 240 ms - and the FIR is either the flat curve (the S-DSP's NULL filter, `7F 00 ... 00`) or the eight
+// signed bytes.
+void SongPanel::applyEchoRows() {
+  const bool show = facts_.loaded && effectIsSnes_ && facts_.snesEcho.present;
+  // The PS1-only rows: a preset button and an echo-buffer size computed from the PS1 model's charged area.
+  if (reverbPresetRow_ != nullptr) reverbPresetRow_->setVisible(!show);
+  if (reverbBufferRow_ != nullptr) reverbBufferRow_->setVisible(!show);
+  QWidget* const echoRows[] = {echoEnabledRow_, echoDelayRow_, echoFeedbackRow_, echoVolumeRow_,
+                               echoRoutingRow_, echoFirRow_,   echoSourceRow_};
+  for (QWidget* row : echoRows) {
+    if (row != nullptr) row->setVisible(show);
+  }
+  if (!show) return;
+
+  const auto& echo = facts_.snesEcho;
+  if (echoEnabledVal_ != nullptr) {
+    echoEnabledVal_->setText(QString::fromStdString(
+        akseq::loc::tr(echo.enabled ? "instrument.switch.on" : "instrument.switch.off")));
+    echoEnabledVal_->setStyleSheet(QStringLiteral("color: %1;")
+                                       .arg(echo.enabled ? positive(theme_).name() : theme_.textDim.name()));
+  }
+  if (echoDelayVal_ != nullptr) {
+    // THE EDL ROW HAD NO VALUE (2026-10-25 audit round): the seven N-SPC echo rows were created and the
+    // six other values were filled, but this one was left blank — the card showed "Delay (EDL) / EDL x
+    // 16 ms" with an empty value column while the line above it already computed "2 x 16 ms = 32 ms".
+    // Show the raw 4-bit register and its millisecond equivalent, the same wording the PSX reverb card
+    // uses for this register.
+    const int edl = static_cast<int>(echo.delay & 0x0F);
+    echoDelayVal_->setText(QString::fromStdString(akseq::loc::tr(
+        "song.value.reverb.echoDelay", {{"edl", std::to_string(edl)}, {"ms", std::to_string(edl * 16)}})));
+  }
+  if (echoFeedbackVal_ != nullptr) {
+    // EFB IS A SIGNED 8-BIT REGISTER (S-DSP): 0xA6 is -90, not 38. Masking bit 7 away (the earlier `& 0x7F`)
+    // read the hardware's attenuation as a positive feedback amount, which is what the Mesen-confirmed register
+    // map correction (nspc-decode, 2026-10-25) exists to stop. The model stores the raw byte; show its
+    // two's-complement value, which is the number the hardware register holds.
+    echoFeedbackVal_->setText(
+        QString::number(static_cast<int>(static_cast<std::int8_t>(echo.feedback))));
+  }
+  if (echoVolumeVal_ != nullptr) {
+    echoVolumeVal_->setText(QString::number(static_cast<int>(echo.volume & 0x7F)));
+  }
+  if (echoRoutingVal_ != nullptr) {
+    // The EON register, and the voices it names: "0x7F" alone does not say which channels feed the echo, and
+    // the register IS a voice mask (bit v routes voice v).
+    QString voices;
+    for (int voice = 0; voice < 8; ++voice) {
+      if ((echo.routingMask & (1u << voice)) == 0) continue;
+      if (!voices.isEmpty()) voices += QStringLiteral(",");
+      voices += QString::number(voice + 1);
+    }
+    if (voices.isEmpty()) voices = QStringLiteral("-");
+    echoRoutingVal_->setText(QStringLiteral("0x") +
+                             QString::number(static_cast<uint>(echo.routingMask), 16)
+                                 .rightJustified(2, QLatin1Char('0'))
+                                 .toUpper() +
+                             QStringLiteral(" (") + voices + QStringLiteral(")"));
+  }
+  if (echoFirVal_ != nullptr) {
+    // THE FLAT CURVE IS THE NULL FILTER: seven zeros and 0x7F, the S-DSP's own "all-pass free" setting.
+    constexpr std::array<std::uint8_t, 8> kFlat = {0x7F, 0, 0, 0, 0, 0, 0, 0};
+    if (echo.fir == kFlat) {
+      echoFirVal_->setText(
+          QString::fromStdString(akseq::loc::tr("song.value.reverb.echoFirFlat")));
+    } else {
+      QString text;
+      for (std::size_t i = 0; i < echo.fir.size(); ++i) {
+        if (i != 0) text += QLatin1Char(' ');
+        text += QString::number(static_cast<int>(echo.fir[i]), 16)
+                    .rightJustified(2, QLatin1Char('0'))
+                    .toUpper();
+      }
+      echoFirVal_->setText(text);
+    }
+  }
+  if (echoSourceVal_ != nullptr) {
+    // The state's provenance is an UNTRANSLATED diagnostic (docs/132 §2.6a): it names the profile and the
+    // registers it was read from, and the tree keeps format diagnostics out of the catalogues.
+    echoSourceVal_->setText(QString::fromStdString(echo.source));
+  }
 }
 
 void SongPanel::setEffectName(const QString& name, bool superFamicom) {

@@ -170,6 +170,41 @@ enum class EffectNameFamily : std::uint8_t {
 [[nodiscard]] const char* effectKindName(EffectKind kind, EffectNameFamily family);
 [[nodiscard]] const char* effectKindName(EffectKind kind);
 
+// ---------------------------------------------------------------------------
+// WHICH DRIVER'S OPCODES A DOCUMENT'S BYTES ARE (the 2026-10-25 audit round)
+// ---------------------------------------------------------------------------
+//
+// THE DEFECT THIS EXISTS FOR. `effectLanes()` used to read `Event::opcode` in the AKAO/FF7 vocabulary
+// unconditionally. An N-SPC document (`Sequence::driver == SourceDriver::NinSnes`, docs/132 §4) stores the
+// SNAPSHOT'S OWN status/vcmd bytes, so the walk read them as FF7 commands: N-SPC `$F4` tuning became
+// FF7's `$F4` OverlayVoiceOn and the rack offered a "Crossfade" tab on an ActRaiser song, `$C8/$C9`
+// (tie/rest) looked like FF7 loop markers, and the N-SPC volume commands matched no FF7 opcode, so the
+// Volume tab was missing. The user's audit, 2026-10-25: "Why is the FF7 Akao effect 'Crossfade' being
+// detected? it should not be. There are also a number of effect tabs being shown that shouldn't be
+// there. Are the opcodes wrong?"
+//
+// THE FIX IS A DRIVER-AWARE DERIVATION, NOT A RENUMBERING. `effectLanes`/`effectRack` read
+// `Sequence::driver` (which every consumer already has, on the document itself) and for NinSnes derive
+// lanes from THAT dialect's own commands. Nothing about the AKAO/FF7 path changes.
+//
+// THE TWO N-SPC DIALECTS. The NinSnes family has two vcmd maps (docs/132 §2.3 Standard, §2.6 Earlier):
+//   * Standard (ActRaiser 1/2): vcmds from `$E0`;
+//   * Earlier (Super Mario World / All-Stars): vcmds from `$DA`, with the slots SHIFTED.
+// The profile is not stored on `Sequence`; the landed events carry the decoder's per-dialect mnemonic
+// (`ninspc_spc.cpp` sets "EchoOn"/"Volume"/"Pan"/... for the profile it detected), so the dialect is
+// readable from the document's own bytes. `ninSpcDialectOf` does that read: it is the sanctioned
+// detection the UI and the audit gate use, and it never invents a profile (a document with no
+// discriminating command at all reports Standard, the base family, which is the only case where the
+// answer cannot matter because there is no command to interpret).
+enum class NinSpcDialect : std::uint8_t {
+  Standard,  // ActRaiser 1/2: vcmd base $E0
+  Earlier    // Super Mario World / All-Stars: vcmd base $DA, slots shifted
+};
+
+// The dialect of an N-SPC document. Meaningful only for `SourceDriver::NinSnes`; every other driver
+// answers Standard and must not use it.
+[[nodiscard]] NinSpcDialect ninSpcDialectOf(const Sequence& sequence) noexcept;
+
 // Defined at the foot of this header, beside the "this is not AKAO" note it deserves. Declared here
 // because a lane function takes it and a caller must be able to pass null for "no velocity extension".
 class NoteVelocities;
@@ -233,6 +268,15 @@ struct EffectLane {
 //
 // `velocities` is optional and is the ONLY source of the Velocity lane: null means "this front end has no
 // velocity extension", and then no velocity lane is reported at all rather than one at a fictional 127.
+//
+// DRIVER-AWARE. For a `SourceDriver::NinSnes` document the lanes come from the SNAPSHOT DIALECT's own
+// commands (see NinSpcDialect above), not from the FF7 vocabulary: Volume from `$E5/$E6` master and
+// `$ED/$EE` per-track, Pan from `$E1/$E2` (Standard) or `$DB/$DC` (Earlier), Vibrato `$E3/$E4/$F0` /
+// `$DE/$DF/$EA`, Tremolo `$EB/$EC` / `$E5/$E6`, Echo (the SNES family's Reverb page, labelled "Echo") from
+// `$F5-$F8` / `$EF-$F2`, Pitch from `$F9` + `$F1-$F3` (Standard) or `$DD` + `$EB/$EC` (Earlier) with the
+// standing transpose/tuning registers `$E9/$EA/$F4` / `$E4/$EE`. The FF7-only kinds (Crossfade,
+// Sustaining, SampleOffset, Slur, Legato, Noise, Sustain) can never appear for such a document, and the
+// Volume/ADSR/... AKAO events are not looked for. Every other driver keeps the AKAO walk byte for byte.
 [[nodiscard]] std::vector<EffectLane> effectLanes(const Sequence& sequence, std::uint8_t track,
                                                   const NoteVelocities* velocities = nullptr);
 
@@ -328,6 +372,12 @@ struct EffectRackEntry {
 
 // The rows a rack should draw for `track`, in a fixed order. One row per EFFECT, always - a rack that
 // only listed the effects already in use could not be used to add one.
+//
+// DRIVER-AWARE, like effectLanes: an N-SPC document gets the SIX effects its dialect can express -
+// Volume, Pan, Vibrato, Tremolo, ReverbDepth (shown as "Echo" on the SNES family) and PitchWheel - and
+// never the FF7-only rows (Crossfade, Sustaining, SampleOffset, Slur, Legato, Noise, Sustain), because a
+// row for a command the source cannot carry is a tab that cannot be true. Every other driver keeps the
+// AKAO rows byte for byte.
 [[nodiscard]] std::vector<EffectRackEntry> effectRack(const Sequence& sequence, std::uint8_t track,
                                                       const NoteVelocities* velocities = nullptr);
 

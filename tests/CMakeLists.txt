@@ -1790,6 +1790,68 @@ target_compile_definitions(ninspc_cart PRIVATE
 add_test(NAME ninspc_cart COMMAND ninspc_cart)
 set_tests_properties(ninspc_cart PROPERTIES SKIP_RETURN_CODE 3)
 
+# THE N-SPC AUDIT GATES (2026-10-25, the user's audit round): the reported defects pinned to the
+# format rather than to a lane view — decode opcode maps vs the VGMTrans reference
+# (`ninspc_decode_audit`), the playback bridge's note/tempo/pitch/echo/marker laws against the
+# hardware oracle and the measured fixtures (`ninspc_convert_audit`), the driver-aware effect-lane/
+# tab derivation that stops FF7 tabs appearing on N-SPC songs (`ninspc_lanes_audit`), and the Super
+# Mario World cartridge's samples/repetition plus Super Mario All-Stars loading
+# (`ninspc_smw_rom_audit`). Each SKIPs (exit 3) until its workstream lands, so the suite cannot be
+# green over an audit that has not run.
+add_executable(ninspc_decode_audit ninspc_decode_audit.cpp)
+target_link_libraries(ninspc_decode_audit PRIVATE akseq_core)
+target_compile_options(ninspc_decode_audit PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
+target_compile_definitions(ninspc_decode_audit PRIVATE
+  "AKSEQ_ACTRAISER_DIR=\"${CMAKE_SOURCE_DIR}/ActRaiser1and2\""
+  "AKSEQ_SMW_DIR=\"${CMAKE_SOURCE_DIR}/SMW\""
+  "AKSEQ_SMW_ROM=\"${CMAKE_SOURCE_DIR}/SMW/Super Mario World (USA).sfc\"")
+add_test(NAME ninspc_decode_audit COMMAND ninspc_decode_audit)
+set_tests_properties(ninspc_decode_audit PROPERTIES SKIP_RETURN_CODE 3)
+
+add_executable(ninspc_convert_audit ninspc_convert_audit.cpp)
+target_link_libraries(ninspc_convert_audit PRIVATE akseq_core)
+target_compile_options(ninspc_convert_audit PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
+target_compile_definitions(ninspc_convert_audit PRIVATE
+  "AKSEQ_ACTRAISER_DIR=\"${CMAKE_SOURCE_DIR}/ActRaiser1and2\""
+  "AKSEQ_SMW_DIR=\"${CMAKE_SOURCE_DIR}/SMW\""
+  "AKSEQ_SMW_ROM=\"${CMAKE_SOURCE_DIR}/SMW/Super Mario World (USA).sfc\""
+  "AKSEQ_NSPC_AUDIT_DIR=\"${CMAKE_SOURCE_DIR}/scratch/nspcaudit\"")
+add_test(NAME ninspc_convert_audit COMMAND ninspc_convert_audit)
+set_tests_properties(ninspc_convert_audit PROPERTIES SKIP_RETURN_CODE 3)
+
+add_executable(ninspc_lanes_audit ninspc_lanes_audit.cpp)
+target_link_libraries(ninspc_lanes_audit PRIVATE akseq_core)
+target_compile_options(ninspc_lanes_audit PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
+target_compile_definitions(ninspc_lanes_audit PRIVATE
+  "AKSEQ_ACTRAISER_DIR=\"${CMAKE_SOURCE_DIR}/ActRaiser1and2\""
+  "AKSEQ_SMW_DIR=\"${CMAKE_SOURCE_DIR}/SMW\""
+  "AKSEQ_SMW_ROM=\"${CMAKE_SOURCE_DIR}/SMW/Super Mario World (USA).sfc\"")
+add_test(NAME ninspc_lanes_audit COMMAND ninspc_lanes_audit)
+set_tests_properties(ninspc_lanes_audit PROPERTIES SKIP_RETURN_CODE 3)
+
+add_executable(ninspc_smw_rom_audit ninspc_smw_rom_audit.cpp)
+target_link_libraries(ninspc_smw_rom_audit PRIVATE akseq_core)
+target_compile_options(ninspc_smw_rom_audit PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
+target_compile_definitions(ninspc_smw_rom_audit PRIVATE
+  "AKSEQ_SMW_DIR=\"${CMAKE_SOURCE_DIR}/SMW\""
+  "AKSEQ_SMW_ROM=\"${CMAKE_SOURCE_DIR}/SMW/Super Mario World (USA).sfc\""
+  "AKSEQ_SMAS_ROM=\"${CMAKE_SOURCE_DIR}/SMW/Super Mario All-Stars (USA).sfc\"")
+add_test(NAME ninspc_smw_rom_audit COMMAND ninspc_smw_rom_audit)
+set_tests_properties(ninspc_smw_rom_audit PROPERTIES SKIP_RETURN_CODE 3)
+
+# THE N-SPC LFO / VIBRATO GATE (2026-10-25 audit round, the user's "I am hearing issues with vibrato
+# too"): vibrato (pitch) and tremolo (volume) laws against Mesen 2 MCP hardware captures of the S-DSP
+# PITCH/VOL registers, and against the app's own playback for the same song.
+add_executable(ninspc_vibrato_audit ninspc_vibrato_audit.cpp)
+target_link_libraries(ninspc_vibrato_audit PRIVATE akseq_core)
+target_compile_options(ninspc_vibrato_audit PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
+target_compile_definitions(ninspc_vibrato_audit PRIVATE
+  "AKSEQ_ACTRAISER_DIR=\"${CMAKE_SOURCE_DIR}/ActRaiser1and2\""
+  "AKSEQ_SMW_DIR=\"${CMAKE_SOURCE_DIR}/SMW\""
+  "AKSEQ_SMW_ROM=\"${CMAKE_SOURCE_DIR}/SMW/Super Mario World (USA).sfc\"")
+add_test(NAME ninspc_vibrato_audit COMMAND ninspc_vibrato_audit)
+set_tests_properties(ninspc_vibrato_audit PROPERTIES SKIP_RETURN_CODE 3)
+
 # FF7 ON A DISC IMAGE (2026-10-22, docs/124): ISO9660 (2048- and raw-2352 forms), FF7 identification from the
 # disc's own SOUND/INSTR content, AKAO discovery/dedupe/title parity, decode parity against FF7PSF/, and the
 # playback image whose 0x801d0000 slot + INSTR tables make `AkaoBank::find` work. Builds its own synthetic

@@ -2,6 +2,7 @@
 #include "akseq/base/path_text.h"  // pathText: UTF-8 text for a native path
 
 #include "akseq/codec/akao/akao_encode.h"
+#include "akseq/codec/snes/ninspc_to_akao.h"  // ninSpcTempoPeriodFor: the N-SPC tempo law (findTempo)
 #include "akseq/psf/psf_file.h"
 
 #include <algorithm>
@@ -1248,6 +1249,30 @@ double bpmForPeriod(std::uint16_t period, int ppqn) noexcept {
 
 bool findTempo(const Sequence& seq, std::uint16_t* period, double* bpm) {
   const int ppqn = seq.ppqn > 0 ? seq.ppqn : 48;
+  // THE N-SPC FAMILY STATES TEMPO IN ITS OWN UNITS (2026-10-25 audit round). Its tempo vcmd is $E7
+  // on the Standard base and $E2 on the Earlier base, with a 0..255 operand whose law is
+  // BPM = 625 * operand / 256 at 48 PPQN (docs/132 §2.3). The landed model carries the SOURCE bytes,
+  // not AKAO 0xE8 events, so the AKAO scan below found nothing and every N-SPC song's Song Info KPI
+  // read 0.00 BPM while the transport played at the song's real tempo. Take the EARLIEST tempo event
+  // in time (the driver's tempo cell is global, so the first one in TIME is the one in force, whichever
+  // track carries it) and express it through the same (period, BPM) pair the editor and playback use,
+  // so callers keep one contract.
+  if (seq.driver == codec::akao::SourceDriver::NinSnes) {
+    const Event* head = nullptr;
+    for (const auto& track : seq.tracks) {
+      for (const auto& e : track.events) {
+        if (e.category != Category::Tempo || e.mnemonic == nullptr || e.operandBytes < 1) continue;
+        if (std::string_view(e.mnemonic) != "Tempo") continue;
+        if (head == nullptr || e.tick < head->tick) head = &e;
+      }
+    }
+    if (head == nullptr) return false;
+    const std::uint16_t modelPeriod = codec::snes::ninSpcTempoPeriodFor(head->raw[0]);
+    if (modelPeriod == 0) return false;
+    if (period != nullptr) *period = modelPeriod;
+    if (bpm != nullptr) *bpm = bpmForPeriod(modelPeriod, ppqn);
+    return true;
+  }
   for (const auto& track : seq.tracks) {
     for (const auto& e : track.events) {
       if (e.opcode != 0xE8) continue;

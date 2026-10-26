@@ -513,6 +513,11 @@ driver.title.sd2 = SEIKEN DENSETSU 2 (SECRET OF MANA)
 driver.title.sd3 = SEIKEN DENSETSU 3
 driver.title.smrpg = SUPER MARIO RPG
 driver.title.smw = SUPER MARIO WORLD (N-SPC)
+#. SUPER MARIO ALL-STARS (2026-10-25 audit round): the other Nintendo N-SPC cartridge of the same
+#. family (the SnesLab prototype variant's SMAS copy). Same Earlier dialect, its own cartridge
+#. reader; its default output target is the `smw` Earlier writer (the family's writer for that
+#. dialect).
+driver.title.smas = SUPER MARIO ALL-STARS (N-SPC)
 #. Impulse Tracker (2026-10-24, docs/138): the PC tracker, not a console system. An input AND output
 #. driver: a module imports into the sequencer (64 tracks, samples and instruments in their lists, LFOs
 #. translated, envelopes baked into the sequence) and the model writes back out as a module. The user
@@ -2247,6 +2252,22 @@ song.row.reverb.delay = {effect} Delay Line
 song.row.reverb.mode = Processing Mode
 song.row.reverb.preset = {effect} Preset
 song.row.reverb.preset.hint = Delay line configuration
+#. THE S-DSP ECHO REGISTERS (2026-10-25 audit round): the N-SPC family's Song Info shows the echo the
+#. song's own $F5/$F6/$F7/$F8 commands configure, instead of a PlayStation reverb preset. One row per
+#. register the hardware is configured by.
+song.row.reverb.echoEnabled = Delay Line Enabled
+song.row.reverb.echoEnabled.hint = S-DSP FLG echo-write bit
+song.row.reverb.echoDelay = Delay (EDL)
+song.row.reverb.echoDelay.hint = EDL x 16 ms
+song.row.reverb.echoFeedback = Feedback (EFB)
+song.row.reverb.echoFeedback.hint = signed 8-bit register (0xA6 = -90)
+song.row.reverb.echoVolume = Echo Volume (EVOL)
+song.row.reverb.echoVolume.hint = 0..127
+song.row.reverb.echoRouting = Voice Routing (EON)
+song.row.reverb.echoRouting.hint = bit v routes voice v
+song.row.reverb.echoFir = FIR Filter
+song.row.reverb.echoFir.hint = eight signed coefficients
+song.row.reverb.echoSource = State Source
 song.value.allocRule.direct = Direct 1:1 Channel Allocation
 song.value.doc.clean = Clean (Saved)
 song.value.doc.modified = Modified (Unsaved)
@@ -2258,6 +2279,8 @@ song.value.reverb.bytes2x = {bytes} Bytes (2 x {span})
 song.value.reverb.halfwords = {count} halfwords / core
 song.value.reverb.modePs1 = Global SPU Hardware {effect}
 song.value.reverb.modeSnes = S-DSP Hardware {effect}
+song.value.reverb.echoDelay = {edl} x 16 ms = {ms} ms
+song.value.reverb.echoFirFlat = Flat
 song.value.reverb.modeSpu2 = Per-core SPU2 Hardware {effect}
 song.value.reverb.spu2hint = Two independent SPU2 reverb units, one per 24-voice core, configured from the FFX driver's own measured register writes for THIS song. Core 0 window ESA 0x{esa0} ({span0} halfwords), core 1 window ESA 0x{esa1} ({span1} halfwords); coefficients are the standard {preset} room.
 

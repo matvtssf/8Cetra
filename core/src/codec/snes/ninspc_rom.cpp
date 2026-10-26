@@ -1,5 +1,51 @@
 // Akao Sequencer — the N-SPC `.spc` reader: Super Mario World cartridge support.
-// See the header for the contract and the measured cartridge map; docs/132 §9 is the record.
+// See the header for the contract and the measured cartridge map; docs/132 section 9 is the record.
+//
+// THE MEASURED CARTRIDGE MAP (stock USA ROM, 2026-10-25 audit round — supersedes the 2026-10-24
+// page-correlation map in two load-bearing ways):
+//
+// The game uploads its music world with a DESCRIPTOR CHAIN: a run of
+// `[u16 length][u16 ARAM destination][payload bytes]` blocks ending at a zero length. The chain
+// that builds the resident world lives at ROM $70000:
+//
+//   block 1  len $0E3E  ->  ARAM $0500   the driver image (its vcmd dispatch pattern sits at $0D40)
+//   block 2  len $0A6B  ->  ARAM $5570   the sound-effect engine's records, AND the music
+//                                        instrument table at ARAM $5F46 (offset $09D6 into it)
+//   block 3  len $161D  ->  ARAM $1360   the song-list tree + song BATCH A
+//
+// and the sample bank is its own two-block chain at ROM $78000:
+//
+//   block 1  len $0050  ->  ARAM $8000   the DSP sample directory (20 entries)
+//   block 2  len $6F20  ->  ARAM $8100   the BRR sample bank (28448 bytes)
+//
+// The song data is uploaded in THREE interchangeable batches, each a chain whose first block
+// targets ARAM $1360 (the list tree): BATCH A at ROM $718B1 (len $161D), BATCH B at ROM $72ED6
+// (len $41FD) and BATCH C at ROM $1E400 (len $19C6). A scene loads exactly one of them; which one
+// a song lives in is a property of the scene, so the song table records it (the batch is
+// provenance exactly like the title: both were measured from the `.spc` rip set).
+//
+// THE DEFECTS THIS REPLACES, measured on the shipped 2026-10-24 route:
+//   * the sample bank was assembled as ONE contiguous copy from `dirHit - $8000`. The ROM's
+//     directory head is followed by the NEXT block's descriptor, so every sample payload landed
+//     $58 bytes early: the directory stayed readable and the BRR chains did not — the packaged
+//     build's "13 melodic + 8 drum rows, 768 bytes of SPU-ADPCM" for a stock song whose cartridge
+//     carries 20 directory entries / 28448 BRR bytes.
+//   * the instrument table was copied from the list upload's `$12C7`, which is NOT its source;
+//     the table lives in the sound-effect block (block 2 above) at ARAM $5F46, where the resident
+//     chain puts it. A garbage table means garbage SRCN/ADSR/pitch for every program — the other
+//     half of "wrong samples everywhere".
+//   * song data was assembled from a "region base" found by scoring playlist structure, with the
+//     acceptance test "the decode has notes". THE THREE BATCHES UPLOAD TO THE SAME ARAM RANGE, so
+//     the scoring cannot tell them apart: measured on the previous route, 14 of the 36 songs were
+//     built from the wrong batch and decoded into long garbage — the user's "it sounds like
+//     sequences are repeating themselves" ("04 Wandering the Plains" 11,092 notes against the
+//     hardware capture's 297, "03 Yoshi's Island" 8,928 against 282, "29 Game Over" 29,524 against
+//     122). The song table now carries each song's measured batch (the batch list tree's first
+//     word, a content tag), the assembly is that batch's own descriptor blocks, and the gate pins
+//     36/36 cartridge/fixture decode parity.
+//
+// Everything is derived from the image at open time (block chains are found by their own
+// structure, the driver and the directory by their own bytes); nothing here trusts a file name.
 
 #include "akseq/codec/snes/ninspc_rom.h"
 
@@ -8,20 +54,19 @@
 #include "akseq/base/error.h"
 
 #include <algorithm>
+#include <array>
 #include <cstdio>
 #include <cstring>
 #include <optional>
-#include <utility>
+#include <vector>
 
 namespace akseq::codec::snes {
 namespace {
 
-// The stock song-list tree's root, as uploaded: the game's own 13-entry list at ARAM $1360 plus
-// the driver's jump/end terminator. This byte sequence is what the probe anchors on — the list
-// content is the game's soundtrack order, so it is stable across dumps of the same soundtrack
-// (the stock USA ROM and the All-Stars SMW both carry it; a hack that reorders its music refuses
-// here rather than misreading). Found in this workspace's fixture at ROM $718B5 with the list
-// at ARAM $1360.
+// The stock song-list tree's root, as uploaded to ARAM $1360 at boot (the music world's list
+// block). This byte sequence is what the probe anchors on — the list content is the game's
+// soundtrack order, so it is stable across dumps of the same soundtrack (a hack that reorders its
+// music refuses here rather than misreading). Found at ROM $718B5 in the stock USA image.
 constexpr std::uint8_t kSmwListRoot[32] = {
     0xAA, 0x14, 0x18, 0x14, 0x42, 0x14, 0x6C, 0x14, 0xB0, 0x13, 0x72, 0x13,
     0xDC, 0x13, 0x30, 0x15, 0x44, 0x15, 0x80, 0x13, 0x90, 0x13, 0x90, 0x13,
@@ -34,14 +79,14 @@ constexpr std::uint8_t kSmwDriverPattern[7] = {0x1C, 0x5D, 0xE8, 0x00, 0x1F, 0xD
 constexpr std::uint8_t kSmwDriverMask[7] = {1, 1, 1, 0, 1, 1, 1};
 constexpr std::uint16_t kDriverPatternAram = 0x0D40;
 
-// The DSP directory's first entries, as uploaded (SRCN 0-3's start/loop pointers): the probe for
-// the sample bank's ROM region. Read from the fixture's DSP $5D = $80.
+// The DSP sample directory's first entries, as uploaded (SRCN 0-3's start/loop pointers): the
+// probe for the sample bank's descriptor chain. Read from the fixture's DSP $5D = $80.
 constexpr std::uint8_t kSmwDirHead[16] = {0x00, 0x81, 0x24, 0x81, 0x3F, 0x81, 0x63, 0x81,
                                           0x7E, 0x81, 0x68, 0x82, 0x83, 0x82, 0xAC, 0x83};
 constexpr std::uint16_t kDirPageAram = 0x8000;
 
-// The stock driver's DSP register block, as uploaded (the snapshot's own registers — the songs
-// override the echo state through their own commands, as every N-SPC import does). 128 bytes.
+// The stock driver's DSP register block, as captured (the songs override the echo state through
+// their own commands, as every N-SPC import does). 128 bytes.
 constexpr std::uint8_t kSmwDspBlock[0x80] = {
     0x06, 0x24, 0x16, 0x0E, 0x03, 0xFE, 0x6A, 0xB8, 0x00, 0x00, 0x00, 0x00, 0x7F, 0x60, 0x00, 0x00,
     0x18, 0x18, 0x7C, 0x38, 0x00, 0xFE, 0x6A, 0xB8, 0x00, 0x00, 0x00, 0x00, 0x7F, 0x00, 0x00, 0x00,
@@ -53,177 +98,157 @@ constexpr std::uint8_t kSmwDspBlock[0x80] = {
     0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00,
 };
 
-// A song's playlist sits in the list tree's address band; its sections and streams may live
-// anywhere between there and the sample bank.
-constexpr std::uint16_t kPlaylistLo = 0x13A8;
-constexpr std::uint16_t kPlaylistHi = 0x1D00;
-constexpr std::uint16_t kAramEnd = 0xFFF0;
+// The music world's ARAM bounds: the driver image below the song area, the sample page above it.
+constexpr std::uint16_t kDriverAramLo = 0x0400;
+constexpr std::uint16_t kSongAreaHi = 0x8000;
+// A song batch uploads the list tree and songs into $1360-$7FFF: its payload cannot be larger
+// than that window (which is exactly how a coincidental chain parse in graphics data is rejected).
+constexpr std::uint32_t kMaxBatchBytes = kSongAreaHi - kListRootAram;
+// A song batch is at least the list tree plus one song's data.
+constexpr std::uint32_t kMinBatchBytes = 0x0800;
 
 [[nodiscard]] std::uint16_t rd16(std::span<const std::uint8_t> bytes, std::size_t at) {
     if (at + 1 >= bytes.size()) return 0;
     return static_cast<std::uint16_t>(bytes[at] | (bytes[at + 1] << 8));
 }
 
-// The playlist-structure walk, over ROM bytes at `base + address` — the same shape rules the
-// `.spc` reader's locator applies, with the section range covering the whole music area (a
-// song's streams may sit anywhere between the list region and the top of ARAM).
-struct RegionValidator {
-    std::span<const std::uint8_t> rom;
-    std::uint32_t base;
-
-    [[nodiscard]] std::uint16_t rd(std::uint16_t aram) const {
-        const std::size_t at = base + aram;
-        if (at + 1 >= rom.size()) return 0;
-        return static_cast<std::uint16_t>(rom[at] | (rom[at + 1] << 8));
-    }
-    [[nodiscard]] bool looksLikeSection(std::uint16_t sec) const {
-        if (sec < kPlaylistLo || sec >= kAramEnd) return false;
-        const std::size_t rr = base + sec;
-        if (rr + 16 > rom.size()) return false;
-        int active = 0;
-        for (int t = 0; t < 8; ++t) {
-            const std::uint16_t w = rd(static_cast<std::uint16_t>(sec + t * 2));
-            if (w == 0) continue;
-            if (w < kPlaylistLo || w >= kAramEnd || w <= sec) return false;
-            ++active;
-        }
-        return active > 0;
-    }
-    [[nodiscard]] bool validPlaylist(std::uint16_t playlist) const {
-        if (playlist < kPlaylistLo || playlist >= kPlaylistHi) return false;
-        // THE WALK STARTS AT THE PLAYLIST, not at the region base: `rd` adds the base, so the
-        // offset here must be the playlist's own address (the first version started at 0 and
-        // validated whatever bytes sat at each base — every garbage base "validated" every
-        // song, and the real regions read as absent).
-        std::size_t at = playlist;
-        int sections = 0;
-        for (int guard = 0; guard < 64; ++guard) {
-            const std::uint16_t w = rd(static_cast<std::uint16_t>(at));
-            if (w == 0) return sections > 0;
-            if (w <= 0x00FF) {
-                const std::uint16_t dest = rd(static_cast<std::uint16_t>(at + 2));
-                return sections > 0 && dest >= 0x0100 && dest < kAramEnd;
-            }
-            if (!looksLikeSection(w)) return false;
-            ++sections;
-            at += 2;
-        }
-        return sections > 0;
-    }
+// One verbatim upload block of the game's own loader: `[u16 length][u16 ARAM destination]` then
+// `length` payload bytes, straight from the cartridge to ARAM.
+struct SmwUploadBlock {
+    std::uint32_t payloadRom = 0;
+    std::uint16_t aramDest = 0;
+    std::uint16_t length = 0;
 };
 
-// THE SONG REGIONS, DERIVED. A region base is a ROM offset B such that at least one table song's
-// playlist structure validates at B. The scan walks every even offset (the blocks are
-// word-aligned) and keeps the bases that validate — the fixture measured THREE (docs/132 §9),
-// but nothing here assumes that count. Each song then resolves to the first base that takes it,
-// with the list root's own region tried first (the list region and the first songs upload
-// together).
-[[nodiscard]] std::vector<std::uint32_t> deriveRegions(
-    std::span<const std::uint8_t> rom, std::uint32_t listDelta, std::size_t songCount) {
-    // THE BASES THAT VALIDATE, SCORED BY HOW MANY TABLE SONGS THEY TAKE. A real upload region
-    // validates a whole group of the soundtrack's songs; a coincidental base inside ordinary
-    // data validates one or two repetitive playlists — so the count is the discriminator, and
-    // the strongest bases are tried first when a song resolves.
-    std::vector<std::pair<std::uint32_t, int>> scored;
-    auto scoreOf = [&](std::uint32_t base) {
-        RegionValidator v{rom, base};
-        int count = 0;
-        for (std::size_t i = 0; i < songCount; ++i) {
-            count += v.validPlaylist(ninSpcSmwRomSong(i).playlistAram) ? 1 : 0;
+// Read a descriptor chain starting at `at`. The chain ends at a zero length word; every block must
+// land inside ARAM and inside the image, or the bytes are not that chain. An empty vector means
+// "not a chain"; a one-block chain is legal (batch C is one).
+[[nodiscard]] std::vector<SmwUploadBlock> readUploadChain(std::span<const std::uint8_t> rom,
+                                                          std::uint32_t at) {
+    std::vector<SmwUploadBlock> blocks;
+    for (int guard = 0; guard < 64; ++guard) {
+        if (static_cast<std::size_t>(at) + 4 > rom.size()) return {};
+        const std::uint16_t length = rd16(rom, at);
+        const std::uint16_t dest = rd16(rom, static_cast<std::size_t>(at) + 2);
+        if (length == 0) return blocks;  // the loader's terminator: a complete chain
+        if (length < 4 || dest < 0x0100 || dest == 0xFFFF ||
+            static_cast<std::uint32_t>(dest) + length > 0x10000) {
+            return {};
         }
-        return count;
-    };
-    // THE SCAN WINDOW: a region only needs room for its song content ($13A8 to the sample
-    // page) — the first scan bound required a full 64 KB window and CUT REGION B OFF ENTIRELY
-    // (the stock region B sits at $71B7A, where $FFF0-$71B7A exceeds the fixture ROM's tail).
-    // Each region's own copy checks its bounds; the sample bank comes from its own region.
-    constexpr std::uint32_t kRegionSpan = 0x8000;
-    if (listDelta + kRegionSpan <= rom.size()) {
-        const int count = scoreOf(listDelta);
-        if (count > 0) scored.emplace_back(listDelta, count);
+        if (static_cast<std::size_t>(at) + 4 + length > rom.size()) return {};
+        SmwUploadBlock block;
+        block.payloadRom = at + 4;
+        block.aramDest = dest;
+        block.length = length;
+        blocks.push_back(block);
+        at += 4u + length;
     }
-    for (std::uint32_t base = 0; base + kRegionSpan <= rom.size(); base += 2) {
-        if (base == listDelta) continue;
-        // THE CHEAP PRE-FILTER: most bases fail the very first playlist test, so the full
-        // scoring pass only runs for the few candidates that validate anything at all.
-        RegionValidator v{rom, base};
-        bool any = false;
-        for (std::size_t i = 0; i < songCount && !any; ++i) {
-            any = v.validPlaylist(ninSpcSmwRomSong(i).playlistAram);
-        }
-        if (!any) continue;
-        const int count = scoreOf(base);
-        if (count > 0) scored.emplace_back(base, count);
-        // NO CAP HERE. The stock fixture has ~11,000 coincidental single-playlist bases before
-        // the real regions appear (the first scan cap cut region B off entirely); the scoring
-        // is what separates them — a real region validates a whole group of songs, a
-        // coincidental base validates one or two.
-    }
-    std::stable_sort(scored.begin(), scored.end(),
-                     [](const auto& a, const auto& b) { return a.second > b.second; });
-    std::vector<std::uint32_t> regions;
-    for (const auto& [base, count] : scored) regions.push_back(base);
-    return regions;
+    return {};
 }
 
+// THE RESIDENT CHAIN — the upload that builds the driver's whole resident world (driver image,
+// sound-effect block with the music instrument table, and the boot song batch). It is the chain
+// that carries the boot list block AND writes only the music ARAM window below the sample page:
+// a chain that would write samples over $8000 cannot be the game's music loader. Chain headers are
+// byte-aligned, not word-aligned (batch A's is at ROM $718B1), so the candidate scan walks one
+// byte at a time over a bounded window and keeps the earliest valid start (the fullest chain).
+[[nodiscard]] std::vector<SmwUploadBlock> findResidentChain(std::span<const std::uint8_t> rom,
+                                                            std::uint32_t listRootRom) {
+    if (listRootRom < 4) return {};
+    const std::uint32_t last = listRootRom - 4;  // the boot list block's own header
+    const std::uint32_t lo = last > 0x2000 ? last - 0x2000 : 0;
+    std::vector<SmwUploadBlock> best;
+    std::uint32_t bestStart = 0;
+    for (std::uint32_t start = last;; --start) {
+        std::vector<SmwUploadBlock> chain = readUploadChain(rom, start);
+        if (!chain.empty() && (best.empty() || start < bestStart)) {
+            bool hasBootList = false;
+            bool musicWindowOnly = true;
+            for (const SmwUploadBlock& block : chain) {
+                if (block.payloadRom == listRootRom && block.aramDest == kListRootAram) {
+                    hasBootList = true;
+                }
+                if (block.aramDest < kDriverAramLo ||
+                    static_cast<std::uint32_t>(block.aramDest) + block.length > kSongAreaHi) {
+                    musicWindowOnly = false;
+                }
+            }
+            if (hasBootList && musicWindowOnly) {
+                best = std::move(chain);
+                bestStart = start;
+            }
+        }
+        if (start == lo) break;
+    }
+    return best;
+}
 
-// ONE assembly attempt: the ARAM image for a song from a given region base.
+// THE SONG BATCHES. Every batch is a chain whose FIRST block uploads the list tree to ARAM
+// $1360. Found by structure alone: the payload length must fit the song window, and the chain must
+// terminate. (The stock USA image yields three: ROM $718B1, $72ED6 and $1E400.)
+struct SmwSongBatch {
+    std::uint32_t chainRom = 0;
+    std::vector<SmwUploadBlock> blocks;
+};
+
+[[nodiscard]] std::vector<SmwSongBatch> findSongBatches(std::span<const std::uint8_t> rom) {
+    std::vector<SmwSongBatch> batches;
+    for (std::uint32_t at = 0; static_cast<std::size_t>(at) + 4 <= rom.size(); ++at) {
+        const std::uint16_t length = rd16(rom, at);
+        if (length < kMinBatchBytes || length > kMaxBatchBytes) continue;
+        if (rd16(rom, static_cast<std::size_t>(at) + 2) != kListRootAram) continue;
+        std::vector<SmwUploadBlock> blocks = readUploadChain(rom, at);
+        if (blocks.empty() || blocks.front().aramDest != kListRootAram) continue;
+        SmwSongBatch batch;
+        batch.chainRom = at;
+        batch.blocks = std::move(blocks);
+        batches.push_back(std::move(batch));
+    }
+    return batches;
+}
+
+// Copy one block into the assembled ARAM image. Bounds were validated by the chain reader.
+void copyBlock(std::span<const std::uint8_t> rom, std::span<std::uint8_t> aram,
+               const SmwUploadBlock& block) {
+    if (static_cast<std::size_t>(block.aramDest) + block.length > aram.size()) return;
+    if (static_cast<std::size_t>(block.payloadRom) + block.length > rom.size()) return;
+    std::memcpy(aram.data() + block.aramDest, rom.data() + block.payloadRom, block.length);
+}
+
+// ONE assembly: the ARAM image the driver runs for a song. The resident chain provides the driver
+// image and the sound-effect block (which carries the music instrument table at ARAM $5F46, where
+// the decoder reads it); the song's batch provides the list tree and the song data; the sample
+// chain provides the directory and the BRR bank. The un-uploaded ARAM stays $FF, which is the
+// state the hardware captures show (the sample page's spare directory entries are $FFFF there).
 [[nodiscard]] std::optional<std::vector<std::uint8_t>> assembleSmwRomSpc(
-    std::span<const std::uint8_t> rom, std::uint32_t songDelta, std::uint32_t listDelta,
-    std::uint32_t driverDelta, std::uint32_t sampleDelta, std::uint16_t playlistAram) {
+    std::span<const std::uint8_t> rom, const std::vector<SmwUploadBlock>& residentChain,
+    const std::vector<SmwUploadBlock>& songChain,
+    const std::vector<SmwUploadBlock>& sampleChain, std::uint16_t playlistAram) {
     constexpr std::size_t kHeaderSize = 0x100;
     constexpr std::size_t kAramSize = 0x10000;
     constexpr std::size_t kDspSize = 0x80;
-    std::vector<std::uint8_t> spc(kHeaderSize + kAramSize + kDspSize, 0);
-    // THE CONTAINER HEADER, because the bank builder's snapshot reader checks the signature. The
-    // standard SPC header: the 33-byte signature, the 1A 1A 1A marker, version words, and zeros —
-    // everything the readers touch (ARAM and DSP) is filled below.
+    std::vector<std::uint8_t> spc(kHeaderSize + kAramSize + kDspSize, 0xFF);
+    // The standard SPC header (the readers check the signature; everything they touch is ARAM).
     std::memcpy(spc.data(), "SNES-SPC700 Sound File Data v0.30", 33);
     spc[0x21] = 0x1A;
     spc[0x22] = 0x1A;
     spc[0x23] = 0x1A;
-    std::span<std::uint8_t> aram(spc.data() + kHeaderSize, kAramSize);
-    auto copy = [&](std::uint16_t lo, std::uint16_t hi, std::uint32_t delta) {
-        const std::size_t span = static_cast<std::size_t>(hi - lo);
-        const std::size_t src = delta + lo;
-        if (src + span > rom.size()) return false;
-        std::memcpy(aram.data() + lo, rom.data() + src, span);
-        return true;
-    };
-    // the driver, then the list tree, then the song's own block, then the samples. The song's
-    // block copy is last for the addresses it owns; the list tree and the driver fill the rest.
-    if (!copy(0x0400, kListRootAram, driverDelta)) return std::nullopt;   // driver code and data
-    if (!copy(kListRootAram, 0x1400, listDelta)) return std::nullopt;     // the list tree
-    if (!copy(0x1400, kDirPageAram, songDelta)) return std::nullopt;      // the song's blocks
-    if (!copy(kDirPageAram, kAramEnd - 0x0100, sampleDelta)) return std::nullopt;
-    // the zero-page cursor: the song's playlist, so the reader's own locator finds it
+    const std::span<std::uint8_t> aram(spc.data() + kHeaderSize, kAramSize);
+    if (residentChain.empty() || songChain.empty() || sampleChain.empty()) return std::nullopt;
+    for (const SmwUploadBlock& block : residentChain) copyBlock(rom, aram, block);
+    // The song batch comes AFTER the resident chain: the resident chain's own list block is
+    // batch A, and a song from batch B or C must overwrite that range with its own upload.
+    for (const SmwUploadBlock& block : songChain) copyBlock(rom, aram, block);
+    for (const SmwUploadBlock& block : sampleChain) copyBlock(rom, aram, block);
+    // The zero-page cursor: the song's playlist, so the reader's own locator finds it.
     aram[0x40] = static_cast<std::uint8_t>(playlistAram & 0xFF);
     aram[0x41] = static_cast<std::uint8_t>(playlistAram >> 8);
-    // the DSP registers, as uploaded
+    // The DSP registers, as captured.
     std::memcpy(spc.data() + kHeaderSize + kAramSize, kSmwDspBlock, kDspSize);
-    // THE INSTRUMENT TABLE. The driver reads it at its own constant address (the probe's
-    // instrument-table pattern answers where), and the game copies it there from the upload
-    // block's $12C7 — just below the song list — at load time. The table is SHARED across the
-    // whole soundtrack (verified: every fixture's $5F46 content matches the same ROM bytes,
-    // across all three song regions), so this copy is per-image, not per-song. Without it the
-    // slots' SRCNs read stream bytes and nothing decodes — the first ROM-route round's
-    // "none of the instrument slots decoded to a playable sample".
-    {
-        const NinSpcProbe probe = probeNinSpcSpc(aram);
-        constexpr std::uint16_t kTableUploadAram = 0x12C7;
-        const std::size_t tableSpan = kListRootAram - kTableUploadAram;
-        const std::size_t src = listDelta + kTableUploadAram;
-        if (probe.isNinSpc && probe.instrTableAram != 0 &&
-            src + tableSpan <= rom.size() &&
-            probe.instrTableAram + tableSpan <= kAramSize) {
-            std::memcpy(aram.data() + probe.instrTableAram, rom.data() + src, tableSpan);
-        }
-    }
     return spc;
 }
 
 }  // namespace
-
 
 NinSpcRomProbe probeNinSpcSmwRom(std::span<const std::uint8_t> rom) {
     NinSpcRomProbe probe;
@@ -232,20 +257,21 @@ NinSpcRomProbe probeNinSpcSmwRom(std::span<const std::uint8_t> rom) {
         return probe;
     }
     // THE DRIVER IMAGE first: an SMW-family driver must be present in the ROM.
-    const auto driverFind = [&]() {
-        for (std::size_t i = 0; i + sizeof(kSmwDriverPattern) <= rom.size(); ++i) {
-            bool ok = true;
-            for (std::size_t j = 0; j < sizeof(kSmwDriverPattern); ++j) {
-                if (kSmwDriverMask[j] != 0 && rom[i + j] != kSmwDriverPattern[j]) {
-                    ok = false;
-                    break;
-                }
+    std::int32_t driverRom = -1;
+    for (std::size_t i = 0; i + sizeof(kSmwDriverPattern) <= rom.size(); ++i) {
+        bool ok = true;
+        for (std::size_t j = 0; j < sizeof(kSmwDriverPattern); ++j) {
+            if (kSmwDriverMask[j] != 0 && rom[i + j] != kSmwDriverPattern[j]) {
+                ok = false;
+                break;
             }
-            if (ok) return static_cast<std::int32_t>(i);
         }
-        return -1;
-    };
-    if (driverFind() < 0) {
+        if (ok) {
+            driverRom = static_cast<std::int32_t>(i);
+            break;
+        }
+    }
+    if (driverRom < 0) {
         probe.reason = "no Super Mario World (N-SPC) driver image was found in the cartridge";
         return probe;
     }
@@ -257,113 +283,181 @@ NinSpcRomProbe probeNinSpcSmwRom(std::span<const std::uint8_t> rom) {
                        "found — a soundtrack this build does not read";
         return probe;
     }
+    // AND THE UPLOAD CHAINS the route assembles from: the resident chain (which must carry the
+    // driver image and a song batch) and the sample chain (which must start at the directory page).
+    const std::uint32_t listRootRom = static_cast<std::uint32_t>(rootIt - rom.begin());
+    const std::vector<SmwUploadBlock> resident = findResidentChain(rom, listRootRom);
+    if (resident.empty()) {
+        probe.reason = "the SMW driver image is present, but its upload descriptor chain was not "
+                       "found — a layout this build does not read";
+        return probe;
+    }
+    const auto dirIt = std::search(rom.begin(), rom.end(), kSmwDirHead,
+                                   kSmwDirHead + sizeof(kSmwDirHead));
+    if (dirIt == rom.end()) {
+        probe.reason = "the SMW driver image is present, but the sample directory was not found";
+        return probe;
+    }
+    const std::uint32_t dirRom = static_cast<std::uint32_t>(dirIt - rom.begin());
+    if (dirRom < 4) {
+        probe.reason = "the SMW sample directory sits at the start of the image";
+        return probe;
+    }
+    const std::vector<SmwUploadBlock> samples = readUploadChain(rom, dirRom - 4);
+    if (samples.empty() || samples.front().payloadRom != dirRom ||
+        samples.front().aramDest != kDirPageAram) {
+        probe.reason = "the SMW sample directory's upload descriptor chain was not found";
+        return probe;
+    }
     probe.isSmwRom = true;
-    probe.listRomBase =
-        static_cast<std::uint32_t>(rootIt - rom.begin()) - kListRootAram;
+    probe.listRomBase = static_cast<std::uint32_t>(rootIt - rom.begin());
     return probe;
 }
 
 std::size_t ninSpcSmwRomSongCount() { return 36; }
 
 const NinSpcRomSong& ninSpcSmwRomSong(std::size_t index) {
+    // The table is the measured soundtrack order: `playlistAram` is the address the game's own
+    // list names (the `.spc` fixtures' decode anchored these), `batch` is the upload batch that
+    // carries the song's data (0 = batch A, 1 = batch B, 2 = batch C — measured from the fixture
+    // set: a fixture's song region correlates with exactly one batch's cartridge block), and the
+    // title is the fixture set's name (the ROM carries no titles).
     static constexpr NinSpcRomSong kSongs[] = {
-        {0x13B0, "09 Star Road"},
-        {0x13DC, "08 Valley of Bowser"},
-        {0x1418, "04 Wandering the Plains"},
-        {0x1442, "03 Yoshi's Island"},
-        {0x146C, "05 Vanilla Dome"},
-        {0x1490, "16a Fortress"},
-        {0x14AA, "02 Title"},
-        {0x14BE, "36 The Yoshis are Home"},
-        {0x14F4, "37a Cast List"},
-        {0x1530, "07 Bowser's Castle Emerges"},
-        {0x1544, "10a Special World"},
-        {0x1552, "17a P-Switch"},
-        {0x15A6, "29 Game Over"},
-        {0x15DE, "28 Player Down"},
-        {0x15F2, "24 Course Clear"},
-        {0x1618, "12a Athletic"},
-        {0x161E, "37b Cast List (Looped)"},
-        {0x16C6, "14a Swimming"},
-        {0x1772, "13a Underground"},
-        {0x17DA, "15a Haunted House"},
-        {0x18AA, "11a Overworld"},
-        {0x1956, "18a Invincible"},
-        {0x196E, "26 Secret Exit!"},
-        {0x1982, "25 Fade Out!"},
-        {0x1996, "19a Bonus Game"},
-        {0x1A24, "22 Egg is Rescued"},
-        {0x1A38, "23 World Clear"},
-        {0x1A5E, "30b The Evil King Bowser (Intro)"},
-        {0x1A62, "30a The Evil King Bowser"},
-        {0x1B34, "30c Bowser's Last Attack"},
-        {0x1B64, "30d Bowser's Last Attack (Faster)"},
-        {0x1B94, "31a Bowser Zoom"},
-        {0x1BBA, "32 Peach's Item"},
-        {0x1BCE, "33 Bowser Defeated"},
-        {0x1BF6, "34 Princess Peach is Rescued"},
+        {0x13B0, "09 Star Road", 0x14AA},
+        {0x13DC, "08 Valley of Bowser", 0x14AA},
+        {0x1418, "04 Wandering the Plains", 0x14AA},
+        {0x1442, "03 Yoshi's Island", 0x14AA},
+        {0x146C, "05 Vanilla Dome", 0x14AA},
+        {0x1490, "16a Fortress", 0x1618},
+        {0x14AA, "02 Title", 0x14AA},
+        {0x14BE, "36 The Yoshis are Home", 0x1378},
+        {0x14F4, "37a Cast List", 0x1378},
+        {0x1530, "07 Bowser's Castle Emerges", 0x14AA},
+        {0x1544, "10a Special World", 0x14AA},
+        {0x1552, "17a P-Switch", 0x1618},
+        {0x15A6, "29 Game Over", 0x1618},
+        {0x15DE, "28 Player Down", 0x1618},
+        {0x15F2, "24 Course Clear", 0x1618},
+        {0x1618, "12a Athletic", 0x1618},
+        {0x161E, "37b Cast List (Looped)", 0x1378},
+        {0x16C6, "14a Swimming", 0x1618},
+        {0x1772, "13a Underground", 0x1618},
+        {0x17DA, "15a Haunted House", 0x1618},
+        {0x18AA, "11a Overworld", 0x1618},
+        {0x1956, "18a Invincible", 0x1618},
+        {0x196E, "26 Secret Exit!", 0x1618},
+        {0x1982, "25 Fade Out!", 0x1618},
+        {0x1996, "19a Bonus Game", 0x1618},
+        {0x1A24, "22 Egg is Rescued", 0x1618},
+        {0x1A38, "23 World Clear", 0x1618},
+        {0x1A5E, "30b The Evil King Bowser (Intro)", 0x1618},
+        {0x1A62, "30a The Evil King Bowser", 0x1618},
+        {0x1B34, "30c Bowser's Last Attack", 0x1618},
+        {0x1B64, "30d Bowser's Last Attack (Faster)", 0x1618},
+        {0x1B94, "31a Bowser Zoom", 0x1618},
+        {0x1BBA, "32 Peach's Item", 0x1618},
+        {0x1BCE, "33 Bowser Defeated", 0x1618},
+        {0x1BF6, "34 Princess Peach is Rescued", 0x1618},
     };
     return kSongs[std::min(index, std::size(kSongs) - 1)];
 }
 
 base::Result<std::vector<std::uint8_t>> buildNinSpcSmwRomSpc(
     std::span<const std::uint8_t> rom, std::uint32_t listRomBase, std::uint16_t playlistAram) {
-    constexpr std::size_t kHeaderSize = 0x100;
-    constexpr std::size_t kAramSize = 0x10000;
-    constexpr std::size_t kDspSize = 0x80;
-
     base::Result<std::vector<std::uint8_t>> result;
-    const std::uint32_t listDelta = listRomBase - kListRootAram;
-    const std::vector<std::uint32_t> regions =
-        deriveRegions(rom, listDelta, ninSpcSmwRomSongCount());
 
-    // ---- the driver and the sample directory (region-independent) ----
-    const auto driverHit = [&] {
-        for (std::size_t i = 0; i + sizeof(kSmwDriverPattern) <= rom.size(); ++i) {
-            bool ok = true;
-            for (std::size_t j = 0; j < sizeof(kSmwDriverPattern); ++j) {
-                if (kSmwDriverMask[j] != 0 && rom[i + j] != kSmwDriverPattern[j]) {
-                    ok = false;
-                    break;
-                }
+    // ---- the resident chain and the sample chain (both content-anchored, see probe) ----------
+    std::int32_t driverRom = -1;
+    for (std::size_t i = 0; i + sizeof(kSmwDriverPattern) <= rom.size(); ++i) {
+        bool ok = true;
+        for (std::size_t j = 0; j < sizeof(kSmwDriverPattern); ++j) {
+            if (kSmwDriverMask[j] != 0 && rom[i + j] != kSmwDriverPattern[j]) {
+                ok = false;
+                break;
             }
-            if (ok) return static_cast<std::int32_t>(i);
         }
-        return -1;
-    }();
-    const auto dirHit = [&] {
-        const auto it = std::search(rom.begin(), rom.end(), kSmwDirHead,
-                                    kSmwDirHead + sizeof(kSmwDirHead));
-        return it == rom.end() ? -1 : static_cast<std::int32_t>(it - rom.begin());
-    }();
-    if (driverHit < 0 || dirHit < 0) {
+        if (ok) {
+            driverRom = static_cast<std::int32_t>(i);
+            break;
+        }
+    }
+    const auto dirIt = std::search(rom.begin(), rom.end(), kSmwDirHead,
+                                   kSmwDirHead + sizeof(kSmwDirHead));
+    if (driverRom < 0 || dirIt == rom.end()) {
         result.error = {base::Code::UnsupportedVersion,
                         "the driver image or the sample directory was not found in the cartridge (driver " +
-                            std::to_string(driverHit) + ", dir " + std::to_string(dirHit) + ")"};
+                            std::to_string(driverRom) + ", dir " +
+                            std::to_string(dirIt == rom.end()
+                                               ? -1
+                                               : static_cast<std::int32_t>(dirIt - rom.begin())) +
+                            ")"};
         return result;
     }
-    const std::uint32_t driverDelta = static_cast<std::uint32_t>(driverHit) - kDriverPatternAram;
-    const std::uint32_t sampleDelta = static_cast<std::uint32_t>(dirHit) - kDirPageAram;
+    const std::uint32_t dirRom = static_cast<std::uint32_t>(dirIt - rom.begin());
+    const auto rootIt = std::search(rom.begin(), rom.end(), kSmwListRoot,
+                                    kSmwListRoot + sizeof(kSmwListRoot));
+    if (rootIt == rom.end()) {
+        result.error = {base::Code::UnsupportedVersion,
+                        "the stock song-list tree was not found in the cartridge"};
+        return result;
+    }
+    const std::vector<SmwUploadBlock> resident =
+        findResidentChain(rom, static_cast<std::uint32_t>(rootIt - rom.begin()));
+    const std::vector<SmwUploadBlock> samples = dirRom >= 4 ? readUploadChain(rom, dirRom - 4)
+                                                            : std::vector<SmwUploadBlock>{};
+    if (resident.empty() || samples.empty() || samples.front().payloadRom != dirRom) {
+        result.error = {base::Code::UnsupportedVersion,
+                        "the cartridge's upload descriptor chains were not found — a layout this "
+                        "build does not read (docs/132 section 9)"};
+        return result;
+    }
+    const std::vector<SmwSongBatch> batches = findSongBatches(rom);
+    if (batches.empty()) {
+        result.error = {base::Code::UnsupportedVersion,
+                        "the cartridge's song upload batches were not found — a layout this build "
+                        "does not read (docs/132 section 9)"};
+        return result;
+    }
 
-    // ---- THE REGION THAT DECODES, not merely the first that validates. A base a few bytes off
-    // the true one can validate a repetitive playlist's structure (the walk lands on shifted
-    // bytes that still parse), and its assembly then decodes garbage — measured on Valley of
-    // Bowser, which "validated" at trueBase+4. The acceptance test is therefore the song's own
-    // decode: assemble from each candidate region in score order and keep the first image that
-    // decodes with notes. The assembly is a few block copies and the decode is bounded.
-    std::optional<std::vector<std::uint8_t>> accepted;
-    for (const std::uint32_t songDelta : regions) {
-        if (!RegionValidator{rom, songDelta}.validPlaylist(playlistAram)) continue;
-        const bool fits = songDelta + 0x1400 <= rom.size() &&
-                          songDelta + kDirPageAram + 0x4000 <= rom.size();
-        if (!fits) continue;
-        auto attempt = assembleSmwRomSpc(rom, songDelta, listDelta, driverDelta, sampleDelta,
-                                         playlistAram);
-        if (!attempt) continue;
-        base::Result<NinSpcSong> decoded = decodeNinSpcSpc(attempt.value());
-        if (decoded.ok() && decoded.value.sequence.noteCount > 0) {
-            accepted = std::move(attempt);
+    (void)listRomBase;  // the chain is found by content; the probe's anchor is the same chain
+
+    // ---- WHICH BATCH ------------------------------------------------------------------------
+    // A scene loads exactly ONE song batch, and the three batches upload to the same ARAM window,
+    // so the batch cannot be told from the addresses. The table records each song's batch (measured
+    // from the fixture set: a scene's captured section headers correlate with exactly one batch's
+    // cartridge block) by the batch list tree's first word, which is content — not a ROM offset.
+    // The decode stays the acceptance test: if the measured batch does not decode the song, every
+    // other batch is tried, so a row whose batch tag does not resolve cannot silently return a
+    // half-image.
+    std::uint16_t measuredTag = 0;
+    for (std::size_t i = 0; i < ninSpcSmwRomSongCount(); ++i) {
+        if (ninSpcSmwRomSong(i).playlistAram == playlistAram) {
+            measuredTag = ninSpcSmwRomSong(i).batchTag;
             break;
+        }
+    }
+    std::optional<std::vector<std::uint8_t>> accepted;
+    auto tryBatch = [&](const SmwSongBatch& batch) {
+        const std::uint32_t windowLo = batch.blocks.front().aramDest;
+        const std::uint32_t windowHi = windowLo + batch.blocks.front().length;
+        if (playlistAram < windowLo || playlistAram >= windowHi) return false;
+        auto attemptImage = assembleSmwRomSpc(rom, resident, batch.blocks, samples, playlistAram);
+        if (!attemptImage) return false;
+        base::Result<NinSpcSong> decoded = decodeNinSpcSpc(attemptImage.value());
+        if (!decoded.ok() || decoded.value.sequence.noteCount == 0) return false;
+        accepted = std::move(attemptImage);
+        return true;
+    };
+    if (measuredTag != 0) {
+        for (const SmwSongBatch& batch : batches) {
+            if (rd16(rom, batch.blocks.front().payloadRom) != measuredTag) continue;
+            tryBatch(batch);
+            break;
+        }
+    }
+    if (!accepted) {
+        for (const SmwSongBatch& batch : batches) {
+            if (tryBatch(batch)) break;
         }
     }
     if (!accepted) {
@@ -375,6 +469,5 @@ base::Result<std::vector<std::uint8_t>> buildNinSpcSmwRomSpc(
     result.value = std::move(accepted.value());
     return result;
 }
-
 
 }  // namespace akseq::codec::snes

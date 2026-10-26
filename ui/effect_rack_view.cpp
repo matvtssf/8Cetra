@@ -13,6 +13,9 @@
 #include "akseq/edit/effect_nodes.h"
 #include "akseq/edit/level_nodes.h"
 #include "akseq/edit/node_shape.h"
+// ninSpcTempoPeriodFor: an N-SPC document's tempo vcmd converted to the model's period, so the Tempo page reads
+// the source dialect through the bridge's own law instead of finding no 0xE8 event (docs/132 §2.3).
+#include "akseq/codec/snes/ninspc_to_akao.h"
 #include "akseq/play/lfo_forms.h"
 #include "akseq/play/player.h"  // lfoRateHzForCode: the Player's own LFO rate law, so the scope zooms with the timeline
 #include "akseq/edit/modulation.h"
@@ -1206,8 +1209,9 @@ class LaneCanvas : public QWidget {
   EffectKind kind_ = EffectKind::Volume;
   akseq::edit::EffectNameFamily family_ = akseq::edit::EffectNameFamily::PlayStation;
   std::vector<EffectLane> lanes_;
-  // THE SONG'S TEMPO MAP, tick -> BPM, sorted by tick. Collected in `rebuild` from the 0xE8 events and drawn
-  // as the Main page's TOP row; unused on the per-effect pages.
+  // THE SONG'S TEMPO MAP, tick -> BPM, sorted by tick. Collected in `rebuild` from the 0xE8 events of an AKAO
+  // document or, for an N-SPC document, from its own tempo vcmd through the bridge's period law; drawn as the
+  // Main page's TOP row and as the Tempo page.
   using TempoPoint = std::pair<std::int32_t, double>;
   std::vector<TempoPoint> tempo_;
   double tempoMin_ = 0.0;
@@ -1331,8 +1335,25 @@ void LaneCanvas::rebuild() {
   // THE TEMPO MAP AND THE BAR GRID ARE SONG FACTS, not per-track ones, so they are collected before the
   // track check: the Main page draws them whether or not a track has been chosen yet.
   const int ppqn = seq_->ppqn > 0 ? seq_->ppqn : 48;
+  // THE TEMPO MAP. The AKAO model carries tempo as its own `0xE8` event (a period); an N-SPC document carries
+  // the SNAPSHOT's tempo vcmd instead ($E7 Standard, $E2 Earlier - the decode names it "Tempo"/"TempoFade"),
+  // so reading 0xE8 there found nothing and the Tempo page said "no tempo" while the song plainly has one.
+  // Both are converted to the model's own period (`ninSpcTempoPeriodFor`) before the SAME period->BPM law, so
+  // the band and the bridge's playback cannot disagree. A tempo FADE is one step to its target at the command's
+  // tick, which is exactly what the bridge emits ("a tempo fade is approximated by one step").
+  const bool ninSpcDocument = seq_->driver == akseq::codec::akao::SourceDriver::NinSnes;
   for (const auto& track : seq_->tracks) {
     for (const auto& e : track.events) {
+      if (ninSpcDocument) {
+        const std::string_view mnemonic =
+            e.mnemonic != nullptr ? std::string_view(e.mnemonic) : std::string_view();
+        if (mnemonic != "Tempo" && mnemonic != "TempoFade") continue;
+        const std::uint8_t operand = mnemonic == "Tempo" ? e.raw[0] : e.raw[1];
+        const std::uint16_t period = akseq::codec::snes::ninSpcTempoPeriodFor(operand);
+        if (period == 0) continue;
+        tempo_.push_back({e.tick, akseq::edit::bpmForPeriod(period, ppqn)});
+        continue;
+      }
       if (e.opcode != 0xE8 || e.category != akseq::codec::akao::Category::Tempo) continue;
       const auto period = static_cast<std::uint16_t>(e.raw[0] | (e.raw[1] << 8));
       if (period == 0) continue;
@@ -1472,18 +1493,25 @@ QString LaneCanvas::valuesText(const EffectLane& lane) const {
   // instead. Which of the two a page shows is decided by the KIND rather than by whether a span happens to
   // be present, so the layout of a page does not change under the user as a song plays.
   if (lane.kind == EffectKind::VibratoDepth || lane.kind == EffectKind::TremoloDepth) {
+    // `modulationSpans` reads the AKAO arm events (0xB4/0xB8) and their delay/rate/shape operands. An N-SPC
+    // document's vibrato/tremolo commands are its own dialect's (`$E3/$DE`, `$EB/$E5`) and carry the same
+    // three operands but different bytes, so a span recomputed from AKAO opcodes here would find nothing and
+    // print "no span" over a lane that has points. The page then lists the lane's depth breakpoints below.
+    const bool akaoDocument =
+        seq_ != nullptr && seq_->driver != akseq::codec::akao::SourceDriver::NinSnes;
     const bool wantTremolo = lane.kind == EffectKind::TremoloDepth;
-    for (const auto& span : akseq::edit::modulationSpans(*seq_)) {
-      if (span.track != static_cast<std::uint8_t>(track_)) continue;
-      if (span.isTremolo != wantTremolo) continue;
-      return QStringLiteral("delay %1   rate %2   shape %3   depth %4")
-          .arg(span.delay)
-          .arg(span.rate)
-          .arg(span.shape)
-          .arg(span.depth);
+    if (akaoDocument) {
+      for (const auto& span : akseq::edit::modulationSpans(*seq_)) {
+        if (span.track != static_cast<std::uint8_t>(track_)) continue;
+        if (span.isTremolo != wantTremolo) continue;
+        return QStringLiteral("delay %1   rate %2   shape %3   depth %4")
+            .arg(span.delay)
+            .arg(span.rate)
+            .arg(span.shape)
+            .arg(span.depth);
+      }
+      return QStringLiteral("no %1 span on this track").arg(effectName(lane.kind));
     }
-    return QStringLiteral("no %1 span on this track")
-        .arg(effectName(lane.kind));
   }
 
   if (lane.kind == EffectKind::PitchWheel) {
@@ -3336,11 +3364,13 @@ std::vector<EditorField> LaneCanvas::editorFieldsForSelection() const {
         addInt("value", "effect.edit.depth", pt.value, 0, 127);
       } else {
         addInt("value", "effect.edit.depth", pt.value, 0, 127);
-        int edl = (seq_ != nullptr) ? (seq_->snesEcho.delay & 0x0F) : 0;
-        int efb = (seq_ != nullptr) ? (seq_->snesEcho.feedback & 0x7F) : 0;
-        int evol = (seq_ != nullptr) ? (seq_->snesEcho.volume & 0x7F) : 0;
+        // THE S-DSP REGISTERS' OWN RANGES (docs/132 §2.6a; the register map was corrected 2026-10-25):
+        // EDL 0..15 x 16 ms, EFB SIGNED -128..127 (0xA6 = -90; masking bit 7 away read 38), EVOL 0..127.
+        const int edl = (seq_ != nullptr) ? (seq_->snesEcho.delay & 0x0F) : 0;
+        const int efb = (seq_ != nullptr) ? static_cast<int>(static_cast<std::int8_t>(seq_->snesEcho.feedback)) : 0;
+        const int evol = (seq_ != nullptr) ? (seq_->snesEcho.volume & 0x7F) : 0;
         addInt("echoDelay", "effect.edit.delay", edl, 0, 15);
-        addInt("echoFeedback", "effect.edit.rate", efb, 0, 127);
+        addInt("echoFeedback", "effect.edit.rate", efb, -128, 127);
         addInt("echoVolume", "effect.edit.value", evol, 0, 127);
       }
       return fields;
@@ -4046,6 +4076,11 @@ int LaneCanvas::valueForY(int y) const {
 
 void LaneCanvas::insertNodeAt(int tick, int val) {
   if (editHandler_ == nullptr || track_ < 0) return;
+  // THE INSERT GESTURES BELOW SPEAK AKAO OPCODES, because that is what an AKAO-shaped target writes. An N-SPC
+  // document's bytes are the SNAPSHOT's own language (docs/132 §4), and e.g. AKAO's 0xC6 PitchModOn is N-SPC's
+  // tie byte - so an insert here would change the song into something else. Refuse the gesture rather than
+  // corrupt the source stream; the add-effect path is reported with the lane work (ui/shell.cpp is the owner).
+  if (seq_ != nullptr && seq_->driver == akseq::codec::akao::SourceDriver::NinSnes) return;
   RackNodeEdit edit;
   edit.action = RackNodeEdit::Action::Insert;
   edit.track = track_;
@@ -5271,6 +5306,35 @@ void EffectRackView::applyTheme() {
 void EffectRackView::setSequence(const akseq::codec::akao::Sequence* seq) {
   seq_ = seq;
   applySequence();
+  // The Markers tab follows the DOCUMENT, so a load can change whether it is offered. Called here as well as
+  // in rebuildTabs because a load does not necessarily rebuild the tab list (`setTabs` is a no-op when the
+  // in-use set is unchanged), and a hidden tab left behind would be offered for a song that has no markers.
+  applyMarkersTabVisibility();
+}
+
+// THE MARKERS TAB EXISTS ONLY WHEN THERE IS A MARKER TO SHOW.
+//
+// The user's audit, 2026-10-25, on an N-SPC sound effect: "markers is showing but no markers in". The rack's
+// three fixed pages (Main, Tempo, Markers) are kept as tab INDEXES so every index the shell and the
+// self-tests already use stays valid; this hides the Markers one rather than removing it, which would shift
+// every later effect tab's index.
+//
+// WHICH DOCUMENTS: an N-SPC document (`SourceDriver::NinSnes`) with an empty `Sequence::markers`. The N-SPC
+// decoder writes the DRIVER'S PLAYLIST LOOP as the "Loop Start"/"Loop End" pair and nothing else, so a song
+// that loops keeps its Markers tab and a song that does not (or a sound effect, which has no playlist loop)
+// hides it. A Standard song's `$C8`/`$C9` are TIE and REST - they cannot become markers, which is why the
+// user saw the tab offered with nothing in it before the loop markers landed. Every other driver keeps its
+// Markers tab exactly as before (its markers may come from elsewhere, and its tab behaviour is not this
+// round's subject).
+void EffectRackView::applyMarkersTabVisibility() {
+  if (tabs_ == nullptr || tabs_->count() <= 2) return;
+  const bool ninSpc = seq_ != nullptr && seq_->driver == akseq::codec::akao::SourceDriver::NinSnes;
+  const bool hasMarkers = seq_ != nullptr && !seq_->markers.empty();
+  const bool show = !ninSpc || hasMarkers;
+  if (tabs_->isTabVisible(2) == show) return;
+  tabs_->setTabVisible(2, show);
+  // A tab that becomes hidden must not stay current: the user would be looking at a page whose tab is gone.
+  if (!show && currentTab() == 2) selectTab(0);
 }
 
 void EffectRackView::applySequence() {
@@ -5637,8 +5701,7 @@ void EffectRackView::rebuildTabs() {
   pages_.push_back(markerPage);
 
   // AND ONE TAB PER INSERTED EFFECT, beside Main, Tempo and Markers, in the order the shell gave.
-  for (const EffectKind kind : kinds_) {
-    tabs_->addTab(effectDisplayName(kind, effectNameFamily_));
+  for (const EffectKind kind : kinds_) {    tabs_->addTab(effectDisplayName(kind, effectNameFamily_));
     auto* page = new LaneCanvas(2, stack_);
     page->setTheme(theme_);
     page->setEffectNameFamily(effectNameFamily_);
@@ -5675,6 +5738,9 @@ void EffectRackView::rebuildTabs() {
   // the end so every page exists; a tab opened later than the shell's `setNoteVelocities` still draws its bars
   // and still commits a drag.
   applyNoteVelocities();
+  // THE MARKERS TAB IS HIDDEN WHEN THERE IS NOTHING IN IT (the user's audit, 2026-10-25: "markers is showing
+  // but no markers in"). See applyMarkersTabVisibility for which documents that is.
+  applyMarkersTabVisibility();
   lastPaintMs_ = 0.0;
 }
 

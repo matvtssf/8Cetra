@@ -1077,6 +1077,14 @@ void extractCrossfade(const Sequence& sequence, std::uint8_t track, std::vector<
 std::vector<EffectNode> effectNodes(const Sequence& sequence, std::uint8_t track, EffectKind tabKind) {
   std::vector<EffectNode> nodes;
   if (track >= sequence.tracks.size() || !tabHasEffectNodes(tabKind)) return nodes;
+  // NO TYPED NODES FOR AN N-SPC DOCUMENT (2026-10-25). Every extractor below switches on the AKAO opcode bytes
+  // (0xAA pan, 0xB4 vibrato, 0xA4 pitch slide, ...). An N-SPC document carries the SNAPSHOT's own bytes
+  // (docs/132 §4) — e.g. its `$F4` tuning is AKAO `$F4` OverlayVoiceOn — so running them here would put FF7
+  // typed nodes on an N-SPC page, which is the same defect as the FF7 tabs the driver-aware lane work removed.
+  // The N-SPC pages draw the LANES (derived from their own dialect in effect_lanes.cpp); an editor for those
+  // commands is a separate, sized piece of work, and an empty node list is honest in the meantime. Other
+  // drivers are unchanged.
+  if (sequence.driver == akseq::codec::akao::SourceDriver::NinSnes) return nodes;
   if (tabKind == EffectKind::Pan) extractPan(sequence, track, nodes);
   if (tabKind == EffectKind::TremoloDepth) extractTremolo(sequence, track, nodes);
   if (tabKind == EffectKind::VibratoDepth) extractVibrato(sequence, track, nodes);

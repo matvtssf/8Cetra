@@ -16,6 +16,35 @@ Closed before the release: **SD2** (docs/133) and the **SuzukiSnes** family SD3/
 (native `sd2`/`sd3`/`smrpg` writers remain Phase-C stubs, so those games never default to ff7), and
 **FFX / PS2-SPU2** is executed (docs/144; round section at the end of this file). Nothing below is a work plan.
 
+## Unreleased — 0.8.1 (N-SPC audit round, 2026-10-25)
+
+The user's N-SPC audit list (ActRaiser 1/2, Super Mario World, Super Mario All-Stars) is measured and fixed;
+the full account is `docs/132-nsnes-input-output.md` **§9.8**, with every fix pinned by one of the six N-SPC
+gates (`ninspc_decode_audit`, `ninspc_convert_audit`, `ninspc_lanes_audit`, `ninspc_smw_rom_audit`,
+`ninspc_vibrato_audit` and the original five). Headlines, each hardware-measured with Mesen 2 as the oracle:
+the **section-length law** was max-over-tracks instead of first-track-END, so songs ran 2–4x long and
+repeated material ("sequences repeating themselves") — SMW Title 20304/1415 → **4968/662** (VGMTrans
+per-track identical), ActRaiser Opening 7776/1224 → **6240/1208**; the **S-DSP echo register map** in the
+decoder was wrong (EDL/EFB/EVOL read from the wrong registers) and the bridge sent echo per-track instead
+of per-voice EON, masked EFB's sign and force-enabled on `$F8` — Opening now matches the captured registers
+(EON `$7F`, EDL 2, EFB **-90**, EVOL 48); **pitch slides** `$F9/$F1/$F2` lost their delay and target law
+(Opening had zero audible bend); **`$F4` tuning** was 24x too deep (Sky Palast's +3.9 cents played +93.75;
+the user's "detune far too deep"); the **vibrato/tremolo LFO** was FF7's shape at the wrong delay/rate —
+the measured S-DSP law now renders Fillmoa at 5.47 Hz / 77 cents vs hardware 5.46 Hz / 75.6 cents;
+**SMW's samples** were a 768-byte truncated bank from a mis-offset copy and the wrong instrument-table
+block — now 20 DIR / 28 440 BRR bytes byte-identical to the fixtures, bank 134 articulations / 252 240 bytes;
+**SMW's song batches** were guessed by decode-acceptance, so 14/36 songs used the wrong upload batch;
+**Super Mario All-Stars** now loads and plays through a new content-anchored reader + `NinSpcProfile::Smas`
+(**95 songs listed, 92 decode with 92/92 cartridge-vs-rip parity**, 3 named `$FF` captures + 4 no-song
+captures excluded by name); **SFX tempo** was the composer default the hardware SFX-gates — ActRaiser effects
+now play at the driver's own tick (**147.06 BPM**) and SMW effects state their engine tempo `$38`
+(**136.72 BPM**), with the Song Info card showing the played rate ("why don't SFX show tempos?");
+and the **driver-aware effect rack/Song Info** drop FF7's Crossfade and show the N-SPC echo card, Volume tab
+and real loop markers. Music fidelity remains the user's own later audit by their instruction; named limits
+(SMW loop-length hardware capture, FIR-index substitution, three All-Stars `$FF` captures, All-Stars SFX,
+Suzuki's unmeasured pitch/echo policy, the 8.5 ms ActRaiser SFX rate being derived not frame-traced) are
+listed in §9.8.8.
+
 ## Unreleased — 0.8.1 (bilingual audit round, 2026-10-25)
 
 `core/include/akseq/version.h` is bumped to **0.8.1**; the changelog entry is `docs/releases/0.8.1.md`

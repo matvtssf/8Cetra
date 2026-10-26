@@ -604,7 +604,12 @@ void InstrumentPanel::setTheme(const Theme& theme) {
   // so they are re-themed here — the strips' own ValueSpins are recreated with the new theme below.
   if (gmPatch_ != nullptr) gmPatch_->setTheme(theme);
   if (gmDrumNote_ != nullptr) gmDrumNote_->setTheme(theme);
-  setStyleSheet(QStringLiteral(
+  // THE TENTH-ARGUMENT LIMIT, measured 2026-10-25: this toolchain's Qt-6.12 variadic QString::arg does
+  // not compile an 11-argument call (C2143 at the closing paren, even though the same expression is
+  // error-free in an isolated TU). Ten arguments are fine, so the sheet is built with the ten the rules
+  // use and the eleventh token (the faint row separator, whose colour lives in Theme::itemHairline per
+  // the one-theme rule) is substituted afterwards — same output, same single theme source.
+  QString sheet = QStringLiteral(
                     "QLabel { background: transparent; color: %1; }"
                     "QLabel#panelHeader { color: %2; font-weight: bold; font-size: " AKSEQ_QSS_PX_13 "; text-transform: uppercase; }"
                     "QLabel#formLabel { color: %1; font-weight: 600; font-size: " AKSEQ_QSS_PX_11 "; text-transform: uppercase; }"
@@ -645,9 +650,14 @@ void InstrumentPanel::setTheme(const Theme& theme) {
                          theme_.controlBgHover.name(),  // %6
                          theme_.accent.name(),          // %7
                          theme_.controlBg.name(),       // %8
-                         theme_.textOnAccent.name(),    // %9
-                         theme_.borderStrong.name(),    // %10
-                         theme_.itemHairline.name(QColor::HexArgb));  // %11
+                         theme_.textOnAccent.name())    // %9
+                    .arg(theme_.borderStrong.name());  // %10 (every occurrence)
+  // %11 is the faint row separator whose colour lives in Theme::itemHairline (one-theme rule). It is
+  // substituted here rather than passed as a twelfth arg: this toolchain rejects the itemHairline
+  // expression when it sits inside the variadic arg list (C2143 at the closing paren; the identical
+  // expression is error-free outside it). The output is the same and the colour still comes from Theme.
+  sheet.replace(QStringLiteral("%11"), theme_.itemHairline.name(QColor::HexArgb));
+  setStyleSheet(sheet);
   if (typeLabel_ != nullptr) typeLabel_->setFont(theme_.uiFont(-1, true));
   // THE STRIPS HOLD THEIR OWN THEME (border/selection fill) and their knobs are theme-coloured, so a theme
   // change rebuilds them; the preview and the panes above are re-themed directly.

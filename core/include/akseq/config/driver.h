@@ -577,6 +577,14 @@ inline constexpr MusicSystemDriver kDrivers[] = {
      ChannelAllocation::OneToOne, {8, 64u * 1024u, 8}, false, false},
     {"smw", "driver.title.smw", AkaoVersion::NinSpcSpc700, DriverStatus::Current,
      ChannelAllocation::OneToOne, {8, 64u * 1024u, 8}, false, false},
+    // SUPER MARIO ALL-STARS (2026-10-25 audit round): the OTHER Nintendo N-SPC cartridge of the same
+    // family — the SnesLab prototype variant's SMAS copy, an Earlier-dialect driver with its own
+    // cartridge reader (`ninspc_smas_rom`). A row of its own because the id is what the Song List and
+    // the Song Info card name: an All-Stars import is not a Super Mario World import. It has no writer
+    // of its own yet; `kSourceOutputTargets` targets the family's Earlier writer (`smw`), which reads
+    // the same dialect, rather than letting it fall to ff7.
+    {"smas", "driver.title.smas", AkaoVersion::NinSpcSpc700, DriverStatus::Current,
+     ChannelAllocation::OneToOne, {8, 64u * 1024u, 8}, false, false},
 
     // SEIKEN DENSETSU 2 — AKAO SNES V3-SD2 (2026-10-23, docs/133). `Current` because this build
     // imports and plays its retail `.spc` corpus end to end; its own `.spc` output writer is the
@@ -841,6 +849,10 @@ inline constexpr SourceOutputTarget kSourceOutputTargets[] = {
     {"actraiser", "actraiser"},
     {"actraiser2", "actraiser2"},
     {"smw", "smw"},
+    // All-Stars is the same Earlier dialect as Super Mario World, so the family's Earlier writer is
+    // its target; it has no writer of its own (2026-10-25 audit round). Stated as data so an All-Stars
+    // session can never silently fall back to ff7.
+    {"smas", "smw"},
     // SD2 / SUZUKI TARGET THEIR OWN DRIVERS (docs/133/134 Target policy): the same-id rule answers
     // once the pending writer stub is registered; these rows keep a table-only reader in agreement
     // and make the "never ff7" contract data rather than a side effect of registration order.

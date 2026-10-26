@@ -5,6 +5,7 @@
 
 #include "akseq/codec/snes/akao_snes_v1.h"          // kBpmPerPeriod
 #include "akseq/codec/snes/akao_snes_v4_convert.h"  // ff6SplitNoteLength / ff6Ff7NoteOpcode
+#include "akseq/play/lfo_forms.h"  // kSdspSoftwareLfoShape: tell the Player this is the driver's own LFO
 
 #include <algorithm>
 #include <cmath>
@@ -42,6 +43,68 @@ struct Build {
     // cell the note velocity also lives in) makes the last writer win instead of the product.
     int masterVol = 0xFF;
     int trackVol = 0xFF;
+
+    // A NOTE WHOSE BEND STARTS LATER THAN ITS COMMAND. The N-SPC `$F9` (pitch slide) and `$F1`/
+    // `$F2` (pitch envelope) carry a DELAY as operand 0; the model's `0xA4` has no delay field, so
+    // the event is placed at `commandTick + delay` and inserted into the track's stream in tick
+    // order once the track has been walked (a bend placed ahead of an event still to come cannot be
+    // appended in stream order). MEASURED, ActRaiser "Opening" track 5: `$F9 1E 12 BA` at t6912
+    // with its note at the SAME tick — emitting the `0xA4` at t6912 (the old form) put it where the
+    // note-on clears the wheel, so the app played NO bend at all (the user's "no pitch bends").
+    struct DeferredBend {
+        std::int32_t commandTick = 0;
+        int delay = 0;
+        int length = 0;
+        int semitones = 0;      // $F1/$F2: a signed offset from the note
+        int targetKey = -1;     // $F9: an ABSOLUTE note byte (operand - $80), -1 = not a target
+    };
+    std::vector<DeferredBend> bends;
+    int lastKey = -1;  // the key of the most recent note, for a $F9 that names an absolute target
+
+    void flushBends() {
+        auto& events = out->events;
+        for (const DeferredBend& bend : bends) {
+            const std::int32_t at = bend.commandTick + bend.delay;
+            int deltaSemitones = bend.semitones;
+            if (bend.targetKey >= 0) {
+                // THE TARGET IS A NOTE, NOT A DELTA. `$F9`'s third operand is a NOTE byte ($80+n),
+                // so the bend it asks for is (target - the note sounding when the bend starts);
+                // reading it as a raw delta made Opening's drift +58 semitones (four octaves up).
+                int baseKey = -1;
+                for (const Event& e : events) {
+                    if (e.tick > at) break;
+                    if (e.category == Category::Note) baseKey = e.key;
+                }
+                if (baseKey < 0) {
+                    tally.push_back("a $F9 pitch slide names an absolute target but no note was "
+                                    "sounding after its delay; dropped and counted");
+                    continue;
+                }
+                deltaSemitones = bend.targetKey - baseKey;
+            }
+            deltaSemitones = std::clamp(deltaSemitones, -128, 127);
+            Event e;
+            e.opcode = 0xA4;
+            e.category = Category::Control;
+            e.mnemonic = "PitchSlide";
+            e.tick = at;
+            e.operandBytes = 2;
+            e.raw = {static_cast<std::uint8_t>(std::clamp(bend.length, 0, 255)),
+                     static_cast<std::uint8_t>(static_cast<std::int8_t>(deltaSemitones))};
+            const auto where = std::lower_bound(
+                events.begin(), events.end(), e.tick,
+                [](const Event& a, std::int32_t tick) { return a.tick < tick; });
+            events.insert(where, e);
+        }
+        bends.clear();
+    }
+
+    [[nodiscard]] static std::int32_t commandTickOf(const DeferredBend& bend) noexcept {
+        return bend.commandTick + bend.delay;
+    }
+
+    // The conversion's diagnostics (the tally channel is the caller's; this is the same vector).
+    std::vector<std::string> tally;
 
     void pushRaw(std::uint8_t opcode, Category cat, const char* mnemonic,
                  std::initializer_list<std::uint8_t> raw) {
@@ -112,7 +175,15 @@ struct Build {
             e.mnemonic = part == 0 ? "Note" : "Tie";
             e.tick = tick;
             e.deltaTime = ticks;
-            e.duration = std::max(ticks - 2, 0);
+            // THE NOTE HOLDS FOR ITS WHOLE SOUNDED LENGTH. The Player's note gate IS
+            // `Event::duration` (note-off at tick + duration), and N-SPC's hardware key-off lands
+            // on the sounded tick the decode already measured (`sounded`, docs/132 §2.3) — NOT two
+            // ticks earlier. The old `ticks - 2` was the AKAO/FF7 convention imposed on a driver
+            // that does not use it: MEASURED against headless Mesen on ActRaiser "01 Opening"
+            // (734 matched notes, RMS-aligned), the app's audible note was 0.99x the hardware's
+            // with `-2` and 1.02x without it. It is also the user's "ALL NOTES ARE TOO STACCATO …
+            // they stop short".
+            e.duration = ticks;
             e.key = key;
             pushEvent(e);
             used += ticks;
@@ -152,7 +223,7 @@ struct Build {
             e.mnemonic = "Tie";
             e.tick = tick;
             e.deltaTime = ticks;
-            e.duration = std::max(ticks - 2, 0);
+            e.duration = ticks;
             pushEvent(e);
         }
     }
@@ -198,6 +269,20 @@ struct Build {
         // the current tick is parked at it (counted by the caller).
         out->events.push_back(e);
     }
+};
+
+// ONE GLOBAL ECHO COMMAND, in the order the bridge applies it. EON ($4D), FLG ($6C), EDL ($7D) and
+// EFB ($0D) are GLOBAL S-DSP registers: `$F5`'s operand 0 is a mask over VOICES, so a command
+// carried by ONE track changes the echo route of EVERY track. MEASURED (headless Mesen, ActRaiser
+// "01 Opening" 4507 frames): EON=$7F, EVOL 48/48, EDL=2, EFB=$A6, FLG=0, FIR flat for the whole
+// playback — the song's single `$F7 2 166 0` / `$F5 127 48 48` prologue on track 0. The bridge used
+// to emit the Player's per-track `0xC2`/`0xC3` ONLY on the track whose stream carried `$F5`, so only
+// voice 0 fed the echo though the mask says voices 0-6 do — the user's "no echo being used".
+struct EchoTimelineEntry {
+    std::int32_t tick = 0;
+    std::uint8_t mask = 0;     // EON at this point
+    bool enabled = false;      // FLG echo-writes-enabled
+    std::uint8_t volume = 0;   // EVOL as the model carries it (the L operand; the drivers write L==R)
 };
 
 // The pan table's balance as an FF7 pan, mirroring VGMTrans's read: the table is symmetric, the
@@ -256,12 +341,21 @@ NinSpcTargetSong ninspcToAkao(const Sequence& landed, const NinSpcTargetOptions&
     // cannot be resolved from the snapshot alone (the coefficient table is driver code); the
     // captured coefficients are kept and the substitution is counted rather than invented.
     akao::SnesEchoState echo = landed.snesEcho;
+    std::vector<EchoTimelineEntry> echoTimeline;
     bool echoTouched = false;
     int firSubstitutions = 0;
+    // THE CAPTURED STATE IS THE INITIAL ROUTE: a song that never issues $F5 still hears the echo it
+    // was captured with. The entry is pushed in the same list the song's own commands extend, so the
+    // Player's per-track sends describe one timeline (the song's own commands override it).
+    if (landed.snesEcho.present) {
+        echoTimeline.push_back(EchoTimelineEntry{0, landed.snesEcho.routingMask,
+                                                 landed.snesEcho.enabled, landed.snesEcho.volume});
+    }
 
     std::size_t drumsEmitted = 0;
     std::size_t gateGaps = 0;
     std::size_t patternCalls = 0;
+    std::size_t suppressedSfxTempo = 0;
 
     for (std::size_t t = 0; t < landed.tracks.size(); ++t) {
         Build build;
@@ -273,12 +367,20 @@ NinSpcTargetSong ninspcToAkao(const Sequence& landed, const NinSpcTargetOptions&
             // The recognition prologue the AKAO readers look for (the v4 converter's rule).
             build.pushRaw(0xFD, Category::Meter, "TimeSignature", {48, 4});
             build.pushRaw(0xFE, Category::Meter, "Measure", {1, 0});
-            if (options.headTempoPeriod > 0) {
-                build.emitTempo(options.headTempoPeriod, build.tick);
+            // THE EFFECT ROUTE'S FIXED RATE, when the caller set it: an ActRaiser effect's `$E7` is
+            // SFX-gated on the hardware (the handler returns without writing the tempo cell), and
+            // the driver's own SFX tick is the timer path (~8.5 ms/unit, ~147.06 BPM). The option
+            // therefore replaces the whole tempo stream with ONE head period (source Tempo events
+            // are suppressed and counted below).
+            const std::uint16_t headPeriod =
+                options.fixedTempoPeriod > 0 ? options.fixedTempoPeriod : options.headTempoPeriod;
+            if (headPeriod > 0) {
+                build.emitTempo(headPeriod, build.tick);
             }
-            if (landed.snesEcho.present && landed.snesEcho.enabled) {
-                build.pushRaw(0xC2, Category::Control, "ReverbOn", {});
-            }
+            // NO TRACK-0-ONLY ECHO SEND HERE: the sends are GLOBAL (the EON mask) and are inserted
+            // for every track from `echoTimeline` after the walk (see the loop below). The old line
+            // emitted one `0xC2` on track 0 only, which on ActRaiser routed voice 0 alone and left
+            // voices 1-6 dry whatever the mask said.
         }
 
         for (const Event& e : landed.tracks[t].events) {
@@ -357,6 +459,15 @@ NinSpcTargetSong ninspcToAkao(const Sequence& landed, const NinSpcTargetOptions&
                     build.pushRaw(0xA0, Category::End, "End", {});
                     break;
                 case Category::Tempo: {
+                    if (options.fixedTempoPeriod > 0) {
+                        // SFX CONTEXT: the driver's `$E7` never reaches the music tempo cell
+                        // (SFX-gated handler), so honouring the stream would play the effect at
+                        // the composer's default instead of the driver's fixed timer rate — the
+                        // user's "sound effects tempo seems slow". The fixed head period above is
+                        // the whole tempo; count what was suppressed.
+                        ++suppressedSfxTempo;
+                        break;
+                    }
                     if (e.mnemonic != nullptr && std::string_view(e.mnemonic) == "Tempo") {
                         const std::uint16_t period = ninSpcTempoPeriodFor(e.raw[0]);
                         if (period > 0) build.emitTempo(period, build.tick);
@@ -411,14 +522,35 @@ NinSpcTargetSong ninspcToAkao(const Sequence& landed, const NinSpcTargetOptions&
                                       {e.raw[0], static_cast<std::uint8_t>(
                                                      panValueFor(e.raw[1], panTable))});
                     } else if (mn == "VibratoOn") {
-                        build.pushRaw(0xB4, Category::Control, "Vibrato", {9, e.raw[1], 0});
-                        build.pushRaw(0xB5, Category::Control, "VibratoDepth",
-                                      {static_cast<std::uint8_t>(e.raw[2] & 0x7f)});
-                        result.tally.push_back(
-                            "vibrato rate/depth carried by identity; the N-SPC driver's LFO law "
-                            "is not yet measured (docs/132 section 4)");
+                        // THE S-DSP DRIVER'S OWN LFO, NOT FF7's (measured 2026-10-25; docs/82
+                        // section 3, docs/132 section 4, scratch/nspc_audit2/vibrato):
+                        // $E3's operands are (delay in ticks, rate in 1/256 of a phase cycle per
+                        // driver tick, depth in S-DSP pitch-register units) - NOT FF7's (delay,
+                        // rate code, shape) plus a separate 0xB5 depth. Carrying rate/depth by
+                        // identity through lfoRateHzForCode rendered rate 30 at ~0.7 Hz against
+                        // the hardware's ~5.6 Hz, the delay was this bridge's hardcoded 9 ticks
+                        // instead of the song's operand, and shape 0 is FF7's depth-fade-in
+                        // square, not the driver's symmetric triangle. `kSdspSoftwareLfoShape`
+                        // asks the Player for the source driver's law; the operands travel
+                        // unmodified (no masking - depth is a full byte).
+                        build.pushRaw(0xB4, Category::Control, "Vibrato",
+                                      {e.raw[0], e.raw[1],
+                                       static_cast<std::uint8_t>(play::kSdspSoftwareLfoShape)});
+                        build.pushRaw(0xB5, Category::Control, "VibratoDepth", {e.raw[2]});
                     } else if (mn == "VibratoOff") {
                         build.pushRaw(0xB6, Category::Control, "VibratoOff", {});
+                    } else if (mn == "VibratoFade") {
+                        // $F0 IS A PER-NOTE FADE-IN, measured against Mesen (ActRaiser 13 Satan:
+                        // depth 120 fade 60 -> the p-p grows 0 -> full over ~60 driver ticks after
+                        // the vibrato starts, then holds; the set depth is reached exactly at
+                        // fadeLen). The model carries it as 0xDD {length} and the Player's S-DSP
+                        // law reads that length as the driver's fade. The target operand is unused
+                        // by that branch; 0 is written so the event means the same thing to a
+                        // reader as to the renderer. It used to vanish silently.
+                        build.pushRaw(0xDD, Category::Control, "VibratoFade", {e.raw[0], 0});
+                        result.tally.push_back(
+                            "a vibrato fade becomes the Player's S-DSP per-note fade-in (0xDD "
+                            "length)");
                     } else if (mn == "MasterVolume") {
                         // THE MASTER VOLUME MULTIPLIES INTO THE VOLUME CELL with $ED's track
                         // volume (Build::emitVolume) — the hardware computes the voice gain as
@@ -434,9 +566,15 @@ NinSpcTargetSong ninspcToAkao(const Sequence& landed, const NinSpcTargetOptions&
                         result.tally.push_back(
                             "a master volume fade is stepped to its target in the volume cell");
                     } else if (mn == "TremoloOn") {
-                        build.pushRaw(0xB8, Category::Control, "Tremolo", {9, e.raw[1], 0});
-                        build.pushRaw(0xB9, Category::Control, "TremoloDepth",
-                                      {static_cast<std::uint8_t>(e.raw[2] & 0x7f)});
+                        // Same source-driver law as the vibrato above: $EB is (delay, rate, depth)
+                        // on the S-DSP driver's own triangle/phase machinery, so the shape code and
+                        // the unmasked operands are what the Player needs. The AMPLITUDE law is
+                        // still approximated (one ACT $EB site, eight SMW $E5 sites; named in the
+                        // audit's report) - the rate and waveform are the driver's.
+                        build.pushRaw(0xB8, Category::Control, "Tremolo",
+                                      {e.raw[0], e.raw[1],
+                                       static_cast<std::uint8_t>(play::kSdspSoftwareLfoShape)});
+                        build.pushRaw(0xB9, Category::Control, "TremoloDepth", {e.raw[2]});
                     } else if (mn == "TremoloOff") {
                         build.pushRaw(0xBA, Category::Control, "TremoloOff", {});
                     } else if (mn == "Volume") {
@@ -448,52 +586,92 @@ NinSpcTargetSong ninspcToAkao(const Sequence& landed, const NinSpcTargetOptions&
                             "a volume fade rides the expression cell at its master-scaled "
                             "target (the model's volume has no fade)");
                     } else if (mn == "PitchEnvelopeTo" || mn == "PitchEnvelopeFrom") {
-                        build.pushRaw(0xA4, Category::Control, "PitchSlide", {e.raw[1], e.raw[2]});
+                        // (delay, length, signed semitones). THE DELAY IS OPERAND 0 AND IT IS KEPT:
+                        // the ramp is scheduled at commandTick + delay (the bend's own start), not
+                        // at the command, because the driver starts the envelope after that delay.
+                        Build::DeferredBend bend;
+                        bend.commandTick = e.tick;
+                        bend.delay = static_cast<int>(e.raw[0]);
+                        bend.length = static_cast<int>(e.raw[1]);
+                        bend.semitones = static_cast<int>(static_cast<std::int8_t>(e.raw[2]));
+                        build.bends.push_back(bend);
                         result.tally.push_back(
-                            "a pitch envelope became the model's one-shot pitch ramp (its delay "
-                            "is dropped: 0xA4 starts at the event's tick)");
+                            "a pitch envelope became the model's one-shot pitch ramp at "
+                            "command tick + its delay (the ramp length is the driver's)");
                     } else if (mn == "PitchEnvelopeOff") {
                         result.tally.push_back("a pitch-envelope-off needs no target event");
                     } else if (mn == "Tuning") {
-                        build.pushRaw(0xD8, Category::Control, "Tuning", {e.raw[0]});
+                        // THE N-SPC TUNING UNIT IS 1/256 SEMITONE (2026-10-25 audit round; the user's
+                        // "detune in Sky Palast is far too deep"). The source operand 0..255 is
+                        // newTuning/256*100 CENTS upward (VGMTrans NinSnesSeq.cpp EVENT_TUNING
+                        // `addFineTuning(..., (newTuning / 256.0) * 100.0)`), i.e. up to +99.6 cents.
+                        // The AKAO 0xD8 that carries it into the model is FF7's tuning command, whose
+                        // unit is 1/128 OCTAVE = 9.375 cents (player.cpp's documented law: raw/128 of
+                        // an octave, carried in sixteenths). Passing the source byte through RAW — what
+                        // this line used to do — played it 24x too deep: Sky Palast's $F4 0A is +3.9
+                        // cents on hardware and was +93.75 cents in the app. Rescale to the nearest
+                        // 0xD8 step (<= 4.7 cents error, below the tuning the song itself asks for).
+                        const double cents = static_cast<double>(e.raw[0]) * 100.0 / 256.0;
+                        long units = std::lround(cents / 9.375);
+                        units = std::clamp(units, -128L, 127L);
+                        build.pushRaw(0xD8, Category::Control, "Tuning",
+                                      {static_cast<std::uint8_t>(static_cast<std::int8_t>(units))});
+                        result.tally.push_back(
+                            "an N-SPC tuning byte was rescaled from 1/256 semitone to the model's "
+                            "1/128-octave step (hardware +" +
+                            std::to_string(cents) + " cents, model step " + std::to_string(units) + ")");
                     } else if (mn == "EchoOn") {
+                        // $F5: EON mask, EVOL L, EVOL R. THE MASK IS GLOBAL (see EchoTimelineEntry):
+                        // the per-track sends are inserted from the timeline after the walk.
                         echo.present = true;
                         echo.enabled = true;
                         echo.routingMask = e.raw[0];
                         echo.volume = static_cast<std::uint8_t>(e.raw[1] & 0x7f);
                         echoTouched = true;
-                        const bool thisTrack = t < 8 && (e.raw[0] & (1u << t)) != 0;
-                        build.pushRaw(thisTrack ? 0xC2 : 0xC3, Category::Control,
-                                      thisTrack ? "ReverbOn" : "ReverbOff", {});
+                        echoTimeline.push_back(EchoTimelineEntry{e.tick, echo.routingMask, true,
+                                                                 echo.volume});
                     } else if (mn == "EchoOff") {
+                        // $F6 clears the echo-write enable; EON is left as the driver left it, but a
+                        // disabled unit hears nothing, so the timeline's route is "no send".
                         echo.present = true;
                         echo.enabled = false;
                         echo.routingMask = 0;
                         echoTouched = true;
-                        build.pushRaw(0xC3, Category::Control, "ReverbOff", {});
+                        echoTimeline.push_back(EchoTimelineEntry{e.tick, 0, false, echo.volume});
                     } else if (mn == "EchoParam") {
                         echo.present = true;
                         echo.delay = static_cast<std::uint8_t>(e.raw[0] & 0x0f);
-                        echo.feedback = static_cast<std::uint8_t>(e.raw[1] & 0x7f);
+                        // EFB IS A SIGNED 8-BIT COEFFICIENT. MEASURED (Mesen, ActRaiser Opening):
+                        // the song writes EFB=$A6 = -90 and the hardware register holds $A6. The old
+                        // `& 0x7f` turned it into +38, i.e. a growing echo instead of a decaying one.
+                        echo.feedback = e.raw[1];
                         if (e.raw[2] != 0) ++firSubstitutions;
                         echoTouched = true;
-                        result.tally.push_back(
-                            "echo parameters travel in snesEcho (EDL " + std::to_string(e.raw[0]) +
-                            ", EFB " + std::to_string(e.raw[1]) + ", FIR " +
-                            std::to_string(e.raw[2]) + ")");
                     } else if (mn == "EchoVolumeFade") {
+                        // $F8: a fade to its target EVOL. It does NOT touch the echo-write enable
+                        // (only FLG/$F5/$F6 do); the fade itself has no lane in the model.
                         echo.present = true;
-                        echo.enabled = true;
                         echo.volume = static_cast<std::uint8_t>(e.raw[1] & 0x7f);
                         echoTouched = true;
+                        echoTimeline.push_back(EchoTimelineEntry{e.tick, echo.routingMask,
+                                                                 echo.enabled, echo.volume});
                         result.tally.push_back(
                             "an echo volume fade is applied at its target EVOL (the Player's "
                             "echo has no fade lane)");
                     } else if (mn == "PitchSlide") {
-                        // (delay, length, target note - $80) -> 0xA4 (LENGTH, semitones).
-                        build.pushRaw(0xA4, Category::Control, "PitchSlide",
-                                      {e.raw[1], static_cast<std::uint8_t>(e.raw[2] - 0x80)});
-                        result.tally.push_back("a pitch slide became the model's pitch ramp");
+                        // (delay, length, ABSOLUTE target note byte). The target operand is a note
+                        // ($80+n, the driver's note convention), not a delta: reading the raw byte
+                        // as semitones made Opening's drift +58 semitones. The delta is resolved
+                        // against the note sounding when the bend STARTS (tick + delay).
+                        Build::DeferredBend bend;
+                        bend.commandTick = e.tick;
+                        bend.delay = static_cast<int>(e.raw[0]);
+                        bend.length = static_cast<int>(e.raw[1]);
+                        bend.targetKey = static_cast<int>(e.raw[2]) - 0x80;
+                        build.bends.push_back(bend);
+                        result.tally.push_back(
+                            "a pitch slide is scheduled at command tick + its delay, to the delta "
+                            "between its absolute target note and the note it starts from");
                     } else if (mn == "PercussionBase") {
                         result.tally.push_back(
                             "the percussion patch base is a decode-time resolution (base " +
@@ -508,6 +686,10 @@ NinSpcTargetSong ninspcToAkao(const Sequence& landed, const NinSpcTargetOptions&
             }
         }
 
+        // The bends whose delay pushed them past the event that opened them, placed in tick order.
+        build.flushBends();
+        for (const std::string& line : build.tally) result.tally.push_back(line);
+
         // The playlist loop, as the model's own pair, once per track — and THE LOOP FIELDS THE
         // PLAYER PAIRS THROUGH. The Player's loop region reads `Track::loopPoint`/`loopEnd`
         // (player.cpp) — byte offsets into the track's own stream — and the AKAO decoders set
@@ -521,9 +703,19 @@ NinSpcTargetSong ninspcToAkao(const Sequence& landed, const NinSpcTargetOptions&
         // stream, the forever handled by the loop REGION, and the fields re-found BY NAME after
         // insertion because the region pairing is index-based. Empty tracks take no pair — an
         // empty track's body-first-event probe would anchor the song's loop at its own end.
+        // THE LOOP START HAS TO LIE IN THIS TRACK'S OWN MATERIAL. A section-playlist song's loop
+        // position is a SONG tick; a track that is silent past an earlier point (Super Mario World
+        // "02 Title": track 0's content ends at tick 7544 while the playlist's loop starts at
+        // 23940) has no event the marker could sit on, and inserting the pair at the list's end
+        // made `loopPoint` point past the last event — the Player then found no loop region and
+        // the marker lane stayed empty (the user's "markers is showing but no markers in"). Such a
+        // track takes no pair; the tracks whose material does span the loop still carry it.
         auto& track = out.tracks[t];
-        if (options.loopStartTick >= 0 && options.loopEndTick > options.loopStartTick &&
-            !out.tracks[t].events.empty()) {
+        const bool loopInTrack = options.loopStartTick >= 0 &&
+                                 options.loopEndTick > options.loopStartTick &&
+                                 build.tick >= options.loopStartTick &&
+                                 !out.tracks[t].events.empty();
+        if (loopInTrack) {
             auto insertAt = [&events = out.tracks[t].events](Event e) {
                 auto at = std::lower_bound(events.begin(), events.end(), e.tick,
                                            [](const Event& a, std::int32_t tick) {
@@ -588,6 +780,73 @@ NinSpcTargetSong ninspcToAkao(const Sequence& landed, const NinSpcTargetOptions&
         if (trackDrums > 0) drumsEmitted += trackDrums;
     }
 
+    // ---- THE ECHO SENDS, ONE GLOBAL TIMELINE APPLIED TO EVERY TRACK ------------------------------
+    //
+    // THE ROUTE IS THE SONG'S EON MASK, not the track that carried the command. The Player's
+    // per-track `0xC2`/`0xC3` sets (or clears) that TRACK's voice send bit — the model of the S-DSP's
+    // EON register — so a `$F5` heard on track 0 with mask $7F must set the send on tracks 0-6 and
+    // clear it on track 7. The bridge used to emit a send only on the carrying track, and only when
+    // that track's own mask bit was set; on ActRaiser "01 Opening" ($F5 127 48 48 on track 0) track
+    // 0's bit is set so only voice 0 ever reached the echo — the user's "no echo being used".
+    //
+    // The depth cue (`0xEA`) is the song's EVOL on the Player's wet-depth scale, so a `$F5`/`$F8`
+    // that changes the send level is heard: SnesEcho::setVolumeFromDepth inverts exactly the
+    // EVOL*10240/127 scale the FF4/FF5/FF6 converters write.
+    {
+        std::size_t sendsInserted = 0;
+        for (std::size_t t = 0; t < out.tracks.size(); ++t) {
+            auto& events = out.tracks[t].events;
+            for (const EchoTimelineEntry& entry : echoTimeline) {
+                Event send;
+                const bool sendThisVoice = entry.enabled && t < 8 && ((entry.mask >> t) & 1u) != 0;
+                send.opcode = sendThisVoice ? 0xC2 : 0xC3;
+                send.category = Category::Control;
+                send.mnemonic = sendThisVoice ? "ReverbOn" : "ReverbOff";
+                send.tick = entry.tick;
+                const auto at = std::lower_bound(
+                    events.begin(), events.end(), send.tick,
+                    [](const Event& a, std::int32_t tick) { return a.tick < tick; });
+                events.insert(at, send);
+                ++sendsInserted;
+            }
+            // THE DEPTH CUE goes on track 0 only: it is a GLOBAL wet level, and the Player's 0xEA
+            // handler applies it to the echo unit regardless of which track carried it.
+            if (t == 0) {
+                for (const EchoTimelineEntry& entry : echoTimeline) {
+                    if (!entry.enabled || entry.volume == 0) continue;
+                    const std::int32_t depth = static_cast<std::int32_t>(
+                        (static_cast<std::int32_t>(entry.volume) * 10240 + 63) / 127);
+                    Event cue;
+                    cue.opcode = 0xEA;
+                    cue.category = Category::Control;
+                    cue.mnemonic = "ReverbDepth";
+                    cue.tick = entry.tick;
+                    cue.operandBytes = 2;
+                    cue.raw = {static_cast<std::uint8_t>(depth & 0xFF),
+                               static_cast<std::uint8_t>((depth >> 8) & 0xFF)};
+                    cue.operand = depth;
+                    const auto at = std::lower_bound(
+                        events.begin(), events.end(), cue.tick,
+                        [](const Event& a, std::int32_t tick) { return a.tick < tick; });
+                    events.insert(at, cue);
+                }
+            }
+        }
+        if (sendsInserted > 0) {
+            result.tally.push_back(
+                "echo sends: " + std::to_string(echoTimeline.size()) +
+                " route state(s) x every track (EON is one global mask; the old form sent only "
+                "from the track carrying $F5)");
+        }
+        if (echo.feedback >= 0x80) {
+            result.tally.push_back("echo: EFB is a signed coefficient; the full byte is kept (" +
+                                   std::to_string(echo.feedback) + " = " +
+                                   std::to_string(static_cast<int>(static_cast<std::int8_t>(
+                                       echo.feedback))) +
+                                   ")");
+        }
+    }
+
     // THE SONG'S ECHO, as its own commands left it.
     if (echoTouched) {
         echo.source = "the song's N-SPC echo commands ($F5/$F6/$F7/$F8) applied to the snapshot's "
@@ -598,7 +857,7 @@ NinSpcTargetSong ninspcToAkao(const Sequence& landed, const NinSpcTargetOptions&
                       "echo: enabled=%d EON=$%02X EDL=%d (%d ms) EFB=%d EVOL=%d FIR kept from the "
                       "snapshot%s",
                       echo.enabled ? 1 : 0, echo.routingMask, echo.delay, echo.delay * 16,
-                      echo.feedback, echo.volume,
+                      static_cast<int>(static_cast<std::int8_t>(echo.feedback)), echo.volume,
                       firSubstitutions > 0 ? " (a $F7 FIR index cannot be resolved from a "
                                              "snapshot; counted)" : "");
         result.tally.push_back(line);
@@ -609,6 +868,14 @@ NinSpcTargetSong ninspcToAkao(const Sequence& landed, const NinSpcTargetOptions&
         for (const auto& e : track.events) {
             if (e.category == Category::Note) ++result.sequence.noteCount;
         }
+    }
+    if (options.fixedTempoPeriod > 0) {
+        const double bpm = static_cast<double>(options.fixedTempoPeriod) * 0.0046511628;
+        result.tally.push_back(
+            "sound-effect tempo: the driver's fixed SFX tick is used (period " +
+            std::to_string(options.fixedTempoPeriod) + " = " + std::to_string(bpm) +
+            " BPM); the stream's " + std::to_string(suppressedSfxTempo) +
+            " Tempo event(s) are the composer default and are SFX-gated on the hardware");
     }
     result.tally.push_back("bridge: " + std::to_string(drumsEmitted) +
                            " percussion note(s) mapped to kit programs; " +

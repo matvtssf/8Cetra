@@ -8,20 +8,24 @@
 // ARAM image the driver would run and handing it to the ordinary `.spc` reader
 // (`decodeNinSpcSpc`).
 //
-// THE MEASURED CARTRIDGE MAP (stock USA ROM, `SMW/Super Mario World (USA).sfc`, 2026-10-24; each
-// region was derived by correlating a snapshot's ARAM bytes against the ROM and validated by
-// decoding every song the fixtures cover — 36 of 36 named songs validate):
+// THE MEASURED CARTRIDGE MAP (stock USA ROM, `SMW/Super Mario World (USA).sfc`; the shape was
+// re-measured 2026-10-25 from the fixtures' resident ARAM — the game uploads with the loader's
+// own DESCRIPTOR CHAINS, `[u16 length][u16 ARAM destination][payload]` runs terminated by a zero
+// length, and every block is a verbatim copy):
 //
-//   ARAM $0400-$135F   driver code and data      (one upload)
-//   ARAM $1360-$13FF   the song-list tree        (the game's runtime list, uploaded verbatim)
-//   ARAM $1400-$7FFF   the song blocks           (THREE upload regions; a song lives in one)
-//   ARAM $8000-$BFFF   the DSP directory + BRR sample bank (DSP $5D = $80)
+//   resident chain, ROM $70000:  $0500 driver image | $5570 sound-effect records (the music
+//                                instrument table sits at ARAM $5F46 inside this block)
+//                                | $1360 the song-list tree + song batch A
+//   sample chain,   ROM $78000:  $8000 the DSP sample directory (20 entries)
+//                                | $8100 the BRR sample bank (28448 bytes)
+//   song batches (one per scene): A ROM $718B1 (len $161D), B ROM $72ED6 (len $41FD),
+//                                C ROM $1E400 (len $19C6) — each uploads to ARAM $1360 and the
+//                                song table says which batch carries which song
 //
-// The three song regions' offsets are NOT hardcoded: the list tree's own ROM position comes from
-// a byte pattern (the stock list content), and each song's region is found at open time by
-// locating that song's playlist bytes in the ROM and validating the playlist structure against
-// the candidate offset — so a differently-laid-out dump (All-Stars, a region variant) still
-// reads as long as its uploads are verbatim.
+// Nothing is hardcoded: a chain is found by its own structure (a terminated run of blocks whose
+// destinations and lengths are sane), the driver image and the sample directory by their own
+// bytes, and a song is accepted only when the ordinary decoder reads it with notes. A truncated
+// or foreign image therefore yields no chains and is refused by name.
 //
 // SOUND EFFECTS: SMW's effects do NOT use the N-SPC vcmd space this file serves — the driver's
 // sound-effect engine has its own command set, uploaded per effect. The `.spc` fixture set the
@@ -56,9 +60,17 @@ struct NinSpcRomProbe {
 // One song of the stock Super Mario World soundtrack. The playlist address is where the game's
 // own list names it (the `.spc` fixtures' decode anchored these); the title is the fixture set's
 // name for it (the ROM carries no titles — the provenance is the same as FF5's generated table).
+// The upload batch is NOT part of the row: the three batches overwrite the same ARAM window, and
+// the batch that carries a song is whichever one decodes it (the gate pins that against the
+// fixtures' own song-region correlation).
 struct NinSpcRomSong {
     std::uint16_t playlistAram;
     const char* title;
+    // The upload batch that carries the song's data, identified by the FIRST WORD of the batch's
+    // list tree (a content signature — a batch is not a ROM offset). A scene loads exactly one of
+    // the cartridge's interchangeable batches before it starts a song, so this is a measured
+    // property of the soundtrack (from the `.spc` fixture set's scene correlation), like the title.
+    std::uint16_t batchTag;
 };
 
 // The stock soundtrack's table, in the game's own order. Generated 2026-10-24 from the
@@ -70,8 +82,8 @@ struct NinSpcRomSong {
 // Assemble the ARAM image the driver runs for ONE song and return it as a synthetic `.spc`
 // (header + ARAM + DSP registers) that `decodeNinSpcSpc` and the bank builder read unchanged.
 // The song's playlist address is written into the zero-page cursor, so the reader's own song
-// locator finds it — no reader changes for the ROM path.
-// Fails with a named reason when the song's region cannot be located or validated.
+// locator finds it — no reader changes for the ROM path. Fails with a named reason when the
+// cartridge's chains are not found or no batch decodes the song.
 [[nodiscard]] base::Result<std::vector<std::uint8_t>> buildNinSpcSmwRomSpc(
     std::span<const std::uint8_t> rom, std::uint32_t listRomBase, std::uint16_t playlistAram);
 

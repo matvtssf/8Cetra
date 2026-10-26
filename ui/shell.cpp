@@ -54,6 +54,10 @@
 #include "akseq/codec/snes/akao_snes_v3_convert.h"
 #include "akseq/codec/snes/akao_snes_v3_rom.h"
 #include "akseq/codec/snes/ninspc_cart.h"  // the N-SPC cartridges: music + SFX (docs/132 section 9)
+#include "akseq/codec/snes/ninspc_smas_rom.h"  // Super Mario All-Stars, its own cartridge (2026-10-25)
+// The N-SPC tempo law, for the import report's tempo line (an N-SPC document states its tempo in its own
+// command, not in AKAO 0xE8 — see snesImportReport).
+#include "akseq/codec/snes/ninspc_to_akao.h"
 #include "akseq/codec/snes/snescart_rom.h"   // SD2/SD3/SMRPG cartridge tables (docs/133/134)
 #include "akseq/codec/snes/ff5_sample_library_generated.h"
 // THE V4 PROBE: needed to tell Chrono Trigger's cartridge from FF6's while both are listed by the "ff6"
@@ -5344,7 +5348,14 @@ void MainWindow::refreshSongPanel() {
   // the transport about the song it is describing.
   double bpmNow = 0.0;
   std::uint16_t period = 0;
-  if (akseq::edit::findTempo(seq_, &period, &bpmNow)) facts.bpm = bpmNow;
+  if (snesSfxFixedBpm_ > 0.0) {
+    // A QUINTET SOUND EFFECT PLAYS AT THE DRIVER'S OWN SFX TICK, which openNinSpcSpc already told the
+    // bridge (docs/132 §9.5); the document's Tempo event is the SFX-gated composer default, so reading
+    // it here would make the card disagree with the transport. This is the tempo the user hears.
+    facts.bpm = snesSfxFixedBpm_;
+  } else if (akseq::edit::findTempo(seq_, &period, &bpmNow)) {
+    facts.bpm = bpmNow;
+  }
   facts.hasLoop = playback_.hasLoop();
   if (facts.hasLoop) {
     facts.loopStart = 0;
@@ -5357,6 +5368,13 @@ void MainWindow::refreshSongPanel() {
   // every track) could look like it had done nothing. The row compares this against `spu_reverb.h`'s table, so
   // the value it wants is the sequence's own `reverbType`.
   facts.reverbType = static_cast<int>(seq_.reverbType);
+  // THE S-DSP ECHO STATE, handed to the Song Info pane (2026-10-25 audit round, the user's "put the
+  // details in the Song Info menu as well"). The pane shows the driver registers (enabled, EDL delay,
+  // EFB feedback, EVOL, EON mask, FIR curve, source) INSTEAD of a PS1 reverb preset when the loaded
+  // document carries one — which every SNES-family source does (`SnesEchoState::present`). For the
+  // N-SPC family the decoder applies the song's own $F5/$F6/$F7/$F8 to that state, so the card and
+  // the playback describe the same echo.
+  facts.snesEcho = seq_.snesEcho;
 
   songPanel_->setFacts(facts);
 }
@@ -11205,6 +11223,17 @@ void MainWindow::previewPlaySong(int row) {
       songListPane_->setPreviewStatus(false, uiText("songlist.preview.status.error"));
       return;
     }
+    // SUPER MARIO ALL-STARS' CARTRIDGE (2026-10-25): music only so far; the same synthesis-then-
+    // audition shape, through the N-SPC route's own bridge.
+    if (ninspcSmasRom_.isSmasRom && !snesEffect && snesIndex >= 0) {
+      auto image = akseq::codec::snes::buildNinSpcSmasRomSpc(
+          romBytes_, ninspcSmasRom_, static_cast<std::size_t>(snesIndex));
+      if (image.ok() && previewSpcBytesCore(std::move(*image), previewSampleRate, previewTargetDriver)) {
+        return;
+      }
+      songListPane_->setPreviewStatus(false, uiText("songlist.preview.status.error"));
+      return;
+    }
     const auto* importDriver = akseq::codec::snes::akaoSnesDriverForRom(romBytes_);
     if (importDriver == nullptr) {
       songListPane_->setPreviewStatus(false, uiText("songlist.preview.status.error"));
@@ -14709,6 +14738,7 @@ void MainWindow::openRom(const std::filesystem::path& romPath) {
   snescartRomGame_ = -1;
   rdRomMode_ = false;
   ninspcCart_ = {};
+  ninspcSmasRom_ = {};
 
   // ---- THE N-SPC CARTRIDGES (docs/132 §9): ACTRAISER / ACTRAISER 2 / SUPER MARIO WORLD ------------
   //
@@ -14751,7 +14781,46 @@ void MainWindow::openRom(const std::filesystem::path& romPath) {
     }
   }
 
-  // ---- SD2 / SD3 / SMRPG CARTRIDGES (docs/133/134) ------------------------------------------------
+  // ---- SUPER MARIO ALL-STARS' CARTRIDGE (2026-10-25 audit round) -----------------------------------
+  //
+  // The user: "Super Mario All-Stars: -Not even loading or working". It is the OTHER Nintendo N-SPC
+  // cartridge of this family (the SnesLab prototype variant's SMAS copy): the same Earlier vcmd
+  // dialect, its own driver image and its own music tables, and NONE of the Super Mario World
+  // anchors (measured: no SMW driver pattern, no stock SMW list tree, no SMW DIR head), which is why
+  // the SMW reader refused it by name. Its reader lists the cartridge's music and assembles each
+  // song's ARAM image, which `openSnesSong` hands to the ONE snapshot path. The driver id is `smas`,
+  // whose catalogue row targets the family's Earlier writer (`smw`), so an All-Stars session is never
+  // demoted to ff7.
+  {
+    const akseq::codec::snes::NinSpcSmasRomProbe smas =
+        akseq::codec::snes::probeNinSpcSmasRom(romBytes_);
+    if (smas.isSmasRom) {
+      ninspcSmasRom_ = smas;
+      snesSongs_.clear();
+      for (std::size_t i = 0; i < akseq::codec::snes::ninSpcSmasRomSongCount(); ++i) {
+        const akseq::codec::snes::NinSpcSmasRomSong& song =
+            akseq::codec::snes::ninSpcSmasRomSong(i);
+        akseq::codec::snes::SnesSongEntry entry;
+        entry.index = static_cast<int>(i);
+        entry.title = std::string(song.title);
+        // THE ONLY ADDRESS THAT IS TRUE FOR AN ALL-STARS ROW is the ARAM section cursor the rip's own
+        // capture held (the reader's song handle is this position; the cartridge has no per-song ROM
+        // table to name). Reported as an ARAM address so the Song List labels it honestly.
+        entry.romOffset = song.playlistAram;
+        entry.length = 0;
+        entry.addressIsAram = true;
+        snesSongs_.push_back(std::move(entry));
+      }
+      driverId_ = "smas";
+      romRefusal_.clear();
+      statusBar()->showMessage(uiText("status.rom.cartLoaded",
+                                      {{"game", std::string("Super Mario All-Stars")},
+                                       {"songs", std::to_string(snesSongs_.size())}}),
+                               9000);
+      if (!suppressModals_) showSongListDialog(SongListDialog::Mode::Rom);
+      return;
+    }
+  }
   //
   // Content probes, asked before the FF6 registry branch: a Suzuki or SD2 image is not claimed by
   // probeFf5Rom (different driver image) or the ff6 row, so without this block it fell to the FF4
@@ -16250,6 +16319,22 @@ bool MainWindow::openNinSpcSpc(std::vector<std::uint8_t>& bytes, QString* error,
   // THE PROFILE'S OWN PERCUSSION BASE: $D0 on SMW. The Standard default made every Earlier drum
   // note resolve to slot 6..15 and no kit program was ever emitted (the silent-drums defect).
   bridge.percussionStatusMin = song.probe.percussionStatusMin;
+  // THE QUINTET SOUND-EFFECT ROUTE'S OWN RATE (docs/132 §9.5, 2026-10-25 audit round). An ActRaiser
+  // effect's `$E7` is SFX-gated on the hardware: the driver advances an effect on its own sync-timer
+  // path (~8.5 ms per duration unit ≈ 147 BPM at 48 PPQN) and never writes the music tempo cell, so
+  // honouring the stream's composer default (`$E7 34` = 126.95 BPM) played every effect ~16% slow —
+  // the user's "sound effects tempo seems slow". Set only by the Quintet effect route; SMW's
+  // translated effects keep their stream's tempo, which their engine does use.
+  if (snesStandaloneSfx_) {
+    bridge.fixedTempoPeriod = snes::ninSpcSfxFixedTempoPeriod();
+    // THE SONG INFO KPI MUST AGREE WITH THE TRANSPORT (the user's "why don't SFX show tempos?"): the
+    // document's own tempo is the composer default the driver ignores, so the card would print 83.01
+    // while the effect played 147.06. Hand the played rate to the facts fill instead.
+    snesSfxFixedBpm_ = akseq::edit::bpmForPeriod(bridge.fixedTempoPeriod, seq_.ppqn);
+    snesStandaloneSfx_ = false;
+  } else {
+    snesSfxFixedBpm_ = 0.0;
+  }
   bridge.loopStartTick = song.playlist.loopToIndex < song.playlist.items.size() &&
                                  song.playlist.items[song.playlist.loopToIndex].startTick >= 0
                              ? song.playlist.items[song.playlist.loopToIndex].startTick
@@ -16258,14 +16343,17 @@ bool MainWindow::openNinSpcSpc(std::vector<std::uint8_t>& bytes, QString* error,
   // The head tempo: the EARLIEST Tempo vcmd in TIME, through the model's own law. The scan used
   // to take the first tempo in TRACK order, so a song whose track 0 states its tempo late played
   // the opening at another track's tempo (the driver's tempo cell is global: the first $E2 in
-  // time is the one the cartridge applies, whichever track carries it).
+  // time is the one the cartridge applies, whichever track carries it). A same-tick TIE goes to the
+  // LATER track, because the driver writes the tempo cell track by track and the Player's tempo map
+  // (and the hardware) applies the last write at that tick (2026-10-25 audit round: the report line
+  // and the transport read different tempos on SMW's 02 Title because of exactly this tie).
   {
     const akseq::codec::akao::Event* head = nullptr;
     for (const auto& track : seq_.tracks) {
       for (const auto& e : track.events) {
         if (e.category == akseq::codec::akao::Category::Tempo && e.mnemonic != nullptr &&
             std::string_view(e.mnemonic) == "Tempo" &&
-            (head == nullptr || e.tick < head->tick)) {
+            (head == nullptr || e.tick <= head->tick)) {
           head = &e;
         }
       }
@@ -17284,7 +17372,37 @@ bool MainWindow::openSnesSong(int songIndex, QString* error, bool replaceBankFor
                         /*fromRom=*/true);
   }
 
-  // ---- AN SD2/SD3/SMRPG ROM SONG: THE SAME SYNTHESISE-THEN-ONE-PATH SHAPE AS FF5 -------------------
+  // ---- A SUPER MARIO ALL-STARS SONG: THE SAME SYNTHESISE-THEN-ONE-PATH SHAPE (2026-10-25) ----------
+  //
+  // Its reader assembles the song's ARAM image from the cartridge and `openSpcBytes` runs the ONE
+  // snapshot path. The decoded profile is the family's Earlier dialect, so `openNinSpcSpc` would name
+  // the session `smw`; after the load the driver id is set to `smas`, which is what the Song List,
+  // Song Info and the driver-status surfaces should say — the target is unchanged (both resolve to
+  // the family's Earlier writer).
+  if (ninspcSmasRom_.isSmasRom) {
+    rememberedSnesMapping_.clear();
+    rememberedSnesTranspose_.clear();
+    rememberedSnesReverb_ = -1;
+    auto image = akseq::codec::snes::buildNinSpcSmasRomSpc(romBytes_, ninspcSmasRom_,
+                                                           static_cast<std::size_t>(snesEntry.index));
+    if (!image.ok()) {
+      if (error != nullptr) {
+        *error = QStringLiteral("Super Mario All-Stars ROM image: %1")
+                     .arg(QString::fromStdString(image.error.detail));
+      }
+      return false;
+    }
+    songSourceLabel_ = akseq::ui::pathText(romPath_.stem());
+    const bool opened = openSpcBytes(*image, error, QString::fromStdString(snesEntry.title),
+                                     /*replaceBank=*/false, /*fromRom=*/true);
+    if (opened) {
+      // The snapshot probe names the dialect's family (`smw`); the cartridge is All-Stars, and that
+      // is what the Song List / Song Info / driver-status surfaces should say. The session's output
+      // target is unaffected: both ids resolve to the family's Earlier writer.
+      driverId_ = "smas";
+    }
+    return opened;
+  }
   //
   // The generated table holds this game's rows; `buildSnescartSpcFromRom` assembles a real `.spc`
   // (driver image from the cartridge, embedded song/DIR/instrument structure, samples from the ROM
@@ -18084,8 +18202,13 @@ bool MainWindow::openSnesSoundEffect(int sfxIndex, QString* error) {
     }
     if (effectTitle.empty()) effectTitle = "Sound Effect " + std::to_string(sfxIndex);
     songSourceLabel_ = akseq::ui::pathText(romPath_.stem());
+    // THE QUINTET EFFECTS PLAY AT THE DRIVER'S OWN SFX RATE, not the stream's composer default (see
+    // openNinSpcSpc: the `$E7` handler is SFX-gated on these two games). Set only for them; SMW's
+    // translated effects keep their stream's tempo, which its engine does use.
+    snesStandaloneSfx_ = driverId_ == "actraiser" || driverId_ == "actraiser2";
     const bool opened = openSpcBytes(*image, error, QString::fromStdString(effectTitle),
                                      /*replaceBank=*/false, /*fromRom=*/true);
+    snesStandaloneSfx_ = false;
     if (opened) activeSnesSongIndex_ = -1;
     return opened;
   }
@@ -18337,24 +18460,68 @@ std::vector<std::string> MainWindow::snesImportReport() const {
   {
     int tempoEvents = 0;
     std::uint16_t firstPeriod = 0;
-    for (const auto& t : seq_.tracks) {
-      for (const auto& e : t.events) {
-        if (e.opcode != 0xE8 || e.operandBytes < 2) continue;
-        if (tempoEvents == 0) firstPeriod = static_cast<std::uint16_t>(e.raw[0] | (e.raw[1] << 8));
-        ++tempoEvents;
+    if (seq_.driver == akseq::codec::akao::SourceDriver::NinSnes) {
+      // N-SPC STATES ITS TEMPO IN ITS OWN COMMAND, NOT IN AKAO 0xE8 (2026-10-25 audit round). $E7 on the
+      // Standard base and $E2 on the Earlier base carry a 0..255 operand whose law is 625*operand/256 BPM
+      // at 48 PPQN (docs/132 §2.3); AKAO's 0xE8 means VOLUME FADE in the Earlier dialect, so the generic
+      // scan below read a volume-fade operand as a tempo period and printed "114.53 BPM (period 24624)"
+      // for a song the transport was playing at 146.48. Take the earliest Tempo event in time, with the
+      // later track winning a same-tick tie (the driver's tempo cell is written track by track, so the
+      // last writer at that tick is what the hardware plays), and express it through the same period the
+      // Player uses.
+      const akseq::codec::akao::Event* head = nullptr;
+      for (const auto& t : seq_.tracks) {
+        for (const auto& e : t.events) {
+          if (e.category != akseq::codec::akao::Category::Tempo || e.mnemonic == nullptr ||
+              e.operandBytes < 1 ||
+              std::string_view(e.mnemonic) != "Tempo") {
+            continue;
+          }
+          ++tempoEvents;
+          if (head == nullptr || e.tick <= head->tick) head = &e;
+        }
       }
-    }
-    if (tempoEvents == 0) {
-      out.push_back("snes-tempo: NO tempo event in the converted sequence - the transport will use its "
-                    "own default, which is not this song's tempo");
+      if (head != nullptr) {
+        firstPeriod = akseq::codec::snes::ninSpcTempoPeriodFor(head->raw[0]);
+        const double bpm = akseq::edit::bpmForPeriod(firstPeriod, seq_.ppqn);
+        std::snprintf(buf, sizeof(buf),
+                      "snes-tempo: %.2f BPM (N-SPC tempo operand %u -> period %u, %d tempo event(s))",
+                      bpm, static_cast<unsigned>(head->raw[0]),
+                      static_cast<unsigned>(firstPeriod), tempoEvents);
+        out.push_back(buf);
+      } else {
+        out.push_back("snes-tempo: NO tempo event in the N-SPC sequence - the transport will use its own "
+                      "default, which is not this song's tempo");
+      }
     } else {
-      const double bpm = 60.0 / (static_cast<double>(seq_.ppqn) *
-                                 (65536.0 / static_cast<double>(firstPeriod)) *
-                                 (0x43D1 / (33868800.0 / 8.0)));
-      std::snprintf(buf, sizeof(buf),
-                    "snes-tempo: %.2f BPM (period %u, %d tempo event(s) in the sequence)",
-                    bpm, static_cast<unsigned>(firstPeriod), tempoEvents);
-      out.push_back(buf);
+      const akseq::codec::akao::Event* first = nullptr;
+      std::int32_t firstTick = 0;
+      for (const auto& t : seq_.tracks) {
+        for (const auto& e : t.events) {
+          if (e.opcode != 0xE8 || e.operandBytes < 2) continue;
+          ++tempoEvents;
+          // LAST WRITER AT THE EARLIEST TICK WINS (the Player's tempo map, like the driver's per-tick
+          // track loop, applies writes in track order): the old first-hit scan printed an earlier
+          // track's tempo when a later one overwrote it at the same tick.
+          if (first == nullptr || e.tick <= firstTick) {
+            first = &e;
+            firstTick = e.tick;
+          }
+        }
+      }
+      if (first == nullptr) {
+        out.push_back("snes-tempo: NO tempo event in the converted sequence - the transport will use its "
+                      "own default, which is not this song's tempo");
+      } else {
+        firstPeriod = static_cast<std::uint16_t>(first->raw[0] | (first->raw[1] << 8));
+        const double bpm = 60.0 / (static_cast<double>(seq_.ppqn) *
+                                   (65536.0 / static_cast<double>(firstPeriod)) *
+                                   (0x43D1 / (33868800.0 / 8.0)));
+        std::snprintf(buf, sizeof(buf),
+                      "snes-tempo: %.2f BPM (period %u, %d tempo event(s) in the sequence)",
+                      bpm, static_cast<unsigned>(firstPeriod), tempoEvents);
+        out.push_back(buf);
+      }
     }
   }
 
@@ -23442,8 +23609,13 @@ const akseq::config::MusicSystemDriver& MainWindow::runningDriver() const {
 // The family is the RUNNING DRIVER's, so an FF7 song played through an ff4 output target is in SNES mode: that
 // is the machine making the sound, and the word has to describe it.
 akseq::edit::EffectNameFamily MainWindow::effectNameFamily() const {
-  return akseq::config::akaoVersionFamily(runningDriver().akaoVersion) ==
-                 akseq::config::AkaoVersionFamily::Snes
+  // THE HARDWARE DECIDES THE WORD, NOT THE AKAO VERSION SERIES (2026-10-25 audit round). The user
+  // reported the N-SPC sessions showing PlayStation vocabulary ("Reverb", and effect tabs named for the
+  // PS1 driver). `akaoVersionFamily` answers None for N-SPC and the Suzuki games deliberately — they are
+  // NOT AKAO (docs/132 §1), so no AKAO capability check may treat them as one — but their hardware is
+  // the S-DSP and their effect IS an echo. `driverChipLabel` is the registry's single authority for the
+  // chip ("SNES/SFC" / "PSX" / "PS2"), so key the vocabulary off it rather than off the version family.
+  return std::string(akseq::config::driverChipLabel(runningDriver())) == "SNES/SFC"
              ? akseq::edit::EffectNameFamily::SuperFamicom
              : akseq::edit::EffectNameFamily::PlayStation;
 }

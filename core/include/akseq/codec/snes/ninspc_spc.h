@@ -35,6 +35,15 @@ enum class NinSpcProfile : std::uint8_t {
     Earlier,       // Super Mario World's generation ("Earlier5Byte" instruments)
     QuintetActR,   // ActRaiser (USA): Standard base + BGM program base
     QuintetActR2,  // ActRaiser 2 (USA): Standard base + $0FE0 program lookup
+    // SUPER MARIO ALL-STARS (the cartridge's own N-SPC Standard-base driver). Its dispatch pair is
+    // the Standard shape (jump table + the canonical 27-entry length table + canonical layout) but
+    // it carries NEITHER Quintet instrument handler, so it is the only Standard-base driver this
+    // build can name without a game-specific handler. Measured by nspc-smw, 2026-10-25: driver
+    // ARAM $0500-$083F + $0840-$25FF, cursor zp $40, jump pattern ARAM $0A06 -> addrTable $0CD7 /
+    // lenTable $0D0D (byte-equal to the Standard set), instruction table ARAM $3D00 (6-byte
+    // Standard slots), DSP DIR page $3C. Earlier-dialect content stays Earlier; this value only
+    // selects the STANDARD status/vcmd law for the All-Stars driver.
+    Smas,
 };
 
 [[nodiscard]] const char* ninSpcProfileId(NinSpcProfile profile) noexcept;   // "actraiser" ...
@@ -112,6 +121,14 @@ struct NinSpcPlaylist {
 
 // One decoded snapshot. The sequence is the landed source-byte model (docs/132 §4); the maps
 // answer "what does this program number sound" for the bank builder, the bridge and the UI.
+//
+// Two document-level facts the decode (not the bridge) owns, because the UI reads the DOCUMENT:
+//   * `sequence.snesEcho` is the echo the SONG hears: the snapshot's captured DSP registers with
+//     the stream's own echo commands ($F5/$F6/$F7/$F8 Standard, $EF-$F2 Earlier) applied in
+//     order, exactly the law the playback bridge re-applies to its own copy (idempotent);
+//   * `sequence.markers` carries the playlist loop, when the song's playlist jump loops back
+//     inside the playlist: "Loop Start" at the resumed item's tick and "Loop End" at the song end.
+//     Markers are not events, so the source-byte contract is untouched (docs/132 §4).
 struct NinSpcSong {
     akao::Sequence sequence;
 

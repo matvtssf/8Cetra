@@ -139,6 +139,10 @@ src/codec/snes/ff5_rom_songs_data.cpp
   src/codec/snes/ninspc_actr_rom.cpp
   src/codec/snes/ninspc_actr_sfx.cpp
   src/codec/snes/ninspc_cart.cpp
+  # SUPER MARIO ALL-STARS (2026-10-25 audit round): the other Nintendo N-SPC build of the same
+  # family — the user's "Super Mario All-Stars: not even loading or working". Its own probe, music
+  # table and per-song assembly; the decode is the shared Earlier path.
+  src/codec/snes/ninspc_smas_rom.cpp
   src/codec/snes/ninspc_smw_sfx.cpp
   src/codec/snes/ninspc_spc.cpp
   src/codec/snes/ninspc_spc_encode.cpp

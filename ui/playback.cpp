@@ -1525,15 +1525,13 @@ bool Playback::load(const akseq::codec::akao::Sequence& seq, const std::vector<s
   // S-DSP SOURCE (and an S-DSP target, as before) gets `WrapSnes`. A PSX/PS2-only path keeps
   // `ExtendSamples` (octave-up decimated copies where the bank carries them) - and `Clamp` remains what a
   // caller that sets neither gets.
-  const auto isSnesFamily = [](const std::string& id) {
-    const akseq::config::MusicSystemDriver* driver = akseq::config::driverById(id);
-    return driver != nullptr &&
-           akseq::config::akaoVersionFamily(driver->akaoVersion) ==
-               akseq::config::AkaoVersionFamily::Snes;
-  };
+  //
   // THE MATERIAL'S PITCH BEHAVIOUR, in one shared place (see `applySourcePitchPolicy`): the register
   // range and the S-DSP PMON law both follow the SOURCE, and the offline render and the WAV export call
   // the same function so they cannot disagree with what the user hears.
+  //
+  // (An `isSnesFamily` lambda used to live here and was the predicate's SECOND copy; the policy is
+  // `applySourcePitchPolicy` alone, so the dead copy was removed rather than left to drift.)
   applySourcePitchPolicy(options, playbackTargetDriverId_, playbackSourceDriverId_);
 
   // ---- THE SELECTED OUTPUT DRIVER'S PLAYBACK COPY (the user's 2026-10-18 driver-fidelity report) ------
@@ -2109,7 +2107,44 @@ void Playback::setReverbWet(int percent) { reverbWet_ = percent; }
 
 void applySourcePitchPolicy(akseq::play::PlayerOptions& options, const std::string& targetDriverId,
                             const std::string& sourceDriverId) {
-  const auto isSnesFamily = [](const std::string& id) {
+  // =============================================================================
+  // THE SOUNDING HARDWARE, NOT THE AKAO VERSION FAMILY (2026-10-25, the vibrato audit)
+  // =============================================================================
+  //
+  // These options describe the CHIP a song was written for. The predicate used to be
+  // `akaoVersionFamily(driver->akaoVersion) == Snes`, which asks a DIFFERENT question: "is this one of
+  // AKAO's SNES generations?". The N-SPC family (actraiser/actraiser2/smw/smas) runs on the very same
+  // S-DSP as ff4/ff5/ff6/ct but was never an AKAO driver, so its version is
+  // `AkaoVersion::NinSpcSpc700` and the family answers `None`. The result was an N-SPC session rendered
+  // with the PlayStation rules: `ExtendSamples` instead of the S-DSP's 14-bit wrapping register, no
+  // S-DSP PMON law, and the PS1 reverb instead of the snapshot's own S-DSP echo -- even though the
+  // bridge had already carried that echo onto the sequence. That is the "PlayStation LFO/pitch rules
+  // for an S-DSP song" defect the user's vibrato report sits on top of.
+  //
+  // The Suzuki SPC700 engines (sd2/sd3/smrpg, `AkaoVersion::SuzukiSnes`) are the same physical chip and
+  // are DELIBERATELY ABSENT below: this round measured nothing about their pitch/echo behaviour, and
+  // turning their PITCH RANGE or echo on without a measurement would be an unmeasured playback change
+  // in a different workstream. When their laws are measured this switch is where they join.
+  const auto isSdspHardware = [](const std::string& id) {
+    const akseq::config::MusicSystemDriver* driver = akseq::config::driverById(id);
+    if (driver == nullptr) return false;
+    switch (driver->akaoVersion) {
+      case akseq::config::AkaoVersion::SnesV1:
+      case akseq::config::AkaoVersion::SnesV2:
+      case akseq::config::AkaoVersion::SnesV3:
+      case akseq::config::AkaoVersion::SnesV4:
+      case akseq::config::AkaoVersion::NinSpcSpc700:
+        return true;
+      default:
+        // PS1/PS2/NDS/IT rows, and the Suzuki engines (see the comment above).
+        return false;
+    }
+  };
+  // THE DRIVER-LAW SWITCH is a different question and keeps its old answer: `snesAdditivePitchSlide`
+  // says the SOURCE DRIVER's own slide arithmetic is additive in the pitch register (Chrono Trigger's
+  // measured `$C8` law), which is a fact about a driver, not about a chip. The N-SPC family's `$F9` is
+  // a target-note slide and nothing measures it as additive, so an N-SPC source keeps `false` here.
+  const auto isSnesAkaoFamily = [](const std::string& id) {
     const akseq::config::MusicSystemDriver* driver = akseq::config::driverById(id);
     return driver != nullptr &&
            akseq::config::akaoVersionFamily(driver->akaoVersion) ==
@@ -2118,7 +2153,7 @@ void applySourcePitchPolicy(akseq::play::PlayerOptions& options, const std::stri
   // AN S-DSP SONG WAS WRITTEN FOR THE 14-BIT PITCH REGISTER: it wraps on hardware, so clamping the base at
   // 4x unity leaves a modulated high note able to swing only one way. The target also decides for a
   // converted song (an S-DSP target wraps); a PSX/PS2-only path keeps `ExtendSamples`.
-  options.pitchRange = (isSnesFamily(targetDriverId) || isSnesFamily(sourceDriverId))
+  options.pitchRange = (isSdspHardware(targetDriverId) || isSdspHardware(sourceDriverId))
                            ? akseq::play::PitchRange::WrapSnes
                            : akseq::play::PitchRange::ExtendSamples;
   // AND THE S-DSP'S OWN PMON LAW FOR AN S-DSP SOURCE. The PSX chip law clips the modulated step at 4x unity;
@@ -2126,18 +2161,19 @@ void applySourcePitchPolicy(akseq::play::PlayerOptions& options, const std::stri
   // interpolation position saturates at 0x7FFF). The register it multiplies is proportional to the voice's
   // pitch - i.e. to the sample rate - which is the rate-relative depth the user remembers. This is the ONE
   // tuning shared by every S-DSP driver, exactly as the user asked, so it follows the SOURCE family.
-  options.snesPitchModulation = isSnesFamily(sourceDriverId);
+  options.snesPitchModulation = isSdspHardware(sourceDriverId);
   // AND THE S-DSP DRIVER'S ADDITIVE PITCH-SLIDE LAW. A `$C8` slide from an S-DSP driver is additive in the
   // 14-bit pitch register (measured from four CT sites, docs/135 section 2: countdown L+1, target
   // P0*2^(S/12), constant register step), while the model's `0xA4` is a linear-in-sixteenths ramp. An
   // S-DSP-authored song's slides were produced by the additive law, so the same SOURCE-family rule decides
   // it; a PSX song keeps the historical ramp byte-identically.
-  options.snesAdditivePitchSlide = isSnesFamily(sourceDriverId);
+  options.snesAdditivePitchSlide = isSnesAkaoFamily(sourceDriverId);
   // AND WHETHER THE MODEL'S S-DSP ECHO IS THE EFFECT FOR THIS SESSION. The echo is the TARGET's
-  // effect vocabulary: a SNES target (ff4/ff5/ff6/ct/sd2) plays the snapshot's echo; a PlayStation
-  // target plays the PS1 reverb. Without this line an FF5/SD2 import switched to ff7 kept the
+  // effect vocabulary: a SNES target (ff4/ff5/ff6/ct/sd2, and now the N-SPC writers actraiser/
+  // actraiser2/smw/smas, whose bridge carries the snapshot's own echo) plays the snapshot's echo; a
+  // PlayStation target plays the PS1 reverb. Without this line an FF5/SD2 import switched to ff7 kept the
   // S-DSP echo and the player disabled the PS1 reverb — the user's "echos in FF7 driver mode".
-  options.snesEchoFromModel = isSnesFamily(targetDriverId);
+  options.snesEchoFromModel = isSdspHardware(targetDriverId);
 }
 
 }  // namespace akseq::ui

@@ -762,6 +762,9 @@ Player::Player(const Sequence& sequence, const PlayerOptions& options) {
   // honest starting state, not "maximum depth".
   std::vector<int> vibratoDepthOfTrack(trackCount, 0);
   std::vector<int> tremoloDepthOfTrack(trackCount, 0);
+  // THE 0xB4 SHAPE IN FORCE per track, so the 0xDD fade knows whether it is the S-DSP software LFO's
+  // per-note fade-in (see `CueKind::SdspVibratoFade`) or the FF7 driver's fade-to-target.
+  std::vector<int> vibratoShapeOfTrack(trackCount, 0);
   std::vector<int> pitchSlideOfTrack(trackCount, 0);
   // WHETHER ANY `0xA4`/`0xC0` CUE HAS EVER DRIVEN THIS TRACK'S RENDER PITCH, and it is a separate fact
   // from `pitchSlideOfTrack` on purpose. The render's bend lives in `Modulation::pitchSlide`, which only
@@ -997,6 +1000,7 @@ Player::Player(const Sequence& sequence, const PlayerOptions& options) {
           Cue cue{at, CueKind::Vibrato, track, e.raw[1], e.raw[2]};
           cue.c = static_cast<std::int32_t>(expires - at);
           cues_.push_back(cue);
+          vibratoShapeOfTrack[t] = e.raw[2];
           break;
         }
         case 0xB5:  // Vibrato depth, on its own
@@ -1105,6 +1109,16 @@ Player::Player(const Sequence& sequence, const PlayerOptions& options) {
           const int length = e.raw[0] == 0 ? 256 : static_cast<int>(e.raw[0]);
           const int target = static_cast<int>(e.raw[1] & 0x7F);
           const bool isTremolo = e.opcode == 0xDE;
+          // THE S-DSP SOFTWARE LFO'S FADE IS A PER-NOTE FADE-IN, not a fade to a target: over
+          // `length` ticks after each note's LFO starts the depth ramps as k*floor(depth/length) and
+          // reaches the set depth at k = length (measured on ActRaiser 13 Satan: depth 120, fade 60).
+          // The bridge therefore emits 0xDD with the S-DSP shape armed and zero in the target field;
+          // it becomes one cue and the render does the ramp. Anything else keeps the stepped fade
+          // below byte-identically.
+          if (!isTremolo && vibratoShapeOfTrack[t] == kSdspSoftwareLfoShape) {
+            cues_.push_back(Cue{frameOf(e.tick), CueKind::SdspVibratoFade, track, length, 0});
+            break;
+          }
           const int start = isTremolo ? tremoloDepthOfTrack[t] : vibratoDepthOfTrack[t];
           const int steps = std::clamp(length, 1, 64);
           for (int s = 1; s <= steps; ++s) {
@@ -1818,7 +1832,20 @@ void Player::applyModulationCue(const Cue& cue) noexcept {
       // rate code and shape to the cycle frequency in Hz: for Shape 6 (loop length 39), it is 6.25 / code Hz;
       // for 2-step flutter shapes (Shape 3/5), rate 3 produces ~40.6 Hz.
       if (cue.b > 0) m.vibratoShape = cue.b;
-      if (cue.a > 0) m.vibratoRateHz = lfoRateHzForCode(cue.a, m.vibratoShape);
+      if (cue.a > 0) {
+        m.vibratoRateHz = lfoRateHzForCode(cue.a, m.vibratoShape);
+        if (m.vibratoShape == kSdspSoftwareLfoShape) {
+          // THE S-DSP SOFTWARE LFO IS TICK-LOCKED, NOT CLOCKED: `rate` counts 1/256 of a phase cycle
+          // per DRIVER TICK, so its frequency depends on the tick length in force at this cue (the
+          // tempo map answers it). Nothing else emits this shape, so no existing path changes.
+          const std::int32_t tick = tickAtFrame(cue.frame);
+          const double tickSeconds =
+              std::max(secondsAtTick(tick + 1) - secondsAtTick(tick),
+                       1.0 / static_cast<double>(sampleRate_));
+          m.vibratoRateHz = static_cast<double>(cue.a) / (256.0 * tickSeconds);
+          m.vibratoTickSeconds = tickSeconds;
+        }
+      }
       m.vibrato = true;
       // The delay is carried in frames and counted from the LAST KEY-ON, not from this cue. See
       // Modulation in player.h for the measurement: the user's recording of a real SPU player shows
@@ -1838,7 +1865,17 @@ void Player::applyModulationCue(const Cue& cue) noexcept {
       break;
     case CueKind::Tremolo:
       if (cue.b > 0) m.tremoloShape = cue.b;
-      if (cue.a > 0) m.tremoloRateHz = lfoRateHzForCode(cue.a, m.tremoloShape);
+      if (cue.a > 0) {
+        m.tremoloRateHz = lfoRateHzForCode(cue.a, m.tremoloShape);
+        if (m.tremoloShape == kSdspSoftwareLfoShape) {
+          // Same tick-locked conversion as the vibrato above (N-SPC $EB's rate operand).
+          const std::int32_t tick = tickAtFrame(cue.frame);
+          const double tickSeconds =
+              std::max(secondsAtTick(tick + 1) - secondsAtTick(tick),
+                       1.0 / static_cast<double>(sampleRate_));
+          m.tremoloRateHz = static_cast<double>(cue.a) / (256.0 * tickSeconds);
+        }
+      }
       m.tremolo = true;
       // Per-note delay, exactly as the vibrato above, and inferred from the identical 0xB8 operand
       // layout rather than from a measurement of its own.
@@ -1849,6 +1886,12 @@ void Player::applyModulationCue(const Cue& cue) noexcept {
       break;
     case CueKind::TremoloOff:
       m.tremolo = false;
+      break;
+    case CueKind::SdspVibratoFade:
+      // THE S-DSP DRIVER'S $F0 FADE-IN (N-SPC): over `length` ticks after every note's LFO start the
+      // depth ramps from 0 to the depth the 0xB5 set, then holds. The render applies it in
+      // `applyModulation`; nothing is stepped at build time.
+      if (cue.a > 0) m.vibratoFadeTicks = cue.a;
       break;
     case CueKind::PanLfo:
       // a is the rate, b is the SHAPE, and there is no delay - 0xBC carries two operands, which the
@@ -1996,8 +2039,21 @@ void Player::applyModulation(std::uint64_t frame) noexcept {
     };
     const double wave =
         vibratoSince >= 0.0 ? lfoWave(lfoForm(m.vibratoShape), m.vibratoRateHz, vibratoSince) : 0.0;
-    const double tremoloWave =
+    double tremoloWave =
         tremoloSince >= 0.0 ? lfoWave(lfoForm(m.tremoloShape), m.tremoloRateHz, tremoloSince) : 0.0;
+    if (m.tremoloShape == kSdspSoftwareLfoShape && tremoloSince >= 0.0) {
+      // THE S-DSP DRIVER'S TRIANGLE for tremolo (the same phase/index law as the vibrato above: the
+      // N-SPC driver's tremolo shares the oscillator). The AMPLITUDE law stays FF7's symmetric
+      // `depth/128` until the S-DSP volume registers are measured - one ACT $EB site and eight SMW
+      // $E5 sites exist, and the capture round measured the RATE only. That residual is named in the
+      // N-SPC LFO audit's report, not hidden.
+      const double phaseValue = std::fmod(tremoloSince * m.tremoloRateHz * 256.0, 256.0);
+      const int phase = static_cast<int>(std::floor(phaseValue)) & 0xFF;
+      int index = (phase << 2) & 0xFF;
+      if ((phase & 0x40) != 0) index ^= 0xFF;
+      const double magnitude = static_cast<double>(index) / 256.0;
+      tremoloWave = (phase & 0x80) != 0 ? -magnitude : magnitude;
+    }
     // The 0xA4 slide DISPLACES the note rather than modulating it, so it applies whether or not a
     // vibrato is armed - which is why this branch no longer tests `m.vibrato` alone. Combined into one
     // ratio so the two compose instead of one overwriting the other.
@@ -2032,6 +2088,43 @@ void Player::applyModulation(std::uint64_t frame) noexcept {
     double semitones = 0.0;
     if (m.vibrato && vibratoSince >= 0.0 && voiceBasePitch_[t] > 0) {
       const int raw = static_cast<int>(m.vibratoDepth);
+      if (m.vibratoShape == kSdspSoftwareLfoShape) {
+        // THE S-DSP DRIVER'S OWN VIBRATO (the N-SPC family), transcribed from the driver in the
+        // snapshot and measured against Mesen (docs/82 section 3; scratch/nspc_audit2/vibrato):
+        //   ticks  = ticks since this note's LFO started (rateHz*256 is driver ticks per second)
+        //   phase  = (phaseZero + rate*ticks) mod 256, phaseZero = (fadeTicks & 1) << 7
+        //   index  = (phase << 2) & 0xFF, inverted when phase bit 6 is set
+        //   offset = (depthEffective * index) >> 8          driver PITCH-WORD units
+        //   sign   = + while phase bit 7 is clear, - after it (a symmetric triangle in CENTS)
+        //   depthEffective = k*floor(depth/fadeLen) while a fade is ramping (k < fadeLen), else the
+        //                    set depth, with depth >= 0xF1 masked to its low nibble
+        // ONE PITCH-WORD UNIT IS 1/256 OF A SEMITONE (the note word's high byte is the key on both
+        // bases), so the excursion is constant in cents across octaves and symmetric about the note -
+        // measured: depth 100 -> 75.6 cents p-p at base registers 1605/2406/4842 alike. FF7's depth
+        // law is pitch-relative and doubles positive offsets, which is exactly what this replaces.
+        const int depthOperand = raw & 0xFF;
+        const int fadeTicks = m.vibratoFadeTicks;
+        const double tickSeconds = m.vibratoTickSeconds > 0.0
+            ? m.vibratoTickSeconds
+            : 1.0 / static_cast<double>(sampleRate_);
+        const int ticks = static_cast<int>(std::floor(std::max(vibratoSince, 0.0) / tickSeconds));
+        int depthEffective = depthOperand;
+        if (fadeTicks > 0) {
+          const int step = depthOperand / fadeTicks;
+          depthEffective = ticks >= fadeTicks ? depthOperand : ticks * step;
+        }
+        if (depthEffective >= 0xF1) depthEffective &= 0x0F;
+        const int phaseZero = (fadeTicks & 1) << 7;
+        const double phaseValue = std::fmod(
+            static_cast<double>(phaseZero) + m.vibratoRateHz * 256.0 * std::max(vibratoSince, 0.0),
+            256.0);
+        const int phase = static_cast<int>(std::floor(phaseValue)) & 0xFF;
+        int index = (phase << 2) & 0xFF;
+        if ((phase & 0x40) != 0) index ^= 0xFF;
+        int offsetWord = (depthEffective * index) >> 8;
+        if ((phase & 0x80) != 0) offsetWord = -offsetWord;
+        semitones = (static_cast<double>(offsetWord) / 256.0) * scale;
+      } else {
       const double d = static_cast<double>(raw & 0x7F);
       const double baseReg = static_cast<double>(voiceBasePitch_[t]);
       const double factor = (raw & 0x80) != 0
@@ -2044,6 +2137,7 @@ void Player::applyModulation(std::uint64_t frame) noexcept {
       // The multiplicative application below multiplies baseReg by 2^(semitones/12); solving for
       // the register ratio the driver writes gives the exact semitone count.
       semitones = 12.0 * std::log2((baseReg + offsetUnits) / baseReg) * scale;
+      }
     }
     const double ratio = std::pow(2.0, semitones / 12.0) * slideRatio * tuningRatio;
     // THE REGISTER WRITE, NOT A CLAMP, FOR AN S-DSP SONG. A native SNES song was written for the S-DSP's
@@ -2629,9 +2723,9 @@ constexpr const char* kCueKindNames[] = {
     "Tremolo",        "TremoloOff",     "VibratoDepth",  "TremoloDepth",  "Reverb",
     "PitchSlide",     "PanLfo",         "PanLfoOff",     "PanLfoDepth",   "Tuning",
     "NoiseOn",        "NoiseOff",       "PitchModOn",    "PitchModOff",   "NoiseClock",
-    "ReservedVoices",
+    "ReservedVoices", "SdspVibratoFade",
 };
-static_assert(std::size(kCueKindNames) == 32,
+static_assert(std::size(kCueKindNames) == 33,
               "the CueKind enum grew or shrank: add the name here in enum order");
 }  // namespace
 
@@ -3642,6 +3736,7 @@ void Player::apply(const Cue& cue) noexcept {
     case CueKind::PanLfo:
     case CueKind::PanLfoOff:
     case CueKind::PanLfoDepth:
+    case CueKind::SdspVibratoFade:
     case CueKind::Tuning:
     case CueKind::Reverb:
       applyModulationCue(cue);
@@ -3919,6 +4014,7 @@ void Player::resetToFrame(std::uint64_t frame) noexcept {
       case CueKind::PanLfo:
       case CueKind::PanLfoOff:
       case CueKind::PanLfoDepth:
+      case CueKind::SdspVibratoFade:
       case CueKind::Tuning:
       case CueKind::Reverb:
         applyModulationCue(cue);

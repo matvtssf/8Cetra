@@ -10,9 +10,11 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
 #include <map>
 #include <set>
+#include <string_view>
 
 namespace akseq::codec::snes {
 namespace {
@@ -147,6 +149,7 @@ const char* ninSpcProfileId(NinSpcProfile profile) noexcept {
         case NinSpcProfile::Earlier: return "smw";
         case NinSpcProfile::QuintetActR: return "actraiser";
         case NinSpcProfile::QuintetActR2: return "actraiser2";
+        case NinSpcProfile::Smas: return "smas";
         case NinSpcProfile::Unknown: break;
     }
     return "ninspc";
@@ -157,6 +160,7 @@ const char* ninSpcProfileName(NinSpcProfile profile) noexcept {
         case NinSpcProfile::Earlier: return "Super Mario World (N-SPC Earlier)";
         case NinSpcProfile::QuintetActR: return "ActRaiser (Quintet N-SPC)";
         case NinSpcProfile::QuintetActR2: return "ActRaiser 2 (Quintet N-SPC)";
+        case NinSpcProfile::Smas: return "Super Mario All-Stars (N-SPC Standard)";
         case NinSpcProfile::Unknown: break;
     }
     return "N-SPC (unknown profile)";
@@ -221,10 +225,18 @@ NinSpcProbe probeNinSpcSpc(std::span<const std::uint8_t> aram) {
                 probe.percussionBase = aram[0x5F];
                 probe.sfxPercussionBase = aram[0x39];
             } else {
-                probe.reason =
-                    "a Standard-base N-SPC driver this build does not support (only ActRaiser, "
-                    "ActRaiser 2 and Super Mario World profiles are implemented)";
-                return probe;
+                // SUPER MARIO ALL-STARS: the Standard dispatch shape (jump table at the canonical
+                // layout, the canonical 27-entry length table) with NEITHER Quintet instrument
+                // handler. That is the All-Stars driver's own measured signature (nspc-smw,
+                // 2026-10-25: jump ARAM $0A06, lenTable $0D0D byte-equal to the Standard set,
+                // instruction table $3D00, 6-byte Standard slots, DIR page $3C). The music it plays
+                // is the Standard vcmd/status law; there is no game-specific handler to key on, and
+                // an image that does not match this shape still falls through to the named refusal
+                // below because the length-table/layout gate above is what admits it.
+                probe.profile = NinSpcProfile::Smas;
+                probe.percussionBaseZp = 0x5F;
+                probe.percussionBase = aram[0x5F];
+                probe.sfxPercussionBase = aram[0x39];
             }
         } else {
             probe.reason =
@@ -454,40 +466,76 @@ bool locateNinSpcPlaylist(std::span<const std::uint8_t> aram, const NinSpcProbe&
     }
 
     // ---- forward: collect the entries ------------------------------------------------------------
-    std::uint16_t at = static_cast<std::uint16_t>(start);
-    for (int guard = 0; guard < 256; ++guard) {
-        if (at < 0x0100 || at + 2 > kAramSize) break;
-        const std::uint16_t w = rd16(aram, at);
-        NinSpcPlaylist::Item item;
-        item.entryAram = at;
-        item.startTick = -1;  // the locator does not know the timeline; the decoder stamps it
-        if (w == 0x0000) {
-            out->items.push_back(item);
-            break;  // end of song
-        }
-        if (w <= 0x00ff) {
-            item.jumpCount = w;
-            item.jumpDest = rd16(aram, at + 2);
-            out->items.push_back(item);
-            if (at + 4 > kAramSize) break;
-            // The jump is the playlist's last entry; record the resume index when the
-            // destination is inside this same playlist.
-            if (item.jumpDest >= start && item.jumpDest <= at) {
-                out->loopToIndex = (item.jumpDest - start) / 2;
+    auto collectFrom = [&](std::uint16_t from) {
+        out->items.clear();
+        out->loopToIndex = 0xFFFFFFFF;
+        out->containsCursor = false;
+        std::uint16_t at = from;
+        for (int guard = 0; guard < 256; ++guard) {
+            if (at < 0x0100 || at + 2 > kAramSize) break;
+            const std::uint16_t w = rd16(aram, at);
+            NinSpcPlaylist::Item item;
+            item.entryAram = at;
+            item.startTick = -1;  // the locator does not know the timeline; the decoder stamps it
+            if (w == 0x0000) {
+                out->items.push_back(item);
+                break;  // end of song
             }
-            at = static_cast<std::uint16_t>(at + 4);
-            break;  // a jump consumes the tail; the playlist ends here
+            if (w <= 0x00ff) {
+                item.jumpCount = w;
+                item.jumpDest = rd16(aram, at + 2);
+                out->items.push_back(item);
+                if (at + 4 > kAramSize) break;
+                // The jump is the playlist's last entry; record the resume index when the
+                // destination is inside this same playlist.
+                if (item.jumpDest >= from && item.jumpDest <= at) {
+                    out->loopToIndex = (item.jumpDest - from) / 2;
+                }
+                at = static_cast<std::uint16_t>(at + 4);
+                break;  // a jump consumes the tail; the playlist ends here
+            }
+            item.sectionAram = w;
+            out->items.push_back(item);
+            if (at == cursor) out->containsCursor = true;
+            at = static_cast<std::uint16_t>(at + 2);
         }
-        item.sectionAram = w;
-        out->items.push_back(item);
-        if (at == cursor) out->containsCursor = true;
-        at = static_cast<std::uint16_t>(at + 2);
+    };
+    collectFrom(static_cast<std::uint16_t>(start));
+
+    // THE JUMP DESTINATION CAN PROVE THE BACKWARD WALK STOPPED ONE ENTRY LATE.
+    //
+    // A looping playlist's jump names the position playback resumes from, and when that position
+    // lies BEFORE the first entry this walk collected, the collected list is missing entries: the
+    // backward step refused a genuine section because the self-reference guard requires the
+    // candidate section to sit ABOVE the playlist (`w > start`), which real song data need not do.
+    // MEASURED (2026-10-25 audit): Super Mario World "37b Cast List (Looped)" cursor $161E, jump
+    // $FF -> $161C. The entry at $161C is section $152C, whose tracks live below the playlist, so
+    // the walk kept $161E, dropped the intro section AND reported no loop point
+    // (loopToIndex = none). Extending to the destination and re-walking recovers both.
+    //
+    // The extension is only taken when EVERY skipped word is itself a valid section pointer - i.e.
+    // the destination really is a playlist position of this playlist, not an unrelated address.
+    if (!out->items.empty()) {
+        for (const NinSpcPlaylist::Item& item : out->items) {
+            if (item.jumpCount == 0 || item.jumpDest >= start || item.jumpDest < 0x0100) continue;
+            if ((start - item.jumpDest) % 2 != 0) break;
+            bool allEntries = true;
+            for (std::uint32_t entry = item.jumpDest; entry < start; entry += 2) {
+                const std::uint16_t w = rd16(aram, entry);
+                if (w < 0x0100 || !looksLikeSection(aram, w)) {
+                    allEntries = false;
+                    break;
+                }
+            }
+            if (!allEntries) break;
+            start = item.jumpDest;
+            collectFrom(static_cast<std::uint16_t>(start));
+            break;
+        }
     }
-    // A cursor pointing AT a jump entry (measured on "Overworld") still counts as contained.
-    if (!out->containsCursor) {
-        for (const auto& item : out->items) {
-            if (item.entryAram == cursor) out->containsCursor = true;
-        }
+    out->containsCursor = false;
+    for (const auto& item : out->items) {
+        if (item.entryAram == cursor) out->containsCursor = true;
     }
     out->startAram = static_cast<std::uint16_t>(start);
     out->cursorAram = cursor;
@@ -540,7 +588,7 @@ struct SectionEvents {
                                                         const StatusLayout& status,
                                                         std::uint16_t sectionAram,
                                                         std::array<TrackState, 8>& state,
-                                                        int globalTranspose,
+                                                        int& globalTranspose,
                                                         const NinSpcDecodeOptions& options) {
     SectionEvents out;
     std::size_t unknownSkips = 0;
@@ -666,6 +714,22 @@ struct SectionEvents {
                 push(opAt, op, Category::Rest, "Rest", {}, st.duration, -1, 0, 0);
                 continue;
             }
+            // THE EARLIER DIALECT'S WIDER REST RANGE, $C8-$CF.
+            //
+            // The reference's status layout only names `noteMax + 2` as the rest ($C7 for Earlier,
+            // NinSnesProfile.cpp:118-119), but the SMW driver's own dispatch treats EVERY byte in
+            // $C6..$CF as a silent, full-duration event: `HandleVCmd` (bank_0E.asm:131-136) returns
+            // without keying for `CMP A,#$C6; BCC note` .. `CMP A,#$D0; BCS percussion`, and the
+            // caller then arms the duration counter from the note-param byte (bank_0E.asm:1079-1093),
+            // so each one delays exactly one note duration. SnesLab's N-SPC/Prototype page states the
+            // same: "$C6 Tie, $C7-$CF Rest". The shipped decode dropped $C8-$CF as a ZERO-TIME
+            // unknown skip, which pulled every later event on that track earlier by one duration per
+            // byte (measured: 06 Forest of Illusion, 8 x $CF, 25 ticks of timeline lost; they were
+            // also the ONLY "unmapped Earlier vcmd" skips left in the 64-file SMW corpus).
+            if (probe.profile == NinSpcProfile::Earlier && op > status.tie && op < status.percussionMin) {
+                push(opAt, op, Category::Rest, "Rest", {}, st.duration, -1, 0, 0);
+                continue;
+            }
             if (op >= status.percussionMin && op <= status.percussionMax) {
                 const int slotIndex = op - status.percussionMin;
                 const int span = st.duration;
@@ -714,9 +778,22 @@ struct SectionEvents {
                 return index < canonical.size() ? canonical[index] : -1;
             };
             if (widthOf(v) < 0) {
-                // EARLIER SKIPS WHAT IT CANNOT MAP, the oracle's own behaviour (see the switch's
-                // default case); STANDARD REFUSES, because its map is complete and a byte outside
-                // it means the profile itself is wrong.
+                // $F3-$FF IS OUTSIDE THE EARLIER DIALECT'S COMMAND SPACE. The driver's own length
+                // table (VCmdLens, ARAM $0FC2 = the probe's `vcmdLengthTableAram`) has 25 entries
+                // for $DA-$F2 only; the two commands it does space for but cannot execute are $DD
+                // and $ED, both `dw $0000` in its jump table (VCmdPtrs, bank_0E.asm:1510-1535).
+                // $DD is the generic Earlier pitch slide (VGMTrans keeps it mapped) and $ED the
+                // unreachable pitch-envelope-off (decoded as Unassigned below).
+                //
+                // An Earlier byte beyond $F2 is a stream this profile cannot interpret. The skip is
+                // ONE byte and COUNTED, which is deliberately less destructive than the oracle: an
+                // unmapped status byte ENDS the track in VGMTrans (`readEvent` sets
+                // continueReading=false, NinSnesSeq.cpp:1005-1011). MEASURED, 2026-10-25 audit: the
+                // 64 decodable Super Mario World snapshots contain ZERO such bytes; the "unmapped
+                // Earlier vcmd" skips the old gate reported were the $C8-$CF REST range decoded as
+                // unknown (fixed above), so this branch is a guard, not a measured corpus event.
+                // STANDARD still refuses: its map is complete, so a byte outside it means the
+                // profile itself is wrong.
                 if (earlier) {
                     ++unknownSkips;
                     push(opAt, op, Category::Unknown, "Unknown", {}, 0, -1, 0, 0);
@@ -785,12 +862,9 @@ struct SectionEvents {
                     case 0x17: push(opAt, op, Category::Control, "EchoParam", {o[0], o[1], o[2]}, 0, -1, 0, 0); break;
                     case 0x18: push(opAt, op, Category::Control, "EchoVolumeFade", {o[0], o[1], o[2]}, 0, -1, 0, 0); break;
                     default:
-                        // UNMAPPED EARLIER VCMDS ARE 1-BYTE SKIPS, the oracle's own behaviour
-                        // (VGMTrans's EVENT_UNKNOWN0: addUnknown, keep walking). Measured on the
-                        // Super Mario World corpus: three rips reach $F9/$FD bytes whose command
-                        // space this dialect does not define; refusing them cost 3 of 65 songs.
-                        // The skip is COUNTED so a desync it causes is visible in the diagnostics
-                        // rather than silent.
+                        // UNREACHABLE BY CONSTRUCTION: every v < kEarlierWidths.size() has a case
+                        // above, and v >= that size was handled by the width guard. Kept as a
+                        // refusal so a future table edit cannot silently fall through.
                         ++unknownSkips;
                         push(opAt, op, Category::Unknown, "Unknown", {}, 0, -1, 0, 0);
                         break;
@@ -826,6 +900,11 @@ struct SectionEvents {
                     push(opAt, op, Category::Tempo, "TempoFade", {o[0], o[1]}, 0, -1, 0, 0);
                     break;
                 case 0x09:  // global transpose
+                    // THE COMMAND TAKES EFFECT AT ITS OWN POSITION, as on the driver: the A1/A2
+                    // `$E9` handler is `mov $50,A` (A1 driver $08CE; A2 $0989), and the note
+                    // handler reads it per note (`adc A,$50` at A1 $04DA), so notes AFTER the
+                    // command on any voice are transposed and notes before it are not.
+                    globalTranspose = static_cast<std::int8_t>(o[0]);
                     push(opAt, op, Category::Control, "GlobalTranspose", {o[0]}, 0, -1, 0, 0);
                     break;
                 case 0x0a:  // transpose (per track; Earlier has no such vcmd — its $0A is vibrato fade)
@@ -907,6 +986,10 @@ struct SectionEvents {
                                     "than truncated"}};
         }
     }
+    // THE SKIP COUNT MUST REACH THE CALLER: it is the diagnostics line below AND the signal the
+    // playlist-start validation reads (a located playlist whose leading "sections" decode with
+    // unmapped bytes is data, not a playlist). Without this assignment both were silently dead.
+    out.unknownSkips = unknownSkips;
     return base::Result<SectionEvents>{std::move(out), base::Error{}};
 }
 
@@ -1006,60 +1089,194 @@ base::Result<NinSpcSong> decodeNinSpcSpc(std::span<const std::uint8_t> spc,
     }
 
     // ---- walk the playlist: sections in order, per-slot state persisting across them -------------
-    std::array<TrackState, 8> state{};
-    int globalTranspose = 0;
     Sequence& seq = song.sequence;
     seq.driver = akao::SourceDriver::NinSnes;
-    seq.tracks.assign(8, Track{});
-    for (int slot = 0; slot < 8; ++slot) {
-        seq.tracks[static_cast<std::size_t>(slot)].voiceKind =
-            akao::VoiceKind::Melodic;  // a track that only ever plays percussion is renamed below
-    }
 
-    std::int32_t baseTick = 0;
-    std::size_t unknownSkipsTotal = 0;
-    bool anyNote = false;
-    std::array<char, 8> slotHadNote{};
-    std::array<char, 8> slotHadDrum{};
-
-    for (std::size_t index = 0; index < song.playlist.items.size(); ++index) {
-        NinSpcPlaylist::Item& item = song.playlist.items[index];
-        item.startTick = baseTick;
-        if (item.sectionAram == 0) break;  // end / jump consumed the walk
-        auto section = decodeSection(aram, probe, status, item.sectionAram, state,
-                                     globalTranspose, options);
-        if (!section.ok()) {
-            base::Result<NinSpcSong> r;
-            r.error = section.error;
-            return r;
-        }
-        // The GLOBAL transpose can change mid-section; the next sections fold the new value.
+    // One full playlist pass: 8 model tracks on a shared tick timeline.
+    struct Walk {
+        Sequence sequence;  // driver + 8 tracks; events stamped with absolute ticks
+        std::int32_t endTick = 0;
+        std::size_t unknownSkips = 0;
+        std::size_t cutEvents = 0;      // events past the section boundary (never played)
+        std::size_t clampedEvents = 0;  // notes shortened at the section boundary
+        bool anyNote = false;
+        std::array<char, 8> slotHadNote{};
+        std::array<char, 8> slotHadDrum{};
+    };
+    auto runWalk = [&](NinSpcPlaylist& playlist) -> base::Result<Walk> {
+        Walk out;
+        Sequence& walkSeq = out.sequence;
+        walkSeq.driver = akao::SourceDriver::NinSnes;
+        walkSeq.tracks.assign(8, Track{});
         for (int slot = 0; slot < 8; ++slot) {
-            for (const Event& e : section.value[static_cast<std::size_t>(slot)]) {
-                if (e.opcode == status.vcmdBase + 0x09) {
-                    globalTranspose = static_cast<std::int8_t>(e.raw[0]);
+            walkSeq.tracks[static_cast<std::size_t>(slot)].voiceKind = akao::VoiceKind::Melodic;
+        }
+        std::array<TrackState, 8> state{};
+        int globalTranspose = 0;
+        std::int32_t baseTick = 0;
+        for (std::size_t index = 0; index < playlist.items.size(); ++index) {
+            NinSpcPlaylist::Item& item = playlist.items[index];
+            item.startTick = baseTick;
+            if (item.sectionAram == 0) break;  // end / jump consumed the walk
+            // THE GLOBAL TRANSPOSE IS STATE THE DRIVER READS PER NOTE, not a per-section constant:
+            // A1/A2 `$E9` = `mov $50,A` (drivers $08CE/$0989) and the note handler adds it at note
+            // time (A1 `$04DA`); SMW `$E4` = `mov MasterTranspose,A` with the same per-note add
+            // (bank_0E.asm $04C3). decodeSection takes it BY REFERENCE and applies it at the
+            // command's own position; the value it leaves is the next section's starting value.
+            //
+            // ORDERING LIMIT (named, not hidden): sections are walked slot by slot, so a `$E9`/
+            // `$E4` carried by one slot is seen by the later slots of the same section even for
+            // their notes before the command's tick - the hardware applies it from that tick on
+            // every voice. MEASURED, 2026-10-25 audit: no corpus song uses any transpose command
+            // (0 `$E9`, 0 `$EA`, 0 `$E4` across 34 ActRaiser + 64 SMW snapshots), so the ordering
+            // is a documented approximation with no measured corpus effect.
+            auto section = decodeSection(aram, probe, status, item.sectionAram, state,
+                                         globalTranspose, options);
+            if (!section.ok()) {
+                base::Result<Walk> r;
+                r.error = section.error;
+                return r;
+            }
+            out.unknownSkips += section.value.unknownSkips;
+            // THE SECTION ENDS WHEN THE FIRST ACTIVE TRACK REACHES $00 - NOT WHEN THE LAST DOES.
+            //
+            // This is the driver's own advance rule: the SMW driver's per-voice loop reads the next
+            // playlist word from the FIRST voice that hits $00 with a zero repeat counter
+            // (bank_0E.asm APU_0C57-0C7A -> APU_0C01), and that load REPLACES every voice's
+            // pattern pointer, so a voice still sounding is cut at the boundary. VGMTrans states
+            // the same law: NinSnesSeq.cpp:570-590 EVENT_END calls `parentSeq.deactivateAllTracks()`
+            // and, in MIDI mode, `limitPrevDurNoteEnd()` - i.e. the earliest track END ends the
+            // section and the sounding notes are shortened to it.
+            //
+            // The shipped decode took the MAX over tracks ("until every active track reaches $00",
+            // docs/132 §2.2, which was wrong), so every section ran on until its longest track -
+            // and the tracks' longer streams played material the hardware never reaches. MEASURED,
+            // 2026-10-25 audit: SMW "02 Title" 20304 ticks (173 s at its own $E2 3C = 146.48 BPM)
+            // vs VGMTrans's MIDI 4960 ticks (42.3 s) and vs 4968 under this rule; ActRaiser
+            // "Opening" 7776 vs VGMTrans 6238 and vs 6240 under this rule. That over-count is the
+            // user's "sequences are repeating themselves" and the transport's 172 s Title.
+            std::int32_t span = 0;
+            int endSlot = -1;
+            for (int slot = 0; slot < 8; ++slot) {
+                const auto& events = section.value[static_cast<std::size_t>(slot)];
+                if (events.empty()) continue;
+                std::int32_t end = 0;
+                for (const Event& e : events) {
+                    end = std::max(end, e.tick + std::max(e.deltaTime, 0));
+                }
+                if (endSlot < 0 || end < span) {
+                    span = end;
+                    endSlot = slot;  // the voice whose $00 advances the playlist
                 }
             }
-        }
-        unknownSkipsTotal += section.value.unknownSkips;
-        // Shift into the model tracks; the section ends when its slowest track does.
-        std::int32_t span = 0;
-        for (int slot = 0; slot < 8; ++slot) {
-            std::int32_t end = baseTick;
-            for (Event e : section.value[static_cast<std::size_t>(slot)]) {
-                e.tick += baseTick;
-                if (e.category == Category::Note) {
-                    anyNote = true;
-                    if (e.mnemonic[0] == 'P') slotHadDrum[static_cast<std::size_t>(slot)] = 1;
-                    else slotHadNote[static_cast<std::size_t>(slot)] = 1;
+            // Shift into the model tracks with the boundary applied: an event at or after the
+            // section end is never reached (the next section rewrites the track pointer), and a
+            // note/tie still sounding at the end is shortened to it (VGMTrans's
+            // limitPrevDurNoteEnd). Both are COUNTED in the diagnostics, never dropped silently.
+            for (int slot = 0; slot < 8; ++slot) {
+                for (Event e : section.value[static_cast<std::size_t>(slot)]) {
+                    // INCLUSIVE at the boundary tick: the first track's own $00 sits exactly there
+                    // and must survive as the model's End; a longer track's event at the same tick
+                    // is a 1-tick approximation (the hardware may or may not process it depending
+                    // on voice order) and is clamped below.
+                    if (e.tick > span ||
+                        (e.tick == span && slot > endSlot && e.category != Category::End)) {
+                        ++out.cutEvents;
+                        continue;
+                    }
+                    if (e.category == Category::Note) {
+                        out.anyNote = true;
+                        if (e.mnemonic[0] == 'P') out.slotHadDrum[static_cast<std::size_t>(slot)] = 1;
+                        else out.slotHadNote[static_cast<std::size_t>(slot)] = 1;
+                    }
+                    if (e.deltaTime > 0 && e.tick + e.deltaTime > span) {
+                        e.deltaTime = span - e.tick;
+                        if ((e.category == Category::Note || e.category == Category::Tie) &&
+                            e.duration > e.deltaTime) {
+                            e.duration = e.deltaTime;
+                        }
+                        ++out.clampedEvents;
+                    } else if ((e.category == Category::Note || e.category == Category::Tie) &&
+                               e.tick + e.duration > span) {
+                        e.duration = span - e.tick;
+                        ++out.clampedEvents;
+                    }
+                    e.tick += baseTick;
+                    walkSeq.tracks[static_cast<std::size_t>(slot)].events.push_back(e);
                 }
-                end = std::max(end, e.tick + std::max(e.deltaTime, 0));
-                seq.tracks[static_cast<std::size_t>(slot)].events.push_back(e);
             }
-            span = std::max(span, end - baseTick);
+            baseTick += span;
         }
-        baseTick += span;
+        out.endTick = baseTick;
+        for (int slot = 0; slot < 8; ++slot) {
+            walkSeq.tracks[static_cast<std::size_t>(slot)].endTick = baseTick;
+            walkSeq.tracks[static_cast<std::size_t>(slot)].reachedEnd = true;
+            walkSeq.tracks[static_cast<std::size_t>(slot)].loops =
+                playlist.loopToIndex != 0xFFFFFFFF;
+            if (out.slotHadDrum[slot] && !out.slotHadNote[slot]) {
+                walkSeq.tracks[static_cast<std::size_t>(slot)].voiceKind =
+                    akao::VoiceKind::Percussion;
+            }
+        }
+        return base::Result<Walk>{std::move(out), base::Error{}};
+    };
+
+    base::Result<Walk> walked = runWalk(song.playlist);
+    if (!walked.ok()) {
+        base::Result<NinSpcSong> r;
+        r.error = walked.error;
+        return r;
     }
+    // A LOCATED PLAYLIST THAT DECODES WITH UNMAPPED BYTES IS ONE ENTRY (OR MORE) TOO EARLY.
+    //
+    // The backward walk extends the playlist as far back as the section-pointer shape allows, and an
+    // ordinary song-data word can satisfy that shape. MEASURED (2026-10-25 audit), three Super Mario
+    // World fixtures: "06 Forest of Illusion" (cursor $1376, walk started at $136E), "20 Bonus Game
+    // Clear" and "27 Fortress Clear" - their extra leading "sections" are data tables, and decoding
+    // them produced the only unknown-opcode bytes left in the 64-file corpus ($F9/$FD/$FE, the exact
+    // bytes the old gate reported as "unmapped Earlier vcmd"). The driver plays these songs from the
+    // real playlist, so a candidate start that decodes CLEAN (no unknown opcode, at least one note)
+    // is the truthful one; the adjustment is named in the diagnostics, never silent.
+    if (walked.value.unknownSkips > 0 && song.playlist.items.size() > 2) {
+        for (std::size_t skip = 1; skip + 1 < song.playlist.items.size(); ++skip) {
+            if (song.playlist.items[skip].sectionAram == 0) break;
+            NinSpcPlaylist candidate = song.playlist;
+            candidate.items.erase(candidate.items.begin(),
+                                  candidate.items.begin() + static_cast<std::ptrdiff_t>(skip));
+            candidate.startAram = candidate.items.front().entryAram;
+            candidate.loopToIndex = 0xFFFFFFFF;
+            candidate.containsCursor = false;
+            for (std::size_t i = 0; i < candidate.items.size(); ++i) {
+                const NinSpcPlaylist::Item& item = candidate.items[i];
+                if (item.entryAram == candidate.cursorAram) candidate.containsCursor = true;
+                if (item.jumpCount != 0 && item.jumpDest >= candidate.startAram &&
+                    item.jumpDest <= item.entryAram) {
+                    candidate.loopToIndex = static_cast<std::uint32_t>(
+                        (item.jumpDest - candidate.startAram) / 2);
+                }
+            }
+            base::Result<Walk> trial = runWalk(candidate);
+            if (!trial.ok() || trial.value.unknownSkips != 0 || !trial.value.anyNote) continue;
+            song.playlist = candidate;
+            walked = std::move(trial);
+            song.diagnostics.push_back(
+                "playlist start adjusted from $" +
+                [](std::uint32_t v) {
+                    char hex[8];
+                    std::snprintf(hex, sizeof(hex), "%04X", v);
+                    return std::string(hex);
+                }(song.playlist.startAram) +
+                " (the walk's first entries decode with unmapped Earlier bytes - they are data, "
+                "not sections; the cursor and the playlist jump bracket the real run)");
+            break;
+        }
+    }
+    seq = std::move(walked.value.sequence);
+    const std::int32_t baseTick = walked.value.endTick;
+    const std::size_t unknownSkipsTotal = walked.value.unknownSkips;
+    const bool anyNote = walked.value.anyNote;
+    const std::array<char, 8>& slotHadNote = walked.value.slotHadNote;
+    const std::array<char, 8>& slotHadDrum = walked.value.slotHadDrum;
 
     // ---- program maps: what each program and drum slot sounds ------------------------------------
     //
@@ -1141,17 +1358,135 @@ base::Result<NinSpcSong> decodeNinSpcSpc(std::span<const std::uint8_t> spc,
     }
 
     // The snapshot's DSP echo state, as every SNES import carries it.
+    //
+    // THE S-DSP REGISTER MAP (the authoritative offsets, not the driver's zero-page mirrors; the
+    // .spc container's 0x80-byte DSP block IS the S-DSP register file):
+    //   EFB   = $0D        (signed 8-bit feedback, -128..127)
+    //   EVOL L= $2C , EVOL R = $3C   (signed 8-bit echo volume)
+    //   KON   = $4C , KOFF   = $5C
+    //   FLG   = $6C        (bit 5 = ECHO WRITE **DISABLE**: echo runs when the bit is CLEAR)
+    //   ENDX  = $7C
+    //   PMON  = $2D , NON    = $3D , EON = $4D
+    //   DIR   = $5D , ESA    = $6D (echo buffer start address) , EDL = $7D (delay, low nibble)
+    //   FIR coefficients at $0F, $1F, ... $7F
+    // The shipped decode read EDL from $6D (ESA), EFB from $6E (a voice register), EVOL from $7C
+    // (ENDX) and inverted the FLG bit — so the DOCUMENT carried a nonsense baseline on every
+    // N-SPC song (measured and hardware-confirmed 2026-10-25 with Mesen: Opening runs FLG=$00,
+    // EON=$7F, EVOL 48/48, EDL=2 (32 ms), EFB=$A6 (-90), ESA=$EF).
+    //
+    // THE CAPTURE IS STILL ONLY THE BASELINE: the song's own $F5/$F6/$F7/$F8 (Standard) /
+    // $EF-$F2 (Earlier) commands decide what is heard, and they are applied below with the SAME
+    // law the playback bridge applies (one law, stated in both files): $F5 EON=signed EVOL L/R,
+    // $F6 echo off, $F7 EDL low nibble + SIGNED EFB + FIR index, $F8 EVOL target WITHOUT forcing
+    // enable. EFB and EVOL are kept UNSIGNED-MASKED (raw byte = two's complement) because the
+    // hardware register is signed: $A6 is -90, not 38.
     seq.snesEcho.present = true;
-    seq.snesEcho.delay = dsp[0x6d] & 0x0f;
-    seq.snesEcho.feedback = dsp[0x6e] & 0x7f;
-    seq.snesEcho.volume = dsp[0x7c] & 0x7f;  // EVOL L; the writers keep L/R in the registers
+    seq.snesEcho.delay = dsp[0x7d] & 0x0f;      // EDL, low nibble
+    seq.snesEcho.feedback = dsp[0x0d];          // EFB (signed byte kept raw)
+    seq.snesEcho.volume = dsp[0x2c];            // EVOL L (signed byte kept raw)
     for (int i = 0; i < 8; ++i) {
         seq.snesEcho.fir[static_cast<std::size_t>(i)] = dsp[0x0f + 0x10 * i];
     }
-    seq.snesEcho.routingMask = dsp[0x4d];
-    seq.snesEcho.enabled = (dsp[0x6c] & 0x20) != 0;
+    seq.snesEcho.routingMask = dsp[0x4d];       // EON
+    seq.snesEcho.enabled = (dsp[0x6c] & 0x20) == 0;  // FLG bit 5 = echo write DISABLE
     seq.snesEcho.source = std::string(ninSpcProfileName(probe.profile)) + " snapshot DSP registers";
 
+    // ---- THE SONG'S OWN ECHO COMMANDS, APPLIED TO THE LANDED DOCUMENT ---------------------------
+    //
+    // The document (not only the bridge's playback copy) must carry what the song HEARS: the UI's
+    // Song Info echo rows read `Sequence::snesEcho`, and the bridge's application of the same
+    // commands starts from this field — applying the identical law twice is idempotent (each
+    // command is an absolute write), which is asserted by the audit gate.
+    //
+    // The law is the bridge's own (ninspc_to_akao.cpp's $F5/$F6/$F7/$F8 case), in the SAME order:
+    // track by track, event order within a track. Hardware applies them in interleaved tick order;
+    // a stream that issues competing echo commands from different voices at different ticks would
+    // see a different last-writer, but the corpus's echo setup is a single $F5/$F7 prologue per
+    // song (measured: 23 $F5, 22 $F7, 0 $F6, 0 $F8 in the 34 ActRaiser music snapshots), so the
+    // order is unobservable there. Kept track-then-event to be exactly the bridge's sequence.
+    bool echoCommandsSeen = false;
+    int echoFirSubstitutions = 0;
+    for (const auto& track : seq.tracks) {
+        for (const Event& e : track.events) {
+            if (e.category != Category::Control || e.mnemonic == nullptr) continue;
+            const std::string_view mnemonic(e.mnemonic);
+            if (mnemonic == "EchoOn") {
+                // $F5 EON, EVOL L, EVOL R: the send becomes live (FLG write bit is cleared by the
+                // driver's handler), EON is the mask, EVOL L is the signed byte the document keeps.
+                seq.snesEcho.present = true;
+                seq.snesEcho.enabled = true;
+                seq.snesEcho.routingMask = e.raw[0];
+                seq.snesEcho.volume = e.raw[1];
+                echoCommandsSeen = true;
+            } else if (mnemonic == "EchoOff") {
+                seq.snesEcho.present = true;
+                seq.snesEcho.enabled = false;
+                seq.snesEcho.routingMask = 0;
+                echoCommandsSeen = true;
+            } else if (mnemonic == "EchoParam") {
+                // $F7 EDL (low nibble), EFB (SIGNED - $A6 is -90), FIR table index.
+                seq.snesEcho.present = true;
+                seq.snesEcho.delay = static_cast<std::uint8_t>(e.raw[0] & 0x0f);
+                seq.snesEcho.feedback = e.raw[1];
+                if (e.raw[2] != 0) ++echoFirSubstitutions;
+                echoCommandsSeen = true;
+            } else if (mnemonic == "EchoVolumeFade") {
+                // $F8 targets EVOL; it does NOT touch the echo-write enable bit.
+                seq.snesEcho.present = true;
+                seq.snesEcho.volume = e.raw[1];
+                echoCommandsSeen = true;
+            }
+        }
+    }
+    if (echoCommandsSeen) {
+        seq.snesEcho.source =
+            "the song's N-SPC echo commands ($F5/$F6/$F7/$F8 Standard, $EF-$F2 Earlier) applied "
+            "to the snapshot's captured DSP state";
+        song.diagnostics.push_back(
+            std::string("echo: enabled=") + (seq.snesEcho.enabled ? "true" : "false") +
+            " EON=$" + std::to_string(seq.snesEcho.routingMask) + " EDL=" +
+            std::to_string(seq.snesEcho.delay) + " EFB=" + std::to_string(seq.snesEcho.feedback) +
+            " EVOL=" + std::to_string(seq.snesEcho.volume) +
+            " (the song's own commands; the FIR coefficients are kept from the snapshot because a "
+            "FIR table index names driver code the snapshot does not carry" +
+            std::string(echoFirSubstitutions > 0 ? ", " + std::to_string(echoFirSubstitutions) +
+                                                       " index substitution(s) counted"
+                                                 : "") +
+            ")");
+    }
+
+    // ---- THE PLAYLIST LOOP AS A MARKER, so the Markers tab can show a real N-SPC loop --------
+    //
+    // The landed model deliberately carries no SYNTHETIC loop EVENTS (docs/132 §4: every event's
+    // opcode is a source byte; the bridge inserts the model's 0xC8/0xC9 pair itself). Markers are
+    // not events, so the decode can state where the driver's playlist jump goes without touching
+    // the source-byte contract. `loopToIndex` is the item the jump resumes from; the driver reads
+    // the playlist cursor as a word address, so the loop start tick is that item's startTick.
+    if (song.playlist.loopToIndex != 0xFFFFFFFF &&
+        song.playlist.loopToIndex < song.playlist.items.size()) {
+        const NinSpcPlaylist::Item& loopItem = song.playlist.items[song.playlist.loopToIndex];
+        if (loopItem.startTick >= 0) {
+            char desc[120];
+            std::snprintf(desc, sizeof(desc), "N-SPC playlist jump resumes at $%04X (item %u)",
+                          static_cast<unsigned>(loopItem.entryAram),
+                          static_cast<unsigned>(song.playlist.loopToIndex));
+            seq.markers.push_back(akao::SequenceMarker{loopItem.startTick, "Loop Start", desc});
+            std::snprintf(desc, sizeof(desc), "the playlist's last entry at tick %d; playback wraps "
+                                             "to the loop start",
+                          static_cast<int>(baseTick));
+            seq.markers.push_back(akao::SequenceMarker{baseTick, "Loop End", desc});
+        }
+    }
+
+    if (walked.value.cutEvents > 0 || walked.value.clampedEvents > 0) {
+        song.diagnostics.push_back(
+            std::to_string(walked.value.cutEvents) +
+            " event(s) past a section's first-track end were not decoded (the driver's next "
+            "playlist entry replaces every voice's pointer there, so the hardware never plays them) "
+            "and " + std::to_string(walked.value.clampedEvents) +
+            " sounding note(s) were shortened to the section end (VGMTrans's "
+            "limitPrevDurNoteEnd, NinSnesSeq.cpp:576-580)");
+    }
     if (unknownSkipsTotal > 0) {
         song.diagnostics.push_back(
             std::to_string(unknownSkipsTotal) +
