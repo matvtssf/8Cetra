@@ -1346,6 +1346,44 @@ void ctRomSlotBankParity() {
           "the bank's report names the appended library rows too");
   }
 
+  // ---- ONE UNSUPPLIABLE SLOT MUST NOT THROW AWAY THE WHOLE RECORDED MAP (2026-10-26) ------------------
+  //
+  // The user's report: the SFC rows on the Chrono Trigger PSX disc "are playing wrong samples". The Japan
+  // Chrono Trigger ROM inside that disc matches the US song headers and track spans, but one recorded slot's
+  // BRR decodes to 16 frames, and the builder used to refuse the WHOLE recorded bank for that -- every
+  // program then fell back to the address-ordered auto bank, i.e. the wrong sample. Measured HERE by
+  // damaging one recorded slot of song 1 in a copy of the US cartridge: the bank must still build, with that
+  // one slot skipped (its program mapped to no sample), the rest of the recorded map intact, and the report
+  // naming the skip.
+  if (const snes::CtRomSongPlan* song1plan = snes::ctRomSongPlan(1);
+      song1plan != nullptr && song1plan->slotCount != 0 && omittedBank != nullptr) {
+    const std::span<const snes::CtRomSlotSample> planRows(snes::kCtRomSlotSamples);
+    const snes::CtRomSlotSample& firstSlot = planRows[song1plan->firstSlot];
+    std::vector<std::uint8_t> damaged = rom;
+    if (static_cast<std::size_t>(firstSlot.romOffset) + 2 <= damaged.size()) {
+      // decodeBrr reads a block's END flag from its FIRST byte (the project's BRR convention), so the
+      // damage is a header with END set on the first block: exactly the Japan ROM's failure shape (16
+      // frames, below the import floor), and it cannot be mistaken for a valid sample.
+      damaged[static_cast<std::size_t>(firstSlot.romOffset)] = 0x01;  // END -> a 16-frame sample
+      std::string damagedDetail;
+      const auto damagedBank = akseq::play::buildSnesRomSlotBankForImport(damaged, 1, &damagedDetail);
+      Check(damagedBank != nullptr,
+            "a damaged slot no longer refuses the whole recorded map: " + damagedDetail);
+      if (damagedBank != nullptr) {
+        Check(damagedBank->articulationCount() == omittedBank->articulationCount() - 1,
+              "exactly the unsuppliable slot is skipped; got " +
+                  std::to_string(damagedBank->articulationCount()) + " rows vs " +
+                  std::to_string(omittedBank->articulationCount()) + " undamaged");
+        Check(damagedDetail.find("1 recorded slot(s) SKIPPED") != std::string::npos,
+              "the report names the skipped slot/row: " + damagedDetail);
+        if (static_cast<std::size_t>(firstSlot.slot) < damagedBank->programMap.size()) {
+          Check(damagedBank->programMap[firstSlot.slot] == -1,
+                "the skipped slot maps to no program, so it plays no sample rather than a wrong one");
+        }
+      }
+    }
+  }
+
   // ---- THE GENERATED TABLE'S OTHER EDGE CASES, EACH AGAINST ITS OWN SNAPSHOT -------------------------
   // A plan row count is a READING, so every song's plan must equal what the `.spc` route builds from the
   // same capture, less exactly the rows the cartridge cannot supply: the documented omissions (7 songs,

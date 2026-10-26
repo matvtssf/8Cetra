@@ -1034,7 +1034,7 @@ songlist.count.effects = コレクション内に {count} 個の効果音
 # ---- ISO sources (docs/124) ----
 status.iso.scanning = ディスクイメージを読み込み中: {file}
 status.iso.loaded = {title}: {file} から {songs} 曲、{effects} 個の効果音
-status.iso.unsupported = このディスクイメージはファイナルファンタジーVIIのプレイステーションディスクではありません: {detail}
+status.iso.unsupported = このディスクイメージは、このビルドが読めるプレイステーションディスクではありません (ファイナルファンタジーVII AKAO、またはクロノ・トリガーPSXなどのTOSE SNTp作品): {detail}
 io.filter.isoImage = プレイステーションディスクイメージ (*.iso *.bin *.cue *.img)
 export.iso.noDriverBase = この曲はディスクイメージから読み込まれています。書き出しにはリッピングされた .psflib が供給する PSF ドライバーベースが必要ですが、まだ対応していません。書き出すには同じ曲を PSF セットから開いてください。
 songlist.unsaved.title = 未保存の変更

@@ -1242,7 +1242,7 @@ songlist.count.effects = {count} sound effects in collection
 # ---- ISO sources (docs/124): the disc scan's progress and the load that follows it ----
 status.iso.scanning = Reading the disc image: {file}
 status.iso.loaded = {title}: {songs} songs, {effects} sound effects from {file}
-status.iso.unsupported = This disc image is not a Final Fantasy VII PlayStation disc: {detail}
+status.iso.unsupported = This disc image is not a PlayStation disc this build can read (Final Fantasy VII AKAO or a TOSE SNTp game such as Chrono Trigger PSX): {detail}
 io.filter.isoImage = PlayStation Disc Images (*.iso *.bin *.cue *.img)
 export.iso.noDriverBase = This song is being read from a disc image. Exporting it needs the PSF driver base that only a ripped .psflib supplies, and that is not supported yet. Open the same song from a PSF set to export it.
 songlist.unsaved.title = Unsaved Changes

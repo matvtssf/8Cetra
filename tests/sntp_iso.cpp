@@ -17,6 +17,7 @@
 #include "akseq/base/path_text.h"
 
 #include "akseq/codec/psx/psx_sample_names.h"
+#include "akseq/play/akao_bank.h"  // buildSnesRomSlotBankForImport: the embedded cartridge's slot map
 #include "akseq/config/instrument_catalog.h"
 
 #include <cstdint>
@@ -141,6 +142,34 @@ int main() {
     if (!song.row.verified) verifiedRows = false;
   }
   check(verifiedRows, "every row is verified (payload + own sample table)");
+
+  // [2c] THE EMBEDDED JAPAN CARTRIDGE'S RECORDED SLOT MAP (2026-10-26, the user: the SFC versions "are
+  // playing wrong samples"). The Japan ROM matches the US song headers and track spans, but one recorded
+  // slot of song 1 decodes to 16 frames -- below the import floor. The builder must SKIP that one slot and
+  // keep the rest of the recorded map, instead of refusing the whole map and falling back to the
+  // address-ordered auto bank, where every program selects the WRONG sample.
+  if (const auto opened = akseq::codec::psx::openDiscImage(image); opened.ok()) {
+    const auto romIndex = akseq::codec::psx::findDiscFile(opened.value.files, "ROM.BIN");
+    check(romIndex.has_value(), "ROM.BIN is in the disc's ISO9660 tree");
+    if (romIndex.has_value()) {
+      auto romBytes =
+          akseq::codec::psx::readDiscFile(opened.value, *romIndex, 8u * 1024u * 1024u);
+      check(romBytes.ok(), "the embedded cartridge bytes are readable",
+            romBytes.ok() ? "" : romBytes.error.detail);
+      if (romBytes.ok()) {
+        std::string slotDetail;
+        const auto slotBank =
+            akseq::play::buildSnesRomSlotBankForImport(romBytes.value, 1, &slotDetail);
+        check(slotBank != nullptr,
+              "the Japan cartridge's recorded slot bank builds for song 1: " + slotDetail);
+        check(slotDetail.find("SKIPPED") != std::string::npos,
+              "the one slot this image cannot supply is skipped and reported, not fatal: " +
+                  slotDetail);
+      }
+    }
+  } else {
+    check(false, "the disc reopens for the cartridge bytes: " + opened.error.detail);
+  }
 
   // [2b] the user's sample-body manifest resolves in this process (the decode below joins on it).
   check(!akseq::codec::psx::psxSampleNames("ctpsx").empty(),

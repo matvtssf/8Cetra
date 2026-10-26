@@ -391,8 +391,9 @@ void registerOptions(QCommandLineParser& parser, CommandLineOptions& opts) {
   parser.addOption(opts.songTabsOption);
   opts.isoOption = QCommandLineOption(
       QStringLiteral("iso"),
-      QStringLiteral("Open a PlayStation disc image (FF7 first), list its music and sound effects, and "
-                     "open the first music row headlessly (for checks)."),
+      QStringLiteral("Open a PlayStation disc image (Final Fantasy VII AKAO or a TOSE SNTp game such as "
+                     "Chrono Trigger PSX, whose disc also lists its embedded SNES cartridge), list its "
+                     "music and sound effects, and open the first music row headlessly (for checks)."),
       QStringLiteral("path"));
   parser.addOption(opts.isoOption);
   opts.isoSongOption = QCommandLineOption(

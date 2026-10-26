@@ -35,6 +35,10 @@
 #include "akseq/codec/nes/nes_bank.h"  // NesBankVoiceSpec: the shared bank builder's input (docs/124 W2)
 #include "akseq/codec/nes/nes_sfx.h"  // the NES Sound Effects tab's list/decode (docs/124 W2)
 #include "akseq/codec/psx/ff7_iso.h"  // FF7 disc images: probe/scan/decode (docs/124 W4)
+// THE SECOND ISO FAMILY (2026-10-26, the user: "I really don't think our ISO support should only work on
+// FF7"): TOSE "SNTp" songs found by content on the shared disc layer (FF6 PSX / Chrono Trigger PSX), plus
+// the SNES cartridge a disc can carry. Its scan/decode is engine code; the shell only lists and opens.
+#include "akseq/codec/psx/sntp_iso.h"
 #include "akseq/collection/song_catalog.h"  // the Music / Sound Effects catalogue both lists show (docs/124)
 #include "akseq/codec/snes/akao_snes_v1.h"
 // THE N-SPC CARTRIDGES (docs/132 §9): ActRaiser / ActRaiser 2 / Super Mario World, music AND sound
@@ -861,10 +865,15 @@ class MainWindow : public QMainWindow {
   bool openIsoRowForCheck(akseq::collection::SongKind kind, int row, QString* error);
   [[nodiscard]] std::size_t isoMusicCount() const;
   [[nodiscard]] std::size_t isoEffectCount() const;
-  [[nodiscard]] std::string isoScanDetail() const { return isoScan_.detail; }
-  // The source driver an open disc resolves to. Only FF7 discs are supported this round (the user's
-  // scope: FF8/FF9 "later"), so this is the registry id the document is stamped with.
-  [[nodiscard]] std::string isoDriverId() const { return "ff7"; }
+  [[nodiscard]] std::string isoScanDetail() const {
+    return sntpIsoScan_.isSntp ? sntpIsoScan_.detail : isoScan_.detail;
+  }
+  // The source driver an open disc resolves to. FF7 discs stamp `ff7`; an SNTp disc stamps its game id
+  // (`ctpsx` / `ff6psx`), which is what the PSX import and the name join key on.
+  [[nodiscard]] std::string isoDriverId() const {
+    if (!sntpIsoScan_.isSntp) return "ff7";
+    return sntpIsoScan_.game.empty() ? std::string("ctpsx") : sntpIsoScan_.game;
+  }
   // THE CARTRIDGE EFFECT ROWS, reachable from a script and addressed by the row a user SEES (docs/124
   // W2/W3). The row is mapped to the catalogue's own `sourceIndex` before the decode: an effect index is
   // the family's handle, not the tab position (FF4's first row is index 1, so passing the row straight
@@ -1778,9 +1787,30 @@ class MainWindow : public QMainWindow {
   // image it came from. The two active rows are the loaded music/effect rows for the "[Active]" marker.
   std::filesystem::path isoDiscPath_;
   akseq::codec::psx::Ff7DiscScan isoScan_{};
+  // THE SNTp DISC FLAVOUR (FF6 PSX / Chrono Trigger PSX, 2026-10-26). A disc image of these games carries
+  // its songs as SNTp overlays rather than FF7 AKAO sequences, and the Chrono Trigger PSX disc also carries
+  // the SNES cartridge itself in ROM.BIN. `sntpIsoScan_` is that offer; `sntpIsoCatalog_` is the PAIRED
+  // list built when the disc is opened (the SNES original directly above its PSX conversion so the two can
+  // be played back to back), and `sntpIsoRowRefs_` maps each catalogue row to the family entry it opens.
+  akseq::codec::psx::SntpIsoScan sntpIsoScan_{};
+  akseq::collection::SongCatalog sntpIsoCatalog_{};
+  enum class IsoRowFamily : std::uint8_t { Ff7 = 0, SntpPsx = 1, SntpSnes = 2 };
+  struct IsoRowRef {
+    IsoRowFamily family = IsoRowFamily::Ff7;
+    int index = -1;
+  };
+  std::vector<IsoRowRef> sntpIsoRowRefs_;
+  // The embedded cartridge, extracted from the disc at open time (never shipped): its bytes, its song list
+  // in the existing SNES row shape, and the registry id the SNES route stamps on the document.
+  std::vector<std::uint8_t> sntpIsoSnesRom_;
+  std::vector<akseq::codec::snes::SnesSongEntry> sntpIsoSnesSongs_;
+  std::string sntpIsoSnesDriverId_;
   int activeIsoMusicRow_ = -1;
   int activeIsoSfxRow_ = -1;
-  [[nodiscard]] bool isIsoDiscOpen() const noexcept { return isoScan_.isFf7 && !isoScan_.songs.empty(); }
+  [[nodiscard]] bool isIsoDiscOpen() const noexcept {
+    return (isoScan_.isFf7 && !isoScan_.songs.empty()) ||
+           (sntpIsoScan_.isSntp && !sntpIsoScan_.songs.empty());
+  }
   // THE THREE CATALOGUES. Music rows come from the same tables the lists always used; effect rows from
   // the family's own detection call. Both empty = "nothing detected", which the effects tab says rather
   // than inventing rows.
@@ -1796,9 +1826,19 @@ class MainWindow : public QMainWindow {
   bool openNesSoundEffect(int sfxIndex, QString* error = nullptr);
   bool openSnesSoundEffect(int sfxIndex, QString* error = nullptr);
   bool openIsoSong(akseq::collection::SongKind kind, int sourceIndex, QString* error = nullptr);
+  // ONE ROW OF THE SNTp DISC'S PAIRED CATALOGUE. The PSX family decodes a disc overlay into the ordinary
+  // PSF document path; the SNES family opens the embedded cartridge's own song through the existing ROM
+  // route. Kept beside `openIsoSong` so a row family is one switch, never a scattered condition.
+  bool openSntpIsoSong(akseq::collection::SongKind kind, int sourceIndex, QString* error);
   // READ A DISC IMAGE AND RAISE ITS SONG LIST. Not a load: like `openNesRom`/`openRom` it inspects and
   // opens the picker without touching the loaded document until a row is accepted.
   void openIsoDisc(const std::filesystem::path& discPath);
+  // Clear whichever disc source is open (FF7 or SNTp) and every cached thing derived from it. ONE place,
+  // because a source switch has to leave no stale catalogue answering for the new source.
+  void clearIsoSourceState();
+  // Build the SNTp disc's paired offer: extract the embedded cartridge (when present), list its SNES songs
+  // through the existing driver registry, and pair them with the scan's PSX rows by normalised title.
+  void buildSntpIsoOffer(const std::filesystem::path& discPath);
   // The image an ISO document was assembled from (docs/124 W4): the synthetic flattened program whose
   // 0x801d0000 slot holds the sequence and whose INSTR tables build the bank. Kept so the panes that
   // read `flattened_` see the song's own image while an ISO row is loaded.

@@ -1889,28 +1889,36 @@ std::shared_ptr<const AkaoBank> buildSnesRomSlotBankForImport(std::span<const st
   std::size_t residentRows = 0;
   // Rows whose envelope came from the cartridge's own per-program table rather than the neutral default.
   std::size_t envelopeRows = 0;
+  std::size_t skippedSlots = 0;
+  std::string lastSkippedSlot;
   for (std::size_t i = first; i < first + count; ++i) {
     const snes::CtRomSlotSample& entry = entries[i];
+    // A SLOT THIS IMAGE CANNOT SUPPLY IS SKIPPED, NOT FATAL (2026-10-26, the user's "SNES versions are playing
+    // wrong samples"). The recorded plan is a snapshot of which sample the game's loader put in each S-DSP
+    // slot; a regional revision of the cartridge can differ in one sample's byte range -- the Japan Chrono
+    // Trigger ROM inside the PSX disc is that case: its song headers and track spans match the US table, but
+    // one recorded slot's BRR decodes to 16 frames. Refusing the WHOLE recorded bank there threw away the
+    // correct slot map for every other instrument and fell back to the address-ordered auto bank, so every
+    // program addressed the WRONG sample. The honest fallback is per slot: map what the image supplies, skip
+    // what it does not (a skipped program plays no sample rather than a wrong one), and report the count.
+    // Only a plan whose EVERY slot is unsupplied is a different dump.
+    const auto skipSlot = [&](std::string why) {
+      ++skippedSlots;
+      lastSkippedSlot = "slot " + std::to_string(entry.slot) + ": " + std::move(why);
+    };
     if (static_cast<std::uint64_t>(entry.romOffset) + entry.brrBytes > rom.size() || entry.brrBytes == 0) {
-      if (detail != nullptr) {
-        std::snprintf(buf, sizeof buf,
-                      "CT ROM slot bank: slot %u's recorded ROM range (0x%X + %u) is outside this image, so the "
-                      "plan is not this dump's and no bank was built", static_cast<unsigned>(entry.slot),
-                      entry.romOffset, entry.brrBytes);
-        *detail = buf;
-      }
-      return nullptr;
+      std::snprintf(buf, sizeof buf, "recorded ROM range (0x%X + %u) is outside this image",
+                    entry.romOffset, entry.brrBytes);
+      skipSlot(buf);
+      continue;
     }
     const std::span<const std::uint8_t> brr = rom.subspan(entry.romOffset, entry.brrBytes);
     const BrrStream decoded = decodeBrr(brr);
     if (decoded.pcm.size() < kAutoMinPcmSamples) {
-      if (detail != nullptr) {
-        std::snprintf(buf, sizeof buf,
-                      "CT ROM slot bank: slot %u's recorded sample decodes to %zu frames, too short to encode",
-                      static_cast<unsigned>(entry.slot), decoded.pcm.size());
-        *detail = buf;
-      }
-      return nullptr;
+      std::snprintf(buf, sizeof buf, "its recorded sample decodes to %zu frames, too short to encode",
+                    decoded.pcm.size());
+      skipSlot(buf);
+      continue;
     }
     // THE LOOP IS THE SNAPSHOT'S RECORDED ONE, IN THE SAME UNITS THE `.spc` ROUTE USES: `loopOffsetBytes` is
     // a BRR byte offset (9 bytes = 16 samples), and the transcode is handed the decoded-sample index.
@@ -1918,32 +1926,20 @@ std::shared_ptr<const AkaoBank> buildSnesRomSlotBankForImport(std::span<const st
     std::size_t sourceLoop = decoded.pcm.size();
     if (isLooped) {
       if (entry.loopOffsetBytes >= entry.brrBytes) {
-        if (detail != nullptr) {
-          std::snprintf(buf, sizeof buf,
-                        "CT ROM slot bank: slot %u's recorded loop offset %u is outside its %u-byte payload",
-                        static_cast<unsigned>(entry.slot), static_cast<unsigned>(entry.loopOffsetBytes),
-                        entry.brrBytes);
-          *detail = buf;
-        }
-        return nullptr;
+        std::snprintf(buf, sizeof buf, "recorded loop offset %u is outside its %u-byte payload",
+                      static_cast<unsigned>(entry.loopOffsetBytes), entry.brrBytes);
+        skipSlot(buf);
+        continue;
       }
       sourceLoop = (static_cast<std::size_t>(entry.loopOffsetBytes) / 9u) * 16u;
     }
     const SnesTranscodedSample transcoded =
         transcodeSnesBrrSample(decoded, isLooped, sourceLoop, /*keepLoopStart=*/true);
-    if (transcoded.status == SnesTranscodeStatus::fatal) {
-      if (detail != nullptr) *detail = "CT ROM slot bank: slot " + std::to_string(entry.slot) + "'s " +
-                                       transcoded.error;
-      return nullptr;
-    }
-    if (transcoded.status == SnesTranscodeStatus::unusable) {
-      if (detail != nullptr) {
-        std::snprintf(buf, sizeof buf,
-                      "CT ROM slot bank: slot %u's recorded sample could not be encodable; refusing the bank "
-                      "rather than leaving a program with no sample", static_cast<unsigned>(entry.slot));
-        *detail = buf;
-      }
-      return nullptr;
+    if (transcoded.status != SnesTranscodeStatus::ok) {
+      skipSlot(transcoded.status == SnesTranscodeStatus::fatal
+                   ? transcoded.error
+                   : std::string("the recording could not be encoded"));
+      continue;
     }
 
     AkaoArticulation art;
@@ -2009,6 +2005,16 @@ std::shared_ptr<const AkaoBank> buildSnesRomSlotBankForImport(std::span<const st
     bank.samples.insert(bank.samples.end(), transcoded.blocks.begin(), transcoded.blocks.end());
     cursor += static_cast<std::uint32_t>(transcoded.blocks.size());
     if (entry.resident != 0) ++residentRows;
+  }
+  if (count != 0 && skippedSlots == count) {
+    // EVERY slot unsupplied: this is not the dump the plan was recorded from, and a bank with no slot rows
+    // would be a wrong answer rather than an empty one.
+    if (detail != nullptr) {
+      *detail = "CT ROM slot bank: none of this image's " + std::to_string(count) +
+                " recorded slot(s) could be built (last: " + lastSkippedSlot +
+                "), so the plan is not this dump's and no bank was built";
+    }
+    return nullptr;
   }
 
   // ---- THE RESIDENT PWM PULSE (instrument 16) --------------------------------------------------
@@ -2173,6 +2179,13 @@ std::shared_ptr<const AkaoBank> buildSnesRomSlotBankForImport(std::span<const st
         kitWhy.empty() ? "" : "; NO KIT: ", kitWhy.empty() ? "" : kitWhy.c_str(), libraryRows,
         libraryRowsSkipped, envelopeNote);
     *detail = line;
+    if (skippedSlots != 0) {
+      *detail += "; " + std::to_string(skippedSlots) +
+                 " recorded slot(s) SKIPPED because this image could not supply them (last: " +
+                 lastSkippedSlot +
+                 ") -- their programs play no sample rather than a wrong one, which keeps the rest of the "
+                 "recorded slot map correct";
+    }
   }
   return std::make_shared<const AkaoBank>(std::move(bank));
 }

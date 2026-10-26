@@ -10482,7 +10482,7 @@ void MainWindow::refreshSongListPane() {
   //    three lists are mutually exclusive by construction.
   if (isIsoDiscOpen()) {
     songListPane_->setCatalogSongs(isoCollectionCatalog(), SongListPane::Mode::Iso, {},
-                                   "ff7", songListPane_->musicRow(), activeIsoMusicRow_,
+                                   isoDriverId(), songListPane_->musicRow(), activeIsoMusicRow_,
                                    songListPane_->soundEffectRow(), activeIsoSfxRow_);
     return;
   }
@@ -10653,7 +10653,135 @@ akseq::collection::SongCatalog MainWindow::snesCollectionCatalog() const {
   return catalog;
 }
 
+// ---- THE SNTp DISC FLAVOUR (FF6 PSX / Chrono Trigger PSX) -----------------------------------------
+//
+// The user, 2026-10-25: "I really don't think our ISO support should only work on FF7", and, of the CT
+// disc: "I think it might be poetic justice to play the snes and the psx versions back to back in the song
+// list". So this disc's catalogue is PAIRED: for every SNES song the embedded cartridge offers, its row is
+// followed directly by the PSX conversion of the same title, so one click apart is one A/B listen. The
+// pairing rule is CONTENT-derived on both sides (the PSX titles are sequence SHA-256 matches against the
+// PSF fixtures; the SNES titles are the existing ROM row titles), so a disc revision cannot rename its way
+// out of the pairing.
+void MainWindow::clearIsoSourceState() {
+  isoScan_ = {};
+  isoDiscPath_.clear();
+  sntpIsoScan_ = {};
+  sntpIsoCatalog_ = {};
+  sntpIsoRowRefs_.clear();
+  sntpIsoSnesRom_.clear();
+  sntpIsoSnesSongs_.clear();
+  sntpIsoSnesDriverId_.clear();
+  activeIsoMusicRow_ = -1;
+  activeIsoSfxRow_ = -1;
+}
+
+void MainWindow::buildSntpIsoOffer(const std::filesystem::path& discPath) {
+  sntpIsoCatalog_ = {};
+  sntpIsoRowRefs_.clear();
+  sntpIsoSnesRom_.clear();
+  sntpIsoSnesSongs_.clear();
+  sntpIsoSnesDriverId_.clear();
+
+  // 1. THE EMBEDDED CARTRIDGE, when the disc carries one. The CT PSX disc carries its own SNES ROM in
+  //    ROM.BIN; that file is read from the user's disc at open time (nothing is copied into the build) and
+  //    listed through the EXISTING SNES driver registry, so its rows behave exactly like a cartridge the
+  //    user opened directly - same titles, same decode, same bank rules.
+  if (!sntpIsoScan_.cartridges.empty()) {
+    auto opened = akseq::codec::psx::openDiscImage(discPath);
+    if (opened.ok()) {
+      for (const auto& cartridge : sntpIsoScan_.cartridges) {
+        const auto index = akseq::codec::psx::findDiscFile(opened.value.files, cartridge.path);
+        if (!index.has_value()) continue;
+        auto bytes = akseq::codec::psx::readDiscFile(opened.value, *index, 8u * 1024u * 1024u);
+        if (!bytes.ok() || bytes.value.empty()) continue;
+        const auto* importDriver = akseq::codec::snes::akaoSnesDriverForRom(bytes.value);
+        if (importDriver == nullptr || importDriver->listSongs == nullptr) continue;
+        sntpIsoSnesRom_ = std::move(bytes.value);
+        for (const auto& song : importDriver->listSongs(sntpIsoSnesRom_)) {
+          akseq::codec::snes::SnesSongEntry entry;
+          entry.index = song.index;
+          entry.title = song.title;
+          entry.romOffset = song.address;
+          entry.length = song.length;
+          entry.addressIsAram = song.addressIsAram;
+          sntpIsoSnesSongs_.push_back(std::move(entry));
+        }
+        // THE VARIANT DECIDES THE DRIVER ID (the existing ROM route's own rule): CT's ROM is the same V4
+        // layout with its own command/pitch tables, so it opens as `ct`; an FF6 cartridge keeps `ff6`.
+        const auto v4Probe = akseq::codec::snes::probeFf6Rom(sntpIsoSnesRom_);
+        sntpIsoSnesDriverId_ =
+            v4Probe.isFf6Rom && v4Probe.variant == akseq::codec::snes::Ff6Variant::ChronoTrigger
+                ? "ct"
+                : std::string(importDriver->id);
+        break;  // one cartridge image is the offer
+      }
+    }
+  }
+
+  // 2. THE PAIRED LIST. SNES original row first, its PSX conversion directly beneath; PSX rows the cartridge
+  //    does not offer follow in scan order (those are disc-only arrangements, all real songs).
+  auto& catalog = sntpIsoCatalog_;
+  catalog.driverId = sntpIsoScan_.game.empty() ? std::string("ctpsx") : sntpIsoScan_.game;
+  catalog.sourceName = sntpIsoScan_.volumeLabel.empty() ? std::string("Chrono Trigger PSX")
+                                                        : sntpIsoScan_.volumeLabel;
+  const auto normalise = [](const std::string& text) {
+    std::string out;
+    for (const char c : text) {
+      const auto u = static_cast<unsigned char>(c);
+      if (u >= 'A' && u <= 'Z') {
+        out.push_back(static_cast<char>(u - 'A' + 'a'));
+      } else if ((u >= 'a' && u <= 'z') || (u >= '0' && u <= '9')) {
+        out.push_back(static_cast<char>(u));
+      }
+    }
+    return out;
+  };
+  const bool haveSnes = !sntpIsoSnesSongs_.empty();
+  std::map<std::string, int> psxByTitle;
+  for (std::size_t i = 0; i < sntpIsoScan_.songs.size(); ++i) {
+    if (!sntpIsoScan_.songs[i].titled) continue;
+    psxByTitle.emplace(normalise(sntpIsoScan_.songs[i].row.title), static_cast<int>(i));
+  }
+  std::vector<bool> psxUsed(sntpIsoScan_.songs.size(), false);
+  const auto addRef = [this](IsoRowFamily family, int index) {
+    sntpIsoRowRefs_.push_back(IsoRowRef{family, index});
+    return static_cast<int>(sntpIsoRowRefs_.size()) - 1;
+  };
+  const auto addPsxRow = [&](int psxIndex) {
+    akseq::collection::CatalogSong row = sntpIsoScan_.songs[static_cast<std::size_t>(psxIndex)].row;
+    row.sourceIndex = addRef(IsoRowFamily::SntpPsx, psxIndex);
+    if (haveSnes && !row.title.empty()) row.title += " (PSX)";
+    catalog.music.push_back(std::move(row));
+    psxUsed[static_cast<std::size_t>(psxIndex)] = true;
+  };
+  const auto addSnesRow = [&](std::size_t snesIndex) {
+    akseq::collection::CatalogSong row;
+    row.kind = akseq::collection::SongKind::Music;
+    std::string title = sntpIsoSnesSongs_[snesIndex].title;
+    if (title.empty()) title = "SNES song " + std::to_string(snesIndex + 1);
+    row.title = title + " (SFC/SNES)";
+    row.sourceIndex = addRef(IsoRowFamily::SntpSnes, static_cast<int>(snesIndex));
+    row.address = sntpIsoSnesSongs_[snesIndex].romOffset;
+    row.length = sntpIsoSnesSongs_[snesIndex].length;
+    row.addressIsAram = sntpIsoSnesSongs_[snesIndex].addressIsAram;
+    catalog.music.push_back(std::move(row));
+  };
+  if (haveSnes) {
+    for (std::size_t i = 0; i < sntpIsoSnesSongs_.size(); ++i) {
+      const auto found = psxByTitle.find(normalise(sntpIsoSnesSongs_[i].title));
+      const bool paired =
+          found != psxByTitle.end() && !psxUsed[static_cast<std::size_t>(found->second)];
+      addSnesRow(i);  // the SNES ORIGINAL first...
+      if (paired) addPsxRow(found->second);  // ...then the conversion, directly under it
+    }
+  }
+  for (std::size_t i = 0; i < sntpIsoScan_.songs.size(); ++i) {
+    if (!psxUsed[i]) addPsxRow(static_cast<int>(i));
+  }
+}
+
 akseq::collection::SongCatalog MainWindow::isoCollectionCatalog() const {
+  if (sntpIsoScan_.isSntp) return sntpIsoCatalog_;
   akseq::collection::SongCatalog catalog;
   catalog.driverId = "ff7";
   catalog.sourceName = isoScan_.volumeLabel.empty() ? "Final Fantasy VII" : isoScan_.volumeLabel;
@@ -11375,6 +11503,85 @@ void MainWindow::previewPlaySong(int row) {
   //     preview runs the ordinary FF7 path: `AkaoBank::find` on the image, the session's target rules, the
   //     same sandbox Player. A disc row therefore previews exactly what opening it plays.
   if (isIsoDiscOpen()) {
+    // THE SECOND DISC FAMILY (FF6 PSX / Chrono Trigger PSX): its catalogue rows are refs into the SNTp
+    // scan, so they must never reach the FF7 decode below. A PSX row previews through the SAME import the
+    // open path runs; a SNES row previews through the embedded cartridge's own driver, the same recipe the
+    // SNES ROM branch above uses - so a preview is always what opening the row plays.
+    if (sntpIsoScan_.isSntp) {
+      const int refIndex = picked != nullptr ? picked->sourceIndex : row;
+      if (refIndex < 0 || refIndex >= static_cast<int>(sntpIsoRowRefs_.size())) return;
+      const IsoRowRef ref = sntpIsoRowRefs_[static_cast<std::size_t>(refIndex)];
+      if (ref.family == IsoRowFamily::SntpPsx) {
+        auto decoded = akseq::codec::psx::decodeSntpDiscSong(isoDiscPath_, sntpIsoScan_,
+                                                             static_cast<std::size_t>(ref.index));
+        if (!decoded.ok()) {
+          songListPane_->setPreviewStatus(false, uiText("songlist.preview.status.error"));
+          return;
+        }
+        auto bank = std::make_shared<const akseq::play::AkaoBank>(
+            std::move(decoded.value.import.bank));
+        applyPreviewTargetEffects(decoded.value.import.sequence, previewTargetDriverId_);
+        akseq::play::PlayerOptions options;
+        options.sampleRate = previewSampleRate;
+        options.bank = bank;
+        options.image = decoded.value.program.image;
+        options.loop = true;
+        applyPreviewOutputTarget(options, previewTargetDriver);
+        auto player = std::make_unique<akseq::play::Player>(decoded.value.import.sequence, options);
+        playback_.playSandbox(std::move(player));
+        previewPlaying_ = true;
+        if (transport_ != nullptr) transport_->setHasSong(false);
+        songListPane_->setPreviewStatus(true, uiText("songlist.preview.status.playing"));
+        if (activeSongListDialog_ != nullptr) activeSongListDialog_->setPreviewStatus(true);
+        return;
+      }
+      // THE EMBEDDED CARTRIDGE ROW: the existing SNES preview recipe, against the disc's own extracted
+      // bytes and its own driver, including the native-SNES output-target rule (the S-DSP's eight voices).
+      const auto* importDriver = akseq::codec::snes::akaoSnesDriverForRom(sntpIsoSnesRom_);
+      if (importDriver == nullptr || importDriver->decodeRomSong == nullptr || ref.index < 0 ||
+          ref.index >= static_cast<int>(sntpIsoSnesSongs_.size())) {
+        songListPane_->setPreviewStatus(false, uiText("songlist.preview.status.error"));
+        return;
+      }
+      akseq::codec::snes::SnesImportOptions snesOptions{};
+      snesOptions.reverbType = 7;
+      snesOptions.convertSwellsToExpressionFade = true;
+      const auto& snesEntry = sntpIsoSnesSongs_[static_cast<std::size_t>(ref.index)];
+      auto decoded = importDriver->decodeRomSong(sntpIsoSnesRom_, snesEntry.index, snesOptions);
+      if (!decoded.ok()) {
+        songListPane_->setPreviewStatus(false, uiText("songlist.preview.status.error"));
+        return;
+      }
+      const SnesBankChoice bankChoice = snesBankForImport(
+          sntpIsoSnesDriverId_.empty() ? std::string("ff6") : sntpIsoSnesDriverId_,
+          sntpIsoSnesRom_, {}, snesEntry.title.c_str(), snesEntry.index);
+      std::shared_ptr<const akseq::play::AkaoBank> bank = bankChoice.bank;
+      if (bank == nullptr || bank->empty()) {
+        bank = lockedFf7ProjectBank(flattened_, playback_, "sandbox preview");
+      }
+      // THE SNES SIDE OF AN A/B LISTEN IS NATIVE. The user (2026-10-26): the SFC rows were "outputting to
+      // FF9's driver when they should be targeting the CT SNES driver". The ISO catalogue's source id is the
+      // DISC's PSX id (`ctpsx`), whose configured default target is FF9 by the earlier instruction, so a
+      // dropdown-driven preview converted a cartridge row to the PlayStation-side target. A cartridge row's
+      // own driver IS its target, exactly as in ROM mode: the SNES V4 writer, with the S-DSP's eight voices.
+      const std::string snesTargetId =
+          sntpIsoSnesDriverId_.empty() ? std::string("ff6") : sntpIsoSnesDriverId_;
+      const akseq::config::MusicSystemDriver* snesTarget = akseq::config::driverById(snesTargetId);
+      applyPreviewTargetEffects(decoded.value, snesTargetId);
+      akseq::play::PlayerOptions options;
+      options.sampleRate = previewSampleRate;
+      options.bank = bank;
+      options.image = flattened_;
+      options.loop = true;
+      applyPreviewOutputTarget(options, snesTarget, true);
+      auto player = std::make_unique<akseq::play::Player>(decoded.value, options);
+      playback_.playSandbox(std::move(player));
+      previewPlaying_ = true;
+      if (transport_ != nullptr) transport_->setHasSong(false);
+      songListPane_->setPreviewStatus(true, uiText("songlist.preview.status.playing"));
+      if (activeSongListDialog_ != nullptr) activeSongListDialog_->setPreviewStatus(true);
+      return;
+    }
     const int isoIndex = picked != nullptr ? picked->sourceIndex : row;
     if (isoIndex < 0 || isoIndex >= static_cast<int>(isoScan_.songs.size())) return;
     auto decoded = akseq::codec::psx::decodeFf7DiscSong(isoDiscPath_, isoScan_,
@@ -11863,12 +12070,14 @@ std::vector<std::string> MainWindow::songTabsSelfTest() {
   // state (one source at a time), so a disc catalogue checked afterwards would always be the SKIP. This
   // block therefore runs while the `--iso` disc is still the open source, and drives both surfaces the
   // same way the cartridge cases do.
-  if (isoScan_.isFf7) {
+  if (isIsoDiscOpen()) {
     const auto catalog = isoCollectionCatalog();
     const std::string prefix = "song tabs iso";
+    const std::size_t isoEntries =
+        sntpIsoScan_.isSntp ? sntpIsoRowRefs_.size() : isoScan_.songs.size();
     bool isoOk = catalog.music.size() == isoMusicCount() &&
                  catalog.soundEffects.size() == isoEffectCount() &&
-                 isoMusicCount() + isoEffectCount() == isoScan_.songs.size();
+                 isoMusicCount() + isoEffectCount() == isoEntries;
     if (songListPane_ != nullptr) {
       auto* paneTabs = songListPane_->findChild<QTabBar*>();
       const bool tabsOk = paneTabs != nullptr && paneTabs->count() == 2;
@@ -11902,7 +12111,7 @@ std::vector<std::string> MainWindow::songTabsSelfTest() {
     }
     // THE MODAL OVER THE DISC
     SongListDialog dialog(theme_, SongListDialog::Mode::Iso, this);
-    dialog.setCatalogSongs(catalog, SongListDialog::Mode::Iso, {}, "ff7", activeIsoMusicRow_,
+    dialog.setCatalogSongs(catalog, SongListDialog::Mode::Iso, {}, isoDriverId(), activeIsoMusicRow_,
                            activeIsoSfxRow_);
     auto* dialogTabs = dialog.findChild<QTabBar*>();
     bool dialogOk = dialogTabs != nullptr && dialogTabs->count() == 2;
@@ -11926,7 +12135,7 @@ std::vector<std::string> MainWindow::songTabsSelfTest() {
     out.push_back(prefix + ": " + (isoOk ? "PASS" : "FAIL") + ": " +
                   std::to_string(isoMusicCount()) + " music, " +
                   std::to_string(isoEffectCount()) + " sound effects; scan detail: " +
-                  isoScan_.detail);
+                  isoScanDetail());
   } else {
     out.push_back(
         "song tabs iso: SKIP: no FF7 disc image supplied (pass --iso <path> to exercise the disc "
@@ -12116,7 +12325,7 @@ std::vector<std::string> MainWindow::songTabsSelfTest() {
 
   // ---- 4. (the ISO source is checked FIRST, above, because the ROM cases clear it) ----
 
-  if (fixtureCases == 0 && !isoScan_.isFf7) {
+  if (fixtureCases == 0 && !isIsoDiscOpen()) {
     out.push_back("song tabs: SKIP: the NES and SNES ROM fixtures are absent");
   } else {
     out.push_back(std::string("song tabs: ") +
@@ -12136,8 +12345,10 @@ bool MainWindow::openIsoDiscForCheck(const std::filesystem::path& discPath, QStr
   setSuppressModals(true);  // the check opens a row itself; a modal would block the run
   openIsoDisc(discPath);
   setSuppressModals(wasSuppressed);
-  if (!isoScan_.isFf7) {
-    if (error != nullptr) *error = QStringLiteral("the disc was not identified as a playable FF7 image");
+  if (!isIsoDiscOpen()) {
+    if (error != nullptr) {
+      *error = QStringLiteral("the disc was not identified as a playable image (FF7 AKAO or SNTp)");
+    }
     return false;
   }
   return true;
@@ -12159,6 +12370,7 @@ bool MainWindow::openIsoRowForCheck(akseq::collection::SongKind kind, int row, Q
 }
 
 std::size_t MainWindow::isoMusicCount() const {
+  if (sntpIsoScan_.isSntp) return sntpIsoCatalog_.music.size();
   std::size_t count = 0;
   for (const auto& song : isoScan_.songs) {
     if (song.row.kind != akseq::collection::SongKind::SoundEffect) ++count;
@@ -12167,6 +12379,7 @@ std::size_t MainWindow::isoMusicCount() const {
 }
 
 std::size_t MainWindow::isoEffectCount() const {
+  if (sntpIsoScan_.isSntp) return sntpIsoCatalog_.soundEffects.size();
   std::size_t count = 0;
   for (const auto& song : isoScan_.songs) {
     if (song.row.kind == akseq::collection::SongKind::SoundEffect) ++count;
@@ -13860,7 +14073,7 @@ QWidget* MainWindow::dialogForCheck(const QString& which) {
     // Music / Sound Effects strip the user sees after opening a source, so the check builds the same
     // catalogue the shipped refresh hands it. Folder mode keeps its single list.
     if (isIsoDiscOpen()) {
-      pane->setCatalogSongs(isoCollectionCatalog(), SongListPane::Mode::Iso, {}, "ff7",
+      pane->setCatalogSongs(isoCollectionCatalog(), SongListPane::Mode::Iso, {}, isoDriverId(),
                             activeIsoMusicRow_, activeIsoMusicRow_, activeIsoSfxRow_, activeIsoSfxRow_);
     } else if (isNesRomOpen()) {
       pane->setCatalogSongs(nesCollectionCatalog(), SongListPane::Mode::Nes, {}, driverId_,
@@ -13936,7 +14149,7 @@ QWidget* MainWindow::dialogForCheck(const QString& which) {
     // scan's own rows, which is the state a user selecting "Open ISO" reaches.
     if (isIsoDiscOpen()) {
       auto* dialog = new SongListDialog(theme_, SongListDialog::Mode::Iso, this);
-      dialog->setCatalogSongs(isoCollectionCatalog(), SongListDialog::Mode::Iso, {}, "ff7",
+      dialog->setCatalogSongs(isoCollectionCatalog(), SongListDialog::Mode::Iso, {}, isoDriverId(),
                               activeIsoMusicRow_, activeIsoSfxRow_);
       return dialog;
     }
@@ -14791,10 +15004,7 @@ void MainWindow::openRom(const std::filesystem::path& romPath) {
   nesRomProbe_ = {};
   activeNesSongIndex_ = -1;
   activeNesSfxRow_ = -1;
-  isoScan_ = {};
-  isoDiscPath_.clear();
-  activeIsoMusicRow_ = -1;
-  activeIsoSfxRow_ = -1;
+  clearIsoSourceState();
   activeSnesSongIndex_ = -1;
   activeSnesSfxRow_ = -1;
   // The cartridge the user opened, for the hex viewer's ROM row (docs/89).
@@ -15157,10 +15367,7 @@ void MainWindow::openNesRom(const std::filesystem::path& romPath) {
   activeSnesSfxRow_ = -1;
   // AND THE DISC (docs/124): a source switch must not leave the previous source's catalogue answering
   // for this one (see the matching note in `openRom`).
-  isoScan_ = {};
-  isoDiscPath_.clear();
-  activeIsoMusicRow_ = -1;
-  activeIsoSfxRow_ = -1;
+  clearIsoSourceState();
   nesRomProbe_ = probe;
   activeNesSongIndex_ = 0;
   activeNesSfxRow_ = -1;
@@ -15188,8 +15395,11 @@ void MainWindow::openNesRom(const std::filesystem::path& romPath) {
 // FF7 ON A DISC IMAGE (docs/124 W4, 2026-10-22)
 // =============================================================================================
 //
-// THE USER'S SCOPE: "add for detecing and extracting music from ISOs. Start with FF7's ISO and we will work
-// on FF8 and 9 later ... Once FF7's ISO is supported, please add sound effect detection."
+// THE USER'S SCOPE (2026-10-22): "add for detecing and extracting music from ISOs. Start with FF7's ISO and
+// we will work on FF8 and 9 later ... Once FF7's ISO is supported, please add sound effect detection."
+// THEN, 2026-10-25, the second family: "I really don't think our ISO support should only work on FF7" - so
+// this function ROUTES between the families (FF7 AKAO first, then the TOSE SNTp discs whose rows can be
+// paired with an embedded SNES cartridge) instead of being FF7's own loader.
 //
 // TWO STEPS, like every other ROM source. `openIsoDisc` reads the image and raises the picker WITHOUT
 // touching the loaded document; `openIsoSong` decodes the accepted row and loads it through the ordinary
@@ -15207,8 +15417,52 @@ void MainWindow::openIsoDisc(const std::filesystem::path& discPath) {
                                  {{"file", akseq::ui::pathUtf8(discPath.filename())}}));
   auto scanned = akseq::codec::psx::scanFf7Disc(discPath);
   if (!scanned.ok()) {
-    // A NAMED REFUSAL, not an empty list: this build's ISO support is FF7 only (the user's scope), and a
-    // malformed or foreign image has to say which it was.
+    // NOT FF7: ROUTE TO THE SECOND ISO FAMILY, the TOSE SNTp discs (FF6 PSX / Chrono Trigger PSX). The probe
+    // is cheap (a few file heads) and only a disc it claims is walked in full, so an unrelated image still
+    // refuses immediately. This is a ROUTER, not a second open path: the FF7 block below is untouched.
+    const auto probe = akseq::codec::psx::probeSntpDisc(discPath);
+    if (probe.ok() && probe.value.isSntp) {
+      auto full = akseq::codec::psx::scanSntpDisc(discPath);
+      if (full.ok() && full.value.isSntp) {
+        clearIsoSourceState();
+        sntpIsoScan_ = std::move(full.value);
+        isoDiscPath_ = discPath;
+        // THE COLLECTIONS ARE MUTUALLY EXCLUSIVE, exactly as the FF7 path below says.
+        romBytes_.clear();
+        romPath_.clear();
+        snesSongs_.clear();
+        romInfo_ = {};
+        nesRomProbe_ = {};
+        activeNesSongIndex_ = -1;
+        activeNesSfxRow_ = -1;
+        activeSnesSongIndex_ = -1;
+        activeSnesSfxRow_ = -1;
+        driverId_ = sntpIsoScan_.game.empty() ? std::string("ctpsx") : sntpIsoScan_.game;
+        buildSntpIsoOffer(discPath);
+        const std::string discName = sntpIsoScan_.volumeLabel.empty()
+                                         ? std::string("SNTp disc")
+                                         : sntpIsoScan_.volumeLabel;
+        statusBar()->showMessage(
+            uiText("status.iso.loaded",
+                   {{"title", discName},
+                    {"songs", std::to_string(sntpIsoCatalog_.music.size())},
+                    {"effects", std::to_string(sntpIsoCatalog_.soundEffects.size())},
+                    {"file", akseq::ui::pathUtf8(discPath.filename())}}),
+            8000);
+        if (!suppressModals_) {
+          showSongListDialog(SongListDialog::Mode::Iso);
+        } else if (!sntpIsoRowRefs_.empty()) {
+          QString error;
+          if (!openIsoSong(akseq::collection::SongKind::Music, 0, &error) && !error.isEmpty()) {
+            statusBar()->showMessage(
+                uiText("status.load.failed", {{"detail", error.toStdString()}}));
+          }
+        }
+        return;
+      }
+    }
+    // A NAMED REFUSAL, not an empty list: neither family claimed the image, and the FF7 error says what a
+    // malformed or foreign image was.
     statusBar()->showMessage(
         uiText("status.iso.unsupported",
                {{"detail", std::string(akseq::base::codeName(scanned.error.code)) + ": " +
@@ -15218,6 +15472,13 @@ void MainWindow::openIsoDisc(const std::filesystem::path& discPath) {
 
   isoScan_ = std::move(scanned.value);
   isoDiscPath_ = discPath;
+  // A DISC SOURCE SWITCH CLEARS THE OTHER DISC FAMILY, so an SNTp catalogue cannot answer for an FF7 row.
+  sntpIsoScan_ = {};
+  sntpIsoCatalog_ = {};
+  sntpIsoRowRefs_.clear();
+  sntpIsoSnesRom_.clear();
+  sntpIsoSnesSongs_.clear();
+  sntpIsoSnesDriverId_.clear();
   // THE COLLECTIONS ARE MUTUALLY EXCLUSIVE. A cartridge in `romBytes_` or a SNES song table left over from
   // the previous open must not answer for this disc's rows; the same clearing `openNesRom`/`openRom` do.
   romBytes_.clear();
@@ -15269,6 +15530,8 @@ void MainWindow::openIsoDisc(const std::filesystem::path& discPath) {
 
 bool MainWindow::openIsoSong(akseq::collection::SongKind kind, int sourceIndex, QString* error) {
   clearVelocityExtension();  // an ISO song import has no per-note velocity extension (docs/138 §4.6)
+  // THE SECOND DISC FAMILY FIRST: its rows are not FF7 scan entries, so they must not reach the FF7 decode.
+  if (sntpIsoScan_.isSntp) return openSntpIsoSong(kind, sourceIndex, error);
   if (!isIsoDiscOpen()) {
     if (error != nullptr) *error = QStringLiteral("no FF7 disc image is open");
     return false;
@@ -15340,6 +15603,159 @@ bool MainWindow::openIsoSong(akseq::collection::SongKind kind, int sourceIndex, 
   refreshEditActions();
   resetReverbPlaybackState();
   refreshFromModel();
+  return true;
+}
+
+// ---- OPENING A ROW OF THE SNTp DISC'S PAIRED CATALOGUE ---------------------------------------------
+//
+// THE PSX ROW IS THE ORDINARY PSF PATH. The decoder assembles the flattened program the PSF input driver
+// already reads (overlay + payload + library bank); writing that program to a temporary self-contained PSF1
+// and calling `openSong` means the import, the instrument model, the mapping rules, the user's sample names
+// and the playback setup are the SAME code a real `.minipsf` runs. Nothing about PSX songs is re-implemented
+// here, and the temporary file is removed as soon as the document is loaded.
+//
+// THE SNES ROW IS THE EXISTING ROM ROUTE. The cartridge bytes came out of the disc at open time; they are
+// put where `openSnesSong` expects its cartridge (`romBytes_`) beside its song list and driver id, and the
+// ordinary SNES import loads the row. That is what makes the A/B listen honest: the SNES side is the
+// cartridge's own decode, not a re-arrangement of the PSX one.
+bool MainWindow::openSntpIsoSong(akseq::collection::SongKind kind, int sourceIndex, QString* error) {
+  if (kind != akseq::collection::SongKind::Music) {
+    if (error != nullptr) *error = QStringLiteral("this disc offers no sound-effect rows");
+    return false;
+  }
+  if (sourceIndex < 0 || sourceIndex >= static_cast<int>(sntpIsoRowRefs_.size())) {
+    if (error != nullptr) *error = QStringLiteral("disc song index out of range");
+    return false;
+  }
+  const IsoRowRef ref = sntpIsoRowRefs_[static_cast<std::size_t>(sourceIndex)];
+
+  if (ref.family == IsoRowFamily::SntpSnes) {
+    if (ref.index < 0 || ref.index >= static_cast<int>(sntpIsoSnesSongs_.size()) ||
+        sntpIsoSnesRom_.empty()) {
+      if (error != nullptr) *error = QStringLiteral("the disc's embedded cartridge is not available");
+      return false;
+    }
+    // PUT THE CARTRIDGE WHERE THE EXISTING ROM ROUTE READS IT, including the mode flags a direct ROM open
+    // would have set, so the decode cannot differ from opening the same cartridge from disk.
+    romBytes_ = sntpIsoSnesRom_;
+    romPath_ = isoDiscPath_;
+    snesSongs_ = sntpIsoSnesSongs_;
+    driverId_ = sntpIsoSnesDriverId_.empty() ? std::string("ff6") : sntpIsoSnesDriverId_;
+    ff5RomMode_ = false;
+    snescartRomGame_ = -1;
+    rdRomMode_ = false;
+    ninspcCart_ = {};
+    ninspcSmasRom_ = {};
+    QString snesError;
+    if (!openSnesSong(ref.index, &snesError)) {
+      if (error != nullptr) {
+        *error = snesError.isEmpty() ? QStringLiteral("the embedded cartridge's song did not open")
+                                     : snesError;
+      }
+      return false;
+    }
+    activeIsoMusicRow_ = sourceIndex;
+    activeIsoSfxRow_ = -1;
+    return true;
+  }
+
+  // THE PSX ROW: decode the disc overlay, then hand the ordinary PSF path the flattened program as a file.
+  auto decoded = akseq::codec::psx::decodeSntpDiscSong(isoDiscPath_, sntpIsoScan_,
+                                                       static_cast<std::size_t>(ref.index));
+  if (!decoded.ok()) {
+    if (error != nullptr) {
+      *error = QStringLiteral("disc decode: %1: %2")
+                   .arg(QString::fromStdString(akseq::base::codeName(decoded.error.code)),
+                        QString::fromStdString(decoded.error.detail));
+    }
+    return false;
+  }
+  akseq::psf::Psf song;
+  akseq::psf::Psf library;
+  library.header.version = akseq::psf::kPsf1Version;
+  // A MINIMAL VALID PS-X EXE HEADER. `makeSelfContained` copies the first 0x800 bytes from the library
+  // program (that is where a PS-X EXE's own header lives) and overwrites only the text VMA/size, so the
+  // staged file must carry the 8-byte signature or `psf::flatten` refuses it before the importer runs.
+  library.exe.assign(0x800, 0);
+  std::memcpy(library.exe.data(), "PS-X EXE", 8);
+  akseq::psf::Program flat;
+  flat.loadVma = decoded.value.program.loadVma;
+  flat.image = decoded.value.program.image;
+  const auto selfContained = akseq::psf::makeSelfContained(song, library, flat, flat.image);
+  if (!selfContained.ok()) {
+    if (error != nullptr) {
+      *error = QStringLiteral("disc import: %1")
+                   .arg(QString::fromStdString(selfContained.error.detail));
+    }
+    return false;
+  }
+  const auto bytes = akseq::psf::serialize(selfContained.value);
+  if (!bytes.ok()) {
+    if (error != nullptr) {
+      *error = QStringLiteral("disc import: %1").arg(QString::fromStdString(bytes.error.detail));
+    }
+    return false;
+  }
+  // WHERE THE HAND-OFF FILE GOES. The ordinary answer is the OS temp directory, but a mode that can only
+  // write inside its own tree (a sandboxed run, an installer check) would refuse it, and the fallback keeps
+  // the ordinary PSF path usable there too: temp, then the app's cache/local-data directory, then the
+  // process's working directory. The file is deleted as soon as the document is in memory, in every case.
+  const QString stagedName = QStringLiteral("8cetra-sntp-disc-%1.psf").arg(ref.index);
+  std::vector<std::filesystem::path> stagingRoots;
+  stagingRoots.push_back(std::filesystem::temp_directory_path());
+  for (const QString& root : {QStandardPaths::writableLocation(QStandardPaths::CacheLocation),
+                              QStandardPaths::writableLocation(QStandardPaths::AppLocalDataLocation)}) {
+    if (!root.isEmpty()) stagingRoots.push_back(std::filesystem::path(root.toStdString()));
+  }
+  stagingRoots.push_back(std::filesystem::current_path());
+  std::filesystem::path temp;
+  bool staged = false;
+  QString stageError;
+  for (const std::filesystem::path& root : stagingRoots) {
+    std::error_code directoryError;
+    std::filesystem::create_directories(root, directoryError);
+    temp = root / std::filesystem::path(stagedName.toStdString());
+    QFile stagedFile(QString::fromStdString(temp.string()));
+    if (!stagedFile.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+      stageError = stagedFile.errorString();
+      continue;
+    }
+    const qint64 want = static_cast<qint64>(bytes.value.size());
+    if (stagedFile.write(reinterpret_cast<const char*>(bytes.value.data()), want) != want) {
+      stageError = stagedFile.errorString();
+      stagedFile.close();
+      std::error_code removeError;
+      std::filesystem::remove(temp, removeError);
+      continue;
+    }
+    stagedFile.close();
+    staged = true;
+    break;
+  }
+  if (!staged) {
+    if (error != nullptr) {
+      *error = QStringLiteral("could not stage the disc song for the PSF path: %1").arg(stageError);
+    }
+    return false;
+  }
+  QString openError;
+  const bool opened = openSong(QString::fromStdString(temp.string()), &openError);
+  std::error_code removeError;
+  std::filesystem::remove(temp, removeError);  // the document is in memory; the file was only a hand-off
+  if (!opened) {
+    if (error != nullptr) {
+      *error = openError.isEmpty() ? QStringLiteral("the disc song did not open") : openError;
+    }
+    return false;
+  }
+  const std::string title =
+      sntpIsoScan_.songs[static_cast<std::size_t>(ref.index)].row.title;
+  songPath_ = QStringLiteral("[%1] %2")
+                  .arg(akseq::ui::pathText(isoDiscPath_.stem()))
+                  .arg(QString::fromStdString(title));
+  songDisplayTitle_ = title;
+  activeIsoMusicRow_ = sourceIndex;
+  activeIsoSfxRow_ = -1;
   return true;
 }
 
@@ -16782,10 +17198,7 @@ bool MainWindow::openNesRomForCheck(const std::filesystem::path& romPath, int so
   snesSongs_.clear();
   activeSnesSongIndex_ = -1;
   activeSnesSfxRow_ = -1;
-  isoScan_ = {};
-  isoDiscPath_.clear();
-  activeIsoMusicRow_ = -1;
-  activeIsoSfxRow_ = -1;
+  clearIsoSourceState();
   nesRomProbe_ = probe;
   activeNesSongIndex_ = 0;
   activeNesSfxRow_ = -1;
@@ -17293,7 +17706,7 @@ bool MainWindow::showSongListDialog(SongListDialog::Mode mode) {
     dialog.setCatalogSongs(nesCollectionCatalog(), SongListDialog::Mode::Nes, {}, driverId_,
                            activeNesSongIndex_, activeNesSfxRow_);
   } else if (mode == SongListDialog::Mode::Iso) {
-    dialog.setCatalogSongs(isoCollectionCatalog(), SongListDialog::Mode::Iso, {}, "ff7",
+    dialog.setCatalogSongs(isoCollectionCatalog(), SongListDialog::Mode::Iso, {}, isoDriverId(),
                            activeIsoMusicRow_, activeIsoSfxRow_);
   } else {
     dialog.setCatalogSongs(snesCollectionCatalog(), SongListDialog::Mode::Rom, romInfo_, driverId_,
