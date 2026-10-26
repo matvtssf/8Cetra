@@ -3090,8 +3090,12 @@ std::shared_ptr<const AkaoBank> buildNinSpcBankForImport(std::span<const std::ui
         transcoded.looped
             ? cursor + static_cast<std::uint32_t>(transcoded.loopBlock) * 16u
             : cursor;
-    art.sourceBrrBytes =
-        (loop > start ? loop : start + static_cast<std::uint32_t>(decoded.blocks) * 9u) - start;
+    // THE FULL SOURCE STREAM, NOT THE LOOP OFFSET (both N-SPC and Suzuki rows used this shape). For an
+    // interior loop the old expression stored `loop - start` — the attack region only — so the ARAM
+    // meter under-reported every looped instrument by its loop body, and a transplant route validating
+    // the payload (it needs the final END block) would refuse the truncated bytes. Neither DIR word is
+    // an end address; the loop START is `sourceBrrLoop` above.
+    art.sourceBrrBytes = static_cast<std::uint32_t>(decoded.blocks) * 9u;
     art.sourceBrrOffset = 0x100u + start;  // the .spc FILE offset, for the cross-SNES transplant
     art.sourceBrrLoop = loop > start ? loop - start : 0u;
     art.storedRateHz = static_cast<std::uint32_t>(std::lround(transcoded.storedRateHz));
@@ -3380,8 +3384,10 @@ std::shared_ptr<const AkaoBank> buildSuzukiSpcBankForImport(std::span<const std:
         transcoded.looped
             ? cursor + static_cast<std::uint32_t>(transcoded.loopBlock) * 16u
             : cursor;
-    art.sourceBrrBytes =
-        (loop > start ? loop : start + static_cast<std::uint32_t>(decoded.blocks) * 9u) - start;
+    // THE FULL SOURCE STREAM, NOT THE LOOP OFFSET — the same fix the N-SPC row above carries: an
+    // interior loop stored only its attack region here, under-reporting the ARAM meter and truncating
+    // any future transplant's payload. The loop START stays in `sourceBrrLoop` below.
+    art.sourceBrrBytes = static_cast<std::uint32_t>(decoded.blocks) * 9u;
     art.sourceBrrOffset = 0x100u + start;
     art.sourceBrrLoop = loop > start ? loop - start : 0u;
     art.storedRateHz = static_cast<std::uint32_t>(std::lround(transcoded.storedRateHz));
@@ -3396,14 +3402,22 @@ std::shared_ptr<const AkaoBank> buildSuzukiSpcBankForImport(std::span<const std:
       std::uint8_t adsr1 = 0;
       std::uint8_t adsr2 = 0;
       if ((gain & 0x80) != 0) {
+        // Direct gain: a constant level — INSTANT attack (nibble F; attack 0 is the S-DSP's
+        // SLOWEST, a seconds-long fade-in that reads as notes never starting). The same byte law
+        // the N-SPC builder measures (docs/132 section 2.5); cloned here so the two families'
+        // GAIN rows cannot drift — this block kept the pre-fix bytes (0x00 / 0x80|best) when the
+        // N-SPC twin got its instant attacks, and every Suzuki GAIN row faded in for seconds.
         const int level = (gain & 0x7f) * 7 / 127;
-        adsr1 = 0x00;
+        adsr1 = 0x0F;
         adsr2 = static_cast<std::uint8_t>((level & 7) << 5);
       } else {
         const unsigned rate = gain & 0x1f;
         double targetMs = ff4GainDecayToSilenceMs(rate);
         if (!std::isfinite(targetMs)) {
-          adsr1 = 0x00;
+          // Rate 0 is a HOLD at full level, and the attack must still be INSTANT: `adsr1 = 0x00`
+          // is ADSR mode with attack rate 0, the S-DSP's seconds-long fade-IN (the N-SPC twin's
+          // SMW hi-hat measurement). 0x8F/E0: instant attack, decay 0, sustain level 7 = hold.
+          adsr1 = 0x8F;
           adsr2 = 0xE0;
         } else {
           int best = 1;
@@ -3416,8 +3430,8 @@ std::shared_ptr<const AkaoBank> buildSuzukiSpcBankForImport(std::span<const std:
               best = d;
             }
           }
-          adsr1 = static_cast<std::uint8_t>(0x80 | (best << 4));
-          adsr2 = 0x00;
+          adsr1 = static_cast<std::uint8_t>(0x8F | (best << 4));  // ADSR mode, INSTANT attack (F), decay best
+          adsr2 = 0x00;  // sustain level 0, sustain rate 0: the note decays away
         }
       }
       art.adsrFields = akaoSnesEnvelopeFor(adsr1, adsr2);
