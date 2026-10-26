@@ -1131,6 +1131,30 @@ measurable at 60 Hz), the fade's terminal integer step, and a tempo change insid
   EFB -90, EVOL 48, EON $7F (1..7), FIR flat`, ActRaiser SFX at 147.06 BPM, SMW SFX at 136.72 BPM,
   All-Stars listing 95 songs and opening `Title` (177 notes, driver `smas`). Screenshots were looked
   at, not just captured (Song Info cards, effect rack tabs/lanes, SFX Volume tab, All-Stars list).
+* **The user's post-package reports, measured (the second pass after the first package):**
+  * *"detune in Sky Palast far too deep"* — the `$F4` tuning unit: fixed and pinned by
+    `ninspc_convert_audit` [3b] (§9.8.3).
+  * *"SFX speed a bit slow" / "why don't SFX show tempos?"* — the SFX-gated `$E7` and the fixed
+    engine rate (§9.8.5), with the Song Info card now showing the played 147.06 BPM; the packaged
+    screenshot was checked.
+  * *"the drums no longer play"* — measured at the shipped Player, not by ear: `ninspc_convert_audit`
+    [6] loads ActRaiser "04 Fillmoa" (1012 percussion notes) and SMW "05 Vanilla Dome" (197), checks
+    every drum note reaches a bank row whose sample lies inside the bank's sample section, then
+    RENDERS the drum track alone (all other tracks muted): peaks **8052/32767 (ActRaiser)** and
+    **2062/32767 (SMW)** against a silent all-muted control (peak 0), zero dynamic drops. So in this
+    build, songs whose sequence carries percussion DO play their drums end to end. The one song the
+    user named, Sky Palast, has **no percussion in its own data** (7 active tracks, zero `$CA-$DF`
+    notes, its 8th section pointer is `$0000`) — the music route has no drum hits to play there; if
+    the game drums it in Sky Palast they come from game-code SFX triggers, which a `.spc`/ROM music
+    route cannot reproduce (the same class as SMW's Yoshi drums). Still owed: the song the user
+    hears missing drums in, if it is one that carries percussion notes.
+  * *"volumes in some notes or sound effects aren't playing"* — `ninspc_convert_audit` [7] pins the
+    bridge's volume law on both fixtures: the Volume cell is the product of the driver's master and
+    track bytes (folded, never overwritten by the last writer), the Expression cell is the note-param
+    velocity through the hardware's 16-step ladder, and **neither cell is ever zero** (0 of both
+    fixtures' notes; the quietest ladder step the source asks for is $19/2 = 12/127, not silence);
+    every bridged note follows a program. A specific silent note would therefore be a source value
+    (a genuine `$ED`/`$E5` 0 or an envelope-mode row), so that report needs a song + track + time.
 * Mesen evidence is on disk under `scratch/nspc_audit2/**` (per-frame DSP register JSONL for
   Opening (4,507 frames, plus a same-run audio capture), SMW Title (4,804 frames/79.9 s), Fillmoa,
   SMW Title LFO, Satan, and the idle-driver All-Stars effect proof). One instance at a time, headless,

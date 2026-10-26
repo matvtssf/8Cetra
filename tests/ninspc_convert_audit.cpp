@@ -352,6 +352,192 @@ void auditPitch(const Loaded& opening) {
 }
 
 // ---------------------------------------------------------------------------------------------
+// 6. PERCUSSION — the user's "drums no longer play": every decoded drum note must reach a banked
+//    articulation with sample bytes, and the shipped Player must RENDER the drum track audibly.
+// ---------------------------------------------------------------------------------------------
+void auditPercussionOne(const Loaded& drums, const std::string& label, std::size_t expectedMin) {
+    std::size_t decodedDrums = 0;
+    std::vector<std::size_t> drumTracks;
+    for (std::size_t t = 0; t < drums.song.sequence.tracks.size(); ++t) {
+        std::size_t here = 0;
+        for (const Event& e : drums.song.sequence.tracks[t].events) {
+            if (e.category == Category::Note && e.mnemonic != nullptr &&
+                std::string_view(e.mnemonic) == "Percussion") {
+                ++here;
+            }
+        }
+        if (here > 0) {
+            decodedDrums += here;
+            drumTracks.push_back(t);
+        }
+    }
+    check(decodedDrums >= expectedMin, label + ": the decode still carries the drum notes (" +
+                                           std::to_string(decodedDrums) + ", at least " +
+                                           std::to_string(expectedMin) + " expected)");
+    check(hasTally(drums, "percussion note(s) mapped to kit programs"),
+          "the bridge reports the kit programs its drum notes map to");
+    // EVERY REACHED DRUM ROW HAS SAMPLE BYTES INSIDE THE BANK. A slot that resolves to a bank row
+    // whose spuStart falls outside the bank's sample section would play silence or garbage - the
+    // audible shape of "the drums no longer play".
+    const akseq::play::AkaoBank& bank = *drums.bank;
+    std::size_t drumRowsChecked = 0;
+    std::size_t drumRowsOutside = 0;
+    for (std::size_t t : drumTracks) {
+        for (const Event& e : drums.song.sequence.tracks[t].events) {
+            if (e.category != Category::Note || e.mnemonic == nullptr ||
+                std::string_view(e.mnemonic) != "Percussion") {
+                continue;
+            }
+            const int slot = static_cast<int>(e.opcode) -
+                             static_cast<int>(drums.song.probe.percussionStatusMin);
+            if (slot < 0 || static_cast<std::size_t>(slot) >= drums.song.slotToArticulation.size()) {
+                ++drumRowsOutside;
+                continue;
+            }
+            const std::int32_t art = drums.song.slotToArticulation[static_cast<std::size_t>(slot)];
+            if (art < 0 || static_cast<std::size_t>(art) >= bank.articulations.size()) {
+                ++drumRowsOutside;
+                continue;
+            }
+            const akseq::play::AkaoArticulation& row = bank.articulations[static_cast<std::size_t>(art)];
+            const bool inside = bank.sampleSize > 0 && row.spuStart >= bank.spuDest &&
+                                row.spuStart < bank.spuDest + bank.sampleSize;
+            if (inside) {
+                ++drumRowsChecked;
+            } else {
+                ++drumRowsOutside;
+            }
+        }
+    }
+    check(drumRowsOutside == 0, "every drum note reaches a bank row with sample bytes (" +
+                                    std::to_string(drumRowsChecked) + " checked, " +
+                                    std::to_string(drumRowsOutside) + " outside the sample section)");
+    // THE SHIPPED PLAYER, ONE TRACK AT A TIME: mute every track but the drum track and render 3 s.
+    // A drum route that is wired but silent (no program/sample, or the muted-flag handling eating
+    // the notes) reads peak 0 here; the all-muted render is the control that the energy is the
+    // drums and not a leak.
+    const std::size_t drumTrack = drumTracks.empty() ? 0 : drumTracks.front();
+    const auto peakOf = [&drums, drumTrack](std::uint64_t muteMask) {
+        akseq::play::Player player(drums.sequence, playerOptionsFor(drums));
+        player.setMutedTracks(muteMask);
+        std::vector<std::int16_t> pcm(2 * 512, 0);
+        int peak = 0;
+        for (int i = 0; i < 260; ++i) {  // ~3.0 s at 44.1 kHz
+            player.render(pcm.data(), 512);
+            for (std::int16_t s : pcm) peak = std::max(peak, std::abs(static_cast<int>(s)));
+        }
+        return std::pair<int, std::uint32_t>{peak, player.dynamicDrops()};
+    };
+    std::uint64_t drumOnlyMask = 0;
+    for (std::size_t t = 0; t < 64; ++t) {
+        if (t != drumTrack) drumOnlyMask |= (std::uint64_t{1} << t);
+    }
+    const auto [drumPeak, drops] = peakOf(drumOnlyMask);
+    const auto [mutePeak, muteDrops] = peakOf(~std::uint64_t{0});
+    check(drumPeak > 1000, "the drum track alone renders audible samples (peak " +
+                               std::to_string(drumPeak) + " of 32767)");
+    check(mutePeak < 100, "the all-muted control render is silent (peak " +
+                              std::to_string(mutePeak) + "), so the drum energy is the drums");
+    check(drops == 0 && muteDrops == 0,
+          "the drum render did not lose notes to voice allocation (dynamic drops " +
+              std::to_string(drops) + ")");
+}
+
+// The two drum-heavy fixtures: ActRaiser "04 Fillmoa" (1012 percussion notes on one track) and SMW
+// "05 Vanilla Dome" (197, on the Earlier percussion range) - one per driver family. Each is checked
+// at three levels: the DECODE carries the notes, every reachable drum SLOT maps to a bank row whose
+// sample lives inside the bank's sample section, and a drum-only Player render (all other tracks
+// muted) has real peak energy while an all-muted render is silent.
+void auditPercussion(const std::string& romA1, const std::string& romSmw) {
+    std::printf("\n[6] PERCUSSION — drum notes reach the bank and the Player\n");
+    Loaded a1;
+    std::string error;
+    if (loadSong(romA1, false, 3, &a1, &error)) {
+        auditPercussionOne(a1, "ActRaiser 04 Fillmoa", 900);
+    } else {
+        std::printf("  info ActRaiser drum fixture unavailable (%s)\n", error.c_str());
+    }
+    Loaded smw;
+    if (loadSong(romSmw, false, 4, &smw, &error)) {
+        auditPercussionOne(smw, "SMW 05 Vanilla Dome", 100);
+    } else {
+        std::printf("  info SMW drum fixture unavailable (%s)\n", error.c_str());
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// 7. VOLUME — the user's "the volumes in some notes or sound effects aren't playing". The bridge
+//    folds master x track into the model's Volume cell and the note-param velocity into Expression;
+//    a note is silent only if one of those is ZERO, which the driver never asks for at these
+//    fixtures' note-param indices (their ladder starts at $19/2). Pin the law, not the symptom.
+// ---------------------------------------------------------------------------------------------
+void auditVolumeOne(const Loaded& song, const std::string& label, std::size_t expectedMinNotes) {
+    std::printf("  -- %s\n", label.c_str());
+    std::size_t notes = 0;
+    std::size_t unprogrammed = 0;
+    std::size_t volumeZero = 0;
+    std::size_t expressionZero = 0;
+    std::size_t velocityZero = 0;
+    std::size_t velocityNotes = 0;
+    for (const auto& track : song.sequence.tracks) {
+        int program = -1;
+        for (const Event& e : track.events) {
+            if (e.opcode == 0xA1) {
+                program = static_cast<int>(e.raw[0]);
+            } else if (e.category == Category::Note) {
+                ++notes;
+                if (program < 0) ++unprogrammed;
+            } else if (e.opcode == 0xA3 && e.raw[0] == 0) {
+                ++volumeZero;
+            } else if (e.opcode == 0xA8) {
+                if (e.raw[0] == 0) ++expressionZero;
+                if (e.raw[0] == 12) ++velocityNotes;  // volumeTable[0]/2: the quietest ladder step
+            }
+        }
+    }
+    for (const auto& track : song.song.sequence.tracks) {
+        for (const Event& e : track.events) {
+            if (e.category == Category::Control && e.mnemonic != nullptr &&
+                std::string_view(e.mnemonic) == "NoteParam" && e.operandBytes >= 1 &&
+                (e.raw[0] & 15) == 0) {
+                ++velocityZero;
+            }
+        }
+    }
+    check(notes >= expectedMinNotes, label + ": the bridged song carries its notes (" +
+                                        std::to_string(notes) + ")");
+    check(unprogrammed == 0, "every bridged note follows a program (" +
+                                 std::to_string(unprogrammed) + " before any program)");
+    check(volumeZero == 0, "no bridged volume cell is zero (" + std::to_string(volumeZero) +
+                               " written 0 by the master x track product)");
+    check(expressionZero == 0, "no bridged expression cell is zero (" + std::to_string(expressionZero) +
+                                   " notes silenced by the velocity ladder)");
+    // The source DOES ask for the quietest ladder step on some note params (velIndex 0); that is the
+    // driver's own value (hardware volume table $19 -> /2 = 12 here), not a drop, so it is counted
+    // and printed rather than treated as a defect.
+    std::printf("  info notes under a velIndex-0 note param: %zu (expression 12/127 = the hardware's "
+                "quietest step, not silence)\n", velocityZero);
+    (void)velocityNotes;
+}
+
+void auditVolume(const std::string& romA1, const std::string& romSmw) {
+    std::printf("\n[7] VOLUME — velocity and volume cells are never silently zeroed\n");
+    Loaded a1;
+    std::string error;
+    if (loadSong(romA1, false, 3, &a1, &error)) {
+        auditVolumeOne(a1, "ActRaiser 04 Fillmoa", 1000);
+    } else {
+        std::printf("  info ActRaiser volume fixture unavailable (%s)\n", error.c_str());
+    }
+    Loaded smw;
+    if (loadSong(romSmw, false, 4, &smw, &error)) {
+        auditVolumeOne(smw, "SMW 05 Vanilla Dome", 200);
+    } else {
+        std::printf("  info SMW volume fixture unavailable (%s)\n", error.c_str());
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
 // 3b. TUNING — the N-SPC `$F4` byte is 1/256 SEMITONE, not the model's 0xD8 unit.
 // ---------------------------------------------------------------------------------------------
 void auditTuning(const std::string& romA1) {
@@ -546,6 +732,8 @@ void auditSongs() {
     auditEchoAudible(opening);
     auditPitch(opening);
     auditTuning(romA1);
+    auditPercussion(romA1, romSmw);
+    auditVolume(romA1, romSmw);
     auditTempo(opening, smw);
     auditSfxTempo(romA1);
     auditLoop(opening, smw);
