@@ -944,6 +944,9 @@ add_executable(test_akao_snes test_akao_snes.cpp)
 target_link_libraries(test_akao_snes PRIVATE akseq_core)
 target_compile_options(test_akao_snes PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
 add_test(NAME test_akao_snes COMMAND test_akao_snes)
+# The FF4 .spc acceptance exits 3 ("NOT RUN") when the gitignored fixtures are absent; ctest must report
+# that as a SKIP, not a FAILURE (docs/04 4.5 - the same law ff6_slur_windows and ff5_slot_map follow).
+set_tests_properties(test_akao_snes PROPERTIES SKIP_RETURN_CODE 3)
 
 # The Final Fantasy (NES, 1987) music decoder (docs/36). Fixture-free: the driver's own tables
 # are verbatim constants asserted against the document, and every stream in the walk tests is
@@ -1480,6 +1483,9 @@ target_compile_definitions(snes_sample_transplant PRIVATE
     "AKSEQ_FF7_DIR=\"${CMAKE_SOURCE_DIR}/FF7PSF\""
     "AKSEQ_SOURCE_DIR=\"${CMAKE_SOURCE_DIR}\"")
 add_test(NAME snes_sample_transplant COMMAND snes_sample_transplant)
+# The real-cartridge sections are the acceptance surface and are gitignored; without them the binary now
+# exits 3, so a fixtureless clone is a SKIP rather than a vacuous PASS (docs/04 4.5).
+set_tests_properties(snes_sample_transplant PROPERTIES SKIP_RETURN_CODE 3)
 
 # THE PS1 -> SNES CONVERT EXPORT (the user's 2026-10-19 rule): a PlayStation source's USED samples - and only
 # those - are decoded from PSX ADPCM, resampled to the S-DSP's 32 kHz, encoded as BRR into the supplied target
@@ -1672,6 +1678,9 @@ target_link_libraries(ct_snes PRIVATE akseq_core)
 target_compile_options(ct_snes PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
 target_compile_definitions(ct_snes PRIVATE "AKSEQ_CTSNES_DIR=\"${CMAKE_SOURCE_DIR}/CTSNES\"")
 add_test(NAME ct_snes COMMAND ct_snes)
+# Without the gitignored CTSNES retail fixtures the cartridge-facing sections never run; the binary now
+# exits 3 so a fixtureless clone is a SKIP rather than a vacuous PASS (docs/04 4.5).
+set_tests_properties(ct_snes PROPERTIES SKIP_RETURN_CODE 3)
 
 # NINTENDO DS / NITRO SOUND (2026-10-21, docs/121): the 2SF + SDAT/SSEQ/SBNK/SWAR input family. The
 # corpus measurement: the container's mapping law (the mini2sf u16 IS the INFO/SEQ record index; FF4's

@@ -3363,7 +3363,8 @@ int main() {
   ctVoiceOfLavosPitchSlides();
   ctVoiceOfLavosNoiseClock();
   ctVoiceOfLavosRenderDump();
-  if (fixturesPresent()) {
+  const bool retailFixtures = fixturesPresent();
+  if (retailFixtures) {
     retailSnapshots();
     ctRomSlotBankParity();
     ctNonSongHeaderRefusals();
@@ -3383,5 +3384,12 @@ int main() {
   }
   sampleNames();
   std::printf("ct_snes: %d check(s), %d failure(s)\n", g_checks, g_failures);
+  // "A SKIPPED GATE IS NEVER A PASSING GATE" (docs/04 4.5). Without the gitignored retail fixtures the
+  // cartridge-facing sections — this file's acceptance surface — never ran, so the run is a ctest SKIP
+  // (exit 3, registered in tests/CMakeLists.txt) rather than a PASS that verified nothing.
+  if (!retailFixtures) {
+    std::printf("  RESULT: NOT RUN (exit 3): the retail CT fixtures are absent.\n");
+    return 3;
+  }
   return g_failures == 0 ? 0 : 1;
 }

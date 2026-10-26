@@ -78,6 +78,10 @@ using akseq::codec::akao::Sequence;
 
 int failures = 0;
 int checks = 0;
+// Set by testRealCartridges when the gitignored cartridges were actually present and its sections ran;
+// the main tail turns a false into the exit-3 "NOT RUN" so a fixtureless machine is a ctest SKIP, not a
+// vacuous PASS (docs/04 4.5).
+bool g_realCartridgeSectionRan = false;
 
 void check(bool condition, const std::string& what) {
   ++checks;
@@ -1148,6 +1152,7 @@ void testRealCartridges() {
     std::printf("fixture section SKIPPED: the FF4/FF6 cartridges are not in the tree (fixtures are gitignored)\n");
     return;
   }
+  g_realCartridgeSectionRan = true;
   if (!haveFf5) {
     std::printf("fixture section: the FF5 cases are skipped (the FF5 cartridge is absent)\n");
   }
@@ -2057,17 +2062,33 @@ int main() {
   testChronoTriggerExports();
   // PS1 -> SNES program map: the model's FF7 programs must become the target snapshot's DIR slots. Gated on the
   // FF7 fixture set; when it is absent the section says so and the rest of the file still runs.
+  bool ps1MapRan = false;
   {
     Sequence ff7Song;
     std::string detail;
     const std::string path = std::string(AKSEQ_FF7_DIR) + "/FF7 999 Unused.psf";
     if (loadFf7Song(path, &ff7Song, &detail)) {
       testPs1ToSnesProgramMap(ff7Song);
+      ps1MapRan = true;
     } else {
       std::printf("PS1 -> SNES program map: SKIPPED (%s is not present): %s\n", path.c_str(), detail.c_str());
     }
   }
 
+  // "A SKIPPED GATE IS NEVER A PASSING GATE" (docs/04 4.5). The real-cartridge sections are this file's
+  // acceptance check: without the gitignored FF4/FF6 cartridges it verified nothing a fresh clone could
+  // mistake for coverage, so it exits 3 — which the CMake registration reports as a ctest SKIP, not a
+  // pass — instead of printing PASS over sections that never ran. (testRealCartridges reports whether it
+  // ran through its own printout; the flag below is what the fixture guard sets.)
+  if (g_realCartridgeSectionRan && !ps1MapRan) {
+    std::printf("snes sample transplant: PASS with the PS1 map skipped (the FF7 set is absent)\n");
+    return 0;
+  }
+  if (!g_realCartridgeSectionRan) {
+    std::printf("  RESULT: NOT RUN (exit 3): the FF4/FF6 cartridges are absent, so the transplant's "
+                "acceptance sections did not execute.\n");
+    return 3;
+  }
   if (failures != 0) {
     std::printf("snes sample transplant: %d of %d check(s) FAILED\n", failures, checks);
     return 1;
