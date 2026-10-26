@@ -1791,10 +1791,14 @@ std::atomic<bool> g_threadAlive{false};
 void httpSend(SOCKET s, int code, const char* status, const std::string& body,
               const char* contentType) {
   char header[512];
-  const int n = std::snprintf(header, sizeof(header),
-                              "HTTP/1.1 %d %s\r\nContent-Type: %s\r\nContent-Length: %d\r\n"
-                              "Connection: close\r\n\r\n",
-                              code, status, contentType, static_cast<int>(body.size()));
+  int n = std::snprintf(header, sizeof(header),
+                        "HTTP/1.1 %d %s\r\nContent-Type: %s\r\nContent-Length: %d\r\n"
+                        "Connection: close\r\n\r\n",
+                        code, status, contentType, static_cast<int>(body.size()));
+  // snprintf returns the WOULD-BE length on truncation and a negative value on failure; either fed to
+  // `send` reads past (or before) the buffer. Clamp to what is actually in `header`.
+  if (n < 0) n = 0;
+  if (n > static_cast<int>(sizeof(header)) - 1) n = static_cast<int>(sizeof(header)) - 1;
   send(s, header, n, 0);
   std::size_t sent = 0;
   while (sent < body.size()) {

@@ -744,7 +744,10 @@ struct Encoded {
   const Event& e = events[event];
   const std::size_t expected = 1u + e.operandBytes;
   if (expected != width) {
-    char buf[288];
+    // 512, NOT 288: the literal is ~246 characters and the four %zu fields alone can expand to 60
+    // more, so a long mnemonic ("CpuControlledJumpV2") pushed the worst case past the old buffer and
+    // the refusal's tail — the sentence that says WHY — was what got cut.
+    char buf[512];
     std::snprintf(buf, sizeof(buf),
                   "track %zu token %zu is %zu byte(s) but the model's event at byte 0x%X (0x%02X "
                   "%s) is %zu; a length-changing MML edit moves every byte after it, and the format "
