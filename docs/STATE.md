@@ -45,6 +45,28 @@ and real loop markers. Music fidelity remains the user's own later audit by thei
 Suzuki's unmeasured pitch/echo policy, the 8.5 ms ActRaiser SFX rate being derived not frame-traced) are
 listed in §9.8.8.
 
+## Unreleased — 0.8.1 (N-SPC follow-up: drums, fade direction, crash pitch, echo on ROM, 2026-10-25/26)
+
+The user's post-package reports are fixed and pinned by `ninspc_convert_audit` [8]–[11] plus the decode
+audit's percussion pins (`docs/132` **§9.8.9**, maintained since the audit round):
+**ActRaiser 1 ROM channel-7 drums** played the trumpet because the percussion base is the song's own `$FA`
+(the snapshot ARAM read was 0 in the cartridge route; now taken from the first `$FA`, `$CA`→row 17 /
+`$CB`→row 18 on both routes); the **`$spc` crash octave** was the driver's 0x24 pitch class (48+slot
+Standard / 36+slot Earlier, was 60+slot); the **ActRaiser 2 fade-in** was an expression fade from 127
+(loud→quiet) where the hardware ramps the volume cell 22→60 (quiet→loud); the **crash cymbal's tuning** now
+uses the driver's own pitch register `P=((pitchWord*$0217)>>8)` — Opening's crash row measures −15.16
+semitones against the hardware `$06A9` relation (−15.17), previously natural rate (15 semitones sharp);
+**SMW Star Road's hi-hat** plays its own 6-byte drum records (SRCN 6 / ADSR `$0E,$6A` / `$8C,$E0` — the
+Mesen capture's exact drum-voice registers) instead of melodic row 1's glockenspiel, with the melodic table
+bounded to its real 19 rows and the hi-hat pair 3.00 semitones apart matching hardware `$0EA1`/`$0C4E`; a
+GAIN-mode rate-0 slot is a full-level hold with an instant attack (the SMW drum render peak 4 → 1161).
+**Echo on the ROM route** is verified equal to the `.spc` route at the Player's echo unit
+(`snesEcho[present,enabled,steps=74280,audible=65113,volume=48]` on both); the ROM report's "reverb cues:
+none" line counts source `$C2` events and is not the Player's echo. Verified: zero-warning Release build,
+**ctest 184/184**, `tools/selftests_all.ps1` **16/16**, all eleven N-SPC/effect gates green. **Still open:**
+the ActRaiser SFX fixed tempo (measured ≈2.2× faster than the music tick — ≈4.8 ms/unit — but the absolute
+timer-period read is not yet trustworthy, so the constant is unchanged and §9.8.9 says so).
+
 ## Unreleased — 0.8.1 (bilingual audit round, 2026-10-25)
 
 `core/include/akseq/version.h` is bumped to **0.8.1**; the changelog entry is `docs/releases/0.8.1.md`

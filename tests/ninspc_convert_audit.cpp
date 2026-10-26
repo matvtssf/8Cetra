@@ -46,6 +46,7 @@
 #include <cstring>
 #include <fstream>
 #include <iterator>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -270,21 +271,29 @@ void auditEcho(const Loaded& opening) {
     check(hasTally(opening, "echo sends:"), "the bridge counts the per-voice route it applied");
 }
 
-void auditEchoAudible(const Loaded& opening) {
+void auditEchoAudible(const Loaded& opening, const Loaded& cart) {
     // THE END-TO-END FACT: the Player's echo unit leaves silence while the song plays. "present +
     // enabled" can be true with a dead route (the user's "no echo being used"), which is why the
-    // unit's own processed/audible counters are the check.
-    akseq::play::Player player(opening.sequence, playerOptionsFor(opening));
-    std::vector<std::int16_t> pcm(1024, 0);
-    for (int i = 0; i < 200; ++i) player.render(pcm.data(), 512);  // >= 2 s
-    const std::string summary = player.effectsDebugSummary();
-    const bool enabled = summary.find("snesEcho[present,enabled") != std::string::npos;
-    std::size_t audible = 0;
-    const std::size_t at = summary.find(",audible=");
-    if (at != std::string::npos) audible = static_cast<std::size_t>(std::stoul(summary.substr(at + 9)));
-    check(enabled, std::string("the Player runs the S-DSP echo: ") + summary);
-    check(audible > 1000, "the echo unit has produced " + std::to_string(audible) +
-                              " audible step(s) (a dead route reads 0)");
+    // unit's own processed/audible counters are the check. BOTH ROUTES: the .spc fixture and the
+    // ROM-assembled cartridge image — the user reported "echoes not playing when ROMs are loaded",
+    // so a route-dependent regression must fail here.
+    const auto echoIsAudible = [](const Loaded& song, const char* route) {
+        akseq::play::Player player(song.sequence, playerOptionsFor(song));
+        std::vector<std::int16_t> pcm(1024, 0);
+        for (int i = 0; i < 200; ++i) player.render(pcm.data(), 512);  // >= 2 s
+        const std::string summary = player.effectsDebugSummary();
+        const bool enabled = summary.find("snesEcho[present,enabled") != std::string::npos;
+        std::size_t audible = 0;
+        const std::size_t at = summary.find(",audible=");
+        if (at != std::string::npos) {
+            audible = static_cast<std::size_t>(std::stoul(summary.substr(at + 9)));
+        }
+        check(enabled, std::string("the ") + route + " route runs the S-DSP echo: " + summary);
+        check(audible > 1000, std::string("the ") + route + " echo unit has produced " +
+                                  std::to_string(audible) + " audible step(s) (a dead route reads 0)");
+    };
+    echoIsAudible(opening, ".spc fixture");
+    echoIsAudible(cart, "ROM");
     // THE FIR: the snapshot's coefficients are the honest fallback (a $F7 index names driver code);
     // the hardware capture's FIR for this song IS the flat 7F 00... curve, so it matches here.
     check(opening.sequence.snesEcho.fir[0] == 0x7F, "the captured FIR is kept (tap0 $7F, flat curve)");
@@ -814,6 +823,8 @@ void auditVolumeFades(const std::string& romA2) {
 //     S-DSP registers, scratch/nspc_audit2/diag/starrow_dsp.jsonl) shows exactly these records:
 //     slot 1 -> SRCN 6 / ADSR $0E,$6A, gain $40; slot 2 -> SRCN 6 / $8C,$E0, gain $70.
 // ---------------------------------------------------------------------------------------------
+[[nodiscard]] std::optional<double> drumRowSemis(const Loaded& song, std::size_t slot);  // [11] below
+
 void auditSmwPercussion(const std::string& smwDir) {
     std::printf("\n[10] SMW PERCUSSION — the drum records, not the melodic rows\n");
     Loaded star;
@@ -860,6 +871,15 @@ void auditSmwPercussion(const std::string& smwDir) {
               "; Mesen voice 3 shows $06/$8C/$E0/$70)");
     check(!star.song.percussionRecords[9].valid,
           "slot 9 has no record (the table ends with $FF padding), so it stays unplayable");
+    // PITCH: the record's own scale + low-byte note. Hardware (Mesen Star Road capture, drum voice):
+    // record 1 = $0EA1 and record 2 = $0C4E, a 3.00-semitone gap: ($0EA1/$0C4E = 2^(3/12)).
+    const auto rec1Semis = drumRowSemis(star, 1);
+    const auto rec2Semis = drumRowSemis(star, 2);
+    if (rec1Semis && rec2Semis) {
+        check(near(*rec1Semis - *rec2Semis, 3.0, 0.5),
+              "Star Road's two hi-hat records play 3.00 semitones apart (hardware $0EA1 vs $0C4E; " +
+                  std::to_string(*rec1Semis - *rec2Semis).substr(0, 5) + ")");
+    }
     // THE BANK: nine drum rows, one per valid record — and the bridge's drum notes resolve to them.
     std::size_t drumRows = 0;
     for (const auto& name : star.bank->articulationNames) {
@@ -876,6 +896,70 @@ void auditSmwPercussion(const std::string& smwDir) {
         check(vanilla.song.probe.percussionRecordAram == 0x5FA5 &&
                   vanilla.song.percussionRecords.size() == star.song.percussionRecords.size(),
               "Vanilla Dome finds the same resident drum-record table");
+    }
+}
+
+// The pitch a drum row actually plays at, in semitones relative to unity (the rendered-rate exponent
+// at its own drum note key); the same stored-rate shift applies to every row, so DIFFERENCES between
+// two rows are the hardware's pitch-register ratio exactly.
+[[nodiscard]] std::optional<double> drumRowSemis(const Loaded& song, std::size_t slot) {
+    namespace snes = akseq::codec::snes;
+    if (song.bank == nullptr || slot >= song.song.slotToArticulation.size()) return std::nullopt;
+    const std::int32_t row = song.song.slotToArticulation[slot];
+    if (row < 0 || static_cast<std::size_t>(row) >= song.bank->articulations.size()) {
+        return std::nullopt;
+    }
+    const auto& art = song.bank->articulations[static_cast<std::size_t>(row)];
+    const int baseKey = song.song.probe.profile == snes::NinSpcProfile::Earlier ? 36 : 48;
+    // The row's unity key also folds in the transcoded sample's stored-rate shift (the bank's
+    // 44.1 kHz register rate against the S-DSP's 32 kHz sample rate). Subtract it so the reported
+    // number is the DRIVER's pitch-register ratio alone: two rows with different stored rates
+    // otherwise compare like different chips.
+    double storedShift = 0.0;
+    if (art.storedRateHz > 0) {
+        storedShift = 12.0 * std::log2(static_cast<double>(art.storedRateHz) / 44100.0);
+    }
+    return static_cast<double>(baseKey + static_cast<int>(slot) - art.unityKey) +
+           static_cast<double>(art.fineTuneCents) / 100.0 - storedShift;
+}
+
+// ---------------------------------------------------------------------------------------------
+// 11. THE CRASH CYMBAL'S PITCH (ActRaiser Opening) — the user's "chipsynth says pitch 06A9".
+//     Hardware: the S-DSP PITCH register for the drum rows, from the same Mesen Opening capture:
+//     percussion slot 0 (instrument row 17, pitch word $0330) = $06A9; slot 1 (row 18, $07A8) =
+//     $1000. P = ((pitchWord * $0217) >> 8) mod $4000, which is the driver's own scale arithmetic.
+// ---------------------------------------------------------------------------------------------
+void auditActrDrumPitch(const Loaded& opening, const Loaded& cart) {
+    std::printf("\n[11] DRUM PITCH — the crash cymbal's $06A9 register\n");
+    const auto slot0 = drumRowSemis(opening, 0);
+    const auto slot1 = drumRowSemis(opening, 1);
+    if (!slot0 || !slot1) {
+        std::printf("  info Opening drum rows unavailable; the crash-pitch pin is skipped\n");
+        return;
+    }
+    // TARGET: pitch register 0x06A9 for slot 0 and 0x1000 for slot 1. Both rows' P derive from their
+    // instrument pitch words; the DIFFERENCE is independent of the sample-bank stored-rate shift.
+    const double expectedDelta = 12.0 * std::log2(0x06A9 / 4096.0);  // -15.17 semitones
+    check(near(*slot0 - *slot1, expectedDelta, 0.6),
+          "Opening's crash row plays " + std::to_string(*slot0 - *slot1).substr(0, 6) +
+              " semitones below the other drum (hardware P $06A9 vs $1000 = " +
+              std::to_string(expectedDelta).substr(0, 6) + ")");
+    // The $1000 row sits only the bank's own stored-rate shift (32 kHz sample against the model's
+    // 44.1 kHz register rate = -5.47 semitones) away from its natural rate. The OLD natural-rate row
+    // read 0 for both slots — which is exactly the crash tuning defect.
+    check(*slot0 < -14.0 && *slot0 > -16.5,
+          "the crash row's driver pitch is $06A9 (expected " +
+              std::to_string(expectedDelta).substr(0, 6) + " semitones; reads " +
+              std::to_string(*slot0).substr(0, 6) + ")");
+    check(*slot1 < 1.0 && *slot1 > -1.0,
+          "the $1000 drum row plays at its natural register (" +
+              std::to_string(*slot1).substr(0, 5) + " semitones)");
+    // BOTH ROUTES: the cartridge assembly uses the same bank builder, and the user listens to the ROM.
+    const auto romSlot0 = drumRowSemis(cart, 0);
+    const auto romSlot1 = drumRowSemis(cart, 1);
+    if (romSlot0 && romSlot1) {
+        check(near(*romSlot0 - *romSlot1, expectedDelta, 0.6),
+              "the ROM route's crash row carries the same $06A9 pitch relation");
     }
 }
 
@@ -904,9 +988,17 @@ void auditSongs() {
                 opening.bankDetail.c_str());
     std::printf("SMW Title: %zu track(s), %zu note(s)\n", smw.sequence.tracks.size(),
                 countNotes(smw.sequence));
+    // THE CARTRIDGE ROUTE, loaded before the echo checks so the same assertion covers both routes
+    // (the user reported "echoes not playing when ROMs are loaded").
+    Loaded cart;
+    if (!loadSong(romA1, false, 0, &cart, &error)) {
+        std::printf("skip: %s\n", error.c_str());
+        std::exit(3);
+    }
     auditStaccato(opening);
     auditEcho(opening);
-    auditEchoAudible(opening);
+    auditEchoAudible(opening, cart);
+    auditActrDrumPitch(opening, cart);
     auditPitch(opening);
     auditTuning(romA1);
     auditPercussion(romA1, romSmw);
@@ -919,12 +1011,9 @@ void auditSongs() {
     auditLoop(opening, smw);
     // The ActRaiser CTX fixtures exist too (the cartridge's own song), so a ROM-only build still
     // exercises the assembly path: both routes must agree on the melodic bank.
-    Loaded cart;
-    if (loadSong(romA1, false, 0, &cart, &error)) {
-        check(countNotes(cart.sequence) == countNotes(opening.sequence),
-              "the ROM route and the .spc fixture decode the same note count (" +
-                  std::to_string(countNotes(cart.sequence)) + ")");
-    }
+    check(countNotes(cart.sequence) == countNotes(opening.sequence),
+          "the ROM route and the .spc fixture decode the same note count (" +
+              std::to_string(countNotes(cart.sequence)) + ")");
 }
 
 int emitOracleSpc(const std::string& dir) {

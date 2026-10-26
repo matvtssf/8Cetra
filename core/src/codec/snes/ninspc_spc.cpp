@@ -1169,7 +1169,7 @@ base::Result<NinSpcSong> decodeNinSpcSpc(std::span<const std::uint8_t> spc,
             record.adsr2 = aram[at + 2];
             record.gain = aram[at + 3];
             record.pitchWord =
-                static_cast<std::uint16_t>(aram[at + 4] | (aram[at + 5] << 8));
+                static_cast<std::uint16_t>((aram[at + 4] << 8) | aram[at + 5]);
             const bool srcnOk = probe.dirEntryCount == 0
                                     ? record.srcn != 0xff
                                     : record.srcn < probe.dirEntryCount;

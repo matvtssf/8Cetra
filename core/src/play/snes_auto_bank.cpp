@@ -3157,8 +3157,58 @@ std::shared_ptr<const AkaoBank> buildNinSpcBankForImport(std::span<const std::ui
     int fineCents = 0;
     ninSpcTuningForScale(slot.pitchScale, rootKey, fineCents);
     const RateTuningShift shift = rateTuningShift(transcoded.storedRateHz);
-    art.unityKey = (naturalKey >= 0 ? naturalKey : rootKey) - shift.semitones;
-    art.fineTuneCents = fineCents + shift.cents + transcoded.loopPitchCorrectionCents;
+    // ---- THE DRIVER'S PERCUSSION PITCH (2026-10-25 follow-up, the user's crash cymbal) ---------
+    //
+    // A drum row must sound at the PITCH REGISTER the driver actually computes, which is the
+    // instrument's own scale word, NOT the sample's natural rate. Measured on the Opening hardware
+    // capture against the two drum slots' records:
+    //   Standard (ActRaiser): P = ((pitchWord * $0217) >> 8) mod 14 bits. Row 17's word $0330
+    //     gives $06A9 — the user's "chipsynth shows pitch 06A9" — and row 18's $07A8 gives $1000.
+    //     The old natural-rate drum row played slot 0 a factor of 1705/4096 too high (~15 semitones).
+    //   Earlier (SMW): the 6-byte record's high byte is the signed scale and its LOW byte's bit 6-0
+    //     is a note off $24 (the driver reads `AND A,#$7F; ADC A,$43`): Star Road's record 1
+    //     ($07/$A4) gives P = (($0700*$0217)>>8) * 2^0 = $0EA1 and record 2 ($07/$A1) gives
+    //     $0EA1 * 2^(-3/12) = $0C4E — both exactly what the Mesen capture's drum voice shows.
+    // The row's unity key carries the scale ratio so a note of key `naturalKey` plays at P.
+    double drumSemis = 0.0;
+    bool haveDrumPitch = false;
+    if (naturalKey >= 0) {
+      if (song.probe.profile == snes::NinSpcProfile::Earlier) {
+        const std::uint16_t word = slot.pitchScale;
+        const std::uint8_t hi = static_cast<std::uint8_t>(word >> 8);
+        const std::uint8_t lo = static_cast<std::uint8_t>(word & 0xFF);
+        std::uint32_t base =
+            static_cast<std::uint32_t>(static_cast<std::int8_t>(hi) << 8) & 0xFFFFu;
+        base = (base * 0x0217u) >> 8;
+        const int note = static_cast<int>(lo & 0x7F) - 0x24;
+        if (base > 0) {
+          drumSemis = 12.0 * std::log2(static_cast<double>(base) / 4096.0) +
+                      static_cast<double>(note);
+          haveDrumPitch = true;
+        }
+      } else {
+        // P = ((pitchWord * $0217) >> 8), wrapped to the S-DSP's 14-bit register. The RAW word is
+        // not the register: leaving that step out made the pin below compare a word against a
+        // register and the row landed ~9 semitones off.
+        std::uint32_t registerPitch = (0x0217u * slot.pitchScale) >> 8;
+        if (registerPitch > 0x3FFFu) {
+          registerPitch = ((registerPitch & 0x3FFFu) * 256u) / 0x0217u;
+        }
+        if (registerPitch > 0) {
+          drumSemis = 12.0 * std::log2(static_cast<double>(registerPitch) / 4096.0);
+          haveDrumPitch = true;
+        }
+      }
+    }
+    if (haveDrumPitch) {
+      const double whole = std::floor(drumSemis);
+      art.unityKey = naturalKey - static_cast<int>(whole) - shift.semitones;
+      art.fineTuneCents = static_cast<int>(std::lround((drumSemis - whole) * 100.0)) +
+                          shift.cents + transcoded.loopPitchCorrectionCents;
+    } else {
+      art.unityKey = (naturalKey >= 0 ? naturalKey : rootKey) - shift.semitones;
+      art.fineTuneCents = fineCents + shift.cents + transcoded.loopPitchCorrectionCents;
+    }
     ++tunedRows;
     bank.articulations.push_back(art);
     bank.articulationNames.push_back(name);

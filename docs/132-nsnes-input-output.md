@@ -1201,18 +1201,56 @@ percussion pins):
    ramps of the driver's master×channel product inserted in tick order: measured 64 steps, folded
    volume **22 → 60 rising** on that track, with zero expression-cell fades left in the song.
 
-**Reproduced, not yet fixed (next pass, with the measurements already taken):** SMW's percussion and
-instrument mapping. A fresh Mesen capture of "09 Star Road.spc" (DSP register file per frame, SPC ARAM
-readable as memory type 1 right after launch) shows the four melodic voices on SRCN 4/5/6/16 while the
-music instrument table decoded at $5F46 (20 rows) contains no SRCN 6 instrument, and the live driver's
-zp `$5F` reads **$1A** (not the snapshot's 0). So SMW's percussion/instrument lookup uses a different
-table/pointer path than the current reader assumes (the $05CE percussion path calls `$0D56` with a
-6-byte record pointer and writes 4 DSP registers from it) — this is the likely single cause of both SMW
-symptoms (hi-hat as glockenspiel, Vanilla Dome playing an instrument early), and it is being traced
-against the fixture captures. The SFX tempo measurement is likewise in progress: the previous rate was
-a derivation (8.5 ms from the driver's timer arithmetic) and the user reports effects still slow, so it
-will be measured by writing the SFX trigger into a playing snapshot's driver (the Mesen ARAM seam above)
-rather than kept as a derivation.
+4. **The Earlier dialect's drums are a SEPARATE 6-BYTE RECORD TABLE, and the driver names it in its
+   code.** The user's "Star Road's hi-hat plays the glockenspiel". SMW's percussion path sets the dp
+   `$14/$15` pointer to a constant and indexes 6-byte records by slot — and because the SPC700's
+   `MOV dp,#imm` is encoded **imm-first** (`8F imm dp`, proven by VGMTrans's own `8f 5d f2 8f ?? f3`
+   DIR-write pattern), the bytes the old disassembly misread as `MOV $A5,#$14; MOV $5F,#$15` are
+   actually `MOV $14,#$A5; MOV $15,#$5F` = **pointer `$5FA5`**, exactly where the record table sits.
+   The Earlier music instrument area is therefore 19 five-byte melodic rows at `$5F46` followed by
+   nine six-byte drum records at `$5FA5` (contiguous, ending exactly at the upload block's end):
+   `[SRCN, ADSR1, ADSR2, GAIN, pitch-high, pitch-low]`. Measured on the Star Road Mesen capture: the
+   drum voice (track 4 = voice 3, the song's only percussion track) played **exactly records 1 and 2**
+   — SRCN 6 with ADSR `$0E/$6A`/gain `$40` and SRCN 6 with `$8C/$E0`/gain `$70` — for slots `$D1` and
+   `$D2`. The old reader resolved the slots against the MELODIC rows (row 1's glockenspiel), which is
+   the wrong sample the user heard. The decoder now finds the record pointer by the content anchor
+   (the pointer build above the melodic table at a whole-5-byte offset), bounds the melodic table to
+   19 rows (the record bytes read at the 5-byte stride used to become invented instruments — the
+   "wrong samples everywhere" class), and parses the records with the DIR entry count as validation.
+   The bank maps each slot to its record's SRCN/ADSR/pitch: nine drum rows, no melodic fallback.
+   Envelope fix in the same pass: a GAIN-mode slot whose rate is 0 is a **full-level HOLD**, not
+   `adsr1 = 0` (which is ADSR-mode attack rate 0, a seconds-long fade-In): the SMW drum render was
+   peak 4/32767 before and reads 1161/32767 after.
+5. **Percussion pitch is the driver's own pitch-register arithmetic, not the sample's natural rate.**
+   The user's "chipsynth says pitch 06A9" for the crash cymbal. The driver computes
+   `P = ((pitchWord * $0217) >> 8)` (wrapped to the S-DSP's 14-bit register) and plays the drum at
+   that register; the bank's drum rows used to play every drum at its natural rate (P = `$1000`).
+   Measured on the Opening hardware capture: instrument row 17 (pitch word `$0330`) = **`$06A9`**,
+   row 18 (`$07A8`) = `$1000` — the two drum slots' exact registers. The bank's drum rows now fold the
+   scale ratio into the row's unity key (Standard: the formula above; Earlier: the record's high byte
+   is the signed scale and bits 6-0 of its LOW byte are a note off `$24`, which reproduces Star Road's
+   `$0EA1`/`$0C4E` pair exactly). Pinned by `ninspc_convert_audit` [11] (crash row = −15.16 semitones
+   against the −15.17 hardware relation, on both the `.spc` and ROM routes) and [10] (the two hi-hat
+   records are 3.00 semitones apart, matching `$0EA1` vs `$0C4E`).
+6. **Echo on the ROM route: no defect found in the engine, and the report line that said otherwise is
+   a source-scan artifact.** The user's "echoes not playing when ROMs are loaded". `ninspc_convert_audit`
+   [2] now runs the Player on BOTH routes and requires the echo unit's own processed/audible counters:
+   the `.spc` fixture route and the ROM-assembled route both report
+   `snesEcho[present,enabled,steps=74280,audible=65113,volume=48]` — byte-identical effect state. The
+   ROM report's "reverb cues (per track): none — every channel stays dry" counts `$C2` events in the
+   *source* stream, which for N-SPC is `$F5` instead; it is not the Player's echo. (The `$F5 $7F $30
+   $30` and `$F7` events, the DSP block bytes, and the bridge's per-voice sends are equal on both
+   routes.) Anyone still hearing dry ROM playback should check the binary: the packaged build predates
+   this round's N-SPC fixes.
+
+**Still open (measured, not yet applied): ActRaiser SFX tempo.** The committed rate is a derivation
+(8.5 ms from the main-loop timer arithmetic), and the user reports effects still slow. A direct
+measurement of the driver's own accumulators in a running ActRaiser snapshot (Mesen ARAM reads of dp
+`$43`/`$51` over 4 s, counted wraps) gives an SFX tick about **2.2× faster than the music tick** under
+the same song's tempo (Opening: music tick 10.449 ms → SFX unit ≈ 4.8 ms, i.e. ≈ 260 BPM at 48 ppqn)
+— the same direction as the user's report. The next pass needs one clean absolute timer-period read
+(the SPC700 I/O-counter reads through the MCP memory seam are not yet trustworthy) before the fixed
+period constant is changed and pinned.
 
 ## 10. THE CROSS-SONG SPILL REPORT: TESTED AT THE APP LEVEL (2026-10-24)
 
