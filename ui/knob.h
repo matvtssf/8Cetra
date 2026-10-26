@@ -96,6 +96,7 @@ class Knob : public QWidget {
   bool dragging_ = false;
   int dragFromY_ = 0;
   int dragFromValue_ = 0;
+  double wheelAccum_ = 0.0;  // fractional wheel notches, kept between events for trackpads
   bool committing_ = false;
   QLineEdit* editor_ = nullptr;
 };

@@ -122,13 +122,20 @@ void Knob::mouseReleaseEvent(QMouseEvent* event) {
 }
 
 void Knob::wheelEvent(QWheelEvent* event) {
-  const int notches = event->angleDelta().y() / 120;
+  // TRACKPADS AND FREE-SCROLL WHEELS send deltas smaller than one notch's 120 units, and integer
+  // division turned every one of them into 0 — the knob never moved and the pane underneath
+  // scrolled instead. The fractional part is kept between events (capped like
+  // `zoomFactorForWheelDelta` caps a zoom delta), so small deltas still produce one step between
+  // them while a normal notched wheel behaves exactly as before.
+  wheelAccum_ = std::clamp(wheelAccum_ + event->angleDelta().y() / 120.0, -3.0, 3.0);
+  const int notches = static_cast<int>(wheelAccum_);
+  wheelAccum_ -= notches;
   if (notches == 0) {
-    QWidget::wheelEvent(event);
+    event->accept();
     return;
   }
   // Accepted, so the wheel turns the knob instead of scrolling the pane it lives in.
-  applyUserValue(value_ + (notches > 0 ? 1 : -1));
+  applyUserValue(value_ + notches);
   event->accept();
 }
 
