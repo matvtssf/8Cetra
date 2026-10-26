@@ -43,6 +43,13 @@ WHAT THE WINDOW SHOWS, AND WHERE IT COMES FROM (nothing is invented).
       bodies are written at 22.05 kHz so the "Play PSX / Play SNES / A -> B" comparison is at the same
       pitch as the SNES original. CT's conversion is non-uniform (loops unrolled 1.7x-5.6x), so its
       bodies are always written at 44.1 kHz; the info line reports the measured q either way.
+    * Octave buttons ("PSX body pitch", shortcuts `[` and `]`): the rate law above covers FF6's known
+      cluster, but a body can still be stored an octave off (CT has no single conversion law, and some
+      FF6 bodies sit outside the measured q band), which makes it play too fast to recognise. The
+      buttons transpose the PSX body by one octave at a time (-3..+3) by resampling it into a cached
+      WAV -- the stored WAV files are never rewritten -- while "Play SNES" and "A -> B" keep the SNES
+      original at its own pitch, so a mismatch stays audible instead of being hidden. Press "play" after
+      changing pitch if auto-play is off.
 
 USAGE
     python tools/name_psx_samples.py                      # FF6 PSX namer window (the one you run)
@@ -62,7 +69,8 @@ USAGE
     band covers, the empty rows with their usage and best SNES guess, the SNES-library WAV check and
     the extraction counts against docs/107. `--selftest` checks the extraction, the decoder against
     core/src/chip/test_spu_adpcm.cpp's hand-derived vectors, the manifest round trip and one commit on
-    a temporary copy, the WAV cache, and that the window builds and lists the samples.
+    a temporary copy, the WAV cache, the octave resampler, and that the window builds and lists the
+    samples.
 
 WHAT IT REFUSES TO DO
     * It never invents a name and never writes a metadata field. Only each row's `name` is written;
@@ -570,6 +578,50 @@ def _write_wav(path: str, samples: list[int], rate: int) -> None:
         handle.writeframes(pcm.tobytes())
 
 
+def transpose_wav(path: str, shift: int, out_dir: str) -> str:
+    """Write a copy of `path` transposed by `shift` octaves (tape-style: same rate, more/fewer frames).
+
+    The stored conversion can leave a body an octave off its natural pitch; a body stored an octave
+    high plays too fast to recognise. Resampling to twice the frames at the SAME WAV rate (shift -1)
+    makes it play an octave lower AND slower, which is the audition the naming needs. The source WAV
+    is never rewritten; the caller caches the returned path by source mtime and shift.
+    """
+    import array
+    import wave
+
+    os.makedirs(out_dir, exist_ok=True)
+    with wave.open(path, "rb") as handle:
+        channels = handle.getnchannels()
+        width = handle.getsampwidth()
+        rate = handle.getframerate()
+        frames = handle.readframes(handle.getnframes())
+    if channels != 1 or width != 2:
+        raise ValueError("expected mono 16-bit PCM, got %d channel(s) / %d byte(s)"
+                         % (channels, width))
+    source = array.array("h")
+    source.frombytes(frames)
+    if sys.byteorder != "little":  # pragma: no cover - Windows/x86 is little endian
+        source.byteswap()
+    factor = 2.0 ** shift
+    count = max(1, int(round(len(source) / factor)))
+    shifted: list[int] = []
+    for index in range(count):
+        position = index * factor
+        base = int(position)
+        if base >= len(source):
+            break
+        fraction = position - base
+        if fraction and base + 1 < len(source):
+            value = source[base] * (1.0 - fraction) + source[base + 1] * fraction
+        else:
+            value = float(source[base])
+        shifted.append(max(-32768, min(32767, int(round(value)))))
+    target = os.path.join(out_dir, "%s_%+d.wav"
+                          % (os.path.splitext(os.path.basename(path))[0], shift))
+    _write_wav(target, shifted, rate)
+    return target
+
+
 def ensure_audition_wavs(game_id: str, manifest: Manifest, extraction: Extraction,
                          force: bool = False, out_dir: str | None = None) -> str:
     """Build/refresh scratch/psx/<game>/wav/NNN.wav (display order) and return the directory.
@@ -742,6 +794,9 @@ class PsxApp(namer.App):
     def __init__(self, root: tk.Tk, folder: str, game_id: str) -> None:
         self.game_id = game_id
         self.game = GAMES[game_id]
+        self.octave = 0            # PSX-body playback transposition, in octaves (-3..+3)
+        self.pitch_cache: dict[tuple[str, float, int], str] = {}  # transposed WAVs, by source+shift
+        self.pitch_dir = os.path.join(folder, "pitch")
         super().__init__(root, folder, os.path.join(REPO_ROOT, self.game["manifest"]), None)
         self.root.title("%s sample namer -- %s" % (self.game["title"], self.game["manifest"]))
         self._install_psx_ui()
@@ -753,7 +808,8 @@ class PsxApp(namer.App):
 
     # -- construction --------------------------------------------------------------
     def _install_psx_ui(self) -> None:
-        """Trim the SNES-only controls and point the candidate box at the SNES original."""
+        """Trim the SNES-only controls, point the candidate box at the SNES original, add octave."""
+        play_button = None
         for widget in _walk(self.root):
             try:
                 text = str(widget.cget("text"))
@@ -763,6 +819,8 @@ class PsxApp(namer.App):
                 widget.master.pack_forget()  # no GM patch is stored for a PSX body
             elif text == "Is Drum / Percussion Hit":
                 widget.pack_forget()
+            elif text.startswith("Play  (Space)"):
+                play_button = widget
             elif text.startswith("Play bank"):
                 widget.config(text="Play PSX")
             elif text.startswith("Play candidate"):
@@ -775,6 +833,30 @@ class PsxApp(namer.App):
                 widget.pack_forget()  # the store is one manifest, not a folder of WAVs
             elif text.startswith("Probables"):
                 widget.config(text="SNES original (measured match -- confirm by ear)")
+        if play_button is not None:
+            self._build_octave_row(play_button)
+
+    def _build_octave_row(self, play_button) -> None:
+        """PSX-body octave buttons, packed under the playback buttons (SNES side stays at its pitch)."""
+        from tkinter import ttk
+
+        panel = play_button.master.master  # button -> buttons row -> right-hand panel
+        row = ttk.Frame(panel)
+        ttk.Label(row, text="PSX body pitch:", font=("Segoe UI", 10)).pack(side="left")
+        ttk.Button(row, text="- octave  [", width=11,
+                   command=lambda: self.nudge_octave(-1)).pack(side="left", padx=(6, 2))
+        self.octave_label = ttk.Label(row, text="0", width=5, anchor="center",
+                                      font=("Consolas", 10, "bold"))
+        self.octave_label.pack(side="left")
+        ttk.Button(row, text="+ octave  ]", width=11,
+                   command=lambda: self.nudge_octave(1)).pack(side="left", padx=2)
+        ttk.Button(row, text="reset", width=6, command=self.reset_octave).pack(side="left", padx=(6, 0))
+        try:
+            row.pack(anchor="w", pady=(6, 0), after=play_button.master)
+        except tk.TclError:  # pragma: no cover - pack(-after) is present in Tk 8.6
+            row.pack(anchor="w", pady=(6, 0))
+        self.root.bind("[", self._shortcut(lambda _event: self.nudge_octave(-1)))
+        self.root.bind("]", self._shortcut(lambda _event: self.nudge_octave(1)))
 
     # -- per-sample display --------------------------------------------------------
     def _show(self, position: int) -> None:
@@ -809,8 +891,9 @@ class PsxApp(namer.App):
         ratio = row.get("rateRatio")
         if isinstance(ratio, (int, float)):
             stored = "  stored q %.3f" % ratio
-        lines.append("sha256 %s...  %03d.wav  %.2f kHz%s"
-                     % (row["sha256"][:16], position, rate / 1000.0, stored))
+        pitch = "  playing %+d oct" % self.octave if self.octave else ""
+        lines.append("sha256 %s...  %03d.wav  %.2f kHz%s%s"
+                     % (row["sha256"][:16], position, rate / 1000.0, stored, pitch))
         documents = body.get("documents") or ()
         if documents:
             lines.append("heard in: " + ", ".join(documents[:3])
@@ -852,6 +935,103 @@ class PsxApp(namer.App):
             self.cand_list.insert(tk.END, text)
         self.cand_list.selection_clear(0, tk.END)
         self.cand_list.selection_set(0)
+
+    # -- octave playback (PSX body only) -------------------------------------------
+    # WHY THE BUTTONS EXIST. playback_rate() covers FF6's measured octave cluster, but a body can
+    # still be stored an octave off (CT has no single conversion law, and a few FF6 bodies sit outside
+    # the measured q band), so it plays too fast to recognise. Transposing only the PSX body lets the
+    # SNES original stay at its own pitch, which is exactly what makes the mismatch audible instead of
+    # hidden. The shift is -3..+3 octaves, applied by transposing a cached copy (transpose_wav), never
+    # by rewriting the audition cache.
+    def nudge_octave(self, delta: int, play: bool = True) -> None:
+        target = max(-3, min(3, self.octave + delta))
+        changed = target != self.octave
+        self.octave = target
+        self._refresh_octave()
+        if play and changed and self.sampler.wavs:
+            self.play_current()
+        elif changed:
+            self.status.config(text="PSX body pitch %+d octave%s"
+                                    % (self.octave, "" if self.octave else " (stored)"))
+
+    def reset_octave(self, play: bool = True) -> None:
+        changed = self.octave != 0
+        self.octave = 0
+        self._refresh_octave()
+        if play and changed and self.sampler.wavs:
+            self.play_current()
+        elif changed:
+            self.status.config(text="PSX body pitch back to the stored rate")
+
+    def _refresh_octave(self) -> None:
+        label = getattr(self, "octave_label", None)
+        if label is None:
+            return
+        label.config(text="0" if self.octave == 0 else "%+d oct" % self.octave)
+
+    def _pitched_wav(self, path: str, shift: int) -> str:
+        """The cached transposed copy of `path` (rebuilt if the source WAV changed)."""
+        path = os.path.abspath(path)
+        try:
+            stamp = round(os.path.getmtime(path), 6)
+        except OSError:
+            stamp = 0.0
+        key = (path, stamp, shift)
+        cached = self.pitch_cache.get(key)
+        if cached and os.path.exists(cached):
+            return cached
+        target = transpose_wav(path, shift, self.pitch_dir)
+        self.pitch_cache[key] = target
+        return target
+
+    def _play(self, path: str, loop: bool = False) -> None:
+        """sample_namer's single-channel player, with the PSX-body octave shift applied."""
+        if not path:
+            return
+        if self.octave == 0:
+            super()._play(path, loop)
+            return
+        try:
+            pitched = self._pitched_wav(path, self.octave)
+        except Exception as exc:
+            self.status.config(text="cannot transpose %s: %s" % (os.path.basename(path), exc))
+            return
+        super()._play(pitched, loop)
+        self.status.config(text="playing %s  (PSX body pitch %+d octave)"
+                                % (os.path.basename(path), self.octave))
+
+    def play_candidate(self) -> None:
+        """The SNES original always plays at its own pitch; only the PSX body is transposed."""
+        row = self._selected_candidate()
+        if row is None:
+            return
+        if not row.get("path"):
+            self.status.config(text="no WAV for %s (re-run the exporter)" % row["name"])
+            return
+        namer.App._play(self, row["path"])
+
+    def compare_sounds(self) -> None:
+        """PSX body (transposed) then the selected SNES original (untransposed), back to back."""
+        if self.compare_job is not None:
+            try:
+                self.root.after_cancel(self.compare_job)
+            except Exception:
+                pass
+            self.compare_job = None
+        row = self._selected_candidate()
+        self.play_current()
+        if row is None or not row.get("path"):
+            return
+        delay = self._duration_ms(self.sampler.path_of(self.position)) + 150
+        self.compare_job = self.root.after(delay, lambda: namer.App._play(self, row["path"]))
+        self.status.config(text="PSX body, then %s  (SNES original)" % row["name"])
+
+    def _duration_ms(self, path: str) -> int:
+        """Duration used to chain play-all and A -> B; a transposed body is 2^n slower/faster."""
+        duration = namer.App._duration_ms(path)
+        if self.octave:
+            duration = int(duration / (2.0 ** self.octave))
+        return max(200, duration)
 
 
 # --------------------------------------------------------------------------------------------------
@@ -998,6 +1178,8 @@ def selftest() -> int:
             failures += 1
 
     print("name_psx_samples -- selftest")
+    import wave as wavemodule  # noqa: F401  (used by the WAV-cache and octave sections below)
+
     print("[1] the PSX extraction reproduces the importer's counts (docs/107 section 4.2)")
     manifests: dict[str, Manifest] = {}
     extractions: dict[str, Extraction] = {}
@@ -1097,7 +1279,43 @@ def selftest() -> int:
               "the octave-stored bodies are the ones written at 22.05 kHz (%d)"
               % len(octave_rows), str(len(octave_rows)))
 
-    print("[5] the window builds on this manifest")
+    print("[5] the octave playback control (PSX body only; SNES original untouched)")
+    with tempfile.TemporaryDirectory() as tmp:
+        import array
+        import wave
+
+        tone_path = os.path.join(tmp, "tone.wav")
+        tone = [0, 1000, 2000, 3000, 4000, 5000, 6000, 7000]
+        _write_wav(tone_path, tone, 44100)
+        with wave.open(tone_path, "rb") as handle:
+            base_frames = handle.getnframes()
+            base_rate = handle.getframerate()
+        lower = transpose_wav(tone_path, -1, os.path.join(tmp, "pitch"))
+        with wave.open(lower, "rb") as handle:
+            lower_frames = handle.getnframes()
+            lower_rate = handle.getframerate()
+            lower_pcm = array.array("h")
+            lower_pcm.frombytes(handle.readframes(lower_frames))
+        upper = transpose_wav(tone_path, +1, os.path.join(tmp, "pitch"))
+        with wave.open(upper, "rb") as handle:
+            upper_frames = handle.getnframes()
+            upper_pcm = array.array("h")
+            upper_pcm.frombytes(handle.readframes(upper_frames))
+        check(lower_frames == 2 * base_frames,
+              "an octave down doubles the frames at the same rate",
+              "%d vs %d" % (lower_frames, base_frames))
+        check(lower_rate == base_rate,
+              "the octave-down copy keeps the source rate (tape-style shift)", str(lower_rate))
+        check(lower_pcm[0] == 0 and abs(lower_pcm[2] - 1000) <= 1,
+              "the octave-down copy is linearly interpolated, not sample-repeated",
+              str(list(lower_pcm[:4])))
+        check(upper_frames == base_frames // 2,
+              "an octave up halves the frames", "%d vs %d" % (upper_frames, base_frames))
+        check(list(upper_pcm[:4]) == [0, 2000, 4000, 6000],
+              "the octave-up copy drops alternate samples (twice the pitch)",
+              str(list(upper_pcm[:4])))
+
+    print("[6] the window builds on this manifest")
     try:
         wav_dir = ensure_audition_wavs("ff6psx", manifests["ff6psx"], extractions["ff6psx"])
         snes_rows = load_snes_rows("ff6psx")
@@ -1111,7 +1329,11 @@ def selftest() -> int:
         peak = max((max(abs(low), abs(high)) for low, high, _rms in app.wave_data), default=None)
         check(len(app.sampler.wavs) == len(manifests["ff6psx"].rows),
               "all %d bodies are listed" % len(app.sampler.wavs))
-        check(app.sampler.named_count == 71, "71 of 76 bodies are named", str(app.sampler.named_count))
+        expected_named = sum(1 for row in manifests["ff6psx"].rows
+                             if (row.get("name") or "").strip())
+        check(app.sampler.named_count == expected_named,
+              "%d of %d bodies are named" % (expected_named, len(manifests["ff6psx"].rows)),
+              str(app.sampler.named_count))
         row = app.sampler.manifest_row(0)
         candidates = app.sampler.candidates_of(0)
         check(bool(candidates), "the most-used body has SNES candidates")
@@ -1124,6 +1346,72 @@ def selftest() -> int:
         check(peak is not None and peak > 0.0, "the waveform drew a non-zero peak", "peak %s" % peak)
         check("instrument record" in app.info.cget("text"),
               "the info line reports the instrument-record coverage")
+        check(hasattr(app, "octave_label"), "the octave control is on the window")
+        app.nudge_octave(-1, play=False)
+        check(app.octave == -1 and "-1" in app.octave_label.cget("text"),
+              "Octave down sets the PSX body one octave down", app.octave_label.cget("text"))
+        app.nudge_octave(1, play=False)
+        app.nudge_octave(1, play=False)
+        check(app.octave == 1, "Octave up reaches +1", str(app.octave))
+        app.reset_octave(play=False)
+        check(app.octave == 0 and app.octave_label.cget("text") == "0",
+              "reset returns to the stored pitch")
+        body_wav = app.sampler.path_of(0)
+        lowered = app._pitched_wav(body_wav, -1)
+        with wave.open(body_wav, "rb") as handle:
+            body_frames = handle.getnframes()
+        with wave.open(lowered, "rb") as handle:
+            pitched_frames = handle.getnframes()
+        check(abs(pitched_frames - 2 * body_frames) <= 2,
+              "a real body transposes to twice the frames", "%d vs %d" % (pitched_frames, body_frames))
+        check(lowered == app._pitched_wav(body_wav, -1), "the transposed body is cached")
+        check(app._duration_ms(body_wav) == namer.App._duration_ms(body_wav),
+              "the stored pitch leaves the chained-playback wait unchanged")
+        app.octave = -1
+        check(app._duration_ms(body_wav) >= namer.App._duration_ms(body_wav),
+              "an octave down lengthens the chained-playback wait")
+        app.octave = 0
+
+        # THE WIRING, WITHOUT MAKING A SOUND: a fake winsound records what the player is handed.
+        # This is the check that would fail if _play/play_candidate were not overridden: the body
+        # would go to the untransposed WAV, or the SNES original would get transposed.
+        class _FakeWinsound:
+            SND_FILENAME = 1
+            SND_ASYNC = 2
+            SND_LOOP = 4
+            played: list = []
+
+            @classmethod
+            def PlaySound(cls, path, flags=None):
+                cls.played.append((path, flags))
+
+        real_winsound = namer.winsound
+        namer.winsound = _FakeWinsound
+        try:
+            app.nudge_octave(-1, play=False)
+            _FakeWinsound.played.clear()
+            app.play_current()
+            played = _FakeWinsound.played[-1][0] if _FakeWinsound.played else ""
+            check(bool(played) and played.endswith("-1.wav"),
+                  "Play PSX hands the transposed copy to the player", played)
+            check(bool(played) and os.path.abspath(played).startswith(
+                      os.path.abspath(app.pitch_dir) + os.sep),
+                  "the transposed copy lives in the pitch cache")
+            app.reset_octave(play=False)
+            _FakeWinsound.played.clear()
+            app.play_current()
+            played = _FakeWinsound.played[-1][0] if _FakeWinsound.played else ""
+            check(played == app.sampler.path_of(app.position),
+                  "stored pitch plays the audition WAV itself", played)
+            app.refresh_candidates()
+            _FakeWinsound.played.clear()
+            app.play_candidate()
+            played = _FakeWinsound.played[-1][0] if _FakeWinsound.played else ""
+            check(bool(played) and played == app.sampler.candidates_of(app.position)[0]["path"],
+                  "Play SNES plays the SNES original untransposed", played)
+        finally:
+            namer.winsound = real_winsound
+            app.octave = 0
         root.destroy()
     except Exception as exc:  # pragma: no cover - a headless machine is not a store failure
         print("  SKIP  the window check: %s" % exc)
@@ -1194,7 +1482,7 @@ def main(argv: list[str]) -> int:
         print("  (no flag)   open the namer window for --game (default ff6psx)")
         print("  --report    print naming state, instrument coverage, and fixture counts")
         print("  --extract   rebuild the scratch/psx/<game>/wav audition cache")
-        print("  --selftest  run the extraction, decoder, store, cache and window checks")
+        print("  --selftest  run the extraction, decoder, store, cache, pitch and window checks")
         return 0
     try:
         if "--selftest" in args:
