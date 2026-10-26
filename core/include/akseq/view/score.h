@@ -149,6 +149,9 @@ struct ScoreAnnotation {
   const char* nameKey = "score.effect.other";
   const char* textKey = "";
   const char* detailKey = "";
+  // SHORT UNTRANSLATED TEXT for a proper noun the catalog cannot own - an instrument name in a program-change
+  // direction ("-> Strings"). Empty means "use the catalog keys". The UI prefers this when it is set.
+  std::string text;
   // A raw citation, untranslated like the docs identifiers elsewhere ("docs/77 FF7 0xB4").
   std::string citation;
 };

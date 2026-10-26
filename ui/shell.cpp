@@ -3646,6 +3646,14 @@ void MainWindow::buildUi() {
                              3000);
   });
   mainStack_->addWidget(score_);  // index 6
+  // THE INSPECTOR'S HAND-OFF: the same effect, seen in the editor that owns it. The score is read-only, so
+  // "Show in Sequencer" selects the annotated track and opens the Sequencer tab; the rack then shows that
+  // track's own effect pages.
+  connect(score_, &ScoreView::effectRackRequested, this, [this](int track) {
+    if (track >= 0) selectTrackForCheck(track);
+    onRailChanged(5);  // the Sequencer sits directly below the Score tab
+    refreshEffectRack();
+  });
 
   // ---- the empty-state page: what the body shows when every tab is hidden ----------------
   //
@@ -14186,6 +14194,12 @@ QWidget* MainWindow::dialogForCheck(const QString& which) {
   // it back for the caller to show.
   if (which == QLatin1String("unsaved")) {
     return new UnsavedChangesDialog(theme_, this);
+  }
+  // THE SCORE'S EFFECT INSPECTOR (docs/149): the same dialog a chip click opens, built from the first effect
+  // annotation on the page. It exists as a capture seam because a modal that is only reachable by clicking a
+  // 20px chip is a surface no screenshot check could ever look at.
+  if (which == QLatin1String("score-inspector")) {
+    return score_ != nullptr ? score_->makeInspectorForCheck(this) : nullptr;
   }
   if (which == QLatin1String("songlistpane")) {
     auto* pane = new SongListPane(theme_, nullptr);

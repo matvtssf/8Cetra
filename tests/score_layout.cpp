@@ -329,7 +329,75 @@ void checkSystemStateSaysWhenMeterIsAssumed() {
         "the assumed meter is marked unmeasured, not presented as fact");
 }
 
-// ---- 8. no-note guard ------------------------------------------------------------------------
+// ---- 8. instrument changes and key estimation ------------------------------------------------
+void checkProgramChangeDirection() {
+  Sequence seq;
+  seq.ppqn = 48;
+  Track track;
+  Event first;
+  first.category = Category::Control;
+  first.opcode = 0xA1;
+  first.operandBytes = 1;
+  first.operand = 0;
+  first.raw[0] = 0;
+  track.events.push_back(first);
+  track.events.push_back(noteEvent(0, 60, 48));
+  track.events.push_back(noteEvent(48, 62, 48));
+  Event change;
+  change.category = Category::Control;
+  change.opcode = 0xA1;
+  change.operandBytes = 1;
+  change.tick = 96;
+  change.operand = 5;
+  change.raw[0] = 5;
+  track.events.push_back(change);
+  track.events.push_back(noteEvent(96, 64, 48));
+  track.endTick = 144;
+  seq.tracks.push_back(std::move(track));
+
+  ScoreOptions options;
+  options.programNames = {"Piano", "", "", "", "", "Strings"};
+  const ScoreLayout layout = akseq::view::buildScoreLayout(seq, options);
+  const auto* staff = topStaff(layout);
+  check(staff != nullptr, "the program-change song has a staff");
+  if (staff == nullptr) return;
+  const auto it = std::find_if(staff->annotations.begin(), staff->annotations.end(),
+                               [](const ScoreAnnotation& a) {
+                                 return a.nameKey != nullptr &&
+                                        std::string(a.nameKey) == "score.program.change";
+                               });
+  check(it != staff->annotations.end(), "a program change becomes a direction");
+  if (it == staff->annotations.end()) return;
+  check(it->placement == ScoreAnnotationPlacement::AboveStaff,
+        "the instrument change is placed above the staff");
+  check(it->tick == 96, "the direction sits at the change's tick");
+  check(it->text.find("Strings") != std::string::npos,
+        "the direction names the program from the bank table, not its number");
+}
+
+void checkKeySignatureEstimator() {
+  std::vector<int> cMajor(12, 0);
+  cMajor[0] = 10;
+  cMajor[4] = 6;
+  cMajor[7] = 8;
+  check(akseq::view::keySignatureForHistogram(cMajor) == 0, "C major estimates no accidentals");
+
+  std::vector<int> gMajor(12, 0);
+  gMajor[7] = 10;
+  gMajor[2] = 8;
+  gMajor[11] = 6;
+  gMajor[6] = 1;
+  check(akseq::view::keySignatureForHistogram(gMajor) == 1, "G major estimates one sharp");
+
+  std::vector<int> fMajor(12, 0);
+  fMajor[5] = 10;
+  fMajor[0] = 8;
+  fMajor[9] = 6;
+  fMajor[10] = 1;
+  check(akseq::view::keySignatureForHistogram(fMajor) == -1, "F major estimates one flat");
+}
+
+// ---- 9. no-note guard ------------------------------------------------------------------------
 void checkEmptySongIsNotACrash() {
   Sequence seq;
   seq.ppqn = 48;
@@ -353,6 +421,8 @@ int main() {
   checkVibratoAnnotation();
   checkOpcodeDoesNotDecideSymbol();
   checkSystemStateSaysWhenMeterIsAssumed();
+  checkProgramChangeDirection();
+  checkKeySignatureEstimator();
   checkEmptySongIsNotACrash();
   std::printf("%d check(s), %d failure(s)\n", g_checks, g_failures);
   return g_failures == 0 ? 0 : 1;

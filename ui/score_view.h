@@ -56,12 +56,18 @@ class ScoreView : public QWidget {
   void retranslate();
   // Printable facts for a headless check: systems, staves, notes, rests, annotations, meter state.
   [[nodiscard]] std::string report() const;
+  // The effect inspector, built for a capture (`--shot-dialog score-inspector`). Returns null when the page
+  // has no effect annotation to inspect. The caller shows it; the dialog is the one a chip click opens.
+  [[nodiscard]] QWidget* makeInspectorForCheck(QWidget* parent) const;
 
  signals:
   // A click on the page. The tick is on the MUSIC timeline, the one the transport and Player use.
   void seekRequested(std::int32_t musicTick);
   // A click on a notehead: audition the note's own track and key through the shell's audition path.
   void noteAuditionRequested(int track, int key);
+  // The inspector's "Show in Sequencer" button: the shell selects this track and opens the rack's tab so the
+  // same effect can be seen in the editor that owns it.
+  void effectRackRequested(int track);
 
  private:
   Theme theme_;

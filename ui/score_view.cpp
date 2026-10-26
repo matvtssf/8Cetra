@@ -11,15 +11,18 @@
 #include <QAbstractScrollArea>
 #include <QCheckBox>
 #include <QComboBox>
+#include <QDialog>
 #include <QFontMetricsF>
 #include <QHBoxLayout>
 #include <QLabel>
 #include <QMouseEvent>
 #include <QPainter>
 #include <QPainterPath>
+#include <QPushButton>
 #include <QScrollBar>
 #include <QSignalBlocker>
 #include <QToolButton>
+#include <QToolTip>
 #include <QVBoxLayout>
 #include <QWheelEvent>
 
@@ -28,6 +31,7 @@
 #include <functional>
 #include <iterator>
 #include <map>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -84,6 +88,9 @@ QString number(double value, int decimals = 2) {
 // The page's short word for an annotation. The canonical name comes from the catalog; the direction word is
 // the notation convention ("vib."), which the catalog also holds so it translates.
 QString annotationWord(const ScoreAnnotation& a) {
+  // A proper noun the catalog cannot own (an instrument name) arrives as text; otherwise the direction word or
+  // the canonical effect name is a locale key.
+  if (!a.text.empty()) return QString::fromStdString(a.text);
   if (a.textKey != nullptr && a.textKey[0] != '\0') {
     const std::string text = word(a.textKey);
     if (!text.empty()) return QString::fromStdString(text);
@@ -108,12 +115,118 @@ QString annotationValue(const ScoreAnnotation& a) {
   return {};
 }
 
+// The inspector's plain-text body: the same facts the effect rack prints for a typed node, in one place so a
+// tooltip and the modal cannot word one annotation two ways.
+QString annotationInspectorText(const ScoreAnnotation& a) {
+  QString text = annotationWord(a);
+  const QString value = annotationValue(a);
+  if (!value.isEmpty()) text += QStringLiteral(" ") + value;
+  if (!a.citation.empty()) text += QStringLiteral("\n") + QString::fromStdString(a.citation);
+  if (a.opcode != 0) {
+    text += QStringLiteral("\nbyte 0x%1  %2 %3 %4")
+                .arg(a.opcode, 2, 16, QLatin1Char('0'))
+                .arg(a.raw[0], 2, 16, QLatin1Char('0'))
+                .arg(a.raw[1], 2, 16, QLatin1Char('0'))
+                .arg(a.raw[2], 2, 16, QLatin1Char('0'));
+  }
+  return text;
+}
+
 int beamsForDenominator(int denominator) {
   if (denominator <= 8) return 0;
   return denominator == 16 ? 2 : denominator == 32 ? 3 : denominator == 64 ? 4 : 0;
 }
 
 }  // namespace
+
+// ---------------------------------------------------------------------------------------------
+// The effect inspector
+// ---------------------------------------------------------------------------------------------
+//
+// THE PAGE'S HALF OF "EVERY ANNOTATION CARRIES ITS EVIDENCE". Clicking a chip shows the canonical effect, its
+// value in the model's unit, the driver BYTE with operands, the docs citation and the NodeLaw badge - the same
+// facts the effect rack's node list prints. It does not edit anything: the score is still read-only.
+class ScoreEffectInspector : public QDialog {
+ public:
+  ScoreEffectInspector(const Theme& theme, const ScoreAnnotation& annotation, QWidget* parent)
+      : QDialog(parent) {
+    setWindowTitle(qword("score.inspector"));
+    setModal(true);
+    setStyleSheet(theme.dialogStyleSheet());
+    auto* column = new QVBoxLayout(this);
+    column->setContentsMargins(metrics::kPad, metrics::kPad, metrics::kPad, metrics::kPad);
+    column->setSpacing(metrics::kPadSmall);
+
+    auto* title = new QLabel(annotationWord(annotation), this);
+    title->setObjectName(QStringLiteral("scoreInspectorTitle"));
+    QFont titleFont = theme.uiFont(2, true);
+    title->setFont(titleFont);
+    column->addWidget(title);
+
+    const auto addRow = [this, column, &theme](const char* key, const QString& value, QColor colour) {
+      auto* row = new QWidget(this);
+      auto* layout = new QHBoxLayout(row);
+      layout->setContentsMargins(0, 0, 0, 0);
+      layout->setSpacing(metrics::kPad);
+      auto* name = new QLabel(qword(key), row);
+      name->setMinimumWidth(96);
+      name->setFont(theme.uiFont(-1));
+      layout->addWidget(name);
+      auto* text = new QLabel(value, row);
+      text->setWordWrap(true);
+      text->setTextInteractionFlags(Qt::TextSelectableByMouse);
+      text->setFont(theme.uiFont(-1));
+      text->setStyleSheet(QStringLiteral("color: %1;").arg(colour.name()));
+      layout->addWidget(text, 1);
+      column->addWidget(row);
+    };
+
+    if (!annotation.citation.empty()) {
+      addRow("score.inspector.citation", QString::fromStdString(annotation.citation), theme.textDim);
+    }
+    if (annotation.opcode != 0) {
+      addRow("score.inspector.byte",
+             QStringLiteral("0x%1  %2 %3 %4")
+                 .arg(annotation.opcode, 2, 16, QLatin1Char('0'))
+                 .arg(annotation.raw[0], 2, 16, QLatin1Char('0'))
+                 .arg(annotation.raw[1], 2, 16, QLatin1Char('0'))
+                 .arg(annotation.raw[2], 2, 16, QLatin1Char('0')),
+             theme.textPrimary);
+    }
+    const QString value = annotationValue(annotation);
+    if (!value.isEmpty()) {
+      addRow("score.inspector.value", value, theme.textPrimary);
+    }
+    addRow("score.inspector.tick", QString::number(annotation.tick), theme.textPrimary);
+    addRow("score.inspector.law", lawBadge(annotation.law),
+           annotation.law == akseq::edit::NodeLaw::Measured ? theme.textPrimary : theme.caution);
+    const std::string detail = word(annotation.detailKey);
+    if (!detail.empty()) {
+      auto* explain = new QLabel(QString::fromStdString(detail), this);
+      explain->setWordWrap(true);
+      explain->setFont(theme.uiFont(-1));
+      explain->setStyleSheet(QStringLiteral("color: %1;").arg(theme.textDim.name()));
+      column->addWidget(explain);
+    }
+
+    auto* buttons = new QHBoxLayout();
+    buttons->addStretch(1);
+    auto* close = new QPushButton(qword("score.inspector.close"), this);
+    auto* open = new QPushButton(qword("score.inspector.sequencer"), this);
+    close->setObjectName(QStringLiteral("scoreInspectorClose"));
+    open->setObjectName(QStringLiteral("scoreInspectorOpen"));
+    buttons->addWidget(close);
+    buttons->addWidget(open);
+    column->addLayout(buttons);
+    connect(close, &QPushButton::clicked, this, &QDialog::reject);
+    connect(open, &QPushButton::clicked, this, [this]() {
+      if (onOpenRack) onOpenRack();
+      accept();
+    });
+  }
+
+  std::function<void()> onOpenRack;
+};
 
 // ---------------------------------------------------------------------------------------------
 // The canvas
@@ -125,6 +238,7 @@ class ScoreCanvas : public QAbstractScrollArea {
     setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
     setObjectName(QStringLiteral("scoreCanvas"));
     viewport()->setAutoFillBackground(false);
+    viewport()->setMouseTracking(true);
   }
 
   void setTheme(const Theme& theme) {
@@ -172,6 +286,18 @@ class ScoreCanvas : public QAbstractScrollArea {
     return layout_.partList;
   }
   [[nodiscard]] int partFilter() const { return partFilter_; }
+  // The first effect a chip represents, for the capture seam (`--shot-dialog score-inspector`) and for a check
+  // that the inspector has something real to show.
+  [[nodiscard]] std::optional<ScoreAnnotation> firstEffectAnnotation() const {
+    for (const ScoreSystem& system : layout_.systems) {
+      for (const ScoreStaff& staff : system.staves) {
+        for (const ScoreAnnotation& a : staff.annotations) {
+          if (a.placement == ScoreAnnotationPlacement::EffectStrip) return a;
+        }
+      }
+    }
+    return std::nullopt;
+  }
   void setZoom(double space) {
     options_.pixelsPerSpace = std::clamp(space, 4.5, 16.0);
     rebuildLayout();
@@ -188,6 +314,9 @@ class ScoreCanvas : public QAbstractScrollArea {
 
   void setAuditionHandler(std::function<void(int, int)> handler) { onAudition_ = std::move(handler); }
   void setSeekHandler(std::function<void(std::int32_t)> handler) { onSeek_ = std::move(handler); }
+  void setInspectorHandler(std::function<void(const ScoreAnnotation&)> handler) {
+    onInspector_ = std::move(handler);
+  }
 
   [[nodiscard]] std::string report() const {
     std::string out = "score: systems=" + std::to_string(layout_.systems.size()) +
@@ -248,13 +377,34 @@ class ScoreCanvas : public QAbstractScrollArea {
     }
     const QPointF pagePos(event->position().x() - kPageX,
                           event->position().y() + verticalScrollBar()->value() - kPageY);
-    // A notehead first: a click on one auditions that note, the same contract as the piano roll's keys.
+    // AN EFFECT CHIP FIRST: it is the only clickable thing below the staff, and it opens the inspector rather
+    // than seeking (a seek there would be a surprising consequence of asking what a mark means).
+    for (auto it = chipHits_.rbegin(); it != chipHits_.rend(); ++it) {
+      if (it->first.contains(pagePos)) {
+        if (onInspector_) onInspector_(it->second);
+        return;
+      }
+    }
+    // A notehead: a click on one auditions that note, the same contract as the piano roll's keys.
     if (onAudition_ && hitNote(pagePos, &hitTrack_, &hitKey_)) {
       onAudition_(hitTrack_, hitKey_);
       return;
     }
     const std::int32_t modelTick = tickForPageX(pagePos.x());
     if (onSeek_ && modelTick >= 0) onSeek_(modelToMusic(modelTick));
+  }
+
+  void mouseMoveEvent(QMouseEvent* event) override {
+    const QPointF pagePos(event->position().x() - kPageX,
+                          event->position().y() + verticalScrollBar()->value() - kPageY);
+    for (auto it = chipHits_.rbegin(); it != chipHits_.rend(); ++it) {
+      if (it->first.contains(pagePos)) {
+        QToolTip::showText(event->globalPosition().toPoint(), annotationInspectorText(it->second), this);
+        return;
+      }
+    }
+    QToolTip::hideText();
+    QAbstractScrollArea::mouseMoveEvent(event);
   }
 
  private:
@@ -440,6 +590,7 @@ class ScoreCanvas : public QAbstractScrollArea {
 
   // ---- painting ------------------------------------------------------------------------------
   void paintEvent(QPaintEvent*) override {
+    chipHits_.clear();
     QPainter p(viewport());
     p.setRenderHint(QPainter::Antialiasing, true);
     p.fillRect(viewport()->rect(), theme_.windowBg);
@@ -743,7 +894,7 @@ class ScoreCanvas : public QAbstractScrollArea {
       for (std::size_t k = i; k < j; ++k) {
         const ScoreNote& note = staff.notes[k];
         if (!note.hasPitchSlide) continue;
-        const double targetY = note.y - note.slideSemitones * (space / 2.0);
+        const double targetY = note.y - note.slideSemitones * (space / 4.0);
         const double targetX = note.x + std::clamp(static_cast<double>(note.slideLength) * 1.2, 8.0, 40.0);
         p.setPen(QPen(theme_.effectPitchWheel, 1.2));
         p.drawLine(QPointF(note.x + 0.7 * space, note.y), QPointF(targetX, targetY));
@@ -883,6 +1034,7 @@ class ScoreCanvas : public QAbstractScrollArea {
         p.drawRoundedRect(box, 2.0, 2.0);
         p.setPen(theme_.textPrimary);
         p.drawText(box.adjusted(4.0, 0.0, -2.0, 0.0), Qt::AlignLeft | Qt::AlignVCenter, chip);
+        chipHits_.emplace_back(box, a);
         ++stripRow;
         if (stripRow > 1) stripRow = 0;
       } else if (a.placement == ScoreAnnotationPlacement::OnNote) {
@@ -1025,6 +1177,10 @@ class ScoreCanvas : public QAbstractScrollArea {
   std::vector<std::pair<int, int>> modelToMusic_;
   std::function<void(int, int)> onAudition_;
   std::function<void(std::int32_t)> onSeek_;
+  std::function<void(const ScoreAnnotation&)> onInspector_;
+  // The effect-strip chips drawn last paint, with the annotation each one stands for: the hit test and the
+  // picture are therefore one list, not two that could disagree about where a chip is.
+  std::vector<std::pair<QRectF, ScoreAnnotation>> chipHits_;
   int hitTrack_ = -1;
   int hitKey_ = -1;
 };
@@ -1095,6 +1251,12 @@ ScoreView::ScoreView(const Theme& theme, QWidget* parent) : QWidget(parent), the
 
   canvas_->setAuditionHandler([this](int track, int key) { emit noteAuditionRequested(track, key); });
   canvas_->setSeekHandler([this](std::int32_t tick) { emit seekRequested(tick); });
+  canvas_->setInspectorHandler([this](const ScoreAnnotation& annotation) {
+    ScoreEffectInspector dialog(theme_, annotation, this);
+    const int track = annotation.track;
+    dialog.onOpenRack = [this, track]() { emit effectRackRequested(track); };
+    dialog.exec();
+  });
   connect(group_, &QComboBox::currentIndexChanged, this, [this](int index) {
     canvas_->setGrouping(index == 1   ? ScoreGrouping::Instrument
                          : index == 2 ? ScoreGrouping::Part
@@ -1213,5 +1375,11 @@ void ScoreView::refreshPartChooser() {
 }
 
 std::string ScoreView::report() const { return canvas_->report(); }
+
+QWidget* ScoreView::makeInspectorForCheck(QWidget* parent) const {
+  const std::optional<ScoreAnnotation> annotation = canvas_->firstEffectAnnotation();
+  if (!annotation.has_value()) return nullptr;
+  return new ScoreEffectInspector(theme_, *annotation, parent);
+}
 
 }  // namespace akseq::ui

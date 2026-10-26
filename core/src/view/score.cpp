@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cmath>
 #include <cstdio>
 #include <map>
@@ -785,6 +786,42 @@ ScoreLayout buildScoreLayout(const Sequence& sequence, const ScoreOptions& optio
       for (const ScoreAnnotation& a : scoreAnnotations(sequence, static_cast<std::uint8_t>(t),
                                                        options.showEffects)) {
         base.annotations.push_back(a);
+      }
+    }
+    // INSTRUMENT CHANGES, as directions above the staff. Only on a single-track part: on a Part page the
+    // programs of several tracks interleave and a "-> Strings" at every note would be noise, not a direction.
+    // The Instrument grouping already SPLITS a part at a program change, so it needs no mark either.
+    const bool singleTrack =
+        part.trackMask != 0 && (part.trackMask & (part.trackMask - 1)) == 0;
+    if (singleTrack) {
+      const auto programName = [&options](int program) {
+        if (program >= 0 && static_cast<std::size_t>(program) < options.programNames.size() &&
+            !options.programNames[static_cast<std::size_t>(program)].empty()) {
+          return options.programNames[static_cast<std::size_t>(program)];
+        }
+        return std::string("Program ") + std::to_string(program);
+      };
+      int previous = -1;
+      std::size_t emitted = 0;
+      for (const SourceNote& source : part.notes) {
+        if (source.program == previous) continue;
+        if (previous >= 0 && emitted < 48) {
+          ScoreAnnotation a;
+          a.track = static_cast<std::uint8_t>(std::countr_zero(part.trackMask));
+          a.placement = ScoreAnnotationPlacement::AboveStaff;
+          a.scope = ScoreEffectScope::Track;
+          a.tick = source.tick;
+          a.glyph = ScoreSymbol::None;
+          a.law = edit::NodeLaw::Measured;
+          a.opcode = 0xA1;
+          a.nameKey = "score.program.change";
+          a.detailKey = "score.program.change.detail";
+          a.text = "-> " + programName(source.program);
+          a.citation = "docs/77 program change (0xA1)";
+          base.annotations.push_back(std::move(a));
+          ++emitted;
+        }
+        previous = source.program;
       }
     }
   }

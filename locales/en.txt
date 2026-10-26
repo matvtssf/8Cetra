@@ -2395,6 +2395,18 @@ score.effect.pan.detail = Pan position (left, centre or right).
 score.effect.send.detail = The per-track echo or reverb send, on or off.
 score.effect.adsr.detail = A change to one of the envelope's fields.
 score.effect.switch.detail = A production switch with no standard notation.
+#. The effect inspector a click on a chip opens.
+score.inspector = Effect
+score.inspector.citation = Source
+score.inspector.byte = Byte
+score.inspector.value = Value
+score.inspector.tick = Tick
+score.inspector.law = Evidence
+score.inspector.close = Close
+score.inspector.sequencer = Show in Sequencer
+#. A program change drawn as a direction above the staff.
+score.program.change = Instrument change
+score.program.change.detail = The track switches the instrument it plays here; the name is the loaded bank's own.
 #. The system-state header block.
 score.state.tempo = Tempo
 score.state.tempo.value = ♩ = {bpm}

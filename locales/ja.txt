@@ -2180,6 +2180,18 @@ score.effect.pan.detail = パン位置 (左・中央・右)。
 score.effect.send.detail = トラックごとのエコー/リバーブセンドのオン・オフ。
 score.effect.adsr.detail = エンベロープ項目の変更。
 score.effect.switch.detail = 標準の記譜法がない制作上のスイッチ。
+#. チップをクリックすると開くエフェクトインスペクタ。
+score.inspector = エフェクト
+score.inspector.citation = 出典
+score.inspector.byte = バイト
+score.inspector.value = 値
+score.inspector.tick = ティック
+score.inspector.law = 根拠
+score.inspector.close = 閉じる
+score.inspector.sequencer = シーケンサーで表示
+#. 譜面上の指示として描くプログラムチェンジ。
+score.program.change = 楽器変更
+score.program.change.detail = この位置でトラックが演奏する楽器を切り替えます。名前は読み込んだバンクのものです。
 #. 曲全体の状態を示すヘッダー欄。
 score.state.tempo = テンポ
 score.state.tempo.value = ♩ = {bpm}

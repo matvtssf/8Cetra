@@ -733,14 +733,29 @@ Neither blocks the work: the plan starts with the page, and export is additive.
 
 - The full symbol triage appendix (§4) is not written out yet; the registry/status model exists but only the
   drawn symbols have rows.
-- The effect **inspector** (click a chip → byte/physical value/citation) is not built; the annotation carries
-  the data already, so it is a modal plus a hit test.
-- Hairpins/ornaments and beam secondary levels are approximations worth a second look; the guitar/percussion
-  notehead map is a centred row list, not the source's own kit rows.
-- `autoKey` is off by default and has a simple estimator; a key signature is therefore not printed on most
-  pages (the honest default, but the toggle is unexercised).
+- A key signature is not DRAWN yet: the estimator is implemented and tested, but the page has no
+  `Key: none/auto` control and no key-signature glyph run at the system start (the honest default is "no key,
+  accidentals per note", which is what every page currently shows).
+- Hairpins/ornaments and beam secondary levels are approximations worth a second look; the percussion notehead
+  map is a centred row list, not the source's own kit rows.
 - Repeat marks are per track; nested loops currently draw all matching pairs, which can read as several repeats
   at one bar in a dense song.
 - Editing on the page is deliberately still out of scope.
+
+### 11.4 Follow-up round (same day, after the first user report)
+
+- **The effect inspector is in.** Clicking an effect-strip chip (or a direction mark, via the hit list) opens a
+  modal with the canonical effect, its value in the model's unit, the driver byte and operands, the docs
+  citation, the `NodeLaw` badge and a **Show in Sequencer** button; hovering a chip shows the same facts as a
+  tooltip. The chip rectangles are recorded during the paint, so the hit test and the picture are one list.
+- **Instrument changes are directions.** A single-track part now prints `-> <instrument>` above the staff at
+  every program change, using the loaded bank's names (Channel grouping). The Instrument grouping still splits
+  the part at the change instead, which is the more literal reading.
+- **Pitch-slide geometry corrected** from `space/2` per semitone to `space/4` (a semitone is half a diatonic
+  step), so a gliss line no longer overstates its interval by 2x.
+- Tests: `score_layout` grew to **55 checks** — a program change becomes an AboveStaff direction naming the
+  bank's program, and the key estimator returns C=0, G=+1, F=-1. The inspector has a capture seam of its own:
+  `--shot-dialog score-inspector` builds the same dialog a chip click opens (looked at: "Pan / docs/77 PS1
+  AKAO pan / byte 0xaa 00 00 00 / value C / tick 0 / evidence MI", with Close and Show in Sequencer).
 
 
