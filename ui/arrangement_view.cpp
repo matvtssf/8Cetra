@@ -376,6 +376,7 @@ void ArrangementView::updateScrollBars() {
   verticalScrollBar()->setRange(0, std::max(0, contentH - availH));
   verticalScrollBar()->setPageStep(availH);
   verticalScrollBar()->setSingleStep(std::max(1, layout_.rowHeight));
+  verticalScrollBar()->setEnabled(true);
 }
 
 ArrangementView::RowParts ArrangementView::rowPartsFor(const akseq::view::TrackRow& row) const {
