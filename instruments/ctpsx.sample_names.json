@@ -163,7 +163,7 @@
   },
   {
    "sha256": "301dd9f501c12ecbc3e0df38a41dc9141d0242ca287d2cf1302c8591e61b70a8",
-   "name": "guiro",
+   "name": "lb2_lavos0",
    "snesRow": 49,
    "snesName": "guiro",
    "confidence": "near",
@@ -415,7 +415,7 @@
   },
   {
    "sha256": "156b2cc57c5fb19e1ebf1d11c50d8cadc62dcc3cc6d3ff12714c2544b71d53cc",
-   "name": "epiano",
+   "name": "guica",
    "snesRow": 55,
    "snesName": "epiano",
    "confidence": "garbled",
@@ -499,7 +499,7 @@
   },
   {
    "sha256": "72eef2aa0948cfed0a6d422d421166e274ea5601e1ffa294de6d26fa880d6fb6",
-   "name": "conga2",
+   "name": "pizz",
    "snesRow": 3,
    "snesName": "conga2",
    "confidence": "garbled",
@@ -547,7 +547,7 @@
   },
   {
    "sha256": "897afd5cc30b675f9015e2917f989569a06a03e62585eafec3adffec667d77b0",
-   "name": "mguit",
+   "name": "sfxp1",
    "snesRow": 17,
    "snesName": "mguit",
    "confidence": "garbled",
@@ -595,7 +595,7 @@
   },
   {
    "sha256": "aff2c421ca808fd87280b94e3e97bc487dc8f51176e9db4bc1cee2f492c75b58",
-   "name": "crowd",
+   "name": "perc5",
    "snesRow": 27,
    "snesName": "crowd",
    "confidence": "garbled",
@@ -607,7 +607,7 @@
   },
   {
    "sha256": "c57cd9c17987f4a6fd6ab5a841ac682baa995ba50db7b5834bf49aa86a35112e",
-   "name": "crowd",
+   "name": "perc1",
    "snesRow": 27,
    "snesName": "crowd",
    "confidence": "garbled",
@@ -631,7 +631,7 @@
   },
   {
    "sha256": "f14148875ef98c4e034eb80e5f83ea45b072103922f03b7cd5e92aadacf14b72",
-   "name": "tamb",
+   "name": "bad_ps1lavosscream",
    "snesRow": 4,
    "snesName": "tamb",
    "confidence": "garbled",
@@ -643,7 +643,7 @@
   },
   {
    "sha256": "14e9ade1425fe94da1bd01427a230ecf6f61088c85559f871ec6069ed89552a2",
-   "name": "timpani",
+   "name": "gamelan",
    "snesRow": 9,
    "snesName": "timpani",
    "confidence": "ambiguous",
@@ -655,7 +655,7 @@
   },
   {
    "sha256": "29a7df5e470e440fb0845e9cf7b27ff25b28bfb5f08fb6ce4545a351275160fe",
-   "name": "rcymb",
+   "name": "baby",
    "snesRow": 32,
    "snesName": "rcymb",
    "confidence": "ambiguous",
@@ -667,7 +667,7 @@
   },
   {
    "sha256": "2daa9d58b40a9e45ec6af96f29019b58af1a3c767dabe6b8e06387e870c976e5",
-   "name": "mguit",
+   "name": "sampled_streamed_noise3",
    "snesRow": 17,
    "snesName": "mguit",
    "confidence": "ambiguous",
@@ -679,7 +679,7 @@
   },
   {
    "sha256": "c8c3eb1e14ff9ae82f58409772072e47bb49cc8118b01b5c6a5d78addd8acf21",
-   "name": "clarinet",
+   "name": "dguit",
    "snesRow": 56,
    "snesName": "clarinet",
    "confidence": "ambiguous",
@@ -703,7 +703,7 @@
   },
   {
    "sha256": "e77273681e9695966a337a3793a54f42851c35872cc0016a07dd6302bdb6bba5",
-   "name": "tbell",
+   "name": "lb2_lavos1",
    "snesRow": 40,
    "snesName": "tbell",
    "confidence": "ambiguous",
@@ -727,7 +727,7 @@
   },
   {
    "sha256": "f6ed52efc5a4415048377c73a2cf1f6d3685548896c5bf911fa80ff060fa4a22",
-   "name": "rsnare",
+   "name": "streamed_noise2",
    "snesRow": 37,
    "snesName": "rsnare",
    "confidence": "ambiguous",
@@ -763,7 +763,7 @@
   },
   {
    "sha256": "4d4ff7043c23bb07d616e00e8cc7eec0464fca57d0f4209bc9633f1b6d953c93",
-   "name": "",
+   "name": "sampled_pwm",
    "snesRow": null,
    "snesName": "",
    "confidence": "no-match",
@@ -775,7 +775,7 @@
   },
   {
    "sha256": "6cc51841d5d81b20ca2e17d013d1ff93b9affc80f0fff570cd9cbd2efcfbf1d8",
-   "name": "",
+   "name": "water",
    "snesRow": null,
    "snesName": "",
    "confidence": "no-match",
@@ -787,7 +787,7 @@
   },
   {
    "sha256": "71daa1dc7195814bd188781729c86c801dd8525aa2008f3bab79e44a3bc81711",
-   "name": "",
+   "name": "lpiano",
    "snesRow": null,
    "snesName": "",
    "confidence": "no-match",
@@ -799,7 +799,7 @@
   },
   {
    "sha256": "7dfb5d248ecec1b9cc995b3bcbfee2855ef8b3ecd1313a8ca046f4303715d4c6",
-   "name": "",
+   "name": "sampled_streamed_noise",
    "snesRow": null,
    "snesName": "",
    "confidence": "no-match",
@@ -823,7 +823,7 @@
   },
   {
    "sha256": "f499cd46f6e46450b2861776358708337afbc9fb4962cecf33e2001879ef1d3e",
-   "name": "clap",
+   "name": "tamb",
    "snesRow": null,
    "snesName": "",
    "confidence": "no-match",
