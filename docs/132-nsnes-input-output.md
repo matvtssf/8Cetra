@@ -1285,7 +1285,25 @@ percussion pins):
    Opening.spc` PC `$045A`/SP `$CF`, every `FF4SNES` rip PC `$10ED`/SP `$CD`): the ActRaiser effect
    builder now boots the driver at its own reset entry `$0400` with SP `$CF`, and `ninspc_actr_sfx`
    PINS that (PC 0 fails the gate). The hardware SFX-tick capture from this image is the remaining
-   measurement; it is blocked only by the Mesen MCP port being held by another instance.
+   measurement, and its TWO measured obstacles are now recorded rather than guessed (2026-10-25
+   follow-up, first round that tried):
+   * the `mesen-mcp` fork's `--testRunner` does not reliably hold a SYNTHETIC `.spc`: a fixture-shaped
+     hybrid (a real Opening snapshot whose ARAM/DSP are overwritten with the assembled effect image,
+     booting at `$0400`) DID boot the driver on one read (`zp $53 = $10`, `$43 = $40`,
+     `$2E00 = 00 FF F4 B8 03 D2`), but the same instance's later reads and every launch of the
+     header-only synthetic file came up in the fork's idle/last-ROM SPC state (`zp = $FF`, a constant
+     KON=11, pitch 8121) — i.e. the file was never actually loaded;
+   * **debugger writes to the SPC freeze it in this fork**: `write_memory` (memory type 1) returns
+     `ok:true` with `value:-1`, and every subsequent read is `$FF` with the DSP register file
+     collapsed. That makes both trigger routes impossible without an emulator change: a CPUIO write
+     (`$2140-$2143`, memory type 0/5/17 all refused) and a direct injection of the driver's own
+     "channel started" state (`$D4+X` pointer + `$70+X` counter).
+   A self-starting hybrid was built instead (driver-init patch: zero-page clear ends at `$E0` so the
+   baked `$D4+X` pointer survives, `$80` seeded with `mov $80,#$01`, music tempo byte zeroed, stream
+   pointer `$2450`) and is on disk at `scratch/nspc_audit2/diag/actr_sfx01_play.spc`, but its
+   launches were the idle state above. The remaining measurement therefore needs either a real
+   `.spc` captured while the cartridge plays an effect (a snapshot the fork DOES load: its `zp`
+   durations `$70+X` then count the SFX ticks), or a fix to the fork's SPC load/write path.
 
 **ActRaiser SFX tempo — the measurement state, honestly.** The duration unit is ONE SFX tick: the
 tick handler decrements the counter at `A1 $0EB2: dec $70+X / bne` and reads the stream's next byte
