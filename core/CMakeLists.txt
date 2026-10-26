@@ -181,9 +181,12 @@ src/codec/snes/ff5_rom_songs_data.cpp
   # and joins it onto instruments/<game>.sample_names.json, the manifests tools/name_psx_samples.py
   # writes. Content-addressed, like the CT/FF6 sample-library names; a miss keeps the placeholder.
   src/codec/psx/psx_sample_names.cpp
-  # FF7 ON A DISC IMAGE (docs/124, 2026-10-22): ISO9660 walk (2048-byte and raw-2352 sectors), FF7
-  # identification, AKAO sequence discovery, and the playback image assembled from the disc's own
-  # SOUND/INSTR tables. The first ISO family; FF8/FF9 come later by the user's scope.
+  # THE SHARED DISC LAYER (disc_image.h): ISO9660 walk, 2048-byte and raw-2352 sectors, `.cue` resolution.
+  # Extracted from ff7_iso.cpp so every ISO detector (FF7, the SNTp games, embedded cartridges) walks the
+  # same filesystem instead of each writing its own reader.
+  src/codec/psx/disc_image.cpp
+  # FF7 ON A DISC IMAGE (docs/124, 2026-10-22): FF7 identification, AKAO sequence discovery, and the playback
+  # image assembled from the disc's own SOUND/INSTR tables. Built on the shared disc layer above.
   src/codec/psx/ff7_iso.cpp
   # THE FFX / SQUARE PS2 INPUT DRIVER (docs/123): BGM event walk + WD bank, pure function of the
   # two minipsf2 member spans (the container half lives in src/psf/psf_file.cpp).

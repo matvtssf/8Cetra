@@ -65,6 +65,7 @@
 
 #include "akseq/base/error.h"
 #include "akseq/codec/akao/akao_seq.h"
+#include "akseq/codec/psx/disc_image.h"
 #include "akseq/collection/song_catalog.h"
 #include "akseq/psf/psf_file.h"
 
@@ -106,13 +107,8 @@ inline constexpr std::uint32_t kFf7DiscEffectSlotCount = 0x400u;   // sound ids 
 inline constexpr std::uint32_t kFf7DiscEffectStreamBase = 0x1000u;  // stream offsets are relative to here
 inline constexpr std::uint32_t kFf7DiscEffectAllBytes = 0xC800u;    // what the driver loads
 
-// What kind of image the file is. Both are read; the raw form needs its user-data sector offset resolved
-// (2048-byte ISO sectors vs 2352-byte raw sectors with a 16-byte header / 288-byte tail, mode 1 or mode 2).
-enum class DiscImageFormat : std::uint8_t {
-  Unknown = 0,
-  Iso9660 = 1,   // 2048-byte user-data sectors
-  Raw2352 = 2,   // a raw `.bin`/`.img` track with 2352-byte sectors
-};
+// What kind of image the file is (DiscImageFormat, the shared disc layer's enum: 2048-byte ISO sectors, or
+// a raw 2352-byte track needing its user-data offset resolved). Defined in disc_image.h.
 
 // HOW A ROW'S BYTES WERE FOUND — which `decodeFf7DiscSong` must reproduce to read the same bytes again.
 enum class Ff7SequenceSource : std::uint8_t {
@@ -132,15 +128,9 @@ enum class Ff7SequenceSource : std::uint8_t {
   return "unknown";
 }
 
-// One file found by the ISO9660 walk. `offset` is the file data's byte offset in the image's 2048-byte
-// USER-DATA space: for a `.iso` that is the file's byte offset in the image; for a raw-2352 `.bin` it is the
-// extent's LBA * 2048 (the reader resolves the raw sector headers every time it reads, because a raw file's
-// data is not contiguous). `size` is the ISO directory record's size.
-struct Ff7DiscFile {
-  std::string path;  // ISO path, '/' separated, upper-case, no ";1" version suffix ("FIELD/FLEVEL.DAT")
-  std::uint64_t offset = 0;
-  std::uint64_t size = 0;
-};
+// One file found by the ISO9660 walk -- the shared disc layer's row (disc_image.h). Kept under the FF7 name
+// because the scan's public shape predates the shared module and every existing reader uses this spelling.
+using Ff7DiscFile = DiscFile;
 
 // ONE DETECTED AKAO SEQUENCE / SOUND EFFECT. `row.sourceIndex` is this entry's index in Ff7DiscScan::songs;
 // `kind` says which tab it belongs in.
