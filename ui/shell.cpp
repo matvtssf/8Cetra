@@ -828,6 +828,9 @@ void MainWindow::updateLoadedState() {
   // tabs and the empty-state page — which carries the background artwork — owns the whole body. Loading a
   // song calls this function again and the rail comes back with every tab.
   const bool loaded = hasSong();
+  // EVERY LOAD AND EVERY UNLOAD funnels through here, so it is also where a running count-in dies: a
+  // song swapped mid-count must not carry the old song's clicks into the new one (see stopCountIn).
+  stopCountIn();
   if (rail_ != nullptr) rail_->setVisible(loaded);
   for (QToolButton* b : rail_->findChildren<QToolButton*>()) {
     const int i = b->property("railIndex").toInt();
@@ -2888,7 +2891,7 @@ void MainWindow::buildUi() {
             deleteSelectedNote();
           });
   connect(roll_, &PianoRollView::noteCreateRequested, this,
-          [this](int track, int key, std::int32_t tick) {
+          [this](int track, int key, std::int32_t tick, int duration) {
             if (track < 0 || track >= static_cast<int>(seq_.tracks.size())) return;
             auto& trk = seq_.tracks[track];
 
@@ -2896,15 +2899,20 @@ void MainWindow::buildUi() {
             ev.category = akseq::codec::akao::Category::Note;
             ev.tick = std::max<std::int32_t>(0, tick);
             ev.key = std::clamp(key, 0, 127);
+            // THE PENCIL'S DRAG-TO-LENGTH ARRIVES IN THE FOURTH ARGUMENT. The lambda used to take three
+            // parameters, which Qt allows against a four-argument signal — and silently dropped the
+            // duration, so every drag produced a ppqn-long note however far it was drawn (the preview
+            // rectangle showed the dragged length, the created note did not).
             const int defaultDur = seq_.ppqn > 0 ? seq_.ppqn : 48;
-            ev.duration = defaultDur;
-            ev.deltaTime = defaultDur;
+            const int dur = duration > 0 ? duration : defaultDur;
+            ev.duration = dur;
+            ev.deltaTime = dur;
             ev.mnemonic = "Note";
 
             const auto table = akseq::edit::deltaTimeTable();
             int bestIdx = 0;
             for (std::size_t d = 0; d < table.size(); ++d) {
-              if (static_cast<int>(table[d]) == defaultDur) { bestIdx = static_cast<int>(d); break; }
+              if (static_cast<int>(table[d]) == dur) { bestIdx = static_cast<int>(d); break; }
             }
             const int pitchClass = ev.key % 12;
             ev.opcode = static_cast<std::uint8_t>(pitchClass * 11 + bestIdx);
@@ -21451,6 +21459,9 @@ void MainWindow::transportStop() {
   // playhead still reported zero. Rewind-to-start is the separate control, which is exactly why the user asked
   // for one — Stop is no longer the way to the beginning of the song.
   if (!hasSong() || !playback_.hasPlayer()) return;
+  // STOP CANCELS A COUNT-IN. Without this the clicks kept sounding and the song started by itself when
+  // the count completed — the one thing Stop exists to prevent.
+  stopCountIn();
   const std::int32_t target = markerSet_ ? playbackStartTick_ : 0;
   playback_.stopAt(target);
   playheadTick_ = target;
@@ -22123,6 +22134,10 @@ QString MainWindow::metronomeReportForCheck() const {
 // playing): the clicks are triggered here on a timer at the song's own beat interval, and playback starts when the last
 // measure has been counted. The interval is the tempo's, so the count-in is in time with the music it introduces.
 void MainWindow::startCountInThenPlay() {
+  // ONE COUNT AT A TIME. Play during a running count-in used to restart the count from the top,
+  // doubling the lead-in the user was already hearing; a second press now leaves the running count
+  // alone. Stop cancels it (transportStop -> stopCountIn) and the next Play starts fresh.
+  if (countInTimer_ != nullptr && countInTimer_->isActive()) return;
   ensureMetronomeSounds();
   const int beatsPerBar = std::max(1, metronomeBeatsPerMeasure_);
   const int totalBeats = std::max(1, metronomeLeadInMeasures_) * beatsPerBar;
@@ -22134,6 +22149,13 @@ void MainWindow::startCountInThenPlay() {
     countInTimer_ = new QTimer(this);
     countInTimer_->setTimerType(Qt::PreciseTimer);
     connect(countInTimer_, &QTimer::timeout, this, [this]() {
+      // SELF-DEFENCE: a path that cleared the song (and with it the player) must end the count here
+      // rather than tick clicks into nothing and then try to play.
+      if (!hasSong() || !playback_.hasPlayer()) {
+        countInTimer_->stop();
+        countInBeatsLeft_ = 0;
+        return;
+      }
       if (countInBeatsLeft_ <= 0) {
         countInTimer_->stop();
         playback_.play();
@@ -22157,6 +22179,16 @@ void MainWindow::startCountInThenPlay() {
   playback_.triggerMetronomeClick(static_cast<int>(sound));
   ++countInBeatIndex_;
   --countInBeatsLeft_;
+}
+
+void MainWindow::stopCountIn() {
+  // THE COUNT-IN IS CANCELLED, NOT LEFT RUNNING. Its only stop used to live inside the timeout lambda,
+  // right before the unconditional `playback_.play()` — so Stop (or closing the song) during a count-in
+  // neither silenced the clicks nor prevented the transport from starting on its own when the count
+  // completed. Everything that replaces or clears the song funnels through updateLoadedState, and Stop
+  // funnels through transportStop; both call this.
+  if (countInTimer_ != nullptr) countInTimer_->stop();
+  countInBeatsLeft_ = 0;
 }
 
 void MainWindow::applySnapGrid() {
@@ -23642,6 +23674,9 @@ void MainWindow::applyEffectNamesToUi() {
     // node pane explains. `driver.title` is a catalogue key, so the sentence is localized without a second
     // word list.
     const akseq::config::MusicSystemDriver& driver = runningDriver();
+    // AND THE SLIDE OPCODE: V3 (FF5) slides with $D6; a V4 driver (FF6/CT) decodes $D6 as an absolute
+    // octave and slides with $C8, so the lane insert must follow the running driver, not the family.
+    rack_->setSnesSlideIsV4(driver.akaoVersion == akseq::config::AkaoVersion::SnesV4);
     rack_->setLevelTarget(levelTargetFamilyForDriver(driver),
                           QString::fromStdString(akseq::loc::tr(driver.title)));
     // AND THE TEMPO PAGE'S DRIVER RANGE (docs/92): the BPM span this driver's own tempo field can encode,
@@ -27595,7 +27630,12 @@ class MainWindow::ShellDebugSeam final : public akseq::mcp::DebugSeam {
       }
       RenderedAudio audio;
       audio.sampleRate = rate;
-      const std::size_t samples = std::min<std::size_t>(dataLen / 2, bytes.size() - dataAt) / 2;
+      // THE CLAMP COUNTS FRAMES, NOT SAMPLE-PAIRS: a frame is 2 channels * 2 bytes, so the source can
+      // only supply frames for `avail / 4`. Dividing by 2 instead read up to `avail` bytes past the
+      // buffer when a WAV's declared data length exceeded the bytes actually present (truncated or
+      // lying header) — heap over-read into the analyzer.
+      const std::size_t avail = bytes.size() - dataAt;
+      const std::size_t samples = std::min<std::size_t>(dataLen / 2, avail / 2) / 2;
       audio.frames = samples;
       audio.interleaved.resize(samples * 2, 0);
       std::memcpy(audio.interleaved.data(), bytes.data() + dataAt, samples * 2 * sizeof(std::int16_t));

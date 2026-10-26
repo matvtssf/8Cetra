@@ -1589,6 +1589,7 @@ class MainWindow : public QMainWindow {
   int countInBeatIndex_ = 0;
   class QTimer* countInTimer_ = nullptr;
   void startCountInThenPlay();
+  void stopCountIn();
   void setMetronomeEnabled(bool on);
   void ensureMetronomeSounds();
   // The beat the clock must sound next, from the tick the playhead is at. Split out so the self-test can ask for the

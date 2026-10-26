@@ -163,6 +163,11 @@ class EffectRackView : public QWidget {
   // tab strip and the lanes cannot name the effect differently from the machine that is playing it.
   void setEffectNameFamily(akseq::edit::EffectNameFamily family);
   [[nodiscard]] akseq::edit::EffectNameFamily effectNameFamily() const noexcept { return effectNameFamily_; }
+  // WHICH OPCODE A PitchWheel LANE INSERTS ON A SNES SESSION: $D6 slides on the V3 drivers (FF5), but a
+  // V4 driver (FF6/CT) decodes $D6 as an ABSOLUTE OCTAVE — its slide is $C8. Both take (length, signed
+  // semitones). Pushed by the shell from `runningDriver()` beside the name family, which is deliberately
+  // NOT enough on its own: both SNES generations share one vocabulary and one family value.
+  void setSnesSlideIsV4(bool v4);
   // THE VOLUME PAGE'S EXPORT TARGET (docs/91 section 4): the running driver's AKAO version picks the
   // per-generation outcome, and its title is the word in the left pane's "export: ..." sentence.
   // Pushed by the shell from `runningDriver()` on load and on a driver change, like the effect name.
@@ -315,6 +320,8 @@ class EffectRackView : public QWidget {
   // The hardware family the effect NAMES follow (Reverb on PS1, Echo on SNES). Default is the model's home
   // format, so a rack that was never told still names the format's own effect rather than guessing SNES.
   akseq::edit::EffectNameFamily effectNameFamily_ = akseq::edit::EffectNameFamily::PlayStation;
+  // The SNES slide opcode selector: false = V3's $D6 (the historical default), true = V4's $C8.
+  bool snesSlideIsV4_ = false;
   // The output target the Volume page explains its nodes against; default is the model's home format.
   akseq::edit::LevelTargetFamily levelTargetFamily_ = akseq::edit::LevelTargetFamily::PlayStation;
   QString levelTargetDriver_ = QStringLiteral("ff7");

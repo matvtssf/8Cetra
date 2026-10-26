@@ -854,6 +854,14 @@ class LaneCanvas : public QWidget {
     family_ = family;
     update();
   }
+  // THE SLIDE OPCODE IS A DRIVER FACT, NOT A FAMILY FACT: both AKAO SNES generations share the family's
+  // vocabulary, but V3 (FF5) slides with $D6 while V4 (FF6/CT) decodes $D6 as an ABSOLUTE OCTAVE and
+  // slides with $C8 — the wrong byte on a V4 song consumed the length operand as the octave and fed the
+  // value byte to the decoder as the next opcode. Pushed from the shell's running driver.
+  void setSnesSlideIsV4(bool v4) {
+    snesSlideIsV4_ = v4;
+    update();
+  }
   void setSnapToNote(bool on) { snapToNote_ = on; }
   void setGridSnapTicks(int ticks) { gridSnapTicks_ = ticks; }
   void setRackView(EffectRackView* view) { rackView_ = view; }
@@ -1208,6 +1216,8 @@ class LaneCanvas : public QWidget {
   int track_ = -1;
   EffectKind kind_ = EffectKind::Volume;
   akseq::edit::EffectNameFamily family_ = akseq::edit::EffectNameFamily::PlayStation;
+  // The PitchWheel insert's SNES opcode selector: false = V3's $D6, true = V4's $C8.
+  bool snesSlideIsV4_ = false;
   std::vector<EffectLane> lanes_;
   // THE SONG'S TEMPO MAP, tick -> BPM, sorted by tick. Collected in `rebuild` from the 0xE8 events of an AKAO
   // document or, for an N-SPC document, from its own tempo vcmd through the bridge's period law; drawn as the
@@ -4098,7 +4108,10 @@ void LaneCanvas::insertNodeAt(int tick, int val) {
     edit.operands = {static_cast<std::uint8_t>(std::clamp(val, 0, 127))};
     edit.mnemonic = "Pan";
   } else if (kind_ == EffectKind::PitchWheel) {
-    edit.opcode = isSnes ? 0xD6 : 0xA4;
+    // THE SLIDE OPCODE IS PER DRIVER, NOT PER FAMILY (see setSnesSlideIsV4): $A4 on the PS1 law, $D6 on
+    // AKAO SNES V3, $C8 on V4 — all three take (length, signed semitones) as the operand pair here.
+    // Writing V3's $D6 on a V4 song was the FF6/CT corruption: V4 decodes it as an absolute octave.
+    edit.opcode = isSnes ? (snesSlideIsV4_ ? 0xC8 : 0xD6) : 0xA4;
     const std::uint8_t len = static_cast<std::uint8_t>(gridSnapTicks_ > 0 ? gridSnapTicks_ : 24);
     edit.operands = {len, static_cast<std::uint8_t>(std::clamp(val, -128, 127) & 0xFF)};
     edit.mnemonic = "PitchSlide";
@@ -5105,8 +5118,8 @@ class ConfirmDeleteDialog : public QDialog {
 
     auto* deleteBtn = new QPushButton(QString::fromStdString(akseq::loc::tr("effect.delete.confirm.action")), this);
     deleteBtn->setStyleSheet(QStringLiteral(
-        "QPushButton { background: %1; color: #ffffff; border: 1px solid %1; font-weight: bold; }")
-        .arg(theme_.danger.name()));
+        "QPushButton { background: %1; color: %2; border: 1px solid %1; font-weight: bold; }")
+        .arg(theme_.danger.name(), theme_.textOnAccent.name()));
     connect(deleteBtn, &QPushButton::clicked, this, &QDialog::accept);
     btnRow->addWidget(deleteBtn);
     col->addLayout(btnRow);
@@ -5160,8 +5173,9 @@ EffectRackView::EffectRackView(QWidget* parent) : QWidget(parent) {
   snapToNoteBtn_->setFont(theme_.uiFont(-3));
   snapToNoteBtn_->setStyleSheet(QStringLiteral(
       "QToolButton { background: %1; color: %2; border: 1px solid %3; border-radius: 2px; padding: 1px 6px; font-weight: bold; }"
-      "QToolButton:checked { background: %4; color: #ffffff; border: 1px solid %4; }")
-      .arg(theme_.controlBg.name(), theme_.textPrimary.name(), theme_.border.name(), theme_.accent.name()));
+      "QToolButton:checked { background: %4; color: %5; border: 1px solid %4; }")
+      .arg(theme_.controlBg.name(), theme_.textPrimary.name(), theme_.border.name(), theme_.accent.name(),
+           theme_.textOnAccent.name()));
   connect(snapToNoteBtn_, &QToolButton::toggled, this, [this](bool on) {
     setSnapToNote(on);
   });
@@ -5211,8 +5225,9 @@ EffectRackView::EffectRackView(QWidget* parent) : QWidget(parent) {
   addTabBtn_->setFont(theme_.uiFont(-1, true));
   addTabBtn_->setStyleSheet(QStringLiteral(
       "QToolButton { background: %1; color: %2; border: 1px solid %3; border-radius: 2px; font-weight: bold; padding: 0px; }"
-      "QToolButton:hover { background: %4; color: #ffffff; border-color: %4; }")
-      .arg(theme_.controlBg.name(), theme_.textPrimary.name(), theme_.border.name(), theme_.accent.name()));
+      "QToolButton:hover { background: %4; color: %5; border-color: %4; }")
+      .arg(theme_.controlBg.name(), theme_.textPrimary.name(), theme_.border.name(), theme_.accent.name(),
+           theme_.textOnAccent.name()));
   connect(addTabBtn_, &QToolButton::clicked, this, &EffectRackView::openAddEffectDialog);
   bottomLayout->addWidget(addTabBtn_, 0);
   bottomLayout->addStretch(1);
@@ -5642,6 +5657,13 @@ void EffectRackView::setEffectNameFamily(akseq::edit::EffectNameFamily family) {
   rebuildTabs();
 }
 
+void EffectRackView::setSnesSlideIsV4(bool v4) {
+  if (snesSlideIsV4_ == v4) return;
+  snesSlideIsV4_ = v4;
+  // Pages already on screen take it live; pages built later read the member in rebuildTabs.
+  for (LaneCanvas* page : pages_) page->setSnesSlideIsV4(v4);
+}
+
 void EffectRackView::rebuildTabs() {
   const int keep = currentTab();
 
@@ -5661,6 +5683,7 @@ void EffectRackView::rebuildTabs() {
   main->installEventFilter(this);
   main->setTheme(theme_);
   main->setEffectNameFamily(effectNameFamily_);
+  main->setSnesSlideIsV4(snesSlideIsV4_);
   main->setLevelTarget(levelTargetFamily_, levelTargetDriver_);
   main->setDriverTempoRange(driverTempoMin_, driverTempoMax_);
   main->setModel(seq_, track_);
@@ -5676,6 +5699,7 @@ void EffectRackView::rebuildTabs() {
   tempoPage->installEventFilter(this);
   tempoPage->setTheme(theme_);
   tempoPage->setEffectNameFamily(effectNameFamily_);
+  tempoPage->setSnesSlideIsV4(snesSlideIsV4_);
   tempoPage->setLevelTarget(levelTargetFamily_, levelTargetDriver_);
   tempoPage->setDriverTempoRange(driverTempoMin_, driverTempoMax_);
   tempoPage->setModel(seq_, track_);
@@ -5691,6 +5715,7 @@ void EffectRackView::rebuildTabs() {
   markerPage->installEventFilter(this);
   markerPage->setTheme(theme_);
   markerPage->setEffectNameFamily(effectNameFamily_);
+  markerPage->setSnesSlideIsV4(snesSlideIsV4_);
   markerPage->setLevelTarget(levelTargetFamily_, levelTargetDriver_);
   markerPage->setDriverTempoRange(driverTempoMin_, driverTempoMax_);
   markerPage->setModel(seq_, track_);
@@ -5705,6 +5730,7 @@ void EffectRackView::rebuildTabs() {
     auto* page = new LaneCanvas(2, stack_);
     page->setTheme(theme_);
     page->setEffectNameFamily(effectNameFamily_);
+    page->setSnesSlideIsV4(snesSlideIsV4_);
     page->setLevelTarget(levelTargetFamily_, levelTargetDriver_);
     page->setDriverTempoRange(driverTempoMin_, driverTempoMax_);
     page->setKind(kind);
