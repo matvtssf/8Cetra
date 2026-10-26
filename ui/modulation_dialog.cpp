@@ -388,7 +388,12 @@ void ModulationDialog::buildLayout() {
   }
   root->addSpacing(kBottomMargin);
 
-  connect(close_, &QPushButton::clicked, this, &QDialog::reject);
+  // ACCEPT, NOT REJECT: the shell applies the values only when exec() returns Accepted (it reads
+  // `modulationValues()` right after), so a Close that rejected silently discarded every edit the
+  // user had dialled — the dialog's own hint promised the opposite. Escape still rejects, the way
+  // every modal here treats cancelling. The live path — `modulationChanged` applying as a knob
+  // turns — needs its connect on the shell side and is not wired yet.
+  connect(close_, &QPushButton::clicked, this, &QDialog::accept);
 }
 
 void ModulationDialog::applyStyle() {
