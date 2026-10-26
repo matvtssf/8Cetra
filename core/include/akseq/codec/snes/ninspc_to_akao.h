@@ -59,10 +59,10 @@ struct NinSpcTargetOptions {
     // WHY AN EFFECT'S `$E7` MUST NOT BE HONOURED: the ActRaiser `$E7` handler is SFX-GATED
     // (A1 `$08B3`: `mov A,$34 / bne ret / ...` — in SFX mode, `$34=$FF`, it returns without
     // writing the music tempo cell `$52/$53`), and the SFX event loop is advanced by the TIMER
-    // path (`$0DA0` every 4 timer steps; timer0 target `$10` = 2176 us, so ~8.5 ms per SFX
+    // path (`$0DA0` every 4 timer steps; the MEASURED tick is 8.60 ms per SFX
     // duration unit) which reads no tempo cell at all. All 39 ActRaiser effect streams carry the
     // composer's default `$E7 34`; honouring it made an effect play at 126.9 BPM while the
-    // hardware runs its tick at ~147 BPM — the user's "sound effects tempo seems slow".
+    // hardware runs its tick at ~145.35 BPM — the user's "sound effects tempo seems slow".
     // Use `ninSpcSfxFixedTempoPeriod()` for the value; a caller that does not know it is an
     // effect leaves this 0 and keeps the source-faithful tempo stream.
     std::uint16_t fixedTempoPeriod = 0;
@@ -83,16 +83,23 @@ struct NinSpcTargetSong {
 // model's `0xE8` period, through the FF7 player's own `bpm = period * kBpmPerPeriod`.
 [[nodiscard]] std::uint16_t ninSpcTempoPeriodFor(std::uint8_t tempoOperand) noexcept;
 
-// THE DRIVER'S FIXED SOUND-EFFECT TICK, in the model's `0xE8` period (~8.5 ms per duration unit =
-// ~147.06 BPM at 48 PPQN). Derived from the ActRaiser driver's timer arithmetic (docs/132 §2.3 and
+// THE DRIVER'S FIXED SOUND-EFFECT TICK, in the model's `0xE8` period (~8.60 ms per duration unit =
+// ~145.35 BPM at 48 PPQN). MEASURED on the hardware oracle (2026-10-25): the ActRaiser driver calls
+// its SFX tick handler (`$0DA0`) on each carry of the accumulator at dp `$43`, and the carry period
+// was read directly from a headless Mesen capture of the Opening `.spc` (MCP `read_memory`, dp
+// `$43`/`$51`, emulated frame clock): `$43` wrapped 2550 times in 21.931 emulated seconds = **116.28
+// Hz = 8.60 ms per duration unit**, while the music accumulator `$51` wrapped 95.48 Hz = 10.473 ms
+// against the independently measured 10.449 ms music tick (0.2 % cross-check). The previous 8.5 ms
+// came from the driver's timer arithmetic (docs/132 §2.3 and
 // the SFX ordering in §9.5; the derivation is in the header comment above `fixedTempoPeriod`):
 // `$0DA0` is called every 4 timer0 steps, timer0's target `$10` is (16+1) x 125 us = 2.176 ms, so
-// one SFX duration unit is 4 x 2.176 ms = 8.7 ms; 8.5 ms is the rounded value used here (the 2%
+// the old arithmetic gave 4 x 2.176 ms = 8.7 ms; the MEASURED value (8.60 ms) supersedes it (the
 // difference is inside the derivation's own uncertainty, and both round to the same period).
 [[nodiscard]] constexpr std::uint16_t ninSpcSfxFixedTempoPeriod() noexcept {
-    // bpm = 60 / (48 * 0.0085) = 147.0588; period = bpm / kBpmPerPeriod, kBpmPerPeriod =
-    // 60*4233600/(48*65536*17361) = 0.0046511628 -> 31618 (147.06 BPM through the player).
-    return 31618;
+    // bpm = 60 / (48 * 0.00860) = 145.3488; period = bpm / kBpmPerPeriod, kBpmPerPeriod =
+    // 60*4233600/(48*65536*17361) = 0.0046511628 -> 31250 (145.35 BPM through the player, from the
+    // measured 116.28 Hz SFX-tick wrap rate — see the comment above).
+    return 31250;
 }
 
 }  // namespace akseq::codec::snes

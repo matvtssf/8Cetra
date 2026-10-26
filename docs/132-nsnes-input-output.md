@@ -876,35 +876,29 @@ Both Quintet games have a **resident sound-effect bank**, uploaded by the same
   unreachable junk the game's OWN ARAM layout produces (the instrument-table page crosses the
   sample bank at `$3000`/`$1400`; the music snapshot route has the same overlap) — the effects name
   only rows 0..11.
-* **THE EFFECT TEMPO IS THE DRIVER'S SFX TICK, NOT THE STREAM'S `$E7` (2026-10-25 audit round,
-  measured in the driver's disassembly)**: on the Quintet games the `$E7` tempo handler is
-  **SFX-gated** — `A1 $08B3: mov A,$34 / bne +4 / mov A,#0 / movw $52,YA / ret` — so with `$34=$FF`
-  (SFX mode) it never writes the music tempo cell. All 39 effect streams carry the composer default
-  `$E7 34` (126.95 BPM), which the driver does NOT apply on hardware. The SFX stream advances on a
-  SEPARATE timer accumulator (`$0DA0` called every 4 timer0 steps; timer0 target `$10`) at ≈8.5 ms
-  per duration unit ≈ **147.06 BPM at 48 PPQN**. The bridge's `fixedTempoPeriod` option is set by
-  the Quintet effect route only (`ninSpcSfxFixedTempoPeriod()` = period 31,618), so effects now
-  transport at 147.06 BPM — the user's "sound effects tempo seems slow" (the old route honoured the
-  stream's 126.95 BPM, ~16% slow). The suppressed source tempo events are COUNTED in the bridge
-  tally, not silently dropped. **Caveat, named (2026-10-25 follow-up):** the 8.5 ms step is derived
-  from the driver's timer arithmetic, not frame-traced. The reason was that the assembled effect
-  `.spc` had **PC = 0 in its container header**, so Mesen started the SPC at address 0 and the driver
-  never ran — the oracle decoded but could not be listened to (proven by a 10 s headless capture of
-  `actr_sfx01_oracle.spc`: only the static DSP block's MVOL/DIR, no register writes, no KON). The
-  builder now writes the fixture-measured execution state into the header (`0x25/0x26` = PC, `0x27` =
-  A, `0x28` = X, `0x29` = Y, `0x2A` = PSW, `0x2B` = SP, with `0x24` = the constant `$1E`; the layout
-  is measured from `ActRaiser 01 Opening.spc` at PC `$045A`/SP `$CF` and every `FF4SNES` rip at PC
-  `$10ED`/SP `$CD`), booting at the driver's own reset entry `$0400` with SP `$CF`, and
-  `ninspc_actr_sfx` now PINS that header (a regression to PC 0 fails the gate). Two further measured
-  facts for the next capture: the effect stream advances one duration unit per **SFX tick**
-  (`A1 $0EB2: dec $70+X / bne`; a new event is read only when it hits zero), and the driver's SFX
-  accumulator wraps at **114.94 Hz over 4 s** in the Opening hardware capture (`dp $43` wraps per
-  second, counted from the live SPC) — i.e. **8.70 ms per unit ≈ 143.7 BPM**, so the derived 8.5 ms
-  is ~2 % FAST, not slow: the user's "effects STILL too slow" cannot be the tick constant alone and
-  needs a direct capture of the running effect. That capture is blocked this round only because the
-  Mesen MCP port 12345 is held by another instance (the launcher refuses by policy; it must not be
-  killed), so the bootable image exists and the measurement is the next step. SMW's translated
-  effects are unaffected: their engine really does run at its stream tempo `$38` (see §9.4).
+* **THE EFFECT TEMPO IS THE DRIVER'S SFX TICK, NOT THE STREAM'S `$E7`**, and the tick is now
+  MEASURED on the hardware oracle: on the Quintet games the `$E7` tempo handler is **SFX-gated**
+  (`A1 $08B3: mov A,$34 / bne +4 / mov A,#0 / movw $52,YA / ret`), so with `$34=$FF` (SFX mode) it
+  never writes the music tempo cell; all 39 effect streams carry the composer default `$E7 34`
+  (126.95 BPM), which the driver does NOT apply on hardware. The SFX stream advances ONE DURATION UNIT
+  PER SFX TICK (`A1 $0EB2: dec $70+X / bne`; the next byte is read only when the counter hits zero),
+  and the tick is a carry of the accumulator at dp **`$43`** (`$0DA0` is called on each carry).
+  **MEASURED (2026-10-25, headless Mesen, `read_memory` dp `$43`/`$51`, emulated frame clock):** in a
+  21.931-emulated-second capture of "01 Opening.spc", `$43` wrapped **2550 times = 116.28 Hz =
+  8.60 ms per duration unit**, while the music accumulator `$51` wrapped 95.48 Hz = 10.473 ms against
+  the independently measured 10.449 ms music tick (0.2 % cross-check, which validates the time base).
+  So the hardware SFX tick is **8.60 ms = 145.35 BPM at 48 PPQN**; the old 8.5 ms/147.06 figure was
+  the driver's timer arithmetic and it was 1.2 % fast. The tick is song-independent (the SFX
+  accumulator adds a constant `$40` per timer delta while the music one adds the tempo byte), so one
+  fixed period is the correct model. The bridge's `fixedTempoPeriod` is set by the Quintet effect
+  route only (`ninSpcSfxFixedTempoPeriod()` = period **31,250** = 145.35 BPM); the suppressed source
+  tempo events are COUNTED in the bridge tally, not silently dropped. The assembled effect `.spc` also
+  BOOTS now: the container header carries the fixture-measured execution state (`0x25/0x26` = PC,
+  `0x27` = A, `0x28` = X, `0x29` = Y, `0x2A` = PSW, `0x2B` = SP; `0x24` = the constant `$1E`; measured
+  from "ActRaiser 01 Opening.spc" PC `$045A`/SP `$CF` and every `FF4SNES` rip PC `$10ED`/SP `$CD`),
+  booting at the driver's own reset entry `$0400`/SP `$CF`, and `ninspc_actr_sfx` PINS that header (a
+  regression to PC 0 fails the gate). SMW's translated effects are unaffected: their engine really
+  does run at its stream tempo `$38` (see §9.4).
 
 ### 9.6 THE APPLICATION PATH, MEASURED ON THE SHIPPED ROUTE
 
@@ -925,8 +919,9 @@ was `akseq-verify.exe`, linked from the SAME objects):
 * `--rom "Super Mario All-Stars (USA).sfc"` → **95 songs** listed (3 front-end, 24 SMB1, 2 Lost
   Levels, 16 SMB2, 50 SMB3); `--snes-song 0` → `Title`, 8 tracks / 177 notes, driver `smas`.
 * `--snes-sfx 0` opens a sound effect on SMW and ActRaiser (the effect loads through `openSpcBytes`,
-  so its bank/bridge/playback are the ordinary ones); ActRaiser effects transport at **147.06 BPM**
-  (the driver's own SFX tick, §9.8.5), SMW effects at **136.72 BPM** (their engine's tempo `$38`).
+  so its bank/bridge/playback are the ordinary ones); ActRaiser effects transport at **145.35 BPM**
+  (the driver's own MEASURED SFX tick: 116.28 Hz = 8.60 ms/unit, §9.5/§9.8.5), SMW effects at
+  **136.72 BPM** (their engine's tempo `$38`).
 * `--snes-effects <dir>` writes SMW 92 + `manifest.tsv` and ActRaiser 39 + `manifest.tsv`, every
   row `reimport=ok`.
 * The Song List pane shows `SNES ROM / 36 songs in collection`, the Music | Sound Effects strip and
@@ -1069,16 +1064,16 @@ the documented model law (§2.3/§4) and changing it is a measured follow-up, no
   kept the FIRST track at a same-tick tie instead of the driver's last writer. Both fixed (the report
   now uses the N-SPC tempo law; same-tick tie = later track, matching the Player and the hardware).
 * **ActRaiser SFX**: `$E7` is SFX-gated (see §9.5) — the stream's 126.95 BPM is never applied on
-  hardware. The effect engine runs on its own timer at ≈147.06 BPM; the app now plays there, the
-  bridge counts the suppressed source tempo events, and **the Sound Effect's Song Info card shows the
-  played 147.06 BPM** (the user's "why don't SFX show tempos?" — the old card read no tempo at all for
-  any SFX, because the facts fill only understood AKAO `0xE8`; it now reads the N-SPC law and, for
-  this route, the fixed SFX rate the transport uses). **SMW SFX**: the streams carry no tempo; the
-  driver's `$38` is now stated in the synthetic song → 136.72 BPM (was the 120 BPM transport default),
-  and the card shows it.
-* **Open**: no bootable effect `.spc` exists (the assembled effect image has PC=0 and the driver
-  idles in Mesen — proven), so the 8.5 ms SFX step is a derivation from the timer arithmetic, not a
-  frame trace. The music tempo law itself is hardware-verified.
+  hardware. The effect engine runs on its own tick, MEASURED at **116.28 Hz = 8.60 ms/unit ≈ 145.35
+  BPM**; the app plays there, the bridge counts the suppressed source tempo events, and **the Sound
+  Effect's Song Info card shows the played 145.35 BPM** (the user's "why don't SFX show tempos?" — the
+  old card read no tempo at all for any SFX, because the facts fill only understood AKAO `0xE8`; it
+  now reads the N-SPC law and, for this route, the fixed SFX rate the transport uses). **SMW SFX**: the
+  streams carry no tempo; the driver's `$38` is now stated in the synthetic song → 136.72 BPM (was the
+  120 BPM transport default), and the card shows it.
+* **Open**: the effect `.spc` now boots (header execution state written; `ninspc_actr_sfx` pins it),
+  and the SFX step is the MEASURED 8.60 ms, not the old timer arithmetic. The music tempo law is
+  hardware-verified separately.
 
 ### 9.8.6 Vibrato and tremolo: the measured LFO law
 
@@ -1142,14 +1137,14 @@ measurable at 60 Hz), the fade's terminal integer step, and a tempo change insid
 * The app was verified on the shipping binary `build-ui/ui/akseq-qt.exe` (the canonical link was free
   this round) and on `dist/8Cetra/8Cetra.exe` after packaging: SMW Title 662 notes/4968 ticks at
   146.48 BPM, ActRaiser Opening 1208 notes with the Song Info echo card reading `EDL 2 x 16 ms = 32 ms,
-  EFB -90, EVOL 48, EON $7F (1..7), FIR flat`, ActRaiser SFX at 147.06 BPM, SMW SFX at 136.72 BPM,
+  EFB -90, EVOL 48, EON $7F (1..7), FIR flat`, ActRaiser SFX at 145.35 BPM, SMW SFX at 136.72 BPM,
   All-Stars listing 95 songs and opening `Title` (177 notes, driver `smas`). Screenshots were looked
   at, not just captured (Song Info cards, effect rack tabs/lanes, SFX Volume tab, All-Stars list).
 * **The user's post-package reports, measured (the second pass after the first package):**
   * *"detune in Sky Palast far too deep"* — the `$F4` tuning unit: fixed and pinned by
     `ninspc_convert_audit` [3b] (§9.8.3).
   * *"SFX speed a bit slow" / "why don't SFX show tempos?"* — the SFX-gated `$E7` and the fixed
-    engine rate (§9.8.5), with the Song Info card now showing the played 147.06 BPM; the packaged
+    engine rate (§9.8.5), with the Song Info card now showing the played 145.35 BPM; the packaged
     screenshot was checked.
   * *"the drums no longer play"* — measured at the shipped Player, not by ear: `ninspc_convert_audit`
     [6] loads ActRaiser "04 Fillmoa" (1012 percussion notes) and SMW "05 Vanilla Dome" (197), checks
@@ -1174,7 +1169,7 @@ measurable at 60 Hz), the fade's terminal integer step, and a tempo change insid
   SMW Title LFO, Satan, and the idle-driver All-Stars effect proof). One instance at a time, headless,
   every launch through `tools/mesen_launch.ps1` with the MOTW precheck; none left running.
 * **Not claimed**: music fidelity (the user's explicit "we will fix that later"); the SMW loop-length
-  hardware verdict (≥180 s capture); the 8.5 ms ActRaiser SFX rate (derived, not frame-traced);
+  hardware verdict (≥180 s capture); the ActRaiser SFX rate is MEASURED (116.28 Hz = 8.60 ms/unit, §9.5);
   `$F7` FIR-index resolution from a snapshot (captured curve kept, substitution counted); the
   per-song `$FA` percussion map (all 34 ActRaiser songs agree with the captured `$ZP5F`); tremolo
   amplitude; the 3 All-Stars `$FF` captures and All-Stars SFX; Suzuki drivers deliberately untouched
@@ -1274,10 +1269,10 @@ percussion pins):
    effects playing at the correct speed". The open path sets the bridge's `fixedTempoPeriod` for a
    standalone Quintet effect (`ninSpcSfxFixedTempoPeriod()`), but the preview path did not, so an effect
    row auditioned at the composer default `$E7 34` = 126.95 BPM while opening it played the driver's
-   SFX tick (~147.06). `previewSpcBytesCore` now takes a `standaloneSfx` flag (passed by both cartridge
+   SFX tick (MEASURED 8.60 ms = 145.35 BPM). `previewSpcBytesCore` now takes a `standaloneSfx` flag (passed by both cartridge
    preview call sites) and sets the same bridge option; `--selftest-songlist-preview` builds a real
-   ActRaiser effect image and pins the sandbox Player's own tempo: **bpm = 147.062 against expected
-   147.062** (a missing option reads 126.95 and fails the check).
+   ActRaiser effect image and pins the sandbox Player's own tempo: **bpm = 145.349 against expected
+   145.349** (a missing option reads 126.95 and fails the check).
 9. **Bootable oracle images (the user's "why aren't you extracting them to SPC and using Mesen").**
    Every emitted oracle `.spc` was silent because the container header left PC/A/X/Y/PSW/SP zero and a
    player resumes at PC 0. The header layout is measured from the fixtures (`0x25/0x26` = PC, `0x27` =
@@ -1305,17 +1300,20 @@ percussion pins):
    `.spc` captured while the cartridge plays an effect (a snapshot the fork DOES load: its `zp`
    durations `$70+X` then count the SFX ticks), or a fix to the fork's SPC load/write path.
 
-**ActRaiser SFX tempo — the measurement state, honestly.** The duration unit is ONE SFX tick: the
-tick handler decrements the counter at `A1 $0EB2: dec $70+X / bne` and reads the stream's next byte
-only when it hits zero, so hardware pacing = the SFX tick rate. Two independent live readings now
-disagree with the old 8.5 ms derivation in different directions: counting the driver's own accumulator
-wraps during the Opening capture gives the SFX accumulator at **114.94 Hz over 4 s** (8.70 ms/unit ≈
-143.7 BPM; ~2 % FASTER than the shipped 147.06 BPM = 8.5 ms), while the earlier dp `$51` count
-suggested a faster tick — that count is superseded because it contradicts the hardware-measured music
-tick (10.449 ms) under the same code path. So the "effects too slow" symptom cannot be explained by the
-fixed-tempo constant alone; the effect row's preview was the missing piece above (126.95 vs 147.06 =
-~16 % slow) and is now fixed and pinned in the app. The final absolute tick check needs the bootable
-image captured headlessly (next round; the port was busy), after which the constant may move by ≤2 %.
+**ActRaiser SFX tempo — MEASURED and applied.** The duration unit is ONE SFX tick: the tick handler
+decrements the counter at `A1 $0EB2: dec $70+X / bne` and reads the stream's next byte only when it
+hits zero, so the hardware pacing IS the SFX-tick rate. The tick is a carry of the accumulator at dp
+`$43` (`$0DA0` is called on every carry), so the rate is readable from a live snapshot without
+triggering an effect: sampling dp `$43`/`$51` in a headless Mesen capture of "01 Opening.spc" over
+21.931 emulated seconds gives **`$43` = 2550 wraps = 116.28 Hz = 8.60 ms/unit** (145.35 BPM at 48
+PPQN), with `$51` at 95.48 Hz = 10.473 ms against the independently measured 10.449 ms music tick —
+a 0.2 % cross-check that validates the time base. The old 8.5 ms/147.06 figure was the timer
+arithmetic and was 1.2 % fast; the constant is now **31,250** (145.35 BPM), the app's SFX card and
+the bridge tally state the played rate, and `ninspc_convert_audit` pins 145.35 ± 0.3 BPM. The bootable
+effect image remains on disk (`actr_sfx01_oracle.spc`, header PC `$0400`/SP `$CF`, pinned by
+`ninspc_actr_sfx`), and the Mesen fork's limits found while trying to play it (synthetic `.spc` files
+fall back to an idle state; debugger writes to SPC RAM freeze the emulated SPC) are recorded in §9.8.9
+item 9 — the accumulator measurement above does not need the played image.
 
 ## 10. THE CROSS-SONG SPILL REPORT: TESTED AT THE APP LEVEL (2026-10-24)
 
