@@ -511,7 +511,7 @@
   },
   {
    "sha256": "750d7c5a8fa7da6296c7d9c1ec536b2cd91d68b644c2c659095b279cf253937d",
-   "name": "toms",
+   "name": "timpani",
    "snesRow": 31,
    "snesName": "toms",
    "confidence": "near",
@@ -583,7 +583,7 @@
   },
   {
    "sha256": "cf299260d1fc3b057d0d56392338ea7377ad5ebe2ded7d81daa9ae7f58e2e5ee",
-   "name": "toms",
+   "name": "mouthharp",
    "snesRow": 31,
    "snesName": "toms",
    "confidence": "near",
@@ -607,7 +607,7 @@
   },
   {
    "sha256": "dbaa9a389bea332392cc12a6f5e8cf9e0d5a4673544decafce55c73436070a2c",
-   "name": "metalhitlow",
+   "name": "crash(ff6psx)",
    "snesRow": 69,
    "snesName": "metalhitlow",
    "confidence": "near",
@@ -643,7 +643,7 @@
   },
   {
    "sha256": "1f4144165b9f8c2c72858dd9b869efcfcd2b89317e209aeb55232783450bf490",
-   "name": "sfx6",
+   "name": "sfx2",
    "snesRow": 6,
    "snesName": "sfx6",
    "confidence": "garbled",
@@ -655,7 +655,7 @@
   },
   {
    "sha256": "23c4f1f67b8bc127101940ee6e1ba9ee5052408f53989b6728722e974a1e2791",
-   "name": "flute",
+   "name": "sfx5",
    "snesRow": 15,
    "snesName": "flute",
    "confidence": "garbled",
@@ -667,7 +667,7 @@
   },
   {
    "sha256": "3ff9a39c8ee9644a4ad95b1f61eefe2c1a03bacd4850663a61c89f848d091889",
-   "name": "rim",
+   "name": "sfx5",
    "snesRow": 51,
    "snesName": "rim",
    "confidence": "garbled",
@@ -703,7 +703,7 @@
   },
   {
    "sha256": "7edc1d3fc95a64625d9cace6a4436d895a479d43901123fe43fbe407838b10cd",
-   "name": "dguit",
+   "name": "sfx5",
    "snesRow": 38,
    "snesName": "dguit",
    "confidence": "garbled",
@@ -835,7 +835,7 @@
   },
   {
    "sha256": "860bf33ec88f9959d1e128714c62e91b17f673a8d6e3c1c54f2c2eb6d6826fe4",
-   "name": "horn",
+   "name": "noise",
    "snesRow": 16,
    "snesName": "horn",
    "confidence": "ambiguous",
@@ -847,7 +847,7 @@
   },
   {
    "sha256": "b279b941ac9d2d3834b488e0db7ae91aa35f2a999cbc4c260ba0afe3e6ee6171",
-   "name": "toms",
+   "name": "noise2",
    "snesRow": 31,
    "snesName": "toms",
    "confidence": "ambiguous",
@@ -859,7 +859,7 @@
   },
   {
    "sha256": "18c736e1029f7669eb0bfae11004271c82130434441cebd3d83575d13d4ae45a",
-   "name": "",
+   "name": "sfx8",
    "snesRow": null,
    "snesName": "",
    "confidence": "no-match",
@@ -871,7 +871,7 @@
   },
   {
    "sha256": "3b9fcb72ea850c017273963941ff1bf655bf08307ddcb618d3ba0e5b4ccfefdf",
-   "name": "",
+   "name": "sfx9",
    "snesRow": null,
    "snesName": "",
    "confidence": "no-match",
@@ -883,7 +883,7 @@
   },
   {
    "sha256": "46a34990be693ac3ebf105b5b0e0eb285ead1a0049d085d73de57e41e6da43cf",
-   "name": "",
+   "name": "sfxb",
    "snesRow": null,
    "snesName": "",
    "confidence": "no-match",
@@ -895,7 +895,7 @@
   },
   {
    "sha256": "92932d1571ea06fb43bed24818c11855ad3c411e479e28d0bf50790d22aa2604",
-   "name": "",
+   "name": "sfxa",
    "snesRow": null,
    "snesName": "",
    "confidence": "no-match",
@@ -907,7 +907,7 @@
   },
   {
    "sha256": "d09f257fdd310e45bfe2dc88eb1383dc21aeb593f33ac8d7ed0c93221db8aa46",
-   "name": "",
+   "name": "ohh",
    "snesRow": null,
    "snesName": "",
    "confidence": "no-match",
