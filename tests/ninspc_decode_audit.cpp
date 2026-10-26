@@ -567,16 +567,25 @@ void runStatusCases(const Fixture& fixture, bool earlier) {
         base::Result<NinSpcSong> decoded = decodeHarness(fixture, {0x18, 0x7F, perc, 0x00});
         const Event* ev = eventAt(decoded.ok() ? decoded.value.sequence : Sequence{}, 0, 1);
         const std::size_t slot = static_cast<std::size_t>(perc - percFirst);
+        // THE DRIVER'S PERCUSSION PITCH CLASS (2026-10-25 follow-up): the slot selects the
+        // instrument; the pitch is the note path's fixed Y=$A4 (0x24 = 36) plus transposes, and
+        // VGMTrans's note index is 36+slot on Earlier / 48+slot on Standard (which adds the
+        // 12-slot BGM base). The earlier 60+slot pin was the octave-sharp defect (the user's
+        // crash cymbal on the SPC route).
+        const int percKeyBase = earlier ? 36 : 48;
         check(ev != nullptr && ev->opcode == perc && ev->category == Category::Note &&
-                  std::string_view(ev->mnemonic) == "Percussion" && ev->key == 60 + slot,
+                  std::string_view(ev->mnemonic) == "Percussion" &&
+                  ev->key == percKeyBase + static_cast<int>(slot),
               tag + " percussion $" +
                   [](std::uint8_t v) {
                       char hex[8];
                       std::snprintf(hex, sizeof(hex), "%02X", v);
                       return std::string(hex);
                   }(perc) +
-                  " -> slot " + std::to_string(slot) +
-                  " [NinSnesProfile.cpp:121-124 percussionNoteMin..Max]");
+                  " -> slot " + std::to_string(slot) + " at key " +
+                  std::to_string(percKeyBase + static_cast<int>(slot)) +
+                  " [NinSnesProfile.cpp:121-124 percussionNoteMin..Max; A1 $04D6 sets Y=$A4 and "
+                  "the pitch class is 0x24]");
     }
     {
         base::Result<NinSpcSong> decoded = decodeHarness(fixture, {0x00});
@@ -707,12 +716,19 @@ void checkSequenceInvariants(const Fixture& fixture, const NinSpcSong& song, boo
         for (const Event& e : seq.tracks[slot].events) {
             if (e.category == Category::Unknown) ++stats->unknownEvents;
             if (e.category == Category::Note && std::string_view(e.mnemonic) == "Percussion") {
-                const int keyLowPerc = 60;
-                const int keyHighPerc = 60 + (percMax - percMin);
-                check(e.key >= keyLowPerc && e.key <= keyHighPerc,
+                // THE DRIVER'S PERCUSSION PITCH CLASS (2026-10-25 follow-up): 0x24 (36) + slot on
+                // Earlier, 48 + slot on Standard (which adds the 12-slot BGM base); the shipped
+                // 60+slot played every Standard drum an octave sharp.
+                const int keyBase = earlier ? 36 : 48;
+                const int keyLowPerc = keyBase;
+                const int keyHighPerc = keyBase + (percMax - percMin);
+                const bool slotMatch =
+                    (e.key - keyBase) == (static_cast<int>(e.opcode) - percMin);
+                check(slotMatch && e.key >= keyLowPerc && e.key <= keyHighPerc,
                       std::string(label) + ": percussion key " + std::to_string(e.key) +
-                          " is in the slot window [" + std::to_string(keyLowPerc) + "," +
-                          std::to_string(keyHighPerc) + "] (src byte $" +
+                          " is its slot's pitch (" + std::to_string(keyBase) + " + slot, window [" +
+                          std::to_string(keyLowPerc) + "," + std::to_string(keyHighPerc) +
+                          "]) (src byte $" +
                           [](std::uint8_t v) {
                               char hex[8];
                               std::snprintf(hex, sizeof(hex), "%02X", v);

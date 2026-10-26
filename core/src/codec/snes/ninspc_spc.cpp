@@ -734,11 +734,19 @@ struct SectionEvents {
                 const int slotIndex = op - status.percussionMin;
                 const int span = st.duration;
                 const int sounded = soundedTicks(st, probe);
-                // Drum keys sit at a fixed octave (60 + slot); neither transpose touches them —
-                // the same net law VGMTrans's kit regions produce (docs/132 §2.4).
+                // DRUM KEYS: the driver's own pitch law, measured (2026-10-25 follow-up, the user's
+                // "SPC: the crash plays an octave too high"). The percussion path sets Y=$A4 and then
+                // `mov A,Y; and A,#$7F; adc A,$50; adc A,$02F0+X` — i.e. the pitch class is 0x24 (36)
+                // plus the transposes, NOT 60+slot: the slot only selects the instrument. VGMTrans's
+                // own note index is the same number (0x24 + logical - percussionBase = 36 + slot for
+                // the Earlier dialect; Standard adds the 12-slot BGM base, 48 + slot). The shipped
+                // decode used 60 + slot, which played every drum 12 semitones sharp on Standard (the
+                // crash cymbal case) and is the wrong relation on Earlier too. The bank's drum rows
+                // use the SAME base as their natural key, so the row sounds at its recorded rate.
+                const int percussionKeyBase = probe.profile == NinSpcProfile::Earlier ? 36 : 48;
                 noteWalk(opAt, op, 0);
-                push(opAt, op, Category::Note, "Percussion", {}, span, 60 + slotIndex, span,
-                     sounded);
+                push(opAt, op, Category::Note, "Percussion", {}, span,
+                     percussionKeyBase + slotIndex, span, sounded);
                 continue;
             }
 
@@ -1277,6 +1285,52 @@ base::Result<NinSpcSong> decodeNinSpcSpc(std::span<const std::uint8_t> spc,
     const bool anyNote = walked.value.anyNote;
     const std::array<char, 8>& slotHadNote = walked.value.slotHadNote;
     const std::array<char, 8>& slotHadDrum = walked.value.slotHadDrum;
+
+    // ---- THE SONG'S OWN $FA PERCUSSION PATCH BASE ------------------------------------------------
+    //
+    // THE USER'S "drums playing a trumpet" (2026-10-25 follow-up). The driver keeps the percussion
+    // base in zp $5F and `$FA` writes it (`A1 $09EB: mov Y,$34; bne +3; mov $5F,A` — music mode
+    // only). A SNAPSHOT taken mid-song already has that value in ARAM, so the snapshot route read 5
+    // for ActRaiser "01 Opening" — but the ROM assembly has NOT run the song yet, so zp $5F is 0 and
+    // every drum slot resolved to (slot + 0 + $11FF) = rows 12.., i.e. onto the MELODIC instruments:
+    // exactly the trumpet the user heard where the crash cymbal belongs. The song's own $FA is in
+    // the decoded stream, so use its first value as THE base for the slot maps; the snapshot value
+    // remains the fallback for a stream whose $FA was played before the capture started. A song that
+    // changes the base mid-stream is counted, not silently flattened.
+    {
+        std::int32_t firstTick = std::numeric_limits<std::int32_t>::max();
+        int firstBase = static_cast<int>(probe.percussionBase);
+        bool sawBase = false;
+        int distinctBases = 0;
+        int lastSeen = -1;
+        for (const Track& track : seq.tracks) {
+            for (const Event& e : track.events) {
+                if (e.mnemonic == nullptr || std::string_view(e.mnemonic) != "PercussionBase" ||
+                    e.operandBytes < 1) {
+                    continue;
+                }
+                if (!sawBase || e.tick < firstTick) {
+                    firstTick = e.tick;
+                    firstBase = static_cast<int>(e.raw[0]);
+                    sawBase = true;
+                }
+                if (static_cast<int>(e.raw[0]) != lastSeen) {
+                    lastSeen = static_cast<int>(e.raw[0]);
+                    ++distinctBases;
+                }
+            }
+        }
+        if (sawBase) {
+            probe.percussionBase = static_cast<std::uint8_t>(firstBase);
+            song.probe = probe;
+            if (distinctBases > 1) {
+                seq.diagnostics.push_back(
+                    "the song changes its $FA percussion base " + std::to_string(distinctBases) +
+                    " times; the first value (" + std::to_string(firstBase) +
+                    ") is used for the drum-slot maps");
+            }
+        }
+    }
 
     // ---- program maps: what each program and drum slot sounds ------------------------------------
     //

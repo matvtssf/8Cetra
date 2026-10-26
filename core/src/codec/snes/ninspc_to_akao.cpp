@@ -61,6 +61,61 @@ struct Build {
     std::vector<DeferredBend> bends;
     int lastKey = -1;  // the key of the most recent note, for a $F9 that names an absolute target
 
+    // A VOLUME FADE, DEFERRED LIKE THE BENDS (2026-10-25 follow-up, the user's ActRaiser 2 report:
+    // "loud to quiet when it should be quiet to loud — you got your volume fade ins backward").
+    //
+    // N-SPC's `$E6` (master volume fade) and `$EE` (channel volume fade) ramp the MASTER/CHANNEL
+    // volume from its value when the command runs to the operand's target over the operand's length.
+    // The bridge used to write the TARGET into the expression cell at the command tick, and the
+    // Player ramps an expression fade from the expression's CURRENT value (127) to that target: for
+    // ActRaiser 2 "02 Overworld" track 1 (`$ED 32`, then `$EE FF 8C` = length 255, target $8C/2 = 70)
+    // the model faded 127 -> 30, i.e. LOUD -> quiet, while the hardware fades the channel volume
+    // 50 -> 70, quiet -> loud. The ramp belongs on the model's VOLUME cell, in steps, computed from
+    // the driver's own product law, and inserted in tick order once the track is walked.
+    struct DeferredVolumeFade {
+        std::int32_t commandTick = 0;
+        int length = 0;
+        int target = 0;   // raw driver byte 0..255
+        bool master = false;  // $E6 (master) vs $EE (channel)
+        int masterAt = 0;
+        int trackAt = 0;
+    };
+    std::vector<DeferredVolumeFade> volumeFades;
+
+    // The volume cell is the driver's master x channel product folded into the model's 0..127 cell
+    // (the same law Build::emitVolume uses; 0xFF x 0xFF -> 127).
+    [[nodiscard]] static std::uint8_t foldVolume(int master, int track) noexcept {
+        const int product = (std::clamp(master, 0, 0xFF) * std::clamp(track, 0, 0xFF) + 0x100) >> 9;
+        return static_cast<std::uint8_t>(std::clamp(product, 0, 0x7F));
+    }
+
+    void flushVolumeFades() {
+        auto& events = out->events;
+        for (const DeferredVolumeFade& fade : volumeFades) {
+            const int steps = std::clamp(fade.length, 1, 64);
+            const int start = fade.master ? fade.masterAt : fade.trackAt;
+            const int target = std::clamp(fade.target, 0, 0xFF);
+            for (int s = 1; s <= steps; ++s) {
+                const int value = start + (target - start) * s / steps;
+                const int masterValue = fade.master ? value : fade.masterAt;
+                const int trackValue = fade.master ? fade.trackAt : value;
+                Event step;
+                step.opcode = 0xA3;
+                step.category = Category::Control;
+                step.mnemonic = "Volume";
+                step.tick = fade.commandTick + (fade.length * s) / steps;
+                step.operandBytes = 1;
+                step.raw[0] = foldVolume(masterValue, trackValue);
+                step.operand = step.raw[0];
+                const auto where = std::upper_bound(
+                    events.begin(), events.end(), step.tick,
+                    [](std::int32_t tick, const Event& a) { return tick < a.tick; });
+                events.insert(where, step);
+            }
+        }
+        volumeFades.clear();
+    }
+
     void flushBends() {
         auto& events = out->events;
         for (const DeferredBend& bend : bends) {
@@ -562,9 +617,19 @@ NinSpcTargetSong ninspcToAkao(const Sequence& landed, const NinSpcTargetOptions&
                             "track volume (the model has one volume cell per track, not a mix "
                             "bus)");
                     } else if (mn == "MasterVolumeFade") {
-                        build.setMasterVol(e.raw[1]);
+                        // $E6 (length, target): a RAMP of the master volume, not a step to the target.
+                        Build::DeferredVolumeFade fade;
+                        fade.commandTick = build.tick;
+                        fade.length = e.raw[0];
+                        fade.target = e.raw[1];
+                        fade.master = true;
+                        fade.masterAt = build.masterVol;
+                        fade.trackAt = build.trackVol;
+                        build.volumeFades.push_back(fade);
+                        build.masterVol = std::clamp(static_cast<int>(e.raw[1]), 0, 0xFF);
                         result.tally.push_back(
-                            "a master volume fade is stepped to its target in the volume cell");
+                            "a master volume fade ramps the volume cell from the current master to "
+                            "its target over its length (was a step to the target)");
                     } else if (mn == "TremoloOn") {
                         // Same source-driver law as the vibrato above: $EB is (delay, rate, depth)
                         // on the S-DSP driver's own triangle/phase machinery, so the shape code and
@@ -580,11 +645,22 @@ NinSpcTargetSong ninspcToAkao(const Sequence& landed, const NinSpcTargetOptions&
                     } else if (mn == "Volume") {
                         build.setTrackVol(e.raw[0]);
                     } else if (mn == "VolumeFade") {
-                        build.pushRaw(0xA9, Category::Control, "ExpressionFade",
-                                      {e.raw[0], build.foldedTarget(e.raw[1])});
+                        // $EE (length, target): the CHANNEL volume ramps from its own value to the
+                        // target — the user's ActRaiser 2 "loud to quiet, should be quiet to loud"
+                        // (see DeferredVolumeFade). It used to ride the EXPRESSION cell, whose start
+                        // is 127, so a fade-in from a quiet channel volume started loud.
+                        Build::DeferredVolumeFade fade;
+                        fade.commandTick = build.tick;
+                        fade.length = e.raw[0];
+                        fade.target = e.raw[1];
+                        fade.master = false;
+                        fade.masterAt = build.masterVol;
+                        fade.trackAt = build.trackVol;
+                        build.volumeFades.push_back(fade);
+                        build.trackVol = std::clamp(static_cast<int>(e.raw[1]), 0, 0xFF);
                         result.tally.push_back(
-                            "a volume fade rides the expression cell at its master-scaled "
-                            "target (the model's volume has no fade)");
+                            "a volume fade ramps the track's volume cell from its current value to "
+                            "the target over its length (the expression cell is the velocity's)");
                     } else if (mn == "PitchEnvelopeTo" || mn == "PitchEnvelopeFrom") {
                         // (delay, length, signed semitones). THE DELAY IS OPERAND 0 AND IT IS KEPT:
                         // the ramp is scheduled at commandTick + delay (the bend's own start), not
@@ -686,8 +762,10 @@ NinSpcTargetSong ninspcToAkao(const Sequence& landed, const NinSpcTargetOptions&
             }
         }
 
-        // The bends whose delay pushed them past the event that opened them, placed in tick order.
+        // The bends and volume fades whose deferred ticks pushed them past the event that opened
+        // them, placed in tick order once the whole track is known.
         build.flushBends();
+        build.flushVolumeFades();
         for (const std::string& line : build.tally) result.tally.push_back(line);
 
         // The playlist loop, as the model's own pair, once per track — and THE LOOP FIELDS THE

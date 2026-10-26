@@ -3187,9 +3187,14 @@ std::shared_ptr<const AkaoBank> buildNinSpcBankForImport(std::span<const std::ui
                             : -1;
     if (logical < 0 || logical >= static_cast<int>(song.instruments.size())) continue;
     maps->slotToArticulation[s] = static_cast<std::int32_t>(bank.articulations.size());
+    // THE DRIVER'S OWN PERCUSSION PITCH CLASS (2026-10-25 follow-up): the percussion path sets
+    // Y=$A4 and computes 0x24 (36) + transposes — NOT 60+slot. Standard's resolver adds the 12-slot
+    // BGM base on top (VGMTrans's `0x24 + logical - percussionBase` = 48+slot there; 36+slot for
+    // Earlier). Decoder and row must agree or the drum sounds a transposition away from its rate.
+    const int drumNaturalKey = (song.probe.profile == snes::NinSpcProfile::Earlier ? 36 : 48) +
+                               static_cast<int>(s);
     if (!appendRow(song.instruments[static_cast<std::size_t>(logical)],
-                   "Drum " + std::to_string(s),
-                   /*naturalKey=*/static_cast<int>(60 + s))) {
+                   "Drum " + std::to_string(s), /*naturalKey=*/drumNaturalKey)) {
       maps->slotToArticulation[s] = -1;
     }
     if (fatal) return nullptr;

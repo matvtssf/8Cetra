@@ -1167,6 +1167,53 @@ measurable at 60 Hz), the fade's terminal integer step, and a tempo change insid
   (they are S-DSP hardware too but unmeasured — the playback predicate change names them as an open
   item rather than changing them blind).
 
+### 9.8.9 THE USER'S INSTRUMENT/DRUM FOLLOW-UP (2026-10-25, second pass)
+
+The reports after the first package: **ActRaiser 1 (ROM)** "drums playing a trumpet where the crash
+cymbal belongs, channel 7; chipsynth SFC shows SC 11"; **ActRaiser 1 (.spc)** "the crash plays but an
+octave too high"; **ActRaiser 2 (ROM and .spc)** "loud to quiet when it should be quiet to loud — you
+got your volume fade ins backward"; **SMW** "Star Road's hi-hat plays the glockenspiel" and "Vanilla
+Dome plays the glockenspiel too early when it should be silent"; **ActRaiser SFX still slow** (see
+§9.5's derivation caveat — the measurement is now being attempted from a bootable image with the
+DSP/ARAM memory seam, which is available right after a Mesen launch).
+
+**Fixed and pinned in this pass** (`ninspc_convert_audit` [8] and [9], `ninspc_decode_audit`'s
+percussion pins):
+
+1. **The percussion base is the song's `$FA`, not the snapshot's ARAM.** The driver keeps the base in
+   zp `$5F` and `$FA` writes it in music mode (`A1 $09EB: mov Y,$34; bne +3; mov $5F,A`). A snapshot
+   taken mid-song already has the value (ActRaiser Opening: 5), but the ROM assembly decodes BEFORE
+   the driver runs, so its `$5F` is 0 — every drum slot then resolved to `slot + 0 + $11FF`, i.e. onto
+   the MELODIC instrument rows: the trumpet on the drum channel. The decoder now takes the FIRST `$FA`
+   in the stream as the base for the slot maps (snapshot ARAM remains the fallback when the stream's
+   `$FA` predates the capture; a mid-stream change is counted in diagnostics). Measured: Opening ROM
+   base 5 == snapshot base 5; slot `$CA` → instrument row **17**, `$CB` → row **18**, in both routes.
+2. **The percussion pitch class is the driver's 0x24, not 60+slot.** The percussion note path sets
+   `Y=$A4` and computes `(Y & $7F) + $50 + $02F0+X` = the 0x24 (36) class plus transposes; the slot only
+   selects the instrument. VGMTrans's note index is 36+slot on Earlier and 48+slot on Standard (which
+   adds the 12-slot BGM base). The decode and the bank's drum-row natural keys now use that law
+   (Standard 48+slot, Earlier 36+slot); the old 60+slot played every Standard drum **12 semitones
+   sharp** — the user's "crash an octave too high" on the .spc route.
+3. **`$EE`/`$E6` volume fades ramp the VOLUME cell from its current value.** `$EE FF 8C` on ActRaiser 2
+   "02 Overworld" track 1 is length 255, target `$8C/2` = 70, and the channel volume is 50 (`$ED 32`):
+   the hardware fades quiet → loud. The old bridge wrote the target into the EXPRESSION cell, whose
+   current value is 127, and the Player ramped 127 → 30: loud → quiet. Both fades are now deferred
+   ramps of the driver's master×channel product inserted in tick order: measured 64 steps, folded
+   volume **22 → 60 rising** on that track, with zero expression-cell fades left in the song.
+
+**Reproduced, not yet fixed (next pass, with the measurements already taken):** SMW's percussion and
+instrument mapping. A fresh Mesen capture of "09 Star Road.spc" (DSP register file per frame, SPC ARAM
+readable as memory type 1 right after launch) shows the four melodic voices on SRCN 4/5/6/16 while the
+music instrument table decoded at $5F46 (20 rows) contains no SRCN 6 instrument, and the live driver's
+zp `$5F` reads **$1A** (not the snapshot's 0). So SMW's percussion/instrument lookup uses a different
+table/pointer path than the current reader assumes (the $05CE percussion path calls `$0D56` with a
+6-byte record pointer and writes 4 DSP registers from it) — this is the likely single cause of both SMW
+symptoms (hi-hat as glockenspiel, Vanilla Dome playing an instrument early), and it is being traced
+against the fixture captures. The SFX tempo measurement is likewise in progress: the previous rate was
+a derivation (8.5 ms from the driver's timer arithmetic) and the user reports effects still slow, so it
+will be measured by writing the SFX trigger into a playing snapshot's driver (the Mesen ARAM seam above)
+rather than kept as a derivation.
+
 ## 10. THE CROSS-SONG SPILL REPORT: TESTED AT THE APP LEVEL (2026-10-24)
 
 The user reported "sequences from other songs spilling over to other songs". The app-level test

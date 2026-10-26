@@ -703,6 +703,111 @@ void auditLoop(const Loaded& opening, const Loaded& smw) {
 }
 
 // ---------------------------------------------------------------------------------------------
+// 8. PERCUSSION BASE + PITCH — the ROM route starts from ARAM the driver has not run yet, so the
+//    percussion base must come from the song's own $FA; and the drum key is the driver's 0x24
+//    pitch class, not 60+slot. The user's "drums playing a trumpet" (ROM route) and "the crash
+//    plays an octave too high" (SPC route), both measured 2026-10-25.
+// ---------------------------------------------------------------------------------------------
+void auditActrPercussionBase(const std::string& romA1, const std::string& openingSpc) {
+    std::printf("\n[8] PERCUSSION BASE + KEY — the song's $FA and the driver's 0x24 pitch class\n");
+    Loaded rom;
+    std::string error;
+    if (!loadSong(romA1, false, 0, &rom, &error)) {
+        std::printf("  info ActRaiser Opening (ROM) unavailable (%s)\n", error.c_str());
+        return;
+    }
+    Loaded snap;
+    if (!loadSong(openingSpc, false, 0, &snap, &error)) {
+        std::printf("  info ActRaiser Opening (.spc) unavailable (%s)\n", error.c_str());
+        return;
+    }
+    // THE $FA BASE. The driver writes zp $5F from `$FA` (A1 $09EB-$09EF, music mode only); a
+    // snapshot taken mid-song has it, a freshly assembled ROM image does not (it decodes before the
+    // driver runs). Reading only ARAM made the ROM route use base 0, so slot+12 pointed at the
+    // MELODIC rows: the user's trumpet on the drum channel. Opening's stream says `$FA 05`.
+    check(rom.song.probe.percussionBase == 5,
+          "the ROM route takes Opening's $FA 05 as the percussion base (was ARAM $5F = 0 -> melodic "
+          "rows, the trumpet)");
+    check(snap.song.probe.percussionBase == 5,
+          "the snapshot route reads the same base from its own ARAM ($5F = 5)");
+    std::size_t percEvents = 0;
+    std::size_t badKeys = 0;
+    std::size_t unmapped = 0;
+    const auto& logicals = rom.song.logicalForByte;
+    for (const Track& track : rom.song.sequence.tracks) {
+        for (const Event& event : track.events) {
+            if (event.category != Category::Note || event.mnemonic == nullptr ||
+                std::string_view(event.mnemonic) != "Percussion") {
+                continue;
+            }
+            ++percEvents;
+            const int slot = static_cast<int>(event.opcode) -
+                             static_cast<int>(rom.song.probe.percussionStatusMin);
+            if (event.key != 48 + slot) ++badKeys;
+            const std::size_t byte = static_cast<std::size_t>(event.opcode);
+            if (byte >= logicals.size() || logicals[byte] < 0) ++unmapped;
+        }
+    }
+    check(percEvents > 100, "Opening still carries its drum notes (" + std::to_string(percEvents) + ")");
+    check(badKeys == 0, "every drum note is at the driver's pitch class 48+slot (was 60+slot: the "
+                        "crash an octave high; " + std::to_string(badKeys) + " wrong)");
+    check(unmapped == 0, "every drum note resolves to an instrument row through the $FA base (" +
+                             std::to_string(unmapped) + " fell back to a melodic row)");
+    check(rom.song.logicalForByte[0xCA] == snap.song.logicalForByte[0xCA] &&
+              rom.song.logicalForByte[0xCB] == snap.song.logicalForByte[0xCB],
+          "the ROM and snapshot routes map drum slots to the same instrument rows ($CA->row " +
+              std::to_string(rom.song.logicalForByte[0xCA]) + ", $CB->row " +
+              std::to_string(rom.song.logicalForByte[0xCB]) + ")");
+    check(hasTally(rom, "percussion note(s) mapped to kit programs"),
+          "the bridge reports the drum kit programs it emitted");
+}
+
+// ---------------------------------------------------------------------------------------------
+// 9. VOLUME FADES — the user's ActRaiser 2 "loud to quiet when it should be quiet to loud".
+// ---------------------------------------------------------------------------------------------
+void auditVolumeFades(const std::string& romA2) {
+    std::printf("\n[9] VOLUME FADES — the ramp runs from the channel's current value\n");
+    Loaded overworld;
+    std::string error;
+    if (!loadSong(romA2, false, 1, &overworld, &error)) {
+        std::printf("  info ActRaiser 2 Overworld unavailable (%s)\n", error.c_str());
+        return;
+    }
+    // THE SCORE: `$ED 32` (channel volume 50), then `$EE FF 8C` = length 255, target $8C/2 = 70 —
+    // a FADE-IN from 50 to 70. The old bridge wrote the target into the EXPRESSION cell at the
+    // command tick, and the Player ramps expression from its current 127 down to the folded target:
+    // loud -> quiet. The fix ramps the VOLUME cell from the channel's current value.
+    std::size_t expressionFades = 0;
+    std::vector<std::pair<std::int32_t, int>> ramp;  // (tick, model volume)
+    for (const Track& track : overworld.sequence.tracks) {
+        for (const Event& e : track.events) {
+            if (e.opcode == 0xA9) ++expressionFades;
+        }
+    }
+    for (const Event& e : overworld.sequence.tracks.front().events) {
+        if (e.opcode == 0xA3 && e.tick > 0 && e.tick <= 255) {
+            ramp.emplace_back(e.tick, static_cast<int>(e.raw[0]));
+        }
+    }
+    check(expressionFades == 0, "no volume fade rides the expression cell any more (" +
+                                    std::to_string(expressionFades) + " expression fades)");
+    check(ramp.size() >= 2, "the opening fade is a stepped volume ramp (" +
+                                std::to_string(ramp.size()) + " steps)");
+    bool rising = !ramp.empty();
+    for (std::size_t i = 1; i < ramp.size(); ++i) {
+        if (ramp[i].second < ramp[i - 1].second) rising = false;
+    }
+    if (ramp.size() >= 2) rising = rising && ramp.back().second > ramp.front().second;
+    check(rising, "the opening fade RISES (folded volume " +
+                      (ramp.empty() ? std::string("?")
+                                    : std::to_string(ramp.front().second) + " -> " +
+                                          std::to_string(ramp.back().second)) +
+                      "), i.e. quiet -> loud as the hardware does");
+    check(hasTally(overworld, "a volume fade ramps the track's volume cell"),
+          "the bridge states the ramp representation it chose");
+}
+
+// ---------------------------------------------------------------------------------------------
 // The media: one song from each audited route + the sound-effect template.
 // ---------------------------------------------------------------------------------------------
 void auditSongs() {
@@ -733,7 +838,9 @@ void auditSongs() {
     auditPitch(opening);
     auditTuning(romA1);
     auditPercussion(romA1, romSmw);
+    auditActrPercussionBase(romA1, std::string(AKSEQ_ACTRAISER_DIR) + "/1/01 Opening.spc");
     auditVolume(romA1, romSmw);
+    auditVolumeFades(std::string(AKSEQ_ACTRAISER_DIR) + "/2/ActRaiser 2 (USA).sfc");
     auditTempo(opening, smw);
     auditSfxTempo(romA1);
     auditLoop(opening, smw);
