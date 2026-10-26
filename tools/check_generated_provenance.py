@@ -65,6 +65,11 @@ MAPPING = {
     # into the table the bank builder joins on. Its hard checks are in the generator, not in this gate.
     "core/include/akseq/codec/snes/streamed_samples_generated.h":
         ["tools/make_streamed_sample_table.py"],
+    # THE PSX DISC SONG TITLES (codec/psx/psx_song_titles_generated.h): sequence SHA-256 -> the title the
+    # CTPSX / FFAPSX PSF fixtures carry, generated from those gitignored fixtures and consumed by the SNTp
+    # ISO detector. Only hashes and title text ship; the fixtures do not.
+    "core/include/akseq/codec/psx/psx_song_titles_generated.h":
+        ["tools/make_psx_song_titles.py"],
 }
 
 
