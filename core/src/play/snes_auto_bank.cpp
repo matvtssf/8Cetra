@@ -1359,11 +1359,21 @@ std::shared_ptr<const AkaoBank> buildSnesSpcSlotBankForImport(std::span<const st
     // sentinel (no entry); anything else goes through the format's measured law. `fineTuneCents` is
     // ADDED to rather than replaced: the auto bank's value already carries the rate-shift cents and
     // the loop correction, and the tuning word contributes the coarse key plus its own fraction.
-    if (tuningAt != 0 &&
-        static_cast<std::uint32_t>(tuningAt) + 2u * static_cast<std::uint32_t>(piece.slot) + 2u <=
-            aram.size()) {
+    // THE SLOT MUST INDEX A REAL PAGE ENTRY, the same bound the envelope read below enforces. The S-DSP's
+    // SRCN operand is six bits, so no program above 63 exists to key the full-slot pages, and the V3 pages
+    // hold ten entries for song slots 32..41. A snapshot's directory can still name a slot above the page
+    // through a coincidental LOOP-address match (measured: `106 Fanfare`, slot 233); without this bound the
+    // row's tuning word came from unrelated ARAM and its unityKey was garbage the report counted as tuned.
+    const std::uint32_t tuningEntry =
+        v3SlotIndexMinus32
+            ? (piece.slot >= 32u && piece.slot <= 41u ? piece.slot - 32u : 0xFFFFFFFFu)
+            : static_cast<std::uint32_t>(piece.slot);
+    const std::uint32_t tuningPageEntries =
+        v3SlotIndexMinus32 ? 10u : static_cast<std::uint32_t>(snes::kFf6CtSlotCount);
+    if (tuningAt != 0 && tuningEntry != 0xFFFFFFFFu && tuningEntry < tuningPageEntries &&
+        static_cast<std::uint32_t>(tuningAt) + 2u * tuningEntry + 2u <= aram.size()) {
       const std::uint32_t at = static_cast<std::uint32_t>(tuningAt) +
-                               2u * static_cast<std::uint32_t>(piece.slot);
+                               2u * tuningEntry;
       const std::uint16_t word =
           static_cast<std::uint16_t>(aram[at] | (static_cast<std::uint16_t>(aram[at + 1]) << 8));
       if (word != 0xFFFFu) {
@@ -2480,6 +2490,15 @@ std::shared_ptr<const AkaoBank> buildSnesResidentSfxBankForImport(
       const std::uint16_t start = static_cast<std::uint16_t>(rom[at] | (rom[at + 1] << 8));
       const std::uint16_t loop = static_cast<std::uint16_t>(rom[at + 2] | (rom[at + 3] << 8));
       if (start == 0 || start == 0xFFFFu) break;  // $FFFF is the table's terminator
+      if (start < kFirstStart) {
+        // A START BELOW THE FIRST ROW is not a layout this builder measured: the subtraction below would
+        // wrap through uint32_t into an in-range but wrong ROM offset and walk unrelated ROM bytes into a
+        // sample row. Refuse rather than guess — the same discipline the slot-0 check above applies.
+        if (detail != nullptr) {
+          *detail = "resident SFX bank: an FF4 boot DIR entry starts below ARAM $CA70";
+        }
+        return nullptr;
+      }
       ResidentRow row;
       row.romOffset = kPayloadRom + static_cast<std::uint32_t>(start - kFirstStart);
       // THE DIR'S LOOP WORD IS THE LOOP POINT, 0 INCLUDED: when it equals the start the row is a
@@ -2869,9 +2888,10 @@ std::shared_ptr<const AkaoBank> buildSnesResidentSfxBankForImport(
         source.c_str(), bank.articulations.size(), baseRows, oneShots, loopedRows, wholeSampleLoops,
         copies);
     if (used < 0) used = 0;
-    if (pwmRows != 0) {
+    if (pwmRows != 0 && used > 0 && static_cast<std::size_t>(used) < sizeof line) {
       // Only a CT bank carries the slot-16 pulse; the other games' rows are the nine/eight/seven samples
-      // alone, so the clause is omitted rather than printed as a zero.
+      // alone, so the clause is omitted rather than printed as a zero. The bounds guard is the sibling
+      // append's: a truncated first line would otherwise point past the buffer and wrap the size.
       used += std::snprintf(line + used, sizeof line - static_cast<std::size_t>(used),
                             " + %zu PWM row(s) (DIR slot 16, program 16)", pwmRows);
     }
