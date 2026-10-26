@@ -78,6 +78,9 @@ struct NoteRect {
   int h = 0;
   int key = 0;
   std::uint32_t tick = 0;
+  // THE NOTE'S WRITTEN SPAN, in ticks, with ties folded (`writtenTicksOfNote`). `w` is pixels and cannot be
+  // read back as time, so a second notation consumer (the Score view, docs/149) needs the tick count stated.
+  std::uint32_t ticks = 0;
   std::size_t track = 0;
   // Index of the source event within `Track::events`. Carried so a front end can turn a click back
   // into a model change — an editor needs the identity of the note, not just where it is drawn.

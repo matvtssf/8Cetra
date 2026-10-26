@@ -714,6 +714,9 @@ constexpr RailEntry kRail[] = {
     {SidebarIcon::Info, "app.tab.info", "app.tab.info.hint"},
     {SidebarIcon::Instruments, "app.tab.instruments", "app.tab.instruments.hint"},
     {SidebarIcon::Samples, "app.tab.samples", "app.tab.samples.hint"},
+    // THE SCORE TAB, ABOVE THE SEQUENCER (the user, 2026-10-26: "insert the tab on the side bar above the
+    // sequencer view tab"). It is a fourth view of the same sequence, so it sits with the sequence views.
+    {SidebarIcon::Score, "app.tab.score", "app.tab.score.hint"},
     {SidebarIcon::Sequencer, "app.tab.sequencer", "app.tab.sequencer.hint"},
     {SidebarIcon::Tracker, "app.tab.tracker", "app.tab.tracker.hint"},
     {SidebarIcon::Mml, "app.tab.mml", "app.tab.mml.hint"},
@@ -880,8 +883,9 @@ void MainWindow::onRailChanged(int index) {
   const bool infoTab = (index == 1);
   const bool instrumentsTab = (index == 2);
   const bool samplesTab = (index == 3);
-  const bool trackerTab = (index == trackerTabIndex_);  // 5
-  const bool mmlTab = (index == mmlTabIndex_);          // 6
+  const bool scoreTab = (index == scoreTabIndex_);        // 4
+  const bool trackerTab = (index == trackerTabIndex_);    // 6
+  const bool mmlTab = (index == mmlTabIndex_);            // 7
 
   // Page 0 is always the editor, so the tabs that own no pane of their own (Sequencer) show it rather
   // than a blank region — a blank body would read as "this tab is broken".
@@ -901,6 +905,11 @@ void MainWindow::onRailChanged(int index) {
       mainStack_->setCurrentIndex(1);
       // 0 = by program, 1 = by articulation id. The two tabs are the same model read two ways.
       instruments_->setTab(instrumentsTab ? 0 : 1);
+    } else if (scoreTab) {
+      if (score_ != nullptr) {
+        mainStack_->setCurrentWidget(score_);
+        score_->setPlayheadTick(playback_.currentTick());
+      }
     } else if (trackerTab) {
       if (trackerView_ != nullptr) {
         mainStack_->setCurrentWidget(trackerView_);
@@ -2516,6 +2525,7 @@ void MainWindow::buildUi() {
     playback_.holdAtTick(target);
     playheadTick_ = target;
     roll_->setPlayheadTick(target);
+    if (score_ != nullptr) score_->setPlayheadTick(target);
     if (arrangement_ != nullptr) arrangement_->setPlayheadTick(target);
     pushTrackInstrumentNames();
     updateInstrumentReadout();
@@ -2967,6 +2977,7 @@ void MainWindow::buildUi() {
     playback_.holdAtTick(tick);
     playheadTick_ = tick;
     roll_->setPlayheadTick(tick);
+    if (score_ != nullptr) score_->setPlayheadTick(tick);
     if (arrangement_ != nullptr) arrangement_->setPlayheadTick(tick);
     pushTrackInstrumentNames();
     updateInstrumentReadout();
@@ -2978,6 +2989,7 @@ void MainWindow::buildUi() {
     playback_.holdAtTick(tick);
     playheadTick_ = tick;
     roll_->setPlayheadTick(tick);
+    if (score_ != nullptr) score_->setPlayheadTick(tick);
     if (arrangement_ != nullptr) arrangement_->setPlayheadTick(tick);
     pushTrackInstrumentNames();
     updateInstrumentReadout();
@@ -3055,6 +3067,7 @@ void MainWindow::buildUi() {
     if (tick != playheadTick_) {
       playheadTick_ = tick;
       roll_->setPlayheadTick(tick);
+      if (score_ != nullptr && score_->isVisible()) score_->setPlayheadTick(tick);
       // EVERY pane that draws a position, and the ONE overlay that draws it over all of them. Pushing the
       // tick to each pane as well as the overlay is deliberate: the overlay is the only bar the user sees,
       // but a pane that is scrolled or repainted on its own must not draw a stale one. (The overlay's
@@ -3585,7 +3598,7 @@ void MainWindow::buildUi() {
         }
       }
     }
-    onRailChanged(4);  // Switch to Sequencer tab
+    onRailChanged(5);  // Switch to Sequencer tab (Score sits above it at index 4)
   });
   mainStack_->addWidget(songListPane_);  // index 4
 
@@ -3612,6 +3625,27 @@ void MainWindow::buildUi() {
     statusBar()->showMessage(uiText("mml.track.unmute.all"), 4000);
   });
   mainStack_->addWidget(trackerView_);  // index 5
+
+  // --- Score: the sequence as staff notation (docs/149) -------------------------------------
+  //
+  // THE PAGE IS BUILT FROM THE MODEL TIMELINE, so a counted loop prints ONCE with a repeat barline rather
+  // than being typed out every pass. The playhead still runs the MUSIC timeline (the expanded one), and the
+  // view maps between them through event offsets so a loop does not make the bar under the playhead drift.
+  score_ = new ScoreView(theme_, mainStack_);
+  connect(score_, &ScoreView::seekRequested, this, [this](std::int32_t tick) { seekTo(tick); });
+  connect(score_, &ScoreView::noteAuditionRequested, this, [this](int track, int key) {
+    // THE SAME AUDITION PATH THE PIANO ROLL USES, for the same reason: a click on a notehead must sound the
+    // instrument IN FORCE, not a second guess at the track's declared program.
+    const int selected = track >= 0 ? track : selectedTrack();
+    const TrackAuditionState st = auditionStateForTrack(selected);
+    playback_.playAuditionFromBank(playback_.sharedBank(), playback_.image(), st.program, key,
+                                   akseq::edit::NoteVelocities::kDefault, st.reverbType, false,
+                                   st.volume, st.expression, st.pan, st.transpose, st.tuning);
+    statusBar()->showMessage(uiText("keyboard.audition", {{"key", std::to_string(key)},
+                                                          {"program", std::to_string(st.program)}}),
+                             3000);
+  });
+  mainStack_->addWidget(score_);  // index 6
 
   // ---- the empty-state page: what the body shows when every tab is hidden ----------------
   //
@@ -4125,6 +4159,9 @@ void MainWindow::retranslateUi() {
   // THE TRACKER PANE'S HEADER. Its title and its one control are catalog strings resolved when the pane was
   // built, so without this line a Japanese window would keep an English header over a translated rail.
   if (trackerView_ != nullptr) trackerView_->retranslate();
+  // THE SCORE TAB'S HEADER BAR. Its labels are resolved when the page is built, so a runtime language switch
+  // has to re-word them like every other captured label (docs/21).
+  if (score_ != nullptr) score_->retranslate();
   // THE EMPTY-STATE PAGE. The two labels remember their catalog keys (set where they are built), so the
   // no-song body follows the language switch like everything else.
   if (emptyLabel_ != nullptr && emptyHint_ != nullptr) {
@@ -4346,6 +4383,7 @@ void MainWindow::applyTheme() {
   if (songPanel_ != nullptr) songPanel_->setTheme(theme_);
   if (songListPane_ != nullptr) songListPane_->setTheme(theme_);
   if (trackerView_ != nullptr) trackerView_->setTheme(theme_);
+  if (score_ != nullptr) score_->setTheme(theme_);
 }
 
 void MainWindow::reloadUiTheme() {
@@ -4438,6 +4476,43 @@ bool MainWindow::restoreRestartSession() {
 
   statusBar()->showMessage(QString::fromStdString(akseq::loc::tr("shell.session.restored")), 4000);
   return true;
+}
+
+std::vector<std::string> MainWindow::scoreProgramNames() const {
+  // THE SAME RULE THE TRACK ROWS USE: a replaced bank names the programs, otherwise the instrument model's
+  // catalogue does. Read here for all 128 programs rather than for the tracks the song happens to use, because
+  // the Score page's Instrument grouping can surface a program no track touches at the playhead.
+  std::vector<std::string> names(128);
+  const std::shared_ptr<const akseq::play::AkaoBank>& bank = playback_.sharedBank();
+  for (int program = 0; program < 128; ++program) {
+    if (playback_.bankWasOverridden() && bank != nullptr) {
+      const std::size_t articulation = bank->articulationForProgram(program);
+      const std::string bankName = bank->nameForArticulation(articulation);
+      if (!bankName.empty()) {
+        names[static_cast<std::size_t>(program)] = bankName;
+        continue;
+      }
+    }
+    names[static_cast<std::size_t>(program)] = instrumentModel_.labelForProgram(program);
+  }
+  return names;
+}
+
+void MainWindow::setScoreGroupingForCheck(int grouping) {
+  if (score_ != nullptr) score_->setGroupingForCheck(grouping);
+}
+
+void MainWindow::setScorePartForCheck(int partIndex) {
+  if (score_ != nullptr) score_->setPartForCheck(partIndex);
+}
+
+std::string MainWindow::scoreReport() const {
+  // Printable facts, not a mood: the numbers below are the same ones `tests/score_layout.cpp` asserts on a
+  // synthetic song, here for whatever song is loaded. A headless run can therefore say whether the page was
+  // actually built without reading a screenshot.
+  if (score_ == nullptr) return "score: no view";
+  if (!hasSong()) return "score: no song loaded";
+  return score_->report();
 }
 
 std::vector<std::string> MainWindow::geometryReport() const {
@@ -5037,6 +5112,7 @@ void MainWindow::seekTo(std::int32_t tick) {
   playback_.holdAtTick(tick);
   playheadTick_ = tick;
   roll_->setPlayheadTick(tick);
+  if (score_ != nullptr) score_->setPlayheadTick(tick);
   if (arrangement_ != nullptr) arrangement_->setPlayheadTick(tick);
   if (playhead_ != nullptr) playhead_->setPlayheadTick(tick);
   transport_->setPosition(playback_.displaySeconds(), playback_.totalSeconds(), tick, lastTick_);
@@ -22545,6 +22621,9 @@ void MainWindow::refreshFromModel() {
   refreshTimelineScale();
   // The per-track instrument names in the arrangement's rows: `N <instrument> <pan> [M][S]`.
   pushTrackInstrumentNames();
+  // THE SCORE PAGE'S STAFF LABELS, from the same bank vocabulary. Without this the page could only name an
+  // instrument by its program number, which is the user's 2026-10-26 report ("just program numbers").
+  if (score_ != nullptr) score_->setProgramNames(scoreProgramNames());
   // The rows' volume and pan, from the Player's own values, so a loaded song shows what it plays.
   pushLiveMix();
   // The rack's tabs, from the effects the selected track actually touches.
@@ -23702,6 +23781,13 @@ void MainWindow::refreshExpandedForViews() {
   const akseq::codec::akao::Sequence* forViews = hasExpandedSeq_ ? &expandedSeq_ : &seq_;
   const QString title = songPath_.isEmpty() ? QString() : QFileInfo(songPath_).fileName();
   if (roll_ != nullptr) roll_->setSequence(forViews, title);
+  if (score_ != nullptr) {
+    // THE SCORE TAKES THE MODEL, not the unrolled form: its repeat barlines come from `loopRegions(model)`,
+    // which the unroller consumes. The title is the SONG'S NAME, not the path it was opened from: a command-line
+    // load used to print "C:/AI_Work/.../102a Opening ~ Bombing Mission.minipsf" across the top of the page.
+    score_->setSequence(&seq_, exportTitleFallback());
+    score_->setTimeline(hasMusicTimeline_ ? &playback_.musicTimeline() : nullptr);
+  }
   if (arrangement_ != nullptr) {
     // THE ARRANGEMENT GETS THE MODEL, NOT THE UNROLLED FORM, AND THAT IS NOT AN OVERSIGHT.
     //

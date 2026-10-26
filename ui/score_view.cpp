@@ -1,0 +1,1217 @@
+// The Score (sheet-music) view — docs/149. The layout is core's; this file is the painter.
+
+#include "score_view.h"
+
+#include "score_glyphs.h"
+
+#include "akseq/loc/loc.h"
+#include "akseq/view/score.h"
+#include "akseq/view/score_effects.h"
+
+#include <QAbstractScrollArea>
+#include <QCheckBox>
+#include <QComboBox>
+#include <QFontMetricsF>
+#include <QHBoxLayout>
+#include <QLabel>
+#include <QMouseEvent>
+#include <QPainter>
+#include <QPainterPath>
+#include <QScrollBar>
+#include <QSignalBlocker>
+#include <QToolButton>
+#include <QVBoxLayout>
+#include <QWheelEvent>
+
+#include <algorithm>
+#include <cmath>
+#include <functional>
+#include <iterator>
+#include <map>
+#include <string>
+#include <utility>
+#include <vector>
+
+namespace akseq::ui {
+namespace {
+
+using akseq::codec::akao::Category;
+using akseq::view::ScoreAnnotation;
+using akseq::view::ScoreAnnotationPlacement;
+using akseq::view::ScoreClef;
+using akseq::view::ScoreClefPolicy;
+using akseq::view::ScoreGrouping;
+using akseq::view::ScoreLayout;
+using akseq::view::ScoreNote;
+using akseq::view::ScoreOptions;
+using akseq::view::ScoreRest;
+using akseq::view::ScoreStaff;
+using akseq::view::ScoreSymbol;
+using akseq::view::ScoreSystem;
+
+std::string word(const char* key) {
+  if (key == nullptr || key[0] == '\0') return {};
+  return akseq::loc::tr(key);
+}
+
+QString qword(const char* key) { return QString::fromStdString(word(key)); }
+
+// The evidence badge, the same three words the effect rack's node law uses.
+QString lawBadge(akseq::edit::NodeLaw law) {
+  switch (law) {
+    case akseq::edit::NodeLaw::Measured: return qword("score.law.measured");
+    case akseq::edit::NodeLaw::Inferred: return qword("score.law.inferred");
+    case akseq::edit::NodeLaw::Unmeasured: return qword("score.law.unmeasured");
+  }
+  return {};
+}
+
+QString clefName(ScoreClef clef) {
+  switch (clef) {
+    case ScoreClef::Treble: return qword("score.clef.treble");
+    case ScoreClef::Bass: return qword("score.clef.bass");
+    case ScoreClef::Grand: return qword("score.clef.grand");
+    case ScoreClef::Percussion: return qword("score.clef.percussion");
+  }
+  return {};
+}
+
+// A NUMBER FOR A HUMAN: no trailing zeros, and a sensible number of decimals for tempo.
+QString number(double value, int decimals = 2) {
+  return QString::number(value, 'f', decimals);
+}
+
+// The page's short word for an annotation. The canonical name comes from the catalog; the direction word is
+// the notation convention ("vib."), which the catalog also holds so it translates.
+QString annotationWord(const ScoreAnnotation& a) {
+  if (a.textKey != nullptr && a.textKey[0] != '\0') {
+    const std::string text = word(a.textKey);
+    if (!text.empty()) return QString::fromStdString(text);
+  }
+  const std::string name = word(a.nameKey);
+  if (!name.empty()) return QString::fromStdString(name);
+  return qword("score.effect.other");
+}
+
+QString annotationValue(const ScoreAnnotation& a) {
+  const std::string key = a.nameKey != nullptr ? std::string(a.nameKey) : std::string();
+  if (key == "effect.kind.pan") {
+    if (a.value < 43.0) return qword("score.pan.left") + " " + number(a.value, 0);
+    if (a.value <= 85.0) return qword("score.pan.centre");
+    return qword("score.pan.right") + " " + number(a.value, 0);
+  }
+  if (key == "effect.name.psx" || key == "effect.name.snes" || key == "effect.switch.sustain.name") {
+    return a.value > 0.5 ? qword("score.switch.on") : qword("score.switch.off");
+  }
+  if (key == "effect.kind.adsr") return number(a.value, 0);
+  if (a.unit != nullptr && std::string(a.unit) == "BPM") return number(a.value, 2) + " BPM";
+  return {};
+}
+
+int beamsForDenominator(int denominator) {
+  if (denominator <= 8) return 0;
+  return denominator == 16 ? 2 : denominator == 32 ? 3 : denominator == 64 ? 4 : 0;
+}
+
+}  // namespace
+
+// ---------------------------------------------------------------------------------------------
+// The canvas
+// ---------------------------------------------------------------------------------------------
+class ScoreCanvas : public QAbstractScrollArea {
+ public:
+  explicit ScoreCanvas(const Theme& theme, QWidget* parent = nullptr) : QAbstractScrollArea(parent), theme_(theme) {
+    setFrameShape(QFrame::NoFrame);
+    setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+    setObjectName(QStringLiteral("scoreCanvas"));
+    viewport()->setAutoFillBackground(false);
+  }
+
+  void setTheme(const Theme& theme) {
+    theme_ = theme;
+    viewport()->update();
+  }
+
+  void setSequence(const akseq::codec::akao::Sequence* sequence, const QString& title) {
+    seq_ = sequence;
+    title_ = title;
+    rebuildMaps();
+    rebuildLayout();
+  }
+
+  void setTimeline(const akseq::play::ExpandedTimeline* timeline) {
+    timeline_ = timeline;
+    rebuildMaps();
+    viewport()->update();
+  }
+
+  void setGrouping(ScoreGrouping grouping) {
+    options_.grouping = grouping;
+    rebuildLayout();
+  }
+  void setClefPolicy(ScoreClefPolicy policy) {
+    options_.clefPolicy = policy;
+    rebuildLayout();
+  }
+  void setShowEffects(bool show) {
+    options_.showEffects = show;
+    rebuildLayout();
+  }
+  void setProgramNames(std::vector<std::string> names) {
+    programNames_ = std::move(names);
+    options_.programNames = programNames_;
+    rebuildLayout();
+  }
+  void setPartFilter(int filter) {
+    partFilter_ = filter;
+    options_.partFilter = filter;
+    followedSystem_ = -1;
+    rebuildLayout();
+  }
+  [[nodiscard]] const std::vector<akseq::view::ScorePartEntry>& parts() const {
+    return layout_.partList;
+  }
+  [[nodiscard]] int partFilter() const { return partFilter_; }
+  void setZoom(double space) {
+    options_.pixelsPerSpace = std::clamp(space, 4.5, 16.0);
+    rebuildLayout();
+  }
+  [[nodiscard]] double zoom() const { return options_.pixelsPerSpace; }
+  void zoomBy(double factor) { setZoom(options_.pixelsPerSpace * factor); }
+
+  void setPlayheadTick(std::int32_t musicTick) {
+    playheadMusicTick_ = musicTick;
+    playheadModelTick_ = musicToModel(musicTick);
+    followPlayhead();
+    viewport()->update();
+  }
+
+  void setAuditionHandler(std::function<void(int, int)> handler) { onAudition_ = std::move(handler); }
+  void setSeekHandler(std::function<void(std::int32_t)> handler) { onSeek_ = std::move(handler); }
+
+  [[nodiscard]] std::string report() const {
+    std::string out = "score: systems=" + std::to_string(layout_.systems.size()) +
+                      " staves=" + std::to_string(staffCount()) +
+                      " notes=" + std::to_string(layout_.noteCount) +
+                      " rests=" + std::to_string(layout_.restCount) +
+                      " annotations=" + std::to_string(layout_.annotationCount) +
+                      " bars=" + std::to_string(layout_.measures.size());
+    out += layout_.meterAssumed ? " meter=assumed(4/4)" : " meter=declared";
+    out += " grouping=";
+    switch (options_.grouping) {
+      case ScoreGrouping::Channel: out += "channel"; break;
+      case ScoreGrouping::Instrument: out += "instrument"; break;
+      case ScoreGrouping::Part: out += "part"; break;
+    }
+    out += " page=" + std::to_string(static_cast<int>(layout_.width)) + "x" +
+           std::to_string(static_cast<int>(layout_.height));
+    out += " parts=" + std::to_string(layout_.partList.size()) +
+           " filter=" + (partFilter_ < 0 ? std::string("all") : std::to_string(partFilter_));
+    if (!layout_.systems.empty() && !layout_.systems.front().staves.empty()) {
+      const auto& staff = layout_.systems.front().staves.front();
+      out += " staff0=notes:" + std::to_string(staff.notes.size()) +
+             " rests:" + std::to_string(staff.rests.size()) +
+             " topY:" + std::to_string(static_cast<int>(staff.topY));
+      if (!staff.notes.empty()) {
+        out += " first=(x" + std::to_string(static_cast<int>(staff.notes.front().x)) + ",y" +
+               std::to_string(static_cast<int>(staff.notes.front().y)) + ")";
+      }
+    }
+    return out;
+  }
+
+  [[nodiscard]] std::size_t staffCount() const {
+    std::size_t count = 0;
+    for (const ScoreSystem& system : layout_.systems) count += system.staves.size();
+    return count;
+  }
+
+ protected:
+  void resizeEvent(QResizeEvent* event) override {
+    QAbstractScrollArea::resizeEvent(event);
+    rebuildLayout();
+  }
+
+  void wheelEvent(QWheelEvent* event) override {
+    if ((event->modifiers() & Qt::ControlModifier) != 0) {
+      zoomBy(event->angleDelta().y() > 0 ? 1.1 : 1.0 / 1.1);
+      event->accept();
+      return;
+    }
+    QAbstractScrollArea::wheelEvent(event);
+  }
+
+  void mousePressEvent(QMouseEvent* event) override {
+    if (event->button() != Qt::LeftButton) {
+      QAbstractScrollArea::mousePressEvent(event);
+      return;
+    }
+    const QPointF pagePos(event->position().x() - kPageX,
+                          event->position().y() + verticalScrollBar()->value() - kPageY);
+    // A notehead first: a click on one auditions that note, the same contract as the piano roll's keys.
+    if (onAudition_ && hitNote(pagePos, &hitTrack_, &hitKey_)) {
+      onAudition_(hitTrack_, hitKey_);
+      return;
+    }
+    const std::int32_t modelTick = tickForPageX(pagePos.x());
+    if (onSeek_ && modelTick >= 0) onSeek_(modelToMusic(modelTick));
+  }
+
+ private:
+  static constexpr int kPageX = 8;
+  static constexpr int kPageY = 8;
+
+  // ---- the two timelines ---------------------------------------------------------------------
+  int modelTickForOffset(std::uint8_t track, std::uint32_t offset) const {
+    if (seq_ == nullptr || track >= seq_->tracks.size()) return -1;
+    for (const auto& e : seq_->tracks[track].events) {
+      if (e.offset == offset) return e.tick;
+    }
+    return -1;
+  }
+
+  void rebuildMaps() {
+    musicToModel_.clear();
+    modelToMusic_.clear();
+    if (seq_ == nullptr || timeline_ == nullptr) return;
+    // ONE REFERENCE TRACK, NOT ALL OF THEM. Tracks carry DIFFERENT counted-loop lengths, so the same music tick
+    // maps to a different model tick in each. Mixing them made the playhead land on whichever track's event
+    // happened to sort first - measured on `102a Opening`: transport tick 292 drew at notated tick ~100 because a
+    // looping track's second pass was chosen. The reference is the track whose expansion is CLOSEST TO 1:1 (the
+    // smallest music-vs-model length difference): on a page that is notated once, that is the part whose bars the
+    // playhead should follow.
+    std::size_t reference = 0;
+    std::int64_t bestDrift = -1;
+    for (std::size_t t = 0; t < timeline_->tracks.size(); ++t) {
+      std::int32_t modelEnd = 0;
+      if (t < seq_->tracks.size()) {
+        for (const auto& e : seq_->tracks[t].events) {
+          modelEnd = std::max(modelEnd, e.tick + std::max(e.deltaTime, 0));
+        }
+      }
+      const std::int64_t drift = static_cast<std::int64_t>(timeline_->trackLastTick(t)) - modelEnd;
+      if (bestDrift < 0 || drift < bestDrift) {
+        bestDrift = drift;
+        reference = t;
+      }
+    }
+    if (reference >= timeline_->tracks.size()) return;
+    std::vector<std::pair<int, int>> pairs;  // (music tick, model tick)
+    const auto& track = timeline_->tracks[reference];
+    for (const auto& e : track.events) {
+      const int model = modelTickForOffset(static_cast<std::uint8_t>(track.sourceTrack), e.offset);
+      if (model >= 0) pairs.emplace_back(e.tick, model);
+    }
+    std::stable_sort(pairs.begin(), pairs.end());
+    int lastMusic = -1;
+    for (const auto& [music, model] : pairs) {
+      if (music == lastMusic) continue;
+      musicToModel_.emplace_back(music, model);
+      lastMusic = music;
+    }
+    std::stable_sort(pairs.begin(), pairs.end(),
+                     [](const auto& a, const auto& b) { return a.second < b.second; });
+    int lastModel = -1;
+    for (const auto& [music, model] : pairs) {
+      if (model == lastModel) continue;
+      modelToMusic_.emplace_back(model, music);
+      lastModel = model;
+    }
+  }
+
+  [[nodiscard]] int musicToModel(std::int32_t musicTick) const {
+    if (musicToModel_.empty()) return musicTick;
+    const auto it = std::upper_bound(musicToModel_.begin(), musicToModel_.end(), musicTick,
+                                     [](int value, const auto& pair) { return value < pair.first; });
+    if (it == musicToModel_.begin()) return std::max(musicToModel_.front().second, 0);
+    const auto prev = std::prev(it);
+    // WITHIN A SEGMENT THE TWO CLOCKS RUN 1:1. The expansion only ADDS passes at loop boundaries; between two
+    // decoded events the music tick and the model tick advance by the same amount. Returning the last event's
+    // model tick alone (the first version) held the playhead on tick 0 for the length of a long note.
+    return std::max(prev->second + (musicTick - prev->first), 0);
+  }
+
+  [[nodiscard]] std::int32_t modelToMusic(std::int32_t modelTick) const {
+    if (modelToMusic_.empty()) return modelTick;
+    const auto it = std::lower_bound(modelToMusic_.begin(), modelToMusic_.end(), modelTick,
+                                     [](const auto& pair, int value) { return pair.first < value; });
+    if (it == modelToMusic_.end()) return modelToMusic_.back().second;
+    if (it == modelToMusic_.begin()) return std::max(it->second, 0);
+    const auto prev = std::prev(it);
+    // The FIRST pass wins: seeking to a bar that a counted loop repeats should take the reader to the first
+    // time it is played, not to the last repetition.
+    return std::max(prev->second + (modelTick - prev->first), 0);
+  }
+
+  // ---- layout --------------------------------------------------------------------------------
+  void rebuildLayout() {
+    if (seq_ == nullptr) {
+      layout_ = ScoreLayout{};
+      verticalScrollBar()->setRange(0, 0);
+      viewport()->update();
+      return;
+    }
+    const int available = std::max(viewport()->width() - 2 * kPageX, 320);
+    options_.pageWidth = static_cast<double>(available);
+    options_.title = title_.toStdString();
+    options_.autoKey = false;
+    options_.quantise = 16;
+    options_.triplets = true;
+    options_.labelWidth = 168.0;
+    options_.programNames = programNames_;
+    options_.partFilter = partFilter_;
+    layout_ = akseq::view::buildScoreLayout(*seq_, options_);
+    // The filter is an index into the list the LAST build produced; a grouping change can shrink that list.
+    if (partFilter_ >= 0 && static_cast<std::size_t>(partFilter_) >= layout_.partList.size()) {
+      partFilter_ = -1;
+      options_.partFilter = -1;
+      layout_ = akseq::view::buildScoreLayout(*seq_, options_);
+    }
+    followedSystem_ = -1;
+    const int contentHeight = static_cast<int>(layout_.height) + 2 * kPageY;
+    verticalScrollBar()->setRange(0, std::max(contentHeight - viewport()->height(), 0));
+    verticalScrollBar()->setPageStep(std::max(viewport()->height(), 20));
+    verticalScrollBar()->setSingleStep(28);
+    verticalScrollBar()->setVisible(contentHeight > viewport()->height());
+    viewport()->update();
+  }
+
+  void followPlayhead() {
+    if (layout_.systems.empty()) return;
+    const auto* measure = layout_.measureForTick(playheadModelTick_);
+    if (measure == nullptr) return;
+    const int bar = static_cast<int>(measure - layout_.measures.data());
+    int systemIndex = -1;
+    for (std::size_t i = 0; i < layout_.systems.size(); ++i) {
+      const ScoreSystem& system = layout_.systems[i];
+      const int first = system.firstMeasure;
+      const int last = system.firstMeasure + system.measureCount - 1;
+      if (bar >= first && bar <= last) {
+        systemIndex = static_cast<int>(i);
+        break;
+      }
+    }
+    if (systemIndex < 0) return;
+    // ONCE PER SYSTEM, NOT ONCE PER TICK. A page of full-score systems is taller than the viewport, so the old
+    // "make the whole system fit" test was true on every tick and snapped the scroll back to the system's top
+    // while the user was reading the lower staves - the playhead "fighting the page". The page now follows only
+    // when playback ENTERS another system, and then only if that system's top is not already on screen.
+    if (systemIndex == followedSystem_) return;
+    followedSystem_ = systemIndex;
+    const ScoreSystem& system = layout_.systems[static_cast<std::size_t>(systemIndex)];
+    const int scroll = verticalScrollBar()->value();
+    const int height = viewport()->height();
+    const int topViewport = static_cast<int>(system.topY) + kPageY - scroll;
+    if (topViewport < 0 || topViewport > height - 40) {
+      verticalScrollBar()->setValue(std::max(static_cast<int>(system.topY) - 12, 0));
+    }
+  }
+
+  // ---- hit testing ---------------------------------------------------------------------------
+  bool hitNote(const QPointF& pagePos, int* track, int* key) const {
+    for (const ScoreSystem& system : layout_.systems) {
+      for (const ScoreStaff& staff : system.staves) {
+        const double top = staff.topY - 3.0 * layout_.pixelsPerSpace;
+        const double bottom = staff.topY + 7.0 * layout_.pixelsPerSpace;
+        if (pagePos.y() < top || pagePos.y() > bottom) continue;
+        for (const ScoreNote& note : staff.notes) {
+          if (std::abs(note.x - pagePos.x()) <= 7.0 &&
+              std::abs(note.y - pagePos.y()) <= layout_.pixelsPerSpace) {
+            if (track != nullptr) *track = note.track;
+            if (key != nullptr) *key = note.key;
+            return true;
+          }
+        }
+      }
+    }
+    return false;
+  }
+
+  [[nodiscard]] std::int32_t tickForPageX(double pageX) const {
+    for (const auto& measure : layout_.measures) {
+      if (pageX >= measure.x && pageX < measure.x + measure.width) {
+        const double usable = std::max(measure.width - 20.0, 10.0);
+        const double within = std::clamp((pageX - measure.x - 10.0) / usable, 0.0, 1.0);
+        return measure.startTick + static_cast<std::int32_t>(within * measure.ticks);
+      }
+    }
+    return -1;
+  }
+
+  // ---- painting ------------------------------------------------------------------------------
+  void paintEvent(QPaintEvent*) override {
+    QPainter p(viewport());
+    p.setRenderHint(QPainter::Antialiasing, true);
+    p.fillRect(viewport()->rect(), theme_.windowBg);
+    if (seq_ == nullptr || layout_.systems.empty()) {
+      p.setPen(theme_.textDim);
+      p.setFont(theme_.uiFont(1));
+      p.drawText(viewport()->rect(), Qt::AlignCenter,
+                 QString::fromStdString(akseq::loc::tr("score.empty")));
+      return;
+    }
+    const int scroll = verticalScrollBar()->value();
+    p.translate(kPageX, kPageY - scroll);
+
+    // the page itself
+    const QRectF page(0.0, 0.0, layout_.width, layout_.height);
+    p.fillRect(page, theme_.paneBg);
+    p.setPen(theme_.border);
+    p.drawRect(page.adjusted(0.5, 0.5, -0.5, -0.5));
+
+    drawHeader(p);
+    for (const ScoreSystem& system : layout_.systems) drawSystem(p, system);
+    drawLegend(p);
+    drawPlayhead(p);
+  }
+
+  void drawHeader(QPainter& p) {
+    p.setPen(theme_.textPrimary);
+    QFont titleFont = theme_.uiFont(9, true);
+    p.setFont(titleFont);
+    const QString title = title_.isEmpty() ? qword("score.untitled") : title_;
+    p.drawText(QRectF(24.0, 14.0, layout_.width - 48.0, 30.0), Qt::AlignHCenter | Qt::AlignVCenter, title);
+    p.setPen(theme_.textDim);
+    p.setFont(theme_.uiFont(0));
+    p.drawText(QRectF(24.0, 42.0, layout_.width - 48.0, 20.0), Qt::AlignHCenter | Qt::AlignVCenter,
+               qword("score.subtitle"));
+
+    // THE SYSTEM-STATE BLOCK: song-level facts belong here, not repeated on every staff (docs/149 §5.6).
+    double y = 16.0;
+    const QFont small = theme_.uiFont(-1);
+    p.setFont(small);
+    for (const ScoreAnnotation& a : layout_.systemState) {
+      QString text = annotationWord(a);
+      const std::string key = a.nameKey != nullptr ? std::string(a.nameKey) : std::string();
+      if (key == "score.state.tempo") {
+        text = QString::fromStdString(akseq::loc::tr("score.state.tempo.value",
+                                                     {{"bpm", number(a.value, 2).toStdString()}}));
+      } else if (key == "score.state.meter") {
+        text = QString::fromStdString(akseq::loc::tr(
+            "score.state.meter.value",
+            {{"beats", std::to_string(static_cast<int>(a.value))},
+             {"denominator", std::to_string(layout_.denominator)}}));
+      } else if (key == "score.state.meter.assumed") {
+        text = QString::fromStdString(akseq::loc::tr(
+            "score.state.meter.assumed.value",
+            {{"beats", std::to_string(layout_.beatsPerMeasure)},
+             {"denominator", std::to_string(layout_.denominator)}}));
+      } else if (key == "effect.name.psx") {
+        text = QString::fromStdString(akseq::loc::tr("score.state.reverb.value",
+                                                     {{"preset", number(a.value, 0).toStdString()}}));
+      }
+      p.setPen(key == "score.state.meter.assumed" ? theme_.caution : theme_.textDim);
+      p.drawText(QRectF(24.0, y, layout_.width - 48.0, 16.0), Qt::AlignRight | Qt::AlignVCenter, text);
+      y += 16.0;
+    }
+  }
+
+  // A staff's five lines and its furniture.
+  void drawStaffFurniture(QPainter& p, const ScoreStaff& staff, const ScoreSystem& system) {
+    const double space = layout_.pixelsPerSpace;
+    const double bottom = staff.topY + 4.0 * space;
+    p.setPen(QPen(theme_.textDim, 1.0));
+    for (int line = 0; line < 5; ++line) {
+      const double y = staff.topY + line * space;
+      p.drawLine(QPointF(staff.left, y), QPointF(staff.right, y));
+    }
+    // the clef
+    const QRectF clefBox(staff.left - 30.0, staff.topY - 0.9 * space, 24.0, 6.9 * space);
+    if (!drawMusicGlyph(p, staff.clef == ScoreClef::Bass ? ScoreSymbol::BassClef
+                                                        : staff.clef == ScoreClef::Percussion
+                                                              ? ScoreSymbol::PercussionClef
+                                                              : ScoreSymbol::TrebleClef,
+                        clefBox, theme_.textPrimary, theme_.uiFont(0))) {
+      drawFallbackClef(p, staff, clefBox);
+    }
+    // the metre, at the start of EVERY system (as printed music does)
+    p.setPen(theme_.textPrimary);
+    QFont meterFont = theme_.uiFont(2, true);
+    p.setFont(meterFont);
+    p.drawText(QRectF(staff.left - 4.0, staff.topY, 34.0, 2.0 * space), Qt::AlignCenter,
+               QString::number(layout_.beatsPerMeasure));
+    p.drawText(QRectF(staff.left - 4.0, staff.topY + 2.0 * space, 34.0, 2.0 * space), Qt::AlignCenter,
+               QString::number(layout_.denominator));
+    // bar lines, belonging to THIS system's bars: measure.x is a position inside a system, so the x range
+    // alone cannot tell one system's bar 1 from another's.
+    p.setPen(QPen(theme_.textDim, 1.0));
+    for (int i = 0; i < system.measureCount; ++i) {
+      const int bar = system.firstMeasure + i;
+      if (bar < 0 || static_cast<std::size_t>(bar) >= layout_.measures.size()) continue;
+      const auto& measure = layout_.measures[static_cast<std::size_t>(bar)];
+      p.drawLine(QPointF(measure.x, staff.topY), QPointF(measure.x, bottom));
+    }
+    p.setPen(QPen(theme_.textDim, 1.0));
+    p.drawLine(QPointF(staff.right, staff.topY), QPointF(staff.right, bottom));
+  }
+
+  void drawFallbackClef(QPainter& p, const ScoreStaff& staff, const QRectF& box) {
+    // A readable fallback if the system has no music font. It is deliberately simple: the glyph path is the
+    // normal route (score_glyphs.cpp), and a page must never come out with an empty space where a clef is.
+    p.setPen(QPen(theme_.textPrimary, 1.4));
+    if (staff.clef == ScoreClef::Percussion) {
+      p.drawLine(box.left() + box.width() * 0.35, box.top() + 4, box.left() + box.width() * 0.35,
+                 box.bottom() - 4);
+      p.drawLine(box.left() + box.width() * 0.65, box.top() + 4, box.left() + box.width() * 0.65,
+                 box.bottom() - 4);
+      return;
+    }
+    const QString letter = staff.clef == ScoreClef::Bass ? QStringLiteral("F") : QStringLiteral("G");
+    p.setFont(theme_.uiFont(6, true));
+    p.drawText(box, Qt::AlignCenter, letter);
+  }
+
+  void drawSystem(QPainter& p, const ScoreSystem& system) {
+    // The system's staves; one part label per part (a grand staff has two staves with the same partIndex).
+    int lastPart = -1;
+    for (std::size_t s = 0; s < system.staves.size(); ++s) {
+      const ScoreStaff& staff = system.staves[s];
+      if (staff.partIndex != lastPart) {
+        drawPartLabel(p, staff, s);
+        lastPart = staff.partIndex;
+      }
+      drawStaffFurniture(p, staff, system);
+      drawNotes(p, staff);
+      drawRests(p, staff);
+      drawAnnotations(p, staff);
+      drawGrandBracket(p, system, s);
+    }
+    drawLoops(p, system);
+  }
+
+  void drawPartLabel(QPainter& p, const ScoreStaff& staff, std::size_t staffIndexInSystem) {
+    const double space = layout_.pixelsPerSpace;
+    p.setPen(theme_.textPrimary);
+    p.setFont(theme_.uiFont(0, true));
+    p.drawText(QRectF(16.0, staff.topY - space, 130.0, 2.2 * space), Qt::AlignLeft | Qt::AlignVCenter,
+               QString::fromStdString(staff.label));
+    if (!staff.instrument.empty() && staff.instrument != staff.label) {
+      p.setPen(theme_.textDim);
+      p.setFont(theme_.uiFont(-1));
+      p.drawText(QRectF(16.0, staff.topY + 1.2 * space, 140.0, 2.0 * space),
+                 Qt::AlignLeft | Qt::AlignVCenter, QString::fromStdString(staff.instrument));
+    }
+    (void)staffIndexInSystem;
+  }
+
+  void drawGrandBracket(QPainter& p, const ScoreSystem& system, std::size_t index) {
+    if (index == 0) return;
+    const ScoreStaff& staff = system.staves[index];
+    const ScoreStaff& above = system.staves[index - 1];
+    if (above.partIndex != staff.partIndex) return;
+    p.setPen(QPen(theme_.textDim, 1.2));
+    p.drawLine(QPointF(staff.left - 6.0, above.topY), QPointF(staff.left - 6.0, staff.topY + 4.0 * layout_.pixelsPerSpace));
+  }
+
+  void drawNotes(QPainter& p, const ScoreStaff& staff) {
+    const double space = layout_.pixelsPerSpace;
+    const double bottom = staff.topY + 4.0 * space;
+    // ledger lines
+    p.setPen(QPen(theme_.textDim, 0.8));
+    for (const ScoreNote& note : staff.notes) {
+      double y = note.y;
+      if (y > bottom + 0.5) {
+        for (double ledger = bottom + space; ledger <= y + space; ledger += space) {
+          p.drawLine(QPointF(note.x - 6.0, ledger), QPointF(note.x + 6.0, ledger));
+        }
+      } else if (y < staff.topY - 0.5) {
+        for (double ledger = staff.topY - space; ledger >= y - space; ledger -= space) {
+          p.drawLine(QPointF(note.x - 6.0, ledger), QPointF(note.x + 6.0, ledger));
+        }
+      }
+    }
+
+    std::size_t i = 0;
+    while (i < staff.notes.size()) {
+      std::size_t j = i + 1;
+      while (j < staff.notes.size() && staff.notes[j].tick == staff.notes[i].tick &&
+             staff.notes[j].voice == staff.notes[i].voice) {
+        ++j;
+      }
+      // the chord's accidentals
+      for (std::size_t k = i; k < j; ++k) {
+        const ScoreNote& note = staff.notes[k];
+        if (note.accidental == 0) continue;
+        const ScoreSymbol symbol = note.accidental == 1   ? ScoreSymbol::AccidentalSharp
+                                   : note.accidental == -1 ? ScoreSymbol::AccidentalFlat
+                                   : note.accidental == 2   ? ScoreSymbol::AccidentalDoubleSharp
+                                   : note.accidental == -2  ? ScoreSymbol::AccidentalDoubleFlat
+                                                            : ScoreSymbol::AccidentalNatural;
+        if (!drawMusicGlyph(p, symbol, QRectF(note.x - 16.0, note.y - 1.6 * space, 12.0, 3.2 * space),
+                            theme_.textPrimary, theme_.uiFont(0))) {
+          p.setPen(theme_.textPrimary);
+          p.setFont(theme_.uiFont(1, true));
+          const QString text = note.accidental == 1 ? QStringLiteral("#")
+                               : note.accidental == -1 ? QStringLiteral("b")
+                               : note.accidental == 3 ? QStringLiteral("n")
+                                                        : QStringLiteral("?");
+          p.drawText(QRectF(note.x - 18.0, note.y - space, 14.0, 2.0 * space), Qt::AlignCenter, text);
+        }
+      }
+      // noteheads and stems
+      const ScoreNote& first = staff.notes[i];
+      const bool whole = first.denominator == 1;
+      const bool half = first.denominator == 2;
+      for (std::size_t k = i; k < j; ++k) {
+        const ScoreNote& note = staff.notes[k];
+        p.setPen(QPen(theme_.textPrimary, 1.2));
+        p.setBrush(theme_.textPrimary);
+        const QRectF head(note.x - 0.65 * space, note.y - 0.46 * space, 1.3 * space, 0.92 * space);
+        if (whole) {
+          p.setBrush(Qt::NoBrush);
+          p.drawEllipse(head.adjusted(0.6, 0.6, -0.6, -0.6));
+        } else if (half) {
+          p.setBrush(Qt::NoBrush);
+          p.drawEllipse(head);
+        } else {
+          p.drawEllipse(head);
+        }
+        // dots
+        if (note.dots > 0) {
+          p.setBrush(theme_.textPrimary);
+          for (int d = 0; d < note.dots; ++d) {
+            p.drawEllipse(QPointF(note.x + 1.1 * space + d * 0.55 * space, note.y - 0.3 * space),
+                          0.16 * space, 0.16 * space);
+          }
+        }
+        if (whole) continue;
+        // stem
+        const double stemX = note.stem > 0 ? note.x + 0.6 * space : note.x - 0.6 * space;
+        const double stemY = note.y + (note.stem > 0 ? -3.5 * space : 3.5 * space);
+        p.setPen(QPen(theme_.textPrimary, 1.1));
+        p.drawLine(QPointF(stemX, note.y), QPointF(stemX, stemY));
+        // a flag when the note is not beamed
+        if (note.beamGroup < 0) {
+          const int beams = beamsForDenominator(note.denominator);
+          for (int b = 0; b < beams; ++b) {
+            QPainterPath flag;
+            const double fy = stemY + (note.stem > 0 ? b * 0.6 * space : -b * 0.6 * space);
+            flag.moveTo(stemX, fy);
+            flag.cubicTo(stemX + 1.3 * space, fy + (note.stem > 0 ? 0.9 * space : -0.9 * space),
+                         stemX + 1.1 * space, fy + (note.stem > 0 ? 1.8 * space : -1.8 * space),
+                         stemX + 0.5 * space, fy + (note.stem > 0 ? 2.4 * space : -2.4 * space));
+            p.setBrush(Qt::NoBrush);
+            p.drawPath(flag);
+          }
+        }
+      }
+      // ties from this chord
+      for (std::size_t k = i; k < j; ++k) {
+        const ScoreNote& note = staff.notes[k];
+        if (!note.tieToNext) continue;
+        const ScoreNote* target = nullptr;
+        for (const ScoreNote& other : staff.notes) {
+          if (other.tieFromPrev && other.key == note.key && other.tick == note.tick + note.ticks &&
+              other.voice == note.voice) {
+            target = &other;
+            break;
+          }
+        }
+        if (target == nullptr) continue;
+        QPainterPath tie;
+        const double y = note.y + (note.stem > 0 ? -0.8 * space : 0.8 * space);
+        const double y2 = target->y + (target->stem > 0 ? -0.8 * space : 0.8 * space);
+        tie.moveTo(note.x + 0.7 * space, y);
+        tie.quadTo((note.x + target->x) / 2.0, y - 0.9 * space, target->x - 0.7 * space, y2);
+        p.setBrush(Qt::NoBrush);
+        p.setPen(QPen(theme_.textPrimary, 1.0));
+        p.drawPath(tie);
+      }
+      // slurs into this chord
+      for (std::size_t k = i; k < j; ++k) {
+        const ScoreNote& note = staff.notes[k];
+        if (!note.slurredInto) continue;
+        const ScoreNote* from = nullptr;
+        for (const ScoreNote& other : staff.notes) {
+          if (other.key == note.slurFromKey && other.tick == note.slurFromTick &&
+              other.voice == note.voice) {
+            from = &other;
+            break;
+          }
+        }
+        if (from == nullptr) continue;
+        QPainterPath slur;
+        const double y = note.y + (note.stem > 0 ? -1.4 * space : 1.4 * space);
+        const double y2 = from->y + (from->stem > 0 ? -1.4 * space : 1.4 * space);
+        slur.moveTo(from->x + 0.6 * space, y2);
+        slur.quadTo((from->x + note.x) / 2.0, std::min(y, y2) - 1.8 * space, note.x - 0.6 * space, y);
+        p.setBrush(Qt::NoBrush);
+        p.setPen(QPen(theme_.slurCurve, 1.1));
+        p.drawPath(slur);
+      }
+      // a pitch slide
+      for (std::size_t k = i; k < j; ++k) {
+        const ScoreNote& note = staff.notes[k];
+        if (!note.hasPitchSlide) continue;
+        const double targetY = note.y - note.slideSemitones * (space / 2.0);
+        const double targetX = note.x + std::clamp(static_cast<double>(note.slideLength) * 1.2, 8.0, 40.0);
+        p.setPen(QPen(theme_.effectPitchWheel, 1.2));
+        p.drawLine(QPointF(note.x + 0.7 * space, note.y), QPointF(targetX, targetY));
+        p.drawLine(QPointF(targetX, targetY), QPointF(targetX - 3.0, targetY - 3.0));
+        p.drawLine(QPointF(targetX, targetY), QPointF(targetX - 3.0, targetY + 3.0));
+      }
+      i = j;
+    }
+    // beams
+    std::map<int, std::vector<const ScoreNote*>> groups;
+    for (const ScoreNote& note : staff.notes) {
+      if (note.beamGroup >= 0) groups[note.beamGroup].push_back(&note);
+    }
+    for (const auto& [group, notes] : groups) {
+      (void)group;
+      // one entry per chord position: the first note of each tick/voice
+      std::vector<const ScoreNote*> positions;
+      for (const ScoreNote* note : notes) {
+        if (positions.empty() || positions.back()->tick != note->tick) positions.push_back(note);
+      }
+      for (std::size_t k = 0; k + 1 < positions.size(); ++k) {
+        const ScoreNote& a = *positions[k];
+        const ScoreNote& b = *positions[k + 1];
+        const double ax = a.stem > 0 ? a.x + 0.6 * space : a.x - 0.6 * space;
+        const double bx = b.stem > 0 ? b.x + 0.6 * space : b.x - 0.6 * space;
+        const double ay = a.y + (a.stem > 0 ? -3.5 * space : 3.5 * space);
+        const double by = b.y + (b.stem > 0 ? -3.5 * space : 3.5 * space);
+        const int beams = std::max(1, std::min(a.beamCount, b.beamCount));
+        for (int level = 0; level < beams; ++level) {
+          const double offset = level * 0.35 * space * (a.stem > 0 ? 1.0 : -1.0);
+          p.setPen(QPen(theme_.textPrimary, 1.4));
+          p.drawLine(QPointF(ax, ay + offset), QPointF(bx, by + offset));
+        }
+      }
+    }
+  }
+
+  void drawRests(QPainter& p, const ScoreStaff& staff) {
+    const double space = layout_.pixelsPerSpace;
+    for (const ScoreRest& rest : staff.rests) {
+      ScoreSymbol symbol = ScoreSymbol::RestQuarter;
+      if (rest.measureRest || rest.denominator == 1) symbol = ScoreSymbol::RestWhole;
+      else if (rest.denominator == 2) symbol = ScoreSymbol::RestHalf;
+      else if (rest.denominator == 4) symbol = ScoreSymbol::RestQuarter;
+      else if (rest.denominator == 8) symbol = ScoreSymbol::RestEighth;
+      else if (rest.denominator == 16) symbol = ScoreSymbol::RestSixteenth;
+      else if (rest.denominator >= 32) symbol = ScoreSymbol::RestThirtySecond;
+      const QRectF box(rest.x - 0.5 * space, staff.topY + 1.4 * space, 1.2 * space, 2.2 * space);
+      if (!drawMusicGlyph(p, symbol, box, theme_.textDim, theme_.uiFont(0))) {
+        p.setPen(theme_.textPrimary);
+        p.setFont(theme_.uiFont(0, true));
+        p.drawText(box, Qt::AlignCenter, QStringLiteral("R"));
+      }
+    }
+  }
+
+  void drawAnnotations(QPainter& p, const ScoreStaff& staff) {
+    const double space = layout_.pixelsPerSpace;
+    const double bottom = staff.topY + 4.0 * space;
+    int aboveRow = 0;
+    int belowRow = 0;
+    int stripRow = 0;
+    for (const ScoreAnnotation& a : staff.annotations) {
+      if (a.placement == ScoreAnnotationPlacement::SystemState ||
+          a.placement == ScoreAnnotationPlacement::LegendOnly) {
+        continue;
+      }
+      double x = layout_.xForTick(a.tick);
+      if (x < staff.left || x > staff.right) continue;
+      const QString text = annotationWord(a);
+      const QString value = annotationValue(a);
+      const bool measured = a.law == akseq::edit::NodeLaw::Measured;
+      const QColor colour = !measured ? theme_.caution : theme_.textDim;
+      if (a.placement == ScoreAnnotationPlacement::AboveStaff) {
+        p.setPen(colour);
+        p.setFont(theme_.uiFont(-1));
+        const double y = staff.topY - 6.0 - aboveRow * 12.0;
+        p.drawText(QPointF(x, y), text);
+        if (a.endTick > a.tick) {
+          const double endX = layout_.xForTick(a.endTick);
+          if (endX > x) {
+            QPainterPath wave;
+            wave.moveTo(x, y - 3.0);
+            for (double wx = x; wx <= endX; wx += 4.0) {
+              wave.lineTo(wx, y - 3.0 + std::sin((wx - x) * 0.9) * 1.4);
+            }
+            p.setBrush(Qt::NoBrush);
+            p.drawPath(wave);
+          }
+        }
+        ++aboveRow;
+        if (aboveRow > 2) aboveRow = 0;
+      } else if (a.placement == ScoreAnnotationPlacement::BelowStaff) {
+        if (a.glyph == ScoreSymbol::DynamicP || a.glyph == ScoreSymbol::DynamicMp ||
+            a.glyph == ScoreSymbol::DynamicMf || a.glyph == ScoreSymbol::DynamicF) {
+          QFont dynamic = theme_.uiFont(3, true);
+          dynamic.setItalic(true);
+          p.setFont(dynamic);
+          p.setPen(theme_.textPrimary);
+          const QString letter = a.glyph == ScoreSymbol::DynamicP    ? QStringLiteral("p")
+                                 : a.glyph == ScoreSymbol::DynamicMp ? QStringLiteral("mp")
+                                 : a.glyph == ScoreSymbol::DynamicMf ? QStringLiteral("mf")
+                                                                      : QStringLiteral("f");
+          p.drawText(QPointF(x, bottom + 24.0), letter);
+        } else if (a.glyph == ScoreSymbol::HairpinCrescendo || a.glyph == ScoreSymbol::HairpinDiminuendo) {
+          const double endX = a.endTick > a.tick ? layout_.xForTick(a.endTick) : x + 30.0;
+          const double far = std::max(endX, x + 14.0);
+          const bool crescendo = a.glyph == ScoreSymbol::HairpinCrescendo;
+          // A WEDGE: a point at the start and an opening at the end, not two lines meeting at the left (which is
+          // how a crescendo ends up looking like a decrescendo).
+          QPainterPath hairpin;
+          hairpin.moveTo(x, bottom + 21.0);
+          hairpin.lineTo(far, bottom + 21.0 + (crescendo ? -6.0 : 6.0));
+          hairpin.moveTo(x, bottom + 21.0);
+          hairpin.lineTo(far, bottom + 21.0 + (crescendo ? 6.0 : -6.0));
+          p.setBrush(Qt::NoBrush);
+          p.setPen(QPen(theme_.textPrimary, 1.0));
+          p.drawPath(hairpin);
+        } else {
+          p.setPen(colour);
+          p.setFont(theme_.uiFont(-1));
+          p.drawText(QPointF(x, bottom + 22.0 + belowRow * 12.0), text);
+          ++belowRow;
+        }
+        if (belowRow > 1) belowRow = 0;
+      } else if (a.placement == ScoreAnnotationPlacement::EffectStrip) {
+        const QString chip = value.isEmpty() ? text : text + " " + value;
+        QFont chipFont = theme_.uiFont(-2);
+        p.setFont(chipFont);
+        const QFontMetricsF metrics(chipFont);
+        const double width = metrics.horizontalAdvance(chip) + 8.0;
+        const double stripTop = bottom + 26.0;
+        const double chipY = stripTop + stripRow * 13.0;
+        QRectF box(x, chipY, width, 12.0);
+        p.setPen(Qt::NoPen);
+        p.setBrush(theme_.effectColour(a.laneKind, Theme::EffectSegmentType::FadeOut));
+        p.drawRoundedRect(box, 2.0, 2.0);
+        p.setPen(theme_.textPrimary);
+        p.drawText(box.adjusted(4.0, 0.0, -2.0, 0.0), Qt::AlignLeft | Qt::AlignVCenter, chip);
+        ++stripRow;
+        if (stripRow > 1) stripRow = 0;
+      } else if (a.placement == ScoreAnnotationPlacement::OnNote) {
+        p.setPen(colour);
+        p.setFont(theme_.uiFont(-1));
+        p.drawText(QPointF(x, staff.topY - 6.0), text);
+      }
+    }
+  }
+
+  void drawLoops(QPainter& p, const ScoreSystem& system) {
+    const int firstBar = system.firstMeasure;
+    const int lastBar = system.firstMeasure + system.measureCount - 1;
+    for (const auto& loop : layout_.loops) {
+      // A LOOP BELONGS TO A TRACK. On a page that shows one part (the user's new chooser), drawing every
+      // track's repeat bars would put another channel's repeats on this part's staff.
+      bool visibleTrack = false;
+      for (const ScoreStaff& staff : system.staves) {
+        if (loop.track < 64 && (staff.trackMask & (std::uint64_t{1} << loop.track)) != 0) {
+          visibleTrack = true;
+          break;
+        }
+      }
+      if (!visibleTrack) continue;
+      const int ticksPerBar = layout_.measures.empty() ? 1 : layout_.measures.front().ticks;
+      const int startBar = loop.startTick / std::max(ticksPerBar, 1);
+      const int endBar = loop.endTick / std::max(ticksPerBar, 1);
+      if (startBar > lastBar || endBar < firstBar) continue;
+      const double startX = layout_.xForTick(loop.startTick);
+      const double endX = layout_.xForTick(loop.endTick);
+      if (startX < 0.0 || endX < 0.0) continue;
+      const auto& staff = system.staves.front();
+      const double top = staff.topY;
+      const double bottom = staff.topY + 4.0 * layout_.pixelsPerSpace;
+      p.setPen(QPen(theme_.textPrimary, 2.0));
+      p.drawLine(QPointF(startX, top), QPointF(startX, bottom));
+      p.setBrush(theme_.textPrimary);
+      p.drawEllipse(QPointF(startX + 5.0, staff.topY + 1.5 * layout_.pixelsPerSpace), 1.3, 1.3);
+      p.drawEllipse(QPointF(startX + 5.0, staff.topY + 2.5 * layout_.pixelsPerSpace), 1.3, 1.3);
+      // `:|` at the loop end, so a repeat reads as the pair it is.
+      p.setPen(QPen(theme_.textPrimary, 2.0));
+      p.drawLine(QPointF(endX, top), QPointF(endX, bottom));
+      p.setPen(Qt::NoPen);
+      p.drawEllipse(QPointF(endX - 5.0, staff.topY + 1.5 * layout_.pixelsPerSpace), 1.3, 1.3);
+      p.drawEllipse(QPointF(endX - 5.0, staff.topY + 2.5 * layout_.pixelsPerSpace), 1.3, 1.3);
+      p.setPen(QPen(theme_.textDim, 1.0));
+      p.setFont(theme_.uiFont(-1));
+      const QString count = loop.uncounted ? qword("score.loop.forever")
+                                            : QStringLiteral("x%1").arg(loop.count);
+      p.drawText(QPointF(std::max(startX, staff.left), top - 8.0), count);
+      (void)endBar;
+    }
+  }
+
+  void drawLegend(QPainter& p) {
+    // The legend names every custom glyph the page uses, because a baroque-looking mark that the legend cannot
+    // name is a mark the reader has to guess at.
+    std::vector<std::string> names;
+    for (const ScoreSystem& system : layout_.systems) {
+      for (const ScoreStaff& staff : system.staves) {
+        for (const ScoreAnnotation& a : staff.annotations) {
+          if (a.placement != ScoreAnnotationPlacement::EffectStrip &&
+              a.placement != ScoreAnnotationPlacement::AboveStaff) {
+            continue;
+          }
+          const std::string name = word(a.nameKey);
+          if (!name.empty() && std::find(names.begin(), names.end(), name) == names.end()) {
+            names.push_back(name);
+          }
+        }
+      }
+    }
+    if (names.empty()) return;
+    p.setPen(theme_.textFaint);
+    p.setFont(theme_.uiFont(-1));
+    QString line = qword("score.legend") + " ";
+    for (std::size_t i = 0; i < names.size(); ++i) {
+      if (i > 0) line += QStringLiteral(" · ");
+      line += QString::fromStdString(names[i]);
+    }
+    p.drawText(QRectF(24.0, layout_.height - 26.0, layout_.width - 48.0, 18.0),
+               Qt::AlignLeft | Qt::AlignVCenter, line);
+  }
+
+  void drawPlayhead(QPainter& p) {
+    const double x = layout_.xForTick(playheadModelTick_);
+    if (x < 0.0) return;
+    double top = 0.0;
+    double bottom = layout_.height;
+    if (!layout_.systems.empty()) {
+      top = layout_.systems.front().topY - 8.0;
+      bottom = layout_.systems.back().bottomY;
+      for (const ScoreSystem& system : layout_.systems) {
+        const int firstTick = layout_.measures.empty()
+                                  ? 0
+                                  : layout_.measures[static_cast<std::size_t>(system.firstMeasure)].startTick;
+        const int lastBar = std::min(system.firstMeasure + system.measureCount,
+                                     static_cast<int>(layout_.measures.size()) - 1);
+        const int lastTick = layout_.measures[static_cast<std::size_t>(lastBar)].startTick +
+                             layout_.measures[static_cast<std::size_t>(lastBar)].ticks;
+        if (playheadModelTick_ >= firstTick && playheadModelTick_ < lastTick) {
+          top = system.topY - 8.0;
+          bottom = system.bottomY;
+          break;
+        }
+      }
+    }
+    p.setPen(QPen(theme_.playhead, 1.6));
+    // THE BAR UNDER THE PLAYHEAD, tinted so the eye can find the line in a full-score system where one bar is
+    // only a few pixels wide. The playhead is a position, not a selection: the tint is faint and the line stays
+    // the strongest mark.
+    if (const auto* measure = layout_.measureForTick(playheadModelTick_)) {
+      QColor tint = theme_.accent;
+      tint.setAlpha(30);
+      p.fillRect(QRectF(measure->x, top, measure->width, bottom - top), tint);
+    }
+    p.drawLine(QPointF(x, top), QPointF(x, bottom));
+    p.setBrush(theme_.playhead);
+    p.setPen(Qt::NoPen);
+    QPainterPath head;
+    head.moveTo(x - 4.0, top);
+    head.lineTo(x + 4.0, top);
+    head.lineTo(x, top + 6.0);
+    head.closeSubpath();
+    p.drawPath(head);
+  }
+
+  Theme theme_;
+  const akseq::codec::akao::Sequence* seq_ = nullptr;
+  const akseq::play::ExpandedTimeline* timeline_ = nullptr;
+  QString title_;
+  ScoreOptions options_;
+  ScoreLayout layout_;
+  std::vector<std::string> programNames_;
+  int partFilter_ = -1;
+  int followedSystem_ = -1;
+  std::int32_t playheadMusicTick_ = 0;
+  std::int32_t playheadModelTick_ = 0;
+  std::vector<std::pair<int, int>> musicToModel_;
+  std::vector<std::pair<int, int>> modelToMusic_;
+  std::function<void(int, int)> onAudition_;
+  std::function<void(std::int32_t)> onSeek_;
+  int hitTrack_ = -1;
+  int hitKey_ = -1;
+};
+
+// ---------------------------------------------------------------------------------------------
+// The tab
+// ---------------------------------------------------------------------------------------------
+ScoreView::ScoreView(const Theme& theme, QWidget* parent) : QWidget(parent), theme_(theme) {
+  auto* column = new QVBoxLayout(this);
+  column->setContentsMargins(0, 0, 0, 0);
+  column->setSpacing(0);
+
+  auto* bar = new QWidget(this);
+  bar->setObjectName(QStringLiteral("scoreBar"));
+  auto* row = new QHBoxLayout(bar);
+  row->setContentsMargins(metrics::kPad, 4, metrics::kPad, 4);
+  row->setSpacing(metrics::kPadSmall);
+
+  groupLabel_ = new QLabel(bar);
+  groupLabel_->setObjectName(QStringLiteral("scoreGroupLabel"));
+  group_ = new QComboBox(bar);
+  group_->setObjectName(QStringLiteral("scoreGroup"));
+  group_->addItem(QString(), 0);
+  group_->addItem(QString(), 1);
+  group_->addItem(QString(), 2);
+  // THE PART CHOOSER: "All", or one channel/instrument from the current grouping. The user's request: choosing
+  // Channel or Instrument should let them pick one, not force the whole score.
+  partLabel_ = new QLabel(bar);
+  partLabel_->setObjectName(QStringLiteral("scorePartLabel"));
+  part_ = new QComboBox(bar);
+  part_->setObjectName(QStringLiteral("scorePart"));
+  part_->setMinimumContentsLength(16);
+  clefLabel_ = new QLabel(bar);
+  clef_ = new QComboBox(bar);
+  clef_->setObjectName(QStringLiteral("scoreClef"));
+  clef_->addItem(QString(), 0);
+  clef_->addItem(QString(), 1);
+  clef_->addItem(QString(), 2);
+  clef_->addItem(QString(), 3);
+  effects_ = new QCheckBox(bar);
+  effects_->setObjectName(QStringLiteral("scoreEffects"));
+  effects_->setChecked(true);
+  zoomOut_ = new QToolButton(bar);
+  zoomOut_->setText(QStringLiteral("-"));
+  zoomIn_ = new QToolButton(bar);
+  zoomIn_->setText(QStringLiteral("+"));
+  fit_ = new QToolButton(bar);
+  fit_->setText(QStringLiteral("F"));
+
+  row->addWidget(groupLabel_);
+  row->addWidget(group_);
+  row->addSpacing(metrics::kPadSmall);
+  row->addWidget(partLabel_);
+  row->addWidget(part_);
+  row->addSpacing(metrics::kPad);
+  row->addWidget(clefLabel_);
+  row->addWidget(clef_);
+  row->addSpacing(metrics::kPad);
+  row->addWidget(effects_);
+  row->addStretch(1);
+  row->addWidget(zoomOut_);
+  row->addWidget(zoomIn_);
+  row->addWidget(fit_);
+  column->addWidget(bar);
+
+  canvas_ = new ScoreCanvas(theme_, this);
+  column->addWidget(canvas_, 1);
+
+  canvas_->setAuditionHandler([this](int track, int key) { emit noteAuditionRequested(track, key); });
+  canvas_->setSeekHandler([this](std::int32_t tick) { emit seekRequested(tick); });
+  connect(group_, &QComboBox::currentIndexChanged, this, [this](int index) {
+    canvas_->setGrouping(index == 1   ? ScoreGrouping::Instrument
+                         : index == 2 ? ScoreGrouping::Part
+                                      : ScoreGrouping::Channel);
+    // A grouping change makes the old choice meaningless: reset to All, then offer the new list.
+    part_->blockSignals(true);
+    part_->setCurrentIndex(0);
+    part_->blockSignals(false);
+    canvas_->setPartFilter(-1);
+    refreshPartChooser();
+  });
+  connect(part_, &QComboBox::currentIndexChanged, this, [this](int) {
+    canvas_->setPartFilter(chosenPartFilter());
+  });
+  connect(clef_, &QComboBox::currentIndexChanged, this, [this](int index) {
+    canvas_->setClefPolicy(index == 1   ? ScoreClefPolicy::Treble
+                           : index == 2 ? ScoreClefPolicy::Bass
+                           : index == 3 ? ScoreClefPolicy::Grand
+                                        : ScoreClefPolicy::Auto);
+  });
+  connect(effects_, &QCheckBox::toggled, this, [this](bool on) { canvas_->setShowEffects(on); });
+  connect(zoomOut_, &QToolButton::clicked, this, [this]() { canvas_->zoomBy(1.0 / 1.12); });
+  connect(zoomIn_, &QToolButton::clicked, this, [this]() { canvas_->zoomBy(1.12); });
+  connect(fit_, &QToolButton::clicked, this, [this]() { canvas_->setZoom(7.0); });
+  retranslate();
+}
+
+ScoreView::~ScoreView() = default;
+
+void ScoreView::setSequence(const akseq::codec::akao::Sequence* sequence, const QString& title) {
+  canvas_->setSequence(sequence, title);
+  // A PART CHOICE DOES NOT SURVIVE A SONG CHANGE: the index refers to the previous song's part list, and keeping
+  // it would silently filter the new page to an unrelated part.
+  part_->blockSignals(true);
+  part_->setCurrentIndex(0);
+  part_->blockSignals(false);
+  canvas_->setPartFilter(-1);
+  refreshPartChooser();
+}
+
+void ScoreView::setProgramNames(std::vector<std::string> names) {
+  canvas_->setProgramNames(std::move(names));
+  refreshPartChooser();
+}
+
+void ScoreView::setTimeline(const akseq::play::ExpandedTimeline* timeline) {
+  canvas_->setTimeline(timeline);
+}
+
+void ScoreView::setPlayheadTick(std::int32_t musicTick) { canvas_->setPlayheadTick(musicTick); }
+
+void ScoreView::setGroupingForCheck(int grouping) {
+  group_->setCurrentIndex(std::clamp(grouping, 0, 2));
+}
+
+void ScoreView::setPartForCheck(int partIndex) {
+  const int item = part_->findData(partIndex);
+  if (item >= 0) part_->setCurrentIndex(item);
+}
+
+void ScoreView::setTheme(const Theme& theme) {
+  theme_ = theme;
+  canvas_->setTheme(theme);
+}
+
+void ScoreView::retranslate() {
+  groupLabel_->setText(qword("score.group"));
+  group_->setItemText(0, qword("score.group.channel"));
+  group_->setItemText(1, qword("score.group.instrument"));
+  group_->setItemText(2, qword("score.group.part"));
+  partLabel_->setText(qword("score.show"));
+  part_->setToolTip(qword("score.show.hint"));
+  refreshPartChooser();
+  clefLabel_->setText(qword("score.clef"));
+  clef_->setItemText(0, qword("score.clef.auto"));
+  clef_->setItemText(1, qword("score.clef.treble"));
+  clef_->setItemText(2, qword("score.clef.bass"));
+  clef_->setItemText(3, qword("score.clef.grand"));
+  effects_->setText(qword("score.effects"));
+  zoomOut_->setToolTip(qword("score.zoom.out"));
+  zoomIn_->setToolTip(qword("score.zoom.in"));
+  fit_->setToolTip(qword("score.zoom.fit"));
+  effects_->setToolTip(qword("score.effects.hint"));
+}
+
+int ScoreView::chosenPartFilter() const {
+  if (part_ == nullptr || part_->currentIndex() < 0) return -1;
+  return part_->currentData().toInt();
+}
+
+void ScoreView::refreshPartChooser() {
+  if (part_ == nullptr || canvas_ == nullptr) return;
+  const int chosen = chosenPartFilter();
+  const QSignalBlocker blocker(part_);
+  part_->clear();
+  part_->addItem(qword("score.show.all"), -1);
+  const auto& parts = canvas_->parts();
+  // Two programs can share one articulation name; when they do, the program number is what tells them apart.
+  std::map<std::string, int> labelCounts;
+  for (const auto& part : parts) ++labelCounts[part.label];
+  for (std::size_t i = 0; i < parts.size(); ++i) {
+    QString text = QString::fromStdString(parts[i].label);
+    if (!parts[i].instrument.empty() && parts[i].instrument != parts[i].label) {
+      text += QStringLiteral(" — ") + QString::fromStdString(parts[i].instrument);
+    }
+    if (labelCounts[parts[i].label] > 1 && parts[i].program >= 0) {
+      text += QStringLiteral(" (%1)").arg(parts[i].program);
+    }
+    part_->addItem(text, static_cast<int>(i));
+  }
+  const int index = part_->findData(chosen);
+  part_->setCurrentIndex(index >= 0 ? index : 0);
+  // The list may have shrunk under the stored choice (a grouping change), and the combo is now the truth.
+  const int nowChosen = index >= 0 ? chosen : -1;
+  if (nowChosen != canvas_->partFilter()) canvas_->setPartFilter(nowChosen);
+}
+
+std::string ScoreView::report() const { return canvas_->report(); }
+
+}  // namespace akseq::ui

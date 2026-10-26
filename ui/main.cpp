@@ -263,6 +263,9 @@ int main(int argc, char** argv) {
                         parser.isSet(opts.isoOption) ||
                         parser.isSet(opts.nesSfxOption) ||
                         parser.isSet(opts.snesSfxOption) ||
+                        parser.isSet(opts.scoreReportOption) ||
+                        parser.isSet(opts.scoreGroupOption) ||
+                        parser.isSet(opts.scorePartOption) ||
                         parser.isSet(opts.snesEffectsOption);
   window.setSuppressModals(checkRun);
 
@@ -487,6 +490,18 @@ int main(int argc, char** argv) {
 
   window.show();
 
+  // THE SCORE TAB'S REPORT (docs/149). Deferred like every other post-show check: the page is built from the
+  // model at load, but its viewport width (and therefore its system count) is only known once the window is
+  // laid out. The print is the number side of "the page shows the song": a screenshot can look plausible with
+  // a note missing, while `notes=N` cannot.
+  if (parser.isSet(opts.scoreReportOption)) {
+    QTimer::singleShot(1200, &window, [&window]() {
+      std::printf("%s\n", window.scoreReport().c_str());
+      std::fflush(stdout);
+      QCoreApplication::exit(0);
+    });
+  }
+
   // THE CONFIRMATION HALF OF A SELF-UPDATE (docs/146). A swapped-in build counts as an update only once it
   // STARTS: this is what removes the previous installation's "-old-" backup and any abandoned staging folder.
   // If the new build cannot reach this line, the backup stays on disk for a human -- the other half of the
@@ -602,6 +617,18 @@ int main(int argc, char** argv) {
     bool ok = false;
     const int n = parser.value(opts.railOption).toInt(&ok);
     if (ok) QTimer::singleShot(600, [&window, n]() { window.selectRailForCheck(n - 1); });
+  }
+  // THE SCORE HEADER BAR'S TWO CHOICES, before the screenshot timer fires. Grouping first (it rebuilds the
+  // part list), then the part, so the second selection is not wiped by the first.
+  if (parser.isSet(opts.scoreGroupOption)) {
+    bool ok = false;
+    const int n = parser.value(opts.scoreGroupOption).toInt(&ok);
+    if (ok) QTimer::singleShot(800, [&window, n]() { window.setScoreGroupingForCheck(n); });
+  }
+  if (parser.isSet(opts.scorePartOption)) {
+    bool ok = false;
+    const int n = parser.value(opts.scorePartOption).toInt(&ok);
+    if (ok) QTimer::singleShot(1000, [&window, n]() { window.setScorePartForCheck(n); });
   }
   if (parser.isSet(opts.rackTabOption)) {
     bool ok = false;

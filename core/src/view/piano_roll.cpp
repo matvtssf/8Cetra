@@ -352,9 +352,16 @@ PianoRollLayout buildPianoRollLayout(const Sequence& seq, const PianoRollOptions
     // comparing each note against the row the keyboard draws: `rows: 0/68 notes inside their row`.
     //
     // The height is deliberately `rowHeight - 1`, so the note fills its row without touching the seam.
-    NoteRect rect{xForTick(n.tick), yForKey(n.key), w,
-                  std::max(layout.rowHeight - 1, 1), n.key, n.tick, n.track,
-                  n.eventIndex};
+    NoteRect rect;
+    rect.x = xForTick(n.tick);
+    rect.y = yForKey(n.key);
+    rect.w = w;
+    rect.h = std::max(layout.rowHeight - 1, 1);
+    rect.key = n.key;
+    rect.tick = n.tick;
+    rect.ticks = n.duration;
+    rect.track = n.track;
+    rect.eventIndex = n.eventIndex;
     rect.inSlur = n.inSlur;
     rect.slurredInto = n.slurredInto;
     rect.slurFromKey = n.slurFromKey;

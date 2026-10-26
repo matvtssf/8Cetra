@@ -2357,3 +2357,68 @@ effect.kind.tremolo = Tremolo
 effect.kind.velocity = Velocity (Materia)
 effect.kind.vibrato = Vibrato
 effect.kind.volume = Volume
+
+# --- the Score tab (docs/149) -------------------------------------------------------------
+app.tab.score = SCORE
+#. The sidebar tab's accessible name.
+app.tab.score.hint = Score - sheet music of the sequence
+#. The page's own titles.
+score.subtitle = Sheet music
+score.untitled = Untitled
+score.empty = Open a song to see its score.
+score.group = Group by
+score.group.channel = Channel
+score.group.instrument = Instrument
+score.group.part = Part
+score.show = Show
+score.show.all = All
+score.show.hint = Choose which channel or instrument the page shows
+score.clef = Clef
+score.clef.auto = Auto
+score.clef.treble = Treble
+score.clef.bass = Bass
+score.clef.grand = Grand
+score.clef.percussion = Percussion
+score.effects = Effects
+score.effects.hint = Draw the effect strip and its marks
+score.zoom.out = Zoom out
+score.zoom.in = Zoom in
+score.zoom.fit = Reset zoom
+#. The direction words a score mark uses, and the effect strip's short chips.
+score.text.vib = vib.
+score.text.trem = trem.
+score.effect.other = Effect
+score.effect.vibrato.detail = The driver's own vibrato command, with its rate and depth shown in the inspector.
+score.effect.dynamic.detail = A dynamic derived from the mixer level, not written by the composer.
+score.effect.fade.detail = A level fade, drawn as a hairpin.
+score.effect.pan.detail = Pan position (left, centre or right).
+score.effect.send.detail = The per-track echo or reverb send, on or off.
+score.effect.adsr.detail = A change to one of the envelope's fields.
+score.effect.switch.detail = A production switch with no standard notation.
+#. The system-state header block.
+score.state.tempo = Tempo
+score.state.tempo.value = ♩ = {bpm}
+score.state.tempo.detail = The opening tempo, read from the driver's own tempo command.
+score.state.meter = Meter
+score.state.meter.value = {beats}/{denominator}
+score.state.meter.detail = The sequence's declared time signature.
+score.state.meter.assumed = Meter assumed
+score.state.meter.assumed.value = {beats}/{denominator} (assumed)
+score.state.meter.assumed.detail = This driver declares no time signature, so 4/4 is assumed.
+score.state.echo.detail = The S-DSP echo unit's song-level state; per-track sends are marked on the staff.
+score.state.reverb.value = preset {preset}
+score.state.reverb.detail = The PlayStation SPU reverb preset from the container.
+#. The evidence badges, the same three the effect rack's node law uses.
+score.law.measured = MI
+score.law.inferred = IN
+score.law.unmeasured = UN
+score.pan.left = L
+score.pan.centre = C
+score.pan.right = R
+score.switch.on = on
+score.switch.off = off
+score.loop.forever = loop
+score.legend = Legend:
+score.track = Track {track}
+score.program = Program {program}
+score.part.full = Full score

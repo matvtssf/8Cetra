@@ -57,6 +57,7 @@ const char* sidebarSvgId(SidebarIcon which) {
     case SidebarIcon::Tracker:     return nullptr;  // no workbench item: painted only
     case SidebarIcon::Mml:         return "sidebar.mml";
     case SidebarIcon::Samples:     return "sidebar.samples";
+    case SidebarIcon::Score:       return "sidebar.score";
     case SidebarIcon::Sustain:     return nullptr;  // no workbench item: painted only
     case SidebarIcon::Gear:        return "sidebar.gear";
   }
@@ -481,6 +482,25 @@ void drawGear(QPainter& p, qreal s, const QColor& c) {
 }
 
 
+void drawScore(QPainter& p, qreal s, const QColor& c) {
+  // FIVE STAFF LINES AND A NOTE. A sheet-music glyph has to read at 21px next to a piano roll; staff lines plus
+  // one filled notehead with a stem is the smallest shape that cannot be mistaken for the sequencer's blocks.
+  QPen pen(c);
+  pen.setWidthF(std::max<qreal>(1.0, s * 0.055));
+  p.setPen(pen);
+  for (int line = 0; line < 5; ++line) {
+    const qreal y = s * 0.28 + line * s * 0.10;
+    p.drawLine(QPointF(s * 0.12, y), QPointF(s * 0.88, y));
+  }
+  // The notehead on the second line from the top, with a stem rising from its right.
+  p.setPen(Qt::NoPen);
+  p.setBrush(c);
+  p.drawEllipse(QPointF(s * 0.46, s * 0.38), s * 0.075, s * 0.055);
+  pen.setWidthF(std::max<qreal>(1.2, s * 0.07));
+  p.setPen(pen);
+  p.drawLine(QPointF(s * 0.525, s * 0.38), QPointF(s * 0.525, s * 0.14));
+}
+
 void drawSustain(QPainter& p, qreal s, const QColor& c) {
   // A PIANO SUSTAIN PEDAL: the pedal plate at the foot, its hinge stem rising to a small cap. Drawn as
   // shapes rather than a font glyph for the same reason as every other icon here - theme colour, sharp at
@@ -522,6 +542,7 @@ QIcon sidebarIcon(SidebarIcon which, const QColor& colour, int size) {
     case SidebarIcon::Tracker:     drawTracker(p, s, colour); break;
     case SidebarIcon::Mml:         drawMml(p, s, colour); break;
     case SidebarIcon::Samples:     drawSamples(p, s, colour); break;
+    case SidebarIcon::Score:       drawScore(p, s, colour); break;
     case SidebarIcon::Sustain:     drawSustain(p, s, colour); break;
     case SidebarIcon::Gear:        drawGear(p, s, colour); break;
   }

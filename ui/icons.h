@@ -31,6 +31,8 @@ enum class SidebarIcon {
   Tracker,      // amiga tracker pattern columns grid
   Mml,          // a text cursor in a line
   Samples,      // a waveform
+  // THE SCORE (SHEET MUSIC) TAB (docs/149): five staff lines with a notehead, the rail's own word for it.
+  Score,
   Sustain,      // a piano sustain pedal (the Sustain tab)
   // THE GEAR THAT OPENS PREFERENCES, pinned to the BOTTOM of the rail rather than in the tab column:
   // it is not a view of the song, it is a property of the application, and the rail's own order is the

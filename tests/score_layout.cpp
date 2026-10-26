@@ -1,0 +1,359 @@
+// Akao Sequencer — the Score layout checks (docs/149).
+//
+// FIXTURE-FREE, like `song_layout.cpp`, and for the same reason: the engraver is pure arithmetic over a
+// `Sequence`, so its invariants must be provable without a song file. The failures this file is written to
+// catch are the ones a screenshot cannot: a note dropped by a tie split, a bar whose durations do not add up,
+// a beam group that crosses a beat, an effect that reached the page from an opcode instead of the canonical
+// model, a meter that was "assumed" without saying so.
+//
+// Every synthetic song below puts its own numbers in, so a failure names the invariant rather than a mood.
+
+#include "akseq/view/score.h"
+#include "akseq/view/score_effects.h"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <string>
+#include <vector>
+
+using akseq::codec::akao::Category;
+using akseq::codec::akao::Event;
+using akseq::codec::akao::Sequence;
+using akseq::codec::akao::Track;
+using akseq::view::ScoreAnnotation;
+using akseq::view::ScoreAnnotationPlacement;
+using akseq::view::ScoreClefPolicy;
+using akseq::view::ScoreGrouping;
+using akseq::view::ScoreLayout;
+using akseq::view::ScoreOptions;
+using akseq::view::ScoreSymbol;
+
+namespace {
+
+int g_checks = 0;
+int g_failures = 0;
+
+void check(bool condition, const std::string& what) {
+  ++g_checks;
+  if (!condition) {
+    ++g_failures;
+    std::printf("  FAIL: %s\n", what.c_str());
+  }
+}
+
+Event noteEvent(std::int32_t tick, int key, int ticks) {
+  Event e;
+  e.category = Category::Note;
+  e.opcode = 0x00;
+  e.tick = tick;
+  e.duration = ticks;
+  e.deltaTime = ticks;
+  e.key = key;
+  return e;
+}
+
+Event meterEvent(int ticksPerBeat, int beats) {
+  Event e;
+  e.category = Category::Meter;
+  e.opcode = 0xFD;
+  e.operandBytes = 2;
+  e.raw[0] = static_cast<std::uint8_t>(ticksPerBeat);
+  e.raw[1] = static_cast<std::uint8_t>(beats);
+  e.operand = ticksPerBeat | (beats << 8);
+  return e;
+}
+
+Sequence makeSong(const std::vector<Event>& notes, bool declaredMeter = false) {
+  Sequence seq;
+  seq.ppqn = 48;
+  seq.length = 4096;
+  Track track;
+  track.events = notes;
+  if (declaredMeter) track.events.push_back(meterEvent(48, 4));
+  track.endTick = 0;
+  for (const Event& e : track.events) track.endTick = std::max(track.endTick, e.tick + e.duration);
+  seq.tracks.push_back(std::move(track));
+  return seq;
+}
+
+std::vector<Event> quarterScale() {
+  std::vector<Event> events;
+  for (int i = 0; i < 8; ++i) events.push_back(noteEvent(i * 48, 60 + i, 48));
+  return events;
+}
+
+const akseq::view::ScoreStaff* topStaff(const ScoreLayout& layout) {
+  if (layout.systems.empty() || layout.systems.front().staves.empty()) return nullptr;
+  return &layout.systems.front().staves.front();
+}
+
+// ---- 1. the basic bar ------------------------------------------------------------------------
+void checkQuarterScale() {
+  const Sequence seq = makeSong(quarterScale());
+  ScoreOptions options;
+  options.pageWidth = 1240.0;
+  const ScoreLayout layout = akseq::view::buildScoreLayout(seq, options);
+  check(layout.meterAssumed, "no meter declared -> meterAssumed is true");
+  check(layout.measures.size() == 2, "eight quarter notes occupy two 4/4 bars");
+  check(layout.noteCount == 8, "every note is printed exactly once (8 of 8)");
+  check(layout.systems.size() == 1, "two bars fit one system at the default page width");
+  const auto* staff = topStaff(layout);
+  check(staff != nullptr, "the page has a staff");
+  if (staff == nullptr) return;
+  check(staff->notes.size() == 8, "the staff carries 8 notes");
+  bool allQuarters = true;
+  bool allInside = true;
+  for (const auto& note : staff->notes) {
+    allQuarters = allQuarters && note.denominator == 4 && note.ticks == 48 && note.dots == 0;
+    allInside = allInside && note.x >= layout.measures.front().x && note.x <= layout.width;
+  }
+  check(allQuarters, "a 48-tick note prints as a quarter note");
+  check(allInside, "every notehead sits inside the page");
+  // Higher pitch draws higher: y decreases.
+  bool descending = true;
+  for (std::size_t i = 1; i < staff->notes.size(); ++i) {
+    descending = descending && staff->notes[i].y <= staff->notes[i - 1].y;
+  }
+  check(descending, "higher notes are drawn higher (smaller y)");
+}
+
+// ---- 2. durations and ties -------------------------------------------------------------------
+void checkLongNoteIsTied() {
+  std::vector<Event> events;
+  events.push_back(noteEvent(0, 60, 240));  // five quarters: whole + quarter, tied
+  const Sequence seq = makeSong(events);
+  const ScoreLayout layout = akseq::view::buildScoreLayout(seq, ScoreOptions{});
+  const auto* staff = topStaff(layout);
+  check(staff != nullptr && staff->notes.size() == 2, "a five-beat note prints as two tied pieces");
+  if (staff == nullptr || staff->notes.size() != 2) return;
+  const auto& first = staff->notes[0];
+  const auto& second = staff->notes[1];
+  check(first.ticks == 192 && first.denominator == 1, "the first piece is a whole note");
+  check(second.ticks == 48 && second.denominator == 4, "the second piece is a quarter note");
+  check(first.tieToNext, "the first piece ties into the second");
+  check(second.tieFromPrev, "the second piece reports the tie it lands from");
+  check(first.ticks + second.ticks == 240, "the printed pieces add up to the written span");
+}
+
+void checkCrossBarTie() {
+  std::vector<Event> events;
+  events.push_back(noteEvent(168, 64, 48));  // starts on beat 4, crosses the bar line at 192
+  Sequence seq = makeSong(events, true);
+  ScoreOptions options;
+  options.autoKey = false;
+  const ScoreLayout layout = akseq::view::buildScoreLayout(seq, options);
+  const auto* staff = topStaff(layout);
+  check(staff != nullptr && staff->notes.size() == 2, "a note crossing a bar line prints as two pieces");
+  if (staff == nullptr || staff->notes.size() != 2) return;
+  check(staff->notes[0].ticks == 24 && staff->notes[0].denominator == 8,
+        "the piece before the bar line is an eighth note");
+  check(staff->notes[1].tick == 192, "the tie lands on the bar line");
+  check(staff->notes[0].tieToNext && staff->notes[1].tieFromPrev, "the bar-line split is tied");
+}
+
+void checkRestsFillGaps() {
+  std::vector<Event> events;
+  events.push_back(noteEvent(48, 60, 48));  // one quarter note on beat 2
+  const Sequence seq = makeSong(events);
+  const ScoreLayout layout = akseq::view::buildScoreLayout(seq, ScoreOptions{});
+  const auto* staff = topStaff(layout);
+  check(staff != nullptr && staff->rests.size() >= 1, "a gap before the first note becomes a rest");
+  if (staff == nullptr || staff->rests.empty()) return;
+  check(staff->rests.front().tick == 0 && staff->rests.front().ticks == 48,
+        "the opening rest is one quarter long and starts at tick 0");
+  check(staff->rests.front().denominator == 4, "the opening rest prints as a quarter rest");
+}
+
+// ---- 3. beams --------------------------------------------------------------------------------
+void checkEighthBeams() {
+  std::vector<Event> events;
+  for (int i = 0; i < 4; ++i) events.push_back(noteEvent(i * 24, 60 + i, 24));
+  const Sequence seq = makeSong(events);
+  const ScoreLayout layout = akseq::view::buildScoreLayout(seq, ScoreOptions{});
+  const auto* staff = topStaff(layout);
+  check(staff != nullptr && staff->notes.size() == 4, "four eighths print as four notes");
+  if (staff == nullptr || staff->notes.size() != 4) return;
+  const bool beamed = std::all_of(staff->notes.begin(), staff->notes.end(),
+                                  [](const auto& n) { return n.beamGroup >= 0 && n.beamCount == 1; });
+  check(beamed, "every eighth note is in a beam group with one beam");
+  check(staff->notes[0].beamGroup == staff->notes[1].beamGroup,
+        "the two eighths of beat 1 share a beam");
+  check(staff->notes[1].beamGroup != staff->notes[2].beamGroup,
+        "beat 2 starts a new beam group");
+  check(staff->notes[0].beamStart && staff->notes[1].beamEnd, "the first group marks its own ends");
+}
+
+// ---- 4. meter --------------------------------------------------------------------------------
+void checkDeclaredMeter() {
+  const Sequence seq = makeSong(quarterScale(), /*declaredMeter=*/true);
+  const ScoreLayout layout = akseq::view::buildScoreLayout(seq, ScoreOptions{});
+  check(!layout.meterAssumed, "a declared 0xFD meter is not reported as assumed");
+  check(layout.beatsPerMeasure == 4 && layout.denominator == 4, "the declared 4/4 is read");
+  check(layout.measures.size() == 2, "8 quarters still make two bars");
+}
+
+// ---- 5. grouping -----------------------------------------------------------------------------
+void checkInstrumentGrouping() {
+  Sequence seq;
+  seq.ppqn = 48;
+  Track a;
+  for (int i = 0; i < 4; ++i) {
+    Event e = noteEvent(i * 48, 60 + i, 48);
+    e.operand = 0;
+    a.events.push_back(e);
+  }
+  Event programA;
+  programA.category = Category::Control;
+  programA.opcode = 0xA1;
+  programA.operandBytes = 1;
+  programA.operand = 0;
+  programA.raw[0] = 0;
+  a.events.insert(a.events.begin(), programA);
+  Track b;
+  for (int i = 0; i < 4; ++i) {
+    Event e = noteEvent(i * 48, 48 + i, 48);
+    e.operand = 5;
+    b.events.push_back(e);
+  }
+  Event programB;
+  programB.category = Category::Control;
+  programB.opcode = 0xA1;
+  programB.operandBytes = 1;
+  programB.operand = 5;
+  programB.raw[0] = 5;
+  b.events.insert(b.events.begin(), programB);
+  seq.tracks.push_back(std::move(a));
+  seq.tracks.push_back(std::move(b));
+
+  ScoreOptions options;
+  options.grouping = ScoreGrouping::Instrument;
+  options.programNames = {"Piano", "", "", "", "", "Strings"};
+  const ScoreLayout layout = akseq::view::buildScoreLayout(seq, options);
+  check(layout.systems.size() == 1 && layout.systems.front().staves.size() == 2,
+        "two programs print as two staves");
+  if (layout.systems.empty() || layout.systems.front().staves.size() != 2) return;
+  const auto& staves = layout.systems.front().staves;
+  check(staves[0].label == "Piano" || staves[1].label == "Piano", "program 0 is named from the table");
+  check(staves[0].label == "Strings" || staves[1].label == "Strings",
+        "program 5 is named from the table");
+  check(staves[0].notes.size() == 4 && staves[1].notes.size() == 4,
+        "each program's four notes land on its own staff");
+}
+
+// ---- 6. clefs --------------------------------------------------------------------------------
+void checkAutoClefAndGrand() {
+  std::vector<Event> lowNotes;
+  for (int i = 0; i < 4; ++i) lowNotes.push_back(noteEvent(i * 48, 36 + i, 48));
+  const ScoreLayout bass = akseq::view::buildScoreLayout(makeSong(lowNotes), ScoreOptions{});
+  const auto* staff = topStaff(bass);
+  check(staff != nullptr && staff->clef == akseq::view::ScoreClef::Bass,
+        "a low part gets a bass clef automatically");
+
+  // A part spanning three octaves with the Grand policy gets two staves.
+  std::vector<Event> wide;
+  for (int i = 0; i < 6; ++i) wide.push_back(noteEvent(i * 48, i % 2 == 0 ? 36 : 84, 48));
+  ScoreOptions options;
+  options.clefPolicy = ScoreClefPolicy::Grand;
+  const ScoreLayout grand = akseq::view::buildScoreLayout(makeSong(wide), options);
+  check(!grand.systems.empty() && grand.systems.front().staves.size() == 2,
+        "the Grand clef policy prints a grand staff");
+  if (grand.systems.empty() || grand.systems.front().staves.size() != 2) return;
+  check(grand.systems.front().staves[0].clef == akseq::view::ScoreClef::Treble &&
+            grand.systems.front().staves[1].clef == akseq::view::ScoreClef::Bass,
+        "the grand staff is treble over bass");
+}
+
+// ---- 7. effects ------------------------------------------------------------------------------
+Event controlEvent(std::int32_t tick, std::uint8_t opcode, std::uint8_t a, std::uint8_t b,
+                   std::uint8_t c = 0) {
+  Event e;
+  e.category = Category::Control;
+  e.opcode = opcode;
+  e.tick = tick;
+  e.operandBytes = 2;
+  e.raw[0] = a;
+  e.raw[1] = b;
+  e.raw[2] = c;
+  e.operand = a | (b << 8);
+  return e;
+}
+
+void checkVibratoAnnotation() {
+  std::vector<Event> events;
+  for (int i = 0; i < 8; ++i) events.push_back(noteEvent(i * 48, 60 + i, 48));
+  events.push_back(controlEvent(96, 0xB4, 0, 6, 6));  // vibrato arm
+  events.push_back(controlEvent(96, 0xB5, 20, 0));    // depth
+  events.push_back(controlEvent(288, 0xB6, 0, 0));    // off
+  const Sequence seq = makeSong(events);
+  const auto annotations = akseq::view::scoreAnnotations(seq, 0, true);
+  const auto it = std::find_if(annotations.begin(), annotations.end(),
+                               [](const ScoreAnnotation& a) {
+                                 return a.nameKey != nullptr &&
+                                        std::string(a.nameKey) == "effect.kind.vibrato";
+                               });
+  check(it != annotations.end(), "a vibrato span produces a vibrato annotation");
+  if (it == annotations.end()) return;
+  check(it->placement == ScoreAnnotationPlacement::AboveStaff,
+        "a vibrato mark is placed above the staff");
+  check(it->tick == 96 && it->endTick == 288, "the annotation carries the span's own ticks");
+  check(it->glyph == ScoreSymbol::GlyphVibrato, "the annotation carries the vibrato glyph");
+  check(it->law != akseq::edit::NodeLaw::Measured ||
+            std::string(it->citation).find("docs/32") != std::string::npos,
+        "the annotation cites the measurement it relies on");
+}
+
+// The `$D8` guard: the same byte is four different effects in four drivers (docs/77). The projection must
+// never turn it into a mark on its own; only a canonical span may.
+void checkOpcodeDoesNotDecideSymbol() {
+  std::vector<Event> events;
+  for (int i = 0; i < 4; ++i) events.push_back(noteEvent(i * 48, 60, 48));
+  events.push_back(controlEvent(0, 0xD8, 30, 0));  // FF7 fine tuning; FF4 vibrato; FF6 octave down
+  const Sequence seq = makeSong(events);
+  const auto annotations = akseq::view::scoreAnnotations(seq, 0, true);
+  std::size_t vibratoMarks = 0;
+  for (const ScoreAnnotation& a : annotations) {
+    if (a.nameKey != nullptr && std::string(a.nameKey) == "effect.kind.vibrato") ++vibratoMarks;
+  }
+  check(vibratoMarks == 0, "a bare $D8 does not become a vibrato mark (opcodes never pick the symbol)");
+}
+
+void checkSystemStateSaysWhenMeterIsAssumed() {
+  const Sequence seq = makeSong(quarterScale());
+  const auto state = akseq::view::scoreSystemStateAnnotations(seq);
+  const auto assumed = std::find_if(state.begin(), state.end(), [](const ScoreAnnotation& a) {
+    return a.nameKey != nullptr && std::string(a.nameKey) == "score.state.meter.assumed";
+  });
+  check(assumed != state.end(), "the header block reports an assumed meter");
+  check(assumed != state.end() && assumed->law == akseq::edit::NodeLaw::Unmeasured,
+        "the assumed meter is marked unmeasured, not presented as fact");
+}
+
+// ---- 8. no-note guard ------------------------------------------------------------------------
+void checkEmptySongIsNotACrash() {
+  Sequence seq;
+  seq.ppqn = 48;
+  const ScoreLayout layout = akseq::view::buildScoreLayout(seq, ScoreOptions{});
+  check(layout.systems.empty(), "an empty sequence produces no systems");
+  check(!layout.diagnostics.empty(), "an empty sequence says why there is no page");
+}
+
+}  // namespace
+
+int main() {
+  std::printf("score layout checks (docs/149)\n");
+  checkQuarterScale();
+  checkLongNoteIsTied();
+  checkCrossBarTie();
+  checkRestsFillGaps();
+  checkEighthBeams();
+  checkDeclaredMeter();
+  checkInstrumentGrouping();
+  checkAutoClefAndGrand();
+  checkVibratoAnnotation();
+  checkOpcodeDoesNotDecideSymbol();
+  checkSystemStateSaysWhenMeterIsAssumed();
+  checkEmptySongIsNotACrash();
+  std::printf("%d check(s), %d failure(s)\n", g_checks, g_failures);
+  return g_failures == 0 ? 0 : 1;
+}

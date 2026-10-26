@@ -222,6 +222,12 @@ set(AKSEQ_UI_SOURCES
   help_dialogs.cpp
   piano_roll_view.h
   piano_roll_view.cpp
+  # THE SCORE (SHEET MUSIC) TAB (docs/149): the page painter, and the music-font glyph helper. The layout and
+  # every musical/effect fact come from core (`view/score.h`, `view/score_effects.h`); this is the paint layer.
+  score_view.h
+  score_view.cpp
+  score_glyphs.h
+  score_glyphs.cpp
   # THE SELF-UPDATER'S UI HALF (docs/146): the release check's dialog, its download/progress page and the
   # "restart to install" hand-off. The install logic itself is Qt-free in core/update, because the swapper runs
   # before any QApplication exists.

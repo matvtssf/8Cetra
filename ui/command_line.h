@@ -63,6 +63,14 @@ struct CommandLineOptions {
   QCommandLineOption shotDialogOption{QStringLiteral("uninitialised")};
   QCommandLineOption trackOption{QStringLiteral("uninitialised")};
   QCommandLineOption railOption{QStringLiteral("uninitialised")};
+  // THE SCORE TAB'S HEADLESS REPORT (docs/149): prints the page's own layout facts (systems, staves, notes,
+  // rests, annotations, meter state) for the loaded song and exits. A page can look plausible in a screenshot
+  // and still have dropped a note; this is the number side of that check.
+  QCommandLineOption scoreReportOption{QStringLiteral("uninitialised")};
+  // The Score header bar's two choices, for a headless screenshot/check: grouping 0/1/2 and the part list's
+  // data value (-1 = all). Without these the part chooser could only be exercised by a mouse.
+  QCommandLineOption scoreGroupOption{QStringLiteral("uninitialised")};
+  QCommandLineOption scorePartOption{QStringLiteral("uninitialised")};
   QCommandLineOption rackTabOption{QStringLiteral("uninitialised")};
   // THE TRACKER'S CHORD EXPANSION, for a before/after screenshot: the collapsed grid and the expanded one
   // differ only in what the cells say, which a single still cannot show.

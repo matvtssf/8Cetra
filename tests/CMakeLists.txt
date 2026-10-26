@@ -152,6 +152,12 @@ target_link_libraries(edit_shift PRIVATE akseq_core)
 add_executable(song_layout song_layout.cpp)
 target_link_libraries(song_layout PRIVATE akseq_core)
 
+# THE SCORE (SHEET MUSIC) LAYOUT (docs/149). Fixture-free: the engraver is pure arithmetic over a Sequence
+# (bars, ties, beams, rests, clefs, groupings and the canonical effect annotations), so its invariants must be
+# provable without a song file and on any machine - the same argument the arrangement layout test makes.
+add_executable(score_layout score_layout.cpp)
+target_link_libraries(score_layout PRIVATE akseq_core)
+
 # Localization catalog coverage (docs/07). Fixture-free: it reads the source-of-truth catalogs and
 # the generated table and compares them, so it runs on any machine. It is the gate that makes
 # "Japanese is complete" a requirement rather than an intention - docs/07 7.2 says a missing
@@ -722,7 +728,7 @@ target_link_libraries(instrument_names PRIVATE akseq_core)
 target_compile_options(instrument_names PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
 add_test(NAME instrument_names COMMAND instrument_names)
 
-foreach(tgt psf_robustness unit_checks akao_encode edit_undo edit_shift song_layout loc_catalog encoding settings)
+foreach(tgt psf_robustness unit_checks akao_encode edit_undo edit_shift song_layout score_layout loc_catalog encoding settings)
   if(MSVC)
     target_compile_options(${tgt} PRIVATE /W4 /permissive-)
   else()
@@ -737,6 +743,7 @@ add_test(NAME unit_known_answers COMMAND unit_checks)
 add_test(NAME edit_undo COMMAND edit_undo)
 add_test(NAME edit_shift COMMAND edit_shift)
 add_test(NAME song_layout COMMAND song_layout)
+add_test(NAME score_layout COMMAND score_layout)
 add_test(NAME loc_catalog COMMAND loc_catalog)
 add_test(NAME encoding COMMAND encoding)
 add_test(NAME settings COMMAND settings)

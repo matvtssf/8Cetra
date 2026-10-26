@@ -21,6 +21,7 @@
 #include "song_list_pane.h"
 #include "song_panel.h"
 #include "piano_roll_view.h"
+#include "score_view.h"
 #include "snap_grid.h"
 #include "timeline_scale.h"
 #include "playback.h"
@@ -414,6 +415,16 @@ class MainWindow : public QMainWindow {
 
   // A printable dump of the region geometry, for diagnosing layout without reading a screenshot.
   [[nodiscard]] std::vector<std::string> geometryReport() const;
+  // The Score tab's printable facts (docs/149): systems, staves, notes, rests, annotations, meter state.
+  // Exists so the sheet-music page is checkable from a headless run and not only by looking at a screenshot.
+  [[nodiscard]] std::string scoreReport() const;
+  // The 128 program names the Score page labels its staves with, from the loaded bank's own vocabulary (the
+  // user's 2026-10-26 report: the page said "Program 46" where it should say "horn"). Const because it only
+  // reads the Player's bank and the instrument model.
+  [[nodiscard]] std::vector<std::string> scoreProgramNames() const;
+  // The Score header bar, drivable without a mouse for a screenshot/check.
+  void setScoreGroupingForCheck(int grouping);
+  void setScorePartForCheck(int partIndex);
   // The transport's own state: position, tempo, loop and the audio device's status. Printed rather
   // than eyeballed, so "is it actually playing" is a fact and not a look at a playhead.
   [[nodiscard]] std::vector<std::string> transportReport() const;
@@ -1468,6 +1479,10 @@ class MainWindow : public QMainWindow {
   // are kept in `documentBytes_` and only re-described when the load changes them.
   HexPane* hex_ = nullptr;
   class TrackerView* trackerView_ = nullptr;
+  // THE SCORE (SHEET MUSIC) TAB (docs/149). Inserted ABOVE the Sequencer tab at the user's instruction
+  // (2026-10-26), so the rail order is SongList, Info | Instruments, Samples | Score, Sequencer, Tracker, MML.
+  // The view owns pixels; the model, the engraving and every effect annotation are core's.
+  ScoreView* score_ = nullptr;
   // The documents currently offered, in selector order, and the same documents' stable ids (the pane's rows
   // carry their labels; the check needs to know which row is which kind).
   std::vector<HexPane::Source> hexSources_;
@@ -1614,10 +1629,13 @@ class MainWindow : public QMainWindow {
   void applySnapGrid();
   // (No `sidebarBody_`: the per-tab content column is gone along with the fixed left column. The rail
   // swaps tabs and the stack swaps panes, which is all the old column did.)
-  int trackerTabIndex_ = 5;  // the rail's Tracker entry
-  int mmlTabIndex_ = 6;  // the rail's MML entry. The order is the user's 2026-10-24 grouping:
-                         // SongList=0, Info=1 | Instruments=2, Samples=3 | Sequencer=4, Tracker=5, MML=6
-                         // (the two bars are layout-only -- `kRailSeparatorAfter` -- and take no index)
+  int scoreTabIndex_ = 4;  // the rail's Score entry (inserted above Sequencer, 2026-10-26)
+  int trackerTabIndex_ = 6;  // the rail's Tracker entry
+  int mmlTabIndex_ = 7;      // the rail's MML entry. The order is the user's 2026-10-24 grouping, with the
+                             // Score tab inserted above the Sequencer on 2026-10-26:
+                             // SongList=0, Info=1 | Instruments=2, Samples=3 | Score=4, Sequencer=5,
+                             // Tracker=6, MML=7 (the two bars are layout-only -- `kRailSeparatorAfter` -- and
+                             // take no index)
   QString songPath_;
   // THE FOLDER ROW A `.spc` SONG WAS OPENED FROM. `songPath_` is a DISPLAY string for every SNES import
   // ("[source] title", the shape the FF4/FF5 routes write so the title bar and Song Info show a name), which
@@ -1626,7 +1644,8 @@ class MainWindow : public QMainWindow {
   // that row selected instead of silently dropping the marker.
   QString songFolderFilePath_;
   std::filesystem::path songFolder_;
-  int railIndex_ = 4;  // Sequencer tab is default (SongList=0, Info=1 | Instruments=2, Samples=3 | Sequencer=4, Tracker=5, MML=6)
+  int railIndex_ = 5;  // Sequencer tab is default (SongList=0, Info=1 | Instruments=2, Samples=3 |
+                       // Score=4, Sequencer=5, Tracker=6, MML=7)
   int snapMode_ = 0;
   // THE SESSION'S HARDWARE PROFILE VIEW (the user, 2026-10-22): set when a song's SOURCE names one
   // (an FFX/PS2 import carries kPs2Profile — it plays on 48 voices/2 MB, not on the export target's

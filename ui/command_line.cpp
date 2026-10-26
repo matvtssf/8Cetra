@@ -300,9 +300,23 @@ void registerOptions(QCommandLineParser& parser, CommandLineOptions& opts) {
   parser.addOption(opts.trackOption);
   opts.railOption = QCommandLineOption(QStringLiteral("rail"),
                                 QStringLiteral("Select a 1-based rail tab (1 Song List, 2 Info, 3 Instruments, "
-                                               "4 Samples, 5 Sequencer, 6 Tracker, 7 MML)."),
+                                               "4 Samples, 5 Score, 6 Sequencer, 7 Tracker, 8 MML)."),
                                 QStringLiteral("n"));
   parser.addOption(opts.railOption);
+  opts.scoreReportOption = QCommandLineOption(
+      QStringLiteral("score-report"),
+      QStringLiteral("Print the Score tab's layout facts for the loaded song and exit."));
+  parser.addOption(opts.scoreReportOption);
+  opts.scoreGroupOption = QCommandLineOption(
+      QStringLiteral("score-group"),
+      QStringLiteral("Score tab Group by: 0 Channel, 1 Instrument, 2 Part (for a screenshot)."),
+      QStringLiteral("n"));
+  parser.addOption(opts.scoreGroupOption);
+  opts.scorePartOption = QCommandLineOption(
+      QStringLiteral("score-part"),
+      QStringLiteral("Score tab Show choice: -1 all, otherwise the part index (for a screenshot)."),
+      QStringLiteral("n"));
+  parser.addOption(opts.scorePartOption);
   opts.rackTabOption = QCommandLineOption(
       QStringLiteral("rack-tab"),
       QStringLiteral("Select a 0-based effect rack tab (0 Main, 1..N inserted effects)."),

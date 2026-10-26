@@ -1,6 +1,12 @@
 # 149 — The Score view: sheet music for a game sequence, and where the effects go
 
-**Status: PLAN — not implemented.** Written 2026-10-26 in answer to:
+**Status: PHASE 1–3 IMPLEMENTED (2026-10-26) — see §11 for what shipped, what the first look changed, and
+what is still open.** The plan below is kept as written; §11 is the execution record.
+
+> Added 2026-10-26 after the first look: the tab sits **above the Sequencer** (user instruction), the header
+> bar's `Show` chooser filters to ONE channel/instrument (user request), staves are labelled with the bank's
+> **instrument names** (user request), and the playhead's music→model mapping was rebuilt after it lagged
+> behind loops (user report). Written 2026-10-26 in answer to:
 
 > "If you were to build a view for sheet music into this app, how would you do so? and how would you
 > represent the many effects in many games used on that sheet? … we would need to show all notes, the clef,
@@ -680,3 +686,61 @@ Two things worth the user's opinion before Phase 1, because they change the shap
    should be pulled from Phase 5 into Phase 2.
 
 Neither blocks the work: the plan starts with the page, and export is additive.
+
+---
+
+## 11. Execution record — phase 1–3, 2026-10-26
+
+### 11.1 What shipped
+
+- **The tab, above the Sequencer** (the user: "insert the tab on the side bar above the sequencer view tab").
+  Rail order is now SongList, Info | Instruments, Samples | **Score**, Sequencer, Tracker, MML. The tracker and
+  MML indices moved with it (`ui/shell.h` constants, `onRailChanged`, `--rail` help).
+- **Core, Qt-free**: `core/include/akseq/view/score.h` + `src/view/score.cpp` (measures/meter, rhythm spelling
+  with dotted values and triplets, bar-line ties, rests incl. whole-measure, chords, two voices, beaming,
+  accidentals with within-measure suppression, clefs incl. bass and percussion, grand staff, systems/page,
+  drum row mapping, loops and tempo marks); `core/include/akseq/view/score_effects.h` + `.cpp` (the canonical
+  effect → annotation projection: vibrato/tremolo spans, dynamics + hairpins from the volume lane, pan,
+  echo/reverb send, ADSR, noise, PMOD, crossfade, sustain; song-level tempo/meter/echo state; loop marks;
+  every annotation carries the `NodeLaw` badge and a driver citation).
+- **The Qt page**: `ui/score_view.{h,cpp}` (painted page, clefs/rests/accidentals via the system music font with a
+  painted fallback, noteheads/stems/beams/ties/slurs/gliss geometry, dynamics/hairpins, effect strip, header
+  block, legend, playhead + bar tint, note audition, seek, zoom) and `ui/score_glyphs.{h,cpp}`.
+- **The header bar**: `Group by` (Channel / Instrument / Part), **`Show`** (All or one part), `Clef`, `Effects`,
+  zoom. The `Show` list is built from the whole grouping, so choosing one part does not lose the others.
+- **Instrument names**: the shell pushes the loaded bank's 128 program names (`scoreProgramNames()`), so a staff
+  says "gSTR"/"resonantnoise" instead of "Program 46".
+- **Headless evidence**: `tests/score_layout.cpp` (47 checks: bar contents, tie splits, beams, meter honesty,
+  groupings, — `$D8` never becomes a vibrato mark), `--score-report`, `--score-group` / `--score-part` for
+  screenshots, and the `--rail 5` + screenshot route. `ctest` 187/187 including the new test; `ui-strings`
+  261/261 in en and ja; `--selftest-ui` PASS.
+
+### 11.2 What the first look changed (the user's 2026-10-26 feedback)
+
+1. **The playhead fought the page.** The follow rule tested "does the whole system fit the viewport"; a
+   full-score system is taller than the viewport, so it was true every tick and the page snapped back to the
+   system's top while the user read the lower staves. It now follows **once per system** and only when that
+   system's top is off screen; the current bar is tinted so the line can be found on a full page.
+2. **The playhead lagged by a loop.** The first mapping returned the model tick of the last event at or before
+   the music tick; Opening's first note lasts thousands of ticks, so tick 292 drew at notated tick ~100. The
+   mapping is now piecewise linear (the two clocks run 1:1 between decoded events), and it uses ONE reference
+   track — the one whose expansion is closest to 1:1 — instead of mixing tracks with different loop counts.
+3. **One channel/instrument at a time.** `Show` chooser added; the page then builds only that part (shorter
+   page, no other channel's loop bars: loop marks are filtered by the visible parts' track masks).
+4. **Real instrument names** (see above).
+
+### 11.3 Still open (named, not hidden)
+
+- The full symbol triage appendix (§4) is not written out yet; the registry/status model exists but only the
+  drawn symbols have rows.
+- The effect **inspector** (click a chip → byte/physical value/citation) is not built; the annotation carries
+  the data already, so it is a modal plus a hit test.
+- Hairpins/ornaments and beam secondary levels are approximations worth a second look; the guitar/percussion
+  notehead map is a centred row list, not the source's own kit rows.
+- `autoKey` is off by default and has a simple estimator; a key signature is therefore not printed on most
+  pages (the honest default, but the toggle is unexercised).
+- Repeat marks are per track; nested loops currently draw all matching pairs, which can read as several repeats
+  at one bar in a dense song.
+- Editing on the page is deliberately still out of scope.
+
+

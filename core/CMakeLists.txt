@@ -46,6 +46,11 @@ set(AKSEQ_CORE_SOURCES
   src/emu/machine.cpp
   src/view/piano_roll.cpp
   src/view/song_layout.cpp
+  # THE SCORE (sheet music) LAYOUT AND THE CANONICAL EFFECT -> PAGE PROJECTION (docs/149). Qt-free, so the
+  # engraver's musical facts can be asserted headlessly: measures, ties, beams, rests, clefs, systems, and
+  # the three-register effect annotations the page draws. The Qt view only paints them.
+  src/view/score.cpp
+  src/view/score_effects.cpp
   src/edit/song_edit.cpp
   src/edit/undo.cpp
   src/edit/loop_regions.cpp
