@@ -733,16 +733,31 @@ Neither blocks the work: the plan starts with the page, and export is additive.
 
 - The full symbol triage appendix (§4) is not written out yet; the registry/status model exists but only the
   drawn symbols have rows.
-- A key signature is not DRAWN yet: the estimator is implemented and tested, but the page has no
-  `Key: none/auto` control and no key-signature glyph run at the system start (the honest default is "no key,
-  accidentals per note", which is what every page currently shows).
 - Hairpins/ornaments and beam secondary levels are approximations worth a second look; the percussion notehead
   map is a centred row list, not the source's own kit rows.
 - Repeat marks are per track; nested loops currently draw all matching pairs, which can read as several repeats
   at one bar in a dense song.
 - Editing on the page is deliberately still out of scope.
+- The key estimator is a simple key-profile score (tonic + fifth weighted); it can choose the relative major on
+  an evenly balanced scale, which is why the control is opt-in and off by default.
 
-### 11.4 Follow-up round (same day, after the first user report)
+### 11.4 Key signatures (same day)
+
+The last "clef and key handling" gap: the header bar now has a **Key** control (`None` default, `Auto`). With
+Auto, the core's estimator (`keySignatureForHistogram`) computes the fifths per part and the page draws the
+standard run of sharps/flats at every system start. The start-of-system furniture (clef, key, metre) was moved
+into the label gutter and the gutter widened (168 -> 220 px) because bar 1's notes were previously drawn on top
+of the clef and metre - visible in the early screenshots.
+
+Evidence: `score_layout` is now **58 checks** including a G-major part producing a one-sharp signature and the
+default producing none; screenshot of `101 The Prelude` with Key Auto shows the single flat on every system.
+
+### 11.5 A note on the plan's status line
+
+The header says "PHASE 1-3 IMPLEMENTED"; the follow-up rounds above (11.4, 11.6) are part of that implementation
+record, not a new phase. The plan's phases 4-5 (full symbol appendix, export/print) remain.
+
+### 11.6 Follow-up round (same day, after the first user report)
 
 - **The effect inspector is in.** Clicking an effect-strip chip (or a direction mark, via the hit list) opens a
   modal with the canonical effect, its value in the model's unit, the driver byte and operands, the docs

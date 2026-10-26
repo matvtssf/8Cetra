@@ -4514,6 +4514,10 @@ void MainWindow::setScorePartForCheck(int partIndex) {
   if (score_ != nullptr) score_->setPartForCheck(partIndex);
 }
 
+void MainWindow::setScoreKeyForCheck(int keyMode) {
+  if (score_ != nullptr) score_->setKeyForCheck(keyMode);
+}
+
 std::string MainWindow::scoreReport() const {
   // Printable facts, not a mood: the numbers below are the same ones `tests/score_layout.cpp` asserts on a
   // synthetic song, here for whatever song is loaded. A headless run can therefore say whether the page was

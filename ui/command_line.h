@@ -71,6 +71,8 @@ struct CommandLineOptions {
   // data value (-1 = all). Without these the part chooser could only be exercised by a mouse.
   QCommandLineOption scoreGroupOption{QStringLiteral("uninitialised")};
   QCommandLineOption scorePartOption{QStringLiteral("uninitialised")};
+  // Score Key control: 0 none, 1 auto (estimated signature), for a screenshot.
+  QCommandLineOption scoreKeyOption{QStringLiteral("uninitialised")};
   QCommandLineOption rackTabOption{QStringLiteral("uninitialised")};
   // THE TRACKER'S CHORD EXPANSION, for a before/after screenshot: the collapsed grid and the expanded one
   // differ only in what the cells say, which a single still cannot show.

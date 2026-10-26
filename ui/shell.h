@@ -425,6 +425,7 @@ class MainWindow : public QMainWindow {
   // The Score header bar, drivable without a mouse for a screenshot/check.
   void setScoreGroupingForCheck(int grouping);
   void setScorePartForCheck(int partIndex);
+  void setScoreKeyForCheck(int keyMode);
   // The transport's own state: position, tempo, loop and the audio device's status. Printed rather
   // than eyeballed, so "is it actually playing" is a fact and not a look at a playhead.
   [[nodiscard]] std::vector<std::string> transportReport() const;

@@ -317,6 +317,11 @@ void registerOptions(QCommandLineParser& parser, CommandLineOptions& opts) {
       QStringLiteral("Score tab Show choice: -1 all, otherwise the part index (for a screenshot)."),
       QStringLiteral("n"));
   parser.addOption(opts.scorePartOption);
+  opts.scoreKeyOption = QCommandLineOption(
+      QStringLiteral("score-key"),
+      QStringLiteral("Score tab Key control: 0 none, 1 auto (for a screenshot)."),
+      QStringLiteral("n"));
+  parser.addOption(opts.scoreKeyOption);
   opts.rackTabOption = QCommandLineOption(
       QStringLiteral("rack-tab"),
       QStringLiteral("Select a 0-based effect rack tab (0 Main, 1..N inserted effects)."),

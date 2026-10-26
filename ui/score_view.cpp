@@ -271,6 +271,11 @@ class ScoreCanvas : public QAbstractScrollArea {
     options_.showEffects = show;
     rebuildLayout();
   }
+  void setAutoKey(bool autoKey) {
+    autoKey_ = autoKey;
+    options_.autoKey = autoKey;
+    rebuildLayout();
+  }
   void setProgramNames(std::vector<std::string> names) {
     programNames_ = std::move(names);
     options_.programNames = programNames_;
@@ -340,7 +345,8 @@ class ScoreCanvas : public QAbstractScrollArea {
       const auto& staff = layout_.systems.front().staves.front();
       out += " staff0=notes:" + std::to_string(staff.notes.size()) +
              " rests:" + std::to_string(staff.rests.size()) +
-             " topY:" + std::to_string(static_cast<int>(staff.topY));
+             " topY:" + std::to_string(static_cast<int>(staff.topY)) +
+             " key:" + std::to_string(staff.keySignature);
       if (!staff.notes.empty()) {
         out += " first=(x" + std::to_string(static_cast<int>(staff.notes.front().x)) + ",y" +
                std::to_string(static_cast<int>(staff.notes.front().y)) + ")";
@@ -504,10 +510,12 @@ class ScoreCanvas : public QAbstractScrollArea {
     const int available = std::max(viewport()->width() - 2 * kPageX, 320);
     options_.pageWidth = static_cast<double>(available);
     options_.title = title_.toStdString();
-    options_.autoKey = false;
+    options_.autoKey = autoKey_;
     options_.quantise = 16;
     options_.triplets = true;
-    options_.labelWidth = 168.0;
+    // THE START-OF-SYSTEM FURNITURE (clef, key signature, metre) lives in the label gutter, not over the first
+    // bar. That is why the gutter is wide: notes at bar 1 were previously drawn on top of the clef and metre.
+    options_.labelWidth = 220.0;
     options_.programNames = programNames_;
     options_.partFilter = partFilter_;
     layout_ = akseq::view::buildScoreLayout(*seq_, options_);
@@ -666,8 +674,8 @@ class ScoreCanvas : public QAbstractScrollArea {
       const double y = staff.topY + line * space;
       p.drawLine(QPointF(staff.left, y), QPointF(staff.right, y));
     }
-    // the clef
-    const QRectF clefBox(staff.left - 30.0, staff.topY - 0.9 * space, 24.0, 6.9 * space);
+    // the clef, in the gutter (left of the five lines, never on top of bar 1)
+    const QRectF clefBox(staff.left - 92.0, staff.topY - 0.9 * space, 24.0, 6.9 * space);
     if (!drawMusicGlyph(p, staff.clef == ScoreClef::Bass ? ScoreSymbol::BassClef
                                                         : staff.clef == ScoreClef::Percussion
                                                               ? ScoreSymbol::PercussionClef
@@ -675,13 +683,14 @@ class ScoreCanvas : public QAbstractScrollArea {
                         clefBox, theme_.textPrimary, theme_.uiFont(0))) {
       drawFallbackClef(p, staff, clefBox);
     }
-    // the metre, at the start of EVERY system (as printed music does)
+    drawKeySignature(p, staff);
+    // the metre, also in the gutter
     p.setPen(theme_.textPrimary);
     QFont meterFont = theme_.uiFont(2, true);
     p.setFont(meterFont);
-    p.drawText(QRectF(staff.left - 4.0, staff.topY, 34.0, 2.0 * space), Qt::AlignCenter,
+    p.drawText(QRectF(staff.left - 36.0, staff.topY, 28.0, 2.0 * space), Qt::AlignCenter,
                QString::number(layout_.beatsPerMeasure));
-    p.drawText(QRectF(staff.left - 4.0, staff.topY + 2.0 * space, 34.0, 2.0 * space), Qt::AlignCenter,
+    p.drawText(QRectF(staff.left - 36.0, staff.topY + 2.0 * space, 28.0, 2.0 * space), Qt::AlignCenter,
                QString::number(layout_.denominator));
     // bar lines, belonging to THIS system's bars: measure.x is a position inside a system, so the x range
     // alone cannot tell one system's bar 1 from another's.
@@ -712,6 +721,37 @@ class ScoreCanvas : public QAbstractScrollArea {
     p.drawText(box, Qt::AlignCenter, letter);
   }
 
+  // A KEY SIGNATURE, drawn at every system start. The format stores no key, so this only ever appears when the
+  // header's Key control is set to Auto and the estimator is confident (docs/149 §11.5). The accidentals follow
+  // the standard order of sharps/flats and sit on the staff degrees the clef makes correct.
+  void drawKeySignature(QPainter& p, const ScoreStaff& staff) {
+    const int fifths = staff.keySignature;
+    if (fifths == 0 || staff.percussion) return;
+    const double space = layout_.pixelsPerSpace;
+    const double bottomLine = staff.topY + 4.0 * space;
+    const bool bass = staff.clef == ScoreClef::Bass;
+    const int bottomStep = bass ? 18 : 30;
+    // The step (C0 = 0) each accidental occupies, in the order they are written: F C G D A E B for sharps and
+    // B E A D G C F for flats.
+    static const int kTrebleSharp[7] = {38, 35, 39, 36, 33, 37, 34};
+    static const int kTrebleFlat[7] = {34, 37, 33, 36, 32, 35, 31};
+    static const int kBassSharp[7] = {24, 21, 25, 22, 19, 23, 20};
+    static const int kBassFlat[7] = {27, 23, 26, 22, 18, 21, 17};
+    const int* steps = fifths > 0 ? (bass ? kBassSharp : kTrebleSharp)
+                                  : (bass ? kBassFlat : kTrebleFlat);
+    const int count = std::min(std::abs(fifths), 7);
+    for (int i = 0; i < count; ++i) {
+      const double y = bottomLine - static_cast<double>(steps[i] - bottomStep) * (space / 2.0);
+      const QRectF box(staff.left - 66.0 + i * 9.0, y - 1.25 * space, 9.0, 2.5 * space);
+      if (!drawMusicGlyph(p, fifths > 0 ? ScoreSymbol::AccidentalSharp : ScoreSymbol::AccidentalFlat, box,
+                          theme_.textPrimary, theme_.uiFont(0))) {
+        p.setPen(theme_.textPrimary);
+        p.setFont(theme_.uiFont(-1, true));
+        p.drawText(box, Qt::AlignCenter, fifths > 0 ? QStringLiteral("#") : QStringLiteral("b"));
+      }
+    }
+  }
+
   void drawSystem(QPainter& p, const ScoreSystem& system) {
     // The system's staves; one part label per part (a grand staff has two staves with the same partIndex).
     int lastPart = -1;
@@ -734,12 +774,12 @@ class ScoreCanvas : public QAbstractScrollArea {
     const double space = layout_.pixelsPerSpace;
     p.setPen(theme_.textPrimary);
     p.setFont(theme_.uiFont(0, true));
-    p.drawText(QRectF(16.0, staff.topY - space, 130.0, 2.2 * space), Qt::AlignLeft | Qt::AlignVCenter,
+    p.drawText(QRectF(16.0, staff.topY - space, 106.0, 2.2 * space), Qt::AlignLeft | Qt::AlignVCenter,
                QString::fromStdString(staff.label));
     if (!staff.instrument.empty() && staff.instrument != staff.label) {
       p.setPen(theme_.textDim);
       p.setFont(theme_.uiFont(-1));
-      p.drawText(QRectF(16.0, staff.topY + 1.2 * space, 140.0, 2.0 * space),
+      p.drawText(QRectF(16.0, staff.topY + 1.2 * space, 112.0, 2.0 * space),
                  Qt::AlignLeft | Qt::AlignVCenter, QString::fromStdString(staff.instrument));
     }
     (void)staffIndexInSystem;
@@ -1170,6 +1210,7 @@ class ScoreCanvas : public QAbstractScrollArea {
   ScoreLayout layout_;
   std::vector<std::string> programNames_;
   int partFilter_ = -1;
+  bool autoKey_ = false;
   int followedSystem_ = -1;
   std::int32_t playheadMusicTick_ = 0;
   std::int32_t playheadModelTick_ = 0;
@@ -1220,6 +1261,11 @@ ScoreView::ScoreView(const Theme& theme, QWidget* parent) : QWidget(parent), the
   clef_->addItem(QString(), 1);
   clef_->addItem(QString(), 2);
   clef_->addItem(QString(), 3);
+  keyLabel_ = new QLabel(bar);
+  key_ = new QComboBox(bar);
+  key_->setObjectName(QStringLiteral("scoreKey"));
+  key_->addItem(QString(), 0);
+  key_->addItem(QString(), 1);
   effects_ = new QCheckBox(bar);
   effects_->setObjectName(QStringLiteral("scoreEffects"));
   effects_->setChecked(true);
@@ -1238,6 +1284,9 @@ ScoreView::ScoreView(const Theme& theme, QWidget* parent) : QWidget(parent), the
   row->addSpacing(metrics::kPad);
   row->addWidget(clefLabel_);
   row->addWidget(clef_);
+  row->addSpacing(metrics::kPadSmall);
+  row->addWidget(keyLabel_);
+  row->addWidget(key_);
   row->addSpacing(metrics::kPad);
   row->addWidget(effects_);
   row->addStretch(1);
@@ -1276,6 +1325,9 @@ ScoreView::ScoreView(const Theme& theme, QWidget* parent) : QWidget(parent), the
                            : index == 2 ? ScoreClefPolicy::Bass
                            : index == 3 ? ScoreClefPolicy::Grand
                                         : ScoreClefPolicy::Auto);
+  });
+  connect(key_, &QComboBox::currentIndexChanged, this, [this](int index) {
+    canvas_->setAutoKey(index == 1);
   });
   connect(effects_, &QCheckBox::toggled, this, [this](bool on) { canvas_->setShowEffects(on); });
   connect(zoomOut_, &QToolButton::clicked, this, [this]() { canvas_->zoomBy(1.0 / 1.12); });
@@ -1317,6 +1369,10 @@ void ScoreView::setPartForCheck(int partIndex) {
   if (item >= 0) part_->setCurrentIndex(item);
 }
 
+void ScoreView::setKeyForCheck(int keyMode) {
+  key_->setCurrentIndex(std::clamp(keyMode, 0, 1));
+}
+
 void ScoreView::setTheme(const Theme& theme) {
   theme_ = theme;
   canvas_->setTheme(theme);
@@ -1335,6 +1391,9 @@ void ScoreView::retranslate() {
   clef_->setItemText(1, qword("score.clef.treble"));
   clef_->setItemText(2, qword("score.clef.bass"));
   clef_->setItemText(3, qword("score.clef.grand"));
+  keyLabel_->setText(qword("score.key"));
+  key_->setItemText(0, qword("score.key.none"));
+  key_->setItemText(1, qword("score.key.auto"));
   effects_->setText(qword("score.effects"));
   zoomOut_->setToolTip(qword("score.zoom.out"));
   zoomIn_->setToolTip(qword("score.zoom.in"));

@@ -266,6 +266,7 @@ int main(int argc, char** argv) {
                         parser.isSet(opts.scoreReportOption) ||
                         parser.isSet(opts.scoreGroupOption) ||
                         parser.isSet(opts.scorePartOption) ||
+                        parser.isSet(opts.scoreKeyOption) ||
                         parser.isSet(opts.snesEffectsOption);
   window.setSuppressModals(checkRun);
 
@@ -629,6 +630,11 @@ int main(int argc, char** argv) {
     bool ok = false;
     const int n = parser.value(opts.scorePartOption).toInt(&ok);
     if (ok) QTimer::singleShot(1000, [&window, n]() { window.setScorePartForCheck(n); });
+  }
+  if (parser.isSet(opts.scoreKeyOption)) {
+    bool ok = false;
+    const int n = parser.value(opts.scoreKeyOption).toInt(&ok);
+    if (ok) QTimer::singleShot(1150, [&window, n]() { window.setScoreKeyForCheck(n); });
   }
   if (parser.isSet(opts.rackTabOption)) {
     bool ok = false;

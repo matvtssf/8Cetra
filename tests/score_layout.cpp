@@ -329,6 +329,29 @@ void checkSystemStateSaysWhenMeterIsAssumed() {
         "the assumed meter is marked unmeasured, not presented as fact");
 }
 
+void checkAutoKeySignatureOnLayout() {
+  // A G-major figure: G, A, B, C, D, E, F#, G (G weighted twice). The estimator should choose one sharp, and
+  // the layout must carry that on the staff so the painter has something to draw.
+  const int keys[] = {67, 69, 71, 72, 74, 76, 78, 79, 67};
+  std::vector<Event> events;
+  for (int i = 0; i < 9; ++i) events.push_back(noteEvent(i * 48, keys[i], 48));
+  Sequence seq = makeSong(events, true);
+  ScoreOptions options;
+  options.autoKey = true;
+  const ScoreLayout layout = akseq::view::buildScoreLayout(seq, options);
+  const auto* staff = topStaff(layout);
+  check(staff != nullptr, "the auto-key song has a staff");
+  if (staff == nullptr) return;
+  check(staff->keySignature == 1, "a G-major part gets a one-sharp key signature");
+
+  ScoreOptions noKey;
+  noKey.autoKey = false;
+  const ScoreLayout plain = akseq::view::buildScoreLayout(seq, noKey);
+  const auto* plainStaff = topStaff(plain);
+  check(plainStaff != nullptr && plainStaff->keySignature == 0,
+        "the default draws no key signature (the format stores no key)");
+}
+
 // ---- 8. instrument changes and key estimation ------------------------------------------------
 void checkProgramChangeDirection() {
   Sequence seq;
@@ -423,6 +446,7 @@ int main() {
   checkSystemStateSaysWhenMeterIsAssumed();
   checkProgramChangeDirection();
   checkKeySignatureEstimator();
+  checkAutoKeySignatureOnLayout();
   checkEmptySongIsNotACrash();
   std::printf("%d check(s), %d failure(s)\n", g_checks, g_failures);
   return g_failures == 0 ? 0 : 1;

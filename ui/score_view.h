@@ -49,9 +49,10 @@ class ScoreView : public QWidget {
   void setPlayheadTick(std::int32_t musicTick);
   void setTheme(const Theme& theme);
   // Drive the header bar without a mouse, for a headless screenshot/check: 0 Channel, 1 Instrument, 2 Part;
-  // partIndex is the chooser's data value (-1 every part).
+  // partIndex is the chooser's data value (-1 every part); key 0 none, 1 auto.
   void setGroupingForCheck(int grouping);
   void setPartForCheck(int partIndex);
+  void setKeyForCheck(int keyMode);
   // Re-resolve every word this page owns after a runtime language switch (docs/21).
   void retranslate();
   // Printable facts for a headless check: systems, staves, notes, rests, annotations, meter state.
@@ -78,6 +79,9 @@ class ScoreView : public QWidget {
   // Channel or Instrument chosen, pick WHICH one and the page shows only that one.
   QComboBox* part_ = nullptr;
   QLabel* partLabel_ = nullptr;
+  // THE KEY CONTROL. None is the honest default (the format stores no key); Auto draws the estimated signature.
+  QComboBox* key_ = nullptr;
+  QLabel* keyLabel_ = nullptr;
   QCheckBox* effects_ = nullptr;
   QLabel* titleLabel_ = nullptr;
   QLabel* groupLabel_ = nullptr;
