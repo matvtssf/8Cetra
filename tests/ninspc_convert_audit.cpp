@@ -808,6 +808,78 @@ void auditVolumeFades(const std::string& romA2) {
 }
 
 // ---------------------------------------------------------------------------------------------
+// 10. SUPER MARIO WORLD PERCUSSION — the user's "Star Road's hi-hat plays the glockenspiel".
+//     SMW's driver indexes a 6-byte drum-record table (not the 5-byte melodic rows); the record
+//     SRCN/ADSR are the drums. The hardware capture of Star Road's drum voice (Mesen, per-frame
+//     S-DSP registers, scratch/nspc_audit2/diag/starrow_dsp.jsonl) shows exactly these records:
+//     slot 1 -> SRCN 6 / ADSR $0E,$6A, gain $40; slot 2 -> SRCN 6 / $8C,$E0, gain $70.
+// ---------------------------------------------------------------------------------------------
+void auditSmwPercussion(const std::string& smwDir) {
+    std::printf("\n[10] SMW PERCUSSION — the drum records, not the melodic rows\n");
+    Loaded star;
+    std::string error;
+    if (!loadSong(smwDir + "/09 Star Road.spc", false, 0, &star, &error)) {
+        std::printf("  info Star Road fixture unavailable (%s)\n", error.c_str());
+        return;
+    }
+    check(star.song.probe.percussionRecordAram == 0x5FA5,
+          "the driver's percussion pointer names the drum-record table ($" +
+              [](std::uint32_t v) {
+                  char hex[8];
+                  std::snprintf(hex, sizeof(hex), "%04X", v);
+                  return std::string(hex);
+              }(star.song.probe.percussionRecordAram) +
+              "; the 6-byte records start there)");
+    check(star.song.probe.dirEntryCount == 20, "the DIR's own entry count is 20 (" +
+                                                   std::to_string(star.song.probe.dirEntryCount) +
+                                                   ")");
+    // THE MELODIC TABLE IS 19 ROWS; the rows past it are the record bytes and must be holes, not
+    // invented instruments (their "SRCNs" looked legal, which is how they became wrong samples).
+    check(!star.song.instruments[18].hole && star.song.instruments[19].hole &&
+              star.song.instruments[20].hole,
+          "the melodic table stops at 19 rows; the record bytes are holes (room 18 valid, 19/20 "
+          "holes)");
+    check(star.song.percussionRecords.size() == 10,
+          "ten drum slots are considered (" + std::to_string(star.song.percussionRecords.size()) +
+              ")");
+    const auto& rec1 = star.song.percussionRecords[1];
+    const auto& rec2 = star.song.percussionRecords[2];
+    const auto attrs = [](const akseq::codec::snes::NinSpcSong::PercussionRecord& r) {
+        char text[64];
+        std::snprintf(text, sizeof(text), "SRCN %u ADSR %02X/%02X gain %02X", r.srcn, r.adsr1,
+                      r.adsr2, r.gain);
+        return std::string(text);
+    };
+    check(rec1.valid && rec1.srcn == 6 && rec1.adsr1 == 0x0E && rec1.adsr2 == 0x6A &&
+              rec1.gain == 0x40,
+          "slot 1's record is the hardware's hi-hat (" + attrs(rec1) +
+              "; Mesen voice 3 shows exactly $06/$0E/$6A/$40)");
+    check(rec2.valid && rec2.srcn == 6 && rec2.adsr1 == 0x8C && rec2.adsr2 == 0xE0 &&
+              rec2.gain == 0x70,
+          "slot 2's record is the hardware's other hi-hat (" + attrs(rec2) +
+              "; Mesen voice 3 shows $06/$8C/$E0/$70)");
+    check(!star.song.percussionRecords[9].valid,
+          "slot 9 has no record (the table ends with $FF padding), so it stays unplayable");
+    // THE BANK: nine drum rows, one per valid record — and the bridge's drum notes resolve to them.
+    std::size_t drumRows = 0;
+    for (const auto& name : star.bank->articulationNames) {
+        if (name.rfind("Drum ", 0) == 0) ++drumRows;
+    }
+    check(drumRows == 9, "the bank carries nine drum rows, one per valid record (" +
+                             std::to_string(drumRows) + ")");
+    check(hasTally(star, "percussion note(s) mapped to kit programs"),
+          "the bridge reports the drum kit programs it emitted");
+    // THE SECOND FIXTURE SHARES THE SAME TABLE (resident upload): a regression to a per-song
+    // hardcoded base would show up here.
+    Loaded vanilla;
+    if (loadSong(smwDir + "/05 Vanilla Dome.spc", false, 0, &vanilla, &error)) {
+        check(vanilla.song.probe.percussionRecordAram == 0x5FA5 &&
+                  vanilla.song.percussionRecords.size() == star.song.percussionRecords.size(),
+              "Vanilla Dome finds the same resident drum-record table");
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
 // The media: one song from each audited route + the sound-effect template.
 // ---------------------------------------------------------------------------------------------
 void auditSongs() {
@@ -841,6 +913,7 @@ void auditSongs() {
     auditActrPercussionBase(romA1, std::string(AKSEQ_ACTRAISER_DIR) + "/1/01 Opening.spc");
     auditVolume(romA1, romSmw);
     auditVolumeFades(std::string(AKSEQ_ACTRAISER_DIR) + "/2/ActRaiser 2 (USA).sfc");
+    auditSmwPercussion(AKSEQ_SMW_DIR);
     auditTempo(opening, smw);
     auditSfxTempo(romA1);
     auditLoop(opening, smw);

@@ -3122,8 +3122,12 @@ std::shared_ptr<const AkaoBank> buildNinSpcBankForImport(std::span<const std::ui
         const unsigned rate = gain & 0x1f;
         double targetMs = ff4GainDecayToSilenceMs(rate);
         if (!std::isfinite(targetMs)) {
-          // Rate 0 is a HOLD; the ADSR's own hold is decay 0 + sustain level 7.
-          adsr1 = 0x00;
+          // Rate 0 is a HOLD at full level. THE ATTACK MUST STILL BE INSTANT: `adsr1 = 0x00` is
+          // ADSR mode with attack rate 0, which the S-DSP plays as a seconds-long fade-IN — measured
+          // here as the SMW hi-hat rendering at peak 4/32767 (the drum records' gain bytes are $40
+          // and $70, both rate-0 GAIN modes). ADSR mode, attack F (instant), decay 0, sustain level
+          // 7 = hold, sustain rate 0: a constant full-level tone for the gate's life.
+          adsr1 = 0x8F;
           adsr2 = 0xE0;
         } else {
           int best = 1;
@@ -3180,24 +3184,55 @@ std::shared_ptr<const AkaoBank> buildNinSpcBankForImport(std::span<const std::ui
   // shares): $CA Standard, $D0 Earlier. Hardcoding the Standard byte looked SMW's drum slots up
   // against the wrong logicals.
   const int percussionByteBase = song.probe.percussionStatusMin;
-  for (std::size_t s = 0; s < song.slotToArticulation.size(); ++s) {
-    const int byte = percussionByteBase + static_cast<int>(s);
-    const int logical = byte < static_cast<int>(song.logicalForByte.size())
-                            ? song.logicalForByte[static_cast<std::size_t>(byte)]
-                            : -1;
-    if (logical < 0 || logical >= static_cast<int>(song.instruments.size())) continue;
-    maps->slotToArticulation[s] = static_cast<std::int32_t>(bank.articulations.size());
-    // THE DRIVER'S OWN PERCUSSION PITCH CLASS (2026-10-25 follow-up): the percussion path sets
-    // Y=$A4 and computes 0x24 (36) + transposes — NOT 60+slot. Standard's resolver adds the 12-slot
-    // BGM base on top (VGMTrans's `0x24 + logical - percussionBase` = 48+slot there; 36+slot for
-    // Earlier). Decoder and row must agree or the drum sounds a transposition away from its rate.
-    const int drumNaturalKey = (song.probe.profile == snes::NinSpcProfile::Earlier ? 36 : 48) +
-                               static_cast<int>(s);
-    if (!appendRow(song.instruments[static_cast<std::size_t>(logical)],
-                   "Drum " + std::to_string(s), /*naturalKey=*/drumNaturalKey)) {
-      maps->slotToArticulation[s] = -1;
+  const int drumNaturalKeyBase = song.probe.profile == snes::NinSpcProfile::Earlier ? 36 : 48;
+  if (!song.percussionRecords.empty()) {
+    // THE EARLIER DIALECT'S OWN DRUM RECORDS (2026-10-25 follow-up). SMW's driver indexes a 6-byte
+    // record table by the slot; those records carry the drum SRCN/ADSR/pitch. Resolving the slot
+    // against the 5-byte MELODIC rows (what this loop used to do for Earlier) put the hi-hat on the
+    // glockenspiel row and played percussive ADSR bytes as invented melodic instruments — the
+    // user's "Star Road's hi-hat plays the glockenspiel". The records are the real instruments:
+    // the hardware capture of Star Road's drum voice shows exactly record 1 (SRCN 6, ADSR
+    // $0E/$6A/$40) and record 2 (SRCN 6, $8C/$E0/$70) for slots 1 and 2.
+    for (std::size_t s = 0; s < song.slotToArticulation.size(); ++s) {
+      if (s >= song.percussionRecords.size() || !song.percussionRecords[s].valid) {
+        maps->slotToArticulation[s] = -1;  // the driver's record is not a real sample
+        continue;
+      }
+      const auto& record = song.percussionRecords[s];
+      snes::NinSpcSong::InstrSlot slot;
+      slot.srcn = record.srcn;
+      slot.adsr1 = record.adsr1;
+      slot.adsr2 = record.adsr2;
+      slot.gain = record.gain;
+      slot.pitchScale = record.pitchWord;  // 6-byte records carry the full 16-bit pitch word
+      slot.used = true;
+      maps->slotToArticulation[s] = static_cast<std::int32_t>(bank.articulations.size());
+      if (!appendRow(slot, "Drum " + std::to_string(s),
+                     /*naturalKey=*/drumNaturalKeyBase + static_cast<int>(s))) {
+        maps->slotToArticulation[s] = -1;
+      }
+      if (fatal) return nullptr;
     }
-    if (fatal) return nullptr;
+  } else {
+    for (std::size_t s = 0; s < song.slotToArticulation.size(); ++s) {
+      const int byte = percussionByteBase + static_cast<int>(s);
+      const int logical = byte < static_cast<int>(song.logicalForByte.size())
+                              ? song.logicalForByte[static_cast<std::size_t>(byte)]
+                              : -1;
+      if (logical < 0 || logical >= static_cast<int>(song.instruments.size())) continue;
+      maps->slotToArticulation[s] = static_cast<std::int32_t>(bank.articulations.size());
+      // THE DRIVER'S OWN PERCUSSION PITCH CLASS (2026-10-25 follow-up): the percussion path sets
+      // Y=$A4 and computes 0x24 (36) + transposes — NOT 60+slot. Standard's resolver adds the
+      // 12-slot BGM base on top (VGMTrans's `0x24 + logical - percussionBase` = 48+slot there;
+      // 36+slot for Earlier). Decoder and row must agree or the drum sounds a transposition away
+      // from its rate.
+      const int drumNaturalKey = drumNaturalKeyBase + static_cast<int>(s);
+      if (!appendRow(song.instruments[static_cast<std::size_t>(logical)],
+                     "Drum " + std::to_string(s), /*naturalKey=*/drumNaturalKey)) {
+        maps->slotToArticulation[s] = -1;
+      }
+      if (fatal) return nullptr;
+    }
   }
 
   bank.sampleSize = static_cast<std::uint32_t>(bank.samples.size());

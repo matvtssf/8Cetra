@@ -108,6 +108,16 @@ constexpr Pattern kPtnLoadInstrTableAddressSmw{
     "\x8d\x05\x8f\x00\x14\x8f\x00\x15\xcf\x7a\x14\xda\x14",
     "xxx??x??" "xx?x?", 13, "SMW instrument-table load"};
 
+// THE EARLIER DIALECT'S PERCUSSION RECORD POINTER (2026-10-25 follow-up): the driver's percussion
+// path sets the SAME dp $14/$15 pointer pair to a constant and indexes 6-byte records by slot.
+// SPC700 `MOV dp,#imm` is encoded imm-first (`8F imm dp`), so the pointer build is
+// `8F lo 14 8F hi 15` — the melodic instrument load above is the same shape with the table's own
+// address. The base is accepted only when it sits above the melodic table at a 5-byte integer
+// offset (the melodic rows are 5-byte slots) and its records name SRCNs inside the DIR.
+constexpr Pattern kPtnPercRecordPointerSmw{
+    "\x8f\x00\x14\x8f\x00\x15",
+    "x?xx?x", 6, "SMW percussion-record pointer"};
+
 // The Standard 27-entry vcmd length table (docs/132 §2.3); the classification gate.
 constexpr std::array<std::uint8_t, 27> kStandardVcmdLengthTable = {
     0x01, 0x01, 0x02, 0x03, 0x00, 0x01, 0x02, 0x01, 0x02, 0x01, 0x01, 0x03, 0x00, 0x01,
@@ -298,6 +308,24 @@ NinSpcProbe probeNinSpcSpc(std::span<const std::uint8_t> aram) {
             aram[static_cast<std::size_t>(load) + 3] |
             (aram[static_cast<std::size_t>(load) + 6] << 8));
         probe.instrSlotBytes = 5;
+        // THE PERCUSSION RECORD TABLE (2026-10-25 follow-up): a SECOND `MOV $14,$15` pointer build
+        // appears in the driver's percussion handler (`8F lo 14 8F hi 15`) and points at the 6-byte
+        // drum records. Accept it only when it sits above the melodic table at a whole-5-byte offset
+        // (the melodic rows are 5-byte slots: the two tables are contiguous) and the records are
+        // inside ARAM.
+        {
+            const std::int32_t perc = findPattern(aram, kPtnPercRecordPointerSmw);
+            if (perc >= 0) {
+                const std::uint16_t recordBase = static_cast<std::uint16_t>(
+                    aram[static_cast<std::size_t>(perc) + 1] |
+                    (aram[static_cast<std::size_t>(perc) + 4] << 8));
+                if (recordBase > probe.instrTableAram && recordBase + 6 <= kAramSize &&
+                    (recordBase - probe.instrTableAram) % 5 == 0) {
+                    probe.percussionRecordAram = recordBase;
+                    probe.percussionRecordBytes = 6;
+                }
+            }
+        }
         probe.percussionStatusMin = kEarlierStatus.percussionMin;
         probe.percussionStatusMax = kEarlierStatus.percussionMax;
         probe.volumeTable = kVolumeTableEarlier;
@@ -1026,6 +1054,23 @@ base::Result<NinSpcSong> decodeNinSpcSpc(std::span<const std::uint8_t> spc,
     }
     // The DIR page comes from the snapshot's own DSP register — the authority (docs/132 §2.1).
     probe.dirPage = static_cast<std::uint16_t>((dsp[0x5d] & 0xff) << 8);
+    // The DIR's own entry count (the percussion records' SRCNs are validated against it, and the
+    // Earlier table split is bounded by the record base). Counted from the directory's starts.
+    if (probe.dirPage != 0) {
+        int dirEntries = 0;
+        for (int e = 0; e < 0x40; ++e) {
+            const std::size_t at =
+                probe.dirPage + 4u * static_cast<std::size_t>(e);
+            if (at + 4 > kAramSize) break;
+            const std::uint32_t start = rd16(aram, static_cast<std::uint32_t>(at));
+            const std::uint32_t loop = rd16(aram, static_cast<std::uint32_t>(at) + 2);
+            // $FFFF IS THE DIR'S END PADDING (SMW: entries 0..19 real, 20+ $FFFF). Without this a
+            // padding entry "parsed" as a legal start (0xFFFF < 64 KiB) and the count became 64.
+            if (start < 0x100 || start >= kAramSize || start == 0xFFFF || loop == 0xFFFF) break;
+            ++dirEntries;
+        }
+        probe.dirEntryCount = static_cast<std::uint8_t>(dirEntries);
+    }
 
     NinSpcSong song;
     song.probe = probe;
@@ -1072,8 +1117,24 @@ base::Result<NinSpcSong> decodeNinSpcSpc(std::span<const std::uint8_t> spc,
     };
 
     song.instruments.assign(0x80, {});
+    // THE MELODIC TABLE'S REAL SIZE, when the Earlier driver also has a percussion record table:
+    // the two tables are contiguous, so the melodic rows are exactly (recordBase - tableBase) / 5
+    // slots (SMW: 19). Rows past that are the record bytes read at the wrong stride — parsing them
+    // as instruments invented melodic programs from drum ADSR bytes (their SRCNs look legal), which
+    // is the class of "wrong sample" the user heard. Those rows are marked holes (unreachable).
+    int melodicLogicalMax = 0x80;
+    if (probe.profile == NinSpcProfile::Earlier && probe.percussionRecordAram > probe.instrTableAram) {
+        const int rows = (static_cast<int>(probe.percussionRecordAram) -
+                          static_cast<int>(probe.instrTableAram)) /
+                         static_cast<int>(probe.instrSlotBytes);
+        if (rows > 0 && rows < 0x80) melodicLogicalMax = rows;
+    }
     for (int logical = 0; logical < 0x80; ++logical) {
         auto& slot = song.instruments[static_cast<std::size_t>(logical)];
+        if (logical >= melodicLogicalMax) {
+            slot.hole = true;
+            continue;
+        }
         const std::size_t base =
             probe.instrTableAram + static_cast<std::size_t>(logical) * probe.instrSlotBytes;
         if (base + probe.instrSlotBytes > kAramSize) break;
@@ -1086,6 +1147,35 @@ base::Result<NinSpcSong> decodeNinSpcSpc(std::span<const std::uint8_t> spc,
                               ? static_cast<std::uint16_t>(static_cast<int>(static_cast<std::int8_t>(hi)) * 256 & 0xffff)
                               : static_cast<std::uint16_t>((hi << 8) | aram[base + 5]);
         slot.used = !(slot.srcn == 0 && slot.adsr1 == 0 && slot.gain == 0);
+    }
+    // ---- THE EARLIER DIALECT'S PERCUSSION RECORDS, in slot order (2026-10-25 follow-up) --------
+    //
+    // The driver's percussion path indexes these 6-byte records by (note byte - $D0); they are the
+    // real drum instruments. A record whose SRCN falls outside the DIR is not a record: parsing
+    // stops there (SMW's 9 records end exactly at the upload block's end).
+    if (probe.percussionRecordAram != 0) {
+        const int percussionSlots =
+            statusFor(probe.profile).percussionMax - statusFor(probe.profile).percussionMin + 1;
+        for (int s = 0; s < percussionSlots; ++s) {
+            const std::size_t at =
+                probe.percussionRecordAram + static_cast<std::size_t>(s) * probe.percussionRecordBytes;
+            NinSpcSong::PercussionRecord record;
+            if (at + probe.percussionRecordBytes > kAramSize) {
+                song.percussionRecords.push_back(record);  // invalid: the slot keeps the previous program
+                continue;
+            }
+            record.srcn = aram[at];
+            record.adsr1 = aram[at + 1];
+            record.adsr2 = aram[at + 2];
+            record.gain = aram[at + 3];
+            record.pitchWord =
+                static_cast<std::uint16_t>(aram[at + 4] | (aram[at + 5] << 8));
+            const bool srcnOk = probe.dirEntryCount == 0
+                                    ? record.srcn != 0xff
+                                    : record.srcn < probe.dirEntryCount;
+            record.valid = srcnOk;
+            song.percussionRecords.push_back(record);
+        }
     }
     // QuintetActR2's lookup marks its holes.
     if (probe.profile == NinSpcProfile::QuintetActR2 && probe.programLookupAram != 0) {

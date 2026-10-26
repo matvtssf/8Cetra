@@ -69,6 +69,19 @@ struct NinSpcProbe {
     // recorded either way). 0 = use the canonical table for the profile.
     std::uint16_t vcmdLengthTableAram = 0;
     std::uint8_t firstVcmd = 0;
+    // THE EARLIER DIALECT'S OWN PERCUSSION RECORD TABLE (2026-10-25 follow-up). SMW's driver
+    // percussion path sets the record pointer to a constant compiled into its code
+    // (`MOV $14,#lo; MOV $15,#hi` immediately after the `SBC A,#$D0` slot computation — encoded as
+    // `8F lo 14 8F hi 15`, the SPC700's imm-first form), then indexes 6-byte records by the slot.
+    // Those records are NOT the 5-byte melodic slots: they carry [srca, adsr1, adsr2, gain,
+    // pitch-lo, pitch-hi] and their SRCNs are the drum samples. Measured on the Star Road capture:
+    // the hardware voice playing slots 1/2 used exactly records 1/2 (SRCN 6, ADSR $0E/$6A/$40 and
+    // $8C/$E0/$70). 0 = no such table (use the melodic rows, the old behaviour).
+    std::uint16_t percussionRecordAram = 0;
+    std::uint8_t percussionRecordBytes = 6;   // 6 on SMW; the records include a 16-bit pitch word
+    // The number of valid entries at the DIR page (0 = unknown): the percussion records' SRCNs are
+    // validated against it, and the melodic table's size is bounded by the record base.
+    std::uint8_t dirEntryCount = 0;
     // Zero-page percussion base VALUE (the snapshot's live $5F), and the SFX-path base ($39).
     std::uint8_t percussionBaseZp = 0x5F;
     std::uint8_t percussionBase = 0;
@@ -157,6 +170,21 @@ struct NinSpcSong {
         bool hole = false;  // QuintetActR2 lookup said $FF: the driver keys nothing here
     };
     std::vector<InstrSlot> instruments;  // indexed by LOGICAL program, 0x80 entries max
+
+    // THE EARLIER DIALECT'S PERCUSSION RECORDS, in slot order (2026-10-25 follow-up). SMW's driver
+    // indexes a 6-byte record table by the slot (`$D0 - $D0` ...), and those records — not the
+    // 5-byte melodic rows — are the drums. When this vector is non-empty the bank builder maps a
+    // drum slot to the record's SRCN/ADSR/pitch instead of the melodic logical row, which is what
+    // puts the hi-hat on its own sample instead of the glockenspiel.
+    struct PercussionRecord {
+        std::uint8_t srcn = 0;
+        std::uint8_t adsr1 = 0;
+        std::uint8_t adsr2 = 0;
+        std::uint8_t gain = 0;
+        std::uint16_t pitchWord = 0;  // the record's 16-bit pitch (fine/tuning, not a note)
+        bool valid = false;
+    };
+    std::vector<PercussionRecord> percussionRecords;
 
     // The source snapshot's own bytes (the export's byte-preservation source).
     std::vector<std::uint8_t> spcBytes;
