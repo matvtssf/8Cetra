@@ -165,4 +165,17 @@ struct ReverbToEchoResult {
 [[nodiscard]] ReverbToEchoResult reverbToEcho(const akseq::codec::akao::Sequence& sequence,
                                              std::string_view targetDriverId);
 
+// THE MEASURED HOUSE ECHO, for a readout that only NAMES a song. The same per-target constants
+// `reverbToEcho` bakes (the table in this header's own comment), exposed so a UI — the ROM song list's
+// ECHO dossier row — states the driver's real geometry from the one place that measures it instead of a
+// hardcoded sentence that drifts from the codec. `present` is false for a driver id with no measured
+// setting (the known ids are ff4, ff5 and ff6).
+struct SnesHouseEcho {
+  bool present = false;
+  int delay = 0;      // the raw EDL register (16 ms units: 5 is the 80 ms every measured game fixes)
+  int feedback = 0;   // the raw EFB register (FF4 0x46, FF5/FF6 0x64)
+  int volume = 0;     // the measured modal EVOL (FF4 0x23, FF5/FF6 0x19)
+};
+[[nodiscard]] SnesHouseEcho snesHouseEchoFor(std::string_view targetDriverId);
+
 }  // namespace akseq::codec::snes

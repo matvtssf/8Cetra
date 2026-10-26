@@ -16,6 +16,7 @@
 #include "akseq/codec/snes/akao_snes_v3.h"     // probeSd2Spc / probeFf5Spc: a folder .spc row's own game
 #include "akseq/codec/snes/ff6_spc_encode.h"   // probeFf6SpcAram: FF6/CT snapshots
 #include "akseq/codec/snes/ninspc_spc.h"       // probeNinSpcSpc: N-SPC folder rows
+#include "akseq/codec/snes/reverb_to_echo.h"   // snesHouseEchoFor: the ECHO row's measured per-driver values
 #include "akseq/codec/snes/suzuki_spc.h"       // probeSuzukiSpc: SD3/SMRPG folder rows
 #include "akseq/config/driver.h"
 #include "akseq/driver/registry.h"  // outputDrivers(): the writer list is the plugin registry's, not a literal
@@ -867,7 +868,18 @@ void SongListDialog::onRowChanged(int row) {
     // have to match the dossier and any bug report verbatim. `songlist.echo` above is the caption and it
     // IS catalogued (ECHO in English, エコー in Japanese).
     infoRow(Field::Reverb).caption->setText(QString::fromStdString(akseq::loc::tr("songlist.echo")));
-    infoRow(Field::Reverb).value->setText(QStringLiteral("EDL: 80ms  EFB: 48  EVOL: 32"));
+    // THE VALUES COME FROM THE CODEC'S MEASURED TABLE, NOT A LITERAL. This row used to print
+    // "EFB: 48  EVOL: 32" for every game, which matches no driver: the measured house settings are
+    // EFB 0x46 (70) on FF4 and 0x64 (100) on FF5/FF6 (reverb_to_echo.h's table, docs/31 §5.2,
+    // docs/44 §5.2.1, docs/50 §9.2). EDL is in 16 ms units, so 5 — the value all three games fix —
+    // is the 80 ms the old sentence printed.
+    const akseq::codec::snes::SnesHouseEcho house = akseq::codec::snes::snesHouseEchoFor(romDriverId_);
+    infoRow(Field::Reverb).value->setText(
+        house.present ? QStringLiteral("EDL: %1ms  EFB: %2  EVOL: %3")
+                            .arg(house.delay * 16)
+                            .arg(house.feedback)
+                            .arg(house.volume)
+                      : QStringLiteral("—"));
     return;
   }
 

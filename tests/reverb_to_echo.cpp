@@ -589,6 +589,23 @@ int main() {
   testDeterminism();
   testRefusalsAndEdgeCases();
 
+  // THE HOUSE-ECHO READOUT ACCESSOR (fixture-free): the ROM song list's ECHO dossier row states the
+  // driver's measured geometry through this, so its values are pinned to the same numbers the
+  // conversion bakes — the row used to print "EFB: 48 EVOL: 32", which matches no driver.
+  {
+    const snes::SnesHouseEcho ff4 = snes::snesHouseEchoFor("ff4");
+    Check(ff4.present && ff4.delay == 5 && ff4.feedback == 0x46 && ff4.volume == 0x23,
+          "ff4's house echo is EDL 5 (80ms), EFB 0x46, EVOL 0x23");
+    const snes::SnesHouseEcho ff5 = snes::snesHouseEchoFor("ff5");
+    Check(ff5.present && ff5.delay == 5 && ff5.feedback == 0x64 && ff5.volume == 0x19,
+          "ff5's house echo is EDL 5 (80ms), EFB 0x64, EVOL 0x19");
+    const snes::SnesHouseEcho ff6 = snes::snesHouseEchoFor("ff6");
+    Check(ff6.present && ff6.delay == 5 && ff6.feedback == 0x64 && ff6.volume == 0x19,
+          "ff6's house echo is EDL 5 (80ms), EFB 0x64, EVOL 0x19");
+    Check(!snes::snesHouseEchoFor("ninspc").present,
+          "a driver with no measured house echo reports present = false");
+  }
+
   // The fixture-backed export section. Each driver is attempted when its fixture set is visible; the
   // test exits 3 (CTest SKIP) when NONE of them is, so a missing fixture is never reported as a pass.
   std::size_t fixturesUsed = 0;

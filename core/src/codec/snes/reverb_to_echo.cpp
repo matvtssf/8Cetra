@@ -125,6 +125,17 @@ constexpr TargetSetting kTargets[] = {
 
 }  // namespace
 
+SnesHouseEcho snesHouseEchoFor(std::string_view targetDriverId) {
+  SnesHouseEcho echo;
+  const TargetSetting* target = targetFor(targetDriverId);
+  if (target == nullptr) return echo;
+  echo.present = true;
+  echo.delay = target->delay;
+  echo.feedback = target->feedback;
+  echo.volume = target->fallbackVolume;
+  return echo;
+}
+
 ReverbToEchoResult reverbToEcho(const Sequence& sequence, std::string_view targetDriverId) {
   ReverbToEchoResult result;
   result.report.psxReverbType = sequence.reverbType;
