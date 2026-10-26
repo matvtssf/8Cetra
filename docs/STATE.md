@@ -37,7 +37,7 @@ block — now 20 DIR / 28 440 BRR bytes byte-identical to the fixtures, bank 134
 **Super Mario All-Stars** now loads and plays through a new content-anchored reader + `NinSpcProfile::Smas`
 (**95 songs listed, 92 decode with 92/92 cartridge-vs-rip parity**, 3 named `$FF` captures + 4 no-song
 captures excluded by name); **SFX tempo** was the composer default the hardware SFX-gates — ActRaiser effects
-now play at the driver's own MEASURED tick (**116.28 Hz = 8.60 ms/unit = 145.35 BPM**; the old 147.06 was 1.2 % fast) and SMW effects state their engine tempo `$38`
+now play at the driver's own MEASURED tick (**7.96 ms/unit = 157.04 BPM**, the live-gameplay median; a music-only scene reads 8.60 ms and the old 147.06 is superseded) and SMW effects state their engine tempo `$38`
 (**136.72 BPM**), with the Song Info card showing the played rate ("why don't SFX show tempos?");
 and the **driver-aware effect rack/Song Info** drop FF7's Crossfade and show the N-SPC echo card, Volume tab
 and real loop markers. Music fidelity remains the user's own later audit by their instruction; named limits
@@ -71,11 +71,11 @@ timer-period read is not yet trustworthy, so the constant is unchanged and §9.8
 sandbox Player never applied the source's S-DSP law, so N-SPC rows auditioned with the PlayStation
 defaults — **no echo** (the preview target predicate answered `None` for the `NinSpcSpc700` family) and
 **standalone SFX at 126.95 BPM** (the preview did not set the bridge's `fixedTempoPeriod`, unlike the
-open path's 145.35). Both are fixed in `previewSpcBytesCore`, which now calls the same
+open path's 157.04). Both are fixed in `previewSpcBytesCore`, which now calls the same
 `applySourcePitchPolicy` the open path uses and takes a `standaloneSfx` flag from both cartridge call
 sites; `--selftest-songlist-preview` pins them (ActRaiser rows report
 `snesEcho[present,enabled,...,audible=54810,volume=48]`; an ActRaiser effect row reports
-**bpm 145.349 = expected**; the constant moved to the MEASURED tick). The emitted oracle `.spc` images are now BOOTABLE too — the container
+**bpm 157.04 = expected**; the constant moved to the live-gameplay measured tick). The emitted oracle `.spc` images are now BOOTABLE too — the container
 header had PC=0 (silent in Mesen); the builder writes the fixture-measured execution state (PC `$0400`,
 SP `$CF`) and `ninspc_actr_sfx` pins it.
 

@@ -2040,7 +2040,7 @@ class MainWindow : public QMainWindow {
   // THE TEMPO THE SOUND-EFFECT ROUTE ACTUALLY PLAYS AT, in BPM, when it overrides the stream's own tempo
   // (docs/132 §9.5): the Quintet effect engine runs on its own sync timer, not the SFX-gated `$E7`, so
   // the Song Info KPI would otherwise print the composer default (83.01 BPM for `$E7 34`) while the
-  // transport played 145.35. Zero means "use the document's own tempo" (every music row and SMW's
+  // transport played 157.04. Zero means "use the document's own tempo" (every music row and SMW's
   // translated effects). Set/consumed by `openNinSpcSpc`, read by the Song Facts fill.
   double snesSfxFixedBpm_ = 0.0;
   // THE LOADED SONG'S OWN NAME, when it has one that is not its filename: an FF5 ROM song's table

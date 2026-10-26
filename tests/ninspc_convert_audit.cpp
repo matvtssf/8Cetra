@@ -624,8 +624,8 @@ void auditSfxTempo(const std::string& romA1) {
     }
     // THE HARDWARE'S SFX PATH DOES NOT READ THE STREAM'S TEMPO: the ActRaiser `$E7` handler is
     // SFX-gated (returns without writing the music tempo cell `$52/$53`), and the effect loop is
-    // advanced by its own SFX tick (MEASURED 116.28 Hz in a headless Mesen capture = 8.60 ms/unit =
-// ~145.35 BPM at 48 PPQN; the old 8.5 ms/147.06 derivation is superseded). All 39
+    // advanced by its own SFX tick (MEASURED live while playing: median 7.96 ms/unit = ~157.04 BPM at
+// 48 PPQN; the light-scene accumulator read 8.60 ms and the old derivation 8.5 ms). All 39
     // ActRaiser effects carry the composer default `$E7 34` (= 126.95 BPM). Honouring it — what
     // every bridge caller does by default — is the user's "sound effects tempo seems slow".
     {
@@ -652,9 +652,9 @@ void auditSfxTempo(const std::string& romA1) {
     check(hasTally(fixed, "sound-effect tempo:"),
           "the bridge states that the effect's $E7 is SFX-gated and reports the rate it used");
     akseq::play::Player player(fixed.sequence, playerOptionsFor(fixed));
-    check(near(player.bpmAtTick(0), 145.35, 0.3),
-          "the effect's transport is the driver's measured SFX tick (116.28 Hz = 8.60 ms/unit, "
-          "~145.35 BPM), not the ignored stream tempo 126.95");
+    check(near(player.bpmAtTick(0), 157.04, 0.3),
+          "the effect's transport is the live-gameplay median SFX tick (7.96 ms/unit, ~157.04 "
+          "BPM), not the ignored stream tempo 126.95");
     // And the stream's Tempo events are counted as suppressed, never silently dropped.
     check(hasTally(fixed, "Tempo event(s) are the composer default"),
           "the suppressed source tempo event(s) are counted in the tally");

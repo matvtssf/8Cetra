@@ -12795,7 +12795,7 @@ std::vector<std::string> MainWindow::songListPreviewSelfTest() {
   // bridge must carry the fixed period exactly as `openSpcBytes` does. This builds the real ActRaiser
   // effect image and previews it through the SAME `previewSpcBytesCore` a row click reaches, with the
   // `standaloneSfx` flag, then reads the tempo the sandbox Player actually plays. A missing option
-  // reads 126.95 (the composer default the hardware ignores), not the driver's ~145.35.
+  // reads 126.95 (the composer default the hardware ignores), not the driver's ~157.04.
   if (std::filesystem::exists("ActRaiser1and2/1/ActRaiser (USA).sfc")) {
     namespace snes = akseq::codec::snes;
     std::ifstream sfxRomFile("ActRaiser1and2/1/ActRaiser (USA).sfc", std::ios::binary);
@@ -16449,7 +16449,7 @@ bool MainWindow::openNinSpcSpc(std::vector<std::uint8_t>& bytes, QString* error,
   bridge.percussionStatusMin = song.probe.percussionStatusMin;
   // THE QUINTET SOUND-EFFECT ROUTE'S OWN RATE (docs/132 §9.5, 2026-10-25 audit round). An ActRaiser
   // effect's `$E7` is SFX-gated on the hardware: the driver advances an effect on its own sync-timer
-  // path (MEASURED 8.60 ms per duration unit ≈ 145 BPM at 48 PPQN) and never writes the music tempo cell, so
+  // path (MEASURED live-gameplay median 7.96 ms per duration unit ≈ 157 BPM at 48 PPQN) and never writes the music tempo cell, so
   // honouring the stream's composer default (`$E7 34` = 126.95 BPM) played every effect ~16% slow —
   // the user's "sound effects tempo seems slow". Set only by the Quintet effect route; SMW's
   // translated effects keep their stream's tempo, which their engine does use.
@@ -16457,7 +16457,7 @@ bool MainWindow::openNinSpcSpc(std::vector<std::uint8_t>& bytes, QString* error,
     bridge.fixedTempoPeriod = snes::ninSpcSfxFixedTempoPeriod();
     // THE SONG INFO KPI MUST AGREE WITH THE TRANSPORT (the user's "why don't SFX show tempos?"): the
     // document's own tempo is the composer default the driver ignores, so the card would print 83.01
-    // while the effect played 145.35. Hand the played rate to the facts fill instead.
+    // while the effect played 157.04. Hand the played rate to the facts fill instead.
     snesSfxFixedBpm_ = akseq::edit::bpmForPeriod(bridge.fixedTempoPeriod, seq_.ppqn);
     snesStandaloneSfx_ = false;
   } else {

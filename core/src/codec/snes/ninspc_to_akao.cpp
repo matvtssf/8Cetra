@@ -424,7 +424,7 @@ NinSpcTargetSong ninspcToAkao(const Sequence& landed, const NinSpcTargetOptions&
             build.pushRaw(0xFE, Category::Meter, "Measure", {1, 0});
             // THE EFFECT ROUTE'S FIXED RATE, when the caller set it: an ActRaiser effect's `$E7` is
             // SFX-gated on the hardware (the handler returns without writing the tempo cell), and
-            // the driver's own SFX tick (MEASURED 8.60 ms/unit, ~145.35 BPM). The option
+            // the driver's own SFX tick (MEASURED live-gameplay median 7.96 ms/unit, ~157.04 BPM). The option
             // therefore replaces the whole tempo stream with ONE head period (source Tempo events
             // are suppressed and counted below).
             const std::uint16_t headPeriod =
