@@ -119,7 +119,9 @@ bool parseSmf(const std::vector<std::uint8_t>& data, ParsedFile& out, std::strin
   out.format = static_cast<std::uint16_t>((data[pos + 8] << 8) | data[pos + 9]);
   const std::uint16_t numTracks = static_cast<std::uint16_t>((data[pos + 10] << 8) | data[pos + 11]);
   const std::uint16_t division = static_cast<std::uint16_t>((data[pos + 12] << 8) | data[pos + 13]);
-  pos += 8 + headerLen;
+  // 64-BIT ON PURPOSE: headerLen is a declared (untrusted) 32-bit length, and `8 + headerLen`
+  // wraps in uint32_t for a claim near 4 GiB, leaving pos stuck on the MThd it just read.
+  pos += static_cast<std::size_t>(8) + headerLen;
 
   if (out.format == 2) {
     return fail("Format 2 MIDI files are a collection of independent sequences, not one song; "
@@ -170,7 +172,10 @@ bool parseSmf(const std::vector<std::uint8_t>& data, ParsedFile& out, std::strin
       }
       std::uint8_t status = data[pos];
       if ((status & 0x80) != 0) {
-        runningStatus = status;
+        // SysEx (F0/F7) and meta (FF) CANCEL running status per the SMF spec: neither carries
+        // note data, so storing one would read a following data byte as a continuation and
+        // misparse it as a meta event body.
+        runningStatus = status < 0xF0 ? status : 0;
         ++pos;
       } else {
         if (runningStatus == 0) {
@@ -456,6 +461,7 @@ struct ChannelState {
   std::vector<SoundingNote> sounding;
   std::map<int, std::vector<std::pair<std::int32_t, int>>> ccStream;  // CC 7/10/11
   bool receivedLevel[128] = {};
+  int levelValue[128] = {};      // the last value each CC carried; the track-birth stamp reads this
 };
 
 struct ImportStats {
@@ -578,9 +584,9 @@ bool importMidiFile(const std::string& path, const config::InstrumentModel& mode
                       ch.program));
       lastProgram[static_cast<std::size_t>(track)] = ch.program;
     }
-    if (ch.receivedLevel[7]) setLevelAt(track, tick, 0xA3, 100);
-    if (ch.receivedLevel[11]) setLevelAt(track, tick, 0xA8, 127);
-    if (ch.receivedLevel[10]) setLevelAt(track, tick, 0xAA, 64);
+    if (ch.receivedLevel[7]) setLevelAt(track, tick, 0xA3, ch.levelValue[7]);
+    if (ch.receivedLevel[11]) setLevelAt(track, tick, 0xA8, ch.levelValue[11]);
+    if (ch.receivedLevel[10]) setLevelAt(track, tick, 0xAA, ch.levelValue[10]);
     return track;
   };
 
@@ -685,6 +691,7 @@ bool importMidiFile(const std::string& path, const config::InstrumentModel& mode
           case 11:
             ch.ccStream[cc].emplace_back(raw.tick, raw.b);
             ch.receivedLevel[cc] = true;
+            ch.levelValue[cc] = raw.b;
             break;
           case 91: {
             if (!keepReverb) {
@@ -715,6 +722,9 @@ bool importMidiFile(const std::string& path, const config::InstrumentModel& mode
             ch.ccStream[7].emplace_back(raw.tick, 100);
             ch.ccStream[11].emplace_back(raw.tick, 127);
             ch.ccStream[10].emplace_back(raw.tick, 64);
+            ch.levelValue[7] = 100;
+            ch.levelValue[11] = 127;
+            ch.levelValue[10] = 64;
             break;
           default:
             ++stats.droppedCC[cc];
