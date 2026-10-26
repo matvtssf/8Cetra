@@ -31,6 +31,10 @@
 //       it; a local run can point AKSEQ_CTPSX_DIR at a staged copy): 75 docs, 141,469 events,
 //       84,517 notes, 798 tracks, 762 bank records, 59 loop songs, 32,834 source rest gaps, 355
 //       auto-pan and 2 vibrato commands carried, no tremolo and no pitch slide in the set.
+//   [4c]/[5b] THE USER'S PSX SAMPLE NAMES join by CONTENT (docs/111 section 7): FF6 101a record 0 takes
+//       the committed manifest's "organl" and CT 102 record 0 "tsax"; every named label must be one of
+//       the manifest's names and the instrument-row exposure carries the same names; a synthetic body
+//       that is not in the manifest keeps the `SNTp record N` placeholder (the empty-name rule).
 //   [6] THE FF9 CHAIN: the converted model is encoded by the real FF9 VERSION_3_2 output driver, the
 //       driver base is prepended and the document is re-imported by the project's own FF9 reader;
 //       each model track's notes (key AND gate) must round-trip, in order, into the first pass of the
@@ -41,6 +45,7 @@
 // `AKSEQ_FF6PSX_DIR` / `AKSEQ_CTPSX_DIR` environment variables override the compiled-in paths.
 #include "akseq/codec/akao/akao_ff9_import.h"
 #include "akseq/codec/psx/psx_common.h"
+#include "akseq/codec/psx/psx_sample_names.h"
 #include "akseq/codec/psx/sntp_import.h"
 #include "akseq/driver/registry.h"
 #include "akseq/play/akao_bank.h"
@@ -56,6 +61,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <map>
 #include <memory>
 #include <string>
 #include <utility>
@@ -1293,10 +1299,98 @@ int main() {
   }
 
   // ---------------------------------------------------------------------------------------------
+  // [4c] THE USER'S PSX NAMES WIRE IN THROUGH THE CONTENT JOIN (docs/111 section 7). The manifests are
+  // the committed ones the naming tool filled in; every articulation label must either be one of those
+  // names or the placeholder, and the FF6 101a intro record is pinned by name so a join that stops
+  // firing reports the label it actually got.
+  // ---------------------------------------------------------------------------------------------
+  std::printf("[4c] PSX sample-name manifests (content SHA-256 join)\n");
+  {
+    namespace px = akseq::codec::psx;
+    const std::map<std::string, std::string>& ff6Names = px::psxSampleNames("ff6psx");
+    const std::map<std::string, std::string>& ctNames = px::psxSampleNames("ctpsx");
+    check(!ff6Names.empty() && !ctNames.empty(),
+          "both committed PSX name manifests resolve from the instrument catalogue");
+    if (ff6Ran) {
+      const Loaded named = loadSong(ff6Dir / "101a Opening Theme (part 1).psf");
+      check(named.ok, "101a Opening Theme loads (" + named.detail + ")");
+      if (named.ok) {
+        const std::string first = named.import.bank.articulationNames.empty()
+                                      ? std::string()
+                                      : named.import.bank.articulationNames.front();
+        check(first == "organl",
+              "FF6 101a record 0 carries the manifest name 'organl' (got '" + first + "')");
+        int namedRecords = 0;
+        int placeholders = 0;
+        bool labelsAreManifestNames = true;
+        for (const std::string& label : named.import.bank.articulationNames) {
+          if (label.rfind("SNTp record ", 0) == 0) {
+            ++placeholders;
+            continue;
+          }
+          bool found = false;
+          for (const auto& entry : ff6Names) {
+            if (entry.second == label) {
+              found = true;
+              break;
+            }
+          }
+          if (found) {
+            ++namedRecords;
+          } else {
+            labelsAreManifestNames = false;
+          }
+        }
+        check(labelsAreManifestNames,
+              "every non-placeholder articulation label is a name from the committed manifest");
+        check(namedRecords > 0, "named articulation(s): " + std::to_string(namedRecords) +
+                                    ", placeholders: " + std::to_string(placeholders));
+        check(!named.import.instrumentRows.empty() &&
+                  named.import.instrumentRows.front().label == "organl",
+              "the instrument-row exposure carries the same name");
+      }
+    }
+    // THE FALLBACK IS THE POINT OF THE EMPTY-NAME RULE: a synthetic body that is not in the manifest
+    // keeps the placeholder. Fixture-free, so this half runs even when the corpora are absent.
+    SyntheticPack pack = buildSyntheticPack(0x80150000u, false);
+    auto imported = importSntp(pack.image, pack.imageVma);
+    check(imported.ok(), "the synthetic pack still imports");
+    if (imported.ok()) {
+      check(!imported.value.bank.articulationNames.empty() &&
+                imported.value.bank.articulationNames.front().rfind("SNTp record ", 0) == 0,
+            "a body that is not in the manifest keeps the placeholder (an empty name never beats it)");
+    }
+  }
+
+  // ---------------------------------------------------------------------------------------------
   // [5] The Chrono Trigger corpus (needs the real ct.psflib beside the songs).
   // ---------------------------------------------------------------------------------------------
   std::printf("[5] Chrono Trigger PSX corpus: %s\n", ctDir.string().c_str());
   const bool ctRan = runCorpus("CT", ctDir, 75, 141469, 84517, 798, 762, 59, 32834, 355, 2, 0, 0);
+  if (ctRan) {
+    // [5b] the same content join on the CT set: 102 Chrono Trigger's first record takes the name the
+    // naming tool wrote for its body, and every named label is one of the manifest's own names.
+    const Loaded named = loadSong(ctDir / "102 Chrono Trigger.psf");
+    check(named.ok, "102 Chrono Trigger loads (" + named.detail + ")");
+    if (named.ok) {
+      const std::string first = named.import.bank.articulationNames.empty()
+                                    ? std::string()
+                                    : named.import.bank.articulationNames.front();
+      check(first == "tsax", "CT 102 record 0 carries the manifest name 'tsax' (got '" + first + "')");
+      const std::map<std::string, std::string>& ctNames =
+          akseq::codec::psx::psxSampleNames("ctpsx");
+      int namedRecords = 0;
+      for (const std::string& label : named.import.bank.articulationNames) {
+        for (const auto& entry : ctNames) {
+          if (entry.second == label) {
+            ++namedRecords;
+            break;
+          }
+        }
+      }
+      check(namedRecords > 0, "named CT articulation(s): " + std::to_string(namedRecords));
+    }
+  }
 
   // ---------------------------------------------------------------------------------------------
   // [6] THE FF9 CHAIN: converted model -> FF9 VERSION_3_2 writer -> base -> importFf9 -> keys.

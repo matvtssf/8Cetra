@@ -95,16 +95,27 @@ name into `"name"`. Empty means "not named": a later wiring pass must let an emp
 current `Sample NN` placeholder, exactly like the SNES side, so filling one row can never degrade a named
 one. The record-level lists then show which songs/instruments use that body.
 
-## 7. Proposed app wiring (design only, not implemented this round)
+## 7. App wiring (implemented 2026-10-26)
 
-Same shape as the SNES naming path (docs/72): the manifest is user-editable JSON committed beside the
-fixtures; a small generator (`tools/make_psx_sample_names.py`) emits
-`core/include/akseq/codec/psx/psx_sample_names_generated.h` keyed by `sampleSha256`; the two PSX importers
-join each articulation's copied body hash against that table when labelling their instrument rows, and an
-empty name leaves the existing placeholder untouched. A runtime parser modelled on
-`codec/snes/ct_sample_names.cpp` is the alternative if the manifests should stay out of the build. The
-record-level lists (`psx_instruments.json`) give the importer the record → body mapping it already computes,
-so no extra decoding is needed.
+The wiring this section proposed is now in the build: `codec/psx/psx_sample_names.{h,cpp}` reads
+`instruments/<game>.sample_names.json` through the one catalogue resolver
+(`config/readInstrumentCatalog(game, "sample_names", …)`), parses it at run time (the alternative this
+document offered, chosen over a generated header so the committed manifest stays the single editable
+source), and caches `sha256(body) → name` per game. `importSntp` hashes every body it copies — the exact
+span from the per-song/global table entry × 8 through the ADPCM END block — and replaces the
+`SNTp record N (sample X, vol, pan)` label with the user's name on the articulation, the bank's
+`articulationNames` (which feeds BOTH the Instruments list and the sample names, `ui/instrument_panel.cpp`)
+and the `PsxInstrumentRow` exposure. An empty name is not a name: the placeholder stays, so the rule in
+section 6 holds. The import report now states how many records/bodies were named and from which file.
+
+The record-level lists (`psx_instruments.json`) are still not a dependency: the importer computes the
+record → body mapping itself, as this document predicted.
+
+Verification: `gate_psx_sample_names` (fixture-free, 17 checks: parser, both committed manifests resolve,
+known body → name pairs, miss is empty) and `tests/sntp_import.cpp` section [4c]/[5b] against the real
+fixtures (FF6 101a record 0 = `organl`, CT 102 record 0 = `tsax`, every named label is one of the
+manifest's names, a synthetic body not in the manifest keeps the placeholder); the whole SNTp corpus test
+(2,742 checks) stays green.
 
 ## 8. Verification and named limits
 
@@ -120,3 +131,7 @@ so no extra decoding is needed.
 
 * 2026-10-20 — requested by the user; extraction/decoders validated, matching run over both corpora, lists
   produced, manifests committed beside the fixtures, wiring proposed (not implemented).
+* 2026-10-26 — the user's naming passes finished (FF6 PSX 76/76 bodies, CT PSX 69/69; every record in both
+  corpora is named) and section 7's wiring landed: content-SHA-256 join in `importSntp`, runtime parser,
+  `gate_psx_sample_names` + importer assertions. `tools/name_psx_samples.py` (2026-10-25) is the editor,
+  including the octave-audition buttons that made the fast-stored bodies judgeable.

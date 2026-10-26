@@ -177,6 +177,10 @@ src/codec/snes/ff5_rom_songs_data.cpp
   src/codec/psx/psx_common.cpp
   src/codec/psx/sony_seq_import.cpp
   src/codec/psx/sntp_import.cpp
+  # THE USER'S PSX SAMPLE-BODY NAMES (docs/111 section 7): the SNTp importer hashes each copied body
+  # and joins it onto instruments/<game>.sample_names.json, the manifests tools/name_psx_samples.py
+  # writes. Content-addressed, like the CT/FF6 sample-library names; a miss keeps the placeholder.
+  src/codec/psx/psx_sample_names.cpp
   # FF7 ON A DISC IMAGE (docs/124, 2026-10-22): ISO9660 walk (2048-byte and raw-2352 sectors), FF7
   # identification, AKAO sequence discovery, and the playback image assembled from the disc's own
   # SOUND/INSTR tables. The first ISO family; FF8/FF9 come later by the user's scope.

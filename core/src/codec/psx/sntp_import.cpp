@@ -87,12 +87,14 @@
 #include "akseq/codec/psx/sntp_import.h"
 
 #include "akseq/codec/akao/akao_effect_map.h"
+#include "akseq/codec/psx/psx_sample_names.h"
 
 #include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstring>
 #include <map>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -993,16 +995,40 @@ Result<PsxImport> importSntp(std::span<const std::uint8_t> imageBytes, std::uint
                            bank.vma}};
   }
 
+  // ---- the user's names, joined by CONTENT (docs/111 section 7) -------------------------------------
+  //
+  // THE MANIFESTS ARE KEYED BY THE SHA-256 OF THE COPIED BODY, so the join is over exactly the bytes this
+  // import just decided to copy -- not a slot id, not a file name, not an index. That is what makes a name
+  // typed once in tools/name_psx_samples.py follow the sample into a different song, and what will make it
+  // follow the same body into a disc image. An empty answer is the neutral state: the record keeps the
+  // existing `SNTp record N (sample X)` placeholder, so an unnamed body never reads as a name.
+  std::vector<std::string> sampleNames(samples.size());
+  int namedSamples = 0;
+  const std::span<const std::uint8_t> imageBytesForNames = image.bytes();
+  for (std::size_t i = 0; i < samples.size(); ++i) {
+    const PsxSampleSpec& spec = samples[i];
+    if (spec.imageOffset > imageBytesForNames.size()) continue;
+    const std::size_t available = imageBytesForNames.size() - spec.imageOffset;
+    const std::size_t length = std::min<std::size_t>(spec.bytes, available);
+    if (length == 0) continue;
+    sampleNames[i] =
+        psxSampleNameForBody(pack.game, imageBytesForNames.subspan(spec.imageOffset, length));
+    if (!sampleNames[i].empty()) ++namedSamples;
+  }
+
   // ---- one articulation per record: the bank's program number IS the record index -----------------
   std::vector<PsxArtSpec> arts;
   arts.reserve(bank.records.size());
   int badRecordSamples = 0;
+  int namedRecords = 0;
   for (std::size_t recordIndex = 0; recordIndex < bank.records.size(); ++recordIndex) {
     const SntpRecord& record = bank.records[recordIndex];
     int sampleIndex = 0;
+    bool knownSample = false;
     const auto found = sampleIndexForId.find(record.sampleId);
     if (found != sampleIndexForId.end()) {
       sampleIndex = found->second;
+      knownSample = true;
     } else {
       ++badRecordSamples;
     }
@@ -1017,9 +1043,26 @@ Result<PsxImport> importSntp(std::span<const std::uint8_t> imageBytes, std::uint
     // in the diagnostics rather than guessed silently.
     art.unityKey = static_cast<int>(record.tuneWord >> 8);
     art.fineTuneCents = static_cast<double>(record.tuneWord & 0xFF) * 100.0 / 128.0;
-    art.label = "SNTp record " + std::to_string(recordIndex) + " (sample " + std::to_string(record.sampleId) +
-                ", vol " + std::to_string(record.volume) + ", pan " + std::to_string(record.pan) + ")";
+    // A name from the user's manifest REPLACES the placeholder. The row/volume/pan facts stay in the
+    // bank and the report; they are not lost, they are simply not what the instrument list should say
+    // once the user has told us what the sample is.
+    if (knownSample && !sampleNames[static_cast<std::size_t>(sampleIndex)].empty()) {
+      art.label = sampleNames[static_cast<std::size_t>(sampleIndex)];
+      ++namedRecords;
+    } else {
+      art.label = "SNTp record " + std::to_string(recordIndex) + " (sample " +
+                  std::to_string(record.sampleId) + ", vol " + std::to_string(record.volume) +
+                  ", pan " + std::to_string(record.pan) + ")";
+    }
     arts.push_back(std::move(art));
+  }
+  if (!pack.game.empty()) {
+    stats.note("names: " + std::to_string(namedRecords) + " of " + std::to_string(bank.records.size()) +
+               " instrument record(s) and " + std::to_string(namedSamples) + " of " +
+               std::to_string(samples.size()) + " copied sample body/bodies carry a name from " +
+               "instruments/" + pack.game +
+               ".sample_names.json (content SHA-256 join, docs/111 section 7; an unnamed body keeps the "
+               "placeholder)");
   }
   // The noise voice is not a bank record: its envelope is the driver's own fixed one, measured on the
   // oracle at Slam Shuffle's 0x8C key-on (ADSR1 0xBE0F = attack shift 15 / step 2 / exponential, decay
@@ -2430,8 +2473,7 @@ Result<PsxImport> importSntp(std::span<const std::uint8_t> imageBytes, std::uint
     out.programRow[recordIndex] = row;
     out.programArtIds[recordIndex] = static_cast<int>(recordIndex);  // the source articulation id
     out.instrumentRows.push_back(PsxInstrumentRow{row, static_cast<int>(recordIndex),
-                                                  "SNTp record " + std::to_string(recordIndex) + " (sample " +
-                                                      std::to_string(bank.records[recordIndex].sampleId) + ")"});
+                                                  arts[recordIndex].label});
     codec::akao::SourceInstrument instrument;
     instrument.row = row;
     instrument.program = static_cast<int>(recordIndex);

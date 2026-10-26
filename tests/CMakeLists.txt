@@ -196,6 +196,15 @@ target_link_libraries(instrument_catalog PRIVATE akseq_core)
 target_compile_options(instrument_catalog PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
 add_test(NAME gate_instrument_catalog COMMAND instrument_catalog)
 
+# THE PSX SAMPLE-BODY NAMES (docs/111 section 7): the two manifests the user filled in
+# (instruments/ff6psx|ctpsx.sample_names.json) parse, resolve through the one catalogue resolver, and
+# join by SHA-256. Fixture-free, like the catalogue gate above: the manifests are committed data. The
+# importer half of the join (FF6 101a record 0 == "organl") is pinned in sntp_import.cpp.
+add_executable(psx_sample_names psx_sample_names.cpp)
+target_link_libraries(psx_sample_names PRIVATE akseq_core)
+target_compile_options(psx_sample_names PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
+add_test(NAME gate_psx_sample_names COMMAND psx_sample_names)
+
 # The FF8/FF9 instrument standard and the driver capability table (config/instrument_standard.h): the
 # "selection tool" the instrument tab and the bake both read. Fixture-free - it is a table of format claims
 # plus the volume law and lookup rules, and it must be provable without a song.
