@@ -715,7 +715,7 @@
   },
   {
    "sha256": "ed787c1afd8495225cd486f971e073afdedda59147c13d409571a034b147ee06",
-   "name": "fsnap",
+   "name": "crash",
    "snesRow": 46,
    "snesName": "fsnap",
    "confidence": "ambiguous",
@@ -739,7 +739,7 @@
   },
   {
    "sha256": "2bb37af24bb166ff99a1dbe6a3bf1d7a62a1f6ab5b67462715b5238ef726d8ad",
-   "name": "",
+   "name": "rsnare",
    "snesRow": null,
    "snesName": "",
    "confidence": "no-match",
@@ -751,7 +751,7 @@
   },
   {
    "sha256": "384c280b5d828ba9b0a6e076f5048c52a3756527973f023f77524cac55b648b6",
-   "name": "",
+   "name": "chh",
    "snesRow": null,
    "snesName": "",
    "confidence": "no-match",
@@ -811,7 +811,7 @@
   },
   {
    "sha256": "82d17e41c6495a8bbab7fa51609d00d83ae1a67c83b4901a9a85f1e598db24c1",
-   "name": "",
+   "name": "ohh",
    "snesRow": null,
    "snesName": "",
    "confidence": "no-match",
@@ -823,7 +823,7 @@
   },
   {
    "sha256": "f499cd46f6e46450b2861776358708337afbc9fb4962cecf33e2001879ef1d3e",
-   "name": "",
+   "name": "clap",
    "snesRow": null,
    "snesName": "",
    "confidence": "no-match",

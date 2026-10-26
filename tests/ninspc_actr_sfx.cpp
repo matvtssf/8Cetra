@@ -134,6 +134,19 @@ int main() {
                 continue;
             }
             ++built;
+            // THE IMAGE MUST BE BOOTABLE, not only decodable: the user's "why aren't you extracting
+            // them to SPC and using Mesen". The header's execution state is measured from the
+            // fixtures (PC $045A/SP $CF in an ActRaiser snapshot; all FF4 rips sit at PC $10ED/SP
+            // $CD): 0x25/0x26 = PC, 0x2B = SP. The old oracle emitted PC=0, so Mesen started the
+            // SPC at address 0 and every "bootable" image was silent (a 10 s capture of this very
+            // image showed only the static DSP block, no writes and no KON).
+            if (built == 1) {
+                const bool boots = image.value[0x25] == 0x00 && image.value[0x26] == 0x04 &&
+                                   image.value[0x2b] == 0xcf;
+                check(boots,
+                      label + ": the emitted image boots at the driver's reset PC $0400, SP $CF "
+                              "(not PC 0, which is silent)");
+            }
             const auto song = decodeNinSpcSpc(image.value);
             if (!song.ok()) {
                 logLine(label + ": effect " + std::to_string(effect.index) +

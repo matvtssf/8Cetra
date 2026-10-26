@@ -669,6 +669,23 @@ void addInterval(std::vector<Interval>* list, std::size_t lo, std::size_t hi) {
     spc[0x21] = 0x1a;
     spc[0x22] = 0x1a;
     spc[0x23] = 0x1a;
+    // THE EXECUTION STATE, so the image actually BOOTS (2026-10-25 follow-up, the user's "why aren't
+    // you extracting them to SPC and using Mesen"). An `.spc` is a snapshot: a player resumes the CPU
+    // at the header's PC with its A/X/Y/PSW/SP — leaving those zero started the SPC at address 0 and
+    // every emitted oracle was silent (a 10 s Mesen capture of this image showed only the static DSP
+    // block's MVOL/DIR, no writes, no KON). The header layout is measured from the fixtures
+    // (`FF4SNES/*.spc` all sit at PC $10ED with SP $CD; `ActRaiser 01 Opening.spc` at PC $045A, SP
+    // $CF): 0x24 is the constant $1E, 0x25/0x26 = PC, 0x27 = A, 0x28 = X, 0x29 = Y, 0x2A = PSW,
+    // 0x2B = SP. PC $0400 is the driver's own reset entry, which initializes the zero page, the DSP
+    // and the SPC timers itself.
+    spc[0x24] = 0x1e;
+    spc[0x25] = 0x00;  // PC low  = $0400
+    spc[0x26] = 0x04;  // PC high
+    spc[0x27] = 0x00;  // A
+    spc[0x28] = 0x00;  // X
+    spc[0x29] = 0x00;  // Y
+    spc[0x2a] = 0x00;  // PSW
+    spc[0x2b] = 0xcf;  // SP (the driver's own reset set the same value)
     std::span<std::uint8_t> aram(spc.data() + kSpcHeaderSize, kAramSize);
     std::span<std::uint8_t> dsp(spc.data() + kSpcHeaderSize + kAramSize, kDspSize);
 

@@ -1524,8 +1524,12 @@ class MainWindow : public QMainWindow {
   [[nodiscard]] bool previewSpcRow(const std::filesystem::path& path, unsigned sampleRate,
                                    const akseq::config::MusicSystemDriver* targetDriver);
   // The bytes-level core of previewSpcRow (a synthesised cartridge image previews through it).
+  // `standaloneSfx` tells the N-SPC branch the image is a SOUND EFFECT, whose driver ignores the
+  // stream's `$E7` tempo and advances on its own SFX tick: without it every effect row auditioned
+  // ~16% slow (the user's "sound effects playing at the wrong speed" in the Song List).
   [[nodiscard]] bool previewSpcBytesCore(std::vector<std::uint8_t> bytes, unsigned sampleRate,
-                                         const akseq::config::MusicSystemDriver* targetDriver);
+                                         const akseq::config::MusicSystemDriver* targetDriver,
+                                         bool standaloneSfx = false);
   // APPLY A SYSTEM-MODE BUTTON PRESS (0=SFC, 1=PSX, 2=PS2): updates the session profile, the strip's
   // cell count, the ARAM limit/label and the Player's hardware voice ceiling.
   void applySessionSystemMode(int mode);

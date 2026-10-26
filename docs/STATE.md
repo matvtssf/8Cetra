@@ -67,6 +67,18 @@ none" line counts source `$C2` events and is not the Player's echo. Verified: ze
 the ActRaiser SFX fixed tempo (measured ≈2.2× faster than the music tick — ≈4.8 ms/unit — but the absolute
 timer-period read is not yet trustworthy, so the constant is unchanged and §9.8.9 says so).
 
+**Song List preview (same follow-up, §9.8.9 items 7-9).** Two user reports were one path: the preview's
+sandbox Player never applied the source's S-DSP law, so N-SPC rows auditioned with the PlayStation
+defaults — **no echo** (the preview target predicate answered `None` for the `NinSpcSpc700` family) and
+**standalone SFX at 126.95 BPM** (the preview did not set the bridge's `fixedTempoPeriod`, unlike the
+open path's 147.06). Both are fixed in `previewSpcBytesCore`, which now calls the same
+`applySourcePitchPolicy` the open path uses and takes a `standaloneSfx` flag from both cartridge call
+sites; `--selftest-songlist-preview` pins them (ActRaiser rows report
+`snesEcho[present,enabled,...,audible=54810,volume=48]`; an ActRaiser effect row reports
+**bpm 147.062 = expected**). The emitted oracle `.spc` images are now BOOTABLE too — the container
+header had PC=0 (silent in Mesen); the builder writes the fixture-measured execution state (PC `$0400`,
+SP `$CF`) and `ninspc_actr_sfx` pins it.
+
 ## Unreleased — 0.8.1 (bilingual audit round, 2026-10-25)
 
 `core/include/akseq/version.h` is bumped to **0.8.1**; the changelog entry is `docs/releases/0.8.1.md`

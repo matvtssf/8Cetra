@@ -5881,6 +5881,8 @@ void MainWindow::onExportWav(double lengthSeconds, double fadeSeconds) {
 }
 
 void MainWindow::onFileOpenRequested() {
+  transportStop();
+
   OpenChoiceDialog choiceDlg(theme_, this);
   if (choiceDlg.exec() != QDialog::Accepted) return;
 
@@ -10720,8 +10722,26 @@ void MainWindow::applyPreviewOutputTarget(
   // the first three seconds key notes only on tracks 10/13/14/15, so an 8-track clamp rendered peak 0).
   // The VU strip still marks 9-24 red and the export still writes the first eight tracks, with the
   // hardware-limit warning. Native SNES music stays inside the S-DSP's voices (8 tracks, 8 voices).
-  const bool targetIsSnes = akseq::config::akaoVersionFamily(targetDriver->akaoVersion) ==
-                            akseq::config::AkaoVersionFamily::Snes;
+  //
+  // THE N-SPC WRITERS ARE THE SAME S-DSP (2026-10-25 follow-up, the user's "can we please get the echo
+  // playing in the song list preview"): the predicate asked `akaoVersionFamily == Snes`, and the N-SPC
+  // family's version is `NinSpcSpc700`, whose family is None — so an ActRaiser/SMW row previewed with
+  // hardwareVoices 0 AND `snesEchoFromModel = false`, i.e. the snapshot's own echo was dropped exactly
+  // where the open path keeps it (docs/132). `applySourcePitchPolicy` is the shared source of truth for
+  // the main path, and this predicate now agrees with it.
+  const auto isSdspHardware = [](akseq::config::AkaoVersion version) {
+    switch (version) {
+      case akseq::config::AkaoVersion::SnesV1:
+      case akseq::config::AkaoVersion::SnesV2:
+      case akseq::config::AkaoVersion::SnesV3:
+      case akseq::config::AkaoVersion::SnesV4:
+      case akseq::config::AkaoVersion::NinSpcSpc700:
+        return true;
+      default:
+        return false;  // the Suzuki SPC700 engines stay out until their laws are measured
+    }
+  };
+  const bool targetIsSnes = isSdspHardware(targetDriver->akaoVersion);
   options.hardwareVoices = targetIsSnes ? static_cast<unsigned>(targetDriver->budget.channels) : 0u;
   // THE ECHO FOLLOWS THE TARGET, not the model's leftovers: an FF5/SD2 import previewed through an
   // ff7/ff8/ff9 target plays the PS1 reverb; a SNES target keeps the snapshot's S-DSP echo.
@@ -10841,7 +10861,8 @@ bool MainWindow::previewSpcRow(const std::filesystem::path& path, unsigned sampl
 // THE BYTES-LEVEL PREVIEW, so a synthesised cartridge image (docs/133/134) can audition through
 // the exact same decode/bank/bridge steps a file-backed row takes — one body, two entries.
 bool MainWindow::previewSpcBytesCore(std::vector<std::uint8_t> bytes, unsigned sampleRate,
-                                     const akseq::config::MusicSystemDriver* targetDriver) {
+                                     const akseq::config::MusicSystemDriver* targetDriver,
+                                     bool standaloneSfx) {
   namespace snes = akseq::codec::snes;
   const auto spc = snes::loadSpc(bytes);
   if (!spc.ok()) return false;
@@ -10874,6 +10895,29 @@ bool MainWindow::previewSpcBytesCore(std::vector<std::uint8_t> bytes, unsigned s
       bridge.panTable = song.probe.panTable;
       bridge.volumeTable = song.probe.volumeTable;
       bridge.percussionStatusMin = song.probe.percussionStatusMin;
+      // THE PREVIEW MUST APPLY THE SAME TEMPO LAW AS THE OPEN PATH (2026-10-25 follow-up, the user's
+      // "sound effects playing at the correct speed"). A Song List effect row is a STANDALONE SFX:
+      // the Quintet driver ignores the stream's `$E7` and advances on its own SFX tick, so without
+      // this option the audition honoured 126.95 BPM and played ~16% slow. Music rows get the same
+      // earliest-Tempo-in-time head period the open path sets.
+      if (standaloneSfx) {
+        bridge.fixedTempoPeriod = snes::ninSpcSfxFixedTempoPeriod();
+      } else {
+        const akseq::codec::akao::Event* head = nullptr;
+        for (const auto& track : song.sequence.tracks) {
+          for (const auto& e : track.events) {
+            if (e.category == akseq::codec::akao::Category::Tempo && e.mnemonic != nullptr &&
+                std::string_view(e.mnemonic) == "Tempo" &&
+                (head == nullptr || e.tick <= head->tick)) {
+              head = &e;
+            }
+          }
+        }
+        if (head != nullptr) {
+          bridge.headTempoPeriod =
+              snes::ninSpcTempoPeriodFor(static_cast<std::uint8_t>(head->raw[0]));
+        }
+      }
       if (song.playlist.loopToIndex < song.playlist.items.size() &&
           song.playlist.items[song.playlist.loopToIndex].startTick >= 0) {
         bridge.loopStartTick = song.playlist.items[song.playlist.loopToIndex].startTick;
@@ -10889,7 +10933,16 @@ bool MainWindow::previewSpcBytesCore(std::vector<std::uint8_t> bytes, unsigned s
       options.bank = bank;
       options.image = flattened_;
       options.loop = true;
-      applyPreviewOutputTarget(options, targetDriver);
+      // THE SOURCE'S S-DSP LAW, EXACTLY AS THE OPEN PATH APPLIES IT: without this the preview ran the
+      // PlayStation defaults — pitchRange ExtendSamples instead of the 14-bit wrapping register, no
+      // S-DSP PMON law, and NO ECHO (the user's "can we please get the echo playing in the song list
+      // preview"). The target id is the row's own writer, so an ActRaiser row previews through the
+      // actraiser driver's S-DSP behaviour.
+      applyPreviewOutputTarget(options, targetDriver, /*sourceIsSnesNative=*/true);
+      const std::string previewSourceId = snes::ninSpcProfileId(ninspc.profile);
+      const std::string previewTargetId =
+          targetDriver != nullptr ? std::string(targetDriver->id) : previewTargetDriverId_;
+      applySourcePitchPolicy(options, previewTargetId, previewSourceId);
       auto player = std::make_unique<akseq::play::Player>(sequence, options);
       playback_.playSandbox(std::move(player));
       previewPlaying_ = true;
@@ -11212,7 +11265,8 @@ void MainWindow::previewPlaySong(int row) {
                        ? akseq::codec::snes::buildSnescartSfxSpcFromRom(game, snesIndex, romBytes_)
                        : akseq::codec::snes::buildSnescartSpcFromRom(
                              game, static_cast<std::size_t>(snesIndex), romBytes_);
-      if (image.ok() && previewSpcBytesCore(std::move(*image), previewSampleRate, previewTargetDriver)) {
+      if (image.ok() && previewSpcBytesCore(std::move(*image), previewSampleRate, previewTargetDriver,
+                                               snesEffect)) {
         return;
       }
       songListPane_->setPreviewStatus(false, uiText("songlist.preview.status.error"));
@@ -11225,7 +11279,8 @@ void MainWindow::previewPlaySong(int row) {
       auto image = snesEffect
                        ? akseq::codec::snes::buildNinSpcCartSfxSpc(romBytes_, ninspcCart_, snesIndex)
                        : akseq::codec::snes::buildNinSpcCartSongSpc(romBytes_, ninspcCart_, snesIndex);
-      if (image.ok() && previewSpcBytesCore(std::move(*image), previewSampleRate, previewTargetDriver)) {
+      if (image.ok() && previewSpcBytesCore(std::move(*image), previewSampleRate, previewTargetDriver,
+                                               snesEffect)) {
         return;
       }
       songListPane_->setPreviewStatus(false, uiText("songlist.preview.status.error"));
@@ -12657,6 +12712,7 @@ std::vector<std::string> MainWindow::songListPreviewSelfTest() {
     // THE EFFECT ACCOUNT, read from the sandbox Player itself while it still exists. For a PS1 song this
     // should report `psxReverb[...]`; a SNES song must never reach this branch (it has its own below).
     const std::string effects = playback_.debugSandboxEffectsSummary();
+    const double previewBpm = playback_.debugSandboxBpm();
     // A HALF-STEREO PREVIEW PASSES THE PEAK CHECK. The user's FFX report ("all I can hear is the right
     // channel with reverb") is audible, so the check has to measure BOTH channels and the session flags
     // that produced them: the source material flags main playback derives from the SOURCE (polyphonic
@@ -12687,20 +12743,84 @@ std::vector<std::string> MainWindow::songListPreviewSelfTest() {
                                "or a channel");
       out.push_back(detail);
     }
-    const bool pass = playing && started == 1 && peak > 0 && rateOk && sourceOk;
+    // THE S-DSP ECHO MUST BE IN A PREVIEW TOO (2026-10-25 follow-up, the user's "can we please get
+    // the echo playing in the song list preview"). The N-SPC rows preview through their own writer, so
+    // their Player must report a present, enabled echo that actually processed audio. Before this fix
+    // the preview options forgot the S-DSP family rule for N-SPC and the summary read `snesEcho[absent]`
+    // while the open path played the same snapshot with its echo.
+    const std::string previewDriver = testCase.driver;
+    const bool expectsSdspEcho = previewDriver == "actraiser" || previewDriver == "actraiser2" ||
+                                 previewDriver == "smw";
+    bool echoOk = true;
+    if (expectsSdspEcho) {
+      std::size_t audible = 0;
+      const std::size_t at = effects.find(",audible=");
+      if (at != std::string::npos) audible = std::stoul(effects.substr(at + 9));
+      // SMW's Overworld enters with echo disabled in this capture and turns it on in the
+      // stream, so its requirement stops at "present" (the defect this catches is the
+      // PlayStation default, which reports `snesEcho[absent]`).
+      echoOk = effects.find("snesEcho[present") != std::string::npos &&
+               (previewDriver == "smw" ||
+                (effects.find("snesEcho[present,enabled") != std::string::npos &&
+                 audible > 1000));
+    }
+    (void)previewBpm;
+    const bool pass = playing && started == 1 && peak > 0 && rateOk && sourceOk && echoOk;
     std::snprintf(line, sizeof(line),
                   "songlist preview %s: started=%d playing=%d peak=%d rate=%u/%u %s", testCase.driver,
                   started, playing ? 1 : 0, peak, previewRate, engineRate,
-                  pass ? "PASS: the preview produced audio at the output rate"
+                  (!echoOk ? "FAIL: the preview's S-DSP echo is not running (the N-SPC family "
+                                    "must preview with its own echo, not the PlayStation defaults)"
+                             : pass ? "PASS: the preview produced audio at the output rate"
                        : (started == 0
                               ? "FAIL: the preview never reached the player"
                               : (!rateOk ? "FAIL: the preview renders at a different rate than the output, "
                                            "so it plays at the wrong speed"
                                          : (!sourceOk ? "FAIL: the preview lost the source material flags "
                                                         "(polyphonic/SPU2) or one channel"
-                                                      : "FAIL: the preview started but rendered silence"))));
+                                                      : "FAIL: the preview started but rendered silence")))));
     out.push_back(line);
+    if (!echoOk) {
+      out.push_back(std::string("songlist preview ") + testCase.driver +
+                    ": FAIL: the preview's S-DSP echo is not running (the N-SPC family must preview "
+                    "with its own echo, not the PlayStation defaults)");
+    }
     out.push_back(std::string("songlist preview ") + testCase.driver + ": effects " + effects);
+  }
+
+  // ---- A STANDALONE EFFECT ROW'S PREVIEW RATE (2026-10-25 follow-up) -------------------------------
+  //
+  // The user: "sound effects playing at the correct speed". A Song List effect row is a standalone SFX:
+  // the Quintet driver ignores the stream's $E7 tempo and advances on its own SFX tick, so the preview
+  // bridge must carry the fixed period exactly as `openSpcBytes` does. This builds the real ActRaiser
+  // effect image and previews it through the SAME `previewSpcBytesCore` a row click reaches, with the
+  // `standaloneSfx` flag, then reads the tempo the sandbox Player actually plays. A missing option
+  // reads 126.95 (the composer default the hardware ignores), not the driver's ~147.06.
+  if (std::filesystem::exists("ActRaiser1and2/1/ActRaiser (USA).sfc")) {
+    namespace snes = akseq::codec::snes;
+    std::ifstream sfxRomFile("ActRaiser1and2/1/ActRaiser (USA).sfc", std::ios::binary);
+    std::vector<std::uint8_t> sfxRom((std::istreambuf_iterator<char>(sfxRomFile)),
+                                     std::istreambuf_iterator<char>());
+    const auto cartProbe = snes::probeNinSpcCart(sfxRom);
+    const auto* actrDriver = akseq::config::driverById("actraiser");
+    const auto sfxRows = snes::listNinSpcCartSoundEffects(sfxRom, cartProbe);
+    if (actrDriver != nullptr && !sfxRows.empty()) {
+      auto image = snes::buildNinSpcCartSfxSpc(sfxRom, cartProbe, sfxRows.front().index);
+      const bool started = image.ok() && previewSpcBytesCore(std::move(*image), engineRate,
+                                                             actrDriver, /*standaloneSfx=*/true);
+      const double bpm = started ? playback_.debugSandboxBpm() : 0.0;
+      const double expected = akseq::edit::bpmForPeriod(snes::ninSpcSfxFixedTempoPeriod(), 48);
+      const bool okBpm = bpm > expected * 0.98 && bpm < expected * 1.02;
+      char sfxLine[320];
+      std::snprintf(sfxLine, sizeof(sfxLine),
+                    "songlist preview actr-sfx: started=%d bpm=%.3f expected=%.3f %s", started ? 1 : 0,
+                    bpm, expected,
+                    okBpm ? "PASS: the effect row previews at the driver's SFX tick"
+                          : "FAIL: the effect row previews at the wrong rate (the bridge's fixed SFX "
+                            "period is missing from the preview)");
+      out.push_back(sfxLine);
+      stopSongListPreview();
+    }
   }
 
   // ---- THE IMPULSE TRACKER FOLDER PREVIEW (2026-10-25, docs/148) ------------------------------------

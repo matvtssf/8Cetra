@@ -969,6 +969,12 @@ std::string Playback::debugSandboxEffectsSummary() {
   return sandboxPlayer_->effectsDebugSummary();
 }
 
+double Playback::debugSandboxBpm() {
+  std::lock_guard<std::mutex> lock(sandboxMutex_);
+  if (sandboxPlayer_ == nullptr) return 0.0;
+  return sandboxPlayer_->bpmAtTick(0);
+}
+
 std::string Playback::debugSandboxAllocation() {
   std::lock_guard<std::mutex> lock(sandboxMutex_);
   if (sandboxPlayer_ == nullptr) return "(no sandbox player)";

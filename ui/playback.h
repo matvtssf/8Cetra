@@ -545,6 +545,12 @@ void triggerMetronomeClick(int sound);
   // "the model carries no echo" apart from "the echo is present but never audible" - the user's "the preview
   // sandbox ... is not playing the echo" report needs those separated before a fix is chosen.
   [[nodiscard]] std::string debugSandboxEffectsSummary();
+  // A CHECK HOOK: the tempo the sandbox preview's Player actually plays at, at tick 0. The Song List
+  // effect rows are standalone SFX whose driver ignores the stream tempo; without the bridge's fixed
+  // period the audition honoured the composer default and played ~16% slow. This reads the Player's
+  // own tempo map, so a check fails when the preview's bridge option is missing rather than when a
+  // number in the test is wrong.
+  [[nodiscard]] double debugSandboxBpm();
   // A CHECK HOOK: the CHANNEL-ALLOCATION POLICY the currently-playing sandbox preview's Player was built
   // with ("OneToOne" / "LowestPriority"), or "(no sandbox player)". The preview Player is constructed by
   // the shell from the SELECTED output driver, so this is how a check proves the selection reached the
