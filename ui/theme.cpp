@@ -81,6 +81,7 @@ Theme Theme::dark() {
 
   t.border = QColor(48, 56, 72);
   t.borderStrong = QColor(78, 92, 116);
+  t.itemHairline = QColor(255, 255, 255, 10);  // the list-row hairline the item stylesheets used inline
 
   t.textPrimary = rgb(kTextPrimary);
   t.textDim = rgb(kTextDim);

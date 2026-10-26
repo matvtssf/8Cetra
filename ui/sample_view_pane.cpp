@@ -280,7 +280,7 @@ void SampleViewPane::setTheme(const Theme& theme) {
                     "QLabel#sampleTitle { color: %2; font-weight: bold; font-size: " AKSEQ_QSS_PX_13 "; }"
                     "QLabel#sampleMeta { color: %1; font-size: " AKSEQ_QSS_PX_11 "; font-family: monospace; }"
                     "QListWidget { background: %3; color: %2; border: 1px solid %5; border-radius: 3px; font-size: " AKSEQ_QSS_PX_12 "; selection-background-color: %6; selection-color: %7; outline: none; }"
-                    "QListWidget::item { padding: 5px 10px; border-bottom: 1px solid rgba(255,255,255,0.04); color: %2; }"
+                    "QListWidget::item { padding: 5px 10px; border-bottom: 1px solid %8; color: %2; }"
                     "QListWidget::item:hover { background: %4; color: %7; }"
                     "QListWidget::item:selected, QListWidget::item:selected:active, QListWidget::item:selected:!active { background: %6; color: %7; font-weight: bold; }")
                     .arg(theme_.textDim.name(),         // %1
@@ -289,7 +289,8 @@ void SampleViewPane::setTheme(const Theme& theme) {
                          theme_.panelAltBg.name(),      // %4
                          theme_.border.name(),          // %5
                          theme_.controlBgHover.name(),  // %6
-                         theme_.textOnAccent.name()));  // %7
+                         theme_.textOnAccent.name(),    // %7
+                         theme_.itemHairline.name(QColor::HexArgb)));  // %8
   if (listHeading_ != nullptr) listHeading_->setFont(theme_.uiFont(-1, true));
   if (auto* wave = static_cast<SampleWave*>(wave_)) wave->setTheme(theme);
   update();

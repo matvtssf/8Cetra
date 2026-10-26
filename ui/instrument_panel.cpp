@@ -610,7 +610,7 @@ void InstrumentPanel::setTheme(const Theme& theme) {
                     "QLabel#formLabel { color: %1; font-weight: 600; font-size: " AKSEQ_QSS_PX_11 "; text-transform: uppercase; }"
                     "QLabel#previewCaption { color: %1; font-size: " AKSEQ_QSS_PX_10 "; }"
                     "QListWidget { background: %3; color: %2; border-right: 1px solid %5; border-top: none; border-bottom: none; border-left: none; font-size: " AKSEQ_QSS_PX_12 "; selection-background-color: %6; selection-color: %9; outline: none; }"
-                    "QListWidget::item { padding: 6px 12px; border-bottom: 1px solid rgba(255,255,255,0.04); color: %2; }"
+                    "QListWidget::item { padding: 6px 12px; border-bottom: 1px solid %11; color: %2; }"
                     "QListWidget::item:hover { background: %4; color: %9; }"
                     "QListWidget::item:selected, QListWidget::item:selected:active, QListWidget::item:selected:!active { background: %6; color: %9; font-weight: bold; }"
                     "QLineEdit { background: %4; color: %2; border: 1px solid %10; border-radius: 2px; padding: 4px 10px; min-height: 24px; font-size: " AKSEQ_QSS_PX_12 "; }"
@@ -646,7 +646,8 @@ void InstrumentPanel::setTheme(const Theme& theme) {
                          theme_.accent.name(),          // %7
                          theme_.controlBg.name(),       // %8
                          theme_.textOnAccent.name(),    // %9
-                         theme_.borderStrong.name()));  // %10
+                         theme_.borderStrong.name(),    // %10
+                         theme_.itemHairline.name(QColor::HexArgb));  // %11
   if (typeLabel_ != nullptr) typeLabel_->setFont(theme_.uiFont(-1, true));
   // THE STRIPS HOLD THEIR OWN THEME (border/selection fill) and their knobs are theme-coloured, so a theme
   // change rebuilds them; the preview and the panes above are re-themed directly.

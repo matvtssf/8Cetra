@@ -745,8 +745,9 @@ TrackerView::TrackerView(QWidget* parent) : QWidget(parent) {
   expandChordsBtn_->setFont(theme_.uiFont(-3));
   expandChordsBtn_->setStyleSheet(QStringLiteral(
       "QToolButton { background: %1; color: %2; border: 1px solid %3; border-radius: 2px; padding: 2px 8px; font-weight: bold; }"
-      "QToolButton:checked { background: %4; color: #ffffff; border: 1px solid %4; }")
-      .arg(theme_.controlBg.name(), theme_.textPrimary.name(), theme_.border.name(), theme_.accent.name()));
+      "QToolButton:checked { background: %4; color: %5; border: 1px solid %4; }")
+      .arg(theme_.controlBg.name(), theme_.textPrimary.name(), theme_.border.name(), theme_.accent.name(),
+           theme_.textOnAccent.name()));
   connect(expandChordsBtn_, &QToolButton::toggled, this, &TrackerView::setPolyphonyExpanded);
   headerLayout->addWidget(expandChordsBtn_);
 
@@ -786,8 +787,9 @@ void TrackerView::setTheme(const Theme& theme) {
   if (expandChordsBtn_ != nullptr) {
     expandChordsBtn_->setStyleSheet(QStringLiteral(
         "QToolButton { background: %1; color: %2; border: 1px solid %3; border-radius: 2px; padding: 2px 8px; font-weight: bold; }"
-        "QToolButton:checked { background: %4; color: #ffffff; border: 1px solid %4; }")
-        .arg(theme_.controlBg.name(), theme_.textPrimary.name(), theme_.border.name(), theme_.accent.name()));
+        "QToolButton:checked { background: %4; color: %5; border: 1px solid %4; }")
+        .arg(theme_.controlBg.name(), theme_.textPrimary.name(), theme_.border.name(), theme_.accent.name(),
+             theme_.textOnAccent.name()));
   }
   if (grid_ != nullptr) grid_->setTheme(theme);
 }

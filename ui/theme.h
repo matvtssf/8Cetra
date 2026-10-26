@@ -106,6 +106,7 @@ struct Theme {
   // edges
   QColor border;        // the standard 1px separator
   QColor borderStrong;  // a focused or raised edge
+  QColor itemHairline;  // the faint separator between rows inside a pane's list (carries alpha)
 
   // text
   QColor textPrimary;
