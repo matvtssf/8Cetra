@@ -427,9 +427,29 @@ void EffectLanesView::paintEvent(QPaintEvent* event) {
         if (xB <= xA) continue;
         const int yA = yForValue(ptA.value);
         const int yB = yForValue(ptB.value);
-        QPolygonF poly;
-        poly << QPointF(xA, midY) << QPointF(xA, yA) << QPointF(xB, yB) << QPointF(xB, midY);
-        p.drawPolygon(poly);
+        if (ptA.fadeStart) {
+          if ((yA < midY && yB > midY) || (yA > midY && yB < midY)) {
+            const double frac = static_cast<double>(midY - yA) / static_cast<double>(yB - yA);
+            const double xCross = static_cast<double>(xA) + frac * static_cast<double>(xB - xA);
+            QPolygonF poly1;
+            poly1 << QPointF(xA, midY) << QPointF(xA, yA) << QPointF(xCross, midY);
+            p.drawPolygon(poly1);
+            QPolygonF poly2;
+            poly2 << QPointF(xCross, midY) << QPointF(xB, yB) << QPointF(xB, midY);
+            p.drawPolygon(poly2);
+          } else {
+            QPolygonF poly;
+            poly << QPointF(xA, midY) << QPointF(xA, yA) << QPointF(xB, yB) << QPointF(xB, midY);
+            p.drawPolygon(poly);
+          }
+        } else {
+          QPolygonF hold;
+          hold << QPointF(xA, midY) << QPointF(xA, yA) << QPointF(xB, yA) << QPointF(xB, midY);
+          p.drawPolygon(hold);
+          if (yA != yB) {
+            p.fillRect(QRectF(xB - 0.5, std::min(yA, yB), 1.5, std::abs(yA - yB)), fill);
+          }
+        }
       }
       // Hold the last value to the end of the track:
       if (!lane.points.empty()) {
@@ -461,23 +481,37 @@ void EffectLanesView::paintEvent(QPaintEvent* event) {
       return theme_.effectColour(lane.kind, Theme::EffectSegmentType::Set);
     };
 
-    // By default, have a faint OFF line before any switch command (slur/legato) is used.
-    if (isSwitch) {
+    // Draw faint 0 or off status line BEFORE the first effect is used, so no effect randomly starts:
+    if (!akseq::edit::isDiscreteEffect(lane.kind) && lane.kind != akseq::edit::EffectKind::Velocity) {
+      const auto defaultValForLane = [](akseq::edit::EffectKind kind, bool isSwitchEffect) -> int {
+        if (isSwitchEffect) return 0;
+        if (kind == akseq::edit::EffectKind::Pan || kind == akseq::edit::EffectKind::Crossfade) return 64;
+        if (kind == akseq::edit::EffectKind::Volume) return 127;
+        return 0;
+      };
+
+      const int defaultVal = defaultValForLane(lane.kind, isSwitch);
+      const int yInit = yForValue(defaultVal);
       const int x0 = std::max(originX(), xForTick(0));
+
       QColor faintOff = theme_.effectColour(lane.kind, Theme::EffectSegmentType::FadeOut);
       faintOff.setAlpha(110);
       p.setPen(QPen(faintOff, 1.6, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+
       if (lane.points.empty()) {
-        const int xEnd = xForTick(lastTick);
-        if (xEnd > x0) p.drawLine(x0, yOff, xEnd, yOff);
+        const int xEnd = std::max(x0, xForTick(lastTick));
+        if (xEnd > x0) p.drawLine(x0, yInit, xEnd, yInit);
       } else if (lane.points.front().tick > 0) {
         const int xFirst = xForTick(lane.points.front().tick);
         if (xFirst > x0) {
-          p.drawLine(x0, yOff, xFirst, yOff);
-          if (lane.points.front().value > 0) {
-            const QColor stepCol = theme_.effectColour(lane.kind, Theme::EffectSegmentType::FadeIn);
+          p.drawLine(x0, yInit, xFirst, yInit);
+          const int yFirst = yForValue(lane.points.front().value);
+          if (yFirst != yInit) {
+            const QColor stepCol = (lane.points.front().value > defaultVal)
+                                       ? theme_.effectColour(lane.kind, Theme::EffectSegmentType::FadeIn)
+                                       : theme_.effectColour(lane.kind, Theme::EffectSegmentType::FadeOut);
             p.setPen(QPen(stepCol, 2.4, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
-            p.drawLine(xFirst, yOff, xFirst, yOn);
+            p.drawLine(xFirst, yInit, xFirst, yFirst);
           }
         }
       }

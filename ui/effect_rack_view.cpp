@@ -1828,9 +1828,21 @@ void LaneCanvas::paintLane(QPainter& p, const EffectLane& lane, const QRect& ban
       const int yB = yForValue(ptB.value);
       if (ptA.fadeStart) {
         // A FADE's fill follows the diagonal the envelope draws.
-        QPolygonF poly;
-        poly << QPointF(xA, midY) << QPointF(xA, yA) << QPointF(xB, yB) << QPointF(xB, midY);
-        p.drawPolygon(poly);
+        // If the fade crosses midY (zero crossing), split into two triangles to avoid self-intersecting polygon artifacts:
+        if ((yA < midY && yB > midY) || (yA > midY && yB < midY)) {
+          const double frac = static_cast<double>(midY - yA) / static_cast<double>(yB - yA);
+          const double xCross = static_cast<double>(xA) + frac * static_cast<double>(xB - xA);
+          QPolygonF poly1;
+          poly1 << QPointF(xA, midY) << QPointF(xA, yA) << QPointF(xCross, midY);
+          p.drawPolygon(poly1);
+          QPolygonF poly2;
+          poly2 << QPointF(xCross, midY) << QPointF(xB, yB) << QPointF(xB, midY);
+          p.drawPolygon(poly2);
+        } else {
+          QPolygonF poly;
+          poly << QPointF(xA, midY) << QPointF(xA, yA) << QPointF(xB, yB) << QPointF(xB, midY);
+          p.drawPolygon(poly);
+        }
       } else {
         // A HOLD is not an interpolation: the envelope draws a horizontal line at yA until xB and drops/rises
         // to yB there. The fill has to be the RECTANGLE under that line (plus the step's own sliver), not a
@@ -1875,23 +1887,37 @@ void LaneCanvas::paintLane(QPainter& p, const EffectLane& lane, const QRect& ban
     return theme_.effectColour(lane.kind, Theme::EffectSegmentType::Set);
   };
 
-  // By default, have a faint OFF line before any switch command (slur/legato) is used.
-  if (isSwitch) {
+  // Draw faint 0 or off status line BEFORE the first effect is used, so no effect randomly starts:
+  if (!akseq::edit::isDiscreteEffect(lane.kind) && !isVelocity) {
+    const auto defaultValForLane = [](akseq::edit::EffectKind kind, bool isSwitchEffect) -> int {
+      if (isSwitchEffect) return 0;
+      if (kind == akseq::edit::EffectKind::Pan || kind == akseq::edit::EffectKind::Crossfade) return 64;
+      if (kind == akseq::edit::EffectKind::Volume) return 127;
+      return 0;  // PitchWheel, Vibrato, Tremolo, Reverb, Noise, etc. are 0 / off
+    };
+
+    const int defaultVal = defaultValForLane(lane.kind, isSwitch);
+    const int yInit = yForValue(defaultVal);
     const int x0 = std::max(originX_, xForTick(0));
+
     QColor faintOff = theme_.effectColour(lane.kind, Theme::EffectSegmentType::FadeOut);
     faintOff.setAlpha(110);
     p.setPen(QPen(faintOff, 1.6, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+
     if (lane.points.empty()) {
-      const int xEnd = xForTick(lastTick);
-      if (xEnd > x0) p.drawLine(x0, yOff, xEnd, yOff);
+      const int xEnd = std::max(x0, xForTick(lastTick));
+      if (xEnd > x0) p.drawLine(x0, yInit, xEnd, yInit);
     } else if (lane.points.front().tick > 0) {
       const int xFirst = xForTick(lane.points.front().tick);
       if (xFirst > x0) {
-        p.drawLine(x0, yOff, xFirst, yOff);
-        if (lane.points.front().value > 0) {
-          const QColor stepCol = theme_.effectColour(lane.kind, Theme::EffectSegmentType::FadeIn);
+        p.drawLine(x0, yInit, xFirst, yInit);
+        const int yFirst = yForValue(lane.points.front().value);
+        if (yFirst != yInit) {
+          const QColor stepCol = (lane.points.front().value > defaultVal)
+                                     ? theme_.effectColour(lane.kind, Theme::EffectSegmentType::FadeIn)
+                                     : theme_.effectColour(lane.kind, Theme::EffectSegmentType::FadeOut);
           p.setPen(QPen(stepCol, 2.4, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
-          p.drawLine(xFirst, yOff, xFirst, yOn);
+          p.drawLine(xFirst, yInit, xFirst, yFirst);
         }
       }
     }
@@ -2752,26 +2778,15 @@ void LaneCanvas::paintEffectNodes(QPainter& p, const QRect& band) {
   // Minimum glyph spacing so a dense pan ramp does not turn into a solid bar; the selected node and the ramp
   // handles always draw, because those are the ones the pane can describe.
   int lastDrawnX = std::numeric_limits<int>::min();
-  std::int32_t lastTick = std::numeric_limits<std::int32_t>::min();
-  int sameTickShift = 0;
   for (std::size_t i = 0; i < effectNodes_.size(); ++i) {
     const auto& node = effectNodes_[i];
-    if (node.tick == lastTick) {
-      // Two nodes on the SAME tick (a 0xAA set and the 0xBC arm that starts at tick 0, say) must not hide each
-      // other; a small horizontal stagger makes both visible. The hit test still uses the true tick position,
-      // so a click within a few pixels selects the nearest one.
-      sameTickShift = std::min(sameTickShift + 8, 24);
-    } else {
-      sameTickShift = 0;
-      lastTick = node.tick;
-    }
-    const int x = xForTick(node.tick) + sameTickShift;
-    if (x < band.left() || x > band.right()) continue;
+    const int x = xForTick(node.tick);
+    if (x < band.left() - 8 || x > band.right() + 8) continue;
     const bool selected = effectNodeSelected(static_cast<int>(i));
-    if (!selected && !node.rampEnd && x - lastDrawnX < 3) continue;
+    if (!selected && !node.rampEnd && std::abs(x - lastDrawnX) < 3) continue;
+    lastDrawnX = x;
     const int y = yForEffectNode(effectNodeLaneValue(node), band);
     paintEffectGlyph(p, node, x, y, selected);
-    if (x > lastDrawnX) lastDrawnX = x;
   }
   p.restore();
 }
