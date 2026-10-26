@@ -74,4 +74,9 @@ struct DiscImage {
 [[nodiscard]] base::Result<ByteVec> readDiscFile(const DiscImage& disc, std::size_t index,
                                                  std::size_t cap);
 
+// An arbitrary USER-DATA byte range of the image (a file's head, a sector run), with the same cap and
+// extent checks. For a detector that wants a cheap probe of a large carrier without reading it whole.
+[[nodiscard]] base::Result<ByteVec> readDiscRange(const DiscImage& disc, std::uint64_t userByteOffset,
+                                                  std::size_t size, std::size_t cap);
+
 }  // namespace akseq::codec::psx

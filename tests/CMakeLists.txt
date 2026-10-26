@@ -1881,6 +1881,19 @@ target_compile_definitions(ff7_iso PRIVATE "AKSEQ_FF7PSF_DIR=\"${CMAKE_SOURCE_DI
 add_test(NAME ff7_iso COMMAND ff7_iso)
 set_tests_properties(ff7_iso PROPERTIES SKIP_RETURN_CODE 3 TIMEOUT 300)
 
+# THE SNTp GAMES ON A DISC IMAGE (codec/psx/sntp_iso.h, 2026-10-25, the user: "I really don't think our ISO
+# support should only work on FF7"): against the user's Chrono Trigger PSX disc image this pins the probe, the
+# overlay scan (158 unique sequences from 199 blocks, 75 titled by sequence SHA-256), the payload identified
+# by content (SND/CHRONO.VB, 407,584 B), the one embedded SNES cartridge (ROM.BIN, 4 MB, HiROM Japan, valid
+# checksum), and decode of titled + untitled rows through the ordinary PSX importer (with the user's sample
+# names). Fixture-backed: exits 3 (SKIP) when CTPSX/iso is absent.
+add_executable(sntp_iso sntp_iso.cpp)
+target_link_libraries(sntp_iso PRIVATE akseq_core)
+target_compile_options(sntp_iso PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
+target_compile_definitions(sntp_iso PRIVATE "AKSEQ_CTPSX_ISO_DIR=\"${CMAKE_SOURCE_DIR}/CTPSX/iso\"")
+add_test(NAME sntp_iso COMMAND sntp_iso)
+set_tests_properties(sntp_iso PROPERTIES SKIP_RETURN_CODE 3 TIMEOUT 300)
+
 # THE SNES NOISE CLOCK (2026-10-22, docs/128): the user's report that FF4's noise clock did not match CT's.
 # Pins the 0x80|NCK encoding for all four drivers (FF4 V1 / FF5 V3 were bare operands the Player read as a
 # PSX clock), the write-side inverse used by the SPC writers, the per-game decoded-corpus event/raw pins for

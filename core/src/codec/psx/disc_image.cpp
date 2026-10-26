@@ -571,4 +571,11 @@ base::Result<ByteVec> readDiscFile(const DiscImage& disc, std::size_t index, std
   return readUserRange(disc.openedPath, layout, file.offset, file.size, cap);
 }
 
+base::Result<ByteVec> readDiscRange(const DiscImage& disc, std::uint64_t userByteOffset,
+                                    std::size_t size, std::size_t cap) {
+  const SectorLayout layout{disc.format, disc.trackBaseOffset, disc.sectorBytes,
+                            disc.userOffset, disc.userBytes};
+  return readUserRange(disc.openedPath, layout, userByteOffset, size, cap);
+}
+
 }  // namespace akseq::codec::psx

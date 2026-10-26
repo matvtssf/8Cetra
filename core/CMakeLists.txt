@@ -188,6 +188,11 @@ src/codec/snes/ff5_rom_songs_data.cpp
   # FF7 ON A DISC IMAGE (docs/124, 2026-10-22): FF7 identification, AKAO sequence discovery, and the playback
   # image assembled from the disc's own SOUND/INSTR tables. Built on the shared disc layer above.
   src/codec/psx/ff7_iso.cpp
+  # SNTp SONGS ON A DISC IMAGE (2026-10-25, the user: "I really don't think our ISO support should only work
+  # on FF7"): the SNTp overlays on the shared disc layer, named by sequence SHA-256 (the generated title
+  # table), the sample payload identified by content, embedded SNES cartridges listed on a full header, and
+  # the flattened image the PSX importer already reads assembled at decode time.
+  src/codec/psx/sntp_iso.cpp
   # THE FFX / SQUARE PS2 INPUT DRIVER (docs/123): BGM event walk + WD bank, pure function of the
   # two minipsf2 member spans (the container half lives in src/psf/psf_file.cpp).
   src/codec/ps2/square_ps2_import.cpp
