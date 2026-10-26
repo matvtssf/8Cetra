@@ -54,6 +54,7 @@ class QComboBox;
 class QDialog;
 class QLabel;
 class QToolButton;
+class QScrollBar;
 
 namespace akseq::ui {
 
@@ -257,6 +258,7 @@ class EffectRackView : public QWidget {
 
   [[nodiscard]] QStackedWidget* stackWidget() const noexcept { return stack_; }
   [[nodiscard]] QTabBar* tabBar() const noexcept { return tabs_; }
+  [[nodiscard]] QScrollBar* verticalScrollBar() const noexcept { return vScrollBar_; }
 
   void setSnapToNote(bool on);
   void setGridSnapTicks(int ticks);
@@ -268,6 +270,9 @@ class EffectRackView : public QWidget {
   void openEffectDirect(akseq::edit::EffectKind kind);
   void setReverbTypeRequested(int type);
 
+ protected:
+  void resizeEvent(QResizeEvent* event) override;
+
  signals:
   void tabChanged(int index);
   void effectAddRequested(akseq::edit::EffectKind kind);
@@ -275,6 +280,8 @@ class EffectRackView : public QWidget {
   void reverbTypeChanged(int type);
 
  private:
+  void updateScrollBars();
+  QScrollBar* vScrollBar_ = nullptr;
   // Rebuild the tab bar and the stack from `kinds_`. Called only from the constructor and `setTabs`, so the
   // tab list and the pages can never disagree about which effects are inserted.
   void rebuildTabs();

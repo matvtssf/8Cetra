@@ -4263,12 +4263,37 @@ void MainWindow::applyTheme() {
     QSplitter::handle { background: @border; }
     QSplitter::handle:hover { background: @borderStrong; }
     QStatusBar { background: @sidebar; color: @faint; border-top: 1px solid @border; }
-    QScrollBar:horizontal, QScrollBar:vertical {
-      background: @pane; width: @sb; height: @sb; margin: 0; }
+    QScrollBar:vertical {
+      background: @pane; width: @sb; margin: @sb 0 @sb 0; border: none; }
+    QScrollBar:horizontal {
+      background: @pane; height: @sb; margin: 0 @sb 0 @sb; border: none; }
     QScrollBar::handle:horizontal, QScrollBar::handle:vertical {
       background: @thumb; border-radius: @radiusSmall; min-width: 20px; min-height: 20px; }
     QScrollBar::handle:hover { background: @borderStrong; }
-    QScrollBar::add-line, QScrollBar::sub-line { width: 0; height: 0; }
+    QScrollBar::sub-line:vertical {
+      subcontrol-position: top; subcontrol-origin: margin; height: @sb; width: @sb;
+      background: @control; border: 1px solid @border; border-radius: @radiusSmall; }
+    QScrollBar::sub-line:vertical:hover { background: @hover; border-color: @accent; }
+    QScrollBar::sub-line:vertical:pressed { background: @pressed; }
+    QScrollBar::add-line:vertical {
+      subcontrol-position: bottom; subcontrol-origin: margin; height: @sb; width: @sb;
+      background: @control; border: 1px solid @border; border-radius: @radiusSmall; }
+    QScrollBar::add-line:vertical:hover { background: @hover; border-color: @accent; }
+    QScrollBar::add-line:vertical:pressed { background: @pressed; }
+    QScrollBar::up-arrow:vertical { image: url(:/icons/arrow.up.svg); width: 8px; height: 8px; }
+    QScrollBar::down-arrow:vertical { image: url(:/icons/arrow.down.svg); width: 8px; height: 8px; }
+    QScrollBar::sub-line:horizontal {
+      subcontrol-position: left; subcontrol-origin: margin; width: @sb; height: @sb;
+      background: @control; border: 1px solid @border; border-radius: @radiusSmall; }
+    QScrollBar::sub-line:horizontal:hover { background: @hover; border-color: @accent; }
+    QScrollBar::sub-line:horizontal:pressed { background: @pressed; }
+    QScrollBar::add-line:horizontal {
+      subcontrol-position: right; subcontrol-origin: margin; width: @sb; height: @sb;
+      background: @control; border: 1px solid @border; border-radius: @radiusSmall; }
+    QScrollBar::add-line:horizontal:hover { background: @hover; border-color: @accent; }
+    QScrollBar::add-line:horizontal:pressed { background: @pressed; }
+    QScrollBar::left-arrow:horizontal { image: url(:/icons/arrow.left.svg); width: 8px; height: 8px; }
+    QScrollBar::right-arrow:horizontal { image: url(:/icons/arrow.right.svg); width: 8px; height: 8px; }
     QScrollBar::add-page, QScrollBar::sub-page { background: transparent; }
   )");
 

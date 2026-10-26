@@ -37,6 +37,8 @@
 #include <QPolygonF>
 #include <QRegularExpression>
 #include <QResizeEvent>
+#include <QScrollBar>
+#include <QWheelEvent>
 #include <QSignalBlocker>
 #include <QStringList>
 #include <QStyleOptionTab>
@@ -831,6 +833,14 @@ class LaneCanvas : public QWidget {
     if (switchInfo_ != nullptr) switchInfo_->setTheme(theme_);
     update();
   }
+  int scrollY_ = 0;
+  void setScrollY(int sy) {
+    if (scrollY_ == sy) return;
+    scrollY_ = sy;
+    update();
+  }
+  [[nodiscard]] int scrollY() const noexcept { return scrollY_; }
+  [[nodiscard]] int totalContentHeight() const;
   void setModel(const akseq::codec::akao::Sequence* seq, int track) {
     seq_ = seq;
     track_ = track;
@@ -1135,6 +1145,7 @@ class LaneCanvas : public QWidget {
   void mouseMoveEvent(QMouseEvent* event) override;
   void mouseReleaseEvent(QMouseEvent* event) override;
   void resizeEvent(QResizeEvent* event) override;
+  void wheelEvent(QWheelEvent* event) override;
 
  private:
   void rebuild();
@@ -2078,7 +2089,7 @@ QRect LaneCanvas::effectBandRect() const {
   const int available = std::max(60, height() - kPlotPad);
   const int bandH = std::clamp(static_cast<int>(std::lround(static_cast<double>(available) * verticalZoom_)),
                                kBigLaneHeight / 2, available * 4);
-  const int top = (available - bandH) / 2;
+  const int top = (available - bandH) / 2 - scrollY_;
   return QRect(originX_, top, std::max(1, width() - originX_), bandH);
 }
 
@@ -4378,6 +4389,39 @@ void LaneCanvas::mouseReleaseEvent(QMouseEvent* event) {
   update();
 }
 
+int LaneCanvas::totalContentHeight() const {
+  if (page_ == 0) {
+    int total = (!tempo_.empty() ? (kTempoHeight + kLaneGap) : 0);
+    const int bandH = std::clamp(static_cast<int>(std::lround(kLaneHeight * verticalZoom_)), 18, 220);
+    total += static_cast<int>(lanes_.size()) * (bandH + kLaneGap);
+    return total;
+  }
+  const int available = std::max(60, height() - kPlotPad);
+  const int bandH = std::clamp(static_cast<int>(std::lround(static_cast<double>(available) * verticalZoom_)),
+                               kBigLaneHeight / 2, available * 4);
+  return bandH;
+}
+
+void LaneCanvas::wheelEvent(QWheelEvent* event) {
+  if (event->modifiers() & Qt::ControlModifier) {
+    const int numDegrees = event->angleDelta().y() / 8;
+    const int numSteps = numDegrees / 15;
+    if (numSteps != 0 && rackView_ != nullptr) {
+      rackView_->setVerticalZoom(rackView_->verticalZoom() * (numSteps > 0 ? 1.15 : 0.85));
+    }
+    event->accept();
+    return;
+  }
+  const int delta = event->angleDelta().y();
+  if (rackView_ != nullptr && rackView_->verticalScrollBar() != nullptr) {
+    QScrollBar* bar = rackView_->verticalScrollBar();
+    bar->setValue(bar->value() - delta / 2);
+    event->accept();
+    return;
+  }
+  QWidget::wheelEvent(event);
+}
+
 void LaneCanvas::resizeEvent(QResizeEvent* event) {
   QWidget::resizeEvent(event);
   positionEditor();
@@ -4445,11 +4489,11 @@ void LaneCanvas::paintEvent(QPaintEvent* event) {
   // to the bottom of the pane. It is drawn first; the effect rows follow, one row per in-use tab (rebuild()
   // builds that list). With more rows than fit, the lower rows are clipped - the pane has never been a scroll
   // area, and that is unchanged.
-  int y = 0;
+  int y = -scrollY_;
   if (page_ == 0 && !tempo_.empty()) {
-    const QRect tempoRow(originX_, 0, std::max(1, viewW - originX_), kTempoHeight);
+    const QRect tempoRow(originX_, y, std::max(1, viewW - originX_), kTempoHeight);
     paintTempoRow(p, tempoRow);
-    y = kTempoHeight + kLaneGap;
+    y += kTempoHeight + kLaneGap;
   }
   if (track_ < 0) {
     p.setPen(theme_.textFaint);
@@ -5212,8 +5256,25 @@ EffectRackView::EffectRackView(QWidget* parent) : QWidget(parent) {
   headerLayout->addWidget(snapGridCombo_);
   layout->addWidget(headerBar_, 0);
 
-  stack_ = new QStackedWidget(this);
-  layout->addWidget(stack_, 1);
+  auto* centerRow = new QWidget(this);
+  auto* centerLayout = new QHBoxLayout(centerRow);
+  centerLayout->setContentsMargins(0, 0, 0, 0);
+  centerLayout->setSpacing(0);
+
+  stack_ = new QStackedWidget(centerRow);
+  centerLayout->addWidget(stack_, 1);
+
+  vScrollBar_ = new QScrollBar(Qt::Vertical, centerRow);
+  vScrollBar_->setSingleStep(20);
+  centerLayout->addWidget(vScrollBar_, 0);
+
+  connect(vScrollBar_, &QScrollBar::valueChanged, this, [this](int val) {
+    for (LaneCanvas* page : pages_) {
+      if (page != nullptr) page->setScrollY(val);
+    }
+  });
+
+  layout->addWidget(centerRow, 1);
 
   tabs_ = new RackTabBar(this);
   tabs_->setExpanding(false);
@@ -5398,7 +5459,25 @@ void EffectRackView::setVerticalZoom(double factor) {
     if (page != nullptr) page->setVerticalZoom(verticalZoom_);
   }
   if (vZoomWidget_ != nullptr) vZoomWidget_->update();
+  updateScrollBars();
   update();
+}
+
+void EffectRackView::resizeEvent(QResizeEvent* event) {
+  QWidget::resizeEvent(event);
+  updateScrollBars();
+}
+
+void EffectRackView::updateScrollBars() {
+  if (vScrollBar_ == nullptr || stack_ == nullptr) return;
+  int maxContentH = 0;
+  for (LaneCanvas* page : pages_) {
+    if (page != nullptr) maxContentH = std::max(maxContentH, page->totalContentHeight());
+  }
+  const int viewH = stack_->height();
+  const int range = std::max(0, maxContentH - viewH);
+  vScrollBar_->setRange(0, range);
+  vScrollBar_->setPageStep(viewH > 0 ? viewH : 100);
 }
 
 void EffectRackView::setSnapGrid(const akseq::ui::SnapGrid& grid, int ticksPerBeat, int beatsPerMeasure,
@@ -5782,6 +5861,7 @@ void EffectRackView::rebuildTabs() {
   // THE MARKERS TAB IS HIDDEN WHEN THERE IS NOTHING IN IT (the user's audit, 2026-10-25: "markers is showing
   // but no markers in"). See applyMarkersTabVisibility for which documents that is.
   applyMarkersTabVisibility();
+  updateScrollBars();
   lastPaintMs_ = 0.0;
 }
 
