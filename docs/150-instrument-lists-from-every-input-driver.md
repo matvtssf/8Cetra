@@ -172,6 +172,14 @@ reached.
 * The user's own scenario was re-run both ways: the ROM route
   (`--rom ActRaiser (USA).sfc --snes-song 0`) reports `snes import: bank in use: N-SPC sample bank
   (54 articulations, from this snapshot)` and the Instruments tab lists 54 rows.
+* **THE PACKAGED BINARY THE USER RUNS was then verified directly** (the running window was closed by then,
+  so the canonical link and `tools\package_dist.ps1 -BuildDir build-ui` both succeeded; the package is
+  `dist\8Cetra-ad50abb-win64.zip`, tree at `dist\8Cetra`). `dist\8Cetra\8Cetra.exe`, the same commands:
+  ActRaiser 1 "01 Opening" lists **34** rows (`... Instrument 120`, `Instrument 122`, `Drum 0`, `Drum 1`),
+  SD3 "201 Left-Handed Wolf" lists **17** (`Drum 2`, `Drum 9`; track 1's row reads `Drum 2`),
+  CT "102 Chrono Trigger" still lists **30**, and `--selftest-convert --spc CTSNES\102 Chrono Trigger.spc`
+  prints `convert self-test: PASS` and exits 0. Screenshot looked at:
+  `shots/150-dist-actraiser-instruments.png` - `INSTRUMENTS (34)` with `KEY MAP ... R1 SAMPLE 0 KEYS 0-127`.
 
 ---
 
