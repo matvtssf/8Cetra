@@ -2544,3 +2544,14 @@ song's ROM plan; the suspects are the streamed `noise2.wav` substitution into sl
 out-of-range slot-137 row -- one symptom sentence would settle it), and the **delayed note starts** on Boss
 Battle 1 / Bike Chase / Last Battle (first-note dump: tracks enter at ticks 96..624; must separate composition
 lead-in from a playback shift before editing). Full ctest/selftests/package for this round: see the round report.
+
+Package and verification for this round. The shared tree ran `ctest --test-dir build-ui` **186/187** after the
+three fixes; the single red is the **pre-existing, unrelated** `ninspc_decode_audit` (`$00 is the End event`),
+which is red before and after this round and is not a CT test -- every CT test is green (`ct_snes` 533 checks,
+`sntp_iso` 55). The package was built from a CLEAN worktree at `52b7de4` **without any junctions**: its
+`CTSNES` fixture and the `scratch/ct/samples` audition BRR were COPIED into the temp tree (the new AGENTS
+section 12), where `ct_snes` again reports **533 checks / 0 failures** on the packaged sources. Artifact:
+`dist\8Cetra-52b7de4-win64.zip`, 41 files, sha256
+`926FB641B721170AC99BFB9E8D83D62BB51CFB3B45C66C9D40EDF036E986B4CA`, promoted to `dist\8Cetra`. The promoted
+exe opens Frog's Theme (`snes-bank` from snapshot `119 Frog's Theme.spc`, `target bake target=ct source=ct`)
+and `308 Undersea Palace` (`spc-bank` 24 articulations), and `--ui-strings` resolves 261/261 in en and ja.
