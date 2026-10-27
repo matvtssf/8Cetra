@@ -2514,3 +2514,33 @@ rows with the embedded cartridge's driver), and the Song List dialog/pane resolv
 suggested target through it; the PSX rows keep FF9. Pinned by `--selftest-song-tabs` with `--iso`
 (`song tabs iso target: PASS: SFC row suggests ct (want ct); PSX row suggests ff9 (want ff9)`), which also
 exposed and fixed an empty-sound-effects-tab false FAIL on this disc.
+
+## Chrono Trigger SNES follow-up round: echo delay, Frog's Theme bends, Undersea PWM pitch (2026-10-27)
+
+Three of the user's reported defects are fixed, each measured and committed with its evidence:
+
+* **Wrong echo settings on a number of songs** (`8135fa1`). The CT ROM route hardcoded EDL 5 (80 ms) for every
+  song (plus corpus-default EFB/EVOL/FIR/EON) because a cartridge song has no register block. Measured across
+  the 92 captures, EDL is **3..15** and only **24/92** are at 5. `tools/make_ct_rom_echo.py` bakes each song's
+  canonical capture's DSP echo registers and `decodeFf6RomSongToFf7` feeds them to the converter; the PSX
+  reverb preset follows the per-song delay. `ct_snes` 527 checks green.
+* **Frog's Theme bends far too deep / like a transposition** (`ddc9b51`). Only the `.spc` route filled
+  `Ff6ConvertOptions::ctProgramTuning` (ARAM `$1F00`) and called `ff6AnnotateCtDriverPitchSlides`; the ROM/SNES
+  route did neither, so every cartridge CT bend used the old semitone-ratio model. The tuning page is now baked
+  per ROM song (95 x 64) and the annotation runs: **Frog's Theme (song 42) gets 34 driver-ramp slides, 0
+  before**. `ct_snes` 532 green.
+* **Undersea Palace's PWM pitch** (`4f2804d`). The dense S-DSP trace in the tree
+  (`scratch/ct/pwm_fine_308 Undersea Palace.json`) shows voice 0/1 sounding SRCN 16 at PITCH
+  **2856/4280/4534/5712** for model keys **65/72/73/77** (exact equal temperament, 4280 at key 72). The 56 kHz /
+  112-sample row plays 500.0 Hz at unity, so key 72 needs **+76.5 cents**; the old stored-rate fold put it at
+  key 62, about **9 semitones sharp**. The row is now key 72 + 77 cents. `ct_snes` 533 green.
+
+Also this round: `AGENTS.md` gained **section 12** (never delete user data; fixtures read-only; no junctioned
+build/worktree trees; enumerate reparse points first; quarantine over delete) after the fixture-deletion
+incident, and `ff6_spc_dump` prints event operands (needed to identify the PWM track).
+
+Still open from the user's list: **Quiet Beach .spc is broken hard** (its samples are provably identical to the
+song's ROM plan; the suspects are the streamed `noise2.wav` substitution into slot 4's shared SFX sample and the
+out-of-range slot-137 row -- one symptom sentence would settle it), and the **delayed note starts** on Boss
+Battle 1 / Bike Chase / Last Battle (first-note dump: tracks enter at ticks 96..624; must separate composition
+lead-in from a playback shift before editing). Full ctest/selftests/package for this round: see the round report.
