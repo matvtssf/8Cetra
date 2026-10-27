@@ -12,7 +12,8 @@
 //   * a SYNTHETIC stream that pins $EB (end with one consumed operand), $F7/$F8/$F9/$FA/$FD/$FE widths and
 //     non-terminating behaviour, $E8's one-shot duration, the typed $F4/$F7/$F8 records and the percussion
 //     mode -- none of which occur in enough of the corpus to be pinned there -- AND the same bytes decoded
-//     as FF6, to prove the FF6/CT walk is untouched (its $E8 is still a no-op).
+//     as FF6, to prove the FF6/CT walk keeps its variant widths while `$E8` now applies there too (2026-10-27,
+//     the Boss Battle 1 delayed-start fix; see the assertion near the end of the synthetic block).
 //
 // THE FIXTURE-GATED HALF runs on `RDSNES/` (the user's 24 snapshots; gitignored) and exits 3 (SKIP) without
 // it:
@@ -301,17 +302,19 @@ int main() {
             "$FA's selector and destination operands are kept raw in the event");
     }
 
-    // THE SAME BYTES AS FF6 MUST KEEP FF6'S BEHAVIOUR: in particular $E8 is a no-op there (the documented
-    // counted drop) and the FF6 widths make the old walk read this stream differently. This is the
-    // "FF6/CT decodes stay byte-identical" requirement, expressed where a change would be visible.
+    // THE SAME BYTES AS FF6: the WIDTHS still differ per variant (which is what the rest of this block pins),
+    // and since 2026-10-27 `$E8` is honoured for FF6/CT too -- VGMTrans applies it for every V4 minor version,
+    // and ignoring it was the reported Boss Battle 1 delayed start (six tracks 190 ticks late against the
+    // in-tree VGMTrans MIDI; docs/94 section 6J). So the second note must now take the override 20, not
+    // ladder[1] = 96.
     options.variant = Ff6Variant::FinalFantasy6;
     const auto ff6 = decodeFf6RomSong(synth.image, synth.song, options, kFf6DriverBaseUnknown);
     Check(ff6.ok(), "the same synthetic image still decodes as FF6");
     if (ff6.ok()) {
       const Ff6Track& ff6Track = ff6.value.tracks[0];
-      Check(ff6Track.notes.size() >= 2 && ff6Track.notes[1].duration == 96 &&
-                !ff6Track.notes[1].durationOverridden,
-            "FF6's $E8 stays a no-op: the second note keeps ladder[1] = 96, not the BSGAME override 20");
+      Check(ff6Track.notes.size() >= 2 && ff6Track.notes[1].duration == 20 &&
+                ff6Track.notes[1].durationOverridden,
+            "FF6's $E8 override applies: the second note takes the operand 20, not ladder[1] = 96");
       Check(ff6Track.end == Ff6TrackEnd::CpuJump,
             "the same bytes under FF6's widths end the walk at $FC CpuControlledJump (a different command "
             "there), which is the byte-identical FF6 behaviour this task requires");
