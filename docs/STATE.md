@@ -2612,3 +2612,29 @@ promoted exe's Quiet Beach render differs from the pre-fix build in 56.7% of sam
 Quiet Beach pitch wrapping -- a 15 s render of the real song produced ZERO Player-level pitch wraps (the
 `WrapSnes` path never crossed its modulus), so the remaining candidate is the song's own C8 sawtooth ramps
 (+10 semitones in 3 ticks, -45 over 56 ticks), which still needs its hardware semantics settled.
+**THE STREAMED NOISE WAS A TONE -- FIXED AND SHIPPED (2026-10-27, commit `f2290e2`, docs/94 6D4.8).** The user,
+after 651825d reached the right row: *"the streaming noise sounds wrong, it sounds like a tone when it's not
+supposed to be a tone."* Measured cause: the resident SFX row's own loop is 48 samples, so per-frame reference cuts
+repeated at 44100/48 = 919 Hz; the shipped 651825d Quiet Beach render put **25.6% of its spectral energy within 2 Hz
+of 807.8 Hz**. Fix: a streamed row whose loop cannot hold a frame is no longer animated -- the row becomes the
+user's reference recording as ONE 44.1 kHz looping sample (1484 SPU-ADPCM blocks, 41,552 samples, 0.942222 s, the
+PS1 export's own measured long loop), appended on a block boundary with the level fixed at the captured row's
+13,402.6 RMS. Gated on the sequence selecting PROGRAM 7 (six CT fixtures do); the cartridge route applies the same
+replacement inside its song section, so the cartridge/snapshot byte-identical-prefix parity still holds.
+Verification: ct_snes 535/0; streamed_samples 207/0 (Quiet Beach SRCN 7 stored 44.1 kHz with the whole 23,744-byte
+loop and NO animation; channel-6 solo spectral flatness 0.5502 against the reference's 0.2205; the 807.8 Hz share
+0.2558 -> 0.0009; Lavos, which never selects program 7, keeps its captured row). Package built from a clean
+detached worktree `C:\AI_Work\ctpkg_f2290e2` (no fixtures copied, no junctions) at `f2290e2`:
+`dist\8Cetra-f2290e2-win64.zip`, 41 files, sha256
+`4895DD1A82124CC93BADE17D9DC704887000FFED98F730A46F06E32B5CDDF098`, promoted to `dist\8Cetra`. The PACKAGED exe
+was verified itself: its bank report contains "the streamed-noise row is the user's reference recording as ONE
+looping sample: 1484 SPU-ADPCM block(s), 41552 sample(s) at 44.1 kHz (0.942222 s)", and its Quiet Beach render's
+807.8 Hz share is **0.0009** against 0.2558 before the fix.
+
+**STILL OPEN (user's parallel report): "even Frog's Theme is bending at the wrong pitches".** Measurements so far:
+the ROM slide annotation's positions match the hardware S-DSP PITCH registers in 13/14 cases; per-track solo renders
+put the fundamentals at equal temperament (track 0 -6 cents, track 7 -14 cents); track 1's alternating +/-2 semitone
+`$C8` pair does play down then up as annotated (+2.2 semitones measured on the up-ramp). No defect has been
+reproduced in that path yet, so this needs the user's concrete reference (which note/bar, and what the game does
+instead) or a hardware-audio oracle Mesen does not currently expose.
+
