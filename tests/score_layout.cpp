@@ -485,6 +485,36 @@ void checkRhythmResolutionScaling() {
         "under 1/8 resolution four 96-tick notes fit in a single 4/4 bar");
 }
 
+void checkMultiSystemMeasureCoordinates() {
+  // A song with 16 bars (16 * 192 ticks).
+  // On a narrow page (1 bar per system), there are 16 distinct rows / systems.
+  // The system's Y bounds and systemIndexForTick must match each row exactly, so clicking on lower rows
+  // never jumps to row 1.
+  std::vector<Event> events;
+  for (int i = 0; i < 16; ++i) events.push_back(noteEvent(i * 192, 60, 192));
+  const Sequence seq = makeSong(events, true);
+
+  ScoreOptions options;
+  options.pageWidth = 420.0;
+  const ScoreLayout layout = akseq::view::buildScoreLayout(seq, options);
+  check(layout.systems.size() == 16, "16 bars on a narrow page produce 16 systems");
+  if (layout.systems.size() != 16) return;
+
+  bool allSystemsMatchY = true;
+  for (std::size_t s = 0; s < layout.systems.size(); ++s) {
+    const double midY = (layout.systems[s].topY + layout.systems[s].bottomY) / 2.0;
+    allSystemsMatchY = allSystemsMatchY && (layout.systemAtY(midY) == static_cast<int>(s));
+  }
+  check(allSystemsMatchY, "systemAtY correctly identifies every system from its Y coordinate");
+
+  bool allTicksMatchSystem = true;
+  for (std::size_t s = 0; s < 16; ++s) {
+    const std::int32_t barStart = static_cast<std::int32_t>(s * 192);
+    allTicksMatchSystem = allTicksMatchSystem && (layout.systemIndexForTick(barStart) == static_cast<int>(s));
+  }
+  check(allTicksMatchSystem, "systemIndexForTick maps every bar to its own system row");
+}
+
 // ---- 9. no-note guard ------------------------------------------------------------------------
 void checkEmptySongIsNotACrash() {
   Sequence seq;
@@ -515,6 +545,7 @@ int main() {
   checkTripletsArePrinted();
   checkSystemBoundaryIsInclusive();
   checkRhythmResolutionScaling();
+  checkMultiSystemMeasureCoordinates();
   checkEmptySongIsNotACrash();
   std::printf("%d check(s), %d failure(s)\n", g_checks, g_failures);
   return g_failures == 0 ? 0 : 1;

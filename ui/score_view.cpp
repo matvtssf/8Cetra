@@ -46,6 +46,7 @@ using akseq::view::ScoreClef;
 using akseq::view::ScoreClefPolicy;
 using akseq::view::ScoreGrouping;
 using akseq::view::ScoreLayout;
+using akseq::view::ScoreMeasure;
 using akseq::view::ScoreNote;
 using akseq::view::ScoreOptions;
 using akseq::view::ScoreRest;
@@ -424,8 +425,9 @@ class ScoreCanvas : public QAbstractScrollArea {
       onAudition_(hitTrack_, hitKey_);
       return;
     }
-    const std::int32_t modelTick = tickForPageX(pagePos.x());
-    if (onSeek_ && modelTick >= 0) onSeek_(modelToMusic(modelTick));
+    // A click on any system seeks the playhead directly to the clicked row and measure:
+    const std::int32_t musicTick = tickForPagePos(pagePos);
+    if (onSeek_ && musicTick >= 0) onSeek_(musicTick);
   }
 
   void mouseMoveEvent(QMouseEvent* event) override {
@@ -603,15 +605,59 @@ class ScoreCanvas : public QAbstractScrollArea {
     return false;
   }
 
-  [[nodiscard]] std::int32_t tickForPageX(double pageX) const {
-    for (const auto& measure : layout_.measures) {
-      if (pageX >= measure.x && pageX < measure.x + measure.width) {
-        const double usable = std::max(measure.width - 20.0, 10.0);
-        const double within = std::clamp((pageX - measure.x - 10.0) / usable, 0.0, 1.0);
-        return measure.startTick + static_cast<std::int32_t>(within * measure.ticks);
+  [[nodiscard]] std::int32_t tickForPagePos(const QPointF& pagePos) const {
+    if (layout_.systems.empty() || layout_.measures.empty()) return -1;
+    // 1. Identify which system (row) was clicked using the Y coordinate:
+    int systemIndex = layout_.systemAtY(pagePos.y());
+    if (systemIndex < 0) {
+      double bestDist = 1e9;
+      for (std::size_t i = 0; i < layout_.systems.size(); ++i) {
+        const double midY = (layout_.systems[i].topY + layout_.systems[i].bottomY) / 2.0;
+        const double dist = std::abs(midY - pagePos.y());
+        if (dist < bestDist) {
+          bestDist = dist;
+          systemIndex = static_cast<int>(i);
+        }
       }
     }
-    return -1;
+    if (systemIndex < 0 || static_cast<std::size_t>(systemIndex) >= layout_.systems.size()) {
+      return -1;
+    }
+
+    // 2. Identify which measure in that system was clicked using the X coordinate:
+    const ScoreSystem& sys = layout_.systems[static_cast<std::size_t>(systemIndex)];
+    if (sys.measureCount <= 0 || sys.firstMeasure < 0 ||
+        static_cast<std::size_t>(sys.firstMeasure) >= layout_.measures.size()) {
+      return -1;
+    }
+
+    for (int i = 0; i < sys.measureCount; ++i) {
+      const int bar = sys.firstMeasure + i;
+      if (bar < 0 || static_cast<std::size_t>(bar) >= layout_.measures.size()) continue;
+      const ScoreMeasure& m = layout_.measures[static_cast<std::size_t>(bar)];
+      if (pagePos.x() >= m.x && pagePos.x() < m.x + m.width) {
+        const double usable = std::max(m.width - 16.0, 10.0);
+        const double within = std::clamp((pagePos.x() - m.x - 8.0) / usable, 0.0, 1.0);
+        const double scaledTick = m.startTick + within * m.ticks;
+        const double rawTick = layout_.timeScale > 0.0 ? (scaledTick / layout_.timeScale) : scaledTick;
+        return static_cast<std::int32_t>(std::round(rawTick));
+      }
+    }
+
+    // If clicked to the left of the measures in this system (e.g. on the clef or time signature):
+    if (pagePos.x() < layout_.measures[static_cast<std::size_t>(sys.firstMeasure)].x) {
+      const ScoreMeasure& m = layout_.measures[static_cast<std::size_t>(sys.firstMeasure)];
+      const double rawTick = layout_.timeScale > 0.0 ? (m.startTick / layout_.timeScale) : m.startTick;
+      return static_cast<std::int32_t>(std::round(rawTick));
+    }
+
+    // If clicked to the right of the measures in this system:
+    const int lastBar = std::min(sys.firstMeasure + sys.measureCount - 1,
+                                 static_cast<int>(layout_.measures.size()) - 1);
+    const ScoreMeasure& m = layout_.measures[static_cast<std::size_t>(lastBar)];
+    const double rawTick = layout_.timeScale > 0.0 ? ((m.startTick + m.ticks) / layout_.timeScale)
+                                                   : (m.startTick + m.ticks);
+    return static_cast<std::int32_t>(std::round(rawTick));
   }
 
   // ---- painting ------------------------------------------------------------------------------

@@ -788,7 +788,7 @@ record, not a new phase. The plan's phases 4-5 (full symbol appendix, export/pri
    piece's span and draws the notehead, stem, dots, accidental and beam in the playhead colour. Verified in the
    mid-playback screenshot: the sounding whole note is orange, the following white note is not.
 
-Tests: `score_layout` is now **70 checks** (triplet values, inclusive system boundary, and 1/8 rhythm resolution scaling).
+Tests: `score_layout` is now **73 checks** (triplet values, inclusive system boundary, 1/8 rhythm resolution scaling, and multi-system measure Y-matching).
 
 ### 11.8 Fourth report (2026-10-26): authentic engraving, resolution multiplier, toggle buttons
 
@@ -800,6 +800,8 @@ Tests: `score_layout` is now **70 checks** (triplet values, inclusive system bou
 6. **Toggle buttons.** The `Effects` checkbox was replaced with a Tracker-style highlighted toggle button (`QToolButton:checked` in accent colour). A new toggle button **Switches** controls instrument change directions (`-> <instrument>`), defaulting to off to keep the staff clean and unmuddied.
 7. **Sounding note highlighting at scaled resolution.** Note highlight check scales by `timeScale` so noteheads glow in playhead colour at the exact speed of playback under any resolution.
 8. **Beam slope clamping and leap splitting.** Notes separated by an interval greater than an octave (`> 12` semitones) are broken into separate beams rather than stretched across extreme pitch leaps. All notes in a beam group share consistent stem direction, beam slope is clamped to a maximum of 1.0 staff space, and stems dynamically extend to meet the beam with zero gap.
+9. **Click-to-seek system (row) matching.** Clicking to seek previously checked only X coordinates against all measures; because measures on every row share the same X range, clicks on lower rows always matched Row 1. `tickForPagePos` now matches the clicked row's Y bounds first (`systemAtY`), seeking directly to the clicked row and measure.
+
 
 
 
