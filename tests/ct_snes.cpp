@@ -718,6 +718,24 @@ void retailSnapshots() {
       } else {
         Check(false, "ROM song 1 decodes for its echo check: " + other.error.detail);
       }
+
+      // THE DRIVER'S OWN $C8 SLIDE ANNOTATION, on the ROM route (2026-10-27). Before the $1F00 tuning
+      // words reached this route, `ff6AnnotateCtDriverPitchSlides` returned 0 here and the converter used the
+      // semitone-ratio model for every CT ROM bend. Frog's Theme is the reported song and carries 34 $C8
+      // sites; they must now be annotated with the driver's own ramp. (Song 24 has no $C8 at all -- its
+      // opcode histogram shows D7/D8 octave moves instead -- so it is not the right witness.)
+      if (const auto frog = snes::decodeFf6RomSongToFf7(rom, 42); frog.ok()) {
+        Check(frog.value.driverPitchSlides.size() == 34,
+              "Frog's Theme's 34 $C8 sites carry the driver's own ramp annotation; got " +
+                  std::to_string(frog.value.driverPitchSlides.size()) + " slide(s)");
+        bool sane = true;
+        for (const auto& slide : frog.value.driverPitchSlides) {
+          if (slide.base == 0 || slide.to == 0) sane = false;
+        }
+        Check(sane, "Frog's Theme's annotated slides all have a real driver origin/target");
+      } else {
+        Check(false, "Frog's Theme (ROM song 42) decodes: " + frog.error.detail);
+      }
     }
   }
 
@@ -1005,6 +1023,18 @@ void ctRomGeneratedTables() {
             " song(s) with another delay");
   Check(snes::ctRomEchoStateFor(0) == nullptr && snes::ctRomEchoStateFor(90) == nullptr,
         "an unmatched header claims no echo state");
+
+  // THE PER-PROGRAM PITCH TUNING WORDS (2026-10-27): the ROM route had none, so the driver's own $C8 slide
+  // targets could not be computed and CT ROM/SNES bends kept the old semitone-ratio model (the reported
+  // "Frog's Theme bends far too deep / like a transposition"). The table must cover all 95 songs and agree
+  // with the slot plan where both name the same slot: song 24's slot 32 tuning word is 0x00D3.
+  Check(snes::kCtRomProgramTuningSongCount == 95 && snes::kCtRomProgramTuningCount == 64,
+        "the tuning table covers 95 songs x 64 programs");
+  const std::uint16_t* song24Tuning = snes::ctRomProgramTuningsFor(24);
+  Check(song24Tuning != nullptr && song24Tuning[32] == 0x00D3,
+        "song 24's program 32 tuning word is the slot plan's 0x00D3");
+  Check(snes::ctRomProgramTuningsFor(0) == nullptr,
+        "an unmatched header claims no tuning words");
 }
 
 // --- G: THE V4 SONG-REGION VALIDITY RULE (fixture-free synthetic headers) ----------------------------

@@ -378,9 +378,30 @@ base::Result<akseq::codec::akao::Sequence> decodeFf6RomSongToFf7(
       // The PSX-target reverb preset is chosen from this delay, so it follows the song too.
       effective.echoDelayMs = static_cast<double>(echo->edl) * 16.0;
     }
+    // AND THE DRIVER'S PER-PROGRAM PITCH TUNING WORDS (ARAM $1F00). They are what
+    // `ff6AnnotateCtDriverPitchSlides` needs to compute the driver's own `$C8` slide targets; without them
+    // the ROM route skipped the annotation and used the old semitone-ratio model -- the reported
+    // "Frog's Theme bends are far too deep / like a transposition".
+    if (const std::uint16_t* words = ctRomProgramTuningsFor(romSong); words != nullptr) {
+      for (std::size_t program = 0; program < effective.ctProgramTuning.size(); ++program) {
+        effective.ctProgramTuning[program] = words[program];
+      }
+      effective.haveCtProgramTuning = true;
+    }
   }
   auto converted = convertFf6SongToFf7(decoded.value, effective);
   if (converted.ok() && probe.variant == Ff6Variant::ChronoTrigger) {
+    // THE DRIVER'S OWN $C8 SLIDE TARGETS, exactly as the `.spc` route does it (ff6_spc_encode.cpp): after
+    // conversion, annotate each slide with the driver's measured pitch-engine positions. This needs the
+    // $1F00 tuning words above; without them the call returns 0 and the semitone-ratio model stood in.
+    const std::size_t ctPitchSlides = ff6AnnotateCtDriverPitchSlides(converted.value, effective);
+    if (effective.haveCtProgramTuning) {
+      converted.value.diagnostics.push_back(
+          "CT ROM pitch slides: " + std::to_string(ctPitchSlides) +
+          " slide(s) annotated with the driver's own $C8 ramp (targets computed by the measured pitch "
+          "routine from the capture's ARAM $1F00 tuning words), so they are not the old semitone-ratio "
+          "approximation");
+    }
     converted.value.diagnostics.push_back(
         "CT ROM envelope table: " + std::to_string(ctSlotEnvelopes) +
         " program slot(s) for ROM song " + std::to_string(songIndex) +

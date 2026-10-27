@@ -66,6 +66,11 @@ def echo_state(dsp):
     }
 
 
+def program_tunings(aram):
+    """The driver's per-program pitch words at ARAM $1F00 (docs/94 2.5): 64 u16, one per SRCN slot."""
+    return [aram[0x1F00 + 2 * program] | (aram[0x1F00 + 2 * program + 1] << 8) for program in range(64)]
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--titles", default=DEFAULT_TITLES)
@@ -75,10 +80,12 @@ def main():
     with open(args.titles, encoding="utf-8") as handle:
         names = parse_snapshots(handle.read())
     states = []
+    tunings = []
     present = 0
     for index, name in enumerate(names):
         if not name:
             states.append(None)
+            tunings.append(None)
             continue
         path = os.path.join(args.spc_dir, name)
         if not os.path.isfile(path):
@@ -87,7 +94,9 @@ def main():
             data = handle.read()
         if len(data) < 0x10180:
             fail("%s is shorter than an .spc container" % path)
+        aram = data[0x100:0x10100]
         states.append(echo_state(data[0x10100:0x10180]))
+        tunings.append(program_tunings(aram))
         present += 1
     if present != EXPECTED_PRESENT:
         fail("%d song(s) with an echo state, expected %d" % (present, EXPECTED_PRESENT))
@@ -140,6 +149,32 @@ def main():
     lines.append("  }")
     lines.append("  const CtRomEchoState* state = &kCtRomEchoStates[static_cast<std::size_t>(songIndex)];")
     lines.append("  return state->present != 0 ? state : nullptr;")
+    lines.append("}")
+    lines.append("")
+    lines.append("// THE DRIVER'S PER-PROGRAM PITCH TUNING WORDS (ARAM $1F00, one u16 per SRCN slot), one row per")
+    lines.append("// ROM song from the same canonical capture. The `.spc` route reads this page live; the ROM route")
+    lines.append("// had it nowhere, so `ff6AnnotateCtDriverPitchSlides` returned 0 and every CT ROM/SNES song kept the")
+    lines.append("// old semitone-ratio bend model -- the reported \"Frog's Theme bends are far too deep / like a")
+    lines.append("// transposition\". The words are the driver's own; `have` is 0 for the 13 unmatched headers.")
+    lines.append("inline constexpr std::uint8_t kCtRomProgramTuningSongCount = %d;" % EXPECTED_SONGS)
+    lines.append("inline constexpr std::uint8_t kCtRomProgramTuningCount = 64;")
+    lines.append("inline constexpr std::uint16_t kCtRomProgramTunings[%d][64] = {" % EXPECTED_SONGS)
+    for index, tuning in enumerate(tunings):
+        if tuning is None:
+            lines.append("    {0},  // song %d, unmatched" % index)
+            continue
+        words = ", ".join("0x%04X" % word for word in tuning)
+        lines.append("    {%s},  // song %d" % (words, index))
+    lines.append("};")
+    lines.append("")
+    lines.append("[[nodiscard]] constexpr const std::uint16_t* ctRomProgramTuningsFor(int songIndex) noexcept {")
+    lines.append("  if (songIndex < 0 || static_cast<std::size_t>(songIndex) >= std::size(kCtRomProgramTunings)) {")
+    lines.append("    return nullptr;")
+    lines.append("  }")
+    lines.append("  const std::uint16_t* words = kCtRomProgramTunings[static_cast<std::size_t>(songIndex)];")
+    lines.append("  bool any = false;")
+    lines.append("  for (std::size_t program = 0; program < 64 && !any; ++program) any = words[program] != 0;")
+    lines.append("  return any ? words : nullptr;")
     lines.append("}")
     lines.append("")
     lines.append("}  // namespace akseq::codec::snes")

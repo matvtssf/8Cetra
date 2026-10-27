@@ -1717,3 +1717,23 @@ path), and the `.spc` route already read the snapshot's registers.
 Verified by `tests/ct_snes.cpp` (fixture + fixture-free, **527 checks, 0 failures**): the table has 82 states,
 every EDL is a 4-bit value, most songs differ from the old default 5, ROM song 24's model EDL equals its
 capture's own `$7D` byte, and ROM song 1 uses its own EDL (13) instead of the old 5.
+
+### 6G. The ROM route's $C8 bends are the driver's own ramp (2026-10-27)
+
+The user: *"Frog's Theme on SNES' bends are far too deep, it's like it's transposing the note."* The `.spc` route
+annotates every `$C8` with the driver's measured pitch-engine positions (`ff6AnnotateCtDriverPitchSlides`, section
+6C2) because the snapshot supplies the per-program tuning words at ARAM `$1F00`. **The ROM route filled neither
+`Ff6ConvertOptions::ctProgramTuning` nor called the annotation** (only `ff6_spc_encode.cpp` did), so every CT
+ROM/SNES song -- including Frog's Theme -- kept the converter's historical semitone-ratio model, i.e. a fixed
+transposition-shaped bend instead of the driver's register ramp.
+
+Fix: `tools/make_ct_rom_echo.py` now also bakes the canonical capture's whole `$1F00` page (64 u16 per song,
+95 rows) into `ct_rom_echo_generated.h` (`kCtRomProgramTunings`, `ctRomProgramTuningsFor`), and
+`decodeFf6RomSongToFf7` fills `ctProgramTuning`/`haveCtProgramTuning` before conversion, then calls
+`ff6AnnotateCtDriverPitchSlides` after it -- exactly the `.spc` route's order. Cross-check: song 24's program 32
+word is the slot plan's `0x00D3`.
+
+Verified by `tests/ct_snes.cpp` (**532 checks, 0 failures**): the tuning table covers 95x64, song 24's program 32
+word is 0x00D3, an unmatched header claims none, and **Frog's Theme now carries 34 annotated driver-ramp slides
+with real origin/target words** (it carried zero on this route before the change; song 24 is not a witness -- its
+opcode histogram has no `$C8` at all, only D7/D8 octave moves).
