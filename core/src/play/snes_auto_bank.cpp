@@ -66,6 +66,7 @@
 #include "akseq/codec/snes/ff6_spc_encode.h"  // probeFf6SpcAram: the snapshot's variant + per-slot tuning table
 #include "akseq/codec/snes/akao_snes_v4_convert.h"  // ff6CtSlotEnvelopePresent: CT's per-program envelope rule
 #include "akseq/codec/snes/akao_snes_v4_rom.h"  // probeFf6Rom: is this image Chrono Trigger's V4-CT?
+#include "akseq/play/streamed_sample_animation.h"  // the reference recording as one long looping sample
 #include "akseq/codec/snes/akao_snes_v1.h"       // probeSnesRom (FF4 identity)
 #include "akseq/codec/snes/akao_snes_v3.h"       // probeSd2Spc / probeFf5Spc: the slot bank's V3 tuning fallback
 #include "akseq/codec/snes/akao_snes_v3_rom.h"   // probeFf5Rom (FF5 identity)
@@ -1853,6 +1854,30 @@ std::shared_ptr<const AkaoBank> buildSnesSpcSlotBankForImport(std::span<const st
   // same reference animation to that row as well, so the voice the song actually plays receives the stream.
   // FF5/FF6 do not get this: their streamed noise is the slot-4 instrument the payload join already found.
   if (probe.isFf6 && probe.variant == snes::Ff6Variant::ChronoTrigger) {
+    // ONLY A SONG THAT ACTUALLY PLAYS PROGRAM 7 GETS ITS SRCN-7 ROW REPLACED. Replacing it in every CT
+    // snapshot would rewrite sample bytes for songs that never select the row (measured 2026-10-27: 8
+    // cartridge/snapshot parity checks in ct_snes failed before this gate), so the sequence's own program
+    // changes are what decide it. Programs ARE SRCN slots on this driver (docs/94 section 2.5), so a `$DC 7`
+    // is the proof that the row is used.
+    bool ctSongPlaysProgram7 = false;
+    if (!spc.empty()) {
+      const auto ctSnapshot = snes::SpcSnapshot::fromBytes(spc);
+      if (ctSnapshot.ok()) {
+        const auto ctSequence = snes::decodeFf6SpcToFf7(ctSnapshot.value);
+        if (ctSequence.ok()) {
+          for (const auto& track : ctSequence.value.tracks) {
+            for (const auto& event : track.events) {
+              if (event.opcode == 0xA1 && event.operand == 7) {
+                ctSongPlaysProgram7 = true;
+                break;
+              }
+            }
+            if (ctSongPlaysProgram7) break;
+          }
+        }
+      }
+    }
+    if (ctSongPlaysProgram7) {
     std::size_t slot7Row = bank.articulations.size();
     for (std::size_t r = 0; r < bank.articulations.size() && r < streamedCandidateRows.size(); ++r) {
       if (bank.articulations[r].sourceDirSlot == 7) {
@@ -1872,35 +1897,32 @@ std::shared_ptr<const AkaoBank> buildSnesSpcSlotBankForImport(std::span<const st
     if (!alreadyStreamed && slot7Row < bank.articulations.size()) {
       const AkaoArticulation& art = bank.articulations[slot7Row];
       if (art.sourceBrrBytes != 0 && art.sourceBrrOffset + art.sourceBrrBytes <= spc.size()) {
-        StreamedNoiseRequest request;
-        request.row = art;
-        request.rowPsxBytes = streamedCandidateRows[slot7Row].psxBytes;
-        request.targetRms = capturedRowRms(bank, art.spuStart, request.rowPsxBytes);
-        request.referencePcm = std::span<const std::int16_t>(codec::snes::kStreamedNoiseReferencePcm,
-                                                             codec::snes::kStreamedNoiseReferenceCount);
-        request.referenceRateHz = codec::snes::kStreamedNoiseReferenceRateHz;
-        request.updateHz = codec::snes::kStreamedNoiseUpdateHz;
-        request.frameCount = codec::snes::kStreamedNoiseFrameCount;
-        StreamedSampleAnimationResult animation = buildStreamedNoiseAnimation(request);
-        if (animation.ok) {
-          bank.streamedSamples.push_back(std::move(animation.sample));
+        // THE SONG'S OWN STREAMED-NOISE ROW, AS THE USER'S REFERENCE RECORDING. A 48-sample resident loop
+        // re-written every frame is a 919 Hz tone (the shipped build's measured 807.8 Hz peak), which is the
+        // user's "it sounds like a tone when it's not supposed to be a tone"; the long-loop sample below is
+        // the recording itself, so what is heard is its aperiodicity. The slot-4 payload animation above is
+        // untouched: it is a different row, and only this song's channel 6 plays SRCN 7.
+        std::string noiseDetail;
+        if (replaceStreamedRowWithReferenceLoop(bank, slot7Row, &noiseDetail)) {
           ++streamedNoiseRows;
           streamedNote +=
-              "; the CT streamed-noise instrument is SRCN 7 (the user's \"channel 6 / SC 07\"), so that "
-              "resident row is streamed too -- the payload-joined slot-4 row is never selected by this song";
+              "; the CT streamed-noise instrument is SRCN 7 (the user's \"channel 6 / SC 07\"): " + noiseDetail;
         } else {
-          streamedNote += "; the CT SRCN 7 streamed-noise row was REFUSED: " + animation.error;
+          streamedNote +=
+              "; the CT SRCN 7 streamed-noise row could not take the reference recording as a looped sample";
         }
       }
+    }
     }
   }
   if (streamedNoiseRows > 0) {
     char note[420];
     std::snprintf(note, sizeof note,
-                  "; %zu streamed-noise row(s): the resident SFX noise sample's CONTENTS are streamed into "
+                  "; %zu streamed-noise row(s): the resident SFX noise sample's contents are streamed into "
                   "sound RAM by the Player at the driver's own per-frame cadence, from the user's reference "
-                  "character (the capture cannot carry that stream -- it is upstream of the snapshot); the "
-                  "bank's own bytes stay the captured static sample, which is what an export carries",
+                  "character (the capture cannot carry that stream -- it is upstream of the snapshot); a row "
+                  "whose own loop is TOO SHORT to carry a frame gets the reference recording as one long "
+                  "looping sample instead, which is what removes the loop-frequency tone",
                   streamedNoiseRows);
     streamedNote += note;
   }
@@ -2404,6 +2426,35 @@ std::shared_ptr<const AkaoBank> buildSnesRomSlotBankForImport(std::span<const st
              "this capture";
   }
   bank.sampleSize = static_cast<std::uint32_t>(bank.samples.size());
+  // THE STREAMED-NOISE ROW ON THE CARTRIDGE ROUTE. The snapshot route replaces the row a song actually plays
+  // with the user's reference recording as ONE long looping sample (see
+  // `replaceStreamedRowWithReferenceLoop`); the cartridge route must build the identical bank or the
+  // cartridge/snapshot parity checks are meaningless, so the same redirect runs here for a song whose
+  // sequence selects PROGRAM 7. PROGRAM == SLOT on this driver (docs/94 section 2.5).
+  {
+    const auto cartridgeSequence = snes::decodeFf6RomSongToFf7(rom, songIndex);
+    bool playsProgram7 = false;
+    if (cartridgeSequence.ok()) {
+      for (const auto& track : cartridgeSequence.value.tracks) {
+        for (const auto& event : track.events) {
+          if (event.opcode == 0xA1 && event.operand == 7) {
+            playsProgram7 = true;
+            break;
+          }
+        }
+        if (playsProgram7) break;
+      }
+    }
+    if (playsProgram7) {
+      for (std::size_t row = 0; row < bank.articulations.size(); ++row) {
+        if (bank.articulations[row].sourceDirSlot == 7) {
+          std::string ignored;
+          (void)replaceStreamedRowWithReferenceLoop(bank, row, &ignored);
+          break;
+        }
+      }
+    }
+  }
   // ---- THE REST OF THE CARTRIDGE'S SAMPLE LIBRARY -------------------------------------------------
   //
   // THE USER'S REPORT (2026-10-20): "it looks like the sample list is getting truncated which is why the

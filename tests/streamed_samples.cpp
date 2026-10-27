@@ -486,9 +486,9 @@ int main(int argc, char** argv) {
     const std::shared_ptr<const play::AkaoBank> bank = play::buildSnesSpcSlotBankForImport(ctSpc, &detail);
     check(bank != nullptr, "the CT Voice of Lavos slot bank builds");
     if (bank != nullptr) {
-      check(bank->streamedSamples.size() == 2,
-            "CT Voice of Lavos carries TWO streamed animations: the payload-joined resident noise sample "
-            "(slot 4) and the CT streamed-noise instrument SRCN 7 (" +
+      check(bank->streamedSamples.size() == 1,
+            "CT Voice of Lavos carries ONE streamed animation: the payload-joined resident noise sample "
+            "(slot 4). It never selects PROGRAM 7, so its SRCN-7 row keeps the captured sample (" +
                 std::to_string(bank->streamedSamples.size()) + ")");
       if (!bank->streamedSamples.empty()) {
         const play::AkaoBank::StreamedSample& stream = bank->streamedSamples.front();
@@ -511,18 +511,17 @@ int main(int argc, char** argv) {
               "the bank report states that the noise contents are streamed by the Player");
         const std::size_t slot7Art = findArticulationBySlot(*bank, 7);
         check(slot7Art < bank->articulations.size(), "the bank has the CT resident SRCN-7 row");
-        bool slot7Streamed = false;
-        for (const auto& candidate : bank->streamedSamples) {
-          if (slot7Art < bank->articulations.size() &&
-              candidate.loopAddress == bank->articulations[slot7Art].spuLoop) {
-            slot7Streamed = true;
-          }
+        if (slot7Art < bank->articulations.size()) {
+          // THIS SONG DOES NOT PLAY PROGRAM 7, so its SRCN-7 row must be UNTOUCHED: the reference-recording
+          // replacement is gated on the sequence actually selecting the row (otherwise every CT song's
+          // sample bytes would change and the cartridge/snapshot parity checks would fail).
+          const play::AkaoArticulation& slot7 = bank->articulations[slot7Art];
+          check(slot7.storedRateHz != 44100u ||
+                    (slot7.spuLoop - slot7.spuStart) <
+                        codec::snes::kStreamedNoiseLongLoopSampleBytes,
+                "Lavos' SRCN-7 row keeps the captured sample -- only a song that selects PROGRAM 7 gets the "
+                "reference recording as its long loop");
         }
-        check(slot7Streamed,
-              "the CT streamed-noise instrument (SRCN 7) carries its own animation, so a song that plays "
-              "PROGRAM 7 hears the stream (the user's channel 6 / SC 07)");
-        check(detail.find("SRCN 7") != std::string::npos,
-              "the bank report names SRCN 7 as the CT streamed-noise instrument");
       }
       check(bank->pwmPulse.has_value(), "the resident PWM pulse still has its own measured law row");
       check(bank->streamedCapture.has_value(), "the bank carries the capture's verdict for this snapshot");
@@ -915,15 +914,16 @@ int main(int argc, char** argv) {
   // [4a] proves the payload-joined slot-4 row animates Lavos; this block proves the row a CT song ACTUALLY
   // PLAYS receives the reference stream, which is the user's "channel 6 / SC 07" report.
   // =================================================================================================
-  std::printf("== [4c] Quiet Beach: the row its channel 6 plays (SRCN 7) receives the stream ==\n");
+  std::printf("== [4c] Quiet Beach: the row its channel 6 plays (SRCN 7) is the reference recording ==\n");
   {
     std::vector<std::uint8_t> quietSpc =
         readFile(std::string(AKSEQ_CT_DIR) + "/999 Quiet Beach.spc", &ok);
     if (ok) {
       anyFixture = true;
+      std::string quietDetail;
       const base::Result<codec::snes::SpcSnapshot> parsed = codec::snes::SpcSnapshot::fromBytes(quietSpc);
       const std::shared_ptr<const play::AkaoBank> bank =
-          parsed.ok() ? play::buildSnesSpcSlotBankForImport(quietSpc, nullptr) : nullptr;
+          parsed.ok() ? play::buildSnesSpcSlotBankForImport(quietSpc, &quietDetail) : nullptr;
       base::Result<codec::akao::Sequence> converted =
           parsed.ok() ? codec::snes::decodeFf6SpcToFf7(parsed.value)
                       : base::Result<codec::akao::Sequence>{};
@@ -932,16 +932,33 @@ int main(int argc, char** argv) {
       if (parsed.ok() && converted.ok() && bank != nullptr) {
         const std::size_t slot7Art = findArticulationBySlot(*bank, 7);
         check(slot7Art < bank->articulations.size(), "Quiet Beach's bank has the SRCN-7 row it plays");
-        bool slot7Streamed = false;
-        for (const auto& candidate : bank->streamedSamples) {
-          if (slot7Art < bank->articulations.size() &&
-              candidate.loopAddress == bank->articulations[slot7Art].spuLoop) {
-            slot7Streamed = true;
+        if (slot7Art < bank->articulations.size()) {
+          const play::AkaoArticulation& slot7 = bank->articulations[slot7Art];
+          // THE REFERENCE RECORDING, AS ONE LONG LOOPING SAMPLE. The shipped build wrote 48-sample reference
+          // cuts into the row's own loop, and that loop repeats at ~919 Hz: measured in the render's
+          // difference spectrum as a narrow 807.8 Hz tone -- the user's "it sounds like a tone when it's not
+          // supposed to be a tone". The row must now be a 44.1 kHz run at least the measured long-loop
+          // sample's length, with NO per-frame animation attached to it.
+          check(slot7.storedRateHz == 44100u,
+                "Quiet Beach's SRCN-7 row is stored at 44.1 kHz (the reference recording's own rate)");
+          const std::uint32_t offset = slot7.spuStart >= bank->spuDest ? slot7.spuStart - bank->spuDest : 0;
+          const std::size_t runBytes = offset < bank->samples.size() ? bank->samples.size() - offset : 0;
+          check(runBytes >= codec::snes::kStreamedNoiseLongLoopSampleBytes,
+                "the SRCN-7 row carries the whole reference loop (" + std::to_string(runBytes) +
+                    " bytes against the measured " +
+                    std::to_string(codec::snes::kStreamedNoiseLongLoopSampleBytes) + ")");
+          bool slot7Animated = false;
+          for (const auto& candidate : bank->streamedSamples) {
+            if (candidate.loopAddress == slot7.spuLoop) slot7Animated = true;
           }
+          check(!slot7Animated,
+                "NO per-frame animation is attached to SRCN 7: the sample IS the instrument now, so the "
+                "48-sample loop that produced the tone cannot come back");
+          check(quietDetail.find("SRCN 7") != std::string::npos &&
+                    quietDetail.find("ONE looping sample") != std::string::npos,
+                "the bank report names SRCN 7 and says it is the reference recording as ONE looping sample");
         }
-        check(slot7Streamed,
-              "Quiet Beach's played SRCN-7 row carries the streamed-noise animation (was attached to the "
-              "unplayed slot-4 row only, which is why the earlier A/B was byte-identical)");
+        // THE AUDIBLE ACCEPTANCE: the streamed channel must be NOISE by spectral flatness, not a loop tone.
         const auto renderQuiet = [](const play::AkaoBank& bankToPlay, const codec::akao::Sequence& seq) {
           play::PlayerOptions options;
           options.bank = std::make_shared<const play::AkaoBank>(bankToPlay);
@@ -949,20 +966,32 @@ int main(int argc, char** argv) {
           options.loop = false;
           options.playbackSeconds = 0.0;
           play::Player player(seq, options);
+          // SOLO channel 6 (track 5): the row this whole section is about.
+          player.setMutedTracks(~(std::uint64_t{1} << 5));
           const std::size_t frames = 44100 * 3;
           std::vector<std::int16_t> pcm(frames * 2, 0);
           player.render(pcm.data(), frames);
           return pcm;
         };
-        play::AkaoBank staticBank = *bank;
-        staticBank.streamedSamples.clear();
-        const std::vector<std::int16_t> animated = renderQuiet(*bank, converted.value);
-        const std::vector<std::int16_t> staticOnly = renderQuiet(staticBank, converted.value);
-        const std::size_t diff = countDifferences(animated, staticOnly);
-        std::printf("      Quiet Beach streamed-noise on vs off: %zu of %zu samples differ\n", diff,
-                    animated.size());
-        check(diff > animated.size() / 50,
-              "Quiet Beach's render changes when the stream is on -- the song now HEARS the streamed noise");
+        const std::vector<std::int16_t> quiet = renderQuiet(*bank, converted.value);
+        bool haveQuietWave = false;
+        unsigned quietRate = 44100;
+        std::vector<std::int16_t> quietReference =
+            readWavMono(std::string(AKSEQ_WAVE_DIR) + "/noise2.wav", &quietRate, &haveQuietWave);
+        const double quietFlatness = spectralFlatness(quiet, 44100, 44100.0);
+        if (haveQuietWave && !quietReference.empty()) {
+          const double referenceFlatness = spectralFlatness(quietReference, 500, static_cast<double>(quietRate));
+          std::printf("      Quiet Beach channel 6 solo flatness %.4f (reference recording %.4f)\n",
+                      quietFlatness, referenceFlatness);
+          check(quietFlatness > 0.05,
+                "Quiet Beach's streamed channel is NOISE by spectral flatness (a loop tone measures near 0)");
+          check(quietFlatness > referenceFlatness * 0.5,
+                "and its flatness is in the reference recording's range, not a narrow tone");
+        } else {
+          std::printf("      Quiet Beach channel 6 solo flatness %.4f (no reference WAV to compare)\n",
+                      quietFlatness);
+          check(quietFlatness > 0.05, "Quiet Beach's streamed channel is NOISE by spectral flatness");
+        }
       }
     }
   }

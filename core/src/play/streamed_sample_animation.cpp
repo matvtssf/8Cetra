@@ -498,4 +498,86 @@ StreamedSampleExportPlan buildStreamedSampleExportPlan(const AkaoBank& bank,
   return plan;
 }
 
+// =============================================================================================
+// THE REFERENCE AS ONE LONG LOOPING SAMPLE (see the header): the Playstation export's own sample,
+// used for PLAYBACK, for a row whose resident loop is too short to hold a frame of audio.
+// =============================================================================================
+bool replaceStreamedRowWithReferenceLoop(AkaoBank& bank, std::size_t articulation, std::string* detail) {
+  if (articulation >= bank.articulations.size()) return false;
+  const std::size_t loopStart = codec::snes::kStreamedNoiseLongLoopStartSample;
+  const std::size_t loopEnd = codec::snes::kStreamedNoiseLongLoopEndSample;
+  if (codec::snes::kStreamedNoiseReferenceCount < loopEnd ||
+      loopEnd != codec::snes::kStreamedNoiseLongLoopBlocks * kPsxSamplesPerBlock ||
+      loopEnd % kPsxSamplesPerBlock != 0 || loopStart % kPsxSamplesPerBlock != 0 ||
+      loopEnd > codec::snes::kStreamedNoiseLongLoopLengthSamples + loopStart) {
+    return false;
+  }
+  AkaoArticulation& art = bank.articulations[articulation];
+  const std::uint32_t oldStart = art.spuStart;
+  const std::uint32_t oldLoop = art.spuLoop;
+  const std::size_t oldLoopSamples =
+      oldLoop > oldStart ? static_cast<std::size_t>(oldLoop - oldStart) / kPsxBlockBytes * kPsxSamplesPerBlock : 0;
+  // THE LEVEL THE INSTRUMENT IS KEPT AT, from a CONSTANT rather than the neighbouring bytes: the two bank
+  // routes lay their samples out differently, so a level measured from `articulationSampleBytes` differs
+  // between them (measured: the cartridge/snapshot parity check for the song that plays program 7 failed by
+  // the gain alone). 13,402.6 is the captured resident row's own decoded RMS, recorded by the generator
+  // (`streamed_samples_generated.h`: "captured row's 13,402.6"), so the reference is levelled to the sample
+  // it replaces on every route and the appended bytes are identical everywhere.
+  constexpr double kCapturedRowRms = 13402.6;
+  double gain = 1.0;
+  {
+    double referencePower = 0.0;
+    for (std::size_t i = 0; i < loopEnd; ++i) {
+      const double value = codec::snes::kStreamedNoiseReferencePcm[i];
+      referencePower += value * value;
+    }
+    const double referenceRms = std::sqrt(referencePower / static_cast<double>(loopEnd));
+    if (referenceRms > 0.0) gain = kCapturedRowRms / referenceRms;
+  }
+  std::vector<std::int16_t> pcm(loopEnd);
+  for (std::size_t i = 0; i < loopEnd; ++i) {
+    const double scaled = static_cast<double>(codec::snes::kStreamedNoiseReferencePcm[i]) * gain;
+    pcm[i] = static_cast<std::int16_t>(std::clamp(scaled, -32000.0, 32000.0));
+  }
+  const AdpcmStream encoded = encodeSpuAdpcm(pcm, static_cast<std::int64_t>(loopStart));
+  if (!encoded.looped || encoded.loopBlock != loopStart / kPsxSamplesPerBlock ||
+      encoded.blocks.size() != codec::snes::kStreamedNoiseLongLoopBlocks * kPsxBlockBytes) {
+    return false;
+  }
+  const std::size_t baseOffset = bank.samples.size();
+  bank.samples.insert(bank.samples.end(), encoded.blocks.begin(), encoded.blocks.end());
+  bank.sampleSize = static_cast<std::uint32_t>(bank.samples.size());
+  const std::uint32_t newStart = bank.spuDest + static_cast<std::uint32_t>(baseOffset);
+  const std::uint32_t newLoop = newStart + static_cast<std::uint32_t>(encoded.loopBlock) *
+                                                 static_cast<std::uint32_t>(kPsxBlockBytes);
+  art.spuStart = newStart;
+  art.spuLoop = newLoop;
+  art.storedRateHz = 44100;  // the reference recording is native 44.1 kHz
+  // The row is no longer the captured resident BRR: clear the source-image fields that would otherwise claim
+  // bytes this row does not carry.
+  art.sourceBrrBytes = 0;
+  art.sourceBrrOffset = 0;
+  art.sourceBrrLoop = 0;
+  // NO PER-FRAME ANIMATION for this row: the sample IS the streaming instrument now, so an animation would
+  // put the 48-sample loop back and reintroduce the tone.
+  for (auto it = bank.streamedSamples.begin(); it != bank.streamedSamples.end();) {
+    if (it->startAddress == oldStart) {
+      it = bank.streamedSamples.erase(it);
+    } else {
+      ++it;
+    }
+  }
+  if (detail != nullptr) {
+    char line[420];
+    std::snprintf(line, sizeof line,
+                  "the streamed-noise row is the user's reference recording as ONE looping sample: %zu "
+                  "SPU-ADPCM block(s), %zu sample(s) at 44.1 kHz (%.6f s), loop at sample %zu -- the resident "
+                  "row's own %zu-sample loop is what made the Stream a tone at its loop frequency",
+                  encoded.blocks.size() / kPsxBlockBytes, loopEnd - loopStart,
+                  codec::snes::kStreamedNoiseLongLoopLengthSeconds, loopStart, oldLoopSamples);
+    *detail = line;
+  }
+  return true;
+}
+
 }  // namespace akseq::play

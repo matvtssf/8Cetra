@@ -97,6 +97,24 @@ struct StreamedNoiseRequest {
 // block run), so the voice keeps its attack, pitch, envelope and pan and only its TIMBRE evolves.
 [[nodiscard]] StreamedSampleAnimationResult buildStreamedNoiseAnimation(const StreamedNoiseRequest& request);
 
+// THE SAME INSTRUMENT, BUT AS ONE LONG LOOPING SAMPLE INSTEAD OF A 48-SAMPLE LOOP.
+//
+// The synthetic animation above writes a reference cut into the row's OWN loop. That is right for the
+// PlayStation bank layout it was built for, whose streamed rows hold a whole frame of audio in their loop.
+// The AKAO resident SFX noise sample does NOT: its loop is 27 BRR bytes at byte 27, i.e. 48 samples, and at
+// 44.1 kHz a 48-sample loop repeats at 919 Hz. Measured 2026-10-27 on the shipped build: the streamed layer
+// of `999 Quiet Beach` is a NARROW TONE whose top spectral peaks all sit at 807.2-808.3 Hz -- the loop
+// frequency, not noise. The user, hearing exactly that: *"the streaming noise sounds wrong, it sounds like a
+// tone when it's not supposed to be a tone"*.
+//
+// This function makes the row play the user's reference recording ITSELF: the same long, clean loop the
+// PlayStation export already bakes (`kStreamedNoiseLongLoop*`, 1484 SPU-ADPCM blocks, 0.942 s, seam 0.66x the
+// median step), appended to the bank's sample bytes and pointed at by the row. No per-frame animation is
+// attached to that row any more, so there is no short loop to buzz at its own frequency; the recording's
+// aperiodicity is what is heard.
+[[nodiscard]] bool replaceStreamedRowWithReferenceLoop(AkaoBank& bank, std::size_t articulation,
+                                                       std::string* detail);
+
 // THE USER'S TRADE, AS EXPORT-REPORT LINES. For an SNES target the driver does the rewriting itself, so
 // nothing is written as animation and the base snapshot's bytes stay; for a PlayStation target there is
 // no in-sample animator, so the target-aware plan below states what the exported file carries. The

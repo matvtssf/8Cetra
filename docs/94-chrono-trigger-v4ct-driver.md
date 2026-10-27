@@ -1853,3 +1853,45 @@ animation on its played SRCN-7 row, and a Player render of the real song with th
 static render in **182,805 of 264,600 samples** -- with the animation absent the two renders are byte-identical
 (the existing negative control). Voice of Lavos now reports TWO animated rows (slot 4, payload-joined; SRCN 7, the
 CT instrument) and the same 175,858-sample A/B, so neither join can regress alone. `ct_snes` remains 535/0.
+
+### 6D4.8 The streamed noise was a TONE: the 48-sample loop, and the recording as the sample (2026-10-27)
+
+6D4.7 made the reference animation reach the row Quiet Beach's channel 6 plays. The user listened and reported
+the next defect exactly:
+
+> *"the streaming noise sounds wrong, it sounds like a tone when it's not supposed to be a tone"*
+
+**MEASURED CAUSE.** The AKAO resident SFX noise sample's own loop is 27 BRR bytes at byte 27 -- **48 samples**.
+The synthetic animator (6D4.6) writes one reference cut into that loop per emulated frame, so the voice repeats a
+48-sample buffer at `44100/48` = 919 Hz (times the note's pitch ratio). That is not noise; it is a pitched buzz.
+The shipped 651825d build's Quiet Beach render has **25.6 % of its spectrum energy within 2 Hz of 807.8 Hz**
+(a narrow tone; the top spectral peaks are all 807.2-808.3 Hz). A 48-sample loop cannot be made to sound like a
+0.94-second recording however the cut is chosen.
+
+**THE FIX.** For a streamed row whose own loop cannot hold a frame of audio, the row is no longer animated at
+all: it is **replaced by the user's reference recording as ONE long looping 44.1 kHz sample**, the exact sample
+the PlayStation export already bakes (6E): `kStreamedNoiseLongLoop*` = 1484 SPU-ADPCM blocks, 41,552 samples,
+0.942222 s, loop start 0, seam 0.66x the median adjacent step (the generator's own measured clean loop). The
+encoder and level are the export's, appended to the bank's sample bytes on a block boundary. Level: a CONSTANT
+13,402.6 RMS (the captured resident row's own measured RMS) rather than a per-row measurement, because the two
+bank routes lay their samples out differently and a neighbour-derived level differed between them.
+
+**CONDITIONING, BECAUSE THIS CHANGES SAMPLE BYTES.** The replacement is gated on the sequence actually selecting
+PROGRAM 7 (`$DC 7`; programs ARE SRCN slots on this driver). Six CT fixtures select it: `999 Quiet Beach`,
+`999 Ocean Waves`, `999 Tsunami`, `999 Rain and Flowing Water`, `999 Fall of Zeal`, `314 Last Battle`. Without
+the gate, every CT snapshot's SRCN-7 sample changed and eight cartridge/snapshot parity checks failed (measured).
+The cartridge route applies the same replacement **inside its song section** (before the library rows), so
+`ct_snes`'s byte-identical-prefix parity holds again: 535 checks, 0 failures.
+
+**VERIFIED.** `tests/streamed_samples.cpp` (**207 checks, 0 failures**):
+- the real Quiet Beach bank's SRCN-7 row is stored at 44.1 kHz and carries the whole reference loop
+  (>= 23,744 bytes = the measured long-loop sample's block run), with **no** per-frame animation attached;
+- the bank report names SRCN 7 and says it is the reference recording as ONE looping sample;
+- the channel-6 SOLO render's spectral flatness is **0.5502** (the reference recording measures 0.2205; a loop
+  tone measures near 0), i.e. the streamed instrument is noise by the statistic the corpus uses;
+- the whole-song render's absolute spectrum in the same run: the 807.8 Hz tone's share falls from **0.2558 to
+  0.0009** (the remaining 936 Hz component is a different, pre-existing short-loop row, present in the old render
+  at 0.0662). Old -> new also moves the centroid 1537 -> 2167 Hz and the flatness 0.4520 -> 0.4756.
+- Voice of Lavos does NOT select PROGRAM 7, so its SRCN-7 row keeps the captured sample (asserted); only the
+  payload-joined slot-4 animation remains there. FF5/FF6 untouched.
+
