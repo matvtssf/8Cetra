@@ -754,16 +754,23 @@ int main(int argc, char** argv) {
                           ")");
                 for (std::size_t i = 0; i < bank->instrumentLayout.size(); ++i) {
                     const auto& layout = bank->instrumentLayout[i];
-                    check(layout.regions.size() == 1 && layout.regions[0].articulation == static_cast<int>(i) &&
-                              layout.regions[0].keyLow == 0 && layout.regions[0].keyHigh == 127,
-                          "instrument " + std::to_string(i) + " is ONE single-sample, full-range region");
-                    check(i < bank->articulationNames.size() && layout.name == bank->articulationNames[i],
-                          "instrument " + std::to_string(i) + " carries its row's name (" + layout.name + ")");
                     // THE PERCUSSION ROWS ARE THE KIT, and only they: `percussionFirstRow` is the bank's own
                     // record of where the drum rows begin.
                     const bool expectedDrum = i >= bank->percussionFirstRow;
                     check(layout.drum == expectedDrum,
                           "instrument " + std::to_string(i) + (expectedDrum ? " is a kit piece" : " is melodic"));
+                    // ONE SAMPLE, ONE REGION. A melodic row covers the keyboard (the driver pitches it by
+                    // note); a kit piece is reached from ONE note byte, so its region is that single key.
+                    const bool regionShape =
+                        layout.regions.size() == 1 && layout.regions[0].articulation == static_cast<int>(i) &&
+                        (expectedDrum ? (layout.regions[0].keyLow == layout.regions[0].keyHigh &&
+                                         layout.regions[0].keyLow >= 0)
+                                      : (layout.regions[0].keyLow == 0 && layout.regions[0].keyHigh == 127));
+                    check(regionShape, "instrument " + std::to_string(i) +
+                                           (expectedDrum ? " is ONE single-sample single-key kit region"
+                                                         : " is ONE single-sample, full-range region"));
+                    check(i < bank->articulationNames.size() && layout.name == bank->articulationNames[i],
+                          "instrument " + std::to_string(i) + " carries its row's name (" + layout.name + ")");
                 }
                 check(bank->percussionRows > 0 && bank->percussionRows < rows,
                       "the bank holds a percussion kit beside its melodic rows (" +

@@ -277,9 +277,15 @@ int main() {
         std::size_t drums = 0;
         for (std::size_t i = 0; i < bank->instrumentLayout.size(); ++i) {
           const auto& layout = bank->instrumentLayout[i];
-          check(layout.regions.size() == 1 && layout.regions[0].articulation == static_cast<int>(i) &&
-                    layout.regions[0].keyLow == 0 && layout.regions[0].keyHigh == 127,
-                std::string(what) + " instrument " + std::to_string(i) + " is one full-range region");
+          // ONE SAMPLE, ONE REGION: full range for a melodic row (the driver pitches it by note), a single
+          // key for a kit piece (the bridge's `60 + noteIndex` law reaches it from one note byte).
+          const bool regionShape =
+              layout.regions.size() == 1 && layout.regions[0].articulation == static_cast<int>(i) &&
+              (layout.drum ? layout.regions[0].keyLow == layout.regions[0].keyHigh &&
+                                 layout.regions[0].keyLow >= 60 && layout.regions[0].keyLow <= 127
+                           : layout.regions[0].keyLow == 0 && layout.regions[0].keyHigh == 127);
+          check(regionShape, std::string(what) + " instrument " + std::to_string(i) +
+                                 (layout.drum ? " is one single-key kit region" : " is one full-range region"));
           check(i < bank->articulationNames.size() && layout.name == bank->articulationNames[i],
                 std::string(what) + " instrument " + std::to_string(i) + " carries its row's name");
           if (layout.drum) ++drums;

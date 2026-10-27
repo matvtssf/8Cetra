@@ -2987,16 +2987,20 @@ namespace {
 // instruments". Declaring the grouping is the exact same shape FF4/FF5/FF6 present (one instrument, one
 // sample), and it is why the fix needs no new model code.
 //
-// Full key range, because these drivers pitch a melodic instrument by note across the whole keyboard; the
-// pan is the row's own key-on pan where the source states one (Suzuki's kit entries do, N-SPC's do not).
-void appendSingleSampleInstrument(AkaoBank& bank, const std::string& name, bool drum, int pan = 64) {
+// Full key range for a MELODIC row, because these drivers pitch it by note across the whole keyboard. A KIT
+// PIECE is different: the driver reaches it from ONE note byte, so its region is that single key (`kitKey`),
+// which is also the key its row's unity key was built to play at. The pan is the row's own key-on pan where
+// the source states one (Suzuki's kit entries do, N-SPC's do not).
+void appendSingleSampleInstrument(AkaoBank& bank, const std::string& name, bool drum, int pan = 64,
+                                  int kitKey = -1) {
   akseq::config::BankInstrumentLayout layoutRow;
   layoutRow.name = name;
   layoutRow.drum = drum;
   akseq::config::BankRegionLayout region;
   region.articulation = static_cast<int>(bank.articulations.size());
-  region.keyLow = 0;
-  region.keyHigh = 127;
+  const bool singleKey = drum && kitKey >= 0 && kitKey <= 127;
+  region.keyLow = singleKey ? kitKey : 0;
+  region.keyHigh = singleKey ? kitKey : 127;
   region.pan = std::clamp(pan, 0, 127);
   layoutRow.regions.push_back(region);
   bank.instrumentLayout.push_back(std::move(layoutRow));
@@ -3256,8 +3260,10 @@ std::shared_ptr<const AkaoBank> buildNinSpcBankForImport(std::span<const std::ui
     ++tunedRows;
     // THE INSTRUMENT THIS ROW IS (docs/150): without it the Instruments tab has no grouping to read and
     // no `programMap` to walk, so it listed nothing. `naturalKey >= 0` is exactly "this is a percussion
-    // row" - the melodic pass never passes it, both drum passes always do.
-    appendSingleSampleInstrument(bank, name, /*drum=*/naturalKey >= 0);
+    // row" - the melodic pass never passes it, both drum passes always do - and that same number IS the key
+    // the decoded percussion note carries (the decoder's `percussionKeyBase + slot` and this bank's
+    // `drumNaturalKeyBase + slot` are the same base, docs/132 9.8.9 item 2), so it is the kit piece's key.
+    appendSingleSampleInstrument(bank, name, /*drum=*/naturalKey >= 0, /*pan=*/64, /*kitKey=*/naturalKey);
     bank.articulations.push_back(art);
     bank.articulationNames.push_back(name);
     bank.samples.insert(bank.samples.end(), transcoded.blocks.begin(), transcoded.blocks.end());
@@ -3545,9 +3551,12 @@ std::shared_ptr<const AkaoBank> buildSuzukiSpcBankForImport(std::span<const std:
     // THE INSTRUMENT THIS ROW IS (docs/150, the same fix as the N-SPC builder above): this bank's
     // `programMap` is the BRIDGE's (the emitted `0xA1` operand is a ROW INDEX and the struct lives outside
     // the bank on purpose), so `AkaoBank::programMap` is empty and the pane had nothing to list. The
-    // percussion flag and pan are the kit entry's own, the same bytes the articulation carries.
+    // percussion flag and pan are the kit entry's own, the same bytes the articulation carries; the kit key
+    // is the bridge's own `60 + noteIndex` law (suzuki_to_akao.cpp), so the region states the note the piece
+    // actually answers rather than claiming the whole keyboard.
     appendSingleSampleInstrument(bank, row.name, /*drum=*/row.percussionIndex >= 0,
-                                 row.percussionPan >= 0 ? row.percussionPan : 64);
+                                 row.percussionPan >= 0 ? row.percussionPan : 64,
+                                 row.percussionIndex >= 0 ? 60 + row.percussionIndex : -1);
     bank.articulations.push_back(art);
     bank.articulationNames.push_back(row.name);
     bank.samples.insert(bank.samples.end(), transcoded.blocks.begin(), transcoded.blocks.end());

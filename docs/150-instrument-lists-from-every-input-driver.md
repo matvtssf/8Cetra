@@ -73,16 +73,15 @@ appended, in both `buildNinSpcBankForImport` and `buildSuzukiSpcBankForImport`:
 
 * name = the row's own name ("Instrument N" / "Drum N" - the same string `articulationNames` carries, so the
   list cannot disagree with the track rows);
-* one region, key range 0..127, `articulation` = the row index (these drivers pitch a melodic instrument by
-  note across the whole keyboard; the region is the model's way of saying "this instrument IS this one
-  sample");
+* one region, `articulation` = the row index: key range **0..127 for a melodic row** (these drivers pitch a
+  melodic instrument by note across the whole keyboard - the "one instrument, one sample, whole keyboard"
+  description FF4/FF5/FF6 already present) and the kit piece's **own single key for a percussion row** (the
+  driver reaches a kit piece from ONE note byte: N-SPC's decoded percussion note is
+  `percussionKeyBase + slot` = the same `naturalKey` the bank builds the row for, and Suzuki's bridge emits
+  `60 + noteIndex`, so the region states the note the piece answers rather than claiming the keyboard);
 * `drum = true` for a percussion row: N-SPC passes `naturalKey >= 0`, which only the drum passes set;
   Suzuki passes `percussionIndex >= 0`, its kit-row marker; the region pan is Suzuki's own kit-entry pan
   (`entry.pan < 0x80`), 64 where the source states none.
-
-The region's key range is NOT a claim about which keys the driver currently reaches - it is the "one
-instrument, one sample, whole keyboard" description FF4/FF5/FF6 already present, which is why the shape the
-user asked for comes out identical.
 
 ### 150.3.2 `BankInstrumentLayout::drum` and the model (core/include/akseq/config/instrument_layout.h,
 core/src/config/instrument_model.cpp)
@@ -120,11 +119,15 @@ change.
 |---|---|---|---|---|---|
 | N-SPC `.spc`, ActRaiser 1 "01 Opening" | `buildNinSpcBankForImport` | 0 -> 34 | **0 -> 34** | 2 (`Drum 0`, `Drum 1`) | fixed |
 | N-SPC ROM, ActRaiser 1 song 0 | same (synthesized snapshot) | 0 -> 54 | **0 -> 54** | (in the 54) | fixed |
+| N-SPC ROM, Super Mario World song 0 | same (cartridge route) | 0 -> 28 | **0 -> 28** | (in the 28) | fixed |
+| N-SPC ROM, Super Mario All-Stars song 0 | same (cartridge route) | 0 -> 26 | **0 -> 26** | (in the 26) | fixed |
 | N-SPC `.spc`, ActRaiser 2 "08 Stage Clear" | same | 0 -> 14 | **0 -> 14** | 2 (`Drum 0`, `Drum 1`) | fixed |
 | N-SPC `.spc`, Super Mario World "04 Title" | same (Earlier dialect) | 0 -> 27 | **0 -> 27** | 0 for this song | fixed |
 | Suzuki `.spc`, SD3 "101 Not Awaken" | `buildSuzukiSpcBankForImport` | 0 -> 9 | **0 -> 9** | 0 for this song | fixed |
 | Suzuki `.spc`, SD3 "201 Left-Handed Wolf" | same | 0 -> 17 | **0 -> 17** | 2 (`Drum 2`, `Drum 9`) | fixed |
 | Suzuki `.spc`, SMRPG "101 Happy Adventure" | same | 0 -> 38 | **0 -> 38** | 12 | fixed |
+| Suzuki ROM, SD3 song 0 | same (cartridge route) | 0 -> 9 | **0 -> 9** | (in the 9) | fixed |
+| Suzuki ROM, SMRPG song 0 | same (cartridge route) | 0 -> 36 | **0 -> 36** | (in the 36) | fixed |
 | Generic / foreign auto bank, RDSNES "01 Summer Day" | `buildSnesAutoBankForImport` / `...SpcSlot...` | 0 | 10 -> 10 | 0 | already correct (fills `programMap`) |
 | Chrono Trigger `.spc` "102 Chrono Trigger" | `buildSnesSpcSlotBankForImport` | 0 | 30 -> 30 | 12 (`Drum 0: ...`) | already correct - the reference shape |
 | Chrono Trigger ROM song 0 | `buildSnesRomSlotBankForImport` | 0 | 62 -> 62 | (in the 62) | already correct |
@@ -175,12 +178,12 @@ reached.
 ## 150.6 What is now pinned by tests (and what is deliberately not)
 
 * `tests/ninspc_spc.cpp` (phase `bank`, fixture-gated on `ActRaiser1and2/`): every articulation has exactly
-  one layout entry; each entry is ONE single-sample full-range region naming its own index; each carries its
-  row's name; `drum` is true for exactly `i >= percussionFirstRow`; `percussionRows > 0`; and
-  `modelFromBank(count, names, 128, layout)` lists one instrument per row, each owning exactly its own
-  sample, with exactly `percussionRows` marked Drum.
-* `tests/suzuki_spc.cpp` (the SD3 + SMRPG bridge block, fixture-gated): the same assertions per song,
-  including `drums == percussionRows`.
+  one layout entry; each entry is ONE single-sample region naming its own index (0..127 for a melodic row, a
+  single key for a kit piece); each carries its row's name; `drum` is true for exactly
+  `i >= percussionFirstRow`; `percussionRows > 0`; and `modelFromBank(count, names, 128, layout)` lists one
+  instrument per row, each owning exactly its own sample, with exactly `percussionRows` marked Drum.
+* `tests/suzuki_spc.cpp` (the SD3 + SMRPG bridge block, fixture-gated): the same assertions per song
+  (kit-piece regions keyed 60..127 - the bridge's `60 + noteIndex` law), including `drums == percussionRows`.
 * `tests/instrument_model.cpp` (`testLayoutPerSampleInstrumentsAndDrumMark`, fixture-free): a declared
   `drum` row builds `InstrumentKind::Drum` with `kDrumNoteAny` while a melodic row builds `Melodic` with
   `kDrumNoteUnassigned`, and each per-sample instrument owns exactly its own sample. The FFX grouped path and
