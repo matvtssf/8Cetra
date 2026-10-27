@@ -3041,6 +3041,21 @@ std::size_t adsrSlotEvents = 0;
           "Radical Dreamers BSGAME converter: EFB from the song's own last $F7 and EVOL from its last $F2; "
           "EDL from the import's echo state (BSGAME has no delay command); FIR identity because $F8 is an "
           "index into an unlocated driver table (named in the report). FF7 has no echo feedback/FIR command";
+    } else if (variant == Ff6Variant::ChronoTrigger && options.haveCtRomEcho) {
+      // CHRONO TRIGGER'S OWN ECHO SETTINGS, FROM THE SONG'S CANONICAL SNAPSHOT (2026-10-27). The ROM has
+      // no register block; the capture does. Measured over the 92 captures EDL is 3..15 (only 24 at 5), so
+      // the old corpus default of 80 ms was wrong for most songs -- the reported wrong echo delay. Every
+      // value here is read from the capture's DSP registers, not approximated.
+      const CtRomEchoState& state = options.ctRomEcho;
+      echo.delay = state.edl;
+      echo.feedback = state.feedback;
+      echo.volume = state.volume;
+      for (std::size_t tap = 0; tap < 8; ++tap) echo.fir[tap] = state.fir[tap];
+      echo.routingMask = state.routingMask;
+      echo.enabled = state.enabled != 0;
+      echo.source =
+          "Chrono Trigger ROM converter: EDL/EFB/EVOL/FIR/EON from the song's canonical snapshot's own DSP "
+          "registers (ct_rom_echo_generated.h), the same capture the slot plan uses";
     } else {
       echo.source =
           "FF6 converter: EDL/EVOL from the import's measured echo state; EFB corpus default, FIR identity "

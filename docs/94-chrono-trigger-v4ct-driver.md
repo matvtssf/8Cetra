@@ -1696,3 +1696,24 @@ run before any CT change, and was not touched.
 6. **Cross-game `ct`** (Phase 2) has no target bank, no sample transplant into the V4-CT window, and no
    `$F120`/`$1F80`/`$1F00` synthesis from foreign bank rows; the driver and the target-bank UI name that gap.
 
+
+## 6F. The ROM route's echo settings are the song's own (2026-10-27)
+
+The user: *"there's a number of songs using the wrong echo delay settings"*. Measured over the 92 captures, the
+S-DSP **EDL** register ($7D low nibble, 16 ms units) is **3..15**, and only **24 of 92** songs are at 5 -- yet
+`convertFf6SongToFf7`'s ROM-side echo block used `options.echoDelayMs > 0 ? ... : 80.0`, i.e. **EDL 5 for every
+song**, because a cartridge song has no register block. EFB, EVOL, the FIR taps and EON likewise came from
+corpus defaults.
+
+Fix: `tools/make_ct_rom_echo.py` bakes `core/include/akseq/codec/snes/ct_rom_echo_generated.h` -- one row per
+ROM song index from the SAME canonical capture the slot plan uses (`ct_rom_song_titles_generated.h` names it),
+reading $7D/$0D/$2C/$3C/$0F..$7F/$4D/$6C exactly as `chip::snesEchoStateFromDsp` does (82 songs present, the 13
+unmatched headers claim nothing). `decodeFf6RomSongToFf7` fills `Ff6ConvertOptions::ctRomEcho` and
+`echoDelayMs = EDL * 16` there; the converter's CT branch uses that state (feedback, volume, FIR, EON, enabled)
+and names the provenance in `SnesEchoState::source`. The PSX-target reverb preset follows the same per-song
+delay because `echoDelayMs` is now the song's. An FF6 caller is unchanged (`haveCtRomEcho` false keeps the old
+path), and the `.spc` route already read the snapshot's registers.
+
+Verified by `tests/ct_snes.cpp` (fixture + fixture-free, **527 checks, 0 failures**): the table has 82 states,
+every EDL is a 4-bit value, most songs differ from the old default 5, ROM song 24's model EDL equals its
+capture's own `$7D` byte, and ROM song 1 uses its own EDL (13) instead of the old 5.

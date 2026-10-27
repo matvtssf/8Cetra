@@ -30,6 +30,7 @@
 
 #include "akseq/codec/snes/akao_snes_v4_rom.h"
 #include "akseq/codec/snes/ct_rom_slot_adsr_generated.h"  // the per-song $1F80 pairs for the ROM route
+#include "akseq/codec/snes/ct_rom_echo_generated.h"        // the per-song echo registers for the ROM route
 #include "akseq/codec/snes/akao_snes_v4_convert.h"        // Ff6ConvertOptions::ctSlotEnvelopes
 
 #include <algorithm>
@@ -370,6 +371,13 @@ base::Result<akseq::codec::akao::Sequence> decodeFf6RomSongToFf7(
       effective.ctSlotEnvelopes[slot].present = true;
       ++ctSlotEnvelopes;
     }
+    // AND THE SONG'S OWN ECHO STATE, from the same canonical capture's DSP block.
+    if (const CtRomEchoState* echo = ctRomEchoStateFor(romSong); echo != nullptr) {
+      effective.ctRomEcho = *echo;
+      effective.haveCtRomEcho = true;
+      // The PSX-target reverb preset is chosen from this delay, so it follows the song too.
+      effective.echoDelayMs = static_cast<double>(echo->edl) * 16.0;
+    }
   }
   auto converted = convertFf6SongToFf7(decoded.value, effective);
   if (converted.ok() && probe.variant == Ff6Variant::ChronoTrigger) {
@@ -380,6 +388,19 @@ base::Result<akseq::codec::akao::Sequence> decodeFf6RomSongToFf7(
         "ARAM $1F80; each $DC/$E1 for such a program emits the full envelope set through the docs/46 "
         "tables, and the seven 999 ambient captures whose page is filler emit nothing (the bank row's "
         "envelope stands)");
+    // THE SONG'S OWN ECHO SETTINGS (2026-10-27). The converter used corpus defaults (EDL 5 = 80 ms) for
+    // every CT song; the captures measure EDL 3..15, so most songs echoed at the wrong delay. The table is
+    // the canonical capture's live DSP registers, baked by tools/make_ct_rom_echo.py.
+    if (const CtRomEchoState* echo = ctRomEchoStateFor(static_cast<int>(songIndex)); echo != nullptr) {
+      char line[260];
+      std::snprintf(line, sizeof line,
+                    "CT ROM echo: EDL %u (%u ms), EFB %u, EVOL %u, EON 0x%02X from the song's canonical "
+                    "snapshot's own DSP registers",
+                    static_cast<unsigned>(echo->edl), static_cast<unsigned>(echo->edl) * 16u,
+                    static_cast<unsigned>(echo->feedback), static_cast<unsigned>(echo->volume),
+                    static_cast<unsigned>(echo->routingMask));
+      converted.value.diagnostics.push_back(line);
+    }
   }
   return converted;
 }

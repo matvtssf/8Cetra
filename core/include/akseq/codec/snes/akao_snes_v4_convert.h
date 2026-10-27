@@ -55,6 +55,7 @@
 #include "akseq/base/error.h"
 #include "akseq/codec/akao/akao_seq.h"
 #include "akseq/codec/snes/akao_snes_v4.h"
+#include "akseq/codec/snes/ct_rom_echo_generated.h"  // per-song CT echo state for the ROM route
 
 #include <array>
 #include <cmath>
@@ -596,6 +597,14 @@ struct Ff6ConvertOptions {
   // converter keeps its historical semitone-ratio model for slides.
   std::array<std::uint16_t, kFf6CtSlotCount> ctProgramTuning{};
   bool haveCtProgramTuning = false;
+
+  // CHRONO TRIGGER'S PER-SONG ECHO STATE for the ROM route. A CT cartridge song has no `.spc` register
+  // block, so before this field the converter used corpus defaults for every song (EDL 5 = 80 ms); the
+  // snapshots measure EDL 3..15 with only 24 of 92 at 5 -- the reported wrong echo delay. The ROM decode
+  // fills this from `ct_rom_echo_generated.h` (the song's canonical capture's own DSP registers).
+  // `haveCtRomEcho` false keeps the old corpus fallback, so an FF6 caller is unchanged.
+  CtRomEchoState ctRomEcho{};
+  bool haveCtRomEcho = false;
 
   // THE BSGAME (RADICAL DREAMERS) PER-PROGRAM ENVELOPE TABLE, from the snapshot's own ARAM $2380 page.
   //

@@ -68,6 +68,7 @@
 #include "akseq/codec/snes/ct_rom_sample_fingerprints_generated.h"  // the content-join keys
 #include "akseq/codec/snes/ct_rom_slot_adsr_generated.h"  // the baked per-song $1F80 envelope pairs
 #include "akseq/codec/snes/ct_rom_song_titles_generated.h"  // the same snapshots' ID666 titles
+#include "akseq/codec/snes/ct_rom_echo_generated.h"  // per-song echo registers for the ROM route
 #include "akseq/codec/snes/ct_sample_names.h"
 #include "akseq/codec/snes/ff6_spc_encode.h"
 #include "akseq/codec/snes/snes_spc.h"
@@ -693,6 +694,30 @@ void retailSnapshots() {
       Check(sequence.tracks[0].endTick == 4656, "ROM song index 24 ends at tick 4656");
       Check(std::abs(sequenceBpm(sequence) - 130.21) < 0.05,
             "ROM song index 24 converts at 130.2 BPM, got " + std::to_string(sequenceBpm(sequence)));
+
+      // THE SONG'S OWN ECHO SETTINGS (2026-10-27). The ROM route used one corpus default for every CT song
+      // (EDL 5 = 80 ms); the captures measure EDL 3..15, so most echoed at the wrong delay. Song 24's baked
+      // EDL must equal its canonical capture's own $7D, and a song whose capture is not EDL 5 must not
+      // report the old default.
+      if (const snes::CtRomEchoState* echo = snes::ctRomEchoStateFor(24); echo != nullptr) {
+        Check(sequence.snesEcho.present && sequence.snesEcho.delay == echo->edl,
+              "ROM song 24's model echo uses the snapshot's EDL (" + std::to_string(echo->edl) + "), got " +
+                  std::to_string(sequence.snesEcho.delay));
+        const std::vector<std::uint8_t> snapshotBytes = readFile(resolveSnapshotPath(24));
+        Check(snapshotBytes.size() >= 0x10180 &&
+                  snapshotBytes[0x10100 + 0x7D] == static_cast<std::uint8_t>(echo->edl),
+              "the baked EDL equals the capture's own $7D register");
+      } else {
+        Check(false, "song 24 has a baked echo state");
+      }
+      if (const auto other = snes::decodeFf6RomSongToFf7(rom, 1); other.ok()) {
+        const snes::CtRomEchoState* echo = snes::ctRomEchoStateFor(1);
+        Check(echo != nullptr && other.value.snesEcho.delay == echo->edl,
+              "ROM song 1 uses its own EDL (" +
+                  std::to_string(echo != nullptr ? echo->edl : -1) + "), not the old corpus default 5");
+      } else {
+        Check(false, "ROM song 1 decodes for its echo check: " + other.error.detail);
+      }
     }
   }
 
@@ -955,6 +980,31 @@ void ctRomGeneratedTables() {
   Check(snes::ctRomContentPlanForTrackHash(contentPlan.trackHash) == &contentPlan &&
             snes::ctRomContentPlanForTrackHash(contentPlan.trackHash ^ 1) == nullptr,
         "the content plan resolves by its track hash and by nothing else");
+
+  // THE PER-SONG ECHO TABLE (2026-10-27): the ROM route used EDL 5 for every song, but the captures measure
+  // 3..15. The table must cover all 95 indices, claim a state only for the 82 matched songs, and actually
+  // differ from the old default for most of them.
+  Check(std::size(snes::kCtRomEchoStates) == 95,
+        "the echo table covers the 95 V4 headers; got " +
+            std::to_string(std::size(snes::kCtRomEchoStates)));
+  std::size_t echoPresent = 0;
+  std::size_t echoNotDefault = 0;
+  std::size_t badEcho = 0;
+  for (int song = 0; song < static_cast<int>(std::size(snes::kCtRomEchoStates)); ++song) {
+    const snes::CtRomEchoState* echo = snes::ctRomEchoStateFor(song);
+    if (echo == nullptr) continue;
+    ++echoPresent;
+    if (echo->edl != 5) ++echoNotDefault;
+    if (echo->edl > 15) ++badEcho;
+  }
+  Check(badEcho == 0, "every baked EDL is a 4-bit register value; got " + std::to_string(badEcho) +
+                          " bad value(s)");
+  Check(echoPresent == 82, "82 songs carry a capture's echo state; got " + std::to_string(echoPresent));
+  Check(echoNotDefault > 40,
+        "most CT songs are NOT at the old hardcoded EDL 5; got " + std::to_string(echoNotDefault) +
+            " song(s) with another delay");
+  Check(snes::ctRomEchoStateFor(0) == nullptr && snes::ctRomEchoStateFor(90) == nullptr,
+        "an unmatched header claims no echo state");
 }
 
 // --- G: THE V4 SONG-REGION VALIDITY RULE (fixture-free synthetic headers) ----------------------------
