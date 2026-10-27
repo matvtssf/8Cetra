@@ -303,6 +303,14 @@ InstrumentModel modelFromBank(std::size_t articulationCount, const InstrumentNam
     Instrument instrument;
     instrument.program = static_cast<int>(index);
     instrument.name = group.name;
+    // THE SOURCE'S OWN PERCUSSION MARK, when it declares one (config/instrument_layout.h,
+    // `BankInstrumentLayout::drum`). A snapshot-built bank has no sample library to name a drum with, so
+    // the name-family classifier cannot place it; the bank's percussion row list is the evidence. The
+    // note is left at `kDrumNoteAny` because the source states neither a GM note nor a name.
+    if (group.drum) {
+      instrument.kind = InstrumentKind::Drum;
+      instrument.drumNote = kDrumNoteAny;
+    }
     instrument.regions.reserve(group.regions.size());
     for (const BankRegionLayout& region : group.regions) {
       // A REGION NAMING NO SAMPLE IS KEPT, as a hole in the map: the source record exists and a note

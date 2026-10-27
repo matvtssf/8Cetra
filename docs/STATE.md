@@ -2458,3 +2458,24 @@ not audition-only — accepting it opens the module through docs/138's route.
 **Concurrent-commit note:** the UI half of this feature was swept into commit `0ef66c6` by the
 parallel N-SPC round, whose message names these files explicitly; this round's docs commit adds
 docs/148 and the index/STATE records only.
+
+## Instruments and drum kits from every input driver (2026-10-26, docs/150)
+
+The user: *"Right now there's instrument 0 because none of the samples in ActRaiser (N-SPC) or some other
+drivers are not creating single sample instruments, or drum kits like it should be. FF4/5/6 are definitely an
+example of what should be done, and CT is an example of what the drumkits should look like."* Measured on the
+binary the user runs (`dist\8Cetra\8Cetra.exe`, `AKSEQ_INSTRUMENT_LIST_DUMP=1`): the Instruments tab listed
+**0 rows** for every ActRaiser 1/2, SMW and SD3/SMRPG import (`.spc` and ROM routes alike), while CT (30),
+FF5 (18), FF6 (15/71) and the foreign auto bank (10) were correct.
+
+Cause: `buildNinSpcBankForImport` and `buildSuzukiSpcBankForImport` fill `articulationNames` but leave
+`AkaoBank::programMap` empty on purpose (their bridge writes the ROW INDEX into the `0xA1` operand), and
+`InstrumentPanel::listedPrograms` walks `programMap` for exactly that combination — an empty walk. Fix: both
+builders now declare `AkaoBank::instrumentLayout`, one single-sample full-range instrument per row named from
+the row, with the percussion rows flagged through the new `BankInstrumentLayout::drum` so `modelFromBank` marks
+them `InstrumentKind::Drum`. After: ActRaiser 1 Opening **0 → 34** (32 melodic + 2 drum rows), ActRaiser ROM
+song 0 **0 → 54**, ActRaiser 2 Stage Clear **0 → 14** (`Drum 0`, `Drum 1`), SMW Title **0 → 27**, SD3 Not Awaken
+**0 → 9**, SD3 Left-Handed Wolf **0 → 17** (`Drum 2`, `Drum 9`), SMRPG Happy Adventure **0 → 38** (12 drums);
+CT/FF4/FF5/FF6/auto/PSF/NES unchanged. Pinned by `ninspc_spc`'s bank phase, `suzuki_spc`'s bridge block and the
+fixture-free `instrument_model` layout test, and falsified by disabling the layout append (`ninspc_spc` fails 97
+checks). Full account and the per-driver table: `docs/150-instrument-lists-from-every-input-driver.md`.

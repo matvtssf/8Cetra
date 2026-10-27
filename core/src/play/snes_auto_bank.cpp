@@ -2973,6 +2973,37 @@ bool ninSpcTuningForScale(std::uint16_t pitchScale, int& rootKey, int& fineCents
   return true;
 }
 
+namespace {
+
+// ONE SINGLE-SAMPLE INSTRUMENT PER APPENDED ROW, for the snapshot-built banks below (docs/150).
+//
+// WHY IT IS NEEDED. `AkaoBank::instrumentLayout` is what the Instruments tab and the shell's model are
+// built from when a bank declares its own grouping; when the list is empty `modelFromBank` makes one
+// instrument per PROGRAM (0..127) and the panel lists the programs a `programMap` entry names. The N-SPC
+// and Suzuki builders carry names but deliberately NO `programMap` (their bridge writes the ROW INDEX into
+// the `0xA1` operand, because a one-byte program operand that survives the driver's own BGM base IS the row
+// index) - so the panel walked an empty map and listed nothing: the user's "Right now there's instrument 0
+// because none of the samples in ActRaiser (N-SPC) or some other drivers are not creating single sample
+// instruments". Declaring the grouping is the exact same shape FF4/FF5/FF6 present (one instrument, one
+// sample), and it is why the fix needs no new model code.
+//
+// Full key range, because these drivers pitch a melodic instrument by note across the whole keyboard; the
+// pan is the row's own key-on pan where the source states one (Suzuki's kit entries do, N-SPC's do not).
+void appendSingleSampleInstrument(AkaoBank& bank, const std::string& name, bool drum, int pan = 64) {
+  akseq::config::BankInstrumentLayout layoutRow;
+  layoutRow.name = name;
+  layoutRow.drum = drum;
+  akseq::config::BankRegionLayout region;
+  region.articulation = static_cast<int>(bank.articulations.size());
+  region.keyLow = 0;
+  region.keyHigh = 127;
+  region.pan = std::clamp(pan, 0, 127);
+  layoutRow.regions.push_back(region);
+  bank.instrumentLayout.push_back(std::move(layoutRow));
+}
+
+}  // namespace
+
 std::shared_ptr<const AkaoBank> buildNinSpcBankForImport(
     std::span<const std::uint8_t> spc, const akseq::codec::snes::NinSpcSong& song,
     std::string* detail) {
@@ -3223,6 +3254,10 @@ std::shared_ptr<const AkaoBank> buildNinSpcBankForImport(std::span<const std::ui
       art.fineTuneCents = fineCents + shift.cents + transcoded.loopPitchCorrectionCents;
     }
     ++tunedRows;
+    // THE INSTRUMENT THIS ROW IS (docs/150): without it the Instruments tab has no grouping to read and
+    // no `programMap` to walk, so it listed nothing. `naturalKey >= 0` is exactly "this is a percussion
+    // row" - the melodic pass never passes it, both drum passes always do.
+    appendSingleSampleInstrument(bank, name, /*drum=*/naturalKey >= 0);
     bank.articulations.push_back(art);
     bank.articulationNames.push_back(name);
     bank.samples.insert(bank.samples.end(), transcoded.blocks.begin(), transcoded.blocks.end());
@@ -3507,6 +3542,12 @@ std::shared_ptr<const AkaoBank> buildSuzukiSpcBankForImport(std::span<const std:
     art.percussionIndex = static_cast<std::int16_t>(row.percussionIndex);
     art.percussionPan = row.percussionPan;
     ++tunedRows;
+    // THE INSTRUMENT THIS ROW IS (docs/150, the same fix as the N-SPC builder above): this bank's
+    // `programMap` is the BRIDGE's (the emitted `0xA1` operand is a ROW INDEX and the struct lives outside
+    // the bank on purpose), so `AkaoBank::programMap` is empty and the pane had nothing to list. The
+    // percussion flag and pan are the kit entry's own, the same bytes the articulation carries.
+    appendSingleSampleInstrument(bank, row.name, /*drum=*/row.percussionIndex >= 0,
+                                 row.percussionPan >= 0 ? row.percussionPan : 64);
     bank.articulations.push_back(art);
     bank.articulationNames.push_back(row.name);
     bank.samples.insert(bank.samples.end(), transcoded.blocks.begin(), transcoded.blocks.end());

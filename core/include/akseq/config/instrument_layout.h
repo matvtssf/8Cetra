@@ -60,6 +60,22 @@ struct BankRegionLayout {
 struct BankInstrumentLayout {
   std::string name;
   std::vector<BankRegionLayout> regions;
+  // WHETHER THIS INSTRUMENT IS ONE PIECE OF THE SOURCE'S PERCUSSION KIT.
+  //
+  // The flat 1:1 model has no way to say this: a drum row built from a snapshot is one articulation like
+  // any other, and its only evidence used to be its NAME ("Drum 0"), which the kind classifier cannot
+  // read - "drum" is not one of its families (config::inferInstrumentKindFromName reads "snare"/"kick"/
+  // "maracas"/..., the words a game's own sample library uses). An N-SPC or Suzuki snapshot carries no
+  // such library, so a percussion row there had no name that could make it a drum and the model reported
+  // every row as melodic. A bank that DECLARES the grouping already knows which of its rows the driver
+  // reaches through the percussion path, so it says so here and `modelFromBank` marks the instrument
+  // `InstrumentKind::Drum` (docs/150).
+  //
+  // NOT A KEY. The note a kit piece plays is the ROW's own business (`AkaoArticulation::percussionPan`
+  // and the row's unity key), not this record's: the model's `drumNote` stays `kDrumNoteAny` ("percussion,
+  // unspecified") unless a user assigns one, exactly as it does for an FF4 row whose name the classifier
+  // cannot place.
+  bool drum = false;
 };
 
 }  // namespace akseq::config

@@ -34,6 +34,8 @@ using akseq::config::Instrument;
 using akseq::config::InstrumentKind;
 using akseq::config::InstrumentNames;
 using akseq::config::InstrumentModel;
+using akseq::config::kDrumNoteAny;
+using akseq::config::kDrumNoteUnassigned;
 using akseq::config::modelFromBank;
 
 // --- the migration, which is the whole point of the change -----------------------------------------
@@ -1218,6 +1220,42 @@ void testGroupedLayoutDeduplicatesASampleNamedTwice() {
         "1");
 }
 
+void testLayoutPerSampleInstrumentsAndDrumMark() {
+  // THE SHAPE THE SNAPSHOT-BUILT BANKS NOW DECLARE (docs/150): one single-sample instrument per bank
+  // row, with the percussion rows marked as kit pieces. Pinned here, fixture-free, because it is the
+  // model half of that fix: `BankInstrumentLayout::drum` is what makes an N-SPC/Suzuki percussion row
+  // (whose name is "Drum 0" - a word `inferInstrumentKindFromName` CANNOT read, the classifier's
+  // families are snare/kick/cymbal/...) a Drum instead of another melodic instrument.
+  std::vector<akseq::config::BankInstrumentLayout> layout(3);
+  for (std::size_t i = 0; i < layout.size(); ++i) {
+    layout[i].name = i == 2 ? "Drum 0" : ("Instrument " + std::to_string(i));
+    layout[i].regions.push_back({static_cast<int>(i), 0, 127, 64, -1});
+    layout[i].drum = i == 2;
+  }
+  const InstrumentModel model = modelFromBank(3, InstrumentNames{}, 128, layout);
+  CHECK(model.instruments.size() == 3, "per-sample layout: one instrument per row",
+        std::to_string(model.instruments.size()), "3");
+  if (model.instruments.size() != 3) return;
+  for (std::size_t i = 0; i < 3; ++i) {
+    CHECK(model.instruments[i].samples.size() == 1 &&
+              model.instruments[i].samples[0] == static_cast<int>(i),
+          ("per-sample layout: instrument " + std::to_string(i) + " owns exactly its own sample").c_str(),
+          std::to_string(model.instruments[i].samples.size()), "1");
+  }
+  CHECK(model.instruments[0].kind == InstrumentKind::Melodic,
+        "per-sample layout: a melodic row stays melodic",
+        model.instruments[0].kind == InstrumentKind::Melodic ? "melodic" : "drum", "melodic");
+  CHECK(model.instruments[2].kind == InstrumentKind::Drum,
+        "per-sample layout: the drum-flagged row IS a kit piece (its name alone cannot say so)",
+        model.instruments[2].kind == InstrumentKind::Drum ? "drum" : "melodic", "drum");
+  CHECK(model.instruments[2].drumNote == kDrumNoteAny,
+        "per-sample layout: the kit piece is percussion with no assigned note",
+        std::to_string(model.instruments[2].drumNote), std::to_string(kDrumNoteAny));
+  CHECK(model.instruments[0].drumNote == kDrumNoteUnassigned,
+        "per-sample layout: a melodic row gets no drum note",
+        std::to_string(model.instruments[0].drumNote), std::to_string(kDrumNoteUnassigned));
+}
+
 }  // namespace
 
 int main() {
@@ -1246,6 +1284,7 @@ int main() {
   testNoLayoutKeepsTheOneToOneModel();
   testGroupedLayoutBuildsOneInstrumentWithItsRegions();
   testGroupedLayoutDeduplicatesASampleNamedTwice();
+  testLayoutPerSampleInstrumentsAndDrumMark();
 
   std::printf("instrument_model: %d checks, %d failures\n", checks, failures);
   return failures == 0 ? 0 : 1;

@@ -15,6 +15,7 @@
 #include "akseq/codec/snes/akao_snes_v1.h"  // loadSpc / SpcFile
 #include "akseq/codec/snes/suzuki_spc.h"
 #include "akseq/codec/snes/suzuki_to_akao.h"
+#include "akseq/config/instrument_model.h"
 #include "akseq/driver/registry.h"
 #include "akseq/play/akao_bank.h"
 
@@ -263,6 +264,45 @@ int main() {
       auto bank = akseq::play::buildSuzukiSpcBankForImport(bytes, song, &maps, &bankDetail);
       check(bank != nullptr && !bank->empty(),
             std::string(what) + " builds a bank (" + bankDetail + ")");
+      if (bank != nullptr) {
+        // ---- THE INSTRUMENT LIST THE USER SEES (docs/150) --------------------------------
+        // The same defect the N-SPC bank had: `programMap`/`kitRow` are the BRIDGE's records and live
+        // outside the bank, so `AkaoBank::programMap` is empty and the Instruments tab - which walks it
+        // when a bank carries names but declares no grouping - listed NOTHING. The bank now declares one
+        // single-sample instrument per row, with its kit entries marked as kit pieces.
+        const std::size_t rows = bank->articulations.size();
+        check(bank->instrumentLayout.size() == rows,
+              std::string(what) + " declares one instrument per row (" +
+                  std::to_string(bank->instrumentLayout.size()) + " of " + std::to_string(rows) + ")");
+        std::size_t drums = 0;
+        for (std::size_t i = 0; i < bank->instrumentLayout.size(); ++i) {
+          const auto& layout = bank->instrumentLayout[i];
+          check(layout.regions.size() == 1 && layout.regions[0].articulation == static_cast<int>(i) &&
+                    layout.regions[0].keyLow == 0 && layout.regions[0].keyHigh == 127,
+                std::string(what) + " instrument " + std::to_string(i) + " is one full-range region");
+          check(i < bank->articulationNames.size() && layout.name == bank->articulationNames[i],
+                std::string(what) + " instrument " + std::to_string(i) + " carries its row's name");
+          if (layout.drum) ++drums;
+        }
+        check(drums == bank->percussionRows,
+              std::string(what) + " declares exactly its kit rows as drums (" + std::to_string(drums) +
+                  " of " + std::to_string(bank->percussionRows) + " percussion row(s))");
+        const akseq::config::InstrumentModel model = akseq::config::modelFromBank(
+            rows, akseq::config::InstrumentNames{}, 128, bank->instrumentLayout);
+        check(model.instruments.size() == rows,
+              std::string(what) + " model lists one instrument per row");
+        std::size_t modelDrums = 0;
+        for (std::size_t i = 0; i < model.instruments.size(); ++i) {
+          if (model.instruments[i].samples.size() != 1 ||
+              model.instruments[i].samples[0] != static_cast<int>(i)) {
+            check(false, std::string(what) + " model instrument " + std::to_string(i) +
+                             " assigns exactly its own sample");
+          }
+          if (model.instruments[i].kind == akseq::config::InstrumentKind::Drum) ++modelDrums;
+        }
+        check(modelDrums == bank->percussionRows,
+              std::string(what) + " model marks exactly the kit rows as drums");
+      }
       snes::SuzukiTargetOptions options;
       options.programMap = &maps.programMap;
       options.kitRow = &maps.kitRow;

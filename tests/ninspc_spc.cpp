@@ -11,6 +11,7 @@
 #include "akseq/codec/snes/ninspc_spc.h"
 #include "akseq/codec/snes/ninspc_spc_encode.h"
 #include "akseq/codec/snes/ninspc_to_akao.h"
+#include "akseq/config/instrument_model.h"
 #include "akseq/driver/registry.h"
 #include "akseq/play/akao_bank.h"
 
@@ -741,6 +742,52 @@ int main(int argc, char** argv) {
                 check(drums >= 1, "Opening maps its percussion (" + std::to_string(drums) + " slots)");
                 check(bank->samples.size() > 50000,
                       "the bank carries real sample bytes (" + std::to_string(bank->samples.size()) + ")");
+                // ---- THE INSTRUMENT LIST THE USER SEES (docs/150) --------------------------------
+                // Before this record existed the pane listed NOTHING for an N-SPC import: the bank carries
+                // articulationNames but no programMap (the bridge emits the ROW INDEX as the 0xA1 operand),
+                // so `InstrumentPanel::listedPrograms` walked an empty map - the user's "Right now there's
+                // instrument 0". One single-sample instrument per appended row is the FF4/FF5/FF6 shape.
+                const std::size_t rows = bank->articulations.size();
+                check(bank->instrumentLayout.size() == rows,
+                      "every articulation has its own instrument (" +
+                          std::to_string(bank->instrumentLayout.size()) + " of " + std::to_string(rows) +
+                          ")");
+                for (std::size_t i = 0; i < bank->instrumentLayout.size(); ++i) {
+                    const auto& layout = bank->instrumentLayout[i];
+                    check(layout.regions.size() == 1 && layout.regions[0].articulation == static_cast<int>(i) &&
+                              layout.regions[0].keyLow == 0 && layout.regions[0].keyHigh == 127,
+                          "instrument " + std::to_string(i) + " is ONE single-sample, full-range region");
+                    check(i < bank->articulationNames.size() && layout.name == bank->articulationNames[i],
+                          "instrument " + std::to_string(i) + " carries its row's name (" + layout.name + ")");
+                    // THE PERCUSSION ROWS ARE THE KIT, and only they: `percussionFirstRow` is the bank's own
+                    // record of where the drum rows begin.
+                    const bool expectedDrum = i >= bank->percussionFirstRow;
+                    check(layout.drum == expectedDrum,
+                          "instrument " + std::to_string(i) + (expectedDrum ? " is a kit piece" : " is melodic"));
+                }
+                check(bank->percussionRows > 0 && bank->percussionRows < rows,
+                      "the bank holds a percussion kit beside its melodic rows (" +
+                          std::to_string(bank->percussionRows) + " drum row(s))");
+                // THE MODEL THE PANE BUILDS, through the same call `InstrumentPanel::setBank` makes: one
+                // instrument per row, its single sample assigned, the kit pieces marked Drum.
+                {
+                    const akseq::config::InstrumentModel model = akseq::config::modelFromBank(
+                        rows, akseq::config::InstrumentNames{}, 128, bank->instrumentLayout);
+                    check(model.instruments.size() == rows,
+                          "the model lists one instrument per bank row (" +
+                              std::to_string(model.instruments.size()) + ")");
+                    std::size_t drumsInModel = 0;
+                    for (std::size_t i = 0; i < model.instruments.size(); ++i) {
+                        const auto& instrument = model.instruments[i];
+                        check(instrument.samples.size() == 1 &&
+                                  instrument.samples[0] == static_cast<int>(i),
+                              "model instrument " + std::to_string(i) + " assigns exactly its own sample");
+                        if (instrument.kind == akseq::config::InstrumentKind::Drum) ++drumsInModel;
+                    }
+                    check(drumsInModel == bank->percussionRows,
+                          "the model marks exactly the kit rows as drums (" + std::to_string(drumsInModel) +
+                              ")");
+                }
             }
         }
     }
