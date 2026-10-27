@@ -2588,3 +2588,13 @@ section 12), where `ct_snes` is **535 checks / 0 failures**. Promoted to `dist\8
 261/261 ui strings, opens ROM song 41 (`snes-song: 41 imported`), and its renders show Boss Battle 1 at full level
 from 0.0 s (the E8 fix) and Quiet Beach with the shaped ADSR. Targeted ctest on the shared tree
 (`ct_snes|adsr_sounding_note|sntp_iso|streamed_samples|snes_echo|snes_auto_bank`): 6/6 passed.
+
+Final verification (2026-10-27, round 7): full `ctest --test-dir build-ui` is **187/188** on the shared tree. The
+only red is `ninspc_decode_audit` ("Standard $00 is the End event", NinSnesProfile) -- N-SPC work from another
+agent's in-flight changes, red before this round and outside the Chrono Trigger scope. A `playback_window` SEGFAULT
+in one run was a flake: the test passes standalone (124 checks) and in the next full run. `rd_snes` failed after
+the `$E8` change on an outdated pin that asserted FF6's `$E8` is a no-op; that pin now expects the override
+(`820b779`, rd_snes 446 checks / 0 failures). The shipped `dist\8Cetra` binary remains the verified `0899eb6`
+build: every later commit is tests, tools or comments (`8fed34f`, `820b779`), so the package's code is unchanged.
+Still open from the user's newest feedback: the bend-wrap gesture (only `314 Last Battle` and `999 Voice of Lavos`
+drive a target past the 14-bit register, and that target is the measured hardware value) -- needs the song/gesture.
