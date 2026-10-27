@@ -799,6 +799,8 @@ Tests: `score_layout` is now **70 checks** (triplet values, inclusive system bou
 5. **Density / display resolution.** A **Density** control (`Compact`, `Normal`, `Spacious`) adjusts staff spacing (`space = 5.0 / 7.0 / 9.5`), allowing compact systems to display 10-12 measures per row.
 6. **Toggle buttons.** The `Effects` checkbox was replaced with a Tracker-style highlighted toggle button (`QToolButton:checked` in accent colour). A new toggle button **Switches** controls instrument change directions (`-> <instrument>`), defaulting to off to keep the staff clean and unmuddied.
 7. **Sounding note highlighting at scaled resolution.** Note highlight check scales by `timeScale` so noteheads glow in playhead colour at the exact speed of playback under any resolution.
+8. **Beam slope clamping and leap splitting.** Notes separated by an interval greater than an octave (`> 12` semitones) are broken into separate beams rather than stretched across extreme pitch leaps. All notes in a beam group share consistent stem direction, beam slope is clamped to a maximum of 1.0 staff space, and stems dynamically extend to meet the beam with zero gap.
+
 
 
 

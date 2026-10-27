@@ -728,6 +728,7 @@ ScoreLayout buildScoreLayout(const Sequence& sequence, const ScoreOptions& optio
         int groupBeat = -1;
         int groupVoice = -1;
         int prevEnd = -1;
+        int prevKey = -1;
         std::vector<int> groupNotes;
         const auto closeGroup = [&]() {
           if (groupNotes.empty()) return;
@@ -754,8 +755,11 @@ ScoreLayout buildScoreLayout(const Sequence& sequence, const ScoreOptions& optio
           }
           const int beat = note.tick / std::max(ticksPerBeat, 1);
           const bool beamed = note.denominator >= 8 && !note.unquantised;
+          // In standard music engraving, notes separated by a wide pitch interval (> 12 semitones / 1 octave)
+          // are split into separate beams rather than beamed across extreme register leaps.
+          const bool largeLeap = (prevKey >= 0 && std::abs(note.key - prevKey) > 12);
           const bool continues = beamed && group >= 0 && note.voice == groupVoice &&
-                                 beat == groupBeat && note.tick <= prevEnd + 1;
+                                 beat == groupBeat && note.tick <= prevEnd + 1 && !largeLeap;
           if (beamed && !continues) {
             closeGroup();
             group = nextGroup++;
@@ -767,9 +771,11 @@ ScoreLayout buildScoreLayout(const Sequence& sequence, const ScoreOptions& optio
               bs.notes[k].beamGroup = group;
             }
             groupNotes.push_back(static_cast<int>(index));
+            prevKey = note.key;
           } else {
             closeGroup();
             group = -1;
+            prevKey = -1;
           }
           prevEnd = note.tick + note.ticks;
           index = next;
@@ -915,7 +921,7 @@ ScoreLayout buildScoreLayout(const Sequence& sequence, const ScoreOptions& optio
             n.y = staff.topY + 2.0 * space - (row - centre + 0.5) * space;
           }
         }
-        // stems, per chord
+        // Stems: notes below the middle line point UP (stem = 1), notes above point DOWN (stem = -1)
         for (std::size_t i = 0; i < staff.notes.size();) {
           std::size_t j = i + 1;
           while (j < staff.notes.size() && staff.notes[j].tick == staff.notes[i].tick &&
@@ -925,13 +931,28 @@ ScoreLayout buildScoreLayout(const Sequence& sequence, const ScoreOptions& optio
           double sum = 0.0;
           for (std::size_t k = i; k < j; ++k) sum += staff.notes[k].y;
           const double average = sum / static_cast<double>(j - i);
-          int stem = average > staff.topY + 2.0 * space ? -1 : 1;
+          int stem = (average < staff.topY + 2.0 * space) ? -1 : 1;
           if (staff.notes[i].voice == 1) stem = -1;
           for (std::size_t k = i; k < j; ++k) {
             staff.notes[k].stem = stem;
             staff.notes[k].staff = bs.staffIndex;
           }
           i = j;
+        }
+
+        // All notes in the same beam group must share the same stem direction:
+        std::map<int, std::vector<ScoreNote*>> beamGroups;
+        for (ScoreNote& note : staff.notes) {
+          if (note.beamGroup >= 0) beamGroups[note.beamGroup].push_back(&note);
+        }
+        for (auto& [bg, bnotes] : beamGroups) {
+          double sumY = 0.0;
+          for (const ScoreNote* n : bnotes) sumY += n->y;
+          const double avgY = sumY / static_cast<double>(bnotes.size());
+          const int groupStem = (avgY < staff.topY + 2.0 * space) ? -1 : 1;
+          for (ScoreNote* n : bnotes) {
+            if (n->voice != 1) n->stem = groupStem;
+          }
         }
         // rests in this system
         for (const ScoreRest& source : bs.rests) {

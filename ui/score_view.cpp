@@ -892,6 +892,62 @@ class ScoreCanvas : public QAbstractScrollArea {
       }
     }
 
+    // Precompute beam lines for all beamed groups so stems connect directly to the beam with no gaps
+    struct BeamLine {
+      double startY = 0.0;
+      double slope = 0.0;
+      double ax = 0.0;
+      double bx = 0.0;
+      int stem = 1;
+    };
+    std::map<int, BeamLine> beamLines;
+    std::map<int, std::vector<const ScoreNote*>> groups;
+    for (const ScoreNote& note : staff.notes) {
+      if (note.beamGroup >= 0) groups[note.beamGroup].push_back(&note);
+    }
+    for (const auto& [group, bnotes] : groups) {
+      std::vector<const ScoreNote*> positions;
+      for (const ScoreNote* note : bnotes) {
+        if (positions.empty() || positions.back()->tick != note->tick) positions.push_back(note);
+      }
+      if (positions.empty()) continue;
+      const ScoreNote& first = *positions.front();
+      const ScoreNote& last = *positions.back();
+      const int groupStem = first.stem;
+      const double ax = groupStem > 0 ? first.x + 0.58 * space : first.x - 0.58 * space;
+      const double bx = groupStem > 0 ? last.x + 0.58 * space : last.x - 0.58 * space;
+      const double spanX = std::max(bx - ax, 1.0);
+
+      // In standard music engraving (Gould Behind Bars p. 20):
+      // The beam slope should never exceed 1.0 staff space across the span.
+      // If the contour leaps or is non-monotonic, beam is horizontal (slope = 0).
+      double slope = 0.0;
+      if (positions.size() == 2) {
+        const double rawDy = (last.y - first.y);
+        const double maxDy = 1.0 * space;
+        slope = std::clamp(rawDy, -maxDy, maxDy) / spanX;
+      }
+
+      double startY = (groupStem > 0) ? 999999.0 : -999999.0;
+      for (const ScoreNote* n : positions) {
+        const double nx = groupStem > 0 ? n->x + 0.58 * space : n->x - 0.58 * space;
+        const double targetY = n->y + (groupStem > 0 ? -3.2 * space : 3.2 * space);
+        const double projStartY = targetY - slope * (nx - ax);
+        if (groupStem > 0) {
+          startY = std::min(startY, projStartY);
+        } else {
+          startY = std::max(startY, projStartY);
+        }
+      }
+      BeamLine bl;
+      bl.startY = startY;
+      bl.slope = slope;
+      bl.ax = ax;
+      bl.bx = bx;
+      bl.stem = groupStem;
+      beamLines[group] = bl;
+    }
+
     std::size_t i = 0;
     while (i < staff.notes.size()) {
       std::size_t j = i + 1;
@@ -960,7 +1016,13 @@ class ScoreCanvas : public QAbstractScrollArea {
         if (whole) continue;
         // stem
         const double stemX = note.stem > 0 ? note.x + 0.58 * space : note.x - 0.58 * space;
-        const double stemY = note.y + (note.stem > 0 ? -3.5 * space : 3.5 * space);
+        double stemY = note.y + (note.stem > 0 ? -3.5 * space : 3.5 * space);
+        if (note.beamGroup >= 0) {
+          const auto blIt = beamLines.find(note.beamGroup);
+          if (blIt != beamLines.end()) {
+            stemY = blIt->second.startY + blIt->second.slope * (stemX - blIt->second.ax);
+          }
+        }
         p.setPen(QPen(ink, sounding(note) ? 1.8 : std::max(1.2, space * 0.16)));
         p.drawLine(QPointF(stemX, note.y), QPointF(stemX, stemY));
         // a flag when the note is not beamed
@@ -1037,16 +1099,13 @@ class ScoreCanvas : public QAbstractScrollArea {
       }
       i = j;
     }
-    // beams - SOLID MUSICAL BEAMS (thickness ~0.48 space, not thin 1.4px lines)
-    std::map<int, std::vector<const ScoreNote*>> groups;
-    for (const ScoreNote& note : staff.notes) {
-      if (note.beamGroup >= 0) groups[note.beamGroup].push_back(&note);
-    }
+    // beams - SOLID MUSICAL BEAMS (thickness ~0.48 space, capped slope, stems accurately connecting)
     const double beamThickness = std::max(3.5, space * 0.48);
     const double beamStep = beamThickness * 1.55;
     for (const auto& [group, notes] : groups) {
-      (void)group;
-      // one entry per chord position: the first note of each tick/voice
+      const auto blIt = beamLines.find(group);
+      if (blIt == beamLines.end()) continue;
+      const BeamLine& bl = blIt->second;
       std::vector<const ScoreNote*> positions;
       for (const ScoreNote* note : notes) {
         if (positions.empty() || positions.back()->tick != note->tick) positions.push_back(note);
@@ -1054,29 +1113,29 @@ class ScoreCanvas : public QAbstractScrollArea {
       for (std::size_t k = 0; k + 1 < positions.size(); ++k) {
         const ScoreNote& a = *positions[k];
         const ScoreNote& b = *positions[k + 1];
-        const double ax = a.stem > 0 ? a.x + 0.58 * space : a.x - 0.58 * space;
-        const double bx = b.stem > 0 ? b.x + 0.58 * space : b.x - 0.58 * space;
-        const double ay = a.y + (a.stem > 0 ? -3.5 * space : 3.5 * space);
-        const double by = b.y + (b.stem > 0 ? -3.5 * space : 3.5 * space);
+        const double ax = bl.stem > 0 ? a.x + 0.58 * space : a.x - 0.58 * space;
+        const double bx = bl.stem > 0 ? b.x + 0.58 * space : b.x - 0.58 * space;
+        const double ay = bl.startY + bl.slope * (ax - bl.ax);
+        const double by = bl.startY + bl.slope * (bx - bl.ax);
         const int beams = std::max(1, std::min(a.beamCount, b.beamCount));
         const QColor beamInk =
             (sounding(a) || sounding(b)) ? theme_.playhead : theme_.textPrimary;
         p.setPen(QPen(beamInk, beamThickness, Qt::SolidLine, Qt::FlatCap));
         for (int level = 0; level < beams; ++level) {
-          const double offset = level * beamStep * (a.stem > 0 ? 1.0 : -1.0);
+          const double offset = level * beamStep * (bl.stem > 0 ? 1.0 : -1.0);
           p.drawLine(QPointF(ax, ay + offset), QPointF(bx, by + offset));
         }
         // Fractional secondary beam stubs for mixed 8th/16th note rhythms
         if (a.beamCount > beams) {
           const double stubLen = std::min(space * 1.2, (bx - ax) * 0.45);
           for (int level = beams; level < a.beamCount; ++level) {
-            const double offset = level * beamStep * (a.stem > 0 ? 1.0 : -1.0);
+            const double offset = level * beamStep * (bl.stem > 0 ? 1.0 : -1.0);
             p.drawLine(QPointF(ax, ay + offset), QPointF(ax + stubLen, ay + offset));
           }
         } else if (b.beamCount > beams) {
           const double stubLen = std::min(space * 1.2, (bx - ax) * 0.45);
           for (int level = beams; level < b.beamCount; ++level) {
-            const double offset = level * beamStep * (b.stem > 0 ? 1.0 : -1.0);
+            const double offset = level * beamStep * (bl.stem > 0 ? 1.0 : -1.0);
             p.drawLine(QPointF(bx - stubLen, by + offset), QPointF(bx, by + offset));
           }
         }
