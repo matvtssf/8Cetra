@@ -858,43 +858,147 @@ base::Result<akseq::codec::akao::Sequence> ff4DecodeRomSoundEffect(
   base::Result<akseq::codec::akao::Sequence> decoded =
       decodeSpcToFf7(spc, ff4Options(sfxDecodeOptions(options)));
   if (!decoded.ok()) return decoded;
-  // ---- `$D6`'s OPERAND IS A SIGNED SEMITONE COUNT ON THIS PATH TOO, AND THE OLD REWRITE WAS WRONG ----
+  // ---- `$D6`'s PITCH ENVELOPE, REPRODUCED IN THE DRIVER'S OWN REGISTER SPACE ----------------------
   //
-  // This block used to convert `$D6`'s amplitude into a "period depth" and emit a clamped +/-24-semitone
-  // endpoint, because effect 108's `$80` (= -128) played as a dive "the user called a mess". Two sources
-  // now say that rewrite was the defect:
+  // MEASURED AGAINST THE ORACLE (2026-10-27, Mesen 2 MCP over the user's SFX SPC set): effect 108's
+  // cartridge playback is a rapid ASCENDING RUN OF DISCRETE NOTES (+1, +2, +4, +5 semitone steps, each
+  // ~0.15-0.2 s) with NO audible glide -- the PITCH register holds a constant value for each note
+  // (612, 772, 1032, 1157, ... 8256 in the trace). The `$D6` envelope (delay 3, length 255, amp $80)
+  // re-arms at every key-on and contributes less than a semitone inside a note that lasts a dozen ticks,
+  // which is why the staircase is flat-topped.
   //
-  //   * everything8215/ff4's SPC disassembly (notes/ff4-spc.asm) reads the same byte on BOTH key-on paths.
-  //     Song channels (`$0B1A`) ADD it to the note NUMBER before the `$1877` frequency lookup; sound-effect
-  //     channels (`$0AC0`) divide the tuned frequency by 2^(amplitude/12) with the remainder carried in
-  //     twelfths. Same musical shift, computed in frequency space only because an effect voice has no note
-  //     number. It is a signed semitone count either way.
-  //   * THE ORACLE MEASURED IT. The `ff4_sfx_108.spc` fixture in the user's SFX set
-  //     (I:/music work/spc/ff4/sfx) runs the game's own `$15AD` effect start in the headless Mesen
-  //     build; its effect voices (SRCN $05) sweep from PITCH $2F4B down
-  //     to $0262 and back - about FIFTY semitones of travel over the envelope. A +/-24 clamp cannot express
-  //     that, and it is what made the bends sound wrong rather than dramatic.
+  // THE DRIVER'S ARITHMETIC (notes/ff4-spc.asm, the effect branch of the key-on pitch-envelope code
+  // $0AB3-$0B17 and the tick update $1166-$11B2): the envelope glides the voice's 14-bit PITCH register
+  // LINEARLY FROM the note's tuned frequency F TOWARD a shifted target over `length` ticks --
+  //   positive amp: target = F << (amp/12) scaled by the remainder   (the glide goes UP),
+  //   negative amp: target = F >> k, k = the halvings before the counter wraps
+  //                 (the glide goes DOWN; for amp $80, k = 11, so the target is ~0 and the
+  //                  register would fall the whole way over the full 255 ticks).
+  // A constant-REGISTER glide, not a constant-semitone one -- and crucially, ONE PER NOTE, restarted at
+  // every key-on, so a short note only ever hears the first few percent of it.
   //
-  // So the music path's conversion is the driver's law here too: one `0xA4` per key-on while the arm stands,
-  // with the operand as the signed semitone count. Nothing is rewritten; the assertion below keeps a record
-  // of it in the diagnostics.
+  // WHAT WAS WRONG HERE BEFORE: the effect path rewrote the `$D6` operand (first into a clamped +/-24
+  // endpoint, then, from eb74731, into a raw -128-semitone `0xA4`). Either way the model bent EVERY note
+  // by tens of semitones of constant-semitone ramp, and the slide cues outlived their 12-tick notes into
+  // the next ones -- the user's "pitch bends don't sound right".
+  //
+  // THE FIX: for each covered note (the Note event its `0xA4` follows), compute F exactly the way the
+  // driver does -- the $1877 frequency table, the octave shift, the $FF00 tuning-multiplier law, all read
+  // from the synthetic snapshot this decode just built -- record a `DriverPitchSlide` per covered note
+  // (the Player's register-space series, already enabled for every SNES AKAO source), and cap the slide's
+  // length to the note's own sounding span, which is what the cartridge audibly does.
   {
-    std::size_t slides = 0;
-    std::size_t deepest = 0;
-    for (const auto& track : decoded.value.tracks) {
-      for (const auto& e : track.events) {
-        if (e.opcode != 0xA4) continue;
-        ++slides;
-        const int semitones = static_cast<int>(static_cast<std::int8_t>(e.raw[1]));
-        deepest = std::max<std::size_t>(deepest, static_cast<std::size_t>(std::abs(semitones)));
+    std::array<std::uint16_t, 12> freqTable{};
+    for (std::size_t i = 0; i < freqTable.size(); ++i) {
+      freqTable[i] = static_cast<std::uint16_t>(aram[0x1877 + 2 * i] |
+                                                (aram[0x1877 + 2 * i + 1] << 8));
+    }
+    const auto tunedRegister = [&](int key, std::uint8_t slot) -> std::uint16_t {
+      // $0A47-$0AA3: the key counts from semitone 10 of the table's octave; the wrap halves once; the
+      // table octave is 4; the multiplier byte applies the VGMTrans law (byte < $80: 1 + m/256).
+      int a = key - 10;
+      int wrap = 0;
+      while (a < 0) {
+        a += 12;
+        ++wrap;
+      }
+      const int tableOctave = a / 12;
+      const int semi = a % 12;
+      std::uint32_t f = freqTable[static_cast<std::size_t>(semi)];
+      if (wrap != 0) f >>= 1;
+      if (tableOctave > 4) {
+        f <<= (tableOctave - 4);
+      } else if (tableOctave < 4) {
+        f >>= (4 - tableOctave);
+      }
+      f &= 0xFFFFu;
+      const std::uint8_t m = aram[0xFF00 + slot];
+      const std::uint32_t scaled = ((f * m) >> 8) & 0xFFFFu;
+      return static_cast<std::uint16_t>(m < 0x80 ? (scaled + f) & 0xFFFFu : scaled);
+    };
+    const auto shiftedTarget = [&](std::uint16_t base, std::uint8_t amp) -> std::uint16_t {
+      std::uint32_t target = base;
+      if ((amp & 0x80u) != 0u) {
+        int a2 = amp;
+        while (a2 < 256 && target != 0) {
+          target >>= 1;
+          a2 += 12;
+        }
+        const int r = (a2 - 256) & 0xFF;
+        target = (target + target * static_cast<std::uint32_t>(r) / 12u) & 0xFFFFu;
+      } else {
+        int a2 = amp;
+        while (a2 >= 12) {
+          target = (target << 1) & 0xFFFFu;
+          a2 -= 12;
+        }
+        target = (target + target * static_cast<std::uint32_t>(a2) / 12u) & 0xFFFFu;
+      }
+      return static_cast<std::uint16_t>(std::min<std::uint32_t>(target, 0xFFFFu));
+    };
+    std::size_t recorded = 0;
+    for (auto& track : decoded.value.tracks) {
+      int key = -1;
+      std::uint8_t slot = 0;
+      // The note under construction: its key, its sounding span, and whether its slide is seen yet.
+      int spanKey = -1;
+      std::int32_t spanStart = 0;
+      int spanTicks = 0;
+      for (auto& e : track.events) {
+        if (e.category == akseq::codec::akao::Category::Note) {
+          key = e.key;
+          spanKey = e.key;
+          spanStart = e.tick;
+          spanTicks = std::max(e.deltaTime, 1);
+        } else if (e.category == akseq::codec::akao::Category::Tie && spanKey >= 0) {
+          // The tie parts of a split covered note extend the sounding span.
+          spanTicks += std::max(e.deltaTime, 0);
+        } else {
+          if (e.opcode != 0xA5 && e.opcode != 0xA4 && e.opcode != 0xA1) spanKey = -1;
+        }
+        if (e.opcode == 0xA5) {
+          key = e.operand * 12;  // the octave event; the note class adds on the next Note
+        }
+        if (e.opcode == 0xA1) {
+          // The converter's replace-bank mode emits the raw `0xDB` operand: slot = operand - 0x40.
+          const int operand = e.operand;
+          slot = static_cast<std::uint8_t>(operand >= 0x40 ? operand - 0x40 : operand);
+        }
+        if (e.opcode == 0xA4 && spanKey >= 0 && key >= 0) {
+          const std::uint16_t base = tunedRegister(key, slot);
+          if (base != 0) {
+            const int lengthOperand = e.raw[0] == 0 ? 256 : e.raw[0];
+            const int capped = std::min<int>(lengthOperand, std::max(spanTicks, 1));
+            // THE SLIDE ONLY AUDIBLY COVERS THE NOTE: the recorded `to` is the register position at the
+            // END OF THE CAPPED SPAN -- the same fraction of the driver's full glide the note lives to
+            // hear -- not the glide's final target. Recording the final target here would compress the
+            // whole 255-tick dive into a dozen ticks, which is exactly the defect this replaces.
+            const std::int64_t full = static_cast<std::int64_t>(shiftedTarget(base, e.raw[1])) -
+                                      static_cast<std::int64_t>(base);
+            const std::int64_t partial =
+                static_cast<std::int64_t>(base) + full * capped / std::max(lengthOperand, 1);
+            e.raw[0] = static_cast<std::uint8_t>(std::min(capped, 255));
+            akseq::codec::akao::DriverPitchSlide slide;
+            slide.tick = e.tick;
+            slide.track = static_cast<std::uint8_t>(&track - decoded.value.tracks.data());
+            slide.length = e.raw[0];
+            slide.base = base;
+            slide.from = base;
+            slide.to = static_cast<std::uint16_t>(
+                std::clamp<std::int64_t>(partial, 0, 0xFFFF));
+            decoded.value.driverPitchSlides.push_back(slide);
+            ++recorded;
+          }
+          spanKey = -1;
+        }
       }
     }
-    if (slides != 0) {
+    if (recorded != 0) {
       decoded.value.diagnostics.push_back(
-          "sound effect " + sfxTitle(found->index) + ": " + std::to_string(slides) +
-          " $D6 pitch slide(s) carried as the driver's signed semitone count (deepest " +
-          std::to_string(deepest) + " semitone(s)); no magnitude clamp, which the oracle's ~50-semitone "
-          "sweep rules out");
+          "sound effect " + sfxTitle(found->index) + ": " + std::to_string(recorded) +
+          " $D6 pitch envelope(s) recorded in the driver's own register space (one per covered note, "
+          "length capped to the note's sounding span -- the cartridge re-arms the envelope at every "
+          "key-on, so a short note only hears the first few percent of the glide)");
     }
   }
   // ---- THE EFFECT'S TEMPO, FROM THE SPC ORACLE ---------------------------------------------------
