@@ -103,6 +103,8 @@ user's `dist\8Cetra\8Cetra.exe` gets the change at the next package.
   agent's in-flight Score work at the time of the run; my changes are the icon assets, the Tracker id and the
   rail colour, none of which a core test reads.)
 - `--ui-strings` → `ui strings: 261 of 261 resolved PASS` in both `--locale en` and `--locale ja`, exit 0.
+- `pwsh -NoProfile -File tools\selftests_all.ps1` → **16 run, 0 failed, 0 skipped**, including
+  `selftest-ui` PASS on the rebuilt binary.
 - screenshots: `rail-{songlist,score,sequencer,tracker,mml}.png` (full window, `--rail` selecting each tab),
   `rail-sheet.png` and `icons-zoom.png` as described above. All five runs exit 0.
 - The check's falsifiability: with a missing `sidebar.score.svg` the embedded id list no longer contains it and
