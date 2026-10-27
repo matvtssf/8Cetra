@@ -2555,3 +2555,13 @@ section 12), where `ct_snes` again reports **533 checks / 0 failures** on the pa
 `926FB641B721170AC99BFB9E8D83D62BB51CFB3B45C66C9D40EDF036E986B4CA`, promoted to `dist\8Cetra`. The promoted
 exe opens Frog's Theme (`snes-bank` from snapshot `119 Frog's Theme.spc`, `target bake target=ct source=ct`)
 and `308 Undersea Palace` (`spc-bank` 24 articulations), and `--ui-strings` resolves 261/261 in en and ja.
+
+Quiet Beach ADSR (2026-10-27): the reported "ADSR not playing correctly on SC 02" was the Player refusing to write
+an ADSR register to a SOUNDING note. The song's `$1F80` page is the neutral pair, so its real envelope arrives as
+sequence commands, and on the slot-2 tracks the sustain-rate command lands 12 ticks AFTER the note-on -- the
+Player stored it and waited for the next note-on. Fixed with a level/phase-preserving register write
+(`Envelope::configure` + `updateRamp`, never `keyOn`) and pinned by `tests/adsr_sounding_note.cpp` (3 checks;
+reverting the fix leaves the level at 32767 instead of 0). `ct_snes` 533/0. docs/94 section 6I. Delayed starts on
+Boss Battle 1 / Bike Chase / Last Battle remain open: source ticks equal model ticks on both routes (the tempo at
+operand 90 is 90.21 BPM through the CT law), so no conversion-level tick shift was found; the desync must be
+named against a concrete reference before changing playback timing.

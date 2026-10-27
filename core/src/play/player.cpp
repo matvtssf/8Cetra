@@ -3857,8 +3857,27 @@ void Player::apply(const Cue& cue) noexcept {
         case 0xBF: fields[7] = static_cast<std::uint8_t>(cue.b); break;
         default: break;
       }
-      // Stored only; the register is composed at note-on. Changing a sounding note's envelope
-      // mid-flight would restart its attack, which is not what the driver does and would click.
+      // Stored only; the register is composed at note-on.
+      //
+      // EXCEPT WHEN THE NOTE IS ALREADY SOUNDING: THE HARDWARE APPLIES THE WRITE IMMEDIATELY (2026-10-27).
+      // The old sentence here was an assumption ("changing a sounding note's envelope mid-flight would
+      // restart its attack") and it cost the reported Quiet Beach ADSR. That song's $1F80 page is the
+      // NEUTRAL pair for every program, so its envelopes exist only as sequence commands: on the slot-2
+      // tracks the sustain-rate command arrives 12 ticks AFTER the note-on (measured with
+      // tools/ff6_spc_dump: track 0 tick 64 note / tick 76 `$E0`), and because it was stored without ever
+      // reaching the voice, every Quiet Beach note held on the neutral envelope instead of the shaped one.
+      // An S-DSP ADSR register write changes the RATE of the current segment; it does not reset the level
+      // or restart the attack, so applying it here is the hardware behaviour, not a retrigger. The chip
+      // primitive used is `configure` + `updateRamp` (which touch reg/ramp only), NOT `keyOn`.
+      {
+        const std::size_t currentVoice = voiceOfTrack_[cue.track];
+        if (currentVoice < chip_.voices.size() && chip_.voices[currentVoice].envelope.isOn()) {
+          auto& sounding = chip_.voices[currentVoice];
+          sounding.adsrRegister = adsrFromFields(fields.data());
+          sounding.envelope.configure(sounding.adsrRegister);
+          sounding.envelope.updateRamp();
+        }
+      }
       break;
     }
   }

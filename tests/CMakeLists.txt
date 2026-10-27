@@ -899,6 +899,16 @@ if(NOT AKSEQ_NO_CHIP)
   target_compile_options(vibrato_note_delay PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
   add_test(NAME vibrato_note_delay COMMAND vibrato_note_delay)
 
+  # An ADSR register write must reach a SOUNDING note (2026-10-27: the Quiet Beach slot-2 ADSR, whose
+  # sustain-rate command arrives 12 ticks after the note-on). Before the fix the edit was stored and only
+  # applied at the next note-on, so the note held on the neutral envelope. The test asserts the level decays
+  # after the edit and does not reset/retrigger.
+  add_executable(adsr_sounding_note adsr_sounding_note.cpp)
+  target_link_libraries(adsr_sounding_note PRIVATE akseq_core)
+  target_link_libraries(adsr_sounding_note PRIVATE akseq_chip_test_support)
+  target_compile_options(adsr_sounding_note PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
+  add_test(NAME adsr_sounding_note COMMAND adsr_sounding_note)
+
   # Pause and resume: the app rings out for 3 s (which ADVANCES the render) and then seeks back to the
   # pause tick. This drives that exact sequence on the real Player and pins the position and the rate.
   add_executable(pause_resume pause_resume.cpp)

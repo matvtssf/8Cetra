@@ -1751,3 +1751,28 @@ fineTuneCents = 77`; the old fold played the pulse ~9 semitones sharp.
 
 Pinned by `tests/ct_snes.cpp` (**533 checks, 0 failures**): PROGRAM 16's row is DIR slot 16, carries the
 captured 45-byte pulse with loop at byte 9, and is tuned to key 72 + 77 cents.
+
+### 6I. An ADSR register write reaches a SOUNDING note (the Quiet Beach `SC 02` ADSR, 2026-10-27)
+
+The user corrected the earlier read of this song: *"the beach issue is more ADSR than samples. The samples and
+bends are right but the ADSR is not playing correctly on SC 02."* The samples were indeed identical to the
+song's ROM plan; the cause was in the Player, not the bank.
+
+MEASURED. `999 Quiet Beach`'s per-program envelope page `$1F80` is the NEUTRAL `FF E0` pair for every program, so
+that song's real envelopes exist only as sequence commands. `tools/ff6_spc_dump` (now able to print the source
+events too, `--source`) shows the order on its slot-2 tracks: the program-change envelope at tick 64, the attack
+rate override at tick 64, the NOTE at tick 64 -- and then the sustain-rate command (`$E0` -> `0xB1`) at tick 76,
+i.e. **12 ticks after the note-on**. The Player's ADSR cue handler stored that edit and only composed the register
+at the NEXT note-on, on the assumption (in a code comment) that "changing a sounding note's envelope mid-flight
+would restart its attack". That assumption is false for the S-DSP: an ADSR register write changes the RATE of the
+current segment; level and phase continue. So every Quiet Beach note played on the neutral envelope instead of
+the shaped one.
+
+FIX. `Player` now writes the composed register (and reloads the ramp through `Envelope::configure` +
+`Envelope::updateRamp`, never `keyOn`) into the track's voice when that voice is already sounding. No level,
+phase or attack restart is touched.
+
+PINNED by `tests/adsr_sounding_note.cpp` (**3 checks, 0 failures**): one held note, sustain rate 127 hold, then a
+`0xB1` fastest-decay edit at 1.25 s. Voice-0 envelope level: 32767 at 0.5 s and 1.1 s, **0 at 2.1 s**; with the
+fix reverted the same test reports 32767 at 2.1 s, so the check discriminates. The full `ct_snes` suite is 533
+checks / 0 failures after the change.
