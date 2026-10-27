@@ -1818,3 +1818,13 @@ Pinned in `tests/ct_snes.cpp` (**535 checks, 0 failures**): every annotated bend
 origin/target/base. This is a harden of the wrap class, not yet a confirmation that it is the exact gesture the
 user heard: the reconstructed targets for Frog's Theme are all inside the register (683->767, 7200->10784), so the
 next measurement needs the song/gesture that wraps.
+
+**The corpus scan for the wrap (2026-10-27).** `tools/ff6_spc_dump --slides` now prints a snapshot's annotated
+driver slides. Over all 92 CT snapshots there are **441 annotated slides**, and exactly **two songs drive a target
+past the 14-bit register**: `314 Last Battle` and `999 Voice of Lavos`, both `p0 5056 -> 64256` on a 13-tick slide
+and back (the same recipe; 64256 wraps to 15104). That 64,256 target is a MEASURED hardware value -- docs/94 6C2's
+Mesen trace shows the register cycling ~4,500 cents p-p -- and `tests/ct_snes` pins 64256/50432 as the measured
+targets. **So it is NOT clamped**: clamping to 0x3FFF "fixes" the wrap by contradicting the measurement (tried,
+three pinned checks failed, reverted). Frog's Theme's bends are all inside the register (largest target 10784), so
+its wrap report cannot come from a register crossing; the remaining candidate is one of the two songs above, and
+which gesture matters has to come from the user.

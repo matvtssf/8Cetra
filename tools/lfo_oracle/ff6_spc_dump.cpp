@@ -40,6 +40,20 @@ void dumpModel(akseq::codec::snes::SpcSnapshot& snapshot, int track, int count) 
   }
 }
 
+void dumpSlides(akseq::codec::snes::SpcSnapshot& snapshot) {
+  auto model = akseq::codec::snes::decodeFf6SpcToFf7(snapshot);
+  if (!model.ok()) {
+    std::printf("decode failed: %s\n", model.error.detail.c_str());
+    std::exit(2);
+  }
+  for (const auto& slide : model.value.driverPitchSlides) {
+    std::printf("SLIDE track %u tick %d len %u p0 %u from %u to %u\n",
+                static_cast<unsigned>(slide.track), slide.tick, static_cast<unsigned>(slide.length),
+                static_cast<unsigned>(slide.base), static_cast<unsigned>(slide.from),
+                static_cast<unsigned>(slide.to));
+  }
+}
+
 void dumpSource(akseq::codec::snes::SpcSnapshot& snapshot, int track, int count) {
   auto song = akseq::codec::snes::decodeFf6SpcSong(snapshot);
   if (!song.ok()) {
@@ -78,6 +92,10 @@ int main(int argc, char** argv) {
   if (!snapshot.ok()) {
     std::printf("not an SPC: %s\n", snapshot.error.detail.c_str());
     return 2;
+  }
+  if (argc > 2 && std::strcmp(argv[2], "--slides") == 0) {
+    dumpSlides(snapshot.value);
+    return 0;
   }
   const bool source = argc > 2 && std::strcmp(argv[2], "--source") == 0;
   const int track = argc > (source ? 3 : 2) ? std::atoi(argv[source ? 3 : 2]) : 0;

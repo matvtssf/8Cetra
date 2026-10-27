@@ -3139,6 +3139,13 @@ std::size_t ff6AnnotateCtDriverPitchSlides(Sequence& sequence, const Ff6ConvertO
       // additive `0xA4` model (smooth, ratio-based, no wrap) is the right fallback for a position the driver's
       // own routine cannot express; only slides with a real origin AND target are annotated.
       if (target == 0 || from == 0) continue;
+      // NOT CLAMPED AT 0x3FFF, ON PURPOSE. A corpus scan (`ff6_spc_dump --slides` over the 92 CT snapshots,
+      // 441 annotated slides) found exactly two songs whose driver target crosses the 14-bit register:
+      // `314 Last Battle` and `999 Voice of Lavos`, both p0 5056 -> 64256 on a 13-tick slide and back. That
+      // 64,256 target is a MEASURED hardware value (docs/94 6C2: a Mesen trace shows the register cycling
+      // ~4,500 cents p-p), and tests/ct_snes pins 64256/50432 as the measured targets; clamping them to
+      // 0x3FFF "fixes" the wrap by contradicting the measurement. So the wrap stays for those two songs
+      // until the user says which song/gesture glitches -- the report is recorded in docs/94 6K.
       sequence.driverPitchSlides.push_back(akseq::codec::akao::DriverPitchSlide{
           e.tick, static_cast<std::uint8_t>(t), e.raw[0], p0, from, target});
       ++annotated;
