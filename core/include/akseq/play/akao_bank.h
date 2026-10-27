@@ -806,13 +806,23 @@ struct Ff4Bank {
 // (47A0,4911)`. A record with `loop == start` is a one-shot; `loop > start` is a loop at `loop - start`
 // BYTES into the BRR stream (a whole number of 9-byte blocks).
 //
-// WHAT IT DOES NOT CLAIM, because a snapshot does not carry it: the song's ROM sample manifest, the
-// ROM's per-instrument tuning table and the ROM's name table are cartridge data. So every row is the
-// default unity key (with the stored-rate and loop-length corrections the pipeline always applies), keeps
-// the `Sample NN` placeholder name, and the record index is the whole mapping evidence -- `program 0x40+k
-// selects loaded record k`. `programMapIsPerSong` is true: the map is this snapshot's song.
+// WHAT IS READ FROM THE SNAPSHOT AND WHAT IS NOT. The song's ROM sample manifest and the ROM's name
+// table are cartridge data, so the record index is the whole mapping evidence -- `program 0x40+k selects
+// loaded record k` -- and every row keeps the `Sample NN` placeholder. THE TUNING, THOUGH, IS IN THE
+// FILE: the driver's ProgramChange reads one byte per slot from ARAM `$FF40 + slot` (`$0F13`), and the
+// song's loaded values are snapshot state, so record k reads its own byte and folds it into
+// `unityKey`/`fineTuneCents` through `ff4TuningByteToUnity` (2026-10-26: before this, Fight 1's lead slot
+// `$E3` played -2.08 semitones flat -- the user's "SPCs are playing out of tune"). `programMapIsPerSong`
+// is true: the map is this snapshot's song.
 [[nodiscard]] std::shared_ptr<const AkaoBank> buildFf4SpcBankForImport(
     std::span<const std::uint8_t> spc, std::string* detail = nullptr);
+
+// THE FF4 TUNING-BYTE LAW, shared with the snapshot bank: the driver reads one byte per slot from ARAM
+// `$FF40 + slot` at every ProgramChange (`$0F13`: `MOV A,!$FF00+Y` with Y = the `0xDB` operand), and that
+// page is snapshot data - which is what tunes a lone `.spc` without its cartridge. Byte < 0x80 scales the
+// pitch up by `1 + b/256`, byte >= 0x80 divides by 256 (the measured `docs/24` values: 00/01/02/E3/FF).
+// `unityKey` moves by whole semitones and `fineTuneCents` carries the fraction; both are in/out.
+void ff4TuningByteToUnity(std::uint8_t tuningByte, int& unityKey, int& fineTuneCents) noexcept;
 
 // ---- THE FF5 BANK, and what it actually does to the samples ----------------------------------------
 //

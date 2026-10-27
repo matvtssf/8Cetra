@@ -4273,4 +4273,13 @@ AkaoBank fitBankToSampleBudget(const AkaoBank& bank, const codec::akao::Sequence
   return fitted;
 }
 
+// THE FF4 TUNING BYTE LAW, SHARED WITH THE SNAPSHOT BANK (snes_auto_bank.cpp's `buildFf4SpcBankForImport`).
+// The driver keeps one tuning byte per instrument slot in ARAM `$FF40 + slot` (its `$0F13` ProgramChange
+// reads `!$FF00+Y` with Y = the `0xDB` operand), and every snapshot carries that page - which is what makes
+// a lone `.spc` tunable without its cartridge. The law itself is the bank's own `ff4Tuning` (VGMTrans'
+// reading, byte < 0x80 scales up from 1, byte >= 0x80 divides by 256), kept file-local there.
+void ff4TuningByteToUnity(std::uint8_t tuningByte, int& unityKey, int& fineTuneCents) noexcept {
+  ff4Tuning(tuningByte, unityKey, fineTuneCents);
+}
+
 }  // namespace akseq::play

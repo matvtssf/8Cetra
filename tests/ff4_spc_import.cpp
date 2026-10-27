@@ -518,10 +518,22 @@ int main(int argc, char** argv) {
               "each row's source BRR file offset, byte count and loop byte are the record's own");
         check(prelude.detail.find("program 0x40+k selects loaded record k") != std::string::npos,
               "the detail line names the program-slot rule");
-        check(prelude.detail.find(
-                  "no per-sample tuning word is in a snapshot, so every row is the default unity key") !=
+        // THE TUNING IS READ FROM THE SNAPSHOT NOW (2026-10-26). The driver's ProgramChange handler
+        // (`$0F13`, confirmed in the everything8215/ff4 SPC disassembly) reads one byte per slot from
+        // ARAM `$FF40 + slot` - "set sample frequency multiplier" - so a lone `.spc` IS tunable and the
+        // old "default unity key" claim was the out-of-tune defect. The line must name the new source.
+        check(prelude.detail.find("row(s) tuned from the driver's own per-slot tuning table at ARAM $FF40") !=
                   std::string::npos,
-              "the detail line states that the tuning is the default unity key");
+              "the detail line states that the tuning comes from the snapshot's ARAM $FF40 table");
+        // AND THE ROWS MUST ACTUALLY DIFFER: a bank that CLAIMED tuning while every row stayed at the
+        // default 72 would pass the line check and change no pitch. Count the rows off the default.
+        {
+          std::size_t tunedRows = 0;
+          for (std::size_t r = 0; r < bank.articulationCount(); ++r) {
+            if (bank.articulations[r].unityKey != 72 || bank.articulations[r].fineTuneCents != 0) ++tunedRows;
+          }
+          check(tunedRows > 0, "at least one row's unity key or fine tune came from the $FF40 byte");
+        }
         check(prelude.detail.find("Sample NN") != std::string::npos,
               "the detail line says the rows keep the Sample NN placeholder (no names are invented)");
         std::printf("  measured: %zu row(s), %zu looped, %zu one-shot, %u SPU bytes, %zu mapped program(s)\n",

@@ -2549,6 +2549,9 @@ std::shared_ptr<const AkaoBank> buildFf4SpcBankForImport(std::span<const std::ui
   constexpr std::size_t kRecordCount = 16;
   constexpr std::size_t kRecordBytes = 4;
   constexpr std::uint32_t kRecordTerminator = 0xFFFFu;
+  // THE PER-SLOT TUNING TABLE the ProgramChange handler reads (`$0F13`), one byte per `0xDB` operand;
+  // `$FF` marks a slot the song never loaded.
+  constexpr std::size_t kFf4TuningTableAram = 0xFF40;
   // THE `.spc` CONTAINER'S 0x100-BYTE HEADER: the difference between an ARAM address and the snapshot FILE
   // offset the cross-SNES export copies from. The auto bank's snapshot route uses the same conversion.
   constexpr std::uint32_t kSpcHeaderBytes = 0x100u;
@@ -2576,6 +2579,7 @@ std::shared_ptr<const AkaoBank> buildFf4SpcBankForImport(std::span<const std::ui
   std::size_t skippedShort = 0;
   std::size_t skippedUnusable = 0;
   std::size_t loopsIgnored = 0;
+  std::size_t tunedRows = 0;
   std::size_t loopedRows = 0;
   std::size_t oneShotRows = 0;
   bool terminated = false;
@@ -2649,13 +2653,22 @@ std::shared_ptr<const AkaoBank> buildFf4SpcBankForImport(std::span<const std::ui
     const std::array<std::uint8_t, 8> neutral = ff4AdsrFields();
     articulation.adsrFields = neutral;
     articulation.adsr = adsrFromFields(neutral.data());
-    // THE DEFAULT UNITY KEY, WITH THE STORED RATE AND THE LOOP SNAP FOLDED IN, the auto bank's law. A
-    // snapshot carries no per-sample tuning word: the ROM's tuning table is cartridge data and was not
-    // present in the snapshots measured for this route.
+    // THE CARTRIDGE'S OWN TUNING, FROM THE SNAPSHOT ITSELF. The driver's ProgramChange handler (`$0F13`)
+    // reads one tuning byte per slot from ARAM `$FF40 + slot` — `MOV A,!$FF00+Y` with Y the `0xDB`
+    // operand — and every snapshot carries that page with the loaded song's values (measured: Fight 1's
+    // first slot is `$E3`, -2.08 semitones, and Fight 2's is `$01`, +6.7 cents). The record table's k-th
+    // record is slot k's sample, so record k reads `$FF40 + k` directly; `$FF` (an unused slot) cannot
+    // reach here because its record has no start. Without this the whole lead line of most FF4 songs
+    // played over two semitones flat — the user's "SPCs are playing out of tune".
+    const std::uint8_t tuningByte = aram[kFf4TuningTableAram + record];
     const RateTuningShift shift = rateTuningShift(transcoded.storedRateHz);
-    articulation.unityKey = 72 - shift.semitones;
-    articulation.fineTuneCents = shift.cents + transcoded.loopPitchCorrectionCents;
+    int unityKey = 72 - shift.semitones;
+    int fineTuneCents = shift.cents + transcoded.loopPitchCorrectionCents;
+    ff4TuningByteToUnity(tuningByte, unityKey, fineTuneCents);
+    articulation.unityKey = unityKey;
+    articulation.fineTuneCents = fineTuneCents;
     articulation.storedRateHz = static_cast<std::uint32_t>(std::lround(transcoded.storedRateHz));
+    if (tuningByte != 0x00) ++tunedRows;
     bank.articulations.push_back(articulation);
     // NO NAME IS INVENTED. The FF4 name table is cartridge data, and no sample manifest is in a snapshot
     // either, so the positional `Sample NN` placeholder is the honest label the auto bank uses too.
@@ -2697,8 +2710,9 @@ std::shared_ptr<const AkaoBank> buildFf4SpcBankForImport(std::span<const std::ui
     std::snprintf(
         line, sizeof line,
         "FF4 snapshot bank: %zu articulation(s) (%zu looped, %zu one-shot) from %zu record(s) read at ARAM "
-        "$1F00 (%s), %u bytes of SPU-ADPCM; program 0x40+k selects loaded record k; no per-sample tuning "
-        "word is in a snapshot, so every row is the default unity key; no sample manifest or name table is "
+        "$1F00 (%s), %u bytes of SPU-ADPCM; program 0x40+k selects loaded record k; %zu row(s) tuned from "
+        "the driver's own per-slot tuning table at ARAM $FF40 (the same page the game's ProgramChange "
+        "reads); no sample manifest or name table is "
         "in a snapshot either, so every row keeps the 'Sample NN' placeholder; %zu record(s) skipped (zero "
         "start %zu, no END block %zu, shorter than two BRR blocks %zu, not encodable %zu); %zu loop field(s) "
         "ignored because they are not a whole BRR block inside the stream; the ENVELOPE's limit is stated "
@@ -2709,6 +2723,7 @@ std::shared_ptr<const AkaoBank> buildFf4SpcBankForImport(std::span<const std::ui
         "own $DD-$E0 commands still shape a track at their own ticks",
         bank.articulations.size(), loopedRows, oneShotRows, recordsRead,
         terminated ? "0xFFFF terminator found" : "record table full with no terminator", bank.sampleSize,
+        tunedRows,
         skippedZeroStart + skippedNoEnd + skippedShort + skippedUnusable, skippedZeroStart, skippedNoEnd,
         skippedShort, skippedUnusable, loopsIgnored);
     *detail = line;
