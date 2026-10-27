@@ -1737,3 +1737,17 @@ Verified by `tests/ct_snes.cpp` (**532 checks, 0 failures**): the tuning table c
 word is 0x00D3, an unmatched header claims none, and **Frog's Theme now carries 34 annotated driver-ramp slides
 with real origin/target words** (it carried zero on this route before the change; song 24 is not a witness -- its
 opcode histogram has no `$C8` at all, only D7/D8 octave moves).
+
+### 6H. The PWM pulse's pitch, from the dense Undersea Palace trace (2026-10-27)
+
+The user: *"Undersea Palace SNES's PWM pitch is off."* The pulse row's tuning was a rate fold
+(`72 - rateTuningShift(56000).semitones` -> unity key 62), which treated the 56 kHz/112-sample encoding as if
+it were a re-pitched ordinary sample. The dense per-frame trace already in the tree
+(`scratch/ct/pwm_fine_308 Undersea Palace.json`) records voice 0/1 sounding **SRCN 16** with S-DSP PITCH
+registers **2856 / 4280 / 4534 / 5712** for the model keys **65 / 72 / 73 / 77** -- ratio-exact equal
+temperament, with 4280 at key 72. The row plays 500.0 Hz at unity (`56000 / 112`), so matching the hardware's
+`4280/4096 * 500 = 522.46 Hz` at key 72 needs **+76.5 cents**. The row is now `unityKey = 72,
+fineTuneCents = 77`; the old fold played the pulse ~9 semitones sharp.
+
+Pinned by `tests/ct_snes.cpp` (**533 checks, 0 failures**): PROGRAM 16's row is DIR slot 16, carries the
+captured 45-byte pulse with loop at byte 9, and is tuned to key 72 + 77 cents.

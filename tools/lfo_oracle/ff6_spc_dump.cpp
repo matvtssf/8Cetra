@@ -48,8 +48,8 @@ int main(int argc, char** argv) {
   int shown = 0;
   for (const auto& e : events) {
     if (shown++ >= count) break;
-    std::printf("  tick %6d  op %02X %-16s delta %4d dur %4d key %3d\n", e.tick, e.opcode,
-                e.mnemonic, e.deltaTime, e.duration, e.key);
+    std::printf("  tick %6d  op %02X %-16s delta %4d dur %4d key %3d operand %d\n", e.tick, e.opcode,
+                e.mnemonic, e.deltaTime, e.duration, e.key, static_cast<int>(e.operand));
   }
   return 0;
 }

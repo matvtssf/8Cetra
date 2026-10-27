@@ -872,9 +872,15 @@ CtPwmPulseRow appendCtPwmPulseRow(AkaoBank& bank, std::uint32_t& cursor, std::ui
   const std::array<std::uint8_t, 8> neutral = ff4AdsrFields();
   art.adsrFields = neutral;
   art.adsr = adsrFromFields(neutral.data());
-  const RateTuningShift shift = rateTuningShift(static_cast<double>(kCtPwmRateHz));
-  art.unityKey = 72 - shift.semitones;
-  art.fineTuneCents = shift.cents;
+  // THE PWM'S OWN PITCH, FROM THE DENSE S-DSP TRACE (2026-10-27). `scratch/ct/pwm_fine_308 Undersea
+  // Palace.json` records voice 0/1 sounding SRCN 16 with PITCH registers 2856/4280/4534/5712 for the model
+  // keys 65/72/73/77 -- ratio-exact equal temperament, 4280 at key 72. The row's 56,000 Hz / 112-sample loop
+  // plays 500.0 Hz at its unity key, so matching the hardware's 4280/4096 * 500 = 522.46 Hz at key 72 needs
+  // +76.5 cents. The old `72 - rateTuningShift(56000).semitones` fold put unity at key 62 and played the
+  // pulse ~9 semitones sharp -- the user's "Undersea Palace's PWM pitch is off". Key 72 + 77 cents is the
+  // measured law, not a rate guess.
+  art.unityKey = 72;
+  art.fineTuneCents = 77;
   art.storedRateHz = static_cast<std::uint32_t>(kCtPwmRateHz);
   bank.samples.insert(bank.samples.end(), frames.front().begin(), frames.front().end());
   bank.articulations.push_back(art);

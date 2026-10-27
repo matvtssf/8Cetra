@@ -552,6 +552,14 @@ void retailSnapshots() {
         const akseq::play::AkaoArticulation& art = bank->articulations[pwmIndex];
         Check(art.sourceBrrBytes == 45 && art.sourceBrrLoop == 9,
               "the PWM row carries the captured 45-byte pulse, loop at byte 9");
+        // THE MEASURED PWM PITCH (2026-10-27). The dense S-DSP trace of `308 Undersea Palace` shows voice
+        // 0/1 sounding SRCN 16 at PITCH 2856/4280/4534/5712 for model keys 65/72/73/77 (ET ratios, 4280 at
+        // key 72). The 56,000 Hz/112-sample row is 500 Hz at unity, so key 72 needs +76.5 cents to reach the
+        // hardware's 522.46 Hz; before this check the row was folded to key 62 and played ~9 semitones sharp.
+        Check(art.unityKey == 72 && art.fineTuneCents == 77,
+              "the PWM row is tuned to the measured S-DSP pitch (key 72 + 77 cents, from the Undersea Palace "
+              "trace); got key " + std::to_string(art.unityKey) + " + " +
+                  std::to_string(art.fineTuneCents) + " cents");
         Check(pwm.frames.size() == 31,
               "31 duty frames (33/64..63/64, the driver's own k/64 values) for the Player's LFO");
         bool sameLength = !pwm.frames.empty();
