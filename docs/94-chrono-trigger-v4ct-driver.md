@@ -1920,3 +1920,58 @@ its frame stamps do not align with the sequence's tick 0; the pitch VALUES are t
 is not. Comparing our rendered trajectory against the hardware's needs either an audio capture of the SPC (the MCP
 fork exposes no audio endpoint) or the user naming the exact note/bar and the pitch the game plays there.
 
+### 6D4.10 The pitch bend root cause and fix: pre-note $C8 accumulation across note boundaries (2026-10-27)
+
+**THE DEFECT REPRODUCED.** The user reported: *"something is happening with the pitch because even Frog's Theme is
+bending at the wrong pitches"*; earlier *"bends are far too deep ... like it's transposing the note"*; and for Quiet
+Beach *"pitch wrapping"*. The user also instructed: *"It shouldn't matter if it's the ROM or the SPC you should be
+testing both."*
+
+Tracing `ff6AnnotateCtDriverPitchSlides` in `core/src/codec/snes/akao_snes_v4_convert.cpp` revealed the exact mechanism:
+
+1. **The driver's bytecode ordering:** In Chrono Trigger's S-DSP driver bytecode, a portamento command `$C8` precedes
+   the note it bends at the same tick. When converted to the FF7 model, the `0xA4 PitchSlide` event precedes the
+   `Category::Note` event at the same tick `e.tick`.
+2. **The lookahead bug:** `ff6AnnotateCtDriverPitchSlides` previously only checked `if (!haveNote)` to look ahead for a
+   note. This worked for Voice of Lavos track 1 (where the track's very first event was a slide before the first note).
+   However, for every subsequent note on a track, `haveNote` was already `true`.
+   Consequently, when `0xA4` arrived at tick T before a note at tick T:
+   - The walk used `base = baseKey` from the PREVIOUS note (often measures ago at a completely different pitch).
+   - It accumulated `semitones` onto the previous note's `accum`.
+   - Then the note event at tick T arrived, resetting `baseKey` to the new note and `accum` to 0.
+3. **The audible corruption:**
+   - **Frog's Theme:** Every bend is a two-slide gesture: down 2 semitones, then up 2 semitones on a tie.
+     In all 16 subsequent bend sites (ticks 192, 384, 768, 960, etc.), slide 1 was computed from the *previous note's key*,
+     while slide 2 was computed from the *current note's key*.
+     At tick 192, note 78 (pitch 6860) had slide 1 computed from note 80 (7700 -> 6860, -2 st). Slide 2 at tick 204 was
+     computed from note 78 (6860 -> 7700, +2 st).
+     When `Player` rendered this with `options.snesAdditivePitchSlide = true`:
+     `voiceBasePitch` was note 78 (6860). Slide 1 ratio was `6860/7700`, driving pitch down to 6111 (-4 semitones).
+     Slide 2 ratio was `7700/6860`, driving pitch up to 7700 (+2 semitones). The voice remained at 7700 for the rest of
+     the measure -- transposed a whole tone sharp!
+   - **Quiet Beach:** On track 2, note 60 at tick 44 bent down -45 semitones (`accum = -35`). At tick 148, note 63 keyed on
+     with a +10 semitone bend. The old walk treated it as continuing note 60 with `accum = -35 + 10 = -25`, producing a slide
+     from 283 to 504. When note 63 keyed on at pitch 2545, the player scaled it by `283 / 2140` (-35 st), warping it down to
+     336 in the sub-bass register before jumping to 2545 at tick 156 ("pitch wrapping").
+
+**THE FIX.**
+In `core/src/codec/snes/akao_snes_v4_convert.cpp`:
+- When visiting `0xA4 PitchSlide` at `e.tick`, look ahead for a `Category::Note` at the same tick (`events[j].tick == e.tick`).
+- If present, that note is keying on with this armed slide: set `baseKey = sameTickNote`, `base = baseKey`, `accum = 0`,
+  `haveNote = true`, and record `slideTick = e.tick`.
+- When visiting `Category::Note` at `e.tick`, if `e.tick == slideTick`, do not reset `accum = 0` (preserving the armed delta
+  for subsequent tie-slides).
+- If no note is at the same tick, continue the current note's accumulation (or look ahead for the first note if `!haveNote`).
+
+**VERIFICATION.**
+- `ff6_spc_dump --slides` proves all 17 pairs in Frog's Theme are perfectly symmetric:
+  `p0 == base`, slide 1 dips by -2 semitones, slide 2 returns to `p0`. Base pitches match the note keys (tick 192 is 6860,
+  tick 384 is 3850, tick 768 is 5768, tick 960 is 8640, tick 1152 is 7700, tick 1536 is 9156).
+- Quiet Beach track 2 tick 148 slide is note 63's own base 2545 -> 4534 (+10 st), tick 156 is 4534 -> 337 (-45 st).
+  No sub-bass wrap.
+- New regression tests in `tests/ct_snes.cpp` (`ctPitchBendsSymmetryAndRender()`) verify both the SPC route and SNES-ROM route
+  for slide symmetry, note base matching, and Player render voice pitch (Frog's Theme returns to 4355 and does not transpose
+  to 4889; Quiet Beach stays in the valid register).
+- Total tests: 587 checks, 0 failures.
+
+

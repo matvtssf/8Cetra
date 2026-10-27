@@ -3087,6 +3087,7 @@ std::size_t ff6AnnotateCtDriverPitchSlides(Sequence& sequence, const Ff6ConvertO
     // since the note-on, in the driver's note-index space (decoded key - 10; `SBC A,#$0A` at ARAM `$0552`).
     int accum = 0;
     bool haveNote = false;
+    std::int32_t slideTick = -1;
     for (std::size_t i = 0; i < events.size(); ++i) {
       const Event& e = events[i];
       if (e.opcode == 0xA1 && e.operandBytes == 1) {
@@ -3094,25 +3095,50 @@ std::size_t ff6AnnotateCtDriverPitchSlides(Sequence& sequence, const Ff6ConvertO
         continue;
       }
       if (e.category == Category::Note && e.key >= 0) {
-        baseKey = e.key;
-        // A new note re-establishes the virtual note at its own key -- except for the FIRST note, whose
-        // armed pre-note slide's accumulation must carry through (the driver adds it after this key-on).
-        accum = haveNote ? 0 : accum;
-        haveNote = true;
+        // A new note re-establishes the virtual note at its own key -- except when a slide at this same tick
+        // already established the note's key and accumulation.
+        if (e.tick != slideTick) {
+          baseKey = e.key;
+          accum = 0;
+          haveNote = true;
+        }
         continue;
       }
       if (e.opcode != 0xA4 || e.operandBytes != 2) continue;
       if (program < 0 || program >= static_cast<int>(kFf6CtSlotCount)) continue;
+
+      // Look ahead for a Note at the SAME tick: the driver's order is `$C8` THEN note, so when a note plays
+      // with a slide, the slide event precedes the note event at the same tick. The new note resets the
+      // virtual-note position to its own key, rather than carrying the previous note's accumulation or key.
+      int sameTickNote = -1;
+      for (std::size_t j = i + 1; j < events.size(); ++j) {
+        if (events[j].tick != e.tick) break;
+        if (events[j].category == Category::Note && events[j].key >= 0) {
+          sameTickNote = events[j].key;
+          break;
+        }
+      }
+
       int base = baseKey;
-      if (!haveNote) {
+      if (sameTickNote >= 0) {
+        baseKey = sameTickNote;
+        base = baseKey;
+        accum = 0;
+        haveNote = true;
+        slideTick = e.tick;
+      } else if (!haveNote) {
         // The `$C8` before the track's first note: its slide bends the note that follows it.
         for (std::size_t j = i + 1; j < events.size(); ++j) {
           if (events[j].category == Category::Note && events[j].key >= 0) {
-            base = events[j].key;
+            baseKey = events[j].key;
             break;
           }
         }
-        if (base < 0) continue;
+        if (baseKey < 0) continue;
+        base = baseKey;
+        accum = 0;
+        haveNote = true;
+        slideTick = e.tick;
       }
       const int semitones = static_cast<int>(static_cast<std::int8_t>(e.raw[1]));
       accum += semitones;

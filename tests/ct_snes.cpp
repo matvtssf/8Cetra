@@ -3562,6 +3562,218 @@ void ctVoiceOfLavosPitchSlides() {
   Check(tuningReported, "the conversion report names the tuning page and the two computed slide(s)");
 }
 
+void ctPitchBendsSymmetryAndRender() {
+  std::printf("Y. pitch bend symmetry and render parity on SPC and ROM (Frog's Theme and Quiet Beach)\n");
+  const std::vector<std::uint8_t> rom = readCtRom();
+  const std::string frogSpcPath = fixturePath("119 Frog's Theme.spc");
+  const std::string qbSpcPath = fixturePath("999 Quiet Beach.spc");
+  if (rom.empty() || !std::filesystem::exists(frogSpcPath) || !std::filesystem::exists(qbSpcPath)) {
+    std::printf("  SKIP  ROM or SPC fixtures absent\n");
+    return;
+  }
+
+  // --- 1. Frog's Theme on both SPC and ROM (song 42) ---
+  const std::vector<std::uint8_t> frogSpcBytes = readFile(frogSpcPath);
+  const auto frogSpcSnapshot = snes::SpcSnapshot::fromBytes(frogSpcBytes);
+  Check(frogSpcSnapshot.ok(), "Frog's Theme SPC snapshot parses");
+  const auto frogSpcModel = snes::decodeFf6SpcToFf7(frogSpcSnapshot.value);
+  Check(frogSpcModel.ok(), "Frog's Theme SPC decodes");
+  const auto frogRomModel = snes::decodeFf6RomSongToFf7(rom, 42);
+  Check(frogRomModel.ok(), "Frog's Theme ROM decodes");
+
+  if (frogSpcModel.ok() && frogRomModel.ok()) {
+    Check(frogSpcModel.value.driverPitchSlides.size() == 34,
+          "Frog's Theme SPC has 34 driver slides");
+    Check(frogRomModel.value.driverPitchSlides.size() == 34,
+          "Frog's Theme ROM has 34 driver slides");
+
+    for (const auto& [name, model] : {std::pair{"SPC", &frogSpcModel.value},
+                                      std::pair{"ROM", &frogRomModel.value}}) {
+      const auto& slides = model->driverPitchSlides;
+      bool allSymmetric = true;
+      bool basesMatch = true;
+      for (std::size_t k = 0; k < slides.size() / 2; ++k) {
+        const auto& s1 = slides[2 * k];
+        const auto& s2 = slides[2 * k + 1];
+        if (s1.base != s2.base) basesMatch = false;
+        if (s1.from != s1.base || s2.to != s2.base || s1.to != s2.from) allSymmetric = false;
+      }
+      Check(basesMatch, std::string(name) + ": all 17 slide pairs share their note's base pitch");
+      Check(allSymmetric, std::string(name) + ": all 17 slide pairs are symmetric down-and-up bends");
+
+      // Check key anchor sites:
+      // Pair 0 (tick 0, 12): key 75, p0 5768, down to 5138 (-2 st)
+      Check(slides[0].tick == 0 && slides[0].base == 5768 && slides[0].to == 5138,
+            std::string(name) + ": slide at tick 0 has base 5768 and target 5138");
+      Check(slides[1].tick == 12 && slides[1].base == 5768 && slides[1].to == 5768,
+            std::string(name) + ": slide at tick 12 returns to base 5768");
+
+      // Pair 1 (tick 192, 204): key 78 (pitch 6860), NOT previous note key 80 (7700)!
+      Check(slides[2].tick == 192 && slides[2].base == 6860 && slides[2].to == 6112,
+            std::string(name) + ": slide at tick 192 has base 6860 (note 78) and target 6112 (-2 st)");
+      Check(slides[3].tick == 204 && slides[3].base == 6860 && slides[3].to == 6860,
+            std::string(name) + ": slide at tick 204 returns to base 6860");
+
+      // Pair 2 (tick 384, 396): key 68 (pitch 3850), NOT previous note key 71 (4578)!
+      Check(slides[4].tick == 384 && slides[4].base == 3850 && slides[4].to == 3430,
+            std::string(name) + ": slide at tick 384 has base 3850 (note 68) and target 3430 (-2 st)");
+      Check(slides[5].tick == 396 && slides[5].base == 3850 && slides[5].to == 3850,
+            std::string(name) + ": slide at tick 396 returns to base 3850");
+
+      // Pair 3 (tick 768, 780): key 75 (pitch 5768), NOT previous note key 78 (6860)!
+      Check(slides[6].tick == 768 && slides[6].base == 5768 && slides[6].to == 5138,
+            std::string(name) + ": slide at tick 768 has base 5768 (note 75) and target 5138 (-2 st)");
+      Check(slides[7].tick == 780 && slides[7].base == 5768 && slides[7].to == 5768,
+            std::string(name) + ": slide at tick 780 returns to base 5768");
+
+      // Pair 4 (tick 960, 972): key 82 (pitch 8640), NOT previous note key 80 (7700)!
+      Check(slides[8].tick == 960 && slides[8].base == 8640 && slides[8].to == 7700,
+            std::string(name) + ": slide at tick 960 has base 8640 (note 82) and target 7700 (-2 st)");
+      Check(slides[9].tick == 972 && slides[9].base == 8640 && slides[9].to == 8640,
+            std::string(name) + ": slide at tick 972 returns to base 8640");
+    }
+
+    // Now test Player render on both SPC and ROM routes:
+    std::string detail;
+    auto spcBank = akseq::play::buildSnesSpcSlotBankForImport(frogSpcBytes, &detail);
+    auto romBank = akseq::play::buildSnesRomSlotBankForImport(rom, 42, &detail);
+
+    for (const auto& [name, model, bank] : {std::tuple{"SPC", &frogSpcModel.value, spcBank},
+                                            std::tuple{"ROM", &frogRomModel.value, romBank}}) {
+      akseq::play::PlayerOptions options;
+      options.sampleRate = 44100;
+      options.bank = bank;
+      options.loop = false;
+      options.snesAdditivePitchSlide = true;
+      options.pitchRange = akseq::play::PitchRange::WrapSnes;
+      akseq::play::Player player(*model, options);
+
+      constexpr unsigned kStep = 512;
+      std::vector<std::int16_t> audio(kStep * 2, 0);
+      std::uint64_t renderedFrames = 0;
+      std::uint16_t pitchAt225 = 0;
+      std::uint16_t minPitchDuringBend = 65535;
+
+      const std::uint64_t frameAt192 = player.frameAtTick(192);
+      const std::uint64_t frameAt216 = player.frameAtTick(216);
+      const std::uint64_t frameAt225 = player.frameAtTick(225);
+
+      while (renderedFrames < frameAt225 && !player.finished()) {
+        player.render(audio.data(), kStep);
+        renderedFrames += kStep;
+        const std::uint8_t voice = player.voiceOfTrack(1);
+        if (voice < 24) {
+          const std::uint16_t p = player.voicePitch(voice);
+          if (renderedFrames >= frameAt192 && renderedFrames <= frameAt216) {
+            minPitchDuringBend = std::min(minPitchDuringBend, p);
+          }
+          if (renderedFrames >= frameAt225 - 1000) {
+            pitchAt225 = p;
+          }
+        }
+      }
+      // At bottom of bend, pitch dips by ~2 semitones: 4355 * 2^(-2/12) = 3880 (+/- 50 for sampling/vibrato)
+      Check(minPitchDuringBend >= 3870 && minPitchDuringBend <= 3930,
+            std::string(name) + ": Frog's Theme track 1 dips by -2 semitones to ~3880 during tick 192 bend; got " +
+                std::to_string(minPitchDuringBend));
+      // At tick 225 (after bend has returned), pitch must be at base note 78 (4355), NOT transposed to 4889!
+      Check(pitchAt225 >= 4350 && pitchAt225 <= 4360,
+            std::string(name) + ": Frog's Theme track 1 returns to base pitch 4355 after bend (was transposed to 4889); got " +
+                std::to_string(pitchAt225));
+    }
+  }
+
+  // --- 2. Quiet Beach on both SPC and ROM (song 17) ---
+  const std::vector<std::uint8_t> qbSpcBytes = readFile(qbSpcPath);
+  const auto qbSpcSnapshot = snes::SpcSnapshot::fromBytes(qbSpcBytes);
+  Check(qbSpcSnapshot.ok(), "Quiet Beach SPC snapshot parses");
+  const auto qbSpcModel = snes::decodeFf6SpcToFf7(qbSpcSnapshot.value);
+  Check(qbSpcModel.ok(), "Quiet Beach SPC decodes");
+  const auto qbRomModel = snes::decodeFf6RomSongToFf7(rom, 17);
+  Check(qbRomModel.ok(), "Quiet Beach ROM decodes");
+
+  if (qbSpcModel.ok() && qbRomModel.ok()) {
+    for (const auto& [name, model] : {std::pair{"SPC", &qbSpcModel.value},
+                                      std::pair{"ROM", &qbRomModel.value}}) {
+      const auto& slides = model->driverPitchSlides;
+      const akseq::codec::akao::DriverPitchSlide* s148 = nullptr;
+      const akseq::codec::akao::DriverPitchSlide* s156 = nullptr;
+      const akseq::codec::akao::DriverPitchSlide* s260 = nullptr;
+      for (const auto& s : slides) {
+        if (s.track == 2 && s.tick == 148) s148 = &s;
+        if (s.track == 2 && s.tick == 156) s156 = &s;
+        if (s.track == 2 && s.tick == 260) s260 = &s;
+      }
+      Check(s148 != nullptr, std::string(name) + ": Quiet Beach track 2 has slide at tick 148");
+      if (s148 != nullptr) {
+        Check(s148->base == 2545 && s148->from == 2545 && s148->to == 4534,
+              std::string(name) + ": Quiet Beach tick 148 slide is note 63's base 2545 -> 4534; got base=" +
+                  std::to_string(s148->base) + " from=" + std::to_string(s148->from) + " to=" +
+                  std::to_string(s148->to));
+      }
+      Check(s156 != nullptr, std::string(name) + ": Quiet Beach track 2 has slide at tick 156");
+      if (s156 != nullptr) {
+        Check(s156->base == 2545 && s156->from == 4534 && s156->to == 337,
+              std::string(name) + ": Quiet Beach tick 156 slide is 4534 -> 337; got base=" +
+                  std::to_string(s156->base) + " from=" + std::to_string(s156->from) + " to=" +
+                  std::to_string(s156->to));
+      }
+      Check(s260 != nullptr, std::string(name) + ": Quiet Beach track 2 has slide at tick 260");
+      if (s260 != nullptr) {
+        Check(s260->base == 3026 && s260->from == 3026 && s260->to == 5392,
+              std::string(name) + ": Quiet Beach tick 260 slide is note 66's base 3026 -> 5392; got base=" +
+                  std::to_string(s260->base) + " from=" + std::to_string(s260->from) + " to=" +
+                  std::to_string(s260->to));
+      }
+    }
+
+    // Now test Quiet Beach Player render on both SPC and ROM routes:
+    std::string detail;
+    auto qbSpcBank = akseq::play::buildSnesSpcSlotBankForImport(qbSpcBytes, &detail);
+    auto qbRomBank = akseq::play::buildSnesRomSlotBankForImport(rom, 17, &detail);
+
+    for (const auto& [name, model, bank] : {std::tuple{"SPC", &qbSpcModel.value, qbSpcBank},
+                                            std::tuple{"ROM", &qbRomModel.value, qbRomBank}}) {
+      akseq::play::PlayerOptions options;
+      options.sampleRate = 44100;
+      options.bank = bank;
+      options.loop = false;
+      options.snesAdditivePitchSlide = true;
+      options.pitchRange = akseq::play::PitchRange::WrapSnes;
+      akseq::play::Player player(*model, options);
+
+      constexpr unsigned kStep = 512;
+      std::vector<std::int16_t> audio(kStep * 2, 0);
+      std::uint64_t renderedFrames = 0;
+      std::uint16_t minPitch148 = 65535;
+      std::uint16_t maxPitch148 = 0;
+
+      const std::uint64_t frameAt148 = player.frameAtTick(148);
+      const std::uint64_t frameAt155 = player.frameAtTick(155);
+
+      while (renderedFrames < frameAt155 && !player.finished()) {
+        player.render(audio.data(), kStep);
+        renderedFrames += kStep;
+        const std::uint8_t voice = player.voiceOfTrack(2);
+        if (voice < 24) {
+          const std::uint16_t p = player.voicePitch(voice);
+          if (renderedFrames >= frameAt148 && renderedFrames <= frameAt155) {
+            minPitch148 = std::min(minPitch148, p);
+            maxPitch148 = std::max(maxPitch148, p);
+          }
+        }
+      }
+      // Note 63 on track 2 begins at 3296 and slides up by +10 semitones to 3296 * (4534 / 2545) = 5872.
+      Check(minPitch148 >= 3200 && minPitch148 <= 3350,
+            std::string(name) + ": Quiet Beach track 2 pitch at tick 148 starts at note 63 base ~3296 (no sub-bass wrap); got " +
+                std::to_string(minPitch148));
+      Check(maxPitch148 >= 5850 && maxPitch148 <= 5900,
+            std::string(name) + ": Quiet Beach track 2 pitch at tick 148 slides up to 5872 (+10 semitones); got " +
+                std::to_string(maxPitch148));
+    }
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -3591,6 +3803,7 @@ int main() {
     ctPwmRowSourceGap();
     ctPercussionKit();
     ctDriverItems();
+    ctPitchBendsSymmetryAndRender();
   } else {
     std::printf(
         "C. retail fixtures SKIPPED: %s/102 Chrono Trigger.spc or the cartridge is absent on this "
