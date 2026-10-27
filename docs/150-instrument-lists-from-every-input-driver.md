@@ -135,13 +135,13 @@ change.
 | FF7 PSF (`101 The Prelude.minipsf`) | `AkaoBank::find` | 0 | 128 (FF7 catalogue) -> 128 | - | not applicable: no articulation names, so the catalogue branch is the list |
 | NES FF1 ROM | `buildNesBank` | 0 | 128 -> 128 | by name | not applicable: bank fills `programMap` + names |
 | `.it` module | `buildItBank` | 0 | source model (`importedInstrumentModel_`) | - | not applicable: `setSourceModel` replaces the list wholesale, so the panel never walks a bank map |
-| MIDI | `importMidi` | 0 | source model | - | not applicable (same reason) |
+| MIDI | `importMidi` (into the OPEN document) | 0 | 128 (FF7 catalogue) -> 128 | - | not applicable: the import writes into the sequence and the existing model, it creates no bank that carries names |
 | NDS 2SF (CT/FF3/FF4 DS) | `importNds` | 0 | source instrument set (`setSourceModel`) | - | not applicable (same reason) |
 | PSX AKAO FF7/8/9 | PSF bank | 0 | 128 catalogue / source-instrument set | - | not applicable |
 
 The defect class is therefore exactly: **a bank that carries articulation names but no `programMap` and no
 declared grouping.** Two builders had it; every other family either fills the map (FF4/FF5/FF6/auto/CT/NES)
-or hands the pane an explicit `InstrumentModel` (FF8/FF9/NDS/.it/MIDI), so the empty-map branch is never
+or hands the pane an explicit `InstrumentModel` (FF8/FF9/NDS/.it), so the empty-map branch is never
 reached.
 
 ---
