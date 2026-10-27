@@ -98,6 +98,10 @@ user's `dist\8Cetra\8Cetra.exe` gets the change at the next package.
   render ink, so a missing or unparsable new file fails this line rather than silently falling back to the
   painted glyph).
 - `ctest -R gate_mcp_transport`: 1/1 passed in 6.01 s (it compiles and drives the real `MainWindow`).
+- full suite: `pwsh -NoProfile -File tools\devbuild.ps1 -All` → "build finished in 6.1s, exit 0", then
+  `-Test "." -TestOnly` → **187/187 tests passed, 0 failed** in 407.44 s. (The tree also carries another
+  agent's in-flight Score work at the time of the run; my changes are the icon assets, the Tracker id and the
+  rail colour, none of which a core test reads.)
 - `--ui-strings` → `ui strings: 261 of 261 resolved PASS` in both `--locale en` and `--locale ja`, exit 0.
 - screenshots: `rail-{songlist,score,sequencer,tracker,mml}.png` (full window, `--rail` selecting each tab),
   `rail-sheet.png` and `icons-zoom.png` as described above. All five runs exit 0.
