@@ -1840,6 +1840,60 @@ std::shared_ptr<const AkaoBank> buildSnesSpcSlotBankForImport(std::span<const st
     bank.streamedSamples.push_back(std::move(animation.sample));
     ++streamedNoiseRows;
   }
+  // ---- CT'S STREAMED NOISE IS ITS RESIDENT SRCN 7 INSTRUMENT, NOT THE PAYLOAD-JOINED SLOT 4 -----------
+  //
+  // The user, 2026-10-27: "channel 6 SC 07 is a streamed noise sample, something you earlier said was not
+  // an issue.. we absolutely need to get that streamed noise sound working, I have asked 9 times".
+  // MEASURED WHY THE PAYLOAD JOIN WAS INAUDIBLE ON THAT SONG: the join above finds the reference instrument's
+  // 45-byte payload wherever the capture put it -- in every CT snapshot that is DIR slot 4 -- but Quiet
+  // Beach's music never selects PROGRAM 4 (its six played tracks use programs 2, 0 and 7), so the Player was
+  // streaming the reference into a row no voice plays. That is why the earlier A/B with the animation
+  // disabled was byte-identical. Channel 6 (track 5, zero-based index 5) selects PROGRAM 7 at tick 48, and
+  // the CT resident DIR slot 7 is the driver's streamed-noise instrument (the user's "SC 07"). Attach the
+  // same reference animation to that row as well, so the voice the song actually plays receives the stream.
+  // FF5/FF6 do not get this: their streamed noise is the slot-4 instrument the payload join already found.
+  if (probe.isFf6 && probe.variant == snes::Ff6Variant::ChronoTrigger) {
+    std::size_t slot7Row = bank.articulations.size();
+    for (std::size_t r = 0; r < bank.articulations.size() && r < streamedCandidateRows.size(); ++r) {
+      if (bank.articulations[r].sourceDirSlot == 7) {
+        slot7Row = r;
+        break;
+      }
+    }
+    bool alreadyStreamed = false;
+    if (slot7Row < bank.articulations.size()) {
+      for (const AkaoBank::StreamedSample& stream : bank.streamedSamples) {
+        if (stream.startAddress == bank.articulations[slot7Row].spuStart) {
+          alreadyStreamed = true;
+          break;
+        }
+      }
+    }
+    if (!alreadyStreamed && slot7Row < bank.articulations.size()) {
+      const AkaoArticulation& art = bank.articulations[slot7Row];
+      if (art.sourceBrrBytes != 0 && art.sourceBrrOffset + art.sourceBrrBytes <= spc.size()) {
+        StreamedNoiseRequest request;
+        request.row = art;
+        request.rowPsxBytes = streamedCandidateRows[slot7Row].psxBytes;
+        request.targetRms = capturedRowRms(bank, art.spuStart, request.rowPsxBytes);
+        request.referencePcm = std::span<const std::int16_t>(codec::snes::kStreamedNoiseReferencePcm,
+                                                             codec::snes::kStreamedNoiseReferenceCount);
+        request.referenceRateHz = codec::snes::kStreamedNoiseReferenceRateHz;
+        request.updateHz = codec::snes::kStreamedNoiseUpdateHz;
+        request.frameCount = codec::snes::kStreamedNoiseFrameCount;
+        StreamedSampleAnimationResult animation = buildStreamedNoiseAnimation(request);
+        if (animation.ok) {
+          bank.streamedSamples.push_back(std::move(animation.sample));
+          ++streamedNoiseRows;
+          streamedNote +=
+              "; the CT streamed-noise instrument is SRCN 7 (the user's \"channel 6 / SC 07\"), so that "
+              "resident row is streamed too -- the payload-joined slot-4 row is never selected by this song";
+        } else {
+          streamedNote += "; the CT SRCN 7 streamed-noise row was REFUSED: " + animation.error;
+        }
+      }
+    }
+  }
   if (streamedNoiseRows > 0) {
     char note[420];
     std::snprintf(note, sizeof note,

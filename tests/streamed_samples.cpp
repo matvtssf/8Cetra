@@ -486,9 +486,10 @@ int main(int argc, char** argv) {
     const std::shared_ptr<const play::AkaoBank> bank = play::buildSnesSpcSlotBankForImport(ctSpc, &detail);
     check(bank != nullptr, "the CT Voice of Lavos slot bank builds");
     if (bank != nullptr) {
-      check(bank->streamedSamples.size() == 1,
-            "CT Voice of Lavos carries ONE streamed animation: the resident noise sample (slot 4), not a "
-            "played capture row (" + std::to_string(bank->streamedSamples.size()) + ")");
+      check(bank->streamedSamples.size() == 2,
+            "CT Voice of Lavos carries TWO streamed animations: the payload-joined resident noise sample "
+            "(slot 4) and the CT streamed-noise instrument SRCN 7 (" +
+                std::to_string(bank->streamedSamples.size()) + ")");
       if (!bank->streamedSamples.empty()) {
         const play::AkaoBank::StreamedSample& stream = bank->streamedSamples.front();
         const std::size_t noiseArt = findArticulationBySlot(*bank, 4);
@@ -508,6 +509,20 @@ int main(int argc, char** argv) {
         check(framesShaped, "every streamed frame is a whole PSX-ADPCM block run");
         check(detail.find("streamed-noise row(s)") != std::string::npos,
               "the bank report states that the noise contents are streamed by the Player");
+        const std::size_t slot7Art = findArticulationBySlot(*bank, 7);
+        check(slot7Art < bank->articulations.size(), "the bank has the CT resident SRCN-7 row");
+        bool slot7Streamed = false;
+        for (const auto& candidate : bank->streamedSamples) {
+          if (slot7Art < bank->articulations.size() &&
+              candidate.loopAddress == bank->articulations[slot7Art].spuLoop) {
+            slot7Streamed = true;
+          }
+        }
+        check(slot7Streamed,
+              "the CT streamed-noise instrument (SRCN 7) carries its own animation, so a song that plays "
+              "PROGRAM 7 hears the stream (the user's channel 6 / SC 07)");
+        check(detail.find("SRCN 7") != std::string::npos,
+              "the bank report names SRCN 7 as the CT streamed-noise instrument");
       }
       check(bank->pwmPulse.has_value(), "the resident PWM pulse still has its own measured law row");
       check(bank->streamedCapture.has_value(), "the bank carries the capture's verdict for this snapshot");
@@ -605,7 +620,7 @@ int main(int argc, char** argv) {
     if (bank != nullptr) {
       check(!bank->streamedCapture.has_value(),
             "an uncaptured CT snapshot carries no borrowed capture verdict");
-      check(bank->streamedSamples.size() <= 1,
+      check(bank->streamedSamples.size() <= 2,
             "and no borrowed captured animation");
       bool noiseRow = true;
       for (const auto& stream : bank->streamedSamples) {
@@ -892,6 +907,63 @@ int main(int argc, char** argv) {
             "check cannot pass");
       check(countDifferences(staticOnly, staticAgain) == 0,
             "NEGATIVE CONTROL: two renders of the static sample are byte-identical");
+    }
+  }
+
+  // =================================================================================================
+  // [4c] QUIET BEACH: THE SONG THAT PLAYS PROGRAM 7. Its channel 6 (track 5) selects SRCN 7 at tick 48.
+  // [4a] proves the payload-joined slot-4 row animates Lavos; this block proves the row a CT song ACTUALLY
+  // PLAYS receives the reference stream, which is the user's "channel 6 / SC 07" report.
+  // =================================================================================================
+  std::printf("== [4c] Quiet Beach: the row its channel 6 plays (SRCN 7) receives the stream ==\n");
+  {
+    std::vector<std::uint8_t> quietSpc =
+        readFile(std::string(AKSEQ_CT_DIR) + "/999 Quiet Beach.spc", &ok);
+    if (ok) {
+      anyFixture = true;
+      const base::Result<codec::snes::SpcSnapshot> parsed = codec::snes::SpcSnapshot::fromBytes(quietSpc);
+      const std::shared_ptr<const play::AkaoBank> bank =
+          parsed.ok() ? play::buildSnesSpcSlotBankForImport(quietSpc, nullptr) : nullptr;
+      base::Result<codec::akao::Sequence> converted =
+          parsed.ok() ? codec::snes::decodeFf6SpcToFf7(parsed.value)
+                      : base::Result<codec::akao::Sequence>{};
+      check(parsed.ok() && converted.ok() && bank != nullptr,
+            "the Quiet Beach fixture decodes and builds its real bank");
+      if (parsed.ok() && converted.ok() && bank != nullptr) {
+        const std::size_t slot7Art = findArticulationBySlot(*bank, 7);
+        check(slot7Art < bank->articulations.size(), "Quiet Beach's bank has the SRCN-7 row it plays");
+        bool slot7Streamed = false;
+        for (const auto& candidate : bank->streamedSamples) {
+          if (slot7Art < bank->articulations.size() &&
+              candidate.loopAddress == bank->articulations[slot7Art].spuLoop) {
+            slot7Streamed = true;
+          }
+        }
+        check(slot7Streamed,
+              "Quiet Beach's played SRCN-7 row carries the streamed-noise animation (was attached to the "
+              "unplayed slot-4 row only, which is why the earlier A/B was byte-identical)");
+        const auto renderQuiet = [](const play::AkaoBank& bankToPlay, const codec::akao::Sequence& seq) {
+          play::PlayerOptions options;
+          options.bank = std::make_shared<const play::AkaoBank>(bankToPlay);
+          options.sampleRate = 44100;
+          options.loop = false;
+          options.playbackSeconds = 0.0;
+          play::Player player(seq, options);
+          const std::size_t frames = 44100 * 3;
+          std::vector<std::int16_t> pcm(frames * 2, 0);
+          player.render(pcm.data(), frames);
+          return pcm;
+        };
+        play::AkaoBank staticBank = *bank;
+        staticBank.streamedSamples.clear();
+        const std::vector<std::int16_t> animated = renderQuiet(*bank, converted.value);
+        const std::vector<std::int16_t> staticOnly = renderQuiet(staticBank, converted.value);
+        const std::size_t diff = countDifferences(animated, staticOnly);
+        std::printf("      Quiet Beach streamed-noise on vs off: %zu of %zu samples differ\n", diff,
+                    animated.size());
+        check(diff > animated.size() / 50,
+              "Quiet Beach's render changes when the stream is on -- the song now HEARS the streamed noise");
+      }
     }
   }
 

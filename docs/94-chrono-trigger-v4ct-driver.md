@@ -1828,3 +1828,28 @@ targets. **So it is NOT clamped**: clamping to 0x3FFF "fixes" the wrap by contra
 three pinned checks failed, reverted). Frog's Theme's bends are all inside the register (largest target 10784), so
 its wrap report cannot come from a register crossing; the remaining candidate is one of the two songs above, and
 which gesture matters has to come from the user.
+
+### 6D4.7 The streamed-noise row a CT song actually plays: SRCN 7 (2026-10-27)
+
+The user: *"channel 6 SC 07 is a streamed noise sample, something you earlier said was not an issue ... we
+absolutely need to get that streamed noise sound working."* They were right about the mechanism being present,
+and the reason it was silent is measurable.
+
+**WHY THE JOIN WAS INAUDIBLE.** 6D4.6 joins the reference instrument by the captured payload's sha256, which in
+every CT snapshot matches DIR slot **4** (the 45-byte resident SFX sample). But Quiet Beach's music never selects
+PROGRAM 4 -- its six played tracks use programs 2, 0 and 7 alone. The Player was therefore streaming
+`wave/noise2.wav` cuts into a row no voice plays, which is exactly why the earlier A/B with the animation disabled
+was byte-identical. The song's channel 6 (track 5, zero-based) issues `$DC 7` at tick 48: its instrument is the CT
+resident **SRCN 7** row (`$4856/$4871`, 90 bytes, loop byte 27), and that is the driver's streamed-noise
+instrument in this song.
+
+**FIX.** `buildSnesSpcSlotBankForImport` keeps the payload-hash attach for FF5/FF6 and CT's slot-4 row, and for
+Chrono Trigger additionally attaches the same reference animation to the resident SRCN-7 row: the row the song
+actually plays now receives the stream, while the payload-joined slot-4 row stays for the songs that do play it
+(Voice of Lavos' modulators). FF5/FF6 are untouched.
+
+**VERIFIED.** `tests/streamed_samples.cpp` (**164 checks, 0 failures**): the real Quiet Beach bank carries an
+animation on its played SRCN-7 row, and a Player render of the real song with the stream on differs from the
+static render in **182,805 of 264,600 samples** -- with the animation absent the two renders are byte-identical
+(the existing negative control). Voice of Lavos now reports TWO animated rows (slot 4, payload-joined; SRCN 7, the
+CT instrument) and the same 175,858-sample A/B, so neither join can regress alone. `ct_snes` remains 535/0.
