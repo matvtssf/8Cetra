@@ -27,6 +27,7 @@ using akseq::view::ScoreClefPolicy;
 using akseq::view::ScoreGrouping;
 using akseq::view::ScoreLayout;
 using akseq::view::ScoreOptions;
+using akseq::view::ScoreRest;
 using akseq::view::ScoreSymbol;
 
 namespace {
@@ -375,6 +376,45 @@ void checkTripletsArePrinted() {
   check(!staff->notes[3].triplet, "the following plain quarter note is not a triplet");
 }
 
+void checkQuarterNoteTripletsAndTripletsWithRests() {
+  // A triplet figure interrupted by a rest:
+  // tick 0: 16-tick note
+  // tick 16: 16-tick rest (gap between note 0 and note 32)
+  // tick 32: 16-tick note
+  // The rest and both notes must carry triplet = true.
+  std::vector<Event> events;
+  events.push_back(noteEvent(0, 60, 16));
+  events.push_back(noteEvent(32, 64, 16));
+  // Followed by a quarter-note triplet across 2 beats:
+  // tick 48: 32 ticks
+  // tick 80: 32 ticks
+  // tick 112: 32 ticks
+  events.push_back(noteEvent(48, 67, 32));
+  events.push_back(noteEvent(80, 69, 32));
+  events.push_back(noteEvent(112, 71, 32));
+
+  const Sequence seq = makeSong(events, true);
+  const ScoreLayout layout = akseq::view::buildScoreLayout(seq, ScoreOptions{});
+  const auto* staff = topStaff(layout);
+  check(staff != nullptr, "quarter-note triplet song has a staff");
+  if (staff == nullptr) return;
+
+  const auto restIt = std::find_if(staff->rests.begin(), staff->rests.end(),
+                                   [](const ScoreRest& r) { return r.tick == 16; });
+  check(restIt != staff->rests.end() && restIt->triplet,
+        "a rest inside an eighth-note triplet figure carries triplet=true");
+
+  check(staff->notes.size() >= 2 && staff->notes[0].triplet && staff->notes[1].triplet,
+        "notes surrounding a rest in a triplet figure carry triplet=true");
+
+  bool quarterTriplets = true;
+  for (std::size_t i = 2; i < 5 && i < staff->notes.size(); ++i) {
+    quarterTriplets = quarterTriplets && staff->notes[i].triplet && staff->notes[i].denominator == 4;
+  }
+  check(quarterTriplets && staff->notes.size() >= 5,
+        "three 32-tick notes print as quarter-note triplets (denominator 4)");
+}
+
 void checkSystemBoundaryIsInclusive() {
   const Sequence seq = makeSong(quarterScale());  // 8 quarters = 2 bars
   ScoreOptions options;
@@ -455,6 +495,12 @@ void checkKeySignatureEstimator() {
   fMajor[9] = 6;
   fMajor[10] = 1;
   check(akseq::view::keySignatureForHistogram(fMajor) == -1, "F major estimates one flat");
+
+  std::vector<int> dMinor(12, 0);
+  dMinor[2] = 10;  // D
+  dMinor[9] = 8;   // A
+  dMinor[5] = 6;   // F
+  check(akseq::view::keySignatureForHistogram(dMinor) == -1, "D minor estimates one flat (relative to F major)");
 }
 
 void checkRhythmResolutionScaling() {
@@ -543,6 +589,7 @@ int main() {
   checkKeySignatureEstimator();
   checkAutoKeySignatureOnLayout();
   checkTripletsArePrinted();
+  checkQuarterNoteTripletsAndTripletsWithRests();
   checkSystemBoundaryIsInclusive();
   checkRhythmResolutionScaling();
   checkMultiSystemMeasureCoordinates();

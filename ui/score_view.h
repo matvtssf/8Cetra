@@ -98,9 +98,6 @@ class ScoreView : public QWidget {
   QLabel* titleLabel_ = nullptr;
   QLabel* groupLabel_ = nullptr;
   QLabel* clefLabel_ = nullptr;
-  QToolButton* zoomOut_ = nullptr;
-  QToolButton* zoomIn_ = nullptr;
-  QToolButton* fit_ = nullptr;
   // Rebuild the part chooser from the layout's part list, keeping the current choice when it still exists.
   void refreshPartChooser();
   // The combo's current data (-1 = All).

@@ -2,6 +2,7 @@
 
 #include "score_view.h"
 
+#include "cakewalk_zoom_widget.h"
 #include "score_glyphs.h"
 
 #include "akseq/loc/loc.h"
@@ -240,10 +241,24 @@ class ScoreCanvas : public QAbstractScrollArea {
     setObjectName(QStringLiteral("scoreCanvas"));
     viewport()->setAutoFillBackground(false);
     viewport()->setMouseTracking(true);
+
+    // Cakewalk vertical zoom interface at the bottom of the vertical scrollbar:
+    zoomWidget_ = new CakewalkZoomWidget(Qt::Vertical, this);
+    zoomWidget_->setTheme(theme_);
+    zoomWidget_->setZoomRange(3.5, 16.0);
+    zoomWidget_->setZoomQuery([this]() { return options_.pixelsPerSpace; });
+    zoomWidget_->setZoomStep([this](bool zoomIn) {
+      zoomBy(zoomIn ? 1.15 : 1.0 / 1.15);
+    });
+    zoomWidget_->setZoomContinuous([this](double z) {
+      setZoom(z);
+    });
+    addScrollBarWidget(zoomWidget_, Qt::AlignBottom);
   }
 
   void setTheme(const Theme& theme) {
     theme_ = theme;
+    if (zoomWidget_ != nullptr) zoomWidget_->setTheme(theme);
     viewport()->update();
   }
 
@@ -1211,75 +1226,171 @@ class ScoreCanvas : public QAbstractScrollArea {
   // A "3" BRACKET OVER A TRIPLET GROUP.
   // In standard music engraving:
   // When triplet notes are beamed together, the beam itself serves as the grouping bracket; the bold numeral "3"
-  // is placed directly on the beam side. When unbeamed, a neat bracket with centered "3" is placed near the stems.
+  // is placed directly on the beam side. When unbeamed, mixed with rests, or spanning quarter/16th figures,
+  // an authentic bracket with centered "3" is drawn across the entire triplet window.
   void drawTriplets(QPainter& p, const ScoreStaff& staff) {
     const double space = layout_.pixelsPerSpace;
-    // one entry per chord position
-    std::vector<const ScoreNote*> positions;
-    for (const ScoreNote& note : staff.notes) {
-      if (!positions.empty() && positions.back()->tick == note.tick &&
-          positions.back()->voice == note.voice) {
-        continue;
-      }
-      positions.push_back(&note);
-    }
-    std::vector<std::vector<const ScoreNote*>> runs;
-    std::vector<const ScoreNote*> run;
-    const auto flush = [&runs, &run]() {
-      if (run.size() >= 2) runs.push_back(run);
-      run.clear();
+    const double timeScale = layout_.timeScale > 0.0 ? layout_.timeScale : 1.0;
+    const int effectiveTpb = std::max(1, static_cast<int>(std::round(layout_.ticksPerBeat * timeScale)));
+    const int effectiveTpbBar = std::max(effectiveTpb * layout_.beatsPerMeasure, 1);
+
+    // Collect all triplet items on this staff (notes and rests):
+    struct Item {
+      std::int32_t tick = 0;
+      int ticks = 0;
+      int denominator = 4;
+      int voice = 0;
+      double x = 0.0;
+      double y = 0.0;
+      int stem = 1;
+      int beamGroup = -1;
+      bool isRest = false;
     };
-    for (const ScoreNote* note : positions) {
-      const bool isTriplet = note->triplet && note->denominator > 0 && !note->unquantised;
-      const bool continues = !run.empty() && note->voice == run.back()->voice &&
-                             note->ticks == run.back()->ticks &&
-                             note->tick == run.back()->tick + run.back()->ticks;
-      if (!isTriplet || !continues) {
-        flush();
+    std::vector<Item> items;
+
+    // From notes (merge chords at same tick/voice into one item with min/max y):
+    for (std::size_t i = 0; i < staff.notes.size();) {
+      std::size_t j = i + 1;
+      while (j < staff.notes.size() && staff.notes[j].tick == staff.notes[i].tick &&
+             staff.notes[j].voice == staff.notes[i].voice) {
+        ++j;
       }
-      if (!isTriplet) continue;
-      run.push_back(note);
-      if (run.size() == 3) flush();
+      const ScoreNote& n = staff.notes[i];
+      if (n.triplet && !n.unquantised) {
+        Item item;
+        item.tick = n.tick;
+        item.ticks = n.ticks;
+        item.denominator = n.denominator;
+        item.voice = n.voice;
+        item.x = n.x;
+        item.y = n.y;
+        item.stem = n.stem;
+        item.beamGroup = n.beamGroup;
+        item.isRest = false;
+        items.push_back(item);
+      }
+      i = j;
     }
-    flush();
-    for (const auto& group : runs) {
-      if (group.size() < 2) continue;
-      const ScoreNote& first = *group.front();
-      const ScoreNote& last = *group.back();
-      const double midX = (first.x + last.x) / 2.0;
-      const bool isBeamed = (first.beamGroup >= 0 && first.beamGroup == last.beamGroup);
+
+    // From rests:
+    for (const ScoreRest& r : staff.rests) {
+      if (r.triplet && !r.unquantised) {
+        Item item;
+        item.tick = r.tick;
+        item.ticks = r.ticks;
+        item.denominator = r.denominator;
+        item.voice = r.voice;
+        item.x = r.x;
+        item.y = r.y;
+        item.stem = 1;
+        item.beamGroup = -1;
+        item.isRest = true;
+        items.push_back(item);
+      }
+    }
+
+    if (items.empty()) return;
+
+    // Sort items by voice, then by tick:
+    std::stable_sort(items.begin(), items.end(), [](const Item& a, const Item& b) {
+      if (a.voice != b.voice) return a.voice < b.voice;
+      return a.tick < b.tick;
+    });
+
+    // Group items by their beat / multi-beat container window:
+    struct GroupKey {
+      int voice = 0;
+      int windowSpan = 0;
+      int windowIndex = 0;
+      bool operator<(const GroupKey& o) const {
+        if (voice != o.voice) return voice < o.voice;
+        if (windowSpan != o.windowSpan) return windowSpan < o.windowSpan;
+        return windowIndex < o.windowIndex;
+      }
+    };
+    std::map<GroupKey, std::vector<Item>> groups;
+    for (const Item& item : items) {
+      int span = effectiveTpb;
+      if (item.denominator >= 16) {
+        span = std::max(effectiveTpb / 2, 1);
+      } else if (item.denominator == 4) {
+        span = effectiveTpb * 2;
+      } else if (item.denominator <= 2) {
+        span = std::max(effectiveTpbBar, 1);
+      }
+      const int wIdx = item.tick / span;
+      groups[{item.voice, span, wIdx}].push_back(item);
+    }
+
+    for (const auto& [key, grp] : groups) {
+      bool anyNote = false;
+      for (const Item& itm : grp) {
+        if (!itm.isRest) { anyNote = true; break; }
+      }
+      if (!anyNote) continue;  // Pure rests get no triplet numeral
+
+      const Item& first = grp.front();
+      const Item& last = grp.back();
+      const double x1 = first.x;
+      const double x2 = last.x;
+      const double midX = (x1 + x2) / 2.0;
+
+      // Check if all notes in group share the same beamGroup with no rests:
+      bool allBeamed = (grp.size() >= 2);
+      int commonBeamGroup = first.beamGroup;
+      for (const Item& itm : grp) {
+        if (itm.isRest || itm.beamGroup < 0 || itm.beamGroup != commonBeamGroup) {
+          allBeamed = false;
+          break;
+        }
+      }
+
       p.setFont(theme_.uiFont(-1, true));
       p.setPen(theme_.textPrimary);
 
-      if (isBeamed) {
-        // When beamed together, standard notation places the numeral "3" directly on the beam side:
+      if (allBeamed) {
+        // When beamed together, standard notation places numeral "3" on the beam side without bracket:
         if (first.stem > 0) {
-          // Stems up -> beam is above the notes:
-          const double beamY = std::min(first.y, last.y) - 3.5 * space;
+          double minY = first.y;
+          for (const Item& itm : grp) minY = std::min(minY, itm.y);
+          const double beamY = minY - 3.5 * space;
           p.drawText(QRectF(midX - 8.0, beamY - 12.0, 16.0, 11.0), Qt::AlignCenter, QStringLiteral("3"));
         } else {
-          // Stems down -> beam is below the notes:
-          const double beamY = std::max(first.y, last.y) + 3.5 * space;
+          double maxY = first.y;
+          for (const Item& itm : grp) maxY = std::max(maxY, itm.y);
+          const double beamY = maxY + 3.5 * space;
           p.drawText(QRectF(midX - 8.0, beamY + 3.0, 16.0, 11.0), Qt::AlignCenter, QStringLiteral("3"));
         }
       } else {
-        // Unbeamed -> draw a clean, neat bracket on the stem side:
-        if (first.stem > 0) {
-          const double bracketY = std::min(first.y, last.y) - 4.0 * space;
-          p.setPen(QPen(theme_.textDim, 1.0));
-          p.drawLine(QPointF(first.x - 4.0, bracketY + 3.0), QPointF(first.x - 4.0, bracketY));
-          p.drawLine(QPointF(first.x - 4.0, bracketY), QPointF(midX - 7.0, bracketY));
-          p.drawLine(QPointF(midX + 7.0, bracketY), QPointF(last.x + 4.0, bracketY));
-          p.drawLine(QPointF(last.x + 4.0, bracketY), QPointF(last.x + 4.0, bracketY + 3.0));
+        // Unbeamed, mixed, or interrupted by rests -> draw an authentic bracket with numeral "3":
+        int stemSum = 0;
+        double minY = first.y;
+        double maxY = first.y;
+        for (const Item& itm : grp) {
+          if (!itm.isRest) stemSum += itm.stem;
+          minY = std::min(minY, itm.y);
+          maxY = std::max(maxY, itm.y);
+        }
+        const bool stemsUp = stemSum >= 0;
+
+        const double leftX = (grp.size() > 1) ? (x1 - 4.0) : (x1 - 8.0);
+        const double rightX = (grp.size() > 1) ? (x2 + 4.0) : (x2 + 8.0);
+
+        p.setPen(QPen(theme_.textDim, 1.0));
+        if (stemsUp) {
+          const double bracketY = minY - 3.8 * space;
+          p.drawLine(QPointF(leftX, bracketY + 3.0), QPointF(leftX, bracketY));
+          p.drawLine(QPointF(leftX, bracketY), QPointF(midX - 7.0, bracketY));
+          p.drawLine(QPointF(midX + 7.0, bracketY), QPointF(rightX, bracketY));
+          p.drawLine(QPointF(rightX, bracketY), QPointF(rightX, bracketY + 3.0));
           p.setPen(theme_.textPrimary);
           p.drawText(QRectF(midX - 7.0, bracketY - 6.0, 14.0, 12.0), Qt::AlignCenter, QStringLiteral("3"));
         } else {
-          const double bracketY = std::max(first.y, last.y) + 4.0 * space;
-          p.setPen(QPen(theme_.textDim, 1.0));
-          p.drawLine(QPointF(first.x - 4.0, bracketY - 3.0), QPointF(first.x - 4.0, bracketY));
-          p.drawLine(QPointF(first.x - 4.0, bracketY), QPointF(midX - 7.0, bracketY));
-          p.drawLine(QPointF(midX + 7.0, bracketY), QPointF(last.x + 4.0, bracketY));
-          p.drawLine(QPointF(last.x + 4.0, bracketY), QPointF(last.x + 4.0, bracketY - 3.0));
+          const double bracketY = maxY + 3.8 * space;
+          p.drawLine(QPointF(leftX, bracketY - 3.0), QPointF(leftX, bracketY));
+          p.drawLine(QPointF(leftX, bracketY), QPointF(midX - 7.0, bracketY));
+          p.drawLine(QPointF(midX + 7.0, bracketY), QPointF(rightX, bracketY));
+          p.drawLine(QPointF(rightX, bracketY), QPointF(rightX, bracketY - 3.0));
           p.setPen(theme_.textPrimary);
           p.drawText(QRectF(midX - 7.0, bracketY - 6.0, 14.0, 12.0), Qt::AlignCenter, QStringLiteral("3"));
         }
@@ -1517,6 +1628,7 @@ class ScoreCanvas : public QAbstractScrollArea {
   std::vector<std::pair<QRectF, ScoreAnnotation>> chipHits_;
   int hitTrack_ = -1;
   int hitKey_ = -1;
+  CakewalkZoomWidget* zoomWidget_ = nullptr;
 };
 
 // ---------------------------------------------------------------------------------------------
@@ -1574,13 +1686,13 @@ ScoreView::ScoreView(const Theme& theme, QWidget* parent) : QWidget(parent), the
   resolutionLabel_->setObjectName(QStringLiteral("scoreResolutionLabel"));
   resolution_ = new QComboBox(bar);
   resolution_->setObjectName(QStringLiteral("scoreResolution"));
+  resolution_->addItem(QString(), 1);   // 1/1 (0.25x speed, 4x duration)
+  resolution_->addItem(QString(), 2);   // 1/2 (0.5x speed, 2x duration)
   resolution_->addItem(QString(), 4);   // 1/4 default (1x)
-  resolution_->addItem(QString(), 8);   // 1/8 (2x speed, half note duration)
-  resolution_->addItem(QString(), 16);  // 1/16 (4x speed)
-  resolution_->addItem(QString(), 32);  // 1/32 (8x speed)
-  resolution_->addItem(QString(), 2);   // 1/2 (0.5x speed, double duration)
-  resolution_->addItem(QString(), 1);   // 1/1 (0.25x speed)
-  resolution_->setCurrentIndex(0);
+  resolution_->addItem(QString(), 8);   // 1/8 (2x speed, 1/2 duration)
+  resolution_->addItem(QString(), 16);  // 1/16 (4x speed, 1/4 duration)
+  resolution_->addItem(QString(), 32);  // 1/32 (8x speed, 1/8 duration)
+  resolution_->setCurrentIndex(2);      // Default: 1/4
 
   // TOGGLE BUTTONS styled identically to TrackerView (highlighted with accent when on, unhighlighted when off):
   const auto applyToggleButtonStyle = [](QToolButton* btn, const Theme& theme) {
@@ -1602,13 +1714,6 @@ ScoreView::ScoreView(const Theme& theme, QWidget* parent) : QWidget(parent), the
   instChangesBtn_->setObjectName(QStringLiteral("scoreInstChanges"));
   applyToggleButtonStyle(instChangesBtn_, theme_);
   instChangesBtn_->setChecked(false);  // Off by default to keep the staff unmuddied
-
-  zoomOut_ = new QToolButton(bar);
-  zoomOut_->setText(QStringLiteral("-"));
-  zoomIn_ = new QToolButton(bar);
-  zoomIn_->setText(QStringLiteral("+"));
-  fit_ = new QToolButton(bar);
-  fit_->setText(QStringLiteral("F"));
 
   row->addWidget(groupLabel_);
   row->addWidget(group_);
@@ -1632,9 +1737,6 @@ ScoreView::ScoreView(const Theme& theme, QWidget* parent) : QWidget(parent), the
   row->addSpacing(metrics::kPadSmall);
   row->addWidget(instChangesBtn_);
   row->addStretch(1);
-  row->addWidget(zoomOut_);
-  row->addWidget(zoomIn_);
-  row->addWidget(fit_);
   column->addWidget(bar);
 
   canvas_ = new ScoreCanvas(theme_, this);
@@ -1680,14 +1782,6 @@ ScoreView::ScoreView(const Theme& theme, QWidget* parent) : QWidget(parent), the
   connect(effectsBtn_, &QToolButton::toggled, this, [this](bool on) { canvas_->setShowEffects(on); });
   connect(instChangesBtn_, &QToolButton::toggled, this,
           [this](bool on) { canvas_->setShowInstrumentChanges(on); });
-  connect(zoomOut_, &QToolButton::clicked, this, [this]() { canvas_->zoomBy(1.0 / 1.15); });
-  connect(zoomIn_, &QToolButton::clicked, this, [this]() { canvas_->zoomBy(1.15); });
-  connect(fit_, &QToolButton::clicked, this, [this]() {
-    density_->blockSignals(true);
-    density_->setCurrentIndex(1);
-    density_->blockSignals(false);
-    canvas_->setZoom(7.0);
-  });
   retranslate();
 }
 
@@ -1776,19 +1870,16 @@ void ScoreView::retranslate() {
   density_->setItemText(1, qword("score.density.normal"));
   density_->setItemText(2, qword("score.density.spacious"));
   resolutionLabel_->setText(qword("score.resolution"));
-  resolution_->setItemText(0, qword("score.resolution.1_4"));
-  resolution_->setItemText(1, qword("score.resolution.1_8"));
-  resolution_->setItemText(2, qword("score.resolution.1_16"));
-  resolution_->setItemText(3, qword("score.resolution.1_32"));
-  resolution_->setItemText(4, qword("score.resolution.1_2"));
-  resolution_->setItemText(5, qword("score.resolution.1_1"));
+  resolution_->setItemText(0, qword("score.resolution.1_1"));
+  resolution_->setItemText(1, qword("score.resolution.1_2"));
+  resolution_->setItemText(2, qword("score.resolution.1_4"));
+  resolution_->setItemText(3, qword("score.resolution.1_8"));
+  resolution_->setItemText(4, qword("score.resolution.1_16"));
+  resolution_->setItemText(5, qword("score.resolution.1_32"));
   effectsBtn_->setText(qword("score.effects"));
   effectsBtn_->setToolTip(qword("score.effects.hint"));
   instChangesBtn_->setText(qword("score.inst_changes"));
   instChangesBtn_->setToolTip(qword("score.inst_changes.hint"));
-  zoomOut_->setToolTip(qword("score.zoom.out"));
-  zoomIn_->setToolTip(qword("score.zoom.in"));
-  fit_->setToolTip(qword("score.zoom.fit"));
 }
 
 void ScoreView::setEffectsForCheck(bool on) {

@@ -788,7 +788,7 @@ record, not a new phase. The plan's phases 4-5 (full symbol appendix, export/pri
    piece's span and draws the notehead, stem, dots, accidental and beam in the playhead colour. Verified in the
    mid-playback screenshot: the sounding whole note is orange, the following white note is not.
 
-Tests: `score_layout` is now **73 checks** (triplet values, inclusive system boundary, 1/8 rhythm resolution scaling, and multi-system measure Y-matching).
+Tests: `score_layout` is now **78 checks** (triplet values, inclusive system boundary, 1/8 rhythm resolution scaling, multi-system measure Y-matching, quarter triplets, rest triplets, and harmonic minor key estimation).
 
 ### 11.8 Fourth report (2026-10-26): authentic engraving, resolution multiplier, toggle buttons
 
@@ -801,6 +801,10 @@ Tests: `score_layout` is now **73 checks** (triplet values, inclusive system bou
 7. **Sounding note highlighting at scaled resolution.** Note highlight check scales by `timeScale` so noteheads glow in playhead colour at the exact speed of playback under any resolution.
 8. **Beam slope clamping and leap splitting.** Notes separated by an interval greater than an octave (`> 12` semitones) are broken into separate beams rather than stretched across extreme pitch leaps. All notes in a beam group share consistent stem direction, beam slope is clamped to a maximum of 1.0 staff space, and stems dynamically extend to meet the beam with zero gap.
 9. **Click-to-seek system (row) matching.** Clicking to seek previously checked only X coordinates against all measures; because measures on every row share the same X range, clicks on lower rows always matched Row 1. `tickForPagePos` now matches the clicked row's Y bounds first (`systemAtY`), seeking directly to the clicked row and measure.
+10. **Container-based triplet grouping across rests and mixed values.** Triplet detection previously required exactly three consecutive restless notes of identical ticks. Grouping is now container-based (spanning the beat / multi-beat window for the denominator), properly grouping figures with rests, mixed durations (quarter + eighth), and 16th triplets, rendering numerals on the beam side or brackets over rests.
+11. **Natural note resolution ordering.** Resolution dropdown reordered from largest to smallest duration: `1/1`, `1/2`, `1/4` (default), `1/8`, `1/16`, `1/32`.
+12. **Bottom-right scrollbar zoom widget.** Replaced header bar zoom buttons with `CakewalkZoomWidget` on the vertical scrollbar's bottom right, providing `-`, interactive fill meter/modal track, and `+` matching the Sequencer view.
+
 
 
 

@@ -141,20 +141,25 @@ int printedAccidental(const Spelling& spelling, int fifths, std::map<int, int>& 
 // ---------------------------------------------------------------------------------------------
 
 int majorTonicForHistogram(const std::vector<int>& h) {
-  // The tonic score is the tonic plus the major third and perfect fifth above it, with a small penalty on
-  // the leading tone's competitors. Deliberately simple: the score page draws a key only when asked, so a
-  // confident-looking estimation is not the goal.
-  static const int kFifthsByPc[12] = {0, -5, 2, -3, 4, -1, 6, 1, -4, 3, -2, 5};  // C G D A E B F#/Gb ...
-  int bestPc = 0;
+  // Evaluates both Major and Minor key profiles across all 12 pitch classes:
+  // - Major: Tonic (3x) + 5th (2x) + Major 3rd (1x) + 2nd (1x) -> maps to its key signature.
+  // - Minor: Tonic (3x) + 5th (2x) + Minor 3rd (1x) + 2nd (1x) -> maps to its relative major key signature.
+  static const int kFifthsByPc[12] = {0, -5, 2, -3, 4, -1, 6, 1, -4, 3, -2, 5};  // C, Db, D, Eb, E, F, F#, G, Ab, A, Bb, B
+  int bestFifths = 0;
   int bestScore = -1;
   for (int pc = 0; pc < 12; ++pc) {
-    const int score = 3 * h[pc] + 2 * h[(pc + 7) % 12] + h[(pc + 4) % 12] + h[(pc + 2) % 12];
-    if (score > bestScore) {
-      bestScore = score;
-      bestPc = pc;
+    const int majorScore = 3 * h[pc] + 2 * h[(pc + 7) % 12] + h[(pc + 4) % 12] + h[(pc + 2) % 12];
+    if (majorScore > bestScore) {
+      bestScore = majorScore;
+      bestFifths = kFifthsByPc[pc];
+    }
+    const int minorScore = 3 * h[pc] + 2 * h[(pc + 7) % 12] + h[(pc + 3) % 12] + h[(pc + 2) % 12];
+    if (minorScore > bestScore) {
+      bestScore = minorScore;
+      bestFifths = kFifthsByPc[(pc + 3) % 12];
     }
   }
-  return kFifthsByPc[bestPc];
+  return bestFifths;
 }
 
 // ---------------------------------------------------------------------------------------------
