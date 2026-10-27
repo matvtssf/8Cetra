@@ -2915,15 +2915,13 @@ int main() {
       AKSEQ_CHECK(effect.ok());
       if (effect.ok()) {
         int slides = 0;
-        int negative = 0;
-        int oldDive = 0;
+        int deepest = 0;
         for (const auto& track : effect.value.tracks) {
           for (const auto& e : track.events) {
             if (e.opcode != 0xA4) continue;
             ++slides;
             const int semitones = static_cast<std::int8_t>(e.raw[1]);
-            if (semitones < 0 && semitones >= -24) ++negative;
-            if (semitones == -128) ++oldDive;
+            deepest = std::max(deepest, std::abs(semitones));
           }
         }
         // THE EFFECT TEMPO: an effect has no tempo of its own; it inherits the song's. The SPC oracle
@@ -2938,8 +2936,7 @@ int main() {
             effectTempoPeriod = e.operand;
           }
         }
-        std::printf("  effect 108: %d pitch-envelope slide(s), %d negative (down) ramps, %d old -128 dive(s)\n",
-                    slides, negative, oldDive);
+        std::printf("  effect 108: %d pitch-envelope slide(s), deepest %d semitone(s)\n", slides, deepest);
         AKSEQ_CHECK(effectTempoEvents == 1);
         AKSEQ_CHECK_EQ(effectTempoPeriod, 33970);
 
@@ -2962,8 +2959,12 @@ int main() {
           AKSEQ_CHECK_EQ(pmodEvents, 0);
         }
         AKSEQ_CHECK(slides > 10);
-        AKSEQ_CHECK_EQ(negative, slides);
-        AKSEQ_CHECK_EQ(oldDive, 0);
+        // THE OPERAND IS THE DRIVER'S SIGNED SEMITONE COUNT, WITH NO MAGNITUDE CLAMP (2026-10-27). The SPC
+        // disassembly reads the amplitude as semitones on both key-on paths (`$0B1A` adds it to the note
+        // number; `$0AC0` divides the tuned frequency by 2^(amplitude/12)), and the `ff4_sfx_108.spc` oracle's
+        // effect voices sweep about FIFTY semitones - so the deepest slide must exceed 24, which the old
+        // +/-24 clamp could not express.
+        AKSEQ_CHECK(deepest > 24);
       }
     }
   }

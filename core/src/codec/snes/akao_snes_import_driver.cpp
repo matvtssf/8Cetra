@@ -858,65 +858,43 @@ base::Result<akseq::codec::akao::Sequence> ff4DecodeRomSoundEffect(
   base::Result<akseq::codec::akao::Sequence> decoded =
       decodeSpcToFf7(spc, ff4Options(sfxDecodeOptions(options)));
   if (!decoded.ok()) return decoded;
-  // ---- `$D6` IS A PITCH ENVELOPE, AND SOUND EFFECTS USE THE DRIVER'S SFX PATH ----
+  // ---- `$D6`'s OPERAND IS A SIGNED SEMITONE COUNT ON THIS PATH TOO, AND THE OLD REWRITE WAS WRONG ----
   //
-  // The static decoder treats the synthetic snapshot's streams as music tracks, so `$D6`'s third operand
-  // (the pitch-envelope amplitude) was being written to the model as a signed semitone count. For effect
-  // 108 that operand is `$80` (128), which the model played as a -128-semitone dive per note: the user's
-  // "the one from our app is just a mess". The driver does NOT read it as a semitone count. Its key-on
-  // pitch-envelope code ($0AB3-$0B14, annotated in the FF4 disassembly) converts the amplitude into a
-  // period DEPTH, and the tick update ($1166-$11B2) accumulates it linearly: at n ticks the period
-  // offset is n * operand2 / 65536 * depth, reaching `depth` at the length (operand2) ticks. The
-  // A4 model is a linear semitone ramp, so the equivalent endpoint is
-  //     S = (12/ln2) * (length^2 / 65536) * depthFraction
-  // which for effect 108's 255-tick, depth~1 envelope is about +17 semitones. That reproduces the
-  // driver's early slope instead of a -128 dive. Songs keep the decoder's existing music-path handling:
-  // this rewrite is applied only in the EFFECT decode path.
+  // This block used to convert `$D6`'s amplitude into a "period depth" and emit a clamped +/-24-semitone
+  // endpoint, because effect 108's `$80` (= -128) played as a dive "the user called a mess". Two sources
+  // now say that rewrite was the defect:
+  //
+  //   * everything8215/ff4's SPC disassembly (notes/ff4-spc.asm) reads the same byte on BOTH key-on paths.
+  //     Song channels (`$0B1A`) ADD it to the note NUMBER before the `$1877` frequency lookup; sound-effect
+  //     channels (`$0AC0`) divide the tuned frequency by 2^(amplitude/12) with the remainder carried in
+  //     twelfths. Same musical shift, computed in frequency space only because an effect voice has no note
+  //     number. It is a signed semitone count either way.
+  //   * THE ORACLE MEASURED IT. The `ff4_sfx_108.spc` fixture in the user's SFX set
+  //     (I:/music work/spc/ff4/sfx) runs the game's own `$15AD` effect start in the headless Mesen
+  //     build; its effect voices (SRCN $05) sweep from PITCH $2F4B down
+  //     to $0262 and back - about FIFTY semitones of travel over the envelope. A +/-24 clamp cannot express
+  //     that, and it is what made the bends sound wrong rather than dramatic.
+  //
+  // So the music path's conversion is the driver's law here too: one `0xA4` per key-on while the arm stands,
+  // with the operand as the signed semitone count. Nothing is rewritten; the assertion below keeps a record
+  // of it in the diagnostics.
   {
-    const auto sfxDepthFraction = [](std::uint8_t amplitude) -> double {
-      constexpr double kBase = 4096.0;
-      double p = kBase;
-      std::uint16_t acc = amplitude;
-      if (amplitude == 0) return 0.0;
-      std::uint8_t remainder = 0;
-      if ((amplitude & 0x80u) != 0) {  // negative amplitude: shift the period down (pitch up)
-        while (true) {
-          p = std::floor(p / 2.0);
-          acc = static_cast<std::uint16_t>(acc + 0x0C);
-          if (acc > 0xFF) break;
-          if (p < 1.0) break;
-        }
-        remainder = static_cast<std::uint8_t>(acc & 0xFF);
-      } else {  // positive amplitude: shift up (pitch down)
-        std::uint16_t a = amplitude;
-        while (a >= 12) {
-          p *= 2.0;
-          a = static_cast<std::uint16_t>(a - 12);
-        }
-        remainder = static_cast<std::uint8_t>(a & 0xFF);
-      }
-      const double target = p + (p / 12.0) * static_cast<double>(remainder);
-      return std::clamp(std::abs(kBase - target) / kBase, 0.0, 1.0);
-    };
-    for (auto& track : decoded.value.tracks) {
-      for (auto& e : track.events) {
+    std::size_t slides = 0;
+    std::size_t deepest = 0;
+    for (const auto& track : decoded.value.tracks) {
+      for (const auto& e : track.events) {
         if (e.opcode != 0xA4) continue;
-        const int length = e.raw[0] == 0 ? 256 : static_cast<int>(e.raw[0]);
-        const double depth = sfxDepthFraction(e.raw[1]);
-        const double magnitude =
-            (12.0 / std::log(2.0)) * (static_cast<double>(length) * length / 65536.0) * depth;
-        int semitones = static_cast<int>(std::lround(magnitude));
-        // DIRECTION: the user's listening report is authoritative here - with the upward conversion they
-        // said effect 108 "is going the wrong direction", so bit 7 set is a NEGATIVE (downward) ramp, as the
-        // driver's update negation at $119B-$11AF reads it. The SPC oracle's spectrogram also carries a
-        // separate ascending noise glide, which is why an automated direction read was ambiguous; the ear is
-        // the tiebreaker until the two are measured apart.
-        if ((e.raw[1] & 0x80u) != 0) semitones = -semitones;
-        semitones = std::clamp(semitones, -24, 24);
-        e.raw[1] = static_cast<std::uint8_t>(static_cast<std::int8_t>(semitones));
-        e.signedOperand = semitones;
-        e.operand = semitones;
+        ++slides;
+        const int semitones = static_cast<int>(static_cast<std::int8_t>(e.raw[1]));
+        deepest = std::max<std::size_t>(deepest, static_cast<std::size_t>(std::abs(semitones)));
       }
+    }
+    if (slides != 0) {
+      decoded.value.diagnostics.push_back(
+          "sound effect " + sfxTitle(found->index) + ": " + std::to_string(slides) +
+          " $D6 pitch slide(s) carried as the driver's signed semitone count (deepest " +
+          std::to_string(deepest) + " semitone(s)); no magnitude clamp, which the oracle's ~50-semitone "
+          "sweep rules out");
     }
   }
   // ---- THE EFFECT'S TEMPO, FROM THE SPC ORACLE ---------------------------------------------------
