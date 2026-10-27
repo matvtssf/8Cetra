@@ -4520,6 +4520,22 @@ void MainWindow::setScoreKeyForCheck(int keyMode) {
   if (score_ != nullptr) score_->setKeyForCheck(keyMode);
 }
 
+void MainWindow::setScoreDensityForCheck(int density) {
+  if (score_ != nullptr) score_->setDensityForCheck(density);
+}
+
+void MainWindow::setScoreResolutionForCheck(int resolution) {
+  if (score_ != nullptr) score_->setResolutionForCheck(resolution);
+}
+
+void MainWindow::setScoreEffectsForCheck(bool on) {
+  if (score_ != nullptr) score_->setEffectsForCheck(on);
+}
+
+void MainWindow::setScoreInstChangesForCheck(bool on) {
+  if (score_ != nullptr) score_->setInstChangesForCheck(on);
+}
+
 std::string MainWindow::scoreReport() const {
   // Printable facts, not a mood: the numbers below are the same ones `tests/score_layout.cpp` asserts on a
   // synthetic song, here for whatever song is loaded. A headless run can therefore say whether the page was
@@ -23806,10 +23822,10 @@ void MainWindow::refreshExpandedForViews() {
   const QString title = songPath_.isEmpty() ? QString() : QFileInfo(songPath_).fileName();
   if (roll_ != nullptr) roll_->setSequence(forViews, title);
   if (score_ != nullptr) {
-    // THE SCORE TAKES THE MODEL, not the unrolled form: its repeat barlines come from `loopRegions(model)`,
-    // which the unroller consumes. The title is the SONG'S NAME, not the path it was opened from: a command-line
-    // load used to print "C:/AI_Work/.../102a Opening ~ Bombing Mission.minipsf" across the top of the page.
-    score_->setSequence(&seq_, exportTitleFallback());
+    // THE SCORE TAKES `forViews` (the unrolled timeline as played), exactly like the piano roll: every note
+    // heard in the audio is represented on the sheet music, and playback ticks match sequence ticks 1:1
+    // without mapping drift or line-jumping bugs.
+    score_->setSequence(forViews, exportTitleFallback());
     score_->setTimeline(hasMusicTimeline_ ? &playback_.musicTimeline() : nullptr);
   }
   if (arrangement_ != nullptr) {

@@ -53,6 +53,10 @@ class ScoreView : public QWidget {
   void setGroupingForCheck(int grouping);
   void setPartForCheck(int partIndex);
   void setKeyForCheck(int keyMode);
+  void setDensityForCheck(int density);
+  void setResolutionForCheck(int resolution);
+  void setEffectsForCheck(bool on);
+  void setInstChangesForCheck(bool on);
   // Re-resolve every word this page owns after a runtime language switch (docs/21).
   void retranslate();
   // Printable facts for a headless check: systems, staves, notes, rests, annotations, meter state.
@@ -82,7 +86,15 @@ class ScoreView : public QWidget {
   // THE KEY CONTROL. None is the honest default (the format stores no key); Auto draws the estimated signature.
   QComboBox* key_ = nullptr;
   QLabel* keyLabel_ = nullptr;
-  QCheckBox* effects_ = nullptr;
+  // DENSITY / RESOLUTION CONTROL: Compact (shows more notes!), Normal, Spacious.
+  QComboBox* density_ = nullptr;
+  QLabel* densityLabel_ = nullptr;
+  // RHYTHM RESOLUTION (Cakewalk-style time division): 1/4 (normal), 1/8 (2x speed), 1/16 (4x speed), etc.
+  QComboBox* resolution_ = nullptr;
+  QLabel* resolutionLabel_ = nullptr;
+  // TOGGLE BUTTONS styled identically to TrackerView (highlighted when on, unhighlighted when off):
+  QToolButton* effectsBtn_ = nullptr;
+  QToolButton* instChangesBtn_ = nullptr;
   QLabel* titleLabel_ = nullptr;
   QLabel* groupLabel_ = nullptr;
   QLabel* clefLabel_ = nullptr;

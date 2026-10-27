@@ -457,6 +457,34 @@ void checkKeySignatureEstimator() {
   check(akseq::view::keySignatureForHistogram(fMajor) == -1, "F major estimates one flat");
 }
 
+void checkRhythmResolutionScaling() {
+  // A song with slow tempo and double-length notes (e.g. 96 ticks instead of 48 ticks):
+  // Under standard 1/4 resolution (default), 96 ticks prints as a half note (denominator 2) across 2 bars.
+  // Under 1/8 resolution (half duration / 2x speed), 96 ticks scales to 48 ticks and prints as a quarter note
+  // (denominator 4), fitting all four notes in a single 4/4 bar - the Cakewalk-style resolution setting.
+  std::vector<Event> events;
+  for (int i = 0; i < 4; ++i) events.push_back(noteEvent(i * 96, 60 + i, 96));
+  const Sequence seq = makeSong(events, true);
+
+  ScoreOptions standard;
+  standard.rhythmResolution = 4;
+  const ScoreLayout standardLayout = akseq::view::buildScoreLayout(seq, standard);
+  const auto* stdStaff = topStaff(standardLayout);
+  check(stdStaff != nullptr && !stdStaff->notes.empty() && stdStaff->notes.front().denominator == 2,
+        "default 1/4 resolution prints 96 ticks as a half note");
+  check(standardLayout.measures.size() == 2,
+        "under default 1/4 resolution four 96-tick notes occupy two 4/4 bars");
+
+  ScoreOptions halfTime;
+  halfTime.rhythmResolution = 8;
+  const ScoreLayout halfTimeLayout = akseq::view::buildScoreLayout(seq, halfTime);
+  const auto* htStaff = topStaff(halfTimeLayout);
+  check(htStaff != nullptr && !htStaff->notes.empty() && htStaff->notes.front().denominator == 4,
+        "1/8 resolution scales 96 ticks to print as a quarter note");
+  check(halfTimeLayout.measures.size() == 1,
+        "under 1/8 resolution four 96-tick notes fit in a single 4/4 bar");
+}
+
 // ---- 9. no-note guard ------------------------------------------------------------------------
 void checkEmptySongIsNotACrash() {
   Sequence seq;
@@ -486,6 +514,7 @@ int main() {
   checkAutoKeySignatureOnLayout();
   checkTripletsArePrinted();
   checkSystemBoundaryIsInclusive();
+  checkRhythmResolutionScaling();
   checkEmptySongIsNotACrash();
   std::printf("%d check(s), %d failure(s)\n", g_checks, g_failures);
   return g_failures == 0 ? 0 : 1;

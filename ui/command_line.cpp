@@ -322,6 +322,16 @@ void registerOptions(QCommandLineParser& parser, CommandLineOptions& opts) {
       QStringLiteral("Score tab Key control: 0 none, 1 auto (for a screenshot)."),
       QStringLiteral("n"));
   parser.addOption(opts.scoreKeyOption);
+  opts.scoreDensityOption = QCommandLineOption(
+      QStringLiteral("score-density"),
+      QStringLiteral("Score tab Density: 0 Compact, 1 Normal, 2 Spacious (for a screenshot)."),
+      QStringLiteral("n"));
+  parser.addOption(opts.scoreDensityOption);
+  opts.scoreResolutionOption = QCommandLineOption(
+      QStringLiteral("score-resolution"),
+      QStringLiteral("Score tab Rhythm Resolution: 4 = 1/4 (normal), 8 = 1/8 (2x), 16 = 1/16 (4x), 2 = 1/2."),
+      QStringLiteral("n"));
+  parser.addOption(opts.scoreResolutionOption);
   opts.rackTabOption = QCommandLineOption(
       QStringLiteral("rack-tab"),
       QStringLiteral("Select a 0-based effect rack tab (0 Main, 1..N inserted effects)."),

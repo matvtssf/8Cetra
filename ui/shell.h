@@ -426,6 +426,10 @@ class MainWindow : public QMainWindow {
   void setScoreGroupingForCheck(int grouping);
   void setScorePartForCheck(int partIndex);
   void setScoreKeyForCheck(int keyMode);
+  void setScoreDensityForCheck(int density);
+  void setScoreResolutionForCheck(int resolution);
+  void setScoreEffectsForCheck(bool on);
+  void setScoreInstChangesForCheck(bool on);
   // The transport's own state: position, tempo, loop and the audio device's status. Printed rather
   // than eyeballed, so "is it actually playing" is a fact and not a look at a playhead.
   [[nodiscard]] std::vector<std::string> transportReport() const;

@@ -259,6 +259,8 @@ struct ScoreSystem {
   int measureCount = 0;
   double topY = 0.0;
   double bottomY = 0.0;
+  // Width of the system header embedded directly on the 5 staff lines (clef + key sig + time sig).
+  double headerWidth = 0.0;
   std::vector<ScoreStaff> staves;  // already placed: topY is absolute
 };
 
@@ -281,12 +283,17 @@ struct ScoreOptions {
   int quantise = 16;
   bool triplets = true;
   bool showEffects = true;
+  bool showInstrumentChanges = true;
   bool autoKey = false;
+  // Rhythm resolution / multiplier (Cakewalk-style time division):
+  // 4 = 1/4 note beat (default / 1x), 8 = 1/8 note beat (2x speed, note durations halved so they fit in fewer bars),
+  // 16 = 1/16 note beat (4x speed), 2 = 1/2 note beat (half speed / double duration), 1 = 1/1, 32 = 1/32.
+  int rhythmResolution = 4;
   // The caller's page width, in pixels. The layout fits systems to it; a resize rebuilds.
   double pageWidth = 1240.0;
   double pixelsPerSpace = 7.0;
-  // The left gutter reserved for part names and clefs.
-  double labelWidth = 180.0;
+  // The left margin reserved for part/track names on the left of the staff lines.
+  double labelWidth = 110.0;
   // Which tracks a Part page combines (bit i = track i). Ignored by the other groupings.
   std::uint64_t partTrackMask = 0;
   // THE HEADER BAR'S "SHOW" CHOOSER: -1 = every part, otherwise an index into `ScoreLayout::partList`. This is
@@ -305,6 +312,7 @@ struct ScoreLayout {
   double width = 0.0;
   double height = 0.0;
   double pixelsPerSpace = 7.0;
+  double timeScale = 1.0;
   ScoreOptions options;
   std::vector<ScoreMeasure> measures;
   std::vector<ScoreSystem> systems;

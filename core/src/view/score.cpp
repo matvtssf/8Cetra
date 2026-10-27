@@ -189,7 +189,7 @@ struct PartDef {
   std::vector<SourceNote> notes;
 };
 
-std::vector<SourceNote> notesForTrack(const Sequence& sequence, std::size_t track) {
+std::vector<SourceNote> notesForTrack(const Sequence& sequence, std::size_t track, double timeScale = 1.0) {
   std::vector<SourceNote> out;
   PianoRollOptions opts;
   opts.track = static_cast<int>(track);
@@ -205,8 +205,8 @@ std::vector<SourceNote> notesForTrack(const Sequence& sequence, std::size_t trac
   for (const NoteRect& note : roll.notes) {
     if (note.key < 0) continue;
     SourceNote s;
-    s.tick = static_cast<int>(note.tick);
-    s.ticks = static_cast<int>(std::max<std::uint32_t>(note.ticks, 1));
+    s.tick = static_cast<int>(std::round(note.tick * timeScale));
+    s.ticks = static_cast<int>(std::max(1.0, std::round(note.ticks * timeScale)));
     s.key = note.key;
     s.track = static_cast<std::uint8_t>(track);
     s.eventIndex = note.eventIndex;
@@ -215,11 +215,11 @@ std::vector<SourceNote> notesForTrack(const Sequence& sequence, std::size_t trac
     s.inSlur = note.inSlur;
     s.slurredInto = note.slurredInto;
     s.slurFromKey = note.slurFromKey;
-    s.slurFromTick = static_cast<int>(note.slurFromTick);
+    s.slurFromTick = static_cast<int>(std::round(note.slurFromTick * timeScale));
     if (!note.pitchSlides.empty()) {
       s.hasSlide = true;
-      s.slideTick = static_cast<int>(note.pitchSlides.front().tick);
-      s.slideLength = static_cast<int>(note.pitchSlides.front().length);
+      s.slideTick = static_cast<int>(std::round(note.pitchSlides.front().tick * timeScale));
+      s.slideLength = static_cast<int>(std::max(1.0, std::round(note.pitchSlides.front().length * timeScale)));
       s.slideSemitones = note.pitchSlides.front().semitones;
     }
     out.push_back(s);
@@ -436,6 +436,10 @@ ScoreLayout buildScoreLayout(const Sequence& sequence, const ScoreOptions& optio
   layout.pixelsPerSpace = options.pixelsPerSpace;
   const int ppqn = sequence.ppqn > 0 ? sequence.ppqn : 48;
 
+  const double timeScale =
+      options.rhythmResolution > 0 ? (4.0 / static_cast<double>(options.rhythmResolution)) : 1.0;
+  layout.timeScale = timeScale;
+
   // ---- meter ---------------------------------------------------------------------------------
   int ticksPerBeat = 0;
   int beatsPerMeasure = 0;
@@ -450,12 +454,16 @@ ScoreLayout buildScoreLayout(const Sequence& sequence, const ScoreOptions& optio
   layout.ticksPerBeat = ticksPerBeat;
   layout.beatsPerMeasure = beatsPerMeasure;
   layout.denominator = denominator;
+
+  // The measure is defined by the sequence's metre (e.g. 4 beats of 48 ticks = 192 ticks in 4/4).
+  // The rhythm resolution option (Cakewalk-style time division) scales the note tick lengths so that
+  // double-length notes from slow-tempo drivers (ActRaiser N-SPC) fit into standard bars.
   const int ticksPerBar = std::max(ticksPerBeat * beatsPerMeasure, 1);
 
   // ---- the note source, one walk per track ---------------------------------------------------
   std::vector<std::vector<SourceNote>> trackNotes(sequence.tracks.size());
   for (std::size_t t = 0; t < sequence.tracks.size(); ++t) {
-    trackNotes[t] = notesForTrack(sequence, t);
+    trackNotes[t] = notesForTrack(sequence, t, timeScale);
   }
 
   // ---- parts ---------------------------------------------------------------------------------
@@ -602,22 +610,13 @@ ScoreLayout buildScoreLayout(const Sequence& sequence, const ScoreOptions& optio
     for (const SourceNote& n : part.notes) lastNoteEnd = std::max(lastNoteEnd, n.tick + n.ticks);
   }
   const int barCount = std::max((lastNoteEnd + ticksPerBar - 1) / ticksPerBar, 1);
+  const double targetMeasureWidth = std::max(120.0, space * 28.0);
   const int barsPerSystem =
-      std::clamp(static_cast<int>(std::round(contentWidth / 240.0)), 1, 8);
+      std::clamp(static_cast<int>(std::round(contentWidth / targetMeasureWidth)), 1, 16);
   const int systemCount = (barCount + barsPerSystem - 1) / barsPerSystem;
-  const double barWidth = contentWidth / barsPerSystem;
 
   layout.measures.clear();
-  layout.measures.reserve(static_cast<std::size_t>(barCount));
-  for (int bar = 0; bar < barCount; ++bar) {
-    ScoreMeasure measure;
-    measure.number = bar + 1;
-    measure.startTick = bar * ticksPerBar;
-    measure.ticks = ticksPerBar;
-    measure.width = barWidth;
-    measure.x = leftMargin + (bar % barsPerSystem) * barWidth;
-    layout.measures.push_back(measure);
-  }
+  layout.measures.resize(static_cast<std::size_t>(barCount));
 
   const std::vector<PrintableValue> values = printableValues(ppqn, options.triplets);
 
@@ -793,7 +792,7 @@ ScoreLayout buildScoreLayout(const Sequence& sequence, const ScoreOptions& optio
     // The Instrument grouping already SPLITS a part at a program change, so it needs no mark either.
     const bool singleTrack =
         part.trackMask != 0 && (part.trackMask & (part.trackMask - 1)) == 0;
-    if (singleTrack) {
+    if (singleTrack && options.showInstrumentChanges) {
       const auto programName = [&options](int program) {
         if (program >= 0 && static_cast<std::size_t>(program) < options.programNames.size() &&
             !options.programNames[static_cast<std::size_t>(program)].empty()) {
@@ -835,6 +834,34 @@ ScoreLayout buildScoreLayout(const Sequence& sequence, const ScoreOptions& optio
     system.firstMeasure = firstBar;
     system.measureCount = bars;
     system.topY = systemTop;
+
+    // THE EMBEDDED SYSTEM HEADER ON THE 5 STAFF LINES (clef, key sig, time sig):
+    // System 0 always carries the time signature; subsequent systems omit time signature unless it changed.
+    // The measures of music start AFTER this header, so notes never collide with the clef or time signature.
+    const bool hasTimeSig = (sys == 0);
+    int maxKeyCount = 0;
+    for (const BasePart& bp : baseParts) {
+      maxKeyCount = std::max(maxKeyCount, std::min(std::abs(bp.keySignature), 7));
+    }
+    const double clefW = 24.0 * (space / 7.0);
+    const double keyW = maxKeyCount > 0 ? (maxKeyCount * 8.5 * (space / 7.0) + 4.0) : 0.0;
+    const double timeW = hasTimeSig ? (20.0 * (space / 7.0) + 4.0) : 0.0;
+    const double headerWidth = 6.0 + clefW + 4.0 + keyW + timeW + 8.0;
+    system.headerWidth = headerWidth;
+
+    const double musicWidth = std::max(contentWidth - headerWidth, 120.0);
+    const double barWidth = musicWidth / std::max(bars, 1);
+    for (int b = 0; b < bars; ++b) {
+      const int barIndex = firstBar + b;
+      ScoreMeasure& measure = layout.measures[static_cast<std::size_t>(barIndex)];
+      measure.number = barIndex + 1;
+      measure.startTick = barIndex * ticksPerBar;
+      measure.ticks = ticksPerBar;
+      measure.width = barWidth;
+      measure.x = leftMargin + headerWidth + b * barWidth;
+      measure.firstSystemMeasure = firstBar;
+    }
+
     double partTop = systemTop;
     for (std::size_t p = 0; p < parts.size(); ++p) {
       const PartDef& part = parts[p];
@@ -862,10 +889,10 @@ ScoreLayout buildScoreLayout(const Sequence& sequence, const ScoreOptions& optio
           if (source.tick < firstTick || source.tick >= lastTick) continue;
           ScoreNote note = source;
           const ScoreMeasure& measure = layout.measures[static_cast<std::size_t>(source.tick / ticksPerBar)];
-          const double usable = std::max(measure.width - 20.0, 10.0);
+          const double usable = std::max(measure.width - 16.0, 10.0);
           const double within = static_cast<double>(source.tick - measure.startTick) /
                                 static_cast<double>(std::max(measure.ticks, 1));
-          note.x = measure.x + 10.0 + within * usable;
+          note.x = measure.x + 8.0 + within * usable;
           if (staff.percussion) {
             // Drums have no pitch: a stable row per key, centred on the staff.
             note.y = staff.topY + 2.0 * space;
@@ -911,10 +938,10 @@ ScoreLayout buildScoreLayout(const Sequence& sequence, const ScoreOptions& optio
           if (source.tick < firstTick || source.tick >= lastTick) continue;
           ScoreRest rest = source;
           const ScoreMeasure& measure = layout.measures[static_cast<std::size_t>(source.tick / ticksPerBar)];
-          const double usable = std::max(measure.width - 20.0, 10.0);
+          const double usable = std::max(measure.width - 16.0, 10.0);
           const double within = static_cast<double>(source.tick - measure.startTick) /
                                 static_cast<double>(std::max(measure.ticks, 1));
-          rest.x = measure.x + 10.0 + within * usable;
+          rest.x = measure.x + 8.0 + within * usable;
           rest.y = staff.topY + 2.0 * space;
           rest.staff = bs.staffIndex;
           staff.rests.push_back(rest);
@@ -959,8 +986,10 @@ int ScoreLayout::systemAtY(double y) const noexcept {
 }
 
 const ScoreMeasure* ScoreLayout::measureForTick(std::int32_t tick) const noexcept {
+  const std::int32_t scaledTick =
+      timeScale != 1.0 ? static_cast<std::int32_t>(std::round(tick * timeScale)) : tick;
   for (const ScoreMeasure& m : measures) {
-    if (tick >= m.startTick && tick < m.startTick + m.ticks) return &m;
+    if (scaledTick >= m.startTick && scaledTick < m.startTick + m.ticks) return &m;
   }
   return measures.empty() ? nullptr : &measures.back();
 }
@@ -969,13 +998,19 @@ double ScoreLayout::xForTick(std::int32_t tick) const noexcept {
   if (measures.empty()) return -1.0;
   const ScoreMeasure* measure = measureForTick(tick);
   if (measure == nullptr) return -1.0;
-  const double usable = std::max(measure->width - 20.0, 10.0);
-  const double within = static_cast<double>(tick - measure->startTick) /
+  const std::int32_t scaledTick =
+      timeScale != 1.0 ? static_cast<std::int32_t>(std::round(tick * timeScale)) : tick;
+  const double usable = std::max(measure->width - 16.0, 10.0);
+  const double within = static_cast<double>(scaledTick - measure->startTick) /
                         static_cast<double>(std::max(measure->ticks, 1));
-  return measure->x + 10.0 + std::clamp(within, 0.0, 1.0) * usable;
+  return measure->x + 8.0 + std::clamp(within, 0.0, 1.0) * usable;
 }
 
 int ScoreLayout::systemIndexForTick(std::int32_t tick) const noexcept {
+  if (systems.empty()) return -1;
+  const std::int32_t scaledTick =
+      timeScale != 1.0 ? static_cast<std::int32_t>(std::round(tick * timeScale)) : tick;
+  if (scaledTick < 0) return 0;
   for (std::size_t i = 0; i < systems.size(); ++i) {
     const ScoreSystem& system = systems[i];
     if (system.firstMeasure < 0 || static_cast<std::size_t>(system.firstMeasure) >= measures.size()) {
@@ -987,9 +1022,9 @@ int ScoreLayout::systemIndexForTick(std::int32_t tick) const noexcept {
     const std::int32_t firstTick = measures[static_cast<std::size_t>(system.firstMeasure)].startTick;
     const std::int32_t lastTick = measures[static_cast<std::size_t>(lastBar)].startTick +
                                   measures[static_cast<std::size_t>(lastBar)].ticks;
-    if (tick >= firstTick && tick < lastTick) return static_cast<int>(i);
+    if (scaledTick >= firstTick && scaledTick < lastTick) return static_cast<int>(i);
   }
-  return -1;
+  return static_cast<int>(systems.size()) - 1;
 }
 
 }  // namespace akseq::view

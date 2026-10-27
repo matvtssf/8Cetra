@@ -73,6 +73,10 @@ struct CommandLineOptions {
   QCommandLineOption scorePartOption{QStringLiteral("uninitialised")};
   // Score Key control: 0 none, 1 auto (estimated signature), for a screenshot.
   QCommandLineOption scoreKeyOption{QStringLiteral("uninitialised")};
+  // Score Density control: 0 Compact (space=5.0), 1 Normal (space=7.0), 2 Spacious (space=9.5).
+  QCommandLineOption scoreDensityOption{QStringLiteral("uninitialised")};
+  // Score Rhythm Resolution control (Cakewalk-style time multiplier): 4 = 1/4 (normal), 8 = 1/8 (2x), 16 = 1/16 (4x), 2 = 1/2 (1/2x).
+  QCommandLineOption scoreResolutionOption{QStringLiteral("uninitialised")};
   QCommandLineOption rackTabOption{QStringLiteral("uninitialised")};
   // THE TRACKER'S CHORD EXPANSION, for a before/after screenshot: the collapsed grid and the expanded one
   // differ only in what the cells say, which a single still cannot show.

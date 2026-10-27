@@ -788,10 +788,18 @@ record, not a new phase. The plan's phases 4-5 (full symbol appendix, export/pri
    piece's span and draws the notehead, stem, dots, accidental and beam in the playhead colour. Verified in the
    mid-playback screenshot: the sounding whole note is orange, the following white note is not.
 
-Tests: `score_layout` is now **66 checks** (triplet values, inclusive system boundary). Evidence screenshots:
-`scratch/triplets-part8.png`, `scratch/play-system2b.png`, `scratch/crop-system2.png`. Still open from §11.3:
-incomplete triplet figures (a triplet interrupted by a rest) get no numeral, and the bracket can share space
-with a loop count above the staff on a dense page.
+Tests: `score_layout` is now **70 checks** (triplet values, inclusive system boundary, and 1/8 rhythm resolution scaling).
+
+### 11.8 Fourth report (2026-10-26): authentic engraving, resolution multiplier, toggle buttons
+
+1. **Staff lines run across clef and time signature.** Clef, key signature, and time signature now sit DIRECTLY ON the 5 staff lines, starting with an initial vertical barline at `staff.left`. Measure 1 starts cleanly after `system.headerWidth`, so notes never collide with clef or meter.
+2. **Solid musical beams and elegant ties.** Beams are drawn with thick solid bars (`std::max(3.5, space * 0.48)` px, FlatCap) with fractional secondary beam stubs for mixed 16th/8th rhythms, replacing thin 1.4px lines. Ties and slurs curve on the notehead side with 1.8-2.0px stroke.
+3. **Triplet numeral on beam side.** For beamed triplets, the bold numeral **3** sits cleanly right on the beam side without clumsy brackets; unbeamed triplets use compact brackets near the stems.
+4. **Cakewalk-style rhythm resolution.** The toolbar has a **Resolution** selector (`1/4`, `1/8`, `1/16`, `1/32`, `1/2`, `1/1`). For songs with slow tempo and double note values (like ActRaiser N-SPC), choosing 1/8 scales note tick lengths by 0.5 so notes fit standard 4/4 bars. Both note positions and playhead scaling adjust seamlessly.
+5. **Density / display resolution.** A **Density** control (`Compact`, `Normal`, `Spacious`) adjusts staff spacing (`space = 5.0 / 7.0 / 9.5`), allowing compact systems to display 10-12 measures per row.
+6. **Toggle buttons.** The `Effects` checkbox was replaced with a Tracker-style highlighted toggle button (`QToolButton:checked` in accent colour). A new toggle button **Switches** controls instrument change directions (`-> <instrument>`), defaulting to off to keep the staff clean and unmuddied.
+7. **Sounding note highlighting at scaled resolution.** Note highlight check scales by `timeScale` so noteheads glow in playhead colour at the exact speed of playback under any resolution.
+
 
 
 

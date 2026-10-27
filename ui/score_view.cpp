@@ -271,6 +271,11 @@ class ScoreCanvas : public QAbstractScrollArea {
     options_.showEffects = show;
     rebuildLayout();
   }
+  void setShowInstrumentChanges(bool show) {
+    showInstrumentChanges_ = show;
+    options_.showInstrumentChanges = show;
+    rebuildLayout();
+  }
   void setAutoKey(bool autoKey) {
     autoKey_ = autoKey;
     options_.autoKey = autoKey;
@@ -285,6 +290,11 @@ class ScoreCanvas : public QAbstractScrollArea {
     partFilter_ = filter;
     options_.partFilter = filter;
     followedSystem_ = -1;
+    rebuildLayout();
+  }
+  void setRhythmResolution(int res) {
+    rhythmResolution_ = res > 0 ? res : 4;
+    options_.rhythmResolution = rhythmResolution_;
     rebuildLayout();
   }
   [[nodiscard]] const std::vector<akseq::view::ScorePartEntry>& parts() const {
@@ -536,6 +546,8 @@ class ScoreCanvas : public QAbstractScrollArea {
     options_.labelWidth = 220.0;
     options_.programNames = programNames_;
     options_.partFilter = partFilter_;
+    options_.rhythmResolution = rhythmResolution_;
+    options_.showInstrumentChanges = showInstrumentChanges_;
     layout_ = akseq::view::buildScoreLayout(*seq_, options_);
     // The filter is an index into the list the LAST build produced; a grouping change can shrink that list.
     if (partFilter_ >= 0 && static_cast<std::size_t>(partFilter_) >= layout_.partList.size()) {
@@ -672,48 +684,102 @@ class ScoreCanvas : public QAbstractScrollArea {
   }
 
   // A staff's five lines and its furniture.
+  // A staff's five lines and its furniture (clef, key sig, time sig, barlines).
+  //
+  // IN AUTHENTIC SHEET MUSIC:
+  // The 5 staff lines run continuously from the left edge of the system across the clef, key signature,
+  // time signature, and all the measures. An initial vertical barline binds the 5 lines at the left edge.
+  // The system header (clef + key sig + time sig) is embedded DIRECTLY ON the staff lines, followed by the
+  // barline for Measure 1.
   void drawStaffFurniture(QPainter& p, const ScoreStaff& staff, const ScoreSystem& system) {
     const double space = layout_.pixelsPerSpace;
     const double bottom = staff.topY + 4.0 * space;
+
+    // 1. The 5 staff lines run continuously across the entire system:
     p.setPen(QPen(theme_.textDim, 1.0));
     for (int line = 0; line < 5; ++line) {
       const double y = staff.topY + line * space;
       p.drawLine(QPointF(staff.left, y), QPointF(staff.right, y));
     }
-    // the clef, in the gutter (left of the five lines, never on top of bar 1)
-    const QRectF clefBox(staff.left - 92.0, staff.topY - 0.9 * space, 24.0, 6.9 * space);
-    if (!drawMusicGlyph(p, staff.clef == ScoreClef::Bass ? ScoreSymbol::BassClef
-                                                        : staff.clef == ScoreClef::Percussion
-                                                              ? ScoreSymbol::PercussionClef
-                                                              : ScoreSymbol::TrebleClef,
-                        clefBox, theme_.textPrimary, theme_.uiFont(0))) {
-      drawFallbackClef(p, staff, clefBox);
+
+    // 2. Initial vertical system barline connecting the 5 lines at the left:
+    p.setPen(QPen(theme_.textPrimary, 1.5));
+    p.drawLine(QPointF(staff.left, staff.topY), QPointF(staff.left, bottom));
+
+    // 3. The Clef, embedded directly on the 5 staff lines:
+    const double clefX = staff.left + 4.0;
+    const double clefW = 22.0 * (space / 7.0);
+    if (staff.clef == ScoreClef::Bass) {
+      const QRectF clefBox(clefX, staff.topY - 0.2 * space, 20.0 * (space / 7.0), 4.2 * space);
+      if (!drawMusicGlyph(p, ScoreSymbol::BassClef, clefBox, theme_.textPrimary, theme_.uiFont(0))) {
+        drawFallbackClef(p, staff, clefBox);
+      }
+    } else if (staff.clef == ScoreClef::Percussion) {
+      const QRectF clefBox(clefX, staff.topY + 0.8 * space, 16.0 * (space / 7.0), 2.4 * space);
+      if (!drawMusicGlyph(p, ScoreSymbol::PercussionClef, clefBox, theme_.textPrimary, theme_.uiFont(0))) {
+        drawFallbackClef(p, staff, clefBox);
+      }
+    } else {
+      const QRectF clefBox(clefX, staff.topY - 1.4 * space, 22.0 * (space / 7.0), 6.8 * space);
+      if (!drawMusicGlyph(p, ScoreSymbol::TrebleClef, clefBox, theme_.textPrimary, theme_.uiFont(0))) {
+        drawFallbackClef(p, staff, clefBox);
+      }
     }
-    drawKeySignature(p, staff);
-    // the metre, also in the gutter
-    p.setPen(theme_.textPrimary);
-    QFont meterFont = theme_.uiFont(2, true);
-    p.setFont(meterFont);
-    p.drawText(QRectF(staff.left - 36.0, staff.topY, 28.0, 2.0 * space), Qt::AlignCenter,
-               QString::number(layout_.beatsPerMeasure));
-    p.drawText(QRectF(staff.left - 36.0, staff.topY + 2.0 * space, 28.0, 2.0 * space), Qt::AlignCenter,
-               QString::number(layout_.denominator));
-    // bar lines, belonging to THIS system's bars: measure.x is a position inside a system, so the x range
-    // alone cannot tell one system's bar 1 from another's.
+
+    // 4. The Key Signature, embedded on the staff lines right after the clef:
+    double keySigEndX = clefX + clefW + 4.0;
+    if (staff.keySignature != 0 && !staff.percussion) {
+      keySigEndX = drawKeySignature(p, staff, keySigEndX);
+    }
+
+    // 5. The Time Signature, embedded on the staff lines:
+    // In standard notation, the time signature is printed on the first system of the piece.
+    if (system.firstMeasure == 0) {
+      const double timeSigX = keySigEndX + 5.0;
+      const double timeSigW = 18.0 * (space / 7.0);
+      p.setPen(theme_.textPrimary);
+      QFont meterFont(QStringLiteral("Georgia"));
+      meterFont.setPixelSize(static_cast<int>(std::round(2.0 * space * 0.95)));
+      meterFont.setBold(true);
+      p.setFont(meterFont);
+      p.drawText(QRectF(timeSigX, staff.topY + 0.05 * space, timeSigW, 1.95 * space), Qt::AlignCenter,
+                 QString::number(layout_.beatsPerMeasure));
+      p.drawText(QRectF(timeSigX, staff.topY + 2.0 * space, timeSigW, 1.95 * space), Qt::AlignCenter,
+                 QString::number(layout_.denominator));
+    }
+
+    // 6. Barline separating the system header from the first measure:
+    const double headerRight = staff.left + system.headerWidth;
     p.setPen(QPen(theme_.textDim, 1.0));
+    p.drawLine(QPointF(headerRight, staff.topY), QPointF(headerRight, bottom));
+
+    // 7. Measure number at the start of each system:
+    p.setFont(theme_.uiFont(-2, true));
+    p.setPen(theme_.textDim);
+    p.drawText(QRectF(headerRight - 2.0, staff.topY - 14.0, 32.0, 12.0), Qt::AlignLeft,
+               QString::number(system.firstMeasure + 1));
+
+    // 8. Measure barlines:
     for (int i = 0; i < system.measureCount; ++i) {
       const int bar = system.firstMeasure + i;
       if (bar < 0 || static_cast<std::size_t>(bar) >= layout_.measures.size()) continue;
       const auto& measure = layout_.measures[static_cast<std::size_t>(bar)];
-      p.drawLine(QPointF(measure.x, staff.topY), QPointF(measure.x, bottom));
+      const double barRight = measure.x + measure.width;
+      const bool isFinalBarOfSong = (bar + 1 == static_cast<int>(layout_.measures.size()));
+      if (isFinalBarOfSong) {
+        // Double barline on the final measure of the piece (thin bar + thick bar):
+        p.setPen(QPen(theme_.textDim, 1.0));
+        p.drawLine(QPointF(barRight - 4.0, staff.topY), QPointF(barRight - 4.0, bottom));
+        p.setPen(QPen(theme_.textPrimary, 2.5));
+        p.drawLine(QPointF(barRight, staff.topY), QPointF(barRight, bottom));
+      } else {
+        p.setPen(QPen(theme_.textDim, 1.0));
+        p.drawLine(QPointF(barRight, staff.topY), QPointF(barRight, bottom));
+      }
     }
-    p.setPen(QPen(theme_.textDim, 1.0));
-    p.drawLine(QPointF(staff.right, staff.topY), QPointF(staff.right, bottom));
   }
 
   void drawFallbackClef(QPainter& p, const ScoreStaff& staff, const QRectF& box) {
-    // A readable fallback if the system has no music font. It is deliberately simple: the glyph path is the
-    // normal route (score_glyphs.cpp), and a page must never come out with an empty space where a clef is.
     p.setPen(QPen(theme_.textPrimary, 1.4));
     if (staff.clef == ScoreClef::Percussion) {
       p.drawLine(box.left() + box.width() * 0.35, box.top() + 4, box.left() + box.width() * 0.35,
@@ -727,18 +793,14 @@ class ScoreCanvas : public QAbstractScrollArea {
     p.drawText(box, Qt::AlignCenter, letter);
   }
 
-  // A KEY SIGNATURE, drawn at every system start. The format stores no key, so this only ever appears when the
-  // header's Key control is set to Auto and the estimator is confident (docs/149 §11.5). The accidentals follow
-  // the standard order of sharps/flats and sit on the staff degrees the clef makes correct.
-  void drawKeySignature(QPainter& p, const ScoreStaff& staff) {
+  // A KEY SIGNATURE, embedded directly on the staff lines right after the clef.
+  double drawKeySignature(QPainter& p, const ScoreStaff& staff, double startX) {
     const int fifths = staff.keySignature;
-    if (fifths == 0 || staff.percussion) return;
+    if (fifths == 0 || staff.percussion) return startX;
     const double space = layout_.pixelsPerSpace;
     const double bottomLine = staff.topY + 4.0 * space;
     const bool bass = staff.clef == ScoreClef::Bass;
     const int bottomStep = bass ? 18 : 30;
-    // The step (C0 = 0) each accidental occupies, in the order they are written: F C G D A E B for sharps and
-    // B E A D G C F for flats.
     static const int kTrebleSharp[7] = {38, 35, 39, 36, 33, 37, 34};
     static const int kTrebleFlat[7] = {34, 37, 33, 36, 32, 35, 31};
     static const int kBassSharp[7] = {24, 21, 25, 22, 19, 23, 20};
@@ -746,9 +808,10 @@ class ScoreCanvas : public QAbstractScrollArea {
     const int* steps = fifths > 0 ? (bass ? kBassSharp : kTrebleSharp)
                                   : (bass ? kBassFlat : kTrebleFlat);
     const int count = std::min(std::abs(fifths), 7);
+    const double stepW = 8.5 * (space / 7.0);
     for (int i = 0; i < count; ++i) {
       const double y = bottomLine - static_cast<double>(steps[i] - bottomStep) * (space / 2.0);
-      const QRectF box(staff.left - 66.0 + i * 9.0, y - 1.25 * space, 9.0, 2.5 * space);
+      const QRectF box(startX + i * stepW, y - 1.25 * space, 9.0 * (space / 7.0), 2.5 * space);
       if (!drawMusicGlyph(p, fifths > 0 ? ScoreSymbol::AccidentalSharp : ScoreSymbol::AccidentalFlat, box,
                           theme_.textPrimary, theme_.uiFont(0))) {
         p.setPen(theme_.textPrimary);
@@ -756,6 +819,7 @@ class ScoreCanvas : public QAbstractScrollArea {
         p.drawText(box, Qt::AlignCenter, fifths > 0 ? QStringLiteral("#") : QStringLiteral("b"));
       }
     }
+    return startX + count * stepW;
   }
 
   void drawSystem(QPainter& p, const ScoreSystem& system) {
@@ -808,8 +872,10 @@ class ScoreCanvas : public QAbstractScrollArea {
     // its own tick span, so this is an exact test rather than a nearest-note guess. A highlighted note is the
     // same colour as the playhead, which is how the reader connects the bar line to the note being heard.
     const auto sounding = [this](const ScoreNote& note) {
-      return playheadModelTick_ >= note.tick &&
-             playheadModelTick_ < note.tick + std::max(note.ticks, 1);
+      const double scaledPlayhead =
+          static_cast<double>(playheadModelTick_) * layout_.timeScale;
+      return scaledPlayhead >= note.tick &&
+             scaledPlayhead < note.tick + std::max(note.ticks, 1);
     };
     // ledger lines
     p.setPen(QPen(theme_.textDim, 0.8));
@@ -863,9 +929,17 @@ class ScoreCanvas : public QAbstractScrollArea {
       const QColor ink = chordSounding ? theme_.playhead : theme_.textPrimary;
       for (std::size_t k = i; k < j; ++k) {
         const ScoreNote& note = staff.notes[k];
-        p.setPen(QPen(ink, 1.2));
-        p.setBrush(ink);
         const QRectF head(note.x - 0.65 * space, note.y - 0.46 * space, 1.3 * space, 0.92 * space);
+        if (sounding(note)) {
+          // A RADIANT GLOWING PLAYHEAD HALO behind the notehead:
+          p.setPen(Qt::NoPen);
+          QColor halo = theme_.playhead;
+          halo.setAlpha(120);
+          p.setBrush(halo);
+          p.drawEllipse(head.adjusted(-3.5, -3.5, 3.5, 3.5));
+        }
+        p.setPen(QPen(ink, sounding(note) ? 1.6 : 1.2));
+        p.setBrush(ink);
         if (whole) {
           p.setBrush(Qt::NoBrush);
           p.drawEllipse(head.adjusted(0.6, 0.6, -0.6, -0.6));
@@ -885,9 +959,9 @@ class ScoreCanvas : public QAbstractScrollArea {
         }
         if (whole) continue;
         // stem
-        const double stemX = note.stem > 0 ? note.x + 0.6 * space : note.x - 0.6 * space;
+        const double stemX = note.stem > 0 ? note.x + 0.58 * space : note.x - 0.58 * space;
         const double stemY = note.y + (note.stem > 0 ? -3.5 * space : 3.5 * space);
-        p.setPen(QPen(ink, 1.1));
+        p.setPen(QPen(ink, sounding(note) ? 1.8 : std::max(1.2, space * 0.16)));
         p.drawLine(QPointF(stemX, note.y), QPointF(stemX, stemY));
         // a flag when the note is not beamed
         if (note.beamGroup < 0) {
@@ -904,7 +978,7 @@ class ScoreCanvas : public QAbstractScrollArea {
           }
         }
       }
-      // ties from this chord
+      // ties from this chord (curving on the notehead side, opposite the stem)
       for (std::size_t k = i; k < j; ++k) {
         const ScoreNote& note = staff.notes[k];
         if (!note.tieToNext) continue;
@@ -918,12 +992,13 @@ class ScoreCanvas : public QAbstractScrollArea {
         }
         if (target == nullptr) continue;
         QPainterPath tie;
-        const double y = note.y + (note.stem > 0 ? -0.8 * space : 0.8 * space);
-        const double y2 = target->y + (target->stem > 0 ? -0.8 * space : 0.8 * space);
-        tie.moveTo(note.x + 0.7 * space, y);
-        tie.quadTo((note.x + target->x) / 2.0, y - 0.9 * space, target->x - 0.7 * space, y2);
+        const double y = note.y + (note.stem > 0 ? 0.65 * space : -0.65 * space);
+        const double y2 = target->y + (target->stem > 0 ? 0.65 * space : -0.65 * space);
+        const double midY = (y + y2) / 2.0 + (note.stem > 0 ? 0.85 * space : -0.85 * space);
+        tie.moveTo(note.x + 0.6 * space, y);
+        tie.quadTo((note.x + target->x) / 2.0, midY, target->x - 0.6 * space, y2);
         p.setBrush(Qt::NoBrush);
-        p.setPen(QPen(theme_.textPrimary, 1.0));
+        p.setPen(QPen(theme_.textPrimary, std::max(1.8, space * 0.22), Qt::SolidLine, Qt::RoundCap));
         p.drawPath(tie);
       }
       // slurs into this chord
@@ -940,12 +1015,13 @@ class ScoreCanvas : public QAbstractScrollArea {
         }
         if (from == nullptr) continue;
         QPainterPath slur;
-        const double y = note.y + (note.stem > 0 ? -1.4 * space : 1.4 * space);
-        const double y2 = from->y + (from->stem > 0 ? -1.4 * space : 1.4 * space);
+        const double y = note.y + (note.stem > 0 ? 0.85 * space : -0.85 * space);
+        const double y2 = from->y + (from->stem > 0 ? 0.85 * space : -0.85 * space);
+        const double midY = (y + y2) / 2.0 + (note.stem > 0 ? 1.4 * space : -1.4 * space);
         slur.moveTo(from->x + 0.6 * space, y2);
-        slur.quadTo((from->x + note.x) / 2.0, std::min(y, y2) - 1.8 * space, note.x - 0.6 * space, y);
+        slur.quadTo((from->x + note.x) / 2.0, midY, note.x - 0.6 * space, y);
         p.setBrush(Qt::NoBrush);
-        p.setPen(QPen(theme_.slurCurve, 1.1));
+        p.setPen(QPen(theme_.slurCurve, std::max(1.8, space * 0.22), Qt::SolidLine, Qt::RoundCap));
         p.drawPath(slur);
       }
       // a pitch slide
@@ -961,11 +1037,13 @@ class ScoreCanvas : public QAbstractScrollArea {
       }
       i = j;
     }
-    // beams
+    // beams - SOLID MUSICAL BEAMS (thickness ~0.48 space, not thin 1.4px lines)
     std::map<int, std::vector<const ScoreNote*>> groups;
     for (const ScoreNote& note : staff.notes) {
       if (note.beamGroup >= 0) groups[note.beamGroup].push_back(&note);
     }
+    const double beamThickness = std::max(3.5, space * 0.48);
+    const double beamStep = beamThickness * 1.55;
     for (const auto& [group, notes] : groups) {
       (void)group;
       // one entry per chord position: the first note of each tick/voice
@@ -976,17 +1054,31 @@ class ScoreCanvas : public QAbstractScrollArea {
       for (std::size_t k = 0; k + 1 < positions.size(); ++k) {
         const ScoreNote& a = *positions[k];
         const ScoreNote& b = *positions[k + 1];
-        const double ax = a.stem > 0 ? a.x + 0.6 * space : a.x - 0.6 * space;
-        const double bx = b.stem > 0 ? b.x + 0.6 * space : b.x - 0.6 * space;
+        const double ax = a.stem > 0 ? a.x + 0.58 * space : a.x - 0.58 * space;
+        const double bx = b.stem > 0 ? b.x + 0.58 * space : b.x - 0.58 * space;
         const double ay = a.y + (a.stem > 0 ? -3.5 * space : 3.5 * space);
         const double by = b.y + (b.stem > 0 ? -3.5 * space : 3.5 * space);
         const int beams = std::max(1, std::min(a.beamCount, b.beamCount));
         const QColor beamInk =
             (sounding(a) || sounding(b)) ? theme_.playhead : theme_.textPrimary;
+        p.setPen(QPen(beamInk, beamThickness, Qt::SolidLine, Qt::FlatCap));
         for (int level = 0; level < beams; ++level) {
-          const double offset = level * 0.35 * space * (a.stem > 0 ? 1.0 : -1.0);
-          p.setPen(QPen(beamInk, 1.4));
+          const double offset = level * beamStep * (a.stem > 0 ? 1.0 : -1.0);
           p.drawLine(QPointF(ax, ay + offset), QPointF(bx, by + offset));
+        }
+        // Fractional secondary beam stubs for mixed 8th/16th note rhythms
+        if (a.beamCount > beams) {
+          const double stubLen = std::min(space * 1.2, (bx - ax) * 0.45);
+          for (int level = beams; level < a.beamCount; ++level) {
+            const double offset = level * beamStep * (a.stem > 0 ? 1.0 : -1.0);
+            p.drawLine(QPointF(ax, ay + offset), QPointF(ax + stubLen, ay + offset));
+          }
+        } else if (b.beamCount > beams) {
+          const double stubLen = std::min(space * 1.2, (bx - ax) * 0.45);
+          for (int level = beams; level < b.beamCount; ++level) {
+            const double offset = level * beamStep * (b.stem > 0 ? 1.0 : -1.0);
+            p.drawLine(QPointF(bx - stubLen, by + offset), QPointF(bx, by + offset));
+          }
         }
       }
     }
@@ -1011,10 +1103,10 @@ class ScoreCanvas : public QAbstractScrollArea {
     }
   }
 
-  // A "3" BRACKET OVER A TRIPLET GROUP. The engraver already marks each affected note (`triplet`), and the
-  // beam grouping already joins them; without the numeral the reader cannot tell a triplet from a plain
-  // subdivision. Three adjacent same-value notes of one voice are one triplet; a broken/incomplete run is not
-  // labelled rather than labelled wrongly.
+  // A "3" BRACKET OVER A TRIPLET GROUP.
+  // In standard music engraving:
+  // When triplet notes are beamed together, the beam itself serves as the grouping bracket; the bold numeral "3"
+  // is placed directly on the beam side. When unbeamed, a neat bracket with centered "3" is placed near the stems.
   void drawTriplets(QPainter& p, const ScoreStaff& staff) {
     const double space = layout_.pixelsPerSpace;
     // one entry per chord position
@@ -1046,22 +1138,47 @@ class ScoreCanvas : public QAbstractScrollArea {
     }
     flush();
     for (const auto& group : runs) {
-      if (group.size() != 3) continue;  // only a complete triplet gets a numeral
+      if (group.size() < 2) continue;
       const ScoreNote& first = *group.front();
       const ScoreNote& last = *group.back();
-      double top = staff.topY - space;
-      for (const ScoreNote* note : group) top = std::min(top, note->y - 2.2 * space);
-      top = std::max(top, staff.topY - 4.0 * space);
-      const double x1 = first.x - 0.6 * space;
-      const double x2 = last.x + 0.6 * space;
-      p.setPen(QPen(theme_.textDim, 1.0));
-      p.drawLine(QPointF(x1, top), QPointF(x2, top));
-      p.drawLine(QPointF(x1, top), QPointF(x1, top + 0.6 * space));
-      p.drawLine(QPointF(x2, top), QPointF(x2, top + 0.6 * space));
-      p.setFont(theme_.uiFont(-2, true));
+      const double midX = (first.x + last.x) / 2.0;
+      const bool isBeamed = (first.beamGroup >= 0 && first.beamGroup == last.beamGroup);
+      p.setFont(theme_.uiFont(-1, true));
       p.setPen(theme_.textPrimary);
-      p.drawText(QRectF((x1 + x2) / 2.0 - 8.0, top - 13.0, 16.0, 12.0), Qt::AlignCenter,
-                 QStringLiteral("3"));
+
+      if (isBeamed) {
+        // When beamed together, standard notation places the numeral "3" directly on the beam side:
+        if (first.stem > 0) {
+          // Stems up -> beam is above the notes:
+          const double beamY = std::min(first.y, last.y) - 3.5 * space;
+          p.drawText(QRectF(midX - 8.0, beamY - 12.0, 16.0, 11.0), Qt::AlignCenter, QStringLiteral("3"));
+        } else {
+          // Stems down -> beam is below the notes:
+          const double beamY = std::max(first.y, last.y) + 3.5 * space;
+          p.drawText(QRectF(midX - 8.0, beamY + 3.0, 16.0, 11.0), Qt::AlignCenter, QStringLiteral("3"));
+        }
+      } else {
+        // Unbeamed -> draw a clean, neat bracket on the stem side:
+        if (first.stem > 0) {
+          const double bracketY = std::min(first.y, last.y) - 4.0 * space;
+          p.setPen(QPen(theme_.textDim, 1.0));
+          p.drawLine(QPointF(first.x - 4.0, bracketY + 3.0), QPointF(first.x - 4.0, bracketY));
+          p.drawLine(QPointF(first.x - 4.0, bracketY), QPointF(midX - 7.0, bracketY));
+          p.drawLine(QPointF(midX + 7.0, bracketY), QPointF(last.x + 4.0, bracketY));
+          p.drawLine(QPointF(last.x + 4.0, bracketY), QPointF(last.x + 4.0, bracketY + 3.0));
+          p.setPen(theme_.textPrimary);
+          p.drawText(QRectF(midX - 7.0, bracketY - 6.0, 14.0, 12.0), Qt::AlignCenter, QStringLiteral("3"));
+        } else {
+          const double bracketY = std::max(first.y, last.y) + 4.0 * space;
+          p.setPen(QPen(theme_.textDim, 1.0));
+          p.drawLine(QPointF(first.x - 4.0, bracketY - 3.0), QPointF(first.x - 4.0, bracketY));
+          p.drawLine(QPointF(first.x - 4.0, bracketY), QPointF(midX - 7.0, bracketY));
+          p.drawLine(QPointF(midX + 7.0, bracketY), QPointF(last.x + 4.0, bracketY));
+          p.drawLine(QPointF(last.x + 4.0, bracketY), QPointF(last.x + 4.0, bracketY - 3.0));
+          p.setPen(theme_.textPrimary);
+          p.drawText(QRectF(midX - 7.0, bracketY - 6.0, 14.0, 12.0), Qt::AlignCenter, QStringLiteral("3"));
+        }
+      }
     }
   }
 
@@ -1280,6 +1397,8 @@ class ScoreCanvas : public QAbstractScrollArea {
   std::vector<std::string> programNames_;
   int partFilter_ = -1;
   bool autoKey_ = false;
+  bool showInstrumentChanges_ = false;
+  int rhythmResolution_ = 4;
   int followedSystem_ = -1;
   std::int32_t playheadMusicTick_ = 0;
   std::int32_t playheadModelTick_ = 0;
@@ -1335,9 +1454,50 @@ ScoreView::ScoreView(const Theme& theme, QWidget* parent) : QWidget(parent), the
   key_->setObjectName(QStringLiteral("scoreKey"));
   key_->addItem(QString(), 0);
   key_->addItem(QString(), 1);
-  effects_ = new QCheckBox(bar);
-  effects_->setObjectName(QStringLiteral("scoreEffects"));
-  effects_->setChecked(true);
+  densityLabel_ = new QLabel(bar);
+  densityLabel_->setObjectName(QStringLiteral("scoreDensityLabel"));
+  density_ = new QComboBox(bar);
+  density_->setObjectName(QStringLiteral("scoreDensity"));
+  density_->addItem(QString(), 5.0);   // Compact (shows more notes/measures)
+  density_->addItem(QString(), 7.0);   // Normal (balanced)
+  density_->addItem(QString(), 9.5);   // Spacious
+  density_->setCurrentIndex(1);
+  // THE RESOLUTION CONTROL (Cakewalk-style rhythm division / speed multiplier):
+  // For songs (e.g. ActRaiser N-SPC) sequenced with slow tempo and double note values, 1/8 halves the durations
+  // so the notes fit cleanly inside standard bars.
+  resolutionLabel_ = new QLabel(bar);
+  resolutionLabel_->setObjectName(QStringLiteral("scoreResolutionLabel"));
+  resolution_ = new QComboBox(bar);
+  resolution_->setObjectName(QStringLiteral("scoreResolution"));
+  resolution_->addItem(QString(), 4);   // 1/4 default (1x)
+  resolution_->addItem(QString(), 8);   // 1/8 (2x speed, half note duration)
+  resolution_->addItem(QString(), 16);  // 1/16 (4x speed)
+  resolution_->addItem(QString(), 32);  // 1/32 (8x speed)
+  resolution_->addItem(QString(), 2);   // 1/2 (0.5x speed, double duration)
+  resolution_->addItem(QString(), 1);   // 1/1 (0.25x speed)
+  resolution_->setCurrentIndex(0);
+
+  // TOGGLE BUTTONS styled identically to TrackerView (highlighted with accent when on, unhighlighted when off):
+  const auto applyToggleButtonStyle = [](QToolButton* btn, const Theme& theme) {
+    btn->setCheckable(true);
+    btn->setFont(theme.uiFont(-2, true));
+    btn->setStyleSheet(QStringLiteral(
+        "QToolButton { background: %1; color: %2; border: 1px solid %3; border-radius: 2px; padding: 2px 8px; font-weight: bold; }"
+        "QToolButton:checked { background: %4; color: %5; border: 1px solid %4; }")
+        .arg(theme.controlBg.name(), theme.textPrimary.name(), theme.border.name(), theme.accent.name(),
+             theme.textOnAccent.name()));
+  };
+
+  effectsBtn_ = new QToolButton(bar);
+  effectsBtn_->setObjectName(QStringLiteral("scoreEffects"));
+  applyToggleButtonStyle(effectsBtn_, theme_);
+  effectsBtn_->setChecked(true);
+
+  instChangesBtn_ = new QToolButton(bar);
+  instChangesBtn_->setObjectName(QStringLiteral("scoreInstChanges"));
+  applyToggleButtonStyle(instChangesBtn_, theme_);
+  instChangesBtn_->setChecked(false);  // Off by default to keep the staff unmuddied
+
   zoomOut_ = new QToolButton(bar);
   zoomOut_->setText(QStringLiteral("-"));
   zoomIn_ = new QToolButton(bar);
@@ -1356,8 +1516,16 @@ ScoreView::ScoreView(const Theme& theme, QWidget* parent) : QWidget(parent), the
   row->addSpacing(metrics::kPadSmall);
   row->addWidget(keyLabel_);
   row->addWidget(key_);
+  row->addSpacing(metrics::kPadSmall);
+  row->addWidget(densityLabel_);
+  row->addWidget(density_);
+  row->addSpacing(metrics::kPadSmall);
+  row->addWidget(resolutionLabel_);
+  row->addWidget(resolution_);
   row->addSpacing(metrics::kPad);
-  row->addWidget(effects_);
+  row->addWidget(effectsBtn_);
+  row->addSpacing(metrics::kPadSmall);
+  row->addWidget(instChangesBtn_);
   row->addStretch(1);
   row->addWidget(zoomOut_);
   row->addWidget(zoomIn_);
@@ -1398,10 +1566,23 @@ ScoreView::ScoreView(const Theme& theme, QWidget* parent) : QWidget(parent), the
   connect(key_, &QComboBox::currentIndexChanged, this, [this](int index) {
     canvas_->setAutoKey(index == 1);
   });
-  connect(effects_, &QCheckBox::toggled, this, [this](bool on) { canvas_->setShowEffects(on); });
-  connect(zoomOut_, &QToolButton::clicked, this, [this]() { canvas_->zoomBy(1.0 / 1.12); });
-  connect(zoomIn_, &QToolButton::clicked, this, [this]() { canvas_->zoomBy(1.12); });
-  connect(fit_, &QToolButton::clicked, this, [this]() { canvas_->setZoom(7.0); });
+  connect(density_, &QComboBox::currentIndexChanged, this, [this](int) {
+    canvas_->setZoom(density_->currentData().toDouble());
+  });
+  connect(resolution_, &QComboBox::currentIndexChanged, this, [this](int) {
+    canvas_->setRhythmResolution(resolution_->currentData().toInt());
+  });
+  connect(effectsBtn_, &QToolButton::toggled, this, [this](bool on) { canvas_->setShowEffects(on); });
+  connect(instChangesBtn_, &QToolButton::toggled, this,
+          [this](bool on) { canvas_->setShowInstrumentChanges(on); });
+  connect(zoomOut_, &QToolButton::clicked, this, [this]() { canvas_->zoomBy(1.0 / 1.15); });
+  connect(zoomIn_, &QToolButton::clicked, this, [this]() { canvas_->zoomBy(1.15); });
+  connect(fit_, &QToolButton::clicked, this, [this]() {
+    density_->blockSignals(true);
+    density_->setCurrentIndex(1);
+    density_->blockSignals(false);
+    canvas_->setZoom(7.0);
+  });
   retranslate();
 }
 
@@ -1442,8 +1623,30 @@ void ScoreView::setKeyForCheck(int keyMode) {
   key_->setCurrentIndex(std::clamp(keyMode, 0, 1));
 }
 
+void ScoreView::setDensityForCheck(int density) {
+  if (density_ != nullptr) density_->setCurrentIndex(std::clamp(density, 0, 2));
+}
+
+void ScoreView::setResolutionForCheck(int resolution) {
+  if (resolution_ != nullptr) {
+    const int idx = resolution_->findData(resolution);
+    if (idx >= 0) resolution_->setCurrentIndex(idx);
+  }
+}
+
 void ScoreView::setTheme(const Theme& theme) {
   theme_ = theme;
+  const auto applyToggleButtonStyle = [](QToolButton* btn, const Theme& th) {
+    if (btn == nullptr) return;
+    btn->setFont(th.uiFont(-2, true));
+    btn->setStyleSheet(QStringLiteral(
+        "QToolButton { background: %1; color: %2; border: 1px solid %3; border-radius: 2px; padding: 2px 8px; font-weight: bold; }"
+        "QToolButton:checked { background: %4; color: %5; border: 1px solid %4; }")
+        .arg(th.controlBg.name(), th.textPrimary.name(), th.border.name(), th.accent.name(),
+             th.textOnAccent.name()));
+  };
+  applyToggleButtonStyle(effectsBtn_, theme_);
+  applyToggleButtonStyle(instChangesBtn_, theme_);
   canvas_->setTheme(theme);
 }
 
@@ -1463,11 +1666,32 @@ void ScoreView::retranslate() {
   keyLabel_->setText(qword("score.key"));
   key_->setItemText(0, qword("score.key.none"));
   key_->setItemText(1, qword("score.key.auto"));
-  effects_->setText(qword("score.effects"));
+  densityLabel_->setText(qword("score.density"));
+  density_->setItemText(0, qword("score.density.compact"));
+  density_->setItemText(1, qword("score.density.normal"));
+  density_->setItemText(2, qword("score.density.spacious"));
+  resolutionLabel_->setText(qword("score.resolution"));
+  resolution_->setItemText(0, qword("score.resolution.1_4"));
+  resolution_->setItemText(1, qword("score.resolution.1_8"));
+  resolution_->setItemText(2, qword("score.resolution.1_16"));
+  resolution_->setItemText(3, qword("score.resolution.1_32"));
+  resolution_->setItemText(4, qword("score.resolution.1_2"));
+  resolution_->setItemText(5, qword("score.resolution.1_1"));
+  effectsBtn_->setText(qword("score.effects"));
+  effectsBtn_->setToolTip(qword("score.effects.hint"));
+  instChangesBtn_->setText(qword("score.inst_changes"));
+  instChangesBtn_->setToolTip(qword("score.inst_changes.hint"));
   zoomOut_->setToolTip(qword("score.zoom.out"));
   zoomIn_->setToolTip(qword("score.zoom.in"));
   fit_->setToolTip(qword("score.zoom.fit"));
-  effects_->setToolTip(qword("score.effects.hint"));
+}
+
+void ScoreView::setEffectsForCheck(bool on) {
+  if (effectsBtn_ != nullptr) effectsBtn_->setChecked(on);
+}
+
+void ScoreView::setInstChangesForCheck(bool on) {
+  if (instChangesBtn_ != nullptr) instChangesBtn_->setChecked(on);
 }
 
 int ScoreView::chosenPartFilter() const {
