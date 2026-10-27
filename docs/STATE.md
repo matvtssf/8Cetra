@@ -2579,3 +2579,12 @@ an unrelated value; such slides fall back to the smooth additive 0xA4 model. ct_
 annotated Quiet Beach bend has a real origin/target. Frog's Theme's bends were measured as alternating -2/+2
 semitones every 12 ticks and their targets are inside the register, so the exact wrapping gesture still needs the
 song/gesture from the user.
+
+Package (2026-10-27, after the Quiet Beach ADSR, E8 delayed-start and bend-wrap hardening commits):
+`dist\8Cetra-0899eb6-win64.zip`, 41 files, sha256
+`6167A85E988B509201E84F83A44922C7EB5FCB75433FF838031E5CDD6A7FD6B4`, built from a clean worktree at
+`0899eb6` WITHOUT junctions (its CTSNES fixture and `scratch/ct/samples` audition BRR were COPIED in, per AGENTS
+section 12), where `ct_snes` is **535 checks / 0 failures**. Promoted to `dist\8Cetra`; the promoted exe resolves
+261/261 ui strings, opens ROM song 41 (`snes-song: 41 imported`), and its renders show Boss Battle 1 at full level
+from 0.0 s (the E8 fix) and Quiet Beach with the shaped ADSR. Targeted ctest on the shared tree
+(`ct_snes|adsr_sounding_note|sntp_iso|streamed_samples|snes_echo|snes_auto_bank`): 6/6 passed.
