@@ -3,6 +3,7 @@
 #include "akseq/play/player.h"
 
 #include <algorithm>
+#include <cstdlib>
 #include <functional>
 #include <cmath>
 #include <cstdint>
@@ -1502,6 +1503,40 @@ Player::Player(const Sequence& sequence, const PlayerOptions& options) {
   // encoded its negation, so a monophonic line whose off coincided with the next on went silent from
   // that point on. Found by a synthetic sequence: the level was fine for three tenths of a second and
   // then zero, which reads like a fade bug and is not one.
+  // ---- THE SOURCE DRIVER'S PER-NOTE VOLUME ENVELOPE (FF4's 0xDC) --------------------------------
+  //
+  // One entry per note whose 0xDC program ends in a decay (the driver's stepper clears ADSR1 at the
+  // program's final 0x00, so the voice decays on its GAIN byte while the gate is open - docs/27, driver
+  // `$11F7` in the everything8215/ff4 disassembly). It arrives as MODEL data rather than stream bytes
+  // because a same-tick control event before a note makes the AKAO encoder push that note forward
+  // (measured: Main Theme track 5 note 26 landed 45 ticks late; `ff4_spc_export` guards that invariant).
+  //
+  // Each entry becomes the same run of instant Volume cues an explicit 0xA9 produces, which the render
+  // already applies to a SOUNDING voice. The first cue restores the program's first level on the note's own
+  // tick: expression is not a state a key-on resets, so without it the previous note's decay would silence
+  // this one. The decay itself is exponential in the hardware; this run is linear over the note's span to
+  // the level the exponential has actually reached at its end, which is what the ear keys on.
+  for (const auto& decay : sequence.driverExpressionDecays) {
+    const int decayTrack = static_cast<int>(decay.track);
+    if (decayTrack < 0 || static_cast<std::size_t>(decayTrack) >= trackCount) continue;
+    const int start = static_cast<int>(decay.from);
+    const int target = static_cast<int>(decay.to);
+    const int length = std::max<int>(1, static_cast<int>(decay.length));
+    const std::uint8_t trackId = static_cast<std::uint8_t>(decayTrack);
+    const std::size_t trackIndex = static_cast<std::size_t>(decayTrack);
+    expressionOfTrack[trackIndex] = start;
+    cues_.push_back(Cue{frameOf(decay.tick), CueKind::Volume, trackId,
+                        volumeOfTrack[trackIndex], start});
+    const int steps = std::clamp(length, 1, 64);
+    for (int step = 1; step <= steps; ++step) {
+      const int value = start + (target - start) * step / steps;
+      const std::int32_t tick = decay.tick + (length * step) / steps;
+      cues_.push_back(Cue{frameOf(tick), CueKind::Volume, trackId,
+                          volumeOfTrack[trackIndex], value});
+    }
+    expressionOfTrack[trackIndex] = target;
+  }
+
   std::stable_sort(cues_.begin(), cues_.end(), [](const Cue& a, const Cue& b) {
     if (a.frame != b.frame) return a.frame < b.frame;
     if (a.track != b.track) return a.track < b.track;

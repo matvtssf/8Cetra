@@ -23,6 +23,7 @@
 
 #include "akseq/chip/spu_reverb.h"
 #include "akseq/chip/snes_echo.h"
+#include "akseq/chip/snes_gain.h"  // THE S-DSP GAIN DECAY LAW (the 0xDC end decay)
 #include "akseq/chip/snes_noise.h"  // the S-DSP NCK <-> model NoiseClock encoding (docs/128)
 
 #include <algorithm>
@@ -613,6 +614,13 @@ struct TrackWalk {
   // The driver's delay countdown: operand 1 + 1 (`$0E5F: INC A`). The ramp starts that many ticks after
   // the key-on, and the note's head is chosen to land on it.
   int slideDelay = 0;
+  // THE 0xDC PROGRAM LATCHED FOR THE PER-NOTE DECAY, and the GAIN byte it decays on (`0xDD` -> `$02E1+X`;
+  // the driver's boot default is `$B1` = rate 17). The verdict is recorded as MODEL DATA
+  // (`Sequence::driverExpressionDecays`), never as stream bytes - see that field's comment for the measured
+  // encoder shift that decided it.
+  std::vector<std::uint8_t> envelopeProgram;
+  bool hasEnvelopeProgram = false;
+  int gainRate = 17;
   std::uint8_t slideLength = 0;
   std::int8_t slideSemitones = 0;
   int level = 0;
@@ -631,6 +639,8 @@ struct DropTally {
 };
 
 constexpr int kAramAddressLimit = 0x10000;
+// THE PER-VOICE GAIN BYTE (`$02E1+X`, stride 2): the byte a 0xDC program's end decays on.
+constexpr std::size_t kFf4VoiceGainAram = 0x02E1;
 
 // The decoder/converter for one ARAM image.
 // Defined below, beside the tables they read ("FF4's 0xDC VOLUME-ENVELOPE PROGRAMS", docs/27). Declared
@@ -726,6 +736,10 @@ class SongDecoder {
   [[nodiscard]] const std::vector<ReverbTransition>& reverbTransitions() const {
     return reverbTransitions_;
   }
+  [[nodiscard]] const std::vector<akseq::codec::akao::Sequence::DriverExpressionDecay>&
+  expressionDecays() const {
+    return expressionDecays_;
+  }
 
  private:
   void tally(std::map<int, DropTally>& into, int opcode, const std::string& reason) {
@@ -756,6 +770,13 @@ class SongDecoder {
   std::int32_t emitLengthSpan(TrackWalk& walk, int ticks, Category category);
   // THE SLIDE A NOTE OWES while `0xD6 PitchSlideOn` is armed, written AFTER the note's own key-on.
   void emitArmedPitchSlide(TrackWalk& walk, std::int32_t noteTick);
+  // RECORDS (not emits) the 0xDC program this note re-arms: one `Sequence::DriverExpressionDecay` per
+  // note, with the end level the GAIN exponential reaches inside the note's own span. Model data only -
+  // the byte stream is untouched, which is what keeps `ff4_spc_export`'s note-for-note comparison true.
+  void recordNoteEnvelope(TrackWalk& walk, std::int32_t noteTick, int soundingTicks);
+  // The nearest expression level any of the driver's own envelope programs contains (0 excluded). A decay
+  // target outside this vocabulary would be a number the cartridge never wrote.
+  [[nodiscard]] int snapToProgramLevel(int level);
   void convertCommand(TrackWalk& walk, std::uint8_t opcode,
                       const std::array<std::uint8_t, 3>& args);
   void pushFf7(TrackWalk& walk, std::uint8_t opcode, Category category, const char* mnemonic,
@@ -790,6 +811,8 @@ class SongDecoder {
   // Every `0xEA`/`0xEB` seen, in walk order (so NOT sorted by tick: tracks are walked one after
   // another). `reverbUnionEvents()` sorts them before sweeping.
   std::vector<ReverbTransition> reverbTransitions_;
+  std::vector<akseq::codec::akao::Sequence::DriverExpressionDecay> expressionDecays_;
+  std::vector<std::uint8_t> envelopeLevels_;
   // Note keys the FF7 key space could not hold, counted in `emitNote` and reported once. See the line
   // there: a clamped key is a partially applied transpose, and it used to be silent.
   std::size_t clampedNoteKeys_ = 0;
@@ -914,6 +937,65 @@ void SongDecoder::emitArmedPitchSlide(TrackWalk& walk, std::int32_t noteTick) {
                                         static_cast<std::uint8_t>(walk.slideSemitones)};
   pushFf7(walk, 0xA4, Category::Control, "PitchSlide", noteTick, raw);
   ++slidesLanded_;
+}
+
+void SongDecoder::recordNoteEnvelope(TrackWalk& walk, std::int32_t noteTick, int soundingTicks) {
+  if (walk.ff7 == nullptr || !walk.hasEnvelopeProgram || walk.envelopeProgram.empty()) return;
+  // THE PROGRAM'S FIRST LEVEL is what the note starts at (the stepper's first read).
+  const auto levelToExpression = [](std::uint8_t level) {
+    return static_cast<std::uint8_t>((level >> 1) & 0x7F);
+  };
+  const int startLevel = static_cast<int>(levelToExpression(walk.envelopeProgram.front()));
+  // THE END: at the program's final 0x00 the driver clears ADSR1 (`$11F7`) and the voice decays on its GAIN
+  // byte while the gate is still open. `chip::snes::gainDecayToSilenceMs` is that byte's measured -60 dB
+  // time, so the time constant is decayMs/1000/ln(1000); over a note SHORTER than the decay the voice only
+  // droops, and the level it has reached is what gets recorded. Fight 2's rates 3 and 13 (70 s and 7 s)
+  // droop a percent or two over a note - the cartridge's hold; the Prelude's harps at rate 19 (0.32 s)
+  // reach about 59%, a real pluck. Rate 0 is a HOLD and records nothing.
+  const unsigned rate = static_cast<unsigned>(walk.gainRate & 0x1F);
+  const double decayMs = chip::snes::gainDecayToSilenceMs(rate);
+  if (!std::isfinite(decayMs) || decayMs <= 0.0) return;
+  const double secondsPerTick = 60.0 / (std::max(currentBpm_, 1.0) * static_cast<double>(kPpqn));
+  const double tauSeconds = decayMs / 1000.0 / std::log(1000.0);
+  const double span = static_cast<double>(std::clamp(soundingTicks, 1, 255));
+  const double endLevel = static_cast<double>(startLevel) * std::exp(-(span * secondsPerTick) / tauSeconds);
+  const int target = snapToProgramLevel(static_cast<int>(std::llround(endLevel)));
+  // BELOW ONE EXPRESSION STEP OF DROOP (or unrepresentable): a hold, and the model says so by recording
+  // nothing - exactly the "no decay" answer a rate-0 hold gets above.
+  if (target <= 0 || target >= startLevel) return;
+  akseq::codec::akao::Sequence::DriverExpressionDecay decay;
+  decay.tick = noteTick;
+  decay.track = static_cast<std::uint8_t>(walk.track != nullptr ? walk.track->index : 0);
+  decay.from = static_cast<std::uint8_t>(startLevel);
+  decay.to = static_cast<std::uint8_t>(target);
+  decay.length = static_cast<std::uint16_t>(std::clamp(soundingTicks, 1, 255));
+  expressionDecays_.push_back(decay);
+}
+
+int SongDecoder::snapToProgramLevel(int level) {
+  if (envelopeLevels_.empty()) {
+    std::set<std::uint8_t> levels;
+    for (int preset = 0; preset < 20; ++preset) {
+      const std::span<const std::uint8_t> program =
+          ff4EnvelopeProgram(rom_, std::span<const std::uint8_t>(aram_, kAramSize),
+                             static_cast<std::uint8_t>(preset));
+      for (const std::uint8_t byte : program) {
+        levels.insert(static_cast<std::uint8_t>((byte >> 1) & 0x7F));
+      }
+    }
+    levels.erase(0);
+    envelopeLevels_.assign(levels.begin(), levels.end());
+  }
+  int best = -1;
+  int bestDistance = 128;
+  for (const std::uint8_t candidate : envelopeLevels_) {
+    const int distance = std::abs(static_cast<int>(candidate) - level);
+    if (distance < bestDistance) {
+      bestDistance = distance;
+      best = static_cast<int>(candidate);
+    }
+  }
+  return best;
 }
 
 std::int32_t SongDecoder::emitLengthSpan(TrackWalk& walk, int ticks, Category category) {
@@ -1222,6 +1304,10 @@ void SongDecoder::convertCommand(TrackWalk& walk, std::uint8_t opcode,
                   std::to_string(static_cast<int>(args[0])));
         break;
       }
+      // LATCHED FOR THE PER-NOTE DECAY (`Sequence::driverExpressionDecays`); the block below keeps its
+      // existing one-shot emission, unchanged.
+      walk.envelopeProgram.assign(program.begin(), program.end());
+      walk.hasEnvelopeProgram = true;
       const auto levelToExpression = [](std::uint8_t level) {
         return static_cast<std::uint8_t>((level >> 1) & 0x7F);
       };
@@ -1294,6 +1380,7 @@ void SongDecoder::convertCommand(TrackWalk& walk, std::uint8_t opcode,
       break;
     case 0xDD: {
       const std::uint8_t gainRate = static_cast<std::uint8_t>(args[0] & 0x1Fu);
+      walk.gainRate = gainRate;
       // In FF4, the GAIN envelope is the musical envelope that shapes the note while held. Sony's
       // architecture maps long musical decay to the Sustain Rate (SR) with 7-bit resolution and exponential
       // decreasing mode, while bypassing the short 4-bit Decay segment (SL = 15). The shape and every operand
@@ -1480,6 +1567,15 @@ void SongDecoder::walkTrack(int trackIndex, std::uint16_t start, Ff4Track& track
   std::fill(executedTick7_.begin(), executedTick7_.end(), 0);
   std::fill(executedIndex_.begin(), executedIndex_.end(), 0);
 
+  // THE VOICE'S GAIN BYTE AS THE SNAPSHOT HOLDS IT (`$02E1+X`, stride 2; `$0C6A` writes the DSP register
+  // from it at every key-on). Fight 2 sets `$DD 00` on every track - rate 0 is a HOLD - and its snapshot
+  // bytes are A3 A3 A0 A0 AD A0 A0 AD, so starting from the boot rate 17 would decay notes the cartridge
+  // holds. The snapshot is the truth here.
+  if (build != nullptr &&
+      kFf4VoiceGainAram + 2 * static_cast<std::size_t>(trackIndex) < static_cast<std::size_t>(kAramSize)) {
+    walk.gainRate = static_cast<int>(aram_[kFf4VoiceGainAram + 2 * static_cast<std::size_t>(trackIndex)] & 0x1Fu);
+  }
+
   std::uint16_t cur = start;
   for (int step = 0; step < kMaxWalkSteps; ++step) {
     if (track.events.size() >= kMaxEventsPerTrack) {
@@ -1548,6 +1644,10 @@ void SongDecoder::walkTrack(int trackIndex, std::uint16_t start, Ff4Track& track
           } else {
             walk.tick7 += emitNote(walk, keyOut, length, Category::Note);
           }
+          // THE 0xDC PROGRAM THIS NOTE RE-ARMS, recorded as MODEL data at the note's own tick. The note's
+          // sounding span (length - 2, docs/24 section 3) is the span the decay runs in.
+          recordNoteEnvelope(walk, static_cast<std::int32_t>(walk.tick7) -
+                                       static_cast<std::int32_t>(length), length > 2 ? length - 2 : 1);
         }
       } else if (noteIndex == kFf4TieIndex) {
         if (!track.notes.empty()) track.notes.back().duration += sounding;
@@ -2023,6 +2123,7 @@ Result<Ff4Song> decodeAram(std::span<const std::uint8_t> aram, const SnesConvert
   if (sequenceOut == nullptr) return ok(std::move(song));
 
   Sequence seq;
+  seq.driverExpressionDecays = decoder.expressionDecays();
   seq.ppqn = kPpqn;
   seq.id = sequenceId;
   // WHICH PRESET. `options.reverbType` used to be written straight through, and the shell passed 7 -

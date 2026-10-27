@@ -297,6 +297,32 @@ struct Sequence {
   // instead of gliding by a semitone ratio. Empty for every AKAO/PSX/NES source, so every existing path is
   // untouched. See `DriverPitchSlide` above.
   std::vector<DriverPitchSlide> driverPitchSlides;
+  // ---- THE SOURCE DRIVER'S PER-NOTE VOLUME ENVELOPE, WHEN IT HAS ONE (FF4's 0xDC) -------------------
+  //
+  // FF4's 0xDC points a voice at a program of volume LEVELS (`$1D00` -> `$F900+`); the driver's key-on path
+  // re-arms that program at EVERY note (`$0C3C`), and when the stepper reads the program's final 0x00 it
+  // clears ADSR1 (`$11F7`) so the voice decays on its GAIN byte while the gate is still open. Songs
+  // programmed `FF 00` - one flat step, then that end - therefore PLUCK on the cartridge and hold full
+  // volume in a model that ignores it (Fight 2's "note that is sustaining when it should be cut quickly";
+  // the Prelude's harps "louder than the original").
+  //
+  // IT IS MODEL DATA RATHER THAN STREAM BYTES for one measured reason: a same-tick control event placed
+  // before a note makes the AKAO encoder's cursor correction push that note forward (Main Theme track 5
+  // note 26 landed 45 ticks late, which `ff4_spc_export` caught), and the decay needs an event on every
+  // note. The Player turns each entry into the same run of instant Volume cues an explicit 0xA9 produces,
+  // which it already applies to a SOUNDING voice, so the shape is audible without touching the byte stream
+  // `ff4_spc_export` verifies note for note.
+  //
+  // THE .spc EXPORTER IGNORES THIS ON PURPOSE: an exported FF4 container runs the CARTRIDGE'S OWN DRIVER,
+  // whose $DC program performs this decay natively - writing it again would double the shape.
+  struct DriverExpressionDecay {
+    std::int32_t tick = 0;    // the note's own tick
+    std::uint8_t track = 0;
+    std::uint8_t from = 127;  // the program's first level, in the AKAO Expression scale (0..127)
+    std::uint8_t to = 127;    // what the GAIN exponential has reached at the note's end
+    std::uint16_t length = 0; // the note's sounding span, in ticks
+  };
+  std::vector<DriverExpressionDecay> driverExpressionDecays;
   // ---- THE SOURCE'S EFFECT PLAYER APPLIES THE FIRST STEP OF A SLIDE AT KEY-ON ----
   //
   // True only for models decoded from Chrono Trigger's RESIDENT SOUND-EFFECT bank (ctDecodeRomSoundEffect);

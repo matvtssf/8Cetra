@@ -18,6 +18,7 @@
 
 #include "akseq/chip/spu_adpcm.h"
 #include "akseq/chip/spu_adsr.h"
+#include "akseq/chip/snes_gain.h"
 // THE FF5 BANK READS THE CARTRIDGE THROUGH THE SNES CODEC, which is the layer that knows the ROM's layout.
 // `play` depending on `codec` is the direction the FF4 bank already takes.
 #include "akseq/codec/snes/akao_snes_v3_convert.h"
@@ -1713,15 +1714,9 @@ constexpr std::array<std::uint16_t, 32> kSdspGainPeriodSamples = {
     64,   48,   40,   32,   24,   20,  16,  12,  10,  8,   6,   5,   4,   3,   2,  1};
 
 double ff4GainDecayToSilenceMs(unsigned gainRate) noexcept {
-  const unsigned rate = std::min<unsigned>(
-      gainRate, static_cast<unsigned>(kSdspGainPeriodSamples.size()) - 1u);
-  // Rate 0 is a HOLD, not a very slow decay: the envelope never leaves its level. Reported as infinity so
-  // an argmin over it cannot silently pick a field by tie-break; the caller decides what "as close to a
-  // hold as the PSX can get" means, and the slowest decay field is the only honest answer.
-  if (rate == 0) return std::numeric_limits<double>::infinity();
-  const double tauSeconds =
-      256.0 * static_cast<double>(kSdspGainPeriodSamples[rate]) / 32000.0;  // 32 kHz, the S-DSP clock
-  return 1000.0 * tauSeconds * std::log(1000.0);
+  // THE LAW IS THE CHIP'S (chip/snes_gain.h): the FF4 codec records the 0xDC program's end decay from it,
+  // and a codec must not depend on the bank layer. Unchanged numbers; this spelling stays for the tests.
+  return chip::snes::gainDecayToSilenceMs(gainRate);
 }
 
 // THE SAME MEASUREMENT FOR A PSX DECAY FIELD (0..15), which is what `0xB0`'s low nibble carries and what

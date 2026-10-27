@@ -40,6 +40,7 @@
 #include "akseq/codec/snes/akao_snes_v3.h"  // probeSd2Spc/probeFf5Spc: the dispatch gates section [6] pins
 #include "akseq/codec/snes/snes_spc.h"
 #include "akseq/play/akao_bank.h"
+#include "akseq/play/player.h"
 
 #include <algorithm>
 #include <cstdint>
@@ -1001,6 +1002,100 @@ int main(int argc, char** argv) {
                     std::to_string(spcDecoded.value.tracks.size()) + " vs " +
                     std::to_string(romDecoded.value.tracks.size()) + ")");
         }
+      }
+    }
+  }
+
+  // ===========================================================================
+  // [9] THE 0xDC PROGRAM'S END DECAY IS RECORDED AS MODEL DATA
+  // ===========================================================================
+  //
+  // The user's two reports: Fight 2 "has a note that is sustaining when it should be cut quickly", and The
+  // Prelude's harps are "louder in our app than in the original". Both songs program their tracks with
+  // `FF 00` - one flat volume step, then the driver's stepper reads the terminating 0x00 and CLEARS ADSR1
+  // (`$11F7` in the everything8215/ff4 disassembly), decaying the voice on its `$DD` GAIN byte. The decay
+  // is recorded as `Sequence::driverExpressionDecays` MODEL data, one entry per note, because a same-tick
+  // control event in the STREAM makes the AKAO encoder push notes forward (measured: Main Theme track 5
+  // note 26, +45 ticks) - and ff4_spc_export's note-for-note comparison must stay exact.
+  std::printf("\n=== [9] the 0xDC end decay (model data) ===\n");
+  for (const char* name : {"13 Fight 2.spc", "01 The Prelude.spc"}) {
+    const std::filesystem::path path = std::filesystem::path(kFf4Dir) / name;
+    std::vector<std::uint8_t> bytes = readAll(path.string());
+    if (bytes.empty()) continue;
+    snes::SnesConvertOptions options;
+    options.replaceSoundbank = true;
+    const auto decoded = snes::decodeSpcToFf7(bytes, options);
+    check(decoded.ok(), std::string(name) + ": decodes");
+    if (!decoded.ok()) continue;
+    std::size_t notes = 0;
+    for (const auto& track : decoded.value.tracks) {
+      for (const auto& e : track.events) {
+        if (e.category == akseq::codec::akao::Category::Note) ++notes;
+      }
+    }
+    std::size_t deep = 0;
+    int shallowest = 127;
+    for (const auto& decay : decoded.value.driverExpressionDecays) {
+      if (decay.to * 100 < decay.from * 80) ++deep;  // a droop past 20% is the audible pluck
+      shallowest = std::min<int>(shallowest, static_cast<int>(decay.to));
+      check(decay.from > decay.to, "a decay entry always decays");
+      check(decay.to != 0, "a decay never reaches zero (an Expression of 0 would silence the track)");
+    }
+    std::printf("  %s: %zu note(s), %zu recorded decay(s), %zu deep, deepest target %d\n", name, notes,
+                decoded.value.driverExpressionDecays.size(), deep, shallowest);
+    check(notes > 0, std::string(name) + ": has notes to shape");
+    check(!decoded.value.driverExpressionDecays.empty(),
+          std::string(name) + ": its notes record the program's end decay");
+    if (std::string(name).find("Prelude") != std::string::npos) {
+      // The Prelude's harp voices run GAIN rate 19 (a 0.32 s time constant): a real pluck inside the gate.
+      check(deep >= notes / 2,
+            std::string(name) + ": the harps droop audibly inside their own gate, as the cartridge does");
+    } else {
+      // Fight 2's GAIN rates are 3 and 13 - 70 s and 7 s time constants - so only its few long notes on a
+      // rate-13 voice may droop at all; every fight note must NOT be cut short.
+      check(deep <= notes / 10,
+            std::string(name) + ": only a small minority droop (its GAIN rates are near-holds)");
+    }
+  }
+
+  // ---- [9b] THE PLAYER TURNS THE RECORDED DECAYS INTO AUDIBLE VOLUME CUES -------------------------
+  //
+  // Model data nobody consumes would pass every check above and change no sound. The Player converts each
+  // entry into the same run of instant Volume cues an explicit 0xA9 produces - at least one restore cue plus
+  // the ramp steps - so the recorded-decay count is a floor for the Volume-cue count on the same song.
+  {
+    const std::filesystem::path path = std::filesystem::path(kFf4Dir) / "01 The Prelude.spc";
+    std::vector<std::uint8_t> bytes = readAll(path.string());
+    if (!bytes.empty()) {
+      snes::SnesConvertOptions options;
+      options.replaceSoundbank = true;
+      const auto decoded = snes::decodeSpcToFf7(bytes, options);
+      if (decoded.ok()) {
+        const std::size_t decays = decoded.value.driverExpressionDecays.size();
+        akseq::play::PlayerOptions playerOptions;
+        playerOptions.sampleRate = 8000;
+        playerOptions.loop = false;
+        akseq::play::Player player(decoded.value, playerOptions);
+        std::vector<std::int16_t> pcm(8000u * 6u * 2u, 0);  // six seconds
+        player.startCueTrace();
+        player.render(pcm.data(), 8000u * 6u);
+        std::vector<akseq::play::Player::CueRecord> recs(4096);
+        std::size_t volumeCues = 0;
+        std::uint64_t next = 0;
+        std::uint64_t skipped = 0;
+        while (true) {
+          const std::size_t n = player.peekCues(next, recs.data(), recs.size(), &next, &skipped);
+          for (std::size_t i = 0; i < n; ++i) {
+            if (std::string(akseq::play::cueKindName(recs[i].kind)) == "Volume") {
+              ++volumeCues;
+            }
+          }
+          if (n < recs.size()) break;
+        }
+        std::printf("  Prelude render: %zu recorded decay(s) became %zu Volume cue(s)\n", decays,
+                    volumeCues);
+        check(volumeCues >= decays,
+              "every recorded decay reaches the render as at least one Volume cue");
       }
     }
   }
