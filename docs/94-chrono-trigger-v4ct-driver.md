@@ -1895,3 +1895,28 @@ The cartridge route applies the same replacement **inside its song section** (be
 - Voice of Lavos does NOT select PROGRAM 7, so its SRCN-7 row keeps the captured sample (asserted); only the
   payload-joined slot-4 animation remains there. FF5/FF6 untouched.
 
+### 6D4.9 Frog's Theme's bend pitches: what was measured, and what is still open (2026-10-27)
+
+The user's parallel report: *"something is happening with the pitch because even Frog's Theme is bending at the
+wrong pitches."* Four independent measurements now say the SPC/ROM route's bend geometry is consistent, so the
+report has NOT been reproduced:
+
+1. **The bank's note pitch equals the driver's slide origin.** For all 34 of Frog's Theme's `$C8` sites, the
+   articulation the program resolves to (bank slot 34, 44.1 kHz stored, unity key from the snapshot's `$1F00`
+   word) gives a PITCH-register value equal to the slide's `p0` within 2 % -- **0 mismatches of 34**. The note a
+   slide bends may sit at the SAME tick and LATER in event order (`$C8` then NOTE), which is the case the earlier
+   check missed.
+2. **The driver positions are the hardware's positions.** 13 of the 14 distinct annotated positions
+   (3850/4080/4320/4578/5138/5768/6112/6474/6860/7700/8640/9156/9700/10276) appear verbatim in a headless-Mesen
+   poll of the real S-DSP's PITCH registers for this snapshot.
+3. **The note fundamentals are equal-tempered.** Solo-track renders: track 0 -6.3 cents, track 7 -13.7 cents
+   (within the tuning-word quantisation); tracks 1-4 measured at 2x because the harmonic-product pick chose the
+   second harmonic of a bright sample, not because they sound an octave high.
+4. **The rendered bend runs down then up as annotated.** Track 1's solo render: F0 ~575-597 Hz (the -2 semitone
+   part of the pair) then 620 -> 705 Hz (+2.2 semitones measured on the up-ramp, against +2.0 annotated).
+
+WHAT A REGISTER POLL CANNOT SETTLE: Mesen resumes a `.spc` snapshot at the captured APU state, i.e. mid-song, so
+its frame stamps do not align with the sequence's tick 0; the pitch VALUES are the oracle, the trajectory timing
+is not. Comparing our rendered trajectory against the hardware's needs either an audio capture of the SPC (the MCP
+fork exposes no audio endpoint) or the user naming the exact note/bar and the pitch the game plays there.
+
