@@ -859,8 +859,12 @@ void SongListPane::updateCatalogInfoRow(int row) {
                                    : QString::fromStdString(rom_.title));
 
   // THE DRIVER AND THE HARDWARE, from the registry the import itself uses, so the column cannot promise
-  // a driver the load will not pick. The catalogue's id wins because an ISO never had a ROM probe.
-  const std::string driverId = !catalog_.driverId.empty() ? catalog_.driverId : romDriverId_;
+  // a driver the load will not pick. The row's own source driver wins when a mixed catalogue states one (the
+  // CT PSX paired list's SFC/SNES rows are cartridge songs, not PlayStation ones); otherwise the catalogue's
+  // id wins because an ISO never had a ROM probe.
+  const std::string driverId = !song.sourceDriverId.empty()
+                                   ? song.sourceDriverId
+                                   : (!catalog_.driverId.empty() ? catalog_.driverId : romDriverId_);
   const auto* driver = driverId.empty() ? nullptr : akseq::config::driverById(driverId);
   if (driver != nullptr) {
     infoRow(Field::Driver).value->setText(QString::fromStdString(akseq::loc::tr(driver->title)));

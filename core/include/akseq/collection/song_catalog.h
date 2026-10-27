@@ -64,6 +64,11 @@ struct CatalogSong {
   // False when the family can OFFER the row but cannot yet reproduce it faithfully; shown, not hidden (the
   // FF5 "a song that opens with a stated caveat is more useful than one that is withheld" rule).
   bool verified = true;
+  // THE ROW'S OWN SOURCE DRIVER when a catalogue MIXES families (the CT PSX paired list: its SFC/SNES rows
+  // come from the embedded cartridge, its PSX rows from the disc). Empty means "use the catalogue's
+  // `driverId`". The driver column and the suggested output target resolve through this, so an SFC row in a
+  // PlayStation disc's list cannot claim the disc's PSX driver or suggest FF9 as its target.
+  std::string sourceDriverId;
 };
 
 // One source's complete offer: the music tab's rows and the sound-effect tab's rows.

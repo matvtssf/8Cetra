@@ -2479,3 +2479,38 @@ song 0 **0 → 54**, ActRaiser 2 Stage Clear **0 → 14** (`Drum 0`, `Drum 1`), 
 CT/FF4/FF5/FF6/auto/PSF/NES unchanged. Pinned by `ninspc_spc`'s bank phase, `suzuki_spc`'s bridge block and the
 fixture-free `instrument_model` layout test, and falsified by disabling the layout append (`ninspc_spc` fails 97
 checks). Full account and the per-driver table: `docs/150-instrument-lists-from-every-input-driver.md`.
+
+## Chrono Trigger PSX disc: the SNES rows play the right samples (2026-10-27, docs/124 section 124.6)
+
+The user: *"When it scans, it does pull the SNES songs in (good), but it plays everything with the wrong
+samples. I understand Square probably put in a slightly different ROM or it could be the japanese version of
+the game, but we need it to load the correct samples per song please."* Both guesses were right about the
+cause and wrong about the fix: the disc's `ROM.BIN` is the Japan cartridge, and its music bytes are IDENTICAL
+to the US fixture but the whole block sits **0x92 bytes lower** (all 1252 plan payloads byte-identical, 1251 of
+them at exactly `-0x92`; the percussion array is `-0x46`), so the recorded US offsets read the neighbouring
+sample for every instrument.
+
+`buildSnesRomSlotBankForImport` now joins each plan row on CONTENT: a new generated header
+(`ct_rom_sample_fingerprints_generated.h`, from `tools/make_ct_rom_sample_fingerprints.py`, provenance-stamped)
+bakes an FNV-1a anchor + SHA-256 verifier per row, one hash per percussion record, and a track-hash-keyed plan
+for the one capture with no US header (`999 Unknown Fanfare.spc`, which the Japan cartridge holds at its
+headers 81/82 -- 681-byte track region, 15 rows). The US dump keeps its byte-identical scan-free path; a moved
+image is resolved in one pass over the ROM, every hit verified by SHA-256; the percussion array is located by
+shape AND by how many of its records match (the Japan image contains a shape-valid lookalike at 0x70E0B that
+scores 0/83); `sourceBrrOffset` is the image's offset so exports copy the right bytes; the Japan-only headers
+get the capture's title.
+
+Measured: on the Japan ROM song 24 now reports 76 articulations / 13 recorded loops / 17 tuned / 9 resident /
+3 drum rows with track names `sfx`/`water`/`timpani` -- identical to the US dump -- and all 82 real songs build
+a slot bank (80 index plans relocated by content, 2 content-keyed), 0 auto-bank fallbacks. On the disc
+catalogue, `--iso` SFC row 48 (`Fanfare 1 (SFC/SNES)`) opens with the same track names as the cartridge
+route. Tests: `ct_snes` 519 checks, `sntp_iso` 55 checks, both 0 failures; full ctest 187/187 passed (404.24 s); packaged into
+`dist\8Cetra` and re-measured on the promoted exe (__PACKAGE__). Documented, with the measured offsets and the
+content-join design, in `docs/124` section 124.6.
+Follow-up from the same report: the Song List's per-row target suggestion for a mixed catalogue resolved
+through the DISC's id (`ctpsx` -> FF9), so selecting an SFC/SNES row suggested FF9 even though opening it
+targeted `ct`. `CatalogSong` now carries the row's own `sourceDriverId` (the CT PSX paired list stamps its SFC
+rows with the embedded cartridge's driver), and the Song List dialog/pane resolve the DRIVER row and the
+suggested target through it; the PSX rows keep FF9. Pinned by `--selftest-song-tabs` with `--iso`
+(`song tabs iso target: PASS: SFC row suggests ct (want ct); PSX row suggests ff9 (want ff9)`), which also
+exposed and fixed an empty-sound-effects-tab false FAIL on this disc.

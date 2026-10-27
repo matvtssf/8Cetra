@@ -10914,6 +10914,10 @@ void MainWindow::buildSntpIsoOffer(const std::filesystem::path& discPath) {
     std::string title = sntpIsoSnesSongs_[snesIndex].title;
     if (title.empty()) title = "SNES song " + std::to_string(snesIndex + 1);
     row.title = title + " (SFC/SNES)";
+    // THE ROW'S OWN SOURCE, not the disc's: the SFC side is the embedded cartridge, so its driver (and the
+    // target the Song List suggests) is the SNES one -- never the PlayStation disc's `ctpsx` -> FF9 rule.
+    row.sourceDriverId =
+        sntpIsoSnesDriverId_.empty() ? std::string("ff6") : sntpIsoSnesDriverId_;
     row.sourceIndex = addRef(IsoRowFamily::SntpSnes, static_cast<int>(snesIndex));
     row.address = sntpIsoSnesSongs_[snesIndex].romOffset;
     row.length = sntpIsoSnesSongs_[snesIndex].length;
@@ -12243,10 +12247,15 @@ std::vector<std::string> MainWindow::songTabsSelfTest() {
       paneTabs->setCurrentIndex(1);
       QListWidget* effectList = visibleSongListForCheck(songListPane_);
       const int isoEffectRows = effectList == nullptr ? -1 : effectList->count();
+      // AN EMPTY EFFECT TAB HAS NO LIST WIDGET, and a disc with zero detected effects (the CT PSX disc is
+      // one) is a legitimate state: the tab is active, the list is absent, and the count is 0. That must be
+      // a PASS, not a nullptr FAIL -- the assertion checks the rows when there are any.
       const bool effectsOk =
           songListPane_->activeKind() == akseq::collection::SongKind::SoundEffect &&
-          effectList != nullptr &&
-          isoEffectRows == static_cast<int>(catalog.soundEffects.size());
+          (catalog.soundEffects.empty()
+               ? isoEffectRows <= 0
+               : effectList != nullptr &&
+                     isoEffectRows == static_cast<int>(catalog.soundEffects.size()));
       const auto* effectRow = songListPane_->selectedSong();
       const bool identityOk =
           catalog.soundEffects.empty()
@@ -12285,6 +12294,48 @@ std::vector<std::string> MainWindow::songTabsSelfTest() {
                   (dialogTabs == nullptr ? std::string(": no tab strip")
                                          : ": " + std::to_string(dialogTabs->count()) + " tabs"));
     isoOk = isoOk && dialogOk;
+    // THE PER-ROW TARGET SUGGESTION ON A MIXED CATALOGUE (2026-10-27). The user's report: the CT PSX disc's
+    // "SFC/SNES music needs to target the Chrono Trigger snes driver and not FF9". The disc catalogue's own
+    // driver is `ctpsx` (whose target is FF9 by the PSX-side rule), so before this check every row's
+    // suggestion resolved through the disc. A SFC/SNES row must offer its own source's target (the CT SNES
+    // writer), while a PSX row keeps FF9. Measured through the dialog's own combo accessor, after a real
+    // selection on its list widget.
+    if (sntpIsoScan_.isSntp) {
+      int snesRow = -1;
+      int psxRow = -1;
+      for (int i = 0; i < static_cast<int>(catalog.music.size()); ++i) {
+        const int refIndex = catalog.music[static_cast<std::size_t>(i)].sourceIndex;
+        if (refIndex < 0 || refIndex >= static_cast<int>(sntpIsoRowRefs_.size())) continue;
+        const IsoRowFamily family = sntpIsoRowRefs_[static_cast<std::size_t>(refIndex)].family;
+        if (family == IsoRowFamily::SntpSnes && snesRow < 0) snesRow = i;
+        if (family == IsoRowFamily::SntpPsx && psxRow < 0) psxRow = i;
+      }
+      const std::string snesTargetId =
+          sntpIsoSnesDriverId_.empty() ? std::string("ff6") : sntpIsoSnesDriverId_;
+      bool targetOk = false;
+      std::string detail = "no SFC row in the catalogue";
+      if (snesRow >= 0) {
+        dialog.show();
+        QApplication::processEvents();
+        if (QListWidget* list = visibleSongListForCheck(&dialog); list != nullptr) {
+          list->setCurrentRow(snesRow);
+          QApplication::processEvents();
+          const std::string sfcTarget = dialog.selectedOutputDriverId();
+          std::string psxTarget;
+          if (psxRow >= 0) {
+            list->setCurrentRow(psxRow);
+            QApplication::processEvents();
+            psxTarget = dialog.selectedOutputDriverId();
+          }
+          targetOk = sfcTarget == snesTargetId && (psxRow < 0 || psxTarget == "ff9");
+          detail = "SFC row suggests " + sfcTarget + " (want " + snesTargetId + ")" +
+                   (psxRow >= 0 ? "; PSX row suggests " + psxTarget + " (want ff9)" : "");
+        }
+        dialog.hide();
+      }
+      out.push_back(prefix + " target: " + (targetOk ? "PASS" : "FAIL") + ": " + detail);
+      isoOk = isoOk && targetOk;
+    }
     if (isoOk) ++surfacesChecked;
     out.push_back(prefix + ": " + (isoOk ? "PASS" : "FAIL") + ": " +
                   std::to_string(isoMusicCount()) + " music, " +

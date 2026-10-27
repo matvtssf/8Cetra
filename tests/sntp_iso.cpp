@@ -17,6 +17,8 @@
 #include "akseq/base/path_text.h"
 
 #include "akseq/codec/psx/psx_sample_names.h"
+#include "akseq/codec/snes/akao_snes_import_driver.h"  // listSongs: the Japan-only header's content-keyed title
+#include "akseq/codec/snes/ct_rom_slot_map_generated.h"  // the recorded plan the Japan ROM is joined to
 #include "akseq/play/akao_bank.h"  // buildSnesRomSlotBankForImport: the embedded cartridge's slot map
 #include "akseq/config/instrument_catalog.h"
 
@@ -32,6 +34,7 @@
 #endif
 
 namespace fs = std::filesystem;
+namespace snes = akseq::codec::snes;
 using akseq::codec::psx::SntpIsoDecodedSong;
 using akseq::codec::psx::SntpIsoScan;
 
@@ -143,11 +146,15 @@ int main() {
   }
   check(verifiedRows, "every row is verified (payload + own sample table)");
 
-  // [2c] THE EMBEDDED JAPAN CARTRIDGE'S RECORDED SLOT MAP (2026-10-26, the user: the SFC versions "are
-  // playing wrong samples"). The Japan ROM matches the US song headers and track spans, but one recorded
-  // slot of song 1 decodes to 16 frames -- below the import floor. The builder must SKIP that one slot and
-  // keep the rest of the recorded map, instead of refusing the whole map and falling back to the
-  // address-ordered auto bank, where every program selects the WRONG sample.
+  // [2c] THE EMBEDDED JAPAN CARTRIDGE'S RECORDED SLOT MAP, BY CONTENT (2026-10-26, rewritten 2026-10-27).
+  //
+  // The user's first report: the SFC rows on the Chrono Trigger PSX disc "are playing wrong samples". The Japan
+  // ROM matches the US song headers and track spans, but the whole music block is translated: measured here,
+  // every plan payload is byte-identical and 1251 of 1252 sit exactly 0x92 bytes lower, so reading the US
+  // offsets read the neighbouring sample for every instrument. The builder must JOin on content: resolve each
+  // plan row by its baked fingerprint, verify the whole payload's SHA-256, and skip (never mis-read) a row this
+  // image does not hold. This check pins the join on the disc's own ROM: no skipped row, a named relocation,
+  // and every built articulation reading the plan row's payload at the relocated offset.
   if (const auto opened = akseq::codec::psx::openDiscImage(image); opened.ok()) {
     const auto romIndex = akseq::codec::psx::findDiscFile(opened.value.files, "ROM.BIN");
     check(romIndex.has_value(), "ROM.BIN is in the disc's ISO9660 tree");
@@ -162,9 +169,72 @@ int main() {
             akseq::play::buildSnesRomSlotBankForImport(romBytes.value, 1, &slotDetail);
         check(slotBank != nullptr,
               "the Japan cartridge's recorded slot bank builds for song 1: " + slotDetail);
-        check(slotDetail.find("SKIPPED") != std::string::npos,
-              "the one slot this image cannot supply is skipped and reported, not fatal: " +
-                  slotDetail);
+        if (slotBank != nullptr) {
+          check(slotDetail.find("SKIPPED") == std::string::npos,
+                "every recorded row is supplied by the image (no skipped slot): " + slotDetail);
+          check(slotDetail.find("REGIONAL RELOCATION") != std::string::npos &&
+                    slotDetail.find("uniform offset -0x92") != std::string::npos,
+                "the report names the measured relocation (uniform offset -0x92): " + slotDetail);
+          const snes::CtRomSongPlan* plan = snes::ctRomSongPlan(1);
+          check(plan != nullptr && plan->matched != 0, "song 1 has a matched plan");
+          if (plan != nullptr && plan->matched != 0) {
+            const std::span<const snes::CtRomSlotSample> planRows(snes::kCtRomSlotSamples);
+            bool allRelocated = plan->slotCount <= slotBank->articulationCount();
+            std::size_t matchedRows = 0;
+            for (std::size_t k = 0; k < plan->slotCount && k < slotBank->articulationCount(); ++k) {
+              const snes::CtRomSlotSample& planRow = planRows[plan->firstSlot + k];
+              const akseq::play::AkaoArticulation& art = slotBank->articulations[k];
+              if (art.sourceBrrOffset == planRow.romOffset - 0x92u &&
+                  art.sourceBrrBytes == planRow.brrBytes) {
+                ++matchedRows;
+              } else {
+                allRelocated = false;
+              }
+            }
+            check(allRelocated,
+                  "every built row reads its plan payload at the relocated offset (ROM offset - 0x92): " +
+                      std::to_string(matchedRows) + " of " + std::to_string(plan->slotCount));
+            bool anyNamed = false;
+            for (const std::string& name : slotBank->articulationNames) {
+              if (name.rfind("Sample ", 0) != 0) anyNamed = true;
+            }
+            check(anyNamed,
+                  "the relocated payloads join the user's sample-name manifest (rows are named, not "
+                  "'Sample N')");
+          }
+        }
+        // [2d] THE JAPAN-ONLY HEADERS: the Japan cartridge carries "Unknown Fanfare" at two headers whose
+        // track region matches NO US plan row (measured span 681 there against the US 1388/797). The
+        // content-keyed plan must serve both: a bank from the capture's own live directory, every row located
+        // by content, and the capture's title resolved through the same key for the song list.
+        for (const int japanOnly : {81, 82}) {
+          std::string contentDetail;
+          const auto contentBank =
+              akseq::play::buildSnesRomSlotBankForImport(romBytes.value, japanOnly, &contentDetail);
+          check(contentBank != nullptr,
+                "the Japan-only header " + std::to_string(japanOnly) +
+                    " is served by the content-keyed plan: " + contentDetail);
+          if (contentBank != nullptr) {
+            check(contentDetail.find("content-keyed plan Unknown Fanfare") != std::string::npos,
+                  "the report names the content-keyed capture: " + contentDetail);
+            check(contentDetail.find("15 of 15 row(s) were located by content fingerprint") !=
+                      std::string::npos,
+                  "all 15 capture rows were located by content: " + contentDetail);
+            check(contentDetail.find("SKIPPED") == std::string::npos,
+                  "the content plan supplies every row (nothing skipped): " + contentDetail);
+          }
+        }
+        if (const snes::SnesImportDriver* driver = snes::akaoSnesDriverForRom(romBytes.value);
+            driver != nullptr && driver->listSongs != nullptr) {
+          const auto listed = driver->listSongs(romBytes.value);
+          const bool titled = listed.size() > 82 && listed[81].title == "Unknown Fanfare" &&
+                              listed[82].title == "Unknown Fanfare";
+          check(titled,
+                "the song list titles the Japan-only headers from the content keyed capture "
+                "(row 81/82 = 'Unknown Fanfare')");
+        } else {
+          check(false, "the embedded cartridge resolves through the SNES driver registry");
+        }
       }
     }
   } else {

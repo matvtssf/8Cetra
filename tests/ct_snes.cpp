@@ -65,6 +65,7 @@
 #include "akseq/codec/snes/akao_snes_v3_convert.h"  // docs/46's AR/DR/SR tables: the emitted ADSR values
 #include "akseq/codec/snes/akao_snes_import_driver.h"  // the ff6 driver's song list (CT's titles)
 #include "akseq/codec/snes/ct_rom_slot_map_generated.h"  // the snapshots' recorded per-song slot plan
+#include "akseq/codec/snes/ct_rom_sample_fingerprints_generated.h"  // the content-join keys
 #include "akseq/codec/snes/ct_rom_slot_adsr_generated.h"  // the baked per-song $1F80 envelope pairs
 #include "akseq/codec/snes/ct_rom_song_titles_generated.h"  // the same snapshots' ID666 titles
 #include "akseq/codec/snes/ct_sample_names.h"
@@ -902,6 +903,58 @@ void ctRomGeneratedTables() {
   Check(snes::ctRomSongTitle(0) == nullptr && snes::ctRomSongTitle(83) == nullptr &&
             snes::ctRomSongTitle(94) == nullptr,
         "the unmatched headers keep an empty title rather than an invented name");
+
+  // THE CONTENT-JOIN KEYS (2026-10-27, docs/124 section 124.6). A regional revision of the same cartridge
+  // holds the plan's payloads at other offsets (the Japan ROM on the CT PSX disc: all byte-identical, the
+  // block 0x92 lower), so the import path finds them by content. The fingerprints must be index-aligned with
+  // the plan, must exist for every row, and must be real hashes (a zero anchor or verifier would make a row
+  // unfindable or, worse, match anything).
+  Check(std::size(snes::kCtRomSampleFingerprints) == std::size(rows),
+        "one content fingerprint per plan row; got " +
+            std::to_string(std::size(snes::kCtRomSampleFingerprints)) + " for " +
+            std::to_string(std::size(rows)) + " row(s)");
+  std::size_t badFingerprint = 0;
+  for (std::size_t i = 0; i < std::size(rows); ++i) {
+    const snes::CtRomSampleFingerprint* fingerprint = snes::ctRomSampleFingerprint(i);
+    if (fingerprint == nullptr || fingerprint->anchorHash == 0 || fingerprint->contentHash == 0) {
+      ++badFingerprint;
+    }
+  }
+  Check(badFingerprint == 0,
+        "every fingerprint carries a non-zero search key and SHA-256 verifier; got " +
+            std::to_string(badFingerprint) + " bad row(s)");
+  Check(snes::kCtDrumRecordHashCount == 83,
+        "one content hash per measured percussion record (83); got " +
+            std::to_string(snes::kCtDrumRecordHashCount));
+  std::size_t badDrumHash = 0;
+  for (const std::uint64_t hash : snes::kCtDrumRecordHashes) {
+    if (hash == 0) ++badDrumHash;
+  }
+  Check(badDrumHash == 0,
+        "every percussion record hash is non-zero, so the array locator can trust its match count; got " +
+            std::to_string(badDrumHash) + " zero hash(es)");
+
+  // THE CONTENT-KEYED PLAN (2026-10-27): the one capture that matches no US V4 header ("Unknown Fanfare",
+  // which the Japan cartridge inside the CT PSX disc holds at two headers). Its rows must be complete,
+  // index-aligned with their fingerprints and envelopes, and keyed by a real track hash -- otherwise a
+  // regional revision's extra songs would silently fall back to the address-ordered auto bank.
+  Check(std::size(snes::kCtRomContentPlans) == 1,
+        "one content-keyed plan is baked (the capture with no US header); got " +
+            std::to_string(std::size(snes::kCtRomContentPlans)));
+  const snes::CtRomContentPlan& contentPlan = snes::kCtRomContentPlans[0];
+  Check(contentPlan.trackHash != 0 && contentPlan.title != nullptr &&
+            std::string(contentPlan.title) == "Unknown Fanfare",
+        "the content plan is keyed by a non-zero track hash and names its capture's own title");
+  Check(contentPlan.rowCount == 15,
+        "the content plan holds the capture's 15 slot rows; got " + std::to_string(contentPlan.rowCount));
+  Check(contentPlan.firstRow + contentPlan.rowCount <= std::size(snes::kCtRomContentSlotSamples),
+        "the content plan's rows are inside kCtRomContentSlotSamples");
+  Check(std::size(snes::kCtRomContentSlotFingerprints) == std::size(snes::kCtRomContentSlotSamples) &&
+            std::size(snes::kCtRomContentSlotAdsrs) == std::size(snes::kCtRomContentSlotSamples),
+        "the content plan carries one fingerprint and one envelope pair per row");
+  Check(snes::ctRomContentPlanForTrackHash(contentPlan.trackHash) == &contentPlan &&
+            snes::ctRomContentPlanForTrackHash(contentPlan.trackHash ^ 1) == nullptr,
+        "the content plan resolves by its track hash and by nothing else");
 }
 
 // --- G: THE V4 SONG-REGION VALIDITY RULE (fixture-free synthetic headers) ----------------------------
@@ -1346,25 +1399,23 @@ void ctRomSlotBankParity() {
           "the bank's report names the appended library rows too");
   }
 
-  // ---- ONE UNSUPPLIABLE SLOT MUST NOT THROW AWAY THE WHOLE RECORDED MAP (2026-10-26) ------------------
+  // ---- ONE UNSUPPLIABLE SLOT MUST NOT THROW AWAY THE WHOLE RECORDED MAP (2026-10-26, extended 2026-10-27) ---
   //
-  // The user's report: the SFC rows on the Chrono Trigger PSX disc "are playing wrong samples". The Japan
-  // Chrono Trigger ROM inside that disc matches the US song headers and track spans, but one recorded slot's
-  // BRR decodes to 16 frames, and the builder used to refuse the WHOLE recorded bank for that -- every
-  // program then fell back to the address-ordered auto bank, i.e. the wrong sample. Measured HERE by
-  // damaging one recorded slot of song 1 in a copy of the US cartridge: the bank must still build, with that
-  // one slot skipped (its program mapped to no sample), the rest of the recorded map intact, and the report
-  // naming the skip.
+  // The user's report: the SFC rows on the Chrono Trigger PSX disc "are playing wrong samples". The builder
+  // used to refuse the WHOLE recorded bank when one slot could not be read, so every program fell back to the
+  // address-ordered auto bank, i.e. the wrong sample. Since 2026-10-27 a row is resolved by CONTENT (fingerprint
+  // -> SHA-256 verify), so the damaging edit below makes its payload absent from the image: the row must be
+  // SKIPPED -- its program mapped to no sample -- while the rest of the recorded map stays intact. The real
+  // Japan-rom case is the opposite (every payload is present, just relocated) and is pinned in sntp_iso.cpp.
   if (const snes::CtRomSongPlan* song1plan = snes::ctRomSongPlan(1);
       song1plan != nullptr && song1plan->slotCount != 0 && omittedBank != nullptr) {
     const std::span<const snes::CtRomSlotSample> planRows(snes::kCtRomSlotSamples);
     const snes::CtRomSlotSample& firstSlot = planRows[song1plan->firstSlot];
     std::vector<std::uint8_t> damaged = rom;
     if (static_cast<std::size_t>(firstSlot.romOffset) + 2 <= damaged.size()) {
-      // decodeBrr reads a block's END flag from its FIRST byte (the project's BRR convention), so the
-      // damage is a header with END set on the first block: exactly the Japan ROM's failure shape (16
-      // frames, below the import floor), and it cannot be mistaken for a valid sample.
-      damaged[static_cast<std::size_t>(firstSlot.romOffset)] = 0x01;  // END -> a 16-frame sample
+      // Change the block header so this payload's bytes exist nowhere in the image: the content join cannot
+      // resolve it and must skip it, never read a neighbouring sample.
+      damaged[static_cast<std::size_t>(firstSlot.romOffset)] = 0x01;  // END -> not the recorded payload
       std::string damagedDetail;
       const auto damagedBank = akseq::play::buildSnesRomSlotBankForImport(damaged, 1, &damagedDetail);
       Check(damagedBank != nullptr,

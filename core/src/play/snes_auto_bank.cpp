@@ -60,6 +60,7 @@
 #include "akseq/codec/snes/snes_brr_bank.h"
 #include "akseq/codec/snes/ct_sample_names.h"  // the user's CT names, joined on the BRR content hash
 #include "akseq/codec/snes/ct_rom_slot_map_generated.h"  // the snapshots' recorded per-song DIR slot plans
+#include "akseq/codec/snes/ct_rom_sample_fingerprints_generated.h"  // the content-join keys for a moved image
 #include "akseq/codec/snes/ct_rom_song_titles_generated.h"  // the matched snapshot's name, for the report line
 #include "akseq/codec/snes/ct_rom_slot_adsr_generated.h"  // the per-song $1F80 pairs for the ROM slot bank
 #include "akseq/codec/snes/ff6_spc_encode.h"  // probeFf6SpcAram: the snapshot's variant + per-slot tuning table
@@ -112,6 +113,52 @@ constexpr std::size_t kAutoLoopSearchNumerator = 3;
 // The shortest chosen loop body, in source samples (~64 ms at 32 kHz). A shorter body loops too fast to sound
 // like a held note -- the failure the FF4 flute's two-block loop produced (docs/24 section 1.2).
 constexpr std::size_t kAutoMinLoopBody = 2048;
+
+// ---- CONTENT-JOIN PRIMITIVES (docs/124 section 124.6) ---------------------------------------------
+// The CT slot plan's payload offsets are US-cartridge addresses; a regional revision holds the same bytes at
+// other addresses. The baked fingerprints in `ct_rom_sample_fingerprints_generated.h` are the key: FNV-1a 64
+// over the first 16 bytes is the search key, SHA-256[0..7] is the verifier. These live in the first anonymous
+// namespace because both the percussion-array locator (above the slot bank) and the payload search use them.
+namespace snes = akseq::codec::snes;
+constexpr std::size_t kCtDrumRecordBytes = 36;
+// Of the 83 measured percussion records the Japan revision on the CT PSX disc keeps 81 identical; the
+// shape-valid lookalike table that image also contains keeps none.
+constexpr std::size_t kCtDrumRecordHashMinMatches = 40;
+
+[[nodiscard]] std::uint64_t loadLe64(const std::uint8_t* bytes) noexcept {
+  std::uint64_t value = 0;
+  for (int i = 7; i >= 0; --i) value = (value << 8) | bytes[i];
+  return value;
+}
+
+[[nodiscard]] std::string hexText(std::uint64_t value) {
+  std::string text;
+  const char digits[] = "0123456789ABCDEF";
+  do {
+    text.insert(text.begin(), digits[value & 0xF]);
+    value >>= 4;
+  } while (value != 0);
+  return text;
+}
+
+[[nodiscard]] std::uint64_t fnv1a64(std::span<const std::uint8_t> bytes) noexcept {
+  std::uint64_t value = 0xCBF29CE484222325ULL;
+  for (const std::uint8_t byte : bytes) {
+    value ^= byte;
+    value *= 0x100000001B3ULL;
+  }
+  return value;
+}
+
+[[nodiscard]] std::uint64_t contentHashAt(std::span<const std::uint8_t> image, std::size_t offset,
+                                         std::size_t length) {
+  if (offset > image.size() || length > image.size() - offset) return 0;
+  base::Sha256 hash;
+  hash.update(image.subspan(offset, length));
+  const std::array<std::uint8_t, 32> digest = hash.finish();
+  return loadLe64(digest.data());
+}
+
 
 // =============================================================================
 // THE LOOP START NO CARTRIDGE RECORD STORES
@@ -537,44 +584,107 @@ void readCtDrumKitFromAram(std::span<const std::uint8_t> aram, CtDrumKit* out) {
   return songIndex;
 }
 
-// The whole array's shape, as measured. This is the guard that lets the return of a fixed offset be honest:
-// a wrong base cannot produce 83 well-formed 12-entry records with >=150 in-domain entries.
-[[nodiscard]] bool ctDrumRecordArrayLooksSane(std::span<const std::uint8_t> rom) noexcept {
+// The whole array's shape, as measured. A wrong base cannot produce 83 well-formed 12-entry records with
+// >=150 in-domain entries. Up to a few records are tolerated as malformed because the Japan revision on the
+// CT PSX disc carries two records past its real kits (its array keeps 81 kits; the US dump keeps 81 too and
+// pads the rest). The hash gate below is the strict one; this shape is the cheap structural filter.
+constexpr std::size_t kCtDrumRecordMaxMalformedRecords = 4;
+[[nodiscard]] bool ctDrumRecordArrayLooksSaneAt(std::span<const std::uint8_t> rom,
+                                                std::size_t base) noexcept {
   const std::size_t needed =
-      static_cast<std::size_t>(kCtDrumRecordRomBase) + static_cast<std::size_t>(kCtDrumRecordStride) *
-                                                          kCtDrumRecordSongs;
+      base + static_cast<std::size_t>(kCtDrumRecordStride) * kCtDrumRecordSongs;
   if (rom.size() < needed) return false;
   std::size_t valid = 0;
+  std::size_t malformedRecords = 0;
   for (std::size_t song = 0; song < kCtDrumRecordSongs; ++song) {
-    const std::uint8_t* record = rom.data() + kCtDrumRecordRomBase + kCtDrumRecordStride * song;
+    const std::uint8_t* record = rom.data() + base + kCtDrumRecordStride * song;
+    bool malformed = false;
     for (std::size_t i = 0; i < kCtDrumCount; ++i) {
       const std::uint8_t srcn = record[3 * i];
       if (srcn == 0) continue;
       const std::uint8_t key = record[3 * i + 1];
       const std::uint8_t pan = record[3 * i + 2];
-      if (srcn > kCtDrumMaxSrcn || key > 0x7F || pan >= 0x80) return false;
+      if (srcn > kCtDrumMaxSrcn || key > 0x7F || pan >= 0x80) {
+        malformed = true;
+        continue;
+      }
       ++valid;
     }
+    if (malformed) ++malformedRecords;
   }
-  return valid >= kCtDrumRecordMinValidEntries;
+  return valid >= kCtDrumRecordMinValidEntries && malformedRecords <= kCtDrumRecordMaxMalformedRecords;
+}
+
+// How many of the image's percussion records match the baked SHA-256 prefixes at this base. The shape gate
+// alone accepted a shape-valid lookalike table in the Japan cartridge (ROM 0x70E0B) whose records are not the
+// game's kits; the real array scores 81/83 there and 83/83 on the US dump, the lookalike scores 0.
+[[nodiscard]] std::size_t ctDrumRecordHashesMatchingAt(std::span<const std::uint8_t> rom,
+                                                       std::size_t base) noexcept {
+  std::size_t matches = 0;
+  for (std::size_t song = 0; song < snes::kCtDrumRecordHashCount; ++song) {
+    const std::size_t offset = base + kCtDrumRecordBytes * song;
+    if (contentHashAt(rom, offset, kCtDrumRecordBytes) == snes::kCtDrumRecordHashes[song]) ++matches;
+  }
+  return matches;
+}
+
+// THE ARRAY IS LOCATED BY ITS SHAPE AND ITS RECORD HASHES, NOT ITS ADDRESS (2026-10-27, the Japan cartridge on
+// the CT PSX disc). The recorded base is tried first, so the US dump keeps the measured offset and costs one
+// shape check plus 83 hashes; when that fails the image is scanned for a base whose whole 83-record array
+// passes the same shape gate AND whose records match the baked hashes. The first-record gate below is only a
+// cheap reject (a wrong offset almost always fails it in three bytes).
+[[nodiscard]] bool findCtDrumRecordArrayBase(std::span<const std::uint8_t> rom,
+                                             std::uint32_t* base) noexcept {
+  if (base == nullptr) return false;
+  if (ctDrumRecordArrayLooksSaneAt(rom, kCtDrumRecordRomBase) &&
+      ctDrumRecordHashesMatchingAt(rom, kCtDrumRecordRomBase) >= kCtDrumRecordHashMinMatches) {
+    *base = kCtDrumRecordRomBase;
+    return true;
+  }
+  const std::size_t needed =
+      static_cast<std::size_t>(kCtDrumRecordStride) * kCtDrumRecordSongs;
+  if (rom.size() < needed) return false;
+  const auto recordLooksPlausible = [&rom](std::size_t at) noexcept {
+    for (std::size_t i = 0; i < kCtDrumCount; ++i) {
+      const std::uint8_t srcn = rom[at + 3 * i];
+      if (srcn == 0) continue;
+      if (srcn > kCtDrumMaxSrcn || rom[at + 3 * i + 1] > 0x7F || rom[at + 3 * i + 2] >= 0x80) {
+        return false;
+      }
+    }
+    return true;
+  };
+  for (std::size_t candidate = 0; candidate + needed <= rom.size(); ++candidate) {
+    if (!recordLooksPlausible(candidate)) continue;
+    if (!ctDrumRecordArrayLooksSaneAt(rom, candidate)) continue;
+    if (ctDrumRecordHashesMatchingAt(rom, candidate) < kCtDrumRecordHashMinMatches) continue;
+    *base = static_cast<std::uint32_t>(candidate);
+    return true;
+  }
+  return false;
 }
 
 // The ROM route's kit for one song, gated twice: the array's shape, then the per-song SLOT SET -- a drum
 // record can only name SRCN slots the song's own slot plan loads. `slots` are the plan's slots for this song.
+// `foundBase`, when given, receives the array base the image actually uses (the recorded one for the US dump).
 [[nodiscard]] bool readCtDrumKitFromRom(std::span<const std::uint8_t> rom, std::size_t songIndex,
                                         const std::vector<std::uint16_t>& slots, CtDrumKit* out,
-                                        std::string* why) {
+                                        std::string* why, std::uint32_t* foundBase = nullptr) {
   *out = CtDrumKit{};
-  if (!ctDrumRecordArrayLooksSane(rom)) {
+  std::uint32_t base = 0;
+  if (!findCtDrumRecordArrayBase(rom, &base)) {
     if (why != nullptr) {
-      *why = "the cartridge's percussion records are not where the measured layout puts them (ROM 0x71871, "
-             "36-byte stride, 83 songs), so no kit is built rather than a wrong one";
+      *why = "this image holds no 83-record percussion array of the measured shape (12 three-byte entries, "
+             "36-byte stride), at the recorded ROM 0x71871 or anywhere else, so no kit is built rather than a "
+             "wrong one";
     }
     return false;
   }
+  if (foundBase != nullptr) *foundBase = base;
   const std::size_t recordSong = ctDrumRecordSongFor(songIndex);
   if (recordSong >= kCtDrumRecordSongs) return true;  // a placeholder header: no record, no kit
-  const std::uint8_t* record = rom.data() + kCtDrumRecordRomBase + kCtDrumRecordStride * recordSong;
+  const std::uint8_t* record =
+      rom.data() + static_cast<std::size_t>(base) + kCtDrumRecordStride * recordSong;
   for (std::size_t i = 0; i < kCtDrumCount; ++i) {
     out->entries[i] = CtDrumEntry{record[3 * i], record[3 * i + 1], record[3 * i + 2]};
   }
@@ -1812,6 +1922,77 @@ std::shared_ptr<const AkaoBank> buildSnesSpcSlotBankForImport(std::span<const st
 }
 
 // =============================================================================================
+// THE CT SAMPLE CONTENT JOIN: A REGIONAL CARTRIDGE MOVED THE SAME BYTES
+// =============================================================================================
+//
+// The recorded slot plan's `romOffset` is where a payload sits in the US cartridge the table was built from.
+// The Japan cartridge on the Chrono Trigger PSX disc is the same game's music at different addresses -- measured
+// 2026-10-27 on the disc's own `ROM.BIN`: every one of the plan's 1252 payloads is byte-identical and 1251 sit
+// exactly 0x92 bytes lower (the last is a repeated 36-byte edge sample). Reading the US offsets there returned
+// the neighbouring sample for every instrument, which is exactly the user's "the SNES songs play with the wrong
+// samples". The fingerprints (`ct_rom_sample_fingerprints_generated.h`) make the join a reading: the payload is
+// found by its own bytes and accepted only when its whole SHA-256 fingerprint matches.
+namespace {
+constexpr std::size_t kCtRomAnchorBytes = 16;
+constexpr std::uint32_t kCtUnresolvedOffset = 0xFFFFFFFFu;
+
+// THE ONE SCAN THAT FINDS EVERY MOVED PAYLOAD. The US dump never needs it: all of its rows verify at the
+// recorded offsets, so the caller only builds this for rows that did not. One pass over the image computes the
+// 16-byte anchor hash at every position and checks it against the (small) sorted need list; a candidate is
+// accepted only when the whole payload's SHA-256 prefix matches. Cost is one pass, not one search per row.
+struct CtPayloadSearch {
+  struct Need {
+    std::uint64_t anchorHash = 0;
+    std::uint32_t length = 0;
+    std::uint64_t contentHash = 0;
+    std::size_t localRow = 0;                // index within the song's plan rows
+    std::uint32_t imageOffset = kCtUnresolvedOffset;
+  };
+  std::vector<Need> needs;
+
+  [[nodiscard]] bool run(std::span<const std::uint8_t> image) {
+    if (needs.empty()) return true;
+    std::vector<std::size_t> order(needs.size());
+    for (std::size_t i = 0; i < order.size(); ++i) order[i] = i;
+    std::sort(order.begin(), order.end(), [this](std::size_t a, std::size_t b) {
+      return needs[a].anchorHash < needs[b].anchorHash;
+    });
+    std::size_t remaining = needs.size();
+    for (std::size_t pos = 0; pos + kCtRomAnchorBytes <= image.size() && remaining != 0; ++pos) {
+      const std::uint64_t anchor = fnv1a64(image.subspan(pos, kCtRomAnchorBytes));
+      auto low = std::lower_bound(order.begin(), order.end(), anchor,
+                                  [this](std::size_t index, std::uint64_t value) {
+                                    return needs[index].anchorHash < value;
+                                  });
+      for (; low != order.end() && needs[*low].anchorHash == anchor; ++low) {
+        Need& need = needs[*low];
+        if (need.imageOffset != kCtUnresolvedOffset) continue;
+        if (pos + need.length > image.size()) continue;
+        if (contentHashAt(image, pos, need.length) != need.contentHash) continue;
+        need.imageOffset = static_cast<std::uint32_t>(pos);
+        --remaining;
+      }
+    }
+    return remaining == 0;
+  }
+};
+
+// How many of the image's 83 percussion records match the baked hashes at this base. A shape-valid but
+// coincidental table scores near zero; the real array scores 81/83 on the Japan dump and 83/83 on the US one.
+[[nodiscard]] std::size_t countDrumRecordsMatching(std::span<const std::uint8_t> rom, std::size_t base) {
+  if (base > rom.size()) return 0;
+  std::size_t matches = 0;
+  for (std::size_t song = 0; song < snes::kCtDrumRecordHashCount; ++song) {
+    const std::size_t offset = base + kCtDrumRecordBytes * song;
+    if (contentHashAt(rom, offset, kCtDrumRecordBytes) == snes::kCtDrumRecordHashes[song]) ++matches;
+  }
+  return matches;
+}
+}  // namespace
+
+
+
+// =============================================================================================
 // THE CT ROM SLOT BANK: PROGRAM == SRCN SLOT, FROM THE SNAPSHOTS' RECORDED TABLE
 // =============================================================================================
 //
@@ -1841,39 +2022,73 @@ std::shared_ptr<const AkaoBank> buildSnesRomSlotBankForImport(std::span<const st
     }
     return nullptr;
   }
-  if (plan->matched == 0) {
-    if (detail != nullptr) {
-      std::snprintf(buf, sizeof buf,
-                    "CT ROM slot bank: no snapshot matched ROM header %d, so the game's slot plan for it is "
-                    "unknown; the auto bank is used and every program will address an address-order row -- the "
-                    "wrong sample for a $DC operand -- rather than a guessed map", songIndex);
-      *detail = buf;
-    }
-    return nullptr;
-  }
   snes::Ff6RomSong song;
   if (!snes::ff6RomSongAt(rom, songIndex, &song)) {
     if (detail != nullptr) *detail = "CT ROM slot bank: the image does not offer the song at this index";
     return nullptr;
   }
-  if (song.span != plan->trackSpan) {
-    if (detail != nullptr) {
-      std::snprintf(buf, sizeof buf,
-                    "CT ROM slot bank: the image's song %d has a %u-byte track region but the recorded slot map "
-                    "was built for %u bytes, so this is a different dump and the map's ROM offsets are not its "
-                    "samples; the auto bank is used instead", songIndex, static_cast<unsigned>(song.span),
-                    static_cast<unsigned>(plan->trackSpan));
-      *detail = buf;
-    }
-    return nullptr;
+  // THE PLAN IS CHOSEN BY CONTENT WHEN THE INDEX PLAN DOES NOT FIT (2026-10-27). An INDEX plan applies only
+  // when its recorded track span equals this image's song span. A regional revision can also hold songs the
+  // US table has no index for (the Japan cartridge on the CT PSX disc carries "Unknown Fanfare" at its
+  // headers 81/82); those are served by a content-keyed plan matched on the track region's SHA-256.
+  std::uint64_t trackHash = 0;
+  if (song.span != 0 &&
+      static_cast<std::uint64_t>(song.romTrackRegion) + song.span <= rom.size()) {
+    trackHash = contentHashAt(rom, song.romTrackRegion, song.span);
   }
-  const std::span<const snes::CtRomSlotSample> entries(snes::kCtRomSlotSamples);
-  const std::size_t first = plan->firstSlot;
-  const std::size_t count = plan->slotCount;
-  if (first > entries.size() || count > entries.size() - first || count == 0) {
+  std::span<const snes::CtRomSlotSample> entries;
+  std::span<const snes::CtRomSampleFingerprint> fingerprints;
+  const snes::CtRomContentPlan* contentPlan = snes::ctRomContentPlanForTrackHash(trackHash);
+  const bool useIndexPlan = plan->matched != 0 && song.span == plan->trackSpan;
+  std::size_t count = 0;
+  if (useIndexPlan) {
+    const std::span<const snes::CtRomSlotSample> allRows(snes::kCtRomSlotSamples);
+    const std::size_t first = plan->firstSlot;
+    count = plan->slotCount;
+    if (first > allRows.size() || count > allRows.size() - first || count == 0) {
+      if (detail != nullptr) {
+        *detail = "CT ROM slot bank: the recorded slot plan for this song is empty or out of range, which is a "
+                  "generated-table defect rather than an image one";
+      }
+      return nullptr;
+    }
+    entries = allRows.subspan(first, count);
+    fingerprints = std::span<const snes::CtRomSampleFingerprint>(snes::kCtRomSampleFingerprints)
+                       .subspan(first, count);
+  } else if (contentPlan != nullptr) {
+    const std::span<const snes::CtRomSlotSample> contentRows(snes::kCtRomContentSlotSamples);
+    const std::span<const snes::CtRomSampleFingerprint> contentFingerprints(
+        snes::kCtRomContentSlotFingerprints);
+    count = contentPlan->rowCount;
+    if (contentPlan->firstRow > contentRows.size() ||
+        count > contentRows.size() - contentPlan->firstRow || count == 0 ||
+        contentFingerprints.size() < contentRows.size()) {
+      if (detail != nullptr) {
+        *detail = "CT ROM slot bank: the content-keyed plan for this track region is empty or out of range, "
+                  "which is a generated-table defect rather than an image one";
+      }
+      return nullptr;
+    }
+    entries = contentRows.subspan(contentPlan->firstRow, count);
+    fingerprints = contentFingerprints.subspan(contentPlan->firstRow, count);
+  } else {
     if (detail != nullptr) {
-      *detail = "CT ROM slot bank: the recorded slot plan for this song is empty or out of range, which is a "
-                "generated-table defect rather than an image one";
+      if (plan->matched == 0) {
+        std::snprintf(buf, sizeof buf,
+                      "CT ROM slot bank: no snapshot matched ROM header %d and no content-keyed plan matches "
+                      "this image's track region (SHA-256 0x%016llX), so the game's slot plan for it is unknown; "
+                      "the auto bank is used and every program will address an address-order row -- the wrong "
+                      "sample for a $DC operand -- rather than a guessed map",
+                      songIndex, static_cast<unsigned long long>(trackHash));
+      } else {
+        std::snprintf(buf, sizeof buf,
+                      "CT ROM slot bank: the image's song %d has a %u-byte track region but the recorded slot "
+                      "map was built for %u bytes, and no content-keyed plan matches this image's track region "
+                      "(SHA-256 0x%016llX), so this song is not in the US fixture set; the auto bank is used",
+                      songIndex, static_cast<unsigned>(song.span), static_cast<unsigned>(plan->trackSpan),
+                      static_cast<unsigned long long>(trackHash));
+      }
+      *detail = buf;
     }
     return nullptr;
   }
@@ -1891,28 +2106,79 @@ std::shared_ptr<const AkaoBank> buildSnesRomSlotBankForImport(std::span<const st
   std::size_t envelopeRows = 0;
   std::size_t skippedSlots = 0;
   std::string lastSkippedSlot;
-  for (std::size_t i = first; i < first + count; ++i) {
-    const snes::CtRomSlotSample& entry = entries[i];
-    // A SLOT THIS IMAGE CANNOT SUPPLY IS SKIPPED, NOT FATAL (2026-10-26, the user's "SNES versions are playing
-    // wrong samples"). The recorded plan is a snapshot of which sample the game's loader put in each S-DSP
-    // slot; a regional revision of the cartridge can differ in one sample's byte range -- the Japan Chrono
-    // Trigger ROM inside the PSX disc is that case: its song headers and track spans match the US table, but
-    // one recorded slot's BRR decodes to 16 frames. Refusing the WHOLE recorded bank there threw away the
-    // correct slot map for every other instrument and fell back to the address-ordered auto bank, so every
-    // program addressed the WRONG sample. The honest fallback is per slot: map what the image supplies, skip
-    // what it does not (a skipped program plays no sample rather than a wrong one), and report the count.
-    // Only a plan whose EVERY slot is unsupplied is a different dump.
+  // THE CONTENT JOIN (2026-10-27). A regional revision of the same cartridge holds the same music bytes at
+  // other addresses (the Japan ROM on the CT PSX disc: every payload byte-identical, the block 0x92 lower), so
+  // each row is resolved by its own fingerprint instead of by the US offset. The US dump verifies at the
+  // recorded offsets and takes the fast path (no scan); rows that fail there are all searched for in ONE pass
+  // over the image. An image that does not hold a payload skips that slot; a content-keyed row has no recorded
+  // offset at all and always takes the scan path.
+  std::vector<std::uint32_t> rowOffsets(count, kCtUnresolvedOffset);
+  std::size_t recordedRows = 0;   // rows that verified at the recorded US offset
+  std::size_t relocatedRows = 0;  // rows the content join found elsewhere in the image
+  std::optional<std::int64_t> recordedDelta;
+  {
+    std::vector<std::size_t> pending;
+    for (std::size_t row = 0; row < count; ++row) {
+      const snes::CtRomSlotSample& entry = entries[row];
+      const snes::CtRomSampleFingerprint& fingerprint = fingerprints[row];
+      if (entry.brrBytes == 0) {
+        pending.push_back(row);  // reported per row below
+        continue;
+      }
+      if (entry.romOffset != 0 &&
+          static_cast<std::uint64_t>(entry.romOffset) + entry.brrBytes <= rom.size() &&
+          contentHashAt(rom, entry.romOffset, entry.brrBytes) == fingerprint.contentHash) {
+        rowOffsets[row] = entry.romOffset;
+        ++recordedRows;
+      } else {
+        pending.push_back(row);
+      }
+    }
+    if (!pending.empty()) {
+      CtPayloadSearch search;
+      search.needs.reserve(pending.size());
+      for (const std::size_t row : pending) {
+        CtPayloadSearch::Need need;
+        need.anchorHash = fingerprints[row].anchorHash;
+        need.length = entries[row].brrBytes;
+        need.contentHash = fingerprints[row].contentHash;
+        need.localRow = row;
+        search.needs.push_back(need);
+      }
+      (void)search.run(rom);
+      for (const CtPayloadSearch::Need& need : search.needs) {
+        if (need.imageOffset == kCtUnresolvedOffset) continue;
+        rowOffsets[need.localRow] = need.imageOffset;
+        ++relocatedRows;
+        if (!recordedDelta.has_value() && entries[need.localRow].romOffset != 0) {
+          recordedDelta = static_cast<std::int64_t>(need.imageOffset) -
+                          static_cast<std::int64_t>(entries[need.localRow].romOffset);
+        }
+      }
+    }
+  }
+  std::vector<std::uint32_t> resolvedOffsets;  // the image offsets the built rows were read from
+  for (std::size_t row = 0; row < count; ++row) {
+    const snes::CtRomSlotSample& entry = entries[row];
+    // A SLOT THIS IMAGE CANNOT SUPPLY IS SKIPPED, NOT FATAL (2026-10-26, extended 2026-10-27). The recorded
+    // plan is a snapshot of which sample the game's loader put in each S-DSP slot. A regional revision can hold
+    // the same bytes elsewhere (the content join finds them) or genuinely differ; a slot the image cannot
+    // supply is skipped -- its program plays no sample rather than a wrong one -- and counted in the report.
+    // Only a plan whose EVERY slot is unsupplied means the image is not the dump this table describes.
     const auto skipSlot = [&](std::string why) {
       ++skippedSlots;
       lastSkippedSlot = "slot " + std::to_string(entry.slot) + ": " + std::move(why);
     };
-    if (static_cast<std::uint64_t>(entry.romOffset) + entry.brrBytes > rom.size() || entry.brrBytes == 0) {
-      std::snprintf(buf, sizeof buf, "recorded ROM range (0x%X + %u) is outside this image",
-                    entry.romOffset, entry.brrBytes);
+    const std::uint32_t locatedOffset = rowOffsets[row];
+    if (locatedOffset == kCtUnresolvedOffset) {
+      std::snprintf(buf, sizeof buf,
+                    "its recorded %u-byte sample (fingerprint of ROM 0x%X) is not present anywhere in this "
+                    "image",
+                    entry.brrBytes, entry.romOffset);
       skipSlot(buf);
       continue;
     }
-    const std::span<const std::uint8_t> brr = rom.subspan(entry.romOffset, entry.brrBytes);
+    const std::span<const std::uint8_t> brr = rom.subspan(locatedOffset, entry.brrBytes);
     const BrrStream decoded = decodeBrr(brr);
     if (decoded.pcm.size() < kAutoMinPcmSamples) {
       std::snprintf(buf, sizeof buf, "its recorded sample decodes to %zu frames, too short to encode",
@@ -1945,7 +2211,7 @@ std::shared_ptr<const AkaoBank> buildSnesRomSlotBankForImport(std::span<const st
     AkaoArticulation art;
     art.spuStart = cursor;
     art.sourceBrrBytes = entry.brrBytes;
-    art.sourceBrrOffset = entry.romOffset;  // the payload's ROM file offset (the export's copy source)
+    art.sourceBrrOffset = locatedOffset;  // THIS image's offset: the export copies from the opened image
     art.sourceBrrLoop = isLooped ? entry.loopOffsetBytes : 0;
     art.sourceDirSlot = entry.slot;
     art.spuLoop = isLooped
@@ -1964,7 +2230,18 @@ std::shared_ptr<const AkaoBank> buildSnesRomSlotBankForImport(std::span<const st
     // keeps the neutral row, which is the honest answer for the seven filler-page captures.
     std::uint8_t ctAdsr1 = 0;
     std::uint8_t ctAdsr2 = 0;
-    if (snes::ctRomSlotAdsrFor(songIndex, static_cast<int>(entry.slot), &ctAdsr1, &ctAdsr2)) {
+    bool hasEnvelope = false;
+    if (useIndexPlan) {
+      hasEnvelope = snes::ctRomSlotAdsrFor(songIndex, static_cast<int>(entry.slot), &ctAdsr1, &ctAdsr2);
+    } else {
+      const std::uint16_t pair = snes::kCtRomContentSlotAdsrs[contentPlan->firstRow + row];
+      if (pair != snes::kCtRomNoEnvelope) {
+        ctAdsr1 = static_cast<std::uint8_t>(pair & 0xFFu);
+        ctAdsr2 = static_cast<std::uint8_t>(pair >> 8);
+        hasEnvelope = true;
+      }
+    }
+    if (hasEnvelope) {
       art.adsrFields = akaoSnesEnvelopeFor(ctAdsr1, ctAdsr2);
       art.adsr = adsrFromFields(art.adsrFields.data());
       ++envelopeRows;
@@ -2004,6 +2281,7 @@ std::shared_ptr<const AkaoBank> buildSnesRomSlotBankForImport(std::span<const st
     bank.articulationNames.push_back(std::move(articulationName));
     bank.samples.insert(bank.samples.end(), transcoded.blocks.begin(), transcoded.blocks.end());
     cursor += static_cast<std::uint32_t>(transcoded.blocks.size());
+    resolvedOffsets.push_back(locatedOffset);
     if (entry.resident != 0) ++residentRows;
   }
   if (count != 0 && skippedSlots == count) {
@@ -2024,7 +2302,8 @@ std::shared_ptr<const AkaoBank> buildSnesRomSlotBankForImport(std::span<const st
   // one `appendCtPwmPulseRow` builds for the `.spc` route -- frames, tuning, envelope, name, stored sample.
   bool pwmRow = false;
   std::size_t pwmFrames = 0;
-  if (plan->pwm != 0) {
+  const std::uint8_t pwmFlag = useIndexPlan ? plan->pwm : contentPlan->pwm;
+  if (pwmFlag != 0) {
     const CtPwmPulseRow row =
         appendCtPwmPulseRow(bank, cursor, /*sourceBrrOffset=*/0, kCtPwmSourceBrrBytes);
     pwmRow = row.appended;
@@ -2047,15 +2326,22 @@ std::shared_ptr<const AkaoBank> buildSnesRomSlotBankForImport(std::span<const st
   CtPercussionAppend drums;
   CtDrumKit kit;
   std::string kitWhy;
-  {
+  std::uint32_t kitArrayBase = 0;
+  if (useIndexPlan) {
     std::vector<std::uint16_t> slots;
     slots.reserve(count);
-    for (std::size_t i = first; i < first + count; ++i) {
-      slots.push_back(entries[i].slot);
+    for (std::size_t row = 0; row < count; ++row) {
+      slots.push_back(entries[row].slot);
     }
-    if (readCtDrumKitFromRom(rom, static_cast<std::size_t>(songIndex), slots, &kit, &kitWhy)) {
+    if (readCtDrumKitFromRom(rom, static_cast<std::size_t>(songIndex), slots, &kit, &kitWhy,
+                             &kitArrayBase)) {
       if (kit.count() > 0) drums = appendCtPercussionRows(bank, programMap, cursor, kit);
     }
+  } else {
+    // THE PERCUSSION ARRAY IS INDEXED BY THE US PLAN'S SONG INDEX. A content-keyed capture has no such index,
+    // so no song-indexed kit is taken for it (the Unknown Fanfare capture strikes no percussion program either).
+    kitWhy = "the content-keyed plan has no US percussion-array index, so no song-indexed kit is taken for "
+             "this capture";
   }
   bank.sampleSize = static_cast<std::uint32_t>(bank.samples.size());
   // ---- THE REST OF THE CARTRIDGE'S SAMPLE LIBRARY -------------------------------------------------
@@ -2078,9 +2364,7 @@ std::shared_ptr<const AkaoBank> buildSnesRomSlotBankForImport(std::span<const st
   std::size_t libraryRows = 0;
   std::size_t libraryRowsSkipped = 0;
   {
-    std::vector<std::uint32_t> usedOffsets;
-    usedOffsets.reserve(count);
-    for (std::size_t i = first; i < first + count; ++i) usedOffsets.push_back(entries[i].romOffset);
+    std::vector<std::uint32_t> usedOffsets = resolvedOffsets;
     std::sort(usedOffsets.begin(), usedOffsets.end());
     const snes::SnesBrrBank library = snes::extractSnesBrrBankFromRom(rom);
     for (const snes::SnesBrrSample& record : library.samples) {
@@ -2141,7 +2425,8 @@ std::shared_ptr<const AkaoBank> buildSnesRomSlotBankForImport(std::span<const st
 
   if (detail != nullptr) {
     char line[1600];
-    const char* snapshot = snes::ctRomSongSnapshot(songIndex);
+    const char* snapshot = useIndexPlan ? snes::ctRomSongSnapshot(songIndex) : contentPlan->title;
+    const char* planSource = useIndexPlan ? "the matched snapshot" : "the content-keyed capture";
     // THE ENVELOPE SENTENCE. This used to end every CT ROM report with "the ADSR envelope is the AKAO
     // family default $FF/$E0", which was the bug in prose: the cartridge's per-program pairs are baked
     // (`ct_rom_slot_adsr_generated.h`) and now land on the rows, so the report states how many rows carry
@@ -2158,7 +2443,7 @@ std::shared_ptr<const AkaoBank> buildSnesRomSlotBankForImport(std::span<const st
     const std::size_t recordedLoops = loopedRows + (pwmRow ? 1u : 0u);
     std::snprintf(
         line, sizeof line,
-        "CT ROM slot bank: %zu articulation(s) for SRCN slot(s) %u..%u from the matched snapshot %s -- the "
+        "CT ROM slot bank: %zu articulation(s) for SRCN slot(s) %u..%u from %s %s -- the "
         "cartridge holds the sample bytes, the snapshot recorded which slot each was loaded into; PROGRAM == "
         "SLOT; %zu recorded interior loop(s) kept at the snapshot's own loop points (none chosen); per-slot "
         "tuning %zu row(s) from the snapshot's ARAM $1F00 under the AKAO SNES law, %zu at the bank default; "
@@ -2166,19 +2451,46 @@ std::shared_ptr<const AkaoBank> buildSnesRomSlotBankForImport(std::span<const st
         "row(s) the cartridge does not hold, plus %zu stale one-block entry/entries below the shared import "
         "floor (both routes drop those); %zu PWM row(s): instrument 16's driver-resident pulse is row 16 "
         "with %zu synthesis frame(s) for the Player; %zu drum row(s) + %zu silent row from the cartridge's "
-        "percussion record array (ROM 0x71871 + 36*song; PROGRAM 64+drum index, the entry's own key and "
+        "percussion record array (ROM 0x%X + 36*song; PROGRAM 64+drum index, the entry's own key and "
         "pan; %zu hole index/indices map there)%s%s; plus %zu further library row(s) from the cartridge's "
         "WHOLE sample set, appended after this song's rows and NOT mapped to any program (the sample list "
         "is the whole library, so every named sample -- e.g. the trumpet -- is listed in every song; %zu "
         "record(s) were unusable and skipped); %s",
-        bank.articulations.size(), static_cast<unsigned>(entries[first].slot),
-        static_cast<unsigned>(entries[first + count - 1u].slot), snapshot != nullptr ? snapshot : "?",
-        recordedLoops, tuned, untuned, residentRows, static_cast<std::size_t>(plan->omitted),
-        static_cast<std::size_t>(plan->skippedShort), static_cast<std::size_t>(pwmRow ? 1 : 0), pwmFrames,
-        drums.rows, static_cast<std::size_t>(drums.rows > 0 ? 1 : 0), drums.holes,
+        bank.articulations.size(), static_cast<unsigned>(entries.front().slot),
+        static_cast<unsigned>(entries.back().slot), planSource, snapshot != nullptr ? snapshot : "?",
+        recordedLoops, tuned, untuned, residentRows,
+        useIndexPlan ? static_cast<std::size_t>(plan->omitted) : std::size_t{0},
+        useIndexPlan ? static_cast<std::size_t>(plan->skippedShort) : std::size_t{0},
+        static_cast<std::size_t>(pwmRow ? 1 : 0), pwmFrames,
+        drums.rows, static_cast<std::size_t>(drums.rows > 0 ? 1 : 0),
+        static_cast<unsigned>(kitArrayBase != 0 ? kitArrayBase : kCtDrumRecordRomBase), drums.holes,
         kitWhy.empty() ? "" : "; NO KIT: ", kitWhy.empty() ? "" : kitWhy.c_str(), libraryRows,
         libraryRowsSkipped, envelopeNote);
     *detail = line;
+    if (!useIndexPlan) {
+      *detail += "; this song's track region (SHA-256 0x" + hexText(trackHash) +
+                 ") matches the content-keyed plan " + contentPlan->title +
+                 " -- the US slot map has no index for this capture, and its rows carry no US offsets, so they "
+                 "were located purely by the content join";
+    }
+    // THE REGIONAL-RELOCATION SENTENCE (2026-10-27). Only emitted when the image is not the recorded US dump,
+    // so the US report line is unchanged; a relocated image says exactly how the join was proven.
+    if (relocatedRows != 0) {
+      *detail += "; the image's samples are a REGIONAL RELOCATION of the recorded cartridge: " +
+                 std::to_string(relocatedRows) + " of " + std::to_string(relocatedRows + recordedRows) +
+                 " row(s) were located by content fingerprint and verified against each payload's SHA-256";
+      if (useIndexPlan && recordedDelta.has_value()) {
+        const std::int64_t delta = *recordedDelta;
+        *detail += std::string(" (uniform offset ") + (delta < 0 ? "-" : "+") + "0x" +
+                   hexText(delta < 0 ? static_cast<std::uint64_t>(-delta)
+                                     : static_cast<std::uint64_t>(delta)) +
+                   ")";
+      }
+      if (kitArrayBase != 0 && kitArrayBase != kCtDrumRecordRomBase) {
+        *detail += "; its percussion record array sits at ROM 0x" + hexText(kitArrayBase) +
+                   " (the US base 0x71871 is shifted too), read from the image";
+      }
+    }
     if (skippedSlots != 0) {
       *detail += "; " + std::to_string(skippedSlots) +
                  " recorded slot(s) SKIPPED because this image could not supply them (last: " +

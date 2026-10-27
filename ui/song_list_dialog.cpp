@@ -654,8 +654,11 @@ void SongListDialog::updateCatalogInfoRow(int row) {
                                    : QString::fromStdString(rom_.title));
 
   // THE DRIVER AND THE HARDWARE from the registry the import itself uses (the reason `setRomSongs`
-  // takes a driver id): the column cannot promise a driver the load will not pick.
-  const std::string driverId = !catalog_.driverId.empty() ? catalog_.driverId : romDriverId_;
+  // takes a driver id): the column cannot promise a driver the load will not pick. A row with its own source
+  // driver (a mixed catalogue's SFC/SNES rows) states that source, not the catalogue's family.
+  const std::string driverId = !song.sourceDriverId.empty()
+                                   ? song.sourceDriverId
+                                   : (!catalog_.driverId.empty() ? catalog_.driverId : romDriverId_);
   const auto* driver = driverId.empty() ? nullptr : akseq::config::driverById(driverId);
   if (driver != nullptr) {
     infoRow(Field::Driver).value->setText(QString::fromStdString(akseq::loc::tr(driver->title)));
@@ -763,9 +766,17 @@ void SongListDialog::onRowChanged(int row) {
     // title, the address and the byte count, and the driver registry supplies the rest.
     tabRow_[static_cast<std::size_t>(songListTabIndex(activeKind_))] = row;
     updateCatalogInfoRow(row);
-    // THE SUGGESTED TARGET FOLLOWS THE SOURCE'S OWN DRIVER through the same registry rule the load
-    // applies (docs/86); an unidentified source uses the lowest target, ff7, exactly as the NES rows do.
-    const std::string driverId = !catalog_.driverId.empty() ? catalog_.driverId : romDriverId_;
+    // THE SUGGESTED TARGET FOLLOWS THE ROW'S OWN SOURCE through the same registry rule the load applies
+    // (docs/86). A mixed catalogue (the CT PSX paired list) states each row's source: its SFC/SNES rows are
+    // cartridge songs and must suggest the CT SNES writer, not the disc's PlayStation default (FF9). An
+    // unidentified source uses the lowest target, ff7, exactly as the NES rows do.
+    const auto& rows = catalog_.rows(activeKind_);
+    const std::string rowDriver =
+        row < static_cast<int>(rows.size()) ? rows[static_cast<std::size_t>(row)].sourceDriverId
+                                            : std::string();
+    const std::string driverId = !rowDriver.empty()
+                                     ? rowDriver
+                                     : (!catalog_.driverId.empty() ? catalog_.driverId : romDriverId_);
     const akseq::driver::OutputDriver* target =
         driverId.empty() ? nullptr : akseq::driver::outputTargetForSource(driverId);
     suggestOutputDriver(target != nullptr ? std::string(target->id()) : std::string("ff7"));

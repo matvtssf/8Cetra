@@ -47,6 +47,11 @@ MAPPING = {
         ["tools/make_ct_rom_slot_map.py"],
     "core/include/akseq/codec/snes/ct_rom_song_titles_generated.h":
         ["tools/make_ct_rom_slot_map.py"],
+    # THE CT CONTENT JOIN KEYS (docs/124 section 124.6): one identifier per slot-plan row, derived from the
+    # US cartridge fixture plus the committed slot map above, so the import path can find the same payload
+    # bytes in a regional revision that moved them (the Japan cartridge inside the CT PSX disc).
+    "core/include/akseq/codec/snes/ct_rom_sample_fingerprints_generated.h":
+        ["tools/make_ct_rom_sample_fingerprints.py"],
     # THE CT PER-PROGRAM ENVELOPE TABLE: generated from the slot plan above plus the snapshots, so it
     # shares that join's provenance but not its generator.
     "core/include/akseq/codec/snes/ct_rom_slot_adsr_generated.h":

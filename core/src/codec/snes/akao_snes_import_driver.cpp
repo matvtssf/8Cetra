@@ -7,6 +7,8 @@
 
 #include "akseq/codec/snes/akao_snes_import_driver.h"
 
+#include "akseq/base/sha256.h"  // the content-keyed plan's track hash (generated fingerprints header)
+
 #include "akseq/codec/snes/ninspc_spc.h"
 
 #include "akseq/codec/snes/akao_snes_v1.h"
@@ -23,6 +25,7 @@
 #include "akseq/config/instrument_catalog.h"
 #include "akseq/codec/snes/ff6_rom_songs_generated.h"
 #include "akseq/codec/snes/ct_rom_slot_map_generated.h"
+#include "akseq/codec/snes/ct_rom_sample_fingerprints_generated.h"  // content-keyed plan titles + hashes
 #include "akseq/codec/snes/ct_rom_song_titles_generated.h"
 // THE CHRONO TRIGGER SOUND-EFFECT NAMES. The cartridge names none: these are the Chrono Compendium
 // pack's (generated header, provenance in its banner); the driver falls back to "Sound Effect XX" when
@@ -278,6 +281,22 @@ std::vector<SnesImportSong> ff6ListSongs(std::span<const std::uint8_t> rom) {
       const char* named = plan != nullptr && plan->matched != 0 && plan->trackSpan == entry.span
                               ? ctRomSongTitle(static_cast<int>(i))
                               : nullptr;
+      // A REGIONAL REVISION CAN HOLD A SONG THE US TABLE HAS NO INDEX FOR (the Japan cartridge on the CT PSX
+      // disc carries "Unknown Fanfare" at two headers the US plan does not name). The content-keyed plan is
+      // matched on the track region's own SHA-256, so that song gets its capture's title instead of a
+      // positional placeholder, and the index-keyed title above stays gated exactly as before.
+      if (named == nullptr && entry.span != 0 &&
+          static_cast<std::uint64_t>(entry.romTrackRegion) + entry.span <= rom.size()) {
+        base::Sha256 hash;
+        hash.update(rom.subspan(entry.romTrackRegion, entry.span));
+        const std::array<std::uint8_t, 32> digest = hash.finish();
+        std::uint64_t trackHash = 0;
+        for (int byte = 7; byte >= 0; --byte) trackHash = (trackHash << 8) | digest[static_cast<std::size_t>(byte)];
+        if (const CtRomContentPlan* content = ctRomContentPlanForTrackHash(trackHash);
+            content != nullptr && content->title != nullptr && content->title[0] != '\0') {
+          named = content->title;
+        }
+      }
       song.title = named != nullptr ? std::string(named) : ff6DiscoveredTitle(entry, i);
     } else {
       song.title = ff6DiscoveredTitle(entry, i);

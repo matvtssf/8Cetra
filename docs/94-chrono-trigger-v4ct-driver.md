@@ -165,8 +165,13 @@ parity test compares all 22; sections 6B and 4.2.) `play::buildSnesRomSlotBankFo
 builds the bank from the plan (the per-row transcode is the SAME `transcodeSnesBrrSample` the `.spc` slot
 bank calls, with the recorded loop start kept), applies `snesTuningKeyForWord`, names rows like the `.spc`
 route and appends the shared PWM row. `programMap[slot] = row` and `programMapIsPerSong = false`. The plan's
-`trackSpan` is an integrity gate: a different or patched dump falls back to the auto bank with a named
-reason rather than reading the wrong ROM bytes as samples. `ui/shell.cpp` passes the ROM song index at all
+`trackSpan` is an INDEX gate, not a dump check since 2026-10-27 (docs/124 section 124.6): when the image's song
+does not match the index plan's span, the bank builder now (a) tries a content-keyed plan for the track region's
+SHA-256 (the Japan register's "Unknown Fanfare" headers) and (b) otherwise resolves each recorded row by CONTENT
+(baked FNV anchor + SHA-256 verifier) so a regional revision that moved the same bytes -- the Japan cartridge on
+the CT PSX disc, whose payloads are all byte-identical 0x92 bytes lower -- plays the right samples instead of
+reading the US offsets. Only a row the image genuinely does not hold is skipped, with a named reason. `ui/shell.cpp`
+passes the ROM song index at all
 three bank sites (open, Song List preview, mapping-dialog photo), and the report prints the slot-bank line
 instead of the auto bank's "NO program->sample map" sentence; a header with no matched snapshot keeps the
 auto bank and says why.
