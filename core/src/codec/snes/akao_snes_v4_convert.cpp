@@ -750,10 +750,10 @@ constexpr Ff6BsGameCommandRule kFf6BsGameCommandRules[] = {
     AKSEQ_BSGAME_RULE(0xE6, Mapped, "$E6 LegatoOn -> FF7 0xD0 LegatoOn at the notes it covers"),
     AKSEQ_BSGAME_RULE(0xE7, Mapped, "$E7 LegatoOff is a ret stub: nothing to emit"),
     AKSEQ_BSGAME_RULE(0xE8, Mapped,
-                      "$E8 OnetimeDuration: the BSGAME decoder APPLIES it to the next note's length "
-                      "(Ff6Note::durationOverridden), so no command is dropped; the converter writes that "
-                      "length through FF7's duration table (exact note+ties plan; 1/2/5 ticks rounded and "
-                      "NAMED - FF6/CT keep their existing counted drop)"),
+                      "$E8 OnetimeDuration: the decoder APPLIES it to the next note-like's length for EVERY "
+                      "V4 variant (Ff6Note::durationOverridden), so no command is dropped; the converter "
+                      "writes that length through FF7's duration table (exact note+ties plan; 1/2/5 ticks "
+                      "rounded and NAMED)"),
     AKSEQ_BSGAME_RULE(0xE9, Approximation, "$E9 JumpToSfxLo: no FF7 cue; counted"),
     AKSEQ_BSGAME_RULE(0xEA, Approximation, "$EA JumpToSfxHi: no FF7 cue; counted"),
     AKSEQ_BSGAME_RULE(0xEB, End, "BSGAME $EB is a terminator with one operand byte: the track ends here"),
@@ -2369,19 +2369,15 @@ std::size_t adsrSlotEvents = 0;
         case 0xE7:  // LegatoOff - the same stub
           break;
         case 0xE8:  // OnetimeDuration
-          if (variant == Ff6Variant::BsGame) {
-            // THE BSGAME DECODER APPLIES THIS ONE, SO THE CONVERTER LOSES NOTHING. RD's driver really does
-            // use `$E8` to override the next note's length (MEASURED by rd-decode: 363 sites, and without it
-            // `02 Under the Moonlight`'s max tick is 69,912 against VGMTrans' 9,022 -- with it, 9,024), so the
-            // decoder sets `Ff6Note::durationOverridden` and the note carries the overridden length into the
-            // converter's emitter. The command byte itself therefore emits nothing and drops nothing; that is
-            // why the BSGAME classification table classes `$E8` MAPPED rather than approximated.
-            tally.bump("a BSGAME $E8 OnetimeDuration was APPLIED by the decoder (the next note's length is "
-                       "its operand), so the converter emits nothing and loses nothing");
-          } else {
-            tally.bump("$E8 one-time duration dropped: it overrides the next note's length in FF6's "
-                       "driver, and the notes here carry their own lengths");
-          }
+          // THE DECODER APPLIES THIS ONE FOR EVERY V4 VARIANT, SO THE CONVERTER LOSES NOTHING. RD's driver
+          // really does use `$E8` to override the next note-like's length (MEASURED by rd-decode: 363 sites,
+          // and without it `02 Under the Moonlight`'s max tick is 69,912 against VGMTrans' 9,022 -- with it,
+          // 9,024). CT's measurement is the delayed-start fix: `118 Boss Battle 1`'s first notes are tick 2
+          // in the VGMTrans MIDI, and ignoring the override delayed six tracks by 190 ticks. The decoder sets
+          // `Ff6Note::durationOverridden` and the note carries the overridden length into the emitter, so the
+          // command byte itself emits nothing and drops nothing -- `$E8` is MAPPED for every variant.
+          tally.bump("an $E8 OnetimeDuration was APPLIED by the decoder (the next note-like's length is its "
+                     "operand), so the converter emits nothing and loses nothing");
           break;
         case 0xE9: case 0xEA:
           tally.bump("an SFX jump: no song in the 77-song census uses one");

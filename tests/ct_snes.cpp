@@ -727,7 +727,33 @@ void retailSnapshots() {
         Check(false, "ROM song 1 decodes for its echo check: " + other.error.detail);
       }
 
-      // THE DRIVER'S OWN $C8 SLIDE ANNOTATION, on the ROM route (2026-10-27). Before the $1F00 tuning
+      // THE DELAYED START WAS `$E8 OnetimeDuration` BEING IGNORED (2026-10-27). The user: "Boss Battle 1 has a
+      // weird delayed start... the sequence is delaying causing the music to desync." Every track of the
+      // reported song ends its setup with `$E8 02`; the FF6/CT walks used to ignore that operand, so the leading
+      // rest took the ladder's 192 ticks and tracks 0/1/4/6/7 began 190 ticks after tracks 2/3. The in-tree
+      // VGMTrans oracle `scratch/ct/vgm2/Boss Battle 1.mid` (PPQN 48, 90.22 BPM) puts the first notes at
+      // 2/2/96/96/2/98/2/2, and this pins the decode to exactly that.
+      if (const auto boss = snes::decodeFf6RomSongToFf7(rom, 41); boss.ok()) {
+        const std::int32_t expectedFirstNote[8] = {2, 2, 96, 96, 2, 98, 2, 2};
+        bool firstNotesMatch = boss.value.tracks.size() >= 8;
+        std::string actual;
+        for (std::size_t t = 0; t < 8 && boss.value.tracks.size() >= 8; ++t) {
+          std::int32_t first = -1;
+          for (const auto& e : boss.value.tracks[t].events) {
+            if (e.category == akseq::codec::akao::Category::Note && e.key >= 0) {
+              first = e.tick;
+              break;
+            }
+          }
+          actual += (actual.empty() ? "" : "/") + std::to_string(first);
+          if (first != expectedFirstNote[t]) firstNotesMatch = false;
+        }
+        Check(firstNotesMatch,
+              "Boss Battle 1's eight tracks open at 2/2/96/96/2/98/2/2, the VGMTrans oracle's ticks (the "
+              "$8 02 one-shot duration is honoured, so no track is delayed 190 ticks); got " + actual);
+      } else {
+        Check(false, "Boss Battle 1 (ROM song 41) decodes: " + boss.error.detail);
+      }
       // words reached this route, `ff6AnnotateCtDriverPitchSlides` returned 0 here and the converter used the
       // semitone-ratio model for every CT ROM bend. Frog's Theme is the reported song and carries 34 $C8
       // sites; they must now be annotated with the driver's own ramp. (Song 24 has no $C8 at all -- its

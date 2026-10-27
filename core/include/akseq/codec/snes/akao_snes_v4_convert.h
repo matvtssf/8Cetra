@@ -385,11 +385,12 @@ inline constexpr double kFf7TuningCentsPerUnit = 6.25;
 //            EchoVolume and the second PanFade all keep their measured FF6 mappings and their existing
 //            loss tallies. Two of them are counted drops there and stay counted drops HERE (never
 //            silent): `$E1` ADSR-default (FF6's table is runtime-built) and `$E9`/`$EA` SFX jumps.
-//            `$E8` OnetimeDuration is the exception the BSGAME DECODER removes: RD's driver really
-//            applies it (measured 363 sites; without it `02 Under the Moonlight`'s max tick is 69,912
-//            against VGMTrans' 9,022, with it 9,024), so the BSGAME decoder overrides the next note's
-//            length and the command itself is a LOSSLESS mapping -- no command-level drop
-//            (FF6/CT keep their counted drop, unchanged). [M rd-decode measurement] The CONVERTER keeps
+//            `$E8` OnetimeDuration is applied by the DECODER FOR EVERY V4 VARIANT (2026-10-27; it used to be
+//            BSGAME-only. RD's measurement: 363 sites; without it `02 Under the Moonlight`'s max tick is 69,912
+//            against VGMTrans' 9,022, with it 9,024. CT's measurement: `118 Boss Battle 1`'s first notes are
+//            tick 2 against the VGMTrans MIDI, and ignoring the override delayed six tracks by 190 ticks). The
+//            decoder therefore overrides the next note-like's length and the command itself is a LOSSLESS
+//            mapping -- no command-level drop for any variant. The CONVERTER keeps
 //            that exact span in the model (`deltaTime` = the source ticks) and, for FF7, writes a length
 //            that is not directly one of FF7's eleven duration values via the exact
 //            `0xA2 NextNoteLength` cue -- so NOTHING is rounded (see the cue block below).

@@ -2565,3 +2565,9 @@ reverting the fix leaves the level at 32767 instead of 0). `ct_snes` 533/0. docs
 Boss Battle 1 / Bike Chase / Last Battle remain open: source ticks equal model ticks on both routes (the tempo at
 operand 90 is 90.21 BPM through the CT law), so no conversion-level tick shift was found; the desync must be
 named against a concrete reference before changing playback timing.
+
+Delayed starts (2026-10-27): the reported Boss Battle 1 / Bike Chase / Last Battle delay was `$E8 OnetimeDuration`
+ignored by the FF6/CT walks (it was honoured only for BSGAME). VGMTrans applies it for every V4 variant; the in-tree
+oracle `scratch/ct/vgm2/Boss Battle 1.mid` puts the first notes at tick 2/2/96/96/2/98/2/2 while the old decode put
+six tracks at 192 (190 ticks late vs the others = the desync). The decoder now applies it for every variant, so
+Boss Battle 1's render is at full level from 0.0 s instead of 2.5 s; ct_snes 534/0 pins the oracle ticks. docs/94 6J.

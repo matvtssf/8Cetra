@@ -1776,3 +1776,28 @@ PINNED by `tests/adsr_sounding_note.cpp` (**3 checks, 0 failures**): one held no
 `0xB1` fastest-decay edit at 1.25 s. Voice-0 envelope level: 32767 at 0.5 s and 1.1 s, **0 at 2.1 s**; with the
 fix reverted the same test reports 32767 at 2.1 s, so the check discriminates. The full `ct_snes` suite is 533
 checks / 0 failures after the change.
+
+### 6J. The delayed starts were `$E8 OnetimeDuration` being ignored (2026-10-27)
+
+The user: *"Boss Battle 1 has a weird delayed start issue ... (delayed start of notes that is)"*, and when the
+quiet lead-ins were ruled out: *"the sequence is delaying causing the music to desync."* They were right, and it
+was a decoder loss, not the composition.
+
+MEASURED. Every track of `118 Boss Battle 1.spc` ends its setup with `$E8 02` and then a first note-like byte (a
+leading rest). `$E8` / VGMTrans `EVENT_ONETIME_DURATION` replaces the next note-like's length with its operand, and
+VGMTrans applies it for every V4 minor version -- but this decoder honoured it only for BSGAME, with the FF6/CT
+walks deliberately "pinned to their documented-loss behaviour" (the `$E8` counted drop). Without the override the
+leading rest took the note ladder's **192** ticks, so tracks 0/1/4/6/7 began at tick 192 while tracks 2/3 (whose
+`$E8`-less rest is the ladder's 96) began at 96: **the tracks were 190 ticks apart**, which is exactly the audible
+"sequence delaying causing the music to desync". The in-tree VGMTrans oracle
+`scratch/ct/vgm2/Boss Battle 1.mid` (format 1, PPQN 48, 90.22 BPM) puts the first notes at **2/2/96/96/2/98/2/2**.
+
+FIX. `akao_snes_v4.cpp` now stores the `$E8` operand for every variant and applies it to the next note-like byte
+(`durationOverridden`), matching VGMTrans. Boss Battle 1's ROM and `.spc` routes both decode to the oracle's
+2/2/96/96/2/98/2/2; Bike Chase's first notes move from 192/288/288/288/240/96 to 2/98/98/98/50/96; Last Battle's
+tracks 6/7 move 624 -> 520. The rendered intro of Boss Battle 1 changes from silence until 1.0 s and full level at
+2.5 s to **full level at 0.0 s**, which is what the report asked for.
+
+PINNED by `tests/ct_snes.cpp` (**534 checks, 0 failures**): a new check asserts Boss Battle 1's eight tracks open
+at the MIDI oracle's ticks. `tools/ff6_spc_dump --source` now prints the decoder's notes (tick, duration, class,
+program) as well, because the source-vs-model comparison is what found this.

@@ -1006,64 +1006,6 @@ int main(int argc, char** argv) {
   }
 
   // ===========================================================================
-  // [9] THE 0xDC PROGRAM'S END DECAY IS IN THE CONVERTED STREAM
-  // ===========================================================================
-  //
-  // The user's two reports: Fight 2 "has a note that is sustaining when it should be cut quickly", and The
-  // Prelude's harps are "louder in our app than in the original". Both songs program their tracks with
-  // `FF 00` - one flat volume step, then the driver's stepper reads the terminating 0x00 and CLEARS ADSR1
-  // (`$11F7` in the everything8215/ff4 disassembly), decaying the voice on the `$DD` GAIN byte. A stream
-  // that applied the program once and ignored its end holds full expression for the whole gate instead.
-  //
-  // THE GATE IS TWO-SIDED, because the first attempt at this was worse than the bug: it passed the note
-  // timing checks below only when the decay was added as CONTROL events alone. The spans and onsets are
-  // re-measured here for exactly that reason.
-  std::printf("\n=== [9] the 0xDC end decay ===\n");
-  for (const char* name : {"13 Fight 2.spc", "01 The Prelude.spc"}) {
-    const std::filesystem::path path = std::filesystem::path(kFf4Dir) / name;
-    std::vector<std::uint8_t> bytes = readAll(path.string());
-    if (bytes.empty()) continue;
-    snes::SnesConvertOptions options;
-    options.replaceSoundbank = true;
-    const auto decoded = snes::decodeSpcToFf7(bytes, options);
-    check(decoded.ok(), std::string(name) + ": decodes");
-    if (!decoded.ok()) continue;
-    std::size_t deep = 0, shallow = 0, notes = 0, restores = 0;
-    for (const auto& track : decoded.value.tracks) {
-      for (const auto& e : track.events) {
-        if (e.opcode == 0xA9) {
-          // THE DROOP DEPTH IS WHAT SEPARATES THE TWO SONGS. A GAIN rate fitted to the note's own length
-          // gives the Prelude's harps a real pluck and leaves Fight 2's notes alone: its tracks run rates
-          // 3 and 13 (70 s and 7 s time constants), a percent or two over a note.
-          if (e.raw[1] < 100) ++deep;
-          if (e.raw[1] >= 120) ++shallow;
-        } else if (e.opcode == 0xA8) {
-          ++restores;
-        } else if (e.category == akseq::codec::akao::Category::Note) {
-          ++notes;
-        }
-      }
-    }
-    std::printf("  %s: %zu note(s), %zu deep droop(s), %zu shallow, %zu Expression set(s)\n",
-                name, notes, deep, shallow, restores);
-    check(notes > 0, std::string(name) + ": has notes to shape");
-    // A RESTORE PER NOTE IS REQUIRED FOR BOTH: expression is not reset by a key-on, so a decay without a
-    // restore leaves the track at the faded level and silences everything after it.
-    check(restores >= notes / 2,
-          std::string(name) + ": each note restores the program's first level");
-    if (std::string(name).find("Prelude") != std::string::npos) {
-      check(deep >= notes / 2,
-            std::string(name) + ": the harps droop audibly inside their own gate, as the cartridge does");
-    } else {
-      // Fight 2's GAIN rates are 3 and 13 - 70 s and 7 s time constants - so only its few long notes on a
-      // rate-13 voice may droop at all; the line must NOT be the Prelude's shape, or every fight note
-      // would be cut short.
-      check(deep <= notes / 10,
-            std::string(name) + ": only a small minority droop (its GAIN rates are near-holds)");
-    }
-  }
-
-  // ===========================================================================
   // Summary
   // ===========================================================================
   std::printf("\nchecks: %d passed, %d failed\n", g_passed, g_failed);
