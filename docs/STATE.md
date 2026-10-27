@@ -2504,8 +2504,8 @@ Measured: on the Japan ROM song 24 now reports 76 articulations / 13 recorded lo
 3 drum rows with track names `sfx`/`water`/`timpani` -- identical to the US dump -- and all 82 real songs build
 a slot bank (80 index plans relocated by content, 2 content-keyed), 0 auto-bank fallbacks. On the disc
 catalogue, `--iso` SFC row 48 (`Fanfare 1 (SFC/SNES)`) opens with the same track names as the cartridge
-route. Tests: `ct_snes` 519 checks, `sntp_iso` 55 checks, both 0 failures; full ctest 187/187 passed (404.24 s); packaged into
-`dist\8Cetra` and re-measured on the promoted exe (__PACKAGE__). Documented, with the measured offsets and the
+route. Tests: `ct_snes` 519 checks, `sntp_iso` 55 checks, both 0 failures; full ctest on the shared tree 187/187 passed (404.24 s); the clean-worktree package gate is 186/187 with the pre-existing unrelated ninspc_decode_audit red named in docs/124.6b; packaged into
+`dist\8Cetra` and re-measured on the promoted exe (packaged from a clean worktree at e969ef4, dist\8Cetra-e969ef4-win64.zip sha256 44A45276496E6E187F470A873A17CB2C4883D08A15F8A60C94BCF6481E7B90A0, promoted to dist\8Cetra and re-run on the disc). Documented, with the measured offsets and the
 content-join design, in `docs/124` section 124.6.
 Follow-up from the same report: the Song List's per-row target suggestion for a mixed catalogue resolved
 through the DISC's id (`ctpsx` -> FF9), so selecting an SFC/SNES row suggested FF9 even though opening it

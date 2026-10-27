@@ -326,3 +326,23 @@ Pinned by the ISO block of `--selftest-song-tabs` (**PASS**): `song tabs iso tar
 ct (want ct); PSX row suggests ff9 (want ff9)`. The same run also exposed and fixed an unrelated empty-tab
 false FAIL on a disc with zero detected effects (`effectsOk` counted a missing list widget as -1 rows); the CT
 disc's 0-effect tab is now a legitimate PASS, and its full ISO line reads `253 music, 0 sound effects`.
+
+### 124.6b Package and the clean-worktree gate (2026-10-27)
+
+Packaged from a **clean worktree** detached at this round's fix commit `e969ef4` (the shared main tree was
+carrying another agent's in-flight `akao_snes_v1.cpp` / `akao_bank.cpp` / `snes_gain.h` edits, which are NOT in
+the package), with `tools/package_dist.ps1 -BuildDir build-ui`. That worktree's gates: full Release/Ninja build
+with the fixtures junctioned in for the tests; **ctest 186/187** -- the single red test is
+`ninspc_decode_audit`'s "`$00` is the End event" check, a pre-existing N-SPC item unrelated to this commit (the
+same test is red in the shared tree before and after this round's changes); **every CT test is green**
+(`ct_snes` 519 checks, `sntp_iso` 55); `selftests_all.ps1` 16/16; `--ui-strings` 261/261 in en and ja; zero
+warnings in `ui/`. Artifact: `dist\8Cetra-e969ef4-win64.zip` (18.5 MB, 41 entries, sha256
+`44A45276496E6E187F470A873A17CB2C4883D08A15F8A60C94BCF6481E7B90A0`), promoted into `dist\8Cetra`.
+
+The **promoted** `dist\8Cetra\8Cetra.exe` was re-measured on this machine: `--iso <cue> --selftest-song-tabs`
+PASS including `song tabs iso target: PASS: SFC row suggests ct (want ct); PSX row suggests ff9 (want ff9)`;
+`--rom <Japan ROM> --snes-song 24 --report` prints the content-join relocation and the track names
+`sfx/sfx/sfx/sfx/Drum 2: rsnare/timpani/...`; `--iso <cue> --iso-song 48 --report` shows
+`target bake target=ct source=ct` and the same track names as the cartridge route. The zip's sha256 matches the
+packaged file, and the package's own checks (isolated staging, launch screenshot, `--selftest-edit`,
+`--selftest-ui`, ui-strings both locales) all passed.
