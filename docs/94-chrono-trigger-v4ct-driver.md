@@ -1801,3 +1801,20 @@ tracks 6/7 move 624 -> 520. The rendered intro of Boss Battle 1 changes from sil
 PINNED by `tests/ct_snes.cpp` (**534 checks, 0 failures**): a new check asserts Boss Battle 1's eight tracks open
 at the MIDI oracle's ticks. `tools/ff6_spc_dump --source` now prints the decoder's notes (tick, duration, class,
 program) as well, because the source-vs-model comparison is what found this.
+
+### 6K. A past-the-word pitch target is not annotated (2026-10-27, the bend-wrap report)
+
+After the ADSR fix the user reported: *"the bends are kinda glitching out by pitch wrapping."* Measured while
+chasing it: Frog's Theme's `$C8` sites are an ALTERNATING pair every 12 ticks -- length 12 with -2 semitones, then
+length 12 with +2 -- and Quiet Beach's ramps are larger (up to -45 on a 56-tick ramp). The converter's
+`ff6AnnotateCtDriverPitchSlides` computes a slide's origin/target through `ff6PitchTargetRoutine`, whose virtual
+note is masked to eight bits and shifted by `octave-4`: a ramp that drives the accumulator past the routine's
+word returns **0**, and that zero was being pushed as a driver target. `snesDriverSlideSeries` then takes
+`log2(position/base)` of an impossible ratio, and the Player's 14-bit wrap turns the result into an unrelated
+pitch -- a wrap-shaped glitch. Annotation now refuses a slide whose target or origin is 0 and leaves it to the
+smooth additive `0xA4` model; every annotated slide must carry a real origin, target and base.
+
+Pinned in `tests/ct_snes.cpp` (**535 checks, 0 failures**): every annotated bend of Quiet Beach carries a real
+origin/target/base. This is a harden of the wrap class, not yet a confirmation that it is the exact gesture the
+user heard: the reconstructed targets for Frog's Theme are all inside the register (683->767, 7200->10784), so the
+next measurement needs the song/gesture that wraps.

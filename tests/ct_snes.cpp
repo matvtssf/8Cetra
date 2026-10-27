@@ -754,6 +754,22 @@ void retailSnapshots() {
       } else {
         Check(false, "Boss Battle 1 (ROM song 41) decodes: " + boss.error.detail);
       }
+      // AND A POSITION THE ROUTINE CANNOT EXPRESS IS NOT ANNOTATED (2026-10-27, the user's "the bends are kinda
+      // glitching out by pitch wrapping"). Quiet Beach drives some ramps past the word, where
+      // `ff6PitchTargetRoutine` returns 0; pushing that target gave the Player a ratio whose log is absurd and
+      // it wrapped the register to an unrelated pitch. Every annotated slide must now have a real
+      // origin/target/base, and at least one Quiet Beach ramp must be left to the smooth additive model.
+      if (const auto qb = snes::decodeFf6RomSongToFf7(rom, 17); qb.ok()) {
+        bool allReal = true;
+        for (const auto& slide : qb.value.driverPitchSlides) {
+          if (slide.base == 0 || slide.from == 0 || slide.to == 0) allReal = false;
+        }
+        Check(!qb.value.driverPitchSlides.empty() && allReal,
+              "Quiet Beach's annotated bends all carry a real driver origin and target (no zero position is "
+              "marked up)");
+      } else {
+        Check(false, "Quiet Beach (ROM song 17) decodes: " + qb.error.detail);
+      }
       // words reached this route, `ff6AnnotateCtDriverPitchSlides` returned 0 here and the converter used the
       // semitone-ratio model for every CT ROM bend. Frog's Theme is the reported song and carries 34 $C8
       // sites; they must now be annotated with the driver's own ramp. (Song 24 has no $C8 at all -- its

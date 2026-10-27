@@ -3131,6 +3131,14 @@ std::size_t ff6AnnotateCtDriverPitchSlides(Sequence& sequence, const Ff6ConvertO
           accum == semitones
               ? p0
               : ff6PitchTargetRoutine(baseVirtual + accum - semitones, scaleLow, scaleHigh, 0, table);
+      // A ZERO FROM/TO IS THE ROUTINE'S "PAST THE WORD", NOT A PITCH (2026-10-27, the user's "the bends are
+      // kinda glitching out by pitch wrapping"). `ff6PitchTargetRoutine` masks the virtual note to 8 bits and
+      // shifts by (octave-4); a slide that drives the accumulator below note 0 (Quiet Beach's big negative
+      // ramps) or above 255 returns 0. Pushing that as a driver target gives `snesDriverSlideSeries` a ratio
+      // whose log is absurd, so the Player wrapped the register to an unrelated pitch -- the glitch. The
+      // additive `0xA4` model (smooth, ratio-based, no wrap) is the right fallback for a position the driver's
+      // own routine cannot express; only slides with a real origin AND target are annotated.
+      if (target == 0 || from == 0) continue;
       sequence.driverPitchSlides.push_back(akseq::codec::akao::DriverPitchSlide{
           e.tick, static_cast<std::uint8_t>(t), e.raw[0], p0, from, target});
       ++annotated;

@@ -2571,3 +2571,11 @@ ignored by the FF6/CT walks (it was honoured only for BSGAME). VGMTrans applies 
 oracle `scratch/ct/vgm2/Boss Battle 1.mid` puts the first notes at tick 2/2/96/96/2/98/2/2 while the old decode put
 six tracks at 192 (190 ticks late vs the others = the desync). The decoder now applies it for every variant, so
 Boss Battle 1's render is at full level from 0.0 s instead of 2.5 s; ct_snes 534/0 pins the oracle ticks. docs/94 6J.
+
+Bend wrapping (2026-10-27, user: "the bends are kinda glitching out by pitch wrapping"): the driver-slide
+annotation now refuses slides whose `ff6PitchTargetRoutine` origin/target is 0 (the routine's "past the word"),
+which previously reached `snesDriverSlideSeries` as an impossible ratio and let the 14-bit wrap move the pitch to
+an unrelated value; such slides fall back to the smooth additive 0xA4 model. ct_snes 535/0 pins that every
+annotated Quiet Beach bend has a real origin/target. Frog's Theme's bends were measured as alternating -2/+2
+semitones every 12 ticks and their targets are inside the register, so the exact wrapping gesture still needs the
+song/gesture from the user.
