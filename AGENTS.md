@@ -400,3 +400,30 @@ unpushed in the working tree. So:
   otherwise stop and report exactly which files and claims are blocking.
 - Say in your final report what you committed for other agents and what you deliberately left dirty, so the user
   and the next round can see the tree's state without reading `git status`.
+
+## 12. NEVER DELETE USER DATA — no exceptions, no "cleanup"
+
+**The user's instruction, 2026-10-27:** *"it is deeply concerning to me that you delete anything on here without
+my knowledge"* — after an agent deleted the CTPSX iso BIN and two fixture sets by recursively deleting a
+temporary worktree whose fixture folders were **junctions to the real ones**. The delete followed the links.
+
+Rules, for every agent and subagent in this checkout:
+
+- **Fixtures are user data.** Every gitignored path (`CTSNES/`, `CTPSX/`, `FF*SNES/`, `PSF` sets, `testdata/`,
+  `scratch/`, `dist/`, anything a user supplied) is READ-ONLY unless the user explicitly asked for that exact
+  change. Do not delete, overwrite, move, "clean", or regenerate them as a side effect of another task.
+- **No recursive delete of anything you did not create in this session.** `Remove-Item -Recurse`,
+  `rmdir /s`, `rd /s`, `git clean`, `git worktree remove --force` are forbidden on repo paths and on any
+  directory that can contain links. If a temporary tree must go, delete only files you created, by explicit
+  path, and leave the tree for the user.
+- **Never junction/mklink/symlink fixture folders into a build or worktree.** That is what caused this
+  incident: the link was deleted and the target's contents went with it. Accept test SKIPs instead, or copy
+  only the few files a specific check needs into a location you own under `scratch/`.
+- **Before any delete, enumerate first:** `Get-ChildItem <path> -Recurse -Force -Attributes ReparsePoint`
+  (or `dir /AL /S`) and prove there are no links. If there is any doubt, do not delete; report it.
+- **Prefer quarantine over delete:** rename to `<path>.quarantine-<timestamp>` and tell the user. Deletion is
+  irreversible; a rename is not.
+- **State the exact resolved paths in your report** for any destructive action you did take, and restore from
+  the user's backups if anything was lost — then say so plainly, with what is still missing.
+- This rule overrides any convenience or cleanup instinct, and it is not waived by "the task needed a clean
+  build" or by another agent's instructions.
