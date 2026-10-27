@@ -114,10 +114,13 @@ user's `dist\8Cetra\8Cetra.exe` gets the change at the next package.
 
 ## 7. Deliberately not done
 
-- **No workbench catalog rows** for `sidebar.score`/`sidebar.tracker`/`sidebar.sequencer`/`sidebar.mml` in
-  `tools/icon_workbench/icon_workbench.py`. The store installs by filename, so the user can still drop a
-  replacement file in; adding catalog items would make them re-editable in the workbench GUI but needs
-  `icon_dump` reference PNGs regenerated (and those PNGs are tracked, so that is its own change). Not part of
-  this request.
+- **Workbench catalog rows are missing for `sidebar.score` and `sidebar.tracker`** in
+  `tools/icon_workbench/icon_workbench.py` (Sequencer and MML already have catalog items, with `reference/`
+  PNGs generated from the old painted glyphs). The store installs by filename, so editing the file by hand —
+  or pasting it through the workbench under its id — installs it on the next build either way. Adding the two
+  catalog items would let them be re-edited in the workbench GUI but needs `icon_dump` reference PNGs
+  regenerated (and those PNGs are tracked, so that is its own change). Not part of this request. Note also that
+  the workbench GUI itself needs its `svg_render.exe` helper built first (`tools/icon_workbench/CMakeLists.txt`;
+  the 2026-10-25 audit deleted `tools/icon_workbench/build/`).
 - docs/145's "17 genuine assignments" list is now 21; that document is the 2026-10-24 round record and is left
   as written, with this document as the current state.
