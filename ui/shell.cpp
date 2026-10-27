@@ -809,9 +809,11 @@ void MainWindow::applyRailIcons() {
     const int i = b->property("railIndex").toInt();
     if (i < 0 || i >= kRailCount) continue;
     const bool active = (i == railIndex_);
-    // The glyph takes the selection colour when its tab is active, so the rail reads as a state
-    // indicator without a second highlight box.
-    b->setIcon(sidebarIcon(kRail[i].icon, active ? theme_.accentHover : theme_.textDim, metrics::kRailIconSize));
+    // THE GLYPH TAKES PURE WHITE WHEN ITS TAB IS SELECTED (the user, 2026-10-26: "change the active SVG to
+    // pure white when that tab is in view, the blue washes out the grey"). The icon colour is the rail's only
+    // state indicator, so it reads as selection without a second highlight box. White replaced accentHover
+    // because the accent blue is too close to the rail's own blue-grey surface to separate a 21px grey glyph.
+    b->setIcon(sidebarIcon(kRail[i].icon, active ? theme_.railIconActive : theme_.textDim, metrics::kRailIconSize));
   }
 }
 
@@ -9010,12 +9012,16 @@ std::vector<std::string> MainWindow::uiSelfTest() {
   // assignments; the workbench's store bug had leaked earlier SVGs onto later clicks, and those files were
   // quarantined to tools/icon_workbench/svg/_leaked/ rather than installed (see the workbench fix).
   // `transport.snap` is the user's later follow-up ("Change the snap icon to this SVG"), stored beside the
-  // rest, so it belongs in this list like every other assignment.
+  // rest, so it belongs in this list like every other assignment. The four SIDEBAR VIEW icons joined on
+  // 2026-10-26 (Score, Sequencer, Tracker, MML — the user supplied the artwork for those tabs), and Tracker
+  // had no workbench id at all before that round, so it was the one rail glyph still painted.
   {
     const QStringList ids = embeddedSvgIconIds();
     const QStringList expected = {
         QStringLiteral("sidebar.song_list"),      QStringLiteral("sidebar.info"),
         QStringLiteral("sidebar.instruments"),    QStringLiteral("sidebar.samples"),
+        QStringLiteral("sidebar.score"),          QStringLiteral("sidebar.sequencer"),
+        QStringLiteral("sidebar.tracker"),        QStringLiteral("sidebar.mml"),
         QStringLiteral("file.new"),               QStringLiteral("file.open"),
         QStringLiteral("file.save"),              QStringLiteral("file.export"),
         QStringLiteral("chip"),                   QStringLiteral("cursor.pencil"),

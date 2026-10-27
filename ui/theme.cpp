@@ -90,6 +90,12 @@ Theme Theme::dark() {
 
   t.accent = QColor(88, 148, 232);
   t.accentHover = QColor(116, 174, 250);
+  // THE SELECTED RAIL TAB'S GLYPH IS PURE WHITE (the user, 2026-10-26: "change the active SVG to pure white
+  // when that tab is in view, the blue washes out the grey"). The rail's only state indicator is the glyph's
+  // colour, and accentHover is a blue-grey that sits too close to the rail background for a 21px grey-stroked
+  // glyph to read as selected. White is the brightest thing on the rail by a clear margin; the accent blue is
+  // still used for text and selection fills everywhere else.
+  t.railIconActive = QColor(255, 255, 255);
   // The playhead is the one element that must never be lost. Warm, not blue, so it separates from
   // both the cool grid and the note colours.
   t.playhead = QColor(255, 176, 84);

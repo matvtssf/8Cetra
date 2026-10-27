@@ -47,14 +47,14 @@ QIcon assignedSvgIcon(const char* id, const QColor& colour, int size) {
 }
 
 // The enum -> workbench id tables, kept beside each other so a missing/renamed asset is one grep away.
-// nullptr is deliberate: Tracker and Sustain have no workbench item, so they stay painted.
+// nullptr is deliberate: Sustain has no workbench item, so it stays painted.
 const char* sidebarSvgId(SidebarIcon which) {
   switch (which) {
     case SidebarIcon::SongList:    return "sidebar.song_list";
     case SidebarIcon::Info:        return "sidebar.info";
     case SidebarIcon::Instruments: return "sidebar.instruments";
     case SidebarIcon::Sequencer:   return "sidebar.sequencer";
-    case SidebarIcon::Tracker:     return nullptr;  // no workbench item: painted only
+    case SidebarIcon::Tracker:     return "sidebar.tracker";
     case SidebarIcon::Mml:         return "sidebar.mml";
     case SidebarIcon::Samples:     return "sidebar.samples";
     case SidebarIcon::Score:       return "sidebar.score";

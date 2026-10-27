@@ -119,6 +119,10 @@ struct Theme {
   // interaction
   QColor accent;        // selection, the active tab, the playhead when idle
   QColor accentHover;
+  // The rail glyph of the SELECTED tab. Pure white, not accentHover: at 21px the accent blue sat too close
+  // to the rail's own blue-grey surface and the grey glyphs washed out (the user, 2026-10-26: "change the
+  // active SVG to pure white when that tab is in view, the blue washes out the grey").
+  QColor railIconActive;
   QColor playhead;      // deliberately hotter than accent: it must win against notes and grid
   QColor selection;
   QColor warning;
