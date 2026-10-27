@@ -867,13 +867,16 @@ base::Result<Ff6Song> decodeFf6RomSong(std::span<const std::uint8_t> rom, const 
         const int noteIndex = opcode / kFf6NoteDivisor;
         const int durIndex = opcode % kFf6NoteDivisor;
         const Ff6NoteClass cls = ff6ClassifyNoteOpcode(opcode);
-        // BSGAME'S `$E8` ONE-SHOT DURATION: the operand replaces the ladder entry for exactly the next
-        // note byte, then is spent (VGMTrans EVENT_NOTE; see `TrackState::onetimeDuration` for the
-        // measurements). V4's own driver has the same command and FF6 uses it too, but the FF6/CT walks
-        // are pinned to their current (documented-loss) behaviour, so the override is BsGame-only.
+        // `$E8` ONE-SHOT DURATION, HONOURED FOR FF6/CT TOO (2026-10-27, the delayed-start report). The
+        // operand replaces the ladder entry for exactly the next note-like byte, then is spent. This used to
+        // be BsGame-only ("FF6/CT pinned to documented-loss behaviour"), and that loss is exactly the user's
+        // "the sequence is delaying causing the music to desync": every track of `118 Boss Battle 1.spc` ends
+        // its setup with `$E8 02` and then a leading rest; without the override that rest took the ladder's
+        // 192 ticks on tracks 0/1/4/6/7 while tracks 2/3 began at 96 -- tracks 190 ticks apart. The in-tree
+        // VGMTrans oracle (`scratch/ct/vgm2/Boss Battle 1.mid`, PPQN 48, 90.22 BPM) puts those notes at tick 2.
         int duration = ff6LengthForIndex(out.tables.noteLengths, durIndex);
         bool durationOverridden = false;
-        if (bsg && state.onetimeDuration != 0) {
+        if (state.onetimeDuration != 0) {
           duration = state.onetimeDuration;
           state.onetimeDuration = 0;
           durationOverridden = true;
@@ -1178,10 +1181,12 @@ base::Result<Ff6Song> decodeFf6RomSong(std::span<const std::uint8_t> rom, const 
           state.slurGateArmed = 0;
           break;
         case 0xE8:                                                     // OnetimeDuration
-          // BSGAME: the operand becomes the NEXT note byte's length instead of the ladder's (see
-          // `TrackState::onetimeDuration` for the corpus measurement that makes this non-cosmetic). FF6/CT
-          // stay no-ops here: their decodes are pinned to the documented "counted drop" behaviour.
-          if (bsg) state.onetimeDuration = raw[0];
+          // THE OPERAND BECOMES THE NEXT NOTE-LIKE BYTE'S LENGTH INSTEAD OF THE LADDER'S, for EVERY V4 variant
+          // (VGMTrans applies it for every minor version; docs/49 section 14.5). FF6/CT used to be no-ops here
+          // on the belief that their decodes were pinned to a "counted drop" -- the in-tree VGMTrans MIDI for the
+          // reported song shows otherwise: `scratch/ct/vgm2/Boss Battle 1.mid` puts the first notes on tick 2,
+          // which is the `$E8 02` operand, while the pinned decode delayed those tracks by 190 ticks.
+          state.onetimeDuration = raw[0];
           break;
         case 0xE9: case 0xEA:                                          // JumpToSfxLo/Hi
           addDiagnostic(out, "track " + std::to_string(t) +
