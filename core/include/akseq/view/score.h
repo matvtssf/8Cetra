@@ -331,6 +331,10 @@ struct ScoreLayout {
   // The x for a model tick on the page: the measure's own left edge plus the position inside the measure.
   // -1 when the tick is outside the page.
   [[nodiscard]] double xForTick(std::int32_t tick) const noexcept;
+  // Which system contains this tick, or -1. The last bar of a system is `first + count - 1` (INCLUSIVE); the
+  // playhead's first version used `first + count` and therefore drew the first bar of the next system on the
+  // previous line. Kept in core so the boundary is a test, not a screenshot.
+  [[nodiscard]] int systemIndexForTick(std::int32_t tick) const noexcept;
 };
 
 // Build the score for `sequence` (the MODEL timeline — one pass, loops as repeat marks).

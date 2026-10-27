@@ -757,9 +757,7 @@ default producing none; screenshot of `101 The Prelude` with Key Auto shows the 
 The header says "PHASE 1-3 IMPLEMENTED"; the follow-up rounds above (11.4, 11.6) are part of that implementation
 record, not a new phase. The plan's phases 4-5 (full symbol appendix, export/print) remain.
 
-### 11.6 Follow-up round (same day, after the first user report)
-
-- **The effect inspector is in.** Clicking an effect-strip chip (or a direction mark, via the hit list) opens a
+### 11.6 Follow-up round (same day, after the first user report)- **The effect inspector is in.** Clicking an effect-strip chip (or a direction mark, via the hit list) opens a
   modal with the canonical effect, its value in the model's unit, the driver byte and operands, the docs
   citation, the `NodeLaw` badge and a **Show in Sequencer** button; hovering a chip shows the same facts as a
   tooltip. The chip rectangles are recorded during the paint, so the hit test and the picture are one list.
@@ -772,5 +770,28 @@ record, not a new phase. The plan's phases 4-5 (full symbol appendix, export/pri
   bank's program, and the key estimator returns C=0, G=+1, F=-1. The inspector has a capture seam of its own:
   `--shot-dialog score-inspector` builds the same dialog a chip click opens (looked at: "Pan / docs/77 PS1
   AKAO pan / byte 0xaa 00 00 00 / value C / tick 0 / evidence MI", with Close and Show in Sequencer).
+
+### 11.7 Third report (2026-10-26): triplets, line-break playhead, sounding notes
+
+1. **Triplets are drawn.** The engraver already emitted them (`ScoreNote::triplet`), but the page had no numeral.
+   `drawTriplets()` now brackets three adjacent same-value notes of one voice and prints **3** above the run; a
+   broken or incomplete run is not labelled rather than labelled wrongly. Verified on `102b Bombing Mission`,
+   track 9: 72 first-system triplet notes and visible 3-brackets across three systems.
+2. **The playhead's line-break bug was an off-by-one.** Each system's tick range was computed as
+   `[measures[first], measures[first+count])`, but the last bar is `first+count-1`; the next line's first bar
+   therefore belonged to the previous system, and its system-local x is the same as bar 1's. Entering line 2
+   highlighted line 1's first measure for one bar. The range now lives in core as
+   `ScoreLayout::systemIndexForTick()` and is pinned by `score_layout` (`tick 191 -> system 0`, `tick 192 ->
+   system 1` on a one-bar-per-system page). Mid-playback at tick 1528 on `102a Opening` now highlights bar 8 on
+   the second line, not line 1.
+3. **Sounding notes are highlighted.** `drawNotes()` tests the playhead's model tick against each printed
+   piece's span and draws the notehead, stem, dots, accidental and beam in the playhead colour. Verified in the
+   mid-playback screenshot: the sounding whole note is orange, the following white note is not.
+
+Tests: `score_layout` is now **66 checks** (triplet values, inclusive system boundary). Evidence screenshots:
+`scratch/triplets-part8.png`, `scratch/play-system2b.png`, `scratch/crop-system2.png`. Still open from §11.3:
+incomplete triplet figures (a triplet interrupted by a rest) get no numeral, and the bracket can share space
+with a loop count above the staff on a dense page.
+
 
 

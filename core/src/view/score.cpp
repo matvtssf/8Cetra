@@ -975,4 +975,21 @@ double ScoreLayout::xForTick(std::int32_t tick) const noexcept {
   return measure->x + 10.0 + std::clamp(within, 0.0, 1.0) * usable;
 }
 
+int ScoreLayout::systemIndexForTick(std::int32_t tick) const noexcept {
+  for (std::size_t i = 0; i < systems.size(); ++i) {
+    const ScoreSystem& system = systems[i];
+    if (system.firstMeasure < 0 || static_cast<std::size_t>(system.firstMeasure) >= measures.size()) {
+      continue;
+    }
+    const int lastBar = std::min(system.firstMeasure + system.measureCount - 1,
+                                 static_cast<int>(measures.size()) - 1);
+    if (lastBar < system.firstMeasure) continue;
+    const std::int32_t firstTick = measures[static_cast<std::size_t>(system.firstMeasure)].startTick;
+    const std::int32_t lastTick = measures[static_cast<std::size_t>(lastBar)].startTick +
+                                  measures[static_cast<std::size_t>(lastBar)].ticks;
+    if (tick >= firstTick && tick < lastTick) return static_cast<int>(i);
+  }
+  return -1;
+}
+
 }  // namespace akseq::view

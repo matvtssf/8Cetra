@@ -341,6 +341,24 @@ class ScoreCanvas : public QAbstractScrollArea {
            std::to_string(static_cast<int>(layout_.height));
     out += " parts=" + std::to_string(layout_.partList.size()) +
            " filter=" + (partFilter_ < 0 ? std::string("all") : std::to_string(partFilter_));
+    std::size_t triplets = 0;
+    for (const ScoreSystem& system : layout_.systems) {
+      for (const ScoreStaff& staff : system.staves) {
+        for (const ScoreNote& note : staff.notes) {
+          if (note.triplet) ++triplets;
+        }
+      }
+    }
+    out += " triplets=" + std::to_string(triplets);
+    std::size_t firstSystemTriplets = 0;
+    if (!layout_.systems.empty()) {
+      for (const ScoreStaff& staff : layout_.systems.front().staves) {
+        for (const ScoreNote& note : staff.notes) {
+          if (note.triplet) ++firstSystemTriplets;
+        }
+      }
+    }
+    out += " firstSystemTriplets=" + std::to_string(firstSystemTriplets);
     if (!layout_.systems.empty() && !layout_.systems.front().staves.empty()) {
       const auto& staff = layout_.systems.front().staves.front();
       out += " staff0=notes:" + std::to_string(staff.notes.size()) +
@@ -536,19 +554,7 @@ class ScoreCanvas : public QAbstractScrollArea {
 
   void followPlayhead() {
     if (layout_.systems.empty()) return;
-    const auto* measure = layout_.measureForTick(playheadModelTick_);
-    if (measure == nullptr) return;
-    const int bar = static_cast<int>(measure - layout_.measures.data());
-    int systemIndex = -1;
-    for (std::size_t i = 0; i < layout_.systems.size(); ++i) {
-      const ScoreSystem& system = layout_.systems[i];
-      const int first = system.firstMeasure;
-      const int last = system.firstMeasure + system.measureCount - 1;
-      if (bar >= first && bar <= last) {
-        systemIndex = static_cast<int>(i);
-        break;
-      }
-    }
+    const int systemIndex = layout_.systemIndexForTick(playheadModelTick_);
     if (systemIndex < 0) return;
     // ONCE PER SYSTEM, NOT ONCE PER TICK. A page of full-score systems is taller than the viewport, so the old
     // "make the whole system fit" test was true on every tick and snapped the scroll back to the system's top
@@ -764,6 +770,7 @@ class ScoreCanvas : public QAbstractScrollArea {
       drawStaffFurniture(p, staff, system);
       drawNotes(p, staff);
       drawRests(p, staff);
+      drawTriplets(p, staff);
       drawAnnotations(p, staff);
       drawGrandBracket(p, system, s);
     }
@@ -797,6 +804,13 @@ class ScoreCanvas : public QAbstractScrollArea {
   void drawNotes(QPainter& p, const ScoreStaff& staff) {
     const double space = layout_.pixelsPerSpace;
     const double bottom = staff.topY + 4.0 * space;
+    // WHICH NOTES ARE SOUNDING AT THE PLAYHEAD. The page follows the model timeline, and a printed piece carries
+    // its own tick span, so this is an exact test rather than a nearest-note guess. A highlighted note is the
+    // same colour as the playhead, which is how the reader connects the bar line to the note being heard.
+    const auto sounding = [this](const ScoreNote& note) {
+      return playheadModelTick_ >= note.tick &&
+             playheadModelTick_ < note.tick + std::max(note.ticks, 1);
+    };
     // ledger lines
     p.setPen(QPen(theme_.textDim, 0.8));
     for (const ScoreNote& note : staff.notes) {
@@ -819,18 +833,21 @@ class ScoreCanvas : public QAbstractScrollArea {
              staff.notes[j].voice == staff.notes[i].voice) {
         ++j;
       }
+      bool chordSounding = false;
+      for (std::size_t k = i; k < j; ++k) chordSounding = chordSounding || sounding(staff.notes[k]);
       // the chord's accidentals
       for (std::size_t k = i; k < j; ++k) {
         const ScoreNote& note = staff.notes[k];
         if (note.accidental == 0) continue;
+        const QColor ink = sounding(note) ? theme_.playhead : theme_.textPrimary;
         const ScoreSymbol symbol = note.accidental == 1   ? ScoreSymbol::AccidentalSharp
                                    : note.accidental == -1 ? ScoreSymbol::AccidentalFlat
                                    : note.accidental == 2   ? ScoreSymbol::AccidentalDoubleSharp
                                    : note.accidental == -2  ? ScoreSymbol::AccidentalDoubleFlat
                                                             : ScoreSymbol::AccidentalNatural;
         if (!drawMusicGlyph(p, symbol, QRectF(note.x - 16.0, note.y - 1.6 * space, 12.0, 3.2 * space),
-                            theme_.textPrimary, theme_.uiFont(0))) {
-          p.setPen(theme_.textPrimary);
+                            ink, theme_.uiFont(0))) {
+          p.setPen(ink);
           p.setFont(theme_.uiFont(1, true));
           const QString text = note.accidental == 1 ? QStringLiteral("#")
                                : note.accidental == -1 ? QStringLiteral("b")
@@ -843,10 +860,11 @@ class ScoreCanvas : public QAbstractScrollArea {
       const ScoreNote& first = staff.notes[i];
       const bool whole = first.denominator == 1;
       const bool half = first.denominator == 2;
+      const QColor ink = chordSounding ? theme_.playhead : theme_.textPrimary;
       for (std::size_t k = i; k < j; ++k) {
         const ScoreNote& note = staff.notes[k];
-        p.setPen(QPen(theme_.textPrimary, 1.2));
-        p.setBrush(theme_.textPrimary);
+        p.setPen(QPen(ink, 1.2));
+        p.setBrush(ink);
         const QRectF head(note.x - 0.65 * space, note.y - 0.46 * space, 1.3 * space, 0.92 * space);
         if (whole) {
           p.setBrush(Qt::NoBrush);
@@ -859,7 +877,7 @@ class ScoreCanvas : public QAbstractScrollArea {
         }
         // dots
         if (note.dots > 0) {
-          p.setBrush(theme_.textPrimary);
+          p.setBrush(ink);
           for (int d = 0; d < note.dots; ++d) {
             p.drawEllipse(QPointF(note.x + 1.1 * space + d * 0.55 * space, note.y - 0.3 * space),
                           0.16 * space, 0.16 * space);
@@ -869,7 +887,7 @@ class ScoreCanvas : public QAbstractScrollArea {
         // stem
         const double stemX = note.stem > 0 ? note.x + 0.6 * space : note.x - 0.6 * space;
         const double stemY = note.y + (note.stem > 0 ? -3.5 * space : 3.5 * space);
-        p.setPen(QPen(theme_.textPrimary, 1.1));
+        p.setPen(QPen(ink, 1.1));
         p.drawLine(QPointF(stemX, note.y), QPointF(stemX, stemY));
         // a flag when the note is not beamed
         if (note.beamGroup < 0) {
@@ -963,9 +981,11 @@ class ScoreCanvas : public QAbstractScrollArea {
         const double ay = a.y + (a.stem > 0 ? -3.5 * space : 3.5 * space);
         const double by = b.y + (b.stem > 0 ? -3.5 * space : 3.5 * space);
         const int beams = std::max(1, std::min(a.beamCount, b.beamCount));
+        const QColor beamInk =
+            (sounding(a) || sounding(b)) ? theme_.playhead : theme_.textPrimary;
         for (int level = 0; level < beams; ++level) {
           const double offset = level * 0.35 * space * (a.stem > 0 ? 1.0 : -1.0);
-          p.setPen(QPen(theme_.textPrimary, 1.4));
+          p.setPen(QPen(beamInk, 1.4));
           p.drawLine(QPointF(ax, ay + offset), QPointF(bx, by + offset));
         }
       }
@@ -988,6 +1008,60 @@ class ScoreCanvas : public QAbstractScrollArea {
         p.setFont(theme_.uiFont(0, true));
         p.drawText(box, Qt::AlignCenter, QStringLiteral("R"));
       }
+    }
+  }
+
+  // A "3" BRACKET OVER A TRIPLET GROUP. The engraver already marks each affected note (`triplet`), and the
+  // beam grouping already joins them; without the numeral the reader cannot tell a triplet from a plain
+  // subdivision. Three adjacent same-value notes of one voice are one triplet; a broken/incomplete run is not
+  // labelled rather than labelled wrongly.
+  void drawTriplets(QPainter& p, const ScoreStaff& staff) {
+    const double space = layout_.pixelsPerSpace;
+    // one entry per chord position
+    std::vector<const ScoreNote*> positions;
+    for (const ScoreNote& note : staff.notes) {
+      if (!positions.empty() && positions.back()->tick == note.tick &&
+          positions.back()->voice == note.voice) {
+        continue;
+      }
+      positions.push_back(&note);
+    }
+    std::vector<std::vector<const ScoreNote*>> runs;
+    std::vector<const ScoreNote*> run;
+    const auto flush = [&runs, &run]() {
+      if (run.size() >= 2) runs.push_back(run);
+      run.clear();
+    };
+    for (const ScoreNote* note : positions) {
+      const bool isTriplet = note->triplet && note->denominator > 0 && !note->unquantised;
+      const bool continues = !run.empty() && note->voice == run.back()->voice &&
+                             note->ticks == run.back()->ticks &&
+                             note->tick == run.back()->tick + run.back()->ticks;
+      if (!isTriplet || !continues) {
+        flush();
+      }
+      if (!isTriplet) continue;
+      run.push_back(note);
+      if (run.size() == 3) flush();
+    }
+    flush();
+    for (const auto& group : runs) {
+      if (group.size() != 3) continue;  // only a complete triplet gets a numeral
+      const ScoreNote& first = *group.front();
+      const ScoreNote& last = *group.back();
+      double top = staff.topY - space;
+      for (const ScoreNote* note : group) top = std::min(top, note->y - 2.2 * space);
+      top = std::max(top, staff.topY - 4.0 * space);
+      const double x1 = first.x - 0.6 * space;
+      const double x2 = last.x + 0.6 * space;
+      p.setPen(QPen(theme_.textDim, 1.0));
+      p.drawLine(QPointF(x1, top), QPointF(x2, top));
+      p.drawLine(QPointF(x1, top), QPointF(x1, top + 0.6 * space));
+      p.drawLine(QPointF(x2, top), QPointF(x2, top + 0.6 * space));
+      p.setFont(theme_.uiFont(-2, true));
+      p.setPen(theme_.textPrimary);
+      p.drawText(QRectF((x1 + x2) / 2.0 - 8.0, top - 13.0, 16.0, 12.0), Qt::AlignCenter,
+                 QStringLiteral("3"));
     }
   }
 
@@ -1167,19 +1241,14 @@ class ScoreCanvas : public QAbstractScrollArea {
     if (!layout_.systems.empty()) {
       top = layout_.systems.front().topY - 8.0;
       bottom = layout_.systems.back().bottomY;
-      for (const ScoreSystem& system : layout_.systems) {
-        const int firstTick = layout_.measures.empty()
-                                  ? 0
-                                  : layout_.measures[static_cast<std::size_t>(system.firstMeasure)].startTick;
-        const int lastBar = std::min(system.firstMeasure + system.measureCount,
-                                     static_cast<int>(layout_.measures.size()) - 1);
-        const int lastTick = layout_.measures[static_cast<std::size_t>(lastBar)].startTick +
-                             layout_.measures[static_cast<std::size_t>(lastBar)].ticks;
-        if (playheadModelTick_ >= firstTick && playheadModelTick_ < lastTick) {
-          top = system.topY - 8.0;
-          bottom = system.bottomY;
-          break;
-        }
+      // THE SYSTEM BOUNDARY IS CORE'S. A previous version recomputed it here with `first + count`, which put
+      // the next system's first bar inside this one; the highlight then appeared on the previous line's first
+      // measure as playback crossed a line break.
+      const int systemIndex = layout_.systemIndexForTick(playheadModelTick_);
+      if (systemIndex >= 0 && static_cast<std::size_t>(systemIndex) < layout_.systems.size()) {
+        const ScoreSystem& system = layout_.systems[static_cast<std::size_t>(systemIndex)];
+        top = system.topY - 8.0;
+        bottom = system.bottomY;
       }
     }
     p.setPen(QPen(theme_.playhead, 1.6));

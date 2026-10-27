@@ -352,7 +352,44 @@ void checkAutoKeySignatureOnLayout() {
         "the default draws no key signature (the format stores no key)");
 }
 
-// ---- 8. instrument changes and key estimation ------------------------------------------------
+// ---- 8. triplets and system boundaries --------------------------------------------------------
+void checkTripletsArePrinted() {
+  // Three 16-tick notes inside one 48-tick beat are eighth-note triplets; a plain 48-tick note after them is not.
+  std::vector<Event> events;
+  events.push_back(noteEvent(0, 60, 16));
+  events.push_back(noteEvent(16, 62, 16));
+  events.push_back(noteEvent(32, 64, 16));
+  events.push_back(noteEvent(48, 65, 48));
+  const Sequence seq = makeSong(events);
+  const ScoreLayout layout = akseq::view::buildScoreLayout(seq, ScoreOptions{});
+  const auto* staff = topStaff(layout);
+  check(staff != nullptr && staff->notes.size() == 4, "the triplet figure prints four notes");
+  if (staff == nullptr || staff->notes.size() != 4) return;
+  bool triplets = true;
+  for (int i = 0; i < 3; ++i) {
+    triplets = triplets && staff->notes[static_cast<std::size_t>(i)].triplet &&
+               staff->notes[static_cast<std::size_t>(i)].denominator == 8 &&
+               staff->notes[static_cast<std::size_t>(i)].ticks == 16;
+  }
+  check(triplets, "three 16-tick notes print as eighth-note triplets");
+  check(!staff->notes[3].triplet, "the following plain quarter note is not a triplet");
+}
+
+void checkSystemBoundaryIsInclusive() {
+  const Sequence seq = makeSong(quarterScale());  // 8 quarters = 2 bars
+  ScoreOptions options;
+  options.pageWidth = 420.0;  // one bar per system at the default label gutter
+  const ScoreLayout layout = akseq::view::buildScoreLayout(seq, options);
+  check(layout.systems.size() == 2, "the narrow page breaks two bars into two systems");
+  if (layout.systems.size() != 2) return;
+  check(layout.systemIndexForTick(0) == 0, "bar 1 belongs to system 1");
+  check(layout.systemIndexForTick(191) == 0, "the last tick of bar 1 still belongs to system 1");
+  check(layout.systemIndexForTick(192) == 1,
+        "the first tick of bar 2 belongs to system 2, not to system 1");
+  check(layout.systemIndexForTick(383) == 1, "the last tick of bar 2 belongs to system 2");
+}
+
+// ---- 9. instrument changes and key estimation ------------------------------------------------
 void checkProgramChangeDirection() {
   Sequence seq;
   seq.ppqn = 48;
@@ -447,6 +484,8 @@ int main() {
   checkProgramChangeDirection();
   checkKeySignatureEstimator();
   checkAutoKeySignatureOnLayout();
+  checkTripletsArePrinted();
+  checkSystemBoundaryIsInclusive();
   checkEmptySongIsNotACrash();
   std::printf("%d check(s), %d failure(s)\n", g_checks, g_failures);
   return g_failures == 0 ? 0 : 1;
