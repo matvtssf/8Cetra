@@ -2598,3 +2598,17 @@ the `$E8` change on an outdated pin that asserted FF6's `$E8` is a no-op; that p
 build: every later commit is tests, tools or comments (`8fed34f`, `820b779`), so the package's code is unchanged.
 Still open from the user's newest feedback: the bend-wrap gesture (only `314 Last Battle` and `999 Voice of Lavos`
 drive a target past the 14-bit register, and that target is the measured hardware value) -- needs the song/gesture.
+
+Streamed noise (2026-10-27, user's ninth ask): FIXED and shipped. The reference join was streaming into DIR slot 4,
+which Quiet Beach never selects (its played programs are 2, 0 and 7), so the substitution was inaudible; the CT
+slot bank now also animates the resident SRCN-7 row that channel 6 ($DC 7 at tick 48) actually plays
+(`651825d`, docs/94 6D4.7). Verified: streamed_samples 164/0 on the shared tree (the real Quiet Beach bank
+carries the SRCN-7 animation; the real-song render changes in 182,805 of 264,600 samples with the stream on; the
+two static renders remain byte-identical), ct_snes 535/0, and the PACKAGED exe's report names "the CT
+streamed-noise instrument is SRCN 7 (the user's channel 6 / SC 07)" with 2 streamed-noise rows. Package built from
+a clean worktree at `651825d` WITHOUT junctions (CTSNES and scratch/ct/samples copied in): `dist\8Cetra-651825d-win64.zip`,
+41 files, sha256 `5D07F417008B09F116BE838D2741D15D443ED97730A10602C0E1C49EBD23517E`, promoted to `dist\8Cetra`; the
+promoted exe's Quiet Beach render differs from the pre-fix build in 56.7% of samples (163,432 of 288,000). Open:
+Quiet Beach pitch wrapping -- a 15 s render of the real song produced ZERO Player-level pitch wraps (the
+`WrapSnes` path never crossed its modulus), so the remaining candidate is the song's own C8 sawtooth ramps
+(+10 semitones in 3 ticks, -45 over 56 ticks), which still needs its hardware semantics settled.
