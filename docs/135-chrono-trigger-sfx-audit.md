@@ -346,3 +346,85 @@ decoder and keep the 32-sample law today; their loop periods were pinned by musi
 same one-sample question there needs its own oracle measurement before touching them — this section's fix is
 scoped to the resident SFX bank the user hears effects through.
 
+### 6a. The PREVIEW never ran the source's pitch laws: an effect auditioned one slide step low (2026-10-27)
+
+**The user, after 6:** *"it plays it fine when it's OPENED but not previewed."* Reproduced from the code and the
+running app: the Song List preview builds its own sandbox `Player`, and `MainWindow::applyPreviewOutputTarget`
+mirrored only the TARGET-side writes (`allocation`, `reservedVoiceCursor`, `hardwareVoices`, `snesEchoFromModel`,
+`pitchRange`). The SOURCE-side laws live in `applySourcePitchPolicy` — which the open path calls and the preview
+path did not — so a preview ran with `snesAdditivePitchSlide = false` and `snesPitchModulation = false`.
+
+**Why that is audible on Cursor specifically.** The CT effect player's slide-at-key-on branch lives INSIDE the
+additive-slide path (`player.cpp`'s `if (snesAdditivePitchSlide_)`): with the flag false the first slide step is
+never pushed into the note-on's reset value, so the effect attacks at its BASE pitch (app register 7,260 /
+1,395 Hz) instead of step 1 (8,951 / 1,777 Hz) — about 3.6 semitones low — and the `$C8` ramp follows the
+model's linear-in-sixteenths law rather than the driver's register law. The opened effect was right because the
+open path applies the policy; only the audition was wrong.
+
+**The fix.** `applyPreviewOutputTarget` now sets `snesPitchModulation` and `snesAdditivePitchSlide` from the same
+`sourceIsSnesNative` flag the pitch range already uses, and the FF4/FF5/CT `.spc` snapshot preview core passes
+that flag as native. Covered branches: the SNES ROM song/effect preview, the cartridge side of the SNES-on-disc
+A/B list, the N-SPC rows (already native), and the `.spc` snapshot previews.
+
+**Verified, with a check that fails without the fix.** `--selftest-songlist-preview` now reports the flags each
+preview built its Player with. Measured: `ff4`/`ff5`/`ff6`/`ct`/`actraiser`/`actraiser2`/`smw` report
+`additive=1 pmon=1 wrap=1 PASS`; the PlayStation, NES, DS and module rows report `additive=0 pmon=0 wrap=0 PASS`
+(a non-S-DSP source must NOT claim the laws, so the assertion runs both ways). FALSIFICATION: with the two
+assignments temporarily disabled and rebuilt, the same run printed
+`ff4/ff5/ff6/ct: pitch laws additive=0 pmon=0 wrap=1 FAIL: the preview dropped the source's S-DSP pitch laws`
+and exited non-zero; restoring them returns 16 PASS lines and 0 FAIL.
+
+**Still open after this.** The Cursor effect now previews with the same laws and the same resident bank the open
+path uses, so preview and opened differ only in the mix (sandbox vs transport). A direct f0 comparison for an
+EFFECT preview needs the song-list dialog's effect row, which the headless check cannot drive yet — the check
+asserts the flags (the fact that was wrong) rather than the audible pitch.
+
+---
+
+## 7. The audio-oracle toolkit, and the in-app gaps it made worth closing (2026-10-27)
+
+**Why.** Every SFX pitch round until now was measured outside the app: the hardware register oracle (Mesen's
+MCP) has no audio endpoint, so the audible truth came from chipsynth SFC measured by hand, and the f0 numbers
+from ad-hoc numpy scripts. That is now a tool.
+
+**The oracle.** `C:\AI_Tools\spcplay\` holds dgrfactory's SNES SPC700 Player v2.21.3 (`spcplay.exe` +
+improved `snesapu.dll`, GPL-2.0, official release, no Mark-of-the-Web streams) and
+`spc_oracle_mcp.py`, a JSON-RPC 2.0 MCP server with four tools:
+
+| tool | what it does |
+|---|---|
+| `spc_render` | `.spc` → `.wav` headlessly (`spcplay.exe -wav -f -q -o`, CUI mode v2.21.3+), with per-channel solo/mute |
+| `spc_info` | WAV metadata (rate, channels, frames, peak, rms) |
+| `spc_f0` | f0 trajectory (FFT peak with parabolic interpolation, quiet windows skipped) |
+| `spc_f0_compare` | aligned per-window cents table between an oracle WAV and a candidate |
+
+Start it with `python C:\AI_Tools\spcplay\spc_oracle_mcp.py --port 8799`; the transport matches 8Cetra's
+in-app server, so the same client habits work.
+
+**THE KNOWN DISAGREEMENT, recorded rather than smoothed over.** Rendered on the same `00.spc`, SNESAPU plays
+Cursor's top register (13,620) at **3,322‑3,330 Hz** — the 32‑sample law — where chipsynth SFC plays
+**3,433.64 Hz** (the 31‑sample law this section's fix adopted). Two accurate emulators disagree on whether the
+looped END block's final sample is output; §6 follows the user's chipsynth measurement and their ears. The
+oracle is authoritative for envelopes, timing, sweep SHAPES and register-driven comparisons; loop‑period
+pitch needs chipsynth or real hardware to adjudicate.
+
+**The in-app gaps closed** (all in `ui/`, so every future measurement can happen through the app):
+
+1. **`akseq_spu_log view=rates`** — each modulation record now carries the sounding row's `stored_rate_hz`, its
+   `loop_source_samples`, the `stored_frames_per_sec` the chip consumes, the derived `source_frames_per_sec`
+   and `f0_hz`. Measured on the CT Cursor effect: 1,776.4 / 2,104.9 / 2,440.7 / 2,769.3 / 3,108.5 / **3,439.2** Hz
+   against the hardware register law's 1,771.7 / 2,103.8 / 2,436.0 / 2,768.1 / 3,100.3 / 3,432.5 — the register
+   becomes a Hz answer without leaving the app. The loop body is computed from the row's OWN BRR facts
+   (`sourceBrrBytes - sourceBrrLoop`, blocks×16 − 1), not from neighbouring rows, because `articulations` is in
+   append order with octave copies between base rows (the first attempt read 496 samples for a 31-sample body).
+2. **`akseq_bank`** — every entry now reports `loop_samples` (loop body in stored frames) and `stored_rate_hz`,
+   the two numbers that turn a pitch register into Hz (previously only in a builder detail sentence).
+3. **`akseq_render`** — optional `window_ms` for a fixed analysis window (default was duration/8, which smeared
+   four 9.6 ms slide steps into one) and an `f0_hz` autocorrelation estimate alongside the zero-crossing one.
+   Two estimators are reported because the zero-crossing number is demonstrably worse (Cursor's top window:
+   zc 5,081 Hz vs f0 3,428.6 Hz vs the truth 3,433.6). Verified: the in-app `f0_hz` trajectory over the Cursor
+   sweep reads 1,777.8 → 2,000 → 2,181.8 → 2,400 → 2,823.5 → 3,000 → 3,200 → 3,428.6 Hz, the top within
+   2.5 cents of chipsynth; single transient windows can still pick a spurious short lag, which is why the
+   trajectory (not one window) is the measurement.
+
+

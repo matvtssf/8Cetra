@@ -173,6 +173,14 @@ struct CueWindow {
 
 struct ModWindow {
   std::vector<akseq::play::Player::ModRecord> records;
+  // PARALLEL TO `records`: the sounding row's stored rate and its loop body in SOURCE samples. These turn
+  // the register into the numbers a pitch question actually needs: the chip consumes
+  // `(pitch/4096) * 44100` STORED frames a second, the row was stored at `storedRateHz` from a 32000 Hz
+  // S-DSP source, so the source rate is that times 32000/storedRateHz, and the looped fundamental is the
+  // source rate divided by the loop body - the chain that located the looped-END-block pitch error
+  // (docs/135 section 6). 0 means unknown (no bank, no row, or a non-BRR row).
+  std::vector<std::uint32_t> storedRateHz;
+  std::vector<std::uint32_t> loopSourceSamples;
   std::uint64_t nextSince = 0;
   std::uint64_t from = 0;
   std::uint64_t to = 0;

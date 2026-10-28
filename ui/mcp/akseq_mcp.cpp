@@ -586,14 +586,17 @@ const ToolDef kTools[] = {
     {"akseq_spu_log",
      "{\"type\":\"object\",\"properties\":{\"since\":{\"type\":\"number\"},\"limit\":{\"type\":"
      "\"integer\"},\"track\":{\"type\":\"integer\"},\"view\":{\"type\":\"string\",\"description\":"
-     "\"registers (default) or modulation\"}},\"additionalProperties\":false}",
-     "THE HARDWARE VIEW, two ways. view=registers returns the register state each cue produced (the two "
+     "\"registers (default), modulation, or rates\"}},\"additionalProperties\":false}",
+     "THE HARDWARE VIEW, three ways. view=registers returns the register state each cue produced (the two "
      "ADSR half-words the SPU actually takes, pitch, per-side volume, envelope level), aligned on the "
      "same frames as the cue log. view=modulation returns the modulation trajectory - one record per "
      "LFO step per modulating track, with pitch and volume - which is the only way to answer 'the vibrato "
-     "is wrong', because a cue log arms an LFO and then says nothing until the note ends. CANNOT: "
-     "interpret registers musically (a pitch register needs the bank's cycle length), and cannot see a "
-     "write the model never made - an absent register is a finding, not a gap in the log.",
+     "is wrong', because a cue log arms an LFO and then says nothing until the note ends. view=rates adds "
+     "the row facts to each modulation record - the row's stored rate, its loop body in stored frames, the "
+     "stored frames/second the voice consumes, and the looped fundamental f0_hz - which is how a PITCH "
+     "register becomes a Hz answer without leaving the app (docs/135 section 6). CANNOT: "
+     "interpret registers musically beyond that chain, and cannot see a write the model never made - an "
+     "absent register is a finding, not a gap in the log.",
      true},
     {"akseq_why_silent",
      "{\"type\":\"object\",\"properties\":{\"track\":{\"type\":\"integer\"},\"from_seconds\":{\"type\":"
@@ -648,11 +651,14 @@ const ToolDef kTools[] = {
 const ToolDef kToolsP2[] = {
     {"akseq_render",
      "{\"type\":\"object\",\"properties\":{\"from_seconds\":{\"type\":\"number\"},\"to_seconds\":{"
-     "\"type\":\"number\"},\"path\":{\"type\":\"string\"},\"mute_mask\":{\"type\":\"number\"}},"
-     "\"required\":[\"from_seconds\",\"to_seconds\",\"path\"],\"additionalProperties\":false}",
+     "\"type\":\"number\"},\"path\":{\"type\":\"string\"},\"mute_mask\":{\"type\":\"number\"},"
+     "\"window_ms\":{\"type\":\"number\",\"description\":\"fixed analysis window in ms (default: "
+     "duration/8)\"}},\"required\":[\"from_seconds\",\"to_seconds\",\"path\"],"
+     "\"additionalProperties\":false}",
      "Render a time window to a WAV with a mute mask, returning the path and per-window RMS/pitch "
-     "statistics. CANNOT (when implemented): reproduce a device-only defect - it renders offline through "
-     "the same Player.",
+     "statistics (zero-crossing pitch plus an autocorrelation f0_hz; window_ms fixes the window length, "
+     "e.g. 8 for a per-step SFX sweep). CANNOT (when implemented): reproduce a device-only defect - it "
+     "renders offline through the same Player.",
      true},
     {"akseq_analyze",
      "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"from_seconds\":{\"type\":"
@@ -1377,9 +1383,56 @@ bool toolSpuLog(Job& job, std::string& error) {
     job.body = o;
     return true;
   }
-  if (view != "registers") {
-    error = "'view' must be 'registers' or 'modulation'";
+  if (view != "registers" && view != "modulation" && view != "rates") {
+    error = "'view' must be 'registers', 'modulation' or 'rates'";
     return false;
+  }
+  if (view == "rates") {
+    // THE PITCH-RATE VIEW: the modulation records enriched with the row facts a register alone cannot
+    // answer. `stored_frames_per_sec = (pitch/4096) * 44100` is what the chip consumes; `f0_hz` divides it
+    // by the row's loop body in stored frames. This is the chain that located the looped-END-block pitch
+    // error (docs/135 section 6) — previously it existed only as hand-run numpy outside the app.
+    const ModWindow w = g_seam->modulation(static_cast<std::uint64_t>(since < 0 ? 0 : since),
+                                           static_cast<std::size_t>(limit),
+                                           static_cast<int>(trackFilter));
+    kvUint(o, "next_since", w.nextSince);
+    kvUint(o, "aged_out", w.skipped);
+    kvUint(o, "from", w.from);
+    kvUint(o, "to", w.to);
+    kvBool(o, "recording", w.recording);
+    kvUint(o, "step_frames", akseq::play::Player::kModulationStepFrames);
+    o += "\"records\":[";
+    for (std::size_t i = 0; i < w.records.size(); ++i) {
+      const auto& r = w.records[i];
+      const std::uint32_t storedRate = i < w.storedRateHz.size() ? w.storedRateHz[i] : 0;
+      const std::uint32_t loopSource = i < w.loopSourceSamples.size() ? w.loopSourceSamples[i] : 0;
+      // THE CHAIN, ONE LINE EACH: the chip consumes stored frames; the row was stored from a 32000 Hz
+      // S-DSP source at `storedRate`; the loop repeats `loopSource` source samples.
+      const double storedFps = r.pitch > 0 ? (static_cast<double>(r.pitch) / 4096.0) * 44100.0 : 0.0;
+      const double sourceFps = (storedRate > 0 && storedFps > 0.0)
+          ? storedFps * 32000.0 / static_cast<double>(storedRate)
+          : 0.0;
+      const double f0 = loopSource > 0 ? sourceFps / static_cast<double>(loopSource) : 0.0;
+      o += "{";
+      kvUint(o, "frame", r.frame);
+      kvInt(o, "track", r.track);
+      if (r.voice == 0xFF) {
+        kvStr(o, "voice", "none");
+      } else {
+        kvInt(o, "voice", r.voice);
+      }
+      kvInt(o, "pitch", r.pitch);
+      kvUint(o, "stored_rate_hz", storedRate);
+      kvUint(o, "loop_source_samples", loopSource);
+      o += "\"stored_frames_per_sec\":" + std::to_string(storedFps) + ",";
+      o += "\"source_frames_per_sec\":" + std::to_string(sourceFps) + ",";
+      o += "\"f0_hz\":" + std::to_string(f0);
+      o += "}";
+      if (i + 1 != w.records.size()) o += ",";
+    }
+    o += "]}";
+    job.body = o;
+    return true;
   }
   // The register view IS the cue log's own records, projected onto the register fields — deliberately not
   // a second funnel, so the two can never disagree about frames.

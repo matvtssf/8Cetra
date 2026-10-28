@@ -1785,6 +1785,11 @@ class MainWindow : public QMainWindow {
   // WHAT THE EFFECT HALF OF THE TARGET DID, for the headless check: the chosen preset when an S-DSP echo
   // was built for the preview, else the converter's reason. Empty when the target is not an SNES one.
   std::string previewTargetEffectsReport_;
+  // THE SOURCE PITCH LAWS THE PREVIEW BUILT ITS PLAYER WITH ('additive=/pmon=/wrap='), for the same headless
+  // check. The preview used to set only the TARGET-side writes, so a native S-DSP document previewed with the
+  // model's linear ramp and no slide-at-key-on - the user's "it plays fine when it's OPENED but not previewed".
+  // Mutable because `applyPreviewOutputTarget` is const and this is a check report, not state.
+  mutable std::string previewPitchLawReport_;
   bool draggingPlayhead_ = false;
 
   // SNES ROM support

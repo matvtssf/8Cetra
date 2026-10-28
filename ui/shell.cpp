@@ -11044,6 +11044,30 @@ void MainWindow::applyPreviewOutputTarget(
   const bool wrapPitchRegister = targetIsSnes || sourceIsSnesNative;
   options.pitchRange = wrapPitchRegister ? akseq::play::PitchRange::WrapSnes
                                          : akseq::play::PitchRange::ExtendSamples;
+  // AND THE SOURCE DRIVER'S OWN PITCH LAWS, WHICH THE OPEN PATH TAKES FROM `applySourcePitchPolicy`.
+  // MEASURED DEFECT (2026-10-27, the user: "it plays it fine when it's OPENED but not previewed"): a preview
+  // is a sandbox Player built here, and this function set only the TARGET-side writes, so a native S-DSP
+  // document previewed with `snesAdditivePitchSlide = false` and `snesPitchModulation = false`. For an
+  // effect that means the CT effect player's slide-at-key-on never runs (its branch lives inside the
+  // additive-slide path), so the note attacks one slide step LOW - Cursor previewed ~3.6 semitones flat
+  // while the opened effect was right - and the `$C8` ramp follows the model's linear-in-sixteenths law
+  // instead of the driver's register law. A native SNES preview has an S-DSP-written source by definition,
+  // so both follow from the same flag the pitch range already uses.
+  if (sourceIsSnesNative) {
+    options.snesPitchModulation = true;
+    options.snesAdditivePitchSlide = true;
+  }
+  // THE CHECK HOOK: `--selftest-songlist-preview` asserts these per case, so a preview that silently drops
+  // the source's pitch laws again fails a test instead of reaching the user's ears (AGENTS.md section 5 —
+  // the check must be able to fail).
+  {
+    char laws[96];
+    std::snprintf(laws, sizeof laws, "additive=%d pmon=%d wrap=%d",
+                  options.snesAdditivePitchSlide ? 1 : 0,
+                  options.snesPitchModulation ? 1 : 0,
+                  options.pitchRange == akseq::play::PitchRange::WrapSnes ? 1 : 0);
+    previewPitchLawReport_ = laws;
+  }
 }
 
 void MainWindow::applyPreviewTargetEffects(akseq::codec::akao::Sequence& sequence,
@@ -11341,7 +11365,9 @@ bool MainWindow::previewSpcBytesCore(std::vector<std::uint8_t> bytes, unsigned s
   // host in `flattened_`, used by the export overlays); the converted stream addresses the bank directly.
   options.image = flattened_;
   options.loop = true;
-  applyPreviewOutputTarget(options, targetDriver);
+  // A SNAPSHOT IS AN S-DSP DOCUMENT: the player must run the source driver's own pitch laws, exactly as the
+  // open path's `applySourcePitchPolicy` does (the user's "it plays fine when it's OPENED but not previewed").
+  applyPreviewOutputTarget(options, targetDriver, /*sourceIsSnesNative=*/true);
   auto player = std::make_unique<akseq::play::Player>(sequence, options);
   playback_.playSandbox(std::move(player));
   previewPlaying_ = true;
@@ -13204,6 +13230,25 @@ std::vector<std::string> MainWindow::songListPreviewSelfTest() {
                     "with its own echo, not the PlayStation defaults)");
     }
     out.push_back(std::string("songlist preview ") + testCase.driver + ": effects " + effects);
+    // THE SOURCE'S PITCH LAWS MUST BE IN THE PREVIEW (2026-10-27, the user: "it plays it fine when it's
+    // OPENED but not previewed"). A native S-DSP document previews through a sandbox Player built here, and
+    // `applyPreviewOutputTarget` used to set only the TARGET-side writes: `snesAdditivePitchSlide` stayed
+    // false, so the CT effect player's slide-at-key-on never ran (that branch lives inside the additive-slide
+    // path) and Cursor previewed one slide step - ~3.6 semitones - LOW while the opened effect was right.
+    // The check is on the flags, because that is the fact that was wrong; PSX/NES/module sources must NOT
+    // claim the S-DSP laws, so the assertion runs both ways.
+    const bool snesSourceCase = previewDriver == "ct" || previewDriver == "ff4" || previewDriver == "ff6" ||
+                                previewDriver == "actraiser" || previewDriver == "actraiser2" ||
+                                previewDriver == "smw";
+    const std::string laws = previewPitchLawReport_.empty() ? std::string("(none reported)")
+                                                            : previewPitchLawReport_;
+    const bool lawsAdditive = laws.find("additive=1") != std::string::npos;
+    const bool lawsOk = snesSourceCase ? lawsAdditive : !lawsAdditive;
+    out.push_back(std::string("songlist preview ") + testCase.driver + ": pitch laws " + laws +
+                  (lawsOk ? " PASS: the source's pitch laws reach the preview"
+                          : " FAIL: the preview dropped the source's pitch laws (an S-DSP source must "
+                            "preview with the driver's additive slide and PMON, and a non-S-DSP source must "
+                            "not claim them)"));
   }
 
   // ---- A STANDALONE EFFECT ROW'S PREVIEW RATE (2026-10-25 follow-up) -------------------------------
@@ -13865,6 +13910,19 @@ std::vector<std::string> MainWindow::songListPreviewSelfTest() {
                                                                 "eight voices"
                                                               : "FAIL: the preview rendered silence")))));
       out.push_back(line);
+      // THE SOURCE'S PITCH LAWS REACHED THIS PREVIEW (2026-10-27, the user: "it plays it fine when it's
+      // OPENED but not previewed"). An S-DSP snapshot's sandbox Player must carry the driver's additive
+      // slide and PMON; without them the CT effect player's slide-at-key-on never runs and an effect attacks
+      // one slide step low. `applyPreviewOutputTarget` reports the flags it set, and this line is the check
+      // that fails if they are missing (a pre-fix build reports additive=0 for every SNES row).
+      const std::string laws = previewPitchLawReport_.empty() ? std::string("(none reported)")
+                                                              : previewPitchLawReport_;
+      const bool lawsAdditive = laws.find("additive=1") != std::string::npos;
+      out.push_back(std::string("songlist preview ") + testCase.driver + ": pitch laws " + laws +
+                    (lawsAdditive ? " PASS: the source's pitch laws reach the preview"
+                                  : " FAIL: the preview dropped the source's S-DSP pitch laws (additive "
+                                    "slide and PMON), so an S-DSP document previews with the model's own "
+                                    "ramp and attacks the wrong pitch"));
     }
   }
 
@@ -27384,9 +27442,35 @@ class MainWindow::ShellDebugSeam final : public akseq::mcp::DebugSeam {
     out.nextSince = next;
     out.from = skipped > 0 ? since + skipped : since;
     out.to = next;
+    // THE ROW THE RECORD'S TRACK SOUNDS, for the stored-rate/loop-body enrichment: a register alone cannot
+    // answer "what Hz is this", because the answer needs the row's own rate and loop length (docs/135 §6).
+    const akseq::play::AkaoBank* bank =
+        w_ != nullptr ? w_->playback_.sharedBank().get() : nullptr;
+    auto rowForTrack = [&](int track) -> const akseq::play::AkaoArticulation* {
+      if (bank == nullptr || track < 0) return nullptr;
+      const int program = p->programOfTrack(static_cast<std::size_t>(track));
+      if (program < 0 || static_cast<std::size_t>(program) >= bank->programMap.size()) return nullptr;
+      const int row = bank->programMap[static_cast<std::size_t>(program)];
+      if (row < 0 || static_cast<std::size_t>(row) >= bank->articulations.size()) return nullptr;
+      return &bank->articulations[static_cast<std::size_t>(row)];
+    };
     for (std::size_t i = 0; i < got; ++i) {
       if (trackFilter >= 0 && raw[i].track != trackFilter) continue;
       out.records.push_back(raw[i]);
+      const akseq::play::AkaoArticulation* art = rowForTrack(raw[i].track);
+      out.storedRateHz.push_back(art != nullptr ? art->storedRateHz : 0);
+      // THE LOOP BODY IN SOURCE SAMPLES, from the ROW'S OWN BRR FACTS, not from its neighbours: row order in
+      // `articulations` is append order (octave copies sit between base rows), so "the next row's start" is
+      // not this row's end. `sourceBrrBytes`/`sourceBrrLoop` are the cartridge's own payload, and the looped
+      // END block's final sample is never output (docs/135 section 6) - so the body is blocks*16 - 1.
+      std::uint32_t loopSource = 0;
+      if (art != nullptr && art->sourceBrrBytes > art->sourceBrrLoop && art->sourceBrrLoop <= art->sourceBrrBytes) {
+        const std::uint32_t bodyBytes = art->sourceBrrBytes - art->sourceBrrLoop;
+        const std::uint32_t bodyBlocks = (bodyBytes + 8u) / 9u;
+        const std::uint32_t bodySamples = bodyBlocks * 16u;
+        loopSource = bodySamples > 1u ? bodySamples - 1u : bodySamples;
+      }
+      out.loopSourceSamples.push_back(loopSource);
       if (out.records.size() >= limit) break;
     }
     return out;
@@ -27570,12 +27654,24 @@ class MainWindow::ShellDebugSeam final : public akseq::mcp::DebugSeam {
     o += "\"collections\":" + std::to_string(b.collections.size()) + ",";
     o += "\"sample_bytes\":" + std::to_string(sampleTotal) + ",";
     o += "\"bank_sha256\":\"" + akseq::base::Sha256::hexOf(sampleBytes) + "\",";
+    // Rows are appended contiguously (every builder advances its cursor by the encoded blocks), so a row's
+    // sample-frame end is the NEXT row's start, or the bank's last frame for the final row. The loop body
+    // in stored frames plus the row's stored rate are the two numbers that turn a pitch register into Hz
+    // (docs/135 section 6) — previously they lived only in the builder's detail sentence.
+    const std::uint32_t bankEndFrame = static_cast<std::uint32_t>(b.samples.size() / 16 * 28);
     o += "\"entries\":[";
     for (std::size_t i = 0; i < b.articulationCount(); ++i) {
       const auto& a = b.articulations[i];
+      const std::uint32_t rowEnd = i + 1 < b.articulations.size()
+                                       ? b.articulations[i + 1].spuStart
+                                       : bankEndFrame;
+      const std::uint32_t loopSamples =
+          a.spuLoop > a.spuStart && rowEnd > a.spuLoop ? rowEnd - a.spuLoop : 0;
       o += "{\"index\":" + std::to_string(i) + ",\"start_block\":" + std::to_string(a.spuStart / 16) +
            ",\"loop_block\":" + std::to_string(a.spuLoop / 16) +
            ",\"size\":" + std::to_string(a.spuLoop > a.spuStart ? a.spuLoop - a.spuStart : 0) +
+           ",\"loop_samples\":" + std::to_string(loopSamples) +
+           ",\"stored_rate_hz\":" + std::to_string(a.storedRateHz) +
            ",\"unity_key\":" + std::to_string(a.unityKey) + ",\"adsr\":[";
       for (std::size_t k = 0; k < a.adsrFields.size(); ++k) {
         o += std::to_string(a.adsrFields[k]);
@@ -28101,10 +28197,22 @@ class MainWindow::ShellDebugSeam final : public akseq::mcp::DebugSeam {
   // RMS, peak and a zero-crossing pitch estimate over `windows` equal slices. The estimator is the one the
   // project already uses, and its limit is recorded: docs/22 §3.1.1 shows a zero-crossing estimate that could
   // not see a known octave change, which is why `akseq_snapshot` reports the register instead.
-  void analyzeAudio(const RenderedAudio& audio, int windows, std::string* out) const {
-    const int n = std::clamp(windows, 1, 64);
+  void analyzeAudio(const RenderedAudio& audio, int windows, std::string* out,
+                    double windowMs = 0.0) const {
+    int n = std::clamp(windows, 1, 64);
+    // AN OPTIONAL FIXED WINDOW: window_ms makes every analysis window that many milliseconds (and the
+    // window count follows from the duration), so a short sweep - a 9.6 ms-per-step SFX ramp - can be
+    // measured without the default quarter-song windows smearing four steps into one. 0 keeps the default.
+    if (windowMs > 0.0) {
+      const double seconds = static_cast<double>(audio.frames) / static_cast<double>(audio.sampleRate);
+      // 512 rather than the default analysis' 64: an 8 ms window over a 4 s render is 500 windows, and
+      // silently widening them to 62.5 ms is exactly the smearing this option exists to avoid.
+      n = std::clamp(static_cast<int>(seconds * 1000.0 / windowMs), 1, 512);
+    }
     std::string o = "{\"sample_rate\":" + std::to_string(audio.sampleRate);
     o += ",\"frames\":" + std::to_string(audio.frames);
+    o += ",\"window_ms\":" + std::to_string(
+        static_cast<double>(audio.frames) / static_cast<double>(audio.sampleRate) * 1000.0 / n);
     o += ",\"windows\":[";
     for (int i = 0; i < n; ++i) {
       const std::size_t from = audio.frames * static_cast<std::size_t>(i) / static_cast<std::size_t>(n);
@@ -28124,6 +28232,51 @@ class MainWindow::ShellDebugSeam final : public akseq::mcp::DebugSeam {
       }
       const std::size_t count = to > from ? to - from : 1;
       const double rms = std::sqrt(sum / static_cast<double>(count));
+      // THE AUTOCORRELATION f0, in the same window: zero crossings alias on harmonics and every noisy
+      // sample, and the SFX pitch work needed an in-app f0 that agrees with what an offline FFT reads.
+      // Mono downmix with the mean removed (a DC offset makes lag 1 the winner), lags 2..sr/60, and the
+      // FIRST lag that is a strong local maximum: taking the global maximum instead picks an octave-down
+      // (or a multiple-of-period) lag on any signal with a strong harmonic — the first attempt reported a
+      // constant sr/6 for every window, then absurd values once interpolation was added, so the rule here
+      // is deliberately the classic "first peak above 85% of the best" and the lag stays whole.
+      double f0 = 0.0;
+      const std::size_t minLag = std::max<std::size_t>(2, static_cast<std::size_t>(audio.sampleRate / 5000.0));
+      const std::size_t maxLag = std::min<std::size_t>(static_cast<std::size_t>(audio.sampleRate / 60.0),
+                                                       count / 2);
+      if (rms > 1.0 && count > 4 && maxLag > minLag + 2) {
+        std::vector<double> mono(count);
+        double mean = 0.0;
+        for (std::size_t f = 0; f < count; ++f) {
+          mono[f] = (audio.interleaved[(from + f) * 2] + audio.interleaved[(from + f) * 2 + 1]) * 0.5;
+          mean += mono[f];
+        }
+        mean /= static_cast<double>(count);
+        for (double& v : mono) v -= mean;
+        std::vector<double> corr(maxLag + 2, 0.0);
+        for (std::size_t lag = minLag; lag <= maxLag + 1 && lag < count; ++lag) {
+          double acc = 0.0;
+          const std::size_t pairs = count - lag;
+          for (std::size_t f = 0; f < pairs; ++f) acc += mono[f] * mono[f + lag];
+          corr[lag] = acc / static_cast<double>(pairs);  // per-pair, so a long lag is not penalised
+        }
+        double best = 0.0;
+        for (std::size_t lag = minLag; lag <= maxLag; ++lag) best = std::max(best, corr[lag]);
+        if (best > 0.0) {
+          for (std::size_t lag = minLag + 1; lag < maxLag; ++lag) {
+            if (corr[lag] >= 0.85 * best && corr[lag] >= corr[lag - 1] && corr[lag] >= corr[lag + 1]) {
+              f0 = static_cast<double>(audio.sampleRate) / static_cast<double>(lag);
+              break;
+            }
+          }
+          if (f0 == 0.0) {
+            std::size_t bestLag = minLag;
+            for (std::size_t lag = minLag; lag <= maxLag; ++lag) {
+              if (corr[lag] > corr[bestLag]) bestLag = lag;
+            }
+            f0 = static_cast<double>(audio.sampleRate) / static_cast<double>(bestLag);
+          }
+        }
+      }
       o += "{";
       o += "\"index\":" + std::to_string(i) + ",";
       o += "\"from_seconds\":" +
@@ -28139,6 +28292,7 @@ class MainWindow::ShellDebugSeam final : public akseq::mcp::DebugSeam {
            std::to_string(crossings > 0 ? static_cast<double>(crossings) * audio.sampleRate /
                                               (2.0 * static_cast<double>(count))
                                         : 0.0);
+      o += ",\"f0_hz\":" + std::to_string(f0);
       o += "}";
       if (i + 1 != n) o += ",";
     }
@@ -28173,7 +28327,11 @@ class MainWindow::ShellDebugSeam final : public akseq::mcp::DebugSeam {
     double windows = 8.0;
     // AN OPTIONAL ARGUMENT: absent keeps the default just above, so the answer is deliberately unused.
     (void)argNum2(args, "windows", &windows);
-    analyzeAudio(audio, static_cast<int>(windows), &analysis);
+    // window_ms: a FIXED analysis window, so a short SFX sweep can be measured per step instead of four
+    // steps per default window (docs/135 section 6's measurement, now in-app).
+    double windowMs = 0.0;
+    (void)argNum2(args, "window_ms", &windowMs);
+    analyzeAudio(audio, static_cast<int>(windows), &analysis, windowMs);
     std::string o = "{\"path\":\"" + jsonEscapeLocal(path) + "\",";
     o += "\"frames\":" + std::to_string(audio.frames) + ",";
     o += "\"sample_rate\":" + std::to_string(audio.sampleRate) + ",";
