@@ -1701,6 +1701,27 @@ base::Result<akseq::codec::akao::Sequence> ctDecodeRomSoundEffect(
   base::Result<akseq::codec::akao::Sequence> decoded =
       decodeFf6AramSongToFf7(aram, convertOptions);
   if (!decoded.ok()) return decoded;
+  // AND THE EFFECT PLAYER'S OWN ECHO, WHICH IS A DRIVER CONSTANT, NOT A SONG ONE. The converter's
+  // fallback above carries the FF6 corpus echo (EFB $64, EVOL $19) because a ROM-side FF6 song has no
+  // registers to read; the CT sound-effect captures DO. In all 183 oracle captures' DSP state the
+  // effect player's echo is identical: EDL 5 (80 ms), EFB $41 (65/128 = 0.508), EVOL $14/$14
+  // (20/128 = 0.156), FIR C0 $7F (127, near-unity) with taps 1..7 zero, and per-voice EON following the
+  // effect's own $D4 routing (which the per-track 0xC2/0xC3 cues already carry). The corpus fallback's
+  // 0.78 feedback ring 10 dB hotter at the tenth 80 ms tap and was the dominant audible defect of the
+  // whole-set comparison (measured 2026-10-28: effect 03's tail ran 1.5 s against the hardware's none).
+  {
+    akseq::codec::akao::SnesEchoState& echo = decoded.value.snesEcho;
+    echo.present = true;
+    echo.enabled = true;
+    echo.delay = 5;
+    echo.feedback = 0x41;
+    echo.volume = 0x14;
+    echo.fir = {0x7F, 0, 0, 0, 0, 0, 0, 0};
+    echo.source =
+        "Chrono Trigger effect player: EDL 5, EFB $41, EVOL $14, FIR C0 $7F -- constant in all 183 "
+        "sound-effect oracle captures' DSP registers (measured 2026-10-28); routing is the effect's "
+        "own $D4 per-voice sends";
+  }
   decoded.value.diagnostics.push_back(
       std::string("sound effect ") + (found->title.empty() ? sfxTitle(found->index) : found->title) +
       ": decoded from the resident Chrono Trigger (V4-CT) effect bank at ARAM $2F00 (ROM 0x07430B), " +

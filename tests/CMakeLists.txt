@@ -1490,6 +1490,26 @@ target_compile_definitions(ff4_sfx_oracle PRIVATE "AKSEQ_FF4_DIR=\"${CMAKE_SOURC
 add_test(NAME ff4_sfx_oracle COMMAND ff4_sfx_oracle)
 set_tests_properties(ff4_sfx_oracle PROPERTIES SKIP_RETURN_CODE 3)
 
+# CT whole-set render probe (scratch tool, 2026-10-28): every resident sound effect decoded from the
+# ROM and rendered through the app's effect path, for the audio comparison against the 183 oracle
+# captures. Not a ctest — it writes ~180 WAVs into scratch/ct_audit/all.
+add_executable(ct_bank_render_probe ct_bank_render_probe.cpp)
+target_link_libraries(ct_bank_render_probe PRIVATE akseq_core)
+target_compile_options(ct_bank_render_probe PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
+target_compile_definitions(ct_bank_render_probe PRIVATE "AKSEQ_CT_DIR=\"${CMAKE_SOURCE_DIR}/CTSNES\"")
+
+# CT effect event dump (scratch tool, 2026-10-28): decode named effects (hex ids on the command line)
+# and print every event plus the envelope-related model facts.
+add_executable(ct_sfx_dump ct_sfx_dump.cpp)
+target_link_libraries(ct_sfx_dump PRIVATE akseq_core)
+target_compile_options(ct_sfx_dump PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
+target_compile_definitions(ct_sfx_dump PRIVATE "AKSEQ_CT_DIR=\"${CMAKE_SOURCE_DIR}/CTSNES\"")
+
+# FF5/FF6/CT effect clamp census (scratch tool, 2026-10-28): notes the old 0x3FFF wrap threshold moved.
+add_executable(ff56_sfx_census ff56_sfx_census.cpp)
+target_link_libraries(ff56_sfx_census PRIVATE akseq_core)
+target_compile_options(ff56_sfx_census PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
+
 add_executable(ff4_spc_import ff4_spc_import.cpp)
 target_link_libraries(ff4_spc_import PRIVATE akseq_core)
 target_compile_options(ff4_spc_import PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
@@ -2011,3 +2031,9 @@ foreach(it_target it_module it_bank it_import it_write)
   add_test(NAME ${it_target} COMMAND ${it_target})
   set_tests_properties(${it_target} PROPERTIES SKIP_RETURN_CODE 3)
 endforeach()
+
+# Sustain-decay calibration probe (scratch tool, 2026-10-28): FF7 sustain rate -> measured half-life.
+add_executable(sustain_tau_probe sustain_tau_probe.cpp)
+target_link_libraries(sustain_tau_probe PRIVATE akseq_core)
+target_compile_options(sustain_tau_probe PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
+target_compile_definitions(sustain_tau_probe PRIVATE "AKSEQ_CT_DIR=\"${CMAKE_SOURCE_DIR}/CTSNES\"")

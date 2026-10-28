@@ -1339,6 +1339,8 @@ void emitFf5Command(Build& build, const Ff5Event& ev,
             build.pushRaw(0xAD, Category::Control, "AdsrAttack", {kFf5AttackRateToFf7[ar]});
             build.pushRaw(0xB0, Category::Control, "AdsrDecaySustain",
                           {kFf5DecayRateToFf7[dr], static_cast<std::uint8_t>((sl * 2) + 1)});
+            build.pushRaw(0xBB, Category::Control, "AdsrSustainMode",
+                          {sr == 0 ? kFf5SustainModeHold : kFf5SustainModeDecrease});
             build.pushRaw(0xB1, Category::Control, "AdsrSustainRate", {kFf5SustainRateToFf7[sr]});
             tally.bump("a $EA instrument selection emits ITS OWN envelope from $1AC0, converted");
           }
@@ -1400,8 +1402,16 @@ void emitFf5Command(Build& build, const Ff5Event& ev,
         tally.bump("$EC/$ED merged into one 0xB0 AdsrDecaySustain (FF7 packs them in one command)");
       }
       break;
-    case 0xEE: build.pushRaw(0xB1, Category::Control, "AdsrSustainRate",
-                             {kFf5SustainRateToFf7[a & 0x1F]}); break;
+    case 0xEE: {
+      // AND THE MODE, which the rate alone cannot carry: SR 0 is the one HOLD on the S-DSP, SR 1..31 all
+      // DECREASE. Rate-only left the mode at the bank row's default (measured against the CT effect
+      // oracle, 2026-10-28: a hold ran as a ramp and a decay held for ever).
+      const std::uint8_t sr = static_cast<std::uint8_t>(a & 0x1F);
+      build.pushRaw(0xBB, Category::Control, "AdsrSustainMode",
+                    {sr == 0 ? kFf5SustainModeHold : kFf5SustainModeDecrease});
+      build.pushRaw(0xB1, Category::Control, "AdsrSustainRate", {kFf5SustainRateToFf7[sr]});
+      break;
+    }
     // $EF IS "ADSR DEFAULT", AND FF7's $B3 IS NOT THE SAME DEFAULT. `$B3` resets to the SYNTHESISER's own
     // envelope, which is not the one FF5 means: docs/44 records FF5's per-patch table at ARAM $1A80 as
     // ADSR1 = $FF, ADSR2 = $E0 -- "instant attack, full sustain, no decay" -- in ALL 67 songs. So emit THAT

@@ -1049,13 +1049,18 @@ base::Result<bool> layOutSequence(Sequence& seq) {
 // per-program path must emit the same events for the same pair, and tests pin both.
 void emitSnesSlotEnvelope(Build& build, std::uint8_t adsr1, std::uint8_t adsr2) {
   const std::uint8_t sustainLevel = static_cast<std::uint8_t>(((adsr2 >> 5) & 0x07) * 2 + 1);
+  const std::uint8_t sustainRate = static_cast<std::uint8_t>(adsr2 & 0x1F);
   build.pushRaw(0xAD, Category::Control, "AdsrAttackRate", {kFf5AttackRateToFf7[adsr1 & 0x0F]});
   build.pushRaw(0xAE, Category::Control, "AdsrDecayRate", {kFf5DecayRateToFf7[(adsr1 >> 4) & 0x07]});
   build.pushRaw(0xAF, Category::Control, "AdsrSustainLevel", {sustainLevel});
-  build.pushRaw(0xB1, Category::Control, "AdsrSustainRate", {kFf5SustainRateToFf7[adsr2 & 0x1F]});
+  // THE MODE FOLLOWS THE RATE'S HARDWARE MEANING, not a constant: SR 0 is the one HOLD, SR 1..31 all
+  // DECREASE (the comment below already said so; the constant 6 made a slot whose page holds at SR 0
+  // decay anyway).
+  build.pushRaw(0xBB, Category::Control, "AdsrSustainMode",
+                {sustainRate == 0 ? kFf5SustainModeHold : kFf5SustainModeDecrease});
+  build.pushRaw(0xB1, Category::Control, "AdsrSustainRate", {kFf5SustainRateToFf7[sustainRate]});
   build.pushRaw(0xB2, Category::Control, "AdsrReleaseRate", {kFf5ReleaseRateFf7});
   build.pushRaw(0xB7, Category::Control, "AdsrAttackMode", {0});
-  build.pushRaw(0xBB, Category::Control, "AdsrSustainMode", {6});
   build.pushRaw(0xBF, Category::Control, "AdsrReleaseMode", {4});
 }
 
@@ -2288,12 +2293,21 @@ std::size_t adsrSlotEvents = 0;
         // the driver's byte code as `$E0` masking five bits into the level; the widths decided it, and the
         // consequence was severe: `(8 & 0x1F) * 2 + 1` = 17 for a 4-bit PS1 field, which truncates to
         // SL = 1 -- a note that decays to a sixteenth of its level, which is exactly the quiet cello.
-        case 0xE0:  // AdsrSR -> 0xB1 AdsrSustainRate (FIVE-bit source field, the SNES SR domain 0..31)
+        case 0xE0: {  // AdsrSR -> 0xB1 AdsrSustainRate (FIVE-bit source field, the SNES SR domain 0..31)
+          // AND THE SUSTAIN MODE, WHICH THE RATE ALONE CANNOT CARRY. The S-DSP's SR 0 is the one HOLD;
+          // SR 1..31 all DECREASE (the S-DSP has no sustain increase -- that is the GAIN register's job).
+          // Emitting only the rate left the mode at the bank row's default, so a hold ran as a ramp and a
+          // decay held for ever -- measured on the CT effect oracle (docs/135, 2026-10-28: effect 03's
+          // `FA/F4` voice decayed through its gate on hardware while our render held).
+          const std::uint8_t sr = static_cast<std::uint8_t>(a & 0x1F);
+          build.pushRaw(0xBB, Category::Control, "AdsrSustainMode",
+                        {sr == 0 ? kFf5SustainModeHold : kFf5SustainModeDecrease});
           build.pushRaw(0xB1, Category::Control, "AdsrSustainRate",
-                        {kFf5SustainRateToFf7[a & 0x1F]});
+                        {kFf5SustainRateToFf7[sr]});
           ++adsrEventsEmitted;
-          tally.bump("$E0 sustain RATE emitted as FF7 0xB1 through the docs/46 table");
+          tally.bump("$E0 sustain RATE emitted as FF7 0xB1 + 0xBB mode through the docs/46 table");
           break;
+        }
         case 0xDF:  // AdsrSL -> 0xAF AdsrSustainLevel (THREE-bit source field, the SNES SL domain 0..7)
           build.pushRaw(0xAF, Category::Control, "AdsrSustainLevel",
                         {static_cast<std::uint8_t>((a & 0x07) * 2 + 1)});
