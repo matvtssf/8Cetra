@@ -2393,6 +2393,8 @@ score.page.indicator = Page {page} of {pages}
 score.print = Print
 score.print.hint = Print the score pages
 score.print.unavailable = This build has no print support (Qt PrintSupport was not found).
+#. The in-app print preview the Score view's Print button opens before any printer dialog.
+score.print.preview = Print preview
 #. The direction words a score mark uses, and the effect strip's short chips.
 score.text.vib = vib.
 score.text.trem = trem.

@@ -67,6 +67,10 @@ struct CommandLineOptions {
   // rests, annotations, meter state) for the loaded song and exits. A page can look plausible in a screenshot
   // and still have dropped a note; this is the number side of that check.
   QCommandLineOption scoreReportOption{QStringLiteral("uninitialised")};
+  // THE SCORE TAB'S PRINT PATH WITHOUT A DIALOG: renders the sheets to a PDF and reports how many the layout
+  // asked for, so the PDF's page count is a number a check can compare with `sheets=`. Added after the owner
+  // printed a whole song onto one page (2026-10-28); printing had to become measurable.
+  QCommandLineOption scorePrintPdfOption{QStringLiteral("uninitialised")};
   // The Score header bar's two choices, for a headless screenshot/check: grouping 0/1/2 and the part list's
   // data value (-1 = all). Without these the part chooser could only be exercised by a mouse.
   QCommandLineOption scoreGroupOption{QStringLiteral("uninitialised")};

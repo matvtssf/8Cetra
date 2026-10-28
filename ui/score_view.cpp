@@ -24,6 +24,7 @@
 #ifdef AKSEQ_HAS_PRINT_SUPPORT
 #include <QPageLayout>
 #include <QPrintDialog>
+#include <QPrintPreviewDialog>
 #include <QPrinter>
 #endif
 #include <QScrollBar>
@@ -35,6 +36,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
 #include <functional>
 #include <iterator>
 #include <map>
@@ -375,12 +377,19 @@ class ScoreCanvas : public QAbstractScrollArea {
     }
     out += " page=" + std::to_string(static_cast<int>(layout_.width)) + "x" +
            std::to_string(static_cast<int>(layout_.height));
-    // THE SHEETS (the user's 8.5 x 11 pages, 2026-10-28). `paper` is ONE sheet's pixel size, so a check can
-    // divide width by height and compare with 8.5/11 instead of trusting a screenshot's shape.
+    // THE SHEETS (the user's 8.5 x 11 pages, 2026-10-28). `paper` is ONE sheet's size in layout pixels and
+    // `paperMm` is the same sheet in millimetres, so a check can prove it is real Letter paper (215.9 mm wide;
+    // 279.4 mm tall when the song fits Letter, taller when a full-score system forces a bigger sheet) instead
+    // of trusting a screenshot. `view` is the fit-width zoom of the paper on screen.
     if (!layout_.pageTops.empty()) {
-      out += " sheets=" + std::to_string(layout_.pageTops.size()) +
-             " paper=" + std::to_string(static_cast<int>(layout_.width)) + "x" +
-             std::to_string(static_cast<int>(layout_.pageHeight));
+      const double paperHeightMm =
+          layout_.width > 0.0 ? 215.9 * layout_.pageHeight / layout_.width : 0.0;
+      char sheetBuf[224];
+      std::snprintf(sheetBuf, sizeof(sheetBuf),
+                    " sheets=%zu paper=%dx%d paperMm=215.9x%.1f view=%.3f", layout_.pageTops.size(),
+                    static_cast<int>(layout_.width), static_cast<int>(layout_.pageHeight), paperHeightMm,
+                    viewScale_);
+      out += sheetBuf;
     } else {
       out += " sheets=0";
     }
@@ -444,8 +453,9 @@ class ScoreCanvas : public QAbstractScrollArea {
       QAbstractScrollArea::mousePressEvent(event);
       return;
     }
-    const QPointF pagePos(event->position().x() - kPageX,
-                          event->position().y() + verticalScrollBar()->value() - kPageY);
+    // Window -> page coordinates: undo the fit-width view scale and the scroll offset.
+    const QPointF pagePos((event->position().x() - kPageX) / viewScale_,
+                          (event->position().y() + verticalScrollBar()->value() - kPageY) / viewScale_);
     // AN EFFECT CHIP FIRST: it is the only clickable thing below the staff, and it opens the inspector rather
     // than seeking (a seek there would be a surprising consequence of asking what a mark means).
     for (auto it = chipHits_.rbegin(); it != chipHits_.rend(); ++it) {
@@ -465,8 +475,9 @@ class ScoreCanvas : public QAbstractScrollArea {
   }
 
   void mouseMoveEvent(QMouseEvent* event) override {
-    const QPointF pagePos(event->position().x() - kPageX,
-                          event->position().y() + verticalScrollBar()->value() - kPageY);
+    // Window -> page coordinates: undo the fit-width view scale and the scroll offset.
+    const QPointF pagePos((event->position().x() - kPageX) / viewScale_,
+                          (event->position().y() + verticalScrollBar()->value() - kPageY) / viewScale_);
     for (auto it = chipHits_.rbegin(); it != chipHits_.rend(); ++it) {
       if (it->first.contains(pagePos)) {
         QToolTip::showText(event->globalPosition().toPoint(), annotationInspectorText(it->second), this);
@@ -480,6 +491,17 @@ class ScoreCanvas : public QAbstractScrollArea {
  private:
   static constexpr int kPageX = 8;
   static constexpr int kPageY = 8;
+  // THE PAPER, MEASURED IN STAFF SPACES (2026-10-28: "it just scaled the entire song to one page wtf"). One
+  // staff space is the standard engraving 1.75 mm (a 7 mm staff), so US Letter's 215.9 x 279.4 mm are 123.4 x
+  // 159.7 spaces. The page is that many staff spaces at the current staff size — NOT the window's pixel width
+  // declared to be paper. That distinction was the print bug: a 1842 px page at 7 px per space was called 263
+  // spaces of music wide, so a whole song fitted one sheet and printing mapped all of it onto one page.
+  static constexpr double kLetterSpacesWide = 215.9 / 1.75;  // 123.37
+  static constexpr double kLetterSpacesTall = 279.4 / 1.75;  // 159.66
+  static constexpr double kStaffSpaceMm = 1.75;
+  // THE SCREEN'S ZOOM OF THE PAPER (fit width). Printing maps the same page onto the printer's paper, so the
+  // screen and the PDF show the same geometry at different scales.
+  double viewScale_ = 1.0;
 
   // ---- the two timelines ---------------------------------------------------------------------
   int modelTickForOffset(std::uint8_t track, std::uint32_t offset) const {
@@ -564,31 +586,30 @@ class ScoreCanvas : public QAbstractScrollArea {
   }
 
   // ---- layout --------------------------------------------------------------------------------
-  // THE SCORE IS FITTED TO ITS PAPER. A Letter sheet is only as tall as its width implies, and a full-score
-  // system is a column of staves: the default 7 px staff space makes a 25-part FF8 system taller than an
-  // 8.5x11 page. The layout's vertical metrics scale with `pixelsPerSpace` (core multiplies its bands by the
-  // space), so the staff size is fitted DOWN to the largest one whose TALLEST system stands inside the
-  // paper; the user's zoom is the upper bound. If even the zoom floor cannot fit — a very dense score on a
-  // very small window — the sheets are abandoned rather than drawn with a staff running through the page
-  // edge: one continuous page, which is exactly the pre-pagination view. Two passes, because the fit is
-  // linear in the space but a rebuild at a rounded value is measured again rather than trusted.
-  void fitLayoutToSheets() {
-    for (int pass = 0; pass < 2; ++pass) {
-      if (layout_.pageTops.empty() || layout_.pageContentHeight <= 0.0) return;
-      double tallest = 0.0;
-      for (const ScoreSystem& system : layout_.systems) {
-        tallest = std::max(tallest, system.bottomY - system.topY);
-      }
-      if (tallest <= layout_.pageContentHeight) return;
-      const double fitted = options_.pixelsPerSpace * (layout_.pageContentHeight / tallest);
-      if (fitted < 4.5) {
-        options_.pageHeight = 0.0;
-        layout_ = akseq::view::buildScoreLayout(*seq_, options_);
-        return;
-      }
-      options_.pixelsPerSpace = fitted;
-      layout_ = akseq::view::buildScoreLayout(*seq_, options_);
+  // THE PAPER GROWS WHEN A SYSTEM CANNOT FIT US LETTER (2026-10-28, the user's second report: "it just scaled
+  // the entire song to one page wtf").
+  //
+  // The first attempt derived the sheet's height from the WINDOW's width in pixels, so a page 1842 px wide was
+  // declared to be 263 staff spaces of music — nearly twice real Letter paper (123 spaces), and printing mapped
+  // all of that onto one 8.5x11 sheet, i.e. every song shrank onto one page. The page is now real paper (see the
+  // kLetterSpaces constants), which is what makes a page hold a sheet-music amount of music.
+  //
+  // A full-score system is a column of staves and can be taller than a Letter sheet (a 16-part FF7 system is
+  // ~254 staff spaces against Letter's 160). Shrinking the staff to force it in is what made print tiny, so the
+  // sheet GROWS instead: the paper is Letter whenever the score fits Letter (the common case — an FFX song is
+  // 2-3 staves), and taller when a single system demands it. The page indicator and the report's `paper` facts
+  // say which paper is in force.
+  void growPaperForTallSystems() {
+    if (layout_.pageTops.empty() || layout_.pageContentHeight <= 0.0) return;
+    double tallest = 0.0;
+    for (const ScoreSystem& system : layout_.systems) {
+      tallest = std::max(tallest, system.bottomY - system.topY);
     }
+    if (tallest <= layout_.pageContentHeight + 0.5) return;
+    // The margins are core's; pageHeight - pageContentHeight is their sum (title band on page 1 + foot).
+    const double margins = layout_.pageHeight - layout_.pageContentHeight;
+    options_.pageHeight = tallest + margins;
+    layout_ = akseq::view::buildScoreLayout(*seq_, options_);
   }
 
   void rebuildLayout() {
@@ -599,46 +620,37 @@ class ScoreCanvas : public QAbstractScrollArea {
       return;
     }
     const int available = std::max(viewport()->width() - 2 * kPageX, 320);
-    options_.pageWidth = static_cast<double>(available);
-    // THE SHEET IS US LETTER (8.5 x 11 in portrait). The user, 2026-10-28: "every page should be measured
-    // to 8 1/2 x 11 and divided with a page indicator". The ratio is applied to the page width the layout
-    // actually produces (below), so a window too narrow for the part gutter still gets Letter-shaped paper.
-    options_.pageHeight = options_.pageWidth * 11.0 / 8.5;
     options_.title = title_.toStdString();
     options_.autoKey = autoKey_;
     options_.quantise = 16;
     options_.triplets = true;
     // THE START-OF-SYSTEM FURNITURE (clef, key signature, metre) lives in the label gutter, not over the first
-    // bar. That is why the gutter is wide: notes at bar 1 were previously drawn on top of the clef and metre.
-    options_.labelWidth = 220.0;
+    // bar. 150 px is 1.5 in on paper (a normal part-label column); the old 220 was sized for a window-width
+    // page and would take a quarter of a real sheet.
+    options_.labelWidth = 150.0;
     options_.programNames = programNames_;
     options_.partFilter = partFilter_;
     options_.rhythmResolution = rhythmResolution_;
     options_.showInstrumentChanges = showInstrumentChanges_;
-    // THE REQUIRED STAFF SIZE; `fitLayoutToSheets` may reduce it for the sheet, which is why the request
-    // and the drawn value are not the same field.
+    // THE STAFF SIZE THE USER ASKED FOR, and the paper derived from it: a page is so many STAFF SPACES, so its
+    // pixel size follows the staff size and the printed page always has real notation on it.
     options_.pixelsPerSpace = zoomRequest_;
+    options_.pageWidth = kLetterSpacesWide * options_.pixelsPerSpace;
+    options_.pageHeight = kLetterSpacesTall * options_.pixelsPerSpace;
     layout_ = akseq::view::buildScoreLayout(*seq_, options_);
-    // 8.5 x 11 AT EVERY WINDOW SIZE. The core widens a page request too narrow to hold the part gutter, so
-    // the sheet height has to follow the width the layout actually produced, not the width asked for: a
-    // second build only when that differs enough to matter (and never on the common wide window).
-    {
-      const double letterHeight = layout_.width * 11.0 / 8.5;
-      if (std::abs(layout_.pageHeight - letterHeight) > 0.5) {
-        options_.pageWidth = layout_.width;
-        options_.pageHeight = letterHeight;
-        layout_ = akseq::view::buildScoreLayout(*seq_, options_);
-      }
-    }
     // The filter is an index into the list the LAST build produced; a grouping change can shrink that list.
     if (partFilter_ >= 0 && static_cast<std::size_t>(partFilter_) >= layout_.partList.size()) {
       partFilter_ = -1;
       options_.partFilter = -1;
       layout_ = akseq::view::buildScoreLayout(*seq_, options_);
     }
-    fitLayoutToSheets();
+    growPaperForTallSystems();
+    // THE VIEW SCALES THE PAPER TO THE WINDOW (fit width). The page is a physical sheet, so its pixel size is
+    // not the viewport's; scaling it up is what makes a real Letter page readable on a 1920-wide window, and
+    // the print path does the same mapping onto the printer's paper.
+    viewScale_ = std::clamp(static_cast<double>(available) / std::max(layout_.width, 1.0), 0.25, 4.0);
     followedSystem_ = -1;
-    const int contentHeight = static_cast<int>(layout_.height) + 2 * kPageY;
+    const int contentHeight = static_cast<int>(layout_.height * viewScale_) + 2 * kPageY;
     verticalScrollBar()->setRange(0, std::max(contentHeight - viewport()->height(), 0));
     verticalScrollBar()->setPageStep(std::max(viewport()->height(), 20));
     verticalScrollBar()->setSingleStep(28);
@@ -659,9 +671,9 @@ class ScoreCanvas : public QAbstractScrollArea {
     const ScoreSystem& system = layout_.systems[static_cast<std::size_t>(systemIndex)];
     const int scroll = verticalScrollBar()->value();
     const int height = viewport()->height();
-    const int topViewport = static_cast<int>(system.topY) + kPageY - scroll;
+    const int topViewport = static_cast<int>(system.topY * viewScale_) + kPageY - scroll;
     if (topViewport < 0 || topViewport > height - 40) {
-      verticalScrollBar()->setValue(std::max(static_cast<int>(system.topY) - 12, 0));
+      verticalScrollBar()->setValue(std::max(static_cast<int>(system.topY * viewScale_) - 12, 0));
     }
   }
 
@@ -755,6 +767,9 @@ class ScoreCanvas : public QAbstractScrollArea {
     }
     const int scroll = verticalScrollBar()->value();
     p.translate(kPageX, kPageY - scroll);
+    // THE PAPER IS FIT TO THE WINDOW'S WIDTH, and the print path applies the same page geometry to the
+    // printer's paper. The scroll range is in scaled pixels for the same reason.
+    p.scale(viewScale_, viewScale_);
     paintSheets(p);
     drawPlayhead(p);
   }
@@ -788,6 +803,9 @@ class ScoreCanvas : public QAbstractScrollArea {
     const double sheetHeight = paginated ? layout_.pageHeight : layout_.height;
     const QRectF page(0.0, top, layout_.width, sheetHeight);
     p.fillRect(page, theme_.paneBg);
+    // NO BRUSH FOR THE BORDER: drawRect FILLS with the current brush, and a brush left over from the previous
+    // sheet's last effect chip painted this page's rectangle in the chip's colour (a green sheet on page 2).
+    p.setBrush(Qt::NoBrush);
     p.setPen(theme_.border);
     p.drawRect(page.adjusted(0.5, 0.5, -0.5, -0.5));
     // The title band and the song-level header live on the FIRST sheet only; page 1 starts at y=0.
@@ -823,13 +841,42 @@ class ScoreCanvas : public QAbstractScrollArea {
 
 #ifdef AKSEQ_HAS_PRINT_SUPPORT
  public:
-  // PRINT THE SHEETS (the user, 2026-10-28: "add a print button at the far right for the score view please.
-  // don't test it though it's just a quick feature throw in"). One sheet per printer page: the layout's page
-  // rectangle is scaled onto the printer's paint rectangle and painted with the paper theme above. The
-  // honest limits of a quick throw-in: no print preview, no margins control, no PDF path — the dialog picks
-  // the printer and that is all.
+  // THE PAGE SIZE COMES FROM THE LAYOUT'S PAPER, not from the printer's default: the sheet is mapped 1:1, so a
+  // Letter page is printed on Letter paper at real notation size, and a page that grew for a full-score
+  // system is requested at its own size rather than squeezed onto Letter (which is what made the first
+  // version print the whole song tiny on one page). A real printer may refuse a custom size; that is not
+  // fatal — the page is then scaled to fit whatever page the printer does offer.
+  void configurePaper(QPrinter& printer) const {
+    // THE DEVICE RESOLUTION MATTERS TO THE TEXT, AND ONLY TO THE TEXT. Theme fonts are POINT sizes: at a
+    // 1200-dpi printer a 9 pt label is 150 device pixels before the page scale is applied on top, so the title
+    // and every mark printed enormous and the title band ran over the first staff (seen in the first preview
+    // capture). 96 dpi makes a point resolve to the same ~1.33 px the screen uses, so the page scale maps the
+    // layout's pixel sizes to paper 1:1; the staff lines and note shapes are vector and stay crisp at any
+    // resolution.
+    printer.setResolution(96);
+    const bool paginated = !layout_.pageTops.empty() && layout_.pageHeight > 0.0;
+    if (!paginated) {
+      printer.setPageSize(QPageSize(QPageSize::Letter));
+      return;
+    }
+    const double paperHeightMm = 215.9 * layout_.pageHeight / std::max(layout_.width, 1.0);
+    const QPageSize sheet(QSizeF(215.9, paperHeightMm), QPageSize::Millimeter,
+                          QStringLiteral("8Cetra sheet"), QPageSize::ExactMatch);
+    printer.setPageSize(sheet);
+    // The page's own margins are part of the drawing (title band, foot), so the printer's hardware margins
+    // would be a second, different margin. Zero them; a printer that cannot honour zero keeps its minimum.
+    QPageLayout layout = printer.pageLayout();
+    layout.setMargins(QMarginsF(0.0, 0.0, 0.0, 0.0));
+    printer.setPageLayout(layout);
+  }
+
+  // PRINT THE SHEETS. One sheet per printer page: the layout's page rectangle is mapped onto the printer's
+  // paper and painted with the paper theme above. The print preview dialog calls this for every preview page
+  // it draws, and the print button calls it on the real printer, so the preview cannot disagree with the
+  // paper.
   bool printSheets(QPrinter& printer) {
     if (layout_.systems.empty()) return false;
+    configurePaper(printer);
     const Theme screen = theme_;
     theme_ = paperTheme();
     bool printed = false;
@@ -858,6 +905,21 @@ class ScoreCanvas : public QAbstractScrollArea {
     }
     theme_ = screen;
     return printed;
+  }
+
+  // RENDER THE SHEETS TO A PDF, headlessly: the print path without any dialog. This is the seam
+  // `--score-print-pdf` uses so the page count in the PDF can be compared with the layout's `sheets` — the
+  // one part of printing that a machine can check.
+  std::string printPdfForCheck(const QString& path) {
+    if (layout_.systems.empty()) return "score PDF: no page to print";
+    QPrinter printer(QPrinter::HighResolution);
+    printer.setOutputFormat(QPrinter::PdfFormat);
+    printer.setOutputFileName(path);
+    printer.setColorMode(QPrinter::Color);
+    const bool printed = printSheets(printer);
+    const std::size_t sheetCount = layout_.pageTops.empty() ? 1u : layout_.pageTops.size();
+    if (!printed) return "score PDF: FAILED to render";
+    return "score PDF: " + path.toStdString() + " written, sheets=" + std::to_string(sheetCount);
   }
  protected:
 #endif
@@ -1670,6 +1732,10 @@ class ScoreCanvas : public QAbstractScrollArea {
         p.drawText(QPointF(x, staff.topY - 6.0), text);
       }
     }
+    // DO NOT LEAK THE LAST CHIP'S BRUSH into whatever draws next (the page rectangle, a rest, another staff):
+    // drawRect/drawEllipse/drawPath all fill with the current brush, which is how a green effect chip turned
+    // page 2's sheet green in the print-preview capture.
+    p.setBrush(Qt::NoBrush);
   }
 
   void drawLoops(QPainter& p, const ScoreSystem& system) {
@@ -2099,21 +2165,60 @@ void ScoreView::setInstChangesForCheck(bool on) {
   if (instChangesBtn_ != nullptr) instChangesBtn_->setChecked(on);
 }
 
-// PRINT THE SCORE (the user, 2026-10-28). Opens the system print dialog, then has the canvas paint its
-// sheets onto the printer, one sheet per printed page. A quick throw-in by the user's own description, so
-// there is no preview, no margins page and no PDF path — and, as they asked, the print path itself is not
-// exercised by a check; the pagination behind it is (tests/score_layout.cpp and --score-report's sheets/
-// paper facts).
+// PRINT THE SCORE (the user, 2026-10-28; follow-up the same day: "Get the print preview working please").
+//
+// The button now opens an IN-APP PRINT PREVIEW first: the preview dialog draws every sheet through the same
+// `printSheets` the printer will use, at the layout's own paper size, so what the user sees is what prints.
+// From the preview's own toolbar they print (choosing a printer and "Save as PDF") or close. There is still no
+// preview inside Windows' native print dialog — that dialog's "This app doesn't support print preview" note is
+// Windows asking the app for its own preview pane, which this preview is the answer to.
 void ScoreView::printPage() {
 #ifdef AKSEQ_HAS_PRINT_SUPPORT
   if (canvas_ == nullptr) return;
   QPrinter printer(QPrinter::HighResolution);
-  QPrintDialog dialog(&printer, this);
-  dialog.setWindowTitle(qword("score.print"));
-  if (dialog.exec() != QDialog::Accepted) return;
-  canvas_->printSheets(printer);
+  canvas_->configurePaper(printer);
+  QPrintPreviewDialog preview(&printer, this);
+  preview.setWindowTitle(qword("score.print.preview"));
+  connect(&preview, &QPrintPreviewDialog::paintRequested, this,
+          [this](QPrinter* target) { canvas_->printSheets(*target); });
+  preview.exec();
 #else
   QMessageBox::information(this, qword("score.print"), qword("score.print.unavailable"));
+#endif
+}
+
+// The headless half of printing: render the same sheets to a PDF without opening anything. Used by
+// `--score-print-pdf`; the layout's `sheets` and the PDF's page count are then numbers a check can compare.
+std::string ScoreView::printPdfForCheck(const QString& path) {
+#ifdef AKSEQ_HAS_PRINT_SUPPORT
+  if (canvas_ == nullptr) return "score PDF: no canvas";
+  return canvas_->printPdfForCheck(path);
+#else
+  Q_UNUSED(path);
+  return "score PDF: no print support in this build";
+#endif
+}
+
+// THE PREVIEW AS A CAPTURABLE WIDGET (`--shot-dialog scoreprint`). The dialog is CONSTRUCTED and SHOWN rather
+// than exec()d, exactly like the other captured dialogs (a modal loop would block the capture timer). The
+// QPrinter is heap-allocated and parented to the dialog because QPrintPreviewDialog keeps the pointer.
+QWidget* ScoreView::makePrintPreviewForCheck(QWidget* parent) {
+#ifdef AKSEQ_HAS_PRINT_SUPPORT
+  if (canvas_ == nullptr) return nullptr;
+  // QPrintPreviewDialog keeps a QPrinter* and QPrinter is NOT a QObject, so the printer cannot be parented to
+  // the dialog. This one-shot capture seam owns it in a function-local static: exactly one preview is built
+  // per process, and the ordinary Print button path (printPage) keeps its printer on the stack.
+  static std::unique_ptr<QPrinter> previewPrinter;
+  previewPrinter = std::make_unique<QPrinter>(QPrinter::HighResolution);
+  canvas_->configurePaper(*previewPrinter);
+  auto* preview = new QPrintPreviewDialog(previewPrinter.get(), parent);
+  preview->setWindowTitle(qword("score.print.preview"));
+  connect(preview, &QPrintPreviewDialog::paintRequested, this,
+          [this](QPrinter* target) { canvas_->printSheets(*target); });
+  return preview;
+#else
+  Q_UNUSED(parent);
+  return nullptr;
 #endif
 }
 

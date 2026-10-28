@@ -264,6 +264,7 @@ int main(int argc, char** argv) {
                         parser.isSet(opts.nesSfxOption) ||
                         parser.isSet(opts.snesSfxOption) ||
                         parser.isSet(opts.scoreReportOption) ||
+                        parser.isSet(opts.scorePrintPdfOption) ||
                         parser.isSet(opts.scoreGroupOption) ||
                         parser.isSet(opts.scorePartOption) ||
                         parser.isSet(opts.scoreKeyOption) ||
@@ -502,6 +503,18 @@ int main(int argc, char** argv) {
       std::printf("%s\n", window.scoreReport().c_str());
       std::fflush(stdout);
       QCoreApplication::exit(0);
+    });
+  }
+  // THE SCORE TAB'S PRINT PATH, RENDERED TO A PDF (the follow-up to the owner's "it just scaled the entire
+  // song to one page" report): the same sheets the preview and the printer get, with no dialog. The line
+  // carries the layout's sheet count and the PDF's own page count, so a check can require them to agree.
+  if (parser.isSet(opts.scorePrintPdfOption)) {
+    const QString path = parser.value(opts.scorePrintPdfOption);
+    QTimer::singleShot(1400, &window, [&window, path]() {
+      const std::string line = window.scorePrintPdfForCheck(path);
+      std::printf("%s\n", line.c_str());
+      std::fflush(stdout);
+      QCoreApplication::exit(line.find("FAILED") == std::string::npos ? 0 : 1);
     });
   }
 

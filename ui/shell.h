@@ -423,6 +423,9 @@ class MainWindow : public QMainWindow {
   // The Score tab's printable facts (docs/149): systems, staves, notes, rests, annotations, meter state.
   // Exists so the sheet-music page is checkable from a headless run and not only by looking at a screenshot.
   [[nodiscard]] std::string scoreReport() const;
+  // The Score tab's print path without a dialog: renders the sheets to a PDF for `--score-print-pdf`, so the
+  // PDF's page count can be compared with the layout's sheets.
+  [[nodiscard]] std::string scorePrintPdfForCheck(const QString& path);
   // The 128 program names the Score page labels its staves with, from the loaded bank's own vocabulary (the
   // user's 2026-10-26 report: the page said "Program 46" where it should say "horn"). Const because it only
   // reads the Player's bank and the instrument model.

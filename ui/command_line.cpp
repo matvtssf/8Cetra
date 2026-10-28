@@ -308,6 +308,12 @@ void registerOptions(QCommandLineParser& parser, CommandLineOptions& opts) {
       QStringLiteral("score-report"),
       QStringLiteral("Print the Score tab's layout facts for the loaded song and exit."));
   parser.addOption(opts.scoreReportOption);
+  opts.scorePrintPdfOption = QCommandLineOption(
+      QStringLiteral("score-print-pdf"),
+      QStringLiteral("Render the Score tab's sheets to a PDF (the print path with no dialog), report the "
+                     "layout's sheet count and the opened PDF's page count, then exit."),
+      QStringLiteral("path"));
+  parser.addOption(opts.scorePrintPdfOption);
   opts.scoreGroupOption = QCommandLineOption(
       QStringLiteral("score-group"),
       QStringLiteral("Score tab Group by: 0 Channel, 1 Instrument, 2 Part (for a screenshot)."),
