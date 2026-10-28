@@ -765,8 +765,10 @@ void checkCtTuningAndDefault(std::span<const std::uint8_t> ctRom) {
   // THE MEASURED TRANSCODE RATE of every base row. These are not cartridge facts: they are what
   // `planExactLoop` chooses for each row's loop body, and they are what makes the fold necessary. A change
   // in the loop solver that moves one of these is a pitch change and must be re-measured, not absorbed.
-  constexpr std::uint32_t kPinnedStoredRate[9] = {28000, 56000, 56000, 56000, 56000,
-                                                  28000, 56000, 56000, 56000};
+  // (2026-10-27: the looped END block's dropped final sample -- docs/135 -- changed each row's loop period,
+  // so the solver picked new rates; the fold cancels them, and the audible-register checks below still pass.)
+  constexpr std::uint32_t kPinnedStoredRate[9] = {32000, 56000, 56000, 56000, 56000,
+                                                  56000, 56000, 56000, 56000};
   const auto shiftOf = [](std::uint32_t rateHz) {
     return akseq::play::rateTuningShift(static_cast<double>(rateHz));
   };
@@ -889,8 +891,9 @@ void checkCtTuningAndDefault(std::span<const std::uint8_t> ctRom) {
     const double noFoldSlot0 = audibleRegisterFor(kPinnedTuningUnity[0] + 7, wordOnly0);
     const double slot0Cents = centsBetween(noFoldSlot0,
                                            pitchRegisterFor(kPinnedTuningUnity[0] + 7, wordOnly0));
-    check(slot0Cents >= 700.0 && slot0Cents <= 870.0,
-          "the NO-FOLD bank is 786 cents SHARP on the 28000 Hz slot 0 (per-row rate differences matter)");
+    check(slot0Cents >= 520.0 && slot0Cents <= 600.0,
+          "the NO-FOLD bank is ~555 cents SHARP on the 32000 Hz slot 0 (per-row rate differences matter; "
+          "was 786 on the pre-period-fix 28000 solve)");
   }
   // THE DEFAULT PROGRAM IS SLOT 2 (17 effects never issue $DC; hardware plays SRCN 2 for 0x4B and 0xFE).
   const std::size_t slot2Row =

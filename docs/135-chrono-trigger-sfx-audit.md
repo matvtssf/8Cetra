@@ -309,3 +309,40 @@ the PMON-off lifetime, and the per-song-slot exclusions — none of them the sli
   meter shows the loaded bank rather than the export plan's added sample (§3); per-song sample slots
   32/33/34/38 remain outside the resident bank (docs/131/132); the audit's scope notes in §4 are causes, not
   matches.
+
+---
+
+## 6. The looped END block's dropped sample: every looped resident row played one period-length flat (2026-10-27)
+
+**The user's measurement.** The user compared Cursor's top tone in chipsynth SFC (cycle-accurate S-DSP) against
+8Cetra in Adobe Audition: chipsynth **3,433.64 Hz**, our render measured lower ("2,520.68 Hz" — Audition's f0
+detector latched a mid-sweep window on a 9.6 ms-per-step ramp, but the substantive gap was real: our top
+register honestly played **3,325.2 Hz**). The register is not in doubt — the from-t0 oracle trace's top write is
+13,620, and 32000×13620/4096 = 106,406 source frames a second. The question was the DIVISOR:
+
+* our engine: loop body = 2 BRR blocks = 32 decoded samples → 106,406/32 = **3,325.2 Hz** (−54.0 cents)
+* chipsynth SFC: **3,433.64 Hz** = 106,406/**31** = 3,432.5 Hz (within 0.5 cents of the measurement)
+
+**The hardware fact.** The S-DSP's BRR decode ring restarts at the DIR loop address the moment an END+LOOP
+block finishes, and that block's 16th decoded sample is overwritten before it is ever output: a loop body of
+B blocks sounds **B×16 − 1** distinct samples, not B×16. Every looped resident row in ALL FOUR games carried
+the same one-sample error (Cursor is just the row where a pure periodic wave makes it exactly audible).
+
+**The fix** (`core/src/play/snes_auto_bank.cpp`, `buildSnesResidentSfxBankForImport`): when a row's END block
+carries LOOP=1, the last decoded sample is dropped before the loop solve and the stored-rate fold see it.
+The fold law `12*log2(R/44100)` then lands every looped row on the hardware pitch regardless of which rate
+the solver picks — measured: the fold's audible-register cross-checks still pass at ≤1.3 cents against the
+hardware registers (slot 5 key 79 −8.2 → unchanged, slot 2 key 72 +1.3, slot 6 key 83 +1.0).
+
+**Verified.** The canonical binary's Cursor render, FFT per step against the hardware register series
+through the period-31 law: top step 3,437.8 Hz vs chipsynth's 3,433.64 = **+2.1 cents** (was −54.0). The full
+sweep: 1,771.7 / 2,103.8 / 2,436.0 / 2,768.2 / 3,100.3 / 3,432.5 Hz expected, the stable top windows
+measuring 3,428.6–3,437.8. `ct_sfx_samples` re-pinned (the loop solver picks new stored rates for the
+changed periods — slots 0/5 now 32,000/56,000 Hz — and the fold cancels them; the no-fold slot-0 control
+became ~555 cents sharp to match the 32,000 solve): **1,016 checks, 0 failures**.
+
+**Named limit.** The MUSIC banks (FF4/FF5/FF6/CT songs, `buildSnes...SlotBankForImport`) share the same BRR
+decoder and keep the 32-sample law today; their loop periods were pinned by music-side measurements, and the
+same one-sample question there needs its own oracle measurement before touching them — this section's fix is
+scoped to the resident SFX bank the user hears effects through.
+

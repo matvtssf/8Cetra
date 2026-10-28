@@ -3133,8 +3133,10 @@ std::shared_ptr<const AkaoBank> buildSnesResidentSfxBankForImport(
       }
       return nullptr;
     }
-    const BrrStream decoded = decodeBrr(rom.subspan(row.romOffset, length));
-    if (decoded.pcm.size() < kAutoMinPcmSamples) continue;
+    const BrrStream decodedRaw = decodeBrr(rom.subspan(row.romOffset, length));
+    if (decodedRaw.pcm.size() < kAutoMinPcmSamples) continue;
+    // decodeBrr's output is const; the trim below makes a mutable copy only when a loop actually needs one.
+    BrrStream decoded = decodedRaw;
     // ---- THE LOOP DECISION IS THE HARDWARE'S: THE END-FLAGGED BLOCK'S LOOP BIT ------------------
     //
     // `decodeBrr` sets `.looped` from bit 1 of the block carrying the END flag, which is exactly what the
@@ -3151,6 +3153,19 @@ std::shared_ptr<const AkaoBank> buildSnesResidentSfxBankForImport(
                   " - refusing a bank whose loop is not the one the table records";
       }
       return nullptr;
+    }
+    // THE LOOPED END BLOCK'S LAST SAMPLE IS NEVER HEARD (2026-10-27, the user's chipsynth SFC measurement).
+    // The S-DSP's BRR decode ring restarts at the DIR loop address the moment an END+LOOP block finishes, so
+    // that block's 16th decoded sample is overwritten before it is ever output: a loop body of B*B blocks
+    // sounds B*16 - 1 distinct samples. Cursor (slot 2, two loop blocks) makes it audible: the slide's top
+    // register 13,620 is 32000*13620/4096 = 106,406 source frames a second, and dividing by 32 gives 3,325 Hz
+    // while dividing by 31 gives 3,432 Hz -- the user measured chipsynth SFC (cycle-accurate DSP) playing
+    // 3,433.64 Hz where this engine played 3,325 (-54 cents flat, and Adobe Audition read mid-sweep windows
+    // even lower, the user's "our version is 2,520 Hz"). Dropping the sample here makes the loop solve and
+    // the stored-rate fold see the period the ear hears; the fold law `12*log2(R/44100)` then lands every
+    // looped row on the hardware pitch regardless of the rate the solver picks. One-shot rows keep all 16.
+    if (isLooped && decoded.pcm.size() > 1) {
+      decoded.pcm.pop_back();
     }
     std::size_t sourceLoop = 0;
     if (isLooped) {
