@@ -11,9 +11,11 @@ Snapshot: **2026-10-28** (`git log` is authoritative for the commit). **v0.8.1 i
 `c404398`; notes `docs/releases/0.8.1.md`; artifacts in `dist/`; GitHub release published 2026-10-28 with the
 zip, its `.sha256` and `files.json`). It carries **125 commits since v0.8.0**: the bilingual EN/JA audit, the
 FF4 / Chrono Trigger / N-SPC / FF5 / FF6 sound-effect rounds, the Score tab, PlayStation disc images, and an
-update dialog that renders the release's changelog as markdown. **v0.8.2 is unreleased** (stub
-`docs/releases/0.8.2.md`). The 2026-10-17 audit-fix programme is **closed out**. The owner's instruction of
-2026-10-25: **all feature rounds are closed — bug squashing only.**
+update dialog that renders the release's changelog as markdown. **v0.8.2 is released on 2026-10-28** (tag and
+archive hash recorded in the post-release commit; notes `docs/releases/0.8.2.md`): the PS2 VU strip's second row,
+US Letter score pages with a page indicator, and the Score view's Print button — verified 191/191 ctest, 16/16
+selftests, 261/261 strings in `en` and `ja`. The 2026-10-17 audit-fix programme is **closed out**. The owner's
+instruction of 2026-10-25: **all feature rounds are closed — bug squashing only.**
 
 **The update feed is the PUBLIC repository's latest release, and this repository is private (the owner's choice
 on 2026-10-28), so a shipped build's automatic check stays dormant** — the path is verified with

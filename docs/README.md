@@ -10,7 +10,8 @@
   audit (historical).
 - **[audits/07-fix-status.md](audits/07-fix-status.md)** — the 2026-10-17 audit's fix tracker (historical; every
   count there is that round's).
-- **[releases/0.8.2.md](releases/0.8.2.md)** — the next release's changelog (unreleased; a stub until work lands).
+- **[releases/0.8.2.md](releases/0.8.2.md)** — what v0.8.2 ships (2026-10-28): the PS2 VU strip's second row,
+  US Letter score pages with a page indicator, and the Score view's Print button.
 - **[releases/0.8.1.md](releases/0.8.1.md)** — what v0.8.1 shipped (2026-10-28): the bilingual EN/JA audit,
   the FF4 / Chrono Trigger / N-SPC / FF5 / FF6 sound-effect rounds, the Score tab, PlayStation disc images, and
   the update dialog's changelog.
