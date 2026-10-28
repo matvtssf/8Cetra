@@ -18,12 +18,13 @@ a page indicator, and the Score view's Print button. **v0.8.3 was released and t
 (GitHub release and tag `v0.8.3` deleted at the owner's request; record in `docs/releases/0.8.3.md`): its page
 kept the Letter ratio but the SHEET grew to the tallest system — the owner measured *"more like 8 1/2 x 20"* —
 and it added an in-app print preview modal, which the owner did not want (*"Windows 11 has a built in print
-preview I wanted"*). **v0.8.4 replaces it (2026-10-28)**: `fitContentToPage()` draws the whole score through one
-uniform content scale so every sheet is exactly US Letter (a 16-part FF7 score is a miniature page at
-`scale=0.553`, a 2-3 staff song at `1.000`), and the Print button bakes the sheets to a PDF and opens it in the
-system PDF viewer, whose preview and print path are the real ones; `--score-print-pdf` verifies every page is
-612 x 792 pt (8.5 x 11 in). The 2026-10-17 audit-fix programme is **closed out**. The owner's instruction of
-2026-10-25: **all feature rounds are closed — bug squashing only.**
+preview I wanted"*). **v0.8.4 replaces it (2026-10-28; tag `v0.8.4` = `f62e9da`, notes
+`docs/releases/0.8.4.md`, archive `8Cetra-0.8.4-win64.zip`, sha256 `5cc08bd6…8961`)**: `fitContentToPage()`
+draws the whole score through one uniform content scale so every sheet is exactly US Letter (a 16-part FF7
+score is a miniature page at `scale=0.553`, a 2-3 staff song at `1.000`), and the Print button bakes the sheets
+to a PDF and opens it in the system PDF viewer, whose preview and print path are the real ones;
+`--score-print-pdf` verifies every page is 612 x 792 pt (8.5 x 11 in). The 2026-10-17 audit-fix programme is
+**closed out**. The owner's instruction of 2026-10-25: **all feature rounds are closed — bug squashing only.**
 
 **The update feed is the PUBLIC repository's latest release, and this repository is private (the owner's choice
 on 2026-10-28), so a shipped build's automatic check stays dormant** — the path is verified with

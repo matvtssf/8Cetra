@@ -196,12 +196,15 @@ system) and the in-app preview modal was not what they wanted. The GitHub releas
 removed with the API on 2026-10-28; `docs/releases/0.8.3.md` keeps the record and is marked WITHDRAWN. 0.8.4
 replaced it the same session (see the note for 0.8.4 in the release section below).
 
-**Done for 0.8.4 (2026-10-28).** Steps 1-4 run from
-`tools/publish_release.ps1 -NotesFile docs/releases/0.8.4.md`; the tag, archive hash and release URL are
-recorded in the post-release commit, as for 0.8.2. It fixes both 0.8.3 problems: every page is exactly US
-Letter (a full-score system is drawn smaller inside the sheet, not put on a taller sheet) and the Print button
-bakes the sheets to a PDF and opens the system PDF viewer, which has the real preview and prints through the
-Windows 11 dialog.
+**Done for 0.8.4 (2026-10-28).** Steps 1-4 ran from
+`tools/publish_release.ps1 -NotesFile docs/releases/0.8.4.md`: tag `v0.8.4` = `f62e9da`, release
+<https://github.com/matvtssf/8Cetra/releases/tag/v0.8.4>, assets the zip (sha256
+`5cc08bd6a173fde5ed1cbda4addbaac0e0668fc5489716425e7da4d9cb948961`), its `.sha256` and `files.json`, the
+release body `docs/releases/0.8.4.md`. Step 5 remains **not done** (the repository is still private); the
+script again printed `NOT ANONYMOUSLY VISIBLE`, so the in-app automatic check stays dormant. It fixes both
+0.8.3 problems: every page is exactly US Letter (a full-score system is drawn smaller inside the sheet, not
+put on a taller sheet) and the Print button bakes the sheets to a PDF and opens the system PDF viewer, which
+has the real preview and prints through the Windows 11 dialog.
 
 ## 9. Verification record — the first real end-to-end update (2026-10-25)
 
