@@ -186,10 +186,14 @@ release body `docs/releases/0.8.2.md`. Step 5 remains **not done** (the reposito
 script again printed `NOT ANONYMOUSLY VISIBLE` and the in-app automatic check stays dormant.
 
 **Done for 0.8.3 (2026-10-28, same day).** Steps 1-4 ran from
-`tools/publish_release.ps1 -NotesFile docs/releases/0.8.3.md`; the facts are in the follow-up section below.
-0.8.2 and 0.8.3 were published within the same session: 0.8.2's Score print shipped with a page sized from the
-window instead of real paper and with no preview, and the owner's first printed test PDF found it, so 0.8.3
-replaced it the same day (see `docs/releases/0.8.3.md` for what was wrong and what changed).
+`tools/publish_release.ps1 -NotesFile docs/releases/0.8.3.md`: tag `v0.8.3` = `7601bf8`, release
+<https://github.com/matvtssf/8Cetra/releases/tag/v0.8.3>, assets the zip (sha256
+`7742e7390bd835fc7e47f74c60c70eb9b15102d490a362ba4ccbbbbc1c56824d`), its `.sha256` and `files.json`, the
+release body `docs/releases/0.8.3.md`. Step 5 remains **not done** (the repository is still private); the
+script again printed `NOT ANONYMOUSLY VISIBLE`, so the in-app automatic check stays dormant. 0.8.2 and 0.8.3
+were published within the same session: 0.8.2's Score print shipped with a page sized from the window instead
+of real paper and with no preview, the owner's first printed test PDF found it, and 0.8.3 replaced it the same
+day (see `docs/releases/0.8.3.md` for what was wrong and what changed).
 
 ## 9. Verification record — the first real end-to-end update (2026-10-25)
 

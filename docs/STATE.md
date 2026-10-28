@@ -15,8 +15,9 @@ update dialog that renders the release's changelog as markdown. **v0.8.2 is rele
 `v0.8.2` = `86ecd3f`; notes `docs/releases/0.8.2.md`; archive
 `8Cetra-0.8.2-win64.zip`, sha256 `7d8eddc3…cc95`): the PS2 VU strip's second row, US Letter score pages with a
 page indicator, and the Score view's Print button — verified 191/191 ctest, 16/16 selftests, 261/261 strings in
-`en` and `ja`. **v0.8.3 is released the same day** (tag and archive hash recorded in its post-release commit;
-notes `docs/releases/0.8.3.md`) to fix what the owner's first printed test PDF exposed in 0.8.2: the score's
+`en` and `ja`. **v0.8.3 is released the same day** (tag `v0.8.3` = `7601bf8`; notes
+`docs/releases/0.8.3.md`; archive `8Cetra-0.8.3-win64.zip`, sha256 `7742e739…824d`) to fix what the owner's
+first printed test PDF exposed in 0.8.2: the score's
 pages were sized from the window's pixels, not real paper, and a score whose system did not fit one page fell
 back to a single continuous page that printed as one sheet. 0.8.3 measures the page in staff spaces (1.75 mm),
 grows the sheet for a full-score system instead of falling back, prints each sheet as one page on that paper,
