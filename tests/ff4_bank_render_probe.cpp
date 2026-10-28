@@ -140,6 +140,33 @@ int main() {
   }
   std::printf("wrote scratch/ff4_audit/fight2_bank.wav (%.0f s)\n", static_cast<double>(seconds));
 
+  // PER-TRACK LEVELS FOR SEVERAL SONGS: does the 0xDC multiplier fix generalise? Each track is rendered
+  // soloed through that song's own SPC bank and its RMS printed, so the pattern can be compared with the
+  // cartridge's per-channel RMS from spcplay (solo_channels).
+  for (const char* songName : {"01 The Prelude.spc", "04 Theme of Love.spc", "02 Red Wings.spc",
+                               "03 Kingdom Baron.spc"}) {
+    const std::vector<std::uint8_t> songBytes =
+        readAll((std::string(AKSEQ_FF4_DIR) + "/" + songName).c_str());
+    if (songBytes.empty()) continue;
+    auto songBank = akseq::play::buildFf4SpcBankForImport(songBytes, &detail);
+    auto songSeq = akseq::codec::snes::decodeSpcToFf7(songBytes, {});
+    if (songBank == nullptr || !songSeq.ok()) continue;
+    std::printf("LEVELS %s", songName);
+    for (std::uint64_t track = 0; track < songSeq.value.tracks.size() && track < 8; ++track) {
+      akseq::play::PlayerOptions levelOptions = options;
+      levelOptions.bank = songBank;
+      akseq::play::Player levelPlayer(songSeq.value, levelOptions);
+      levelPlayer.setMutedTracks(~(std::uint64_t{1} << track) & 0xFFu);
+      std::vector<std::int16_t> levelPcm(rate * 2 * 12);
+      levelPlayer.render(levelPcm.data(), rate * 12);
+      double sum = 0.0;
+      for (std::size_t i = 0; i < levelPcm.size(); ++i) sum += static_cast<double>(levelPcm[i]) * levelPcm[i];
+      const double rms = std::sqrt(sum / static_cast<double>(levelPcm.size()));
+      std::printf(" %.0f", rms);
+    }
+    std::printf("\n");
+  }
+
   // THE PRELUDE, soloed channel 1, for the second-song check of the pitch calibration.
   {
     const std::vector<std::uint8_t> prelude = readAll(AKSEQ_FF4_DIR "/01 The Prelude.spc");

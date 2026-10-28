@@ -1362,7 +1362,13 @@ void SongDecoder::convertCommand(TrackWalk& walk, std::uint8_t opcode,
           if (steps != length) {
             tally(clamped_, 0xDC, "an envelope program's run is longer than 0xA9's one-byte length");
           }
-          const std::uint8_t targetExpr = levelToExpression(program[end - 1]);
+          // THE CHAIN IS SCALED WITH THE SEED. A slow-attack instrument IS a rising chain: leaving its
+          // targets on the program's own 0..127 scale while the seed starts at the track's level made the
+          // attack ramp climb ABOVE that level - the user's "it's breaking gain-controlled slow attack
+          // instruments". The exporter's preset match is scale-invariant now, so both sides agree.
+          const std::uint8_t targetExpr = static_cast<std::uint8_t>(
+              (walk.envelopeBase > 0 ? (walk.envelopeBase * static_cast<int>(levelToExpression(program[end - 1])) + 63) / 127
+                                     : static_cast<int>(levelToExpression(program[end - 1]))));
           const std::array<std::uint8_t, 2> raw{static_cast<std::uint8_t>(length), targetExpr};
           pushFf7(walk, 0xA9, Category::Control, "ExpressionFade", currentTick, raw);
           currentTick += length;

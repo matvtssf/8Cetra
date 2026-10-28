@@ -1239,6 +1239,23 @@ void TrackEncoder::emitGainEngage(std::int64_t tick) {
 // driver's own level programs; a match is written back as `$DC <preset>`. No match falls back to `$F2`
 // writes, and a fade whose tick has not been reached yet cannot be placed (V1's clock only moves on notes,
 // ties and rests), so that loss is counted.
+// THE MODEL'S LEVELS ARE THE CARTRIDGE'S MULTIPLIED BY THE TRACK'S LEVEL (`$134E`), so the 0xDC group
+// is matched on SHAPE: every target as a fraction of the start. Comparing absolute values would fail
+// every track whose own volume is not full - which is most of them - and the group would then be written
+// as ordinary `$F2` fades, which consume time in the FF4 stream.
+bool dcExpansionMatches(const DcExpansion& expansion, int modelStart,
+                        const std::vector<DcFade>& modelFades) {
+  if (expansion.start == 0 || modelStart == 0) return false;
+  if (expansion.fades.size() != modelFades.size()) return false;
+  const double scale = static_cast<double>(modelStart) / static_cast<double>(expansion.start);
+  for (std::size_t i = 0; i < modelFades.size(); ++i) {
+    if (expansion.fades[i].length != modelFades[i].length) return false;
+    const double expected = static_cast<double>(expansion.fades[i].target) * scale;
+    if (std::fabs(expected - static_cast<double>(modelFades[i].target)) > 1.5) return false;
+  }
+  return true;
+}
+
 void TrackEncoder::emitDcGroup(const std::vector<akao::Event>& events, std::size_t* index) {
   const std::size_t at = *index;
   const akao::Event& volume = events[at];
@@ -1274,11 +1291,7 @@ void TrackEncoder::emitDcGroup(const std::vector<akao::Event>& events, std::size
       for (const Ff4PresetProgram& program : ctx_.facts.presets) {
         if (program.index != candidate) continue;
         const DcExpansion expansion = expandDcProgram(program.levels);
-        bool matches = expansion.start == start && expansion.fades.size() == modelFades.size();
-        for (std::size_t i = 0; matches && i < modelFades.size(); ++i) {
-          matches = expansion.fades[i].length == modelFades[i].length &&
-                    expansion.fades[i].target == modelFades[i].target;
-        }
+        const bool matches = dcExpansionMatches(expansion, start, modelFades);
         if (matches) {
           emitCommand(0xDC, static_cast<std::uint8_t>(candidate), 0, 0, 1);
           dcEmitted_ = true;
@@ -1295,11 +1308,7 @@ void TrackEncoder::emitDcGroup(const std::vector<akao::Event>& events, std::size
   std::size_t bestSize = std::numeric_limits<std::size_t>::max();
   for (const Ff4PresetProgram& program : ctx_.facts.presets) {
     const DcExpansion expansion = expandDcProgram(program.levels);
-    bool matches = expansion.start == start && expansion.fades.size() == modelFades.size();
-    for (std::size_t i = 0; matches && i < modelFades.size(); ++i) {
-      matches = expansion.fades[i].length == modelFades[i].length &&
-                expansion.fades[i].target == modelFades[i].target;
-    }
+    const bool matches = dcExpansionMatches(expansion, start, modelFades);
     if (!matches) continue;
     if (bestIndex < 0 || program.levels.size() < bestSize) {
       bestIndex = program.index;
