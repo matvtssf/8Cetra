@@ -1490,6 +1490,17 @@ target_compile_definitions(ff4_sfx_oracle PRIVATE "AKSEQ_FF4_DIR=\"${CMAKE_SOURC
 add_test(NAME ff4_sfx_oracle COMMAND ff4_sfx_oracle)
 set_tests_properties(ff4_sfx_oracle PROPERTIES SKIP_RETURN_CODE 3)
 
+  # THE TEST'S STACK IS A PROPERTY OF THIS TEST, NOT OF THE PRODUCT. `main()` in playback_window.cpp is one
+  # 2,600-line function holding roughly fifty `Player` objects in a single frame, and each Player is ~23 KB
+  # (the chip's own state). MSVC allocates a function's frame up front, so the default 1 MB stack is crossed
+  # part-way through the test: exit 0xC00000FD with no printed output, which reads like a product crash and is
+  # not one (measured 2026-10-28: the crash moved between sections as instrumentation changed the frame).
+  # The product never constructs a Player on the stack -- the UI holds it by value in the shell, once -- so
+  # raising this test's stack changes nothing shipped.
+  if(MSVC)
+    target_link_options(playback_window PRIVATE /STACK:8388608)
+  endif()
+
 # CT whole-set render probe (scratch tool, 2026-10-28): every resident sound effect decoded from the
 # ROM and rendered through the app's effect path, for the audio comparison against the 183 oracle
 # captures. Not a ctest — it writes ~180 WAVs into scratch/ct_audit/all.
@@ -1509,6 +1520,15 @@ target_compile_definitions(ct_sfx_dump PRIVATE "AKSEQ_CT_DIR=\"${CMAKE_SOURCE_DI
 add_executable(ff56_sfx_census ff56_sfx_census.cpp)
 target_link_libraries(ff56_sfx_census PRIVATE akseq_core)
 target_compile_options(ff56_sfx_census PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
+
+# THE CT SOUND-EFFECT GATE (2026-10-28): the effect player's measured echo constant, the sustain MODE
+# that travels with the rate, and effect 03's oracle-measured decay/length. SKIPs without the ROM.
+add_executable(ct_sfx_oracle ct_sfx_oracle.cpp)
+target_link_libraries(ct_sfx_oracle PRIVATE akseq_core)
+target_compile_options(ct_sfx_oracle PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
+target_compile_definitions(ct_sfx_oracle PRIVATE "AKSEQ_CT_DIR=\"${CMAKE_SOURCE_DIR}/CTSNES\"")
+add_test(NAME ct_sfx_oracle COMMAND ct_sfx_oracle)
+set_tests_properties(ct_sfx_oracle PROPERTIES SKIP_RETURN_CODE 3)
 
 add_executable(ff4_spc_import ff4_spc_import.cpp)
 target_link_libraries(ff4_spc_import PRIVATE akseq_core)
