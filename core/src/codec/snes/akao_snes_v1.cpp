@@ -1472,6 +1472,16 @@ void SongDecoder::convertCommand(TrackWalk& walk, std::uint8_t opcode,
     case 0xDD: {
       const std::uint8_t gainRate = static_cast<std::uint8_t>(args[0] & 0x1Fu);
       walk.gainRate = gainRate;
+      if (options_.voiceSustainHolds) {
+        // SEE `SnesConvertOptions::voiceSustainHolds`: a sound-effect voice keeps the driver's flat key-on
+        // ADSR (sustain rate 0 = hold) and only the quick-cut release here. The post-program GAIN decay is
+        // already model data (`recordNoteEnvelope`), and the note envelope (0xDC) shapes the level.
+        push1(0xB2, Category::Control, "AdsrReleaseRate", kPsxQuickCutReleaseRate);
+        tally(folded_, 0xDD,
+              "a sound effect's key-on ADSR is flat (sustain rate 0), so $DD's GAIN rate is only the "
+              "post-program decay; the sustain holds and the decay is carried as model data");
+        break;
+      }
       // In FF4, the GAIN envelope is the musical envelope that shapes the note while held. Sony's
       // architecture maps long musical decay to the Sustain Rate (SR) with 7-bit resolution and exponential
       // decreasing mode, while bypassing the short 4-bit Decay segment (SL = 15). The shape and every operand

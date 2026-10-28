@@ -311,6 +311,28 @@ int main() {
     }
   }
 
+  // ===========================================================================
+  // [E] EFFECT 16: the flat key-on ADSR (a sound-effect voice HOLDS its sustain)
+  // ===========================================================================
+  // The driver writes a FLAT ADSR at every key-on (ADSR1=$FF, ADSR2=$E0: sustain level 15, sustain RATE 0
+  // = hold) and clears it only when the note-envelope program ends, after which the voice decays on its
+  // GAIN byte. The music-path fold maps $DD's GAIN rate to a SPU sustain decay FROM THE KEY-ON; a sound
+  // effect whose note-envelope program runs for the whole note must hold instead. MEASURED: effect 16's
+  // fixture sounds 1.40 s; the pre-fix model cut it to 0.95 s; holding the sustain restores 1.40 s.
+  std::printf("=== [E] effect 16 sustain hold (oracle: 1.40 s of content) ===\n");
+  {
+    const auto effect = driver->decodeRomSoundEffect(rom, 16, options);
+    check(effect.ok(), "effect 16 decodes");
+    if (effect.ok()) {
+      const std::vector<std::int16_t> pcm = renderEffect(effect.value, bank, 3.0);
+      const std::vector<double> windows = rmsWindows(pcm, 50.0);
+      const double audition = audibleSeconds(windows, 50.0);
+      std::printf("  our audible length: %.2f s\n", audition);
+      check(std::fabs(audition - 1.40) <= 0.15,
+            "effect 16's audible length matches the carrier's flat-ADSR hold (oracle 1.40 s)");
+    }
+  }
+
   std::printf("\nchecks: %d passed, %d failed\n", g_passed, g_failed);
   if (g_failed != 0) {
     std::printf("ff4_sfx_oracle: FAILED\n");

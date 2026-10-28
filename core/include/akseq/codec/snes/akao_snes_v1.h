@@ -412,6 +412,17 @@ struct SnesConvertOptions {
   // plays most effects' opening notes a whole octave low. Only the sound-effect importer changes this;
   // every song caller keeps 6.
   int initialOctave = kFf4OctaveStart;
+  // A SOUND EFFECT'S VOICE HOLDS ITS SUSTAIN. The driver writes a FLAT ADSR at every key-on
+  // (`$0C5D-$0C66`: ADSR1 = $FF, ADSR2 = $E0 = sustain level 15, sustain RATE 0 = hold), and its `$DD`
+  // GAIN byte only becomes active after the note-envelope program ends and the stepper clears ADSR1
+  // (`$11F7`) - after which the voice decays on GAIN. The music path folds `$DD` into a SPU sustain decay
+  // from the key-on because its 0xDC programs end almost immediately; a sound effect's 0xDC program is the
+  // per-note volume envelope and can run for the whole note, so that fold makes its notes decay from the
+  // start. Measured: effect 16 sounded 0.95 s against the fixture's 1.40 s and effect 43 1.40 s against
+  // 1.70 s; holding the sustain (and keeping the quick-cut release) restores 1.40 s. The post-program GAIN
+  // decay is already carried as model data by `recordNoteEnvelope` (`driverExpressionDecays`).
+  // False for every song caller, so music conversion is unchanged.
+  bool voiceSustainHolds = false;
 };
 
 // --- FF4 echo -> PSX reverb (the approximation, and its numbers) ---------------------------------

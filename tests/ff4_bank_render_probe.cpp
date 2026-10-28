@@ -289,12 +289,17 @@ int main() {
 
     // (2) THE DECODED EVENTS AND DRIVER SLIDES for the effects under audit, verbatim: the fade-in and
     // pitch-bend defects are questions about what the decoder produced, so the answer is the event list.
-    for (const int effectIndex : {2, 36, 108}) {
+    for (const int effectIndex : {2, 16, 21, 36, 43, 51, 98, 100, 108}) {
       const auto effect = driver->decodeRomSoundEffect(rom, effectIndex, sfxOptions);
       if (!effect.ok()) continue;
       std::printf("\nSFXDUMP-%d-BEGIN\n", effectIndex);
       for (const std::string& line : effect.value.diagnostics) {
         std::printf("SFXDUMP-%d-DIAG %s\n", effectIndex, line.c_str());
+      }
+      for (const auto& decay : effect.value.driverExpressionDecays) {
+        std::printf("SFXDUMP-%d-DECAY tick=%d track=%u from=%u to=%u length=%u\n", effectIndex,
+                    decay.tick, static_cast<unsigned>(decay.track), static_cast<unsigned>(decay.from),
+                    static_cast<unsigned>(decay.to), static_cast<unsigned>(decay.length));
       }
       for (const auto& slide : effect.value.driverPitchSlides) {
         std::printf("SFXDUMP-%d-SLIDE tick=%d track=%u length=%u base=%u from=%u to=%u\n", effectIndex,
@@ -383,9 +388,64 @@ int main() {
       std::printf("\n");
     }
 
-    // (5) EVERY EFFECT, rendered to a WAV for the whole-set oracle comparison: duration against the
-    // spcplay fixture set's measured content, and the 50 ms RMS envelope shape (the per-effect "wrong
-    // tone / wrong length" sweep).
+    // (6) THE GAIN-DECAY MODEL, EFFECT 16: render the model once as decoded and once with the
+    // per-note expression decays removed, so the audible-length difference against the oracle can be
+    // attributed to the decay approximation rather than to note timing.
+    for (const int effectIndex : {16, 43, 51}) {
+      const auto effect = driver->decodeRomSoundEffect(rom, effectIndex, sfxOptions);
+      if (!effect.ok()) continue;
+      auto bankDecay = akseq::play::buildSnesResidentSfxBankForImport("ff4", rom, &detail);
+      for (const int variantMode : {0, 1, 2, 3, 4}) {
+        // 0: as decoded; 1: without the per-note decay records; 2: without the $DD-derived ADSR events
+        //    (the driver's key-on writes a FLAT ADSR with sustain rate 0, so a sound effect's voice HOLDS
+        //    until the note ends; only the note envelope and the post-program GAIN decay shape it);
+        // 3: decays kept, ADSR removed; 4: decays kept, only the B2 quick-cut release kept.
+        akseq::codec::akao::Sequence variant = effect.value;
+        if (variantMode == 1) variant.driverExpressionDecays.clear();
+        if (variantMode >= 2) {
+          const bool keepDecays = variantMode >= 3;
+          if (!keepDecays) variant.driverExpressionDecays.clear();
+          for (auto& track : variant.tracks) {
+            std::vector<akseq::codec::akao::Event> kept;
+            for (const auto& e : track.events) {
+              const bool adsr = e.opcode == 0xB0 || e.opcode == 0xB1 || e.opcode == 0xB2 ||
+                                e.opcode == 0xBB;
+              const bool keep = !adsr || (variantMode == 4 && e.opcode == 0xB2);
+              if (keep) kept.push_back(e);
+            }
+            track.events = std::move(kept);
+          }
+        }
+        akseq::play::PlayerOptions decayOptions;
+        decayOptions.sampleRate = 44100;
+        decayOptions.loop = false;
+        decayOptions.bank = bankDecay;
+        decayOptions.snesAdditivePitchSlide = true;
+        decayOptions.snesPitchModulation = true;
+        akseq::play::Player decayPlayer(variant, decayOptions);
+        std::vector<std::int16_t> decayPcm(rate * 2 * 10);
+        decayPlayer.render(decayPcm.data(), rate * 10);
+        const std::size_t windowFrames = rate / 20;
+        std::vector<double> decayRms;
+        for (std::size_t start = 0; start + windowFrames <= rate * 10; start += windowFrames) {
+          double sum = 0.0;
+          for (std::size_t i = 0; i < windowFrames; ++i) {
+            const double l = decayPcm[(start + i) * 2];
+            const double r = decayPcm[(start + i) * 2 + 1];
+            sum += (l * l + r * r) * 0.5;
+          }
+          decayRms.push_back(std::sqrt(sum / static_cast<double>(windowFrames)));
+        }
+        const double decayPeak = *std::max_element(decayRms.begin(), decayRms.end());
+        std::size_t lastAudible = 0;
+        for (std::size_t i = 0; i < decayRms.size(); ++i) {
+          if (decayRms[i] >= 0.01 * decayPeak) lastAudible = i + 1;
+        }
+        std::printf("SFXDECAY %d variant=%d model=%.2f audible=%.2f\n", effectIndex, variantMode,
+                    decayPlayer.totalSeconds(), lastAudible * 0.05);
+      }
+    }
+
     {
       auto bankForAll = akseq::play::buildSnesResidentSfxBankForImport("ff4", rom, &detail);
       const auto allEffects = driver->listSoundEffects(rom);
@@ -399,8 +459,9 @@ int main() {
         allOptions.snesAdditivePitchSlide = true;
         allOptions.snesPitchModulation = true;
         akseq::play::Player allPlayer(effect.value, allOptions);
-        std::vector<std::int16_t> allPcm(rate * 2 * 7);
-        allPlayer.render(allPcm.data(), rate * 7);
+        const std::size_t allSeconds = 12;  // covers the longest non-looping fixture (9.75 s)
+        std::vector<std::int16_t> allPcm(rate * 2 * allSeconds);
+        allPlayer.render(allPcm.data(), rate * allSeconds);
         char path[160];
         std::snprintf(path, sizeof path,
                       "C:/AI_WORK/Akao_Sequencer/scratch/ff4_audit/all/sfx%03d_ours.wav", row.index);

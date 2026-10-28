@@ -891,6 +891,9 @@ base::Result<akseq::codec::akao::Sequence> ff4DecodeRomSoundEffect(
   //    of a sound effect (see `SnesConvertOptions::rearmVolumeEnvelopePerNote`).
   akseq::codec::snes::SnesConvertOptions decodeOptions = ff4Options(sfxDecodeOptions(options));
   decodeOptions.rearmVolumeEnvelopePerNote = true;
+  // The driver's key-on ADSR is flat (sustain rate 0 = hold); $DD's GAIN rate is the post-program decay
+  // only, and `recordNoteEnvelope` already carries that as model data.
+  decodeOptions.voiceSustainHolds = true;
   // THE STARTING OCTAVE FOR THE EFFECT TRACKS, from the reference snapshot's own SFX channel cells
   // ($02C0 + $1C = $02DC and $02C0 + $1E = $02DE; the driver keys notes as cell*12 + class and `$15AD`
   // never clears the cells). Measured 7/7 in every FF4 capture; the decoder's song-start default is 6,
