@@ -664,6 +664,11 @@ struct Ff6ConvertOptions {
   // 2 before any `$DC` -- which `decodeFf6AramSongToFf7` forwards to `Ff6DecodeOptions::initialProgram`
   // and the converter emits as each track's first `0xA1 ProgramChange` (docs/130 section 5).
   int initialProgram = 0;
+  // THE CT SOUND-EFFECT PLAYER'S OWN ENVELOPE LAW, measured from the oracle captures (docs/152):
+  // the player's key-on pairs keep SL 7 (full) while the streams carry `$DF 02`, so `$DF` is not a
+  // sustain-level write there and the converted SL 5/9 dragged every decay shape off. Set only by
+  // `ctDecodeRomSoundEffect`; every song decode keeps `$DF` -> `0xAF`.
+  bool ctEffectPlayer = false;
 };
 
 // FILL THE CT PER-PROGRAM ENVELOPE TABLE FROM A SNAPSHOT'S ARAM. `adsrTableAram` is the page the driver's

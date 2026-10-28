@@ -23,9 +23,9 @@ pack's `[LOOPS]` markers and the prior round's scope notes joined in). The pre-f
 
 | verdict | pre-fix | post-fix |
 |---|---|---|
-| audible duration off by > 0.25 s (non-looping) | **63** | **4** |
-| RMS-envelope correlation < 0.70 | **37** | **3** |
-| duration + shape + pitch all flagged | 9A C8 A8 70 E5 7B 45 0B … | 45 7B A8 |
+| audible duration off by > 0.25 s (non-looping) | **63** | **2** (`E3`, `45`) |
+| RMS-envelope correlation < 0.70 | **37** | **1** (`45`) |
+| duration + shape + pitch all flagged | 9A C8 A8 70 E5 7B 45 0B … | 45 |
 
 The dominant defect was NOT pitch this time. It was the **echo**: every CT effect rang a reverb-shaped
 tail ~1.5 s after its last gate (the "slow attack" in the pre-fix envelopes was partly that tail building
@@ -105,20 +105,36 @@ named estimate for FF6/FF5 effects.
 
 ## 6. Named residuals (each with the rig to chase it)
 
-* **`0x7B` / `0xA8`**: one remaining decay-shape error. `7B`'s track 1 (byte 43, no SL write) measures
-  T½ 28 ms — correct; its track 0 (`0xAF` SL 5 + byte 50) measures 498 ms against the chip law's ~124 ms.
-  `7B`/`A8`'s captures carry SL 7 where our decode emits SL 5/9 — the `$DF` level conversion or the
-  second-stream semantics (see next) is the suspect. Rig: `tests/ct_sfx_dump.cpp` renders any effect's
-  per-track solo WAVs plus as-decoded/no-reverb/no-sustain-rate variants.
-* **Second-stream semantics**: for several effects the cartridge arms ONE voice where our decode plays
-  the table's two streams as two simultaneous voices (e.g. `7B`: the capture's stale voices v0/v5/v6
-  carry the same registers in every capture, and only v7 is armed with the effect's own pair). The
-  cursors `dp $1E/$20` both advance, so both streams execute; whether the second stream keys a second
-  voice, or feeds the same one later, is open and affects voice count/level on every two-stream row.
+* **`0x7B` / `0xA8` — FIXED the same night (§3b)**: the suspect was the right one. A Mesen from-t0
+  trace of `03.spc` caught both key-ons (`FA/E0` on voice 6, `FF/F3` on voice 7, both **SL 7**) while
+  the streams carry `$DF 02` upstream — so `$DF` is not a sustain-level write in the effect player, and
+  the converted SL 5/9 were the whole residual: after dropping `$DF` → `0xAF` for the CT effect path
+  (`Ff6ConvertOptions::ctEffectPlayer`), the renders measure T½ 42 ms vs the oracle's 34 (`7B`), 40 vs
+  40 (`A8`), 164 vs 166 (`03`). The whole-set table above is the post-fix score.
+* **Second-stream semantics** (open, measured around): the trace also showed the "stale-looking" voice 6
+  being RE-ARMED and keyed (`FA/E0`, SRCN 3) — the registers that look frozen across captures are the
+  driver's own repeated writes, not leftovers; two streams mean two real voices. What is still open is
+  the TIMING (the trace caught a re-trigger 0.7 s apart at id `$05`; our decode plays the two streams
+  60 ms apart) — whether the second stream's note is delayed by driver bookkeeping or by the game's
+  re-trigger cadence needs a trace that catches a first onset, which the full-console `.spc` resume
+  does not reliably produce (see §5).
 * **`0xE3`**: our render repeats its phrase 8.30 s against the oracle's 5.80 s (corr 0.840 — same
   phrases, more of them); a loop-count/unroll difference on a long multi-phrase effect.
 * **`0x45`**: the pack's own "REQUIRES SONG 11/17" row — per-song sample slots, outside the resident
   bank (docs/130 §5). Excluded by design, not fixed.
+
+## 3b. `$DF` is not a sustain level in the effect player (measured, then fixed)
+
+The whole-set table still showed `7B`/`A8` shape fails after §3. `7B`'s track 1 (rate byte 43, no level
+write) measured T½ 28 ms — correct; its track 0 (`0xAF` SL 5 + byte 50) measured 498 ms. The captures
+hold the answer: every key-on pair in the census carries SL 7 (`$E0`-style bytes `$E0..$FF` all have
+bits 7-5 = SL 7; `A8`'s `96` is SL 4), including voices whose streams run `$DF 02` before the note —
+and the Mesen from-t0 trace of `03.spc` watched the driver key both voices with SL 7 pairs. So `$DF`
+does not lower the sustain level in the effect player, and the docs/46 conversion of it (`(a&7)*2+1`)
+invented SL 5/9 against the hardware's 7. The fix is scoped to the evidence: `Ff6ConvertOptions::
+ctEffectPlayer` (set only by `ctDecodeRomSoundEffect`) drops the `$DF` → `0xAF` emission; every song
+decode keeps it. Post-fix: `7B` 42 ms (oracle 34), `A8` 40 (40), `03` 164 (166); whole-set 2 duration /
+1 shape fails (both named above). Full suite 191/191.
 
 ## 7. Verification
 

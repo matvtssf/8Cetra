@@ -2309,10 +2309,21 @@ std::size_t adsrSlotEvents = 0;
           break;
         }
         case 0xDF:  // AdsrSL -> 0xAF AdsrSustainLevel (THREE-bit source field, the SNES SL domain 0..7)
-          build.pushRaw(0xAF, Category::Control, "AdsrSustainLevel",
-                        {static_cast<std::uint8_t>((a & 0x07) * 2 + 1)});
-          ++adsrEventsEmitted;
-          tally.bump("$DF sustain LEVEL emitted as FF7 0xAF through the docs/46 table");
+          if (options.ctEffectPlayer) {
+            // THE CT EFFECT PLAYER NEVER LOWERED ITS SUSTAIN LEVEL: the oracle captures' key-on pairs
+            // carry SL 7 in every voice while the streams run `$DF 02` (docs/152, Mesen from-t0 trace of
+            // 03.spc: both key-ons landed FA/E0 and FF/F3 -- SL 7, with a `$DF 02` site upstream). So
+            // `$DF` is not a sustain-level write there, and emitting SL 5/9 dragged the decay to a fifth
+            // of the level the hardware holds. The level the hardware uses is the key-on default
+            // (SL 7 = FF7's 15), which the resident bank rows already carry.
+            tally.bump("$DF dropped for the CT effect player: the captures' key-on pairs keep SL 7 "
+                       "with this site upstream, so it is not a sustain level there (docs/152)");
+          } else {
+            build.pushRaw(0xAF, Category::Control, "AdsrSustainLevel",
+                          {static_cast<std::uint8_t>((a & 0x07) * 2 + 1)});
+            ++adsrEventsEmitted;
+            tally.bump("$DF sustain LEVEL emitted as FF7 0xAF through the docs/46 table");
+          }
           break;
         case 0xE1:
           // `$E1` RELOADS THE CURRENT PROGRAM'S ENVELOPE PAIR. For FF6 that pair is runtime-built from the

@@ -1698,6 +1698,7 @@ base::Result<akseq::codec::akao::Sequence> ctDecodeRomSoundEffect(
   // `initialProgram` is 0 for every music decode, so this is the only path that changes.
   Ff6ConvertOptions convertOptions = ff6Options(sfxDecodeOptions(options));
   convertOptions.initialProgram = kCtSfxInitialProgram;
+  convertOptions.ctEffectPlayer = true;  // docs/152: the effect player's $DF is not a sustain level
   base::Result<akseq::codec::akao::Sequence> decoded =
       decodeFf6AramSongToFf7(aram, convertOptions);
   if (!decoded.ok()) return decoded;
