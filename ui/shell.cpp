@@ -1356,21 +1356,21 @@ class SpuChannelStrip : public QWidget {
     if (QWidget* pane = parentWidget()) {
       pane->setMinimumWidth(w + 34 + 12);  // 34 for mode buttons + spacing, 12 for pane margins
     }
-    if (wanted == columns_) {
-      updateGeometry();
-      return;
-    }
     columns_ = wanted;
-    // PS2 (48) draws TWO full-height rows of 24 — not the shortened kCellH2 rows the narrow
-    // 12-column PSX arrangement uses — so the cell height follows the cell count, not the row count.
-    // SFC (8) is ONE full-height row too (the user, 2026-10-22: the SFC meters were taking the
-    // two-row kCellH2 path and came out a third of the PSX height); only the 12-column PSX
-    // arrangement stays short.
-    const int rows = (cellCount_ >= 48) ? 2 : ((cellCount_ == 8 || wanted >= 24) ? 1 : 2);
-    const int cellH = (cellCount_ >= 48 || rows == 1) ? kCellH1 : kCellH2;
-    const int numH = (rows == 1) ? kNumberH1 : kNumberH2;
-    const int h = rows * (cellH + numH + 1) + (rows - 1) * kCellGap + 2;
-    setFixedHeight(h);
+    // THE HEIGHT IS RECOMPUTED ON EVERY CALL, NOT ONLY WHEN THE COLUMN COUNT CHANGED. That early
+    // return is what took the PS2 row off the screen (the user's report, 2026-10-28: "I don't know
+    // where the second row of VU meters went for the PS2 mode").
+    //
+    // THE ORDER THAT LOSES IT: a restored MAXIMISED window shows itself inside `restoreWindowGeometry`
+    // before the command-line song loads, so the transport lays out and calls this with 24 while the
+    // song is still the previous one's 24-voice view — `columns_` becomes 24 and the fixed height
+    // becomes the single row's 38px. The PS2 song then loads, `setCellCount(48)` calls this again with
+    // 24, and the old code found the column count unchanged and returned EARLY: 48 cells drawn into a
+    // 38px strip, so the second row was clipped by the widget itself. Measured before the fix with
+    // `--report` in PS2 mode: `spuChannels ... h=38` when the remembered window was maximised, `h=74`
+    // when it was windowed (that order called this while `columns_` was still 0). After the fix both
+    // read h=74. `--selftest-ui` pins the same two numbers now.
+    applyRowHeight();
     updateGeometry();
     update();
   }
@@ -1608,6 +1608,22 @@ class SpuChannelStrip : public QWidget {
       }
       p.restore();
     }
+  }
+
+  // HOW TALL THE STRIP IS, FROM THE CELL COUNT AND THE ARRANGEMENT — the ONE place that decides it.
+  // Called by setColumns on every call, deliberately: the height depends on `cellCount_` as well as
+  // on `columns_`, so a call that leaves the column count unchanged (the PS2 profile arriving after a
+  // 24-cell layout pass) still has to move it.
+  //
+  // PS2 (48) draws TWO full-height rows of 24 — not the shortened kCellH2 rows the narrow 12-column
+  // PSX arrangement uses — so the cell height follows the cell count, not the row count. SFC (8) is
+  // ONE full-height row too (the user, 2026-10-22: the SFC meters were taking the two-row kCellH2 path
+  // and came out a third of the PSX height); only the 12-column PSX arrangement stays short.
+  void applyRowHeight() {
+    const int rows = (cellCount_ >= 48) ? 2 : ((cellCount_ == 8 || columns_ >= 24) ? 1 : 2);
+    const int cellH = (cellCount_ >= 48 || rows == 1) ? kCellH1 : kCellH2;
+    const int numH = (rows == 1) ? kNumberH1 : kNumberH2;
+    setFixedHeight(rows * (cellH + numH + 1) + (rows - 1) * kCellGap + 2);
   }
 
  private:
@@ -8219,6 +8235,11 @@ int TransportBar::channelStripColumns() const { return channels_ == nullptr ? 0 
 
 int TransportBar::channelStripWidth() const { return channels_ == nullptr ? 0 : channels_->width(); }
 int TransportBar::channelStripHeight() const { return channels_ == nullptr ? 0 : channels_->height(); }
+// The arrangement's own number: `minimumHeight() == maximumHeight()` is what setFixedHeight() leaves, and
+// it is the height the layout will give the strip whether or not this launch has laid it out yet.
+int TransportBar::channelStripArrangedHeight() const {
+  return channels_ == nullptr ? 0 : channels_->minimumHeight();
+}
 
 // THE PROGRESS BAR'S SCRUB PATH, made checkable from outside.
 //
@@ -9723,6 +9744,32 @@ std::vector<std::string> MainWindow::uiSelfTest() {
     for (const std::string& line : viewPersistenceSelfTestLines()) out.push_back(line);
   } else {
     out.push_back("ui self-test: no song loaded, so the pane checks were not measured");
+  }
+
+  // THE PS2 VU STRIP'S SECOND ROW (the user, 2026-10-28: "I don't know where the second row of VU meters
+  // went for the PS2 mode"). The mechanism that took it off the screen was an ORDER, not a missing pane: a
+  // restored MAXIMISED window lays the transport out with 24 columns before the command-line song loads; the
+  // PS2 profile then asks for 48 cells and called setColumns(24) again, which found the column count unchanged
+  // and returned early — leaving the fixed height at the single row's 38px, so the strip clipped its own
+  // second row. This drives that exact order (a 24-column layout pass FIRST, the PS2 profile SECOND) and
+  // asserts the arranged height: PS2 is the two-row 74px, PSX the single-row 38px. Measured 2026-10-28:
+  // before the fix PS2 read 38 and the screenshot showed one row; after, PS2 74 and the screenshot shows two.
+  if (transport_ != nullptr) {
+    constexpr int kPsxSingleRow = 26 + 9 + 1 + 2;          // kCellH1 + kNumberH1 + 1 + strip borders
+    constexpr int kPs2TwoRows = 2 * (26 + 8 + 1) + 2 + 2;  // 2*(kCellH1 + kNumberH2 + 1) + row gap + borders
+    transport_->setChannelColumns(24);  // the layout pass a maximised restore performs before the load
+    transport_->setSystemProfile(2, akseq::config::kPs2Profile.voices);
+    const int ps2Height = transport_->channelStripArrangedHeight();
+    transport_->setSystemProfile(1, akseq::config::kPs1Profile.voices);
+    const int psxHeight = transport_->channelStripArrangedHeight();
+    say("VU strip height: PS2=%d (two rows %d) PSX=%d (one row %d) %s", ps2Height, kPs2TwoRows, psxHeight,
+        kPsxSingleRow,
+        (ps2Height == kPs2TwoRows && psxHeight == kPsxSingleRow)
+            ? "PASS: PS2 keeps both rows after a 24-column layout pass"
+            : "FAIL: the PS2 strip lost its second row (48 cells in a one-row height)");
+    // LEAVE THE PANES AS THE SESSION HAD THEM: this check must not change what the panes show afterwards.
+    // The shell's single feeder re-derives the strip, the budget tint and the ARAM limit from the profile.
+    pushOutputTargetToDisplays();
   }
 
   onRailChanged(railIndex_);

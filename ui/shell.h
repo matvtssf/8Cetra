@@ -201,6 +201,11 @@ class TransportBar : public QWidget {
   void setChannelColumns(int columns);
   [[nodiscard]] int channelStripWidth() const;
   [[nodiscard]] int channelStripHeight() const;
+  // THE STRIP'S ARRANGED HEIGHT — the fixed height setColumns() enforces, read from the constraint rather
+  // than from `height()`. A widget that has not been laid out yet (a bare `--selftest-ui` launch with no
+  // song, where the transport is hidden) still has height() 0 although its arrangement is already decided,
+  // and the PS2 second-row regression is exactly a number the arrangement kept (38 for 48 cells).
+  [[nodiscard]] int channelStripArrangedHeight() const;
   // THE SNAP PANE (the user, 2026-10-24): a pane BETWEEN the transport pane and the VU meter pane, holding the
   // snap toggle, the eleven-level snap dropdown and the triplet/dotted modifiers. The bar owns the widget
   // because it owns the header's panes; the SHELL owns the grid, because the panes that snap are the shell's.
