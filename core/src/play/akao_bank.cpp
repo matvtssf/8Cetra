@@ -1434,18 +1434,22 @@ const char* const kFf4InstrumentNames[23] = {
 // VGMTrans' unity-key derivation, as tools/snes_sample_extract.py implements it: the tuning byte is a
 // rate multiplier, not a key.
 void ff4Tuning(std::uint8_t tuningByte, int& unityKey, int& fineCents) noexcept {
+  // THE ANCHOR IS THE CALLER'S, AND THE BYTE IS A DELTA (2026-10-27, the user's "SPCs are OFF PITCH
+  // AGAIN"). This function used to OVERWRITE unityKey with `69 - coarse` -- an A440-root assumption
+  // inherited from VGMTrans whose convention does not match this pipeline's (unity 72 = a sample at its
+  // natural rate sounds the NOTATED pitch). The cartridge pins it: Fight 2's long held C plays on the
+  // slot whose byte is $01 (scale 1.004) at PITCH register $1010 -- the sample's natural 32000 Hz times
+  // exactly that 1.004. So a ~neutral byte sounds the notated pitch, and the byte only carries the
+  // BETWEEN-INSTRUMENT detune. Applying it as a delta keeps every rate/loop correction the caller made
+  // and moves an instrument only by its own byte.
   const double scale = tuningByte <= 0x7F ? 1.0 + static_cast<double>(tuningByte) / 256.0
                                           : static_cast<double>(tuningByte) / 256.0;
-  if (scale <= 0.0) {
-    unityKey = 60;
-    fineCents = 0;
-    return;
-  }
+  if (scale <= 0.0) return;
   const double semitones = std::log2(scale) * 12.0;
   const int coarse = static_cast<int>(std::lround(semitones));
   const double fine = semitones - static_cast<double>(coarse);
-  unityKey = 69 - coarse;
-  fineCents = static_cast<int>(std::lround(fine * 100.0));
+  unityKey -= coarse;
+  fineCents += static_cast<int>(std::lround(fine * 100.0));
 }
 
 // VGMTRANS' AKAOSNES_V3 TUNING LAW, which is the one FF5 needs and which this bank was not using at all.

@@ -1468,6 +1468,11 @@ set_tests_properties(ff4_spc_export PROPERTIES SKIP_RETURN_CODE 3)
 # (start, loop) record table at ARAM $1F00 is. This test decodes a real snapshot, builds the bank from
 # that table, and -- when the FF4 cartridge fixture is present -- proves the record order is the song's
 # sample-manifest order by matching each record's BRR bytes to the cartridge's sample table.
+add_executable(ff4_bank_render_probe ff4_bank_render_probe.cpp)
+target_link_libraries(ff4_bank_render_probe PRIVATE akseq_core)
+target_compile_options(ff4_bank_render_probe PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
+target_compile_definitions(ff4_bank_render_probe PRIVATE "AKSEQ_FF4_DIR=\"${CMAKE_SOURCE_DIR}/FF4SNES\"")
+
 add_executable(ff4_oracle_compare ff4_oracle_compare.cpp)
 target_link_libraries(ff4_oracle_compare PRIVATE akseq_core)
 target_compile_options(ff4_oracle_compare PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
