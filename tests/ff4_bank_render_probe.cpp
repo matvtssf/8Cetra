@@ -381,27 +381,32 @@ int main() {
         std::printf(" %.1f", windowRms[i]);
       }
       std::printf("\n");
+    }
 
-      // (4) EFFECTS 36 AND 108: the register each voice actually plays, sampled at 60 Hz for 5 s. A
-      // register trace (not a mix-level f0) is the direct comparison with the cartridge's PITCH writes.
-      if (effectIndex == 36 || effectIndex == 108) {
-        akseq::play::Player pitchPlayer(effect.value, sfxPlayerOptions);
-        const std::size_t chunk = 735;
-        std::vector<std::int16_t> pitchPcm(chunk * 2);
-        std::printf("\nSFX%d-TRAJ-BEGIN\n", effectIndex);
-        for (std::size_t c = 0; c < static_cast<std::size_t>(5 * rate / chunk); ++c) {
-          pitchPlayer.render(pitchPcm.data(), chunk);
-          const double t = static_cast<double>(c * chunk) / rate;
-          for (std::size_t v = 0; v < 8; ++v) {
-            const auto status = pitchPlayer.voiceStatus(v);
-            if (status.level > 64) {
-              std::printf("SFX%d-TRAJ t=%.4f v=%zu pitch=%u level=%u\n", effectIndex, t, v,
-                          pitchPlayer.voicePitch(v), status.level);
-            }
-          }
-        }
-        std::printf("SFX%d-TRAJ-END\n", effectIndex);
+    // (5) EVERY EFFECT, rendered to a WAV for the whole-set oracle comparison: duration against the
+    // spcplay fixture set's measured content, and the 50 ms RMS envelope shape (the per-effect "wrong
+    // tone / wrong length" sweep).
+    {
+      auto bankForAll = akseq::play::buildSnesResidentSfxBankForImport("ff4", rom, &detail);
+      const auto allEffects = driver->listSoundEffects(rom);
+      for (const auto& row : allEffects) {
+        const auto effect = driver->decodeRomSoundEffect(rom, row.index, sfxOptions);
+        if (!effect.ok()) continue;
+        akseq::play::PlayerOptions allOptions;
+        allOptions.sampleRate = 44100;
+        allOptions.loop = false;
+        allOptions.bank = bankForAll;
+        allOptions.snesAdditivePitchSlide = true;
+        allOptions.snesPitchModulation = true;
+        akseq::play::Player allPlayer(effect.value, allOptions);
+        std::vector<std::int16_t> allPcm(rate * 2 * 7);
+        allPlayer.render(allPcm.data(), rate * 7);
+        char path[160];
+        std::snprintf(path, sizeof path,
+                      "C:/AI_WORK/Akao_Sequencer/scratch/ff4_audit/all/sfx%03d_ours.wav", row.index);
+        writeWav(path, allPcm, 44100);
       }
+      std::printf("wrote %zu effect WAVs for the whole-set comparison\n", allEffects.size());
     }
   }
   return 0;
