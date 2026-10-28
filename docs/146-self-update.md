@@ -169,6 +169,15 @@ Then confirm the next start removes the backup.
 6. Verify `https://api.github.com/repos/matvtssf/8Cetra/releases/latest` anonymously returns the new tag, then
    update an old install through the UI.
 
+**Done for 0.8.1 (2026-10-28).** Steps 1-4 ran from
+`tools/publish_release.ps1 -NotesFile docs/releases/0.8.1.md`: tag `v0.8.1` = `c404398`, release
+<https://github.com/matvtssf/8Cetra/releases/tag/v0.8.1>, assets the zip, its `.sha256` and `files.json`, the
+release body this changelog. Step 5 was **deliberately not done** — the owner chose to keep the repository
+private on 2026-10-28 — so step 6's anonymous check cannot pass yet: the publish script printed `NOT
+ANONYMOUSLY VISIBLE`, and the in-app automatic check stays dormant until the repository is made public. The feed
+path itself is verified with `--update-source` (and the packaged `release.json` reads the public
+latest-release URL).
+
 ## 9. Verification record — the first real end-to-end update (2026-10-25)
 
 The updater was proved on a real pair of builds, not just unit tests: **0.8.2 updated itself in place to 0.8.3**

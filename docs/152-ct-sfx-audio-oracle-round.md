@@ -138,13 +138,31 @@ decode keeps it. Post-fix: `7B` 42 ms (oracle 34), `A8` 40 (40), `03` 164 (166);
 
 ## 7. Verification
 
-* `ctest --test-dir build-ui`: **190/190** after the envelope changes (music included; the two tests the
-  FF4 round named as pre-existing failures passed this run — note they were also being modified by the
-  self-update workstream in the same tree).
-* `ct_sfx_oracle` 12/12; `ct_sfx_samples`, `ct_snes`, `snes_sfx` green in the same run.
+* `ctest --test-dir build-ui`: **191/191** at the 0.8.1 release commit (`c404398`), including `ct_sfx_oracle`
+  12/12. The round's own message claimed 190/190, but its committed first form left five older export gates red
+  (see §8); the release commit fixes that collateral and the suite is green at the tag.
 * The whole-set before/after table is reproducible: run the probe, `render_oracle.ps1`, then
   `compare_all.py` (the oracle WAVs are measurement artifacts in `scratch/ct_audit/oracle_wav/`).
 * Fixtures read-only throughout; no emulator launched; no other agent's files touched (one shared file,
   `tests/CMakeLists.txt`, carried another workstream's `playback_window` stack hunk in the working tree
   while two commits staged it — see the check-in note: that hunk is theirs, measured 2026-10-28 per its
   own comment, and rode along in `61762b4` with their claim named here).
+
+## 8. The export-gate collateral, fixed before 0.8.1 shipped
+
+The sustain-mode fix (§2) emitted `0xBB AdsrSustainMode` before the `0xB1` rate and reordered the importer's
+per-slot envelope block. Two writers depend on that block's exact shape, so the first committed form broke
+paths outside the effect oracle:
+
+* `ff6_spc_encode.cpp`'s `isSlotEnvelopeBlock` recognises `0xAD/0xAE/0xAF/0xB1/0xB2/0xB7/0xBB/0xBF`; the
+  reorder made it unrecognised, so imported FF6/CT songs were written back as song commands instead of using
+  the snapshot's own envelope table — `ct_spc_export`'s `120 Fanfare 1` needed 977 bytes against a 926-byte
+  region, and `ct_snes` failed the same way.
+* the FF5 writer counted `0xBB` as a dropped event, turning every imported song's two-meter-marker loss tally
+  into 64 (`ff5_spc_export`).
+* the RD→FF7 PSF round-trip digests moved because the model really gained the events (`rd_convert`).
+
+Fixed in the release commit: the block order is restored in `emitSnesSlotEnvelope` (the measured mode VALUE
+kept), the FF5 writer treats `0xBB` as a no-op (the S-DSP derives the mode from SR, so nothing is lost), and
+the two digests are re-pinned with the new events named. `ct_spc_export`, `ff5_spc_export`, `ct_snes`,
+`rd_spc_export` and `rd_convert` are green, and `ct_sfx_oracle` stays 12/12.

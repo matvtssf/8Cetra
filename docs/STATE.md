@@ -7,16 +7,25 @@ Long-form history lives in `docs/` and `docs/archive/`; the closed 2026-10-17 au
 `docs/audits/09-workspace-cleanup-audit-2026-10-25.md` §12. If a document disagrees with this file about what is
 current, this file wins; if it disagrees about a measurement, the measurement's own document wins.
 
-Snapshot: **2026-10-25** (after the workspace cleanup; `git log` is authoritative for the commit). **v0.8.0 is
-released** (tag `bd9cc1b`; notes `docs/releases/0.8.0.md`; artifacts in `dist/`) and **v0.8.1 is unreleased**
-(bilingual audit round — see the section below; notes `docs/releases/0.8.1.md`). The 2026-10-17 audit-fix
-programme is **closed out**. The owner's instruction of 2026-10-25: **all feature rounds are closed — bug
-squashing only.**
+Snapshot: **2026-10-28** (`git log` is authoritative for the commit). **v0.8.1 is released** (tag `v0.8.1` =
+`c404398`; notes `docs/releases/0.8.1.md`; artifacts in `dist/`; GitHub release published 2026-10-28 with the
+zip, its `.sha256` and `files.json`). It carries **125 commits since v0.8.0**: the bilingual EN/JA audit, the
+FF4 / Chrono Trigger / N-SPC / FF5 / FF6 sound-effect rounds, the Score tab, PlayStation disc images, and an
+update dialog that renders the release's changelog as markdown. **v0.8.2 is unreleased** (stub
+`docs/releases/0.8.2.md`). The 2026-10-17 audit-fix programme is **closed out**. The owner's instruction of
+2026-10-25: **all feature rounds are closed — bug squashing only.**
+
+**The update feed is the PUBLIC repository's latest release, and this repository is private (the owner's choice
+on 2026-10-28), so a shipped build's automatic check stays dormant** — the path is verified with
+`--update-source` (docs/146); it starts working when the repository is made public. The release's body is
+`docs/releases/0.8.1.md` and the offer dialog shows it verbatim (markdown, 120 KB cap, `AKSEQ_SHOT_NOTES_END`
+for the scroll-to-end capture).
+
 Closed before the release: **SD2** (docs/133) and the **SuzukiSnes** family SD3/SMRPG (docs/134) land and play
 (native `sd2`/`sd3`/`smrpg` writers remain Phase-C stubs, so those games never default to ff7), and
 **FFX / PS2-SPU2** is executed (docs/144; round section at the end of this file). Nothing below is a work plan.
 
-## Unreleased — 0.8.1 (N-SPC audit round, 2026-10-25)
+## 0.8.1 — N-SPC audit round (2026-10-25; released 2026-10-28)
 
 The user's N-SPC audit list (ActRaiser 1/2, Super Mario World, Super Mario All-Stars) is measured and fixed;
 the full account is `docs/132-nsnes-input-output.md` **§9.8**, with every fix pinned by one of the six N-SPC
