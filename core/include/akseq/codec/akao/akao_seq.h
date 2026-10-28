@@ -323,6 +323,15 @@ struct Sequence {
     std::uint16_t length = 0; // the note's sounding span, in ticks
   };
   std::vector<DriverExpressionDecay> driverExpressionDecays;
+  // THE DECAY IS EXPONENTIAL, NOT LINEAR (sound-effect imports; false for every song, so song playback is
+  // byte-identical). The hardware GAIN decrease subtracts 1/256 of the current level per period, i.e. the
+  // AMPLITUDE falls exponentially; `DriverExpressionDecay::to` is the level the exponential reaches at the
+  // note's end, so interpolating the cue values GEOMETRICALLY between `from` and `to` reproduces that
+  // curve, while the song path's linear ramp (`from + (to-from)*s/steps`) is a straight line through the
+  // same endpoints. Measured on the spcplay fixtures: the song-path linear ramp leaves effect 43 at 0.75
+  // of its peak level where the fixture's exponential is at 0.49 (50 ms windows, 0.65 s in) and effect 16
+  // at 0.75 against the fixture's 0.57.
+  bool driverExpressionDecaysExponential = false;
   // ---- THE SOURCE'S EFFECT PLAYER APPLIES THE FIRST STEP OF A SLIDE AT KEY-ON ----
   //
   // True only for models decoded from Chrono Trigger's RESIDENT SOUND-EFFECT bank (ctDecodeRomSoundEffect);

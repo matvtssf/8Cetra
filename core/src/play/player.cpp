@@ -1528,11 +1528,28 @@ Player::Player(const Sequence& sequence, const PlayerOptions& options) {
     cues_.push_back(Cue{frameOf(decay.tick), CueKind::Volume, trackId,
                         volumeOfTrack[trackIndex], start});
     const int steps = std::clamp(length, 1, 64);
-    for (int step = 1; step <= steps; ++step) {
-      const int value = start + (target - start) * step / steps;
-      const std::int32_t tick = decay.tick + (length * step) / steps;
-      cues_.push_back(Cue{frameOf(tick), CueKind::Volume, trackId,
-                          volumeOfTrack[trackIndex], value});
+    // THE HARDWARE'S GAIN DECAY IS EXPONENTIAL IN AMPLITUDE (see
+    // `Sequence::driverExpressionDecaysExponential`): a sound-effect import asks for geometric
+    // interpolation between the two recorded levels, which is the same curve in the expression domain
+    // because the player's VOLL law is affine in expression; a song keeps the linear ramp it was
+    // calibrated with.
+    if (sequence.driverExpressionDecaysExponential && start > 0 && target > 0 && target < start) {
+      const double logRatio = std::log(static_cast<double>(target) / static_cast<double>(start));
+      for (int step = 1; step <= steps; ++step) {
+        const double shaped = static_cast<double>(start) *
+                              std::exp(logRatio * static_cast<double>(step) / steps);
+        const int value = std::clamp(static_cast<int>(std::lround(shaped)), 1, start);
+        const std::int32_t tick = decay.tick + (length * step) / steps;
+        cues_.push_back(Cue{frameOf(tick), CueKind::Volume, trackId,
+                            volumeOfTrack[trackIndex], value});
+      }
+    } else {
+      for (int step = 1; step <= steps; ++step) {
+        const int value = start + (target - start) * step / steps;
+        const std::int32_t tick = decay.tick + (length * step) / steps;
+        cues_.push_back(Cue{frameOf(tick), CueKind::Volume, trackId,
+                            volumeOfTrack[trackIndex], value});
+      }
     }
     expressionOfTrack[trackIndex] = target;
   }

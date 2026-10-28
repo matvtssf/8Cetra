@@ -922,6 +922,9 @@ base::Result<akseq::codec::akao::Sequence> ff4DecodeRomSoundEffect(
   }
   base::Result<akseq::codec::akao::Sequence> decoded = decodeSpcToFf7(spc, decodeOptions, clean);
   if (!decoded.ok()) return decoded;
+  // The driver's post-program GAIN decay is exponential in amplitude; the recorded decay endpoints are
+  // precise, so ask the Player to interpolate between them geometrically instead of linearly.
+  decoded.value.driverExpressionDecaysExponential = true;
   // THE INITIAL SAMPLE THE DRIVER WOULD KEY WITH: a voice whose first note comes before its first `$DB`
   // uses the channel's captured sample cell (the model otherwise plays the player's default program 0,
   // which on channel 7 is sample 2's slot - the user's "some of them use the wrong tone sample").
