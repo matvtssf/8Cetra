@@ -289,7 +289,7 @@ int main() {
 
     // (2) THE DECODED EVENTS AND DRIVER SLIDES for the effects under audit, verbatim: the fade-in and
     // pitch-bend defects are questions about what the decoder produced, so the answer is the event list.
-    for (const int effectIndex : {2, 16, 21, 36, 43, 51, 98, 100, 108}) {
+    for (const int effectIndex : {2, 11, 16, 21, 36, 43, 51, 52, 93, 98, 100, 107, 108}) {
       const auto effect = driver->decodeRomSoundEffect(rom, effectIndex, sfxOptions);
       if (!effect.ok()) continue;
       std::printf("\nSFXDUMP-%d-BEGIN\n", effectIndex);
