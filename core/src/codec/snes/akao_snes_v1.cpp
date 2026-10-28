@@ -959,11 +959,21 @@ void SongDecoder::emitArmedPitchSlide(TrackWalk& walk, std::int32_t noteTick) {
 
 void SongDecoder::recordNoteEnvelope(TrackWalk& walk, std::int32_t noteTick, int soundingTicks) {
   if (walk.ff7 == nullptr || !walk.hasEnvelopeProgram || walk.envelopeProgram.empty()) return;
-  // THE PROGRAM'S FIRST LEVEL is what the note starts at (the stepper's first read).
+  // THE PROGRAM'S FIRST LEVEL is what the note starts at (the stepper's first read). FOR A SOUND EFFECT
+  // (voiceSustainHolds) the DECAY starts when the program's final 0x00 clears ADSR1, i.e. after the program
+  // has stepped through its bytes: the level it starts from is the program's LAST byte and the span it has
+  // left is the note's full sounding span minus the program's own steps (one step per effect tick - the
+  // stepper advances every two main loops, ~9 ms). Using the first level over the whole note (the song-path
+  // fold) made long effect notes hold a level the hardware had already decayed, which is why our renders
+  // ran past the fixtures on effects 107/108 and why their note envelope's rising attack was overridden.
+  const bool effectsPath = options_.voiceSustainHolds;
+  const int programSteps = effectsPath ? std::max<int>(static_cast<int>(walk.envelopeProgram.size()) - 1, 0) : 0;
+  const int decaySpan = effectsPath ? std::max(soundingTicks - programSteps, 1) : soundingTicks;
   const auto levelToExpression = [](std::uint8_t level) {
     return static_cast<std::uint8_t>((level >> 1) & 0x7F);
   };
-  const int startLevel = static_cast<int>(levelToExpression(walk.envelopeProgram.front()));
+  const int startLevel = static_cast<int>(levelToExpression(
+      effectsPath ? walk.envelopeProgram.back() : walk.envelopeProgram.front()));
   // THE END: at the program's final 0x00 the driver clears ADSR1 (`$11F7`) and the voice decays on its GAIN
   // byte while the gate is still open. `chip::snes::gainDecayToSilenceMs` is that byte's measured -60 dB
   // time, so the time constant is decayMs/1000/ln(1000); over a note SHORTER than the decay the voice only
@@ -975,14 +985,14 @@ void SongDecoder::recordNoteEnvelope(TrackWalk& walk, std::int32_t noteTick, int
   if (!std::isfinite(decayMs) || decayMs <= 0.0) return;
   const double secondsPerTick = 60.0 / (std::max(currentBpm_, 1.0) * static_cast<double>(kPpqn));
   const double tauSeconds = decayMs / 1000.0 / std::log(1000.0);
-  const double span = static_cast<double>(std::clamp(soundingTicks, 1, 255));
+  const double span = static_cast<double>(std::clamp(decaySpan, 1, 255));
   const double endLevel = static_cast<double>(startLevel) * std::exp(-(span * secondsPerTick) / tauSeconds);
   const int target = snapToProgramLevel(static_cast<int>(std::llround(endLevel)));
   // BELOW ONE EXPRESSION STEP OF DROOP (or unrepresentable): a hold, and the model says so by recording
   // nothing - exactly the "no decay" answer a rate-0 hold gets above.
   if (target <= 0 || target >= startLevel) return;
   akseq::codec::akao::Sequence::DriverExpressionDecay decay;
-  decay.tick = noteTick;
+  decay.tick = noteTick + programSteps;
   decay.track = static_cast<std::uint8_t>(walk.track != nullptr ? walk.track->index : 0);
   const auto scaleByTrack = [&walk](int level) {
     const int base = walk.envelopeBase > 0 ? walk.envelopeBase : 127;
@@ -990,7 +1000,7 @@ void SongDecoder::recordNoteEnvelope(TrackWalk& walk, std::int32_t noteTick, int
   };
   decay.from = static_cast<std::uint8_t>(scaleByTrack(startLevel));
   decay.to = static_cast<std::uint8_t>(scaleByTrack(target));
-  decay.length = static_cast<std::uint16_t>(std::clamp(soundingTicks, 1, 255));
+  decay.length = static_cast<std::uint16_t>(std::clamp(decaySpan, 1, 255));
   expressionDecays_.push_back(decay);
 }
 
@@ -1682,6 +1692,28 @@ void SongDecoder::walkTrack(int trackIndex, std::uint16_t start, Ff4Track& track
   }
 
   std::uint16_t cur = start;
+  // A SOUND EFFECT'S DECAY IS FINALISED WHEN THE NOTE'S FULL SPAN IS KNOWN. The 0xDC decay's span is the
+  // note's whole sounding time, but the ties that extend a note (and the slide's 0xA4) are decoded AFTER
+  // it, so the song path records the decay with the note's own length at the note, while a sound effect
+  // defers it until the next note/end and passes the full span; see `recordNoteEnvelope`.
+  struct PendingDecay {
+    bool valid = false;
+    std::int32_t tick = 0;
+    std::vector<std::uint8_t> program;
+    int gainRate = 0;
+    int envelopeBase = 0;
+  } pendingDecay;
+  const auto finalizePendingDecay = [&](std::int64_t endTick) {
+    if (!pendingDecay.valid) return;
+    TrackWalk earlier = walk;
+    earlier.hasEnvelopeProgram = !pendingDecay.program.empty();
+    earlier.envelopeProgram = pendingDecay.program;
+    earlier.gainRate = pendingDecay.gainRate;
+    earlier.envelopeBase = pendingDecay.envelopeBase;
+    const std::int32_t spanTicks = static_cast<std::int32_t>(endTick) - pendingDecay.tick;
+    recordNoteEnvelope(earlier, pendingDecay.tick, std::max<std::int32_t>(spanTicks, 1));
+    pendingDecay.valid = false;
+  };
   for (int step = 0; step < kMaxWalkSteps; ++step) {
     if (track.events.size() >= kMaxEventsPerTrack) {
       track.budgetExhausted = true;
@@ -1729,6 +1761,8 @@ void SongDecoder::walkTrack(int trackIndex, std::uint16_t start, Ff4Track& track
         // THE SOURCE'S OWN KEY is what the decode records, and what a preview of the FF4 sample still plays.
         track.notes.push_back(Ff4Note{static_cast<std::int32_t>(walk.tick4), key, sounding});
         if (build != nullptr) {
+          const std::int64_t noteStartTick = walk.tick7;
+          if (options_.voiceSustainHolds) finalizePendingDecay(noteStartTick);
           // THE TRANSPOSE IS APPLIED ONLY ON THE WAY OUT. The note the target is told to play is the one the
           // user asked for, while the source's own note - and therefore the source's pitch - is untouched.
           const int keyOut = key + transposedSemitones(walk);
@@ -1757,9 +1791,20 @@ void SongDecoder::walkTrack(int trackIndex, std::uint16_t start, Ff4Track& track
             walk.tick7 += emitNote(walk, keyOut, length, Category::Note);
           }
           // THE 0xDC PROGRAM THIS NOTE RE-ARMS, recorded as MODEL data at the note's own tick. The note's
-          // sounding span (length - 2, docs/24 section 3) is the span the decay runs in.
-          recordNoteEnvelope(walk, static_cast<std::int32_t>(walk.tick7) -
-                                       static_cast<std::int32_t>(length), length > 2 ? length - 2 : 1);
+          // sounding span (length - 2, docs/24 section 3) is the span the decay runs in. A SOUND EFFECT
+          // defers this until its ties are known (see `PendingDecay`), because its decay must cover the
+          // note's whole sounding span, not only the note byte's own length.
+          if (options_.voiceSustainHolds) {
+            pendingDecay.valid = true;
+            pendingDecay.tick = static_cast<std::int32_t>(noteStartTick);
+            pendingDecay.program = walk.envelopeProgram;
+            pendingDecay.gainRate = walk.gainRate;
+            pendingDecay.envelopeBase = walk.envelopeBase;
+          } else {
+            recordNoteEnvelope(walk, static_cast<std::int32_t>(walk.tick7) -
+                                         static_cast<std::int32_t>(length),
+                               length > 2 ? length - 2 : 1);
+          }
         }
       } else if (noteIndex == kFf4TieIndex) {
         if (!track.notes.empty()) track.notes.back().duration += sounding;
@@ -1934,6 +1979,7 @@ void SongDecoder::walkTrack(int trackIndex, std::uint16_t start, Ff4Track& track
   track.endTick = static_cast<std::int32_t>(walk.tick4);
   track.octaveAtEnd = walk.octave;
   track.transpose = walk.transpose;
+  if (build != nullptr && options_.voiceSustainHolds) finalizePendingDecay(walk.tick7);
 
   if (build == nullptr) return;
 
