@@ -244,12 +244,23 @@ int main() {
   }
 
   // ===========================================================================
-  // [B] Effect 108: the $D6 pitch sweep against the cartridge's measured one
+  // [B] Effect 108: the $D6 pitch envelope, against the driver's own arithmetic
   // ===========================================================================
-  // MEASURED (sfx108_trace.jsonl, effect voices 6/7, SRCN $05): the PITCH register starts near
-  // 612 and glides UP to about 4908 over the envelope - a rise of 12*log2(4908/612) = 36.0
-  // semitones, ending ON the note. Direction UP, depth ~36 st, duration ~2.5 s.
-  std::printf("\n=== [B] effect 108 pitch sweep ===\n");
+  //
+  // MEASURED (sfx108_trace.jsonl, effect voices 6/7, SRCN $05, read 2026-10-27 from the same Mesen
+  // fork): the PITCH register walks 8702 -> 8502 -> 8351 -> 8268 -> 7833 -> 7499 -> 6355 ... -> 38 -
+  // a monotone DESCENT through the run (the earlier "612 -> 4908 upward" note in this file was a
+  // misreading of segment values), with a small vibrato wiggle on top. The run SOUNDS like a staircase
+  // because each key-on re-arms the envelope and the 4-6 tick notes only fall ~50-300 register units
+  // (0.2-0.4 semitone) before the next key-on; only the long final note lives long enough to reach the
+  // driver's low landing (8560 with amp $80 and length 207 lands at 38, exactly
+  // `8560 - (33*255 + ((108*255)>>8))` from `$1166-$1199`).
+  //
+  // WHAT THIS GUARDS NOW: the model's register-space records must keep the STAIRCASE (short notes flat)
+  // and must keep the driver's DOWNWARD sign (a positive-amplitude envelope would be a different law).
+  // The pre-fix builds instead wrote a raw -128-semitone `0xA4`, which bent every note by tens of
+  // semitones and had no register-space record at all.
+  std::printf("\n=== [B] effect 108 pitch envelope ===\n");
   {
     const std::vector<std::uint8_t> rom = readAll((dir / "Final Fantasy IV (Japan).sfc").string());
     check(!rom.empty(), "FF4 cartridge fixture present");
@@ -265,64 +276,35 @@ int main() {
         check(effect.ok(), "effect 108 decodes");
         if (effect.ok()) {
           std::printf("  slide records: %zu\n", effect.value.driverPitchSlides.size());
-          for (const std::string& line : effect.value.diagnostics) {
-            if (line.find("$D6") != std::string::npos) std::printf("  diag: %s\n", line.c_str());
-          }
-          const auto voices = renderTrajectory(effect.value, 5.0);
-          // THE EFFECT'S VOICE: the one whose pitch moves the most.
-          std::size_t mover = 0;
-          double biggest = 0.0;
-          for (std::size_t v = 0; v < voices.size(); ++v) {
-            std::uint16_t lo = 0xFFFF;
-            std::uint16_t hi = 0;
-            for (const Sample& s : voices[v]) {
-              if (s.level < 400) continue;
-              lo = std::min(lo, s.pitch);
-              hi = std::max(hi, s.pitch);
+          std::size_t shortSlides = 0;   // the staircase steps: notes of a dozen ticks or fewer
+          double deepestShort = 0.0;
+          std::size_t upwardSlides = 0;
+          std::size_t deepDives = 0;
+          for (const auto& slide : effect.value.driverPitchSlides) {
+            const double ratio = slide.base > 0 ? static_cast<double>(slide.to) / slide.base : 1.0;
+            const double st = 12.0 * std::log2(ratio);
+            if (slide.to > slide.base) ++upwardSlides;
+            if (slide.length <= 12) {
+              ++shortSlides;
+              deepestShort = std::max(deepestShort, std::fabs(st));
             }
-            if (lo != 0 && hi != 0 && hi / 2 > lo) {
-              const double st = 12.0 * std::log2(static_cast<double>(hi) / lo);
-              if (st > biggest) {
-                biggest = st;
-                mover = v;
-              }
-            }
+            if (ratio < 0.25) ++deepDives;
           }
-          std::printf("  voice %zu sweeps %.1f semitones (cartridge: ~36, upward)\n", mover,
-                      biggest);
-          // THE ORACLE'S SHAPE: a staircase of discrete notes. Within each note the register holds
-        // CONSTANT (no glide > 1.5 st); across the run it ASCENDS about +36 st. A model that bends each
-        // note tens of semitones fails the first check; a descending dive fails the second.
-        {
-          const std::vector<Sample>& tr = voices[mover];
-          double maxInNote = 0.0;   // the largest pitch move while a note sounds
-          std::uint16_t runFirst = 0;
-          std::uint16_t runLast = 0;
-          std::uint16_t prev = 0;
-          for (const Sample& s : tr) {
-            if (s.level < 400 || s.pitch == 0) continue;
-            if (prev != 0) {
-              const double st = std::fabs(12.0 * std::log2(static_cast<double>(s.pitch) / prev));
-              maxInNote = std::max(maxInNote, st);
-            }
-            if (runFirst == 0) runFirst = s.pitch;
-            runLast = s.pitch;
-            prev = s.pitch;
-          }
-          std::printf("  largest frame-to-frame move: %.2f st; run %04X -> %04X (%.1f st)\n",
-                      maxInNote, runFirst, runLast,
-                      12.0 * std::log2(static_cast<double>(runLast) / runFirst));
-          // MEASURED 2026-10-27: the register-space records cap each note's glide to the fraction of
-          // the driver's full sweep the note lives to hear (~-0.5 st for effect 108's short notes).
-          // The pre-fix builds measured 138 st frame-to-frame (the raw -128 dive); the ceiling here
-          // pins that regression. THE REMAINING GAP vs the cartridge: the real driver's glide is ONE
-          // continuous monotonic sweep (+43.6 st over the arming, quantized into plateaus) that crosses
-          // note boundaries; this model restarts it per note, so its ceiling is the 12 st measured here.
-          check(maxInNote < 13.0,
-                "no note is bent by the tens of semitones the pre-fix models dove");
-          check(runLast > runFirst,
-                "the run ascends, as the cartridge's does");
-        }
+          std::printf("  %zu short-note slide(s), deepest %.2f st; %zu upward; %zu deep dive(s)\n",
+                      shortSlides, deepestShort, upwardSlides, deepDives);
+          check(effect.value.driverPitchSlides.size() == 45,
+                "one register-space slide per covered note (45)");
+          check(shortSlides >= 20, "the run is made of short staircase steps");
+          check(deepestShort < 2.0,
+                "each staircase step moves under a semitone inside its note (flat-topped)");
+          check(upwardSlides == 0, "the amp-$80 envelope dives DOWN, as the driver subtracts it");
+          check(deepDives >= 1, "the long note reaches the driver's low landing");
+          // NOTE ON A RENDER-LEVEL "FLAT" CHECK: the cartridge's own trace has a large vibrato on top
+          // of this run (`D8 00 0A FF` -> depth 255), so rendered frame-to-frame pitch moves are ~3-9
+          // semitones from the LFO alone and say nothing about whether a note glides. The staircase
+          // property is therefore asserted where it is measurable and where a glide would show up: the
+          // register-space slide records, one per covered note, each under a semitone for the 4-6 tick
+          // notes. The vibrato itself is the song's own `D8` command, converted in the shared decoder.
         }
       }
     }

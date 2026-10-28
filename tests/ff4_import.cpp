@@ -2899,10 +2899,13 @@ int main() {
   //
   // The user, after the raw-SPC extraction was fixed: "the one from our app is just a mess". Effect 108
   // (Sound Effect 6C) writes `$D6 03 FF 80`; the effect decoder used to hand the model `80` as a signed
-  // semitone count, i.e. a -128-semitone dive on every note. The driver's SFX pitch-envelope path turns
-  // the amplitude into a period depth and accumulates it linearly, which for a 255-tick envelope is about
-  // +17 semitones of slope. This pins the effect path: every slide is a small POSITIVE ramp, none is the
-  // old -128, and the song import path above is untouched (its own checks still run).
+  // semitone count, i.e. a -128-semitone dive on every note. The driver's SOUND-EFFECT pitch-envelope path
+  // is a 16-bit REGISTER glide, not a semitone ramp: it shifts the note's tuned register, subtracts to a
+  // delta and accumulates `floor(65535/length)` per tick, then the DSP keeps 14 bits of the sum. The import
+  // therefore records one `DriverPitchSlide` per covered note in the driver's own register space (see the
+  // block comment in akao_snes_import_driver.cpp), and the `0xA4` operands themselves are untouched. This
+  // pins the effect path: every covered note carries a slide record, the model's `to` is a 14-bit register,
+  // and the song import path above is untouched (its own checks still run).
   // =============================================================================================
   if (const std::string effectRomPath = findFf4Rom(); !effectRomPath.empty()) {
     const std::vector<std::uint8_t> effectRom = readAll(effectRomPath);
@@ -2916,17 +2919,22 @@ int main() {
       if (effect.ok()) {
         int slides = 0;
         int deepest = 0;
+        int outOfRegisterRange = 0;
         for (const auto& track : effect.value.tracks) {
           for (const auto& e : track.events) {
             if (e.opcode != 0xA4) continue;
             ++slides;
-            const int semitones = static_cast<std::int8_t>(e.raw[1]);
-            deepest = std::max(deepest, std::abs(semitones));
+            deepest = std::max(deepest, std::abs(static_cast<int>(static_cast<std::int8_t>(e.raw[1]))));
           }
         }
-        // THE EFFECT TEMPO: an effect has no tempo of its own; it inherits the song's. The SPC oracle
-        // plays effect 108 in 3.12 s where the neutral 120 BPM model takes 4.20 s; the effect import now
-        // writes 158 BPM (period 33970), which puts the model render at 3.22 s. This is the effect path only.
+        for (const auto& slide : effect.value.driverPitchSlides) {
+          if (slide.base > 0x3FFF || slide.from > 0x3FFF || slide.to > 0x3FFF) ++outOfRegisterRange;
+        }
+        // THE EFFECT TICK CLOCK: a sound effect has no tempo of its own. The driver's effect tick is fixed
+        // by hardware timing (timer 0 `$24` -> 4.5 ms main loop, `$39 += #$78` -> one effect tick per
+        // 256/120 passes), i.e. 9.6 ms; the model writes `ff7PeriodForBpm(60/(48*0.0096))` = period 27995.
+        // Measured against the spcplay fixtures: effect 02's content is 2.155 s for 224 ticks (9.62 ms)
+        // and the 102 non-looping effects' median is 9.62 ms/tick. This is the effect path only.
         int effectTempoEvents = 0;
         int effectTempoPeriod = 0;
         for (const auto& track : effect.value.tracks) {
@@ -2936,9 +2944,14 @@ int main() {
             effectTempoPeriod = e.operand;
           }
         }
-        std::printf("  effect 108: %d pitch-envelope slide(s), deepest %d semitone(s)\n", slides, deepest);
+        std::printf(
+            "  effect 108: %d pitch-envelope slide(s) in driver register space (%d out of 14-bit), "
+            "deepest 0xA4 operand %d\n",
+            slides, outOfRegisterRange, deepest);
+        AKSEQ_CHECK(slides == static_cast<int>(effect.value.driverPitchSlides.size()));
+        AKSEQ_CHECK(outOfRegisterRange == 0);
         AKSEQ_CHECK(effectTempoEvents == 1);
-        AKSEQ_CHECK_EQ(effectTempoPeriod, 33970);
+        AKSEQ_CHECK_EQ(effectTempoPeriod, 27995);
 
         // NO PITCH MODULATION FROM FF4 (user report 2026-10-22: "It seems FF4's not actually using PMOD ...
         // I don't hear PMOD in the game-versions"). The cartridge's 51/62/92 streams carry `EE`, but the
@@ -2959,11 +2972,12 @@ int main() {
           AKSEQ_CHECK_EQ(pmodEvents, 0);
         }
         AKSEQ_CHECK(slides > 10);
-        // THE OPERAND IS THE DRIVER'S SIGNED SEMITONE COUNT, WITH NO MAGNITUDE CLAMP (2026-10-27). The SPC
-        // disassembly reads the amplitude as semitones on both key-on paths (`$0B1A` adds it to the note
-        // number; `$0AC0` divides the tuned frequency by 2^(amplitude/12)), and the `ff4_sfx_108.spc` oracle's
-        // effect voices sweep about FIFTY semitones - so the deepest slide must exceed 24, which the old
-        // +/-24 clamp could not express.
+        // THE 0xA4 OPERAND IS THE DRIVER'S RAW AMPLITUDE BYTE, WITH NO MAGNITUDE CLAMP. The SPC
+        // disassembly reads it as a signed count of twelfths of an octave (`$0461`); effect 108 writes
+        // `$80` = -128, so the model's operand must keep that magnitude. THE BEND ITSELF is no longer
+        // expressed by the operand: the importer records one `DriverPitchSlide` per covered note in the
+        // driver's register space (base/delta/accumulator/14-bit DSP result), so the audible depth is a
+        // property of those records, not of this byte.
         AKSEQ_CHECK(deepest > 24);
       }
     }

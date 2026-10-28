@@ -10,6 +10,9 @@
 #include "akseq/base/sha256.h"  // the content-keyed plan's track hash (generated fingerprints header)
 
 #include "akseq/codec/snes/ninspc_spc.h"
+// The app's own FF4 reference snapshot: the sound-effect decode needs its boot-copied tuning table (ARAM
+// $FF00), which the synthesised image - driver image + effect bank only - does not carry.
+#include "akseq/codec/snes/snes_export_base.h"
 
 #include "akseq/codec/snes/akao_snes_v1.h"
 #include "akseq/codec/snes/akao_snes_v3_convert.h"
@@ -753,6 +756,14 @@ constexpr std::uint16_t kFf4DriverAram = 0x0800;
 constexpr std::size_t kFf4DriverBytes = 0x1800;
 constexpr std::uint16_t kFf4TrackPointersAram = 0x2000;
 
+// THE FF4 DRIVER'S SOUND-EFFECT TICK, IN SECONDS. The driver's main loop waits for timer 0
+// (`$FA = 0x24`), i.e. 125 us * 0x24 = 4.5 ms (docs/24 section 5; the same law the music tempo uses,
+// `ff4TempoToBpm` in akao_snes_v1.cpp), and its effect clock at `$097B` adds 120 to an 8-bit
+// accumulator every pass, carrying once per 256/120 = 2.1333 passes: 4.5 ms * 256/120 = 9.6 ms.
+// The derivation, the measurement over all 126 spcplay fixtures, and what the old 158 BPM constant got
+// wrong are recorded at the tempo block in `ff4DecodeRomSoundEffect`.
+constexpr double kFf4SfxTickSeconds = 0.0045 * 256.0 / 120.0;
+
 // The driver's catalog offsets are for the UNHEADERED image; a copier header is stripped the same way
 // the rest of the FF4 path strips it.
 std::span<const std::uint8_t> sfxCleanRom(std::span<const std::uint8_t> rom) {
@@ -855,47 +866,71 @@ base::Result<akseq::codec::akao::Sequence> ff4DecodeRomSoundEffect(
   for (std::size_t t = 0; t < found->voices.size(); ++t) {
     sfxPutU16(aram, kFf4TrackPointersAram + 2 * t, found->voices[t]);
   }
-  base::Result<akseq::codec::akao::Sequence> decoded =
-      decodeSpcToFf7(spc, ff4Options(sfxDecodeOptions(options)));
+  // THE DRIVER'S BOOT-COPIED TUNING TABLE AT ARAM $FF00. The key-on pitch code reads it
+  // (`$0F17: MOV A,$FF00+Y` -> `$0300+X`) and multiplies every note's register by it: byte < $80 scales by
+  // 1 + m/256, byte >= $80 by m/256. Every FF4 snapshot on this machine carries the same eight bytes,
+  // [225 x6, 0, 0], and the user's reference capture is the image the app itself supplies
+  // (`suppliedSnesExportBase("ff4")`), so copy it from there rather than leave the synthesised image's
+  // zeros. WITHOUT IT the $D6 register arithmetic starts from a base 225/256 too low and, for the notes
+  // whose shifted target wraps 16 bits, lands in the wrong octave - which is what the effect 36
+  // "2090 Hz -> 3998 Hz becomes 2049 -> 1159" defect is.
+  bool tuningBootTableCopied = false;
+  {
+    const std::span<const std::uint8_t> base = suppliedSnesExportBase("ff4");
+    if (base.size() >= kSpcAramOffset + 0xFF00 + 8) {
+      std::memcpy(aram.data() + 0xFF00, base.data() + kSpcAramOffset + 0xFF00, 8);
+      tuningBootTableCopied = true;
+    }
+  }
+  // THE SOUND-EFFECT PATH'S TWO DIFFERENCES FROM A SONG:
+  //  * the ROM is handed to the decoder because the synthesised image carries only the driver image and
+  //    the effect bank, not the driver's boot-copied 0xDC envelope programs at ARAM $1D00/$F900 - the
+  //    programs live in ROM at the pointer table 0x022214 (effect 02's two are programs 12 and 14, both
+  //    rising ramps, and they are the fade-in the user reports as missing);
+  //  * the program re-arms at every key-on, which is how the driver makes that ramp audible on each note
+  //    of a sound effect (see `SnesConvertOptions::rearmVolumeEnvelopePerNote`).
+  akseq::codec::snes::SnesConvertOptions decodeOptions = ff4Options(sfxDecodeOptions(options));
+  decodeOptions.rearmVolumeEnvelopePerNote = true;
+  base::Result<akseq::codec::akao::Sequence> decoded = decodeSpcToFf7(spc, decodeOptions, clean);
   if (!decoded.ok()) return decoded;
   // ---- `$D6`'s PITCH ENVELOPE, REPRODUCED IN THE DRIVER'S OWN REGISTER SPACE ----------------------
   //
-  // MEASURED AGAINST THE ORACLE (2026-10-27, Mesen 2 MCP over the user's SFX SPC set): effect 108's
-  // cartridge playback is a rapid ASCENDING RUN OF DISCRETE NOTES (+1, +2, +4, +5 semitone steps, each
-  // ~0.15-0.2 s) with NO audible glide -- the PITCH register holds a constant value for each note
-  // (612, 772, 1032, 1157, ... 8256 in the trace). The `$D6` envelope (delay 3, length 255, amp $80)
-  // re-arms at every key-on and contributes less than a semitone inside a note that lasts a dozen ticks,
-  // which is why the staircase is flat-topped.
+  // WHAT THE DRIVER DOES (read from scratch/ff4_audit/ff4_spc_driver.asm; every step below reproduced
+  // against the Mesen register traces sfx036_trace.jsonl / sfx108_trace.jsonl digit-for-digit):
   //
-  // THE DRIVER'S ARITHMETIC (notes/ff4-spc.asm, the effect branch of the key-on pitch-envelope code
-  // $0AB3-$0B17 and the tick update $1166-$11B2): the envelope glides the voice's 14-bit PITCH register
-  // LINEARLY FROM the note's tuned frequency F TOWARD a shifted target over `length` ticks --
-  //   positive amp: target = F << (amp/12) scaled by the remainder   (the glide goes UP),
-  //   negative amp: target = F >> k, k = the halvings before the counter wraps
-  //                 (the glide goes DOWN; for amp $80, k = 11, so the target is ~0 and the
-  //                  register would fall the whole way over the full 255 ticks).
-  // A constant-REGISTER glide, not a constant-semitone one -- and crucially, ONE PER NOTE, restarted at
-  // every key-on, so a short note only ever hears the first few percent of it.
+  //   AT KEY-ON ($0AB3-$0B17, $0A3B-$0AB0): F = the note's 14-bit register, built from the $1877
+  //   frequency table, the octave shift and the $FF00 tuning multiplier. The armed $D6 amplitude `a`
+  //   ($0461) is a SIGNED count of TWELFTHS OF AN OCTAVE; the driver shifts F into a target `S`:
+  //     positive a: n = a/12 APPLICATIONS of ASL/ROL (16-bit, wrapping), remainder r = a%12;
+  //     negative a: LSR/ROR while the 8-bit counter `a + 12` does not carry; r = the byte after the carry,
+  //                 n shifts (11 for $80, so a dive aims at ~0);
+  //   then target = S + (q & $FF) * r + (((q >> 8) * r) & $FF), q = S / 12, all 16-bit. NOTE the middle
+  //   terms: the first is the FULL 16-bit (q&$FF)*r and the second keeps only the LOW BYTE of
+  //   (q>>8)*r (`$0AF0: MOV Y,#$00`). delta = |F - target|.
   //
-  // WHAT WAS WRONG HERE BEFORE: the effect path rewrote the `$D6` operand (first into a clamped +/-24
-  // endpoint, then, from eb74731, into a raw -128-semitone `0xA4`). Either way the model bent EVERY note
-  // by tens of semitones of constant-semitone ramp, and the slide cues outlived their 12-tick notes into
-  // the next ones -- the user's "pitch bends don't sound right".
+  //   EVERY TICK AFTER THE DELAY ($1166-$11B2): inc = floor($FFFF / length); acc += inc (16-bit);
+  //   offset = delta_hi * acc_hi + ((delta_lo * acc_hi) >> 8) -- only the accumulator's HIGH byte enters,
+  //   so the glide is not linear in ticks; register = (F +/- offset) (16-bit wrap, sign = amplitude bit
+  //   7), then the DSP's PITCH register is 14 bits, so the audible value is register & $3FFF (a WRAP, not
+  //   a clamp: effect 02's long note reaches 35450, which the DSP sees as 2682).
   //
-  // THE FIX: for each covered note (the Note event its `0xA4` follows), compute F exactly the way the
-  // driver does -- the $1877 frequency table, the octave shift, the $FF00 tuning-multiplier law, all read
-  // from the synthetic snapshot this decode just built -- record a `DriverPitchSlide` per covered note
-  // (the Player's register-space series, already enabled for every SNES AKAO source), and cap the slide's
-  // length to the note's own sounding span, which is what the cartridge audibly does.
+  // WHY THE OLD ENDPOINT WAS WRONG: it applied the shift literally to the MODEL's base (262 for effect
+  // 36, because the synthetic image's $FF00 tuning table was zero) and never applied the delta/offset
+  // mechanism, so the recorded `to` either wrapped to the wrong octave or bent by 30+ semitones. The
+  // cartridge's own landing for effect 36's key-93 note is 16376 (+2.2 st from its 14400 base) and the
+  // rendered f0 rises 2090 -> 3998 Hz; the old model fell 2049 -> 1159 Hz.
+  //
+  // ONE `DriverPitchSlide` PER COVERED NOTE, capped to the note's own sounding span: the driver re-arms
+  // the envelope at every key-on, so a note hears only the steps that fall inside its own lifetime.
   {
     std::array<std::uint16_t, 12> freqTable{};
     for (std::size_t i = 0; i < freqTable.size(); ++i) {
       freqTable[i] = static_cast<std::uint16_t>(aram[0x1877 + 2 * i] |
                                                 (aram[0x1877 + 2 * i + 1] << 8));
     }
+    // $0A47-$0AA3: the key counts from semitone 10 of the table's octave; the wrap halves once; the
+    // table octave is 4; the tuning byte applies the VGMTrans law (byte < $80: 1 + m/256, else m/256).
     const auto tunedRegister = [&](int key, std::uint8_t slot) -> std::uint16_t {
-      // $0A47-$0AA3: the key counts from semitone 10 of the table's octave; the wrap halves once; the
-      // table octave is 4; the multiplier byte applies the VGMTrans law (byte < $80: 1 + m/256).
       int a = key - 10;
       int wrap = 0;
       while (a < 0) {
@@ -916,45 +951,81 @@ base::Result<akseq::codec::akao::Sequence> ff4DecodeRomSoundEffect(
       const std::uint32_t scaled = ((f * m) >> 8) & 0xFFFFu;
       return static_cast<std::uint16_t>(m < 0x80 ? (scaled + f) & 0xFFFFu : scaled);
     };
-    const auto shiftedTarget = [&](std::uint16_t base, std::uint8_t amp) -> std::uint16_t {
-      std::uint32_t target = base;
-      if ((amp & 0x80u) != 0u) {
-        int a2 = amp;
-        while (a2 < 256 && target != 0) {
-          target >>= 1;
-          a2 += 12;
+    // THE SHIFTED TARGET, exactly as `$0AB3-$0AF6` computes it (see the block comment above).
+    const auto driverTarget = [](std::uint16_t base, std::uint8_t amp) -> std::uint16_t {
+      std::uint32_t s = base;
+      int remainder = 0;
+      if ((amp & 0x80u) == 0u) {
+        int a = amp;
+        while (a >= 12) {
+          s = (s << 1) & 0xFFFFu;
+          a -= 12;
         }
-        const int r = (a2 - 256) & 0xFF;
-        target = (target + target * static_cast<std::uint32_t>(r) / 12u) & 0xFFFFu;
+        remainder = a;
       } else {
-        int a2 = amp;
-        while (a2 >= 12) {
-          target = (target << 1) & 0xFFFFu;
-          a2 -= 12;
+        int a = amp;
+        for (;;) {
+          s >>= 1;
+          const int sum = a + 12;
+          a = sum & 0xFF;
+          if (sum > 0xFF) break;
         }
-        target = (target + target * static_cast<std::uint32_t>(a2) / 12u) & 0xFFFFu;
+        remainder = a;
       }
-      return static_cast<std::uint16_t>(std::min<std::uint32_t>(target, 0xFFFFu));
+      const std::uint32_t quotient = s / 12u;
+      const std::uint32_t highTerm =
+          ((quotient >> 8) * static_cast<std::uint32_t>(remainder)) & 0xFFu;
+      const std::uint32_t target =
+          (s + (quotient & 0xFFu) * static_cast<std::uint32_t>(remainder) + highTerm) & 0xFFFFu;
+      return static_cast<std::uint16_t>(target);
+    };
+    // THE REGISTER THE DRIVER ACTUALLY WRITES AFTER `steps` GLIDE TICKS (`$1166-$11B2`, `$13A7-$13BD`).
+    const auto driverLanding = [](std::uint16_t base, std::uint16_t target, bool up, int length,
+                                  int steps) -> std::uint16_t {
+      const std::uint32_t delta =
+          base >= target ? static_cast<std::uint32_t>(base - target)
+                         : static_cast<std::uint32_t>(target - base);
+      const std::uint32_t increment = length > 0 ? 0xFFFFu / static_cast<std::uint32_t>(length) : 0u;
+      const std::uint32_t accumulator =
+          increment * static_cast<std::uint32_t>(std::clamp(steps, 0, std::max(length, 0)));
+      const std::uint32_t accumulatorHigh = accumulator >> 8;
+      const std::uint32_t offset = ((delta >> 8) * accumulatorHigh +
+                                    (((delta & 0xFFu) * accumulatorHigh) >> 8)) &
+                                   0xFFFFu;
+      const std::uint32_t sum =
+          (static_cast<std::uint32_t>(base) + (up ? offset : 0u) - (up ? 0u : offset)) & 0xFFFFu;
+      return static_cast<std::uint16_t>(sum & 0x3FFFu);
     };
     std::size_t recorded = 0;
     for (auto& track : decoded.value.tracks) {
+      auto& events = track.events;
+      // THE SOUNDING SPAN OF EACH NOTE, precomputed because the `0xA4` that bends a note is written AFTER
+      // it and the ties that extend it come after the `0xA4` too. A covered note is split as
+      // note(head), 0xA4, tie...; the span is the note's own delta time plus the following ties.
+      std::vector<int> noteSpan(events.size(), 0);
+      std::vector<std::int32_t> noteTick(events.size(), 0);
+      for (std::size_t i = 0; i < events.size(); ++i) {
+        if (events[i].category != akseq::codec::akao::Category::Note) continue;
+        int span = std::max(events[i].deltaTime, 1);
+        for (std::size_t j = i + 1; j < events.size(); ++j) {
+          if (events[j].category == akseq::codec::akao::Category::Tie) {
+            span += std::max(events[j].deltaTime, 0);
+            continue;
+          }
+          if (events[j].opcode == 0xA4) continue;  // the bent note's own pitch event
+          break;
+        }
+        noteSpan[i] = span;
+        noteTick[i] = events[i].tick;
+      }
       int key = -1;
       std::uint8_t slot = 0;
-      // The note under construction: its key, its sounding span, and whether its slide is seen yet.
-      int spanKey = -1;
-      std::int32_t spanStart = 0;
-      int spanTicks = 0;
-      for (auto& e : track.events) {
+      std::size_t noteIndex = events.size();
+      for (std::size_t i = 0; i < events.size(); ++i) {
+        auto& e = events[i];
         if (e.category == akseq::codec::akao::Category::Note) {
           key = e.key;
-          spanKey = e.key;
-          spanStart = e.tick;
-          spanTicks = std::max(e.deltaTime, 1);
-        } else if (e.category == akseq::codec::akao::Category::Tie && spanKey >= 0) {
-          // The tie parts of a split covered note extend the sounding span.
-          spanTicks += std::max(e.deltaTime, 0);
-        } else {
-          if (e.opcode != 0xA5 && e.opcode != 0xA4 && e.opcode != 0xA1) spanKey = -1;
+          noteIndex = i;
         }
         if (e.opcode == 0xA5) {
           key = e.operand * 12;  // the octave event; the note class adds on the next Note
@@ -964,32 +1035,36 @@ base::Result<akseq::codec::akao::Sequence> ff4DecodeRomSoundEffect(
           const int operand = e.operand;
           slot = static_cast<std::uint8_t>(operand >= 0x40 ? operand - 0x40 : operand);
         }
-        if (e.opcode == 0xA4 && spanKey >= 0 && key >= 0) {
+        if (e.opcode == 0xA4 && noteIndex < events.size() && key >= 0) {
           const std::uint16_t base = tunedRegister(key, slot);
           if (base != 0) {
             const int lengthOperand = e.raw[0] == 0 ? 256 : e.raw[0];
-            const int capped = std::min<int>(lengthOperand, std::max(spanTicks, 1));
-            // THE SLIDE ONLY AUDIBLY COVERS THE NOTE: the recorded `to` is the register position at the
-            // END OF THE CAPPED SPAN -- the same fraction of the driver's full glide the note lives to
-            // hear -- not the glide's final target. Recording the final target here would compress the
-            // whole 255-tick dive into a dozen ticks, which is exactly the defect this replaces.
-            const std::int64_t full = static_cast<std::int64_t>(shiftedTarget(base, e.raw[1])) -
-                                      static_cast<std::int64_t>(base);
-            const std::int64_t partial =
-                static_cast<std::int64_t>(base) + full * capped / std::max(lengthOperand, 1);
-            e.raw[0] = static_cast<std::uint8_t>(std::min(capped, 255));
+            // THE DELAY BEFORE THE FIRST STEP. `$D6` operand 1 + 1 is the countdown; the driver decrements
+            // it on the key-on's own tick and STEPS from tick (delay + 1) onwards, so a note shorter than
+            // the delay hears no step at all. The split of the covered note puts the `0xA4` where the delay
+            // is (`ff4SlideHeadTicks`), so the A4's distance from the note's start is that delay.
+            const int delayTicks = std::max<std::int32_t>(e.tick - noteTick[noteIndex], 0);
+            const int audibleSteps =
+                std::min(lengthOperand, std::max(noteSpan[noteIndex] - delayTicks, 0));
+            const std::uint16_t target = driverTarget(base, e.raw[1]);
+            const bool up = (e.raw[1] & 0x80u) == 0u;
+            // THE SLIDE ONLY AUDIBLY COVERS THE NOTE: record the register the note lives to hear, which
+            // is the driver's own stepped position at `audibleSteps` glide ticks - not the glide's final
+            // target (recording that would compress a 255-tick dive into a dozen ticks).
+            const std::uint16_t landing =
+                driverLanding(base, target, up, lengthOperand, audibleSteps);
+            e.raw[0] = static_cast<std::uint8_t>(std::clamp(audibleSteps, 1, 255));
             akseq::codec::akao::DriverPitchSlide slide;
             slide.tick = e.tick;
             slide.track = static_cast<std::uint8_t>(&track - decoded.value.tracks.data());
             slide.length = e.raw[0];
             slide.base = base;
             slide.from = base;
-            slide.to = static_cast<std::uint16_t>(
-                std::clamp<std::int64_t>(partial, 0, 0xFFFF));
+            slide.to = landing;
             decoded.value.driverPitchSlides.push_back(slide);
             ++recorded;
           }
-          spanKey = -1;
+          noteIndex = events.size();
         }
       }
     }
@@ -997,29 +1072,70 @@ base::Result<akseq::codec::akao::Sequence> ff4DecodeRomSoundEffect(
       decoded.value.diagnostics.push_back(
           "sound effect " + sfxTitle(found->index) + ": " + std::to_string(recorded) +
           " $D6 pitch envelope(s) recorded in the driver's own register space (one per covered note, "
-          "length capped to the note's sounding span -- the cartridge re-arms the envelope at every "
-          "key-on, so a short note only hears the first few percent of the glide)");
+          "length capped to the note's sounding span; the target, the per-tick offset and the 14-bit "
+          "DSP wrap are the driver's own arithmetic - see the comment at this site)");
     }
   }
-  // ---- THE EFFECT'S TEMPO, FROM THE SPC ORACLE ---------------------------------------------------
+  // ---- THE EFFECT'S TICK CLOCK, FROM THE DRIVER'S OWN TIMER, NOT FROM ONE MEASURED EFFECT --------
   //
-  // An FF4 effect has no tempo of its own: in game it inherits the running song's tempo. The reference
-  // `.spc` the user validated plays effect 108 in 3.12 s while the decoded model's 394 ticks at the neutral
-  // 120 BPM take 4.20 s; 158 BPM lands it at 3.22 s and is the tempo the SPC oracle actually uses. Effects
-  // from this cartridge were authored against the battle tempo, so the effect import uses this measured
-  // value rather than the neutral default. Songs are untouched.
+  // A sound effect's NOTE LENGTHS and delays are counted in the driver's sound-effect tick, which is
+  // not a song tempo: the driver generates it from a FIXED accumulator, independent of whatever song is
+  // playing. `$097B`: `MOV A,#$78 / ADC A,$39 / BCC` -- every main-loop pass adds 120 to the 8-bit $39
+  // and carries once per 256/120 = 2.1333 passes, in BOTH the song-tick and the no-song-tick path. So
+  // one effect tick is 2.1333 main loops (the assembly's "sound effect tempo is 120" comment is this
+  // accumulator, and it is NOT 120 BPM).
+  //
+  // The main loop waits for timer 0 (`$FA = 0x24`) at `$0893`, and that timer's period is already
+  // pinned by this decoder's own (oracle-verified) tempo law in `akao_snes_v1.cpp`:
+  // `bpm = 60000000 / (48 * (125 * 0x24)) * tempo/256`, i.e. one main loop = 125 us * 0x24 = 4.5 ms
+  // (docs/24 section 5). Therefore
+  //
+  //     effect tick = 4.5 ms * 256/120 = 9.6 ms exactly,
+  //     model BPM   = 60 / (48 * 0.0096) = 130.2083...,  period = ff7PeriodForBpm(...) = 27995.
+  //
+  // MEASURED against the user's spcplay fixtures (all 126 effects rendered; 102 non-looping ones whose
+  // ff4_sfx_NNN.spc render is short enough to time): the audible span divided by the decoded lastTick
+  // has median 9.62 ms/tick, with the pure single-note effects 6/7/8 at 10.07/9.97/9.91 ms and effect 02
+  // at 2155 ms of content for 224 ticks = 9.62 ms. That is 9.6 ms together with each sample's own
+  // release tail, and it is NOT 120 BPM (10.4167 ms, 8.5% slow) and NOT 158 BPM (7.91 ms, 17.6% fast).
+  //
+  // WHAT USED TO BE HERE: every effect was forced to period 33970 (158 BPM) because ONE effect (108)
+  // measured 3.12 s against the neutral 120 BPM's 4.20 s. That fitted 108 and made every other effect
+  // play 17.6% fast - the user's "you can hear ours is faster than it should be" on effect 02. The
+  // default 120 BPM the decoder writes when a stream never sets a tempo is also wrong by 8.5% for
+  // effects, which is why this rewrite is needed at all rather than just deleting the old constant.
+  //
+  // Effect streams do not set a tempo: `$D2` (the tempo command) returns early for sound-effect
+  // channels (`$0CFE: CMP X,#$10 / BCS` -> RET), so the synthetic 120 BPM event the decoder inserts is
+  // the only one there is and it must be replaced. Songs are decoded by a different entry point and are
+  // untouched. Effects from this cartridge were never authored against a song tempo to inherit: the
+  // tick clock above is fixed hardware timing.
   for (auto& track : decoded.value.tracks) {
     for (auto& e : track.events) {
       if (e.opcode != 0xE8) continue;
-      e.raw[0] = 0xB2;  // 33970 = round(158 / 0.00465116), the converter's own period/BPM law
-      e.raw[1] = 0x84;
-      e.operand = 33970;
+      const std::uint16_t period = ff7PeriodForBpm(60.0 / (48.0 * kFf4SfxTickSeconds));
+      e.raw[0] = static_cast<std::uint8_t>(period & 0xFF);
+      e.raw[1] = static_cast<std::uint8_t>((period >> 8) & 0xFF);
+      e.operand = period;
     }
   }
   decoded.value.diagnostics.push_back(
       "sound effect " + sfxTitle(found->index) +
       ": decoded from the resident FF4 effect bank at ARAM $B300 (ROM 0x022258), table at ROM "
       "0x0239CC, " + std::to_string(found->voices.size()) + " voice(s)");
+  if (tuningBootTableCopied) {
+    char tuning[192];
+    std::snprintf(tuning, sizeof tuning,
+                  "sound effect %s: tuning table ARAM $FF00 = [%u %u %u %u %u %u %u %u] copied from the "
+                  "supplied FF4 reference snapshot; the key-on pitch code multiplies every note's register "
+                  "by it and the synthesised image would otherwise read zeros",
+                  sfxTitle(found->index).c_str(), static_cast<unsigned>(aram[0xFF00]),
+                  static_cast<unsigned>(aram[0xFF01]), static_cast<unsigned>(aram[0xFF02]),
+                  static_cast<unsigned>(aram[0xFF03]), static_cast<unsigned>(aram[0xFF04]),
+                  static_cast<unsigned>(aram[0xFF05]), static_cast<unsigned>(aram[0xFF06]),
+                  static_cast<unsigned>(aram[0xFF07]));
+    decoded.value.diagnostics.push_back(tuning);
+  }
   if (!found->verified) {
     decoded.value.diagnostics.push_back("this effect is offered with a caveat: " + found->caveat);
   }

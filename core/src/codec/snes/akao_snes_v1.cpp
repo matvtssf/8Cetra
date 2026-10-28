@@ -718,6 +718,13 @@ class SongDecoder {
           "not - which is what the FF4 driver does (`$0B9C-$0BAD` re-loads the arm at every key-on, "
           "`$0E8A` clears it)");
     }
+    if (envelopeRearms_ > 0) {
+      diagnostics_->push_back(
+          "FF4 note envelope: " + std::to_string(envelopeRearms_) +
+          " note(s) re-arm their track's 0xDC volume program at the key-on, which is the driver's own "
+          "stepper behaviour ($0C3C copies $0320 into $0340) and is what makes a rising program audible as "
+          "a per-note fade-in; the song path writes the program once instead");
+    }
   }
 
   // ONE FF4 `0xEA` OR `0xEB`, AS THE PER-CHANNEL FACT IT IS. docs/31 section 3.4: those handlers set and
@@ -778,6 +785,11 @@ class SongDecoder {
   // note, with the end level the GAIN exponential reaches inside the note's own span. Model data only -
   // the byte stream is untouched, which is what keeps `ff4_spc_export`'s note-for-note comparison true.
   void recordNoteEnvelope(TrackWalk& walk, std::int32_t noteTick, int soundingTicks);
+  // THE SOUND-EFFECT PATH'S PER-NOTE CHAIN, when `rearmVolumeEnvelopePerNote` is set: `0xA8` to the
+  // program's first level then one `0xA9` per monotonic run, written at the note's own tick. This is the
+  // driver re-arming the note envelope at every key-on (`$0C3C`), which is what makes a resident effect
+  // sample's rising 0xDC program audible as a fade-in on every note.
+  void emitVolumeEnvelopeRearm(TrackWalk& walk, std::int64_t noteTick);
   // The nearest expression level any of the driver's own envelope programs contains (0 excluded). A decay
   // target outside this vocabulary would be a number the cartridge never wrote.
   [[nodiscard]] int snapToProgramLevel(int level);
@@ -826,6 +838,8 @@ class SongDecoder {
   // `$DF` events carried as the S-DSP NCK (0xAC bit 7). Reported once, like the echo decision: one line
   // that says the generator runs at the APU's rate, which is the invariant docs/128 pins.
   std::size_t noiseClockEvents_ = 0;
+  // The per-note 0xDC re-arms a sound-effect import wrote (see `emitVolumeEnvelopeRearm`), reported once.
+  std::size_t envelopeRearms_ = 0;
 };
 
 void SongDecoder::pushFf7(TrackWalk& walk, std::uint8_t opcode, Category category,
@@ -978,6 +992,52 @@ void SongDecoder::recordNoteEnvelope(TrackWalk& walk, std::int32_t noteTick, int
   decay.to = static_cast<std::uint8_t>(scaleByTrack(target));
   decay.length = static_cast<std::uint16_t>(std::clamp(soundingTicks, 1, 255));
   expressionDecays_.push_back(decay);
+}
+
+void SongDecoder::emitVolumeEnvelopeRearm(TrackWalk& walk, std::int64_t noteTick) {
+  if (walk.ff7 == nullptr || !walk.hasEnvelopeProgram || walk.envelopeProgram.empty()) return;
+  const std::vector<std::uint8_t>& program = walk.envelopeProgram;
+  const auto levelToExpression = [](std::uint8_t level) {
+    return static_cast<std::uint8_t>((level >> 1) & 0x7F);
+  };
+  const int base = walk.envelopeBase > 0 ? walk.envelopeBase : 127;
+  const auto scaled = [base, &levelToExpression](std::uint8_t level) {
+    return static_cast<std::uint8_t>((base * static_cast<int>(levelToExpression(level)) + 63) / 127);
+  };
+  // THE FIRST LEVEL IS THE KEY-ON'S LEVEL. The driver zeroes $0360 and reads the program's first byte two
+  // main loops later (~9 ms, under one model tick at the effect clock), so the first level is what the note
+  // audibly starts at; the model's one-tick resolution cannot express the 9 ms silence.
+  const std::array<std::uint8_t, 1> start{scaled(program.front())};
+  pushFf7(walk, 0xA8, Category::Control, "Expression", noteTick, start);
+  // One 0xA9 per monotonic run, its length the run's step count (one program step per model tick - the
+  // effect clock is 9.6 ms and the stepper advances every two 4.5 ms main loops). Flat runs need no event.
+  std::size_t at = 1;
+  std::int64_t currentTick = noteTick;
+  while (at < program.size()) {
+    const bool rising = program[at] > program[at - 1];
+    const bool falling = program[at] < program[at - 1];
+    std::size_t end = at;
+    while (end < program.size() &&
+           ((rising && program[end] >= program[end - 1]) ||
+            (falling && program[end] <= program[end - 1]) ||
+            (!rising && !falling && program[end] == program[end - 1]))) {
+      ++end;
+    }
+    const std::size_t steps = end - at + (rising || falling ? 1u : 0u);
+    if (rising || falling) {
+      const std::size_t length = std::min<std::size_t>(steps, 255u);
+      if (steps != length) {
+        tally(clamped_, 0xDC, "an envelope program's run is longer than 0xA9's one-byte length");
+      }
+      const std::array<std::uint8_t, 2> raw{static_cast<std::uint8_t>(length),
+                                           scaled(program[end - 1])};
+      pushFf7(walk, 0xA9, Category::Control, "ExpressionFade", currentTick, raw);
+      currentTick += static_cast<std::int64_t>(length);
+      if (walk.ff7 != nullptr) walk.ff7->volume = scaled(program[end - 1]);
+    }
+    at = end;
+  }
+  ++envelopeRearms_;
 }
 
 int SongDecoder::snapToProgramLevel(int level) {
@@ -1335,15 +1395,19 @@ void SongDecoder::convertCommand(TrackWalk& walk, std::uint8_t opcode,
       const std::uint8_t effective = static_cast<std::uint8_t>(
           (trackLevel * static_cast<int>(startLevel) + 63) / 127);
       push1(0xA3, Category::Control, "Volume", 127);
-      push1(0xA8, Category::Control, "Expression", effective);
       walk.envelopeBase = trackLevel;
       if (walk.ff7 != nullptr) walk.ff7->volume = startLevel;
       tally(folded_, 0xDC,
             "the first level of the envelope program is written as an instant Volume and Expression, "
             "and the rest as ExpressionFades (the program itself is not a PSX envelope register)");
-      std::size_t at = 1;
-      std::int64_t currentTick = walk.tick7;
-      while (at < program.size()) {
+      // A SOUND EFFECT RE-ARMS THE PROGRAM AT EVERY KEY-ON (see
+      // `SnesConvertOptions::rearmVolumeEnvelopePerNote`): `emitVolumeEnvelopeRearm` writes the chain at
+      // each note instead, so the one-shot copy at the command's own tick is suppressed here.
+      if (!options_.rearmVolumeEnvelopePerNote) {
+        push1(0xA8, Category::Control, "Expression", effective);
+        std::size_t at = 1;
+        std::int64_t currentTick = walk.tick7;
+        while (at < program.size()) {
         // The run's direction: a descending run is a fade-out, an ascending one a fade-in. A flat run is
         // skipped entirely - asking for the level the track is already at is a no-op the driver performs
         // and FF7 does not need.
@@ -1375,6 +1439,7 @@ void SongDecoder::convertCommand(TrackWalk& walk, std::uint8_t opcode,
           if (walk.ff7 != nullptr) walk.ff7->volume = targetExpr;
         }
         at = end;
+        }
       }
       // NO FADE TO SILENCE AT THE END, AND THAT IS DELIBERATE. On the hardware the program's terminating
       // 0x00 clears ADSR1, which switches THAT VOICE into GAIN mode and decays it to silence - a per-voice
@@ -1653,6 +1718,13 @@ void SongDecoder::walkTrack(int trackIndex, std::uint16_t start, Ff4Track& track
           // THE TRANSPOSE IS APPLIED ONLY ON THE WAY OUT. The note the target is told to play is the one the
           // user asked for, while the source's own note - and therefore the source's pitch - is untouched.
           const int keyOut = key + transposedSemitones(walk);
+          // THE SOUND-EFFECT FADE-IN: the driver re-arms this track's 0xDC program at every key-on, so the
+          // chain is written BEFORE the note (the key-on then starts at the program's first level, which
+          // is where the driver starts it too: `$0360` is zeroed and the first level read two main loops
+          // later). Song conversion leaves the option off and is byte-for-byte unchanged.
+          if (options_.rearmVolumeEnvelopePerNote && walk.hasEnvelopeProgram) {
+            emitVolumeEnvelopeRearm(walk, walk.tick7);
+          }
           if (walk.slideArmed) {
             // ---- A COVERED NOTE IS SPLIT SO ITS SLIDE CAN FOLLOW THE KEY-ON ---------------------------
             //
@@ -2726,7 +2798,8 @@ Result<Ff4Song> decodeSpcSong(std::span<const std::uint8_t> spcBytes) {
 }
 
 Result<Sequence> decodeSpcToFf7(std::span<const std::uint8_t> spcBytes,
-                                const SnesConvertOptions& options) {
+                                const SnesConvertOptions& options,
+                                std::span<const std::uint8_t> romBytes) {
   const Result<SpcFile> spc = loadSpc(spcBytes);
   if (!spc.ok()) return fail<Sequence>(spc.error.code, spc.error.detail, spc.error.offset);
 
@@ -2746,7 +2819,7 @@ Result<Sequence> decodeSpcToFf7(std::span<const std::uint8_t> spcBytes,
 
   Sequence seq;
   Result<Ff4Song> song = decodeAram(spc.value.aram, effective, options.songSampleIds,
-                                    options.songId, &seq);
+                                    options.songId, &seq, romBytes);
   if (!song.ok()) return fail<Sequence>(song.error.code, song.error.detail, song.error.offset);
   seq.diagnostics.push_back("SPC title: '" + spc.value.title + "' (the title field at 0x2E)");
   if (delayFromSnapshot && snapshotDelayMs != options.echoDelayMs) {

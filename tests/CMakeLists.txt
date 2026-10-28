@@ -1479,6 +1479,17 @@ target_compile_options(ff4_oracle_compare PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /perm
 target_compile_definitions(ff4_oracle_compare PRIVATE "AKSEQ_FF4_DIR=\"${CMAKE_SOURCE_DIR}/FF4SNES\"")
 add_test(NAME ff4_oracle_compare COMMAND ff4_oracle_compare)
 
+# THE SOUND-EFFECT ORACLE GATES: effect 02's duration and fade-in and effect 36's bend, against the
+# numbers measured from the user's spcplay fixtures (the comment at the top of the file has them and
+# the render lead-in convention). Fails on the pre-fix build: 158 BPM plays effect 02 in 1.80 s, the
+# dropped 0xDC envelope has no attack, and the old register endpoint wrapped to the wrong octave.
+add_executable(ff4_sfx_oracle ff4_sfx_oracle.cpp)
+target_link_libraries(ff4_sfx_oracle PRIVATE akseq_core)
+target_compile_options(ff4_sfx_oracle PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
+target_compile_definitions(ff4_sfx_oracle PRIVATE "AKSEQ_FF4_DIR=\"${CMAKE_SOURCE_DIR}/FF4SNES\"")
+add_test(NAME ff4_sfx_oracle COMMAND ff4_sfx_oracle)
+set_tests_properties(ff4_sfx_oracle PROPERTIES SKIP_RETURN_CODE 3)
+
 add_executable(ff4_spc_import ff4_spc_import.cpp)
 target_link_libraries(ff4_spc_import PRIVATE akseq_core)
 target_compile_options(ff4_spc_import PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)

@@ -392,6 +392,18 @@ struct SnesConvertOptions {
   double echoDelayMs = 80.0;
   // Value written into the header's `id` field for the SPC path (the ROM path writes the song index).
   std::uint16_t songId = 0;
+  // RE-ARM THE 0xDC VOLUME ENVELOPE AT EVERY KEY-ON (sound-effect imports). False for every song caller,
+  // so song conversion is byte-for-byte unchanged.
+  //
+  // The driver re-arms the program at every key-on: `$0C3C` copies the program pointer `$0320/$0321` into
+  // the live cursor `$0340/$0341` and zeroes the level `$0360` (`$0C01`), then the stepper `$11D0-$1213`
+  // walks one level byte per two main-loop passes (~9 ms). So an instrument whose 0xDC program RISES is a
+  // per-note fade-in: FF4's resident-effect samples 12 and 14 are rising ramps, and effect 02's audible
+  // attack is exactly that re-arm at each of its three notes (measured on the spcplay oracle: 53% -> 100%
+  // over ~270 ms, repeated per note). The song path emits the program ONCE at the 0xDC command (its
+  // oracle-verified behaviour); a sound effect needs the per-note chain to reproduce the attack, hence the
+  // opt-in. See `SongDecoder::emitVolumeEnvelopeRearm`.
+  bool rearmVolumeEnvelopePerNote = false;
 };
 
 // --- FF4 echo -> PSX reverb (the approximation, and its numbers) ---------------------------------
@@ -438,8 +450,15 @@ using chip::reverbTypeForDelay;
 [[nodiscard]] unsigned psxDecayFieldForGainRate(unsigned gainRate) noexcept;
 
 // Decode the `.spc` snapshot's song and convert it to an FF7 AKAO Sequence the encoder can write.
+//
+// `rom` IS FOR DATA THE SNAPSHOT MAY NOT CARRY. The 0xDC volume-envelope programs live in ROM at the
+// pointer table 0x022214 and the program blob (`pointer + 0x12510`); a real snapshot has the driver's own
+// boot-copied copy at ARAM $1D00/$F900, but a SYNTHESISED image (the sound-effect decoder builds one from
+// the ROM) does not. Pass the ROM and the programs resolve from it; leave it empty and the SPC-path
+// behaviour is unchanged. Only FF4's 0xDC handler reads it.
 [[nodiscard]] base::Result<akseq::codec::akao::Sequence> decodeSpcToFf7(
-    std::span<const std::uint8_t> spcBytes, const SnesConvertOptions& options = {});
+    std::span<const std::uint8_t> spcBytes, const SnesConvertOptions& options = {},
+    std::span<const std::uint8_t> rom = {});
 
 // THE FF4 V1 DRIVER IMAGE TEST for a 64 KiB ARAM image: the 20-byte VCmdExec fingerprint (docs/24
 // section 1.2) AT ITS DOCUMENTED ADDRESS `kDriverPatternAram` ($0C71) — the driver uploads to a

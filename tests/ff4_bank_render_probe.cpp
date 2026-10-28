@@ -7,11 +7,13 @@
 #include "akseq/play/akao_bank.h"
 #include "akseq/play/player.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstdint>
 #include <fstream>
 #include <memory>
+#include <string>
 #include <vector>
 
 #ifndef AKSEQ_FF4_DIR
@@ -232,18 +234,92 @@ int main() {
     }
   }
 
-  // Effect 108, same treatment.
+  // ===========================================================================
+  // SOUND EFFECTS: the model's shape, our render, and its amplitude envelope
+  // ===========================================================================
   const std::vector<std::uint8_t> rom = readAll(AKSEQ_FF4_DIR "/Final Fantasy IV (Japan).sfc");
   const auto* driver = akseq::codec::snes::akaoSnesDriverForRom(rom);
   if (driver != nullptr && driver->decodeRomSoundEffect != nullptr) {
     akseq::codec::snes::SnesImportOptions sfxOptions;
     sfxOptions.reverbType = 7;
     sfxOptions.convertSwellsToExpressionFade = true;
-    // THE EFFECTS WITH $D6, so the pitch bends can be compared against the cartridge: a tonal one
-    // (63, amp $34) is what the f0 tracer can actually read; 108's dive is noise-dominated.
-    for (const int effectIndex : {36, 45, 63, 92, 108}) {
-      auto effect = driver->decodeRomSoundEffect(rom, effectIndex, sfxOptions);
+
+    // (1) THE MODEL'S SHAPE FOR EVERY EFFECT, decode only. The tick count is the duration side of the
+    // "effect 02 is faster than the cartridge" complaint; the fade counts are the "fade-ins are missing"
+    // side. Printed as one machine-readable block so the duration experiment (oracle seconds versus
+    // ticks at the model's tempo) can be done for all 126 effects rather than the one the report names.
+    std::printf("\nSFXSTATS-BEGIN\n");
+    for (const auto& row : driver->listSoundEffects(rom)) {
+      const auto effect = driver->decodeRomSoundEffect(rom, row.index, sfxOptions);
+      if (!effect.ok()) {
+        std::printf("SFXSTATS %d decode-failed\n", row.index);
+        continue;
+      }
+      std::int32_t lastTick = 0;
+      std::size_t events = 0;
+      std::size_t notes = 0;
+      std::size_t tempoEvents = 0;
+      std::size_t fadeEvents = 0;        // 0xA9 ramps
+      std::size_t fadeTowardsLevel = 0;  // 0xA9 ramps whose target expression is non-zero (fade-IN shape)
+      std::size_t expressionEvents = 0;  // 0xA8 sets
+      std::uint16_t tempoPeriod = 0;
+      for (const auto& track : effect.value.tracks) {
+        for (const auto& e : track.events) {
+          ++events;
+          lastTick = std::max(lastTick, e.tick);
+          if (e.category == akseq::codec::akao::Category::Note) ++notes;
+          if (e.opcode == 0xE8) {
+            ++tempoEvents;
+            tempoPeriod = static_cast<std::uint16_t>(e.raw[0] | (e.raw[1] << 8));
+          }
+          if (e.opcode == 0xA8) ++expressionEvents;
+          if (e.opcode == 0xA9) {
+            ++fadeEvents;
+            if (e.raw[1] > 0) ++fadeTowardsLevel;
+          }
+        }
+      }
+      std::printf(
+          "SFXSTATS %d tracks=%zu events=%zu notes=%zu lastTick=%d tempoEvents=%zu period=%u "
+          "fades=%zu fade-in=%zu expression=%zu slides=%zu\n",
+          row.index, effect.value.tracks.size(), events, notes, lastTick, tempoEvents, tempoPeriod,
+          fadeEvents, fadeTowardsLevel, expressionEvents, effect.value.driverPitchSlides.size());
+    }
+    std::printf("SFXSTATS-END\n");
+
+    // (2) THE DECODED EVENTS AND DRIVER SLIDES for the effects under audit, verbatim: the fade-in and
+    // pitch-bend defects are questions about what the decoder produced, so the answer is the event list.
+    for (const int effectIndex : {2, 36, 108}) {
+      const auto effect = driver->decodeRomSoundEffect(rom, effectIndex, sfxOptions);
       if (!effect.ok()) continue;
+      std::printf("\nSFXDUMP-%d-BEGIN\n", effectIndex);
+      for (const std::string& line : effect.value.diagnostics) {
+        std::printf("SFXDUMP-%d-DIAG %s\n", effectIndex, line.c_str());
+      }
+      for (const auto& slide : effect.value.driverPitchSlides) {
+        std::printf("SFXDUMP-%d-SLIDE tick=%d track=%u length=%u base=%u from=%u to=%u\n", effectIndex,
+                    slide.tick, static_cast<unsigned>(slide.track), static_cast<unsigned>(slide.length),
+                    static_cast<unsigned>(slide.base), static_cast<unsigned>(slide.from),
+                    static_cast<unsigned>(slide.to));
+      }
+      for (std::size_t t = 0; t < effect.value.tracks.size(); ++t) {
+        for (const auto& e : effect.value.tracks[t].events) {
+          std::printf("SFXDUMP-%d t=%zu tick=%d op=%02X %-22s raw=%02X %02X %02X operand=%d key=%d\n",
+                      effectIndex, t, e.tick, e.opcode, e.mnemonic, e.raw[0], e.raw[1], e.raw[2],
+                      e.operand, e.key);
+        }
+      }
+      std::printf("SFXDUMP-%d-END\n", effectIndex);
+    }
+
+    // (3) THE RENDER + ITS 50 ms AMPLITUDE ENVELOPE, for every effect the audit compares against the
+    // oracle. The WAV is what spc_f0/spc_f0_compare read; the JSON is what an amplitude check reads.
+    for (const int effectIndex : {2, 36, 45, 63, 92, 108}) {
+      const auto effect = driver->decodeRomSoundEffect(rom, effectIndex, sfxOptions);
+      if (!effect.ok()) {
+        std::printf("sfx %d: decode failed\n", effectIndex);
+        continue;
+      }
       auto sfxBank = akseq::play::buildSnesResidentSfxBankForImport("ff4", rom, &detail);
       akseq::play::PlayerOptions sfxPlayerOptions;
       sfxPlayerOptions.sampleRate = 44100;
@@ -252,12 +328,80 @@ int main() {
       sfxPlayerOptions.snesAdditivePitchSlide = true;
       sfxPlayerOptions.snesPitchModulation = true;
       akseq::play::Player sfxPlayer(effect.value, sfxPlayerOptions);
-      std::vector<std::int16_t> sfxPcm(rate * 2 * 6);
-      sfxPlayer.render(sfxPcm.data(), rate * 6);
+      const std::size_t renderSeconds = 6;
+      std::vector<std::int16_t> sfxPcm(rate * 2 * renderSeconds);
+      sfxPlayer.render(sfxPcm.data(), rate * renderSeconds);
       const std::string sfxPath = "C:/AI_WORK/Akao_Sequencer/scratch/ff4_audit/sfx" +
                                   std::to_string(effectIndex) + "_ours.wav";
       writeWav(sfxPath.c_str(), sfxPcm, 44100);
-      std::printf("wrote %s\n", sfxPath.c_str());
+      std::printf("wrote %s (model totalSeconds %.3f)\n", sfxPath.c_str(), sfxPlayer.totalSeconds());
+
+      // 50 ms non-overlapping RMS windows. Audible length = the end of the last window whose RMS is at
+      // least 1% of the largest window's - the same reduction the oracle side applies, so the two
+      // "seconds" numbers mean the same thing.
+      const std::size_t windowFrames = rate / 20;
+      std::vector<double> windowRms;
+      const std::size_t frames = sfxPcm.size() / 2;
+      for (std::size_t start = 0; start + windowFrames <= frames; start += windowFrames) {
+        double sum = 0.0;
+        for (std::size_t i = 0; i < windowFrames; ++i) {
+          const double l = sfxPcm[(start + i) * 2];
+          const double r = sfxPcm[(start + i) * 2 + 1];
+          sum += (l * l + r * r) * 0.5;
+        }
+        windowRms.push_back(std::sqrt(sum / static_cast<double>(windowFrames)));
+      }
+      double maxWindowRms = 0.0;
+      for (const double value : windowRms) maxWindowRms = std::max(maxWindowRms, value);
+      std::size_t lastAudible = 0;
+      for (std::size_t i = 0; i < windowRms.size(); ++i) {
+        if (windowRms[i] >= 0.01 * maxWindowRms) lastAudible = i + 1;
+      }
+      const double audibleSeconds = static_cast<double>(lastAudible * windowFrames) / rate;
+      const std::string rmsPath = "C:/AI_WORK/Akao_Sequencer/scratch/ff4_audit/sfx" +
+                                  std::to_string(effectIndex) + "_ours_rms.json";
+      {
+        std::ofstream out(rmsPath);
+        out << "{\"effect\":" << effectIndex << ",\"window_ms\":50,\"rate\":44100"
+            << ",\"model_total_seconds\":" << sfxPlayer.totalSeconds()
+            << ",\"audible_seconds\":" << audibleSeconds
+            << ",\"max_window_rms\":" << maxWindowRms << ",\"rms\":[";
+        for (std::size_t i = 0; i < windowRms.size(); ++i) {
+          if (i != 0) out << ",";
+          out << windowRms[i];
+        }
+        out << "]}\n";
+      }
+      std::printf("SFXRMS %d model_total=%.3f audible=%.3f max_window_rms=%.1f rms_json=%s\n",
+                  effectIndex, sfxPlayer.totalSeconds(), audibleSeconds, maxWindowRms,
+                  rmsPath.c_str());
+      // The first six windows, printed: the fade-in shape at a glance.
+      std::printf("SFXRMS-FIRST %d", effectIndex);
+      for (std::size_t i = 0; i < windowRms.size() && i < 8; ++i) {
+        std::printf(" %.1f", windowRms[i]);
+      }
+      std::printf("\n");
+
+      // (4) EFFECTS 36 AND 108: the register each voice actually plays, sampled at 60 Hz for 5 s. A
+      // register trace (not a mix-level f0) is the direct comparison with the cartridge's PITCH writes.
+      if (effectIndex == 36 || effectIndex == 108) {
+        akseq::play::Player pitchPlayer(effect.value, sfxPlayerOptions);
+        const std::size_t chunk = 735;
+        std::vector<std::int16_t> pitchPcm(chunk * 2);
+        std::printf("\nSFX%d-TRAJ-BEGIN\n", effectIndex);
+        for (std::size_t c = 0; c < static_cast<std::size_t>(5 * rate / chunk); ++c) {
+          pitchPlayer.render(pitchPcm.data(), chunk);
+          const double t = static_cast<double>(c * chunk) / rate;
+          for (std::size_t v = 0; v < 8; ++v) {
+            const auto status = pitchPlayer.voiceStatus(v);
+            if (status.level > 64) {
+              std::printf("SFX%d-TRAJ t=%.4f v=%zu pitch=%u level=%u\n", effectIndex, t, v,
+                          pitchPlayer.voicePitch(v), status.level);
+            }
+          }
+        }
+        std::printf("SFX%d-TRAJ-END\n", effectIndex);
+      }
     }
   }
   return 0;
