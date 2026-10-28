@@ -285,6 +285,29 @@ int main() {
       check(firstVoiceRatio > 1.5, "the bend goes UP, as the cartridge's does");
       check(firstVoiceRatio >= 1.80 && firstVoiceRatio <= 2.03,
             "it lands in the cartridge's octave (oracle ratio 1.914, within 6%)");
+
+      // =========================================================================
+      // [D] THE STARTING OCTAVE: the SFX channel's captured cell, not the song default
+      // =========================================================================
+      // The driver's `$15AD` effect start does NOT clear the per-channel octave cell `$02C0+X`; the
+      // reference snapshot's SFX cells are 7/7 ($02DC/$02DE), and 80 of the 126 effect streams play a
+      // REAL note before their first `$DA`. The decoder's song-start default is 6, so every one of those
+      // opening notes used to sound an octave low - the user's "a lot of the FF4 spcs are playing the
+      // wrong pitch or octave". Effect 36's first real note is the hardware's octave-7 key (84); the
+      // pre-fix build's model dump had 72.
+      int firstKey = -1;
+      for (const auto& track : effect.value.tracks) {
+        for (const auto& e : track.events) {
+          if (e.category != akseq::codec::akao::Category::Note) continue;
+          firstKey = e.key;
+          break;
+        }
+        if (firstKey >= 0) break;
+      }
+      std::printf("  effect 36's first real note key: %d (octave %d)\n", firstKey,
+                  firstKey >= 0 ? firstKey / 12 : -1);
+      check(firstKey >= 84 && firstKey < 96,
+            "the opening notes key from the SFX octave cell (7), not the song-start default (6)");
     }
   }
 

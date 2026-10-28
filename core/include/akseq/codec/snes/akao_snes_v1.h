@@ -404,6 +404,14 @@ struct SnesConvertOptions {
   // oracle-verified behaviour); a sound effect needs the per-note chain to reproduce the attack, hence the
   // opt-in. See `SongDecoder::emitVolumeEnvelopeRearm`.
   bool rearmVolumeEnvelopePerNote = false;
+  // THE OCTAVE REGISTER ($02C0+X) THE DECODE STARTS FROM. `kFf4OctaveStart` (6) is the song-start state
+  // every music path uses and is oracle-verified there. A SOUND EFFECT inherits the SFX channel's octave
+  // cell instead: the driver's `$15AD` start does NOT clear `$02C0`, so the value in the reference snapshot
+  // is the start state - measured 7 for both SFX channels ($02DC and $02DE) in every FF4 capture. Only 30
+  // of the 126 effect streams set `$DA` on every voice before its first note, so a decode that starts at 6
+  // plays most effects' opening notes a whole octave low. Only the sound-effect importer changes this;
+  // every song caller keeps 6.
+  int initialOctave = kFf4OctaveStart;
 };
 
 // --- FF4 echo -> PSX reverb (the approximation, and its numbers) ---------------------------------

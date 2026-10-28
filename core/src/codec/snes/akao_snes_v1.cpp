@@ -1658,6 +1658,10 @@ void SongDecoder::walkTrack(int trackIndex, std::uint16_t start, Ff4Track& track
   std::fill(executedTick7_.begin(), executedTick7_.end(), 0);
   std::fill(executedIndex_.begin(), executedIndex_.end(), 0);
 
+  // THE STARTING OCTAVE: 6 for every song path (oracle-verified there), the SFX channel's captured cell
+  // for a sound-effect import (see `SnesConvertOptions::initialOctave`).
+  walk.octave = options_.initialOctave;
+
   // THE VOICE'S GAIN BYTE AS THE SNAPSHOT HOLDS IT (`$02E1+X`, stride 2; `$0C6A` writes the DSP register
   // from it at every key-on). Fight 2 sets `$DD 00` on every track - rate 0 is a HOLD - and its snapshot
   // bytes are A3 A3 A0 A0 AD A0 A0 AD, so starting from the boot rate 17 would decay notes the cartridge

@@ -891,8 +891,73 @@ base::Result<akseq::codec::akao::Sequence> ff4DecodeRomSoundEffect(
   //    of a sound effect (see `SnesConvertOptions::rearmVolumeEnvelopePerNote`).
   akseq::codec::snes::SnesConvertOptions decodeOptions = ff4Options(sfxDecodeOptions(options));
   decodeOptions.rearmVolumeEnvelopePerNote = true;
+  // THE STARTING OCTAVE FOR THE EFFECT TRACKS, from the reference snapshot's own SFX channel cells
+  // ($02C0 + $1C = $02DC and $02C0 + $1E = $02DE; the driver keys notes as cell*12 + class and `$15AD`
+  // never clears the cells). Measured 7/7 in every FF4 capture; the decoder's song-start default is 6,
+  // and since only 30 of the 126 effect streams set `$DA` on every voice, that default plays the opening
+  // notes of most effects a whole octave low - the user's "a lot of the FF4 spcs are playing the wrong
+  // pitch or octave". If the two cells ever disagree the first is used and the mismatch is reported.
+  std::uint8_t sfxOctaveCells[2] = {static_cast<std::uint8_t>(kFf4OctaveStart),
+                                    static_cast<std::uint8_t>(kFf4OctaveStart)};
+  // THE INITIAL SAMPLE ID, from the same reference snapshot (`$02C1 + $1C = $02DD`, `$02C1 + $1E = $02DF`).
+  // `$15AD` does not reset it either, so a voice whose first note precedes its first `$DB` keys with the
+  // captured value; 32 of the 126 effects have such a voice.
+  std::uint8_t sfxSampleCells[2] = {0, 0};
+  {
+    const std::span<const std::uint8_t> base = suppliedSnesExportBase("ff4");
+    constexpr std::size_t kSfxOctaveCellAram = 0x02DC;  // $02C0 + channel byte offsets $1C / $1E
+    constexpr std::size_t kSfxSampleCellAram = 0x02DD;  // $02C1 + the same offsets
+    if (base.size() >= kSpcAramOffset + kSfxOctaveCellAram + 2) {
+      sfxOctaveCells[0] = base[kSpcAramOffset + kSfxOctaveCellAram];
+      sfxOctaveCells[1] = base[kSpcAramOffset + kSfxOctaveCellAram + 2];
+      decodeOptions.initialOctave = sfxOctaveCells[0];
+    }
+    if (base.size() >= kSpcAramOffset + kSfxSampleCellAram + 2) {
+      sfxSampleCells[0] = base[kSpcAramOffset + kSfxSampleCellAram];
+      sfxSampleCells[1] = base[kSpcAramOffset + kSfxSampleCellAram + 2];
+    }
+  }
   base::Result<akseq::codec::akao::Sequence> decoded = decodeSpcToFf7(spc, decodeOptions, clean);
   if (!decoded.ok()) return decoded;
+  // THE INITIAL SAMPLE THE DRIVER WOULD KEY WITH: a voice whose first note comes before its first `$DB`
+  // uses the channel's captured sample cell (the model otherwise plays the player's default program 0,
+  // which on channel 7 is sample 2's slot - the user's "some of them use the wrong tone sample").
+  std::size_t seededSamples = 0;
+  for (std::size_t t = 0; t < decoded.value.tracks.size() && t < 2; ++t) {
+    auto& events = decoded.value.tracks[t].events;
+    bool hasNote = false;
+    bool programBeforeNote = false;
+    for (const auto& e : events) {
+      if (e.category == akseq::codec::akao::Category::Note) {
+        hasNote = true;
+        break;
+      }
+      if (e.opcode == 0xA1) programBeforeNote = true;
+    }
+    const int sampleId = sfxSampleCells[t];
+    if (!hasNote || programBeforeNote || sampleId == 0) continue;
+    // The model's program operand: in replace-bank mode it IS the FF4 sample id; a caller that supplied a
+    // mapping gets the mapped program, exactly as the decoder's own `$DB` handler would produce.
+    int program = sampleId;
+    if (!decodeOptions.replaceSoundbank) {
+      for (const auto& entry : options.instrumentMapping) {
+        if (entry.first == sampleId) {
+          program = entry.second;
+          break;
+        }
+      }
+    }
+    akseq::codec::akao::Event change;
+    change.opcode = 0xA1;
+    change.category = akseq::codec::akao::Category::Control;
+    change.mnemonic = "ProgramChange";
+    change.tick = 0;
+    change.operandBytes = 1;
+    change.raw[0] = static_cast<std::uint8_t>(program & 0xFF);
+    change.operand = program;
+    events.insert(events.begin(), change);
+    ++seededSamples;
+  }
   // ---- `$D6`'s PITCH ENVELOPE, REPRODUCED IN THE DRIVER'S OWN REGISTER SPACE ----------------------
   //
   // WHAT THE DRIVER DOES (read from scratch/ff4_audit/ff4_spc_driver.asm; every step below reproduced
@@ -1135,6 +1200,27 @@ base::Result<akseq::codec::akao::Sequence> ff4DecodeRomSoundEffect(
                   static_cast<unsigned>(aram[0xFF05]), static_cast<unsigned>(aram[0xFF06]),
                   static_cast<unsigned>(aram[0xFF07]));
     decoded.value.diagnostics.push_back(tuning);
+  }
+  {
+    char octave[240];
+    std::snprintf(octave, sizeof octave,
+                  "sound effect %s: the effect tracks start at octave %u, the reference snapshot's SFX "
+                  "channel cells ($02DC/$02DE = %u/%u); the song default is %d and most effect streams do "
+                  "not set $DA before their first note, so a 6 here plays the opening notes an octave low",
+                  sfxTitle(found->index).c_str(), static_cast<unsigned>(decodeOptions.initialOctave),
+                  static_cast<unsigned>(sfxOctaveCells[0]), static_cast<unsigned>(sfxOctaveCells[1]),
+                  kFf4OctaveStart);
+    decoded.value.diagnostics.push_back(octave);
+  }
+  if (seededSamples > 0) {
+    char sample[240];
+    std::snprintf(sample, sizeof sample,
+                  "sound effect %s: %zu voice(s) start on the reference snapshot's SFX sample cell "
+                  "($02DD/$02DF = %u/%u) because their first note precedes any $DB; the model's default "
+                  "program 0 is otherwise what they would key with",
+                  sfxTitle(found->index).c_str(), seededSamples,
+                  static_cast<unsigned>(sfxSampleCells[0]), static_cast<unsigned>(sfxSampleCells[1]));
+    decoded.value.diagnostics.push_back(sample);
   }
   if (!found->verified) {
     decoded.value.diagnostics.push_back("this effect is offered with a caveat: " + found->caveat);
