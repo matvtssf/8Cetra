@@ -157,8 +157,8 @@ int main() {
       levelOptions.bank = songBank;
       akseq::play::Player levelPlayer(songSeq.value, levelOptions);
       levelPlayer.setMutedTracks(~(std::uint64_t{1} << track) & 0xFFu);
-      std::vector<std::int16_t> levelPcm(rate * 2 * 12);
-      levelPlayer.render(levelPcm.data(), rate * 12);
+      std::vector<std::int16_t> levelPcm(rate * 2 * 20);
+      levelPlayer.render(levelPcm.data(), rate * 20);
       double sum = 0.0;
       for (std::size_t i = 0; i < levelPcm.size(); ++i) sum += static_cast<double>(levelPcm[i]) * levelPcm[i];
       const double rms = std::sqrt(sum / static_cast<double>(levelPcm.size()));
