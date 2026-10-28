@@ -1243,7 +1243,12 @@ void TrackEncoder::emitDcGroup(const std::vector<akao::Event>& events, std::size
   const std::size_t at = *index;
   const akao::Event& volume = events[at];
   const akao::Event& expression = events[at + 1u];
-  const int start = static_cast<int>(volume.raw[0]);
+  // THE EFFECTIVE LEVEL: Volume x Expression, the two dimensions the model keeps separate and FF4 has
+  // as one byte. `start` is what the rest of this function compares against the cartridge's programs and
+  // writes into `$F2`, so it must be the product - not the Volume alone, which is 127 on every track and
+  // was why an exported song lost the track's own scaling.
+  const int start = static_cast<int>(
+      (static_cast<int>(volume.raw[0]) * static_cast<int>(expression.raw[0]) + 63) / 127);
   advanceTo(volume.tick);
   std::vector<DcFade> modelFades;
   std::vector<akao::Event> fadeEvents;
@@ -1258,7 +1263,6 @@ void TrackEncoder::emitDcGroup(const std::vector<akao::Event>& events, std::size
     fadeTick += fade.length;
     ++next;
   }
-  (void)expression;
   (void)fadeTick;
   // 1. The base's own $DC at this tick, in stream order: exact recovery for a model that came from this
   //    snapshot. It is used only when its expansion really is what the model carries.
@@ -1936,9 +1940,15 @@ void TrackEncoder::encode(const akao::Track& track) {
       case 0xA3:
       case 0xA8: {
         // The converter's $DC expansion starts with A3 Volume + A8 Expression at one tick with one value.
+        // THE PAIR IS RECOGNISED BY TICK AND OPCODE, NOT BY EQUAL VALUES (2026-10-27). It used to
+        // require `A8 == A3` byte for byte, because the converter always wrote the program's first level
+        // into BOTH. With the 0xDC level now treated as the MULTIPLIER the driver makes it (`$134E`), the
+        // two carry different numbers - Volume 127 and the track's own Expression, e.g. 75 - and the
+        // group was then taken apart: its fade chain was written as ordinary `$F2` fades, which CONSUME
+        // time in the FF4 stream and moved Main Theme track 5 note 26 by 47 ticks. `emitDcGroup` now
+        // combines the two values into the effective level instead.
         if (event.opcode == 0xA3 && index + 1u < events.size() &&
-            events[index + 1u].opcode == 0xA8 && events[index + 1u].tick == event.tick &&
-            events[index + 1u].raw[0] == event.raw[0]) {
+            events[index + 1u].opcode == 0xA8 && events[index + 1u].tick == event.tick) {
           emitDcGroup(events, &index);
         } else {
           advanceTo(event.tick);

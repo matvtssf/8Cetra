@@ -620,6 +620,10 @@ struct TrackWalk {
   // encoder shift that decided it.
   std::vector<std::uint8_t> envelopeProgram;
   bool hasEnvelopeProgram = false;
+  // THE TRACK'S OWN LEVEL when its 0xDC program was read. The driver multiplies the program level into
+  // the voice volume, so every level this model writes is scaled by this - including the per-note restore,
+  // which otherwise writes the raw program level back and undoes the song's own `v*v.50` scaling.
+  int envelopeBase = 127;
   int gainRate = 17;
   std::uint8_t slideLength = 0;
   std::int8_t slideSemitones = 0;
@@ -966,8 +970,12 @@ void SongDecoder::recordNoteEnvelope(TrackWalk& walk, std::int32_t noteTick, int
   akseq::codec::akao::Sequence::DriverExpressionDecay decay;
   decay.tick = noteTick;
   decay.track = static_cast<std::uint8_t>(walk.track != nullptr ? walk.track->index : 0);
-  decay.from = static_cast<std::uint8_t>(startLevel);
-  decay.to = static_cast<std::uint8_t>(target);
+  const auto scaleByTrack = [&walk](int level) {
+    const int base = walk.envelopeBase > 0 ? walk.envelopeBase : 127;
+    return static_cast<int>((base * level + 63) / 127);
+  };
+  decay.from = static_cast<std::uint8_t>(scaleByTrack(startLevel));
+  decay.to = static_cast<std::uint8_t>(scaleByTrack(target));
   decay.length = static_cast<std::uint16_t>(std::clamp(soundingTicks, 1, 255));
   expressionDecays_.push_back(decay);
 }
@@ -1314,9 +1322,21 @@ void SongDecoder::convertCommand(TrackWalk& walk, std::uint8_t opcode,
       // The program's FIRST byte is where the volume jumps to, so it is an instant set rather than a fade
       // from wherever the previous note left the track. Both Volume and Expression are initialized so that
       // fade-ins starting at a non-zero volume (e.g. strings) ramp smoothly from that starting value.
+      // ---- THE PROGRAM'S LEVEL MULTIPLIES THE TRACK'S LEVEL; IT DOES NOT REPLACE IT ------------------
+      //
+      // The driver's stepper multiplies the program's level into the voice's volume (`$134E`). Writing it
+      // as the track's Volume AND Expression overwrote the song's own scaling - the user's "the sequenced
+      // harp echoes are still too loud": The Prelude's three harp tracks carry `v*v.75`, `v*v.50` and
+      // `v*v.25`, and all three came out at full level (measured RMS 1027 : 1025 : 1262 where the score
+      // asks 100 : 50 : 25). So Volume stays at the track's level (127 when the song set none) and only
+      // Expression carries the program's own start level multiplied into it.
+      const int trackLevel = walk.ff7 != nullptr && walk.ff7->volume >= 0 ? walk.ff7->volume : 127;
       const std::uint8_t startLevel = levelToExpression(program.front());
-      push1(0xA3, Category::Control, "Volume", startLevel);
-      push1(0xA8, Category::Control, "Expression", startLevel);
+      const std::uint8_t effective = static_cast<std::uint8_t>(
+          (trackLevel * static_cast<int>(startLevel) + 63) / 127);
+      push1(0xA3, Category::Control, "Volume", 127);
+      push1(0xA8, Category::Control, "Expression", effective);
+      walk.envelopeBase = trackLevel;
       if (walk.ff7 != nullptr) walk.ff7->volume = startLevel;
       tally(folded_, 0xDC,
             "the first level of the envelope program is written as an instant Volume and Expression, "
