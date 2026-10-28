@@ -1,6 +1,6 @@
-# 147 — The sound-effect audio oracle goes whole-set: CT measured effect by effect, the effect player's own echo and the sustain MODE fixed, FF5/FF6 quantified
+# 152 — The sound-effect audio oracle goes whole-set: CT measured effect by effect, the effect player's own echo and the sustain MODE fixed, FF5/FF6 quantified
 
-**Status: measured and fixed (2026-10-28, commits `845aeae` + `61762b4`).** The user's overnight brief:
+**Status: measured and fixed (2026-10-28, commits `845aeae` + `61762b4`, closed by `07bcce1`).** The user's overnight brief:
 *"FF4's sound effects … have been fixed to a point where I think we can take what we learned with FF4 and
 apply it to other SPC drivers (ie: likely pitch wrapping issues or clamping issues causing SFX to sound
 bad)."* The round ran the FF4 play-book (Part A of `scratch/ff4_audit/HANDOFF-GLM.md`) against Chrono

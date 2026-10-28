@@ -419,6 +419,14 @@ The P1 table above. Acceptance:
    is **absent/inert without the flag** (nothing listening, no readiness line, and the process behaves
    identically). The check fails if the flag is ignored, if the server starts without it, or if the
    transport does not move.
+   **The gate isolates itself from the machine's saved preferences.** It constructs the real
+   `MainWindow`, and a user who switched the MCP seam on in Preferences has `mcpActive=1` saved — the
+   window then starts a server *before* the "inert without the flag" assertions, and every
+   `handleRpcForTest` call takes the dispatcher queue path and waits on the GUI thread that is blocked
+   in the call. MEASURED 2026-10-28: that setting (`%APPDATA%\8Cetra\settings.txt`, `mcpActive=1`,
+   `mcpPort=64413`) wedged the gate until its 45 s hard deadline. The test now sets
+   `AKSEQ_SETTINGS_FILE` to a per-process file under `%TEMP%`; `settingsCandidates()` in `ui/shell.cpp`
+   uses that one path for both read and write, so the gate measures the seam rather than the machine.
 2. **`tools\akseq_mcp_probe.ps1` + `tools\akseq_mcp_client.py`** (stdlib only) run the same round trip
    from outside the process and exit non-zero on any failure.
 3. **Cursor correctness**: a check that reads `akseq_cue_log` in two overlapping windows over a live

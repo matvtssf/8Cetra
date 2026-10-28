@@ -1656,7 +1656,12 @@ struct LoopPlan {
         state.tremoloArmed = false;
         return;
       case 0xBB:
-        dropped.bump("an ADSR sustain-mode command: FF5 has no mode command");
+        // THE MODE IS NOT A LOSS ON THIS TARGET. The S-DSP has no mode register: its sustain phase HOLDs at
+        // SR 0 and DECREASEs for SR 1..31, so the $EE command that carries the rate already carries the mode
+        // by the hardware's own law. The model carries 0xBB so the PSX side can apply a mode the SNES bank
+        // rows do not state explicitly; dropping it here changes nothing audible, and it is deliberately NOT
+        // counted as a dropped event (it was, which turned every imported FF5 song's 2-meter-marker loss
+        // tally into 64 and failed the export gate -- measured 2026-10-28).
         return;
       case 0xBC:  // pan-LFO arm (rate, form)
         state.panLfoArmed = true;

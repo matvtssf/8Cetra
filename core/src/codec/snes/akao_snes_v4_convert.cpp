@@ -1053,14 +1053,22 @@ void emitSnesSlotEnvelope(Build& build, std::uint8_t adsr1, std::uint8_t adsr2) 
   build.pushRaw(0xAD, Category::Control, "AdsrAttackRate", {kFf5AttackRateToFf7[adsr1 & 0x0F]});
   build.pushRaw(0xAE, Category::Control, "AdsrDecayRate", {kFf5DecayRateToFf7[(adsr1 >> 4) & 0x07]});
   build.pushRaw(0xAF, Category::Control, "AdsrSustainLevel", {sustainLevel});
-  // THE MODE FOLLOWS THE RATE'S HARDWARE MEANING, not a constant: SR 0 is the one HOLD, SR 1..31 all
-  // DECREASE (the comment below already said so; the constant 6 made a slot whose page holds at SR 0
-  // decay anyway).
-  build.pushRaw(0xBB, Category::Control, "AdsrSustainMode",
-                {sustainRate == 0 ? kFf5SustainModeHold : kFf5SustainModeDecrease});
   build.pushRaw(0xB1, Category::Control, "AdsrSustainRate", {kFf5SustainRateToFf7[sustainRate]});
   build.pushRaw(0xB2, Category::Control, "AdsrReleaseRate", {kFf5ReleaseRateFf7});
   build.pushRaw(0xB7, Category::Control, "AdsrAttackMode", {0});
+  // THE MODE FOLLOWS THE RATE'S HARDWARE MEANING, not a constant: SR 0 is the one HOLD, SR 1..31 all
+  // DECREASE (the comment below already said so; the constant 6 made a slot whose page holds at SR 0
+  // decay anyway).
+  //
+  // THE EVENT ORDER IS PART OF THE BLOCK'S IDENTITY. `ff6SpcEncode`'s `isSlotEnvelopeBlock` recognises this
+  // exact eight-event run (0xAD/0xAE/0xAF/0xB1/0xB2/0xB7/0xBB/0xBF at one tick after a ProgramChange) and
+  // skips it on export, because the base snapshot's own ARAM envelope table is the driver's real source.
+  // The 2026-10-28 sustain-mode fix first emitted 0xBB before 0xB1; that broke the recogniser, so every
+  // imported song's envelope block was written back as song commands and CE/FF6 exports overflowed the
+  // snapshot's track region (measured: `120 Fanfare 1` needed 977 bytes against 926). Mode value and
+  // event order are therefore separate facts: the value is measured, the position is the block's contract.
+  build.pushRaw(0xBB, Category::Control, "AdsrSustainMode",
+                {sustainRate == 0 ? kFf5SustainModeHold : kFf5SustainModeDecrease});
   build.pushRaw(0xBF, Category::Control, "AdsrReleaseMode", {4});
 }
 

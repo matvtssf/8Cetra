@@ -20,6 +20,7 @@
 #include "cakewalk_zoom_widget.h"
 
 #include <QApplication>
+#include <QByteArray>
 #include <QThread>
 #include <QTimer>
 
@@ -27,6 +28,7 @@
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <filesystem>
 #include <string>
 #include <thread>
 
@@ -164,6 +166,16 @@ int main(int argc, char** argv) {
   armHardDeadline();
   QApplication app(argc, argv);
   std::printf("gate_mcp_transport: the in-app MCP seam, in process\n");
+  // THE GATE MUST NOT MEASURE THE MACHINE'S PREFERENCES. This test constructs the REAL MainWindow, and a user
+  // who switched the MCP seam on in Preferences has `mcpActive=1` saved: the window would then start a server
+  // during construction, before the "no server before start()" checks, and every `handleRpcForTest` call would
+  // take the dispatcher queue path and wait on the GUI thread that is blocked in the call -- which is exactly
+  // the 45-second wedge this gate reported. Point the shell at a private settings file (`AKSEQ_SETTINGS_FILE`,
+  // read by settingsCandidates() in shell.cpp) so the gate drives the seam, not the machine's saved switches.
+  const std::filesystem::path gateSettings =
+      std::filesystem::temp_directory_path() /
+      ("8cetra-gate-mcp-" + std::to_string(QCoreApplication::applicationPid()) + ".txt");
+  qputenv("AKSEQ_SETTINGS_FILE", QByteArray::fromStdString(gateSettings.string()));
 
   const char* songPath = (argc > 1) ? argv[1] : "FF7PSF/101 The Prelude.minipsf";
   QString error;

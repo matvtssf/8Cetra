@@ -231,6 +231,19 @@ void wrSection(std::vector<std::uint8_t>& bytes, std::uint16_t section, std::uin
     return &seq.tracks[slot].events[index];
 }
 
+// A FAILED DECODE STILL NEEDS A SEQUENCE THAT OUTLIVES THE USE. Several checks read an event out of
+// a decode result, and they used to write `decoded.ok() ? decoded.value.sequence : Sequence{}` inside
+// the eventAt() call. One side of that conditional is a prvalue, so the operator materialises a COPY
+// and destroys it at the end of the initializer's full-expression -- the returned pointer then pointed
+// into freed memory. It passed by luck and failed intermittently: `$00 is the End event` flipped
+// across runs with the End event's opcode reading as an unrelated 0x57/0xFB, and the freed memory
+// occasionally caught the Earlier fixture too. Both operands here are lvalues, so a reference binds
+// to one of them and nothing is copied.
+[[nodiscard]] const Sequence& sequenceOr(const base::Result<NinSpcSong>& decoded) {
+    static Sequence emptySequence;  // never written; read only when the decode failed
+    return decoded.ok() ? decoded.value.sequence : emptySequence;
+}
+
 [[nodiscard]] std::size_t countMnemonic(const Sequence& seq, std::string_view mnemonic) {
     std::size_t n = 0;
     for (const auto& track : seq.tracks) {
@@ -513,7 +526,7 @@ void runStatusCases(const Fixture& fixture, bool earlier) {
     {
         // Last note of the range (no rate/velocity byte: the next byte is a status byte).
         base::Result<NinSpcSong> decoded = decodeHarness(fixture, {0x18, noteLast, 0x00});
-        const Event* note = eventAt(decoded.ok() ? decoded.value.sequence : Sequence{}, 0, 1);
+        const Event* note = eventAt(sequenceOr(decoded), 0, 1);
         check(note != nullptr && note->opcode == noteLast && note->category == Category::Note &&
                   note->key == 24 + (noteLast - 0x80),
               tag + " note range ends at $" +
@@ -527,7 +540,7 @@ void runStatusCases(const Fixture& fixture, bool earlier) {
     }
     {
         base::Result<NinSpcSong> decoded = decodeHarness(fixture, {0x18, 0x7F, tie, 0x00});
-        const Event* ev = eventAt(decoded.ok() ? decoded.value.sequence : Sequence{}, 0, 1);
+        const Event* ev = eventAt(sequenceOr(decoded), 0, 1);
         check(ev != nullptr && ev->opcode == tie && ev->category == Category::Tie &&
                   ev->deltaTime == 24,
               tag + " $" +
@@ -547,7 +560,7 @@ void runStatusCases(const Fixture& fixture, bool earlier) {
         for (int op = rest; op <= restMax; ++op) {
             base::Result<NinSpcSong> decoded =
                 decodeHarness(fixture, {0x18, 0x7F, static_cast<std::uint8_t>(op), 0x00});
-            const Event* ev = eventAt(decoded.ok() ? decoded.value.sequence : Sequence{}, 0, 1);
+            const Event* ev = eventAt(sequenceOr(decoded), 0, 1);
             const std::string label =
                 tag + " rest $" + [](int v) {
                     char hex[8];
@@ -565,7 +578,7 @@ void runStatusCases(const Fixture& fixture, bool earlier) {
     }
     for (const std::uint8_t perc : {percFirst, percLast}) {
         base::Result<NinSpcSong> decoded = decodeHarness(fixture, {0x18, 0x7F, perc, 0x00});
-        const Event* ev = eventAt(decoded.ok() ? decoded.value.sequence : Sequence{}, 0, 1);
+        const Event* ev = eventAt(sequenceOr(decoded), 0, 1);
         const std::size_t slot = static_cast<std::size_t>(perc - percFirst);
         // THE DRIVER'S PERCUSSION PITCH CLASS (2026-10-25 follow-up): the slot selects the
         // instrument; the pitch is the note path's fixed Y=$A4 (0x24 = 36) plus transposes, and
@@ -589,7 +602,7 @@ void runStatusCases(const Fixture& fixture, bool earlier) {
     }
     {
         base::Result<NinSpcSong> decoded = decodeHarness(fixture, {0x00});
-        const Event* ev = eventAt(decoded.ok() ? decoded.value.sequence : Sequence{}, 0, 0);
+        const Event* ev = eventAt(sequenceOr(decoded), 0, 0);
         check(ev != nullptr && ev->opcode == 0x00 && ev->category == Category::End,
               tag + " $00 is the End event [NinSnesProfile.cpp:107 EVENT_END]");
     }

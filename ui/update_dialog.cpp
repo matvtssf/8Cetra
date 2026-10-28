@@ -22,6 +22,7 @@
 #include <QMouseEvent>
 #include <QProgressBar>
 #include <QPushButton>
+#include <QScrollBar>
 #include <QStackedWidget>
 #include <QTextBrowser>
 #include <QTimer>
@@ -169,7 +170,11 @@ UpdateDialog::UpdateDialog(const Theme& theme, QWidget* parent, UpdateCheckOutco
   setWindowTitle(locText("update.title"));
   setWindowFlags(Qt::Dialog | Qt::FramelessWindowHint);
   setModal(true);
-  setFixedSize(640, 520);
+  // WIDE ENOUGH FOR A CHANGELOG, not just a sentence. The notes area is the release's own changelog (tens of
+  // KB, many headings and bullets); at the old 640x520 it showed about a dozen plain-text lines at a time, which
+  // made "what's new" a scrolling chore instead of an answer. The rest of the dialog is unchanged and still fits
+  // a 1366x768 laptop.
+  setFixedSize(760, 640);
   setStyleSheet(theme.dialogStyleSheet());
   buildLayout();
 
@@ -243,7 +248,7 @@ void UpdateDialog::buildLayout() {
   notes_ = new QTextBrowser(card);
   notes_->setOpenExternalLinks(false);
   notes_->setFrameShape(QFrame::NoFrame);
-  notes_->setMinimumHeight(220);
+  notes_->setMinimumHeight(300);
   notes_->setStyleSheet(QStringLiteral("QTextBrowser { background: %1; color: %2; border: 1px solid %3; "
                                        "border-radius: 2px; padding: 8px; }")
                             .arg(theme_.panelBg.name(), theme_.textPrimary.name(), theme_.border.name()));
@@ -357,7 +362,27 @@ void UpdateDialog::showOfferPage() {
   pages_->setCurrentIndex(0);
   versionLabel_->setText(locText("update.available", {{"version", outcome_.availableVersion},
                                                       {"current", outcome_.currentVersion}}));
-  notes_->setPlainText(outcome_.notes.empty() ? locText("update.notes.empty") : QString::fromUtf8(outcome_.notes.c_str()));
+  // THE RELEASE BODY IS MARKDOWN, AND IT IS THE CHANGELOG. A release is published with
+  // docs/releases/<version>.md as its body (tools/publish_release.ps1 -NotesFile), so the notes are headings,
+  // bold lead-ins and bullets. Rendering them as plain text showed the '#' and '**' markers and turned "what's
+  // new" into raw markup; setMarkdown renders the same document the release page shows. The body is JSON-parsed
+  // and length-capped before it reaches here, and Qt's markdown reader executes nothing, so a hostile feed can
+  // at worst produce ugly notes.
+  if (outcome_.notes.empty()) {
+    notes_->setPlainText(locText("update.notes.empty"));
+  } else {
+    notes_->setMarkdown(QString::fromUtf8(outcome_.notes.c_str()));
+  }
+  // A CAPTURE AID, INERT UNLESS SET: scroll the changelog to its end before the screenshot timer fires. The
+  // offer page otherwise photographs only the first screen, which cannot show that the notes are COMPLETE --
+  // the failure this dialog exists to avoid (a cap cutting the newest entries) looked identical from the top.
+  if (!qEnvironmentVariableIsEmpty("AKSEQ_SHOT_NOTES_END")) {
+    QTimer::singleShot(600, this, [this]() {
+      if (notes_ != nullptr && notes_->verticalScrollBar() != nullptr) {
+        notes_->verticalScrollBar()->setValue(notes_->verticalScrollBar()->maximum());
+      }
+    });
+  }
 }
 
 void UpdateDialog::showProgressPage(const QString& phaseTextValue) {

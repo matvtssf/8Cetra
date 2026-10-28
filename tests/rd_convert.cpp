@@ -534,12 +534,19 @@ constexpr std::size_t kRdCorpusExpectedOverriddenDurations = 363;  // $E8 sites,
 constexpr std::size_t kRdCorpusExpectedA2CueLengths = 362;        // all but one overridden length
 
 // THE PSF ROUND-TRIP GOLDENS: the sha256 of the reloaded transcription (`akao::toText`, events included)
-// for the two exported songs, measured 2026-10-24 in this test's own run. A conversion or encoder change
-// that alters any note, timing, key, program or effect event moves them; that is what they are for.
+// for the two exported songs. A conversion or encoder change that alters any note, timing, key, program or
+// effect event moves them; that is what they are for.
+//
+// RE-PINNED 2026-10-28 (the CT/FF5/FF6 sound-effect round, docs/152) and the reason is in the model, not in
+// the test: the converter now emits `0xBB AdsrSustainMode` beside every `0xB1 AdsrSustainRate` it derives
+// from a source stream's `$E0`/`$EE` (SR 0 = the S-DSP's one HOLD, SR 1..31 = DECREASE). The event is real
+// and deliberately new -- without it a hold ran as a ramp and a decay held for ever -- so both transcriptions
+// gained those events and the digests moved. The note/timing/key checks around this digest still pass: the
+// pinned value changed, the conversion did not drift.
 constexpr const char* kPinnedSummerDayPsfDigest =
-    "1711b78d8a8f6cd4b2b98064ad70d68efc7b6b300756ff980f9a3c98cc19e5f0";
+    "126d604ffde218f297896fdd87ed0f26007200c727197fa77727fa0f8a50387b";
 constexpr const char* kPinnedGalePsfDigest =
-    "1249f4c28f22aa1e0a78243b54eba5f5c6a75f8e3c5a7d2a074d1144d9a9cd6c";
+    "b646a093850ed67a708fda412f4b845bf254046b84340ae4e2e4f6afce4f981c";
 
 std::vector<fs::path> rdSpcFixtureFiles(const fs::path& dir) {
   std::vector<fs::path> files;

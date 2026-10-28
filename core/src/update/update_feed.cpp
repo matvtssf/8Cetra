@@ -247,7 +247,13 @@ bool parseReleaseFeed(std::string_view body, ReleaseInfo* out, std::string* erro
     out->notes.clear();
   }
   // A release body is shown in a dialog; cap it so a pathological feed cannot produce a multi-megabyte UI.
-  constexpr std::size_t kMaxNotesChars = 32u * 1024u;
+  // THE CAP IS THE LARGEST REAL RELEASE BODY, not a guess: a release body is the release's own changelog file
+  // (docs/releases/<version>.md, published by tools/publish_release.ps1 -NotesFile), and 0.8.1's is ~74 KB and
+  // grows with every round. A smaller cap silently cuts the newest half of a changelog -- exactly the text the
+  // dialog exists to show -- which is what the first 32 KB value did. GitHub itself refuses a release body over
+  // 125 000 characters, so 120 KiB is the largest body a real feed can carry and still leaves headroom below
+  // that limit; a feed that reaches this cap did not come from a release.
+  constexpr std::size_t kMaxNotesChars = 120u * 1024u;
   if (out->notes.size() > kMaxNotesChars) {
     out->notes.resize(kMaxNotesChars);
     out->notes += "\n[...]";

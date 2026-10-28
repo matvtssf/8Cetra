@@ -15,6 +15,13 @@ window through the **normal close path** (an unsaved song gets its save prompt, 
 folder to a tiny swapper copy of the executable, and quits. The swapper replaces the folder and starts the new
 build.
 
+**The notes are the changelog.** `tools/publish_release.ps1 -NotesFile docs/releases/<version>.md` publishes that
+file as the GitHub release body, the feed parser keeps it in `ReleaseInfo::notes`, and the offer dialog renders it
+as **markdown** (`QTextBrowser::setMarkdown`): headings, bold lead-ins and bullets, the same document the release
+page shows. The parser caps the body at 120 KB so a hostile feed cannot produce a multi-megabyte UI; real release
+files here are tens of KB (0.8.1's is ~74 KB), GitHub refuses a release body over 125 000 characters, and that
+is the only reason the number exists.
+
 There is also `Help → Check for Updates...`, which asks immediately, reports failures, says "up to date" when it
 is, and deliberately ignores a skipped version (the user asked, so they get the answer).
 
@@ -139,6 +146,9 @@ section.
   must exit 0 (a newer version is available).
 * `update_feed_cli_bad` — the same against a truncated fixture must exit non-zero (`WILL_FAIL`), so a broken feed
   cannot be mistaken for "up to date".
+* `--shot-dialog update --update-source <feed.json>` photographs the offer dialog with the feed's real notes —
+  the changelog-in-the-modal surface, whose layout and markdown rendering a DOM/string check cannot judge. The
+  feed may be the static form, so this needs neither a public release nor a network.
 
 Manual/end-to-end checks worth repeating after a change to the swap: run the app from a copy of `dist\8Cetra`,
 point `--update-source` at a feed whose `zip_url` is a **local** copy of a newer package, accept the dialog, and

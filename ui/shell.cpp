@@ -15,6 +15,7 @@
 #include "song_list_dialog.h"
 #include "transport_button.h"
 #include "update_flow.h"
+#include "update_dialog.h"  // the update offer dialog, photographed by --shot-dialog update
 #include "snap_pane.h"
 #include "akseq/edit/modulation.h"
 #include "modulation_dialog.h"
@@ -23,6 +24,7 @@
 #include "tracker_view.h"
 
 #include "akseq/base/error.h"
+#include "akseq/base/debug_env.h"  // AKSEQ_SETTINGS_FILE: a headless gate must not read the user's preferences
 #include "akseq/chip/spu_reverb.h"
 #include "akseq/config/driver.h"
 #include "akseq/driver/psf_writer.h"
@@ -36,6 +38,8 @@
 #include "akseq/edit/loop_regions.h"
 #include "akseq/edit/song_edit.h"
 #include "akseq/loc/loc.h"
+#include "akseq/update/http_client.h"   // --shot-dialog update reads --update-source through the shipped client
+#include "akseq/update/update_feed.h"  // ...and parses it with the shipped parser, so the photo is the real data
 #include "akseq/codec/akao/akao_ff8_import.h"  // the FF8 (VERSION_3_1) input driver
 #include "akseq/codec/akao/akao_ff9_import.h"  // the FF9 (VERSION_3_2) input driver
 #include "akseq/codec/psx/sntp_import.h"       // the TOSE "SNTp" input driver (FF6 PSX, CT PSX)
@@ -217,6 +221,15 @@ namespace {
 // being read. The last two candidates are the Win32 shell's own fallbacks — beside its executable
 // and in the working directory — because that is where a portable run leaves the file.
 std::vector<std::filesystem::path> settingsCandidates() {
+  // A RUN THAT MUST NOT DEPEND ON THE USER'S PREFERENCES CAN NAME ITS OWN SETTINGS FILE. This exists for the
+  // in-process MCP gate (`tests/gate_mcp_transport.cpp`): on a machine whose owner switched the MCP seam on in
+  // Preferences, the real `MainWindow` starts a server during construction -- before the gate's first "no
+  // server before start()" assertion -- and every `handleRpcForTest` call then takes the dispatcher queue path
+  // and blocks the GUI thread it is called from, until the job deadline expires. The gate points this variable
+  // at a private temp file, so what it measures is the seam and not the machine. Read AND write use the named
+  // file, exactly as they use the first candidate below; unset, the list is the product's own.
+  const std::string settingsOverride = akseq::base::debugEnvValue("AKSEQ_SETTINGS_FILE");
+  if (!settingsOverride.empty()) return {std::filesystem::path(settingsOverride)};
   std::vector<std::filesystem::path> out;
   // `_dupenv_s` rather than `getenv`: MSVC deprecates the latter (C4996) and it is a real hazard, not a
   // style preference — the returned pointer is into a buffer another thread could invalidate via
@@ -14329,6 +14342,35 @@ QWidget* MainWindow::dialogForCheck(const QString& which) {
   // it back for the caller to show.
   if (which == QLatin1String("unsaved")) {
     return new UnsavedChangesDialog(theme_, this);
+  }
+  // THE UPDATE OFFER MODAL, WITH ITS REAL CHANGELOG. The offer page's text is the release body, and this project
+  // publishes the body as the release's own `docs/releases/<version>.md` — so a photograph of this dialog is the
+  // only way to check the changelog reaches the user legibly (headings, not `##`, and not cut off). The feed is
+  // read through `--update-source` (a local JSON file works, so no public release or network is needed) and
+  // parsed by the same parser the updater uses: what is photographed is the shipped path's own data.
+  if (which == QLatin1String("update")) {
+    UpdateCheckOutcome outcome;
+    outcome.kind = UpdateCheckOutcome::Kind::Available;
+    outcome.userInitiated = true;
+    outcome.currentVersion = akseq::update::currentVersion().display();
+    std::string body;
+    std::string error;
+    if (!updateSourceOverride_.empty() &&
+        akseq::update::fetchText(updateSourceOverride_, akseq::update::kMaxFeedBytes, &body, &error) ==
+            akseq::update::HttpOutcome::Ok) {
+      akseq::update::ReleaseInfo release;
+      std::string feedError;
+      if (akseq::update::parseReleaseFeed(body, &release, &feedError)) {
+        outcome.availableVersion = release.version.display();
+        outcome.notes = release.notes;
+        outcome.pageUrl = release.pageUrl;
+        outcome.feedBody = body;
+      }
+    }
+    // No feed means nothing to show; returning null makes main.cpp print UNKNOWN NAME rather than photograph an
+    // empty modal, which would be evidence about nothing.
+    if (outcome.feedBody.empty()) return nullptr;
+    return new UpdateDialog(theme_, this, std::move(outcome));
   }
   // THE SCORE'S EFFECT INSPECTOR (docs/149): the same dialog a chip click opens, built from the first effect
   // annotation on the page. It exists as a capture seam because a modal that is only reachable by clicking a
