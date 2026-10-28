@@ -502,6 +502,48 @@ int main() {
           }
         }
       }
+      // (8) THE CLAMP CENSUS. How many notes of how many effects the OLD constant 0x3FFF wrap threshold
+      // moved: the old value is this model's step formula (0x1000 * 2^(semitones/12) * 32000/44100) masked
+      // at the constant, the new value is `pitchFor`'s row-rate ceiling. Notes where the two differ are
+      // notes that used to bottom out and now play the pitch the cartridge plays.
+      if (bankForAll != nullptr) {
+        std::printf("CLAMPCENSUS begin\n");
+        std::size_t affectedEffects = 0;
+        std::size_t affectedNotes = 0;
+        std::size_t totalNotes = 0;
+        for (const auto& row : allEffects) {
+          const auto effect = driver->decodeRomSoundEffect(rom, row.index, sfxOptions);
+          if (!effect.ok()) continue;
+          std::size_t wrapped = 0;
+          for (const auto& track : effect.value.tracks) {
+            int program = 0;
+            for (const auto& e : track.events) {
+              if (e.opcode == 0xA1) {
+                program = e.operand;
+                continue;
+              }
+              if (e.category != akseq::codec::akao::Category::Note) continue;
+              const std::size_t articulation = bankForAll->articulationForProgram(program);
+              const auto& art = bankForAll->articulations[articulation];
+              const double semitones =
+                  static_cast<double>(e.key - art.unityKey) + art.fineTuneCents / 100.0;
+              const long oldValue =
+                  std::lround(4096.0 * std::pow(2.0, semitones / 12.0));  // kPitchUnity * ratio at 44100
+              const long oldRegister = oldValue >= 0x4000 ? (oldValue & 0x3FFF) : oldValue;
+              const std::uint16_t newRegister = bankForAll->pitchFor(e.key, articulation, 44100, true);
+              ++totalNotes;
+              if (oldRegister != static_cast<long>(newRegister)) ++wrapped;
+            }
+          }
+          if (wrapped != 0) {
+            ++affectedEffects;
+            affectedNotes += wrapped;
+            std::printf("CLAMPCENSUS effect=%d notes=%zu\n", row.index, wrapped);
+          }
+        }
+        std::printf("CLAMPCENSUS effects=%zu notes=%zu of %zu total\n", affectedEffects, affectedNotes,
+                    totalNotes);
+      }
     }
   }
   return 0;
