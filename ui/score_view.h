@@ -64,12 +64,9 @@ class ScoreView : public QWidget {
   // Print the score's sheets: an in-app print preview first, then the printer from the preview's toolbar.
   void printPage();
   // Render the score's sheets to a PDF without any dialog (the `--score-print-pdf` seam): the print path the
-  // preview and the printer share, made measurable. "score PDF: ..." line; FAILED when print support is
-  // missing or the render failed.
+  // printer uses, made measurable. "score PDF: ..." line; FAILED when print support is missing or the render
+  // failed.
   [[nodiscard]] std::string printPdfForCheck(const QString& path);
-  // The print preview dialog itself, built for a capture (`--shot-dialog scoreprint`): the same dialog the
-  // Print button opens. Returns null when print support is missing.
-  [[nodiscard]] QWidget* makePrintPreviewForCheck(QWidget* parent);
   // The effect inspector, built for a capture (`--shot-dialog score-inspector`). Returns null when the page
   // has no effect annotation to inspect. The caller shows it; the dialog is the one a chip click opens.
   [[nodiscard]] QWidget* makeInspectorForCheck(QWidget* parent) const;

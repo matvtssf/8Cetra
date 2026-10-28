@@ -2389,12 +2389,11 @@ score.zoom.in = Zoom in
 score.zoom.fit = Reset zoom
 #. The divider between two printed sheets: the number of the sheet after the break, and how many there are.
 score.page.indicator = Page {page} of {pages}
-#. The Score header bar's print button: the score's 8.5 x 11 sheets go through the system print dialog.
+#. The Score header bar's print button: the score is baked to a PDF and opened in the system's PDF viewer,
+#. which has the real page preview and prints through the Windows 11 dialog.
 score.print = Print
-score.print.hint = Print the score pages
+score.print.hint = Bake the score to a PDF and open it for preview and printing
 score.print.unavailable = This build has no print support (Qt PrintSupport was not found).
-#. The in-app print preview the Score view's Print button opens before any printer dialog.
-score.print.preview = Print preview
 #. The direction words a score mark uses, and the effect strip's short chips.
 score.text.vib = vib.
 score.text.trem = trem.

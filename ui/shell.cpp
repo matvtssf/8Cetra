@@ -14396,11 +14396,6 @@ QWidget* MainWindow::dialogForCheck(const QString& which) {
   if (which == QLatin1String("unsaved")) {
     return new UnsavedChangesDialog(theme_, this);
   }
-  // THE SCORE VIEW'S PRINT PREVIEW (2026-10-28, after the owner asked for it: "Get the print preview
-  // working please"). Constructed, not exec()d, so the capture timer can photograph it with its pages drawn.
-  if (which == QLatin1String("scoreprint")) {
-    return score_ == nullptr ? nullptr : score_->makePrintPreviewForCheck(this);
-  }
   // THE UPDATE OFFER MODAL, WITH ITS REAL CHANGELOG. The offer page's text is the release body, and this project
   // publishes the body as the release's own `docs/releases/<version>.md` — so a photograph of this dialog is the
   // only way to check the changelog reaches the user legibly (headings, not `##`, and not cut off). The feed is
