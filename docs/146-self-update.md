@@ -178,6 +178,19 @@ ANONYMOUSLY VISIBLE`, and the in-app automatic check stays dormant until the rep
 path itself is verified with `--update-source` (and the packaged `release.json` reads the public
 latest-release URL).
 
+**Done for 0.8.2 (2026-10-28).** Steps 1-4 ran from
+`tools/publish_release.ps1 -NotesFile docs/releases/0.8.2.md`: tag `v0.8.2` = `86ecd3f`, release
+<https://github.com/matvtssf/8Cetra/releases/tag/v0.8.2>, assets the zip (sha256
+`7d8eddc30ba008cb78e17ff0e5017649cff59e3f679a2c08a9d64c6e2a9bcc95`), its `.sha256` and `files.json`, the
+release body `docs/releases/0.8.2.md`. Step 5 remains **not done** (the repository is still private), so the
+script again printed `NOT ANONYMOUSLY VISIBLE` and the in-app automatic check stays dormant.
+
+**Done for 0.8.3 (2026-10-28, same day).** Steps 1-4 ran from
+`tools/publish_release.ps1 -NotesFile docs/releases/0.8.3.md`; the facts are in the follow-up section below.
+0.8.2 and 0.8.3 were published within the same session: 0.8.2's Score print shipped with a page sized from the
+window instead of real paper and with no preview, and the owner's first printed test PDF found it, so 0.8.3
+replaced it the same day (see `docs/releases/0.8.3.md` for what was wrong and what changed).
+
 ## 9. Verification record — the first real end-to-end update (2026-10-25)
 
 The updater was proved on a real pair of builds, not just unit tests: **0.8.2 updated itself in place to 0.8.3**
