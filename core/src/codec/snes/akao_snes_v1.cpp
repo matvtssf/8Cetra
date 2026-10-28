@@ -1400,13 +1400,22 @@ void SongDecoder::convertCommand(TrackWalk& walk, std::uint8_t opcode,
       // `v*v.25`, and all three came out at full level (measured RMS 1027 : 1025 : 1262 where the score
       // asks 100 : 50 : 25). So Volume stays at the track's level (127 when the song set none) and only
       // Expression carries the program's own start level multiplied into it.
-      const int trackLevel = walk.ff7 != nullptr && walk.ff7->volume >= 0 ? walk.ff7->volume : 127;
+      // THE SOUND-EFFECT PATH KEEPS THE DIMENSIONS APART: `$F2` owns the channel volume (`0xA3`, see its
+      // handler) and this program owns the expression, so the program's own levels are the expression with
+      // no channel-volume scaling folded in - the Player multiplies the two, as the chip does. The song
+      // path keeps its calibrated fold (see the comment above).
+      const int trackLevel = options_.voiceSustainHolds
+                                 ? 127
+                                 : (walk.ff7 != nullptr && walk.ff7->volume >= 0 ? walk.ff7->volume : 127);
       const std::uint8_t startLevel = levelToExpression(program.front());
       const std::uint8_t effective = static_cast<std::uint8_t>(
           (trackLevel * static_cast<int>(startLevel) + 63) / 127);
-      push1(0xA3, Category::Control, "Volume", 127);
+      // The song path folds the program level into Expression and pins Volume to 127; a sound effect keeps
+      // Volume for the $F2 channel volume (its handler), so writing 127 here would overwrite a running
+      // volume fade - measured on effect 98, whose channel volume fades 0 -> 127 over its first 1.8 s.
+      if (!options_.voiceSustainHolds) push1(0xA3, Category::Control, "Volume", 127);
       walk.envelopeBase = trackLevel;
-      if (walk.ff7 != nullptr) walk.ff7->volume = startLevel;
+      if (walk.ff7 != nullptr && !options_.voiceSustainHolds) walk.ff7->volume = startLevel;
       tally(folded_, 0xDC,
             "the first level of the envelope program is written as an instant Volume and Expression, "
             "and the rest as ExpressionFades (the program itself is not a PSX envelope register)");
@@ -1589,6 +1598,39 @@ void SongDecoder::convertCommand(TrackWalk& walk, std::uint8_t opcode,
     case 0xF2: {
       const int fade = args[0] | (args[1] << 8);
       const int volume = (args[2] >> 1) & 0x7F;  // the reference decoder's own conversion
+      if (options_.voiceSustainHolds) {
+        // ============ THE SOUND-EFFECT PATH PUTS THE CHANNEL VOLUME ON THE VOLUME DIMENSION ============
+        //
+        // On the hardware the $F2 channel volume and the 0xDC note-envelope program are INDEPENDENT
+        // MULTIPLIERS. The model has one Expression dimension for the note envelope (the per-note re-arm
+        // chain needs it to be absolute), so a channel-volume fade written as `0xA9` overwrites that chain
+        // at every note: measured on effect 98, whose fixture rises smoothly from silence over ~2 s, our
+        // render jumped to 53% at its first note and sat there because the 0xDC re-arm reset the fade at
+        // every note. Sending the channel volume as `0xA3 Volume` makes the Player multiply the two
+        // dimensions exactly as the chip does. The fade is written as a run of instant Volume steps
+        // because AKAO has no volume-fade opcode; that is playback-only model data - a sound effect's
+        // model is never encoded (its exported .spc is written from the raw streams), so the encoder's
+        // "future-tick events all encode at tick 0" limitation recorded below does not apply here.
+        const int start = walk.ff7 != nullptr && walk.ff7->volume >= 0 ? walk.ff7->volume : 0;
+        if (walk.ff7 != nullptr) walk.ff7->volume = volume;
+        if (fade == 0) {
+          const std::array<std::uint8_t, 1> raw{static_cast<std::uint8_t>(volume)};
+          pushFf7(walk, 0xA3, Category::Control, "Volume", tick, raw);
+        } else {
+          const int steps = std::clamp(fade / 4, 2, 64);
+          for (int step = 0; step <= steps; ++step) {
+            const int value = start + (volume - start) * step / steps;
+            const std::array<std::uint8_t, 1> raw{
+                static_cast<std::uint8_t>(std::clamp(value, 0, 127))};
+            const std::int64_t at = tick + static_cast<std::int64_t>(fade) * step / steps;
+            pushFf7(walk, 0xA3, Category::Control, "Volume", at, raw);
+          }
+        }
+        tally(folded_, 0xF2,
+              "a sound effect's $F2 channel volume is carried on the Volume dimension, so it multiplies "
+              "the 0xDC note envelope instead of overwriting it");
+        break;
+      }
       // ============ FF4'S PER-TRACK VOLUME LIVES ON THE EXPRESSION DIMENSION, AND THAT IS THE FIX ============
       //
       // MEASURED (docs/27 section 7). The user: "it seems like the volume fades are going the wrong

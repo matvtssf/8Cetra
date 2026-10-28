@@ -333,6 +333,33 @@ int main() {
     }
   }
 
+  // ===========================================================================
+  // [F] EFFECT 98: THE CHANNEL-VOLUME FADE IS AUDIBLE (Volume x Expression, not one dimension)
+  // ===========================================================================
+  // On the chip the $F2 channel volume and the 0xDC note-envelope program are INDEPENDENT multipliers.
+  // Model them on one dimension and the note re-arm overwrites the fade at every note: MEASURED on effect
+  // 98, whose fixture climbs out of silence over its first two seconds, the render jumped to full volume at
+  // its first audible note (level 93% of its peak 1.5 s in). With the channel volume on the Volume
+  // dimension (and the cue build walking events in tick order, because the volume fade is a run of instant
+  // steps at future ticks) the same measurement is 45% - a fade in progress - against the fixture's 33%.
+  std::printf("=== [F] effect 98 channel-volume fade (oracle: 33%% of peak at 1.5 s) ===\n");
+  {
+    const auto effect = driver->decodeRomSoundEffect(rom, 98, options);
+    check(effect.ok(), "effect 98 decodes");
+    if (effect.ok()) {
+      const std::vector<std::int16_t> pcm = renderEffect(effect.value, bank, 7.0);
+      const std::vector<double> windows = rmsWindows(pcm, 50.0);
+      double peak = 0.0;
+      for (const double value : windows) peak = std::max(peak, value);
+      const std::size_t at1500 = 1500 / 50;
+      const double level = peak > 0.0 && at1500 < windows.size() ? windows[at1500] / peak : 0.0;
+      std::printf("  level 1.5 s in: %.2f of peak (peak %.0f)\n", level, peak);
+      check(level >= 0.15 && level <= 0.65,
+            "effect 98's $F2 channel-volume fade is in progress at 1.5 s (the two envelope dimensions "
+            "multiply; the pre-fix render was already at 93%)");
+    }
+  }
+
   std::printf("\nchecks: %d passed, %d failed\n", g_passed, g_failed);
   if (g_failed != 0) {
     std::printf("ff4_sfx_oracle: FAILED\n");

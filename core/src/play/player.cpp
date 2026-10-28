@@ -815,12 +815,30 @@ Player::Player(const Sequence& sequence, const PlayerOptions& options) {
 
   // The cue build reads the EXPANDED timeline, so the extra loop passes get their cues too.
   for (std::size_t t = 0; t < trackCount; ++t) {
+    // THE EVENT LIST IS NOT ALWAYS IN TICK ORDER. The FF4 sound-effect decoder writes a `$F2` channel
+    // volume fade as a run of instant `0xA3 Volume` steps at FUTURE ticks (the model has one Expression
+    // dimension and the note envelope needs it, so the channel volume - an independent multiplier on the
+    // chip - lives on Volume; see the decoder's 0xF2 handler). Those steps are appended where the fade
+    // command stands, i.e. BEFORE the stream events that follow it, and the cue build tracks controller
+    // STATE while it walks: in list order every note after a fade run was built against the run's FINAL
+    // volume - measured on effect 98, whose 0 -> 127 fade made its first note full volume and the
+    // fixture's two-second crescendo inaudible. The build therefore walks in TICK order. Songs are
+    // already tick-ordered, so the check short-circuits and they are byte-for-byte unchanged.
+    const std::vector<Event>& trackEvents = expandedEvents(t);
+    std::vector<Event> tickOrdered;
+    if (!std::is_sorted(trackEvents.begin(), trackEvents.end(),
+                        [](const Event& a, const Event& b) { return a.tick < b.tick; })) {
+      tickOrdered = trackEvents;
+      std::stable_sort(tickOrdered.begin(), tickOrdered.end(),
+                       [](const Event& a, const Event& b) { return a.tick < b.tick; });
+    }
+    const std::vector<Event>& eventsForCues = tickOrdered.empty() ? trackEvents : tickOrdered;
     // THE IMMEDIATELY PRECEDING EVENT, for per-note articulation attachment (Cue::art below): a
     // NoteOn takes the program of a `0xA1`/`0xF2` that comes right before it at the same tick.
     // Tracked by hand because the body uses `continue` for the slur/portamento state opcodes, so
     // an end-of-body assignment would miss events.
     const Event* previousEvent = nullptr;
-    for (const Event& e : expandedEvents(t)) {
+    for (const Event& e : eventsForCues) {
       const Event* const previous = previousEvent;
       previousEvent = &e;
       const auto track = static_cast<std::uint8_t>(t);
