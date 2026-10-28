@@ -239,9 +239,11 @@ int main() {
     akseq::codec::snes::SnesImportOptions sfxOptions;
     sfxOptions.reverbType = 7;
     sfxOptions.convertSwellsToExpressionFade = true;
-    auto effect = driver->decodeRomSoundEffect(rom, 108, sfxOptions);
-    if (effect.ok()) {
-      // The effect's own bank: the resident boot rows.
+    // THE EFFECTS WITH $D6, so the pitch bends can be compared against the cartridge: a tonal one
+    // (63, amp $34) is what the f0 tracer can actually read; 108's dive is noise-dominated.
+    for (const int effectIndex : {36, 45, 63, 92, 108}) {
+      auto effect = driver->decodeRomSoundEffect(rom, effectIndex, sfxOptions);
+      if (!effect.ok()) continue;
       auto sfxBank = akseq::play::buildSnesResidentSfxBankForImport("ff4", rom, &detail);
       akseq::play::PlayerOptions sfxPlayerOptions;
       sfxPlayerOptions.sampleRate = 44100;
@@ -252,8 +254,10 @@ int main() {
       akseq::play::Player sfxPlayer(effect.value, sfxPlayerOptions);
       std::vector<std::int16_t> sfxPcm(rate * 2 * 6);
       sfxPlayer.render(sfxPcm.data(), rate * 6);
-      writeWav("C:/AI_WORK/Akao_Sequencer/scratch/ff4_audit/sfx108_bank.wav", sfxPcm, 44100);
-      std::printf("wrote scratch/ff4_audit/sfx108_bank.wav (6 s)\n");
+      const std::string sfxPath = "C:/AI_WORK/Akao_Sequencer/scratch/ff4_audit/sfx" +
+                                  std::to_string(effectIndex) + "_ours.wav";
+      writeWav(sfxPath.c_str(), sfxPcm, 44100);
+      std::printf("wrote %s\n", sfxPath.c_str());
     }
   }
   return 0;
