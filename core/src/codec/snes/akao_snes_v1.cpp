@@ -987,10 +987,17 @@ void SongDecoder::recordNoteEnvelope(TrackWalk& walk, std::int32_t noteTick, int
   const double tauSeconds = decayMs / 1000.0 / std::log(1000.0);
   const double span = static_cast<double>(std::clamp(decaySpan, 1, 255));
   const double endLevel = static_cast<double>(startLevel) * std::exp(-(span * secondsPerTick) / tauSeconds);
-  const int target = snapToProgramLevel(static_cast<int>(std::llround(endLevel)));
+  // THE END LEVEL. A song's decay target snaps to a level the driver's programs actually contain, because a
+  // decay that lands between two program steps would be a number the cartridge never wrote. A SOUND EFFECT's
+  // post-program decay is a continuous exponential, not a program step, so it may go all the way to 1: the
+  // snap made effect 108's long dive stop at 8/127 = 6.3% of full amplitude (the lowest level any program
+  // contains), which stays above the 1% audibility line and kept the tail audible to the note's end - the
+  // fixture goes quiet ~0.55 s earlier. Measured on 108: the recorded target was 8; the exponential asks 2.
+  const int target = effectsPath ? std::max(1, static_cast<int>(std::llround(endLevel)))
+                                 : snapToProgramLevel(static_cast<int>(std::llround(endLevel)));
   // BELOW ONE EXPRESSION STEP OF DROOP (or unrepresentable): a hold, and the model says so by recording
   // nothing - exactly the "no decay" answer a rate-0 hold gets above.
-  if (target <= 0 || target >= startLevel) return;
+  if (target >= startLevel) return;
   akseq::codec::akao::Sequence::DriverExpressionDecay decay;
   decay.tick = noteTick + programSteps;
   decay.track = static_cast<std::uint8_t>(walk.track != nullptr ? walk.track->index : 0);

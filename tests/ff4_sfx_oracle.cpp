@@ -112,6 +112,51 @@ double audibleSeconds(const std::vector<double>& windows, double windowMs) {
   return static_cast<double>(last) * windowMs / 1000.0;
 }
 
+// The fundamental of the first sound, by a direct DFT scan (the test has no FFT dependency). Used for the
+// absolute-octave check: the fixture's effect 80 plays its first note at ~1480 Hz, and the pre-fix octave
+// bug played it an octave down (740 Hz) - the "note bottoming out" the user reported on the OLD build.
+// A DFT scan is used rather than autocorrelation because integer-lag autocorrelation reports a multiple of
+// the period for a non-integer period (measured: 723 Hz for a 1447 Hz note, which looked like an octave
+// error that was not there).
+double firstNoteFrequency(const std::vector<std::int16_t>& pcm, double windowMs = 60.0) {
+  const std::size_t frames = pcm.size() / 2;
+  const std::size_t window = static_cast<std::size_t>(kRate * windowMs / 1000.0);
+  if (frames < window * 2) return 0.0;
+  // Skip leading silence: pick the first 10 ms window whose RMS is at least 10% of the loudest window.
+  const std::vector<double> windows = rmsWindows(pcm, 10.0);
+  const double peak = windows.empty() ? 0.0 : *std::max_element(windows.begin(), windows.end());
+  std::size_t first = 0;
+  while (first < windows.size() && windows[first] < 0.1 * peak) ++first;
+  const std::size_t tenMs = static_cast<std::size_t>(kRate / 100.0);
+  const std::size_t start = std::min(first * tenMs, frames > window ? frames - window : 0);
+  std::vector<double> mono(window);
+  double mean = 0.0;
+  for (std::size_t i = 0; i < window; ++i) {
+    mono[i] = 0.5 * (pcm[(start + i) * 2] + pcm[(start + i) * 2 + 1]);
+    mean += mono[i];
+  }
+  mean /= static_cast<double>(window);
+  for (double& value : mono) value -= mean;
+  double bestMagnitude = 0.0;
+  double bestFrequency = 0.0;
+  for (double frequency = 100.0; frequency <= 3000.0; frequency += 5.0) {
+    const double omega = 2.0 * 3.14159265358979323846 * frequency / static_cast<double>(kRate);
+    double real = 0.0;
+    double imaginary = 0.0;
+    for (std::size_t i = 0; i < window; ++i) {
+      const double phase = omega * static_cast<double>(i);
+      real += mono[i] * std::cos(phase);
+      imaginary -= mono[i] * std::sin(phase);
+    }
+    const double magnitude = real * real + imaginary * imaginary;
+    if (magnitude > bestMagnitude) {
+      bestMagnitude = magnitude;
+      bestFrequency = frequency;
+    }
+  }
+  return bestFrequency;
+}
+
 struct VoiceSample {
   double seconds = 0.0;
   std::uint16_t pitch = 0;
@@ -357,6 +402,40 @@ int main() {
       check(level >= 0.15 && level <= 0.65,
             "effect 98's $F2 channel-volume fade is in progress at 1.5 s (the two envelope dimensions "
             "multiply; the pre-fix render was already at 93%)");
+    }
+  }
+
+  // ===========================================================================
+  // [G] EFFECT 80 (the app's "Sound Effect 50"): ABSOLUTE PITCH, NOT AN OCTAVE DOWN
+  // ===========================================================================
+  // The fixture's first note measures 1480 Hz (`ff4_sfx_080.spc`, solo channel 7: 1480.09 Hz at 40 ms).
+  // The user reported this row as a note "bottoming out" on a build whose effects started at octave 6: the
+  // same note then played 740 Hz, an octave low - the pre-fix octave-cell defect, which affected 80 of the
+  // 126 streams. The check pins the CURRENT pitch to the fixture's octave (no clamp, no overflow).
+  std::printf("=== [G] effect 80 pitch (fixture first note: 1480 Hz) ===\n");
+  {
+    const auto effect = driver->decodeRomSoundEffect(rom, 80, options);
+    check(effect.ok(), "effect 80 decodes");
+    if (effect.ok()) {
+      // THE MODEL's own key first: the pre-fix octave defect is visible there (key 78 instead of 90), and a
+      // model check cannot be fooled by a harmonic-dominated spectrum.
+      int firstKey = -1;
+      for (const auto& track : effect.value.tracks) {
+        for (const auto& event : track.events) {
+          if (event.category != akseq::codec::akao::Category::Note) continue;
+          firstKey = event.key;
+          break;
+        }
+        if (firstKey >= 0) break;
+      }
+      const std::vector<std::int16_t> pcm = renderEffect(effect.value, bank, 1.5);
+      const double frequency = firstNoteFrequency(pcm);
+      std::printf("  first note key %d (fixture: 90 = the SFX octave cell's C), %.1f Hz\n", firstKey,
+                  frequency);
+      check(firstKey == 90,
+            "effect 80's first note keys at 90 (octave 7): the pre-fix build keyed 78, one octave down");
+      check(frequency >= 1300.0 && frequency <= 1750.0,
+            "effect 80's first note sounds at the fixture's pitch (1480 Hz; one octave down would be 740)");
     }
   }
 
