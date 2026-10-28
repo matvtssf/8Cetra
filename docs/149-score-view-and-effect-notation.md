@@ -843,38 +843,47 @@ v0.8.2 release; the release notes are `docs/releases/0.8.2.md`.
    no preview, no margins page, no PDF path. The button's placement is visually verified; the pagination behind
    it is checked by the core test and `--score-report`.
 
-### 11.10 The owner's print report (2026-10-28, same day): real paper, a growing sheet, and a preview
+### 11.10 The owner's print reports (2026-10-28, same day): staff-space paper, a PDF hand-off, and the Windows preview limit
 
 0.8.2 shipped the page AS A RATIO of the window width and the print of it was wrong. The owner printed a test
-PDF of an FFX song and reported: *"lol it just scaled the entire song to one page wtf"* and *"also why does it
-say 'This app doesn't support print preview'?"*, then *"Get the print preview working please"*. Release notes:
-`docs/releases/0.8.3.md`.
+PDF and reported *"lol it just scaled the entire song to one page wtf"* and *"also why does it say 'This app
+doesn't support print preview'?"*, then *"Get the print preview working please"*. 0.8.3 fixed the scale but let
+the SHEET grow to the tallest system, and added an in-app `QPrintPreviewDialog`; the owner rejected both —
+*"your 8 1/2 x 11 page is more like 8 1/2 x 20"* and *"you thought I wanted a print preview modal. I did not.
+Windows 11 has a built in print preview I wanted."* The GitHub release 0.8.3 was withdrawn; `docs/releases/`
+keeps its record and `0.8.4.md` is the shipped behaviour.
 
 1. **The page is measured in staff spaces, not window pixels.** 0.8.2's `pageHeight = pageWidth * 11 / 8.5`
    gave the right SHAPE and the wrong SCALE: at 7 px per staff space a 1842 px-wide page declared itself 263
    staff spaces wide, ~2x real Letter (123.37 x 159.66 spaces, one space being the standard 1.75 mm). Everything
-   fitted too much per page and the print mapped it all onto one sheet. `ScoreCanvas` now derives the page from
-   the staff size (`kLetterSpacesWide/Tall`), the sheet's pixel size follows the staff size, and the view scales
-   the sheet to the window's width (fit-width, like a PDF viewer). `--score-report` prints
-   `paperMm=215.9x279.4` for a Letter song; the PDF's MediaBox is 612 x 792 pt = 8.5 x 11 in exactly.
-2. **A full-score system grows the sheet; it never falls back to one continuous page.** 0.8.2's fit pass fell
-   back to the continuous page when its tallest system could not fit a page — and printing a continuous page
-   wrote the whole song onto ONE printed page, which is the owner's report exactly. `growPaperForTallSystems()`
-   instead sets the paper's height to the tallest system plus core's margins and rebuilds; the page indicator
-   and `paperMm` state the paper in force. Letter for scores that fit Letter (a 2-3 staff song is 5 Letter
-   pages); taller for full scores — a 35-staff full score cannot be engraved on 8.5x11 at a readable staff
-   size, and printing one part (the Show chooser) gives Letter pages.
-3. **The printer follows the layout's paper.** `configurePaper()` sets the page size from the layout (custom
-   sheet in mm) and 96 dpi, because theme fonts are point sizes: at HighResolution (1200 dpi) the title and
-   every mark printed enormous and the title ran over the first staff, seen in the first preview capture.
-4. **The print preview exists.** The Print button opens `QPrintPreviewDialog` in-app, drawing every sheet
-   through the same `printSheets` the printer uses, so preview and paper cannot disagree; its toolbar prints
-   (including "Save as PDF") or closes. Windows' "This app doesn't support print preview" was the native print
-   dialog asking the app for a preview pane — the app now provides the preview first.
-5. **The print path became measurable.** `--score-print-pdf <path>` renders the sheets to a PDF with no dialog
-   and prints the layout's `sheets` count; `--shot-dialog scoreprint` captures the preview dialog. The PDF's
-   page count and MediaBox are compared with `sheets`/`paperMm` in the release record.
-6. **A brush leak painted page 2 green** (found by the preview capture). A chip's green brush survived
+   fitted too much per page and the print mapped it all onto one sheet. `ScoreCanvas` derives the page from the
+   staff size (`kLetterSpacesWide/Tall`), the sheet's pixel size follows the staff size, and the view scales the
+   sheet to the window's width (fit-width, like a PDF viewer). `--score-report` prints
+   `paperMm=215.9x279.4`; the PDF's MediaBox is 612 x 792 pt = 8.5 x 11 in exactly.
+2. **The paper is ALWAYS US Letter; a too-tall system is drawn smaller.** 0.8.2 fell back to the continuous
+   page when a system did not fit (printing a whole song on one page); 0.8.3 let the sheet grow to the tallest
+   system (the owner's 8.5 x 20 in report). Neither is acceptable: `fitContentToPage()` computes ONE uniform
+   content scale, `min(1, pageContentHeight / tallest system)`, and the whole score is drawn through it
+   (`scale=0.553` for a 16-part FF7 score, `scale=0.251` for a 35-part FFX song, `scale=1.000` for a 2-3 staff
+   song). It is the miniature-score answer; staves, labels and effect chips shrink together under the same
+   transform, so nothing overlaps or clips, and the page rectangle is never anything but 8.5:11. Click hit-tests
+   and the playhead use the same inverse transform so a click lands on the note it draws.
+3. **The printer is 96 dpi and Letter.** `configurePaper()` sets 96 dpi because theme fonts are point sizes: at
+   HighResolution (1200 dpi) the title and every mark printed enormous and the title ran over the first staff,
+   seen in the first preview capture. The paper is `QPageSize::Letter` with hardware margins zeroed (the page
+   margins are part of the drawing).
+4. **The Print button bakes a PDF and hands it to the system.** Windows 11's built-in preview is fed by the
+   application through the Windows App SDK / WinRT printing stack (`PrintDocument.Paginate` +
+   `GetPreviewPage`); Qt's `QPrintDialog` is the Win32 common dialog and gets *"This app doesn't support print
+   preview"* instead — true for every Qt/Win32 app (MuseScore #16617 says the same; Microsoft's answer is that
+   the app must supply the preview). The owner's conclusion is the implementation: render the sheets to
+   `%TEMP%\<song> - score.pdf` via `printSheets` and open it with `QDesktopServices::openUrl`; the PDF viewer
+   presents the real page preview and prints through the Windows 11 dialog. No in-app modal; the native Qt
+   dialog remains only as the no-PDF-handler fallback.
+5. **The print path is measurable.** `--score-print-pdf <path>` renders the sheets to a PDF with no dialog and
+   reports the layout's `sheets` count; the PDF's page count and MediaBox are compared with `sheets`/`paperMm`
+   in the release record. The 0.8.3 `--shot-dialog scoreprint` preview capture was removed with the modal.
+6. **A brush leak painted page 2 green** (found by the 0.8.3 preview capture). A chip's green brush survived
    `drawAnnotations` and `drawRect` (which fills with the current brush) painted the next sheet's page rectangle
    with it. The page border now draws with `Qt::NoBrush` and `drawAnnotations` resets its brush when it ends.
 

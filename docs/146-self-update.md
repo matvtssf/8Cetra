@@ -185,15 +185,23 @@ latest-release URL).
 release body `docs/releases/0.8.2.md`. Step 5 remains **not done** (the repository is still private), so the
 script again printed `NOT ANONYMOUSLY VISIBLE` and the in-app automatic check stays dormant.
 
-**Done for 0.8.3 (2026-10-28, same day).** Steps 1-4 ran from
+**Done for 0.8.3 (2026-10-28, same day) — AND WITHDRAWN.** Steps 1-4 ran from
 `tools/publish_release.ps1 -NotesFile docs/releases/0.8.3.md`: tag `v0.8.3` = `7601bf8`, release
 <https://github.com/matvtssf/8Cetra/releases/tag/v0.8.3>, assets the zip (sha256
 `7742e7390bd835fc7e47f74c60c70eb9b15102d490a362ba4ccbbbbc1c56824d`), its `.sha256` and `files.json`, the
 release body `docs/releases/0.8.3.md`. Step 5 remains **not done** (the repository is still private); the
-script again printed `NOT ANONYMOUSLY VISIBLE`, so the in-app automatic check stays dormant. 0.8.2 and 0.8.3
-were published within the same session: 0.8.2's Score print shipped with a page sized from the window instead
-of real paper and with no preview, the owner's first printed test PDF found it, and 0.8.3 replaced it the same
-day (see `docs/releases/0.8.3.md` for what was wrong and what changed).
+script again printed `NOT ANONYMOUSLY VISIBLE`, so the in-app automatic check stays dormant. **The release and
+its tag were then deleted at the owner's request**: the pages were 8.5 x 20 in (the sheet grew to the tallest
+system) and the in-app preview modal was not what they wanted. The GitHub release and the `v0.8.3` tag were
+removed with the API on 2026-10-28; `docs/releases/0.8.3.md` keeps the record and is marked WITHDRAWN. 0.8.4
+replaced it the same session (see the note for 0.8.4 in the release section below).
+
+**Done for 0.8.4 (2026-10-28).** Steps 1-4 run from
+`tools/publish_release.ps1 -NotesFile docs/releases/0.8.4.md`; the tag, archive hash and release URL are
+recorded in the post-release commit, as for 0.8.2. It fixes both 0.8.3 problems: every page is exactly US
+Letter (a full-score system is drawn smaller inside the sheet, not put on a taller sheet) and the Print button
+bakes the sheets to a PDF and opens the system PDF viewer, which has the real preview and prints through the
+Windows 11 dialog.
 
 ## 9. Verification record — the first real end-to-end update (2026-10-25)
 

@@ -13,18 +13,17 @@ zip, its `.sha256` and `files.json`). It carries **125 commits since v0.8.0**: t
 FF4 / Chrono Trigger / N-SPC / FF5 / FF6 sound-effect rounds, the Score tab, PlayStation disc images, and an
 update dialog that renders the release's changelog as markdown. **v0.8.2 is released on 2026-10-28** (tag
 `v0.8.2` = `86ecd3f`; notes `docs/releases/0.8.2.md`; archive
-`8Cetra-0.8.2-win64.zip`, sha256 `7d8eddc3…cc95`): the PS2 VU strip's second row, US Letter score pages with a
-page indicator, and the Score view's Print button — verified 191/191 ctest, 16/16 selftests, 261/261 strings in
-`en` and `ja`. **v0.8.3 is released the same day** (tag `v0.8.3` = `7601bf8`; notes
-`docs/releases/0.8.3.md`; archive `8Cetra-0.8.3-win64.zip`, sha256 `7742e739…824d`) to fix what the owner's
-first printed test PDF exposed in 0.8.2: the score's
-pages were sized from the window's pixels, not real paper, and a score whose system did not fit one page fell
-back to a single continuous page that printed as one sheet. 0.8.3 measures the page in staff spaces (1.75 mm),
-grows the sheet for a full-score system instead of falling back, prints each sheet as one page on that paper,
-and opens an in-app print preview (with `--score-print-pdf` and `--shot-dialog scoreprint` seams); verified
-191/191 ctest, 16/16 selftests, 261/261 strings, and a 5-page PDF whose MediaBox is exactly 612 x 792 pt
-(8.5 x 11 in) for `FFXPS2/102 In Zanarkand.minipsf2`. The 2026-10-17 audit-fix programme is **closed out**.
-The owner's instruction of 2026-10-25: **all feature rounds are closed — bug squashing only.**
+`8Cetra-0.8.2-win64.zip`, sha256 `7d8eddc3…cc95`): the PS2 VU strip's second row, Letter-ratio score pages with
+a page indicator, and the Score view's Print button. **v0.8.3 was released and then WITHDRAWN the same day**
+(GitHub release and tag `v0.8.3` deleted at the owner's request; record in `docs/releases/0.8.3.md`): its page
+kept the Letter ratio but the SHEET grew to the tallest system — the owner measured *"more like 8 1/2 x 20"* —
+and it added an in-app print preview modal, which the owner did not want (*"Windows 11 has a built in print
+preview I wanted"*). **v0.8.4 replaces it (2026-10-28)**: `fitContentToPage()` draws the whole score through one
+uniform content scale so every sheet is exactly US Letter (a 16-part FF7 score is a miniature page at
+`scale=0.553`, a 2-3 staff song at `1.000`), and the Print button bakes the sheets to a PDF and opens it in the
+system PDF viewer, whose preview and print path are the real ones; `--score-print-pdf` verifies every page is
+612 x 792 pt (8.5 x 11 in). The 2026-10-17 audit-fix programme is **closed out**. The owner's instruction of
+2026-10-25: **all feature rounds are closed — bug squashing only.**
 
 **The update feed is the PUBLIC repository's latest release, and this repository is private (the owner's choice
 on 2026-10-28), so a shipped build's automatic check stays dormant** — the path is verified with
