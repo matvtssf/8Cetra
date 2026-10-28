@@ -159,6 +159,52 @@ int main() {
     }
   }
 
+  // THE PRELUDE'S THREE HARP LAYERS, EACH SOLOED (the user's MML: master at v*.75 on channel 1,
+  // delayed at v*.50 on channel 7, quieter delayed at v*.25 on channel 8 -- three TRACKS, not reverb).
+  {
+    const std::vector<std::uint8_t> prelude = readAll(AKSEQ_FF4_DIR "/01 The Prelude.spc");
+    if (!prelude.empty()) {
+      auto preludeBank = akseq::play::buildFf4SpcBankForImport(prelude, &detail);
+      auto preludeSeq = akseq::codec::snes::decodeSpcToFf7(prelude, {});
+      if (preludeBank != nullptr && preludeSeq.ok()) {
+        for (std::uint64_t track = 0; track < 8; ++track) {
+          akseq::play::PlayerOptions soloOptions = options;
+          soloOptions.bank = preludeBank;
+          akseq::play::Player soloPlayer(preludeSeq.value, soloOptions);
+          soloPlayer.setMutedTracks(~(std::uint64_t{1} << track) & 0xFFu);
+          std::vector<std::int16_t> soloPcm(rate * 2 * 20);
+          soloPlayer.render(soloPcm.data(), rate * 20);
+          double sum = 0.0;
+          std::size_t n = 0;
+          for (std::size_t i = 0; i < soloPcm.size(); ++i) {
+            sum += static_cast<double>(soloPcm[i]) * soloPcm[i];
+            ++n;
+          }
+          const double rms = n ? std::sqrt(sum / static_cast<double>(n)) : 0.0;
+          if (track == 0 || track == 6 || track == 7) {
+            std::printf("    track %llu volume/expression events:",
+                        static_cast<unsigned long long>(track));
+            std::size_t shown = 0;
+            for (const auto& e : preludeSeq.value.tracks[track].events) {
+              if ((e.opcode == 0xA3 || e.opcode == 0xA8 || e.opcode == 0xA9) && shown < 8) {
+                std::printf(" [t%d op%02X a%d b%d]", e.tick, e.opcode, e.raw[0], e.raw[1]);
+                ++shown;
+              }
+            }
+            std::printf("\n");
+          }
+          std::printf("  prelude track %llu soloed: rms %.1f\n",
+                      static_cast<unsigned long long>(track), rms);
+          if (track == 0 || track == 6 || track == 7) {
+            const std::string path = "C:/AI_WORK/Akao_Sequencer/scratch/ff4_audit/prelude_t" +
+                                     std::to_string(track) + ".wav";
+            writeWav(path.c_str(), soloPcm, 44100);
+          }
+        }
+      }
+    }
+  }
+
   // Effect 108, same treatment.
   const std::vector<std::uint8_t> rom = readAll(AKSEQ_FF4_DIR "/Final Fantasy IV (Japan).sfc");
   const auto* driver = akseq::codec::snes::akaoSnesDriverForRom(rom);
