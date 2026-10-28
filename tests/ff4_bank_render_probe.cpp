@@ -140,6 +140,25 @@ int main() {
   }
   std::printf("wrote scratch/ff4_audit/fight2_bank.wav (%.0f s)\n", static_cast<double>(seconds));
 
+  // THE PRELUDE, soloed channel 1, for the second-song check of the pitch calibration.
+  {
+    const std::vector<std::uint8_t> prelude = readAll(AKSEQ_FF4_DIR "/01 The Prelude.spc");
+    if (!prelude.empty()) {
+      auto preludeBank = akseq::play::buildFf4SpcBankForImport(prelude, &detail);
+      auto preludeSeq = akseq::codec::snes::decodeSpcToFf7(prelude, {});
+      if (preludeBank != nullptr && preludeSeq.ok()) {
+        akseq::play::PlayerOptions preludeOptions = options;
+        preludeOptions.bank = preludeBank;
+        akseq::play::Player preludePlayer(preludeSeq.value, preludeOptions);
+        preludePlayer.setMutedTracks(0xFEu);
+        std::vector<std::int16_t> preludePcm(rate * 2 * 20);
+        preludePlayer.render(preludePcm.data(), rate * 20);
+        writeWav("C:/AI_WORK/Akao_Sequencer/scratch/ff4_audit/prelude_track1.wav", preludePcm, 44100);
+        std::printf("wrote prelude_track1.wav\n");
+      }
+    }
+  }
+
   // Effect 108, same treatment.
   const std::vector<std::uint8_t> rom = readAll(AKSEQ_FF4_DIR "/Final Fantasy IV (Japan).sfc");
   const auto* driver = akseq::codec::snes::akaoSnesDriverForRom(rom);

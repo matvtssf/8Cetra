@@ -676,10 +676,10 @@ struct Ff4BankRow {
   // first (see `chooseLoopRepeats` in the .cpp for why the register alone was not enough: it retunes the
   // attack too, and on FF4's short wavetables the attack is 90 % of the sample).
   int loopPitchCorrectionCents = 0;
-  // 72, NOT 69: the pipeline's natural anchor is C (a sample at its natural rate sounds the notated
-  // pitch), and `ff4Tuning` now applies the cartridge's tuning byte as a DELTA from this. The old 69
-  // default sat three semitones flat -- every ROM-route FF4 bank was built on it.
-  int unityKey = 72;
+  // 69: `ff4Tuning` overwrites this with `69 - coarse` from the cartridge's tuning byte (VGMTrans'
+  // law), which is the anchor the SPC oracle agrees with. A 72 default here measured the whole
+  // soundtrack 2.96 semitones flat.
+  int unityKey = 69;
   int fineTuneCents = 0;
   // THE BRR DECODE ITSELF, kept rather than discarded because it is the only way to check this
   // decoder against an independent one sample for sample (tools/snes_sample_extract.py). It is 32 kHz

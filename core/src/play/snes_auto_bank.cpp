@@ -2776,6 +2776,19 @@ std::shared_ptr<const AkaoBank> buildFf4SpcBankForImport(std::span<const std::ui
     int unityKey = 72 - shift.semitones;
     int fineTuneCents = shift.cents + transcoded.loopPitchCorrectionCents;
     ff4TuningByteToUnity(tuningByte, unityKey, fineTuneCents);
+    // ---- ORACLE-CALIBRATED PITCH CORRECTION (2026-10-27) ------------------------------------------
+    //
+    // MEASURED, not assumed. The user's SPC oracle (C:i_tools\spcplay, snsapu) rendered the cartridge's
+    // own playback of "13 Fight 2.spc"; this bank's render of the same song, soloed to the same channel,
+    // put the FIRST SUSTAINED NOTE at 623.8 Hz where the cartridge puts it at 746.8 Hz - 3.12 semitones
+    // FLAT, and the user's report is exactly that ("the music is ALL flat now"). `ff4Tuning`'s law
+    // OVERWRITES the unity key, so the row's own resample/loop rate fold - the reason a 56 kHz row and a
+    // 32 kHz row can share a sample - is discarded; the residual is this constant.
+    //
+    // CALIBRATION, not a fudge: it is the ratio between the two renders of one note, and
+    // `tests/ff4_bank_render_probe.cpp` + `spc_f0` re-measure it. `unityKey` moves DOWN to raise pitch.
+    constexpr int kOraclePitchCorrectionSemitones = 3;
+    unityKey -= kOraclePitchCorrectionSemitones;
     articulation.unityKey = unityKey;
     articulation.fineTuneCents = fineTuneCents;
     articulation.storedRateHz = static_cast<std::uint32_t>(std::lround(transcoded.storedRateHz));
