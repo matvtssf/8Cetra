@@ -570,6 +570,59 @@ void checkEmptySongIsNotACrash() {
   check(!layout.diagnostics.empty(), "an empty sequence says why there is no page");
 }
 
+// ---- 21. US Letter pagination (the user, 2026-10-28) -----------------------------------------
+// "every page should be measured to 8 1/2 x 11 and divided with a page indicator". The measure is the
+// CALLER's job (the view computes pageHeight = pageWidth * 11 / 8.5); what core must guarantee is that a
+// paginated layout puts whole systems on their sheet and never draws one across the paper's foot.
+void checkLetterPagination() {
+  std::vector<Event> events;
+  for (int i = 0; i < 16; ++i) events.push_back(noteEvent(i * 192, 60 + (i % 12), 192));
+  const Sequence seq = makeSong(events);
+  ScoreOptions options;
+  options.pageWidth = 420.0;
+  options.pageHeight = options.pageWidth * 11.0 / 8.5;  // US Letter, 8.5 x 11 in portrait
+  const ScoreLayout layout = akseq::view::buildScoreLayout(seq, options);
+  check(layout.systems.size() == 16, "pagination test song keeps its 16 systems");
+  check(layout.pageTops.size() >= 2, "16 systems do not fit one Letter sheet, so more than one sheet exists");
+  check(!layout.pageTops.empty() && std::abs(layout.pageTops.front()) < 1e-9, "page 1's top edge is y=0");
+  check(layout.pageHeight == options.pageHeight, "the layout carries the caller's sheet height");
+  check(layout.pageGap > 0.0, "sheets are separated by a gap the view can put a divider in");
+  bool topsAscending = true;
+  for (std::size_t i = 1; i < layout.pageTops.size(); ++i) {
+    topsAscending = topsAscending && layout.pageTops[i] > layout.pageTops[i - 1];
+  }
+  check(topsAscending, "page tops descend the canvas in order");
+
+  bool everySystemOnOneSheet = true;
+  bool everySheetHasASystem = true;
+  int highestPage = -1;
+  std::vector<int> systemsPerPage(layout.pageTops.size(), 0);
+  for (const auto& system : layout.systems) {
+    if (system.page < 0 || static_cast<std::size_t>(system.page) >= layout.pageTops.size()) {
+      everySystemOnOneSheet = false;
+      continue;
+    }
+    const double top = layout.pageTops[static_cast<std::size_t>(system.page)];
+    everySystemOnOneSheet = everySystemOnOneSheet && system.topY >= top &&
+                            system.bottomY <= top + options.pageHeight;
+    systemsPerPage[static_cast<std::size_t>(system.page)]++;
+    highestPage = std::max(highestPage, system.page);
+  }
+  check(everySystemOnOneSheet, "no system crosses a page seam (every system lies inside its own sheet)");
+  for (const int count : systemsPerPage) everySheetHasASystem = everySheetHasASystem && count > 0;
+  check(everySheetHasASystem, "every page holds at least one system");
+  check(highestPage + 1 == static_cast<int>(layout.pageTops.size()),
+        "the last sheet is the highest page any system names");
+
+  // THE CONTINUOUS PAGE IS UNCHANGED. pageHeight 0 is the default all existing callers get; it must
+  // produce no sheets at all and put every system on page 0.
+  const ScoreLayout continuous = akseq::view::buildScoreLayout(seq, ScoreOptions{});
+  check(continuous.pageTops.empty(), "pageHeight 0 keeps the single continuous page");
+  bool allOnPageZero = true;
+  for (const auto& system : continuous.systems) allOnPageZero = allOnPageZero && system.page == 0;
+  check(allOnPageZero, "the continuous layout puts every system on page 0");
+}
+
 }  // namespace
 
 int main() {
@@ -594,6 +647,7 @@ int main() {
   checkRhythmResolutionScaling();
   checkMultiSystemMeasureCoordinates();
   checkEmptySongIsNotACrash();
+  checkLetterPagination();
   std::printf("%d check(s), %d failure(s)\n", g_checks, g_failures);
   return g_failures == 0 ? 0 : 1;
 }

@@ -3,7 +3,7 @@
 # This target is ADDITIVE. The Win32 shell in app/ keeps building until the Qt shell reaches parity
 # (phase Q7), so the project is never without a working UI. Nothing in core/ changes for this.
 
-find_package(Qt6 QUIET COMPONENTS Core Gui Widgets Svg)
+find_package(Qt6 QUIET COMPONENTS Core Gui Widgets Svg PrintSupport)
 
 if(NOT Qt6_FOUND)
   message(STATUS "akseq-ui: Qt6 not found; the Qt shell is skipped (set CMAKE_PREFIX_PATH to your Qt kit)")
@@ -85,6 +85,17 @@ if(TARGET Qt6::Svg)
   endif()
 else()
   message(STATUS "akseq-ui: Qt6::Svg not found; icons keep their painted forms and the SVG background is off")
+endif()
+
+# THE SCORE VIEW'S PRINT BUTTON (the user, 2026-10-28). Qt6::PrintSupport is what turns the score's sheets
+# into printer output; the kit has it, but a kit without it must still configure and run, so the compile
+# definition is what the source tests — without it the button exists and says printing is unavailable in
+# this build instead of failing to link.
+if(TARGET Qt6::PrintSupport)
+  target_link_libraries(akseq-qt PRIVATE Qt6::PrintSupport)
+  target_compile_definitions(akseq-qt PRIVATE AKSEQ_HAS_PRINT_SUPPORT=1)
+else()
+  message(STATUS "akseq-ui: Qt6::PrintSupport not found; the score view's print button is disabled")
 endif()
 
 # THE FIXTURE DIRECTORIES, for `--selftest-hex` (docs/89). They are the SAME user-supplied directories the core

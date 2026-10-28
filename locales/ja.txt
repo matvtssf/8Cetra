@@ -2172,6 +2172,12 @@ score.effects.hint = エフェクト帯とマークを表示します
 score.zoom.out = 縮小
 score.zoom.in = 拡大
 score.zoom.fit = ズームをリセット
+#. 印刷ページ間の区切り線に出す、区切り後のページ番号と総ページ数。
+score.page.indicator = ページ {page} / {pages}
+#. 楽譜ヘッダーの印刷ボタン。8.5 x 11 のページをシステムの印刷ダイアログから印刷します。
+score.print = 印刷
+score.print.hint = 楽譜のページを印刷します
+score.print.unavailable = このビルドには印刷機能がありません (Qt PrintSupport が見つかりません)。
 #. 楽譜上の指示語と、エフェクト帯の短いラベル。
 score.text.vib = vib.
 score.text.trem = trem.

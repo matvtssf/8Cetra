@@ -805,6 +805,45 @@ Tests: `score_layout` is now **78 checks** (triplet values, inclusive system bou
 11. **Natural note resolution ordering.** Resolution dropdown reordered from largest to smallest duration: `1/1`, `1/2`, `1/4` (default), `1/8`, `1/16`, `1/32`.
 12. **Bottom-right scrollbar zoom widget.** Replaced header bar zoom buttons with `CakewalkZoomWidget` on the vertical scrollbar's bottom right, providing `-`, interactive fill meter/modal track, and `+` matching the Sequencer view.
 
+### 11.9 The owner's report (2026-10-28): the score is paper, and it prints
+
+The owner's two requests: *"add a print button at the far right for the score view please. don't test it though
+it's just a quick feature throw in"* and — after a clarification, because the first wording said "piano roll" —
+*"every page should be measured to 8 1/2 x 11 and divided with a page indicator"*. Implementation in the
+v0.8.2 release; the release notes are `docs/releases/0.8.2.md`.
+
+1. **The page is US Letter.** `ScoreCanvas::rebuildLayout` derives `options.pageHeight = pageWidth * 11 / 8.5`
+   and rebuilds once when core widens a too-narrow page request, so the sheet keeps 8.5:11 at every window size.
+   `--score-report` prints `sheets=N paper=WxH`; on a maximised 1920-wide window `paper=1842x2383`, and
+   2383/1842 = 1.2937 against 11/8.5 = 1.2941. A check divides the report's two numbers rather than trusting a
+   screenshot's shape.
+2. **Pages hold whole systems.** `ScoreOptions::pageHeight` (0 = the historical continuous page, and what every
+   previous caller gets) makes `buildScoreLayout` start a new sheet when a system would run past the paper's
+   foot. `ScoreSystem::page`, `ScoreLayout::pageTops`, `pageGap` (28px, where the divider is drawn) and
+   `pageContentHeight` are the geometry; a system taller than a whole sheet still gets its own sheet rather than
+   looping forever on an empty page. `tests/score_layout.cpp` check 21 pins it: a 16-system score on a Letter
+   sheet takes more than one page, every system lies inside its own sheet, every sheet holds a system, page tops
+   ascend, and `pageHeight = 0` still puts every system on page 0.
+3. **The page indicator.** Between two sheets the canvas draws a dashed rule with `Page {n} of {total}` (new
+   locale key `score.page.indicator`, English and Japanese). Page 1 carries the title and the song-level header;
+   the legend stays in the last sheet's foot. Verified in a tall-window screenshot: page 1 held all 16 FF7 staves,
+   the seam read `Page 2 of 20`, page 2 began with the next system.
+4. **The score is fitted to its paper.** A full-score system is a column of staves and a Letter page is only as
+   tall as its width implies; the 25-part FF8 fixture is taller than a sheet at the default 7px staff space. The
+   layout's vertical bands (above/below/effect-strip/part/system gaps) now scale with `pixelsPerSpace` — anchored
+   at 7, so the default layout is unchanged — and `ScoreCanvas::fitLayoutToSheets()` shrinks the staff size to the
+   largest one whose tallest system fits `pageContentHeight`; the user's zoom is the upper bound. If even the
+   4.5px zoom floor cannot fit (a dense score on a very small window) the sheets fall back to the continuous page
+   rather than draw a staff through the page edge.
+5. **The Print button** is at the far right of the header bar (`scorePrint`), after the stretch that pushes the
+   other controls left. It opens the system print dialog; `ScoreCanvas::printSheets()` prints each sheet as one
+   printer page, scaled onto the printer's paint rectangle and painted with a paper theme (white sheet, dark ink —
+   the screen palette is dark). Qt6::PrintSupport is linked with a compile-time fallback for kits without it (the
+   button then says so). Per the owner's instruction this is a quick throw-in and the print path is NOT tested:
+   no preview, no margins page, no PDF path. The button's placement is visually verified; the pagination behind
+   it is checked by the core test and `--score-report`.
+
+
 
 
 

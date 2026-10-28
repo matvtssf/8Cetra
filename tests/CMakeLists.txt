@@ -778,7 +778,7 @@ include(signal_audit.cmake)
 # line, HTTP framing, inertness by an actual connect) and is run by `tools/akseq_mcp_probe.ps1`. A ctest case
 # that opened a port would depend on a free port and could collide with a developer's running app, which is
 # the flakiness this project has been bitten by.
-find_package(Qt6 QUIET COMPONENTS Core Gui Widgets Svg)
+find_package(Qt6 QUIET COMPONENTS Core Gui Widgets Svg PrintSupport)
 if(Qt6_FOUND AND TARGET akseq-qt AND DEFINED AKSEQ_UI_SOURCES_ABS)
   add_executable(gate_mcp_transport gate_mcp_transport.cpp ${AKSEQ_UI_SOURCES_ABS})
   # AUTOMOC FOR THIS TARGET, and it is required rather than tidy: the shell's classes declare Q_OBJECT, and
@@ -807,6 +807,13 @@ if(Qt6_FOUND AND TARGET akseq-qt AND DEFINED AKSEQ_UI_SOURCES_ABS)
         BASE "${CMAKE_SOURCE_DIR}/ui"
         FILES ${AKSEQ_SVG_BACKGROUND_FILES})
     endif()
+  endif()
+  # THE SCORE VIEW'S PRINT BUTTON uses Qt6::PrintSupport. The gate compiles the real shell, so it needs the
+  # same module and compile definition the product gets (see ui/CMakeLists.txt) or it links a different
+  # program than the one that ships.
+  if(TARGET Qt6::PrintSupport)
+    target_link_libraries(gate_mcp_transport PRIVATE Qt6::PrintSupport)
+    target_compile_definitions(gate_mcp_transport PRIVATE AKSEQ_HAS_PRINT_SUPPORT=1)
   endif()
   if(WIN32)
     target_link_libraries(gate_mcp_transport PRIVATE ws2_32)

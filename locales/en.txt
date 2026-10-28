@@ -2387,6 +2387,12 @@ score.effects.hint = Draw the effect strip and its marks
 score.zoom.out = Zoom out
 score.zoom.in = Zoom in
 score.zoom.fit = Reset zoom
+#. The divider between two printed sheets: the number of the sheet after the break, and how many there are.
+score.page.indicator = Page {page} of {pages}
+#. The Score header bar's print button: the score's 8.5 x 11 sheets go through the system print dialog.
+score.print = Print
+score.print.hint = Print the score pages
+score.print.unavailable = This build has no print support (Qt PrintSupport was not found).
 #. The direction words a score mark uses, and the effect strip's short chips.
 score.text.vib = vib.
 score.text.trem = trem.

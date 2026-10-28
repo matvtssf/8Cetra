@@ -571,13 +571,33 @@ ScoreLayout buildScoreLayout(const Sequence& sequence, const ScoreOptions& optio
 
   // ---- page geometry constants ---------------------------------------------------------------
   const double space = std::max(options.pixelsPerSpace, 3.0);
+  // THE VERTICAL BANDS FOLLOW THE STAFF SIZE. They used to be absolute pixels, so a zoom only grew the
+  // staves while every band around them stayed put — and that also made a paginated page unable to hold a
+  // big score: a page's height scales with its width, so for the sheet to fit a system the WHOLE system
+  // has to scale with `pixelsPerSpace`, not just the five lines. Anchored at the historical 7 px space,
+  // where the factor is exactly 1, so every layout at the default zoom is byte-identical to before.
+  const double verticalScale = space / 7.0;
   const double staffHeight = 4.0 * space;
-  const double aboveBand = 24.0;
-  const double belowBand = 26.0;
-  const double stripBand = options.showEffects ? 18.0 : 0.0;
-  const double partGap = 16.0;
-  const double systemGap = 30.0;
+  const double aboveBand = 24.0 * verticalScale;
+  const double belowBand = 26.0 * verticalScale;
+  const double stripBand = options.showEffects ? 18.0 * verticalScale : 0.0;
+  const double partGap = 16.0 * verticalScale;
+  const double systemGap = 30.0 * verticalScale;
   const double titleBand = 92.0;
+  // THE SHEETS (the user, 2026-10-28: "every page should be measured to 8 1/2 x 11 and divided with a page
+  // indicator"). Page 1 keeps the title band as its top margin; later sheets get a smaller one, and every
+  // sheet reserves a foot margin — the legend is drawn in the LAST sheet's foot. `pageGap` is real layout
+  // space between two sheets: the view paints the divider and its page number there, so the paper edges are
+  // never flush against each other.
+  const double pageTopMargin = 44.0;
+  const double pageBottomMargin = 44.0;
+  const double pageGap = 28.0;
+  layout.pageHeight = options.pageHeight;
+  layout.pageGap = options.pageHeight > 0.0 ? pageGap : 0.0;
+  // The caller's fit pass compares the tallest system against this; page 1 carries the title band, so its
+  // content area is the smallest one a sheet ever offers.
+  layout.pageContentHeight =
+      options.pageHeight > 0.0 ? std::max(options.pageHeight - titleBand - pageBottomMargin, 80.0) : 0.0;
   const double leftMargin = options.labelWidth;
   const double rightMargin = 28.0;
   const double contentWidth = std::max(layout.width - leftMargin - rightMargin, 240.0);
@@ -608,6 +628,13 @@ ScoreLayout buildScoreLayout(const Sequence& sequence, const ScoreOptions& optio
     geo.blockHeight = aboveBand + staffHeight * staffCount + (grand ? 2.0 * space : 0.0) + belowBand +
                       stripBand;
   }
+
+  // HOW TALL ONE SYSTEM WILL BE, known BEFORE it is placed: the page break has to decide whether it still
+  // fits on the current sheet. Same arithmetic as the placement loop below — every part's block plus the
+  // gaps between parts (the trailing gap is removed, which is why it is parts.size() - 1).
+  double systemBlockHeight = 0.0;
+  for (const PartGeometry& geo : partGeometry) systemBlockHeight += geo.blockHeight;
+  systemBlockHeight += static_cast<double>(parts.size() - 1) * partGap;
 
   // ---- bars and systems ----------------------------------------------------------------------
   int lastNoteEnd = 0;
@@ -838,13 +865,31 @@ ScoreLayout buildScoreLayout(const Sequence& sequence, const ScoreOptions& optio
 
   // ---- systems -------------------------------------------------------------------------------
   double systemTop = titleBand;
+  int pageIndex = 0;
+  if (options.pageHeight > 0.0) layout.pageTops.push_back(0.0);  // page 1 starts at the canvas origin
   for (int sys = 0; sys < systemCount; ++sys) {
+    // A SHEET HOLDS WHOLE SYSTEMS. If this system would run past the current sheet's foot it starts the
+    // next sheet. The FIRST system on a sheet is always placed even when the system is taller than a
+    // sheet, so an indivisible oversized system cannot loop forever on an empty page.
+    if (options.pageHeight > 0.0) {
+      const double pageTop = layout.pageTops[static_cast<std::size_t>(pageIndex)];
+      const double contentTop = (pageIndex == 0) ? titleBand : pageTop + pageTopMargin;
+      const double contentBottom = pageTop + options.pageHeight - pageBottomMargin;
+      const bool sheetHasASystem = systemTop > contentTop + 0.5;
+      if (sheetHasASystem && systemTop + systemBlockHeight > contentBottom) {
+        ++pageIndex;
+        const double nextTop = static_cast<double>(pageIndex) * (options.pageHeight + layout.pageGap);
+        layout.pageTops.push_back(nextTop);
+        systemTop = nextTop + pageTopMargin;
+      }
+    }
     const int firstBar = sys * barsPerSystem;
     const int bars = std::min(barsPerSystem, barCount - firstBar);
     ScoreSystem system;
     system.firstMeasure = firstBar;
     system.measureCount = bars;
     system.topY = systemTop;
+    system.page = pageIndex;
 
     // THE EMBEDDED SYSTEM HEADER ON THE 5 STAFF LINES (clef, key sig, time sig):
     // System 0 always carries the time signature; subsequent systems omit time signature unless it changed.
@@ -990,7 +1035,13 @@ ScoreLayout buildScoreLayout(const Sequence& sequence, const ScoreOptions& optio
     systemTop = system.bottomY + systemGap;
     layout.systems.push_back(std::move(system));
   }
-  layout.height = systemTop + 20.0;
+  if (options.pageHeight > 0.0) {
+    // The canvas ends below the LAST SHEET, not just below the last system: the foot margin and the
+    // paper's bottom edge are part of the page the view draws and the print button produces.
+    layout.height = layout.pageTops.back() + options.pageHeight + 20.0;
+  } else {
+    layout.height = systemTop + 20.0;
+  }
 
   // ---- song-level facts ----------------------------------------------------------------------
   layout.tempos = scoreTempoMarks(sequence);

@@ -95,6 +95,10 @@ class ScoreView : public QWidget {
   // TOGGLE BUTTONS styled identically to TrackerView (highlighted when on, unhighlighted when off):
   QToolButton* effectsBtn_ = nullptr;
   QToolButton* instChangesBtn_ = nullptr;
+  // THE PRINT BUTTON, at the far right of the bar (the user, 2026-10-28). A quick throw-in by request: it
+  // opens the printer dialog and prints the score's sheets; see ScoreCanvas::printSheets for what it does
+  // and does not do (no preview, margins page or PDF path yet).
+  QToolButton* printBtn_ = nullptr;
   QLabel* titleLabel_ = nullptr;
   QLabel* groupLabel_ = nullptr;
   QLabel* clefLabel_ = nullptr;
@@ -102,6 +106,8 @@ class ScoreView : public QWidget {
   void refreshPartChooser();
   // The combo's current data (-1 = All).
   [[nodiscard]] int chosenPartFilter() const;
+  // Print the score's sheets through the system print dialog.
+  void printPage();
 };
 
 }  // namespace akseq::ui

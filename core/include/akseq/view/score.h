@@ -259,6 +259,9 @@ struct ScoreSystem {
   int measureCount = 0;
   double topY = 0.0;
   double bottomY = 0.0;
+  // WHICH SHEET THIS SYSTEM IS DRAWN ON, when `ScoreOptions::pageHeight` is positive (the user's US Letter
+  // pages, 2026-10-28). Always 0 on the continuous page.
+  int page = 0;
   // Width of the system header embedded directly on the 5 staff lines (clef + key sig + time sig).
   double headerWidth = 0.0;
   std::vector<ScoreStaff> staves;  // already placed: topY is absolute
@@ -291,6 +294,13 @@ struct ScoreOptions {
   int rhythmResolution = 4;
   // The caller's page width, in pixels. The layout fits systems to it; a resize rebuilds.
   double pageWidth = 1240.0;
+  // THE SHEET'S HEIGHT, in the same pixels as `pageWidth`. 0 (the default, and what every existing caller
+  // gets) is ONE CONTINUOUS PAGE: systems run down the canvas exactly as before. A positive value turns the
+  // canvas into SHEETS — a system that would run past the paper's foot starts the next sheet — which is the
+  // user's request of 2026-10-28: "every page should be measured to 8 1/2 x 11 and divided with a page
+  // indicator". The view derives it from the paper's aspect: US Letter portrait is 8.5 x 11 in, so
+  // pageHeight = pageWidth * 11 / 8.5.
+  double pageHeight = 0.0;
   double pixelsPerSpace = 7.0;
   // The left margin reserved for part/track names on the left of the staff lines.
   double labelWidth = 110.0;
@@ -313,6 +323,17 @@ struct ScoreLayout {
   double height = 0.0;
   double pixelsPerSpace = 7.0;
   double timeScale = 1.0;
+  // THE SHEETS, when `ScoreOptions::pageHeight` is positive. `pageTops` is each sheet's top edge in layout
+  // coordinates (page 1 at 0, page 2 at pageHeight + pageGap, ...), so size() IS the page count; the view
+  // draws a sheet per entry and its divider indicator in the gap that follows. Empty on the continuous page.
+  double pageHeight = 0.0;
+  double pageGap = 0.0;
+  std::vector<double> pageTops;
+  // The height one system's contents may occupy on a sheet, for the caller's fit pass (the UI shrinks the
+  // staff spacing until the TALLEST system fits this; 0 when not paginated). It is the SMALLEST content
+  // area a sheet has — page 1 also carries the title band, so a system that fits this fits every sheet.
+  double pageContentHeight = 0.0;
+  [[nodiscard]] int pageCount() const noexcept { return static_cast<int>(pageTops.size()); }
   ScoreOptions options;
   std::vector<ScoreMeasure> measures;
   std::vector<ScoreSystem> systems;
