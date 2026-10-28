@@ -289,7 +289,7 @@ int main() {
 
     // (2) THE DECODED EVENTS AND DRIVER SLIDES for the effects under audit, verbatim: the fade-in and
     // pitch-bend defects are questions about what the decoder produced, so the answer is the event list.
-    for (const int effectIndex : {2, 11, 16, 21, 36, 43, 51, 52, 64, 83, 91, 93, 98, 100, 107, 108, 113, 124}) {
+    for (const int effectIndex : {2, 11, 16, 21, 36, 43, 51, 52, 64, 80, 83, 91, 93, 98, 100, 107, 108, 113, 124}) {
       const auto effect = driver->decodeRomSoundEffect(rom, effectIndex, sfxOptions);
       if (!effect.ok()) continue;
       std::printf("\nSFXDUMP-%d-BEGIN\n", effectIndex);
@@ -420,6 +420,7 @@ int main() {
         decayOptions.sampleRate = 44100;
         decayOptions.loop = false;
         decayOptions.bank = bankDecay;
+        decayOptions.pitchRange = akseq::play::PitchRange::WrapSnes;  // the app's S-DSP path
         decayOptions.snesAdditivePitchSlide = true;
         decayOptions.snesPitchModulation = true;
         akseq::play::Player decayPlayer(variant, decayOptions);
@@ -456,6 +457,7 @@ int main() {
         allOptions.sampleRate = 44100;
         allOptions.loop = false;
         allOptions.bank = bankForAll;
+        allOptions.pitchRange = akseq::play::PitchRange::WrapSnes;  // the app's S-DSP path
         allOptions.snesAdditivePitchSlide = true;
         allOptions.snesPitchModulation = true;
         akseq::play::Player allPlayer(effect.value, allOptions);
@@ -468,6 +470,38 @@ int main() {
         writeWav(path, allPcm, 44100);
       }
       std::printf("wrote %zu effect WAVs for the whole-set comparison\n", allEffects.size());
+      // (7) THE RESIDENT ROWS' TUNING AND THE HIGH-PITCH CEILING. Effect 80's notes are the user's
+      // "clamped high pitches" example: print every resident row's tuning and the register effect 80's
+      // notes ask for against the per-voice step limit the player applies.
+      if (bankForAll != nullptr) {
+        std::printf("BANKROWS %u\n", static_cast<unsigned>(bankForAll->articulationCount()));
+        for (std::size_t row = 0; row < bankForAll->articulationCount(); ++row) {
+          const auto& art = bankForAll->articulations[row];
+          std::printf("BANKROW %zu unityKey=%d fineCents=%d storedRate=%u octaveShift=%u octaveCopyOf=%d\n",
+                      row, art.unityKey, art.fineTuneCents,
+                      static_cast<unsigned>(art.storedRateHz),
+                      static_cast<unsigned>(art.octaveShift),
+                      static_cast<int>(art.octaveCopyOf));
+        }
+        const auto effect80 = driver->decodeRomSoundEffect(rom, 80, sfxOptions);
+        if (effect80.ok()) {
+          const std::size_t articulation = bankForAll->articulationForProgram(2);
+          std::printf("EFFECT80 articulation-for-program-2=%zu\n", articulation);
+          for (const auto& track : effect80.value.tracks) {
+            for (const auto& e : track.events) {
+              if (e.category != akseq::codec::akao::Category::Note) continue;
+              const std::uint16_t registerValue =
+                  bankForAll->pitchFor(e.key, articulation, 44100, true);
+              const std::uint16_t limit = akseq::chip::spu::snesStepLimit(
+                  bankForAll->articulations[articulation].storedRateHz, 44100);
+              std::printf("EFFECT80NOTE key=%d register=%u stepLimit=%u clamped=%d\n", e.key,
+                          static_cast<unsigned>(registerValue), static_cast<unsigned>(limit),
+                          registerValue >= limit ? 1 : 0);
+            }
+            break;
+          }
+        }
+      }
     }
   }
   return 0;

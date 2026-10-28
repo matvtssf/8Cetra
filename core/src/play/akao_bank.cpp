@@ -18,6 +18,9 @@
 
 #include "akseq/chip/spu_adpcm.h"
 #include "akseq/chip/spu_adsr.h"
+// THE S-DSP'S OWN STEP CEILING: `pitchFor`'s wrap/clamp threshold is each row's ceiling, derived from its
+// stored rate (see the comment there).
+#include "akseq/chip/spu_pitch.h"
 #include "akseq/chip/snes_gain.h"
 // THE FF5 BANK READS THE CARTRIDGE THROUGH THE SNES CODEC, which is the layer that knows the ROM's layout.
 // `play` depending on `codec` is the direction the FF4 bank already takes.
@@ -432,12 +435,22 @@ std::uint16_t AkaoBank::pitchFor(int key, std::size_t articulation, unsigned out
                                : 1.0;
   long value = std::lround(static_cast<double>(chip::spu::kPitchUnity) * ratio * rateScale);
   if (value < 1) value = 1;
+  // THE PITCH-RANGE CEILING IS THE SAMPLE ROW'S OWN, NOT A CONSTANT. This function works in this model's
+  // step units (0x1000 = one source sample per OUTPUT sample), while the S-DSP's 14-bit register V is in
+  // source samples per 32000 Hz DSP sample; the two relate through the ROW'S STORED RATE:
+  // P_app = V * storedRateHz / outputRate (the derivation is in `chip::spu::snesStepLimit`, spu_pitch.h).
+  // Wrapping/clamping at the constant 0x3FFF therefore lands at hardware register
+  // 0x3FFF * outputRate / storedRateHz, which is wrong in BOTH directions: for a row the bank resampled to
+  // 56000 Hz it wraps at hardware 12900, so a high note the cartridge plays is bottomed out to a near-zero
+  // register - MEASURED on effect 80, whose key-92 note asks P_app = 16517 and was wrapped to 133, the
+  // user's "a note bottoming out ... pitch limits clamping or overflowing" - and for a 32000 Hz row it
+  // wraps 1.41x too late. The physical ceiling is `snesStepLimit(storedRateHz, outputRate)`, the same
+  // number `Player::applyVoiceStepLimit` gives the voice, so register and voice now agree.
+  const std::uint16_t rangeLimit = chip::spu::snesStepLimit(art.storedRateHz, outputRate);
   if (wrapRegister) {
-    // THE S-DSP REGISTER IS 14 BITS. A value at/above 0x4000 does not clamp: the hardware's pitch counter
-    // wraps, which is the "overflow and cycles to a lower pitch again" behaviour the user described.
-    value = static_cast<std::uint16_t>(value & (chip::spu::kPitchMax - 1));
-  } else if (value >= chip::spu::kPitchMax) {
-    value = chip::spu::kPitchMax - 1;
+    value = static_cast<long>(static_cast<std::uint32_t>(value) % rangeLimit);
+  } else if (value >= rangeLimit) {
+    value = static_cast<long>(rangeLimit) - 1;
   }
   return static_cast<std::uint16_t>(value);
 }
