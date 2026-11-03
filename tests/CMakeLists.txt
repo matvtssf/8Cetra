@@ -351,6 +351,12 @@ add_executable(bank_budget bank_budget.cpp)
 target_link_libraries(bank_budget PRIVATE akseq_core)
 target_compile_options(bank_budget PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
 add_test(NAME bank_budget COMMAND bank_budget)
+# IT -> HUB PROJECTION (docs/156 increment 10): real per-note velocity from the side table, IT bank identities,
+# importer stats/diagnostics named in the report, schema round-trip, and the no-bank case.
+add_executable(it_projection it_projection.cpp)
+target_link_libraries(it_projection PRIVATE akseq_core)
+target_compile_options(it_projection PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
+add_test(NAME it_projection COMMAND it_projection)
 # THE MIDI PITCH GESTURE DETECTOR (docs/153 §153.3, midi_pitch.h): slides vs instant bends. Fixture-free.
 add_executable(midi_pitch midi_pitch.cpp)
 target_link_libraries(midi_pitch PRIVATE akseq_core)
