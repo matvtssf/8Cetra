@@ -174,5 +174,9 @@ table is size-addressed, so this is a v1-compatible addition: a file without HUB
 with it round-trips byte-for-byte. `hub/project_hub.{h,cpp}` regenerates the payload deterministically from the
 project's own model through the PSX/SNES source adapters (no clock in the payload); a source whose adapter needs
 import-time analysis a project does not store (MIDI `.mid` analysis, IT module stats) is refused with a one-
-sentence reason rather than emitting an incomplete hub score. The shell's Save Project writing this payload is
-the remaining integration step.
+sentence reason rather than emitting an incomplete hub score.
+
+**Update:** the shell's Save Project now calls `regenerateProjectHub` and stores the payload (`ui/shell.cpp`,
+`onSaveProjectAs`); a source with no adapter leaves the chunk absent rather than faking one. The UI half was
+runtime-checked against `akseq-verify.exe` (same objects, second link name) while the canonical exe is held:
+`--ui-strings` en+ja 332/332 resolved PASS and all 16 selftests PASS.

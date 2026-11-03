@@ -34,6 +34,7 @@
 #include "akseq/config/settings.h"
 #include "akseq/config/instrument_catalog.h"
 #include "akseq/project/project_file.h"
+#include "akseq/hub/project_hub.h"
 #include "akseq/edit/effect_lanes.h"
 #include "akseq/edit/effect_nodes.h"
 #include "akseq/edit/level_nodes.h"
@@ -6094,6 +6095,11 @@ void MainWindow::onSaveProjectAs() {
   project.targetDriver = playback_.playbackTargetDriver();
   project.sourceName = songDisplayTitle_.empty() ? songPath_.toStdString() : songDisplayTitle_;
   project.sourceContainer = akseq::ui::songPathString(songPath_);
+  // HUB0 (docs/156 H4): the neutral hub score travels with the project when the source family has an adapter
+  // that can regenerate it deterministically from this model. Sources whose import carried analysis a project
+  // does not store (MIDI/IT) leave the chunk absent — named in the regenerator's reason, never faked.
+  const akseq::hub::HubRegeneration hub = akseq::hub::regenerateProjectHub(project);
+  if (hub.ok) project.hubJson = hub.json;
 
   std::string saveError;
   const auto report = akseq::project::saveProject(akseq::ui::songPathString(chosen), project, &saveError);
