@@ -180,3 +180,11 @@ sentence reason rather than emitting an incomplete hub score.
 `onSaveProjectAs`); a source with no adapter leaves the chunk absent rather than faking one. The UI half was
 runtime-checked against `akseq-verify.exe` (same objects, second link name) while the canonical exe is held:
 `--ui-strings` en+ja 332/332 resolved PASS and all 16 selftests PASS.
+
+**Update 2 (round 28): the whole `.8CT` round-trip now has a headless runtime check.** `--selftest-project`
+drives the SAME `sessionProject` / `saveSessionProject` / `loadSessionProject` helpers the File menu uses:
+save the loaded song to `scratch/selftest-project.8ct`, reload it, adopt it, compare. Measured against
+`akseq-verify.exe`: the session project carried a HUB0 payload of 363,528 bytes, the file was 2,613,060 bytes,
+the HUB0 payload and the native anchor image round-tripped byte-for-byte, the source/target drivers and the
+track count round-tripped, and the adopted session kept the driver, the tracks and the project path — PASS.
+The selftests gate now runs **17** flags (17/17 PASS) and ui-strings remains 332/332 in both locales.

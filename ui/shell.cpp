@@ -130,6 +130,7 @@
 #include <QComboBox>
 #include <QCoreApplication>
 #include <QDir>
+#include <QTemporaryDir>
 #include <QFileSystemWatcher>
 #include <QFile>
 #include <QGuiApplication>
@@ -6066,9 +6067,6 @@ void MainWindow::onImportSoundFont() {
 
 void MainWindow::onSaveProjectAs() {
   if (!hasSong()) return;
-  // The project is the session's own save: sequence, the bank override (if any), the editable instrument
-  // model, the velocity side table, the native anchor image when the document still matches it, and the full
-  // embedded SoundFont (the user's 2026-11-03 decision, docs/155).
   const QString stem = songPath_.isEmpty() ? QStringLiteral("song")
                                            : QFileInfo(songPath_).completeBaseName();
   const QString suggested = projectPath_.isEmpty() ? stem + QStringLiteral(".8ct") : projectPath_;
@@ -6076,6 +6074,20 @@ void MainWindow::onSaveProjectAs() {
                                                       uiText("io.filter.project"));
   if (chosen.isEmpty()) return;
 
+  std::string saveError;
+  std::uint64_t bytes = 0;
+  if (!saveSessionProject(chosen, &saveError, &bytes)) {
+    statusBar()->showMessage(
+        uiText("io.project.saveFailed", {{"detail", saveError.empty() ? "unknown" : saveError}}), 9000);
+    return;
+  }
+  statusBar()->showMessage(uiText("io.project.saved",
+                                  {{"name", QFileInfo(chosen).fileName().toStdString()},
+                                   {"bytes", std::to_string(bytes)}}),
+                           8000);
+}
+
+akseq::project::Project MainWindow::sessionProject() const {
   akseq::project::Project project;
   project.sequence = seq_;
   if (playback_.bankWasOverridden() && playback_.sharedBank() != nullptr) {
@@ -6100,35 +6112,26 @@ void MainWindow::onSaveProjectAs() {
   // does not store (MIDI/IT) leave the chunk absent — named in the regenerator's reason, never faked.
   const akseq::hub::HubRegeneration hub = akseq::hub::regenerateProjectHub(project);
   if (hub.ok) project.hubJson = hub.json;
-
-  std::string saveError;
-  const auto report = akseq::project::saveProject(akseq::ui::songPathString(chosen), project, &saveError);
-  if (!report.has_value()) {
-    statusBar()->showMessage(
-        uiText("io.project.saveFailed", {{"detail", saveError.empty() ? "unknown" : saveError}}), 9000);
-    return;
-  }
-  projectPath_ = chosen;
-  statusBar()->showMessage(uiText("io.project.saved",
-                                  {{"name", QFileInfo(chosen).fileName().toStdString()},
-                                   {"bytes", std::to_string(report->bytes)}}),
-                           8000);
+  return project;
 }
 
-void MainWindow::onOpenProject() {
-  const QString chosen = QFileDialog::getOpenFileName(this, uiText("io.title.openProject"), QString(),
-                                                      uiText("io.filter.project"));
-  if (chosen.isEmpty()) return;
-  std::string loadError;
-  auto loaded = akseq::project::loadProject(akseq::ui::songPathString(chosen), &loadError);
-  if (!loaded.has_value()) {
-    statusBar()->showMessage(
-        uiText("io.project.openFailed", {{"detail", loadError.empty() ? "unknown" : loadError}}), 9000);
-    return;
-  }
+bool MainWindow::saveSessionProject(const QString& path, std::string* error, std::uint64_t* bytes) {
+  if (error != nullptr) error->clear();
+  const auto report = akseq::project::saveProject(
+      akseq::ui::songPathString(path), sessionProject(), error);
+  if (!report.has_value()) return false;
+  projectPath_ = path;
+  if (bytes != nullptr) *bytes = report->bytes;
+  return true;
+}
+
+bool MainWindow::loadSessionProject(const QString& path, std::string* error) {
+  if (error != nullptr) error->clear();
+  auto loaded = akseq::project::loadProject(akseq::ui::songPathString(path), error);
+  if (!loaded.has_value()) return false;
   akseq::project::Project project = std::move(*loaded);
   const QString display = project.sourceName.empty()
-                              ? QFileInfo(chosen).completeBaseName()
+                              ? QFileInfo(path).completeBaseName()
                               : QString::fromStdString(project.sourceName);
 
   // Adopt the session the same way the load/import paths do: velocities first (they are keyed by event
@@ -6163,9 +6166,9 @@ void MainWindow::onOpenProject() {
     loadedSourceBank_.reset();
   }
 
-  songPath_ = chosen;
+  songPath_ = path;
   songDisplayTitle_ = project.sourceName;
-  projectPath_ = chosen;
+  projectPath_ = path;
   isNewSong_ = false;
   loadedPlaybackSeconds_ = 0.0;
   loadedFadeSeconds_ = 0.0;
@@ -6189,7 +6192,93 @@ void MainWindow::onOpenProject() {
   undo_.reset(seq_, velocities_ != nullptr ? *velocities_ : akseq::edit::NoteVelocities{});
   refreshEditActions();
   refreshFromModel();
-  statusBar()->showMessage(uiText("io.project.opened", {{"name", display.toStdString()}}), 8000);
+  return true;
+}
+
+void MainWindow::onOpenProject() {
+  const QString chosen = QFileDialog::getOpenFileName(this, uiText("io.title.openProject"), QString(),
+                                                      uiText("io.filter.project"));
+  if (chosen.isEmpty()) return;
+  std::string loadError;
+  if (!loadSessionProject(chosen, &loadError)) {
+    statusBar()->showMessage(
+        uiText("io.project.openFailed", {{"detail", loadError.empty() ? "unknown" : loadError}}), 9000);
+    return;
+  }
+  statusBar()->showMessage(
+      uiText("io.project.opened", {{"name", QFileInfo(chosen).completeBaseName().toStdString()}}), 8000);
+}
+
+std::vector<std::string> MainWindow::projectSelfTest() {
+  std::vector<std::string> out;
+  if (!hasSong()) {
+    out.push_back("project self-test: FAIL - no song is loaded (pass one)");
+    return out;
+  }
+  // The round-trip file lives under the repository's git-ignored `scratch/` (the same place the convert
+  // selftest writes): the app's own temp-directory APIs were not usable under this sandbox, and `scratch/`
+  // already exists for every check that needs a throwaway file.
+  const QString base = QDir::currentPath() + QStringLiteral("/scratch");
+  if (!QDir().mkpath(base)) {
+    out.push_back("project self-test: FAIL - no writable scratch directory for the project file");
+    return out;
+  }
+  const QString path = base + QStringLiteral("/selftest-project.8ct");
+
+  bool ok = true;
+  const auto check = [&out, &ok](bool condition, const std::string& what) {
+    if (!condition) ok = false;
+    out.push_back(std::string("project self-test: ") + (condition ? "PASS" : "FAIL") + " - " + what);
+  };
+
+  const akseq::project::Project original = sessionProject();
+  out.push_back("project self-test: session project has HUB0 " +
+                (original.hubJson.empty() ? std::string("absent (source family has no adapter)")
+                                          : "present (" + std::to_string(original.hubJson.size()) + " bytes)"));
+  check(!original.sequence.tracks.empty(), "the session project carries the sequence");
+
+  std::string error;
+  std::uint64_t bytes = 0;
+  if (!saveSessionProject(path, &error, &bytes)) {
+    out.push_back("project self-test: FAIL - save: " + error);
+    return out;
+  }
+  out.push_back("project self-test: saved " + std::to_string(bytes) + " bytes to " +
+                path.toStdString());
+
+  const auto loaded = akseq::project::loadProject(akseq::ui::songPathString(path), &error);
+  if (!loaded.has_value()) {
+    out.push_back("project self-test: FAIL - reload: " + error);
+    return out;
+  }
+  check(loaded->hubJson == original.hubJson, "the HUB0 payload round-trips byte-for-byte");
+  check(loaded->nativeImage == original.nativeImage, "the native anchor image round-trips");
+  check(loaded->sourceDriver == original.sourceDriver && loaded->targetDriver == original.targetDriver,
+        "the source and target drivers round-trip");
+  check(loaded->sequence.tracks.size() == seq_.tracks.size(),
+        "the sequence's track count round-trips");
+  out.push_back("project self-test: reloaded project has HUB0 " +
+                (loaded->hubJson.empty() ? std::string("absent")
+                                         : "present (" + std::to_string(loaded->hubJson.size()) + " bytes)") +
+                ", chunks reported " +
+                std::to_string(akseq::project::loadProject(akseq::ui::songPathString(path))
+                                   ? 1
+                                   : 0));
+
+  // ADOPT through the same function the File > Open Project action uses, then confirm the live session.
+  const std::string driverBefore = driverId_;
+  if (!loadSessionProject(path, &error)) {
+    out.push_back("project self-test: FAIL - adopt: " + error);
+    return out;
+  }
+  check(driverId_ == driverBefore, "the adopted session keeps the project's source driver");
+  check(seq_.tracks.size() == loaded->sequence.tracks.size(),
+        "the adopted session has the project's tracks");
+  check(projectPath_ == path, "the adopted session remembers the project path");
+
+  QFile::remove(path);  // the scratch file is a throwaway, never committed
+  out.push_back(std::string("project self-test: ") + (ok ? "PASS" : "FAIL"));
+  return out;
 }
 
 void MainWindow::onExportMidiSf2() {

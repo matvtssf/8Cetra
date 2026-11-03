@@ -10,6 +10,7 @@
 #pragma once
 
 #include "arrangement_view.h"
+#include "akseq/project/project_file.h"  // project::Project in the `.8CT` save/open helpers (docs/155)
 #include "effect_lanes_view.h"
 #include "effect_rack_view.h"
 #include "playhead_overlay.h"
@@ -1058,6 +1059,12 @@ class MainWindow : public QMainWindow {
   // container lives in `akseq::project`; these handlers decide what session state travels in it.
   void onOpenProject();
   void onSaveProjectAs();
+  // THE SAME TWO PATHS WITHOUT A FILE DIALOG, so `--selftest-project` can exercise what the menu does: the
+  // session->project assembly (including the HUB0 regeneration) and the project->session adoption.
+  [[nodiscard]] akseq::project::Project sessionProject() const;
+  [[nodiscard]] bool saveSessionProject(const QString& path, std::string* error,
+                                        std::uint64_t* bytes = nullptr);
+  [[nodiscard]] bool loadSessionProject(const QString& path, std::string* error);
   void onExportMidiSf2();
   // The modal supplies the render length and the fade; the File menu's own WAV entry passes the song's length
   // and no fade, which is what it did before the dialog existed.

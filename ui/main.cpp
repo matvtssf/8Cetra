@@ -242,6 +242,7 @@ int main(int argc, char** argv) {
                         parser.isSet(QStringLiteral("selftest-ui")) ||
                         parser.isSet(QStringLiteral("selftest-transport")) ||
                         parser.isSet(QStringLiteral("selftest-edit")) ||
+                        parser.isSet(opts.projectTestOption) ||
                         parser.isSet(QStringLiteral("mml-click")) ||
                         parser.isSet(QStringLiteral("mml-spans")) ||
                         parser.isSet(QStringLiteral("selftest-reverb-bank")) ||
@@ -1037,6 +1038,19 @@ int main(int argc, char** argv) {
         std::printf("  %s\n", line.c_str());
       }
       std::printf("edit self-test: %s\n", ok ? "PASS" : "FAIL");
+      std::fflush(stdout);
+      quitCleanly(ok ? 0 : 1);
+    });
+  }
+
+  if (parser.isSet(opts.projectTestOption)) {
+    QTimer::singleShot(1200, [&window, &app, &quitCleanly]() {
+      bool ok = true;
+      for (const std::string& line : window.projectSelfTest()) {
+        if (line.find("FAIL") != std::string::npos) ok = false;
+        std::printf("  %s\n", line.c_str());
+      }
+      std::printf("project self-test: %s\n", ok ? "PASS" : "FAIL");
       std::fflush(stdout);
       quitCleanly(ok ? 0 : 1);
     });

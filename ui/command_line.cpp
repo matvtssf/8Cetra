@@ -194,6 +194,10 @@ void registerOptions(QCommandLineParser& parser, CommandLineOptions& opts) {
   opts.editTestOption = QCommandLineOption(QStringLiteral("selftest-edit"),
                                     QStringLiteral("Exercise delete/undo/redo/transpose, then exit."));
   parser.addOption(opts.editTestOption);
+  opts.projectTestOption = QCommandLineOption(
+      QStringLiteral("selftest-project"),
+      QStringLiteral("Save the loaded song as a .8CT project, reload and adopt it, then exit."));
+  parser.addOption(opts.projectTestOption);
   opts.uiTestOption = QCommandLineOption(
       QStringLiteral("selftest-ui"),
       QStringLiteral("Check what stays visible across rail tabs, then exit."));

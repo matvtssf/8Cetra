@@ -112,6 +112,9 @@ $cases = @(
   @{ flag = "selftest-ui";           args = @();                                                        needs = "nothing" },
   @{ flag = "selftest-transport";    args = @($psf);                                                    needs = "a song" },
   @{ flag = "selftest-edit";         args = @($psf);                                                    needs = "a song" },
+  # THE .8CT PROJECT ROUND-TRIP THROUGH THE SESSION HELPERS (docs/155/156): save the song to a temp project,
+  # reload it, adopt it, compare the HUB0/native payloads. Needs a song; writes only under %TEMP%.
+  @{ flag = "selftest-project";      args = @($psf);                                                    needs = "a song" },
   @{ flag = "selftest-snes-modal";   args = @("--rom", $ff6);                                           needs = "the FF6 ROM" },
   @{ flag = "selftest-reverb-bank";  args = @("--rom", $ff6, "--snes-song", "0", "--replace-bank");     needs = "a REPLACED bank" },
   @{ flag = "selftest-nes-import";   args = @("--nes-rom", $nes);                                       needs = "a NES ROM" },

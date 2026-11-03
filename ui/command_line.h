@@ -46,6 +46,9 @@ struct CommandLineOptions {
   QCommandLineOption playOption{QStringLiteral("uninitialised")};
   QCommandLineOption reportOption{QStringLiteral("uninitialised")};
   QCommandLineOption editTestOption{QStringLiteral("uninitialised")};
+  // The `.8CT` project round-trip through the SAME session helpers File > Save/Open use, without a file
+  // dialog: save the loaded song to a temp project, reload it, adopt it, then remove the file (docs/155/156).
+  QCommandLineOption projectTestOption{QStringLiteral("uninitialised")};
   QCommandLineOption uiTestOption{QStringLiteral("uninitialised")};
   QCommandLineOption localeOption{QStringLiteral("uninitialised")};
   QCommandLineOption stringsOption{QStringLiteral("uninitialised")};
