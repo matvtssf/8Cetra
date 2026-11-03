@@ -186,6 +186,8 @@ struct MidiChannelAnalysis {
   // Pitch-bend gestures the detector found in this channel's bend stream: the modal offers the driver's
   // own pitch slide only when at least one exists (docs/153 §153.3).
   int pitchSlideCount = 0;
+  // CC 68 (legato footswitch) events: the legato mapping is offered only when the file uses it.
+  int legatoEvents = 0;
   int ccCounts[128] = {};     // how many times each controller appears on this channel
 };
 

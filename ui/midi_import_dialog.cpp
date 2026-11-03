@@ -196,6 +196,9 @@ MidiImportDialog::MidiImportDialog(const Theme& theme, akseq::midi::MidiAnalysis
   }
   for (const akseq::midi::MidiChannelAnalysis& channel : analysis_.channels) {
     if (channel.pitchSlideCount > 0) pitchSlideDetected_ = true;
+    if (channel.sustainEvents > 0) sustainDetected_ = true;
+    if (channel.channelPressureEvents > 0) aftertouchDetected_ = true;
+    if (channel.legatoEvents > 0) legatoDetected_ = true;
   }
   {
     const akseq::config::TargetEffectCapabilities* capabilities =
@@ -206,6 +209,15 @@ MidiImportDialog::MidiImportDialog(const Theme& theme, akseq::midi::MidiAnalysis
     pitchSlideAvailable_ =
         capabilities != nullptr &&
         akseq::config::supportsNative(*capabilities, akseq::config::MidiEffectFamily::PitchSlide);
+    sustainNativeAvailable_ =
+        capabilities != nullptr &&
+        akseq::config::supportsNative(*capabilities, akseq::config::MidiEffectFamily::SustainPedal);
+    aftertouchAvailable_ =
+        capabilities != nullptr &&
+        akseq::config::supportsNative(*capabilities, akseq::config::MidiEffectFamily::Expression);
+    legatoAvailable_ =
+        capabilities != nullptr &&
+        akseq::config::supportsNative(*capabilities, akseq::config::MidiEffectFamily::Legato);
   }
 
   auto* vibratoRow = new QHBoxLayout();
@@ -295,6 +307,70 @@ MidiImportDialog::MidiImportDialog(const Theme& theme, akseq::midi::MidiAnalysis
   pitchRow->addStretch(1);
   column->addLayout(pitchRow);
 
+  // ---- sustain pedal, aftertouch, legato (docs/153 §153.3) -------------------------------------
+  auto* sustainRow = new QHBoxLayout();
+  sustainRow->setContentsMargins(0, 0, 0, 0);
+  sustainRow->setSpacing(metrics::kPadSmall);
+  auto* sustainLabel = new QLabel(locText("midiimport.sustain"), this);
+  sustainLabel->setObjectName(QStringLiteral("formLabel"));
+  sustain_ = new QComboBox(this);
+  sustain_->setObjectName(QStringLiteral("midiImportSustain"));
+  sustain_->addItem(locText("midiimport.sustain.baked"));
+  sustain_->addItem(locText("midiimport.sustain.events"));
+  if (!sustainDetected_) {
+    sustain_->setEnabled(false);
+    sustain_->setToolTip(locText("midiimport.sustain.none"));
+  } else if (!sustainNativeAvailable_) {
+    sustain_->setEnabled(false);
+    sustain_->setToolTip(locText("midiimport.sustain.unavailable"));
+  }
+  sustainRow->addWidget(sustainLabel);
+  sustainRow->addWidget(sustain_);
+  sustainRow->addStretch(1);
+  column->addLayout(sustainRow);
+
+  auto* aftertouchRow = new QHBoxLayout();
+  aftertouchRow->setContentsMargins(0, 0, 0, 0);
+  aftertouchRow->setSpacing(metrics::kPadSmall);
+  auto* aftertouchLabel = new QLabel(locText("midiimport.aftertouch"), this);
+  aftertouchLabel->setObjectName(QStringLiteral("formLabel"));
+  aftertouch_ = new QComboBox(this);
+  aftertouch_->setObjectName(QStringLiteral("midiImportAftertouch"));
+  aftertouch_->addItem(locText("midiimport.aftertouch.off"));
+  aftertouch_->addItem(locText("midiimport.aftertouch.expression"));
+  if (!aftertouchDetected_) {
+    aftertouch_->setEnabled(false);
+    aftertouch_->setToolTip(locText("midiimport.aftertouch.none"));
+  } else if (!aftertouchAvailable_) {
+    aftertouch_->setEnabled(false);
+    aftertouch_->setToolTip(locText("midiimport.aftertouch.none"));
+  }
+  aftertouchRow->addWidget(aftertouchLabel);
+  aftertouchRow->addWidget(aftertouch_);
+  aftertouchRow->addStretch(1);
+  column->addLayout(aftertouchRow);
+
+  auto* legatoRow = new QHBoxLayout();
+  legatoRow->setContentsMargins(0, 0, 0, 0);
+  legatoRow->setSpacing(metrics::kPadSmall);
+  auto* legatoLabel = new QLabel(locText("midiimport.legato"), this);
+  legatoLabel->setObjectName(QStringLiteral("formLabel"));
+  legato_ = new QComboBox(this);
+  legato_->setObjectName(QStringLiteral("midiImportLegato"));
+  legato_->addItem(locText("midiimport.legato.baked"));
+  legato_->addItem(locText("midiimport.legato.slur"));
+  if (!legatoDetected_) {
+    legato_->setEnabled(false);
+    legato_->setToolTip(locText("midiimport.legato.none"));
+  } else if (!legatoAvailable_) {
+    legato_->setEnabled(false);
+    legato_->setToolTip(locText("midiimport.legato.unavailable"));
+  }
+  legatoRow->addWidget(legatoLabel);
+  legatoRow->addWidget(legato_);
+  legatoRow->addStretch(1);
+  column->addLayout(legatoRow);
+
   auto* calibrationNote = new QLabel(locText("midiimport.calibration.defaults"), this);
   calibrationNote->setWordWrap(true);
   calibrationNote->setObjectName(QStringLiteral("midiImportCalibrationNote"));
@@ -370,6 +446,17 @@ void MidiImportDialog::applyPreset(int presetIndex) {
   if (pitch_ != nullptr) {
     pitch_->setCurrentIndex(recommended && pitchSlideDetected_ && pitchSlideAvailable_ ? 1 : 0);
   }
+  if (sustain_ != nullptr) {
+    sustain_->setCurrentIndex(
+        recommended && sustainDetected_ && sustainNativeAvailable_ ? 1 : 0);
+  }
+  if (aftertouch_ != nullptr) {
+    aftertouch_->setCurrentIndex(
+        recommended && aftertouchDetected_ && aftertouchAvailable_ ? 1 : 0);
+  }
+  if (legato_ != nullptr) {
+    legato_->setCurrentIndex(recommended && legatoDetected_ && legatoAvailable_ ? 1 : 0);
+  }
   if (vibrato_ != nullptr) {
     if (vibratoDetected_ && vibratoNativeAvailable_) {
       vibrato_->setCurrentIndex(recommended ? 1 : 0);
@@ -404,6 +491,21 @@ void MidiImportDialog::readControlsIntoChoices() {
                              ? akseq::midi::MidiEffectChoice::Native
                              : akseq::midi::MidiEffectChoice::Baked;
   }
+  if (sustain_ != nullptr) {
+    choices_.sustainPedal = sustain_->isEnabled() && sustain_->currentIndex() == 1
+                                ? akseq::midi::MidiEffectChoice::Native
+                                : akseq::midi::MidiEffectChoice::Baked;
+  }
+  if (aftertouch_ != nullptr) {
+    choices_.aftertouch = aftertouch_->isEnabled() && aftertouch_->currentIndex() == 1
+                              ? akseq::midi::MidiEffectChoice::Native
+                              : akseq::midi::MidiEffectChoice::Off;
+  }
+  if (legato_ != nullptr) {
+    choices_.legato = legato_->isEnabled() && legato_->currentIndex() == 1
+                          ? akseq::midi::MidiEffectChoice::Native
+                          : akseq::midi::MidiEffectChoice::Baked;
+  }
   if (vibrato_ != nullptr) {
     choices_.vibrato.how = vibrato_->isEnabled() && vibrato_->currentIndex() == 1
                                ? akseq::midi::MidiEffectChoice::Native
@@ -431,7 +533,7 @@ void MidiImportDialog::readControlsIntoChoices() {
 
 QString MidiImportDialog::summary() const {
   return QStringLiteral("midiimport: target=%1 preset=%2 levels=%3 reverb=%4 markers=%5 vibrato=%6 "
-                        "delay=%7 pitch=%8 peak=%9")
+                        "delay=%7 pitch=%8 sustain=%9 aftertouch=%10 legato=%11 peak=%12")
       .arg(fromId(targetDriverId_))
       .arg(preset_ != nullptr ? preset_->currentText() : QString())
       .arg(levels_ != nullptr ? levels_->currentText() : QString())
@@ -441,6 +543,9 @@ QString MidiImportDialog::summary() const {
       .arg(vibrato_ != nullptr ? vibrato_->currentText() : QString())
       .arg(vibratoDelay_ != nullptr ? vibratoDelay_->currentText() : QString())
       .arg(pitch_ != nullptr ? pitch_->currentText() : QString())
+      .arg(sustain_ != nullptr ? sustain_->currentText() : QString())
+      .arg(aftertouch_ != nullptr ? aftertouch_->currentText() : QString())
+      .arg(legato_ != nullptr ? legato_->currentText() : QString())
       .arg(analysis_.peakNotes);
 }
 

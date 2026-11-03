@@ -60,22 +60,6 @@ bool isLoopEndText(std::string_view text) {
   return normalized == "loopend" || normalized == "loopfinish" || normalized == "loopendpoint";
 }
 
-bool sysexIsReset(const std::vector<std::uint8_t>& bytes) {
-  // GM reset: F0 7E <dev> 09 01 F7. GS reset: F0 41 <dev> 42 12 40 00 7F 00 41 F7.
-  // XG reset: F0 43 <dev> 4C 00 00 7E 00 F7. The device byte is ignored (7F is "all devices"; a file may
-  // name a channel). The framing bytes are already stripped by the parser, so compare windowed payloads.
-  if (bytes.size() >= 4 && bytes[0] == 0x7E && bytes[2] == 0x09 && bytes[3] == 0x01) return true;
-  if (bytes.size() >= 10 && bytes[0] == 0x41 && bytes[3] == 0x42 && bytes[4] == 0x12 &&
-      bytes[5] == 0x40 && bytes[6] == 0x00 && bytes[7] == 0x7F && bytes[8] == 0x00) {
-    return true;
-  }
-  if (bytes.size() >= 8 && bytes[0] == 0x43 && bytes[3] == 0x4C && bytes[4] == 0x00 &&
-      bytes[5] == 0x00 && bytes[6] == 0x7E) {
-    return true;
-  }
-  return false;
-}
-
 // One channel's running MIDI state, the way the file sets it. The analysis reports the END state plus the
 // extremes; per-event state changes mid-song are the conversion's business (docs/153 §153.4 requires the
 // calibration to be read as a timeline, which the converter does at event time).
@@ -115,6 +99,7 @@ struct ChannelState {
   int fineTuneCents = 0;
   int coarseTuneSemitones = 0;
   int sustainEvents = 0;
+  int legatoEvents = 0;
   int channelPressureEvents = 0;
   int polyPressureEvents = 0;
   int modulationEvents = 0;
@@ -275,6 +260,9 @@ bool analyzeMidiFile(const std::string& path, const config::InstrumentModel& mod
           case 64:
             if (event.b >= 64) ++state.sustainEvents;
             break;
+          case 68:
+            ++state.legatoEvents;
+            break;
           case 98:
             state.nrpnLsb = event.b;
             state.dataEntryIsNrpn = true;
@@ -333,6 +321,7 @@ bool analyzeMidiFile(const std::string& path, const config::InstrumentModel& mod
     channel.fineTuneCents = state.fineTuneCents;
     channel.coarseTuneSemitones = state.coarseTuneSemitones;
     channel.sustainEvents = state.sustainEvents;
+    channel.legatoEvents = state.legatoEvents;
     channel.channelPressureEvents = state.channelPressureEvents;
     channel.polyPressureEvents = state.polyPressureEvents;
     channel.modulationEvents = state.modulationEvents;
@@ -504,7 +493,7 @@ bool analyzeMidiFile(const std::string& path, const config::InstrumentModel& mod
   int resets = 0;
   int unrecognisedSysex = 0;
   for (const detail::SysexEvent& sysex : parsed.sysex) {
-    if (sysexIsReset(sysex.bytes)) {
+    if (detail::isMidiResetSysex(sysex.bytes)) {
       ++resets;
     } else {
       ++unrecognisedSysex;

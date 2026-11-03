@@ -81,6 +81,16 @@ class MidiImportDialog : public QDialog {
   QComboBox* pitch_ = nullptr;
   bool pitchSlideDetected_ = false;
   bool pitchSlideAvailable_ = false;
+  // Sustain pedal, aftertouch and legato (docs/153 §153.3).
+  QComboBox* sustain_ = nullptr;
+  QComboBox* aftertouch_ = nullptr;
+  QComboBox* legato_ = nullptr;
+  bool sustainDetected_ = false;
+  bool sustainNativeAvailable_ = false;
+  bool aftertouchDetected_ = false;
+  bool aftertouchAvailable_ = false;
+  bool legatoDetected_ = false;
+  bool legatoAvailable_ = false;
   QLabel* budget_ = nullptr;
   QPlainTextEdit* detected_ = nullptr;
 };

@@ -494,6 +494,8 @@ struct ChannelState {
   int rpnValue = -1;             // MSB<<7 | LSB of the selected RPN, -1 = none/null
   bool rpnUsed = false;          // RPN 0 actually set a sensitivity
   bool sustain = false;
+  // CC 68 legato footswitch state, so a track born while it is down opens with the slur on (docs/153 §153.3).
+  bool legatoOn = false;
   int bendCoarse = 0;
   int bendFine = 0;
   std::vector<int> tracks;       // allocated track indices, in allocation order
@@ -537,6 +539,11 @@ struct ImportStats {
   int slideEventsFolded = 0;
   int slidesClamped = 0;
   int tuningEvents = 0;
+  int pedalEvents = 0;
+  int aftertouchMapped = 0;
+  int legatoEvents = 0;
+  int legatoMapped = 0;
+  int resetEvents = 0;
 };
 
 }  // namespace
@@ -578,6 +585,16 @@ bool importMidiFile(const std::string& path, const config::InstrumentModel& mode
   // writer carries its own per-track send), so no C2/EA pair is stamped and CC 91 is counted as dropped.
   const bool keepReverb = !nativeVelocity && options.choices.reverb != MidiEffectChoice::Off;
 
+  // The target's capability row, read once: every native-vs-baked decision below is gated on it, so an
+  // effect the target would drop is never written (docs/153 §153.2).
+  const config::TargetEffectCapabilities* targetCaps = config::targetEffectCapabilities(target);
+  const auto supportsFamily = [targetCaps](config::MidiEffectFamily family) {
+    return targetCaps != nullptr && config::supportsNative(*targetCaps, family);
+  };
+  const bool canNativeSustain = supportsFamily(config::MidiEffectFamily::SustainPedal);
+  const bool canMapAftertouch = supportsFamily(config::MidiEffectFamily::Expression);
+  const bool canNativeLegato = supportsFamily(config::MidiEffectFamily::Legato);
+
   Sequence& seq = out.sequence;
   seq = Sequence{};
   seq.ppqn = kPpqn;
@@ -599,6 +616,7 @@ bool importMidiFile(const std::string& path, const config::InstrumentModel& mode
   std::vector<int> lastProgram(kMaxModelTracks, -1);
   std::vector<int> lastBendStep(kMaxModelTracks, 0);
   std::vector<int> lastBendRaw(kMaxModelTracks, 0);
+  std::vector<int> lastLegato(kMaxModelTracks, -1);  // -1 = never set, 0 = off, 1 = slur on
   std::vector<int> lastReverbDepth(kMaxModelTracks, -1);
   std::vector<int> trackChannel(kMaxModelTracks, -1);
   std::vector<bool> trackUsed(kMaxModelTracks, false);
@@ -669,6 +687,19 @@ bool importMidiFile(const std::string& path, const config::InstrumentModel& mode
           tick, 0xD8, "Tuning",
           {static_cast<std::uint8_t>(static_cast<std::int8_t>(residual))}, residual));
     }
+    if (canNativeSustain && ch.sustain &&
+        options.choices.sustainPedal == MidiEffectChoice::Native) {
+      trackEvents[static_cast<std::size_t>(track)].push_back(
+          makeControl(tick, 0xFB, "SustainPedal", {1}, 1));
+      ++stats.pedalEvents;
+    }
+    if (canNativeLegato && ch.legatoOn &&
+        options.choices.legato == MidiEffectChoice::Native) {
+      trackEvents[static_cast<std::size_t>(track)].push_back(
+          makeControl(tick, 0xCC, "SlurOn", {}));
+      lastLegato[static_cast<std::size_t>(track)] = 1;
+      ++stats.legatoMapped;
+    }
     return track;
   };
 
@@ -703,6 +734,14 @@ bool importMidiFile(const std::string& path, const config::InstrumentModel& mode
     }
     return patch;
   };
+
+  // ---- GM/GS/XG reset SysEx (docs/153 §153.3): honour the reset instead of ignoring it ---------------
+  std::vector<std::int32_t> resetTicks;
+  for (const detail::SysexEvent& sysex : parsed.sysex) {
+    if (detail::isMidiResetSysex(sysex.bytes)) resetTicks.push_back(sysex.tick);
+  }
+  std::stable_sort(resetTicks.begin(), resetTicks.end());
+  std::size_t nextReset = 0;
 
   // ---- pitch gestures, pre-computed so the walk can fold a slide into one 0xA4 (docs/153 §153.3) ------
   //
@@ -772,7 +811,6 @@ bool importMidiFile(const std::string& path, const config::InstrumentModel& mode
       }
     }
   }
-  const config::TargetEffectCapabilities* targetCaps = config::targetEffectCapabilities(target);
   const bool canNativeSlide =
       options.choices.pitch.how == MidiEffectChoice::Native && targetCaps != nullptr &&
       config::supportsNative(*targetCaps, config::MidiEffectFamily::PitchSlide);
@@ -818,6 +856,26 @@ bool importMidiFile(const std::string& path, const config::InstrumentModel& mode
   // ---- the walk ---------------------------------------------------------------------------
   for (std::size_t rawIndex = 0; rawIndex < parsed.events.size(); ++rawIndex) {
     const RawEvent& raw = parsed.events[rawIndex];
+    // A GM/GS/XG reset returns channel state to the spec defaults: bend centred, RPN cleared, pedal and
+    // slur released, bank/program back to "not chosen". Sounding notes are left to their own note-offs; the
+    // reset is a state change, not a note-off (docs/153 §153.3).
+    while (nextReset < resetTicks.size() && resetTicks[nextReset] <= raw.tick) {
+      for (ChannelState& state : channels) {
+        state.bendValue = 8192;
+        state.bendSemitones = kDefaultBendSemitones;
+        state.rpnMsb = -1;
+        state.rpnLsb = -1;
+        state.rpnValue = -1;
+        state.sustain = false;
+        state.legatoOn = false;
+        state.programKnown = false;
+        state.program = defaultPiano;  // GM reset returns the channel to the piano
+        state.bankMsb = 0;
+        state.bankLsb = 0;
+      }
+      ++stats.resetEvents;
+      ++nextReset;
+    }
     ChannelState& ch = channels[static_cast<std::size_t>(raw.ch)];
 
     switch (raw.kind) {
@@ -926,6 +984,34 @@ bool importMidiFile(const std::string& path, const config::InstrumentModel& mode
                                 ch.sounding.end());
             }
             ch.sustain = down;
+            // "Pedal events" choice (docs/153 §153.3): keep the model's own 0xFB SustainPedal on every track
+            // of the channel. Note lengths stay baked for playback/export because AKAO writers drop 0xFB by
+            // design; the report says so. Only offered where the target row keeps the pedal (ffx).
+            if (canNativeSustain &&
+                options.choices.sustainPedal == MidiEffectChoice::Native) {
+              for (const int track : ch.tracks) {
+                trackEvents[static_cast<std::size_t>(track)].push_back(makeControl(
+                    raw.tick, 0xFB, "SustainPedal",
+                    {static_cast<std::uint8_t>(down ? 1 : 0)}, down ? 1 : 0));
+                ++stats.pedalEvents;
+              }
+            }
+            break;
+          }
+          case 68: {
+            // CC 68 legato footswitch -> 0xCC SlurOn / 0xCD SlurOff where the target has the command.
+            ++stats.legatoEvents;
+            const bool down = raw.b >= 64;
+            ch.legatoOn = down;
+            if (canNativeLegato && options.choices.legato == MidiEffectChoice::Native) {
+              for (const int track : ch.tracks) {
+                if (lastLegato[static_cast<std::size_t>(track)] == (down ? 1 : 0)) continue;
+                trackEvents[static_cast<std::size_t>(track)].push_back(makeControl(
+                    raw.tick, down ? 0xCC : 0xCD, down ? "SlurOn" : "SlurOff", {}));
+                lastLegato[static_cast<std::size_t>(track)] = down ? 1 : 0;
+                ++stats.legatoMapped;
+              }
+            }
             break;
           }
           case 7:
@@ -975,7 +1061,22 @@ bool importMidiFile(const std::string& path, const config::InstrumentModel& mode
         break;
       }
 
-      case EvKind::ChannelPressure:
+      case EvKind::ChannelPressure: {
+        // "Map aftertouch to expression" (docs/153 §153.3): a channel-pressure value becomes the expression
+        // level on every track currently sounding on the channel. Off by default; polyphonic pressure is not
+        // mapped (no per-note route).
+        if (options.choices.aftertouch == MidiEffectChoice::Native && canMapAftertouch) {
+          const int level = std::clamp<int>(static_cast<int>(raw.a), 1, 127);
+          for (const SoundingNote& note : ch.sounding) {
+            if (note.sustained) continue;
+            setLevelAt(note.track, raw.tick, 0xA8, level);
+          }
+          ++stats.aftertouchMapped;
+        } else {
+          ++stats.aftertouch;
+        }
+        break;
+      }
       case EvKind::PolyPressure:
         // Aftertouch has no AKAO representation (docs/153 §153.3); it is counted so the report can name it
         // instead of the old parser's silent skip.
@@ -1581,6 +1682,33 @@ bool importMidiFile(const std::string& path, const config::InstrumentModel& mode
     out.report.push_back("tuning: " + std::to_string(stats.tuningEvents) +
                          " RPN 1/2 change(s) written as 0xC0 transpose + 0xD8 residual");
     out.applied.push_back("tuning: channel tuning from RPN 1/2 applied to every track of the channel");
+  }
+  if (stats.resetEvents > 0) {
+    out.report.push_back("reset SysEx: " + std::to_string(stats.resetEvents) +
+                         " GM/GS/XG reset(s) honoured (bend, RPN, pedal, slur and bank state returned to "
+                         "defaults)");
+  }
+  if (stats.pedalEvents > 0) {
+    out.report.push_back("sustain: " + std::to_string(stats.pedalEvents) +
+                         " 0xFB pedal event(s) written; note lengths stay baked because the AKAO writers "
+                         "drop 0xFB by design");
+    out.applied.push_back("sustain: pedal events written for the target; baked note lengths kept as well");
+  } else if (options.choices.sustainPedal == MidiEffectChoice::Native && !canNativeSustain) {
+    out.applied.push_back(
+        "sustain: pedal events requested but this target bakes pedal-held lengths only");
+  }
+  if (stats.aftertouchMapped > 0) {
+    out.report.push_back("aftertouch: " + std::to_string(stats.aftertouchMapped) +
+                         " channel-pressure event(s) mapped to expression");
+    out.applied.push_back("aftertouch: channel pressure mapped to expression");
+  }
+  if (stats.legatoMapped > 0) {
+    out.report.push_back("legato: " + std::to_string(stats.legatoMapped) +
+                         " CC 68 event(s) mapped to 0xCC/0xCD slur commands");
+    out.applied.push_back("legato: CC 68 mapped to slur on/off");
+  } else if (stats.legatoEvents > 0 &&
+             options.choices.legato == MidiEffectChoice::Native && !canNativeLegato) {
+    out.applied.push_back("legato: slur requested but this target bakes it into note lengths");
   }
 
   return true;

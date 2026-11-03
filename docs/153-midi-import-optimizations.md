@@ -306,3 +306,25 @@ now implemented end to end:
   thresholds); `tests/midi_import.cpp` pins the default per-event instant steps, the single 96-tick/12-
   semitone `0xA4`, the ffx fallback with its applied line, and the RPN 1/2 `0xC0`+`0xD8` output;
   `tests/midi_analyze.cpp` pins the detected slide gesture (and its bend census updated for the new corpus).
+### 153.11c M3b landing — sustain pedal events, aftertouch, legato, GM/GS/XG reset handling
+
+- Sustain pedal (CC 64): the "pedal events" choice writes the model's own `0xFB SustainPedal` (down/up) on
+  every track of the channel, and a track born while the pedal is down inherits the down event. Note lengths
+  stay baked because the AKAO writers drop `0xFB` by design, and the report says exactly that. The choice is
+  offered only where the target's capability row keeps the pedal (ffx); elsewhere it states that the target
+  bakes pedal-held lengths.
+- Aftertouch: channel pressure can be mapped to `0xA8` expression on every track sounding on the channel
+  (off by default; polyphonic pressure stays counted and dropped — no per-note route).
+- Legato: CC 68 is mapped to `0xCC SlurOn` / `0xCD SlurOff` on targets whose row has the slur command, with a
+  deduplicated per-track state and an inherited arm for tracks born while the switch is down. On targets that
+  bake legato the applied line names that.
+- Reset SysEx: GM (`F0 7E.. 09 01`), GS (`F0 41.. 42 12 40 00 7F 00`) and XG (`F0 43.. 4C 00 00 7E`) resets
+  are now honoured at their tick — bend, RPN selection, pedal, slur and bank/program state return to the spec
+  defaults (GM reset returns the channel to the piano) — instead of being ignored, with a report line. The
+  recognition lives in one shared helper (`midi_smf.h`) used by analysis and conversion.
+- Modal: rows for Sustain pedal, Aftertouch and Legato, each disabled with the detected-content/absent-command
+  reason, with Recommended/Match-current-behaviour defaults; 14 new en+ja keys, all resolved by
+  `--ui-strings`.
+- Tests: `tests/midi_import.cpp` pins ffx pedal `0xFB` down/up plus its report line, pressure→expression 70
+  plus its applied line, one `0xCC` + one `0xCD`, and a GM reset that returns the following note to program 0
+  with a "reset SysEx: 1" report line.

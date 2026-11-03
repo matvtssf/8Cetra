@@ -75,6 +75,15 @@ struct TrackBuilder {
     add(at, {static_cast<std::uint8_t>(0xE0 | ch), static_cast<std::uint8_t>(value & 0x7F),
              static_cast<std::uint8_t>((value >> 7) & 0x7F)});
   }
+  void channelPressure(std::uint32_t at, std::uint8_t ch, std::uint8_t value) {
+    add(at, {static_cast<std::uint8_t>(0xD0 | ch), value});
+  }
+  void sysex(std::uint32_t at, const std::vector<std::uint8_t>& payload) {
+    std::vector<std::uint8_t> event = {0xF0};
+    for (std::uint8_t b : vlq(static_cast<std::uint32_t>(payload.size()))) event.push_back(b);
+    event.insert(event.end(), payload.begin(), payload.end());
+    add(at, event);
+  }
   void tempo(std::uint32_t at, std::uint32_t usPerBeat) {
     std::vector<std::uint8_t> event = {0xFF, 0x51, 0x03,
                                        static_cast<std::uint8_t>((usPerBeat >> 16) & 0xFF),
@@ -721,6 +730,119 @@ void testPitchSlideMapping() {
   }
 
   fs::remove(kTmp);
+}
+
+void testPedalAftertouchLegatoReset() {
+  using namespace akseq::codec::akao;
+  Fixture fix;
+
+  auto collect = [](const akseq::codec::akao::Sequence& seq, std::uint8_t opcode) {
+    std::vector<const akseq::codec::akao::Event*> found;
+    for (const auto& track : seq.tracks) {
+      for (const auto& e : track.events) {
+        if (e.opcode == opcode) found.push_back(&e);
+      }
+    }
+    return found;
+  };
+
+  // 1. Sustain pedal as model 0xFB events (only where the target keeps the pedal: ffx's row does).
+  {
+    TrackBuilder t;
+    t.pc(0, 0, 0);
+    t.noteOn(0, 0, 60, 100);
+    t.cc(12, 0, 64, 127);
+    t.noteOff(24, 0, 60);
+    t.cc(48, 0, 64, 0);
+    check(writeBytes(kTmp, assemble(0, 48, {finish(t)})), "pedal: temp file written");
+    akseq::midi::MidiImportResult result;
+    akseq::midi::MidiImportOptions options;
+    options.targetDriverId = "ffx";
+    options.choices.sustainPedal = akseq::midi::MidiEffectChoice::Native;
+    check(akseq::midi::importMidiFile(kTmp, fix.model, options, result), "pedal: ffx import runs");
+    const auto pedals = collect(result.sequence, 0xFB);
+    check(pedals.size() == 2, "pedal: a down and an up event are written, got " +
+                                  std::to_string(pedals.size()));
+    if (pedals.size() == 2) {
+      check(pedals[0]->raw[0] == 1 && pedals[1]->raw[0] == 0, "pedal: down then up");
+    }
+    bool saysSo = false;
+    for (const std::string& line : result.report) {
+      if (line.find("0xFB pedal") != std::string::npos) saysSo = true;
+    }
+    check(saysSo, "pedal: the report says the lengths stay baked");
+    fs::remove(kTmp);
+  }
+
+  // 2. Channel pressure -> expression (off by default, on when chosen).
+  {
+    TrackBuilder t;
+    t.pc(0, 0, 0);
+    t.noteOn(0, 0, 60, 100);
+    t.channelPressure(12, 0, 70);
+    t.noteOff(24, 0, 60);
+    check(writeBytes(kTmp, assemble(0, 48, {finish(t)})), "aftertouch: temp file written");
+    akseq::midi::MidiImportResult result;
+    akseq::midi::MidiImportOptions options;
+    options.targetDriverId = "ff7";
+    options.choices.aftertouch = akseq::midi::MidiEffectChoice::Native;
+    check(akseq::midi::importMidiFile(kTmp, fix.model, options, result), "aftertouch: import runs");
+    bool level = false;
+    for (const auto* expression : collect(result.sequence, 0xA8)) {
+      if (expression->operand == 70) level = true;
+    }
+    check(level, "aftertouch: the pressure value became an expression level");
+    bool applied = false;
+    for (const std::string& line : result.applied) {
+      if (line.find("aftertouch: channel pressure mapped") != std::string::npos) applied = true;
+    }
+    check(applied, "aftertouch: the applied line names the mapping");
+    fs::remove(kTmp);
+  }
+
+  // 3. CC 68 legato -> 0xCC/0xCD slur commands on a target that has them.
+  {
+    TrackBuilder t;
+    t.pc(0, 0, 0);
+    t.noteOn(0, 0, 60, 100);
+    t.cc(12, 0, 68, 127);
+    t.cc(24, 0, 68, 0);
+    t.noteOff(48, 0, 60);
+    check(writeBytes(kTmp, assemble(0, 48, {finish(t)})), "legato: temp file written");
+    akseq::midi::MidiImportResult result;
+    akseq::midi::MidiImportOptions options;
+    options.targetDriverId = "ff7";
+    options.choices.legato = akseq::midi::MidiEffectChoice::Native;
+    check(akseq::midi::importMidiFile(kTmp, fix.model, options, result), "legato: import runs");
+    check(collect(result.sequence, 0xCC).size() == 1, "legato: one slur-on is written");
+    check(collect(result.sequence, 0xCD).size() == 1, "legato: one slur-off is written");
+    fs::remove(kTmp);
+  }
+
+  // 4. GM reset SysEx returns the channel to the defaults before the next note.
+  {
+    TrackBuilder t;
+    t.pc(0, 0, 40);  // violin, first
+    t.sysex(24, {0x7E, 0x7F, 0x09, 0x01, 0xF7});  // GM System On at tick 24
+    t.noteOn(24, 0, 60, 100);
+    t.noteOff(48, 0, 60);
+    check(writeBytes(kTmp, assemble(0, 48, {finish(t)})), "reset: temp file written");
+    akseq::midi::MidiImportResult result;
+    akseq::midi::MidiImportOptions options;
+    options.targetDriverId = "ff7";
+    check(akseq::midi::importMidiFile(kTmp, fix.model, options, result), "reset: import runs");
+    bool pianoAfterReset = false;
+    for (const auto* program : collect(result.sequence, 0xA1)) {
+      if (program->operand == 0) pianoAfterReset = true;
+    }
+    check(pianoAfterReset, "reset: the note after the reset plays the default piano program");
+    bool reported = false;
+    for (const std::string& line : result.report) {
+      if (line.find("reset SysEx: 1") != std::string::npos) reported = true;
+    }
+    check(reported, "reset: the report names the honoured reset");
+    fs::remove(kTmp);
+  }
 }
 
 void testTuningMapping() {

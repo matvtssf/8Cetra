@@ -67,6 +67,22 @@ struct SysexEvent {
   std::vector<std::uint8_t> bytes;
 };
 
+// Is this payload a GM/GS/XG reset? The parser strips the F0/F7 framing, so this looks at the payload:
+// GM F0 7E <dev> 09 01 F7; GS F0 41 <dev> 42 12 40 00 7F 00 41 F7; XG F0 43 <dev> 4C 00 00 7E 00 F7. The
+// device byte is ignored (7F is "all devices"; a file may name a channel).
+[[nodiscard]] inline bool isMidiResetSysex(const std::vector<std::uint8_t>& bytes) noexcept {
+  if (bytes.size() >= 4 && bytes[0] == 0x7E && bytes[2] == 0x09 && bytes[3] == 0x01) return true;
+  if (bytes.size() >= 10 && bytes[0] == 0x41 && bytes[3] == 0x42 && bytes[4] == 0x12 &&
+      bytes[5] == 0x40 && bytes[6] == 0x00 && bytes[7] == 0x7F && bytes[8] == 0x00) {
+    return true;
+  }
+  if (bytes.size() >= 8 && bytes[0] == 0x43 && bytes[3] == 0x4C && bytes[4] == 0x00 &&
+      bytes[5] == 0x00 && bytes[6] == 0x7E) {
+    return true;
+  }
+  return false;
+}
+
 struct ParsedFile {
   std::uint16_t format = 0;
   std::uint16_t division = 48;
