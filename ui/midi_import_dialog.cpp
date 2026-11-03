@@ -55,9 +55,10 @@ namespace {
 }  // namespace
 
 MidiImportDialog::MidiImportDialog(const Theme& theme, akseq::midi::MidiAnalysis analysis,
-                                   std::string targetDriverId, QWidget* parent)
+                                   std::string targetDriverId, const QString& libraryLabel,
+                                   QWidget* parent)
     : QDialog(parent), theme_(theme), analysis_(std::move(analysis)),
-      targetDriverId_(std::move(targetDriverId)) {
+      targetDriverId_(std::move(targetDriverId)), libraryLabel_(libraryLabel) {
   setWindowTitle(locText("midiimport.title"));
   setWindowFlags(Qt::Dialog | Qt::FramelessWindowHint);
   setModal(true);
@@ -452,10 +453,18 @@ void MidiImportDialog::buildTargetLine() {
   auto appendTargetNote = [this]() {
     const akseq::config::TargetEffectCapabilities* capabilities =
         akseq::config::targetEffectCapabilities(targetDriverId_);
-    if (capabilities == nullptr || capabilities->midiImportNote[0] == '\0') return;
-    budget_->setText(budget_->text() + QLatin1Char('\n') +
-                     locText("midiimport.target.note",
-                             {{"note", capabilities->midiImportNote}}));
+    if (capabilities != nullptr && capabilities->midiImportNote[0] != '\0') {
+      budget_->setText(budget_->text() + QLatin1Char('\n') +
+                       locText("midiimport.target.note",
+                               {{"note", capabilities->midiImportNote}}));
+    }
+    // Which sound library the patch matching will use (docs/153 §153.7): without this line the user
+    // cannot tell whether the imported SF2 catalog is in force or the built-in instrument list.
+    if (!libraryLabel_.isEmpty()) {
+      budget_->setText(budget_->text() + QLatin1Char('\n') +
+                       locText("midiimport.library",
+                               {{"library", libraryLabel_.toStdString()}}));
+    }
   };
   const bool over = budget.voices > 0 && analysis_.peakNotes > budget.voices;
   if (budget.voices <= 0) {

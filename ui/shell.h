@@ -53,6 +53,7 @@
 #include "akseq/config/instrument_names.h"
 #include "akseq/config/driver.h"  // `MusicSystemDriver`: `runningDriver()` returns one by reference
 #include "akseq/config/settings.h"
+#include "akseq/sf2/sf2_import.h"  // the SF2 sound library the MIDI import can patch-match against
 #include "akseq/edit/undo.h"
 #include "akseq/edit/song_edit.h"  // `ImageRewrite`: how a replaced bank reaches the exported file
 #include "akseq/loc/loc.h"  // akseq::loc::Locale — the run-time language switch's parameter type
@@ -1046,6 +1047,9 @@ class MainWindow : public QMainWindow {
   // The import/export operations behind the HUD buttons. Each is one call into `io_dialogs`, which owns
   // the file dialog and the core invocation; these only decide what to pass and what to report.
   void onImportMidi();
+  // Import a SoundFont as the session's SOUND LIBRARY (docs/153 §153.7): its editable catalog feeds the
+  // MIDI import's GM patch matching, and the full file is kept for the `.8CT` project later.
+  void onImportSoundFont();
   void onExportMidiSf2();
   // The modal supplies the render length and the fade; the File menu's own WAV entry passes the song's length
   // and no fade, which is what it did before the dialog existed.
@@ -1447,6 +1451,10 @@ class MainWindow : public QMainWindow {
   // "only use it for Impulse Tracker for now".
   std::shared_ptr<akseq::edit::NoteVelocities> velocities_;
   std::shared_ptr<const akseq::config::InstrumentModel> importedInstrumentModel_;
+  // THE SOUND LIBRARY the MIDI import patch-matches against, when one was imported (docs/153 §153.7). It
+  // holds the parsed file (PCM kept) plus the editable catalog; empty until `Import SoundFont` succeeds.
+  std::shared_ptr<const akseq::sf2::Sf2ImportResult> sf2Library_;
+  std::vector<std::string> lastSf2ImportReport_;
   Playback playback_;
   // The FF7 PC port's articulation names, read from names.json beside the bank. Empty until the user
   // supplies them, in which case every label falls back to the number — which is an honest fallback,

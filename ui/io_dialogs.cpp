@@ -767,8 +767,9 @@ std::filesystem::path pathFromUtf8(const std::string& text) {
 bool importMidi(QWidget* parent, const Theme& theme, akseq::codec::akao::Sequence& seq,
                 const akseq::config::InstrumentModel& model,
                 const std::vector<std::uint8_t>& image, const std::string& targetDriverId,
-                akseq::edit::NoteVelocities* velocities, std::vector<std::string>* report,
-                std::vector<std::string>* applied, QString* error) {
+                const QString& libraryLabel, akseq::edit::NoteVelocities* velocities,
+                std::vector<std::string>* report, std::vector<std::string>* applied,
+                QString* error) {
   if (error != nullptr) error->clear();
   // Accepted for interface parity with the shell's own state, and deliberately unread: the core's import
   // takes a path and a model, and nothing about the flattened program changes how a MIDI decodes. It is
@@ -790,7 +791,7 @@ bool importMidi(QWidget* parent, const Theme& theme, akseq::codec::akao::Sequenc
     setError(error, failure.empty() ? std::string("MIDI analysis failed") : failure);
     return false;
   }
-  MidiImportDialog dialog(theme, std::move(analysis), targetDriverId, parent);
+  MidiImportDialog dialog(theme, std::move(analysis), targetDriverId, libraryLabel, parent);
   if (dialog.exec() != QDialog::Accepted) return false;
 
   // STAGE 2 — convert with the chosen policies, into a LOCAL, then moved out on success only. A failed
@@ -814,6 +815,29 @@ bool importMidi(QWidget* parent, const Theme& theme, akseq::codec::akao::Sequenc
   // imported accents are lost before they ever reach Playback/undo/export (audit finding).
   if (velocities != nullptr) *velocities = std::move(importedVelocities);
   seq = std::move(imported);
+  return true;
+}
+
+// ---------------------------------------------------------------------------
+// SoundFont (sound library)
+// ---------------------------------------------------------------------------
+
+bool importSoundFont(QWidget* parent, const Theme& theme, akseq::sf2::Sf2ImportResult& out,
+                     std::vector<std::string>* report, QString* error) {
+  (void)theme;
+  if (error != nullptr) error->clear();
+  QString path;
+  const QString filter = fileFilter(locText("io.filter.soundfont"), QStringLiteral("*.sf2"));
+  if (!chooseOpenFile(parent, locText("io.title.importSoundFont"), filter, path)) return false;
+  std::string failure;
+  std::optional<akseq::sf2::Sf2ImportResult> imported =
+      akseq::sf2::importSf2File(songPathString(path), &failure);
+  if (!imported.has_value()) {
+    setError(error, failure.empty() ? std::string("SoundFont import failed") : failure);
+    return false;
+  }
+  if (report != nullptr) *report = imported->report;
+  out = std::move(*imported);
   return true;
 }
 

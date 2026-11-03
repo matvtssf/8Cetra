@@ -118,6 +118,9 @@ set(AKSEQ_CORE_SOURCES
   # conversion, like the modulation detector.
   src/midi/midi_pitch.cpp
   src/sf2/sf2_export.cpp
+  # SOUNDFONT IMPORT AS A SOUND LIBRARY (docs/153 §153.7): the RIFF/sfbk reader and the editable
+  # InstrumentModel build. PCM is kept as 16-bit mono; the report names every approximation.
+  src/sf2/sf2_import.cpp
   src/codec/snes/akao_snes_v1.cpp
   # THE IMPORT-DRIVER SCHEMA: one registry, so a new SNES input driver is added by implementing the
   # interface and adding an entry, rather than by editing a chain of `if`s across the shell.

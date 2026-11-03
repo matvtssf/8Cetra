@@ -548,6 +548,8 @@ status.track.soloed = トラック {track} ソロ ({count} ソロ中)
 status.track.unsoloed = トラック {track} ソロ解除 ({count} ソロ中)
 
 io.midi.import = MIDI読み込み
+io.sf2.import = SoundFont読み込み
+io.sf2.loaded = サウンドライブラリ: %1（サンプル %2、プリセット %3）
 io.midi.export = MIDI書き出し
 io.sf2.export = SF2書き出し
 io.wav.export = WAV書き出し
@@ -702,6 +704,7 @@ song.aram.unit = KiB
 
 
 menu.file.importMidi = MIDIを読み込む...
+menu.file.importSoundFont = SoundFont（サウンドライブラリ）を読み込む...
 menu.file.exportMidiSf2 = MIDI / SF2を書き出す...
 menu.file.exportWav = WAVを書き出す...
 menu.file.exportPsf = PSFを書き出す...
@@ -901,6 +904,7 @@ io.title.exportSf2 = SoundFont 2 の書き出し
 io.title.exportSpc = SPC をエクスポート
 io.title.exportWav = WAV の書き出し
 io.title.importMidi = MIDI の読み込み
+io.title.importSoundFont = SoundFont の読み込み
 #. MIDI 読み込み最適化モーダル（docs/151）。
 midiimport.title = MIDI 読み込みの最適化
 midiimport.summary = フォーマット {format}、{division} ティック/四分音符、{tracks} トラック、{channels} チャンネル、{notes} ノート、約 {seconds} 秒
@@ -958,6 +962,7 @@ midiimport.repeats.passes = 最小繰り返し回数
 midiimport.repeats.unavailable = この対象はカウントループを展開するため、繰り返し小節はそのまま書き込まれます。
 midiimport.aftertouch.unavailable = この対象にはアフタータッチの経路がないため、チャンネルプレッシャーは未変換のままです。
 midiimport.target.note = 対象の注意: %1
+midiimport.library = サウンドライブラリ: %1
 midiimport.import = 読み込み
 io.title.driverBase = ドライバーベース文書を選択（お持ちの FF9 PSF または ff8.psflib）
 io.filter.driverBase = PSF / psflib (*.psf *.minipsf *.psflib)

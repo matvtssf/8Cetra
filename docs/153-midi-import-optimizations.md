@@ -411,3 +411,32 @@ the defect was reachable headlessly.
     show their `midiImportNote` reason under the target/voice line (`midiimport.target.note`); and the
     detected pane no longer appends `calibrationSummary()` on top of the analysis's own RPN 0/5/tuning/NRPN
     lines (the duplication is gone). 2 new en+ja keys, both resolved by `--ui-strings`.
+### 153.11f M5 landing — SF2 import as a sound library
+
+- `sf2_import.{h,cpp}` — the RIFF/sfbk reader: pdta chunk walk (phdr/pbag/pmod/pgen/inst/ibag/imod/igen/
+  shdr) with every index bounds-checked, terminal records excluded, PCM read from the sdta `smpl` chunk. A
+  malformed file fails with one sentence. The parse keeps the samples (16-bit mono internally) in `Sf2File`,
+  so the whole SoundFont can travel in the `.8CT` project later (the user's 2026-11-03 decision), and builds
+  the editable `config::InstrumentModel` the Instruments tab and MIDI patch matching already consume:
+  melodic presets become instruments with GM bank/patch and key-split regions, a bank-128 Drum Kit becomes
+  one model instrument per keyed piece (the same shape the exporter writes and the importer resolves on
+  channel 10).
+- Named losses, not silent ones: stereo samples are averaged to mono and counted, out-of-range sample spans
+  are clamped and counted, non-mono/stereo types are named, and the report says that SF2 PCM playback through
+  the AKAO sample bank is not wired yet (the library is a catalog plus stored bank today).
+- Budget reporting: one deterministic line with sample count, PCM KiB, preset/instrument/drum-piece counts;
+  a second line names any instrument whose program index exceeds the AKAO byte's 127.
+- Module: `File → Import SoundFont (sound library)…` parses the file, keeps it in `sf2Library_` and stores
+  the report in `lastSf2ImportReport_`. While a library is loaded, the MIDI import's patch matching uses its
+  editable catalog instead of the loaded engine's instrument list, and the modal shows a "Sound library: …"
+  line so the user can see which catalog is in force (docs/153 §153.7).
+- Exporter structure: the audit-round fixes are now pinned directly on the exported bytes in
+  `tests/sf2_import.cpp` — generator 58 in the instrument zones (43 only in preset zones), monotonic
+  inst/ibag indices with melodic entries before drum zones, exactly one "Drum Kit" preset, and terminal
+  EOP/pbag gen indices equal to the exact preset-zone and preset-generator counts. The same file reads the
+  bytes back through the new parser: sample names/PCM, preset resolution, GM patch matching
+  (`instrumentForGm(0,0)`) and the two keyed drum pieces. 29 checks, plus malformed-file cases.
+- i18n: `menu.file.importSoundFont`, `io.title.importSoundFont`, `io.sf2.import`, `io.sf2.loaded`,
+  `midiimport.library` in en and ja, all resolved by `--ui-strings`. The modal's library row only appears
+  with a loaded library, so the headless shot dialog (which has none) cannot photograph it; its copy is
+  verified through `--ui-strings` and the reader through the core tests.

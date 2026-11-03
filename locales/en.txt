@@ -671,6 +671,8 @@ status.track.soloed = track {track} soloed ({count} soloed)
 
 #. Operation names shown in status lines: "{what} complete" / "{what} failed".
 io.midi.import = MIDI import
+io.sf2.import = SoundFont import
+io.sf2.loaded = Sound library: %1 (%2 samples, %3 presets)
 io.midi.export = MIDI export
 io.sf2.export = SF2 export
 io.wav.export = WAV export
@@ -867,6 +869,7 @@ song.aram.unit = KiB
 #. File menu: import and export. Moved here from the status-bar buttons, where a file operation did not
 #. belong. The operation NAMES reuse the io.* keys the status lines already use.
 menu.file.importMidi = Import MIDI...
+menu.file.importSoundFont = Import SoundFont (sound library)...
 menu.file.exportMidiSf2 = Export MIDI / SF2...
 menu.file.exportWav = Export WAV...
 menu.file.exportPsf = Export PSF...
@@ -1089,6 +1092,7 @@ io.title.exportSf2 = Export SoundFont 2
 io.title.exportSpc = Export SPC
 io.title.exportWav = Export WAV
 io.title.importMidi = Import MIDI
+io.title.importSoundFont = Import SoundFont
 #. The MIDI import optimization modal (docs/151). `midiimport.summary` and the two budget keys take
 #. substitutions; the calibration line is shown once per channel that overrides the GM defaults.
 midiimport.title = MIDI import optimizations
@@ -1147,6 +1151,7 @@ midiimport.repeats.passes = Minimum repeats
 midiimport.repeats.unavailable = This target expands counted loops; repeated bars stay written out.
 midiimport.aftertouch.unavailable = This target has no aftertouch routing; channel pressure stays unmapped.
 midiimport.target.note = Target note: %1
+midiimport.library = Sound library: %1
 midiimport.import = Import
 io.title.driverBase = Choose the driver base document (your own FF9 PSF or ff8.psflib)
 io.filter.driverBase = PSF / psflib (*.psf *.minipsf *.psflib)

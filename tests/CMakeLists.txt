@@ -291,6 +291,12 @@ add_executable(midi_repeats midi_repeats.cpp)
 target_link_libraries(midi_repeats PRIVATE akseq_core)
 target_compile_options(midi_repeats PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
 add_test(NAME midi_repeats COMMAND midi_repeats)
+# SF2 SOUND-LIBRARY IMPORT (docs/153 §153.7, sf2_import.h) plus the exporter structure fixed in the audit
+# round: the test writes a small bank/model through the real exporter and reads the bytes back two ways.
+add_executable(sf2_import sf2_import.cpp)
+target_link_libraries(sf2_import PRIVATE akseq_core)
+target_compile_options(sf2_import PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
+add_test(NAME sf2_import COMMAND sf2_import)
 # THE MIDI PITCH GESTURE DETECTOR (docs/153 §153.3, midi_pitch.h): slides vs instant bends. Fixture-free.
 add_executable(midi_pitch midi_pitch.cpp)
 target_link_libraries(midi_pitch PRIVATE akseq_core)

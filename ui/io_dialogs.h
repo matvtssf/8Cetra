@@ -35,6 +35,7 @@
 #include "akseq/edit/song_edit.h"  // Shift, and the ImageRewrite a replaced bank travels through
 #include "akseq/play/akao_bank.h"
 #include "akseq/play/player.h"
+#include "akseq/sf2/sf2_import.h"  // Sf2ImportResult: the sound library the import modal/action returns
 
 #include <QCheckBox>  // the mapper's "noise" checkbox column
 #include <QDialog>
@@ -129,10 +130,20 @@ struct Theme;
                               const akseq::config::InstrumentModel& model,
                               const std::vector<std::uint8_t>& image,
                               const std::string& targetDriverId,
+                              const QString& libraryLabel,
                               akseq::edit::NoteVelocities* velocities,
                               std::vector<std::string>* report,
                               std::vector<std::string>* applied,
                               QString* error);
+
+// Import a SoundFont as the session's SOUND LIBRARY (docs/153 §153.7): the parsed file keeps its PCM, and
+// `model` is the editable catalog the MIDI import patch-matches against. `report` receives the deterministic
+// English lines (sample/preset/instrument/drum counts, PCM size, every named approximation).
+[[nodiscard]] bool importSoundFont(QWidget* parent,
+                                   const Theme& theme,
+                                   akseq::sf2::Sf2ImportResult& out,
+                                   std::vector<std::string>* report,
+                                   QString* error);
 
 // ---------------------------------------------------------------------------
 // Export

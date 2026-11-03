@@ -40,9 +40,11 @@ class MidiImportDialog : public QDialog {
 
  public:
   // `analysis` is the result of midi::analyzeMidiFile(); `targetDriverId` is the session's output target
-  // (the capability table decides which families may be offered natively).
+  // (the capability table decides which families may be offered natively). `libraryLabel` names the SF2
+  // sound library the import will patch-match against, when one is loaded (docs/153 §153.7).
   MidiImportDialog(const Theme& theme, akseq::midi::MidiAnalysis analysis,
-                   std::string targetDriverId, QWidget* parent = nullptr);
+                   std::string targetDriverId, const QString& libraryLabel = QString(),
+                   QWidget* parent = nullptr);
 
   // The policies the user chose. Valid after Accepted.
   [[nodiscard]] const akseq::midi::MidiImportChoices& choices() const { return choices_; }
@@ -99,6 +101,7 @@ class MidiImportDialog : public QDialog {
   bool loopDetected_ = false;
   QLabel* budget_ = nullptr;
   QPlainTextEdit* detected_ = nullptr;
+  QString libraryLabel_;
 };
 
 }  // namespace akseq::ui

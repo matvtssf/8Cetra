@@ -3794,6 +3794,10 @@ void MainWindow::buildUi() {
   };
   addFileAction("menu.file.importMidi", [this]() { onImportMidi(); },
                 [this]() { return hasSong(); });
+  // SOUND LIBRARY (docs/153 §153.7): the SF2 import feeds the MIDI modal's patch matching; it is not a
+  // song import and does not replace the sequence, so it stays its own menu entry.
+  addFileAction("menu.file.importSoundFont", [this]() { onImportSoundFont(); },
+                [this]() { return hasSong(); });
   // ONE EXPORT ENTRY. The user: "The Export entries under the File menu can be consolidated to just 'Export' and
   // open the same modal." Four items made the user choose a format before seeing what the formats were, and each
   // opened a bare file picker with no say over length or fade. The four handlers still exist and still run — the
@@ -5950,12 +5954,23 @@ void MainWindow::onImportMidi() {
   //
   // docs/153 §153.2: the session's output target and the conversion report travel with the import now.
   // The report used to be discarded, which is why every "counted and dropped" class was invisible.
+  //
+  // docs/153 §153.7: when a SoundFont sound library is loaded, ITS catalog is the one GM patch matching
+  // resolves against, and the modal says so.
+  const akseq::config::InstrumentModel& midiModel =
+      sf2Library_ != nullptr ? sf2Library_->model : instrumentModel_;
+  QString libraryLabel;
+  if (sf2Library_ != nullptr) {
+    qlonglong sampleCount = static_cast<qlonglong>(sf2Library_->file.samples.size());
+    libraryLabel = QString::fromStdString(sf2Library_->file.name) + QStringLiteral(" (") +
+                   QString::number(sampleCount) + QStringLiteral(" samples)");
+  }
   std::vector<std::string> midiReport;
   std::vector<std::string> midiApplied;
   akseq::edit::NoteVelocities importedVelocities;
-  const bool ok = akseq::ui::importMidi(this, theme_, seq_, instrumentModel_, flattened_,
-                                        playback_.playbackTargetDriver(), &importedVelocities,
-                                        &midiReport, &midiApplied, &error);
+  const bool ok = akseq::ui::importMidi(this, theme_, seq_, midiModel, flattened_,
+                                        playback_.playbackTargetDriver(), libraryLabel,
+                                        &importedVelocities, &midiReport, &midiApplied, &error);
   if (ok) {
     // The analysis/conversion lines and the per-policy lines are kept together: the modal showed the
     // analysis, the conversion report says what happened, and `applied` says which choices were honoured.
@@ -6006,6 +6021,28 @@ void MainWindow::onImportMidi() {
   playback_.setReverbSoloed(reverbSoloed_);
   refreshEditActions();
   refreshFromModel();
+}
+
+void MainWindow::onImportSoundFont() {
+  if (!hasSong()) return;
+  QString error;
+  akseq::sf2::Sf2ImportResult library;
+  std::vector<std::string> report;
+  if (!akseq::ui::importSoundFont(this, theme_, library, &report, &error)) {
+    reportIoResult(this, statusBar(), false, error, uiText("io.sf2.import"));
+    return;
+  }
+  // Keep the whole file (PCM included): the user's 2026-11-03 decision is that a SoundFont's full bank
+  // travels in the project file. The editable catalog is what the MIDI modal patch-matches against now.
+  const std::size_t sampleCount = library.file.samples.size();
+  const std::size_t presetCount = library.file.presets.size();
+  sf2Library_ = std::make_shared<const akseq::sf2::Sf2ImportResult>(std::move(library));
+  lastSf2ImportReport_ = std::move(report);
+  statusBar()->showMessage(uiText("io.sf2.loaded",
+                                  {{"library", sf2Library_->file.name},
+                                   {"samples", std::to_string(sampleCount)},
+                                   {"presets", std::to_string(presetCount)}}),
+                           8000);
 }
 
 void MainWindow::onExportMidiSf2() {
@@ -10064,7 +10101,8 @@ std::vector<std::string> MainWindow::uiStringsReport() const {
   "midiimport.legato.none", "midiimport.legato.unavailable",
   "midiimport.repeats", "midiimport.repeats.baked", "midiimport.repeats.fold",
   "midiimport.repeats.markers", "midiimport.repeats.passes", "midiimport.repeats.unavailable",
-  "midiimport.aftertouch.unavailable", "midiimport.target.note",
+  "midiimport.aftertouch.unavailable", "midiimport.target.note", "midiimport.library",
+  "menu.file.importSoundFont", "io.title.importSoundFont", "io.sf2.import", "io.sf2.loaded",
   };
   const std::size_t total = sizeof(keys) / sizeof(keys[0]);
   int failed = 0;
@@ -15185,7 +15223,7 @@ QWidget* MainWindow::dialogForCheck(const QString& which) {
       return nullptr;
     }
     auto* midiDialog = new MidiImportDialog(theme_, std::move(analysis),
-                                            playback_.playbackTargetDriver(), this);
+                                            playback_.playbackTargetDriver(), QString(), this);
     std::printf("%s\n", midiDialog->summary().toUtf8().constData());
     std::fflush(stdout);
     return midiDialog;
