@@ -3,13 +3,47 @@
 #include "akseq/edit/effect_lanes.h"
 #include "akseq/view/piano_roll.h"
 
+#include <QFile>
 #include <QFontDatabase>
+#include <QGuiApplication>
 #include <array>
 #include <utility>
 
 namespace akseq::ui {
 
 namespace {
+
+void ensureBundledFontsRegistered() {
+  if (QGuiApplication::instance() == nullptr) return;
+  static bool registered = false;
+  if (registered) return;
+  registered = true;
+  static constexpr const char* kFontResources[] = {
+      ":/fonts/Inter-Regular.ttf",
+      ":/fonts/Inter-SemiBold.ttf",
+      ":/fonts/JetBrainsMono-Regular.ttf",
+      ":/fonts/JetBrainsMono-Bold.ttf",
+      ":/fonts/NotoMusic-Regular.ttf",
+  };
+  for (const char* path : kFontResources) {
+    const QString resourcePath = QString::fromLatin1(path);
+    if (QFile::exists(resourcePath)) {
+      (void)QFontDatabase::addApplicationFont(resourcePath);
+    }
+  }
+}
+
+QString defaultUiFontFamily() {
+  ensureBundledFontsRegistered();
+  const QString bundled = QStringLiteral("Inter");
+  if (QGuiApplication::instance() != nullptr && QFontDatabase::hasFamily(bundled)) {
+    return bundled;
+  }
+  if (QGuiApplication::instance() != nullptr) {
+    return QFontDatabase::systemFont(QFontDatabase::GeneralFont).family();
+  }
+  return bundled;
+}
 
 // One hand-built dark theme. The values are ordered rather than picked: each surface is a fixed
 // step lighter than the one behind it, and each text level a fixed step brighter than the last.
@@ -51,23 +85,31 @@ QColor Theme::trackColour(int track) const {
 }
 
 QFont Theme::uiFont(int pointSizeDelta, bool bold) const {
-  QFont f(uiFontFamily.isEmpty() ? QStringLiteral("Segoe UI") : uiFontFamily);
+  ensureBundledFontsRegistered();
+  QFont f(uiFontFamily.isEmpty() ? defaultUiFontFamily() : uiFontFamily);
   f.setPointSizeF(qMax(6.0, 9.0 + pointSizeDelta));
   if (bold) f.setWeight(QFont::DemiBold);
   return f;
 }
 
 QFont Theme::monoFont() {
-  // The system fixed face, because the MML document is a column of aligned tokens. The size lives here so a
-  // pane does not carry its own 9.5 (audit UI-25).
-  QFont f = QFontDatabase::systemFont(QFontDatabase::FixedFont);
+  // Bundled JetBrains Mono (SIL OFL 1.1) so the MML document, Tracker grid and Hex viewer have
+  // identical character cell metrics across Windows, macOS and Linux. Falls back to the system
+  // fixed face if a test target links without the font resource bundle.
+  ensureBundledFontsRegistered();
+  const QString bundledMono = QStringLiteral("JetBrains Mono");
+  QFont f = (QGuiApplication::instance() != nullptr && QFontDatabase::hasFamily(bundledMono))
+                ? QFont(bundledMono)
+                : QFontDatabase::systemFont(QFontDatabase::FixedFont);
+  f.setStyleHint(QFont::Monospace);
+  f.setFixedPitch(true);
   f.setPointSizeF(9.5);
   return f;
 }
 
 Theme Theme::dark() {
   Theme t;
-  t.uiFontFamily = QStringLiteral("Segoe UI");
+  t.uiFontFamily = defaultUiFontFamily();
 
   t.windowBg = rgb(kWindow);
   t.paneBg = rgb(kPane);

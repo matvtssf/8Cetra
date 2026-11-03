@@ -401,7 +401,7 @@ std::string renderPianoRollSvg(const Sequence& seq, const PianoRollOptions& opti
   svg += "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"" + formatInt(layout.width) +
          "\" height=\"" + formatInt(layout.height) + "\" viewBox=\"0 0 " + formatInt(layout.width) +
          " " + formatInt(layout.height) +
-         "\" font-family=\"Segoe UI, Helvetica, Arial, sans-serif\">\n";
+         "\" font-family=\"Inter, -apple-system, BlinkMacSystemFont, Segoe UI, Helvetica, Arial, sans-serif\">\n";
   svg += "<rect width=\"100%\" height=\"100%\" fill=\"#12141a\"/>\n";
 
   const std::string title = options.title.empty() ? std::string("AKAO sequence") : options.title;

@@ -1,11 +1,11 @@
 // Musical glyphs for the Score page (docs/149).
 //
 // WHY A FONT AND NOT PAINTED PATHS. The page needs clefs, rests, accidentals and a metronome mark. Drawing a
-// treble clef by hand is possible but a page of hand-drawn glyphs reads as "not quite sheet music", and the
-// alternative - a 1.4 MB SMuFL binary in the repository - is what the icon policy deliberately avoids. The
-// system's own music font (Segoe UI Symbol on Windows) carries the Unicode Musical Symbols block, so the glyph
-// is real type at any size, in the Theme's colour, with no asset to ship. If the font is ever absent the
-// caller paints a fallback shape and the page is still readable - no glyph is allowed to leave a blank space.
+// treble clef by hand is possible but a page of hand-drawn glyphs reads as "not quite sheet music". We bundle
+// Noto Music (`:/fonts/NotoMusic-Regular.ttf`, SIL OFL 1.1) so the Unicode Musical Symbols block (U+1D100..1D1FF)
+// and BMP accidentals (U+266D..266F) render identically across Windows, macOS and Linux with no system-font
+// dependency. If a glyph is ever absent the caller paints a fallback shape and the page is still readable - no
+// glyph is allowed to leave a blank space.
 //
 // Ties, slurs, beams, stems, ledger lines and hairpins are GEOMETRY, not glyphs: they are computed from the
 // layout, so they must bend and meet at the noteheads the layout placed.

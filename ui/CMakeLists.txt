@@ -40,6 +40,17 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/8Cetra.ico")
     FILES "${CMAKE_CURRENT_SOURCE_DIR}/8Cetra.ico" "${CMAKE_CURRENT_SOURCE_DIR}/8Cetra.svg")
 endif()
 
+# BUNDLED OPEN-SOURCE FONTS (SIL OFL 1.1: Inter, JetBrains Mono, Noto Music).
+# Embedded as Qt resources under `/fonts` so UI text, monospace grids (Tracker, Hex, MML) and Score
+# notation symbols render identically across Windows, macOS and Linux with no system-font dependency.
+file(GLOB AKSEQ_BUNDLED_FONT_FILES CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/fonts/*.ttf")
+if(AKSEQ_BUNDLED_FONT_FILES)
+  qt6_add_resources(akseq-qt "akseq_bundled_fonts"
+    PREFIX "/fonts"
+    BASE "${CMAKE_CURRENT_SOURCE_DIR}/fonts"
+    FILES ${AKSEQ_BUNDLED_FONT_FILES})
+endif()
+
 # THE IN-APP MCP SERVER (docs/47). Winsock + std::thread rather than QTcpServer, deliberately: a Qt network
 # class would add a runtime DLL that `tools/package_dist.ps1` does not ship today, and a missing runtime DLL
 # means the user's dist\8Cetra\8Cetra.exe will not start — the failure docs/25 exists for. `start()` is

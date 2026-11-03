@@ -209,10 +209,7 @@ ReverbDialog::ReverbDialog(const Theme& theme, const QString& effectName, int cu
       auto* paramLabel = new QLabel(params, this);
       paramLabel->setWordWrap(true);
       paramLabel->setObjectName(QStringLiteral("dialogNote"));
-      QFont mono = paramLabel->font();
-      mono.setFamily(QStringLiteral("Consolas"));
-      mono.setStyleHint(QFont::Monospace);
-      paramLabel->setFont(mono);
+      paramLabel->setFont(Theme::monoFont());
       column->addWidget(paramLabel);
     }
   }

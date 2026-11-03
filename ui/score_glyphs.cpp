@@ -2,6 +2,8 @@
 
 #include "score_glyphs.h"
 
+#include <QFile>
+#include <QFontDatabase>
 #include <QFontMetricsF>
 #include <QPainter>
 #include <QPainterPath>
@@ -47,34 +49,53 @@ char32_t codepointFor(akseq::view::ScoreSymbol symbol) {
   return 0;
 }
 
-// The families to try, in order. "Segoe UI Symbol" is the Windows music font; "Bravura" is here because a
-// machine that has SMuFL installed should use it. The rest are fallbacks with at least the BMP accidentals.
-const char* const kFamilies[] = {"Bravura", "Segoe UI Symbol", "Segoe UI Historic", "Arial Unicode MS",
-                                 "DejaVu Sans", "Arial"};
+// The families to try, in order. "Noto Music" is bundled as a Qt resource (`:/fonts/NotoMusic-Regular.ttf`,
+// SIL OFL 1.1) so every platform gets engraved Unicode Musical Symbols (U+1D100..U+1D1FF) and BMP accidentals
+// (U+266D..U+266F). System music fonts ("Bravura", "Apple Symbols" on macOS, "Segoe UI Symbol" on Windows)
+// follow as fallbacks when running a test binary compiled without the font resource bundle.
+constexpr std::array<const char*, 8> kFamilies{{
+    "Noto Music",
+    "Bravura",
+    "Apple Symbols",
+    "Segoe UI Symbol",
+    "Segoe UI Historic",
+    "Arial Unicode MS",
+    "DejaVu Sans",
+    "Arial",
+}};
+
+void ensureMusicFontRegistered() {
+  static bool registered = false;
+  if (registered) return;
+  registered = true;
+  const QString resourcePath = QStringLiteral(":/fonts/NotoMusic-Regular.ttf");
+  if (QFile::exists(resourcePath)) {
+    (void)QFontDatabase::addApplicationFont(resourcePath);
+  }
+}
 
 const QFont& glyphFont(char32_t codepoint, int* outFamilyIndex) {
-  static std::array<QFont, 6> fonts;
-  static std::array<bool, 6> checked{};
-  static std::array<bool, 6> has{};
-  for (int i = 0; i < 6; ++i) {
-    if (!checked[static_cast<std::size_t>(i)]) {
-      fonts[static_cast<std::size_t>(i)] = QFont(QString::fromLatin1(kFamilies[i]));
-      fonts[static_cast<std::size_t>(i)].setPixelSize(100);
-      const QFontMetricsF metrics(fonts[static_cast<std::size_t>(i)]);
-      has[static_cast<std::size_t>(i)] = metrics.inFontUcs4(codepoint);
-      checked[static_cast<std::size_t>(i)] = true;
+  ensureMusicFontRegistered();
+  static std::array<QFont, kFamilies.size()> fonts;
+  static bool initialized = false;
+  if (!initialized) {
+    for (std::size_t i = 0; i < kFamilies.size(); ++i) {
+      fonts[i] = QFont(QString::fromLatin1(kFamilies[i]));
+      fonts[i].setPixelSize(100);
     }
-    if (has[static_cast<std::size_t>(i)]) {
-      if (outFamilyIndex != nullptr) *outFamilyIndex = i;
-      return fonts[static_cast<std::size_t>(i)];
+    initialized = true;
+  }
+  for (std::size_t i = 0; i < kFamilies.size(); ++i) {
+    const QFontMetricsF metrics(fonts[i]);
+    if (metrics.inFontUcs4(codepoint)) {
+      if (outFamilyIndex != nullptr) *outFamilyIndex = static_cast<int>(i);
+      return fonts[i];
     }
   }
   if (outFamilyIndex != nullptr) *outFamilyIndex = -1;
-  // No installed family claims it. Returning the first lets Qt's own fallback try; the caller's
+  // No installed family claims it. Returning the bundled music font lets Qt's own fallback try; the caller's
   // `inFontUcs4` check (below) has already decided this is a best effort.
-  static QFont fallback(QStringLiteral("Segoe UI Symbol"));
-  fallback.setPixelSize(100);
-  return fallback;
+  return fonts[0];
 }
 
 }  // namespace
