@@ -9,6 +9,7 @@
 //   NVEL  per-note velocity entries (reconstructed through the public get/set API)
 //   SIDE  the sequence side tables that are not fields of Sequence (kept for the future; currently the
 //         snesEcho lives inside Sequence, so this chunk is a version marker with a reserved word)
+//   HUB0  OPTIONAL neutral hub score JSON (docs/154 schema; docs/156 H4). A v1 file without it still loads.
 //   SF2F  the full embedded SoundFont bytes (the user's 2026-11-03 decision)
 //   END   empty, so a truncated file is distinguishable from a complete one
 //
@@ -953,6 +954,11 @@ std::optional<std::vector<std::uint8_t>> encodeProject(const Project& project, s
   if (!project.nativeImage.empty()) {
     chunks.push_back(ChunkData{"NIMG", project.nativeImage});
   }
+  if (!project.hubJson.empty()) {
+    const std::span<const std::uint8_t> bytes(
+        reinterpret_cast<const std::uint8_t*>(project.hubJson.data()), project.hubJson.size());
+    chunks.push_back(ChunkData{"HUB0", std::vector<std::uint8_t>(bytes.begin(), bytes.end())});
+  }
   if (!project.soundFont.empty()) {
     chunks.push_back(ChunkData{"SF2F", project.soundFont});
   }
@@ -968,7 +974,7 @@ std::optional<std::vector<std::uint8_t>> encodeProject(const Project& project, s
   Writer manf;
   manf.u32(kProjectVersion);
   manf.u32((project.nativeAnchor ? 1u : 0u) | (project.nativeImage.empty() ? 0u : 2u) |
-           (project.soundFont.empty() ? 0u : 4u));
+           (project.soundFont.empty() ? 0u : 4u) | (project.hubJson.empty() ? 0u : 8u));
   manf.str(project.sourceDriver);
   manf.str(project.targetDriver);
   manf.str(project.sourceName);
@@ -1171,6 +1177,11 @@ std::optional<Project> decodeProject(const std::vector<std::uint8_t>& bytes, std
     project.nativeImage.assign(bytes.begin() + static_cast<std::ptrdiff_t>(it->second.first),
                                bytes.begin() + static_cast<std::ptrdiff_t>(it->second.first +
                                                                            it->second.second));
+  }
+  if (const auto it = spans.find("HUB0"); it != spans.end()) {
+    project.hubJson.assign(bytes.begin() + static_cast<std::ptrdiff_t>(it->second.first),
+                           bytes.begin() + static_cast<std::ptrdiff_t>(it->second.first +
+                                                                       it->second.second));
   }
   if (const auto it = spans.find("SF2F"); it != spans.end()) {
     project.soundFont.assign(bytes.begin() + static_cast<std::ptrdiff_t>(it->second.first),

@@ -1,0 +1,193 @@
+// Tests for the project's optional HUB0 chunk and its deterministic regeneration (docs/156 increment 12).
+//
+// Pinned: a project without a hub payload still encodes/decodes unchanged (v1 compatibility); a project WITH one
+// round-trips it byte-for-byte; the regenerator produces identical JSON on repeated calls (no clock), handles
+// the PSX and SNES source families, includes the S-DSP echo for a SNES source, and REFUSES a source whose
+// adapter needs import-time analysis a project does not store instead of emitting an incomplete hub score.
+
+#include "akseq/hub/project_hub.h"
+
+#include "akseq/codec/akao/akao_seq.h"
+#include "akseq/hub/hub_score.h"
+#include "akseq/project/project_file.h"
+
+#include <cstdint>
+#include <cstdio>
+#include <string>
+#include <vector>
+
+namespace {
+
+int g_checks = 0;
+int g_failures = 0;
+
+void check(bool condition, const std::string& what) {
+  ++g_checks;
+  if (!condition) {
+    ++g_failures;
+    std::printf("  FAIL: %s\n", what.c_str());
+  }
+}
+
+akseq::codec::akao::Sequence makeSequence() {
+  using akseq::codec::akao::Category;
+  using akseq::codec::akao::Event;
+  using akseq::codec::akao::Sequence;
+  using akseq::codec::akao::Track;
+  Sequence sequence;
+  sequence.ppqn = 48;
+  Track lead;
+  lead.endTick = 48;
+  Event tempo;
+  tempo.opcode = 0xE8;
+  tempo.category = Category::Tempo;
+  tempo.operandBytes = 2;
+  tempo.raw = {0x60, 0x64, 0};  // arbitrary period; the projection only needs a positive bpm
+  tempo.operand = 0x6460;
+  lead.events.push_back(tempo);
+  Event meter;
+  meter.opcode = 0xFD;
+  meter.category = Category::Meter;
+  meter.raw = {48, 4, 0};
+  lead.events.push_back(meter);
+  Event note;
+  note.category = Category::Note;
+  note.key = 60;
+  note.tick = 0;
+  note.duration = 10;
+  note.deltaTime = 12;
+  lead.events.push_back(note);
+  sequence.tracks = {lead};
+  sequence.noteCount = 1;
+  sequence.snesEcho.present = true;
+  sequence.snesEcho.delay = 2;
+  sequence.snesEcho.feedback = 0xAA;
+  sequence.snesEcho.volume = 90;
+  sequence.snesEcho.routingMask = 0x01;
+  sequence.snesEcho.enabled = true;
+  sequence.snesEcho.source = "fixture";
+  return sequence;
+}
+
+akseq::play::AkaoBank makeBank() {
+  akseq::play::AkaoBank bank;
+  bank.spuDest = 0;
+  akseq::play::AkaoArticulation art;
+  art.unityKey = 60;
+  art.spuLoop = 0x0100;
+  bank.articulations = {art};
+  bank.articulationNames = {"lead"};
+  return bank;
+}
+
+akseq::project::Project makeProject(const std::string& driver) {
+  akseq::project::Project project;
+  project.sequence = makeSequence();
+  project.bank = makeBank();
+  project.sourceDriver = driver;
+  project.targetDriver = "ff8";
+  project.sourceName = "hub chunk fixture";
+  project.sourceContainer = "fixture";
+  project.nativeAnchor = false;
+  return project;
+}
+
+}  // namespace
+
+int main() {
+  std::setvbuf(stdout, nullptr, _IONBF, 0);
+  using namespace akseq::hub;
+
+  std::printf("== hub chunk: deterministic regeneration for a PSX source ==\n");
+  const akseq::project::Project psx = makeProject("ff7");
+  {
+    const HubRegeneration first = regenerateProjectHub(psx);
+    check(first.ok, "psx: regeneration succeeds: " + first.reason);
+    check(!first.json.empty(), "psx: the payload is not empty");
+    const HubRegeneration second = regenerateProjectHub(psx);
+    check(second.ok && second.json == first.json,
+          "psx: two regenerations are byte-identical (no clock in the payload)");
+    const auto decoded = hubScoreFromJson(first.json);
+    check(decoded.has_value(), "psx: the payload parses through the hub reader");
+    if (decoded.has_value()) {
+      check(decoded->schemaVersion == kHubSchemaVersion, "psx: the payload carries schema version 0");
+      check(decoded->provenance.sourceDriver == "ff7", "psx: the payload names its source driver");
+      check(decoded->tracks.size() == 1 && decoded->tracks[0].notes.size() == 1,
+            "psx: the payload carries the project's note");
+    }
+  }
+
+  std::printf("== hub chunk: the .8CT container carries and preserves it ==\n");
+  {
+    akseq::project::Project withHub = psx;
+    const HubRegeneration regeneration = regenerateProjectHub(withHub);
+    check(regeneration.ok, "container: regeneration succeeds");
+    withHub.hubJson = regeneration.json;
+    std::string error;
+    const auto encoded = akseq::project::encodeProject(withHub, &error);
+    check(encoded.has_value(), "container: the project encodes with HUB0: " + error);
+    if (encoded.has_value()) {
+      const std::string marker = "HUB0";
+      bool found = false;
+      const std::string text(encoded->begin(), encoded->end());
+      found = text.find(marker) != std::string::npos;
+      check(found, "container: the bytes contain the HUB0 chunk id");
+      const auto decoded = akseq::project::decodeProject(*encoded, &error);
+      check(decoded.has_value(), "container: the project decodes: " + error);
+      if (decoded.has_value()) {
+        check(decoded->hubJson == regeneration.json, "container: the payload round-trips exactly");
+        const auto reencoded = akseq::project::encodeProject(*decoded, &error);
+        check(reencoded.has_value() && *reencoded == *encoded,
+              "container: a re-encode is byte-identical");
+        const HubRegeneration again = regenerateProjectHub(*decoded);
+        check(again.ok && again.json == decoded->hubJson,
+              "container: regenerating from the loaded model reproduces the saved payload");
+      }
+    }
+
+    // V1 COMPATIBILITY: the same project without a payload still encodes/decodes and has no HUB0.
+    akseq::project::Project withoutHub = psx;
+    withoutHub.hubJson.clear();
+    const auto bare = akseq::project::encodeProject(withoutHub, &error);
+    check(bare.has_value(), "compat: a project without a payload encodes: " + error);
+    if (bare.has_value()) {
+      const std::string text(bare->begin(), bare->end());
+      check(text.find("HUB0") == std::string::npos, "compat: no HUB0 chunk is written when absent");
+      const auto decoded = akseq::project::decodeProject(*bare, &error);
+      check(decoded.has_value() && decoded->hubJson.empty(),
+            "compat: a file without HUB0 loads with an empty payload");
+    }
+  }
+
+  std::printf("== hub chunk: SNES sources include the echo lane ==\n");
+  {
+    const akseq::project::Project snes = makeProject("ff6");
+    const HubRegeneration regeneration = regenerateProjectHub(snes);
+    check(regeneration.ok, "snes: regeneration succeeds: " + regeneration.reason);
+    check(regeneration.json.find("\"echo\"") != std::string::npos,
+          "snes: the payload carries the echo lane");
+    check(regeneration.json.find("\"delay_units_16ms\": 2") != std::string::npos,
+          "snes: the echo's hardware-unit delay is in the payload");
+    const auto decoded = hubScoreFromJson(regeneration.json);
+    check(decoded.has_value() && decoded->echo.has_value(),
+          "snes: the payload parses with an echo state");
+  }
+
+  std::printf("== hub chunk: refusals are named ==\n");
+  {
+    const akseq::project::Project midi = makeProject("midi");
+    const HubRegeneration refused = regenerateProjectHub(midi);
+    check(!refused.ok && !refused.reason.empty(), "refusal: a MIDI project is refused");
+    check(refused.reason.find("no hub adapter") != std::string::npos,
+          "refusal: the reason names the missing adapter (" + refused.reason + ")");
+
+    akseq::project::Project empty;
+    empty.sourceDriver = "ff7";
+    const HubRegeneration noSequence = regenerateProjectHub(empty);
+    check(!noSequence.ok && noSequence.reason.find("no sequence") != std::string::npos,
+          "refusal: an empty project is refused by name");
+  }
+
+  std::printf("\nchecks: %d passed, %d failed\n", g_checks - g_failures, g_failures);
+  return g_failures == 0 ? 0 : 1;
+}

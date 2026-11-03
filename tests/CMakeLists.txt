@@ -363,6 +363,12 @@ add_executable(hub_structure hub_structure.cpp)
 target_link_libraries(hub_structure PRIVATE akseq_core)
 target_compile_options(hub_structure PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
 add_test(NAME hub_structure COMMAND hub_structure)
+# HUB0 PROJECT CHUNK (docs/156 increment 12): deterministic regeneration, .8CT round-trip, v1 compatibility
+# without the chunk, SNES echo in the payload, and named refusals for sources with no adapter.
+add_executable(hub_chunk hub_chunk.cpp)
+target_link_libraries(hub_chunk PRIVATE akseq_core)
+target_compile_options(hub_chunk PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
+add_test(NAME hub_chunk COMMAND hub_chunk)
 # THE MIDI PITCH GESTURE DETECTOR (docs/153 §153.3, midi_pitch.h): slides vs instant bends. Fixture-free.
 add_executable(midi_pitch midi_pitch.cpp)
 target_link_libraries(midi_pitch PRIVATE akseq_core)

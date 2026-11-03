@@ -44,6 +44,9 @@ struct Project {
   std::string sourceName;       // display only
   std::string sourceContainer;  // the file it came from ("" when unknown)
   bool nativeAnchor = false;    // the native image is byte-faithful and must be preserved
+  // OPTIONAL HUB0 PAYLOAD (docs/156 H4): the neutral hub score as JSON (docs/154 schema v0). Empty = the file
+  // predates the hub chunk or was saved by a build that had none; the loader must accept both.
+  std::string hubJson;
 };
 
 struct SaveReport {

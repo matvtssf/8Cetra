@@ -167,3 +167,12 @@ binary and the packaged `dist\8Cetra\8Cetra.exe` verification are outstanding be
 executable is held by another agent's running dev app (PID 47328, open since 13:35), which AGENTS §7/§11 forbid
 killing. They are the first action of the next round that can reach the tree; the shell write claim is released
 in `AGENT_CHECKIN.md` so the other agent can finish its own deferred shell wiring meanwhile.
+## 155.9 Additive chunk: HUB0 (2026-11-03, docs/156 H4)
+
+`Project::hubJson` is an OPTIONAL chunk `HUB0` holding the neutral hub score JSON (docs/154 schema v0). The chunk
+table is size-addressed, so this is a v1-compatible addition: a file without HUB0 loads unchanged, and a file
+with it round-trips byte-for-byte. `hub/project_hub.{h,cpp}` regenerates the payload deterministically from the
+project's own model through the PSX/SNES source adapters (no clock in the payload); a source whose adapter needs
+import-time analysis a project does not store (MIDI `.mid` analysis, IT module stats) is refused with a one-
+sentence reason rather than emitting an incomplete hub score. The shell's Save Project writing this payload is
+the remaining integration step.

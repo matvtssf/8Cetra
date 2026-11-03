@@ -147,6 +147,8 @@ set(AKSEQ_CORE_SOURCES
   src/hub/it_projection.cpp
   # HUB STRUCTURE PROJECTION (docs/156 increment 11): peak polyphony, track/voice budgets, loop demand.
   src/hub/structure.cpp
+  # HUB0 PROJECT PAYLOAD (docs/156 increment 12): deterministic hub JSON regeneration from a project's model.
+  src/hub/project_hub.cpp
   src/codec/snes/akao_snes_v1.cpp
   # THE IMPORT-DRIVER SCHEMA: one registry, so a new SNES input driver is added by implementing the
   # interface and adding an entry, rather than by editing a chain of `if`s across the shell.
