@@ -339,6 +339,12 @@ add_executable(midi_projection midi_projection.cpp)
 target_link_libraries(midi_projection PRIVATE akseq_core)
 target_compile_options(midi_projection PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
 add_test(NAME midi_projection COMMAND midi_projection)
+# HUB ADSR -> PSX ADSR FIELDS (docs/156 increment 8): measured-lane inversion, reported quantization error,
+# legal field bytes, non-PSX refusal by name, and determinism.
+add_executable(envelope_projection envelope_projection.cpp)
+target_link_libraries(envelope_projection PRIVATE akseq_core)
+target_compile_options(envelope_projection PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
+add_test(NAME envelope_projection COMMAND envelope_projection)
 # THE MIDI PITCH GESTURE DETECTOR (docs/153 §153.3, midi_pitch.h): slides vs instant bends. Fixture-free.
 add_executable(midi_pitch midi_pitch.cpp)
 target_link_libraries(midi_pitch PRIVATE akseq_core)

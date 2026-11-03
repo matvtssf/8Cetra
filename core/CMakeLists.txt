@@ -138,6 +138,8 @@ set(AKSEQ_CORE_SOURCES
   src/hub/planner.cpp
   # THE MIDI-IMPORT -> HUB ADAPTER (docs/156 increment 7): analysis facts + converted model + SF2 identity.
   src/hub/midi_projection.cpp
+  # HUB ADSR SECONDS -> PSX ADSR FIELDS (docs/156 increment 8): the H3c inverse through the measured law.
+  src/hub/envelope_projection.cpp
   src/codec/snes/akao_snes_v1.cpp
   # THE IMPORT-DRIVER SCHEMA: one registry, so a new SNES input driver is added by implementing the
   # interface and adding an entry, rather than by editing a chain of `if`s across the shell.
