@@ -1,4 +1,4 @@
-// Akao Sequencer — calibration laws for the MIDI import (docs/151 §151.4).
+// Akao Sequencer — calibration laws for the MIDI import (docs/153 §153.4).
 //
 // Pure arithmetic: source units -> physical units -> target operands. Every constant here is either a
 // documented law (the 39-step AKAO LFO clock, the 9.375-cent 0xD8 grid, GM's default ranges) or a

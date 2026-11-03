@@ -1,4 +1,4 @@
-// Akao Sequencer — the SMF parser shared by analysis and conversion (docs/151 §151.2).
+// Akao Sequencer — the SMF parser shared by analysis and conversion (docs/153 §153.2).
 //
 // WHY THIS HEADER EXISTS. The MIDI import is now two stages: `analyzeMidiFile` shows the user what the
 // file contains and what each target driver can do with it, then `importMidiFile` converts with the chosen

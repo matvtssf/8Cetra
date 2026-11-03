@@ -22,7 +22,7 @@ using codec::akao::kMaxModelTracks;
 using codec::akao::kPpqn;
 using codec::akao::Sequence;
 using codec::akao::Track;
-// THE SHARED PARSE (docs/151 §151.2): the parser and its result types live in the internal header so the
+// THE SHARED PARSE (docs/153 §153.2): the parser and its result types live in the internal header so the
 // analysis pass (midi_analysis.cpp) reads exactly the same file conversion does.
 using detail::EvKind;
 using detail::ParsedFile;
@@ -58,7 +58,7 @@ constexpr int kDrumChannel = 9;              // "channel 10" in every MIDI docum
 // ---------------------------------------------------------------------------
 // The SMF parser. Everything structural that the old importer tolerated into silence is an
 // error here: a partial import must never report success. The parser's result types are in
-// midi_smf.h (shared with the analysis pass, docs/151 §151.2); only its implementation is here.
+// midi_smf.h (shared with the analysis pass, docs/153 §153.2); only its implementation is here.
 // ---------------------------------------------------------------------------
 
 bool readVLQ(const std::uint8_t* data, std::size_t size, std::size_t& pos, std::uint32_t& out) {
@@ -190,7 +190,7 @@ bool parseSmf(const std::vector<std::uint8_t>& data, ParsedFile& out, std::strin
           pos = trackEnd;
           break;
         } else if (metaType == 0x58 && metaLen >= 2) {
-          // THE BAR GRID (docs/151 §151.6): the repeat detector and the score both need the meter, which
+          // THE BAR GRID (docs/153 §153.6): the repeat detector and the score both need the meter, which
           // this parser used to skip. A denominator exponent over 7 is not a value an SMF player can
           // mean; it is clamped rather than shifting into undefined territory.
           detail::MeterChange meter;
@@ -230,7 +230,7 @@ bool parseSmf(const std::vector<std::uint8_t>& data, ParsedFile& out, std::strin
         if (!readVLQ(data.data(), trackEnd, pos, sysexLen) || pos + sysexLen > trackEnd) {
           return fail("Truncated SysEx event in MTrk chunk " + std::to_string(tracksFound - 1));
         }
-        // SYSEX IS KEPT, NOT SKIPPED (docs/151 §151.4): a GM/GS/XG reset changes channel state, and the
+        // SYSEX IS KEPT, NOT SKIPPED (docs/153 §153.4): a GM/GS/XG reset changes channel state, and the
         // calibration pass has to see it. Bounded like the text events.
         if (out.sysex.size() < 64 && sysexLen <= 4096) {
           detail::SysexEvent sysex;
@@ -556,7 +556,9 @@ bool importMidiFile(const std::string& path, const config::InstrumentModel& mode
   const std::string& target = options.targetDriverId;
   const bool nativeVelocity = target == "ffx" || target == "it";
   const bool oneToOne = nativeVelocity;
-  const bool keepReverb = !nativeVelocity;
+  // docs/153 §153.3: "Off" means the target has no reverb/echo unit (IT by the user's rule, and FFX's
+  // writer carries its own per-track send), so no C2/EA pair is stamped and CC 91 is counted as dropped.
+  const bool keepReverb = !nativeVelocity && options.choices.reverb != MidiEffectChoice::Off;
 
   Sequence& seq = out.sequence;
   seq = Sequence{};
@@ -785,7 +787,7 @@ bool importMidiFile(const std::string& path, const config::InstrumentModel& mode
 
       case EvKind::ChannelPressure:
       case EvKind::PolyPressure:
-        // Aftertouch has no AKAO representation (docs/151 §151.3); it is counted so the report can name it
+        // Aftertouch has no AKAO representation (docs/153 §153.3); it is counted so the report can name it
         // instead of the old parser's silent skip.
         ++stats.aftertouch;
         break;
@@ -955,7 +957,11 @@ bool importMidiFile(const std::string& path, const config::InstrumentModel& mode
       if (it == ch.ccStream.end() || ch.tracks.empty()) continue;
       std::vector<LevelChange> changes;
       LevelStats levelStats;
-      buildLevels(it->second, !oneToOne, changes, levelStats);
+      // docs/153 §153.3: the level law is a user choice. Ramp detector = the docs/143 §4 run law; the
+      // one-to-one law writes every controller change as its own set command (the FF10/IT-side rule).
+      buildLevels(it->second,
+                  !oneToOne && options.choices.levels.law == MidiLevelChoice::Law::RampDetector,
+                  changes, levelStats);
       stats.collapsed += levelStats.collapses;
       stats.ramps += levelStats.ramps;
       stats.sets += levelStats.sets;
@@ -1007,6 +1013,28 @@ bool importMidiFile(const std::string& path, const config::InstrumentModel& mode
               static_cast<std::uint8_t>((period >> 8) & 0xFF), 0};
     trackEvents[0].push_back(ev);
     lastPeriod = period;
+  }
+
+  // ---- markers, cues, text and lyrics (docs/153 §153.3) --------------------------------------
+  // The model carries these as editor markers; no target writer emits them, which is why they are a
+  // choice rather than an always-on translation. Ticks are already in the model's 48-PPQN domain.
+  int markersKept = 0;
+  if (options.choices.importMarkers) {
+    for (const detail::MidiMetaText& text : parsed.texts) {
+      if (text.type != 0x01 && text.type != 0x05 && text.type != 0x06 && text.type != 0x07) continue;
+      if (markersKept >= 256) break;
+      if (text.text.empty()) continue;
+      codec::akao::SequenceMarker marker;
+      marker.tick = text.tick;
+      marker.name = text.text;
+      // The source meta type is recorded in the description so a reader can tell a cue from a lyric.
+      marker.description = text.type == 0x06 ? "marker"
+                           : text.type == 0x07 ? "cue"
+                           : text.type == 0x05 ? "lyric"
+                                               : "text";
+      seq.markers.push_back(std::move(marker));
+      ++markersKept;
+    }
   }
 
   // ---- flush notes the file never closed ----------------------------------------------------
@@ -1172,6 +1200,30 @@ bool importMidiFile(const std::string& path, const config::InstrumentModel& mode
     line << "patches: " << stats.patchMatches << " of " << stats.patchTotal
          << " program change(s) resolved from the instrument definitions' GM settings";
     out.report.push_back(line.str());
+  }
+
+  // ---- what the chosen policies actually did (docs/153 §153.2) ------------------------------
+  // The modal shows these next to the report so a user can tell "the import did what I chose" from "the
+  // file had nothing to apply". One line per family that is wired so far; unwired families are absent
+  // rather than claiming an effect that did not happen.
+  out.applied.push_back(std::string("levels: ") +
+                        (options.choices.levels.law == MidiLevelChoice::Law::RampDetector
+                             ? "ramp detector (gestures become fades)"
+                             : "every controller change as its own value"));
+  if (nativeVelocity) {
+    out.applied.push_back("velocity: kept per note (the target's own velocity law)");
+  } else {
+    out.applied.push_back("velocity: baked into Expression at each note onset");
+  }
+  out.applied.push_back(std::string("reverb: ") +
+                        (options.choices.reverb == MidiEffectChoice::Off
+                             ? "off (no C2/EA pair; CC 91 dropped)"
+                             : "from the file / target default depth"));
+  out.applied.push_back("markers: " + std::to_string(markersKept) + " kept");
+  if (options.choices.pitch.how != MidiEffectChoice::Baked) {
+    out.applied.push_back(
+        "pitch: driver-slide mapping was selected but this build still writes instant gestures "
+        "(the slide converter lands in a later increment); nothing was silently changed");
   }
 
   return true;

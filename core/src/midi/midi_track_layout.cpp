@@ -1,4 +1,4 @@
-// Akao Sequencer — MIDI import track layout (docs/151 §151.5).
+// Akao Sequencer — MIDI import track layout (docs/153 §153.5).
 //
 // The algorithm is a greedy interval colouring per channel with a ranked free-lane choice, plus a peak
 // concurrency sweep for the hardware voice budget. The eager "reuse any free lane" rule keeps the track

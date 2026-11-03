@@ -1,4 +1,4 @@
-// Tests for the MIDI import calibration laws (docs/151 §151.4, midi_calibration.h).
+// Tests for the MIDI import calibration laws (docs/153 §153.4, midi_calibration.h).
 //
 // WHY. The modal's promise is "the driver's own vibrato, calibrated from your file" — so the arithmetic
 // that turns a CC1 value into a target depth operand, a pitch-bend gesture into cents, and a gesture into

@@ -110,18 +110,25 @@ struct Theme;
 // state and is NOT read by the core import — `midi::importMidi` takes a path and a model, and the
 // flattened program is only needed to play or re-export the result.
 //
-// `targetDriverId` is the SESSION's output target (docs/151 §151.2): the core's target-aware pipeline
+// `targetDriverId` is the SESSION's output target (docs/153 §153.2): the core's target-aware pipeline
 // needs it to decide the velocity law and to gate the driver-native choices. `report` receives the
 // deterministic conversion lines the old UI discarded; `applied` receives the per-policy lines once the
 // choices are wired. Both may be null.
 //
 // Returns false on cancel, and on a decode failure with `*error` set to the core's own message.
+//
+// `targetDriverId` is the SESSION's output target (docs/153 §153.2). The file is analysed first, the
+// optimization modal shows what was found and lets the user choose the wired policies, and only then is
+// the conversion run with those choices. `report` receives the conversion lines; `applied` receives the
+// per-policy lines ("levels: ramp detector", "markers: 3 kept"). Both may be null.
 [[nodiscard]] bool importMidi(QWidget* parent,
+                              const Theme& theme,
                               akseq::codec::akao::Sequence& seq,
                               const akseq::config::InstrumentModel& model,
                               const std::vector<std::uint8_t>& image,
                               const std::string& targetDriverId,
                               std::vector<std::string>* report,
+                              std::vector<std::string>* applied,
                               QString* error);
 
 // ---------------------------------------------------------------------------

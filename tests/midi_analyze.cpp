@@ -1,4 +1,4 @@
-// Tests for the MIDI import ANALYSIS pass (docs/151 §151.2).
+// Tests for the MIDI import ANALYSIS pass (docs/153 §153.2).
 //
 // The modal is built on this data, so the assertions are about the facts it must get right:
 //   * file-level facts (format, division, track counts, active channels, notes, tempo/meter);

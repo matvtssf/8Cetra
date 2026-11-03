@@ -1,0 +1,76 @@
+// Akao Sequencer — the MIDI import optimization modal (docs/153 §153.2/§153.3).
+//
+// WHAT IT IS FOR. A MIDI file is a performance description: volume/expression ramps, pitch-bend
+// gestures, delayed vibrato, repeated bars, patch changes. The importer can either BAKE that movement
+// into levels and notes, or use the drivers' own effects (fades, LFOs, slides, loops). Which is better
+// depends on the target, the song and the user's intent, so this dialog shows what the file contains and
+// lets the user choose per family; the import then converts with exactly those choices.
+//
+// THE SCREEN IS HONEST ABOUT WHAT IS WIRED. Only the families whose converters have landed get controls;
+// the rest are reported in the detection pane ("aftertouch: 12 events ... dropped") so nothing is hidden
+// and nothing is promised. As the remaining converters land, their rows gain controls in this dialog.
+//
+// CONVENTIONS CARRIED FROM THE OTHER MODALS: frameless with its own title row and drag strip, colours
+// only through `Theme::dialogStyleSheet()`, every string from the catalogue (en + ja), one modal close
+// button from dialog_chrome.h, and `exec()` + a result readback (no live model mutation from a dialog).
+
+#ifndef AKSEQ_UI_MIDI_IMPORT_DIALOG_H
+#define AKSEQ_UI_MIDI_IMPORT_DIALOG_H
+
+#include "akseq/midi/midi_import.h"
+
+#include "theme.h"
+
+#include <QDialog>
+#include <QString>
+
+#include <string>
+
+class QCheckBox;
+class QComboBox;
+class QLabel;
+class QPlainTextEdit;
+class QMouseEvent;
+
+namespace akseq::ui {
+
+class MidiImportDialog : public QDialog {
+  Q_OBJECT
+
+ public:
+  // `analysis` is the result of midi::analyzeMidiFile(); `targetDriverId` is the session's output target
+  // (the capability table decides which families may be offered natively).
+  MidiImportDialog(const Theme& theme, akseq::midi::MidiAnalysis analysis,
+                   std::string targetDriverId, QWidget* parent = nullptr);
+
+  // The policies the user chose. Valid after Accepted.
+  [[nodiscard]] const akseq::midi::MidiImportChoices& choices() const { return choices_; }
+
+  // One line for `--report` and the headless shot check: what the dialog would import with.
+  [[nodiscard]] QString summary() const;
+
+ protected:
+  void mousePressEvent(QMouseEvent* event) override;
+
+ private:
+  void applyPreset(int presetIndex);
+  void readControlsIntoChoices();
+  void buildTargetLine();
+  [[nodiscard]] QString calibrationSummary() const;
+
+  Theme theme_;
+  akseq::midi::MidiAnalysis analysis_;
+  std::string targetDriverId_;
+  akseq::midi::MidiImportChoices choices_;
+
+  QComboBox* preset_ = nullptr;
+  QComboBox* levels_ = nullptr;
+  QComboBox* reverb_ = nullptr;
+  QCheckBox* markers_ = nullptr;
+  QLabel* budget_ = nullptr;
+  QPlainTextEdit* detected_ = nullptr;
+};
+
+}  // namespace akseq::ui
+
+#endif  // AKSEQ_UI_MIDI_IMPORT_DIALOG_H

@@ -1,4 +1,4 @@
-// Akao Sequencer — SOURCE -> PHYSICAL -> TARGET calibration for MIDI import (docs/151 §151.4).
+// Akao Sequencer — SOURCE -> PHYSICAL -> TARGET calibration for MIDI import (docs/153 §153.4).
 //
 // WHY THIS IS A MODULE. "Use the driver's native vibrato" is only honest if the importer can say what
 // pitch excursion the file asked for and what operand produces it on the chosen target. Three different

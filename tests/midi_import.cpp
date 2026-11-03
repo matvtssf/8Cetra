@@ -82,6 +82,12 @@ struct TrackBuilder {
                                        static_cast<std::uint8_t>(usPerBeat & 0xFF)};
     add(at, event);
   }
+  void marker(std::uint32_t at, const std::string& text) {
+    std::vector<std::uint8_t> event = {0xFF, 0x06};
+    for (std::uint8_t b : vlq(static_cast<std::uint32_t>(text.size()))) event.push_back(b);
+    event.insert(event.end(), text.begin(), text.end());
+    add(at, event);
+  }
 };
 
 void appendU32(std::vector<std::uint8_t>& out, std::uint32_t v) {
@@ -524,6 +530,82 @@ void testOldApiShim() {
   check(!report.empty(), "and hands back the report");
 }
 
+void testChoicesWired() {
+  using namespace akseq::codec::akao;
+  Fixture fix;
+  TrackBuilder t;
+  t.marker(0, "loopStart");
+  t.cc(0, 0, 91, 40);   // reverb send
+  t.pc(0, 0, 0);
+  t.noteOn(0, 0, 60, 100);
+  for (int i = 0; i < 12; ++i) {
+    t.cc(static_cast<std::uint32_t>(10 + i * 12), 0, 7, static_cast<std::uint8_t>(64 + i * 4));
+  }
+  t.noteOff(240, 0, 60);
+  const std::vector<std::uint8_t> bytes = assemble(0, 48, {finish(t)});
+  check(writeBytes(kTmp, bytes), "choices: temp file written");
+
+  auto countAcrossTracks = [](const akseq::codec::akao::Sequence& seq, std::uint8_t opcode) {
+    int n = 0;
+    for (const auto& track : seq.tracks) {
+      for (const auto& e : track.events) {
+        if (e.opcode == opcode) ++n;
+      }
+    }
+    return n;
+  };
+
+  // 1. The convenience defaults are still the old import: no markers, fades detected, CC 91 carried.
+  {
+    akseq::midi::MidiImportResult result;
+    std::string err;
+    akseq::midi::MidiImportOptions options;  // defaults
+    check(akseq::midi::importMidiFile(kTmp, fix.model, options, result, &err),
+          "choices: default import runs: " + err);
+    check(result.sequence.markers.empty(),
+          "choices: the default import still drops markers (old behaviour)");
+    check(countAcrossTracks(result.sequence, 0xC2) > 0,
+          "choices: the default import still carries the CC 91 reverb send");
+    check(countAcrossTracks(result.sequence, 0xA9) > 0,
+          "choices: the ramp detector still turns the dense CC 7 stream into an expression fade");
+  }
+
+  // 2. Keep markers + reverb off + one-to-one levels, as the modal's choices would request them.
+  {
+    akseq::midi::MidiImportResult result;
+    std::string err;
+    akseq::midi::MidiImportOptions options;
+    options.choices.importMarkers = true;
+    options.choices.reverb = akseq::midi::MidiEffectChoice::Off;
+    options.choices.levels.law = akseq::midi::MidiLevelChoice::Law::OneToOne;
+    check(akseq::midi::importMidiFile(kTmp, fix.model, options, result, &err),
+          "choices: configured import runs: " + err);
+    check(result.sequence.markers.size() == 1,
+          "choices: the marker is kept when the modal asks for it, got " +
+              std::to_string(result.sequence.markers.size()));
+    check(!result.sequence.markers.empty() && result.sequence.markers[0].name == "loopStart",
+          "choices: the kept marker carries its text");
+    check(countAcrossTracks(result.sequence, 0xC2) == 0,
+          "choices: reverb Off writes no 0xC2 send");
+    check(countAcrossTracks(result.sequence, 0xA9) == 0,
+          "choices: the one-to-one level law writes no fades");
+    check(countAcrossTracks(result.sequence, 0xA3) >= 6,
+          "choices: and every level change is its own set command");
+    bool reverbDropped = false;
+    for (const std::string& line : result.report) {
+      if (line.find("CC 91") != std::string::npos) reverbDropped = true;
+    }
+    check(reverbDropped, "choices: the dropped reverb controller is named in the report");
+    bool appliedShown = false;
+    for (const std::string& line : result.applied) {
+      if (line.find("reverb: off") != std::string::npos) appliedShown = true;
+    }
+    check(appliedShown, "choices: the applied policy line says reverb is off");
+  }
+
+  fs::remove(kTmp);
+}
+
 }  // namespace
 
 int main() {
@@ -539,6 +621,7 @@ int main() {
     testBankSelectAndTrimming();
     testPolyphonyAndStealing();
     testOldApiShim();
+    testChoicesWired();
   } catch (const std::exception& e) {
     std::printf("THREW std::exception: %s\n", e.what());
     return 2;

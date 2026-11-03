@@ -20,6 +20,8 @@
 #include "akseq/edit/modulation.h"
 #include "modulation_dialog.h"
 #include "io_dialogs.h"
+#include "midi_import_dialog.h"  // the MIDI import optimization modal, photographed by --shot-dialog midiimport
+#include "akseq/midi/midi_import.h"
 #include "it_preview.h"  // importItModuleBytes/describe: the `.it` folder row's ONE import route (docs/148)
 #include "tracker_view.h"
 
@@ -5946,12 +5948,19 @@ void MainWindow::onImportMidi() {
   // Import decodes into a local and only replaces `seq_` on success, so a failed import cannot leave a
   // half-built song behind.
   //
-  // docs/151 §151.2: the session's output target and the conversion report travel with the import now.
+  // docs/153 §153.2: the session's output target and the conversion report travel with the import now.
   // The report used to be discarded, which is why every "counted and dropped" class was invisible.
   std::vector<std::string> midiReport;
-  const bool ok = akseq::ui::importMidi(this, seq_, instrumentModel_, flattened_,
-                                        playback_.playbackTargetDriver(), &midiReport, &error);
-  if (ok) lastMidiImportReport_ = std::move(midiReport);
+  std::vector<std::string> midiApplied;
+  const bool ok = akseq::ui::importMidi(this, theme_, seq_, instrumentModel_, flattened_,
+                                        playback_.playbackTargetDriver(), &midiReport, &midiApplied,
+                                        &error);
+  if (ok) {
+    // The analysis/conversion lines and the per-policy lines are kept together: the modal showed the
+    // analysis, the conversion report says what happened, and `applied` says which choices were honoured.
+    lastMidiImportReport_ = std::move(midiReport);
+    for (std::string& line : midiApplied) lastMidiImportReport_.push_back(std::move(line));
+  }
   if (!reportIoResult(this, statusBar(), ok, error, uiText("io.midi.import"))) return;
 
   // The song changed underneath every derived thing, and the shell owns those resets — the same list the
@@ -10022,6 +10031,15 @@ std::vector<std::string> MainWindow::uiStringsReport() const {
       "effect.kind.volume", "effect.kind.pan", "effect.kind.vibrato", "effect.kind.tremolo",
       "effect.kind.adsr", "effect.kind.velocity", "effect.kind.pitchWheel", "effect.kind.crossfade",
       "effect.kind.other",
+  // THE MIDI IMPORT OPTIMIZATION MODAL (docs/153): the whole screen is catalogue-driven, and these are the
+  // strings a missing ja entry would otherwise leave in English on one locale only. Listed so
+  // --ui-strings proves each call site REACHES its key, not merely that the catalog agrees with itself.
+  "midiimport.title",    "midiimport.summary",  "midiimport.target",  "midiimport.budget",
+  "midiimport.budget.over", "midiimport.budget.unknown", "midiimport.detected", "midiimport.preset",
+  "midiimport.preset.recommended", "midiimport.preset.current", "midiimport.levels",
+  "midiimport.levels.ramp", "midiimport.levels.oneToOne", "midiimport.reverb",
+  "midiimport.reverb.file", "midiimport.reverb.off", "midiimport.markers",
+  "midiimport.calibration.line", "midiimport.calibration.defaults", "midiimport.import",
   };
   const std::size_t total = sizeof(keys) / sizeof(keys[0]);
   int failed = 0;
@@ -15124,6 +15142,28 @@ QWidget* MainWindow::dialogForCheck(const QString& which) {
   }
   if (which == QLatin1String("deleteconfirm")) {
     return makeConfirmDeleteEffectDialogForCheck(theme_, this);
+  }
+  // THE MIDI IMPORT OPTIMIZATION MODAL (docs/153). Its content IS a real analysis, so the check analyzes
+  // a file rather than fabricating a pane: a path may follow the colon (`midiimport:<file.mid>`) and the
+  // repository's own small `test.mid` is the default, so the capture needs no fixture.
+  if (which == QLatin1String("midiimport") || which.startsWith(QLatin1String("midiimport:"))) {
+    const QString midiPath = which.contains(QLatin1Char(':'))
+                                 ? which.section(QLatin1Char(':'), 1)
+                                 : QStringLiteral("test.mid");
+    akseq::midi::MidiAnalysis analysis;
+    std::string analysisError;
+    if (!akseq::midi::analyzeMidiFile(songPathString(midiPath), instrumentModel_,
+                                      playback_.playbackTargetDriver(), analysis, &analysisError)) {
+      std::printf("midiimport: analysis failed for %s: %s\n", midiPath.toUtf8().constData(),
+                  analysisError.c_str());
+      std::fflush(stdout);
+      return nullptr;
+    }
+    auto* midiDialog = new MidiImportDialog(theme_, std::move(analysis),
+                                            playback_.playbackTargetDriver(), this);
+    std::printf("%s\n", midiDialog->summary().toUtf8().constData());
+    std::fflush(stdout);
+    return midiDialog;
   }
   return nullptr;
 }

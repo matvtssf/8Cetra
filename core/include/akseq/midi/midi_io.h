@@ -42,7 +42,7 @@ bool importMidi(const std::string& path,
                 edit::NoteVelocities* velocities = nullptr,
                 std::vector<std::string>* report = nullptr);
 
-// The target-aware form (docs/151): the caller supplies the output target and the chosen policies. This
+// The target-aware form (docs/153): the caller supplies the output target and the chosen policies. This
 // is what the import modal uses; the overload above is the merged-default compatibility shim, so existing
 // callers and their byte-for-byte regression tests keep working. `applied` optionally receives the lines
 // describing what each chosen policy actually did.

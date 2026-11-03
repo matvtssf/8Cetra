@@ -1,10 +1,10 @@
-// Akao Sequencer — Standard MIDI File (SMF) import, the two-stage target-aware pipeline (docs/151).
+// Akao Sequencer — Standard MIDI File (SMF) import, the two-stage target-aware pipeline (docs/153).
 //
 // STAGE 1 — ANALYSIS. `analyzeMidiFile` parses the file and reports what it contains: per-channel programs
 // and controllers, the RPN/NRPN calibration the file sets for itself, tempo/meter/marker maps, loop points
 // and the features with no representation. The MIDI import modal shows this, and the user chooses policies.
 //
-// STAGE 2 — CONVERSION. `importMidiFile` converts with those policies (docs/151 §151.3). Its existing
+// STAGE 2 — CONVERSION. `importMidiFile` converts with those policies (docs/153 §153.3). Its existing
 // signature stays as a convenience wrapper for callers that do not analyse first; the default choices
 // reproduce the merged mode exactly (velocity baked into Expression, the ramp detector on, CC1 dropped),
 // which is what the regression tests pin.
@@ -26,7 +26,7 @@
 namespace akseq::midi {
 
 // ---------------------------------------------------------------------------
-// The user's choices (docs/151 §151.3). Defaults are "Match current behaviour": they reproduce today's
+// The user's choices (docs/153 §153.3). Defaults are "Match current behaviour": they reproduce today's
 // merged import for the same target, so an old caller that constructs default options imports byte for byte
 // what it imported before. The modal's Recommended preset changes them.
 // ---------------------------------------------------------------------------
@@ -89,7 +89,7 @@ struct MidiRepeatChoice {
 struct MidiLayoutChoice {
   enum class Mode : std::uint8_t {
     KeepCurrentAllocation = 0,  // today: one new track per overlapping note per channel, up to 64
-    VoiceLeading,               // the docs/151 §151.5 splitter
+    VoiceLeading,               // the docs/153 §153.5 splitter
   };
   Mode mode = Mode::KeepCurrentAllocation;
   enum class Overflow : std::uint8_t {
@@ -105,7 +105,7 @@ struct MidiLayoutChoice {
 struct MidiPatchChoice {
   enum class Source : std::uint8_t {
     CurrentDocument = 0,  // the loaded song's bank/instrument definitions (today)
-    SoundFont,            // an SF2 file imported as the session's sound library (docs/151 §151.7)
+    SoundFont,            // an SF2 file imported as the session's sound library (docs/153 §153.7)
     GmOnly,               // match the GM definitions only
   };
   Source source = Source::CurrentDocument;
@@ -129,6 +129,10 @@ struct MidiImportChoices {
   MidiRepeatChoice repeats;
   MidiLayoutChoice layout;
   MidiPatchChoice patches;
+  // Markers, cues, text and lyric events go into `Sequence::markers` (editor data; docs/153 §153.3).
+  // Default FALSE keeps the convenience wrapper byte-for-byte compatible with the old importer, which
+  // dropped them; the modal's Recommended preset turns it on.
+  bool importMarkers = false;
 };
 
 // Which output driver the imported song is aimed at. Empty means "unknown": the merged default
@@ -139,7 +143,7 @@ struct MidiImportOptions {
 };
 
 // ---------------------------------------------------------------------------
-// Stage 1: the analysis the modal shows (docs/151 §151.2).
+// Stage 1: the analysis the modal shows (docs/153 §153.2).
 // ---------------------------------------------------------------------------
 
 struct MidiChannelAnalysis {
@@ -163,6 +167,9 @@ struct MidiChannelAnalysis {
   int channelPressureEvents = 0;
   int polyPressureEvents = 0;
   int modulationEvents = 0;  // CC 1
+  // Peak notes sounding at once on this channel (paired note-on/off spans). The dialog compares the file's
+  // peak with the target's voice budget before the user commits (docs/153 §153.5).
+  int peakNotes = 0;
   int nrpnVibratoRate = -1;   // GM2 NRPN 0x0108, -1 = not set
   int nrpnVibratoDepth = -1;  // GM2 NRPN 0x0109
   int nrpnVibratoDelay = -1;  // GM2 NRPN 0x010A
@@ -206,6 +213,8 @@ struct MidiAnalysis {
   int foundTracks = 0;
   int noteCount = 0;
   int activeChannels = 0;
+  // Peak notes sounding at once across all channels: the minimum voice count the target needs.
+  int peakNotes = 0;
   std::int32_t lastTick = 0;
   double estimatedSeconds = 0.0;
   std::vector<MidiChannelAnalysis> channels;  // active channels only, in channel order
@@ -235,7 +244,7 @@ struct MidiImportResult {
   // Deterministic diagnostics, one line per decision class (docs/143 §9).
   std::vector<std::string> report;
   std::string songName;  // first track-name meta event, empty when the file has none
-  // What the chosen policies actually did, one line per family (docs/151 §151.2). Empty for the
+  // What the chosen policies actually did, one line per family (docs/153 §153.2). Empty for the
   // convenience wrapper, which uses the defaults.
   std::vector<std::string> applied;
 };

@@ -1,4 +1,4 @@
-// Akao Sequencer — the MIDI import ANALYSIS pass (docs/151 §151.2).
+// Akao Sequencer — the MIDI import ANALYSIS pass (docs/153 §153.2).
 //
 // What this is FOR. The import modal has to show the user what the file actually contains before asking
 // what to do with it: which channels sound, which instruments they resolve to, how much modulation is in
@@ -23,6 +23,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <sstream>
+#include <utility>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -73,10 +74,13 @@ bool sysexIsReset(const std::vector<std::uint8_t>& bytes) {
 }
 
 // One channel's running MIDI state, the way the file sets it. The analysis reports the END state plus the
-// extremes; per-event state changes mid-song are the conversion's business (docs/151 §151.4 requires the
+// extremes; per-event state changes mid-song are the conversion's business (docs/153 §153.4 requires the
 // calibration to be read as a timeline, which the converter does at event time).
 struct ChannelState {
   int notes = 0;
+  // Sounding spans: note-ons waiting for their note-off, for the peak-voices measurement.
+  std::vector<std::pair<int, std::int32_t>> sounding;
+  int peakNotes = 0;
   int programChanges = 0;
   int bankMsb = 0;
   int bankLsb = 0;
@@ -206,9 +210,18 @@ bool analyzeMidiFile(const std::string& path, const config::InstrumentModel& mod
       case EvKind::NoteOn:
         ++state.notes;
         ++out.noteCount;
+        state.sounding.emplace_back(static_cast<int>(event.a), event.tick);
+        state.peakNotes = std::max(state.peakNotes, static_cast<int>(state.sounding.size()));
         break;
-      case EvKind::NoteOff:
+      case EvKind::NoteOff: {
+        // Close the earliest matching note-on, the same pairing law the converter uses.
+        auto match = std::find_if(state.sounding.begin(), state.sounding.end(),
+                                  [&event](const std::pair<int, std::int32_t>& note) {
+                                    return note.first == static_cast<int>(event.a);
+                                  });
+        if (match != state.sounding.end()) state.sounding.erase(match);
         break;
+      }
       case EvKind::Program:
         ++state.programChanges;
         state.program = event.a;
@@ -279,6 +292,8 @@ bool analyzeMidiFile(const std::string& path, const config::InstrumentModel& mod
     MidiChannelAnalysis channel;
     channel.channel = ch;
     channel.notes = state.notes;
+    channel.peakNotes = state.peakNotes;
+    out.peakNotes = std::max(out.peakNotes, state.peakNotes);
     channel.programChanges = state.programChanges;
     channel.bankMsb = state.bankMsb;
     channel.bankLsb = state.bankLsb;
@@ -299,7 +314,7 @@ bool analyzeMidiFile(const std::string& path, const config::InstrumentModel& mod
     channel.nrpnVibratoDelay = state.nrpnVibratoDelay;
     for (int cc = 0; cc < 128; ++cc) channel.ccCounts[cc] = state.ccCounts[cc];
     if (state.program >= 0) {
-      // Resolve through the instrument definitions' GM settings, the same law the importer uses (§151.3).
+      // Resolve through the instrument definitions' GM settings, the same law the importer uses (§153.3).
       const config::Instrument* instrument = model.instrumentForGm(state.bankMsb, state.program);
       if (instrument != nullptr) {
         channel.program = instrument->program;
@@ -416,7 +431,7 @@ bool analyzeMidiFile(const std::string& path, const config::InstrumentModel& mod
   if (channelPressure > 0) {
     out.dropped.push_back(MidiDroppedFeature{
         "channel pressure (aftertouch)", channelPressure,
-        "no AKAO representation; the modal can map it to expression or vibrato depth (docs/151 §151.3)"});
+        "no AKAO representation; the modal can map it to expression or vibrato depth (docs/153 §153.3)"});
   }
   if (polyPressure > 0) {
     out.dropped.push_back(MidiDroppedFeature{
@@ -471,6 +486,14 @@ bool analyzeMidiFile(const std::string& path, const config::InstrumentModel& mod
     line << "tempo changes: " << out.tempoChanges.size() << ", meter changes: " << out.meterChanges.size()
          << ", text/marker events: " << out.texts.size() << ", estimated length: "
          << static_cast<int>(std::lround(out.estimatedSeconds)) << " s";
+    out.lines.push_back(line.str());
+  }
+  {
+    std::ostringstream line;
+    line << "peak simultaneous notes: " << out.peakNotes;
+    for (const MidiChannelAnalysis& channel : out.channels) {
+      if (channel.peakNotes > 1) line << ", channel " << channel.channel << " peaks at " << channel.peakNotes;
+    }
     out.lines.push_back(line.str());
   }
   for (const MidiLoopPoint& loop : out.loopPoints) {

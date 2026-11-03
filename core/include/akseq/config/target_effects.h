@@ -1,4 +1,4 @@
-// Akao Sequencer — the MIDI-import TARGET CAPABILITY TABLE (docs/151 §151.2, docs/120 H0 seed).
+// Akao Sequencer — the MIDI-import TARGET CAPABILITY TABLE (docs/153 §153.2, docs/120 H0 seed).
 //
 // WHY THIS EXISTS. The MIDI importer can now offer the user a choice per effect family — use the target
 // driver's own feature, bake the movement into levels/notes, or drop it. That offer must be based on what
@@ -104,7 +104,7 @@ struct LfoLaw {
   // TRUE when this row's rate follows the AKAO law above. The SNES generations and Impulse Tracker have
   // DIFFERENT measured rate laws (FF6: f = 102.63/op2 Hz; FF4: 214/r Hz; IT: x*BPM/160), so a caller must
   // not convert a Hz value through the AKAO formula for those rows: the calibration answers "not
-  // derivable" and the modal offers the baked form, per docs/151 §151.4.
+  // derivable" and the modal offers the baked form, per docs/153 §153.4.
   bool akaoRateLaw = true;
 };
 

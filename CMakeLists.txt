@@ -179,6 +179,10 @@ set(AKSEQ_UI_SOURCES
   value_spin.cpp
   io_dialogs.h
   io_dialogs.cpp
+  # THE MIDI IMPORT OPTIMIZATION MODAL (docs/153): what the file contains, the target's budget, the
+  # wired policies and the presets. Frameless, theme-styled, catalogue-driven like every other modal.
+  midi_import_dialog.h
+  midi_import_dialog.cpp
   keyboard_pane.h
   keyboard_pane.cpp
   knob.h

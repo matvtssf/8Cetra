@@ -1,4 +1,4 @@
-// Tests for the MIDI import track layout (docs/151 §151.5, midi_track_layout.h).
+// Tests for the MIDI import track layout (docs/153 §153.5, midi_track_layout.h).
 //
 // WHAT IS PINNED.
 //   * one-sounding-note-per-track: no two notes on one track overlap;

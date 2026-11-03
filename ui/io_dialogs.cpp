@@ -12,6 +12,7 @@
 
 #include "io_dialogs.h"
 #include "dialog_chrome.h"
+#include "midi_import_dialog.h"  // the MIDI import optimization modal (docs/153)
 
 #include "playback.h"  // the audition columns call playAuditionFromBank on the shell's own player
 
@@ -763,10 +764,11 @@ std::filesystem::path pathFromUtf8(const std::string& text) {
 // Import
 // ---------------------------------------------------------------------------
 
-bool importMidi(QWidget* parent, akseq::codec::akao::Sequence& seq,
+bool importMidi(QWidget* parent, const Theme& theme, akseq::codec::akao::Sequence& seq,
                 const akseq::config::InstrumentModel& model,
                 const std::vector<std::uint8_t>& image, const std::string& targetDriverId,
-                std::vector<std::string>* report, QString* error) {
+                std::vector<std::string>* report, std::vector<std::string>* applied,
+                QString* error) {
   if (error != nullptr) error->clear();
   // Accepted for interface parity with the shell's own state, and deliberately unread: the core's import
   // takes a path and a model, and nothing about the flattened program changes how a MIDI decodes. It is
@@ -778,23 +780,35 @@ bool importMidi(QWidget* parent, akseq::codec::akao::Sequence& seq,
   const QString filter = fileFilter(locText("io.filter.midi"), QStringLiteral("*.mid *.midi"));
   if (!chooseOpenFile(parent, locText("io.title.importMidi"), filter, path)) return false;
 
-  // Into a LOCAL, then moved out on success only. A failed import must not leave the caller's song
-  // half-replaced, and reading straight into `seq` would do exactly that.
-  akseq::codec::akao::Sequence imported;
+  // STAGE 1 — analyse, then show the optimization modal (docs/153 §153.2). The analysis is the same parse
+  // the converter reads, so the detected report the user approves and the conversion that runs cannot
+  // disagree about the file. (The file is parsed twice — analysis and conversion; a .mid is kilobytes,
+  // and the parsed-file overload lands with the converter rewrite.)
+  akseq::midi::MidiAnalysis analysis;
   std::string failure;
-  // docs/151: the session's output target is passed through, so the target-aware pipeline is no longer
-  // dead code in the product. The choices stay at their defaults (Match current behaviour) until the
-  // import modal lands and supplies them.
+  if (!akseq::midi::analyzeMidiFile(songPathString(path), model, targetDriverId, analysis, &failure)) {
+    setError(error, failure.empty() ? std::string("MIDI analysis failed") : failure);
+    return false;
+  }
+  MidiImportDialog dialog(theme, std::move(analysis), targetDriverId, parent);
+  if (dialog.exec() != QDialog::Accepted) return false;
+
+  // STAGE 2 — convert with the chosen policies, into a LOCAL, then moved out on success only. A failed
+  // import must not leave the caller's song half-replaced.
+  akseq::codec::akao::Sequence imported;
   akseq::midi::MidiImportOptions options;
   options.targetDriverId = targetDriverId;
+  options.choices = dialog.choices();
   std::vector<std::string> lines;
+  std::vector<std::string> appliedLines;
   const bool ok = akseq::midi::importMidi(songPathString(path), imported, model, options, &failure,
-                                          nullptr, &lines, nullptr);
+                                          nullptr, &lines, &appliedLines);
   if (!ok) {
     setError(error, failure.empty() ? std::string("MIDI import failed") : failure);
     return false;
   }
   if (report != nullptr) *report = std::move(lines);
+  if (applied != nullptr) *applied = std::move(appliedLines);
   seq = std::move(imported);
   return true;
 }

@@ -1,4 +1,4 @@
-// Akao Sequencer — the MIDI-import target capability table (config/target_effects.h, docs/151 §151.2).
+// Akao Sequencer — the MIDI-import target capability table (config/target_effects.h, docs/153 §153.2).
 //
 // WHY THIS TEST EXISTS. The MIDI import modal offers "use the driver's own effect" per family, and that
 // offer must never be made for a target that would drop it. The table is data; this test is the review that

@@ -1,5 +1,5 @@
 // Akao Sequencer — MIDI import TRACK LAYOUT: logical polyphony splitting and the voice budget
-// (docs/151 §151.5).
+// (docs/153 §153.5).
 //
 // THE PROBLEM. A MIDI file has channels, not notation tracks: one channel can hold a chord, a bass line
 // and an inner voice at once. The canonical model is one-sounding-note-per-track (the hardware sounds one

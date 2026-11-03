@@ -1,4 +1,4 @@
-# 151 — MIDI import 2.0: analyse, offer optimisations, use each driver's own effects
+# 153 — MIDI import 2.0: analyse, offer optimisations, use each driver's own effects
 
 **Status: IN PROGRESS.** This document is the design and decision record for the MIDI import overhaul
 approved by the user on 2026-11-03. It supersedes the target-aware section of [docs/143](143-midi-import.md)
@@ -23,7 +23,7 @@ Follow-up requests folded in:
 * the modal must calibrate pitch depth from the file's own NRPN/RPN settings (bend range, modulation depth
   range, fine tuning) instead of assuming GM defaults.
 
-## 151.0 Decisions fixed by the user (2026-11-03)
+## 153.0 Decisions fixed by the user (2026-11-03)
 
 1. **Order of work.** The MIDI import screen/overhaul happens **first**. The neutral internal model
    ([docs/120](120-universal-hub-project-and-batch-plan.md) Pillar A / H1 research spike) follows after this
@@ -35,7 +35,7 @@ Follow-up requests folded in:
    with a budget report; native driver effects are the Recommended preset where supported; GM2 envelope
    mapping is off by default.
 
-## 151.1 Where the code stands (measured 2026-11-03)
+## 153.1 Where the code stands (measured 2026-11-03)
 
 * The target-aware MIDI core exists (`core/src/midi/midi_import.cpp`, docs/143) but the product cannot reach
   it: `ui/io_dialogs.cpp` calls the compatibility shim `midi::importMidi` (`core/src/midi/midi_io.cpp`), which
@@ -60,7 +60,7 @@ Follow-up requests folded in:
   `overridingRootKey` (43 = keyRange, 58 = overridingRootKey), and its drum inst/bag indices look
   inconsistent. The SF2 import round fixes these because its round-trip test uses the exporter as generator.
 
-## 151.2 Architecture
+## 153.2 Architecture
 
 **Two stages, one parse.** `midi::analyzeMidiFile(path, model, targetDriverId, MidiAnalysis&, error)` parses
 and runs every detector without emitting; `midi::importMidiFile(path, model, options, out, error)` keeps its
@@ -91,7 +91,7 @@ pane and in `MidiImportResult`.
 New UI: `ui/midi_import_dialog.{h,cpp}` (the modal), an SF2 import section/entry, and the shell seams
 (`dialogForCheck`, `uiStringsReport`, File menu).
 
-## 151.3 Choices the importer offers
+## 153.3 Choices the importer offers
 
 Per family, `MidiChoice = Native | Baked | Off` unless noted:
 
@@ -117,7 +117,7 @@ Per family, `MidiChoice = Native | Baked | Off` unless noted:
 **No MIDI correspondence** (listed so the catalogue is honest): PMOD pairing, overlay/alternate voices, sample
 offset, noise, driver echo/FIR parameters, FF6 `$FC` (must never be emitted), FF9 rate fades.
 
-## 151.4 Pitch and modulation calibration
+## 153.4 Pitch and modulation calibration
 
 Source calibration, read per channel as a state timeline (mid-song changes honoured):
 
@@ -134,7 +134,7 @@ FF4 `$D8`/`$D7`; FF5 pitch multiplier; FF6 six-bit amplitude/frequency; FFX dela
 defaults, auto-fills the derived operands, and lets the user override; a requested value beyond the target's
 maximum clamps with a named line.
 
-## 151.5 Track layout and voice budget
+## 153.5 Track layout and voice budget
 
 Two ceilings stay distinct: the model's 64 tracks and the target's format track ceiling / voice count. The
 splitter keeps one sounding note per track and minimises tracks by interval colouring (minimum = maximum
@@ -149,7 +149,7 @@ into tracks free at the time, drop ledger). **ff8/ff9/ffx** (dynamic allocators)
 let the Player/writer pack them, with predicted steal counts shown. **IT** caps at 64. Nothing is truncated
 silently.
 
-## 151.6 Repeated bars and whole-song loops
+## 153.6 Repeated bars and whole-song loops
 
 Fold duplicate consecutive bar runs into counted `0xC8`/`0xC9` loops (passes 2..256, nesting ≤4), or bake
 expanded. Bar grid comes from imported `0x58` meter (default 4/4) on the converted 48-PPQN model; per-track bar
@@ -159,7 +159,7 @@ prefer file markers (`loopStart`/`loopEnd` text/marker, RPG Maker CC111, EMIDI C
 structural periodic suffix, and are expressed as `0xC8`..`0xCA` on every track inside plus
 `Sequence::markers`. Central test: `buildExpandedTimeline(folded)` equals the baked model.
 
-## 151.7 SF2 as a sound library
+## 153.7 SF2 as a sound library
 
 `sf2::importSf2` parses RIFF/sfbk (INFO, sdta smpl/sm24, phdr/pbag/pmod/pgen/inst/ibag/imod/igen/shdr, global
 zones), decodes 16-bit PCM, resamples and encodes into the canonical PSX-ADPCM bank (the SNES/IT/ffx writers
@@ -170,7 +170,7 @@ are preserved or quantised with named losses; the ARAM budget is enforced with e
 The MIDI modal gains a Sound library row (current document / SF2 file / GM only). The exporter defects found in
 research are fixed first because the round-trip test uses the exporter as its generator.
 
-## 151.8 Phases
+## 153.8 Phases
 
 | Phase | Content | Exit criteria |
 |---|---|---|
@@ -185,7 +185,7 @@ research are fixed first because the round-trip test uses the exporter as its ge
 
 Each phase is verified and committed/pushed separately (AGENTS.md §9); user-visible phases also repackage.
 
-## 151.9 Verification
+## 153.9 Verification
 
 `tests/midi_import.cpp` extended (analysis emits nothing; every choice produces the named opcodes; both presets
 pinned; determinism), new `tests/midi_analyze.cpp`, `tests/midi_track_layout.cpp` (split-equals-source
@@ -196,9 +196,62 @@ screenshots looked at, `--ui-strings --locale en|ja`, zero warnings in `ui/`, ev
 `gate_` green, every `--selftest-*` 0, then `tools/package_dist.ps1 -BuildDir build-ui` and verification against
 the shipped `dist\8Cetra\8Cetra.exe`.
 
-## 151.10 Follow-ons (not this round)
+## 153.10 Follow-ons (not this round)
 
 After this round, in the user's order: the docs/120 H1 neutral-hub research spike (no product code), then the
 `.8CT` project file with full SF2 bank embedding, then the docs/120 planner/H2+ work. The capability table in
 this round is the seed of docs/120's Pillar B; the splitter/calibration modules are intended to move to the hub
 when it lands, not to be rewritten.
+
+## 153.11 Implementation status (2026-11-03, this round)
+
+Landed and pushed, each verified before its commit: **M0** (`76a6d6b` capability table, shared parse, analysis
+pass, target/report plumbing), **M1.5a** (`0053caf` calibration laws), **M1.5b** (`0d84bdd` track-layout planner),
+and **M1** (this commit: the modal, the wired choices, the i18n keys and the docs renumbering below).
+
+Delivered in the tree now:
+- `core/include/akseq/config/target_effects.h` + `.cpp` — support level per registered output target per
+  `MidiEffectFamily`, operand laws (LFO cents-per-unit, rate law, delay/length maxima, tuning grid, loop
+  nesting/count), citations, and a `midiImportNote` for targets that cannot be MIDI destinations yet. Budgets
+  derive from `config::driverById`, so there is one source of truth. Reviewed by `tests/target_effects.cpp`
+  (every registered output id has a cited row; pinned cells; budgets; unknown ids answer null).
+- `core/src/midi/midi_smf.h` + the parser — the parse is shared by analysis and conversion and now keeps time
+  signatures, markers/cues/text/lyrics, SysEx payloads, channel/poly aftertouch and meta counts, while staying
+  strict about Format 2, SMPTE division and truncation.
+- `core/src/midi/midi_analysis.cpp` — `analyzeMidiFile`: file/channel facts, GM-resolved programs, per-channel
+  calibration (RPN 0/5, RPN 1/2, GM2 NRPN 0x0108/09/0A with the RPN-vs-NRPN data-entry target tracked), tempo,
+  meter, markers, loop points (FF marker convention, CC 111, EMIDI CC 116/117), estimated length, the
+  dropped-feature ledger and peak simultaneous notes. `tests/midi_analyze.cpp` pins all of it, including the
+  RPN/NRPN routing bug the test caught.
+- `core/include/akseq/midi/midi_calibration.h` + `.cpp` — bend value → cents via the file's RPN 0; CC1 → peak
+  cents via RPN 5; target vibrato depth/rate/delay operands from each row's measured law (PlayStation bit-7
+  range, FF6's six-bit 0.783 c/step, honest "not derivable" for the FF4/FF6/IT rate laws); the `0xA4` step +
+  `0xD8` residual split; the 9.375-cent residual grid. `tests/midi_calibration.cpp`.
+- `core/include/akseq/midi/midi_track_layout.h` + `.cpp` — one-sounding-note-per-track interval colouring with
+  the ranked lane choice (same instrument, then nearest previous pitch; drums not voice-led), the old
+  allocation kept as an explicit mode, peak-voice measurement, target track-ceiling consolidation
+  ("merge into tracks free at the time"), and the KeepAndWarn/Steal policies with counted losses.
+  `tests/midi_track_layout.cpp`.
+- `ui/midi_import_dialog.{h,cpp}` — the frameless, theme-styled, catalogue-driven modal, wired into
+  File > Import MIDI. It shows the file facts, the target and its budget against the file's peak polyphony,
+  the analysis lines, per-channel calibration lines, two presets (Recommended / Match current behaviour) and
+  the wired policies: the level law (ramp detector / one-to-one), reverb (from file / off) and marker import.
+- Importer: the wired policies actually change the output and are named in `MidiImportResult::applied`; the
+  convenience wrapper's defaults remain byte-for-byte the old import (markers off, ramp detector, CC 91
+  carried), which `tests/midi_import.cpp` pins alongside the new choice behaviour.
+- i18n: 21 new `midiimport.*` keys in en and ja, all listed in `uiStringsReport` and proven by
+  `--ui-strings --locale en|ja`; `--shot-dialog midiimport` photographs the real dialog from a real analysis
+  (default `test.mid`, or `midiimport:<path>`), and the capture was looked at (`shots/midiimport.png`).
+
+Verification for this increment: `akseq-qt` and `akseq_core` build warning-free (`/WX`), full ctest
+**195/195 passed** including every `gate_` test, selftests **16 run / 0 failed / 0 skipped**, `--ui-strings`
+resolved in both locales for every new key, screenshot looked at.
+
+NOT YET WIRED (controls appear here as their converters land, per §153.8): CC1 vibrato/tremolo/pan-LFO mapping,
+native pitch slides vs stepwise, sustain pedal native/baked, tuning RPN 1/2, GM2 envelope mapping, legato and
+portamento, repeated-bar loop folding and meter/marker model events, track-layout conversion (the planner is
+built and tested; the converter still uses the old allocation), and SF2 import as a sound library.
+
+**Doc numbering.** This document is **153**: 151 is the sidebar-icons record, written before this round. The
+midi-import work initially used 151 in comments and commit messages; the source comments and this document were
+renumbered in the M1 commit, and the earlier commit messages keep their historical spelling.

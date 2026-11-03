@@ -1,4 +1,4 @@
-// Akao Sequencer — the MIDI-import target capability table (docs/151 §151.2 / docs/120 H0).
+// Akao Sequencer — the MIDI-import target capability table (docs/153 §153.2 / docs/120 H0).
 //
 // The rows below are DATA, reviewed against docs/77's matrix. The importer reads them; the tests pin the
 // cells the import decisions depend on. Nothing here is a guess about playback: a family is Native only when
@@ -148,7 +148,7 @@ constexpr TargetEffectCapabilities makeSnesRow(std::string_view driverId, SnesFl
 // encodes instant 0xA4 only, has no LFO/ADSR/fade encoders, writes the sustain pedal as 0x3C, and per-track
 // reverb send as 0x60/0x61.
 constexpr TargetEffectCapabilities makeFfxRow() noexcept {
-  TargetEffectCapabilities capabilities = baseRow("ffx", "docs/144 §144.7-8; docs/123; docs/151 §151.3");
+  TargetEffectCapabilities capabilities = baseRow("ffx", "docs/144 §144.7-8; docs/123; docs/153 §153.3");
   setSupport(capabilities, MidiEffectFamily::Levels, EffectSupport::Native);
   setSupport(capabilities, MidiEffectFamily::Expression, EffectSupport::Native);
   setSupport(capabilities, MidiEffectFamily::Pan, EffectSupport::Translated);
@@ -174,7 +174,7 @@ constexpr TargetEffectCapabilities makeFfxRow() noexcept {
 // Impulse Tracker (docs/140/141). The .it writer is the translation layer; it expands counted loops and
 // drops 0xA4 slides, so those are Baked here rather than promised. LFO depth is its own 4y/y law.
 constexpr TargetEffectCapabilities makeItRow() noexcept {
-  TargetEffectCapabilities capabilities = baseRow("it", "docs/140 §4-5; docs/141 §3/§5; docs/151 §151.3");
+  TargetEffectCapabilities capabilities = baseRow("it", "docs/140 §4-5; docs/141 §3/§5; docs/153 §153.3");
   setSupport(capabilities, MidiEffectFamily::Levels, EffectSupport::Translated);
   setSupport(capabilities, MidiEffectFamily::Expression, EffectSupport::Translated);
   setSupport(capabilities, MidiEffectFamily::Pan, EffectSupport::Translated);
@@ -223,18 +223,18 @@ constexpr std::array<TargetEffectCapabilities, 16> makeTargetEffects() noexcept 
   std::array<TargetEffectCapabilities, 16> table{};
   std::size_t index = 0;
 
-  table[index] = makePs1Row("ff7", "docs/77 §1-2; docs/143 §3-8; docs/151 §151.3");
+  table[index] = makePs1Row("ff7", "docs/77 §1-2; docs/143 §3-8; docs/153 §153.3");
   table[index].midiImportNote = "";
   ++index;
 
-  TargetEffectCapabilities ff8 = makePs1Row("ff8", "docs/77 §1-2; docs/83 §5; docs/151 §151.3");
+  TargetEffectCapabilities ff8 = makePs1Row("ff8", "docs/77 §1-2; docs/83 §5; docs/153 §153.3");
   setSupport(ff8, MidiEffectFamily::KeySplit, EffectSupport::Native);
   setSupport(ff8, MidiEffectFamily::Tuning, EffectSupport::Translated);
   setSupport(ff8, MidiEffectFamily::Legato, EffectSupport::Translated);  // CC real, CD no-op
   setSupport(ff8, MidiEffectFamily::DrumKit, EffectSupport::Translated);
   table[index++] = ff8;
 
-  TargetEffectCapabilities ff9 = makePs1Row("ff9", "docs/77 §1-2; docs/83 §5; docs/151 §151.3");
+  TargetEffectCapabilities ff9 = makePs1Row("ff9", "docs/77 §1-2; docs/83 §5; docs/153 §153.3");
   setSupport(ff9, MidiEffectFamily::KeySplit, EffectSupport::Native);
   setSupport(ff9, MidiEffectFamily::Tuning, EffectSupport::Translated);
   setSupport(ff9, MidiEffectFamily::Legato, EffectSupport::Native);  // CC and CD both real (measured)
@@ -245,7 +245,7 @@ constexpr std::array<TargetEffectCapabilities, 16> makeTargetEffects() noexcept 
   table[index++] = makeSnesRow("ff4", SnesFlavor::V1, "docs/77 §1; docs/87 §5; docs/32 §2.1");
   table[index++] = makeSnesRow("ff5", SnesFlavor::V3, "docs/77 §1; docs/83 §5; docs/44 §5");
   table[index++] = makeSnesRow("ff6", SnesFlavor::V4, "docs/77 §1; docs/49 §8; docs/50 §2");
-  table[index++] = makeSnesRow("ct", SnesFlavor::V4, "docs/77 §1; docs/94; docs/151 §151.3");
+  table[index++] = makeSnesRow("ct", SnesFlavor::V4, "docs/77 §1; docs/94; docs/153 §153.3");
   table[index++] = makeSnesRow("rd", SnesFlavor::V3, "docs/77 §1; docs/137");
   table[index++] = makeSnesRow("sd2", SnesFlavor::V3, "docs/77 §1; docs/133");
   table[index++] = makeSnesRow("sd3", SnesFlavor::V3, "docs/77 §1; docs/133");
