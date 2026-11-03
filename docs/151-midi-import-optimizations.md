@@ -1,0 +1,204 @@
+# 151 — MIDI import 2.0: analyse, offer optimisations, use each driver's own effects
+
+**Status: IN PROGRESS.** This document is the design and decision record for the MIDI import overhaul
+approved by the user on 2026-11-03. It supersedes the target-aware section of [docs/143](143-midi-import.md)
+where the two disagree; docs/143 remains the record of the previous round's parser hardening and target modes.
+
+The user's request, verbatim:
+
+> "expand the midi importing … have a modal that offers optimizations … someone may use gradual slides for
+> volume, pitch, expression modulation, etc. So we would want to try to use the features of the drivers for
+> each of these effects … detect modulation used in a track and then give the user the option to modify the
+> delay for that modulation … set the delay to 0 so that the depth can be set by the midi controller … if a
+> song uses a pitch slide that a parser could detect, would it choose the pitch slide effect of the driver
+> instead of setting a pitch per tick to save memory (but give the user the option to select either) … for
+> some drivers that allow repeating/loops of the channel itself, would we detect bars (not notes) of repeated
+> sounds … Or utilizing the patches so that they match our instrument list … Or for import SF2 files and use
+> them as sound libraries … I would need a robust list of other effects and how we could import them too"
+
+Follow-up requests folded in:
+
+* polyphonic MIDI: split notation onto tracks "in a logical manner", and handle overshooting the target's
+  channel limit with consolidation / merge-down into tracks free at the time;
+* the modal must calibrate pitch depth from the file's own NRPN/RPN settings (bend range, modulation depth
+  range, fine tuning) instead of assuming GM defaults.
+
+## 151.0 Decisions fixed by the user (2026-11-03)
+
+1. **Order of work.** The MIDI import screen/overhaul happens **first**. The neutral internal model
+   ([docs/120](120-universal-hub-project-and-batch-plan.md) Pillar A / H1 research spike) follows after this
+   round; the `.8CT` project file comes after that.
+2. **Project file content.** When the project file lands, a SoundFont's **full bank** is embedded in it
+   (the [docs/120](120-universal-hub-project-and-batch-plan.md) D2 decision applied to SF2 libraries).
+3. **Defaults that were left open** are taken as recommended: the target driver shown by the modal is the
+   session's current playback target (changed through the existing driver dialog); SF2 v1 imports all presets
+   with a budget report; native driver effects are the Recommended preset where supported; GM2 envelope
+   mapping is off by default.
+
+## 151.1 Where the code stands (measured 2026-11-03)
+
+* The target-aware MIDI core exists (`core/src/midi/midi_import.cpp`, docs/143) but the product cannot reach
+  it: `ui/io_dialogs.cpp` calls the compatibility shim `midi::importMidi` (`core/src/midi/midi_io.cpp`), which
+  passes default `MidiImportOptions` — target id always empty, merged mode — and discards the conversion
+  report, the per-note velocity table and the song name. No mapping or options modal follows an import.
+* CC1 modulation and almost every controller beyond CC7/10/11/91/64/RPN0 are counted and dropped
+  (docs/143 §8, `midi_import.cpp:729-731`).
+* The canonical model already carries what most of the new work needs: `edit::EffectKind` covers the effect
+  families; `edit::ModulationSpan`/`setModulation` model vibrato/tremolo delay/rate/shape/depth; counted loop
+  events with `edit::loopRegions` (4-deep, 1..256 passes) are unrolled by `play::buildExpandedTimeline` and
+  encoded by the ff7/ff8/ff9/ff6 writers; `Sequence::markers` exists; `NoteVelocities` is the velocity side
+  table; `codec::akao::consolidateTracks` is the temporal packer with a drop ledger.
+* There is no machine-readable target capability table. `OutputDriver` publishes only
+  id/version/allocation/wantsDriverBase/canEncode; `config::MusicDriver` carries budgets and allocation but no
+  effect data. [docs/77](77-driver-effect-matrix.md) is the human evidence table.
+* Registered output targets: ff7, ff8, ff9, ff4, ff5, ff6, ct, rd, ffx, actraiser, actraiser2, smw, sd2, sd3,
+  smrpg, it. NES (ff1/2/3) is input-only.
+* Ceilings: model `kMaxModelTracks = 64`; format ceilings 24 (V1_0) and 32 (V3.x); voice budgets ff7 24,
+  ff8/ff9 24 voices over a 32-track format, ffx 48, SNES/N-SPC/Suzuki 8, IT 64 file channels (24 in-app).
+* SF2 exists only as an exporter; there is no reader. The exporter ignores `Instrument::regions` and
+  `drumRecords`, writes one preset per drum piece despite its comment, mislabels generator 43 as
+  `overridingRootKey` (43 = keyRange, 58 = overridingRootKey), and its drum inst/bag indices look
+  inconsistent. The SF2 import round fixes these because its round-trip test uses the exporter as generator.
+
+## 151.2 Architecture
+
+**Two stages, one parse.** `midi::analyzeMidiFile(path, model, targetDriverId, MidiAnalysis&, error)` parses
+and runs every detector without emitting; `midi::importMidiFile(path, model, options, out, error)` keeps its
+current signature as a convenience wrapper, and a new overload consumes the already-parsed file plus
+`MidiImportChoices`. Parsing lives in `core/src/midi/midi_smf.h` so both halves share it.
+
+**Canonical first, capability-gated.** The converter emits model-native effects (B4/B5, A4, A9/AB, ADSR, C8/C9,
+markers) whenever the model can express them, because playback and every writer already translate or bake
+those. The target capability table gates only choices the target would silently destroy, and fills the
+operand values from the target's own physical laws.
+
+**The modal is additive.** Two presets: **Recommended** (native where supported) and **Match current
+behaviour** (byte-identical to today's merged import for the same target). Every loss is named in the report
+pane and in `MidiImportResult`.
+
+### New core modules
+
+| Module | Purpose |
+|---|---|
+| `core/include/akseq/config/target_effects.h`, `core/src/config/target_effects.cpp` | `MidiEffectFamily`, `EffectSupport` (Native / Translated / Baked / Dropped), per-target support rows, operand laws (LFO cents-per-unit, rate law, delay max, slide length/step, tuning grid, loop nesting/count), citations. This is the docs/120 H0 seed. |
+| `core/src/midi/midi_smf.h` | the parsed SMF (`ParsedFile`, `RawEvent`, `TempoChange`, `parseSmf`), shared by analysis and conversion. |
+| `core/src/midi/midi_analysis.cpp` | detectors and `MidiAnalysis`: per-channel facts, tempo/meter/marker maps, calibration state (RPN0/RPN5/RPN1/2, GM2 NRPN, sysex presence), level-stream statistics, bend gestures/slides, CC1 vibrato classification, sustain, aftertouch, repeated-bar candidates, loop markers, dropped-feature ledger. |
+| `core/src/midi/midi_calibration.{h,cpp}` | source units (cents/Hz/ticks) and target operand derivation from the capability table. |
+| `core/src/midi/midi_track_layout.{h,cpp}` | voice-leading polyphony splitter, per-target track/voice budget, consolidation via `consolidateTracks`, overflow policies and ledger. |
+| `core/src/midi/midi_import.cpp` | emitters driven by analysis + choices (replaces the monolithic conversion). |
+| `core/include/akseq/sf2/sf2_import.h`, `core/src/sf2/sf2_import.cpp` | SF2 reader → bank + `InstrumentModel` + report. |
+
+New UI: `ui/midi_import_dialog.{h,cpp}` (the modal), an SF2 import section/entry, and the shell seams
+(`dialogForCheck`, `uiStringsReport`, File menu).
+
+## 151.3 Choices the importer offers
+
+Per family, `MidiChoice = Native | Baked | Off` unless noted:
+
+| Family | Native means | Baked means | Notes |
+|---|---|---|---|
+| Levels (CC7/CC11/pan/balance) | `0xA3`/`0xA8`/`0xAA` sets plus `0xA9`/`0xAB` fades from the run detector | stepped sets only, or single value sets | thresholds editable; fades >255 split |
+| Pitch bend | `0xA4` instant gesture + `0xD8` residual | ignore tiny bends | <5 cents dropped as today |
+| Pitch slide | one `0xA4` with the gesture's length (chained past 255) + residual | stepwise instant changes | ffx instant-only; IT drops A4 |
+| Vibrato (CC1) | `0xB4` delay/rate/form + `0xB5` depth + `0xDD` depth slide; delay **detected / 0 / custom**; depth can follow CC1 | per-note depth steps (B5 at onsets) | the flagship case; rate from CC76 / detected oscillation / default; RPN5 scales depth |
+| Depth slides | `0xDD/0xDE/0xDF` | depth steps | ff7/8/9 only |
+| Tremolo | `0xB8/B9/BA` | volume zigzag / drop | needs CC92 or an LFO-shaped CC11 stream |
+| Pan LFO | `0xBC/BD/BE` | pan steps | FF6 has no pan LFO |
+| Sustain pedal | model `0xFB` event | note lengths | AKAO encoders bake by design |
+| Legato/slur | `0xCC/0xCD` (or target equivalent) | leave note lengths | repeated same key is never a slur |
+| ADSR (GM2 NRPN) | `AD/AE/AF/B1/B2` | ignore | off by default; log-time approximation reported |
+| Tuning | `0xD8`/`0xC0` from RPN1/2 | ignore | channel tuning fans out to every track |
+| Reverb | `C2`+`EA` depth from CC91 | default 10240 stamp / off | IT has no reverb by rule |
+| Repeats | counted `0xC8`+`0xC9 count` fold (or whole-song `C8`/`CA`) | bake expanded | bar-exact only in v1; preview per candidate |
+| Meter/markers | `0xFD` + `Sequence::markers`; loopStart/loopEnd/CC111/CC116-117 become the whole-song loop | report only | needed for the bar grid |
+| Patches/library | instrument-list match (`instrumentForGm`) / SF2 library | raw programs / GM only | modal shows matched/unmatched counts |
+| Track layout | voice-leading split, target budget | keep current per-channel allocation | polyphony preview, overflow policy, consolidation |
+
+**No MIDI correspondence** (listed so the catalogue is honest): PMOD pairing, overlay/alternate voices, sample
+offset, noise, driver echo/FIR parameters, FF6 `$FC` (must never be emitted), FF9 rate fades.
+
+## 151.4 Pitch and modulation calibration
+
+Source calibration, read per channel as a state timeline (mid-song changes honoured):
+
+* RPN 0 pitch-bend range (already parsed; GM default 2 st);
+* RPN 5 modulation depth range (new; GM default 50 cents) — converts CC1 to physical cents;
+* RPN 1 fine tune / RPN 2 coarse tune (new), master tune/MTS sysex presence;
+* GM2 NRPN 0x0108/0x0109/0x010A (vibrato rate/depth/delay), CC76/77/78 overrides;
+* GM/GS/XG reset sysex resets the state instead of being ignored.
+
+Conversion is two steps: source intent → physical units (cents p-p, Hz, ticks/seconds), then physical units →
+target operands through the capability table's measured laws (PS1 AKAO B5 depth, rate code from Hz and form;
+FF4 `$D8`/`$D7`; FF5 pitch multiplier; FF6 six-bit amplitude/frequency; FFX delay ticks and depth fade; IT
+`Hxy/Uxy`). The modal shows "bend range 12 st (RPN 0)" / "modulation depth 200 c (RPN 5)" next to the GM
+defaults, auto-fills the derived operands, and lets the user override; a requested value beyond the target's
+maximum clamps with a named line.
+
+## 151.5 Track layout and voice budget
+
+Two ceilings stay distinct: the model's 64 tracks and the target's format track ceiling / voice count. The
+splitter keeps one sounding note per track and minimises tracks by interval colouring (minimum = maximum
+simultaneous notes), then chooses *which* free track by: same program/articulation first, voice-leading
+(nearest previous pitch, penalise crossing), register role, hysteresis against mid-phrase hopping, drums as
+dedicated lanes, and a unison rule (a duplicate may take a second lane; otherwise it is dropped and counted).
+Span lengths include pedal holds, exactly as the current importer closes notes.
+
+Over budget: **ff7 / SNES / N-SPC** (fixed one-voice-per-track) must consolidate or drop — the modal states
+"31 voices needed, target holds 24" before Import; consolidation reuses `consolidateTracks` (temporal packing
+into tracks free at the time, drop ledger). **ff8/ff9/ffx** (dynamic allocators) may keep notation tracks and
+let the Player/writer pack them, with predicted steal counts shown. **IT** caps at 64. Nothing is truncated
+silently.
+
+## 151.6 Repeated bars and whole-song loops
+
+Fold duplicate consecutive bar runs into counted `0xC8`/`0xC9` loops (passes 2..256, nesting ≤4), or bake
+expanded. Bar grid comes from imported `0x58` meter (default 4/4) on the converted 48-PPQN model; per-track bar
+signatures include controllers, program changes and the state vector at bar start/end; no fold across a
+tempo/meter change, pickup or track end; all-rest spans rejected; exact match only in v1. Whole-song loops
+prefer file markers (`loopStart`/`loopEnd` text/marker, RPG Maker CC111, EMIDI CC116/117) and otherwise a
+structural periodic suffix, and are expressed as `0xC8`..`0xCA` on every track inside plus
+`Sequence::markers`. Central test: `buildExpandedTimeline(folded)` equals the baked model.
+
+## 151.7 SF2 as a sound library
+
+`sf2::importSf2` parses RIFF/sfbk (INFO, sdta smpl/sm24, phdr/pbag/pmod/pgen/inst/ibag/imod/igen/shdr, global
+zones), decodes 16-bit PCM, resamples and encodes into the canonical PSX-ADPCM bank (the SNES/IT/ffx writers
+already transcode from it). Presets map to `generalMidiBank`/`generalMidiPatch`; sequential programs overflow
+past 128 with a report; percussion presets become Drum-kind instruments with `drumNote`; key zones become
+`Instrument::regions`; velocity layers keep the top layer or split into programs (reported); loops/tuning/rate
+are preserved or quantised with named losses; the ARAM budget is enforced with every dropped sample named.
+The MIDI modal gains a Sound library row (current document / SF2 file / GM only). The exporter defects found in
+research are fixed first because the round-trip test uses the exporter as its generator.
+
+## 151.8 Phases
+
+| Phase | Content | Exit criteria |
+|---|---|---|
+| **M0** | this document; capability table; parser split; `analyzeMidiFile`; target/report plumbed through the shim | builds zero-warning; existing midi_import test unchanged; new target_effects + midi_analyze tests; defaults byte-identical |
+| **M1** | MIDI import dialog shell (session target, file facts, report, existing families as choices, presets), shell wiring, i18n, screenshot seam | dialog screenshot looked at; `--ui-strings` en+ja; Match-current preset byte-identical |
+| **M1.5** | calibration + track layout: RPN/NRPN parsing, physical-unit conversion, voice-leading splitter, budgets, consolidation, overflow policies, modal sections | splitter invariants; calibration tests per law; ff7 24-voice and SNES 8-voice cases; `gate_midi_track_layout` |
+| **M2** | vibrato/tremolo/pan LFO native mapping (CC1 four cases, delay 0/detected/custom, depth from controller, depth slides, Rate/Delay CCs), target gating | native-vs-baked opcode assertions per target; delay median assertions; lanes show the spans |
+| **M3** | pitch slide native + stepwise; tuning; sustain; legato; portamento; GM2 EG (off by default); aftertouch; reset sysex | per-choice opcode assertions; every dropped family reported |
+| **M4** | meter/markers; repeated-bar folding preview; whole-song loop; per-target fallbacks | timeline equality; ff7 export→re-import multiset equal; ff6 `$E2 n`/ff5 `$F0 n`; marker paths |
+| **M5** | SF2 import + sound library; exporter defect fixes; modal row; budget | synthetic round trip; real-SF2 SKIP; ch-10 kit plays from library |
+| **M6** | per-channel overrides, "use these choices" persistence, docs (this file, docs/143 status, docs/77/150 links, README, STATE), locale audit, packaging | full AGENTS.md §7 bar; package + verify `dist\8Cetra\8Cetra.exe` |
+
+Each phase is verified and committed/pushed separately (AGENTS.md §9); user-visible phases also repackage.
+
+## 151.9 Verification
+
+`tests/midi_import.cpp` extended (analysis emits nothing; every choice produces the named opcodes; both presets
+pinned; determinism), new `tests/midi_analyze.cpp`, `tests/midi_track_layout.cpp` (split-equals-source
+multiset, one-sounding-note invariant, min-track optimality on small interval cases, pack-never-overlaps,
+determinism), `tests/target_effects.cpp` (every registered output id has a row; pinned cells),
+`tests/sf2_import.cpp` (synthetic round trip; fixtures never committed). UI: `--shot-dialog midiimport`
+screenshots looked at, `--ui-strings --locale en|ja`, zero warnings in `ui/`, every registered ctest and every
+`gate_` green, every `--selftest-*` 0, then `tools/package_dist.ps1 -BuildDir build-ui` and verification against
+the shipped `dist\8Cetra\8Cetra.exe`.
+
+## 151.10 Follow-ons (not this round)
+
+After this round, in the user's order: the docs/120 H1 neutral-hub research spike (no product code), then the
+`.8CT` project file with full SF2 bank embedding, then the docs/120 planner/H2+ work. The capability table in
+this round is the seed of docs/120's Pillar B; the splitter/calibration modules are intended to move to the hub
+when it lands, not to be rewritten.

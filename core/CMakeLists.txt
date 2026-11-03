@@ -87,8 +87,16 @@ set(AKSEQ_CORE_SOURCES
   # where each per-instrument effect lives for each output driver. Always compiled; it depends on nothing
   # but the driver registry.
   src/config/instrument_standard.cpp
+  # THE MIDI-IMPORT TARGET CAPABILITY TABLE (config/target_effects.h, docs/151 §151.2 / docs/120 H0): what
+  # each output target can carry per effect family, plus the operand laws the import needs to derive a value.
+  # Data only; the importer gates its native-effect choices on it.
+  src/config/target_effects.cpp
   src/midi/midi_io.cpp
   src/midi/midi_import.cpp
+  # THE MIDI IMPORT ANALYSIS PASS (docs/151 §151.2): parses the file (midi_smf.h) and reports channels,
+  # calibration, tempo/meter/markers, loop points and the dropped-feature ledger for the import modal.
+  # Conversion reads the same parse, so the report the user approves and the bytes written agree.
+  src/midi/midi_analysis.cpp
   src/sf2/sf2_export.cpp
   src/codec/snes/akao_snes_v1.cpp
   # THE IMPORT-DRIVER SCHEMA: one registry, so a new SNES input driver is added by implementing the

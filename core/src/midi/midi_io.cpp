@@ -357,15 +357,25 @@ bool importMidi(const std::string& path,
                 std::string* error,
                 edit::NoteVelocities* velocities,
                 std::vector<std::string>* report) {
-  // docs/143: the conversion lives in midi_import.cpp (the target-aware pipeline). The default
-  // target is the merged mode: velocity baked into Expression, the ramp detector on. Callers
-  // that know the song is aimed at ffx or it use MidiImportOptions directly.
-  MidiImportOptions options;
+  // docs/143: the conversion lives in midi_import.cpp (the target-aware pipeline). This overload is the
+  // merged-default compatibility shim: no target, no analysis, today's byte-for-byte behaviour.
+  return importMidi(path, outSeq, model, MidiImportOptions{}, error, velocities, report, nullptr);
+}
+
+bool importMidi(const std::string& path,
+                codec::akao::Sequence& outSeq,
+                const config::InstrumentModel& model,
+                const MidiImportOptions& options,
+                std::string* error,
+                edit::NoteVelocities* velocities,
+                std::vector<std::string>* report,
+                std::vector<std::string>* applied) {
   MidiImportResult result;
   if (!importMidiFile(path, model, options, result, error)) return false;
   outSeq = std::move(result.sequence);
   if (velocities != nullptr) *velocities = std::move(result.velocities);
   if (report != nullptr) *report = std::move(result.report);
+  if (applied != nullptr) *applied = std::move(result.applied);
   return true;
 }
 

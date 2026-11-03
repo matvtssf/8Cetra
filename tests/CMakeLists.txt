@@ -250,6 +250,22 @@ target_link_libraries(midi_import PRIVATE akseq_core)
 target_compile_options(midi_import PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
 add_test(NAME midi_import COMMAND midi_import)
 
+# THE MIDI-IMPORT TARGET CAPABILITY TABLE (config/target_effects.h, docs/151 §151.2). The modal's native
+# choices are gated on this table, so it is reviewed by a test: every registered output driver has a cited
+# row, and the cells the importer depends on are pinned. Fixture-free.
+add_executable(target_effects target_effects.cpp)
+target_link_libraries(target_effects PRIVATE akseq_core)
+target_compile_options(target_effects PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
+add_test(NAME target_effects COMMAND target_effects)
+
+# THE MIDI IMPORT ANALYSIS PASS (docs/151 §151.2). The import modal is built on this data, so the facts it
+# reports are pinned: file/channel facts, the file's own RPN/NRPN calibration, tempo/meter/markers, loop
+# conventions, the dropped-feature ledger and determinism. Fixture-free (SMFs built in memory).
+add_executable(midi_analyze midi_analyze.cpp)
+target_link_libraries(midi_analyze PRIVATE akseq_core)
+target_compile_options(midi_analyze PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
+add_test(NAME midi_analyze COMMAND midi_analyze)
+
 # DIAGNOSTIC ONLY, not registered with CTest: instruments the counted-loop expansion in the Player
 # constructor on one real song. It exists because the expansion is the only code that knows which
 # PASS of a 0xC8..0xC9 loop it is on, and a folded timeline there is invisible in the audio.

@@ -4,6 +4,8 @@
 
 #include "akseq/midi/midi_import.h"
 
+#include "midi_smf.h"
+
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -20,6 +22,12 @@ using codec::akao::kMaxModelTracks;
 using codec::akao::kPpqn;
 using codec::akao::Sequence;
 using codec::akao::Track;
+// THE SHARED PARSE (docs/151 §151.2): the parser and its result types live in the internal header so the
+// analysis pass (midi_analysis.cpp) reads exactly the same file conversion does.
+using detail::EvKind;
+using detail::ParsedFile;
+using detail::RawEvent;
+using detail::TempoChange;
 
 // ---------------------------------------------------------------------------
 // Laws shared with the rest of the codebase (duplicated deliberately and small:
@@ -49,31 +57,9 @@ constexpr int kDrumChannel = 9;              // "channel 10" in every MIDI docum
 
 // ---------------------------------------------------------------------------
 // The SMF parser. Everything structural that the old importer tolerated into silence is an
-// error here: a partial import must never report success.
+// error here: a partial import must never report success. The parser's result types are in
+// midi_smf.h (shared with the analysis pass, docs/151 §151.2); only its implementation is here.
 // ---------------------------------------------------------------------------
-
-enum class EvKind : std::uint8_t { NoteOn, NoteOff, Control, Program, Bend };
-
-struct RawEvent {
-  std::int32_t tick = 0;
-  EvKind kind = EvKind::NoteOn;
-  std::uint8_t ch = 0;
-  std::uint8_t a = 0;  // key / cc number / patch / bend LSB
-  std::uint8_t b = 0;  // velocity / cc value / bend MSB
-};
-
-struct TempoChange {
-  std::int32_t tick = 0;
-  std::uint32_t usPerBeat = 500000;
-};
-
-struct ParsedFile {
-  std::uint16_t format = 0;
-  std::uint16_t division = 48;
-  std::vector<RawEvent> events;  // stable-sorted by tick
-  std::vector<TempoChange> tempos;
-  std::string songName;
-};
 
 bool readVLQ(const std::uint8_t* data, std::size_t size, std::size_t& pos, std::uint32_t& out) {
   out = 0;
@@ -203,6 +189,37 @@ bool parseSmf(const std::vector<std::uint8_t>& data, ParsedFile& out, std::strin
         } else if (metaType == 0x2F) {
           pos = trackEnd;
           break;
+        } else if (metaType == 0x58 && metaLen >= 2) {
+          // THE BAR GRID (docs/151 §151.6): the repeat detector and the score both need the meter, which
+          // this parser used to skip. A denominator exponent over 7 is not a value an SMF player can
+          // mean; it is clamped rather than shifting into undefined territory.
+          detail::MeterChange meter;
+          meter.tick = tick;
+          meter.numerator = std::max<int>(1, data[pos]);
+          const int exponent = std::min<int>(data[pos + 1], 7);
+          meter.denominator = 1 << exponent;
+          out.meters.push_back(meter);
+        } else if (metaType == 0x06 || metaType == 0x07 || metaType == 0x01 || metaType == 0x05) {
+          // MARKERS, CUES, TEXT AND LYRICS. The loop conventions in the wild are ordinary text/marker
+          // events ("loopStart"/"loopEnd" is the Final Fantasy convention), so they are kept in file
+          // order with their type. Bounded so a pathological file cannot grow the parse without limit.
+          if (metaLen <= 1024 && out.texts.size() < 512) {
+            detail::MidiMetaText entry;
+            entry.tick = tick;
+            entry.type = metaType;
+            entry.text.assign(reinterpret_cast<const char*>(data.data() + pos), metaLen);
+            out.texts.push_back(std::move(entry));
+          } else {
+            ++out.unknownMetaCount;
+          }
+        } else if (metaType == 0x59) {
+          ++out.keySignatureCount;  // no model representation; counted and reported
+        } else if (metaType == 0x54) {
+          ++out.smpteOffsetCount;  // SMPTE division is already refused; this is the offset event
+        } else if (metaType == 0x7F) {
+          ++out.sequencerSpecificCount;
+        } else {
+          ++out.unknownMetaCount;
         }
         pos += metaLen;
         continue;
@@ -212,6 +229,15 @@ bool parseSmf(const std::vector<std::uint8_t>& data, ParsedFile& out, std::strin
         std::uint32_t sysexLen = 0;
         if (!readVLQ(data.data(), trackEnd, pos, sysexLen) || pos + sysexLen > trackEnd) {
           return fail("Truncated SysEx event in MTrk chunk " + std::to_string(tracksFound - 1));
+        }
+        // SYSEX IS KEPT, NOT SKIPPED (docs/151 §151.4): a GM/GS/XG reset changes channel state, and the
+        // calibration pass has to see it. Bounded like the text events.
+        if (out.sysex.size() < 64 && sysexLen <= 4096) {
+          detail::SysexEvent sysex;
+          sysex.tick = tick;
+          sysex.bytes.assign(data.begin() + static_cast<std::ptrdiff_t>(pos),
+                             data.begin() + static_cast<std::ptrdiff_t>(pos + sysexLen));
+          out.sysex.push_back(std::move(sysex));
         }
         pos += sysexLen;
         continue;
@@ -249,14 +275,22 @@ bool parseSmf(const std::vector<std::uint8_t>& data, ParsedFile& out, std::strin
         ev.kind = EvKind::Program;
       } else if (type == 0xE0) {
         ev.kind = EvKind::Bend;
+      } else if (type == 0xA0) {
+        // Polyphonic aftertouch: no AKAO representation, but the analysis counts and reports it rather
+        // than walking past it like the old parser did.
+        ev.kind = EvKind::PolyPressure;
+      } else if (type == 0xD0) {
+        ev.kind = EvKind::ChannelPressure;
       } else {
-        continue;  // aftertouch (A0/D0): parsed past, not modelled
+        continue;
       }
       out.events.push_back(ev);
     }
     pos = trackEnd;
   }
 
+  out.declaredTracks = static_cast<int>(numTracks);
+  out.foundTracks = static_cast<int>(tracksFound);
   if (tracksFound == 0) return fail("MIDI file declares tracks but carries no MTrk chunk");
   if (tracksFound < numTracks) {
     return fail("MIDI file declares " + std::to_string(numTracks) + " tracks but carries " +
@@ -484,9 +518,25 @@ struct ImportStats {
   int sets = 0;
   int fades = 0;
   int pcEvents = 0;
+  int aftertouch = 0;
 };
 
 }  // namespace
+
+namespace detail {
+
+bool loadAndParseMidiFile(const std::string& path, ParsedFile& out, std::string* error) {
+  std::ifstream in(path, std::ios::binary);
+  if (!in) {
+    if (error != nullptr) *error = "Failed to open MIDI file: " + path;
+    return false;
+  }
+  const std::vector<std::uint8_t> data((std::istreambuf_iterator<char>(in)),
+                                       std::istreambuf_iterator<char>());
+  return parseSmf(data, out, error);
+}
+
+}  // namespace detail
 
 bool importMidiFile(const std::string& path, const config::InstrumentModel& model,
                     const MidiImportOptions& options, MidiImportResult& out, std::string* error) {
@@ -732,6 +782,13 @@ bool importMidiFile(const std::string& path, const config::InstrumentModel& mode
         }
         break;
       }
+
+      case EvKind::ChannelPressure:
+      case EvKind::PolyPressure:
+        // Aftertouch has no AKAO representation (docs/151 §151.3); it is counted so the report can name it
+        // instead of the old parser's silent skip.
+        ++stats.aftertouch;
+        break;
 
       case EvKind::Bend: {
         ch.bendValue = static_cast<int>(raw.a) | (static_cast<int>(raw.b) << 7);
@@ -1103,6 +1160,12 @@ bool importMidiFile(const std::string& path, const config::InstrumentModel& mode
       }
       out.report.push_back(line.str());
     }
+  }
+  if (stats.aftertouch > 0) {
+    std::ostringstream line;
+    line << "aftertouch: " << stats.aftertouch
+         << " channel/poly pressure event(s) carried by the file and dropped (no AKAO representation)";
+    out.report.push_back(line.str());
   }
   {
     std::ostringstream line;

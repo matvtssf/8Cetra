@@ -9,6 +9,7 @@
 
 #include "akseq/codec/akao/akao_seq.h"
 #include "akseq/config/instrument_model.h"
+#include "akseq/midi/midi_import.h"
 
 #include <cstdint>
 #include <string>
@@ -40,6 +41,19 @@ bool importMidi(const std::string& path,
                 std::string* error = nullptr,
                 edit::NoteVelocities* velocities = nullptr,
                 std::vector<std::string>* report = nullptr);
+
+// The target-aware form (docs/151): the caller supplies the output target and the chosen policies. This
+// is what the import modal uses; the overload above is the merged-default compatibility shim, so existing
+// callers and their byte-for-byte regression tests keep working. `applied` optionally receives the lines
+// describing what each chosen policy actually did.
+bool importMidi(const std::string& path,
+                codec::akao::Sequence& outSeq,
+                const config::InstrumentModel& model,
+                const MidiImportOptions& options,
+                std::string* error = nullptr,
+                edit::NoteVelocities* velocities = nullptr,
+                std::vector<std::string>* report = nullptr,
+                std::vector<std::string>* applied = nullptr);
 
 }  // namespace akseq::midi
 

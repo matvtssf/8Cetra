@@ -1784,6 +1784,10 @@ class MainWindow : public QMainWindow {
   // [FUTURE]" while the build played it on the PlayStation driver, because one member was carrying both
   // meanings. Do not collapse them back.
   std::string currentDriverId_ = std::string(akseq::config::kDefaultDriverId);
+  // THE LAST MIDI IMPORT'S CONVERSION REPORT (docs/151 §151.2). The core has always produced these
+  // deterministic lines; before this round the UI discarded them, so every "counted and dropped" class was
+  // invisible. Kept so the import modal / --report / Song Info can show what the import actually did.
+  std::vector<std::string> lastMidiImportReport_;
   // ARRANGED FF8->FF7 MODE PLAYS THE HOST BANK ITSELF. The arrange branch of `applyMappingAnswer` rewrites
   // the converted sequence's baked program numbers to FF7 program numbers and leaves the host bank
   // (`flattened_`) as the bank in use; this flag tells `psfBankRewrite` that the image already carries the

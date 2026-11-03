@@ -5945,7 +5945,13 @@ void MainWindow::onImportMidi() {
   QString error;
   // Import decodes into a local and only replaces `seq_` on success, so a failed import cannot leave a
   // half-built song behind.
-  const bool ok = akseq::ui::importMidi(this, seq_, instrumentModel_, flattened_, &error);
+  //
+  // docs/151 §151.2: the session's output target and the conversion report travel with the import now.
+  // The report used to be discarded, which is why every "counted and dropped" class was invisible.
+  std::vector<std::string> midiReport;
+  const bool ok = akseq::ui::importMidi(this, seq_, instrumentModel_, flattened_,
+                                        playback_.playbackTargetDriver(), &midiReport, &error);
+  if (ok) lastMidiImportReport_ = std::move(midiReport);
   if (!reportIoResult(this, statusBar(), ok, error, uiText("io.midi.import"))) return;
 
   // The song changed underneath every derived thing, and the shell owns those resets — the same list the

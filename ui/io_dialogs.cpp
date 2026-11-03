@@ -765,7 +765,8 @@ std::filesystem::path pathFromUtf8(const std::string& text) {
 
 bool importMidi(QWidget* parent, akseq::codec::akao::Sequence& seq,
                 const akseq::config::InstrumentModel& model,
-                const std::vector<std::uint8_t>& image, QString* error) {
+                const std::vector<std::uint8_t>& image, const std::string& targetDriverId,
+                std::vector<std::string>* report, QString* error) {
   if (error != nullptr) error->clear();
   // Accepted for interface parity with the shell's own state, and deliberately unread: the core's import
   // takes a path and a model, and nothing about the flattened program changes how a MIDI decodes. It is
@@ -778,13 +779,22 @@ bool importMidi(QWidget* parent, akseq::codec::akao::Sequence& seq,
   if (!chooseOpenFile(parent, locText("io.title.importMidi"), filter, path)) return false;
 
   // Into a LOCAL, then moved out on success only. A failed import must not leave the caller's song
-  // half-replaced, and `midi::importMidi` writing straight into `seq` would do exactly that.
+  // half-replaced, and reading straight into `seq` would do exactly that.
   akseq::codec::akao::Sequence imported;
   std::string failure;
-  if (!akseq::midi::importMidi(songPathString(path), imported, model, &failure)) {
+  // docs/151: the session's output target is passed through, so the target-aware pipeline is no longer
+  // dead code in the product. The choices stay at their defaults (Match current behaviour) until the
+  // import modal lands and supplies them.
+  akseq::midi::MidiImportOptions options;
+  options.targetDriverId = targetDriverId;
+  std::vector<std::string> lines;
+  const bool ok = akseq::midi::importMidi(songPathString(path), imported, model, options, &failure,
+                                          nullptr, &lines, nullptr);
+  if (!ok) {
     setError(error, failure.empty() ? std::string("MIDI import failed") : failure);
     return false;
   }
+  if (report != nullptr) *report = std::move(lines);
   seq = std::move(imported);
   return true;
 }
