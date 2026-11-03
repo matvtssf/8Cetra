@@ -2,6 +2,7 @@
 
 #include "akseq/hub/planner.h"
 #include "akseq/hub/bank_budget.h"
+#include "akseq/hub/structure.h"
 
 #include <algorithm>
 #include <cstddef>
@@ -324,6 +325,26 @@ PlannedScore planHubScore(const HubScore& source, std::string_view targetDriverI
                              "re-encode samples";
         planned.ledger.push_back(std::move(budgetEntry));
       }
+    }
+  }
+
+  // ---- structure (H3e seed) -----------------------------------------------------------------
+  {
+    const StructureCheck structure = checkStructure(source, targetDriverId);
+    std::string line = "planner structure: " + std::to_string(structure.modelTracks) +
+                       " part(s) vs target ceiling " +
+                       (structure.targetMaxTracks > 0 ? std::to_string(structure.targetMaxTracks)
+                                                      : std::string("none"));
+    line += "; peak " + std::to_string(structure.peakNotes) + " simultaneous note(s) vs " +
+            (structure.targetVoices > 0 ? std::to_string(structure.targetVoices) + " voice(s)"
+                                        : std::string("an unknown voice count"));
+    if (!structure.budgetKnown) line += " (target budget unknown)";
+    planned.report.push_back(line);
+    for (const std::string& loss : structure.losses) {
+      planned.report.push_back("planner structure loss: " + loss);
+    }
+    for (const std::string& note : structure.notes) {
+      planned.report.push_back("planner: " + note);
     }
   }
 

@@ -145,6 +145,8 @@ set(AKSEQ_CORE_SOURCES
   # THE IMPULSE TRACKER IMPORT -> HUB ADAPTER (docs/156 increment 10): converted model, REAL velocity side
   # table, IT bank identities, and the importer's stats/diagnostics kept named.
   src/hub/it_projection.cpp
+  # HUB STRUCTURE PROJECTION (docs/156 increment 11): peak polyphony, track/voice budgets, loop demand.
+  src/hub/structure.cpp
   src/codec/snes/akao_snes_v1.cpp
   # THE IMPORT-DRIVER SCHEMA: one registry, so a new SNES input driver is added by implementing the
   # interface and adding an entry, rather than by editing a chain of `if`s across the shell.

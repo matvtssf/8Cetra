@@ -357,6 +357,12 @@ add_executable(it_projection it_projection.cpp)
 target_link_libraries(it_projection PRIVATE akseq_core)
 target_compile_options(it_projection PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
 add_test(NAME it_projection COMMAND it_projection)
+# HUB STRUCTURE (docs/156 increment 11): peak polyphony, track/voice budget losses, loop repeat limits and
+# non-native loop forms, the marker-lane gap, and the planner report integration.
+add_executable(hub_structure hub_structure.cpp)
+target_link_libraries(hub_structure PRIVATE akseq_core)
+target_compile_options(hub_structure PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
+add_test(NAME hub_structure COMMAND hub_structure)
 # THE MIDI PITCH GESTURE DETECTOR (docs/153 §153.3, midi_pitch.h): slides vs instant bends. Fixture-free.
 add_executable(midi_pitch midi_pitch.cpp)
 target_link_libraries(midi_pitch PRIVATE akseq_core)
