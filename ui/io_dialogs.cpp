@@ -767,8 +767,8 @@ std::filesystem::path pathFromUtf8(const std::string& text) {
 bool importMidi(QWidget* parent, const Theme& theme, akseq::codec::akao::Sequence& seq,
                 const akseq::config::InstrumentModel& model,
                 const std::vector<std::uint8_t>& image, const std::string& targetDriverId,
-                std::vector<std::string>* report, std::vector<std::string>* applied,
-                QString* error) {
+                akseq::edit::NoteVelocities* velocities, std::vector<std::string>* report,
+                std::vector<std::string>* applied, QString* error) {
   if (error != nullptr) error->clear();
   // Accepted for interface parity with the shell's own state, and deliberately unread: the core's import
   // takes a path and a model, and nothing about the flattened program changes how a MIDI decodes. It is
@@ -801,14 +801,18 @@ bool importMidi(QWidget* parent, const Theme& theme, akseq::codec::akao::Sequenc
   options.choices = dialog.choices();
   std::vector<std::string> lines;
   std::vector<std::string> appliedLines;
+  akseq::edit::NoteVelocities importedVelocities;
   const bool ok = akseq::midi::importMidi(songPathString(path), imported, model, options, &failure,
-                                          nullptr, &lines, &appliedLines);
+                                          &importedVelocities, &lines, &appliedLines);
   if (!ok) {
     setError(error, failure.empty() ? std::string("MIDI import failed") : failure);
     return false;
   }
   if (report != nullptr) *report = std::move(lines);
   if (applied != nullptr) *applied = std::move(appliedLines);
+  // The Impulse Tracker target keeps velocity in the side table, not in the sequence: hand it back or the
+  // imported accents are lost before they ever reach Playback/undo/export (audit finding).
+  if (velocities != nullptr) *velocities = std::move(importedVelocities);
   seq = std::move(imported);
   return true;
 }

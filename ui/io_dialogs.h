@@ -120,13 +120,16 @@ struct Theme;
 // `targetDriverId` is the SESSION's output target (docs/153 §153.2). The file is analysed first, the
 // optimization modal shows what was found and lets the user choose the wired policies, and only then is
 // the conversion run with those choices. `report` receives the conversion lines; `applied` receives the
-// per-policy lines ("levels: ramp detector", "markers: 3 kept"). Both may be null.
+// per-policy lines ("levels: ramp detector", "markers: 3 kept"). `velocities` optionally receives the
+// per-note velocity table the Impulse Tracker target produces (audit finding: it was filled by the core but
+// discarded here, so an IT import lost every velocity); all three may be null.
 [[nodiscard]] bool importMidi(QWidget* parent,
                               const Theme& theme,
                               akseq::codec::akao::Sequence& seq,
                               const akseq::config::InstrumentModel& model,
                               const std::vector<std::uint8_t>& image,
                               const std::string& targetDriverId,
+                              akseq::edit::NoteVelocities* velocities,
                               std::vector<std::string>* report,
                               std::vector<std::string>* applied,
                               QString* error);

@@ -114,6 +114,29 @@ int main() {
     check(detection.rateHz == 0.0, "a ramp is not a rate");
   }
 
+  std::printf("== audit: a held CC 1 before the note is a depth, not zero ==\n");
+  {
+    // One CC 1 = 100 set before the music and never touched again: the old in-span max-min arithmetic gave
+    // 0.0 here (audit finding). It must be constant with a non-zero depth.
+    const std::vector<MidiCcPoint> cc1 = {{0, 100}};
+    const std::vector<MidiNoteSpan> spans = {{0, 240}};
+    const MidiVibratoDetection detection = detectMidiVibrato(cc1, spans, kSecondsPerTick, 50.0);
+    check(detection.detected, "a held modulation value is detected");
+    check(detection.constant, "and is constant (on at the first note)");
+    checkNear(detection.depthCents, 100.0 / 127.0 * 50.0, 0.01,
+              "the held value is the depth, not a zero excursion");
+  }
+
+  std::printf("== audit: the LAST pre-note value decides 'constant' ==\n");
+  {
+    // Turn modulation on, then off before the music: the old "any point >= 4" test called this constant.
+    const std::vector<MidiCcPoint> cc1 = {{0, 100}, {10, 0}};
+    const std::vector<MidiNoteSpan> spans = {{20, 240}};
+    const MidiVibratoDetection detection = detectMidiVibrato(cc1, spans, kSecondsPerTick, 50.0);
+    check(!detection.constant, "a modulation value reset before the first note is not constant");
+    check(detection.depthCents == 0.0, "and there is no depth to map");
+  }
+
   std::printf("\nchecks: %d passed, %d failed\n", g_checks - g_failures, g_failures);
   return g_failures == 0 ? 0 : 1;
 }

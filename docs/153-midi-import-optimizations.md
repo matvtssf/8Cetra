@@ -351,3 +351,63 @@ now implemented end to end:
 - Tests: `tests/midi_repeats.cpp` unit suite; `tests/midi_import.cpp` pins the 0xC8/0xCA whole-song pair from
   markers plus editor markers and report line, the folded 0xC8/0xC9 pair with pass count 2 and halved note
   count, and the ffx fallback keeping all notes.
+### 153.11e Audit round (Gemini Argon) — eleven confirmed defects
+
+An external audit of the MIDI 2.0/SF2 code found eleven real bugs; each is fixed, with a regression test where
+the defect was reachable headlessly.
+
+1. **CC 7 fade mute.** A volume ramp emitted `0xA3 Volume` = ramp start (0 for a fade-in) plus
+   `0xA9 ExpressionFade`; the model has no volume fade, so `0 * expression = 0` muted the track for the rest
+   of the song and made later `CC 7` look redundant. CC 7 now never fades: its ramp points become stepped
+   `0xA3` sets and the report says why. Test: `testRampDetector` (no `0xA9`, last ramp set is Volume 80,
+   report line).
+2. **Pitch prepass defaults.** The slide prepass started the GM bend range at 0 semitones and had no RPN/NRPN
+   space routing or reset handling, so a file relying on the default 2 st found no slides while the analysis
+   did. It now starts at 2, tracks `CC 98/99` vs `CC 100/101` (`dataEntryIsNrpn`), honours `CC 121` and the
+   GM/GS/XG reset ticks exactly as the main walk does. Tests: `testAuditRegressions` (GM-default gesture → one
+   2-semitone slide) and the extended `testTuningMapping` (an NRPN 0109 data entry no longer overwrites RPN 1
+   fine tune).
+3. **`Sequence::length` semantics.** It is the AKAO byte size (0 for an image-less sequence), not a tick
+   count; the importer stored `maxEnd`, which made `exportSong` skip `layoutImageLessSequence` and fail
+   `measure`. It is now 0 and the tick duration stays in `Track::endTick`. Test: `testAuditRegressions` (6).
+4. **Analysis peak voices.** The old `out.peakNotes` was the maximum of per-channel peaks and ignored CC 64
+   holds, so N monophonic channels reported 1. The analysis now holds pedal notes and sweeps every channel's
+   spans globally (end before start at equal ticks). Test: `testPeakVoices` (two channels = 2; pedal-held note
+   counted at the other channel's onset).
+5. **Track-layout instrument mismatch on unused lanes.** `laneCost` charged the instrument-mismatch penalty to
+   unused lanes (program -1), so all non-overlapping instruments packed onto Track 0. The penalty applies only
+   to used lanes. Test: `tests/midi_track_layout.cpp` (two instruments, maxTracks 2 → exactly two
+   instrument-consistent tracks).
+6. **IT velocity table dropped by the UI.** `importMidiFile` fills `NoteVelocities` for the it target, but
+   `ui::importMidi` passed nullptr and the shell cleared the table. The dialog now returns the table, and
+   `onImportMidi` installs it into `velocities_`, Playback (`setNoteVelocities`), undo and the
+   lanes/rack (through `refreshFromModel` → `applyVelocityExtensionToViews`), and `onExportMidiSf2` forwards
+   it instead of nullptr. (Compile/self-test verified; the modal path has no headless harness.)
+7. **CC 1 vibrato shapes.** "Constant" is now the LAST value at or before the first note (not any earlier
+   value); a held one-shot CC 1 (set once before the notes) yields its value as depth instead of 0; depth is
+   peak-to-peak for an oscillation and held-peak for a monotone/one-shot stream; the emission tracks the
+   active value at every note onset, so pre-note values and between-note resets are written; and rows with no
+   honest cents law (ff4 V1, ff5 V3: 0.0) use the model's canonical PlayStation law for the canonical
+   `0xB5` operand instead of emitting 0. Tests: two new `midi_modulation` cases plus the ff4 case in
+   `testAuditRegressions` (3).
+8. **Native pitch slide accounting.** `emitNativeSlide` now writes the first point's state via `emitBend`,
+   computes the landing from the LAST point (whole semitones in `0xA4`, the 9.375-cent residual in `0xD8` at
+   the gesture end), chains relative `0xA4` segments for gestures longer than the 255-tick byte, and ends the
+   per-track state at the final step so the next note-on reset is correct. Test: `testAuditRegressions` (2)
+   plus the updated residual assertion in `testPitchSlideMapping`.
+9. **Reverb / CC 11 / level law / tempo placement.** CC 91 is kept on the channel state so a track born after
+   it inherits it (including explicit 0 = off), and the merged default stamp now applies only when the channel
+   never set CC 91 (`lastReverbDepth < 0`) instead of overriding an explicit 0. The CC 11 post-pass resets its
+   per-track comparison baseline so a tick-0 value is not skipped against the final note's velocity
+   expression. `MidiLevelChoice`'s `rampGapTicks`/`rampMaxStep`/`rampMinEvents` are wired into `buildLevels`.
+   Tempo events are attached to the first track that survives compaction, not to a possibly silent Channel 0.
+   Test: `testAuditRegressions` (4, 5).
+10. **SF2 exporter.** Generator 43 (`keyRange`) was written where `overridingRootKey` (58) belongs; the
+    melodic `inst`/`ibag`/`igen` entries now precede the drum zones so every bag index is monotonic; and one
+    "Drum Kit" preset (bank 128, program 0) with one preset zone per kit piece replaces the one-phdr-per-piece
+    form, with the terminal phdr/pbag/pgen records carrying the exact zone and generator counts. Structural
+    round-trip tests land with the M5 SF2 work (the audit sequenced them after M5's reader).
+11. **Modal nits.** The aftertouch row uses a dedicated `midiimport.aftertouch.unavailable` key; N-SPC rows
+    show their `midiImportNote` reason under the target/voice line (`midiimport.target.note`); and the
+    detected pane no longer appends `calibrationSummary()` on top of the analysis's own RPN 0/5/tuning/NRPN
+    lines (the duplication is gone). 2 new en+ja keys, both resolved by `--ui-strings`.

@@ -256,35 +256,9 @@ bool exportSf2(const std::string& path,
     std::vector<std::uint8_t> imodChunk;  // terminal only
     std::vector<std::uint8_t> igenChunk;
 
-    // THE DRUM ZONES COME FIRST INSIDE THIS CHUNK, so the melodic instruments keep the index they
-    // had (`i`) and every existing preset still points at the same place. Each drum row gets one
-    // instrument zone whose sample is the row's own first assigned sample.
-    std::vector<std::pair<int, std::uint16_t>> drumZones;  // (gm note, instrument index)
-    for (const config::Instrument& instrument : model.instruments) {
-      if (instrument.kind != config::InstrumentKind::Drum) continue;
-      if (instrument.samples.empty()) continue;
-      const std::size_t sampleIndex =
-          static_cast<std::size_t>(instrument.samples.front()) % samples.size();
-      const int note = model.drumNoteForProgram(instrument.program);
-      if (note < kSf2DrumNoteFirst || note > kSf2DrumNoteLast) continue;
-      const std::uint16_t index = static_cast<std::uint16_t>(samples.size() + drumZones.size());
-      writeFixedString(instChunk, instrument.name, 20);
-      writeU16LE(instChunk, index);  // wInstBagNdx
-      // ibag: generator index in PAIRS, because every generator below is a two-word entry.
-      writeU16LE(ibagChunk, static_cast<std::uint16_t>((samples.size() + drumZones.size()) * 4));
-      writeU16LE(ibagChunk, 0);  // wInstModNdx
-      const auto& s = samples[sampleIndex];
-      writeU16LE(igenChunk, 43);  // overridingRootKey
-      writeU16LE(igenChunk, static_cast<std::uint16_t>(s.unityKey));
-      writeU16LE(igenChunk, 52);  // fineTune
-      writeU16LE(igenChunk, static_cast<std::uint16_t>(s.fineTuneCents));
-      writeU16LE(igenChunk, 54);  // sampleModes
-      writeU16LE(igenChunk, s.loopRepeat ? 1 : 0);
-      writeU16LE(igenChunk, 53);  // sampleID
-      writeU16LE(igenChunk, static_cast<std::uint16_t>(sampleIndex));
-      drumZones.emplace_back(note, index);
-    }
-
+    // MELODIC INSTRUMENTS FIRST, then the drum zones. The `phdr`/`pbag`/`inst`/`ibag` index fields must be
+    // MONOTONICALLY NON-DECREASING, and the old order wrote drums before the melodic entries while their
+    // bag indices already pointed past the melodic ones (audit finding: a strict reader rejects the file).
     for (std::size_t i = 0; i < samples.size(); ++i) {
       const auto& s = samples[i];
 
@@ -297,8 +271,8 @@ bool exportSf2(const std::string& path,
       writeU16LE(ibagChunk, 0);                                  // wInstModNdx
 
       // igen (4 generators per instrument zone)
-      // 1. overridingRootKey (43)
-      writeU16LE(igenChunk, 43);
+      // 1. overridingRootKey (58 — 43 is keyRange, audit finding)
+      writeU16LE(igenChunk, 58);
       writeU16LE(igenChunk, static_cast<std::uint16_t>(s.unityKey));
       // 2. fineTune (52)
       writeU16LE(igenChunk, 52);
@@ -309,6 +283,35 @@ bool exportSf2(const std::string& path,
       // 4. sampleID (53)
       writeU16LE(igenChunk, 53);
       writeU16LE(igenChunk, static_cast<std::uint16_t>(i));
+    }
+
+    // THE DRUM ZONES, AFTER the melodic instruments: each drum row gets one instrument zone whose sample is
+    // the row's own first assigned sample, and its index continues the melodic indices (so wInstBagNdx is
+    // monotonic). Key range on the drum zones is carried by the PRESET zone, not by these generators.
+    std::vector<std::pair<int, std::uint16_t>> drumZones;  // (gm note, instrument index)
+    for (const config::Instrument& instrument : model.instruments) {
+      if (instrument.kind != config::InstrumentKind::Drum) continue;
+      if (instrument.samples.empty()) continue;
+      const std::size_t sampleIndex =
+          static_cast<std::size_t>(instrument.samples.front()) % samples.size();
+      const int note = model.drumNoteForProgram(instrument.program);
+      if (note < kSf2DrumNoteFirst || note > kSf2DrumNoteLast) continue;
+      const std::uint16_t index = static_cast<std::uint16_t>(samples.size() + drumZones.size());
+      writeFixedString(instChunk, instrument.name, 20);
+      writeU16LE(instChunk, index);  // wInstBagNdx
+      // ibag: generator index in PAIRS, because every generator below is a two-word entry.
+      writeU16LE(ibagChunk, static_cast<std::uint16_t>(index * 4));
+      writeU16LE(ibagChunk, 0);  // wInstModNdx
+      const auto& s = samples[sampleIndex];
+      writeU16LE(igenChunk, 58);  // overridingRootKey (43 is keyRange)
+      writeU16LE(igenChunk, static_cast<std::uint16_t>(s.unityKey));
+      writeU16LE(igenChunk, 52);  // fineTune
+      writeU16LE(igenChunk, static_cast<std::uint16_t>(s.fineTuneCents));
+      writeU16LE(igenChunk, 54);  // sampleModes
+      writeU16LE(igenChunk, s.loopRepeat ? 1 : 0);
+      writeU16LE(igenChunk, 53);  // sampleID
+      writeU16LE(igenChunk, static_cast<std::uint16_t>(sampleIndex));
+      drumZones.emplace_back(note, index);
     }
     // Terminal inst
     writeFixedString(instChunk, "EOI", 20);
@@ -328,7 +331,8 @@ bool exportSf2(const std::string& path,
     std::vector<std::uint8_t> pmodChunk;  // terminal only
     std::vector<std::uint8_t> pgenChunk;
 
-    std::size_t presetCount = 0;
+    std::size_t pbagCount = 0;  // total preset zones written so far
+    std::size_t pgenCount = 0;  // total preset generators (two-word entries) written so far
     const std::size_t maxProg = std::min<std::size_t>(128, std::max(model.instruments.size(), artCount));
 
     for (std::size_t p = 0; p < maxProg; ++p) {
@@ -343,62 +347,59 @@ bool exportSf2(const std::string& path,
         instIndex = inst->samples.front() % static_cast<int>(samples.size());
       }
 
-      // phdr
+      // phdr: wPresetBagNdx is the index of this preset's FIRST pbag zone.
       writeFixedString(phdrChunk, presetName, 20);
       writeU16LE(phdrChunk, static_cast<std::uint16_t>(patch));
       writeU16LE(phdrChunk, static_cast<std::uint16_t>(bankNum));
-      writeU16LE(phdrChunk, static_cast<std::uint16_t>(presetCount));
+      writeU16LE(phdrChunk, static_cast<std::uint16_t>(pbagCount));
       writeU32LE(phdrChunk, 0);  // dwLibrary
       writeU32LE(phdrChunk, 0);  // dwGenre
       writeU32LE(phdrChunk, 0);  // dwMorphology
 
-      // pbag
-      writeU16LE(pbagChunk, static_cast<std::uint16_t>(presetCount));  // wGenNdx
-      writeU16LE(pbagChunk, 0);                                        // wModNdx
-
-      // pgen: oper 41 (instrument) -> instIndex
-      writeU16LE(pgenChunk, 41);
-      writeU16LE(pgenChunk, static_cast<std::uint16_t>(instIndex));
-
-      ++presetCount;
-    }
-
-    // THE DRUM PRESET, ON BANK 128. One preset, and one ZONE PER KIT PIECE: the `keyRange` generator
-    // (43) pins each zone to its own note, so note 35 answers with the kick and 49 with the crash
-    // instead of every key transposing one instrument. This is the whole difference between a kit and
-    // a melody, and without it a drum track exported to SF2 played one drum at twelve pitches.
-    for (const auto& [note, instrumentIndex] : drumZones) {
-      writeFixedString(phdrChunk, "Drum Kit", 20);
-      writeU16LE(phdrChunk, 0);                 // wPreset: program 0
-      writeU16LE(phdrChunk, kSf2DrumBank);      // wBank 128: percussion
-      writeU16LE(phdrChunk, static_cast<std::uint16_t>(presetCount));
-      writeU32LE(phdrChunk, 0);  // dwLibrary
-      writeU32LE(phdrChunk, 0);  // dwGenre
-      writeU32LE(phdrChunk, 0);  // dwMorphology
-
-      // pbag: TWO generators, so the next zone starts two generator entries along.
-      writeU16LE(pbagChunk, static_cast<std::uint16_t>(presetCount * 2));
-      writeU16LE(pbagChunk, 0);
-
-      writeU16LE(pgenChunk, 43);  // keyRange
-      writeU16LE(pgenChunk, static_cast<std::uint16_t>((note << 8) | note));
+      // pbag: one preset zone, one instrument generator.
+      writeU16LE(pbagChunk, static_cast<std::uint16_t>(pgenCount));  // wGenNdx
+      writeU16LE(pbagChunk, 0);                                      // wModNdx
       writeU16LE(pgenChunk, 41);  // instrument
-      writeU16LE(pgenChunk, instrumentIndex);
-
-      ++presetCount;
+      writeU16LE(pgenChunk, static_cast<std::uint16_t>(instIndex));
+      ++pbagCount;
+      ++pgenCount;
     }
 
-    // Terminal phdr EOP
+    // THE DRUM PRESET, ON BANK 128 (audit finding: this used to be one phdr PER PIECE, which is not a
+    // SoundFont — a preset header names one preset, and that preset's zones do the key split). ONE "Drum
+    // Kit" preset now owns one pbag zone per kit piece, each zone carrying keyRange + instrument. The
+    // terminal records use the exact pbag/pgen counts, not the preset count.
+    if (!drumZones.empty()) {
+      writeFixedString(phdrChunk, "Drum Kit", 20);
+      writeU16LE(phdrChunk, 0);             // wPreset: program 0
+      writeU16LE(phdrChunk, kSf2DrumBank);  // wBank 128: percussion
+      writeU16LE(phdrChunk, static_cast<std::uint16_t>(pbagCount));
+      writeU32LE(phdrChunk, 0);  // dwLibrary
+      writeU32LE(phdrChunk, 0);  // dwGenre
+      writeU32LE(phdrChunk, 0);  // dwMorphology
+      for (const auto& [note, instrumentIndex] : drumZones) {
+        writeU16LE(pbagChunk, static_cast<std::uint16_t>(pgenCount));  // wGenNdx
+        writeU16LE(pbagChunk, 0);                                      // wModNdx
+        writeU16LE(pgenChunk, 43);  // keyRange: this zone answers ONE note
+        writeU16LE(pgenChunk, static_cast<std::uint16_t>((note << 8) | note));
+        writeU16LE(pgenChunk, 41);  // instrument
+        writeU16LE(pgenChunk, instrumentIndex);
+        ++pbagCount;
+        pgenCount += 2;
+      }
+    }
+
+    // Terminal phdr EOP: its wPresetBagNdx is the total pbag entry count.
     writeFixedString(phdrChunk, "EOP", 20);
     writeU16LE(phdrChunk, 255);
     writeU16LE(phdrChunk, 255);
-    writeU16LE(phdrChunk, static_cast<std::uint16_t>(presetCount));
+    writeU16LE(phdrChunk, static_cast<std::uint16_t>(pbagCount));
     writeU32LE(phdrChunk, 0);
     writeU32LE(phdrChunk, 0);
     writeU32LE(phdrChunk, 0);
 
-    // Terminal pbag
-    writeU16LE(pbagChunk, static_cast<std::uint16_t>(presetCount));
+    // Terminal pbag: points at the terminal pgen.
+    writeU16LE(pbagChunk, static_cast<std::uint16_t>(pgenCount));
     writeU16LE(pbagChunk, 0);
     // Terminal pmod
     for (int k = 0; k < 10; ++k) pmodChunk.push_back(0);

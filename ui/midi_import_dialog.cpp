@@ -131,8 +131,9 @@ MidiImportDialog::MidiImportDialog(const Theme& theme, akseq::midi::MidiAnalysis
       if (i != 0) pane << '\n';
       pane << analysis_.lines[i];
     }
-    const QString calibration = calibrationSummary();
-    if (!calibration.isEmpty()) pane << '\n' << calibration.toStdString();
+    // The pane already carries the analysis's own per-channel RPN 0/5, tuning and GM2 NRPN lines; appending
+    // calibrationSummary() again duplicated them (audit finding). The summary stays available for callers
+    // that want only the non-default channels, but the pane no longer prints it twice.
     detected_->setPlainText(QString::fromStdString(pane.str()));
   }
   column->addWidget(detected_);
@@ -349,7 +350,7 @@ MidiImportDialog::MidiImportDialog(const Theme& theme, akseq::midi::MidiAnalysis
     aftertouch_->setToolTip(locText("midiimport.aftertouch.none"));
   } else if (!aftertouchAvailable_) {
     aftertouch_->setEnabled(false);
-    aftertouch_->setToolTip(locText("midiimport.aftertouch.none"));
+    aftertouch_->setToolTip(locText("midiimport.aftertouch.unavailable"));
   }
   aftertouchRow->addWidget(aftertouchLabel);
   aftertouchRow->addWidget(aftertouch_);
@@ -445,9 +446,21 @@ MidiImportDialog::MidiImportDialog(const Theme& theme, akseq::midi::MidiAnalysis
 void MidiImportDialog::buildTargetLine() {
   const akseq::config::TargetVoiceBudget budget =
       akseq::config::targetVoiceBudget(targetDriverId_);
+  // N-SPC targets can be selected but are not a usable MIDI destination yet; their row says why, and the
+  // modal must surface that reason instead of silently offering choices the target cannot honour (audit
+  // finding).
+  auto appendTargetNote = [this]() {
+    const akseq::config::TargetEffectCapabilities* capabilities =
+        akseq::config::targetEffectCapabilities(targetDriverId_);
+    if (capabilities == nullptr || capabilities->midiImportNote[0] == '\0') return;
+    budget_->setText(budget_->text() + QLatin1Char('\n') +
+                     locText("midiimport.target.note",
+                             {{"note", capabilities->midiImportNote}}));
+  };
   const bool over = budget.voices > 0 && analysis_.peakNotes > budget.voices;
   if (budget.voices <= 0) {
     budget_->setText(locText("midiimport.budget.unknown", {{"peak", std::to_string(analysis_.peakNotes)}}));
+    appendTargetNote();
     return;
   }
   if (over) {
@@ -462,6 +475,7 @@ void MidiImportDialog::buildTargetLine() {
                               {"voices", std::to_string(budget.voices)},
                               {"tracks", std::to_string(budget.maxTracks)}}));
   }
+  appendTargetNote();
 }
 
 QString MidiImportDialog::calibrationSummary() const {

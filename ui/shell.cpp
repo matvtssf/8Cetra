@@ -5952,14 +5952,23 @@ void MainWindow::onImportMidi() {
   // The report used to be discarded, which is why every "counted and dropped" class was invisible.
   std::vector<std::string> midiReport;
   std::vector<std::string> midiApplied;
+  akseq::edit::NoteVelocities importedVelocities;
   const bool ok = akseq::ui::importMidi(this, theme_, seq_, instrumentModel_, flattened_,
-                                        playback_.playbackTargetDriver(), &midiReport, &midiApplied,
-                                        &error);
+                                        playback_.playbackTargetDriver(), &importedVelocities,
+                                        &midiReport, &midiApplied, &error);
   if (ok) {
     // The analysis/conversion lines and the per-policy lines are kept together: the modal showed the
     // analysis, the conversion report says what happened, and `applied` says which choices were honoured.
     lastMidiImportReport_ = std::move(midiReport);
     for (std::string& line : midiApplied) lastMidiImportReport_.push_back(std::move(line));
+    // Velocity is a SIDE TABLE for the Impulse Tracker target (docs/138 §4.6): it never appears inside the
+    // Sequence, so the import has to hand it to Playback, the lanes and undo or an IT import plays flat and
+    // exports with the wrong accents (audit finding).
+    if (!importedVelocities.empty()) {
+      velocities_ = std::make_shared<akseq::edit::NoteVelocities>(std::move(importedVelocities));
+    } else {
+      velocities_.reset();
+    }
   }
   if (!reportIoResult(this, statusBar(), ok, error, uiText("io.midi.import"))) return;
 
@@ -5972,7 +5981,7 @@ void MainWindow::onImportMidi() {
   // must not offer the previous song's PSF or annotate the host image as this song's notes (docs/89).
   clearLoadedDocument();
   hexSequenceMatchesImage_ = false;
-  undo_.reset(seq_);
+  undo_.reset(seq_, velocities_ != nullptr ? *velocities_ : akseq::edit::NoteVelocities{});
   selectedEditTrack_ = -1;
   selectedEditIndex_ = 0;
   mutedMask_ = 0;
@@ -5988,6 +5997,7 @@ void MainWindow::onImportMidi() {
   const auto keepBank = playback_.bankWasOverridden() ? playback_.sharedBank()
                                                       : std::shared_ptr<const akseq::play::AkaoBank>();
   playback_.load(seq_, flattened_, 0.0, 0.0, &ignored, keepBank);
+  playback_.setNoteVelocities(velocities_);
   applyMixer();
   applyMuteSolo();
   // UI-07: Playback::load resets the reverb bypass/solo flags; re-push the shell's state beside the mixer so
@@ -6004,12 +6014,12 @@ void MainWindow::onExportMidiSf2() {
                                            : QFileInfo(songPath_).completeBaseName();
   QString error;
 
-  // MIDI first. The velocity table is not passed: this shell does not keep one yet, and passing nullptr is
-  // the documented way to say so — the alternative is passing an empty table, which would silently erase
-  // every velocity in the export.
+  // MIDI first. The velocity table rides along when the session has one: an IT-target song keeps velocity
+  // in that side table rather than in the sequence (docs/138 §4.6), so passing nullptr would export flat
+  // accents (audit finding).
   if (!reportIoResult(this, statusBar(),
                       akseq::ui::exportMidi(this, seq_, instrumentModel_,
-                                            stem + QStringLiteral(".mid"), nullptr, &error),
+                                            stem + QStringLiteral(".mid"), velocities_.get(), &error),
                       error, uiText("io.midi.export"))) {
     return;
   }
@@ -10054,6 +10064,7 @@ std::vector<std::string> MainWindow::uiStringsReport() const {
   "midiimport.legato.none", "midiimport.legato.unavailable",
   "midiimport.repeats", "midiimport.repeats.baked", "midiimport.repeats.fold",
   "midiimport.repeats.markers", "midiimport.repeats.passes", "midiimport.repeats.unavailable",
+  "midiimport.aftertouch.unavailable", "midiimport.target.note",
   };
   const std::size_t total = sizeof(keys) / sizeof(keys[0]);
   int failed = 0;

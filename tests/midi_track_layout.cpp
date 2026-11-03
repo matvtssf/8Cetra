@@ -165,6 +165,31 @@ int main() {
     check(lineContains(result, "consolidated"), "the consolidation is reported");
   }
 
+  std::printf("== audit: a different instrument never packs onto a used lane ==\n");
+  {
+    // Two instruments, non-overlapping. The old laneCost charged an UNUSED lane the instrument-mismatch
+    // penalty, so every note of the second instrument preferred the used (but wrong-instrument) lane and
+    // everything landed on Track 0 (audit finding). They must take separate tracks here.
+    const std::vector<MidiLayoutNote> notes = {
+        note(0, 0, 48, 60, 0),   note(0, 96, 48, 62, 0),  note(0, 192, 48, 64, 0),
+        note(1, 48, 48, 72, 40), note(1, 144, 48, 74, 40), note(1, 240, 48, 76, 40)};
+    MidiLayoutOptions options;
+    options.maxTracks = 2;
+    const MidiLayoutResult result = planMidiTrackLayout(notes, options);
+    check(result.tracks.size() == 2, "the two instruments occupy two tracks, got " +
+                                         std::to_string(result.tracks.size()));
+    bool programsConsistent = true;
+    for (const auto& track : result.tracks) {
+      int program = -1;
+      for (const int index : track.notes) {
+        const int noteProgram = notes[static_cast<std::size_t>(index)].program;
+        if (program < 0) program = noteProgram;
+        if (noteProgram != program) programsConsistent = false;
+      }
+    }
+    check(programsConsistent, "no track mixes two instruments");
+  }
+
   std::printf("== track ceiling: an impossible budget drops and counts ==\n");
   {
     const std::vector<MidiLayoutNote> notes = {

@@ -398,6 +398,47 @@ void testTargetSummaryAndDeterminism() {
   check(unknownLine, "an unknown target is named honestly, not guessed");
 }
 
+void testPeakVoices() {
+  // The modal's voice-budget warning depends on the GLOBAL simultaneous voice count; the old analysis
+  // reported the maximum of the per-channel peaks, so two monophonic channels at once said 1 (audit
+  // finding).
+  {
+    TrackBuilder a;
+    a.pc(0, 0, 0);
+    a.noteOn(0, 0, 60, 100);
+    a.noteOff(96, 0, 60);
+    TrackBuilder b;
+    b.pc(0, 1, 0);
+    b.noteOn(24, 1, 64, 100);
+    b.noteOff(120, 1, 64);
+    akseq::midi::MidiAnalysis analysis;
+    check(runAnalysis(assemble(1, 48, {finish(a), finish(b)}), analysis, "ff7"),
+          "peak: two-channel file analysed");
+    check(analysis.peakNotes == 2, "the global peak counts both channels at once, got " +
+                                       std::to_string(analysis.peakNotes));
+  }
+  // A note held by CC 64 is still sounding when the other channel's note starts; the peak must include it
+  // and the pedal release closes it (audit finding: the analysis ignored sustain holds).
+  {
+    TrackBuilder a;
+    a.pc(0, 0, 0);
+    a.noteOn(0, 0, 60, 100);
+    a.cc(0, 0, 64, 127);   // pedal down while the note sounds
+    a.noteOff(48, 0, 60);  // key released, pedal still holds it
+    a.cc(96, 0, 64, 0);    // pedal up: the note ends here
+    TrackBuilder b;
+    b.pc(0, 1, 0);
+    b.noteOn(72, 1, 64, 100);
+    b.noteOff(120, 1, 64);
+    akseq::midi::MidiAnalysis analysis;
+    check(runAnalysis(assemble(1, 48, {finish(a), finish(b)}), analysis, "ff7"),
+          "peak: pedal-hold file analysed");
+    check(analysis.peakNotes == 2,
+          "a pedal-held note is counted while the other channel sounds, got " +
+              std::to_string(analysis.peakNotes));
+  }
+}
+
 void testMalformedFails() {
   akseq::midi::MidiAnalysis analysis;
   std::string error;
@@ -421,6 +462,8 @@ int main() {
   testMeterTempoLoop();
   std::printf("== analysis: dropped-feature ledger ==\n");
   testDroppedLedger();
+  std::printf("== analysis: global peak voices ==\n");
+  testPeakVoices();
   std::printf("== analysis: target summary + determinism ==\n");
   testTargetSummaryAndDeterminism();
   std::printf("== analysis: malformed files fail ==\n");

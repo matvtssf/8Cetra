@@ -68,8 +68,11 @@ bool laneFree(const Lane& lane, const MidiLayoutNote& note) {
 long laneCost(const Lane& lane, const MidiLayoutNote& note) {
   long cost = 0;
   // 1. The lane's own instrument must match if it has one: an articulation change would make the lane
-  //    carry two instruments, which the model can do only by a program change inside the stream.
-  if (lane.program != note.program) cost += 100000;
+  //    carry two instruments, which the model can do only by a program change inside the stream. An UNUSED
+  //    lane has no instrument yet, so it must not pay the mismatch (it already pays the unused-lane term
+  //    below). Without `used`, an unused lane cost 101000 and a used lane with a different instrument cost
+  //    100000, so every non-overlapping instrument packed onto Lane 0 (audit finding).
+  if (lane.used && lane.program != note.program) cost += 100000;
   // 2. Voice leading: stay near the previous pitch. Drums have no pitch line, so this term is skipped.
   if (!note.drum) cost += std::abs(note.key - lane.lastKey);
   // 3. A used lane beats a lane that has never sounded (keeps the track count and the visual grouping).

@@ -362,16 +362,27 @@ void testRampDetector() {
   akseq::midi::MidiImportResult result;
   check(runImport(assemble(0, 48, {finish(t)}), result, ""), "the ramp file imports");
   const auto& track = result.sequence.tracks[0];
+  // Volume ramps are STEPPED, never fades: the AKAO model has no volume-fade opcode, so a "fade" would have
+  // left 0xA3 Volume at the ramp start (0 in a fade-in) and permanently muted the track (audit finding). The
+  // ramp's points survive as individual 0xA3 sets and the report says why.
   const Event* set = nullptr;
   for (const auto& e : track.events) {
     if (e.opcode == 0xA3 && e.category == Category::Control && e.tick == 0) set = &e;
   }
   check(set != nullptr && set->operand == 100, "the ramp starts with a Volume 100 set");
-  const Event* fade = findEvent(track, 0xA9, Category::Control);
-  check(fade != nullptr, "the drift became an ExpressionFade");
-  check(fade != nullptr && fade->raw[0] == 64, "the fade spans 64 ticks");
-  check(fade != nullptr && fade->raw[1] == 80, "the fade lands on 80");
-  check(countEvents(track, 0xA9, Category::Control) == 1, "exactly one fade");
+  const Event* lastRampSet = nullptr;
+  for (const auto& e : track.events) {
+    if (e.opcode == 0xA3 && e.category == Category::Control && e.tick == 64) lastRampSet = &e;
+  }
+  check(lastRampSet != nullptr && lastRampSet->operand == 80,
+        "the last ramp point is a Volume 80 set, not a fade");
+  check(findEvent(track, 0xA9, Category::Control) == nullptr,
+        "a CC 7 ramp never becomes an ExpressionFade");
+  bool steppedReport = false;
+  for (const std::string& line : result.report) {
+    if (line.find("volume ramps on 1 channel") != std::string::npos) steppedReport = true;
+  }
+  check(steppedReport, "the report says the volume ramp was written as stepped sets");
   const Event* jump = nullptr;
   for (const auto& e : track.events) {
     if (e.opcode == 0xA3 && e.category == Category::Control && e.tick == 300) jump = &e;
@@ -658,7 +669,7 @@ void testPitchSlideMapping() {
   t.cc(0, 0, 38, 0);
   t.pc(0, 0, 0);
   t.noteOn(0, 0, 60, 100);
-  const std::uint16_t wheel[] = {8192, 10240, 12288, 14336, 16383};
+  const std::uint16_t wheel[] = {8192, 10240, 12288, 14336, 16128};
   for (int i = 0; i < 5; ++i) t.bend(static_cast<std::uint32_t>(24 + i * 24), 0, wheel[i]);
   t.noteOff(240, 0, 60);
   const std::vector<std::uint8_t> bytes = assemble(0, 48, {finish(t)});
@@ -705,7 +716,11 @@ void testPitchSlideMapping() {
                                          std::to_string(slides[0]->raw[0]));
       check(slides[0]->raw[1] == 12, "pitch: and its 12-semitone step");
     }
-    check(!collect(result.sequence, 0xD8).empty(), "pitch: the residual tuning is written");
+    const auto tunings = collect(result.sequence, 0xD8);
+    check(!tunings.empty() && tunings.back()->operand == -4,
+          "pitch: the residual tuning lands the last point exactly (-4 units)");
+    check(!tunings.empty() && tunings.back()->tick == 120,
+          "pitch: the residual is written at the gesture's end");
     bool applied = false;
     for (const std::string& line : result.applied) {
       if (line.find("pitch: 1 slide gesture") != std::string::npos) applied = true;
@@ -957,6 +972,165 @@ void testStructureLoops() {
   }
 }
 
+void testAuditRegressions() {
+  using namespace akseq::codec::akao;
+  Fixture fix;
+
+  auto countOpcode = [](const akseq::codec::akao::Sequence& seq, std::uint8_t opcode) {
+    int n = 0;
+    for (const auto& track : seq.tracks) {
+      for (const auto& e : track.events) {
+        if (e.opcode == opcode) ++n;
+      }
+    }
+    return n;
+  };
+  auto findOpcode = [](const akseq::codec::akao::Sequence& seq, std::uint8_t opcode) {
+    std::vector<const akseq::codec::akao::Event*> found;
+    for (const auto& track : seq.tracks) {
+      for (const auto& e : track.events) {
+        if (e.opcode == opcode) found.push_back(&e);
+      }
+    }
+    return found;
+  };
+
+  // 1. A file that relies on the GM default 2-semitone bend range (no RPN 0) must still detect its slide:
+  //    the prepass used to start the range at 0 (audit finding).
+  {
+    TrackBuilder t;
+    t.pc(0, 0, 0);
+    t.noteOn(0, 0, 60, 100);
+    const std::uint16_t wheel[] = {8192, 10000, 12000, 14000, 16383};
+    for (int i = 0; i < 5; ++i) t.bend(static_cast<std::uint32_t>(24 + i * 24), 0, wheel[i]);
+    t.noteOff(240, 0, 60);
+    check(writeBytes(kTmp, assemble(0, 48, {finish(t)})), "audit: default-range file written");
+    akseq::midi::MidiImportResult result;
+    akseq::midi::MidiImportOptions options;
+    options.targetDriverId = "ff7";
+    options.choices.pitch.how = akseq::midi::MidiEffectChoice::Native;
+    check(akseq::midi::importMidiFile(kTmp, fix.model, options, result), "audit: default-range import");
+    const auto slides = findOpcode(result.sequence, 0xA4);
+    check(slides.size() == 1, "audit: the GM-default gesture is folded into one slide, got " +
+                                  std::to_string(slides.size()));
+    if (!slides.empty()) {
+      check(slides[0]->raw[1] == 2, "audit: the GM default range gives a 2-semitone slide");
+    }
+    fs::remove(kTmp);
+  }
+
+  // 2. A slide longer than the 255-tick length byte is CHAINED, not clamped.
+  {
+    TrackBuilder t;
+    t.cc(0, 0, 101, 0);
+    t.cc(0, 0, 100, 0);
+    t.cc(0, 0, 6, 12);
+    t.cc(0, 0, 38, 0);
+    t.pc(0, 0, 0);
+    t.noteOn(0, 0, 60, 100);
+    for (int i = 0; i <= 8; ++i) {
+      t.bend(static_cast<std::uint32_t>(24 + i * 48), 0,
+             static_cast<std::uint16_t>(8192 + i * 992));
+    }
+    t.noteOff(520, 0, 60);
+    check(writeBytes(kTmp, assemble(0, 48, {finish(t)})), "audit: long-slide file written");
+    akseq::midi::MidiImportResult result;
+    akseq::midi::MidiImportOptions options;
+    options.targetDriverId = "ff7";
+    options.choices.pitch.how = akseq::midi::MidiEffectChoice::Native;
+    check(akseq::midi::importMidiFile(kTmp, fix.model, options, result), "audit: long-slide import");
+    const auto slides = findOpcode(result.sequence, 0xA4);
+    check(slides.size() == 2, "audit: a 384-tick slide becomes two chained 0xA4 segments, got " +
+                                  std::to_string(slides.size()));
+    if (slides.size() == 2) {
+      check(slides[0]->raw[0] == 255, "audit: the first segment carries 255 ticks");
+      check(slides[1]->raw[0] == 129, "audit: the second carries the remaining 129 ticks");
+      check(slides[0]->raw[1] + slides[1]->raw[1] == 12, "audit: the chained steps sum to 12");
+    }
+    fs::remove(kTmp);
+  }
+
+  // 3. A target with no cents law (ff4) must still get a NON-ZERO canonical depth operand.
+  {
+    TrackBuilder t;
+    t.pc(0, 0, 0);
+    t.noteOn(0, 0, 60, 100);
+    t.cc(0, 0, 1, 100);  // modulation already on at the first note
+    t.noteOff(240, 0, 60);
+    check(writeBytes(kTmp, assemble(0, 48, {finish(t)})), "audit: ff4 vibrato file written");
+    akseq::midi::MidiImportResult result;
+    akseq::midi::MidiImportOptions options;
+    options.targetDriverId = "ff4";
+    options.choices.vibrato.how = akseq::midi::MidiEffectChoice::Native;
+    options.choices.vibrato.depthFollowsController = false;
+    check(akseq::midi::importMidiFile(kTmp, fix.model, options, result), "audit: ff4 vibrato import");
+    const auto depths = findOpcode(result.sequence, 0xB5);
+    check(!depths.empty() && depths[0]->operand > 0,
+          "audit: ff4 gets a canonical non-zero vibrato depth, got " +
+              std::to_string(depths.empty() ? -1 : depths[0]->operand));
+    fs::remove(kTmp);
+  }
+
+  // 4. CC 91 = 0 (reverb off) set before the first note suppresses the default reverb stamp.
+  {
+    TrackBuilder t;
+    t.pc(0, 0, 0);
+    t.cc(0, 0, 91, 0);
+    t.noteOn(0, 0, 60, 100);
+    t.noteOff(96, 0, 60);
+    check(writeBytes(kTmp, assemble(0, 48, {finish(t)})), "audit: reverb-off file written");
+    akseq::midi::MidiImportResult result;
+    akseq::midi::MidiImportOptions options;
+    options.targetDriverId = "ff7";
+    check(akseq::midi::importMidiFile(kTmp, fix.model, options, result), "audit: reverb-off import");
+    check(countOpcode(result.sequence, 0xC2) == 0, "audit: no ReverbOn is stamped for CC 91 = 0");
+    check(countOpcode(result.sequence, 0xEA) == 0, "audit: no default reverb depth is stamped");
+    fs::remove(kTmp);
+  }
+
+  // 5. The tempo map lands on the first track with music, not on a note-less Track 0.
+  {
+    TrackBuilder t;
+    t.tempo(0, 500000);
+    t.pc(0, 1, 0);
+    t.noteOn(0, 1, 60, 100);
+    t.noteOff(96, 1, 60);
+    check(writeBytes(kTmp, assemble(0, 48, {finish(t)})), "audit: channel-1 tempo file written");
+    akseq::midi::MidiImportResult result;
+    akseq::midi::MidiImportOptions options;
+    options.targetDriverId = "ff7";
+    check(akseq::midi::importMidiFile(kTmp, fix.model, options, result), "audit: channel-1 import");
+    check(result.sequence.tracks.size() == 1, "audit: no note-less Track 0 is created, got " +
+                                                  std::to_string(result.sequence.tracks.size()));
+    bool hasTempo = false;
+    bool hasNote = false;
+    if (!result.sequence.tracks.empty()) {
+      for (const auto& e : result.sequence.tracks[0].events) {
+        if (e.opcode == 0xE8) hasTempo = true;
+        if (e.category == Category::Note) hasNote = true;
+      }
+    }
+    check(hasTempo && hasNote, "audit: the tempo and the music share the surviving track");
+    fs::remove(kTmp);
+  }
+
+  // 6. An image-less imported sequence reports AKAO byte length 0 (laid out at export), not a tick count.
+  {
+    TrackBuilder t;
+    t.pc(0, 0, 0);
+    t.noteOn(0, 0, 60, 100);
+    t.noteOff(192, 0, 60);
+    check(writeBytes(kTmp, assemble(0, 48, {finish(t)})), "audit: length file written");
+    akseq::midi::MidiImportResult result;
+    akseq::midi::MidiImportOptions options;
+    options.targetDriverId = "ff7";
+    check(akseq::midi::importMidiFile(kTmp, fix.model, options, result), "audit: length import");
+    check(result.sequence.length == 0, "audit: seq.length stays 0 for an image-less sequence");
+    check(result.sequence.tracks[0].endTick == 192, "audit: the tick duration lives in endTick");
+    fs::remove(kTmp);
+  }
+}
+
 void testTuningMapping() {
   using namespace akseq::codec::akao;
   Fixture fix;
@@ -969,6 +1143,13 @@ void testTuningMapping() {
   t.cc(0, 0, 101, 0);
   t.cc(0, 0, 100, 1);
   t.cc(0, 0, 6, 96);
+  t.cc(0, 0, 38, 0);
+  // THEN select GM2 NRPN 0109 (vibrato depth) and send data entry. Data entry belongs to the NRPN space
+  // now, so it must NOT overwrite the RPN 1 fine tune (audit finding: the importer had no NRPN selection at
+  // all, so this used to redefine the tuning to the NRPN's entry value).
+  t.cc(0, 0, 99, 1);
+  t.cc(0, 0, 98, 9);
+  t.cc(0, 0, 6, 0);
   t.cc(0, 0, 38, 0);
   t.pc(0, 0, 0);
   t.noteOn(0, 0, 60, 100);
@@ -1038,8 +1219,10 @@ void testChoicesWired() {
           "choices: the default import still drops markers (old behaviour)");
     check(countAcrossTracks(result.sequence, 0xC2) > 0,
           "choices: the default import still carries the CC 91 reverb send");
-    check(countAcrossTracks(result.sequence, 0xA9) > 0,
-          "choices: the ramp detector still turns the dense CC 7 stream into an expression fade");
+    check(countAcrossTracks(result.sequence, 0xA3) > 0,
+          "choices: the default import carries the CC 7 volume sets");
+    check(countAcrossTracks(result.sequence, 0xA9) == 0,
+          "choices: CC 7 never becomes an expression fade (no volume-fade law)");
   }
 
   // 2. Keep markers + reverb off + one-to-one levels, as the modal's choices would request them.

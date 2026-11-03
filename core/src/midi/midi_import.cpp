@@ -347,8 +347,14 @@ void emitFade(std::vector<LevelChange>& out, std::int32_t t0, int v0, std::int32
   }
 }
 
+struct LevelLaw {
+  std::int32_t gapTicks = kRampGapTicks;
+  int maxStep = kRampMaxStep;
+  int minEvents = static_cast<int>(kRampMinEvents);
+};
+
 void buildLevels(const std::vector<std::pair<std::int32_t, int>>& stream, bool allowFades,
-                 std::vector<LevelChange>& out, LevelStats& stats) {
+                 const LevelLaw& law, std::vector<LevelChange>& out, LevelStats& stats) {
   if (stream.empty()) return;
   // Consecutive equal values collapse first: DAW-rendered automation repeats its level a lot.
   // A→B→A stays three real changes; per-track redundancy is decided at fan-out.
@@ -367,8 +373,8 @@ void buildLevels(const std::vector<std::pair<std::int32_t, int>>& stream, bool a
       std::size_t j = i;
       int direction = 0;
       bool directionFlip = false;
-      while (j + 1 < pts.size() && pts[j + 1].first - pts[j].first <= kRampGapTicks &&
-             std::abs(pts[j + 1].second - pts[j].second) <= kRampMaxStep) {
+      while (j + 1 < pts.size() && pts[j + 1].first - pts[j].first <= law.gapTicks &&
+             std::abs(pts[j + 1].second - pts[j].second) <= law.maxStep) {
         const int step = pts[j + 1].second - pts[j].second;
         if (step != 0) {
           if (direction == 0) direction = step > 0 ? 1 : -1;
@@ -376,7 +382,7 @@ void buildLevels(const std::vector<std::pair<std::int32_t, int>>& stream, bool a
         }
         ++j;
       }
-      const bool isRun = (j - i + 1) >= kRampMinEvents &&
+      const bool isRun = (j - i + 1) >= static_cast<std::size_t>(law.minEvents) &&
                          (pts[j].first - pts[i].first) >= kRampMinSpan &&
                          pts[j].second != pts[i].second && !directionFlip;
       if (isRun) {
@@ -495,6 +501,14 @@ struct ChannelState {
   int rpnMsb = -1;               // the RPN number being selected, CC 101/100
   int rpnLsb = -1;
   int rpnValue = -1;             // MSB<<7 | LSB of the selected RPN, -1 = none/null
+  // NRPN selection + the data-entry target space (audit finding: an NRPN 0109 data entry after an RPN must
+  // not overwrite the RPN's value; the analysis pass already keeps this flag).
+  int nrpnMsb = -1;
+  int nrpnLsb = -1;
+  int nrpnValue = -1;
+  bool dataEntryIsNrpn = false;
+  // CC 91 state for tracks born later; -1 = the file never set it (the default stamp applies then).
+  int reverbDepth = -1;
   bool rpnUsed = false;          // RPN 0 actually set a sensitivity
   bool sustain = false;
   // CC 68 legato footswitch state, so a track born while it is down opens with the slur on (docs/153 §153.3).
@@ -540,7 +554,7 @@ struct ImportStats {
   int aftertouch = 0;
   int slidesEmitted = 0;
   int slideEventsFolded = 0;
-  int slidesClamped = 0;
+  int slidesChained = 0;
   int tuningEvents = 0;
   int pedalEvents = 0;
   int aftertouchMapped = 0;
@@ -551,6 +565,7 @@ struct ImportStats {
   int repeatFolds = 0;
   int repeatBarsFolded = 0;
   int repeatEventsRemoved = 0;
+  int volumeStepsOnly = 0;
 };
 
 }  // namespace
@@ -694,6 +709,18 @@ bool importMidiFile(const std::string& path, const config::InstrumentModel& mode
           tick, 0xD8, "Tuning",
           {static_cast<std::uint8_t>(static_cast<std::int8_t>(residual))}, residual));
     }
+    if (keepReverb && ch.reverbDepth >= 0) {
+      // A track born after CC 91 plays the channel's reverb state (including an explicit 0 = off).
+      auto& events = trackEvents[static_cast<std::size_t>(track)];
+      if (ch.reverbDepth > 0) {
+        events.push_back(makeControl(tick, 0xC2, "ReverbOn", {}));
+        events.push_back(makeControl(tick, 0xEA, "ReverbDepth",
+                                     {static_cast<std::uint8_t>(ch.reverbDepth & 0xFF),
+                                      static_cast<std::uint8_t>((ch.reverbDepth >> 8) & 0xFF), 0},
+                                     ch.reverbDepth << 7));
+      }
+      lastReverbDepth[static_cast<std::size_t>(track)] = ch.reverbDepth << 7;
+    }
     if (canNativeSustain && ch.sustain &&
         options.choices.sustainPedal == MidiEffectChoice::Native) {
       trackEvents[static_cast<std::size_t>(track)].push_back(
@@ -766,33 +793,68 @@ bool importMidiFile(const std::string& path, const config::InstrumentModel& mode
     std::array<int, 16> rpnMsb{};
     std::array<int, 16> rpnLsb{};
     std::array<int, 16> rpnValue{};
+    // GM default: a channel with no RPN 0 is 2 semitones, NOT 0 — the analysis uses the same default, and
+    // a file that relies on the default must yield the same slide gestures in both passes (audit finding).
     std::array<int, 16> bendCoarse{};
     std::array<int, 16> bendFine{};
+    std::array<bool, 16> dataEntryIsNrpn{};
     for (int i = 0; i < 16; ++i) {
       rpnMsb[i] = -1;
       rpnLsb[i] = -1;
       rpnValue[i] = -1;
+      bendCoarse[i] = 2;
+      bendFine[i] = 0;
+      dataEntryIsNrpn[i] = false;
     }
+    std::size_t nextResetPrep = 0;
     for (std::size_t eventIndex = 0; eventIndex < parsed.events.size(); ++eventIndex) {
       const RawEvent& event = parsed.events[eventIndex];
       const std::size_t channel = static_cast<std::size_t>(event.ch);
+      // A GM/GS/XG reset returns the bend range and the parameter selections to their defaults, exactly as
+      // the main walk does; the prepass must see that or its gesture heights would disagree with conversion.
+      while (nextResetPrep < resetTicks.size() && resetTicks[nextResetPrep] <= event.tick) {
+        for (std::size_t c = 0; c < 16; ++c) {
+          rpnMsb[c] = -1;
+          rpnLsb[c] = -1;
+          rpnValue[c] = -1;
+          bendCoarse[c] = 2;
+          bendFine[c] = 0;
+          dataEntryIsNrpn[c] = false;
+        }
+        ++nextResetPrep;
+      }
       if (event.kind == EvKind::Control) {
         switch (event.a) {
           case 100:
             rpnLsb[channel] = event.b;
             rpnValue[channel] = rpnMsb[channel] >= 0 ? (rpnMsb[channel] << 7) | rpnLsb[channel] : -1;
             if (rpnValue[channel] == ((0x7F << 7) | 0x7F)) rpnValue[channel] = -1;
+            dataEntryIsNrpn[channel] = false;
             break;
           case 101:
             rpnMsb[channel] = event.b;
             rpnValue[channel] = rpnLsb[channel] >= 0 ? (rpnMsb[channel] << 7) | rpnLsb[channel] : -1;
             if (rpnValue[channel] == ((0x7F << 7) | 0x7F)) rpnValue[channel] = -1;
+            dataEntryIsNrpn[channel] = false;
+            break;
+          case 98:
+          case 99:
+            // NRPN selected: data entry now belongs to the NRPN space, not to RPN 0/1/2/5.
+            dataEntryIsNrpn[channel] = true;
             break;
           case 6:
-            if (rpnValue[channel] == 0) bendCoarse[channel] = event.b;
+            if (rpnValue[channel] == 0 && !dataEntryIsNrpn[channel]) bendCoarse[channel] = event.b;
             break;
           case 38:
-            if (rpnValue[channel] == 0) bendFine[channel] = event.b;
+            if (rpnValue[channel] == 0 && !dataEntryIsNrpn[channel]) bendFine[channel] = event.b;
+            break;
+          case 121:  // reset all controllers
+            rpnMsb[channel] = -1;
+            rpnLsb[channel] = -1;
+            rpnValue[channel] = -1;
+            bendCoarse[channel] = 2;
+            bendFine[channel] = 0;
+            dataEntryIsNrpn[channel] = false;
             break;
           default:
             break;
@@ -822,39 +884,66 @@ bool importMidiFile(const std::string& path, const config::InstrumentModel& mode
       options.choices.pitch.how == MidiEffectChoice::Native && targetCaps != nullptr &&
       config::supportsNative(*targetCaps, config::MidiEffectFamily::PitchSlide);
   // ONE length-carrying 0xA4 for the whole gesture, plus the 0xD8 residual, instead of one instant step per
-  // bend event. The per-track emitted state is updated so the next note-on's reset still returns to zero.
-  auto emitNativeSlide = [&](ChannelState& ch, const MidiPitchGesture& gesture) {
+  // bend event. The ramp is RELATIVE and starts from the wheel state the gesture's first point declares, so
+  // the start offset is written first (emitBend); the landing is computed from the LAST point's cents, a
+  // gesture longer than the 255-tick length byte is chained into consecutive relative 0xA4 segments, and the
+  // per-track emitted state ends at the gesture's final semitone so the next note-on's reset returns to zero
+  // (audit finding).
+  auto emitNativeSlide = [&](ChannelState& ch, const ChannelBendPrep& prep,
+                             const MidiPitchGesture& gesture) {
     if (ch.sounding.empty()) return;  // nothing is sounding: the final wheel state is re-emitted at the next note
-    const int step = std::clamp(
-        static_cast<int>(std::lround(gesture.totalCents / 100.0)), -127, 127);
-    const double residual = gesture.totalCents - static_cast<double>(step) * 100.0;
-    const int raw = std::clamp(static_cast<int>(std::lround(residual / 9.375)), -128, 127);
-    int length = std::clamp(static_cast<int>(gesture.endTick - gesture.startTick), 1, 255);
-    if (gesture.endTick - gesture.startTick > 255) ++stats.slidesClamped;
+    const double startCents = prep.points[gesture.firstPoint].cents;
+    const double endCents = prep.points[gesture.lastPoint].cents;
+    const std::int32_t span = std::max<std::int32_t>(gesture.endTick - gesture.startTick, 1);
     for (const SoundingNote& note : ch.sounding) {
       if (note.sustained) continue;
       auto& events = trackEvents[static_cast<std::size_t>(note.track)];
-      Event slide;
-      slide.tick = gesture.startTick;
-      slide.opcode = 0xA4;
-      slide.category = Category::Control;
-      slide.mnemonic = "PitchSlide";
-      slide.operandBytes = 2;
-      slide.raw[0] = static_cast<std::uint8_t>(length);
-      slide.raw[1] = static_cast<std::uint8_t>(static_cast<std::int8_t>(step));
-      slide.operand = length;
-      events.push_back(slide);
-      Event tuning;
-      tuning.tick = gesture.startTick;
-      tuning.opcode = 0xD8;
-      tuning.category = Category::Control;
-      tuning.mnemonic = "Tuning";
-      tuning.operandBytes = 1;
-      tuning.raw[0] = static_cast<std::uint8_t>(static_cast<std::int8_t>(raw));
-      tuning.operand = raw;
-      events.push_back(tuning);
-      lastBendStep[static_cast<std::size_t>(note.track)] = step;
-      lastBendRaw[static_cast<std::size_t>(note.track)] = raw;
+      int& emittedStep = lastBendStep[static_cast<std::size_t>(note.track)];
+      int& emittedRaw = lastBendRaw[static_cast<std::size_t>(note.track)];
+      // 1. Account for the first point: the wheel state the slide starts from.
+      emitBend(events, gesture.startTick, startCents, emittedStep, emittedRaw);
+      // 2. The landing point: whole semitones in the A4, the 9.375-cent residual in D8.
+      const int endStep =
+          std::clamp(static_cast<int>(std::lround(endCents / 100.0)), -127, 127);
+      const int endRaw = std::clamp(
+          static_cast<int>(std::lround((endCents - static_cast<double>(endStep) * 100.0) / 9.375)),
+          -128, 127);
+      const int deltaStep = endStep - emittedStep;
+      const int segments = static_cast<int>((span + 254) / 255);
+      int emittedDelta = 0;
+      for (int segment = 0; segment < segments; ++segment) {
+        const std::int32_t length = std::min<std::int32_t>(255, span - segment * 255);
+        const int targetCumulative = static_cast<int>(
+            std::lround(static_cast<double>(deltaStep) * static_cast<double>(segment + 1) /
+                        static_cast<double>(segments)));
+        const int segmentStep = targetCumulative - emittedDelta;
+        Event slide;
+        slide.tick = gesture.startTick + segment * 255;
+        slide.opcode = 0xA4;
+        slide.category = Category::Control;
+        slide.mnemonic = "PitchSlide";
+        slide.operandBytes = 2;
+        slide.raw[0] = static_cast<std::uint8_t>(length);
+        slide.raw[1] = static_cast<std::uint8_t>(static_cast<std::int8_t>(segmentStep));
+        slide.operand = static_cast<int>(length);
+        events.push_back(slide);
+        emittedDelta = targetCumulative;
+      }
+      if (segments > 1) ++stats.slidesChained;
+      // 3. The residual tuning lands on the last point exactly; per-track state ends at the final pitch.
+      if (endRaw != emittedRaw) {
+        Event tuning;
+        tuning.tick = gesture.endTick;
+        tuning.opcode = 0xD8;
+        tuning.category = Category::Control;
+        tuning.mnemonic = "Tuning";
+        tuning.operandBytes = 1;
+        tuning.raw[0] = static_cast<std::uint8_t>(static_cast<std::int8_t>(endRaw));
+        tuning.operand = endRaw;
+        events.push_back(tuning);
+      }
+      emittedStep = endStep;
+      emittedRaw = endRaw;
     }
     ++stats.slidesEmitted;
     stats.slideEventsFolded += gesture.eventCount - 1;
@@ -870,9 +959,16 @@ bool importMidiFile(const std::string& path, const config::InstrumentModel& mode
       for (ChannelState& state : channels) {
         state.bendValue = 8192;
         state.bendSemitones = kDefaultBendSemitones;
+        state.bendCoarse = 2;
+        state.bendFine = 0;
         state.rpnMsb = -1;
         state.rpnLsb = -1;
         state.rpnValue = -1;
+        state.nrpnMsb = -1;
+        state.nrpnLsb = -1;
+        state.nrpnValue = -1;
+        state.dataEntryIsNrpn = false;
+        state.reverbDepth = -1;
         state.sustain = false;
         state.legatoOn = false;
         state.programKnown = false;
@@ -927,6 +1023,10 @@ bool importMidiFile(const std::string& path, const config::InstrumentModel& mode
             break;
           case 6:
             ch.dataMsb = raw.b;
+            // MIDI data entry targets whichever parameter space (RPN or NRPN) was selected LAST. Without
+            // this guard a GM2 NRPN 0109 data entry overwrites the RPN value (audit finding; the analysis
+            // pass already has the flag).
+            if (ch.dataEntryIsNrpn) break;
             if (ch.rpnValue == 0) {
               ch.bendCoarse = raw.b;
               ch.bendSemitones = std::clamp(
@@ -948,6 +1048,7 @@ bool importMidiFile(const std::string& path, const config::InstrumentModel& mode
             break;
           case 38:
             ch.dataLsb = raw.b;
+            if (ch.dataEntryIsNrpn) break;
             if (ch.rpnValue == 0) {
               ch.bendFine = raw.b;
               ch.bendSemitones = std::clamp(
@@ -967,15 +1068,29 @@ bool importMidiFile(const std::string& path, const config::InstrumentModel& mode
               emitChannelTuning(ch, raw.tick);
             }
             break;
+          case 98:
+            ch.nrpnLsb = raw.b;
+            ch.nrpnValue = ch.nrpnMsb >= 0 ? (ch.nrpnMsb << 7) | ch.nrpnLsb : -1;
+            if (ch.nrpnValue == (0x7F << 7 | 0x7F)) ch.nrpnValue = -1;
+            ch.dataEntryIsNrpn = true;
+            break;
+          case 99:
+            ch.nrpnMsb = raw.b;
+            ch.nrpnValue = ch.nrpnLsb >= 0 ? (ch.nrpnMsb << 7) | ch.nrpnLsb : -1;
+            if (ch.nrpnValue == (0x7F << 7 | 0x7F)) ch.nrpnValue = -1;
+            ch.dataEntryIsNrpn = true;
+            break;
           case 100:
             ch.rpnLsb = raw.b;
             ch.rpnValue = ch.rpnMsb >= 0 ? (ch.rpnMsb << 7) | ch.rpnLsb : -1;
             if (ch.rpnValue == (0x7F << 7 | 0x7F)) ch.rpnValue = -1;  // the null RPN
+            ch.dataEntryIsNrpn = false;
             break;
           case 101:
             ch.rpnMsb = raw.b;
             ch.rpnValue = ch.rpnLsb >= 0 ? (ch.rpnMsb << 7) | ch.rpnLsb : -1;
             if (ch.rpnValue == (0x7F << 7 | 0x7F)) ch.rpnValue = -1;  // the null RPN
+            ch.dataEntryIsNrpn = false;
             break;
           case 64: {
             const bool down = raw.b >= 64;
@@ -1033,6 +1148,7 @@ bool importMidiFile(const std::string& path, const config::InstrumentModel& mode
               ++stats.droppedCC[cc];
               break;
             }
+            ch.reverbDepth = raw.b;
             const int depth = raw.b << 7;
             for (const int track : ch.tracks) {
               if (lastReverbDepth[static_cast<std::size_t>(track)] == depth) continue;
@@ -1053,7 +1169,16 @@ bool importMidiFile(const std::string& path, const config::InstrumentModel& mode
           case 121:  // reset all controllers: the MIDI defaults come back
             ch.bendValue = 8192;
             ch.bendSemitones = kDefaultBendSemitones;
+            ch.bendCoarse = 2;
+            ch.bendFine = 0;
+            ch.rpnMsb = -1;
+            ch.rpnLsb = -1;
             ch.rpnValue = -1;
+            ch.nrpnMsb = -1;
+            ch.nrpnLsb = -1;
+            ch.nrpnValue = -1;
+            ch.dataEntryIsNrpn = false;
+            ch.reverbDepth = -1;
             ch.ccStream[7].emplace_back(raw.tick, 100);
             ch.ccStream[11].emplace_back(raw.tick, 127);
             ch.ccStream[10].emplace_back(raw.tick, 64);
@@ -1101,7 +1226,7 @@ bool importMidiFile(const std::string& path, const config::InstrumentModel& mode
           if (mapped != prep.gestureOfEvent.end()) {
             const MidiPitchGesture& gesture = prep.gestures[mapped->second];
             if (rawIndex == prep.eventIndexes[gesture.firstPoint]) {
-              emitNativeSlide(ch, gesture);
+              emitNativeSlide(ch, prep, gesture);
             }
             break;
           }
@@ -1267,13 +1392,35 @@ bool importMidiFile(const std::string& path, const config::InstrumentModel& mode
     for (ChannelState& ch : channels) {
       const auto it = ch.ccStream.find(cc);
       if (it == ch.ccStream.end() || ch.tracks.empty()) continue;
+      // CC 11's comparison baseline must be per STREAM, not the expression the final note's velocity left
+      // behind at the end of the walk; otherwise a tick-0 CC 11 equal to that leftover value was skipped
+      // (audit finding). The other level streams have no such second writer.
+      if (cc == 11) {
+        for (const int track : ch.tracks) lastExpression[static_cast<std::size_t>(track)] = -1;
+      }
       std::vector<LevelChange> changes;
       LevelStats levelStats;
       // docs/153 §153.3: the level law is a user choice. Ramp detector = the docs/143 §4 run law; the
       // one-to-one law writes every controller change as its own set command (the FF10/IT-side rule).
-      buildLevels(it->second,
-                  !oneToOne && options.choices.levels.law == MidiLevelChoice::Law::RampDetector,
-                  changes, levelStats);
+      //
+      // CC 7 NEVER fades: the AKAO model has no VolumeFade opcode (0xA3 is a static set and the player
+      // multiplies Volume * Expression), so a "fade" would be written as 0xA9 ExpressionFade while 0xA3
+      // Volume stayed at the ramp START value — permanently muting the track when the ramp started at 0
+      // (audit finding). Volume ramps are therefore written as stepped 0xA3 sets; a target with a real
+      // volume ramp can gain a dedicated law later, but no target is muted by an approximation now.
+      const bool allowFades =
+          !oneToOne && options.choices.levels.law == MidiLevelChoice::Law::RampDetector && cc != 7;
+      // The modal's ramp thresholds are the run law's own parameters; wiring them here is what makes the
+      // "ramp detector" choice editable instead of a hidden constant.
+      LevelLaw law;
+      law.gapTicks = options.choices.levels.rampGapTicks;
+      law.maxStep = options.choices.levels.rampMaxStep;
+      law.minEvents = options.choices.levels.rampMinEvents;
+      buildLevels(it->second, allowFades, law, changes, levelStats);
+      if (cc == 7 && options.choices.levels.law == MidiLevelChoice::Law::RampDetector &&
+          it->second.size() >= static_cast<std::size_t>(kRampMinEvents)) {
+        ++stats.volumeStepsOnly;
+      }
       stats.collapsed += levelStats.collapses;
       stats.ramps += levelStats.ramps;
       stats.sets += levelStats.sets;
@@ -1326,12 +1473,6 @@ bool importMidiFile(const std::string& path, const config::InstrumentModel& mode
       const double bpm = 60000000.0 / static_cast<double>(parsed.tempos.front().usPerBeat);
       if (bpm > 1.0) secondsPerTick = 60.0 / (bpm * 48.0);
     }
-    auto soundingAt = [](const std::vector<MidiNoteSpan>& spans, std::int32_t tick) {
-      for (const MidiNoteSpan& span : spans) {
-        if (tick >= span.startTick && tick < span.endTick) return true;
-      }
-      return false;
-    };
     int detectedChannels = 0;
     int mappedChannels = 0;
     int armedLfos = 0;
@@ -1359,6 +1500,12 @@ bool importMidiFile(const std::string& path, const config::InstrumentModel& mode
         ++droppedForTarget;
         continue;
       }
+      // The Sequence being built is the CANONICAL AKAO model; its 0xB5 operand must use a cents-per-unit law
+      // the model can answer. A target row that says "no honest cents law" (ff4 V1, ff5 V3: 0.0) must not
+      // turn a real depth into operand 0 — the SNES writers translate canonical operands themselves. Fall
+      // back to the model's own PlayStation law (docs/43 §4) for emission (audit finding).
+      config::LfoLaw emissionLaw = caps->vibrato;
+      if (emissionLaw.centsPerDepthUnit <= 0.0) emissionLaw = config::LfoLaw{};
       // Delay: detected, forced zero, or the user's own value (clamped to the target's operand).
       int delayTicks = detection.constant ? 0 : detection.delayTicks;
       switch (options.choices.vibrato.delayMode) {
@@ -1382,7 +1529,7 @@ bool importMidiFile(const std::string& path, const config::InstrumentModel& mode
         }
       }
       const int initialDepth =
-          targetVibratoDepthOperand(detection.depthCents, caps->vibrato);
+          targetVibratoDepthOperand(detection.depthCents, emissionLaw);
       for (const int track : ch.tracks) {
         std::int32_t firstNoteTick = -1;
         std::vector<MidiNoteSpan> trackSpans;
@@ -1406,19 +1553,42 @@ bool importMidiFile(const std::string& path, const config::InstrumentModel& mode
           ++depthEvents;
           continue;
         }
-        // Depth follows CC 1 (the user's "let the controller set the depth"): one 0xB5 per change while
-        // this track is sounding, deduplicated on the operand.
+        // Depth follows CC 1 (the user's "let the controller set the depth"): the value IN FORCE at every
+        // note onset (which covers a CC 1 set before the first note and a reset between notes) plus every
+        // change while the track sounds, deduplicated on the operand (audit finding: the old loop dropped
+        // pre-note values and between-note resets).
         int lastDepth = -1;
-        for (const MidiCcPoint& point : ch.cc1) {
-          if (point.tick < firstNoteTick) continue;
-          if (!soundingAt(trackSpans, point.tick)) continue;
-          const double cents = modulationCcToCents(point.value, ch.modulationDepthCents);
-          const int depth = targetVibratoDepthOperand(cents, caps->vibrato);
-          if (depth == lastDepth) continue;
-          trackEvents[static_cast<std::size_t>(track)].push_back(makeControl(
-              point.tick, 0xB5, "VibratoDepth", {static_cast<std::uint8_t>(depth & 0xFF)}, depth));
-          lastDepth = depth;
-          ++depthEvents;
+        auto depthForValue = [&](int cc1Value) {
+          return targetVibratoDepthOperand(
+              modulationCcToCents(cc1Value, ch.modulationDepthCents), emissionLaw);
+        };
+        auto activeValueAt = [&ch](std::int32_t tick) {
+          int value = 0;
+          for (const MidiCcPoint& point : ch.cc1) {
+            if (point.tick > tick) break;
+            value = point.value;
+          }
+          return value;
+        };
+        for (const MidiNoteSpan& span : trackSpans) {
+          const int onsetDepth = depthForValue(activeValueAt(span.startTick));
+          if (onsetDepth != lastDepth) {
+            trackEvents[static_cast<std::size_t>(track)].push_back(makeControl(
+                span.startTick, 0xB5, "VibratoDepth",
+                {static_cast<std::uint8_t>(onsetDepth & 0xFF)}, onsetDepth));
+            lastDepth = onsetDepth;
+            ++depthEvents;
+          }
+          for (const MidiCcPoint& point : ch.cc1) {
+            if (point.tick <= span.startTick) continue;
+            if (point.tick >= span.endTick) break;
+            const int depth = depthForValue(point.value);
+            if (depth == lastDepth) continue;
+            trackEvents[static_cast<std::size_t>(track)].push_back(makeControl(
+                point.tick, 0xB5, "VibratoDepth", {static_cast<std::uint8_t>(depth & 0xFF)}, depth));
+            lastDepth = depth;
+            ++depthEvents;
+          }
         }
       }
       ++mappedChannels;
@@ -1442,21 +1612,26 @@ bool importMidiFile(const std::string& path, const config::InstrumentModel& mode
   }
 
 
-  // ---- tempo, on the first track ------------------------------------------------------------
-  std::uint16_t lastPeriod = 0;
-  for (const TempoChange& tempo : parsed.tempos) {
-    const double bpm = 60000000.0 / static_cast<double>(tempo.usPerBeat);
-    const std::uint16_t period = bpmToAkaoPeriod(bpm, kPpqn);
-    if (period == lastPeriod) continue;
-    Event ev;
-    ev.tick = tempo.tick;
-    ev.opcode = 0xE8;
-    ev.category = Category::Tempo;
-    ev.mnemonic = "Tempo";
-    ev.raw = {static_cast<std::uint8_t>(period & 0xFF),
-              static_cast<std::uint8_t>((period >> 8) & 0xFF), 0};
-    trackEvents[0].push_back(ev);
-    lastPeriod = period;
+  // ---- tempo ---------------------------------------------------------------------------------
+  // Collected first and attached to the first track that actually survives compaction: writing them into
+  // trackEvents[0] unconditionally created a note-less Track 0 when Channel 0 was silent (audit finding).
+  std::vector<Event> tempoEvents;
+  {
+    std::uint16_t lastPeriod = 0;
+    for (const TempoChange& tempo : parsed.tempos) {
+      const double bpm = 60000000.0 / static_cast<double>(tempo.usPerBeat);
+      const std::uint16_t period = bpmToAkaoPeriod(bpm, kPpqn);
+      if (period == lastPeriod) continue;
+      Event ev;
+      ev.tick = tempo.tick;
+      ev.opcode = 0xE8;
+      ev.category = Category::Tempo;
+      ev.mnemonic = "Tempo";
+      ev.raw = {static_cast<std::uint8_t>(period & 0xFF),
+                static_cast<std::uint8_t>((period >> 8) & 0xFF), 0};
+      tempoEvents.push_back(ev);
+      lastPeriod = period;
+    }
   }
 
   // ---- markers, cues, text and lyrics (docs/153 §153.3) --------------------------------------
@@ -1605,6 +1780,25 @@ bool importMidiFile(const std::string& path, const config::InstrumentModel& mode
     if (trackEvents[static_cast<std::size_t>(t)].empty()) continue;
     remap[static_cast<std::size_t>(t)] = kept++;
   }
+  // The tempo map goes on the first track that survived: a silent Channel 0 must not force a note-less
+  // Track 0 into the sequence. When nothing survives at all but the file has tempo, Track 0 carries it.
+  if (!tempoEvents.empty()) {
+    int targetTrack = -1;
+    for (int t = 0; t < totalTracks; ++t) {
+      if (remap[static_cast<std::size_t>(t)] != SIZE_MAX) {
+        targetTrack = t;
+        break;
+      }
+    }
+    if (targetTrack < 0) {
+      targetTrack = 0;
+      remap[0] = 0;
+      kept = 1;
+    }
+    for (Event& event : tempoEvents) {
+      trackEvents[static_cast<std::size_t>(targetTrack)].push_back(std::move(event));
+    }
+  }
   seq.tracks.assign(kept, Track{});
   std::int32_t maxEnd = 0;
   std::size_t totalNotes = 0;
@@ -1624,8 +1818,10 @@ bool importMidiFile(const std::string& path, const config::InstrumentModel& mode
       trackEvents[oldT].push_back(makeControl(
           0, 0xA1, "ProgramChange", {static_cast<std::uint8_t>(program & 0xFF)}, program));
     }
-    // The merged default keeps the old reverb stamp on note tracks that CC 91 never reached.
-    if (keepReverb && hasNotes && lastReverbDepth[oldT] <= 0) {
+    // The merged default keeps the old reverb stamp on note tracks that CC 91 never reached. A track whose
+    // channel explicitly set CC 91 = 0 (reverb OFF) carries lastReverbDepth == 0 and must NOT get the default
+    // stamp back (audit finding) — only -1 ("never set") takes the stamp.
+    if (keepReverb && hasNotes && lastReverbDepth[oldT] < 0) {
       trackEvents[oldT].push_back(makeControl(0, 0xC2, "ReverbOn", {}));
       trackEvents[oldT].push_back(makeControl(0, 0xEA, "ReverbDepth", {0x00, 0x28, 0}, 10240));
       lastReverbDepth[oldT] = 10240;
@@ -1667,7 +1863,11 @@ bool importMidiFile(const std::string& path, const config::InstrumentModel& mode
     maxEnd = std::max(maxEnd, tEnd);
   }
   seq.noteCount = static_cast<std::uint32_t>(totalNotes);
-  seq.length = static_cast<std::uint32_t>(maxEnd);
+  // Sequence::length is the AKAO BYTE size (0x10 + body), or 0 for an image-less sequence; the tick duration
+  // lives in the tracks' endTick. Storing the tick count here made exportSong skip layoutImageLessSequence and
+  // fail its measure with "size field (0) implies a length of 16, but the sequence records ..." (audit
+  // finding). The export path lays an image-less sequence out itself.
+  seq.length = 0;
   if (!parsed.songName.empty()) out.songName = parsed.songName;
   for (const ChannelState& ch : channels) {
     if (ch.rpnUsed) ++stats.rpnChannels;
@@ -1703,6 +1903,10 @@ bool importMidiFile(const std::string& path, const config::InstrumentModel& mode
     line << "levels: " << stats.sets << " set(s), " << stats.ramps << " ramp(s) (" << stats.fades
          << " fade segment(s)), " << stats.collapsed << " repeat(s) collapsed, "
          << stats.redundant << " redundant change(s) skipped";
+    if (stats.volumeStepsOnly > 0) {
+      line << "; volume ramps on " << stats.volumeStepsOnly
+           << " channel(s) written as stepped level sets (no volume-fade command on the target)";
+    }
     out.report.push_back(line.str());
   }
   {
@@ -1752,13 +1956,13 @@ bool importMidiFile(const std::string& path, const config::InstrumentModel& mode
          << " program change(s) resolved from the instrument definitions' GM settings";
     out.report.push_back(line.str());
   }
-  if (stats.slidesEmitted > 0 || stats.slidesClamped > 0) {
+  if (stats.slidesEmitted > 0 || stats.slidesChained > 0) {
     std::ostringstream line;
     line << "pitch slide: " << stats.slidesEmitted
          << " gesture(s) written as one length-carrying 0xA4, " << stats.slideEventsFolded
          << " bend event(s) folded, " << stats.bendsCarried << " instant bend step(s)";
-    if (stats.slidesClamped > 0) {
-      line << "; " << stats.slidesClamped << " gesture(s) longer than the 255-tick operand were clamped";
+    if (stats.slidesChained > 0) {
+      line << "; " << stats.slidesChained << " gesture(s) longer than the 255-tick length chained into segments";
     }
     out.report.push_back(line.str());
   }

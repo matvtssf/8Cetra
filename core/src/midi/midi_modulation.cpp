@@ -67,12 +67,15 @@ MidiVibratoDetection detectMidiVibrato(const std::vector<MidiCcPoint>& cc1,
   }
 
   // ---- constant: modulation is already on when the channel's music starts --------------------
-  for (const MidiCcPoint& point : cc1) {
-    if (point.tick > firstNoteTick) break;
-    if (point.value >= kMeaningfulValue) {
-      result.constant = true;
-      break;
+  // The LAST value at or before the first note is the one in force. "ANY point >= 4" was wrong for a file
+  // that turns modulation on and then off again before the music (audit finding).
+  {
+    int activeValue = 0;
+    for (const MidiCcPoint& point : cc1) {
+      if (point.tick > firstNoteTick) break;
+      activeValue = point.value;
     }
+    result.constant = activeValue >= kMeaningfulValue;
   }
 
   // ---- delayed onset: median ticks from note-on to the first meaningful CC 1 ------------------
@@ -110,18 +113,24 @@ MidiVibratoDetection detectMidiVibrato(const std::vector<MidiCcPoint>& cc1,
     maxValue = std::max(maxValue, point.value);
     minValue = std::min(minValue, point.value);
   }
-  if (maxValue > 0) {
-    // A pure depth automation stream's excursion is max-min; for a single rise from zero that is the
-    // depth too. Convert to peak-to-peak cents through the file's RPN 5 range.
-    const double fraction = static_cast<double>(maxValue - minValue) / 127.0;
-    result.depthCents = fraction * std::max(modulationDepthCents, 0.0);
+  // A value set BEFORE a note is HELD through that note even if the controller stays untouched inside the
+  // span: a file that sets CC 1 = 100 once and then plays must get a non-zero depth (audit finding; the old
+  // arithmetic took max-min over in-span points only, which is 0 for that shape).
+  if (!spans.empty()) {
+    for (const MidiNoteSpan& span : spans) {
+      int heldValue = 0;
+      for (const MidiCcPoint& point : cc1) {
+        if (point.tick > span.startTick) break;
+        heldValue = point.value;
+      }
+      maxValue = std::max(maxValue, heldValue);
+    }
   }
-
-  // ---- oscillation -> rate ---------------------------------------------------------------
+  // ---- oscillation -> rate, and the reversals it found also decide the depth shape ---------
+  int reversals = 0;
   {
     int direction = 0;
     int lastExtreme = -1;
-    int reversals = 0;
     for (const MidiCcPoint& point : cc1) {
       if (!spans.empty() && !inAnySpan(spans, point.tick)) continue;
       if (lastExtreme < 0) {
@@ -145,6 +154,17 @@ MidiVibratoDetection detectMidiVibrato(const std::vector<MidiCcPoint>& cc1,
       const double rate = 0.5 / (halfPeriodTicks * secondsPerTick);
       if (rate >= 0.5 && rate <= 20.0) result.rateHz = rate;
     }
+  }
+
+  // ---- depth: excursion for an oscillation, held peak for a one-shot value -------------------
+  if (maxValue > 0 && modulationDepthCents > 0.0) {
+    // An oscillation (a claimed rate OR any reversal at all) has a peak-to-peak excursion. A one-shot
+    // held/automated value has no excursion to subtract: the peak value IS the depth. This is the
+    // "set CC 1 = 100 once and play" case, which previously reported 0 (audit finding).
+    const bool oscillation = result.rateHz > 0.0 || reversals >= 1;
+    const double units = oscillation ? static_cast<double>(maxValue - minValue)
+                                     : static_cast<double>(maxValue);
+    result.depthCents = units / 127.0 * modulationDepthCents;
   }
 
   // ---- ramps: monotone runs = depth automation ----------------------------------------------

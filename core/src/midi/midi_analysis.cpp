@@ -46,8 +46,16 @@ constexpr int kChannels = 16;
 // calibration to be read as a timeline, which the converter does at event time).
 struct ChannelState {
   int notes = 0;
-  // Sounding spans: note-ons waiting for their note-off, for the peak-voices measurement.
-  std::vector<std::pair<int, std::int32_t>> sounding;
+  // Sounding spans: note-ons waiting for their note-off, for the peak-voices measurement. A note held by
+  // CC 64 stays in this list until the pedal rises, so the peak counts what is actually still sounding
+  // (audit finding: the old peak was a per-channel maximum and ignored pedal-held notes).
+  struct SoundingNote {
+    int key = 0;
+    std::int32_t startTick = 0;
+    bool sustained = false;
+  };
+  std::vector<SoundingNote> sounding;
+  bool sustainPedal = false;
   int peakNotes = 0;
   // Completed sounding spans and the CC 1 stream, for the modulation detector (docs/153 §153.3).
   std::vector<MidiNoteSpan> spans;
@@ -184,20 +192,26 @@ bool analyzeMidiFile(const std::string& path, const config::InstrumentModel& mod
       case EvKind::NoteOn:
         ++state.notes;
         ++out.noteCount;
-        state.sounding.emplace_back(static_cast<int>(event.a), event.tick);
+        state.sounding.push_back(
+            ChannelState::SoundingNote{static_cast<int>(event.a), event.tick, false});
         state.peakNotes = std::max(state.peakNotes, static_cast<int>(state.sounding.size()));
         break;
       case EvKind::NoteOff: {
         // Close the earliest matching note-on, the same pairing law the converter uses. The completed span
         // feeds the modulation detector (docs/153 §153.3): an onset can only be "late" relative to a note
-        // that actually sounds.
+        // that actually sounds. While CC 64 is down the note is only MARKED; the span closes when the pedal
+        // rises, which is what the converter bakes into the duration.
         auto match = std::find_if(state.sounding.begin(), state.sounding.end(),
-                                  [&event](const std::pair<int, std::int32_t>& note) {
-                                    return note.first == static_cast<int>(event.a);
+                                  [&event](const ChannelState::SoundingNote& note) {
+                                    return note.key == static_cast<int>(event.a);
                                   });
         if (match != state.sounding.end()) {
-          state.spans.emplace_back(match->second, event.tick);
-          state.sounding.erase(match);
+          if (state.sustainPedal) {
+            match->sustained = true;
+          } else {
+            state.spans.emplace_back(match->startTick, event.tick);
+            state.sounding.erase(match);
+          }
         }
         break;
       }
@@ -238,9 +252,23 @@ bool analyzeMidiFile(const std::string& path, const config::InstrumentModel& mod
             state.dataLsb = event.b;
             applyDataEntry(state, dataEntryValue(state));
             break;
-          case 64:
-            if (event.b >= 64) ++state.sustainEvents;
+          case 64: {
+            const bool down = event.b >= 64;
+            if (down) ++state.sustainEvents;
+            if (state.sustainPedal && !down) {
+              // Pedal released: every note it was holding ends now.
+              for (auto it = state.sounding.begin(); it != state.sounding.end();) {
+                if (it->sustained) {
+                  state.spans.emplace_back(it->startTick, event.tick);
+                  it = state.sounding.erase(it);
+                } else {
+                  ++it;
+                }
+              }
+            }
+            state.sustainPedal = down;
             break;
+          }
           case 68:
             ++state.legatoEvents;
             break;
@@ -274,11 +302,34 @@ bool analyzeMidiFile(const std::string& path, const config::InstrumentModel& mod
   out.lastTick = lastTick;
   // Notes the file never closed still have a span up to the last event: the detector should see them.
   for (ChannelState& state : channels) {
-    for (const auto& note : state.sounding) {
-      state.spans.emplace_back(note.second, lastTick);
+    for (const ChannelState::SoundingNote& note : state.sounding) {
+      state.spans.emplace_back(note.startTick, lastTick);
     }
     std::sort(state.spans.begin(), state.spans.end(),
               [](const MidiNoteSpan& a, const MidiNoteSpan& b) { return a.startTick < b.startTick; });
+  }
+
+  // GLOBAL simultaneous voices (audit finding): the old code took the maximum of the per-channel peaks, so
+  // ten monophonic channels at once reported 1. Sweep every channel's spans together instead; at equal ticks
+  // an end is applied before a start, which is the conservative reading of a note-off/re-note pair.
+  {
+    std::vector<std::pair<std::int32_t, int>> edges;
+    for (const ChannelState& state : channels) {
+      for (const MidiNoteSpan& span : state.spans) {
+        edges.emplace_back(span.startTick, 1);
+        edges.emplace_back(std::max(span.endTick, span.startTick), -1);
+      }
+    }
+    std::sort(edges.begin(), edges.end(),
+              [](const std::pair<std::int32_t, int>& a, const std::pair<std::int32_t, int>& b) {
+                if (a.first != b.first) return a.first < b.first;
+                return a.second < b.second;  // -1 before +1
+              });
+    int active = 0;
+    for (const auto& edge : edges) {
+      active += edge.second;
+      out.peakNotes = std::max(out.peakNotes, active);
+    }
   }
 
   // ---- per-channel report --------------------------------------------------------------------
@@ -289,7 +340,6 @@ bool analyzeMidiFile(const std::string& path, const config::InstrumentModel& mod
     channel.channel = ch;
     channel.notes = state.notes;
     channel.peakNotes = state.peakNotes;
-    out.peakNotes = std::max(out.peakNotes, state.peakNotes);
     channel.programChanges = state.programChanges;
     channel.bankMsb = state.bankMsb;
     channel.bankLsb = state.bankLsb;
