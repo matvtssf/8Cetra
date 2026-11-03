@@ -183,9 +183,13 @@ class TransportBar : public QWidget {
   // THE ARAM READOUT'S BUDGET STATE, as the pane classified it: 0 normal, 1 near the limit (yellow), 2 over
   // it (red). Printed by `--report` so the colours a screenshot shows can be checked from a script too.
   [[nodiscard]] int aramBudgetStateForCheck() const;
-  // How many of the 24 channels are lit. Exposed so --report can show it without indChild, which needs a
+  // How many of the 24 channels are lit. Exposed so --report can show it without findChild, which needs a
   // Q_OBJECT the strip does not have.
   [[nodiscard]] int soundingChannelCount() const;
+  // THE EXACT MASK THE STRIP WAS LAST FED, for `--preview-song`. The count above cannot tell "fed from the
+  // preview" from "fed the paused main Player's zeros" — both can read 0 or 1 — so the meter fix's claim needs
+  // the value the strip was actually given, not a re-derivation from whichever Player is current.
+  [[nodiscard]] std::uint64_t soundingMaskForCheck() const;
   // The channel strip's geometry, so --report can show whether it fits the window instead of relying on a
   // screenshot to reveal an overflow. A strip that runs past the right edge is clipped silently.
   // A pane's rectangle in WINDOW coordinates, by object name, so the report can prove a pane fits.
@@ -516,6 +520,17 @@ class MainWindow : public QMainWindow {
   // Open the Nth song in the current folder, as if the user had clicked it. Returns false when there is no such
   // row. For the headless check that a zoom survives a song CHANGE.
   bool openSongByIndexForCheck(int index);
+  // START THE SONG LIST'S PREVIEW FOR FOLDER ROW `row`, through the Songs tab's own Preview button (the shipped
+  // `previewPlayRequested` connection, not the slot behind it). Added for the VU-meter work (the user,
+  // 2026-11-03: "Is there a way to make the VU meters play when a song is previewing?"): the meters have to be
+  // photographed while a preview is RUNNING, and no existing flag starts one. Returns false when the row or the
+  // pane does not exist. For a headless check, pair it with `--exit-after`; for a picture, with `--screenshot`.
+  bool previewSongByIndexForCheck(int row);
+  // THE CHANNEL STRIP'S OWN STATE WHILE A PREVIEW PLAYS, for `--preview-song`: `previewing=` reads the sandbox
+  // flag, `moving=`/`lit=` read back what TransportBar was last given (the painted state's inputs, not a
+  // re-derivation from the player), and the masks are the strip's last feed, the preview Player's current mask
+  // and the main Player's current mask. A dark strip and a broken check look identical without these numbers.
+  [[nodiscard]] std::string channelMeterReport() const;
   // The axis's resolved scale and mode, for the same check: "did the new song fit, or keep the old scale?"
   [[nodiscard]] double scaleForCheck() const;
   [[nodiscard]] bool scaleIsFitForCheck() const;
@@ -1357,6 +1372,10 @@ class MainWindow : public QMainWindow {
   // WHAT THE SONG IS PLAYING, pushed into the arrangement's rows: the Player's live per-track volume and
   // pan, so a row's level bar and pan knob follow the sequence's own events as the playhead moves.
   void pushLiveMix();
+  // THE HARDWARE CHANNEL METERS' ONE FEEDER, called by the play timer on every poll. The strip follows the
+  // Player that is actually SOUNDING: the sandbox Player while a Song List preview plays, the main Player
+  // otherwise (the user, 2026-11-03: "Is there a way to make the VU meters play when a song is previewing?").
+  void updateChannelMeters();
   // Switch the UI language at run time — the View > Language menu and F2. It sets the locale, persists it to
   // the same settings file the remembered folder comes from, and re-words everything that can be re-worded
   // without a restart (see `retranslateUi`).
@@ -1772,6 +1791,13 @@ class MainWindow : public QMainWindow {
   bool arrangedOnHostBank_ = false;
   bool isNewSong_ = false;
   bool previewPlaying_ = false;
+  // THE METER FEED'S OWN ACCOUNTING, for `--preview-song`. `channelMeterFeeds_` counts every call to
+  // `updateChannelMeters` (the play timer increments it, so a count well above one proves the SHIPPED poll is
+  // feeding during the preview); `previewFedMask_` keeps the mask that was fed while a preview was playing, so
+  // "the strip was shown the preview's voices" is a value read back from the feeder rather than inferred from
+  // a screenshot. Both are display-only diagnostics.
+  long channelMeterFeeds_ = 0;
+  std::uint64_t previewFedMask_ = 0;
   // WHETHER THE TARGET-BANK MAPPING HAS BEEN ATTEMPTED FOR THE CURRENT (song, target) PAIR. A SNES target
   // with a foreign source needs the target game's bank for BOTH playback (so it sounds like that game) and
   // the bake's percussion rows; `refreshFromModel` schedules `mapLoadedSongIntoOutputTarget` once per pair

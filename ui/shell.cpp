@@ -3075,6 +3075,11 @@ void MainWindow::buildUi() {
     if (previewPlaying_ && !playback_.isSandboxPlaying()) {
       stopSongListPreview();
     }
+    // THE VU METERS ARE FED BEFORE THE "NO SONG" GATE. A Song List preview is reachable with no song loaded
+    // (the Open modal lists and previews songs from the empty state), and the preview path does not load the
+    // song - so a meter feed placed below this gate would be dark exactly when the preview is the only sound
+    // the app is making. `updateChannelMeters` itself decides which Player is sounding.
+    updateChannelMeters();
     if (!hasSong() || !playback_.hasPlayer()) return;
     if (draggingPlayhead_) return;
 
@@ -3138,29 +3143,6 @@ void MainWindow::buildUi() {
     transport_->setPosition(playback_.displaySeconds(), playback_.totalSeconds(), tick, lastTick_);
     transport_->setTempo(playback_.bpmAtPlayhead());
     transport_->setLoopState(playback_.hasLoop(), playback_.looping());
-    // THE HARDWARE CHANNEL METERS. The count follows the session profile (an FFX song meters
-    // all 48 voices — both cores — the user's 2026-10-22 spec).
-    {
-      const int hwVoices = sessionProfile_ ? static_cast<int>(sessionProfile_->voices) : 24;
-      std::uint16_t adsr[48] = {};
-      std::uint16_t vol[48] = {};
-      std::uint16_t full[48] = {};
-      for (std::size_t v = 0; v < static_cast<std::size_t>(hwVoices); ++v) {
-        adsr[v] = playback_.voiceLevel(v);
-        vol[v] = playback_.voiceVolLevel(v);
-        full[v] = playback_.voiceFullLevel(v);
-      }
-      transport_->setSoundingLevels(playback_.soundingVoices(), adsr, vol, full, hwVoices);
-      // WHICH TRACK EACH DYNAMIC CHANNEL IS PLAYING (docs/83 Section 4). Read from the Player's own
-      // published allocator state, not from the sequence: a display derived from a different source than
-      // the audio is a meter that lies. In OneToOne mode the array is the fixed mapping and the strip
-      // keeps its channel numbers unchanged.
-      std::uint8_t engagedTracks[24] = {};
-      for (std::size_t v = 0; v < 24; ++v) engagedTracks[v] = playback_.voiceStatus(v).track;
-      const bool dynamicAllocation =
-          playback_.channelAllocation() == akseq::config::ChannelAllocation::LowestPriority;
-      transport_->setChannelEngagement(engagedTracks, 24, playback_.dynamicDrops(), dynamicAllocation);
-    }
     // THE BAR/BEAT READOUT AND THE LOOP BAND, fed from the sequence's own metre and the Player's own loop.
     //
     // `ticksPerBeat` comes from `findTimeSignature` on the loaded sequence rather than from a literal 4/4 —
@@ -8327,6 +8309,86 @@ int TransportBar::soundingChannelCount() const {
   }
   return n;
 }
+std::uint64_t TransportBar::soundingMaskForCheck() const { return channelMask_; }
+
+// THE HARDWARE CHANNEL METERS' ONE FEEDER (the user, 2026-11-03: "Is there a way to make the VU meters play
+// when a song is previewing?").
+//
+// WHAT WAS WRONG. The strip was fed exclusively from the editor's main Player. A Song List preview does not
+// play through that Player — `previewPlaySong` builds a separate sandbox Player — and it pauses the main
+// transport before starting, so for the whole audition the strip was fed a paused Player and sat at zero.
+// Dark meters beside music that is audibly playing are indistinguishable from a broken meter, which is why
+// this was reported as a feature question rather than as a bug.
+//
+// SO THE STRIP FOLLOWS THE SOUND. While `isSandboxPlaying()` the mask, the three level tables and the
+// allocator/engagement state come from the sandbox Player; the main Player is read exactly as before when a
+// preview is not running. One feed for the whole strip, so the meter and the audio cannot describe different
+// songs — the failure a display derived from a second source would invite (docs/83 §4's rule).
+//
+// WHY IT LIVES HERE AND NOT IN THE TIMER LAMBDA. It runs even with NO SONG LOADED (the Open modal previews
+// from the empty state), so the timer calls it before its "no song" gate; keeping the body a named method
+// lets the headless check drive the SHIPPED feeder rather than re-deriving what the strip should be shown.
+void MainWindow::updateChannelMeters() {
+  if (transport_ == nullptr) return;
+  ++channelMeterFeeds_;
+  const bool previewing = playback_.isSandboxPlaying();
+
+  // NOTHING IS SOUNDING: CLEAR THE STRIP. The old feed returned here and left the last painted bars in place.
+  // That was invisible while the strip was only ever fed the main Player (a stopped Player has no voices), but
+  // it is not invisible now: a preview started from the empty state (the Open modal lists songs with no song
+  // loaded) leaves no loaded song behind, so a strip cleared nowhere would keep its last loud frame after the
+  // audition stops. Every branch below feeds on every poll, so "no source" has to be a state the strip is told
+  // about too — a dark strip is the honest answer, a frozen lit one is not.
+  if (!previewing && (!hasSong() || !playback_.hasPlayer())) {
+    std::uint16_t silent[48] = {};
+    std::uint8_t noTracks[24];
+    for (std::uint8_t& track : noTracks) track = 0xFF;
+    transport_->setSoundingLevels(0, silent, 48);
+    transport_->setChannelEngagement(noTracks, 24, 0, false);
+    return;
+  }
+  // HOW MANY CELLS THE SESSION'S HARDWARE CAN SOUND (docs/87 §3): 24 by default, 8 for an SFC session, 48 for
+  // PS2 (both cores). The preview fills what the strip can draw; a voice beyond this count has no cell.
+  const int hwVoices = sessionProfile_ ? static_cast<int>(sessionProfile_->voices) : 24;
+  std::uint16_t adsr[48] = {};
+  std::uint16_t vol[48] = {};
+  std::uint16_t full[48] = {};
+  // WHICH TRACK EACH DYNAMIC CHANNEL IS PLAYING (docs/83 Section 4). Read from the Player's own published
+  // allocator state, not from the sequence: a display derived from a different source than the audio is a
+  // meter that lies. In OneToOne mode the array is the fixed mapping and the strip keeps its channel numbers.
+  std::uint8_t engagedTracks[24] = {};
+  std::uint64_t mask = 0;
+  std::uint32_t drops = 0;
+  bool dynamicAllocation = false;
+  if (previewing) {
+    const Playback::SandboxMeterSnapshot preview = playback_.sandboxMeterSnapshot();
+    mask = preview.sounding;
+    // REMEMBER WHAT THE PREVIEW WAS SHOWING, so `--preview-song` can tell "the strip was fed the preview's
+    // voices at least once" from a one-frame look that happens to catch a rest between notes.
+    if (mask != 0) previewFedMask_ = mask;
+    for (std::size_t v = 0; v < static_cast<std::size_t>(hwVoices); ++v) {
+      adsr[v] = preview.adsr[v];
+      vol[v] = preview.volume[v];
+      full[v] = preview.full[v];
+    }
+    for (std::size_t v = 0; v < 24; ++v) engagedTracks[v] = preview.track[v];
+    drops = preview.drops;
+    dynamicAllocation = preview.dynamicAllocation;
+  } else {
+    mask = playback_.soundingVoices();
+    for (std::size_t v = 0; v < static_cast<std::size_t>(hwVoices); ++v) {
+      adsr[v] = playback_.voiceLevel(v);
+      vol[v] = playback_.voiceVolLevel(v);
+      full[v] = playback_.voiceFullLevel(v);
+    }
+    for (std::size_t v = 0; v < 24; ++v) engagedTracks[v] = playback_.voiceStatus(v).track;
+    drops = playback_.dynamicDrops();
+    dynamicAllocation =
+        playback_.channelAllocation() == akseq::config::ChannelAllocation::LowestPriority;
+  }
+  transport_->setSoundingLevels(mask, adsr, vol, full, hwVoices);
+  transport_->setChannelEngagement(engagedTracks, 24, drops, dynamicAllocation);
+}
 
 void MainWindow::refreshAramPane() {
   if (transport_ == nullptr) return;
@@ -12256,6 +12318,9 @@ void MainWindow::previewPlaySong(int row) {
 void MainWindow::stopSongListPreview() {
   previewPlaying_ = false;
   playback_.stopSandbox();
+  // THE FEED ACCOUNTING STARTS OVER WITH EACH PREVIEW, so `--preview-song` cannot read a previous audition's
+  // mask as this one's (the same reason `previewPlaying_` and `previewRow_` are per-preview state).
+  previewFedMask_ = 0;
   if (songListPane_ != nullptr) {
     songListPane_->setPreviewStatus(false, uiText("songlist.preview.status.idle"));
   }
@@ -13230,6 +13295,31 @@ std::vector<std::string> MainWindow::songListPreviewSelfTest() {
     double leftEnergy = 0.0;
     double rightEnergy = 0.0;
     playback_.debugRenderSandboxChannels(static_cast<int>(engineRate) * 2, &leftEnergy, &rightEnergy);
+    // THE VU METERS MUST SHOW THE PREVIEW (the user, 2026-11-03: "Is there a way to make the VU meters play
+    // when a song is previewing?"). The strip used to be fed from the editor's main Player only, and starting a
+    // preview pauses that Player, so the meters sat at zero for the whole audition. This drives the SHIPPED
+    // feeder (`updateChannelMeters`, the body of the play timer's meter block) and reads TRANSPORT's own
+    // numbers back: how many meters are moving, how many channels are lit, and the exact mask the strip was
+    // given. Comparing that mask with the sounding sandbox Player's mask is what separates "fed from the
+    // preview" from "coincidentally nonzero" - a check that only asserted "not zero" would pass on the main
+    // Player's state too, which is the defect AGENTS.md section 5 records being got wrong here before.
+    int vuMoving = 0;
+    int vuLit = 0;
+    std::uint64_t vuStripMask = 0;
+    std::uint64_t vuSourceMask = 0;
+    for (int attempt = 0; attempt < 8; ++attempt) {
+      // The first attempt reads the state the two renders above already published; a quiet end to that window
+      // is retired by rendering another quarter second rather than by failing, so a fixture that happens to
+      // rest at 4.0 s is not reported as a broken meter. Up to 1.75 s more in total.
+      if (attempt > 0) (void)playback_.debugRenderSandboxPeak(static_cast<int>(engineRate) / 4);
+      updateChannelMeters();
+      vuMoving = transport_ != nullptr ? transport_->movingChannelCount() : 0;
+      vuLit = transport_ != nullptr ? transport_->soundingChannelCount() : 0;
+      vuStripMask = transport_ != nullptr ? transport_->soundingMaskForCheck() : 0;
+      vuSourceMask = playback_.sandboxMeterSnapshot().sounding;
+      if (vuMoving > 0 && vuStripMask == vuSourceMask) break;
+    }
+    const bool vuOk = vuMoving > 0 && vuStripMask == vuSourceMask;
     const std::string session = playback_.debugSandboxSession();
     stopSongListPreview();
 
@@ -13275,12 +13365,13 @@ std::vector<std::string> MainWindow::songListPreviewSelfTest() {
                  audible > 1000));
     }
     (void)previewBpm;
-    const bool pass = playing && started == 1 && peak > 0 && rateOk && sourceOk && echoOk;
+    const bool pass = playing && started == 1 && peak > 0 && rateOk && sourceOk && echoOk && vuOk;
     std::snprintf(line, sizeof(line),
                   "songlist preview %s: started=%d playing=%d peak=%d rate=%u/%u %s", testCase.driver,
                   started, playing ? 1 : 0, peak, previewRate, engineRate,
                   (!echoOk ? "FAIL: the preview's S-DSP echo is not running (the N-SPC family "
                                     "must preview with its own echo, not the PlayStation defaults)"
+                      : !vuOk ? "FAIL: the VU strip was not fed from the preview's voices"
                              : pass ? "PASS: the preview produced audio at the output rate"
                        : (started == 0
                               ? "FAIL: the preview never reached the player"
@@ -13290,6 +13381,16 @@ std::vector<std::string> MainWindow::songListPreviewSelfTest() {
                                                         "(polyphonic/SPU2) or one channel"
                                                       : "FAIL: the preview started but rendered silence")))));
     out.push_back(line);
+    {
+      char vuline[320];
+      std::snprintf(vuline, sizeof(vuline),
+                    "songlist preview %s: vu moving=%d lit=%d stripMask=0x%06X previewMask=0x%06X %s",
+                    testCase.driver, vuMoving, vuLit, static_cast<unsigned>(vuStripMask & 0xFFFFFFu),
+                    static_cast<unsigned>(vuSourceMask & 0xFFFFFFu),
+                    vuOk ? "PASS: the VU strip is fed from the preview's sounding voices"
+                         : "FAIL: the VU strip is not showing the preview's sounding voices");
+      out.push_back(vuline);
+    }
     if (!echoOk) {
       out.push_back(std::string("songlist preview ") + testCase.driver +
                     ": FAIL: the preview's S-DSP echo is not running (the N-SPC family must preview "
@@ -23287,6 +23388,59 @@ bool MainWindow::openSongByIndexForCheck(int index) {
   if (index >= static_cast<int>(found.size())) return false;
   QString error;
   return openSong(akseq::ui::pathText(found[static_cast<std::size_t>(index)]), &error);
+}
+
+// THE SONG LIST PREVIEW, STARTED WITHOUT A MOUSE (the user, 2026-11-03: "Is there a way to make the VU meters
+// play when a song is previewing?"). `--preview-song` needs a preview RUNNING while the play timer feeds the
+// strip and the screenshot timer fires, and no existing flag starts one. This drives the Songs tab's own
+// Preview button through `clickPreviewForCheck` — the shipped `previewPlayRequested` connection — rather than
+// calling `previewPlaySong` directly, so a check would catch a broken signal as well as broken meters.
+bool MainWindow::previewSongByIndexForCheck(int row) {
+  if (songListPane_ == nullptr || !hasSong() || row < 0) return false;
+  onRailChanged(0);
+  if (!songListPane_->clickPreviewForCheck(row)) return false;
+  // THE STRIP MUST HAVE DATA BEFORE THE FIRST POLL. With an audio device the render callback publishes the
+  // sandbox voices; a headless run has no device, and a screenshot run on a machine with no output device
+  // would otherwise paint an empty strip forever. Render one second on this thread and feed the meters once —
+  // the same manual render the preview selftest uses — then let the play timer take over.
+  (void)playback_.debugRenderSandboxPeak(static_cast<int>(playback_.audioSampleRate()));
+  updateChannelMeters();
+  return playback_.isSandboxPlaying();
+}
+
+// WHAT THE STRIP IS SHOWING WHILE A PREVIEW PLAYS, for `--preview-song`. The point is to read the FEED back
+// rather than show that `sandboxMeterSnapshot` can return a nonzero number: a lit Player beside a dark strip
+// is the exact defect this feature exists to prevent, and only the feeder's own counters separate "the strip
+// was shown the preview's voices" from "the preview is sounding somewhere else".
+//
+// WHY THE VERDICT IS NOT A MASK COMPARISON. The strip holds what the last 8 ms feed gave it while the Player's
+// mask is read now, so the two can be one poll apart - a preview resting for a beat read `stripMask=0x004800
+// sourceMask=0` in one run while the wiring was perfectly fine. The stable facts are the FEED COUNT (the play
+// timer calls the feeder ~125 times a second, so >10 during a preview is the shipped wiring running) and the
+// last mask fed WHILE the preview was playing. A broken feed leaves both at zero.
+std::string MainWindow::channelMeterReport() const {
+  if (transport_ == nullptr) return std::string("channelMeters: FAIL: no transport bar");
+  const int moving = transport_->movingChannelCount();
+  const int lit = transport_->soundingChannelCount();
+  const bool previewing = playback_.isSandboxPlaying();
+  const Playback::SandboxMeterSnapshot preview =
+      previewing ? playback_.sandboxMeterSnapshot() : Playback::SandboxMeterSnapshot{};
+  const std::uint64_t stripMask = transport_->soundingMaskForCheck();
+  const std::uint64_t mainMask = playback_.soundingVoices();
+  const bool pass = previewing && channelMeterFeeds_ > 10 && previewFedMask_ != 0;
+  char buf[400];
+  std::snprintf(buf, sizeof buf,
+                "channelMeters previewing=%d feeds=%ld moving=%d lit=%d stripMask=0x%06X "
+                "previewFedMask=0x%06X previewMask=0x%06X mainMask=0x%06X %s",
+                previewing ? 1 : 0, channelMeterFeeds_, moving, lit,
+                static_cast<unsigned>(stripMask & 0xFFFFFFu),
+                static_cast<unsigned>(previewFedMask_ & 0xFFFFFFu),
+                static_cast<unsigned>(preview.sounding & 0xFFFFFFu),
+                static_cast<unsigned>(mainMask & 0xFFFFFFu),
+                pass ? "PASS: the play timer feeds the VU strip from the preview's voices"
+                     : previewing ? "FAIL: the strip has not been fed the preview's voices"
+                                  : "NOTE: no preview is playing");
+  return buf;
 }
 
 // ---------------------------------------------------------------------------------------------

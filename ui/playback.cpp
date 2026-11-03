@@ -914,6 +914,35 @@ bool Playback::isSandboxPlaying() const {
   return sandboxPlaying_.load(std::memory_order_relaxed);
 }
 
+// THE SANDBOX PREVIEW'S VU STATE (the user, 2026-11-03: "Is there a way to make the VU meters play when a
+// song is previewing?"). See the declaration's note for why this is GUI-thread only and lock-free.
+//
+// THE STALE SNAPSHOT IS NOT POSSIBLE IN THE SHIPPED PATH: this is only read while `isSandboxPlaying()` is
+// true, and `stopSandbox` clears both the flag and the Player under the mutex in that order, so the whole
+// method either sees the running preview's Player or the empty one.
+Playback::SandboxMeterSnapshot Playback::sandboxMeterSnapshot() const {
+  SandboxMeterSnapshot snapshot;
+  snapshot.track.fill(0xFF);
+  if (!sandboxPlaying_.load(std::memory_order_relaxed) || sandboxPlayer_ == nullptr) return snapshot;
+  const akseq::play::Player& player = *sandboxPlayer_;
+  snapshot.sounding = player.soundingVoices();
+  snapshot.dynamicAllocation =
+      player.allocationPolicy() == akseq::config::ChannelAllocation::LowestPriority;
+  snapshot.drops = player.dynamicDrops();
+  for (std::size_t voice = 0; voice < snapshot.track.size(); ++voice) {
+    // THE THREE LEVELS ARE ALWAYS COPIED: which one the strip draws depends on its ADSR/VOL/FULL mode, and
+    // switching modes while a preview plays must not change a cell's height because the data was not read.
+    snapshot.adsr[voice] = player.voiceLevel(voice);
+    snapshot.volume[voice] = player.voiceVolLevel(voice);
+    snapshot.full[voice] = player.voiceFullLevel(voice);
+    // THE SERVED TRACK ONLY IN DYNAMIC MODE. In OneToOne the strip labels cells with the hardware channel
+    // and never draws the track number, and `voiceStatus` answers that case by scanning the track map once
+    // per voice - pointless work on a 125 Hz poll for a label that is not drawn.
+    if (snapshot.dynamicAllocation) snapshot.track[voice] = player.voiceStatus(voice).track;
+  }
+  return snapshot;
+}
+
 unsigned Playback::sandboxSampleRate() {
   std::lock_guard<std::mutex> lock(sandboxMutex_);
   return sandboxPlayer_ != nullptr ? sandboxPlayer_->sampleRate() : 0u;

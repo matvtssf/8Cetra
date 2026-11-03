@@ -509,6 +509,37 @@ void triggerMetronomeClick(int sound);
   void playSandbox(std::unique_ptr<akseq::play::Player> player);
   void stopSandbox();
   [[nodiscard]] bool isSandboxPlaying() const;
+  // THE SANDBOX PREVIEW'S METER STATE, for the transport's hardware channel strip (the user, 2026-11-03:
+  // "Is there a way to make the VU meters play when a song is previewing?").
+  //
+  // WHY THE STRIP NEEDS THIS AT ALL. The VU strip was fed exclusively from the editor's main Player
+  // (`player_`): `voiceStatus`/`voiceLevel`/`soundingVoices` below are all that one. A Song List preview does
+  // NOT play through that Player - it builds its own sandbox Player - and `previewPlaySong` pauses the main
+  // transport first, so during an audition the strip was fed a paused Player and stayed dark. That is the
+  // state the user asked about: meters that do not move while the only sound in the app is a preview.
+  //
+  // WHAT IT RETURNS. One snapshot of the sandbox Player's own published atomics - the mask of sounding voices,
+  // the three level tables (envelope / channel volume / full volume), the track each voice serves in dynamic
+  // allocation mode, and the allocator's policy and drop counter. It is the same data the strip already shows
+  // for main playback, taken from the Player that is actually making the sound.
+  //
+  // GUI THREAD ONLY, AND DELIBERATELY LOCK-FREE. `sandboxPlayer_` is created, replaced and destroyed only by
+  // the GUI thread (`playSandbox`/`stopSandbox` and the code that reaches them); the audio thread only ever
+  // dereferences it while holding `sandboxMutex_`. Taking that mutex here would make the audio callback's
+  // `try_lock` fail for a display refresh — and a failed try_lock means a skipped buffer, i.e. an audible gap
+  // for a meter refresh. The values themselves are lock-free atomics written by the render thread, the same
+  // contract the main Player's meter getters use. Returns the default (silent) snapshot when no preview is
+  // playing, so a caller may compare it without checking `isSandboxPlaying()` first.
+  struct SandboxMeterSnapshot {
+    std::uint64_t sounding = 0;                 // one bit per hardware voice, as `Player::soundingVoices`
+    std::array<std::uint16_t, 48> adsr{};       // envelope level 0..32767 per voice
+    std::array<std::uint16_t, 48> volume{};     // channel-volume level per voice
+    std::array<std::uint16_t, 48> full{};       // full (post-ADSR x volume) level per voice
+    std::array<std::uint8_t, 48> track{};       // the track a voice serves; 0xFF = none (dynamic mode only)
+    bool dynamicAllocation = false;             // the preview Player's allocator policy is LowestPriority
+    std::uint32_t drops = 0;                    // notes the allocator could not place
+  };
+  [[nodiscard]] SandboxMeterSnapshot sandboxMeterSnapshot() const;
   [[nodiscard]] int sandboxPlayCount() const { return sandboxPlayCount_; }
   [[nodiscard]] int sandboxPeak() const {
     return sandboxPeak_.load(std::memory_order_relaxed);

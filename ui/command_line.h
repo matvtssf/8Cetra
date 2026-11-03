@@ -100,6 +100,11 @@ struct CommandLineOptions {
   QCommandLineOption exitAfterOption{QStringLiteral("uninitialised")};
   QCommandLineOption restoreOption{QStringLiteral("uninitialised")};
   QCommandLineOption songSwitchOption{QStringLiteral("uninitialised")};
+  // START THE SONG LIST'S PREVIEW OF FOLDER ROW n, through the Songs tab's own Preview button, so the VU
+  // meters can be photographed and read back while a preview is actually playing (the user, 2026-11-03:
+  // "Is there a way to make the VU meters play when a song is previewing?"). No existing flag starts one,
+  // and a still needs the preview to be running when the screenshot timer fires.
+  QCommandLineOption previewSongOption{QStringLiteral("uninitialised")};
   QCommandLineOption debugVelocityOption{QStringLiteral("uninitialised")};
   // ---- the Music / Sound Effects tabs and ISO disc sources (docs/124, 2026-10-22) ----
   // THE TAB CHECK: opens a retail NES and SNES ROM through the shipping load paths, then drives the

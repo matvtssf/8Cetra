@@ -412,6 +412,18 @@ void registerOptions(QCommandLineParser& parser, CommandLineOptions& opts) {
                                       QStringLiteral("Open the Nth song in the folder at 900ms (for checks)."),
                                       QStringLiteral("n"));
   parser.addOption(opts.songSwitchOption);
+  // START A SONG LIST PREVIEW, so the VU meters can be photographed while a preview is playing (the user,
+  // 2026-11-03: "Is there a way to make the VU meters play when a song is previewing?"). The preview runs
+  // through the Songs tab's own Preview button - the shipped `previewPlayRequested` connection - not through
+  // the slot behind it, so the still and the readout show the path a user's click takes. Pair with
+  // `--screenshot` for a picture, or `--exit-after`/`--report` for a headless run; the flag itself only
+  // starts the audition.
+  opts.previewSongOption = QCommandLineOption(
+      QStringLiteral("preview-song"),
+      QStringLiteral("Start the Songs tab's preview of the Nth folder row at 900ms, printing the channel "
+                     "strip's own counts (for a screenshot/check)."),
+      QStringLiteral("n"));
+  parser.addOption(opts.previewSongOption);
   opts.debugVelocityOption = QCommandLineOption(
       QStringLiteral("debug-keyboard-velocity"),
       QStringLiteral("Show visual velocity meter on the instrument/sample keyboard (for debugging)."));

@@ -249,6 +249,7 @@ int main(int argc, char** argv) {
                         parser.isSet(QStringLiteral("selftest-dividers")) ||
                         parser.isSet(QStringLiteral("selftest-nes-import")) ||
                         parser.isSet(QStringLiteral("selftest-songlist-preview")) ||
+                        parser.isSet(opts.previewSongOption) ||
                         parser.isSet(opts.psxImportTestOption) ||
                         parser.isSet(opts.individualTestOption) ||
                         parser.isSet(QStringLiteral("selftest-convert")) ||
@@ -562,6 +563,33 @@ int main(int argc, char** argv) {
       std::fflush(stdout);
       if (!ok) quitCleanly(1);
     });
+  }
+
+  // THE VU METERS DURING A PREVIEW (the user, 2026-11-03: "Is there a way to make the VU meters play when a
+  // song is previewing?"). Starts the Song List preview through the Songs tab's own Preview button, then
+  // reports the channel strip's own counts AFTER the play timer has fed it: `previewSong` proves the audition
+  // started, `channelMeters` proves the strip is showing the preview's voices rather than the paused main
+  // Player's zeros. The report is a separate timer so it reads what the SHIPPED poll produced, not the result
+  // of a second call to the feeder.
+  if (parser.isSet(opts.previewSongOption)) {
+    bool rowParsed = false;
+    const int previewRow = parser.value(opts.previewSongOption).toInt(&rowParsed);
+    QTimer::singleShot(900, &window, [&window, previewRow, rowParsed]() {
+      const bool playing = rowParsed && window.previewSongByIndexForCheck(previewRow);
+      std::printf("previewSong %d: %s\n", previewRow, playing ? "playing" : "FAILED to start");
+      std::fflush(stdout);
+    });
+    // TWO SAMPLES, because the claim is "the meters PLAY", not "one was lit in the still": the strip's own
+    // counts and the sounding masks are read again after another 0.7 s of preview audio, so a strip frozen on
+    // one frame is visible as two identical lines. `stripMask=` is the exact voice mask TransportBar was fed,
+    // `previewMask=` the preview Player's mask now, and `mainMask=` the main Player's - a strip showing the
+    // paused main Player would carry zeros while the preview mask is not.
+    for (const int atMs : {1500, 2200}) {
+      QTimer::singleShot(atMs, &window, [&window, atMs]() {
+        std::printf("channelMeters t=%dms: %s\n", atMs, window.channelMeterReport().c_str());
+        std::fflush(stdout);
+      });
+    }
   }
 
   if (parser.isSet(opts.exitAfterOption)) {
