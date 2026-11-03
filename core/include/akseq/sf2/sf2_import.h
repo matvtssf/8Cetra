@@ -77,6 +77,10 @@ struct Sf2ImportResult {
   config::InstrumentModel model;
   std::vector<std::string> report;  // English diagnostics; includes every named loss
   std::size_t pcmBytes = 0;         // PCM kept, mono 16-bit bytes
+  // THE ORIGINAL FILE BYTES, copied so the `.8CT` project can embed the FULL SoundFont (the user's
+  // 2026-11-03 decision) without asking for the file again. Empty only for a caller that constructed the
+  // result by hand.
+  std::vector<std::uint8_t> sourceBytes;
 };
 
 // Parse a RIFF/sfbk file. `error` receives one sentence on failure.

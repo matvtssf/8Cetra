@@ -243,6 +243,8 @@ void testReader(const std::vector<std::uint8_t>& bytes) {
   }
   check(!result->file.presets.empty(), "reader: the presets were read");
   check(result->pcmBytes > 0, "reader: the PCM byte figure is reported");
+  check(result->sourceBytes == bytes,
+        "reader: the original file bytes are kept for the .8CT project's embedded SoundFont");
 
   // The editable model: GM patch matching works for the melodic preset, and the Drum Kit produced one
   // instrument per keyed piece with the right drum notes.

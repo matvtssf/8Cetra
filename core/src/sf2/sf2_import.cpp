@@ -477,8 +477,8 @@ std::optional<Sf2ImportResult> parseSf2Bytes(const std::vector<std::uint8_t>& by
   // the library would occupy once its PCM is encoded — the real encoder is not part of this import.
   {
     constexpr std::size_t kSpuRamBytes = 512 * 1024;
-    const std::size_t pcmFrames = result.pcmBytes / sizeof(std::int16_t);
-    const std::size_t adpcmBytes = ((pcmFrames + 27) / 28) * 16;
+    const std::size_t bankPcmFrames = result.pcmBytes / sizeof(std::int16_t);
+    const std::size_t adpcmBytes = ((bankPcmFrames + 27) / 28) * 16;
     std::ostringstream budget;
     budget << "budget: about " << formatKiB(adpcmBytes) << " as PSX ADPCM ("
            << (100.0 * static_cast<double>(adpcmBytes) / static_cast<double>(kSpuRamBytes))
@@ -494,6 +494,9 @@ std::optional<Sf2ImportResult> parseSf2Bytes(const std::vector<std::uint8_t>& by
     result.report.push_back("programs: " + std::to_string(beyondProgram) +
                             " instrument(s) use a program index above 127; an AKAO program byte wraps");
   }
+  // Keep the bytes: the `.8CT` project embeds the full SoundFont (docs/155), so this must not be a parse-only
+  // result that forgets its source.
+  result.sourceBytes = bytes;
   return result;
 }
 
