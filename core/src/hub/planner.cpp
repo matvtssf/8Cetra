@@ -1,6 +1,7 @@
 // Akao Sequencer — hub planner core and fidelity ledger (docs/156 increment 6).
 
 #include "akseq/hub/planner.h"
+#include "akseq/hub/bank_budget.h"
 
 #include <algorithm>
 #include <cstddef>
@@ -298,6 +299,32 @@ PlannedScore planHubScore(const HubScore& source, std::string_view targetDriverI
   if (!source.samples.empty()) {
     carry(MidiEffectFamily::BankSelect, "samples",
           std::to_string(source.samples.size()) + " sample(s)");
+    // H3d seed: the target's memory budget is checked against the transcoded estimate. An overflow is a real
+    // loss the projection must name; an incomplete estimate is named as unknown, never reported as a fit.
+    const BankBudgetEstimate estimate = estimateBankBudget(source, targetDriverId);
+    if (!estimate.known) {
+      planned.report.push_back("planner: bank budget unknown: " + estimate.notes.front());
+    } else if (!estimate.complete) {
+      planned.report.push_back("planner: bank budget INCOMPLETE for target '" +
+                               std::string(targetDriverId) + "': " +
+                               std::to_string(estimate.unknownSamples) +
+                               " sample(s) have no source size/encoding law");
+    } else {
+      planned.report.push_back("planner: bank budget for target '" + std::string(targetDriverId) +
+                               "': " + estimate.notes.front());
+      if (!estimate.fits) {
+        PlannerEntry budgetEntry;
+        budgetEntry.target = std::string(targetDriverId);
+        budgetEntry.family = MidiEffectFamily::BankSelect;
+        budgetEntry.field = "budget";
+        budgetEntry.support = "dropped";
+        budgetEntry.sourceValue = std::to_string(estimate.estimatedTargetBytes) + " bytes estimated";
+        budgetEntry.reason = "the sample library does not fit the target's memory budget (" +
+                             std::to_string(estimate.budgetBytes) + " bytes); a writer must drop or "
+                             "re-encode samples";
+        planned.ledger.push_back(std::move(budgetEntry));
+      }
+    }
   }
 
   std::size_t nonNative = 0;

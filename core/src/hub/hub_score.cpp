@@ -247,6 +247,7 @@ Json writeSample(const HubSample& sample) {
       {"sample_rate", integer(sample.sampleRate)},
       {"root_key", integer(sample.rootKey)},
       {"tune_cents", integer(sample.tuneCents)},
+      {"encoded_bytes", integer(sample.encodedBytes)},
       {"loop", Json::objectValue({{"start", integer(sample.loop.start)},
                                   {"end", integer(sample.loop.end)},
                                   {"repeat", Json::booleanValue(sample.loop.repeat)}})},
@@ -683,6 +684,12 @@ bool readSample(const Json& object, const std::string& path, HubSample* out, std
   }
   out->rootKey = static_cast<int>(rootKey);
   out->tuneCents = static_cast<int>(tuneCents);
+  std::int64_t encodedBytes = 0;
+  if (!readInt(member(object, "encoded_bytes", path, error), path + ".encoded_bytes", &encodedBytes,
+               error, 0, (1ll << 40))) {
+    return false;
+  }
+  out->encodedBytes = static_cast<std::uint32_t>(encodedBytes);
   const Json* loop = member(object, "loop", path, error);
   if (loop == nullptr) return false;
   std::int64_t loopValue = 0;

@@ -159,6 +159,10 @@ struct HubSample {
   std::uint32_t sampleRate = 44100;
   int rootKey = 60;
   int tuneCents = 0;
+  // The size of the sample in its SOURCE encoding, when the source states it; 0 = unknown. The budget
+  // projection (docs/156 increment 9) refuses to estimate a target footprint from a missing size rather than
+  // inventing one.
+  std::uint32_t encodedBytes = 0;
   HubSampleLoop loop;
   std::string dataRef;  // e.g. "embedded:0" for the `.8CT` blob, "" when not stored
 };

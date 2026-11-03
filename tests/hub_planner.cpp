@@ -60,9 +60,9 @@ HubScore makeSource() {
   kit.kind = HubInstrument::Kind::Drum;
   kit.drumRecords = {HubDrumRecord{36, "ff7:smp:2", 60, 100, std::nullopt, std::nullopt}};
   score.instruments.push_back(kit);
-  score.samples = {HubSample{"ff7:smp:0", "piano", "psx_adpcm", 44100, 60, 0,
+  score.samples = {HubSample{"ff7:smp:0", "piano", "psx_adpcm", 44100, 60, 0, 1600,
                              HubSampleLoop{0, 1024, true}, ""},
-                   HubSample{"ff7:smp:2", "kick", "psx_adpcm", 44100, 36, 0,
+                   HubSample{"ff7:smp:2", "kick", "psx_adpcm", 44100, 36, 0, 800,
                              HubSampleLoop{0, 512, false}, ""}};
   HubEchoState echo;
   echo.enabled = true;

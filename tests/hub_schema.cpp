@@ -70,7 +70,7 @@ HubScore makeScore() {
   kit.drumRecords = {HubDrumRecord{36, "ff7:smp:40", 60, 100, 0.25, 1}};
   score.instruments.push_back(kit);
 
-  score.samples = {HubSample{"ff7:smp:12", "pidgeon", "psx_adpcm", 44100, 60, -5,
+  score.samples = {HubSample{"ff7:smp:12", "pidgeon", "psx_adpcm", 44100, 60, -5, 6144,
                              HubSampleLoop{0, 12288, true}, "embedded:0"}};
   score.fidelity = {
       HubFidelityEntry{"ff8", "vibrato", "rate_hz", "approximated", "LFO table row 4"},
@@ -125,8 +125,8 @@ void testRoundTrip() {
             decoded->instruments[1].drumRecords[0].key == 36,
         "round-trip: the drum records survive");
   check(decoded->samples.size() == 1 && decoded->samples[0].loop.repeat &&
-            decoded->samples[0].encoding == "psx_adpcm",
-        "round-trip: the sample library entry survives");
+            decoded->samples[0].encoding == "psx_adpcm" && decoded->samples[0].encodedBytes == 6144,
+        "round-trip: the sample library entry, including its encoded size, survives");
   check(decoded->fidelity.size() == 2 && decoded->fidelity[1].support == "dropped",
         "round-trip: the fidelity ledger survives");
   check(decoded->echo.has_value() && decoded->echo->enabled && decoded->echo->delayUnits16Ms == 3 &&

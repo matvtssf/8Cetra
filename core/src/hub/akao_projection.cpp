@@ -200,6 +200,8 @@ HubScore projectCommon(const codec::akao::Sequence& sequence, const play::AkaoBa
       sample.sampleRate = articulationSampleRate(articulation, profile);
       sample.rootKey = articulation.unityKey;
       sample.tuneCents = articulation.fineTuneCents;
+      // A cartridge bank row states its original BRR size; a bank built by hand states nothing (0 = unknown).
+      sample.encodedBytes = articulation.sourceBrrBytes;
       const std::uint32_t loopOffset =
           articulation.spuLoop >= bank->spuDest ? articulation.spuLoop - bank->spuDest : 0;
       sample.loop.start = loopOffset;

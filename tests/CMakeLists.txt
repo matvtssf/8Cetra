@@ -345,6 +345,12 @@ add_executable(envelope_projection envelope_projection.cpp)
 target_link_libraries(envelope_projection PRIVATE akseq_core)
 target_compile_options(envelope_projection PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
 add_test(NAME envelope_projection COMMAND envelope_projection)
+# HUB SAMPLE-LIBRARY BUDGET (docs/156 increment 9): block-law transcode estimates, target memory rows, named
+# unknown sizes/encodings, overflow stated in the report and the planner ledger.
+add_executable(bank_budget bank_budget.cpp)
+target_link_libraries(bank_budget PRIVATE akseq_core)
+target_compile_options(bank_budget PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
+add_test(NAME bank_budget COMMAND bank_budget)
 # THE MIDI PITCH GESTURE DETECTOR (docs/153 §153.3, midi_pitch.h): slides vs instant bends. Fixture-free.
 add_executable(midi_pitch midi_pitch.cpp)
 target_link_libraries(midi_pitch PRIVATE akseq_core)

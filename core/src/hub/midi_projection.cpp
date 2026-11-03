@@ -94,6 +94,7 @@ MidiProjectionResult projectMidiImport(const midi::MidiAnalysis& analysis,
       sample.sampleRate = source.sampleRate;
       sample.rootKey = source.unityKey;
       sample.tuneCents = source.fineTuneCents;
+      sample.encodedBytes = static_cast<std::uint32_t>(source.pcm.size() * sizeof(std::int16_t));
       sample.loop.start = source.loopStart;
       sample.loop.end = source.loopEnd;
       sample.loop.repeat = source.loop;
