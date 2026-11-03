@@ -1,0 +1,229 @@
+// Tests for the PSX -> hub projection (docs/156 increment 4).
+//
+// The adapter's contract: tempo/meter/loop and every note's tick, pitch and AUDIBLE length (ties included)
+// reach the hub; the track voice kind survives; the bank becomes instrument/sample identities; and everything
+// it does not project is named in the report. The projection must also serialise through the hub schema.
+
+#include "akseq/hub/psx_projection.h"
+
+#include "akseq/codec/akao/akao_seq.h"
+#include "akseq/play/akao_bank.h"
+
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <string>
+#include <vector>
+
+namespace {
+
+int g_checks = 0;
+int g_failures = 0;
+
+void check(bool condition, const std::string& what) {
+  ++g_checks;
+  if (!condition) {
+    ++g_failures;
+    std::printf("  FAIL: %s\n", what.c_str());
+  }
+}
+
+// The importer's own period law, reproduced in the test so the tempo expectation is independent of the
+// projection's inverse (they must meet at 120 bpm).
+std::uint16_t periodForBpm(double bpm, std::int32_t ppqn) {
+  constexpr double kFreqV1 = 0x43D1;
+  constexpr double kClockPer8 = 33868800.0 / 8.0;
+  const double period = (bpm * ppqn * 65536.0 * (kFreqV1 / kClockPer8)) / 60.0;
+  return static_cast<std::uint16_t>(std::lround(period));
+}
+
+akseq::codec::akao::Event makeEvent(std::uint8_t opcode, akseq::codec::akao::Category category,
+                                    std::int32_t tick) {
+  akseq::codec::akao::Event event;
+  event.opcode = opcode;
+  event.category = category;
+  event.tick = tick;
+  return event;
+}
+
+akseq::codec::akao::Sequence makeSequence() {
+  using akseq::codec::akao::Category;
+  using akseq::codec::akao::Event;
+  using akseq::codec::akao::Sequence;
+  using akseq::codec::akao::Track;
+
+  Sequence sequence;
+  sequence.ppqn = 48;
+  Track lead;
+  lead.endTick = 96;
+  {
+    Event tempo = makeEvent(0xE8, Category::Tempo, 0);
+    tempo.operandBytes = 2;
+    const std::uint16_t period = periodForBpm(120.0, 48);
+    tempo.raw = {static_cast<std::uint8_t>(period & 0xFF),
+                 static_cast<std::uint8_t>((period >> 8) & 0xFF), 0};
+    tempo.operand = period;
+    lead.events.push_back(tempo);
+
+    Event meter = makeEvent(0xFD, Category::Meter, 0);
+    meter.operandBytes = 2;
+    meter.raw = {48, 4, 0};
+    lead.events.push_back(meter);
+
+    lead.events.push_back(makeEvent(0xC8, Category::Loop, 0));  // loop start
+
+    Event note1 = makeEvent(0x00, Category::Note, 0);
+    note1.key = 60;
+    note1.duration = 10;
+    note1.deltaTime = 12;
+    lead.events.push_back(note1);
+
+    Event tie = makeEvent(0x86, Category::Tie, 10);
+    tie.duration = 5;
+    tie.deltaTime = 5;  // the tie's deltaTime is what audibleTicksOfNote extends by
+    lead.events.push_back(tie);
+
+    Event note2 = makeEvent(0x00, Category::Note, 24);
+    note2.key = 67;
+    note2.duration = 8;
+    note2.deltaTime = 10;
+    lead.events.push_back(note2);
+
+    Event loopUntil = makeEvent(0xC9, Category::Loop, 96);
+    loopUntil.operandBytes = 1;
+    loopUntil.raw = {2, 0, 0};
+    loopUntil.operand = 2;
+    lead.events.push_back(loopUntil);
+  }
+  Track drums;
+  drums.endTick = 48;
+  drums.voiceKind = akseq::codec::akao::VoiceKind::Percussion;
+  {
+    Event hit = makeEvent(0x00, Category::Note, 0);
+    hit.key = 36;
+    hit.duration = 5;
+    hit.deltaTime = 6;
+    drums.events.push_back(hit);
+  }
+  sequence.tracks = {lead, drums};
+  sequence.noteCount = 3;
+  return sequence;
+}
+
+akseq::play::AkaoBank makeBank() {
+  akseq::play::AkaoBank bank;
+  bank.spuDest = 0x1000;
+  bank.samples = std::vector<std::uint8_t>(64, 0);
+  akseq::play::AkaoArticulation piano;
+  piano.unityKey = 60;
+  piano.fineTuneCents = -5;
+  piano.spuStart = 0x1000;
+  piano.spuLoop = 0x1200;
+  akseq::play::AkaoArticulation kick;
+  kick.unityKey = 36;
+  kick.drumUnityKey = 36;
+  kick.percussionIndex = 0;
+  kick.percussionPan = 32;
+  kick.spuStart = 0x1000;
+  kick.spuLoop = 0x1010;
+  bank.articulations = {piano, kick};
+  bank.articulationNames = {"piano", "kick"};
+  return bank;
+}
+
+}  // namespace
+
+int main() {
+  using namespace akseq::hub;
+  using akseq::codec::akao::Sequence;
+
+  std::printf("== psx projection: timing, notes, loop, voice kind ==\n");
+  const Sequence sequence = makeSequence();
+  const akseq::play::AkaoBank bank = makeBank();
+  PsxProjectionOptions options;
+  options.sourceDriver = "ff7";
+  options.sourceName = "fixture song";
+  const PsxProjectionResult projection = projectPsxSequence(sequence, &bank, options);
+  const HubScore& score = projection.score;
+
+  check(score.timing.ticksPerQuarter == 48, "timing: 48 ticks per quarter is carried");
+  check(score.timing.tempoMap.size() == 1 && std::abs(score.timing.tempoMap[0].bpm - 120.0) < 1.0,
+        "timing: the E8 period reads back as ~120 bpm");
+  check(score.timing.meterMap.size() == 1 && score.timing.meterMap[0].numerator == 4 &&
+            score.timing.meterMap[0].denominator == 4,
+        "timing: 0xFD {48,4} becomes 4/4");
+  check(score.timing.lengthTicks >= 96, "timing: the song length covers the loop end tick");
+  check(score.timing.loop.kind == HubLoopKind::Counted && score.timing.loop.executions == 2 &&
+            score.timing.loop.startTick == 0 && score.timing.loop.endTick == 96,
+        "timing: the counted loop keeps its start/end/count");
+
+  check(score.tracks.size() == 2, "tracks: both model tracks are projected");
+  const HubTrack& lead = score.tracks[0];
+  check(lead.voiceKind == "melodic", "tracks: the lead track is melodic");
+  check(lead.notes.size() == 2, "notes: two notes, not one per tie");
+  check(std::abs(lead.notes[0].pitch - 60.0) < 1e-9, "notes: the first key is carried as pitch 60");
+  const std::int32_t expectedFirst =
+      akseq::codec::akao::audibleTicksOfNote(sequence.tracks[0], 3);  // index of the first Note event
+  check(lead.notes[0].durationTicks == expectedFirst,
+        "notes: the first note carries the model's audible length (expected " +
+            std::to_string(expectedFirst) + ", got " + std::to_string(lead.notes[0].durationTicks) + ")");
+  check(expectedFirst > static_cast<std::int32_t>(sequence.tracks[0].events[3].duration),
+        "notes: the following tie extends the first note's audible length");
+  check(lead.notes[1].pitch == 67.0, "notes: the second key is carried");
+  check(lead.notes[0].velocity == 1.0, "notes: velocity is the stated hub default, not a fabricated value");
+  check(score.tracks[1].voiceKind == "percussion", "tracks: the percussion voice kind survives");
+
+  std::printf("== psx projection: bank identities ==\n");
+  check(score.instruments.size() == 2, "bank: one instrument per articulation");
+  check(score.instruments[0].id == "psx:art:0" && score.instruments[0].name == "piano",
+        "bank: namespaced id and the bank's own name");
+  check(score.instruments[1].kind == HubInstrument::Kind::Drum &&
+            score.instruments[1].drumRecords.size() == 1 &&
+            score.instruments[1].drumRecords[0].key == 36,
+        "bank: a percussion row becomes a drum record at its key");
+  check(score.samples.size() == 2 && score.samples[0].encoding == "psx_adpcm" &&
+            score.samples[0].rootKey == 60 && score.samples[0].tuneCents == -5,
+        "bank: each articulation has a PSX ADPCM sample with its unity key and fine tune");
+  check(score.instruments[0].regions.size() == 1 &&
+            score.instruments[0].regions[0].sample == score.samples[0].id,
+        "bank: the region points at the namespaced sample id");
+
+  std::printf("== psx projection: named losses and schema round-trip ==\n");
+  std::string reportText;
+  for (const std::string& line : projection.report) reportText += line + "\n";
+  check(reportText.find("NOT projected") != std::string::npos,
+        "report: the not-projected ledger line is present");
+  check(reportText.find("no per-note velocity") != std::string::npos,
+        "report: the missing per-note velocity is stated");
+  check(reportText.find("loop end equals its start") != std::string::npos,
+        "report: the undecoded sample extents are stated");
+  check(reportText.find("tie(s) are folded") != std::string::npos,
+        "report: the tie fold is stated");
+
+  std::string error;
+  const auto json = hubScoreToJson(score, &error);
+  check(json.has_value(), "schema: the projection serialises: " + error);
+  if (json.has_value()) {
+    const auto decoded = hubScoreFromJson(*json, &error);
+    check(decoded.has_value(), "schema: the projection parses back: " + error);
+    if (decoded.has_value()) {
+      const auto again = hubScoreToJson(*decoded, &error);
+      check(again.has_value() && *again == *json, "schema: re-encoding the projection is byte-identical");
+    }
+  }
+
+  std::printf("== psx projection: empty document and missing bank ==\n");
+  {
+    const Sequence empty;
+    const PsxProjectionResult none = projectPsxSequence(empty, nullptr, options);
+    check(none.score.tracks.empty(), "empty: no tracks are invented");
+    check(none.score.instruments.empty() && none.score.samples.empty(), "empty: no bank artifacts");
+    std::string noneText;
+    for (const std::string& line : none.report) noneText += line + "\n";
+    check(noneText.find("no bank supplied") != std::string::npos,
+          "empty: the missing bank is named in the report");
+  }
+
+  std::printf("\nchecks: %d passed, %d failed\n", g_checks - g_failures, g_failures);
+  return g_failures == 0 ? 0 : 1;
+}

@@ -197,6 +197,7 @@ Json writeTrack(const HubTrack& track) {
   return Json::objectValue({
       {"id", integer(track.id)},
       {"name", text(track.name)},
+      {"voice_kind", text(track.voiceKind)},
       {"end_tick", integer(track.endTick)},
       {"notes", Json::arrayValue(std::move(notes))},
       {"controls", Json::arrayValue(std::move(controls))},
@@ -375,6 +376,13 @@ bool readTrack(const Json& object, const std::string& path, HubTrack* out, std::
   }
   out->id = static_cast<int>(integerValue);
   if (!readString(member(object, "name", path, error), path + ".name", &out->name, error)) return false;
+  if (!readString(member(object, "voice_kind", path, error), path + ".voice_kind", &out->voiceKind,
+                  error)) {
+    return false;
+  }
+  if (out->voiceKind != "melodic" && out->voiceKind != "percussion") {
+    return fail(error, path + ".voice_kind", "expected 'melodic' or 'percussion'");
+  }
   if (!readInt(member(object, "end_tick", path, error), path + ".end_tick", &integerValue, error, 0,
                (1ll << 40))) {
     return false;

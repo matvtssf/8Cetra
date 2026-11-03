@@ -105,7 +105,7 @@ In order, because each unblocks a schema field that is currently dishonest:
 | 1 | Meter conversion landed (MIDI import); SNES census + score-view check | — | ctest `midi_import` + corpus census + score-view screenshot |
 | 2 | PSX ADSR times through the shipping SPU model — landed (`play/psx_envelope_law`) | — | ctest `psx_envelope_law` (analytic attack == state machine, hold/clamp cases); hardware sweep remains |
 | 3 | Hub schema module — **landed 2026-11-03** (`hub/hub_score.h`, `hub/json_lite.{h,cpp}`): physical-unit score, deterministic JSON writer, strict reader | 1,2 | ctest `hub_schema`: byte-identical re-encode, exact integer ticks, nullable fields, version/type/missing/trailing/unknown-enum failures |
-| 4 | H2a PSX adapter + native round-trip test | 3 | byte-identical FF7/FF8/FF9 projection |
+| 4 | H2a PSX adapter — **landed 2026-11-03** (`hub/psx_projection.{h,cpp}`): tempo/meter/loop, note ticks/pitch/audible length (ties), voice kind, bank identities; control/effect lanes named as not projected | 3 | ctest `psx_projection` (29 checks) + schema round-trip of the projection; byte identity stays with the native anchor and the existing codec/export tests (docs/154 D-hub-5), not with the hub |
 | 5 | H2b SNES adapter | 3 | same-writer round-trip + echo lane test |
 | 6 | H3a/H3b planner core + fidelity ledger checker | 4 | ledger covers every diff on FF7→FF8/FF5 |
 | 7 | H2c MIDI adapter (defaults byte-identical) | 3 | existing MIDI regression suite unchanged |

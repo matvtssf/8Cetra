@@ -315,6 +315,12 @@ add_executable(hub_schema hub_schema.cpp)
 target_link_libraries(hub_schema PRIVATE akseq_core)
 target_compile_options(hub_schema PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
 add_test(NAME hub_schema COMMAND hub_schema)
+# PSX -> HUB PROJECTION (docs/156 increment 4): tempo/meter/loop, note ticks/pitch/audible length (ties),
+# voice kinds, bank identities, the named-loss ledger, and the schema round-trip of the result.
+add_executable(psx_projection psx_projection.cpp)
+target_link_libraries(psx_projection PRIVATE akseq_core)
+target_compile_options(psx_projection PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
+add_test(NAME psx_projection COMMAND psx_projection)
 # THE MIDI PITCH GESTURE DETECTOR (docs/153 §153.3, midi_pitch.h): slides vs instant bends. Fixture-free.
 add_executable(midi_pitch midi_pitch.cpp)
 target_link_libraries(midi_pitch PRIVATE akseq_core)

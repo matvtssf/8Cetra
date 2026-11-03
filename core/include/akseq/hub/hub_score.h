@@ -106,6 +106,9 @@ struct HubAdsrLane {
 struct HubTrack {
   int id = 0;
   std::string name;  // empty when the source has none; never invented
+  // "melodic" or "percussion". A percussion track's note keys are events, not pitches (docs/40 §3, the AKAO
+  // model's own VoiceKind), so a target projection must not transpose or re-pitch them as melodic notes.
+  std::string voiceKind = "melodic";
   std::vector<HubNote> notes;
   std::vector<HubControlPoint> controls;
   std::vector<HubVibrato> vibratos;
