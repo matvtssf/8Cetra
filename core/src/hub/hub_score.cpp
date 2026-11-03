@@ -262,6 +262,21 @@ Json writeFidelity(const HubFidelityEntry& entry) {
                             {"reason", text(entry.reason)}});
 }
 
+Json writeEcho(const HubEchoState& echo) {
+  std::vector<Json> fir;
+  fir.reserve(echo.fir.size());
+  for (const int coefficient : echo.fir) fir.push_back(integer(coefficient));
+  return Json::objectValue({
+      {"enabled", Json::booleanValue(echo.enabled)},
+      {"delay_units_16ms", integer(echo.delayUnits16Ms)},
+      {"feedback_signed", integer(echo.feedbackSigned)},
+      {"volume", number(echo.volume)},
+      {"fir", Json::arrayValue(std::move(fir))},
+      {"routing_mask", integer(echo.routingMask)},
+      {"source", text(echo.source)},
+  });
+}
+
 // ---- readers --------------------------------------------------------------------------------
 
 bool readProvenance(const Json& object, const std::string& path, HubProvenance* out,
@@ -366,6 +381,52 @@ bool readTiming(const Json& object, const std::string& path, HubTiming* out, std
     return false;
   }
   out->loop.executions = static_cast<int>(integerValue);
+  return true;
+}
+
+bool readEcho(const Json& value, const std::string& path, std::optional<HubEchoState>* out,
+              std::string* error) {
+  if (value.type == Json::Type::Null) {
+    out->reset();
+    return true;
+  }
+  if (value.type != Json::Type::Object) return fail(error, path, "expected an object or null");
+  HubEchoState echo;
+  std::int64_t integerValue = 0;
+  if (!readBool(member(value, "enabled", path, error), path + ".enabled", &echo.enabled, error) ||
+      !readInt(member(value, "delay_units_16ms", path, error), path + ".delay_units_16ms",
+               &integerValue, error, 0, 15)) {
+    return false;
+  }
+  echo.delayUnits16Ms = static_cast<int>(integerValue);
+  if (!readInt(member(value, "feedback_signed", path, error), path + ".feedback_signed",
+               &integerValue, error, -128, 127)) {
+    return false;
+  }
+  echo.feedbackSigned = static_cast<int>(integerValue);
+  if (!readDouble(member(value, "volume", path, error), path + ".volume", &echo.volume, error)) {
+    return false;
+  }
+  const Json* fir = member(value, "fir", path, error);
+  if (!readArray(fir, path + ".fir", error)) return false;
+  if (fir->array.size() != 8) return fail(error, path + ".fir", "expected exactly 8 coefficients");
+  for (std::size_t i = 0; i < 8; ++i) {
+    std::int64_t coefficient = 0;
+    if (!readInt(&fir->array[i], path + ".fir[" + std::to_string(i) + "]", &coefficient, error, -128,
+                 127)) {
+      return false;
+    }
+    echo.fir[i] = static_cast<int>(coefficient);
+  }
+  if (!readInt(member(value, "routing_mask", path, error), path + ".routing_mask", &integerValue,
+               error, 0, 255)) {
+    return false;
+  }
+  echo.routingMask = static_cast<std::uint8_t>(integerValue);
+  if (!readString(member(value, "source", path, error), path + ".source", &echo.source, error)) {
+    return false;
+  }
+  *out = std::move(echo);
   return true;
 }
 
@@ -705,6 +766,7 @@ std::optional<std::string> hubScoreToJson(const HubScore& score, std::string* er
       {"hub_version", integer(kHubSchemaVersion)},
       {"provenance", writeProvenance(score.provenance)},
       {"timing", writeTiming(score.timing)},
+      {"echo", score.echo.has_value() ? writeEcho(*score.echo) : Json::null()},
       {"tracks", Json::arrayValue(std::move(tracks))},
       {"instruments", Json::arrayValue(std::move(instruments))},
       {"samples", Json::arrayValue(std::move(samples))},
@@ -739,6 +801,9 @@ std::optional<HubScore> hubScoreFromJson(const std::string& json, std::string* e
   const Json* timing = member(*parsed, "timing", "root", error);
   if (timing == nullptr) return std::nullopt;
   if (!readTiming(*timing, "timing", &score.timing, error)) return std::nullopt;
+  const Json* echo = member(*parsed, "echo", "root", error);
+  if (echo == nullptr) return std::nullopt;
+  if (!readEcho(*echo, "echo", &score.echo, error)) return std::nullopt;
   const Json* tracks = member(*parsed, "tracks", "root", error);
   if (!readArray(tracks, "tracks", error)) return std::nullopt;
   for (std::size_t i = 0; i < tracks->array.size(); ++i) {

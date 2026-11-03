@@ -130,9 +130,9 @@ set(AKSEQ_CORE_SOURCES
   # deterministic JSON writer and strict reader, with a minimal JSON subset kept internal to the module.
   src/hub/hub_score.cpp
   src/hub/json_lite.cpp
-  # THE PSX -> HUB ADAPTER (docs/156 increment 4): Sequence + AkaoBank projected into the schema, with the
-  # not-yet-mapped lanes named in its report.
-  src/hub/psx_projection.cpp
+  # THE AKAO-MODEL -> HUB ADAPTERS (docs/156 increments 4-5): one shared projection walk behind the PSX and
+  # SNES entry points, so the two families cannot drift on what a note/timing point is.
+  src/hub/akao_projection.cpp
   src/codec/snes/akao_snes_v1.cpp
   # THE IMPORT-DRIVER SCHEMA: one registry, so a new SNES input driver is added by implementing the
   # interface and adding an entry, rather than by editing a chain of `if`s across the shell.

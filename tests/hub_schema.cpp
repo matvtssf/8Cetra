@@ -76,6 +76,15 @@ HubScore makeScore() {
       HubFidelityEntry{"ff8", "vibrato", "rate_hz", "approximated", "LFO table row 4"},
       HubFidelityEntry{"ff5", "vibrato", "depth", "dropped", "V3 has no cents law"},
   };
+  HubEchoState echo;
+  echo.enabled = true;
+  echo.delayUnits16Ms = 3;
+  echo.feedbackSigned = -90;  // the S-DSP's signed EFB; masking it to 0..127 grows the echo
+  echo.volume = 100.0 / 127.0;
+  echo.fir = {1, -2, 3, -4, 5, -6, 7, -8};
+  echo.routingMask = 0x05;
+  echo.source = "fixture registers";
+  score.echo = echo;
   return score;
 }
 
@@ -120,6 +129,26 @@ void testRoundTrip() {
         "round-trip: the sample library entry survives");
   check(decoded->fidelity.size() == 2 && decoded->fidelity[1].support == "dropped",
         "round-trip: the fidelity ledger survives");
+  check(decoded->echo.has_value() && decoded->echo->enabled && decoded->echo->delayUnits16Ms == 3 &&
+            decoded->echo->feedbackSigned == -90 && decoded->echo->routingMask == 0x05,
+        "round-trip: the S-DSP echo keeps its signed feedback and routing");
+  check(decoded->echo.has_value() && decoded->echo->fir[1] == -2 && decoded->echo->fir[7] == -8,
+        "round-trip: the eight FIR coefficients survive");
+
+  // A document whose source has NO echo still writes the key (null) and reads back absent.
+  {
+    HubScore dry = makeScore();
+    dry.echo.reset();
+    const auto dryJson = hubScoreToJson(dry, &error);
+    check(dryJson.has_value(), "echo: a score without echo serialises");
+    if (dryJson.has_value()) {
+      check(dryJson->find("\"echo\": null") != std::string::npos,
+            "echo: an absent echo is an explicit null, not a missing key");
+      const auto dryDecoded = hubScoreFromJson(*dryJson, &error);
+      check(dryDecoded.has_value() && !dryDecoded->echo.has_value(),
+            "echo: null reads back as absent");
+    }
+  }
 
   const auto second = hubScoreToJson(makeScore(), &error);
   check(second.has_value() && *second == *json, "determinism: encoding the same score twice is identical");

@@ -321,6 +321,12 @@ add_executable(psx_projection psx_projection.cpp)
 target_link_libraries(psx_projection PRIVATE akseq_core)
 target_compile_options(psx_projection PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
 add_test(NAME psx_projection COMMAND psx_projection)
+# SNES -> HUB PROJECTION (docs/156 increment 5): S-DSP echo in hardware units (signed EFB, EON routing, signed
+# FIR), BRR encoding/rate identities, the shared note/tie walk, the named driver-lane losses, and round-trip.
+add_executable(snes_projection snes_projection.cpp)
+target_link_libraries(snes_projection PRIVATE akseq_core)
+target_compile_options(snes_projection PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
+add_test(NAME snes_projection COMMAND snes_projection)
 # THE MIDI PITCH GESTURE DETECTOR (docs/153 §153.3, midi_pitch.h): slides vs instant bends. Fixture-free.
 add_executable(midi_pitch midi_pitch.cpp)
 target_link_libraries(midi_pitch PRIVATE akseq_core)

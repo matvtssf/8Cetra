@@ -1,0 +1,299 @@
+// Akao Sequencer — the shared AKAO-model -> hub projection, with the PSX and SNES adapters on top
+// (docs/156 increments 4 and 5).
+//
+// The timing/note/track walk is identical for both families because the decoded model is: the differences are
+// the sample encoding/rate the bank rows describe, the S-DSP echo state (SNES only), and the driver-specific
+// lanes that are named as not projected. Keeping one walk means the two adapters cannot drift on what a note
+// is, which is exactly the class of bug the hub exists to prevent.
+
+#include "akseq/hub/psx_projection.h"
+#include "akseq/hub/snes_projection.h"
+
+#include "akseq/codec/akao/akao_seq.h"
+#include "akseq/play/akao_bank.h"
+
+#include <algorithm>
+#include <cstdint>
+#include <string>
+#include <vector>
+
+namespace akseq::hub {
+namespace {
+
+constexpr double kFreqV1 = 0x43D1;
+constexpr double kClockPer8 = 33868800.0 / 8.0;
+
+double bpmFromAkaoPeriod(std::uint16_t period, std::int32_t ppqn) {
+  if (period == 0 || ppqn <= 0) return 0.0;
+  const double periodUnits = static_cast<double>(ppqn) * 65536.0 * (kFreqV1 / kClockPer8);
+  return static_cast<double>(period) * 60.0 / periodUnits;
+}
+
+bool bankAvailable(const play::AkaoBank* bank) {
+  return bank != nullptr && !bank->articulations.empty();
+}
+
+std::string sampleIdOf(std::size_t articulation) {
+  return "psx:smp:" + std::to_string(articulation);
+}
+
+struct FamilyProfile {
+  const char* label = "psx";
+  bool snes = false;
+};
+
+std::string articulationSampleEncoding(const play::AkaoArticulation& articulation,
+                                       const FamilyProfile& profile) {
+  if (!profile.snes) return "psx_adpcm";
+  return articulation.sourceBrrBytes > 0 ? "brr" : "psx_adpcm";
+}
+
+std::uint32_t articulationSampleRate(const play::AkaoArticulation& articulation,
+                                     const FamilyProfile& profile) {
+  // The S-DSP runs at 32 kHz and its BRR rows are stored at that rate; a non-BRR row in an SNES bank was
+  // converted by the bank builder, so its PSX ADPCM form is 44.1 kHz.
+  if (profile.snes && articulation.sourceBrrBytes > 0) return 32000;
+  return 44100;
+}
+
+// The common walk. `echo` is filled only for the SNES profile when the model carries S-DSP state.
+HubScore projectCommon(const codec::akao::Sequence& sequence, const play::AkaoBank* bank,
+                       const FamilyProfile& profile, const std::string& sourceDriver,
+                       const std::string& sourceName, const std::string& sourceContainer,
+                       const std::string& decodedAt, bool nativeAnchor,
+                       std::vector<std::string>& report, std::size_t* projectedArticulations,
+                       int* driverLanesNamed) {
+  HubScore score;
+  score.provenance.sourceDriver = sourceDriver;
+  score.provenance.sourceName = sourceName;
+  score.provenance.sourceContainer = sourceContainer;
+  score.provenance.decodedAt = decodedAt;
+  score.provenance.nativeAnchor = nativeAnchor;
+  score.timing.ticksPerQuarter = sequence.ppqn > 0 ? sequence.ppqn : codec::akao::kPpqn;
+
+  int notes = 0;
+  int ties = 0;
+  int controls = 0;
+  int pitchEvents = 0;
+  int vibratoEvents = 0;
+  int adsrEvents = 0;
+  int pitchSlides = 0;
+  int expressionDecays = 0;
+  std::int32_t lengthTicks = 0;
+
+  for (std::size_t trackIndex = 0; trackIndex < sequence.tracks.size(); ++trackIndex) {
+    const codec::akao::Track& source = sequence.tracks[trackIndex];
+    HubTrack track;
+    track.id = static_cast<int>(trackIndex);
+    track.voiceKind = source.voiceKind == codec::akao::VoiceKind::Percussion ? "percussion" : "melodic";
+    track.endTick = source.endTick;
+    lengthTicks = std::max(lengthTicks, source.endTick);
+    for (std::size_t eventIndex = 0; eventIndex < source.events.size(); ++eventIndex) {
+      const codec::akao::Event& event = source.events[eventIndex];
+      lengthTicks = std::max(lengthTicks, event.tick + std::max(0, event.duration));
+      switch (event.category) {
+        case codec::akao::Category::Note: {
+          if (event.key < 0) break;
+          HubNote note;
+          note.startTick = event.tick;
+          note.durationTicks = codec::akao::audibleTicksOfNote(source, eventIndex);
+          note.pitch = static_cast<double>(event.key);
+          note.velocity = 1.0;  // the AKAO model has no per-note velocity; the default is stated
+          track.notes.push_back(note);
+          ++notes;
+          break;
+        }
+        case codec::akao::Category::Tie:
+          ++ties;
+          break;
+        case codec::akao::Category::Tempo: {
+          if (event.opcode == 0xE8) {
+            const std::uint16_t period = static_cast<std::uint16_t>(event.operand & 0xFFFF);
+            const double bpm = bpmFromAkaoPeriod(period, score.timing.ticksPerQuarter);
+            if (bpm > 0.0) score.timing.tempoMap.push_back(HubTempoPoint{event.tick, bpm});
+          }
+          break;
+        }
+        case codec::akao::Category::Meter: {
+          if (event.opcode == 0xFD && event.raw[0] > 0 && event.raw[1] > 0) {
+            const int denominator = (score.timing.ticksPerQuarter * 4) / event.raw[0];
+            score.timing.meterMap.push_back(
+                HubMeterPoint{event.tick, event.raw[1], denominator > 0 ? denominator : 4});
+          }
+          break;
+        }
+        case codec::akao::Category::Control: {
+          ++controls;
+          const std::string name = event.mnemonic != nullptr ? event.mnemonic : "";
+          if (name.rfind("Vibrato", 0) == 0 || name.rfind("Tremolo", 0) == 0) ++vibratoEvents;
+          if (name.rfind("Pitch", 0) == 0 || name.rfind("Slide", 0) == 0) ++pitchEvents;
+          if (name.rfind("Adsr", 0) == 0 || name.rfind("ADSR", 0) == 0) ++adsrEvents;
+          break;
+        }
+        case codec::akao::Category::Loop: {
+          if (event.opcode == 0xC8) {
+            score.timing.loop.startTick = event.tick;
+            if (score.timing.loop.kind == HubLoopKind::None) score.timing.loop.kind = HubLoopKind::Infinite;
+          } else if (event.opcode == 0xC9) {
+            score.timing.loop.kind = HubLoopKind::Counted;
+            const int count = event.operand & 0xFF;
+            score.timing.loop.executions = count == 0 ? 256 : count;
+            score.timing.loop.endTick = event.tick;
+          }
+          break;
+        }
+        default:
+          break;
+      }
+    }
+    score.tracks.push_back(std::move(track));
+  }
+  if (profile.snes) {
+    pitchSlides = static_cast<int>(sequence.driverPitchSlides.size());
+    expressionDecays = static_cast<int>(sequence.driverExpressionDecays.size());
+  }
+  std::stable_sort(score.timing.tempoMap.begin(), score.timing.tempoMap.end(),
+                   [](const HubTempoPoint& a, const HubTempoPoint& b) { return a.tick < b.tick; });
+  std::stable_sort(score.timing.meterMap.begin(), score.timing.meterMap.end(),
+                   [](const HubMeterPoint& a, const HubMeterPoint& b) { return a.tick < b.tick; });
+  score.timing.lengthTicks = lengthTicks;
+  if (score.timing.loop.kind == HubLoopKind::Infinite && score.timing.loop.endTick == 0) {
+    score.timing.loop.endTick = lengthTicks;
+  }
+
+  // ---- the bank ------------------------------------------------------------------------------
+  std::size_t projected = 0;
+  if (bankAvailable(bank)) {
+    for (std::size_t i = 0; i < bank->articulations.size(); ++i) {
+      const play::AkaoArticulation& articulation = bank->articulations[i];
+      HubInstrument instrument;
+      instrument.id = "psx:art:" + std::to_string(i);
+      if (i < bank->articulationNames.size()) instrument.name = bank->articulationNames[i];
+      const bool drum = articulation.percussionIndex >= 0 || articulation.drumUnityKey >= 0;
+      instrument.kind = drum ? HubInstrument::Kind::Drum : HubInstrument::Kind::Melodic;
+      HubRegion region;
+      region.lowKey = 0;
+      region.highKey = 127;
+      region.sample = sampleIdOf(i);
+      region.volume = 1.0;
+      if (articulation.percussionPan >= 0) {
+        region.pan = (static_cast<double>(articulation.percussionPan) - 64.0) / 64.0;
+      }
+      instrument.regions.push_back(region);
+      if (drum) {
+        HubDrumRecord record;
+        record.key = articulation.drumUnityKey >= 0 ? articulation.drumUnityKey : 60;
+        record.sample = sampleIdOf(i);
+        record.relUnityKey = record.key;
+        record.volume = 100;
+        if (articulation.percussionPan >= 0) {
+          record.pan = (static_cast<double>(articulation.percussionPan) - 64.0) / 64.0;
+        }
+        instrument.drumRecords.push_back(record);
+      }
+      score.instruments.push_back(std::move(instrument));
+
+      HubSample sample;
+      sample.id = sampleIdOf(i);
+      if (i < bank->articulationNames.size()) sample.name = bank->articulationNames[i];
+      sample.encoding = articulationSampleEncoding(articulation, profile);
+      sample.sampleRate = articulationSampleRate(articulation, profile);
+      sample.rootKey = articulation.unityKey;
+      sample.tuneCents = articulation.fineTuneCents;
+      const std::uint32_t loopOffset =
+          articulation.spuLoop >= bank->spuDest ? articulation.spuLoop - bank->spuDest : 0;
+      sample.loop.start = loopOffset;
+      sample.loop.end = loopOffset;  // per-row length is not decoded; the report states this
+      score.samples.push_back(std::move(sample));
+      ++projected;
+    }
+  }
+
+  // ---- the S-DSP echo, SNES only ---------------------------------------------------------------
+  if (profile.snes && sequence.snesEcho.present) {
+    HubEchoState echo;
+    echo.enabled = sequence.snesEcho.enabled;
+    echo.delayUnits16Ms = sequence.snesEcho.delay;
+    echo.feedbackSigned = static_cast<int>(static_cast<std::int8_t>(sequence.snesEcho.feedback));
+    echo.volume = static_cast<double>(sequence.snesEcho.volume) / 127.0;
+    for (std::size_t i = 0; i < echo.fir.size(); ++i) {
+      echo.fir[i] = static_cast<int>(static_cast<std::int8_t>(sequence.snesEcho.fir[i]));
+    }
+    echo.routingMask = sequence.snesEcho.routingMask;
+    echo.source = sequence.snesEcho.source;
+    score.echo = echo;
+  }
+
+  // ---- report ---------------------------------------------------------------------------------
+  report.push_back(std::string(profile.label) + " projection: " + std::to_string(score.tracks.size()) +
+                   " track(s), " + std::to_string(notes) + " note(s), " +
+                   std::to_string(score.timing.tempoMap.size()) + " tempo point(s), " +
+                   std::to_string(score.timing.meterMap.size()) + " meter point(s)");
+  if (ties > 0) {
+    report.push_back(std::string(profile.label) + " projection: " + std::to_string(ties) +
+                     " tie(s) are folded into the preceding note's audible length");
+  }
+  report.push_back(std::string(profile.label) +
+                   " projection: the AKAO source has no per-note velocity; every note carries the hub "
+                   "default 1.0");
+  report.push_back(std::string(profile.label) + " projection: " + std::to_string(projected) +
+                   " bank articulation(s) projected as instruments/samples");
+  if (projected > 0) {
+    report.push_back(std::string(profile.label) +
+                     " projection: per-articulation sample lengths are not decoded; each sample's loop end "
+                     "equals its start, so a target must not treat the loop range as known");
+  }
+  if (profile.snes) {
+    report.push_back(score.echo.has_value()
+                         ? std::string("snes projection: the S-DSP echo state is projected in hardware units "
+                                       "(EDL 16 ms, signed EFB, EVOL/127, signed FIR, EON routing)")
+                         : std::string("snes projection: the model carries no S-DSP echo state; echo is null"));
+    if (pitchSlides > 0 || expressionDecays > 0) {
+      report.push_back(std::string("snes projection: NOT projected in this increment (no hub mapping yet, "
+                                   "named rather than silently dropped): ") +
+                       std::to_string(pitchSlides) + " driver pitch-slide trajectory(ies) and " +
+                       std::to_string(expressionDecays) + " driver expression-decay envelope(s)");
+    }
+  }
+  report.push_back(std::string(profile.label) +
+                   " projection: NOT projected in this increment (no hub mapping yet, named rather than "
+                   "silently dropped): control/effect lanes; this document carries " +
+                   std::to_string(controls) + " control event(s), of which " +
+                   std::to_string(pitchEvents) + " pitch/slide, " + std::to_string(vibratoEvents) +
+                   " vibrato/tremolo and " + std::to_string(adsrEvents) + " ADSR");
+  if (!bankAvailable(bank)) {
+    report.push_back(std::string(profile.label) +
+                     " projection: no bank supplied; no instruments or samples projected");
+  }
+  *projectedArticulations = projected;
+  *driverLanesNamed = pitchSlides + expressionDecays;
+  return score;
+}
+
+}  // namespace
+
+PsxProjectionResult projectPsxSequence(const codec::akao::Sequence& sequence,
+                                       const play::AkaoBank* bank,
+                                       const PsxProjectionOptions& options) {
+  PsxProjectionResult result;
+  std::size_t projected = 0;
+  int ignored = 0;
+  result.score = projectCommon(sequence, bank, FamilyProfile{"psx", false}, options.sourceDriver,
+                               options.sourceName, options.sourceContainer, options.decodedAt,
+                               options.nativeAnchor, result.report, &projected, &ignored);
+  return result;
+}
+
+SnesProjectionResult projectSnesSequence(const codec::akao::Sequence& sequence,
+                                         const play::AkaoBank* bank,
+                                         const SnesProjectionOptions& options) {
+  SnesProjectionResult result;
+  std::size_t projected = 0;
+  int ignored = 0;
+  result.score = projectCommon(sequence, bank, FamilyProfile{"snes", true}, options.sourceDriver,
+                               options.sourceName, options.sourceContainer, options.decodedAt,
+                               options.nativeAnchor, result.report, &projected, &ignored);
+  return result;
+}
+
+}  // namespace akseq::hub

@@ -14,6 +14,7 @@
 #ifndef AKSEQ_HUB_HUB_SCORE_H
 #define AKSEQ_HUB_HUB_SCORE_H
 
+#include <array>
 #include <cstdint>
 #include <optional>
 #include <string>
@@ -170,10 +171,26 @@ struct HubFidelityEntry {
   std::string reason;
 };
 
+// THE S-DSP ECHO, when the source is a Super Famicom AKAO driver (docs/154, the model's own SnesEchoState).
+// It is a per-song effect, not a track lane, so it lives on the score. Physical units where the hardware
+// states them: the delay is the EDL 16 ms unit, the feedback is the raw signed 8-bit EFB register (the
+// hardware stores it signed; masking it to 0..127 turned a decaying echo into a growing one), the volume is
+// EVOL 0..127 normalised to 0..1, and the FIR coefficients are the eight signed registers as written.
+struct HubEchoState {
+  bool enabled = false;              // FLG echo-write enable (bit 5 CLEAR means enabled)
+  int delayUnits16Ms = 0;            // EDL, 0..15
+  int feedbackSigned = 0;            // EFB, raw signed 8-bit
+  double volume = 0.0;               // EVOL 0..127 -> 0..1
+  std::array<int, 8> fir{};
+  std::uint8_t routingMask = 0;      // EON: bit v = voice v sends to the echo
+  std::string source;                // diagnostic provenance, never invented for a source that has none
+};
+
 struct HubScore {
   int schemaVersion = kHubSchemaVersion;
   HubProvenance provenance;
   HubTiming timing;
+  std::optional<HubEchoState> echo;  // null when the source has no S-DSP echo (every PlayStation source)
   std::vector<HubTrack> tracks;
   std::vector<HubInstrument> instruments;
   std::vector<HubSample> samples;
