@@ -284,3 +284,25 @@ now implemented end to end:
   `tests/midi_import.cpp` now pins default-off, detected delay 96 ticks written to `0xB4` raw[0]/raw[1]/raw[2],
   zero and custom delays, depth events following CC 1, and ffx refusing the native form;
   `tests/midi_analyze.cpp` pins the detected delay/depth/ramp in the analysis and the report line.
+### 153.11b M3a landing — driver pitch slides, RPN 1/2 tuning
+
+- `midi_pitch.{h,cpp}` — a shared gesture detector: a pitch-bend run is a SLIDE when the gaps are <= 48
+  ticks, the direction does not reverse, it spans at least `minSlideTicks` and is at least
+  `minSlideSemitones` tall; everything else stays an instant bend. A wobble followed by a slide does not
+  swallow the slide (a non-qualifying run releases one point at a time).
+- Analysis: `pitchSlideCount` per channel and a report line, so the modal's Pitch-slides row is offered only
+  when the file actually has a gesture.
+- Conversion: with "Use driver pitch slide" and a target whose capability row has a pitch slide (ff7/8/9
+  native, SNES translated), each gesture becomes ONE length-carrying `0xA4` (length = gesture ticks, clamped
+  to the 255-tick operand and counted when clamped; step = whole semitones) plus the `0xD8` residual; every
+  other bend keeps the instant step form. The per-track emitted state is updated so the next note-on's reset
+  still returns to zero. Targets without the command (ffx) keep instant steps and say so in `applied`.
+- Tuning: RPN 2 (coarse) and RPN 1 (fine) are written as `0xC0` Transpose + `0xD8` residual (the
+  9.375-cent grid) on every track the channel owns, and a track born after the change inherits the tuning.
+- Modal: a Pitch-slides row (instant steps / driver slide), disabled with the reason when no gesture was
+  detected or the target has no command; Recommended selects the driver slide where supported, Match current
+  behaviour keeps instant steps.
+- Tests: `tests/midi_pitch.cpp` (slide, downward slide, too-short, flat, gap, wobble-then-slide, caller
+  thresholds); `tests/midi_import.cpp` pins the default per-event instant steps, the single 96-tick/12-
+  semitone `0xA4`, the ffx fallback with its applied line, and the RPN 1/2 `0xC0`+`0xD8` output;
+  `tests/midi_analyze.cpp` pins the detected slide gesture (and its bend census updated for the new corpus).

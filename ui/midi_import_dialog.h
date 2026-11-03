@@ -77,6 +77,10 @@ class MidiImportDialog : public QDialog {
   int detectedVibratoDelay_ = 0;
   bool vibratoDetected_ = false;
   bool vibratoNativeAvailable_ = false;
+  // Pitch-bend slides (docs/153 §153.3): instant steps (the old behaviour) or one length-carrying 0xA4.
+  QComboBox* pitch_ = nullptr;
+  bool pitchSlideDetected_ = false;
+  bool pitchSlideAvailable_ = false;
   QLabel* budget_ = nullptr;
   QPlainTextEdit* detected_ = nullptr;
 };

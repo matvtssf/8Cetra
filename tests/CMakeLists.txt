@@ -286,6 +286,11 @@ add_executable(midi_modulation midi_modulation.cpp)
 target_link_libraries(midi_modulation PRIVATE akseq_core)
 target_compile_options(midi_modulation PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
 add_test(NAME midi_modulation COMMAND midi_modulation)
+# THE MIDI PITCH GESTURE DETECTOR (docs/153 §153.3, midi_pitch.h): slides vs instant bends. Fixture-free.
+add_executable(midi_pitch midi_pitch.cpp)
+target_link_libraries(midi_pitch PRIVATE akseq_core)
+target_compile_options(midi_pitch PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
+add_test(NAME midi_pitch COMMAND midi_pitch)
 
 # DIAGNOSTIC ONLY, not registered with CTest: instruments the counted-loop expansion in the Player
 # constructor on one real song. It exists because the expansion is the only code that knows which

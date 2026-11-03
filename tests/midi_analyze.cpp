@@ -231,6 +231,12 @@ std::vector<std::uint8_t> buildCorpus() {
   melody.cc(40, 0, 64, 127);  // sustain down
   melody.channelPressure(50, 0, 64);
   melody.polyPressure(52, 0, 60, 80);
+  // A pitch slide: four rising bend points over 36 ticks while the second note sounds. With the channel's
+  // 12-semitone range this is ~496 cents, a real gesture (docs/153 §153.3).
+  melody.bend(60, 0, 13000);
+  melody.bend(72, 0, 14500);
+  melody.bend(84, 0, 15500);
+  melody.bend(96, 0, 16383);
   melody.noteOff(96, 0, 64);
 
   TrackBuilder drums;
@@ -288,7 +294,8 @@ void testCalibration() {
             std::to_string(melody->nrpnVibratoDepth));
   check(melody->modulationEvents == 4, "four CC1 events counted");
   check(melody->sustainEvents == 1, "the pedal press is counted");
-  check(melody->bendEvents == 2 && melody->bendMax == 12000, "bend gestures are summarised");
+  check(melody->bendEvents == 6 && melody->bendMax == 16383,
+        "bend gestures are summarised (6 bends, maximum wheel value 16383)");
   check(melody->channelPressureEvents == 1, "channel pressure counted");
   check(melody->polyPressureEvents == 1, "poly pressure counted");
   // CC 1 modulation shape (docs/153 §153.3): the corpus turns modulation on 10 ticks after the note, with
@@ -303,6 +310,9 @@ void testCalibration() {
             std::to_string(melody->vibratoDepthCents));
   check(melody->vibratoRateHz == 0.0, "a depth ramp is not claimed to be an LFO");
   check(melody->vibratoRampCount >= 1, "the rising stream is counted as a depth ramp");
+  check(melody->pitchSlideCount == 1,
+        "the rising bend run is reported as one pitch-slide gesture, got " +
+            std::to_string(melody->pitchSlideCount));
   // The report must say the values came from the FILE, not from the GM defaults it replaced.
   bool calibrationLine = false;
   for (const std::string& line : analysis.lines) {

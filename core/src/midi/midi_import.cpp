@@ -7,6 +7,7 @@
 #include "akseq/config/target_effects.h"
 #include "akseq/midi/midi_calibration.h"
 #include "akseq/midi/midi_modulation.h"
+#include "akseq/midi/midi_pitch.h"
 
 #include "midi_smf.h"
 
@@ -503,6 +504,10 @@ struct ChannelState {
   int modulationDepthCents = 50;
   int dataMsb = 0;
   int dataLsb = 0;
+  // RPN 1/2 channel tuning (docs/153 §153.4): written as 0xC0 transpose plus the 0xD8 residual.
+  int fineTuneCents = 0;
+  int coarseTuneSemitones = 0;
+  bool tuningUsed = false;
   bool receivedLevel[128] = {};
   int levelValue[128] = {};      // the last value each CC carried; the track-birth stamp reads this
 };
@@ -528,6 +533,10 @@ struct ImportStats {
   int fades = 0;
   int pcEvents = 0;
   int aftertouch = 0;
+  int slidesEmitted = 0;
+  int slideEventsFolded = 0;
+  int slidesClamped = 0;
+  int tuningEvents = 0;
 };
 
 }  // namespace
@@ -648,7 +657,38 @@ bool importMidiFile(const std::string& path, const config::InstrumentModel& mode
     if (ch.receivedLevel[7]) setLevelAt(track, tick, 0xA3, ch.levelValue[7]);
     if (ch.receivedLevel[11]) setLevelAt(track, tick, 0xA8, ch.levelValue[11]);
     if (ch.receivedLevel[10]) setLevelAt(track, tick, 0xAA, ch.levelValue[10]);
+    if (ch.tuningUsed) {
+      // A track born after an RPN 1/2 change plays in the channel's tuning.
+      trackEvents[static_cast<std::size_t>(track)].push_back(
+          makeControl(tick, 0xC0, "Transpose",
+                      {static_cast<std::uint8_t>(static_cast<std::int8_t>(ch.coarseTuneSemitones))},
+                      ch.coarseTuneSemitones));
+      const int residual = std::clamp(
+          static_cast<int>(std::lround(ch.fineTuneCents / 9.375)), -128, 127);
+      trackEvents[static_cast<std::size_t>(track)].push_back(makeControl(
+          tick, 0xD8, "Tuning",
+          {static_cast<std::uint8_t>(static_cast<std::int8_t>(residual))}, residual));
+    }
     return track;
+  };
+
+  // RPN 1/2 tuning -> 0xC0 Transpose (whole semitones) + 0xD8 residual (the 9.375-cent grid), emitted on
+  // every track currently owned by the channel (docs/153 §153.4). A track born later inherits it above.
+  auto emitChannelTuning = [&](ChannelState& ch, std::int32_t tick) {
+    const int residual = std::clamp(
+        static_cast<int>(std::lround(static_cast<double>(ch.fineTuneCents) / 9.375)), -128, 127);
+    for (const int track : ch.tracks) {
+      auto& events = trackEvents[static_cast<std::size_t>(track)];
+      events.push_back(makeControl(
+          tick, 0xC0, "Transpose",
+          {static_cast<std::uint8_t>(static_cast<std::int8_t>(ch.coarseTuneSemitones))},
+          ch.coarseTuneSemitones));
+      events.push_back(makeControl(tick, 0xD8, "Tuning",
+                                   {static_cast<std::uint8_t>(static_cast<std::int8_t>(residual))},
+                                   residual));
+    }
+    ch.tuningUsed = true;
+    ++stats.tuningEvents;
   };
 
   auto resolveProgram = [&](ChannelState& ch, int patch) {
@@ -664,8 +704,120 @@ bool importMidiFile(const std::string& path, const config::InstrumentModel& mode
     return patch;
   };
 
+  // ---- pitch gestures, pre-computed so the walk can fold a slide into one 0xA4 (docs/153 §153.3) ------
+  //
+  // The pre-pass reproduces only the RPN 0 state, because a gesture's HEIGHT depends on the channel's bend
+  // range and that can be set before the music. The walk below already does this for emission; this pass
+  // exists so a variable-length 0xA4 can be written at the gesture's first event.
+  struct ChannelBendPrep {
+    std::vector<MidiBendPoint> points;
+    std::vector<std::size_t> eventIndexes;
+    std::vector<MidiPitchGesture> gestures;
+    std::map<std::size_t, std::size_t> gestureOfEvent;
+  };
+  std::array<ChannelBendPrep, 16> bendPrep;
+  {
+    std::array<int, 16> rpnMsb{};
+    std::array<int, 16> rpnLsb{};
+    std::array<int, 16> rpnValue{};
+    std::array<int, 16> bendCoarse{};
+    std::array<int, 16> bendFine{};
+    for (int i = 0; i < 16; ++i) {
+      rpnMsb[i] = -1;
+      rpnLsb[i] = -1;
+      rpnValue[i] = -1;
+    }
+    for (std::size_t eventIndex = 0; eventIndex < parsed.events.size(); ++eventIndex) {
+      const RawEvent& event = parsed.events[eventIndex];
+      const std::size_t channel = static_cast<std::size_t>(event.ch);
+      if (event.kind == EvKind::Control) {
+        switch (event.a) {
+          case 100:
+            rpnLsb[channel] = event.b;
+            rpnValue[channel] = rpnMsb[channel] >= 0 ? (rpnMsb[channel] << 7) | rpnLsb[channel] : -1;
+            if (rpnValue[channel] == ((0x7F << 7) | 0x7F)) rpnValue[channel] = -1;
+            break;
+          case 101:
+            rpnMsb[channel] = event.b;
+            rpnValue[channel] = rpnLsb[channel] >= 0 ? (rpnMsb[channel] << 7) | rpnLsb[channel] : -1;
+            if (rpnValue[channel] == ((0x7F << 7) | 0x7F)) rpnValue[channel] = -1;
+            break;
+          case 6:
+            if (rpnValue[channel] == 0) bendCoarse[channel] = event.b;
+            break;
+          case 38:
+            if (rpnValue[channel] == 0) bendFine[channel] = event.b;
+            break;
+          default:
+            break;
+        }
+      } else if (event.kind == EvKind::Bend) {
+        const int bendValue = static_cast<int>(event.a) | (static_cast<int>(event.b) << 7);
+        const double semitones = std::clamp(
+            static_cast<double>(bendCoarse[channel]) + static_cast<double>(bendFine[channel]) / 100.0,
+            0.0, 24.0);
+        const double cents = (static_cast<double>(bendValue) - 8192.0) / 8192.0 * semitones * 100.0;
+        bendPrep[channel].points.push_back(MidiBendPoint{event.tick, cents});
+        bendPrep[channel].eventIndexes.push_back(eventIndex);
+      }
+    }
+    for (ChannelBendPrep& prep : bendPrep) {
+      prep.gestures = detectPitchGestures(prep.points, options.choices.pitch.minSlideTicks,
+                                          options.choices.pitch.minSlideSemitones);
+      for (std::size_t gestureIndex = 0; gestureIndex < prep.gestures.size(); ++gestureIndex) {
+        for (std::size_t point = prep.gestures[gestureIndex].firstPoint;
+             point <= prep.gestures[gestureIndex].lastPoint; ++point) {
+          prep.gestureOfEvent[prep.eventIndexes[point]] = gestureIndex;
+        }
+      }
+    }
+  }
+  const config::TargetEffectCapabilities* targetCaps = config::targetEffectCapabilities(target);
+  const bool canNativeSlide =
+      options.choices.pitch.how == MidiEffectChoice::Native && targetCaps != nullptr &&
+      config::supportsNative(*targetCaps, config::MidiEffectFamily::PitchSlide);
+  // ONE length-carrying 0xA4 for the whole gesture, plus the 0xD8 residual, instead of one instant step per
+  // bend event. The per-track emitted state is updated so the next note-on's reset still returns to zero.
+  auto emitNativeSlide = [&](ChannelState& ch, const MidiPitchGesture& gesture) {
+    if (ch.sounding.empty()) return;  // nothing is sounding: the final wheel state is re-emitted at the next note
+    const int step = std::clamp(
+        static_cast<int>(std::lround(gesture.totalCents / 100.0)), -127, 127);
+    const double residual = gesture.totalCents - static_cast<double>(step) * 100.0;
+    const int raw = std::clamp(static_cast<int>(std::lround(residual / 9.375)), -128, 127);
+    int length = std::clamp(static_cast<int>(gesture.endTick - gesture.startTick), 1, 255);
+    if (gesture.endTick - gesture.startTick > 255) ++stats.slidesClamped;
+    for (const SoundingNote& note : ch.sounding) {
+      if (note.sustained) continue;
+      auto& events = trackEvents[static_cast<std::size_t>(note.track)];
+      Event slide;
+      slide.tick = gesture.startTick;
+      slide.opcode = 0xA4;
+      slide.category = Category::Control;
+      slide.mnemonic = "PitchSlide";
+      slide.operandBytes = 2;
+      slide.raw[0] = static_cast<std::uint8_t>(length);
+      slide.raw[1] = static_cast<std::uint8_t>(static_cast<std::int8_t>(step));
+      slide.operand = length;
+      events.push_back(slide);
+      Event tuning;
+      tuning.tick = gesture.startTick;
+      tuning.opcode = 0xD8;
+      tuning.category = Category::Control;
+      tuning.mnemonic = "Tuning";
+      tuning.operandBytes = 1;
+      tuning.raw[0] = static_cast<std::uint8_t>(static_cast<std::int8_t>(raw));
+      tuning.operand = raw;
+      events.push_back(tuning);
+      lastBendStep[static_cast<std::size_t>(note.track)] = step;
+      lastBendRaw[static_cast<std::size_t>(note.track)] = raw;
+    }
+    ++stats.slidesEmitted;
+    stats.slideEventsFolded += gesture.eventCount - 1;
+  };
+
   // ---- the walk ---------------------------------------------------------------------------
-  for (const RawEvent& raw : parsed.events) {
+  for (std::size_t rawIndex = 0; rawIndex < parsed.events.size(); ++rawIndex) {
+    const RawEvent& raw = parsed.events[rawIndex];
     ChannelState& ch = channels[static_cast<std::size_t>(raw.ch)];
 
     switch (raw.kind) {
@@ -719,6 +871,14 @@ bool importMidiFile(const std::string& path, const config::InstrumentModel& mode
             } else if (ch.rpnValue == 5) {
               ch.modulationDepthCents =
                   std::clamp(ch.dataMsb * 100 + ch.dataLsb, 0, 1200);  // RPN 5: st then cents
+            } else if (ch.rpnValue == 1) {
+              const int value14 = (ch.dataMsb << 7) | ch.dataLsb;
+              ch.fineTuneCents = std::clamp((value14 - 8192) * 100 / 8192, -100, 100);
+              emitChannelTuning(ch, raw.tick);
+            } else if (ch.rpnValue == 2) {
+              const int value14 = (ch.dataMsb << 7) | ch.dataLsb;
+              ch.coarseTuneSemitones = (value14 - 8192) / 128;
+              emitChannelTuning(ch, raw.tick);
             }
             break;
           case 38:
@@ -732,6 +892,14 @@ bool importMidiFile(const std::string& path, const config::InstrumentModel& mode
             } else if (ch.rpnValue == 5) {
               ch.modulationDepthCents =
                   std::clamp(ch.dataMsb * 100 + ch.dataLsb, 0, 1200);
+            } else if (ch.rpnValue == 1) {
+              const int value14 = (ch.dataMsb << 7) | ch.dataLsb;
+              ch.fineTuneCents = std::clamp((value14 - 8192) * 100 / 8192, -100, 100);
+              emitChannelTuning(ch, raw.tick);
+            } else if (ch.rpnValue == 2) {
+              const int value14 = (ch.dataMsb << 7) | ch.dataLsb;
+              ch.coarseTuneSemitones = (value14 - 8192) / 128;
+              emitChannelTuning(ch, raw.tick);
             }
             break;
           case 100:
@@ -816,6 +984,20 @@ bool importMidiFile(const std::string& path, const config::InstrumentModel& mode
 
       case EvKind::Bend: {
         ch.bendValue = static_cast<int>(raw.a) | (static_cast<int>(raw.b) << 7);
+        // Native slide mode: a bend event that belongs to a detected gesture contributes ONE length-carrying
+        // 0xA4 at the gesture's first event; the rest of the gesture is represented by that ramp (docs/153
+        // §153.3). A bend outside any gesture keeps the instant step form.
+        if (canNativeSlide) {
+          ChannelBendPrep& prep = bendPrep[static_cast<std::size_t>(raw.ch)];
+          const auto mapped = prep.gestureOfEvent.find(rawIndex);
+          if (mapped != prep.gestureOfEvent.end()) {
+            const MidiPitchGesture& gesture = prep.gestures[mapped->second];
+            if (rawIndex == prep.eventIndexes[gesture.firstPoint]) {
+              emitNativeSlide(ch, gesture);
+            }
+            break;
+          }
+        }
         const double cents =
             (static_cast<double>(ch.bendValue) - 8192.0) / 8192.0 * ch.bendSemitones * 100.0;
         if (std::abs(cents) < kBendSkipCents) {
@@ -1355,6 +1537,16 @@ bool importMidiFile(const std::string& path, const config::InstrumentModel& mode
          << " program change(s) resolved from the instrument definitions' GM settings";
     out.report.push_back(line.str());
   }
+  if (stats.slidesEmitted > 0 || stats.slidesClamped > 0) {
+    std::ostringstream line;
+    line << "pitch slide: " << stats.slidesEmitted
+         << " gesture(s) written as one length-carrying 0xA4, " << stats.slideEventsFolded
+         << " bend event(s) folded, " << stats.bendsCarried << " instant bend step(s)";
+    if (stats.slidesClamped > 0) {
+      line << "; " << stats.slidesClamped << " gesture(s) longer than the 255-tick operand were clamped";
+    }
+    out.report.push_back(line.str());
+  }
 
   // ---- what the chosen policies actually did (docs/153 §153.2) ------------------------------
   // The modal shows these next to the report so a user can tell "the import did what I chose" from "the
@@ -1374,10 +1566,21 @@ bool importMidiFile(const std::string& path, const config::InstrumentModel& mode
                              ? "off (no C2/EA pair; CC 91 dropped)"
                              : "from the file / target default depth"));
   out.applied.push_back("markers: " + std::to_string(markersKept) + " kept");
-  if (options.choices.pitch.how != MidiEffectChoice::Baked) {
+  if (canNativeSlide) {
+    out.applied.push_back("pitch: " + std::to_string(stats.slidesEmitted) +
+                          " slide gesture(s) as one 0xA4 each, " +
+                          std::to_string(stats.bendsCarried) + " instant bend step(s)");
+  } else if (options.choices.pitch.how == MidiEffectChoice::Native) {
     out.applied.push_back(
-        "pitch: driver-slide mapping was selected but this build still writes instant gestures "
-        "(the slide converter lands in a later increment); nothing was silently changed");
+        "pitch: driver slide requested but this target has no pitch-slide command; instant bend steps "
+        "written instead");
+  } else {
+    out.applied.push_back("pitch: instant bend steps (one 0xA4 + 0xD8 per gesture)");
+  }
+  if (stats.tuningEvents > 0) {
+    out.report.push_back("tuning: " + std::to_string(stats.tuningEvents) +
+                         " RPN 1/2 change(s) written as 0xC0 transpose + 0xD8 residual");
+    out.applied.push_back("tuning: channel tuning from RPN 1/2 applied to every track of the channel");
   }
 
   return true;

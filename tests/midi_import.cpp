@@ -638,6 +638,136 @@ void testVibratoMapping() {
   fs::remove(kTmp);
 }
 
+void testPitchSlideMapping() {
+  using namespace akseq::codec::akao;
+  Fixture fix;
+  TrackBuilder t;
+  // The file declares a 12-semitone bend range (RPN 0), then slides the wheel full up over four steps.
+  t.cc(0, 0, 101, 0);
+  t.cc(0, 0, 100, 0);
+  t.cc(0, 0, 6, 12);
+  t.cc(0, 0, 38, 0);
+  t.pc(0, 0, 0);
+  t.noteOn(0, 0, 60, 100);
+  const std::uint16_t wheel[] = {8192, 10240, 12288, 14336, 16383};
+  for (int i = 0; i < 5; ++i) t.bend(static_cast<std::uint32_t>(24 + i * 24), 0, wheel[i]);
+  t.noteOff(240, 0, 60);
+  const std::vector<std::uint8_t> bytes = assemble(0, 48, {finish(t)});
+  check(writeBytes(kTmp, bytes), "pitch: temp file written");
+
+  auto collect = [](const akseq::codec::akao::Sequence& seq, std::uint8_t opcode) {
+    std::vector<const akseq::codec::akao::Event*> found;
+    for (const auto& track : seq.tracks) {
+      for (const auto& e : track.events) {
+        if (e.opcode == opcode) found.push_back(&e);
+      }
+    }
+    return found;
+  };
+
+  // 1. Default (Match current behaviour): every bend is an instant 0xA4 + 0xD8 step.
+  {
+    akseq::midi::MidiImportResult result;
+    akseq::midi::MidiImportOptions options;
+    options.targetDriverId = "ff7";
+    check(akseq::midi::importMidiFile(kTmp, fix.model, options, result), "pitch: default runs");
+    const auto slides = collect(result.sequence, 0xA4);
+    check(slides.size() == 4, "pitch: the default writes one instant step per moving bend, got " +
+                                  std::to_string(slides.size()));
+    bool instant = true;
+    for (const auto* slide : slides) {
+      if (slide->raw[0] != 1) instant = false;
+    }
+    check(instant, "pitch: every default step has the instant length 1");
+  }
+
+  // 2. ff7 + driver slide: ONE length-carrying 0xA4 for the whole gesture, with the 12-semitone step.
+  {
+    akseq::midi::MidiImportResult result;
+    akseq::midi::MidiImportOptions options;
+    options.targetDriverId = "ff7";
+    options.choices.pitch.how = akseq::midi::MidiEffectChoice::Native;
+    check(akseq::midi::importMidiFile(kTmp, fix.model, options, result), "pitch: native slide runs");
+    const auto slides = collect(result.sequence, 0xA4);
+    check(slides.size() == 1, "pitch: the gesture is written as one 0xA4, got " +
+                                  std::to_string(slides.size()));
+    if (!slides.empty()) {
+      check(slides[0]->raw[0] == 96, "pitch: the slide carries its 96-tick length, got " +
+                                         std::to_string(slides[0]->raw[0]));
+      check(slides[0]->raw[1] == 12, "pitch: and its 12-semitone step");
+    }
+    check(!collect(result.sequence, 0xD8).empty(), "pitch: the residual tuning is written");
+    bool applied = false;
+    for (const std::string& line : result.applied) {
+      if (line.find("pitch: 1 slide gesture") != std::string::npos) applied = true;
+    }
+    check(applied, "pitch: the applied line says the slide was folded");
+  }
+
+  // 3. A target without a pitch-slide command falls back to instant steps and says so.
+  {
+    akseq::midi::MidiImportResult result;
+    akseq::midi::MidiImportOptions options;
+    options.targetDriverId = "ffx";
+    options.choices.pitch.how = akseq::midi::MidiEffectChoice::Native;
+    check(akseq::midi::importMidiFile(kTmp, fix.model, options, result), "pitch: ffx runs");
+    check(collect(result.sequence, 0xA4).size() == 4,
+          "pitch: ffx keeps the per-event instant steps");
+    bool saysSo = false;
+    for (const std::string& line : result.applied) {
+      if (line.find("no pitch-slide command") != std::string::npos) saysSo = true;
+    }
+    check(saysSo, "pitch: the applied line names the target's missing command");
+  }
+
+  fs::remove(kTmp);
+}
+
+void testTuningMapping() {
+  using namespace akseq::codec::akao;
+  Fixture fix;
+  TrackBuilder t;
+  // RPN 2 coarse tuning = +1 semitone, RPN 1 fine tuning = +50 cents, both before the note.
+  t.cc(0, 0, 101, 0);
+  t.cc(0, 0, 100, 2);
+  t.cc(0, 0, 6, 65);
+  t.cc(0, 0, 38, 0);
+  t.cc(0, 0, 101, 0);
+  t.cc(0, 0, 100, 1);
+  t.cc(0, 0, 6, 96);
+  t.cc(0, 0, 38, 0);
+  t.pc(0, 0, 0);
+  t.noteOn(0, 0, 60, 100);
+  t.noteOff(48, 0, 60);
+  const std::vector<std::uint8_t> bytes = assemble(0, 48, {finish(t)});
+  check(writeBytes(kTmp, bytes), "tuning: temp file written");
+
+  akseq::midi::MidiImportResult result;
+  akseq::midi::MidiImportOptions options;
+  options.targetDriverId = "ff7";
+  check(akseq::midi::importMidiFile(kTmp, fix.model, options, result), "tuning: import runs");
+
+  bool transpose = false;
+  bool residual = false;
+  int tuningEvents = 0;
+  for (const auto& track : result.sequence.tracks) {
+    for (const auto& e : track.events) {
+      if (e.opcode == 0xC0 && e.operand == 1) transpose = true;
+      if (e.opcode == 0xD8 && e.operand == 5) residual = true;  // 50 cents / 9.375 = 5.33 -> 5
+      if (e.opcode == 0xC0 || e.opcode == 0xD8) ++tuningEvents;
+    }
+  }
+  check(transpose, "tuning: RPN 2 +1 semitone is written as 0xC0 transpose 1");
+  check(residual, "tuning: RPN 1 +50 cents is written as the 0xD8 residual 5");
+  check(tuningEvents >= 2, "tuning: both halves of the tuning reached the track");
+  bool saysSo = false;
+  for (const std::string& line : result.applied) {
+    if (line.find("tuning: channel tuning") != std::string::npos) saysSo = true;
+  }
+  check(saysSo, "tuning: the applied line names the tuning conversion");
+  fs::remove(kTmp);
+}
+
 void testChoicesWired() {
   using namespace akseq::codec::akao;
   Fixture fix;
@@ -731,6 +861,8 @@ int main() {
     testOldApiShim();
     testChoicesWired();
     testVibratoMapping();
+    testPitchSlideMapping();
+    testTuningMapping();
   } catch (const std::exception& e) {
     std::printf("THREW std::exception: %s\n", e.what());
     return 2;

@@ -15,6 +15,7 @@
 #include "akseq/config/target_effects.h"
 
 #include "akseq/midi/midi_modulation.h"
+#include "akseq/midi/midi_pitch.h"
 
 #include "midi_smf.h"
 
@@ -86,6 +87,8 @@ struct ChannelState {
   // Completed sounding spans and the CC 1 stream, for the modulation detector (docs/153 §153.3).
   std::vector<MidiNoteSpan> spans;
   std::vector<MidiCcPoint> cc1;
+  // The pitch-bend stream, for the slide-gesture detector (docs/153 §153.3).
+  std::vector<MidiBendPoint> bends;
   int programChanges = 0;
   int bankMsb = 0;
   int bankLsb = 0;
@@ -241,6 +244,9 @@ bool analyzeMidiFile(const std::string& path, const config::InstrumentModel& mod
         state.bendLast = static_cast<int>(event.a) | (static_cast<int>(event.b) << 7);
         state.bendMin = std::min(state.bendMin, state.bendLast);
         state.bendMax = std::max(state.bendMax, state.bendLast);
+        state.bends.push_back(MidiBendPoint{
+            event.tick,
+            (static_cast<double>(state.bendLast) - 8192.0) / 8192.0 * state.bendSemitones * 100.0});
         break;
       case EvKind::ChannelPressure:
         ++state.channelPressureEvents;
@@ -350,6 +356,9 @@ bool analyzeMidiFile(const std::string& path, const config::InstrumentModel& mod
       channel.vibratoDepthCents = detection.depthCents;
       channel.vibratoRampCount = detection.rampCount;
     }
+    // Pitch slide gestures (docs/153 §153.3), with the detector's default thresholds.
+    channel.pitchSlideCount = static_cast<int>(
+        detectPitchGestures(state.bends, 2, 1).size());
     for (int cc = 0; cc < 128; ++cc) channel.ccCounts[cc] = state.ccCounts[cc];
     if (state.program >= 0) {
       // Resolve through the instrument definitions' GM settings, the same law the importer uses (§153.3).
@@ -566,6 +575,13 @@ bool analyzeMidiFile(const std::string& path, const config::InstrumentModel& mod
     }
     line << ", depth " << static_cast<int>(std::lround(channel.vibratoDepthCents)) << " cents";
     if (channel.vibratoRampCount > 0) line << ", " << channel.vibratoRampCount << " ramp(s)";
+    out.lines.push_back(line.str());
+  }
+  for (const MidiChannelAnalysis& channel : out.channels) {
+    if (channel.pitchSlideCount <= 0) continue;
+    std::ostringstream line;
+    line << "channel " << channel.channel << ": " << channel.pitchSlideCount
+         << " pitch slide gesture(s) detected";
     out.lines.push_back(line.str());
   }
   for (const MidiChannelAnalysis& channel : out.channels) {

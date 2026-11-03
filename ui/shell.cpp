@@ -10044,6 +10044,8 @@ std::vector<std::string> MainWindow::uiStringsReport() const {
   "midiimport.vibrato.none", "midiimport.vibrato.unavailable", "midiimport.vibrato.delay",
   "midiimport.vibrato.delay.detected", "midiimport.vibrato.delay.zero",
   "midiimport.vibrato.delay.custom", "midiimport.vibrato.depthFollows",
+  "midiimport.pitch", "midiimport.pitch.instant", "midiimport.pitch.slide",
+  "midiimport.pitch.none", "midiimport.pitch.unavailable",
   };
   const std::size_t total = sizeof(keys) / sizeof(keys[0]);
   int failed = 0;

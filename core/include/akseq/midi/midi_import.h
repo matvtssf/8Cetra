@@ -183,6 +183,9 @@ struct MidiChannelAnalysis {
   double vibratoRateHz = 0.0;
   double vibratoDepthCents = 0.0;
   int vibratoRampCount = 0;
+  // Pitch-bend gestures the detector found in this channel's bend stream: the modal offers the driver's
+  // own pitch slide only when at least one exists (docs/153 §153.3).
+  int pitchSlideCount = 0;
   int ccCounts[128] = {};     // how many times each controller appears on this channel
 };
 

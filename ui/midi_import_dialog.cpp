@@ -194,12 +194,18 @@ MidiImportDialog::MidiImportDialog(const Theme& theme, akseq::midi::MidiAnalysis
       detectedVibratoDelay_ = channel.vibratoDelayTicks;
     }
   }
+  for (const akseq::midi::MidiChannelAnalysis& channel : analysis_.channels) {
+    if (channel.pitchSlideCount > 0) pitchSlideDetected_ = true;
+  }
   {
     const akseq::config::TargetEffectCapabilities* capabilities =
         akseq::config::targetEffectCapabilities(targetDriverId_);
     vibratoNativeAvailable_ =
         capabilities != nullptr &&
         akseq::config::supportsNative(*capabilities, akseq::config::MidiEffectFamily::Vibrato);
+    pitchSlideAvailable_ =
+        capabilities != nullptr &&
+        akseq::config::supportsNative(*capabilities, akseq::config::MidiEffectFamily::PitchSlide);
   }
 
   auto* vibratoRow = new QHBoxLayout();
@@ -264,6 +270,30 @@ MidiImportDialog::MidiImportDialog(const Theme& theme, akseq::midi::MidiAnalysis
           [enableVibratoDetails](int) { enableVibratoDetails(); });
   connect(vibratoDelay_, QOverload<int>::of(&QComboBox::currentIndexChanged), this,
           [enableVibratoDetails](int) { enableVibratoDetails(); });
+
+  // ---- pitch slides (docs/153 §153.3) ---------------------------------------------------------
+  // Same rule as vibrato: offered only when the file has a detected slide gesture and the target has a
+  // pitch-slide command of its own.
+  auto* pitchRow = new QHBoxLayout();
+  pitchRow->setContentsMargins(0, 0, 0, 0);
+  pitchRow->setSpacing(metrics::kPadSmall);
+  auto* pitchLabel = new QLabel(locText("midiimport.pitch"), this);
+  pitchLabel->setObjectName(QStringLiteral("formLabel"));
+  pitch_ = new QComboBox(this);
+  pitch_->setObjectName(QStringLiteral("midiImportPitch"));
+  pitch_->addItem(locText("midiimport.pitch.instant"));
+  pitch_->addItem(locText("midiimport.pitch.slide"));
+  if (!pitchSlideDetected_) {
+    pitch_->setEnabled(false);
+    pitch_->setToolTip(locText("midiimport.pitch.none"));
+  } else if (!pitchSlideAvailable_) {
+    pitch_->setEnabled(false);
+    pitch_->setToolTip(locText("midiimport.pitch.unavailable"));
+  }
+  pitchRow->addWidget(pitchLabel);
+  pitchRow->addWidget(pitch_);
+  pitchRow->addStretch(1);
+  column->addLayout(pitchRow);
 
   auto* calibrationNote = new QLabel(locText("midiimport.calibration.defaults"), this);
   calibrationNote->setWordWrap(true);
@@ -337,6 +367,9 @@ void MidiImportDialog::applyPreset(int presetIndex) {
   if (levels_ != nullptr) levels_->setCurrentIndex(0);  // ramp detector in both presets
   if (reverb_ != nullptr) reverb_->setCurrentIndex(0);   // from the file in both presets
   if (markers_ != nullptr) markers_->setChecked(recommended);
+  if (pitch_ != nullptr) {
+    pitch_->setCurrentIndex(recommended && pitchSlideDetected_ && pitchSlideAvailable_ ? 1 : 0);
+  }
   if (vibrato_ != nullptr) {
     if (vibratoDetected_ && vibratoNativeAvailable_) {
       vibrato_->setCurrentIndex(recommended ? 1 : 0);
@@ -366,6 +399,11 @@ void MidiImportDialog::readControlsIntoChoices() {
                         ? akseq::midi::MidiEffectChoice::Off
                         : akseq::midi::MidiEffectChoice::Native;
   choices_.importMarkers = markers_ != nullptr && markers_->isChecked();
+  if (pitch_ != nullptr) {
+    choices_.pitch.how = pitch_->isEnabled() && pitch_->currentIndex() == 1
+                             ? akseq::midi::MidiEffectChoice::Native
+                             : akseq::midi::MidiEffectChoice::Baked;
+  }
   if (vibrato_ != nullptr) {
     choices_.vibrato.how = vibrato_->isEnabled() && vibrato_->currentIndex() == 1
                                ? akseq::midi::MidiEffectChoice::Native
@@ -393,7 +431,7 @@ void MidiImportDialog::readControlsIntoChoices() {
 
 QString MidiImportDialog::summary() const {
   return QStringLiteral("midiimport: target=%1 preset=%2 levels=%3 reverb=%4 markers=%5 vibrato=%6 "
-                        "delay=%7 peak=%8")
+                        "delay=%7 pitch=%8 peak=%9")
       .arg(fromId(targetDriverId_))
       .arg(preset_ != nullptr ? preset_->currentText() : QString())
       .arg(levels_ != nullptr ? levels_->currentText() : QString())
@@ -402,6 +440,7 @@ QString MidiImportDialog::summary() const {
                                                         : QStringLiteral("drop"))
       .arg(vibrato_ != nullptr ? vibrato_->currentText() : QString())
       .arg(vibratoDelay_ != nullptr ? vibratoDelay_->currentText() : QString())
+      .arg(pitch_ != nullptr ? pitch_->currentText() : QString())
       .arg(analysis_.peakNotes);
 }
 

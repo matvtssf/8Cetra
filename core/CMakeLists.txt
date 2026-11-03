@@ -109,6 +109,10 @@ set(AKSEQ_CORE_SOURCES
   # the channel's note spans into delay/constant/ramp/rate/depth facts. Shared by the analysis report and
   # the converter so what the modal shows and what is emitted cannot diverge.
   src/midi/midi_modulation.cpp
+  # THE MIDI PITCH GESTURE DETECTOR (midi_pitch.h, docs/153 §153.3): pitch-bend runs -> slides, so the
+  # importer can write one length-carrying 0xA4 instead of a chain of instant steps. Shared by analysis and
+  # conversion, like the modulation detector.
+  src/midi/midi_pitch.cpp
   src/sf2/sf2_export.cpp
   src/codec/snes/akao_snes_v1.cpp
   # THE IMPORT-DRIVER SCHEMA: one registry, so a new SNES input driver is added by implementing the
