@@ -1,0 +1,190 @@
+// Akao Sequencer — the neutral hub score, schema v0 (docs/154, docs/156 increment 3).
+//
+// The hub is the intermediate the ordered H2+ work projects every source through: source ticks + tempo and
+// meter maps (never seconds-only, docs/154 D-hub-1), pitch as MIDI note + cents, levels as 0..1, namespaced
+// instrument/sample ids, typed effect lanes in physical units, and a per-(target, family, field) fidelity map
+// written by the planner. This module is the schema's home: the C++ types plus the deterministic JSON
+// writer/reader that every adapter and the later `.8CT` HUB0 chunk will use.
+//
+// SCOPE OF INCREMENT 3: the schema and its serialisation, with a round-trip and strict failure tests. It does
+// NOT write any source adapter yet (H2a..H2d are the next increments) and no product code path reads a hub
+// score. Every field's comment states its unit; a field that a source cannot fill is `null` in JSON and
+// `std::optional` (or a `has_*` flag) here — never a fabricated default.
+
+#ifndef AKSEQ_HUB_HUB_SCORE_H
+#define AKSEQ_HUB_HUB_SCORE_H
+
+#include <cstdint>
+#include <optional>
+#include <string>
+#include <vector>
+
+namespace akseq::hub {
+
+inline constexpr int kHubSchemaVersion = 0;
+
+struct HubProvenance {
+  std::string sourceDriver;     // "ff7", "ff5", "midi", "it", ... ("" when unknown)
+  std::string sourceName;       // display title only
+  std::string sourceContainer;  // the file the native anchor came from ("" when unknown)
+  std::string decodedAt;        // ISO-8601 local time of the projection, informational
+  bool nativeAnchor = false;    // this score's native projection is byte-faithful for the source
+};
+
+struct HubTempoPoint {
+  std::int32_t tick = 0;
+  double bpm = 120.0;
+};
+
+struct HubMeterPoint {
+  std::int32_t tick = 0;
+  int numerator = 4;
+  int denominator = 4;  // the actual denominator (4, 8, ...), not the power of two
+};
+
+enum class HubLoopKind : std::uint8_t { None = 0, Infinite = 1, Counted = 2 };
+[[nodiscard]] const char* hubLoopKindName(HubLoopKind kind) noexcept;
+[[nodiscard]] std::optional<HubLoopKind> hubLoopKindFromName(const std::string& name);
+
+struct HubLoop {
+  HubLoopKind kind = HubLoopKind::None;
+  std::int32_t startTick = 0;
+  std::int32_t endTick = 0;
+  int executions = 1;  // meaningful only for Counted
+};
+
+struct HubTiming {
+  int ticksPerQuarter = 48;  // THE SOURCE'S base (docs/154 D-hub-1)
+  std::int32_t lengthTicks = 0;
+  std::vector<HubTempoPoint> tempoMap;
+  std::vector<HubMeterPoint> meterMap;
+  HubLoop loop;
+};
+
+struct HubNote {
+  std::int32_t startTick = 0;
+  std::int32_t durationTicks = 0;
+  double pitch = 60.0;  // MIDI note + cents (60.5 = +50 cents)
+  double velocity = 1.0;  // 0..1; 1 = the source's default
+};
+
+enum class HubLevelParam : std::uint8_t { Volume = 0, Expression = 1, Pan = 2, ReverbSend = 3 };
+[[nodiscard]] const char* hubLevelParamName(HubLevelParam param) noexcept;
+[[nodiscard]] std::optional<HubLevelParam> hubLevelParamFromName(const std::string& name);
+
+struct HubControlPoint {
+  std::int32_t tick = 0;
+  HubLevelParam param = HubLevelParam::Volume;
+  double value = 1.0;    // volume/expression/reverb 0..1, pan -1..1
+  int fadeTicks = 0;     // >0: a ramp over this many ticks
+};
+
+// The typed effect lanes. Each carries only what the source can state, in physical units.
+struct HubVibrato {
+  std::int32_t tick = 0;
+  int delayTicks = 0;
+  double rateHz = 0.0;     // 0 = no oscillation measured (depth automation only)
+  double depthCents = 0.0; // peak-to-peak
+  int shape = 0;           // source form index (0 = sine)
+};
+
+struct HubPitchSlide {
+  std::int32_t tick = 0;
+  std::int32_t durationTicks = 0;
+  double endPitch = 60.0;  // MIDI note + cents
+};
+
+struct HubAdsrLane {
+  std::int32_t tick = 0;
+  double attackSeconds = 0.0;
+  double decaySeconds = 0.0;
+  double sustainLevel = 0.0;  // 0..1
+  double releaseSeconds = 0.0;
+  bool exponentialAttack = false;
+};
+
+struct HubTrack {
+  int id = 0;
+  std::string name;  // empty when the source has none; never invented
+  std::vector<HubNote> notes;
+  std::vector<HubControlPoint> controls;
+  std::vector<HubVibrato> vibratos;
+  std::vector<HubPitchSlide> slides;
+  std::vector<HubAdsrLane> envelopes;
+  std::int32_t endTick = 0;
+};
+
+struct HubRegion {
+  int lowKey = 0;
+  int highKey = 127;
+  std::string sample;  // namespaced sample id
+  double volume = 1.0;
+  std::optional<double> pan;     // -1..1; null = inherit the track
+  std::optional<int> reverb;     // 0/1; null = inherit
+};
+
+struct HubDrumRecord {
+  int key = 35;
+  std::string sample;
+  int relUnityKey = 60;
+  int volume = 100;
+  std::optional<double> pan;
+  std::optional<int> reverb;
+};
+
+struct HubInstrument {
+  std::string id;    // namespaced by the producing adapter
+  std::string name;
+  enum class Kind : std::uint8_t { Melodic = 0, Drum = 1 } kind = Kind::Melodic;
+  int gmBank = -1;
+  int gmPatch = -1;
+  std::vector<HubRegion> regions;
+  std::vector<HubDrumRecord> drumRecords;
+};
+
+struct HubSampleLoop {
+  std::uint32_t start = 0;
+  std::uint32_t end = 0;
+  bool repeat = false;
+};
+
+struct HubSample {
+  std::string id;  // namespaced
+  std::string name;
+  std::string encoding;  // "psx_adpcm", "pcm_s16", "brr", "it_sample"
+  std::uint32_t sampleRate = 44100;
+  int rootKey = 60;
+  int tuneCents = 0;
+  HubSampleLoop loop;
+  std::string dataRef;  // e.g. "embedded:0" for the `.8CT` blob, "" when not stored
+};
+
+struct HubFidelityEntry {
+  std::string target;
+  std::string family;
+  std::string field;  // "*" for the whole family
+  std::string support;  // "native" | "translated" | "approximated" | "baked" | "dropped"
+  std::string reason;
+};
+
+struct HubScore {
+  int schemaVersion = kHubSchemaVersion;
+  HubProvenance provenance;
+  HubTiming timing;
+  std::vector<HubTrack> tracks;
+  std::vector<HubInstrument> instruments;
+  std::vector<HubSample> samples;
+  std::vector<HubFidelityEntry> fidelity;
+};
+
+// Deterministic pretty JSON (two-space indent, stable order). On failure `error` gets one sentence.
+[[nodiscard]] std::optional<std::string> hubScoreToJson(const HubScore& score,
+                                                        std::string* error = nullptr);
+// Strict reader: rejects an unknown schema version, wrong types, missing required fields, unknown enum names,
+// trailing garbage and truncated input. Every rejection names the JSON path.
+[[nodiscard]] std::optional<HubScore> hubScoreFromJson(const std::string& json,
+                                                       std::string* error = nullptr);
+
+}  // namespace akseq::hub
+
+#endif  // AKSEQ_HUB_HUB_SCORE_H

@@ -309,6 +309,12 @@ add_executable(psx_envelope_law psx_envelope_law.cpp)
 target_link_libraries(psx_envelope_law PRIVATE akseq_core)
 target_compile_options(psx_envelope_law PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
 add_test(NAME psx_envelope_law COMMAND psx_envelope_law)
+# NEUTRAL HUB SCHEMA v0 (docs/154, docs/156 increment 3): deterministic JSON round-trip, exact integer ticks,
+# nullable fields, and the strict failure cases (version/type/missing/trailing/unknown enums).
+add_executable(hub_schema hub_schema.cpp)
+target_link_libraries(hub_schema PRIVATE akseq_core)
+target_compile_options(hub_schema PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
+add_test(NAME hub_schema COMMAND hub_schema)
 # THE MIDI PITCH GESTURE DETECTOR (docs/153 §153.3, midi_pitch.h): slides vs instant bends. Fixture-free.
 add_executable(midi_pitch midi_pitch.cpp)
 target_link_libraries(midi_pitch PRIVATE akseq_core)

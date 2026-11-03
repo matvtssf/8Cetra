@@ -126,6 +126,10 @@ set(AKSEQ_CORE_SOURCES
   # THE PSX ENVELOPE IN PHYSICAL UNITS (docs/156 increment 2): ADSR operand -> seconds through the
   # shipping SPU model, for the neutral hub's envelope projection.
   src/play/psx_envelope_law.cpp
+  # THE NEUTRAL HUB SCHEMA v0 (docs/154, docs/156 increment 3): the physical-unit score plus its
+  # deterministic JSON writer and strict reader, with a minimal JSON subset kept internal to the module.
+  src/hub/hub_score.cpp
+  src/hub/json_lite.cpp
   src/codec/snes/akao_snes_v1.cpp
   # THE IMPORT-DRIVER SCHEMA: one registry, so a new SNES input driver is added by implementing the
   # interface and adding an entry, rather than by editing a chain of `if`s across the shell.

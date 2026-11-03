@@ -1,0 +1,792 @@
+// Akao Sequencer — neutral hub schema v0: JSON serialisation (docs/154, docs/156 increment 3).
+//
+// The writer always emits the same field order and number spellings, so `hubScoreToJson(score)` is a stable
+// interchange artifact. The reader is strict: every failure names the JSON path, and nothing is defaulted
+// silently — a file that omits a required field is refused rather than half-read.
+
+#include "akseq/hub/hub_score.h"
+
+#include "json_lite.h"
+
+#include <charconv>
+#include <cstdint>
+#include <optional>
+#include <string>
+#include <vector>
+
+namespace akseq::hub {
+namespace {
+
+using detail::Json;
+
+const char* kUnknown = "?";
+
+bool fail(std::string* error, const std::string& path, const std::string& what) {
+  if (error != nullptr) *error = "Hub JSON: " + path + ": " + what;
+  return false;
+}
+
+const Json* member(const Json& object, const char* key, const std::string& path, std::string* error) {
+  if (object.type != Json::Type::Object) {
+    fail(error, path, "expected an object");
+    return nullptr;
+  }
+  const Json* value = object.find(key);
+  if (value == nullptr) {
+    fail(error, path + "." + key, "missing required field");
+    return nullptr;
+  }
+  return value;
+}
+
+bool readString(const Json* value, const std::string& path, std::string* out, std::string* error) {
+  if (value == nullptr) return false;
+  if (value->type != Json::Type::String) return fail(error, path, "expected a string");
+  *out = value->string;
+  return true;
+}
+
+bool readBool(const Json* value, const std::string& path, bool* out, std::string* error) {
+  if (value == nullptr) return false;
+  if (value->type != Json::Type::Bool) return fail(error, path, "expected true/false");
+  *out = value->boolean;
+  return true;
+}
+
+bool readInt(const Json* value, const std::string& path, std::int64_t* out, std::string* error,
+             std::int64_t minimum, std::int64_t maximum) {
+  if (value == nullptr) return false;
+  if (value->type != Json::Type::Number || value->string.empty()) {
+    return fail(error, path, "expected an integer");
+  }
+  std::int64_t parsed = 0;
+  const char* begin = value->string.data();
+  const char* end = begin + value->string.size();
+  const auto result = std::from_chars(begin, end, parsed);
+  if (result.ec != std::errc{} || result.ptr != end) return fail(error, path, "malformed integer");
+  if (parsed < minimum || parsed > maximum) return fail(error, path, "integer out of range");
+  *out = parsed;
+  return true;
+}
+
+bool readDouble(const Json* value, const std::string& path, double* out, std::string* error) {
+  if (value == nullptr) return false;
+  if (value->type != Json::Type::Number) return fail(error, path, "expected a number");
+  *out = value->number;
+  return true;
+}
+
+bool readOptionalDouble(const Json* value, const std::string& path, std::optional<double>* out,
+                        std::string* error) {
+  if (value == nullptr) return false;
+  if (value->type == Json::Type::Null) {
+    out->reset();
+    return true;
+  }
+  double parsed = 0.0;
+  if (!readDouble(value, path, &parsed, error)) return false;
+  *out = parsed;
+  return true;
+}
+
+bool readOptionalInt(const Json* value, const std::string& path, std::optional<int>* out,
+                     std::string* error) {
+  if (value == nullptr) return false;
+  if (value->type == Json::Type::Null) {
+    out->reset();
+    return true;
+  }
+  std::int64_t parsed = 0;
+  if (!readInt(value, path, &parsed, error, -1, 1 << 30)) return false;
+  *out = static_cast<int>(parsed);
+  return true;
+}
+
+bool readArray(const Json* value, const std::string& path, std::string* error) {
+  if (value == nullptr) return false;
+  if (value->type != Json::Type::Array) return fail(error, path, "expected an array");
+  return true;
+}
+
+// ---- writers --------------------------------------------------------------------------------
+
+Json number(double value) { return Json::numberValue(value); }
+Json integer(std::int64_t value) { return Json::numberValue(static_cast<double>(value)); }
+Json text(std::string value) { return Json::stringValue(std::move(value)); }
+
+Json writeProvenance(const HubProvenance& provenance) {
+  return Json::objectValue({
+      {"source_driver", text(provenance.sourceDriver)},
+      {"source_name", text(provenance.sourceName)},
+      {"source_container", text(provenance.sourceContainer)},
+      {"decoded_at", text(provenance.decodedAt)},
+      {"native_anchor", Json::booleanValue(provenance.nativeAnchor)},
+  });
+}
+
+Json writeTiming(const HubTiming& timing) {
+  std::vector<Json> tempos;
+  for (const HubTempoPoint& point : timing.tempoMap) {
+    tempos.push_back(Json::objectValue({{"tick", integer(point.tick)}, {"bpm", number(point.bpm)}}));
+  }
+  std::vector<Json> meters;
+  for (const HubMeterPoint& point : timing.meterMap) {
+    meters.push_back(Json::objectValue({{"tick", integer(point.tick)},
+                                        {"numerator", integer(point.numerator)},
+                                        {"denominator", integer(point.denominator)}}));
+  }
+  Json loop = Json::objectValue({
+      {"kind", text(hubLoopKindName(timing.loop.kind))},
+      {"start_tick", integer(timing.loop.startTick)},
+      {"end_tick", integer(timing.loop.endTick)},
+      {"executions", integer(timing.loop.executions)},
+  });
+  return Json::objectValue({
+      {"ticks_per_quarter", integer(timing.ticksPerQuarter)},
+      {"length_ticks", integer(timing.lengthTicks)},
+      {"tempo_map", Json::arrayValue(std::move(tempos))},
+      {"meter_map", Json::arrayValue(std::move(meters))},
+      {"loop", std::move(loop)},
+  });
+}
+
+Json writeTrack(const HubTrack& track) {
+  std::vector<Json> notes;
+  for (const HubNote& note : track.notes) {
+    notes.push_back(Json::objectValue({{"start_tick", integer(note.startTick)},
+                                       {"duration_ticks", integer(note.durationTicks)},
+                                       {"pitch", number(note.pitch)},
+                                       {"velocity", number(note.velocity)}}));
+  }
+  std::vector<Json> controls;
+  for (const HubControlPoint& control : track.controls) {
+    controls.push_back(Json::objectValue({{"tick", integer(control.tick)},
+                                          {"param", text(hubLevelParamName(control.param))},
+                                          {"value", number(control.value)},
+                                          {"fade_ticks", integer(control.fadeTicks)}}));
+  }
+  std::vector<Json> vibratos;
+  for (const HubVibrato& vibrato : track.vibratos) {
+    vibratos.push_back(Json::objectValue({{"tick", integer(vibrato.tick)},
+                                          {"delay_ticks", integer(vibrato.delayTicks)},
+                                          {"rate_hz", number(vibrato.rateHz)},
+                                          {"depth_cents", number(vibrato.depthCents)},
+                                          {"shape", integer(vibrato.shape)}}));
+  }
+  std::vector<Json> slides;
+  for (const HubPitchSlide& slide : track.slides) {
+    slides.push_back(Json::objectValue({{"tick", integer(slide.tick)},
+                                        {"duration_ticks", integer(slide.durationTicks)},
+                                        {"end_pitch", number(slide.endPitch)}}));
+  }
+  std::vector<Json> envelopes;
+  for (const HubAdsrLane& envelope : track.envelopes) {
+    envelopes.push_back(Json::objectValue({{"tick", integer(envelope.tick)},
+                                           {"attack_seconds", number(envelope.attackSeconds)},
+                                           {"decay_seconds", number(envelope.decaySeconds)},
+                                           {"sustain_level", number(envelope.sustainLevel)},
+                                           {"release_seconds", number(envelope.releaseSeconds)},
+                                           {"exponential_attack",
+                                            Json::booleanValue(envelope.exponentialAttack)}}));
+  }
+  Json effects = Json::objectValue({
+      {"vibrato", Json::arrayValue(std::move(vibratos))},
+      {"pitch_slide", Json::arrayValue(std::move(slides))},
+      {"adsr", Json::arrayValue(std::move(envelopes))},
+  });
+  return Json::objectValue({
+      {"id", integer(track.id)},
+      {"name", text(track.name)},
+      {"end_tick", integer(track.endTick)},
+      {"notes", Json::arrayValue(std::move(notes))},
+      {"controls", Json::arrayValue(std::move(controls))},
+      {"effects", std::move(effects)},
+  });
+}
+
+Json writeInstrument(const HubInstrument& instrument) {
+  std::vector<Json> regions;
+  for (const HubRegion& region : instrument.regions) {
+    regions.push_back(Json::objectValue({
+        {"low_key", integer(region.lowKey)},
+        {"high_key", integer(region.highKey)},
+        {"sample", text(region.sample)},
+        {"volume", number(region.volume)},
+        {"pan", region.pan.has_value() ? number(*region.pan) : Json::null()},
+        {"reverb", region.reverb.has_value() ? integer(*region.reverb) : Json::null()},
+    }));
+  }
+  std::vector<Json> drums;
+  for (const HubDrumRecord& record : instrument.drumRecords) {
+    drums.push_back(Json::objectValue({
+        {"key", integer(record.key)},
+        {"sample", text(record.sample)},
+        {"rel_unity_key", integer(record.relUnityKey)},
+        {"volume", integer(record.volume)},
+        {"pan", record.pan.has_value() ? number(*record.pan) : Json::null()},
+        {"reverb", record.reverb.has_value() ? integer(*record.reverb) : Json::null()},
+    }));
+  }
+  return Json::objectValue({
+      {"id", text(instrument.id)},
+      {"name", text(instrument.name)},
+      {"kind", text(instrument.kind == HubInstrument::Kind::Drum ? "drum" : "melodic")},
+      {"gm", Json::objectValue({{"bank", integer(instrument.gmBank)},
+                                {"patch", integer(instrument.gmPatch)}})},
+      {"regions", Json::arrayValue(std::move(regions))},
+      {"drum_records", Json::arrayValue(std::move(drums))},
+  });
+}
+
+Json writeSample(const HubSample& sample) {
+  return Json::objectValue({
+      {"id", text(sample.id)},
+      {"name", text(sample.name)},
+      {"encoding", text(sample.encoding)},
+      {"sample_rate", integer(sample.sampleRate)},
+      {"root_key", integer(sample.rootKey)},
+      {"tune_cents", integer(sample.tuneCents)},
+      {"loop", Json::objectValue({{"start", integer(sample.loop.start)},
+                                  {"end", integer(sample.loop.end)},
+                                  {"repeat", Json::booleanValue(sample.loop.repeat)}})},
+      {"data_ref", text(sample.dataRef)},
+  });
+}
+
+Json writeFidelity(const HubFidelityEntry& entry) {
+  return Json::objectValue({{"target", text(entry.target)},
+                            {"family", text(entry.family)},
+                            {"field", text(entry.field)},
+                            {"support", text(entry.support)},
+                            {"reason", text(entry.reason)}});
+}
+
+// ---- readers --------------------------------------------------------------------------------
+
+bool readProvenance(const Json& object, const std::string& path, HubProvenance* out,
+                    std::string* error) {
+  return readString(member(object, "source_driver", path, error), path + ".source_driver",
+                    &out->sourceDriver, error) &&
+         readString(member(object, "source_name", path, error), path + ".source_name", &out->sourceName,
+                    error) &&
+         readString(member(object, "source_container", path, error), path + ".source_container",
+                    &out->sourceContainer, error) &&
+         readString(member(object, "decoded_at", path, error), path + ".decoded_at", &out->decodedAt,
+                    error) &&
+         readBool(member(object, "native_anchor", path, error), path + ".native_anchor",
+                  &out->nativeAnchor, error);
+}
+
+bool readTiming(const Json& object, const std::string& path, HubTiming* out, std::string* error) {
+  std::int64_t integerValue = 0;
+  if (!readInt(member(object, "ticks_per_quarter", path, error), path + ".ticks_per_quarter",
+               &integerValue, error, 1, 960)) {
+    return false;
+  }
+  out->ticksPerQuarter = static_cast<int>(integerValue);
+  if (!readInt(member(object, "length_ticks", path, error), path + ".length_ticks", &integerValue,
+               error, 0, (1ll << 40))) {
+    return false;
+  }
+  out->lengthTicks = static_cast<std::int32_t>(integerValue);
+
+  const Json* tempos = member(object, "tempo_map", path, error);
+  if (!readArray(tempos, path + ".tempo_map", error)) return false;
+  out->tempoMap.clear();
+  for (std::size_t i = 0; i < tempos->array.size(); ++i) {
+    const std::string itemPath = path + ".tempo_map[" + std::to_string(i) + "]";
+    HubTempoPoint point;
+    if (!readInt(member(tempos->array[i], "tick", itemPath, error), itemPath + ".tick", &integerValue,
+                 error, 0, (1ll << 40))) {
+      return false;
+    }
+    point.tick = static_cast<std::int32_t>(integerValue);
+    if (!readDouble(member(tempos->array[i], "bpm", itemPath, error), itemPath + ".bpm", &point.bpm,
+                    error)) {
+      return false;
+    }
+    out->tempoMap.push_back(point);
+  }
+  const Json* meters = member(object, "meter_map", path, error);
+  if (!readArray(meters, path + ".meter_map", error)) return false;
+  out->meterMap.clear();
+  for (std::size_t i = 0; i < meters->array.size(); ++i) {
+    const std::string itemPath = path + ".meter_map[" + std::to_string(i) + "]";
+    HubMeterPoint point;
+    if (!readInt(member(meters->array[i], "tick", itemPath, error), itemPath + ".tick", &integerValue,
+                 error, 0, (1ll << 40))) {
+      return false;
+    }
+    point.tick = static_cast<std::int32_t>(integerValue);
+    if (!readInt(member(meters->array[i], "numerator", itemPath, error), itemPath + ".numerator",
+                 &integerValue, error, 1, 255) ||
+        !readInt(member(meters->array[i], "denominator", itemPath, error), itemPath + ".denominator",
+                 &integerValue, error, 1, 255)) {
+      // The second read's path is reused only on failure; redo it cleanly for the denominator value.
+      return false;
+    }
+    out->meterMap.push_back(point);
+  }
+  // The meter numerator/denominator reads above share `integerValue`; parse them again with the right owners
+  // so the values land in the point (the strict reads already validated the types/ranges).
+  for (std::size_t i = 0; i < meters->array.size(); ++i) {
+    const std::string itemPath = path + ".meter_map[" + std::to_string(i) + "]";
+    std::int64_t numerator = 0;
+    std::int64_t denominator = 0;
+    if (!readInt(meters->array[i].find("numerator"), itemPath + ".numerator", &numerator, error, 1, 255) ||
+        !readInt(meters->array[i].find("denominator"), itemPath + ".denominator", &denominator, error, 1,
+                 255)) {
+      return false;
+    }
+    out->meterMap[i].numerator = static_cast<int>(numerator);
+    out->meterMap[i].denominator = static_cast<int>(denominator);
+  }
+
+  const Json* loop = member(object, "loop", path, error);
+  if (loop == nullptr) return false;
+  const std::string loopPath = path + ".loop";
+  std::string kind;
+  if (!readString(member(*loop, "kind", loopPath, error), loopPath + ".kind", &kind, error)) return false;
+  const auto parsedKind = hubLoopKindFromName(kind);
+  if (!parsedKind.has_value()) return fail(error, loopPath + ".kind", "unknown loop kind '" + kind + "'");
+  out->loop.kind = *parsedKind;
+  if (!readInt(member(*loop, "start_tick", loopPath, error), loopPath + ".start_tick", &integerValue,
+               error, 0, (1ll << 40))) {
+    return false;
+  }
+  out->loop.startTick = static_cast<std::int32_t>(integerValue);
+  if (!readInt(member(*loop, "end_tick", loopPath, error), loopPath + ".end_tick", &integerValue, error,
+               0, (1ll << 40))) {
+    return false;
+  }
+  out->loop.endTick = static_cast<std::int32_t>(integerValue);
+  if (!readInt(member(*loop, "executions", loopPath, error), loopPath + ".executions", &integerValue,
+               error, 0, 1000000)) {
+    return false;
+  }
+  out->loop.executions = static_cast<int>(integerValue);
+  return true;
+}
+
+bool readTrack(const Json& object, const std::string& path, HubTrack* out, std::string* error) {
+  std::int64_t integerValue = 0;
+  if (!readInt(member(object, "id", path, error), path + ".id", &integerValue, error, 0, 1024)) {
+    return false;
+  }
+  out->id = static_cast<int>(integerValue);
+  if (!readString(member(object, "name", path, error), path + ".name", &out->name, error)) return false;
+  if (!readInt(member(object, "end_tick", path, error), path + ".end_tick", &integerValue, error, 0,
+               (1ll << 40))) {
+    return false;
+  }
+  out->endTick = static_cast<std::int32_t>(integerValue);
+  const Json* notes = member(object, "notes", path, error);
+  if (!readArray(notes, path + ".notes", error)) return false;
+  for (std::size_t i = 0; i < notes->array.size(); ++i) {
+    const std::string itemPath = path + ".notes[" + std::to_string(i) + "]";
+    HubNote note;
+    if (!readInt(member(notes->array[i], "start_tick", itemPath, error), itemPath + ".start_tick",
+                 &integerValue, error, 0, (1ll << 40))) {
+      return false;
+    }
+    note.startTick = static_cast<std::int32_t>(integerValue);
+    if (!readInt(member(notes->array[i], "duration_ticks", itemPath, error),
+                 itemPath + ".duration_ticks", &integerValue, error, 0, (1ll << 40)) ||
+        !readDouble(member(notes->array[i], "pitch", itemPath, error), itemPath + ".pitch", &note.pitch,
+                    error) ||
+        !readDouble(member(notes->array[i], "velocity", itemPath, error), itemPath + ".velocity",
+                    &note.velocity, error)) {
+      return false;
+    }
+    note.durationTicks = static_cast<std::int32_t>(integerValue);
+    out->notes.push_back(note);
+  }
+  const Json* controls = member(object, "controls", path, error);
+  if (!readArray(controls, path + ".controls", error)) return false;
+  for (std::size_t i = 0; i < controls->array.size(); ++i) {
+    const std::string itemPath = path + ".controls[" + std::to_string(i) + "]";
+    HubControlPoint control;
+    std::string param;
+    if (!readInt(member(controls->array[i], "tick", itemPath, error), itemPath + ".tick", &integerValue,
+                 error, 0, (1ll << 40))) {
+      return false;
+    }
+    control.tick = static_cast<std::int32_t>(integerValue);
+    if (!readString(member(controls->array[i], "param", itemPath, error), itemPath + ".param", &param,
+                    error)) {
+      return false;
+    }
+    const auto parsed = hubLevelParamFromName(param);
+    if (!parsed.has_value()) return fail(error, itemPath + ".param", "unknown control '" + param + "'");
+    control.param = *parsed;
+    if (!readDouble(member(controls->array[i], "value", itemPath, error), itemPath + ".value",
+                    &control.value, error) ||
+        !readInt(member(controls->array[i], "fade_ticks", itemPath, error), itemPath + ".fade_ticks",
+                 &integerValue, error, 0, 100000)) {
+      return false;
+    }
+    control.fadeTicks = static_cast<int>(integerValue);
+    out->controls.push_back(control);
+  }
+  const Json* effects = member(object, "effects", path, error);
+  if (effects == nullptr) return false;
+  const std::string effectsPath = path + ".effects";
+  const Json* vibratos = member(*effects, "vibrato", effectsPath, error);
+  if (!readArray(vibratos, effectsPath + ".vibrato", error)) return false;
+  for (std::size_t i = 0; i < vibratos->array.size(); ++i) {
+    const std::string itemPath = effectsPath + ".vibrato[" + std::to_string(i) + "]";
+    HubVibrato vibrato;
+    if (!readInt(member(vibratos->array[i], "tick", itemPath, error), itemPath + ".tick", &integerValue,
+                 error, 0, (1ll << 40)) ||
+        !readDouble(member(vibratos->array[i], "rate_hz", itemPath, error), itemPath + ".rate_hz",
+                    &vibrato.rateHz, error) ||
+        !readDouble(member(vibratos->array[i], "depth_cents", itemPath, error),
+                    itemPath + ".depth_cents", &vibrato.depthCents, error)) {
+      return false;
+    }
+    vibrato.tick = static_cast<std::int32_t>(integerValue);
+    if (!readInt(member(vibratos->array[i], "delay_ticks", itemPath, error), itemPath + ".delay_ticks",
+                 &integerValue, error, 0, 100000)) {
+      return false;
+    }
+    vibrato.delayTicks = static_cast<int>(integerValue);
+    if (!readInt(member(vibratos->array[i], "shape", itemPath, error), itemPath + ".shape",
+                 &integerValue, error, 0, 255)) {
+      return false;
+    }
+    vibrato.shape = static_cast<int>(integerValue);
+    out->vibratos.push_back(vibrato);
+  }
+  const Json* slides = member(*effects, "pitch_slide", effectsPath, error);
+  if (!readArray(slides, effectsPath + ".pitch_slide", error)) return false;
+  for (std::size_t i = 0; i < slides->array.size(); ++i) {
+    const std::string itemPath = effectsPath + ".pitch_slide[" + std::to_string(i) + "]";
+    HubPitchSlide slide;
+    if (!readInt(member(slides->array[i], "tick", itemPath, error), itemPath + ".tick", &integerValue,
+                 error, 0, (1ll << 40))) {
+      return false;
+    }
+    slide.tick = static_cast<std::int32_t>(integerValue);
+    if (!readInt(member(slides->array[i], "duration_ticks", itemPath, error),
+                 itemPath + ".duration_ticks", &integerValue, error, 0, (1ll << 40)) ||
+        !readDouble(member(slides->array[i], "end_pitch", itemPath, error), itemPath + ".end_pitch",
+                    &slide.endPitch, error)) {
+      return false;
+    }
+    slide.durationTicks = static_cast<std::int32_t>(integerValue);
+    out->slides.push_back(slide);
+  }
+  const Json* envelopes = member(*effects, "adsr", effectsPath, error);
+  if (!readArray(envelopes, effectsPath + ".adsr", error)) return false;
+  for (std::size_t i = 0; i < envelopes->array.size(); ++i) {
+    const std::string itemPath = effectsPath + ".adsr[" + std::to_string(i) + "]";
+    HubAdsrLane envelope;
+    if (!readInt(member(envelopes->array[i], "tick", itemPath, error), itemPath + ".tick",
+                 &integerValue, error, 0, (1ll << 40))) {
+      return false;
+    }
+    envelope.tick = static_cast<std::int32_t>(integerValue);
+    if (!readDouble(member(envelopes->array[i], "attack_seconds", itemPath, error),
+                    itemPath + ".attack_seconds", &envelope.attackSeconds, error) ||
+        !readDouble(member(envelopes->array[i], "decay_seconds", itemPath, error),
+                    itemPath + ".decay_seconds", &envelope.decaySeconds, error) ||
+        !readDouble(member(envelopes->array[i], "sustain_level", itemPath, error),
+                    itemPath + ".sustain_level", &envelope.sustainLevel, error) ||
+        !readDouble(member(envelopes->array[i], "release_seconds", itemPath, error),
+                    itemPath + ".release_seconds", &envelope.releaseSeconds, error) ||
+        !readBool(member(envelopes->array[i], "exponential_attack", itemPath, error),
+                  itemPath + ".exponential_attack", &envelope.exponentialAttack, error)) {
+      return false;
+    }
+    out->envelopes.push_back(envelope);
+  }
+  return true;
+}
+
+bool readInstrument(const Json& object, const std::string& path, HubInstrument* out,
+                    std::string* error) {
+  if (!readString(member(object, "id", path, error), path + ".id", &out->id, error) ||
+      !readString(member(object, "name", path, error), path + ".name", &out->name, error)) {
+    return false;
+  }
+  std::string kind;
+  if (!readString(member(object, "kind", path, error), path + ".kind", &kind, error)) return false;
+  if (kind == "drum") {
+    out->kind = HubInstrument::Kind::Drum;
+  } else if (kind == "melodic") {
+    out->kind = HubInstrument::Kind::Melodic;
+  } else {
+    return fail(error, path + ".kind", "unknown instrument kind '" + kind + "'");
+  }
+  const Json* gm = member(object, "gm", path, error);
+  if (gm == nullptr) return false;
+  std::int64_t integerValue = 0;
+  if (!readInt(member(*gm, "bank", path + ".gm", error), path + ".gm.bank", &integerValue, error, -1,
+               255)) {
+    return false;
+  }
+  out->gmBank = static_cast<int>(integerValue);
+  if (!readInt(member(*gm, "patch", path + ".gm", error), path + ".gm.patch", &integerValue, error, -1,
+               255)) {
+    return false;
+  }
+  out->gmPatch = static_cast<int>(integerValue);
+  const Json* regions = member(object, "regions", path, error);
+  if (!readArray(regions, path + ".regions", error)) return false;
+  for (std::size_t i = 0; i < regions->array.size(); ++i) {
+    const std::string itemPath = path + ".regions[" + std::to_string(i) + "]";
+    HubRegion region;
+    if (!readInt(member(regions->array[i], "low_key", itemPath, error), itemPath + ".low_key",
+                 &integerValue, error, 0, 127)) {
+      return false;
+    }
+    region.lowKey = static_cast<int>(integerValue);
+    if (!readInt(member(regions->array[i], "high_key", itemPath, error), itemPath + ".high_key",
+                 &integerValue, error, 0, 127) ||
+        !readString(member(regions->array[i], "sample", itemPath, error), itemPath + ".sample",
+                    &region.sample, error) ||
+        !readDouble(member(regions->array[i], "volume", itemPath, error), itemPath + ".volume",
+                    &region.volume, error)) {
+      return false;
+    }
+    region.highKey = static_cast<int>(integerValue);
+    if (!readOptionalDouble(member(regions->array[i], "pan", itemPath, error), itemPath + ".pan",
+                            &region.pan, error) ||
+        !readOptionalInt(member(regions->array[i], "reverb", itemPath, error),
+                         itemPath + ".reverb", &region.reverb, error)) {
+      return false;
+    }
+    out->regions.push_back(region);
+  }
+  const Json* drums = member(object, "drum_records", path, error);
+  if (!readArray(drums, path + ".drum_records", error)) return false;
+  for (std::size_t i = 0; i < drums->array.size(); ++i) {
+    const std::string itemPath = path + ".drum_records[" + std::to_string(i) + "]";
+    HubDrumRecord record;
+    std::int64_t key = 0;
+    if (!readInt(member(drums->array[i], "key", itemPath, error), itemPath + ".key", &key, error, 0,
+                 127)) {
+      return false;
+    }
+    record.key = static_cast<int>(key);
+    std::int64_t relUnity = 0;
+    if (!readString(member(drums->array[i], "sample", itemPath, error), itemPath + ".sample",
+                    &record.sample, error) ||
+        !readInt(drums->array[i].find("rel_unity_key"), itemPath + ".rel_unity_key", &relUnity, error, 0,
+                 127)) {
+      return false;
+    }
+    record.relUnityKey = static_cast<int>(relUnity);
+    if (!readInt(member(drums->array[i], "volume", itemPath, error), itemPath + ".volume", &integerValue,
+                 error, 0, 255)) {
+      return false;
+    }
+    record.volume = static_cast<int>(integerValue);
+    if (!readOptionalDouble(member(drums->array[i], "pan", itemPath, error), itemPath + ".pan",
+                            &record.pan, error) ||
+        !readOptionalInt(member(drums->array[i], "reverb", itemPath, error), itemPath + ".reverb",
+                         &record.reverb, error)) {
+      return false;
+    }
+    out->drumRecords.push_back(record);
+  }
+  return true;
+}
+
+bool readSample(const Json& object, const std::string& path, HubSample* out, std::string* error) {
+  if (!readString(member(object, "id", path, error), path + ".id", &out->id, error) ||
+      !readString(member(object, "name", path, error), path + ".name", &out->name, error) ||
+      !readString(member(object, "encoding", path, error), path + ".encoding", &out->encoding, error)) {
+    return false;
+  }
+  std::int64_t integerValue = 0;
+  if (!readInt(member(object, "sample_rate", path, error), path + ".sample_rate", &integerValue, error, 1,
+               1000000)) {
+    return false;
+  }
+  out->sampleRate = static_cast<std::uint32_t>(integerValue);
+  std::int64_t rootKey = 0;
+  std::int64_t tuneCents = 0;
+  if (!readInt(member(object, "root_key", path, error), path + ".root_key", &rootKey, error, 0, 127) ||
+      !readInt(member(object, "tune_cents", path, error), path + ".tune_cents", &tuneCents, error, -1200,
+               1200)) {
+    return false;
+  }
+  out->rootKey = static_cast<int>(rootKey);
+  out->tuneCents = static_cast<int>(tuneCents);
+  const Json* loop = member(object, "loop", path, error);
+  if (loop == nullptr) return false;
+  std::int64_t loopValue = 0;
+  if (!readInt(member(*loop, "start", path + ".loop", error), path + ".loop.start", &loopValue, error, 0,
+               (1ll << 40)) ||
+      !readInt(member(*loop, "end", path + ".loop", error), path + ".loop.end", &loopValue, error, 0,
+               (1ll << 40)) ||
+      !readBool(member(*loop, "repeat", path + ".loop", error), path + ".loop.repeat", &out->loop.repeat,
+                error)) {
+    return false;
+  }
+  // Re-read the two loop offsets cleanly (the strict reads above validated types and ranges).
+  std::int64_t start = 0;
+  std::int64_t end = 0;
+  if (!readInt(loop->find("start"), path + ".loop.start", &start, error, 0, (1ll << 40)) ||
+      !readInt(loop->find("end"), path + ".loop.end", &end, error, 0, (1ll << 40))) {
+    return false;
+  }
+  out->loop.start = static_cast<std::uint32_t>(start);
+  out->loop.end = static_cast<std::uint32_t>(end);
+  return readString(member(object, "data_ref", path, error), path + ".data_ref", &out->dataRef, error);
+}
+
+}  // namespace
+
+const char* hubLoopKindName(HubLoopKind kind) noexcept {
+  switch (kind) {
+    case HubLoopKind::None: return "none";
+    case HubLoopKind::Infinite: return "infinite";
+    case HubLoopKind::Counted: return "counted";
+  }
+  return kUnknown;
+}
+
+std::optional<HubLoopKind> hubLoopKindFromName(const std::string& name) {
+  if (name == "none") return HubLoopKind::None;
+  if (name == "infinite") return HubLoopKind::Infinite;
+  if (name == "counted") return HubLoopKind::Counted;
+  return std::nullopt;
+}
+
+const char* hubLevelParamName(HubLevelParam param) noexcept {
+  switch (param) {
+    case HubLevelParam::Volume: return "volume";
+    case HubLevelParam::Expression: return "expression";
+    case HubLevelParam::Pan: return "pan";
+    case HubLevelParam::ReverbSend: return "reverb_send";
+  }
+  return kUnknown;
+}
+
+std::optional<HubLevelParam> hubLevelParamFromName(const std::string& name) {
+  if (name == "volume") return HubLevelParam::Volume;
+  if (name == "expression") return HubLevelParam::Expression;
+  if (name == "pan") return HubLevelParam::Pan;
+  if (name == "reverb_send") return HubLevelParam::ReverbSend;
+  return std::nullopt;
+}
+
+std::optional<std::string> hubScoreToJson(const HubScore& score, std::string* error) {
+  if (score.schemaVersion != kHubSchemaVersion) {
+    if (error != nullptr) {
+      *error = "Hub JSON: this build writes schema version " + std::to_string(kHubSchemaVersion) +
+               ", the score says " + std::to_string(score.schemaVersion);
+    }
+    return std::nullopt;
+  }
+  std::vector<Json> tracks;
+  tracks.reserve(score.tracks.size());
+  for (const HubTrack& track : score.tracks) tracks.push_back(writeTrack(track));
+  std::vector<Json> instruments;
+  instruments.reserve(score.instruments.size());
+  for (const HubInstrument& instrument : score.instruments) instruments.push_back(writeInstrument(instrument));
+  std::vector<Json> samples;
+  samples.reserve(score.samples.size());
+  for (const HubSample& sample : score.samples) samples.push_back(writeSample(sample));
+  std::vector<Json> fidelity;
+  fidelity.reserve(score.fidelity.size());
+  for (const HubFidelityEntry& entry : score.fidelity) fidelity.push_back(writeFidelity(entry));
+  const Json root = Json::objectValue({
+      {"hub_version", integer(kHubSchemaVersion)},
+      {"provenance", writeProvenance(score.provenance)},
+      {"timing", writeTiming(score.timing)},
+      {"tracks", Json::arrayValue(std::move(tracks))},
+      {"instruments", Json::arrayValue(std::move(instruments))},
+      {"samples", Json::arrayValue(std::move(samples))},
+      {"fidelity", Json::arrayValue(std::move(fidelity))},
+  });
+  return detail::writeJson(root);
+}
+
+std::optional<HubScore> hubScoreFromJson(const std::string& json, std::string* error) {
+  const auto parsed = detail::parseJson(json, error);
+  if (!parsed.has_value()) return std::nullopt;
+  if (parsed->type != Json::Type::Object) {
+    if (error != nullptr) *error = "Hub JSON: the document root must be an object";
+    return std::nullopt;
+  }
+  std::int64_t version = 0;
+  if (!readInt(parsed->find("hub_version"), "hub_version", &version, error, 0, 1000)) {
+    return std::nullopt;
+  }
+  if (version != kHubSchemaVersion) {
+    if (error != nullptr) {
+      *error = "Hub JSON: unsupported schema version " + std::to_string(version) + " (this build reads " +
+               std::to_string(kHubSchemaVersion) + ")";
+    }
+    return std::nullopt;
+  }
+  HubScore score;
+  score.schemaVersion = static_cast<int>(version);
+  const Json* provenance = member(*parsed, "provenance", "root", error);
+  if (provenance == nullptr) return std::nullopt;
+  if (!readProvenance(*provenance, "provenance", &score.provenance, error)) return std::nullopt;
+  const Json* timing = member(*parsed, "timing", "root", error);
+  if (timing == nullptr) return std::nullopt;
+  if (!readTiming(*timing, "timing", &score.timing, error)) return std::nullopt;
+  const Json* tracks = member(*parsed, "tracks", "root", error);
+  if (!readArray(tracks, "tracks", error)) return std::nullopt;
+  for (std::size_t i = 0; i < tracks->array.size(); ++i) {
+    HubTrack track;
+    if (!readTrack(tracks->array[i], "tracks[" + std::to_string(i) + "]", &track, error)) {
+      return std::nullopt;
+    }
+    score.tracks.push_back(std::move(track));
+  }
+  const Json* instruments = member(*parsed, "instruments", "root", error);
+  if (!readArray(instruments, "instruments", error)) return std::nullopt;
+  for (std::size_t i = 0; i < instruments->array.size(); ++i) {
+    HubInstrument instrument;
+    if (!readInstrument(instruments->array[i], "instruments[" + std::to_string(i) + "]", &instrument,
+                        error)) {
+      return std::nullopt;
+    }
+    score.instruments.push_back(std::move(instrument));
+  }
+  const Json* samples = member(*parsed, "samples", "root", error);
+  if (!readArray(samples, "samples", error)) return std::nullopt;
+  for (std::size_t i = 0; i < samples->array.size(); ++i) {
+    HubSample sample;
+    if (!readSample(samples->array[i], "samples[" + std::to_string(i) + "]", &sample, error)) {
+      return std::nullopt;
+    }
+    score.samples.push_back(std::move(sample));
+  }
+  const Json* fidelity = member(*parsed, "fidelity", "root", error);
+  if (!readArray(fidelity, "fidelity", error)) return std::nullopt;
+  for (std::size_t i = 0; i < fidelity->array.size(); ++i) {
+    const std::string itemPath = "fidelity[" + std::to_string(i) + "]";
+    HubFidelityEntry entry;
+    if (!readString(member(fidelity->array[i], "target", itemPath, error), itemPath + ".target",
+                    &entry.target, error) ||
+        !readString(member(fidelity->array[i], "family", itemPath, error), itemPath + ".family",
+                    &entry.family, error) ||
+        !readString(member(fidelity->array[i], "field", itemPath, error), itemPath + ".field",
+                    &entry.field, error) ||
+        !readString(member(fidelity->array[i], "support", itemPath, error), itemPath + ".support",
+                    &entry.support, error) ||
+        !readString(member(fidelity->array[i], "reason", itemPath, error), itemPath + ".reason",
+                    &entry.reason, error)) {
+      return std::nullopt;
+    }
+    const std::string& support = entry.support;
+    if (support != "native" && support != "translated" && support != "approximated" &&
+        support != "baked" && support != "dropped") {
+      if (error != nullptr) {
+        *error = "Hub JSON: " + itemPath + ".support: unknown support '" + support + "'";
+      }
+      return std::nullopt;
+    }
+    score.fidelity.push_back(std::move(entry));
+  }
+  return score;
+}
+
+}  // namespace akseq::hub
