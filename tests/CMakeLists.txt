@@ -333,6 +333,12 @@ add_executable(hub_planner hub_planner.cpp)
 target_link_libraries(hub_planner PRIVATE akseq_core)
 target_compile_options(hub_planner PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
 add_test(NAME hub_planner COMMAND hub_planner)
+# MIDI -> HUB PROJECTION (docs/156 increment 7): converted notes/timing, analysis facts (format, division
+# rebase, peak voices), named dropped features, the import report, and SF2 sample/preset identities.
+add_executable(midi_projection midi_projection.cpp)
+target_link_libraries(midi_projection PRIVATE akseq_core)
+target_compile_options(midi_projection PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
+add_test(NAME midi_projection COMMAND midi_projection)
 # THE MIDI PITCH GESTURE DETECTOR (docs/153 §153.3, midi_pitch.h): slides vs instant bends. Fixture-free.
 add_executable(midi_pitch midi_pitch.cpp)
 target_link_libraries(midi_pitch PRIVATE akseq_core)

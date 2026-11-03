@@ -136,6 +136,8 @@ set(AKSEQ_CORE_SOURCES
   # THE HUB PLANNER (docs/156 increment 6): capability-driven family decisions, the named fidelity ledger,
   # and the checker that proves the ledger accounts for every lane difference.
   src/hub/planner.cpp
+  # THE MIDI-IMPORT -> HUB ADAPTER (docs/156 increment 7): analysis facts + converted model + SF2 identity.
+  src/hub/midi_projection.cpp
   src/codec/snes/akao_snes_v1.cpp
   # THE IMPORT-DRIVER SCHEMA: one registry, so a new SNES input driver is added by implementing the
   # interface and adding an entry, rather than by editing a chain of `if`s across the shell.
