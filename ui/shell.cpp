@@ -5579,6 +5579,12 @@ void MainWindow::applyModelChange(const char* label, std::vector<akseq::edit::Sh
   const bool wasPlaying = playback_.isPlaying();
   const std::int32_t resumeTick = playback_.currentTick();
 
+  // THE VELOCITY TABLE TRAVELS WITH THE BYTES (2026-11-03 audit). A length-changing edit reports the byte
+  // shifts it made: `shiftFrom` has already moved every `Event::offset`, and the per-note velocity table is
+  // keyed by those same offsets, so it must move by the same shifts or every later note's velocity silently
+  // detaches from its note. This is the single funnel every model edit goes through, so applying the shifts
+  // here covers insertNote/deleteNote/setNoteKeyAcrossOctaves/insertControlEventBytes/deleteControlEvent.
+  if (velocities_ != nullptr) velocities_->applyShifts(shifts);
   undo_.commit(seq_, std::move(shifts), label, undoVelocities());
 
   // `Sequence::noteCount` is filled in at DECODE time and no edit routine maintains it, so after a
@@ -5691,6 +5697,10 @@ void MainWindow::applyVelocityExtensionToViews() {
   const akseq::edit::NoteVelocities* table = noteVelocities();
   if (lanes_ != nullptr) lanes_->setNoteVelocities(table);
   if (rack_ != nullptr) rack_->setNoteVelocities(table);
+  // THE TRACKER'S VELOCITY COLUMN (2026-11-03 audit). The IT driver stores a note's velocity in this table,
+  // not in the event's operand, so the tracker grid must read the same table the lane and rack views read or
+  // every IT note's Velocity column shows its default 127.
+  if (trackerView_ != nullptr) trackerView_->setNoteVelocities(table);
 }
 
 bool MainWindow::applyRackNodeEdit(const akseq::ui::RackNodeEdit& edit) {
@@ -9974,9 +9984,23 @@ std::vector<std::string> MainWindow::uiSelfTest() {
           fileEnabled >= 2 ? "PASS: the file operations are in the menu and runnable"
                            : "FAIL: the file operations are missing or disabled");
     } else {
+      // OPENING A PROJECT NEEDS NO SONG (docs/155, the `.8ct` entries added 2026-11-03): the Open Project
+      // action is legitimately runnable on a bare launch, so "every file action is disabled" stopped being
+      // the right claim. THE CLAIM THAT STILL MATTERS is that no SONG operation is offered: an import, a
+      // save-as or the consolidated export with no song to operate on is the defect this check exists for.
+      // Identified by the action's own `locKey` property (menuText records it), not by its rendered text,
+      // so a language switch or an accelerator cannot fool the check.
+      bool songActionEnabled = false;
+      for (const auto& [action, condition] : fileActions_) {
+        if (action == nullptr || !action->isEnabled()) continue;
+        if (action->property("locKey").toString() != QLatin1String("menu.file.openProject")) {
+          songActionEnabled = true;
+        }
+      }
       say("file menu: %zu item(s), %d enabled %s", fileActions_.size(), fileEnabled,
-          fileEnabled == 0 ? "PASS: no song, so every file operation is correctly disabled"
-                           : "FAIL: an export is offered with no song to export");
+          songActionEnabled
+              ? "FAIL: a song operation is offered with no song to operate on"
+              : "PASS: no song, so only Open Project is runnable and every song operation is disabled");
     }
   }
 
@@ -24970,6 +24994,10 @@ QString MainWindow::effectNameUpper() const {
 void MainWindow::applyEffectNamesToUi() {
   const QString name = effectName();
   const QString upper = effectNameUpper();
+  // THE LANES VIEW NAMES THE SAME EFFECT (2026-11-03 audit). It hardcoded the PlayStation family, so on a SNES
+  // target its lane read "Reverb" directly above a rack tab that said "Echo". It takes the family the rack has
+  // always taken, from the same running-driver decision.
+  if (lanes_ != nullptr) lanes_->setEffectNameFamily(effectNameFamily());
   // The rack's labels are format identifiers and are NOT translated (L-10), so it takes the family and names
   // them from the core; every other surface takes the localized word.
   if (rack_ != nullptr) {

@@ -203,7 +203,14 @@ foreach ($loc in @('en', 'ja')) {
   $argv = @('--locale', $loc, '--ui-strings', '--exit-after', '8000')
   $out = & $exe @argv 2>&1 | Out-String
   $code = $LASTEXITCODE
-  $bad = @($out -split "`n" | Where-Object { $_ -match 'UNRESOLVED|FAIL' }).Count
+  # CASE-SENSITIVE and anchored on the report's own verdict tokens. The report also prints every key's VALUE,
+  # and a value may legitimately contain the word "failed" ("Project open failed: %1" - added by the .8CT
+  # project-file work on 2026-11-03). A case-insensitive `-match 'UNRESOLVED|FAIL'` counted those VALUE lines
+  # as failures in both locales, so a fully resolved catalog reported "2 UNRESOLVED/FAIL line(s)". The
+  # report's failure markers are uppercase: `[UNRESOLVED: shows the key]` and a final `...resolved FAIL`.
+  $bad = @($out -split "`n" | Where-Object {
+    $_ -cmatch 'UNRESOLVED' -or $_ -cmatch '^ui strings: .*FAIL'
+  }).Count
   $localeReports[$loc] = $out
   $rows += [pscustomobject]@{
     flag    = "ui-strings-$loc"
