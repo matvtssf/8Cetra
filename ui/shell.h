@@ -897,6 +897,10 @@ class MainWindow : public QMainWindow {
   // does not swap the catalogue would pass a core test and fail a user; this is the check for that.
   // Absent fixtures report SKIP (main exits 3), never a silent pass.
   [[nodiscard]] std::vector<std::string> songTabsSelfTest();
+  // THE `.8CT` PROJECT ROUND-TRIP, drivable without a file picker: build a small in-memory session project,
+  // save it under scratch/, reopen it, and assert the model, the embedded SoundFont blob and the file report.
+  // A project file that only passes its core ctest has not proved the session fields travel; this does.
+  [[nodiscard]] std::vector<std::string> projectSelfTest();
   // THE ISO SOURCE, drivable without the file picker: scan the image, report what it found, and open a
   // catalogue row through `openIsoSong`. `row` is the row WITHIN the kind's tab (0-based), which is what
   // `--iso-song N` / `--iso-sfx N` mean to a user reading the list. Non-FF7/malformed images refuse with
@@ -1050,6 +1054,10 @@ class MainWindow : public QMainWindow {
   // Import a SoundFont as the session's SOUND LIBRARY (docs/153 §153.7): its editable catalog feeds the
   // MIDI import's GM patch matching, and the full file is kept for the `.8CT` project later.
   void onImportSoundFont();
+  // `.8CT` project v1 (docs/155): save the session as a self-contained project, or open one. The core
+  // container lives in `akseq::project`; these handlers decide what session state travels in it.
+  void onOpenProject();
+  void onSaveProjectAs();
   void onExportMidiSf2();
   // The modal supplies the render length and the fade; the File menu's own WAV entry passes the song's length
   // and no fade, which is what it did before the dialog existed.
@@ -2084,6 +2092,8 @@ class MainWindow : public QMainWindow {
   // would have used - the user's "Track 5 alternates Tom high/rsnare when it should be ohh/chh" report.
   std::array<int, 12> convertedDrumRecordKeys_{};
   std::array<int, 12> convertedDrumRecordArticulations_{};
+  // The `.8CT` file this session was opened from (or last saved to), for the Save entry's default path.
+  QString projectPath_;
   // The playback window the document declared, kept so a reload (target change / Convert) preserves the
   // song's own end rather than silently looping the whole control flow.
   double loadedPlaybackSeconds_ = 0.0;

@@ -33,6 +33,7 @@
 #include "akseq/driver/registry.h"
 #include "akseq/config/settings.h"
 #include "akseq/config/instrument_catalog.h"
+#include "akseq/project/project_file.h"
 #include "akseq/edit/effect_lanes.h"
 #include "akseq/edit/effect_nodes.h"
 #include "akseq/edit/level_nodes.h"
@@ -3798,6 +3799,12 @@ void MainWindow::buildUi() {
   // song import and does not replace the sequence, so it stays its own menu entry.
   addFileAction("menu.file.importSoundFont", [this]() { onImportSoundFont(); },
                 [this]() { return hasSong(); });
+  // `.8CT` PROJECT (docs/155): open a self-contained save, or save the session as one. The entries sit beside
+  // Import/Export because a project is the session's own document, not a conversion.
+  addFileAction("menu.file.openProject", [this]() { onOpenProject(); },
+                [this]() { return true; });  // opening a project needs no loaded song
+  addFileAction("menu.file.saveProject", [this]() { onSaveProjectAs(); },
+                [this]() { return hasSong(); });
   // ONE EXPORT ENTRY. The user: "The Export entries under the File menu can be consolidated to just 'Export' and
   // open the same modal." Four items made the user choose a format before seeing what the formats were, and each
   // opened a bare file picker with no say over length or fade. The four handlers still exist and still run — the
@@ -5974,6 +5981,7 @@ void MainWindow::onImportMidi() {
   if (ok) {
     // The analysis/conversion lines and the per-policy lines are kept together: the modal showed the
     // analysis, the conversion report says what happened, and `applied` says which choices were honoured.
+    projectPath_.clear();  // the session is no longer the file an .8ct was opened from
     lastMidiImportReport_ = std::move(midiReport);
     for (std::string& line : midiApplied) lastMidiImportReport_.push_back(std::move(line));
     // Velocity is a SIDE TABLE for the Impulse Tracker target (docs/138 §4.6): it never appears inside the
@@ -6043,6 +6051,129 @@ void MainWindow::onImportSoundFont() {
                                    {"samples", std::to_string(sampleCount)},
                                    {"presets", std::to_string(presetCount)}}),
                            8000);
+}
+
+void MainWindow::onSaveProjectAs() {
+  if (!hasSong()) return;
+  // The project is the session's own save: sequence, the bank override (if any), the editable instrument
+  // model, the velocity side table, the native anchor image when the document still matches it, and the full
+  // embedded SoundFont (the user's 2026-11-03 decision, docs/155).
+  const QString stem = songPath_.isEmpty() ? QStringLiteral("song")
+                                           : QFileInfo(songPath_).completeBaseName();
+  const QString suggested = projectPath_.isEmpty() ? stem + QStringLiteral(".8ct") : projectPath_;
+  const QString chosen = QFileDialog::getSaveFileName(this, uiText("io.title.saveProject"), suggested,
+                                                      uiText("io.filter.project"));
+  if (chosen.isEmpty()) return;
+
+  akseq::project::Project project;
+  project.sequence = seq_;
+  if (playback_.bankWasOverridden() && playback_.sharedBank() != nullptr) {
+    project.bank = *playback_.sharedBank();
+  }
+  project.instrumentModel = instrumentModel_;
+  if (velocities_ != nullptr) project.velocities = *velocities_;
+  if (hexSequenceMatchesImage_ && !flattened_.empty()) {
+    project.nativeImage = flattened_;
+    project.nativeAnchor = true;
+  }
+  if (sf2Library_ != nullptr) {
+    project.soundFont = sf2Library_->sourceBytes;
+    project.soundFontName = sf2Library_->file.name;
+  }
+  project.sourceDriver = driverId_;
+  project.targetDriver = playback_.playbackTargetDriver();
+  project.sourceName = songDisplayTitle_.empty() ? songPath_.toStdString() : songDisplayTitle_;
+  project.sourceContainer = akseq::ui::songPathString(songPath_);
+
+  std::string saveError;
+  const auto report = akseq::project::saveProject(akseq::ui::songPathString(chosen), project, &saveError);
+  if (!report.has_value()) {
+    statusBar()->showMessage(
+        uiText("io.project.saveFailed", {{"detail", saveError.empty() ? "unknown" : saveError}}), 9000);
+    return;
+  }
+  projectPath_ = chosen;
+  statusBar()->showMessage(uiText("io.project.saved",
+                                  {{"name", QFileInfo(chosen).fileName().toStdString()},
+                                   {"bytes", std::to_string(report->bytes)}}),
+                           8000);
+}
+
+void MainWindow::onOpenProject() {
+  const QString chosen = QFileDialog::getOpenFileName(this, uiText("io.title.openProject"), QString(),
+                                                      uiText("io.filter.project"));
+  if (chosen.isEmpty()) return;
+  std::string loadError;
+  auto loaded = akseq::project::loadProject(akseq::ui::songPathString(chosen), &loadError);
+  if (!loaded.has_value()) {
+    statusBar()->showMessage(
+        uiText("io.project.openFailed", {{"detail", loadError.empty() ? "unknown" : loadError}}), 9000);
+    return;
+  }
+  akseq::project::Project project = std::move(*loaded);
+  const QString display = project.sourceName.empty()
+                              ? QFileInfo(chosen).completeBaseName()
+                              : QString::fromStdString(project.sourceName);
+
+  // Adopt the session the same way the load/import paths do: velocities first (they are keyed by event
+  // offsets), then the sequence and its document state, then the bank override and the views.
+  clearVelocityExtension();
+  if (!project.velocities.empty()) {
+    velocities_ = std::make_shared<akseq::edit::NoteVelocities>(std::move(project.velocities));
+  }
+  seq_ = std::move(project.sequence);
+  driverId_ = project.sourceDriver.empty() ? std::string("ff7") : project.sourceDriver;
+  flattened_ = std::move(project.nativeImage);
+  hexSequenceMatchesImage_ = project.nativeAnchor && !flattened_.empty();
+  instrumentModel_ = std::move(project.instrumentModel);
+  importedInstrumentModel_.reset();
+  sf2Library_.reset();
+  if (!project.soundFont.empty()) {
+    if (auto library = akseq::sf2::parseSf2Bytes(project.soundFont)) {
+      sf2Library_ = std::make_shared<const akseq::sf2::Sf2ImportResult>(std::move(*library));
+    }
+  }
+  std::shared_ptr<const akseq::play::AkaoBank> bankOverride;
+  if (!project.bank.empty()) {
+    bankOverride = std::make_shared<const akseq::play::AkaoBank>(std::move(project.bank));
+    loadedSourceBank_ = bankOverride;
+  } else if (!flattened_.empty()) {
+    if (auto sourceBank = akseq::play::AkaoBank::find(flattened_)) {
+      loadedSourceBank_ = std::make_shared<const akseq::play::AkaoBank>(std::move(*sourceBank));
+    } else {
+      loadedSourceBank_.reset();
+    }
+  } else {
+    loadedSourceBank_.reset();
+  }
+
+  songPath_ = chosen;
+  songDisplayTitle_ = project.sourceName;
+  projectPath_ = chosen;
+  isNewSong_ = false;
+  loadedPlaybackSeconds_ = 0.0;
+  loadedFadeSeconds_ = 0.0;
+  if (hexSequenceMatchesImage_) {
+    setLoadedDocument(flattened_, display, "project");
+  } else {
+    clearLoadedDocument();
+  }
+  selectedEditTrack_ = -1;
+  selectedEditIndex_ = 0;
+  mutedMask_ = 0;
+  soloMask_ = 0;
+  playheadTick_ = 0;
+  std::string ignored;
+  playback_.load(seq_, flattened_, 0.0, 0.0, &ignored, bankOverride);
+  playback_.setNoteVelocities(velocities_);
+  applyMixer();
+  applyMuteSolo();
+  playback_.setReverbBypassed(reverbBypassed_);
+  playback_.setReverbSoloed(reverbSoloed_);
+  undo_.reset(seq_, velocities_ != nullptr ? *velocities_ : akseq::edit::NoteVelocities{});
+  refreshEditActions();
+  refreshFromModel();
+  statusBar()->showMessage(uiText("io.project.opened", {{"name", display.toStdString()}}), 8000);
 }
 
 void MainWindow::onExportMidiSf2() {
@@ -10103,6 +10234,9 @@ std::vector<std::string> MainWindow::uiStringsReport() const {
   "midiimport.repeats.markers", "midiimport.repeats.passes", "midiimport.repeats.unavailable",
   "midiimport.aftertouch.unavailable", "midiimport.target.note", "midiimport.library",
   "menu.file.importSoundFont", "io.title.importSoundFont", "io.sf2.import", "io.sf2.loaded",
+  "menu.file.openProject", "menu.file.saveProject", "io.title.openProject", "io.title.saveProject",
+  "io.filter.project", "io.project.opened", "io.project.saved", "io.project.openFailed",
+  "io.project.saveFailed",
   };
   const std::size_t total = sizeof(keys) / sizeof(keys[0]);
   int failed = 0;

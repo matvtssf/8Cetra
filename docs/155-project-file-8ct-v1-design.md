@@ -145,3 +145,25 @@ identical re-encode, file save/reopen equality, an image-less project round-trip
 
 Still to do for v1: the shell's Open/Save menu wiring and `--selftest-project`, plus the packaging verification;
 those need the shared `build-ui` tree's executable, which is currently held by another agent's running dev app.
+## 155.8 Shell wiring (2026-11-03, compile-verified; runtime verification pending)
+
+`File > Open Project (.8ct)…` and `File > Save Project As…` are wired in `ui/shell.cpp`:
+
+* **Save** builds `project::Project` from the live session — sequence, the bank override only when a bank was
+  replaced (an unmodified image-backed bank is re-found from the native image on reopen, so the file does not
+  duplicate it), the editable instrument model, the velocity side table, the native image only when
+  `hexSequenceMatchesImage_` is true, and the **full embedded SF2 bytes** kept by `Sf2ImportResult::sourceBytes`.
+  Provenance: `sourceDriver`, the session's playback target, display title and source container.
+* **Open** adopts a loaded project through the same discipline as the import paths: velocities first (they are
+  keyed by event offsets), the sequence, the document state (`hexSequenceMatchesImage_`, `setLoadedDocument`/
+  `clearLoadedDocument`), the instrument model, a bank override or a bank found in the native image, a reparsed
+  sound library from the embedded SF2, then Playback load/velocity table/undo/views and a status line.
+* Eight en+ja keys (`menu.file.openProject`, `menu.file.saveProject`, `io.title.*`, `io.filter.project`,
+  `io.project.opened/saved/openFailed/saveFailed`) and their `--ui-strings` list entries.
+
+The code compiles clean (`shell.cpp` object built; the only failing build step is the executable link) and the
+core round-trip is ctest-green. The link, the runtime open/save check, `--ui-strings` resolution in the shipped
+binary and the packaged `dist\8Cetra\8Cetra.exe` verification are outstanding because the shared `build-ui`
+executable is held by another agent's running dev app (PID 47328, open since 13:35), which AGENTS §7/§11 forbid
+killing. They are the first action of the next round that can reach the tree; the shell write claim is released
+in `AGENT_CHECKIN.md` so the other agent can finish its own deferred shell wiring meanwhile.
