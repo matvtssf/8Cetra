@@ -358,6 +358,11 @@ struct Sequence {
   std::vector<SequenceMarker> markers;
 };
 
+// The mnemonic the decoder assigns to a control/loop/end opcode, or "?" for a byte this table does not name.
+// Exposed for the `.8CT` project loader (docs/155): Event::mnemonic is a non-owning pointer to a static
+// literal, so a loaded event gets the same literal the decoder would have given it rather than a saved string.
+[[nodiscard]] const char* opcodeMnemonic(std::uint8_t opcode) noexcept;
+
 // Every index in the image at which a plausible VERSION_1_0 header begins.
 [[nodiscard]] std::vector<std::uint32_t> findSequences(std::span<const std::uint8_t> image);
 

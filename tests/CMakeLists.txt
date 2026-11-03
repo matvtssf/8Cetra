@@ -297,6 +297,12 @@ add_executable(sf2_import sf2_import.cpp)
 target_link_libraries(sf2_import PRIVATE akseq_core)
 target_compile_options(sf2_import PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
 add_test(NAME sf2_import COMMAND sf2_import)
+# .8CT PROJECT FILE (docs/155, project_file.h): full-model round-trip, deterministic re-encode, and the
+# corrupt/truncated/version failures. Fixture-free.
+add_executable(project_roundtrip project_roundtrip.cpp)
+target_link_libraries(project_roundtrip PRIVATE akseq_core)
+target_compile_options(project_roundtrip PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
+add_test(NAME project_roundtrip COMMAND project_roundtrip)
 # THE MIDI PITCH GESTURE DETECTOR (docs/153 §153.3, midi_pitch.h): slides vs instant bends. Fixture-free.
 add_executable(midi_pitch midi_pitch.cpp)
 target_link_libraries(midi_pitch PRIVATE akseq_core)

@@ -944,4 +944,10 @@ std::string toText(const Sequence& seq, bool includeEvents) {
   return out;
 }
 
+const char* opcodeMnemonic(std::uint8_t opcode) noexcept {
+  if (opcode < 0xA0) return "?";  // note bytes are named by their Category, not by this table
+  const OpInfo& info = kOpTable[opcode - 0xA0];
+  return info.mnemonic != nullptr ? info.mnemonic : "?";
+}
+
 }  // namespace akseq::codec::akao

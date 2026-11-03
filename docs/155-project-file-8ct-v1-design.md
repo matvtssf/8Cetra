@@ -117,3 +117,31 @@ is the point of the file). `--selftest-project` exercises save→load→save and
 Collections (multiple songs per file), the neutral-hub score as a second projection inside the same container
 (docs/154), deduplication of shared sample libraries, and the bulk open/export queue (docs/120 H5). Those are
 explicitly out of v1; the manifest's chunk table leaves room for them without a file-format break.
+
+## 155.7 Implementation status (2026-11-03)
+
+Core landed: `core/include/akseq/project/project_file.h` + `core/src/project/project_file.cpp`,
+`tests/project_roundtrip.cpp` (registered as ctest `project_roundtrip`), with the chunk ids
+`MANF/NIMG/SEQ0/BANK/IMOD/NVEL/SIDE/SF2F/END`.
+
+Two implementation decisions that differ from the sketch above, recorded rather than silently changed:
+
+* **All chunks are binary, including the manifest.** The design proposed JSON for MANF/IMOD/SIDE. The core has no
+  JSON reader, and a hand-written parser would add a failure surface to the one file that must never corrupt a
+  save. v1 therefore writes a fixed binary manifest (version, provenance strings, chunk table with size + CRC32)
+  and binary metadata chunks; the chunk table is size-addressed, so a later version can add a JSON chunk beside
+  them without a format break. Human audit is served by a future dump tool, not by v1's bytes.
+* **The velocity table is reconstructed, not dumped.** `edit::NoteVelocities` has a private entry list and no
+  iteration API; the file is written by walking the sequence's note events and asking `get(track, offset)` (only
+  non-default velocities are stored), and read back through `set()`. This also validates on load: an entry that
+  names a track or offset with no note is a malformed project, not a silent no-op.
+
+The bank's measured animations (PWM pulse, streamed-sample frames, capture summary), the instrument layout, the
+program map/names, the drum records and every Sequence side field (SnesEcho, driver pitch slides, expression
+decays, diagnostics, markers, timestamp, track bits) are stored. Saving writes `<path>.tmp-0` and renames, so a
+failed write cannot truncate an existing file. The round-trip test proves: full-model field survival, byte-
+identical re-encode, file save/reopen equality, an image-less project round-trip, and the corrupt cases
+(unsupported version, CRC mismatch, truncation, wrong RIFF form).
+
+Still to do for v1: the shell's Open/Save menu wiring and `--selftest-project`, plus the packaging verification;
+those need the shared `build-ui` tree's executable, which is currently held by another agent's running dev app.

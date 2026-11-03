@@ -1,0 +1,1230 @@
+// Akao Sequencer — the `.8CT` project file v1 (docs/155).
+//
+// Container: RIFF `8CT ` with a binary manifest and these chunks:
+//   MANF  version, provenance strings, and a chunk table {id, offset, size, crc32}
+//   NIMG  native anchor image bytes
+//   SEQ0  editable sequence (all Event/Track/Sequence fields the editor and writers read)
+//   BANK  AkaoBank (samples, articulations, collections, animations, layout)
+//   IMOD  InstrumentModel (samples/instruments/regions/drum records)
+//   NVEL  per-note velocity entries (reconstructed through the public get/set API)
+//   SIDE  the sequence side tables that are not fields of Sequence (kept for the future; currently the
+//         snesEcho lives inside Sequence, so this chunk is a version marker with a reserved word)
+//   SF2F  the full embedded SoundFont bytes (the user's 2026-11-03 decision)
+//   END   empty, so a truncated file is distinguishable from a complete one
+//
+// Every chunk is length- and CRC-checked; a reader never trusts a count to be sane and never reads past a
+// chunk. Saving writes `<path>.tmp-<pid>` then renames over the target, so a failure cannot truncate an
+// existing project.
+
+#include "akseq/project/project_file.h"
+
+#include <array>
+#include <bit>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <iterator>
+#include <map>
+#include <span>
+#include <optional>
+#include <string>
+#include <system_error>
+#include <vector>
+
+namespace akseq::project {
+namespace {
+
+constexpr std::uint32_t kProjectVersion = 1;
+constexpr std::size_t kMaxChunkCount = 32;
+constexpr std::size_t kMaxStringBytes = 1u << 20;
+constexpr std::uint64_t kMaxChunkBytes = 1ull << 31;
+
+// ---------------------------------------------------------------------------------------------
+// readers/writers
+// ---------------------------------------------------------------------------------------------
+
+struct Writer {
+  std::vector<std::uint8_t> bytes;
+
+  void u8(std::uint8_t value) { bytes.push_back(value); }
+  void u16(std::uint16_t value) {
+    bytes.push_back(static_cast<std::uint8_t>(value & 0xFF));
+    bytes.push_back(static_cast<std::uint8_t>((value >> 8) & 0xFF));
+  }
+  void u32(std::uint32_t value) {
+    for (int i = 0; i < 4; ++i) bytes.push_back(static_cast<std::uint8_t>((value >> (i * 8)) & 0xFF));
+  }
+  void u64(std::uint64_t value) {
+    for (int i = 0; i < 8; ++i) bytes.push_back(static_cast<std::uint8_t>((value >> (i * 8)) & 0xFF));
+  }
+  void i32(std::int32_t value) { u32(static_cast<std::uint32_t>(value)); }
+  void i64(std::int64_t value) { u64(static_cast<std::uint64_t>(value)); }
+  void i16(std::int16_t value) { u16(static_cast<std::uint16_t>(value)); }
+  void f64(double value) { u64(std::bit_cast<std::uint64_t>(value)); }
+  void b(bool value) { u8(value ? 1 : 0); }
+  void raw(const std::uint8_t* data, std::size_t size) {
+    if (size != 0) bytes.insert(bytes.end(), data, data + size);
+  }
+  void blob(const std::vector<std::uint8_t>& data) {
+    u32(static_cast<std::uint32_t>(data.size()));
+    raw(data.data(), data.size());
+  }
+  void str(const std::string& value) {
+    u32(static_cast<std::uint32_t>(value.size()));
+    raw(reinterpret_cast<const std::uint8_t*>(value.data()), value.size());
+  }
+};
+
+struct Reader {
+  std::span<const std::uint8_t> bytes;
+  std::size_t pos = 0;
+  bool ok = true;
+  std::string error;
+
+  bool need(std::size_t count) {
+    if (!ok) return false;
+    if (pos + count > bytes.size()) {
+      ok = false;
+      error = "Malformed project: a chunk ends in the middle of a field";
+      return false;
+    }
+    return true;
+  }
+  std::uint8_t u8() { return need(1) ? bytes[pos++] : 0; }
+  std::uint16_t u16() {
+    if (!need(2)) return 0;
+    const std::uint16_t value = static_cast<std::uint16_t>(bytes[pos] | (bytes[pos + 1] << 8));
+    pos += 2;
+    return value;
+  }
+  std::uint32_t u32() {
+    if (!need(4)) return 0;
+    std::uint32_t value = 0;
+    for (int i = 0; i < 4; ++i) value |= static_cast<std::uint32_t>(bytes[pos + i]) << (i * 8);
+    pos += 4;
+    return value;
+  }
+  std::uint64_t u64() {
+    if (!need(8)) return 0;
+    std::uint64_t value = 0;
+    for (int i = 0; i < 8; ++i) value |= static_cast<std::uint64_t>(bytes[pos + i]) << (i * 8);
+    pos += 8;
+    return value;
+  }
+  std::int32_t i32() { return static_cast<std::int32_t>(u32()); }
+  std::int64_t i64() { return static_cast<std::int64_t>(u64()); }
+  std::int16_t i16() { return static_cast<std::int16_t>(u16()); }
+  double f64() { return std::bit_cast<double>(u64()); }
+  bool b() { return u8() != 0; }
+  std::vector<std::uint8_t> blob() {
+    const std::uint32_t size = u32();
+    if (!ok) return {};
+    if (size > kMaxChunkBytes || !need(size)) return {};
+    std::vector<std::uint8_t> out(bytes.begin() + static_cast<std::ptrdiff_t>(pos),
+                                  bytes.begin() + static_cast<std::ptrdiff_t>(pos + size));
+    pos += size;
+    return out;
+  }
+  std::string str() {
+    const std::uint32_t size = u32();
+    if (!ok) return {};
+    if (size > kMaxStringBytes || !need(size)) {
+      ok = false;
+      error = "Malformed project: a string length is out of bounds";
+      return {};
+    }
+    std::string out(reinterpret_cast<const char*>(bytes.data() + pos), size);
+    pos += size;
+    return out;
+  }
+  bool atEnd() const { return pos == bytes.size(); }
+};
+
+std::uint32_t crc32(const std::uint8_t* data, std::size_t size) {
+  static const std::array<std::uint32_t, 256> table = [] {
+    std::array<std::uint32_t, 256> out{};
+    for (std::uint32_t i = 0; i < 256; ++i) {
+      std::uint32_t c = i;
+      for (int k = 0; k < 8; ++k) c = (c & 1u) != 0 ? 0xEDB88320u ^ (c >> 1) : c >> 1;
+      out[i] = c;
+    }
+    return out;
+  }();
+  std::uint32_t crc = 0xFFFFFFFFu;
+  for (std::size_t i = 0; i < size; ++i) {
+    crc = table[(crc ^ data[i]) & 0xFFu] ^ (crc >> 8);
+  }
+  return crc ^ 0xFFFFFFFFu;
+}
+
+void appendChunk(std::vector<std::uint8_t>& out, const char id[4], const std::vector<std::uint8_t>& data) {
+  out.insert(out.end(), id, id + 4);
+  Writer size;
+  size.u32(static_cast<std::uint32_t>(data.size()));
+  out.insert(out.end(), size.bytes.begin(), size.bytes.end());
+  out.insert(out.end(), data.begin(), data.end());
+  if (data.size() % 2 != 0) out.push_back(0);  // RIFF word alignment
+}
+
+// ---------------------------------------------------------------------------------------------
+// sequence
+// ---------------------------------------------------------------------------------------------
+
+void writeVibratoShape(Writer& out, const codec::akao::VibratoShape& shape) {
+  out.i32(shape.delayTicks);
+  out.i32(shape.amplitude);
+  out.i32(shape.levels);
+  out.f64(shape.rateHz);
+  out.b(shape.loops);
+}
+
+void writeEvent(Writer& out, const codec::akao::Event& event) {
+  out.u32(event.offset);
+  out.u8(event.opcode);
+  out.u8(event.operandBytes);
+  for (const std::uint8_t byte : event.raw) out.u8(byte);
+  out.u8(static_cast<std::uint8_t>(event.category));
+  out.i32(event.tick);
+  out.i32(event.deltaTime);
+  out.i32(event.duration);
+  out.i32(event.key);
+  out.i32(event.operand);
+  out.i32(event.signedOperand);
+  out.u32(event.target);
+  out.b(event.hasVibrato);
+  writeVibratoShape(out, event.vibrato);
+}
+
+void writeSequence(Writer& out, const codec::akao::Sequence& seq) {
+  out.u32(seq.offset);
+  out.u32(seq.vma);
+  out.u16(seq.id);
+  out.u16(seq.size);
+  out.u16(seq.reverbType);
+  out.u64(seq.trackBits);
+  for (const std::uint8_t byte : seq.timestamp) out.u8(byte);
+  out.u32(seq.length);
+  out.i32(seq.ppqn);
+  out.u8(static_cast<std::uint8_t>(seq.driver));
+  out.i32(seq.snesEcho.present ? 1 : 0);
+  out.i32(seq.snesEcho.present ? static_cast<std::int32_t>(seq.snesEcho.delay) : 0);
+  out.i32(seq.snesEcho.present ? static_cast<std::int32_t>(seq.snesEcho.feedback) : 0);
+  out.i32(seq.snesEcho.present ? static_cast<std::int32_t>(seq.snesEcho.volume) : 0);
+  for (const std::uint8_t byte : seq.snesEcho.fir) out.u8(byte);
+  out.u8(seq.snesEcho.routingMask);
+  out.b(seq.snesEcho.enabled);
+  out.str(seq.snesEcho.source);
+
+  out.u32(static_cast<std::uint32_t>(seq.driverPitchSlides.size()));
+  for (const codec::akao::DriverPitchSlide& slide : seq.driverPitchSlides) {
+    out.i32(slide.tick);
+    out.u8(slide.track);
+    out.u8(slide.length);
+    out.u16(slide.base);
+    out.u16(slide.from);
+    out.u16(slide.to);
+  }
+  out.u32(static_cast<std::uint32_t>(seq.driverExpressionDecays.size()));
+  for (const codec::akao::Sequence::DriverExpressionDecay& decay : seq.driverExpressionDecays) {
+    out.i32(decay.tick);
+    out.u8(decay.track);
+    out.u8(decay.from);
+    out.u8(decay.to);
+    out.u16(decay.length);
+  }
+  out.b(seq.driverExpressionDecaysExponential);
+  out.b(seq.snesSfxFirstSlideAtKeyOn);
+
+  out.u32(static_cast<std::uint32_t>(seq.tracks.size()));
+  for (const codec::akao::Track& track : seq.tracks) {
+    out.u32(track.offset);
+    out.i32(track.endTick);
+    out.b(track.reachedEnd);
+    out.b(track.loops);
+    out.u8(static_cast<std::uint8_t>(track.voiceKind));
+    out.u32(track.loopPoint);
+    out.u32(track.loopEnd);
+    out.u64(track.notesBeforeOctave);
+    out.u32(static_cast<std::uint32_t>(track.events.size()));
+    for (const codec::akao::Event& event : track.events) writeEvent(out, event);
+  }
+  out.u32(static_cast<std::uint32_t>(seq.diagnostics.size()));
+  for (const std::string& line : seq.diagnostics) out.str(line);
+  out.u64(seq.noteCount);
+  out.u32(static_cast<std::uint32_t>(seq.markers.size()));
+  for (const codec::akao::SequenceMarker& marker : seq.markers) {
+    out.i32(marker.tick);
+    out.str(marker.name);
+    out.str(marker.description);
+  }
+}
+
+bool readVibratoShape(Reader& in, codec::akao::VibratoShape& shape) {
+  shape.delayTicks = in.i32();
+  shape.amplitude = in.i32();
+  shape.levels = in.i32();
+  shape.rateHz = in.f64();
+  shape.loops = in.b();
+  return in.ok;
+}
+
+bool readEvent(Reader& in, codec::akao::Event& event) {
+  event.offset = in.u32();
+  event.opcode = in.u8();
+  event.operandBytes = in.u8();
+  for (std::uint8_t& byte : event.raw) byte = in.u8();
+  const std::uint8_t category = in.u8();
+  if (category > static_cast<std::uint8_t>(codec::akao::Category::Unknown)) {
+    in.ok = false;
+    in.error = "Malformed project: an event has an unknown category";
+    return false;
+  }
+  event.category = static_cast<codec::akao::Category>(category);
+  event.mnemonic = category == static_cast<std::uint8_t>(codec::akao::Category::Note)
+                       ? "Note"
+                       : (category == static_cast<std::uint8_t>(codec::akao::Category::Tie)
+                              ? "Tie"
+                              : (category == static_cast<std::uint8_t>(codec::akao::Category::Rest)
+                                     ? "Rest"
+                                     : codec::akao::opcodeMnemonic(event.opcode)));
+  event.tick = in.i32();
+  event.deltaTime = in.i32();
+  event.duration = in.i32();
+  event.key = in.i32();
+  event.operand = in.i32();
+  event.signedOperand = in.i32();
+  event.target = in.u32();
+  event.hasVibrato = in.b();
+  return readVibratoShape(in, event.vibrato);
+}
+
+bool readSequence(Reader& in, codec::akao::Sequence& seq) {
+  seq.offset = in.u32();
+  seq.vma = in.u32();
+  seq.id = in.u16();
+  seq.size = in.u16();
+  seq.reverbType = in.u16();
+  seq.trackBits = in.u64();
+  for (std::uint8_t& byte : seq.timestamp) byte = in.u8();
+  seq.length = in.u32();
+  seq.ppqn = in.i32();
+  const std::uint8_t driver = in.u8();
+  // SourceDriver is a project-owned enum: an out-of-range value would be a corrupt file. Check against the
+  // highest enumerator this build knows without naming it (the header's enumerators are append-only).
+  if (driver > 15) {
+    in.ok = false;
+    in.error = "Malformed project: unknown source driver";
+    return false;
+  }
+  seq.driver = static_cast<codec::akao::SourceDriver>(driver);
+  const bool echoPresent = in.i32() != 0;
+  seq.snesEcho.present = echoPresent;
+  seq.snesEcho.delay = static_cast<std::uint8_t>(in.i32());
+  seq.snesEcho.feedback = static_cast<std::uint8_t>(in.i32());
+  seq.snesEcho.volume = static_cast<std::uint8_t>(in.i32());
+  for (std::uint8_t& byte : seq.snesEcho.fir) byte = in.u8();
+  seq.snesEcho.routingMask = in.u8();
+  seq.snesEcho.enabled = in.b();
+  seq.snesEcho.source = in.str();
+
+  const std::uint32_t slideCount = in.u32();
+  if (!in.ok || slideCount > 1'000'000) {
+    if (in.ok) in.error = "Malformed project: implausible pitch-slide count";
+    in.ok = false;
+    return false;
+  }
+  seq.driverPitchSlides.resize(slideCount);
+  for (auto& slide : seq.driverPitchSlides) {
+    slide.tick = in.i32();
+    slide.track = in.u8();
+    slide.length = in.u8();
+    slide.base = in.u16();
+    slide.from = in.u16();
+    slide.to = in.u16();
+  }
+  const std::uint32_t decayCount = in.u32();
+  if (!in.ok || decayCount > 1'000'000) {
+    in.ok = false;
+    return false;
+  }
+  seq.driverExpressionDecays.resize(decayCount);
+  for (auto& decay : seq.driverExpressionDecays) {
+    decay.tick = in.i32();
+    decay.track = in.u8();
+    decay.from = in.u8();
+    decay.to = in.u8();
+    decay.length = in.u16();
+  }
+  seq.driverExpressionDecaysExponential = in.b();
+  seq.snesSfxFirstSlideAtKeyOn = in.b();
+
+  const std::uint32_t trackCount = in.u32();
+  if (!in.ok || trackCount > 256) {
+    in.ok = false;
+    in.error = "Malformed project: implausible track count";
+    return false;
+  }
+  seq.tracks.resize(trackCount);
+  for (auto& track : seq.tracks) {
+    track.offset = in.u32();
+    track.endTick = in.i32();
+    track.reachedEnd = in.b();
+    track.loops = in.b();
+    const std::uint8_t kind = in.u8();
+    track.voiceKind = kind == static_cast<std::uint8_t>(codec::akao::VoiceKind::Percussion)
+                          ? codec::akao::VoiceKind::Percussion
+                          : codec::akao::VoiceKind::Melodic;
+    track.loopPoint = in.u32();
+    track.loopEnd = in.u32();
+    track.notesBeforeOctave = static_cast<std::size_t>(in.u64());
+    const std::uint32_t eventCount = in.u32();
+    if (!in.ok || eventCount > 10'000'000) {
+      in.ok = false;
+      in.error = "Malformed project: implausible event count";
+      return false;
+    }
+    track.events.resize(eventCount);
+    for (auto& event : track.events) {
+      if (!readEvent(in, event)) return false;
+    }
+  }
+  const std::uint32_t diagnosticCount = in.u32();
+  if (!in.ok || diagnosticCount > 100000) {
+    in.ok = false;
+    return false;
+  }
+  seq.diagnostics.clear();
+  seq.diagnostics.reserve(diagnosticCount);
+  for (std::uint32_t i = 0; i < diagnosticCount; ++i) seq.diagnostics.push_back(in.str());
+  seq.noteCount = static_cast<std::size_t>(in.u64());
+  const std::uint32_t markerCount = in.u32();
+  if (!in.ok || markerCount > 100000) {
+    in.ok = false;
+    return false;
+  }
+  seq.markers.resize(markerCount);
+  for (auto& marker : seq.markers) {
+    marker.tick = in.i32();
+    marker.name = in.str();
+    marker.description = in.str();
+  }
+  return in.ok;
+}
+
+// ---------------------------------------------------------------------------------------------
+// bank
+// ---------------------------------------------------------------------------------------------
+
+void writeArticulation(Writer& out, const play::AkaoArticulation& art) {
+  out.u32(art.spuStart);
+  out.u32(art.spuLoop);
+  out.u8(art.adsr.attackShift);
+  out.u8(art.adsr.attackStep);
+  out.b(art.adsr.attackExponential);
+  out.u8(art.adsr.decayShift);
+  out.u8(art.adsr.sustainLevel);
+  out.b(art.adsr.sustainExponential);
+  out.b(art.adsr.sustainDecreasing);
+  out.u8(art.adsr.sustainShift);
+  out.u8(art.adsr.sustainStep);
+  out.b(art.adsr.releaseExponential);
+  out.u8(art.adsr.releaseShift);
+  for (const std::uint8_t byte : art.adsrFields) out.u8(byte);
+  out.i32(art.unityKey);
+  out.i32(art.fineTuneCents);
+  out.i32(art.drumUnityKey);
+  out.i16(art.percussionPan);
+  out.i16(art.percussionIndex);
+  out.i16(art.octaveCopyOf);
+  out.u8(art.octaveShift);
+  out.u32(art.sourceBrrBytes);
+  out.u32(art.sourceBrrOffset);
+  out.u32(art.sourceBrrLoop);
+  out.u16(art.sourceDirSlot);
+  out.u32(art.storedRateHz);
+}
+
+bool readArticulation(Reader& in, play::AkaoArticulation& art) {
+  art.spuStart = in.u32();
+  art.spuLoop = in.u32();
+  art.adsr.attackShift = in.u8();
+  art.adsr.attackStep = in.u8();
+  art.adsr.attackExponential = in.b();
+  art.adsr.decayShift = in.u8();
+  art.adsr.sustainLevel = in.u8();
+  art.adsr.sustainExponential = in.b();
+  art.adsr.sustainDecreasing = in.b();
+  art.adsr.sustainShift = in.u8();
+  art.adsr.sustainStep = in.u8();
+  art.adsr.releaseExponential = in.b();
+  art.adsr.releaseShift = in.u8();
+  for (std::uint8_t& byte : art.adsrFields) byte = in.u8();
+  art.unityKey = in.i32();
+  art.fineTuneCents = in.i32();
+  art.drumUnityKey = in.i32();
+  art.percussionPan = in.i16();
+  art.percussionIndex = in.i16();
+  art.octaveCopyOf = in.i16();
+  art.octaveShift = in.u8();
+  art.sourceBrrBytes = in.u32();
+  art.sourceBrrOffset = in.u32();
+  art.sourceBrrLoop = in.u32();
+  art.sourceDirSlot = in.u16();
+  art.storedRateHz = in.u32();
+  return in.ok;
+}
+
+bool writeArtCount(Writer& out, std::size_t count) {
+  if (count > 1000000) return false;
+  out.u32(static_cast<std::uint32_t>(count));
+  return true;
+}
+
+void writeBank(Writer& out, const play::AkaoBank& bank) {
+  out.u16(bank.id);
+  out.u32(bank.spuDest);
+  out.u32(bank.sampleOffsetInImage);
+  out.u32(bank.sampleSize);
+  out.blob(bank.samples);
+  out.u32(bank.articulationTableOffsetInImage);
+  out.u32(static_cast<std::uint32_t>(bank.collections.size()));
+  for (const play::AkaoSampleCollection& collection : bank.collections) {
+    out.u32(collection.spuDest);
+    out.u32(collection.sampleOffsetInImage);
+    out.u32(collection.sampleSize);
+    out.blob(collection.samples);
+    out.u32(collection.tableOffsetInImage);
+    out.u32(collection.startingArtId);
+    out.u32(static_cast<std::uint32_t>(collection.articulations.size()));
+    for (const auto& art : collection.articulations) writeArticulation(out, art);
+  }
+  out.u32(static_cast<std::uint32_t>(bank.articulations.size()));
+  for (const auto& art : bank.articulations) writeArticulation(out, art);
+  out.u32(static_cast<std::uint32_t>(bank.programMap.size()));
+  for (const std::int32_t value : bank.programMap) out.i32(value);
+  out.u32(static_cast<std::uint32_t>(bank.articulationNames.size()));
+  for (const std::string& name : bank.articulationNames) out.str(name);
+  out.u32(static_cast<std::uint32_t>(bank.instrumentLayout.size()));
+  for (const config::BankInstrumentLayout& layout : bank.instrumentLayout) {
+    out.str(layout.name);
+    out.b(layout.drum);
+    out.u32(static_cast<std::uint32_t>(layout.regions.size()));
+    for (const config::BankRegionLayout& region : layout.regions) {
+      out.i32(region.articulation);
+      out.i32(region.keyLow);
+      out.i32(region.keyHigh);
+      out.i32(region.pan);
+      out.i32(region.rawPan);
+    }
+  }
+  out.b(bank.pwmPulse.has_value());
+  if (bank.pwmPulse.has_value()) {
+    const auto& pulse = *bank.pwmPulse;
+    out.u32(pulse.startAddress);
+    out.u32(pulse.loopAddress);
+    out.u64(pulse.attackBytes);
+    out.f64(pulse.lfoHz);
+    out.f64(pulse.updateHz);
+    out.f64(pulse.dutyMin);
+    out.f64(pulse.dutyMax);
+    out.u32(static_cast<std::uint32_t>(pulse.frames.size()));
+    for (const auto& frame : pulse.frames) out.blob(frame);
+  }
+  out.u32(static_cast<std::uint32_t>(bank.streamedSamples.size()));
+  for (const play::AkaoBank::StreamedSample& sample : bank.streamedSamples) {
+    out.u32(sample.startAddress);
+    out.u32(sample.loopAddress);
+    out.u64(sample.attackBytes);
+    out.f64(sample.updateHz);
+    out.u64(sample.staticFrame);
+    out.u32(static_cast<std::uint32_t>(sample.frames.size()));
+    for (const auto& frame : sample.frames) out.blob(frame);
+  }
+  out.b(bank.streamedCapture.has_value());
+  if (bank.streamedCapture.has_value()) {
+    const auto& capture = *bank.streamedCapture;
+    out.str(capture.title);
+    out.str(capture.game);
+    out.u32(capture.framesCovered);
+    out.u32(capture.samples);
+    out.u16(capture.playedSlots);
+    out.u16(capture.staticPlayedSlots);
+    out.u64(capture.animatedDirPayloads);
+    out.f64(capture.residentPwmHz);
+    out.u64(capture.residentPwmStates);
+  }
+  out.u64(bank.percussionRows);
+  out.u64(bank.percussionFirstRow);
+  out.b(bank.programMapIsPerSong);
+}
+
+bool readBank(Reader& in, play::AkaoBank& bank) {
+  bank.id = in.u16();
+  bank.spuDest = in.u32();
+  bank.sampleOffsetInImage = in.u32();
+  bank.sampleSize = in.u32();
+  bank.samples = in.blob();
+  bank.articulationTableOffsetInImage = in.u32();
+  const std::uint32_t collectionCount = in.u32();
+  if (!in.ok || collectionCount > 4096) {
+    in.ok = false;
+    in.error = "Malformed project: implausible collection count";
+    return false;
+  }
+  bank.collections.resize(collectionCount);
+  for (auto& collection : bank.collections) {
+    collection.spuDest = in.u32();
+    collection.sampleOffsetInImage = in.u32();
+    collection.sampleSize = in.u32();
+    collection.samples = in.blob();
+    collection.tableOffsetInImage = in.u32();
+    collection.startingArtId = in.u32();
+    const std::uint32_t artCount = in.u32();
+    if (!in.ok || artCount > 1000000) {
+      in.ok = false;
+      in.error = "Malformed project: implausible articulation count";
+      return false;
+    }
+    collection.articulations.resize(artCount);
+    for (auto& art : collection.articulations) {
+      if (!readArticulation(in, art)) return false;
+    }
+  }
+  const std::uint32_t artCount = in.u32();
+  if (!in.ok || artCount > 1000000) {
+    in.ok = false;
+    in.error = "Malformed project: implausible articulation count";
+    return false;
+  }
+  bank.articulations.resize(artCount);
+  for (auto& art : bank.articulations) {
+    if (!readArticulation(in, art)) return false;
+  }
+  const std::uint32_t programMapCount = in.u32();
+  if (!in.ok || programMapCount > 1000000) {
+    in.ok = false;
+    return false;
+  }
+  bank.programMap.resize(programMapCount);
+  for (std::int32_t& value : bank.programMap) value = in.i32();
+  const std::uint32_t namesCount = in.u32();
+  if (!in.ok || namesCount > 1000000) {
+    in.ok = false;
+    return false;
+  }
+  bank.articulationNames.resize(namesCount);
+  for (std::string& name : bank.articulationNames) name = in.str();
+  const std::uint32_t layoutCount = in.u32();
+  if (!in.ok || layoutCount > 100000) {
+    in.ok = false;
+    return false;
+  }
+  bank.instrumentLayout.resize(layoutCount);
+  for (auto& layout : bank.instrumentLayout) {
+    layout.name = in.str();
+    layout.drum = in.b();
+    const std::uint32_t regionCount = in.u32();
+    if (!in.ok || regionCount > 1000000) {
+      in.ok = false;
+      return false;
+    }
+    layout.regions.resize(regionCount);
+    for (auto& region : layout.regions) {
+      region.articulation = in.i32();
+      region.keyLow = in.i32();
+      region.keyHigh = in.i32();
+      region.pan = in.i32();
+      region.rawPan = in.i32();
+    }
+  }
+  const bool hasPulse = in.b();
+  if (hasPulse) {
+    play::AkaoBank::PwmPulse pulse;
+    pulse.startAddress = in.u32();
+    pulse.loopAddress = in.u32();
+    pulse.attackBytes = static_cast<std::size_t>(in.u64());
+    pulse.lfoHz = in.f64();
+    pulse.updateHz = in.f64();
+    pulse.dutyMin = in.f64();
+    pulse.dutyMax = in.f64();
+    const std::uint32_t frameCount = in.u32();
+    if (!in.ok || frameCount > 100000) {
+      in.ok = false;
+      return false;
+    }
+    pulse.frames.resize(frameCount);
+    for (auto& frame : pulse.frames) frame = in.blob();
+    bank.pwmPulse = std::move(pulse);
+  }
+  const std::uint32_t streamedCount = in.u32();
+  if (!in.ok || streamedCount > 100000) {
+    in.ok = false;
+    return false;
+  }
+  bank.streamedSamples.resize(streamedCount);
+  for (auto& sample : bank.streamedSamples) {
+    sample.startAddress = in.u32();
+    sample.loopAddress = in.u32();
+    sample.attackBytes = static_cast<std::size_t>(in.u64());
+    sample.updateHz = in.f64();
+    sample.staticFrame = static_cast<std::size_t>(in.u64());
+    const std::uint32_t frameCount = in.u32();
+    if (!in.ok || frameCount > 100000) {
+      in.ok = false;
+      return false;
+    }
+    sample.frames.resize(frameCount);
+    for (auto& frame : sample.frames) frame = in.blob();
+  }
+  const bool hasCapture = in.b();
+  if (hasCapture) {
+    play::AkaoBank::StreamedSampleCaptureSummary capture;
+    capture.title = in.str();
+    capture.game = in.str();
+    capture.framesCovered = in.u32();
+    capture.samples = in.u32();
+    capture.playedSlots = in.u16();
+    capture.staticPlayedSlots = in.u16();
+    capture.animatedDirPayloads = static_cast<std::size_t>(in.u64());
+    capture.residentPwmHz = in.f64();
+    capture.residentPwmStates = static_cast<std::size_t>(in.u64());
+    bank.streamedCapture = std::move(capture);
+  }
+  bank.percussionRows = static_cast<std::size_t>(in.u64());
+  bank.percussionFirstRow = static_cast<std::size_t>(in.u64());
+  bank.programMapIsPerSong = in.b();
+  return in.ok;
+}
+
+// ---------------------------------------------------------------------------------------------
+// instrument model
+// ---------------------------------------------------------------------------------------------
+
+void writeEnvelope(Writer& out, const config::InstrumentEnvelope& envelope) {
+  out.i32(envelope.attack);
+  out.i32(envelope.sustainRate);
+  out.i32(envelope.sustainMode);
+  out.i32(envelope.releaseRate);
+}
+
+void writeModel(Writer& out, const config::InstrumentModel& model) {
+  out.u32(static_cast<std::uint32_t>(model.samples.size()));
+  for (const config::Sample& sample : model.samples) {
+    out.i32(sample.id);
+    out.str(sample.name);
+    out.str(sample.source);
+    out.i32(sample.generalMidiPatch);
+    out.i32(sample.generalMidiBank);
+    out.i32(sample.drumNote);
+    out.u32(sample.spuStart);
+    out.u32(sample.spuLoop);
+    out.i32(sample.unityKey);
+    out.i32(sample.fineTuneCents);
+  }
+  out.u32(static_cast<std::uint32_t>(model.instruments.size()));
+  for (const config::Instrument& instrument : model.instruments) {
+    out.i32(instrument.program);
+    out.str(instrument.name);
+    out.str(instrument.source);
+    out.i32(instrument.generalMidiPatch);
+    out.i32(instrument.generalMidiBank);
+    out.i32(instrument.drumNote);
+    out.u8(static_cast<std::uint8_t>(instrument.kind));
+    out.u32(static_cast<std::uint32_t>(instrument.samples.size()));
+    for (const int id : instrument.samples) out.i32(id);
+    out.u32(static_cast<std::uint32_t>(instrument.regions.size()));
+    for (const config::InstrumentRegion& region : instrument.regions) {
+      out.i32(region.lowKey);
+      out.i32(region.highKey);
+      out.i32(region.sample);
+      out.i32(region.volume);
+      writeEnvelope(out, region.envelope);
+      out.i32(region.pan);
+      out.i32(region.reverb);
+    }
+    out.u32(static_cast<std::uint32_t>(instrument.drumRecords.size()));
+    for (const config::InstrumentDrumRecord& record : instrument.drumRecords) {
+      out.i32(record.key);
+      out.i32(record.sample);
+      out.i32(record.relUnityKey);
+      out.i32(record.volume);
+      out.i32(record.pan);
+      out.i32(record.reverb);
+      writeEnvelope(out, record.envelope);
+    }
+    out.b(instrument.observedDrumUse);
+  }
+}
+
+bool readModel(Reader& in, config::InstrumentModel& model) {
+  const std::uint32_t sampleCount = in.u32();
+  if (!in.ok || sampleCount > 1000000) {
+    in.ok = false;
+    in.error = "Malformed project: implausible sample count";
+    return false;
+  }
+  model.samples.resize(sampleCount);
+  for (auto& sample : model.samples) {
+    sample.id = in.i32();
+    sample.name = in.str();
+    sample.source = in.str();
+    sample.generalMidiPatch = in.i32();
+    sample.generalMidiBank = in.i32();
+    sample.drumNote = in.i32();
+    sample.spuStart = in.u32();
+    sample.spuLoop = in.u32();
+    sample.unityKey = in.i32();
+    sample.fineTuneCents = in.i32();
+  }
+  const std::uint32_t instrumentCount = in.u32();
+  if (!in.ok || instrumentCount > 1000000) {
+    in.ok = false;
+    in.error = "Malformed project: implausible instrument count";
+    return false;
+  }
+  model.instruments.resize(instrumentCount);
+  for (auto& instrument : model.instruments) {
+    instrument.program = in.i32();
+    instrument.name = in.str();
+    instrument.source = in.str();
+    instrument.generalMidiPatch = in.i32();
+    instrument.generalMidiBank = in.i32();
+    instrument.drumNote = in.i32();
+    const std::uint8_t kind = in.u8();
+    instrument.kind = kind == 1 ? config::InstrumentKind::Drum : config::InstrumentKind::Melodic;
+    const std::uint32_t sampleIds = in.u32();
+    if (!in.ok || sampleIds > 1000000) {
+      in.ok = false;
+      return false;
+    }
+    instrument.samples.resize(sampleIds);
+    for (int& id : instrument.samples) id = in.i32();
+    const std::uint32_t regionCount = in.u32();
+    if (!in.ok || regionCount > 1000000) {
+      in.ok = false;
+      return false;
+    }
+    instrument.regions.resize(regionCount);
+    for (auto& region : instrument.regions) {
+      region.lowKey = in.i32();
+      region.highKey = in.i32();
+      region.sample = in.i32();
+      region.volume = in.i32();
+      region.envelope.attack = in.i32();
+      region.envelope.sustainRate = in.i32();
+      region.envelope.sustainMode = in.i32();
+      region.envelope.releaseRate = in.i32();
+      region.pan = in.i32();
+      region.reverb = in.i32();
+    }
+    const std::uint32_t recordCount = in.u32();
+    if (!in.ok || recordCount > 1000000) {
+      in.ok = false;
+      return false;
+    }
+    instrument.drumRecords.resize(recordCount);
+    for (auto& record : instrument.drumRecords) {
+      record.key = in.i32();
+      record.sample = in.i32();
+      record.relUnityKey = in.i32();
+      record.volume = in.i32();
+      record.pan = in.i32();
+      record.reverb = in.i32();
+      record.envelope.attack = in.i32();
+      record.envelope.sustainRate = in.i32();
+      record.envelope.sustainMode = in.i32();
+      record.envelope.releaseRate = in.i32();
+    }
+    instrument.observedDrumUse = in.b();
+  }
+  return in.ok;
+}
+
+// ---------------------------------------------------------------------------------------------
+// velocities
+// ---------------------------------------------------------------------------------------------
+
+void writeVelocities(Writer& out, const codec::akao::Sequence& seq, const edit::NoteVelocities& table) {
+  std::vector<std::tuple<std::uint8_t, std::uint32_t, std::uint8_t>> entries;
+  for (std::size_t track = 0; track < seq.tracks.size() && track <= 255; ++track) {
+    for (const codec::akao::Event& event : seq.tracks[track].events) {
+      if (event.category != codec::akao::Category::Note) continue;
+      const int velocity = table.get(static_cast<std::uint8_t>(track), event.offset);
+      if (velocity == edit::NoteVelocities::kDefault) continue;
+      entries.emplace_back(static_cast<std::uint8_t>(track), event.offset,
+                           static_cast<std::uint8_t>(velocity));
+    }
+  }
+  out.u32(static_cast<std::uint32_t>(entries.size()));
+  for (const auto& [track, offset, velocity] : entries) {
+    out.u8(track);
+    out.u32(offset);
+    out.u8(velocity);
+  }
+}
+
+bool readVelocities(Reader& in, const codec::akao::Sequence& seq, edit::NoteVelocities& table) {
+  const std::uint32_t count = in.u32();
+  if (!in.ok || count > 10'000'000) {
+    in.ok = false;
+    in.error = "Malformed project: implausible velocity count";
+    return false;
+  }
+  for (std::uint32_t i = 0; i < count; ++i) {
+    const std::uint8_t track = in.u8();
+    const std::uint32_t offset = in.u32();
+    const std::uint8_t velocity = in.u8();
+    if (!in.ok) return false;
+    if (track >= seq.tracks.size()) {
+      in.ok = false;
+      in.error = "Malformed project: a velocity entry names a track that does not exist";
+      return false;
+    }
+    bool found = false;
+    for (const codec::akao::Event& event : seq.tracks[track].events) {
+      if (event.offset == offset && event.category == codec::akao::Category::Note) {
+        found = true;
+        break;
+      }
+    }
+    if (!found) {
+      in.ok = false;
+      in.error = "Malformed project: a velocity entry names no note";
+      return false;
+    }
+    table.set(track, offset, velocity);
+  }
+  return in.ok;
+}
+
+// ---------------------------------------------------------------------------------------------
+// container
+// ---------------------------------------------------------------------------------------------
+
+struct ChunkData {
+  std::string id;  // exactly 4 chars
+  std::vector<std::uint8_t> bytes;
+};
+
+std::optional<std::vector<std::uint8_t>> readFileBytes(const std::string& path, std::string* error) {
+  std::ifstream in(path, std::ios::binary);
+  if (!in) {
+    if (error != nullptr) *error = "Failed to open project: " + path;
+    return std::nullopt;
+  }
+  std::vector<std::uint8_t> bytes((std::istreambuf_iterator<char>(in)),
+                                  std::istreambuf_iterator<char>());
+  if (in.bad()) {
+    if (error != nullptr) *error = "Failed to read project: " + path;
+    return std::nullopt;
+  }
+  return bytes;
+}
+
+}  // namespace
+
+std::optional<std::vector<std::uint8_t>> encodeProject(const Project& project, std::string* error) {
+  auto fail = [error](std::string message) -> std::optional<std::vector<std::uint8_t>> {
+    if (error != nullptr) *error = std::move(message);
+    return std::nullopt;
+  };
+
+  std::vector<ChunkData> chunks;
+  {
+    Writer out;
+    writeSequence(out, project.sequence);
+    chunks.push_back(ChunkData{"SEQ0", std::move(out.bytes)});
+  }
+  {
+    Writer out;
+    writeBank(out, project.bank);
+    chunks.push_back(ChunkData{"BANK", std::move(out.bytes)});
+  }
+  {
+    Writer out;
+    writeModel(out, project.instrumentModel);
+    chunks.push_back(ChunkData{"IMOD", std::move(out.bytes)});
+  }
+  {
+    Writer out;
+    writeVelocities(out, project.sequence, project.velocities);
+    chunks.push_back(ChunkData{"NVEL", std::move(out.bytes)});
+  }
+  if (!project.nativeImage.empty()) {
+    chunks.push_back(ChunkData{"NIMG", project.nativeImage});
+  }
+  if (!project.soundFont.empty()) {
+    chunks.push_back(ChunkData{"SF2F", project.soundFont});
+  }
+  {
+    Writer out;
+    out.u32(kProjectVersion);  // SIDE carries the side-table version and reserved room.
+    out.u32(0);
+    chunks.push_back(ChunkData{"SIDE", std::move(out.bytes)});
+  }
+
+  // MANF is fixed-size once the provenance strings and chunk ids are known: build the table with
+  // placeholder offsets, measure it, then patch the real offsets.
+  Writer manf;
+  manf.u32(kProjectVersion);
+  manf.u32((project.nativeAnchor ? 1u : 0u) | (project.nativeImage.empty() ? 0u : 2u) |
+           (project.soundFont.empty() ? 0u : 4u));
+  manf.str(project.sourceDriver);
+  manf.str(project.targetDriver);
+  manf.str(project.sourceName);
+  manf.str(project.sourceContainer);
+  manf.str(project.soundFontName);
+  manf.u32(static_cast<std::uint32_t>(chunks.size() + 2));  // these chunks + MANF + END
+  for (const ChunkData& chunk : chunks) {
+    manf.bytes.insert(manf.bytes.end(), chunk.id.begin(), chunk.id.end());
+    manf.u32(0);
+    manf.u32(static_cast<std::uint32_t>(chunk.bytes.size()));
+    manf.u32(crc32(chunk.bytes.data(), chunk.bytes.size()));
+  }
+  // Two placeholder entries for MANF and END; the layout patch below fills their offset/size fields
+  // (the MANF entry carries CRC 0 and the loader skips it because it cannot checksum itself).
+  for (int i = 0; i < 32; ++i) manf.bytes.push_back(0);
+
+  auto chunkEntryOffset = [&](std::size_t index) -> std::size_t {
+    // Provenance strings have known lengths; recompute the fixed preamble size instead of searching.
+    std::size_t preamble = 8;
+    for (const std::string* text : {&project.sourceDriver, &project.targetDriver, &project.sourceName,
+                                    &project.sourceContainer, &project.soundFontName}) {
+      preamble += 4 + text->size();
+    }
+    preamble += 4;  // chunk count
+    return preamble + index * 16;
+  };
+
+  // Layout: RIFF(12) + MANF(8 + manfSize padded) + chunks... + END(8).
+  const std::size_t manfSize = manf.bytes.size();
+  std::vector<std::pair<std::uint32_t, std::uint32_t>> layout;  // offset, size (with pad)
+  std::uint64_t cursor = 12 + 8 + manfSize + (manfSize % 2);
+  for (const ChunkData& chunk : chunks) {
+    layout.emplace_back(static_cast<std::uint32_t>(cursor), static_cast<std::uint32_t>(chunk.bytes.size()));
+    cursor += 8 + chunk.bytes.size() + (chunk.bytes.size() % 2);
+  }
+  const std::uint32_t endOffset = static_cast<std::uint32_t>(cursor);
+  cursor += 8;
+  if (cursor > 0xFFFFFFFFull) return fail("Project too large for the v1 container (> 4 GiB)");
+
+  // Patch the chunk table offsets.
+  for (std::size_t i = 0; i < chunks.size(); ++i) {
+    const std::size_t entry = chunkEntryOffset(i);
+    Writer patch;
+    patch.u32(layout[i].first);
+    std::copy(patch.bytes.begin(), patch.bytes.end(),
+              manf.bytes.begin() + static_cast<std::ptrdiff_t>(entry + 4));
+  }
+  // Patch the MANF and END entries: MANF follows the RIFF header, END is last. Their ids are placeholders
+  // (all zero) until here, and their size/offset fields become readable only after the layout is known.
+  {
+    const std::size_t manfEntry = chunkEntryOffset(chunks.size());
+    const char manfId[4] = {'M', 'A', 'N', 'F'};
+    std::copy(manfId, manfId + 4, manf.bytes.begin() + static_cast<std::ptrdiff_t>(manfEntry));
+    Writer patch;
+    patch.u32(12);
+    patch.u32(static_cast<std::uint32_t>(manfSize));
+    patch.u32(0);  // a chunk cannot checksum itself; the loader skips MANF's CRC
+    std::copy(patch.bytes.begin(), patch.bytes.end(),
+              manf.bytes.begin() + static_cast<std::ptrdiff_t>(manfEntry + 4));
+    const std::size_t endEntry = chunkEntryOffset(chunks.size() + 1);
+    const char endId[4] = {'E', 'N', 'D', ' '};
+    std::copy(endId, endId + 4, manf.bytes.begin() + static_cast<std::ptrdiff_t>(endEntry));
+    Writer endPatch;
+    endPatch.u32(endOffset);
+    endPatch.u32(0);
+    endPatch.u32(0);
+    std::copy(endPatch.bytes.begin(), endPatch.bytes.end(),
+              manf.bytes.begin() + static_cast<std::ptrdiff_t>(endEntry + 4));
+  }
+
+  // RIFF + MANF + chunks + END.
+  std::vector<std::uint8_t> out;
+  out.reserve(static_cast<std::size_t>(cursor));
+  out.insert(out.end(), {'R', 'I', 'F', 'F'});
+  {
+    Writer size;
+    size.u32(static_cast<std::uint32_t>(cursor - 8));
+    out.insert(out.end(), size.bytes.begin(), size.bytes.end());
+  }
+  out.insert(out.end(), {'8', 'C', 'T', ' '});
+  appendChunk(out, "MANF", manf.bytes);
+  for (const ChunkData& chunk : chunks) appendChunk(out, chunk.id.c_str(), chunk.bytes);
+  appendChunk(out, "END ", {});
+  if (out.size() != cursor) return fail("Internal project layout error");
+  return out;
+}
+
+std::optional<Project> decodeProject(const std::vector<std::uint8_t>& bytes, std::string* error) {
+  auto fail = [error](std::string message) -> std::optional<Project> {
+    if (error != nullptr) *error = std::move(message);
+    return std::nullopt;
+  };
+  if (bytes.size() < 12) return fail("Not a project file: too short for a RIFF header");
+  if (std::memcmp(bytes.data(), "RIFF", 4) != 0 || std::memcmp(bytes.data() + 8, "8CT ", 4) != 0) {
+    return fail("Not a project file: the RIFF form is not 8CT");
+  }
+  const std::uint32_t riffSize = static_cast<std::uint32_t>(bytes[4]) |
+                                 (static_cast<std::uint32_t>(bytes[5]) << 8) |
+                                 (static_cast<std::uint32_t>(bytes[6]) << 16) |
+                                 (static_cast<std::uint32_t>(bytes[7]) << 24);
+  if (static_cast<std::size_t>(riffSize) + 8 > bytes.size()) {
+    return fail("Malformed project: the RIFF size runs past the file");
+  }
+  const std::size_t fileEnd = static_cast<std::size_t>(riffSize) + 8;
+
+  std::map<std::string, std::pair<std::size_t, std::size_t>> spans;  // id -> (payload offset, size)
+  std::size_t offset = 12;
+  bool sawEnd = false;
+  std::vector<std::uint8_t> manfBytes;
+  while (offset + 8 <= fileEnd) {
+    const std::string id(reinterpret_cast<const char*>(bytes.data() + offset), 4);
+    const std::uint32_t size = static_cast<std::uint32_t>(bytes[offset + 4]) |
+                               (static_cast<std::uint32_t>(bytes[offset + 5]) << 8) |
+                               (static_cast<std::uint32_t>(bytes[offset + 6]) << 16) |
+                               (static_cast<std::uint32_t>(bytes[offset + 7]) << 24);
+    const std::size_t payload = offset + 8;
+    if (payload + size > fileEnd) return fail("Malformed project: chunk '" + id + "' runs past the file");
+    if (id == "MANF") manfBytes.assign(bytes.begin() + static_cast<std::ptrdiff_t>(payload),
+                                       bytes.begin() + static_cast<std::ptrdiff_t>(payload + size));
+    else if (id == "END ") sawEnd = true;
+    else spans[id] = {payload, size};
+    offset = payload + size + (size % 2);
+  }
+  if (manfBytes.empty()) return fail("Malformed project: no MANF chunk");
+  if (!sawEnd) return fail("Malformed project: no END chunk (the file is truncated)");
+  if (spans.count("SEQ0") == 0) return fail("Malformed project: no sequence chunk");
+  if (spans.count("BANK") == 0) return fail("Malformed project: no bank chunk");
+  if (spans.count("IMOD") == 0) return fail("Malformed project: no instrument-model chunk");
+
+  Reader manifest{manfBytes};
+  const std::uint32_t version = manifest.u32();
+  if (version != kProjectVersion) {
+    return fail("Unsupported project version " + std::to_string(version) + " (this build writes " +
+                std::to_string(kProjectVersion) + ")");
+  }
+  const std::uint32_t flags = manifest.u32();
+  Project project;
+  project.nativeAnchor = (flags & 1u) != 0;
+  project.sourceDriver = manifest.str();
+  project.targetDriver = manifest.str();
+  project.sourceName = manifest.str();
+  project.sourceContainer = manifest.str();
+  project.soundFontName = manifest.str();
+  const std::uint32_t chunkCount = manifest.u32();
+  if (!manifest.ok || chunkCount > kMaxChunkCount) {
+    return fail("Malformed project: implausible chunk count");
+  }
+  // Verify the declared table against the chunks actually present: every declared chunk must exist with the
+  // same size and CRC. (The writer lists MANF and END too; only data chunks can be checked here.)
+  for (std::uint32_t i = 0; i < chunkCount; ++i) {
+    std::string id(4, '\0');
+    for (char& c : id) c = static_cast<char>(manifest.u8());
+    const std::uint32_t chunkOffset = manifest.u32();
+    const std::uint32_t chunkSize = manifest.u32();
+    const std::uint32_t chunkCrc = manifest.u32();
+    if (!manifest.ok) return fail("Malformed project: the manifest's chunk table is truncated");
+    const auto it = spans.find(id);
+    if (it == spans.end()) {
+      if (id == "MANF" || id == "END ") continue;
+      return fail("Malformed project: a manifest entry names a missing chunk '" + id + "'");
+    }
+    if (it->second.second != chunkSize) {
+      return fail("Malformed project: chunk '" + id + "' has the wrong size");
+    }
+    const std::uint32_t actual = crc32(bytes.data() + it->second.first, it->second.second);
+    if (actual != chunkCrc) return fail("Malformed project: chunk '" + id + "' fails its CRC check");
+    (void)chunkOffset;
+  }
+
+  Reader seqReader{std::span<const std::uint8_t>(bytes.data() + spans["SEQ0"].first,
+                                                 spans["SEQ0"].second)};
+  if (!readSequence(seqReader, project.sequence) || !seqReader.atEnd()) {
+    return fail(seqReader.error.empty() ? "Malformed project: the sequence chunk is not fully readable"
+                                        : seqReader.error);
+  }
+  Reader bankReader{std::span<const std::uint8_t>(bytes.data() + spans["BANK"].first,
+                                                  spans["BANK"].second)};
+  if (!readBank(bankReader, project.bank) || !bankReader.atEnd()) {
+    return fail(bankReader.error.empty() ? "Malformed project: the bank chunk is not fully readable"
+                                         : bankReader.error);
+  }
+  Reader modelReader{std::span<const std::uint8_t>(bytes.data() + spans["IMOD"].first,
+                                                   spans["IMOD"].second)};
+  if (!readModel(modelReader, project.instrumentModel) || !modelReader.atEnd()) {
+    return fail(modelReader.error.empty()
+                    ? "Malformed project: the instrument-model chunk is not fully readable"
+                    : modelReader.error);
+  }
+  if (const auto it = spans.find("NVEL"); it != spans.end()) {
+    Reader velocityReader{std::span<const std::uint8_t>(bytes.data() + it->second.first,
+                                                        it->second.second)};
+    if (!readVelocities(velocityReader, project.sequence, project.velocities) ||
+        !velocityReader.atEnd()) {
+      return fail(velocityReader.error.empty()
+                      ? "Malformed project: the velocity chunk is not fully readable"
+                      : velocityReader.error);
+    }
+  }
+  if (const auto it = spans.find("NIMG"); it != spans.end()) {
+    project.nativeImage.assign(bytes.begin() + static_cast<std::ptrdiff_t>(it->second.first),
+                               bytes.begin() + static_cast<std::ptrdiff_t>(it->second.first +
+                                                                           it->second.second));
+  }
+  if (const auto it = spans.find("SF2F"); it != spans.end()) {
+    project.soundFont.assign(bytes.begin() + static_cast<std::ptrdiff_t>(it->second.first),
+                             bytes.begin() + static_cast<std::ptrdiff_t>(it->second.first +
+                                                                         it->second.second));
+  }
+  return project;
+}
+
+std::optional<SaveReport> saveProject(const std::string& path, const Project& project,
+                                      std::string* error) {
+  auto bytes = encodeProject(project, error);
+  if (!bytes.has_value()) return std::nullopt;
+  const std::filesystem::path target(path);
+  const std::filesystem::path temporary =
+      target.parent_path() / (target.filename().string() + ".tmp-" + std::to_string(0));
+  {
+    std::ofstream out(temporary, std::ios::binary | std::ios::trunc);
+    if (!out) {
+      if (error != nullptr) *error = "Failed to open the project file for writing: " + path;
+      return std::nullopt;
+    }
+    out.write(reinterpret_cast<const char*>(bytes->data()),
+              static_cast<std::streamsize>(bytes->size()));
+    out.flush();
+    if (!out) {
+      if (error != nullptr) *error = "Failed to write the project file: " + path;
+      std::error_code ignored;
+      std::filesystem::remove(temporary, ignored);
+      return std::nullopt;
+    }
+  }
+  std::error_code renameError;
+  std::filesystem::rename(temporary, target, renameError);
+  if (renameError) {
+    if (error != nullptr) *error = "Failed to replace the project file: " + renameError.message();
+    std::error_code ignored;
+    std::filesystem::remove(temporary, ignored);
+    return std::nullopt;
+  }
+  SaveReport report;
+  report.path = path;
+  report.bytes = bytes->size();
+  report.chunks = 0;
+  // Count the chunks the same way the encoder wrote them (MANF + data + END).
+  report.chunks = 2 + static_cast<std::uint32_t>(project.nativeImage.empty() ? 0 : 1) +
+                  static_cast<std::uint32_t>(project.soundFont.empty() ? 0 : 1) + 5;
+  return report;
+}
+
+std::optional<Project> loadProject(const std::string& path, std::string* error) {
+  auto bytes = readFileBytes(path, error);
+  if (!bytes.has_value()) return std::nullopt;
+  return decodeProject(*bytes, error);
+}
+
+}  // namespace akseq::project
