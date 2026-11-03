@@ -84,17 +84,17 @@ struct TrackBuilder {
     event.insert(event.end(), payload.begin(), payload.end());
     add(at, event);
   }
+  void marker(std::uint32_t at, const std::string& text) {
+    std::vector<std::uint8_t> event = {0xFF, 0x06};
+    for (std::uint8_t b : vlq(static_cast<std::uint32_t>(text.size()))) event.push_back(b);
+    event.insert(event.end(), text.begin(), text.end());
+    add(at, event);
+  }
   void tempo(std::uint32_t at, std::uint32_t usPerBeat) {
     std::vector<std::uint8_t> event = {0xFF, 0x51, 0x03,
                                        static_cast<std::uint8_t>((usPerBeat >> 16) & 0xFF),
                                        static_cast<std::uint8_t>((usPerBeat >> 8) & 0xFF),
                                        static_cast<std::uint8_t>(usPerBeat & 0xFF)};
-    add(at, event);
-  }
-  void marker(std::uint32_t at, const std::string& text) {
-    std::vector<std::uint8_t> event = {0xFF, 0x06};
-    for (std::uint8_t b : vlq(static_cast<std::uint32_t>(text.size()))) event.push_back(b);
-    event.insert(event.end(), text.begin(), text.end());
     add(at, event);
   }
 };
@@ -841,6 +841,118 @@ void testPedalAftertouchLegatoReset() {
       if (line.find("reset SysEx: 1") != std::string::npos) reported = true;
     }
     check(reported, "reset: the report names the honoured reset");
+    fs::remove(kTmp);
+  }
+}
+
+void testStructureLoops() {
+  using namespace akseq::codec::akao;
+  Fixture fix;
+
+  auto collect = [](const akseq::codec::akao::Sequence& seq, std::uint8_t opcode) {
+    std::vector<const akseq::codec::akao::Event*> found;
+    for (const auto& track : seq.tracks) {
+      for (const auto& e : track.events) {
+        if (e.opcode == opcode) found.push_back(&e);
+      }
+    }
+    return found;
+  };
+  auto noteEvents = [](const akseq::codec::akao::Sequence& seq) {
+    int n = 0;
+    for (const auto& track : seq.tracks) {
+      for (const auto& e : track.events) {
+        if (e.category == Category::Note) ++n;
+      }
+    }
+    return n;
+  };
+
+  // 1. The file's own loop markers become a whole-song 0xC8/0xCA pair plus editor markers.
+  {
+    TrackBuilder t;
+    t.pc(0, 0, 0);
+    t.marker(48, "loopStart");
+    t.marker(144, "loopEnd");
+    t.noteOn(0, 0, 60, 100);
+    t.noteOn(96, 0, 64, 100);
+    t.noteOff(192, 0, 60);
+    t.noteOff(192, 0, 64);
+    check(writeBytes(kTmp, assemble(0, 48, {finish(t)})), "loop: temp file written");
+    akseq::midi::MidiImportResult result;
+    akseq::midi::MidiImportOptions options;
+    options.targetDriverId = "ff7";
+    options.choices.repeats.how = akseq::midi::MidiEffectChoice::Native;
+    options.choices.repeats.preferFileMarkers = true;
+    check(akseq::midi::importMidiFile(kTmp, fix.model, options, result), "loop: import runs");
+    check(collect(result.sequence, 0xC8).size() == 1, "loop: one LoopStart is written");
+    check(collect(result.sequence, 0xCA).size() == 1, "loop: one LoopAgain is written");
+    bool loopMarker = false;
+    for (const auto& marker : result.sequence.markers) {
+      if (marker.name == "Loop Start") loopMarker = true;
+    }
+    check(loopMarker, "loop: the editor markers carry Loop Start");
+    bool reported = false;
+    for (const std::string& line : result.report) {
+      if (line.find("song loop:") != std::string::npos) reported = true;
+    }
+    check(reported, "loop: the report names the imported song loop");
+    fs::remove(kTmp);
+  }
+
+  // 2. Repeated bars fold into a counted 0xC8/0xC9 loop on a target that can carry it.
+  {
+    TrackBuilder t;
+    t.pc(0, 0, 0);
+    t.noteOn(0, 0, 60, 100);
+    t.noteOff(48, 0, 60);
+    t.noteOn(96, 0, 64, 100);
+    t.noteOff(144, 0, 64);
+    t.noteOn(192, 0, 60, 100);  // bar 2 repeats bar 1
+    t.noteOff(240, 0, 60);
+    t.noteOn(288, 0, 64, 100);
+    t.noteOff(336, 0, 64);
+    check(writeBytes(kTmp, assemble(0, 48, {finish(t)})), "repeats: temp file written");
+    akseq::midi::MidiImportResult result;
+    akseq::midi::MidiImportOptions options;
+    options.targetDriverId = "ff7";
+    options.choices.repeats.how = akseq::midi::MidiEffectChoice::Native;
+    options.choices.repeats.preferFileMarkers = false;
+    check(akseq::midi::importMidiFile(kTmp, fix.model, options, result), "repeats: import runs");
+    check(collect(result.sequence, 0xC8).size() == 1, "repeats: one LoopStart is written");
+    const auto loopUntil = collect(result.sequence, 0xC9);
+    check(loopUntil.size() == 1, "repeats: one LoopUntil is written");
+    check(!loopUntil.empty() && loopUntil[0]->operand == 2, "repeats: the pass count is 2");
+    check(noteEvents(result.sequence) == 2, "repeats: the duplicated bar's notes were removed");
+    bool applied = false;
+    for (const std::string& line : result.applied) {
+      if (line.find("repeated bars folded") != std::string::npos) applied = true;
+    }
+    check(applied, "repeats: the applied line says the bars were folded");
+    fs::remove(kTmp);
+  }
+
+  // 3. A target that expands counted loops keeps the notation written out and says so.
+  {
+    TrackBuilder t;
+    t.pc(0, 0, 0);
+    t.noteOn(0, 0, 60, 100);
+    t.noteOff(48, 0, 60);
+    t.noteOn(96, 0, 64, 100);
+    t.noteOff(144, 0, 64);
+    t.noteOn(192, 0, 60, 100);
+    t.noteOff(240, 0, 60);
+    t.noteOn(288, 0, 64, 100);
+    t.noteOff(336, 0, 64);
+    check(writeBytes(kTmp, assemble(0, 48, {finish(t)})), "repeats: ffx temp file written");
+    akseq::midi::MidiImportResult result;
+    akseq::midi::MidiImportOptions options;
+    options.targetDriverId = "ffx";
+    options.choices.repeats.how = akseq::midi::MidiEffectChoice::Native;
+    options.choices.repeats.preferFileMarkers = false;
+    check(akseq::midi::importMidiFile(kTmp, fix.model, options, result), "repeats: ffx import runs");
+    check(collect(result.sequence, 0xC8).empty(), "repeats: ffx writes no counted loop");
+    check(noteEvents(result.sequence) == 4, "repeats: ffx keeps every written note");
     fs::remove(kTmp);
   }
 }

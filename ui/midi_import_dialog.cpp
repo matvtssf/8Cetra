@@ -218,7 +218,13 @@ MidiImportDialog::MidiImportDialog(const Theme& theme, akseq::midi::MidiAnalysis
     legatoAvailable_ =
         capabilities != nullptr &&
         akseq::config::supportsNative(*capabilities, akseq::config::MidiEffectFamily::Legato);
+    repeatsAvailable_ = capabilities != nullptr &&
+                        (akseq::config::supportsNative(*capabilities,
+                                                       akseq::config::MidiEffectFamily::SongLoop) ||
+                         akseq::config::supportsNative(*capabilities,
+                                                       akseq::config::MidiEffectFamily::CountedLoop));
   }
+  loopDetected_ = !analysis_.loopPoints.empty();
 
   auto* vibratoRow = new QHBoxLayout();
   vibratoRow->setContentsMargins(0, 0, 0, 0);
@@ -371,6 +377,45 @@ MidiImportDialog::MidiImportDialog(const Theme& theme, akseq::midi::MidiAnalysis
   legatoRow->addStretch(1);
   column->addLayout(legatoRow);
 
+  // ---- repeated bars and the file's song loop (docs/153 §153.6) --------------------------------
+  auto* repeatsRow = new QHBoxLayout();
+  repeatsRow->setContentsMargins(0, 0, 0, 0);
+  repeatsRow->setSpacing(metrics::kPadSmall);
+  auto* repeatsLabel = new QLabel(locText("midiimport.repeats"), this);
+  repeatsLabel->setObjectName(QStringLiteral("formLabel"));
+  repeats_ = new QComboBox(this);
+  repeats_->setObjectName(QStringLiteral("midiImportRepeats"));
+  repeats_->addItem(locText("midiimport.repeats.baked"));
+  repeats_->addItem(locText("midiimport.repeats.fold"));
+  if (!repeatsAvailable_) {
+    repeats_->setEnabled(false);
+    repeats_->setToolTip(locText("midiimport.repeats.unavailable"));
+  }
+  repeatsRow->addWidget(repeatsLabel);
+  repeatsRow->addWidget(repeats_);
+  repeatsRow->addStretch(1);
+  column->addLayout(repeatsRow);
+
+  auto* passesRow = new QHBoxLayout();
+  passesRow->setContentsMargins(0, 0, 0, 0);
+  passesRow->setSpacing(metrics::kPadSmall);
+  auto* passesLabel = new QLabel(locText("midiimport.repeats.passes"), this);
+  passesLabel->setObjectName(QStringLiteral("formLabel"));
+  minPasses_ = new QSpinBox(this);
+  minPasses_->setObjectName(QStringLiteral("midiImportRepeatsPasses"));
+  minPasses_->setRange(2, 8);
+  minPasses_->setValue(2);
+  passesRow->addWidget(passesLabel);
+  passesRow->addWidget(minPasses_);
+  passesRow->addStretch(1);
+  column->addLayout(passesRow);
+
+  loopMarkers_ = new QCheckBox(locText("midiimport.repeats.markers"), this);
+  loopMarkers_->setObjectName(QStringLiteral("midiImportRepeatsMarkers"));
+  loopMarkers_->setChecked(loopDetected_);
+  loopMarkers_->setEnabled(loopDetected_ && repeatsAvailable_);
+  column->addWidget(loopMarkers_);
+
   auto* calibrationNote = new QLabel(locText("midiimport.calibration.defaults"), this);
   calibrationNote->setWordWrap(true);
   calibrationNote->setObjectName(QStringLiteral("midiImportCalibrationNote"));
@@ -457,6 +502,17 @@ void MidiImportDialog::applyPreset(int presetIndex) {
   if (legato_ != nullptr) {
     legato_->setCurrentIndex(recommended && legatoDetected_ && legatoAvailable_ ? 1 : 0);
   }
+  if (repeats_ != nullptr) {
+    repeats_->setCurrentIndex(recommended && repeatsAvailable_ ? 1 : 0);
+    if (loopMarkers_ != nullptr) {
+      loopMarkers_->setChecked(recommended && loopDetected_ && repeatsAvailable_);
+      loopMarkers_->setEnabled(loopDetected_ && repeatsAvailable_);
+    }
+    if (minPasses_ != nullptr) {
+      minPasses_->setValue(2);
+      minPasses_->setEnabled(repeats_->isEnabled() && repeats_->currentIndex() == 1);
+    }
+  }
   if (vibrato_ != nullptr) {
     if (vibratoDetected_ && vibratoNativeAvailable_) {
       vibrato_->setCurrentIndex(recommended ? 1 : 0);
@@ -506,6 +562,14 @@ void MidiImportDialog::readControlsIntoChoices() {
                           ? akseq::midi::MidiEffectChoice::Native
                           : akseq::midi::MidiEffectChoice::Baked;
   }
+  if (repeats_ != nullptr) {
+    choices_.repeats.how = repeats_->isEnabled() && repeats_->currentIndex() == 1
+                               ? akseq::midi::MidiEffectChoice::Native
+                               : akseq::midi::MidiEffectChoice::Baked;
+    choices_.repeats.preferFileMarkers =
+        loopMarkers_ != nullptr && loopMarkers_->isEnabled() && loopMarkers_->isChecked();
+    if (minPasses_ != nullptr) choices_.repeats.minPasses = minPasses_->value();
+  }
   if (vibrato_ != nullptr) {
     choices_.vibrato.how = vibrato_->isEnabled() && vibrato_->currentIndex() == 1
                                ? akseq::midi::MidiEffectChoice::Native
@@ -533,7 +597,8 @@ void MidiImportDialog::readControlsIntoChoices() {
 
 QString MidiImportDialog::summary() const {
   return QStringLiteral("midiimport: target=%1 preset=%2 levels=%3 reverb=%4 markers=%5 vibrato=%6 "
-                        "delay=%7 pitch=%8 sustain=%9 aftertouch=%10 legato=%11 peak=%12")
+                        "delay=%7 pitch=%8 sustain=%9 aftertouch=%10 legato=%11 repeats=%12 "
+                        "passes=%13 peak=%14")
       .arg(fromId(targetDriverId_))
       .arg(preset_ != nullptr ? preset_->currentText() : QString())
       .arg(levels_ != nullptr ? levels_->currentText() : QString())
@@ -546,6 +611,8 @@ QString MidiImportDialog::summary() const {
       .arg(sustain_ != nullptr ? sustain_->currentText() : QString())
       .arg(aftertouch_ != nullptr ? aftertouch_->currentText() : QString())
       .arg(legato_ != nullptr ? legato_->currentText() : QString())
+      .arg(repeats_ != nullptr ? repeats_->currentText() : QString())
+      .arg(minPasses_ != nullptr ? QString::number(minPasses_->value()) : QString())
       .arg(analysis_.peakNotes);
 }
 

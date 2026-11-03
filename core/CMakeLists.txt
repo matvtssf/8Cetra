@@ -109,6 +109,10 @@ set(AKSEQ_CORE_SOURCES
   # the channel's note spans into delay/constant/ramp/rate/depth facts. Shared by the analysis report and
   # the converter so what the modal shows and what is emitted cannot diverge.
   src/midi/midi_modulation.cpp
+  # MIDI STRUCTURE HELPERS (midi_structure.h) and REPEATED-BAR FOLDING (midi_repeats.h, docs/153 §153.6):
+  # loop-point conventions shared by analysis and conversion, and the bar-block folder that writes 0xC8/0xC9.
+  src/midi/midi_structure.cpp
+  src/midi/midi_repeats.cpp
   # THE MIDI PITCH GESTURE DETECTOR (midi_pitch.h, docs/153 §153.3): pitch-bend runs -> slides, so the
   # importer can write one length-carrying 0xA4 instead of a chain of instant steps. Shared by analysis and
   # conversion, like the modulation detector.

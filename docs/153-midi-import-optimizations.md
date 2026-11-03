@@ -328,3 +328,26 @@ now implemented end to end:
 - Tests: `tests/midi_import.cpp` pins ffx pedal `0xFB` down/up plus its report line, pressure→expression 70
   plus its applied line, one `0xCC` + one `0xCD`, and a GM reset that returns the following note to program 0
   with a "reset SysEx: 1" report line.
+### 153.11d M4 landing — repeated-bar folding and the file's own song loop
+
+- `midi_structure.{h,cpp}` (internal) — one place for the loop conventions: the Final-Fantasy text/marker
+  pair (`loopStart`/`loopEnd`, case/space/punctuation-insensitive), RPG Maker's CC 111 (open end), and the
+  EMIDI CC 116/117 pair. `analyzeMidiFile` and `importMidiFile` now read the same helper, so the loop point
+  the modal shows is the loop point the import writes.
+- `midi_repeats.{h,cpp}` — the user's "detect bars (not notes) of repeated sounds" half: per track and per
+  meter segment (a meter change starts a new bar and a new segment), exact bar-block signatures fold to one
+  kept block plus a counted `0xC8 LoopStart` / `0xC9 LoopUntil` pair with the total pass count (0 means 256
+  per the format). Greedy maximal fold, `minPasses`/`minBars` from the modal, empty blocks never folded, and
+  stale loop events are ignored so a re-import can fold again. Pure, fixture-free unit tests in
+  `tests/midi_repeats.cpp` (two/three copies, differing block, minPasses, minBars=2, stale pair).
+- Conversion: when the target's row keeps counted/song loops, the file's loop markers win when the user keeps
+  them ("Use the file's loop markers"): one `0xC8..0xCA` on every track with music inside plus `Loop Start`/
+  `Loop End` editor markers. Otherwise repeated bars fold per track; a target whose row expands loops (ffx)
+  keeps the notation written out and the applied lines say so. Every fold lands in the report with bar and
+  pass counts and the removed-event count.
+- Modal: "Repeated bars and loops" (bake expanded / fold counted loops), "Minimum repeats" (2..8) and "Use
+  the file's loop markers for the song loop", disabled with the target/absence reason; Recommended selects
+  folding where the target has either command. 6 new en+ja keys, resolved by `--ui-strings` in both locales.
+- Tests: `tests/midi_repeats.cpp` unit suite; `tests/midi_import.cpp` pins the 0xC8/0xCA whole-song pair from
+  markers plus editor markers and report line, the folded 0xC8/0xC9 pair with pass count 2 and halved note
+  count, and the ffx fallback keeping all notes.

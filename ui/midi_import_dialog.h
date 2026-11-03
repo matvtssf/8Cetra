@@ -91,6 +91,12 @@ class MidiImportDialog : public QDialog {
   bool aftertouchAvailable_ = false;
   bool legatoDetected_ = false;
   bool legatoAvailable_ = false;
+  // Repeated bars / the file's song loop (docs/153 §153.6).
+  QComboBox* repeats_ = nullptr;
+  QCheckBox* loopMarkers_ = nullptr;
+  QSpinBox* minPasses_ = nullptr;
+  bool repeatsAvailable_ = false;
+  bool loopDetected_ = false;
   QLabel* budget_ = nullptr;
   QPlainTextEdit* detected_ = nullptr;
 };

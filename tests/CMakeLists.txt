@@ -286,6 +286,11 @@ add_executable(midi_modulation midi_modulation.cpp)
 target_link_libraries(midi_modulation PRIVATE akseq_core)
 target_compile_options(midi_modulation PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
 add_test(NAME midi_modulation COMMAND midi_modulation)
+# REPEATED-BAR FOLDING (docs/153 §153.6, midi_repeats.h): bar-block equality, min passes/bars, loop pair.
+add_executable(midi_repeats midi_repeats.cpp)
+target_link_libraries(midi_repeats PRIVATE akseq_core)
+target_compile_options(midi_repeats PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
+add_test(NAME midi_repeats COMMAND midi_repeats)
 # THE MIDI PITCH GESTURE DETECTOR (docs/153 §153.3, midi_pitch.h): slides vs instant bends. Fixture-free.
 add_executable(midi_pitch midi_pitch.cpp)
 target_link_libraries(midi_pitch PRIVATE akseq_core)

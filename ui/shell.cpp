@@ -10052,6 +10052,8 @@ std::vector<std::string> MainWindow::uiStringsReport() const {
   "midiimport.aftertouch.none",
   "midiimport.legato", "midiimport.legato.baked", "midiimport.legato.slur",
   "midiimport.legato.none", "midiimport.legato.unavailable",
+  "midiimport.repeats", "midiimport.repeats.baked", "midiimport.repeats.fold",
+  "midiimport.repeats.markers", "midiimport.repeats.passes", "midiimport.repeats.unavailable",
   };
   const std::size_t total = sizeof(keys) / sizeof(keys[0]);
   int failed = 0;

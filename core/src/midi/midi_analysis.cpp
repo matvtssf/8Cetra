@@ -18,6 +18,7 @@
 #include "akseq/midi/midi_pitch.h"
 
 #include "midi_smf.h"
+#include "midi_structure.h"
 
 #include <algorithm>
 #include <array>
@@ -39,26 +40,6 @@ using detail::ParsedFile;
 using detail::RawEvent;
 
 constexpr int kChannels = 16;
-
-std::string normalizedText(std::string_view text) {
-  std::string out;
-  out.reserve(text.size());
-  for (const char c : text) {
-    const auto uc = static_cast<unsigned char>(c);
-    if (std::isalnum(uc) != 0) out.push_back(static_cast<char>(std::tolower(uc)));
-  }
-  return out;
-}
-
-bool isLoopStartText(std::string_view text) {
-  const std::string normalized = normalizedText(text);
-  return normalized == "loopstart" || normalized == "loopbegin" || normalized == "loopstartpoint";
-}
-
-bool isLoopEndText(std::string_view text) {
-  const std::string normalized = normalizedText(text);
-  return normalized == "loopend" || normalized == "loopfinish" || normalized == "loopendpoint";
-}
 
 // One channel's running MIDI state, the way the file sets it. The analysis reports the END state plus the
 // extremes; per-event state changes mid-song are the conversion's business (docs/153 §153.4 requires the
@@ -390,54 +371,10 @@ bool analyzeMidiFile(const std::string& path, const config::InstrumentModel& mod
   for (const detail::MidiMetaText& text : parsed.texts) {
     out.texts.push_back(MidiTextItem{text.tick, text.type, text.text});
   }
-  {
-    bool foundStart = false;
-    bool foundEnd = false;
-    std::int32_t startTick = 0;
-    std::int32_t endTick = 0;
-    for (const MidiTextItem& text : out.texts) {
-      if (isLoopStartText(text.text)) {
-        foundStart = true;
-        startTick = text.tick;
-      } else if (isLoopEndText(text.text)) {
-        foundEnd = true;
-        endTick = text.tick;
-      }
-    }
-    if (foundStart) {
-      out.loopPoints.push_back(MidiLoopPoint{
-          startTick, foundEnd ? endTick : lastTick,
-          foundEnd ? "marker" : "marker (open end)"});
-    }
-  }
-  // RPG Maker's CC 111 loop start (loop end = end of song) and EMIDI's CC 116/117 pair. These are read
-  // from the event stream directly rather than from per-channel counts so their TICKS are known.
-  {
-    bool cc111Found = false;
-    std::int32_t cc111Start = 0;
-    bool cc116Found = false;
-    std::int32_t cc116Start = 0;
-    bool cc117Found = false;
-    std::int32_t cc117End = 0;
-    for (const RawEvent& event : parsed.events) {
-      if (event.kind != EvKind::Control) continue;
-      if (event.a == 111) {
-        if (!cc111Found) cc111Start = event.tick;
-        cc111Found = true;
-      } else if (event.a == 116) {
-        if (!cc116Found) cc116Start = event.tick;
-        cc116Found = true;
-      } else if (event.a == 117) {
-        if (!cc117Found) cc117End = event.tick;
-        cc117Found = true;
-      }
-    }
-    if (cc111Found) {
-      out.loopPoints.push_back(MidiLoopPoint{cc111Start, lastTick, "cc111"});
-    }
-    if (cc116Found) {
-      out.loopPoints.push_back(MidiLoopPoint{cc116Start, cc117Found ? cc117End : lastTick, "cc116"});
-    }
+  // The loop conventions are shared with the converter (midi_structure.h), so the point the modal shows
+  // and the point the import writes are the same one (docs/153 §153.6).
+  if (const auto loop = detail::findSongLoop(parsed)) {
+    out.loopPoints.push_back(MidiLoopPoint{loop->startTick, loop->endTick, loop->kind});
   }
 
   // ---- estimate the duration from the tempo map ----------------------------------------------

@@ -8,6 +8,9 @@
 #include "akseq/midi/midi_calibration.h"
 #include "akseq/midi/midi_modulation.h"
 #include "akseq/midi/midi_pitch.h"
+#include "akseq/midi/midi_repeats.h"
+
+#include "midi_structure.h"
 
 #include "midi_smf.h"
 
@@ -544,6 +547,10 @@ struct ImportStats {
   int legatoEvents = 0;
   int legatoMapped = 0;
   int resetEvents = 0;
+  int songLoops = 0;
+  int repeatFolds = 0;
+  int repeatBarsFolded = 0;
+  int repeatEventsRemoved = 0;
 };
 
 }  // namespace
@@ -1479,6 +1486,113 @@ bool importMidiFile(const std::string& path, const config::InstrumentModel& mode
     for (SoundingNote& note : ch.sounding) {
       closeNote(note.track, note.startTick, note.startTick + 24);
       ++stats.flushed;
+    }
+  }
+
+  // ---- structure: the file's song loop, or repeated-bar folding (docs/153 §153.6) ------------
+  //
+  // The user's third example: a driver that can repeat a channel should be allowed to carry the repeats
+  // instead of the notation being written out. The file's own loop markers win when present (a whole-song
+  // 0xC8..0xCA pair on every track with music inside it, plus editor markers); otherwise repeated BAR blocks
+  // fold to a counted 0xC8..0xC9 pair per track. Both are gated by the target's capability row, and every
+  // fold is reported with its bar count and pass count.
+  if (options.choices.repeats.how == MidiEffectChoice::Native) {
+    const bool canSongLoop = supportsFamily(config::MidiEffectFamily::SongLoop);
+    const bool canCountedLoop = supportsFamily(config::MidiEffectFamily::CountedLoop);
+    auto makeLoopEvent = [](std::int32_t tick, std::uint8_t opcode, const char* mnemonic) {
+      Event event;
+      event.tick = tick;
+      event.opcode = opcode;
+      event.category = Category::Loop;
+      event.mnemonic = mnemonic;
+      return event;
+    };
+    const auto songLoop = detail::findSongLoop(parsed);
+    bool wroteSongLoop = false;
+    if (songLoop && options.choices.repeats.preferFileMarkers) {
+      if (!canSongLoop) {
+        out.report.push_back(
+            "loop markers: the file declares a song loop at ticks " +
+            std::to_string(songLoop->startTick) + ".." + std::to_string(songLoop->endTick) +
+            ", but this target bakes/expands song loops; the music is written out");
+        out.applied.push_back("loops: file loop markers not written (target has no song-loop command)");
+      } else {
+        for (int t = 0; t < totalTracks; ++t) {
+          bool inside = false;
+          for (const Event& event : trackEvents[static_cast<std::size_t>(t)]) {
+            if (event.tick >= songLoop->startTick && event.tick < songLoop->endTick) inside = true;
+          }
+          if (!inside) continue;
+          trackEvents[static_cast<std::size_t>(t)].push_back(
+              makeLoopEvent(songLoop->startTick, 0xC8, "LoopStart"));
+          trackEvents[static_cast<std::size_t>(t)].push_back(
+              makeLoopEvent(songLoop->endTick, 0xCA, "LoopAgain"));
+        }
+        codec::akao::SequenceMarker startMarker;
+        startMarker.tick = songLoop->startTick;
+        startMarker.name = "Loop Start";
+        startMarker.description = songLoop->kind;
+        seq.markers.push_back(std::move(startMarker));
+        codec::akao::SequenceMarker endMarker;
+        endMarker.tick = songLoop->endTick;
+        endMarker.name = "Loop End";
+        endMarker.description = songLoop->kind;
+        seq.markers.push_back(std::move(endMarker));
+        ++stats.songLoops;
+        wroteSongLoop = true;
+        out.report.push_back("song loop: from the file's " + songLoop->kind + " at ticks " +
+                             std::to_string(songLoop->startTick) + ".." +
+                             std::to_string(songLoop->endTick) +
+                             " written as 0xC8/0xCA on every track with music inside");
+        out.applied.push_back("loops: the file's song loop was imported");
+      }
+    }
+    if (!wroteSongLoop) {
+      if (!canCountedLoop) {
+        out.applied.push_back(
+            "repeats: target expands counted loops; repeated bars stay written out");
+      } else {
+        std::vector<MidiMeterPoint> meterPoints;
+        for (const detail::MeterChange& meter : parsed.meters) {
+          meterPoints.push_back(MidiMeterPoint{meter.tick, meter.numerator, meter.denominator});
+        }
+        if (meterPoints.empty()) meterPoints.push_back(MidiMeterPoint{0, 4, 4});
+        MidiRepeatOptions repeatOptions;
+        repeatOptions.minPasses = options.choices.repeats.minPasses;
+        repeatOptions.minBars = options.choices.repeats.minBars;
+        repeatOptions.exactOnly = options.choices.repeats.exactOnly;
+        for (int t = 0; t < totalTracks; ++t) {
+          if (trackEvents[static_cast<std::size_t>(t)].empty()) continue;
+          codec::akao::Sequence temp;
+          temp.ppqn = kPpqn;
+          codec::akao::Track tempTrack;
+          tempTrack.events = trackEvents[static_cast<std::size_t>(t)];
+          for (const Event& event : tempTrack.events) {
+            tempTrack.endTick = std::max(
+                tempTrack.endTick, event.category == Category::Note
+                                       ? event.tick + event.duration
+                                       : event.tick);
+          }
+          temp.tracks.push_back(std::move(tempTrack));
+          const MidiRepeatReport repeatReport =
+              foldRepeatedBars(temp, meterPoints, repeatOptions);
+          if (repeatReport.folds > 0) {
+            trackEvents[static_cast<std::size_t>(t)] = std::move(temp.tracks[0].events);
+            stats.repeatFolds += repeatReport.folds;
+            stats.repeatBarsFolded += repeatReport.barsFolded;
+            stats.repeatEventsRemoved += repeatReport.eventsRemoved;
+            for (const std::string& line : repeatReport.lines) out.report.push_back(line);
+          }
+        }
+        if (stats.repeatFolds > 0) {
+          out.report.push_back("repeats: " + std::to_string(stats.repeatFolds) +
+                               " repeated block(s) folded into counted 0xC8/0xC9 loops (" +
+                               std::to_string(stats.repeatEventsRemoved) + " duplicated event(s) removed)");
+          out.applied.push_back("repeats: repeated bars folded into counted loops");
+        } else {
+          out.applied.push_back("repeats: no repeated bar blocks detected; notation kept as written");
+        }
+      }
     }
   }
 
