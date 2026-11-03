@@ -273,6 +273,14 @@ target_link_libraries(midi_calibration PRIVATE akseq_core)
 target_compile_options(midi_calibration PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
 add_test(NAME midi_calibration COMMAND midi_calibration)
 
+# THE MIDI IMPORT TRACK LAYOUT (docs/151 §151.5, midi_track_layout.h). Polyphonic MIDI split onto
+# one-sounding-note-per-track notation with voice-leading cost, the target's track/voice budget, temporal
+# consolidation and the explicit steal/keep policies. Fixture-free.
+add_executable(midi_track_layout midi_track_layout.cpp)
+target_link_libraries(midi_track_layout PRIVATE akseq_core)
+target_compile_options(midi_track_layout PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
+add_test(NAME midi_track_layout COMMAND midi_track_layout)
+
 # DIAGNOSTIC ONLY, not registered with CTest: instruments the counted-loop expansion in the Player
 # constructor on one real song. It exists because the expansion is the only code that knows which
 # PASS of a 0xC8..0xC9 loop it is on, and a folded timeline there is invisible in the audio.

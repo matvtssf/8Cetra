@@ -101,6 +101,10 @@ set(AKSEQ_CORE_SOURCES
   # cents from the file's RPN 0, CC1 cents from RPN 5, and the target's LFO depth/rate/delay, pitch-slide
   # and tuning operands from the capability table's measured laws. Pure arithmetic, testable headless.
   src/midi/midi_calibration.cpp
+  # THE MIDI IMPORT TRACK LAYOUT (midi_track_layout.h, docs/151 §151.5): voice-leading polyphony
+  # splitting, the target's track/voice budget, temporal consolidation ("merge into tracks free at the
+  # time") and the explicit steal/keep policies. Pure and deterministic; the converter builds from it.
+  src/midi/midi_track_layout.cpp
   src/sf2/sf2_export.cpp
   src/codec/snes/akao_snes_v1.cpp
   # THE IMPORT-DRIVER SCHEMA: one registry, so a new SNES input driver is added by implementing the
