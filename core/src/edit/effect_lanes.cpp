@@ -722,6 +722,35 @@ bool NoteVelocities::hasAny(std::uint8_t track) const noexcept {
   return false;
 }
 
+void NoteVelocities::applyShift(std::uint32_t at, int delta) {
+  if (delta == 0) return;
+  if (delta < 0) {
+    // The deleted bytes take their note's velocity entry with them. Keeping it would leave a value the
+    // next note to land at that offset inherits - a per-note setting the user did not make.
+    const std::uint32_t end = at + static_cast<std::uint32_t>(-delta);
+    entries_.erase(std::remove_if(entries_.begin(), entries_.end(),
+                                  [at, end](const Entry& entry) {
+                                    return entry.offset >= at && entry.offset < end;
+                                  }),
+                   entries_.end());
+  }
+  for (Entry& entry : entries_) {
+    if (entry.offset >= at) {
+      entry.offset = static_cast<std::uint32_t>(static_cast<std::int64_t>(entry.offset) + delta);
+    }
+  }
+  // `entries_` is sorted by (track, offset) and every entry at or after `at` moves by the same delta,
+  // while everything before `at` stays - so each track's entries keep their relative order and no
+  // re-sort is needed.
+}
+
+void NoteVelocities::applyShifts(std::span<const Shift> shifts) {
+  // IN ORDER. Each shift's `at` is an offset in the sequence as it stood when that shift was produced
+  // (an octave crossing reports two inserts, for example), so the next one is applied to the coordinates
+  // the previous one left behind.
+  for (const Shift& shift : shifts) applyShift(shift.at, shift.delta);
+}
+
 // ---------------------------------------------------------------------------
 // The lanes
 // ---------------------------------------------------------------------------

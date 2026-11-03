@@ -1388,9 +1388,16 @@ Result<NoteEdit> insertControlEventBytes(Sequence& seq, std::size_t track, std::
   }
 
   // Where the new bytes go: immediately before the event it precedes, or at the end of the track.
+  //
+  // THE END OF THE TRACK IS PAST THE LAST EVENT'S OPERANDS, not one byte past its opcode. `offset + 1`
+  // pointed into the last operand byte of a multi-byte event, so appending a control event there shifted
+  // that operand to its own second byte and then wrote the new event over it - the encoder rejected the
+  // result as "two events claiming one byte".
   const std::uint32_t at =
-      eventIndex < events.size() ? events[eventIndex].offset
-                                 : (events.empty() ? seq.tracks[track].offset : events.back().offset + 1);
+      eventIndex < events.size()
+          ? events[eventIndex].offset
+          : (events.empty() ? seq.tracks[track].offset
+                            : events.back().offset + 1u + events.back().operandBytes);
 
   // THE SPAN IS THE EVENT'S REAL WIDTH. A control event is opcode + its operands, and shifting by one
   // byte less than that left the last operand sitting on top of the event it was meant to push aside.
@@ -1556,6 +1563,16 @@ Result<ControlEventEdit> moveControlEventToTick(Sequence& seq, std::size_t track
     return controlEditError(Code::UnsupportedValue,
                             "moveControlEvent: only a control event can be moved this way");
   }
+  // A BRANCH OR A COUNTED LOOP ADDRESSES THE STREAM BY BYTE OFFSET, so reordering the event's bytes
+  // underneath it would leave the branch pointing at whatever slid into its old place. The move is
+  // refused and named rather than worked around - the same rule `moveNoteStart` follows.
+  if (!reorderable(t)) {
+    return controlEditError(Code::UnsupportedValue,
+                            "moveControlEvent: track " + std::to_string(track + 1) +
+                                " carries a branch or a counted loop, which addresses the stream by "
+                                "byte offset; moving the event would reorder the bytes those offsets "
+                                "point at");
+  }
 
   ControlEventEdit edit;
   edit.track = track;
@@ -1582,6 +1599,14 @@ Result<ControlEventEdit> moveControlEventToTick(Sequence& seq, std::size_t track
   if (snapped == edit.tickBefore) return Result<ControlEventEdit>{edit, Error{}};
 
   const Event moved = t.events[index];
+  const std::uint32_t width = 1u + moved.operandBytes;
+  // The width of every event BEFORE the move, so the offsets can be moved with the reorder below. The
+  // vector order IS the byte order, so the events between the old and new positions are exactly the
+  // bytes that have to slide over by `width` to close the gap the move opens.
+  std::vector<std::uint32_t> widths(t.events.size());
+  for (std::size_t i = 0; i < t.events.size(); ++i) {
+    widths[i] = 1u + t.events[i].operandBytes;
+  }
   t.events.erase(t.events.begin() + static_cast<std::ptrdiff_t>(index));
 
   // BEFORE the first timed event at the target tick (a control written at a note's tick precedes the note, so
@@ -1595,6 +1620,36 @@ Result<ControlEventEdit> moveControlEventToTick(Sequence& seq, std::size_t track
   }
   Event placed = moved;
   placed.tick = snapped;
+
+  // THE BYTE OFFSETS HAVE TO FOLLOW THE REORDER.
+  //
+  // `Track::events` is walked in vector order by the UI and the Player, so a moved event plays at its new
+  // tick either way - but the AKAO encoder writes every event at `Event::offset`, so an event whose
+  // vector position and byte offset disagree is exported at its OLD position. Worse, the stale offset
+  // makes the next `shiftFrom()` split the wrong range. The move is length-preserving, so the track's
+  // total width does not change: the events skipped over slide by exactly the moved event's width, and
+  // `placed` takes the offset the gap was closed at.
+  std::uint32_t shiftSum = 0;
+  if (insertAt < index) {
+    // Earlier in the stream: the events it passes (positions [insertAt, index) before the erase) move
+    // right by the width the move vacated, and `placed` takes the first one's old offset.
+    for (std::size_t j = insertAt; j < index; ++j) {
+      shiftSum += widths[j];
+      t.events[j].offset += width;
+    }
+    placed.offset =
+        static_cast<std::uint32_t>(static_cast<std::int64_t>(moved.offset) - shiftSum);
+  } else {
+    // Later in the stream: every event it passes (post-erase positions [index, insertAt), i.e. the
+    // originals after it) moves left by the moved event's width, and `placed` goes where the last of
+    // them used to start.
+    for (std::size_t j = index; j < insertAt && j < t.events.size(); ++j) {
+      shiftSum += widths[j + 1];
+      t.events[j].offset -= width;
+    }
+    placed.offset = moved.offset + shiftSum;
+  }
+
   t.events.insert(t.events.begin() + static_cast<std::ptrdiff_t>(insertAt), placed);
   return Result<ControlEventEdit>{edit, Error{}};
 }

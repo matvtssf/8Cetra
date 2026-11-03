@@ -150,6 +150,39 @@ int main() {
           "the baseline did not change when the source did");
   }
 
+  // --- byteEstimate counts state, not a header field that names no buffer -----------------
+  {
+    std::printf("[7] byteEstimate does not charge a buffer for `length`, and counts the string lists\n");
+    // `Sequence::length` is a HEADER FIELD, not an allocation: the same four events with a 64-byte length
+    // and with a 64000-byte length cost the same memory. The old estimate added `length` and differed by
+    // 63936 - it charged for a song copy that does not exist.
+    Sequence shortSequence = makeSequence(60);
+    shortSequence.length = 64;
+    UndoStack shortStack;
+    shortStack.reset(shortSequence);
+
+    Sequence longSequence = makeSequence(60);
+    longSequence.length = 64000;
+    UndoStack longStack;
+    longStack.reset(longSequence);
+    check(shortStack.byteEstimate() == longStack.byteEstimate(),
+          "byteEstimate ignores the Sequence::length field");
+
+    // Markers and diagnostics are the one part of a Sequence with heap strings, and the old estimate
+    // counted neither. An annotated sequence must estimate larger.
+    Sequence annotated = makeSequence(60);
+    akseq::codec::akao::SequenceMarker marker;
+    marker.name = std::string(40, 'm');
+    marker.description = std::string(120, 'd');
+    annotated.markers.push_back(marker);
+    annotated.diagnostics.push_back(std::string(200, 'x'));
+    annotated.diagnostics.push_back(std::string(200, 'y'));
+    UndoStack annotatedStack;
+    annotatedStack.reset(annotated);
+    check(annotatedStack.byteEstimate() >= shortStack.byteEstimate() + 560,
+          "marker and diagnostic strings are accounted for");
+  }
+
   std::printf("\nchecks: %d passed, %d failed\n", g_checks - g_failures, g_failures);
   return g_failures == 0 ? 0 : 1;
 }

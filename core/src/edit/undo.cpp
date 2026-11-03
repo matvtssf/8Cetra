@@ -56,10 +56,22 @@ const Sequence* UndoStack::redo() noexcept {
 std::size_t UndoStack::byteEstimate() const noexcept {
   std::size_t bytes = 0;
   for (const auto& entry : entries_) {
-    bytes += entry.state.length;
+    // `length` IS NOT A BUFFER. A Sequence does not own a `length`-byte allocation: its bytes live in the
+    // caller's image, and every event it does own is already counted below. Adding `length` here charged
+    // the estimate for a copy of the song that does not exist.
     bytes += entry.state.tracks.size() * sizeof(codec::akao::Track);
     for (const auto& track : entry.state.tracks) {
       bytes += track.events.size() * sizeof(codec::akao::Event);
+    }
+    // The two string-bearing lists are state too, and they were the only part of a Sequence that went
+    // uncounted. Capacity rather than size, because capacity is what was allocated.
+    bytes += entry.state.markers.capacity() * sizeof(codec::akao::SequenceMarker);
+    for (const auto& marker : entry.state.markers) {
+      bytes += marker.name.capacity() + marker.description.capacity();
+    }
+    bytes += entry.state.diagnostics.capacity() * sizeof(std::string);
+    for (const auto& diagnostic : entry.state.diagnostics) {
+      bytes += diagnostic.capacity();
     }
     bytes += entry.label.size();
     bytes += entry.shifts.size() * sizeof(Shift);

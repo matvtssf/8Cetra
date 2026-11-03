@@ -23,10 +23,12 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <span>
 #include <string>
 #include <vector>
 
 #include "akseq/codec/akao/akao_seq.h"
+#include "akseq/edit/song_edit.h"  // Shift: a length-changing edit's byte moves
 
 namespace akseq::edit {
 
@@ -306,6 +308,17 @@ class NoteVelocities {
   void set(std::uint8_t track, std::uint32_t noteOffset, int velocity);
   // True when this track has at least one note whose velocity is not the default.
   [[nodiscard]] bool hasAny(std::uint8_t track) const noexcept;
+  // EVERY LENGTH-CHANGING EDIT MOVES NOTE BYTES, SO THE TABLE HAS TO MOVE WITH THEM.
+  //
+  // An entry is keyed by the note's byte offset, and `edit::shiftFrom()` moves every offset at or after
+  // `at` by `delta` across the whole sequence. Without the same shift here, every velocity entry after an
+  // insert or delete is silently reattached to a different note (or to none), and the Velocity lane and the
+  // audio disagree with what the user set. `delta > 0` inserts bytes at `at`; `delta < 0` deletes the range
+  // `[at, at - delta)`, and an entry inside it belongs to the removed event and is dropped with it.
+  void applyShift(std::uint32_t at, int delta);
+  // The same for the list of shifts an edit reports (see `Shift` in song_edit.h). Applied IN ORDER: each
+  // shift's `at` is an offset in the sequence as it stood when that shift was produced.
+  void applyShifts(std::span<const Shift> shifts);
   [[nodiscard]] std::size_t size() const noexcept { return entries_.size(); }
   [[nodiscard]] bool empty() const noexcept { return entries_.empty(); }
   void clear() noexcept { entries_.clear(); }
