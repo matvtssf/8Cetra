@@ -150,6 +150,23 @@ Theme Theme::dark() {
   t.transportReverbHover = QColor(250, 158, 66);
   t.transportReverbSolo = QColor(176, 88, 20);
 
+  // The painted tool cursors (see theme.h). Byte-identical to the literals they replace so the pixels do
+  // not move; the point is that the cursor ink is a palette decision now.
+  t.cursorOutline = QColor(0, 0, 0);
+  t.cursorBladeCore = QColor(255, 255, 255);
+  t.cursorHandleHighlight = QColor(220, 220, 220);
+  t.cursorPivot = QColor(255, 200, 50);
+  t.cursorPencilTip = QColor(25, 25, 25);
+  t.cursorPencilWood = QColor(225, 185, 135);
+  t.cursorPencilBody = QColor(245, 195, 35);
+  t.cursorPencilBodyEdge = QColor(50, 40, 10);
+  t.cursorPencilFerrule = QColor(180, 185, 190);
+  t.cursorPencilFerruleEdge = QColor(70, 75, 80);
+  t.cursorPencilEraser = QColor(240, 110, 130);
+  t.cursorPencilEraserEdge = QColor(80, 20, 30);
+  t.cursorStopSign = QColor(220, 45, 45);
+  t.cursorStopSignFill = QColor(220, 45, 45, 40);
+
   // The effect lanes with dramatic, unmistakable contrast between actions:
   // Volume: green family (dark green = fade out / decrease, light neon green = fade in / increase, middle green = set / hold).
   t.effectVolume = QColor(36, 195, 75);            // vibrant rich emerald / Kelly green

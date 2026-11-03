@@ -36,6 +36,11 @@ class EffectLanesView : public QAbstractScrollArea {
 
   void setSequence(const akseq::codec::akao::Sequence* seq);
   void setTheme(const Theme& theme);
+  // THE SONG-LEVEL EFFECT'S NAME FOLLOWS THE MACHINE THE SESSION PLAYS THROUGH (2026-11-03 audit). The rack
+  // and the Song panel already take the family from the shell; this view hardcoded PlayStation, so on a SNES
+  // target its lane said "Reverb" above a tab that said "Echo". Wired by MainWindow beside
+  // `EffectRackView::setEffectNameFamily`.
+  void setEffectNameFamily(akseq::edit::EffectNameFamily family);
   // THE PER-NOTE VELOCITY EXTENSION (docs/138 §4.6). Null means "this front end has no velocity state",
   // which is exactly what `edit::effectLanes` documents: no Velocity lane is reported at all, rather than
   // one drawn at a fictional 127. A non-null table adds the Velocity lane for this track when the table
@@ -89,6 +94,8 @@ class EffectLanesView : public QAbstractScrollArea {
   std::vector<akseq::edit::EffectLane> lanes_;
   Theme theme_ = Theme::dark();
   int track_ = -1;
+  // The effect-name vocabulary; PlayStation is the AKAO default until the shell states the running machine.
+  akseq::edit::EffectNameFamily nameFamily_ = akseq::edit::EffectNameFamily::PlayStation;
   // The shared axis, when the shell has handed one over. Null means "use `sharedPpt_`".
   const TimelineScale* scale_ = nullptr;
   double sharedPpt_ = 0.0;

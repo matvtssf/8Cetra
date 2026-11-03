@@ -44,6 +44,12 @@ void EffectLanesView::setTheme(const Theme& theme) {
   viewport()->update();
 }
 
+void EffectLanesView::setEffectNameFamily(akseq::edit::EffectNameFamily family) {
+  if (nameFamily_ == family) return;
+  nameFamily_ = family;
+  viewport()->update();
+}
+
 void EffectLanesView::setSequence(const akseq::codec::akao::Sequence* seq) {
   seq_ = seq;
   hasLanes_ = false;
@@ -254,7 +260,7 @@ void EffectLanesView::paintEvent(QPaintEvent* event) {
     p.setPen(ink);
     p.drawText(QRect(metrics::kPad, y, origin - metrics::kPad * 2, kLaneHeight),
                Qt::AlignLeft | Qt::AlignVCenter,
-               effectDisplayName(lane.kind, akseq::edit::EffectNameFamily::PlayStation));
+               effectDisplayName(lane.kind, nameFamily_));
     p.setPen(theme_.textFaint);
     // The one/many pair: `lanes.points.one` for a single breakpoint, `lanes.points` otherwise. The
     // count is passed as a substitution as well, so the sentence owns its own word order (L-2).

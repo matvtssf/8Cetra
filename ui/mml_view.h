@@ -103,6 +103,10 @@ class MmlView : public QPlainTextEdit {
   void applyHighlight();
   // Sets the editing rim (or clears it). Called on entering/leaving edit mode and by the flash's restore.
   void applyOutline();
+  // THE PANE'S WHOLE SHAPE IN ONE PLACE: background, text and selection from the Theme, plus the 2px
+  // invalid-flash border when `invalidFlash` is set. `setTheme`, `applyOutline` and `setInvalidFlash` all
+  // go through this, so the flash can never again replace the theme sheet instead of layering on it.
+  [[nodiscard]] QString textStyleSheet(bool invalidFlash) const;
 
   Theme theme_ = Theme::dark();
   QString documentText_;

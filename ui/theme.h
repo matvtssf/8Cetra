@@ -271,6 +271,27 @@ struct Theme {
   QColor effectUnknownFadeIn;
   QColor effectUnknownFadeOut;
 
+  // -------------------------------------------------------------------------------------------
+  // THE PAINTED TOOL CURSORS (2026-11-03 audit). These were fourteen colour literals inside
+  // `piano_roll_view.cpp`'s `make*Cursor()` functions — exactly what AGENTS.md §8's "one Theme, no colour
+  // literals outside theme.cpp / theme.h" forbids. They live here so a theme can recolour the cursors and
+  // the paint code holds no ink of its own. The values are byte-identical to the literals they replace, so
+  // nothing on screen changes; what changes is where a cursor colour is decided.
+  QColor cursorOutline;          // the black pen and fills of the painted tools
+  QColor cursorBladeCore;        // the white core down the scissors' blades
+  QColor cursorHandleHighlight;  // the grey inner ring of the scissors' finger loops
+  QColor cursorPivot;            // the scissors' brass pivot screw
+  QColor cursorPencilTip;        // the pencil's graphite tip
+  QColor cursorPencilWood;       // the exposed wood cone
+  QColor cursorPencilBody;       // the painted barrel
+  QColor cursorPencilBodyEdge;   // the barrel's dark outline
+  QColor cursorPencilFerrule;    // the metal band above the eraser
+  QColor cursorPencilFerruleEdge;
+  QColor cursorPencilEraser;
+  QColor cursorPencilEraserEdge;
+  QColor cursorStopSign;      // the red circle and slash
+  QColor cursorStopSignFill;  // its translucent interior (carries alpha)
+
   [[nodiscard]] QColor effectColour(akseq::edit::EffectKind kind,
                                     EffectSegmentType type = EffectSegmentType::Set) const;
 

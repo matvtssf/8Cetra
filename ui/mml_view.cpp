@@ -24,11 +24,22 @@ MmlView::MmlView(QWidget* parent) : QPlainTextEdit(parent) {
   setTabStopDistance(4 * QFontMetricsF(mono).horizontalAdvance(QLatin1Char(' ')));
 }
 
+QString MmlView::textStyleSheet(bool invalidFlash) const {
+  QString sheet = QStringLiteral("QPlainTextEdit { background: %1; color: %2; selection-background-color: %3;")
+                      .arg(theme_.paneBg.name(), theme_.textPrimary.name(), theme_.accent.name());
+  if (invalidFlash) {
+    // The flash ADDS the border to the theme sheet. It used to replace the whole sheet with just the
+    // border, which is how the pane lost its background, text and selection colours until the next theme
+    // change (2026-11-03 audit).
+    sheet += QStringLiteral(" border: 2px solid %1;").arg(theme_.playhead.name());
+  }
+  sheet += QLatin1Char('}');
+  return sheet;
+}
+
 void MmlView::setTheme(const Theme& theme) {
   theme_ = theme;
-  setStyleSheet(QStringLiteral("QPlainTextEdit { background: %1; color: %2; "
-                               "selection-background-color: %3; }")
-                    .arg(theme_.paneBg.name(), theme_.textPrimary.name(), theme_.accent.name()));
+  setStyleSheet(textStyleSheet(false));
   applyHighlight();
 }
 
@@ -96,6 +107,11 @@ void MmlView::applyOutline() {
   // `styledOutline_` is kept because it is what says whether a rim is currently applied, which the playhead and
   // the highlight passes ask about; it is now set by whoever applies the rim.
   styledOutline_ = editing_;
+  // RESTORE THE PANE'S THEME SHEET. The invalid flash used to overwrite the whole stylesheet with a 2px
+  // border and then call this to clear it; when the rim moved to the tab this became a no-op, so the red
+  // border never cleared AND the theme background/text/selection rules were lost until the next theme
+  // change (2026-11-03 audit). Clearing the flash means re-applying `setTheme`'s sheet.
+  setStyleSheet(textStyleSheet(false));
 }
 
 void MmlView::setInvalidFlash(bool invalid) {
@@ -108,8 +124,9 @@ void MmlView::setInvalidFlash(bool invalid) {
     applyOutline();
     return;
   }
-  setStyleSheet(
-      QStringLiteral("QPlainTextEdit { border: 2px solid %1; }").arg(theme_.playhead.name()));
+  // The flash ADDS its border to the theme's own sheet, so the restore below has a base to come back to
+  // (see `textStyleSheet`). Replacing the sheet with the border alone was the 2026-11-03 audit's bug.
+  setStyleSheet(textStyleSheet(true));
   // Restore after a beat. `this` as the context object, so a destroyed view cannot be touched by a queued
   // restore.
   QTimer::singleShot(180, this, [this]() { applyOutline(); });
@@ -157,7 +174,26 @@ void MmlView::mousePressEvent(QMouseEvent* event) {
   // The header is checked first, and only claimed when the click is genuinely on a `#track` line, so a token
   // sharing that row still seeks.
   if (cursor.block().text().startsWith(QLatin1String("#track"))) {
-    const int headerTrack = trackHeaderAtPosition(position);
+    // THE 1-BASED TRACK NUMBER COMES OFF THE LINE ITSELF (2026-11-03 audit).
+    //
+    // `trackHeaderAtPosition` resolves a header by finding the first token AFTER the position, which is
+    // right for a non-empty block and wrong for an EMPTY one: a `#track N` with no tokens produced no
+    // spans, so clicking its header returned the NEXT non-empty track's index (or -1 when it was the
+    // last track). The header line states its own number, so read that first and only fall back to the
+    // span walk when the line is not parseable.
+    const QString line = cursor.block().text();
+    int headerTrack = -1;
+    int index = QStringLiteral("#track").size();
+    while (index < line.size() && !line.at(index).isDigit()) ++index;
+    if (index < line.size()) {
+      int number = 0;
+      while (index < line.size() && line.at(index).isDigit()) {
+        number = number * 10 + line.at(index).digitValue();
+        ++index;
+      }
+      if (number >= 1) headerTrack = number - 1;
+    }
+    if (headerTrack < 0) headerTrack = trackHeaderAtPosition(position);
     if (headerTrack >= 0) {
       emit trackHeaderClicked(headerTrack, event->button());
       event->accept();

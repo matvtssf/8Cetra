@@ -42,40 +42,54 @@ constexpr int kRulerHeight = 0;
 constexpr int kSlurOverlapPx = 4;  // how far a slurred note runs back into the note it bends from
 constexpr int kSlurArcLift = 7;    // how far the arc rises above the higher of the two note heads
 
-static QCursor makeScissorsCursor() {
+// ---- THE PAINTED TOOL CURSORS ----------------------------------------------------------------
+//
+// A cursor with an assigned SVG renders the SVG; these painted fallbacks draw the tool when no assignment
+// exists (or the build has no Qt6::Svg). Their ink comes from the Theme — AGENTS.md §8's "one Theme, no
+// colour literals outside theme.cpp / theme.h" — and each cache is keyed on those ink colours, so a theme
+// switch recolours the cursor instead of leaving the previous palette's tool on screen. QCursor is a cheap
+// handle, so the getters return by value.
+static QCursor makeScissorsCursor(const Theme& theme) {
   QPixmap px(24, 24);
   px.fill(Qt::transparent);
   QPainter p(&px);
   p.setRenderHint(QPainter::Antialiasing, true);
   // Blades crossing at pivot (8, 8)
-  p.setPen(QPen(Qt::black, 2.8, Qt::SolidLine, Qt::RoundCap));
+  p.setPen(QPen(theme.cursorOutline, 2.8, Qt::SolidLine, Qt::RoundCap));
   p.drawLine(QPointF(2, 2), QPointF(15, 15));
   p.drawLine(QPointF(2, 14), QPointF(15, 3));
-  // White blade core
-  p.setPen(QPen(Qt::white, 1.4, Qt::SolidLine, Qt::RoundCap));
+  // Blade core
+  p.setPen(QPen(theme.cursorBladeCore, 1.4, Qt::SolidLine, Qt::RoundCap));
   p.drawLine(QPointF(2, 2), QPointF(14, 14));
   p.drawLine(QPointF(2, 14), QPointF(14, 2));
   // Finger loops (handles)
-  p.setPen(QPen(Qt::black, 2.2));
+  p.setPen(QPen(theme.cursorOutline, 2.2));
   p.setBrush(Qt::NoBrush);
   p.drawEllipse(QRectF(13, 13, 8, 8));
   p.drawEllipse(QRectF(13, 1, 8, 8));
-  p.setPen(QPen(QColor(220, 220, 220), 1.2));
+  p.setPen(QPen(theme.cursorHandleHighlight, 1.2));
   p.drawEllipse(QRectF(13, 13, 8, 8));
   p.drawEllipse(QRectF(13, 1, 8, 8));
   // Pivot screw
-  p.setPen(Qt::black);
-  p.setBrush(QColor(255, 200, 50));
+  p.setPen(theme.cursorOutline);
+  p.setBrush(theme.cursorPivot);
   p.drawEllipse(QRectF(6.5, 6.5, 3.5, 3.5));
   return QCursor(px, 2, 2);
 }
 
-static const QCursor& getScissorsCursor() {
-  static const QCursor cur = makeScissorsCursor();
-  return cur;
+static QCursor getScissorsCursor(const Theme& theme) {
+  static QHash<QString, QCursor> cache;
+  const QString key = theme.cursorOutline.name(QColor::HexArgb) +
+                      theme.cursorBladeCore.name(QColor::HexArgb) +
+                      theme.cursorHandleHighlight.name(QColor::HexArgb) +
+                      theme.cursorPivot.name(QColor::HexArgb);
+  if (const auto it = cache.constFind(key); it != cache.constEnd()) return it.value();
+  const QCursor cursor = makeScissorsCursor(theme);
+  cache.insert(key, cursor);
+  return cursor;
 }
 
-static QCursor makePencilCursor() {
+static QCursor makePencilCursor(const Theme& theme) {
   QPixmap px(24, 24);
   px.fill(Qt::transparent);
   QPainter p(&px);
@@ -84,56 +98,72 @@ static QCursor makePencilCursor() {
   QPolygonF tip;
   tip << QPointF(0, 0) << QPointF(6, 1) << QPointF(1, 6);
   p.setPen(Qt::NoPen);
-  p.setBrush(QColor(25, 25, 25));
+  p.setBrush(theme.cursorPencilTip);
   p.drawPolygon(tip);
 
   QPolygonF wood;
   wood << QPointF(6, 1) << QPointF(10, 5) << QPointF(5, 10) << QPointF(1, 6);
-  p.setBrush(QColor(225, 185, 135));
+  p.setBrush(theme.cursorPencilWood);
   p.drawPolygon(wood);
 
   QPolygonF body;
   body << QPointF(10, 5) << QPointF(18, 13) << QPointF(13, 18) << QPointF(5, 10);
-  p.setBrush(QColor(245, 195, 35));
-  p.setPen(QPen(QColor(50, 40, 10), 1.0));
+  p.setBrush(theme.cursorPencilBody);
+  p.setPen(QPen(theme.cursorPencilBodyEdge, 1.0));
   p.drawPolygon(body);
 
   QPolygonF ferrule;
   ferrule << QPointF(18, 13) << QPointF(20, 15) << QPointF(15, 20) << QPointF(13, 18);
-  p.setBrush(QColor(180, 185, 190));
-  p.setPen(QPen(QColor(70, 75, 80), 0.8));
+  p.setBrush(theme.cursorPencilFerrule);
+  p.setPen(QPen(theme.cursorPencilFerruleEdge, 0.8));
   p.drawPolygon(ferrule);
 
   QPolygonF eraser;
   eraser << QPointF(20, 15) << QPointF(23, 18) << QPointF(18, 23) << QPointF(15, 20);
-  p.setBrush(QColor(240, 110, 130));
-  p.setPen(QPen(QColor(80, 20, 30), 1.0));
+  p.setBrush(theme.cursorPencilEraser);
+  p.setPen(QPen(theme.cursorPencilEraserEdge, 1.0));
   p.drawPolygon(eraser);
   return QCursor(px, 0, 0);
 }
 
-static const QCursor& getPencilCursor() {
-  static const QCursor cur = makePencilCursor();
-  return cur;
+static QCursor getPencilCursor(const Theme& theme) {
+  static QHash<QString, QCursor> cache;
+  const QString key = theme.cursorPencilTip.name(QColor::HexArgb) +
+                      theme.cursorPencilWood.name(QColor::HexArgb) +
+                      theme.cursorPencilBody.name(QColor::HexArgb) +
+                      theme.cursorPencilBodyEdge.name(QColor::HexArgb) +
+                      theme.cursorPencilFerrule.name(QColor::HexArgb) +
+                      theme.cursorPencilFerruleEdge.name(QColor::HexArgb) +
+                      theme.cursorPencilEraser.name(QColor::HexArgb) +
+                      theme.cursorPencilEraserEdge.name(QColor::HexArgb);
+  if (const auto it = cache.constFind(key); it != cache.constEnd()) return it.value();
+  const QCursor cursor = makePencilCursor(theme);
+  cache.insert(key, cursor);
+  return cursor;
 }
 
-static QCursor makeStopSignCursor() {
+static QCursor makeStopSignCursor(const Theme& theme) {
   QPixmap px(24, 24);
   px.fill(Qt::transparent);
   QPainter p(&px);
   p.setRenderHint(QPainter::Antialiasing, true);
   // Red circle with slash
-  p.setPen(QPen(QColor(220, 45, 45), 2.5));
-  p.setBrush(QColor(220, 45, 45, 40));
+  p.setPen(QPen(theme.cursorStopSign, 2.5));
+  p.setBrush(theme.cursorStopSignFill);
   p.drawEllipse(QRectF(3, 3, 18, 18));
-  p.setPen(QPen(QColor(220, 45, 45), 2.5, Qt::SolidLine, Qt::RoundCap));
+  p.setPen(QPen(theme.cursorStopSign, 2.5, Qt::SolidLine, Qt::RoundCap));
   p.drawLine(QPointF(6.5, 6.5), QPointF(17.5, 17.5));
   return QCursor(px, 12, 12);
 }
 
-static const QCursor& getStopSignCursor() {
-  static const QCursor cur = makeStopSignCursor();
-  return cur;
+static QCursor getStopSignCursor(const Theme& theme) {
+  static QHash<QString, QCursor> cache;
+  const QString key =
+      theme.cursorStopSign.name(QColor::HexArgb) + theme.cursorStopSignFill.name(QColor::HexArgb);
+  if (const auto it = cache.constFind(key); it != cache.constEnd()) return it.value();
+  const QCursor cursor = makeStopSignCursor(theme);
+  cache.insert(key, cursor);
+  return cursor;
 }
 
 // ---- THE USER'S ASSIGNED CURSOR SVGs ----------------------------------------------------------
@@ -239,7 +269,7 @@ static QCursor pencilCursor(const Theme& theme) {
       !px.isNull()) {
     return QCursor(px, 0, 0);  // the workbench's recorded hotspot
   }
-  return getPencilCursor();
+  return getPencilCursor(theme);
 }
 
 static QCursor scissorsCursor(const Theme& theme) {
@@ -248,7 +278,7 @@ static QCursor scissorsCursor(const Theme& theme) {
       !px.isNull()) {
     return QCursor(px, 2, 2);  // the workbench's recorded hotspot
   }
-  return getScissorsCursor();
+  return getScissorsCursor(theme);
 }
 
 static QCursor stopSignCursor(const Theme& theme) {
@@ -257,7 +287,7 @@ static QCursor stopSignCursor(const Theme& theme) {
       !px.isNull()) {
     return QCursor(px, 12, 12);  // the workbench's recorded hotspot (the circle's centre)
   }
-  return getStopSignCursor();
+  return getStopSignCursor(theme);
 }
 
 }  // namespace

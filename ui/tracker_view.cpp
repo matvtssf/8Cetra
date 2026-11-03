@@ -1,6 +1,7 @@
 #include "tracker_view.h"
 #include "dialog_chrome.h"
 
+#include "akseq/edit/effect_lanes.h"
 #include "akseq/edit/song_edit.h"
 #include "akseq/loc/loc.h"
 
@@ -31,8 +32,10 @@ static const char* const kPitchNames[12] = {
 };
 
 QString formatTrackerNote(int key) {
+  // THE NOTE-CUT SENTINEL IS -2, WHICH IS NEGATIVE TOO. The old order tested `key < 0` first, so the
+  // `== -2` branch was unreachable and a cut rendered as "..." exactly like "no note here".
+  if (key == -2) return QStringLiteral("===");  // note off / cut
   if (key < 0) return QStringLiteral("...");
-  if (key == -2) return QStringLiteral("==="); // note off / cut
   const int pitch = key % 12;
   const int octave = std::clamp(key / 12 - 1, 0, 9);
   return QStringLiteral("%1%2").arg(QString::fromLatin1(kPitchNames[pitch])).arg(octave);
@@ -137,6 +140,14 @@ class TrackerGrid : public QAbstractScrollArea {
 
   void setDriver(const akseq::config::MusicSystemDriver* driver) {
     driver_ = driver;
+    rebuild();
+  }
+
+  // THE IT VELOCITY LANE (2026-11-03 audit). The rows read the table, so a new table means a rebuild; the
+  // pointer is not owned.
+  void setNoteVelocities(const akseq::edit::NoteVelocities* velocities) {
+    if (velocities_ == velocities) return;
+    velocities_ = velocities;
     rebuild();
   }
 
@@ -621,7 +632,15 @@ class TrackerGrid : public QAbstractScrollArea {
       int currentProgram = -1;
       for (std::size_t e = 0; e < trk.events.size(); ++e) {
         const auto& ev = trk.events[e];
-        if (ev.opcode == 0xA1 || ev.opcode == 0x20) {
+        // THE PROGRAM CHANGE IS A CONTROL EVENT, AND 0xF2 IS ONE TOO.
+        //
+        // This used to test `ev.opcode == 0x20`, which in AKAO is a NOTE byte (pitch class D, duration
+        // index 10) - so the first D on a non-FFX track reset `currentProgram` to `ev.operand` (0) and the
+        // INST column read 00 from then on. It also checked no category at all, and missed 0xF2
+        // ProgramChangeNoAttack, which changes the program the same way. Both are fixed together because
+        // the program picture is one statement: which control events set it.
+        if (ev.category == akseq::codec::akao::Category::Control &&
+            (ev.opcode == 0xA1 || ev.opcode == 0xF2)) {
           currentProgram = ev.operand;
         }
         if (ev.category == akseq::codec::akao::Category::Note) {
@@ -655,8 +674,16 @@ class TrackerGrid : public QAbstractScrollArea {
             // column." Every other driver merges velocity into the volume/expression levels, so a number
             // here would be a lane the driver does not read. A source that carries no velocity byte (a
             // PS1-family import) shows the AKAO default, 127, which is what is really played.
+            //
+            // THE TABLE IS THE IT DRIVER'S LANE (2026-11-03 audit). An IT model stores velocity in the
+            // `NoteVelocities` side table, not in `ev.operand`; reading the operand drew 127 for every note
+            // of every module. FFX, whose velocity IS in the operand, keeps the operand path.
             if (driverSupportsVelocity) {
-              cell.velocity = (ev.operandBytes >= 1 && ev.operand > 0) ? ev.operand : 127;
+              if (driver_->id == "it" && velocities_ != nullptr) {
+                cell.velocity = velocities_->get(static_cast<std::uint8_t>(t), ev.offset);
+              } else {
+                cell.velocity = (ev.operandBytes >= 1 && ev.operand > 0) ? ev.operand : 127;
+              }
             } else {
               cell.velocity = -1;
             }
@@ -696,6 +723,8 @@ class TrackerGrid : public QAbstractScrollArea {
 
   const akseq::codec::akao::Sequence* seq_ = nullptr;
   const akseq::config::MusicSystemDriver* driver_ = nullptr;
+  // The shell's per-note velocity table, when the running driver has one (see setNoteVelocities).
+  const akseq::edit::NoteVelocities* velocities_ = nullptr;
   QStringList programLabels_;
 
   int ticksPerRow_ = 12;
@@ -807,6 +836,10 @@ void TrackerView::setProgramLabels(const QStringList& labels) {
 void TrackerView::setDriver(const akseq::config::MusicSystemDriver* driver) {
   driver_ = driver;
   if (grid_ != nullptr) grid_->setDriver(driver);
+}
+
+void TrackerView::setNoteVelocities(const akseq::edit::NoteVelocities* velocities) {
+  if (grid_ != nullptr) grid_->setNoteVelocities(velocities);
 }
 
 void TrackerView::setPlayheadTick(std::int32_t tick) {

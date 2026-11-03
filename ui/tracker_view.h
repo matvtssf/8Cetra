@@ -14,6 +14,10 @@
 class QScrollBar;
 class QToolButton;
 
+namespace akseq::edit {
+class NoteVelocities;
+}  // namespace akseq::edit
+
 namespace akseq::ui {
 
 class TrackerGrid;
@@ -30,6 +34,11 @@ class TrackerView : public QWidget {
   void setSequence(const akseq::codec::akao::Sequence* seq);
   void setProgramLabels(const QStringList& labels);
   void setDriver(const akseq::config::MusicSystemDriver* driver);
+  // THE PER-NOTE VELOCITY TABLE (2026-11-03 audit). The Impulse Tracker driver keeps a note's velocity in
+  // the `NoteVelocities` side table, not in the event's operand: reading `ev.operand` therefore drew 127 for
+  // every IT note. Wired by MainWindow beside the effect-lane and rack views. The table is the shell's and
+  // must outlive this view — the pointer is not copied.
+  void setNoteVelocities(const akseq::edit::NoteVelocities* velocities);
   void setPlayheadTick(std::int32_t tick);
   // Re-resolve the header's two catalog strings after a runtime language switch (the shell's
   // `retranslateUi` walks every pane that owns words of its own).
