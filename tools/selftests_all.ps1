@@ -186,7 +186,14 @@ foreach ($case in $cases) {
   $out = & $exe @argv 2>&1 | Out-String
   $code = $LASTEXITCODE
   if ($code -ne 0) { $failed++ }
-  $line = ($out -split "`n" | Where-Object { $_ -match 'self-test:|PASS|FAIL|nothing to test' } | Select-Object -Last 1)
+  # A self-test that prints its own named verdict must show THAT line, not a layout line that happens to contain
+  # "PASS" after it (the offscreen run dumps layout diagnostics at shutdown).
+  $verdictLines = @($out -split "`n" | Where-Object { $_ -match 'self-test:|project self-test:|PASS|FAIL|nothing to test' })
+  if ($case.flag -eq 'selftest-project') {
+    $named = @($verdictLines | Where-Object { $_ -match 'project self-test:' })
+    if ($named.Count -gt 0) { $verdictLines = $named }
+  }
+  $line = $verdictLines | Select-Object -Last 1
   $rows += [pscustomobject]@{
     flag    = $case.flag
     exit    = $code
