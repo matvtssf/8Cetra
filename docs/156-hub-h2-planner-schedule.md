@@ -1,0 +1,120 @@
+# 156 — docs/120 H2+ schedule: adapters, planner, project integration
+
+Date: 2026-11-03. Status: **schedule/plan only, no product code.** This is the "then docs/120 planner/H2+ as
+schedulable" step the user ordered after the MIDI phase (docs/153), the H1 hub spike (docs/154) and the `.8CT`
+project v1 (docs/155). It turns H2–H4 of
+[docs/120](120-universal-hub-project-and-batch-plan.md) into ordered increments with acceptance criteria, using
+the capability table the MIDI phase already shipped (`config/target_effects`) as the planner's input rather than
+inventing a second one.
+
+## 156.1 Where H1 left the vocabulary
+
+docs/154 fixed the hub shape (`timing` in source ticks + tempo/meter maps, MIDI-note+cents pitch, 0..1 levels,
+namespaced instrument/sample ids, typed effect lanes, a per-(target, family, field) fidelity map) and named the
+three gaps H2 must close before the hub is honest:
+
+1. **Meter decoding.** `Category::Meter` exists in the model but nothing decodes `0xFD`/`0xFE` into it and no
+   writer encodes it. The hub may not carry a `meter_map` that no adapter filled.
+2. **PSX ADSR rate→seconds.** The operand fields are kept (`AD/AE/AF/B1/B2`, docs/153 audit); the conversion to
+   seconds has to be measured against the Player, not guessed.
+3. **Per-target LFO rate laws.** The capability table already answers "not derivable" for SNES/IT
+   (`akaoRateLaw == false`); the hub's physical `rate_hz` needs the per-target mapping the planner will use.
+
+## 156.2 H2 — input adapters (ordered increments)
+
+One interface, one adapter per source family, each projecting into docs/154's schema. The adapters do **not**
+decide fidelity; they state what the source has and what it cannot represent.
+
+```
+H2a  FF7/FF8/FF9 PSX adapters: Sequence+AkaoBank -> HubScore
+     - timing: 48 PPQN + E8 tempo map; meter: from the new decoder (156.4-1)
+     - notes: key + A4/D8 state resolved per note (the Player's own law)
+     - instruments: articulation + multisample regions (FF8/9), bank id/sample encoding
+     - effects: A3/A8/A9/AA/AB/B4/B5/AD..BF/C2/EA + loop graph (C8/C9/CA)
+H2b  SNES adapters (FF4/5/6/CT/RD): Sequence + SNES bank rows -> HubScore
+     - echo state (SnesEchoState) as the hub's reverb lane, per-voice routing kept
+     - driver pitch trajectories and per-note expression decays as typed source-only lanes
+H2c  MIDI/SF2: MidiAnalysis + import choices -> HubScore (the import report is already the loss ledger)
+H2d  Impulse Tracker: sequence + sample table -> HubScore (velocity table is a first-class lane)
+```
+
+Acceptance for H2 (per adapter): load a fixture, project to hub JSON, validate against the schema, and re-project
+to the SAME source writer for a byte-identical result (for a native document) or a reported per-field diff; the
+native MIDI path's defaults must stay byte-identical (docs/153's standing rule). No adapter may fabricate a field
+it did not read: `null` means absent.
+
+## 156.3 H3 — the planner (the reason the hub exists)
+
+Inputs: a hub score, a target id, `config::targetEffectCapabilities(target)` and `targetVoiceBudget(target)`.
+Outputs: a target projection plus an explicit **loss ledger** — one entry per (family, field), with
+`native|translated|approximated|baked|dropped`, the reason, and the source value. This is the same vocabulary the
+MIDI import modal's `applied` lines already print, generalised.
+
+```
+H3a  Level/pan/reverb projection: hub 0..1 lanes -> native operands through each row's law; fades only where
+     the row has a fade opcode (the CC 7 audit case is the canonical negative).
+H3b  Pitch projection: slide/portamento/vibrato through the capability LFO law; chained-operand limits reported.
+H3c  Envelope projection: measured PSX rate law -> each row's ADSR/GAIN mapping (docs/90's matrix is the SNES
+     starting point; the planner must state when it reuses a measured table vs a law).
+H3d  Instrument/sample projection: source bank -> target bank, including the sampler transcode decisions the
+     export paths already take (PSX ADPCM <-> BRR), with memory budget checks (512 KiB SPU RAM for PSX, the
+     SNES ARAM figure the app already reports).
+H3e  Structure projection: loop braces (counted/infinite), track/voice budgets and consolidation, markers.
+```
+
+Acceptance for H3: for every (source, target) pair in the schedule's test matrix, the planner produces a
+projection whose **fidelity ledger accounts for every difference** between the hub projection and the target
+projection — a checker re-projects the target output through its adapter and diffs field by field, failing on any
+unexplained difference. The native paths must remain byte-identical when the planner is asked for the native
+projection.
+
+## 156.4 H4 — project/container integration
+
+The `.8CT` v1 container (docs/155) already keeps the native anchor, the editable model and the full SoundFont.
+H4 adds the hub projection as an OPTIONAL chunk (`HUB0`, schema-versioned), generated on save and regenerable from
+the anchor on load:
+
+1. Save writes `HUB0` beside the existing chunks; load validates its schema version and, if absent or stale,
+   regenerates it through H2.
+2. The fidelity ledger from H3 is stored with the project so reopening shows the same report.
+3. The `.8CT` chunk table is size-addressed, so this is an additive change; v1 files keep loading (HUB0 optional).
+
+Acceptance for H4: save→load→save remains byte-identical with and without HUB0; regenerating HUB0 from the anchor
+produces the same bytes as the saved one; a v1 file without HUB0 opens unchanged.
+
+## 156.5 The blocking measurements (do these first, they are small)
+
+In order, because each unblocks a schema field that is currently dishonest:
+
+1. **Meter decode/write census** — decode `0xFD` (`{ticks/beat, beats/measure}`) on the FF7 corpus and the
+   equivalent SNES command families; write the model event; prove the value against the app's score view. Small,
+   and it makes `meter_map` real.
+2. **PSX ADSR rate→seconds table** — measure the Player's rate law with a sweep (attack/decay/sustain/release),
+   publish the table in the capability data next to the LFO laws.
+3. **MIDI/IT adapter schema conformance** — the MIDI analysis already carries most fields; the work is naming
+   them in hub units and proving the native round-trip stays byte-identical.
+
+## 156.6 Schedule and verification (each line is one shippable increment)
+
+| # | Increment | Depends on | Verification |
+|---|---|---|---|
+| 1 | Meter decode/write + score check | — | corpus census + score-view screenshot + ctest |
+| 2 | PSX ADSR rate table in capability data | — | measured sweep vs Player audio (headless trace) |
+| 3 | Hub schema module (`hub/hub_score.h`, JSON writer/reader) + round-trip ctest | 1,2 | schema round-trip, corrupt cases |
+| 4 | H2a PSX adapter + native round-trip test | 3 | byte-identical FF7/FF8/FF9 projection |
+| 5 | H2b SNES adapter | 3 | same-writer round-trip + echo lane test |
+| 6 | H3a/H3b planner core + fidelity ledger checker | 4 | ledger covers every diff on FF7→FF8/FF5 |
+| 7 | H2c MIDI adapter (defaults byte-identical) | 3 | existing MIDI regression suite unchanged |
+| 8 | H3c/d instrument+envelope projection | 5,6 | bank/budget checks, docs/90 matrix reuse |
+| 9 | H2d IT adapter + H3e structure | 6 | IT round-trip; loop/voice-budget cases |
+| 10 | H4 HUB0 chunk in `.8CT` | 3–9 | v1 compatibility + deterministic regeneration |
+
+Every increment follows the standing rules: small, verified (full ctest incl. every `gate_`, selftests,
+`--ui-strings`, screenshots for anything visual), committed and pushed, losses named in reports, fixtures never
+committed.
+
+## 156.7 What is explicitly deferred
+
+Bulk open/export (docs/120 H5) and the collections/SFX sections of the container (H6) stay out of this schedule
+until H4 lands; the scheduler above ends at "the hub is real and the planner is honest", which is the user's
+stated goal for the internal-model work.
