@@ -440,3 +440,34 @@ the defect was reachable headlessly.
   `midiimport.library` in en and ja, all resolved by `--ui-strings`. The modal's library row only appears
   with a loaded library, so the headless shot dialog (which has none) cannot photograph it; its copy is
   verified through `--ui-strings` and the reader through the core tests.
+### 153.11g M6 landing — final MIDI-phase status, honest gaps, and packaging
+
+WIRED AND TESTED (choice-gated, every loss named in the conversion report or the applied lines):
+
+| Family | What the import does |
+|---|---|
+| Levels CC 7/10/11 | ramp detector (fades for expression/pan; volume ramps stepped because the model has no volume fade), one-to-one, single-set |
+| Reverb CC 91 | C2/EA send from the file, inherited by tracks born later, explicit 0 respected, Off drops it and says so |
+| Pitch bend | instant `0xA4`+`0xD8` steps (old behaviour) or one length-carrying `0xA4` per detected gesture, chained past 255 ticks |
+| Tuning RPN 1/2 | `0xC0` transpose + `0xD8` residual, inherited by later tracks |
+| CC 1 vibrato | driver `0xB4`/`0xB5` with detected/zero/custom delay, optional depth-follows-controller, canonical depth even on rows with no cents law |
+| Sustain CC 64 | baked note lengths (always) plus model `0xFB` pedal events where the target keeps them |
+| Aftertouch | channel pressure → expression (off by default); poly pressure counted/dropped |
+| Legato CC 68 | `0xCC`/`0xCD` slur commands where the target has them |
+| Portamento | not converted: the CCs are counted in the dropped ledger (named) |
+| Repeated bars / loops | file loop markers → whole-song `0xC8`/`0xCA`; repeated exact bar blocks → counted `0xC8`/`0xC9`; targets that expand loops keep the notation and say so |
+| Patches | GM bank/patch resolved through the instrument model (or through an imported SF2 sound library) |
+| Tempo / markers / reset | `0xE8` tempo on the first surviving track, marker/text import when chosen, GM/GS/XG reset SysEx honoured |
+| SF2 sound library | RIFF/sfbk reader → editable model + stored PCM + PSX-ADPCM/SPU budget line (docs/153 §153.11f) |
+
+NOT CONVERTED, and named in the report rather than silently dropped: meter/time-signature events (the model has a
+`Meter` category but no target writer encodes it), GM2 NRPN envelope/LFO values (the analysis reports them; no
+conversion path yet), tremolo and pan LFO (MIDI has no reliable encoding — the analysis detects what it can, the
+modal does not offer a family the converter cannot honour), portamento, the voice-leading track-layout planner
+(built and unit-tested, but conversion still uses the greedy per-channel allocator), per-channel overrides, and
+MIDI-import preference persistence (not implemented). SF2 PCM playback through the AKAO sample bank is not wired;
+the library is a catalog plus stored bank for the `.8CT` project.
+
+PACKAGING: this round runs the full §7 gate and packages with `tools/package_dist.ps1 -BuildDir build-ui`, then
+verifies the shipped `dist\8Cetra\8Cetra.exe` (the binary the user runs), because every UI/behaviour change in
+this phase must reach that path, not just `build-ui\ui\akseq-qt.exe`.

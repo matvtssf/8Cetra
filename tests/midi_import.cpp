@@ -90,6 +90,9 @@ struct TrackBuilder {
     event.insert(event.end(), text.begin(), text.end());
     add(at, event);
   }
+  void meter(std::uint32_t at, std::uint8_t numerator, std::uint8_t denominatorPow2) {
+    add(at, {0xFF, 0x58, 0x04, numerator, denominatorPow2, 24, 8});
+  }
   void tempo(std::uint32_t at, std::uint32_t usPerBeat) {
     std::vector<std::uint8_t> event = {0xFF, 0x51, 0x03,
                                        static_cast<std::uint8_t>((usPerBeat >> 16) & 0xFF),
@@ -1111,6 +1114,32 @@ void testAuditRegressions() {
       }
     }
     check(hasTempo && hasNote, "audit: the tempo and the music share the surviving track");
+    fs::remove(kTmp);
+  }
+
+  // 7. The report names what is carried by the file but NOT converted yet, so a meter change or a GM2 NRPN
+  //    value is never a silent loss.
+  {
+    TrackBuilder t;
+    t.meter(0, 4, 2);  // 4/4
+    t.cc(0, 0, 99, 1);  // NRPN 0109 selector (GM2 vibrato depth)
+    t.cc(0, 0, 98, 9);
+    t.pc(0, 0, 0);
+    t.noteOn(0, 0, 60, 100);
+    t.noteOff(96, 0, 60);
+    check(writeBytes(kTmp, assemble(0, 48, {finish(t)})), "audit: unconverted-features file written");
+    akseq::midi::MidiImportResult result;
+    akseq::midi::MidiImportOptions options;
+    options.targetDriverId = "ff7";
+    check(akseq::midi::importMidiFile(kTmp, fix.model, options, result), "audit: unconverted import runs");
+    bool meterLine = false;
+    bool nrpnLine = false;
+    for (const std::string& line : result.report) {
+      if (line.find("meter: 1 time-signature change") != std::string::npos) meterLine = true;
+      if (line.find("NRPN: 2 selector event") != std::string::npos) nrpnLine = true;
+    }
+    check(meterLine, "audit: the report names the meter change as not converted");
+    check(nrpnLine, "audit: the report names the GM2 NRPN selectors as not converted");
     fs::remove(kTmp);
   }
 

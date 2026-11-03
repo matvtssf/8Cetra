@@ -175,7 +175,6 @@ void testExporterStructure(const std::vector<std::uint8_t>& bytes) {
   }
 
   const std::size_t instRecords = inst.size / 22;
-  const std::size_t ibagRecords = ibag.size / 4;
   const std::size_t igenRecords = igen.size / 4;
   const std::size_t phdrRecords = phdr.size / 38;
   const std::size_t pbagRecords = pbag.size / 4;
@@ -269,14 +268,20 @@ void testReader(const std::vector<std::uint8_t>& bytes) {
 
   bool summary = false;
   bool playbackNote = false;
+  bool budget = false;
   for (const std::string& line : result->report) {
     if (line.find("sound library:") != std::string::npos) summary = true;
     if (line.find("playback through the AKAO sample bank is not wired") != std::string::npos) {
       playbackNote = true;
     }
+    if (line.find("budget: about") != std::string::npos &&
+        line.find("SPU RAM") != std::string::npos) {
+      budget = true;
+    }
   }
   check(summary, "reader: the report has the library summary line");
   check(playbackNote, "reader: the report is honest about playback not being wired");
+  check(budget, "reader: the report has the PSX-ADPCM/SPU budget line");
 }
 
 void testMalformed() {

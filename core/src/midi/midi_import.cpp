@@ -1956,6 +1956,25 @@ bool importMidiFile(const std::string& path, const config::InstrumentModel& mode
          << " program change(s) resolved from the instrument definitions' GM settings";
     out.report.push_back(line.str());
   }
+  // WHAT IS STILL NOT CONVERTED, named rather than silently absent (AGENTS §1: every loss gets a report line).
+  // The analysis reports these values and the model has categories for them, but no target writer encodes
+  // meter events and no converter path maps GM2 NRPN envelopes/LFO values yet, so they stay in the report.
+  if (!parsed.meters.empty()) {
+    out.report.push_back("meter: " + std::to_string(parsed.meters.size()) +
+                         " time-signature change(s) carried by the file; not written (no target writer "
+                         "encodes the model's meter event yet), so bar lines are editor metadata only");
+  }
+  {
+    int nrpnSelectors = 0;
+    for (const RawEvent& event : parsed.events) {
+      if (event.kind == EvKind::Control && (event.a == 98 || event.a == 99)) ++nrpnSelectors;
+    }
+    if (nrpnSelectors > 0) {
+      out.report.push_back("NRPN: " + std::to_string(nrpnSelectors) +
+                           " selector event(s); the analysis reports the GM2 vibrato/envelope values but "
+                           "the import writes no NRPN-derived envelope or LFO yet");
+    }
+  }
   if (stats.slidesEmitted > 0 || stats.slidesChained > 0) {
     std::ostringstream line;
     line << "pitch slide: " << stats.slidesEmitted

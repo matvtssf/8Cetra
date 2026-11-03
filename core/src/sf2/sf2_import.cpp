@@ -472,6 +472,20 @@ std::optional<Sf2ImportResult> parseSf2Bytes(const std::vector<std::uint8_t>& by
           << " preset(s), " << result.file.instruments.size() << " instrument(s), " << drumPieces
           << " drum piece(s)";
   result.report.push_back(summary.str());
+  // BUDGET (docs/153 §153.7): the whole point of a sound library is knowing whether it can reach the
+  // target. AKAO samples are PSX ADPCM: 16 bytes per 28-sample block, so this is an estimate of the SPU RAM
+  // the library would occupy once its PCM is encoded — the real encoder is not part of this import.
+  {
+    constexpr std::size_t kSpuRamBytes = 512 * 1024;
+    const std::size_t pcmFrames = result.pcmBytes / sizeof(std::int16_t);
+    const std::size_t adpcmBytes = ((pcmFrames + 27) / 28) * 16;
+    std::ostringstream budget;
+    budget << "budget: about " << formatKiB(adpcmBytes) << " as PSX ADPCM ("
+           << (100.0 * static_cast<double>(adpcmBytes) / static_cast<double>(kSpuRamBytes))
+           << "% of the 512 KiB SPU RAM)";
+    if (adpcmBytes > kSpuRamBytes) budget << " — the library does not fit the target's sample RAM";
+    result.report.push_back(budget.str());
+  }
   result.report.push_back(
       "sound library note: SF2 PCM is kept as a 16-bit mono library; playback through the AKAO sample "
       "bank is not wired yet, so this import feeds names, GM patch matching and the stored bank");
