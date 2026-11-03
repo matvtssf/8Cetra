@@ -4,6 +4,10 @@
 
 #include "akseq/midi/midi_import.h"
 
+#include "akseq/config/target_effects.h"
+#include "akseq/midi/midi_calibration.h"
+#include "akseq/midi/midi_modulation.h"
+
 #include "midi_smf.h"
 
 #include <algorithm>
@@ -494,6 +498,11 @@ struct ChannelState {
   std::vector<int> tracks;       // allocated track indices, in allocation order
   std::vector<SoundingNote> sounding;
   std::map<int, std::vector<std::pair<std::int32_t, int>>> ccStream;  // CC 7/10/11
+  // CC 1 for the modulation detector, and the RPN 5 range that turns it into cents (docs/153 §153.3/4).
+  std::vector<MidiCcPoint> cc1;
+  int modulationDepthCents = 50;
+  int dataMsb = 0;
+  int dataLsb = 0;
   bool receivedLevel[128] = {};
   int levelValue[128] = {};      // the last value each CC carried; the track-birth stamp reads this
 };
@@ -694,22 +703,35 @@ bool importMidiFile(const std::string& path, const config::InstrumentModel& mode
         switch (cc) {
           case 0: ch.bankMsb = raw.b; break;
           case 32: ch.bankLsb = raw.b; break;
+          case 1:
+            // CC 1 is not dropped any more: the analysis reports its shape and, when the user chose the
+            // driver-native vibrato, the detector below maps it (docs/153 §153.3).
+            ch.cc1.push_back(MidiCcPoint{raw.tick, static_cast<int>(raw.b)});
+            break;
           case 6:
+            ch.dataMsb = raw.b;
             if (ch.rpnValue == 0) {
               ch.bendCoarse = raw.b;
               ch.bendSemitones = std::clamp(
                   static_cast<double>(ch.bendCoarse) + static_cast<double>(ch.bendFine) / 100.0,
                   0.0, 24.0);
               ch.rpnUsed = true;
+            } else if (ch.rpnValue == 5) {
+              ch.modulationDepthCents =
+                  std::clamp(ch.dataMsb * 100 + ch.dataLsb, 0, 1200);  // RPN 5: st then cents
             }
             break;
           case 38:
+            ch.dataLsb = raw.b;
             if (ch.rpnValue == 0) {
               ch.bendFine = raw.b;
               ch.bendSemitones = std::clamp(
                   static_cast<double>(ch.bendCoarse) + static_cast<double>(ch.bendFine) / 100.0,
                   0.0, 24.0);
               ch.rpnUsed = true;
+            } else if (ch.rpnValue == 5) {
+              ch.modulationDepthCents =
+                  std::clamp(ch.dataMsb * 100 + ch.dataLsb, 0, 1200);
             }
             break;
           case 100:
@@ -997,6 +1019,138 @@ bool importMidiFile(const std::string& path, const config::InstrumentModel& mode
       }
     }
   }
+
+  // ---- CC 1 modulation -> the target's own vibrato (docs/153 §153.3/§153.4) ------------------
+  //
+  // The user's case: "a lot of MIDI files will do gradual vibrato, but the music turns on delay and vibrato
+  // later … set the delay to 0 so that the depth can be set by the midi controller". The detector (shared
+  // with the analysis pass) gives the delay/constant/rate/depth; the capability table's law gives the target
+  // operands; this loop writes them. When the choice is off, nothing is written and the report says so.
+  {
+    const config::TargetEffectCapabilities* caps = config::targetEffectCapabilities(target);
+    const bool canNativeVibrato =
+        caps != nullptr &&
+        config::supportsNative(*caps, config::MidiEffectFamily::Vibrato);
+    double secondsPerTick = 60.0 / (120.0 * 48.0);
+    if (!parsed.tempos.empty()) {
+      const double bpm = 60000000.0 / static_cast<double>(parsed.tempos.front().usPerBeat);
+      if (bpm > 1.0) secondsPerTick = 60.0 / (bpm * 48.0);
+    }
+    auto soundingAt = [](const std::vector<MidiNoteSpan>& spans, std::int32_t tick) {
+      for (const MidiNoteSpan& span : spans) {
+        if (tick >= span.startTick && tick < span.endTick) return true;
+      }
+      return false;
+    };
+    int detectedChannels = 0;
+    int mappedChannels = 0;
+    int armedLfos = 0;
+    int depthEvents = 0;
+    int droppedForTarget = 0;
+    for (int chIndex = 0; chIndex < 16; ++chIndex) {
+      ChannelState& ch = channels[static_cast<std::size_t>(chIndex)];
+      if (ch.cc1.empty() || ch.tracks.empty()) continue;
+      std::vector<MidiNoteSpan> channelSpans;
+      for (const int track : ch.tracks) {
+        for (const Event& event : trackEvents[static_cast<std::size_t>(track)]) {
+          if (event.category == Category::Note) {
+            channelSpans.push_back(
+                MidiNoteSpan{event.tick, event.tick + std::max<std::int32_t>(event.duration, 1)});
+          }
+        }
+      }
+      if (channelSpans.empty()) continue;
+      const MidiVibratoDetection detection =
+          detectMidiVibrato(ch.cc1, channelSpans, secondsPerTick, ch.modulationDepthCents);
+      if (!detection.detected) continue;
+      ++detectedChannels;
+      if (options.choices.vibrato.how != MidiEffectChoice::Native) continue;
+      if (!canNativeVibrato) {
+        ++droppedForTarget;
+        continue;
+      }
+      // Delay: detected, forced zero, or the user's own value (clamped to the target's operand).
+      int delayTicks = detection.constant ? 0 : detection.delayTicks;
+      switch (options.choices.vibrato.delayMode) {
+        case MidiVibratoChoice::DelayMode::Detected: break;
+        case MidiVibratoChoice::DelayMode::Zero: delayTicks = 0; break;
+        case MidiVibratoChoice::DelayMode::Custom:
+          delayTicks = options.choices.vibrato.customDelay;
+          break;
+      }
+      delayTicks = targetVibratoDelayTicks(delayTicks, caps->vibratoDelayMaxTicks);
+      // Rate: only an actual oscillation has one; a depth-automation stream keeps the driver default (code
+      // 1) and the report says "default" rather than inventing a tempo-dependent rate.
+      int rateCode = 1;
+      bool rateDerived = false;
+      if (options.choices.vibrato.rateSource == MidiVibratoChoice::RateSource::Detected &&
+          detection.rateHz > 0.0) {
+        const int derived = targetVibratoRateCode(detection.rateHz, caps->vibrato, 6);
+        if (derived > 0) {
+          rateCode = derived;
+          rateDerived = true;
+        }
+      }
+      const int initialDepth =
+          targetVibratoDepthOperand(detection.depthCents, caps->vibrato);
+      for (const int track : ch.tracks) {
+        std::int32_t firstNoteTick = -1;
+        std::vector<MidiNoteSpan> trackSpans;
+        for (const Event& event : trackEvents[static_cast<std::size_t>(track)]) {
+          if (event.category != Category::Note) continue;
+          if (firstNoteTick < 0) firstNoteTick = event.tick;
+          trackSpans.push_back(
+              MidiNoteSpan{event.tick, event.tick + std::max<std::int32_t>(event.duration, 1)});
+        }
+        if (firstNoteTick < 0) continue;
+        trackEvents[static_cast<std::size_t>(track)].push_back(makeControl(
+            firstNoteTick, 0xB4, "Vibrato",
+            {static_cast<std::uint8_t>(delayTicks & 0xFF), static_cast<std::uint8_t>(rateCode & 0xFF),
+             6},
+            delayTicks));
+        ++armedLfos;
+        if (!options.choices.vibrato.depthFollowsController) {
+          trackEvents[static_cast<std::size_t>(track)].push_back(makeControl(
+              firstNoteTick, 0xB5, "VibratoDepth",
+              {static_cast<std::uint8_t>(initialDepth & 0xFF)}, initialDepth));
+          ++depthEvents;
+          continue;
+        }
+        // Depth follows CC 1 (the user's "let the controller set the depth"): one 0xB5 per change while
+        // this track is sounding, deduplicated on the operand.
+        int lastDepth = -1;
+        for (const MidiCcPoint& point : ch.cc1) {
+          if (point.tick < firstNoteTick) continue;
+          if (!soundingAt(trackSpans, point.tick)) continue;
+          const double cents = modulationCcToCents(point.value, ch.modulationDepthCents);
+          const int depth = targetVibratoDepthOperand(cents, caps->vibrato);
+          if (depth == lastDepth) continue;
+          trackEvents[static_cast<std::size_t>(track)].push_back(makeControl(
+              point.tick, 0xB5, "VibratoDepth", {static_cast<std::uint8_t>(depth & 0xFF)}, depth));
+          lastDepth = depth;
+          ++depthEvents;
+        }
+      }
+      ++mappedChannels;
+      std::ostringstream line;
+      line << "channel " << chIndex << ": CC 1 mapped to the target's vibrato (delay " << delayTicks
+           << " tick(s), rate code " << rateCode << (rateDerived ? "" : " default") << ", depth "
+           << (options.choices.vibrato.depthFollowsController ? "from the controller" : "fixed")
+           << "); requested depth " << static_cast<int>(std::lround(detection.depthCents)) << " cents";
+      out.report.push_back(line.str());
+    }
+    if (mappedChannels > 0) {
+      out.applied.push_back("vibrato: driver vibrato on " + std::to_string(mappedChannels) +
+                            " channel(s), " + std::to_string(armedLfos) + " arm(s), " +
+                            std::to_string(depthEvents) + " depth event(s)");
+    } else if (droppedForTarget > 0) {
+      out.applied.push_back(
+          "vibrato: generated but the target has no vibrato command (dropped, not approximated)");
+    } else if (detectedChannels > 0) {
+      out.applied.push_back("vibrato: modulation detected and left unmapped (choice: off)");
+    }
+  }
+
 
   // ---- tempo, on the first track ------------------------------------------------------------
   std::uint16_t lastPeriod = 0;

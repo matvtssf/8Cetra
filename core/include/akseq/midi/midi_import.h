@@ -173,6 +173,16 @@ struct MidiChannelAnalysis {
   int nrpnVibratoRate = -1;   // GM2 NRPN 0x0108, -1 = not set
   int nrpnVibratoDepth = -1;  // GM2 NRPN 0x0109
   int nrpnVibratoDelay = -1;  // GM2 NRPN 0x010A
+  // CC 1 modulation shape (docs/153 §153.3), from the shared detector: what the modal shows and what the
+  // converter maps. `constant` means it is already on at the first note (driver delay 0); otherwise
+  // `delayTicks` is the median onset offset. `rateHz` is non-zero only for a real oscillation.
+  bool vibratoDetected = false;
+  bool vibratoConstant = false;
+  int vibratoDelayTicks = 0;
+  int vibratoDelaySpread = 0;
+  double vibratoRateHz = 0.0;
+  double vibratoDepthCents = 0.0;
+  int vibratoRampCount = 0;
   int ccCounts[128] = {};     // how many times each controller appears on this channel
 };
 

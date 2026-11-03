@@ -27,6 +27,7 @@
 #include <QMouseEvent>
 #include <QPlainTextEdit>
 #include <QPushButton>
+#include <QSpinBox>
 #include <QWindow>
 
 #include <cstddef>
@@ -183,6 +184,87 @@ MidiImportDialog::MidiImportDialog(const Theme& theme, akseq::midi::MidiAnalysis
   markers_->setObjectName(QStringLiteral("midiImportMarkers"));
   column->addWidget(markers_);
 
+  // ---- CC 1 vibrato mapping (docs/153 §153.3) -------------------------------------------------
+  // The offer exists only when the file HAS modulation and the target HAS a vibrato command. Anything
+  // else would be a control that either does nothing or writes an event the target drops.
+  for (const akseq::midi::MidiChannelAnalysis& channel : analysis_.channels) {
+    if (!channel.vibratoDetected) continue;
+    vibratoDetected_ = true;
+    if (channel.vibratoDelayTicks > detectedVibratoDelay_) {
+      detectedVibratoDelay_ = channel.vibratoDelayTicks;
+    }
+  }
+  {
+    const akseq::config::TargetEffectCapabilities* capabilities =
+        akseq::config::targetEffectCapabilities(targetDriverId_);
+    vibratoNativeAvailable_ =
+        capabilities != nullptr &&
+        akseq::config::supportsNative(*capabilities, akseq::config::MidiEffectFamily::Vibrato);
+  }
+
+  auto* vibratoRow = new QHBoxLayout();
+  vibratoRow->setContentsMargins(0, 0, 0, 0);
+  vibratoRow->setSpacing(metrics::kPadSmall);
+  auto* vibratoLabel = new QLabel(locText("midiimport.vibrato"), this);
+  vibratoLabel->setObjectName(QStringLiteral("formLabel"));
+  vibrato_ = new QComboBox(this);
+  vibrato_->setObjectName(QStringLiteral("midiImportVibrato"));
+  vibrato_->addItem(locText("midiimport.vibrato.off"));
+  vibrato_->addItem(locText("midiimport.vibrato.native"));
+  if (!vibratoDetected_) {
+    vibrato_->setEnabled(false);
+    vibrato_->setToolTip(locText("midiimport.vibrato.none"));
+  } else if (!vibratoNativeAvailable_) {
+    vibrato_->setEnabled(false);
+    vibrato_->setToolTip(locText("midiimport.vibrato.unavailable"));
+  }
+  vibratoRow->addWidget(vibratoLabel);
+  vibratoRow->addWidget(vibrato_);
+  vibratoRow->addStretch(1);
+  column->addLayout(vibratoRow);
+
+  auto* delayRow = new QHBoxLayout();
+  delayRow->setContentsMargins(0, 0, 0, 0);
+  delayRow->setSpacing(metrics::kPadSmall);
+  auto* delayLabel = new QLabel(locText("midiimport.vibrato.delay"), this);
+  delayLabel->setObjectName(QStringLiteral("formLabel"));
+  vibratoDelay_ = new QComboBox(this);
+  vibratoDelay_->setObjectName(QStringLiteral("midiImportVibratoDelay"));
+  vibratoDelay_->addItem(locText("midiimport.vibrato.delay.detected",
+                                 {{"ticks", std::to_string(detectedVibratoDelay_)}}));
+  vibratoDelay_->addItem(locText("midiimport.vibrato.delay.zero"));
+  vibratoDelay_->addItem(locText("midiimport.vibrato.delay.custom"));
+  vibratoCustomDelay_ = new QSpinBox(this);
+  vibratoCustomDelay_->setObjectName(QStringLiteral("midiImportVibratoDelayValue"));
+  vibratoCustomDelay_->setRange(0, 255);
+  vibratoCustomDelay_->setValue(detectedVibratoDelay_);
+  vibratoCustomDelay_->setEnabled(false);
+  delayRow->addWidget(delayLabel);
+  delayRow->addWidget(vibratoDelay_);
+  delayRow->addWidget(vibratoCustomDelay_);
+  delayRow->addStretch(1);
+  column->addLayout(delayRow);
+
+  vibratoDepthFollows_ = new QCheckBox(locText("midiimport.vibrato.depthFollows"), this);
+  vibratoDepthFollows_->setObjectName(QStringLiteral("midiImportVibratoDepthFollows"));
+  vibratoDepthFollows_->setChecked(true);
+  column->addWidget(vibratoDepthFollows_);
+
+  auto enableVibratoDetails = [this]() {
+    const bool native = vibrato_ != nullptr && vibrato_->isEnabled() &&
+                        vibrato_->currentIndex() == 1;
+    if (vibratoDelay_ != nullptr) vibratoDelay_->setEnabled(native);
+    if (vibratoDepthFollows_ != nullptr) vibratoDepthFollows_->setEnabled(native);
+    if (vibratoCustomDelay_ != nullptr) {
+      vibratoCustomDelay_->setEnabled(native && vibratoDelay_ != nullptr &&
+                                      vibratoDelay_->currentIndex() == 2);
+    }
+  };
+  connect(vibrato_, QOverload<int>::of(&QComboBox::currentIndexChanged), this,
+          [enableVibratoDetails](int) { enableVibratoDetails(); });
+  connect(vibratoDelay_, QOverload<int>::of(&QComboBox::currentIndexChanged), this,
+          [enableVibratoDetails](int) { enableVibratoDetails(); });
+
   auto* calibrationNote = new QLabel(locText("midiimport.calibration.defaults"), this);
   calibrationNote->setWordWrap(true);
   calibrationNote->setObjectName(QStringLiteral("midiImportCalibrationNote"));
@@ -250,11 +332,28 @@ QString MidiImportDialog::calibrationSummary() const {
 
 void MidiImportDialog::applyPreset(int presetIndex) {
   // 0 = Recommended (use what the file declares where the converter supports it), 1 = Match current
-  // behaviour (the old merged import: ramp detector, no markers, CC91 as carried).
+  // behaviour (the old merged import: ramp detector, no markers, CC91 as carried, CC 1 dropped).
   const bool recommended = presetIndex == 0;
   if (levels_ != nullptr) levels_->setCurrentIndex(0);  // ramp detector in both presets
   if (reverb_ != nullptr) reverb_->setCurrentIndex(0);   // from the file in both presets
   if (markers_ != nullptr) markers_->setChecked(recommended);
+  if (vibrato_ != nullptr) {
+    if (vibratoDetected_ && vibratoNativeAvailable_) {
+      vibrato_->setCurrentIndex(recommended ? 1 : 0);
+    } else {
+      vibrato_->setCurrentIndex(0);
+    }
+    const bool native = vibrato_->isEnabled() && vibrato_->currentIndex() == 1;
+    if (vibratoDelay_ != nullptr) {
+      vibratoDelay_->setCurrentIndex(0);  // detected delay
+      vibratoDelay_->setEnabled(native);
+    }
+    if (vibratoCustomDelay_ != nullptr) vibratoCustomDelay_->setEnabled(false);
+    if (vibratoDepthFollows_ != nullptr) {
+      vibratoDepthFollows_->setChecked(true);
+      vibratoDepthFollows_->setEnabled(native);
+    }
+  }
   readControlsIntoChoices();
 }
 
@@ -267,16 +366,42 @@ void MidiImportDialog::readControlsIntoChoices() {
                         ? akseq::midi::MidiEffectChoice::Off
                         : akseq::midi::MidiEffectChoice::Native;
   choices_.importMarkers = markers_ != nullptr && markers_->isChecked();
+  if (vibrato_ != nullptr) {
+    choices_.vibrato.how = vibrato_->isEnabled() && vibrato_->currentIndex() == 1
+                               ? akseq::midi::MidiEffectChoice::Native
+                               : akseq::midi::MidiEffectChoice::Off;
+    if (vibratoDelay_ != nullptr) {
+      switch (vibratoDelay_->currentIndex()) {
+        case 1:
+          choices_.vibrato.delayMode = akseq::midi::MidiVibratoChoice::DelayMode::Zero;
+          break;
+        case 2:
+          choices_.vibrato.delayMode = akseq::midi::MidiVibratoChoice::DelayMode::Custom;
+          break;
+        default:
+          choices_.vibrato.delayMode = akseq::midi::MidiVibratoChoice::DelayMode::Detected;
+          break;
+      }
+    }
+    if (vibratoCustomDelay_ != nullptr) {
+      choices_.vibrato.customDelay = vibratoCustomDelay_->value();
+    }
+    choices_.vibrato.depthFollowsController =
+        vibratoDepthFollows_ == nullptr || vibratoDepthFollows_->isChecked();
+  }
 }
 
 QString MidiImportDialog::summary() const {
-  return QStringLiteral("midiimport: target=%1 preset=%2 levels=%3 reverb=%4 markers=%5 peak=%6")
+  return QStringLiteral("midiimport: target=%1 preset=%2 levels=%3 reverb=%4 markers=%5 vibrato=%6 "
+                        "delay=%7 peak=%8")
       .arg(fromId(targetDriverId_))
       .arg(preset_ != nullptr ? preset_->currentText() : QString())
       .arg(levels_ != nullptr ? levels_->currentText() : QString())
       .arg(reverb_ != nullptr ? reverb_->currentText() : QString())
       .arg(markers_ != nullptr && markers_->isChecked() ? QStringLiteral("keep")
                                                         : QStringLiteral("drop"))
+      .arg(vibrato_ != nullptr ? vibrato_->currentText() : QString())
+      .arg(vibratoDelay_ != nullptr ? vibratoDelay_->currentText() : QString())
       .arg(analysis_.peakNotes);
 }
 

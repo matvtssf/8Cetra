@@ -10040,6 +10040,10 @@ std::vector<std::string> MainWindow::uiStringsReport() const {
   "midiimport.levels.ramp", "midiimport.levels.oneToOne", "midiimport.reverb",
   "midiimport.reverb.file", "midiimport.reverb.off", "midiimport.markers",
   "midiimport.calibration.line", "midiimport.calibration.defaults", "midiimport.import",
+  "midiimport.vibrato", "midiimport.vibrato.off", "midiimport.vibrato.native",
+  "midiimport.vibrato.none", "midiimport.vibrato.unavailable", "midiimport.vibrato.delay",
+  "midiimport.vibrato.delay.detected", "midiimport.vibrato.delay.zero",
+  "midiimport.vibrato.delay.custom", "midiimport.vibrato.depthFollows",
   };
   const std::size_t total = sizeof(keys) / sizeof(keys[0]);
   int failed = 0;

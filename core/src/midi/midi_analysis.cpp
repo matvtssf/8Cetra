@@ -14,6 +14,8 @@
 
 #include "akseq/config/target_effects.h"
 
+#include "akseq/midi/midi_modulation.h"
+
 #include "midi_smf.h"
 
 #include <algorithm>
@@ -81,6 +83,9 @@ struct ChannelState {
   // Sounding spans: note-ons waiting for their note-off, for the peak-voices measurement.
   std::vector<std::pair<int, std::int32_t>> sounding;
   int peakNotes = 0;
+  // Completed sounding spans and the CC 1 stream, for the modulation detector (docs/153 §153.3).
+  std::vector<MidiNoteSpan> spans;
+  std::vector<MidiCcPoint> cc1;
   int programChanges = 0;
   int bankMsb = 0;
   int bankLsb = 0;
@@ -214,12 +219,17 @@ bool analyzeMidiFile(const std::string& path, const config::InstrumentModel& mod
         state.peakNotes = std::max(state.peakNotes, static_cast<int>(state.sounding.size()));
         break;
       case EvKind::NoteOff: {
-        // Close the earliest matching note-on, the same pairing law the converter uses.
+        // Close the earliest matching note-on, the same pairing law the converter uses. The completed span
+        // feeds the modulation detector (docs/153 §153.3): an onset can only be "late" relative to a note
+        // that actually sounds.
         auto match = std::find_if(state.sounding.begin(), state.sounding.end(),
                                   [&event](const std::pair<int, std::int32_t>& note) {
                                     return note.first == static_cast<int>(event.a);
                                   });
-        if (match != state.sounding.end()) state.sounding.erase(match);
+        if (match != state.sounding.end()) {
+          state.spans.emplace_back(match->second, event.tick);
+          state.sounding.erase(match);
+        }
         break;
       }
       case EvKind::Program:
@@ -244,7 +254,10 @@ bool analyzeMidiFile(const std::string& path, const config::InstrumentModel& mod
         switch (cc) {
           case 0: state.bankMsb = event.b; break;
           case 32: state.bankLsb = event.b; break;
-          case 1: ++state.modulationEvents; break;
+          case 1:
+            ++state.modulationEvents;
+            state.cc1.push_back(MidiCcPoint{event.tick, static_cast<int>(event.b)});
+            break;
           case 6:
             state.dataMsb = event.b;
             applyDataEntry(state, dataEntryValue(state));
@@ -284,6 +297,14 @@ bool analyzeMidiFile(const std::string& path, const config::InstrumentModel& mod
     }
   }
   out.lastTick = lastTick;
+  // Notes the file never closed still have a span up to the last event: the detector should see them.
+  for (ChannelState& state : channels) {
+    for (const auto& note : state.sounding) {
+      state.spans.emplace_back(note.second, lastTick);
+    }
+    std::sort(state.spans.begin(), state.spans.end(),
+              [](const MidiNoteSpan& a, const MidiNoteSpan& b) { return a.startTick < b.startTick; });
+  }
 
   // ---- per-channel report --------------------------------------------------------------------
   for (int ch = 0; ch < kChannels; ++ch) {
@@ -312,6 +333,23 @@ bool analyzeMidiFile(const std::string& path, const config::InstrumentModel& mod
     channel.nrpnVibratoRate = state.nrpnVibratoRate;
     channel.nrpnVibratoDepth = state.nrpnVibratoDepth;
     channel.nrpnVibratoDelay = state.nrpnVibratoDelay;
+    // CC 1 modulation shape (docs/153 §153.3). The tick->seconds factor comes from the file's first tempo
+    // only; it is a rate ESTIMATE for the report and the target operand, not a playback time.
+    if (!state.cc1.empty()) {
+      const double bpm = parsed.tempos.empty()
+                             ? 120.0
+                             : 60000000.0 / static_cast<double>(parsed.tempos.front().usPerBeat);
+      const double secondsPerTick = 60.0 / (std::max(bpm, 1.0) * 48.0);
+      const MidiVibratoDetection detection =
+          detectMidiVibrato(state.cc1, state.spans, secondsPerTick, channel.modulationDepthCents);
+      channel.vibratoDetected = detection.detected;
+      channel.vibratoConstant = detection.constant;
+      channel.vibratoDelayTicks = detection.delayTicks;
+      channel.vibratoDelaySpread = detection.delaySpread;
+      channel.vibratoRateHz = detection.rateHz;
+      channel.vibratoDepthCents = detection.depthCents;
+      channel.vibratoRampCount = detection.rampCount;
+    }
     for (int cc = 0; cc < 128; ++cc) channel.ccCounts[cc] = state.ccCounts[cc];
     if (state.program >= 0) {
       // Resolve through the instrument definitions' GM settings, the same law the importer uses (§153.3).
@@ -511,6 +549,23 @@ bool analyzeMidiFile(const std::string& path, const config::InstrumentModel& mod
     if (channel.bendEvents > 0) line << ", " << channel.bendEvents << " bend event(s)";
     if (channel.modulationEvents > 0) line << ", " << channel.modulationEvents << " CC1 event(s)";
     if (channel.sustainEvents > 0) line << ", " << channel.sustainEvents << " pedal press(es)";
+    out.lines.push_back(line.str());
+  }
+  for (const MidiChannelAnalysis& channel : out.channels) {
+    if (!channel.vibratoDetected) continue;
+    std::ostringstream line;
+    line << "channel " << channel.channel << ": CC 1 modulation detected";
+    if (channel.vibratoConstant) {
+      line << ", on from the first note (delay 0)";
+    } else if (channel.vibratoDelayTicks > 0) {
+      line << ", onset " << channel.vibratoDelayTicks << " tick(s) after the note"
+           << (channel.vibratoDelaySpread > 24 ? " (inconsistent)" : "");
+    }
+    if (channel.vibratoRateHz > 0.0) {
+      line << ", rate " << static_cast<int>(std::lround(channel.vibratoRateHz * 10.0)) / 10.0 << " Hz";
+    }
+    line << ", depth " << static_cast<int>(std::lround(channel.vibratoDepthCents)) << " cents";
+    if (channel.vibratoRampCount > 0) line << ", " << channel.vibratoRampCount << " ramp(s)";
     out.lines.push_back(line.str());
   }
   for (const MidiChannelAnalysis& channel : out.channels) {

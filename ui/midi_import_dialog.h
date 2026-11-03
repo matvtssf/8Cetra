@@ -31,6 +31,7 @@ class QComboBox;
 class QLabel;
 class QPlainTextEdit;
 class QMouseEvent;
+class QSpinBox;
 
 namespace akseq::ui {
 
@@ -67,6 +68,15 @@ class MidiImportDialog : public QDialog {
   QComboBox* levels_ = nullptr;
   QComboBox* reverb_ = nullptr;
   QCheckBox* markers_ = nullptr;
+  // CC 1 vibrato mapping (docs/153 §153.3): the choice, its delay mode, the custom delay, and whether the
+  // controller keeps setting the depth after the arm.
+  QComboBox* vibrato_ = nullptr;
+  QComboBox* vibratoDelay_ = nullptr;
+  QSpinBox* vibratoCustomDelay_ = nullptr;
+  QCheckBox* vibratoDepthFollows_ = nullptr;
+  int detectedVibratoDelay_ = 0;
+  bool vibratoDetected_ = false;
+  bool vibratoNativeAvailable_ = false;
   QLabel* budget_ = nullptr;
   QPlainTextEdit* detected_ = nullptr;
 };

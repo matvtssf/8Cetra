@@ -105,6 +105,10 @@ set(AKSEQ_CORE_SOURCES
   # splitting, the target's track/voice budget, temporal consolidation ("merge into tracks free at the
   # time") and the explicit steal/keep policies. Pure and deterministic; the converter builds from it.
   src/midi/midi_track_layout.cpp
+  # THE MIDI MODULATION DETECTOR (midi_modulation.h, docs/153 §153.3/§153.4): turns a CC 1 stream and
+  # the channel's note spans into delay/constant/ramp/rate/depth facts. Shared by the analysis report and
+  # the converter so what the modal shows and what is emitted cannot diverge.
+  src/midi/midi_modulation.cpp
   src/sf2/sf2_export.cpp
   src/codec/snes/akao_snes_v1.cpp
   # THE IMPORT-DRIVER SCHEMA: one registry, so a new SNES input driver is added by implementing the

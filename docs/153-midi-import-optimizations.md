@@ -255,3 +255,32 @@ built and tested; the converter still uses the old allocation), and SF2 import a
 **Doc numbering.** This document is **153**: 151 is the sidebar-icons record, written before this round. The
 midi-import work initially used 151 in comments and commit messages; the source comments and this document were
 renumbered in the M1 commit, and the earlier commit messages keep their historical spelling.
+### 153.11a M2b landing — CC 1 vibrato mapped to the driver's LFO
+
+The user's flagship case ("gradual vibrato … the music turns on delay and vibrato later … give the user the
+option to modify the delay … or set the delay to 0 so that the depth can be set by the midi controller") is
+now implemented end to end:
+
+- `midi_modulation.{h,cpp}` — one detector shared by the analysis report and the converter, so the numbers the
+  modal shows and the events written cannot disagree. It reports: `constant` (modulation already on at the
+  first note), `delayTicks` (median onset offset across notes, with the spread), `rampCount` (monotone depth
+  automation), and `rateHz`+`depthCents` only for a real oscillation (>= 4 reversals of >= 8 CC steps). A
+  depth-automation stream is never claimed to be an LFO; controller noise never becomes one.
+- Analysis: per-channel `vibratoDetected/constant/delayTicks/delaySpread/rateHz/depthCents/rampCount`, with a
+  report line naming the shape.
+- Conversion: when the choice is "driver vibrato", each track sounding on the channel gets a `0xB4` arm at its
+  first note with the delay (detected / 0 / custom, clamped to the target's operand), the rate code derived
+  from a detected oscillation through the target's own rate law (otherwise code 1 — the driver default, and
+  the report says so) and the default sine shape 6. Depth either follows CC 1 as deduplicated `0xB5` events
+  while the track sounds (the user's "let the controller set the depth") or is written once from the detected
+  depth. RPN 5's modulation depth range now travels through the importer, so the cents are the file's own.
+- Capability gating: a target whose row says vibrato is Dropped (ffx) refuses the native form with a named
+  line instead of writing a command the writer discards; the choice is disabled with its reason in the modal.
+- Modal: a Vibrato row (off / driver vibrato; disabled with the reason when the file has no CC 1 or the target
+  has no LFO), a Start row (detected delay / delay 0 / custom delay with a 0..255 spin) and the
+  "depth follows the controller" checkbox. The Recommended preset turns it on where supported; Match current
+  behaviour leaves CC 1 dropped.
+- Tests: `tests/midi_modulation.cpp` (constant, delayed, oscillating, ramp, noise, no-modulation shapes);
+  `tests/midi_import.cpp` now pins default-off, detected delay 96 ticks written to `0xB4` raw[0]/raw[1]/raw[2],
+  zero and custom delays, depth events following CC 1, and ffx refusing the native form;
+  `tests/midi_analyze.cpp` pins the detected delay/depth/ramp in the analysis and the report line.

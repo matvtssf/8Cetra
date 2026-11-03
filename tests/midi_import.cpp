@@ -530,6 +530,114 @@ void testOldApiShim() {
   check(!report.empty(), "and hands back the report");
 }
 
+void testVibratoMapping() {
+  using namespace akseq::codec::akao;
+  Fixture fix;
+  TrackBuilder t;
+  t.pc(0, 0, 0);
+  t.noteOn(0, 0, 60, 100);
+  t.cc(48, 0, 1, 0);    // modulation still off a beat in
+  t.cc(96, 0, 1, 100);  // ... and then it turns on: the user's "delay and vibrato later" case
+  t.cc(120, 0, 1, 110);
+  t.noteOff(240, 0, 60);
+  const std::vector<std::uint8_t> bytes = assemble(0, 48, {finish(t)});
+  check(writeBytes(kTmp, bytes), "vibrato: temp file written");
+
+  auto countAcrossTracks = [](const akseq::codec::akao::Sequence& seq, std::uint8_t opcode) {
+    int n = 0;
+    for (const auto& track : seq.tracks) {
+      for (const auto& e : track.events) {
+        if (e.opcode == opcode) ++n;
+      }
+    }
+    return n;
+  };
+  auto firstEvent = [](const akseq::codec::akao::Sequence& seq,
+                       std::uint8_t opcode) -> const akseq::codec::akao::Event* {
+    for (const auto& track : seq.tracks) {
+      for (const auto& e : track.events) {
+        if (e.opcode == opcode) return &e;
+      }
+    }
+    return nullptr;
+  };
+
+  // 1. The default choice drops CC 1, exactly as the old import did.
+  {
+    akseq::midi::MidiImportResult result;
+    std::string err;
+    akseq::midi::MidiImportOptions options;
+    check(akseq::midi::importMidiFile(kTmp, fix.model, options, result, &err),
+          "vibrato: default import runs: " + err);
+    check(countAcrossTracks(result.sequence, 0xB4) == 0, "vibrato: default writes no 0xB4");
+  }
+
+  // 2. ff7 + driver vibrato + detected delay: one arm at the detected 96 ticks, depth from CC 1.
+  {
+    akseq::midi::MidiImportResult result;
+    std::string err;
+    akseq::midi::MidiImportOptions options;
+    options.targetDriverId = "ff7";
+    options.choices.vibrato.how = akseq::midi::MidiEffectChoice::Native;
+    check(akseq::midi::importMidiFile(kTmp, fix.model, options, result, &err),
+          "vibrato: native import runs: " + err);
+    const auto* arm = firstEvent(result.sequence, 0xB4);
+    check(arm != nullptr, "vibrato: a 0xB4 arm was written");
+    if (arm != nullptr) {
+      check(arm->raw[0] == 96,
+            "vibrato: the detected delay is 96 ticks, got " + std::to_string(arm->raw[0]));
+      check(arm->raw[1] == 1, "vibrato: a depth-automation stream keeps the default rate code 1");
+      check(arm->raw[2] == 6, "vibrato: the default shape is the sine form 6");
+    }
+    check(countAcrossTracks(result.sequence, 0xB5) >= 2,
+          "vibrato: depth events follow the CC 1 stream");
+    bool reportLine = false;
+    for (const std::string& line : result.report) {
+      if (line.find("CC 1 mapped") != std::string::npos) reportLine = true;
+    }
+    check(reportLine, "vibrato: the report names the mapping and the delay");
+  }
+
+  // 3. Delay modes: zero and custom are honoured.
+  {
+    akseq::midi::MidiImportResult result;
+    akseq::midi::MidiImportOptions options;
+    options.targetDriverId = "ff7";
+    options.choices.vibrato.how = akseq::midi::MidiEffectChoice::Native;
+    options.choices.vibrato.delayMode = akseq::midi::MidiVibratoChoice::DelayMode::Zero;
+    check(akseq::midi::importMidiFile(kTmp, fix.model, options, result), "vibrato: zero-delay runs");
+    const auto* arm = firstEvent(result.sequence, 0xB4);
+    check(arm != nullptr && arm->raw[0] == 0, "vibrato: delay 0 starts the LFO with the note");
+
+    akseq::midi::MidiImportResult custom;
+    options.choices.vibrato.delayMode = akseq::midi::MidiVibratoChoice::DelayMode::Custom;
+    options.choices.vibrato.customDelay = 24;
+    check(akseq::midi::importMidiFile(kTmp, fix.model, options, custom),
+          "vibrato: custom-delay runs");
+    const auto* customArm = firstEvent(custom.sequence, 0xB4);
+    check(customArm != nullptr && customArm->raw[0] == 24, "vibrato: the custom delay is written");
+  }
+
+  // 4. A target with no vibrato (ffx) refuses the native form instead of writing a command it drops.
+  {
+    akseq::midi::MidiImportResult result;
+    std::string err;
+    akseq::midi::MidiImportOptions options;
+    options.targetDriverId = "ffx";
+    options.choices.vibrato.how = akseq::midi::MidiEffectChoice::Native;
+    check(akseq::midi::importMidiFile(kTmp, fix.model, options, result, &err),
+          "vibrato: ffx import runs: " + err);
+    check(countAcrossTracks(result.sequence, 0xB4) == 0, "vibrato: ffx writes no 0xB4");
+    bool droppedLine = false;
+    for (const std::string& line : result.applied) {
+      if (line.find("no vibrato command") != std::string::npos) droppedLine = true;
+    }
+    check(droppedLine, "vibrato: the report says the target has no vibrato command");
+  }
+
+  fs::remove(kTmp);
+}
+
 void testChoicesWired() {
   using namespace akseq::codec::akao;
   Fixture fix;
@@ -622,6 +730,7 @@ int main() {
     testPolyphonyAndStealing();
     testOldApiShim();
     testChoicesWired();
+    testVibratoMapping();
   } catch (const std::exception& e) {
     std::printf("THREW std::exception: %s\n", e.what());
     return 2;

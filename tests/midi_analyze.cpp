@@ -291,12 +291,29 @@ void testCalibration() {
   check(melody->bendEvents == 2 && melody->bendMax == 12000, "bend gestures are summarised");
   check(melody->channelPressureEvents == 1, "channel pressure counted");
   check(melody->polyPressureEvents == 1, "poly pressure counted");
+  // CC 1 modulation shape (docs/153 §153.3): the corpus turns modulation on 10 ticks after the note, with
+  // a rising 0/40/80/120 stream, so the detector must report a delay and a depth, and no rate.
+  check(melody->vibratoDetected, "the CC 1 stream is reported as modulation");
+  check(!melody->vibratoConstant, "it starts after the first note, so it is not constant");
+  check(melody->vibratoDelayTicks == 10,
+        "the detected modulation delay is 10 ticks, got " +
+            std::to_string(melody->vibratoDelayTicks));
+  check(melody->vibratoDepthCents > 40.0,
+        "the modulation depth is reported in cents, got " +
+            std::to_string(melody->vibratoDepthCents));
+  check(melody->vibratoRateHz == 0.0, "a depth ramp is not claimed to be an LFO");
+  check(melody->vibratoRampCount >= 1, "the rising stream is counted as a depth ramp");
   // The report must say the values came from the FILE, not from the GM defaults it replaced.
   bool calibrationLine = false;
   for (const std::string& line : analysis.lines) {
     if (line.find("RPN 0 bend range 12 st") != std::string::npos) calibrationLine = true;
   }
   check(calibrationLine, "the report names the bend range the file set");
+  bool modulationLine = false;
+  for (const std::string& line : analysis.lines) {
+    if (line.find("CC 1 modulation detected") != std::string::npos) modulationLine = true;
+  }
+  check(modulationLine, "the report names the detected modulation and its delay");
 }
 
 void testMeterTempoLoop() {
