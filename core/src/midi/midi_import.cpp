@@ -1612,9 +1612,12 @@ bool importMidiFile(const std::string& path, const config::InstrumentModel& mode
   }
 
 
-  // ---- tempo ---------------------------------------------------------------------------------
+  // ---- tempo and time signature --------------------------------------------------------------
   // Collected first and attached to the first track that actually survives compaction: writing them into
   // trackEvents[0] unconditionally created a note-less Track 0 when Channel 0 was silent (audit finding).
+  // The time signature is the model's `0xFD TimeSignature` event ({ticks per beat, beats per measure}, the
+  // operand order the decoder and the encoder's initial-state cluster already use): H2's hub `meter_map` is
+  // only honest if the import writes it (docs/156 §156.1/§156.6 item 1).
   std::vector<Event> tempoEvents;
   {
     std::uint16_t lastPeriod = 0;
@@ -1631,6 +1634,27 @@ bool importMidiFile(const std::string& path, const config::InstrumentModel& mode
                 static_cast<std::uint8_t>((period >> 8) & 0xFF), 0};
       tempoEvents.push_back(ev);
       lastPeriod = period;
+    }
+    int lastTicksPerBeat = -1;
+    int lastBeatsPerMeasure = -1;
+    for (const detail::MeterChange& meter : parsed.meters) {
+      const int denominator = std::max(1, meter.denominator);
+      const int ticksPerBeat = std::max(1, (kPpqn * 4) / denominator);
+      const int beatsPerMeasure = std::max(1, std::min(meter.numerator, 255));
+      if (ticksPerBeat == lastTicksPerBeat && beatsPerMeasure == lastBeatsPerMeasure) continue;
+      Event ev;
+      ev.tick = meter.tick;
+      ev.opcode = 0xFD;
+      ev.category = Category::Meter;
+      ev.mnemonic = "TimeSignature";
+      ev.operandBytes = 2;
+      ev.raw = {static_cast<std::uint8_t>(std::min(ticksPerBeat, 255)),
+                static_cast<std::uint8_t>(beatsPerMeasure), 0};
+      ev.operand = static_cast<std::int32_t>(ev.raw[0]) |
+                   (static_cast<std::int32_t>(ev.raw[1]) << 8);
+      tempoEvents.push_back(ev);
+      lastTicksPerBeat = ticksPerBeat;
+      lastBeatsPerMeasure = beatsPerMeasure;
     }
   }
 
@@ -1957,12 +1981,12 @@ bool importMidiFile(const std::string& path, const config::InstrumentModel& mode
     out.report.push_back(line.str());
   }
   // WHAT IS STILL NOT CONVERTED, named rather than silently absent (AGENTS §1: every loss gets a report line).
-  // The analysis reports these values and the model has categories for them, but no target writer encodes
-  // meter events and no converter path maps GM2 NRPN envelopes/LFO values yet, so they stay in the report.
+  // The meter events ARE written now (0xFD above); GM2 NRPN envelope/LFO values have no converter path yet, so
+  // they stay in the report.
   if (!parsed.meters.empty()) {
     out.report.push_back("meter: " + std::to_string(parsed.meters.size()) +
-                         " time-signature change(s) carried by the file; not written (no target writer "
-                         "encodes the model's meter event yet), so bar lines are editor metadata only");
+                         " time-signature change(s) written as 0xFD TimeSignature events "
+                         "(ticks/beat, beats/measure)");
   }
   {
     int nrpnSelectors = 0;

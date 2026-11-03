@@ -172,8 +172,9 @@ Each row is a **projection**, not a transformation: none may invent data.
 | `instruments.drum_records` | FF7 `0xEC` 12 records | FF8/9 per-key records | writer's kit opcode |
 | `samples.encoding` | PSX ADPCM | BRR | re-encode is a planner decision (docs/90 transcode path) |
 
-Two gaps fall out immediately and belong to H2, not H1: **meter decoding** (the model has the category but no
-decoder/writer), and **ADSR decoding from PSX operands** (the audit fixed the evidence that the model keeps raw
+Two gaps fall out immediately and belong to H2, not H1: **meter conversion** (the decoder/encoder already carry
+`0xFD`/`0xFE` as `Category::Meter`, but the MIDI import dropped the file's changes; landed 2026-11-03, docs/156
+increment 1), and **ADSR decoding from PSX operands** (the audit fixed the evidence that the model keeps raw
 fields; the hub needs seconds, so the rate→time law has to be measured, not guessed).
 
 ## 154.5 Two cross conversions, through the hand-built intermediate
@@ -237,8 +238,9 @@ above define the expected ledger vocabularies; the executable test replaces "wor
 
 Open questions carried forward:
 
-1. Meter decoding: is `0xFD`'s operand really (ticks/beat, beats/measure) in every PSX generation? (FF7 docs/66
-   §3.3 says yes; FF8/9 need the same census docs/63/71 pattern.)
+1. Meter conversion: the decoder already produces `0xFD TimeSignature`/`0xFE Measure` (`Category::Meter`) and the
+   encoder fills the initial cluster; the MIDI import now writes the events too (landed 2026-11-03, docs/156
+   increment 1). The SNES-side census and the score-view check remain.
 2. ADSR rate→seconds law for PSX (`AD/AE/AF/B1/B2`): needs a measured table, not a linear guess.
 3. IT sample identity: does the hub need tracker-style sample ids separate from the instrument catalog, or can
    `instruments` + `samples` cover it? H2 decides after the IT adapter.

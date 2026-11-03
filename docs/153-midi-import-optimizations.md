@@ -460,12 +460,14 @@ WIRED AND TESTED (choice-gated, every loss named in the conversion report or the
 | Tempo / markers / reset | `0xE8` tempo on the first surviving track, marker/text import when chosen, GM/GS/XG reset SysEx honoured |
 | SF2 sound library | RIFF/sfbk reader → editable model + stored PCM + PSX-ADPCM/SPU budget line (docs/153 §153.11f) |
 
-NOT CONVERTED, and named in the report rather than silently dropped: meter/time-signature events (the model has a
-`Meter` category but no target writer encodes it), GM2 NRPN envelope/LFO values (the analysis reports them; no
-conversion path yet), tremolo and pan LFO (MIDI has no reliable encoding — the analysis detects what it can, the
-modal does not offer a family the converter cannot honour), portamento, the voice-leading track-layout planner
-(built and unit-tested, but conversion still uses the greedy per-channel allocator), per-channel overrides, and
-MIDI-import preference persistence (not implemented). SF2 PCM playback through the AKAO sample bank is not wired;
+NOT CONVERTED, and named in the report rather than silently dropped: GM2 NRPN envelope/LFO values (the analysis
+reports them; no conversion path yet), tremolo and pan LFO (MIDI has no reliable encoding — the analysis detects
+what it can, the modal does not offer a family the converter cannot honour), portamento, the voice-leading
+track-layout planner (built and unit-tested, but conversion still uses the greedy per-channel allocator),
+per-channel overrides, and MIDI-import preference persistence (not implemented). **Update 2026-11-03:** meter /
+time-signature changes are no longer dropped — the import writes the model's `0xFD TimeSignature` events
+({ticks/beat, beats/measure}; 4/4 → {48,4}, 6/8 → {24,6}, ctest `midi_import`; docs/156 increment 1). SF2 PCM
+playback through the AKAO sample bank is not wired;
 the library is a catalog plus stored bank for the `.8CT` project.
 
 PACKAGING: this round runs the full §7 gate and packages with `tools/package_dist.ps1 -BuildDir build-ui`, then

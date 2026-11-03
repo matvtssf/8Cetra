@@ -13,8 +13,11 @@ docs/154 fixed the hub shape (`timing` in source ticks + tempo/meter maps, MIDI-
 namespaced instrument/sample ids, typed effect lanes, a per-(target, family, field) fidelity map) and named the
 three gaps H2 must close before the hub is honest:
 
-1. **Meter decoding.** `Category::Meter` exists in the model but nothing decodes `0xFD`/`0xFE` into it and no
-   writer encodes it. The hub may not carry a `meter_map` that no adapter filled.
+1. **Meter conversion (corrected by increment 1).** The AKAO decoder already decodes `0xFD TimeSignature` and
+   `0xFE Measure` into `Category::Meter`, and the encoder's initial-state cluster writes `FD {48,4} | FE {1,0}`
+   when a track lacks them. The real gap was that the MIDI import dropped the file's meter changes instead of
+   writing the model events; **landed 2026-11-03** (4/4 -> `{48,4}`, 6/8 -> `{24,6}`, ctest `midi_import`).
+   What remains for H2 is the SNES-side census and a score-view check that the notation reads the events.
 2. **PSX ADSR rate→seconds.** The operand fields are kept (`AD/AE/AF/B1/B2`, docs/153 audit); the conversion to
    seconds has to be measured against the Player, not guessed.
 3. **Per-target LFO rate laws.** The capability table already answers "not derivable" for SNES/IT
@@ -86,9 +89,10 @@ produces the same bytes as the saved one; a v1 file without HUB0 opens unchanged
 
 In order, because each unblocks a schema field that is currently dishonest:
 
-1. **Meter decode/write census** — decode `0xFD` (`{ticks/beat, beats/measure}`) on the FF7 corpus and the
-   equivalent SNES command families; write the model event; prove the value against the app's score view. Small,
-   and it makes `meter_map` real.
+1. **Meter conversion and census** — the MIDI import side is done (4/4 -> `0xFD {48,4}`, 6/8 -> `{24,6}`,
+   ctest `midi_import`); the remaining work is the FF7 corpus census on decoded documents, the equivalent SNES
+   command families, and a score-view check that the notation reads the events. Small, and it makes `meter_map`
+   real.
 2. **PSX ADSR rate→seconds table** — measure the Player's rate law with a sweep (attack/decay/sustain/release),
    publish the table in the capability data next to the LFO laws.
 3. **MIDI/IT adapter schema conformance** — the MIDI analysis already carries most fields; the work is naming
@@ -98,7 +102,7 @@ In order, because each unblocks a schema field that is currently dishonest:
 
 | # | Increment | Depends on | Verification |
 |---|---|---|---|
-| 1 | Meter decode/write + score check | — | corpus census + score-view screenshot + ctest |
+| 1 | Meter conversion landed (MIDI import); SNES census + score-view check | — | ctest `midi_import` + corpus census + score-view screenshot |
 | 2 | PSX ADSR rate table in capability data | — | measured sweep vs Player audio (headless trace) |
 | 3 | Hub schema module (`hub/hub_score.h`, JSON writer/reader) + round-trip ctest | 1,2 | schema round-trip, corrupt cases |
 | 4 | H2a PSX adapter + native round-trip test | 3 | byte-identical FF7/FF8/FF9 projection |

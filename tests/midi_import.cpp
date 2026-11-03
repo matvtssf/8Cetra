@@ -1117,8 +1117,8 @@ void testAuditRegressions() {
     fs::remove(kTmp);
   }
 
-  // 7. The report names what is carried by the file but NOT converted yet, so a meter change or a GM2 NRPN
-  //    value is never a silent loss.
+  // 7. The meter is converted (0xFD TimeSignature), while the GM2 NRPN values are still analysis-only — both
+  //    named in the report so neither is a silent loss.
   {
     TrackBuilder t;
     t.meter(0, 4, 2);  // 4/4
@@ -1127,19 +1127,55 @@ void testAuditRegressions() {
     t.pc(0, 0, 0);
     t.noteOn(0, 0, 60, 100);
     t.noteOff(96, 0, 60);
-    check(writeBytes(kTmp, assemble(0, 48, {finish(t)})), "audit: unconverted-features file written");
+    check(writeBytes(kTmp, assemble(0, 48, {finish(t)})), "audit: meter/NRPN file written");
     akseq::midi::MidiImportResult result;
     akseq::midi::MidiImportOptions options;
     options.targetDriverId = "ff7";
-    check(akseq::midi::importMidiFile(kTmp, fix.model, options, result), "audit: unconverted import runs");
+    check(akseq::midi::importMidiFile(kTmp, fix.model, options, result), "audit: meter/NRPN import runs");
     bool meterLine = false;
     bool nrpnLine = false;
     for (const std::string& line : result.report) {
-      if (line.find("meter: 1 time-signature change") != std::string::npos) meterLine = true;
+      if (line.find("meter: 1 time-signature change(s) written as 0xFD") != std::string::npos) {
+        meterLine = true;
+      }
       if (line.find("NRPN: 2 selector event") != std::string::npos) nrpnLine = true;
     }
-    check(meterLine, "audit: the report names the meter change as not converted");
+    check(meterLine, "audit: the report says the meter change was written as 0xFD");
     check(nrpnLine, "audit: the report names the GM2 NRPN selectors as not converted");
+    // The model event itself: 0xFD {48 ticks/beat, 4 beats/measure} at tick 0 (docs/156 §156.1).
+    bool meterEvent = false;
+    for (const auto& track : result.sequence.tracks) {
+      for (const auto& e : track.events) {
+        if (e.category == Category::Meter && e.opcode == 0xFD && e.raw[0] == 48 && e.raw[1] == 4) {
+          meterEvent = true;
+        }
+      }
+    }
+    check(meterEvent, "audit: 4/4 became one 0xFD TimeSignature {48, 4}");
+    fs::remove(kTmp);
+  }
+
+  // 8. A non-4/4 signature: 6/8 means 24 ticks/beat (48 PPQN * 4 / 8) and 6 beats/measure.
+  {
+    TrackBuilder t;
+    t.meter(0, 6, 3);  // 6/8
+    t.pc(0, 0, 0);
+    t.noteOn(0, 0, 60, 100);
+    t.noteOff(96, 0, 60);
+    check(writeBytes(kTmp, assemble(0, 48, {finish(t)})), "audit: 6/8 file written");
+    akseq::midi::MidiImportResult result;
+    akseq::midi::MidiImportOptions options;
+    options.targetDriverId = "ff7";
+    check(akseq::midi::importMidiFile(kTmp, fix.model, options, result), "audit: 6/8 import runs");
+    bool meterEvent = false;
+    for (const auto& track : result.sequence.tracks) {
+      for (const auto& e : track.events) {
+        if (e.category == Category::Meter && e.opcode == 0xFD && e.raw[0] == 24 && e.raw[1] == 6) {
+          meterEvent = true;
+        }
+      }
+    }
+    check(meterEvent, "audit: 6/8 became one 0xFD TimeSignature {24, 6}");
     fs::remove(kTmp);
   }
 
