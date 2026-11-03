@@ -327,6 +327,12 @@ add_executable(snes_projection snes_projection.cpp)
 target_link_libraries(snes_projection PRIVATE akseq_core)
 target_compile_options(snes_projection PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
 add_test(NAME snes_projection COMMAND snes_projection)
+# HUB PLANNER + LEDGER AUDIT (docs/156 increment 6): decisions follow the capability table, every lane the
+# projection removes is named, and the checker catches both an unexplained difference and a false claim.
+add_executable(hub_planner hub_planner.cpp)
+target_link_libraries(hub_planner PRIVATE akseq_core)
+target_compile_options(hub_planner PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
+add_test(NAME hub_planner COMMAND hub_planner)
 # THE MIDI PITCH GESTURE DETECTOR (docs/153 §153.3, midi_pitch.h): slides vs instant bends. Fixture-free.
 add_executable(midi_pitch midi_pitch.cpp)
 target_link_libraries(midi_pitch PRIVATE akseq_core)
