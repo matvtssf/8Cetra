@@ -123,6 +123,9 @@ set(AKSEQ_CORE_SOURCES
   src/sf2/sf2_import.cpp
   # .8CT PROJECT FILE (docs/155): the self-contained editable save.
   src/project/project_file.cpp
+  # THE PSX ENVELOPE IN PHYSICAL UNITS (docs/156 increment 2): ADSR operand -> seconds through the
+  # shipping SPU model, for the neutral hub's envelope projection.
+  src/play/psx_envelope_law.cpp
   src/codec/snes/akao_snes_v1.cpp
   # THE IMPORT-DRIVER SCHEMA: one registry, so a new SNES input driver is added by implementing the
   # interface and adding an entry, rather than by editing a chain of `if`s across the shell.

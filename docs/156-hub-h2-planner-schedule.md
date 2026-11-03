@@ -103,7 +103,7 @@ In order, because each unblocks a schema field that is currently dishonest:
 | # | Increment | Depends on | Verification |
 |---|---|---|---|
 | 1 | Meter conversion landed (MIDI import); SNES census + score-view check | — | ctest `midi_import` + corpus census + score-view screenshot |
-| 2 | PSX ADSR rate table in capability data | — | measured sweep vs Player audio (headless trace) |
+| 2 | PSX ADSR times through the shipping SPU model — landed (`play/psx_envelope_law`) | — | ctest `psx_envelope_law` (analytic attack == state machine, hold/clamp cases); hardware sweep remains |
 | 3 | Hub schema module (`hub/hub_score.h`, JSON writer/reader) + round-trip ctest | 1,2 | schema round-trip, corrupt cases |
 | 4 | H2a PSX adapter + native round-trip test | 3 | byte-identical FF7/FF8/FF9 projection |
 | 5 | H2b SNES adapter | 3 | same-writer round-trip + echo lane test |

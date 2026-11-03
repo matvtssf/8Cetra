@@ -241,6 +241,7 @@ Open questions carried forward:
 1. Meter conversion: the decoder already produces `0xFD TimeSignature`/`0xFE Measure` (`Category::Meter`) and the
    encoder fills the initial cluster; the MIDI import now writes the events too (landed 2026-11-03, docs/156
    increment 1). The SNES-side census and the score-view check remain.
-2. ADSR rate→seconds law for PSX (`AD/AE/AF/B1/B2`): needs a measured table, not a linear guess.
+2. ADSR rate→seconds for PSX (`AD/AE/AF/B1/B2`): measured through the shipping SPU model on 2026-11-03
+   (`play/psx_envelope_law`, attack analytic vs brute-force checked); the hardware-oracle sweep remains.
 3. IT sample identity: does the hub need tracker-style sample ids separate from the instrument catalog, or can
    `instruments` + `samples` cover it? H2 decides after the IT adapter.
