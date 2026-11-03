@@ -97,6 +97,10 @@ set(AKSEQ_CORE_SOURCES
   # calibration, tempo/meter/markers, loop points and the dropped-feature ledger for the import modal.
   # Conversion reads the same parse, so the report the user approves and the bytes written agree.
   src/midi/midi_analysis.cpp
+  # THE SOURCE -> PHYSICAL -> TARGET CALIBRATION LAWS (midi_calibration.h, docs/151 §151.4): pitch-bend
+  # cents from the file's RPN 0, CC1 cents from RPN 5, and the target's LFO depth/rate/delay, pitch-slide
+  # and tuning operands from the capability table's measured laws. Pure arithmetic, testable headless.
+  src/midi/midi_calibration.cpp
   src/sf2/sf2_export.cpp
   src/codec/snes/akao_snes_v1.cpp
   # THE IMPORT-DRIVER SCHEMA: one registry, so a new SNES input driver is added by implementing the

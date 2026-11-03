@@ -266,6 +266,13 @@ target_link_libraries(midi_analyze PRIVATE akseq_core)
 target_compile_options(midi_analyze PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
 add_test(NAME midi_analyze COMMAND midi_analyze)
 
+# THE MIDI IMPORT CALIBRATION LAWS (docs/151 §151.4, midi_calibration.h). Source units -> physical units
+# -> target operands; the numbers the modal shows before the user commits. Fixture-free.
+add_executable(midi_calibration midi_calibration.cpp)
+target_link_libraries(midi_calibration PRIVATE akseq_core)
+target_compile_options(midi_calibration PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
+add_test(NAME midi_calibration COMMAND midi_calibration)
+
 # DIAGNOSTIC ONLY, not registered with CTest: instruments the counted-loop expansion in the Player
 # constructor on one real song. It exists because the expansion is the only code that knows which
 # PASS of a 0xC8..0xC9 loop it is on, and a folded timeline there is invisible in the audio.

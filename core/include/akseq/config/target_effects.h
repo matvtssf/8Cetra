@@ -101,6 +101,11 @@ struct LfoLaw {
   // (play/kAkaoLfoRate1Hz). Writers with a different law override this through their own family row.
   double rateHzAtCode1 = 6.25;
   int formCount = 16;
+  // TRUE when this row's rate follows the AKAO law above. The SNES generations and Impulse Tracker have
+  // DIFFERENT measured rate laws (FF6: f = 102.63/op2 Hz; FF4: 214/r Hz; IT: x*BPM/160), so a caller must
+  // not convert a Hz value through the AKAO formula for those rows: the calibration answers "not
+  // derivable" and the modal offers the baked form, per docs/151 §151.4.
+  bool akaoRateLaw = true;
 };
 
 struct TargetEffectCapabilities {

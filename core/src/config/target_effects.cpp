@@ -126,6 +126,21 @@ constexpr TargetEffectCapabilities makeSnesRow(std::string_view driverId, SnesFl
       setSupport(capabilities, MidiEffectFamily::CountedLoop, EffectSupport::Native);
       break;
   }
+  // THE RATE LAW IS NOT THE AKAO LAW ON ANY SNES GENERATION, and the depth law differs per generation
+  // too (docs/32 §2.1, docs/50 §2.1a). A row that cannot answer "how many cents is depth N" must say so
+  // with 0 rather than inherit the PlayStation value, or the modal would derive a wrong operand.
+  capabilities.vibrato.akaoRateLaw = false;
+  capabilities.tremolo.akaoRateLaw = false;
+  if (flavor == SnesFlavor::V3) {
+    capabilities.vibrato.centsPerDepthUnit = 0.0;  // V3 depth is a pitch multiplier (docs/44 §5)
+  }
+  if (flavor == SnesFlavor::V4) {
+    // FF6: f = 102.63/op2 Hz and amplitude = 0.783*(op3&63) cents p-p (docs/50 §2.1a/§2.2).
+    capabilities.vibrato.centsPerDepthUnit = 0.783;
+    capabilities.vibrato.depthMax = 63;
+    capabilities.vibrato.bit7SelectsLargeRange = false;  // six-bit depth, no range bit
+    capabilities.tremolo.bit7SelectsLargeRange = false;
+  }
   return capabilities;
 }
 
@@ -185,6 +200,10 @@ constexpr TargetEffectCapabilities makeItRow() noexcept {
   capabilities.vibrato.centsPerDepthUnit = 6.25;  // one IT unit = 1/64 st = 1.5625 c; Hxy depth is 4 units
   capabilities.vibrato.bit7SelectsLargeRange = false;
   capabilities.vibrato.formCount = 4;  // sine / ramp / square / random
+  // IT's rate is x*BPM/160 (a tempo-relative law), not the AKAO clock: a Hz value cannot be converted
+  // through the AKAO formula, so the calibration answers "not derivable".
+  capabilities.vibrato.akaoRateLaw = false;
+  capabilities.tremolo.akaoRateLaw = false;
   return capabilities;
 }
 
