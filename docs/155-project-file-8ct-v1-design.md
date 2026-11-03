@@ -1,0 +1,119 @@
+# 155 — `.8CT` project file v1: format and acceptance (design)
+
+Date: 2026-11-03. Status: **design for the user-ordered v1; implementation starts after the MIDI phase's packaging
+step.** Follows [docs/120](120-universal-hub-project-and-batch-plan.md) §120.4 (pillar C) and
+[docs/154](154-neutral-hub-h1-spike.md) (the hub spike that precedes it). The user's decision of 2026-11-03:
+**a SoundFont's full bank goes into the project file.**
+
+## 155.1 Scope of v1
+
+A single self-contained file that reopens the editable song exactly as it was, plus everything needed to play and
+re-export it without the original container, in this order of fidelity:
+
+1. the **native anchor** — the flattened source image bytes when the document has one (FF7 PSF, SNES image,
+   SF2-derived document), so the existing byte-faithful export path keeps working;
+2. the **editable model** — `codec::akao::Sequence` (events, per-track end, markers, loop flags), `play::AkaoBank`
+   (PSX ADPCM samples + articulations), `config::InstrumentModel` (GM mapping, key-split regions, drum records,
+   sample metadata), `edit::NoteVelocities`, and the sequence side tables (`snesEcho`, reverb type, per-document
+   driver id, target driver id);
+3. the **sound library** — the full embedded SF2 file (all presets, instruments and PCM) when one was imported, so
+   the MIDI import's patch matching works on reopen without the original `.sf2`.
+
+Not in v1: undo history, selection/zoom state, batch-queue state, multiple songs per project, audio.
+
+## 155.2 Container
+
+RIFF-shaped, little-endian, 4-byte ASCII chunk ids, 2-byte alignment (SF2's own rule, already implemented in
+`sf2_export.cpp`), a JSON manifest first so a reader can be dumb about the rest:
+
+```
+RIFF <size> 8CT  (form type: 8CT )
+  MANF  JSON manifest, UTF-8, NUL-terminated (id version, chunk table, provenance)
+  NIMG  native image bytes + provenance header (0 = none)
+  SEQ0  editable sequence (binary event records)
+  BANK  AkaoBank (samples + articulations; raw ADPCM bytes)
+  IMOD  InstrumentModel (JSON: samples/instruments/regions/drum records)
+  NVEL  NoteVelocities entries
+  SIDE  side tables (JSON: snesEcho, reverb type, driver ids, marker list if not in SEQ0)
+  SF2F  embedded SoundFont bytes, when present (the user's full-bank decision)
+  END  0 bytes (lets a truncation check see a complete file)
+```
+
+`MANF` carries `chunk_table: [{id, offset, size, crc32}]` (offsets relative to the file start) so a load can
+validate a file without trusting chunk order, and a CRC32 mismatch fails the load rather than half-reading. The
+manifest also records `native_anchor: true/false` and `source: {driver, container_name, song_index}` — never
+invented when unknown.
+
+**Crash safety:** write to `<path>.tmp-<pid>`, fsync/close, then `std::filesystem::rename` over the target. A failed
+write never truncates an existing project.
+
+## 155.3 Model serialisation
+
+Two serialisers, both deterministic byte-for-byte for the same model (needed by the round-trip test):
+
+* **SEQ0 (binary)**: `ppqn u16`, `noteCount u32`, `length u32`, `reverbType u8`, `trackCount u16`, then per track
+  `endTick u32`, `reachedEnd u8`, `loops u8`, `loopPoint u32`, `loopEndWord u32`, `eventCount u32`, then fixed
+  12-byte event records: `tick u32`, `duration u32`, `opcode u8`, `category u8`, `operandBytes u8`, `raw[3]`,
+  `operand i32`, `key u8`, `offset u32`. Mnemonics are NOT stored: they are display labels derived from the
+  opcode table; an unknown opcode keeps `Category::Unknown` and its raw bytes, which is all the editor needs.
+* **IMOD/SIDE/NVEL**: hand-written JSON with a small writer/reader (no third-party JSON in the core), values
+  quoted/escaped by one helper. JSON is chosen for the *human-auditable* metadata only; the event stream and the
+  PCM stay binary.
+
+`BANK` stores `spuDest`, `sampleOffsetInImage`, `sampleSize`, the sample bytes, per-collection identity, each
+articulation's fields (`spuStart/spuLoop/adsr/adsrFields/unityKey/fineTuneCents/drumUnityKey/percussionPan/...`,
+the fields the model actually consumes) and `programMap`. The `AkaoBank` API (`collectionForArticulation`,
+`articulationCount`) is the round-trip test's oracle, not a second implementation.
+
+## 155.4 Public API
+
+```cpp
+namespace akseq::project {
+
+struct Project {
+  codec::akao::Sequence sequence;
+  play::AkaoBank bank;                       // may be empty (image-less edits keep the source bank id)
+  config::InstrumentModel instrumentModel;
+  edit::NoteVelocities velocities;            // IT-imported accents survive save/reopen
+  std::vector<std::uint8_t> nativeImage;      // empty = image-less document
+  std::vector<std::uint8_t> soundFont;        // the full embedded SF2, empty when none
+  std::string soundFontName;
+  config::SnesEcho snesEcho{};                // side table
+  std::string sourceDriver;                   // "" when unknown
+  std::string targetDriver;                   // the writer the session was using
+  std::string sourceName;                     // display name only
+  std::string sourceContainer;                // for the "source container must still exist" warning (docs/120 C3)
+  bool nativeAnchor = false;
+};
+
+struct SaveReport { std::string path; std::size_t bytes = 0; std::uint32_t chunks = 0; };
+
+[[nodiscard]] std::optional<SaveReport> saveProject(const std::string& path, const Project& project,
+                                                    std::string* error = nullptr);
+[[nodiscard]] std::optional<Project> loadProject(const std::string& path, std::string* error = nullptr);
+}
+```
+
+The shell's `Open`/`Save` menu adds the `.8ct` filter; opening a project replaces the session exactly like a decode
+does (velocities, instrument model, bank override), and saving is offered even for an unsaved/imported song (that
+is the point of the file). `--selftest-project` exercises save→load→save and asserts byte equality; ctest
+`tests/project_roundtrip.cpp` does the same on a hand-built model (no fixtures committed).
+
+## 155.5 Acceptance for v1 (before any packaging)
+
+1. Round-trip determinism: `save(P)` → `load` → `save(P')` and `P'` bytes == `P` bytes, with a non-empty bank, a
+   non-empty native image, an SF2 payload, velocities and every instrument-model map populated.
+2. Every sequence field the editor edits survives (tick/duration/opcode/raw/key/offset, per-track end and loop
+   words, markers, reverb type, note count, length).
+3. Corrupt/truncated files fail with one sentence and never crash; a CRC mismatch and a missing `END` are both
+   rejected; an older/newer `hub_version`-style project `version` is refused rather than guessed.
+4. A native-anchor document loads and re-exports byte-identically to the pre-save state through the existing
+   export path (the docs/120 C3 promise).
+5. The embedded SF2 reloads into the sound-repository path (`sf2::parseSf2Bytes` on the stored bytes) and the MIDI
+   modal still shows its library line after reopening.
+
+## 155.6 Follow-ons after v1
+
+Collections (multiple songs per file), the neutral-hub score as a second projection inside the same container
+(docs/154), deduplication of shared sample libraries, and the bulk open/export queue (docs/120 H5). Those are
+explicitly out of v1; the manifest's chunk table leaves room for them without a file-format break.
