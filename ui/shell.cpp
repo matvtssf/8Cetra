@@ -9577,16 +9577,24 @@ std::vector<std::string> MainWindow::uiSelfTest() {
     const bool railVisible = rail_ != nullptr && rail_->isVisible();
     const bool railStateOk = hasSong() ? railVisible : !railVisible;
     const int page = mainStack_ == nullptr ? -1 : mainStack_->currentIndex();
+    // THE EXPECTED PAGE IS DERIVED FROM THE SAME MEMBERS `onRailChanged` USES, and this table has to grow with
+    // `kRail`. It used to stop at MML and answer 0 for every other index, so when the Score tab was inserted
+    // as rail index 4 (2026-10-26: "insert the tab on the side bar above the sequencer view tab") this check
+    // began reporting "a tab change lost the navigation" about a CORRECT application. A self-test that fails
+    // on a working app is worse than no check: it trains the next reader to ignore the line, and it hides the
+    // real failure when one arrives.
     const int expectedPage =
         hasSong()
             ? (tab == 0 ? 4
                         : tab == 1 ? 3
                                    : (tab == 2 || tab == 3 ? 1
-                                                          : tab == trackerTabIndex_
-                                                                ? mainStack_->indexOf(trackerView_)
-                                                                : tab == mmlTabIndex_
-                                                                      ? 2
-                                                                      : 0))
+                                                          : tab == scoreTabIndex_
+                                                                ? mainStack_->indexOf(score_)
+                                                                : tab == trackerTabIndex_
+                                                                      ? mainStack_->indexOf(trackerView_)
+                                                                      : tab == mmlTabIndex_
+                                                                            ? 2
+                                                                            : 0))
             : (mainStack_ != nullptr ? mainStack_->indexOf(emptyPage_) : -1);
     const bool pageCorrect = (page == expectedPage);
     say("tab %d: rail=%d bodyPage=%d %s", tab + 1, railVisible ? 1 : 0, page,

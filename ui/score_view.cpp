@@ -386,14 +386,20 @@ class ScoreCanvas : public QAbstractScrollArea {
     // `paperMm` is the same sheet in millimetres, so a check can prove it is real Letter paper (215.9 mm wide;
     // 279.4 mm tall when the song fits Letter, taller when a full-score system forces a bigger sheet) instead
     // of trusting a screenshot. `view` is the fit-width zoom of the paper on screen.
+    //
+    // `staff` IS THE FIT'S OWN NUMBER. The sheet fit shrinks the STAFF and rebuilds, so a full score keeps the
+    // music as wide as the paper; `scale` is the last-resort post-scale that should stay 1.000 for every real
+    // song. Printing both is what lets a check tell those two mechanisms apart - a fit that had fallen back to
+    // post-scaling would show `scale` below 1 with `staff` unchanged.
     if (!layout_.pageTops.empty()) {
       const double paperHeightMm =
           layout_.width > 0.0 ? 215.9 * layout_.pageHeight / layout_.width : 0.0;
       char sheetBuf[224];
       std::snprintf(sheetBuf, sizeof(sheetBuf),
-                    " sheets=%zu paper=%dx%d paperMm=215.9x%.1f view=%.3f scale=%.3f",
+                    " sheets=%zu paper=%dx%d paperMm=215.9x%.1f view=%.3f scale=%.3f staff=%.2f",
                     layout_.pageTops.size(), static_cast<int>(layout_.width),
-                    static_cast<int>(layout_.pageHeight), paperHeightMm, viewScale_, contentScale_);
+                    static_cast<int>(layout_.pageHeight), paperHeightMm, viewScale_, contentScale_,
+                    layout_.pixelsPerSpace);
       out += sheetBuf;
     } else {
       out += " sheets=0";
@@ -626,17 +632,38 @@ class ScoreCanvas : public QAbstractScrollArea {
   //
   // A full-score system is a column of staves and can be taller than a Letter page (a 16-part FF7 system is
   // ~254 staff spaces against Letter's 160). The honest way to keep the sheet Letter is the one a miniature
-  // score uses: SCALE THE CONTENT down uniformly until the tallest system fits the page's content area. The
-  // page rectangle stays exactly 8.5:11; every page uses the same scale, so the pages are consistent; bands,
-  // labels and effect chips scale with the staves they belong to (the whole picture is drawn through one
-  // transform), so nothing overlaps. A score that already fits Letter (a 2-3 staff song) is drawn at 1.0.
-  void fitContentToPage() {
-    contentScale_ = 1.0;
-    if (layout_.pageTops.empty() || layout_.pageContentHeight <= 0.0) return;
+  // score uses: SHRINK THE STAFF and rebuild, which keeps the music as wide as the sheet. Scaling the whole
+  // drawing down afterwards (the technique this replaced) also shrank the WIDTH, so a 16-part score came out as
+  // a narrow column of staves floating in the middle of a wide page - measured on 103 Mako Reactor, which is why
+  // the staves now fill the sheet at every track count. `contentScale_` stays as the last-resort safety net for
+  // a layout whose staff size is already at the floor and still does not fit.
+  [[nodiscard]] double tallestSystemHeight() const {
     double tallest = 0.0;
     for (const ScoreSystem& system : layout_.systems) {
       tallest = std::max(tallest, system.bottomY - system.topY);
     }
+    return tallest;
+  }
+
+  void fitContentToPage() {
+    contentScale_ = 1.0;
+    if (layout_.pageTops.empty() || layout_.pageContentHeight <= 0.0) return;
+    // THE LOOP CONVERGES because the bands and the bars-per-system both follow the staff size, so one pass
+    // usually lands and the second pass only polishes. A pass that would go below the layout's own 3px floor
+    // stops and leaves the remainder to `contentScale_`.
+    for (int attempt = 0; attempt < 6; ++attempt) {
+      const double tallest = tallestSystemHeight();
+      if (tallest <= layout_.pageContentHeight + 0.5) return;
+      const double ratio = std::clamp(layout_.pageContentHeight / tallest, 0.5, 0.98);
+      const double nextSpace = layout_.pixelsPerSpace * ratio;
+      if (nextSpace <= 3.0) break;
+      ScoreOptions fitted = options_;
+      fitted.pixelsPerSpace = nextSpace;
+      fitted.pageWidth = options_.pageWidth;    // the SHEET keeps its physical size
+      fitted.pageHeight = options_.pageHeight;
+      layout_ = akseq::view::buildScoreLayout(*seq_, fitted);
+    }
+    const double tallest = tallestSystemHeight();
     if (tallest > layout_.pageContentHeight + 0.5) {
       contentScale_ = std::clamp(layout_.pageContentHeight / tallest, 0.2, 1.0);
     }
