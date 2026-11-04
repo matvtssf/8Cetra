@@ -188,3 +188,9 @@ save the loaded song to `scratch/selftest-project.8ct`, reload it, adopt it, com
 the HUB0 payload and the native anchor image round-tripped byte-for-byte, the source/target drivers and the
 track count round-tripped, and the adopted session kept the driver, the tracks and the project path — PASS.
 The selftests gate now runs **17** flags (17/17 PASS) and ui-strings remains 332/332 in both locales.
+**Update 3 (2026-11-03, packaging verified):** with the blocking dev app closed, the canonical
+`build-ui\ui\akseq-qt.exe` linked at 19:11, `tools/package_dist.ps1 -BuildDir build-ui` completed (42 files,
+44.0 MB, zip `8Cetra-92ffe15-win64.zip` SHA256 `37859ED2…C21BF`), and the SHIPPED `dist\8Cetra\8Cetra.exe`
+(11,820,544 bytes) was verified directly: `--ui-strings` 332/332 resolved PASS in en and ja, all **17**
+selftests 17/17 PASS, and the shipped Japanese MIDI-import modal screenshot was inspected. Full ctest was
+211/211 on the canonical tree.
