@@ -284,6 +284,7 @@ class ScoreCanvas : public QAbstractScrollArea {
   void setTimeline(const akseq::play::ExpandedTimeline* timeline) {
     timeline_ = timeline;
     rebuildMaps();
+    playheadModelTick_ = musicToModel(playheadMusicTick_);
     viewport()->update();
   }
 
@@ -530,21 +531,34 @@ class ScoreCanvas : public QAbstractScrollArea {
     // ONE REFERENCE TRACK, NOT ALL OF THEM. Tracks carry DIFFERENT counted-loop lengths, so the same music tick
     // maps to a different model tick in each. Mixing them made the playhead land on whichever track's event
     // happened to sort first - measured on `102a Opening`: transport tick 292 drew at notated tick ~100 because a
-    // looping track's second pass was chosen. The reference is the track whose expansion is CLOSEST TO 1:1 (the
-    // smallest music-vs-model length difference): on a page that is notated once, that is the part whose bars the
-    // playhead should follow.
+    // looping track's second pass was chosen. The reference is the track that covers the song's notated span and
+    // whose expansion is CLOSEST TO 1:1 (the smallest music-vs-model length difference): on a page that is
+    // notated once, that is the part whose bars the playhead should follow.
+    std::int32_t maxModelEnd = 0;
+    for (const auto& trk : seq_->tracks) {
+      for (const auto& e : trk.events) {
+        maxModelEnd = std::max(maxModelEnd, e.tick + std::max(e.deltaTime, 0));
+      }
+    }
     std::size_t reference = 0;
     std::int64_t bestDrift = -1;
+    bool bestCoversSong = false;
     for (std::size_t t = 0; t < timeline_->tracks.size(); ++t) {
+      if (timeline_->tracks[t].events.empty()) continue;
       std::int32_t modelEnd = 0;
-      if (t < seq_->tracks.size()) {
-        for (const auto& e : seq_->tracks[t].events) {
+      const std::size_t srcIdx = timeline_->tracks[t].sourceTrack;
+      if (srcIdx < seq_->tracks.size()) {
+        for (const auto& e : seq_->tracks[srcIdx].events) {
           modelEnd = std::max(modelEnd, e.tick + std::max(e.deltaTime, 0));
         }
       }
-      const std::int64_t drift = static_cast<std::int64_t>(timeline_->trackLastTick(t)) - modelEnd;
-      if (bestDrift < 0 || drift < bestDrift) {
+      if (modelEnd <= 0) continue;
+      const bool coversSong = (maxModelEnd <= 0 || modelEnd * 2 >= maxModelEnd);
+      const std::int64_t drift = std::llabs(static_cast<std::int64_t>(timeline_->trackLastTick(t)) - modelEnd);
+      if (bestDrift < 0 || (coversSong && !bestCoversSong) ||
+          (coversSong == bestCoversSong && drift < bestDrift)) {
         bestDrift = drift;
+        bestCoversSong = coversSong;
         reference = t;
       }
     }
@@ -573,15 +587,24 @@ class ScoreCanvas : public QAbstractScrollArea {
   }
 
   [[nodiscard]] int musicToModel(std::int32_t musicTick) const {
-    if (musicToModel_.empty()) return musicTick;
+    const auto clampToNotatedSpan = [this](int modelTick) {
+      if (layout_.measures.empty()) return std::max(modelTick, 0);
+      const ScoreMeasure& last = layout_.measures.back();
+      const double maxScaled = static_cast<double>(last.startTick + last.ticks);
+      const int maxModel = layout_.timeScale > 0.0
+                               ? static_cast<int>(std::round(maxScaled / layout_.timeScale))
+                               : static_cast<int>(maxScaled);
+      return std::clamp(modelTick, 0, std::max(maxModel, 0));
+    };
+    if (musicToModel_.empty()) return clampToNotatedSpan(musicTick);
     const auto it = std::upper_bound(musicToModel_.begin(), musicToModel_.end(), musicTick,
                                      [](int value, const auto& pair) { return value < pair.first; });
-    if (it == musicToModel_.begin()) return std::max(musicToModel_.front().second, 0);
+    if (it == musicToModel_.begin()) return clampToNotatedSpan(musicToModel_.front().second);
     const auto prev = std::prev(it);
     // WITHIN A SEGMENT THE TWO CLOCKS RUN 1:1. The expansion only ADDS passes at loop boundaries; between two
     // decoded events the music tick and the model tick advance by the same amount. Returning the last event's
     // model tick alone (the first version) held the playhead on tick 0 for the length of a long note.
-    return std::max(prev->second + (musicTick - prev->first), 0);
+    return clampToNotatedSpan(prev->second + (musicTick - prev->first));
   }
 
   [[nodiscard]] std::int32_t modelToMusic(std::int32_t modelTick) const {
@@ -656,6 +679,7 @@ class ScoreCanvas : public QAbstractScrollArea {
     // its pixel size is not the viewport's; scaling it up is what makes a real Letter page readable on a
     // 1920-wide window, and the print path does the same mapping onto the printer's paper.
     viewScale_ = std::clamp(static_cast<double>(available) / std::max(layout_.width, 1.0), 0.25, 4.0);
+    playheadModelTick_ = musicToModel(playheadMusicTick_);
     followedSystem_ = -1;
     const int contentHeight = static_cast<int>(layout_.height * viewScale_) + 2 * kPageY;
     verticalScrollBar()->setRange(0, std::max(contentHeight - viewport()->height(), 0));
@@ -701,7 +725,8 @@ class ScoreCanvas : public QAbstractScrollArea {
       if (raw.y() >= layout_.pageTops[i]) page = i;
     }
     const double top = layout_.pageTops[page];
-    return QPointF(raw.x() / contentScale_, top + (raw.y() - top) / contentScale_);
+    const double centreX = layout_.width / 2.0;
+    return QPointF(centreX + (raw.x() - centreX) / contentScale_, top + (raw.y() - top) / contentScale_);
   }
 
   bool hitNote(const QPointF& pagePos, int* track, int* key) const {
@@ -834,12 +859,13 @@ class ScoreCanvas : public QAbstractScrollArea {
     p.setBrush(Qt::NoBrush);
     p.setPen(theme_.border);
     p.drawRect(page.adjusted(0.5, 0.5, -0.5, -0.5));
-    // THE CONTENT IS SCALED ABOUT THE PAGE'S TOP EDGE so a full-score system fits the page without moving the
-    // paper: the page rectangle above stays exactly 8.5:11, and staves, labels and chips shrink together.
+    // THE CONTENT IS SCALED ABOUT THE PAGE'S TOP-CENTRE (`layout_.width / 2.0, top`) so a full-score system fits
+    // the page vertically while staying horizontally centred on the 8.5 x 11 sheet.
+    const double centreX = layout_.width / 2.0;
     p.save();
-    p.translate(0.0, top);
+    p.translate(centreX, top);
     p.scale(contentScale_, contentScale_);
-    p.translate(0.0, -top);
+    p.translate(-centreX, -top);
     // The title band and the song-level header live on the FIRST sheet only; page 1 starts at y=0.
     if (sheet == 0) drawHeader(p);
     for (const ScoreSystem& system : layout_.systems) {
@@ -1068,7 +1094,7 @@ class ScoreCanvas : public QAbstractScrollArea {
       const double timeSigX = keySigEndX + 5.0;
       const double timeSigW = 18.0 * (space / 7.0);
       p.setPen(theme_.textPrimary);
-      QFont meterFont(QStringLiteral("Georgia"));
+      QFont meterFont = theme_.uiFont(0, true);
       meterFont.setPixelSize(static_cast<int>(std::round(2.0 * space * 0.95)));
       meterFont.setBold(true);
       p.setFont(meterFont);
@@ -1716,16 +1742,39 @@ class ScoreCanvas : public QAbstractScrollArea {
                                                                       : QStringLiteral("f");
           p.drawText(QPointF(x, bottom + 24.0), letter);
         } else if (a.glyph == ScoreSymbol::HairpinCrescendo || a.glyph == ScoreSymbol::HairpinDiminuendo) {
-          const double endX = a.endTick > a.tick ? layout_.xForTick(a.endTick) : x + 30.0;
-          const double far = std::max(endX, x + 14.0);
+          const int sysIndex = layout_.systemAtY(staff.topY);
+          double maxRight = staff.right;
+          if (sysIndex >= 0 && static_cast<std::size_t>(sysIndex) < layout_.systems.size()) {
+            const ScoreSystem& sys = layout_.systems[static_cast<std::size_t>(sysIndex)];
+            const int lastBar = std::min(sys.firstMeasure + sys.measureCount - 1,
+                                         static_cast<int>(layout_.measures.size()) - 1);
+            if (lastBar >= sys.firstMeasure && lastBar >= 0) {
+              const ScoreMeasure& m = layout_.measures[static_cast<std::size_t>(lastBar)];
+              maxRight = m.x + m.width - 2.0;
+            }
+          }
+          double endX = x + 30.0;
+          if (a.endTick > a.tick) {
+            const int startSys = layout_.systemIndexForTick(a.tick);
+            const int endSys = layout_.systemIndexForTick(a.endTick - 1);
+            endX = (startSys == endSys) ? layout_.xForTick(a.endTick) : maxRight;
+          }
+          const double far = std::clamp(std::max(endX, x + 14.0), x + 8.0, maxRight);
           const bool crescendo = a.glyph == ScoreSymbol::HairpinCrescendo;
-          // A WEDGE: a point at the start and an opening at the end, not two lines meeting at the left (which is
-          // how a crescendo ends up looking like a decrescendo).
+          // Crescendo (`<`): vertex at `(x, y)` opening to `(far, y +/- 6)`.
+          // Diminuendo / fade-out (`>`): open at `(x, y +/- 6)` converging to vertex at `(far, y)`.
           QPainterPath hairpin;
-          hairpin.moveTo(x, bottom + 21.0);
-          hairpin.lineTo(far, bottom + 21.0 + (crescendo ? -6.0 : 6.0));
-          hairpin.moveTo(x, bottom + 21.0);
-          hairpin.lineTo(far, bottom + 21.0 + (crescendo ? 6.0 : -6.0));
+          if (crescendo) {
+            hairpin.moveTo(x, bottom + 21.0);
+            hairpin.lineTo(far, bottom + 21.0 - 6.0);
+            hairpin.moveTo(x, bottom + 21.0);
+            hairpin.lineTo(far, bottom + 21.0 + 6.0);
+          } else {
+            hairpin.moveTo(x, bottom + 21.0 - 6.0);
+            hairpin.lineTo(far, bottom + 21.0);
+            hairpin.moveTo(x, bottom + 21.0 + 6.0);
+            hairpin.lineTo(far, bottom + 21.0);
+          }
           p.setBrush(Qt::NoBrush);
           p.setPen(QPen(theme_.textPrimary, 1.0));
           p.drawPath(hairpin);
@@ -1849,6 +1898,8 @@ class ScoreCanvas : public QAbstractScrollArea {
     if (x < 0.0) return;
     double top = 0.0;
     double bottom = layout_.height;
+    double pageTop = 0.0;
+    const bool paginated = !layout_.pageTops.empty() && layout_.pageHeight > 0.0;
     if (!layout_.systems.empty()) {
       top = layout_.systems.front().topY - 8.0;
       bottom = layout_.systems.back().bottomY;
@@ -1860,8 +1911,25 @@ class ScoreCanvas : public QAbstractScrollArea {
         const ScoreSystem& system = layout_.systems[static_cast<std::size_t>(systemIndex)];
         top = system.topY - 8.0;
         bottom = system.bottomY;
+        if (!system.staves.empty()) {
+          top = system.staves.front().topY - 6.0;
+          bottom = system.staves.back().topY + 4.0 * layout_.pixelsPerSpace + 6.0;
+        }
+        if (paginated && system.page >= 0 &&
+            static_cast<std::size_t>(system.page) < layout_.pageTops.size()) {
+          pageTop = layout_.pageTops[static_cast<std::size_t>(system.page)];
+        }
       }
     }
+    // APPLY THE SHEET'S CONTENT SCALE (`contentScale_`) ABOUT `(layout_.width / 2.0, pageTop)`, matching
+    // `paintOneSheet`: without this transform, whenever a tall multi-staff system is scaled down to fit its US
+    // Letter sheet (`contentScale_ < 1.0`), the playhead drew in unscaled 1.0 coordinates — walking right past
+    // the end of the staff and hanging below the bottom staff.
+    const double centreX = layout_.width / 2.0;
+    p.save();
+    p.translate(centreX, pageTop);
+    p.scale(contentScale_, contentScale_);
+    p.translate(-centreX, -pageTop);
     p.setPen(QPen(theme_.playhead, 1.6));
     // THE BAR UNDER THE PLAYHEAD, tinted so the eye can find the line in a full-score system where one bar is
     // only a few pixels wide. The playhead is a position, not a selection: the tint is faint and the line stays
@@ -1880,6 +1948,7 @@ class ScoreCanvas : public QAbstractScrollArea {
     head.lineTo(x, top + 6.0);
     head.closeSubpath();
     p.drawPath(head);
+    p.restore();
   }
 
   Theme theme_;

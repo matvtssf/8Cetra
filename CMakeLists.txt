@@ -48,6 +48,8 @@ endif()
 set(AKSEQ_SVG_ICON_DIR "${CMAKE_SOURCE_DIR}/tools/icon_workbench/svg")
 file(GLOB AKSEQ_SVG_ICON_FILES CONFIGURE_DEPENDS "${AKSEQ_SVG_ICON_DIR}/*.svg")
 set(AKSEQ_SVG_BACKGROUND_FILES "${CMAKE_SOURCE_DIR}/ui/maestro.svg")
+set(AKSEQ_BUNDLED_FONT_DIR "${CMAKE_SOURCE_DIR}/ui/fonts")
+file(GLOB AKSEQ_BUNDLED_FONT_FILES CONFIGURE_DEPENDS "${AKSEQ_BUNDLED_FONT_DIR}/*.ttf")
 
 # ---------------------------------------------------------------------------
 # zlib: use the system copy if there is one, otherwise fetch a pinned release.

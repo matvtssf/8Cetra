@@ -623,6 +623,46 @@ void checkLetterPagination() {
   check(allOnPageZero, "the continuous layout puts every system on page 0");
 }
 
+void checkFadeInAndFadeOutHairpins() {
+  std::vector<Event> events;
+  for (int i = 0; i < 8; ++i) events.push_back(noteEvent(i * 48, 60 + i, 48));
+  // Initial volume and low expression, then a 96-tick fade-in (crescendo) at tick 0 -> 96,
+  // and a 96-tick fade-out (diminuendo) at tick 192 -> 288.
+  Event vol = controlEvent(0, 0xA3, 100, 0);
+  vol.operandBytes = 1;
+  events.push_back(vol);
+  Event exprLow = controlEvent(0, 0xA8, 20, 0);
+  exprLow.operandBytes = 1;
+  events.push_back(exprLow);
+  events.push_back(controlEvent(0, 0xA9, 96, 120));    // ExpressionFade to 120 over 96 ticks (fade-in)
+  events.push_back(controlEvent(192, 0xA9, 96, 16));   // ExpressionFade to 16 over 96 ticks (fade-out)
+
+  Sequence seq = makeSong(events, true);
+  std::stable_sort(seq.tracks[0].events.begin(), seq.tracks[0].events.end(),
+                   [](const Event& a, const Event& b) { return a.tick < b.tick; });
+  for (std::size_t i = 0; i < seq.tracks[0].events.size(); ++i) {
+    seq.tracks[0].events[i].offset = static_cast<std::uint32_t>(i * 4 + 16);
+  }
+
+  const auto annotations = akseq::view::scoreAnnotations(seq, 0, true);
+  const auto crescIt = std::find_if(annotations.begin(), annotations.end(), [](const ScoreAnnotation& a) {
+    return a.glyph == ScoreSymbol::HairpinCrescendo;
+  });
+  const auto dimIt = std::find_if(annotations.begin(), annotations.end(), [](const ScoreAnnotation& a) {
+    return a.glyph == ScoreSymbol::HairpinDiminuendo;
+  });
+  check(crescIt != annotations.end(), "fade-in produces a HairpinCrescendo annotation");
+  check(dimIt != annotations.end(), "fade-out produces a HairpinDiminuendo annotation");
+  if (crescIt != annotations.end()) {
+    check(crescIt->tick == 0 && crescIt->endTick == 96,
+          "fade-in HairpinCrescendo carries both start tick (0) and landing endTick (96)");
+  }
+  if (dimIt != annotations.end()) {
+    check(dimIt->tick == 192 && dimIt->endTick == 288,
+          "fade-out HairpinDiminuendo carries both start tick (192) and landing endTick (288)");
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -648,6 +688,7 @@ int main() {
   checkMultiSystemMeasureCoordinates();
   checkEmptySongIsNotACrash();
   checkLetterPagination();
+  checkFadeInAndFadeOutHairpins();
   std::printf("%d check(s), %d failure(s)\n", g_checks, g_failures);
   return g_failures == 0 ? 0 : 1;
 }

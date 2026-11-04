@@ -277,12 +277,14 @@ std::vector<ScoreAnnotation> scoreAnnotations(const Sequence& sequence, std::uin
           }
           if (p.fadeStart) {
             // A fade's landing value may not have arrived yet; the lane carries the second point when it
-            // lands, so the direction is read from the difference at the far end when present.
+            // lands, so the direction and the end tick are read from the far end when present.
             const int startValue = p.value;
             int endValue = startValue;
+            int endTick = -1;
             for (const edit::EffectPoint& q : lane.points) {
               if (q.tick > p.tick) {
                 endValue = q.value;
+                endTick = q.tick;
                 break;
               }
             }
@@ -294,7 +296,7 @@ std::vector<ScoreAnnotation> scoreAnnotations(const Sequence& sequence, std::uin
             a.placement = ScoreAnnotationPlacement::BelowStaff;
             a.scope = ScoreEffectScope::Track;
             a.tick = p.tick;
-            a.endTick = p.fadeEnd ? p.tick : -1;
+            a.endTick = endTick;
             a.value = endValue;
             a.unit = "level";
             a.law = edit::NodeLaw::Measured;

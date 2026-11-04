@@ -917,6 +917,12 @@ if(Qt6_FOUND AND TARGET akseq-qt AND DEFINED AKSEQ_UI_SOURCES_ABS)
   # THE SAME SVG RESOURCES THE PRODUCT EMBEDS. The gate compiles the real shell sources, and a shell whose
   # icons came from one resource set in the app and another (or none) in the gate would be exactly the
   # "gate that measures a different program" this project forbids. Top-level lists, one definition.
+  if(AKSEQ_BUNDLED_FONT_FILES)
+    qt6_add_resources(gate_mcp_transport "akseq_bundled_fonts"
+      PREFIX "/fonts"
+      BASE "${AKSEQ_BUNDLED_FONT_DIR}"
+      FILES ${AKSEQ_BUNDLED_FONT_FILES})
+  endif()
   if(TARGET Qt6::Svg)
     target_link_libraries(gate_mcp_transport PRIVATE Qt6::Svg)
     target_compile_definitions(gate_mcp_transport PRIVATE AKSEQ_HAS_QT_SVG=1)
