@@ -473,3 +473,107 @@ the library is a catalog plus stored bank for the `.8CT` project.
 PACKAGING: this round runs the full §7 gate and packages with `tools/package_dist.ps1 -BuildDir build-ui`, then
 verifies the shipped `dist\8Cetra\8Cetra.exe` (the binary the user runs), because every UI/behaviour change in
 this phase must reach that path, not just `build-ui\ui\akseq-qt.exe`.
+### 153.11h The silent import: a bank lost across a model change, and a stale timeline over the new model
+
+**The report (2026-11-03, user).** *"I did so after loading the FF7 prelude theme (because just using the FF7
+driver when clicking new in a fresh session didn't actually load any samples) and when I imported
+`i:\music work\psf\ff7\ff7ac_cloudsmiles.mid`, nothing plays or imports and the sequence screen looks like the
+prelude theme again.. I'm seeing a lot of marker flags (likely because the midi file itself has a marker per
+measure since the midi originated from a different source before). So part of the midi file is at least
+importing."*
+
+**The measured state of the running session** (8Cetra MCP on `127.0.0.1:64413`, `akseq_status`/`akseq_track`/
+`akseq_screenshot`): 21 tracks, 1685 notes, the file's own 58 timeline markers in the effect rack's Markers
+page, `audio_status = "silent: no bank"`, ARAM 10 KiB / 512 KiB (2 %), and — the tell — `last_tick = 10048`
+with `loop = 3136..10048`: the PRELUDE's numbers over a MIDI model whose own last tick is 22268. So the model
+WAS the MIDI; the Player and the views were wrong. The screenshot showed the prelude's 13 tracks in the
+arrangement beside the MIDI's markers, and the red `Audio output is not running: no bank` under an otherwise
+imported screen.
+
+**The order that reproduces it.** The user's own workflow: a PSF loaded for its samples → New Song (fresh
+session on the FF7 driver) → File > Import MIDI. It was reproduced end to end through the new headless seam
+(command below), pre-fix:
+
+| quantity | pre-fix | post-fix |
+|---|---|---|
+| cold session (`--new-song` first, no PSF ever) | bank `preview`, `silent: no bank`, timeline 0 | bank `FF7 sample bank`, WASAPI, timeline 384 |
+| PSF → New Song → import | bank name stale `FF7 sample bank`, `silent: no bank`, `last_tick` **10048** vs model **22268** | bank `FF7 sample bank`, WASAPI, `last_tick` **22268** = model |
+| expanded view timeline (`expanded_tracks`) | **13** (the prelude's unrolled tracks grafted over the MIDI model) | **21** (the imported model's own) |
+| arrangement/roll/score content | the prelude's notes (the user's "looks like the prelude theme again") | the imported MIDI |
+
+**Four defects, one screen.**
+
+1. **`newSong()` threw the samples away.** It clears `flattened_` (deliberately: a new model has no source
+   bytes), but then calls `Playback::load` with NO bank override — and a no-override load can only find a bank
+   in `image`. So the load failed with "no Akao bank in this image" and the session lost the bank it had just
+   been playing. The function's own comment already said "the bank stays whatever was parsed last"; nothing
+   implemented it. (This is the user's parenthetical: *"just using the FF7 driver when clicking new in a fresh
+   session didn't actually load any samples."*)
+2. **The import only carried a REPLACED bank.** `adoptImportedMidi` passed `keepBank` only when
+   `bankWasOverridden()` was true. A bank FOUND in a PSF image is not an override, and after a New Song the
+   image is empty anyway, so an imported MIDI had no route to the session's samples at all.
+3. **A failed `Playback::load` left the previous song's derived state behind.** `hasTimeline_`, the unrolled
+   `ExpandedTimeline`, `loopStartTick_`/`loopEndTick_`, the bank's name and the model-change copies survived
+   the early `return false`. `MainWindow::refreshFromModel` READS them: `refreshExpandedForViews` builds
+   `expandedSeq_` from `Playback::musicTimeline()` and feeds it to the notation, piano roll, score and rack, so
+   the failed import painted the PRELUDE's events over the MIDI model — the user's "the sequence screen looks
+   like the prelude theme again". The status snapshot had the same stale numbers (`last_tick 10048`).
+4. **A session with no samples at all had no source for one.** A cold FF7 session importing a MIDI stayed
+   silent for ever, although every other import family (FF8/FF9/FFX/NDS) already falls back to the FF7 host
+   image beside the song folder / the project's `FF7PSF` set.
+
+**The fixes.**
+
+- `Playback::load` clears the per-song derived state at the top (`hasTimeline_`, `musicTimeline_`, the loop
+  bounds, `playbackSequence_`, the bake) and writes it again only at the end of a SUCCESSFUL load. A failed
+  load additionally clears `bankName_`, because naming the previous song's bank over a load that found none is
+  the same lie the replaced-bank naming rules exist to prevent (docs/audit UI-23).
+- `newSong()` hands the session's own bank to `Playback::load` as the override (labelled with its current
+  name), so a new song keeps the samples that were playing. A cold session still has nothing to keep and says
+  so.
+- `adoptImportedMidi` (the adoption body extracted from `onImportMidi` so the menu and the check share ONE
+  implementation) hands the session's bank through when the image cannot supply one; when the session has no
+  bank at all and the target is FF7, it takes the FF7 bank from the same host-image fallback the other imports
+  use (`songFolder_/101 The Prelude.minipsf`, then `FF7PSF/101 The Prelude.minipsf`) and says so in the
+  report. The import report and the Player now agree: if the load still fails, the status bar shows
+  `status.playback.unavailable` with the Player's own sentence instead of leaving a red audio line under a
+  screen that looks imported.
+- The bank is deliberately an OVERRIDE after an import: an imported model has no image of its own, and the
+  existing reload paths (`applyModelChange`, a reverb change, a driver change) already pass a replaced bank
+  back. The gate pins that the first edit does not silence the song again.
+
+**The seams this took.** The dialog half (native file picker + optimization modal) is unreachable headlessly,
+so `--import-midi <file>` runs the same analyse → convert (the modal's Recommended choices) → adopt path and
+prints the conversion report plus a `state:` block (driver, tracks, notes, bank, bank_overridden, audio,
+has_timeline, last_tick, view_last_tick, expanded, expanded_tracks). `--new-song`'s timer fires at 700 ms and
+the import's at 1600 ms, so the user's order — song, then New Song, then import — is reproducible in one
+launch. It is also the regression vehicle below.
+
+**The check that fails without the fix.** `tests/gate_midi_import.cpp` (ctest `gate_midi_import`, 39 checks)
+builds the REAL shell, generates a small SMF in memory, and runs two scenarios: [A] a cold FF7 session
+(`newSong` then import) must fall back to the host image's bank; [B] the user's order (prelude fixture →
+`newSong` → import) must keep the bank and must leave the PLAYER's timeline equal to the MODEL's
+(`last_tick == view_last_tick` — 10048 vs 384/22268 catches the stale prelude timeline by construction), with
+the MCP seam agreeing on the numbers, and the first edit reloading the Player without losing the bank.
+**Measured against the pre-fix sources** (playback reverted, `shell.cpp`'s two adhesion hunks reverted, seam
+and gate kept): **13 of 39 checks FAIL** with exactly the user's numbers —
+`silent: no bank`, `player 10048 vs model 384`, `New Song replaced the prelude timeline: 10048`, cold
+`bank = preview`. With the fix: **39/39 PASS**, and the same three commands through the real binary print
+`audio = WASAPI ...`, `bank = FF7 sample bank`, `last_tick = view_last_tick = 22268`, `expanded_tracks = 21`.
+
+**Reproduce / verify (from the repository root).** The isolation variable keeps the user's own settings and
+MCP port untouched:
+
+```powershell
+$env:AKSEQ_SETTINGS_FILE = "$pwd\scratch\repro-settings.txt"
+build-ui\ui\akseq-qt.exe "FF7PSF\101 The Prelude.minipsf" --new-song ff7:16 `
+  --import-midi "i:\music work\psf\ff7\ff7ac_cloudsmiles.mid" --shot-delay 4500 --screenshot scratch\repro.png
+# expected: "import-midi: applied", state: bank=FF7 sample bank, audio=WASAPI..., last_tick=view_last_tick=22268
+ctest --test-dir build-ui -R gate_midi_import --output-on-failure
+```
+
+**Not changed, and named:** the modal's own choice widgets and the native picker are still only reachable by
+clicking (the check drives the same adoption body with the Recommended choices); `newSong` still cannot
+CONJURE samples on a machine with no FF7 PSF set at all — it keeps what the session has; and a MIDI import
+whose target is not FF7 keeps the session's bank whether or not it is the target game's (the same rule the
+rest of the model-change paths follow).

@@ -1491,6 +1491,24 @@ bool Playback::load(const akseq::codec::akao::Sequence& seq, const std::vector<s
   stopAudio();
   playing_.store(false, std::memory_order_relaxed);
 
+  // A LOAD THAT FAILS MUST NOT LEAVE THE PREVIOUS SONG'S DERIVED STATE BEHIND.
+  //
+  // This used to reset only the Player and the bank, so `hasTimeline_`, the unrolled timeline, the loop
+  // bounds and the model-change copies survived a failed load — and `MainWindow::refreshFromModel` READS
+  // them: `refreshExpandedForViews` builds `expandedSeq_` out of `Playback::musicTimeline()` and feeds it to
+  // the notation, the piano roll, the score and the effect rack. A failed load therefore painted the
+  // PREVIOUS song's events over the new model. The user's 2026-11-03 report is exactly that shape: after an
+  // import that could not find a sample bank, "the sequence screen looks like the prelude theme again" while
+  // the status line said the MIDI's 21 tracks had landed. Cleared here and set again only at the end of a
+  // SUCCESSFUL load, so no view can ever draw a song that is not loaded. (docs/153 §153.11h)
+  hasTimeline_ = false;
+  musicTimeline_ = akseq::play::ExpandedTimeline{};
+  loopStartTick_ = 0;
+  loopEndTick_ = 0;
+  playbackSequence_.reset();
+  bakedBank_.reset();
+  bakeReport_ = akseq::play::TargetBakeReport{};
+
   bank_.reset();
   image_ = image;
 
@@ -1506,6 +1524,10 @@ bool Playback::load(const akseq::codec::akao::Sequence& seq, const std::vector<s
     if (!found) {
       if (error) *error = "no Akao bank in this image";
       status_ = "silent: no bank";
+      // THE NAME MUST NOT OUTLIVE THE BANK. `bankName_` is what the transport and the status snapshot show;
+      // reporting the previous song's bank over a load that found none is the same lie this file avoids
+      // everywhere else (`Player::bankName` is never invented for a replaced bank).
+      bankName_.clear();
       return false;
     }
     bank_ = std::make_shared<const akseq::play::AkaoBank>(std::move(*found));
@@ -1584,10 +1606,9 @@ bool Playback::load(const akseq::codec::akao::Sequence& seq, const std::vector<s
   //     the Player's echo path replaces it whenever `snesEcho.present`;
   //   * the VOICE COUNT, already forwarded above as `hardwareVoices_` (8 for the S-DSP).
   // ff7/ff8/ff9 take none of this: `playbackSequence_` stays null and the Player is built from the caller's
-  // sequence exactly as before, which is what keeps those paths byte-identical.
-  playbackSequence_.reset();
-  bakedBank_.reset();
-  bakeReport_ = akseq::play::TargetBakeReport{};
+  // sequence exactly as before, which is what keeps those paths byte-identical. (The three model-change
+  // copies these lines used to clear are now cleared at the TOP of `load`, so a load that fails before this
+  // point cannot leave the previous target's bake and prepared sequence behind.)
   const bool snesPlaybackTarget = playbackTargetDriverId_ == "ff4" ||
                                   playbackTargetDriverId_ == "ff5" ||
                                   playbackTargetDriverId_ == "ff6";

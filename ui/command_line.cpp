@@ -95,6 +95,18 @@ void registerOptions(QCommandLineParser& parser, CommandLineOptions& opts) {
       QStringLiteral("Apply the mapping modal's Convert Original to the loaded song for the target in force "
                      "(source samples kept, baked for the driver), then continue running."));
   parser.addOption(opts.convertOriginalOption);
+  // THE MIDI IMPORT AS A CHECK (docs/153). The modal path was reachable only by clicking through a native
+  // file dialog, so the user's 2026-11-03 report (a MIDI imported after a PSF played nothing, and the
+  // sequence view showed the PSF again) had no headless reproduction. This runs the same analyse → convert →
+  // adopt path with the modal's recommended choices and prints its report; the session stays up for
+  // `--mcp-port`/`--screenshot`/`--exit-after`. Scheduled after `--new-song`'s timer, so load → New Song →
+  // import is reachable in one launch.
+  opts.importMidiOption = QCommandLineOption(
+      QStringLiteral("import-midi"),
+      QStringLiteral("Import a MIDI file into the session without the dialog (recommended choices), print "
+                     "the conversion report, then continue running (for --mcp-port/--screenshot/--exit-after)."),
+      QStringLiteral("path"));
+  parser.addOption(opts.importMidiOption);
   // WHAT THE IMPORT ACTUALLY PRODUCED, as data rather than as a picture. The comparison the NES work
   // is judged by is a REGISTER-CALL comparison: the driver's calls on the hardware (captured from
   // Mesen's APU writes) against the events this importer made of them. A CSV of every landed event is

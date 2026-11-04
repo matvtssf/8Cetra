@@ -255,6 +255,7 @@ int main(int argc, char** argv) {
                         parser.isSet(opts.individualTestOption) ||
                         parser.isSet(QStringLiteral("selftest-convert")) ||
                         parser.isSet(QStringLiteral("convert-original")) ||
+                        parser.isSet(opts.importMidiOption) ||
                         parser.isSet(opts.consolidateToOption) ||
                         parser.isSet(QStringLiteral("export-psf")) ||
                         parser.isSet(QStringLiteral("export-psf-dialog")) ||
@@ -725,6 +726,25 @@ int main(int argc, char** argv) {
     const QString driver = colon > 0 ? spec.left(colon) : QStringLiteral("ff7");
     const int tracks = colon > 0 ? spec.mid(colon + 1).toInt() : 16;
     QTimer::singleShot(700, [&window, driver, tracks]() { window.newSong(driver, tracks); });
+  }
+
+  // THE MIDI IMPORT, HEADLESSLY (`--import-midi`, docs/153 §153.11h). Scheduled AFTER `--new-song`'s 700 ms
+  // timer, because the order the user reported — a PSF loaded for its samples, then New Song, then the
+  // import — is what makes a failed Player load leave the PREVIOUS song's timeline feeding the sequence views.
+  // That order has to be reproducible in one launch or the defect cannot be measured. The report carries the
+  // conversion lines and a `state:` block; a failure exits non-zero so the run can gate.
+  if (parser.isSet(opts.importMidiOption)) {
+    const QString midiPath = parser.value(opts.importMidiOption);
+    QTimer::singleShot(1600, &window, [&window, &quitCleanly, midiPath]() {
+      std::vector<std::string> importReport;
+      QString importError;
+      const bool imported = window.importMidiForCheck(midiPath, &importReport, &importError);
+      std::printf("import-midi: %s\n", imported ? "applied" : "FAILED");
+      for (const std::string& line : importReport) std::printf("  %s\n", line.c_str());
+      if (!imported) std::printf("  error: %s\n", importError.toUtf8().constData());
+      std::fflush(stdout);
+      if (!imported) quitCleanly(1);
+    });
   }
 
   if (parser.isSet(opts.spanOption)) {

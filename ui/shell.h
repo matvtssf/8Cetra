@@ -1052,6 +1052,13 @@ class MainWindow : public QMainWindow {
   // The import/export operations behind the HUD buttons. Each is one call into `io_dialogs`, which owns
   // the file dialog and the core invocation; these only decide what to pass and what to report.
   void onImportMidi();
+  // THE ADOPTION STEP `onImportMidi` AND `importMidiForCheck` SHARE. `ui::importMidi` (the dialog body) has
+  // already put the converted sequence into `seq_`; this takes the rest of the session from the old song to the
+  // imported one: the report, the IT velocity side table, the document/undo/selection/playhead resets, the
+  // Player rebuild, and the view refresh. One body, so the headless check and the menu cannot drift apart —
+  // the defect this fixed was in exactly this half (docs/153 §153.11h).
+  void adoptImportedMidi(akseq::edit::NoteVelocities velocities, std::vector<std::string> report,
+                         std::vector<std::string> applied);
   // Import a SoundFont as the session's SOUND LIBRARY (docs/153 §153.7): its editable catalog feeds the
   // MIDI import's GM patch matching, and the full file is kept for the `.8CT` project later.
   void onImportSoundFont();
@@ -1170,6 +1177,13 @@ class MainWindow : public QMainWindow {
   // headless/MCP seam): runs the same `convertLoadedSongToTarget` the modal's accept branch runs, then reports
   // the converted bank, its bake and its export expectations. Returns true when the source bank is in force.
   bool applyConvertOriginalForCheck(std::vector<std::string>* report);
+  // THE MIDI IMPORT WITHOUT THE DIALOG, for `--import-midi` (the user's 2026-11-03 silent-import report had no
+  // headless reproduction at all). Parses and converts the file with the modal's RECOMMENDED choices, then
+  // adopts the result through the same function File > Import MIDI's adopt step uses. Appends the conversion
+  // report and a `state:` block (bank, audio status, last tick, track/note counts) to `report`, so a check can
+  // assert what the session ended up playing rather than only that the call returned. False with `error` set
+  // when the file cannot be parsed or converted; the adoption itself reports through the same lines.
+  bool importMidiForCheck(const QString& path, std::vector<std::string>* report, QString* error);
   // Where the instrument manifest belongs: `instruments.json` beside the song, or empty when the song has
   // no path yet — matching where the Win32 shell put it (app/main.cpp:1294).
   [[nodiscard]] QString instrumentManifestPath() const;

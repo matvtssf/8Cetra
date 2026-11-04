@@ -103,6 +103,12 @@ class Playback {
   // bank or the device is unavailable; `playing` stays false in that case and the UI still works,
   // because a machine with no audio device should degrade rather than fail.
   //
+  // A FAILED LOAD CLEARS THE PER-SONG STATE, TOO. `hasTimeline_`, the unrolled timeline, the loop bounds,
+  // the bank's name and the model-change copies (`playbackSequence_`, the bake) are reset when the call
+  // starts and written again only at the end of a SUCCESSFUL load. `MainWindow::refreshFromModel` reads all
+  // of them, so without that reset an import that found no bank left the notation/roll/score drawing the
+  // PREVIOUS song's timeline over the new model (docs/153 §153.11h).
+  //
   // `bankOverride` IS THE USER'S "Replace Soundbank" BUTTON. Non-null means REPLACE, and replace is done by
   // OMISSION rather than by precedence: `AkaoBank::find` is not called at all, so nothing from the FF7
   // image is ever uploaded and every voice resolves inside the supplied bank's section. That matters
@@ -111,7 +117,10 @@ class Playback {
   // not ask for. The FF7 image is still kept in `image_`, because the drum kits (0xEC) live in the
   // sequence overlay rather than in the bank and the Player needs it for those.
   //
-  // Null (the default) is the FF7 path: find the bank in `image`.
+  // Null (the default) is the FF7 path: find the bank in `image`. A MODEL CHANGE THAT HAS NO IMAGE OF ITS
+  // OWN — New Song, and every MIDI import — must hand the session's already-loaded bank in as this override,
+  // because there is nothing in `image` to find; the shell does exactly that at those two call sites
+  // (docs/153 §153.11h).
   bool load(const akseq::codec::akao::Sequence& seq, const std::vector<std::uint8_t>& image,
             double playbackSeconds, double fadeSeconds, std::string* error,
             std::shared_ptr<const akseq::play::AkaoBank> bankOverride = nullptr,

@@ -27,6 +27,14 @@ struct CommandLineOptions {
   // APPLY "CONVERT ORIGINAL" WITHOUT THE MODAL, after the song loads and the target is in force. The MCP /
   // headless seam: with `--mcp-port` the converted session stays alive to be queried (bank, bake, snapshot).
   QCommandLineOption convertOriginalOption{QStringLiteral("uninitialised")};
+  // THE MIDI IMPORT WITHOUT A DIALOG. File > Import MIDI needs a native file picker and then the optimization
+  // modal, so the import path had NO headless harness at all (docs/153 §153.11e item 6 said so in as many
+  // words) — and a user report (2026-11-03: after loading a PSF, importing a MIDI played nothing and the
+  // sequence screen showed the previous song) could not be reproduced or gated. This runs the same
+  // analyse → convert (recommended choices) → adopt sequence the modal's Import button runs, and leaves the
+  // session alive for `--mcp-port`/`--screenshot`/`--exit-after`. It is scheduled after `--new-song`'s own
+  // timer so the reported order (song loaded, then New Song, then import) is reproducible in one launch.
+  QCommandLineOption importMidiOption{QStringLiteral("uninitialised")};
   QCommandLineOption consolidateToOption{QStringLiteral("uninitialised")};
   QCommandLineOption nesNotesOption{QStringLiteral("uninitialised")};
   QCommandLineOption mcpPortOption{QStringLiteral("uninitialised")};

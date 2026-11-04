@@ -969,6 +969,69 @@ else()
   message(STATUS "gate_mcp_transport: skipped (Qt or the shell's source list is unavailable)")
 endif()
 
+# THE MIDI IMPORT'S ADOPTION GATE (docs/153 §153.11h). The user's 2026-11-03 report — a MIDI imported after a
+# PSF played nothing and the sequence screen showed the PSF again — is a SESSION-ADOPTION defect, so it needs
+# the real shell and a real sample bank, not a core test: the core importer had already produced the right
+# model (21 tracks, 1685 notes, the file's 58 markers) and only the Player and the views were wrong.
+#
+# It builds the REAL SHELL exactly as gate_mcp_transport does, for the same reason: the adoption reads and
+# writes MainWindow/Playback state, so a stub would measure nothing that ships. The fixture supplies the FF7
+# sample bank; without it the gate exits 3 (ctest SKIP), never a pass.
+find_package(Qt6 QUIET COMPONENTS Core Gui Widgets Svg PrintSupport)
+if(Qt6_FOUND AND TARGET akseq-qt AND DEFINED AKSEQ_UI_SOURCES_ABS)
+  add_executable(gate_midi_import gate_midi_import.cpp ${AKSEQ_UI_SOURCES_ABS})
+  # AUTOMOC is required for the same reason gate_mcp_transport needs it: the shell's Q_OBJECT classes only get
+  # their meta-object bodies if moc runs for THIS target (ui/CMakeLists.txt's AUTOMOC does not reach a sibling
+  # directory).
+  set_target_properties(gate_midi_import PROPERTIES AUTOMOC ON)
+  target_include_directories(gate_midi_import PRIVATE ${CMAKE_SOURCE_DIR}/ui)
+  target_link_libraries(gate_midi_import PRIVATE akseq_core Qt6::Core Qt6::Gui Qt6::Widgets)
+  if(AKSEQ_BUNDLED_FONT_FILES)
+    qt6_add_resources(gate_midi_import "akseq_bundled_fonts"
+      PREFIX "/fonts"
+      BASE "${AKSEQ_BUNDLED_FONT_DIR}"
+      FILES ${AKSEQ_BUNDLED_FONT_FILES})
+  endif()
+  if(TARGET Qt6::Svg)
+    target_link_libraries(gate_midi_import PRIVATE Qt6::Svg)
+    target_compile_definitions(gate_midi_import PRIVATE AKSEQ_HAS_QT_SVG=1)
+    if(AKSEQ_SVG_ICON_FILES)
+      qt6_add_resources(gate_midi_import "akseq_svg_icons"
+        PREFIX "/icons"
+        BASE "${AKSEQ_SVG_ICON_DIR}"
+        FILES ${AKSEQ_SVG_ICON_FILES})
+    endif()
+    if(EXISTS "${AKSEQ_SVG_BACKGROUND_FILES}")
+      qt6_add_resources(gate_midi_import "akseq_svg_background"
+        PREFIX "/background"
+        BASE "${CMAKE_SOURCE_DIR}/ui"
+        FILES ${AKSEQ_SVG_BACKGROUND_FILES})
+    endif()
+  endif()
+  if(TARGET Qt6::PrintSupport)
+    target_link_libraries(gate_midi_import PRIVATE Qt6::PrintSupport)
+    target_compile_definitions(gate_midi_import PRIVATE AKSEQ_HAS_PRINT_SUPPORT=1)
+  endif()
+  if(WIN32)
+    target_link_libraries(gate_midi_import PRIVATE ws2_32)
+  endif()
+  if(TARGET akseq_audio)
+    target_link_libraries(gate_midi_import PRIVATE akseq_audio)
+    target_compile_definitions(gate_midi_import PRIVATE AKSEQ_HAS_AUDIO=1)
+  endif()
+  if(MSVC)
+    target_compile_options(gate_midi_import PRIVATE /W4 /permissive- /utf-8)
+  else()
+    target_compile_options(gate_midi_import PRIVATE -Wall -Wextra -Wpedantic)
+  endif()
+  add_test(NAME gate_midi_import
+           COMMAND gate_midi_import "${AKSEQ_FIXTURE_DIR}/101 The Prelude.minipsf")
+  set_tests_properties(gate_midi_import PROPERTIES SKIP_RETURN_CODE 3)
+  akseq_deploy_qt_runtime(gate_midi_import)
+else()
+  message(STATUS "gate_midi_import: skipped (Qt or the shell's source list is unavailable)")
+endif()
+
 # Gate G2 (docs/04 4.2): decode -> re-encode must be byte-identical for every song. Needs the
 # user-supplied fixtures, so it exits 3 when they are absent and CTest reports SKIP. A skipped
 # gate is never a passing gate (docs/04 4.5).

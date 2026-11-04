@@ -5990,23 +5990,39 @@ void MainWindow::onImportMidi() {
   const bool ok = akseq::ui::importMidi(this, theme_, seq_, midiModel, flattened_,
                                         playback_.playbackTargetDriver(), libraryLabel,
                                         &importedVelocities, &midiReport, &midiApplied, &error);
-  if (ok) {
-    // The analysis/conversion lines and the per-policy lines are kept together: the modal showed the
-    // analysis, the conversion report says what happened, and `applied` says which choices were honoured.
-    projectPath_.clear();  // the session is no longer the file an .8ct was opened from
-    lastMidiImportReport_ = std::move(midiReport);
-    for (std::string& line : midiApplied) lastMidiImportReport_.push_back(std::move(line));
-    // Velocity is a SIDE TABLE for the Impulse Tracker target (docs/138 §4.6): it never appears inside the
-    // Sequence, so the import has to hand it to Playback, the lanes and undo or an IT import plays flat and
-    // exports with the wrong accents (audit finding).
-    if (!importedVelocities.empty()) {
-      velocities_ = std::make_shared<akseq::edit::NoteVelocities>(std::move(importedVelocities));
-    } else {
-      velocities_.reset();
-    }
+  // THE DIALOG BODY PUT THE CONVERTED SEQUENCE INTO `seq_` ON SUCCESS (io_dialogs.cpp: "into a LOCAL, then
+  // moved out on success only"). Everything after that — the report, the velocity table, the resets, the
+  // Player rebuild and the view refresh — is one shared body, so `--import-midi` exercises exactly what the
+  // menu does.
+  if (reportIoResult(this, statusBar(), ok, error, uiText("io.midi.import"))) {
+    adoptImportedMidi(std::move(importedVelocities), std::move(midiReport), std::move(midiApplied));
   }
-  if (!reportIoResult(this, statusBar(), ok, error, uiText("io.midi.import"))) return;
+}
 
+// THE ADOPTION STEP, ONE BODY (docs/153 §153.11h). `ui::importMidi` owns the dialog and the conversion; this
+// owns what the SESSION becomes once a model has been produced. Splitting them is what makes the import
+// reachable from a check at all: File > Import MIDI's file picker is a NATIVE dialog and its options are a
+// modal, so the only headless way in was a duplicated copy of this tail — and this tail is exactly where the
+// user's 2026-11-03 defect lived, which is how a shared-path bug ends up with an untested half.
+//
+// `seq_` must ALREADY hold the imported model: `onImportMidi` has it assigned by `ui::importMidi` on success,
+// and `importMidiForCheck` assigns it from the conversion result.
+void MainWindow::adoptImportedMidi(akseq::edit::NoteVelocities velocities,
+                                   std::vector<std::string> report,
+                                   std::vector<std::string> applied) {
+  // The analysis/conversion lines and the per-policy lines are kept together: the modal showed the analysis,
+  // the conversion report says what happened, and `applied` says which choices were honoured.
+  projectPath_.clear();  // the session is no longer the file an .8ct was opened from
+  lastMidiImportReport_ = std::move(report);
+  for (std::string& line : applied) lastMidiImportReport_.push_back(std::move(line));
+  // Velocity is a SIDE TABLE for the Impulse Tracker target (docs/138 §4.6): it never appears inside the
+  // Sequence, so the import has to hand it to Playback, the lanes and undo or an IT import plays flat and
+  // exports with the wrong accents (audit finding).
+  if (!velocities.empty()) {
+    velocities_ = std::make_shared<akseq::edit::NoteVelocities>(std::move(velocities));
+  } else {
+    velocities_.reset();
+  }
   // The song changed underneath every derived thing, and the shell owns those resets — the same list the
   // New Song path clears. `flattened_` is left alone: an import does not give us a source image to
   // preserve, and clearing it would make an export claim to preserve bytes that were never read.
@@ -6022,16 +6038,52 @@ void MainWindow::onImportMidi() {
   mutedMask_ = 0;
   soloMask_ = 0;
   playheadTick_ = 0;
-  std::string ignored;
-  // THE BANK SURVIVES A MODEL CHANGE, SO ITS NAME MUST TOO.
+  // THE BANK SURVIVES A MODEL CHANGE, SO ITS NAME MUST TOO (docs/153 §153.11h).
   //
-  // A no-override reload does NOT keep the replaced bank: `Playback::load` re-finds it from `flattened_`,
-  // which for an imported song is the FF7 host image, so the import's samples are lost and the transport
-  // falls back to "FF7 sample bank". Passing the current override back is the fix; "no override" and
-  // "same override" are not the same request.
-  const auto keepBank = playback_.bankWasOverridden() ? playback_.sharedBank()
-                                                      : std::shared_ptr<const akseq::play::AkaoBank>();
-  playback_.load(seq_, flattened_, 0.0, 0.0, &ignored, keepBank);
+  // A no-override reload does NOT keep the bank: `Playback::load` re-finds it from `flattened_`, and an
+  // imported MIDI has no image of its own. `flattened_` is either the PREVIOUS song's image (which can supply
+  // the FF7 bank) or EMPTY — the user's 2026-11-03 order was "PSF loaded for its samples, then New Song, then
+  // Import MIDI", and New Song clears `flattened_`, so the import's reload answered "no Akao bank in this
+  // image": silence, and the panes kept drawing the PSF's timeline. When the image cannot supply the bank,
+  // hand the SESSION's bank in explicitly, named for what it is. A replaced bank (NES/SNES import) is still
+  // carried through exactly as before.
+  std::shared_ptr<const akseq::play::AkaoBank> keepBank;
+  std::string keepBankLabel;
+  if (playback_.bankWasOverridden() || flattened_.empty() ||
+      !akseq::play::AkaoBank::find(flattened_).has_value()) {
+    keepBank = playback_.sharedBank();
+    keepBankLabel = playback_.bankName();
+  }
+  // A SESSION WITH NO SAMPLES AT ALL STILL GETS THE TARGET'S OWN BANK, the way every other import family
+  // resolves its host image (FF8/FF9/FFX/NDS: "beside the song, then the project's FF7 fixture set"). A brand
+  // new FF7 session has no bank and no image, and before this a MIDI imported into it was silent for ever -
+  // the same report as the user's, one step earlier. The model has already been converted for the FF7 target,
+  // so the FF7 sample bank is exactly what it must play through. Nothing is claimed about the image: only the
+  // bank is taken, and `flattened_` stays empty (the import has no source bytes of its own).
+  if (keepBank == nullptr && playback_.playbackTargetDriver() == "ff7") {
+    std::filesystem::path hostPsf = songFolder_.empty()
+                                        ? std::filesystem::path()
+                                        : (songFolder_ / "101 The Prelude.minipsf");
+    if (hostPsf.empty() || !std::filesystem::exists(hostPsf)) {
+      hostPsf = std::filesystem::path("FF7PSF/101 The Prelude.minipsf");
+    }
+    if (std::filesystem::exists(hostPsf)) {
+      if (auto hostChain = akseq::psf::loadChain(hostPsf); hostChain.ok()) {
+        if (auto hostFlat = akseq::psf::flatten(hostChain.value); hostFlat.ok()) {
+          if (auto found = akseq::play::AkaoBank::find(hostFlat.value.image)) {
+            keepBank = std::make_shared<const akseq::play::AkaoBank>(std::move(*found));
+            keepBankLabel = akseq::loc::tr("bank.name.ff7");
+            lastMidiImportReport_.push_back("samples: " + keepBankLabel + " from " +
+                                            akseq::ui::pathUtf8(hostPsf) +
+                                            " (the session had no bank of its own)");
+          }
+        }
+      }
+    }
+  }
+  std::string playError;
+  const bool loaded =
+      playback_.load(seq_, flattened_, 0.0, 0.0, &playError, keepBank, keepBankLabel);
   playback_.setNoteVelocities(velocities_);
   applyMixer();
   applyMuteSolo();
@@ -6041,6 +6093,71 @@ void MainWindow::onImportMidi() {
   playback_.setReverbSoloed(reverbSoloed_);
   refreshEditActions();
   refreshFromModel();
+  // THE IMPORT REPORT AND THE PLAYER MUST AGREE. The conversion report says the MIDI landed; a Play failed
+  // (usually "no Akao bank in this image" — a session with no samples) has to be said out loud, not left as a
+  // red audio line under a screen that looks imported. `refreshFromModel` shows the loaded-song summary, so
+  // this message is written after it.
+  if (!loaded) {
+    statusBar()->showMessage(uiText("status.playback.unavailable", {{"detail", playError}}), 8000);
+  }
+}
+
+// THE MIDI IMPORT AS A CHECK (`--import-midi`). Same two stages as the modal and the same adoption body; the
+// only difference is where the choices come from: the modal's RECOMMENDED preset instead of widgets.
+bool MainWindow::importMidiForCheck(const QString& path, std::vector<std::string>* report, QString* error) {
+  if (error != nullptr) error->clear();
+  if (report != nullptr) report->clear();
+  if (!hasSong()) {
+    if (error != nullptr) *error = QStringLiteral("no song is loaded: a MIDI import needs a session to target");
+    return false;
+  }
+  // docs/153 §153.7: a loaded SoundFont sound library is the catalog patch matching resolves against.
+  const akseq::config::InstrumentModel& midiModel =
+      sf2Library_ != nullptr ? sf2Library_->model : instrumentModel_;
+  const std::string targetDriver = playback_.playbackTargetDriver();
+  akseq::midi::MidiAnalysis analysis;
+  std::string failure;
+  if (!akseq::midi::analyzeMidiFile(songPathString(path), midiModel, targetDriver, analysis, &failure)) {
+    if (error != nullptr) *error = QString::fromStdString(failure.empty() ? "MIDI analysis failed" : failure);
+    return false;
+  }
+  akseq::midi::MidiImportOptions options;
+  options.targetDriverId = targetDriver;
+  // THE MODAL'S RECOMMENDED PRESET, in the choices that change the model without a capability gate: markers
+  // are KEPT (the user's report is literally about them) and the level law stays the ramp detector. The
+  // remaining Recommended differences are per detected family (pitch slides, sustain, aftertouch, legato,
+  // repeats, vibrato) and are not what this check measures.
+  options.choices.importMarkers = true;
+  akseq::midi::MidiImportResult imported;
+  if (!akseq::midi::importMidiFile(songPathString(path), midiModel, options, imported, &failure)) {
+    if (error != nullptr) *error = QString::fromStdString(failure.empty() ? "MIDI import failed" : failure);
+    return false;
+  }
+  seq_ = std::move(imported.sequence);
+  adoptImportedMidi(std::move(imported.velocities), std::move(imported.report),
+                    std::move(imported.applied));
+  if (report != nullptr) {
+    *report = lastMidiImportReport_;
+    // THE SESSION STATE, so a check asserts what the import LEFT PLAYING rather than only that it returned.
+    //
+    // `has_timeline`/`last_tick` are the PLAYER's unrolled timeline, `view_last_tick` is the MODEL's own last
+    // tick and `expanded` says whether the panes are being fed a timeline at all. A failed Player load used to
+    // leave the previous song's timeline in place — the panes then drew THAT song's events over this model,
+    // which is precisely the user's "the sequence screen looks like the prelude theme again" (docs/153
+    // §153.11h). They are reported rather than asserted here, so one check run tells the whole story.
+    report->push_back("state: driver=" + driverId_);
+    report->push_back("state: tracks=" + std::to_string(seq_.tracks.size()));
+    report->push_back("state: notes=" + std::to_string(seq_.noteCount));
+    report->push_back("state: bank=" + playback_.bankName());
+    report->push_back("state: bank_overridden=" + std::string(playback_.bankWasOverridden() ? "1" : "0"));
+    report->push_back("state: audio=" + playback_.status());
+    report->push_back("state: has_timeline=" + std::string(playback_.hasMusicTimeline() ? "1" : "0"));
+    report->push_back("state: last_tick=" + std::to_string(playback_.musicLastTick()));
+    report->push_back("state: view_last_tick=" + std::to_string(lastTick_));
+    report->push_back("state: expanded=" + std::string(hasExpandedSeq_ ? "1" : "0"));
+    report->push_back("state: expanded_tracks=" + std::to_string(expandedSeq_.tracks.size()));
+  }
+  return true;
 }
 
 void MainWindow::onImportSoundFont() {
@@ -9366,7 +9483,17 @@ void MainWindow::newSong(const QString& driverId, int trackCount) {
   applyOutputTarget(outputTargetForLoadedSong(driverId_));
 
   std::string ignored;
-  playback_.load(seq_, flattened_, 180.0, 10.0, &ignored);
+  // A NEW SONG HAS NO IMAGE, BUT IT DOES HAVE THE SESSION'S SAMPLES.
+  //
+  // `flattened_` was just cleared, deliberately, because a new model has no source bytes to preserve — but
+  // that also means a no-override load cannot find a bank, so the new song came up silent even when the
+  // session had just been playing a PSF. The user, 2026-11-03: "just using the FF7 driver when clicking new
+  // in a fresh session didn't actually load any samples." The comment above already stated the intent ("the
+  // bank stays whatever was parsed last"); this is the line that implements it, by handing the session's own
+  // bank in as the override. A cold session (no bank ever loaded) still has nothing to keep, and says so.
+  const auto sessionBank = playback_.sharedBank();
+  const std::string sessionBankName = playback_.bankName();
+  playback_.load(seq_, flattened_, 180.0, 10.0, &ignored, sessionBank, sessionBankName);
   applyMixer();
   applyMuteSolo();
   undo_.reset(seq_);
