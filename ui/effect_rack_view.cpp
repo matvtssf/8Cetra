@@ -1039,8 +1039,15 @@ class LaneCanvas : public QWidget {
   // ON/OFF EFFECTS (Slur, Legato, SampleOffset, Sustaining, PitchMod, Noise, Reverb): their lane points are the
   // full on/off commands, so they are selectable, draggable and deletable like typed nodes, but their left pane is
   // a diagram + one sentence rather than a form.
+  //
+  // THE SELECTION HAS TO GO THROUGH `isSwitchPage()`, not merely `isSwitchEffect()`. The REVERB page is a switch
+  // EFFECT that is deliberately NOT a switch PAGE (see `isSwitchPage`: it has its own chrome, and a click on it
+  // selects from `effectNodes_`, never from `selectedPoint_`). This helper used to set `selectedPoint_` anyway,
+  // so on a song whose only on/off effect is Reverb the self-test selected a point that the page's own delete
+  // path cannot see and reported "an on/off command is selectable and deletable" as a FAILURE - about a page
+  // where the mouse gesture works. The helper now claims only the pages whose gesture it actually drives.
   bool selectFirstSwitchPointForCheck() {
-    if (page_ != 2 || !akseq::edit::isSwitchEffect(kind_) || lanes_.empty()) return false;
+    if (page_ != 2 || !isSwitchPage() || lanes_.empty()) return false;
     for (int i = 0; i < static_cast<int>(lanes_.front().points.size()); ++i) {
       if (lanes_.front().points[static_cast<std::size_t>(i)].offset == 0xFFFFFFFFu) continue;
       selectedPoint_ = i;

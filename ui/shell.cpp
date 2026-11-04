@@ -26533,18 +26533,28 @@ std::vector<std::string> MainWindow::effectRackSelfTest() {
                     "the previous velocity");
     }
   }
-  // ---- ITEM 6: A BLANK HEADER BAR EXISTS ABOVE THE PAGES ------------------------------------------------
+  // ---- ITEM 6: THE HEADER BAR ABOVE THE PAGES CARRIES ITS CONTROLS ---------------------------------------
+  //
+  // THE ASSERTION USED TO BE "blank", and that was true when the bar was reserved for options that had not
+  // landed yet. The options landed: the AUTOMATION caption, the Snap-to-notes switch and the grid chooser. A
+  // check that demands an EMPTY bar then fails on a finished pane, which is the same failure as the stale rail
+  // table above - a self-test reporting a defect that the application does not have. It now asserts the bar
+  // exists, has height, and holds those three controls, so a bar that lost them fails and an empty bar fails.
   {
     QWidget* bar = rack_->headerBar();
     const bool present = bar != nullptr;
-    const bool blank = present && bar->findChildren<QWidget*>().isEmpty();
     const int barHeight = present ? bar->height() : 0;
-    std::snprintf(line, sizeof(line), "effect rack header: present=%d height=%d empty=%d",
-                  present ? 1 : 0, barHeight, blank ? 1 : 0);
+    const int captions = present ? static_cast<int>(bar->findChildren<QLabel*>().size()) : 0;
+    const int toggles = present ? static_cast<int>(bar->findChildren<QToolButton*>().size()) : 0;
+    const int combos = present ? static_cast<int>(bar->findChildren<QComboBox*>().size()) : 0;
+    const bool carriesControls = captions > 0 && toggles > 0 && combos > 0;
+    std::snprintf(line, sizeof(line),
+                  "effect rack header: present=%d height=%d captions=%d toggles=%d combos=%d",
+                  present ? 1 : 0, barHeight, captions, toggles, combos);
     out.push_back(line);
     out.push_back(std::string("effect rack header: ") +
-                  (present && barHeight > 0 && blank ? "PASS" : "FAIL") +
-                  ": a blank header bar sits above the pages (its options are a later round)");
+                  (present && barHeight > 0 && carriesControls ? "PASS" : "FAIL") +
+                  ": the bar above the pages exists and carries its caption, snap switch and grid chooser");
   }
   // ---- ITEMS 1/2/4: THE NODE GESTURES THROUGH THE SHIPPING HANDLER ---------------------------------------
   //
