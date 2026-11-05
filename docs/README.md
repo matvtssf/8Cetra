@@ -10,6 +10,12 @@
   audit (historical).
 - **[audits/07-fix-status.md](audits/07-fix-status.md)** — the 2026-10-17 audit's fix tracker (historical; every
   count there is that round's).
+- **[releases/0.8.5.md](releases/0.8.5.md)** — what v0.8.5 ships (2026-11-05), 50 commits since 0.8.4: MIDI
+  import 2.0 (analyse the file, offer the optimisations, use each driver's own vibrato/pitch-slide/loop
+  commands, per-source-track patches and inferred slur, SF2 as a sound library), the `.8CT` project file with
+  its optional `HUB0` hub chunk, the neutral hub's H2 adapters/planner/fidelity ledger, "One Open", the Score
+  view fixes, VU meters during a Song List preview, bundled fonts, and the import/editor defect rounds the
+  owner reported.
 - **[releases/0.8.4.md](releases/0.8.4.md)** — what v0.8.4 ships (2026-10-28): every Score page is exactly US
   Letter (a full-score system is drawn smaller inside the sheet, not put on 8.5 x 20 in paper), and the Print
   button bakes the score to a PDF and opens it in the system PDF viewer for preview and the Windows 11 print

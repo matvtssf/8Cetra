@@ -7,7 +7,14 @@ Long-form history lives in `docs/` and `docs/archive/`; the closed 2026-10-17 au
 `docs/audits/09-workspace-cleanup-audit-2026-10-25.md` §12. If a document disagrees with this file about what is
 current, this file wins; if it disagrees about a measurement, the measurement's own document wins.
 
-Snapshot: **2026-10-28** (`git log` is authoritative for the commit). **v0.8.1 is released** (tag `v0.8.1` =
+Snapshot: **2026-11-05** (`git log` is authoritative for the commit). **v0.8.5 is tagged** (tag `v0.8.5`;
+notes `docs/releases/0.8.5.md`; 50 commits since v0.8.4): **MIDI import 2.0** (analyse the file, offer the
+optimisations, use each driver's own vibrato/pitch-slide/loop commands, per-source-track patches and inferred
+slur, SF2 as a sound library; the reported silent-import and notes-cut-short defects fixed), the **`.8CT`
+project file v1** with its optional `HUB0` hub chunk, the **neutral hub's H2** adapters/planner/fidelity
+ledger, **"One Open"**, the **Score view** fixes, VU meters during a Song List preview, bundled fonts, and the
+editor defect rounds. The package and the GitHub-release assets for 0.8.5 are produced from the tag by
+`tools/publish_release.ps1`; docs/146 records that step's state. **v0.8.1 is released** (tag `v0.8.1` =
 `c404398`; notes `docs/releases/0.8.1.md`; artifacts in `dist/`; GitHub release published 2026-10-28 with the
 zip, its `.sha256` and `files.json`). It carries **125 commits since v0.8.0**: the bilingual EN/JA audit, the
 FF4 / Chrono Trigger / N-SPC / FF5 / FF6 sound-effect rounds, the Score tab, PlayStation disc images, and an
@@ -24,7 +31,8 @@ draws the whole score through one uniform content scale so every sheet is exactl
 score is a miniature page at `scale=0.553`, a 2-3 staff song at `1.000`), and the Print button bakes the sheets
 to a PDF and opens it in the system PDF viewer, whose preview and print path are the real ones;
 `--score-print-pdf` verifies every page is 612 x 792 pt (8.5 x 11 in). The 2026-10-17 audit-fix programme is
-**closed out**. The owner's instruction of 2026-10-25: **all feature rounds are closed — bug squashing only.**
+**closed out**. The owner's instruction of 2026-10-25: **all feature rounds are closed — bug squashing only**
+(the owner's 2026-11-03 orders for the MIDI import 2.0, `.8CT` and hub rounds superseded it for those rounds).
 
 **The update feed is the PUBLIC repository's latest release, and this repository is private (the owner's choice
 on 2026-10-28), so a shipped build's automatic check stays dormant** — the path is verified with

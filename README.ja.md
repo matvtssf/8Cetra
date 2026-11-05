@@ -16,10 +16,10 @@ AKAO/PSF (FF7–FF9)、スーパーファミコン AKAO (FF4–FF6)、そして 
 
 ## ダウンロード
 
-**8Cetra 0.8.0** (2026-10-25 リリース)。`8Cetra-0.8.0-win64.zip` を `dist/` (またはリリースページ) から
+**8Cetra 0.8.5** (2026-11-05 リリース)。`8Cetra-0.8.5-win64.zip` を `dist/` (またはリリースページ) から
 取得し、隣の `.sha256` で検証して解凍し、`8Cetra.exe` を実行してください。ポータブル版
 (インストーラなし)、署名なしのため Windows で SmartScreen の警告が 1 回表示されます。リリースノート:
-`docs/releases/0.8.0.md`、自動更新: ヘルプ ▸ Check for Updates (docs/146)。
+`docs/releases/0.8.5.md`、自動更新: ヘルプ ▸ Check for Updates (docs/146)。
 
 ## 動作するもの
 

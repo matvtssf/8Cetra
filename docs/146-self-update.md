@@ -206,6 +206,19 @@ script again printed `NOT ANONYMOUSLY VISIBLE`, so the in-app automatic check st
 put on a taller sheet) and the Print button bakes the sheets to a PDF and opens the system PDF viewer, which
 has the real preview and prints through the Windows 11 dialog.
 
+**Done for 0.8.5 (2026-11-05) — steps 1-3 ran; step 4 (the GitHub release) did NOT.** Step 1: `kPatch` 4→5
+in `core/include/akseq/version.h` (`kString`/`kDisplayString` 0.8.5, `kStage` empty) with
+`docs/releases/0.8.5.md` as the changelog. Step 2: this commit is on `origin/main` and tag `v0.8.5` points at
+it. Step 3: `tools/publish_release.ps1 -DryRun -NotesFile docs/releases/0.8.5.md` packaged the portable folder
+from this commit, wrote `release.json` + `files.json` into it, produced the versioned archive and verified that
+the packaged executable reports 0.8.5; the archive name and hash are recorded in the post-release commit.
+**Step 4 was not run: the publishing session had no `$env:GITHUB_TOKEN`, so there is no GitHub release for the
+tag yet.** To publish, with a token set, either create the release for the existing `v0.8.5` tag with
+`docs/releases/0.8.5.md` as its body and the zip, the zip's `.sha256` and `files.json` as its assets (the API
+accepts an existing tag; `tools/publish_release.ps1` refuses a tag it did not create), or bump `kPatch` to 0.8.6
+and run the script normally. Step 5 (making the repository public) remains deliberately not done, exactly as
+for 0.8.1-0.8.4.
+
 ## 9. Verification record — the first real end-to-end update (2026-10-25)
 
 The updater was proved on a real pair of builds, not just unit tests: **0.8.2 updated itself in place to 0.8.3**
