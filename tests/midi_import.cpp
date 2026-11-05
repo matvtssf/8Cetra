@@ -90,6 +90,14 @@ struct TrackBuilder {
     event.insert(event.end(), text.begin(), text.end());
     add(at, event);
   }
+  // A per-MTrk name (meta 0x03): the only human label a Format-1 part carries, and what the patch
+  // report names ("Strings 1", "Flute Alt", ...).
+  void trackName(std::uint32_t at, const std::string& text) {
+    std::vector<std::uint8_t> event = {0xFF, 0x03};
+    for (std::uint8_t b : vlq(static_cast<std::uint32_t>(text.size()))) event.push_back(b);
+    event.insert(event.end(), text.begin(), text.end());
+    add(at, event);
+  }
   void meter(std::uint32_t at, std::uint8_t numerator, std::uint8_t denominatorPow2) {
     add(at, {0xFF, 0x58, 0x04, numerator, denominatorPow2, 24, 8});
   }
@@ -165,6 +173,18 @@ int countEvents(const akseq::codec::akao::Track& track, std::uint8_t opcode,
   return n;
 }
 
+// How many events with this opcode exist across the whole imported sequence (the model has no channel
+// object: an opcode is per track, so a cross-track count is the whole-song answer).
+int countAcrossTracks(const akseq::codec::akao::Sequence& seq, std::uint8_t opcode) {
+  int n = 0;
+  for (const auto& track : seq.tracks) {
+    for (const auto& e : track.events) {
+      if (e.opcode == opcode) ++n;
+    }
+  }
+  return n;
+}
+
 struct Fixture {
   akseq::config::InstrumentNames names;
   akseq::config::InstrumentModel model;
@@ -211,6 +231,46 @@ bool runImport(const std::vector<std::uint8_t>& bytes, akseq::midi::MidiImportRe
   const bool ok = akseq::midi::importMidiFile(kTmp, fix.model, options, result, error);
   fs::remove(kTmp);
   return ok;
+}
+
+// The same, with a caller-built model (the GM-ambiguity test needs six instruments on one GM patch).
+bool runImportWithModel(const std::vector<std::uint8_t>& bytes,
+                        const akseq::config::InstrumentModel& model,
+                        akseq::midi::MidiImportResult& result, const std::string& target = "",
+                        std::string* error = nullptr) {
+  if (!writeBytes(kTmp, bytes)) return false;
+  akseq::midi::MidiImportOptions options;
+  options.targetDriverId = target;
+  const bool ok = akseq::midi::importMidiFile(kTmp, model, options, result, error);
+  fs::remove(kTmp);
+  return ok;
+}
+
+std::string reportText(const akseq::midi::MidiImportResult& result) {
+  std::string text;
+  for (const std::string& line : result.report) {
+    text += line;
+    text += '\n';
+  }
+  return text;
+}
+
+bool runImportWithOptions(const std::vector<std::uint8_t>& bytes,
+                          const akseq::config::InstrumentModel& model,
+                          const akseq::midi::MidiImportOptions& options,
+                          akseq::midi::MidiImportResult& result, std::string* error = nullptr) {
+  if (!writeBytes(kTmp, bytes)) return false;
+  const bool ok = akseq::midi::importMidiFile(kTmp, model, options, result, error);
+  fs::remove(kTmp);
+  return ok;
+}
+
+const akseq::codec::akao::Event* findNoteAt(const akseq::codec::akao::Track& track,
+                                            std::int32_t tick) {
+  for (const auto& event : track.events) {
+    if (event.category == akseq::codec::akao::Category::Note && event.tick == tick) return &event;
+  }
+  return nullptr;
 }
 
 // ---------------------------------------------------------------------------
@@ -776,6 +836,313 @@ void testControllerAssignmentPerChannel() {
             std::to_string(channelTracks[0]) + "/" + std::to_string(channelTracks[1]) + "/" +
             std::to_string(channelTracks[2]));
 }
+// THE CLOUD SMILES DEFECT AT MODEL LEVEL (docs/153 §153.11k): two single-patch source tracks share one
+// MIDI channel and alternate, exactly like the user's channel 0 (Flute Alt GM 73 / Trumpet GM 56 / Harp
+// GM 46). Each part must keep its own lane and the lane must carry exactly ONE program: before the fix
+// the second part's Program Change was fanned onto the first part's lane and re-voiced its later notes.
+void testSourceTrackPatchesAndLaneImmutability() {
+  using namespace akseq::codec::akao;
+  using namespace akseq::config;
+  // The FF7 catalogue's own numbers for these two GM patches: GM 73 = program 46 "flute", GM 56 =
+  // program 49 "trumpet". A caller-built model keeps this test independent of the shared Fixture (and of
+  // the other tests' expectation that GM 73 is UNKNOWN to it).
+  InstrumentModel model = modelFromBank(128, InstrumentNames{});
+  {
+    auto* flute = const_cast<Instrument*>(model.instrumentForProgram(46));
+    check(flute != nullptr, "source parts: the model has the FF7 flute row");
+    if (flute != nullptr) {
+      flute->name = "flute";
+      flute->generalMidiPatch = 73;
+      flute->generalMidiBank = 0;
+    }
+    auto* trumpet = const_cast<Instrument*>(model.instrumentForProgram(49));
+    check(trumpet != nullptr, "source parts: the model has the FF7 trumpet row");
+    if (trumpet != nullptr) {
+      trumpet->name = "trumpet";
+      trumpet->generalMidiPatch = 56;
+      trumpet->generalMidiBank = 0;
+    }
+  }
+  TrackBuilder a;
+  a.trackName(0, "Part A (flute)");
+  a.pc(0, 0, 73);
+  a.noteOn(0, 0, 60, 100);
+  a.noteOff(48, 0, 60);
+  a.noteOn(48, 0, 62, 100);
+  a.noteOff(96, 0, 62);
+  a.noteOn(96, 0, 64, 100);
+  a.noteOff(144, 0, 64);
+  a.noteOn(144, 0, 65, 100);
+  a.noteOff(192, 0, 65);
+  TrackBuilder b;
+  b.trackName(0, "Part B (trumpet)");
+  b.pc(0, 0, 56);
+  b.noteOn(192, 0, 67, 100);
+  b.noteOff(240, 0, 67);
+  b.noteOn(240, 0, 69, 100);
+  b.noteOff(288, 0, 69);
+  std::string err;
+  akseq::midi::MidiImportResult result;
+  check(runImportWithModel(assemble(1, 48, {finish(a), finish(b)}), model, result, "ff7", &err),
+        "source parts: the two-track one-channel file imports: " + err);
+  check(result.sequence.tracks.size() == 2,
+        "source parts: two parts on one MIDI channel keep two lanes, got " +
+            std::to_string(result.sequence.tracks.size()));
+
+  bool fluteLaneFound = false;
+  bool trumpetLaneFound = false;
+  bool laneWithTwoPrograms = false;
+  int lanesWithProgramChange = 0;
+  for (const Track& track : result.sequence.tracks) {
+    int pcs = 0;
+    int program = -1;
+    bool hasFluteKey = false;
+    bool hasTrumpetKey = false;
+    for (const Event& event : track.events) {
+      if (event.category == Category::Control && event.opcode == 0xA1) {
+        ++pcs;
+        if (program >= 0 && event.operand != program) laneWithTwoPrograms = true;
+        program = event.operand;
+      }
+      if (event.category == Category::Note) {
+        if (event.key == 60) hasFluteKey = true;
+        if (event.key == 67) hasTrumpetKey = true;
+      }
+    }
+    if (pcs > 0) ++lanesWithProgramChange;
+    if (hasFluteKey) {
+      fluteLaneFound = true;
+      check(program == 46, "source parts: the flute part's lane carries FF7 program 46 (its own GM 73), got " +
+                               std::to_string(program));
+      check(!hasTrumpetKey, "source parts: the flute lane does not also hold the trumpet's notes");
+    }
+    if (hasTrumpetKey) {
+      trumpetLaneFound = true;
+      check(program == 49, "source parts: the trumpet part's lane carries FF7 program 49 (its own GM 56), got " +
+                               std::to_string(program));
+      check(!hasFluteKey, "source parts: the trumpet lane does not also hold the flute's notes");
+    }
+  }
+  check(fluteLaneFound && trumpetLaneFound, "source parts: both parts' notes arrive");
+  check(lanesWithProgramChange == 2, "source parts: each lane gets its own Program Change, got " +
+                                         std::to_string(lanesWithProgramChange));
+  check(!laneWithTwoPrograms, "source parts: no lane carries two programs (the re-voicing defect)");
+  check(result.sequence.noteCount == 6, "source parts: all six notes are imported, got " +
+                                            std::to_string(result.sequence.noteCount));
+
+  const std::string report = reportText(result);
+  check(report.find("patch: source track 0 \"Part A (flute)\": GM 73 bank 0 -> FF7 program 46 \"flute\"") !=
+            std::string::npos,
+        "source parts: the report names the flute part, its GM pair and its FF7 program");
+  check(report.find("patch: source track 1 \"Part B (trumpet)\": GM 56 bank 0 -> FF7 program 49 \"trumpet\"") !=
+            std::string::npos,
+        "source parts: the report names the trumpet part, its GM pair and its FF7 program");
+  check(report.find("a used lane never changes program") != std::string::npos,
+        "source parts: the report states the lane immutability law");
+}
+
+// THE PATCH REPORT THE USER ASKED FOR (docs/153 §153.11k): GM 48 is claimed by six FF7 instruments (the
+// six string sounds, banks 0..5); the old line said "22 of 22 resolved" and named nothing. The report must
+// name the resolved program AND its instrument AND all six claimants.
+void testGmAmbiguityReportNamesCandidates() {
+  using namespace akseq::codec::akao;
+  using namespace akseq::config;
+  InstrumentModel model = modelFromBank(128, InstrumentNames{});
+  struct Row {
+    int program;
+    int bank;
+    const char* name;
+  };
+  const Row rows[] = {{42, 0, "strings"}, {60, 1, "gSTR"},     {62, 2, "Jstr"},
+                      {67, 3, "Jstr"},    {83, 4, "stringsN"}, {84, 5, "stringsF"}};
+  for (const Row& row : rows) {
+    auto* instrument = const_cast<Instrument*>(model.instrumentForProgram(row.program));
+    check(instrument != nullptr, "GM 48: the model has program " + std::to_string(row.program));
+    if (instrument == nullptr) continue;
+    instrument->generalMidiPatch = 48;
+    instrument->generalMidiBank = row.bank;
+    instrument->name = row.name;
+  }
+  TrackBuilder t;
+  t.trackName(0, "Strings 1");
+  t.pc(0, 7, 48);
+  t.noteOn(0, 7, 60, 100);
+  t.noteOff(96, 7, 60);
+  t.noteOn(96, 7, 64, 100);
+  t.noteOff(192, 7, 64);
+  std::string err;
+  akseq::midi::MidiImportResult result;
+  check(runImportWithModel(assemble(0, 48, {finish(t)}), model, result, "ff7", &err),
+        "GM 48: the strings file imports: " + err);
+  check(result.sequence.tracks.size() == 1, "GM 48: the two-note part is one lane, got " +
+                                                std::to_string(result.sequence.tracks.size()));
+  const Event* pc = findEvent(result.sequence.tracks[0], 0xA1, Category::Control);
+  check(pc != nullptr && pc->operand == 42,
+        "GM 48: bank 0 resolves to the first claimant, program 42 (got " +
+            std::to_string(pc != nullptr ? pc->operand : -1) + ")");
+
+  const std::string report = reportText(result);
+  check(report.find("patches: 1 program change(s) on 1 source track(s), 1 resolved") != std::string::npos,
+        "GM 48: the summary counts the change and the resolution");
+  check(report.find("patch: source track 0 \"Strings 1\": GM 48 bank 0 -> FF7 program 42 \"strings\"") !=
+            std::string::npos,
+        "GM 48: the per-track line names the source and the resolved FF7 instrument");
+  check(report.find("patch ambiguity: GM 48 bank 0 -> program 42 \"strings\"") != std::string::npos,
+        "GM 48: the ambiguity line names the resolution it made");
+  check(report.find("6 instruments claim GM 48") != std::string::npos,
+        "GM 48: the ambiguity line counts all six claimants");
+  check(report.find("60 gSTR (bank 1)") != std::string::npos &&
+            report.find("84 stringsF (bank 5)") != std::string::npos,
+        "GM 48: the ambiguity line names the other claimants and their banks");
+}
+
+// THE USER'S SLUR REQUEST AT MODEL LEVEL (docs/153 §153.11k): a monophonic legato part gets the driver's
+// 0xCC/0xCD pair around each run; the 1-tick rescue gaps are closed so the run is a real retune; a chord
+// and a held voice under a moving line are refused with the reason in the report; the choice Off writes
+// nothing.
+void testAutoSlurInference() {
+  using namespace akseq::codec::akao;
+  Fixture fix;
+  // A string-like part whose legato notes are written ONE model tick apart, which is exactly the shape
+  // the user's 72-TPQ file acquires at the model's 48 PPQN. The gap after tick 144 is a real rest.
+  TrackBuilder strings;
+  strings.trackName(0, "Strings");
+  strings.noteOn(0, 0, 60, 100);
+  strings.noteOff(47, 0, 60);
+  strings.noteOn(48, 0, 62, 100);
+  strings.noteOff(95, 0, 62);
+  strings.noteOn(96, 0, 64, 100);
+  strings.noteOff(144, 0, 64);
+  strings.noteOn(192, 0, 65, 100);
+  strings.noteOff(240, 0, 65);
+  strings.noteOn(240, 0, 67, 100);
+  strings.noteOff(288, 0, 67);
+  std::string err;
+  akseq::midi::MidiImportResult result;
+  check(runImport(assemble(0, 48, {finish(strings)}), result, "ff7", &err),
+        "auto-slur: the legato part imports: " + err);
+  check(result.sequence.tracks.size() == 1,
+        "auto-slur: one monophonic part stays one lane, got " +
+            std::to_string(result.sequence.tracks.size()));
+  const Track& lane = result.sequence.tracks[0];
+  check(countEvents(lane, 0xCC, Category::Control) == 2,
+        "auto-slur: two runs are framed by two SlurOn, got " +
+            std::to_string(countEvents(lane, 0xCC, Category::Control)));
+  check(countEvents(lane, 0xCD, Category::Control) == 2,
+        "auto-slur: and two SlurOff, got " + std::to_string(countEvents(lane, 0xCD, Category::Control)));
+  bool slurOnAt0 = false;
+  bool slurOnAt192 = false;
+  bool slurOffAt144 = false;
+  bool slurOffAt288 = false;
+  for (const Event& event : lane.events) {
+    if (event.category != Category::Control) continue;
+    if (event.opcode == 0xCC && event.tick == 0) slurOnAt0 = true;
+    if (event.opcode == 0xCC && event.tick == 192) slurOnAt192 = true;
+    if (event.opcode == 0xCD && event.tick == 144) slurOffAt144 = true;
+    if (event.opcode == 0xCD && event.tick == 288) slurOffAt288 = true;
+  }
+  check(slurOnAt0 && slurOnAt192, "auto-slur: each run's SlurOn sits on its first note's tick");
+  check(slurOffAt144 && slurOffAt288,
+        "auto-slur: each SlurOff sits at the run's LAST note end (the retune window, not its start)");
+  const Event* first = findNoteAt(lane, 0);
+  const Event* second = findNoteAt(lane, 48);
+  check(first != nullptr && first->duration == 48,
+        "auto-slur: the one-tick rescue gap is closed so the first note reaches the second's onset");
+  check(second != nullptr && second->duration == 48, "auto-slur: the second note is closed into the third");
+  const std::string report = reportText(result);
+  check(report.find("slur: wrote 2 run(s), 5 note(s) slurred") != std::string::npos,
+        "auto-slur: the report counts the runs and slurred notes");
+  check(report.find("closed 2 one-tick legato gap(s)") != std::string::npos,
+        "auto-slur: the report names the closed rescue gaps");
+
+  // A CHORD refuses the whole part: two notes on one tick are two voices, and one slur retunes one.
+  {
+    TrackBuilder chord;
+    chord.trackName(0, "Piano");
+    chord.noteOn(0, 0, 60, 100);
+    chord.noteOn(0, 0, 64, 100);
+    chord.noteOff(96, 0, 60);
+    chord.noteOff(96, 0, 64);
+    akseq::midi::MidiImportResult chordResult;
+    check(runImport(assemble(0, 48, {finish(chord)}), chordResult, "ff7", &err),
+          "auto-slur: the chord part imports: " + err);
+    check(countAcrossTracks(chordResult.sequence, 0xCC) == 0 &&
+              countAcrossTracks(chordResult.sequence, 0xCD) == 0,
+          "auto-slur: a chordal part gets no slur commands");
+    check(reportText(chordResult).find("refused - two notes start on tick 0") != std::string::npos,
+          "auto-slur: the chord refusal names the chord");
+  }
+
+  // A HELD VOICE UNDER A MOVING LINE is also refused: the first note is still sounding when the third
+  // starts, which one track cannot voice as a slur.
+  {
+    TrackBuilder held;
+    held.trackName(0, "Harp");
+    held.noteOn(0, 0, 60, 100);
+    held.noteOn(48, 0, 62, 100);
+    held.noteOn(96, 0, 64, 100);
+    held.noteOff(96, 0, 62);
+    held.noteOff(144, 0, 64);
+    held.noteOff(300, 0, 60);
+    akseq::midi::MidiImportResult heldResult;
+    check(runImport(assemble(0, 48, {finish(held)}), heldResult, "ff7", &err),
+          "auto-slur: the overlapping part imports: " + err);
+    check(countAcrossTracks(heldResult.sequence, 0xCC) == 0,
+          "auto-slur: an overlapping part gets no slur commands");
+    check(reportText(heldResult).find("still sounds when the note at tick") != std::string::npos,
+          "auto-slur: the overlap refusal says which held note blocks it");
+  }
+
+  // The choice Off writes no inferred slur, and says so in the applied lines.
+  {
+    akseq::midi::MidiImportOptions options;
+    options.targetDriverId = "ff7";
+    options.choices.autoSlur = akseq::midi::MidiAutoSlur::Off;
+    akseq::midi::MidiImportResult offResult;
+    check(runImportWithOptions(assemble(0, 48, {finish(strings)}), fix.model, options, offResult,
+                               &err),
+          "auto-slur: the Off choice imports: " + err);
+    check(countAcrossTracks(offResult.sequence, 0xCC) == 0,
+          "auto-slur: Off writes no inferred SlurOn");
+    bool saidOff = false;
+    for (const std::string& line : offResult.applied) {
+      if (line.find("slur: auto-inference off") != std::string::npos) saidOff = true;
+    }
+    check(saidOff, "auto-slur: the applied line says auto-inference is off");
+  }
+
+  // AN OVERLAPPING ONE-VOICE PART IS MERGED ONTO ONE LANE, and the merge leaves exactly ONE Program
+  // Change on that lane: two identical birth PCs read like the old double-PC defect even though the
+  // operands are the same. This is the Cloud Smiles strings case (two lanes before the merge).
+  {
+    TrackBuilder overlapping;
+    overlapping.trackName(0, "Strings merge");
+    overlapping.pc(0, 0, 40);  // GM 40 = the fixture's violin, program 1
+    overlapping.noteOn(0, 0, 60, 100);
+    overlapping.noteOn(50, 0, 62, 100);
+    overlapping.noteOff(60, 0, 60);
+    overlapping.noteOff(110, 0, 62);
+    overlapping.noteOn(110, 0, 64, 100);
+    overlapping.noteOff(160, 0, 64);
+    akseq::midi::MidiImportResult merged;
+    check(runImport(assemble(0, 48, {finish(overlapping)}), merged, "ff7", &err),
+          "auto-slur: the overlapping part imports: " + err);
+    check(merged.sequence.tracks.size() == 1,
+          "auto-slur: the legato-overlapping part is merged onto one lane, got " +
+              std::to_string(merged.sequence.tracks.size()));
+    const Track& mergedLane = merged.sequence.tracks[0];
+    check(countEvents(mergedLane, 0xA1, Category::Control) == 1,
+          "auto-slur: the merged lane keeps exactly one Program Change, got " +
+              std::to_string(countEvents(mergedLane, 0xA1, Category::Control)));
+    check(countEvents(mergedLane, 0xCC, Category::Control) == 1 &&
+              countEvents(mergedLane, 0xCD, Category::Control) == 1,
+          "auto-slur: the merged part's three legato notes become one slur run");
+    const Event* trimmed = findNoteAt(mergedLane, 0);
+    check(trimmed != nullptr && trimmed->duration == 50,
+          "auto-slur: the merge trims the overlap to the next onset");
+  }
+}
+
 void testOldApiShim() {
   Fixture fix;
   TrackBuilder t;
@@ -1583,6 +1950,9 @@ int main() {
     testPolyphonyAndStealing();
     testOverlappingNoteDurations();
     testControllerAssignmentPerChannel();
+    testSourceTrackPatchesAndLaneImmutability();
+    testGmAmbiguityReportNamesCandidates();
+    testAutoSlurInference();
     testOldApiShim();
     testChoicesWired();
     testVibratoMapping();

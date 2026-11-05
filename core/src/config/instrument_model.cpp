@@ -83,6 +83,81 @@ const Instrument* InstrumentModel::instrumentForGm(int bank, int patch) const no
   return nullptr;
 }
 
+GmClaimants InstrumentModel::claimantsForGm(int bank, int patch) const {
+  GmClaimants claims;
+  // OUT OF RANGE IS NOT A GM PATCH, so nothing claims it. -1 is this model's "not assigned" default and
+  // 128 the FF4 file's drum marker; matching those as raw integers would report every unassigned
+  // instrument as a claimant of "GM -1" (which is exactly why `instrumentForGm(0, -1)` answers program 0
+  // for a fresh model). The legacy lookup keeps that raw behaviour and is deliberately untouched; this
+  // diagnostics API answers only for a real 0..127 patch.
+  if (patch < 0 || patch > 127) return claims;
+
+  claims.resolved = instrumentForGm(bank, patch);
+  for (const Instrument& instrument : instruments) {
+    if (instrument.generalMidiPatch != patch) continue;
+    if (instrument.generalMidiBank == bank) {
+      claims.exact.push_back(&instrument);
+    } else {
+      claims.patchOnly.push_back(&instrument);
+    }
+  }
+  return claims;
+}
+
+std::string InstrumentModel::describeGmResolution(int bank, int patch) const {
+  const GmClaimants claims = claimantsForGm(bank, patch);
+
+  std::string out = "GM " + std::to_string(patch) + " bank " + std::to_string(bank) + " -> ";
+  if (claims.resolved == nullptr) {
+    out += "unresolved";
+  } else {
+    out += "program " + std::to_string(claims.resolved->program);
+    out += " \"";
+    // LABELS COME FROM `labelForProgram`, NOT `Instrument::name`, so an instrument the user has not named
+    // still reads as "Program N" instead of printing two quotes around nothing.
+    out += labelForProgram(claims.resolved->program);
+    out += '"';
+  }
+
+  const std::size_t count = claims.claimantCount();
+  if (count == 0) {
+    out += "; no instrument claims GM " + std::to_string(patch);
+    if (claims.resolved != nullptr) {
+      // The lookup's last resort reads a SAMPLE's GM fields (`instrumentForGm` step 4). Say so, otherwise
+      // the line would name a program and then deny that any instrument claims it.
+      out += " (resolved through a sample)";
+    }
+  } else {
+    out += "; " + std::to_string(count);
+    out += count == 1 ? " instrument claims GM " : " instruments claim GM ";
+    out += std::to_string(patch);
+    out += ": ";
+    bool first = true;
+    // EXACT TIER FIRST, then the other banks, model order inside each tier - so the FIRST claimant named is
+    // the one `instrumentForGm` returned (the exact tier's front), which a report reader can compare.
+    const auto appendTier = [&](const std::vector<const Instrument*>& tier) {
+      for (const Instrument* instrument : tier) {
+        if (!first) out += ", ";
+        first = false;
+        out += std::to_string(instrument->program);
+        out += ' ';
+        out += labelForProgram(instrument->program);
+        out += " (bank ";
+        out += std::to_string(instrument->generalMidiBank);
+        out += ')';
+      }
+    };
+    appendTier(claims.exact);
+    appendTier(claims.patchOnly);
+  }
+
+  if (claims.exactTierAmbiguous()) {
+    out += "; ambiguous exact tier: " + std::to_string(claims.exact.size()) + " instruments claim GM " +
+           std::to_string(patch) + " bank " + std::to_string(bank);
+  }
+  return out;
+}
+
 // THE DRUM NOTE, AND WHY IT IS NOT A PROGRAM.
 //
 // A kit piece is named by a PERCUSSION NOTE, not by a program: General MIDI keys channel 10's kit by

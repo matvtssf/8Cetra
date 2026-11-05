@@ -463,8 +463,10 @@ WIRED AND TESTED (choice-gated, every loss named in the conversion report or the
 NOT CONVERTED, and named in the report rather than silently dropped: GM2 NRPN envelope/LFO values (the analysis
 reports them; no conversion path yet), tremolo and pan LFO (MIDI has no reliable encoding — the analysis detects
 what it can, the modal does not offer a family the converter cannot honour), portamento, the voice-leading
-track-layout planner (built and unit-tested, but conversion still uses the greedy per-channel allocator),
-per-channel overrides, and MIDI-import preference persistence (not implemented). **Update 2026-11-03:** meter /
+track-layout planner (built and unit-tested; since 2026-11-04 §153.11k the conversion walk enforces the planner's
+two laws inline — program-immutable lanes and lanes split by (channel, source track) — but the planner function
+itself is still not called by the walk), per-channel overrides, and MIDI-import preference persistence (not
+implemented). **Update 2026-11-03:** meter /
 time-signature changes are no longer dropped — the import writes the model's `0xFD TimeSignature` events
 ({ticks/beat, beats/measure}; 4/4 → {48,4}, 6/8 → {24,6}, ctest `midi_import`; docs/156 increment 1). SF2 PCM
 playback through the AKAO sample bank is not wired;
@@ -677,3 +679,142 @@ after an IMPORT, because the MCP trace intent (`mcpTraceRequested_`) is re-appli
 the seam's `akseq_load_song` but not when the Player is rebuilt by an import. The snapshot answers this
 question without the trace, so the verification above does not depend on it; the trace gap is recorded here for
 whichever round next touches the seam.
+
+### 153.11k Cloud Smiles: per-source-track patches, program-immutable lanes, and inferring the slur
+
+**The report (2026-11-04, user).** After importing `I:\music work\psf\ff7\ff7ac_cloudsmiles.mid`: *"patches don't
+match their configured FF7 driver patches, notes 'desync'"*; then, following up: *"The strings / brass / winds
+should all be using Slur, but the piano has chords and slurring wouldn't work for it so it should be split up..
+and then the harp has overlapping notes but should not be slurred as well.. it will be hard for our converter to
+know when to and when not to use slur."* The file is SMF format 1, 21 MTrks (track 0 conductor), 72 TPQ, 1685
+notes, 15 MIDI channels; several single-patch source tracks share one channel and alternate (channel 0 carries
+Flute Alt GM 73, Trumpet GM 56 and Harp GM 46).
+
+**What was measured before this round** (kept here because every fix below was aimed by it): timing was already
+tick-exact (1382/1382 distinct onsets at ±0, durations ±2, one never-closed note); the tempo map was faithful; the
+303 repeated notes were the repeat folder's counted loops. The real defects were (1) `InstrumentModel::instrumentForGm`
+is first-match-wins over a catalogue where six FF7 instruments claim GM 48, and the report line `patches: 22 of 22
+resolved` named nothing; (2) the converter resolved bank/program on the MIDI CHANNEL, so one part's Program Change
+was fanned onto every model track the channel owned and re-voiced another part's notes — imported tracks 21-24
+each carried two ProgramChange events with a flip at model tick 16512 (the trumpet part's late bank-1 change); (3)
+the greedy per-channel allocator fragmented the alternating parts into 35 lanes, many of 1-5 notes; (4) no slur was
+ever inferred from the notes.
+
+**Fix 1 — the patch report now names every resolution.** `InstrumentModel::claimantsForGm` / `describeGmResolution`
+(core/src/config/instrument_model.cpp) expose the exact-tier and same-patch claimant sets beside the unchanged
+`instrumentForGm`. The import report prints one line per source track's Program Change: *which part* (the MTrk name
+is now parsed and carried), its `GM patch` and `bank`, the FF7 program it resolved to, and the instrument's name;
+a late change is annotated `(after the part's last note at tick N: re-voiced nothing)`; and a patch claimed by
+several instruments gets one named ambiguity line. Measured report on the user's file (headless `--import-midi`):
+
+| source track | GM | bank | FF7 program |
+|---|---|---|---|
+| 1 Flute Alt, 2 Flute | 73 | 0 | 46 flute |
+| 3 Oboe | 68 | 0 | 31 oboe2 |
+| 4 Clarinet | 71 | 0 | 48 clarinet |
+| 5 Bassoon | 70 | 0 | 32 bassoon |
+| 6 Horn 1, 7 Horn 2 | 60 | 0 | 34 horn |
+| 8 Trumpet | 56 | 0 | 49 trumpet; later GM 0 bank 1 -> 52 piano (after its last note, no notes re-voiced) |
+| 9 Trombone | 57 | 0 | 33 trombone |
+| 10 Tuba | 58 | 0 | 35 tuba |
+| 11-15 Strings 1-5 | 48 | 0 | 42 strings |
+| 16 Piano | 0 | 0 | 52 piano |
+| 17 Bass Piano | 1 | 0 | 40 lpiano |
+| 18 Chorused ePiano | 4 | 0 | 18 epiano |
+| 19 Harp | 46 | 0 | 47 harp |
+| 20 Acoustic Bass | 32 | 0 | 56 Abass |
+
+and the named ambiguity: `patch ambiguity: GM 48 bank 0 -> program 42 "strings"; 6 instruments claim GM 48: 42
+strings (bank 0), 60 gSTR (bank 1), 62 Jstr (bank 2), 67 Jstr (bank 3), 83 stringsN (bank 4), 84 stringsF (bank 5)`.
+The file selects bank 0 on all five string parts, so program 42 is the correct GM resolution; the other five FF7
+string sounds are reachable only through a bank select the file does not send, and the report says so instead of
+silently picking the first claimant.
+
+**Manifest preference — can the user's edited preference be honoured?** Checked, and the answer is **no, not
+today**. The FF7 target catalogue is `instruments/ff7.instruments.json` resolved by `config::instrumentCatalogPath`;
+the user-editable overlay is its sibling `instruments/ff7.manifest` (writeManifest/parseManifest key=value format),
+loaded after the JSON. That format can express per-record name/source/kind/gm/bank/note/samples/region/drum fields
+and nothing about priority or preference; the lookup stays first-exact-match in program order. The only file channel
+that can change a resolution is therefore editing the catalogue's own `gm`/`bank` data, which rewrites the FF7
+target set for every song — a catalogue edit, not a per-song preference. A minimal honest preference rule would be
+one additive manifest key family (e.g. `prefer.<patch>=<program>`) plus a resolution helper that consults it; the
+`--import-midi` modal's target pick remains the per-song answer today.
+
+**Fix 2 — patches and lanes are per SOURCE TRACK, and a lane never changes program.** `detail::RawEvent` now carries
+`sourceTrack` and `ParsedFile` carries the MTrk names; `ChannelState` keeps one `SourceTrackState` per part (its own
+CC 0/32 and Program Change state). A note is voiced by ITS OWN part's patch, not the channel's last one, and the
+Program Change is no longer fanned onto other lanes — each lane gets its program ONCE at birth. Lane pools are per
+`(channel, source track, program)`: two parts that share a channel never share a lane, and a used lane whose program
+differs is not a candidate at all (the same law `midi_track_layout.h` now states and tests; the planner remains the
+unit-tested specification, the converter enforces the two laws inline because its walk builds the events). Measured:
+**29 lanes for 20 parts**, every lane exactly one ProgramChange (no lane with two different programs), 0 program
+changes forced a new lane on this file (each part is one patch).
+
+**Fix 3 — the user's Slur request: infer it from the notes, refuse chords and overlaps.** A MIDI file has no slur
+state, so the new planner `midi_slur.h`/`midi_slur.cpp` judges each source track: a track is ELIGIBLE only when it
+is one sounding voice (no two notes on one tick, no note older than the immediate predecessor still sounding), and
+within it a maximal run of touching/overlapping notes becomes a slur. The refusal is whole-track and named in the
+report. On the user's file: **16 eligible parts (15 slurred, 1 with no run), 4 refused** — Piano (695 notes; 529
+same-tick notes, chords up to 5), Bass Piano, Chorused ePiano (one 1-tick grace-note chord each) and Harp (held
+voice under a moving line, up to 4 sounding). The slur emission itself is conservative: `0xCC` at the run's first
+note tick, `0xCD` at the run's LAST note end (the player's own condition, player.cpp:1328-1358/1483-1498, and what
+the repo's slur fixture writes); one-tick rescue gaps are CLOSED so the armed slur is a real retune rather than just
+the driver's two-tick-cut suppression. A new `MidiImportChoices::autoSlur` (`Auto` default, `Off`) gates it, and a
+channel that carries its own CC 68 legato is left to the existing CC 68 mapping (the file's own slur state wins).
+
+Two supporting passes were needed for a real slur: (a) an eligible part written with small LEGATO OVERLAPS (measured:
+every string/brass/wind part overlaps itself somewhere, up to 23 model ticks) would otherwise be polyphony-split
+across lanes and no lane could carry a run, so the parts the planner certifies as one voice are MERGED onto one lane
+each and each note is trimmed to its successor's onset — exactly what a slur's retune does; (b) the 72→48 rescale
+leaves notes 1 tick apart rather than touching, so `maxGapTicks = 1` plus closing that gap. Measured end state:
+**11 parts merged (11 lanes freed), 259 legato overlaps trimmed, 302 one-tick gaps closed, 74 slur runs covering
+786 notes on 15 lanes**; Piano/Harp/ePiano/Bass Piano carry ZERO slur commands.
+
+**Verification.** `build-ui` full ctest **213/213 passed**; the touched suites: `midi_import` **174 checks**
+(new `testSourceTrackPatchesAndLaneImmutability`, `testGmAmbiguityReportNamesCandidates`, `testAutoSlurInference`,
+including the one-voice-merge pin that a merged lane keeps exactly ONE Program Change),
+`midi_track_layout` **72 checks** (program immutability + (channel, source-track) lanes + a KeepCurrentAllocation
+regression pin), `midi_slur` **92 checks**, `instrument_model` **466 checks**. An independent verification round
+re-derived everything outside the project code: an SMF parse gives the same 21 MTrks / 1685 note-ons / 22 Program
+Changes; the model dumped through the app's own MCP has **29 tracks, 1685 notes, 0 overlapping note pairs, 0
+zero-length notes**, and the sorted `(tick, key)` onset multiset is **exactly equal to the file's (1685 vs 1685, 0
+missing / 0 extra)** — only 561 durations differ, which are exactly the slur pass's 259 legato trims + 302 closed
+one-tick gaps; the model carries **74 SlurOn + 74 SlurOff on 15 tracks**, every SlurOn on a note onset and every
+SlurOff at that run's last note end, and **zero slur opcodes on any refused part**; the old double-ProgramChange
+lane (two PCs, flip at model tick 16512) is gone — no ProgramChange exists at that tick, and each merged lane now
+keeps one PC after the merge pass de-duplicates the identical birth changes. The modal screenshot (real file)
+saved at 925x919 logical with `wanted 925x854, got 925x919` (no `CLIPPED` line), all cards laid out, the new
+`Slur` row enabled with its explanation, and each disabled row carrying its own reason (`no sustain events`, `no
+aftertouch`, `no CC 68 legato`, `no CC 1 modulation`, `no pitch-bend slides`; the vibrato-delay row now inherits
+the vibrato row's reason). Headless repro (from the repository root; QUOTE the path — Start-Process splits at
+spaces):
+
+```powershell
+$env:AKSEQ_SETTINGS_FILE = "$pwd\scratch\repro-settings.txt"
+build-ui\ui\akseq-qt.exe --new-song ff7:16 --import-midi "I:\music work\psf\ff7\ff7ac_cloudsmiles.mid" --exit-after 9000
+# expected: patches 22/22 on 20 source tracks with every line naming its part/program/instrument; the GM 48
+# ambiguity line; track layout 20 parts / 29 lanes + the 24-track ceiling callout; slur 74 runs / 786 notes,
+# 4 parts refused with reasons; state: tracks=29, notes=1685
+$env:AKSEQ_MIDI_GEO = "1"
+build-ui\ui\akseq-qt.exe --shot-dialog midiimport:scratch/cloudsmiles.mid --shot-dialog-dir shots --exit-after 9000
+# row-state dump + shots\midiimport-cloudsmiles.mid.png (checked by eye; wanted/got says not clipped)
+```
+
+**Drum routing / MIDI channel 16.** The file has NO note on MIDI channel 10, so nothing is routed as drums; its
+695-note part is on MIDI channel 16 with GM 0 (piano) and is melodic. The report now says exactly that
+(`drum routing: no note is on MIDI channel 10 ... (MIDI channel 16 carries 695 melodic note(s))`). Channel-10-only
+drum routing is unchanged; treating channel 16 as drums would need a user decision and is not done here.
+
+**Not changed, and named.** The imported model uses **29 tracks against the FF7 target's 24-track format
+ceiling**; the FF7 Player's OneToOne clamp means the last 5 lanes do not sound on play until the export/consolidate
+step merges them. The old import was over the budget too (35 lanes) and said nothing; this round prints the honest
+line (`track layout: 29 lane(s) exceed the ff7 target's 24-track format ceiling; 5 lane(s) will not sound on play
+until the export/consolidate step merges them`) and makes no silent cross-part merge — the user's request here was
+that each source part keep its own lane. The planner itself is still not the conversion walk's allocator — the
+converter enforces the planner's two laws inline; wiring the planner in remains a possible follow-up. `Bass
+Piano`/`Chorused ePiano` are refused by the one-tick grace-note chord rule; dropping model spans ≤ 1 tick before the
+slur pass would slur them too, and that is a law decision (two notes on one tick are a chord), not a tuning knob,
+so it is reported rather than special-cased. The post-import track list can still label some lanes with the default
+program-0 sample name until playback replays the lanes' Program Changes; that is the track-list label path, not the
+imported patch data (the dumped model carries the right declared programs).
+

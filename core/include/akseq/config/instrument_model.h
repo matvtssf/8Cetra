@@ -139,6 +139,65 @@ struct Instrument {
 // and an instrument with no map is genuinely "no defaults", not "ask again".
 [[nodiscard]] InstrumentEffectValues effectValuesForNote(const Instrument& instrument, int key) noexcept;
 
+// ---------------------------------------------------------------------------
+// WHO CLAIMS A GM PATCH, AND WHY "RESOLVED" IS NOT THE WHOLE ANSWER
+// ---------------------------------------------------------------------------
+//
+// WHY THIS EXISTS. `instrumentForGm` answers with ONE instrument and says nothing about the others, so the
+// MIDI import report printed "patches: 22 of 22 resolved" - a line that names neither the program a patch
+// went to nor the other instruments that claimed it. MEASURED in this tree: instruments/ff7.instruments.json
+// maps the FF7 string family onto SIX instruments all carrying GENERAL MIDI PATCH 48, one per bank - program
+// 42 "strings" on bank 0, 60 "gSTR" on bank 1, 62 "Jstr" on bank 2, 67 "Jstr" on bank 3, 83 "stringsN" on
+// bank 4, 84 "stringsF" on bank 5. A MIDI file whose string tracks carry no bank select uses bank 0, so the
+// first exact match (program 42) answered every one of them and the report named none of that.
+//
+// WHAT THE LOOKUP ACTUALLY DOES, UNCHANGED: `instrumentForGm` scans in MODEL order (which is program order
+// for a model built by `modelFromBank`) and returns the first instrument with the exact (bank, patch); for a
+// non-zero bank it then falls back to the first bank-0 claimant, then to the first claimant on ANY bank, then
+// to a sample's GM fields. Two different ambiguities follow from that, and a caller must not conflate them:
+//
+//   * `exactTierAmbiguous()` - two or more instruments claim this very (bank, patch). The lookup silently
+//     returned one of them in model order. That is a catalogue problem, not a property of the input file,
+//     and it is the only case in which "resolved" is a coin flip.
+//   * `patchAmbiguous()` - more than one instrument claims the patch somewhere. This is the normal shape of
+//     a target catalogue that maps one GM family into several banks ON PURPOSE (the six strings above), and
+//     it is TRUE for the measured case while the bank-0 exact tier is NOT ambiguous: the file asked for the
+//     one FF7 string sound GM bank 0 answers to, and the other five are reachable only through a bank select.
+//
+// READ-ONLY, AND BESIDE `instrumentForGm` RATHER THAN INSTEAD OF IT: existing UI and tests depend on the
+// first-match rule, so this exposes the claim set for a report to NAME (and for a future explicit preference
+// rule to consult) without changing what the lookup returns.
+//
+// NUMBERS ARE THE STORED 0-BASED VALUES (`Instrument::generalMidiPatch` / `Instrument::generalMidiBank`),
+// the same ones the lookup takes. A value outside 0..127 is NOT a GM patch and has no claimants here: -1 is
+// this model's "not assigned" default (see `Sample`/`Instrument`) and 128 is the FF4 file's drum marker,
+// which the name-matching comment above already treats as UNKNOWN rather than as a patch. The legacy
+// `instrumentForGm` keeps matching raw stored integers and is deliberately not changed.
+struct GmClaimants {
+  // Instruments whose own (generalMidiBank, generalMidiPatch) is exactly (bank, patch), in model order.
+  // `instrumentForGm` returns the first of these; a second entry is a resolution the catalogue left
+  // undecided.
+  std::vector<const Instrument*> exact;
+  // Instruments that claim `patch` on another bank, in model order. They are what makes the patch ambiguous
+  // as a NAME ("which string sound did the file mean?") without being candidates for the exact lookup.
+  std::vector<const Instrument*> patchOnly;
+  // What the lookup returns for (bank, patch), or nullptr. `instrumentForGm`'s own answer, so a caller can
+  // quote the program the import actually wrote without duplicating the search rule.
+  const Instrument* resolved = nullptr;
+
+  // Every instrument that claims the patch, at any bank. A diagnostic COUNT, not a resolution: this is the
+  // number a report prints beside the chosen program.
+  [[nodiscard]] std::size_t claimantCount() const noexcept { return exact.size() + patchOnly.size(); }
+
+  // More than one instrument claims this exact (bank, patch): the lookup's answer is model order, not an
+  // answer the catalogue decided. A report must not present it as decided.
+  [[nodiscard]] bool exactTierAmbiguous() const noexcept { return exact.size() > 1; }
+
+  // More than one instrument claims this patch at any bank: the patch numbers a GM family the catalogue
+  // spread across banks, so the resolved program is one of several possible sounds.
+  [[nodiscard]] bool patchAmbiguous() const noexcept { return claimantCount() > 1; }
+};
+
 struct InstrumentModel {
   std::vector<Sample> samples;
   std::vector<Instrument> instruments;
@@ -152,6 +211,27 @@ struct InstrumentModel {
   // Look up instrument / sample by GM bank and patch number
   [[nodiscard]] const Instrument* instrumentForGm(int bank, int patch) const noexcept;
   [[nodiscard]] const Sample* sampleForGm(int bank, int patch) const noexcept;
+
+  // EVERY instrument that claims a GM (bank, patch), plus the instrument the lookup resolved, split by
+  // claim tier. READ-ONLY and beside `instrumentForGm`; it never changes the first-match answer. See
+  // `GmClaimants` above for what the two ambiguity flags mean and why the FF7 catalogue's six GM 48
+  // claimants are the motivating case.
+  [[nodiscard]] GmClaimants claimantsForGm(int bank, int patch) const;
+
+  // ONE deterministic English line for the MIDI import report. English diagnostics, NOT localized UI copy -
+  // the same rule `InstrumentMatch::reason` follows. Shape, for the measured six-GM48-claimants catalogue:
+  //
+  //   GM 48 bank 0 -> program 42 "strings"; 6 instruments claim GM 48: 42 strings (bank 0), 60 gSTR
+  //   (bank 1), 62 Jstr (bank 2), 67 Jstr (bank 3), 83 stringsN (bank 4), 84 stringsF (bank 5)
+  //
+  // When the exact tier itself is ambiguous, `; ambiguous exact tier: <n> instruments claim GM <patch> bank
+  // <bank>` is appended. `unresolved` replaces the program when nothing matches; `; no instrument claims GM
+  // <patch>` is appended when the claimant set is empty, with ` (resolved through a sample)` when the legacy
+  // sample fallback found the answer - so the line never names an instrument the claimant list omitted. The
+  // labels are `labelForProgram`, so a program with no name still reads. Deterministic: same model and
+  // inputs produce the same bytes - no locale, no floating point, claimants in model order with the exact
+  // tier first (asserted in tests/instrument_model.cpp).
+  [[nodiscard]] std::string describeGmResolution(int bank, int patch) const;
 
   // The name to show for a program: the instrument's own name, or a stable fallback built from the
   // program number. NEVER a sample name - that was the conflation this file exists to undo.

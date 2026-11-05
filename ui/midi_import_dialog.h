@@ -101,6 +101,9 @@ class MidiImportDialog : public QDialog {
   QComboBox* sustain_ = nullptr;
   QComboBox* aftertouch_ = nullptr;
   QComboBox* legato_ = nullptr;
+  // AUTO-SLUR (docs/153 §153.11k): the user's strings/brass/winds inference. Its own row because it is
+  // not CC 68 legato - the file carries no legato state at all and the converter infers it from the notes.
+  QComboBox* autoSlur_ = nullptr;
   bool sustainDetected_ = false;
   bool sustainNativeAvailable_ = false;
   bool aftertouchDetected_ = false;

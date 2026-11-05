@@ -37,6 +37,13 @@ struct RawEvent {
   std::uint8_t ch = 0;
   std::uint8_t a = 0;  // key / cc number / patch / bend LSB / pressure value
   std::uint8_t b = 0;  // velocity / cc value / bend MSB / poly-pressure value
+  // WHICH MTrk THIS EVENT CAME FROM (0-based, in file order). A Format-1 file is a set of source
+  // tracks, and a track is normally ONE instrument's part: several of them may share one MIDI channel
+  // and alternate in time (the user's Cloud Smiles file has Flute Alt, Trumpet and Harp all on
+  // channel 0). The channel's own state cannot say which part a note belongs to, but the source track
+  // can - the converter resolves each part's Program Change inside its own track and keeps the part on
+  // its own lane(s). Default 0 keeps every single-track caller honest.
+  int sourceTrack = 0;
 };
 
 struct TempoChange {
@@ -95,6 +102,10 @@ struct ParsedFile {
   std::vector<MidiMetaText> texts;
   std::vector<SysexEvent> sysex;
   std::string songName;  // first track-name (0x03) meta event, empty when absent
+  // EACH MTrk'S OWN NAME (0x03), indexed by `RawEvent::sourceTrack`. The names are the only human
+  // label a multi-track file gives its parts ("Flute Alt", "Strings 3", "Piano"), and the patch
+  // report names each source track by them instead of by a bare index.
+  std::vector<std::string> trackNames;
 
   // Counts of the meta events the model has no direct representation for. The analysis reports these
   // rather than pretending they were carried.

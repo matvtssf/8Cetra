@@ -9,17 +9,24 @@
 #include "akseq/midi/midi_modulation.h"
 #include "akseq/midi/midi_pitch.h"
 #include "akseq/midi/midi_repeats.h"
+#include "akseq/midi/midi_slur.h"
 
 #include "midi_structure.h"
 
 #include "midi_smf.h"
 
 #include <algorithm>
+#include <cctype>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <fstream>
+#include <iterator>
 #include <map>
+#include <set>
 #include <sstream>
+#include <utility>
 
 namespace akseq::midi {
 namespace {
@@ -150,6 +157,8 @@ bool parseSmf(const std::vector<std::uint8_t>& data, ParsedFile& out, std::strin
       continue;
     }
     ++tracksFound;
+    const int sourceTrack = static_cast<int>(tracksFound) - 1;
+    if (out.trackNames.size() < tracksFound) out.trackNames.resize(tracksFound);
 
     std::uint32_t currentTick = 0;
     std::uint8_t runningStatus = 0;
@@ -192,8 +201,15 @@ bool parseSmf(const std::vector<std::uint8_t>& data, ParsedFile& out, std::strin
           tempo.usPerBeat = (static_cast<std::uint32_t>(data[pos]) << 16) |
                             (static_cast<std::uint32_t>(data[pos + 1]) << 8) | data[pos + 2];
           if (tempo.usPerBeat > 0) out.tempos.push_back(tempo);
-        } else if (metaType == 0x03 && out.songName.empty() && metaLen > 0) {
-          out.songName.assign(reinterpret_cast<const char*>(data.data() + pos), metaLen);
+        } else if (metaType == 0x03 && metaLen > 0) {
+          // THE TRACK NAME, kept per source track: it is the only human label a multi-track file gives
+          // its parts, and the MIDI import's patch report uses it. The FIRST name is also the song name,
+          // which is what the shell shows (unchanged).
+          const std::string name(reinterpret_cast<const char*>(data.data() + pos), metaLen);
+          if (out.songName.empty()) out.songName = name;
+          if (out.trackNames[static_cast<std::size_t>(sourceTrack)].empty()) {
+            out.trackNames[static_cast<std::size_t>(sourceTrack)] = name;
+          }
         } else if (metaType == 0x2F) {
           pos = trackEnd;
           break;
@@ -271,6 +287,7 @@ bool parseSmf(const std::vector<std::uint8_t>& data, ParsedFile& out, std::strin
       ev.ch = ch;
       ev.a = data[pos];
       ev.b = dataBytes > 1 ? data[pos + 1] : 0;
+      ev.sourceTrack = sourceTrack;
       pos += static_cast<std::size_t>(dataBytes);
 
       if (type == 0x80) {
@@ -491,6 +508,36 @@ struct SoundingNote {
   bool sustained = false;
 };
 
+// ONE PROGRAM CHANGE AS ITS OWN SOURCE TRACK MEANT IT (docs/153 §153.11k). The old report said
+// "patches: 22 of 22 resolved" and named nothing, which is exactly the user's complaint that the
+// imported patches do not match the configured FF7 ones. A record per change lets the report print
+// the GM pair, the FF7 program it resolved to and its name, which source track carried it, and how
+// many instruments claim that patch.
+struct PatchResolution {
+  int sourceTrack = 0;
+  std::int32_t tick = 0;
+  int gmBank = 0;
+  int gmPatch = 0;
+  int program = -1;
+  bool resolved = false;
+  int exactClaimants = 0;  // instruments declaring exactly this bank + patch
+  int patchClaimants = 0;  // instruments declaring this patch on ANY bank (the GM 48 six-way case)
+};
+
+// A SOURCE MIDI TRACK'S OWN PATCH STATE ON ONE CHANNEL. MIDI says bank/program are channel state, but
+// a Format-1 part carries its own Program Change at its own start; several parts share one channel and
+// alternate (the user's file: channel 0 = Flute Alt / Trumpet / Harp), so the channel-global state
+// cannot say which patch a note meant. This is the per-part memory: only that track's own CC 0/32 and
+// Program Changes move it, and it is what makes the patch report say WHICH part got WHICH program.
+struct SourceTrackState {
+  int bankMsb = 0;
+  int bankLsb = 0;
+  int program = 0;
+  bool programKnown = false;
+  std::vector<int> lanes;  // the model tracks this part owns: its own (channel, source track) pool
+  std::int32_t lastNoteTick = -1;
+};
+
 struct ChannelState {
   int bankMsb = 0;
   int bankLsb = 0;
@@ -513,9 +560,13 @@ struct ChannelState {
   bool sustain = false;
   // CC 68 legato footswitch state, so a track born while it is down opens with the slur on (docs/153 §153.3).
   bool legatoOn = false;
+  // The file itself carries CC 68 legato state on this channel: that is explicit slur intent, so the
+  // auto-slur inference must leave this channel's parts alone (docs/153 §153.11k).
+  bool explicitLegato = false;
   int bendCoarse = 0;
   int bendFine = 0;
-  std::vector<int> tracks;       // allocated track indices, in allocation order
+  std::vector<int> tracks;       // every lane the channel owns (all source tracks), in birth order
+  std::map<int, SourceTrackState> sourceTracks;  // source MIDI track -> its own patch state and lanes
   std::vector<SoundingNote> sounding;
   std::map<int, std::vector<std::pair<std::int32_t, int>>> ccStream;  // CC 7/10/11
   // CC 1 for the modulation detector, and the RPN 5 range that turns it into cents (docs/153 §153.3/4).
@@ -538,6 +589,9 @@ struct ImportStats {
   int ignoredDrumPCs = 0;
   int patchMatches = 0;
   int patchTotal = 0;
+  int patchAmbiguousPatches = 0;
+  int programForcedLanes = 0;  // new lanes the program-immutability law had to create
+  int channelNotes[16] = {};   // per MIDI channel, for the drum-routing sentence
   int bendsCarried = 0;
   int bendsDropped = 0;
   int rpnChannels = 0;
@@ -642,6 +696,13 @@ bool importMidiFile(const std::string& path, const config::InstrumentModel& mode
   std::vector<int> lastReverbDepth(kMaxModelTracks, -1);
   std::vector<int> trackChannel(kMaxModelTracks, -1);
   std::vector<bool> trackUsed(kMaxModelTracks, false);
+  // THE LANE LABEL (docs/153 §153.11k): a lane is one (channel, source MIDI track, program) part. The
+  // program is fixed once the lane is used; -1 means the lane is between owners after a ceiling steal.
+  std::vector<int> laneProgram(kMaxModelTracks, -1);
+  std::vector<int> laneLastKey(kMaxModelTracks, 60);
+  std::vector<int> laneNotes(kMaxModelTracks, 0);
+  std::vector<int> laneSourceTrack(kMaxModelTracks, -1);
+  std::vector<PatchResolution> patchResolutions;
   int totalTracks = 0;
   ImportStats stats;
 
@@ -666,34 +727,35 @@ bool importMidiFile(const std::string& path, const config::InstrumentModel& mode
     }
   };
 
-  auto allocateTrack = [&](ChannelState& ch, std::int32_t tick) -> int {
-    // A channel's first track takes the channel's own index when it can (the old importer's
-    // track == channel identity), then the lowest free slot.
-    const int channelIndex = static_cast<int>(&ch - channels.data());
-    int track = -1;
-    if (channelIndex < kMaxModelTracks && !trackUsed[static_cast<std::size_t>(channelIndex)]) {
-      track = channelIndex;
-    } else {
-      for (int candidate = 0; candidate < kMaxModelTracks; ++candidate) {
-        if (!trackUsed[static_cast<std::size_t>(candidate)]) {
-          track = candidate;
-          break;
-        }
-      }
-    }
-    if (track == -1) return -1;
-    trackUsed[static_cast<std::size_t>(track)] = true;
-    totalTracks = std::max(totalTracks, track + 1);
-    ch.tracks.push_back(track);
-    trackChannel[static_cast<std::size_t>(track)] = channelIndex;
-    // Inherit the channel's state: a track born mid-song plays the program and the levels in
-    // force, not the file's defaults.
-    if (ch.programKnown) {
-      trackEvents[static_cast<std::size_t>(track)].push_back(
-          makeControl(tick, 0xA1, "ProgramChange", {static_cast<std::uint8_t>(ch.program & 0xFF)},
-                      ch.program));
-      lastProgram[static_cast<std::size_t>(track)] = ch.program;
-    }
+  // ---- the lane pool: one lane is one (channel, source MIDI track, program) part -------------------
+  //
+  // TWO LAWS FROM THE 2026-11-04 CLOUD SMILES INVESTIGATION (docs/153 §153.11k), and they are the
+  // difference between the old per-channel allocator and a correct one:
+  //
+  //   * A LANE NEVER CHANGES PROGRAM. The old walk let a note of a new program take any free lane of the
+  //     channel and then stamped the channel's Program Change on every track it owned, so one model track
+  //     carried two programs and the change re-voiced the rest of that track. A new program means a NEW
+  //     LANE, up to the model's 64-track ceiling - the fix `planMidiTrackLayout` documents as its own law.
+  //   * A LANE BELONGS TO A SOURCE TRACK. A Format-1 file's parts that share one MIDI channel (the user's
+  //     channel 0 carries Flute Alt, Trumpet and Harp) keep their own lane pools, so one part's patch,
+  //     voice leading and legato never leak into another part's notation.
+  //
+  // The ranked choice inside the pool is the planner's: a free lane of the SAME program always wins over
+  // creating one, the nearest previous pitch wins among them, and a used lane wins over an unused one.
+  auto sourceTrackState = [&](ChannelState& ch, int sourceTrack) -> SourceTrackState& {
+    const auto found = ch.sourceTracks.find(sourceTrack);
+    if (found != ch.sourceTracks.end()) return found->second;
+    SourceTrackState state;
+    state.program = defaultPiano;  // a part with no Program Change of its own plays the GM default
+    return ch.sourceTracks.emplace(sourceTrack, std::move(state)).first->second;
+  };
+
+  // The state a lane is born with: the channel's current sound, not the file's defaults. Shared by a new
+  // lane and by a lane reassigned at the 64-lane ceiling.
+  auto initializeLaneState = [&](ChannelState& ch, int track, int program, std::int32_t tick) {
+    trackEvents[static_cast<std::size_t>(track)].push_back(
+        makeControl(tick, 0xA1, "ProgramChange", {static_cast<std::uint8_t>(program & 0xFF)}, program));
+    lastProgram[static_cast<std::size_t>(track)] = program;
     if (ch.receivedLevel[7]) setLevelAt(track, tick, 0xA3, ch.levelValue[7]);
     if (ch.receivedLevel[11]) setLevelAt(track, tick, 0xA8, ch.levelValue[11]);
     if (ch.receivedLevel[10]) setLevelAt(track, tick, 0xAA, ch.levelValue[10]);
@@ -734,6 +796,84 @@ bool importMidiFile(const std::string& path, const config::InstrumentModel& mode
       lastLegato[static_cast<std::size_t>(track)] = 1;
       ++stats.legatoMapped;
     }
+  };
+
+  auto newLane = [&](ChannelState& ch, int sourceTrack, int program, bool drum,
+                     std::int32_t tick) -> int {
+    // A channel's first lane still prefers the channel's own index (the old importer's track == channel
+    // identity, which the tests and the user's reading of the track list both use), then the lowest free
+    // slot. Later source tracks on the same channel get their own lanes from the free slot list.
+    const int channelIndex = static_cast<int>(&ch - channels.data());
+    int track = -1;
+    if (channelIndex < kMaxModelTracks && !trackUsed[static_cast<std::size_t>(channelIndex)]) {
+      track = channelIndex;
+    } else {
+      for (int candidate = 0; candidate < kMaxModelTracks; ++candidate) {
+        if (!trackUsed[static_cast<std::size_t>(candidate)]) {
+          track = candidate;
+          break;
+        }
+      }
+    }
+    if (track < 0) return -1;
+    trackUsed[static_cast<std::size_t>(track)] = true;
+    totalTracks = std::max(totalTracks, track + 1);
+    trackChannel[static_cast<std::size_t>(track)] = channelIndex;
+    laneProgram[static_cast<std::size_t>(track)] = drum ? -2 : program;  // -2: kit lane, program per note
+    laneLastKey[static_cast<std::size_t>(track)] = 60;
+    laneNotes[static_cast<std::size_t>(track)] = 0;
+    laneSourceTrack[static_cast<std::size_t>(track)] = sourceTrack;
+    ch.tracks.push_back(track);
+    sourceTrackState(ch, sourceTrack).lanes.push_back(track);
+    initializeLaneState(ch, track, program, tick);
+    return track;
+  };
+
+  auto reassignLaneAtCeiling = [&](ChannelState& ch, int sourceTrack, int program, bool drum,
+                                   std::int32_t tick) -> int {
+    // THE MODEL'S 64-LANE CEILING: nothing is free, so the OLD law applies - the lane whose current note
+    // began earliest loses it. The lane's earlier material stays on that model track, which is the one
+    // place a lane can still carry two programs; it is counted as a steal and the report says so rather
+    // than silently re-voicing anything.
+    const SoundingNote* chosen = nullptr;
+    for (int pass = 0; pass < 2 && chosen == nullptr; ++pass) {
+      for (const SoundingNote& note : ch.sounding) {
+        if (pass == 0 && note.sustained) continue;
+        if (chosen == nullptr || note.startTick < chosen->startTick) chosen = &note;
+      }
+    }
+    if (chosen == nullptr) return -1;
+    const int track = chosen->track;
+    const std::int32_t stolenStart = chosen->startTick;
+    closeNote(track, stolenStart, tick);
+    const auto stolen =
+        std::find_if(ch.sounding.begin(), ch.sounding.end(),
+                     [track, stolenStart](const SoundingNote& n) {
+                       return n.track == track && n.startTick == stolenStart;
+                     });
+    if (stolen != ch.sounding.end()) ch.sounding.erase(stolen);
+    const std::size_t index = static_cast<std::size_t>(track);
+    for (auto& entry : ch.sourceTracks) {
+      std::vector<int>& pool = entry.second.lanes;
+      pool.erase(std::remove(pool.begin(), pool.end(), track), pool.end());
+    }
+    // The lane's per-track state is reset before it takes the new part, or the inherited levels and the
+    // old program would leak into the stolen lane.
+    lastProgram[index] = -1;
+    lastVolume[index] = -1;
+    lastExpression[index] = -1;
+    lastPan[index] = -1;
+    lastBendStep[index] = 0;
+    lastBendRaw[index] = 0;
+    lastLegato[index] = -1;
+    lastReverbDepth[index] = -1;
+    laneProgram[index] = drum ? -2 : program;
+    laneLastKey[index] = 60;
+    laneNotes[index] = 0;
+    laneSourceTrack[index] = sourceTrack;
+    sourceTrackState(ch, sourceTrack).lanes.push_back(track);
+    initializeLaneState(ch, track, program, tick);
+    ++stats.stolen;
     return track;
   };
 
@@ -756,17 +896,38 @@ bool importMidiFile(const std::string& path, const config::InstrumentModel& mode
     ++stats.tuningEvents;
   };
 
-  auto resolveProgram = [&](ChannelState& ch, int patch) {
+  // ONE Program Change resolved from ITS OWN source track's GM bank/patch pair, recorded for the report
+  // (docs/153 §153.11k). The bank is the part's bank, not the channel's: a Format-1 part carries its own
+  // CC 0/32 before its Program Change, and the user's file does (`CC0 = 0/1` at the change).
+  auto resolveGmProgram = [&](int bank, int patch, int sourceTrack, std::int32_t tick) -> int {
     ++stats.patchTotal;
-    if (const auto* inst = model.instrumentForGm(ch.bankMsb, patch)) {
-      ++stats.patchMatches;
-      return inst->program;
+    const config::Instrument* inst = model.instrumentForGm(bank, patch);
+    int program = patch;
+    bool resolved = false;
+    if (inst != nullptr) {
+      program = inst->program;
+      resolved = true;
+    } else if (const config::Sample* sample = model.sampleForGm(bank, patch); sample != nullptr) {
+      program = sample->id;
+      resolved = true;
     }
-    if (const auto* s = model.sampleForGm(ch.bankMsb, patch)) {
-      ++stats.patchMatches;
-      return s->id;
-    }
-    return patch;
+    PatchResolution record;
+    record.sourceTrack = sourceTrack;
+    record.tick = tick;
+    record.gmBank = bank;
+    record.gmPatch = patch;
+    record.program = program;
+    record.resolved = resolved;
+    // The claimant set is the model's own answer (`InstrumentModel::claimantsForGm`, docs/153 §153.11k):
+    // exact-tier claimants first, then the instruments that claim the same patch on another bank. GM 48's
+    // six FF7 strings are the measured case: bank 0 selects one of them, the other five are reachable only
+    // through a bank select the file did not send.
+    const config::GmClaimants claims = model.claimantsForGm(bank, patch);
+    record.exactClaimants = static_cast<int>(claims.exact.size());
+    record.patchClaimants = static_cast<int>(claims.claimantCount());
+    if (resolved) ++stats.patchMatches;
+    patchResolutions.push_back(record);
+    return program;
   };
 
   // ---- GM/GS/XG reset SysEx (docs/153 §153.3): honour the reset instead of ignoring it ---------------
@@ -975,6 +1136,14 @@ bool importMidiFile(const std::string& path, const config::InstrumentModel& mode
         state.program = defaultPiano;  // GM reset returns the channel to the piano
         state.bankMsb = 0;
         state.bankLsb = 0;
+        // A GM reset is addressed to the CHANNEL, so every source-track part on it goes back to the
+        // default patch too; a part whose first Program Change comes later starts from there.
+        for (auto& entry : state.sourceTracks) {
+          entry.second.bankMsb = 0;
+          entry.second.bankLsb = 0;
+          entry.second.program = defaultPiano;
+          entry.second.programKnown = false;
+        }
       }
       ++stats.resetEvents;
       ++nextReset;
@@ -995,27 +1164,38 @@ bool importMidiFile(const std::string& path, const config::InstrumentModel& mode
           }
           break;
         }
-        const int program = resolveProgram(ch, raw.a);
-        if (!ch.programKnown || program != ch.program) {
-          ch.program = program;
-          ch.programKnown = true;
-          ++stats.pcEvents;
-          for (const int track : ch.tracks) {
-            if (lastProgram[static_cast<std::size_t>(track)] == program) continue;
-            trackEvents[static_cast<std::size_t>(track)].push_back(makeControl(
-                raw.tick, 0xA1, "ProgramChange", {static_cast<std::uint8_t>(program & 0xFF)},
-                program));
-            lastProgram[static_cast<std::size_t>(track)] = program;
-          }
-        }
+        // THE PART'S OWN BANK, not the channel's: a Format-1 part writes its CC 0/32 before this
+        // Program Change, and another part on the same channel may have set a different channel bank
+        // earlier in the merged walk (the Cloud Smiles flute track writes CC0=1 on channel 1, which must
+        // not move the trombone part that shares that channel). `sourceTrackState` is the per-part memory.
+        SourceTrackState& part = sourceTrackState(ch, raw.sourceTrack);
+        const int program = resolveGmProgram(part.bankMsb, raw.a, raw.sourceTrack, raw.tick);
+        part.program = program;
+        part.programKnown = true;
+        ++stats.pcEvents;
+        // NO FAN-OUT HERE, and that is the fix for the user's changed patches (docs/153 §153.11k): the
+        // old code wrote this Program Change into every track the channel owned, so a lane holding
+        // another part's notes was re-voiced mid-track. A lane now gets its program ONCE, at birth; a
+        // change that has notes after it creates a new lane through the allocator below.
+        ch.program = program;  // the channel's fallback for a lane born with no Program Change of its own
+        ch.programKnown = true;
         break;
       }
 
       case EvKind::Control: {
         const std::uint8_t cc = raw.a;
         switch (cc) {
-          case 0: ch.bankMsb = raw.b; break;
-          case 32: ch.bankLsb = raw.b; break;
+          case 0:
+            // Bank select belongs to the PART as well as the channel: a Format-1 part writes its own
+            // CC 0/32 before its Program Change, and that part's bank (not the last other part's) is
+            // what its patch resolves through.
+            ch.bankMsb = raw.b;
+            sourceTrackState(ch, raw.sourceTrack).bankMsb = raw.b;
+            break;
+          case 32:
+            ch.bankLsb = raw.b;
+            sourceTrackState(ch, raw.sourceTrack).bankLsb = raw.b;
+            break;
           case 1:
             // CC 1 is not dropped any more: the analysis reports its shape and, when the user chose the
             // driver-native vibrato, the detector below maps it (docs/153 §153.3).
@@ -1123,6 +1303,7 @@ bool importMidiFile(const std::string& path, const config::InstrumentModel& mode
           case 68: {
             // CC 68 legato footswitch -> 0xCC SlurOn / 0xCD SlurOff where the target has the command.
             ++stats.legatoEvents;
+            ch.explicitLegato = true;
             const bool down = raw.b >= 64;
             ch.legatoOn = down;
             if (canNativeLegato && options.choices.legato == MidiEffectChoice::Native) {
@@ -1251,48 +1432,66 @@ bool importMidiFile(const std::string& path, const config::InstrumentModel& mode
       }
 
       case EvKind::NoteOn: {
+        // WHICH PATCH THIS NOTE MEANS, resolved from ITS OWN source track's patch state (docs/153
+        // §153.11k). A part's Program Change can no longer voice another part's notes: channel 0's
+        // Flute Alt, Trumpet and Harp each keep the patch their own track selected.
+        const bool drumChannel = raw.ch == kDrumChannel;
+        SourceTrackState& part = sourceTrackState(ch, raw.sourceTrack);
+        int program = part.programKnown ? part.program : defaultPiano;
+        bool drumMatched = false;
+        if (drumChannel) {
+          // THE KIT PIECE, resolved by note number (the inverse of export's drumNoteForProgram).
+          for (const auto& inst : model.instruments) {
+            if (inst.kind != config::InstrumentKind::Drum) continue;
+            if (model.drumNoteForProgram(inst.program) != raw.a) continue;
+            program = inst.program;
+            drumMatched = true;
+            break;
+          }
+          if (drumMatched) ++stats.drumNotes;
+          else ++stats.drumMisses;
+        }
+
+        // THE RANKED CHOICE, now inside the part's own lane pool and with PROGRAM IMMUTABILITY. A used
+        // lane whose program differs is not a candidate at all; that is the law the ranked allocator
+        // (midi_track_layout.h) carries too. A free lane of this program beats creating one, the nearest
+        // previous pitch wins among those, and a used lane beats an unused one.
         int track = -1;
-        for (const int candidate : ch.tracks) {
+        long bestCost = std::numeric_limits<long>::max();
+        for (const int candidate : part.lanes) {
+          const std::size_t index = static_cast<std::size_t>(candidate);
+          if (laneProgram[index] == -1) continue;  // between owners after a ceiling steal
+          if (!drumChannel && laneProgram[index] >= 0 && laneProgram[index] != program) continue;
           const bool busy = std::any_of(ch.sounding.begin(), ch.sounding.end(),
                                         [candidate](const SoundingNote& n) {
                                           return n.track == candidate;
                                         });
-          if (!busy) {
+          if (busy) continue;
+          long cost = 0;
+          if (!drumChannel) cost += std::abs(raw.a - laneLastKey[index]);
+          if (laneNotes[index] == 0) cost += 1000;
+          if (cost < bestCost) {
+            bestCost = cost;
             track = candidate;
-            break;
           }
         }
-        if (track == -1) {
-          track = allocateTrack(ch, raw.tick);
-          if (track == -1) {
-            // Voice stealing, the old importer's law: the oldest sounding note on the channel
-            // ends where the new one begins. Sustained notes are the first to go.
-            const SoundingNote* chosen = nullptr;
-            for (int pass = 0; pass < 2 && chosen == nullptr; ++pass) {
-              for (const SoundingNote& n : ch.sounding) {
-                if (pass == 0 && n.sustained) continue;
-                if (chosen == nullptr || n.startTick < chosen->startTick) chosen = &n;
-              }
+        if (track < 0) {
+          // Distinguish "no lane free" from "a lane is free but carries another program": the second is
+          // the immutability law at work and is reported, the first is a plain polyphony split.
+          bool programForced = false;
+          for (const int lane : part.lanes) {
+            if (laneProgram[static_cast<std::size_t>(lane)] >= 0 &&
+                laneProgram[static_cast<std::size_t>(lane)] != program) {
+              programForced = true;
             }
-            if (chosen == nullptr) break;
-            const int stolenTrack = chosen->track;
-            const std::int32_t stolenStart = chosen->startTick;
-            closeNote(stolenTrack, stolenStart, raw.tick);
-            // ONE ELEMENT, NOT A RANGE. `erase(find_if(...), end())` is the two-iterator overload: it removes
-            // the found note AND EVERY SOUNDING NOTE AFTER IT, so their note-offs later find nothing and
-            // leave their note events at duration 0. That is the 2026-11-04 "notes cutting off quickly"
-            // defect (docs/153 §153.11i); with MIDI files that never steal the same call shape appears in
-            // the NoteOff branch below.
-            const auto stolen =
-                std::find_if(ch.sounding.begin(), ch.sounding.end(),
-                             [stolenTrack, stolenStart](const SoundingNote& n) {
-                               return n.track == stolenTrack && n.startTick == stolenStart;
-                             });
-            if (stolen != ch.sounding.end()) ch.sounding.erase(stolen);
-            track = stolenTrack;
-            ++stats.stolen;
           }
+          track = newLane(ch, raw.sourceTrack, program, drumChannel, raw.tick);
+          if (track >= 0 && programForced) ++stats.programForcedLanes;
         }
+        if (track < 0) {
+          track = reassignLaneAtCeiling(ch, raw.sourceTrack, program, drumChannel, raw.tick);
+        }
+        if (track < 0) break;  // nothing sounds to steal: the note cannot be written
 
         // A track's pitch state resets at key-on: the driver does not carry a wheel position
         // into a note (sony_seq_import.cpp measured exactly that). Reset, then re-emit the
@@ -1313,28 +1512,13 @@ bool importMidiFile(const std::string& path, const config::InstrumentModel& mode
           }
         }
 
-        int program = ch.program;
-        if (raw.ch == kDrumChannel) {
-          // THE KIT PIECE, resolved by note number (the inverse of export's drumNoteForProgram).
-          bool matched = false;
-          for (const auto& inst : model.instruments) {
-            if (inst.kind != config::InstrumentKind::Drum) continue;
-            if (model.drumNoteForProgram(inst.program) != raw.a) continue;
-            program = inst.program;
-            matched = true;
-            break;
-          }
-          if (matched) {
-            ++stats.drumNotes;
-            if (lastProgram[static_cast<std::size_t>(track)] != program) {
-              trackEvents[static_cast<std::size_t>(track)].push_back(makeControl(
-                  raw.tick, 0xA1, "ProgramChange", {static_cast<std::uint8_t>(program & 0xFF)},
-                  program));
-              lastProgram[static_cast<std::size_t>(track)] = program;
-            }
-          } else {
-            ++stats.drumMisses;
-          }
+        // A DRUM LANE IS ADDRESSED BY NOTE, NOT BY PROGRAM: one lane carries a KIT, so its kit pieces may
+        // change the track's program between note numbers. Melodic lanes keep the one program they were
+        // born with (the immutability law above).
+        if (drumChannel && drumMatched && lastProgram[static_cast<std::size_t>(track)] != program) {
+          trackEvents[static_cast<std::size_t>(track)].push_back(makeControl(
+              raw.tick, 0xA1, "ProgramChange", {static_cast<std::uint8_t>(program & 0xFF)}, program));
+          lastProgram[static_cast<std::size_t>(track)] = program;
         }
 
         // Velocity (docs/143 §3): the FF10 driver reads it off the note event, the Impulse
@@ -1362,6 +1546,12 @@ bool importMidiFile(const std::string& path, const config::InstrumentModel& mode
         }
         trackEvents[static_cast<std::size_t>(track)].push_back(note);
         ch.sounding.push_back(SoundingNote{track, raw.a, raw.tick, false});
+        // The lane's own last pitch/first-use record (the ranked choice reads it on the next note) and the
+        // part's last note tick (the patch report uses it to say a late Program Change re-voiced nothing).
+        laneLastKey[static_cast<std::size_t>(track)] = raw.a;
+        laneNotes[static_cast<std::size_t>(track)] += 1;
+        part.lastNoteTick = std::max(part.lastNoteTick, raw.tick);
+        if (raw.ch < 16) ++stats.channelNotes[raw.ch];
         ++stats.notes;
         break;
       }
@@ -1394,6 +1584,172 @@ bool importMidiFile(const std::string& path, const config::InstrumentModel& mode
                          });
         if (finished != ch.sounding.end()) ch.sounding.erase(finished);
         break;
+      }
+    }
+  }
+
+  // ---- flush notes the file never closed ----------------------------------------------------
+  // MOVED UP from the old post-marker position: the one-voice lane merge and the slur pass below need
+  // every note's span final, so a note the file never released is given its 24-tick fallback length first.
+  for (ChannelState& ch : channels) {
+    for (SoundingNote& note : ch.sounding) {
+      closeNote(note.track, note.startTick, note.startTick + 24);
+      ++stats.flushed;
+    }
+  }
+
+  // One collector for both slur passes (pre-merge classification and post-fold emission): every model
+  // note with the source MIDI track it came from, plus the lane and event index it lives in. Drum lanes
+  // and channels that carry their own CC 68 legato are left to their own laws.
+  auto collectSlurNotes = [&](std::vector<SlurNote>& notes, std::vector<int>& lanes,
+                              std::vector<std::size_t>& eventIndexes) {
+    for (int t = 0; t < totalTracks; ++t) {
+      const std::size_t ti = static_cast<std::size_t>(t);
+      if (!trackUsed[ti]) continue;
+      if (laneProgram[ti] == -2) continue;  // drum lane
+      const int sourceTrack = laneSourceTrack[ti];
+      if (sourceTrack < 0) continue;
+      const int channelOfLane = trackChannel[ti];
+      if (channelOfLane >= 0 &&
+          channels[static_cast<std::size_t>(channelOfLane)].explicitLegato) {
+        continue;
+      }
+      std::vector<Event>& events = trackEvents[ti];
+      for (std::size_t i = 0; i < events.size(); ++i) {
+        if (events[i].category != Category::Note) continue;
+        SlurNote note;
+        note.sourceTrack = sourceTrack;
+        note.tick = events[i].tick;
+        note.duration = std::max<std::int32_t>(events[i].duration, 1);
+        note.key = events[i].key;
+        notes.push_back(note);
+        lanes.push_back(t);
+        eventIndexes.push_back(i);
+      }
+    }
+  };
+
+  // ---- merge each ONE-VOICE part onto a single lane, and trim its legato overlaps ------------
+  //
+  // WHY (docs/153 §153.11k): the user wants the strings/brass/winds slurred, but a slur retunes ONE
+  // sounding voice and those parts are written with small LEGATO OVERLAPS (measured on the Cloud Smiles
+  // file: every string/brass/wind part overlaps itself somewhere, up to 23 model ticks). The ordinary
+  // polyphony split therefore puts consecutive notes on different lanes and no lane can carry a run. For a
+  // part the planner certifies as ONE voice (midi_slur.h's law: no chord, no held voice under a moving
+  // line) this pass merges the part's lanes into the lane that carries most of its notes and trims each
+  // note to its successor's onset - exactly what a slur's retune does to the previous note. Piano, harps
+  // and other polyphonic parts are REFUSED by the planner, so they are never merged and never slurred.
+  //
+  // Timing: BEFORE the level/vibrato passes (they fan out to the surviving lanes only) and BEFORE the
+  // repeat folder (the folded bars are then the merged notation).
+  if (canNativeLegato && options.choices.autoSlur == MidiAutoSlur::Auto) {
+    std::vector<SlurNote> notes;
+    std::vector<int> noteLanes;
+    std::vector<std::size_t> noteEvents;
+    collectSlurNotes(notes, noteLanes, noteEvents);
+    if (!notes.empty()) {
+      SlurOptions slurOptions;
+      slurOptions.maxGapTicks = 1;
+      const SlurPlan classification = planSlurs(notes, slurOptions);
+      std::set<int> oneVoiceParts;
+      for (const SlurRun& run : classification.runs) oneVoiceParts.insert(run.sourceTrack);
+      int mergedLanes = 0;
+      int mergedParts = 0;
+      int trimmedLegato = 0;
+      for (const int sourceTrack : oneVoiceParts) {
+        std::vector<int> lanes;
+        for (int t = 0; t < totalTracks; ++t) {
+          const std::size_t ti = static_cast<std::size_t>(t);
+          if (!trackUsed[ti] || laneProgram[ti] == -2 || laneSourceTrack[ti] != sourceTrack) continue;
+          lanes.push_back(t);
+        }
+        if (lanes.size() < 2) continue;
+        const int program = laneProgram[static_cast<std::size_t>(lanes.front())];
+        bool sameProgram = true;
+        for (const int lane : lanes) {
+          if (laneProgram[static_cast<std::size_t>(lane)] != program) sameProgram = false;
+        }
+        if (!sameProgram) continue;  // a patch change is a different part; the slur run splits there
+        int primary = lanes.front();
+        std::size_t primaryNotes = 0;
+        for (const int lane : lanes) {
+          std::size_t count = 0;
+          for (const Event& event : trackEvents[static_cast<std::size_t>(lane)]) {
+            if (event.category == Category::Note) ++count;
+          }
+          if (count > primaryNotes) {
+            primaryNotes = count;
+            primary = lane;
+          }
+        }
+        const int channelIndex = trackChannel[static_cast<std::size_t>(primary)];
+        for (const int lane : lanes) {
+          if (lane == primary) continue;
+          std::vector<Event>& targetEvents = trackEvents[static_cast<std::size_t>(primary)];
+          std::vector<Event>& sourceEvents = trackEvents[static_cast<std::size_t>(lane)];
+          targetEvents.insert(targetEvents.end(), std::make_move_iterator(sourceEvents.begin()),
+                              std::make_move_iterator(sourceEvents.end()));
+          sourceEvents.clear();
+          trackUsed[static_cast<std::size_t>(lane)] = false;
+          ++mergedLanes;
+        }
+        if (channelIndex >= 0) {
+          ChannelState& ch = channels[static_cast<std::size_t>(channelIndex)];
+          const auto isMerged = [&lanes, primary](int lane) {
+            return lane != primary && std::find(lanes.begin(), lanes.end(), lane) != lanes.end();
+          };
+          ch.tracks.erase(std::remove_if(ch.tracks.begin(), ch.tracks.end(), isMerged),
+                          ch.tracks.end());
+          for (auto& entry : ch.sourceTracks) {
+            std::vector<int>& pool = entry.second.lanes;
+            pool.erase(std::remove_if(pool.begin(), pool.end(), isMerged), pool.end());
+          }
+        }
+        // A merged lane inherits EVERY merged lane's birth Program Change. They all carry the same operand
+        // (the merge refuses a part whose patch changed), but TWO identical Program Changes on one track
+        // still read like the old double-ProgramChange defect the user reported (tracks 21-24, flip at tick
+        // 16512). Keep the first, drop the duplicates: the surviving lane has exactly one PC.
+        {
+          std::set<int> seenPrograms;
+          std::vector<Event> keptEvents;
+          keptEvents.reserve(trackEvents[static_cast<std::size_t>(primary)].size());
+          for (Event& event : trackEvents[static_cast<std::size_t>(primary)]) {
+            if (event.category == Category::Control && event.opcode == 0xA1) {
+              if (!seenPrograms.insert(event.operand).second) continue;
+            }
+            keptEvents.push_back(std::move(event));
+          }
+          trackEvents[static_cast<std::size_t>(primary)] = std::move(keptEvents);
+        }
+        // Trim every non-final note of the part to its successor's onset: the legato overlap becomes the
+        // retune boundary the slur actually produces, and the part becomes one sounding voice.
+        std::vector<Event*> ordered;
+        for (Event& event : trackEvents[static_cast<std::size_t>(primary)]) {
+          if (event.category == Category::Note) ordered.push_back(&event);
+        }
+        std::stable_sort(ordered.begin(), ordered.end(), [](const Event* a, const Event* b) {
+          if (a->tick != b->tick) return a->tick < b->tick;
+          return a->key < b->key;
+        });
+        for (std::size_t i = 0; i + 1 < ordered.size(); ++i) {
+          Event& current = *ordered[i];
+          const std::int32_t nextTick = ordered[i + 1]->tick;
+          if (nextTick <= current.tick) continue;
+          const std::int32_t span = std::max<std::int32_t>(current.duration, 1);
+          if (current.tick + span > nextTick) {
+            current.duration = nextTick - current.tick;
+            current.deltaTime = current.duration;
+            ++trimmedLegato;
+          }
+        }
+        ++mergedParts;
+      }
+      if (mergedParts > 0) {
+        std::ostringstream line;
+        line << "slur: " << mergedParts << " one-voice part(s) merged onto one lane each (" << mergedLanes
+             << " lane(s) freed), " << trimmedLegato
+             << " legato overlap(s) trimmed to the next onset so the slur is a retune, not a chord";
+        out.report.push_back(line.str());
       }
     }
   }
@@ -1691,14 +2047,6 @@ bool importMidiFile(const std::string& path, const config::InstrumentModel& mode
     }
   }
 
-  // ---- flush notes the file never closed ----------------------------------------------------
-  for (ChannelState& ch : channels) {
-    for (SoundingNote& note : ch.sounding) {
-      closeNote(note.track, note.startTick, note.startTick + 24);
-      ++stats.flushed;
-    }
-  }
-
   // ---- structure: the file's song loop, or repeated-bar folding (docs/153 §153.6) ------------
   //
   // The user's third example: a driver that can repeat a channel should be allowed to carry the repeats
@@ -1804,6 +2152,131 @@ bool importMidiFile(const std::string& path, const config::InstrumentModel& mode
         }
       }
     }
+  }
+
+  // ---- auto-slur: infer the driver's slur for the parts that are ONE legato voice -------------------
+  //
+  // THE USER'S REQUEST (docs/153 §153.11k, verbatim): "The strings / brass / winds should all be using
+  // Slur, but the piano has chords and slurring wouldn't work for it ... and then the harp has overlapping
+  // notes but should not be slurred as well". A MIDI file carries no slur state, so the planner
+  // (midi_slur.h) infers it from the notes: a source track that is ONE sounding voice (chords and held
+  // voices under a moving line refuse the whole track) becomes maximal runs of touching/overlapping
+  // notes. Each run is framed by 0xCC at its first note's tick and 0xCD at its last note's end - the pair
+  // the player's own slur path expects (player.cpp:1328-1358: the flag must be armed at every retuned
+  // note's onset; :1483-1498: the retune and the release). The planner refuses piano/harp by structure and
+  // says why in the report.
+  if (canNativeLegato && options.choices.autoSlur == MidiAutoSlur::Auto) {
+    std::vector<SlurNote> slurNotes;
+    std::vector<int> slurNoteLane;
+    std::vector<std::size_t> slurNoteEvent;
+    // The lanes were already merged by the one-voice pass above, so a run's notes now normally share one
+    // lane; the split path below remains for a part whose patch changed mid-phrase.
+    collectSlurNotes(slurNotes, slurNoteLane, slurNoteEvent);
+    if (!slurNotes.empty()) {
+      SlurOptions slurOptions;
+      // ONE MODEL TICK of tolerance, and the gap is then CLOSED: the Cloud Smiles parts were written at
+      // 72 TPQ and rescaled to the model's 48, which leaves their legato notes one tick apart instead of
+      // touching. Measured on the file: maxGapTicks = 0 yields 176 short runs over 586 of the 891 usable
+      // notes, while 1 + closing the touched gap yields 73 long runs over 786 notes. One tick at 48 PPQN
+      // is below the driver's own two-tick articulation cut, so this is legato, not a rest.
+      slurOptions.maxGapTicks = 1;
+      const SlurPlan plan = planSlurs(slurNotes, slurOptions);
+      std::vector<bool> laneSlurred(kMaxModelTracks, false);
+      int runsWritten = 0;
+      int notesSlurred = 0;
+      int gapCloses = 0;
+      int splitFragments = 0;
+      int lanesUsed = 0;
+      for (const SlurRun& run : plan.runs) {
+        // A run can cross lanes only when the part changed program mid-phrase; split it there and leave a
+        // one-note fragment alone (a slur needs something to retune from).
+        std::size_t begin = 0;
+        while (begin < run.noteIndexes.size()) {
+          const int lane = slurNoteLane[static_cast<std::size_t>(run.noteIndexes[begin])];
+          std::size_t end = begin + 1;
+          while (end < run.noteIndexes.size() &&
+                 slurNoteLane[static_cast<std::size_t>(run.noteIndexes[end])] == lane) {
+            ++end;
+          }
+          if (end - begin >= 2) {
+            // Close the one-tick legato gaps inside the sub-run: the player only retunes when the previous
+            // note is still sounding at the next onset (`prevNoteEnd >= tick`, player.cpp:1353).
+            for (std::size_t i = begin; i + 1 < end; ++i) {
+              const int a = run.noteIndexes[i];
+              const int b = run.noteIndexes[i + 1];
+              Event& event = trackEvents[static_cast<std::size_t>(lane)][slurNoteEvent[a]];
+              const std::int32_t spanEnd =
+                  event.tick + std::max<std::int32_t>(event.duration, 1);
+              const std::int32_t nextTick = slurNotes[static_cast<std::size_t>(b)].tick;
+              if (spanEnd < nextTick && nextTick - spanEnd <= slurOptions.maxGapTicks) {
+                event.duration = nextTick - event.tick;
+                event.deltaTime = event.duration;
+                ++gapCloses;
+              }
+            }
+            const int firstNote = run.noteIndexes[begin];
+            const int lastNote = run.noteIndexes[end - 1];
+            const std::int32_t onTick = slurNotes[static_cast<std::size_t>(firstNote)].tick;
+            const std::int32_t offTick =
+                slurNotes[static_cast<std::size_t>(lastNote)].tick +
+                std::max<std::int32_t>(slurNotes[static_cast<std::size_t>(lastNote)].duration, 1);
+            std::vector<Event>& events = trackEvents[static_cast<std::size_t>(lane)];
+            events.push_back(makeControl(onTick, 0xCC, "SlurOn", {}));
+            events.push_back(makeControl(offTick, 0xCD, "SlurOff", {}));
+            ++runsWritten;
+            notesSlurred += static_cast<int>(end - begin);
+            if (!laneSlurred[static_cast<std::size_t>(lane)]) {
+              laneSlurred[static_cast<std::size_t>(lane)] = true;
+              ++lanesUsed;
+            }
+          } else {
+            ++splitFragments;
+          }
+          begin = end;
+        }
+      }
+      // The planner reports per source track; add the part name the file gave that track.
+      for (std::string line : plan.lines) {
+        const std::string marker = "source track ";
+        const std::size_t at = line.find(marker);
+        if (at != std::string::npos) {
+          std::size_t digitsEnd = at + marker.size();
+          while (digitsEnd < line.size() &&
+                 std::isdigit(static_cast<unsigned char>(line[digitsEnd])) != 0) {
+            ++digitsEnd;
+          }
+          const int sourceTrack = std::atoi(line.c_str() + static_cast<std::ptrdiff_t>(at + marker.size()));
+          if (sourceTrack >= 0 && static_cast<std::size_t>(sourceTrack) < parsed.trackNames.size() &&
+              !parsed.trackNames[static_cast<std::size_t>(sourceTrack)].empty()) {
+            line.insert(digitsEnd, " \"" + parsed.trackNames[static_cast<std::size_t>(sourceTrack)] + "\"");
+          }
+        }
+        out.report.push_back(std::move(line));
+      }
+      {
+        std::ostringstream line;
+        line << "slur: wrote " << runsWritten << " run(s), " << notesSlurred << " note(s) slurred on "
+             << lanesUsed << " lane(s)";
+        if (gapCloses > 0) {
+          line << "; closed " << gapCloses
+               << " one-tick legato gap(s) so the armed slur is a real retune, not just a cut suppression";
+        }
+        if (splitFragments > 0) {
+          line << "; " << splitFragments
+               << " run fragment(s) left unslurred (the part changed lane mid-run)";
+        }
+        out.report.push_back(line.str());
+      }
+      out.applied.push_back("slur: inferred " + std::to_string(runsWritten) + " run(s) on " +
+                            std::to_string(lanesUsed) +
+                            " part(s) that are one legato voice; chordal/overlapping parts refused "
+                            "(each named in the report)");
+    }
+  } else if (canNativeLegato && options.choices.autoSlur == MidiAutoSlur::Off) {
+    out.applied.push_back("slur: auto-inference off (only the file's own CC 68 legato maps)");
+  } else if (!canNativeLegato) {
+    out.applied.push_back(
+        "slur: this target has no slur command, so no slur was inferred from the notes");
   }
 
   // ---- per-track finalization ---------------------------------------------------------------
@@ -1985,11 +2458,139 @@ bool importMidiFile(const std::string& path, const config::InstrumentModel& mode
          << " channel/poly pressure event(s) carried by the file and dropped (no AKAO representation)";
     out.report.push_back(line.str());
   }
+  // ---- the lane report -----------------------------------------------------------------------
+  // The user's question is "which part got which track", so the report says the parts keep their own
+  // lane pools and how many lanes a Program Change forced. A zero count is still printed: it is the
+  // evidence that a change did not re-voice anything.
   {
+    int parts = 0;
+    int lanes = 0;
+    for (const ChannelState& ch : channels) {
+      for (const auto& entry : ch.sourceTracks) {
+        if (entry.second.lanes.empty()) continue;
+        ++parts;
+        lanes += static_cast<int>(entry.second.lanes.size());
+      }
+    }
     std::ostringstream line;
-    line << "patches: " << stats.patchMatches << " of " << stats.patchTotal
-         << " program change(s) resolved from the instrument definitions' GM settings";
+    line << "track layout: " << parts << " source part(s) keep their own lane pool (" << lanes
+         << " lane(s)); a used lane never changes program, so a Program Change with notes after it "
+            "creates a new lane (" << stats.programForcedLanes << " forced)";
     out.report.push_back(line.str());
+  }
+  {
+    // PER-CHANGE PATCH REPORT (docs/153 §153.11k). "patches: 22 of 22 resolved" named nothing, so the
+    // user's "patches don't match their configured FF7 driver patches" could not be audited. One line per
+    // source track says WHICH part, WHICH GM bank/patch, WHICH FF7 program and WHICH instrument, and says
+    // when a late change re-voiced nothing (the Cloud Smiles trumpet track's bank-1 change sits after its
+    // last note).
+    std::map<int, std::vector<const PatchResolution*>> byTrack;
+    for (const PatchResolution& record : patchResolutions) byTrack[record.sourceTrack].push_back(&record);
+    std::ostringstream head;
+    head << "patches: " << stats.patchTotal << " program change(s) on " << byTrack.size()
+         << " source track(s), " << stats.patchMatches
+         << " resolved through the instrument definitions' GM settings";
+    out.report.push_back(head.str());
+
+    for (const auto& entry : byTrack) {
+      const int sourceTrack = entry.first;
+      std::int32_t lastNoteTick = -1;
+      for (const ChannelState& ch : channels) {
+        const auto found = ch.sourceTracks.find(sourceTrack);
+        if (found != ch.sourceTracks.end()) lastNoteTick = std::max(lastNoteTick, found->second.lastNoteTick);
+      }
+      std::ostringstream line;
+      line << "patch: source track " << sourceTrack;
+      if (sourceTrack >= 0 && static_cast<std::size_t>(sourceTrack) < parsed.trackNames.size() &&
+          !parsed.trackNames[static_cast<std::size_t>(sourceTrack)].empty()) {
+        line << " \"" << parsed.trackNames[static_cast<std::size_t>(sourceTrack)] << "\"";
+      }
+      line << ':';
+      bool first = true;
+      std::string previousKey;
+      for (const PatchResolution* record : entry.second) {
+        // A DAW often writes the same change twice; one line per distinct change is enough.
+        const std::string key = std::to_string(record->gmBank) + "/" + std::to_string(record->gmPatch);
+        if (!first && key == previousKey) continue;
+        previousKey = key;
+        line << (first ? " " : "; ");
+        first = false;
+        line << "GM " << record->gmPatch << " bank " << record->gmBank << " -> ";
+        if (record->resolved) {
+          line << "FF7 program " << record->program << " \"" << model.labelForProgram(record->program)
+               << "\"";
+        } else {
+          line << "no FF7 instrument matches (the GM patch number is used as the program)";
+        }
+        if (record->exactClaimants > 1) {
+          line << " [AMBIGUOUS: " << record->exactClaimants << " instruments claim this exact bank+patch]";
+        }
+        if (lastNoteTick >= 0 && record->tick > lastNoteTick) {
+          line << " (after the part's last note at tick " << lastNoteTick << ": re-voiced nothing)";
+        }
+      }
+      out.report.push_back(line.str());
+    }
+
+    // N-WAY AMBIGUITY, ONCE PER PATCH: GM 48 has six FF7 claimants in the FF7 instrument definitions
+    // (banks 0..5), so a file that selects bank 0 silently gets the first one. The report names all of
+    // them so the user can see exactly which choice the resolution made instead of guessing.
+    std::set<std::pair<int, int>> reported;
+    for (const PatchResolution& record : patchResolutions) {
+      if (record.patchClaimants <= 1) continue;
+      if (!reported.insert(std::make_pair(record.gmBank, record.gmPatch)).second) continue;
+      ++stats.patchAmbiguousPatches;
+      // OUR OWN API NAMES EVERY CLAIMANT (`InstrumentModel::describeGmResolution`, docs/153 §153.11k):
+      // the GM pair, the FF7 program the lookup actually chose, and every instrument that claims the
+      // patch with its bank. The FF7 catalogue's six GM 48 strings are why this line exists.
+      out.report.push_back("patch ambiguity: " + model.describeGmResolution(record.gmBank, record.gmPatch));
+    }
+    if (stats.patchAmbiguousPatches > 0) {
+      out.applied.push_back("patches: " + std::to_string(stats.patchAmbiguousPatches) +
+                            " GM patch number(s) are claimed by several FF7 instruments; each is named "
+                            "in the report");
+    }
+  }
+  // ---- what the target can actually hold ------------------------------------------------------
+  // THE FF7 PLAYER OWNS 24 TRACKS. This import is deliberately part-per-lane (the user asked each
+  // single-patch source track to keep its own lane), so a 20-part song with polyphonic piano/harp parts can
+  // exceed the target's ceiling; the extra lanes then do not sound on play until the export/consolidate
+  // step merges them. The old importer was over the budget too (35 lanes) and said nothing. This line is
+  // the honest count, not a new merge: merging across parts here would undo the per-part lanes.
+  {
+    const config::TargetVoiceBudget budget = config::targetVoiceBudget(target);
+    if (budget.maxTracks > 0 && static_cast<int>(seq.tracks.size()) > budget.maxTracks) {
+      std::ostringstream line;
+      line << "track layout: " << seq.tracks.size() << " lane(s) exceed the " << target << " target's "
+           << budget.maxTracks << "-track format ceiling; " << (static_cast<int>(seq.tracks.size()) - budget.maxTracks)
+           << " lane(s) will not sound on play until the export/consolidate step merges them";
+      out.report.push_back(line.str());
+      out.applied.push_back("layout: " + std::to_string(seq.tracks.size()) +
+                            " lane(s) imported, target " + std::to_string(budget.maxTracks) +
+                            " tracks; consolidation is an export-time decision");
+    }
+  }
+  {
+    // THE DRUM ROUTING SENTENCE. Channel 10 is the only drum channel; when a file has no note there the
+    // report says so, and names the channel that carries the most notes instead - the Cloud Smiles file's
+    // 695-note part is on MIDI channel 16 (GM channel numbering) and is melodic, so it is NOT a kit.
+    if (stats.drumNotes == 0) {
+      std::ostringstream line;
+      line << "drum routing: no note is on MIDI channel 10, so nothing is routed as drums";
+      int busiestChannel = -1;
+      int busiestNotes = 0;
+      for (int channelIndex = 0; channelIndex < 16; ++channelIndex) {
+        if (stats.channelNotes[channelIndex] > busiestNotes) {
+          busiestNotes = stats.channelNotes[channelIndex];
+          busiestChannel = channelIndex;
+        }
+      }
+      if (busiestChannel >= 0) {
+        line << " (MIDI channel " << (busiestChannel + 1) << " carries " << busiestNotes
+             << " melodic note(s))";
+      }
+      out.report.push_back(line.str());
+    }
   }
   // WHAT IS STILL NOT CONVERTED, named rather than silently absent (AGENTS §1: every loss gets a report line).
   // The meter events ARE written now (0xFD above); GM2 NRPN envelope/LFO values have no converter path yet, so

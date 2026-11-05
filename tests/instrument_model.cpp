@@ -30,6 +30,7 @@ void check(bool condition, const char* what, const std::string& got, const std::
 
 #define CHECK(cond, what, got, want) check((cond), (what), (got), (want), __FILE__, __LINE__)
 
+using akseq::config::GmClaimants;
 using akseq::config::Instrument;
 using akseq::config::InstrumentKind;
 using akseq::config::InstrumentNames;
@@ -308,6 +309,242 @@ void testInstrumentJsonRoundTrips() {
   const Instrument* reloaded11 = model2.instrumentForProgram(11);
   CHECK(reloaded11 != nullptr && reloaded11->generalMidiBank == 1, "reloaded bank 1",
         reloaded11 ? std::to_string(reloaded11->generalMidiBank) : "", "1");
+}
+
+// --- GM ambiguity: the SIX claimants of patch 48, and what the lookup does with them -----------------
+//
+// THE MEASURED CASE. instruments/ff7.instruments.json maps the FF7 string family onto six GM patch 48
+// records, one per bank: 42 "strings" (bank 0), 60 "gSTR" (1), 62 "Jstr" (2), 67 "Jstr" (3), 83 "stringsN"
+// (4), 84 "stringsF" (5). The MIDI import that prompted this API sent its string tracks on bank 0, so
+// `instrumentForGm(0, 48)` answered program 42 for every one of them and the report named nothing. These
+// tests pin the two facts a report must be able to state: WHO resolved, and WHICH other instruments claimed
+// the patch.
+//
+// FIXTURE-FREE like the rest of this file (the rows are built into the model), so the test runs with no
+// catalogue present and cannot be softened by a missing fixture.
+
+struct GmRow {
+  int program;
+  const char* name;
+  int bank;
+  int patch;
+};
+
+constexpr GmRow kGm48Rows[] = {
+    {42, "strings", 0, 48},  {60, "gSTR", 1, 48},      {62, "Jstr", 2, 48},
+    {67, "Jstr", 3, 48},     {83, "stringsN", 4, 48},  {84, "stringsF", 5, 48},
+};
+
+InstrumentModel modelWithGmRows(const GmRow* rows, std::size_t count, std::size_t articulationCount) {
+  InstrumentModel model = modelFromBank(articulationCount, InstrumentNames{}, 128);
+  for (std::size_t i = 0; i < count; ++i) {
+    Instrument* instrument = const_cast<Instrument*>(model.instrumentForProgram(rows[i].program));
+    if (instrument == nullptr) continue;
+    instrument->name = rows[i].name;
+    instrument->generalMidiPatch = rows[i].patch;
+    instrument->generalMidiBank = rows[i].bank;
+  }
+  return model;
+}
+
+void testGmClaimantsExposeAllSixGm48Strings() {
+  const InstrumentModel model = modelWithGmRows(kGm48Rows, std::size(kGm48Rows), 0);
+
+  // (a) THE LEGACY LOOKUP, unchanged: bank 0 answers program 42 because it is the only exact bank-0
+  // claimant, not because anything preferred "strings".
+  const Instrument* resolved = model.instrumentForGm(0, 48);
+  CHECK(resolved != nullptr, "gm48: the lookup resolves bank 0", resolved ? "found" : "nullptr", "found");
+  CHECK(resolved != nullptr && resolved->program == 42, "gm48: bank 0 resolves to program 42",
+        resolved ? std::to_string(resolved->program) : "nullptr", "42");
+
+  // (b) ALL SIX claimants, split by tier.
+  const GmClaimants claims = model.claimantsForGm(0, 48);
+  CHECK(claims.exact.size() == 1, "gm48: one exact bank-0 claimant",
+        std::to_string(claims.exact.size()), "1");
+  CHECK(claims.exact.size() == 1 && claims.exact.front()->program == 42,
+        "gm48: the exact claimant is program 42",
+        claims.exact.empty() ? "none" : std::to_string(claims.exact.front()->program), "42");
+  CHECK(claims.patchOnly.size() == 5, "gm48: the other five claim only the patch",
+        std::to_string(claims.patchOnly.size()), "5");
+  const int expectedPrograms[] = {60, 62, 67, 83, 84};
+  bool modelOrder = claims.patchOnly.size() == 5;
+  for (std::size_t i = 0; modelOrder && i < 5; ++i) {
+    modelOrder = claims.patchOnly[i]->program == expectedPrograms[i];
+  }
+  std::string listed;
+  for (const Instrument* claimant : claims.patchOnly) {
+    if (!listed.empty()) listed += ',';
+    listed += std::to_string(claimant->program);
+  }
+  CHECK(modelOrder, "gm48: patch-only claimants are listed in model order", listed, "60,62,67,83,84");
+  CHECK(claims.claimantCount() == 6, "gm48: all six claimants are exposed",
+        std::to_string(claims.claimantCount()), "6");
+
+  // (c) THE TWO AMBIGUITY FLAGS ARE DIFFERENT FACTS. Bank 0 has ONE exact claimant, so the resolution is not
+  // a tie at the tier the lookup searched; the PATCH is still six-way ambiguous because the other five string
+  // sounds exist on other banks.
+  CHECK(!claims.exactTierAmbiguous(), "gm48: the bank-0 exact tier is NOT ambiguous",
+        claims.exactTierAmbiguous() ? "ambiguous" : "not ambiguous", "not ambiguous");
+  CHECK(claims.patchAmbiguous(), "gm48: the patch IS 6-way ambiguous",
+        claims.patchAmbiguous() ? "ambiguous" : "unique", "ambiguous");
+  CHECK(claims.resolved == resolved, "gm48: resolved is the instrument the lookup returned",
+        claims.resolved == resolved ? "the same record" : "a different record", "the same record");
+
+  // (d) EVERY TITLE resolves through labelForProgram, and every bank resolves to its own record - so a
+  // report can name the six without reading `Instrument::name` itself.
+  for (const GmRow& row : kGm48Rows) {
+    const GmClaimants one = model.claimantsForGm(row.bank, row.patch);
+    const std::string where = "gm48: bank " + std::to_string(row.bank);
+    CHECK(one.exact.size() == 1, (where + " has exactly one exact claimant").c_str(),
+          std::to_string(one.exact.size()), "1");
+    CHECK(one.resolved != nullptr && one.resolved->program == row.program,
+          (where + " resolves to its own program").c_str(),
+          one.resolved ? std::to_string(one.resolved->program) : "nullptr",
+          std::to_string(row.program));
+    CHECK(model.labelForProgram(row.program) == row.name, (where + " labels its program by name").c_str(),
+          model.labelForProgram(row.program), row.name);
+  }
+
+  // THE REPORT LINE ITSELF, as exact text: determinism is the contract, because the importer may put this in
+  // a report the user compares between runs.
+  const std::string description = model.describeGmResolution(0, 48);
+  const std::string wanted =
+      "GM 48 bank 0 -> program 42 \"strings\"; 6 instruments claim GM 48: "
+      "42 strings (bank 0), 60 gSTR (bank 1), 62 Jstr (bank 2), 67 Jstr (bank 3), "
+      "83 stringsN (bank 4), 84 stringsF (bank 5)";
+  CHECK(description == wanted, "gm48: the report names the resolution AND every claimant", description,
+        wanted);
+  CHECK(description == model.describeGmResolution(0, 48), "gm48: the report is deterministic", description,
+        model.describeGmResolution(0, 48));
+  CHECK(description.find("ambiguous") == std::string::npos,
+        "gm48: a unique exact tier is not called ambiguous", description, "no \"ambiguous\"");
+
+  // AN UNUSED BANK FALLS BACK TO THE BANK-0 CLAIMANT and the line still says which bank was asked for.
+  const GmClaimants fallback = model.claimantsForGm(7, 48);
+  CHECK(fallback.exact.empty(), "gm48: an unused bank has no exact claimant",
+        std::to_string(fallback.exact.size()), "0");
+  CHECK(fallback.resolved != nullptr && fallback.resolved->program == 42,
+        "gm48: an unused bank falls back to the bank-0 claimant",
+        fallback.resolved ? std::to_string(fallback.resolved->program) : "nullptr", "42");
+  CHECK(model.describeGmResolution(7, 48).rfind("GM 48 bank 7 -> program 42 \"strings\"; ", 0) == 0,
+        "gm48: the report names the bank that was asked for", model.describeGmResolution(7, 48),
+        "GM 48 bank 7 -> program 42 \"strings\"; ...");
+
+  // A NAMELESS INSTRUMENT MUST STILL READ: the label is labelForProgram's fallback, not two empty quotes.
+  InstrumentModel unnamed = modelWithGmRows(kGm48Rows, std::size(kGm48Rows), 0);
+  Instrument* nameless = const_cast<Instrument*>(unnamed.instrumentForProgram(62));
+  if (nameless != nullptr) {
+    nameless->name.clear();
+    CHECK(unnamed.labelForProgram(62) == "Program 62", "gm48: an unnamed claimant gets a numbered label",
+          unnamed.labelForProgram(62), "Program 62");
+    CHECK(unnamed.describeGmResolution(2, 48).find("\"Program 62\"") != std::string::npos,
+          "gm48: the report uses the numbered label for an unnamed instrument",
+          unnamed.describeGmResolution(2, 48), "... \"Program 62\" ...");
+  } else {
+    CHECK(false, "gm48: program 62 exists", "nullptr", "a record");
+  }
+}
+
+void testGmClaimantsMarkSameBankExactAmbiguity() {
+  // TWO INSTRUMENTS ON THE SAME (bank, patch): the first-match rule is a coin flip here, and the API must
+  // say so. The catalogue's job is not to do this; the report's job is not to hide it.
+  constexpr GmRow kTwoOnOneBank[] = {{10, "strings", 0, 48}, {25, "gSTR", 0, 48}};
+  const InstrumentModel model = modelWithGmRows(kTwoOnOneBank, std::size(kTwoOnOneBank), 0);
+
+  const GmClaimants claims = model.claimantsForGm(0, 48);
+  CHECK(claims.exact.size() == 2, "same-bank: both claimants are exact",
+        std::to_string(claims.exact.size()), "2");
+  CHECK(claims.patchOnly.empty(), "same-bank: nothing sits on another bank",
+        std::to_string(claims.patchOnly.size()), "0");
+  CHECK(claims.claimantCount() == 2, "same-bank: two claimants total",
+        std::to_string(claims.claimantCount()), "2");
+  CHECK(claims.exactTierAmbiguous(), "same-bank: the exact tier IS ambiguous",
+        claims.exactTierAmbiguous() ? "ambiguous" : "unique", "ambiguous");
+  CHECK(claims.patchAmbiguous(), "same-bank: the patch is ambiguous",
+        claims.patchAmbiguous() ? "ambiguous" : "unique", "ambiguous");
+
+  // THE LEGACY ANSWER IS UNCHANGED (program 10, model order), and `resolved` is that same record - a caller
+  // quoting "resolved" quotes what the import wrote, while the report can say it was a tie.
+  const Instrument* resolved = model.instrumentForGm(0, 48);
+  CHECK(resolved != nullptr && resolved->program == 10,
+        "same-bank: instrumentForGm still answers by model order",
+        resolved ? std::to_string(resolved->program) : "nullptr", "10");
+  CHECK(claims.resolved == resolved, "same-bank: resolved is the legacy answer",
+        claims.resolved == resolved ? "the same record" : "a different record", "the same record");
+  CHECK(!claims.exact.empty() && claims.exact.front() == resolved,
+        "same-bank: the first named claimant is the one the lookup picked",
+        claims.exact.empty() ? "none" : std::to_string(claims.exact.front()->program), "10");
+
+  const std::string description = model.describeGmResolution(0, 48);
+  const std::string wanted =
+      "GM 48 bank 0 -> program 10 \"strings\"; 2 instruments claim GM 48: "
+      "10 strings (bank 0), 25 gSTR (bank 0); ambiguous exact tier: 2 instruments claim GM 48 bank 0";
+  CHECK(description == wanted, "same-bank: the report marks the exact tier ambiguous", description, wanted);
+  CHECK(description.find("ambiguous") != std::string::npos,
+        "same-bank: the report contains the ambiguity statement", description, "contains ambiguous");
+}
+
+void testGmClaimantsRejectNonGmPatchesAndReportSampleFallback() {
+  // A FRESH MODEL CLAIMS NOTHING. -1 is "not assigned", not "patch minus one": the claimant walk must not
+  // list every unassigned instrument under "GM -1", even though the legacy raw lookup does answer program 0
+  // for it (pinned here so nobody "fixes" that by accident while making this API match it).
+  InstrumentModel defaults = modelFromBank(128, InstrumentNames{}, 128);
+  const GmClaimants unassigned = defaults.claimantsForGm(0, -1);
+  CHECK(unassigned.claimantCount() == 0, "non-gm: an unassigned default is not a claimant",
+        std::to_string(unassigned.claimantCount()), "0");
+  CHECK(unassigned.resolved == nullptr, "non-gm: an unassigned default resolves to nothing",
+        unassigned.resolved != nullptr ? "a record" : "nullptr", "nullptr");
+  CHECK(defaults.instrumentForGm(0, -1) != nullptr,
+        "non-gm: the legacy raw lookup is unchanged for -1", "found", "found");
+  CHECK(defaults.describeGmResolution(0, -1) == "GM -1 bank 0 -> unresolved; no instrument claims GM -1",
+        "non-gm: the report names an unassigned patch as unresolved",
+        defaults.describeGmResolution(0, -1), "GM -1 bank 0 -> unresolved; no instrument claims GM -1");
+
+  // 128 IS THE FF4 DRUM MARKER, NOT A GM PATCH. `instrumentForGm` matches the raw stored integer, so it still
+  // answers; the claimant API (and the report) treats 128 as not a GM patch, per the name-matching comment in
+  // the header. The divergence is the point of pinning both.
+  Instrument* drumMarked = const_cast<Instrument*>(defaults.instrumentForProgram(5));
+  if (drumMarked != nullptr) {
+    drumMarked->generalMidiPatch = 128;
+    drumMarked->generalMidiBank = 0;
+    CHECK(defaults.instrumentForGm(0, 128) != nullptr,
+          "non-gm: the legacy raw lookup still matches 128", "found", "found");
+    const GmClaimants notGm = defaults.claimantsForGm(0, 128);
+    CHECK(notGm.claimantCount() == 0 && notGm.resolved == nullptr,
+          "non-gm: a drum marker is not a GM patch and has no claimants",
+          std::to_string(notGm.claimantCount()), "0");
+    CHECK(defaults.describeGmResolution(0, 128) ==
+              "GM 128 bank 0 -> unresolved; no instrument claims GM 128",
+          "non-gm: the report refuses a drum marker as a patch",
+          defaults.describeGmResolution(0, 128),
+          "GM 128 bank 0 -> unresolved; no instrument claims GM 128");
+  } else {
+    CHECK(false, "non-gm: program 5 exists", "nullptr", "a record");
+  }
+
+  // THE LOOKUP'S LAST RESORT IS A SAMPLE'S GM FIELDS. The report must not claim an instrument when none
+  // does; it names the program the import wrote and says where the answer came from.
+  InstrumentNames names;
+  names.set(1, "piano");
+  InstrumentModel sampleClaim = modelFromBank(128, names, 128);
+  Sample* sample = sampleClaim.sampleById(1);
+  CHECK(sample != nullptr, "sample-fallback: sample 1 exists", sample ? "found" : "nullptr", "found");
+  if (sample == nullptr) return;
+  sample->generalMidiPatch = 10;
+  const Instrument* resolved = sampleClaim.instrumentForGm(0, 10);
+  CHECK(resolved != nullptr && resolved->program == 1,
+        "sample-fallback: the lookup resolves through the sample",
+        resolved ? std::to_string(resolved->program) : "nullptr", "1");
+  const GmClaimants claims = sampleClaim.claimantsForGm(0, 10);
+  CHECK(claims.claimantCount() == 0, "sample-fallback: no INSTRUMENT claims the patch",
+        std::to_string(claims.claimantCount()), "0");
+  CHECK(claims.resolved == resolved, "sample-fallback: resolved still reports what the lookup wrote",
+        claims.resolved == resolved ? "the same record" : "a different record", "the same record");
+  CHECK(sampleClaim.describeGmResolution(0, 10) ==
+            "GM 10 bank 0 -> program 1 \"piano\"; no instrument claims GM 10 (resolved through a sample)",
+        "sample-fallback: the report says the resolution came from a sample",
+        sampleClaim.describeGmResolution(0, 10),
+        "GM 10 bank 0 -> program 1 \"piano\"; no instrument claims GM 10 (resolved through a sample)");
 }
 
 }  // namespace
@@ -1267,6 +1504,9 @@ int main() {
   testManifestRoundTripsEveryUserField();
   testManifestIgnoresWhatItDoesNotKnow();
   testInstrumentJsonRoundTrips();
+  testGmClaimantsExposeAllSixGm48Strings();
+  testGmClaimantsMarkSameBankExactAmbiguity();
+  testGmClaimantsRejectNonGmPatchesAndReportSampleFallback();
   testEveryFf4SampleFindsItsFf7Instrument();
   testTheSameNameWrittenDifferentlyMatchesTheSame();
   testKindIsAHardFilter();

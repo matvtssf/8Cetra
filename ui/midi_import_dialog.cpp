@@ -222,6 +222,15 @@ MidiImportDialog::MidiImportDialog(const Theme& theme, akseq::midi::MidiAnalysis
   legato_->addItem(locText("midiimport.legato.baked"));
   legato_->addItem(locText("midiimport.legato.slur"));
   touchForm->addRow(locText("midiimport.legato"), legato_);
+  // THE SLUR INFERENCE ROW (docs/153 §153.11k). It is not the CC 68 row above: this file (and most MIDI
+  // files) carry no legato state at all, so the converter infers slur runs from the part's own notes -
+  // one sounding voice per part; chords and overlapping parts are refused and named in the report.
+  autoSlur_ = new QComboBox(touchCard);
+  autoSlur_->setObjectName(QStringLiteral("midiImportAutoSlur"));
+  autoSlur_->addItem(locText("midiimport.autoslur.auto"));
+  autoSlur_->addItem(locText("midiimport.autoslur.off"));
+  autoSlur_->setToolTip(locText("midiimport.autoslur.desc"));
+  touchForm->addRow(locText("midiimport.autoslur"), autoSlur_);
   touchLayout->addLayout(touchForm);
   leftColumn->addWidget(presetsCard);
   leftColumn->addWidget(touchCard);
@@ -468,6 +477,13 @@ void MidiImportDialog::refreshForTarget() {
         "midiimport.aftertouch.unavailable");
   offer(legato_, legatoDetected_, legatoAvailable_, "midiimport.legato.none",
         "midiimport.legato.unavailable");
+  // The slur inference is available whenever the TARGET has a slur command; it does not need the file to
+  // carry a CC 68 switch (the inference is exactly the case where the file carries none).
+  if (autoSlur_ != nullptr) {
+    autoSlur_->setEnabled(legatoAvailable_);
+    autoSlur_->setToolTip(legatoAvailable_ ? locText("midiimport.autoslur.desc")
+                                           : locText("midiimport.autoslur.unavailable"));
+  }
   // Repeats has no "not detected" state: folding is offered whenever the target can carry a loop,
   // whether or not the file repeats a bar (the file's own loop marker drives the checkbox below it).
   offer(repeats_, true, repeatsAvailable_, "", "midiimport.repeats.unavailable");
@@ -559,6 +575,9 @@ void MidiImportDialog::applyPreset(int presetIndex) {
   if (legato_ != nullptr) {
     legato_->setCurrentIndex(recommended && legatoDetected_ && legatoAvailable_ ? 1 : 0);
   }
+  if (autoSlur_ != nullptr) {
+    autoSlur_->setCurrentIndex(0);  // Auto is the recommendation whenever the target can carry a slur
+  }
   if (repeats_ != nullptr) {
     repeats_->setCurrentIndex(recommended && repeatsAvailable_ ? 1 : 0);
     if (loopMarkers_ != nullptr) {
@@ -580,8 +599,14 @@ void MidiImportDialog::applyPreset(int presetIndex) {
     if (vibratoDelay_ != nullptr) {
       vibratoDelay_->setCurrentIndex(0);  // detected delay
       vibratoDelay_->setEnabled(native);
+      // A disabled row with no tooltip reads as broken. The delay and the depth-follows check inherit the
+      // vibrato row's own reason (no CC 1 in the file, or the target has no vibrato command).
+      vibratoDelay_->setToolTip(native ? QString() : vibrato_->toolTip());
     }
-    if (vibratoCustomDelay_ != nullptr) vibratoCustomDelay_->setEnabled(false);
+    if (vibratoCustomDelay_ != nullptr) {
+      vibratoCustomDelay_->setEnabled(false);
+      vibratoCustomDelay_->setToolTip(vibratoDelay_ != nullptr ? vibratoDelay_->toolTip() : QString());
+    }
     if (vibratoDepthFollows_ != nullptr) {
       vibratoDepthFollows_->setChecked(true);
       vibratoDepthFollows_->setEnabled(native);
@@ -619,6 +644,11 @@ void MidiImportDialog::readControlsIntoChoices() {
                           ? akseq::midi::MidiEffectChoice::Native
                           : akseq::midi::MidiEffectChoice::Baked;
   }
+  if (autoSlur_ != nullptr) {
+    choices_.autoSlur = autoSlur_->isEnabled() && autoSlur_->currentIndex() == 1
+                            ? akseq::midi::MidiAutoSlur::Off
+                            : akseq::midi::MidiAutoSlur::Auto;
+  }
   if (repeats_ != nullptr) {
     choices_.repeats.how = repeats_->isEnabled() && repeats_->currentIndex() == 1
                                ? akseq::midi::MidiEffectChoice::Native
@@ -654,8 +684,8 @@ void MidiImportDialog::readControlsIntoChoices() {
 
 QString MidiImportDialog::summary() const {
   return QStringLiteral("midiimport: target=%1 preset=%2 levels=%3 reverb=%4 markers=%5 vibrato=%6 "
-                        "delay=%7 pitch=%8 sustain=%9 aftertouch=%10 legato=%11 repeats=%12 "
-                        "passes=%13 peak=%14")
+                        "delay=%7 pitch=%8 sustain=%9 aftertouch=%10 legato=%11 slur=%12 repeats=%13 "
+                        "passes=%14 peak=%15")
       .arg(fromId(targetDriverId_))
       .arg(preset_ != nullptr ? preset_->currentText() : QString())
       .arg(levels_ != nullptr ? levels_->currentText() : QString())
@@ -668,6 +698,7 @@ QString MidiImportDialog::summary() const {
       .arg(sustain_ != nullptr ? sustain_->currentText() : QString())
       .arg(aftertouch_ != nullptr ? aftertouch_->currentText() : QString())
       .arg(legato_ != nullptr ? legato_->currentText() : QString())
+      .arg(autoSlur_ != nullptr ? autoSlur_->currentText() : QString())
       .arg(repeats_ != nullptr ? repeats_->currentText() : QString())
       .arg(minPasses_ != nullptr ? QString::number(minPasses_->value()) : QString())
       .arg(analysis_.peakNotes);

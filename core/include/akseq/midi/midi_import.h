@@ -112,6 +112,16 @@ struct MidiPatchChoice {
   std::string sf2Path;
 };
 
+// AUTO-SLUR (docs/153 §153.11k, the user's 2026-11-04 Cloud Smiles request): MIDI has no slur state, so
+// the converter INFERS the driver's 0xCC/0xCD slur for each source track that is one legato voice (the
+// strings, brass and winds) and never for a chordal or overlapping part (the piano, the harp). Auto is
+// the default because the inference is the whole point of the option; Off leaves the file's own CC 68
+// legato as the only slur source.
+enum class MidiAutoSlur : std::uint8_t {
+  Auto = 0,  // infer slur runs on monophonic legato source tracks (reported per part)
+  Off = 1,   // write no inferred slur; the file's own legato controllers still map as before
+};
+
 struct MidiImportChoices {
   MidiLevelChoice levels;
   MidiPitchChoice pitch;
@@ -121,6 +131,7 @@ struct MidiImportChoices {
   MidiEffectChoice depthSlides = MidiEffectChoice::Off;
   MidiEffectChoice sustainPedal = MidiEffectChoice::Baked;
   MidiEffectChoice legato = MidiEffectChoice::Baked;
+  MidiAutoSlur autoSlur = MidiAutoSlur::Auto;
   MidiEffectChoice adsr = MidiEffectChoice::Off;
   MidiEffectChoice tuning = MidiEffectChoice::Baked;
   MidiEffectChoice aftertouch = MidiEffectChoice::Off;

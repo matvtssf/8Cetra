@@ -1,9 +1,14 @@
 // Akao Sequencer — MIDI import track layout (docs/153 §153.5).
 //
-// The algorithm is a greedy interval colouring per channel with a ranked free-lane choice, plus a peak
-// concurrency sweep for the hardware voice budget. The eager "reuse any free lane" rule keeps the track
-// count at the interval graph's chromatic number (the peak overlap), which is the minimum any one-note
-// per-track format can do; the ranking is what makes the choice musical instead of arbitrary.
+// The algorithm is a greedy interval colouring per (channel, source-track) partition with a ranked free-lane
+// choice, plus a peak concurrency sweep for the hardware voice budget. The eager "reuse any free lane" rule
+// keeps each partition's track count at the interval graph's chromatic number (the peak overlap), which is
+// the minimum any one-note-per-track format can do; the ranking is what makes the choice musical instead of
+// arbitrary. Two candidate FILTERS run before the ranking: instrument immutability (a used lane of a
+// different program is not a candidate at all, so a program change forces a new lane rather than flipping an
+// existing track's instrument) and the source-track partition (notes from a known SMF source track only share
+// lanes with that same source track, so one channel's ProgramChanges cannot be stamped across imported tracks
+// it does not own). Both are explained in the header's comment.
 
 #include "akseq/midi/midi_track_layout.h"
 
@@ -23,6 +28,7 @@ constexpr int kModelTrackCeiling = 64;
 struct Lane {
   int track = 0;
   int channel = 0;
+  int sourceTrack = -1;  // the SMF source track of this lane's notes (-1 = unpartitioned)
   int program = -1;
   int lastKey = 60;
   int notes = 0;
@@ -64,18 +70,33 @@ bool laneFree(const Lane& lane, const MidiLayoutNote& note) {
   return !lane.used || lane.freeAt <= note.tick;
 }
 
-// The ranked choice among free lanes. Lower is better.
+// LAW 1 — instrument immutability, as a CANDIDATE FILTER (not a cost): a used lane that already carries a
+// known program may not take a note of a different known program. There is no penalty path that still places
+// the note: the lane is simply not a candidate, so the note takes a free same-program lane or forces a new
+// lane instead of flipping the used lane's instrument. `program < 0` on either side is unknown/wildcard, so a
+// caller that does not know the program keeps the old behaviour. (A wildcard lane's program is resolved by
+// the first known program it receives; see place().)
+bool laneProgramCompatible(const Lane& lane, const MidiLayoutNote& note) {
+  if (!lane.used) return true;                             // no instrument yet: any note may start it
+  if (lane.program < 0 || note.program < 0) return true;   // unknown = wildcard, never a mismatch
+  return lane.program == note.program;
+}
+
+// LAW 2 — lane identity. A partitioned note (sourceTrack >= 0) may only join a lane of its own SMF source
+// track; an unpartitioned note (sourceTrack < 0) keeps the old channel-only law and stays among the
+// unpartitioned lanes. The channel test is the caller's (the consolidation pass deliberately packs across
+// channels). Mixing the two kinds is not meaningful and is refused so neither kind can contaminate the other.
+bool laneMatchesSource(const Lane& lane, const MidiLayoutNote& note) {
+  if (note.sourceTrack >= 0) return lane.sourceTrack == note.sourceTrack;
+  return lane.sourceTrack < 0;
+}
+
+// The ranked choice among the free, source-matched, program-compatible lanes. Lower is better.
 long laneCost(const Lane& lane, const MidiLayoutNote& note) {
   long cost = 0;
-  // 1. The lane's own instrument must match if it has one: an articulation change would make the lane
-  //    carry two instruments, which the model can do only by a program change inside the stream. An UNUSED
-  //    lane has no instrument yet, so it must not pay the mismatch (it already pays the unused-lane term
-  //    below). Without `used`, an unused lane cost 101000 and a used lane with a different instrument cost
-  //    100000, so every non-overlapping instrument packed onto Lane 0 (audit finding).
-  if (lane.used && lane.program != note.program) cost += 100000;
-  // 2. Voice leading: stay near the previous pitch. Drums have no pitch line, so this term is skipped.
+  // 1. Voice leading: stay near the previous pitch. Drums have no pitch line, so this term is skipped.
   if (!note.drum) cost += std::abs(note.key - lane.lastKey);
-  // 3. A used lane beats a lane that has never sounded (keeps the track count and the visual grouping).
+  // 2. A used lane beats a lane that has never sounded (keeps the track count and the visual grouping).
   if (lane.notes == 0) cost += 1000;
   return cost;
 }
@@ -94,7 +115,8 @@ MidiLayoutResult planMidiTrackLayout(const std::vector<MidiLayoutNote>& notes,
   result.requiredVoices = peakSimultaneous(notes);
 
   // Work in input order but place in tick order: interval colouring by start time has the optimality
-  // bound, and a stable (tick, channel, input index) order keeps the result deterministic.
+  // bound, and a stable (tick, channel, source track, input index) order keeps the result deterministic and
+  // groups one source track's material by creation order.
   std::vector<int> order(notes.size());
   std::iota(order.begin(), order.end(), 0);
   std::stable_sort(order.begin(), order.end(), [&notes](int a, int b) {
@@ -104,14 +126,22 @@ MidiLayoutResult planMidiTrackLayout(const std::vector<MidiLayoutNote>& notes,
     if (notes[static_cast<std::size_t>(a)].channel != notes[static_cast<std::size_t>(b)].channel) {
       return notes[static_cast<std::size_t>(a)].channel < notes[static_cast<std::size_t>(b)].channel;
     }
+    if (notes[static_cast<std::size_t>(a)].sourceTrack != notes[static_cast<std::size_t>(b)].sourceTrack) {
+      return notes[static_cast<std::size_t>(a)].sourceTrack <
+             notes[static_cast<std::size_t>(b)].sourceTrack;
+    }
     return a < b;
   });
 
   std::vector<Lane> lanes;
-  auto newLane = [&](int channel, bool drum) -> int {
+  // Count of lanes the VoiceLeading allocation had to create because every free lane in the note's
+  // partition was a used lane of a different program (law 1). Reported when non-zero.
+  int programForcedLanes = 0;
+  auto newLane = [&](int channel, bool drum, int sourceTrack) -> int {
     Lane lane;
     lane.track = static_cast<int>(lanes.size());
     lane.channel = channel;
+    lane.sourceTrack = sourceTrack;
     lane.program = -1;
     lane.drum = drum;
     lane.used = false;
@@ -124,6 +154,10 @@ MidiLayoutResult planMidiTrackLayout(const std::vector<MidiLayoutNote>& notes,
       lane.used = true;
       lane.program = note.program;
       lane.drum = note.drum;
+    } else if (lane.program < 0 && note.program >= 0) {
+      // A lane whose first note had an unknown program resolves to the first known one it receives; from
+      // then on law 1 applies to it like any other used lane.
+      lane.program = note.program;
     }
     lane.lastKey = note.key;
     lane.notes += 1;
@@ -139,9 +173,10 @@ MidiLayoutResult planMidiTrackLayout(const std::vector<MidiLayoutNote>& notes,
 
   // ---- allocation ---------------------------------------------------------------------------
   if (options.mode == MidiLayoutOptions::Mode::KeepCurrentAllocation) {
-    // Today's law: reuse the lowest-index free lane on the same channel; create a new one if none is
-    // free; when the ceiling is hit, steal the lane whose current note started earliest (that note is the
-    // one the old importer truncated and lost). Kept as its own branch so "Match current behaviour" is a
+    // Today's law, verbatim: reuse the lowest-index free lane on the same channel; create a new one if none
+    // is free; when the ceiling is hit, steal the lane whose current note started earliest (that note is the
+    // one the old importer truncated and lost). Deliberately NO instrument immutability and NO source-track
+    // partition here: those are VoiceLeading laws, and this branch exists so "Match current behaviour" is a
     // real guarantee, not an approximation.
     for (const int noteIndex : order) {
       const MidiLayoutNote& note = notes[static_cast<std::size_t>(noteIndex)];
@@ -154,7 +189,7 @@ MidiLayoutResult planMidiTrackLayout(const std::vector<MidiLayoutNote>& notes,
       }
       if (chosen < 0) {
         if (static_cast<int>(lanes.size()) < effectiveCeiling) {
-          chosen = newLane(note.channel, note.drum);
+          chosen = newLane(note.channel, note.drum, note.sourceTrack);
         } else {
           // Steal the channel's lane whose current note began earliest.
           std::int32_t oldestOnset = std::numeric_limits<std::int32_t>::max();
@@ -180,9 +215,18 @@ MidiLayoutResult planMidiTrackLayout(const std::vector<MidiLayoutNote>& notes,
       const MidiLayoutNote& note = notes[static_cast<std::size_t>(noteIndex)];
       int chosen = -1;
       long bestCost = std::numeric_limits<long>::max();
+      // True when a free, source-matched lane existed but was refused by law 1 (a used lane of a different
+      // program): then a new lane is created BECAUSE of the program change, and the report counts it.
+      bool blockedByProgram = false;
       for (std::size_t i = 0; i < lanes.size(); ++i) {
         const Lane& lane = lanes[i];
-        if (lane.channel != note.channel || !laneFree(lane, note)) continue;
+        if (lane.channel != note.channel) continue;
+        if (!laneMatchesSource(lane, note)) continue;
+        if (!laneFree(lane, note)) continue;
+        if (!laneProgramCompatible(lane, note)) {
+          blockedByProgram = true;
+          continue;
+        }
         const long cost = laneCost(lane, note);
         if (cost < bestCost || (cost == bestCost && chosen < 0)) {
           bestCost = cost;
@@ -191,7 +235,8 @@ MidiLayoutResult planMidiTrackLayout(const std::vector<MidiLayoutNote>& notes,
       }
       if (chosen < 0) {
         if (static_cast<int>(lanes.size()) < effectiveCeiling) {
-          chosen = newLane(note.channel, note.drum);
+          chosen = newLane(note.channel, note.drum, note.sourceTrack);
+          if (blockedByProgram) ++programForcedLanes;
         } else {
           // The track ceiling is the model's, not a policy: no lane can take a simultaneous note. The
           // converter reports this and the modal already warned; the note is counted as dropped rather
@@ -207,17 +252,26 @@ MidiLayoutResult planMidiTrackLayout(const std::vector<MidiLayoutNote>& notes,
   // ---- track budget: consolidate when the assignment needs more tracks than the target holds -------
   //
   // THIS IS THE USER'S "merge downs to tracks not currently in use at the time" CASE, at import time.
-  // The lanes above are per channel, so eight monophonic channels produce eight tracks even though only
-  // one note sounds at a time. The target may offer 24 (FF7) or 8 (SNES) tracks: notes can be packed onto
-  // a shared track wherever that track's previous note has finished sounding. The first-fit/nearest-key
-  // rule keeps the packing deterministic; a note that fits NOWHERE means more notes sound at once than
-  // the target has tracks, which no packing can fix — it is counted and the report says so.
+  // The lanes above are per (channel, source track), so eight monophonic channels produce eight tracks even
+  // though only one note sounds at a time. The target may offer 24 (FF7) or 8 (SNES) tracks: notes can be
+  // packed onto a shared track wherever that track's previous note has finished sounding. The
+  // first-fit/nearest-key rule keeps the packing deterministic; a note that fits NOWHERE means more notes
+  // sound at once than the target has tracks, which no packing can fix — it is counted and the report says
+  // so.
+  //
+  // TWO LAWS DO NOT BOTH APPLY HERE:
+  //   * the source-track identity is deliberately IGNORED: packing non-overlapping material from different
+  //     channels AND different source tracks onto one target track is the whole point of consolidation, so
+  //     a slot may take any source track (and any channel) that is free at the time;
+  //   * instrument immutability still applies: a USED slot must not take a note of a different program, so
+  //     a target track never gains a program change by being packed. If no free same-program slot exists,
+  //     the note is counted as dropped exactly as an impossible-ceiling drop always has been.
   if (options.mode == MidiLayoutOptions::Mode::VoiceLeading &&
       options.overflow == MidiLayoutOptions::Overflow::Consolidate && options.maxTracks > 0 &&
       static_cast<int>(lanes.size()) > options.maxTracks) {
     const int before = static_cast<int>(lanes.size());
     lanes.clear();
-    for (int slot = 0; slot < options.maxTracks; ++slot) (void)newLane(-1, false);
+    for (int slot = 0; slot < options.maxTracks; ++slot) (void)newLane(-1, false, -1);
     std::fill(result.trackOfNote.begin(), result.trackOfNote.end(), -1);
     result.tracks.clear();
     for (const int noteIndex : order) {
@@ -226,6 +280,7 @@ MidiLayoutResult planMidiTrackLayout(const std::vector<MidiLayoutNote>& notes,
       long bestCost = std::numeric_limits<long>::max();
       for (std::size_t i = 0; i < lanes.size(); ++i) {
         if (!laneFree(lanes[i], note)) continue;
+        if (!laneProgramCompatible(lanes[i], note)) continue;  // law 1 applies in the pack too
         const long cost = laneCost(lanes[i], note);
         if (cost < bestCost || (cost == bestCost && chosen < 0)) {
           bestCost = cost;
@@ -320,6 +375,13 @@ MidiLayoutResult planMidiTrackLayout(const std::vector<MidiLayoutNote>& notes,
          << " track(s); peak simultaneous " << result.requiredVoices;
     if (options.maxTracks > 0) line << ", target track ceiling " << options.maxTracks;
     if (options.maxVoices > 0) line << ", target voices " << options.maxVoices;
+    result.lines.push_back(line.str());
+  }
+  if (programForcedLanes > 0) {
+    // Law 1's own line, so the modal can say why the track count grew and no lane's program is a flip.
+    std::ostringstream line;
+    line << "track layout: " << programForcedLanes
+         << " program-change lane(s) forced by instrument immutability";
     result.lines.push_back(line.str());
   }
   if (result.overTrackBudget) {

@@ -105,6 +105,11 @@ set(AKSEQ_CORE_SOURCES
   # splitting, the target's track/voice budget, temporal consolidation ("merge into tracks free at the
   # time") and the explicit steal/keep policies. Pure and deterministic; the converter builds from it.
   src/midi/midi_track_layout.cpp
+  # THE MIDI AUTO-SLUR PLANNER (midi_slur.h): the conservative per-source-track law that decides which
+  # imported MIDI parts become 0xCC SlurOn / 0xCD SlurOff spans (one sounding voice, legato overlaps
+  # allowed, chords and held voices refused whole-track). Pure and deterministic; the converter emits the
+  # two commands per run from it. The law's evidence lives in the header.
+  src/midi/midi_slur.cpp
   # THE MIDI MODULATION DETECTOR (midi_modulation.h, docs/153 §153.3/§153.4): turns a CC 1 stream and
   # the channel's note spans into delay/constant/ramp/rate/depth facts. Shared by the analysis report and
   # the converter so what the modal shows and what is emitted cannot diverge.

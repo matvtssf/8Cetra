@@ -280,6 +280,13 @@ add_executable(midi_track_layout midi_track_layout.cpp)
 target_link_libraries(midi_track_layout PRIVATE akseq_core)
 target_compile_options(midi_track_layout PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
 add_test(NAME midi_track_layout COMMAND midi_track_layout)
+# THE MIDI AUTO-SLUR PLANNER (midi_slur.h): which source tracks become slur runs (one sounding voice),
+# why a chord or a held voice refuses a whole track, the offTick rule, gap tolerance and determinism.
+# Fixture-free; the real-file measurements behind the law are in the header.
+add_executable(midi_slur midi_slur.cpp)
+target_link_libraries(midi_slur PRIVATE akseq_core)
+target_compile_options(midi_slur PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
+add_test(NAME midi_slur COMMAND midi_slur)
 # THE MIDI MODULATION DETECTOR (docs/153 §153.3/§153.4, midi_modulation.h): constant / delayed / ramp /
 # oscillating CC 1 shapes, shared by the analysis report and the converter. Fixture-free.
 add_executable(midi_modulation midi_modulation.cpp)
