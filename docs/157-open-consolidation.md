@@ -70,3 +70,38 @@ became one "Export" whose modal decides the format (docs/153 §153.2). Open had 
 * The MIDI options modal is not flattened: consolidation is routing, not removal of capability.
 * `importMidiForCheck` / `adoptImportedMidi` remain one shared adoption body for the card route and the
   headless seam.
+
+## 157.5 The modal brought to the design standard, two columns (2026-11-04, later the same day)
+
+The user's follow-ups: *"fancy up that midi import modal … modernize it and bring it up to design
+standards similar to what the other modals"*, then *"prioritize making the layout a 2 column layout
+and section off the options into their own areas … put the status text on the bottom"*.
+
+* The modal now uses the other modals' idiom (`ui/export_dialog.cpp`'s `dialogCard` frame,
+  `help_dialogs.cpp`'s right-aligned `QFormLayout`, `dialogNote` helper lines, a bold in-card section
+  header, the muted `openCardDesc` sentence under the title): a muted description, then **two columns
+  of sectioned cards** — left: Output driver (picker + full-width budget note), Presets and levels,
+  Pedals and touch; right: Vibrato and pitch slides, Repeated bars and loops — then a **full-width
+  status strip** ("Detected in the file" + the analysis pane + the GM-defaults footnote) at the
+  bottom. New keys `midiimport.desc`, `midiimport.section.presets/touch/gestures` (en + ja).
+* **A disabled input now LOOKS disabled** (`ui/theme.cpp`): there was no `:disabled` rule for
+  `QComboBox`/`QLineEdit`/`QSpinBox`, so the modal's deliberately inert rows — the file has no such
+  gesture, each says so in its tooltip — rendered identical to live ones and the user reported
+  *"these dropdowns don't seem to be responding"*. Measured with an env-gated row dump
+  (`AKSEQ_MIDI_GEO=1` prints each row's enabled state and tooltip): on a file without sustain /
+  aftertouch / legato / CC 1 / slides those rows are `DISABLED` **by design** and the enabled rows
+  respond. The theme now dims disabled inputs (`@textFaint` ink), the same treatment its disabled
+  buttons, checkboxes and menu items already had.
+* **The honest minimum** (`MidiImportDialog::showEvent`): the forms measure their rows before the
+  stylesheet's fonts apply, so `minimumSizeHint()` understates the real need and the dialog opened
+  squeezing its forms — measured as the four-row presets card's rows at 26px pitch under 32px combos,
+  first seen as overlapping text. The card-order A/B (same card breaking at the top and at the bottom
+  of the column) ruled out content, and the forced-height probe ruled out the capture: it is
+  compression. Pinning `setMinimumSize(sizeHint())` on first show makes the window grow instead.
+* The redundant file-summary line under the section header is gone (the pane's first line IS that
+  sentence; carrying both made the page tall enough to squeeze). `midiimport.summary` stays in the
+  catalogs, unreached, as with other retired keys.
+* Verified on the probe link (the canonical `akseq-qt.exe` link is refused while the user's own app
+  holds the file — LNK1104, to be retried for packaging): zero warnings in the touched TUs, ctest
+  212/212, `--ui-strings` en + ja 331/331, `--selftest-ui` PASS, `--import-midi test.mid` bare-launch
+  applied, and the modal screenshot inspected through every iteration above.

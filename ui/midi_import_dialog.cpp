@@ -23,12 +23,17 @@
 #include <QCheckBox>
 #include <QComboBox>
 #include <QDialogButtonBox>
+#include <QFont>
+#include <QFormLayout>
+#include <QFrame>
 #include <QHBoxLayout>
 #include <QLabel>
 #include <QMouseEvent>
 #include <QPlainTextEdit>
 #include <QPushButton>
 #include <QSpinBox>
+#include <QVBoxLayout>
+#include <QShowEvent>
 #include <QWindow>
 
 #include <cstddef>
@@ -63,7 +68,7 @@ MidiImportDialog::MidiImportDialog(const Theme& theme, akseq::midi::MidiAnalysis
   setWindowTitle(locText("midiimport.title"));
   setWindowFlags(Qt::Dialog | Qt::FramelessWindowHint);
   setModal(true);
-  setMinimumWidth(680);
+  setMinimumWidth(760);
   setStyleSheet(theme_.dialogStyleSheet());
 
   auto* column = new QVBoxLayout(this);
@@ -80,33 +85,78 @@ MidiImportDialog::MidiImportDialog(const Theme& theme, akseq::midi::MidiAnalysis
   headerRow->addWidget(makeModalCloseButton(this));
   column->addLayout(headerRow);
 
-  // ---- file summary --------------------------------------------------------------------------
-  auto* summary = new QLabel(
-      locText("midiimport.summary",
-              {{"format", std::to_string(analysis_.format)},
-               {"division", std::to_string(analysis_.division)},
-               {"tracks", std::to_string(analysis_.foundTracks)},
-               {"channels", std::to_string(analysis_.activeChannels)},
-               {"notes", std::to_string(analysis_.noteCount)},
-               {"seconds", std::to_string(static_cast<long long>(analysis_.estimatedSeconds))}}),
-      this);
-  summary->setWordWrap(true);
-  summary->setObjectName(QStringLiteral("midiImportSummary"));
-  column->addWidget(summary);
+  // WHAT THIS MODAL IS, in one muted sentence under the title — the same placement as the other modals'
+  // descriptions (Export's note, Preferences' hints). The user's 2026-11-04 order was "modernize it and
+  // bring it up to design standards similar to what the other modals are using", and this modal's old
+  // shape differed from them in exactly three ways: no description, no framed cards, and a ragged
+  // left-aligned label column. All three are answered here.
+  auto* desc = new QLabel(locText("midiimport.desc"), this);
+  desc->setWordWrap(true);
+  desc->setObjectName(QStringLiteral("openCardDesc"));
+  column->addWidget(desc);
 
-  // ---- target driver and its budget -----------------------------------------------------------
+  // A BOLD IN-CARD SECTION HEADING, the same treatment as PreferencesDialog's "Status" heading
+  // (help_dialogs.cpp sectionLabel — a plain label with a bold font, because the theme styles bold
+  // section text through the font, not through an object name).
+  const auto sectionHeader = [this](const QString& text) {
+    auto* label = new QLabel(text, this);
+    QFont font = label->font();
+    font.setBold(true);
+    label->setFont(font);
+    return label;
+  };
+
+  // THE TWO LAYOUT HELPERS. `makeCard` is the export modal's `dialogCard` frame; `makeForm` is the
+  // Preferences pages' right-aligned form. Five option cards and one status strip are built from
+  // them, so the sections cannot drift apart in spacing or alignment.
+  const auto makeCard = [this](QVBoxLayout*& layout) {
+    auto* card = new QFrame(this);
+    card->setObjectName(QStringLiteral("dialogCard"));
+    layout = new QVBoxLayout(card);
+    layout->setContentsMargins(16, 14, 16, 14);
+    layout->setSpacing(8);
+    return card;
+  };
+  const auto makeForm = []() {
+    auto* f = new QFormLayout();
+    f->setContentsMargins(0, 0, 0, 0);
+    f->setHorizontalSpacing(16);
+    f->setVerticalSpacing(9);
+    f->setLabelAlignment(Qt::AlignRight | Qt::AlignVCenter);
+    f->setFieldGrowthPolicy(QFormLayout::ExpandingFieldsGrow);
+    return f;
+  };
+
+  // ---- THE OPTIONS: TWO COLUMNS OF SECTIONED CARDS (the user, 2026-11-04: "prioritize making the
+  // layout a 2 column layout and section off the options into their own areas"). The left column
+  // carries the machine and the mix; the right carries the performance gestures and the structure.
+  auto* twoColumns = new QHBoxLayout();
+  twoColumns->setSpacing(10);
+  auto* leftColumn = new QVBoxLayout();
+  leftColumn->setSpacing(10);
+  auto* rightColumn = new QVBoxLayout();
+  rightColumn->setSpacing(10);
+  twoColumns->addLayout(leftColumn, 1);
+  twoColumns->addLayout(rightColumn, 1);
+
+  // NOTE PLACEMENT: a section's helper text is a FULL-WIDTH note under its form, never a field row
+  // inside it. A word-wrapped QLabel placed in a QFormLayout field column gets its row height
+  // measured for one line and the next row paints over the rest — the first restyle pass shipped
+  // exactly that clip under the Output driver row. A QVBoxLayout measures a wrapping label
+  // correctly, which is why the Preferences pages keep their notes outside the form too.
+
+  // ---- LEFT 1: THE OUTPUT DRIVER (the picker from 2026-11-04 — see its own comment below) ----
+  QVBoxLayout* targetLayout = nullptr;
+  auto* targetCard = makeCard(targetLayout);
+  targetLayout->addWidget(sectionHeader(locText("midiimport.target")));
+  auto* targetForm = makeForm();
   // THE TARGET IS A PICKER (the user, 2026-11-04: "just add to the midi import modal the driver that the
   // user will want to use"). The card's MIDI route can run on a bare launch where no session has ever
   // named a target, and a user importing into an existing session may still want a different machine —
   // so every registered output writer is offered, the id the constructor received is only the INITIAL
   // selection, and the conversion runs for whatever the user settles on. The names are the catalogue's
   // own titles, so the picker cannot drift from what the Song tab calls the same driver.
-  auto* targetRow = new QHBoxLayout();
-  targetRow->setContentsMargins(0, 0, 0, 0);
-  targetRow->setSpacing(metrics::kPadSmall);
-  auto* targetLabel = new QLabel(locText("midiimport.target"), this);
-  targetLabel->setObjectName(QStringLiteral("formLabel"));
-  targetDriver_ = new QComboBox(this);
+  targetDriver_ = new QComboBox(targetCard);
   targetDriver_->setObjectName(QStringLiteral("midiImportTargetDriver"));
   for (const akseq::driver::OutputDriver* registered : akseq::driver::outputDrivers()) {
     const std::string id(registered->id());
@@ -117,26 +167,169 @@ MidiImportDialog::MidiImportDialog(const Theme& theme, akseq::midi::MidiAnalysis
   }
   const int initialTarget = targetDriver_->findData(QVariant(QString::fromStdString(targetDriverId_)));
   targetDriver_->setCurrentIndex(initialTarget >= 0 ? initialTarget : 0);
-  targetRow->addWidget(targetLabel);
-  targetRow->addWidget(targetDriver_);
-  targetRow->addStretch(1);
-  column->addLayout(targetRow);
-
-  budget_ = new QLabel(this);
+  targetForm->addRow(QString(), targetDriver_);
+  targetLayout->addLayout(targetForm);
+  // The budget and the capability note travel UNDER the form, full width — see NOTE PLACEMENT above.
+  budget_ = new QLabel(targetCard);
   budget_->setWordWrap(true);
-  budget_->setObjectName(QStringLiteral("midiImportBudget"));
+  budget_->setObjectName(QStringLiteral("dialogNote"));
   buildTargetLine();
-  column->addWidget(budget_);
+  targetLayout->addWidget(budget_);
+  leftColumn->addWidget(targetCard);
 
-  // ---- what the file contains -----------------------------------------------------------------
-  auto* detectedLabel = new QLabel(locText("midiimport.detected"), this);
-  detectedLabel->setObjectName(QStringLiteral("formLabel"));
-  column->addWidget(detectedLabel);
-  detected_ = new QPlainTextEdit(this);
+  // ---- LEFT 2: PRESET AND THE MIX --------------------------------------------------------------
+  QVBoxLayout* presetsLayout = nullptr;
+  auto* presetsCard = makeCard(presetsLayout);
+  presetsLayout->addWidget(sectionHeader(locText("midiimport.section.presets")));
+  auto* presetsForm = makeForm();
+  preset_ = new QComboBox(presetsCard);
+  preset_->setObjectName(QStringLiteral("midiImportPreset"));
+  preset_->addItem(locText("midiimport.preset.recommended"));
+  preset_->addItem(locText("midiimport.preset.current"));
+  presetsForm->addRow(locText("midiimport.preset"), preset_);
+  levels_ = new QComboBox(presetsCard);
+  levels_->setObjectName(QStringLiteral("midiImportLevels"));
+  levels_->addItem(locText("midiimport.levels.ramp"));
+  levels_->addItem(locText("midiimport.levels.oneToOne"));
+  presetsForm->addRow(locText("midiimport.levels"), levels_);
+  reverb_ = new QComboBox(presetsCard);
+  reverb_->setObjectName(QStringLiteral("midiImportReverb"));
+  reverb_->addItem(locText("midiimport.reverb.file"));
+  reverb_->addItem(locText("midiimport.reverb.off"));
+  presetsForm->addRow(locText("midiimport.reverb"), reverb_);
+  markers_ = new QCheckBox(locText("midiimport.markers"), presetsCard);
+  markers_->setObjectName(QStringLiteral("midiImportMarkers"));
+  presetsForm->addRow(QString(), markers_);
+  presetsLayout->addLayout(presetsForm);
+
+  // ---- LEFT 3: PEDALS AND TOUCH (docs/153 §153.3) ----------------------------------------------
+  QVBoxLayout* touchLayout = nullptr;
+  auto* touchCard = makeCard(touchLayout);
+  touchLayout->addWidget(sectionHeader(locText("midiimport.section.touch")));
+  auto* touchForm = makeForm();
+  sustain_ = new QComboBox(touchCard);
+  sustain_->setObjectName(QStringLiteral("midiImportSustain"));
+  sustain_->addItem(locText("midiimport.sustain.baked"));
+  sustain_->addItem(locText("midiimport.sustain.events"));
+  touchForm->addRow(locText("midiimport.sustain"), sustain_);
+  aftertouch_ = new QComboBox(touchCard);
+  aftertouch_->setObjectName(QStringLiteral("midiImportAftertouch"));
+  aftertouch_->addItem(locText("midiimport.aftertouch.off"));
+  aftertouch_->addItem(locText("midiimport.aftertouch.expression"));
+  touchForm->addRow(locText("midiimport.aftertouch"), aftertouch_);
+  legato_ = new QComboBox(touchCard);
+  legato_->setObjectName(QStringLiteral("midiImportLegato"));
+  legato_->addItem(locText("midiimport.legato.baked"));
+  legato_->addItem(locText("midiimport.legato.slur"));
+  touchForm->addRow(locText("midiimport.legato"), legato_);
+  touchLayout->addLayout(touchForm);
+  leftColumn->addWidget(presetsCard);
+  leftColumn->addWidget(touchCard);
+  leftColumn->addStretch(1);
+
+  // WHAT THE FILE HAS, per family. The offer exists only when the file HAS the gesture and the target
+  // HAS a command for it; anything else would be a control that either does nothing or writes an event
+  // the target drops. The flags feed `refreshForTarget()` below.
+  for (const akseq::midi::MidiChannelAnalysis& channel : analysis_.channels) {
+    if (!channel.vibratoDetected) continue;
+    vibratoDetected_ = true;
+    if (channel.vibratoDelayTicks > detectedVibratoDelay_) {
+      detectedVibratoDelay_ = channel.vibratoDelayTicks;
+    }
+  }
+  for (const akseq::midi::MidiChannelAnalysis& channel : analysis_.channels) {
+    if (channel.pitchSlideCount > 0) pitchSlideDetected_ = true;
+    if (channel.sustainEvents > 0) sustainDetected_ = true;
+    if (channel.channelPressureEvents > 0) aftertouchDetected_ = true;
+    if (channel.legatoEvents > 0) legatoDetected_ = true;
+  }
+  loopDetected_ = !analysis_.loopPoints.empty();
+
+  // ---- RIGHT 1: ARTICULATION GESTURES (docs/153 §153.3) ----------------------------------------
+  QVBoxLayout* gesturesLayout = nullptr;
+  auto* gesturesCard = makeCard(gesturesLayout);
+  gesturesLayout->addWidget(sectionHeader(locText("midiimport.section.gestures")));
+  auto* gesturesForm = makeForm();
+  vibrato_ = new QComboBox(gesturesCard);
+  vibrato_->setObjectName(QStringLiteral("midiImportVibrato"));
+  vibrato_->addItem(locText("midiimport.vibrato.off"));
+  vibrato_->addItem(locText("midiimport.vibrato.native"));
+  gesturesForm->addRow(locText("midiimport.vibrato"), vibrato_);
+
+  // The delay is the vibrato row's own second line: the combo and the custom spin live in one field
+  // pair, indented to the field column under the combo they refine.
+  auto* delayField = new QWidget(gesturesCard);
+  auto* delayLayout = new QHBoxLayout(delayField);
+  delayLayout->setContentsMargins(0, 0, 0, 0);
+  delayLayout->setSpacing(metrics::kPadSmall);
+  vibratoDelay_ = new QComboBox(delayField);
+  vibratoDelay_->setObjectName(QStringLiteral("midiImportVibratoDelay"));
+  vibratoDelay_->addItem(locText("midiimport.vibrato.delay.detected",
+                                 {{"ticks", std::to_string(detectedVibratoDelay_)}}));
+  vibratoDelay_->addItem(locText("midiimport.vibrato.delay.zero"));
+  vibratoDelay_->addItem(locText("midiimport.vibrato.delay.custom"));
+  vibratoCustomDelay_ = new QSpinBox(delayField);
+  vibratoCustomDelay_->setObjectName(QStringLiteral("midiImportVibratoDelayValue"));
+  vibratoCustomDelay_->setRange(0, 255);
+  vibratoCustomDelay_->setValue(detectedVibratoDelay_);
+  vibratoCustomDelay_->setEnabled(false);
+  delayLayout->addWidget(vibratoDelay_);
+  delayLayout->addWidget(vibratoCustomDelay_);
+  delayLayout->addStretch(1);
+  gesturesForm->addRow(locText("midiimport.vibrato.delay"), delayField);
+
+  vibratoDepthFollows_ = new QCheckBox(locText("midiimport.vibrato.depthFollows"), gesturesCard);
+  vibratoDepthFollows_->setObjectName(QStringLiteral("midiImportVibratoDepthFollows"));
+  vibratoDepthFollows_->setChecked(true);
+  gesturesForm->addRow(QString(), vibratoDepthFollows_);
+
+  pitch_ = new QComboBox(gesturesCard);
+  pitch_->setObjectName(QStringLiteral("midiImportPitch"));
+  pitch_->addItem(locText("midiimport.pitch.instant"));
+  pitch_->addItem(locText("midiimport.pitch.slide"));
+  gesturesForm->addRow(locText("midiimport.pitch"), pitch_);
+  gesturesLayout->addLayout(gesturesForm);
+  rightColumn->addWidget(gesturesCard);
+
+  // ---- RIGHT 2: REPEATED BARS AND THE FILE'S SONG LOOP (docs/153 §153.6) ----------------------
+  QVBoxLayout* repeatsLayout = nullptr;
+  auto* repeatsCard = makeCard(repeatsLayout);
+  repeatsLayout->addWidget(sectionHeader(locText("midiimport.repeats")));
+  auto* repeatsForm = makeForm();
+  repeats_ = new QComboBox(repeatsCard);
+  repeats_->setObjectName(QStringLiteral("midiImportRepeats"));
+  repeats_->addItem(locText("midiimport.repeats.baked"));
+  repeats_->addItem(locText("midiimport.repeats.fold"));
+  repeatsForm->addRow(QString(), repeats_);
+  minPasses_ = new QSpinBox(repeatsCard);
+  minPasses_->setObjectName(QStringLiteral("midiImportRepeatsPasses"));
+  minPasses_->setRange(2, 8);
+  minPasses_->setValue(2);
+  repeatsForm->addRow(locText("midiimport.repeats.passes"), minPasses_);
+  loopMarkers_ = new QCheckBox(locText("midiimport.repeats.markers"), repeatsCard);
+  loopMarkers_->setObjectName(QStringLiteral("midiImportRepeatsMarkers"));
+  repeatsForm->addRow(QString(), loopMarkers_);
+  repeatsLayout->addLayout(repeatsForm);
+  rightColumn->addWidget(repeatsCard);
+  rightColumn->addStretch(1);
+  column->addLayout(twoColumns);
+
+  // ---- THE STATUS STRIP, FULL WIDTH AT THE BOTTOM (the user, 2026-11-04: "put the status text on
+  // the bottom"). What the file was found to contain — the analysis the conversion will run from —
+  // reads as a readout under the choices, the same place the Preferences pages put their status.
+  QVBoxLayout* statusLayout = nullptr;
+  auto* statusCard = makeCard(statusLayout);
+  statusLayout->addWidget(sectionHeader(locText("midiimport.detected")));
+  // NO SUMMARY LINE BESIDE THE HEADER. The pane's own first line IS that sentence ("format 1, 960
+  // ticks per quarter, ..."), and the round that printed both shipped a taller dialog whose layout
+  // then compressed the option cards above it — the presets card's rows overlapped at the dialog's
+  // own minimum size. The pane is the readout; one copy of the facts keeps the page short enough to
+  // lay out without squeezing anything.
+  detected_ = new QPlainTextEdit(statusCard);
   detected_->setReadOnly(true);
   detected_->setObjectName(QStringLiteral("midiImportDetected"));
-  detected_->setMinimumHeight(150);
-  detected_->setMaximumHeight(220);
+  detected_->setMinimumHeight(100);
+  detected_->setMaximumHeight(150);
   {
     std::ostringstream pane;
     // THE ANALYSIS'S TRAILING TARGET LINE IS SKIPPED, not duplicated: it names the target the analysis
@@ -156,113 +349,14 @@ MidiImportDialog::MidiImportDialog(const Theme& theme, akseq::midi::MidiAnalysis
     // that want only the non-default channels, but the pane no longer prints it twice.
     detected_->setPlainText(QString::fromStdString(pane.str()));
   }
-  column->addWidget(detected_);
-
-  // ---- presets and wired choices ---------------------------------------------------------------
-  auto* presetRow = new QHBoxLayout();
-  presetRow->setContentsMargins(0, 0, 0, 0);
-  presetRow->setSpacing(metrics::kPadSmall);
-  auto* presetLabel = new QLabel(locText("midiimport.preset"), this);
-  presetLabel->setObjectName(QStringLiteral("formLabel"));
-  preset_ = new QComboBox(this);
-  preset_->setObjectName(QStringLiteral("midiImportPreset"));
-  preset_->addItem(locText("midiimport.preset.recommended"));
-  preset_->addItem(locText("midiimport.preset.current"));
-  presetRow->addWidget(presetLabel);
-  presetRow->addWidget(preset_);
-  presetRow->addStretch(1);
-  column->addLayout(presetRow);
-
-  auto* levelsRow = new QHBoxLayout();
-  levelsRow->setContentsMargins(0, 0, 0, 0);
-  levelsRow->setSpacing(metrics::kPadSmall);
-  auto* levelsLabel = new QLabel(locText("midiimport.levels"), this);
-  levelsLabel->setObjectName(QStringLiteral("formLabel"));
-  levels_ = new QComboBox(this);
-  levels_->setObjectName(QStringLiteral("midiImportLevels"));
-  levels_->addItem(locText("midiimport.levels.ramp"));
-  levels_->addItem(locText("midiimport.levels.oneToOne"));
-  levelsRow->addWidget(levelsLabel);
-  levelsRow->addWidget(levels_);
-  levelsRow->addStretch(1);
-  column->addLayout(levelsRow);
-
-  auto* reverbRow = new QHBoxLayout();
-  reverbRow->setContentsMargins(0, 0, 0, 0);
-  reverbRow->setSpacing(metrics::kPadSmall);
-  auto* reverbLabel = new QLabel(locText("midiimport.reverb"), this);
-  reverbLabel->setObjectName(QStringLiteral("formLabel"));
-  reverb_ = new QComboBox(this);
-  reverb_->setObjectName(QStringLiteral("midiImportReverb"));
-  reverb_->addItem(locText("midiimport.reverb.file"));
-  reverb_->addItem(locText("midiimport.reverb.off"));
-  reverbRow->addWidget(reverbLabel);
-  reverbRow->addWidget(reverb_);
-  reverbRow->addStretch(1);
-  column->addLayout(reverbRow);
-
-  markers_ = new QCheckBox(locText("midiimport.markers"), this);
-  markers_->setObjectName(QStringLiteral("midiImportMarkers"));
-  column->addWidget(markers_);
-
-  // ---- CC 1 vibrato mapping (docs/153 §153.3) -------------------------------------------------
-  // The offer exists only when the file HAS modulation and the target HAS a vibrato command. Anything
-  // else would be a control that either does nothing or writes an event the target drops.
-  for (const akseq::midi::MidiChannelAnalysis& channel : analysis_.channels) {
-    if (!channel.vibratoDetected) continue;
-    vibratoDetected_ = true;
-    if (channel.vibratoDelayTicks > detectedVibratoDelay_) {
-      detectedVibratoDelay_ = channel.vibratoDelayTicks;
-    }
-  }
-  for (const akseq::midi::MidiChannelAnalysis& channel : analysis_.channels) {
-    if (channel.pitchSlideCount > 0) pitchSlideDetected_ = true;
-    if (channel.sustainEvents > 0) sustainDetected_ = true;
-    if (channel.channelPressureEvents > 0) aftertouchDetected_ = true;
-    if (channel.legatoEvents > 0) legatoDetected_ = true;
-  }
-  loopDetected_ = !analysis_.loopPoints.empty();
-
-  auto* vibratoRow = new QHBoxLayout();
-  vibratoRow->setContentsMargins(0, 0, 0, 0);
-  vibratoRow->setSpacing(metrics::kPadSmall);
-  auto* vibratoLabel = new QLabel(locText("midiimport.vibrato"), this);
-  vibratoLabel->setObjectName(QStringLiteral("formLabel"));
-  vibrato_ = new QComboBox(this);
-  vibrato_->setObjectName(QStringLiteral("midiImportVibrato"));
-  vibrato_->addItem(locText("midiimport.vibrato.off"));
-  vibrato_->addItem(locText("midiimport.vibrato.native"));
-  vibratoRow->addWidget(vibratoLabel);
-  vibratoRow->addWidget(vibrato_);
-  vibratoRow->addStretch(1);
-  column->addLayout(vibratoRow);
-
-  auto* delayRow = new QHBoxLayout();
-  delayRow->setContentsMargins(0, 0, 0, 0);
-  delayRow->setSpacing(metrics::kPadSmall);
-  auto* delayLabel = new QLabel(locText("midiimport.vibrato.delay"), this);
-  delayLabel->setObjectName(QStringLiteral("formLabel"));
-  vibratoDelay_ = new QComboBox(this);
-  vibratoDelay_->setObjectName(QStringLiteral("midiImportVibratoDelay"));
-  vibratoDelay_->addItem(locText("midiimport.vibrato.delay.detected",
-                                 {{"ticks", std::to_string(detectedVibratoDelay_)}}));
-  vibratoDelay_->addItem(locText("midiimport.vibrato.delay.zero"));
-  vibratoDelay_->addItem(locText("midiimport.vibrato.delay.custom"));
-  vibratoCustomDelay_ = new QSpinBox(this);
-  vibratoCustomDelay_->setObjectName(QStringLiteral("midiImportVibratoDelayValue"));
-  vibratoCustomDelay_->setRange(0, 255);
-  vibratoCustomDelay_->setValue(detectedVibratoDelay_);
-  vibratoCustomDelay_->setEnabled(false);
-  delayRow->addWidget(delayLabel);
-  delayRow->addWidget(vibratoDelay_);
-  delayRow->addWidget(vibratoCustomDelay_);
-  delayRow->addStretch(1);
-  column->addLayout(delayRow);
-
-  vibratoDepthFollows_ = new QCheckBox(locText("midiimport.vibrato.depthFollows"), this);
-  vibratoDepthFollows_->setObjectName(QStringLiteral("midiImportVibratoDepthFollows"));
-  vibratoDepthFollows_->setChecked(true);
-  column->addWidget(vibratoDepthFollows_);
+  statusLayout->addWidget(detected_);
+  // THE GM DEFAULTS FOOTNOTE closes the readout: it is a fact about what the conversion falls back
+  // to, which is status text like the pane above it.
+  auto* calibrationNote = new QLabel(locText("midiimport.calibration.defaults"), statusCard);
+  calibrationNote->setWordWrap(true);
+  calibrationNote->setObjectName(QStringLiteral("dialogNote"));
+  statusLayout->addWidget(calibrationNote);
+  column->addWidget(statusCard);
 
   auto enableVibratoDetails = [this]() {
     const bool native = vibrato_ != nullptr && vibrato_->isEnabled() &&
@@ -278,104 +372,6 @@ MidiImportDialog::MidiImportDialog(const Theme& theme, akseq::midi::MidiAnalysis
           [enableVibratoDetails](int) { enableVibratoDetails(); });
   connect(vibratoDelay_, QOverload<int>::of(&QComboBox::currentIndexChanged), this,
           [enableVibratoDetails](int) { enableVibratoDetails(); });
-
-  // ---- pitch slides (docs/153 §153.3) ---------------------------------------------------------
-  // Same rule as vibrato: offered only when the file has a detected slide gesture and the target has a
-  // pitch-slide command of its own.
-  auto* pitchRow = new QHBoxLayout();
-  pitchRow->setContentsMargins(0, 0, 0, 0);
-  pitchRow->setSpacing(metrics::kPadSmall);
-  auto* pitchLabel = new QLabel(locText("midiimport.pitch"), this);
-  pitchLabel->setObjectName(QStringLiteral("formLabel"));
-  pitch_ = new QComboBox(this);
-  pitch_->setObjectName(QStringLiteral("midiImportPitch"));
-  pitch_->addItem(locText("midiimport.pitch.instant"));
-  pitch_->addItem(locText("midiimport.pitch.slide"));
-  pitchRow->addWidget(pitchLabel);
-  pitchRow->addWidget(pitch_);
-  pitchRow->addStretch(1);
-  column->addLayout(pitchRow);
-
-  // ---- sustain pedal, aftertouch, legato (docs/153 §153.3) -------------------------------------
-  auto* sustainRow = new QHBoxLayout();
-  sustainRow->setContentsMargins(0, 0, 0, 0);
-  sustainRow->setSpacing(metrics::kPadSmall);
-  auto* sustainLabel = new QLabel(locText("midiimport.sustain"), this);
-  sustainLabel->setObjectName(QStringLiteral("formLabel"));
-  sustain_ = new QComboBox(this);
-  sustain_->setObjectName(QStringLiteral("midiImportSustain"));
-  sustain_->addItem(locText("midiimport.sustain.baked"));
-  sustain_->addItem(locText("midiimport.sustain.events"));
-  sustainRow->addWidget(sustainLabel);
-  sustainRow->addWidget(sustain_);
-  sustainRow->addStretch(1);
-  column->addLayout(sustainRow);
-
-  auto* aftertouchRow = new QHBoxLayout();
-  aftertouchRow->setContentsMargins(0, 0, 0, 0);
-  aftertouchRow->setSpacing(metrics::kPadSmall);
-  auto* aftertouchLabel = new QLabel(locText("midiimport.aftertouch"), this);
-  aftertouchLabel->setObjectName(QStringLiteral("formLabel"));
-  aftertouch_ = new QComboBox(this);
-  aftertouch_->setObjectName(QStringLiteral("midiImportAftertouch"));
-  aftertouch_->addItem(locText("midiimport.aftertouch.off"));
-  aftertouch_->addItem(locText("midiimport.aftertouch.expression"));
-  aftertouchRow->addWidget(aftertouchLabel);
-  aftertouchRow->addWidget(aftertouch_);
-  aftertouchRow->addStretch(1);
-  column->addLayout(aftertouchRow);
-
-  auto* legatoRow = new QHBoxLayout();
-  legatoRow->setContentsMargins(0, 0, 0, 0);
-  legatoRow->setSpacing(metrics::kPadSmall);
-  auto* legatoLabel = new QLabel(locText("midiimport.legato"), this);
-  legatoLabel->setObjectName(QStringLiteral("formLabel"));
-  legato_ = new QComboBox(this);
-  legato_->setObjectName(QStringLiteral("midiImportLegato"));
-  legato_->addItem(locText("midiimport.legato.baked"));
-  legato_->addItem(locText("midiimport.legato.slur"));
-  legatoRow->addWidget(legatoLabel);
-  legatoRow->addWidget(legato_);
-  legatoRow->addStretch(1);
-  column->addLayout(legatoRow);
-
-  // ---- repeated bars and the file's song loop (docs/153 §153.6) --------------------------------
-  auto* repeatsRow = new QHBoxLayout();
-  repeatsRow->setContentsMargins(0, 0, 0, 0);
-  repeatsRow->setSpacing(metrics::kPadSmall);
-  auto* repeatsLabel = new QLabel(locText("midiimport.repeats"), this);
-  repeatsLabel->setObjectName(QStringLiteral("formLabel"));
-  repeats_ = new QComboBox(this);
-  repeats_->setObjectName(QStringLiteral("midiImportRepeats"));
-  repeats_->addItem(locText("midiimport.repeats.baked"));
-  repeats_->addItem(locText("midiimport.repeats.fold"));
-  repeatsRow->addWidget(repeatsLabel);
-  repeatsRow->addWidget(repeats_);
-  repeatsRow->addStretch(1);
-  column->addLayout(repeatsRow);
-
-  auto* passesRow = new QHBoxLayout();
-  passesRow->setContentsMargins(0, 0, 0, 0);
-  passesRow->setSpacing(metrics::kPadSmall);
-  auto* passesLabel = new QLabel(locText("midiimport.repeats.passes"), this);
-  passesLabel->setObjectName(QStringLiteral("formLabel"));
-  minPasses_ = new QSpinBox(this);
-  minPasses_->setObjectName(QStringLiteral("midiImportRepeatsPasses"));
-  minPasses_->setRange(2, 8);
-  minPasses_->setValue(2);
-  passesRow->addWidget(passesLabel);
-  passesRow->addWidget(minPasses_);
-  passesRow->addStretch(1);
-  column->addLayout(passesRow);
-
-  loopMarkers_ = new QCheckBox(locText("midiimport.repeats.markers"), this);
-  loopMarkers_->setObjectName(QStringLiteral("midiImportRepeatsMarkers"));
-  column->addWidget(loopMarkers_);
-
-  auto* calibrationNote = new QLabel(locText("midiimport.calibration.defaults"), this);
-  calibrationNote->setWordWrap(true);
-  calibrationNote->setObjectName(QStringLiteral("midiImportCalibrationNote"));
-  column->addWidget(calibrationNote);
 
   // ---- footer --------------------------------------------------------------------------------
   auto* buttons = new QDialogButtonBox(this);
@@ -686,6 +682,32 @@ void MidiImportDialog::mousePressEvent(QMouseEvent* event) {
     return;
   }
   QDialog::mousePressEvent(event);
+}
+
+void MidiImportDialog::showEvent(QShowEvent* event) {
+  QDialog::showEvent(event);
+  // THE HONEST MINIMUM. The forms measure their rows before the stylesheet's fonts and paddings have
+  // been applied, so the dialog's minimumSizeHint understates what the fields really need — opening
+  // at that size squeezes the forms, and the squeezed one is whichever card has the most rows
+  // (measured 2026-11-04: the presets card's rows at 26px pitch under 32px combos). After the first
+  // polish `sizeHint()` reflects the real metrics; pinning the minimum to it makes Qt grow the
+  // window instead of squeezing the rows, at first show and at every later resize.
+  if (!minimumSizePinned_) {
+    minimumSizePinned_ = true;
+    setMinimumSize(sizeHint());
+  }
+  // THE ROW-STATE DUMP (AKSEQ_MIDI_GEO=1), for the "why doesn't this dropdown respond" class of
+  // report: a row here can be genuinely inert because the FILE lacks the gesture (docs/153's "a
+  // control exists only for a policy the converter implements"), and the difference between
+  // deliberate and broken is exactly what this prints — enabled state plus the tooltip that says why.
+  if (!qEnvironmentVariableIsEmpty("AKSEQ_MIDI_GEO")) {
+    for (QComboBox* combo : findChildren<QComboBox*>()) {
+      std::printf("row %-28s %s %s\n", combo->objectName().toUtf8().constData(),
+                  combo->isEnabled() ? "enabled" : "DISABLED",
+                  combo->toolTip().isEmpty() ? "-" : combo->toolTip().toUtf8().constData());
+    }
+    std::fflush(stdout);
+  }
 }
 
 }  // namespace akseq::ui

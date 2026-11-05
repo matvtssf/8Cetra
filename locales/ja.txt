@@ -913,6 +913,10 @@ io.title.exportWav = WAV の書き出し
 io.title.importSoundFont = SoundFont の読み込み
 #. MIDI 読み込み最適化モーダル（docs/151）。
 midiimport.title = MIDI 読み込みの最適化
+midiimport.desc = 読み込み先のドライバを選び、ファイル内の各ジェスチャ（フェード、スライド、ビブラート、繰り返し）をそのドライバ固有のエフェクトへ映すか、音符に焼き込むかを選びます。ファイルの内容はすべて確定前に一覧に表示されます。
+midiimport.section.presets = プリセットとレベル
+midiimport.section.touch = ペダルとタッチ
+midiimport.section.gestures = ビブラートとピッチスライド
 midiimport.summary = フォーマット {format}、{division} ティック/四分音符、{tracks} トラック、{channels} チャンネル、{notes} ノート、約 {seconds} 秒
 midiimport.target = 出力ドライバー
 midiimport.budget = 同時発音の最大 {peak} ノート（対象: {voices} ボイス、{tracks} トラック）

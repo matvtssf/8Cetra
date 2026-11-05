@@ -484,6 +484,13 @@ QString Theme::dialogStyleSheet() const {
              "QSpinBox QLineEdit { background: transparent; border: none; padding: 0px; margin: 0px;"
              " min-height: 0px; color: @text; selection-background-color: @accent; selection-color: #ffffff; }"
              "QSpinBox:focus, QLineEdit:focus, QComboBox:focus { border: 1px solid @accent; }"
+             // A DISABLED INPUT MUST LOOK DISABLED. Without a :disabled rule a turned-off combo keeps the
+             // enabled text ink and control plate, so a deliberately inert row (the MIDI import modal's
+             // "the file has none" rows are the measured case) reads as a dropdown that ignores clicks
+             // (the user, 2026-11-04: "these dropdowns don't seem to be responding"). Same treatment as
+             // the sibling QPushButton/QCheckBox/QMenu disabled rules: faint ink, the field keeps its
+             // plate so the row still reads as a control with a tooltip rather than vanishing.
+             "QComboBox:disabled, QLineEdit:disabled, QSpinBox:disabled { color: @textFaint; }"
              // THE STEPPER AND DROP-DOWN BOXES ARE DELIBERATELY NOT STYLED HERE. Qt's stylesheet engine
              // (qstylesheetstyle.cpp, CC_SpinBox/CC_ComboBox) draws a styled sub-control box ITSELF and then
              // draws the arrow from the `::up-arrow`/`::down-arrow` rule's `image` - once the box has a

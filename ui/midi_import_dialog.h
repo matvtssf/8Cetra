@@ -62,6 +62,7 @@ class MidiImportDialog : public QDialog {
 
  protected:
   void mousePressEvent(QMouseEvent* event) override;
+  void showEvent(QShowEvent* event) override;
 
  private:
   void applyPreset(int presetIndex);
@@ -114,6 +115,8 @@ class MidiImportDialog : public QDialog {
   bool loopDetected_ = false;
   QLabel* budget_ = nullptr;
   QPlainTextEdit* detected_ = nullptr;
+  // Set by showEvent (see the honest-minimum note there).
+  bool minimumSizePinned_ = false;
   QString libraryLabel_;
 };
 

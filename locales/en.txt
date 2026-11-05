@@ -1104,6 +1104,10 @@ io.title.importSoundFont = Import SoundFont
 #. The MIDI import optimization modal (docs/151). `midiimport.summary` and the two budget keys take
 #. substitutions; the calibration line is shown once per channel that overrides the GM defaults.
 midiimport.title = MIDI import optimizations
+midiimport.desc = Pick the machine this imports for, then how each gesture in the file — fades, slides, vibrato, repeated bars — becomes that driver's own effects or is baked into the notes. Everything the file contains is listed before you commit.
+midiimport.section.presets = Presets and levels
+midiimport.section.touch = Pedals and touch
+midiimport.section.gestures = Vibrato and pitch slides
 midiimport.summary = format {format}, {division} ticks per quarter, {tracks} track(s), {channels} channel(s), {notes} note(s), about {seconds} s
 midiimport.target = Output driver
 midiimport.budget = peak {peak} note(s) sounding at once (target: {voices} voices, {tracks} tracks)
