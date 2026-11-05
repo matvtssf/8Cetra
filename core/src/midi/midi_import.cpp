@@ -1278,12 +1278,17 @@ bool importMidiFile(const std::string& path, const config::InstrumentModel& mode
             const int stolenTrack = chosen->track;
             const std::int32_t stolenStart = chosen->startTick;
             closeNote(stolenTrack, stolenStart, raw.tick);
-            ch.sounding.erase(std::find_if(ch.sounding.begin(), ch.sounding.end(),
-                                           [stolenTrack, stolenStart](const SoundingNote& n) {
-                                             return n.track == stolenTrack &&
-                                                    n.startTick == stolenStart;
-                                           }),
-                              ch.sounding.end());
+            // ONE ELEMENT, NOT A RANGE. `erase(find_if(...), end())` is the two-iterator overload: it removes
+            // the found note AND EVERY SOUNDING NOTE AFTER IT, so their note-offs later find nothing and
+            // leave their note events at duration 0. That is the 2026-11-04 "notes cutting off quickly"
+            // defect (docs/153 §153.11i); with MIDI files that never steal the same call shape appears in
+            // the NoteOff branch below.
+            const auto stolen =
+                std::find_if(ch.sounding.begin(), ch.sounding.end(),
+                             [stolenTrack, stolenStart](const SoundingNote& n) {
+                               return n.track == stolenTrack && n.startTick == stolenStart;
+                             });
+            if (stolen != ch.sounding.end()) ch.sounding.erase(stolen);
             track = stolenTrack;
             ++stats.stolen;
           }
@@ -1377,11 +1382,17 @@ bool importMidiFile(const std::string& path, const config::InstrumentModel& mode
         const int offTrack = match->track;
         const std::int32_t offStart = match->startTick;
         closeNote(offTrack, offStart, raw.tick);
-        ch.sounding.erase(std::find_if(ch.sounding.begin(), ch.sounding.end(),
-                                       [offTrack, offStart](const SoundingNote& n) {
-                                         return n.track == offTrack && n.startTick == offStart;
-                                       }),
-                          ch.sounding.end());
+        // THE SINGLE-ELEMENT OVERLOAD, and this is the defect the user heard (docs/153 §153.11i): passing
+        // `find_if(...)` as the range START with `end()` as the range END erases the matched note AND every
+        // sounding note that follows it in the list — e.g. a first note's note-off silently deletes the
+        // second and third notes of a chord, whose own note-offs then find no match and leave their model
+        // events at duration 0. Measured on `test.mid`: 53 of 209 notes at duration 0, 59 shortened.
+        const auto finished =
+            std::find_if(ch.sounding.begin(), ch.sounding.end(),
+                         [offTrack, offStart](const SoundingNote& n) {
+                           return n.track == offTrack && n.startTick == offStart;
+                         });
+        if (finished != ch.sounding.end()) ch.sounding.erase(finished);
         break;
       }
     }

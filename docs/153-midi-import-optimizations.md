@@ -577,3 +577,70 @@ clicking (the check drives the same adoption body with the Recommended choices);
 CONJURE samples on a machine with no FF7 PSF set at all — it keeps what the session has; and a MIDI import
 whose target is not FF7 keeps the session's bank whether or not it is the target game's (the same rule the
 rest of the model-change paths follow).
+
+### 153.11i The notes that cut off: a range `erase` in the sounding-note list
+
+**The report (2026-11-04).** After importing `test.mid` the user heard *"notes that are cutting off quickly
+when they shouldn't."* The live MCP was still up, so the session answered before any code was read:
+
+- `akseq_status`: 5 tracks, last tick 2880, 75 BPM, FF7 bank loaded, audio healthy — the import itself had
+  landed (the 2026-11-03 silent-import defect, §153.11h, is fixed).
+- `akseq_track` over all five tracks: **209 notes, 53 of them at duration 0**, and 59 in total shorter than
+  the file's own lengths. E.g. a 96-tick note became 0, a 72-tick note became 12. So the notes were being cut
+  in the MODEL, not in the audio path.
+
+**Reproduced without the GUI.** `test.mid` is SMF format 1, division 960, one 209-note channel, note lengths
+0.25-5.5 beats, at most 5 notes sounding at once. Importing it through the headless `--import-midi` seam
+(`--new-song ff7:16 --import-midi test.mid`, isolated `AKSEQ_SETTINGS_FILE`) produced the SAME duration
+histogram as the user's live session, so the defect was in `core/src/midi/midi_import.cpp`, not in the modal,
+the file picker, or the adoption step.
+
+**Root cause: the two-iterator `std::vector::erase`.** The walk keeps one `SoundingNote` per sounding note in
+`ChannelState::sounding`, in onset order. A note-off matched its entry, closed the model note, and then did:
+
+```cpp
+ch.sounding.erase(std::find_if(ch.sounding.begin(), ch.sounding.end(), ...match...),
+                  ch.sounding.end());
+```
+
+That is the RANGE overload: it erases the matched note **and every sounding note after it in the list**. Those
+notes' own note-offs then found no match at all (55 `OFF-NOMATCH` lines in a temporary trace), `closeNote` was
+never called for them, and their model events kept the `duration = 0` they are created with. The later the
+note in the list, the more likely it is deleted while still sounding — which is exactly the audible symptom: a
+first note's release silences the longer notes that started after it. The trigger is ordinary polyphony whose
+notes are released in onset order (FIFO); a LIFO release happened to work because the last note is the only
+one after the matched entry. The voice-stealing branch had the same call shape (it mattered only when the
+64-track model ceiling was reached).
+
+**Fix.** Both sites now erase exactly one element: `find_if` into an iterator, then `erase(iterator)` if it is
+not `end()`. Nothing else changed.
+
+**Tests, and what they do without the fix.**
+
+- `tests/midi_import.cpp`: new `testOverlappingNoteDurations` (FIFO chord C-E-G with 48/48/48 ticks, then a
+  LIFO variant with 24/72/120), and `testPolyphonyAndStealing` now asserts each chord note's full 48-tick
+  length instead of only the track count. **Pre-fix: 2 failures** ("every chord note keeps its full 48-tick
+  length, got 1 of 3"). Post-fix: **118 checks, 0 failures**.
+- `tests/gate_midi_import.cpp`: the generated MIDI now ends with a C4/E4/G4 chord (48/96/192 ticks in the
+  model's 48 PPQN, released oldest first) and the gate reads the durations back through the REAL MCP seam.
+  **Pre-fix: 4 of 45 checks fail** — `C4=ok E4=wrong G4=wrong` and `2 zero-length` notes. Post-fix:
+  **45/45 PASS**.
+- End to end on the user's file through the seam: the model's duration histogram is now exactly the file's own
+  lengths — `{12:38, 24:48, 36:8, 48:64, 60:2, 72:18, 84:2, 96:15, 120:2, 144:7, 168:2, 192:2, 264:1}` —
+  with **zero notes at duration 0** (it was `{0:53, 12:44, 24:40, ...}` before).
+
+**Reproduce / verify (from the repository root).**
+
+```powershell
+$env:AKSEQ_SETTINGS_FILE = "$pwd\scratch\probe-settings.txt"
+build-ui\ui\akseq-qt.exe --new-song ff7:16 --import-midi test.mid --mcp-port 8791
+# in another shell: python tools\akseq_mcp_client.py --port 8791 --call akseq_track --args '{"track":0}'
+ctest --test-dir build-ui -R "midi_import|gate_midi_import" --output-on-failure
+```
+
+The diagnostic trace (`[midi-dbg]` prints of every ON/OFF and every zero-length note) was temporary and is not
+in the tree; the numbers above are what it measured.
+
+**Not changed, and named:** a note whose MIDI length exceeds the model's own limits is still represented as
+the importer already did (note + ties are a writer concern, not this reader's); the fix is only the
+bookkeeping of which notes are still sounding.

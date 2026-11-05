@@ -19,7 +19,7 @@
 //   [B] THE USER'S ORDER: open the FF7 prelude fixture (its sample bank), `newSong("ff7", 16)` (which clears
 //       the image), then the same import. The song must keep the bank, and the PLAYER's timeline must be the
 //       IMPORTED song's — `last_tick == view_last_tick` is the assertion that catches the stale prelude
-//       timeline, because the fixture's timeline is 10048 ticks and the generated MIDI's is 384.
+//       timeline, because the fixture's timeline is 10048 ticks and the generated MIDI's is 576.
 //
 // It calls `importMidiForCheck`, which is the SAME analyse -> convert -> adopt body File > Import MIDI runs
 // after its native file picker and modal: the dialog half is unreachable headlessly, the adoption half is
@@ -59,10 +59,11 @@ void check(bool condition, const std::string& what, const std::string& detail = 
 }
 
 // ---- A MINIMAL STANDARD MIDI FILE -------------------------------------------------------------------
-// Format 1, 96 ticks per quarter, two tracks: tempo + a piano line of eight quarter notes. Written rather
-// than shipped as a fixture because a MIDI file is a few dozen bytes and a committed binary would be the one
-// fixture this gate does not need. The note count is small enough that the import's track splitter cannot
-// merge anything away; the exact size does not matter — the timeline-length assertion does.
+// Format 1, 96 ticks per quarter, two tracks: tempo + a piano line of eight quarter notes followed by a
+// three-note overlapping chord released in ONSET order. Written rather than shipped as a fixture because a
+// MIDI file is a few dozen bytes and a committed binary would be the one fixture this gate does not need.
+// The chord is the 2026-11-04 "notes cut off quickly" shape (docs/153 §153.11i): the first-started note's
+// note-off used to delete every note still sounding after it, leaving them at duration 0.
 void appendBigEndian32(std::vector<std::uint8_t>* out, std::uint32_t value) {
   out->push_back(static_cast<std::uint8_t>((value >> 24) & 0xFF));
   out->push_back(static_cast<std::uint8_t>((value >> 16) & 0xFF));
@@ -138,6 +139,34 @@ std::vector<std::uint8_t> buildMidiFile() {
     notes.push_back(static_cast<std::uint8_t>(60 + i));
     notes.push_back(0x40);
   }
+  // The overlapping chord, at tick 768 (the end of the eighth quarter note): C4 for 96 ticks, E4 for 192,
+  // G4 for 384 — released oldest-first, which is the order that used to destroy the other two.
+  notes.push_back(0x00);
+  notes.push_back(0x90);
+  notes.push_back(60);
+  notes.push_back(0x64);
+  notes.push_back(0x00);
+  notes.push_back(0x90);
+  notes.push_back(64);
+  notes.push_back(0x64);
+  notes.push_back(0x00);
+  notes.push_back(0x90);
+  notes.push_back(67);
+  notes.push_back(0x64);
+  notes.push_back(0x60);  // +96: release C4
+  notes.push_back(0x80);
+  notes.push_back(60);
+  notes.push_back(0x40);
+  notes.push_back(0x60);  // +96: release E4
+  notes.push_back(0x80);
+  notes.push_back(64);
+  notes.push_back(0x40);
+  // +192: release G4 (0x81 0x40 is SMF's 192 in variable-length encoding: 1<<7 | 64).
+  notes.push_back(0x81);
+  notes.push_back(0x40);
+  notes.push_back(0x80);
+  notes.push_back(67);
+  notes.push_back(0x40);
   notes.push_back(0x00);
   notes.push_back(0xFF);
   notes.push_back(0x2F);
@@ -206,6 +235,50 @@ ImportVerdict readVerdict(const std::vector<std::string>& report) {
   return v;
 }
 
+// THE USER'S 2026-11-04 REPORT, AS AN ASSERTION: "the imported midi track has notes that are cutting off
+// quickly when they shouldn't." The generated file ends with a C-E-G chord whose notes start together and are
+// released oldest-first; the importer's note-off handler used to erase the matched sounding note AND every
+// note after it in the list, so the two later notes came out at duration 0. The model is read through the real
+// seam, so this is the same data the MCP's akseq_track answers with.
+//
+// Rescaled to the model's 48 PPQN: the chord is at tick 384 with lengths 48, 96 and 192.
+void checkChordDurations(akseq::mcp::DebugSeam* seam, const std::string& label) {
+  if (seam == nullptr) return;
+  const akseq::mcp::StatusInfo status = seam->status();
+  bool c4 = false;
+  bool e4 = false;
+  bool g4 = false;
+  int notes = 0;
+  int zero = 0;
+  for (int t = 0; t < status.tracks; ++t) {
+    akseq::mcp::TrackInfo info;
+    std::string error;
+    if (!seam->track(t, 0, 512, &info, &error)) continue;
+    std::vector<akseq::mcp::EventInfo> events = info.events;
+    while (events.size() < static_cast<std::size_t>(info.eventCount)) {
+      akseq::mcp::TrackInfo page;
+      if (!seam->track(t, static_cast<std::size_t>(events.size()), 512, &page, &error)) break;
+      if (page.events.empty()) break;
+      events.insert(events.end(), page.events.begin(), page.events.end());
+    }
+    for (const akseq::mcp::EventInfo& e : events) {
+      if (e.category != 0) continue;  // akseq::codec::akao::Category::Note
+      ++notes;
+      if (e.duration == 0) ++zero;
+      if (e.tick != 384) continue;
+      if (e.key == 60 && e.duration == 48) c4 = true;
+      if (e.key == 64 && e.duration == 96) e4 = true;
+      if (e.key == 67 && e.duration == 192) g4 = true;
+    }
+  }
+  check(notes > 0, label + ": the imported model carries notes");
+  check(c4 && e4 && g4,
+        label + ": the chord keeps its written lengths (48/96/192 ticks; C4=" +
+            std::string(c4 ? "ok" : "wrong") + " E4=" + std::string(e4 ? "ok" : "wrong") +
+            " G4=" + std::string(g4 ? "ok" : "wrong") + ")");
+  check(zero == 0, label + ": no imported note is left at duration 0", std::to_string(zero) + " zero-length");
+}
+
 void checkPlayable(akseq::mcp::DebugSeam* seam, const std::vector<std::string>& report,
                    const std::string& label, const std::string& expectedBankMarker) {
   const ImportVerdict v = readVerdict(report);
@@ -218,7 +291,7 @@ void checkPlayable(akseq::mcp::DebugSeam* seam, const std::vector<std::string>& 
   // THE LOAD SUCCEEDED, NOT MERELY "A MODEL ARRIVED": the pre-fix failure string is "silent: no bank".
   check(!contains(v.audio, "no bank"), label + ": Playback::load found the bank", v.audio);
   // THE DEFECT'S OWN SIGNATURE: the player's timeline is the PREVIOUS song's. The prelude fixture's is
-  // 10048 ticks and the generated MIDI's is 384, so this cannot pass by coincidence.
+  // 10048 ticks and the generated MIDI's is 576, so this cannot pass by coincidence.
   check(v.lastTick > 0, label + ": the Player built a music timeline", std::to_string(v.lastTick));
   check(v.lastTick == v.viewLastTick,
         label + ": the Player timeline is THIS model's, not the previous song's",
@@ -237,6 +310,7 @@ void checkPlayable(akseq::mcp::DebugSeam* seam, const std::vector<std::string>& 
     check(!contains(status.audioStatus, "no bank"), label + ": the seam's audio status names no missing bank",
           status.audioStatus);
     check(!status.bankName.empty(), label + ": the seam names the bank in use", status.bankName);
+    checkChordDurations(seam, label);
   }
 }
 

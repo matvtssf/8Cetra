@@ -533,6 +533,87 @@ void testPolyphonyAndStealing() {
   akseq::midi::MidiImportResult result;
   check(runImport(assemble(0, 48, {finish(t)}), result, ""), "the chord imports");
   check(result.sequence.tracks.size() == 3, "a three-note chord splits into three tracks");
+  // THE DURATIONS TOO, not only the track count: the three note-offs land in onset order, which is the order
+  // that used to delete the whole sounding tail (see testOverlappingNoteDurations). A chord whose notes are
+  // all one tick long is the same defect as a melody whose notes cut off.
+  int notes = 0;
+  int full = 0;
+  for (const auto& track : result.sequence.tracks) {
+    for (const auto& e : track.events) {
+      if (e.category != Category::Note) continue;
+      ++notes;
+      if (e.duration == 48) ++full;
+    }
+  }
+  check(notes == 3 && full == 3,
+        "every chord note keeps its full 48-tick length, got " + std::to_string(full) + " of " +
+            std::to_string(notes));
+}
+
+// THE 2026-11-04 "notes cut off quickly" DEFECT (docs/153 §153.11i). A polyphonic channel released in
+// ONSET order (the first-started note's note-off arrives first) made the importer's note-off handler call
+// `sounding.erase(find_if(...), sounding.end())` — the RANGE overload — which deleted the released note AND
+// every note still sounding after it in the list. Those notes' own note-offs then found no match, so their
+// model events kept duration 0 and the Player cut them the instant they started. On the user's `test.mid`
+// that was 53 of 209 notes at duration 0 and 59 shortened. Both release orders are asserted here so the
+// fix cannot be a special case for one.
+void testOverlappingNoteDurations() {
+  using namespace akseq::codec::akao;
+  {
+    // FIFO: the oldest sounding note is released first — the defect's shape.
+    TrackBuilder t;
+    t.pc(0, 0, 0);
+    t.noteOn(0, 0, 60, 100);
+    t.noteOn(24, 0, 64, 100);
+    t.noteOn(48, 0, 67, 100);
+    t.noteOff(48, 0, 60);
+    t.noteOff(72, 0, 64);
+    t.noteOff(96, 0, 67);
+    akseq::midi::MidiImportResult result;
+    check(runImport(assemble(0, 48, {finish(t)}), result, ""), "fifo releases: the file imports");
+    check(result.sequence.tracks.size() == 3, "fifo releases: three overlapping notes split into three tracks");
+    int notes = 0;
+    int full = 0;
+    for (const auto& track : result.sequence.tracks) {
+      for (const auto& e : track.events) {
+        if (e.category != Category::Note) continue;
+        ++notes;
+        if (e.duration == 48) ++full;
+      }
+    }
+    check(notes == 3 && full == 3,
+          "fifo releases: every overlapping note keeps its full 48-tick length, got " + std::to_string(full) +
+              " of " + std::to_string(notes));
+  }
+  {
+    // LIFO: the newest note is released first. This order happened to work before the fix; it is asserted so
+    // a future change to the sounding list cannot fix one order and break the other.
+    TrackBuilder t;
+    t.pc(0, 0, 0);
+    t.noteOn(0, 0, 60, 100);
+    t.noteOn(24, 0, 64, 100);
+    t.noteOn(48, 0, 67, 100);
+    t.noteOff(72, 0, 67);
+    t.noteOff(96, 0, 64);
+    t.noteOff(120, 0, 60);
+    akseq::midi::MidiImportResult result;
+    check(runImport(assemble(0, 48, {finish(t)}), result, ""), "lifo releases: the file imports");
+    int notes = 0;
+    int zero = 0;
+    std::int32_t total = 0;
+    for (const auto& track : result.sequence.tracks) {
+      for (const auto& e : track.events) {
+        if (e.category != Category::Note) continue;
+        ++notes;
+        total += e.duration;
+        if (e.duration == 0) ++zero;
+      }
+    }
+    // The three lengths are 24, 72 and 120 ticks (notes released at 72/96/120 from onsets 48/24/0).
+    check(notes == 3 && zero == 0 && total == 216,
+          "lifo releases: the three notes keep 24/72/120 ticks (no zero-length note), got total " +
+              std::to_string(total) + " with " + std::to_string(zero) + " zero-length");
+  }
 }
 
 void testOldApiShim() {
@@ -1340,6 +1421,7 @@ int main() {
     testSustainPedal();
     testBankSelectAndTrimming();
     testPolyphonyAndStealing();
+    testOverlappingNoteDurations();
     testOldApiShim();
     testChoicesWired();
     testVibratoMapping();
