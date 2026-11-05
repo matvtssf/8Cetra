@@ -644,3 +644,36 @@ in the tree; the numbers above are what it measured.
 **Not changed, and named:** a note whose MIDI length exceeds the model's own limits is still represented as
 the importer already did (note + ties are a writer concern, not this reader's); the fix is only the
 bookkeeping of which notes are still sounding.
+
+### 153.11j Controller assignment per channel (the 2026-11-04 verification request)
+
+The user: *"could you please verify that the CC's are assigned to their appropriate channels/tracks."* The model
+has tracks and no channels, so the question is whether every controller event of MIDI channel N lands on the
+track(s) that channel owns — and on nobody else's — after the importer's polyphony split. Two independent
+checks, one at the model level (permanent regression) and one at runtime through the shipped binary.
+
+**Model level — `tests/midi_import.cpp` `testControllerAssignmentPerChannel`.** A three-channel file whose
+channels carry DISTINCT programs and distinct CC7/10/11/91 values at distinct ticks, with channel 2 polyphonic
+(so it owns two tracks), plus a CC 121 reset on channel 0. Each track is identified by its program change, and
+the test asserts the exact `(tick, operand)` sets the importer documents: CC7 → 0xA3 Volume, CC11 → 0xA8
+Expression (checked as a subset, because expression also carries the baked note velocity), CC10 → 0xAA Pan,
+CC91 → 0xC2 ReverbOn + 0xEA ReverbDepth, and CC121 → the MIDI defaults (100/127/64). It then asserts that no
+track carries another channel's unique controller value at that channel's tick. **121 checks, 0 failures**,
+including "channels 0/1 own one track and the polyphonic channel 2 owns two".
+
+**Runtime — the shipped `dist\8Cetra\8Cetra.exe`, through its own MCP.** The same synthetic file is imported
+with `--import-midi`, played for 2.8 s, and `akseq_snapshot` is read: the live per-track volume/pan is the
+Player's gain after the CCs. Track → channel is read from `current_key` (each channel uses notes the others do
+not). Measured: channel 0's track volume 100 / pan 64 (CC7 100, CC121 pan default), channel 1's track 10 / 30
+(CC7 40 × the velocity-baked expression 32/127, pan 30), and channel 2's TWO tracks both 2 / 80 (CC7 10 ×
+32/127, pan 80) — each channel's state on its own tracks and nowhere else.
+
+The user's `test.mid` is single-channel and splits into 5 tracks; after 9 s of playback all five report the same
+live volume `57` and pan `64` (CC7 100 × the note-velocity expression), i.e. the one channel's controller
+reached every track that channel owns.
+
+One seam limitation was found while doing this and is named rather than hidden: `akseq_cue_log` records nothing
+after an IMPORT, because the MCP trace intent (`mcpTraceRequested_`) is re-applied when a song is loaded through
+the seam's `akseq_load_song` but not when the Player is rebuilt by an import. The snapshot answers this
+question without the trace, so the verification above does not depend on it; the trace gap is recorded here for
+whichever round next touches the seam.

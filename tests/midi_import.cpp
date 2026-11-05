@@ -616,6 +616,166 @@ void testOverlappingNoteDurations() {
   }
 }
 
+// THE CONTROLLERS BELONG TO THEIR CHANNEL (2026-11-04 user question: "verify that the CC's are assigned to
+// their appropriate channels/tracks"). The AKAO model has tracks and no channels, so the importer's job is:
+// every CC of channel N lands on the model track(s) that channel N owns — and on none of another channel's.
+// Three channels with distinct programs and distinct CC7/10/11/91 values and TIMES (so a leak cannot be
+// mistaken for the same value on the right channel), one of them polyphonic (it owns two tracks and BOTH must
+// carry its controllers), plus a CC 121 reset on channel 0. Expected mapping: CC7 -> 0xA3 Volume,
+// CC11 -> 0xA8 Expression, CC10 -> 0xAA Pan, CC91 -> 0xC2 ReverbOn + 0xEA ReverbDepth, CC121 -> defaults.
+//
+// CC11 is asserted as a SUBSET because Expression is also where the importer bakes note VELOCITY at every
+// note onset (docs/143 §3) — a velocity-derived 0xA8 is expected and is not a CC. Notes here use velocity 64
+// so the baked value (32) cannot collide with any CC11 value used below (50/90/110) or with the reset
+// default (127).
+void testControllerAssignmentPerChannel() {
+  using namespace akseq::codec::akao;
+  TrackBuilder t;
+  t.pc(0, 0, 0);   // channel 0: GM patch 0 -> model program 0
+  t.pc(0, 1, 40);  // channel 1: GM patch 40 -> the fixture's "Violin" = model program 1
+  t.pc(0, 2, 73);  // channel 2: no matching definition -> model program 73
+  const std::uint8_t vel = 64;
+  // Distinct state per channel at tick 0, and a later change on a DIFFERENT controller per channel.
+  t.cc(0, 0, 7, 100);
+  t.cc(0, 0, 10, 20);
+  t.cc(0, 0, 11, 90);
+  t.cc(0, 0, 91, 64);
+  t.cc(0, 1, 7, 40);
+  t.cc(0, 1, 10, 100);
+  t.cc(0, 1, 11, 50);
+  t.cc(0, 1, 91, 0);   // reverb OFF at tick 0: no C2/EA until the change below
+  t.cc(0, 2, 7, 70);
+  t.cc(0, 2, 10, 80);
+  t.cc(0, 2, 11, 110);
+  // NOTE: channel 2's reverb is set at tick 96, AFTER its tracks exist (so the walk itself emits it).
+  t.noteOn(0, 0, 60, vel);
+  t.noteOn(0, 1, 67, vel);
+  t.noteOn(0, 2, 72, vel);
+  t.noteOn(0, 2, 76, vel);  // channel 2 is polyphonic: it owns two tracks, both must carry its CCs
+  t.cc(48, 0, 7, 30);
+  t.cc(48, 1, 10, 30);
+  t.cc(48, 2, 11, 60);
+  t.noteOff(96, 0, 60);
+  t.noteOff(96, 1, 67);
+  t.noteOff(96, 2, 76);
+  t.noteOn(96, 0, 62, vel);
+  t.noteOn(96, 2, 79, vel);  // overlaps 72 -> the second channel-2 track
+  t.cc(96, 2, 91, 90);       // channel 2 reverb ON here
+  t.noteOff(192, 0, 62);
+  t.cc(192, 0, 121, 0);      // reset all controllers on channel 0 -> CC7/11/10 defaults
+  t.noteOff(192, 2, 72);
+  t.noteOff(192, 2, 79);
+  t.cc(192, 1, 91, 32);      // channel 1 reverb ON here, after the tick-0 OFF
+  t.noteOn(192, 1, 65, vel);
+  t.noteOff(288, 1, 65);
+  t.cc(288, 2, 7, 10);
+  t.noteOn(288, 2, 84, vel);
+  t.noteOff(384, 2, 84);
+  akseq::midi::MidiImportResult result;
+  check(runImport(assemble(0, 48, {finish(t)}), result, ""), "cc assignment: the three-channel file imports");
+  if (result.sequence.tracks.empty()) return;
+
+  struct Expect {
+    std::uint8_t opcode;
+    std::vector<std::pair<std::int32_t, int>> events;  // (tick, operand); for C2 the operand is 0
+  };
+  auto expectedFor = [](int channel) {
+    if (channel == 0) {
+      return std::vector<Expect>{{0xA3, {{0, 100}, {48, 30}, {192, 100}}},
+                                 {0xAA, {{0, 20}, {192, 64}}},
+                                 {0xC2, {{0, 0}}},
+                                 {0xEA, {{0, 64 << 7}}}};
+    }
+    if (channel == 1) {
+      return std::vector<Expect>{{0xA3, {{0, 40}}},
+                                 {0xAA, {{0, 100}, {48, 30}}},
+                                 {0xC2, {{192, 0}}},
+                                 {0xEA, {{192, 32 << 7}}}};
+    }
+    return std::vector<Expect>{{0xA3, {{0, 70}, {288, 10}}},
+                               {0xAA, {{0, 80}}},
+                               {0xC2, {{96, 0}}},
+                               {0xEA, {{96, 90 << 7}}}};
+  };
+  // CC11 expectations are a subset of the 0xA8 stream (velocity is baked into the same opcode).
+  auto expectedCc11 = [](int channel) {
+    if (channel == 0) return std::vector<std::pair<std::int32_t, int>>{{0, 90}, {192, 127}};
+    if (channel == 1) return std::vector<std::pair<std::int32_t, int>>{{0, 50}};
+    return std::vector<std::pair<std::int32_t, int>>{{0, 110}, {48, 60}};
+  };
+  auto eventsOf = [](const Track& track, std::uint8_t opcode) {
+    std::vector<std::pair<std::int32_t, int>> out;
+    for (const Event& e : track.events) {
+      if (e.category == Category::Control && e.opcode == opcode) out.emplace_back(e.tick, e.operand);
+    }
+    return out;
+  };
+  auto containsPair = [](const std::vector<std::pair<std::int32_t, int>>& haystack,
+                         const std::pair<std::int32_t, int>& needle) {
+    for (const auto& item : haystack) {
+      if (item == needle) return true;
+    }
+    return false;
+  };
+
+  int channelTracks[3] = {0, 0, 0};
+  int failures = 0;
+  for (const Track& track : result.sequence.tracks) {
+    int program = -1;
+    for (const Event& e : track.events) {
+      if (e.category == Category::Control && e.opcode == 0xA1) program = e.operand;
+    }
+    // 40 is resolved through the fixture's GM definitions to model program 1 (the Violin).
+    const int channel = program == 0 ? 0 : (program == 1 ? 1 : (program == 73 ? 2 : -1));
+    if (channel < 0) continue;
+    ++channelTracks[channel];
+    for (const Expect& want : expectedFor(channel)) {
+      const auto got = eventsOf(track, want.opcode);
+      if (got != want.events) {
+        ++failures;
+        std::printf("    FAIL: program %d (channel %d) opcode 0x%02X: expected %zu event(s), got %zu",
+                    program, channel, want.opcode, want.events.size(), got.size());
+        for (const auto& [tick, value] : got) std::printf(" (tick %d = %d)", tick, value);
+        std::printf("\n");
+      }
+    }
+    const auto expressions = eventsOf(track, 0xA8);
+    for (const auto& cc11 : expectedCc11(channel)) {
+      if (!containsPair(expressions, cc11)) {
+        ++failures;
+        std::printf("    FAIL: program %d (channel %d) lacks CC11 -> Expression %d at tick %d\n", program,
+                    channel, cc11.second, cc11.first);
+      }
+    }
+    // AND NO OTHER CHANNEL'S UNIQUE VALUES. The controller values and ticks above are per-channel distinct,
+    // so a match here is a real cross-channel leak rather than a coincidence.
+    for (int other = 0; other < 3; ++other) {
+      if (other == channel) continue;
+      for (const Expect& foreign : expectedFor(other)) {
+        const auto got = eventsOf(track, foreign.opcode);
+        for (const auto& [tick, value] : foreign.events) {
+          if (containsPair(got, {tick, value})) {
+            ++failures;
+            std::printf("    FAIL: channel %d's track carries channel %d's 0x%02X %d at tick %d\n", channel,
+                        other, foreign.opcode, value, tick);
+          }
+        }
+      }
+      for (const auto& cc11 : expectedCc11(other)) {
+        if (containsPair(expressions, cc11)) {
+          ++failures;
+          std::printf("    FAIL: channel %d's track carries channel %d's CC11 %d at tick %d\n", channel, other,
+                      cc11.second, cc11.first);
+        }
+      }
+    }
+  }
+  check(failures == 0, "cc assignment: every controller lands on its own channel's tracks at the right tick");
+  check(channelTracks[0] == 1 && channelTracks[1] == 1 && channelTracks[2] == 2,
+        "cc assignment: channels 0/1 own one track and the polyphonic channel 2 owns two, got " +
+            std::to_string(channelTracks[0]) + "/" + std::to_string(channelTracks[1]) + "/" +
+            std::to_string(channelTracks[2]));
+}
 void testOldApiShim() {
   Fixture fix;
   TrackBuilder t;
@@ -1422,6 +1582,7 @@ int main() {
     testBankSelectAndTrimming();
     testPolyphonyAndStealing();
     testOverlappingNoteDurations();
+    testControllerAssignmentPerChannel();
     testOldApiShim();
     testChoicesWired();
     testVibratoMapping();
