@@ -7,14 +7,16 @@ Long-form history lives in `docs/` and `docs/archive/`; the closed 2026-10-17 au
 `docs/audits/09-workspace-cleanup-audit-2026-10-25.md` §12. If a document disagrees with this file about what is
 current, this file wins; if it disagrees about a measurement, the measurement's own document wins.
 
-Snapshot: **2026-11-05** (`git log` is authoritative for the commit). **v0.8.5 is tagged** (tag `v0.8.5`;
-notes `docs/releases/0.8.5.md`; 50 commits since v0.8.4): **MIDI import 2.0** (analyse the file, offer the
+Snapshot: **2026-11-05** (`git log` is authoritative for the commit). **v0.8.5 is tagged** (tag `v0.8.5` =
+`1aca4f6`; notes `docs/releases/0.8.5.md`; archive `8Cetra-0.8.5-win64.zip`, sha256 `faaa8355…8e3e`; 50
+commits since v0.8.4): **MIDI import 2.0** (analyse the file, offer the
 optimisations, use each driver's own vibrato/pitch-slide/loop commands, per-source-track patches and inferred
 slur, SF2 as a sound library; the reported silent-import and notes-cut-short defects fixed), the **`.8CT`
 project file v1** with its optional `HUB0` hub chunk, the **neutral hub's H2** adapters/planner/fidelity
 ledger, **"One Open"**, the **Score view** fixes, VU meters during a Song List preview, bundled fonts, and the
-editor defect rounds. The package and the GitHub-release assets for 0.8.5 are produced from the tag by
-`tools/publish_release.ps1`; docs/146 records that step's state. **v0.8.1 is released** (tag `v0.8.1` =
+editor defect rounds. The GitHub release and its assets are **not published** (the publishing session had no
+token); the tag and the verified package exist, and docs/146 records how to publish it. **v0.8.1 is released**
+(tag `v0.8.1` =
 `c404398`; notes `docs/releases/0.8.1.md`; artifacts in `dist/`; GitHub release published 2026-10-28 with the
 zip, its `.sha256` and `files.json`). It carries **125 commits since v0.8.0**: the bilingual EN/JA audit, the
 FF4 / Chrono Trigger / N-SPC / FF5 / FF6 sound-effect rounds, the Score tab, PlayStation disc images, and an

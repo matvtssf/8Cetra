@@ -208,16 +208,18 @@ has the real preview and prints through the Windows 11 dialog.
 
 **Done for 0.8.5 (2026-11-05) — steps 1-3 ran; step 4 (the GitHub release) did NOT.** Step 1: `kPatch` 4→5
 in `core/include/akseq/version.h` (`kString`/`kDisplayString` 0.8.5, `kStage` empty) with
-`docs/releases/0.8.5.md` as the changelog. Step 2: this commit is on `origin/main` and tag `v0.8.5` points at
-it. Step 3: `tools/publish_release.ps1 -DryRun -NotesFile docs/releases/0.8.5.md` packaged the portable folder
-from this commit, wrote `release.json` + `files.json` into it, produced the versioned archive and verified that
-the packaged executable reports 0.8.5; the archive name and hash are recorded in the post-release commit.
-**Step 4 was not run: the publishing session had no `$env:GITHUB_TOKEN`, so there is no GitHub release for the
-tag yet.** To publish, with a token set, either create the release for the existing `v0.8.5` tag with
-`docs/releases/0.8.5.md` as its body and the zip, the zip's `.sha256` and `files.json` as its assets (the API
-accepts an existing tag; `tools/publish_release.ps1` refuses a tag it did not create), or bump `kPatch` to 0.8.6
-and run the script normally. Step 5 (making the repository public) remains deliberately not done, exactly as
-for 0.8.1-0.8.4.
+`docs/releases/0.8.5.md` as the changelog. Step 2: this commit is on `origin/main` and tag `v0.8.5` =
+`1aca4f6` points at it. Step 3: `tools/publish_release.ps1 -DryRun -NotesFile docs/releases/0.8.5.md`
+packaged the portable folder from this commit (42 files, 44.0 MB), wrote `release.json` + `files.json` into it,
+produced `dist\8Cetra-0.8.5-win64.zip` (19.3 MB, sha256
+`faaa83551b8d0ec9e9ac9a86960572e81f38c237193d25f5cd744b0e607c8e3e`) and verified that the packaged executable
+reports 8Cetra 0.8.5, with ui-strings 331/331 resolved in both locales and the shipped
+`dist\8Cetra\8Cetra.exe` passing all 17 selftests. **Step 4 was not run: the publishing session had no
+`$env:GITHUB_TOKEN`, so there is no GitHub release for the tag yet.** To publish, with a token set, either
+create the release for the existing `v0.8.5` tag with `docs/releases/0.8.5.md` as its body and the zip, the
+zip's `.sha256` and `files.json` as its assets (the API accepts an existing tag;
+`tools/publish_release.ps1` refuses a tag it did not create), or bump `kPatch` to 0.8.6 and run the script
+normally. Step 5 (making the repository public) remains deliberately not done, exactly as for 0.8.1-0.8.4.
 
 ## 9. Verification record — the first real end-to-end update (2026-10-25)
 
