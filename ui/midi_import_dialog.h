@@ -39,15 +39,23 @@ class MidiImportDialog : public QDialog {
   Q_OBJECT
 
  public:
-  // `analysis` is the result of midi::analyzeMidiFile(); `targetDriverId` is the session's output target
-  // (the capability table decides which families may be offered natively). `libraryLabel` names the SF2
-  // sound library the import will patch-match against, when one is loaded (docs/153 §153.7).
+  // `analysis` is the result of midi::analyzeMidiFile(); `targetDriverId` is the INITIAL output target —
+  // the session's own when a song is loaded, the default otherwise — and the row is a PICKER, not a
+  // readout: the registered output drivers are all selectable, because the card's MIDI route can run
+  // with no session at all and the user's "the driver that the user will want to use" is a choice, not a
+  // fact about the file. The capability table decides which families may be offered natively.
+  // `libraryLabel` names the SF2 sound library the import will patch-match against, when one is loaded
+  // (docs/153 §153.7).
   MidiImportDialog(const Theme& theme, akseq::midi::MidiAnalysis analysis,
                    std::string targetDriverId, const QString& libraryLabel = QString(),
                    QWidget* parent = nullptr);
 
   // The policies the user chose. Valid after Accepted.
   [[nodiscard]] const akseq::midi::MidiImportChoices& choices() const { return choices_; }
+
+  // THE TARGET THE CONVERSION MUST RUN FOR: the picker's selection, which may differ from the id the
+  // constructor was given. The caller both converts with it and adopts the session with it.
+  [[nodiscard]] const std::string& targetDriverId() const { return targetDriverId_; }
 
   // One line for `--report` and the headless shot check: what the dialog would import with.
   [[nodiscard]] QString summary() const;
@@ -59,6 +67,10 @@ class MidiImportDialog : public QDialog {
   void applyPreset(int presetIndex);
   void readControlsIntoChoices();
   void buildTargetLine();
+  // THE TARGET-DEPENDENT HALF OF THE CONSTRUCTOR, so changing the picker can re-run it: the availability
+  // flags, every row's enable/tooltip state, and the budget line. The file's own facts (what was detected)
+  // do not depend on the target, so the analysis is not re-run — only what the target offers is recomputed.
+  void refreshForTarget();
   [[nodiscard]] QString calibrationSummary() const;
 
   Theme theme_;
@@ -67,6 +79,7 @@ class MidiImportDialog : public QDialog {
   akseq::midi::MidiImportChoices choices_;
 
   QComboBox* preset_ = nullptr;
+  QComboBox* targetDriver_ = nullptr;
   QComboBox* levels_ = nullptr;
   QComboBox* reverb_ = nullptr;
   QCheckBox* markers_ = nullptr;

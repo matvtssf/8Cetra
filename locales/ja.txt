@@ -551,7 +551,6 @@ io.midi.import = MIDI読み込み
 io.sf2.import = SoundFont読み込み
 io.sf2.loaded = サウンドライブラリ: %1（サンプル %2、プリセット %3）
 io.filter.project = 8CT プロジェクト (*.8ct)
-io.title.openProject = プロジェクトを開く
 io.title.saveProject = プロジェクトに保存
 io.project.opened = プロジェクト: %1
 io.project.saved = プロジェクトを保存しました: %1（%2 バイト）
@@ -633,7 +632,7 @@ open.driver_status.hint = ドライバーステータスレポートを表示
 #. (.spc、.psf / .minipsf) もカートリッジイメージ (.nes、.sfc / .smc) も同じ窓から開ける。ビルドが
 #. ローダを持たない ROM / ISO などのイメージファイルも一覧には出るが、開けば成功を装わず「未対応」と報告する。
 open.file = ファイル
-open.file.desc = 1ファイルを開きます — 楽曲 (.spc、.psf / .minipsf) または ROM イメージ (.nes、.sfc / .smc)。未対応のイメージ種別は一覧に出ますが、まだデコードできません
+open.file.desc = 1ファイルを開きます — 楽曲 (.spc、.psf / .minipsf)、MIDI ファイル (.mid)、プロジェクト (.8ct)、または ROM イメージ (.nes、.sfc / .smc)。未対応のイメージ種別は一覧に出ますが、まだデコードできません
 map.title = 楽器マッピング
 map.filter.placeholder = 楽器を絞り込む...
 map.prompt = 入力楽器を出力ドライバの楽器に対応付けます:
@@ -710,9 +709,8 @@ tracker.col.vol = 音量
 song.aram.unit = KiB
 
 
-menu.file.importMidi = MIDIを読み込む...
+menu.file.open = 開く...
 menu.file.importSoundFont = SoundFont（サウンドライブラリ）を読み込む...
-menu.file.openProject = プロジェクトを開く（.8ct）...
 menu.file.saveProject = プロジェクトに保存...
 menu.file.exportMidiSf2 = MIDI / SF2を書き出す...
 menu.file.exportWav = WAVを書き出す...
@@ -912,7 +910,6 @@ io.title.exportPsf = PSF の書き出し
 io.title.exportSf2 = SoundFont 2 の書き出し
 io.title.exportSpc = SPC をエクスポート
 io.title.exportWav = WAV の書き出し
-io.title.importMidi = MIDI の読み込み
 io.title.importSoundFont = SoundFont の読み込み
 #. MIDI 読み込み最適化モーダル（docs/151）。
 midiimport.title = MIDI 読み込みの最適化

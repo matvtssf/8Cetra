@@ -674,7 +674,6 @@ io.midi.import = MIDI import
 io.sf2.import = SoundFont import
 io.sf2.loaded = Sound library: %1 (%2 samples, %3 presets)
 io.filter.project = 8CT projects (*.8ct)
-io.title.openProject = Open Project
 io.title.saveProject = Save Project
 io.project.opened = Project: %1
 io.project.saved = Project saved: %1 (%2 bytes)
@@ -779,7 +778,7 @@ open.driver_status.hint = Show driver status reports
 #. files such as ROMs and ISOs that the build has no loader for are still listed, and opening one reports
 #. that rather than pretending it worked.
 open.file = File
-open.file.desc = Open one file — a song (.spc, .psf / .minipsf) or a ROM image (.nes, .sfc / .smc); unsupported image types are listed but not yet decoded
+open.file.desc = Open one file — a song (.spc, .psf / .minipsf), a MIDI file (.mid), a project (.8ct), or a ROM image (.nes, .sfc / .smc); unsupported image types are listed but not yet decoded
 map.title = Instrument Mapping
 map.filter.placeholder = Filter instruments...
 map.prompt = Map input instruments to output driver instruments:
@@ -874,10 +873,11 @@ song.aram.unit = KiB
 
 
 #. File menu: import and export. Moved here from the status-bar buttons, where a file operation did not
-#. belong. The operation NAMES reuse the io.* keys the status lines already use.
-menu.file.importMidi = Import MIDI...
+#. belong. The operation NAMES reuse the io.* keys the status lines already use. Import MIDI and Open
+#. Project were folded into the single Open entry (2026-11-04): the Open modal's File card dispatches by
+#. extension, so the menu no longer asks what kind of file is being opened.
+menu.file.open = Open...
 menu.file.importSoundFont = Import SoundFont (sound library)...
-menu.file.openProject = Open Project (.8ct)...
 menu.file.saveProject = Save Project As...
 menu.file.exportMidiSf2 = Export MIDI / SF2...
 menu.file.exportWav = Export WAV...
@@ -1100,7 +1100,6 @@ io.title.exportPsf = Export PSF
 io.title.exportSf2 = Export SoundFont 2
 io.title.exportSpc = Export SPC
 io.title.exportWav = Export WAV
-io.title.importMidi = Import MIDI
 io.title.importSoundFont = Import SoundFont
 #. The MIDI import optimization modal (docs/151). `midiimport.summary` and the two budget keys take
 #. substitutions; the calibration line is shown once per channel that overrides the GM defaults.

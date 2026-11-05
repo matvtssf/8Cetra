@@ -1051,12 +1051,17 @@ class MainWindow : public QMainWindow {
   void refreshEditActions();
   // The import/export operations behind the HUD buttons. Each is one call into `io_dialogs`, which owns
   // the file dialog and the core invocation; these only decide what to pass and what to report.
-  void onImportMidi();
-  // THE ADOPTION STEP `onImportMidi` AND `importMidiForCheck` SHARE. `ui::importMidi` (the dialog body) has
-  // already put the converted sequence into `seq_`; this takes the rest of the session from the old song to the
-  // imported one: the report, the IT velocity side table, the document/undo/selection/playhead resets, the
-  // Player rebuild, and the view refresh. One body, so the headless check and the menu cannot drift apart —
-  // the defect this fixed was in exactly this half (docs/153 §153.11h).
+  //
+  // THE MIDI ROUTE IS A PATH IN (2026-11-04): File > Import MIDI and File > Open Project were folded into
+  // the Open modal's File card, whose picker already chose the file, so the routes take what it chose.
+  // With no song loaded the import BECOMES the session — the user picked the output driver in the modal's
+  // picker, and that choice names the fresh session's system the way the New Song dialog's does.
+  void importMidiFromOpen(const QString& path);
+  // THE ADOPTION STEP `importMidiFromOpen` AND `importMidiForCheck` SHARE. `ui::importMidi` (the dialog
+  // body) has already put the converted sequence into `seq_`; this takes the rest of the session from the
+  // old song to the imported one: the report, the IT velocity side table, the document/undo/selection/
+  // playhead resets, the Player rebuild, and the view refresh. One body, so the headless check and the
+  // card route cannot drift apart — the defect this fixed was in exactly this half (docs/153 §153.11h).
   void adoptImportedMidi(akseq::edit::NoteVelocities velocities, std::vector<std::string> report,
                          std::vector<std::string> applied);
   // Import a SoundFont as the session's SOUND LIBRARY (docs/153 §153.7): its editable catalog feeds the
@@ -1064,7 +1069,9 @@ class MainWindow : public QMainWindow {
   void onImportSoundFont();
   // `.8CT` project v1 (docs/155): save the session as a self-contained project, or open one. The core
   // container lives in `akseq::project`; these handlers decide what session state travels in it.
-  void onOpenProject();
+  // Opening a project is a PATH IN (2026-11-04): the card's `.8ct` dispatch replaced the old bare-picker
+  // menu entry, and it is exactly the post-picker body that entry ran.
+  void openProjectAt(const QString& path);
   void onSaveProjectAs();
   // THE SAME TWO PATHS WITHOUT A FILE DIALOG, so `--selftest-project` can exercise what the menu does: the
   // session->project assembly (including the HUB0 regeneration) and the project->session adoption.

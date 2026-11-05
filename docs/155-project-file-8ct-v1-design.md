@@ -161,6 +161,11 @@ those need the shared `build-ui` tree's executable, which is currently held by a
 * Eight en+ja keys (`menu.file.openProject`, `menu.file.saveProject`, `io.title.*`, `io.filter.project`,
   `io.project.opened/saved/openFailed/saveFailed`) and their `--ui-strings` list entries.
 
+**Update 2026-11-04 (docs/157):** the `File > Open Project (.8ct)…` entry and its key are gone — opening a
+project is the File card's `.8ct` dispatch route (`openProjectAt`), under the consolidated "Open…" menu
+entry; `menu.file.saveProject` and the `io.project.*` / `io.filter.project` keys stay. The §155.8 wiring
+description above records the shape at the time it landed.
+
 The code compiles clean (`shell.cpp` object built; the only failing build step is the executable link) and the
 core round-trip is ctest-green. The link, the runtime open/save check, `--ui-strings` resolution in the shipped
 binary and the packaged `dist\8Cetra\8Cetra.exe` verification are outstanding because the shared `build-ui`

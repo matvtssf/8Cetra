@@ -17,6 +17,7 @@
 
 #include "akseq/config/driver.h"
 #include "akseq/config/target_effects.h"
+#include "akseq/driver/registry.h"
 #include "akseq/loc/loc.h"
 
 #include <QCheckBox>
@@ -94,20 +95,30 @@ MidiImportDialog::MidiImportDialog(const Theme& theme, akseq::midi::MidiAnalysis
   column->addWidget(summary);
 
   // ---- target driver and its budget -----------------------------------------------------------
+  // THE TARGET IS A PICKER (the user, 2026-11-04: "just add to the midi import modal the driver that the
+  // user will want to use"). The card's MIDI route can run on a bare launch where no session has ever
+  // named a target, and a user importing into an existing session may still want a different machine —
+  // so every registered output writer is offered, the id the constructor received is only the INITIAL
+  // selection, and the conversion runs for whatever the user settles on. The names are the catalogue's
+  // own titles, so the picker cannot drift from what the Song tab calls the same driver.
   auto* targetRow = new QHBoxLayout();
   targetRow->setContentsMargins(0, 0, 0, 0);
   targetRow->setSpacing(metrics::kPadSmall);
   auto* targetLabel = new QLabel(locText("midiimport.target"), this);
   targetLabel->setObjectName(QStringLiteral("formLabel"));
-  const akseq::config::MusicSystemDriver* driver =
-      akseq::config::driverById(targetDriverId_);
-  auto* targetValue = new QLabel(
-      driver != nullptr ? QString::fromStdString(akseq::loc::tr(driver->title))
-                        : QString::fromStdString(akseq::loc::tr("driver.unknown")),
-      this);
-  targetValue->setObjectName(QStringLiteral("midiImportTarget"));
+  targetDriver_ = new QComboBox(this);
+  targetDriver_->setObjectName(QStringLiteral("midiImportTargetDriver"));
+  for (const akseq::driver::OutputDriver* registered : akseq::driver::outputDrivers()) {
+    const std::string id(registered->id());
+    const akseq::config::MusicSystemDriver* row = akseq::config::driverById(id);
+    targetDriver_->addItem(row != nullptr ? QString::fromStdString(akseq::loc::tr(row->title))
+                                          : fromId(id),
+                           QVariant(QString::fromStdString(id)));
+  }
+  const int initialTarget = targetDriver_->findData(QVariant(QString::fromStdString(targetDriverId_)));
+  targetDriver_->setCurrentIndex(initialTarget >= 0 ? initialTarget : 0);
   targetRow->addWidget(targetLabel);
-  targetRow->addWidget(targetValue);
+  targetRow->addWidget(targetDriver_);
   targetRow->addStretch(1);
   column->addLayout(targetRow);
 
@@ -128,9 +139,17 @@ MidiImportDialog::MidiImportDialog(const Theme& theme, akseq::midi::MidiAnalysis
   detected_->setMaximumHeight(220);
   {
     std::ostringstream pane;
+    // THE ANALYSIS'S TRAILING TARGET LINE IS SKIPPED, not duplicated: it names the target the analysis
+    // was run with, and the picker above now lets the user change that before Import — a stale "target
+    // ff7" line under a picker showing FF9 would be the pane contradicting the control beside it. Every
+    // other target fact (budget, capability note) is rebuilt live by `buildTargetLine()`; the pane keeps
+    // the file's own facts, which do not depend on the target.
+    bool written = false;
     for (std::size_t i = 0; i < analysis_.lines.size(); ++i) {
-      if (i != 0) pane << '\n';
+      if (analysis_.lines[i].rfind("target ", 0) == 0) continue;
+      if (written) pane << '\n';
       pane << analysis_.lines[i];
+      written = true;
     }
     // The pane already carries the analysis's own per-channel RPN 0/5, tuning and GM2 NRPN lines; appending
     // calibrationSummary() again duplicated them (audit finding). The summary stays available for callers
@@ -202,30 +221,6 @@ MidiImportDialog::MidiImportDialog(const Theme& theme, akseq::midi::MidiAnalysis
     if (channel.channelPressureEvents > 0) aftertouchDetected_ = true;
     if (channel.legatoEvents > 0) legatoDetected_ = true;
   }
-  {
-    const akseq::config::TargetEffectCapabilities* capabilities =
-        akseq::config::targetEffectCapabilities(targetDriverId_);
-    vibratoNativeAvailable_ =
-        capabilities != nullptr &&
-        akseq::config::supportsNative(*capabilities, akseq::config::MidiEffectFamily::Vibrato);
-    pitchSlideAvailable_ =
-        capabilities != nullptr &&
-        akseq::config::supportsNative(*capabilities, akseq::config::MidiEffectFamily::PitchSlide);
-    sustainNativeAvailable_ =
-        capabilities != nullptr &&
-        akseq::config::supportsNative(*capabilities, akseq::config::MidiEffectFamily::SustainPedal);
-    aftertouchAvailable_ =
-        capabilities != nullptr &&
-        akseq::config::supportsNative(*capabilities, akseq::config::MidiEffectFamily::Expression);
-    legatoAvailable_ =
-        capabilities != nullptr &&
-        akseq::config::supportsNative(*capabilities, akseq::config::MidiEffectFamily::Legato);
-    repeatsAvailable_ = capabilities != nullptr &&
-                        (akseq::config::supportsNative(*capabilities,
-                                                       akseq::config::MidiEffectFamily::SongLoop) ||
-                         akseq::config::supportsNative(*capabilities,
-                                                       akseq::config::MidiEffectFamily::CountedLoop));
-  }
   loopDetected_ = !analysis_.loopPoints.empty();
 
   auto* vibratoRow = new QHBoxLayout();
@@ -237,13 +232,6 @@ MidiImportDialog::MidiImportDialog(const Theme& theme, akseq::midi::MidiAnalysis
   vibrato_->setObjectName(QStringLiteral("midiImportVibrato"));
   vibrato_->addItem(locText("midiimport.vibrato.off"));
   vibrato_->addItem(locText("midiimport.vibrato.native"));
-  if (!vibratoDetected_) {
-    vibrato_->setEnabled(false);
-    vibrato_->setToolTip(locText("midiimport.vibrato.none"));
-  } else if (!vibratoNativeAvailable_) {
-    vibrato_->setEnabled(false);
-    vibrato_->setToolTip(locText("midiimport.vibrato.unavailable"));
-  }
   vibratoRow->addWidget(vibratoLabel);
   vibratoRow->addWidget(vibrato_);
   vibratoRow->addStretch(1);
@@ -303,13 +291,6 @@ MidiImportDialog::MidiImportDialog(const Theme& theme, akseq::midi::MidiAnalysis
   pitch_->setObjectName(QStringLiteral("midiImportPitch"));
   pitch_->addItem(locText("midiimport.pitch.instant"));
   pitch_->addItem(locText("midiimport.pitch.slide"));
-  if (!pitchSlideDetected_) {
-    pitch_->setEnabled(false);
-    pitch_->setToolTip(locText("midiimport.pitch.none"));
-  } else if (!pitchSlideAvailable_) {
-    pitch_->setEnabled(false);
-    pitch_->setToolTip(locText("midiimport.pitch.unavailable"));
-  }
   pitchRow->addWidget(pitchLabel);
   pitchRow->addWidget(pitch_);
   pitchRow->addStretch(1);
@@ -325,13 +306,6 @@ MidiImportDialog::MidiImportDialog(const Theme& theme, akseq::midi::MidiAnalysis
   sustain_->setObjectName(QStringLiteral("midiImportSustain"));
   sustain_->addItem(locText("midiimport.sustain.baked"));
   sustain_->addItem(locText("midiimport.sustain.events"));
-  if (!sustainDetected_) {
-    sustain_->setEnabled(false);
-    sustain_->setToolTip(locText("midiimport.sustain.none"));
-  } else if (!sustainNativeAvailable_) {
-    sustain_->setEnabled(false);
-    sustain_->setToolTip(locText("midiimport.sustain.unavailable"));
-  }
   sustainRow->addWidget(sustainLabel);
   sustainRow->addWidget(sustain_);
   sustainRow->addStretch(1);
@@ -346,13 +320,6 @@ MidiImportDialog::MidiImportDialog(const Theme& theme, akseq::midi::MidiAnalysis
   aftertouch_->setObjectName(QStringLiteral("midiImportAftertouch"));
   aftertouch_->addItem(locText("midiimport.aftertouch.off"));
   aftertouch_->addItem(locText("midiimport.aftertouch.expression"));
-  if (!aftertouchDetected_) {
-    aftertouch_->setEnabled(false);
-    aftertouch_->setToolTip(locText("midiimport.aftertouch.none"));
-  } else if (!aftertouchAvailable_) {
-    aftertouch_->setEnabled(false);
-    aftertouch_->setToolTip(locText("midiimport.aftertouch.unavailable"));
-  }
   aftertouchRow->addWidget(aftertouchLabel);
   aftertouchRow->addWidget(aftertouch_);
   aftertouchRow->addStretch(1);
@@ -367,13 +334,6 @@ MidiImportDialog::MidiImportDialog(const Theme& theme, akseq::midi::MidiAnalysis
   legato_->setObjectName(QStringLiteral("midiImportLegato"));
   legato_->addItem(locText("midiimport.legato.baked"));
   legato_->addItem(locText("midiimport.legato.slur"));
-  if (!legatoDetected_) {
-    legato_->setEnabled(false);
-    legato_->setToolTip(locText("midiimport.legato.none"));
-  } else if (!legatoAvailable_) {
-    legato_->setEnabled(false);
-    legato_->setToolTip(locText("midiimport.legato.unavailable"));
-  }
   legatoRow->addWidget(legatoLabel);
   legatoRow->addWidget(legato_);
   legatoRow->addStretch(1);
@@ -389,10 +349,6 @@ MidiImportDialog::MidiImportDialog(const Theme& theme, akseq::midi::MidiAnalysis
   repeats_->setObjectName(QStringLiteral("midiImportRepeats"));
   repeats_->addItem(locText("midiimport.repeats.baked"));
   repeats_->addItem(locText("midiimport.repeats.fold"));
-  if (!repeatsAvailable_) {
-    repeats_->setEnabled(false);
-    repeats_->setToolTip(locText("midiimport.repeats.unavailable"));
-  }
   repeatsRow->addWidget(repeatsLabel);
   repeatsRow->addWidget(repeats_);
   repeatsRow->addStretch(1);
@@ -414,8 +370,6 @@ MidiImportDialog::MidiImportDialog(const Theme& theme, akseq::midi::MidiAnalysis
 
   loopMarkers_ = new QCheckBox(locText("midiimport.repeats.markers"), this);
   loopMarkers_->setObjectName(QStringLiteral("midiImportRepeatsMarkers"));
-  loopMarkers_->setChecked(loopDetected_);
-  loopMarkers_->setEnabled(loopDetected_ && repeatsAvailable_);
   column->addWidget(loopMarkers_);
 
   auto* calibrationNote = new QLabel(locText("midiimport.calibration.defaults"), this);
@@ -441,7 +395,91 @@ MidiImportDialog::MidiImportDialog(const Theme& theme, akseq::midi::MidiAnalysis
   // re-interpreted as a preset change (the preset combo simply keeps showing what was last selected).
   connect(preset_, QOverload<int>::of(&QComboBox::currentIndexChanged), this,
           [this](int index) { applyPreset(index); });
+  // THE TARGET-DEPENDENT STATE IS APPLIED IN ONE PLACE (`refreshForTarget`), so the initial build and a
+  // picker change cannot drift: the availability flags, the rows' enable/tooltip state and the budget
+  // line all follow the selection, then the preset re-applies on top of it.
+  refreshForTarget();
+  // CHANGING THE TARGET RE-DECIDES WHAT THE MACHINE CAN OFFER. A choice made for the previous target
+  // (native vibrato, say) may not exist on the new one, so the preset resets to Recommended for it:
+  // re-applying preset 0 is the honest default, and the rows the new target CAN offer re-light per the
+  // file's own detections. setCurrentIndex(0) fires the preset signal itself when the index moves; when
+  // Recommended is already shown, applyPreset(0) runs directly instead.
+  connect(targetDriver_, QOverload<int>::of(&QComboBox::currentIndexChanged), this, [this](int) {
+    const QVariant id = targetDriver_->currentData();
+    if (id.isValid()) targetDriverId_ = id.toString().toStdString();
+    refreshForTarget();
+    if (preset_ != nullptr) {
+      if (preset_->currentIndex() == 0) {
+        applyPreset(0);
+      } else {
+        preset_->setCurrentIndex(0);
+      }
+    }
+  });
   applyPreset(0);
+}
+
+void MidiImportDialog::refreshForTarget() {
+  // THE FLAGS FIRST: every row below reads them, and `applyPreset` reads them after this returns. The
+  // same table lookup the constructor used to inline — a target has its capabilities or it has not.
+  const akseq::config::TargetEffectCapabilities* capabilities =
+      akseq::config::targetEffectCapabilities(targetDriverId_);
+  vibratoNativeAvailable_ =
+      capabilities != nullptr &&
+      akseq::config::supportsNative(*capabilities, akseq::config::MidiEffectFamily::Vibrato);
+  pitchSlideAvailable_ =
+      capabilities != nullptr &&
+      akseq::config::supportsNative(*capabilities, akseq::config::MidiEffectFamily::PitchSlide);
+  sustainNativeAvailable_ =
+      capabilities != nullptr &&
+      akseq::config::supportsNative(*capabilities, akseq::config::MidiEffectFamily::SustainPedal);
+  aftertouchAvailable_ =
+      capabilities != nullptr &&
+      akseq::config::supportsNative(*capabilities, akseq::config::MidiEffectFamily::Expression);
+  legatoAvailable_ =
+      capabilities != nullptr &&
+      akseq::config::supportsNative(*capabilities, akseq::config::MidiEffectFamily::Legato);
+  repeatsAvailable_ = capabilities != nullptr &&
+                      (akseq::config::supportsNative(*capabilities,
+                                                     akseq::config::MidiEffectFamily::SongLoop) ||
+                       akseq::config::supportsNative(*capabilities,
+                                                     akseq::config::MidiEffectFamily::CountedLoop));
+
+  // EACH ROW'S OFFER IS "the file has it AND the target can carry it". Both halves are said out loud in
+  // the tooltip, and a row the target just gained is re-enabled — the picker can move in either
+  // direction, unlike the constructor, whose widgets always started fresh.
+  const auto offer = [this](QComboBox* row, bool detected, bool available, const char* noneKey,
+                            const char* unavailableKey) {
+    if (row == nullptr) return;
+    if (!detected) {
+      row->setEnabled(false);
+      row->setToolTip(locText(noneKey));
+    } else if (!available) {
+      row->setEnabled(false);
+      row->setToolTip(locText(unavailableKey));
+    } else {
+      row->setEnabled(true);
+      row->setToolTip(QString());
+    }
+  };
+  offer(vibrato_, vibratoDetected_, vibratoNativeAvailable_, "midiimport.vibrato.none",
+        "midiimport.vibrato.unavailable");
+  offer(pitch_, pitchSlideDetected_, pitchSlideAvailable_, "midiimport.pitch.none",
+        "midiimport.pitch.unavailable");
+  offer(sustain_, sustainDetected_, sustainNativeAvailable_, "midiimport.sustain.none",
+        "midiimport.sustain.unavailable");
+  offer(aftertouch_, aftertouchDetected_, aftertouchAvailable_, "midiimport.aftertouch.none",
+        "midiimport.aftertouch.unavailable");
+  offer(legato_, legatoDetected_, legatoAvailable_, "midiimport.legato.none",
+        "midiimport.legato.unavailable");
+  // Repeats has no "not detected" state: folding is offered whenever the target can carry a loop,
+  // whether or not the file repeats a bar (the file's own loop marker drives the checkbox below it).
+  offer(repeats_, true, repeatsAvailable_, "", "midiimport.repeats.unavailable");
+  if (loopMarkers_ != nullptr) {
+    loopMarkers_->setChecked(loopDetected_);
+    loopMarkers_->setEnabled(loopDetected_ && repeatsAvailable_);
+  }
+  buildTargetLine();
 }
 
 void MidiImportDialog::buildTargetLine() {

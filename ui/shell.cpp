@@ -3782,7 +3782,6 @@ void MainWindow::buildUi() {
   auto* newAction = menuText(fileMenu, "menu.file.new");
   newAction->setShortcut(QKeySequence::New);
   connect(newAction, &QAction::triggered, this, &MainWindow::openNewSongDialog);
-  fileMenu->addSeparator();
 
   // Takes the catalog KEY, not a resolved `QString`. The previous shape took a QString because an earlier
   // attempt took a `const char*` LABEL and passing `uiText(...)` through it made template deduction fail with
@@ -3795,16 +3794,24 @@ void MainWindow::buildUi() {
     fileActions_.push_back({a, std::function<bool()>(enabled)});
     return a;
   };
-  addFileAction("menu.file.importMidi", [this]() { onImportMidi(); },
-                [this]() { return hasSong(); });
+  // ONE OPEN ENTRY (the user, 2026-11-04: "consolidate the Open Project and Import MIDI functions into
+  // the general Open dialogue box"). Open Project and Import MIDI were two menu items that made the user
+  // know what KIND of file they were holding before any picker ran, and the Open modal's File card is
+  // already the app's by-extension dispatch (.nes / .sfc / .spc / discs / the song families) — so the
+  // `.8ct` and `.mid` routes joined that dispatch and the menu keeps a single "Open..." that raises the
+  // same dialog the transport's Open button does. Its enablement is the always-true rule on purpose: an
+  // `.8ct` or a `.mid` is openable on a bare launch, and the no-song self-test below reads exactly this
+  // predicate when it asserts that no SONG operation is offered without a song.
+  addFileAction("menu.file.open", [this]() { onFileOpenRequested(); }, [this]() { return true; });
+  fileMenu->addSeparator();
   // SOUND LIBRARY (docs/153 §153.7): the SF2 import feeds the MIDI modal's patch matching; it is not a
   // song import and does not replace the sequence, so it stays its own menu entry.
   addFileAction("menu.file.importSoundFont", [this]() { onImportSoundFont(); },
                 [this]() { return hasSong(); });
-  // `.8CT` PROJECT (docs/155): open a self-contained save, or save the session as one. The entries sit beside
-  // Import/Export because a project is the session's own document, not a conversion.
-  addFileAction("menu.file.openProject", [this]() { onOpenProject(); },
-                [this]() { return true; });  // opening a project needs no loaded song
+  // `.8CT` PROJECT (docs/155): SAVE the session as a self-contained project. Opening one moved under
+  // Open (2026-11-04): a project is the session's own document, and the File card's extension dispatch
+  // is where every other document type is chosen from — a second opener would be two answers to "open
+  // my file".
   addFileAction("menu.file.saveProject", [this]() { onSaveProjectAs(); },
                 [this]() { return hasSong(); });
   // ONE EXPORT ENTRY. The user: "The Export entries under the File menu can be consolidated to just 'Export' and
@@ -5965,14 +5972,16 @@ bool reportIoResult(MainWindow* shell, QStatusBar* status, bool ok, const QStrin
 
 }  // namespace
 
-void MainWindow::onImportMidi() {
-  if (!hasSong()) return;
+void MainWindow::importMidiFromOpen(const QString& path) {
+  // THE CARD'S MIDI ROUTE (2026-11-04): the Open card's picker already chose the file, so this is the
+  // modal and the adoption body without the second picker the old File > Import MIDI entry raised inside
+  // `ui::importMidi`. It runs on a bare launch too — see the session note below.
   QString error;
   // Import decodes into a local and only replaces `seq_` on success, so a failed import cannot leave a
   // half-built song behind.
   //
-  // docs/153 §153.2: the session's output target and the conversion report travel with the import now.
-  // The report used to be discarded, which is why every "counted and dropped" class was invisible.
+  // docs/153 §153.2: the conversion report travels with the import. The report used to be discarded,
+  // which is why every "counted and dropped" class was invisible.
   //
   // docs/153 §153.7: when a SoundFont sound library is loaded, ITS catalog is the one GM patch matching
   // resolves against, and the modal says so.
@@ -5987,16 +5996,31 @@ void MainWindow::onImportMidi() {
   std::vector<std::string> midiReport;
   std::vector<std::string> midiApplied;
   akseq::edit::NoteVelocities importedVelocities;
-  const bool ok = akseq::ui::importMidi(this, theme_, seq_, midiModel, flattened_,
-                                        playback_.playbackTargetDriver(), libraryLabel,
-                                        &importedVelocities, &midiReport, &midiApplied, &error);
+  std::string chosenTarget;
+  const bool ok = akseq::ui::importMidi(this, theme_, seq_, midiModel,
+                                        playback_.playbackTargetDriver(), libraryLabel, path,
+                                        &chosenTarget, &importedVelocities, &midiReport, &midiApplied,
+                                        &error);
   // THE DIALOG BODY PUT THE CONVERTED SEQUENCE INTO `seq_` ON SUCCESS (io_dialogs.cpp: "into a LOCAL, then
   // moved out on success only"). Everything after that — the report, the velocity table, the resets, the
-  // Player rebuild and the view refresh — is one shared body, so `--import-midi` exercises exactly what the
-  // menu does.
-  if (reportIoResult(this, statusBar(), ok, error, uiText("io.midi.import"))) {
-    adoptImportedMidi(std::move(importedVelocities), std::move(midiReport), std::move(midiApplied));
+  // Player rebuild and the view refresh — is one shared body, so `--import-midi` exercises exactly what
+  // the card route does.
+  if (!reportIoResult(this, statusBar(), ok, error, uiText("io.midi.import"))) return;
+
+  // THE SESSION THE MODEL LANDS IN FOLLOWS THE PICKER. The modal's target picker is the user's "the
+  // driver that the user will want to use", and the model was converted for exactly that machine — so
+  // the session's output target is set to it here, or an ff9 conversion would play through an ff7
+  // Player and the target-aware import would have been for nothing. A bare launch (no song ever loaded)
+  // becomes a session right here: the chosen driver names it the way the New Song dialog's driver
+  // choice does, and `adoptImportedMidi` — shared with the headless check — does the rest, including
+  // handing the fresh session the target's own sample bank.
+  if (!hasSong()) {
+    driverId_ = chosenTarget;
   }
+  if (chosenTarget != playback_.playbackTargetDriver()) {
+    applyOutputTarget(chosenTarget);
+  }
+  adoptImportedMidi(std::move(importedVelocities), std::move(midiReport), std::move(midiApplied));
 }
 
 // THE ADOPTION STEP, ONE BODY (docs/153 §153.11h). `ui::importMidi` owns the dialog and the conversion; this
@@ -6005,7 +6029,8 @@ void MainWindow::onImportMidi() {
 // modal, so the only headless way in was a duplicated copy of this tail — and this tail is exactly where the
 // user's 2026-11-03 defect lived, which is how a shared-path bug ends up with an untested half.
 //
-// `seq_` must ALREADY hold the imported model: `onImportMidi` has it assigned by `ui::importMidi` on success,
+// `seq_` must ALREADY hold the imported model: `importMidiFromOpen` has it assigned by `ui::importMidi` on
+// success,
 // and `importMidiForCheck` assigns it from the conversion result.
 void MainWindow::adoptImportedMidi(akseq::edit::NoteVelocities velocities,
                                    std::vector<std::string> report,
@@ -6108,8 +6133,12 @@ bool MainWindow::importMidiForCheck(const QString& path, std::vector<std::string
   if (error != nullptr) error->clear();
   if (report != nullptr) report->clear();
   if (!hasSong()) {
-    if (error != nullptr) *error = QStringLiteral("no song is loaded: a MIDI import needs a session to target");
-    return false;
+    // THE BARE-LAUNCH IMPORT (2026-11-04): the Open card's `.mid` route creates the session from the
+    // import itself, so the check must be able to measure the same order — before this, `--new-song`
+    // had to precede `--import-midi` purely to get a session to target. `ff7:16` is the same default
+    // `--new-song` applies, and the adoption below replaces the sequence wholesale, so the placeholder
+    // track count never reaches the model.
+    newSong(QStringLiteral("ff7"), 16);
   }
   // docs/153 §153.7: a loaded SoundFont sound library is the catalog patch matching resolves against.
   const akseq::config::InstrumentModel& midiModel =
@@ -6312,18 +6341,18 @@ bool MainWindow::loadSessionProject(const QString& path, std::string* error) {
   return true;
 }
 
-void MainWindow::onOpenProject() {
-  const QString chosen = QFileDialog::getOpenFileName(this, uiText("io.title.openProject"), QString(),
-                                                      uiText("io.filter.project"));
-  if (chosen.isEmpty()) return;
+void MainWindow::openProjectAt(const QString& path) {
+  // THE `.8ct` BODY WITHOUT THE PICKER (2026-11-04): the Open card's extension dispatch is the one place
+  // a file is chosen now, so the project route is a path in — exactly the post-picker body the old
+  // File > Open Project entry ran, status-bar sentences included.
   std::string loadError;
-  if (!loadSessionProject(chosen, &loadError)) {
+  if (!loadSessionProject(path, &loadError)) {
     statusBar()->showMessage(
         uiText("io.project.openFailed", {{"detail", loadError.empty() ? "unknown" : loadError}}), 9000);
     return;
   }
   statusBar()->showMessage(
-      uiText("io.project.opened", {{"name", QFileInfo(chosen).completeBaseName().toStdString()}}), 8000);
+      uiText("io.project.opened", {{"name", QFileInfo(path).completeBaseName().toStdString()}}), 8000);
 }
 
 std::vector<std::string> MainWindow::projectSelfTest() {
@@ -6518,6 +6547,9 @@ void MainWindow::onFileOpenRequested() {
     //   .sfc/.smc   -> `openRom`      (Super Famicom image, FF4/FF5/FF6/CT)
     //   .spc        -> `openSpc`      (one SPC700 snapshot; NOT `openRom`, which wants a copier header
     //                                  and a song table a snapshot does not have)
+    //   .8ct        -> `openProjectAt`      (the session's own document, docs/155; no song needed)
+    //   .mid/.midi/.rmi -> `importMidiFromOpen` (the options modal, whose target picker decides the
+    //                                  machine; becomes a session on a bare launch)
     //   everything else -> `openSong` (PSF family, whose own magic check decides whether the file IS a
     //                                  PSF; the tolerant `_lib` chain keeps a self-contained file's own
     //                                  samples when its psflib is absent)
@@ -6576,6 +6608,12 @@ void MainWindow::onFileOpenRequested() {
         // card opens; the description is the driver catalogue's own localized title, so no new locale key is
         // invented for it and the row cannot drift from the driver's name.
         QStringLiteral("%1 (*.it)").arg(uiText("driver.title.it")),
+        // THE CONSOLIDATED DOCUMENTS (2026-11-04): a `.8ct` project and a MIDI file are both things the
+        // card opens now. Each is its own row so the extensions stay visible in the picker — the harvest
+        // below lifts them into "All Supported" with everything else — and a `.mid` picked here raises
+        // the same options modal (with its target picker) the old File > Import MIDI entry did.
+        uiText("io.filter.project"),  // *.8ct
+        QStringLiteral("%1 (*.mid *.midi *.rmi)").arg(uiText("io.filter.midi")),
     };
     QStringList harvestedWildcards;
     for (const QString& family : familyFilters) {
@@ -6630,6 +6668,18 @@ void MainWindow::onFileOpenRequested() {
       if (!openSpc(chosenPath, &spcError) && !spcError.isEmpty()) {
         statusBar()->showMessage(uiText("status.load.failed", {{"detail", spcError.toStdString()}}));
       }
+    } else if (extension == ".8ct") {
+      // THE PROJECT IS THE SESSION'S OWN DOCUMENT (docs/155), and it answers the same dispatch every
+      // other extension does. No song is needed to open one — a bare launch is exactly when a saved
+      // project is the thing to reach for — which is why this route works where the song routes would
+      // refuse.
+      openProjectAt(chosen);
+    } else if (extension == ".mid" || extension == ".midi" || extension == ".rmi") {
+      // THE MIDI IMPORT, FROM THE SAME PICKER (2026-11-04). The modal decides the policies AND the
+      // target — its picker is seeded with the session's output driver, or the default on a bare launch,
+      // and the adoption body shared with `--import-midi` lands the model. Cancel and decode failures
+      // report through the same sentences the modal always used.
+      importMidiFromOpen(chosen);
     } else if (extension == ".iso" || extension == ".bin" || extension == ".cue" ||
                extension == ".img") {
       // A DISC IMAGE (docs/124 W4). `openIsoDisc` scans the image and raises the tabbed picker; a
@@ -10214,23 +10264,24 @@ std::vector<std::string> MainWindow::uiSelfTest() {
           fileEnabled >= 2 ? "PASS: the file operations are in the menu and runnable"
                            : "FAIL: the file operations are missing or disabled");
     } else {
-      // OPENING A PROJECT NEEDS NO SONG (docs/155, the `.8ct` entries added 2026-11-03): the Open Project
-      // action is legitimately runnable on a bare launch, so "every file action is disabled" stopped being
+      // OPENING NEEDS NO SONG: the consolidated Open entry (2026-11-04, which absorbed the old Open
+      // Project entry's bare-launch role, docs/155) is legitimately runnable on a first launch — a `.8ct`
+      // or a `.mid` is openable with nothing loaded — so "every file action is disabled" stopped being
       // the right claim. THE CLAIM THAT STILL MATTERS is that no SONG operation is offered: an import, a
-      // save-as or the consolidated export with no song to operate on is the defect this check exists for.
-      // Identified by the action's own `locKey` property (menuText records it), not by its rendered text,
-      // so a language switch or an accelerator cannot fool the check.
+      // save-as or the consolidated export with no song to operate on is the defect this check exists
+      // for. Identified by the action's own `locKey` property (menuText records it), not by its rendered
+      // text, so a language switch or an accelerator cannot fool the check.
       bool songActionEnabled = false;
       for (const auto& [action, condition] : fileActions_) {
         if (action == nullptr || !action->isEnabled()) continue;
-        if (action->property("locKey").toString() != QLatin1String("menu.file.openProject")) {
+        if (action->property("locKey").toString() != QLatin1String("menu.file.open")) {
           songActionEnabled = true;
         }
       }
       say("file menu: %zu item(s), %d enabled %s", fileActions_.size(), fileEnabled,
           songActionEnabled
               ? "FAIL: a song operation is offered with no song to operate on"
-              : "PASS: no song, so only Open Project is runnable and every song operation is disabled");
+              : "PASS: no song, so only Open is runnable and every song operation is disabled");
     }
   }
 
@@ -10488,7 +10539,7 @@ std::vector<std::string> MainWindow::uiStringsReport() const {
   "midiimport.repeats.markers", "midiimport.repeats.passes", "midiimport.repeats.unavailable",
   "midiimport.aftertouch.unavailable", "midiimport.target.note", "midiimport.library",
   "menu.file.importSoundFont", "io.title.importSoundFont", "io.sf2.import", "io.sf2.loaded",
-  "menu.file.openProject", "menu.file.saveProject", "io.title.openProject", "io.title.saveProject",
+  "menu.file.open", "menu.file.saveProject", "io.title.saveProject",
   "io.filter.project", "io.project.opened", "io.project.saved", "io.project.openFailed",
   "io.project.saveFailed",
   };

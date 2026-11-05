@@ -103,34 +103,38 @@ struct Theme;
 // Import
 // ---------------------------------------------------------------------------
 
-// Import a Standard MIDI File into `seq`, which must be a sequence the CALLER owns: a failed import
-// leaves it untouched, and a successful one replaces it, so the caller swaps it in only on `true`.
+// Import a Standard MIDI File whose PATH IS ALREADY KNOWN — the Open card's picker chose it, and raising
+// a second picker inside the modal would ask the user the same question twice. `seq` must be a sequence
+// the CALLER owns: a failed import leaves it untouched, and a successful one replaces it, so the caller
+// swaps it in only on `true`.
+//
+// The import needs NOTHING from the session's song image — `midi::importMidi` takes a path and a model,
+// and the flattened program is only needed to play or re-export the result — which is why there is no
+// image parameter: an import works on a bare launch, before any song exists.
+//
+// `initialTargetDriverId` seeds the modal's target picker: the session's output target when a song is
+// loaded, the default driver otherwise. The picker is the user's "the driver that the user will want to
+// use" (docs/153 §153.2): it may be changed before Import, and `chosenTargetDriverId` — which may be
+// null — receives the selection the conversion actually ran for, so the caller can adopt the session
+// with the same machine the model was converted for.
 //
 // `model` supplies the GM bank/patch -> instrument mapping the decode needs (a MIDI file carries
-// programs, not articulation indices). `image` is accepted for interface parity with the shell's own
-// state and is NOT read by the core import — `midi::importMidi` takes a path and a model, and the
-// flattened program is only needed to play or re-export the result.
-//
-// `targetDriverId` is the SESSION's output target (docs/153 §153.2): the core's target-aware pipeline
-// needs it to decide the velocity law and to gate the driver-native choices. `report` receives the
-// deterministic conversion lines the old UI discarded; `applied` receives the per-policy lines once the
-// choices are wired. Both may be null.
+// programs, not articulation indices). `report` receives the deterministic conversion lines; `applied`
+// receives the per-policy lines ("levels: ramp detector", "markers: 3 kept"). Both may be null.
 //
 // Returns false on cancel, and on a decode failure with `*error` set to the core's own message.
 //
-// `targetDriverId` is the SESSION's output target (docs/153 §153.2). The file is analysed first, the
-// optimization modal shows what was found and lets the user choose the wired policies, and only then is
-// the conversion run with those choices. `report` receives the conversion lines; `applied` receives the
-// per-policy lines ("levels: ramp detector", "markers: 3 kept"). `velocities` optionally receives the
-// per-note velocity table the Impulse Tracker target produces (audit finding: it was filled by the core but
-// discarded here, so an IT import lost every velocity); all three may be null.
+// `velocities` optionally receives the per-note velocity table the Impulse Tracker target produces
+// (audit finding: it was filled by the core but discarded here, so an IT import lost every velocity);
+// it may be null too.
 [[nodiscard]] bool importMidi(QWidget* parent,
                               const Theme& theme,
                               akseq::codec::akao::Sequence& seq,
                               const akseq::config::InstrumentModel& model,
-                              const std::vector<std::uint8_t>& image,
-                              const std::string& targetDriverId,
+                              const std::string& initialTargetDriverId,
                               const QString& libraryLabel,
+                              const QString& path,
+                              std::string* chosenTargetDriverId,
                               akseq::edit::NoteVelocities* velocities,
                               std::vector<std::string>* report,
                               std::vector<std::string>* applied,

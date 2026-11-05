@@ -765,21 +765,12 @@ std::filesystem::path pathFromUtf8(const std::string& text) {
 // ---------------------------------------------------------------------------
 
 bool importMidi(QWidget* parent, const Theme& theme, akseq::codec::akao::Sequence& seq,
-                const akseq::config::InstrumentModel& model,
-                const std::vector<std::uint8_t>& image, const std::string& targetDriverId,
-                const QString& libraryLabel, akseq::edit::NoteVelocities* velocities,
-                std::vector<std::string>* report, std::vector<std::string>* applied,
-                QString* error) {
+                const akseq::config::InstrumentModel& model, const std::string& initialTargetDriverId,
+                const QString& libraryLabel, const QString& path, std::string* chosenTargetDriverId,
+                akseq::edit::NoteVelocities* velocities, std::vector<std::string>* report,
+                std::vector<std::string>* applied, QString* error) {
   if (error != nullptr) error->clear();
-  // Accepted for interface parity with the shell's own state, and deliberately unread: the core's import
-  // takes a path and a model, and nothing about the flattened program changes how a MIDI decodes. It is
-  // named rather than omitted so the signature says "this needs nothing from the song image" instead of
-  // leaving a caller to wonder whether it was forgotten.
-  (void)image;
-
-  QString path;
-  const QString filter = fileFilter(locText("io.filter.midi"), QStringLiteral("*.mid *.midi"));
-  if (!chooseOpenFile(parent, locText("io.title.importMidi"), filter, path)) return false;
+  if (chosenTargetDriverId != nullptr) chosenTargetDriverId->clear();
 
   // STAGE 1 — analyse, then show the optimization modal (docs/153 §153.2). The analysis is the same parse
   // the converter reads, so the detected report the user approves and the conversion that runs cannot
@@ -787,12 +778,16 @@ bool importMidi(QWidget* parent, const Theme& theme, akseq::codec::akao::Sequenc
   // and the parsed-file overload lands with the converter rewrite.)
   akseq::midi::MidiAnalysis analysis;
   std::string failure;
-  if (!akseq::midi::analyzeMidiFile(songPathString(path), model, targetDriverId, analysis, &failure)) {
+  if (!akseq::midi::analyzeMidiFile(songPathString(path), model, initialTargetDriverId, analysis, &failure)) {
     setError(error, failure.empty() ? std::string("MIDI analysis failed") : failure);
     return false;
   }
-  MidiImportDialog dialog(theme, std::move(analysis), targetDriverId, libraryLabel, parent);
+  MidiImportDialog dialog(theme, std::move(analysis), initialTargetDriverId, libraryLabel, parent);
   if (dialog.exec() != QDialog::Accepted) return false;
+  // THE PICKER'S SELECTION IS THE TARGET THE CONVERSION RUNS FOR — it may differ from the id the modal
+  // was seeded with, and the caller adopts the session with the same machine (see the header).
+  const std::string targetDriverId = dialog.targetDriverId();
+  if (chosenTargetDriverId != nullptr) *chosenTargetDriverId = targetDriverId;
 
   // STAGE 2 — convert with the chosen policies, into a LOCAL, then moved out on success only. A failed
   // import must not leave the caller's song half-replaced.
