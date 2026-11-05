@@ -800,6 +800,16 @@ build-ui\ui\akseq-qt.exe --shot-dialog midiimport:scratch/cloudsmiles.mid --shot
 # row-state dump + shots\midiimport-cloudsmiles.mid.png (checked by eye; wanted/got says not clipped)
 ```
 
+**Packaged, and verified against the binary the user runs.** After the source commit (`824b9ed`),
+`tools/package_dist.ps1 -BuildDir build-ui` reported *"build clean, zero warnings in ui/"*, verified the staged
+package in isolation (launch + screenshot, `--selftest-edit`, `--selftest-ui`, `--ui-strings` en **and** ja
+331/331, and the packaged instrument catalogue), and wrote `dist\8Cetra-824b9ed-win64.zip`
+(SHA256 AE1250A7E24C51A922248D95AF9A5815CC251565701F4C622AACEC87D8A57B89; the older `8Cetra-c022f9f` zip was
+pruned as designed). The shipped `dist\8Cetra\8Cetra.exe` was then run on the user's own file:
+`import-midi: applied`, `state: tracks=29 / notes=1685`, 74 slur runs over 786 notes, the four refused parts named,
+and the 24-track ceiling callout all match the `build-ui` run above; the saved session screenshot (2560x1600)
+shows the imported Cloud Smiles model in the arrangement with its tempo automation, not the previous song.
+
 **Drum routing / MIDI channel 16.** The file has NO note on MIDI channel 10, so nothing is routed as drums; its
 695-note part is on MIDI channel 16 with GM 0 (piano) and is melodic. The report now says exactly that
 (`drum routing: no note is on MIDI channel 10 ... (MIDI channel 16 carries 695 melodic note(s))`). Channel-10-only
