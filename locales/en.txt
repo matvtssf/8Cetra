@@ -707,6 +707,8 @@ status.loopmove = track {track}  moved {achieved} ticks (asked {requested})
 #. A note time drag that the model accepted. Both numbers, because only a delta-table value can be
 #. written, so the distance asked for and the one applied differ.
 status.move.done = track {track}  note moved {achieved} ticks (asked {requested})
+status.move.group = moved {notes} selected notes by {ticks} ticks
+status.move.groupPitch = moved {notes} selected notes by {semitones} semitones
 #. A note drag refused because the TRACK addresses the stream by byte offset (0xC8/0xC9 loops,
 #. 0xF0 branches). This is a property of the song, not of the note, and it affects every track here.
 status.move.looped = track {track}: this track uses counted loops or branches, so a note cannot be moved in time
@@ -1483,6 +1485,10 @@ effect.add.dialog.prompt = Select an effect supported by the active driver:
 effect.delete.tab = Delete Effect Tab
 effect.delete.confirm.title = Delete Effect
 effect.delete.confirm.prompt = Are you sure you want to remove {effect} from Track {track}? This will delete all associated events on this track.
+effect.add.noCommand = cannot add {effect}: the driver has no single command that creates it
+effect.add.sourceOnly = this document's effects are its source driver's own commands; adding one here is not supported
+effect.delete.sourceOnly = this document's effects are its source driver's own commands; deleting one here is not supported
+effect.delete.noEvents = {effect} is not in use on this track, so there is nothing to delete
 effect.snap.notes = Snap to Notes
 effect.snap.notes.hint = Snap automation nodes directly to note attacks on this track
 # --- THE ON/OFF EFFECTS' LEFT-PANE DIAGRAM CAPTIONS (2026-10-20) -----------------------------------

@@ -308,6 +308,9 @@ class NoteVelocities {
   void set(std::uint8_t track, std::uint32_t noteOffset, int velocity);
   // True when this track has at least one note whose velocity is not the default.
   [[nodiscard]] bool hasAny(std::uint8_t track) const noexcept;
+  // Forget every velocity set on `track` - the Velocity tab's delete. The sequence was never touched, so
+  // there are no byte shifts to report.
+  void clearTrack(std::uint8_t track);
   // EVERY LENGTH-CHANGING EDIT MOVES NOTE BYTES, SO THE TABLE HAS TO MOVE WITH THEM.
   //
   // An entry is keyed by the note's byte offset, and `edit::shiftFrom()` moves every offset at or after

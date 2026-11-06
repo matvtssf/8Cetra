@@ -2317,8 +2317,19 @@ void PianoRollView::mousePressEvent(QMouseEvent* event) {
         return;
       }
 
-      selectedNotes_.clear();
-      selectedNotes_.insert({static_cast<int>(it->track), it->eventIndex});
+      const auto hitPair = std::make_pair(static_cast<int>(it->track), it->eventIndex);
+      // A PRESS ON ONE OF SEVERAL SELECTED NOTES STARTS A GROUP DRAG - IT DOES NOT RESELECT.
+      //
+      // The user's report, 2026-11-05: "if I select multiple notes with the select tool and move notes
+      // around, nothing actually moves when I select and drag a note". The press used to clear the
+      // selection and drag only the grabbed note, so the gesture the user expected (move everything
+      // selected) either did nothing visible or dropped the rest of the selection. The selection is kept
+      // and `dragIsGroup_` routes the commit to the shell's group-move edit instead.
+      const bool groupDrag = selectedNotes_.size() > 1 && selectedNotes_.count(hitPair) != 0;
+      if (!groupDrag) {
+        selectedNotes_.clear();
+        selectedNotes_.insert(hitPair);
+      }
       setSelectedEvent(static_cast<int>(it->track), it->eventIndex);
       emit noteSelected(static_cast<int>(it->track), it->eventIndex);
       if (it->key >= 0) auditionKey(it->key);
@@ -2343,7 +2354,13 @@ void PianoRollView::mousePressEvent(QMouseEvent* event) {
                                    ? pos.x() >= box.rect.right() - kResizeHandle
                                    : pos.x() >= box.rect.center().x();
 
-      if (onLeftEdge) {
+      if (groupDrag) {
+        // A multi-selection drag only MOVES. A group resize is a different edit (each note would need
+        // its own length), so an edge press is treated as a move rather than silently resizing one note
+        // out of the selection.
+        noteDrag_ = DragKind::Move;
+        viewport()->setCursor(Qt::SizeAllCursor);
+      } else if (onLeftEdge) {
         noteDrag_ = DragKind::ResizeStart;
         viewport()->setCursor(Qt::SizeHorCursor);
       } else if (onRightEdge) {
@@ -2358,7 +2375,10 @@ void PianoRollView::mousePressEvent(QMouseEvent* event) {
         }
       }
 
-      isDuplicateDrag_ = (event->modifiers() & Qt::ControlModifier) != 0;
+      // Ctrl-drag duplicates the SINGLE grabbed note; duplicating a whole selection is a different edit
+      // (one inserted note per selected note) and is not claimed here.
+      isDuplicateDrag_ = !groupDrag && ((event->modifiers() & Qt::ControlModifier) != 0);
+      dragIsGroup_ = groupDrag;
       dragTrack_ = static_cast<int>(it->track);
       dragEvent_ = it->eventIndex;
       dragOrigin_ = pos;
@@ -2543,13 +2563,22 @@ void PianoRollView::commitNoteDrag() {
   if (noteDrag_ == DragKind::None) return;
   const DragKind kind = noteDrag_;
   const bool duplicate = isDuplicateDrag_;
+  const bool group = dragIsGroup_;
 
   if (kind == DragKind::Move) {
-    if (duplicate) {
+    const int deltaKey = dragPendingKey_ - dragOriginalKey_;
+    const std::int32_t deltaTicks = dragPendingTick_ - dragOriginalStartTick_;
+    if (group) {
+      // ONE COMMIT FOR THE WHOLE SELECTION. The payload is the distance, not a target tick: every
+      // selected note lands its own original tick + delta, and the shell applies them as one undo step.
+      if (deltaKey != 0 || deltaTicks != 0) {
+        emit noteSelectionMoveRequested(deltaKey, deltaTicks);
+      }
+    } else if (duplicate) {
       emit noteDuplicateRequested(dragTrack_, dragEvent_, dragPendingKey_, dragPendingTick_,
                                   dragOriginalDuration_);
     } else {
-      if (dragPendingKey_ != dragOriginalKey_ || dragPendingTick_ != dragOriginalStartTick_) {
+      if (deltaKey != 0 || deltaTicks != 0) {
         emit noteMoved(dragTrack_, dragEvent_, dragPendingKey_, dragPendingTick_);
       }
     }
@@ -2589,6 +2618,7 @@ void PianoRollView::commitNoteDrag() {
 
   noteDrag_ = DragKind::None;
   isDuplicateDrag_ = false;
+  dragIsGroup_ = false;
   dragMoved_ = false;
   viewport()->update();
 }
@@ -2713,15 +2743,69 @@ int PianoRollView::noteDragCheck() {
   noteDrag_ = DragKind::Move;
 
   int committed = 0;
+  // THE SIGNAL THE SHELL ACTUALLY RECEIVES. This used to count `noteStartMoved`, which the view never
+  // emits (the live commit is `noteMoved`; the old connection was dead), so the count was always 0 and
+  // the caller read "0 commits" as a PASS. 0 is now a failure: a check that passes with nothing committed
+  // is the defect class AGENTS.md section 5 names.
   QMetaObject::Connection link = connect(
-      this, &PianoRollView::noteStartMoved, this,
-      [&committed](int, std::size_t, std::int32_t, std::int32_t) { ++committed; });
+      this, &PianoRollView::noteMoved, this,
+      [&committed](int, std::size_t, int, std::int32_t) { ++committed; });
   commitNoteDrag();
   disconnect(link);
 
   // Put the view back the way it was found, so the check does not leave a drag armed.
   noteDrag_ = DragKind::None;
   dragMoved_ = false;
+  dragIsGroup_ = false;
+  if (committed == 0) return -4;  // the drag reached release and committed nothing
+  return committed;
+}
+
+void PianoRollView::setSelectionForCheck(const std::vector<std::pair<int, std::size_t>>& notes) {
+  selectedNotes_.clear();
+  selectedEventTrack_ = -1;
+  selectedEventIndex_ = 0;
+  for (const auto& item : notes) {
+    selectedNotes_.insert(item);
+    selectedEventTrack_ = item.first;
+    selectedEventIndex_ = item.second;
+  }
+  invalidateStaticCache();
+  viewport()->update();
+}
+
+int PianoRollView::commitTimeDragForCheck(int track, std::size_t rollEventIndex,
+                                          std::int32_t originalRollTick, std::int32_t targetRollTick) {
+  if (seq_ == nullptr || track < 0 || track >= static_cast<int>(seq_->tracks.size())) return 0;
+  if (rollEventIndex >= seq_->tracks[track].events.size()) return 0;
+  auto& event = seq_->tracks[track].events[rollEventIndex];
+  const int key = event.key >= 0 ? event.key : 0;
+
+  // A CLEAN SINGLE-NOTE MOVE: the state a real press on that note sets up. The pending target is expressed
+  // on this pane's axis, exactly as the mouse path expresses it; the shell converts it to a model delta.
+  noteDrag_ = DragKind::Move;
+  dragIsGroup_ = false;
+  isDuplicateDrag_ = false;
+  dragTrack_ = track;
+  dragEvent_ = rollEventIndex;
+  dragOriginalKey_ = key;
+  dragPendingKey_ = key;
+  dragOriginalStartTick_ = originalRollTick;
+  dragPendingTick_ = targetRollTick;
+  dragOriginalDuration_ = event.duration;
+  dragPendingTicks_ = event.duration;
+  dragMoved_ = true;
+
+  int committed = 0;
+  QMetaObject::Connection link = connect(
+      this, &PianoRollView::noteMoved, this,
+      [&committed](int, std::size_t, int, std::int32_t) { ++committed; });
+  commitNoteDrag();
+  disconnect(link);
+
+  noteDrag_ = DragKind::None;
+  dragMoved_ = false;
+  dragIsGroup_ = false;
   return committed;
 }
 
@@ -2762,6 +2846,7 @@ void PianoRollView::mouseReleaseEvent(QMouseEvent* event) {
     if (!dragMoved_ && noteDrag_ != DragKind::Create) {
       noteDrag_ = DragKind::None;
       isDuplicateDrag_ = false;
+      dragIsGroup_ = false;
       QAbstractScrollArea::mouseReleaseEvent(event);
       return;
     }

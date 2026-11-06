@@ -1030,6 +1030,11 @@ class MainWindow : public QMainWindow {
   // stops one edit path from losing the undo record or the playback position while another keeps it.
   void deleteSelectedNote();
   void deleteSelectedNotes();
+  // Move EVERY note in the piano roll's current multi-selection by the same distance, as ONE undo step.
+  // The view reports deltas and not a target tick: a selection has no single target, and the view's axis is
+  // the UNROLLED timeline while the model's ticks are not. A dry run on a copy runs first, so a refusal
+  // leaves the song untouched - a half-applied group move would be worse than no move at all.
+  void moveSelectedNotes(int deltaKey, std::int32_t deltaTicks);
   [[nodiscard]] std::size_t resolveModelEventIndex(int track, std::size_t rollEventIndex) const;
   struct TrackAuditionState {
     int program = 0;

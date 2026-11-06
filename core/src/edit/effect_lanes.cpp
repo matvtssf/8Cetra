@@ -722,6 +722,15 @@ bool NoteVelocities::hasAny(std::uint8_t track) const noexcept {
   return false;
 }
 
+void NoteVelocities::clearTrack(std::uint8_t track) {
+  // THE VELOCITY TAB'S DELETE. There is nothing in the stream to remove - the table is the editor's own
+  // side data - so "delete the tab" means forget every velocity this track carries. No shifts: no bytes
+  // moved.
+  entries_.erase(std::remove_if(entries_.begin(), entries_.end(),
+                                [track](const Entry& entry) { return entry.track == track; }),
+                 entries_.end());
+}
+
 void NoteVelocities::applyShift(std::uint32_t at, int delta) {
   if (delta == 0) return;
   if (delta < 0) {

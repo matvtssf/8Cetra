@@ -102,7 +102,21 @@ class PianoRollView : public QAbstractScrollArea {
   // it is zero ticks away, so a drag cannot shift this note". This exists because
   // `moveNoteStart` was tested with ZERO callers — every test passed while the note could not be moved.
   // It does not synthesise Qt mouse events; see the definition for exactly what it does and does not prove.
+  //
+  // SUPERSEDED FOR THE SHELL'S CHECK by `commitTimeDragForCheck`: this function probes the VIEW's sequence,
+  // which is the unrolled timeline, and its event indices are not model indices - so on a song with loops
+  // it was asking the model primitive about the wrong events (it reported a refusal or "nowhere" without a
+  // refusal message). The shell, which owns the model, chooses the note now; this remains for callers that
+  // only have the view.
   [[nodiscard]] int noteDragCheck();
+  // Replace the multi-selection with these (track, UNROLLED event index) pairs, for the shell's checks of
+  // the group gesture. The shell resolves model indices to these; the view does not resolve them back.
+  void setSelectionForCheck(const std::vector<std::pair<int, std::size_t>>& notes);
+  // ONE COMPLETE TIME DRAG ON A NAMED NOTE through the view's own commit path - the shell calls this after
+  // choosing a note the MODEL can move, because only it can resolve a model index to this pane's unrolled
+  // index and tick. Returns the number of commit signals (1 when the gesture reached the shell).
+  [[nodiscard]] int commitTimeDragForCheck(int track, std::size_t rollEventIndex,
+                                           std::int32_t originalRollTick, std::int32_t targetRollTick);
   // The first few notes as drawn: tick, key and the y of the rectangle. Descending keys must have ASCENDING y
   // (higher pitch is drawn higher, i.e. a SMALLER y), so a reader can see at once whether the pane is inverted.
   [[nodiscard]] std::string noteOrderReport() const;
@@ -248,13 +262,20 @@ class PianoRollView : public QAbstractScrollArea {
   // one edit, and committing per pixel would fill the undo history with hundreds of entries.
   void notePitchChanged(int track, std::size_t eventIndex, int newKey);
   void noteLengthChanged(int track, std::size_t eventIndex, int ticks);
-  // A committed move in TIME, through `moveNoteStart`. Reported with the tick the note actually landed
-  // on and the tick that was asked for, because the format can only express eleven distances: the drag
-  // snaps, and the status line has to say so rather than imply the note went where the pointer was.
-  void noteStartMoved(int track, std::size_t eventIndex, std::int32_t requestedTick,
-                      std::int32_t landedTick);
+  // A committed move in TIME, through `moveNoteStart`. (The old `noteStartMoved` signal is GONE: it was
+  // declared and connected and emitted NOWHERE - the live commit has always been `noteMoved` - so the
+  // shell's handler for it was dead code that wrote a tick without its delta. Removed in the 2026-11-06
+  // note-tools audit so signal_audit cannot count a dead connection as a wired feature.)
+  // 
   // A committed move anywhere (pitch, start tick, or both)
   void noteMoved(int track, std::size_t eventIndex, int newKey, std::int32_t newTick);
+  // A committed drag of a MULTI-SELECTION: every note in `selectedNotes()` moves by the same distance.
+  // The selections are the view's own (track, expanded event index) pairs, read by the shell through
+  // `selectedNotes()`; the payload deliberately carries only the DELTAS, because a group drag has no
+  // single target tick and because the view's axis is the unrolled timeline while the model's is not.
+  // The user's report, 2026-11-05: selecting several notes with the Select tool and dragging one moved
+  // only the grabbed note (the press cleared the selection), so the gesture they expected did nothing.
+  void noteSelectionMoveRequested(int deltaKey, std::int32_t deltaTicks);
   // A committed resize of the START of the note
   void noteStartResized(int track, std::size_t eventIndex, std::int32_t newStartTick, int newDuration);
   // Note duplication (Ctrl-drag)
@@ -420,6 +441,9 @@ class PianoRollView : public QAbstractScrollArea {
   std::int32_t dragPendingTick_ = 0;
   std::int32_t dragPendingStartTick_ = 0;
   bool isDuplicateDrag_ = false;
+  // TRUE WHEN THE DRAG IN PROGRESS MOVES THE WHOLE `selectedNotes()` SET. Set at press only when the
+  // pressed note is already part of a selection of two or more; the selection is then NOT cleared.
+  bool dragIsGroup_ = false;
   int rightClickTrack_ = -1;
   std::size_t rightClickEvent_ = 0;
   bool dragMoved_ = false;
