@@ -6,6 +6,9 @@
   Read this first (its first sections are current; the rest is a dated round log).
 - **[audits/09-workspace-cleanup-audit-2026-10-25.md](audits/09-workspace-cleanup-audit-2026-10-25.md)** —
   today's workspace audit and its executed record (§12).
+- **[audits/11-note-tools-and-tabs-audit-2026-11-06.md](audits/11-note-tools-and-tabs-audit-2026-11-06.md)** —
+  the note-editor edit-tool / effect-rack-tab audit: the four owner-reported defects, their causes, the fixes,
+  the evidence, and the four open handlers recorded in the same class.
 - **[audits/08-workspace-cleanup-audit.md](audits/08-workspace-cleanup-audit.md)** — the 2026-10-19 workspace
   audit (historical).
 - **[audits/07-fix-status.md](audits/07-fix-status.md)** — the 2026-10-17 audit's fix tracker (historical; every
