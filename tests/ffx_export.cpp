@@ -10,6 +10,7 @@
 // tracer is absent, like the other environment-gated checks (dossier: never a green fake).
 //
 #include "akseq/codec/ps2/square_ps2_export.h"
+#include "akseq/play/akao_bank.h"
 #include "akseq/codec/ps2/square_ps2_import.h"
 #include "akseq/driver/registry.h"  // outputDriverById("ffx")
 #include "akseq/psf/psf_file.h"
@@ -170,8 +171,40 @@ int main() {
       check(durAgain == durSource && durSource > 0,
             "the re-imported note durations sum to the source (" + std::to_string(durAgain) +
                 " vs " + std::to_string(durSource) + ")");
-      check(again.value.bank.articulations.size() == imported.value.bank.articulations.size(),
-            "the re-imported bank has the same articulation count");
+      // THE EXPORTED WD CARRIES EVERY PROGRAM THE SEQUENCE NAMES. Since the collection-row fix, the
+      // writer compacts the bank to the used span first (a foreign bank's unused drum-kit rows point
+      // outside the WD's sample section — measured 2026-11-06), and the streamed-sample plan may
+      // APPEND a row for the real sample. Row-count equality is therefore brittle by construction;
+      // the honest invariant is per program: every 0xA1 the model names resolves in the re-imported
+      // bank, and the re-imported count is bounded by the source rows plus the appended sample row.
+      int maxA1 = -1;
+      int namedRows = 0;
+      bool everyNamedResolves = true;
+      for (const auto& track : imported.value.sequence.tracks) {
+        for (const auto& event : track.events) {
+          if (event.opcode == 0xA1 && event.operandBytes >= 1) {
+            maxA1 = (std::max)(maxA1, static_cast<int>(event.raw[0]));
+          }
+        }
+      }
+      for (int program = 0; program <= maxA1; ++program) {
+        const int srcRow = imported.value.bank.articulationForProgram(program);
+        const int dstRow = again.value.bank.articulationForProgram(program);
+        if (srcRow < 0) continue;
+        ++namedRows;
+        if (dstRow < 0 ||
+            dstRow >= static_cast<int>(again.value.bank.articulations.size())) {
+          everyNamedResolves = false;
+        }
+      }
+      check(namedRows > 0 && everyNamedResolves,
+            "every program the sequence names survives the round trip (" +
+                std::to_string(namedRows) + " named of max A1 " + std::to_string(maxA1) + ")");
+      check(again.value.bank.articulations.size() <=
+                    imported.value.bank.articulations.size() + 1,
+            "the re-imported bank is the used span plus at most the streamed sample row (" +
+                std::to_string(again.value.bank.articulations.size()) + " of " +
+                std::to_string(imported.value.bank.articulations.size()) + "+1)");
       // Bends survive the round trip (0xA4/0xD8 -> 0x5D/0x5C -> A4/D8). 109 Battle has no
       // bends of its own, so the assertion is EQUALITY (0 == 0); the bendy fixture below
       // proves the inverse mapping with a non-zero count.

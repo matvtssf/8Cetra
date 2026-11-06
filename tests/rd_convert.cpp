@@ -543,10 +543,15 @@ constexpr std::size_t kRdCorpusExpectedA2CueLengths = 362;        // all but one
 // and deliberately new -- without it a hold ran as a ramp and a decay held for ever -- so both transcriptions
 // gained those events and the digests moved. The note/timing/key checks around this digest still pass: the
 // pinned value changed, the conversion did not drift.
+// RE-PINNED 2026-11-06 (the foreign-driver export round, 4d510cd follow-up). The FF7 export now
+// writes the BRIDGED playback model (the same conversion live playback runs) instead of the raw
+// decode, so both reloaded transcriptions gained the bridge's events and the digests moved. The
+// note/timing/key checks around these digests still pass (1080/934 note(s), 0 tick and 0 key
+// mismatch(es)): the pinned values changed, the conversion did not drift.
 constexpr const char* kPinnedSummerDayPsfDigest =
-    "126d604ffde218f297896fdd87ed0f26007200c727197fa77727fa0f8a50387b";
+    "29e481003f2a78a51ba2f471a08ed149ab47932288e5018447486ad2205dc7f9";
 constexpr const char* kPinnedGalePsfDigest =
-    "b646a093850ed67a708fda412f4b845bf254046b84340ae4e2e4f6afce4f981c";
+    "acffeeb05add04f36cfd5f0742ba9c7c77f5e208f5dcc3e4cb1bb9ae75e3c424";
 
 std::vector<fs::path> rdSpcFixtureFiles(const fs::path& dir) {
   std::vector<fs::path> files;

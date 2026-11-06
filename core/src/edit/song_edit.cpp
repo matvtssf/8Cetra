@@ -747,7 +747,32 @@ Result<ExportReport> exportSong(const std::filesystem::path& sourcePath, const S
   const bool rebuildsFromImage = wantSelfContained && chain.value.size() > 1;
   const bool fitsSourceProgram =
       sequenceInExe <= song.exe.size() && encoded.value.size() <= song.exe.size() - sequenceInExe;
+  // THE HOST'S OWN SONG ID TRAVELS WITH THE PATCH. The AKAO header's u16 at +4 is the song id the
+  // FF7 driver loads its per-song config by (voice/channel setup for the song slot the host's boot
+  // state plays), and the encoder writes the MODEL's id — 0 or 1 for an imported image-less model.
+  // MEASURED 2026-11-06 with the real PSF player: the same exported bytes with id=1 sat silent
+  // (245 register writes, zero key-ons) while the identical file with the host's own id=96 played;
+  // reverb type and timestamp were bisected exonerated. So before the copy, read the host
+  // sequence's id bytes out of the container (they are being overwritten — this is the last look),
+  // and stamp them over the encoded header at both write sites below.
+  std::uint8_t hostIdLo = 0;
+  std::uint8_t hostIdHi = 0;
+  bool haveHostId = false;
+  if (sequenceInExe + 6 <= song.exe.size() && song.exe[sequenceInExe] == 'A' &&
+      song.exe[sequenceInExe + 1] == 'K' && song.exe[sequenceInExe + 2] == 'A' &&
+      song.exe[sequenceInExe + 3] == 'O') {
+    hostIdLo = song.exe[sequenceInExe + 4];
+    hostIdHi = song.exe[sequenceInExe + 5];
+    haveHostId = true;
+  }
+  const auto stampHostId = [&encoded, hostIdLo, hostIdHi, haveHostId]() {
+    if (haveHostId && encoded.value.size() >= 6) {
+      encoded.value[4] = hostIdLo;
+      encoded.value[5] = hostIdHi;
+    }
+  };
   if (fitsSourceProgram) {
+    stampHostId();
     std::copy(encoded.value.begin(), encoded.value.end(),
               song.exe.begin() + static_cast<std::ptrdiff_t>(sequenceInExe));
   } else if (!rebuildsFromImage) {
@@ -787,6 +812,7 @@ Result<ExportReport> exportSong(const std::filesystem::path& sourcePath, const S
                 "rewrite cannot be applied"}};
     }
     if (fits) {
+      stampHostId();
       std::copy(encoded.value.begin(), encoded.value.end(),
                 flat.value.image.begin() + static_cast<std::ptrdiff_t>(sequenceInImage));
       if (rewriteImage) {

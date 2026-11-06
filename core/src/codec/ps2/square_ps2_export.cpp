@@ -340,9 +340,15 @@ Result<std::vector<std::uint8_t>> encodeWd(const AkaoBank& bank, int number) {
     wd[r + 1] = 0x03;  // first AND last: one full-range region per instrument — the inverse of
                        // the import's key-split flattening, so program N selects region N
     put16(wd, r + 2, 0);
-    put32(wd, r + 4, art.spuStart - bank.spuDest);  // section-relative sample offset
-    put32(wd, r + 8, art.spuLoop >= art.spuStart ? (art.spuLoop - bank.spuDest)
-                                                 : (art.spuStart - bank.spuDest));
+    // EMPTY ROWS (spuStart == 0, see the guard above) write a silent region at the section's
+    // start: an offset that would otherwise underflow the u32 math below.
+    const std::uint32_t artOffset =
+        art.spuStart == 0 ? 0u : static_cast<std::uint32_t>(art.spuStart - bank.spuDest);
+    const std::uint32_t artLoop = (art.spuStart == 0 || art.spuLoop < art.spuStart)
+                                      ? artOffset
+                                      : static_cast<std::uint32_t>(art.spuLoop - bank.spuDest);
+    put32(wd, r + 4, artOffset);  // section-relative sample offset
+    put32(wd, r + 8, artLoop);
     put16(wd, r + 0x0C, packAdsR1(art.adsr));
     put16(wd, r + 0x0E, packAdsR2(art.adsr));
     wd[r + 0x12] = finetuneIndexFor(art.fineTuneCents);
@@ -459,12 +465,23 @@ Result<Psf2EncodeResult> encodePsf2Container(const Sequence& sequence, const Aka
         {}, Error{base::Code::UnsupportedValue, "the Square PS2 writer needs a bank with samples", 0}};
   }
   for (const AkaoArticulation& art : bank.articulations) {
+    // EMPTY ROWS ARE BANK VOCABULARY, NOT AN ERROR. `spuStart == 0` is the builders' null
+    // convention (percussion/noise rows and unused program slots — the ARAM meter's own rule),
+    // and the FF7 host bank carries them (99 rows, many null). The first refusal here turned
+    // EVERY foreign-bank export to the FFX writer away (measured 2026-11-06: FF7 "101 The
+    // Prelude" -> ffx was refused before a byte was written). Empty rows are written as silent
+    // WD regions below; only a row that CLAIMS a sample outside the section is a real error.
+    if (art.spuStart == 0) continue;
     if (art.spuStart < bank.spuDest || art.spuStart - bank.spuDest > bank.samples.size()) {
-      return Result<Psf2EncodeResult>{
-          {}, Error{base::Code::UnsupportedValue,
+      char why[160];
+      std::snprintf(why, sizeof why,
                     "an articulation's spuStart does not sit inside the bank's sample bytes "
-                    "(the WD writer needs section-relative offsets)",
-                    0}};
+                    "(the WD writer needs section-relative offsets): row %zu spuStart 0x%X, "
+                    "spuDest 0x%X, samples %zu byte(s)",
+                    &art - bank.articulations.data(), art.spuStart, bank.spuDest,
+                    bank.samples.size());
+      return Result<Psf2EncodeResult>{
+          {}, Error{base::Code::UnsupportedValue, why, 0}};
     }
   }
   int number = options.musicNumber;

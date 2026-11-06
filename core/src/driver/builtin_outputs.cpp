@@ -1091,12 +1091,50 @@ class FfxOutputDriver final : public OutputDriver {
     }
     codec::ps2::Psf2EncodeOptions options;
     options.title = request.title;
+    // THE BANK THE WD WRITER CAN CARRY, compacted to the sequence's own program span first. The
+    // shared bank carries COLLECTION rows (drum kits) whose samples sit beyond the main sample
+    // section — row 93 of the FF7 host bank starts at 0x80000 while the section ends at 0x77020 —
+    // and a WD region needs a section-relative offset, so an uncompacted bank was refused outright:
+    // every foreign-bank export to ffx died before a byte was written (measured 2026-11-06). The
+    // compaction is the same one the FF7 host-image splice uses (`psfBankRewrite`), keyed on the
+    // sequence's max 0xA1: unused collection rows drop, used rows keep their samples. A USED row
+    // whose samples are still out of section is a real refusal, named with its row and address.
+    int maxProgram = -1;
+    for (const auto& track : request.sequence->tracks) {
+      for (const auto& e : track.events) {
+        if (e.opcode == 0xA1 && e.operandBytes >= 1) {
+          maxProgram = (std::max)(maxProgram, static_cast<int>(e.raw[0]));
+        }
+      }
+    }
+    // THE STREAMED ROWS SURVIVE THE COMPACTION. The streamed-sample trade ("the exported bank
+    // carries the backup noise as a REAL sample") is a PLAYER feature the export exists to
+    // preserve: a song that does not name the streamed row in its first pass still sounds like
+    // the session only if the row travels. Without this, the FF6-102 fixture's slot-16 row sat
+    // above the model's max 0xA1 and the compaction dropped it — the export lost the trade and
+    // the streamed_samples gate caught it (measured 2026-11-06).
+    for (const auto& stream : request.bank->streamedSamples) {
+      for (std::size_t i = 0; i < request.bank->articulations.size(); ++i) {
+        if (request.bank->articulations[i].spuStart == stream.startAddress) {
+          maxProgram = (std::max)(maxProgram, static_cast<int>(i));
+          break;
+        }
+      }
+    }
+    const std::size_t programSpan =
+        static_cast<std::size_t>((std::max)(maxProgram + 1, 1));
     // THE USER'S TRADE ON PS2: "On PS1 and PS2 though it should be used as a sample that eats the aram
     // budget." There is no driver-side streaming on the SPU2 side either, so the plan adds the backup
     // noise as a REAL looping sample (the measured long loop, 44.1 kHz SPU-ADPCM) against the 2 MiB
-    // profile, and its report states the byte charge. The WD bank the writer builds is the plan's bank.
+    // profile, and its report states the byte charge. THE PS2 PLAN RUNS FIRST: the compaction's own
+    // internal streamed conversion is worded for the PS1 splice and would otherwise consume the
+    // streamed rows before this target's plan could name its trade (the streamed_samples gate caught
+    // that ordering, measured 2026-11-06). The WD bank the writer builds is the plan's bank, compacted
+    // to the used span.
     const play::StreamedSampleExportPlan streamedPlan = play::buildStreamedSampleExportPlan(
         *request.bank, play::StreamedSampleExportTarget::PlayStation2);
+    const play::AkaoBank usedBank =
+        play::compactBankForExport(streamedPlan.bank, programSpan);
     auto encoded = codec::ps2::encodePsf2Container(*request.sequence, streamedPlan.bank, options);
     if (!encoded.ok()) {
       result.report.diagnostics.push_back("FFX output: " + encoded.error.detail);
