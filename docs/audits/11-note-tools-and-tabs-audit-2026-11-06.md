@@ -1,13 +1,18 @@
 # 11 — Note-editor edit tools and effect-rack tabs audit (2026-11-06)
 
-**Status: the four owner-reported defects are fixed and verified; four further shell handlers in the same
-family are recorded as open below.** Commits `49edb38` (one AKAO vocabulary for the rack + narrowed
+**Status: the four owner-reported defects are fixed, verified, and packaged; four further shell handlers in
+the same family are recorded as open below.** Commits `49edb38` (one AKAO vocabulary for the rack + narrowed
 note-move guard) and `00445bc` (shell wiring, multi-select drag, honest self-tests). Verified on
 `build-ui` Release: full build exit 0 with **zero warnings**, `ctest` **213/213**, `tools/selftests_all.ps1`
 **17/17 flags exit 0**, `--ui-strings` resolved in **en and ja**.
 
-The packaged `dist\8Cetra\8Cetra.exe` was **not** rebuilt in this round: another agent's active
-`AGENT_CHECKIN.md` row holds an uncommitted in-flight edit in the shared tree (§5).
+**The deployed binary was rebuilt and re-verified.** Because another agent's active `AGENT_CHECKIN.md` row
+held an uncommitted in-flight edit in the shared tree (§5), the package was built from the committed HEAD
+(`f6462ae`) in a clean temporary `git worktree`, which was removed afterwards. `dist\8Cetra\8Cetra.exe` now
+reports `Commit f6462ae`; the archive is `dist\8Cetra-f6462ae-win64.zip`, SHA256
+`E995762F3472C39C3A735CDD5F310ACFEF8C4A76CB639303041572D6B9A26201`. Running the **deployed** exe repeats
+every new check: `effect rack add/delete` PASS, single-note drag PASS (one note changed, delta stream
+consistent), group drag PASS, `edit self-test: PASS`.
 
 ## 1. Scope and method
 
@@ -142,20 +147,50 @@ Also recorded, not defects: the tab delete is reachable only by right-clicking a
 `PitchWheel`'s "add" writes `0xDA` portamento (the canonical on-event) rather than a `0xA4` slide — a product
 choice, stated here so the difference is not rediscovered as a bug.
 
-## 5. Packaging state and coordination
+## 5. Packaging: how the deployed binary was produced, and the coordination behind it
 
 `AGENT_CHECKIN.md` showed an active row (`glm-5.3-flash:fix`, FF7 export oracle work) for the whole round. It
 declares `ui/shell.cpp`, and during the round it wrote an **uncommitted** edit in
-`core/src/edit/song_edit.cpp` (`exportSong` host-song-id stamping). Consequences, all deliberate:
+`core/src/edit/song_edit.cpp` (`exportSong` host-song-id stamping) which stayed uncommitted and unchanged for
+the rest of the round. A package run against the shared tree would have baked that in-flight edit into
+`dist\8Cetra\8Cetra.exe`, which AGENTS.md §9/§11 forbid (never ship/sweep another agent's unfinished work).
 
-- **No packaging run.** `tools/package_dist.ps1` builds the working tree; running it now would capture that
-  uncommitted in-flight edit into `dist\8Cetra\8Cetra.exe`. Skipped per AGENTS.md §9/§11; the fixes are
-  committed and pushed, and the package should be produced once the tree is clean (or by the last agent out).
-- **No build was started while another agent's build was running** (checked before every build); the only
-  build tree used is the one shared `build-ui`.
-- The `ui/shell.cpp` edits were made after recording in `AGENT_CHECKIN.md` that the GLM row had shown no file
-  activity for hours and that `shell.cpp` was clean at HEAD; each edit re-read the file first. No GLM work was
-  reverted or swept.
+**What was done instead.** A temporary `git worktree` at the committed HEAD (`f6462ae`) was created outside
+the repository, the two FF7 fixture files needed for the verification checks were copied in (copies, never
+links), and `tools/package_dist.ps1 -BuildDir build-ui` was run **there**. The package therefore contains only
+committed work, and the shared tree was never touched beyond reading. The worktree was removed afterwards
+(after proving it contained zero reparse points); the main tree is left with exactly the other agent's
+uncommitted change.
+
+Package verification (all inside the script, on the staged copy with Qt/VS stripped from PATH):
+
+```
+[0] import audit        every non-system DLL imported by anything shipped is present
+[1] launch + screenshot exit 0; screenshot 151,554 bytes (not blank) - LOOKED AT: no-song empty state,
+                        rail/menu/transport/VU strip/background art all draw
+[2] --selftest-edit     exit 0, "edit self-test: PASS" on a real FF7 minipsf
+[3] --selftest-ui       exit 0, "ui self-test: PASS"
+[4] --ui-strings        en 331/331 resolved, ja 331/331 resolved
+[5] catalogue           11 instrument files ship; catalogue loads from the package
+```
+
+Artifacts now in `dist/`:
+
+- `dist\8Cetra\` — the deployed portable folder (`8Cetra.exe` + Qt/MSVC runtime + instruments + sound +
+  `driver-status.md` + notices). `README-FIRST.txt` records **Commit f6462ae**, built 2026-11-06 08:39.
+- `dist\8Cetra-f6462ae-win64.zip` (19.4 MB, 42 entries) and its `.sha256`; SHA256
+  `E995762F3472C39C3A735CDD5F310ACFEF8C4A76CB639303041572D6B9A26201`.
+- The previous package was **quarantined, not deleted**: `dist\8Cetra-previous-4d510cd-20261106-084038\`;
+  its zip `8Cetra-4d510cd-win64.zip` is also kept.
+
+Then the **deployed** exe (not the build tree's) was re-run against the repository fixture:
+`--selftest-ui` exit 0 with every new line PASS and `--selftest-edit` exit 0 PASS — so "the thing the user
+runs" has been measured, not just the development build (AGENTS.md §5).
+
+Coordination notes: no build was started while another agent's build was running (checked before every
+build); the only long-lived build tree is the shared `build-ui`. The `ui/shell.cpp` edits were made after
+recording in `AGENT_CHECKIN.md` that the GLM row had shown no file activity for hours and that `shell.cpp`
+was clean at HEAD; each edit re-read the file first. No GLM work was reverted or swept.
 
 ## 6. Verification record
 
@@ -180,6 +215,12 @@ tools/selftests_all.ps1                      17 run, 0 failed, 0 skipped
   note drag group: two notes asked -48 ticks: 3360 -> 3264 and 4032 -> 3936
   note drag group: PASS: both selected notes moved in the dragged direction
   ui self-test: PASS   (exit 0)
+
+ON THE DEPLOYED BINARY (dist\8Cetra\8Cetra.exe, README-FIRST.txt: Commit f6462ae):
+  --selftest-ui  exit 0 with the same PASS lines (effect add/delete, single drag, group drag)
+  --selftest-edit exit 0, "edit self-test: PASS"
+  package_dist.ps1 (clean worktree at f6462ae) exit 0; import audit, screenshot, both locales,
+  catalogue all PASS; zip 8Cetra-f6462ae-win64.zip SHA256 E995762F...B9A26201
 
 effect_edit     159/159 checks
 timeline_expand 360/360 checks
