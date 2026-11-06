@@ -1580,6 +1580,7 @@ Result<ControlEventEdit> moveControlEventToTick(Sequence& seq, std::size_t track
   edit.tickBefore = t.events[index].tick;
   edit.requestedTick = newTick;
   edit.bytes = 1 + t.events[index].operandBytes;
+  edit.offsetAfter = t.events[index].offset;
 
   // SNAP to the nearest boundary. A tie goes to the EARLIER one: when the user aims half-way between two
   // notes, the node moves less, which is the side that does not surprise.
@@ -1651,6 +1652,7 @@ Result<ControlEventEdit> moveControlEventToTick(Sequence& seq, std::size_t track
   }
 
   t.events.insert(t.events.begin() + static_cast<std::ptrdiff_t>(insertAt), placed);
+  edit.offsetAfter = placed.offset;
   return Result<ControlEventEdit>{edit, Error{}};
 }
 

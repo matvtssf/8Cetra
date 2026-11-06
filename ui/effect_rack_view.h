@@ -223,6 +223,10 @@ class EffectRackView : public QWidget {
   // THE NODE-EDIT GESTURES, exposed as callables so `--selftest-ui` drives the SAME path a mouse does (a
   // handler that only works when a check calls it would pass while the drag is unconnected).
   [[nodiscard]] bool moveSelectedNodeForCheck(std::int32_t tick);
+  // WHERE THE SHELL'S MOVE LANDED (old byte offset → new), pushed BEFORE the rebuild it triggers. A drag
+  // reorders the event's bytes, so the page's remembered offset no longer names the dragged node and the
+  // selection restore needs the landing address to keep the editor on the moved node.
+  void noteMovedEvent(std::uint32_t fromOffset, std::uint32_t toOffset);
   [[nodiscard]] bool deleteSelectedNodeForCheck();
   [[nodiscard]] bool setSelectedFieldForCheck(const char* fieldId, int value);
   // The loaded bank's program names, pushed from the shell: the crossfade editor's program fields are COMBO

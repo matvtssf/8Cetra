@@ -353,6 +353,10 @@ struct ControlEventEdit {
   int requestedTick = 0;
   bool deleted = false;
   int bytes = 0;             // the event's width: 1 + its operand count
+  // The event's offset AFTER the edit. A move REORDERS the bytes (the moved event's offset is its new
+  // byte position — 22df8bb), so a UI that remembers a selection by the old offset cannot follow it
+  // without this: the rack's restore used to leave the editor on a different node after every drag.
+  std::uint32_t offsetAfter = 0;
 };
 
 // Move the control event at `offset` to the nearest note-boundary tick to `newTick`. The event's bytes do not

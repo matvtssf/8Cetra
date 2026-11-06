@@ -2007,7 +2007,7 @@ std::int32_t Playback::stoppedTick() const {
   return landedTick_;
 }
 
-std::int32_t Playback::displayTick() const {  // THE PLAYHEAD, as opposed to the Player's frame cursor. Three cases, and they differ for one reason: the
+std::int32_t Playback::displayTick() const {  // THE PLAYHEAD, as opposed to the Player's frame cursor. Four cases, and they differ for one reason: the
   // render path has to keep advancing the Player during a ring-out so the reverb and the voices can decay,
   // while the music has stopped.
   //
@@ -2016,14 +2016,19 @@ std::int32_t Playback::displayTick() const {  // THE PLAYHEAD, as opposed to the
   //      where they moved to. A flat zero here is what made a click on the bar appear to do nothing while the
   //      seek was in fact correct. A stopped transport is at the start by definition.
   //   2. RINGING after a pause: the pause point, because that is where playback will resume.
-  //   3. otherwise: the real cursor.
-  //
-  // Showing the raw cursor in cases 1 and 2 would walk the playhead forward through a stop or a pause, which
-  // is the "pause doesn't work" symptom arriving by a different route.
+  //   3. PAUSED with the ring-out OVER: the pause point again. The tail window advanced the raw cursor by
+  //      kTailSeconds of frames to decay the reverb, and once `tailActive_` clears there is nothing left to
+  //      translate that advance into "this is decay, not music" — falling through to `currentTick()` here is
+  //      what made the playhead jump a tail-length forward while silent (the user's report: open the Open
+  //      modal over a playing song — which pauses — and the playhead keeps "trying to play", drifting forward
+  //      every time a preview hands the device back to the leftover tail). `heldTick_` is where resume starts,
+  //      so it is what the playhead shows.
+  //   4. otherwise (actually playing): the real cursor.
   if (stopped_) return heldTick_;
   if (!playing_.load(std::memory_order_relaxed) && tailActive_.load(std::memory_order_relaxed)) {
     return tailHeldTick_;
   }
+  if (!playing_.load(std::memory_order_relaxed)) return heldTick_;
   return currentTick();
 }
 
@@ -2033,10 +2038,17 @@ std::int32_t Playback::displayTickSmooth() {
 
 double Playback::displayTickSmoothF() {
   // Cases 1 and 2 are the same as `displayTick`: a held position is exact already, and extrapolating
-  // from a ring-out's cursor would animate a stop.
+  // from a ring-out's cursor would animate a stop. Case 3 — paused with the ring-out over — is too: the
+  // raw cursor the tail advanced is a decay artefact, and `heldTick_` is both where the bar sits and
+  // where resume starts. The anchor is invalidated here so the first poll after a resume extrapolates
+  // from the freshly seeked cursor rather than from a pre-pause frame count.
   if (stopped_) return heldTick_;
   if (!playing_.load(std::memory_order_relaxed) && tailActive_.load(std::memory_order_relaxed)) {
     return tailHeldTick_;
+  }
+  if (!playing_.load(std::memory_order_relaxed)) {
+    interpAnchored_ = false;
+    return heldTick_;
   }
   if (player_ == nullptr) return 0.0;
 
@@ -2119,8 +2131,11 @@ double Playback::currentSeconds() const {
 double Playback::totalSeconds() const { return player_ == nullptr ? 0.0 : player_->totalSeconds(); }
 
 double Playback::bpmAtPlayhead() const {
+  // THE PLAYHEAD's tempo, through `displayTick` — not the raw cursor. While the transport is playing the
+  // two are the same read; paused, the raw cursor sits a tail-length past the music and the readout would
+  // name the tempo of a bar the user never heard.
   if (player_ == nullptr) return 0.0;
-  return player_->bpmAtTick(player_->tickAtFrame(player_->positionFrames()));
+  return player_->bpmAtTick(displayTick());
 }
 
 bool Playback::finished() const { return player_ != nullptr && player_->finished(); }

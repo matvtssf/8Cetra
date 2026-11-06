@@ -1143,6 +1143,13 @@ class LaneCanvas : public QWidget {
     return static_cast<int>(lanes_.size()) + (tempo_.empty() ? 0 : 1);
   }
   [[nodiscard]] QString mainRowsReport() const;
+  // WHERE A JUST-MOVED EVENT WENT (from → to), reported by the shell from the move result. A move REORDERS
+  // the bytes, so the remembered offset no longer names the node the user dragged; the hint is the only
+  // identity that survives the rebuild.
+  void setMovedEventHint(std::uint32_t fromOffset, std::uint32_t toOffset) {
+    movedHintFrom_ = fromOffset;
+    movedHintTo_ = toOffset;
+  }
 
  protected:
   void paintEvent(QPaintEvent* event) override;
@@ -1301,6 +1308,9 @@ class LaneCanvas : public QWidget {
   std::uint32_t rememberPointOffset_ = 0xFFFFFFFFu;
   std::uint32_t rememberOffset_ = 0xFFFFFFFFu;
   std::int32_t rememberTick_ = 0;
+  // THE MOVE HINT (see setMovedEventHint): where the shell says the just-moved event landed. 0/0 means none.
+  std::uint32_t movedHintFrom_ = 0;
+  std::uint32_t movedHintTo_ = 0;
   // Set while an editor field is committing: the shell rebuilds the page inside the widget's own signal
   // handler, and the editor must not delete that widget until the signal has returned.
   bool suppressEditorRefresh_ = false;
@@ -1353,6 +1363,17 @@ std::int32_t LaneCanvas::tickForX(int x) const {
 }
 
 void LaneCanvas::rebuild() {
+  // THE LEVEL SELECTION'S BYTE OFFSET, captured before the clear. A page is rebuilt MORE THAN ONCE per edit
+  // (the velocity-table push that follows the model replay calls `setNoteVelocities` → `rebuild` on every
+  // page), the restore flag is a ONE-SHOT consumed by the first rebuild, and the old code cleared the
+  // selection here and then let the first-node fallback re-select — so any edit whose node was not already
+  // the first on the page lost its selection, and the editor jumped to tick 0 (the `--selftest-ui`
+  // node-move check's report). The offset is the identity that survives a rebuild: the restore-by-hint
+  // handles the MOVED node (its offset changes), and this handles every other edit.
+  const std::uint32_t keepLevelOffset =
+      (selectedLevelNode_ >= 0 && selectedLevelNode_ < static_cast<int>(levelNodes_.size()))
+          ? levelNodes_[static_cast<std::size_t>(selectedLevelNode_)].offset
+          : 0xFFFFFFFFu;
   lanes_.clear();
   levelNodes_.clear();
   selectedLevelNode_ = -1;
@@ -1458,7 +1479,15 @@ void LaneCanvas::rebuild() {
     effectNodes_ = akseq::edit::effectNodes(*seq_, static_cast<std::uint8_t>(track_), kind_);
     setToolTip(QString::fromStdString(akseq::loc::tr("effect.page.click")));
     const bool restored = restoreSelectionAfterRebuild();
-    if (!restored) {
+    // THE FIRST-NODE FALLBACK RUNS ONLY WHEN NOTHING IS SELECTED. A page is rebuilt MORE THAN ONCE per edit
+    // (the velocity-table push that follows the model replay calls `setNoteVelocities` → `rebuild` on every
+    // page), and the restore is a one-shot flag: the second rebuild always answers "not restored", and the
+    // old unconditional fallback then yanked the selection onto the first editable node — a dragged node
+    // lost its selection (the editor jumped to `tick=0` for every drag whose node was not already first),
+    // which is exactly what the `--selftest-ui` node-move check caught. An existing selection survives the
+    // extra rebuilds; only a page with no selection yet picks the first node.
+    if (!restored && (selectedEffectNode_ < 0 ||
+                      selectedEffectNode_ >= static_cast<int>(effectNodes_.size()))) {
       for (std::size_t i = 0; i < effectNodes_.size(); ++i) {
         if (!effectNodes_[i].readOnly) {
           selectedEffectNode_ = static_cast<int>(i);
@@ -1474,14 +1503,26 @@ void LaneCanvas::rebuild() {
     levelNodes_ = akseq::edit::levelNodes(*seq_, static_cast<std::uint8_t>(track_));
     setToolTip(QString::fromStdString(akseq::loc::tr("level.page.click")));
     const bool restored = restoreSelectionAfterRebuild();
+    // THE PREVIOUS SELECTION STAYS when its node is still in the rebuilt list (matched by byte offset — the
+    // only identity a level node carries); the first-node fallback runs only when there was no selection or
+    // its node is gone. `keepLevelOffset` is the capture at the top of this function.
     if (!restored) {
-      for (std::size_t i = 0; i < levelNodes_.size(); ++i) {
-        if (!levelNodes_[i].readOnly) {
+      if (keepLevelOffset != 0xFFFFFFFFu) {
+        for (std::size_t i = 0; i < levelNodes_.size(); ++i) {
+          if (levelNodes_[i].offset != keepLevelOffset || levelNodes_[i].readOnly) continue;
           selectedLevelNode_ = static_cast<int>(i);
           break;
         }
       }
-      if (selectedLevelNode_ < 0 && !levelNodes_.empty()) selectedLevelNode_ = 0;
+      if (selectedLevelNode_ < 0) {
+        for (std::size_t i = 0; i < levelNodes_.size(); ++i) {
+          if (!levelNodes_[i].readOnly) {
+            selectedLevelNode_ = static_cast<int>(i);
+            break;
+          }
+        }
+        if (selectedLevelNode_ < 0 && !levelNodes_.empty()) selectedLevelNode_ = 0;
+      }
     }
   }
   updateEditor();
@@ -3121,6 +3162,17 @@ bool LaneCanvas::restoreSelectionAfterRebuild() {
     }
     return false;
   }
+  // THE MOVED EVENT CHANGED BYTE ADDRESS. A drag is a byte reorder (22df8bb made Event::offset follow it,
+  // which the export needs), so the remembered offset no longer names the dragged node and the exact
+  // matches below would miss it — the editor would silently re-select the first node and show a tick the
+  // user did not drag to (the shipped `--selftest-ui` caught exactly that). The shell reports where the
+  // moved event landed (from → to); a remembered selection at `from` re-selects at `to`.
+  const std::uint32_t hintFrom = movedHintFrom_;
+  const std::uint32_t hintTo = movedHintTo_;
+  movedHintFrom_ = 0;
+  movedHintTo_ = 0;
+  const bool movedUnderUs =
+      hintFrom != 0 && hintFrom != 0xFFFFFFFFu && hintTo != 0 && rememberOffset_ == hintFrom;
   // THE SAME HANDLE, not merely the same event: a ramp's two glyphs share one offset, so matching only the offset
   // would move the selection to the START after the user dragged the LANDING (and the editor would look stale).
   if (rememberIsLevel_) {
@@ -3134,6 +3186,13 @@ bool LaneCanvas::restoreSelectionAfterRebuild() {
       selectedLevelNode_ = static_cast<int>(i);
       return true;
     }
+    if (movedUnderUs) {
+      for (std::size_t i = 0; i < levelNodes_.size(); ++i) {
+        if (levelNodes_[i].offset != hintTo) continue;
+        selectedLevelNode_ = static_cast<int>(i);
+        return true;
+      }
+    }
     return false;
   }
   for (std::size_t i = 0; i < effectNodes_.size(); ++i) {
@@ -3145,6 +3204,13 @@ bool LaneCanvas::restoreSelectionAfterRebuild() {
     if (effectNodes_[i].offset != rememberOffset_) continue;
     selectedEffectNode_ = static_cast<int>(i);
     return true;
+  }
+  if (movedUnderUs) {
+    for (std::size_t i = 0; i < effectNodes_.size(); ++i) {
+      if (effectNodes_[i].offset != hintTo) continue;
+      selectedEffectNode_ = static_cast<int>(i);
+      return true;
+    }
   }
   return false;
 }
@@ -5642,6 +5708,15 @@ QString EffectRackView::mainRowsReport() const {
 bool EffectRackView::moveSelectedNodeForCheck(std::int32_t tick) {
   LaneCanvas* page = pageAt(currentTab());
   return page != nullptr && page->moveSelectedNode(tick);
+}
+
+void EffectRackView::noteMovedEvent(std::uint32_t fromOffset, std::uint32_t toOffset) {
+  // BROADCAST, not routed: the shell knows the rack, not which page remembers the selection (the move
+  // happens on the current tab's page, and only that page has `rememberSelection_` set — the rest ignore
+  // a hint whose `from` is not their remembered offset).
+  for (LaneCanvas* page : pages_) {
+    if (page != nullptr) page->setMovedEventHint(fromOffset, toOffset);
+  }
 }
 
 bool EffectRackView::deleteSelectedNodeForCheck() {

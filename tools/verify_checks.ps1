@@ -68,7 +68,11 @@ foreach ($check in $checks) {
     $code = $proc.ExitCode
     $out = @(Get-Content -LiteralPath $log -ErrorAction SilentlyContinue)
     $out | Out-File -LiteralPath $log -Encoding utf8
-    $fails = @($out | Select-String -Pattern 'FAIL' -SimpleMatch)
+    # CASE-SENSITIVE, deliberately: the strings checks print every catalog KEY, and since the .8CT round the
+    # table has carried `io.project.openFailed` / `saveFailed` — a case-insensitive 'FAIL' matches those key
+    # names and turned a 331-of-331 PASS run into an OVERALL FAIL (measured 2026-11-05). The verdict lines
+    # themselves shout uppercase 'FAIL:'.
+    $fails = @($out | Select-String -Pattern 'FAIL' -SimpleMatch -CaseSensitive)
     if ($code -ne 0 -or $fails.Count -gt 0) { $overall = 1 }
     Write-Host ("{0,-20} exit={1} lines={2} FAIL={3}" -f $check.Name, $code, @($out).Count, $fails.Count)
     foreach ($f in $fails | Select-Object -First 6) { Write-Host ("      " + $f.Line) }

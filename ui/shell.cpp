@@ -928,12 +928,12 @@ void MainWindow::onRailChanged(int index) {
     } else if (scoreTab) {
       if (score_ != nullptr) {
         mainStack_->setCurrentWidget(score_);
-        score_->setPlayheadTick(playback_.currentTick());
+        score_->setPlayheadTick(playback_.displayTick());
       }
     } else if (trackerTab) {
       if (trackerView_ != nullptr) {
         mainStack_->setCurrentWidget(trackerView_);
-        trackerView_->setPlayheadTick(playback_.currentTick());
+        trackerView_->setPlayheadTick(playback_.displayTick());
       }
         } else if (mmlTab) {
       mainStack_->setCurrentIndex(2);
@@ -942,7 +942,7 @@ void MainWindow::onRailChanged(int index) {
       // dirty flag; this is where the deferred work happens, and the live spans are re-derived because the
       // newly shown document may have a timeline the previous one did not.
       if (hexNeedsRefresh_) refreshHexView();
-      refreshHexLiveSpans(playback_.currentTick());
+      refreshHexLiveSpans(playback_.displayTick());
     } else {
       // Sequencer owns the editor. Page 0 is also the fallback for any tab that owns no pane of its own,
       // because a blank body reads as "this tab is broken".
@@ -5737,6 +5737,13 @@ bool MainWindow::applyRackNodeEdit(const akseq::ui::RackNodeEdit& edit) {
         // model change, and it must not add an undo entry the user cannot explain.
         return true;
       }
+      // THE DRAGGED EVENT CHANGES BYTE ADDRESS (a move reorders the stream), and the rack's selection
+      // restore keys on that address — without the landing it re-selects the first node and the editor
+      // shows a tick the user did not drag to (the `--selftest-ui` node-move check caught exactly that).
+      // The rebuild `applyModelChange` runs below, so the hint must be in place first.
+      if (ok && rack_ != nullptr) {
+        rack_->noteMovedEvent(result.value.offset, result.value.offsetAfter);
+      }
       labelKey = "undo.label.rackMove";
       break;
     }
@@ -8776,6 +8783,34 @@ int TransportBar::soundingChannelCount() const {
 }
 std::uint64_t TransportBar::soundingMaskForCheck() const { return channelMask_; }
 
+int TransportBar::channelStripCellCount() const {
+  return channels_ == nullptr ? 0 : channels_->cellCount();
+}
+int TransportBar::systemProfileModeForCheck() const { return systemProfileMode_; }
+
+// THE (SYSTEM-MODE, VOICE COUNT) A DRIVER'S HARDWARE SHOWS AS on the strip — the same mapping
+// `pushOutputTargetToDisplays` applies to the session's running driver, factored so a SANDBOX PREVIEW can
+// dress the strip for its own target. Chip label is the one authority (`driver.h`): "PS2" (the Square PS2 /
+// SPU2 row, FFX) is the two-core 48-voice view, "SNES/SFC" is the eight-voice S-DSP at the driver's own
+// budget, and everything else is the 24-voice PlayStation. A null driver (an id the registry does not know)
+// answers the plain PSX view rather than guessing from the session.
+namespace {
+struct VuStripProfile {
+  int mode;    // 0 SFC / 1 PSX / 2 PS2 — the same enum `setSystemProfile` takes
+  int voices;  // the cell count the strip draws for that hardware
+};
+VuStripProfile vuStripProfileForDriver(const akseq::config::MusicSystemDriver* driver) {
+  if (driver == nullptr) return {1, 24};
+  if (akseq::config::driverChipLabel(*driver) == "PS2") {
+    return {2, static_cast<int>(akseq::config::kPs2Profile.voices)};
+  }
+  if (akseq::config::driverChipLabel(*driver) == "SNES/SFC") {
+    return {0, static_cast<int>(driver->budget.channels)};
+  }
+  return {1, 24};
+}
+}  // namespace
+
 // THE HARDWARE CHANNEL METERS' ONE FEEDER (the user, 2026-11-03: "Is there a way to make the VU meters play
 // when a song is previewing?").
 //
@@ -8798,6 +8833,29 @@ void MainWindow::updateChannelMeters() {
   ++channelMeterFeeds_;
   const bool previewing = playback_.isSandboxPlaying();
 
+  // THE STRIP'S HARDWARE VIEW FOLLOWS THE PLAYER THAT IS SOUNDING (the user, 2026-11-05: with an SNES song
+  // loaded, previewing an NES song targeted at ff7 or ffx still showed the loaded driver's 8-cell view).
+  // The cell count, the system-mode button highlight and the over-budget tint are SESSION facts pushed by
+  // `pushOutputTargetToDisplays`; a preview is a different machine sounding on the same strip, so while the
+  // sandbox plays the strip is dressed for the PREVIEW's output driver instead, and once it stops the
+  // session's own view is restored — through that same one writer, so a restore cannot disagree with a load.
+  // Keyed on the resolved target id, so re-triggering a preview through a different combo selection
+  // re-dresses the strip even though the sandbox never visibly stopped. This sits above the silent
+  // early-return below because a preview stopping is exactly when no Player is sounding.
+  if (previewing) {
+    if (previewMeterDriverId_ != previewTargetDriverId_) {
+      const VuStripProfile profile =
+          vuStripProfileForDriver(akseq::config::driverById(previewTargetDriverId_));
+      transport_->setSystemProfile(profile.mode, profile.voices);
+      transport_->setChannelBudget(profile.voices);
+      previewMeterDriverId_ = previewTargetDriverId_;
+    }
+  } else if (!previewMeterDriverId_.empty()) {
+    pushOutputTargetToDisplays();
+    previewMeterDriverId_.clear();
+  }
+
+
   // NOTHING IS SOUNDING: CLEAR THE STRIP. The old feed returned here and left the last painted bars in place.
   // That was invisible while the strip was only ever fed the main Player (a stopped Player has no voices), but
   // it is not invisible now: a preview started from the empty state (the Open modal lists songs with no song
@@ -8812,9 +8870,14 @@ void MainWindow::updateChannelMeters() {
     transport_->setChannelEngagement(noTracks, 24, 0, false);
     return;
   }
-  // HOW MANY CELLS THE SESSION'S HARDWARE CAN SOUND (docs/87 §3): 24 by default, 8 for an SFC session, 48 for
-  // PS2 (both cores). The preview fills what the strip can draw; a voice beyond this count has no cell.
-  const int hwVoices = sessionProfile_ ? static_cast<int>(sessionProfile_->voices) : 24;
+  // HOW MANY CELLS THE SOUNDING HARDWARE CAN FILL (docs/87 §3): 24 by default, 8 for an SFC session, 48 for
+  // PS2 (both cores) — and while a preview plays, the PREVIEW TARGET's count, so an ff7/ffx audition under
+  // an SNES session is fed past the session's 8 voices instead of showing only the first eight. The same
+  // mapping the strip was dressed with above, so the feed and the drawn cells cannot disagree.
+  int hwVoices = sessionProfile_ ? static_cast<int>(sessionProfile_->voices) : 24;
+  if (previewing) {
+    hwVoices = vuStripProfileForDriver(akseq::config::driverById(previewTargetDriverId_)).voices;
+  }
   std::uint16_t adsr[48] = {};
   std::uint16_t vol[48] = {};
   std::uint16_t full[48] = {};
@@ -10737,6 +10800,32 @@ std::vector<std::string> MainWindow::transportSelfTest() {
   }
   say("transport isPlaying after pause: %d %s", playback_.isPlaying() ? 1 : 0,
       playback_.isPlaying() ? "FAIL: still reports playing" : "PASS: reports paused");
+
+  // WAIT OUT THE RING-OUT AND RE-READ. The checks above sample ~1.0 s after the pause — inside the 1.2 s
+  // tail window, while `tailActive_` still holds the playhead. This block crosses the window's end, which
+  // is the state the user's 2026-11-05 report is about: open the Open modal over a playing song (the modal
+  // PAUSES), and once the decay finished the playhead jumped forward by the tail's length and kept drifting
+  // whenever a preview handed the device back to the leftover tail — "the playhead continues trying to play
+  // even though playback has been halted". The cause: `displayTick` fell through to the raw frame cursor,
+  // which the tail advanced by kTailSeconds of audio. Without the fix this line FAILS whenever a device is
+  // running; with it the playhead still reads the pause point after the decay.
+  //
+  // On a machine with no audio device the tail never drains (nothing calls renderForDevice), so
+  // `tailRinging()` stays true and the case genuinely did not run — reported as a NOTE rather than a
+  // verdict, because a check that cannot distinguish "frozen because correct" from "frozen because
+  // nothing happened" would pass without testing anything (AGENTS.md §5).
+  pump(700);  // total ~1.7 s after the pause: past kTailSeconds on any real device period
+  {
+    const std::int32_t afterTail = playback_.displayTick();
+    const bool tailOver = !playback_.tailRinging();
+    say("transport pause after ring-out: tailOver=%d tick=%d pausedAt=%d %s", tailOver ? 1 : 0,
+        afterTail, atPause,
+        !tailOver ? "NOTE: no audio device drained the tail; the post-ring-out state was not reached"
+                  : (afterTail == atPause ? "PASS: the playhead still reads the pause point once the "
+                                            "ring-out is over"
+                                          : "FAIL: the playhead jumped to the decayed cursor after the "
+                                            "ring-out ended"));
+  }
 
   // Resume must continue from where it paused, not from the start — that is what distinguishes pause from
   // stop, and getting it wrong is what the user described as "stop replays the song". It also has to resume
@@ -14254,10 +14343,34 @@ std::vector<std::string> MainWindow::songListPreviewSelfTest() {
         const int targetVoices = playback_.debugSandboxVoiceCount();
         const bool wasPlaying = playback_.isSandboxPlaying();
         const std::string resolvedTarget = previewTargetDriverId_;
+        // THE VU STRIP MUST DRESS FOR THE PREVIEW TARGET'S HARDWARE (the user, 2026-11-05: with an SNES
+        // song loaded, previewing a song targeted at ff7/ffx still showed the loaded driver's 8-cell view).
+        // The session here is the FF7 control (24-cell PSX view), so the ff5 case — an S-DSP writer — is
+        // the falsifiable one: while the sandbox sounds, the strip must show the 8-cell SFC view (mode 0),
+        // and once it stops the strip must be back on the session's 24-cell PSX view — which is also what
+        // cancelling the Open modal does, because closing it stops the preview through the same
+        // `stopSongListPreview`. Read from TRANSPORT, not from the feeder's inputs, so the strip the user
+        // watches is what is asserted.
+        updateChannelMeters();  // while the sandbox is still playing
+        const int stripCellsDuring = transport_ != nullptr ? transport_->channelStripCellCount() : -1;
+        const int stripModeDuring = transport_ != nullptr ? transport_->systemProfileModeForCheck() : -1;
         stopSongListPreview();
+        updateChannelMeters();  // the first feed after the stop: the restore runs here
+        const int stripCellsAfter = transport_ != nullptr ? transport_->channelStripCellCount() : -1;
+        const int stripModeAfter = transport_ != nullptr ? transport_->systemProfileModeForCheck() : -1;
         const std::string target(testCase.target);
-        bool pass = clicked && started == 1 && peak > 0 && resolvedTarget == target;
+        const bool stripOk =
+            (target == "ff5" ? (stripCellsDuring == 8 && stripModeDuring == 0)
+                             : (stripCellsDuring == 24 && stripModeDuring == 1)) &&
+            stripCellsAfter == 24 && stripModeAfter == 1;
+        bool pass = clicked && started == 1 && peak > 0 && resolvedTarget == target && stripOk;
         std::string why;
+        if (!stripOk) {
+          why = "the VU strip showed " + std::to_string(stripCellsDuring) + " cells/mode " +
+                std::to_string(stripModeDuring) + " during the preview and " +
+                std::to_string(stripCellsAfter) + "/" + std::to_string(stripModeAfter) +
+                " after it (want the target's own hardware while playing, the session's 24/PSX after)";
+        }
         if (target == "ff7") {
           // THE CONTROL: a PS1 target keeps the PS1 reverb and the fixed one-voice-per-track mapping.
           if (effects.find("snesEcho[absent]") == std::string::npos) {
@@ -26775,12 +26888,32 @@ std::vector<std::string> MainWindow::effectRackSelfTest() {
                     (editor.contains(QLatin1Char('=')) ? "PASS" : "FAIL") +
                     ": the left pane is a labelled field editor, not an explanation");
 
-      // MOVE (item 1): a node with a TICK control is moved 960 ticks from where it is. The shell snaps to a
-      // note boundary, so the check requires the tick to CHANGE and one undo entry to appear.
+      // MOVE (item 1): the node is dragged to a boundary the model can actually reach. The drag snaps to the
+      // nearest note boundary, and a fixed offset (it used to be +960) can aim into a GAP between them: on a
+      // track whose notes leave the 960 region empty the nearest boundary is the node's own tick, the model
+      // answers "a successful gesture with no change" (no undo entry, by design), and the check reported a
+      // false FAIL about a move that was never askable — the same stale-expectation class 680c42b fixed
+      // twice. Aim at the track's own first boundary past the node: a request AT a boundary lands there
+      // exactly, so the move genuinely commits and the selection restore after the rebuild is exercised.
       const int startTick = parseField(editor, "tick");
-      if (startTick >= 0) {
+      int dragTarget = -1;
+      if (startTick >= 0 && selectedTrack() >= 0 &&
+          selectedTrack() < static_cast<int>(seq_.tracks.size())) {
+        for (const auto& e : seq_.tracks[static_cast<std::size_t>(selectedTrack())].events) {
+          if (e.category != akseq::codec::akao::Category::Note &&
+              e.category != akseq::codec::akao::Category::Tie &&
+              e.category != akseq::codec::akao::Category::Rest) {
+            continue;
+          }
+          if (e.tick > startTick + 64) {
+            dragTarget = e.tick;
+            break;
+          }
+        }
+      }
+      if (startTick >= 0 && dragTarget > startTick) {
         const std::size_t depthBefore = undo_.undoDepth();
-        const bool moved = rack_->moveSelectedNodeForCheck(startTick + 960);
+        const bool moved = rack_->moveSelectedNodeForCheck(dragTarget);
         QCoreApplication::processEvents();
         rack_->selectTab(editedTab);
         const int tickAfter = parseField(rack_->selectedNodeEditorReport(editedTab), "tick");
@@ -26798,6 +26931,10 @@ std::vector<std::string> MainWindow::effectRackSelfTest() {
           QCoreApplication::processEvents();
           rack_->selectTab(editedTab);
         }
+      } else if (startTick >= 0) {
+        // A track whose only boundary is the node itself: there is no reachable drag, and inventing one
+        // would be the unsound check this used to be.
+        out.push_back("effect rack node move: the track has no boundary past the node - not measured");
       }
       // FIELD EDIT (item 4): the first non-tick control is written and undone.
       QString fieldId;

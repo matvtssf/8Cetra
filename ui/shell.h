@@ -202,6 +202,12 @@ class TransportBar : public QWidget {
   [[nodiscard]] bool tempoFieldFocused() const;
   [[nodiscard]] int tempoFieldFocusPolicy() const;
   [[nodiscard]] int channelStripColumns() const;
+  // THE STRIP'S CELL COUNT AND SYSTEM MODE, for the preview-meter check: a 24-voice ff7 audition under a
+  // loaded SNES song must move the strip from 8 cells/mode 0 to 24/mode 1, and stopping it must move them
+  // back. `columns` alone cannot tell 24 from 48 (both arrange as 24 across), so the count and the mode are
+  // each read from the write that set them.
+  [[nodiscard]] int channelStripCellCount() const;
+  [[nodiscard]] int systemProfileModeForCheck() const;
   // Tell the meter pane how many columns to lay out. Called from MainWindow::resizeEvent, because the
   // window's width is the only non-circular measurement available.
   void setChannelColumns(int columns);
@@ -1859,6 +1865,13 @@ class MainWindow : public QMainWindow {
   // THE OUTPUT DRIVER THE LAST PREVIEW WAS BUILT FOR, kept so a check can say what the sandbox was asked to
   // sound like rather than only what happened (the Player's own policy/effect account is the other half).
   std::string previewTargetDriverId_;
+  // THE DRIVER THE VU STRIP IS CURRENTLY DRESSED FOR, when a preview's hardware differs from the session's.
+  // `updateChannelMeters` writes it from the preview target while the sandbox sounds (the user, 2026-11-05:
+  // an ff7/ffx audition under a loaded SNES song must show the target's 24/48-cell view, not the session's
+  // 8) and clears it on the first feed after the preview stops, which is what restores the loaded driver's
+  // view — including when the Open modal is cancelled, because closing it stops the preview. Empty means the
+  // strip is showing the session's own view.
+  std::string previewMeterDriverId_;
   // HEADLESS CHECK SEAM: the Song List dialog's output-driver combo cannot be clicked from a script, and a
   // check that set the target by a path the shipped lambda does not take would prove nothing (AGENTS §5).
   // The SHIPPED read is the `activeSongListDialog_` branch of `previewOutputDriverFor`; this member only
