@@ -98,10 +98,11 @@ class PianoRollView : public QAbstractScrollArea {
   void setSoundingKeys(std::vector<int> keys);
   // Drives one complete TIME drag and returns how many commits it produced: 1 is a working gesture, 0 is a
   // drag that silently did nothing, -2 is "every track was refused by the branch/loop guard", -3 is "no
-  // movable note and no guard refusal, so the deltas simply do not pair up", and -4 is "a move exists but
-  // it is zero ticks away, so a drag cannot shift this note". This exists because
-  // `moveNoteStart` was tested with ZERO callers — every test passed while the note could not be moved.
-  // It does not synthesise Qt mouse events; see the definition for exactly what it does and does not prove.
+  // movable note and no guard refusal, so the deltas simply do not pair up", and -4 is "the drag reached
+  // release and committed nothing" - a FAILURE now, because the old version counted a never-emitted signal,
+  // so its 0 commits read as a pass. This exists because `moveNoteStart` was tested with ZERO callers — every
+  // test passed while the note could not be moved. It does not synthesise Qt mouse events; see the
+  // definition for exactly what it does and does not prove.
   //
   // SUPERSEDED FOR THE SHELL'S CHECK by `commitTimeDragForCheck`: this function probes the VIEW's sequence,
   // which is the unrolled timeline, and its event indices are not model indices - so on a song with loops
