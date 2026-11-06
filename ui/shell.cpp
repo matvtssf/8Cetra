@@ -7020,7 +7020,11 @@ akseq::edit::ImageRewrite MainWindow::psfBankRewrite() {
     // exported driver can ever be handed, so the splice keeps exactly programs `0..maxA1`, with program 0
     // always present because a track that never emits an A1 starts on program 0.
     int maxProgram = -1;
-    for (const auto& track : seq_.tracks) {
+    // THE EXPORT SEQUENCE, not the raw editing model: for a bridged song the prepared copy carries the
+    // program changes the playback actually names (the bridge's 0xA1s are bank-row indices); scanning
+    // `seq_` here computed the span from the pre-bridge dialect and spliced one record for a 34-row bank
+    // (measured 2026-11-05, ActRaiser 1 "Opening" -> ff7: "programs span 1 (max A1 -1)").
+    for (const auto& track : exportSequence().tracks) {
       for (const auto& e : track.events) {
         if (e.opcode == 0xA1 && e.operandBytes >= 1) maxProgram = std::max(maxProgram, e.operand);
       }
@@ -7196,9 +7200,39 @@ bool MainWindow::exportPsfTo(const QString& hostPsf, const QString& outPath, QSt
   // Prelude's sequence. `exportSong` already lays out an image-less model and encodes it plainly, so the
   // imported path hands it the model untouched and reports the layout notes the exportPsfToPath wrapper
   // would have reported.
-  if (seq_.length == 0) {
+  // THE EXPORT MODEL IS `exportSequence()`, NOT `seq_`. For a bridged song (N-SPC/Suzuki) or a
+  // velocity-expanded one, the raw decode is the pre-conversion dialect: writing it produced PSFs no
+  // AKAO decoder could read (measured 2026-11-05, ActRaiser 1 "Opening" -> ff7: "track 1: opcode 0xFA
+  // has no established meaning" — the file carried the N-SPC's own PercussionBase/Volume/Echo opcodes
+  // verbatim) while the bank splice used the BRIDGED model's program span — the two halves of one file
+  // described different songs. `exportSequence()` returns the prepared copy the Player actually plays.
+  //
+  // AND THE PREPARED COPY CARRIES THE ANCHOR the block above gave `seq_`: the flattened FF7 image's
+  // sequence slot is where the driver reads the song, an image-less model has no vma of its own, and
+  // the prepared copy is const session state — so a local copy takes the address for the export.
+  std::optional<akseq::codec::akao::Sequence> anchoredExport;
+  const akseq::codec::akao::Sequence* modelPtr = &exportSequence();
+  if (modelPtr->length == 0 && modelPtr->vma == 0 && seq_.vma != 0) {
+    anchoredExport = *modelPtr;
+    anchoredExport->vma = seq_.vma;
+    modelPtr = &*anchoredExport;
+  }
+  const akseq::codec::akao::Sequence& exportModel = *modelPtr;
+  {  // TEMP PROBE: per-track event counts and first opcodes of the export model
+    for (std::size_t t = 0; t < exportModel.tracks.size(); ++t) {
+      std::fprintf(stdout, "PROBE track %zu:", t);
+      int n = 0;
+      for (const auto& e : exportModel.tracks[t].events) {
+        std::fprintf(stdout, " %02X", e.opcode);
+        if (++n >= 16) break;
+      }
+      std::fprintf(stdout, " (events=%zu)\n", exportModel.tracks[t].events.size());
+    }
+    std::fflush(stdout);
+  }
+  if (exportModel.length == 0) {
     const auto report = akseq::edit::exportSong(
-        akseq::ui::songPath(hostPsf), seq_, flattened_, akseq::ui::songPath(outPath),
+        akseq::ui::songPath(hostPsf), exportModel, flattened_, akseq::ui::songPath(outPath),
         undo_.shifts(), psfBankRewrite(), tags);
     if (!report.ok()) {
       *error = report.error.detail.empty()
@@ -7221,7 +7255,7 @@ bool MainWindow::exportPsfTo(const QString& hostPsf, const QString& outPath, QSt
     }
     return true;
   }
-  return akseq::ui::exportPsfToPath(hostPsf, seq_, flattened_, undo_.shifts(), outPath, error,
+  return akseq::ui::exportPsfToPath(hostPsf, exportModel, flattened_, undo_.shifts(), outPath, error,
                                     psfBankRewrite(), tags);
 }
 
@@ -7417,7 +7451,11 @@ bool MainWindow::exportPsfWithOutputDriver(const QString& driverId, const QStrin
   }
 
   akseq::driver::OutputRequest request;
-  request.sequence = &seq_;
+  // THE EXPORT'S ONE SEQUENCE READ: `exportSequence()` is the prepared (bridged / velocity-expanded)
+  // model when the session has one, so a headless export and the dialog path write what playback plays.
+  // The raw `seq_` here is what shipped the N-SPC dialect to the FF7 writer — the user's "convert to the
+  // FF7 output driver and export to PSF" produced files no AKAO decoder could read (measured 2026-11-05).
+  request.sequence = &exportSequence();
   request.bank = playback_.sharedBank().get();
   request.driverBase = driverBase;
   request.title = currentSongLabel();
@@ -7794,8 +7832,20 @@ bool MainWindow::exportSpcWithOutputDriver(const QString& driverId, const QStrin
 // THE SEQUENCE THE EXPORT WRITES. The warning modal's consolidation choice must reach the writer through
 // ONE read, or a user could choose "consolidate" and export the unconsolidated model (the appearance and
 // the behaviour disagreeing, which AGENTS.md §5 calls out as the defect class to avoid).
+//
+// THE PLAYER'S PREPARED COPY COMES FIRST, when the session built one. For a bridged song (N-SPC/Suzuki)
+// or a velocity-expanded one (NES/IT), `Playback::load`'s prepared copy IS the conversion the user hears:
+// the raw editing model carries the N-SPC decode's own dialect (NoteParam events, logical program bytes,
+// no velocity folding), which no AKAO decoder can play — measured 2026-11-05, exporting ActRaiser 1
+// "Opening" to the FF7 writer produced a file our own loader refuses ("track 1: opcode 0xFA has no
+// established meaning") and the FF7 splice found "programs span 1". Null means the Player was built from
+// `seq_` unchanged, so every native AKAO document exports byte-identically to before.
 const akseq::codec::akao::Sequence& MainWindow::exportSequence() const {
   if (consolidationRequested_ && !consolidatedExportSeq_.tracks.empty()) return consolidatedExportSeq_;
+  if (const akseq::codec::akao::Sequence* prepared = playback_.playbackSequence();
+      prepared != nullptr && !prepared->tracks.empty()) {
+    return *prepared;
+  }
   return seq_;
 }
 
@@ -29064,8 +29114,13 @@ class MainWindow::ShellDebugSeam final : public akseq::mcp::DebugSeam {
 
   // Render [from,to) seconds of a sequence. `patches` (offset/bytes pairs) are applied to the IMAGE COPY
   // first, which is what makes an A/B experiment possible: the loaded song is never modified.
+  // `muteMask` (bit N = track N muted) is what makes a PER-TRACK measurement possible: the tool schema
+  // advertises mute_mask, and the first version of this function silently ignored it — every "solo this
+  // track" render came back as the full mix (measured 2026-11-05: eight different masks, eight identical
+  // WAVs), which is a tool lying about its own contract.
   bool renderWindow(const akseq::codec::akao::Sequence& seq, std::vector<std::uint8_t> image, double from,
-                    double to, RenderedAudio* out, std::string* error) {
+                    double to, RenderedAudio* out, std::string* error,
+                    std::uint64_t muteMask = 0) {
     if (to <= from) {
       *error = "'to_seconds' must be greater than 'from_seconds'";
       return false;
@@ -29096,6 +29151,7 @@ class MainWindow::ShellDebugSeam final : public akseq::mcp::DebugSeam {
                                         w_->playback_.playbackSourceDriver());
     }
     akseq::play::Player player(seq, options);
+    if (muteMask != 0) player.setMutedTracks(muteMask);
     const std::size_t skip = static_cast<std::size_t>(from * options.sampleRate);
     const std::size_t frames = static_cast<std::size_t>((to - from) * options.sampleRate);
     std::vector<std::int16_t> silent;
@@ -29267,8 +29323,24 @@ class MainWindow::ShellDebugSeam final : public akseq::mcp::DebugSeam {
       }
       path = akseq::ui::pathUtf8(dir / ("render-" + std::to_string(QDateTime::currentMSecsSinceEpoch()) + ".wav"));
     }
+    // THE MUTE MASK, finally honoured: bit N = track N muted, so a caller can render one track's audio
+    // alone. Absent stays 0 (nothing muted), which is every existing caller's behaviour unchanged.
+    double muteMask = 0.0;
+    (void)argNum2(args, "mute_mask", &muteMask);
+    // THE MONITOR'S AUDIO, not the raw model. When the session's Player was built from a PREPARED copy
+    // (the N-SPC/Suzuki bridge or the velocity expansion), that copy is what playback sounds like; the
+    // raw editing model is the pre-conversion dialect, and rendering it measured audio the user never
+    // hears — the tool's own comment has demanded this since it was written ("THE OFFLINE RENDER MUST BE
+    // THE MONITOR'S AUDIO") and the first version read the raw model anyway.
+    const akseq::codec::akao::Sequence* prepared =
+        w_ != nullptr ? w_->playback_.playbackSequence() : nullptr;
+    const akseq::codec::akao::Sequence& model =
+        (prepared != nullptr && !prepared->tracks.empty()) ? *prepared : w_->seq_;
     RenderedAudio audio;
-    if (!renderWindow(w_->seq_, loadedImage(), from, to, &audio, error)) return false;
+    if (!renderWindow(model, loadedImage(), from, to, &audio, error,
+                      static_cast<std::uint64_t>(muteMask))) {
+      return false;
+    }
     writeWav(path, audio, error);
     if (!error->empty()) return false;
     std::string analysis;

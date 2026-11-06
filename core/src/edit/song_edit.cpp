@@ -573,9 +573,15 @@ Result<ExportReport> exportSong(const std::filesystem::path& sourcePath, const S
   auto songExe = psf::parseExe(song.exe);
   if (!songExe.ok()) return Result<ExportReport>{ExportReport{}, songExe.error};
 
-  // Where the sequence sits inside the song's own program.
-  if (edited.vma < songExe.value.textVma ||
-      edited.vma + edited.length > songExe.value.textVma + songExe.value.textSize) {
+  // Where the sequence sits inside the song's own program. THE GUARD IS FOR AN IMAGE-BACKED MODEL ONLY:
+  // an image-less model (length 0 — a bridge/velocity prepared copy, an NES/N-SPC/Suzuki import) is laid
+  // out below and written plainly, so it has no overlay relationship with the host at all. Refusing it
+  // here on `vma == 0` blocked every bridged export before the first byte was written (measured
+  // 2026-11-05: ActRaiser 1 "Opening" -> ff7 was refused with "the sequence at 0x0 is not inside the
+  // song's own overlay" although the length-0 branch below never touches the host's bytes).
+  if (edited.length != 0 &&
+      (edited.vma < songExe.value.textVma ||
+       edited.vma + edited.length > songExe.value.textVma + songExe.value.textSize)) {
     return Result<ExportReport>{
         ExportReport{},
         Error{Code::TrackOutOfRange,

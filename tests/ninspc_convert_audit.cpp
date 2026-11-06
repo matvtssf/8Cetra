@@ -212,23 +212,57 @@ akseq::play::PlayerOptions playerOptionsFor(const Loaded& l) {
 // 1. STACCATO — the note gate the bridge emits, and the app's audible note against the hardware's.
 // ---------------------------------------------------------------------------------------------
 void auditStaccato(const Loaded& opening) {
-    std::printf("\n[1] STACCATO — the note gate\n");
-    // THE LAW, measured: the N-SPC driver's key-off lands on the note's SOUNDED tick (the decode's
-    // `duration`, docs/132 section 2.3), so the bridged note's gate must be its whole delta. The old
-    // bridge wrote `ticks - 2` (the FF7 convention) and cut every note short; on the aligned
-    // hardware capture that was the app's only measurable shortfall (ratio 0.995 -> 1.02 after).
+    std::printf("\n[1] STACCATO — the note gate, and the gate/spacing split\n");
+    // THE LAW, measured twice. The N-SPC driver's key-off lands on the note's SOUNDED tick (the
+    // decode's `duration`, docs/132 section 2.3), so each bridged note's GATE is its sounded value,
+    // carried exactly. Its SPACING is a separate fact: the delta to the next event, which the byte
+    // law can only express through the length table plus a `0xA2 NextNoteLength` cue. Two earlier
+    // shapes failed different halves of this: `ticks - 2` cut every gate short (0.995 audible ratio
+    // against the hardware), and the parts law re-spaced the track to the gate's own lengths, which
+    // collapsed dense arpeggios, invented 192-tick rests out of 1-tick gap rests, and made the ff7
+    // EXPORT lose a third of its level against this same model's live render.
+    //
+    // THE INVARIANT IS EXACT AND PER NOTE: in walk order, the i-th bridged Note of a track carries
+    // the i-th raw Note's key, tick and sounded duration. Anything else — a dropped note, a
+    // re-spaced one, a gate that is not the sounded value — fails here by construction.
     std::size_t notes = 0;
-    std::size_t shortGates = 0;
-    for (const auto& track : opening.sequence.tracks) {
-        for (const Event& e : track.events) {
-            if (e.category != Category::Note) continue;
-            ++notes;
-            if (e.duration < e.deltaTime) ++shortGates;
+    std::size_t mismatches = 0;
+    const auto noteRows = [](const Sequence& seq) {
+        std::vector<std::array<std::int32_t, 3>> rows;  // tick, key, duration
+        for (const auto& track : seq.tracks) {
+            std::int32_t tick = 0;
+            for (const auto& e : track.events) {
+                tick += e.deltaTime;
+                if (e.category == Category::Note) {
+                    rows.push_back({tick, e.key, e.duration});
+                }
+            }
+        }
+        return rows;
+    };
+    const auto raw = noteRows(opening.song.sequence);
+    const auto bridged = noteRows(opening.sequence);
+    notes = bridged.size();
+    check(notes > 1000, "Opening bridges " + std::to_string(notes) + " notes");
+    if (raw.size() != bridged.size()) {
+        ++mismatches;
+    } else {
+        for (std::size_t i = 0; i < raw.size(); ++i) {
+            if (raw[i][0] != bridged[i][0] || raw[i][1] != bridged[i][1] ||
+                raw[i][2] != bridged[i][2]) {
+                ++mismatches;
+                if (mismatches <= 3) {
+                    std::printf("  note #%zu: raw tick %d key %d dur %d vs bridged tick %d key %d "
+                                "dur %d\n",
+                                i, raw[i][0], raw[i][1], raw[i][2], bridged[i][0], bridged[i][1],
+                                bridged[i][2]);
+                }
+            }
         }
     }
-    check(notes > 1000, "Opening bridges " + std::to_string(notes) + " notes");
-    check(shortGates == 0, "every bridged note holds its whole sounded length (0 of " +
-                               std::to_string(notes) + " are shorter than their delta)");
+    check(mismatches == 0 && notes == raw.size(),
+          "every bridged note keeps its key, tick and sounded gate (0 of " +
+              std::to_string(notes) + " mismatch the raw decode)");
     // THE HARDWARE NUMBER this pins (recorded, not re-derived here): on the RMS-aligned Opening
     // capture (scratch/nspc_audit2/convert/opening_hw2.wav, alignment app = capture + 8.240 s) the
     // app's audible note was 0.99x the hardware's with 734 matched notes, and 92% of notes within

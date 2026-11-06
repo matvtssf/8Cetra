@@ -216,7 +216,6 @@ SuzukiTargetSong suzukiToAkao(const Sequence& landed, const SuzukiTargetOptions&
         std::size_t trackDrums = 0;
         std::size_t trackKitMisses = 0;
         int spcVolume = 100;
-        bool emittedEnd = false;
 
         if (t == 0) {
             // The recognition prologue the AKAO readers look for (the v4 converter's rule).
@@ -279,8 +278,10 @@ SuzukiTargetSong suzukiToAkao(const Sequence& landed, const SuzukiTargetOptions&
                     break;
                 }
                 case Category::End:
-                    build.pushRaw(0xA0, Category::End, "End", {});
-                    emittedEnd = true;
+                    // A RAW END IS NOT NECESSARILY THE TRACK'S END (a pattern return or section
+                    // boundary mid-stream), and an 0xA0 terminates an AKAO byte stream — writing one
+                    // here cut the exported track off at the first boundary. One terminator goes at
+                    // the walk's end instead (the fallback below), like the N-SPC bridge's fix.
                     break;
                 case Category::Tempo: {
                     std::uint16_t period = 0;
@@ -452,7 +453,7 @@ SuzukiTargetSong suzukiToAkao(const Sequence& landed, const SuzukiTargetOptions&
 
         // A track the walk stopped without a D0 (an SFX call or the $E1 stop) still needs the
         // target's own End so the Player closes the voice; inactive tracks stay empty.
-        if (!emittedEnd && !landed.tracks[t].events.empty()) {
+        if (!landed.tracks[t].events.empty()) {
             build.pushRaw(0xA0, Category::End, "End", {});
         }
 

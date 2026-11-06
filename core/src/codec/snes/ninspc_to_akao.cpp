@@ -215,89 +215,97 @@ struct Build {
     // A note whose span and sounded length are the LANDED model's already-measured pair; the
     // length splitter keeps every emitted opcode consistent with its delta, which is the contract
     // the encoder and the views read back.
+    // THE LENGTH CODE IS THE GATE; THE 0xA2 CUE IS THE SPACING. FF7's byte law makes ONE table value
+    // serve both the delta to the next event and (minus the two-tick release margin) the gate, but
+    // the N-SPC decode carries the two INDEPENDENTLY: the event's deltaTime is the spacing to the
+    // next event and `duration` is the hardware key-off the decode measured. The old shape re-split
+    // the SOUNDED length and wrote those parts as deltas — Opening's 24-tick arpeggio spacing became
+    // 8+3, a 1-tick gap rest encoded as an out-of-range index decoded as a 192-tick rest, and the
+    // timeline wandered (measured 2026-11-06: the ff7 export's track 1 carried a rest of 192 ticks
+    // the model never had, and notes at ticks 48/72 vanished behind it). The law now:
+    //
+    //   * one event per source event, `deltaTime` = the model's own span (the true spacing);
+    //   * the byte's length index = nearest table value to the GATE it must produce on a re-decode
+    //     (sounded + 2 for a note — the V1 decode's release margin — and the span itself for a tie
+    //     or rest, which have no gate);
+    //   * a `0xA2 NextNoteLength` cue with the exact span whenever the byte's own table value
+    //     differs from it (one operand, consumed once by the next note-like byte — exact spacing
+    //     for every span up to 255, and the export's layout re-grid re-times from model ticks past
+    //     that).
+    static constexpr std::array<std::uint16_t, 11> kV1DeltaTimeTable{192, 96, 48, 24, 12, 6, 3, 32, 16, 8, 4};
+
+    void pushCueIfSpacingNeedsIt(std::int32_t span, int byteIndex) {
+        const int tableDelta = kV1DeltaTimeTable[static_cast<std::size_t>(byteIndex % 11)];
+        if (span <= 255 && tableDelta != span) {
+            pushRaw(0xA2, Category::Control, "NextNoteLength",
+                    {static_cast<std::uint8_t>(std::clamp(span, 1, 255))});
+        }
+    }
+
+    [[nodiscard]] static int nearestDeltaIndex(int ticks) noexcept {
+        static constexpr std::array<std::uint16_t, 11> kV1Delta{192, 96, 48, 24, 12, 6, 3, 32, 16, 8, 4};
+        int best = 0;
+        int bestErr = 1 << 30;
+        for (int i = 0; i < 11; ++i) {
+            const int err = std::abs(kV1Delta[static_cast<std::size_t>(i)] - ticks);
+            if (err < bestErr) {
+                bestErr = err;
+                best = i;
+            }
+        }
+        return best;
+    }
+
     void pushNote(int key, std::int32_t span, std::int32_t sounded, std::size_t* gapCount) {
         sounded = std::clamp(sounded, 1, std::max(1, span));
-        const auto split = ff6SplitNoteLength(sounded);
-        const int parts = split.parts > 0 ? split.parts : 1;
-        std::int32_t used = 0;
-        for (int part = 0; part < parts; ++part) {
-            const int index = split.parts > 0 ? split.index[part] : 0;
-            const int ticks = split.parts > 0 ? split.ticks[part] : std::max(1, sounded);
-            ensureOctave(key);
-            Event e;
-            e.opcode = ff6Ff7NoteOpcode(key, index);
-            e.category = part == 0 ? Category::Note : Category::Tie;
-            e.mnemonic = part == 0 ? "Note" : "Tie";
-            e.tick = tick;
-            e.deltaTime = ticks;
-            // THE NOTE HOLDS FOR ITS WHOLE SOUNDED LENGTH. The Player's note gate IS
-            // `Event::duration` (note-off at tick + duration), and N-SPC's hardware key-off lands
-            // on the sounded tick the decode already measured (`sounded`, docs/132 §2.3) — NOT two
-            // ticks earlier. The old `ticks - 2` was the AKAO/FF7 convention imposed on a driver
-            // that does not use it: MEASURED against headless Mesen on ActRaiser "01 Opening"
-            // (734 matched notes, RMS-aligned), the app's audible note was 0.99x the hardware's
-            // with `-2` and 1.02x without it. It is also the user's "ALL NOTES ARE TOO STACCATO …
-            // they stop short".
-            e.duration = ticks;
-            e.key = key;
-            pushEvent(e);
-            used += ticks;
-        }
-        const std::int32_t gap = span - used;
-        if (gap > 0) {
-            // The gate-time gap: N-SPC cuts the note before the next event, the model cuts at
-            // delta-2, so the remainder is a REST — the timeline stays exact and the cut is the
-            // nearest length boundary, counted rather than hidden.
-            const auto restSplit = ff6SplitNoteLength(gap);
-            const int restParts = restSplit.parts > 0 ? restSplit.parts : 1;
-            for (int part = 0; part < restParts; ++part) {
-                const int index = restSplit.parts > 0 ? restSplit.index[part] : 0;
-                const int ticks = restSplit.parts > 0 ? restSplit.ticks[part] : gap;
-                Event e;
-                e.opcode = restOpcode(index);
-                e.category = Category::Rest;
-                e.mnemonic = "Rest";
-                e.tick = tick;
-                e.deltaTime = ticks;
-                e.key = -1;
-                pushEvent(e);
-            }
-            if (gapCount != nullptr) ++*gapCount;
-        }
+        span = std::max(span, sounded);
+        ensureOctave(key);
+        // THE NOTE HOLDS FOR ITS WHOLE SOUNDED LENGTH. The Player's note gate IS
+        // `Event::duration` (note-off at tick + duration), and N-SPC's hardware key-off lands
+        // on the sounded tick the decode already measured (`sounded`, docs/132 §2.3) — NOT two
+        // ticks earlier. The old `ticks - 2` was the AKAO/FF7 convention imposed on a driver
+        // that does not use it: MEASURED against headless Mesen on ActRaiser "01 Opening"
+        // (734 matched notes, RMS-aligned), the app's audible note was 0.99x the hardware's
+        // with `-2` and 1.02x without it. It is also the user's "ALL NOTES ARE TOO STACCATO …
+        // they stop short".
+        const int byteIndex = nearestDeltaIndex(sounded + 2);
+        pushCueIfSpacingNeedsIt(span, byteIndex);
+        Event e;
+        e.opcode = ff6Ff7NoteOpcode(key, byteIndex);
+        e.category = Category::Note;
+        e.mnemonic = "Note";
+        e.tick = tick;
+        e.deltaTime = span;
+        e.duration = sounded;
+        e.key = key;
+        pushEvent(e);
+        if (sounded < span && gapCount != nullptr) ++*gapCount;
     }
 
     void pushTie(std::int32_t span) {
-        const auto split = ff6SplitNoteLength(std::max(1, span));
-        const int parts = split.parts > 0 ? split.parts : 1;
-        for (int part = 0; part < parts; ++part) {
-            const int index = split.parts > 0 ? split.index[part] : 0;
-            const int ticks = split.parts > 0 ? split.ticks[part] : std::max(1, span);
-            Event e;
-            e.opcode = tieOpcode(index);
-            e.category = Category::Tie;
-            e.mnemonic = "Tie";
-            e.tick = tick;
-            e.deltaTime = ticks;
-            e.duration = ticks;
-            pushEvent(e);
-        }
+        const int byteIndex = nearestDeltaIndex(span);
+        pushCueIfSpacingNeedsIt(span, byteIndex);
+        Event e;
+        e.opcode = tieOpcode(byteIndex);
+        e.category = Category::Tie;
+        e.mnemonic = "Tie";
+        e.tick = tick;
+        e.deltaTime = span;
+        e.duration = span;
+        pushEvent(e);
     }
 
     void pushRest(std::int32_t span) {
-        const auto split = ff6SplitNoteLength(std::max(1, span));
-        const int parts = split.parts > 0 ? split.parts : 1;
-        for (int part = 0; part < parts; ++part) {
-            const int index = split.parts > 0 ? split.index[part] : 0;
-            const int ticks = split.parts > 0 ? split.ticks[part] : std::max(1, span);
-            Event e;
-            e.opcode = restOpcode(index);
-            e.category = Category::Rest;
-            e.mnemonic = "Rest";
-            e.tick = tick;
-            e.deltaTime = ticks;
-            e.key = -1;
-            pushEvent(e);
-        }
+        const int byteIndex = nearestDeltaIndex(span);
+        pushCueIfSpacingNeedsIt(span, byteIndex);
+        Event e;
+        e.opcode = restOpcode(byteIndex);
+        e.category = Category::Rest;
+        e.mnemonic = "Rest";
+        e.tick = tick;
+        e.deltaTime = span;
+        e.key = -1;
+        pushEvent(e);
     }
 
     void ensureOctave(int key) {
@@ -511,7 +519,15 @@ NinSpcTargetSong ninspcToAkao(const Sequence& landed, const NinSpcTargetOptions&
                     break;
                 }
                 case Category::End:
-                    build.pushRaw(0xA0, Category::End, "End", {});
+                    // THE RAW ENDS ARE PATTERN RETURNS, NOT TRACK ENDS. The decode unrolls each
+                    // pattern call and marks the pattern's last pass with an End — mid-song, because
+                    // the track continues at the call site. An 0xA0 terminates an AKAO byte stream,
+                    // so writing one here cut every EXPORTED track off at its first pattern return:
+                    // the ff7 export of ActRaiser 1 "01 Opening" decoded to 77 events / 6 notes
+                    // (the intro only) while the same model played 4,000+ events live — the user's
+                    // "conversions to the FF7 output driver are quiet". One terminator is written
+                    // after the walk instead; `layoutImageLessSequence` appends one to any track
+                    // that still lacks it.
                     break;
                 case Category::Tempo: {
                     if (options.fixedTempoPeriod > 0) {
@@ -766,6 +782,12 @@ NinSpcTargetSong ninspcToAkao(const Sequence& landed, const NinSpcTargetOptions&
         // them, placed in tick order once the whole track is known.
         build.flushBends();
         build.flushVolumeFades();
+        // THE TRACK'S ONE TERMINATOR, at its true end: a byte stream needs a single 0xA0 to stop the
+        // driver, and the raw Ends mid-track no longer supply one (see the End case above).
+        if (!out.tracks[t].events.empty() &&
+            out.tracks[t].events.back().category != Category::End) {
+            build.pushRaw(0xA0, Category::End, "End", {});
+        }
         for (const std::string& line : build.tally) result.tally.push_back(line);
 
         // The playlist loop, as the model's own pair, once per track — and THE LOOP FIELDS THE
