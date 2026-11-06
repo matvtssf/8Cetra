@@ -185,11 +185,31 @@ bool advancesTime(const Event& e) {
   return e.category == Category::Note || e.category == Category::Tie || e.category == Category::Rest;
 }
 
-// Can this track be REORDERED at all? A 0xF0 LoopBranch, an 0xEF conditional and a 0xC8/0xC9 loop pair
-// all address the stream by BYTE OFFSET, and the events carry those offsets. Moving one event past
-// another reorders the byte stream underneath them, so an edit like that would leave a branch pointing
-// at whatever slid into its old place. The refusal is reported rather than worked around: silently
-// breaking a loop bound is worse than not moving the note.
+// Is there a branch or a counted-loop marker in the span this move RE-TIMES?
+//
+// THE EARLIER RULE WAS A WHOLE-TRACK "reorderable" REFUSAL, AND IT WAS TOO BROAD. It said a byte-offset
+// stream could not tolerate a move because the edit "reorders the bytes" - but this implementation never
+// moves or reorders a byte: it swaps two DELTA VALUES (the predecessor's and the note's), so every offset,
+// every branch target and every loop boundary address stays exactly where it was. Since every FF7 track
+// carries 0xC8/0xC9, the broad rule refused every note in every real song, and the UI bypassed it with a
+// direct tick write - which is the user's "when I move notes, it breaks other notes later in the sequence".
+//
+// What IS at risk is a boundary whose TICK the redistribution changes: the events strictly between the
+// predecessor and the note shift by the handed-over time. A loop or branch marker in that span would have
+// its own timing moved, so the move is refused THERE - the narrow, real reason - and a marker anywhere else
+// is proven irrelevant by construction.
+bool controlFlowMarkerBetween(const Track& track, std::int32_t afterTick, std::int32_t throughTick) {
+  for (const Event& e : track.events) {
+    if (e.opcode != 0xF0 && e.opcode != 0xEF && e.opcode != 0xC8 && e.opcode != 0xC9) continue;
+    // `throughTick` is inclusive: a marker on the note's own tick that sits BEFORE it in the stream also
+    // moves when the running sum is rebuilt, and one after it is carried with the note.
+    if (e.tick > afterTick && e.tick <= throughTick) return true;
+  }
+  return false;
+}
+
+// The CONTROL-EVENT move's own guard, kept whole-track: `moveControlEventToTick` reorders the event in the
+// track's list, so this round did not narrow it. (`moveNoteStart` no longer uses it - see above.)
 bool reorderable(const Track& track) {
   for (const Event& e : track.events) {
     if (e.opcode == 0xF0 || e.opcode == 0xEF || e.opcode == 0xC8 || e.opcode == 0xC9) return false;
@@ -219,13 +239,6 @@ Result<NoteMove> moveNoteStart(Sequence& seq, std::size_t track, std::size_t eve
                 "moveNoteStart: event " + std::to_string(eventIndex) + " is a " +
                     categoryName(events[eventIndex].category) + ", not a note");
   }
-  if (!reorderable(seq.tracks[track])) {
-    return fail(Code::UnsupportedValue,
-                "moveNoteStart: track " + std::to_string(track + 1) +
-                    " carries a branch or a counted loop, which addresses the stream by byte offset; "
-                    "moving a note would reorder the bytes those offsets point at");
-  }
-
   // The predecessor that advances time. Only that kind has a delta to give.
   std::size_t pred = eventIndex;
   while (pred > 0) {
@@ -246,6 +259,17 @@ Result<NoteMove> moveNoteStart(Sequence& seq, std::size_t track, std::size_t eve
     return fail(Code::UnsupportedValue,
                 "moveNoteStart: note " + std::to_string(eventIndex) +
                     " shares its predecessor's tick, so it has no room to move earlier");
+  }
+
+  // THE NARROW CONTROL-FLOW REFUSAL. The redistribution changes the tick of every event strictly between
+  // the predecessor and the note, so a loop or branch boundary in that span is the only one this edit can
+  // move - see `controlFlowMarkerBetween`. Everything else in the track is byte-addressed, and no byte
+  // moves. Reported rather than worked around: silently moving a loop bound is worse than not moving.
+  if (controlFlowMarkerBetween(seq.tracks[track], predTick, tickBefore)) {
+    return fail(Code::UnsupportedValue,
+                "moveNoteStart: track " + std::to_string(track + 1) +
+                    " carries a branch or a counted loop between the note and its predecessor; moving "
+                    "the note would retime that boundary");
   }
 
   // The requested distance, clamped to what the predecessor's own span allows. The EXACT distance is not

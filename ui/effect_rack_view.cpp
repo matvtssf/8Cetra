@@ -4196,63 +4196,40 @@ void LaneCanvas::insertNodeAt(int tick, int val) {
   edit.targetTick = tick;
   edit.value = val;
 
-  const bool isSnes = (family_ == akseq::edit::EffectNameFamily::SuperFamicom);
-
-  if (kind_ == EffectKind::Volume) {
-    edit.opcode = 0xE0;
-    edit.operands = {static_cast<std::uint8_t>(std::clamp(val, 0, 127))};
-    edit.mnemonic = "Expression";
-  } else if (kind_ == EffectKind::Pan) {
-    edit.opcode = isSnes ? 0xC6 : 0xAA;
-    edit.operands = {static_cast<std::uint8_t>(std::clamp(val, 0, 127))};
-    edit.mnemonic = "Pan";
-  } else if (kind_ == EffectKind::PitchWheel) {
-    // THE SLIDE OPCODE IS PER DRIVER, NOT PER FAMILY (see setSnesSlideIsV4): $A4 on the PS1 law, $D6 on
-    // AKAO SNES V3, $C8 on V4 — all three take (length, signed semitones) as the operand pair here.
-    // Writing V3's $D6 on a V4 song was the FF6/CT corruption: V4 decodes it as an absolute octave.
-    edit.opcode = isSnes ? (snesSlideIsV4_ ? 0xC8 : 0xD6) : 0xA4;
-    const std::uint8_t len = static_cast<std::uint8_t>(gridSnapTicks_ > 0 ? gridSnapTicks_ : 24);
-    edit.operands = {len, static_cast<std::uint8_t>(std::clamp(val, -128, 127) & 0xFF)};
-    edit.mnemonic = "PitchSlide";
-  } else if (kind_ == EffectKind::ReverbDepth) {
-    if (isSnes) {
-      edit.opcode = (val > 0) ? 0xD4 : 0xD5;
-      edit.mnemonic = (val > 0) ? "EchoOn" : "EchoOff";
-    } else {
-      edit.opcode = 0xEA;
-      edit.operands = {static_cast<std::uint8_t>(std::clamp(val, 0, 127))};
-      edit.mnemonic = "ReverbDepth";
-    }
-  } else if (kind_ == EffectKind::VibratoDepth) {
-    edit.opcode = 0xB5;
-    edit.operands = {static_cast<std::uint8_t>(std::clamp(val, 0, 127))};
-    edit.mnemonic = "VibratoDepth";
-  } else if (kind_ == EffectKind::TremoloDepth) {
-    edit.opcode = 0xB9;
-    edit.operands = {static_cast<std::uint8_t>(std::clamp(val, 0, 127))};
-    edit.mnemonic = "TremoloDepth";
-  } else if (kind_ == EffectKind::Sustain) {
-    edit.opcode = akseq::codec::akao::kSustainPedalOpcode;
-    edit.operands = {static_cast<std::uint8_t>(val > 0 ? 1 : 0)};
-    edit.mnemonic = "SustainPedal";
-  } else if (kind_ == EffectKind::Noise) {
-    edit.opcode = 0xAC;
-    edit.operands = {static_cast<std::uint8_t>(std::clamp(val, 0, 127))};
-    edit.mnemonic = "Noise";
-  } else if (kind_ == EffectKind::Slur) {
-    edit.opcode = (val > 0) ? 0xC2 : 0xC3;
-    edit.mnemonic = (val > 0) ? "SlurOn" : "SlurOff";
-  } else if (kind_ == EffectKind::Legato) {
-    edit.opcode = (val > 0) ? 0xC4 : 0xC5;
-    edit.mnemonic = (val > 0) ? "LegatoOn" : "LegatoOff";
-  } else if (kind_ == EffectKind::Sustaining) {
-    edit.opcode = (val > 0) ? 0xBE : 0xBF;
-    edit.mnemonic = (val > 0) ? "SustainingOn" : "SustainingOff";
+  // THE EVENTS COME FROM THE CORE'S ONE TABLE (2026-11-06 note-tools audit). This function used to carry
+  // its own opcode list, and several of its entries did not mean what AKAO VERSION_1_0 means by them:
+  // 0xC2 was written as "SlurOn" although 0xC2 IS ReverbOn, 0xC4 as "LegatoOn" although it is NoiseOn,
+  // 0xBE as "SustainingOn" although it is PanLfoOff, 0xE0 as "Volume" although the decoder does not
+  // implement it, and the Reverb switch wrote a DEPTH event instead of the switch. A click could therefore
+  // switch a different effect than the page it was made on - the user's "the reverb effect is turned on but
+  // does not apply to that channel".
+  //
+  // A SWITCH PAGE CLICKS THE SWITCH ITSELF (`effectOnEvents`/`effectOffEvents`); a CONTINUOUS PAGE CLICKS
+  // ONE VALUE POINT (`effectValueEvent`); the overlay page's arm is its own insert event. Nothing here
+  // invents an opcode: a kind with no single insert event does not insert, rather than writing something
+  // the format does not mean.
+  const int program = seq_ != nullptr
+                          ? static_cast<int>(akseq::edit::programInForce(
+                                *seq_, static_cast<std::uint8_t>(track_), tick))
+                          : -1;
+  akseq::edit::EffectEvent chosen;
+  if (akseq::edit::isSwitchEffect(kind_)) {
+    const auto events = val > 0 ? akseq::edit::effectOnEvents(kind_, program)
+                                : akseq::edit::effectOffEvents(kind_, program);
+    if (events.empty()) return;
+    chosen = events.front();
+  } else if (kind_ == EffectKind::Crossfade) {
+    // The overlay arm is an event of its own; a value click on this page arms the layer.
+    const auto events = akseq::edit::effectInsertEvents(kind_, program);
+    if (events.empty()) return;
+    chosen = events.front();
   } else {
-    edit.opcode = 0xB4;
-    edit.operands = {static_cast<std::uint8_t>(std::clamp(val, 0, 127))};
-    edit.mnemonic = "Control";
+    const int slide = gridSnapTicks_ > 0 ? gridSnapTicks_ : 24;
+    if (!akseq::edit::effectValueEvent(kind_, val, slide, &chosen)) return;
   }
+  edit.opcode = chosen.opcode;
+  edit.operands.assign(chosen.operands, chosen.operands + chosen.count);
+  edit.mnemonic = chosen.mnemonic;
 
   editHandler_(edit);
 }
@@ -5143,9 +5120,13 @@ class AddEffectDialog : public QDialog {
     if (family == akseq::edit::EffectNameFamily::SuperFamicom) {
       candidates.push_back(EffectKind::PitchMod);
     }
-    candidates.push_back(EffectKind::Adsr);
+    // THE LIST IS WHAT CAN ACTUALLY BE INSERTED (2026-11-06 note-tools audit). `effectInsertEvents` returns
+    // no events for the ADSR envelope (eight independent absolute fields - there is no "switch the envelope
+    // on" command) and for the sustain pedal (the model's 0xFB event is not an AKAO VERSION_1_0 byte, so
+    // writing one into this document would desync the stream). Offering them here is how a user reached
+    // "I created a tab and the effect was not applied"; they are not offered, and their tabs still appear
+    // when the song itself carries their commands.
     candidates.push_back(EffectKind::Noise);
-    candidates.push_back(EffectKind::Sustain);
     candidates.push_back(EffectKind::Slur);
     candidates.push_back(EffectKind::Legato);
 

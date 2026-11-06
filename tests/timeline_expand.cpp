@@ -484,7 +484,13 @@ int main() {
     check(ticksOf(seq.tracks[0].events)[0] == 0, "a refused move changes nothing");
   }
 
-  // ---- a track with a branch or a loop is refused, because byte offsets are at stake -------------
+  // ---- a branch or loop marker IN THE RE-TIMED SPAN refuses; one elsewhere does not ---------------
+  //
+  // A move never moves a byte: it swaps the two delta VALUES, so branch/loop TARGETS (byte offsets) stay
+  // valid. What the redistribution changes is the tick of the events between the predecessor and the note,
+  // so a marker in that span would be retimed - that is the only refusal the edit needs. The earlier
+  // whole-track rule refused every FF7 track (every one carries 0xC8/0xC9), which is why the UI bypassed
+  // this primitive with a direct tick write; that bypass is the user's "moving notes breaks later notes".
   {
     Sequence seq = oneTrack();
     seq.tracks[0].events.push_back(note(0x20, 0, 60, 96));
@@ -492,9 +498,20 @@ int main() {
     seq.tracks[0].events.push_back(note(0x22, 96, 62, 48));
 
     auto moved = akseq::edit::moveNoteStart(seq, 0, 2, 48);
-    check(!moved.ok(), "a track carrying a branch is refused rather than reordered under it");
+    check(!moved.ok(), "a branch INSIDE the re-timed span refuses the move");
   }
   {
+    Sequence seq = oneTrack();
+    seq.tracks[0].events.push_back(note(0x20, 0, 60, 96));
+    seq.tracks[0].events.push_back(marker(0xC9, 48, 0x21, 2));
+    seq.tracks[0].events.push_back(note(0x22, 96, 62, 48));
+
+    auto moved = akseq::edit::moveNoteStart(seq, 0, 2, 48);
+    check(!moved.ok(), "a counted-loop marker INSIDE the re-timed span refuses the move");
+  }
+  {
+    // The same move on a track whose counted loop encloses the note: both markers are outside the span
+    // that is retimed, so the edit is safe and must be allowed. This is the shape every FF7 track has.
     Sequence seq = oneTrack();
     seq.tracks[0].events.push_back(marker(0xC8, 0, 0x20));
     seq.tracks[0].events.push_back(note(0x21, 0, 60, 96));
@@ -502,7 +519,16 @@ int main() {
     seq.tracks[0].events.push_back(marker(0xC9, 144, 0x23, 2));
 
     auto moved = akseq::edit::moveNoteStart(seq, 0, 2, 48);
-    check(!moved.ok(), "a track carrying a counted loop is refused - its bounds are byte offsets");
+    check(moved.ok(), "a counted loop OUTSIDE the re-timed span does not refuse the move");
+    if (moved.ok()) {
+      check(seq.tracks[0].events[1].tick == 0 && seq.tracks[0].events[2].tick == 48,
+            "the note moved to 48 while its predecessor still starts the track");
+      check(seq.tracks[0].events[0].tick == 0 && seq.tracks[0].events[3].tick == 144,
+            "the loop markers keep their ticks: the moved note's span still ends at 144");
+      check(seq.tracks[0].events[0].offset == 0x20 && seq.tracks[0].events[1].offset == 0x21 &&
+                seq.tracks[0].events[2].offset == 0x22 && seq.tracks[0].events[3].offset == 0x23,
+            "every byte offset is unchanged - a move edits delta values, it does not move bytes");
+    }
   }
 
   // ---- a non-note event --------------------------------------------------------------------------

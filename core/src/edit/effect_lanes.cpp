@@ -1771,7 +1771,12 @@ std::vector<EffectEvent> effectOnEvents(EffectKind kind, int program) {
       events.push_back(EffectEvent{0xDA, {1, 0, 0}, 1, "PortamentoOn"});
       break;
     case EffectKind::Sustaining:
-      events.push_back(EffectEvent{0xF8, {0, 0, 0}, 0, "AlternateVoiceOn"});
+      // 0xF8 AlternateVoiceOn takes ONE operand - the release rate the Player latches for the alternate
+      // voice (`player.cpp`: `releaseRate = cue.a & 0x1F`). The table had this as a bare byte, which is a
+      // width error: the decoder would read the NEXT byte as this operand and the track would desync from
+      // there on. 10 is the editor's default release rate; the switch page edits the command as a typed
+      // node if the user wants another.
+      events.push_back(EffectEvent{0xF8, {10, 0, 0}, 1, "AlternateVoiceOn"});
       break;
     case EffectKind::Crossfade: {
       const std::uint8_t p1 = static_cast<std::uint8_t>(program >= 0 ? program : 0);
@@ -1862,6 +1867,121 @@ std::vector<EffectEvent> effectOffEvents(EffectKind kind, int program) {
       break;
   }
   return events;
+}
+
+// =============================================================================================
+// THE RACK'S ONE VOCABULARY (2026-11-06 note-tools audit)
+// =============================================================================================
+//
+// See the header for the defect this closes: the rack's add path, its page insert gesture and its tab
+// delete each carried a private opcode table, and two of the three were not AKAO VERSION_1_0's. These
+// three functions are the rest of the switch pages' table (`effectOnEvents`/`effectOffEvents` above),
+// so every path the user reaches an effect through now reads the same source of truth.
+
+std::vector<EffectEvent> effectInsertEvents(EffectKind kind, int program) {
+  switch (kind) {
+    case EffectKind::VibratoDepth:
+      // ARMING vibrato is the three-operand 0xB4 (delay, rate, shape). The operands are the editor's own
+      // documented defaults - no delay, rate 32, shape 0 - which the modulation page edits. This is the
+      // command that makes the tab exist; there is no separate "depth only" on-command in the format.
+      return {EffectEvent{0xB4, {0, 32, 0}, 3, "Vibrato"}};
+    case EffectKind::TremoloDepth:
+      return {EffectEvent{0xB8, {0, 32, 0}, 3, "Tremolo"}};
+    case EffectKind::Adsr:
+    case EffectKind::Velocity:
+    case EffectKind::Count:
+      // No single command creates these; see the header. A caller must report it, never invent one.
+      return {};
+    default:
+      return effectOnEvents(kind, program);
+  }
+}
+
+bool effectValueEvent(EffectKind kind, int value, int slideTicks, EffectEvent* out) {
+  if (out == nullptr) return false;
+  const int v = std::clamp(value, 0, 127);
+  switch (kind) {
+    case EffectKind::Volume:
+      *out = EffectEvent{0xA3, {static_cast<std::uint8_t>(v), 0, 0}, 1, "Volume"};
+      return true;
+    case EffectKind::Pan:
+      *out = EffectEvent{0xAA, {static_cast<std::uint8_t>(v), 0, 0}, 1, "Pan"};
+      return true;
+    case EffectKind::PitchWheel: {
+      // 0xA4 PitchSlide takes (length in ticks, signed semitones). The same pair the page's own node
+      // editor writes, so an inserted point and an edited one carry the same event shape.
+      const std::uint8_t length = static_cast<std::uint8_t>(std::clamp(slideTicks, 1, 255));
+      *out = EffectEvent{0xA4, {length, static_cast<std::uint8_t>(value & 0xFF), 0}, 2, "PitchSlide"};
+      return true;
+    }
+    case EffectKind::VibratoDepth:
+      *out = EffectEvent{0xB5, {static_cast<std::uint8_t>(v), 0, 0}, 1, "VibratoDepth"};
+      return true;
+    case EffectKind::TremoloDepth:
+      *out = EffectEvent{0xB9, {static_cast<std::uint8_t>(v), 0, 0}, 1, "TremoloDepth"};
+      return true;
+    default:
+      return false;
+  }
+}
+
+std::vector<std::uint32_t> effectEventOffsets(const Sequence& sequence, std::uint8_t track,
+                                              EffectKind kind) {
+  std::vector<std::uint32_t> offsets;
+  if (track >= sequence.tracks.size()) return offsets;
+  // THE N-SPC DOCUMENTS ARE NOT AKAO BYTES. Their lanes come from the snapshot driver's own dialect
+  // (deriveNinSpcLanes above); matching AKAO opcode numbers against them would delete something else.
+  if (sequence.driver == akseq::codec::akao::SourceDriver::NinSnes) return offsets;
+
+  // The opcode sets are the SAME cases `effectRack` reads `inUse` from, kept beside it so a delete and a
+  // tab cannot disagree about what "the track uses this effect" means.
+  const auto matches = [kind](std::uint8_t opcode) -> bool {
+    switch (kind) {
+      case EffectKind::Volume:
+        return opcode == 0xA3 || opcode == 0xA8 || opcode == 0xA9;
+      case EffectKind::Pan:
+        return opcode == 0xAA || opcode == 0xAB || (opcode >= 0xBC && opcode <= 0xBE);
+      case EffectKind::VibratoDepth:
+        return opcode == 0xB4 || opcode == 0xB5 || opcode == 0xB6 || opcode == 0xDD;
+      case EffectKind::TremoloDepth:
+        return opcode == 0xB8 || opcode == 0xB9 || opcode == 0xBA || opcode == 0xDE;
+      case EffectKind::ReverbDepth:
+        return opcode == 0xC2 || opcode == 0xC3 || opcode == 0xEA || opcode == 0xEB;
+      case EffectKind::Adsr:
+        return (opcode >= 0xAD && opcode <= 0xB3) || opcode == 0xB7 || opcode == 0xBB ||
+               opcode == 0xBF;
+      case EffectKind::SampleOffset:
+        return opcode == 0xF2;
+      case EffectKind::Slur:
+        return opcode == 0xCC || opcode == 0xCD;
+      case EffectKind::Legato:
+        return opcode == 0xD0 || opcode == 0xD1;
+      case EffectKind::PitchWheel:
+        return opcode == 0xA4 || opcode == 0xDA || opcode == 0xDB || opcode == 0xC0 ||
+               opcode == 0xC1 || opcode == 0xD8 || opcode == 0xD9;
+      case EffectKind::Sustaining:
+        return opcode == 0xF8 || opcode == 0xF9;
+      case EffectKind::Crossfade:
+        return opcode >= 0xF4 && opcode <= 0xF7;
+      case EffectKind::PitchMod:
+        return opcode == 0xC6 || opcode == 0xC7 || opcode == 0xD2 || opcode == 0xD3;
+      case EffectKind::Noise:
+        return opcode == 0xC4 || opcode == 0xC5 || opcode == 0xAC || opcode == 0xCE ||
+               opcode == 0xCF;
+      case EffectKind::Sustain:
+        return opcode == akseq::codec::akao::kSustainPedalOpcode;
+      case EffectKind::Velocity:
+      case EffectKind::Count:
+        return false;
+    }
+    return false;
+  };
+
+  for (const Event& e : sequence.tracks[track].events) {
+    if (e.category == Category::Note) continue;
+    if (matches(e.opcode)) offsets.push_back(e.offset);
+  }
+  return offsets;
 }
 
 }  // namespace akseq::edit

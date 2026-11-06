@@ -15,7 +15,12 @@
 
 #include "akseq/edit/song_edit.h"
 
+#include "akseq/codec/akao/akao_seq.h"
+#include "akseq/edit/effect_lanes.h"
+
+#include <algorithm>
 #include <cstdio>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -107,6 +112,38 @@ Sequence withControl() {
   t.events.push_back(noteEvent(48, 24, 0x16));
   t.endTick = 72;
   return seq;
+}
+
+// A one-track song with two notes, for the effect-table checks: the rack's "in use" answers are about a
+// track that carries notes (a control event before the first note is legal, and the byte offsets are what
+// the delete path keys on).
+Sequence rackSong() {
+  Sequence seq = song();
+  seq.tracks[0].offset = 0x10;
+  seq.tracks[0].events.push_back(noteEvent(0, 24, 0x10));
+  seq.tracks[0].events.push_back(noteEvent(24, 24, 0x12));
+  seq.tracks[0].endTick = 48;
+  return seq;
+}
+
+// Insert a whole `effectOnEvents`-shaped list at the start of the track, in list order, one undo step.
+bool addRackEvents(Sequence& seq, std::size_t track,
+                   const std::vector<akseq::edit::EffectEvent>& events) {
+  std::vector<Shift> shifts;
+  for (auto it = events.rbegin(); it != events.rend(); ++it) {
+    const auto r = akseq::edit::insertControlEventBytes(
+        seq, track, 0, it->opcode, std::span<const std::uint8_t>(it->operands, it->count),
+        it->mnemonic, &shifts);
+    if (!r.ok()) return false;
+  }
+  return true;
+}
+
+bool rackInUse(const Sequence& seq, std::uint8_t track, akseq::edit::EffectKind kind) {
+  for (const auto& row : akseq::edit::effectRack(seq, track, nullptr)) {
+    if (row.kind == kind) return row.inUse;
+  }
+  return false;
 }
 
 }  // namespace
@@ -257,6 +294,80 @@ int main() {
     for (const Event& e : arm.tracks[0].events) {
       if (e.offset == 0x11) check(e.raw[2] == 9 && e.operand == 2, "the form byte changes and operand stays raw[0]");
     }
+  }
+
+  // --- THE RACK'S ONE VOCABULARY (2026-11-06 note-tools audit) ------------------------------------
+  //
+  // The add path, the per-effect page's insert gesture and the tab delete each carried a private opcode
+  // table; two of the three were not AKAO VERSION_1_0's (0xE0 is not Volume - the decoder does not
+  // implement it; 0xC2 is ReverbOn, not SlurOn), so a tab could be created and never apply and a delete
+  // could remove another effect. These checks pin the one table and the add -> in-use -> delete round
+  // trip that makes a tab appear and disappear for the right reason.
+  {
+    using akseq::codec::akao::opcodeInfo;
+    using akseq::edit::EffectKind;
+    int kindsChecked = 0;
+    for (int k = 0; k < static_cast<int>(EffectKind::Count); ++k) {
+      const EffectKind kind = static_cast<EffectKind>(k);
+      if (kind == EffectKind::Velocity) continue;  // the editor's side table, not an event
+
+      const int program = 5;  // the articulation SampleOffset/Crossfade must re-assert
+      const auto events = akseq::edit::effectInsertEvents(kind, program);
+      if (events.empty()) {
+        if (kind == EffectKind::Adsr || kind == EffectKind::Count) {
+          check(akseq::edit::effectEventOffsets(rackSong(), 0, kind).empty(),
+                "an effect with no insert command has no delete offsets either");
+        }
+        continue;
+      }
+      ++kindsChecked;
+
+      // 1. EVERY INSERTED EVENT IS AN OPCODE THE DECODER KNOWS, WITH THE WIDTH THE TABLE STATES.
+      //    A width error does not just sound wrong: the decoder reads the byte after the last real
+      //    operand as the next opcode and the whole track desyncs. This is the check that catches
+      //    0xE0-as-Volume, 0xEA-with-one-operand and 0xC2-as-SlurOn.
+      for (const auto& ev : events) {
+        const auto info = opcodeInfo(ev.opcode);
+        if (ev.opcode == akseq::codec::akao::kSustainPedalOpcode) {
+          check(!info.known,
+                "the sustain pedal is the model's own event, not an AKAO byte - a caller writing an "
+                "AKAO document must refuse it");
+        } else {
+          check(info.known, "an inserted effect event is an AKAO opcode the decoder knows");
+          check(info.operands == ev.count, "and its operand width is the table's, so the stream cannot desync");
+        }
+      }
+
+      // 2. INSERTING IT MAKES THE EFFECT "IN USE", AND THE DELETE OFFSETS ARE EXACTLY ITS EVENTS.
+      Sequence seq = rackSong();
+      check(addRackEvents(seq, 0, events), "the rack's insert events go into the track");
+      check(rackInUse(seq, 0, kind), "the inserted events make the rack report the effect in use");
+      std::vector<std::uint32_t> offsets = akseq::edit::effectEventOffsets(seq, 0, kind);
+      check(offsets.size() == events.size(),
+            "the delete offsets are exactly the events that created the tab (no more, no fewer)");
+
+      // 3. DELETING THEM TAKES THE TAB AWAY - descending, because each delete shifts the later offsets.
+      std::sort(offsets.begin(), offsets.end(),
+                [](std::uint32_t a, std::uint32_t b) { return a > b; });
+      std::vector<Shift> shifts;
+      bool deleted = true;
+      for (const std::uint32_t offset : offsets) {
+        const auto r = akseq::edit::deleteControlEvent(seq, 0, offset, &shifts);
+        if (!r.ok()) deleted = false;
+      }
+      check(deleted, "every event the tab was made of is deletable through the control-event primitive");
+      check(!rackInUse(seq, 0, kind),
+            "after the delete the rack no longer reports the effect - the tab goes away");
+      check(akseq::edit::effectEventOffsets(seq, 0, kind).empty(), "and no delete offset is left behind");
+    }
+    check(kindsChecked >= 12, "every insertable effect kind was checked (the rack's whole catalogue)");
+
+    // AN ADSR TAB IS CREATED BY AN ENVELOPE COMMAND, WHICH THE DELETE TABLE MUST ALSO KNOW.
+    Sequence adsr = rackSong();
+    adsr.tracks[0].events.push_back(control(0xAD, 24, 0x14, 1, 64, 0, "AdsrAttackRate"));
+    check(rackInUse(adsr, 0, EffectKind::Adsr), "an ADSR command makes the ADSR tab in use");
+    check(akseq::edit::effectEventOffsets(adsr, 0, EffectKind::Adsr).size() == 1,
+          "and the delete table knows that command - it used to look for 0xDD-0xE0 and miss every one");
   }
 
   std::printf("checks: %d passed, %d failed\n", g_checks, g_failures);

@@ -425,6 +425,56 @@ struct EffectEvent {
 [[nodiscard]] std::vector<EffectEvent> effectOnEvents(EffectKind kind, int program = -1);
 [[nodiscard]] std::vector<EffectEvent> effectOffEvents(EffectKind kind, int program = -1);
 
+// ---------------------------------------------------------------------------
+// THE RACK'S THREE PATHS MUST SPEAK ONE VOCABULARY (the 2026-11-06 note-tools audit)
+// ---------------------------------------------------------------------------
+//
+// THE DEFECT THESE FUNCTIONS EXIST FOR. The rack's "+ Add Effect" (`ui/shell.cpp`), the per-effect page's
+// insert gesture (`ui/effect_rack_view.cpp`) and the tab delete (`ui/shell.cpp` again) each carried its OWN
+// opcode table. Two of the three did not speak AKAO VERSION_1_0 at all: the add path wrote 0xE0 for Volume
+// (a byte the decoder does not implement, so the exported stream desyncs), 0xC2 for Slur (0xC2 IS ReverbOn),
+// 0xC4 for Legato (NoiseOn), 0xBE for Sustaining (PanLfoOff) and 0xDD for the ADSR attack rate
+// (VibratoDepthFade); the delete path removed other effects' events. The user's two reports are that exact
+// split: "when I delete an effects tab, it doesn't actually go away", and "if I create a tab or a reverb
+// effect is turned on, it sometimes doesn't actually apply the effect to that channel."
+//
+// The table that was always right is `effectOnEvents`/`effectOffEvents` above, built for the switch pages.
+// These three functions are the rest of that table, so a fix in one place reaches every path.
+
+// The events that make an effect EXIST on a track - what "+ Add Effect", the quick-add tiles and the
+// switch pages' insert gesture write.
+//
+// `program` is read only by the events that carry an articulation (SampleOffset's 0xF2 and Crossfade's
+// 0xF4); a caller that has not looked the program up passes the default -1 and gets the empty-list refusal
+// for those two, exactly as `effectOnEvents` does.
+//
+// WHAT IS DELIBERATELY EMPTY:
+//   * Adsr - the eight envelope fields are independent absolute values; there is no "switch the envelope
+//     on" command, and inventing a whole envelope here would be a musical choice this layer must not make;
+//   * Velocity - the editor's own side table, not an event;
+//   * Sustain - the model's 0xFB pedal event is NOT an AKAO VERSION_1_0 byte (the decoder keeps 0xFB
+//     unimplemented), so it is returned here for the model's completeness but a caller writing to an AKAO
+//     document must test `opcodeInfo().known` and refuse it.
+[[nodiscard]] std::vector<EffectEvent> effectInsertEvents(EffectKind kind, int program = -1);
+
+// The ONE event a continuous effect's lane carries at a point, for the value a click or a drag resolves to.
+// `value` is the lane's own unit (0..127 for Volume/Pan/VibratoDepth/TremoloDepth; signed semitones for
+// PitchWheel, whose 0xA4 event also carries the slide length in ticks). Returns false and leaves `*out`
+// alone for a kind with no single-value event - the switch effects, Adsr and Velocity.
+[[nodiscard]] bool effectValueEvent(EffectKind kind, int value, int slideTicks, EffectEvent* out);
+
+// The byte offsets of the events that make `kind` "in use" on `track`, by the SAME rules `effectRack()`
+// reports `inUse` with. Deleting an effect tab must remove exactly these: the old shell table matched other
+// effects' opcodes for six of the sixteen kinds (0xC2/0xC3 for Slur is Reverb), so the tab either stayed
+// after the delete or a different effect was silently removed.
+//
+// EMPTY FOR AN N-SPC DOCUMENT. `SourceDriver::NinSnes` documents carry the SNAPSHOT driver's own bytes, not
+// AKAO's, so AKAO opcode numbers do not mean the same thing in them; the rack's six N-SPC rows are derived
+// from that dialect. A caller must refuse the delete for such a document rather than remove bytes that
+// happen to collide - and must say why rather than appear to do nothing.
+[[nodiscard]] std::vector<std::uint32_t> effectEventOffsets(const Sequence& sequence, std::uint8_t track,
+                                                            EffectKind kind);
+
 }  // namespace akseq::edit
 
 #endif  // AKSEQ_EDIT_EFFECT_LANES_H

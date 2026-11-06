@@ -290,10 +290,13 @@ struct NoteMove {
 ///   * the event is not a note - `Code::UnknownOpcode`;
 ///   * there is no preceding event that advances time, so the note is already at tick 0 and there is
 ///     nowhere for the time to come from - `Code::UnsupportedValue`;
-///   * the track carries a taken branch or a counted loop, because those address the stream by BYTE
-///     OFFSET and this edit reorders bytes - `Code::UnsupportedValue`. That is a real limitation and it
-///     is reported rather than worked around: moving a note inside a loop body would silently break the
-///     loop's own bound.
+///   * a branch or counted-loop marker (0xF0/0xEF/0xC8/0xC9) lies BETWEEN the predecessor and the note -
+///     `Code::UnsupportedValue`. This edit never moves a byte (it swaps two delta VALUES, so every offset
+///     and byte-addressed target stays valid); what it does change is the TICK of everything in that span,
+///     so a loop/branch boundary inside it would be retimed. That is the narrow, real limitation, reported
+///     rather than worked around. A marker anywhere else in the track does NOT refuse the move: the earlier
+///     whole-track refusal made every note of every FF7 song immovable, which is why the UI bypassed this
+///     primitive with a direct tick write - and that bypass is the user's "moving notes breaks later notes".
 [[nodiscard]] Result<NoteMove> moveNoteStart(Sequence& seq, std::size_t track,
                                              std::size_t eventIndex, std::int32_t newTick);
 
