@@ -45,9 +45,9 @@ struct SourceNoteResult {
   [[nodiscard]] bool ok() const noexcept { return okValue; }
 };
 
-// Move a note's START to `newStartTick`, keeping its duration (and its ties with it). Bounded by the previous
-// timed event's end and the next timed event's start; the achieved distance is `movedTicks` (it can be less
-// than requested when the target would overlap a neighbour, and 0 when no movement fits).
+// Move a note's START to `newStartTick`, holding its END fixed: the written duration absorbs the difference and a
+// previous timed event it runs into is shortened. Bounded only by keeping each event at least one tick; the
+// achieved distance is `movedTicks` (it can be less than requested, and 0 when no movement fits).
 [[nodiscard]] SourceNoteResult moveSourceNote(codec::akao::Sequence& sequence, std::size_t track,
                                               std::size_t eventIndex, std::int32_t newStartTick);
 

@@ -104,45 +104,58 @@ int main() {
     check(!isSourceByteDocument(akao), "predicate: an AKAO model is not");
   }
 
-  std::printf("== source notes: move keeps duration, bounds, achieved distance ==\n");
+  std::printf("== source notes: move holds the end, bounds, achieved distance ==\n");
   {
     Sequence sequence = makeSequence();
     const std::size_t index = findNoteAt(sequence, 0, 48);
     const SourceNoteResult moved = moveSourceNote(sequence, 0, index, 60);
-    check(moved.ok() && moved.movedTicks == 12, "move: the note moved +12 ticks: " + moved.detail);
-    check(findNoteAt(sequence, 0, 60) != static_cast<std::size_t>(-1), "move: the note is at tick 60");
+    check(moved.ok() && moved.movedTicks == 12, "move: the note start moved +12 ticks: " + moved.detail);
+    const std::size_t now = findNoteAt(sequence, 0, 60);
+    check(now != static_cast<std::size_t>(-1), "move: the note is at tick 60");
+    check(sequence.tracks[0].events[now].duration == 12 &&
+              sequence.tracks[0].events[now].tick + sequence.tracks[0].events[now].duration == 72,
+          "move: the written duration absorbs the shift, so the note's END is unchanged (60+12 = 48+24)");
     check(findNoteAt(sequence, 0, 0) != static_cast<std::size_t>(-1) &&
               findNoteAt(sequence, 0, 96) != static_cast<std::size_t>(-1),
           "move: the other notes keep their absolute ticks");
-    const std::size_t now = findNoteAt(sequence, 0, 60);
-    check(sequence.tracks[0].events[now].duration == 24 && sequence.tracks[0].events[now].deltaTime == 24,
-          "move: the duration is unchanged");
     check(tickOrdered(sequence, 0), "move: the track stays tick-ordered");
   }
   {
     Sequence sequence = makeSequence();
     const std::size_t index = findNoteAt(sequence, 0, 48);
     const SourceNoteResult moved = moveSourceNote(sequence, 0, index, 12);
-    check(moved.ok() && moved.movedTicks == -24, "move: an overlap is clamped to the previous note's end");
-    check(findNoteAt(sequence, 0, 24) != static_cast<std::size_t>(-1),
-          "move: the clamped note sits at tick 24");
+    check(moved.ok() && moved.movedTicks == -36, "move: a start inside the previous note shortens it");
+    const std::size_t now = findNoteAt(sequence, 0, 12);
+    check(now != static_cast<std::size_t>(-1) &&
+              sequence.tracks[0].events[now].duration == 60 &&
+              sequence.tracks[0].events[now].tick + sequence.tracks[0].events[now].duration == 72,
+          "move: the moved note keeps its end (12+60 = 72)");
+    check(sequence.tracks[0].events[0].duration == 12,
+          "move: the previous note is shortened to end where the moved note starts");
   }
   {
     Sequence sequence = makeSequence();
     const std::size_t index = findNoteAt(sequence, 0, 48);
     const SourceNoteResult moved = moveSourceNote(sequence, 0, index, 90);
-    check(moved.ok() && moved.movedTicks == 24, "move: a later target is clamped before the next note");
-    check(findNoteAt(sequence, 0, 72) != static_cast<std::size_t>(-1),
-          "move: the clamped note sits at tick 72");
+    check(moved.ok() && moved.movedTicks == 23, "move: a start past the note's end is clamped to end-1");
+    check(findNoteAt(sequence, 0, 71) != static_cast<std::size_t>(-1),
+          "move: the clamped note sits at tick 71 and is one tick long");
   }
   {
+    // CONTIGUOUS NOTES - the real song case that used to refuse: the middle note of 0/24/48 moves later.
     Sequence sequence = makeSequence();
-    // two adjacent notes: there is no room for the later one to start any earlier
-    sequence.tracks[0].events = {makeNote(0, 24, 60, 1), makeNote(24, 24, 62, 2)};
-    const SourceNoteResult moved = moveSourceNote(sequence, 0, 1, 0);
-    check(moved.ok() && moved.movedTicks == 0, "move: a note with no room reports a zero-distance move");
+    sequence.tracks[0].events = {makeNote(0, 24, 60, 1), makeNote(24, 24, 62, 2), makeNote(48, 24, 64, 3)};
+    const std::size_t index = findNoteAt(sequence, 0, 24);
+    const SourceNoteResult moved = moveSourceNote(sequence, 0, index, 30);
+    check(moved.ok() && moved.movedTicks == 6,
+          "move: a contiguous middle note can now move later (the previous 'keep duration' rule refused it)");
+    const std::size_t now = findNoteAt(sequence, 0, 30);
+    check(now != static_cast<std::size_t>(-1) && sequence.tracks[0].events[now].duration == 18 &&
+              sequence.tracks[0].events[now].tick + sequence.tracks[0].events[now].duration == 48,
+          "move: its end stays at 48, so the following note at 48 does not move");
+    check(findNoteAt(sequence, 0, 48) != static_cast<std::size_t>(-1),
+          "move: the following note keeps its tick");
   }
-
   std::printf("== source notes: key, duration, ties ==\n");
   {
     Sequence sequence = makeSequence();

@@ -8557,6 +8557,25 @@ void MainWindow::sourceMoveSelectedNotes(int deltaKey, std::int32_t deltaTicks) 
   }
   if (targets.empty()) return;
 
+  // DEDUPE BY THE MODEL EVENT, BECAUSE THE PANE SHOWS UNROLLED COPIES. The player timeline repeats a loop
+  // region, so box-selecting notes in a later pass can include several copies of the SAME model event - and a
+  // real song's selection can also include a copy of a note twice (its original pass and a later repetition).
+  // Applying the move once per selected COPY made the dry run look for a target it had already moved and refuse
+  // the whole gesture ("a selected note disappeared"), which is the owner's "I still can't select multiple notes
+  // and move them all". One model event is one target; its displayed copies follow automatically.
+  std::sort(targets.begin(), targets.end(), [](const Target& a, const Target& b) {
+    if (a.track != b.track) return a.track < b.track;
+    if (a.offset != b.offset) return a.offset < b.offset;
+    if (a.tick != b.tick) return a.tick < b.tick;
+    return a.duration < b.duration;
+  });
+  targets.erase(std::unique(targets.begin(), targets.end(),
+                            [](const Target& a, const Target& b) {
+                              return a.track == b.track && a.offset == b.offset && a.tick == b.tick &&
+                                     a.duration == b.duration;
+                            }),
+                targets.end());
+
   // THE ORDER IS THE ONE THAT CANNOT CLAMP A LATER NOTE AGAINST AN ALREADY-MOVED NEIGHBOUR: moving later
   // visits the highest ticks first (the lower note then has the moved note as its next bound), moving earlier
   // visits the lowest ticks first. The sort is on the ORIGINAL ticks, so dry run and commit apply identically.
@@ -12345,6 +12364,11 @@ void MainWindow::applyPreviewOutputTarget(
   // THE ECHO FOLLOWS THE TARGET, not the model's leftovers: an FF5/SD2 import previewed through an
   // ff7/ff8/ff9 target plays the PS1 reverb; a SNES target keeps the snapshot's S-DSP echo.
   options.snesEchoFromModel = targetIsSnes;
+  // AND THE REVERB-HARDWARE GATE (the user's 2026-11-07 item: "the IT output song preview should not
+  // have reverb, either"). The main load path takes it from `applySourcePitchPolicy`; this preview
+  // builder sets the target-side options itself and was missing the gate, so an IT/NDS target's preview
+  // ran the reverb network nothing routes into — audible wet on a driver with no reverb unit.
+  options.reverbSupported = akseq::driver::driverSupportsReverb(targetDriver->id);
   // THE PITCH-RANGE POLICY IS THE SOURCE'S, WHEN THE SOURCE IS AN S-DSP SONG (the user, 2026-10-22:
   // "Voice of Lavos' pitch modulation ... not working because the pitch is clamped, we really need to get
   // our SNES pitch limits right"). A native FF4/FF5/FF6/CT import was WRITTEN for the S-DSP's 14-bit pitch
@@ -28257,12 +28281,11 @@ std::vector<std::string> MainWindow::noteDragSelfTest() {
       std::vector<NoteRef> refs;
       for (const auto& e : seq_.tracks[static_cast<std::size_t>(t)].events) {
         if (e.category != akseq::codec::akao::Category::Note) continue;
-        refs.push_back(NoteRef{static_cast<std::int64_t>(e.offset), e.tick, e.duration});
+        refs.push_back(NoteRef{static_cast<std::int64_t>(e.offset), e.tick, e.deltaTime});
       }
       std::sort(refs.begin(), refs.end(), [](const NoteRef& a, const NoteRef& b) {
         if (a.offset != b.offset) return a.offset < b.offset;
-        if (a.tick != b.tick) return a.tick < b.tick;
-        return a.duration < b.duration;
+        return a.tick < b.tick;
       });
       return refs;
     };
@@ -28285,7 +28308,7 @@ std::vector<std::string> MainWindow::noteDragSelfTest() {
       }
       const NoteRef& a = before[beforeAt];
       const NoteRef& b = after[afterAt];
-      if (a.offset == b.offset && a.tick == b.tick && a.duration == b.duration) {
+      if (a.offset == b.offset && a.tick == b.tick) {
         ++beforeAt;
         ++afterAt;
       } else if (a.offset < b.offset ||
@@ -28300,8 +28323,10 @@ std::vector<std::string> MainWindow::noteDragSelfTest() {
     }
     std::int32_t movedTicks = 0;
     const bool oneEach = removed.size() == 1 && added.size() == 1;
-    if (oneEach && removed[0].offset == added[0].offset && removed[0].duration == added[0].duration) {
+    bool singleEndHeld = false;
+    if (oneEach && removed[0].offset == added[0].offset) {
       movedTicks = added[0].tick - removed[0].tick;
+      singleEndHeld = removed[0].tick + removed[0].duration == added[0].tick + added[0].duration;
     }
     std::snprintf(line, sizeof(line),
                   "note drag: source-byte document - gesture emitted=%d, wanted %d tick(s), moved %d, "
@@ -28310,9 +28335,10 @@ std::vector<std::string> MainWindow::noteDragSelfTest() {
     out.push_back(line);
     const bool directionKept = (movedTicks > 0) == (dragWanted > 0) && movedTicks != 0;
     out.push_back(std::string("note drag: ") +
-                  (committed == 1 && oneEach && movedTicks != 0 && directionKept ? "PASS" : "FAIL") +
+                  (committed == 1 && oneEach && singleEndHeld && movedTicks != 0 && directionKept ? "PASS"
+                                                                                                 : "FAIL") +
                   ": an imported source document's drag edits the output model, and only the dragged note "
-                  "moves");
+                  "moves (its END held)");
 
     // (c) THE GROUP GESTURE (the user's 2026-11-07 report: box-select several notes, drag one, nothing moves).
     // Choose two notes of one track that the bounds admit moving by the SAME distance, select them through the
@@ -28366,12 +28392,11 @@ std::vector<std::string> MainWindow::noteDragSelfTest() {
         std::vector<GroupRef> refs;
         for (const auto& e : seq_.tracks[static_cast<std::size_t>(t)].events) {
           if (e.category != akseq::codec::akao::Category::Note) continue;
-          refs.push_back(GroupRef{static_cast<std::int64_t>(e.offset), e.tick, e.duration});
+          refs.push_back(GroupRef{static_cast<std::int64_t>(e.offset), e.tick, e.deltaTime});
         }
         std::sort(refs.begin(), refs.end(), [](const GroupRef& x, const GroupRef& y) {
           if (x.offset != y.offset) return x.offset < y.offset;
-          if (x.tick != y.tick) return x.tick < y.tick;
-          return x.duration < y.duration;
+          return x.tick < y.tick;
         });
         return refs;
       };
@@ -28389,15 +28414,13 @@ std::vector<std::string> MainWindow::noteDragSelfTest() {
           gAdded.push_back(gAfter[ga++]);
         } else if (ga == gAfter.size()) {
           gRemoved.push_back(gBefore[gb++]);
-        } else if (gBefore[gb].offset == gAfter[ga].offset && gBefore[gb].tick == gAfter[ga].tick &&
-                   gBefore[gb].duration == gAfter[ga].duration) {
+        } else if (gBefore[gb].offset == gAfter[ga].offset && gBefore[gb].tick == gAfter[ga].tick) {
+
           ++gb;
           ++ga;
         } else if (gBefore[gb].offset < gAfter[ga].offset ||
                    (gBefore[gb].offset == gAfter[ga].offset &&
-                    (gBefore[gb].tick < gAfter[ga].tick ||
-                     (gBefore[gb].tick == gAfter[ga].tick &&
-                      gBefore[gb].duration < gAfter[ga].duration)))) {
+                    (gBefore[gb].tick < gAfter[ga].tick))) {
           gRemoved.push_back(gBefore[gb++]);
         } else {
           gAdded.push_back(gAfter[ga++]);
@@ -28405,9 +28428,11 @@ std::vector<std::string> MainWindow::noteDragSelfTest() {
       }
       std::int32_t gmovedA = 0;
       std::int32_t gmovedB = 0;
+      std::size_t gEndHeld = 0;
       for (const GroupRef& gone : gRemoved) {
         for (const GroupRef& made : gAdded) {
-          if (made.offset != gone.offset || made.duration != gone.duration) continue;
+          if (made.offset != gone.offset) continue;
+          if (gone.tick + gone.duration == made.tick + made.duration) ++gEndHeld;
           const std::int32_t moved = made.tick - gone.tick;
           if (gmovedA == 0) {
             gmovedA = moved;
@@ -28423,9 +28448,124 @@ std::vector<std::string> MainWindow::noteDragSelfTest() {
       out.push_back(line);
       const bool groupOk = gRemoved.size() == 2 && gAdded.size() == 2 && gmovedA != 0 && gmovedB != 0 &&
                            ((gmovedA > 0) == (groupWanted > 0)) &&
-                           ((gmovedB > 0) == (groupWanted > 0));
+                           ((gmovedB > 0) == (groupWanted > 0)) && gEndHeld >= 2;
       out.push_back(std::string("note drag group: ") + (groupOk ? "PASS" : "FAIL") +
                     ": both selected imported notes moved in the dragged direction");
+    }
+
+    // (d) THE SAME MODEL NOTE SHOWN MORE THAN ONCE. The player timeline repeats the loop region, so a box
+    // selection in a later pass can contain several display copies of ONE model event. Selecting two copies and
+    // dragging must move that model note ONCE (the copies follow), not make the dry run look for a target it has
+    // already moved - the owner's "I still can't select multiple notes and move them all".
+    int dupTrack = -1;
+    std::size_t dupModel = 0;
+    std::size_t dupViewA = 0;
+    std::size_t dupViewB = 0;
+    std::int32_t dupWanted = 0;
+    for (std::size_t t = 0; t < seq_.tracks.size() && dupTrack < 0; ++t) {
+      const auto& expanded = hasExpandedSeq_ && t < expandedSeq_.tracks.size()
+                                 ? expandedSeq_.tracks[t].events
+                                 : std::vector<akseq::codec::akao::Event>{};
+      for (std::size_t i = 0; i < seq_.tracks[t].events.size() && dupTrack < 0; ++i) {
+        if (seq_.tracks[t].events[i].category != akseq::codec::akao::Category::Note) continue;
+        std::vector<std::size_t> copies;
+        for (std::size_t k = 0; k < expanded.size(); ++k) {
+          if (expanded[k].category == akseq::codec::akao::Category::Note &&
+              expanded[k].target == static_cast<std::uint32_t>(i) + 1) {
+            copies.push_back(k);
+          }
+        }
+        if (copies.size() < 2) continue;
+        for (const std::int32_t wanted : {static_cast<std::int32_t>(48), static_cast<std::int32_t>(24),
+                                          static_cast<std::int32_t>(12), static_cast<std::int32_t>(6),
+                                          static_cast<std::int32_t>(-6), static_cast<std::int32_t>(-12)}) {
+          akseq::codec::akao::Sequence probe = seq_;
+          const auto moved = akseq::edit::moveSourceNote(
+              probe, t, i, seq_.tracks[t].events[i].tick + wanted);
+          if (!moved.ok() || moved.movedTicks == 0) continue;
+          dupTrack = static_cast<int>(t);
+          dupModel = i;
+          dupViewA = copies[0];
+          dupViewB = copies[1];
+          dupWanted = wanted;
+          break;
+        }
+      }
+    }
+    if (dupTrack < 0) {
+      out.push_back("note drag group: no model note is shown in two passes on this song - duplicate-copy "
+                    "selection not measured");
+    } else {
+      struct DupRef {
+        std::int64_t offset = 0;
+        std::int32_t tick = 0;
+        std::int32_t duration = 0;
+      };
+      const auto dupRefs = [this](int t) {
+        std::vector<DupRef> refs;
+        for (const auto& e : seq_.tracks[static_cast<std::size_t>(t)].events) {
+          if (e.category != akseq::codec::akao::Category::Note) continue;
+          refs.push_back(DupRef{static_cast<std::int64_t>(e.offset), e.tick, e.deltaTime});
+        }
+        std::sort(refs.begin(), refs.end(), [](const DupRef& a, const DupRef& b) {
+          if (a.offset != b.offset) return a.offset < b.offset;
+          return a.tick < b.tick;
+        });
+        return refs;
+      };
+      const auto dupBefore = dupRefs(dupTrack);
+      roll_->setSelectionForCheck({{dupTrack, dupViewA}, {dupTrack, dupViewB}});
+      moveSelectedNotes(0, dupWanted);
+      QCoreApplication::processEvents();
+      const auto dupAfter = dupRefs(dupTrack);
+      std::size_t dupRemovedCount = 0;
+      std::size_t dupAddedCount = 0;
+      std::vector<DupRef> dupRemovedRefs;
+      std::vector<DupRef> dupAddedRefs;
+      {
+        std::size_t b2 = 0;
+        std::size_t a2 = 0;
+        while (b2 < dupBefore.size() || a2 < dupAfter.size()) {
+          if (b2 == dupBefore.size()) {
+            ++dupAddedCount;
+            dupAddedRefs.push_back(dupAfter[a2]);
+            ++a2;
+          } else if (a2 == dupAfter.size()) {
+            ++dupRemovedCount;
+            dupRemovedRefs.push_back(dupBefore[b2]);
+            ++b2;
+          } else if (dupBefore[b2].offset == dupAfter[a2].offset &&
+                     dupBefore[b2].tick == dupAfter[a2].tick) {
+            ++b2;
+            ++a2;
+          } else if (dupBefore[b2].offset < dupAfter[a2].offset ||
+                     (dupBefore[b2].offset == dupAfter[a2].offset &&
+                      (dupBefore[b2].tick < dupAfter[a2].tick ||
+                       (dupBefore[b2].tick == dupAfter[a2].tick &&
+                        dupBefore[b2].duration < dupAfter[a2].duration)))) {
+            ++dupRemovedCount;
+            dupRemovedRefs.push_back(dupBefore[b2]);
+            ++b2;
+          } else {
+            ++dupAddedCount;
+            dupAddedRefs.push_back(dupAfter[a2]);
+            ++a2;
+          }
+        }
+      }
+      bool dupEndHeld = false;
+      if (dupRemovedCount == 1 && dupAddedCount == 1 && !dupRemovedRefs.empty() && !dupAddedRefs.empty() &&
+          dupRemovedRefs[0].offset == dupAddedRefs[0].offset) {
+        dupEndHeld = dupRemovedRefs[0].tick + dupRemovedRefs[0].duration ==
+                     dupAddedRefs[0].tick + dupAddedRefs[0].duration;
+      }
+      std::snprintf(line, sizeof(line),
+                    "note drag group: two display copies of one model note asked %d ticks, removed=%zu added=%zu",
+                    dupWanted, dupRemovedCount, dupAddedCount);
+      out.push_back(line);
+      out.push_back(std::string("note drag group: ") +
+                    (dupRemovedCount == 1 && dupAddedCount == 1 && dupEndHeld ? "PASS" : "FAIL") +
+                    ": selecting two loop-pass copies moves the one model note once, its end held");
     }
     return out;
   }

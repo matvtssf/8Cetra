@@ -197,25 +197,35 @@ SourceNoteResult moveSourceNote(Sequence& sequence, std::size_t trackIndex, std:
   Track& track = sequence.tracks[trackIndex];
   if (!validNoteIndex(track, eventIndex, &result.detail)) return result;
 
-  const std::int32_t span = groupSpan(track, eventIndex);
+  // THE NOTE'S END IS THE FIXED POINT (the same rule the AKAO move has used since the 2026-11-06 report):
+  // moving the START must not retime anything after the note, so the written duration absorbs the difference.
+  // A later start shortens the note; an earlier start lengthens it and, when it would run into the previous
+  // timed event, shortens that event so it still ends where the note now starts. This is what makes a drag
+  // possible on a monophonic source track whose notes are contiguous - the earlier "keep the duration" rule
+  // could not move such a note at all, which is exactly why a real song's box-selection drag did nothing.
+  const Event& note = track.events[eventIndex];
+  const std::int32_t oldStart = note.tick;
+  const std::int32_t written = std::max<std::int32_t>(1, spanOf(note));
+  const std::int32_t end = oldStart + written;
+
   std::int32_t lowerBound = 0;
-  std::int32_t previousEnd = 0;
-  if (previousTimedEnd(track, eventIndex, &previousEnd)) {
-    lowerBound = std::max<std::int32_t>(0, previousEnd);
+  std::int32_t predecessorEnd = 0;
+  std::size_t predecessorIndex = track.events.size();
+  for (std::size_t i = eventIndex; i > 0; --i) {
+    const Event& candidate = track.events[i - 1];
+    if (!isTimed(candidate)) continue;
+    predecessorIndex = i - 1;
+    predecessorEnd = candidate.tick + std::max<std::int32_t>(0, spanOf(candidate));
+    lowerBound = candidate.tick + 1;  // the predecessor must still occupy at least one tick
+    break;
   }
-  std::int32_t upperBound = std::numeric_limits<std::int32_t>::max() / 2;
-  std::int32_t nextTick = 0;
-  const std::size_t groupEnd = groupEndIndex(track, eventIndex);
-  if (nextTimedTick(track, groupEnd, &nextTick)) {
-    upperBound = nextTick - span;
-  }
+  const std::int32_t upperBound = end - 1;  // the note must still occupy at least one tick
   if (upperBound < lowerBound) {
-    result.detail = "there is no room between the neighbouring notes for this move";
+    result.detail = "there is no room to move this note";
     return result;
   }
   const std::int32_t target = std::clamp<std::int32_t>(newStartTick, lowerBound, upperBound);
-  const std::int32_t noteTick = track.events[eventIndex].tick;
-  const std::int32_t delta = target - noteTick;
+  const std::int32_t delta = target - oldStart;
   if (delta == 0) {
     result.okValue = true;
     result.eventIndex = eventIndex;
@@ -223,27 +233,36 @@ SourceNoteResult moveSourceNote(Sequence& sequence, std::size_t trackIndex, std:
     return result;
   }
 
-  const std::vector<BranchCapture> branches = captureBranches(track);
-  std::vector<Event> group(track.events.begin() + static_cast<std::ptrdiff_t>(eventIndex),
-                           track.events.begin() + static_cast<std::ptrdiff_t>(groupEnd + 1));
-  track.events.erase(track.events.begin() + static_cast<std::ptrdiff_t>(eventIndex),
-                     track.events.begin() + static_cast<std::ptrdiff_t>(groupEnd + 1));
-  std::size_t newIndex = 0;
-  for (std::size_t i = 0; i < group.size(); ++i) {
-    Event event = group[i];
-    event.tick += delta;
-    const std::size_t at = insertSorted(track, event);
-    if (i == 0) newIndex = at;
+  // Earlier starts may run into the previous timed event: shorten it so it ends exactly where the note starts.
+  if (target < predecessorEnd) {
+    Event& predecessor = track.events[predecessorIndex];
+    const std::int32_t newSpan = target - predecessor.tick;
+    const std::int32_t spanChange = newSpan - std::max<std::int32_t>(0, spanOf(predecessor));
+    predecessor.deltaTime = newSpan;
+    if (predecessor.category == Category::Note || predecessor.category == Category::Tie) {
+      predecessor.duration = std::max<std::int32_t>(1, predecessor.duration + spanChange);
+    }
   }
+
+  const std::vector<BranchCapture> branches = captureBranches(track);
+  Event moved = track.events[eventIndex];
+  // `duration` is the SOUNDING length in this model (the decoder stores the measured gate there) and
+  // `deltaTime` the WRITTEN span. Both hold their END: a later start shortens both, an earlier start
+  // lengthens both, so a note cannot start before it has finished sounding.
+  const std::int32_t endSounded = oldStart + std::max<std::int32_t>(0, note.duration);
+  moved.tick = target;
+  moved.deltaTime = end - target;
+  moved.duration = note.duration > 0 ? std::max<std::int32_t>(1, endSounded - target) : end - target;
+  track.events.erase(track.events.begin() + static_cast<std::ptrdiff_t>(eventIndex));
+  const std::size_t newIndex = insertSorted(track, moved);
   restoreBranches(track, branches);
-  track.endTick = std::max(track.endTick, track.events[newIndex].tick + span);
+  track.endTick = std::max(track.endTick, end);
   result.okValue = true;
   result.eventIndex = newIndex;
   result.movedTicks = delta;
-  result.detail = "moved " + std::to_string(delta) + " tick(s)";
+  result.detail = "moved " + std::to_string(delta) + " tick(s) with the end held";
   return result;
 }
-
 SourceNoteResult setSourceNoteKey(Sequence& sequence, std::size_t trackIndex, std::size_t eventIndex,
                                   int newKey) {
   SourceNoteResult result;
