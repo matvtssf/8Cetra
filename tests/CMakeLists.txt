@@ -601,6 +601,17 @@ target_compile_definitions(suzuki_spc PRIVATE
 add_test(NAME suzuki_spc COMMAND suzuki_spc)
 set_tests_properties(suzuki_spc PROPERTIES SKIP_RETURN_CODE 3)
 
+# THE SUZUKI CORPUS AUDIT (the input-accuracy round's measurement instrument): per-mnemonic
+# landings, early-stop causes, unroll/loop-end truncations and bridge drops over every fixture.
+add_executable(suzuki_audit suzuki_audit.cpp)
+target_link_libraries(suzuki_audit PRIVATE akseq_core)
+target_compile_options(suzuki_audit PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
+target_compile_definitions(suzuki_audit PRIVATE
+  "AKSEQ_SD3_DIR=\"${CMAKE_SOURCE_DIR}/SD3SNES\""
+  "AKSEQ_SMRPG_DIR=\"${CMAKE_SOURCE_DIR}/SMRPGSNES\"")
+add_test(NAME suzuki_audit COMMAND suzuki_audit)
+set_tests_properties(suzuki_audit PROPERTIES SKIP_RETURN_CODE 3)
+
 # THE FF5 INSTRUMENT / SAMPLE BANK. Answers the question the mapping modal rests on — how a `$EA`
 # program number reaches a sample — and pins the three corrections this project made to its own
 # reading of the FF5 bank: the directory's second field is a LOOP ADDRESS and not a length, the
