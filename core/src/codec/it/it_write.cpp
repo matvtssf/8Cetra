@@ -30,6 +30,7 @@
 #include "akseq/codec/it/it_write.h"
 
 #include "akseq/chip/spu_adpcm.h"
+#include "akseq/chip/spu_adsr.h"
 #include "akseq/codec/it/it_bank.h"  // the ONE IT-note <-> model-key law (`itNoteForModelKey`)
 #include "akseq/codec/it/it_lfo_map.h"  // the ONE IT <-> AKAO LFO mapping (shared with the importer)
 #include "akseq/edit/loop_regions.h"
@@ -107,6 +108,105 @@ std::string hexByte(unsigned value) {
 std::string eventClassName(const Event& event) {
   const std::string mnemonic = event.mnemonic != nullptr ? event.mnemonic : "?";
   return mnemonic + " (" + hexByte(event.opcode) + ")";
+}
+
+// =============================================================================
+// THE BANK ADSR AS AN IT VOLUME ENVELOPE
+// =============================================================================
+//
+// An IT note-off (`===`) does nothing by itself: the note keeps sounding until the sample ends, the NNA
+// cuts it, or the instrument's volume envelope releases it. This writer used to emit instruments with no
+// envelope and a zero fadeout, so every `===` was inert and staccato parts rang until the next note — the
+// defect this section fixes. The Player renders every voice through the articulation's SPU ADSR
+// (chip/spu_adsr.h), so the honest IT equivalent is an instrument volume envelope whose nodes follow that
+// ADSR: attack, decay, a sustain loop the note-off leaves, and the release as the tail.
+//
+// The segment DURATIONS are measured by simulating the Player's own envelope generator
+// (chip::spu::Envelope) rather than by re-deriving the rate equations — re-deriving them here is exactly
+// how two halves of this app stop agreeing. The node SHAPES are approximations: the SPU's decay and
+// release are exponential and its sustain can ramp, while an IT envelope interpolates linearly between
+// nodes, so each segment is one linear ramp over the simulated duration (the duration is the musically
+// load-bearing part; the curve differs but starts and ends at the same level at the same time).
+
+struct AdsrShape {
+  double attackSeconds = 0.0;
+  double decaySeconds = 0.0;
+  double settleSeconds = 0.0;  // sustain time from its start until the level settles or dies
+  double releaseSeconds = 0.0;
+  int decayTargetRaw = 0;  // the level decay heads for, chip::spu::sustainLevelOf()
+  int holdLevelRaw = 0;    // the level the sustain settles at while the key is down (0 when it dies)
+  bool selfTerminating = false;  // the sustain reaches zero while held (piano-like)
+  bool attackOrDecayIncomplete = false;  // a segment hit the simulation cap: a frozen/silent instrument
+};
+
+// Walk the real envelope state machine in 44.1 kHz steps until each phase completes. The 30-second cap
+// only matters for the all-bits-set rates (U-4 in spu_adsr.h: a segment that never ticks) — a segment the
+// Player would freeze is reported rather than written as an infinite envelope.
+AdsrShape simulateAdsr(const chip::spu::EnvelopeRegister& reg) {
+  using chip::spu::Envelope;
+  using chip::spu::Phase;
+  AdsrShape shape;
+  shape.decayTargetRaw = chip::spu::sustainLevelOf(reg.sustainLevel);
+  Envelope env;
+  env.configure(reg);
+  env.keyOn();
+  constexpr std::int64_t kCapSamples = 44100 * 30;
+  std::int64_t t = 0;
+  const auto runPhase = [&](Phase phase) {
+    const std::int64_t start = t;
+    while (env.phase == phase && t < kCapSamples) {
+      env.tick();
+      ++t;
+    }
+    return static_cast<double>(t - start) / 44100.0;
+  };
+  shape.attackSeconds = runPhase(Phase::Attack);
+  shape.decaySeconds = runPhase(Phase::Decay);
+  if (env.phase == Phase::Attack || env.phase == Phase::Decay) {
+    shape.attackOrDecayIncomplete = true;
+  }
+  if (env.phase == Phase::Sustain) {
+    // The SPU sustain never holds a fixed level — its step is never zero — so "sustain" means a level
+    // that settles (the ramp saturates at the ceiling) or one that runs to the floor. The settled level,
+    // not the decay target, is where a note-off's release actually starts.
+    const std::int64_t start = t;
+    int level = env.currentLevel();
+    std::int64_t lastChange = t;
+    while (t < kCapSamples) {
+      env.tick();
+      ++t;
+      const int current = env.currentLevel();
+      if (current != level) {
+        level = current;
+        lastChange = t;
+      }
+      if (level <= 0) {
+        shape.selfTerminating = true;
+        break;
+      }
+      if (t - lastChange > 4410) break;  // unchanged for 0.1 s: settled
+    }
+    // The settle time is the last actual level change, not the detection window that followed it.
+    const std::int64_t settled = (level > 0 && t < kCapSamples) ? lastChange : t;
+    shape.settleSeconds = static_cast<double>(settled - start) / 44100.0;
+    shape.holdLevelRaw = level;
+  }
+  env.keyOff();
+  shape.releaseSeconds = runPhase(Phase::Release);
+  return shape;
+}
+
+// IT envelope node ticks are the song's own player ticks: one IT tick lasts 2.5/tempo seconds (the same
+// law the timing half states at `Timing`), so a segment of `seconds` lands on tick seconds*tempo/2.5.
+// Tempo changes mid-song (Txx cells) stretch and squeeze the envelope while it plays — a fixed envelope
+// cannot follow them, and the header tempo is the best single answer.
+constexpr double kEnvelopeTickSeconds = 2.5;
+constexpr int kMaxEnvelopeTick = 9999;  // writeEnvelope's own node-tick clamp
+
+int envelopeTickFor(double seconds, int itTempo) {
+  const double tempo = itTempo > 0 ? static_cast<double>(itTempo) : 120.0;
+  const int tick = static_cast<int>(std::lround(seconds * tempo / kEnvelopeTickSeconds));
+  return clampInt(tick, 0, kMaxEnvelopeTick);
 }
 
 // =============================================================================
@@ -612,7 +712,10 @@ class SongBuilder {
           instrument.keyboardSample[static_cast<std::size_t>(key)] = sampleNumber;
         }
         instrument.name = instrumentNameForProgram(static_cast<int>(program));
-        instrument.fadeOut = 0;
+        applyAdsrEnvelope(instrument,
+                          articulation < bank_.articulations.size()
+                              ? &bank_.articulations[articulation]
+                              : nullptr);
         instrument.defaultPan = 128;
         instrument.globalVolume = 128;
         instruments_.push_back(std::move(instrument));
@@ -641,9 +744,15 @@ class SongBuilder {
     instrument.midiChannel = clampInt(source.program / 16, 0, 15);
     instrument.midiProgram = clampInt(source.program, 0, 127);
     instrument.midiBank = source.generalMidiBank >= 0 ? source.generalMidiBank : 0;
-    instrument.volumeEnvelope.enabled = false;
     instrument.panEnvelope.enabled = false;
     instrument.pitchEnvelope.enabled = false;
+    // The volume envelope is the bank articulation's ADSR: the Player sounds this program through it, so
+    // the written module's note-offs must release through it too.
+    const std::size_t articulation = bank_.articulationForProgram(source.program);
+    applyAdsrEnvelope(instrument,
+                      articulation < bank_.articulations.size()
+                          ? &bank_.articulations[articulation]
+                          : nullptr);
 
     const bool hasKit = !source.drumRecords.empty();
     const bool hasRegions = !source.regions.empty();
@@ -671,6 +780,89 @@ class SongBuilder {
       instrument.keyboardSample[static_cast<std::size_t>(key)] = sampleNumber;
     }
     return instrument;
+  }
+
+  // THE NOTE-OFF RELEASE. Fills the instrument's volume envelope from the articulation's SPU ADSR so a
+  // written `===` (note off) leaves the sustain loop and runs the release, instead of sounding forever —
+  // which is what an envelope-less instrument with a zero fadeout does in every IT player. Every
+  // instrument gets a 128 fadeout as the backstop that kills whatever the envelope leaves (IT applies the
+  // fadeout once the volume envelope has finished; 128 of 1024 per tick is this app's own importer law).
+  void applyAdsrEnvelope(Instrument& instrument, const play::AkaoArticulation* articulation) {
+    instrument.fadeOut = 128;
+    if (articulation == nullptr) return;
+    const AdsrShape shape = simulateAdsr(articulation->adsr);
+    if (shape.attackOrDecayIncomplete) return;  // a frozen register: the fadeout backstop is the answer
+    const int itTempo = report_.initialTempo;
+
+    Envelope& env = instrument.volumeEnvelope;
+    env.kind = EnvelopeKind::Volume;
+    env.enabled = true;
+    env.loopEnabled = false;
+    env.sustainEnabled = false;
+    env.carry = false;
+    env.filter = false;
+    env.loopBegin = 0;
+    env.loopEnd = 0;
+    env.sustainBegin = 0;
+    env.sustainEnd = 0;
+    int node = 0;
+    // Node ticks must increase for a tracker to honour the shape; a zero-duration segment lands one tick
+    // after its neighbour (1/50th of a second at the default tempo — inaudible next to the segment).
+    const auto push = [&](int tick, int value) {
+      if (node > 0 && tick <= env.points[static_cast<std::size_t>(node - 1)].tick) {
+        tick = env.points[static_cast<std::size_t>(node - 1)].tick + 1;
+      }
+      env.points[static_cast<std::size_t>(node)] = EnvelopePoint{tick, clampInt(value, 0, 64)};
+      ++node;
+    };
+
+    const int attackTick = envelopeTickFor(shape.attackSeconds, itTempo);
+    const auto valueOf = [](int raw) {
+      return clampInt(static_cast<int>(std::lround(raw / 32768.0 * 64.0)), 0, 64);
+    };
+    if (attackTick > 0) {
+      push(0, 0);
+      push(attackTick, 64);  // the SPU attack always climbs to the 0x7FFF ceiling
+    } else {
+      push(0, 64);  // an instantaneous attack starts at full level
+    }
+    const int attackEndIndex = node - 1;
+    const int attackEndTick = env.points[static_cast<std::size_t>(attackEndIndex)].tick;
+    const int decayTick = attackEndTick + envelopeTickFor(shape.decaySeconds, itTempo);
+
+    if (!shape.selfTerminating) {
+      // The ordinary case: the sustain settles at a level and holds it until key-off. The sustain loop
+      // anchors there and the release follows as the tail, so a note-off plays the SPU's release. The
+      // decay node carries the decay target; a sustain whose settled level differs (the SPU sustain
+      // always ramps) gets a second node for the settle.
+      int sustainIndex = attackEndIndex;
+      if (valueOf(shape.decayTargetRaw) != 64) {
+        push(decayTick, valueOf(shape.decayTargetRaw));
+        sustainIndex = node - 1;
+      }
+      if (valueOf(shape.holdLevelRaw) != valueOf(shape.decayTargetRaw)) {
+        push(env.points[static_cast<std::size_t>(sustainIndex)].tick +
+                 envelopeTickFor(shape.settleSeconds, itTempo),
+             valueOf(shape.holdLevelRaw));
+        sustainIndex = node - 1;
+      }
+      env.sustainEnabled = true;
+      env.sustainBegin = sustainIndex;
+      env.sustainEnd = sustainIndex;
+      push(env.points[static_cast<std::size_t>(sustainIndex)].tick +
+               envelopeTickFor(shape.releaseSeconds, itTempo),
+           0);
+    } else {
+      // A self-terminating sustain (piano-like): the SPU floors at zero while the key is still down, so
+      // the note dies on its own and there is nothing for a note-off to release. The envelope runs attack,
+      // decay, the sustain ramp to silence — and the fadeout backstop ends the voice at the envelope end.
+      push(decayTick, valueOf(shape.decayTargetRaw));
+      const int sustainTick =
+          env.points[static_cast<std::size_t>(node - 1)].tick +
+          envelopeTickFor(shape.settleSeconds, itTempo);
+      push(sustainTick, 0);
+    }
+    env.pointCount = node;
   }
 
   // ---- patterns: one placement pass over the expanded timeline ---------------------------------
@@ -1364,6 +1556,10 @@ class SongBuilder {
     fallback.name = "Articulation " + std::to_string(articulation + 1);
     fallback.globalVolume = 128;
     fallback.defaultPan = 128;
+    applyAdsrEnvelope(fallback,
+                      articulation < bank_.articulations.size()
+                          ? &bank_.articulations[articulation]
+                          : nullptr);
     for (int k = 0; k < kKeyboardKeys; ++k) {
       fallback.keyboardNote[static_cast<std::size_t>(k)] = k;
       fallback.keyboardSample[static_cast<std::size_t>(k)] = targetSample;
@@ -1544,8 +1740,13 @@ class SongBuilder {
           "approximated by IT's sine, the rate is converted through lfoRateForCode and the depth linearly "
           "rescaled to IT's 0..15 field — audible, not sample-exact");
     }
-    add("envelopes: OFF in every instrument. The canonical model bakes envelope behaviour into its event "
-        "stream (0xAD-0xB3, 0xA9 ramps), so the writer does not invent an envelope");
+    add("volume envelopes: every instrument carries its bank articulation's SPU ADSR as nodes — attack, "
+        "decay, a sustain loop and the release a note-off (`===`) follows, measured by simulating the "
+        "Player's own envelope generator at 44.1 kHz. Node ticks are in the header tempo's ticks (2.5/"
+        "tempo s); segments the SPU ramps exponentially are written as one linear ramp over the same "
+        "duration; a sustain that decays to zero while held is written self-terminating with no loop. The "
+        "per-track 0xAD-0xB2 ADSR overrides stay dropped (counted under control events); a 128 fadeout is "
+        "the backstop that ends whatever the envelope leaves sounding");
     if (!module_.samples.empty()) {
       add("samples: uncompressed signed 16-bit PCM, mono, decoded from each articulation's PSX ADPCM run");
     }

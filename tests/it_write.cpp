@@ -440,8 +440,25 @@ void checkFixtureHeader(const ExportResult& result) {
     checkEq(bytes[at], key, "keyboard map note for key " + std::to_string(key));
     checkEq(bytes[at + 1], 1, "keyboard map sample for key " + std::to_string(key));
   }
-  // Envelopes: all three are written OFF (the model bakes envelopes into events).
-  checkEq(bytes[instrument + 0x130], 0, "volume envelope flags are off");
+  // Volume envelope: the fixture articulation's ADSR register, all zeros, simulated through the Player's
+  // own envelope generator — instant attack to full, instant decay to sustain level 0 (0x800 of 0x8000 =
+  // 4/64), then the register's increase-direction sustain ramps back to full and the loop anchors there,
+  // with an instant release as the tail. A `===` note-off now actually releases. Pan/pitch stay off.
+  checkEq(readU16(bytes, instrument + 0x14), 128, "instrument fadeout backstop");
+  checkEq(bytes[instrument + 0x130], 0x05, "volume envelope flags are enabled|sustain");
+  checkEq(bytes[instrument + 0x131], 4, "volume envelope node count");
+  checkEq(bytes[instrument + 0x132], 0, "volume envelope loop begin unused");
+  checkEq(bytes[instrument + 0x133], 0, "volume envelope loop end unused");
+  checkEq(bytes[instrument + 0x134], 2, "volume envelope sustain begin anchors the settled node");
+  checkEq(bytes[instrument + 0x135], 2, "volume envelope sustain end anchors the settled node");
+  checkEq(bytes[instrument + 0x136], 64, "envelope node 0: full level at tick 0 (instant attack)");
+  checkEq(readU16(bytes, instrument + 0x137), 0, "envelope node 0 tick");
+  checkEq(bytes[instrument + 0x139], 4, "envelope node 1: decay target 4/64 (0x800 of 0x8000)");
+  checkEq(readU16(bytes, instrument + 0x13A), 1, "envelope node 1 tick (instant decay nudges to 1)");
+  checkEq(bytes[instrument + 0x13C], 64, "envelope node 2: the sustain settles back at full");
+  checkEq(readU16(bytes, instrument + 0x13D), 2, "envelope node 2 tick");
+  checkEq(bytes[instrument + 0x13F], 0, "envelope node 3: silence after the instant release");
+  checkEq(readU16(bytes, instrument + 0x140), 3, "envelope node 3 tick");
   checkEq(bytes[instrument + 0x182], 0, "panning envelope flags are off");
   checkEq(bytes[instrument + 0x1D4], 0, "pitch envelope flags are off");
 }
@@ -583,6 +600,45 @@ void testFixtureExport() {
   if (reSerialised.ok()) {
     check(reSerialised.value == result.bytes, "serialising the same Module twice produces the same bytes");
   }
+}
+
+// A REALISTIC ADSR REGISTER, not the all-zero default: a 0.37 s linear attack (shift 12, step 3), an
+// exponential decay to sustain level 10 (0xB00 of 0x8000), a frozen sustain (the all-bits-set rate) and a
+// 1.49 s-per-2048-levels linear release (shift 15). The node expectations are the analytic segment times
+// converted by the 2.5/tempo-second tick law at the fixture's IT tempo 120 — a writer that changes the
+// simulation, the tick law or the node rules moves these bytes.
+void testAdsrEnvelopeFromRealRegister() {
+  Sequence sequence = makeFixtureSong(24);
+  akseq::play::AkaoBank bank = makeFixtureBank();
+  akseq::play::AkaoArticulation& articulation = bank.articulations[0];
+  articulation.adsr.attackShift = 12;
+  articulation.adsr.attackStep = 3;
+  articulation.adsr.decayShift = 10;
+  articulation.adsr.sustainLevel = 10;
+  articulation.adsr.sustainShift = 31;  // all bits set: the sustain never ticks (U-4), it holds
+  articulation.adsr.sustainStep = 3;
+  articulation.adsr.releaseShift = 15;
+  const akseq::config::InstrumentModel model = makeFixtureModel();
+  const ExportResult result = runExport(sequence, bank, &model);
+
+  const akseq::codec::it::Instrument& instrument = result.module.instruments.at(0);
+  const akseq::codec::it::Envelope& env = instrument.volumeEnvelope;
+  check(env.enabled, "a real register writes an enabled volume envelope");
+  check(env.sustainEnabled, "the volume envelope carries a sustain loop");
+  checkEq(env.sustainBegin, 2, "the sustain loop anchors the settled node");
+  checkEq(env.sustainEnd, 2, "the sustain loop is a single node");
+  checkEq(env.pointCount, 4, "attack, decay, sustain, release: four nodes");
+  if (env.pointCount == 4) {
+    checkEq(env.points[0].tick, 0, "the attack starts at tick 0");
+    checkEq(env.points[0].value, 0, "the attack starts from silence");
+    checkEq(env.points[1].tick, 18, "0.371 s of attack is 18 envelope ticks at tempo 120");
+    checkEq(env.points[1].value, 64, "the attack reaches full level");
+    checkEq(env.points[2].tick, 19, "the exponential decay to 0x5800 lands 1 tick later");
+    checkEq(env.points[2].value, 44, "sustain level 10 is 0x5800 of 0x8000 = 44/64");
+    checkEq(env.points[3].tick, 68, "the release from 22528 runs 49 ticks (1.02 s at 44.1 kHz)");
+    checkEq(env.points[3].value, 0, "the release ends in silence");
+  }
+  checkEq(instrument.fadeOut, 128, "the fadeout backstop is present beside the envelope");
 }
 
 void testTempoLawAtPpqn48() {
@@ -1334,6 +1390,7 @@ int runCorpus() {
 int main() {
   checkTuningLaws();
   testFixtureExport();
+  testAdsrEnvelopeFromRealRegister();
   testTempoLawAtPpqn48();
   testTempoChangeCell();
   testSpeedChoiceAndQuantisation();
