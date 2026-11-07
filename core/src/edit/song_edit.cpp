@@ -272,11 +272,6 @@ Result<NoteMove> moveNoteStart(Sequence& seq, std::size_t track, std::size_t eve
                     "the note would retime that boundary");
   }
 
-  // The requested distance, clamped to what the predecessor's own span allows. The EXACT distance is not
-  // decided here: only a value the delta table can express can be written, so the selection below picks
-  // one and reports what it achieved.
-  const std::int32_t want = std::clamp(newTick - tickBefore, -reach + 1, reach);
-
   // The events that travel with the note: everything after it that shares its tick and does not advance
   // time. A volume or pan cue on the note's own tick is part of its attack.
   std::size_t groupEnd = eventIndex + 1;
@@ -290,16 +285,20 @@ Result<NoteMove> moveNoteStart(Sequence& seq, std::size_t track, std::size_t eve
   // WHY SNAPPING THEM SEPARATELY IS WRONG, because that was the first version of this and it moved notes
   // the WRONG WAY. The pair (predecessor delta, note delta) has a FIXED SUM: a note's start tick is the
   // running sum of every delta before it, so the only way to move a note is to hand time between it and
-  // the event in front of it. Taking `x` off the predecessor puts exactly `x` onto the note. Snapping
-  // each delta to its own nearest table value breaks that sum - the note then lands at
-  // `predNewDelta + everything before`, which is not `tickBefore + applied`, and a drag of 48 ticks
-  // earlier came out 96 ticks later. So the candidate is a single `applied`, and BOTH resulting deltas
-  // are tested as table values together; the first candidate in the table's order that satisfies both
-  // wins, which makes "nearest expressible distance" fall out of the iteration rather than being a
-  // separate rounding step that can disagree with it.
+  // the event in front of it. Snapping each delta to its own nearest table value breaks that sum - the
+  // note then lands at `predNewDelta + everything before`, which is not `tickBefore + applied`, and a drag
+  // of 48 ticks earlier came out 96 ticks later. So the candidate is a single `applied`, and BOTH
+  // resulting deltas are tested as table values together; the first candidate in the table's order that
+  // satisfies both wins, which makes "nearest expressible distance" fall out of the iteration rather than
+  // being a separate rounding step that can disagree with it.
   //
-  // The direction of the hand-off is the opposite of what it looks like: moving a note EARLIER means the
-  // note's own delta GROWS (it spans the extra time) while the predecessor's SHRINKS.
+  // BOTH DIRECTIONS, NOT ONLY EARLIER (2026-11-06 evening). Moving a note EARLIER means the note's own
+  // delta GROWS while the predecessor's SHRINKS; moving it LATER means the predecessor's delta GROWS and
+  // the note's own SHRINKS. The morning round swept only a SHRINKING predecessor (`p < predDelta`), so
+  // every candidate distance was negative: a drag to the right was refused, or - when the pair admitted
+  // any earlier move at all - moved the note LEFT. That is the user's report: "I'll move a note and then
+  // it doesn't actually move to where I moved it to." The sum is conserved either way, so the sweep below
+  // ranges over every table-valued `p` that leaves a table-valued note delta.
   const int predDelta = events[pred].deltaTime;
   const int noteDelta = events[eventIndex].deltaTime;
 
@@ -331,22 +330,26 @@ Result<NoteMove> moveNoteStart(Sequence& seq, std::size_t track, std::size_t eve
 
   // SWEEP THE PREDECESSOR'S POSSIBLE NEW DELTA, NOT THE DISTANCE.
   //
-  // This is the loop shape that finally matches the format, and the three versions before it did not.
-  // Write `p` for the delta the predecessor will carry. Then the distance the note travels is
-  // `x = p - predDelta` (it starts where its predecessor now ends), and the note's own new delta is
-  // forced to `noteDelta + predDelta - p` by the conserved sum. Both must be table values. The legal
-  // range of `p` is 1..predDelta-1 — strictly below predDelta, because the predecessor cannot have more
-  // time than it started with.
+  // This is the loop shape that matches the format, after three versions that did not. Write `p` for the
+  // delta the predecessor will carry. The note's start is `predTick + p`, so the distance travelled is
+  // `x = p - predDelta`, and the conserved sum forces the note's own new delta to
+  // `noteDelta + predDelta - p`. BOTH must be table values: the predecessor's byte carries its delta
+  // index, and the note byte IS `pitchClass * 11 + deltaIndex`.
   //
-  // The earlier versions swept `x` over the table's values with bounds on `x`, which is a different set:
-  // for a predecessor of 3 ticks the legal distances are exactly -1 and -2, and a bound expressed as
-  // `|x| < predDelta` accepts 0 — a "move" that moves nothing — while one expressed on `p` cannot.
+  // THE SWEEP COVERS BOTH DIRECTIONS. `p < predDelta` moves the note earlier, `p > predDelta` later, and
+  // `p == predDelta` is no move at all. `p` is bounded by the table (1..192) and `noteNew` by its smallest
+  // entry (3), which gives the real limit on how far a note can travel: `p <= predDelta + noteDelta - 3`.
+  //
+  // The earlier versions swept `x` over the table's values with bounds on `x`, which is a different set;
+  // and the 2026-11-06 morning version swept only `p < predDelta`, which made a rightward drag impossible
+  // and is the user's "it doesn't actually move to where I moved it to".
 
-  if (predDelta <= 1) {
-    return fail(Code::UnsupportedValue,
-                "moveNoteStart: the preceding event is a single tick long, so there is no time to "
-                "hand over in either direction");
-  }
+  // The requested distance, clamped to the outer range the table could possibly honour. The exact
+  // distance is chosen by the sweep; this clamp only keeps `want` comparable with the candidates.
+  const std::int32_t maxLater = std::min<std::int32_t>(192 - predDelta, noteDelta - 3);
+  const std::int32_t maxEarlier = 1 - predDelta;
+  const std::int32_t want =
+      std::clamp<std::int32_t>(newTick - tickBefore, maxEarlier, std::max<std::int32_t>(maxLater, 0));
 
   // The score of a candidate, on ONE ordered key: the direction the user pushed first, then the distance
   // from the request, then the smaller move. An explicit sort key rather than a chain of "is this
@@ -378,12 +381,16 @@ Result<NoteMove> moveNoteStart(Sequence& seq, std::size_t track, std::size_t eve
   std::int32_t chosenNoteDelta = 0;
   bool chosen = false;
   std::tuple<int, int, int> bestScore{1 << 30, 1 << 30, 1 << 30};
-  for (std::int32_t p = 1; p < predDelta; ++p) {
+  const std::int32_t lastP = std::min<std::int32_t>(192, predDelta + noteDelta - 3);
+  for (std::int32_t p = 1; p <= lastP; ++p) {
     if (!isTableValue(static_cast<int>(p))) continue;
     const std::int32_t noteNew = noteDelta + predDelta - p;
-    if (noteNew < 1 || !isTableValue(static_cast<int>(noteNew))) continue;
+    if (noteNew < 3 || !isTableValue(static_cast<int>(noteNew))) continue;
     if (pitchClass * 11 + indexForDelta(static_cast<int>(noteNew)) > 0x82) continue;
     const std::int32_t candidate = p - predDelta;
+    // A zero distance is not a move: it would make every unpairable note look "movable" and report a
+    // successful edit that changed nothing.
+    if (candidate == 0) continue;
     const auto candidateScore = score(candidate);
     if (!chosen || candidateScore < bestScore) {
       bestScore = candidateScore;

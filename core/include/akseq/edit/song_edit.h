@@ -264,22 +264,30 @@ struct NoteMove {
 /// In AKAO VERSION_1_0 a note byte IS its duration: the byte is `pitchClass * 11 + deltaIndex`, and the
 /// delta comes from a fixed ELEVEN-entry table (192, 96, 48, 24, 12, 6, 3, 32, 16, 8, 4). Every event's
 /// tick is the running sum of those deltas. So a note cannot simply be given a new tick; its time has to
-/// come from somewhere and go somewhere. This moves the note's start by taking time from the event
-/// BEFORE it and giving that exact amount to the note, which leaves the total - and therefore every
-/// later event's tick - unchanged. That is the same invariant `insertNote` and `deleteNote` hold, and
-/// for the same reason: an edit that retimes the rest of the track is not a move, it is a rewrite.
+/// come from somewhere and go somewhere. This hands time between the note and the timed event BEFORE it:
+/// a LATER move lengthens the predecessor's delta and shortens the note's, an EARLIER move shortens the
+/// predecessor's and lengthens the note's. Either way the pair's sum is conserved, so every event after
+/// the note keeps the tick it had - the same invariant `insertNote` and `deleteNote` hold. An edit that
+/// retimes the rest of the track is not a move, it is a rewrite.
+///
+/// BOTH DIRECTIONS ARE EXPRESSIBLE AND SUPPORTED. The 2026-11-06 morning version swept only a shrinking
+/// predecessor, so every candidate distance was negative: a drag to the right was refused, or snapped to
+/// the nearest earlier position. That was reported by the owner as "I'll move a note and then it doesn't
+/// actually move to where I moved it to" and is fixed here.
 ///
 /// WHAT THAT COSTS, STATED PLAINLY. Only the eleven table values are expressible, so an arbitrary drag
-/// distance cannot always be honoured. This SNAPS to the nearest expressible distance and reports the
-/// result in `movedTicks` and `tickAfter` rather than refusing or rounding silently - a caller that
-/// wants to know whether the pointer landed where the user aimed reads those two fields and compares.
-/// A move whose nearest expressible distance is ZERO changes nothing and is still reported as OK, with
-/// `movedTicks == 0`: the note stays where it is, which is the truth.
+/// distance cannot always be honoured. This SNAPS to the nearest expressible distance in the requested
+/// direction and reports the result in `movedTicks` and `tickAfter` rather than rounding silently - a
+/// caller that wants to know whether the pointer landed where the user aimed reads those two fields and
+/// compares. When the format offers no non-zero distance at all (e.g. both deltas are the same single
+/// table value, so the sum cannot be re-split), the move is REFUSED rather than reported as a successful
+/// no-op: a gesture that changed nothing must not look like one that worked.
 ///
-/// THE NOTE'S SOUNDING LENGTH IS PRESERVED. The delta index changes (that is the movement) but the
+/// THE NOTE'S ARTICULATION ADJUSTMENT IS PRESERVED. The delta index changes (that is the movement) but the
 /// duration adjustment the decoder applied - slur, legato, or a FixedDuration overwrite - is measured
-/// from the note as decoded and re-applied, exactly as `setNoteDuration` does, so a move cannot
-/// silently re-articulate a note.
+/// from the note as decoded and re-applied, exactly as `setNoteDuration` does, so a move cannot silently
+/// re-articulate a note. Because the note's own delta is the span to the NEXT event, the sounding END
+/// stays where it was and the written length grows for an earlier move / shrinks for a later one.
 ///
 /// THE NOTE'S OWN CONTROL EVENTS TRAVEL WITH IT. A volume, pan or envelope cue written on the same tick
 /// as the note is part of that note's attack; leaving it behind would move a note out from under its own

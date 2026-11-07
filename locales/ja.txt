@@ -574,6 +574,7 @@ status.loopmove = トラック {track}  {achieved} ティック移動（要求 {
 status.move.done = トラック {track}  音符を {achieved} ティック移動（要求 {requested}）
 status.move.group = {notes} 個の音符を {ticks} ティック移動しました
 status.move.groupPitch = {notes} 個の音符を {semitones} 半音移動しました
+status.edit.sourceonly = この曲は取り込んだソースドキュメントです。バイト列は元ドライバー自身のものなので、ここでの編集はまだサポートされていません
 status.move.looped = トラック {track}: カウントループまたは分岐を使っているため、音符を時間方向に移動できません
 status.move.nowhere = トラック {track}: この音符は移動できる余地がありません
 undo.label.notemove = トラック {track} の音符移動: {before} -> {after}

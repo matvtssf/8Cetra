@@ -267,15 +267,16 @@ int main() {
   // TWO CONSEQUENCES THAT ARE EASY TO GET WRONG, and both were:
   //
   //   * the note's new start is `predTick + p` — it starts where its predecessor now ENDS — so the
-  //     distance travelled is `p - predDelta`. An EARLIER move therefore needs a LONGER predecessor and a
-  //     LATER move a SHORTER one; the two directions are not mirror images.
+  //     distance travelled is `p - predDelta`. An EARLIER move therefore needs a SHORTER predecessor delta
+  //     and a LATER move a LONGER one.
   //   * the reachable set is a fact about the TABLE, not about the drag. Some pairs cannot move at all
   //     (both deltas equal a single table value, so the sum cannot be split), and some admit exactly one
   //     distance whatever the user does.
   //
-  // The set is computed here from the same definition the code uses, so a fixture cannot be wrong about
-  // it. Three earlier versions of this test asserted moves by hand and were wrong three times: they asked
-  // for a 48-tick earlier move from a pair that admits only +48 and read the refusal as a bug.
+  // THE SWEEP COVERS BOTH DIRECTIONS. The 2026-11-06 morning round swept only `p < predDelta`, which made
+  // every candidate distance negative; a rightward drag was then refused or snapped to the left, which the
+  // owner reported as "it doesn't actually move to where I moved it to". The set below is computed from
+  // the same definition the code uses, so a fixture cannot be wrong about it.
   {
     const auto table = akseq::edit::deltaTimeTable();
     std::vector<int> values;
@@ -291,17 +292,18 @@ int main() {
       for (const int noteDelta : values) {
         // Every delta the predecessor can take, and the distance the note then travels.
         //
-        // THE PREDECESSOR'S NEW DELTA `p` IS THE FREE VARIABLE, and it ranges over 1..predDelta-1:
-        // strictly BELOW predDelta, because the predecessor cannot end up longer than the time it
-        // started with. The note's new delta is then forced by the conserved sum, and the distance the
-        // note travels is `p - predDelta` — it starts where its predecessor now ends. Deriving the set
-        // any other way is what made an earlier version of this test assert moves the format cannot
-        // express and read the refusals as bugs.
+        // THE PREDECESSOR'S NEW DELTA `p` IS THE FREE VARIABLE, and it ranges over every table value up
+        // to the point where the note's own new delta would fall below the table's smallest entry (3).
+        // The note's new delta is then forced by the conserved sum, and the distance the note travels is
+        // `p - predDelta` — it starts where its predecessor now ends. Deriving the set any other way is
+        // what made an earlier version of this test assert moves the format cannot express and read the
+        // refusals as bugs; deriving it with `p < predDelta` only (the morning round) made the LATER half
+        // of the user's drags impossible.
         std::vector<int> reachable;
-        for (int p = 1; p < predDelta; ++p) {
-          if (std::find(values.begin(), values.end(), p) == values.end()) continue;
+        for (const int p : values) {
+          if (p > predDelta + noteDelta - 3) continue;  // the note's new delta must be at least 3
           const int noteNew = noteDelta + predDelta - p;
-          if (noteNew < 1) continue;
+          if (noteNew < 3) continue;
           if (std::find(values.begin(), values.end(), noteNew) == values.end()) continue;
           const int x = p - predDelta;
           if (x != 0) reachable.push_back(x);
@@ -384,14 +386,52 @@ int main() {
     std::printf("  sweep: %d delta pairs, %d with no reachable move, %d moves verified\n", pairs,
                 emptyPairs, movesVerified);
     check(pairs == 121, "the sweep covers every pair of the eleven delta values");
-    check(movesVerified > 80, "the sweep verifies a substantial number of real moves");
-    // THE NUMBER THAT MATTERS FOR THE UI, and the reason the drag has to explain itself: only 87 of the
-    // 121 delta pairs admit ANY other position, and 55 admit none. A note whose deltas cannot be split
-    // is not movable at all, and a note whose pair admits one distance moves by that distance whatever
-    // the pointer did. A drag that silently did nothing would look broken; the status line is what turns
-    // "the format cannot express that" into something the user can read.
-    check(emptyPairs == 55, "55 of the 121 delta pairs admit no move at all");
-    check(movesVerified == 87, "and the remaining pairs admit 87 moves in total");
+    check(movesVerified > 170, "the sweep verifies a substantial number of real moves");
+    // THE NUMBER THAT MATTERS FOR THE UI, and the reason the drag has to explain itself: with both
+    // directions supported, only 5 of the 121 delta pairs admit NO other position at all, and the pairs
+    // admit 174 distinct moves in total. A note whose deltas cannot be split is not movable, and a note
+    // whose pair admits one distance moves by that distance whatever the pointer did; the status line is
+    // what turns "the format cannot express that" into something the user can read.
+    check(emptyPairs == 5, "only 5 of the 121 delta pairs admit no move at all, in either direction");
+    check(movesVerified == 174, "and the pairs admit 174 distinct moves in total");
+  }
+
+  // ---- a note can move LATER as well as earlier ---------------------------------------------------
+  //
+  // The owner's report, 2026-11-06 evening, after the notation's drag was routed through this primitive:
+  // "it's so odd, I'll move a note (purple square) and then it doesn't actually move to where I moved it
+  // to, the note in the red square moves to that note instead". The morning sweep only admitted a
+  // SHRINKING predecessor, so every candidate distance was negative: dragging right was refused, or when
+  // the pair admitted any earlier move at all, moved the note LEFT. This block pins both directions on one
+  // pair, and the tail note, which proves the timeline after the move did not shift.
+  {
+    Sequence seq = oneTrack();
+    seq.tracks[0].events.push_back(note(0x20, 0, 60, 48));    // predecessor span 48
+    seq.tracks[0].events.push_back(note(0x21, 48, 62, 96));   // the note under the drag, span 96
+    seq.tracks[0].events.push_back(note(0x22, 144, 64, 48));  // a tail note at the same tick as before
+    seq.tracks[0].endTick = 192;
+
+    // +48 later: predecessor 48 -> 96, note 96 -> 48, both table values; the tail stays at 144.
+    auto later = akseq::edit::moveNoteStart(seq, 0, 1, 96);
+    check(later.ok(), "moving a note LATER is accepted");
+    if (later.ok()) {
+      check(later.value.movedTicks == 48, "and it moves exactly +48 ticks");
+      check(later.value.tickAfter == 96, "landing at the requested tick");
+      check(seq.tracks[0].events[0].deltaTime == 96 && seq.tracks[0].events[1].deltaTime == 48,
+            "the pair went from (48,96) to (96,48) - both table values, sum conserved");
+      check(seq.tracks[0].events[2].tick == 144,
+            "the tail note keeps its tick: a move is not a retime of the rest of the track");
+      check(akseq::codec::akao::checkDerivable(seq).ok(),
+            "the moved sequence is still a model the encoder can serialise");
+    }
+
+    // The same pair, the other way: -48 earlier.
+    Sequence back = oneTrack();
+    back.tracks[0].events.push_back(note(0x20, 0, 60, 96));
+    back.tracks[0].events.push_back(note(0x21, 96, 62, 48));
+    auto earlier = akseq::edit::moveNoteStart(back, 0, 1, 48);
+    check(earlier.ok() && earlier.value.movedTicks == -48,
+          "the earlier direction still works on the mirrored pair");
   }
 
   // ---- a named pair, worked once by hand so the sweep has a witness ------------------------------

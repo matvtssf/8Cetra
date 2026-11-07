@@ -2726,6 +2726,7 @@ void MainWindow::buildUi() {
   });
   connect(roll_, &PianoRollView::notePitchChanged, this,
           [this](int track, std::size_t eventIndex, int newKey) {
+            if (refuseSourceByteEdit()) return;
             // Across octaves, because a note byte stores only a pitch class: moving further needs an
             // octave event, and the core refuses rather than corrupting when it cannot.
             std::vector<akseq::edit::Shift> shifts;
@@ -2749,6 +2750,7 @@ void MainWindow::buildUi() {
           });
   connect(roll_, &PianoRollView::noteLengthChanged, this,
           [this](int track, std::size_t eventIndex, int ticks) {
+            if (refuseSourceByteEdit()) return;
             if (track < 0 || track >= static_cast<int>(seq_.tracks.size())) return;
             auto& trk = seq_.tracks[track];
             if (eventIndex >= trk.events.size()) return;
@@ -2784,6 +2786,7 @@ void MainWindow::buildUi() {
   // tick and no byte moves) and the pitch component through `setNoteKeyAcrossOctaves`.
   connect(roll_, &PianoRollView::noteMoved, this,
           [this](int track, std::size_t rollIndex, int newKey, std::int32_t requestedRollTick) {
+            if (refuseSourceByteEdit()) return;
             if (track < 0 || track >= static_cast<int>(seq_.tracks.size())) return;
             std::size_t modelIndex = resolveModelEventIndex(track, rollIndex);
             if (modelIndex == static_cast<std::size_t>(-1)) return;
@@ -2849,9 +2852,10 @@ void MainWindow::buildUi() {
   // A GROUP DRAG OF THE MULTI-SELECTION: the view reports the distance, the shell applies it to every
   // selected note through the same primitives as a single move, as one undo step.
   connect(roll_, &PianoRollView::noteSelectionMoveRequested, this,
-          [this](int deltaKey, std::int32_t deltaTicks) { moveSelectedNotes(deltaKey, deltaTicks); });
+          [this](int deltaKey, std::int32_t deltaTicks) { if (refuseSourceByteEdit()) return; moveSelectedNotes(deltaKey, deltaTicks); });
   connect(roll_, &PianoRollView::noteStartResized, this,
           [this](int track, std::size_t eventIndex, std::int32_t newStartTick, int newDuration) {
+            if (refuseSourceByteEdit()) return;
             if (track < 0 || track >= static_cast<int>(seq_.tracks.size())) return;
             eventIndex = resolveModelEventIndex(track, eventIndex);
             if (eventIndex == static_cast<std::size_t>(-1)) return;
@@ -2888,6 +2892,7 @@ void MainWindow::buildUi() {
           });
   connect(roll_, &PianoRollView::noteDuplicateRequested, this,
           [this](int track, std::size_t eventIndex, int newKey, std::int32_t newTick, int duration) {
+            if (refuseSourceByteEdit()) return;
             if (track < 0 || track >= static_cast<int>(seq_.tracks.size())) return;
             std::vector<akseq::edit::Shift> shifts;
             auto r = akseq::edit::insertNote(seq_, static_cast<std::size_t>(track),
@@ -2913,6 +2918,7 @@ void MainWindow::buildUi() {
           });
   connect(roll_, &PianoRollView::noteSplitRequested, this,
           [this](int track, std::size_t eventIndex, std::int32_t /*splitTick*/) {
+            if (refuseSourceByteEdit()) return;
             if (track < 0 || track >= static_cast<int>(seq_.tracks.size())) return;
             const auto& trk = seq_.tracks[track];
             if (eventIndex >= trk.events.size()) return;
@@ -2945,12 +2951,14 @@ void MainWindow::buildUi() {
           });
   connect(roll_, &PianoRollView::noteDeleteRequested, this,
           [this](int track, std::size_t eventIndex) {
+            if (refuseSourceByteEdit()) return;
             selectedEditTrack_ = track;
             selectedEditIndex_ = eventIndex;
             deleteSelectedNote();
           });
   connect(roll_, &PianoRollView::noteCreateRequested, this,
           [this](int track, int key, std::int32_t tick, int duration) {
+            if (refuseSourceByteEdit()) return;
             if (track < 0 || track >= static_cast<int>(seq_.tracks.size())) return;
             auto& trk = seq_.tracks[track];
 
@@ -2990,6 +2998,7 @@ void MainWindow::buildUi() {
           });
   connect(roll_, &PianoRollView::noteLengthExtendedOverNext, this,
           [this](int track, std::size_t eventIndex, int newDuration, std::size_t nextEventIndex) {
+            if (refuseSourceByteEdit()) return;
             if (track < 0 || track >= static_cast<int>(seq_.tracks.size())) return;
             auto& trk = seq_.tracks[track];
             if (eventIndex >= trk.events.size()) return;
@@ -8310,6 +8319,21 @@ void MainWindow::onModulation() {
   applyModelChange((modLabel + " (" + modState + ")").c_str());
 }
 
+// THE NOTE TOOLS AND THE RACK'S NODE EDITS ARE AKAO VERSION_1_0 BYTE EDITS. A source-byte document
+// (`SourceDriver::Nes` / `NinSnes` / `SuzukiSnes`) carries the SOURCE DRIVER's own opcodes: its note byte
+// is not `pitchClass * 11 + deltaIndex`, its timing commands are not 0xA5/0xA3/0xC2, and its loops are not
+// 0xC8/0xC9. Running an AKAO primitive on one rewrites the source driver's bytes as AKAO ones.
+//
+// The user hit this on 2026-11-06 evening with an imported ActRaiser (N-SPC) song: dragging a note could
+// refuse, and the AKAO note-byte arithmetic could land on an event other than the one under the pointer.
+// The honest answer is a refusal with a sentence, not a silent edit of a different note, until these
+// documents get their own edit model. The source drivers' writers remain the way those documents change.
+bool MainWindow::refuseSourceByteEdit() {
+  if (seq_.driver == akseq::codec::akao::SourceDriver::Akao) return false;
+  statusBar()->showMessage(uiText("status.edit.sourceonly"));
+  return true;
+}
+
 void MainWindow::checkSlurTrimmed(int track, std::size_t eventIndex, int newDuration) {
   if (track < 0 || track >= static_cast<int>(seq_.tracks.size())) return;
   auto& trk = seq_.tracks[track];
@@ -8382,10 +8406,25 @@ std::size_t MainWindow::resolveModelEventIndex(int track, std::size_t rollEventI
   if (roll_ != nullptr && hasExpandedSeq_ && track < static_cast<int>(expandedSeq_.tracks.size())) {
     const auto& rollEvents = expandedSeq_.tracks[track].events;
     if (rollEventIndex < rollEvents.size()) {
-      const std::uint32_t targetOffset = rollEvents[rollEventIndex].offset;
+      const auto& target = rollEvents[rollEventIndex];
       const auto& modelEvents = seq_.tracks[track].events;
+      // EXACT (BYTE OFFSET, TICK) FIRST, AND IT IS NOT A REFINEMENT - IT IS THE IDENTITY (2026-11-06
+      // evening). A SOURCE-BYTE document's decoded model contains the SAME command once per loop pass:
+      // its `offset` is the source driver's ARAM address, which does not change between passes, while the
+      // tick (the pass's position in the unrolled timeline) does. Measured on the imported ActRaiser "04
+      // Fillmoa": ARAM offset 4640 occurs at ticks 0, 2304, 4608 and 6912. Matching on offset alone
+      // therefore resolved EVERY pass to the first one, so dragging a note drawn in a later pass edited the
+      // first-pass copy instead - the user's "the note in the red square moves to that note instead".
+      //
+      // THE OFFSET-ONLY FALLBACK IS STILL NEEDED, and the reason is the mirror image: an AKAO document's
+      // model holds each event ONCE, but the player-expanded timeline repeats a loop body with the SAME
+      // offset AND the same model tick. There the tick alone cannot tell passes apart and the unique
+      // model event is the right answer, so an unmatched exact pair falls back to the offset.
       for (std::size_t i = 0; i < modelEvents.size(); ++i) {
-        if (modelEvents[i].offset == targetOffset) return i;
+        if (modelEvents[i].offset == target.offset && modelEvents[i].tick == target.tick) return i;
+      }
+      for (std::size_t i = 0; i < modelEvents.size(); ++i) {
+        if (modelEvents[i].offset == target.offset) return i;
       }
     }
   }
@@ -8394,6 +8433,7 @@ std::size_t MainWindow::resolveModelEventIndex(int track, std::size_t rollEventI
 }
 
 void MainWindow::moveSelectedNotes(int deltaKey, std::int32_t deltaTicks) {
+  if (refuseSourceByteEdit()) return;
   if (roll_ == nullptr || (deltaKey == 0 && deltaTicks == 0)) return;
   const auto& selection = roll_->selectedNotes();
   if (selection.empty()) return;
@@ -8469,6 +8509,7 @@ void MainWindow::moveSelectedNotes(int deltaKey, std::int32_t deltaTicks) {
 }
 
 void MainWindow::deleteSelectedNotes() {
+  if (refuseSourceByteEdit()) return;
   if (roll_ != nullptr && roll_->selectedNotes().size() > 1) {
     auto notes = roll_->selectedNotes();
     std::vector<std::pair<int, std::size_t>> sortedNotes(notes.begin(), notes.end());
@@ -8489,6 +8530,7 @@ void MainWindow::deleteSelectedNotes() {
 }
 
 void MainWindow::deleteSelectedNote() {
+  if (refuseSourceByteEdit()) return;
   if (selectedEditTrack_ < 0) {
     statusBar()->showMessage(uiText("status.delete.nonote"));
     return;
@@ -8549,6 +8591,7 @@ void MainWindow::deleteSelectedNote() {
 }
 
 void MainWindow::insertNoteAtSelection() {
+  if (refuseSourceByteEdit()) return;
   if (selectedEditTrack_ < 0) {
     statusBar()->showMessage(uiText("status.insert.selectfirst"));
     return;
@@ -8580,6 +8623,7 @@ void MainWindow::insertNoteAtSelection() {
 }
 
 void MainWindow::transposeSelection(int semitones, bool wholeSong) {
+  if (refuseSourceByteEdit()) return;
   std::size_t moved = 0;
   // The sentence is chosen AFTER the edit, from the counts the edit returned, rather than formatted into a
   // buffer first. `status.transpose.song.one` is the singular form — the catalog's plural selection exists
@@ -27616,6 +27660,79 @@ std::vector<std::string> MainWindow::noteDragSelfTest() {
   std::snprintf(line, sizeof(line), "note drag: %zu notes in the layout", roll_->layoutNoteCount());
   out.push_back(line);
 
+  // SOURCE-BYTE DOCUMENTS: no AKAO note edit, and a source address is NOT an identity. A source-byte
+  // document's decoded model contains one event per LOOP PASS with the same source address; the pane draws
+  // the unrolled timeline, so the pass the user grabbed must resolve to the event at that pass's TICK. The
+  // correct result of a gesture on such a document is a REFUSAL with no model change - the AKAO byte
+  // primitives behind the note tools do not describe this driver's opcodes. The user's 2026-11-06 evening
+  // report was an ActRaiser drag where a DIFFERENT note appeared to move; the address above is the one
+  // measured there (4640: ticks 0/2304/4608/6912).
+  if (seq_.driver != akseq::codec::akao::SourceDriver::Akao) {
+    int track = -1;
+    std::size_t modelIndex = 0;
+    int pass = 0;
+    for (std::size_t t = 0; t < seq_.tracks.size() && track < 0; ++t) {
+      const auto& events = seq_.tracks[t].events;
+      for (std::size_t i = 1; i < events.size(); ++i) {
+        if (events[i].category != akseq::codec::akao::Category::Note || events[i].key < 0) continue;
+        int seen = 0;
+        for (std::size_t k = 0; k < i; ++k) {
+          if (events[k].offset == events[i].offset) ++seen;
+        }
+        if (seen == 0) continue;  // only a repeated pass exercises the identity
+        track = static_cast<int>(t);
+        modelIndex = i;
+        pass = seen + 1;
+        break;
+      }
+    }
+    if (track < 0) {
+      out.push_back("note drag: source document has no repeated-pass note to attempt - not measured");
+      return out;
+    }
+    const auto& modelEvents = seq_.tracks[static_cast<std::size_t>(track)].events;
+    const std::uint32_t offset = modelEvents[modelIndex].offset;
+    const std::int32_t tick = modelEvents[modelIndex].tick;
+    // The view's index for this pass: the expanded event carrying the same (address, tick).
+    std::size_t rollIndex = modelIndex;
+    std::int32_t rollTick = tick;
+    if (hasExpandedSeq_ && track < static_cast<int>(expandedSeq_.tracks.size())) {
+      const auto& expanded = expandedSeq_.tracks[static_cast<std::size_t>(track)].events;
+      for (std::size_t i = 0; i < expanded.size(); ++i) {
+        if (expanded[i].offset == offset && expanded[i].tick == tick) {
+          rollIndex = i;
+          rollTick = expanded[i].tick;
+          break;
+        }
+      }
+    }
+    const std::size_t resolved = resolveModelEventIndex(track, rollIndex);
+    std::snprintf(line, sizeof(line),
+                  "note drag: source-byte document (driver=%d), pass %d of address %u: resolves to %zu, "
+                  "expected %zu",
+                  static_cast<int>(seq_.driver), pass, offset, resolved, modelIndex);
+    out.push_back(line);
+    out.push_back(std::string("note drag: ") + (resolved == modelIndex ? "PASS" : "FAIL") +
+                  ": a repeated loop pass resolves to ITS OWN note, not to the first pass");
+
+    // The model is not edited by a refused gesture, so the tick snapshot is by model INDEX.
+    std::vector<std::int32_t> ticksBefore;
+    ticksBefore.reserve(modelEvents.size());
+    for (const auto& e : modelEvents) ticksBefore.push_back(e.tick);
+    const int committed = roll_->commitTimeDragForCheck(track, rollIndex, rollTick, rollTick + 48);
+    std::size_t changed = 0;
+    for (std::size_t i = 0; i < ticksBefore.size() && i < modelEvents.size(); ++i) {
+      if (modelEvents[i].tick != ticksBefore[i]) ++changed;
+    }
+    std::snprintf(line, sizeof(line),
+                  "note drag: source-byte document - gesture emitted=%d, track notes changed=%zu",
+                  committed, changed);
+    out.push_back(line);
+    out.push_back(std::string("note drag: ") + (committed == 1 && changed == 0 ? "PASS" : "FAIL") +
+                  ": an imported source document refuses the note edit and no note moves");
+    return out;
+  }
+
   // THE DELTA-STREAM INVARIANT. In AKAO a note/tie/rest byte carries its own timing: every event's tick is
   // the running sum of the timed deltas before it, so a tick written without its delta breaks the model
   // silently. Checked BEFORE the drag so a song that arrives inconsistent (an import) is reported rather
@@ -27655,33 +27772,52 @@ std::vector<std::string> MainWindow::noteDragSelfTest() {
     std::uint32_t offset = 0;
   } plan;
   std::string refusal;
-  for (std::size_t t = 0; t < seq_.tracks.size() && plan.track < 0; ++t) {
-    for (std::size_t i = 0; i < seq_.tracks[t].events.size() && plan.track < 0; ++i) {
-      const auto& event = seq_.tracks[t].events[i];
-      if (event.category != akseq::codec::akao::Category::Note) continue;
-      for (const std::int32_t wanted : {static_cast<std::int32_t>(48), static_cast<std::int32_t>(-48),
-                                        static_cast<std::int32_t>(24), static_cast<std::int32_t>(-24),
-                                        static_cast<std::int32_t>(12), static_cast<std::int32_t>(-12)}) {
-        akseq::codec::akao::Sequence probe = seq_;
-        const auto moved = akseq::edit::moveNoteStart(probe, t, i, event.tick + wanted);
-        if (moved.ok() && moved.value.movedTicks != 0) {
+  // `sign` is the direction to search for: +1 later (rightward), -1 earlier. A plan is accepted only when
+  // the primitive ACHIEVED that direction - the 2026-11-06 evening report was a rightward drag that
+  // landed somewhere else (or not at all), so the check must be about direction, not just "something
+  // moved".
+  const auto findPlan = [&](int sign) -> bool {
+    for (std::size_t t = 0; t < seq_.tracks.size(); ++t) {
+      for (std::size_t i = 0; i < seq_.tracks[t].events.size(); ++i) {
+        const auto& event = seq_.tracks[t].events[i];
+        if (event.category != akseq::codec::akao::Category::Note) continue;
+        for (const std::int32_t magnitude :
+             {static_cast<std::int32_t>(48), static_cast<std::int32_t>(24), static_cast<std::int32_t>(96),
+              static_cast<std::int32_t>(12), static_cast<std::int32_t>(192)}) {
+          const std::int32_t wanted = sign * magnitude;
+          akseq::codec::akao::Sequence probe = seq_;
+          const auto moved = akseq::edit::moveNoteStart(probe, t, i, event.tick + wanted);
+          if (!moved.ok()) {
+            if (refusal.empty()) refusal = moved.error.detail;
+            continue;
+          }
+          if (moved.value.movedTicks == 0) continue;
+          if ((moved.value.movedTicks > 0) != (wanted > 0)) continue;
           plan.track = static_cast<int>(t);
           plan.modelIndex = i;
           plan.tickBefore = event.tick;
           plan.delta = moved.value.movedTicks;
           plan.offset = event.offset;
-          break;
+          return true;
         }
-        if (!moved.ok() && refusal.empty()) refusal = moved.error.detail;
       }
     }
-  }
+    return false;
+  };
+  // THE REPORTED DIRECTION FIRST. The evening report is about a note being moved to a LATER position and
+  // not landing there; the core sweep used to admit only earlier moves. The check therefore searches for a
+  // legal LATER drag first and only falls back to an earlier one when the song's pairs admit no later move.
+  const bool laterDirection = findPlan(+1);
+  if (!laterDirection) (void)findPlan(-1);
   if (plan.track < 0) {
     out.push_back("note drag: no note in this song can be moved in time - " +
                   (refusal.empty() ? std::string("the delta table pairs no move for any note") : refusal));
     out.push_back("note drag: LIMITATION: nothing to drag");
     return out;
   }
+  out.push_back(laterDirection
+                    ? "note drag: a LATER (rightward) move exists on this song and is the one tested"
+                    : "note drag: this song's pairs admit no later move - testing the earlier direction");
 
   // THE VIEW'S COPY OF THE EVENT: the same BYTE OFFSET, its unrolled index and tick. A time move does not
   // move bytes, so the offset identifies the note before and after the drag.
@@ -27737,13 +27873,16 @@ std::vector<std::string> MainWindow::noteDragSelfTest() {
     }
   }
 
+  const bool movedLater = tickAfter > plan.tickBefore;
+  const bool directionKept = plan.delta != 0 && (movedLater == (plan.delta > 0));
   std::snprintf(line, sizeof(line),
-                "note drag: asked %d ticks; model tick %d -> %d, commits=%d, changed notes=%zu",
-                plan.delta, plan.tickBefore, tickAfter, committed, changedNotes);
+                "note drag: asked %d ticks; model tick %d -> %d (%s), commits=%d, changed notes=%zu",
+                plan.delta, plan.tickBefore, tickAfter, movedLater ? "later" : "earlier", committed,
+                changedNotes);
   out.push_back(line);
   out.push_back(std::string("note drag: ") +
-                (committed == 1 && tickAfter != plan.tickBefore ? "PASS" : "FAIL") +
-                ": the drag reached the shell and the model note moved");
+                (committed == 1 && directionKept ? "PASS" : "FAIL") +
+                ": the drag reached the shell, moved the note in the direction pushed, and the model followed");
   out.push_back(std::string("note drag: ") +
                 (changedNotes == 1 && missingNotes == 0 ? "PASS" : "FAIL") +
                 ": exactly the dragged note changed - every other note kept its tick");
