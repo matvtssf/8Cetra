@@ -373,4 +373,206 @@ SourceByteProjectionResult projectSourceByteSequence(const codec::akao::Sequence
   return result;
 }
 
+// ---------------------------------------------------------------------------
+// NES (FF1/FF2/FF3) — docs/158 Phase 1c
+// ---------------------------------------------------------------------------
+//
+// The NES model is the docs/40 landing: master ticks, canonical categories, per-channel tempo commands, and
+// loops as edge pairs whose closing event's `target` is the LoopStart's event index. Its bank is the AkaoBank
+// the NES route builds for the Player (the 2A03 voices transcoded to the PS1 ADPCM the bridge plays).
+NesProjectionResult projectNesSequence(const codec::akao::Sequence& sequence, const play::AkaoBank* bank,
+                                       const NesProjectionOptions& options) {
+  NesProjectionResult result;
+  HubScore& score = result.score;
+  score.provenance.sourceDriver = options.sourceDriver;
+  score.provenance.sourceName = options.sourceName;
+  score.provenance.sourceContainer = options.sourceContainer;
+  score.provenance.decodedAt = options.decodedAt;
+  score.provenance.nativeAnchor = options.nativeAnchor;
+
+  if (sequence.driver != SourceDriver::Nes) {
+    result.report.push_back("nes projection: REFUSED - the sequence is not a NES landing (driver id " +
+                            std::to_string(static_cast<int>(sequence.driver)) +
+                            "); use the adapter for that family");
+    return result;
+  }
+
+  score.timing.ticksPerQuarter = sequence.ppqn > 0 ? sequence.ppqn : 48;
+
+  // One loop edge pair as the landing states it. The hub has ONE loop; the hardware has one per channel, so
+  // the widest pair is projected and the rest are named (they are usually nested repeats or another channel's
+  // independent loop).
+  struct LoopCandidate {
+    std::int32_t startTick = 0;
+    std::int32_t endTick = 0;
+    HubLoopKind kind = HubLoopKind::Counted;
+    int executions = 1;
+  };
+  std::vector<LoopCandidate> loops;
+
+  int notes = 0;
+  int ties = 0;
+  int keylessPercussionSkipped = 0;
+  int tempoPoints = 0;
+  int tempoTableCommands = 0;
+  int levelEvents = 0;
+  int otherControlEvents = 0;
+  int pitchSlides = 0;
+  std::int32_t lengthTicks = 0;
+
+  for (std::size_t trackIndex = 0; trackIndex < sequence.tracks.size(); ++trackIndex) {
+    const Track& source = sequence.tracks[trackIndex];
+    HubTrack track;
+    track.id = static_cast<int>(trackIndex);
+    track.voiceKind = source.voiceKind == codec::akao::VoiceKind::Percussion ? "percussion" : "melodic";
+    track.endTick = source.endTick;
+    lengthTicks = std::max(lengthTicks, source.endTick);
+
+    // Where each LoopStart landed in THIS track: the closing edge's target is this event index.
+    std::vector<std::pair<std::size_t, std::int32_t>> loopStarts;
+    for (std::size_t eventIndex = 0; eventIndex < source.events.size(); ++eventIndex) {
+      const codec::akao::Event& event = source.events[eventIndex];
+      const std::string_view mnemonic = mnemonicOf(event);
+      lengthTicks = std::max(lengthTicks, event.tick + std::max(0, event.duration));
+
+      if (event.category == Category::Loop && mnemonic == "LoopStart") {
+        loopStarts.emplace_back(eventIndex, event.tick);
+        continue;
+      }
+      switch (event.category) {
+        case Category::Note: {
+          if (event.key < 0) {
+            // The FF3 kick's events have no pitch (the model says so); inventing one would be a fabrication.
+            ++keylessPercussionSkipped;
+            break;
+          }
+          HubNote note;
+          note.startTick = event.tick;
+          note.durationTicks = codec::akao::audibleTicksOfNote(source, eventIndex);
+          note.pitch = static_cast<double>(event.key);
+          note.velocity = 1.0;  // the 2A03 has no per-note velocity field; the hub default is stated
+          track.notes.push_back(note);
+          ++notes;
+          break;
+        }
+        case Category::Tie:
+          ++ties;
+          break;
+        case Category::Tempo:
+          if (mnemonic == "TempoBpm") {
+            const double bpm = static_cast<double>(event.operand);  // FF2/FF3 land the BPM itself
+            if (bpm > 0.0) {
+              score.timing.tempoMap.push_back(HubTempoPoint{event.tick, bpm});
+              ++tempoPoints;
+            }
+          } else if (mnemonic == "TempoTable") {
+            ++tempoTableCommands;
+          }
+          break;
+        case Category::Control:
+          if (mnemonic == "Volume") {
+            ++levelEvents;
+          } else if (mnemonic == "PitchSlide") {
+            ++pitchSlides;
+          } else {
+            ++otherControlEvents;
+          }
+          break;
+        case Category::Loop:
+        case Category::Jump: {
+          const bool counted = mnemonic == "LoopUntil";
+          const bool forever = mnemonic == "LoopForever";
+          if (!counted && !forever) break;
+          for (const std::pair<std::size_t, std::int32_t>& start : loopStarts) {
+            if (static_cast<std::size_t>(event.target) != start.first) continue;
+            LoopCandidate candidate;
+            candidate.startTick = start.second;
+            candidate.endTick = event.tick;
+            candidate.kind = counted ? HubLoopKind::Counted : HubLoopKind::Infinite;
+            candidate.executions = counted ? std::max(1, event.operand) : 1;
+            if (candidate.endTick >= candidate.startTick) loops.push_back(candidate);
+            break;
+          }
+          break;
+        }
+        default:
+          break;
+      }
+    }
+    score.tracks.push_back(std::move(track));
+  }
+
+  std::stable_sort(score.timing.tempoMap.begin(), score.timing.tempoMap.end(),
+                   [](const HubTempoPoint& a, const HubTempoPoint& b) { return a.tick < b.tick; });
+  score.timing.lengthTicks = lengthTicks;
+
+  // ---- the loop: the widest edge pair across the channels ------------------------------------------
+  if (!loops.empty()) {
+    std::stable_sort(loops.begin(), loops.end(), [](const LoopCandidate& a, const LoopCandidate& b) {
+      return (a.endTick - a.startTick) > (b.endTick - b.startTick);
+    });
+    const LoopCandidate& widest = loops.front();
+    score.timing.loop.kind = widest.kind;
+    score.timing.loop.startTick = widest.startTick;
+    score.timing.loop.endTick = widest.endTick;
+    score.timing.loop.executions = widest.kind == HubLoopKind::Counted ? widest.executions : 1;
+  }
+
+  // ---- the bank ------------------------------------------------------------------------------------
+  std::size_t projected = 0;
+  projectBank(bank, SourceDriver::Nes, &score, &result.report, &projected);
+
+  // ---- the report ----------------------------------------------------------------------------------
+  result.report.push_back("nes projection: " + std::to_string(score.tracks.size()) + " track(s), " +
+                          std::to_string(notes) + " note(s), " + std::to_string(tempoPoints) +
+                          " tempo point(s)");
+  if (ties > 0) {
+    result.report.push_back("nes projection: " + std::to_string(ties) +
+                            " tie(s) are folded into the preceding note's audible length");
+  }
+  result.report.push_back("nes projection: the 2A03 has no per-note velocity; every note carries the hub "
+                          "default 1.0");
+  if (!loops.empty()) {
+    result.report.push_back("nes projection: loop projected from the widest edge pair: " +
+                            std::to_string(score.timing.loop.startTick) + ".." +
+                            std::to_string(score.timing.loop.endTick) + " (" +
+                            (score.timing.loop.kind == HubLoopKind::Infinite ? "infinite" : "counted") + ")");
+    if (loops.size() > 1) {
+      result.report.push_back("nes projection: " + std::to_string(loops.size() - 1) +
+                              " other loop edge pair(s) are NOT projected - the hub has one loop and the "
+                              "hardware has one per channel (nested repeats/another channel's loop), named "
+                              "rather than merged");
+    }
+  } else {
+    result.report.push_back("nes projection: no loop edge pair in the landed model; hub loop is None");
+  }
+  result.report.push_back("nes projection: the NES family has no S-DSP echo; echo is null");
+  if (projected > 0) {
+    result.report.push_back("nes projection: " + std::to_string(projected) +
+                            " bank articulation(s) projected as instruments/samples; the NES route's bank is "
+                            "the 2A03 voices transcoded to the PS1 ADPCM the Player plays (psx_adpcm / 44.1 "
+                            "kHz), with encodedBytes the recorded source size (0 = unknown)");
+  }
+  if (keylessPercussionSkipped > 0) {
+    result.report.push_back("nes projection: " + std::to_string(keylessPercussionSkipped) +
+                            " key-less percussion note(s) are not projected as pitches; the model gives them "
+                            "no pitch (the FF3 kick is synthesised), so none was invented");
+  }
+  if (tempoTableCommands > 0) {
+    result.report.push_back("nes projection: NOT projected in this increment: " +
+                            std::to_string(tempoTableCommands) +
+                            " FF1 TempoTable command(s) (the per-engine length-table law is not expressed in "
+                            "hub BPM units yet)");
+  }
+  if (levelEvents > 0 || otherControlEvents > 0 || pitchSlides > 0) {
+    result.report.push_back(
+        "nes projection: NOT projected in this increment (named rather than silently dropped): " +
+        std::to_string(levelEvents) + " volume/envelope level event(s), " +
+        std::to_string(otherControlEvents) + " other control event(s), " + std::to_string(pitchSlides) +
+        " pitch-slide event(s); the hub has no 2A03 level/duty lane and the landed slide is relative to its "
+        "note");
+  }
+  return result;
+}
+
 }  // namespace akseq::hub

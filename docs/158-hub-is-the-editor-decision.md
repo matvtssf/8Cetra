@@ -105,6 +105,14 @@ family law; control breakpoints equal the lane reader's values; echo fields equa
 schema round-trips; `planHubScore` + `auditFidelityLedger` complete for a real target and for an unknown one;
 every existing native/gate test unchanged. NES lands as the third adapter once these two are green.
 
+*Status 2026-11-07 (same round):* **Phase 1 landed.** `hub/source_byte_projection` covers N-SPC and Suzuki
+(ctest `source_byte_projection`, 50 checks) and NES (`projectNesSequence`, same ctest: FF2/FF3 `TempoBpm` as
+BPM, the widest `LoopStart`/`LoopUntil`/`LoopForever` edge pair as the hub loop with the other pairs named,
+key-less percussion notes counted not invented, the 2A03 level/duty lanes named as unprojected). `.8CT` `HUB0`
+regeneration dispatches those families too (ctest `hub_chunk`, 38 checks: N-SPC/Suzuki/NES payloads,
+deterministic regeneration, no invented loop). NES per-engine gaps are named in its report (FF1
+`TempoTable`, the level/envelope lane, pitch slides).
+
 **Phase 2 — the hub is the live document (one family, end to end, first).**
 Load source → project → the session's edit document is the `HubScore`; the piano roll and the effect rack edit
 hub state; the native anchor is retained for same-driver export; the first bake output is hub → that family's
@@ -146,15 +154,26 @@ regeneration from hub, not native), cross-target bakes for every writer family, 
 ## 158.6 RESUME (for the next round)
 
 Written 2026-11-07 ~05:10 by `deepseek-flash:lead` while the 03:30 scheduled work session was running.
+**Updated after Phase 1 landed:** all three source-byte adapters and the HUB0 dispatch are in (this round's
+commits; ctest `source_byte_projection` 50 checks, `hub_chunk` 38 checks, full suite green, 17/17 selftests,
+ui-strings en+ja).
 
 - Phase 1 files: `core/include/akseq/hub/source_byte_projection.h`,
-  `core/src/hub/source_byte_projection.cpp`, `tests/source_byte_projection.cpp`, wired into
-  `core/CMakeLists.txt` and `tests/CMakeLists.txt`.
-- Next in order: (a) N-SPC + Suzuki adapter tests green and committed; (b) NES adapter (its model is the
-  `codec::nes::nes_hub` landing: master ticks, per-track tempo, loop edges as `Category::Loop`/`Jump`, NES bank
-  rows) with its own ctest; (c) Phase 2 design note + first seam (N-SPC document edits a hub score).
-- Native-path rule for every increment: full ctest (all `gate_`), `--selftest-*` 17/17, `--ui-strings` en+ja,
-  zero `ui/` warnings, screenshots for visuals; commit and push with the evidence in the message body.
+  `core/src/hub/source_byte_projection.cpp`, `core/src/hub/project_hub.cpp` (dispatch),
+  `tests/source_byte_projection.cpp`, `tests/hub_chunk.cpp`, wired into `core/CMakeLists.txt` and
+  `tests/CMakeLists.txt`.
+- **Next: Phase 2, first seam (the hub is the live document for one family).** Written design first, then the
+  smallest end-to-end change: an N-SPC document loads -> projects -> the piano roll/effect rack edit hub state
+  (note move/time edit and one effect toggle through the shell handlers), with the native anchor retained and
+  a hub -> same-target bake path (or, until that bake exists, the documented fallback from docs/120 §120.4.3:
+  the native stream is marked stale and the hub is authoritative for the session; the export path must not
+  claim byte-exactness it does not have). The `status.edit.sourceonly` guards are removed only when that seam
+  is verified.
+- Phase 2's hard part is the hub -> native target bake (docs/156 H3c/H3d): the planner decides, the writer
+  steps do not exist yet. Do not fake them; land the seam with the bake named as the next increment.
+- Keep the native-path rule for every increment: full ctest (all `gate_`), `--selftest-*` 17/17,
+  `--ui-strings` en+ja, zero `ui/` warnings, screenshots for visuals; commit and push with the evidence in the
+  message body.
 
 ## 158.7 References
 

@@ -253,6 +253,50 @@ int main() {
     }
   }
 
+  std::printf("== hub chunk: the NES family regenerates through its adapter too ==\n");
+  {
+    akseq::project::Project nes = makeNinSpcProject();
+    nes.sequence.driver = akseq::codec::akao::SourceDriver::Nes;
+    nes.sourceDriver = "ff2";
+    auto& events = nes.sequence.tracks[0].events;
+    for (auto& event : events) {
+      if (event.category == akseq::codec::akao::Category::Tempo && event.mnemonic != nullptr &&
+          std::string(event.mnemonic) == "Tempo") {
+        event.mnemonic = "TempoBpm";
+        event.operand = 120;  // FF2/FF3 land the BPM itself
+      }
+    }
+    akseq::codec::akao::Event start;
+    start.category = akseq::codec::akao::Category::Loop;
+    start.mnemonic = "LoopStart";
+    start.tick = 0;
+    events.insert(events.begin(), start);
+    akseq::codec::akao::Event close;
+    close.category = akseq::codec::akao::Category::Loop;
+    close.mnemonic = "LoopUntil";
+    close.tick = 48;
+    close.operand = 2;
+    close.target = 0;  // the LoopStart's event index (it was inserted at the front)
+    events.push_back(close);
+
+    const HubRegeneration regeneration = regenerateProjectHub(nes);
+    check(regeneration.ok, "nes: regeneration succeeds: " + regeneration.reason);
+    if (regeneration.ok) {
+      const auto decoded = hubScoreFromJson(regeneration.json);
+      check(decoded.has_value(), "nes: the payload parses through the hub reader");
+      if (decoded.has_value()) {
+        check(decoded->timing.tempoMap.size() == 1 &&
+                  std::abs(decoded->timing.tempoMap[0].bpm - 120.0) < 1e-9,
+              "nes: the TempoBpm command is in the payload as BPM");
+        check(decoded->timing.loop.kind == HubLoopKind::Counted &&
+                  decoded->timing.loop.startTick == 0 && decoded->timing.loop.endTick == 48 &&
+                  decoded->timing.loop.executions == 2,
+              "nes: the edge pair becomes the payload's counted loop");
+        check(!decoded->echo.has_value(), "nes: no echo state is invented for the 2A03");
+      }
+    }
+  }
+
   std::printf("== hub chunk: refusals are named ==\n");
   {
     const akseq::project::Project midi = makeProject("midi");

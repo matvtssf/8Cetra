@@ -166,6 +166,54 @@ Sequence makeSuzukiSequence() {
   return sequence;
 }
 
+Sequence makeNesSequence(bool infiniteLoop) {
+  Sequence sequence;
+  sequence.ppqn = 48;
+  sequence.driver = SourceDriver::Nes;
+  Track track;
+  track.endTick = 96;
+  {
+    Event tempo = makeEvent(Category::Tempo, 0, "TempoBpm");
+    tempo.opcode = 0xE0;
+    tempo.operandBytes = 2;
+    tempo.operand = 120;  // FF2/FF3 land the BPM itself
+    track.events.push_back(tempo);  // index 0
+
+    Event start = makeEvent(Category::Loop, 0, "LoopStart");
+    track.events.push_back(start);  // index 1
+
+    Event note1 = makeEvent(Category::Note, 0, "Note");
+    note1.opcode = 0x80;
+    note1.key = 60;
+    note1.duration = 24;
+    note1.deltaTime = 24;
+    track.events.push_back(note1);  // index 2
+
+    Event note2 = makeEvent(Category::Note, 24, "Note");
+    note2.key = 64;
+    note2.duration = 24;
+    note2.deltaTime = 24;
+    track.events.push_back(note2);  // index 3
+
+    Event close = makeEvent(infiniteLoop ? Category::Jump : Category::Loop, 48,
+                            infiniteLoop ? "LoopForever" : "LoopUntil");
+    close.target = 1;  // the LoopStart's event index
+    close.operand = infiniteLoop ? 0 : 3;
+    track.events.push_back(close);  // index 4
+
+    track.events.push_back(makeControl(0, "Volume", 0xE0, 15));  // a level event: named, not projected
+
+    Event kick = makeEvent(Category::Note, 72, "Note");  // the FF3 kick has no pitch in the model
+    kick.opcode = 0x80;
+    kick.key = -1;
+    kick.duration = 8;
+    track.events.push_back(kick);
+  }
+  sequence.tracks = {track};
+  sequence.noteCount = 3;
+  return sequence;
+}
+
 akseq::play::AkaoBank makeBank() {
   akseq::play::AkaoBank bank;
   bank.spuDest = 0x2000;
@@ -338,6 +386,43 @@ int main() {
   check(refused.score.tracks.empty() &&
             reportText(refused.report).find("REFUSED") != std::string::npos,
         "refusal: an AKAO document is not silently projected by the source-byte adapter");
+
+  std::printf("== nes projection: timing, notes, loop edges, named gaps ==\n");
+  const Sequence nes = makeNesSequence(false);
+  NesProjectionOptions nesOptions;
+  nesOptions.sourceDriver = "ff2";
+  nesOptions.sourceName = "nes fixture song";
+  const NesProjectionResult nesProjection = projectNesSequence(nes, &bank, nesOptions);
+  const HubScore& nesScore = nesProjection.score;
+  check(nesScore.timing.tempoMap.size() == 1 &&
+            std::abs(nesScore.timing.tempoMap[0].bpm - 120.0) < 1e-9,
+        "nes: the TempoBpm command is carried as BPM");
+  check(nesScore.tracks.size() == 1 && nesScore.tracks[0].notes.size() == 2,
+        "nes: the pitched notes are projected and the key-less kick is not given an invented pitch");
+  check(nesScore.tracks[0].notes[0].startTick == 0 &&
+            std::abs(nesScore.tracks[0].notes[0].pitch - 60.0) < 1e-9,
+        "nes: the first note's tick and key are carried");
+  check(nesScore.timing.loop.kind == HubLoopKind::Counted &&
+            nesScore.timing.loop.startTick == 0 && nesScore.timing.loop.endTick == 48 &&
+            nesScore.timing.loop.executions == 3,
+        "nes: the LoopStart/LoopUntil edge pair becomes the hub's counted loop");
+  check(!nesScore.echo.has_value(), "nes: the family has no S-DSP echo, so echo is null");
+  check(nesScore.instruments.size() == 2 && nesScore.instruments[0].id == "nes:art:0",
+        "nes: the transcoded bank identities are namespaced 'nes:'");
+  const std::string nesReport = reportText(nesProjection.report);
+  check(nesReport.find("nes projection") != std::string::npos &&
+            nesReport.find("no per-note velocity") != std::string::npos,
+        "nes: the report names the family and the stated velocity default");
+  check(nesReport.find("key-less percussion note") != std::string::npos &&
+            nesReport.find("NOT projected") != std::string::npos,
+        "nes: the key-less percussion note and the unprojected level lane are named");
+  const Sequence nesInfinite = makeNesSequence(true);
+  const NesProjectionResult infinite = projectNesSequence(nesInfinite, &bank, nesOptions);
+  check(infinite.score.timing.loop.kind == HubLoopKind::Infinite,
+        "nes: a LoopForever edge pair becomes the hub's infinite loop");
+  const NesProjectionResult wrong = projectNesSequence(ninSpc, &bank, nesOptions);
+  check(wrong.score.tracks.empty() && reportText(wrong.report).find("REFUSED") != std::string::npos,
+        "nes: a non-NES sequence is refused by name");
 
   std::printf("source-byte projection: %d check(s), %d failure(s)\n", g_checks, g_failures);
   return g_failures == 0 ? 0 : 1;

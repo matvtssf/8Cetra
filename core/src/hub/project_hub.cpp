@@ -56,6 +56,15 @@ HubRegeneration regenerateProjectHub(const project::Project& project) {
     options.nativeAnchor = project.nativeAnchor;
     const SourceByteProjectionResult projection = projectSourceByteSequence(project.sequence, bank, options);
     json = hubScoreToJson(projection.score);
+  } else if (sourceKind == codec::akao::SourceDriver::Nes) {
+    NesProjectionOptions options;
+    options.sourceDriver = project.sourceDriver;
+    options.sourceName = project.sourceName;
+    options.sourceContainer = project.sourceContainer;
+    options.decodedAt.clear();
+    options.nativeAnchor = project.nativeAnchor;
+    const NesProjectionResult projection = projectNesSequence(project.sequence, bank, options);
+    json = hubScoreToJson(projection.score);
   } else if (isPsxSource(project.sourceDriver)) {
     PsxProjectionOptions options;
     options.sourceDriver = project.sourceDriver;

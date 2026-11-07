@@ -78,6 +78,41 @@ struct SourceByteProjectionResult {
     const codec::akao::Sequence& sequence, const play::AkaoBank* bank,
     const SourceByteProjectionOptions& options = {});
 
+// ---------------------------------------------------------------------------
+// NES (FF1/FF2/FF3) — the third source-byte family (docs/158 Phase 1c)
+// ---------------------------------------------------------------------------
+//
+// The NES model is the docs/40 landing into the same `Sequence` shape: master ticks (two per NES frame),
+// canonical categories, the source's own bytes in `opcode`/`raw`, per-channel tempo commands, and loops as
+// edge pairs (`Category::Loop` `LoopStart` closed by `LoopUntil`, or `Category::Jump` `LoopForever` whose
+// `target` is the `LoopStart`'s event index). Its bank is the `play::AkaoBank` the NES route builds for the
+// AKAO player (the 2A03 voices transcoded to the PS1 ADPCM the bridge plays).
+//
+// WHAT THIS PROJECTS: timing, notes (key-less percussion events are counted and named, not given an invented
+// pitch), the FF2/FF3 tempo commands (they carry BPM directly), the widest loop pair across the channels
+// (with the other pairs named - the hub has one loop, the hardware has one per channel), the bank identities
+// and the stated velocity default. NOT projected in this increment, counted and named: FF1's `TempoTable`
+// (its per-engine length-table law is not expressed in hub units yet), the FF1/FF2/FF3 volume/envelope
+// `Volume` events (their level law is per engine and the hub has no 2A03 level lane), the pulse duty / noise
+// period flags, and the driver's pitch slides (`PitchSlide` control events; the hub's slide lane wants an
+// absolute end pitch, which the landed event carries only relative to its note).
+struct NesProjectionOptions {
+  std::string sourceDriver;     // provenance id from the route ("ff1", "ff2", "ff3", ...)
+  std::string sourceName;
+  std::string sourceContainer;
+  std::string decodedAt;        // ISO-8601, caller-supplied so the projection stays deterministic
+  bool nativeAnchor = true;
+};
+
+struct NesProjectionResult {
+  HubScore score;
+  std::vector<std::string> report;
+};
+
+[[nodiscard]] NesProjectionResult projectNesSequence(const codec::akao::Sequence& sequence,
+                                                     const play::AkaoBank* bank,
+                                                     const NesProjectionOptions& options = {});
+
 }  // namespace akseq::hub
 
 #endif  // AKSEQ_HUB_SOURCE_BYTE_PROJECTION_H
