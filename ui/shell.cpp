@@ -41,6 +41,7 @@
 #include "akseq/edit/tempo_range.h"
 #include "akseq/edit/loop_regions.h"
 #include "akseq/edit/song_edit.h"
+#include "akseq/edit/source_effects.h"
 #include "akseq/edit/source_notes.h"
 #include "akseq/loc/loc.h"
 #include "akseq/update/http_client.h"   // --shot-dialog update reads --update-source through the shipped client
@@ -5985,11 +5986,21 @@ void MainWindow::addEffectToTrack(int track, akseq::edit::EffectKind kind) {
   if (track < 0 || track >= static_cast<int>(seq_.tracks.size())) return;
   const QString effectName = effectDisplayName(kind, effectNameFamily());
 
-  // THE DOCUMENT'S BYTES ARE ITS SOURCE DRIVER'S. An N-SPC snapshot's opcodes are not AKAO's (0xC6 is a
-  // tie there, not PitchModOn), so writing an AKAO event into it would change the song into something
-  // else; the page's own insert gestures already refuse for the same reason.
-  if (seq_.driver == akseq::codec::akao::SourceDriver::NinSnes) {
-    statusBar()->showMessage(uiText("effect.add.sourceOnly"));
+  // SOURCE-BYTE DOCUMENTS ARE EDITABLE IN THEIR OWN DIALECT (docs/158 §158.8; the owner: imported music is
+  // always editable as the output music, and editing it is not changing the source). The add lands in the
+  // decoded model - the editable output document - and the same-driver writer re-encodes from it.
+  if (seq_.driver != akseq::codec::akao::SourceDriver::Akao) {
+    const std::int32_t at =
+        selectedEditTrack_ == track &&
+                selectedEditIndex_ < seq_.tracks[static_cast<std::size_t>(track)].events.size()
+            ? seq_.tracks[static_cast<std::size_t>(track)].events[selectedEditIndex_].tick
+            : 0;
+    auto result = akseq::edit::addSourceEffect(seq_, static_cast<std::size_t>(track), kind, at);
+    if (!result.ok()) {
+      statusBar()->showMessage(uiText("status.nodeedit.refused", {{"detail", result.detail}}));
+      return;
+    }
+    applyModelChange(uiText("effect.add.dialog.confirm").toStdString().c_str());
     return;
   }
 
@@ -6047,10 +6058,22 @@ void MainWindow::deleteEffectFromTrack(int track, akseq::edit::EffectKind kind) 
   if (track < 0 || track >= static_cast<int>(seq_.tracks.size())) return;
   const QString effectName = effectDisplayName(kind, effectNameFamily());
 
-  // An N-SPC document's bytes are its source driver's own language; AKAO opcode numbers do not mean the
-  // same thing there, so this path refuses rather than deleting bytes that merely collide.
-  if (seq_.driver == akseq::codec::akao::SourceDriver::NinSnes) {
-    statusBar()->showMessage(uiText("effect.delete.sourceOnly"));
+  // SOURCE-BYTE DOCUMENTS: the tab is deleted in the DIALECT's own vocabulary (docs/158 §158.8). Velocity
+  // stays the editor's side table, exactly as the AKAO branch below treats it.
+  if (seq_.driver != akseq::codec::akao::SourceDriver::Akao) {
+    if (kind == akseq::edit::EffectKind::Velocity) {
+      if (velocities_ != nullptr) {
+        velocities_->clearTrack(static_cast<std::uint8_t>(track));
+        applyModelChange(uiText("effect.delete.confirm.action").toStdString().c_str());
+      }
+      return;
+    }
+    auto result = akseq::edit::deleteSourceEffect(seq_, static_cast<std::size_t>(track), kind);
+    if (!result.ok()) {
+      statusBar()->showMessage(uiText("status.nodeedit.refused", {{"detail", result.detail}}));
+      return;
+    }
+    applyModelChange(uiText("effect.delete.confirm.action").toStdString().c_str());
     return;
   }
 

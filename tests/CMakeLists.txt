@@ -153,6 +153,13 @@ add_executable(source_notes source_notes.cpp)
 target_link_libraries(source_notes PRIVATE akseq_core)
 target_compile_options(source_notes PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
 add_test(NAME source_notes COMMAND source_notes)
+# EFFECT-TAB EDITING FOR SOURCE-BYTE DOCUMENTS (docs/158 §158.8). Fixture-free: delete removes the dialect's
+# own commands (and clears the EON route for reverb); add inserts the documented opcode or clones the song's own
+# measured command, and refuses a family the song never used instead of fabricating operands.
+add_executable(source_effects source_effects.cpp)
+target_link_libraries(source_effects PRIVATE akseq_core)
+target_compile_options(source_effects PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
+add_test(NAME source_effects COMMAND source_effects)
 
 # Arrangement layout for the two-pane editor. No fixtures: it is pure geometry over a
 # Sequence, so it must be provable without a song file.

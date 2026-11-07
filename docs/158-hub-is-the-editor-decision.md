@@ -208,7 +208,9 @@ ActRaiser later loop pass (address 4660) binds to its own model note 366, a Supe
 to note 28; dragging each through the view moved that note by the requested 48 ticks, exactly one model note
 changed, and the duration was preserved (`--selftest-ui` on both ROMs, note-drag lines PASS).
 
-Remaining source-of-source refusals: the effect rack's add/delete on source-byte documents still carries its own
-message (`effect.add.sourceOnly` / `effect.delete.sourceOnly`); that is the next increment (delete is a
-command-family removal + the EON routing bake; add needs the dialect's command table and is being wired after
-this record lands).
+The effect rack's own source-only messages (`effect.add.sourceOnly` / `effect.delete.sourceOnly`) are retired in
+the same round: `core/include/akseq/edit/source_effects.h` deletes a tab by removing the dialect commands that
+created it (clearing the EON route and rewriting the stream's EchoOn operand for the reverb tab) and adds one in
+the dialect's own vocabulary - documented opcodes for volume/pan/echo, a CLONE of the song's own measured command
+for vibrato/tremolo/pitch (a family the song never used is refused by name rather than fabricated). Both locales'
+sentences are deleted with it. Verified by ctest `source_effects` (17 checks).
