@@ -212,6 +212,7 @@ SuzukiTargetSong suzukiToAkao(const Sequence& landed, const SuzukiTargetOptions&
     std::size_t tempoInvalid = 0;
     std::size_t slurTies = 0;
     std::size_t echoCfg = 0;
+    std::size_t slides = 0;
 
     for (std::size_t t = 0; t < landed.tracks.size(); ++t) {
         Build build;
@@ -225,6 +226,7 @@ SuzukiTargetSong suzukiToAkao(const Sequence& landed, const SuzukiTargetOptions&
         // rate the gate time scales by, the slur mode, and the pan-LFO operands for restart.
         int instVolume = -1;
         int durationRate = 0;   // $DD: 0 = the full length sounds (the driver's own reading)
+        int slidePrevLength = -1;  // $F6: the length operand of the pending slide-from-previous-key
         bool slur = false;
         int panLfoRate = 0;
         int panLfoDepth = 0;
@@ -311,6 +313,22 @@ SuzukiTargetSong suzukiToAkao(const Sequence& landed, const SuzukiTargetOptions&
                         } else {
                             build.pushNote(e.key, e.deltaTime, gateSounded(e.duration),
                                            &gateGaps);
+                        }
+                        // THE $F6 SLIDE (the note path $0E15): the note STARTS at the previous
+                        // key and ramps to its own key over the $F6 operand's ticks. The
+                        // model's 0xA4 is an OFFSET FROM THE NOTE'S OWN KEY cleared at note-on,
+                        // so a negative semitone operand of (previous - own) starts the ramp at
+                        // the previous key and lands on the true one — the driver's trajectory.
+                        if (slidePrevLength >= 0) {
+                            if (build.lastNoteKey >= 0 && build.lastNoteKey != e.key) {
+                                const int delta = build.lastNoteKey - e.key;
+                                build.pushRaw(0xA4, Category::Control, "PitchSlide",
+                                              {static_cast<std::uint8_t>(slidePrevLength & 0xff),
+                                               static_cast<std::uint8_t>(static_cast<std::int8_t>(
+                                                   std::clamp(delta, -128, 127)))});
+                                ++slides;
+                            }
+                            slidePrevLength = -1;
                         }
                     }
                     build.lastNoteKey = e.key;
@@ -449,6 +467,13 @@ SuzukiTargetSong suzukiToAkao(const Sequence& landed, const SuzukiTargetOptions&
                                 const std::uint8_t sl = (e.raw[0] >> 5) & 0x07;
                                 build.pushRaw(0xAF, Category::Control, "AdsrSustainLevel",
                                               {static_cast<std::uint8_t>(sl * 2 + 1)});
+                                // THE OPERAND IS ORed INTO ADSR2 UNDER MASK $E0, which also
+                                // CLEARS the sustain rate (SMRPG $128C: AND #$E0 first). A
+                                // level-only write left the row's sustain rate running, so
+                                // sustained passages decayed while the driver held them —
+                                // the wandering loudness the Sword Descends A/B measured.
+                                build.pushRaw(0xB1, Category::Control, "AdsrSustainRate",
+                                              {kFf5SustainRateToFf7[0]});
                             } else {
                                 spcVolume = e.raw[0] & 0x7f;
                                 build.pushRaw(0xA3, Category::Control, "Volume",
@@ -552,6 +577,15 @@ SuzukiTargetSong suzukiToAkao(const Sequence& landed, const SuzukiTargetOptions&
                             break;
                         case 0xdd:  // MEASURED ($0EB9): the gate-time rate — 0 = full length
                             durationRate = e.raw[0];
+                            break;
+                        case 0xf6:  // SMR SlidePrev: arm the slide; it runs on the next note
+                            slidePrevLength = e.raw[0];
+                            break;
+                        case 0xe5:  // MEASURED ($12FB): a linear pitch slide of raw[1] signed
+                                    // semitones over raw[0] ticks, applied to the SOUNDING
+                                    // voice from this tick — the model's own 0xA4 shape.
+                            build.pushRaw(0xA4, Category::Control, "PitchSlide",
+                                          {e.raw[0], e.raw[1]});
                             break;
                         case 0xfc:  // SMR EchoConfig (MEASURED $14F0): EDL, EFB, EVOL source —
                                     // the song reconfigures the S-DSP echo mid-stream
@@ -725,6 +759,12 @@ SuzukiTargetSong suzukiToAkao(const Sequence& landed, const SuzukiTargetOptions&
             std::to_string(slurTies) +
             " slur note(s) at the previous key landed as ties (the driver's legato); slur notes "
             "at a new key still re-attack");
+    }
+    if (slides > 0) {
+        result.tally.push_back(
+            std::to_string(slides) +
+            " $F6 slide(s) from the previous key landed as the model's 0xA4 (the note starts at "
+            "the previous key and ramps to its own)");
     }
     if (echoCfg > 0) {
         result.tally.push_back(

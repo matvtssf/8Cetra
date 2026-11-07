@@ -623,6 +623,16 @@ target_compile_definitions(suzuki_render_probe PRIVATE
 add_test(NAME suzuki_render_probe COMMAND suzuki_render_probe ${CMAKE_BINARY_DIR}/render_out)
 set_tests_properties(suzuki_render_probe PROPERTIES SKIP_RETURN_CODE 3)
 
+# THE SUZUKI->IT SAMPLE CENSUS: the user's "only one sample outputting" — exports the same
+# song from the BRIDGED model and the LANDED model and reports the sample count of each.
+add_executable(suzuki_it_probe suzuki_it_probe.cpp)
+target_link_libraries(suzuki_it_probe PRIVATE akseq_core)
+target_compile_options(suzuki_it_probe PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
+target_compile_definitions(suzuki_it_probe PRIVATE
+  "AKSEQ_SMRPG_DIR=\"${CMAKE_SOURCE_DIR}/SMRPGSNES\"")
+add_test(NAME suzuki_it_probe COMMAND suzuki_it_probe)
+set_tests_properties(suzuki_it_probe PROPERTIES SKIP_RETURN_CODE 3)
+
 # THE FF5 INSTRUMENT / SAMPLE BANK. Answers the question the mapping modal rests on — how a `$EA`
 # program number reaches a sample — and pins the three corrections this project made to its own
 # reading of the FF5 bank: the directory's second field is a LOOP ADDRESS and not a length, the

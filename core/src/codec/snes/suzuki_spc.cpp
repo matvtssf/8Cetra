@@ -1114,16 +1114,20 @@ base::Result<SuzukiSong> decodeSuzukiSpc(std::span<const std::uint8_t> spc,
         }
     }
 
-    // The snapshot's DSP echo state, as every SNES import carries it.
+    // The snapshot's DSP echo state, as every SNES import carries it — THE N-SPC READER'S
+    // REGISTER LAW (ninspc_spc.cpp:1528-1535). This block used to read ESA ($6D) as the delay,
+    // $6E as the feedback and ENDX ($7C) as the volume, with the enable flag inverted — none
+    // of those registers is the echo's (EDL is $7D, EFB $0D, EVOL $2C, FLG bit 5 is
+    // echo-write-DISABLE) — which is the "echo isn't playing back" defect whole.
     seq.snesEcho.present = true;
-    seq.snesEcho.delay = dsp[0x6d] & 0x0f;
-    seq.snesEcho.feedback = dsp[0x6e] & 0x7f;
-    seq.snesEcho.volume = dsp[0x7c] & 0x7f;
+    seq.snesEcho.delay = dsp[0x7d] & 0x0f;           // EDL, low nibble
+    seq.snesEcho.feedback = dsp[0x0d];               // EFB (signed byte kept raw)
+    seq.snesEcho.volume = dsp[0x2c];                 // EVOL L (signed byte kept raw)
     for (int i = 0; i < 8; ++i) {
         seq.snesEcho.fir[static_cast<std::size_t>(i)] = dsp[0x0f + 0x10 * i];
     }
     seq.snesEcho.routingMask = dsp[0x4d];
-    seq.snesEcho.enabled = (dsp[0x6c] & 0x20) != 0;
+    seq.snesEcho.enabled = (dsp[0x6c] & 0x20) == 0;  // FLG bit 5 = echo write DISABLE
     seq.snesEcho.source = std::string(suzukiVersionName(probe.version)) +
                           " snapshot DSP registers";
     // The loader's own DIR page (the pattern operand) against the live register — a mismatch is

@@ -7273,7 +7273,14 @@ bool MainWindow::exportItModule(const QString& outPath, QString* error) {
     return false;
   }
   akseq::driver::OutputRequest request;
-  request.sequence = &seq_;
+  // THE BRIDGED MODEL, NOT THE RAW LANDED ONE. This route passed `seq_` directly: a bridged
+  // source (N-SPC/Suzuki) landed with its own bytes and no `0xA1` program events, so the
+  // writer's used-articulation pre-pass resolved EVERY note to program 0 and the module baked
+  // exactly ONE sample — the user's "when converting it to Impulse Tracker, there's only one
+  // sample outputting" (measured: SMRPG 101 bakes 16 samples from the bridged model, 1 from
+  // this route's landed one). `exportSequence()` is the same read every other export route
+  // takes — the 2026-11-05 PSF-route fix, which never reached this path.
+  request.sequence = &exportSequence();
   request.bank = playback_.sharedBank().get();
   request.velocities = noteVelocities();
   request.instrumentModel = importedInstrumentModel_.get();
@@ -26429,13 +26436,22 @@ void MainWindow::onReverbPresetChange() {
   // would carry a preset that never sounds. Refuse here, where the output driver is known; playback is
   // gated separately in the Player (PlayerOptions::reverbSupported) so a model saved with injected sends
   // from before this gate also stays dry.
-  if (!akseq::driver::driverSupportsReverb(driverId_)) {
+  //
+  // THE GATE FOLLOWS THE OUTPUT DRIVER (the user's 2026-11-07 report, the Song Info round's same law):
+  // the preset this dialog writes is read back by the machine that is SOUNDING the session, and that is
+  // the driver in force, not the song's source. It used to read `driverId_` — provenance — so the
+  // template set on offer followed where the file came from.
+  if (!akseq::driver::driverSupportsReverb(currentDriverId_)) {
     statusBar()->showMessage(
         uiText("status.reverb.unsupported", {{"effect", effectName().toStdString()}}), 8000);
     return;
   }
+  // THE DIALOG'S DRIVER IS THE OUTPUT ONE TOO: the FFX note and the SPU2 room parameters belong to the
+  // machine making the sound (the Player keys its SPU2 use on the playback target, not the source).
+  // The FF4 derivation note stays SOURCE-keyed — it describes where the preset was derived from, which
+  // is a fact about the file, not the session.
   ReverbDialog dialog(theme_, effectName(), static_cast<int>(seq_.reverbType), driverId_ == "ff4", 0.0,
-                      QString::fromStdString(driverId_), this);
+                      QString::fromStdString(currentDriverId_), this);
   lastReverbSummary_ = dialog.summary();
   // A CANCEL IS A REAL ANSWER and changes nothing, so there is nothing to report: the dialog closes and the
   // song is exactly as it was. Only an actual change gets a status line and an undo entry.
