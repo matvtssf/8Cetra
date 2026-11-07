@@ -253,3 +253,28 @@ same way (binding 8295 -> model 21). Zip `dist\8Cetra-8dbf096-win64.zip`, SHA256
 its note-order check (2 of 3 runs, a paint/playback check later in the harness; normal SMRPG/SD3 loads are 4/4
 stable and a completed retry verified the drags). The flake is in the self-test path; it is not a normal-load
 crash and is being investigated.
+**Update 2026-11-07 12:28 (box-selection group drag, commit f71a816).** The owner's second report - "I still
+can't select multiple notes in the piano roll and move them all after highlighting them" - was correct, and the
+headless checks had passed because they picked notes the old rule admitted. On a real imported track (monophonic
+and contiguous) the old move rule (keep the DURATION, bounded by the next note) could not move any interior note:
+every later target was refused or clamped to the current tick, so the dry run aborted the gesture. TWO FIXES:
+(1) `moveSourceNote` now holds the note's END fixed and moves its START - the AKAO move's articulation rule - with
+the written span and the sounding length both absorbing the change (late start shortens, early start lengthens and
+shortens the previous timed event it runs into), so a contiguous monophonic note can move at all; (2) the group
+selection de-duplicates by MODEL EVENT, because the player timeline repeats the loop region and a box selection can
+contain several display copies of one model event (per-copy application made the dry run look for a target it had
+already moved and refuse the whole gesture). The drag checks now measure identity by (track, byte offset, tick)
+and end-held by the written span, since a source note's `duration` is its sounding length.
+
+Measured on the DEPLOYED package (`dist\8Cetra`, commit f71a816): FF7 single+group PASS unchanged; ActRaiser 3,
+Super Mario World 0 and Super Mario RPG 101 each PASS single (end held) and GROUP (both notes moved, removed=2
+added=2). What a long drag does on these tracks: the start moves as far as the note's own written span allows
+(the start cannot pass the note's end), so dragging a short note far to the right moves it less than the drop
+distance - a monophonic source track cannot let a note overlap the next one without moving it. If the owner wants
+a drag to land exactly and push/ripple the following notes instead, that is a policy choice recorded as the next
+option, not a silent default.
+
+Package: `dist\8Cetra-f71a816-win64.zip`, SHA256
+C1685329C7780DF34020F5DC2D4CC3648FDFB0FC6604BA4BFAC4E01D8A86F6EC; isolated verification PASS (import audit,
+screenshot, --selftest-edit, --selftest-ui, ui-strings 331/331 en+ja); previous 8dbf096 package kept under
+dist\8Cetra-previous-8dbf096-*.
