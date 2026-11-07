@@ -492,6 +492,8 @@ struct BuildTally {
   int panCellsFoldedToHeader = 0;      // constant-pan Xxx cells replaced by the channel's default pan
   int instrumentsDeduplicated = 0;     // byte-identical written instruments merged into their first copy
   int pitchBendRuns = 0;               // 0xA4 bends written as Exx/Fxx portamento runs
+  int shortInstruments = 0;            // "short" instrument copies created (the user's envelope cut)
+  int shortInstrumentNotes = 0;        // notes ended by a short copy's envelope instead of a cut cell
   int glideOverriddenEffects = 0;      // G FF cells that displaced a command on a slur-target row
   int bendsOverriddenEffects = 0;      // Exx/Fxx cells that displaced a command on a bend row
   int cutsOverriddenEffects = 0;     // SCx cells that displaced a command (a lost cut rings forever)
@@ -524,6 +526,9 @@ struct TrackState {
   int volume = 127;      // 0xA3 Volume, 0..127
   int expression = 127;  // 0xA8 Expression, 0..127
   int pan = 64;          // 0xAA Pan, 0..127 (64 = centre)
+  // The Player's expression timeline (0xA8 sets + 0xA9 step cues, keyed by tick): what a note AT a tick
+  // sounds. `expression` is only the walk's running end value; `expressionAt` answers the musical one.
+  std::map<std::int32_t, int> expressionPoints;
   int program = 0;       // 0xA1 / 0xF2 / 0xF4 primary
   bool vibratoArmed = false;
   int vibratoRate = 0;
@@ -1151,6 +1156,84 @@ class SongBuilder {
   // reads >= kAudibleReleaseSeconds as "release", so the sentinel forces the releasing end.
   static constexpr double kNoAdsrInformation = 1.0e9;
 
+  // ---- THE "SHORT" INSTRUMENT (the user's tracking technique) --------------------------------------
+  //
+  // When a note must end at a tick no cut command can reach without displacing another command, the
+  // user's own remakes copy the instrument and give the copy a volume envelope that ends at the note's
+  // length ("I will also use copied instruments and call them 'short' if I need other effects to take
+  // precedence but still need the note cut at a specific tick"). One copy per (instrument, length),
+  // capped so a song with many lengths cannot flood the instrument list.
+  static constexpr std::size_t kMaxShortVariants = 48;
+
+  // The envelope's value at `tick` while the key is still held: linear between nodes, holding at the
+  // sustain node (the release nodes after it are never reached before a key-off). An envelope that is
+  // off is a constant full level.
+  [[nodiscard]] static int heldEnvelopeValue(const Envelope& env, int tick) {
+    if (!env.enabled || env.pointCount <= 0) return 64;
+    const int count = std::min(env.pointCount, kEnvelopePoints);
+    const int last = env.sustainEnabled ? clampInt(env.sustainBegin, 0, count - 1) : count - 1;
+    const auto& points = env.points;
+    if (tick >= points[static_cast<std::size_t>(last)].tick) {
+      return points[static_cast<std::size_t>(last)].value;
+    }
+    for (int k = 1; k <= last; ++k) {
+      const EnvelopePoint& a = points[static_cast<std::size_t>(k - 1)];
+      const EnvelopePoint& b = points[static_cast<std::size_t>(k)];
+      if (tick <= b.tick) {
+        if (b.tick <= a.tick) return b.value;
+        return a.value + (b.value - a.value) * (tick - a.tick) / (b.tick - a.tick);
+      }
+    }
+    return points[static_cast<std::size_t>(last)].value;
+  }
+
+  int shortInstrumentFor(int baseNumber, int lengthItTicks) {
+    if (baseNumber < 1 || static_cast<std::size_t>(baseNumber) > instruments_.size()) return 0;
+    const int length = std::max(lengthItTicks, 1);
+    const auto key = std::make_pair(baseNumber, length);
+    if (const auto found = shortVariants_.find(key); found != shortVariants_.end()) return found->second;
+    if (shortVariants_.size() >= kMaxShortVariants) return 0;
+    if (instruments_.size() >= std::min<std::size_t>(options_.maxInstruments, 255)) return 0;
+
+    Instrument variant = instruments_[static_cast<std::size_t>(baseNumber - 1)];  // a copy: push may move
+    const Envelope base = variant.volumeEnvelope;
+    Envelope env;
+    env.kind = EnvelopeKind::Volume;
+    env.enabled = true;
+    int node = 0;
+    const auto push = [&](int tick, int value) {
+      if (node >= kEnvelopePoints) return;
+      if (node > 0 && tick <= env.points[static_cast<std::size_t>(node - 1)].tick) return;
+      env.points[static_cast<std::size_t>(node)] = EnvelopePoint{tick, clampInt(value, 0, 64)};
+      ++node;
+    };
+    push(0, heldEnvelopeValue(base, 0));
+    // The base's held shape up to the cut (its attack/decay nodes), never past the sustain node.
+    if (base.enabled) {
+      const int count = std::min(base.pointCount, kEnvelopePoints);
+      const int last = base.sustainEnabled ? clampInt(base.sustainBegin, 0, count - 1) : count - 1;
+      for (int k = 1; k <= last; ++k) {
+        const EnvelopePoint& point = base.points[static_cast<std::size_t>(k)];
+        if (point.tick >= length - 1) break;
+        push(point.tick, point.value);
+      }
+    }
+    if (length > 1) push(length - 1, heldEnvelopeValue(base, length - 1));
+    push(length, 0);  // the cut: silent from the note's own end tick
+    env.pointCount = node;
+    variant.volumeEnvelope = env;
+    std::string name = variant.name;
+    if (name.size() > 19) name.resize(19);  // the 26-byte field keeps room for " short"
+    variant.name = name + " short";
+
+    instruments_.push_back(std::move(variant));
+    instrumentReleaseSeconds_.push_back(0.0);  // a short copy ends itself; it never asks for a release
+    const int number = static_cast<int>(instruments_.size());
+    shortVariants_.emplace(key, number);
+    ++tally_.shortInstruments;
+    return number;
+  }
+
   void applyAdsrEnvelope(Instrument& instrument, const play::AkaoArticulation* articulation) {
     instrument.fadeOut = 128;
     if (articulation == nullptr) {
@@ -1328,12 +1411,25 @@ class SongBuilder {
             break;
           case 0xA8:  // Expression
             track.expression = event.operand & 0x7F;
+            track.expressionPoints[event.tick] = track.expression;
             placeVolumeCell(t, combinedLevel(track.volume, track.expression), event.tick);
             break;
-          case 0xA9: {  // ExpressionFade: expanded to the same linear run the Player emits
+          case 0xA9: {  // ExpressionFade: the Player's own step cues (player.cpp `case 0xA9`)
+            // THE PLAYER'S LAW, as points: `steps = clamp(length, 1, 64)` cues at
+            // tick + length*s/steps carrying start + (target-start)*s/steps, s = 1..steps. A note
+            // inside the fade sounds at the latest cue at or before its own tick — NOT at the target.
+            // The writer used to set `expression = target` here and write every later note at the
+            // fade's END level (measured on Mako Reactor's KBass: a fade-in from 0 wrote volume 0 on
+            // every note under it, so the bass went silent — the user's "weird volume on the KBass").
             const int length = event.raw[0] == 0 ? 256 : static_cast<int>(event.raw[0]);
             const int target = static_cast<int>(event.raw[1] & 0x7F);
-            placeVolumeFade(t, track, event.tick, length, target);
+            const int start = track.expression;
+            const int steps = clampInt(length, 1, 64);
+            for (int s = 1; s <= steps; ++s) {
+              track.expressionPoints[event.tick + (length * s) / steps] =
+                  start + (target - start) * s / steps;
+            }
+            placeVolumeFade(t, track, event.tick, length);
             track.expression = target;
             break;
           }
@@ -1376,7 +1472,7 @@ class SongBuilder {
                 ++tally_.bendsOverriddenEffects;
               }
               bendCell.effect = static_cast<std::int16_t>(letter);
-              bendCell.param = param;
+              bendCell.param = static_cast<std::uint8_t>(param);
               ++placed;
               covered += itTicksPerRow;
             }
@@ -1628,11 +1724,9 @@ class SongBuilder {
           ++tally_.noteOffs;
           continue;
         }
-        // THE CUT. A lost cut is a note that plays forever, so a cut takes the row by force (the user:
-        // "the note cut commands should override other effects") - except where the attack of the NEXT
-        // note already ends this one (its cell or its SDx lives there), which is the cheaper loss and the
-        // place the user's own "short instrument" copies took over in their tracked remakes.
-        if (endDelay == 0 || endDelay > 15) {
+        // THE CUT. A lost cut is a note that plays forever (the user: "the note cut commands should
+        // override other effects").
+        if (endDelay == 0 || (endDelay > 15 && endRow > note.row)) {
           // On the grid (or beyond SCx's reach): `^^^` in the note column needs no effect column at all.
           if (endRow <= note.row) continue;
           Cell& cell = grid_[cellIndex(note.track, endRow)];
@@ -1642,19 +1736,58 @@ class SongBuilder {
           ++tally_.cuts;
           continue;
         }
-        Cell& cell = grid_[cellIndex(note.track, floorRow)];
-        if (cell.note != kNone) continue;  // the next note attacks here; its key-on is the cut
-        const bool ownOnsetDelay =
-            floorRow == note.row && cell.effect == static_cast<std::int16_t>(kEffectSpecial) &&
-            (cell.param >> 4) == kSpecialNoteDelay;
-        if (!ownOnsetDelay && cell.effect != kNone) {
-          ++tally_.cutsOverriddenEffects;  // the displaced command (an LFO re-set, usually) loses
+        // A SUB-ROW END. SCx where the end row's effect column is free. Where it is not — or where the
+        // note ends inside its OWN row and that row's column carries something else — the user's own
+        // tracking technique (2026-11-07, their ff7ds_mako.it's `synthbass2`: (64,0),(64,1),(1,2)): a
+        // "short" copy of the instrument whose volume envelope ends at the note's length, so the note
+        // stops by itself and the row keeps its command (a pan sweep, an LFO re-set). Measured on Mako
+        // Reactor's KBass: 2-tick plucks every row under a per-row pan fade — the old code mistook the
+        // note's own cell for "the next note" and placed no cut at all, so every pluck rang to the next.
+        Cell& endCell = grid_[cellIndex(note.track, floorRow)];
+        const bool ownRow = floorRow == note.row;
+        const bool ownOnsetDelay = ownRow &&
+                                   endCell.effect == static_cast<std::int16_t>(kEffectSpecial) &&
+                                   (endCell.param >> 4) == kSpecialNoteDelay;
+        const bool nextNoteHere = !ownRow && endCell.note != kNone;
+        if (nextNoteHere) {
+          // The next note attacks in the end's row. At the row start (or with an SDx at or before this
+          // note's end) its key-on ends this note in time; only a later-delayed attack leaves a gap.
+          const bool nextDelayed = endCell.effect == static_cast<std::int16_t>(kEffectSpecial) &&
+                                   (endCell.param >> 4) == kSpecialNoteDelay;
+          const int nextDelay = nextDelayed ? (endCell.param & 0x0F) : 0;
+          if (nextDelay <= endDelay) continue;
         }
-        cell.effect = static_cast<std::int16_t>(kEffectSpecial);
-        cell.param = static_cast<std::uint8_t>((kSpecialNoteCut << 4) | endDelay);
-        ++tally_.noteOffs;
-        ++tally_.delayedCuts;
-        if (cut) ++tally_.cuts;
+        const bool columnFree = endCell.effect == kNone || ownOnsetDelay;
+        if (!nextNoteHere && columnFree && endDelay <= 15) {
+          endCell.effect = static_cast<std::int16_t>(kEffectSpecial);
+          endCell.param = static_cast<std::uint8_t>((kSpecialNoteCut << 4) | endDelay);
+          ++tally_.noteOffs;
+          ++tally_.delayedCuts;
+          if (cut) ++tally_.cuts;
+          continue;
+        }
+        Cell& noteCell = grid_[cellIndex(note.track, note.row)];
+        const int lengthItTicks = std::max<std::int32_t>(
+            1, (note.endTick - note.tick) / std::max(timing_.tickScale, 1));
+        const int variant = noteCell.instrument > 0
+                                ? shortInstrumentFor(noteCell.instrument, lengthItTicks)
+                                : 0;
+        if (variant > 0) {
+          noteCell.instrument = static_cast<std::int16_t>(variant);
+          ++tally_.noteOffs;
+          ++tally_.shortInstrumentNotes;
+          continue;
+        }
+        // No variant available (the instrument ceiling, or a glide target with no instrument column):
+        // the cut takes the column by force rather than let the note ring.
+        if (!nextNoteHere && endDelay <= 15) {
+          if (!ownOnsetDelay && endCell.effect != kNone) ++tally_.cutsOverriddenEffects;
+          endCell.effect = static_cast<std::int16_t>(kEffectSpecial);
+          endCell.param = static_cast<std::uint8_t>((kSpecialNoteCut << 4) | endDelay);
+          ++tally_.noteOffs;
+          ++tally_.delayedCuts;
+          if (cut) ++tally_.cuts;
+        }
       }
     }
 
@@ -1864,19 +1997,24 @@ class SongBuilder {
 
   // 0xA9 ExpressionFade: the Player emits `steps = clamp(length,1,64)` instantaneous values. Writing one Set
   // Volume cell per ROW the fade covers is the same ramp at the module's own resolution.
-  void placeVolumeFade(std::size_t track, const TrackState& state, std::int32_t tick, int length,
-                       int target) {
-    const int steps = clampInt(length, 1, 64);
+  // 0xA9 ExpressionFade: one Set Volume cell per ROW the fade covers, each carrying the Player's level at
+  // that row's tick (the latest step cue at or before it — `expressionAt`), so the rows and the notes
+  // under the fade read the same law.
+  void placeVolumeFade(std::size_t track, const TrackState& state, std::int32_t tick, int length) {
     const int startRow = rowForPlacement(tick);
     const int endRow = rowForPlacement(tick + length);
     for (int row = startRow + 1; row <= endRow && row < timing_.totalRows; ++row) {
       const std::int32_t rowTick = static_cast<std::int32_t>(row) * timing_.rowTicks;
-      int step = static_cast<int>((static_cast<std::int64_t>(rowTick - tick) * steps) /
-                                  static_cast<std::int64_t>(length));
-      step = clampInt(step, 0, steps);
-      const int expression = state.expression + (target - state.expression) * step / steps;
-      placeVolumeCell(track, combinedLevel(state.volume, expression), rowTick);
+      placeVolumeCell(track, combinedLevel(state.volume, expressionAt(state, rowTick)), rowTick);
     }
+  }
+
+  // The expression the Player has applied at `tick`: the latest point (an 0xA8 set or an 0xA9 step cue)
+  // at or before it, else the track's initial level.
+  [[nodiscard]] static int expressionAt(const TrackState& state, std::int32_t tick) {
+    const auto it = state.expressionPoints.upper_bound(tick);
+    if (it == state.expressionPoints.begin()) return 127;
+    return std::prev(it)->second;
   }
 
   void placePanCell(std::size_t track, int pan127, std::int32_t tick) {
@@ -2169,8 +2307,11 @@ class SongBuilder {
       // Expression) is the only per-note amplitude there is. It goes on the note row because IT's own
       // channel-volume state does not survive an instrument change (the importer's installInstrument resets it
       // to the sample default), so a preceding automation row could not carry it into the note.
+      // THE NOTE'S LEVEL IS THE PLAYER'S LEVEL AT THE NOTE'S TICK: the latest expression point at or
+      // before it (0xA8 sets and 0xA9 step cues), not the walk's running value — which after a fade is
+      // the fade's TARGET and wrote the fade-in's end level on every note under it (the Mako KBass).
       cell.volume = static_cast<std::int16_t>(
-          levelToItVolume(combinedLevel(state.volume, state.expression)));
+          levelToItVolume(combinedLevel(state.volume, expressionAt(state, event.tick))));
     }
     // THE GLIDE'S SECOND COLUMN, resolved now that the volume byte's fate is known. The volume column's
     // tone portamento is ITTECH.TXT's byte 193..202; 202 is the fastest slide the SlideTable holds (255),
@@ -2445,6 +2586,8 @@ class SongBuilder {
     report_.panCellsFoldedToHeader = tally_.panCellsFoldedToHeader;
     report_.instrumentsDeduplicated = tally_.instrumentsDeduplicated;
     report_.pitchBendRuns = tally_.pitchBendRuns;
+    report_.shortInstruments = tally_.shortInstruments;
+    report_.shortInstrumentNotes = tally_.shortInstrumentNotes;
     report_.glideOverriddenEffects = tally_.glideOverriddenEffects;
     report_.bendsOverriddenEffects = tally_.bendsOverriddenEffects;
     report_.samplesUnused = tally_.samplesUnused;
@@ -2535,6 +2678,12 @@ class SongBuilder {
       add(std::to_string(tally_.bendsOverriddenEffects) +
           " pitch-bend row(s) took the effect column from another command; the displaced command's row "
           "is skipped");
+    }
+    if (tally_.shortInstruments > 0) {
+      add(std::to_string(tally_.shortInstrumentNotes) + " note(s) ended by " +
+          std::to_string(tally_.shortInstruments) +
+          " \"short\" instrument cop(ies) whose volume envelope ends at the note's length (the row's "
+          "effect column kept its own command; no cut cell needed)");
     }
     if (tally_.pitchBendRuns > 0) {
       add(std::to_string(tally_.pitchBendRuns) +
@@ -2633,6 +2782,7 @@ class SongBuilder {
   std::vector<Instrument> instruments_;
   std::vector<bool> usedArticulations_;  // the song's notes name these (user item 3); others are not written
   std::vector<double> instrumentReleaseSeconds_;  // per written instrument, from its simulated ADSR
+  std::map<std::pair<int, int>, int> shortVariants_;  // (base instrument, length in IT ticks) -> copy
   std::vector<int> articulationToSample_;
   std::map<int, int> programToInstrument_;
   std::map<int, int> fallbackInstrumentBySample_;  // written sample number -> appended 1:1 instrument

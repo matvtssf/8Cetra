@@ -266,6 +266,8 @@ struct ExportReport {
   int panCellsFoldedToHeader = 0;  // constant-pan Xxx cells replaced by the channel's default pan
   int instrumentsDeduplicated = 0;  // byte-identical written instruments merged into their first copy
   int pitchBendRuns = 0;            // 0xA4 bends written as Exx/Fxx portamento runs
+  int shortInstruments = 0;         // "short" instrument copies created (envelope ends the note)
+  int shortInstrumentNotes = 0;     // notes ended by a short copy instead of a cut cell
   int glideOverriddenEffects = 0;   // G FF cells that displaced a command on a slur-target row
   int bendsOverriddenEffects = 0;   // Exx/Fxx cells that displaced a command on a bend row
   int samplesUnused = 0;          // bank samples the song never plays; not written (item 3)

@@ -1701,6 +1701,98 @@ void testTiedNoteUnderVolumeSlideKeepsItsLength() {
   }
 }
 
+// A REAL FF7-SHAPED REGISTER: instant attack, sustain level 15 (hold at full), a frozen sustain and an
+// instant release — the "hold at full" template every FF7 instrument record carries. Its notes end by CUT.
+akseq::play::AkaoBank makeHoldAtFullBank() {
+  akseq::play::AkaoBank bank = makeFixtureBank();
+  akseq::chip::spu::EnvelopeRegister& reg = bank.articulations[0].adsr;
+  reg.attackShift = 0;
+  reg.attackStep = 3;
+  reg.sustainLevel = 15;
+  reg.sustainShift = 31;
+  reg.sustainStep = 3;
+  reg.releaseShift = 0;
+  return bank;
+}
+
+// THE USER'S 2026-11-07 REPORT, volume half: "weird issues with the volume on the KBass in Mako Reactor".
+// A note inside an 0xA9 expression fade sounds at the Player's level AT ITS OWN TICK (the latest step
+// cue), not at the fade's target — the old writer set expression = target at the fade event, so a
+// fade-in from 0 wrote its END level on every note under it.
+void testNoteInsideExpressionFadeUsesTheRampLevel() {
+  Sequence sequence;
+  sequence.ppqn = 24;
+  sequence.trackBits = 0x1;
+  sequence.id = 14;
+  sequence.noteCount = 2;
+  Track track;
+  track.endTick = 72;
+  track.reachedEnd = true;
+  track.events.push_back(makeControl(0, 0xA8, Category::Control, "Expression", 0, 0));
+  Event fade = makeControl(0, 0xA9, Category::Control, "ExpressionFade", 0, 1);
+  fade.raw[0] = 48;   // length
+  fade.raw[1] = 127;  // target: a fade-in from 0 to full over 48 ticks
+  track.events.push_back(fade);
+  track.events.push_back(makeNote(24, 72, 22, 2));  // halfway: the Player's level is 63, not 127
+  track.events.push_back(makeEnd(72, 3));
+  sequence.tracks.push_back(std::move(track));
+
+  const ExportResult result = runExport(sequence, makeFixtureBank(), nullptr);
+  const std::vector<LocalRow> rows = unpackPattern(result.bytes, patternOffsetAt(result.bytes, 0));
+  check(rows.size() > 4, "the fade fixture produced a pattern long enough");
+  if (rows.size() > 4) {
+    // Tick 24 is row 4 at speed 6. Expression 63 (127*24/48) x volume 127 -> level 63 -> IT volume 32.
+    checkEq(rows[4][0].volume, 32, "a note halfway through a fade-in carries the ramp's level (not 64)");
+  }
+}
+
+// THE USER'S 2026-11-07 REPORT, length half: "the notes also play a bit long but it looks like you don't
+// have space to cut the notes, normally how I would do it in Impulse Tracker is modify the volume
+// envelope for the instrument". 2-tick plucks under a per-row pan change: the row's effect column is
+// taken, so each note ends by a "short" copy of its instrument whose envelope ends at 2 ticks — the pan
+// cells survive and nothing rings.
+void testShortInstrumentEndsNotesWhenTheColumnIsTaken() {
+  Sequence sequence;
+  sequence.ppqn = 24;
+  sequence.trackBits = 0x1;
+  sequence.id = 15;
+  sequence.noteCount = 4;
+  Track track;
+  track.endTick = 48;
+  track.reachedEnd = true;
+  const int pans[4] = {10, 40, 80, 120};
+  for (int k = 0; k < 4; ++k) {
+    track.events.push_back(makeControl(k * 6, 0xAA, Category::Control, "Pan", pans[k],
+                                       static_cast<std::uint32_t>(k * 2)));
+    track.events.push_back(makeNote(k * 6, 72, 2, static_cast<std::uint32_t>(k * 2 + 1)));
+  }
+  track.events.push_back(makeEnd(48, 9));
+  sequence.tracks.push_back(std::move(track));
+
+  const ExportResult result = runExport(sequence, makeHoldAtFullBank(), nullptr);
+  checkEq(result.report.shortInstruments, 1, "one short copy serves every 2-tick note");
+  checkEq(result.report.shortInstrumentNotes, 4, "every pluck ends by the short copy's envelope");
+  const std::vector<LocalRow> rows = unpackPattern(result.bytes, patternOffsetAt(result.bytes, 0));
+  check(rows.size() > 3, "the short-instrument fixture produced a pattern long enough");
+  if (rows.size() > 3) {
+    for (int row = 0; row < 4; ++row) {
+      checkEq(rows[row][0].effect, 24, "row " + std::to_string(row) + " keeps its pan command (X)");
+      checkEq(rows[row][0].instrument, 2, "row " + std::to_string(row) + " plays the short copy");
+    }
+  }
+  if (result.module.instruments.size() >= 2) {
+    const akseq::codec::it::Envelope& env = result.module.instruments[1].volumeEnvelope;
+    checkEq(env.pointCount, 3, "the short copy's envelope: hold, hold, silent");
+    if (env.pointCount == 3) {
+      checkEq(env.points[1].tick, 1, "full level through tick 1");
+      checkEq(env.points[2].tick, 2, "silent at the note's own end tick");
+      checkEq(env.points[2].value, 0, "the copy's envelope ends in silence");
+    }
+    check(result.module.instruments[1].name.find("short") != std::string::npos,
+          "the copy is named the user's way (\"short\")");
+  }
+}
+
 void testQRetriggerImportMinimal() {
   // ISOLATION PIN: one note at row 0 + Q03 on every row at speed 6 — the interval fits inside the row
   // span, so the importer must re-key every 3 ticks and the model carries the whole roll. (At speed 2
@@ -1774,6 +1866,8 @@ int main() {
   checkTuningLaws();
   testQRetriggerImportMinimal();
   testTiedNoteUnderVolumeSlideKeepsItsLength();
+  testNoteInsideExpressionFadeUsesTheRampLevel();
+  testShortInstrumentEndsNotesWhenTheColumnIsTaken();
   testSlurRunIsNotARoll();
   testVolumeColumnG9ImportsAsSlur();
   testFixtureExport();
