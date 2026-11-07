@@ -26424,11 +26424,56 @@ void MainWindow::applyReverbPreset(int chosen) {
   const int before = static_cast<int>(seq_.reverbType);
   if (chosen == before) return;
   seq_.reverbType = static_cast<std::uint16_t>(chosen);
+  // THE SENDS ARE THE OTHER HALF OF THE CHOICE. The header's reverbType selects the preset, but the
+  // Player's reverb unit only processes tracks whose stream carries `0xC2 ReverbOn` (`songOn`) —
+  // native FF7 songs carry their own, so a preset change there was always audible. The dry imports
+  // (DS, IT, NES-without-sends: reverbType 0 and no send events BY DESIGN, their formats have no
+  // reverb hardware) had neither half of the pair, so the user's chosen preset selected a network
+  // nothing routed into - inaudible, and the Reverb tab stayed empty (the user, 2026-11-06: "I can
+  // hear reverb but the reverb tabs are empty" was the N-SPC half; DS/IT were the fully-dry half).
+  // For an IMAGE-LESS model (every dry import), the missing sends are written now: `0xC2` at tick 0
+  // at the front of each non-empty track - the NES bridge's documented pattern ("the switch is on
+  // before the first note"). Image-backed models are untouched: their byte overlay makes event
+  // inserts an edit-primitive job (insertControlEventBytes), and they carry their own sends anyway.
+  // The events are model rows, so the change is undoable and the Reverb tab populates.
+  int sendsWritten = 0;
+  if (chosen != 0 && seq_.length == 0) {
+    bool hasSend = false;
+    for (const auto& track : seq_.tracks) {
+      for (const auto& e : track.events) {
+        if (e.opcode == 0xC2 && e.category == akseq::codec::akao::Category::Control) {
+          hasSend = true;
+          break;
+        }
+      }
+      if (hasSend) break;
+    }
+    if (!hasSend) {
+      for (auto& track : seq_.tracks) {
+        if (track.events.empty()) continue;
+        akseq::codec::akao::Event send;
+        send.opcode = 0xC2;
+        send.category = akseq::codec::akao::Category::Control;
+        send.mnemonic = "ReverbOn";
+        send.tick = 0;
+        send.offset = 0xFFFFFFFFu;
+        track.events.insert(track.events.begin(), send);
+        ++sendsWritten;
+      }
+    }
+  }
   applyModelChange(uiText("undo.label.reverb", {{"effect", effectName().toStdString()},
                                                 {"before", std::to_string(before)},
                                                 {"after", std::to_string(chosen)}})
                        .toStdString()
                        .c_str());
+  if (sendsWritten > 0) {
+    statusBar()->showMessage(uiText("status.reverb.done", {{"effect", effectName().toStdString()},
+                                                           {"preset", std::to_string(chosen)},
+                                                           {"type", std::to_string(chosen)}}) +
+                                 QStringLiteral(" (%1)").arg(sendsWritten),
+                             6000);
+  }
   refreshFromModel();
   statusBar()->showMessage(uiText("status.reverb.done", {{"effect", effectName().toStdString()},
                                                           {"preset", std::to_string(chosen)},
