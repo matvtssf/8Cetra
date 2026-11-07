@@ -158,13 +158,15 @@ int main(int argc, char** argv) {
   }
   // An optional output directory (the oracle A/B writes the WAVs somewhere readable).
   const std::string outDir = argc > 1 ? argv[1] : std::string(".");
+  const std::string sd3Song = argc > 2 ? argv[2] : "101 Not Awaken";
+  const std::string smrpgSong = argc > 3 ? argv[3] : "101 Happy Adventure, Delightful Adventure";
   std::printf("== SMRPG: 101 Happy Adventure, Delightful Adventure ==\n");
   const double rmsSmrpg =
-      renderSong((smrpgDir / "101 Happy Adventure, Delightful Adventure.spc").string(),
-                 outDir + "/suzuki_smrpg_101.wav", 30);
+      renderSong((smrpgDir / (smrpgSong + ".spc")).string(),
+                 outDir + "/suzuki_smrpg_render.wav", 30);
   std::printf("== SD3: 101 Not Awaken ==\n");
-  const double rmsSd3 = renderSong((sd3Dir / "101 Not Awaken.spc").string(),
-                                   outDir + "/suzuki_sd3_101.wav", 30);
+  const double rmsSd3 = renderSong((sd3Dir / (sd3Song + ".spc")).string(),
+                                   outDir + "/suzuki_sd3_render.wav", 30);
   check(rmsSmrpg > 100.0, "SMRPG render is audible");
   check(rmsSd3 > 100.0, "SD3 render is audible");
   std::printf("%d failures\n", g_failures);

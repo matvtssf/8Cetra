@@ -288,3 +288,93 @@ streams and boot samples; nothing re-encoded), each re-read through `decodeSuzuk
 Measured: SD3 253/253 and SMRPG 163/163 written, 0 failures; 14/20 files re-read as
 `tracks=8 notes=0` (streams that walk and verify but carry no melodic Note events — the
 manifest says so rather than claiming notes).
+
+## 14. The input-accuracy round — the drivers' own code as the authority (2026-11-07)
+
+The user's brief: "an entirely full audit of the suzuki input/output driver; improve the input
+accuracy of the music / sound effects / instruments / drumsets". The method this round: the
+drivers' own SPC700 code, disassembled from the snapshots (SD3 image = `SD3SNES/101 Not
+Awaken.spc`, SMRPG = `101 Happy Adventure...`), with every ambiguous law settled in the
+handler bytes first and the spcplay oracle as the audio check. `tests/suzuki_audit` (the
+per-opcode corpus census) and `tests/suzuki_render_probe` (the full-path headless render)
+are the round's measurement instruments. VGMTrans's readings were the STARTING hypothesis,
+not the authority — several are wrong for SMRPG.
+
+### 14.1 The dispatch machinery (measured, both images)
+
+* **SMRPG** (dispatcher `$1010`, length table `$17B9`, handler table `$173F`; SD3 dispatcher
+  `$0FEC`, handler table `$16ED`): the length table's **low 3 bits are (operand width + 1)**
+  — the fetch loop pre-decrements — and the **high nibble routes to a group handler**; group 0
+  is the per-opcode jump table. The width tables CONFIRM VGMTrans's operand widths on every
+  decisive entry (SD3's 3 apparent mismatches are 0-operand ops). The walk was never derailing.
+* The note path (SMRPG main loop `$0DD0-$0F10`): key = octave*12 + noteIndex; gate time from
+  `$DD`; vibrato depth refreshed per note; the `$F6` slide; the pitch accumulator.
+
+### 14.2 The measured laws that changed the code
+
+| Law | Measurement | Fix |
+|---|---|---|
+| **The drum kit** | The runtime kit is a ZERO-PAGE table — SD3 base `$75` (loader `$0482`), SMRPG `$6A` — **4-byte entries `[program, key, volume, pan]`** indexed by note index. The header kit block is only the load-time source; every SD3 header kit is `$FF`-empty while 58/79 snapshots carry live zero-page kits. The percussion handler (SD3 `$0FA9`, SMRPG `$0FE9`) applies ALL four fields per hit. | The decode captures the ZP kit (header kit as fallback); kit entries REUSE the program's melodic row; the old VGMTrans 5-byte drum formula misread all four fields and is gone. |
+| **Pan** | `$153A`'s apply: a full 0..255 byte, `$80` = center, the attenuated side linear in pan/128. SMRPG kits carry `$FA/$FF/$DA`. | Sequence pan and kit pan land as `pan >> 1` on the model's 64-center scale; the old `& 0x7f` mapped CENTER to hard left. |
+| **Volume** | `$153A`: the DSP volume = instrumentVolume × trackVolume × masterVolume (three MUL stages). `$DE` loads the volume-table byte with the program. | Track volume lands RAW (the old `/2` halved everything); the instrument volume travels as the model's expression (`0xA8`) beside each program change and kit hit — the model's volume×expression product is the driver's instrument×track shape. |
+| **E4 volume fade** | `$12C0`: linear fade of the TRACK volume to the target over the duration. | Lands as `0xA9` with the target pre-multiplied by the instrument volume in force (exact under the product law). |
+| **ADSR commands** | `$D8` = reload the CURRENT program's ADSR from the tables (`$11C2`) — not a no-op; `$D9-$DC` patch ADSR1/2 fields in place; SMRPG `$E0` ORs its operand into ADSR2 under mask `$E0` (the sustain LEVEL). | `$D8` → the model's `0xB3 Reset ADSR`; `$D9/$DA/$DB/$DC/$E0` → the model's ADSR field cues (`0xAD/0xAE/0xAF/0xB1`) through the `kFf5*RateToFf7` laws. 2,408 dropped commands now play. |
+| **DD duration rate** | `$0EB9`: gate = full length when rate 0; span-1 when 15; span×rate/16+1 otherwise. | The bridge computes the sounded length; landed, not dropped. |
+| **SMRPG `$E1`, `$EA`, `$EB`** | Handler `$1036` — the same code as `$C4`: OCTAVE UP. VGMTrans's "unmapped stop" / "pan LFO restart" / "pan LFO off" are wrong for this version (SD3's `$EA/$EB` have real pan-LFO handlers `$13D1/$13DC`). | Folded into note keys on SMRPG; SD3's land as the model's `0xBC/0xBD/0xBE` cues. |
+| **SMRPG `$FC`** | `$14F0` → `$15CE`/`$169C`: the ECHO CONFIG command — EDL, EFB, EVOL (scaled by global `$36`) written straight into the DSP. NOT a track stop. | Decoded as a named event; the bridge applies it to the song's echo state. The five SMRPG tracks that stopped dead at it now play to their end (+1,122 notes). |
+| **SMRPG `$F6`** | The note path ($0E15): arms a slide from the PREVIOUS key into the next note. | Decoded as `SlidePrev`, tallied (86 events; the target seam is `sequence.driverPitchSlides`, not yet wired). |
+| **SMRPG `$FE`** | `$1174`: jump back to the loop start (loop-repeat). 0 corpus events. | Decoded as `LoopRepeat`. |
+| **F1/F5 delays** | `$1467`/`$14A0`: the third operand is the LFO DELAY counter, decremented per tick. | Lands in `0xB4`/`0xB8`'s delay operand (the model's own per-note delay) — exact — replacing the hardcoded 9. |
+| **Slur `$F8/$F9`** | Legato: notes under slur do not re-attack. | A slur note at the previous key lands as a tie (exact); at a new key it re-attacks, counted. |
+| **Tempo** | `$1123` + the `$0AD4` ramp: timer0 = D1 operand + a ramped offset; BPM = 10000/tempo CONFIRMED. `$D2/$D3` write `$69`, whose consumer sits outside the music player — semantics unproven, still a named drop. | Unchanged law; D2/D3 stay tallied. |
+| **Pitch** | The `$1802` table is PER-SEMITONE (neighbor ratio 2^(1/12), entry 9 = `$4000`), interpolated by the 1/256-semitone fraction; `$CF` tuning = operand/16 semitones in 8.8 (6.25 cents/unit CONFIRMED via the nibble split at `$10D7`); `$EC/$ED` = int8/4 semitones in 8.8 (the `$1401` shift pair) CONFIRMED; the instrument tuning word is coarse@+1/fine@+0 CONFIRMED (the scanner comment is wrong). | Row laws unchanged (they already matched); recorded as settled. |
+| **CD/CE** | `$10BB`: one-way jump into the SFX stream. | Unchanged (0 corpus events). |
+
+### 14.3 The S-DSP echo join (the user's "I am hearing Reverb. I should be hearing echo")
+
+The 2026-10-25 vibrato audit deliberately left `AkaoVersion::SuzukiSnes` out of
+`isSdspHardware` "until their laws are measured". This round measured them: the `$FC`
+handler writes EDL/ESA/EFB/EVOL directly, `$FA/$FB` write EON, the pitch handler writes the
+14-bit register from the `$1802` table, and `$CB/$CC` write PMON. An sd3/smrpg TARGET now
+plays the snapshot's own echo; a Suzuki SOURCE gets `WrapSnes` and the S-DSP PMON law
+(ui/playback.cpp, ui/shell.cpp). sd2 was already in (an `AkaoVersion::SnesV3` row); the IT
+dry-playback gate (`driverSupportsReverb`) was already in; the IT-EXPORT reverb gating is
+the it-export round's own work.
+
+### 14.4 Corpus and oracle results after the fixes
+
+* `suzuki_spc`: 650 checks green. `suzuki_audit`: bridge drops collapse from ~5,500 named
+  events to Noise/PitchMod/Portamento (279), `SlidePrev` (86) and `Timer1Freq` (244).
+  SMRPG: 0 early stops (was 5), 195,710 notes (was 194,588). SD3: 0 early stops, 215,679
+  notes. ctest 214/214 green (two full runs; the second after the writer's re-bridge maps
+  fix, which had briefly broken the verbatim fingerprint).
+* **SD3 drums: 34/79 snapshots have their kit programs' samples in ARAM and now play their
+  drums** (e.g. `303 Secret of Mana`: 2 kit entries, programs `$11/$12`, SRCN `$0A/$09`).
+  The other 45 point their kit programs at SRCN `$FF` with an empty DIR slot 255 — the game
+  loads drum samples at hit time, so those snapshots have nothing to sound. THE ORACLE
+  AGREES: spcplay's render of `101 Not Awaken` carries zero percussive transients, exactly
+  like ours. A snapshot cannot play samples it does not contain.
+* **spcplay A/B** (onset-envelope cross-correlation, 10 ms hops): SMRPG `101 Happy
+  Adventure` = **0.878 correlation at a constant −1.37 s lead-in offset** (the oracle's
+  startup delay; both files open with 0.5 s of silence and identical envelope shapes). SD3
+  `303 Secret of Mana` = 0.574 at −0.51 s, percussive onset density ours 10.6/s   oracle's 12.3/s — the drums track. Absolute level differs (the oracle is ~3× louder) —
+  the model's master gain is not calibrated to SNESAPU's; relative balance is the law this
+  round measured.
+
+### 14.5 Open items, named
+
+* **Vibrato rate/depth laws**: the driver computes step = (rate+4)²/64 per tick (`$142C`
+  with divisor `$0C`=32) into a phase accumulator whose wrap and depth application are not
+  yet traced to an Hz figure; the bridge carries rate/depth by identity with a standing
+  tally. Oracle measurement pending (the FF6 sweep-rig pattern).
+* **`$E5` portamento** (232+46 events) and **`$F6` SlidePrev** (86): the target's
+  `sequence.driverPitchSlides` seam is the intended landing; not wired this round.
+* **`$D2/$D3` Timer1Freq** (244): writes ZP `$69`, whose reader sits outside the music
+  player; semantics unproven, dropped by name.
+* **Master volume** `$2F` (the third MUL in `$153A`): assumed 127; a snapshot captured
+  mid-game may carry a different value.
+* **45/79 SD3 snapshots cannot sound their drums** (samples not in ARAM) — a data limit,
+  not a decode defect; the bank detail says so.
+* **SD3's per-song kits live outside the ROM's header block** (the game uploads them); the
+  cartridge route's synthesised SD3 images therefore still carry no kit — the same data
+  limit by another road.

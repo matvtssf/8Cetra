@@ -179,6 +179,12 @@ int main() {
         codec::snes::SuzukiTargetOptions bridge;
         bridge.programMap = &maps.programMap;
         bridge.kitRow = &maps.kitRow;
+        // THE MEASURED KIT/VOLUME MAPS, as the shell passes them: without them the bridged
+        // model here differs from the writer's re-bridge and the verbatim path refuses.
+        bridge.kitKey = &maps.kitKey;
+        bridge.kitVolume = &maps.kitVolume;
+        bridge.kitPan = &maps.kitPan;
+        bridge.programVolume = &maps.programVolume;
         bridge.loopStartTick =
             decodedSuzuki.value.loopsForever ? decodedSuzuki.value.loopTick : -1;
         bridge.loopEndTick =

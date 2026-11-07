@@ -210,6 +210,14 @@ base::Result<SpcExportResult> exportSuzukiSpc(std::string_view driverId, const S
     SuzukiTargetOptions bridge;
     bridge.programMap = &maps.programMap;
     bridge.kitRow = &maps.kitRow;
+    // THE KIT AND VOLUME MAPS TOO: the shell's bridge emits the measured kit fields (pitch
+    // key, volume, pan) and the program volume as expression events; a re-bridge without
+    // them produces a different stream and the fingerprint would refuse every verbatim
+    // export (measured: the round that added the fields initially missed this site).
+    bridge.kitKey = &maps.kitKey;
+    bridge.kitVolume = &maps.kitVolume;
+    bridge.kitPan = &maps.kitPan;
+    bridge.programVolume = &maps.programVolume;
     bridge.loopStartTick = baseSong.value.loopsForever ? baseSong.value.loopTick : -1;
     bridge.loopEndTick = baseSong.value.loopsForever ? baseSong.value.loopEndTick : -1;
     bridge.headTempoPeriod = suzukiTempoPeriodFor(0x81);
