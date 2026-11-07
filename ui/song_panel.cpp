@@ -2,6 +2,7 @@
 
 #include "akseq/config/driver.h"
 #include "akseq/chip/spu2_reverb.h"  // the measured FFX SPU2 room the DSP card names for an ffx song
+#include "akseq/driver/driver.h"  // driverSupportsReverb: the reverb-hardware law by output driver
 #include "akseq/codec/snes/akao_snes_v1.h"
 #include "akseq/loc/loc.h"
 #include "aram_pane.h"
@@ -1141,7 +1142,18 @@ void SongPanel::refresh() {
       }
     }
 
-    if (presetName != nullptr) {
+    // THE HARDWARE GATE (the user's 2026-11-07 report: a song converted to the Impulse Tracker driver
+    // still offered the reverb preset dropdown in Song Info). `currentDriverId` is the driver in force —
+    // the same id the Player's reverb gate reads — and a driver with no reverb unit (`it`, the NDS rows)
+    // has nothing for a preset to change, so the button is disabled and says why, rather than opening a
+    // modal whose choice cannot sound.
+    const bool reverbHardware =
+        akseq::driver::driverSupportsReverb(facts_.currentDriverId.toStdString());
+    if (!reverbHardware) {
+      reverbButton_->setText(QString::fromStdString(
+          akseq::loc::tr("song.value.reverb.noHardware", {{"effect", effectName_.toStdString()}})));
+      reverbDelayVal_->setText(QStringLiteral("—"));
+    } else if (presetName != nullptr) {
       reverbButton_->setText(QString::fromStdString(akseq::loc::tr(
           "song.value.reverb.button",
           {{"preset", std::string(presetName)}, {"delay", QString::number(extentMs, 'f', 1).toStdString()}})));
@@ -1150,7 +1162,7 @@ void SongPanel::refresh() {
       reverbButton_->setText(QString::fromStdString(akseq::loc::tr("song.value.reverb.bypassed")));
       reverbDelayVal_->setText(QStringLiteral("0.0 ms"));
     }
-    reverbButton_->setEnabled(facts_.loaded);
+    reverbButton_->setEnabled(facts_.loaded && reverbHardware);
     // THE PS1 UNIT'S BUFFER IS THE SEQUENCE'S CHARGED ECHO AREA. The SPU2 branch above sets its own
     // two-window total; this line must stay inside the PS1 branch or it overwrites the SPU2 figure
     // (measured: the FFX card read 9,904 B - the import's backup-noise charge - instead of the two
