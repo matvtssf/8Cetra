@@ -5,6 +5,7 @@
 // a foreign base by name. Fixture-gated on the three corpus folders, clean SKIP without them.
 
 #include "akseq/codec/snes/akao_snes_v3.h"
+#include "akseq/edit/effect_lanes.h"
 #include "akseq/codec/snes/akao_snes_v3_convert.h"
 #include "akseq/codec/snes/sd2_suzuki_spc_encode.h"
 #include "akseq/codec/snes/suzuki_spc.h"
@@ -198,6 +199,77 @@ int main() {
         }
         codec::snes::SuzukiTargetSong bridged =
             codec::snes::suzukiToAkao(decodedSuzuki.value.sequence, bridge);
+
+        // THE RACK'S REVERB LANE ON THE RAW DECODE (the user, 2026-11-06: the lane must populate for
+        // every driver). A Suzuki document's echo commands are $FA/$FB with NO mask operand — the
+        // routing lives in the snapshot's captured EON, which the lane now seeds from — and the
+        // driver-aware branch must catch SourceDriver::SuzukiSnes, not just NinSnes.
+        {
+            const auto lanes =
+                akseq::edit::effectLanes(decodedSuzuki.value.sequence, 0);
+            const akseq::edit::EffectLane* echo = nullptr;
+            std::vector<std::pair<std::int32_t, int>> expectedEcho;
+            for (const auto& lane : lanes) {
+                if (lane.kind == akseq::edit::EffectKind::ReverbDepth) echo = &lane;
+            }
+            check(echo != nullptr && !echo->points.empty(),
+                  name + ": the raw decode's reverb lane carries the captured routing (" +
+                      std::to_string(echo != nullptr ? echo->points.size() : 0) + " point(s))");
+            if (echo != nullptr && !echo->points.empty()) {
+                // THE LAW, SIMULATED: seed the routing from the captured EON (the $FA carries no
+                // mask operand — it enables the captured state), walk the stream's echo commands
+                // with the lane's per-dialect law, and the lane's points must equal the resulting
+                // per-track routing over time. This is the ninspc_lanes_audit's mirror, applied to
+                // the Suzuki family; the defect it guards is the lane IGNORING the captured state
+                // (the old seed started from silence, so tracks with no own commands went dark).
+                const auto& captured = decodedSuzuki.value.sequence.snesEcho;
+                struct Cmd { std::int32_t tick; bool on; bool off; };
+                std::vector<Cmd> cmds;
+                for (const auto& track : decodedSuzuki.value.sequence.tracks) {
+                    for (const auto& e : track.events) {
+                        if (e.mnemonic == nullptr) continue;
+                        const std::string_view m(e.mnemonic);
+                        if (m == "EchoOn") cmds.push_back({e.tick, true, false});
+                        else if (m == "EchoOff") cmds.push_back({e.tick, false, true});
+                    }
+                }
+                bool enabled = captured.present && captured.enabled;
+                std::uint8_t mask = captured.routingMask;
+                bool routed = enabled && (mask & 1u) != 0;
+                bool havePoint = false;
+                if (routed) {
+                    expectedEcho.emplace_back(0, 1);
+                    havePoint = true;
+                }
+                std::sort(cmds.begin(), cmds.end(),
+                          [](const Cmd& a, const Cmd& b) { return a.tick < b.tick; });
+                for (const Cmd& c : cmds) {
+                    if (c.on) enabled = true;      // Suzuki's $FA leaves the captured mask in force
+                    if (c.off) { enabled = false; mask = 0; }
+                    const bool now = enabled && (mask & 1u) != 0;
+                    if (now != routed || (!havePoint && now)) {
+                        expectedEcho.emplace_back(c.tick, now ? 1 : 0);
+                        havePoint = true;
+                        routed = now;
+                    }
+                }
+                check(echo->points.size() == expectedEcho.size(),
+                      name + ": the reverb lane's point count equals the simulated routing (" +
+                          std::to_string(echo->points.size()) + " vs " +
+                          std::to_string(expectedEcho.size()) + ")");
+                const std::size_t shared =
+                    std::min(echo->points.size(), expectedEcho.size());
+                for (std::size_t i = 0; i < shared; ++i) {
+                    check(echo->points[i].tick == expectedEcho[i].first &&
+                              echo->points[i].value == expectedEcho[i].second,
+                          name + ": reverb lane point " + std::to_string(i) + " is (tick " +
+                              std::to_string(expectedEcho[i].first) + ", value " +
+                              std::to_string(expectedEcho[i].second) + "), got (tick " +
+                              std::to_string(echo->points[i].tick) + ", value " +
+                              std::to_string(echo->points[i].value) + ")");
+                }
+            }
+        }
 
         codec::snes::SpcExportOptions options;
         options.title = name;

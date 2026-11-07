@@ -606,7 +606,14 @@ NinSpcLanes deriveNinSpcLanes(const Sequence& sequence, std::uint8_t track) {
     for (const NinSpcEchoCommand& command : echoCommands) {
       if (command.on) {
         enabled = true;
-        mask = command.mask;
+        // THE TWO DIALECTS' ON COMMANDS CARRY DIFFERENT THINGS. The N-SPC $F5's operand is the EON
+        // mask, so it replaces the routing; the Suzuki $FA has NO operand (suzuki_spc.cpp pushes it
+        // empty) — it enables the snapshot's captured routing, which the seed above already loaded.
+        // Zeroing the mask here (the old unconditional write) turned every routed SD3/SMRPG track's
+        // lane dark the moment its stream said EchoOn.
+        if (sequence.driver != akseq::codec::akao::SourceDriver::SuzukiSnes) {
+          mask = command.mask;
+        }
       } else if (command.off) {
         enabled = false;
         mask = 0;
@@ -789,7 +796,8 @@ std::vector<EffectLane> effectLanes(const Sequence& sequence, std::uint8_t track
   // THE DRIVER-AWARE BRANCH (`Sequence::driver`, the document's own field). Everything below this line is
   // the AKAO vocabulary and stays exactly as it was for every AKAO-sourced document; an N-SPC document's
   // bytes are a different language and are read by deriveNinSpcLanes instead.
-  if (sequence.driver == akseq::codec::akao::SourceDriver::NinSnes) {
+  if (sequence.driver == akseq::codec::akao::SourceDriver::NinSnes ||
+      sequence.driver == akseq::codec::akao::SourceDriver::SuzukiSnes) {
     return deriveNinSpcLanes(sequence, track).lanes;
   }
   std::vector<EffectLane> lanes;
@@ -1410,7 +1418,8 @@ std::vector<EffectRackEntry> effectRack(const Sequence& sequence, std::uint8_t t
   // THE DRIVER-AWARE BRANCH, same rule as effectLanes: an N-SPC document gets the six effects its own
   // dialect can express, never one of the FF7-only rows (a row the source cannot carry is a tab that cannot
   // be true). Every other driver keeps the AKAO table below byte for byte.
-  if (sequence.driver == akseq::codec::akao::SourceDriver::NinSnes) {
+  if (sequence.driver == akseq::codec::akao::SourceDriver::NinSnes ||
+      sequence.driver == akseq::codec::akao::SourceDriver::SuzukiSnes) {
     const NinSpcLanes state = deriveNinSpcLanes(sequence, track);
     std::vector<EffectRackEntry> rows;
     const auto addRow = [&rows](EffectKind kind, bool inUse, bool on) {
