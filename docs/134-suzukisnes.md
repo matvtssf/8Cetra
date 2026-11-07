@@ -378,3 +378,77 @@ the it-export round's own work.
 * **SD3's per-song kits live outside the ROM's header block** (the game uploads them); the
   cartridge route's synthesised SD3 images therefore still carry no kit — the same data
   limit by another road.
+
+## 15. Round two — the user's named defects, measured and fixed (2026-11-07, later)
+
+The user's list: "the echo isn't playing back for SD3 or SMRPG… converting it to Impulse
+Tracker, there's only one sample outputting… even pitch bends don't work… The Sword Descends
+volumes are wrong, 104 Bowser's castle has bad samples, Hello Happy Kingdom is missing drum
+samples… the flute samples are bad". Every one measured this round; the first three are code
+defects, fixed in 19cb102; the sample complaints are mostly the data limit §14.4 measured —
+AND the user's binary was older than every fix (the dist had not been repackaged; that is
+the rule-5 trap this project has a section for). The dist now ships all of it
+(`8Cetra-4f9139a`).
+
+### 15.1 The echo was read from the wrong DSP registers (the defect whole)
+
+The Suzuki reader's clone of the N-SPC echo block read **ESA ($6D) as the delay, $6E as the
+feedback and ENDX ($7C) as the volume, with the enable flag inverted**; the N-SPC original
+(ninspc_spc.cpp:1528-1535) reads EDL $7D / EFB $0D / EVOL $2C / FLG bit 5 == 0. The snapshots
+carry real echo on every named song (SD3 101: EDL=5 EFB=$38 EVOL=$DC EON=$FF; Sword Descends:
+EDL=F EFB=$3D EVOL=$0D; every named song FLG bit 5 = 0 = ENABLED) — none of it reached
+playback. Fixed to the N-SPC law.
+
+### 15.2 The IT route passed the landed model (the single-sample defect)
+
+`exportItModule` handed the raw landed `seq_` to the writer; the writer's
+used-articulation pre-pass resolves programs through `articulationForProgram`, and the
+landed Suzuki model has `$DE` ProgChange events and no `0xA1` — every note resolved to
+program 0 and the module baked exactly ONE sample. Measured both routes
+(tests/suzuki_it_probe): SMRPG 101 = 16 samples bridged vs 1 landed; Sword Descends = 3 vs 1.
+The route now takes `exportSequence()` like every other export route (the 2026-11-05 PSF fix,
+which never reached this path).
+
+### 15.3 The pitch bends land; the pitch law itself is exact
+
+* `$E5` portamento = (ticks, signed semitones) applied to the sounding voice from its own
+  tick — the model's `0xA4` shape exactly (its own handler `$12FB` divides a 16-bit linear
+  step by the duration). Lands as `0xA4` directly.
+* `$F6` SlidePrev (SMRPG): the note STARTS at the previous key and ramps to its own key over
+  the operand's ticks. Lands as note + `0xA4 {length, previousKey − key}` — the model's slide
+  offset is FROM THE NOTE'S OWN KEY and cleared at note-on (player.cpp:1408-1429), so a
+  negative operand starts the ramp at the previous key and lands on the true one.
+* THE PITCH LAW VERDICT (the "flute samples are bad" hypothesis): sustained-window f0 A/B
+  against the oracle's soloed channel — SMRPG `103 In the Flower Garden` track 0 vs
+  spcplay `solo_channels=1`, 334 sustained windows, **median +0.7 cents**, the 0-cent bucket
+  holding 32.6%. The row law (table + stored-rate shift + loop correction, composed exactly as
+  the N-SPC builder does) is CORRECT; the earlier "-84 cents flat" was a median over
+  transition windows. Mix-level f0 medians are not a pitch statistic on this material;
+  sustained-window filtering is the instrument (tests/suzuki_render_probe now takes
+  `AKSEQ_SOLO_TRACK=N`).
+
+### 15.4 The sample complaints, separated
+
+* **Hello Happy Kingdom**: 8 of its 12 kit entries point at real samples (SRCN $11-$15, real
+  BRR at $93C3-$B9A9) and now sound through the zero-page kit path; 4 point at SRCN $FF whose
+  DIR slot is empty $FF bytes — the game loads those drums at hit-time, so the snapshot
+  cannot contain them (§14.4's data limit, oracle-confirmed).
+* **104 Bowser's Castle / Sword Descends**: their ENTIRE kits point at SRCN $FF → DIR[255] at
+  $F2ED = empty $FF bytes. Same data limit: those songs' drum samples are not in the
+  snapshot. Their MELODIC banks (13 rows each) decode fully and the flute-class rows measure
+  on-pitch (§15.3). With the new binary these songs' remaining audible differences should be
+  re-judged by ear; the named candidates left open are the vibrato rate/depth law (§14.5) and
+  the master-volume calibration.
+* **Sword Descends volumes**: its `$E0` sustain-level writes also CLEAR the sustain rate (the
+  handler ORs into ADSR2 under mask $E0); the bridge now emits the SR-zeroing cue beside the
+  level cue. Its A/B envelope correlation is 0.889 with the oracle at a constant lead-in.
+
+### 15.5 The tree at package time (multi-agent state, section 11h)
+
+The departed `glm:it-export` row left UNCOMMITTED WIP in `it_write.{h,cpp}` +
+`tests/it_write.cpp`; at HEAD the `it_write` gate is 501-checks green, with their WIP it
+fails 5 checks (notes lost on re-import, "program 0 articulation 0"). Their WIP was set
+aside (backups: `scratch/itwip-backup/`), the dist built WITHOUT it, and their files
+RESTORED untouched — never guess whether another agent's work is finished. glm:fix's
+song-info pane row was ACTIVE on `ui/song_panel.cpp`/`ui/shell.cpp`; those files compile
+green and are in the shipped build, but remain UNCOMMITTED and theirs.
