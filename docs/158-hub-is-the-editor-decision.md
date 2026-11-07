@@ -214,3 +214,10 @@ created it (clearing the EON route and rewriting the stream's EchoOn operand for
 the dialect's own vocabulary - documented opcodes for volume/pan/echo, a CLONE of the song's own measured command
 for vibrato/tremolo/pitch (a family the song never used is refused by name rather than fabricated). Both locales'
 sentences are deleted with it. Verified by ctest `source_effects` (17 checks).
+**Packaged 2026-11-07 10:40 (commit b04299c).** `dist\8Cetra\8Cetra.exe` is the first package whose note tools and
+effect rack work on imported source-byte songs. Package verification inside the isolated folder: import audit
+clean, launch screenshot, `--selftest-edit` PASS, `--selftest-ui` PASS, `--ui-strings` 331/331 resolved in en and
+ja. Against the DEPLOYED binary: ActRaiser (USA) song 3 and Super Mario World (USA) song 0 both import and their
+note-drag checks PASS (address 4660 -> model note 366, 7671 -> 28; the dragged note moves the requested 48 ticks,
+exactly one model note changes). Zip `dist\8Cetra-b04299c-win64.zip` with its `.sha256`; the previous package is
+kept under `dist\8Cetra-previous-f950622-20261107-*<stamp>*` by the owner-checkout backup, not by the pruning script.
