@@ -11918,9 +11918,14 @@ void MainWindow::applyPreviewOutputTarget(
       case akseq::config::AkaoVersion::SnesV3:
       case akseq::config::AkaoVersion::SnesV4:
       case akseq::config::AkaoVersion::NinSpcSpc700:
+      case akseq::config::AkaoVersion::SuzukiSnes:
+        // JOINED 2026-11-07: the Suzuki drivers' own code carries the S-DSP echo (the $FC
+        // handler writes EDL/ESA/EFB/EVOL; $FA/$FB write EON) and the 14-bit pitch register
+        // (ui/playback.cpp has the measured facts). An sd3/smrpg target plays the snapshot's
+        // echo instead of the PS1 reverb.
         return true;
       default:
-        return false;  // the Suzuki SPC700 engines stay out until their laws are measured
+        return false;
     }
   };
   const bool targetIsSnes = isSdspHardware(targetDriver->akaoVersion);

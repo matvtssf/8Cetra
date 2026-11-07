@@ -612,6 +612,17 @@ target_compile_definitions(suzuki_audit PRIVATE
 add_test(NAME suzuki_audit COMMAND suzuki_audit)
 set_tests_properties(suzuki_audit PROPERTIES SKIP_RETURN_CODE 3)
 
+# THE SUZUKI HEADLESS RENDER PROBE: the whole input path (decode -> bank -> bridge -> Player)
+# as a WAV, for the spcplay audio-oracle A/B. Fixture-gated like the gates above.
+add_executable(suzuki_render_probe suzuki_render_probe.cpp)
+target_link_libraries(suzuki_render_probe PRIVATE akseq_core)
+target_compile_options(suzuki_render_probe PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
+target_compile_definitions(suzuki_render_probe PRIVATE
+  "AKSEQ_SD3_DIR=\"${CMAKE_SOURCE_DIR}/SD3SNES\""
+  "AKSEQ_SMRPG_DIR=\"${CMAKE_SOURCE_DIR}/SMRPGSNES\"")
+add_test(NAME suzuki_render_probe COMMAND suzuki_render_probe ${CMAKE_BINARY_DIR}/render_out)
+set_tests_properties(suzuki_render_probe PROPERTIES SKIP_RETURN_CODE 3)
+
 # THE FF5 INSTRUMENT / SAMPLE BANK. Answers the question the mapping modal rests on — how a `$EA`
 # program number reaches a sample — and pins the three corrections this project made to its own
 # reading of the FF5 bank: the directory's second field is a LOOP ADDRESS and not a length, the

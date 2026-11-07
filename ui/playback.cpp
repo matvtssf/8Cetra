@@ -2193,10 +2193,10 @@ void applySourcePitchPolicy(akseq::play::PlayerOptions& options, const std::stri
   // bridge had already carried that echo onto the sequence. That is the "PlayStation LFO/pitch rules
   // for an S-DSP song" defect the user's vibrato report sits on top of.
   //
-  // The Suzuki SPC700 engines (sd2/sd3/smrpg, `AkaoVersion::SuzukiSnes`) are the same physical chip and
-  // are DELIBERATELY ABSENT below: this round measured nothing about their pitch/echo behaviour, and
-  // turning their PITCH RANGE or echo on without a measurement would be an unmeasured playback change
-  // in a different workstream. When their laws are measured this switch is where they join.
+ // The Suzuki SPC700 engines (sd3/smrpg, `AkaoVersion::SuzukiSnes`; sd2 is an AkaoVersion::SnesV3
+ // row) are the same physical chip and JOINED below on 2026-11-07, when their round measured the
+ // three facts this switch asks about (echo registers, 14-bit pitch register, PMON) in the drivers'
+ // own code (docs/134 follow-up).
   const auto isSdspHardware = [](const std::string& id) {
     const akseq::config::MusicSystemDriver* driver = akseq::config::driverById(id);
     if (driver == nullptr) return false;
@@ -2206,9 +2206,18 @@ void applySourcePitchPolicy(akseq::play::PlayerOptions& options, const std::stri
       case akseq::config::AkaoVersion::SnesV3:
       case akseq::config::AkaoVersion::SnesV4:
       case akseq::config::AkaoVersion::NinSpcSpc700:
+      case akseq::config::AkaoVersion::SuzukiSnes:
+        // THE SUZUKI ENGINES JOINED 2026-11-07, the round that measured their laws (docs/134
+        // follow-up): the drivers' own SPC700 code shows the same physical S-DSP everywhere —
+        // the $FC handler writes EDL/ESA/EFB/EVOL directly and $FA/$FB write EON, so the
+        // captured DSP registers ARE the song's echo; the pitch handler writes the 14-bit
+        // register from the $1802 semitone table; the $CB/$CC handlers write the PMON register.
+        // An sd3/smrpg target now plays the snapshot's echo (the user's "I am hearing Reverb.
+        // I should be hearing echo") instead of the PS1 network the bridge's reverb header
+        // stood up, and a Suzuki source gets the wrapping pitch register and the S-DSP PMON law.
         return true;
       default:
-        // PS1/PS2/NDS/IT rows, and the Suzuki engines (see the comment above).
+        // PS1/PS2/NDS/IT rows.
         return false;
     }
   };
