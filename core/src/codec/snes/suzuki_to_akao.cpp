@@ -8,6 +8,7 @@
 
 #include "akseq/codec/snes/suzuki_to_akao.h"
 
+#include "akseq/chip/psx_reverb.h"  // psxReverbFromEchoDelay: the export-side preset law
 #include "akseq/codec/snes/akao_snes_v1.h"          // kBpmPerPeriod
 #include "akseq/codec/snes/akao_snes_v4_convert.h"  // ff6SplitNoteLength / ff6Ff7NoteOpcode
 
@@ -525,6 +526,25 @@ SuzukiTargetSong suzukiToAkao(const Sequence& landed, const SuzukiTargetOptions&
                       "the snapshot",
                       echo.enabled ? 1 : 0, echo.routingMask, echo.delay, echo.delay * 16,
                       echo.feedback, echo.volume);
+        result.tally.push_back(line);
+    }
+
+    // THE PSX TARGET'S REVERB PRESET, from the snapshot's echo delay — the N-SPC bridge's law (the
+    // FF4/FF5 conversions' `psxReverbFromEchoDelay`, the user's Hall default). The 0xC2/0xEA events
+    // carry on/off and depth; the header's reverbType stands the PSX reverb NETWORK up, and it
+    // stayed 0 for every Suzuki conversion — exported PSFs and PSX-target sessions played dry while
+    // the source's echo was on. Disabled/EDL-0 songs stay 0 (an honest dry export). Inert under an
+    // S-DSP target, where the Player's snesEcho path replaces the PSX reverb.
+    if (echo.present && echo.enabled && echo.delay > 0) {
+        const chip::PsxReverbChoice choice =
+            chip::psxReverbFromEchoDelay(0, static_cast<double>(echo.delay) * 16.0);
+        out.reverbType = static_cast<std::uint16_t>(choice.reverbType);
+        char line[240];
+        std::snprintf(line, sizeof line,
+                      "reverb header: type %u '%s' chosen from the snapshot's echo delay "
+                      "(EDL %d = %d ms; longest path %.1f ms)",
+                      choice.reverbType, choice.presetName, echo.delay, echo.delay * 16,
+                      choice.presetLongestPathMs);
         result.tally.push_back(line);
     }
 

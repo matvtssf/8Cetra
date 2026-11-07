@@ -3,6 +3,7 @@
 
 #include "akseq/codec/snes/ninspc_to_akao.h"
 
+#include "akseq/chip/psx_reverb.h"  // psxReverbFromEchoDelay: the export-side preset law
 #include "akseq/codec/snes/akao_snes_v1.h"          // kBpmPerPeriod
 #include "akseq/codec/snes/akao_snes_v4_convert.h"  // ff6SplitNoteLength / ff6Ff7NoteOpcode
 #include "akseq/play/lfo_forms.h"  // kSdspSoftwareLfoShape: tell the Player this is the driver's own LFO
@@ -960,6 +961,29 @@ NinSpcTargetSong ninspcToAkao(const Sequence& landed, const NinSpcTargetOptions&
                       static_cast<int>(static_cast<std::int8_t>(echo.feedback)), echo.volume,
                       firSubstitutions > 0 ? " (a $F7 FIR index cannot be resolved from a "
                                              "snapshot; counted)" : "");
+        result.tally.push_back(line);
+    }
+
+    // THE PSX TARGET'S REVERB PRESET, from the snapshot's echo delay — the same law the FF4/FF5
+    // conversions run at their encode (`psxReverbFromEchoDelay`, the user's Hall default with the
+    // nearest-extent alternative reported). The bridge's 0xC2/0xEA events carry the on/off and the
+    // depth, but the AKAO header's reverbType is what stands the PSX reverb NETWORK up, and it
+    // stayed 0 for every N-SPC conversion: the exported PSF (and the live session under a PSX
+    // target) played with the reverb unit dark while the source's echo was plainly on (measured
+    // 2026-11-06 in the real FF7 player: the export carried ReverbOn + depth 3870 and a type-0
+    // header; the driver's reverb registers never left their boot state). A song with the echo
+    // disabled or an EDL of 0 stays 0 — an honest dry export. Inert under an S-DSP target, where
+    // the Player's snesEcho path replaces the PSX reverb entirely.
+    if (echo.present && echo.enabled && echo.delay > 0) {
+        const chip::PsxReverbChoice choice =
+            chip::psxReverbFromEchoDelay(0, static_cast<double>(echo.delay) * 16.0);
+        result.sequence.reverbType = static_cast<std::uint16_t>(choice.reverbType);
+        char line[240];
+        std::snprintf(line, sizeof line,
+                      "reverb header: type %u '%s' chosen from the snapshot's echo delay "
+                      "(EDL %d = %d ms; longest path %.1f ms)",
+                      choice.reverbType, choice.presetName, echo.delay, echo.delay * 16,
+                      choice.presetLongestPathMs);
         result.tally.push_back(line);
     }
 
