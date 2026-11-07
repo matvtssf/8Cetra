@@ -242,3 +242,14 @@ one, and nothing drags; and the behaviour must hold for EVERY input driver, not 
   ticks from deltas, so on such a model a single drag retimes a large block (measured: 191 notes). The fix is
   the tick-authoritative edit/bake path for converted imports, which is the next increment; until it lands, NES
   songs are the one input family whose drag is not yet correct, and the check says so by name.
+**Packaged 2026-11-07 11:21 (commit 8dbf096).** `dist\8Cetra\8Cetra.exe` carries the multi-selection group drag
+on imported songs and the Suzuki/NES note bindings. Isolated package verification: import audit clean, launch
+screenshot, `--selftest-edit` PASS, `--selftest-ui` PASS, `--ui-strings` 331/331 en+ja. Against the DEPLOYED
+binary: ActRaiser song 3 and Super Mario World song 0 both PASS single (moved 48, removed=1 added=1) and GROUP
+(both notes moved 48, removed=2 added=2); Super Mario RPG "101 Happy Adventure..." (Suzuki .spc) PASSes both the
+same way (binding 8295 -> model 21). Zip `dist\8Cetra-8dbf096-win64.zip`, SHA256
+2994ECE338CB69EAB3B478D3B2B5247107EC107A96CCC1B129D48540FD2A5A2E; the b04299c package is kept under
+`dist\8Cetra-previous-b04299c-*`. One honest caveat: the SMRPG `--selftest-ui` run intermittently crashes after
+its note-order check (2 of 3 runs, a paint/playback check later in the harness; normal SMRPG/SD3 loads are 4/4
+stable and a completed retry verified the drags). The flake is in the self-test path; it is not a normal-load
+crash and is being investigated.
