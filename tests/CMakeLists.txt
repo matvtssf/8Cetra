@@ -146,6 +146,13 @@ target_link_libraries(edit_undo PRIVATE akseq_core)
 # a successful one must move the track's loop byte offsets. Fixture-free.
 add_executable(edit_shift edit_shift.cpp)
 target_link_libraries(edit_shift PRIVATE akseq_core)
+# NOTE EDITING FOR SOURCE-BYTE DOCUMENTS (docs/158; the owner's 2026-11-07 ruling). Fixture-free: the landed
+# N-SPC/NES model is built in the test, and the checks pin the move/duration/key/delete/split/insert/transpose
+# contracts including the tie group, the neighbour bounds, the achieved distance and branch-target remapping.
+add_executable(source_notes source_notes.cpp)
+target_link_libraries(source_notes PRIVATE akseq_core)
+target_compile_options(source_notes PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
+add_test(NAME source_notes COMMAND source_notes)
 
 # Arrangement layout for the two-pane editor. No fixtures: it is pure geometry over a
 # Sequence, so it must be provable without a song file.

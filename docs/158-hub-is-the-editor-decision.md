@@ -180,3 +180,35 @@ ui-strings en+ja).
 docs/120 (the hub plan and its phases), docs/154 (hub schema v0), docs/155 (`.8CT`), docs/156 (H2+ schedule
 and the landed increments), docs/132 (N-SPC laws and the old native-path ruling), docs/134 (Suzuki laws),
 docs/36-38 (NES engines), docs/STATE.md, `core/include/akseq/hub/*`, `docs/handoff-deepseek-song-info.md`.
+## 158.8 2026-11-07 correction: nothing is read-only because of its source
+
+The owner, after moving notes on an imported Super Mario World song: *"This should not show for ANYTHING because
+imported music is ALWAYS editable as the output music. editing the music is NOT changing the source, and nothing
+in this editor SHOULD EVER be considered read-only from source."*
+
+That is now the rule, and the previous stop-gap is retired. Between 2026-11-06 and 2026-11-07 the note tools
+refused source-byte documents with `status.edit.sourceonly` because the AKAO edit primitives would have rewritten
+the source driver's bytes. **The refusal was the wrong answer**: the decoded model is the editable output
+document; the original image is the native anchor/provenance, exactly as D158-1 already said. The refusal is gone
+from the note tools (and the sentence was deleted from both locale catalogs).
+
+What replaced it is `core/include/akseq/edit/source_notes.h`: model-field note operations for the source-byte
+families - move (duration kept, the note and its ties travel, neighbours bounded, achieved distance reported),
+key (the note byte shifts by the same semitone delta, preserving the stream's transpose state), duration (ties
+re-anchored, clamped to the room), delete (a silent gap the writer pads), insert/split/duplicate (insert grows the
+timeline through the same rule the AKAO insert path uses, and branch targets are remapped through event
+identities), and transpose. The same-driver writers re-encode from these model fields (the N-SPC writer's
+flattened stream timing comes from the model's ticks and explicit duration bytes), so an edit reaches the output
+without pretending the source bytes are AKAO ones.
+
+ONE MORE BINDING: the player timeline is the bridge's RE-TIMED conversion, so its ticks/indices are not the
+model's. The N-SPC bridge now stamps each converted note's unused `target` field with the source model event's
+index (1-based), and `resolveModelEventIndex` maps through it. Verified headlessly on the real songs: an
+ActRaiser later loop pass (address 4660) binds to its own model note 366, a Super Mario World pass (address 7671)
+to note 28; dragging each through the view moved that note by the requested 48 ticks, exactly one model note
+changed, and the duration was preserved (`--selftest-ui` on both ROMs, note-drag lines PASS).
+
+Remaining source-of-source refusals: the effect rack's add/delete on source-byte documents still carries its own
+message (`effect.add.sourceOnly` / `effect.delete.sourceOnly`); that is the next increment (delete is a
+command-family removal + the EON routing bake; add needs the dialect's command table and is being wired after
+this record lands).

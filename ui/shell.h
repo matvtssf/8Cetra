@@ -1030,10 +1030,14 @@ class MainWindow : public QMainWindow {
   // stops one edit path from losing the undo record or the playback position while another keeps it.
   void deleteSelectedNote();
   void deleteSelectedNotes();
-  // True when this document's bytes are the SOURCE driver's own (an imported NES / N-SPC / Suzuki song):
-  // the note tools and the rack's node edits are AKAO byte primitives and must refuse rather than rewrite
-  // another driver's opcodes. Shows the catalog sentence when it returns true.
-  [[nodiscard]] bool refuseSourceByteEdit();
+  // True when this document's model carries its SOURCE driver's own bytes (imported NES / N-SPC / Suzuki song).
+  // Those documents are editable through the `edit/source_notes` model-field primitives - the owner's ruling,
+  // 2026-11-07: imported music is always editable as the output music; the source image is only the anchor.
+  [[nodiscard]] bool isSourceByteDocument() const;
+  void sourceMoveSelectedNotes(int deltaKey, std::int32_t deltaTicks);
+  void sourceDeleteSelectedNotes();
+  void sourceInsertNoteAtSelection();
+  void sourceTransposeSelection(int semitones, bool wholeSong);
   // Move EVERY note in the piano roll's current multi-selection by the same distance, as ONE undo step.
   // The view reports deltas and not a target tick: a selection has no single target, and the view's axis is
   // the UNROLLED timeline while the model's ticks are not. A dry run on a copy runs first, so a refusal

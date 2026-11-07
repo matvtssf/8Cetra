@@ -52,6 +52,10 @@ set(AKSEQ_CORE_SOURCES
   src/view/score.cpp
   src/view/score_effects.cpp
   src/edit/song_edit.cpp
+  # NOTE EDITING FOR SOURCE-BYTE DOCUMENTS (docs/158; the owner's 2026-11-07 ruling that imported music is always
+  # editable as the output music): model-field note operations for N-SPC/Suzuki/NES documents, whose events are not
+  # AKAO bytes. The source image stays the native anchor; the same-driver writer re-encodes from these fields.
+  src/edit/source_notes.cpp
   src/edit/undo.cpp
   src/edit/loop_regions.cpp
   src/edit/slur_spans.cpp

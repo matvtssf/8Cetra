@@ -44,6 +44,11 @@ struct Build {
     // cell the note velocity also lives in) makes the last writer win instead of the product.
     int masterVol = 0xFF;
     int trackVol = 0xFF;
+    // THE MODEL EVENT THIS CONVERTED EVENT CAME FROM, as a 1-based binding (0 = not a note). The player
+    // timeline is a re-timed conversion, so its ticks are not the model's; the note tools need the source
+    // event to edit, and the binding travels in the converted event's unused `target` field so the
+    // expanded timeline (which copies events) keeps it through loop repetition.
+    std::uint32_t sourceBinding = 0;
 
     // A NOTE WHOSE BEND STARTS LATER THAN ITS COMMAND. The N-SPC `$F9` (pitch slide) and `$F1`/
     // `$F2` (pitch envelope) carry a DELAY as operand 0; the model's `0xA4` has no delay field, so
@@ -279,6 +284,7 @@ struct Build {
         e.deltaTime = span;
         e.duration = sounded;
         e.key = key;
+        e.target = sourceBinding;
         pushEvent(e);
         if (sounded < span && gapCount != nullptr) ++*gapCount;
     }
@@ -447,7 +453,9 @@ NinSpcTargetSong ninspcToAkao(const Sequence& landed, const NinSpcTargetOptions&
             // voices 1-6 dry whatever the mask said.
         }
 
-        for (const Event& e : landed.tracks[t].events) {
+        for (std::size_t sourceIndex = 0; sourceIndex < landed.tracks[t].events.size(); ++sourceIndex) {
+            const Event& e = landed.tracks[t].events[sourceIndex];
+            build.sourceBinding = static_cast<std::uint32_t>(sourceIndex) + 1;
             // NOTE PARAMS first: they set the gate/velocity state the following notes read, and
             // the velocity rides the expression cell exactly as VGMTrans's volume/2 law does —
             // the expression cell is the velocity's ALONE now; the master volume multiplies into

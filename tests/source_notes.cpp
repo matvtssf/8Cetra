@@ -1,0 +1,278 @@
+// Tests for note editing on SOURCE-BYTE documents (docs/158; the user's 2026-11-07 ruling that imported music is
+// always editable as the output music).
+//
+// What is pinned: a move keeps the duration and moves the note plus its ties while every other event keeps its
+// absolute tick; a move is bounded by musical reality (neighbouring notes) and reports the achieved distance; a
+// key edit shifts the note byte by the semitone delta; a duration edit re-anchors the ties and clamps to the room;
+// delete frees a silent gap; split and insert keep the model ordered (insert grows the timeline); branch targets
+// survive an insertion; transpose skips out-of-range notes; and every operation leaves the track tick-ordered.
+//
+// Fixture-free: the source model is built in the test.
+
+#include "akseq/edit/source_notes.h"
+
+#include "akseq/codec/akao/akao_seq.h"
+
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <string>
+#include <vector>
+
+namespace {
+
+int g_checks = 0;
+int g_failures = 0;
+
+void check(bool condition, const std::string& what) {
+  ++g_checks;
+  if (!condition) {
+    ++g_failures;
+    std::printf("  FAIL: %s\n", what.c_str());
+  }
+}
+
+using akseq::codec::akao::Category;
+using akseq::codec::akao::Event;
+using akseq::codec::akao::Sequence;
+using akseq::codec::akao::SourceDriver;
+using akseq::codec::akao::Track;
+
+Event makeNote(std::int32_t tick, std::int32_t span, int key, std::uint32_t offset) {
+  Event note;
+  note.category = Category::Note;
+  note.mnemonic = "Note";
+  note.opcode = static_cast<std::uint8_t>(0x80 + key - 24);
+  note.key = key;
+  note.tick = tick;
+  note.duration = span;
+  note.deltaTime = span;
+  note.offset = offset;
+  note.raw[0] = note.opcode;
+  return note;
+}
+
+Sequence makeSequence() {
+  Sequence sequence;
+  sequence.ppqn = 48;
+  sequence.driver = SourceDriver::NinSnes;
+  Track track;
+  track.endTick = 120;
+  track.events.push_back(makeNote(0, 24, 60, 0x100));
+  track.events.push_back(makeNote(48, 24, 64, 0x110));
+  track.events.push_back(makeNote(96, 24, 60, 0x120));
+  sequence.tracks = {track};
+  return sequence;
+}
+
+std::size_t findNoteAt(const Sequence& sequence, std::size_t trackIndex, std::int32_t tick) {
+  for (std::size_t i = 0; i < sequence.tracks[trackIndex].events.size(); ++i) {
+    const Event& event = sequence.tracks[trackIndex].events[i];
+    if (event.category == Category::Note && event.tick == tick) return i;
+  }
+  return static_cast<std::size_t>(-1);
+}
+
+bool tickOrdered(const Sequence& sequence, std::size_t trackIndex) {
+  std::int32_t last = 0;
+  for (const Event& event : sequence.tracks[trackIndex].events) {
+    if (event.tick < last) return false;
+    last = event.tick;
+  }
+  return true;
+}
+
+std::size_t countEvents(const Sequence& sequence, std::size_t trackIndex, Category category) {
+  std::size_t count = 0;
+  for (const Event& event : sequence.tracks[trackIndex].events) {
+    if (event.category == category) ++count;
+  }
+  return count;
+}
+
+}  // namespace
+
+int main() {
+  using namespace akseq::edit;
+
+  std::printf("== source notes: the driver predicate ==\n");
+  {
+    Sequence source = makeSequence();
+    check(isSourceByteDocument(source), "predicate: an N-SPC model is a source-byte document");
+    Sequence akao = makeSequence();
+    akao.driver = SourceDriver::Akao;
+    check(!isSourceByteDocument(akao), "predicate: an AKAO model is not");
+  }
+
+  std::printf("== source notes: move keeps duration, bounds, achieved distance ==\n");
+  {
+    Sequence sequence = makeSequence();
+    const std::size_t index = findNoteAt(sequence, 0, 48);
+    const SourceNoteResult moved = moveSourceNote(sequence, 0, index, 60);
+    check(moved.ok() && moved.movedTicks == 12, "move: the note moved +12 ticks: " + moved.detail);
+    check(findNoteAt(sequence, 0, 60) != static_cast<std::size_t>(-1), "move: the note is at tick 60");
+    check(findNoteAt(sequence, 0, 0) != static_cast<std::size_t>(-1) &&
+              findNoteAt(sequence, 0, 96) != static_cast<std::size_t>(-1),
+          "move: the other notes keep their absolute ticks");
+    const std::size_t now = findNoteAt(sequence, 0, 60);
+    check(sequence.tracks[0].events[now].duration == 24 && sequence.tracks[0].events[now].deltaTime == 24,
+          "move: the duration is unchanged");
+    check(tickOrdered(sequence, 0), "move: the track stays tick-ordered");
+  }
+  {
+    Sequence sequence = makeSequence();
+    const std::size_t index = findNoteAt(sequence, 0, 48);
+    const SourceNoteResult moved = moveSourceNote(sequence, 0, index, 12);
+    check(moved.ok() && moved.movedTicks == -24, "move: an overlap is clamped to the previous note's end");
+    check(findNoteAt(sequence, 0, 24) != static_cast<std::size_t>(-1),
+          "move: the clamped note sits at tick 24");
+  }
+  {
+    Sequence sequence = makeSequence();
+    const std::size_t index = findNoteAt(sequence, 0, 48);
+    const SourceNoteResult moved = moveSourceNote(sequence, 0, index, 90);
+    check(moved.ok() && moved.movedTicks == 24, "move: a later target is clamped before the next note");
+    check(findNoteAt(sequence, 0, 72) != static_cast<std::size_t>(-1),
+          "move: the clamped note sits at tick 72");
+  }
+  {
+    Sequence sequence = makeSequence();
+    // two adjacent notes: there is no room for the later one to start any earlier
+    sequence.tracks[0].events = {makeNote(0, 24, 60, 1), makeNote(24, 24, 62, 2)};
+    const SourceNoteResult moved = moveSourceNote(sequence, 0, 1, 0);
+    check(moved.ok() && moved.movedTicks == 0, "move: a note with no room reports a zero-distance move");
+  }
+
+  std::printf("== source notes: key, duration, ties ==\n");
+  {
+    Sequence sequence = makeSequence();
+    const std::size_t index = findNoteAt(sequence, 0, 48);
+    const SourceNoteResult key = setSourceNoteKey(sequence, 0, index, 72);
+    check(key.ok() && sequence.tracks[0].events[index].key == 72 &&
+              sequence.tracks[0].events[index].opcode == static_cast<std::uint8_t>(0x80 + 72 - 24),
+          "key: the key and the note byte move by the same semitone delta");
+  }
+  {
+    Sequence sequence = makeSequence();
+    sequence.tracks[0].events[1] = makeNote(48, 24, 90, 2);  // opcode 0xC2
+    const std::size_t index = findNoteAt(sequence, 0, 48);
+    const SourceNoteResult key = setSourceNoteKey(sequence, 0, index, 102);
+    check(!key.ok() && key.detail.find("range") != std::string::npos,
+          "key: a target outside the driver's note range is refused");
+  }
+  {
+    Sequence sequence = makeSequence();
+    const std::size_t index = findNoteAt(sequence, 0, 48);
+    const SourceNoteResult duration = setSourceNoteDuration(sequence, 0, index, 12);
+    check(duration.ok() && sequence.tracks[0].events[index].duration == 12,
+          "duration: a shorter duration is applied");
+    const SourceNoteResult clamped = setSourceNoteDuration(sequence, 0, index, 100);
+    check(clamped.ok() && sequence.tracks[0].events[index].duration == 48,
+          "duration: growth is clamped to the room before the next note");
+  }
+  {
+    Sequence sequence = makeSequence();
+    // give the first note a tie that continues it
+    Event tie;
+    tie.category = Category::Tie;
+    tie.mnemonic = "Tie";
+    tie.opcode = 0xC6;
+    tie.tick = 24;
+    tie.duration = 12;
+    tie.deltaTime = 12;
+    tie.offset = 0x101;
+    sequence.tracks[0].events.insert(sequence.tracks[0].events.begin() + 1, tie);
+    const SourceNoteResult duration = setSourceNoteDuration(sequence, 0, 0, 6);
+    check(duration.ok(), "ties: a duration edit on a tied note succeeds: " + duration.detail);
+    check(sequence.tracks[0].events[1].category == Category::Tie &&
+              sequence.tracks[0].events[1].tick == 6,
+          "ties: the tie is re-anchored to the new note end");
+  }
+
+  std::printf("== source notes: delete, split, insert, transpose ==\n");
+  {
+    Sequence sequence = makeSequence();
+    const std::size_t index = findNoteAt(sequence, 0, 48);
+    const SourceNoteResult deleted = deleteSourceNote(sequence, 0, index);
+    check(deleted.ok() && countEvents(sequence, 0, Category::Note) == 2,
+          "delete: the note is removed");
+    check(findNoteAt(sequence, 0, 96) != static_cast<std::size_t>(-1),
+          "delete: the later note keeps its absolute tick (the gap is silent)");
+  }
+  {
+    Sequence sequence = makeSequence();
+    const SourceNoteResult split = splitSourceNote(sequence, 0, 0, 12);
+    check(split.ok() && countEvents(sequence, 0, Category::Note) == 4,
+          "split: the note becomes two notes");
+    check(findNoteAt(sequence, 0, 0) != static_cast<std::size_t>(-1) &&
+              findNoteAt(sequence, 0, 12) != static_cast<std::size_t>(-1),
+          "split: the head and tail sit at their ticks");
+    check(findNoteAt(sequence, 0, 48) != static_cast<std::size_t>(-1),
+          "split: no other event moved");
+  }
+  {
+    Sequence sequence = makeSequence();
+    const SourceNoteResult inserted = insertSourceNote(sequence, 0, 0, 67, 24, 12);
+    check(inserted.ok() && countEvents(sequence, 0, Category::Note) == 4,
+          "insert: the new note is in the track");
+    check(findNoteAt(sequence, 0, 24) != static_cast<std::size_t>(-1),
+          "insert: the new note sits at the requested tick");
+    check(findNoteAt(sequence, 0, 60) != static_cast<std::size_t>(-1) &&
+              findNoteAt(sequence, 0, 108) != static_cast<std::size_t>(-1),
+          "insert: the timeline grows, so later notes shift by the inserted duration");
+    check(tickOrdered(sequence, 0), "insert: the track stays tick-ordered");
+  }
+  {
+    // Branch indices survive an insertion (a NES loop edge points at its LoopStart by event index).
+    Sequence sequence;
+    sequence.ppqn = 48;
+    sequence.driver = SourceDriver::Nes;
+    Track track;
+    track.endTick = 96;
+    track.events.push_back(makeNote(0, 24, 60, 10));
+    Event start;
+    start.category = Category::Loop;
+    start.mnemonic = "LoopStart";
+    start.tick = 24;
+    start.offset = 11;
+    track.events.push_back(start);
+    track.events.push_back(makeNote(48, 24, 62, 12));
+    Event end;
+    end.category = Category::Loop;
+    end.mnemonic = "LoopUntil";
+    end.tick = 72;
+    end.operand = 2;
+    end.target = 1;  // the LoopStart's event index
+    end.offset = 13;
+    track.events.push_back(end);
+    sequence.tracks = {track};
+    const SourceNoteResult inserted = insertSourceNote(sequence, 0, 0, 64, 0, 12);
+    check(inserted.ok(), "branches: the insertion succeeds across loop edges: " + inserted.detail);
+    std::size_t loopStartIndex = static_cast<std::size_t>(-1);
+    std::uint32_t loopTarget = 0;
+    for (std::size_t i = 0; i < sequence.tracks[0].events.size(); ++i) {
+      const Event& event = sequence.tracks[0].events[i];
+      if (event.mnemonic != nullptr && std::string(event.mnemonic) == "LoopStart") loopStartIndex = i;
+      if (event.mnemonic != nullptr && std::string(event.mnemonic) == "LoopUntil") loopTarget = event.target;
+    }
+    check(loopStartIndex != static_cast<std::size_t>(-1) && loopTarget == loopStartIndex,
+          "branches: the loop edge still points at its LoopStart after the insertion");
+  }
+  {
+    Sequence sequence = makeSequence();
+    std::size_t skipped = 0;
+    const std::size_t moved = transposeSourceNotes(sequence, 0, 2, &skipped);
+    check(moved == 3 && skipped == 0, "transpose: every note moves");
+    check(sequence.tracks[0].events[0].key == 62, "transpose: the key follows the semitones");
+  }
+  {
+    Sequence sequence = makeSequence();
+    sequence.tracks[0].events[2] = makeNote(96, 24, 90, 3);  // opcode 0xC2
+    std::size_t skipped = 0;
+    const std::size_t moved = transposeSourceNotes(sequence, -1, 12, &skipped);
+    check(moved == 2 && skipped == 1, "transpose: a note that would leave the range is skipped and counted");
+  }
+
+  std::printf("source notes: %d check(s), %d failure(s)\n", g_checks, g_failures);
+  return g_failures == 0 ? 0 : 1;
+}
