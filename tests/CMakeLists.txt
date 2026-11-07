@@ -341,6 +341,21 @@ add_executable(source_byte_projection source_byte_projection.cpp)
 target_link_libraries(source_byte_projection PRIVATE akseq_core)
 target_compile_options(source_byte_projection PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
 add_test(NAME source_byte_projection COMMAND source_byte_projection)
+# HUB EDIT PRIMITIVES (docs/158 Phase 2, docs/159 §159.3.1): every edit's bounds (nothing clamps silently),
+# canonical ordering after a move, lane-family removal (the editor half of deleting an effect tab), the echo
+# object's separate identity, the native-anchor staleness rule, the JSON round-trip and the planner ledger after
+# a lane removal.
+add_executable(hub_editor hub_editor.cpp)
+target_link_libraries(hub_editor PRIVATE akseq_core)
+target_compile_options(hub_editor PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
+add_test(NAME hub_editor COMMAND hub_editor)
+# SAME-DRIVER EFFECT BAKE (docs/158 Phase 2, docs/159 §159.3.2): an unedited projection bakes to no change; a
+# removed volume/pan lane removes only its own native commands; a removed reverb-send lane clears the EON bit and the
+# stream's EchoOn operand follows; a cleared hub echo disables the captured echo; foreign docs are refused.
+add_executable(source_byte_effect_bake source_byte_effect_bake.cpp)
+target_link_libraries(source_byte_effect_bake PRIVATE akseq_core)
+target_compile_options(source_byte_effect_bake PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
+add_test(NAME source_byte_effect_bake COMMAND source_byte_effect_bake)
 # HUB PLANNER + LEDGER AUDIT (docs/156 increment 6): decisions follow the capability table, every lane the
 # projection removes is named, and the checker catches both an unexplained difference and a false claim.
 add_executable(hub_planner hub_planner.cpp)

@@ -158,6 +158,14 @@ set(AKSEQ_CORE_SOURCES
   # documents carry their own driver's opcodes; this projects them into the neutral hub with their family
   # tempo law, driver-aware effect lanes, captured S-DSP echo, transcoded bank and the named not-projected lanes.
   src/hub/source_byte_projection.cpp
+  # THE HUB EDIT PRIMITIVES (docs/158 Phase 2, docs/159 §159.3.1): bounds-checked, target-independent edits on a
+  # HubScore (notes, level lanes, typed lanes, echo) plus the native-anchor staleness rule; the editor migration
+  # calls these instead of each shell handler growing its own bounds logic.
+  src/hub/editor.cpp
+  # THE SAME-DRIVER EFFECT BAKE (docs/158 Phase 2, docs/159 §159.3.2): reconciles the hub's volume/pan/reverb-send
+  # and echo state back into an N-SPC/Suzuki document's own effect commands. Deletion-only for now; an unedited
+  # projection must bake to no change (insertion/value sync are the next increments).
+  src/hub/source_byte_effect_bake.cpp
   src/codec/snes/akao_snes_v1.cpp
   # THE IMPORT-DRIVER SCHEMA: one registry, so a new SNES input driver is added by implementing the
   # interface and adding an entry, rather than by editing a chain of `if`s across the shell.
