@@ -491,6 +491,9 @@ struct BuildTally {
   int retriggerOverriddenEffects = 0;  // Q cells that displaced a command (the members were exempted)
   int panCellsFoldedToHeader = 0;      // constant-pan Xxx cells replaced by the channel's default pan
   int instrumentsDeduplicated = 0;     // byte-identical written instruments merged into their first copy
+  int pitchBendRuns = 0;               // 0xA4 bends written as Exx/Fxx portamento runs
+  int glideOverriddenEffects = 0;      // G FF cells that displaced a command on a slur-target row
+  int bendsOverriddenEffects = 0;      // Exx/Fxx cells that displaced a command on a bend row
   int cutsOverriddenEffects = 0;     // SCx cells that displaced a command (a lost cut rings forever)
   int instrumentsDroppedByCeiling = 0;
   int modelSampleUnresolved = 0;
@@ -547,6 +550,11 @@ struct TrackState {
   // later notes of a slur run and omits the instrument column (a glide keeps the sounding sample).
   bool slur = false;
   int slurNotes = 0;
+  // THE PLAYER'S SLUR LAW (player.cpp: `slurred = slurOfTrack && prevNoteEndOfTrack >= tick`, with
+  // prevNoteEndOfTrack = noteTick + max(duration, 1)): a note is a glide target whenever the slur is
+  // on AND the previous note on the track is still sounding — no "the run's first note attacks" rule.
+  std::int32_t prevNoteEnd = -1;
+  std::size_t lastPendingIndex = static_cast<std::size_t>(-1);
   int lastNoteProgram = -1;
   std::vector<std::int32_t> instantReleaseTicks;  // the it-import 254 class lives here
 };
@@ -562,6 +570,7 @@ struct PendingNote {
   std::int32_t endTick = 0;
   bool slurred = false;      // part of a 0xCC..0xCD run: a glide target, so no note-off at its end
   bool retriggerMember = false;  // a Qxy run member: its cell is removed, its off belongs to the run
+  bool heldIntoGlide = false;    // the NEXT note glides from this one: no end-cut, it must keep sounding
 };
 
 // A RETRIGGER RUN (the user's 2026-11-07 report: drum rolls — the same note repeating quickly): at least
@@ -1328,6 +1337,52 @@ class SongBuilder {
             track.expression = target;
             break;
           }
+          case 0xA4: {  // PitchSlide: the model's bend — a signed semitone ramp over `length` ticks.
+            // IT's own bends are Exx (down) / Fxx (up): a portamento of 4*param linear units per IT
+            // tick, 64 units = one semitone (ITTECH.TXT; the importer reads the same law back). The
+            // model's law (player.cpp): raw[0] = the length in model ticks (0 = 256), raw[1] = SIGNED
+            // semitones. The param is ROUNDED UP so the rate is never short, and the cells cover only
+            // the IT ticks the slide needs — the total lands on the target semitones instead of
+            // overshooting (a rounded-down rate bent 2 semitones into 3 on a 48-tick slide). The
+            // S-DSP additive trajectory (a wrapping 14-bit register ramp) has no IT equivalent; the
+            // linear rate is the approximation, reported.
+            const int length = event.raw[0] == 0 ? 256 : static_cast<int>(event.raw[0]);
+            const int semitones = static_cast<int>(static_cast<std::int8_t>(event.raw[1]));
+            if (semitones == 0 || length <= 0) break;
+            const double itTicks = static_cast<double>(std::max(length, 1)) *
+                                   static_cast<double>(timing_.tickScale);
+            const double targetUnitsPerItTick =
+                std::fabs(static_cast<double>(semitones) * 64.0) / itTicks;
+            if (targetUnitsPerItTick <= 0.0) break;
+            const bool up = semitones > 0;
+            const std::uint8_t letter = up ? effectByte('F') : effectByte('E');
+            const int param =
+                clampInt(static_cast<int>(std::ceil(targetUnitsPerItTick / 4.0)), 1, 255);
+            const double actualUnitsPerItTick = 4.0 * param;
+            const double spanItTicks = std::fabs(static_cast<double>(semitones) * 64.0) /
+                                       actualUnitsPerItTick;
+            const double itTicksPerRow =
+                static_cast<double>(timing_.rowTicks) / static_cast<double>(timing_.tickScale);
+            // THE BEND TAKES ITS ROWS' COLUMNS BY FORCE too: a bend whose cells lose to pans or LFO
+            // re-sets does not happen (measured on Mako Reactor, where 1314 pan cells blanketed the
+            // effect columns). The displaced command is counted; a paused vibrato row is cheaper than
+            // a bend that never slides.
+            int placed = 0;
+            double covered = 0.0;
+            for (int row = timing_.rowFloorFor(event.tick); row < timing_.totalRows; ++row) {
+              if (covered >= spanItTicks) break;
+              Cell& bendCell = grid_[cellIndex(t, row)];
+              if (bendCell.effect != kNone && bendCell.effect != static_cast<std::int16_t>(letter)) {
+                ++tally_.bendsOverriddenEffects;
+              }
+              bendCell.effect = static_cast<std::int16_t>(letter);
+              bendCell.param = param;
+              ++placed;
+              covered += itTicksPerRow;
+            }
+            if (placed > 0) ++tally_.pitchBendRuns;
+            break;
+          }
           case 0xAA:  // Pan
             track.pan = event.operand & 0x7F;
             placePanCell(t, track.pan, event.tick);
@@ -1393,8 +1448,13 @@ class SongBuilder {
           // the tracker equivalent is `Gxx` (tone portamento) on the target notes, so the state feeds
           // `placeNote`, which emits `G FF` for every note after the first in the run. See docs/141 §3.7.
           case 0xCC:  // SlurOn
+            // A REPEATED CC CONTINUES THE RUN. The importer's GFF/G9 convention bakes a SlurOn
+            // immediately before EVERY slurred note (it_import's slur rule), so a real song carries
+            // CC,note,CC,note,...,CD — measured on Awakening: 24 CCs against 6 CDs. Resetting the
+            // counter on every CC made each note the run's "first" note, so none ever became a glide
+            // target and every slur vanished. Only a fresh run (slur was off) starts counting.
+            if (!track.slur) track.slurNotes = 0;
             track.slur = true;
-            track.slurNotes = 0;
             break;
           case 0xCD:  // SlurOff
             if (track.slur) ++tally_.slurRuns;
@@ -1534,6 +1594,7 @@ class SongBuilder {
         const PendingNote& note = pendingNotes[i];
         if (note.endTick <= note.tick) continue;
         if (note.retriggerMember) continue;  // the roll's off is the last member's
+        if (note.heldIntoGlide) continue;    // the next note glides from this one; it must keep sounding
         bool midSlur = false;
         if (note.slurred && i + 1 < pendingNotes.size() && pendingNotes[i + 1].track == note.track &&
             pendingNotes[i + 1].slurred && pendingNotes[i + 1].tick <= note.endTick + 4) {
@@ -2016,7 +2077,25 @@ class SongBuilder {
     Cell& cell = grid_[cellIndex(track, row)];
     if (cell.note != kNone) ++tally_.rowCollisions;  // quantisation put two notes on one row/channel
     cell.note = static_cast<std::int16_t>(clampedKey);
-    if (delay > 0) {
+
+    // A NOTE INSIDE A 0xCC SLUR RUN IS A GLIDE TARGET, NOT A RE-ATTACK. The first note of the run attacks
+    // normally; every later one becomes `G FF` (tone portamento to the target at IT's fastest slide) with NO
+    // instrument column, so the sounding sample keeps running into the new pitch — the AKAO slur's behaviour.
+    // A program change inside the run cannot glide (the sample must change), so that note re-attacks and the
+    // approximation is counted rather than hidden.
+    // THE PLAYER'S LAW, exactly (the user's 2026-11-07 report: slurs still missing after the CC fix —
+    // the old "first note of the run attacks" counter is NOT what the Player does: the importer bakes
+    // the CC immediately before each GFF/G9 target, so the note after the CC IS the target, gliding
+    // from the note before it).
+    const bool glideTarget = state.slur && state.prevNoteEnd >= event.tick;
+    const bool glideKeepsSample = glideTarget && state.lastNoteProgram == state.program;
+
+    // THE EFFECT COLUMN'S PRIORITY (the user's 2026-11-07 system): THE SLUR WINS. A lost glide is a
+    // re-attack — audible articulation change; a lost note delay is sub-row timing (at most a row early).
+    // So a glide target's G FF is written BEFORE the SDx, and a delayed onset whose row carries the glide
+    // quantises to the row start. Measured on Awakening: every slur target's G lost its column to the
+    // onset's SDx, and the volume column held a velocity, so all 24 slurs vanished.
+    if (delay > 0 && !glideKeepsSample) {
       if (putEffectCell(track, row, kEffectSpecial,
                         static_cast<std::uint8_t>((kSpecialNoteDelay << 4) | delay))) {
         ++tally_.noteDelays;
@@ -2025,24 +2104,27 @@ class SongBuilder {
       }
     }
 
-    // A NOTE INSIDE A 0xCC SLUR RUN IS A GLIDE TARGET, NOT A RE-ATTACK. The first note of the run attacks
-    // normally; every later one becomes `G FF` (tone portamento to the target at IT's fastest slide) with NO
-    // instrument column, so the sounding sample keeps running into the new pitch — the AKAO slur's behaviour.
-    // A program change inside the run cannot glide (the sample must change), so that note re-attacks and the
-    // approximation is counted rather than hidden. When the effect column is taken (by the note delay above,
-    // or by anything else on the row), the glide falls back to the volume column's own tone portamento —
-    // ITTECH.TXT's byte 202, the user's "volume column G9" (2026-11-06 item 4) — but only when the note's
-    // volume byte is free; the volume block below runs first and leaves the flag's answer to the end.
-    const bool glideTarget = state.slur && state.slurNotes > 0;
-    const bool glideKeepsSample = glideTarget && state.lastNoteProgram == state.program;
     bool glideNeedsVolumeColumn = false;
+    if (glideKeepsSample && state.lastPendingIndex < pending.size()) {
+      // The note this one glides FROM must keep sounding: its own end-cut would land on or before this
+      // row and kill the voice the glide retunes (at fine speeds the driver's 2-tick-early end is a
+      // separate row). The Player retargets that note's off to the glide target's end; so does this.
+      pending[state.lastPendingIndex].heldIntoGlide = true;
+    }
     if (glideKeepsSample) {
-      if (putEffectCell(track, row, kEffectGlide, 0xFF)) {
-        ++tally_.glideCells;
-      } else {
-        glideNeedsVolumeColumn = true;  // decided after the volume block below
+      // THE SLUR TAKES THE ROW'S COLUMN BY FORCE (the user's priority system, same arithmetic as the
+      // cuts and the Q runs): a pan cell on a glide row is a per-note repeat of the channel's state —
+      // the pan value persists — while a lost glide is a re-attack. Measured on Awakening: 321 varying
+      // pan cells took every glide row's column and all 24 slurs vanished.
+      if (cell.effect != kNone && cell.effect != static_cast<std::int16_t>(kEffectGlide)) {
+        ++tally_.glideOverriddenEffects;
       }
+      cell.effect = static_cast<std::int16_t>(kEffectGlide);
+      cell.param = 0xFF;
+      ++tally_.glideCells;
     } else {
+      // The SDx above already covered this note (it runs for every non-glide onset); a program change
+      // inside the run only costs the glide, counted below.
       if (glideTarget) ++tally_.glideApproximations;
       const int instrument = instrumentForStreamNote(state.program, clampedKey);
       if (instrument > 0) {
@@ -2120,6 +2202,8 @@ class SongBuilder {
     note.slurred = state.slur;
     const std::int32_t audible = codec::akao::audibleTicksOfNote(events, eventIndex);
     note.endTick = event.tick + std::max<std::int32_t>(audible, 1);
+    // The Player's prevNoteEnd: the note's OWN duration (ties are not part of the slur test there).
+    state.prevNoteEnd = event.tick + std::max<std::int32_t>(event.duration, 1);
     // THE PER-NOTE LFO SEGMENTS (the user's 2026-11-07 correction): the AKAO delay restarts at every
     // key-on, so each armed note gets its own sounding span — onset plus delay, through the note's
     // audible end. A depth change mid-note is an approximation here (the segment snapshots the depth the
@@ -2139,6 +2223,7 @@ class SongBuilder {
           {event.tick, note.endTick, state.panRate, state.panShape, state.panDepth});
     }
     pending.push_back(note);
+    state.lastPendingIndex = pending.size() - 1;
   }
 
   // Put one effect byte in a row's effect column, with no fallback: used where losing the cell would change
@@ -2359,6 +2444,9 @@ class SongBuilder {
     report_.cutsOverriddenEffects = tally_.cutsOverriddenEffects;
     report_.panCellsFoldedToHeader = tally_.panCellsFoldedToHeader;
     report_.instrumentsDeduplicated = tally_.instrumentsDeduplicated;
+    report_.pitchBendRuns = tally_.pitchBendRuns;
+    report_.glideOverriddenEffects = tally_.glideOverriddenEffects;
+    report_.bendsOverriddenEffects = tally_.bendsOverriddenEffects;
     report_.samplesUnused = tally_.samplesUnused;
   }
 
@@ -2437,6 +2525,21 @@ class SongBuilder {
     if (tally_.samplesUnused > 0) {
       add(std::to_string(tally_.samplesUnused) +
           " bank sample(s) the song never plays were not written (only the used samples export)");
+    }
+    if (tally_.glideOverriddenEffects > 0) {
+      add(std::to_string(tally_.glideOverriddenEffects) +
+          " slur glide(s) took their row's effect column from another command (a pan repeat, usually); "
+          "the displaced command's row is skipped");
+    }
+    if (tally_.bendsOverriddenEffects > 0) {
+      add(std::to_string(tally_.bendsOverriddenEffects) +
+          " pitch-bend row(s) took the effect column from another command; the displaced command's row "
+          "is skipped");
+    }
+    if (tally_.pitchBendRuns > 0) {
+      add(std::to_string(tally_.pitchBendRuns) +
+          " pitch bend(s) written as Exx/Fxx portamento runs at the model's own rate (the S-DSP "
+          "additive register trajectory has no IT equivalent; the linear rate is the approximation)");
     }
     if (tally_.panCellsFoldedToHeader > 0) {
       add(std::to_string(tally_.panCellsFoldedToHeader) +

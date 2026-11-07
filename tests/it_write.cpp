@@ -956,8 +956,11 @@ void testSlurGlide() {
   Track track;
   track.endTick = 60;
   track.reachedEnd = true;
+  // LEGATO: the first note's duration reaches the second's onset (an AKAO note's duration is its delta
+  // to the next note). The Player's law is `slurred = slurOn && prevNoteEnd >= tick`, so a gapped pair
+  // (the old fixture's 22-of-24) is NOT a slur in the Player either — the fixture now encodes a real one.
   track.events.push_back(makeControl(0, 0xCC, Category::Control, "SlurOn", 0, 0));
-  track.events.push_back(makeNote(0, 72, 22, 1));
+  track.events.push_back(makeNote(0, 72, 24, 1));
   track.events.push_back(makeNote(24, 74, 22, 2));
   track.events.push_back(makeControl(40, 0xCD, Category::Control, "SlurOff", 0, 3));
   track.events.push_back(makeEnd(60, 4));

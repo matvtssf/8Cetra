@@ -265,6 +265,9 @@ struct ExportReport {
   int cutsOverriddenEffects = 0;  // SCx cells that displaced a command in the effect column
   int panCellsFoldedToHeader = 0;  // constant-pan Xxx cells replaced by the channel's default pan
   int instrumentsDeduplicated = 0;  // byte-identical written instruments merged into their first copy
+  int pitchBendRuns = 0;            // 0xA4 bends written as Exx/Fxx portamento runs
+  int glideOverriddenEffects = 0;   // G FF cells that displaced a command on a slur-target row
+  int bendsOverriddenEffects = 0;   // Exx/Fxx cells that displaced a command on a bend row
   int samplesUnused = 0;          // bank samples the song never plays; not written (item 3)
   std::size_t sampleDataBytes = 0;
   std::size_t fileBytes = 0;
