@@ -90,6 +90,20 @@ inline int akaoShapeForItWaveform(int waveform) {
   }
 }
 
+// The writer's inverse: the IT waveform byte an AKAO shape round-trips through. IT has no triangle table,
+// so the AKAO triangle forms (8, 9) ride the ramp-down table — the closest of the three real waveforms and
+// the pairing the importer itself established. The default is IT's sine, which is also IT's power-on
+// waveform: a sine-shaped AKAO LFO needs no S3x/S4x/S5x cell at all.
+inline int itWaveformForAkaoShape(int shape) {
+  switch (shape) {
+    case 6: return 0;    // sine
+    case 8: case 9: return 1;  // triangle -> ramp down (no triangle table in IT)
+    case 1: return 2;    // square
+    case 12: return 3;   // noise
+    default: return 0;
+  }
+}
+
 // The AKAO vibrato/tremolo/pan depth code for an IT depth value in the driver's own units.
 //   * Hxy: depth = y*4; each IT LFO unit is 1/64 semitone -> peak = 4y/64 semitone = y*6.25 cents; the AKAO
 //     vibrato's peak is ~1.586 cents per code -> 4y.  (Old Effects doubles the IT depth => 8y.)

@@ -239,6 +239,7 @@ status.reverb.off = {effect} bypassed - the song's own {effect} events are ignor
 status.reverb.on = {effect} on - the song's {effect} events apply again
 status.reverb.solo = {effect} solo - dryness shut off (wet only)
 status.reverb.unsolo = {effect} unsolo - normal playback restored
+status.reverb.unsupported = {effect} is not available - this driver's hardware has no reverb unit
 
 # --- the instrument / sample model (docs/12) ---------------------------------------------------
 app.tab.samples = SAMPLES

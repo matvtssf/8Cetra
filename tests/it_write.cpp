@@ -366,7 +366,7 @@ void checkFixtureHeader(const ExportResult& result) {
   checkEq(readU16(bytes, 0x2E), 0, "special: no message, no MIDI config");
   checkEq(bytes[0x30], 128, "global volume");
   checkEq(bytes[0x31], 48, "mix volume");
-  checkEq(bytes[0x32], 1, "initial speed (Axx) is 1 tick per row");
+  checkEq(bytes[0x32], 6, "initial speed (Axx) is 6 ticks per row (the coarse-grid law)");
   checkEq(bytes[0x33], 120, "initial tempo is 120 (ppqn 24 at 120 BPM)");
   checkEq(bytes[0x34], 128, "stereo separation");
   checkEq(readU16(bytes, 0x36), 0, "no song message");
@@ -390,7 +390,7 @@ void checkFixtureHeader(const ExportResult& result) {
   checkEq(instrumentHeaderOffset, sampleHeaderOffset + 80, "the instrument header follows the sample header");
 
   // ---- pattern ----
-  checkEq(readU16(bytes, kFixturePatternOffset + 2), 49, "pattern rows (ticks 0..48 at speed 1)");
+  checkEq(readU16(bytes, kFixturePatternOffset + 2), 9, "pattern rows (ticks 0..48 at speed 6)");
   const std::uint16_t packedLength = readU16(bytes, kFixturePatternOffset);
   checkEq(kFixturePatternOffset + 8 + packedLength, sampleHeaderOffset,
           "the pattern's packed length agrees with where the sample header begins");
@@ -467,7 +467,7 @@ void checkFixtureReport(const ExportResult& result) {
   const akseq::codec::it::ExportReport& report = result.report;
   check(report.ok, "the report says the export succeeded");
   checkEq(report.ppqn, 24, "report ppqn");
-  checkEq(report.speed, 1, "report speed");
+  checkEq(report.speed, 6, "report speed (4 rows per beat at ppqn 24: the sane-grid law)");
   checkEq(report.tickScale, 1, "report tick scale");
   checkEq(report.initialTempo, 120, "report initial IT tempo");
   check(report.initialBpm > 119.0 && report.initialBpm < 121.0, "report initial model BPM");
@@ -477,7 +477,7 @@ void checkFixtureReport(const ExportResult& result) {
   checkEq(report.sampleCount, 1, "report sample count");
   checkEq(report.noteCells, 4, "report note cells");
   checkEq(report.noteOffCells, 3, "report note-off cells");
-  checkEq(report.quantiseErrorTicks, 0, "no quantisation error at speed 1 with integral ticks");
+  checkEq(report.quantiseErrorTicks, 0, "no quantisation error: the fixture's control cells sit on rows");
   check(!report.looped, "no loop in a song without a loop pair");
   checkEq(report.sampleDataBytes, 56 * 2, "report sample data bytes");
   checkEq(static_cast<long long>(report.fileBytes), static_cast<long long>(result.bytes.size()),
@@ -487,24 +487,30 @@ void checkFixtureReport(const ExportResult& result) {
 
 void checkFixtureCells(const ExportResult& result) {
   const std::vector<LocalRow> rows = unpackPattern(result.bytes, kFixturePatternOffset);
-  checkEq(static_cast<long long>(rows.size()), 49, "walked pattern row count");
-  if (rows.size() < 49) return;
-  // Note rows: track 0 at 0 and 24; track 1 at 12 and 24 (channel 1 = the second track).
+  checkEq(static_cast<long long>(rows.size()), 9, "walked pattern row count");
+  if (rows.size() < 9) return;
+  // Note rows at 6 ticks per row: track 0 at ticks 0 and 24 -> rows 0 and 4; track 1 at ticks 12 and 24
+  // -> rows 2 and 4 (channel 1 = the second track).
   checkEq(rows[0][0].note, 60, "track 0's first note is IT C-5 (model key 72 - 12)");
   checkEq(rows[0][0].instrument, 1, "track 0's first note selects instrument 1");
   checkEq(rows[0][0].volume, 64, "track 0's first note has full volume");
   checkEq(rows[0][1].volume, 50, "track 1's opening Volume 100 -> IT volume 50");
   checkEq(rows[0][1].effect, 24, "pan-left is written as Xxx");
   checkEq(rows[0][1].param, 0, "pan-left parameter is 0");
-  checkEq(rows[12][1].note, 48, "track 1's note at tick 12 (model key 60 -> IT note 48)");
-  checkEq(rows[24][0].note, 62, "track 0's second note (model key 74 -> IT 62)");
-  checkEq(rows[24][1].note, 50, "track 1's second note (model key 62 -> IT 50)");
-  checkEq(rows[24][1].volume, 25, "the Volume 50 at tick 24 folds to IT volume 25");
-  // Note offs: the tie made track 0's first note reach tick 24 (where the next note cuts it), so only the
-  // other three notes need an explicit off.
-  checkEq(rows[23][1].note, static_cast<int>(kNoteOff), "track 1's short note is ended at its own tick");
-  checkEq(rows[35][1].note, static_cast<int>(kNoteOff), "track 1's second short note is ended");
-  checkEq(rows[46][0].note, static_cast<int>(kNoteOff), "track 0's last note is ended");
+  checkEq(rows[2][1].note, 48, "track 1's note at tick 12 -> row 2 (model key 60 -> IT note 48)");
+  checkEq(rows[4][0].note, 62, "track 0's second note (model key 74 -> IT 62)");
+  checkEq(rows[4][1].note, 50, "track 1's second note (model key 62 -> IT 50)");
+  checkEq(rows[4][1].volume, 25, "the Volume 50 at tick 24 folds to IT volume 25");
+  // Note ends off the row grid are SCx note cuts at the end tick's floor row: track 1's first note ends
+  // at tick 23 -> row 3, 5 ticks in (SC5); its second at 35 -> row 5 (SC5); track 0's last at 46 -> row
+  // 7, 4 ticks in (SC4). The tie made track 0's first note reach tick 24 (the next note's row), so no
+  // cell is needed there.
+  checkEq(rows[3][1].effect, 19, "a sub-row note end is effect 19 ('S' special)");
+  checkEq(rows[3][1].param, 0xC5, "SC5: cut the note 5 ticks after row 3");
+  checkEq(rows[5][1].effect, 19, "the second sub-row end is also an SCx");
+  checkEq(rows[5][1].param, 0xC5, "SC5 at row 5");
+  checkEq(rows[7][0].effect, 19, "track 0's last note ends at tick 46 -> row 7");
+  checkEq(rows[7][0].param, 0xC4, "SC4: 46 mod 6 = 4 ticks into the row");
 }
 
 void checkTuningLaws() {
@@ -641,6 +647,61 @@ void testAdsrEnvelopeFromRealRegister() {
   checkEq(instrument.fadeOut, 128, "the fadeout backstop is present beside the envelope");
 }
 
+// THE USER'S 2026-11-06 ITEM 3: only the samples the song plays export. A second articulation the song
+// never names is not decoded, and the report says how many were skipped.
+void testUsedSamplesOnly() {
+  Sequence sequence = makeFixtureSong(24);
+  akseq::play::AkaoBank bank = makeFixtureBank();
+  akseq::play::AkaoArticulation unused = bank.articulations.front();
+  bank.articulations.push_back(unused);  // same sample data; the song's program 0 never names it
+  const akseq::config::InstrumentModel model = makeFixtureModel();
+  const ExportResult result = runExport(sequence, bank, &model);
+  checkEq(result.report.sampleCount, 1, "only the used articulation is written");
+  checkEq(result.report.samplesUnused, 1, "the report counts the unused bank sample");
+}
+
+// THE USER'S 2026-11-06 ITEM 5: tremolo is IT's Rxx (Tremolo), not Ixx (Tremor), its waveform rides an
+// S4x command planted BEFORE the run, and the command is re-set on every row the effect sounds until the
+// off event ends it with Rx0.
+void testTremoloRunsPerRowWithWaveform() {
+  Sequence sequence;
+  sequence.ppqn = 24;
+  sequence.trackBits = 0x1;
+  sequence.id = 10;
+  sequence.noteCount = 1;
+  Track track;
+  track.endTick = 36;
+  track.reachedEnd = true;
+  akseq::codec::akao::Event arm = makeControl(6, 0xB8, Category::Control, "Tremolo", 0, 0);
+  arm.raw[0] = 0;    // delay
+  arm.raw[1] = 40;   // rate
+  arm.raw[2] = 1;    // shape 1: AKAO square -> IT waveform 2
+  track.events.push_back(arm);
+  akseq::codec::akao::Event depth = makeControl(12, 0xB9, Category::Control, "TremoloDepth", 0, 1);
+  depth.raw[0] = 40;
+  track.events.push_back(depth);
+  track.events.push_back(makeControl(30, 0xBA, Category::Control, "TremoloOff", 0, 2));
+  track.events.push_back(makeEnd(36, 3));
+  sequence.tracks.push_back(std::move(track));
+
+  const ExportResult result = runExport(sequence, makeFixtureBank(), nullptr);
+  const std::vector<LocalRow> rows = unpackPattern(result.bytes, patternOffsetAt(result.bytes, 0));
+  check(rows.size() > 5, "the tremolo fixture produced a pattern long enough");
+  if (rows.size() <= 5) return;
+  // The waveform command sits on the row BEFORE the run starts (arm at tick 6 -> row 1, so the S4x has
+  // row 0 to itself): effect 19 ('S'), S4 sub-code 4, waveform 2 (IT's square).
+  checkEq(rows[0][0].effect, 19, "the waveform rides the S command");
+  checkEq(rows[0][0].param, 0x42, "S4x with waveform 2 (the AKAO square's IT table)");
+  // The run itself: Rxy on every row from the arm to the off (rows 1..4 at speed 6), and the off row
+  // carries Rx0 — depth 0, the only way a reader learns the LFO stopped.
+  for (int row = 1; row <= 4; ++row) {
+    checkEq(rows[row][0].effect, 18, "row " + std::to_string(row) + " re-sets the tremolo command");
+    check(rows[row][0].param >= 0x10, "row " + std::to_string(row) + " carries a non-zero speed");
+  }
+  checkEq(rows[5][0].effect, 18, "the off row carries the tremolo command");
+  checkEq(rows[5][0].param, 0, "Rx0: depth 0 ends the run");
+}
+
 void testTempoLawAtPpqn48() {
   const Sequence sequence = makeFixtureSong(48);
   const akseq::play::AkaoBank bank = makeFixtureBank();
@@ -648,7 +709,7 @@ void testTempoLawAtPpqn48() {
   const ExportResult result = runExport(sequence, bank, &model);
   checkEq(result.report.initialTempo, 240, "ppqn 48 at 120 BPM writes IT tempo 240 (same musical speed)");
   checkEq(result.bytes[0x33], 240, "the header carries the doubled IT tempo");
-  checkEq(result.report.speed, 1, "the row speed is unaffected by the tempo field");
+  checkEq(result.report.speed, 12, "the row speed is the coarse-grid law's choice (ppqn 48 -> 4 rows/beat)");
 }
 
 void testTempoChangeCell() {
@@ -684,18 +745,19 @@ void testTempoChangeCell() {
   const ExportResult result = runExport(sequence, makeFixtureBank(), nullptr);
   checkEq(result.report.tempoChanges, 1, "one tempo change became one Txx cell");
   const std::vector<LocalRow> rows = unpackPattern(result.bytes, patternOffsetAt(result.bytes, 0));
-  check(rows.size() > 24, "the tempo-change pattern is long enough");
-  if (rows.size() > 24) {
-    checkEq(rows[24][0].effect, 20, "row 24 carries effect 20 ('T' set tempo)");
+  check(rows.size() > 4, "the tempo-change pattern is long enough");
+  if (rows.size() > 4) {
+    // Tick 24 sits on row 4 at the coarse-grid law's speed 6.
+    checkEq(rows[4][0].effect, 20, "row 4 carries effect 20 ('T' set tempo)");
     // 60 BPM at ppqn 24 is IT tempo 60.
-    checkEq(rows[24][0].param, 60, "the Txx parameter is the new IT tempo");
+    checkEq(rows[4][0].param, 60, "the Txx parameter is the new IT tempo");
   }
 }
 
 void testSpeedChoiceAndQuantisation() {
-  // 20,001 ticks cannot fit 240*64 rows at one tick per row, so the writer must choose speed 2 (= 2 ticks
-  // per row). rowFor rounds to the nearest row, so tick 20,001 lands on row 10,001 (tick 20,002) and the
-  // reported error is one tick.
+  // 20,001 ticks fits the pattern budget on the coarse-grid law's speed 6 (3,336 rows), and both the
+  // note's onset (tick 20,001 -> row 3,333, 3 ticks in) and its end (tick 20,011 -> row 3,335, 1 tick in)
+  // hold their exact ticks through SDx/SCx, so the non-note quantisation error is 0.
   Sequence sequence;
   sequence.ppqn = 24;
   sequence.trackBits = 0x1;
@@ -709,10 +771,12 @@ void testSpeedChoiceAndQuantisation() {
   sequence.tracks.push_back(std::move(track));
 
   const ExportResult result = runExport(sequence, makeFixtureBank(), nullptr);
-  checkEq(result.report.speed, 2, "a 20k-tick song needs speed 2 to fit 240 patterns");
+  checkEq(result.report.speed, 6, "a 20k-tick song fits the 4-rows-per-beat grid (speed 6)");
   checkEq(result.report.tickScale, 1, "the tempo ceiling did not force a coarse tick here");
-  checkEq(result.report.quantiseErrorTicks, 1, "one tick of rounding at an odd tick with 2 ticks per row");
-  const int noteRow = 10001;
+  checkEq(result.report.quantiseErrorTicks, 0, "no rounding error: the note rides SDx/SCx, not the grid");
+  check(result.report.noteDelays >= 1, "the report counts the note delay");
+  check(result.report.delayedCuts >= 1, "the report counts the delayed cut");
+  const int noteRow = 20001 / 6;  // 3,333
   const int pattern = noteRow / 64;
   const int row = noteRow % 64;
   const std::uint32_t patternOffset = patternOffsetAt(result.bytes, pattern);
@@ -720,7 +784,10 @@ void testSpeedChoiceAndQuantisation() {
   const std::vector<LocalRow> rows = unpackPattern(result.bytes, patternOffset);
   check(rows.size() > static_cast<std::size_t>(row), "the walked pattern has the note's row");
   if (rows.size() > static_cast<std::size_t>(row)) {
-    checkEq(rows[static_cast<std::size_t>(row)][0].note, 60, "the note lands on row 10,001");
+    checkEq(rows[static_cast<std::size_t>(row)][0].note, 60, "the note lands on its floor row 3,333");
+    // Effect 19 is 'S'; SD3 = sub-code 13, 3 ticks into the row.
+    checkEq(rows[static_cast<std::size_t>(row)][0].effect, 19, "the sub-row onset carries the S command");
+    checkEq(rows[static_cast<std::size_t>(row)][0].param, 0xD3, "SD3: delay the note 3 ticks");
   }
 }
 
@@ -806,12 +873,12 @@ void testLoopJump() {
 
   const ExportResult result = runExport(sequence, makeFixtureBank(), nullptr);
   check(result.report.looped, "the report says the song loop was written");
-  checkEq(result.report.loopRow, 48, "the loop jump sits on the row containing LoopAgain");
+  checkEq(result.report.loopRow, 8, "the loop jump sits on the row containing LoopAgain (48 / 6)");
   const std::vector<LocalRow> rows = unpackPattern(result.bytes, patternOffsetAt(result.bytes, 0));
-  check(rows.size() > 48, "the pattern reaches the loop row");
-  if (rows.size() > 48) {
-    checkEq(rows[48][0].effect, 2, "the loop row carries effect 2 ('B' position jump)");
-    checkEq(rows[48][0].param, 0, "the jump targets order 0");
+  check(rows.size() > 8, "the pattern reaches the loop row");
+  if (rows.size() > 8) {
+    checkEq(rows[8][0].effect, 2, "the loop row carries effect 2 ('B' position jump)");
+    checkEq(rows[8][0].param, 0, "the jump targets order 0");
   }
 }
 
@@ -855,15 +922,16 @@ void testSlurGlide() {
   const ExportResult result = runExport(sequence, makeFixtureBank(), nullptr);
   checkEq(result.report.glideCells, 1, "the report counts the glide cell");
   const std::vector<LocalRow> rows = unpackPattern(result.bytes, patternOffsetAt(result.bytes, 0));
-  check(rows.size() > 24, "the slur fixture produced a pattern long enough");
-  if (rows.size() > 24) {
+  check(rows.size() > 4, "the slur fixture produced a pattern long enough");
+  if (rows.size() > 4) {
     check(rows[0][0].instrument >= 1, "the first note of a slur run carries its instrument (it attacks)");
-    // Effect 7 is 'G' (tone portamento); parameter 0xFF is IT's fastest glide.
-    checkEq(rows[24][0].effect, 7, "the slur target note carries Gxx");
-    checkEq(rows[24][0].param, 0xFF, "the glide parameter is FF (fastest)");
-    checkEq(rows[24][0].instrument, -1,
+    // Effect 7 is 'G' (tone portamento); parameter 0xFF is IT's fastest glide. The target note at tick 24
+    // sits on row 4 at the coarse-grid law's speed 6.
+    checkEq(rows[4][0].effect, 7, "the slur target note carries Gxx");
+    checkEq(rows[4][0].param, 0xFF, "the glide parameter is FF (fastest)");
+    checkEq(rows[4][0].instrument, -1,
             "the glide target carries no instrument column (the sounding sample is kept)");
-    checkEq(rows[22][0].note, -1, "no note off is placed between two slur notes");
+    checkEq(rows[3][0].note, -1, "no note off is placed between two slur notes");
   }
 }
 
@@ -1098,7 +1166,7 @@ void testParserRoundTrip() {
   checkEq(module.header.sampleCount, 1, "parsed sample count");
   checkEq(module.header.patternCount, 1, "parsed pattern count");
   checkEq(module.header.createdWithVersion, 0x0214, "parsed Cwt/v");
-  checkEq(module.header.initialSpeed, 1, "parsed initial speed");
+  checkEq(module.header.initialSpeed, 6, "parsed initial speed");
   checkEq(module.header.initialTempo, 120, "parsed initial tempo");
   check(module.header.useInstruments, "parsed header says instrument mode");
   checkEq(module.orders.size(), 2, "parsed orders vector length");
@@ -1111,22 +1179,24 @@ void testParserRoundTrip() {
   checkEq(static_cast<long long>(module.instruments.size()), 1, "parsed instrument vector length");
   if (!module.patterns.empty()) {
     const Pattern& pattern = module.patterns.front();
-    checkEq(pattern.rows, 49, "parsed pattern rows");
+    checkEq(pattern.rows, 9, "parsed pattern rows");
     checkEq(pattern.channels, 2, "parsed pattern channels");
     check(pattern.present, "parsed pattern is present");
     checkEq(pattern.cell(0, 0).note, 60, "parsed note at row 0");
     checkEq(pattern.cell(0, 0).instrument, 1, "parsed instrument at row 0");
     checkEq(pattern.cell(0, 0).volume, 64, "parsed volume at row 0");
-    checkEq(pattern.cell(12, 1).note, 48, "parsed note at row 12");
-    checkEq(pattern.cell(24, 0).note, 62, "parsed note at row 24");
-    checkEq(pattern.cell(46, 0).note, static_cast<std::int16_t>(kNoteOff),
-            "parsed note off at row 46");
+    checkEq(pattern.cell(2, 1).note, 48, "parsed note at row 2 (tick 12)");
+    checkEq(pattern.cell(4, 0).note, 62, "parsed note at row 4 (tick 24)");
+    // The three note ends are off the row grid, so they are SCx note cuts, not note-column offs: 23 -> row
+    // 3 (SC5), 35 -> row 5 (SC5), 46 -> row 7 (SC4).
+    checkEq(pattern.cell(7, 0).effect, 19, "parsed SCx at row 7");
+    checkEq(pattern.cell(7, 0).param, 0xC4, "parsed SC4 at row 7 (tick 46)");
     int notes = 0;
     int noteOffs = 0;
     int cuts = 0;
     countPatternNotes(module, &notes, &noteOffs, &cuts);
     checkEq(notes, 4, "parsed note count");
-    checkEq(noteOffs, 3, "parsed note-off count");
+    checkEq(noteOffs, 0, "no note-column offs: every end is a sub-row SCx cut");
     checkEq(cuts, 0, "no cut cells in a song with no instantaneous releases");
   }
   if (!module.samples.empty()) {
@@ -1391,6 +1461,8 @@ int main() {
   checkTuningLaws();
   testFixtureExport();
   testAdsrEnvelopeFromRealRegister();
+  testUsedSamplesOnly();
+  testTremoloRunsPerRowWithWaveform();
   testTempoLawAtPpqn48();
   testTempoChangeCell();
   testSpeedChoiceAndQuantisation();

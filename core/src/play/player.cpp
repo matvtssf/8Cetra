@@ -178,6 +178,10 @@ Player::Player(const Sequence& sequence, const PlayerOptions& options) {
   // AND THE S-DSP DRIVER'S OWN PITCH-SLIDE SHAPE for a converted slide. Off by default: an FF7/PSX
   // sequence keeps the historical linear-in-sixteenths ramp byte-identically (snesAdditiveSlideSeries).
   snesAdditivePitchSlide_ = options.snesAdditivePitchSlide;
+  // THE REVERB-HARDWARE GATE (driver.h's driverSupportsReverb, set by the shell from the chosen output
+  // driver). False makes every reverb cue inert — the `it` module and the NDS rows have no reverb unit,
+  // so a send event must not be able to enable one (the user's 2026-11-06 item 1).
+  reverbSupported_ = options.reverbSupported;
   for (auto& track : voiceTrack_) track.store(0xFF, std::memory_order_relaxed);
   for (auto& steals : voiceSteals_) steals.store(0, std::memory_order_relaxed);
   sampleRate_ = options.sampleRate;
@@ -1990,6 +1994,11 @@ void Player::applyModulationCue(const Cue& cue) noexcept {
     // the live cue path and the seek/loop state replay call. Putting it anywhere else is how a seek
     // ends up restoring the instrument and the vibrato but not the reverb.
     case CueKind::Reverb:
+      // THE HARDWARE GATE FIRST: the selected output driver (`it`, the NDS rows) may have no reverb unit
+      // at all, and then no send the model carries — native or injected by the ReverbDialog — may enable
+      // one. `songReverbEnabled_` stays false and the render chunk's `setReverbEnabled` keeps the unit
+      // off for the whole session (driver.h's driverSupportsReverb states the law).
+      if (!reverbSupported_) break;
       // `0xC2`/`0xC3` name a TRACK, and the real FF7 driver sets the echo-send (EON) bit of that track's
       // VOICE: a stock FF7 song carries one `0xC2` per track, and the driver's EON mask grows bit by bit
       // as the voices key on. TWO FACTS FOLLOW, and the old comment here stopped after the first:

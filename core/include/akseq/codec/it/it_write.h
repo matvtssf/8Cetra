@@ -63,13 +63,16 @@
 //   * m > 1 only happens for very fast songs (P*B > 24*255), and halves/divides the tick resolution;
 //   * the IT tempo field is a whole number in 32..255, so a fractional BPM is rounded (reported).
 //
-// ROWS. A song of T model ticks needs T / (S*m) rows. The writer rejects nothing it can quantise: it
-// picks the SMALLEST speed in {1,2,3,4,6,8,12} whose row count fits the format's 240 patterns * the
-// chosen rows-per-pattern (64 by default). Smallest is the right choice twice over — it minimises the
-// quantisation error and it maximises the resolution of the events, and it is the same rule the FF8/FF9
-// writer uses. Every event's row is `round(tick / (S*m))`; the largest |row*(S*m) - tick| over every
-// event is reported in ticks (and in milliseconds at the song's opening tempo). Nothing is moved in
-// secret: a fixed song has error 0 with speed 1.
+// ROWS. A song of T model ticks needs T / (S*m) rows. Axx is ticks per row and does NOT change the
+// musical tempo (Txx is per IT tick), so the speed is a readability/resolution trade, not a pitch of
+// playback. The user's 2026-11-06 law: prefer a coarse, readable grid and hold sub-row events at their
+// exact ticks with the note delay (SDx) and note cut (SCx) commands, each of which reaches 15 IT ticks
+// into the row. Candidates from {1,2,3,4,6,8,12} are tried coarsest-first (even before odd), kept only
+// when EVERY event tick lands inside that 15-tick reach, and the grid must keep at least 4 rows per beat
+// (relaxed to 2, then to any fitting speed) before the law falls back to the old smallest-speed export —
+// the case that genuinely needs per-tick rows. Non-note cells (volume/pan/tempo) still quantise to the
+// rounded row; the largest |row*(S*m) - tick| over them is reported in ticks (and milliseconds). Notes
+// and note-ends are exact whenever SDx/SCx could reach them.
 //
 // =============================================================================
 // WHAT THE MAPPING DOES, AND WHAT IT CANNOT
@@ -91,10 +94,11 @@
 // the effective level, because IT's channel-volume state does not survive an instrument change. 0xA9 fades
 // are expanded to one cell per row with the Player's own linear law. Pan: 0xAA Set Pan / 0xAB Pan Fade
 // become `Xxx` cells; a row whose effect column is already taken uses the volume column's Pan command
-// instead. 0xB4/0xB5 vibrato, 0xB8/0xB9 tremolo and 0xBC/0xBD pan LFO become `Hxy`/`Ixy`/`Yxy` where the
-// shape is close enough to be audible (the AKAO driver's own 16 LFO wave tables are NOT IT's four
-// waveforms, so the waveform is approximated to sine and the speed is converted through
-// `play::lfoRateHzForCode`; both are reported). 0xCC SlurOn / 0xCD SlurOff: the first note of a run
+// instead. 0xB4/0xB5 vibrato, 0xB8/0xB9 tremolo and 0xBC/0xBD pan LFO become `Hxy`/`Rxy`/`Yxy` —
+// re-set on EVERY row the effect sounds (IT's LFOs run only while the command is set), with a non-default
+// waveform planted as S3x/S4x/S5x on the row before the run starts (the AKAO sine maps to IT's power-on
+// sine and needs no cell; the rate is converted through `play::lfoRateHzForCode` and the depth linearly
+// rescaled to IT's 0..15 field; both are reported). 0xCC SlurOn / 0xCD SlurOff: the first note of a run
 // attacks, later notes become `G FF` glide targets with no instrument column and no note-off inside the
 // run — the AKAO slur's "retune, do not re-attack".
 //
@@ -103,12 +107,15 @@
 // (`0xCA LoopAgain`) becomes a `Bxx` (and, when the loop does not start on a pattern boundary, a
 // `Cxx`) at the song's last row; a looping track is written as ONE PASS (its model events, cut at its own
 // LoopAgain tick), because `Bxx` performs the repeat and the expanded timeline's padding would otherwise
-// duplicate the body's first note on the loop-end row. Envelopes: the canonical model bakes them into
-// events, so the writer writes all three envelopes OFF and says so — it does not invent an envelope. The
-// Module serialiser (stage 2) DOES round-trip envelopes that a parsed module carries; only the model ->
-// module path turns them off.
+// duplicate the body's first note on the loop-end row. Envelopes: every instrument carries its bank
+// articulation's SPU ADSR as its volume envelope — attack, decay, a sustain loop and the release a
+// note-off (`===`) follows, measured by simulating the Player's own envelope generator — so a note-off
+// releases instead of sounding forever; a 128 fadeout is the backstop. The Module serialiser (stage 2)
+// round-trips whatever envelopes a parsed module carries. Samples: ONLY the articulations the song's
+// notes play are written (the user's 2026-11-06 item 3 — a full AKAO bank goes far past what IT can
+// load), each decoded from its PSX ADPCM run.
 //
-// Samples: one IT sample per bank articulation. The PSX ADPCM run is decoded with the project's own
+// The PSX ADPCM run is decoded with the project's own
 // `chip::spu::decodeBlock` (the same decoder the player and the SF2 exporter use), the end is the
 // articulation run delimited by its own end-flagged block (bounded by the next articulation's start /
 // the section end), and the loop comes from the SPU addresses (`spuLoop - spuStart`, block aligned). The
@@ -250,6 +257,9 @@ struct ExportReport {
   std::int64_t velocitiesFolded = 0;  // per-note velocities written into Set Volume cells
   int glideCells = 0;             // `G FF` slur-target cells (they are effect cells too)
   int glideApproximations = 0;    // slur targets that could not glide (program change / column taken)
+  int noteDelays = 0;             // SDx cells: sub-row note onsets at their exact tick (item 2)
+  int delayedCuts = 0;            // SCx cells: sub-row note ends cut at their exact tick (item 2)
+  int samplesUnused = 0;          // bank samples the song never plays; not written (item 3)
   std::size_t sampleDataBytes = 0;
   std::size_t fileBytes = 0;
 

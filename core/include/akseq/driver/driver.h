@@ -274,4 +274,14 @@ class OutputDriver {
   [[nodiscard]] virtual base::Result<OutputResult> encode(const OutputRequest& request) const = 0;
 };
 
+// WHETHER THE DRIVER'S HARDWARE HAS A REVERB UNIT PLAYBACK CAN ROUTE INTO. The PlayStation families
+// carry the SPU reverb (SPU2 on the PS2 rows) and the SNES families the S-DSP echo; the module driver
+// (`it`) and the NDS rows have no reverb hardware at all, so their songs must play dry whatever the
+// model carries — no 0xC2 send may reach a unit that does not exist (the user's 2026-11-06 item:
+// "remove reverb playback for output drivers that doesn't support it"). The law lives HERE rather than
+// in the shell because it is a hardware fact of the driver, the one place every caller agrees on.
+[[nodiscard]] inline bool driverSupportsReverb(std::string_view id) noexcept {
+  return !(id == "it" || id == "nds" || id == "ctds" || id == "ff3ds" || id == "ff4ds");
+}
+
 }  // namespace akseq::driver

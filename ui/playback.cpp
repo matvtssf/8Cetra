@@ -8,6 +8,7 @@
 #include "akseq/codec/snes/reverb_to_echo.h"  // a foreign source's echo for an FF4/FF5/FF6 target
 #include "akseq/codec/snes/snes_export_base.h"  // the supplied target-game snapshot (PS1 -> SNES playback)
 #include "akseq/config/driver.h"  // driverById/akaoVersionFamily: the pitch-range policy by source family
+#include "akseq/driver/driver.h"  // driverSupportsReverb: the reverb-hardware law by output driver
 #include "akseq/edit/effect_lanes.h"
 #include "akseq/loc/loc.h"  // the bank labels the transport and Song Info pane show (docs/21 Part III)
 
@@ -2245,6 +2246,12 @@ void applySourcePitchPolicy(akseq::play::PlayerOptions& options, const std::stri
   // PlayStation target plays the PS1 reverb. Without this line an FF5/SD2 import switched to ff7 kept the
   // S-DSP echo and the player disabled the PS1 reverb — the user's "echos in FF7 driver mode".
   options.snesEchoFromModel = isSdspHardware(targetDriverId);
+  // AND WHETHER THERE IS REVERB HARDWARE TO ROUTE INTO AT ALL (the user's 2026-11-06 item 1: "remove
+  // reverb playback for output drivers that doesn't support it"). The `it` module and the NDS rows have
+  // no reverb unit, so a song played under them stays dry whatever the model carries — the reverb cues
+  // go inert in the Player (player.cpp's CueKind::Reverb gate), which also covers models carrying the
+  // 0xC2 sends the ReverbDialog injected for dry imports.
+  options.reverbSupported = akseq::driver::driverSupportsReverb(targetDriverId);
 }
 
 }  // namespace akseq::ui

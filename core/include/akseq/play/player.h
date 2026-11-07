@@ -238,6 +238,13 @@ struct PlayerOptions {
   // `if (!snesEcho_.present()) reverb_.setEnabled(...)`). The shell sets it from the TARGET
   // family in `applySourcePitchPolicy`.
   bool snesEchoFromModel = true;
+  // WHETHER THE SELECTED OUTPUT DRIVER'S HARDWARE HAS A REVERB UNIT AT ALL (driver/driver.h's
+  // `driverSupportsReverb`, set by the shell from the chosen driver). False makes the reverb cues
+  // (`0xC2`/`0xC3`/`0xEA`) inert: the module driver (`it`) and the NDS rows have no reverb hardware,
+  // so a song played under them must stay dry even when the model carries injected send events (the
+  // ReverbDialog writes those for dry imports). True — the default — keeps every existing caller
+  // byte-identical. Field name for the ui seam: `PlayerOptions::reverbSupported`.
+  bool reverbSupported = true;
   // The PSF's own playback window, from its `length` and `fade` tags: play for `playbackSeconds` and
   // then fade to silence over `fadeSeconds`. All 90 songs in the FF7 fixture set declare a length and
   // 80 declare a fade, and a player that ignores them plays a looping song for ever instead of ending
@@ -1659,6 +1666,9 @@ class Player {
   // THE S-DSP DRIVER'S ADDITIVE PITCH-SLIDE SHAPE (PlayerOptions::snesAdditivePitchSlide). False keeps the
   // historical linear-in-sixteenths ramp, so every FF7/PSX song and every existing test is byte-identical.
   bool snesAdditivePitchSlide_ = false;
+  // THE REVERB-HARDWARE GATE (PlayerOptions::reverbSupported, driver.h's driverSupportsReverb). False
+  // makes the reverb cues inert: the `it` module and the NDS rows have no reverb unit to enable.
+  bool reverbSupported_ = true;
   std::array<std::atomic<std::uint8_t>, chip::spu::kVoiceCount> voiceTrack_{};
   std::array<std::atomic<std::uint32_t>, chip::spu::kVoiceCount> voiceSteals_{};
   std::atomic<std::uint32_t> dynamicDrops_{0};

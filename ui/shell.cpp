@@ -26407,6 +26407,16 @@ void MainWindow::onReverbPresetChange() {
     statusBar()->showMessage(uiText("status.nothing.loaded"), 6000);
     return;
   }
+  // THE HARDWARE GATE (the user's 2026-11-06 item 1). A driver with no reverb unit (`it`, the NDS rows)
+  // cannot play one, so the dialog would write sends into a network nothing routes into and the model
+  // would carry a preset that never sounds. Refuse here, where the output driver is known; playback is
+  // gated separately in the Player (PlayerOptions::reverbSupported) so a model saved with injected sends
+  // from before this gate also stays dry.
+  if (!akseq::driver::driverSupportsReverb(driverId_)) {
+    statusBar()->showMessage(
+        uiText("status.reverb.unsupported", {{"effect", effectName().toStdString()}}), 8000);
+    return;
+  }
   ReverbDialog dialog(theme_, effectName(), static_cast<int>(seq_.reverbType), driverId_ == "ff4", 0.0,
                       QString::fromStdString(driverId_), this);
   lastReverbSummary_ = dialog.summary();

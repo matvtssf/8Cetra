@@ -205,6 +205,7 @@ status.reverb.off = {effect}をバイパスしました - 曲自身の{effect}�
 status.reverb.on = {effect}を有効にしました - 曲自身の{effect}イベントが再び適用されます
 status.reverb.solo = {effect}ソロ: 入 (ドライ音をミュート)
 status.reverb.unsolo = {effect}ソロ: 切 (通常再生に戻る)
+status.reverb.unsupported = {effect}は利用できません - このドライバのハードウェアにはリバーブがありません
 
 # --- 楽器 / サンプルモデル (docs/12) ------------------------------------------------------------
 app.tab.samples = サンプル
