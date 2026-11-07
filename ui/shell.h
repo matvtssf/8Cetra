@@ -1206,6 +1206,11 @@ class MainWindow : public QMainWindow {
   // assert what the session ended up playing rather than only that the call returned. False with `error` set
   // when the file cannot be parsed or converted; the adoption itself reports through the same lines.
   bool importMidiForCheck(const QString& path, std::vector<std::string>* report, QString* error);
+  // THE SONG INFO PANE'S RENDERED READBACK, for the output-driver gate (gate_song_info): the pane's
+  // summary() — driver/currentDriver/chip/arch — plus the reverb card's effectCardReport(), one
+  // block, so a gate can assert which machine the pane is describing without reaching into the
+  // private widgets. Empty only if the pane does not exist (it always does after buildUi).
+  [[nodiscard]] QString songInfoForCheck() const;
   // Where the instrument manifest belongs: `instruments.json` beside the song, or empty when the song has
   // no path yet — matching where the Win32 shell put it (app/main.cpp:1294).
   [[nodiscard]] QString instrumentManifestPath() const;

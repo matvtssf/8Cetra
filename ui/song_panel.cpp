@@ -898,7 +898,16 @@ void SongPanel::refresh() {
     return;
   }
 
-  const std::string driverId = facts_.driverId.toStdString();
+  // THE ARCHITECTURE ROWS FOLLOW THE DRIVER IN FORCE (the user's 2026-11-07 report: an SMRPG import
+  // converted to the FF7 output driver still badged "Suzuki SPC700"). `facts_.driverId` is PROVENANCE —
+  // where the song came from — and the pane shows provenance elsewhere (file name, bank name, import
+  // note); but the Driver Architecture row, the AKAO generation badge and the chip badge describe the
+  // machine that is MAKING THE SOUND, which is the session's output driver. The two ids are the same on
+  // load, so an unconverted song is unchanged; after a driver change the output wins, the same law the
+  // ARAM card's budget owner and chip title already follow.
+  const QString displayDriverId =
+      facts_.currentDriverId.isEmpty() ? facts_.driverId : facts_.currentDriverId;
+  const std::string driverId = displayDriverId.toStdString();
   const akseq::config::MusicSystemDriver* driver = akseq::config::driverById(driverId);
   const bool knownDriver = driver != nullptr;
 
@@ -927,10 +936,19 @@ void SongPanel::refresh() {
     heroVersionBadge_->hide();
   }
 
-  if (driverId == "ff4" || driverId == "ff5" || driverId == "ff6") {
+  // THE CHIP THE BADGES NAME, FROM THE REGISTRY'S ONE CHIP LAW (`driverChipLabel`), NOT AN ID LIST.
+  // The branch used to test `driverId == "ff4" || "ff5" || "ff6"` — an id list over the OUTPUT driver's
+  // chip — so a Suzuki or N-SPC song (ids outside that list) fell through and badged "PS1 SPU /
+  // PlayStation 1" over S-DSP music, the same defect class the FFX branch below exists for. The chip
+  // law keys off the driver row itself (aramBytes under 512 KiB = SNES/SFC, SquarePs2 = PS2), the same
+  // rule the ARAM card's title and the effect vocabulary already follow, so the badges cannot disagree
+  // with either.
+  const std::string chipLabel =
+      knownDriver ? std::string(akseq::config::driverChipLabel(*driver)) : std::string();
+  if (chipLabel == "SNES/SFC") {
     heroSystemBadge_->setText(QString::fromStdString(akseq::loc::tr("song.badge.snes")));
     driverArchBadge_->setText(QString::fromStdString(akseq::loc::tr("song.arch.snes")));
-  } else if (driverId == "ffx") {
+  } else if (chipLabel == "PS2") {
     // THE PS2 IS ITS OWN CHIP, not a PS1 with more memory. The user's plan §122.2.6 asks for a "PS2
     // chip label"; before this branch every non-SNES song badged "PS1 SPU", so an FFX import showed
     // PlayStation 1 hardware beside the SPU2's 2 MB sample budget.
@@ -1082,7 +1100,12 @@ void SongPanel::refresh() {
   // ffx source (`useSpu2Reverb`). Before this branch the card said "Hall (504.5 ms)" / "Global SPU Hardware
   // Reverb" beside the SPU2's 2 MB sample budget — the PS1 model's numbers for a machine that is not
   // playing. Read the MEASURED configs, so the card and the modal cannot describe different rooms.
-  if (facts_.driverId == QStringLiteral("ffx")) {
+  // THE SPU2 BRANCH FOLLOWS THE OUTPUT DRIVER, NOT THE SOURCE (the same 2026-11-07 report). The key was
+  // `facts_.driverId` — provenance — so an FFX song played through a PS1 target still showed the two
+  // SPU2 core windows, and the SPU2 rooms were the one machine the card named from where the file came
+  // from. The Player configures the SPU2 from the TARGET (`useSpu2Reverb`, keyed on the playback
+  // target id), so the card keys on the same id.
+  if (facts_.currentDriverId == QStringLiteral("ffx")) {
     // THE SONG'S OWN ROOM, not one fixed room for every FFX song: the driver selects a preset per song
     // (measured: 68 of 92 keep the startup Studio Large, 24 switch the whole area to Hall), the import
     // stores it in `sequence.reverbType`, and the Player configures the two SPU2 units from it. The card
@@ -1299,6 +1322,16 @@ void SongPanel::setEffectName(const QString& name, bool superFamicom) {
   effectName_ = name;
   effectIsSnes_ = superFamicom;
   applyEffectNameLabels();
+  // THE CARD'S BODY FOLLOWS THE FAMILY TOO, NOT JUST ITS WORDS. `applyEffectNameLabels` re-words the
+  // title and the row labels, but the branch in `refresh()` that fills the VALUES (a PS1 preset button
+  // vs the echo registers) and the visibility decision in `applyEchoRows()` both read `effectIsSnes_`
+  // at refresh time. The shell refreshes the pane BEFORE it pushes the output target
+  // (`onDriverChange`: refreshSongPanel, then pushOutputTargetToDisplays -> applyEffectNamesToUi), so
+  // the values were computed with the PREVIOUS family and only the title changed: an SMRPG song
+  // switched to FF7 output kept its S-DSP echo rows under a card now titled "Reverb" (the user's
+  // 2026-11-07 report). Re-running refresh() re-derives the whole card from the facts and the new
+  // family; the unloaded branch is handled and there is no recursion (refresh never calls this).
+  refresh();
 }
 
 QString SongPanel::effectCardReport() const {

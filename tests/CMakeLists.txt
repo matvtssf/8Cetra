@@ -1071,6 +1071,56 @@ else()
   message(STATUS "gate_midi_import: skipped (Qt or the shell's source list is unavailable)")
 endif()
 
+# gate_song_info — the Song Info pane follows the OUTPUT driver (2026-11-07, the user's SMRPG -> FF7
+# report): the chip/architecture badges come from the registry's chip law on the driver IN FORCE, a
+# driver change refreshes the pane on every path (the Change modal, onDriverChange, AND the check
+# seam's plugin branch), and the reverb card's BODY follows the family switch, not just its title.
+# [A] is fixture-free; [B] needs an SMRPGSNES/ .spc and skips cleanly without one, so the test runs
+# from the source directory like the ROM gates do.
+if(Qt6_FOUND AND TARGET akseq-qt AND DEFINED AKSEQ_UI_SOURCES_ABS)
+  add_executable(gate_song_info gate_song_info.cpp ${AKSEQ_UI_SOURCES_ABS})
+  set_target_properties(gate_song_info PROPERTIES AUTOMOC ON)
+  target_include_directories(gate_song_info PRIVATE ${CMAKE_SOURCE_DIR}/ui)
+  target_link_libraries(gate_song_info PRIVATE akseq_core Qt6::Core Qt6::Gui Qt6::Widgets)
+  if(TARGET Qt6::Svg)
+    target_link_libraries(gate_song_info PRIVATE Qt6::Svg)
+    target_compile_definitions(gate_song_info PRIVATE AKSEQ_HAS_QT_SVG=1)
+    if(AKSEQ_SVG_ICON_FILES)
+      qt6_add_resources(gate_song_info "akseq_svg_icons"
+        PREFIX "/icons"
+        BASE "${AKSEQ_SVG_ICON_DIR}"
+        FILES ${AKSEQ_SVG_ICON_FILES})
+    endif()
+    if(EXISTS "${AKSEQ_SVG_BACKGROUND_FILES}")
+      qt6_add_resources(gate_song_info "akseq_svg_background"
+        PREFIX "/background"
+        BASE "${CMAKE_SOURCE_DIR}/ui"
+        FILES ${AKSEQ_SVG_BACKGROUND_FILES})
+    endif()
+  endif()
+  if(TARGET Qt6::PrintSupport)
+    target_link_libraries(gate_song_info PRIVATE Qt6::PrintSupport)
+    target_compile_definitions(gate_song_info PRIVATE AKSEQ_HAS_PRINT_SUPPORT=1)
+  endif()
+  if(WIN32)
+    target_link_libraries(gate_song_info PRIVATE ws2_32)
+  endif()
+  if(TARGET akseq_audio)
+    target_link_libraries(gate_song_info PRIVATE akseq_audio)
+    target_compile_definitions(gate_song_info PRIVATE AKSEQ_HAS_AUDIO=1)
+  endif()
+  if(MSVC)
+    target_compile_options(gate_song_info PRIVATE /W4 /permissive- /utf-8)
+  else()
+    target_compile_options(gate_song_info PRIVATE -Wall -Wextra -Wpedantic)
+  endif()
+  add_test(NAME gate_song_info COMMAND gate_song_info WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
+  set_tests_properties(gate_song_info PROPERTIES SKIP_RETURN_CODE 3)
+  akseq_deploy_qt_runtime(gate_song_info)
+else()
+  message(STATUS "gate_song_info: skipped (Qt or the shell's source list is unavailable)")
+endif()
+
 # Gate G2 (docs/04 4.2): decode -> re-encode must be byte-identical for every song. Needs the
 # user-supplied fixtures, so it exits 3 when they are absent and CTest reports SKIP. A skipped
 # gate is never a passing gate (docs/04 4.5).

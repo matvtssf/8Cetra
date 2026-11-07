@@ -6127,6 +6127,14 @@ void MainWindow::adoptImportedMidi(akseq::edit::NoteVelocities velocities,
   }
 }
 
+// THE SONG INFO PANE'S RENDERED READBACK (gate_song_info). Both halves are read off the RENDERED
+// labels, so a setFacts path that never reached refresh() shows up here as a stale word rather than
+// as a passing check.
+QString MainWindow::songInfoForCheck() const {
+  if (songPanel_ == nullptr) return {};
+  return songPanel_->summary() + QStringLiteral("\n") + songPanel_->effectCardReport();
+}
+
 // THE MIDI IMPORT AS A CHECK (`--import-midi`). Same two stages as the modal and the same adoption body; the
 // only difference is where the choices come from: the modal's RECOMMENDED preset instead of widgets.
 bool MainWindow::importMidiForCheck(const QString& path, std::vector<std::string>* report, QString* error) {
@@ -9606,6 +9614,13 @@ std::string MainWindow::setOutputDriverForCheck(const QString& driverId) {
     // The check seam changes the session's target too, so the hardware-limit displays follow it here exactly
     // as they do after a load (`applyOutputTarget`) and after the Change modal (`onDriverChange`).
     pushOutputTargetToDisplays();
+    // AND THE SONG INFO PANE, which this branch used to skip: `pushOutputTargetToDisplays` re-words the
+    // effect vocabulary, but `SongFacts::currentDriverId` is filled by `refreshSongPanel`, so the pane
+    // kept describing the PREVIOUS driver while the session played the new one — and `onDriverChange`
+    // (the dialog path) refreshes. With the pane now following the output driver
+    // (gate_song_info, 2026-11-07), a seam change that skipped this left `currentDriver=` naming the
+    // old machine on every surface that read it back.
+    refreshSongPanel();
     return currentDriverId_;
   }
   // THE SAME WRITE THE ACCEPTED DIALOG PERFORMS. A check that set `currentDriverId_` itself would pass even

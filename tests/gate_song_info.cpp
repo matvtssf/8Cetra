@@ -1,0 +1,154 @@
+// gate_song_info — the Song Info pane describes the OUTPUT driver after a driver change.
+//
+// THE REPORT THIS PINS. 2026-11-07, the user: "in the song info, if someone converts to another driver,
+// the other fields aren't converting to that output driver. I imported an SMRPG song and converted it to
+// FF7's driver, but it is still saying driver architecture is Suzuki spc700.. DSP Reverb section is still
+// showing echo info instead of the FF7 akao reverb templates."
+//
+// THE LAWS IT HOLDS, all read back from the RENDERED labels through `MainWindow::songInfoForCheck()`:
+//   * the chip/architecture badges follow the registry's chip law (`driverChipLabel`) on the driver IN
+//     FORCE — the id-list branch they replaced answered ff4/ff5/ff6 only, so a Suzuki or N-SPC song
+//     badged "PS1 SPU / PlayStation 1" over S-DSP music;
+//   * after the output driver changes, the pane's currentDriver/chip/arch/card follow the new machine
+//     (the shell refreshes the pane both in `onDriverChange` and in `setOutputDriverForCheck`'s plugin
+//     branch, which used to skip the pane entirely);
+//   * the reverb card's BODY follows the family switch, not just its title: `setEffectName` re-derives
+//     the card, so an S-DSP song switched to FF7 shows the PS1 preset row and loses the echo registers.
+//     Before that fix the title changed (applyEffectNameLabels) while the button still read the echo's
+//     ON/OFF — the user's "still showing echo info".
+//
+// [A] is fixture-free: a New Song FF7 session switched to the FF4 output driver. [B] is the user's own
+// scenario and is fixture-gated on SMRPGSNES/ (clean SKIP, exit 3, without it).
+//
+// SKIP (exit 3) when the fixture is absent, like every fixture-dependent gate.
+
+#include "shell.h"
+
+#include <QApplication>
+#include <QCoreApplication>
+
+#include <cstdio>
+#include <cstdlib>
+#include <filesystem>
+#include <string>
+
+namespace {
+
+int g_checks = 0;
+int g_failures = 0;
+
+void check(bool condition, const std::string& what, const std::string& detail = std::string()) {
+  ++g_checks;
+  if (condition) {
+    std::printf("  [ ok ] %s\n", what.c_str());
+  } else {
+    ++g_failures;
+    std::printf("  [FAIL] %s%s\n", what.c_str(), detail.empty() ? "" : (": " + detail).c_str());
+  }
+  std::fflush(stdout);
+}
+
+bool contains(const QString& haystack, const char* needle) {
+  return haystack.contains(QString::fromLatin1(needle), Qt::CaseSensitive);
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+  QApplication app(argc, argv);
+  std::printf("gate_song_info: the Song Info pane follows the output driver, in process\n");
+
+  // THE GATE MUST NOT MEASURE THE MACHINE'S PREFERENCES (the same private settings file every shell gate
+  // points itself at; see gate_midi_import for the temp-dir measurement behind it).
+  const QString tempDir = QCoreApplication::applicationDirPath();
+  const std::filesystem::path settingsFile =
+      std::filesystem::path((tempDir + QStringLiteral("/8cetra-gate-songinfo-%1.txt")
+                                            .arg(QCoreApplication::applicationPid())).toStdWString());
+  qputenv("AKSEQ_SETTINGS_FILE", QByteArray::fromStdString(settingsFile.string()));
+
+  // THE SMRPG FIXTURE, the user's own import class. [A] runs without it; [B] skips cleanly without it.
+  const std::string fixture = (argc > 1) ? argv[1] : "SMRPGSNES/103 In the Flower Garden.spc";
+  std::error_code ec;
+  const bool haveFixture = std::filesystem::exists(fixture, ec);
+
+  {
+    akseq::ui::MainWindow window;
+    window.setSuppressModals(true);
+
+    // ---- [A] FIXTURE-FREE: the chip law, then the output-driver switch -----------------------
+    std::printf("\n--- [A] New Song FF7, then the FF4 output driver ---\n");
+    window.newSong(QStringLiteral("ff7"), 16);
+    check(window.hasSong(), "A: New Song gives the session a model");
+
+    const QString ff7 = window.songInfoForCheck();
+    check(contains(ff7, "driver=ff7") && contains(ff7, "currentDriver=ff7"),
+          "A: an unconverted FF7 song names ff7 for both provenance and driver in force", ff7.toStdString());
+    check(contains(ff7, "chip=\"PS1 SPU\"") && contains(ff7, "arch=\"PlayStation 1\""),
+          "A: an FF7 session badges PS1 hardware", ff7.toStdString());
+
+    const std::string applied = window.setOutputDriverForCheck(QStringLiteral("ff4"));
+    check(applied == "ff4", "A: the FF4 output driver is accepted", applied);
+
+    const QString ff4 = window.songInfoForCheck();
+    check(contains(ff4, "currentDriver=ff4") && contains(ff4, "driver=ff7"),
+          "A: the pane's driver-in-force moved to ff4 while provenance stayed ff7", ff4.toStdString());
+    check(contains(ff4, "chip=\"SNES S-DSP\"") && contains(ff4, "arch=\"Super Nintendo\""),
+          "A: the badges follow the OUTPUT driver's chip, not the song's source", ff4.toStdString());
+    check(contains(ff4, "title='DSP ECHO'"),
+          "A: the reverb card names the S-DSP's effect under a SNES target", ff4.toStdString());
+
+    // ---- [B] THE USER'S SCENARIO: an SMRPG import converted to FF7 --------------------------
+    std::printf("\n--- [B] SMRPG import, then the FF7 output driver ---\n");
+    if (!haveFixture) {
+      std::printf("gate_song_info: SKIP - no SMRPG fixture at %s (the [A] laws still ran)\n",
+                  fixture.c_str());
+      // [A] ran and mattered; a SKIP here is still a SKIP per the fixtures rule, but it must not be a
+      // pass when [A] failed.
+      if (g_failures != 0) {
+        std::printf("gate_song_info: FAIL (%d of %d checks failed)\n", g_failures, g_checks);
+        return 1;
+      }
+      return 3;
+    }
+    QString openError;
+    const bool opened = window.openSong(QString::fromStdString(fixture), &openError);
+    check(opened, "B: the SMRPG fixture opens", openError.toStdString());
+    if (!opened) {
+      std::printf("gate_song_info: FAIL (%d of %d checks failed)\n", g_failures, g_checks);
+      return 1;
+    }
+
+    const QString smrpg = window.songInfoForCheck();
+    check(contains(smrpg, "driver=smrpg"),
+          "B: the import stamps Suzuki provenance", smrpg.toStdString());
+    check(contains(smrpg, "chip=\"SNES S-DSP\"") && contains(smrpg, "arch=\"Super Nintendo\""),
+          "B: an SMRPG song badges S-DSP hardware (the id-list branch badged PS1)", smrpg.toStdString());
+    check(contains(smrpg, "title='DSP ECHO'"),
+          "B: the card is the echo card while the session is on the S-DSP", smrpg.toStdString());
+
+    const std::string toFf7 = window.setOutputDriverForCheck(QStringLiteral("ff7"));
+    check(toFf7 == "ff7", "B: the FF7 output driver is accepted", toFf7);
+
+    const QString converted = window.songInfoForCheck();
+    check(contains(converted, "driver=smrpg") && contains(converted, "currentDriver=ff7"),
+          "B: provenance stays smrpg, the driver in force is ff7", converted.toStdString());
+    check(contains(converted, "chip=\"PS1 SPU\"") && contains(converted, "arch=\"PlayStation 1\""),
+          "B: the pane now describes the FF7 driver's machine (the user's report)", converted.toStdString());
+    check(contains(converted, "title='DSP REVERB'"),
+          "B: the card is the PS1 reverb card under the FF7 target", converted.toStdString());
+    // THE BODY FOLLOWED THE TITLE. The echo card's button reads the echo state ("ON"/"OFF"); the PS1
+    // card's reads the preset ("None (Bypassed)  •  Configure..." for a header with no preset). Before
+    // the setEffectName re-derive this stayed ON/OFF under a card retitled DSP REVERB — the exact
+    // "still showing echo info" of the report. Case-sensitive: "None (Bypassed)" carries no "ON".
+    check(!contains(converted, "preset='ON'") && !contains(converted, "preset='OFF'"),
+          "B: the card's body is the PS1 preset row, not the echo registers", converted.toStdString());
+  }
+
+  std::printf("\n");
+  if (g_failures == 0) {
+    std::printf("gate_song_info: PASS (%d checks)\n", g_checks);
+    return 0;
+  }
+  std::printf("gate_song_info: FAIL (%d of %d checks failed)\n", g_failures, g_checks);
+  return 1;
+}
