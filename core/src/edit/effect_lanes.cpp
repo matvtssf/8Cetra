@@ -579,10 +579,30 @@ NinSpcLanes deriveNinSpcLanes(const Sequence& sequence, std::uint8_t track) {
 
   // ---- echo: this track's send is its bit of the song's EON mask --------------------------------
   {
-    bool enabled = false;
-    std::uint8_t mask = 0;
+    // THE SEED IS THE SNAPSHOT'S CAPTURED DSP STATE, not silence. The echo routing a Quintet song
+    // plays is largely register state (EON $7F on Opening — the audit's measured value) that the
+    // stream's echo commands only modify, and the old seed (enabled=false, mask=0) made every track
+    // whose stream stated no echo command of its own render an EMPTY Reverb tab while the reverb
+    // was audibly on (the user, 2026-11-06: "I can hear reverb but the reverb tabs are empty"). The
+    // model's `snesEcho` is the same authority the bridge and the Player read, so the lane starts
+    // from it and the stream's commands move it from there.
+    bool enabled = sequence.snesEcho.present && sequence.snesEcho.enabled;
+    std::uint8_t mask = sequence.snesEcho.routingMask;
     bool havePoint = false;
-    bool lastValue = false;  // the S-DSP starts with every voice out of the echo
+    bool lastValue = enabled && track < 8 && (mask & (1u << track)) != 0;
+    if (lastValue) {
+        // The seed point, at tick 0: the routing the hardware had before the stream said anything.
+        // No edit handle — this state came from the captured registers, not from a stream event an
+        // edit could write back against.
+        EffectPoint point;
+        point.tick = 0;
+        point.value = 1;
+        point.rawValue = 1;
+        point.offset = 0xFFFFFFFFu;
+        echo.points.push_back(point);
+        havePoint = true;
+        out.echoUsed = true;
+    }
     for (const NinSpcEchoCommand& command : echoCommands) {
       if (command.on) {
         enabled = true;

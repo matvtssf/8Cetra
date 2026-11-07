@@ -362,10 +362,18 @@ struct StandingTransition {
                          if (a.track != b.track) return a.track < b.track;
                          return a.order < b.order;
                      });
-    bool enabled = false;
-    std::uint8_t mask = 0;
-    bool last = false;
+    // THE SEED MIRRORS THE LANE'S LAW (2026-11-06): the lane starts from the snapshot's captured
+    // EON state — the same authority the bridge and the Player read — and the stream's commands
+    // move it from there. A track the captured mask routes shows a tick-0 ON point even when its
+    // own stream states no echo command (the user's "the reverb tabs are empty" report).
+    bool enabled = sequence.snesEcho.present && sequence.snesEcho.enabled;
+    std::uint8_t mask = sequence.snesEcho.routingMask;
+    bool last = enabled && track < 8 && (mask & (1u << track)) != 0;
     bool havePoint = false;
+    if (last) {
+        expected.echoPoints.push_back({0, 1});
+        havePoint = true;
+    }
     for (const EchoCommand& command : commands) {
         if (command.mnemonic == "EchoOn") {
             enabled = true;

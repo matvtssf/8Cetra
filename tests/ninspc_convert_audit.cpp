@@ -31,6 +31,7 @@
 // is a capture from wherever the game happened to be, which is why the from-start image matters).
 
 #include "akseq/codec/akao/akao_seq.h"
+#include "akseq/edit/effect_lanes.h"
 #include "akseq/codec/snes/ninspc_cart.h"
 #include "akseq/codec/snes/ninspc_spc.h"
 #include "akseq/codec/snes/ninspc_to_akao.h"
@@ -211,6 +212,37 @@ akseq::play::PlayerOptions playerOptionsFor(const Loaded& l) {
 // ---------------------------------------------------------------------------------------------
 // 1. STACCATO — the note gate the bridge emits, and the app's audible note against the hardware's.
 // ---------------------------------------------------------------------------------------------
+// The effect rack's Reverb tab is fed by edit::effectLanes on the RAW decode; the user's
+// 2026-11-06 report is that the tab rendered EMPTY while the reverb was audibly on, because the
+// lane seeded from silence and Opening's echo routing lives in the snapshot's captured EON
+// register, not in per-track stream commands.
+void auditReverbLane(const Loaded& opening) {
+    std::printf("\n[1b] REVERB LANE — the rack's echo tab on the raw decode\n");
+    const auto lanes = akseq::edit::effectLanes(opening.song.sequence, 0);
+    const akseq::edit::EffectLane* echo = nullptr;
+    for (const auto& lane : lanes) {
+        if (lane.kind == akseq::edit::EffectKind::ReverbDepth) echo = &lane;
+    }
+    check(echo != nullptr, "the raw decode's track 1 carries a reverb lane");
+    if (echo == nullptr) return;
+    check(!echo->points.empty(), "the reverb lane carries points (" +
+                                     std::to_string(echo->points.size()) + ")");
+    if (!echo->points.empty()) {
+        check(echo->points.front().tick == 0 && echo->points.front().value == 1,
+              "the lane opens at tick 0 with the echo routed ON (the captured EON state)");
+    }
+    const auto rack = akseq::edit::effectRack(opening.song.sequence, 0, nullptr);
+    bool reverbRow = false;
+    bool reverbInUse = false;
+    for (const auto& row : rack) {
+        if (row.kind == akseq::edit::EffectKind::ReverbDepth) {
+            reverbRow = true;
+            reverbInUse = row.inUse;
+        }
+    }
+    check(reverbRow && reverbInUse, "the rack's reverb row reports the effect in use");
+}
+
 void auditStaccato(const Loaded& opening) {
     std::printf("\n[1] STACCATO — the note gate, and the gate/spacing split\n");
     // THE LAW, measured twice. The N-SPC driver's key-off lands on the note's SOUNDED tick (the
@@ -1032,6 +1064,7 @@ void auditSongs() {
         std::exit(3);
     }
     auditStaccato(opening);
+    auditReverbLane(opening);
     auditEcho(opening);
     auditEchoAudible(opening, cart);
     auditActrDrumPitch(opening, cart);
