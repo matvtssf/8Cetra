@@ -479,7 +479,9 @@ void checkFixtureReport(const ExportResult& result) {
   checkEq(report.instrumentCount, 1, "report instrument count");
   checkEq(report.sampleCount, 1, "report sample count");
   checkEq(report.noteCells, 4, "report note cells");
-  checkEq(report.noteOffCells, 3, "report note-off cells (the fixture's ADSR has no release: all cuts)");
+  checkEq(report.noteOffCells, 2,
+          "report note-off cells (the all-zero ADSR is NO information -> releases; one end shares the "
+          "next note's row)");
   checkEq(report.quantiseErrorTicks, 2,
           "the largest quantisation is a note end's release row (46 -> row 8, two ticks)");
   check(!report.looped, "no loop in a song without a loop pair");
@@ -504,16 +506,13 @@ void checkFixtureCells(const ExportResult& result) {
   checkEq(rows[4][0].note, 62, "track 0's second note (model key 74 -> IT 62)");
   checkEq(rows[4][1].note, 50, "track 1's second note (model key 62 -> IT 50)");
   checkEq(rows[4][1].volume, 25, "the Volume 50 at tick 24 folds to IT volume 25");
-  // THE END POLICY (the user's 2026-11-07 framing): the fixture articulation's all-zero ADSR has no
-  // audible release, so every non-legato end is an SCx cut at the end tick's floor row - the FF4-7
-  // convention. Track 1's first note ends at tick 23 -> row 3, 5 ticks in (SC5); its second at 35 -> row
-  // 5 (SC5); track 0's last at 46 -> row 7 (SC4).
-  checkEq(rows[3][1].effect, 19, "a sub-row note end is effect 19 ('S' special)");
-  checkEq(rows[3][1].param, 0xC5, "SC5: cut the note 5 ticks after row 3");
-  checkEq(rows[5][1].effect, 19, "the second sub-row end is also an SCx");
-  checkEq(rows[5][1].param, 0xC5, "SC5 at row 5");
-  checkEq(rows[7][0].effect, 19, "track 0's last note ends at tick 46 -> row 7");
-  checkEq(rows[7][0].param, 0xC4, "SC4: 46 mod 6 = 4 ticks into the row");
+  // THE END POLICY: the fixture's all-zero ADSR register is NO information (an IT/N-SPC import's
+  // banks look like this), so the ends RELEASE — `===` on the rounded rows (the user's report: reading
+  // no-data as "fast release" chopped sustained notes). Track 1's first note ends at tick 23 -> row 4,
+  // which the next note occupies (the attack ends it); its second at 35 -> row 6; track 0's last at
+  // 46 -> row 8.
+  checkEq(rows[6][1].note, static_cast<int>(kNoteOff), "track 1's second note releases at row 6");
+  checkEq(rows[8][0].note, static_cast<int>(kNoteOff), "track 0's last note releases at row 8");
 }
 
 void checkTuningLaws() {
@@ -821,7 +820,6 @@ void testSpeedChoiceAndQuantisation() {
   checkEq(result.report.quantiseErrorTicks, 1,
           "the onset rides SDx exactly; only the end's release-row rounding can error");
   check(result.report.noteDelays >= 1, "the report counts the note delay");
-  check(result.report.delayedCuts >= 1, "the report counts the delayed cut");
   const int noteRow = 20001 / 6;  // 3,333
   const int pattern = noteRow / 64;
   const int row = noteRow % 64;
@@ -1233,16 +1231,15 @@ void testParserRoundTrip() {
     checkEq(pattern.cell(0, 0).volume, 64, "parsed volume at row 0");
     checkEq(pattern.cell(2, 1).note, 48, "parsed note at row 2 (tick 12)");
     checkEq(pattern.cell(4, 0).note, 62, "parsed note at row 4 (tick 24)");
-    // Note ends are SCx cuts (the fixture ADSR has no release): 23 -> row 3 (SC5), 35 -> row 5 (SC5),
-    // 46 -> row 7 (SC4). No note-column offs or cuts in this song.
-    checkEq(pattern.cell(7, 0).effect, 19, "parsed SCx at row 7");
-    checkEq(pattern.cell(7, 0).param, 0xC4, "parsed SC4 at row 7 (tick 46)");
+    // Note ends release (`===`) under the no-information law: 23 -> row 4 (the next note's row, no
+    // cell), 35 -> row 6, 46 -> row 8.
+    checkEq(pattern.cell(8, 0).note, static_cast<std::int16_t>(kNoteOff), "parsed release at row 8");
     int notes = 0;
     int noteOffs = 0;
     int cuts = 0;
     countPatternNotes(module, &notes, &noteOffs, &cuts);
     checkEq(notes, 4, "parsed note count");
-    checkEq(noteOffs, 0, "no note-column offs: every end is a sub-row SCx cut");
+    checkEq(noteOffs, 2, "parsed note-off count (the third end shares the next note's row)");
     checkEq(cuts, 0, "no cut cells in a song with no instantaneous releases");
   }
   if (!module.samples.empty()) {
@@ -1564,6 +1561,103 @@ int runCorpus() {
 
 }  // namespace
 
+// THE USER'S 2026-11-07 REGRESSION: a legato line — a 0xCC slur run whose notes sit at a constant
+// interval and abut — matches the drum-roll signature exactly, and the roll detector was eating it
+// (the slurs came back as Qxy and "the slur'd notes are missing completely"). A slurred run stays G FF.
+void testSlurRunIsNotARoll() {
+  Sequence sequence;
+  sequence.ppqn = 24;
+  sequence.trackBits = 0x1;
+  sequence.id = 12;
+  sequence.noteCount = 4;
+  Track track;
+  track.endTick = 48;
+  track.reachedEnd = true;
+  track.events.push_back(makeControl(0, 0xCC, Category::Control, "SlurOn", 0, 0));
+  track.events.push_back(makeNote(0, 72, 6, 1));
+  track.events.push_back(makeNote(6, 74, 6, 2));
+  track.events.push_back(makeNote(12, 76, 6, 3));
+  track.events.push_back(makeNote(18, 77, 6, 4));
+  track.events.push_back(makeControl(24, 0xCD, Category::Control, "SlurOff", 0, 5));
+  track.events.push_back(makeEnd(48, 6));
+  sequence.tracks.push_back(std::move(track));
+
+  const ExportResult result = runExport(sequence, makeFixtureBank(), nullptr);
+  checkEq(result.report.retriggerRuns, 0, "a slurred constant-interval run is not a drum roll");
+  check(result.report.glideCells >= 3, "every slur target keeps its G FF glide");
+  const std::vector<LocalRow> rows = unpackPattern(result.bytes, patternOffsetAt(result.bytes, 0));
+  check(rows.size() > 4, "the slur-run fixture produced a pattern long enough");
+  if (rows.size() > 4) {
+    // Targets at ticks 6/12/18 -> rows 1/2/3 at the coarse-grid law's speed 6; each carries G FF.
+    for (int row = 1; row <= 3; ++row) {
+      checkEq(rows[row][0].effect, 7, "slur target row " + std::to_string(row) + " carries Gxx");
+      checkEq(rows[row][0].param, 0xFF, "the glide parameter is FF (fastest)");
+    }
+  }
+}
+
+// THE USER'S G9 RULE, import side: the volume column's tone portamento byte 202 on a note row with a
+// sounding note is the slur marker, exactly like effect-column GFF.
+void testVolumeColumnG9ImportsAsSlur() {
+  Module module;
+  module.header.songName = "G9 probe";
+  module.header.createdWithVersion = 0x0214;
+  module.header.compatibleWithVersion = 0x0214;
+  module.header.useInstruments = true;
+  module.header.linearSlides = true;
+  module.header.flags = 0x0D;
+  module.header.globalVolume = 128;
+  module.header.mixVolume = 48;
+  module.header.initialSpeed = 6;
+  module.header.initialTempo = 125;
+  module.header.channelPan.fill(32);
+  module.header.channelVolume.fill(64);
+  module.header.orderCount = 1;
+  module.orders = {0};
+  akseq::codec::it::Sample sample;
+  sample.present = true;
+  sample.sixteenBit = true;
+  sample.lengthFrames = 16;
+  sample.c5Speed = 8363;
+  sample.pcm.assign(16, 1000);
+  module.samples.push_back(sample);
+  module.header.sampleCount = 1;
+  akseq::codec::it::Instrument instrument;
+  instrument.present = true;
+  for (int key = 0; key < akseq::codec::it::kKeyboardKeys; ++key) {
+    instrument.keyboardNote[static_cast<std::size_t>(key)] = key;
+    instrument.keyboardSample[static_cast<std::size_t>(key)] = 1;
+  }
+  module.instruments.push_back(instrument);
+  module.header.instrumentCount = 1;
+  Pattern pattern;
+  pattern.present = true;
+  pattern.rows = 24;
+  pattern.channels = 1;
+  pattern.rowsData.resize(24);
+  for (Row& row : pattern.rowsData) row.cells.resize(1);
+  pattern.rowsData[0].cells[0].note = 60;    // the attack
+  pattern.rowsData[0].cells[0].instrument = 1;
+  pattern.rowsData[6].cells[0].note = 64;    // the slur target, marked by volume-column G9 (202)
+  pattern.rowsData[6].cells[0].instrument = 1;
+  pattern.rowsData[6].cells[0].volume = 202;
+  module.patterns.push_back(std::move(pattern));
+  module.header.patternCount = 1;
+  const akseq::base::Result<akseq::codec::it::ItImport> imported = akseq::codec::it::importIt(module);
+  check(imported.ok(), "the G9 probe imports");
+  if (!imported.ok()) return;
+  int slurs = 0;
+  int targets = 0;
+  for (const auto& track : imported.value.sequence.tracks) {
+    for (const auto& e : track.events) {
+      if (e.category == Category::Control && e.opcode == 0xCC) ++slurs;
+      if (e.category == Category::Note && e.key == 76) ++targets;
+    }
+  }
+  checkEq(slurs, 1, "the volume-column G9 bakes a SlurOn before the target note");
+  checkEq(targets, 1, "the slur target note survives");
+}
+
 void testQRetriggerImportMinimal() {
   // ISOLATION PIN: one note at row 0 + Q03 on every row at speed 6 — the interval fits inside the row
   // span, so the importer must re-key every 3 ticks and the model carries the whole roll. (At speed 2
@@ -1636,6 +1730,8 @@ void testQRetriggerImportMinimal() {
 int main() {
   checkTuningLaws();
   testQRetriggerImportMinimal();
+  testSlurRunIsNotARoll();
+  testVolumeColumnG9ImportsAsSlur();
   testFixtureExport();
   testAdsrEnvelopeFromRealRegister();
   testUsedSamplesOnly();

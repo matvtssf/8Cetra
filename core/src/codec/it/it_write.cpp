@@ -572,6 +572,7 @@ struct NoteHit {
   std::int32_t tick;
   std::int32_t endTick;
   int key;
+  bool slurred;  // inside a 0xCC..0xCD run: never a retrigger member
 };
 struct RetriggerRun {
   std::size_t track;
@@ -720,12 +721,19 @@ class SongBuilder {
                              : std::min(timing_.lastTick, trackLoopEnd_[t] - 1);
       }
       std::vector<NoteHit> hits;
+      bool slurred = false;  // the 0xCC..0xCD state in force, so a slur run never reads as a roll
       for (std::size_t i = 0; i < events.size(); ++i) {
         const Event& event = events[i];
-        if (event.category != Category::Note || event.key < 0) continue;
         if (event.tick > trackLimit) break;  // the walk drops these too (both sources are tick-ordered)
+        if (event.category == Category::Control && event.opcode == 0xCC) slurred = true;
+        if (event.category == Category::Control && event.opcode == 0xCD) slurred = false;
+        if (event.category != Category::Note || event.key < 0) continue;
         const std::int32_t audible = codec::akao::audibleTicksOfNote(events, i);
-        hits.push_back({event.tick, event.tick + std::max<std::int32_t>(audible, 1), event.key});
+        // A SLURRED NOTE IS THE OPPOSITE OF A RETRIGGER (no re-attack; the sounding voice retunes), and
+        // a legato line — constant interval, each note ending where the next begins — matches the roll
+        // signature exactly. The user's 2026-11-07 report: slur runs came back as Qxy and "the slur'd
+        // notes are missing completely". Slurred hits never join a run.
+        hits.push_back({event.tick, event.tick + std::max<std::int32_t>(audible, 1), event.key, slurred});
       }
       std::sort(hits.begin(), hits.end(),
                 [](const NoteHit& a, const NoteHit& b) { return a.tick < b.tick; });
@@ -734,10 +742,10 @@ class SongBuilder {
       std::size_t i = 0;
       while (i < hits.size()) {
         std::size_t j = i + 1;
-        if (j < hits.size() && hits[j].key == hits[i].key) {
+        if (j < hits.size() && hits[j].key == hits[i].key && !hits[i].slurred && !hits[j].slurred) {
           const std::int32_t interval = hits[j].tick - hits[i].tick;
           if (interval >= 1 && interval * tickScale <= 15) {
-            while (j < hits.size() && hits[j].key == hits[i].key &&
+            while (j < hits.size() && hits[j].key == hits[i].key && !hits[j].slurred &&
                    hits[j].tick - hits[j - 1].tick == interval &&
                    hits[j - 1].endTick >= hits[j].tick) {
               ++j;
@@ -1130,11 +1138,36 @@ class SongBuilder {
   // which is what an envelope-less instrument with a zero fadeout does in every IT player. Every
   // instrument gets a 128 fadeout as the backstop that kills whatever the envelope leaves (IT applies the
   // fadeout once the volume envelope has finished; 128 of 1024 per tick is this app's own importer law).
+  // The release-seconds sentinel for "this instrument's bank carries no usable ADSR": the end policy
+  // reads >= kAudibleReleaseSeconds as "release", so the sentinel forces the releasing end.
+  static constexpr double kNoAdsrInformation = 1.0e9;
+
   void applyAdsrEnvelope(Instrument& instrument, const play::AkaoArticulation* articulation) {
     instrument.fadeOut = 128;
-    if (articulation == nullptr) return;
+    if (articulation == nullptr) {
+      // Keep the release vector aligned with the written instrument numbers; no ADSR known means the
+      // end policy releases (the no-information rule below).
+      instrumentReleaseSeconds_.push_back(kNoAdsrInformation);
+      return;
+    }
     const AdsrShape shape = simulateAdsr(articulation->adsr);
-    instrumentReleaseSeconds_.push_back(shape.attackOrDecayIncomplete ? 0.0 : shape.releaseSeconds);
+    // THE NO-INFORMATION REGISTER (the user's 2026-11-07 report: "longer notes are being intentionally
+    // cut when notes are not ending"). An all-zero ADSR register — IT and N-SPC imports whose banks
+    // carry no SPU envelope data — says NOTHING about the release: reading it as "fast release, cut"
+    // chopped every sustained note of such songs. No information means the end policy releases, which
+    // is also the faithful round-trip (the source's own `===` ends are what the model's lengths encode;
+    // genuine hard cuts arrive as the instant-release class and stay cuts). A real driver register is
+    // never all-zero, so FF4-7's fast releases still cut.
+    const chip::spu::EnvelopeRegister& reg = articulation->adsr;
+    const bool noInformation =
+        reg.attackShift == 0 && reg.attackStep == 0 && !reg.attackExponential &&
+        reg.decayShift == 0 && reg.sustainLevel == 0 && !reg.sustainExponential &&
+        !reg.sustainDecreasing && reg.sustainShift == 0 && reg.sustainStep == 0 &&
+        !reg.releaseExponential && reg.releaseShift == 0;
+    instrumentReleaseSeconds_.push_back(
+        noInformation || shape.attackOrDecayIncomplete
+            ? kNoAdsrInformation
+            : shape.releaseSeconds);
     if (shape.attackOrDecayIncomplete) return;  // a frozen register: the fadeout backstop is the answer
     const int itTempo = report_.initialTempo;
 
