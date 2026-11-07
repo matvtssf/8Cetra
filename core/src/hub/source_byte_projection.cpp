@@ -1,0 +1,376 @@
+// Akao Sequencer — the SOURCE-BYTE families -> neutral hub projection (docs/158 Phase 1).
+//
+// See the header for the contract and the named gaps. This file holds the shared N-SPC/Suzuki walk; the two
+// families differ only in their tempo law and their report label, and keeping ONE walk means the hub cannot
+// disagree with itself about what a note is between two dialects of the same engine family.
+
+#include "akseq/hub/source_byte_projection.h"
+
+#include "akseq/codec/akao/akao_seq.h"
+#include "akseq/edit/effect_lanes.h"
+#include "akseq/play/akao_bank.h"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <string>
+#include <string_view>
+#include <utility>
+#include <vector>
+
+namespace akseq::hub {
+namespace {
+
+using codec::akao::Category;
+using codec::akao::Sequence;
+using codec::akao::SourceDriver;
+using codec::akao::Track;
+
+// docs/132 §2.3: BPM = 625 * operand / 256 at 48 PPQN.
+constexpr double kNinSpcBpmNumerator = 625.0;
+constexpr double kNinSpcBpmDenominator = 256.0;
+// docs/134 §5: BPM = 10000 / tempo operand.
+constexpr double kSuzukiBpmNumerator = 10000.0;
+
+const char* familyLabel(SourceDriver driver) noexcept {
+  switch (driver) {
+    case SourceDriver::NinSnes: return "n-spc";
+    case SourceDriver::SuzukiSnes: return "suzuki";
+    case SourceDriver::Nes: return "nes";
+    case SourceDriver::Akao: return "akao";
+  }
+  return "source";
+}
+
+// The namespace an adapter's instrument/sample ids carry (docs/154 D-hub-2).
+const char* familyNamespace(SourceDriver driver) noexcept {
+  switch (driver) {
+    case SourceDriver::NinSnes: return "n-spc";
+    case SourceDriver::SuzukiSnes: return "suzuki";
+    case SourceDriver::Nes: return "nes";
+    case SourceDriver::Akao: return "akao";
+  }
+  return "source";
+}
+
+std::string_view mnemonicOf(const codec::akao::Event& event) noexcept {
+  return event.mnemonic != nullptr ? std::string_view(event.mnemonic) : std::string_view();
+}
+
+// The family's own tempo law, applied to the command's operand (the value the decoder stored in `raw[0]`).
+double tempoBpmFor(const Sequence& sequence, const codec::akao::Event& event) noexcept {
+  if (event.operandBytes < 1) return 0.0;
+  switch (sequence.driver) {
+    case SourceDriver::NinSnes:
+      return kNinSpcBpmNumerator * static_cast<double>(event.raw[0]) / kNinSpcBpmDenominator;
+    case SourceDriver::SuzukiSnes:
+      return event.raw[0] == 0 ? 0.0 : kSuzukiBpmNumerator / static_cast<double>(event.raw[0]);
+    default:
+      return 0.0;
+  }
+}
+
+// The transcoded bank, projected with the PS1 identities it actually carries (see the header's THE BANK).
+void projectBank(const play::AkaoBank* bank, SourceDriver driver, HubScore* score,
+                 std::vector<std::string>* report, std::size_t* projected) {
+  const std::string ns = familyNamespace(driver);
+  if (bank == nullptr || bank->articulations.empty()) {
+    report->push_back(std::string(familyLabel(driver)) +
+                      " projection: no source bank supplied; no instruments or samples projected");
+    return;
+  }
+  for (std::size_t i = 0; i < bank->articulations.size(); ++i) {
+    const play::AkaoArticulation& articulation = bank->articulations[i];
+    const std::string sampleId = ns + ":smp:" + std::to_string(i);
+
+    HubInstrument instrument;
+    instrument.id = ns + ":art:" + std::to_string(i);
+    if (i < bank->articulationNames.size()) instrument.name = bank->articulationNames[i];
+    const bool drum = articulation.percussionIndex >= 0 || articulation.drumUnityKey >= 0;
+    instrument.kind = drum ? HubInstrument::Kind::Drum : HubInstrument::Kind::Melodic;
+    HubRegion region;
+    region.lowKey = 0;
+    region.highKey = 127;
+    region.sample = sampleId;
+    region.volume = 1.0;
+    if (articulation.percussionPan >= 0) {
+      region.pan = (static_cast<double>(articulation.percussionPan) - 64.0) / 64.0;
+    }
+    instrument.regions.push_back(region);
+    if (drum) {
+      HubDrumRecord record;
+      record.key = articulation.drumUnityKey >= 0 ? articulation.drumUnityKey : 60;
+      record.sample = sampleId;
+      record.relUnityKey = record.key;
+      record.volume = 100;
+      if (articulation.percussionPan >= 0) {
+        record.pan = (static_cast<double>(articulation.percussionPan) - 64.0) / 64.0;
+      }
+      instrument.drumRecords.push_back(record);
+    }
+    score->instruments.push_back(std::move(instrument));
+
+    HubSample sample;
+    sample.id = sampleId;
+    if (i < bank->articulationNames.size()) sample.name = bank->articulationNames[i];
+    // The bank the bridge plays is PS1 ADPCM; the BRR source bytes were transcoded by the family's builder.
+    sample.encoding = "psx_adpcm";
+    sample.sampleRate = 44100;
+    sample.rootKey = articulation.unityKey;
+    sample.tuneCents = articulation.fineTuneCents;
+    sample.encodedBytes = articulation.sourceBrrBytes;  // the recorded source size, or 0 = unknown
+    const std::uint32_t loopOffset =
+        articulation.spuLoop >= bank->spuDest ? articulation.spuLoop - bank->spuDest : 0;
+    sample.loop.start = loopOffset;
+    sample.loop.end = loopOffset;  // per-row length is not decoded; the report states this
+    score->samples.push_back(std::move(sample));
+    ++(*projected);
+  }
+}
+
+// True when the lane's points are an echo/reverb send (a switch), which the hub carries as ReverbSend.
+bool isEchoLane(edit::EffectKind kind) noexcept { return kind == edit::EffectKind::ReverbDepth; }
+
+}  // namespace
+
+SourceByteProjectionResult projectSourceByteSequence(const codec::akao::Sequence& sequence,
+                                                     const play::AkaoBank* bank,
+                                                     const SourceByteProjectionOptions& options) {
+  SourceByteProjectionResult result;
+  HubScore& score = result.score;
+  const SourceDriver driver = sequence.driver;
+  const std::string label = familyLabel(driver);
+
+  score.provenance.sourceDriver = options.sourceDriver;
+  score.provenance.sourceName = options.sourceName;
+  score.provenance.sourceContainer = options.sourceContainer;
+  score.provenance.decodedAt = options.decodedAt;
+  score.provenance.nativeAnchor = options.nativeAnchor;
+
+  if (driver != SourceDriver::NinSnes && driver != SourceDriver::SuzukiSnes) {
+    result.report.push_back(label +
+                            " projection: REFUSED - the source-byte adapter covers N-SPC and Suzuki documents; "
+                            "driver id " +
+                            std::to_string(static_cast<int>(driver)) +
+                            " has its own adapter (Akao families use the PSX/SNES adapters)");
+    return result;
+  }
+
+  score.timing.ticksPerQuarter = sequence.ppqn > 0 ? sequence.ppqn : 48;
+
+  int notes = 0;
+  int ties = 0;
+  int percussionNotes = 0;
+  int tempoPoints = 0;
+  int tempoUnprojected = 0;
+  int controlPoints = 0;
+  int vibratoPoints = 0;
+  int tremoloPoints = 0;
+  int pitchPoints = 0;
+  int otherLanePoints = 0;
+  std::int32_t lengthTicks = 0;
+
+  for (std::size_t trackIndex = 0; trackIndex < sequence.tracks.size(); ++trackIndex) {
+    const Track& source = sequence.tracks[trackIndex];
+    HubTrack track;
+    track.id = static_cast<int>(trackIndex);
+    track.voiceKind = source.voiceKind == codec::akao::VoiceKind::Percussion ? "percussion" : "melodic";
+    track.endTick = source.endTick;
+    lengthTicks = std::max(lengthTicks, source.endTick);
+
+    for (std::size_t eventIndex = 0; eventIndex < source.events.size(); ++eventIndex) {
+      const codec::akao::Event& event = source.events[eventIndex];
+      lengthTicks = std::max(lengthTicks, event.tick + std::max(0, event.duration));
+      switch (event.category) {
+        case Category::Note: {
+          if (event.key < 0) break;
+          HubNote note;
+          note.startTick = event.tick;
+          note.durationTicks = codec::akao::audibleTicksOfNote(source, eventIndex);
+          note.pitch = static_cast<double>(event.key);
+          note.velocity = 1.0;  // the family's stream has no per-note velocity; the hub default is stated
+          track.notes.push_back(note);
+          ++notes;
+          if (mnemonicOf(event) == "Percussion") ++percussionNotes;
+          break;
+        }
+        case Category::Tie:
+          ++ties;
+          break;
+        case Category::Tempo: {
+          const std::string_view mnemonic = mnemonicOf(event);
+          if (mnemonic == "Tempo") {
+            const double bpm = tempoBpmFor(sequence, event);
+            if (bpm > 0.0) {
+              score.timing.tempoMap.push_back(HubTempoPoint{event.tick, bpm});
+              ++tempoPoints;
+            }
+          } else if (mnemonic == "TempoFade" || mnemonic == "TempoRel") {
+            ++tempoUnprojected;
+          }
+          break;
+        }
+        default:
+          break;
+      }
+    }
+
+    // ---- THE EFFECT LANES, through the edit layer's driver-aware reader ----------------------
+    //
+    // `edit::effectLanes` already reads THIS dialect's own commands (deriveNinSpcLanes): volume as the
+    // bridge's master x track product, pan in the bridge's 0..127 unit, echo as the per-track bit of the
+    // snapshot's EON routing, vibrato/tremolo as the arm command's depth operand, pitch as the source's own
+    // ramp. The hub gets the families whose units are established; the rest are counted and named below.
+    const std::vector<edit::EffectLane> lanes =
+        edit::effectLanes(sequence, static_cast<std::uint8_t>(trackIndex));
+    for (const edit::EffectLane& lane : lanes) {
+      switch (lane.kind) {
+        case edit::EffectKind::Volume:
+          for (std::size_t p = 0; p < lane.points.size(); ++p) {
+            const edit::EffectPoint& point = lane.points[p];
+            HubControlPoint control;
+            control.tick = point.tick;
+            control.param = HubLevelParam::Volume;
+            control.value = std::clamp(static_cast<double>(point.rawValue) / 127.0, 0.0, 1.0);
+            if (point.fadeStart && p + 1 < lane.points.size()) {
+              control.fadeTicks = std::max(0, lane.points[p + 1].tick - point.tick);
+            }
+            track.controls.push_back(control);
+            ++controlPoints;
+          }
+          break;
+        case edit::EffectKind::Pan:
+          for (std::size_t p = 0; p < lane.points.size(); ++p) {
+            const edit::EffectPoint& point = lane.points[p];
+            HubControlPoint control;
+            control.tick = point.tick;
+            control.param = HubLevelParam::Pan;
+            control.value = std::clamp((static_cast<double>(point.rawValue) - 64.0) / 64.0, -1.0, 1.0);
+            if (point.fadeStart && p + 1 < lane.points.size()) {
+              control.fadeTicks = std::max(0, lane.points[p + 1].tick - point.tick);
+            }
+            track.controls.push_back(control);
+            ++controlPoints;
+          }
+          break;
+        case edit::EffectKind::ReverbDepth:
+          if (isEchoLane(lane.kind)) {
+            for (const edit::EffectPoint& point : lane.points) {
+              HubControlPoint control;
+              control.tick = point.tick;
+              control.param = HubLevelParam::ReverbSend;
+              control.value = point.value != 0 ? 1.0 : 0.0;
+              track.controls.push_back(control);
+              ++controlPoints;
+            }
+          }
+          break;
+        case edit::EffectKind::VibratoDepth:
+          vibratoPoints += static_cast<int>(lane.points.size());
+          break;
+        case edit::EffectKind::TremoloDepth:
+          tremoloPoints += static_cast<int>(lane.points.size());
+          break;
+        case edit::EffectKind::PitchWheel:
+          pitchPoints += static_cast<int>(lane.points.size());
+          break;
+        default:
+          otherLanePoints += static_cast<int>(lane.points.size());
+          break;
+      }
+    }
+    std::stable_sort(track.controls.begin(), track.controls.end(),
+                     [](const HubControlPoint& a, const HubControlPoint& b) { return a.tick < b.tick; });
+    score.tracks.push_back(std::move(track));
+  }
+
+  std::stable_sort(score.timing.tempoMap.begin(), score.timing.tempoMap.end(),
+                   [](const HubTempoPoint& a, const HubTempoPoint& b) { return a.tick < b.tick; });
+  score.timing.lengthTicks = lengthTicks;
+
+  // ---- the loop, only when the caller supplied the playlist's ticks ---------------------------------
+  if (options.loopKind != HubLoopKind::None && options.loopStartTick.has_value() &&
+      options.loopEndTick.has_value()) {
+    score.timing.loop.kind = options.loopKind;
+    score.timing.loop.startTick = *options.loopStartTick;
+    score.timing.loop.endTick = *options.loopEndTick;
+    score.timing.loop.executions = options.loopKind == HubLoopKind::Counted ? options.loopExecutions : 1;
+  }
+
+  // ---- the captured S-DSP echo state ----------------------------------------------------------------
+  if (sequence.snesEcho.present) {
+    HubEchoState echo;
+    echo.enabled = sequence.snesEcho.enabled;
+    echo.delayUnits16Ms = sequence.snesEcho.delay;
+    echo.feedbackSigned = static_cast<int>(static_cast<std::int8_t>(sequence.snesEcho.feedback));
+    echo.volume = static_cast<double>(sequence.snesEcho.volume) / 127.0;
+    for (std::size_t i = 0; i < echo.fir.size(); ++i) {
+      echo.fir[i] = static_cast<int>(static_cast<std::int8_t>(sequence.snesEcho.fir[i]));
+    }
+    echo.routingMask = sequence.snesEcho.routingMask;
+    echo.source = sequence.snesEcho.source;
+    score.echo = echo;
+  }
+
+  // ---- the bank -------------------------------------------------------------------------------------
+  std::size_t projected = 0;
+  projectBank(bank, driver, &score, &result.report, &projected);
+
+  // ---- the report: every projected fact and every named gap ----------------------------------------
+  result.report.push_back(label + " projection: " + std::to_string(score.tracks.size()) + " track(s), " +
+                          std::to_string(notes) + " note(s), " + std::to_string(tempoPoints) +
+                          " tempo point(s), " + std::to_string(controlPoints) + " control point(s)");
+  if (ties > 0) {
+    result.report.push_back(label + " projection: " + std::to_string(ties) +
+                            " tie(s) are folded into the preceding note's audible length");
+  }
+  result.report.push_back(label +
+                          " projection: the family's stream has no per-note velocity; every note carries the "
+                          "hub default 1.0");
+  result.report.push_back(label +
+                          (driver == SourceDriver::NinSnes
+                               ? " projection: tempo uses the family law BPM = 625*operand/256 (docs/132 §2.3)"
+                               : " projection: tempo uses the family law BPM = 10000/operand (docs/134 §5)"));
+  if (score.timing.loop.kind != HubLoopKind::None) {
+    result.report.push_back(label + " projection: loop supplied by the caller from the source playlist: " +
+                            std::to_string(score.timing.loop.startTick) + ".." +
+                            std::to_string(score.timing.loop.endTick));
+  } else {
+    result.report.push_back(
+        label +
+        " projection: the landed model unrolls its pattern passes and does not carry the playlist loop; "
+        "hub loop is None until the caller supplies it (never invented from repeated byte offsets)");
+  }
+  result.report.push_back(score.echo.has_value()
+                              ? label + " projection: the captured S-DSP echo state is projected in hardware "
+                                        "units (EDL 16 ms, signed EFB, EVOL/127, signed FIR, EON routing)"
+                              : label + " projection: the model carries no S-DSP echo state; echo is null");
+  if (projected > 0) {
+    result.report.push_back(label + " projection: " + std::to_string(projected) +
+                            " bank articulation(s) projected as instruments/samples; the source BRR bytes are "
+                            "transcoded to the PS1 ADPCM the bridge plays (psx_adpcm / 44.1 kHz), and "
+                            "encodedBytes carries the recorded source BRR size (0 = unknown)");
+  }
+  if (percussionNotes > 0) {
+    result.report.push_back(label + " projection: " + std::to_string(percussionNotes) +
+                            " percussion note(s) are projected as notes at the driver's drum keys; schema v0 "
+                            "has no per-note drum identity yet, so a mixed melodic track cannot be split by the "
+                            "hub (docs/158 §158.5)");
+  }
+  if (vibratoPoints > 0 || tremoloPoints > 0 || pitchPoints > 0 || otherLanePoints > 0) {
+    result.report.push_back(
+        label + " projection: NOT projected in this increment (no measured hub law yet, named rather than "
+                "silently dropped): " +
+        std::to_string(vibratoPoints) + " vibrato depth point(s), " + std::to_string(tremoloPoints) +
+        " tremolo depth point(s), " + std::to_string(pitchPoints) + " pitch-lane point(s)" +
+        (otherLanePoints > 0 ? ", " + std::to_string(otherLanePoints) + " other effect point(s)" : ""));
+  }
+  if (tempoUnprojected > 0) {
+    result.report.push_back(label + " projection: NOT projected in this increment: " +
+                            std::to_string(tempoUnprojected) +
+                            " tempo fade/relative-tempo command(s) (the hub has no tempo-ramp lane yet)");
+  }
+  return result;
+}
+
+}  // namespace akseq::hub

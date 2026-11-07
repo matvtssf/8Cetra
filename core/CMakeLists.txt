@@ -154,6 +154,10 @@ set(AKSEQ_CORE_SOURCES
   src/hub/structure.cpp
   # HUB0 PROJECT PAYLOAD (docs/156 increment 12): deterministic hub JSON regeneration from a project's model.
   src/hub/project_hub.cpp
+  # THE SOURCE-BYTE FAMILIES -> HUB ADAPTER (docs/158 Phase 1): N-SPC (SMW/ActRaiser) and Suzuki (SD3/SMRPG)
+  # documents carry their own driver's opcodes; this projects them into the neutral hub with their family
+  # tempo law, driver-aware effect lanes, captured S-DSP echo, transcoded bank and the named not-projected lanes.
+  src/hub/source_byte_projection.cpp
   src/codec/snes/akao_snes_v1.cpp
   # THE IMPORT-DRIVER SCHEMA: one registry, so a new SNES input driver is added by implementing the
   # interface and adding an entry, rather than by editing a chain of `if`s across the shell.

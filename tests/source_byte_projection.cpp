@@ -1,0 +1,344 @@
+// Tests for the SOURCE-BYTE families -> neutral hub projection (docs/158 Phase 1: N-SPC and Suzuki).
+//
+// What this checks, in the order the adapter can be wrong: the family's own tempo law; notes carried with the
+// driver's sounding length and tie folding; the driver-aware effect lanes projected as volume/pan/reverb-send
+// breakpoints at the lane reader's own values; the captured S-DSP echo in hardware units; the transcoded bank
+// identities; the named (never fabricated) not-projected lanes; the caller-supplied loop and its honest
+// absence; the schema round-trip; and the planner's fidelity audit on the projection.
+//
+// Fixture-free: every Sequence and bank is built inside the test (the fixtures stay user data, AGENTS.md §9).
+
+#include "akseq/hub/source_byte_projection.h"
+
+#include "akseq/codec/akao/akao_seq.h"
+#include "akseq/hub/hub_score.h"
+#include "akseq/hub/planner.h"
+#include "akseq/play/akao_bank.h"
+
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <string>
+#include <vector>
+
+namespace {
+
+int g_checks = 0;
+int g_failures = 0;
+
+void check(bool condition, const std::string& what) {
+  ++g_checks;
+  if (!condition) {
+    ++g_failures;
+    std::printf("  FAIL: %s\n", what.c_str());
+  }
+}
+
+using akseq::codec::akao::Category;
+using akseq::codec::akao::Event;
+using akseq::codec::akao::Sequence;
+using akseq::codec::akao::SourceDriver;
+using akseq::codec::akao::Track;
+
+Event makeEvent(Category category, std::int32_t tick, const char* mnemonic) {
+  Event event;
+  event.category = category;
+  event.tick = tick;
+  event.mnemonic = mnemonic;
+  return event;
+}
+
+Event makeControl(std::int32_t tick, const char* mnemonic, std::uint8_t opcode, std::uint8_t operand) {
+  Event event = makeEvent(Category::Control, tick, mnemonic);
+  event.opcode = opcode;
+  event.operandBytes = 1;
+  event.raw = {operand, 0, 0};
+  event.operand = operand;
+  return event;
+}
+
+Sequence makeNinSpcSequence() {
+  Sequence sequence;
+  sequence.ppqn = 48;
+  sequence.driver = SourceDriver::NinSnes;
+  sequence.snesEcho.present = true;
+  sequence.snesEcho.delay = 3;
+  sequence.snesEcho.feedback = 0xA6;  // raw signed byte = -90: masking to 0..127 grows the echo
+  sequence.snesEcho.volume = 100;
+  sequence.snesEcho.fir = {0x01, 0xFE, 0x03, 0xFC, 0x05, 0xFA, 0x07, 0xF8};
+  sequence.snesEcho.routingMask = 0x05;
+  sequence.snesEcho.enabled = true;
+  sequence.snesEcho.source = "fixture registers";
+
+  Track lead;
+  lead.endTick = 96;
+  {
+    Event tempo = makeEvent(Category::Tempo, 0, "Tempo");
+    tempo.opcode = 0xE7;
+    tempo.operandBytes = 1;
+    tempo.raw = {32, 0, 0};
+    tempo.operand = 32;
+    lead.events.push_back(tempo);
+    lead.events.push_back(makeControl(0, "Volume", 0xED, 100));
+    lead.events.push_back(makeControl(0, "Pan", 0xE1, 32));
+    lead.events.push_back(makeControl(0, "EchoOn", 0xF5, 0x01));
+    Event vibrato = makeControl(0, "VibratoOn", 0xE3, 64);
+    vibrato.operandBytes = 3;
+    vibrato.raw = {0, 0, 64};
+    lead.events.push_back(vibrato);
+
+    Event note1 = makeEvent(Category::Note, 0, "Note");
+    note1.opcode = 0x80;
+    note1.key = 60;
+    note1.duration = 10;
+    note1.deltaTime = 10;
+    lead.events.push_back(note1);
+    Event tie = makeEvent(Category::Tie, 10, "Tie");
+    tie.opcode = 0xC6;
+    tie.duration = 6;
+    tie.deltaTime = 6;
+    lead.events.push_back(tie);
+    Event note2 = makeEvent(Category::Note, 24, "Note");
+    note2.opcode = 0x84;
+    note2.key = 67;
+    note2.duration = 12;
+    note2.deltaTime = 12;
+    lead.events.push_back(note2);
+    Event percussion = makeEvent(Category::Note, 48, "Percussion");
+    percussion.opcode = 0xB0;
+    percussion.key = 48;
+    percussion.duration = 8;
+    percussion.deltaTime = 8;
+    lead.events.push_back(percussion);
+  }
+  Track backing;
+  backing.endTick = 48;
+  {
+    Event note = makeEvent(Category::Note, 0, "Note");
+    note.opcode = 0x90;
+    note.key = 72;
+    note.duration = 16;
+    note.deltaTime = 16;
+    backing.events.push_back(note);
+  }
+  sequence.tracks = {lead, backing};
+  sequence.noteCount = 4;
+  return sequence;
+}
+
+Sequence makeSuzukiSequence() {
+  Sequence sequence;
+  sequence.ppqn = 48;
+  sequence.driver = SourceDriver::SuzukiSnes;
+  sequence.snesEcho.present = true;
+  sequence.snesEcho.delay = 4;
+  sequence.snesEcho.feedback = 0x20;
+  sequence.snesEcho.volume = 90;
+  sequence.snesEcho.fir = {0x0A, 0xF6, 0x0A, 0xF6, 0x0A, 0xF6, 0x0A, 0xF6};
+  sequence.snesEcho.routingMask = 0x03;
+  sequence.snesEcho.enabled = true;
+  sequence.snesEcho.source = "suzuki fixture registers";
+
+  Track track;
+  track.endTick = 48;
+  {
+    Event tempo = makeEvent(Category::Tempo, 0, "Tempo");
+    tempo.opcode = 0xD1;
+    tempo.operandBytes = 1;
+    tempo.raw = {100, 0, 0};
+    tempo.operand = 100;
+    track.events.push_back(tempo);
+    track.events.push_back(makeControl(0, "Volume", 0xE2, 64));
+    track.events.push_back(makeControl(0, "Pan", 0xE7, 64));
+    Event echo = makeEvent(Category::Control, 0, "EchoOn");
+    echo.opcode = 0xFA;
+    echo.operandBytes = 0;  // the Suzuki enable command carries no operand
+    track.events.push_back(echo);
+    Event note = makeEvent(Category::Note, 0, "Note");
+    note.opcode = 0x80;
+    note.key = 64;
+    note.duration = 16;
+    note.deltaTime = 16;
+    track.events.push_back(note);
+  }
+  sequence.tracks = {track};
+  sequence.noteCount = 1;
+  return sequence;
+}
+
+akseq::play::AkaoBank makeBank() {
+  akseq::play::AkaoBank bank;
+  bank.spuDest = 0x2000;
+  bank.samples = std::vector<std::uint8_t>(32, 0);
+  akseq::play::AkaoArticulation strings;
+  strings.unityKey = 60;
+  strings.fineTuneCents = 3;
+  strings.spuLoop = 0x2010;
+  strings.sourceBrrBytes = 288;  // a BRR row from the snapshot: 16-byte blocks + header
+  akseq::play::AkaoArticulation horn;
+  horn.unityKey = 57;
+  horn.fineTuneCents = -2;
+  horn.spuLoop = 0x2010;
+  horn.sourceBrrBytes = 144;
+  bank.articulations = {strings, horn};
+  bank.articulationNames = {"strings", "horn"};
+  return bank;
+}
+
+std::string reportText(const std::vector<std::string>& report) {
+  std::string text;
+  for (const std::string& line : report) text += line + "\n";
+  return text;
+}
+
+}  // namespace
+
+int main() {
+  using namespace akseq::hub;
+
+  std::printf("== n-spc projection: timing, notes, tracks ==\n");
+  const Sequence ninSpc = makeNinSpcSequence();
+  const akseq::play::AkaoBank bank = makeBank();
+  SourceByteProjectionOptions options;
+  options.sourceDriver = "actraiser";
+  options.sourceName = "fixture song";
+  options.sourceContainer = "fixture.spc";
+  const SourceByteProjectionResult projection = projectSourceByteSequence(ninSpc, &bank, options);
+  const HubScore& score = projection.score;
+
+  check(score.provenance.sourceDriver == "actraiser", "provenance: the caller's source driver id is carried");
+  check(score.provenance.nativeAnchor, "provenance: the native anchor flag is carried");
+  check(score.timing.ticksPerQuarter == 48, "timing: 48 ticks per quarter is carried from the model");
+  check(score.timing.tempoMap.size() == 1 &&
+            std::abs(score.timing.tempoMap[0].bpm - 78.125) < 1e-9,
+        "timing: the N-SPC tempo law gives 625*32/256 = 78.125 BPM");
+  check(score.tracks.size() == 2, "tracks: both model tracks are projected");
+  check(score.tracks[0].notes.size() == 3, "notes: lead has two melodic notes plus the percussion hit");
+  check(score.tracks[1].notes.size() == 1, "notes: the backing track's note is projected");
+  check(score.tracks[0].notes[0].startTick == 0 && std::abs(score.tracks[0].notes[0].pitch - 60.0) < 1e-9,
+        "notes: the first note's tick and key are carried as start/pitch");
+  const std::int32_t expectedAudible =
+      akseq::codec::akao::audibleTicksOfNote(ninSpc.tracks[0], 5);  // index of the first Note event
+  check(score.tracks[0].notes[0].durationTicks == expectedAudible,
+        "notes: the note carries the driver's audible length (expected " +
+            std::to_string(expectedAudible) + ", got " +
+            std::to_string(score.tracks[0].notes[0].durationTicks) + ")");
+  check(expectedAudible > static_cast<std::int32_t>(ninSpc.tracks[0].events[5].duration),
+        "notes: the following tie extends the first note's audible length");
+  check(score.tracks[0].notes[0].velocity == 1.0,
+        "notes: velocity is the stated hub default, not a fabricated value");
+  check(score.timing.lengthTicks == 96, "timing: the song length covers the longest track end tick");
+
+  std::printf("== n-spc projection: effect lanes and echo ==\n");
+  const auto hasControl = [&score](std::size_t track, HubLevelParam param) {
+    for (const HubControlPoint& control : score.tracks[track].controls) {
+      if (control.param == param) return true;
+    }
+    return false;
+  };
+  check(hasControl(0, HubLevelParam::Volume), "controls: the volume command becomes a volume breakpoint");
+  check(hasControl(0, HubLevelParam::Pan), "controls: the pan command becomes a pan breakpoint");
+  check(hasControl(0, HubLevelParam::ReverbSend),
+        "controls: the EON routing becomes a per-track reverb-send breakpoint");
+  bool volumeInRange = true;
+  for (const HubControlPoint& control : score.tracks[0].controls) {
+    if (control.param == HubLevelParam::Volume &&
+        (control.value < 0.0 || control.value > 1.0)) {
+      volumeInRange = false;
+    }
+    if (control.param == HubLevelParam::Pan && (control.value < -1.0 || control.value > 1.0)) {
+      volumeInRange = false;
+    }
+  }
+  check(volumeInRange, "controls: level values stay in the hub's 0..1 / -1..1 ranges");
+  check(score.echo.has_value(), "echo: the captured S-DSP state reaches the hub");
+  if (score.echo.has_value()) {
+    check(score.echo->enabled && score.echo->delayUnits16Ms == 3 && score.echo->feedbackSigned == -90,
+          "echo: enabled/delay/signed feedback are the captured hardware values");
+    check(std::abs(score.echo->volume - 100.0 / 127.0) < 1e-9,
+          "echo: EVOL is normalised to 0..1");
+    check(score.echo->routingMask == 0x05 && score.echo->fir[0] == 1 && score.echo->fir[1] == -2 &&
+              score.echo->fir[2] == 3,
+          "echo: the EON routing and signed FIR coefficients are carried");
+  }
+
+  std::printf("== n-spc projection: bank identities and named losses ==\n");
+  check(score.instruments.size() == 2 && score.samples.size() == 2,
+        "bank: one instrument and one sample per articulation");
+  check(score.instruments[0].id == "n-spc:art:0" && score.instruments[0].name == "strings",
+        "bank: the ids are namespaced by the family and the bank's own name is kept");
+  check(score.samples[0].encoding == "psx_adpcm" && score.samples[0].sampleRate == 44100,
+        "bank: the transcoded bank is declared psx_adpcm at 44.1 kHz, which is what the bridge plays");
+  check(score.samples[0].rootKey == 60 && score.samples[0].tuneCents == 3 &&
+            score.samples[0].encodedBytes == 288,
+        "bank: unity key, fine tune and the recorded source BRR size are carried");
+  const std::string report = reportText(projection.report);
+  check(report.find("NOT projected") != std::string::npos &&
+            report.find("vibrato depth point") != std::string::npos,
+        "report: the unmeasured vibrato lane is named, not fabricated");
+  check(report.find("no per-note velocity") != std::string::npos,
+        "report: the missing per-note velocity is stated");
+  check(report.find("percussion note") != std::string::npos,
+        "report: the percussion notes' schema gap is named");
+  check(report.find("hub loop is None") != std::string::npos,
+        "report: a loop the caller did not supply is stated, not invented");
+
+  std::printf("== n-spc projection: caller-supplied loop, schema round-trip, planner ==\n");
+  SourceByteProjectionOptions loopOptions = options;
+  loopOptions.loopStartTick = 96;
+  loopOptions.loopEndTick = 192;
+  loopOptions.loopKind = HubLoopKind::Infinite;
+  const SourceByteProjectionResult looped = projectSourceByteSequence(ninSpc, &bank, loopOptions);
+  check(looped.score.timing.loop.kind == HubLoopKind::Infinite &&
+            looped.score.timing.loop.startTick == 96 && looped.score.timing.loop.endTick == 192,
+        "loop: ticks supplied from the caller's playlist are carried");
+  const std::optional<std::string> json = hubScoreToJson(score);
+  check(json.has_value(), "schema: the projection serialises");
+  if (json.has_value()) {
+    const std::optional<HubScore> reparsed = hubScoreFromJson(*json);
+    check(reparsed.has_value(), "schema: the projection reads back through the strict reader");
+    if (reparsed.has_value()) {
+      check(reparsed->tracks.size() == 2 && reparsed->tracks[0].notes.size() == 3 &&
+                reparsed->timing.tempoMap.size() == 1 && reparsed->echo.has_value(),
+            "schema: the round trip keeps the tracks, notes, tempo point and echo state");
+    }
+  }
+  const PlannedScore planned = planHubScore(score, "ff7");
+  const LedgerAudit audit = auditFidelityLedger(score, planned);
+  check(audit.complete, "planner: the fidelity ledger accounts for every difference on ff7");
+  const PlannedScore unknownTarget = planHubScore(score, "actraiser");
+  check(auditFidelityLedger(score, unknownTarget).complete,
+        "planner: an unknown target bakes everything and the ledger still accounts for it");
+
+  std::printf("== suzuki projection: family tempo law, lanes, echo ==\n");
+  const Sequence suzuki = makeSuzukiSequence();
+  SourceByteProjectionOptions suzukiOptions;
+  suzukiOptions.sourceDriver = "sd3";
+  suzukiOptions.sourceName = "suzuki fixture song";
+  const SourceByteProjectionResult suzukiProjection =
+      projectSourceByteSequence(suzuki, &bank, suzukiOptions);
+  const HubScore& suzukiScore = suzukiProjection.score;
+  check(suzukiScore.timing.tempoMap.size() == 1 &&
+            std::abs(suzukiScore.timing.tempoMap[0].bpm - 100.0) < 1e-9,
+        "suzuki: the family law gives 10000/100 = 100 BPM");
+  check(suzukiScore.tracks.size() == 1 && suzukiScore.tracks[0].notes.size() == 1,
+        "suzuki: the track and its note are projected");
+  check(!suzukiScore.tracks[0].controls.empty(),
+        "suzuki: the driver-aware lanes produce control breakpoints too");
+  check(suzukiScore.echo.has_value(), "suzuki: the captured S-DSP echo state is projected");
+  const std::string suzukiReport = reportText(suzukiProjection.report);
+  check(suzukiReport.find("suzuki projection") != std::string::npos &&
+            suzukiReport.find("10000/operand") != std::string::npos,
+        "suzuki: the report names the family and its tempo law");
+
+  std::printf("== source-byte projection: other drivers are refused ==\n");
+  Sequence akaoSequence = makeNinSpcSequence();
+  akaoSequence.driver = SourceDriver::Akao;
+  const SourceByteProjectionResult refused = projectSourceByteSequence(akaoSequence, &bank, options);
+  check(refused.score.tracks.empty() &&
+            reportText(refused.report).find("REFUSED") != std::string::npos,
+        "refusal: an AKAO document is not silently projected by the source-byte adapter");
+
+  std::printf("source-byte projection: %d check(s), %d failure(s)\n", g_checks, g_failures);
+  return g_failures == 0 ? 0 : 1;
+}

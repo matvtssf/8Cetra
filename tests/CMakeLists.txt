@@ -334,6 +334,13 @@ add_executable(snes_projection snes_projection.cpp)
 target_link_libraries(snes_projection PRIVATE akseq_core)
 target_compile_options(snes_projection PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
 add_test(NAME snes_projection COMMAND snes_projection)
+# SOURCE-BYTE FAMILIES -> HUB PROJECTION (docs/158 Phase 1): the N-SPC and Suzuki tempo laws, notes with tie
+# folding, the driver-aware effect lanes as volume/pan/reverb-send breakpoints, the captured S-DSP echo in
+# hardware units, the transcoded bank identities, the caller-supplied loop and the named not-projected lanes.
+add_executable(source_byte_projection source_byte_projection.cpp)
+target_link_libraries(source_byte_projection PRIVATE akseq_core)
+target_compile_options(source_byte_projection PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
+add_test(NAME source_byte_projection COMMAND source_byte_projection)
 # HUB PLANNER + LEDGER AUDIT (docs/156 increment 6): decisions follow the capability table, every lane the
 # projection removes is named, and the checker catches both an unexplained difference and a false claim.
 add_executable(hub_planner hub_planner.cpp)
