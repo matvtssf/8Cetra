@@ -91,6 +91,10 @@ constexpr std::uint8_t kEffectJump = effectByte('B');
 constexpr std::uint8_t kEffectBreak = effectByte('C');
 constexpr std::uint8_t kEffectGlide = effectByte('G');
 constexpr std::uint8_t kEffectVibrato = effectByte('H');
+// THE USER'S 2026-11-07 ASK: the vibrato rides Uxy — fine vibrato, whose depth nibble is four times
+// finer than H's ("better fine tuning for the vibrato depth ramp"). H stays for deep vibrato U cannot
+// carry (see placeLfoCell's fallback); the importer reads both, sharing one depth memory.
+constexpr std::uint8_t kEffectFineVibrato = effectByte('U');
 // TREMOLO IS 'R', NOT 'I': ITTECH.TXT's effect table gives Ixx to Tremor (an on/off gate retrigger) and
 // Rxx to Tremolo. The writer used to arm the AKAO tremolo with Ixy — a gate pattern, not an amplitude
 // LFO — so every tremolo the model carried exported as a rhythmic stutter (the user's 2026-11-06 item 5).
@@ -98,6 +102,7 @@ constexpr std::uint8_t kEffectVibrato = effectByte('H');
 // far has a gate-tremolo to map onto it — if one ever appears, Ixy is its deliberate export target.
 constexpr std::uint8_t kEffectTremolo = effectByte('R');
 constexpr std::uint8_t kEffectSpecial = effectByte('S');  // S3x/S4x/S5x waveforms, SCx cut, SDx delay
+constexpr std::uint8_t kEffectRetrigger = effectByte('Q');  // Qxy: retrigger the note every y ticks
 constexpr std::uint8_t kEffectTempo = effectByte('T');
 constexpr std::uint8_t kEffectPan = effectByte('X');
 constexpr std::uint8_t kEffectPanbrello = effectByte('Y');
@@ -480,6 +485,11 @@ struct BuildTally {
   int noteDelayConflicts = 0;   // SDx lost its column: the note quantises to the row start
   int delayedCuts = 0;          // SCx cells: sub-row note ends cut at their exact tick
   int volumeCellsSkippedOnNoteRows = 0;  // level cells that would have been read as velocity
+  int retriggerRuns = 0;        // Qxy drum-roll runs written (the user's 2026-11-07 item)
+  int retriggerCells = 0;       // Q0y cells written across those runs
+  int retriggerColumnConflicts = 0;  // run heads whose effect column was taken
+  int retriggerOverriddenEffects = 0;  // Q cells that displaced a command (the members were exempted)
+  int cutsOverriddenEffects = 0;     // SCx cells that displaced a command (a lost cut rings forever)
   int instrumentsDroppedByCeiling = 0;
   int modelSampleUnresolved = 0;
   int keyboardRemaps = 0;       // a source instrument map's blank key filled to the program's sample
@@ -491,13 +501,17 @@ struct BuildTally {
   std::map<std::string, int> droppedControl;
 };
 
-// One LFO's written-run state (the user's 2026-11-06 item 5): an IT LFO command sounds only while the
-// pattern (re)sets it, so the writer fills every row from the arm to the off with the current Hxy/Rxy/Yxy,
-// and the waveform rides a separate S3x/S4x/S5x command that must be planted BEFORE the run's first row.
-struct LfoRun {
-  bool running = false;
-  std::int32_t nextTick = -1;  // the first tick not yet filled with the command
-  int writtenWaveform = -1;    // the IT waveform byte planted for this run; -1 = none yet
+// One LFO's sounding span on one note (the user's 2026-11-07 correction). The AKAO vibrato/tremolo delay
+// is PER-NOTE — the Player restarts it at every key-on (measured: Tifa's Theme, delay 96, dead flat from
+// each onset) — and an IT LFO command sounds only while the pattern (re)sets it. So the writer records
+// one segment per note the LFO is armed for, starting at the note's onset PLUS the delay, and fills only
+// those rows; the waveform rides an S3x/S4x/S5x command planted before the segment's first row.
+struct LfoSegment {
+  std::int32_t startTick = 0;  // the note's onset plus the arm's delay (per-note law)
+  std::int32_t endTick = 0;    // the note's audible end, truncated by an off event inside the note
+  int rate = 0;
+  int shape = 0;
+  int depth = 0;
 };
 
 // Per-track register state the model's AKAO commands mutate, exactly the registers the Player keeps.
@@ -510,17 +524,22 @@ struct TrackState {
   int vibratoRate = 0;
   int vibratoShape = 0;
   int vibratoDepth = 0;
+  int vibratoDelay = 0;  // 0xB4 raw[0]: the PER-NOTE delay (from each key-on)
   bool tremoloArmed = false;
   int tremoloRate = 0;
   int tremoloShape = 0;
   int tremoloDepth = 0;
+  int tremoloDelay = 0;  // 0xB8 raw[0], same per-note law as the vibrato
   bool panLfoArmed = false;
   int panRate = 0;
   int panShape = 0;
   int panDepth = 0;
-  LfoRun vibratoRun;
-  LfoRun tremoloRun;
-  LfoRun panRun;
+  std::vector<LfoSegment> vibratoSegments;
+  std::vector<LfoSegment> tremoloSegments;
+  std::vector<LfoSegment> panSegments;  // 0xBC has no delay operand: segments start at the onset
+  int vibratoWrittenWave = -1;  // the IT waveform byte planted for the vibrato in force; -1 = none
+  int tremoloWrittenWave = -1;
+  int panWrittenWave = -1;
   // 0xCC SlurOn / 0xCD SlurOff: while slurred, a note is a GLIDE TARGET, not a re-attack. IT's `Gxx` on a
   // note row is exactly that (tone portamento to the target), so the writer emits `G FF` for the second and
   // later notes of a slur run and omits the instrument column (a glide keeps the sounding sample).
@@ -535,9 +554,28 @@ struct TrackState {
 struct PendingNote {
   std::size_t track = 0;
   int row = 0;
+  int key = -1;              // the written IT note, for the retrigger-run pass
+  int instrument = 0;        // the written instrument number; 0 = none (the end policy reads its ADSR)
   std::int32_t tick = 0;
   std::int32_t endTick = 0;
-  bool slurred = false;  // part of a 0xCC..0xCD run: a glide target, so no note-off at its end
+  bool slurred = false;      // part of a 0xCC..0xCD run: a glide target, so no note-off at its end
+  bool retriggerMember = false;  // a Qxy run member: its cell is removed, its off belongs to the run
+};
+
+// A RETRIGGER RUN (the user's 2026-11-07 report: drum rolls — the same note repeating quickly): at least
+// three hits of one key at a constant interval the Qxy operand can carry (interval * tickScale <= 15),
+// each hit still sounding when the next fires. Detected once in buildTiming (the speed law exempts the
+// later members from the one-note-per-row density check) and written in buildPatterns (Q0y cells).
+struct NoteHit {
+  std::int32_t tick;
+  std::int32_t endTick;
+  int key;
+};
+struct RetriggerRun {
+  std::size_t track;
+  std::int32_t firstTick;
+  std::int32_t interval;
+  int members;
 };
 
 class SongBuilder {
@@ -642,7 +680,7 @@ class SongBuilder {
     const int patternBudget = clampInt(static_cast<int>(options_.maxPatterns), 1, kMaxPatterns);
     const int orderBudget = clampInt(static_cast<int>(options_.maxOrders) - 1, 1, kMaxOrders - 1);
     const int patterns = std::min(patternBudget, orderBudget);
-    const int maxRows = patterns * timing_.rowsPerPattern;
+    int maxRows = patterns * timing_.rowsPerPattern;
     timing_.lastTick = endTick > 0 ? endTick : 0;
 
     // The ticks the grid has to place. The timeline is what the pattern walk reads, so its ticks are the
@@ -658,22 +696,97 @@ class SongBuilder {
                          placementTicks.end());
     // Per-track note onsets: a coarse grid that puts two of them on one row would LOSE a note (IT has one
     // note cell per row/channel), so a candidate speed must separate them too — the user's "some songs
-    // need the speed to be accurate" case, which is what the per-tick fallback stays for.
-    std::vector<std::vector<std::int32_t>> noteTicksByTrack;
-    for (const auto& track : timeline_.tracks) {
-      std::vector<std::int32_t> ticks;
-      for (const Event& event : track.events) {
-        if (event.category == Category::Note && event.key >= 0) ticks.push_back(event.tick);
+    // need the speed to be accurate" case, which is what the per-tick fallback stays for. RETRIGGER RUNS
+    // (drum rolls: same key, constant interval, each hit still sounding when the next fires) are the
+    // exception — Qxy encodes them from one onset, so their later members do not constrain the grid.
+    std::vector<std::vector<NoteHit>> hitsByTrack;
+    hitsByTrack.reserve(timeline_.tracks.size());
+    std::vector<RetriggerRun> detectedRuns;
+    for (std::size_t t = 0; t < timeline_.tracks.size(); ++t) {
+      // THE SAME EVENT SOURCE THE PATTERN WALK USES for this track: a one-pass loop track walks its MODEL
+      // events cut at its own loop end, everything else walks the expanded timeline (counted-loop tracks
+      // stop one tick before their loop end). Detecting runs on a different source than the walk reads
+      // assembled runs the Q pass could not find — and the density exemption then hid collisions that
+      // really happened (measured: four notes lost on 16bitsongtest).
+      const bool onePass =
+          trackLoopEnd_[t] >= 0 && trackCountedLoops_[t] == 0 && t < sequence_.tracks.size();
+      const std::vector<Event>& events =
+          onePass ? sequence_.tracks[t].events : timeline_.tracks[t].events;
+      std::int32_t trackLimit = timing_.lastTick;
+      if (trackLoopEnd_[t] >= 0) {
+        trackLimit = onePass ? trackLoopEnd_[t]
+                             : std::min(timing_.lastTick, trackLoopEnd_[t] - 1);
       }
-      std::sort(ticks.begin(), ticks.end());
-      noteTicksByTrack.push_back(std::move(ticks));
+      std::vector<NoteHit> hits;
+      for (std::size_t i = 0; i < events.size(); ++i) {
+        const Event& event = events[i];
+        if (event.category != Category::Note || event.key < 0) continue;
+        if (event.tick > trackLimit) break;  // the walk drops these too (both sources are tick-ordered)
+        const std::int32_t audible = codec::akao::audibleTicksOfNote(events, i);
+        hits.push_back({event.tick, event.tick + std::max<std::int32_t>(audible, 1), event.key});
+      }
+      std::sort(hits.begin(), hits.end(),
+                [](const NoteHit& a, const NoteHit& b) { return a.tick < b.tick; });
+      // THE ROLL DETECTOR, shared with the pattern pass through `retriggerRuns`: at least 3 hits of one
+      // key at a constant interval the Qxy operand can carry, each hit still sounding when the next fires.
+      std::size_t i = 0;
+      while (i < hits.size()) {
+        std::size_t j = i + 1;
+        if (j < hits.size() && hits[j].key == hits[i].key) {
+          const std::int32_t interval = hits[j].tick - hits[i].tick;
+          if (interval >= 1 && interval * tickScale <= 15) {
+            while (j < hits.size() && hits[j].key == hits[i].key &&
+                   hits[j].tick - hits[j - 1].tick == interval &&
+                   hits[j - 1].endTick >= hits[j].tick) {
+              ++j;
+            }
+            if (j - i >= 3) {
+              detectedRuns.push_back({t, hits[i].tick, interval, static_cast<int>(j - i)});
+              i = j;
+              continue;
+            }
+          }
+        }
+        ++i;
+      }
+      hitsByTrack.push_back(std::move(hits));
     }
+    retriggerRuns_ = std::move(detectedRuns);
+    std::vector<std::vector<std::int32_t>> noteTicksByTrack(hitsByTrack.size());
+    for (std::size_t t = 0; t < hitsByTrack.size(); ++t) {
+      for (const NoteHit& hit : hitsByTrack[t]) noteTicksByTrack[t].push_back(hit.tick);
+      std::sort(noteTicksByTrack[t].begin(), noteTicksByTrack[t].end());
+    }
+    // Per candidate: the ticks Qxy will actually remove (the members of runs whose HEAD sits on that
+    // grid — the re-key phase counts from the row, so a delayed head would drift every re-imported hit,
+    // measured: four notes lost per clipped run on 16bitsongtest). Off-grid heads keep all their hits as
+    // ordinary notes and constrain the density like everything else.
+    std::vector<std::vector<std::int32_t>> gridTicksByTrack = noteTicksByTrack;
+    const auto applyRunExemptions = [&](std::int64_t rowTicks) {
+      gridTicksByTrack = noteTicksByTrack;
+      for (const RetriggerRun& run : retriggerRuns_) {
+        if (run.firstTick % rowTicks != 0) continue;
+        // EXACTLY one row span: the per-row re-arm locks the re-keys to the row grid, so an
+        // interval that only fits inside the span still re-keys every rowTicks, not every interval
+        // (measured: Q03 at A6 re-keyed every 6 ticks). Only an exact match reproduces the roll.
+        if (static_cast<std::int64_t>(run.interval) * tickScale != rowTicks) continue;
+        const std::int64_t headRow = run.firstTick / rowTicks;
+        std::vector<std::int32_t>& ticks = gridTicksByTrack[run.track];
+        for (int k = 1; k < run.members; ++k) {
+          const std::int32_t member = run.firstTick + static_cast<std::int32_t>(k) * run.interval;
+          if (member / rowTicks == headRow) continue;  // shares the head's row: it stays and constrains
+          const auto it = std::find(ticks.begin(), ticks.end(), member);
+          if (it != ticks.end()) ticks.erase(it);
+        }
+      }
+    };
     const auto placesExactly = [&](int choice) {
       const std::int64_t rowTicks = static_cast<std::int64_t>(choice) * tickScale;
       for (const std::int32_t tick : placementTicks) {
         if ((static_cast<std::int64_t>(tick) % rowTicks) * tickScale > 15) return false;
       }
-      for (const auto& ticks : noteTicksByTrack) {
+      applyRunExemptions(rowTicks);
+      for (const auto& ticks : gridTicksByTrack) {
         for (std::size_t i = 1; i < ticks.size(); ++i) {
           if (ticks[i] / rowTicks == ticks[i - 1] / rowTicks) return false;
         }
@@ -711,6 +824,23 @@ class SongBuilder {
     }
     timing_.speed = chosenSpeed;
     timing_.rowTicks = chosenSpeed * tickScale;
+    // THE PATTERN-LENGTH GRID (the user's 2026-11-07 item): A03/A06/every speed divisible by 3 wants
+    // pattern lengths in multiples of 8; A02/A04/even speeds want multiples of 12 — the easy way to keep
+    // every pattern boundary on a clean beat subdivision. The speed choice above used the unadjusted
+    // (larger) budget, so rounding DOWN here can only shrink the row usage.
+    if (chosenSpeed % 3 == 0) {
+      timing_.rowsPerPattern -= timing_.rowsPerPattern % 8;
+    } else if (chosenSpeed % 2 == 0) {
+      timing_.rowsPerPattern -= timing_.rowsPerPattern % 12;
+    }
+    if (timing_.rowsPerPattern < 1) timing_.rowsPerPattern = clampInt(options_.rowsPerPattern, 1, 200);
+    if (timing_.rowsPerPattern != clampInt(options_.rowsPerPattern, 1, 200)) {
+      report_.diagnostics.push_back(
+          "pattern length set to " + std::to_string(timing_.rowsPerPattern) +
+          " rows: a multiple of " + (chosenSpeed % 3 == 0 ? "8" : "12") + " at speed A" +
+          std::to_string(chosenSpeed) + ", so every pattern boundary lands on a clean beat subdivision");
+    }
+    maxRows = patterns * timing_.rowsPerPattern;
     const int neededRows = Timing::rowsFor(timing_.lastTick, timing_.rowTicks);
     timing_.totalRows = std::min(neededRows, maxRows);
     if (report_.truncated) {
@@ -941,6 +1071,7 @@ class SongBuilder {
     instrument.fadeOut = 128;
     if (articulation == nullptr) return;
     const AdsrShape shape = simulateAdsr(articulation->adsr);
+    instrumentReleaseSeconds_.push_back(shape.attackOrDecayIncomplete ? 0.0 : shape.releaseSeconds);
     if (shape.attackOrDecayIncomplete) return;  // a frozen register: the fadeout backstop is the answer
     const int itTempo = report_.initialTempo;
 
@@ -1112,105 +1243,53 @@ class SongBuilder {
             track.pan = target;
             break;
           }
-          // THE THREE LFO FAMILIES (the user's 2026-11-06 item 5). Each arm (0xB4/0xB8/0xBC) closes the
-          // previous segment at the old rate, plants the S-waveform BEFORE the run when the shape is not
-          // IT's default sine, and writes the command on the arm row; each depth event (0xB5/0xB9/0xBD)
-          // fills the rows since the last LFO event; each off (0xB6/0xBA/0xBE) fills up to its own row and
-          // ends the run with the depth-0 command — the only way an importer (and IT's effect memory)
-          // learns the LFO stopped. A run left armed fills to the end of the written rows (flushLfoRuns).
-          case 0xB4: {  // Vibrato: delay, rate, shape
-            if (track.vibratoRun.running) {
-              fillLfoRows(t, track.vibratoRun.nextTick, event.tick - 1, kEffectVibrato,
-                          track.vibratoRate, track.vibratoShape, track.vibratoDepth);
-            }
+          // THE THREE LFO FAMILIES. The arm (0xB4/0xB8/0xBC) only records the delay/rate/shape in force —
+          // the delay is per-note on the Player, so the CELLS belong to the notes, not to the arm; each
+          // note while armed records one segment (placeNote), and the flush after the walk fills those
+          // rows with U/R/Y. The depth events update the state (a later note's segment snapshots it). The
+          // off (0xB6/0xBA/0xBE) truncates the open segment and ends the run with the depth-0 command —
+          // the only way an importer (and IT's effect memory) learns the LFO stopped.
+          case 0xB4:  // Vibrato: delay, rate, shape
+            track.vibratoDelay = std::max<int>(event.raw[0], 0);
             if (event.raw[2] > 0) track.vibratoShape = event.raw[2];
             track.vibratoRate = event.raw[1];
             track.vibratoArmed = true;
-            armLfo(t, track.vibratoRun, event.tick, kEffectVibrato, track.vibratoShape);
-            fillLfoRows(t, track.vibratoRun.nextTick, event.tick, kEffectVibrato, track.vibratoRate,
-                        track.vibratoShape, track.vibratoDepth);
-            track.vibratoRun.nextTick = event.tick + 1;
             break;
-          }
           case 0xB5:  // Vibrato depth
             track.vibratoDepth = event.raw[0];
-            if (track.vibratoRun.running) {
-              fillLfoRows(t, track.vibratoRun.nextTick, event.tick, kEffectVibrato, track.vibratoRate,
-                          track.vibratoShape, track.vibratoDepth);
-              track.vibratoRun.nextTick = event.tick + 1;
-            }
             break;
           case 0xB6: {  // Vibrato off
             track.vibratoArmed = false;
-            if (track.vibratoRun.running) {
-              fillLfoRows(t, track.vibratoRun.nextTick, event.tick - 1, kEffectVibrato,
-                          track.vibratoRate, track.vibratoShape, track.vibratoDepth);
-              track.vibratoRun = LfoRun{};
-            }
-            placeLfoOff(t, event.tick, kEffectVibrato, "0xB6 vibrato off written as Hx0");
+            truncateLfoSegment(track.vibratoSegments, event.tick);
+            placeLfoOff(t, event.tick, kEffectFineVibrato, "0xB6 vibrato off written as Ux0");
             break;
           }
-          case 0xB8: {  // Tremolo: delay, rate, shape
-            if (track.tremoloRun.running) {
-              fillLfoRows(t, track.tremoloRun.nextTick, event.tick - 1, kEffectTremolo,
-                          track.tremoloRate, track.tremoloShape, track.tremoloDepth);
-            }
+          case 0xB8:  // Tremolo: delay, rate, shape
+            track.tremoloDelay = std::max<int>(event.raw[0], 0);
             if (event.raw[2] > 0) track.tremoloShape = event.raw[2];
             track.tremoloRate = event.raw[1];
             track.tremoloArmed = true;
-            armLfo(t, track.tremoloRun, event.tick, kEffectTremolo, track.tremoloShape);
-            fillLfoRows(t, track.tremoloRun.nextTick, event.tick, kEffectTremolo, track.tremoloRate,
-                        track.tremoloShape, track.tremoloDepth);
-            track.tremoloRun.nextTick = event.tick + 1;
             break;
-          }
           case 0xB9:  // Tremolo depth
             track.tremoloDepth = event.raw[0];
-            if (track.tremoloRun.running) {
-              fillLfoRows(t, track.tremoloRun.nextTick, event.tick, kEffectTremolo, track.tremoloRate,
-                          track.tremoloShape, track.tremoloDepth);
-              track.tremoloRun.nextTick = event.tick + 1;
-            }
             break;
           case 0xBA: {  // Tremolo off
             track.tremoloArmed = false;
-            if (track.tremoloRun.running) {
-              fillLfoRows(t, track.tremoloRun.nextTick, event.tick - 1, kEffectTremolo,
-                          track.tremoloRate, track.tremoloShape, track.tremoloDepth);
-              track.tremoloRun = LfoRun{};
-            }
+            truncateLfoSegment(track.tremoloSegments, event.tick);
             placeLfoOff(t, event.tick, kEffectTremolo, "0xBA tremolo off written as Rx0");
             break;
           }
-          case 0xBC: {  // Pan LFO: rate, shape (no delay)
-            if (track.panRun.running) {
-              fillLfoRows(t, track.panRun.nextTick, event.tick - 1, kEffectPanbrello, track.panRate,
-                          track.panShape, track.panDepth);
-            }
+          case 0xBC:  // Pan LFO: rate, shape (no delay operand)
             if (event.raw[1] > 0) track.panShape = event.raw[1];
             track.panRate = event.raw[0];
             track.panLfoArmed = true;
-            armLfo(t, track.panRun, event.tick, kEffectPanbrello, track.panShape);
-            fillLfoRows(t, track.panRun.nextTick, event.tick, kEffectPanbrello, track.panRate,
-                        track.panShape, track.panDepth);
-            track.panRun.nextTick = event.tick + 1;
             break;
-          }
           case 0xBD:  // Pan LFO depth
             track.panDepth = event.raw[0];
-            if (track.panRun.running) {
-              fillLfoRows(t, track.panRun.nextTick, event.tick, kEffectPanbrello, track.panRate,
-                          track.panShape, track.panDepth);
-              track.panRun.nextTick = event.tick + 1;
-            }
             break;
           case 0xBE: {  // Pan LFO off
             track.panLfoArmed = false;
-            if (track.panRun.running) {
-              fillLfoRows(t, track.panRun.nextTick, event.tick - 1, kEffectPanbrello, track.panRate,
-                          track.panShape, track.panDepth);
-              track.panRun = LfoRun{};
-            }
+            truncateLfoSegment(track.panSegments, event.tick);
             placeLfoOff(t, event.tick, kEffectPanbrello, "0xBE pan LFO off written as Yx0");
             break;
           }
@@ -1250,21 +1329,105 @@ class SongBuilder {
             break;
         }
       }
-      // A run the song never turns off stays set to the end of the written rows (the user's item 5: the
-      // command must keep being set or the effect stops sounding).
-      flushLfoRuns(t, track);
+      // THE LFO FLUSH, per note: each armed note recorded a segment starting after its delay; fill those
+      // rows only. (The user's 2026-11-07 report: the old run-based fill flooded every row of the song
+      // and ignored the delay entirely.)
+      fillLfoSegments(t, track.vibratoSegments, kEffectFineVibrato, track.vibratoWrittenWave);
+      fillLfoSegments(t, track.tremoloSegments, kEffectTremolo, track.tremoloWrittenWave);
+      fillLfoSegments(t, track.panSegments, kEffectPanbrello, track.panWrittenWave);
+    }
+
+    // THE RETRIGGER RUNS (the user's 2026-11-07 report: drum rolls — the same note repeating quickly —
+    // were truncated by per-hit off cells). Qxy re-triggers the sounding note every y IT ticks with no
+    // volume change, which is exactly a roll: the first hit keeps its note cell, the later members'
+    // cells are REMOVED (their onsets were the reason the speed law had to stay fine), and Q0y re-sets
+    // the retrigger on each member's row. The run's last member keeps its normal note-off so the roll
+    // ends; the members in between take no off (each retrigger is the previous hit's end).
+    for (const RetriggerRun& run : retriggerRuns_) {
+      // Locate the run's members among the placed notes by track and tick (the same law the timing pass
+      // detected them with).
+      std::vector<PendingNote*> members;
+      for (PendingNote& note : pendingNotes) {
+        if (note.track != run.track) continue;
+        const std::int32_t offset = note.tick - run.firstTick;
+        if (offset >= 0 && offset % run.interval == 0 &&
+            offset / run.interval < run.members) {
+          members.push_back(&note);
+        }
+      }
+      if (members.size() < static_cast<std::size_t>(run.members)) continue;
+      if (members.front()->tick % timing_.rowTicks != 0) continue;  // off-grid head: keep the hits
+      const int y = run.interval * timing_.tickScale;
+      // THE INTERVAL MUST BE EXACTLY ONE ROW SPAN: the per-row Q re-arm locks the re-keys to the row
+      // grid (measured: Q03 at A2 re-keyed nothing, Q03 at A6 re-keyed every 6 ticks, not 3), so only an
+      // exact match reproduces the roll's ticks. Anything else stays as written notes.
+      if (y != timing_.rowTicks) continue;
+      // THE HEAD'S COLUMN, BY FORCE. The density law exempted the members on the promise that Q encodes
+      // them; a head whose effect column carries something else (a pan cell, usually) must take the
+      // column anyway — bailing here left the exempted members as written notes and the row collisions
+      // ate them (measured: four notes lost on 16bitsongtest, the head's X pan winning row 126). The
+      // displaced command is counted; a lost pan change is cheaper than lost notes — the same arithmetic
+      // as the cut-overrides-effects rule.
+      Cell* first = &grid_[cellIndex(run.track, members.front()->row)];
+      if (first->effect != kNone && first->effect != static_cast<std::int16_t>(kEffectRetrigger)) {
+        ++tally_.retriggerOverriddenEffects;
+      }
+      first->effect = static_cast<std::int16_t>(kEffectRetrigger);
+      first->param = static_cast<std::uint8_t>(y & 0x0F);
+      ++tally_.retriggerCells;
+      // THE HEAD'S OWN END MUST NOT CUT THE CHAIN: an SCx on the first member's row (the head's audible
+      // end usually IS the first re-key tick) ends the note before any re-key fires, and every later Q
+      // row then reads noteActive == false and does nothing — measured: all seven members lost. The head
+      // skips its off like the members; the run ends at the last member's own note-off.
+      members.front()->retriggerMember = true;
+      for (std::size_t k = 1; k < members.size(); ++k) {
+        PendingNote& member = *members[k];
+        member.retriggerMember = k + 1 < members.size();  // the last member keeps its note-off
+        Cell& cell = grid_[cellIndex(run.track, member.row)];
+        cell.note = kNone;
+        cell.instrument = kNone;
+        cell.volume = kNone;
+        if (cell.effect == static_cast<std::int16_t>(kEffectSpecial) &&
+            (cell.param >> 4) == kSpecialNoteDelay) {
+          cell.effect = kNone;  // the delayed onset it delayed is gone
+        }
+        // Q TAKES THE MEMBER ROW'S COLUMN BY FORCE, like the head and like the cuts: the importer (and
+        // IT's own player) clear the retrigger on any row without the command, so one displaced pan cell
+        // would kill the whole chain at that row — measured: all seven members of the 16bitsongtest roll
+        // lost to a pan on a member row. The user's rule: never SCx inside a run; the Q keeps sounding.
+        if (cell.effect != kNone && cell.effect != static_cast<std::int16_t>(kEffectRetrigger)) {
+          ++tally_.retriggerOverriddenEffects;
+        }
+        cell.effect = static_cast<std::int16_t>(kEffectRetrigger);
+        cell.param = static_cast<std::uint8_t>(y & 0x0F);
+        ++tally_.retriggerCells;
+      }
+      // Q ON EVERY ROW OF THE RUN, not just the member rows: the importer (and IT's own player) clear a
+      // row-scoped effect on any row without a cell, so one bare row between members kills the chain —
+      // the same every-row law the user stated for the LFO commands. The fill runs AFTER the member loop
+      // so the members' own cells are already Q; the overrides are counted once per displaced command.
+      const int lastMemberRow = members.back()->row;
+      for (int row = members.front()->row; row <= lastMemberRow; ++row) {
+        Cell& cell = grid_[cellIndex(run.track, row)];
+        if (cell.effect == static_cast<std::int16_t>(kEffectRetrigger)) continue;
+        if (cell.effect != kNone) ++tally_.retriggerOverriddenEffects;
+        cell.effect = static_cast<std::int16_t>(kEffectRetrigger);
+        cell.param = static_cast<std::uint8_t>(y & 0x0F);
+        ++tally_.retriggerCells;
+      }
+      ++tally_.retriggerRuns;
     }
 
     // Note offs: at the end of each note that ends before the row of the next note/off on that track. The
     // model's sounding length (`audibleTicksOfNote`: written span minus the driver's two-tick cut, plus any
     // ties) is what a staccato part needs; a note whose end row is the next note's row needs nothing.
     //
-    // THE SUB-ROW END (the user's 2026-11-06 item 2, "odd cut offs ... use note cuts and note delays"):
-    // an end off the row grid becomes SCx — the note cut command, which stops the note exactly x IT ticks
-    // after the row — on the end tick's FLOOR row. A cut is a hard stop, so it stands in for both `===`
-    // (release) and `^^^` (cut) there; on the row grid the two keep their own columns. When the SCx
-    // cannot be written (column taken, or the end shares the onset's row and that row carries the
-    // onset's SDx — one S command per cell, and the cut wins) the end falls back to its rounded row.
+    // THE OFF IS A RELEASE, NOT A CUT (the user's 2026-11-07 report: "note offs aren't working any more").
+    // The driver ends every note two ticks early, so on a coarse grid almost every end is off the row —
+    // and the previous round encoded those as SCx, a HARD cut, which threw away the instrument envelope's
+    // release on nearly every note of the song. A normal end goes back to `===` on its rounded row (up to
+    // half a row of quantisation, masked by the release); only the instantaneous-release class (0xB2) —
+    // the user's original "odd cut offs" — keeps the exact SCx / `^^^` treatment.
     //
     // A SLUR RUN HAS NO NOTE OFFS BETWEEN ITS NOTES: the AKAO slur keeps the voice sounding and retunes it, so
     // the written `G FF` glides must not be cut by a `===` a couple of ticks before the target. The LAST note
@@ -1274,6 +1437,7 @@ class SongBuilder {
       for (std::size_t i = 0; i < pendingNotes.size(); ++i) {
         const PendingNote& note = pendingNotes[i];
         if (note.endTick <= note.tick) continue;
+        if (note.retriggerMember) continue;  // the roll's off is the last member's
         bool midSlur = false;
         if (note.slurred && i + 1 < pendingNotes.size() && pendingNotes[i + 1].track == note.track &&
             pendingNotes[i + 1].slurred && pendingNotes[i + 1].tick <= note.endTick + 4) {
@@ -1281,40 +1445,54 @@ class SongBuilder {
         }
         if (midSlur) continue;
         const bool cut = hasInstantReleaseNear(note.track, note.endTick);
-        const int endRow = timing_.rowFloorFor(note.endTick);
+        // THE END POLICY (the user, 2026-11-07: "I wouldn't use === commands in an FF4/5/6/7 remake
+        // because it was rare for them to use release in their ADSR when notes cut (except Tifa's theme)
+        // but in an FF8/9/X remake I would most certainly use === commands" - and Tifa's flute/bassoon
+        // carry a real release in their bank ADSR). The instrument's OWN simulated ADSR decides: an
+        // audible release tail writes `===` so the envelope releases; a fast/absent release cuts, which
+        // is what the driver did. One law; the driver families and the Tifa exception fall out of the
+        // bank data instead of a per-game flag.
+        static constexpr double kAudibleReleaseSeconds = 0.05;
+        const bool releases =
+            note.instrument >= 1 &&
+            static_cast<std::size_t>(note.instrument) <= instrumentReleaseSeconds_.size() &&
+            instrumentReleaseSeconds_[static_cast<std::size_t>(note.instrument - 1)] >=
+                kAudibleReleaseSeconds;
+        const int endRow = rowForPlacement(note.endTick);
+        const int floorRow = timing_.rowFloorFor(note.endTick);
         const int endDelay = timing_.subRowDelayFor(note.endTick);
         if (endRow >= timing_.totalRows) continue;
-        if (endRow > note.row && endDelay == 0) {
-          // On the grid: the note column keeps the release/cut distinction.
+        if (releases) {
+          // `===` on the end's rounded row: the envelope leaves its sustain loop and releases.
+          if (endRow <= note.row) continue;
+          Cell& cell = grid_[cellIndex(note.track, endRow)];
+          if (cell.note != kNone) continue;  // the next note's attack ends it
+          cell.note = static_cast<std::int16_t>(kNoteOff);
+          ++tally_.noteOffs;
+          continue;
+        }
+        // THE CUT. A lost cut is a note that plays forever, so a cut takes the row by force (the user:
+        // "the note cut commands should override other effects") - except where the attack of the NEXT
+        // note already ends this one (its cell or its SDx lives there), which is the cheaper loss and the
+        // place the user's own "short instrument" copies took over in their tracked remakes.
+        if (endDelay == 0 || endDelay > 15) {
+          // On the grid (or beyond SCx's reach): `^^^` in the note column needs no effect column at all.
+          if (endRow <= note.row) continue;
           Cell& cell = grid_[cellIndex(note.track, endRow)];
           if (cell.note != kNone) continue;
-          cell.note = cut ? static_cast<std::int16_t>(kNoteCut) : static_cast<std::int16_t>(kNoteOff);
+          cell.note = static_cast<std::int16_t>(kNoteCut);
           ++tally_.noteOffs;
-          if (cut) ++tally_.cuts;
+          ++tally_.cuts;
           continue;
         }
-        if (endDelay > 15) {
-          // Beyond SCx's reach: the old rounded-row end.
-          const int rounded = rowForPlacement(note.endTick);
-          if (rounded <= note.row || rounded >= timing_.totalRows) continue;
-          Cell& cell = grid_[cellIndex(note.track, rounded)];
-          if (cell.note != kNone) continue;
-          cell.note = cut ? static_cast<std::int16_t>(kNoteCut) : static_cast<std::int16_t>(kNoteOff);
-          ++tally_.noteOffs;
-          if (cut) ++tally_.cuts;
-          continue;
-        }
-        Cell& cell = grid_[cellIndex(note.track, endRow)];
-        // One S command per cell. A free column takes the cut; on the onset's own row the cut replaces
-        // that note's SDx (a note that starts and ends inside one row: the cut is the audible half). A
-        // column carrying anything else — another note's SDx included — is left alone: the sounding note
-        // rings until that row's own event (a following note's key-on cuts it through NNA), which is
-        // closer than clobbering a real command.
-        const bool freeColumn = cell.effect == kNone;
+        Cell& cell = grid_[cellIndex(note.track, floorRow)];
+        if (cell.note != kNone) continue;  // the next note attacks here; its key-on is the cut
         const bool ownOnsetDelay =
-            endRow == note.row && cell.effect == static_cast<std::int16_t>(kEffectSpecial) &&
+            floorRow == note.row && cell.effect == static_cast<std::int16_t>(kEffectSpecial) &&
             (cell.param >> 4) == kSpecialNoteDelay;
-        if (!freeColumn && !ownOnsetDelay) continue;
+        if (!ownOnsetDelay && cell.effect != kNone) {
+          ++tally_.cutsOverriddenEffects;  // the displaced command (an LFO re-set, usually) loses
+        }
         cell.effect = static_cast<std::int16_t>(kEffectSpecial);
         cell.param = static_cast<std::uint8_t>((kSpecialNoteCut << 4) | endDelay);
         ++tally_.noteOffs;
@@ -1438,8 +1616,8 @@ class SongBuilder {
         for (const Cell& cell : row.cells) {
           if (cell.effect == kNone) continue;
           ++effectCells;
-          if (cell.effect == kEffectVibrato || cell.effect == kEffectTremolo ||
-              cell.effect == kEffectPanbrello) {
+          if (cell.effect == kEffectVibrato || cell.effect == kEffectFineVibrato ||
+              cell.effect == kEffectTremolo || cell.effect == kEffectPanbrello) {
             ++lfoCells;
           }
         }
@@ -1541,96 +1719,88 @@ class SongBuilder {
     }
   }
 
-  // ---- the per-row LFO commands (the user's 2026-11-06 item 5) ---------------------------------
+  // ---- the per-note LFO rows (the user's 2026-11-07 correction) --------------------------------
   //
-  // IT's Hxy/Rxy/Yxy keep sounding only while the pattern (re)sets the command, and the waveform lives in
-  // a separate S3x/S4x/S5x command that must be planted BEFORE the run's first row (ITTECH.TXT's waveform
-  // tables; the importer reads the same bytes back into the 0xB4/0xB8/0xBC shape operand). The arm no
-  // longer writes one cell and leaves: the writer fills every row from the arm to the off with the
-  // current command, at the row's own tempo.
-  void armLfo(std::size_t track, LfoRun& run, std::int32_t tick, std::uint8_t effect, int shape) {
-    if (!run.running) {
-      run.running = true;
-      run.nextTick = tick;
-      run.writtenWaveform = -1;
-    }
-    const int waveform = itWaveformForAkaoShape(shape);
-    if (waveform != run.writtenWaveform) {
-      run.writtenWaveform = waveform;
-      if (waveform != 0) placeLfoWaveform(track, timing_.rowFloorFor(tick), effect, waveform);
-    }
+  // IT's Hxy/Uxy/Rxy/Yxy keep sounding only while the pattern (re)sets the command, and the waveform
+  // lives in a separate S3x/S4x/S5x command that must be planted BEFORE the run's first row (ITTECH.TXT's
+  // waveform tables; the importer reads the same bytes back into the 0xB4/0xB8/0xBC shape operand). The
+  // AKAO delay is PER-NOTE on the Player — the vibrato restarts at every key-on — so the command rows are
+  // the NOTES' rows: each armed note records one segment starting at its onset plus the delay, and the
+  // flush after the walk fills exactly those rows. Nothing floods the gaps, and the delay is kept.
+
+  // An off event inside the last note's span cuts that note's LFO short at the off tick.
+  static void truncateLfoSegment(std::vector<LfoSegment>& segments, std::int32_t tick) {
+    if (segments.empty()) return;
+    LfoSegment& last = segments.back();
+    if (last.endTick > tick) last.endTick = tick;
   }
 
   // The waveform command goes on the row BEFORE the run starts (the user: "you might need to set the LFO
   // shape BEFORE the effect plays"). Sine needs nothing — it is IT's power-on waveform.
   void placeLfoWaveform(std::size_t track, int firstRow, std::uint8_t effect, int waveform) {
-    const int sub = effect == static_cast<std::uint8_t>(kEffectVibrato)   ? kSpecialVibratoWave
-                    : effect == static_cast<std::uint8_t>(kEffectTremolo) ? kSpecialTremoloWave
-                                                                          : kSpecialPanbrelloWave;
+    const int sub = effect == static_cast<std::uint8_t>(kEffectFineVibrato) ? kSpecialVibratoWave
+                    : effect == static_cast<std::uint8_t>(kEffectTremolo)   ? kSpecialTremoloWave
+                                                                            : kSpecialPanbrelloWave;
     const std::uint8_t param = static_cast<std::uint8_t>((sub << 4) | (waveform & 3));
     if (firstRow > 0 && putEffectCell(track, firstRow - 1, kEffectSpecial, param)) return;
     ++tally_.effectColumnConflicts;  // no free row before the run: IT keeps its default waveform
   }
 
   // The AKAO LFO rate operand is converted through the tree's own `lfoRateHzForCode` and then into IT's
-  // Hxy/Rxy speed. Vibrato/tremolo advance a 256-entry table by speed*4 per tick, so one cycle is
+  // Hxy/Uxy/Rxy speed. Vibrato/tremolo advance a 256-entry table by speed*4 per tick, so one cycle is
   // 64/speed ticks and speed = hz*64*secondsPerTick. PANBRELLO IS FOUR TIMES SLOWER (a 1024-entry table):
-  // speed = hz*256*tick. The depth goes through `it_lfo_map.h`'s inverse of the importer's own depth
-  // mapping, so a module that the importer armed at depth code D round-trips to the IT nibble that
-  // re-imports to the same audible depth (a fine-vibrato U becomes an H of equivalent depth — IT's H/U
-  // share one depth register).
+  // speed = hz*256*tick. The vibrato rides Uxy (the user's 2026-11-07 ask: "better fine tuning for the
+  // vibrato depth ramp" — U's depth nibble is four times finer than H's), falling back to H only when the
+  // AKAO depth needs more than U's 15 nibble steps can carry (a clamped U would under-vibrato; H still
+  // fits). The depth goes through `it_lfo_map.h`'s inverse of the importer's own depth mapping, so a
+  // module the importer armed at depth code D round-trips to the nibble that re-imports to the same
+  // audible depth (the importer reads U's depth as y, H's as y*4).
   void placeLfoCell(std::size_t track, int row, std::uint8_t effect, int rate, int shape, int depth) {
     const std::int32_t rowTick = static_cast<std::int32_t>(row) * timing_.rowTicks;
     const double hz = play::lfoRateHzForCode(rate, shape);
     const double secondsPerTick = 2.5 / static_cast<double>(itTempoAt(rowTick));
     const double tableTicks = effect == static_cast<std::uint8_t>(kEffectPanbrello) ? 256.0 : 64.0;
     const int speed = clampInt(static_cast<int>(std::lround(hz * tableTicks * secondsPerTick)), 1, 15);
+    std::uint8_t letter = effect;
     int scaledDepth = 0;
     if (depth > 0) {
-      scaledDepth = effect == static_cast<std::uint8_t>(kEffectVibrato)
-                        ? itHDepthForAkaoVibratoDepth(depth)
-                        : itTremoloDepthForAkaoDepth(depth);
+      if (effect == kEffectFineVibrato) {
+        const int uDepth = itUDepthForAkaoVibratoDepth(depth);
+        if (uDepth < 15 || itHDepthForAkaoVibratoDepth(depth) >= 15) {
+          scaledDepth = uDepth;  // U fits, or H saturates too and U is still the finer ramp
+        } else {
+          letter = kEffectVibrato;  // deep vibrato: H's coarser nibble carries it, U would clamp
+          scaledDepth = itHDepthForAkaoVibratoDepth(depth);
+        }
+      } else {
+        scaledDepth = itTremoloDepthForAkaoDepth(depth);
+      }
       scaledDepth = clampInt(scaledDepth, 1, 15);
     }
     Cell& cell = grid_[cellIndex(track, row)];
     const std::uint8_t param = static_cast<std::uint8_t>((speed << 4) | scaledDepth);
-    if (cell.effect == kNone || cell.effect == static_cast<std::int16_t>(effect)) {
-      cell.effect = static_cast<std::int16_t>(effect);
+    if (cell.effect == kNone || cell.effect == static_cast<std::int16_t>(letter)) {
+      cell.effect = static_cast<std::int16_t>(letter);
       cell.param = param;
     } else {
       ++tally_.effectColumnConflicts;  // the LFO pauses on this row: one effect column per cell
     }
   }
 
-  void fillLfoRows(std::size_t track, std::int32_t fromTick, std::int32_t toTick, std::uint8_t effect,
-                   int rate, int shape, int depth) {
-    if (toTick < fromTick) return;
-    const int firstRow = timing_.rowFloorFor(fromTick);
-    const int lastRow = timing_.rowFloorFor(toTick);
-    for (int row = firstRow; row <= lastRow; ++row) {
-      if (row < 0 || row >= timing_.totalRows) continue;
-      placeLfoCell(track, row, effect, rate, shape, depth);
-    }
-  }
-
-  // A run the song never turns off keeps its command set to the end of the written rows: stopping the
-  // fill would silence the LFO mid-note, which is exactly the defect this rework exists for.
-  void flushLfoRuns(std::size_t track, const TrackState& trackState) {
-    if (timing_.totalRows <= 0) return;
-    const std::int32_t lastTick =
-        static_cast<std::int32_t>(std::min<std::int64_t>(timing_.totalRows - 1, 0x7FFFFFFF) *
-                                  static_cast<std::int64_t>(timing_.rowTicks));
-    if (trackState.vibratoRun.running && trackState.vibratoRun.nextTick >= 0) {
-      fillLfoRows(track, trackState.vibratoRun.nextTick, lastTick, kEffectVibrato,
-                  trackState.vibratoRate, trackState.vibratoShape, trackState.vibratoDepth);
-    }
-    if (trackState.tremoloRun.running && trackState.tremoloRun.nextTick >= 0) {
-      fillLfoRows(track, trackState.tremoloRun.nextTick, lastTick, kEffectTremolo,
-                  trackState.tremoloRate, trackState.tremoloShape, trackState.tremoloDepth);
-    }
-    if (trackState.panRun.running && trackState.panRun.nextTick >= 0) {
-      fillLfoRows(track, trackState.panRun.nextTick, lastTick, kEffectPanbrello, trackState.panRate,
-                  trackState.panShape, trackState.panDepth);
+  void fillLfoSegments(std::size_t track, const std::vector<LfoSegment>& segments,
+                       std::uint8_t effect, int& writtenWave) {
+    for (const LfoSegment& segment : segments) {
+      const int firstRow = timing_.rowFloorFor(segment.startTick);
+      const int lastRow = timing_.rowFloorFor(std::max(segment.endTick - 1, segment.startTick));
+      const int waveform = itWaveformForAkaoShape(segment.shape);
+      if (waveform != writtenWave) {
+        writtenWave = waveform;
+        if (waveform != 0) placeLfoWaveform(track, firstRow, effect, waveform);
+      }
+      for (int row = firstRow; row <= lastRow; ++row) {
+        if (row < 0 || row >= timing_.totalRows) continue;
+        placeLfoCell(track, row, effect, segment.rate, segment.shape, segment.depth);
+      }
     }
   }
 
@@ -1640,7 +1810,7 @@ class SongBuilder {
     Cell& cell = grid_[cellIndex(track, row)];
     if (cell.effect == kNone || cell.effect == static_cast<std::int16_t>(effect)) {
       cell.effect = static_cast<std::int16_t>(effect);
-      cell.param = 0;  // y = 0: no depth, which is IT's "off" for H/R/Y
+      cell.param = 0;  // y = 0: no depth, which is IT's "off" for H/U/R/Y
     } else {
       ++tally_.effectColumnConflicts;
     }
@@ -1781,10 +1951,30 @@ class SongBuilder {
     PendingNote note;
     note.track = track;
     note.row = row;
+    note.key = clampedKey;
+    note.instrument = instrumentForStreamNote(state.program, clampedKey);
     note.tick = event.tick;
     note.slurred = state.slur;
     const std::int32_t audible = codec::akao::audibleTicksOfNote(events, eventIndex);
     note.endTick = event.tick + std::max<std::int32_t>(audible, 1);
+    // THE PER-NOTE LFO SEGMENTS (the user's 2026-11-07 correction): the AKAO delay restarts at every
+    // key-on, so each armed note gets its own sounding span — onset plus delay, through the note's
+    // audible end. A depth change mid-note is an approximation here (the segment snapshots the depth the
+    // note started with); the census has arms before or at onsets, so this is the common case exactly.
+    if (state.vibratoArmed) {
+      state.vibratoSegments.push_back(
+          {event.tick + state.vibratoDelay, note.endTick, state.vibratoRate, state.vibratoShape,
+           state.vibratoDepth});
+    }
+    if (state.tremoloArmed) {
+      state.tremoloSegments.push_back(
+          {event.tick + state.tremoloDelay, note.endTick, state.tremoloRate, state.tremoloShape,
+           state.tremoloDepth});
+    }
+    if (state.panLfoArmed) {
+      state.panSegments.push_back(
+          {event.tick, note.endTick, state.panRate, state.panShape, state.panDepth});
+    }
     pending.push_back(note);
   }
 
@@ -1998,6 +2188,10 @@ class SongBuilder {
     report_.glideApproximations = tally_.glideApproximations;
     report_.noteDelays = tally_.noteDelays;
     report_.delayedCuts = tally_.delayedCuts;
+    report_.retriggerRuns = tally_.retriggerRuns;
+    report_.retriggerCells = tally_.retriggerCells;
+    report_.retriggerOverriddenEffects = tally_.retriggerOverriddenEffects;
+    report_.cutsOverriddenEffects = tally_.cutsOverriddenEffects;
     report_.samplesUnused = tally_.samplesUnused;
   }
 
@@ -2060,7 +2254,18 @@ class SongBuilder {
     }
     if (tally_.delayedCuts > 0) {
       add(std::to_string(tally_.delayedCuts) +
-          " note end(s) off the row grid written as note cuts (SCx) at their exact tick");
+          " instantaneous-release note end(s) off the row grid written as note cuts (SCx) at their exact "
+          "tick; ordinary ends are `===` on their rounded row so the instrument's release sounds");
+    }
+    if (tally_.retriggerRuns > 0) {
+      add(std::to_string(tally_.retriggerRuns) +
+          " drum-roll run(s) written as Qxy retriggers (" + std::to_string(tally_.retriggerCells) +
+          " Q0y cell(s)): one attack per run, re-struck every interval the model held — the later hits "
+          "kept no note cells of their own");
+    }
+    if (tally_.retriggerColumnConflicts > 0) {
+      add(std::to_string(tally_.retriggerColumnConflicts) +
+          " retrigger run(s) whose first row had no free effect column; the hits stay as written notes");
     }
     if (tally_.samplesUnused > 0) {
       add(std::to_string(tally_.samplesUnused) +
@@ -2111,10 +2316,11 @@ class SongBuilder {
     }
     if (report_.lfoCells > 0) {
       add(std::to_string(report_.lfoCells) +
-          " vibrato/tremolo/pan-LFO command row(s) written as Hxy/Rxy/Yxy, re-set on every row the effect "
-          "sounds (IT's LFOs run only while the command is set); a non-default waveform is planted as "
-          "S3x/S4x/S5x on the row before the run starts, and the rate and depth are converted through "
-          "it_lfo_map's laws — audible, not sample-exact");
+          " vibrato/tremolo/pan-LFO command row(s) written as Uxy/Rxy/Yxy — the vibrato rides U's finer "
+          "depth nibble — re-set on every row of each note the effect sounds (IT's LFOs run only while "
+          "the command is set, and the AKAO per-note delay puts the first cell after it); a non-default "
+          "waveform is planted as S3x/S4x/S5x on the row before the run; rates and depths convert "
+          "through it_lfo_map's laws — audible, not sample-exact");
     }
     add("volume envelopes: every instrument carries its bank articulation's SPU ADSR as nodes — attack, "
         "decay, a sustain loop and the release a note-off (`===`) follows, measured by simulating the "
@@ -2146,10 +2352,12 @@ class SongBuilder {
   std::vector<Sample> samples_;
   std::vector<Instrument> instruments_;
   std::vector<bool> usedArticulations_;  // the song's notes name these (user item 3); others are not written
+  std::vector<double> instrumentReleaseSeconds_;  // per written instrument, from its simulated ADSR
   std::vector<int> articulationToSample_;
   std::map<int, int> programToInstrument_;
   std::map<int, int> fallbackInstrumentBySample_;  // written sample number -> appended 1:1 instrument
   std::vector<Cell> grid_;
+  std::vector<struct RetriggerRun> retriggerRuns_;  // detected in buildTiming, written in buildPatterns
   std::vector<std::int32_t> trackLoopEnd_;  // per track: its own 0xCA tick, -1 when it does not loop
   std::vector<int> trackCountedLoops_;      // per track: counted 0xC9 regions (need the expansion)
   std::size_t trackCount_ = 0;

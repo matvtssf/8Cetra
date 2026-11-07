@@ -476,8 +476,9 @@ void checkFixtureReport(const ExportResult& result) {
   checkEq(report.instrumentCount, 1, "report instrument count");
   checkEq(report.sampleCount, 1, "report sample count");
   checkEq(report.noteCells, 4, "report note cells");
-  checkEq(report.noteOffCells, 3, "report note-off cells");
-  checkEq(report.quantiseErrorTicks, 0, "no quantisation error: the fixture's control cells sit on rows");
+  checkEq(report.noteOffCells, 3, "report note-off cells (the fixture's ADSR has no release: all cuts)");
+  checkEq(report.quantiseErrorTicks, 2,
+          "the largest quantisation is a note end's release row (46 -> row 8, two ticks)");
   check(!report.looped, "no loop in a song without a loop pair");
   checkEq(report.sampleDataBytes, 56 * 2, "report sample data bytes");
   checkEq(static_cast<long long>(report.fileBytes), static_cast<long long>(result.bytes.size()),
@@ -501,10 +502,10 @@ void checkFixtureCells(const ExportResult& result) {
   checkEq(rows[4][0].note, 62, "track 0's second note (model key 74 -> IT 62)");
   checkEq(rows[4][1].note, 50, "track 1's second note (model key 62 -> IT 50)");
   checkEq(rows[4][1].volume, 25, "the Volume 50 at tick 24 folds to IT volume 25");
-  // Note ends off the row grid are SCx note cuts at the end tick's floor row: track 1's first note ends
-  // at tick 23 -> row 3, 5 ticks in (SC5); its second at 35 -> row 5 (SC5); track 0's last at 46 -> row
-  // 7, 4 ticks in (SC4). The tie made track 0's first note reach tick 24 (the next note's row), so no
-  // cell is needed there.
+  // THE END POLICY (the user's 2026-11-07 framing): the fixture articulation's all-zero ADSR has no
+  // audible release, so every non-legato end is an SCx cut at the end tick's floor row - the FF4-7
+  // convention. Track 1's first note ends at tick 23 -> row 3, 5 ticks in (SC5); its second at 35 -> row
+  // 5 (SC5); track 0's last at 46 -> row 7 (SC4).
   checkEq(rows[3][1].effect, 19, "a sub-row note end is effect 19 ('S' special)");
   checkEq(rows[3][1].param, 0xC5, "SC5: cut the note 5 ticks after row 3");
   checkEq(rows[5][1].effect, 19, "the second sub-row end is also an SCx");
@@ -660,9 +661,9 @@ void testUsedSamplesOnly() {
   checkEq(result.report.samplesUnused, 1, "the report counts the unused bank sample");
 }
 
-// THE USER'S 2026-11-06 ITEM 5: tremolo is IT's Rxx (Tremolo), not Ixx (Tremor), its waveform rides an
-// S4x command planted BEFORE the run, and the command is re-set on every row the effect sounds until the
-// off event ends it with Rx0.
+// THE USER'S 2026-11-06 ITEM 5 + 2026-11-07 CORRECTION: tremolo is IT's Rxx (Tremolo), not Ixx
+// (Tremor); its waveform rides an S4x command planted BEFORE the run; the AKAO delay is PER-NOTE, so the
+// command rows are the note's own rows from onset+delay, and the off event ends the run with Rx0.
 void testTremoloRunsPerRowWithWaveform() {
   Sequence sequence;
   sequence.ppqn = 24;
@@ -680,26 +681,66 @@ void testTremoloRunsPerRowWithWaveform() {
   akseq::codec::akao::Event depth = makeControl(12, 0xB9, Category::Control, "TremoloDepth", 0, 1);
   depth.raw[0] = 40;
   track.events.push_back(depth);
-  track.events.push_back(makeControl(30, 0xBA, Category::Control, "TremoloOff", 0, 2));
-  track.events.push_back(makeEnd(36, 3));
+  track.events.push_back(makeNote(12, 72, 24, 2));  // the note the tremolo sounds on (rows 2..5)
+  track.events.push_back(makeControl(30, 0xBA, Category::Control, "TremoloOff", 0, 3));
+  track.events.push_back(makeEnd(36, 4));
   sequence.tracks.push_back(std::move(track));
 
   const ExportResult result = runExport(sequence, makeFixtureBank(), nullptr);
   const std::vector<LocalRow> rows = unpackPattern(result.bytes, patternOffsetAt(result.bytes, 0));
   check(rows.size() > 5, "the tremolo fixture produced a pattern long enough");
   if (rows.size() <= 5) return;
-  // The waveform command sits on the row BEFORE the run starts (arm at tick 6 -> row 1, so the S4x has
-  // row 0 to itself): effect 19 ('S'), S4 sub-code 4, waveform 2 (IT's square).
-  checkEq(rows[0][0].effect, 19, "the waveform rides the S command");
-  checkEq(rows[0][0].param, 0x42, "S4x with waveform 2 (the AKAO square's IT table)");
-  // The run itself: Rxy on every row from the arm to the off (rows 1..4 at speed 6), and the off row
-  // carries Rx0 — depth 0, the only way a reader learns the LFO stopped.
-  for (int row = 1; row <= 4; ++row) {
+  // The waveform command sits on the row BEFORE the note's segment starts (the note is at tick 12 -> row
+  // 2, so the S4x has row 1 to itself): effect 19 ('S'), S4 sub-code 4, waveform 2 (the AKAO square's IT
+  // table).
+  checkEq(rows[1][0].effect, 19, "the waveform rides the S command");
+  checkEq(rows[1][0].param, 0x42, "S4x with waveform 2 (the AKAO square's IT table)");
+  // The run itself: Rxy on every row the NOTE sounds from its onset (rows 2..4 — the off at tick 30
+  // truncates the segment before row 5), and the off row carries Rx0.
+  for (int row = 2; row <= 4; ++row) {
     checkEq(rows[row][0].effect, 18, "row " + std::to_string(row) + " re-sets the tremolo command");
     check(rows[row][0].param >= 0x10, "row " + std::to_string(row) + " carries a non-zero speed");
   }
   checkEq(rows[5][0].effect, 18, "the off row carries the tremolo command");
   checkEq(rows[5][0].param, 0, "Rx0: depth 0 ends the run");
+}
+
+// THE USER'S 2026-11-07 CORRECTION, vibrato half: the command rides Uxy (fine vibrato, the finer depth
+// nibble), and the arm's DELAY is per-note — the first U cell lands delay ticks after the note's onset,
+// not at the arm.
+void testVibratoDelayUsesFineU() {
+  Sequence sequence;
+  sequence.ppqn = 24;
+  sequence.trackBits = 0x1;
+  sequence.id = 11;
+  sequence.noteCount = 1;
+  Track track;
+  track.endTick = 36;
+  track.reachedEnd = true;
+  akseq::codec::akao::Event arm = makeControl(0, 0xB4, Category::Control, "Vibrato", 0, 0);
+  arm.raw[0] = 6;    // the per-note delay: six ticks of dead-flat from each onset
+  arm.raw[1] = 40;   // rate
+  arm.raw[2] = 0;    // shape 0: AKAO sine -> IT's power-on waveform, no S3x cell
+  track.events.push_back(arm);
+  akseq::codec::akao::Event depth = makeControl(0, 0xB5, Category::Control, "VibratoDepth", 0, 1);
+  depth.raw[0] = 10;
+  track.events.push_back(depth);
+  track.events.push_back(makeNote(12, 72, 24, 2));
+  track.events.push_back(makeEnd(36, 3));
+  sequence.tracks.push_back(std::move(track));
+
+  const ExportResult result = runExport(sequence, makeFixtureBank(), nullptr);
+  const std::vector<LocalRow> rows = unpackPattern(result.bytes, patternOffsetAt(result.bytes, 0));
+  check(rows.size() > 5, "the vibrato fixture produced a pattern long enough");
+  if (rows.size() <= 5) return;
+  // The note starts at tick 12 (row 2); the delay keeps rows 2's cell off, and Uxy fills rows 3..5
+  // (18..33 ticks).
+  checkEq(rows[2][0].effect, -1, "the delayed vibrato does not sound on the note's own row");
+  for (int row = 3; row <= 5; ++row) {
+    checkEq(rows[row][0].effect, 21, "row " + std::to_string(row) + " carries Uxy (fine vibrato)");
+    checkEq(rows[row][0].param & 0x0F, 10,
+            "U depth 10 = AKAO depth 10 through the fine-depth law");
+  }
 }
 
 void testTempoLawAtPpqn48() {
@@ -773,7 +814,8 @@ void testSpeedChoiceAndQuantisation() {
   const ExportResult result = runExport(sequence, makeFixtureBank(), nullptr);
   checkEq(result.report.speed, 6, "a 20k-tick song fits the 4-rows-per-beat grid (speed 6)");
   checkEq(result.report.tickScale, 1, "the tempo ceiling did not force a coarse tick here");
-  checkEq(result.report.quantiseErrorTicks, 0, "no rounding error: the note rides SDx/SCx, not the grid");
+  checkEq(result.report.quantiseErrorTicks, 1,
+          "the onset rides SDx exactly; only the end's release-row rounding can error");
   check(result.report.noteDelays >= 1, "the report counts the note delay");
   check(result.report.delayedCuts >= 1, "the report counts the delayed cut");
   const int noteRow = 20001 / 6;  // 3,333
@@ -954,7 +996,7 @@ Module makeVelocityModule() {
   module.header.flags = 0x0D;
   module.header.globalVolume = 128;
   module.header.mixVolume = 48;
-  module.header.initialSpeed = 6;
+  module.header.initialSpeed = 3;
   module.header.initialTempo = 125;
   module.header.separation = 128;
   module.header.highlightMinor = 4;
@@ -1187,8 +1229,8 @@ void testParserRoundTrip() {
     checkEq(pattern.cell(0, 0).volume, 64, "parsed volume at row 0");
     checkEq(pattern.cell(2, 1).note, 48, "parsed note at row 2 (tick 12)");
     checkEq(pattern.cell(4, 0).note, 62, "parsed note at row 4 (tick 24)");
-    // The three note ends are off the row grid, so they are SCx note cuts, not note-column offs: 23 -> row
-    // 3 (SC5), 35 -> row 5 (SC5), 46 -> row 7 (SC4).
+    // Note ends are SCx cuts (the fixture ADSR has no release): 23 -> row 3 (SC5), 35 -> row 5 (SC5),
+    // 46 -> row 7 (SC4). No note-column offs or cuts in this song.
     checkEq(pattern.cell(7, 0).effect, 19, "parsed SCx at row 7");
     checkEq(pattern.cell(7, 0).param, 0xC4, "parsed SC4 at row 7 (tick 46)");
     int notes = 0;
@@ -1424,6 +1466,64 @@ int runCorpus() {
                 if (event.category == akseq::codec::akao::Category::Note) ++writtenNotes;
               }
             }
+            if (writtenNotes != sourceNotes) {
+              // TEMPORARY DEBUG: name the missing notes (counted per track+tick, so a collision shows).
+              auto collect = [](const akseq::codec::akao::Sequence& seq) {
+                std::map<std::pair<int, std::int32_t>, std::pair<int, int>> byTickKey;  // count, key
+                for (std::size_t t = 0; t < seq.tracks.size(); ++t) {
+                  for (const auto& e : seq.tracks[t].events) {
+                    if (e.category == akseq::codec::akao::Category::Note) {
+                      auto& entry = byTickKey[{static_cast<int>(t), e.tick}];
+                      ++entry.first;
+                      entry.second = e.key;
+                    }
+                  }
+                }
+                return byTickKey;
+              };
+              auto a = collect(sourceSong.value.sequence);
+              auto b = collect(canonicalSong.value.sequence);
+              for (const auto& [tk, countKey] : a) {
+                const auto found = b.find(tk);
+                const int got = found != b.end() ? found->second.first : 0;
+                if (got != countKey.first) {
+                  // Name the program in force and the articulation it resolves to, so a lost note
+                  // names its own cause (used-samples-only, keyboard map, budget...).
+                  int program = -1;
+                  const auto& srcTrack =
+                      sourceSong.value.sequence.tracks[static_cast<std::size_t>(tk.first)];
+                  for (const auto& e : srcTrack.events) {
+                    if (e.tick > tk.second) break;
+                    if (e.category == akseq::codec::akao::Category::Control &&
+                        (e.opcode == 0xA1 || e.opcode == 0xF2)) {
+                      program = e.operand & 0xFF;
+                    }
+                  }
+                  const std::size_t art = sourceSong.value.bank.articulationForProgram(program);
+                  std::printf("it_write: DIFF track %d tick %d key %d: source %d, re-imported %d; "
+                              "program %d articulation %zu (bank has %zu)\n",
+                              tk.first, tk.second, countKey.second, countKey.first, got, program, art,
+                              sourceSong.value.bank.articulations.size());
+                  // First DIFF only: dump both sides' event windows so the loss names itself.
+                  static bool dumpedWindow = false;
+                  if (!dumpedWindow) {
+                    dumpedWindow = true;
+                    auto window = [&tk](const char* label,
+                                        const akseq::codec::akao::Sequence& seq) {
+                      if (static_cast<std::size_t>(tk.first) >= seq.tracks.size()) return;
+                      std::printf("it_write: %s track %d events 740..800:\n", label, tk.first);
+                      for (const auto& e : seq.tracks[static_cast<std::size_t>(tk.first)].events) {
+                        if (e.tick < 740 || e.tick > 800) continue;
+                        std::printf("  tick %d op %02X cat %d key %d\n", e.tick, e.opcode,
+                                    static_cast<int>(e.category), e.key);
+                      }
+                    };
+                    window("SOURCE", sourceSong.value.sequence);
+                    window("REIMP", canonicalSong.value.sequence);
+                  }
+                }
+              }
+            }
             checkEq(writtenNotes, sourceNotes,
                     path.filename().string() + ": note count survives import -> export -> import");
             checkEq(static_cast<long long>(canonicalSong.value.sequence.tracks.size()),
@@ -1457,12 +1557,83 @@ int runCorpus() {
 
 }  // namespace
 
+void testQRetriggerImportMinimal() {
+  // ISOLATION PIN: one note at row 0 + Q03 on every row at speed 6 — the interval fits inside the row
+  // span, so the importer must re-key every 3 ticks and the model carries the whole roll. (At speed 2
+  // the same module re-keys nothing: the stepper runs only between rows and every Q row re-arms the
+  // counter, so an interval longer than the span never fires — that is why the writer refuses to encode
+  // such runs and keeps the hits as notes.)
+  Module module;
+  module.header.songName = "Q probe";
+  module.header.createdWithVersion = 0x0214;
+  module.header.compatibleWithVersion = 0x0214;
+  module.header.useInstruments = true;
+  module.header.linearSlides = true;
+  module.header.flags = 0x0D;
+  module.header.globalVolume = 128;
+  module.header.mixVolume = 48;
+  module.header.initialSpeed = 6;
+  module.header.initialTempo = 150;
+  module.header.channelPan.fill(32);
+  module.header.channelVolume.fill(64);
+  module.header.orderCount = 1;
+  module.orders = {0};
+  akseq::codec::it::Sample sample;
+  sample.present = true;
+  sample.sixteenBit = true;
+  sample.lengthFrames = 16;
+  sample.c5Speed = 8363;
+  sample.pcm.assign(16, 1000);
+  module.samples.push_back(sample);
+  module.header.sampleCount = 1;
+  akseq::codec::it::Instrument instrument;
+  instrument.present = true;
+  for (int key = 0; key < akseq::codec::it::kKeyboardKeys; ++key) {
+    instrument.keyboardNote[static_cast<std::size_t>(key)] = key;
+    instrument.keyboardSample[static_cast<std::size_t>(key)] = 1;
+  }
+  module.instruments.push_back(instrument);
+  module.header.instrumentCount = 1;
+  Pattern pattern;
+  pattern.present = true;
+  pattern.rows = 12;
+  pattern.channels = 1;
+  pattern.rowsData.resize(12);
+  for (Row& row : pattern.rowsData) row.cells.resize(1);
+  pattern.rowsData[0].cells[0].note = 60;
+  pattern.rowsData[0].cells[0].instrument = 1;
+  for (int row = 0; row < 12; ++row) {
+    pattern.rowsData[static_cast<std::size_t>(row)].cells[0].effect = 17;  // 'Q'
+    pattern.rowsData[static_cast<std::size_t>(row)].cells[0].param = 3;
+  }
+  module.patterns.push_back(std::move(pattern));
+  module.header.patternCount = 1;
+  const akseq::base::Result<akseq::codec::it::ItImport> imported = akseq::codec::it::importIt(module);
+  check(imported.ok(), "the Q probe imports");
+  if (!imported.ok()) return;
+  int notes = 0;
+  for (const auto& track : imported.value.sequence.tracks) {
+    for (const auto& e : track.events) {
+      if (e.category == Category::Note) {
+        ++notes;
+        std::printf("Q probe note: track %d tick %d key %d\n", 0, e.tick, e.key);
+      }
+    }
+  }
+  std::printf("Q probe: %d notes\n", notes);
+  // 13: the head + re-keys at ticks 3, 6, ..., 36 (the last one lands on the song-end tick, where the
+  // note is ended immediately — harmless, and it pins the phase law: exactly one re-key per row).
+  checkEq(notes, 13, "the Q probe re-keys once per row at A3 (the interval == the row span)");
+}
+
 int main() {
   checkTuningLaws();
+  testQRetriggerImportMinimal();
   testFixtureExport();
   testAdsrEnvelopeFromRealRegister();
   testUsedSamplesOnly();
   testTremoloRunsPerRowWithWaveform();
+  testVibratoDelayUsesFineU();
   testTempoLawAtPpqn48();
   testTempoChangeCell();
   testSpeedChoiceAndQuantisation();

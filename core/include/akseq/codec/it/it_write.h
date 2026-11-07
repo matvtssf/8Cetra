@@ -258,7 +258,11 @@ struct ExportReport {
   int glideCells = 0;             // `G FF` slur-target cells (they are effect cells too)
   int glideApproximations = 0;    // slur targets that could not glide (program change / column taken)
   int noteDelays = 0;             // SDx cells: sub-row note onsets at their exact tick (item 2)
-  int delayedCuts = 0;            // SCx cells: sub-row note ends cut at their exact tick (item 2)
+  int delayedCuts = 0;            // SCx cells: sub-row instant-release ends cut at their exact tick
+  int retriggerRuns = 0;          // Qxy drum-roll runs written (the user's 2026-11-07 item)
+  int retriggerCells = 0;         // Q0y cells written across those runs
+  int retriggerOverriddenEffects = 0;  // Q cells that displaced a command in the effect column
+  int cutsOverriddenEffects = 0;  // SCx cells that displaced a command in the effect column
   int samplesUnused = 0;          // bank samples the song never plays; not written (item 3)
   std::size_t sampleDataBytes = 0;
   std::size_t fileBytes = 0;
