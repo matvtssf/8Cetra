@@ -1,0 +1,163 @@
+# 158 — The hub is the editor: one editable model for every input, target-driven effects
+
+Date: 2026-11-07. Status: **DECISION RECORD (docs/120 Phase 0 of the edit-model migration).** The Phase 1
+adapters start in the same round this doc lands; later phases are scheduled in §158.4. No product behaviour
+changed by the doc alone.
+
+The owner's directive, 2026-11-06 (verbatim):
+
+> "we shouldn't be treating the sequence based on its input driver. Everything in the editor should be
+> editable... it should be based on its targeted output driver... I wanted all input drivers and output drivers
+> to convert from their original inputs, to one central all-effects-supported driver that then converts to the
+> target driver so we only have to worry about inputs converting to one format, and that format converting to
+> output. Not only that but this is a sequencer, not a viewer. all effects should be editable, and should
+> represent their output driver. If I import a song and want to shut the reverb or panning lane off / delete
+> their effects, and want the output driver to have those changes, then the current architecture will not work
+> out for us."
+
+This is not a new architecture: it is the hub plan the owner ordered on 2026-10-21 (docs/120 §120.0), whose
+own §120.2 already says *"Hub score — the editable, target-independent representation. Cross-target conversion
+and project editing operate on this."* The current tree has the planning half of that plan and not the editing
+half.
+
+## 158.1 The decision
+
+**D158-1 — The neutral hub is the editor's document model for every opened song.** What the piano roll, the
+effect rack, the score view and the undo stack edit is a `hub::HubScore`. The decoded native sequence is kept
+beside it as the **native anchor**: provenance, byte-exact same-driver export, and the source of the initial
+projection — never the surface the edit tools modify.
+
+**D158-2 — An input driver exists only as an adapter into the hub.** Opening a document runs
+source → hub adapter, once. No edit gesture may read `Sequence::driver` to decide what it can do; the
+driver-aware branches that exist inside the read paths (effect lanes, tempo, song info) stay as adapter reads
+and are not an editing policy.
+
+**D158-3 — Output drivers bake from the hub through the planner.** The planner (docs/156 increment 6) decides
+per effect family what the target can carry — native / translated / baked / approximated / dropped — and the
+fidelity ledger names every difference. Writers consume the target projection, not the source model. Swapping
+the output target re-presents the effect tabs and re-plans the bake; it does not invalidate the hub edits.
+
+**D158-4 — Effects are hub state, and the bake reflects their state.** Enabling, disabling, adding or deleting
+an effect edits hub state (a control lane, a typed effect lane, or the song-level echo/reverb state). Deleting
+the reverb tab removes the hub's reverb-send events (and the echo enable where the source owned it); the target
+bake then writes the target's own commands for the resulting state. "The tab is gone" and "the output has no
+reverb" must be the same fact, not two.
+
+**D158-5 — The target output driver is the presentation authority.** The tabs, their names, their units and
+their limits follow `config::targetEffectCapabilities(output target)`; a family the target cannot carry is
+shown with the ledger's own sentence instead of a fabricated tab. The same-id target (docs/132's rule) stays
+the **default** for an imported source, not a lock: an imported N-SPC/Suzuki/NES song may be re-targeted to any
+registered writer, with losses named.
+
+**D158-6 — This supersedes the older reading of docs/132 for editing/export.** docs/132's "an N-SPC import is
+NOT mapped to FF7" was a decision about the *native* path: do not pretend an N-SPC snapshot is an AKAO file and
+do not silently rewrite its bytes in AKAO's vocabulary. It was never a ban on projecting an imported song into
+a target-independent model and baking it for a chosen target; the hub is target-neutral, and the N-SPC bridge
+and its own writer remain the byte-exact native path. Where docs/132 and this document differ on editing,
+editing and target conversion, this document governs.
+
+## 158.2 What already exists, and the exact gap
+
+Landed and green (docs/120 H0–H4; docs/154 schema v0; docs/156 increments 1–12): the `HubScore` schema and its
+deterministic JSON reader/writer; the PS1 (FF7/8/9) and SNES-AKAO (FF4/5/6/CT/RD) adapters; the MIDI and IT
+adapters; the capability table; the planner with `auditFidelityLedger`; PSX envelope seconds; sample-library
+budgets; structure projection; and the optional `.8CT` `HUB0` chunk (regenerated on save through
+`hub/project_hub.cpp`).
+
+The gap, measured in the tree:
+
+1. **Three input families have no neutral-hub adapter at all**: N-SPC (`SourceDriver::NinSnes`: Super Mario
+   World, ActRaiser 1/2), Suzuki (`SourceDriver::SuzukiSnes`: Seiken Densetsu 3, Super Mario RPG) and NES
+   (`SourceDriver::Nes`: FF1/2/3). Their landed model is the source-byte `Sequence` that every consumer reads,
+   and `hub/project_hub.cpp` explicitly refuses such sources ("with no adapter yet"). (The NES `codec::nes::
+   nes_hub.*` module is docs/40's landing into the `Sequence` model, NOT a neutral-hub adapter - the two
+   names must not be confused.)
+2. **No product path edits a hub score.** `ui/shell.cpp` includes `hub/project_hub.h` only for Save Project;
+   the editor still edits the decoded `Sequence` directly.
+3. **The writers consume the native `Sequence`,** so "hub → target" currently stops at the planner's decision
+   layer: it removes lanes the target cannot carry and writes the ledger, but it does not synthesize target
+   operands, notes or instruments (planner.h says this explicitly). That realization is Phase 2/4 work.
+4. **The source-byte documents are view-only for notes and effects, and since 2026-11-06 the note/effect edit
+   entry points refuse with `status.edit.sourceonly`** rather than corrupting the source driver's bytes. That
+   guard is a stop-gap; this decision is the path that replaces it.
+
+## 158.3 Sources of truth this migration must not break
+
+- **Native byte-exactness** (docs/120 §120.4.3, docs/154 D-hub-5): a same-driver export with no hub edit must
+  stay byte-identical; every existing codec/export/gate test is the contract.
+- **The source's own laws** (docs/132 for N-SPC, docs/134 for Suzuki, docs/36-38 for NES): tempo, note
+  sounding length, effect units and the bridge's conversions are read from those documents, not re-guessed.
+- **Records are provenance** (docs/154 D-hub-1..D-hub-4): source ticks, namespaced ids, `null` for absent,
+  planner-written fidelity map.
+
+## 158.4 Phases and acceptance criteria
+
+**Phase 1 — the missing adapters (started in this round).**
+`hub/source_byte_projection.{h,cpp}` projects N-SPC and Suzuki documents (`Sequence` + the family's
+`play::AkaoBank`) into `HubScore`: timing (source ticks, family tempo law), notes with the driver's sounding
+length and ties, track identities, the S-DSP echo state the snapshot captured, the bank identities, and the
+effect commands the driver-aware lane reader already derives (volume/pan as breakpoints, per-track reverb-send
+from the echo routing). Everything without a measured hub home is a report line, never a zero. A loop is only
+projected when the caller supplies the source playlist's ticks; the landed model unrolls its passes and does not
+carry it.
+*Acceptance:* fixture-free ctest per family; note/track counts equal the model's; tempo point equals the
+family law; control breakpoints equal the lane reader's values; echo fields equal the captured registers; the
+schema round-trips; `planHubScore` + `auditFidelityLedger` complete for a real target and for an unknown one;
+every existing native/gate test unchanged. NES lands as the third adapter once these two are green.
+
+**Phase 2 — the hub is the live document (one family, end to end, first).**
+Load source → project → the session's edit document is the `HubScore`; the piano roll and the effect rack edit
+hub state; the native anchor is retained for same-driver export; the first bake output is hub → that family's
+native writer. One clean seam per increment; the editor must never be left between two models: each increment
+builds and passes the full suite, and the already-editable AKAO families keep working.
+*Acceptance:* an N-SPC document opens, plays, edits a note and an effect in the hub, and exports; the
+same-driver export of an unedited document is byte-identical to today's; an edit the target cannot carry is
+shown as a ledger sentence.
+
+**Phase 3 — target-driven effect presentation and edit semantics.**
+The rack resolves its tabs from `config::target_effects` for the selected output target and hub state; add/
+enable/disable/delete edit hub state; a field the target cannot carry surfaces the ledger's sentence; the
+`status.edit.sourceonly` guards are removed for a family only when its hub path is live and verified.
+
+**Phase 4 — every remaining path.** All note tools, effect-rack edits, undo/redo, `.8CT` save/load (HUB0
+regeneration from hub, not native), cross-target bakes for every writer family, bulk export.
+
+## 158.5 Named gaps and open decisions (recorded now so they are not silently papered over)
+
+1. **Per-note drum identity** has no hub home in schema v0: a mixed melodic/percussion track projects its
+   percussion hits as notes at the driver's drum keys, and the report says so. A `voiceKind`-per-note or a
+   drum lane is a schema-v1 candidate (docs/120 §120.3.1 already lists drum mode).
+2. **Markers** have no hub lane (docs/156 structure projection records this in every check); a marker lane is
+   a schema-v1 candidate.
+3. **N-SPC/Suzuki vibrato/tremolo rate and depth laws are not measured** (their lane carries the arm
+   command's depth operand; the unit conversion to Hz/cents does not exist yet). Until measured, those lanes
+   are named as not projected, never fabricated.
+4. **Tempo fades and relative tempo** (N-SPC `TempoFade`/Suzuki `TempoRel`) are not projected in Phase 1;
+   they are counted and named.
+5. **Loops in unrolled source models** must come from the caller (the shell route owns the snapshot playlist).
+   Absent, the hub loop is `None` with a report line; deriving it from repeated byte offsets would be a guess.
+6. **Hub → target writers** is the largest remaining piece: the planner decides, the writers still need a
+   hub → native projection per target family (H3c/H3d in docs/156 terms).
+7. **Undo across two representations** needs one rule before Phase 2 lands: hub edits are the undo unit, and
+   the native anchor is regenerated (or marked stale) from the hub, per docs/120 §120.4.3.
+8. **Fidelity-map ownership** stays the planner's (docs/154 D-hub-3); adapters emit report lines, not
+   target-shaped fidelity entries.
+
+## 158.6 RESUME (for the next round)
+
+Written 2026-11-07 ~05:10 by `deepseek-flash:lead` while the 03:30 scheduled work session was running.
+
+- Phase 1 files: `core/include/akseq/hub/source_byte_projection.h`,
+  `core/src/hub/source_byte_projection.cpp`, `tests/source_byte_projection.cpp`, wired into
+  `core/CMakeLists.txt` and `tests/CMakeLists.txt`.
+- Next in order: (a) N-SPC + Suzuki adapter tests green and committed; (b) NES adapter (its model is the
+  `codec::nes::nes_hub` landing: master ticks, per-track tempo, loop edges as `Category::Loop`/`Jump`, NES bank
+  rows) with its own ctest; (c) Phase 2 design note + first seam (N-SPC document edits a hub score).
+- Native-path rule for every increment: full ctest (all `gate_`), `--selftest-*` 17/17, `--ui-strings` en+ja,
+  zero `ui/` warnings, screenshots for visuals; commit and push with the evidence in the message body.
+
+## 158.7 References
+
+docs/120 (the hub plan and its phases), docs/154 (hub schema v0), docs/155 (`.8CT`), docs/156 (H2+ schedule
+and the landed increments), docs/132 (N-SPC laws and the old native-path ruling), docs/134 (Suzuki laws),
+docs/36-38 (NES engines), docs/STATE.md, `core/include/akseq/hub/*`, `docs/handoff-deepseek-song-info.md`.
