@@ -264,6 +264,16 @@ SourceNoteResult setSourceNoteKey(Sequence& sequence, std::size_t trackIndex, st
     result.eventIndex = eventIndex;
     return result;
   }
+  // THE NES MODEL'S NOTE IS A 2A03 STREAM BYTE, NOT AN AKAO NOTE BYTE: the converted output and the export
+  // read `key`, so a NES key edit is a model-field edit. (The source byte stays as provenance; there is no NES
+  // writer that would re-emit it.)
+  if (sequence.driver == SourceDriver::Nes) {
+    note.key = newKey;
+    result.okValue = true;
+    result.eventIndex = eventIndex;
+    result.detail = "key " + std::to_string(newKey);
+    return result;
+  }
   const int opcode = static_cast<int>(note.opcode) + delta;
   if (opcode < static_cast<int>(kLowestNoteOpcode) || opcode > static_cast<int>(kHighestNoteOpcode)) {
     result.detail = "the target pitch is outside this driver's note range";
@@ -381,15 +391,22 @@ SourceNoteResult insertSourceNote(Sequence& sequence, std::size_t trackIndex, st
     if (best < track.events.size()) {
       note = track.events[best];
       note.key = key;
-      const int delta = key - track.events[best].key;
-      const int opcode = static_cast<int>(note.opcode) + delta;
-      if (opcode < static_cast<int>(kLowestNoteOpcode) || opcode > static_cast<int>(kHighestNoteOpcode)) {
-        result.detail = "the target pitch is outside this driver's note range";
-        return result;
+      if (sequence.driver == SourceDriver::Nes) {
+        // See setSourceNoteKey: the NES output reads `key`; the source byte is provenance and is left as the
+        // template's, so no AKAO note-byte arithmetic is applied to a 2A03 byte.
+        haveTemplate = true;
+      } else {
+        const int delta = key - track.events[best].key;
+        const int opcode = static_cast<int>(note.opcode) + delta;
+        if (opcode < static_cast<int>(kLowestNoteOpcode) ||
+            opcode > static_cast<int>(kHighestNoteOpcode)) {
+          result.detail = "the target pitch is outside this driver's note range";
+          return result;
+        }
+        note.opcode = static_cast<std::uint8_t>(opcode);
+        note.raw[0] = note.opcode;
+        haveTemplate = true;
       }
-      note.opcode = static_cast<std::uint8_t>(opcode);
-      note.raw[0] = note.opcode;
-      haveTemplate = true;
     }
   }
   if (!haveTemplate) {
@@ -460,8 +477,14 @@ std::size_t transposeSourceNotes(Sequence& sequence, int trackIndex, int semiton
   const auto transposeTrack = [&](Track& track) {
     for (Event& event : track.events) {
       if (event.category != Category::Note || event.key < 0) continue;
+      if (sequence.driver == SourceDriver::Nes) {
+        event.key += semitones;  // the 2A03 byte is provenance; the converted output reads `key`
+        ++moved;
+        continue;
+      }
       const int opcode = static_cast<int>(event.opcode) + semitones;
-      if (opcode < static_cast<int>(kLowestNoteOpcode) || opcode > static_cast<int>(kHighestNoteOpcode)) {
+      if (opcode < static_cast<int>(kLowestNoteOpcode) ||
+          opcode > static_cast<int>(kHighestNoteOpcode)) {
         ++missed;
         continue;
       }

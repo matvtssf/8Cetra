@@ -221,3 +221,24 @@ ja. Against the DEPLOYED binary: ActRaiser (USA) song 3 and Super Mario World (U
 note-drag checks PASS (address 4660 -> model note 366, 7671 -> 28; the dragged note moves the requested 48 ticks,
 exactly one model note changes). Zip `dist\8Cetra-b04299c-win64.zip` with its `.sha256`; the previous package is
 kept under `dist\8Cetra-previous-f950622-20261107-*<stamp>*` by the owner-checkout backup, not by the pruning script.
+**Update 2026-11-07 (group drag + every input driver).** The owner's next report: box-select several notes and drag
+one, and nothing drags; and the behaviour must hold for EVERY input driver, not only one. Fixed and measured:
+
+- The group path on a source-byte document now identifies a note by (track, source address, tick, duration)
+  rather than the address alone (an unrolled pass repeats addresses, and the first-pass entry was being
+  re-found), and it visits the notes in the order that cannot clamp a later note against an already-moved
+  neighbour (highest ticks first for a later move, lowest first for an earlier one). Verified: ActRaiser song 3
+  and Super Mario World song 0 both move BOTH selected notes the requested 48 ticks (removed=2 added=2).
+- The Suzuki bridge (`suzuki_to_akao`) and the NES bridge (`nes_to_akao`) now stamp the same source binding
+  their landed model event needs, so the player timeline maps to the model for those drivers too. Measured on
+  Super Mario RPG "101 Happy Adventure..." (driver 3): a later loop pass binds to its own model note and the
+  group moves both notes 48 ticks.
+- The AKAO drag check's "no other note moved" measurement is a MULTISET of (track, byte offset, tick), not a
+  per-offset lookup: a converted import reuses offsets, so the old check counted 191 changes on an FF1 song
+  while exactly one note had moved. FF7's note and group drag still PASS unchanged.
+- **Named residual: NES imports.** An imported FF1/2/3 song loads as the AKAO-converted model
+  (`--nes-rom`), and that model is tick-authoritative: the pre-drag check reports it already violates the AKAO
+  rule "tick = running sum of deltas" (track 1 byte 9: tick 4 vs sum 16). The AKAO move primitive re-derives
+  ticks from deltas, so on such a model a single drag retimes a large block (measured: 191 notes). The fix is
+  the tick-authoritative edit/bake path for converted imports, which is the next increment; until it lands, NES
+  songs are the one input family whose drag is not yet correct, and the check says so by name.

@@ -8534,9 +8534,16 @@ bool MainWindow::isSourceByteDocument() const { return akseq::edit::isSourceByte
 
 void MainWindow::sourceMoveSelectedNotes(int deltaKey, std::int32_t deltaTicks) {
   if (roll_ == nullptr || (deltaKey == 0 && deltaTicks == 0)) return;
+  // A NOTE'S IDENTITY IN A SOURCE-BYTECODE MODEL IS (track, offset, tick, duration): an unrolled pattern
+  // repeats the same source ADDRESS in every pass, so the address alone would re-find the first pass. The
+  // original tick is stable under the other selected notes' moves (a move keeps every other event's absolute
+  // tick), which is what lets the group be applied one note at a time.
   struct Target {
     int track = -1;
     std::uint32_t offset = 0;
+    std::int32_t tick = 0;
+    std::int32_t duration = 0;
+    int key = 0;
   };
   std::vector<Target> targets;
   for (const auto& item : roll_->selectedNotes()) {
@@ -8545,44 +8552,51 @@ void MainWindow::sourceMoveSelectedNotes(int deltaKey, std::int32_t deltaTicks) 
     const std::size_t index = resolveModelEventIndex(track, item.second);
     if (index == static_cast<std::size_t>(-1) || index >= seq_.tracks[track].events.size()) continue;
     const auto& event = seq_.tracks[track].events[index];
-    if (event.category != akseq::codec::akao::Category::Note) continue;
-    targets.push_back(Target{track, event.offset});
+    if (event.category != akseq::codec::akao::Category::Note || event.key < 0) continue;
+    targets.push_back(Target{track, event.offset, event.tick, event.duration, event.key});
   }
   if (targets.empty()) return;
 
-  // DESCENDING (track, offset): offsets grow with stream position, so this visits the latest events first and a
-  // move cannot invalidate the index of an event still to be handled.
-  std::sort(targets.begin(), targets.end(), [](const Target& a, const Target& b) {
+  // THE ORDER IS THE ONE THAT CANNOT CLAMP A LATER NOTE AGAINST AN ALREADY-MOVED NEIGHBOUR: moving later
+  // visits the highest ticks first (the lower note then has the moved note as its next bound), moving earlier
+  // visits the lowest ticks first. The sort is on the ORIGINAL ticks, so dry run and commit apply identically.
+  std::sort(targets.begin(), targets.end(), [deltaTicks](const Target& a, const Target& b) {
     if (a.track != b.track) return a.track > b.track;
+    if (a.tick != b.tick) return deltaTicks >= 0 ? a.tick > b.tick : a.tick < b.tick;
     return a.offset > b.offset;
   });
-  const auto findIndex = [](akseq::codec::akao::Sequence& sequence, int track, std::uint32_t offset)
-      -> std::size_t {
-    for (std::size_t i = 0; i < sequence.tracks[static_cast<std::size_t>(track)].events.size(); ++i) {
-      if (sequence.tracks[static_cast<std::size_t>(track)].events[i].offset == offset) return i;
+  const auto findIndex = [](akseq::codec::akao::Sequence& sequence, const Target& target) -> std::size_t {
+    const auto& events = sequence.tracks[static_cast<std::size_t>(target.track)].events;
+    for (std::size_t i = 0; i < events.size(); ++i) {
+      const auto& event = events[i];
+      if (event.category != akseq::codec::akao::Category::Note) continue;
+      if (event.offset == target.offset && event.tick == target.tick &&
+          event.duration == target.duration) {
+        return i;
+      }
     }
     return static_cast<std::size_t>(-1);
   };
   const auto applyAll = [&targets, &findIndex, deltaKey, deltaTicks](
                             akseq::codec::akao::Sequence& sequence) -> std::string {
-    for (const Target& item : targets) {
-      std::size_t index = findIndex(sequence, item.track, item.offset);
-      if (index == static_cast<std::size_t>(-1)) return "a selected note disappeared";
+    for (const Target& target : targets) {
+      std::size_t index = findIndex(sequence, target);
+      if (index == static_cast<std::size_t>(-1)) return "a selected note disappeared from the model";
       if (deltaKey != 0) {
-        const int key = sequence.tracks[static_cast<std::size_t>(item.track)].events[index].key;
-        auto result = akseq::edit::setSourceNoteKey(sequence, static_cast<std::size_t>(item.track), index,
+        const int key = sequence.tracks[static_cast<std::size_t>(target.track)].events[index].key;
+        auto result = akseq::edit::setSourceNoteKey(sequence, static_cast<std::size_t>(target.track), index,
                                                     key + deltaKey);
         if (!result.ok()) return result.detail;
       }
       if (deltaTicks != 0) {
-        const std::int32_t tick = sequence.tracks[static_cast<std::size_t>(item.track)].events[index].tick;
-        auto result = akseq::edit::moveSourceNote(sequence, static_cast<std::size_t>(item.track), index,
-                                                  tick + deltaTicks);
+        auto result = akseq::edit::moveSourceNote(sequence, static_cast<std::size_t>(target.track), index,
+                                                  target.tick + deltaTicks);
         if (!result.ok()) return result.detail;
       }
     }
     return {};
   };
+
   akseq::codec::akao::Sequence probe = seq_;
   const std::string refused = applyAll(probe);
   if (!refused.empty()) {
@@ -8598,7 +8612,6 @@ void MainWindow::sourceMoveSelectedNotes(int deltaKey, std::int32_t deltaTicks) 
                                               {"semitones", std::to_string(deltaKey)}});
   applyModelChange(label.toStdString().c_str());
 }
-
 void MainWindow::sourceDeleteSelectedNotes() {
   if (roll_ == nullptr) return;
   auto selection = roll_->selectedNotes();
@@ -28300,6 +28313,120 @@ std::vector<std::string> MainWindow::noteDragSelfTest() {
                   (committed == 1 && oneEach && movedTicks != 0 && directionKept ? "PASS" : "FAIL") +
                   ": an imported source document's drag edits the output model, and only the dragged note "
                   "moves");
+
+    // (c) THE GROUP GESTURE (the user's 2026-11-07 report: box-select several notes, drag one, nothing moves).
+    // Choose two notes of one track that the bounds admit moving by the SAME distance, select them through the
+    // view's own check seam, and call the same shell entry the view's group signal calls.
+    int groupTrack = -1;
+    std::size_t groupA = 0;
+    std::size_t groupB = 0;
+    std::int32_t groupWanted = 0;
+    for (std::size_t t = 0; t < seq_.tracks.size() && groupTrack < 0; ++t) {
+      std::vector<std::size_t> candidates;
+      for (std::size_t i = 0; i < seq_.tracks[t].events.size(); ++i) {
+        const auto& event = seq_.tracks[t].events[i];
+        if (event.category == akseq::codec::akao::Category::Note && event.key >= 0 &&
+            bindingOf(static_cast<int>(t), i) != static_cast<std::size_t>(-1)) {
+          candidates.push_back(i);
+        }
+      }
+      for (std::size_t a = 0; a + 1 < candidates.size() && groupTrack < 0; ++a) {
+        for (std::size_t b = a + 1; b < candidates.size() && groupTrack < 0; ++b) {
+          for (const std::int32_t wanted : {static_cast<std::int32_t>(48), static_cast<std::int32_t>(24),
+                                            static_cast<std::int32_t>(12), static_cast<std::int32_t>(6),
+                                            static_cast<std::int32_t>(-6), static_cast<std::int32_t>(-12),
+                                            static_cast<std::int32_t>(-24)}) {
+            akseq::codec::akao::Sequence probe = seq_;
+            const auto rb = akseq::edit::moveSourceNote(
+                probe, t, candidates[b], probe.tracks[t].events[candidates[b]].tick + wanted);
+            if (!rb.ok() || rb.movedTicks == 0 || ((rb.movedTicks > 0) != (wanted > 0))) continue;
+            const auto ra = akseq::edit::moveSourceNote(
+                probe, t, candidates[a], probe.tracks[t].events[candidates[a]].tick + wanted);
+            if (!ra.ok() || ra.movedTicks == 0 || ((ra.movedTicks > 0) != (wanted > 0))) continue;
+            groupTrack = static_cast<int>(t);
+            groupA = candidates[a];
+            groupB = candidates[b];
+            groupWanted = wanted;
+            break;
+          }
+        }
+      }
+    }
+    if (groupTrack < 0) {
+      out.push_back("note drag group: no two imported notes can move by the same distance - not measured");
+    } else {
+      const std::size_t viewA = bindingOf(groupTrack, groupA);
+      const std::size_t viewB = bindingOf(groupTrack, groupB);
+      struct GroupRef {
+        std::int64_t offset = 0;
+        std::int32_t tick = 0;
+        std::int32_t duration = 0;
+      };
+      const auto groupRefs = [this](int t) {
+        std::vector<GroupRef> refs;
+        for (const auto& e : seq_.tracks[static_cast<std::size_t>(t)].events) {
+          if (e.category != akseq::codec::akao::Category::Note) continue;
+          refs.push_back(GroupRef{static_cast<std::int64_t>(e.offset), e.tick, e.duration});
+        }
+        std::sort(refs.begin(), refs.end(), [](const GroupRef& x, const GroupRef& y) {
+          if (x.offset != y.offset) return x.offset < y.offset;
+          if (x.tick != y.tick) return x.tick < y.tick;
+          return x.duration < y.duration;
+        });
+        return refs;
+      };
+      const auto gBefore = groupRefs(groupTrack);
+      roll_->setSelectionForCheck({{groupTrack, viewA}, {groupTrack, viewB}});
+      moveSelectedNotes(0, groupWanted);
+      QCoreApplication::processEvents();
+      const auto gAfter = groupRefs(groupTrack);
+      std::vector<GroupRef> gRemoved;
+      std::vector<GroupRef> gAdded;
+      std::size_t gb = 0;
+      std::size_t ga = 0;
+      while (gb < gBefore.size() || ga < gAfter.size()) {
+        if (gb == gBefore.size()) {
+          gAdded.push_back(gAfter[ga++]);
+        } else if (ga == gAfter.size()) {
+          gRemoved.push_back(gBefore[gb++]);
+        } else if (gBefore[gb].offset == gAfter[ga].offset && gBefore[gb].tick == gAfter[ga].tick &&
+                   gBefore[gb].duration == gAfter[ga].duration) {
+          ++gb;
+          ++ga;
+        } else if (gBefore[gb].offset < gAfter[ga].offset ||
+                   (gBefore[gb].offset == gAfter[ga].offset &&
+                    (gBefore[gb].tick < gAfter[ga].tick ||
+                     (gBefore[gb].tick == gAfter[ga].tick &&
+                      gBefore[gb].duration < gAfter[ga].duration)))) {
+          gRemoved.push_back(gBefore[gb++]);
+        } else {
+          gAdded.push_back(gAfter[ga++]);
+        }
+      }
+      std::int32_t gmovedA = 0;
+      std::int32_t gmovedB = 0;
+      for (const GroupRef& gone : gRemoved) {
+        for (const GroupRef& made : gAdded) {
+          if (made.offset != gone.offset || made.duration != gone.duration) continue;
+          const std::int32_t moved = made.tick - gone.tick;
+          if (gmovedA == 0) {
+            gmovedA = moved;
+          } else {
+            gmovedB = moved;
+          }
+          break;
+        }
+      }
+      std::snprintf(line, sizeof(line),
+                    "note drag group: two imported notes asked %d ticks, moved %d and %d, removed=%zu added=%zu",
+                    groupWanted, gmovedA, gmovedB, gRemoved.size(), gAdded.size());
+      out.push_back(line);
+      const bool groupOk = gRemoved.size() == 2 && gAdded.size() == 2 && gmovedA != 0 && gmovedB != 0 &&
+                           ((gmovedA > 0) == (groupWanted > 0)) &&
+                           ((gmovedB > 0) == (groupWanted > 0));
+      out.push_back(std::string("note drag group: ") + (groupOk ? "PASS" : "FAIL") +
+                    ": both selected imported notes moved in the dragged direction");
+    }
     return out;
   }
   // THE DELTA-STREAM INVARIANT. In AKAO a note/tie/rest byte carries its own timing: every event's tick is
@@ -28402,58 +28529,66 @@ std::vector<std::string> MainWindow::noteDragSelfTest() {
     }
   }
 
-  // EVERY NOTE'S TICK BEFORE THE DRAG, BY BYTE OFFSET, so "no OTHER note moved" is a measurement rather
-  // than a hope. This is the user's report: moving one note broke notes LATER in the sequence.
-  std::vector<std::pair<int, std::uint32_t>> noteIds;
-  std::vector<std::int32_t> noteTicksBefore;
-  for (std::size_t t = 0; t < seq_.tracks.size(); ++t) {
-    for (const auto& e : seq_.tracks[t].events) {
-      if (e.category != akseq::codec::akao::Category::Note) continue;
-      noteIds.emplace_back(static_cast<int>(t), e.offset);
-      noteTicksBefore.push_back(e.tick);
+  // EVERY NOTE'S (track, byte offset, tick) BEFORE THE DRAG, AS A MULTISET KEY, so "no OTHER note moved" is a
+  // measurement rather than a hope. This is the user's report: moving one note broke notes LATER in the
+  // sequence. The BYTE OFFSET ALONE IS NOT AN IDENTITY on every model: a converted import (NES -> the AKAO
+  // model) and an unrolled source pass both reuse addresses, so a per-address lookup would count a different
+  // pass's note as "changed". The multiset diff below counts exactly the entries that disappeared or appeared.
+  const auto noteRefs = [this]() {
+    std::vector<std::pair<std::int64_t, std::int32_t>> refs;
+    for (std::size_t t = 0; t < seq_.tracks.size(); ++t) {
+      for (const auto& e : seq_.tracks[t].events) {
+        if (e.category != akseq::codec::akao::Category::Note) continue;
+        refs.emplace_back((static_cast<std::int64_t>(t) << 32) | static_cast<std::int64_t>(e.offset),
+                          e.tick);
+      }
     }
-  }
-
+    std::sort(refs.begin(), refs.end());
+    return refs;
+  };
+  const auto refsBefore = noteRefs();
   const int committed =
       roll_->commitTimeDragForCheck(plan.track, rollIndex, rollTick, rollTick + plan.delta);
-
+  const auto refsAfter = noteRefs();
+  std::vector<std::pair<std::int64_t, std::int32_t>> refsRemoved;
+  std::vector<std::pair<std::int64_t, std::int32_t>> refsAdded;
+  std::size_t beforeAt = 0;
+  std::size_t afterAt = 0;
+  while (beforeAt < refsBefore.size() || afterAt < refsAfter.size()) {
+    if (beforeAt == refsBefore.size()) {
+      refsAdded.push_back(refsAfter[afterAt++]);
+    } else if (afterAt == refsAfter.size()) {
+      refsRemoved.push_back(refsBefore[beforeAt++]);
+    } else if (refsBefore[beforeAt] == refsAfter[afterAt]) {
+      ++beforeAt;
+      ++afterAt;
+    } else if (refsBefore[beforeAt] < refsAfter[afterAt]) {
+      refsRemoved.push_back(refsBefore[beforeAt++]);
+    } else {
+      refsAdded.push_back(refsAfter[afterAt++]);
+    }
+  }
   std::int32_t tickAfter = plan.tickBefore;
-  for (const auto& e : seq_.tracks[plan.track].events) {
-    if (e.offset == plan.offset) {
-      tickAfter = e.tick;
-      break;
-    }
+  if (refsAdded.size() == 1 && refsRemoved.size() == 1 &&
+      refsAdded[0].first == refsRemoved[0].first) {
+    tickAfter = refsAdded[0].second;
   }
-  std::size_t changedNotes = 0;
-  std::size_t missingNotes = 0;
-  for (std::size_t i = 0; i < noteIds.size(); ++i) {
-    bool found = false;
-    std::int32_t after = 0;
-    for (const auto& e : seq_.tracks[static_cast<std::size_t>(noteIds[i].first)].events) {
-      if (e.offset != noteIds[i].second) continue;
-      found = true;
-      after = e.tick;
-      break;
-    }
-    if (!found) {
-      ++missingNotes;
-    } else if (after != noteTicksBefore[i]) {
-      ++changedNotes;
-    }
-  }
+  const std::size_t changedNotes = refsRemoved.size();
+  const std::size_t addedNotes = refsAdded.size();
+  const std::size_t missingNotes = 0;
 
   const bool movedLater = tickAfter > plan.tickBefore;
   const bool directionKept = plan.delta != 0 && (movedLater == (plan.delta > 0));
   std::snprintf(line, sizeof(line),
-                "note drag: asked %d ticks; model tick %d -> %d (%s), commits=%d, changed notes=%zu",
+                "note drag: asked %d ticks; model tick %d -> %d (%s), commits=%d, changed=%zu added=%zu",
                 plan.delta, plan.tickBefore, tickAfter, movedLater ? "later" : "earlier", committed,
-                changedNotes);
+                changedNotes, addedNotes);
   out.push_back(line);
   out.push_back(std::string("note drag: ") +
                 (committed == 1 && directionKept ? "PASS" : "FAIL") +
                 ": the drag reached the shell, moved the note in the direction pushed, and the model followed");
   out.push_back(std::string("note drag: ") +
-                (changedNotes == 1 && missingNotes == 0 ? "PASS" : "FAIL") +
+                (changedNotes == 1 && addedNotes == 1 && missingNotes == 0 ? "PASS" : "FAIL") +
                 ": exactly the dragged note changed - every other note kept its tick");
 
   std::string afterWhere;

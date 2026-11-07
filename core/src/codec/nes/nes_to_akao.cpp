@@ -153,7 +153,7 @@ int emitTieSpan(std::vector<Event>& out, std::int32_t tick, int ticks, NesTarget
 // Emit a span of `ticks` as one note (or rest) plus as many ties as the delta table needs. Returns
 // the number of tie bytes emitted and adds whatever could not be expressed to `tally`.
 int emitSpan(std::vector<Event>& out, std::int32_t tick, int ticks, int pitchClass, int key,
-             bool isRest, NesTargetTally& tally) {
+             bool isRest, std::uint32_t sourceBinding, NesTargetTally& tally) {
   int remaining = ticks;
   int ties = 0;
   bool first = true;
@@ -181,6 +181,7 @@ int emitSpan(std::vector<Event>& out, std::int32_t tick, int ticks, int pitchCla
       event.mnemonic = "Note";
       event.key = key;
       event.duration = used;
+      event.target = sourceBinding;  // the landed model event, for the note tools' binding
       ++tally.notes;
     } else {
       event.opcode = static_cast<std::uint8_t>(kTieBase + index);
@@ -455,7 +456,9 @@ NesTargetSong nesToAkao(const akseq::codec::akao::Sequence& nesSequence,
       }
     }
 
-    for (const Event& event : source.events) {
+    for (std::size_t sourceIndex = 0; sourceIndex < source.events.size(); ++sourceIndex) {
+      const Event& event = source.events[sourceIndex];
+      const std::uint32_t sourceBinding = static_cast<std::uint32_t>(sourceIndex) + 1;
       const std::string mnemonic = event.mnemonic != nullptr ? event.mnemonic : "";
       if (event.category == Category::Note) {
         const int span = event.deltaTime != 0 ? event.deltaTime : event.duration;
@@ -481,7 +484,7 @@ NesTargetSong nesToAkao(const akseq::codec::akao::Sequence& nesSequence,
               ++tally.transposedNotes;
             }
           }
-          emitSpan(track.events, tick, span, kickKey % 12, kickKey, false, tally);
+          emitSpan(track.events, tick, span, kickKey % 12, kickKey, false, sourceBinding, tally);
           if (currentOctave != kickKey / 12) {
             track.events.insert(track.events.end() - 1,
                                 controlEvent(kOpOctave, "Octave", tick, kickKey / 12, 1,
@@ -629,7 +632,7 @@ NesTargetSong nesToAkao(const akseq::codec::akao::Sequence& nesSequence,
             track.events.push_back(controlEvent(kOpVibratoDepth, "VibratoDepth", tick, 10, 1, 10u));
           }
         }
-        emitSpan(track.events, tick, span, pitchClass, key, false, tally);
+        emitSpan(track.events, tick, span, pitchClass, key, false, sourceBinding, tally);
         // A NOTE RESTARTS THE SLIDE ACCUMULATOR. `0xA4`'s operand is a DELTA (see the PitchSlide case),
         // and the driver's pitch offset is cleared at a note-on, so the first slide on a new note is
         // measured from the note's own pitch.
@@ -641,7 +644,7 @@ NesTargetSong nesToAkao(const akseq::codec::akao::Sequence& nesSequence,
 
       if (event.category == Category::Rest) {
         const int span = event.deltaTime != 0 ? event.deltaTime : event.duration;
-        emitSpan(track.events, tick, span, 0, -1, true, tally);
+        emitSpan(track.events, tick, span, 0, -1, true, sourceBinding, tally);
         tick += span;
         needNoteAttack = true;
         continue;

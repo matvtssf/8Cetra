@@ -48,6 +48,9 @@ struct Build {
     int octave = -1;
     int program = -1;          // the mapped value the last 0xA1 carried
     int lastNoteKey = -1;      // the previous landed note's key (the slur law's comparison)
+    // The landed model event this converted note came from, 1-based (0 = none). The player timeline is a
+    // re-timed conversion, so the note tools bind through this field (docs/158 §158.8).
+    std::uint32_t sourceBinding = 0;
 
     void pushRaw(std::uint8_t opcode, Category cat, const char* mnemonic,
                  std::initializer_list<std::uint8_t> raw) {
@@ -94,6 +97,7 @@ struct Build {
             e.deltaTime = ticks;
             e.duration = std::max(ticks - 2, 0);
             e.key = key;
+            if (part == 0) e.target = sourceBinding;
             pushEvent(e);
             used += ticks;
         }
@@ -243,7 +247,9 @@ SuzukiTargetSong suzukiToAkao(const Sequence& landed, const SuzukiTargetOptions&
             }
         }
 
-        for (const Event& e : landed.tracks[t].events) {
+        for (std::size_t sourceIndex = 0; sourceIndex < landed.tracks[t].events.size(); ++sourceIndex) {
+            const Event& e = landed.tracks[t].events[sourceIndex];
+            build.sourceBinding = static_cast<std::uint32_t>(sourceIndex) + 1;
             switch (e.category) {
                 case Category::Note: {
                     // THE GATE TIME the driver sounds (its main loop, $0EB9-$0ED1): the DD
