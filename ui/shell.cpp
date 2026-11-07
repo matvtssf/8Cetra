@@ -12176,6 +12176,10 @@ bool MainWindow::previewSpcBytesCore(std::vector<std::uint8_t> bytes, unsigned s
       snes::SuzukiTargetOptions bridge;
       bridge.programMap = &maps.programMap;
       bridge.kitRow = &maps.kitRow;
+      bridge.kitKey = &maps.kitKey;
+      bridge.kitVolume = &maps.kitVolume;
+      bridge.kitPan = &maps.kitPan;
+      bridge.programVolume = &maps.programVolume;
       bridge.loopStartTick = song.loopsForever ? song.loopTick : -1;
       bridge.loopEndTick = song.loopsForever ? song.loopEndTick : -1;
       bridge.headTempoPeriod = snes::suzukiTempoPeriodFor(0x81);
@@ -18015,8 +18019,16 @@ bool MainWindow::openSuzukiSpc(std::vector<std::uint8_t>& bytes, QString* error,
   snes::SuzukiTargetOptions bridge;
   snesSuzukiProgramMap_ = std::move(bankMaps.programMap);
   snesSuzukiKitMap_ = std::move(bankMaps.kitRow);
+  snesSuzukiKitKey_ = std::move(bankMaps.kitKey);
+  snesSuzukiKitVolume_ = std::move(bankMaps.kitVolume);
+  snesSuzukiKitPan_ = std::move(bankMaps.kitPan);
+  snesSuzukiProgramVolume_ = std::move(bankMaps.programVolume);
   bridge.programMap = &snesSuzukiProgramMap_;
   bridge.kitRow = &snesSuzukiKitMap_;
+  bridge.kitKey = &snesSuzukiKitKey_;
+  bridge.kitVolume = &snesSuzukiKitVolume_;
+  bridge.kitPan = &snesSuzukiKitPan_;
+  bridge.programVolume = &snesSuzukiProgramVolume_;
   bridge.loopStartTick = song.loopsForever ? song.loopTick : -1;
   bridge.loopEndTick = song.loopsForever ? song.loopEndTick : -1;
   // The head tempo: the driver starts at spcTempo 0x81 (VGMTrans resetVars), overridden by the

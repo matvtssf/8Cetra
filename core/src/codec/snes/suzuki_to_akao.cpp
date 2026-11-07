@@ -9,7 +9,8 @@
 #include "akseq/codec/snes/suzuki_to_akao.h"
 
 #include "akseq/chip/psx_reverb.h"  // psxReverbFromEchoDelay: the export-side preset law
-#include "akseq/codec/snes/akao_snes_v1.h"          // kBpmPerPeriod
+#include "akseq/codec/snes/akao_snes_v1.h"           // kBpmPerPeriod
+#include "akseq/codec/snes/akao_snes_v3_convert.h"   // kFf5*RateToFf7: the S-DSP->SPU field laws
 #include "akseq/codec/snes/akao_snes_v4_convert.h"  // ff6SplitNoteLength / ff6Ff7NoteOpcode
 
 #include <algorithm>
@@ -46,8 +47,7 @@ struct Build {
     std::int32_t tick = 0;
     int octave = -1;
     int program = -1;          // the mapped value the last 0xA1 carried
-    int melodicProgram = -1;   // to restore after a percussion run
-    bool lastWasPercussion = false;
+    int lastNoteKey = -1;      // the previous landed note's key (the slur law's comparison)
 
     void pushRaw(std::uint8_t opcode, Category cat, const char* mnemonic,
                  std::initializer_list<std::uint8_t> raw) {
@@ -210,6 +210,8 @@ SuzukiTargetSong suzukiToAkao(const Sequence& landed, const SuzukiTargetOptions&
     std::size_t loopMarkers = 0;
     std::size_t kitMisses = 0;
     std::size_t tempoInvalid = 0;
+    std::size_t slurTies = 0;
+    std::size_t echoCfg = 0;
 
     for (std::size_t t = 0; t < landed.tracks.size(); ++t) {
         Build build;
@@ -217,6 +219,15 @@ SuzukiTargetSong suzukiToAkao(const Sequence& landed, const SuzukiTargetOptions&
         std::size_t trackDrums = 0;
         std::size_t trackKitMisses = 0;
         int spcVolume = 100;
+        // The driver's per-track state the bridge now carries because the target's own events
+        // have to be COMPUTED from it (each law measured in the driver's handlers, docs/134
+        // follow-up): the instrument-table volume the program change loads, the DD duration
+        // rate the gate time scales by, the slur mode, and the pan-LFO operands for restart.
+        int instVolume = -1;
+        int durationRate = 0;   // $DD: 0 = the full length sounds (the driver's own reading)
+        bool slur = false;
+        int panLfoRate = 0;
+        int panLfoDepth = 0;
 
         if (t == 0) {
             // The recognition prologue the AKAO readers look for (the v4 converter's rule).
@@ -233,36 +244,76 @@ SuzukiTargetSong suzukiToAkao(const Sequence& landed, const SuzukiTargetOptions&
         for (const Event& e : landed.tracks[t].events) {
             switch (e.category) {
                 case Category::Note: {
+                    // THE GATE TIME the driver sounds (its main loop, $0EB9-$0ED1): the DD
+                    // duration rate scales the span — rate 0 means the FULL length (no gate
+                    // cut), 15 sounds span-1, and 1..14 sound span*rate/16 + 1.
+                    const auto gateSounded = [&](std::int32_t duration) -> std::int32_t {
+                        if (durationRate <= 0) return duration;
+                        if (durationRate >= 15) return std::max<std::int32_t>(1, duration - 1);
+                        return std::max<std::int32_t>(1, duration * durationRate / 16 + 1);
+                    };
                     if (e.mnemonic != nullptr && std::string_view(e.mnemonic) == "Percussion") {
-                        // key = 60 + noteIndex (the decode's KEY_BIAS law) -> the kit row.
+                        // key = 60 + noteIndex (the decode's KEY_BIAS law) -> the kit entry.
                         const int noteIndex = e.key - 60;
-                        const std::int32_t row =
-                            options.kitRow != nullptr && noteIndex >= 0 &&
-                                    noteIndex < static_cast<int>(options.kitRow->size())
-                                ? (*options.kitRow)[static_cast<std::size_t>(noteIndex)]
-                                : -1;
+                        const auto kitAt = [&](const std::vector<std::int32_t>* map) -> int {
+                            return map != nullptr && noteIndex >= 0 &&
+                                           noteIndex < static_cast<int>(map->size())
+                                       ? (*map)[static_cast<std::size_t>(noteIndex)]
+                                       : -1;
+                        };
+                        const std::int32_t row = kitAt(options.kitRow);
                         if (row >= 0 && row <= 0x7f) {
                             if (build.program != row) {
                                 build.pushRaw(0xA1, Category::Control, "ProgramChange",
                                               {static_cast<std::uint8_t>(row)});
                                 build.program = row;
                             }
-                            build.lastWasPercussion = true;
+                            // THE KIT ENTRY'S OWN VOLUME: the driver's percussion handler
+                            // loads it with the hit exactly as $DE loads an instrument's.
+                            const int kitVolume = kitAt(options.kitVolume);
+                            if (kitVolume >= 0) {
+                                build.pushRaw(0xA8, Category::Control, "Expression",
+                                              {static_cast<std::uint8_t>(
+                                                  std::clamp(kitVolume, 0, 0x7f))});
+                            }
+                            // THE KIT ENTRY'S PAN (already >>1 into model units): the driver
+                            // writes it over the track's pan and it STAYS until the next pan
+                            // event — the model's 0xAA is the same sticky write.
+                            const int kitPan = kitAt(options.kitPan);
+                            if (kitPan >= 0) {
+                                build.pushRaw(0xAA, Category::Control, "Pan",
+                                              {static_cast<std::uint8_t>(kitPan & 0x7f)});
+                            }
+                            // THE PITCH KEY the entry carries (measured: SD3's kits sound at
+                            // key $45 regardless of noteIndex); the 60+noteIndex fallback is
+                            // the pre-measurement behaviour.
+                            const int kitKey = kitAt(options.kitKey);
+                            const int drumKey = kitKey >= 0 ? kitKey : e.key;
                             ++trackDrums;
+                            build.pushNote(drumKey, e.deltaTime, gateSounded(e.duration),
+                                           &gateGaps);
                         } else {
                             ++trackKitMisses;  // counted once per note, reported once per song
+                            build.pushNote(e.key, e.deltaTime, gateSounded(e.duration),
+                                           &gateGaps);
                         }
-                        build.pushNote(e.key, e.deltaTime, e.duration, &gateGaps);
                     } else {
-                        if (build.lastWasPercussion && build.melodicProgram >= 0 &&
-                            build.program != build.melodicProgram) {
-                            build.pushRaw(0xA1, Category::Control, "ProgramChange",
-                                          {static_cast<std::uint8_t>(build.melodicProgram & 0x7f)});
-                            build.program = build.melodicProgram;
+                        // NO MELODIC PROGRAM RESTORE: the driver's percussion hit leaves the
+                        // kit entry's program loaded (the same variable $DE writes), and a
+                        // song that wants the old sound back writes its own $DE.
+                        if (slur && e.key == build.lastNoteKey) {
+                            // THE SLUR LAW: notes under $F8 do not re-attack. The model has
+                            // no legato, so a slur note at the PREVIOUS key becomes a tie
+                            // (the envelope keeps running — exactly the driver's effect); a
+                            // slur note at a new key still re-attacks, counted.
+                            build.pushTie(e.deltaTime);
+                            ++slurTies;
+                        } else {
+                            build.pushNote(e.key, e.deltaTime, gateSounded(e.duration),
+                                           &gateGaps);
                         }
-                        build.lastWasPercussion = false;
-                        build.pushNote(e.key, e.deltaTime, e.duration, &gateGaps);
                     }
+                    build.lastNoteKey = e.key;
                     break;
                 }
                 case Category::Tie:
@@ -342,8 +393,23 @@ SuzukiTargetSong suzukiToAkao(const Sequence& landed, const SuzukiTargetOptions&
                                     build.pushRaw(0xA1, Category::Control, "ProgramChange",
                                                   {program});
                                     build.program = program;
-                                    build.melodicProgram = program;
                                 }
+                                // THE INSTRUMENT'S OWN VOLUME, as the model's expression: the
+                                // driver's $DE handler loads the volume-table byte with the
+                                // program and its DSP write multiplies instrument * track
+                                // volume — the model's volume*expression product is the same
+                                // shape, so the two-volume law survives intact.
+                                int volume = 0x7f;
+                                if (options.programVolume != nullptr &&
+                                    static_cast<std::size_t>(e.raw[0]) <
+                                        options.programVolume->size() &&
+                                    (*options.programVolume)[e.raw[0]] >= 0) {
+                                    volume = std::clamp(
+                                        (*options.programVolume)[e.raw[0]], 0, 0x7f);
+                                }
+                                instVolume = volume;
+                                build.pushRaw(0xA8, Category::Control, "Expression",
+                                              {static_cast<std::uint8_t>(volume)});
                             } else if (mapped > 0x7f) {
                                 result.tally.push_back(
                                     "a bank with more than 128 melodic rows cannot be addressed "
@@ -355,45 +421,111 @@ SuzukiTargetSong suzukiToAkao(const Sequence& landed, const SuzukiTargetOptions&
                             }
                             break;
                         }
-                        case 0xe0:  // SD3 volume (the SMR unknown-class E0 is Category::Unknown)
-                        case 0xe2:  // volume
+                        case 0xd8:
+                            // MEASURED (SMRPG $11C2 / SD3 $11BB): reload the CURRENT program's
+                            // ADSR from the tables — exactly the model's 0xB3 Reset ADSR.
+                            build.pushRaw(0xB3, Category::Control, "AdsrReset", {});
+                            break;
+                        case 0xd9:  // MEASURED: the operand is the S-DSP attack-rate nibble
+                            build.pushRaw(0xAD, Category::Control, "AdsrAttack",
+                                          {kFf5AttackRateToFf7Exp[static_cast<std::size_t>(
+                                              e.raw[0] & 0x0f)]});
+                            break;
+                        case 0xda:  // MEASURED: the S-DSP decay-rate nibble (bits 6-4 of ADSR1)
+                            build.pushRaw(0xAE, Category::Control, "AdsrDecay",
+                                          {kFf5DecayRateToFf7[static_cast<std::size_t>(
+                                              (e.raw[0] >> 4) & 0x07)]});
+                            break;
+                        case 0xdb:  // MEASURED: the S-DSP sustain level (ADSR2 top 3 bits)
+                        case 0xe0:  // SMR "SustainLevel" lands with the same shape (its handler
+                                    // ORs the operand into ADSR2 under mask $E0); SD3's $E0 is
+                                    // "Volume" and takes the volume path below
+                        {
+                            const bool isSl =
+                                e.opcode == 0xdb ||
+                                (e.mnemonic != nullptr &&
+                                 std::string_view(e.mnemonic) == "SustainLevel");
+                            if (isSl) {
+                                const std::uint8_t sl = (e.raw[0] >> 5) & 0x07;
+                                build.pushRaw(0xAF, Category::Control, "AdsrSustainLevel",
+                                              {static_cast<std::uint8_t>(sl * 2 + 1)});
+                            } else {
+                                spcVolume = e.raw[0] & 0x7f;
+                                build.pushRaw(0xA3, Category::Control, "Volume",
+                                              {static_cast<std::uint8_t>(spcVolume)});
+                            }
+                            break;
+                        }
+                        case 0xdc:  // MEASURED: the S-DSP sustain rate (ADSR2 low 5 bits)
+                            build.pushRaw(0xB1, Category::Control, "AdsrSustainRate",
+                                          {kFf5SustainRateToFf7[static_cast<std::size_t>(
+                                              e.raw[0] & 0x1f)]});
+                            break;
+                        case 0xe2:  // volume: the driver's track volume, 0..127 — the old /2
+                                    // halved every track for no measured reason
                             spcVolume = e.raw[0] & 0x7f;
                             build.pushRaw(0xA3, Category::Control, "Volume",
-                                          {static_cast<std::uint8_t>((spcVolume / 2) & 0x7f)});
+                                          {static_cast<std::uint8_t>(spcVolume)});
                             break;
                         case 0xe3:  // volume relative
                             spcVolume = (spcVolume + static_cast<std::int8_t>(e.raw[0])) & 0x7f;
                             build.pushRaw(0xA3, Category::Control, "Volume",
-                                          {static_cast<std::uint8_t>((spcVolume / 2) & 0x7f)});
+                                          {static_cast<std::uint8_t>(spcVolume)});
                             break;
-                        case 0xe4:  // volume fade -> the model's expression fade, counted
+                        case 0xe4: {
+                            // MEASURED ($12C0): a linear track-volume fade to raw[1] over
+                            // raw[0] ticks. The model's 0xA9 fades the EXPRESSION, so the
+                            // target is pre-multiplied by the instrument volume in force —
+                            // under the volume*expression product that lands the identical
+                            // audible curve, and the next program change restores the plain
+                            // instrument volume.
+                            const int target =
+                                std::clamp(e.raw[1] & 0x7f, 0, 0x7f) *
+                                (instVolume >= 0 ? instVolume : 0x7f) / 0x7f;
                             build.pushRaw(0xA9, Category::Control, "ExpressionFade",
-                                          {e.raw[0],
-                                           static_cast<std::uint8_t>((e.raw[1] / 2) & 0x7f)});
-                            result.tally.push_back(
-                                "a volume fade rides the expression cell (the model's volume has "
-                                "no fade)");
+                                          {e.raw[0], static_cast<std::uint8_t>(target)});
+                            spcVolume = e.raw[1] & 0x7f;
                             break;
-                        case 0xe7:  // pan: the driver's own 0..127 balance lands directly
+                        }
+                        case 0xe7:
+                            // MEASURED ($153A): a full 0..255 byte, $80 = center, the
+                            // attenuated side linear in pan/128 — the model's 0..127 pan with
+                            // 64 = center is exactly pan >> 1. The old `& 0x7f` mapped the
+                            // CENTER to hard left.
                             build.pushRaw(0xAA, Category::Control, "Pan",
+                                          {static_cast<std::uint8_t>((e.raw[0] >> 1) & 0x7f)});
+                            break;
+                        case 0xe8:  // pan fade: the model's own fade, target converted
+                            build.pushRaw(0xAB, Category::Control, "PanFade",
+                                          {e.raw[0],
+                                           static_cast<std::uint8_t>((e.raw[1] >> 1) & 0x7f)});
+                            break;
+                        case 0xe9:
+                            // MEASURED (SD3 $13AB): depth, rate — the model's 0xBC carries rate
+                            // and shape, the depth lives in 0xBD.
+                            panLfoDepth = e.raw[0];
+                            panLfoRate = e.raw[1];
+                            build.pushRaw(0xBC, Category::Control, "PanLfo", {e.raw[1], 0});
+                            build.pushRaw(0xBD, Category::Control, "PanLfoDepth",
                                           {static_cast<std::uint8_t>(e.raw[0] & 0x7f)});
                             break;
-                        case 0xe8:  // pan fade: stepped to the target pan, counted
-                            build.pushRaw(0xAB, Category::Control, "PanFade",
-                                          {e.raw[0], static_cast<std::uint8_t>(e.raw[1] & 0x7f)});
-                            result.tally.push_back("a pan fade is approximated by its target pan");
+                        case 0xea: {  // MEASURED (SD3 $13D1): restart the pan LFO
+                            build.pushRaw(0xBC, Category::Control, "PanLfo",
+                                          {static_cast<std::uint8_t>(panLfoRate & 0x7f), 0});
+                            build.pushRaw(0xBD, Category::Control, "PanLfoDepth",
+                                          {static_cast<std::uint8_t>(panLfoDepth & 0x7f)});
                             break;
-                        case 0xf0:  // vibrato on (depth, rate)
-                        case 0xf1:  // vibrato on with delay (depth, rate, delay)
+                        }
+                        case 0xeb:  // pan LFO off (SD3; SMR's EB is an octave-up, folded)
+                            build.pushRaw(0xBE, Category::Control, "PanLfoOff", {});
+                            break;
+                        case 0xf0:  // vibrato on (depth, rate) — MEASURED operand order
+                        case 0xf1:  // vibrato on with delay (depth, rate, delay-in-ticks)
                             build.pushRaw(0xB4, Category::Control, "Vibrato",
-                                          {9, e.raw[1], 0});
+                                          {e.opcode == 0xf1 ? e.raw[2] : std::uint8_t{0},
+                                           e.raw[1], 0});
                             build.pushRaw(0xB5, Category::Control, "VibratoDepth",
                                           {static_cast<std::uint8_t>(e.raw[0] & 0x7f)});
-                            if (e.opcode == 0xf1) {
-                                result.tally.push_back(
-                                    "a vibrato delay operand is dropped (the model's 0xB4 starts "
-                                    "the LFO at the event's tick)");
-                            }
                             result.tally.push_back(
                                 "vibrato rate/depth carried by identity; the Suzuki driver's LFO "
                                 "law is not yet measured (docs/134 §6)");
@@ -402,19 +534,34 @@ SuzukiTargetSong suzukiToAkao(const Sequence& landed, const SuzukiTargetOptions&
                             build.pushRaw(0xB6, Category::Control, "VibratoOff", {});
                             break;
                         case 0xf4:  // tremolo on (depth, rate)
-                        case 0xf5:  // tremolo on with delay (depth, rate, delay)
+                        case 0xf5:  // tremolo on with delay (depth, rate, delay-in-ticks)
                             build.pushRaw(0xB8, Category::Control, "Tremolo",
-                                          {9, e.raw[1], 0});
+                                          {e.opcode == 0xf5 ? e.raw[2] : std::uint8_t{0},
+                                           e.raw[1], 0});
                             build.pushRaw(0xB9, Category::Control, "TremoloDepth",
                                           {static_cast<std::uint8_t>(e.raw[0] & 0x7f)});
-                            if (e.opcode == 0xf5) {
-                                result.tally.push_back(
-                                    "a tremolo delay operand is dropped (the model's 0xB8 starts "
-                                    "the LFO at the event's tick)");
-                            }
                             break;
                         case 0xf7:  // tremolo off
                             build.pushRaw(0xBA, Category::Control, "TremoloOff", {});
+                            break;
+                        case 0xf8:  // slur on: subsequent notes do not re-attack
+                            slur = true;
+                            break;
+                        case 0xf9:  // slur off
+                            slur = false;
+                            break;
+                        case 0xdd:  // MEASURED ($0EB9): the gate-time rate — 0 = full length
+                            durationRate = e.raw[0];
+                            break;
+                        case 0xfc:  // SMR EchoConfig (MEASURED $14F0): EDL, EFB, EVOL source —
+                                    // the song reconfigures the S-DSP echo mid-stream
+                            echo.present = true;
+                            echo.delay = e.raw[0] & 0x0f;
+                            echo.feedback = e.raw[1] & 0x7f;
+                            echo.volume =
+                                static_cast<std::uint8_t>(std::clamp<int>(e.raw[2], 0, 0x7f));
+                            echoTouched = true;
+                            ++echoCfg;
                             break;
                         case 0xfa:  // echo on: enable the snapshot's captured state
                             echo.present = true;
@@ -572,6 +719,18 @@ SuzukiTargetSong suzukiToAkao(const Sequence& landed, const SuzukiTargetOptions&
         result.tally.push_back(
             std::to_string(kitMisses) +
             " percussion note(s) had no kit row and kept the previous program");
+    }
+    if (slurTies > 0) {
+        result.tally.push_back(
+            std::to_string(slurTies) +
+            " slur note(s) at the previous key landed as ties (the driver's legato); slur notes "
+            "at a new key still re-attack");
+    }
+    if (echoCfg > 0) {
+        result.tally.push_back(
+            std::to_string(echoCfg) +
+            " $FC echo configuration(s) (EDL, EFB, EVOL source) applied to the song's echo "
+            "state; the driver scales the volume operand by a global this bridge reads as 1");
     }
     result.tally.push_back("bridge: " + std::to_string(drumsEmitted) +
                            " percussion note(s) mapped to kit rows; " +

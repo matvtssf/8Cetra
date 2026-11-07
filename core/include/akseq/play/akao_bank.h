@@ -1000,6 +1000,21 @@ struct NinSpcBankMaps {
 struct SuzukiBankMaps {
   std::vector<std::int32_t> programMap;  // program -> articulation (-1 = none)
   std::vector<std::int32_t> kitRow;      // kit note index -> articulation (-1 = none)
+  // THE MEASURED PERCUSSION STATE (docs/134 follow-up, 2026-11-07). The driver's runtime kit
+  // entry is FOUR bytes [program, key, volume, pan] in zero page (SD3 base $75, SMRPG $6A),
+  // and its percussion handler applies EVERY field per hit: the program (with the full
+  // instrument-table reload), the pitch key the drum sounds at, the volume, and the pan
+  // (0..255, $80 = center) which REPLACES the track's pan until the next pan event. A kit
+  // entry therefore REUSES the program's own melodic row (kitRow -> programMap[program]; no
+  // duplicated sample rows) and carries its state here for the bridge:
+  std::vector<std::int32_t> kitKey;      // note index -> the pitch key the drum sounds at
+  std::vector<std::int32_t> kitVolume;   // note index -> the entry's volume byte
+  std::vector<std::int32_t> kitPan;      // note index -> entry pan >> 1 (model 0..127, 64 center)
+  // The volume-table byte the driver loads with every program change (its $DE handler fetches
+  // volume/ADSR/tuning for the new program; the volume multiplies the track's volume in the
+  // DSP write). The bridge carries it as the model's expression so the two-volume product law
+  // survives intact.
+  std::vector<std::int32_t> programVolume;  // program -> volume-table byte (-1 = unknown)
 };
 
 // The same builder, handing back the true row maps.

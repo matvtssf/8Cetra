@@ -28,9 +28,19 @@ struct SuzukiTargetOptions {
     // `SuzukiBankMaps::programMap` (the rows the bank ACTUALLY appended, not the decode's
     // assumption); the bridge emits `0xA1` with the mapped value directly.
     const std::vector<std::int32_t>* programMap = nullptr;
+    // PROGRAM -> the volume-table byte the driver loads with it (`SuzukiBankMaps::
+    // programVolume`). Emitted as the model's expression (`0xA8`) beside each program change,
+    // because the driver's DSP volume is instrumentVolume * trackVolume (measured in its
+    // $153A apply routine) and the model's volume*expression product is the same shape.
+    const std::vector<std::int32_t>* programVolume = nullptr;
     // KIT NOTE INDEX (0..127) -> articulation row (-1 = none), from `SuzukiBankMaps::kitRow`.
-    // A percussion note (key 60 + noteIndex) emits `0xA1 {row}` before the note.
+    // A percussion note emits `0xA1 {row}` before the note.
     const std::vector<std::int32_t>* kitRow = nullptr;
+    // KIT NOTE INDEX -> the pitch key / volume / pan (already >>1 into model units) the
+    // driver's percussion handler applies per hit (`SuzukiBankMaps::kitKey/kitVolume/kitPan`).
+    const std::vector<std::int32_t>* kitKey = nullptr;
+    const std::vector<std::int32_t>* kitVolume = nullptr;
+    const std::vector<std::int32_t>* kitPan = nullptr;
     // The D7 infinite loop, in the landed model's ticks (-1 = the song does not loop). The
     // bridge emits the AKAO `0xC8`/`0xC9` pair from these; the landed model deliberately
     // carries no synthetic loop events (the source bytes stay clean).

@@ -318,19 +318,26 @@ constexpr std::array<std::uint8_t, 13> kNoteDurTable = {
     return version == SuzukiVersion::Sd3 && (op == 0xd2 || op == 0xd3);
 }
 
-// The track-stopping bytes: the two SFX jumps, SD3's two SFX calls, the SMR unknown3 at $FC,
-// and $E1 (absent from VGMTrans's EventMap -> default case -> bContinue = false).
+// The track-stopping bytes: the two SFX jumps, SD3's two SFX calls. ($E1 on SD3 is the
+// UNMAPPED byte VGMTrans stops on; on SMRPG its handler IS the octave-up handler — the
+// driver's own dispatch table at $173F sends $E1 to the same code as $C4 — so SMRPG's $E1
+// is an octave-up, not a stop. SMRPG's $FC is the echo-configuration command, decoded as a
+// named event below; only SD3's $FC/$FD call-SFX pair stops the walk.)
 [[nodiscard]] bool isStopOp(std::uint8_t op, SuzukiVersion version) {
-    if (op == 0xcd || op == 0xce || op == 0xe1) return true;
-    if (version == SuzukiVersion::Sd3 && (op == 0xfc || op == 0xfd)) return true;
-    return version == SuzukiVersion::Smr && op == 0xfc;
+    if (op == 0xcd || op == 0xce) return true;
+    if (op == 0xe1 && version != SuzukiVersion::Smr) return true;
+    return version == SuzukiVersion::Sd3 && (op == 0xfc || op == 0xfd);
 }
 
 [[nodiscard]] bool isOctaveUpOp(std::uint8_t op, SuzukiVersion version) {
     if (op == 0xc4) return true;
     switch (version) {
         case SuzukiVersion::Sd3: return op == 0xf6 || op == 0xfe || op == 0xff;
-        case SuzukiVersion::Smr: return op == 0xfd || op == 0xff;
+        case SuzukiVersion::Smr:
+            // MEASURED against the driver's handler table ($173F in the SMRPG image): $E1,
+            // $EA and $EB share the octave-up handler with $C4 — VGMTrans's "unmapped" /
+            // "pan LFO restart" / "pan LFO off" readings for this version are wrong.
+            return op == 0xe1 || op == 0xea || op == 0xeb || op == 0xfd || op == 0xff;
         case SuzukiVersion::Bahamut: return op == 0xfc || op == 0xfd;
         case SuzukiVersion::Unknown: break;
     }
@@ -729,7 +736,12 @@ struct TrackWalk {
             case 0xe0:
                 if (version == SuzukiVersion::Sd3) {
                     push(opAt, op, Category::Control, "Volume", {o[0]}, 0, -1, 0);
-                } else {  // BL/SMR: EVENT_UNKNOWN1 (loadEventMap:154-156)
+                } else if (version == SuzukiVersion::Smr) {
+                    // MEASURED (SMRPG handler $128C): the operand is ORed into the track ADSR2
+                    // under mask $E0 — the sustain LEVEL (top 3 bits), with the sustain rate
+                    // cleared. VGMTrans's "unknown1" reading drops a real envelope command.
+                    push(opAt, op, Category::Control, "SustainLevel", {o[0]}, 0, -1, 0);
+                } else {
                     push(opAt, op, Category::Unknown, "Unknown", {o[0]}, 0, -1, 0);
                 }
                 break;
@@ -797,8 +809,14 @@ struct TrackWalk {
             case 0xf5:
                 push(opAt, op, Category::Control, "TremoloOnDelay", {o[0], o[1], o[2]}, 0, -1, 0);
                 break;
-            case 0xf6:  // non-SD3: EVENT_UNKNOWN1 (SD3's octave-up duplicate was handled above)
-                push(opAt, op, Category::Unknown, "Unknown", {o[0]}, 0, -1, 0);
+            case 0xf6:  // SMR: MEASURED (main loop $0E15) — the operand arms a slide from the
+                        // PREVIOUS key to the next note's key (the portamento trigger the note
+                        // path consumes); SD3's octave-up duplicate was handled above.
+                if (version == SuzukiVersion::Smr) {
+                    push(opAt, op, Category::Control, "SlidePrev", {o[0]}, 0, -1, 0);
+                } else {
+                    push(opAt, op, Category::Unknown, "Unknown", {o[0]}, 0, -1, 0);
+                }
                 break;
             case 0xf7:
                 push(opAt, op, Category::Control, "TremoloOff", {}, 0, -1, 0);
@@ -815,12 +833,33 @@ struct TrackWalk {
             case 0xfb:
                 push(opAt, op, Category::Control, "EchoOff", {}, 0, -1, 0);
                 break;
-            case 0xfc:  // BL only reaches here (SD3/SMR FC are stops; handled above)
-            case 0xfd:  // non-SD3
+            case 0xfc: {
+                // MEASURED (SMRPG handler $14F0 -> $15CE/$169C): the three operands configure
+                // the S-DSP echo — EDL, EFB, and the EVOL source (scaled by a global, $36, in
+                // the driver). NOT a track stop: the five SMRPG tracks that hit it today were
+                // truncated by the old reading. SD3's call-SFX pair stopped above; BL's
+                // octave-up duplicate hit the guard.
+                if (version == SuzukiVersion::Smr) {
+                    push(opAt, op, Category::Control, "EchoConfig", {o[0], o[1], o[2]}, 0, -1, 0);
+                } else {
+                    push(opAt, op, Category::Control, "OctaveUp", {}, 0, -1, 0);
+                    ++st.octave;
+                }
+                break;
+            }
+            case 0xfd:  // non-SD3 (SMR's and BL's octave-up dups hit the guard)
                 push(opAt, op, Category::Control, "OctaveUp", {}, 0, -1, 0);
                 ++st.octave;
                 break;
-            case 0xfe:  // non-SD3: EVENT_UNKNOWN0 (SD3's and SMR's octave-up dups hit the guard)
+            case 0xfe:  // SMR: MEASURED (handler $1174): jump back to the loop start — a
+                        // loop-repeat marker inside a D4..D5 body. SD3's octave-up dup hit
+                        // the guard; BL/unknown land named.
+                if (version == SuzukiVersion::Smr) {
+                    push(opAt, op, Category::Loop, "LoopRepeat", {}, 0, -1, 0);
+                } else {
+                    push(opAt, op, Category::Unknown, "Unknown", {}, 0, -1, 0);
+                }
+                break;
             case 0xff:
                 push(opAt, op, Category::Unknown, "Unknown", {}, 0, -1, 0);
                 break;
@@ -937,6 +976,49 @@ base::Result<SuzukiSong> decodeSuzukiSpc(std::span<const std::uint8_t> spc,
         return refuse(base::Code::CorruptHeader,
                       "the Suzuki 8-track pointer table at $" + std::to_string(ptrAt) +
                           " runs past ARAM");
+    }
+
+    // ---- THE RUNTIME KIT: THE ZERO-PAGE TABLE THE DRIVER ACTUALLY READS -----------------------------
+    //
+    // The header kit block is only the LOAD-TIME source: the song-load routine (SD3's at $0482)
+    // copies it into a zero-page table — base $75 on SD3, $6A on SMRPG, FOUR bytes per entry
+    // [program, key, volume, pan] indexed by note noteIndex — and the percussion handler
+    // (SD3 $0FA9, SMRPG $0FE9) reads THAT table per hit, applying every field. The header
+    // parse above stands for the pointer-table walk and the diagnostic; the kit the driver
+    // sounds is the snapshot's captured zero page. That is where SD3's drums live: every SD3
+    // header kit is $FF-terminated and empty, while 58/79 snapshots carry live zero-page kits
+    // (measured 2026-11-07). A snapshot captured before its kit was loaded (or a synthesised
+    // cartridge image, whose SPC700 never ran) has a zeroed table — the header kit is the
+    // fallback there, same as today's reading.
+    {
+        const std::uint32_t kitZp = probe.version == SuzukiVersion::Sd3 ? 0x75 : 0x6A;
+        std::vector<SuzukiKitEntry> runtime;
+        for (int slot = 0; slot < 12; ++slot) {
+            const std::uint32_t at = kitZp + static_cast<std::uint32_t>(slot) * 4u;
+            if (at + 4 > kAramSize) break;
+            const std::uint8_t prog = aram[at];
+            const std::uint8_t key = aram[at + 1];
+            const std::uint8_t vol = aram[at + 2];
+            const std::uint8_t pan = aram[at + 3];
+            if (prog == 0 && key == 0 && vol == 0 && pan == 0) continue;
+            SuzukiKitEntry entry;
+            entry.noteIndex = static_cast<std::uint8_t>(slot);
+            entry.baseInstr = prog;
+            entry.unityKey = key;    // THE PITCH KEY the drum sounds at (not a unity key)
+            entry.volume = vol;
+            entry.pan = pan;
+            runtime.push_back(entry);
+        }
+        if (!runtime.empty()) {
+            if (!song.drumKit.empty()) {
+                song.diagnostics.push_back(
+                    "the header kit block names " + std::to_string(song.drumKit.size()) +
+                    " entries but the snapshot's zero page carries " +
+                    std::to_string(runtime.size()) +
+                    "; the zero-page table is what the driver reads and is used");
+            }
+            song.drumKit = std::move(runtime);
+        }
     }
 
     // ---- the instrument table (VGMTrans SuzukiSnesInstr.cpp:42-90, per-entry) ---------------------

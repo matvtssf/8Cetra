@@ -2008,6 +2008,11 @@ class MainWindow : public QMainWindow {
   // rule as the N-SPC pair above.
   std::vector<std::int32_t> snesSuzukiProgramMap_;
   std::vector<std::int32_t> snesSuzukiKitMap_;
+  // THE MEASURED KIT STATE the bridge reads per hit (SuzukiBankMaps' zero-page kit).
+  std::vector<std::int32_t> snesSuzukiKitKey_;
+  std::vector<std::int32_t> snesSuzukiKitVolume_;
+  std::vector<std::int32_t> snesSuzukiKitPan_;
+  std::vector<std::int32_t> snesSuzukiProgramVolume_;
   // When true the mapping modal is skipped and the scorer's suggestions are used directly. Set by
   // `openSnesSongForCheck(..., autoMap = true)`; false everywhere else, so a click still asks.
   bool snesAutoMap_ = false;

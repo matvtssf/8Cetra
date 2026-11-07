@@ -3904,6 +3904,10 @@ std::shared_ptr<const AkaoBank> buildSuzukiSpcBankForImport(std::span<const std:
   SuzukiBankMaps* maps = mapsOut != nullptr ? mapsOut : &mapsStorage;
   maps->programMap.assign(0x80, -1);
   maps->kitRow.assign(128, -1);
+  maps->kitKey.assign(128, -1);
+  maps->kitVolume.assign(128, -1);
+  maps->kitPan.assign(128, -1);
+  maps->programVolume.assign(0x80, -1);
 
   // One row's inputs. `rootKey`/`fineCents` come from the TABLE LAW (melodic: 69 - coarse,
   // fine/256 * 100 cents; kit: the VGMTrans drum formula), then the transcode's stored-rate
@@ -4039,6 +4043,10 @@ std::shared_ptr<const AkaoBank> buildSuzukiSpcBankForImport(std::span<const std:
     ++validPrograms;
     maps->programMap[static_cast<std::size_t>(program)] =
         static_cast<std::int32_t>(bank.articulations.size());
+    // THE VOLUME-TABLE BYTE the driver loads with this program (its $DE handler fetches
+    // volume/ADSR/tuning for the new program; the DSP write multiplies instrument * track
+    // volume). Carried for the bridge's expression law.
+    maps->programVolume[static_cast<std::size_t>(program)] = inst.volume;
     RowSpec row;
     row.srcn = inst.srcn;
     row.adsr1 = inst.adsr1;
@@ -4054,11 +4062,18 @@ std::shared_ptr<const AkaoBank> buildSuzukiSpcBankForImport(std::span<const std:
     if (fatal) return nullptr;
   }
 
-  // ---- the kit rows, one per header entry, keyed by note index --------------------------------------
+  // ---- the kit entries REUSE the program's melodic row (the measured law) ---------------------------
   //
-  // VGMTrans `SuzukiSnesDrumKitRgn::initializePercussionRegion` (SuzukiSnesInstr.cpp:293-328):
-  // key = noteIndex + KEY_BIAS (60), unity = (commonUnity + 60) - entryUnityKey + noteIndex,
-  // volume = entryVolume / 256, pan only when the entry's pan byte < 0x80.
+  // The driver's percussion handler (SD3 $0FA9 / SMRPG $0FE9) applies the runtime kit entry's
+  // four bytes per hit: the PROGRAM (running the same instrument-table reload as $DE), the
+  // PITCH KEY the drum sounds at, the VOLUME, and the PAN (0..255, $80 center) which replaces
+  // the track's pan. The sample, envelope and tuning that sound are the program's own —
+  // exactly what the melodic row above already carries — so a kit entry needs no row of its
+  // own; it maps onto `programMap[program]` and its key/volume/pan travel to the bridge
+  // through the maps below. The old VGMTrans drum formula (5-byte header entries,
+  // `unity = (69 - coarse + 60) - entryUnityKey + noteIndex`, pan only below $80) misread all
+  // four fields: the runtime entry is 4 bytes, its "unityKey" byte is the note's pitch key,
+  // and the pan spans the full 0..255 range with $80 = center (SMRPG kits carry $FA/$FF/$DA).
   std::size_t kitRows = 0;
   for (const snes::SuzukiKitEntry& entry : song.drumKit) {
     const int noteIndex = entry.noteIndex;
@@ -4068,50 +4083,17 @@ std::shared_ptr<const AkaoBank> buildSuzukiSpcBankForImport(std::span<const std:
       invalid();
       continue;
     }
-    const std::uint32_t srcnAt =
-        static_cast<std::uint32_t>(song.probe.srcnTable) + entry.baseInstr;
-    if (srcnAt >= aram.size()) {
+    const std::int32_t row = maps->programMap[static_cast<std::size_t>(entry.baseInstr)];
+    if (row < 0) {
+      // The program's sample never decoded to a playable row; the drum has nothing to sound.
       invalid();
       continue;
     }
-    const std::uint8_t srcn = aram[srcnAt];
-    if (srcn >= 0x40) {
-      invalid();
-      continue;
-    }
-    const std::uint32_t tuneAt = static_cast<std::uint32_t>(song.probe.tuningTable) + 2u * srcn;
-    const std::uint32_t adsrAt = static_cast<std::uint32_t>(song.probe.adsrTable) + 2u * srcn;
-    if (tuneAt + 1 >= aram.size() || adsrAt + 1 >= aram.size()) {
-      invalid();
-      continue;
-    }
-    const std::uint8_t fine = aram[tuneAt];
-    const int coarse = static_cast<std::int8_t>(aram[tuneAt + 1]);
-    const std::uint8_t adsr1 = aram[adsrAt];
-    const std::uint8_t adsr2 = aram[adsrAt + 1];
-    if ((static_cast<std::uint16_t>(adsr1) | (adsr2 << 8)) == 0 ||
-        (fine == 0xff && aram[tuneAt + 1] == 0xff)) {
-      invalid();
-      continue;
-    }
-    const int commonUnity = 69 - coarse;
-    RowSpec row;
-    row.srcn = srcn;
-    row.adsr1 = adsr1;
-    row.adsr2 = adsr2;
-    row.rootKey = (commonUnity + 60) - static_cast<int>(entry.unityKey) + noteIndex;
-    row.fineCents = static_cast<int>(std::lround(fine * 100.0 / 256.0));
-    row.name = "Drum " + std::to_string(noteIndex);
-    row.percussionIndex = noteIndex;
-    row.percussionPan = entry.pan < 0x80 ? static_cast<std::int16_t>(entry.pan) : -1;
-    maps->kitRow[static_cast<std::size_t>(noteIndex)] =
-        static_cast<std::int32_t>(bank.articulations.size());
-    if (appendRow(row)) {
-      ++kitRows;
-    } else {
-      maps->kitRow[static_cast<std::size_t>(noteIndex)] = -1;
-    }
-    if (fatal) return nullptr;
+    maps->kitRow[static_cast<std::size_t>(noteIndex)] = row;
+    maps->kitKey[static_cast<std::size_t>(noteIndex)] = entry.unityKey;
+    maps->kitVolume[static_cast<std::size_t>(noteIndex)] = entry.volume;
+    maps->kitPan[static_cast<std::size_t>(noteIndex)] = entry.pan >> 1;
+    ++kitRows;
   }
 
   // ---- THE RESIDENT SFX SHAPE (docs/133/134 Effects tab): no song tables, only the boot DIR --------
@@ -4157,8 +4139,10 @@ std::shared_ptr<const AkaoBank> buildSuzukiSpcBankForImport(std::span<const std:
   if (detail != nullptr) {
     *detail = "Suzuki bank (" + std::string(snes::suzukiVersionName(song.version)) + "): " +
               std::to_string(melodicRows) + " melodic row(s) of " +
-              std::to_string(validPrograms) + " valid program(s) + " + std::to_string(kitRows) +
-              " kit row(s); " + std::to_string(tunedRows) +
+              std::to_string(validPrograms) + " valid program(s); " + std::to_string(kitRows) +
+              " kit entr(ies) mapped onto their programs' rows (the zero-page [program, key, "
+              "volume, pan] table; every field applied by the bridge); " +
+              std::to_string(tunedRows) +
               " tuned from the table's fine/coarse bytes; " + std::to_string(gainModeRows) +
               " GAIN-mode row(s) keep the measured GAIN mapping; " + std::to_string(skipped) +
               " row(s) skipped (no usable DIR entry / table refusal); " +
@@ -4167,10 +4151,6 @@ std::shared_ptr<const AkaoBank> buildSuzukiSpcBankForImport(std::span<const std:
                    ? "; resident SFX slot bank: " + std::to_string(residentSfxRows) +
                          " row(s) walked straight from the boot DIR (program == slot; the image "
                          "carries no song tables)"
-                   : "") +
-              (kitRows > 0
-                   ? "; kit entry volumes (vol/256) not applied — AkaoArticulation has no "
-                     "per-row volume field (docs/134 §8)"
                    : "");
   }
   return std::make_shared<const AkaoBank>(std::move(bank));
