@@ -115,7 +115,7 @@ SP `$CF`) and `ninspc_actr_sfx` pins it.
 (publish with `tools/publish_release.ps1 -NotesFile docs/releases/0.8.1.md` once committed). A full EN/JA
 localization audit fixed the **Song Info pane**, the **Driver Status / driver-change modals**, the **automation
 lane labels / rack tabs / Add Effect names** and the rest of the UI text that bypassed the catalog (details:
-`docs/21-locale-audit.md` Part III, including §20's effect-name follow-up). Catalogue: **1,713 → 1,853 keys**,
+`docs/98-locale-audit.md` Part III, including §20's effect-name follow-up). Catalogue: **1,713 → 1,853 keys**,
 en/ja identical. New: the driver-status list is an **editable document** (`docs/driver-status.md`, shipped
 beside `8Cetra.exe`; `package_dist.ps1` fails if it is missing). Verified: full Release build zero warnings,
 **ctest 175/175**, `--ui-strings` **261/261** in `en` and `ja`, Japanese screenshots looked at (Song Info pane,

@@ -342,7 +342,7 @@ passes, and a `ja`-mode screenshot of (a) the initial window, (b) an export save
 
 ## 7. What I did not do
 
-- I did not modify any source file. `docs/21-locale-audit.md` is the only file written.
+- I did not modify any source file. `docs/98-locale-audit.md` is the only file written.
 - I did not run `cmake --build`, and I did not run `core/locgen`. The catalog's internal consistency was
   established by parsing `en.txt` and `ja.txt` directly (451 keys each, no key or value asymmetry), which
   is the same property `tests/loc_catalog.cpp` enforces. No stray `loc_generated.h` was created.

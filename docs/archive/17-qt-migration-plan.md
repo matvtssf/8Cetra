@@ -2302,7 +2302,7 @@ without going through the catalog at all.**
 file and line, every genuine missing Japanese translation (distinguishing real gaps from correct proper nouns),
 the unreached catalog keys via `tools/loc_keys.ps1`, and any Japanese string more than twice its English
 counterpart — which is the usual cause of a clipped translated label. It is READ-ONLY apart from
-`docs/21-locale-audit.md`, because another agent is editing this tree concurrently and a second writer to `ui/`
+`docs/98-locale-audit.md`, because another agent is editing this tree concurrently and a second writer to `ui/`
 would be a collision.
 
 **Verified:** clean rebuild, zero warnings in `ui/`, 43/43, gates 5/5, all four self-tests PASS.
