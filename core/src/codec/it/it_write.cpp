@@ -489,6 +489,8 @@ struct BuildTally {
   int retriggerCells = 0;       // Q0y cells written across those runs
   int retriggerColumnConflicts = 0;  // run heads whose effect column was taken
   int retriggerOverriddenEffects = 0;  // Q cells that displaced a command (the members were exempted)
+  int panCellsFoldedToHeader = 0;      // constant-pan Xxx cells replaced by the channel's default pan
+  int instrumentsDeduplicated = 0;     // byte-identical written instruments merged into their first copy
   int cutsOverriddenEffects = 0;     // SCx cells that displaced a command (a lost cut rings forever)
   int instrumentsDroppedByCeiling = 0;
   int modelSampleUnresolved = 0;
@@ -970,35 +972,96 @@ class SongBuilder {
       if (model_->instruments.size() > count) {
         tally_.instrumentsDroppedByCeiling = static_cast<int>(model_->instruments.size() - count);
       }
+      // THE MODEL PATH DEDUPES TOO (the user's 2026-11-07 report): a model that arrived with one
+      // instrument per AKAO program — an earlier per-program export's shape — carries byte-identical
+      // instruments that bloat the tracker's list. Two written instruments are THE SAME when their
+      // keyboard maps, envelopes and levels agree; the later copy maps to the earlier one's number and
+      // the pattern columns follow `modelIndexToWritten`. Names are not compared (a per-program
+      // export's names are its own labels, not sound data).
+      const auto sameInstrument = [](const Instrument& a, const Instrument& b) {
+        return a.keyboardNote == b.keyboardNote && a.keyboardSample == b.keyboardSample &&
+               a.nna == b.nna && a.dct == b.dct && a.dca == b.dca && a.fadeOut == b.fadeOut &&
+               a.globalVolume == b.globalVolume && a.defaultPan == b.defaultPan &&
+               a.volumeEnvelope.enabled == b.volumeEnvelope.enabled &&
+               a.volumeEnvelope.pointCount == b.volumeEnvelope.pointCount &&
+               a.volumeEnvelope.sustainBegin == b.volumeEnvelope.sustainBegin &&
+               a.volumeEnvelope.sustainEnd == b.volumeEnvelope.sustainEnd &&
+               [&] {
+                 for (int k = 0; k < a.volumeEnvelope.pointCount; ++k) {
+                   const auto& pa = a.volumeEnvelope.points[static_cast<std::size_t>(k)];
+                   const auto& pb = b.volumeEnvelope.points[static_cast<std::size_t>(k)];
+                   if (pa.tick != pb.tick || pa.value != pb.value) return false;
+                 }
+                 return true;
+               }();
+      };
+      std::vector<int> modelIndexToWritten(count, 0);
       instruments_.reserve(count);
       for (std::size_t i = 0; i < count; ++i) {
-        instruments_.push_back(instrumentFromModel(model_->instruments[i]));
+        Instrument built = instrumentFromModel(model_->instruments[i]);
+        int number = 0;
+        for (std::size_t j = 0; j < instruments_.size(); ++j) {
+          if (sameInstrument(instruments_[j], built)) {
+            number = static_cast<int>(j) + 1;
+            break;
+          }
+        }
+        if (number == 0) {
+          number = static_cast<int>(instruments_.size()) + 1;
+          instruments_.push_back(std::move(built));
+        } else {
+          ++tally_.instrumentsDeduplicated;
+        }
+        modelIndexToWritten[i] = number;
+      }
+      // THE PROGRAM MAP FOLLOWS THE DEDUPE: model instrument i's program names written instrument
+      // modelIndexToWritten[i], never "index + 1" (which the merge made false).
+      for (std::size_t i = 0; i < count; ++i) {
+        const int program = model_->instruments[i].program;
+        if (program >= 0 && program <= 255 && programToInstrument_.count(program) == 0) {
+          programToInstrument_.emplace(program, modelIndexToWritten[i]);
+        }
       }
     } else {
-      // One IT instrument per bank program with a 1:1 keyboard map. `pitchFor`'s law plus the C5Speed
-      // derivation means written key n played on note n sounds at model key n+12's pitch, so a 1:1 map is
-      // the correct pitch relationship, not a simplification.
-      const std::size_t programCount =
-          std::min<std::size_t>(instrumentCeiling, 128);  // AKAO programs are 0..127
-      instruments_.reserve(programCount);
-      for (std::size_t program = 0; program < programCount; ++program) {
+      // ONE IT INSTRUMENT PER USED ARTICULATION, not per program (the user's 2026-11-07 report: "I don't
+      // know why some of the instruments are duplicated" — a 3-sample song wrote 128 instruments, one per
+      // AKAO program, most of them byte-identical). Programs that resolve to the same articulation share
+      // the instrument; the 1:1 keyboard map is per articulation, so sharing it is exact. The written
+      // count is the used articulations' — typically a handful.
+      std::map<std::size_t, int> articulationToInstrument;
+      for (std::size_t articulation = 0; articulation < bank_.articulations.size(); ++articulation) {
+        if (articulation >= usedArticulations_.size() || !usedArticulations_[articulation]) continue;
+        if (instruments_.size() >= instrumentCeiling) break;
         Instrument instrument;
         instrument.present = true;
-        const std::size_t articulation = bank_.articulationForProgram(static_cast<std::int32_t>(program));
         const int sampleNumber =
             articulation < articulationToSample_.size() ? articulationToSample_[articulation] : 0;
         for (int key = 0; key < kKeyboardKeys; ++key) {
           instrument.keyboardNote[static_cast<std::size_t>(key)] = key;
           instrument.keyboardSample[static_cast<std::size_t>(key)] = sampleNumber;
         }
-        instrument.name = instrumentNameForProgram(static_cast<int>(program));
+        const std::string bankName = bank_.nameForArticulation(articulation);
+        instrument.name = bankName.empty() ? "Articulation " + std::to_string(articulation + 1)
+                                           : bankName;
         applyAdsrEnvelope(instrument,
                           articulation < bank_.articulations.size()
                               ? &bank_.articulations[articulation]
                               : nullptr);
         instrument.defaultPan = 128;
         instrument.globalVolume = 128;
+        articulationToInstrument.emplace(articulation, static_cast<int>(instruments_.size()) + 1);
         instruments_.push_back(std::move(instrument));
+      }
+      // EVERY AKAO PROGRAM maps to its articulation's instrument (0 for an unused one), so
+      // instrumentForProgram never falls into the position-based guess below — that guess assumed
+      // instrument i IS program i, which the dedupe broke by design.
+      for (int program = 0; program < 128; ++program) {
+        const std::size_t articulation = bank_.articulationForProgram(program);
+        const int number = articulation < bank_.articulations.size() &&
+                                   articulationToInstrument.count(articulation) != 0
+                               ? articulationToInstrument[articulation]
+                               : 0;
+        programToInstrument_.emplace(program, number);
       }
     }
     for (std::size_t i = 0; i < instruments_.size(); ++i) {
@@ -1574,6 +1637,44 @@ class SongBuilder {
       }
     }
 
+    // THE CHANNEL DEFAULT PAN (the user's 2026-11-07 item: "you don't have to use the Xxy command ... OR
+    // there are default channel pan settings in the song settings"). A channel whose every Xxx cell
+    // states the SAME value gets that value in the header's pan table and the cells are removed here —
+    // BEFORE the grid packs — so the per-row pan state survives as the channel's own default and the
+    // effect column frees up for glides, LFOs and cuts. A channel whose pan varies keeps its cells.
+    {
+      module_.header.channelPan.fill(32);
+      for (std::size_t channel = 0; channel < trackCount_; ++channel) {
+        int constantPan = -1;
+        bool varies = false;
+        int panCells = 0;
+        for (int row = 0; row < timing_.totalRows; ++row) {
+          const Cell& cell = grid_[cellIndex(channel, row)];
+          if (cell.effect != static_cast<std::int16_t>(kEffectPan)) continue;
+          ++panCells;
+          if (constantPan < 0) {
+            constantPan = cell.param;
+          } else if (constantPan != cell.param) {
+            varies = true;
+            break;
+          }
+        }
+        if (varies || panCells == 0 || constantPan < 0) continue;
+        // IT's header pan byte is 0..64 (32 = centre); the Xxx effect is 0..255 (128 = centre). /4 is
+        // the exact linear map and both centres agree.
+        module_.header.channelPan[channel] =
+            static_cast<std::uint8_t>(clampInt(constantPan / 4, 0, 64));
+        for (int row = 0; row < timing_.totalRows; ++row) {
+          Cell& cell = grid_[cellIndex(channel, row)];
+          if (cell.effect == static_cast<std::int16_t>(kEffectPan)) {
+            cell.effect = kNone;
+            cell.param = 0;
+            ++tally_.panCellsFoldedToHeader;
+          }
+        }
+      }
+    }
+
     // Pack the grid into patterns. The last pattern carries only the rows that exist.
     const int patternCount = (timing_.totalRows + timing_.rowsPerPattern - 1) / timing_.rowsPerPattern;
     module_.patterns.reserve(static_cast<std::size_t>(patternCount));
@@ -1797,9 +1898,38 @@ class SongBuilder {
         writtenWave = waveform;
         if (waveform != 0) placeLfoWaveform(track, firstRow, effect, waveform);
       }
+      // THE DEPTH RAMP (the user's 2026-11-07 correction: "it starts when the delay period is up and
+      // then it gradually gets deeper to the deeper depth with the ramp"). The AKAO waveform IS that
+      // ramp for the common shapes - shape 6, 976 of 1077 FF7 vibrato events, plays its loopStart
+      // entries once (a rise) before looping at its loudest sub-cycle - while IT's sine starts at full
+      // depth on its first tick. So the vibrato's depth nibble ramps from 1 to full across the form's
+      // pre-loop span; a form with no pre-loop span starts at full depth immediately.
+      double rampSeconds = 0.0;
+      if (effect == kEffectFineVibrato) {
+        const play::LfoForm* form = play::lfoForm(static_cast<unsigned>(segment.shape));
+        const double rateHz = play::lfoRateHzForCode(segment.rate, segment.shape);
+        if (form != nullptr && form->count > 3 && form->loopStart > 0 && rateHz > 0.0) {
+          const double loopLength = static_cast<double>(form->count - 3 - form->loopStart);
+          if (loopLength > 0.0) {
+            rampSeconds = static_cast<double>(form->loopStart) / (rateHz * loopLength);
+          }
+        }
+      }
+      const double secondsPerModelTick =
+          60.0 / (static_cast<double>(std::max(report_.initialBpm, 1.0)) *
+                  static_cast<double>(timing_.ppqn));
       for (int row = firstRow; row <= lastRow; ++row) {
         if (row < 0 || row >= timing_.totalRows) continue;
-        placeLfoCell(track, row, effect, segment.rate, segment.shape, segment.depth);
+        int depth = segment.depth;
+        if (rampSeconds > 0.0 && depth > 1) {
+          const double sinceStart =
+              (static_cast<double>(row * timing_.rowTicks - segment.startTick)) * secondsPerModelTick;
+          if (sinceStart < rampSeconds) {
+            depth = clampInt(
+                static_cast<int>(std::lround(1.0 + (depth - 1) * (sinceStart / rampSeconds))), 1, depth);
+          }
+        }
+        placeLfoCell(track, row, effect, segment.rate, segment.shape, depth);
       }
     }
   }
@@ -2147,7 +2277,9 @@ class SongBuilder {
         (header.linearSlides ? 0x08u : 0u) | (header.oldEffects ? 0x10u : 0u) |
         (header.linkEffectMemory ? 0x20u : 0u) | (header.midiPitchControllers ? 0x40u : 0u));
     header.special = static_cast<std::uint16_t>(header.hasMessage ? 0x01u : 0u);
-    header.channelPan.fill(32);
+    // THE CHANNEL PAN TABLE WAS FOLDED IN buildPatterns (constant-pan channels moved to the header
+    // default, their Xxx cells removed); untouched channels are already the 32 centre default.
+    header.channelPan = module_.header.channelPan;
     header.channelVolume.fill(64);
     header.channelMuted.fill(false);
 
@@ -2192,6 +2324,8 @@ class SongBuilder {
     report_.retriggerCells = tally_.retriggerCells;
     report_.retriggerOverriddenEffects = tally_.retriggerOverriddenEffects;
     report_.cutsOverriddenEffects = tally_.cutsOverriddenEffects;
+    report_.panCellsFoldedToHeader = tally_.panCellsFoldedToHeader;
+    report_.instrumentsDeduplicated = tally_.instrumentsDeduplicated;
     report_.samplesUnused = tally_.samplesUnused;
   }
 
@@ -2271,6 +2405,11 @@ class SongBuilder {
       add(std::to_string(tally_.samplesUnused) +
           " bank sample(s) the song never plays were not written (only the used samples export)");
     }
+    if (tally_.panCellsFoldedToHeader > 0) {
+      add(std::to_string(tally_.panCellsFoldedToHeader) +
+          " constant-pan cell(s) folded into the header's channel pan defaults; the effect column is "
+          "free on those rows");
+    }
     if (tally_.glideVolumeDisplaced > 0) {
       add(std::to_string(tally_.glideVolumeDisplaced) +
           " slur glide(s) took the volume column's tone portamento byte (202, full-speed porta) from the "
@@ -2285,6 +2424,11 @@ class SongBuilder {
     if (tally_.samplesDroppedByCeiling > 0) {
       add(std::to_string(tally_.samplesDroppedByCeiling) +
           " articulation(s) beyond the 255 usable IT sample numbers were not written");
+    }
+    if (tally_.instrumentsDeduplicated > 0) {
+      add(std::to_string(tally_.instrumentsDeduplicated) +
+          " byte-identical instrument(s) merged into their first copy (a per-program export's list "
+          "carried duplicates; the written list keeps one instrument per distinct sound)");
     }
     if (tally_.instrumentsDroppedByCeiling > 0) {
       add(std::to_string(tally_.instrumentsDroppedByCeiling) +

@@ -373,7 +373,10 @@ void checkFixtureHeader(const ExportResult& result) {
   checkEq(readU32(bytes, 0x38), 0, "no message offset");
 
   for (int channel = 0; channel < 64; ++channel) {
-    checkEq(bytes[0x40 + static_cast<std::size_t>(channel)], 32, "channel pan is centre");
+    // Channel 1's pan is constant left, so the writer folded it into the header's channel pan default
+    // (the user's 2026-11-07 item) and freed the effect column; every other channel stays centre.
+    checkEq(bytes[0x40 + static_cast<std::size_t>(channel)], channel == 1 ? 0 : 32,
+            "channel pan default (channel 1 folded its constant left pan)");
     checkEq(bytes[0x80 + static_cast<std::size_t>(channel)], 64, "channel volume is full");
   }
   checkEq(bytes[192], 0, "first order entry is pattern 0");
@@ -398,7 +401,7 @@ void checkFixtureHeader(const ExportResult& result) {
   // volume 50 and pan-left Xxx. This is the pin the task asks for: a structural change moves these bytes.
   const std::uint8_t expectedOpening[] = {
       0x81, 0x07, 0x3C, 0x01, 0x40,  // ch 0: note 60, instrument 1, volume 64
-      0x82, 0x0C, 0x32, 0x18, 0x00,  // ch 1: volume 50, effect 24 ('X' pan) parameter 0
+      0x82, 0x04, 0x32,              // ch 1: volume 50 (the pan folded into the channel default)
       0x00                           // end of row 0
   };
   const std::size_t openingAt = kFixturePatternOffset + 8;
@@ -496,8 +499,7 @@ void checkFixtureCells(const ExportResult& result) {
   checkEq(rows[0][0].instrument, 1, "track 0's first note selects instrument 1");
   checkEq(rows[0][0].volume, 64, "track 0's first note has full volume");
   checkEq(rows[0][1].volume, 50, "track 1's opening Volume 100 -> IT volume 50");
-  checkEq(rows[0][1].effect, 24, "pan-left is written as Xxx");
-  checkEq(rows[0][1].param, 0, "pan-left parameter is 0");
+  checkEq(rows[0][1].effect, -1, "the constant pan folded into the channel default, no Xxx cell");
   checkEq(rows[2][1].note, 48, "track 1's note at tick 12 -> row 2 (model key 60 -> IT note 48)");
   checkEq(rows[4][0].note, 62, "track 0's second note (model key 74 -> IT 62)");
   checkEq(rows[4][1].note, 50, "track 1's second note (model key 62 -> IT 50)");
@@ -733,13 +735,15 @@ void testVibratoDelayUsesFineU() {
   const std::vector<LocalRow> rows = unpackPattern(result.bytes, patternOffsetAt(result.bytes, 0));
   check(rows.size() > 5, "the vibrato fixture produced a pattern long enough");
   if (rows.size() <= 5) return;
-  // The note starts at tick 12 (row 2); the delay keeps rows 2's cell off, and Uxy fills rows 3..5
-  // (18..33 ticks).
+  // The note starts at tick 12 (row 2); the delay keeps row 2's cell off, and Uxy fills rows 3..5 with
+  // the DEPTH RAMP: shape 0's form plays 6 pre-loop entries before its loop, so the nibble climbs 1, 2,
+  // 3 across the segment instead of jumping to full — the user's "gradually gets deeper with the ramp".
   checkEq(rows[2][0].effect, -1, "the delayed vibrato does not sound on the note's own row");
+  const int expectedRamp[3] = {1, 2, 3};
   for (int row = 3; row <= 5; ++row) {
     checkEq(rows[row][0].effect, 21, "row " + std::to_string(row) + " carries Uxy (fine vibrato)");
-    checkEq(rows[row][0].param & 0x0F, 10,
-            "U depth 10 = AKAO depth 10 through the fine-depth law");
+    checkEq(rows[row][0].param & 0x0F, expectedRamp[row - 3],
+            "row " + std::to_string(row) + " rides the depth ramp");
   }
 }
 
@@ -1532,8 +1536,11 @@ int runCorpus() {
             checkEq(static_cast<long long>(canonicalSong.value.velocities.size()),
                     static_cast<long long>(sourceSong.value.velocities.size()),
                     path.filename().string() + ": velocity table size survives the round trip");
+            // THE WRITTEN LIST is what survives, and it is DEDUPED by design (the user's 2026-11-07
+            // item: byte-identical instruments from a per-program export merged into one). The re-import
+            // must carry exactly the writer's list; the note count above proves every sound still lands.
             checkEq(static_cast<long long>(canonicalSong.value.instrumentModel.instruments.size()),
-                    static_cast<long long>(sourceSong.value.instrumentModel.instruments.size()),
+                    static_cast<long long>(canonicalReport.instrumentCount),
                     path.filename().string() + ": instrument list size survives the round trip");
           }
         }

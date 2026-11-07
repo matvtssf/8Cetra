@@ -1648,14 +1648,20 @@ Simulation simulateChannels(const Module& module, const TimelineWalk& walk, cons
       // no 0xA1 (the sounding articulation is kept, as IT tone portamento keeps the sounding sample).
       const int rowLetter = itLetterOf(state.rowEffect);
       const bool gffCell = rowLetter == kFxG && state.rowParam == 0xFF;
-      const bool slurredNote = gffCell && state.noteActive;
-      const bool gliding = rowLetter == kFxG && !gffCell && state.noteActive;
-      if (gffCell && !state.noteActive) {
+      // THE USER'S G9 RULE (2026-11-07: "the GFF or volume column G9 effect needs to be used for slurs").
+      // The volume column's tone portamento byte 202 is IT's fastest SlideTable entry — the same full-speed
+      // retune the effect-column GFF marks — so a 202 on a NOTE row with a sounding note is the slur
+      // marker too. Slower portamento bytes (193..201) stay pitch slides.
+      const bool g9Cell = volumeByte == 202;
+      const bool slurredNote = (gffCell || g9Cell) && state.noteActive;
+      const bool gliding = rowLetter == kFxG && !gffCell && state.noteActive && !g9Cell;
+      if ((gffCell || g9Cell) && !state.noteActive) {
         ++stats.slurFallbacks;
         if (!reportedSlurFallback) {
           reportedSlurFallback = true;
-          diagnostics.push_back("slur: a GFF cell arrived with no sounding note on its channel; it is played "
-                                "as a normal note (there is nothing to retune) — counted in stats.slurFallbacks");
+          diagnostics.push_back("slur: a GFF or volume-column G9 cell arrived with no sounding note on its "
+                                "channel; it is played as a normal note (there is nothing to retune) — "
+                                "counted in stats.slurFallbacks");
         }
       }
       const bool instrumentChanged = instrument > 0;
