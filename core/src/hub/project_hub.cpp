@@ -5,6 +5,7 @@
 #include "akseq/codec/akao/akao_seq.h"
 #include "akseq/hub/psx_projection.h"
 #include "akseq/hub/snes_projection.h"
+#include "akseq/hub/source_byte_projection.h"
 #include "akseq/play/akao_bank.h"
 #include "akseq/project/project_file.h"
 
@@ -40,7 +41,22 @@ HubRegeneration regenerateProjectHub(const project::Project& project) {
   }
 
   std::optional<std::string> json;
-  if (isPsxSource(project.sourceDriver)) {
+  // THE SOURCE-BYTE FAMILIES (docs/158 Phase 1): an imported N-SPC (SMW/ActRaiser) or Suzuki (SD3/SMRPG)
+  // project carries its own driver's opcodes in the model and the transcoded AkaoBank the session played, so
+  // its HUB0 payload regenerates through the source-byte adapter. The .8CT model does not store the source
+  // playlist's loop, so the hub loop stays None there (docs/158 §158.5 item 5) rather than being guessed.
+  const codec::akao::SourceDriver sourceKind = project.sequence.driver;
+  if (sourceKind == codec::akao::SourceDriver::NinSnes ||
+      sourceKind == codec::akao::SourceDriver::SuzukiSnes) {
+    SourceByteProjectionOptions options;
+    options.sourceDriver = project.sourceDriver;
+    options.sourceName = project.sourceName;
+    options.sourceContainer = project.sourceContainer;
+    options.decodedAt.clear();  // deterministic: no clock in the payload
+    options.nativeAnchor = project.nativeAnchor;
+    const SourceByteProjectionResult projection = projectSourceByteSequence(project.sequence, bank, options);
+    json = hubScoreToJson(projection.score);
+  } else if (isPsxSource(project.sourceDriver)) {
     PsxProjectionOptions options;
     options.sourceDriver = project.sourceDriver;
     options.sourceName = project.sourceName;

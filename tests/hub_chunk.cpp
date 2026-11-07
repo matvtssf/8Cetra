@@ -11,6 +11,7 @@
 #include "akseq/hub/hub_score.h"
 #include "akseq/project/project_file.h"
 
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <string>
@@ -89,6 +90,56 @@ akseq::project::Project makeProject(const std::string& driver) {
   project.sourceName = "hub chunk fixture";
   project.sourceContainer = "fixture";
   project.nativeAnchor = false;
+  return project;
+}
+
+akseq::project::Project makeNinSpcProject() {
+  using akseq::codec::akao::Category;
+  using akseq::codec::akao::Event;
+  using akseq::codec::akao::Sequence;
+  using akseq::codec::akao::SourceDriver;
+  using akseq::codec::akao::Track;
+
+  Sequence sequence;
+  sequence.ppqn = 48;
+  sequence.driver = SourceDriver::NinSnes;
+  sequence.snesEcho.present = true;
+  sequence.snesEcho.delay = 3;
+  sequence.snesEcho.feedback = 0xA6;
+  sequence.snesEcho.volume = 100;
+  sequence.snesEcho.routingMask = 0x01;
+  sequence.snesEcho.enabled = true;
+  sequence.snesEcho.source = "fixture";
+
+  Track lead;
+  lead.endTick = 48;
+  Event tempo;
+  tempo.category = Category::Tempo;
+  tempo.mnemonic = "Tempo";
+  tempo.opcode = 0xE7;
+  tempo.operandBytes = 1;
+  tempo.raw = {32, 0, 0};
+  tempo.operand = 32;
+  lead.events.push_back(tempo);
+  Event note;
+  note.category = Category::Note;
+  note.mnemonic = "Note";
+  note.opcode = 0x80;
+  note.key = 60;
+  note.duration = 24;
+  note.deltaTime = 24;
+  lead.events.push_back(note);
+  sequence.tracks = {lead};
+  sequence.noteCount = 1;
+
+  akseq::project::Project project;
+  project.sequence = std::move(sequence);
+  project.bank = makeBank();
+  project.sourceDriver = "actraiser";
+  project.targetDriver = "ff7";
+  project.sourceName = "hub chunk n-spc fixture";
+  project.sourceContainer = "fixture.spc";
+  project.nativeAnchor = true;
   return project;
 }
 
@@ -171,6 +222,35 @@ int main() {
     const auto decoded = hubScoreFromJson(regeneration.json);
     check(decoded.has_value() && decoded->echo.has_value(),
           "snes: the payload parses with an echo state");
+  }
+
+  std::printf("== hub chunk: source-byte families regenerate through their own adapter ==\n");
+  {
+    const akseq::project::Project ninspc = makeNinSpcProject();
+    const HubRegeneration regeneration = regenerateProjectHub(ninspc);
+    check(regeneration.ok, "n-spc: regeneration succeeds: " + regeneration.reason);
+    if (regeneration.ok) {
+      const auto decoded = hubScoreFromJson(regeneration.json);
+      check(decoded.has_value(), "n-spc: the payload parses through the hub reader");
+      if (decoded.has_value()) {
+        check(decoded->provenance.sourceDriver == "actraiser",
+              "n-spc: the payload names the project's source driver");
+        check(decoded->tracks.size() == 1 && decoded->tracks[0].notes.size() == 1,
+              "n-spc: the project's note is in the payload");
+        check(decoded->timing.tempoMap.size() == 1 &&
+                  std::abs(decoded->timing.tempoMap[0].bpm - 78.125) < 1e-9,
+              "n-spc: the family tempo law is in the payload");
+        check(decoded->instruments.size() == 1 &&
+                  decoded->instruments[0].id.rfind("n-spc:art:", 0) == 0,
+              "n-spc: the namespaced bank identities are in the payload");
+        check(decoded->echo.has_value(), "n-spc: the captured echo state is in the payload");
+        check(decoded->timing.loop.kind == HubLoopKind::None,
+              "n-spc: no loop is invented; the .8CT model stores no playlist loop");
+      }
+      const HubRegeneration second = regenerateProjectHub(ninspc);
+      check(second.ok && second.json == regeneration.json,
+            "n-spc: two regenerations are byte-identical (no clock in the payload)");
+    }
   }
 
   std::printf("== hub chunk: refusals are named ==\n");
