@@ -17,6 +17,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <string>
@@ -91,7 +92,16 @@ double renderSong(const std::string& spcPath, const std::string& wavPath, int se
     ++g_failures;
     return 0.0;
   }
-  const snes::SuzukiSong& song = decoded.value;
+  snes::SuzukiSong song = decoded.value;
+  // AKSEQ_SOLO_TRACK=N: zero every other track's events before the bridge, so the render is
+  // one voice — the spcplay oracle solo_channels A/B needs both sides down to one line.
+  if (const char* solo = std::getenv("AKSEQ_SOLO_TRACK"); solo != nullptr) {
+    const int keep = std::atoi(solo);
+    for (std::size_t t = 0; t < song.sequence.tracks.size(); ++t) {
+      if (static_cast<int>(t) != keep) song.sequence.tracks[t].events.clear();
+    }
+    std::printf("  solo track %d\n", keep);
+  }
   std::string bankDetail;
   play::SuzukiBankMaps maps;
   auto bank = play::buildSuzukiSpcBankForImport(spc, song, &maps, &bankDetail);
