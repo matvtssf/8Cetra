@@ -1661,6 +1661,46 @@ void testVolumeColumnG9ImportsAsSlur() {
   checkEq(targets, 1, "the slur target note survives");
 }
 
+// THE USER'S 2026-11-07 REPORT: "notes are STILL getting cut short and arbitrarily... during volume
+// slides". The IT importer bakes a volume slide as one level event per tick, and those sit BETWEEN a note
+// and its ties. The note-length walk stopped at the first non-tie event, so the tie was dropped and the
+// writer cut the note at its first span. A tied note under a slide must keep its full length.
+void testTiedNoteUnderVolumeSlideKeepsItsLength() {
+  std::vector<Event> events;
+  events.push_back(makeNote(0, 72, 6, 0));                                        // 6-tick first span
+  events.push_back(makeControl(3, 0xA3, Category::Control, "Volume", 90, 1));     // a slide step
+  events.push_back(makeControl(5, 0xA3, Category::Control, "Volume", 80, 2));     // another one
+  events.push_back(makeTie(6, 18, 3));                                            // ...tied to tick 24
+  events.push_back(makeNote(30, 74, 6, 4));
+  checkEq(akseq::codec::akao::audibleTicksOfNote(std::span<const Event>(events), 0), 24,
+          "a tie after level events still extends the note (the walk stops only at the next note)");
+
+  Sequence sequence;
+  sequence.ppqn = 24;
+  sequence.trackBits = 0x1;
+  sequence.id = 13;
+  sequence.noteCount = 2;
+  Track track;
+  track.endTick = 48;
+  track.reachedEnd = true;
+  track.events = events;
+  track.events.push_back(makeEnd(48, 5));
+  sequence.tracks.push_back(std::move(track));
+  const ExportResult result = runExport(sequence, makeFixtureBank(), nullptr);
+  const std::vector<LocalRow> rows = unpackPattern(result.bytes, patternOffsetAt(result.bytes, 0));
+  check(rows.size() > 4, "the tied-slide fixture produced a pattern long enough");
+  if (rows.size() > 4) {
+    // At the coarse-grid law's speed 6 the note sits on row 0 and is tied to tick 24 (row 4). Nothing
+    // may end it on rows 1..3 — the first span's end (tick 6, row 1) is exactly where the old walk cut.
+    for (int row = 1; row <= 3; ++row) {
+      check(rows[row][0].note == -1, "no note-off or cut inside the tied span (row " +
+                                         std::to_string(row) + ")");
+      check(!(rows[row][0].effect == 19 && (rows[row][0].param >> 4) == 0x0C),
+            "no SCx inside the tied span (row " + std::to_string(row) + ")");
+    }
+  }
+}
+
 void testQRetriggerImportMinimal() {
   // ISOLATION PIN: one note at row 0 + Q03 on every row at speed 6 — the interval fits inside the row
   // span, so the importer must re-key every 3 ticks and the model carries the whole roll. (At speed 2
@@ -1733,6 +1773,7 @@ void testQRetriggerImportMinimal() {
 int main() {
   checkTuningLaws();
   testQRetriggerImportMinimal();
+  testTiedNoteUnderVolumeSlideKeepsItsLength();
   testSlurRunIsNotARoll();
   testVolumeColumnG9ImportsAsSlur();
   testFixtureExport();

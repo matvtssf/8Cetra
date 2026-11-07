@@ -729,9 +729,18 @@ std::int32_t audibleTicksOfNote(std::span<const Event> events, std::size_t noteE
   std::int32_t end = start + std::max(note.duration, 1);
   // The player's own rule, so the drawn length cannot disagree with the sound: a Tie retargets the pending
   // note-off to `tie.tick + tie.deltaTime`, and `deltaTime` (not `duration`) is what it extends by.
+  //
+  // ONLY THE NEXT NOTE ENDS THE WALK, exactly as in the Player (player.cpp replaces `pendingNoteOff` only
+  // when a Note is scheduled; a Tie extends it whatever sits in between). This walk used to stop at the
+  // first non-Tie event, so a control between a note and its tie dropped the tie. The IT importer bakes a
+  // volume slide as one level event per tick, and those land between a note and its ties, so every tied
+  // note under a slide was measured at its first span and the IT writer cut it there (the user's
+  // 2026-11-07 report: "notes are STILL getting cut short and arbitrarily... during volume slides"). The
+  // early end was always computed; it became audible once `===` released through the ADSR envelope.
   for (std::size_t i = noteEventIndex + 1; i < events.size(); ++i) {
     const Event& e = events[i];
-    if (e.category != Category::Tie) break;
+    if (e.category == Category::Note || e.category == Category::End) break;
+    if (e.category != Category::Tie) continue;
     end = std::max(end, std::max(e.tick, 0) + std::max(e.deltaTime, 0));
   }
   return std::max(end - start, 1);
