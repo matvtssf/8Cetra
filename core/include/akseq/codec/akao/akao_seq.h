@@ -323,6 +323,32 @@ struct Sequence {
     std::uint16_t length = 0; // the note's sounding span, in ticks
   };
   std::vector<DriverExpressionDecay> driverExpressionDecays;
+
+  // ---- VERSION_1_0 DRUM KITS, DECODED FROM THE OVERLAY ---------------------------------------------
+  //
+  // A 0xEC DrumOn's operand is a relative offset to a twelve-record kit that lives in the sequence's
+  // own overlay, NOT in the sample bank. The Player decoded its private copy at construction
+  // (player.cpp's drumKits_); only the Player saw it, so the IT writer played drum tracks through the
+  // track's melodic program — wrong samples, and no per-drum cuts ("notes play indefinitely and not
+  // using the alternate articulations", the user's 2026-11-07 report on Fighting/Crazy Motorcycle).
+  // The kits are MODEL data now, decoded at import from the same five-byte records, so every consumer
+  // sees the same answer. A track is ON a kit between its 0xEC and 0xED events; a kit record maps
+  // drum key (note % 12) to an articulation with its own unity key, attenuation and pan.
+  struct DrumRecord {
+    std::uint8_t articulation = 0;
+    std::uint8_t relUnityKey = 0;   // the drum's own pitch, independent of the key played
+    std::uint16_t attenuation = 0;  // 0..127*128, per the reference implementation; 0 = none
+    std::uint8_t pan = 64;
+    bool used = false;              // an all-zero record is an unused key, not key 0
+  };
+  struct DrumKit {
+    std::uint32_t target = 0;  // sequence-relative offset of the kit (the 0xEC operand's target)
+    std::array<DrumRecord, 12> records{};
+  };
+  std::vector<DrumKit> drumKits;
+  // Decodes the kits the sequence's 0xEC events point at. `image` is the flattened overlay the
+  // sequence was decoded from; empty leaves `drumKits` empty (a bank built by hand, tests).
+  void decodeDrumKits(std::span<const std::uint8_t> image);
   // THE DECAY IS EXPONENTIAL, NOT LINEAR (sound-effect imports; false for every song, so song playback is
   // byte-identical). The hardware GAIN decrease subtracts 1/256 of the current level per period, i.e. the
   // AMPLITUDE falls exponentially; `DriverExpressionDecay::to` is the level the exponential reaches at the

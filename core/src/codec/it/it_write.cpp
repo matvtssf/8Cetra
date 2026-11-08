@@ -493,6 +493,8 @@ struct BuildTally {
   int instrumentsDeduplicated = 0;     // byte-identical written instruments merged into their first copy
   int pitchBendRuns = 0;               // 0xA4 bends written as Exx/Fxx portamento runs
   int shortInstruments = 0;            // "short" instrument copies created (the user's envelope cut)
+  int drumInstruments = 0;             // per-drum-key instruments created from kit records
+  int drumNotes = 0;                   // notes placed through a kit record
   int shortInstrumentNotes = 0;        // notes ended by a short copy's envelope instead of a cut cell
   int glideOverriddenEffects = 0;      // G FF cells that displaced a command on a slur-target row
   int bendsOverriddenEffects = 0;      // Exx/Fxx cells that displaced a command on a bend row
@@ -561,6 +563,7 @@ struct TrackState {
   std::int32_t prevNoteEnd = -1;
   std::size_t lastPendingIndex = static_cast<std::size_t>(-1);
   int lastNoteProgram = -1;
+  int drumKit = -1;  // the Sequence::drumKits index this track is on (0xEC/0xED); -1 = melodic
   std::vector<std::int32_t> instantReleaseTicks;  // the it-import 254 class lives here
 };
 
@@ -917,6 +920,17 @@ class SongBuilder {
         }
       }
     }
+    // THE KIT RECORDS ARE USERS TOO (the user's Fighting/Motorcycle report): a drum track carries no
+    // 0xA1 of its own — it goes straight onto a kit with 0xEC — so without this the kit's articulations
+    // were never written, and every drum note on the song exported with NO instrument column (measured
+    // on Crazy Motorcycle Chase: 936 notes). Mark every record every kit names.
+    for (const auto& kit : sequence_.drumKits) {
+      for (const auto& record : kit.records) {
+        if (record.used && record.articulation < available) {
+          usedArticulations_[record.articulation] = true;
+        }
+      }
+    }
   }
 
   void buildSamples() {
@@ -1187,8 +1201,49 @@ class SongBuilder {
     return points[static_cast<std::size_t>(last)].value;
   }
 
-  int shortInstrumentFor(int baseNumber, int lengthItTicks) {
-    if (baseNumber < 1 || static_cast<std::size_t>(baseNumber) > instruments_.size()) return 0;
+  // THE PER-DRUM-KEY INSTRUMENT: one IT instrument per used kit record, named the Player's way
+  // ("Drum <articulation+1>"), carrying the record's sample at the record's own pitch (the keyboard
+  // map is pinned 1:1 AND the note's written key is forced to the record's unity — a kick is a kick
+  // whatever note triggered it) and the record's attenuation folded into the sample volume.
+  int drumInstrumentFor(const Sequence::DrumRecord& record) {
+    const std::size_t articulation = record.articulation;
+    if (const auto found = drumInstruments_.find(articulation); found != drumInstruments_.end()) {
+      return found->second;
+    }
+    if (articulation >= articulationToSample_.size() || articulationToSample_[articulation] <= 0) {
+      return 0;  // the record names an articulation with no decodable run
+    }
+    if (instruments_.size() >= std::min<std::size_t>(options_.maxInstruments, 255)) return 0;
+    Instrument instrument;
+    instrument.present = true;
+    instrument.name = "Drum " + std::to_string(articulation + 1);
+    instrument.globalVolume = 128;
+    instrument.defaultPan = 128;
+    const int sampleNumber = articulationToSample_[articulation];
+    for (int key = 0; key < kKeyboardKeys; ++key) {
+      instrument.keyboardNote[static_cast<std::size_t>(key)] = key;
+      instrument.keyboardSample[static_cast<std::size_t>(key)] = sampleNumber;
+    }
+    // THE RECORD'S ATTENUATION, folded the only place IT carries per-note level for an instrument:
+    // the sample's own volume (0..64). attenuation 0 = none; 127*128 = full attenuation. THE SAMPLE IS
+    // SHARED with the melodic articulation when both are used, so the attenuation folds into the DRUM
+    // INSTRUMENT's global volume instead (IT scales instrument x sample, and the melodic user of the
+    // sample keeps its own level).
+    const double attenuationFraction =
+        static_cast<double>(record.attenuation) / (127.0 * 128.0);
+    instrument.globalVolume = clampInt(
+        static_cast<int>(std::lround(128.0 * (1.0 - attenuationFraction))), 0, 128);
+    applyAdsrEnvelope(instrument, articulation < bank_.articulations.size()
+                                      ? &bank_.articulations[articulation]
+                                      : nullptr);
+    const int number = static_cast<int>(instruments_.size()) + 1;
+    instruments_.push_back(std::move(instrument));
+    drumInstruments_.emplace(articulation, number);
+    ++tally_.drumInstruments;
+    return number;
+  }
+
+  int shortInstrumentFor(int baseNumber, int lengthItTicks) {    if (baseNumber < 1 || static_cast<std::size_t>(baseNumber) > instruments_.size()) return 0;
     const int length = std::max(lengthItTicks, 1);
     const auto key = std::make_pair(baseNumber, length);
     if (const auto found = shortVariants_.find(key); found != shortVariants_.end()) return found->second;
@@ -1400,6 +1455,22 @@ class SongBuilder {
           case 0xA1:  // ProgramChange
           case 0xF2:  // ProgramChangeNoAttack
             track.program = event.operand & 0xFF;
+            break;
+          case 0xEC: {  // DrumOn: the track's notes become the kit's drum-key articulations
+            const auto rel = static_cast<std::int16_t>(event.raw[0] | (event.raw[1] << 8));
+            const std::uint32_t target =
+                static_cast<std::uint32_t>(static_cast<std::int64_t>(event.offset) + 3 + rel);
+            track.drumKit = -1;
+            for (std::size_t k = 0; k < sequence_.drumKits.size(); ++k) {
+              if (sequence_.drumKits[k].target == target) {
+                track.drumKit = static_cast<int>(k);
+                break;
+              }
+            }
+            break;
+          }
+          case 0xED:  // DrumOff: back to the melodic program
+            track.drumKit = -1;
             break;
           case 0xF4:  // OverlayVoiceOn: the primary program is what this writer can carry
             track.program = event.raw[0];
@@ -2264,9 +2335,28 @@ class SongBuilder {
       // The SDx above already covered this note (it runs for every non-glide onset); a program change
       // inside the run only costs the glide, counted below.
       if (glideTarget) ++tally_.glideApproximations;
-      const int instrument = instrumentForStreamNote(state.program, clampedKey);
+      // A NOTE ON A DRUM KIT plays the KIT RECORD for its drum key (note % 12), not the track's melodic
+      // program — the Player's own resolution (player.cpp: the record's articulation at the record's
+      // relUnityKey pitch, its attenuation and pan). The writer used to send these through the melodic
+      // program, so drums sounded the wrong sample (the user: "not using the alternate articulations").
+      const Sequence::DrumRecord* drum = nullptr;
+      if (state.drumKit >= 0 && static_cast<std::size_t>(state.drumKit) < sequence_.drumKits.size()) {
+        const auto& kit = sequence_.drumKits[static_cast<std::size_t>(state.drumKit)];
+        const auto& record = kit.records[static_cast<std::size_t>(((event.key % 12) + 12) % 12)];
+        if (record.used) drum = &record;
+      }
+      const int instrument = drum != nullptr ? drumInstrumentFor(*drum)
+                                             : instrumentForStreamNote(state.program, clampedKey);
       if (instrument > 0) {
         cell.instrument = static_cast<std::int16_t>(instrument);
+        if (drum != nullptr) {
+          // THE RECORD'S PITCH: the note's written key is forced to the record's relUnityKey through the
+          // IT-note mapping (a kick is a kick whatever note triggered it — the Player's law).
+          cell.note = static_cast<std::int16_t>(
+              clampInt(itNoteForModelKey(drum->relUnityKey != 0 ? drum->relUnityKey : 60),
+                       kNoteMin, kNoteMax));
+          ++tally_.drumNotes;
+        }
       } else {
         ++tally_.notesWithoutInstrument;
       }
@@ -2588,6 +2678,8 @@ class SongBuilder {
     report_.pitchBendRuns = tally_.pitchBendRuns;
     report_.shortInstruments = tally_.shortInstruments;
     report_.shortInstrumentNotes = tally_.shortInstrumentNotes;
+    report_.drumInstruments = tally_.drumInstruments;
+    report_.drumNotes = tally_.drumNotes;
     report_.glideOverriddenEffects = tally_.glideOverriddenEffects;
     report_.bendsOverriddenEffects = tally_.bendsOverriddenEffects;
     report_.samplesUnused = tally_.samplesUnused;
@@ -2678,6 +2770,13 @@ class SongBuilder {
       add(std::to_string(tally_.bendsOverriddenEffects) +
           " pitch-bend row(s) took the effect column from another command; the displaced command's row "
           "is skipped");
+    }
+    if (tally_.drumInstruments > 0) {
+      add(std::to_string(tally_.drumNotes) + " drum note(s) placed through " +
+          std::to_string(tally_.drumInstruments) +
+          " per-drum-key instrument(s) built from the overlay's 0xEC kits (each carries its record's "
+          "articulation, pitch and attenuation; the record's pan is not carried — IT has no "
+          "per-instrument pan and the track's own pan stands)");
     }
     if (tally_.shortInstruments > 0) {
       add(std::to_string(tally_.shortInstrumentNotes) + " note(s) ended by " +
@@ -2783,6 +2882,7 @@ class SongBuilder {
   std::vector<bool> usedArticulations_;  // the song's notes name these (user item 3); others are not written
   std::vector<double> instrumentReleaseSeconds_;  // per written instrument, from its simulated ADSR
   std::map<std::pair<int, int>, int> shortVariants_;  // (base instrument, length in IT ticks) -> copy
+  std::map<std::size_t, int> drumInstruments_;        // kit record articulation -> written instrument
   std::vector<int> articulationToSample_;
   std::map<int, int> programToInstrument_;
   std::map<int, int> fallbackInstrumentBySample_;  // written sample number -> appended 1:1 instrument

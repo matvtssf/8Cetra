@@ -766,6 +766,47 @@ const char* categoryName(Category category) noexcept {
   return "Unknown";
 }
 
+// THE OVERLAY'S DRUM KITS, decoded once at import (see the field's comment in akao_seq.h). The walk
+// and the record layout are the Player's own (player.cpp's drumKits_ block), mirrored so the model and
+// the audio cannot disagree about what a 0xEC names.
+void Sequence::decodeDrumKits(std::span<const std::uint8_t> image) {
+  drumKits.clear();
+  if (image.empty()) return;
+  for (const auto& track : tracks) {
+    for (const auto& e : track.events) {
+      if (e.opcode != 0xEC) continue;
+      const auto rel = static_cast<std::int16_t>(e.raw[0] | (e.raw[1] << 8));
+      const std::int64_t target = static_cast<std::int64_t>(e.offset) + 3 + rel;
+      if (target < 0) continue;
+      bool known = false;
+      for (const auto& kit : drumKits) {
+        if (kit.target == static_cast<std::uint32_t>(target)) {
+          known = true;
+          break;
+        }
+      }
+      if (known) continue;
+      const std::int64_t at = static_cast<std::int64_t>(offset) + target;
+      if (at < 0 || at + 12 * 5 > static_cast<std::int64_t>(image.size())) continue;
+      DrumKit kit;
+      kit.target = static_cast<std::uint32_t>(target);
+      for (int k = 0; k < 12; ++k) {
+        const std::size_t o = static_cast<std::size_t>(at) + static_cast<std::size_t>(k) * 5;
+        DrumRecord record;
+        record.articulation = image[o + 0];
+        record.relUnityKey = image[o + 1];
+        record.attenuation =
+            static_cast<std::uint16_t>(image[o + 2] | (image[o + 3] << 8));
+        record.pan = static_cast<std::uint8_t>(image[o + 4] & 0x7F);
+        record.used = !(image[o + 0] == 0 && image[o + 1] == 0 && image[o + 2] == 0 &&
+                        image[o + 3] == 0 && image[o + 4] == 0);
+        kit.records[static_cast<std::size_t>(k)] = record;
+      }
+      drumKits.push_back(kit);
+    }
+  }
+}
+
 std::vector<std::uint32_t> findSequences(std::span<const std::uint8_t> image) {
   std::vector<std::uint32_t> found;
   if (image.size() < kHeaderSize) return found;

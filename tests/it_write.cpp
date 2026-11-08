@@ -1793,6 +1793,65 @@ void testShortInstrumentEndsNotesWhenTheColumnIsTaken() {
   }
 }
 
+// THE USER'S 2026-11-07 REPORT (Fighting / Crazy Motorcycle): "notes play indefinitely and not using
+// the alternate articulations". A drum track's notes go through the overlay's 0xEC kit — the model
+// decodes it (Sequence::drumKits), and the writer must place each note through its KIT RECORD's
+// articulation at the record's own pitch, not the track's melodic program.
+void testDrumKitNotesUseTheKitRecords() {
+  Sequence sequence;
+  sequence.ppqn = 24;
+  sequence.trackBits = 0x1;
+  sequence.id = 16;
+  sequence.noteCount = 2;
+  Track track;
+  track.endTick = 48;
+  track.reachedEnd = true;
+  // A 0xEC whose target decodes to kit offset 0 in the fake image below.
+  Event drumOn = makeControl(0, 0xEC, Category::Control, "DrumOn", 0, 0);
+  drumOn.raw[0] = static_cast<std::uint8_t>(0xFD);  // rel -3: offset 0 + 3 - 3 = target 0
+  drumOn.raw[1] = 0xFF;
+  drumOn.offset = 0;
+  track.events.push_back(drumOn);
+  track.events.push_back(makeNote(0, 60, 2, 1));    // drum key 60 % 12 = 0 -> record 0
+  track.events.push_back(makeNote(12, 61, 2, 2));   // drum key 61 % 12 = 1 -> record 1
+  track.events.push_back(makeEnd(48, 3));
+  sequence.tracks.push_back(std::move(track));
+
+  // THE OVERLAY: two records at offset 0 (the sequence's offset is 0). Record 0: articulation 0,
+  // relUnityKey 48; record 1: articulation 0, relUnityKey 53. Attenuation 0 = none.
+  std::vector<std::uint8_t> image(64, 0);
+  image[0] = 0; image[1] = 48; image[2] = 0; image[3] = 0; image[4] = 64;   // rec 0: art 0, key 48
+  image[5] = 0; image[6] = 53; image[7] = 0; image[8] = 0; image[9] = 64;   // rec 1: art 0, key 53
+  sequence.decodeDrumKits(image);
+  checkEq(sequence.drumKits.size(), 1u, "the fake image decodes one kit");
+  if (sequence.drumKits.empty()) return;
+  check(sequence.drumKits[0].records[0].used, "record 0 is used");
+
+  akseq::play::AkaoBank bank = makeFixtureBank();
+  akseq::chip::spu::EnvelopeRegister& reg = bank.articulations[0].adsr;
+  reg.sustainLevel = 15;
+  reg.sustainShift = 31;
+  reg.sustainStep = 3;
+  reg.releaseShift = 0;
+  const ExportResult result = runExport(sequence, bank, nullptr);
+  check(result.report.drumNotes == 2, "both notes ride kit records");
+  check(result.report.drumInstruments >= 1, "a per-drum-key instrument was built");
+  const std::vector<LocalRow> rows = unpackPattern(result.bytes, patternOffsetAt(result.bytes, 0));
+  check(rows.size() > 2, "the drum fixture produced a pattern long enough");
+  if (rows.size() > 2) {
+    // Both notes carry a Drum instrument; the second is the one to check (the first shares its row
+    // with the 0xEC's own quantised row placement).
+    check(rows[0][0].instrument >= 1 || rows[1][0].instrument >= 1,
+          "a drum note carries an instrument column");
+    // The written note key is the RECORD's relUnityKey (48 -> IT 36), not the played key (60 -> 48).
+    int drumRow = rows[0][0].instrument >= 1 ? 0 : 1;
+    checkEq(rows[drumRow][0].note, 36,
+            "the drum note is written at the record's relUnityKey (48 -> IT 36), not the played key");
+    check(result.report.shortInstruments >= 1 || result.report.noteOffCells >= 1,
+          "the 2-tick drum notes end (short copy or cut), they do not ring");
+  }
+}
+
 void testQRetriggerImportMinimal() {
   // ISOLATION PIN: one note at row 0 + Q03 on every row at speed 6 — the interval fits inside the row
   // span, so the importer must re-key every 3 ticks and the model carries the whole roll. (At speed 2
@@ -1865,6 +1924,7 @@ void testQRetriggerImportMinimal() {
 int main() {
   checkTuningLaws();
   testQRetriggerImportMinimal();
+  testDrumKitNotesUseTheKitRecords();
   testTiedNoteUnderVolumeSlideKeepsItsLength();
   testNoteInsideExpressionFadeUsesTheRampLevel();
   testShortInstrumentEndsNotesWhenTheColumnIsTaken();

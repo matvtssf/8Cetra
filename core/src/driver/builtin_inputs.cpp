@@ -50,6 +50,10 @@ class Ff7InputDriver final : public InputDriver {
     auto decoded = codec::akao::decode(bytes.image, bytes.loadVma);
     if (!decoded.ok()) return {.value = std::move(song), .error = decoded.error};
     song.sequence = std::move(decoded.value);
+    // THE OVERLAY'S DRUM KITS, decoded into the model (akao_seq.h's drumKits): the FF7 family's
+    // 0xEC kits live beside the sequence, and every consumer — the IT writer's per-drum instruments,
+    // the projections — reads them from here rather than re-parsing the image.
+    song.sequence.decodeDrumKits(bytes.image);
     song.bankLabel = "FF7 host image bank";
     song.sourceDriverId = std::string(id());
     song.report = song.sequence.diagnostics;
