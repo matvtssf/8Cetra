@@ -8608,11 +8608,19 @@ void MainWindow::sourceMoveSelectedNotes(int deltaKey, std::int32_t deltaTicks) 
     int key = 0;
   };
   std::vector<Target> targets;
+  std::size_t resolveFailed = 0;
+  std::string firstUnresolved;
   for (const auto& item : roll_->selectedNotes()) {
     const int track = item.first;
-    if (track < 0 || track >= static_cast<int>(seq_.tracks.size())) continue;
+    if (track < 0 || track >= static_cast<int>(seq_.tracks.size())) { ++resolveFailed; continue; }
     const std::size_t index = resolveModelEventIndex(track, item.second);
-    if (index == static_cast<std::size_t>(-1) || index >= seq_.tracks[track].events.size()) continue;
+    if (index == static_cast<std::size_t>(-1) || index >= seq_.tracks[track].events.size()) {
+      ++resolveFailed;
+      if (firstUnresolved.empty()) {
+        firstUnresolved = "t=" + std::to_string(item.first) + " idx=" + std::to_string(item.second);
+      }
+      continue;
+    }
     const auto& event = seq_.tracks[track].events[index];
     if (event.category != akseq::codec::akao::Category::Note || event.key < 0) continue;
     targets.push_back(Target{track, event.offset, event.tick, event.duration, event.key});
@@ -8740,6 +8748,10 @@ void MainWindow::sourceMoveSelectedNotes(int deltaKey, std::int32_t deltaTicks) 
                                          {"ticks", std::to_string(deltaTicks)}})
           : uiText("status.move.groupPitch", {{"notes", std::to_string(outcome.moved)},
                                               {"semitones", std::to_string(deltaKey)}});
+  lastGroupMoveReport_ = "moved=" + std::to_string(outcome.moved) + " skipped=" + std::to_string(outcome.skipped) +
+                         " selected=" + std::to_string(targets.size()) + " resolveFailed=" +
+                         std::to_string(resolveFailed) + " firstUnresolved=" + firstUnresolved + " refused='" +
+                         outcome.firstRefusal + "'";
   applyModelChange(label.toStdString().c_str());
   if (outcome.skipped > 0) {
     statusBar()->showMessage(
@@ -8961,11 +8973,19 @@ void MainWindow::moveSelectedNotes(int deltaKey, std::int32_t deltaTicks) {
   };
   std::vector<Target> targets;
   targets.reserve(selection.size());
+  std::size_t resolveFailed = 0;
+  std::string firstUnresolved;
   for (const auto& item : selection) {
     const int track = item.first;
-    if (track < 0 || track >= static_cast<int>(seq_.tracks.size())) continue;
+    if (track < 0 || track >= static_cast<int>(seq_.tracks.size())) { ++resolveFailed; continue; }
     const std::size_t index = resolveModelEventIndex(track, item.second);
-    if (index == static_cast<std::size_t>(-1) || index >= seq_.tracks[track].events.size()) continue;
+    if (index == static_cast<std::size_t>(-1) || index >= seq_.tracks[track].events.size()) {
+      ++resolveFailed;
+      if (firstUnresolved.empty()) {
+        firstUnresolved = "t=" + std::to_string(item.first) + " idx=" + std::to_string(item.second);
+      }
+      continue;
+    }
     const auto& event = seq_.tracks[track].events[index];
     targets.push_back(Target{track, index, event.tick, event.key});
   }
@@ -9065,6 +9085,10 @@ void MainWindow::moveSelectedNotes(int deltaKey, std::int32_t deltaTicks) {
                                          {"ticks", std::to_string(deltaTicks)}})
           : uiText("status.move.groupPitch", {{"notes", std::to_string(outcome.moved)},
                                               {"semitones", std::to_string(deltaKey)}});
+  lastGroupMoveReport_ = "moved=" + std::to_string(outcome.moved) + " skipped=" + std::to_string(outcome.skipped) +
+                         " selected=" + std::to_string(targets.size()) + " resolveFailed=" +
+                         std::to_string(resolveFailed) + " firstUnresolved=" + firstUnresolved + " refused='" +
+                         outcome.firstRefusal + "'";
   applyModelChange(label.toStdString().c_str(), std::move(shifts));
   if (outcome.skipped > 0) {
     statusBar()->showMessage(
@@ -25630,18 +25654,26 @@ void MainWindow::refreshExpandedForViews() {
   if (hasMusicTimeline_) {
     const akseq::play::ExpandedTimeline& music = playback_.musicTimeline();
     expandedSeq_ = seq_;  // ppqn, metre, reverb type, the byte length — everything the axis reads
+    // THE VIEW'S TRACK INDICES MUST BE THE MODEL'S TRACK INDICES (2026-11-07). This used to push the music
+    // timeline's tracks in ITS OWN order, so expanded track i was whatever `src.sourceTrack` the Player had put
+    // there - while every pane filters and selects by MODEL track index. When the two disagreed, selecting
+    // "track 1" drew another track's notes (or none), a box selection's view indices resolved to only a FRACTION
+    // of the selected notes, and a group drag applied to one note out of fourteen. Measured on the owner's FF7
+    // and ActRaiser songs: the real gesture selected 3-14 notes and only ONE reached the model. Building the
+    // expanded sequence INDEXED BY MODEL TRACK makes the selection's track, the resolver's track and the edit's
+    // track the same number by construction.
     expandedSeq_.tracks.clear();
-    expandedSeq_.tracks.reserve(music.tracks.size());
+    expandedSeq_.tracks.resize(seq_.tracks.size());
     for (std::size_t i = 0; i < music.tracks.size(); ++i) {
       const akseq::play::ExpandedTrack& src = music.tracks[i];
-      akseq::codec::akao::Track out;
-      if (src.sourceTrack < seq_.tracks.size()) out = seq_.tracks[src.sourceTrack];
+      if (src.sourceTrack >= expandedSeq_.tracks.size()) continue;
+      akseq::codec::akao::Track& out = expandedSeq_.tracks[src.sourceTrack];
+      out = seq_.tracks[src.sourceTrack];
       out.events = src.events;
       out.endTick = music.trackLastTick(i);
       // A SILENTLY TRUNCATED TRACK IS A WRONG PICTURE, not a shorter one, so it is recorded as not reaching
       // its end rather than as a track that happens to stop early.
       out.reachedEnd = !src.truncated;
-      expandedSeq_.tracks.push_back(std::move(out));
     }
     hasExpandedSeq_ = !expandedSeq_.tracks.empty();
   }
@@ -28469,6 +28501,8 @@ std::vector<std::string> MainWindow::realGroupDragSelfTest() {
                 "real group drag: selected=%d model moved=%zu (the rest are positions the format cannot "
                 "express; they are reported, never silently dropped)", report.selectedCount, removed.size());
   out.push_back(movedLine);
+  if (!lastGroupMoveReport_.empty()) out.push_back("real group drag: move report - " + lastGroupMoveReport_);
+
   out.push_back(std::string("real group drag: ") + (modelWorks ? "PASS" : "FAIL") +
                 ": the dragged selection moved forward in the model and the other notes kept their ticks");
   return out;

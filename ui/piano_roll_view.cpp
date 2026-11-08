@@ -2330,8 +2330,18 @@ void PianoRollView::mousePressEvent(QMouseEvent* event) {
       if (!groupDrag) {
         selectedNotes_.clear();
         selectedNotes_.insert(hitPair);
+        setSelectedEvent(static_cast<int>(it->track), it->eventIndex);
+      } else {
+        // A GROUP DRAG KEEPS THE WHOLE SELECTION. `setSelectedEvent` is the single-note setter: it CLEARS
+        // `selectedNotes_` and inserts just the pressed pair. Calling it here after deciding on a group drag
+        // destroyed the selection one statement later, so the commit emitted "group" with ONE selected note and
+        // moved exactly that one - the owner's "I select multiple notes and move them, and they aren't dragging"
+        // surviving every earlier fix. Only the current-event cursor moves; the selection stays.
+        selectedEventTrack_ = static_cast<int>(it->track);
+        selectedEventIndex_ = it->eventIndex;
+        invalidateStaticCache();
+        viewport()->update();
       }
-      setSelectedEvent(static_cast<int>(it->track), it->eventIndex);
       emit noteSelected(static_cast<int>(it->track), it->eventIndex);
       if (it->key >= 0) auditionKey(it->key);
 
@@ -2835,35 +2845,62 @@ PianoRollView::RealGroupDragReport PianoRollView::realGroupDragCheck(int track) 
     }
     return report;
   }
-  const akseq::view::NoteRect first = candidates[0];
-  const akseq::view::NoteRect second = candidates[1];
+  // THE PAIR TO SELECT: the two CLOSEST candidates, preferring the same key row. Two arbitrary notes can be far
+  // apart vertically, and a marquee spanning two distant rows is a huge rectangle that grabs unrelated notes and
+  // can be clamped by the pane edges; a real user boxes a small cluster.
+  std::size_t bestA = 0;
+  std::size_t bestB = 1;
+  int bestScore = 1 << 30;
+  for (std::size_t i = 0; i < candidates.size(); ++i) {
+    for (std::size_t j = i + 1; j < candidates.size(); ++j) {
+      const QRect a = noteBoxFor(candidates[i]).rect;
+      const QRect b = noteBoxFor(candidates[j]).rect;
+      const int score = std::abs(a.center().y() - b.center().y()) * 1000 +
+                        std::abs(a.center().x() - b.center().x());
+      if (score < bestScore) {
+        bestScore = score;
+        bestA = i;
+        bestB = j;
+      }
+    }
+  }
+  const akseq::view::NoteRect first = candidates[bestA];
+  const akseq::view::NoteRect second = candidates[bestB];
   QRect area = noteBoxFor(first).rect.united(noteBoxFor(second).rect);
   area.adjust(-8, -8, 8, 8);
-  QPoint start = area.topLeft();
   QPoint end = area.bottomRight();
   // THE MARQUEE MUST START IN THE LIVE GRID, NOT THE DEAD STRIP BEFORE BAR 1: a press left of `xForTick(0)`
   // is deliberately inert ("prevent note creation or seek there"), so a test that starts the box in that
-  // strip never starts a marquee at all - which is exactly what happened on the imported Super Mario World
+  // strip never starts a marquee at all - which is what happened first on the imported Super Mario World
   // song, whose first notes sit near the timeline origin.
   const int liveGridLeft = std::max(dividerX() + 2, xForTick(0) + 2);
-  start.setX(std::clamp(start.x(), liveGridLeft, viewport()->width() - 4));
-  if (start.x() >= area.left()) start.setX(liveGridLeft);
-  start.setY(std::clamp(start.y(), 2, viewport()->height() - 4));
-  end.setX(std::clamp(end.x(), start.x() + 2, viewport()->width() - 2));
-  end.setY(std::clamp(end.y(), start.y() + 2, viewport()->height() - 2));
-  // The marquee must START on empty grid: a press on a note would start a note drag, not a box.
-  for (int tries = 0; tries < 10; ++tries) {
-    bool onNote = false;
-    for (const auto& note : layout_.notes) {
-      const NoteBox box = noteBoxFor(note);
-      if (box.visible && box.rect.contains(start)) {
-        onNote = true;
+  // AND IT MUST START ON EMPTY GRID, TO THE LEFT OF THE NOTES IT SHOULD SELECT. A fixed point above the pair
+  // can itself be a note on a dense song (the first ActRaiser run landed on one and pressed it, so the
+  // "marquee" was really a single-note drag, selected=1, groupFlag=0). Scan the pane for a genuinely empty
+  // point left of the notes, then marquee from there to the notes' bottom-right.
+  QPoint start(-1, -1);
+  const int scanRight = std::max(liveGridLeft + 2, std::min(area.left(), viewport()->width() - 4));
+  for (int y = 2; y < viewport()->height() - 2 && start.x() < 0; y += 3) {
+    for (int x = liveGridLeft; x <= scanRight; x += 3) {
+      const QPoint candidate(x, y);
+      bool onNote = false;
+      for (const auto& note : layout_.notes) {
+        const NoteBox box = noteBoxFor(note);
+        if (box.visible && box.rect.contains(candidate)) {
+          onNote = true;
+          break;
+        }
+      }
+      if (!onNote) {
+        start = candidate;
         break;
       }
     }
-    if (!onNote) break;
-    start.setY(std::max(2, start.y() - 6));
   }
+  if (start.x() < 0) start = QPoint(liveGridLeft, 2);  // no empty point found; make the attempt anyway
+  end.setX(std::clamp(end.x(), start.x() + 2, viewport()->width() - 2));
+  end.setY(std::clamp(end.y(), 2, viewport()->height() - 2));
+  if (end.y() <= start.y()) end.setY(std::min(viewport()->height() - 2, start.y() + 12));
   const auto sendMouse = [this](QEvent::Type type, const QPoint& point, Qt::MouseButton button,
                                 Qt::MouseButtons buttons) {
     QMouseEvent event(type, QPointF(point), QPointF(viewport()->mapToGlobal(point)), button, buttons,
