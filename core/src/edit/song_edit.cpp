@@ -432,12 +432,36 @@ Result<NoteMove> moveNoteStart(Sequence& seq, std::size_t track, std::size_t eve
       }
     }
     if (index < 0) return false;  // the caller proved this cannot happen; refusing beats guessing
-    const std::uint8_t pitch = static_cast<std::uint8_t>(e.opcode / 11);
-    const std::uint8_t after = static_cast<std::uint8_t>(pitch * 11 + index);
-    if (after > 0x82) return false;
+    // THE BYTE'S OWN FAMILY DECIDES ITS BASE. A note byte is `pitchClass * 11 + deltaIndex` (0x00..0x83), a
+    // tie is 0x84..0x8E and a rest is 0x8F..0x99. This used to compute `pitch * 11 + index` for EVERY family,
+    // so a TIE predecessor came out as `12*11 + index` (>= 0x84) and was then rejected by the note-only 0x82
+    // bound - with the message "the preceding event's new length is not expressible in the delta-time table",
+    // which named the table while the real cause was the family. That one line is why a group drag on FF7
+    // refused whenever the dragged note followed a tie or a rest, which is most sustained music.
+    const std::uint8_t index8 = static_cast<std::uint8_t>(index);
+    std::uint8_t after = 0;
+    if (e.category == Category::Tie) {
+      after = static_cast<std::uint8_t>(0x84 + index8);
+      if (after > 0x8E) return false;
+    } else if (e.category == Category::Rest) {
+      after = static_cast<std::uint8_t>(0x8F + index8);
+      if (after > 0x99) return false;
+    } else {
+      const std::uint8_t pitch = static_cast<std::uint8_t>(e.opcode / 11);
+      after = static_cast<std::uint8_t>(pitch * 11 + index8);
+      if (after > 0x82) return false;
+    }
     e.opcode = after;
     e.deltaTime = newDelta;
-    e.duration = e.deltaTime + adjustment;
+    // A NOTE/TIE carries a SOUNDING duration (the decoder's gate/slur correction applied); a REST is silence
+    // and its duration field is not a positive length - writing `newDelta + adjustment` on a rest produced a
+    // negative duration, which the move's own final guard then refused ("the move would give an event a
+    // non-positive duration"). The rest's delta alone is its length, so its duration is left alone.
+    if (e.category == Category::Rest) {
+      e.duration = std::max<std::int32_t>(0, e.duration);
+    } else {
+      e.duration = e.deltaTime + adjustment;
+    }
     return true;
   };
 
@@ -461,7 +485,7 @@ Result<NoteMove> moveNoteStart(Sequence& seq, std::size_t track, std::size_t eve
       return fail(Code::UnsupportedValue,
                   "moveNoteStart: the note's new length is not expressible in the delta-time table");
     }
-    if (predEvent.duration <= 0 || note.duration <= 0) {
+    if ((predEvent.category != Category::Rest && predEvent.duration <= 0) || note.duration <= 0) {
       return fail(Code::UnsupportedValue,
                   "moveNoteStart: the move would give an event a non-positive duration");
     }

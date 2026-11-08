@@ -2399,6 +2399,7 @@ class MainWindow : public QMainWindow {
   // One complete note TIME drag, driven through the notation's own pick-and-commit path. Exists because
   // `moveNoteStart` was tested with ZERO callers: the primitive was proven and the gesture was not.
   [[nodiscard]] std::vector<std::string> noteDragSelfTest();
+  [[nodiscard]] std::vector<std::string> realGroupDragSelfTest();
   // THE PIANO-KEY AUDITION: that the key click is CONNECTED in this window, and that a click actually starts
   // a note through the Playback. The user's item 3, and the kind of claim that passes every other check while
   // the feature does nothing — so it is driven through the pane's own click entry point and read back from

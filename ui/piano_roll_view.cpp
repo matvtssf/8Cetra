@@ -1,3 +1,4 @@
+#include <QApplication>
 #include "piano_roll_view.h"
 #include "cakewalk_zoom_widget.h"
 #include "svg_icons.h"
@@ -2774,6 +2775,153 @@ void PianoRollView::setSelectionForCheck(const std::vector<std::pair<int, std::s
   viewport()->update();
 }
 
+PianoRollView::RealGroupDragReport PianoRollView::realGroupDragCheck(int track) {
+  RealGroupDragReport report;
+  if (seq_ == nullptr) return report;
+  setSelectedTrack(track);
+  // THE BOX TOOL: the owner box-selects with the Select tool, not the pencil. The shipped default is Pencil, and a
+  // press on empty grid with it CREATES a note (which is what a pencil must do); the gesture under test only
+  // exists in Select, so the check selects that tool exactly as the user does.
+  setTool(PianoRollTool::Select);
+  if (horizontalScrollBar() != nullptr) horizontalScrollBar()->setValue(0);
+  if (verticalScrollBar() != nullptr) verticalScrollBar()->setValue(0);
+  rebuildLayout();
+  // The headless self-test never shows the window, and Qt still delivers synthetic viewport events to a laid-out
+  // widget; visibility is reported for the message but is not a precondition (the real app is visible).
+  report.viewVisible = viewport() != nullptr && viewport()->width() > 0;
+  if (!hasLayout_ || viewport() == nullptr) return report;
+
+  // THE NOTES THE USER WOULD SEE IN THIS TRACK. The pane can be scrolled anywhere (a fresh load sits at the top
+  // of key 127, while the track's notes are lower), and the owner's gesture is performed on notes that are ON
+  // SCREEN - so the check scrolls the pane to the track's first note before selecting, exactly as a user does.
+  std::vector<akseq::view::NoteRect> trackNotes;
+  for (const auto& note : layout_.notes) {
+    if (selectedTrack_ >= 0 && static_cast<int>(note.track) != selectedTrack_) continue;
+    trackNotes.push_back(note);
+  }
+  if (trackNotes.size() < 2) {
+    report.selectedCount = -1;
+    report.detail = "track notes=" + std::to_string(trackNotes.size());
+    return report;
+  }
+  // THE PANE'S BOXES COME FROM THE STATIC CACHE'S SCROLL STATE, and a pane that has never painted has no cache
+  // yet; build it first so the scrollbar maximum is real and the boxes below are in viewport coordinates.
+  ensureStaticCache();
+  if (verticalScrollBar() != nullptr && !trackNotes.empty()) {
+    const int want = std::clamp(trackNotes.front().y - viewport()->height() / 2, 0,
+                                verticalScrollBar()->maximum());
+    verticalScrollBar()->setValue(want);
+  }
+  if (horizontalScrollBar() != nullptr) horizontalScrollBar()->setValue(0);
+  invalidateStaticCache();
+  ensureStaticCache();
+  std::vector<akseq::view::NoteRect> candidates;
+  for (const auto& note : trackNotes) {
+    const NoteBox box = noteBoxFor(note);
+    if (!box.visible) continue;
+    if (box.rect.top() < 0 || box.rect.bottom() > viewport()->height()) continue;
+    if (box.rect.left() < dividerX() || box.rect.right() > viewport()->width()) continue;
+    candidates.push_back(note);
+  }
+  if (candidates.size() < 2) {
+    report.selectedCount = -1;
+    report.detail = "track notes=" + std::to_string(trackNotes.size()) + " viewport=" +
+                    std::to_string(viewport()->width()) + "x" + std::to_string(viewport()->height());
+    for (std::size_t i = 0; i < std::min<std::size_t>(2, trackNotes.size()); ++i) {
+      const NoteBox box = noteBoxFor(trackNotes[i]);
+      report.detail += " box" + std::to_string(i) + "=(" + std::to_string(box.rect.x()) + "," +
+                       std::to_string(box.rect.y()) + "," + std::to_string(box.rect.width()) + "x" +
+                       std::to_string(box.rect.height()) + ",visible=" + (box.visible ? "1" : "0") + ")";
+    }
+    return report;
+  }
+  const akseq::view::NoteRect first = candidates[0];
+  const akseq::view::NoteRect second = candidates[1];
+  QRect area = noteBoxFor(first).rect.united(noteBoxFor(second).rect);
+  area.adjust(-8, -8, 8, 8);
+  QPoint start = area.topLeft();
+  QPoint end = area.bottomRight();
+  // THE MARQUEE MUST START IN THE LIVE GRID, NOT THE DEAD STRIP BEFORE BAR 1: a press left of `xForTick(0)`
+  // is deliberately inert ("prevent note creation or seek there"), so a test that starts the box in that
+  // strip never starts a marquee at all - which is exactly what happened on the imported Super Mario World
+  // song, whose first notes sit near the timeline origin.
+  const int liveGridLeft = std::max(dividerX() + 2, xForTick(0) + 2);
+  start.setX(std::clamp(start.x(), liveGridLeft, viewport()->width() - 4));
+  if (start.x() >= area.left()) start.setX(liveGridLeft);
+  start.setY(std::clamp(start.y(), 2, viewport()->height() - 4));
+  end.setX(std::clamp(end.x(), start.x() + 2, viewport()->width() - 2));
+  end.setY(std::clamp(end.y(), start.y() + 2, viewport()->height() - 2));
+  // The marquee must START on empty grid: a press on a note would start a note drag, not a box.
+  for (int tries = 0; tries < 10; ++tries) {
+    bool onNote = false;
+    for (const auto& note : layout_.notes) {
+      const NoteBox box = noteBoxFor(note);
+      if (box.visible && box.rect.contains(start)) {
+        onNote = true;
+        break;
+      }
+    }
+    if (!onNote) break;
+    start.setY(std::max(2, start.y() - 6));
+  }
+  const auto sendMouse = [this](QEvent::Type type, const QPoint& point, Qt::MouseButton button,
+                                Qt::MouseButtons buttons) {
+    QMouseEvent event(type, QPointF(point), QPointF(viewport()->mapToGlobal(point)), button, buttons,
+                      Qt::NoModifier);
+    QApplication::sendEvent(viewport(), &event);
+  };
+  sendMouse(QEvent::MouseButtonPress, start, Qt::LeftButton, Qt::LeftButton);
+  for (int step = 1; step <= 6; ++step) {
+    const QPoint at = start + (end - start) * step / 6;
+    sendMouse(QEvent::MouseMove, at, Qt::NoButton, Qt::LeftButton);
+  }
+  sendMouse(QEvent::MouseButtonRelease, end, Qt::LeftButton, Qt::NoButton);
+  report.selectedCount = static_cast<int>(selectedNotes_.size());
+  if (selectedNotes_.size() < 2) return report;
+
+  // THE PRESS THAT STARTS THE GROUP DRAG: on a note that IS in the selection.
+  const auto grabbed = selectedNotes_.begin();
+  const int grabbedTrack = grabbed->first;
+  const std::size_t grabbedIndex = grabbed->second;
+  QRect grabbedBox;
+  bool foundBox = false;
+  for (const auto& note : layout_.notes) {
+    if (static_cast<int>(note.track) != grabbedTrack || note.eventIndex != grabbedIndex) continue;
+    const NoteBox box = noteBoxFor(note);
+    if (box.visible) {
+      grabbedBox = box.rect;
+      foundBox = true;
+    }
+    break;
+  }
+  if (!foundBox) return report;
+  const QPoint from = grabbedBox.center();
+  const int dx = std::max(12, static_cast<int>(24.0 * pixelsPerTick()));
+  const QPoint to = from + QPoint(dx, 0);
+  bool emitted = false;
+  int emittedKey = 0;
+  std::int32_t emittedTicks = 0;
+  const QMetaObject::Connection capture = connect(
+      this, &PianoRollView::noteSelectionMoveRequested, this,
+      [&emitted, &emittedKey, &emittedTicks](int deltaKey, std::int32_t deltaTicks) {
+        emitted = true;
+        emittedKey = deltaKey;
+        emittedTicks = deltaTicks;
+      });
+  sendMouse(QEvent::MouseButtonPress, from, Qt::LeftButton, Qt::LeftButton);
+  report.groupDragSeen = dragIsGroup_;
+  for (int step = 1; step <= 8; ++step) {
+    const QPoint at = from + (to - from) * step / 8;
+    sendMouse(QEvent::MouseMove, at, Qt::NoButton, Qt::LeftButton);
+  }
+  sendMouse(QEvent::MouseButtonRelease, to, Qt::LeftButton, Qt::NoButton);
+  disconnect(capture);
+  report.gestureEmitted = emitted;
+  report.emittedDeltaKey = emittedKey;
+  report.emittedDeltaTicks = emittedTicks;
+  for (const auto& note : selectedNotes_) report.selected.push_back(note);
+  return report;
+}
 int PianoRollView::commitTimeDragForCheck(int track, std::size_t rollEventIndex,
                                           std::int32_t originalRollTick, std::int32_t targetRollTick) {
   if (seq_ == nullptr || track < 0 || track >= static_cast<int>(seq_->tracks.size())) return 0;

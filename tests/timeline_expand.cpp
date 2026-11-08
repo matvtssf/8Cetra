@@ -513,6 +513,72 @@ int main() {
     check(snapshot(seq) == before, "a refused move changes nothing at all");
   }
 
+  // ---- A TIE OR REST PREDECESSOR IS A TIMED EVENT TOO, and the delta writer must encode its own family ----
+  //
+  // The owner's box-selection drag refused on FF7 with "the preceding event's new length is not expressible in
+  // the delta-time table". The table was not the problem: `setDelta` computed every opcode as `pitch * 11 + index`,
+  // which is a NOTE byte's shape. A tie is 0x84..0x8E and a rest is 0x8F..0x99, so a tie predecessor came out
+  // above the note-only 0x82 bound and the write was refused. Sustained music has ties in front of notes, so the
+  // group drag refused whenever it selected one. Both families are pinned here.
+  {
+    const auto table = akseq::edit::deltaTimeTable();
+    const auto indexOf = [&table](int delta) {
+      for (std::size_t i = 0; i < table.size(); ++i) {
+        if (static_cast<int>(table[i]) == delta) return static_cast<int>(i);
+      }
+      return 0;
+    };
+    const auto tie = [&indexOf](std::uint32_t offset, std::int32_t tick, int delta) {
+      Event e;
+      e.offset = offset;
+      e.opcode = static_cast<std::uint8_t>(0x84 + indexOf(delta));
+      e.category = Category::Tie;
+      e.tick = tick;
+      e.deltaTime = delta;
+      e.duration = delta;
+      e.mnemonic = "Tie";
+      return e;
+    };
+    const auto rest = [&indexOf](std::uint32_t offset, std::int32_t tick, int delta) {
+      Event e;
+      e.offset = offset;
+      e.opcode = static_cast<std::uint8_t>(0x8F + indexOf(delta));
+      e.category = Category::Rest;
+      e.tick = tick;
+      e.deltaTime = delta;
+      e.mnemonic = "Rest";
+      return e;
+    };
+    {
+      Sequence seq = oneTrack();
+      seq.tracks[0].events.push_back(tie(0x20, 0, 48));
+      seq.tracks[0].events.push_back(note(0x21, 48, 62, 96));
+      auto moved = akseq::edit::moveNoteStart(seq, 0, 1, 96);
+      check(moved.ok(), "a note whose predecessor is a TIE can move later: " +
+                            (moved.ok() ? std::string() : moved.error.detail));
+      if (moved.ok()) {
+        check(moved.value.movedTicks == 48, "and the tie predecessor hands over exactly 48 ticks");
+        check(seq.tracks[0].events[1].tick == 96, "the note lands at 96");
+        check(seq.tracks[0].events[0].category == Category::Tie &&
+                  seq.tracks[0].events[0].opcode >= 0x84 && seq.tracks[0].events[0].opcode <= 0x8E,
+              "the predecessor is still a TIE byte after the delta write");
+      }
+    }
+    {
+      Sequence seq = oneTrack();
+      seq.tracks[0].events.push_back(rest(0x20, 0, 48));
+      seq.tracks[0].events.push_back(note(0x21, 48, 62, 96));
+      auto moved = akseq::edit::moveNoteStart(seq, 0, 1, 96);
+      check(moved.ok(), "a note whose predecessor is a REST can move later: " +
+                            (moved.ok() ? std::string() : moved.error.detail));
+      if (moved.ok()) {
+        check(seq.tracks[0].events[1].tick == 96, "and it lands at 96 after the rest");
+        check(seq.tracks[0].events[0].category == Category::Rest &&
+                  seq.tracks[0].events[0].opcode >= 0x8F && seq.tracks[0].events[0].opcode <= 0x99,
+              "the predecessor is still a REST byte after the delta write");
+      }
+    }
+  }
   // ---- the first note has nothing to take time from ----------------------------------------------
   {
     Sequence seq = oneTrack();

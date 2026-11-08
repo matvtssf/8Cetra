@@ -113,6 +113,22 @@ class PianoRollView : public QAbstractScrollArea {
   // Replace the multi-selection with these (track, UNROLLED event index) pairs, for the shell's checks of
   // the group gesture. The shell resolves model indices to these; the view does not resolve them back.
   void setSelectionForCheck(const std::vector<std::pair<int, std::size_t>>& notes);
+
+  // THE REAL-GESTURE CHECK (2026-11-07). A box selection and a group drag driven by ACTUAL Qt mouse events on
+  // the viewport, exactly as the user performs them: press on empty grid, drag the marquee around notes,
+  // release, then press a selected note and drag it. The headless checks call the shell's edit functions
+  // directly, which is why they kept passing while the shipped gesture did nothing for the owner.
+  struct RealGroupDragReport {
+    bool viewVisible = false;
+    int selectedCount = -1;            // -1 = no two notes were visible to select
+    bool groupDragSeen = false;        // dragIsGroup_ after the press on a selected note
+    bool gestureEmitted = false;       // noteSelectionMoveRequested fired
+    int emittedDeltaKey = 0;
+    std::int32_t emittedDeltaTicks = 0;
+    std::vector<std::pair<int, std::size_t>> selected;  // the view's own selection after the marquee
+    std::string detail;  // why the check could not measure, if it could not
+  };
+  [[nodiscard]] RealGroupDragReport realGroupDragCheck(int track);
   // ONE COMPLETE TIME DRAG ON A NAMED NOTE through the view's own commit path - the shell calls this after
   // choosing a note the MODEL can move, because only it can resolve a model index to this pane's unrolled
   // index and tick. Returns the number of commit signals (1 when the gesture reached the shell).

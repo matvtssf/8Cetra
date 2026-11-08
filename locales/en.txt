@@ -710,6 +710,7 @@ status.loopmove = track {track}  moved {achieved} ticks (asked {requested})
 status.move.done = track {track}  note moved {achieved} ticks (asked {requested})
 status.move.group = moved {notes} selected notes by {ticks} ticks
 status.move.groupPitch = moved {notes} selected notes by {semitones} semitones
+status.move.partial = moved {moved} of {total} selected notes; {skipped} could not move ({detail})
 #. A note drag refused because the TRACK addresses the stream by byte offset (0xC8/0xC9 loops,
 #. 0xF0 branches). This is a property of the song, not of the note, and it affects every track here.
 status.move.looped = track {track}: this track uses counted loops or branches, so a note cannot be moved in time

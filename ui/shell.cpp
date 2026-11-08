@@ -8658,40 +8658,97 @@ void MainWindow::sourceMoveSelectedNotes(int deltaKey, std::int32_t deltaTicks) 
     }
     return static_cast<std::size_t>(-1);
   };
+  // A GROUP DRAG IS PARTIAL, NOT ALL-OR-NOTHING (2026-11-07). One note the monophonic source model cannot carry
+  // by the full distance must not cancel the other selected notes - the owner's box selection is a gesture about
+  // notes, and "nothing moved" is the worst answer to it. Each note is tried at the requested distance and, when
+  // the written span clamps or the predecessor refuses, at halved distances towards 1 tick; a note that cannot
+  // move at all is skipped and counted, and the rest move in one undo step.
+  struct SourceOutcome {
+    std::size_t moved = 0;
+    std::size_t skipped = 0;
+    std::string firstRefusal;
+  };
   const auto applyAll = [&targets, &findIndex, deltaKey, deltaTicks](
-                            akseq::codec::akao::Sequence& sequence) -> std::string {
+                            akseq::codec::akao::Sequence& sequence,
+                            SourceOutcome* outcome) {
     for (const Target& target : targets) {
       std::size_t index = findIndex(sequence, target);
-      if (index == static_cast<std::size_t>(-1)) return "a selected note disappeared from the model";
+      if (index == static_cast<std::size_t>(-1)) {
+        ++outcome->skipped;
+        if (outcome->firstRefusal.empty()) outcome->firstRefusal = "a selected note disappeared from the model";
+        continue;
+      }
       if (deltaKey != 0) {
         const int key = sequence.tracks[static_cast<std::size_t>(target.track)].events[index].key;
         auto result = akseq::edit::setSourceNoteKey(sequence, static_cast<std::size_t>(target.track), index,
                                                     key + deltaKey);
-        if (!result.ok()) return result.detail;
+        if (!result.ok()) {
+          ++outcome->skipped;
+          if (outcome->firstRefusal.empty()) outcome->firstRefusal = result.detail;
+          continue;
+        }
       }
       if (deltaTicks != 0) {
-        auto result = akseq::edit::moveSourceNote(sequence, static_cast<std::size_t>(target.track), index,
-                                                  target.tick + deltaTicks);
-        if (!result.ok()) return result.detail;
+        bool movedThisNote = false;
+        std::int32_t attempt = target.tick + deltaTicks;
+        for (int tryIndex = 0; tryIndex < 8 && !movedThisNote; ++tryIndex) {
+          auto result = akseq::edit::moveSourceNote(sequence, static_cast<std::size_t>(target.track), index,
+                                                    attempt);
+          if (result.ok()) {
+            if (result.movedTicks != 0) {
+              ++outcome->moved;
+            } else {
+              ++outcome->skipped;
+              if (outcome->firstRefusal.empty()) {
+                outcome->firstRefusal = "the note has no room to move further in this direction";
+              }
+            }
+            movedThisNote = true;
+            break;
+          }
+          if (outcome->firstRefusal.empty()) outcome->firstRefusal = result.detail;
+          std::size_t currentIndex = findIndex(sequence, target);
+          if (currentIndex == static_cast<std::size_t>(-1)) break;
+          const std::int32_t current =
+              sequence.tracks[static_cast<std::size_t>(target.track)].events[currentIndex].tick;
+          const std::int32_t next = current + (attempt - current) / 2;
+          if (next == attempt || next == current) break;
+          attempt = next;
+        }
+        if (!movedThisNote) ++outcome->skipped;
+      } else {
+        ++outcome->moved;
       }
     }
-    return {};
   };
 
+  SourceOutcome probeOutcome;
   akseq::codec::akao::Sequence probe = seq_;
-  const std::string refused = applyAll(probe);
-  if (!refused.empty()) {
-    statusBar()->showMessage(uiText("status.move.refused", {{"detail", refused}}));
+  applyAll(probe, &probeOutcome);
+  if (probeOutcome.moved == 0) {
+    statusBar()->showMessage(uiText("status.move.refused",
+                                    {{"detail", probeOutcome.firstRefusal.empty()
+                                                    ? std::string("no selected note can move")
+                                                    : probeOutcome.firstRefusal}}));
     return;
   }
-  applyAll(seq_);
+  SourceOutcome outcome;
+  applyAll(seq_, &outcome);
   const QString label =
       deltaTicks != 0
-          ? uiText("status.move.group", {{"notes", std::to_string(targets.size())},
+          ? uiText("status.move.group", {{"notes", std::to_string(outcome.moved)},
                                          {"ticks", std::to_string(deltaTicks)}})
-          : uiText("status.move.groupPitch", {{"notes", std::to_string(targets.size())},
+          : uiText("status.move.groupPitch", {{"notes", std::to_string(outcome.moved)},
                                               {"semitones", std::to_string(deltaKey)}});
   applyModelChange(label.toStdString().c_str());
+  if (outcome.skipped > 0) {
+    statusBar()->showMessage(
+        uiText("status.move.partial", {{"moved", std::to_string(outcome.moved)},
+                                       {"total", std::to_string(targets.size())},
+                                       {"skipped", std::to_string(outcome.skipped)},
+                                       {"detail", outcome.firstRefusal}}),
+        6000);
+  }
 }
 void MainWindow::sourceDeleteSelectedNotes() {
   if (roll_ == nullptr) return;
@@ -8921,51 +8978,103 @@ void MainWindow::moveSelectedNotes(int deltaKey, std::int32_t deltaTicks) {
     return a.index > b.index;
   });
 
-  // ONE GESTURE, ONE UNDO STEP, ALL OR NOTHING. The dry run on a copy means a note the format cannot move
-  // refuses the whole group before the model is touched; a half-moved selection would be worse than none.
-  const auto applyAll = [&targets, deltaKey, deltaTicks](
-                            akseq::codec::akao::Sequence& target,
-                            std::vector<akseq::edit::Shift>* allShifts) -> std::string {
+  // A GROUP DRAG MOVES WHAT THE FORMAT CAN MOVE, AND SAYS WHAT IT COULD NOT (2026-11-07).
+  //
+  // The owner's real gesture failed on a box selection of three notes with "cannot move: moveNoteStart: the
+  // preceding event's new length is not expressible in the delta-time table": ONE note's predecessor could not be
+  // lengthened by the full drag distance, and the all-or-nothing dry run therefore refused the WHOLE gesture, so
+  // nothing moved (the headless checks passed because they picked a pair that happened to be movable). Now each
+  // target is tried at the requested distance first and then at progressively smaller distances (halving towards
+  // 1 tick) when the delta table refuses the full one; a target that cannot move at all is skipped and counted,
+  // and the remaining notes still move in ONE undo step. A selection is a gesture about notes, not about the
+  // format's delta table, and "nothing moved" is the worst possible answer to it.
+  struct ApplyOutcome {
+    std::size_t moved = 0;
+    std::size_t skipped = 0;
+    std::string firstRefusal;
+  };
+  const auto applyAll = [&targets, deltaKey, deltaTicks](akseq::codec::akao::Sequence& target,
+                                                         std::vector<akseq::edit::Shift>* allShifts,
+                                                         ApplyOutcome* outcome) {
     for (const Target& item : targets) {
       std::size_t index = item.index;
       std::vector<akseq::edit::Shift> shifts;
       if (deltaKey != 0) {
         auto rKey = akseq::edit::setNoteKeyAcrossOctaves(target, static_cast<std::size_t>(item.track),
                                                          index, item.key + deltaKey, &shifts);
-        if (!rKey.ok()) return rKey.error.detail;
+        if (!rKey.ok()) {
+          ++outcome->skipped;
+          if (outcome->firstRefusal.empty()) outcome->firstRefusal = rKey.error.detail;
+          continue;
+        }
         index = rKey.value.eventIndex;
         if (allShifts != nullptr) allShifts->insert(allShifts->end(), shifts.begin(), shifts.end());
       }
       if (deltaTicks != 0) {
-        auto rMove = akseq::edit::moveNoteStart(target, static_cast<std::size_t>(item.track), index,
-                                                item.tick + deltaTicks);
-        if (!rMove.ok()) return rMove.error.detail;
+        bool movedThisNote = false;
+        std::int32_t attempt = item.tick + deltaTicks;
+        for (int tryIndex = 0; tryIndex < 8 && !movedThisNote; ++tryIndex) {
+          auto rMove = akseq::edit::moveNoteStart(
+              target, static_cast<std::size_t>(item.track), index, attempt);
+          if (rMove.ok()) {
+            if (rMove.value.movedTicks != 0) {
+              ++outcome->moved;
+            } else {
+              ++outcome->skipped;  // the format admits no movement for this one; say so rather than count it
+              if (outcome->firstRefusal.empty()) {
+                outcome->firstRefusal = "the delta-time table has no other position for this note";
+              }
+            }
+            movedThisNote = true;
+            break;
+          }
+          if (outcome->firstRefusal.empty()) outcome->firstRefusal = rMove.error.detail;
+          // HALVE TOWARDS THE NOTE'S OWN TICK: the next attempt is the midpoint between the refused target and
+          // the current start, which converges on the largest distance the table can express.
+          const std::int32_t current = target.tracks[static_cast<std::size_t>(item.track)]
+                                           .events[index]
+                                           .tick;
+          const std::int32_t next = current + (attempt - current) / 2;
+          if (next == attempt || next == current) break;
+          attempt = next;
+        }
+        if (!movedThisNote) ++outcome->skipped;
+      } else {
+        ++outcome->moved;  // a pitch-only group move counts a note per successful key change
       }
     }
-    return {};
   };
 
+  ApplyOutcome probeOutcome;
   akseq::codec::akao::Sequence probe = seq_;
-  const std::string refused = applyAll(probe, nullptr);
-  if (!refused.empty()) {
-    statusBar()->showMessage(uiText("status.move.refused", {{"detail", refused}}));
+  applyAll(probe, nullptr, &probeOutcome);
+  if (probeOutcome.moved == 0) {
+    statusBar()->showMessage(uiText("status.move.refused",
+                                    {{"detail", probeOutcome.firstRefusal.empty()
+                                                    ? std::string("no selected note can move")
+                                                    : probeOutcome.firstRefusal}}));
     return;
   }
 
   std::vector<akseq::edit::Shift> shifts;
-  const std::string failed = applyAll(seq_, &shifts);
+  ApplyOutcome outcome;
+  applyAll(seq_, &shifts, &outcome);
   const QString label =
       deltaTicks != 0
-          ? uiText("status.move.group", {{"notes", std::to_string(targets.size())},
+          ? uiText("status.move.group", {{"notes", std::to_string(outcome.moved)},
                                          {"ticks", std::to_string(deltaTicks)}})
-          : uiText("status.move.groupPitch", {{"notes", std::to_string(targets.size())},
+          : uiText("status.move.groupPitch", {{"notes", std::to_string(outcome.moved)},
                                               {"semitones", std::to_string(deltaKey)}});
   applyModelChange(label.toStdString().c_str(), std::move(shifts));
-  if (!failed.empty()) {
-    statusBar()->showMessage(uiText("status.move.refused", {{"detail", failed}}));
+  if (outcome.skipped > 0) {
+    statusBar()->showMessage(
+        uiText("status.move.partial", {{"moved", std::to_string(outcome.moved)},
+                                       {"total", std::to_string(targets.size())},
+                                       {"skipped", std::to_string(outcome.skipped)},
+                                       {"detail", outcome.firstRefusal}}),
+        6000);
   }
 }
-
 void MainWindow::deleteSelectedNotes() {
   if (isSourceByteDocument()) {
     sourceDeleteSelectedNotes();
@@ -11010,6 +11119,7 @@ std::vector<std::string> MainWindow::uiSelfTest() {
     for (const std::string& line : mixerRowSelfTest()) out.push_back(line);
     for (const std::string& line : effectRackSelfTest()) out.push_back(line);
     for (const std::string& line : noteDragSelfTest()) out.push_back(line);
+    for (const std::string& line : realGroupDragSelfTest()) out.push_back(line);
     for (const std::string& line : auditionSelfTest()) out.push_back(line);
     out.push_back(seekWiringSelfTest());
     out.push_back(timelineSeekSelfTest());
@@ -28260,6 +28370,109 @@ std::vector<std::string> MainWindow::effectRackSelfTest() {
 // version counted a signal the view never emits and reported PASS on zero commits; even a live commit says
 // nothing about the MODEL, and the model is where the user's bug was - the old handler wrote a tick and left
 // the deltas stale, so later notes were retimed while the drag itself looked fine.
+// THE REAL GESTURE, THROUGH THE SHIPPED WIRING (2026-11-07). The owner has now twice reported that a box
+// selection cannot be moved, while the checks above passed - because they call `commitTimeDragForCheck` and the
+// shell's move functions DIRECTLY. This check sends actual Qt mouse events to the piano roll's viewport: press on
+// empty grid, drag a marquee around notes, release, press a highlighted note, drag it, release. The shell's own
+// signal handlers run, so the result is the shipped path from mouse to model, not a bypass of it.
+std::vector<std::string> MainWindow::realGroupDragSelfTest() {
+  std::vector<std::string> out;
+  if (!hasSong() || roll_ == nullptr) {
+    out.push_back("real group drag: no song - not measured");
+    return out;
+  }
+  int track = selectedTrack();
+  if (track < 0) {
+    for (std::size_t t = 0; t < seq_.tracks.size(); ++t) {
+      bool hasNote = false;
+      for (const auto& e : seq_.tracks[t].events) {
+        if (e.category == akseq::codec::akao::Category::Note) {
+          hasNote = true;
+          break;
+        }
+      }
+      if (hasNote) {
+        track = static_cast<int>(t);
+        break;
+      }
+    }
+  }
+  if (track < 0) {
+    out.push_back("real group drag: no track with notes - not measured");
+    return out;
+  }
+  const auto noteRefs = [this]() {
+    std::vector<std::pair<std::int64_t, std::int32_t>> refs;
+    for (std::size_t t = 0; t < seq_.tracks.size(); ++t) {
+      for (const auto& e : seq_.tracks[t].events) {
+        if (e.category != akseq::codec::akao::Category::Note) continue;
+        refs.emplace_back((static_cast<std::int64_t>(t) << 32) | static_cast<std::int64_t>(e.offset), e.tick);
+      }
+    }
+    std::sort(refs.begin(), refs.end());
+    return refs;
+  };
+  const auto before = noteRefs();
+  const PianoRollView::RealGroupDragReport report = roll_->realGroupDragCheck(track);
+  QCoreApplication::processEvents();
+  const auto after = noteRefs();
+  std::vector<std::pair<std::int64_t, std::int32_t>> removed;
+  std::vector<std::pair<std::int64_t, std::int32_t>> added;
+  std::size_t b = 0;
+  std::size_t a = 0;
+  while (b < before.size() || a < after.size()) {
+    if (b == before.size()) {
+      added.push_back(after[a++]);
+    } else if (a == after.size()) {
+      removed.push_back(before[b++]);
+    } else if (before[b] == after[a]) {
+      ++b;
+      ++a;
+    } else if (before[b] < after[a]) {
+      removed.push_back(before[b++]);
+    } else {
+      added.push_back(after[a++]);
+    }
+  }
+  std::size_t movedForward = 0;
+  for (const auto& gone : removed) {
+    for (const auto& made : added) {
+      if (made.first != gone.first) continue;
+      if (made.second > gone.second) ++movedForward;
+      break;
+    }
+  }
+  char line[320];
+  std::snprintf(line, sizeof(line),
+                "real group drag: viewVisible=%d selected=%d groupFlag=%d emitted=%d deltaKey=%d "
+                "deltaTicks=%d removed=%zu added=%zu movedForward=%zu",
+                report.viewVisible ? 1 : 0, report.selectedCount, report.groupDragSeen ? 1 : 0,
+                report.gestureEmitted ? 1 : 0, report.emittedDeltaKey, report.emittedDeltaTicks,
+                removed.size(), added.size(), movedForward);
+  const std::string status = statusBar() != nullptr ? statusBar()->currentMessage().toStdString() : std::string();
+  if (!status.empty()) {
+    char statusLine[420];
+    std::snprintf(statusLine, sizeof(statusLine), "real group drag: status - %.360s", status.c_str());
+    out.push_back(statusLine);
+  }
+  out.push_back(line);
+  if (!report.detail.empty()) out.push_back("real group drag: detail - " + report.detail);
+  const bool boxWorks = report.viewVisible && report.selectedCount >= 2 && report.groupDragSeen &&
+                        report.gestureEmitted && report.emittedDeltaTicks != 0;
+  out.push_back(std::string("real group drag: ") + (boxWorks ? "PASS" : "FAIL") +
+                ": real mouse events box-select notes and the press on a selected note starts a group drag");
+  const bool modelWorks = removed.size() >= 1 && removed.size() == added.size() &&
+                          movedForward == removed.size() &&
+                          (report.selectedCount < 0 || removed.size() <= static_cast<std::size_t>(report.selectedCount));
+  char movedLine[240];
+  std::snprintf(movedLine, sizeof(movedLine),
+                "real group drag: selected=%d model moved=%zu (the rest are positions the format cannot "
+                "express; they are reported, never silently dropped)", report.selectedCount, removed.size());
+  out.push_back(movedLine);
+  out.push_back(std::string("real group drag: ") + (modelWorks ? "PASS" : "FAIL") +
+                ": the dragged selection moved forward in the model and the other notes kept their ticks");
+  return out;
+}
 std::vector<std::string> MainWindow::noteDragSelfTest() {
   std::vector<std::string> out;
   if (roll_ == nullptr || !hasSong()) {
