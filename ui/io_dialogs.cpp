@@ -766,11 +766,13 @@ std::filesystem::path pathFromUtf8(const std::string& text) {
 
 bool importMidi(QWidget* parent, const Theme& theme, akseq::codec::akao::Sequence& seq,
                 const akseq::config::InstrumentModel& model, const std::string& initialTargetDriverId,
-                const QString& libraryLabel, const QString& path, std::string* chosenTargetDriverId,
-                akseq::edit::NoteVelocities* velocities, std::vector<std::string>* report,
-                std::vector<std::string>* applied, QString* error) {
+                const QString& catalogueLabel, const QString& path,
+                std::string* chosenTargetDriverId, akseq::edit::NoteVelocities* velocities,
+                std::vector<std::string>* report, std::vector<std::string>* applied,
+                std::shared_ptr<const akseq::sf2::Sf2ImportResult>* patchLibrary, QString* error) {
   if (error != nullptr) error->clear();
   if (chosenTargetDriverId != nullptr) chosenTargetDriverId->clear();
+  if (patchLibrary != nullptr) patchLibrary->reset();
 
   // STAGE 1 — analyse, then show the optimization modal (docs/153 §153.2). The analysis is the same parse
   // the converter reads, so the detected report the user approves and the conversion that runs cannot
@@ -782,7 +784,10 @@ bool importMidi(QWidget* parent, const Theme& theme, akseq::codec::akao::Sequenc
     setError(error, failure.empty() ? std::string("MIDI analysis failed") : failure);
     return false;
   }
-  MidiImportDialog dialog(theme, std::move(analysis), initialTargetDriverId, libraryLabel, parent);
+  // THE MODAL OWNS THE SOUND LIBRARY ROW (docs/160 §160.3): it re-analyses the same file against whichever
+  // catalogue the user selects, so the model handed in only seeds the "Current instrument list" entry.
+  MidiImportDialog dialog(theme, std::move(analysis), initialTargetDriverId, path, model,
+                          catalogueLabel, parent);
   if (dialog.exec() != QDialog::Accepted) return false;
   // THE PICKER'S SELECTION IS THE TARGET THE CONVERSION RUNS FOR — it may differ from the id the modal
   // was seeded with, and the caller adopts the session with the same machine (see the header).
@@ -794,12 +799,15 @@ bool importMidi(QWidget* parent, const Theme& theme, akseq::codec::akao::Sequenc
   akseq::codec::akao::Sequence imported;
   akseq::midi::MidiImportOptions options;
   options.targetDriverId = targetDriverId;
+  // THE CATALOGUE THE MODAL ACTUALLY SHOWED is the one the conversion must resolve through: the user can
+  // import a SoundFont or pick the GM numbering on the Sound library row, and both change the model the
+  // detected pane was built from (docs/160 §160.2).
   options.choices = dialog.choices();
   std::vector<std::string> lines;
   std::vector<std::string> appliedLines;
   akseq::edit::NoteVelocities importedVelocities;
-  const bool ok = akseq::midi::importMidi(songPathString(path), imported, model, options, &failure,
-                                          &importedVelocities, &lines, &appliedLines);
+  const bool ok = akseq::midi::importMidi(songPathString(path), imported, dialog.effectivePatchModel(),
+                                          options, &failure, &importedVelocities, &lines, &appliedLines);
   if (!ok) {
     setError(error, failure.empty() ? std::string("MIDI import failed") : failure);
     return false;
@@ -809,6 +817,10 @@ bool importMidi(QWidget* parent, const Theme& theme, akseq::codec::akao::Sequenc
   // The Impulse Tracker target keeps velocity in the side table, not in the sequence: hand it back or the
   // imported accents are lost before they ever reach Playback/undo/export (audit finding).
   if (velocities != nullptr) *velocities = std::move(importedVelocities);
+  // A SoundFont imported FROM INSIDE THE MODAL is the session's sound library from here on: the caller
+  // adopts the parsed file (PCM included) like File > Import SoundFont does. The parse and the conversion
+  // share one object, so the library the caller adopts is the catalogue the song was converted against.
+  if (patchLibrary != nullptr) *patchLibrary = dialog.soundFontLibrary();
   seq = std::move(imported);
   return true;
 }
@@ -817,13 +829,19 @@ bool importMidi(QWidget* parent, const Theme& theme, akseq::codec::akao::Sequenc
 // SoundFont (sound library)
 // ---------------------------------------------------------------------------
 
+QString chooseSoundFontFile(QWidget* parent, const QString& title) {
+  QString path;
+  const QString filter = fileFilter(locText("io.filter.soundfont"), QStringLiteral("*.sf2"));
+  if (!chooseOpenFile(parent, title, filter, path)) return {};
+  return path;
+}
+
 bool importSoundFont(QWidget* parent, const Theme& theme, akseq::sf2::Sf2ImportResult& out,
                      std::vector<std::string>* report, QString* error) {
   (void)theme;
   if (error != nullptr) error->clear();
-  QString path;
-  const QString filter = fileFilter(locText("io.filter.soundfont"), QStringLiteral("*.sf2"));
-  if (!chooseOpenFile(parent, locText("io.title.importSoundFont"), filter, path)) return false;
+  const QString path = chooseSoundFontFile(parent, locText("io.title.importSoundFont"));
+  if (path.isEmpty()) return false;  // cancelled: *error stays empty, per the convention at the top
   std::string failure;
   std::optional<akseq::sf2::Sf2ImportResult> imported =
       akseq::sf2::importSf2File(songPathString(path), &failure);

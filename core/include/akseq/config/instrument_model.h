@@ -24,6 +24,7 @@
 #include <cstdint>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "akseq/config/instrument_layout.h"
@@ -411,6 +412,72 @@ bool loadInstrumentJson(const std::string& jsonText, InstrumentModel& model, std
 
 // Write instrument JSON representing the model's samples/instruments with GM patches and bank numbers.
 [[nodiscard]] std::string writeInstrumentJson(const InstrumentModel& model);
+
+// ---------------------------------------------------------------------------
+// THE PATCH CATALOGUE A MIDI IMPORT RESOLVES GM PROGRAMS AGAINST (docs/160)
+// ---------------------------------------------------------------------------
+//
+// WHY THIS EXISTS. A MIDI file addresses programs in the GENERAL MIDI numbering ("GM 73 is the flute"),
+// while the sequence we import into addresses a DRIVER's own programs (FF7 program 46 is also the flute,
+// but the number a `0xA1 ProgramChange` writes is the driver's). The join between the two numberings is
+// the driver's instrument definitions: `instruments/ff7.instruments.json` hard-codes the GM patch for
+// every FF7 program, and that is the table the import must resolve through. MEASURED DEFECT THIS
+// REPLACES (2026-11-07, the user): "the midi patches don't seem to match the instrument GM patch
+// numbers used in the output drivers". On a bare launch no song has ever loaded, so the shell's
+// instrument model was EMPTY when the import ran: the modal showed `channel 1: program 57` and the
+// converter wrote the raw GM number as the program, because there was nothing to match it against.
+// The FF7 catalogue's GM numbers were on disk and unused.
+//
+// WHAT THE IMPORT NEEDS FROM THIS FILE, in the order it asks:
+//   1. a model built from the OUTPUT DRIVER's own catalogue (`instrumentModelFromDriverCatalogue`),
+//   2. the standard GM numbering when the target has no instrument list of its own
+//      (`standardGeneralMidiModel`), and
+//   3. a count for the report and the modal (`summarizeGmCatalogue`) so a user can tell a matched
+//      patch from an unmatched one instead of guessing.
+
+// How much of a catalogue actually talks General MIDI. `declaring` counts instruments whose
+// `generalMidiPatch` is a real GM program (0..127, any bank); `distinctPatches` counts the distinct
+// program numbers those instruments claim, which is the number the modal and the report quote ("55 of
+// 128 programs declare a GM patch"). A catalogue with `declaring == 0` cannot resolve a MIDI import at
+// all and must be named as such rather than used silently.
+struct GmCatalogueSummary {
+  int programs = 0;        // instruments in the model (128 for a full program table)
+  int declaring = 0;       // instruments carrying a GM patch 0..127
+  int distinctPatches = 0; // distinct GM patch numbers among those instruments
+
+  [[nodiscard]] bool usable() const noexcept { return declaring > 0; }
+};
+
+[[nodiscard]] GmCatalogueSummary summarizeGmCatalogue(const InstrumentModel& model) noexcept;
+
+// THE MODEL BUILT FROM AN OUTPUT DRIVER'S OWN INSTRUMENT CATALOGUE FILE.
+//
+// PROGRAM-INDEXED CATALOGUES ONLY. A catalogue answers this question only when its keys are the program
+// numbers a `ProgramChange` may write, because the model's `Instrument::program` is exactly that byte.
+// For `ff7` that holds: `instruments/ff7.instruments.json` is keyed 0..127 by FF7 program, and the file
+// carries each program's GM patch/bank, its drum flag and its drum note. It does NOT hold for `ff4`
+// (keyed by the ROM's sample id) or `ff5` (keyed by library index): writing those keys as programs would
+// address a different sound, so those drivers answer empty here and the caller falls back with a reason.
+//
+// AN EMPTY MODEL IS A NORMAL ANSWER - an unknown driver id, a driver this build has no catalogue for,
+// or a catalogue this function does not consider program-indexed. It must never fall back to another
+// driver's list: that is how a GM import ends up addressing FF7 programs on an FF5 target.
+[[nodiscard]] InstrumentModel instrumentModelFromDriverCatalogue(std::string_view driverId);
+
+// THE STANDARD GENERAL MIDI CATALOGUE, for a target with no instrument list of its own.
+//
+// Program N IS GM patch N (0..127, names from the GM program list), so an import through this model
+// writes the FILE's GM numbers unchanged - the honest answer when there is no driver catalogue to
+// translate into. This is also the catalogue that makes a GM-oriented writer agree with the MIDI file:
+// the Impulse Tracker instrument header has a "MIDI program" field, and an IT export of a model built
+// this way names the GM patch number the file specified.
+//
+// PERCUSSION. GM selects a kit piece by NOTE (35..81), never by program, and the model addresses drums by
+// `Instrument::drumNote` with a program of its own. A GM-only catalogue therefore carries one Drum-kind
+// instrument per percussion note, with the programs 128 + (note - 35) - numbers no GM program claims, so
+// a melodic program 0..127 can never select a drum piece by accident. The import's channel-10 path finds
+// them by note, exactly as it finds a driver catalogue's kit rows.
+[[nodiscard]] InstrumentModel standardGeneralMidiModel();
 
 // Build the model from a bank's articulation count plus whatever names were loaded.
 //

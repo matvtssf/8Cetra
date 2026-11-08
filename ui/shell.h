@@ -1076,6 +1076,15 @@ class MainWindow : public QMainWindow {
   // With no song loaded the import BECOMES the session — the user picked the output driver in the modal's
   // picker, and that choice names the fresh session's system the way the New Song dialog's does.
   void importMidiFromOpen(const QString& path);
+  // THE CATALOGUE A MIDI IMPORT RESOLVES THE FILE'S GM PROGRAMS THROUGH (docs/160 §160.2), decided in this
+  // order: a loaded SoundFont sound library; the output driver's OWN program-indexed instrument catalogue
+  // (`instruments/ff7.instruments.json` for FF7 — the user's "the imported MIDI should be trying to use
+  // those if they exist"); the session's instrument list when it declares GM patches; and the standard GM
+  // numbering otherwise. The chain exists because a bare launch has NO instrument list at all, which is
+  // why the import used to write the file's raw GM numbers as programs. `label` receives the English
+  // diagnostic name the modal note and the conversion report print (it may be null).
+  [[nodiscard]] akseq::config::InstrumentModel midiPatchCatalogueModel(
+      const std::string& targetDriverId, QString* label) const;
   // THE ADOPTION STEP `importMidiFromOpen` AND `importMidiForCheck` SHARE. `ui::importMidi` (the dialog
   // body) has already put the converted sequence into `seq_`; this takes the rest of the session from the
   // old song to the imported one: the report, the IT velocity side table, the document/undo/selection/

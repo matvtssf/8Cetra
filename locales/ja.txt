@@ -550,7 +550,7 @@ status.track.unsoloed = トラック {track} ソロ解除 ({count} ソロ中)
 
 io.midi.import = MIDI読み込み
 io.sf2.import = SoundFont読み込み
-io.sf2.loaded = サウンドライブラリ: %1（サンプル %2、プリセット %3）
+io.sf2.loaded = サウンドライブラリ: {library}（サンプル {samples}、プリセット {presets}）
 io.filter.project = 8CT プロジェクト (*.8ct)
 io.title.saveProject = プロジェクトに保存
 io.project.opened = プロジェクト: %1
@@ -902,6 +902,8 @@ io.filter.manifest = 楽器マニフェスト
 io.filter.midi = MIDI ファイル
 io.filter.psf = MiniPSF ファイル
 io.filter.sf2 = SoundFont 2 バンク
+#. MIDI読み込みモーダルのサウンドライブラリ行と File > Import SoundFont が共有する `.sf2` ピッカーの説明行。
+io.filter.soundfont = SoundFont 2 バンク
 io.filter.snesRom = SNES ROM ファイル (*.sfc *.smc)
 io.filter.spc = SNES サウンドスナップショット (*.spc)
 io.filter.individual = SPC / PSF ファイル (*.spc *.psf *.minipsf)
@@ -979,8 +981,22 @@ midiimport.repeats.markers = ファイルのループマーカーを曲ループ
 midiimport.repeats.passes = 最小繰り返し回数
 midiimport.repeats.unavailable = この対象はカウントループを展開するため、繰り返し小節はそのまま書き込まれます。
 midiimport.aftertouch.unavailable = この対象にはアフタータッチの経路がないため、チャンネルプレッシャーは未変換のままです。
-midiimport.target.note = 対象の注意: %1
-midiimport.library = サウンドライブラリ: %1
+midiimport.target.note = 対象の注意: {note}
+midiimport.library = サウンドライブラリ: {library}
+#. THE SOUND LIBRARY ROW (docs/160 §160.3). `midiimport.library.note.*` は `config::summarizeGmCatalogue`
+#. の {declaring}/{programs} を受け取ります。SoundFont の行は {name}/{samples}/{presets}、
+#. 「現在の楽器リスト」の行は {catalogue} も受け取ります。
+midiimport.section.library = サウンドライブラリ
+midiimport.library.source = パッチの照合
+midiimport.library.current = 現在の楽器リスト
+midiimport.library.soundfont = SoundFont ライブラリを読み込む...
+midiimport.library.gm = General MIDI 番号（楽器リストなし）
+midiimport.library.pick = SoundFont ライブラリの読み込み
+midiimport.library.error = SoundFont を使用できません: {detail}
+midiimport.library.note.current = パッチの照合には {catalogue} を使用します: {programs} プログラム中 {declaring} が GM パッチを宣言しています。
+midiimport.library.note.soundfont = パッチの照合には読み込んだサウンドライブラリ「{name}」（サンプル {samples}、プリセット {presets}）を使用します: {programs} プログラム中 {declaring} が GM パッチを宣言しています。
+midiimport.library.note.gm = パッチの照合には General MIDI 番号を使用します: ファイルの GM 番号がそのまま書き込まれます。
+midiimport.library.note.unsuitable = このカタログは GM パッチをひとつも宣言していないため、MIDI の読み込みを解決できません: ファイルの GM 番号がそのまま書き込まれます。
 midiimport.import = 読み込み
 io.title.driverBase = ドライバーベース文書を選択（お持ちの FF9 PSF または ff8.psflib）
 io.filter.driverBase = PSF / psflib (*.psf *.minipsf *.psflib)

@@ -24,6 +24,7 @@
 #include <QDialog>
 #include <QString>
 
+#include <memory>
 #include <string>
 
 class QCheckBox;
@@ -32,6 +33,10 @@ class QLabel;
 class QPlainTextEdit;
 class QMouseEvent;
 class QSpinBox;
+
+namespace akseq::sf2 {
+struct Sf2ImportResult;
+}
 
 namespace akseq::ui {
 
@@ -44,11 +49,18 @@ class MidiImportDialog : public QDialog {
   // readout: the registered output drivers are all selectable, because the card's MIDI route can run
   // with no session at all and the user's "the driver that the user will want to use" is a choice, not a
   // fact about the file. The capability table decides which families may be offered natively.
-  // `libraryLabel` names the SF2 sound library the import will patch-match against, when one is loaded
-  // (docs/153 §153.7).
+  //
+  // `midiFilePath` is the file the analysis came from: the Sound library row re-runs the analysis with
+  // the new catalogue, and that needs the path (docs/160 §160.3).
+  //
+  // `currentModel` is the catalogue the caller already resolved for the target — the "Current instrument
+  // list" entry means exactly this model, and `currentCatalogueLabel` is its English diagnostic name (the
+  // FF7 catalogue's file, "the session instrument list", ...), which the note and the conversion report
+  // print. The dialog never guesses a caller's catalogue: it shows what it was handed and names it.
   MidiImportDialog(const Theme& theme, akseq::midi::MidiAnalysis analysis,
-                   std::string targetDriverId, const QString& libraryLabel = QString(),
-                   QWidget* parent = nullptr);
+                   std::string targetDriverId, QString midiFilePath,
+                   akseq::config::InstrumentModel currentModel,
+                   const QString& currentCatalogueLabel = QString(), QWidget* parent = nullptr);
 
   // The policies the user chose. Valid after Accepted.
   [[nodiscard]] const akseq::midi::MidiImportChoices& choices() const { return choices_; }
@@ -56,6 +68,17 @@ class MidiImportDialog : public QDialog {
   // THE TARGET THE CONVERSION MUST RUN FOR: the picker's selection, which may differ from the id the
   // constructor was given. The caller both converts with it and adopts the session with it.
   [[nodiscard]] const std::string& targetDriverId() const { return targetDriverId_; }
+
+  // THE CATALOGUE THE CONVERSION MUST PATCH-MATCH AGAINST, which is the Sound library row's answer and
+  // not necessarily the model the constructor was given (the user can import a SoundFont or pick the
+  // standard GM numbering). The caller converts with THIS model (docs/160 §160.2/§160.3).
+  [[nodiscard]] const akseq::config::InstrumentModel& effectivePatchModel() const { return *patchModel_; }
+
+  // The SoundFont the user imported from inside this modal, if any. The caller adopts it as the
+  // session's sound library exactly like File > Import SoundFont (docs/160 §160.3).
+  [[nodiscard]] std::shared_ptr<const akseq::sf2::Sf2ImportResult> soundFontLibrary() const {
+    return soundFont_;
+  }
 
   // One line for `--report` and the headless shot check: what the dialog would import with.
   [[nodiscard]] QString summary() const;
@@ -73,11 +96,39 @@ class MidiImportDialog : public QDialog {
   // do not depend on the target, so the analysis is not re-run — only what the target offers is recomputed.
   void refreshForTarget();
   [[nodiscard]] QString calibrationSummary() const;
+  // THE DETECTED PANE HAS ONE BUILDER. The constructor and a Sound library change both rebuild it from
+  // `analysis_`, so the pane a change produces cannot drift from the pane the modal opened with.
+  void rebuildDetectedPane();
+  // THE SOUND LIBRARY ROW (docs/160 §160.3): choosing an entry re-decides the catalogue patch matching
+  // uses, and a SoundFont entry opens the `.sf2` picker immediately. Failure or cancel puts the combo back
+  // on the previous entry, so the row always shows the catalogue actually in force.
+  void onLibrarySourceChanged(int index);
+  // One sentence under the row: which catalogue is in force and how much of it declares a GM patch, or
+  // that the catalogue cannot resolve an import at all (warning colour through `theme_`).
+  void rebuildLibraryNote();
+  // A failed pick (or a SoundFont that cannot be used) is written into the note in the warning colour,
+  // because the combo has already gone back to the catalogue in force: silence would read as a no-op.
+  void showLibraryFailure(const QString& detail);
+  [[nodiscard]] QString patchCatalogueLabel() const;
 
   Theme theme_;
   akseq::midi::MidiAnalysis analysis_;
   std::string targetDriverId_;
   akseq::midi::MidiImportChoices choices_;
+  // THE FILE THE ANALYSIS CAME FROM, kept for the re-analysis a library change runs (same file, same
+  // target, new catalogue — the pane and the conversion cannot then disagree about a channel's program).
+  QString midiFilePath_;
+  // The caller's catalogue ("Current instrument list") and its diagnostic label, plus the standard GM
+  // model and any SoundFont imported from inside the modal. `patchModel_` POINTS AT the active one, so
+  // `effectivePatchModel()` hands the caller the same object the analysis and the note were built from.
+  akseq::config::InstrumentModel currentModel_;
+  akseq::config::InstrumentModel gmModel_;
+  QString currentCatalogueLabel_;
+  std::shared_ptr<const akseq::sf2::Sf2ImportResult> soundFont_;
+  QString soundFontPath_;
+  const akseq::config::InstrumentModel* patchModel_ = nullptr;
+  int libraryPreviousIndex_ = 0;
+  bool libraryRevert_ = false;
 
   QComboBox* preset_ = nullptr;
   QComboBox* targetDriver_ = nullptr;
@@ -118,9 +169,13 @@ class MidiImportDialog : public QDialog {
   bool loopDetected_ = false;
   QLabel* budget_ = nullptr;
   QPlainTextEdit* detected_ = nullptr;
+  // THE SOUND LIBRARY ROW (docs/160 §160.3): the entry picker and its note, under the Output driver.
+  // Entry 0 is the caller's current list, 1 is a SoundFont imported from inside this modal, 2 is the
+  // standard GM numbering; `libraryPreviousIndex_` is what a failed pick/cancel reverts to.
+  QComboBox* librarySource_ = nullptr;
+  QLabel* libraryNote_ = nullptr;
   // Set by showEvent (see the honest-minimum note there).
   bool minimumSizePinned_ = false;
-  QString libraryLabel_;
 };
 
 }  // namespace akseq::ui

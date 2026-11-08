@@ -673,7 +673,7 @@ status.track.soloed = track {track} soloed ({count} soloed)
 #. Operation names shown in status lines: "{what} complete" / "{what} failed".
 io.midi.import = MIDI import
 io.sf2.import = SoundFont import
-io.sf2.loaded = Sound library: %1 (%2 samples, %3 presets)
+io.sf2.loaded = Sound library: {library} ({samples} samples, {presets} presets)
 io.filter.project = 8CT projects (*.8ct)
 io.title.saveProject = Save Project
 io.project.opened = Project: %1
@@ -1092,6 +1092,9 @@ io.filter.manifest = Instrument manifests
 io.filter.midi = MIDI files
 io.filter.psf = MiniPSF files
 io.filter.sf2 = SoundFont 2 banks
+#. The description line of the shared `.sf2` picker (the MIDI import modal's Sound library row and
+#. File > Import SoundFont ask for the same file). Referenced through `io.filter.soundfont`.
+io.filter.soundfont = SoundFont 2 banks
 io.filter.snesRom = SNES ROM files (*.sfc *.smc)
 io.filter.spc = SNES sound snapshots (*.spc)
 io.filter.individual = SPC / PSF files (*.spc *.psf *.minipsf)
@@ -1170,8 +1173,23 @@ midiimport.repeats.markers = Use the file's loop markers for the song loop
 midiimport.repeats.passes = Minimum repeats
 midiimport.repeats.unavailable = This target expands counted loops; repeated bars stay written out.
 midiimport.aftertouch.unavailable = This target has no aftertouch routing; channel pressure stays unmapped.
-midiimport.target.note = Target note: %1
-midiimport.library = Sound library: %1
+midiimport.target.note = Target note: {note}
+midiimport.library = Sound library: {library}
+#. THE SOUND LIBRARY ROW (docs/160 §160.3): the user's "the import soundfont library option should be in the
+#. MIDI open modal". It decides which catalogue the file's GM programs are translated through. The note keys
+#. take {declaring}/{programs} from `config::summarizeGmCatalogue`; the SoundFont note also takes {name},
+#. {samples} and {presets}, and {catalogue} names whatever list the current entry is.
+midiimport.section.library = Sound library
+midiimport.library.source = Patch matching
+midiimport.library.current = Current instrument list
+midiimport.library.soundfont = Import a SoundFont library...
+midiimport.library.gm = General MIDI numbers (no instrument list)
+midiimport.library.pick = Import a SoundFont library
+midiimport.library.error = The SoundFont could not be used: {detail}
+midiimport.library.note.current = Patch matching uses {catalogue}: {declaring} of {programs} programs declare a GM patch.
+midiimport.library.note.soundfont = Patch matching uses the imported sound library "{name}" ({samples} sample(s), {presets} preset(s)): {declaring} of {programs} programs declare a GM patch.
+midiimport.library.note.gm = Patch matching uses the General MIDI numbering: the file's GM numbers are written unchanged.
+midiimport.library.note.unsuitable = This catalogue declares no GM patch, so it cannot resolve a MIDI import: the file's GM numbers would be written unchanged.
 midiimport.import = Import
 io.title.driverBase = Choose the driver base document (your own FF9 PSF or ff8.psflib)
 io.filter.driverBase = PSF / psflib (*.psf *.minipsf *.psflib)

@@ -931,12 +931,12 @@ void testSourceTrackPatchesAndLaneImmutability() {
                                             std::to_string(result.sequence.noteCount));
 
   const std::string report = reportText(result);
-  check(report.find("patch: source track 0 \"Part A (flute)\": GM 73 bank 0 -> FF7 program 46 \"flute\"") !=
+  check(report.find("patch: source track 0 \"Part A (flute)\": GM 73 bank 0 -> program 46 \"flute\"") !=
             std::string::npos,
-        "source parts: the report names the flute part, its GM pair and its FF7 program");
-  check(report.find("patch: source track 1 \"Part B (trumpet)\": GM 56 bank 0 -> FF7 program 49 \"trumpet\"") !=
+        "source parts: the report names the flute part, its GM pair and the program it resolved to");
+  check(report.find("patch: source track 1 \"Part B (trumpet)\": GM 56 bank 0 -> program 49 \"trumpet\"") !=
             std::string::npos,
-        "source parts: the report names the trumpet part, its GM pair and its FF7 program");
+        "source parts: the report names the trumpet part, its GM pair and the program it resolved to");
   check(report.find("a used lane never changes program") != std::string::npos,
         "source parts: the report states the lane immutability law");
 }
@@ -982,11 +982,12 @@ void testGmAmbiguityReportNamesCandidates() {
             std::to_string(pc != nullptr ? pc->operand : -1) + ")");
 
   const std::string report = reportText(result);
-  check(report.find("patches: 1 program change(s) on 1 source track(s), 1 resolved") != std::string::npos,
-        "GM 48: the summary counts the change and the resolution");
-  check(report.find("patch: source track 0 \"Strings 1\": GM 48 bank 0 -> FF7 program 42 \"strings\"") !=
+  check(report.find("patches: 1 program change(s) on 1 source track(s), 1 resolved through the "
+                    "instrument definitions' GM settings (catalogue not named)") != std::string::npos,
+        "GM 48: the summary counts the change, the resolution, and that no catalogue was named");
+  check(report.find("patch: source track 0 \"Strings 1\": GM 48 bank 0 -> program 42 \"strings\"") !=
             std::string::npos,
-        "GM 48: the per-track line names the source and the resolved FF7 instrument");
+        "GM 48: the per-track line names the source and the resolved instrument");
   check(report.find("patch ambiguity: GM 48 bank 0 -> program 42 \"strings\"") != std::string::npos,
         "GM 48: the ambiguity line names the resolution it made");
   check(report.find("6 instruments claim GM 48") != std::string::npos,
@@ -994,6 +995,145 @@ void testGmAmbiguityReportNamesCandidates() {
   check(report.find("60 gSTR (bank 1)") != std::string::npos &&
             report.find("84 stringsF (bank 5)") != std::string::npos,
         "GM 48: the ambiguity line names the other claimants and their banks");
+}
+
+// THE BARE-LAUNCH DEFECT, PINNED IN THE CORE (docs/160). On a first launch no song has ever loaded, so the
+// shell handed the importer an EMPTY instrument model. Nothing could resolve the file's GM programs, so the
+// raw GM number was written as the program -- which is the only honest number when no catalogue declares the
+// patch -- but the report said "resolved" and the modal showed `program 57` with no instrument. The core now
+// (a) still writes the file's own number and (b) counts the unresolved changes, so the shell can tell the user
+// that the number is a GM number rather than a resolved driver program.
+void testEmptyModelKeepsTheGmNumberAndReportsItUnresolved() {
+  using namespace akseq::codec::akao;
+  const akseq::config::InstrumentModel emptyModel;  // exactly what a bare launch holds
+  TrackBuilder t;
+  t.trackName(0, "Trombone");
+  t.pc(0, 0, 57);
+  t.noteOn(0, 0, 60, 100);
+  t.noteOff(48, 0, 60);
+  std::string err;
+  akseq::midi::MidiImportResult result;
+  check(runImportWithModel(assemble(0, 48, {finish(t)}), emptyModel, result, "ff7", &err),
+        "empty model: the program-change file imports: " + err);
+  const Event* pc = findEvent(result.sequence.tracks[0], 0xA1, Category::Control);
+  check(pc != nullptr && pc->operand == 57,
+        "empty model: GM 57 is written as program 57, got " +
+            std::to_string(pc != nullptr ? pc->operand : -1));
+  const std::string report = reportText(result);
+  check(report.find("patches: 1 program change(s) on 1 source track(s), 0 resolved through the "
+                    "instrument definitions' GM settings (catalogue not named)") != std::string::npos,
+        "empty model: the summary resolves nothing and says no catalogue was named");
+  check(report.find("patches: 1 program change(s) found no instrument for their GM patch; the GM number "
+                    "was written as the program (each is named below)") != std::string::npos,
+        "empty model: the unresolved summary counts the change");
+  check(report.find("patch: source track 0 \"Trombone\": GM 57 bank 0 -> no instrument declares this GM "
+                    "patch (the GM number is used as the program)") != std::string::npos,
+        "empty model: the per-change line says why the GM number itself was written");
+  bool appliedLine = false;
+  for (const std::string& line : result.applied) {
+    if (line == "patches: catalogue not named") appliedLine = true;
+  }
+  check(appliedLine, "empty model: the applied line says the catalogue is not named");
+}
+
+// A CATALOGUE THAT DECLARES THE PATCH RESOLVES IT (docs/160). The trombone is this project's own example:
+// FF7 program 33 is "trombone" and its instrument definitions declare GM patch 57, so a MIDI file that
+// selects GM 57 must be written as program 33, not as 57.
+void testCatalogueResolvesTheGmPatchToItsProgram() {
+  using namespace akseq::codec::akao;
+  using namespace akseq::config;
+  InstrumentModel model = modelFromBank(128, InstrumentNames{});
+  auto* trombone = const_cast<Instrument*>(model.instrumentForProgram(33));
+  check(trombone != nullptr, "catalogue: the model has program 33");
+  if (trombone != nullptr) {
+    trombone->name = "trombone";
+    trombone->generalMidiPatch = 57;
+    trombone->generalMidiBank = 0;
+  }
+  TrackBuilder t;
+  t.trackName(0, "Trombone");
+  t.pc(0, 0, 57);
+  t.noteOn(0, 0, 60, 100);
+  t.noteOff(48, 0, 60);
+  akseq::midi::MidiImportOptions options;
+  options.targetDriverId = "ff7";
+  akseq::midi::MidiImportResult result;
+  std::string err;
+  check(runImportWithOptions(assemble(0, 48, {finish(t)}), model, options, result, &err),
+        "catalogue: the file imports: " + err);
+  const Event* pc = findEvent(result.sequence.tracks[0], 0xA1, Category::Control);
+  check(pc != nullptr && pc->operand == 33,
+        "catalogue: GM 57 resolves to program 33 (the trombone), got " +
+            std::to_string(pc != nullptr ? pc->operand : -1));
+  const std::string report = reportText(result);
+  check(report.find("GM 57 bank 0 -> program 33 \"trombone\"") != std::string::npos,
+        "catalogue: the per-change line names the resolved program and its instrument");
+  check(report.find("found no instrument") == std::string::npos,
+        "catalogue: a resolved change produces no unresolved summary");
+}
+
+// THE HEADER NAMES THE CATALOGUE IN FORCE (docs/160). The importer receives a resolved model and cannot know
+// which table produced it, so the label the caller passes is quoted in the patches header -- the line a user
+// reads to tell "the FF7 catalogue matched GM 73 to program 46" from "the GM number was written as-is".
+void testPatchHeaderNamesTheCatalogueInForce() {
+  using namespace akseq::codec::akao;
+  Fixture fix;
+  TrackBuilder t;
+  t.trackName(0, "Piano");
+  t.pc(0, 0, 0);  // the fixture's GM 0 is program 0 "Grand Piano"
+  t.noteOn(0, 0, 60, 100);
+  t.noteOff(48, 0, 60);
+  akseq::midi::MidiImportOptions options;
+  options.targetDriverId = "ff7";
+  options.choices.patches.catalogLabel = "test catalogue";
+  akseq::midi::MidiImportResult result;
+  std::string err;
+  check(runImportWithOptions(assemble(0, 48, {finish(t)}), fix.model, options, result, &err),
+        "label: the file imports: " + err);
+  const std::string report = reportText(result);
+  check(report.find("patches: 1 program change(s) on 1 source track(s), 1 resolved through test "
+                    "catalogue") != std::string::npos,
+        "label: the patches header names the catalogue the caller passed");
+  bool appliedLine = false;
+  for (const std::string& line : result.applied) {
+    if (line == "patches: catalogue = test catalogue") appliedLine = true;
+  }
+  check(appliedLine, "label: the applied line names the catalogue");
+}
+
+// THE STANDARD GM NUMBERING AS THE FALLBACK CATALOGUE (docs/160): program N IS GM patch N, so an import
+// through `standardGeneralMidiModel` writes the file's own GM numbers unchanged. That is the honest answer
+// for a target with no program-indexed instrument list (an IT/SF2-oriented export), and it is what makes the
+// Impulse Tracker instrument header's MIDI-program field agree with the file.
+void testGeneralMidiCatalogueWritesTheGmNumberUnchanged() {
+  using namespace akseq::codec::akao;
+  using namespace akseq::config;
+  const InstrumentModel gmModel = standardGeneralMidiModel();
+  check(gmModel.instruments.size() == 175,
+        "GM numbering: the catalogue has 128 programs and 47 kit pieces, got " +
+            std::to_string(gmModel.instruments.size()));
+  TrackBuilder t;
+  t.trackName(0, "Trombone part");
+  t.pc(0, 0, 57);
+  t.noteOn(0, 0, 60, 100);
+  t.noteOff(48, 0, 60);
+  akseq::midi::MidiImportOptions options;
+  options.targetDriverId = "ff7";
+  options.choices.patches.catalogLabel = "the standard General MIDI numbering";
+  akseq::midi::MidiImportResult result;
+  std::string err;
+  check(runImportWithOptions(assemble(0, 48, {finish(t)}), gmModel, options, result, &err),
+        "GM numbering: the file imports: " + err);
+  const Event* pc = findEvent(result.sequence.tracks[0], 0xA1, Category::Control);
+  check(pc != nullptr && pc->operand == 57,
+        "GM numbering: program 57 is GM patch 57, so the file's number is written unchanged, got " +
+            std::to_string(pc != nullptr ? pc->operand : -1));
+  const std::string report = reportText(result);
+  check(report.find("patches: 1 program change(s) on 1 source track(s), 1 resolved through the standard "
+                    "General MIDI numbering") != std::string::npos,
+        "GM numbering: the header names the GM catalogue the caller passed");
+  check(report.find("GM 57 bank 0 -> program 57 \"Trombone\"") != std::string::npos,
+        "GM numbering: the per-change line names the GM program and GM's own instrument name");
 }
 
 // THE USER'S SLUR REQUEST AT MODEL LEVEL (docs/153 §153.11k): a monophonic legato part gets the driver's
@@ -1952,6 +2092,10 @@ int main() {
     testControllerAssignmentPerChannel();
     testSourceTrackPatchesAndLaneImmutability();
     testGmAmbiguityReportNamesCandidates();
+    testEmptyModelKeepsTheGmNumberAndReportsItUnresolved();
+    testCatalogueResolvesTheGmPatchToItsProgram();
+    testPatchHeaderNamesTheCatalogueInForce();
+    testGeneralMidiCatalogueWritesTheGmNumberUnchanged();
     testAutoSlurInference();
     testOldApiShim();
     testChoicesWired();

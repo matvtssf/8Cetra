@@ -14,11 +14,14 @@
 #include "midi_import_dialog.h"
 
 #include "dialog_chrome.h"
+#include "io_dialogs.h"  // chooseSoundFontFile: the one .sf2 picker (the modal's Sound library row)
 
 #include "akseq/config/driver.h"
+#include "akseq/config/instrument_model.h"
 #include "akseq/config/target_effects.h"
 #include "akseq/driver/registry.h"
 #include "akseq/loc/loc.h"
+#include "akseq/sf2/sf2_import.h"
 
 #include <QCheckBox>
 #include <QComboBox>
@@ -38,6 +41,9 @@
 
 #include <cstddef>
 #include <initializer_list>
+#include <memory>
+#include <optional>
+#include <span>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -61,10 +67,21 @@ namespace {
 }  // namespace
 
 MidiImportDialog::MidiImportDialog(const Theme& theme, akseq::midi::MidiAnalysis analysis,
-                                   std::string targetDriverId, const QString& libraryLabel,
-                                   QWidget* parent)
-    : QDialog(parent), theme_(theme), analysis_(std::move(analysis)),
-      targetDriverId_(std::move(targetDriverId)), libraryLabel_(libraryLabel) {
+                                   std::string targetDriverId, QString midiFilePath,
+                                   akseq::config::InstrumentModel currentModel,
+                                   const QString& currentCatalogueLabel, QWidget* parent)
+    : QDialog(parent),
+      theme_(theme),
+      analysis_(std::move(analysis)),
+      targetDriverId_(std::move(targetDriverId)),
+      midiFilePath_(std::move(midiFilePath)),
+      currentModel_(std::move(currentModel)),
+      gmModel_(akseq::config::standardGeneralMidiModel()),
+      currentCatalogueLabel_(currentCatalogueLabel) {
+  // THE CATALOGUE IN FORCE STARTS AS THE CALLER'S, and `patchModel_` POINTS AT it rather than copying it:
+  // `effectivePatchModel()` must hand the caller the exact model the analysis and the note were built
+  // from, and the three library entries (caller's list / SoundFont / GM numbering) simply re-point it.
+  patchModel_ = &currentModel_;
   setWindowTitle(locText("midiimport.title"));
   setWindowFlags(Qt::Dialog | Qt::FramelessWindowHint);
   setModal(true);
@@ -129,7 +146,12 @@ MidiImportDialog::MidiImportDialog(const Theme& theme, akseq::midi::MidiAnalysis
 
   // ---- THE OPTIONS: TWO COLUMNS OF SECTIONED CARDS (the user, 2026-11-04: "prioritize making the
   // layout a 2 column layout and section off the options into their own areas"). The left column
-  // carries the machine and the mix; the right carries the performance gestures and the structure.
+  // carries the machine and the patch catalogue it resolves through; the right carries the performance
+  // gestures and the structure. PEDALS AND TOUCH sits in the RIGHT column with the other performance
+  // gestures (it is the same family: sustain, aftertouch, legato, inferred slurs), which is what keeps
+  // the two columns balanced now that the Sound library is a fourth card — a dialog taller than the
+  // screen cannot be read at all, and the gate measures that height against the screen (2026-11-07:
+  // 1053 px against a 1032 px work area with the touch card on the left; see gate_midi_import [D]).
   auto* twoColumns = new QHBoxLayout();
   twoColumns->setSpacing(10);
   auto* leftColumn = new QVBoxLayout();
@@ -177,7 +199,34 @@ MidiImportDialog::MidiImportDialog(const Theme& theme, akseq::midi::MidiAnalysis
   targetLayout->addWidget(budget_);
   leftColumn->addWidget(targetCard);
 
-  // ---- LEFT 2: PRESET AND THE MIX --------------------------------------------------------------
+  // ---- LEFT 2: THE SOUND LIBRARY (the user's 2026-11-07 request: "the import soundfont library
+  // option should be in the MIDI open modal shouldn't it?"). WHICH CATALOGUE PATCH MATCHING RESOLVES
+  // THROUGH is a property of the import, not of the session, so it belongs beside the output driver:
+  // the file's GM numbers are translated into a driver's program numbers through this table (docs/160
+  // §160.2). Entry 0 is the catalogue the caller already resolved (the output driver's own instrument
+  // list, in the normal case); entry 1 asks for an `.sf2` HERE, without leaving the modal; entry 2
+  // writes the file's GM numbers unchanged.
+  QVBoxLayout* libraryLayout = nullptr;
+  auto* libraryCard = makeCard(libraryLayout);
+  libraryLayout->addWidget(sectionHeader(locText("midiimport.section.library")));
+  auto* libraryForm = makeForm();
+  librarySource_ = new QComboBox(libraryCard);
+  librarySource_->setObjectName(QStringLiteral("midiImportLibrary"));
+  librarySource_->addItem(locText("midiimport.library.current"));
+  librarySource_->addItem(locText("midiimport.library.soundfont"));
+  librarySource_->addItem(locText("midiimport.library.gm"));
+  libraryForm->addRow(locText("midiimport.library.source"), librarySource_);
+  libraryLayout->addLayout(libraryForm);
+  // THE NOTE IS A FULL-WIDTH LABEL UNDER THE FORM, never a field row: the same NOTE PLACEMENT rule the
+  // Output driver's budget/note line follows above. It says which catalogue is in force and how much of
+  // it declares a GM patch, so "resolved" cannot be read as "matched" without the counts beside it.
+  libraryNote_ = new QLabel(libraryCard);
+  libraryNote_->setWordWrap(true);
+  libraryNote_->setObjectName(QStringLiteral("dialogNote"));
+  libraryLayout->addWidget(libraryNote_);
+  leftColumn->addWidget(libraryCard);
+
+  // ---- LEFT 3: PRESET AND THE MIX --------------------------------------------------------------
   QVBoxLayout* presetsLayout = nullptr;
   auto* presetsCard = makeCard(presetsLayout);
   presetsLayout->addWidget(sectionHeader(locText("midiimport.section.presets")));
@@ -202,7 +251,7 @@ MidiImportDialog::MidiImportDialog(const Theme& theme, akseq::midi::MidiAnalysis
   presetsForm->addRow(QString(), markers_);
   presetsLayout->addLayout(presetsForm);
 
-  // ---- LEFT 3: PEDALS AND TOUCH (docs/153 §153.3) ----------------------------------------------
+  // ---- LEFT 4: PEDALS AND TOUCH (docs/153 §153.3) ----------------------------------------------
   QVBoxLayout* touchLayout = nullptr;
   auto* touchCard = makeCard(touchLayout);
   touchLayout->addWidget(sectionHeader(locText("midiimport.section.touch")));
@@ -233,7 +282,6 @@ MidiImportDialog::MidiImportDialog(const Theme& theme, akseq::midi::MidiAnalysis
   touchForm->addRow(locText("midiimport.autoslur"), autoSlur_);
   touchLayout->addLayout(touchForm);
   leftColumn->addWidget(presetsCard);
-  leftColumn->addWidget(touchCard);
   leftColumn->addStretch(1);
 
   // WHAT THE FILE HAS, per family. The offer exists only when the file HAS the gesture and the target
@@ -299,6 +347,10 @@ MidiImportDialog::MidiImportDialog(const Theme& theme, akseq::midi::MidiAnalysis
   gesturesForm->addRow(locText("midiimport.pitch"), pitch_);
   gesturesLayout->addLayout(gesturesForm);
   rightColumn->addWidget(gesturesCard);
+  // THE PEDALS-AND-TOUCH CARD BUILT ABOVE JOINS THE GESTURES COLUMN: it is the same kind of option
+  // (sustain pedal, aftertouch, CC 68 legato, inferred slurs), and it is what balances the two columns
+  // now that the Sound library card sits on the left under the output driver.
+  rightColumn->addWidget(touchCard);
 
   // ---- RIGHT 2: REPEATED BARS AND THE FILE'S SONG LOOP (docs/153 §153.6) ----------------------
   QVBoxLayout* repeatsLayout = nullptr;
@@ -339,25 +391,7 @@ MidiImportDialog::MidiImportDialog(const Theme& theme, akseq::midi::MidiAnalysis
   detected_->setObjectName(QStringLiteral("midiImportDetected"));
   detected_->setMinimumHeight(100);
   detected_->setMaximumHeight(150);
-  {
-    std::ostringstream pane;
-    // THE ANALYSIS'S TRAILING TARGET LINE IS SKIPPED, not duplicated: it names the target the analysis
-    // was run with, and the picker above now lets the user change that before Import — a stale "target
-    // ff7" line under a picker showing FF9 would be the pane contradicting the control beside it. Every
-    // other target fact (budget, capability note) is rebuilt live by `buildTargetLine()`; the pane keeps
-    // the file's own facts, which do not depend on the target.
-    bool written = false;
-    for (std::size_t i = 0; i < analysis_.lines.size(); ++i) {
-      if (analysis_.lines[i].rfind("target ", 0) == 0) continue;
-      if (written) pane << '\n';
-      pane << analysis_.lines[i];
-      written = true;
-    }
-    // The pane already carries the analysis's own per-channel RPN 0/5, tuning and GM2 NRPN lines; appending
-    // calibrationSummary() again duplicated them (audit finding). The summary stays available for callers
-    // that want only the non-default channels, but the pane no longer prints it twice.
-    detected_->setPlainText(QString::fromStdString(pane.str()));
-  }
+  rebuildDetectedPane();
   statusLayout->addWidget(detected_);
   // THE GM DEFAULTS FOOTNOTE closes the readout: it is a fact about what the conversion falls back
   // to, which is status text like the pane above it.
@@ -421,7 +455,39 @@ MidiImportDialog::MidiImportDialog(const Theme& theme, akseq::midi::MidiAnalysis
       }
     }
   });
+  // THE SOUND LIBRARY ROW RE-RUNS THE ANALYSIS, ALWAYS FOR THE SAME FILE AND TARGET, with the catalogue
+  // the new entry selects (docs/160 §160.3). That is what keeps the detected pane and the conversion
+  // agreeing about the program a channel resolves to: the pane is rebuilt from a fresh parse, not edited.
+  connect(librarySource_, QOverload<int>::of(&QComboBox::currentIndexChanged), this,
+          [this](int index) { onLibrarySourceChanged(index); });
   applyPreset(0);
+  // AFTER the preset has read every control, so the note describes the catalogue actually in force for
+  // the choices the dialog opens with.
+  rebuildLibraryNote();
+}
+
+// THE DETECTED PANE'S ONE BUILDER. The constructor writes it from the analysis it was handed; a Sound
+// library change writes it from the analysis that choice produced. One body, so the two cannot render the
+// same analysis differently.
+void MidiImportDialog::rebuildDetectedPane() {
+  if (detected_ == nullptr) return;
+  std::ostringstream pane;
+  // THE ANALYSIS'S TRAILING TARGET LINE IS SKIPPED, not duplicated: it names the target the analysis
+  // was run with, and the picker above now lets the user change that before Import — a stale "target
+  // ff7" line under a picker showing FF9 would be the pane contradicting the control beside it. Every
+  // other target fact (budget, capability note) is rebuilt live by `buildTargetLine()`; the pane keeps
+  // the file's own facts, which do not depend on the target.
+  bool written = false;
+  for (std::size_t i = 0; i < analysis_.lines.size(); ++i) {
+    if (analysis_.lines[i].rfind("target ", 0) == 0) continue;
+    if (written) pane << '\n';
+    pane << analysis_.lines[i];
+    written = true;
+  }
+  // The pane already carries the analysis's own per-channel RPN 0/5, tuning and GM2 NRPN lines; appending
+  // calibrationSummary() again duplicated them (audit finding). The summary stays available for callers
+  // that want only the non-default channels, but the pane no longer prints it twice.
+  detected_->setPlainText(QString::fromStdString(pane.str()));
 }
 
 void MidiImportDialog::refreshForTarget() {
@@ -508,13 +574,8 @@ void MidiImportDialog::buildTargetLine() {
                        locText("midiimport.target.note",
                                {{"note", capabilities->midiImportNote}}));
     }
-    // Which sound library the patch matching will use (docs/153 §153.7): without this line the user
-    // cannot tell whether the imported SF2 catalog is in force or the built-in instrument list.
-    if (!libraryLabel_.isEmpty()) {
-      budget_->setText(budget_->text() + QLatin1Char('\n') +
-                       locText("midiimport.library",
-                               {{"library", libraryLabel_.toStdString()}}));
-    }
+    // WHICH SOUND LIBRARY the patch matching uses is NO LONGER a budget line: it has its own row under
+    // this card, where the user can change it (docs/160 §160.3) and where its GM coverage is counted.
   };
   const bool over = budget.voices > 0 && analysis_.peakNotes > budget.voices;
   if (budget.voices <= 0) {
@@ -680,12 +741,180 @@ void MidiImportDialog::readControlsIntoChoices() {
     choices_.vibrato.depthFollowsController =
         vibratoDepthFollows_ == nullptr || vibratoDepthFollows_->isChecked();
   }
+  // THE PATCH CATALOGUE THE CONVERSION RESOLVES GM NUMBERS THROUGH (docs/160 §160.3). It is the Sound
+  // library row's answer, and the label is what the converter's patch report prints as the catalogue in
+  // force — a caller (or a user reading --report) can then tell "the FF7 catalogue matched GM 73 to
+  // program 46" from "there was no catalogue, so the GM number was written".
+  choices_.patches.source = akseq::midi::MidiPatchChoice::Source::CurrentDocument;
+  choices_.patches.sf2Path.clear();
+  if (librarySource_ != nullptr) {
+    switch (librarySource_->currentIndex()) {
+      case 1:
+        choices_.patches.source = akseq::midi::MidiPatchChoice::Source::SoundFont;
+        choices_.patches.sf2Path = soundFontPath_.toUtf8().toStdString();
+        break;
+      case 2:
+        choices_.patches.source = akseq::midi::MidiPatchChoice::Source::GmOnly;
+        break;
+      default:
+        break;
+    }
+  }
+  choices_.patches.catalogLabel = patchCatalogueLabel().toUtf8().toStdString();
+}
+
+QString MidiImportDialog::patchCatalogueLabel() const {
+  // ENGLISH DIAGNOSTIC, NOT LOCALIZED UI COPY: the label travels into the conversion report, whose lines
+  // are English like every other converter diagnostic (docs/160 §160.2). The note UNDER the row is the
+  // localized sentence; this is the name the report quotes.
+  if (librarySource_ != nullptr && librarySource_->currentIndex() == 1 && soundFont_ != nullptr) {
+    return QStringLiteral("the imported sound library \"%1\"")
+        .arg(QString::fromStdString(soundFont_->file.name));
+  }
+  if (librarySource_ != nullptr && librarySource_->currentIndex() == 2) {
+    return QStringLiteral("the General MIDI numbering");
+  }
+  return currentCatalogueLabel_.isEmpty() ? QStringLiteral("the current instrument list")
+                                          : currentCatalogueLabel_;
+}
+
+void MidiImportDialog::onLibrarySourceChanged(int index) {
+  // A REVERT WRITES THE COMBO, and that write fires this same signal: the guard is what stops a failed
+  // pick from re-entering the picker.
+  if (libraryRevert_) return;
+  if (index < 0 || index == libraryPreviousIndex_) return;
+  const int previous = libraryPreviousIndex_;
+  const auto revert = [this, previous]() {
+    libraryRevert_ = true;
+    librarySource_->setCurrentIndex(previous);
+    libraryRevert_ = false;
+  };
+  // ENTRY 2 IS THE STANDARD GM NUMBERING: no file to ask for, just a different catalogue.
+  if (index == 2) {
+    akseq::midi::MidiAnalysis analysis;
+    std::string error;
+    if (!akseq::midi::analyzeMidiFile(songPathString(midiFilePath_), gmModel_, targetDriverId_, analysis,
+                                      &error)) {
+      revert();
+      showLibraryFailure(QString::fromStdString(error.empty() ? "MIDI analysis failed" : error));
+      return;
+    }
+    patchModel_ = &gmModel_;
+    analysis_ = std::move(analysis);
+    libraryPreviousIndex_ = index;
+    rebuildDetectedPane();
+    rebuildLibraryNote();
+    readControlsIntoChoices();
+    return;
+  }
+  if (index != 1) {
+    // ENTRY 0: the caller's own catalogue. The analysis was already run with the model the constructor
+    // received, but it is re-run anyway: the pane must be a fresh parse of the same file under the
+    // catalogue now in force, not the pane from three selections ago.
+    akseq::midi::MidiAnalysis analysis;
+    std::string error;
+    if (!akseq::midi::analyzeMidiFile(songPathString(midiFilePath_), currentModel_, targetDriverId_,
+                                      analysis, &error)) {
+      revert();
+      showLibraryFailure(QString::fromStdString(error.empty() ? "MIDI analysis failed" : error));
+      return;
+    }
+    patchModel_ = &currentModel_;
+    analysis_ = std::move(analysis);
+    libraryPreviousIndex_ = index;
+    rebuildDetectedPane();
+    rebuildLibraryNote();
+    readControlsIntoChoices();
+    return;
+  }
+  // ENTRY 1: ASK FOR THE SOUNDFONT NOW, inside the modal. A CANCEL IS NOT A FAILURE: the row goes back
+  // to the catalogue actually in force and the note keeps its normal sentence.
+  const QString path = chooseSoundFontFile(this, locText("midiimport.library.pick"));
+  if (path.isEmpty()) {
+    revert();
+    rebuildLibraryNote();
+    return;
+  }
+  std::string failure;
+  std::optional<akseq::sf2::Sf2ImportResult> imported =
+      akseq::sf2::importSf2File(songPathString(path), &failure);
+  if (!imported.has_value()) {
+    revert();
+    rebuildLibraryNote();
+    showLibraryFailure(QString::fromStdString(
+        failure.empty() ? "SoundFont import failed" : failure));
+    return;
+  }
+  std::shared_ptr<const akseq::sf2::Sf2ImportResult> library =
+      std::make_shared<const akseq::sf2::Sf2ImportResult>(std::move(*imported));
+  // THE RE-ANALYSIS RUNS BEFORE THE LIBRARY IS COMMITTED, so a failure (a truncated file the reader
+  // accepted) leaves the previously analysed catalogue and the previous analysis in force together.
+  akseq::midi::MidiAnalysis analysis;
+  std::string analysisError;
+  if (!akseq::midi::analyzeMidiFile(songPathString(midiFilePath_), library->model, targetDriverId_,
+                                    analysis, &analysisError)) {
+    revert();
+    rebuildLibraryNote();
+    showLibraryFailure(QString::fromStdString(
+        analysisError.empty() ? "MIDI analysis failed" : analysisError));
+    return;
+  }
+  soundFont_ = std::move(library);
+  soundFontPath_ = path;
+  patchModel_ = &soundFont_->model;
+  analysis_ = std::move(analysis);
+  libraryPreviousIndex_ = index;
+  rebuildDetectedPane();
+  rebuildLibraryNote();
+  readControlsIntoChoices();
+}
+
+void MidiImportDialog::rebuildLibraryNote() {
+  if (libraryNote_ == nullptr || librarySource_ == nullptr) return;
+  const akseq::config::GmCatalogueSummary summary =
+      akseq::config::summarizeGmCatalogue(*patchModel_);
+  const int index = librarySource_->currentIndex();
+  bool warning = false;
+  QString note;
+  if (index == 2) {
+    note = locText("midiimport.library.note.gm");
+  } else if (!summary.usable()) {
+    // A CATALOGUE THAT DECLARES NO GM PATCH CANNOT RESOLVE A MIDI IMPORT. Saying it is the honest answer:
+    // the alternative is a user wondering why nothing matched.
+    note = locText("midiimport.library.note.unsuitable");
+    warning = true;
+  } else {
+    const std::vector<akseq::loc::Substitution> values = {
+        {"catalogue", patchCatalogueLabel().toUtf8().toStdString()},
+        {"declaring", std::to_string(summary.declaring)},
+        {"programs", std::to_string(summary.programs)},
+        {"name", soundFont_ != nullptr ? soundFont_->file.name : std::string()},
+        {"samples", soundFont_ != nullptr ? std::to_string(soundFont_->file.samples.size())
+                                          : std::string("0")},
+        {"presets", soundFont_ != nullptr ? std::to_string(soundFont_->file.presets.size())
+                                          : std::string("0")},
+    };
+    note = QString::fromStdString(akseq::loc::tr(
+        index == 1 ? "midiimport.library.note.soundfont" : "midiimport.library.note.current",
+        std::span<const akseq::loc::Substitution>(values.data(), values.size())));
+  }
+  libraryNote_->setText(note);
+  libraryNote_->setStyleSheet(warning ? QStringLiteral("color: %1;").arg(theme_.warning.name())
+                                      : QString());
+}
+
+void MidiImportDialog::showLibraryFailure(const QString& detail) {
+  if (libraryNote_ == nullptr) return;
+  // A FAILED PICK MUST BE SAID OUT LOUD: the row already went back to the catalogue in force, so without
+  // this sentence the picker would look like it silently ignored the user.
+  libraryNote_->setText(locText("midiimport.library.error", {{"detail", detail.toUtf8().toStdString()}}));
+  libraryNote_->setStyleSheet(QStringLiteral("color: %1;").arg(theme_.warning.name()));
 }
 
 QString MidiImportDialog::summary() const {
   return QStringLiteral("midiimport: target=%1 preset=%2 levels=%3 reverb=%4 markers=%5 vibrato=%6 "
                         "delay=%7 pitch=%8 sustain=%9 aftertouch=%10 legato=%11 slur=%12 repeats=%13 "
-                        "passes=%14 peak=%15")
+                        "passes=%14 peak=%15 library=%16")
       .arg(fromId(targetDriverId_))
       .arg(preset_ != nullptr ? preset_->currentText() : QString())
       .arg(levels_ != nullptr ? levels_->currentText() : QString())
@@ -701,7 +930,8 @@ QString MidiImportDialog::summary() const {
       .arg(autoSlur_ != nullptr ? autoSlur_->currentText() : QString())
       .arg(repeats_ != nullptr ? repeats_->currentText() : QString())
       .arg(minPasses_ != nullptr ? QString::number(minPasses_->value()) : QString())
-      .arg(analysis_.peakNotes);
+      .arg(analysis_.peakNotes)
+      .arg(librarySource_ != nullptr ? librarySource_->currentText() : QString());
 }
 
 void MidiImportDialog::mousePressEvent(QMouseEvent* event) {

@@ -118,9 +118,17 @@ struct Theme;
 // null — receives the selection the conversion actually ran for, so the caller can adopt the session
 // with the same machine the model was converted for.
 //
-// `model` supplies the GM bank/patch -> instrument mapping the decode needs (a MIDI file carries
-// programs, not articulation indices). `report` receives the deterministic conversion lines; `applied`
-// receives the per-policy lines ("levels: ramp detector", "markers: 3 kept"). Both may be null.
+// `model` is the catalogue the caller already resolved for that target, and `catalogueLabel` names it
+// for the modal's Sound library note and for the conversion's patch report ("the FF7 instrument
+// catalogue (instruments/ff7.instruments.json)", "the session instrument list", ...). The user can
+// change the catalogue INSIDE the modal (docs/160 §160.3), so after Accepted the conversion runs with
+// `dialog.effectivePatchModel()` — NOT with `model` — and with `options.choices = dialog.choices()`.
+// `report` receives the deterministic conversion lines; `applied` receives the per-policy lines
+// ("levels: ramp detector", "markers: 3 kept"). Both may be null.
+//
+// `patchLibrary` optionally receives the SoundFont the user imported from inside the modal, so the
+// shell can adopt it as the session's sound library exactly like File > Import SoundFont. It stays
+// null when no SoundFont was imported in the modal; it may be null itself.
 //
 // Returns false on cancel, and on a decode failure with `*error` set to the core's own message.
 //
@@ -132,13 +140,20 @@ struct Theme;
                               akseq::codec::akao::Sequence& seq,
                               const akseq::config::InstrumentModel& model,
                               const std::string& initialTargetDriverId,
-                              const QString& libraryLabel,
+                              const QString& catalogueLabel,
                               const QString& path,
                               std::string* chosenTargetDriverId,
                               akseq::edit::NoteVelocities* velocities,
                               std::vector<std::string>* report,
                               std::vector<std::string>* applied,
+                              std::shared_ptr<const akseq::sf2::Sf2ImportResult>* patchLibrary,
                               QString* error);
+
+// ASK FOR A SOUNDFONT FILE, with the one `.sf2` filter the sound-library pickers share (the MIDI import
+// modal's "Import a SoundFont library..." row and File > Import SoundFont). An empty string means the
+// user cancelled. `io.filter.soundfont` is the catalogued filter description, so the two pickers cannot
+// drift and the text is translated in both locales.
+[[nodiscard]] QString chooseSoundFontFile(QWidget* parent, const QString& title);
 
 // Import a SoundFont as the session's SOUND LIBRARY (docs/153 §153.7): the parsed file keeps its PCM, and
 // `model` is the editable catalog the MIDI import patch-matches against. `report` receives the deterministic

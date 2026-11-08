@@ -1,5 +1,7 @@
 #include "akseq/config/instrument_model.h"
 
+#include "akseq/config/instrument_catalog.h"
+
 #include <algorithm>
 #include <cctype>
 
@@ -1783,6 +1785,134 @@ std::string writeInstrumentJson(const InstrumentModel& model) {
   }
   out += "\n}\n";
   return out;
+}
+
+// =====================================================================================================
+// THE PATCH CATALOGUE A MIDI IMPORT RESOLVES GM PROGRAMS AGAINST (docs/160, instrument_model.h)
+// =====================================================================================================
+
+namespace {
+
+// THE STANDARD GENERAL MIDI PROGRAM LIST, 0..127. Data, not UI copy: it names a catalogue row that no
+// game authored, and the project's report/diagnostic language is English (the rule `InstrumentMatch::reason`
+// and the MIDI import report already follow). GM's own names are used, including their abbreviations.
+const char* const kGmProgramNames[128] = {
+    "Acoustic Grand Piano",   "Bright Acoustic Piano",  "Electric Grand Piano",  "Honky-tonk Piano",
+    "Electric Piano 1",       "Electric Piano 2",       "Harpsichord",           "Clavinet",
+    "Celesta",                "Glockenspiel",           "Music Box",             "Vibraphone",
+    "Marimba",                "Xylophone",              "Tubular Bells",         "Dulcimer",
+    "Drawbar Organ",          "Percussive Organ",       "Rock Organ",            "Church Organ",
+    "Reed Organ",             "Accordion",              "Harmonica",             "Tango Accordion",
+    "Acoustic Guitar (nylon)", "Acoustic Guitar (steel)", "Electric Guitar (jazz)", "Electric Guitar (clean)",
+    "Electric Guitar (muted)", "Overdriven Guitar",     "Distortion Guitar",     "Guitar Harmonics",
+    "Acoustic Bass",          "Electric Bass (finger)", "Electric Bass (pick)",  "Fretless Bass",
+    "Slap Bass 1",            "Slap Bass 2",            "Synth Bass 1",          "Synth Bass 2",
+    "Violin",                 "Viola",                  "Cello",                 "Contrabass",
+    "Tremolo Strings",        "Pizzicato Strings",      "Orchestral Harp",       "Timpani",
+    "String Ensemble 1",      "String Ensemble 2",      "SynthStrings 1",        "SynthStrings 2",
+    "Choir Aahs",             "Voice Oohs",             "Synth Voice",           "Orchestra Hit",
+    "Trumpet",                "Trombone",               "Tuba",                  "Muted Trumpet",
+    "French Horn",            "Brass Section",          "SynthBrass 1",          "SynthBrass 2",
+    "Soprano Sax",            "Alto Sax",               "Tenor Sax",             "Baritone Sax",
+    "Oboe",                   "English Horn",           "Bassoon",               "Clarinet",
+    "Piccolo",                "Flute",                  "Recorder",              "Pan Flute",
+    "Blown Bottle",           "Shakuhachi",             "Whistle",               "Ocarina",
+    "Lead 1 (square)",        "Lead 2 (sawtooth)",      "Lead 3 (calliope)",     "Lead 4 (chiff)",
+    "Lead 5 (charang)",       "Lead 6 (voice)",         "Lead 7 (fifths)",       "Lead 8 (bass + lead)",
+    "Pad 1 (new age)",        "Pad 2 (warm)",           "Pad 3 (polysynth)",     "Pad 4 (choir)",
+    "Pad 5 (bowed)",          "Pad 6 (metallic)",       "Pad 7 (halo)",          "Pad 8 (sweep)",
+    "FX 1 (rain)",            "FX 2 (soundtrack)",      "FX 3 (crystal)",        "FX 4 (atmosphere)",
+    "FX 5 (brightness)",      "FX 6 (goblins)",         "FX 7 (echoes)",         "FX 8 (sci-fi)",
+    "Sitar",                  "Banjo",                  "Shamisen",              "Koto",
+    "Kalimba",                "Bag pipe",               "Fiddle",                "Shanai",
+    "Tinkle Bell",            "Agogo",                  "Steel Drums",           "Woodblock",
+    "Taiko Drum",             "Melodic Tom",            "Synth Drum",            "Reverse Cymbal",
+    "Guitar Fret Noise",      "Breath Noise",           "Seashore",              "Bird Tweet",
+    "Telephone Ring",         "Helicopter",             "Applause",              "Gunshot",
+};
+
+// GM's percussion notes 35..81, in note order. Index is `note - 35`; the two banks of GM percussion are
+// flattened into the one list because the model addresses a kit piece by NOTE, which does not name a bank.
+const char* const kGmPercussionNames[47] = {
+    "Acoustic Bass Drum", "Bass Drum 1",     "Side Stick",       "Acoustic Snare",
+    "Hand Clap",          "Electric Snare",  "Low Floor Tom",    "Closed Hi-Hat",
+    "High Floor Tom",     "Pedal Hi-Hat",    "Low Tom",          "Open Hi-Hat",
+    "Low-Mid Tom",        "Hi-Mid Tom",      "Crash Cymbal 1",   "High Tom",
+    "Ride Cymbal 1",      "Chinese Cymbal",  "Ride Bell",        "Tambourine",
+    "Splash Cymbal",      "Cowbell",         "Crash Cymbal 2",   "Vibraslap",
+    "Ride Cymbal 2",      "Hi Bongo",        "Low Bongo",        "Mute Hi Conga",
+    "Open Hi Conga",      "Low Conga",       "High Timbale",     "Low Timbale",
+    "High Agogo",         "Low Agogo",       "Cabasa",           "Maracas",
+    "Short Whistle",      "Long Whistle",    "Short Guiro",      "Long Guiro",
+    "Claves",             "Hi Wood Block",   "Low Wood Block",   "Mute Cuica",
+    "Open Cuica",         "Mute Triangle",   "Open Triangle",
+};
+
+}  // namespace
+
+GmCatalogueSummary summarizeGmCatalogue(const InstrumentModel& model) noexcept {
+  GmCatalogueSummary summary;
+  summary.programs = static_cast<int>(model.instruments.size());
+  std::vector<int> patches;
+  patches.reserve(model.instruments.size());
+  for (const Instrument& instrument : model.instruments) {
+    // A GM patch is a PROGRAM NUMBER: 0..127. -1 is this model's "not assigned", and 128 is the FF4
+    // file's "percussion, unspecified" marker - neither is a patch, and counting them would make a
+    // catalogue of 22 rows read as 22 GM patches when only 8 of them name one.
+    if (instrument.generalMidiPatch < 0 || instrument.generalMidiPatch > 127) continue;
+    ++summary.declaring;
+    patches.push_back(instrument.generalMidiPatch);
+  }
+  std::sort(patches.begin(), patches.end());
+  patches.erase(std::unique(patches.begin(), patches.end()), patches.end());
+  summary.distinctPatches = static_cast<int>(patches.size());
+  return summary;
+}
+
+InstrumentModel instrumentModelFromDriverCatalogue(std::string_view driverId) {
+  // PROGRAM-INDEXED CATALOGUES ONLY - see the header. FF7 is the only driver in this build whose
+  // `instruments` file is keyed by the ProgramChange program numbers (0..127) the sequence writes.
+  if (driverId != "ff7") return {};
+  const std::string json = akseq::config::readInstrumentCatalog(driverId, "instruments");
+  if (json.empty()) return {};
+  // 128 programs with no samples: a catalogue says what a program IS, not what it sounds. The FF7 file
+  // then lands every name, GM patch/bank, drum flag and drum note on its own program number.
+  InstrumentNames names;
+  InstrumentModel model = modelFromBank(0, names, 128);
+  std::string error;
+  loadInstrumentJson(json, model, &error);
+  return model;
+}
+
+InstrumentModel standardGeneralMidiModel() {
+  InstrumentModel model;
+  model.instruments.reserve(128 + 47);
+  for (int program = 0; program < 128; ++program) {
+    Instrument instrument;
+    instrument.program = program;
+    instrument.name = kGmProgramNames[program];
+    // PROGRAM N IS GM PATCH N: that identity is what makes an import through this catalogue write the
+    // file's own GM numbers. Bank 0 is the bank a file that sends no bank select means.
+    instrument.generalMidiPatch = program;
+    instrument.generalMidiBank = 0;
+    model.instruments.push_back(std::move(instrument));
+  }
+  // PERCUSSION, keyed by GM's percussion NOTE (35..81) as the header explains. The program numbers start
+  // above GM's program range so no melodic patch can select a drum piece, and they stay inside the
+  // one-byte ProgramChange operand (128 + 46 = 174).
+  for (int note = kDrumNoteMin; note <= kDrumNoteMax; ++note) {
+    Instrument piece;
+    piece.program = 128 + (note - kDrumNoteMin);
+    piece.name = kGmPercussionNames[note - kDrumNoteMin];
+    piece.kind = InstrumentKind::Drum;
+    piece.drumNote = note;
+    // A kit piece is selected by NOTE, never by a GM program, so it declares no GM patch - exactly the
+    // rule `Instrument::generalMidiPatch` documents for a drum row.
+    piece.generalMidiPatch = -1;
+    piece.generalMidiBank = 0;
+    model.instruments.push_back(std::move(piece));
+  }
+  return model;
 }
 
 }  // namespace akseq::config

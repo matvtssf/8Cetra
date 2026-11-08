@@ -6163,6 +6163,46 @@ bool reportIoResult(MainWindow* shell, QStatusBar* status, bool ok, const QStrin
 
 }  // namespace
 
+akseq::config::InstrumentModel MainWindow::midiPatchCatalogueModel(const std::string& targetDriverId,
+                                                                   QString* label) const {
+  // 1. A LOADED SOUND LIBRARY IS THE CATALOGUE IN FORCE. The user imported that file to patch-match
+  //    against it (docs/153 §153.7), so it outranks any catalogue the driver or the session supplies.
+  if (sf2Library_ != nullptr) {
+    if (label != nullptr) {
+      *label = QStringLiteral("the imported sound library \"%1\"")
+                   .arg(QString::fromStdString(sf2Library_->file.name));
+    }
+    return sf2Library_->model;
+  }
+  // 2. THE OUTPUT DRIVER'S OWN INSTRUMENT CATALOGUE, when it is a PROGRAM TABLE. This is the user's
+  //    "FF7's driver has hard coded GM instrument patch numbers in its instruments json ... the imported
+  //    MIDI should be trying to use those if they exist": its keys ARE the program numbers a
+  //    ProgramChange writes, and its `gm_patch` values are the hard-coded GM numbers. FF4/FF5 catalogues
+  //    are keyed by sample id / library index, so they answer empty here and the chain falls through.
+  akseq::config::InstrumentModel catalogue =
+      akseq::config::instrumentModelFromDriverCatalogue(targetDriverId);
+  if (akseq::config::summarizeGmCatalogue(catalogue).usable()) {
+    if (label != nullptr) {
+      const QString id = QString::fromStdString(targetDriverId).toUpper();
+      const QString file = QStringLiteral("instruments/%1.instruments.json")
+                               .arg(QString::fromStdString(targetDriverId));
+      *label = QStringLiteral("the %1 instrument catalogue (%2)").arg(id, file);
+    }
+    return catalogue;
+  }
+  // 3. THE SESSION'S OWN INSTRUMENT LIST, when it declares any GM patch (a loaded song's manifest
+  //    overlay). A catalogue with no GM patch at all cannot resolve an import, so it does not count.
+  if (akseq::config::summarizeGmCatalogue(instrumentModel_).usable()) {
+    if (label != nullptr) *label = QStringLiteral("the session instrument list");
+    return instrumentModel_;
+  }
+  // 4. THE STANDARD GM NUMBERING: the honest fallback. Program N IS GM patch N, so the file's own GM
+  //    numbers are written unchanged — and the label says so, rather than implying a match that is not
+  //    a translation.
+  if (label != nullptr) *label = QStringLiteral("the General MIDI numbering");
+  return akseq::config::standardGeneralMidiModel();
+}
+
 void MainWindow::importMidiFromOpen(const QString& path) {
   // THE CARD'S MIDI ROUTE (2026-11-04): the Open card's picker already chose the file, so this is the
   // modal and the adoption body without the second picker the old File > Import MIDI entry raised inside
@@ -6174,29 +6214,44 @@ void MainWindow::importMidiFromOpen(const QString& path) {
   // docs/153 §153.2: the conversion report travels with the import. The report used to be discarded,
   // which is why every "counted and dropped" class was invisible.
   //
-  // docs/153 §153.7: when a SoundFont sound library is loaded, ITS catalog is the one GM patch matching
-  // resolves against, and the modal says so.
-  const akseq::config::InstrumentModel& midiModel =
-      sf2Library_ != nullptr ? sf2Library_->model : instrumentModel_;
-  QString libraryLabel;
-  if (sf2Library_ != nullptr) {
-    qlonglong sampleCount = static_cast<qlonglong>(sf2Library_->file.samples.size());
-    libraryLabel = QString::fromStdString(sf2Library_->file.name) + QStringLiteral(" (") +
-                   QString::number(sampleCount) + QStringLiteral(" samples)");
-  }
+  // THE CATALOGUE IS RESOLVED BY `midiPatchCatalogueModel`, NOT FROM `instrumentModel_` DIRECTLY
+  // (docs/160 §160.2): on a bare launch the session has no instrument list at all, and the output
+  // driver's own catalogue is the table the import must translate the file's GM programs through. The
+  // label travels into the modal's Sound library note and the conversion's patch report.
+  const std::string targetDriver = playback_.playbackTargetDriver();
+  QString catalogueLabel;
+  const akseq::config::InstrumentModel midiModel = midiPatchCatalogueModel(targetDriver, &catalogueLabel);
   std::vector<std::string> midiReport;
   std::vector<std::string> midiApplied;
   akseq::edit::NoteVelocities importedVelocities;
   std::string chosenTarget;
-  const bool ok = akseq::ui::importMidi(this, theme_, seq_, midiModel,
-                                        playback_.playbackTargetDriver(), libraryLabel, path,
-                                        &chosenTarget, &importedVelocities, &midiReport, &midiApplied,
-                                        &error);
+  // A SoundFont imported from inside the modal (the user's "the import soundfont library option should
+  // be in the MIDI open modal") comes back here for the session to adopt.
+  std::shared_ptr<const akseq::sf2::Sf2ImportResult> patchLibrary;
+  const bool ok = akseq::ui::importMidi(this, theme_, seq_, midiModel, targetDriver, catalogueLabel,
+                                        path, &chosenTarget, &importedVelocities, &midiReport,
+                                        &midiApplied, &patchLibrary, &error);
   // THE DIALOG BODY PUT THE CONVERTED SEQUENCE INTO `seq_` ON SUCCESS (io_dialogs.cpp: "into a LOCAL, then
   // moved out on success only"). Everything after that — the report, the velocity table, the resets, the
   // Player rebuild and the view refresh — is one shared body, so `--import-midi` exercises exactly what
   // the card route does.
   if (!reportIoResult(this, statusBar(), ok, error, uiText("io.midi.import"))) return;
+
+  // A SOUNDFONT IMPORTED FROM INSIDE THE MODAL BECOMES THE SESSION'S SOUND LIBRARY, through exactly the
+  // state File > Import SoundFont sets: the full file (PCM included) is kept for the project, its report
+  // is kept, and the status line names it. It has to happen before the session is adopted so the project
+  // save that follows sees it.
+  if (patchLibrary != nullptr) {
+    const std::size_t sampleCount = patchLibrary->file.samples.size();
+    const std::size_t presetCount = patchLibrary->file.presets.size();
+    sf2Library_ = std::move(patchLibrary);
+    lastSf2ImportReport_ = sf2Library_->report;
+    statusBar()->showMessage(uiText("io.sf2.loaded",
+                                    {{"library", sf2Library_->file.name},
+                                     {"samples", std::to_string(sampleCount)},
+                                     {"presets", std::to_string(presetCount)}}),
+                             8000);
+  }
 
   // THE SESSION THE MODEL LANDS IN FOLLOWS THE PICKER. The modal's target picker is the user's "the
   // driver that the user will want to use", and the model was converted for exactly that machine — so
@@ -6328,21 +6383,23 @@ QString MainWindow::songInfoForCheck() const {
 
 // THE MIDI IMPORT AS A CHECK (`--import-midi`). Same two stages as the modal and the same adoption body; the
 // only difference is where the choices come from: the modal's RECOMMENDED preset instead of widgets.
+//
+// IT MEASURES THE REAL BARE-LAUNCH PATH. This used to call `newSong("ff7", 16)` first whenever no song was
+// loaded, which is exactly what the UI route DOES NOT do — Open -> .mid is the first thing a bare launch can
+// do — and that synthetic session masked the defect the user reported (docs/160 §160.1): on a bare launch
+// the shell's `instrumentModel_` is empty at import time, so the file's raw GM numbers were written as
+// programs. With the catalogue resolved through `midiPatchCatalogueModel` the check now measures the path
+// the card takes, and reports which catalogue it resolved in `state: patch_catalogue=`.
 bool MainWindow::importMidiForCheck(const QString& path, std::vector<std::string>* report, QString* error) {
   if (error != nullptr) error->clear();
   if (report != nullptr) report->clear();
-  if (!hasSong()) {
-    // THE BARE-LAUNCH IMPORT (2026-11-04): the Open card's `.mid` route creates the session from the
-    // import itself, so the check must be able to measure the same order — before this, `--new-song`
-    // had to precede `--import-midi` purely to get a session to target. `ff7:16` is the same default
-    // `--new-song` applies, and the adoption below replaces the sequence wholesale, so the placeholder
-    // track count never reaches the model.
-    newSong(QStringLiteral("ff7"), 16);
-  }
-  // docs/153 §153.7: a loaded SoundFont sound library is the catalog patch matching resolves against.
-  const akseq::config::InstrumentModel& midiModel =
-      sf2Library_ != nullptr ? sf2Library_->model : instrumentModel_;
+  // docs/160 §160.2: the catalogue chain — a loaded SoundFont library, the output driver's own
+  // program-indexed instrument list, the session's list with GM patches, then the standard GM numbering.
+  // The label names whichever one answered, and it is both what the modal note would show and what the
+  // converter's patch report prints.
   const std::string targetDriver = playback_.playbackTargetDriver();
+  QString catalogueLabel;
+  const akseq::config::InstrumentModel midiModel = midiPatchCatalogueModel(targetDriver, &catalogueLabel);
   akseq::midi::MidiAnalysis analysis;
   std::string failure;
   if (!akseq::midi::analyzeMidiFile(songPathString(path), midiModel, targetDriver, analysis, &failure)) {
@@ -6351,6 +6408,8 @@ bool MainWindow::importMidiForCheck(const QString& path, std::vector<std::string
   }
   akseq::midi::MidiImportOptions options;
   options.targetDriverId = targetDriver;
+  // THE CATALOGUE THE CONVERSION RESOLVES THROUGH, and the label its patch report names (docs/160 §160.2).
+  options.choices.patches.catalogLabel = catalogueLabel.toUtf8().toStdString();
   // THE MODAL'S RECOMMENDED PRESET, in the choices that change the model without a capability gate: markers
   // are KEPT (the user's report is literally about them) and the level law stays the ramp detector. The
   // remaining Recommended differences are per detected family (pitch slides, sustain, aftertouch, legato,
@@ -6374,6 +6433,9 @@ bool MainWindow::importMidiForCheck(const QString& path, std::vector<std::string
     // which is precisely the user's "the sequence screen looks like the prelude theme again" (docs/153
     // §153.11h). They are reported rather than asserted here, so one check run tells the whole story.
     report->push_back("state: driver=" + driverId_);
+    // WHICH CATALOGUE THE PATCHES WERE RESOLVED THROUGH (docs/160). Without this a passing import says
+    // nothing about whether the FF7 catalogue was consulted or the GM numbers were written as programs.
+    report->push_back("state: patch_catalogue=" + catalogueLabel.toUtf8().toStdString());
     report->push_back("state: tracks=" + std::to_string(seq_.tracks.size()));
     report->push_back("state: notes=" + std::to_string(seq_.noteCount));
     report->push_back("state: bank=" + playback_.bankName());
@@ -11185,6 +11247,18 @@ std::vector<std::string> MainWindow::uiStringsReport() const {
   "midiimport.repeats", "midiimport.repeats.baked", "midiimport.repeats.fold",
   "midiimport.repeats.markers", "midiimport.repeats.passes", "midiimport.repeats.unavailable",
   "midiimport.aftertouch.unavailable", "midiimport.target.note", "midiimport.library",
+  // THE SOUND LIBRARY ROW (docs/160 §160.3, the user's "the import soundfont library option should be in
+  // the MIDI open modal"). Both catalogues must carry every one of these: a missing ja entry renders as a
+  // bracketed key on the one row that now decides which catalogue every imported patch is matched
+  // against, and `--ui-strings` is the flag that proves a call site reaches each of them.
+  "midiimport.section.library", "midiimport.library.source", "midiimport.library.current",
+  "midiimport.library.soundfont", "midiimport.library.gm", "midiimport.library.pick",
+  "midiimport.library.error", "midiimport.library.note.current", "midiimport.library.note.soundfont",
+  "midiimport.library.note.gm", "midiimport.library.note.unsuitable",
+  // THE SHARED SOUNDFONT FILTER. It is the description line of the `.sf2` picker the modal's row and File >
+  // Import SoundFont both raise; the key was reached by `importSoundFont` before it was in either catalog,
+  // so the picker's filter line was the one English-or-bracketed word in that dialog.
+  "io.filter.soundfont",
   "menu.file.importSoundFont", "io.title.importSoundFont", "io.sf2.import", "io.sf2.loaded",
   "menu.file.open", "menu.file.saveProject", "io.title.saveProject",
   "io.filter.project", "io.project.opened", "io.project.saved", "io.project.openFailed",
@@ -11254,6 +11328,16 @@ std::vector<std::string> MainWindow::uiStringsReport() const {
         {"length", "10048"},
         {"min", "20.0"},
         {"max", "304.82"},
+        // THE MIDI IMPORT MODAL'S SOUND LIBRARY ROW (docs/160 §160.3), and the two older keys whose holes
+        // this report never answered. The rule stated above applies to them too: a listed key gets every
+        // hole it can have filled, so a sentence printed here never shows a literal `{declaring}`.
+        {"note", "the target accepts the channels below"},
+        {"library", "SoundFont 2 bank"},
+        {"catalogue", "the FF7 instrument catalogue (instruments/ff7.instruments.json)"},
+        {"declaring", "99"},
+        {"programs", "128"},
+        {"samples", "3"},
+        {"presets", "3"},
     };
     for (const auto& [name, value] : extra) subs.push_back({name, value});
     const std::string text = akseq::loc::tr(key, std::span<const akseq::loc::Substitution>(subs));
@@ -16363,17 +16447,26 @@ QWidget* MainWindow::dialogForCheck(const QString& which) {
     const QString midiPath = which.contains(QLatin1Char(':'))
                                  ? which.section(QLatin1Char(':'), 1)
                                  : QStringLiteral("test.mid");
+    // THE CATALOGUE IS RESOLVED THE SAME WAY THE IMPORT RESOLVES IT (docs/160 §160.2), so a screenshot of
+    // this modal on a BARE launch shows the programs the import would really write — before this, the
+    // seam analysed against the empty session `instrumentModel_` and the pane printed the file's raw GM
+    // numbers, which is what the user's report was about.
+    const std::string targetDriver = playback_.playbackTargetDriver();
+    QString catalogueLabel;
+    akseq::config::InstrumentModel patchModel = midiPatchCatalogueModel(targetDriver, &catalogueLabel);
     akseq::midi::MidiAnalysis analysis;
     std::string analysisError;
-    if (!akseq::midi::analyzeMidiFile(songPathString(midiPath), instrumentModel_,
-                                      playback_.playbackTargetDriver(), analysis, &analysisError)) {
+    if (!akseq::midi::analyzeMidiFile(songPathString(midiPath), patchModel, targetDriver, analysis,
+                                      &analysisError)) {
       std::printf("midiimport: analysis failed for %s: %s\n", midiPath.toUtf8().constData(),
                   analysisError.c_str());
       std::fflush(stdout);
       return nullptr;
     }
-    auto* midiDialog = new MidiImportDialog(theme_, std::move(analysis),
-                                            playback_.playbackTargetDriver(), QString(), this);
+    std::printf("midiimport: patch_catalogue=%s\n", catalogueLabel.toUtf8().constData());
+    std::fflush(stdout);
+    auto* midiDialog = new MidiImportDialog(theme_, std::move(analysis), targetDriver, midiPath,
+                                            std::move(patchModel), catalogueLabel, this);
     std::printf("%s\n", midiDialog->summary().toUtf8().constData());
     std::fflush(stdout);
     return midiDialog;

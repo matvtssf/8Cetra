@@ -47,6 +47,29 @@ Closed before the release: **SD2** (docs/133) and the **SuzukiSnes** family SD3/
 (native `sd2`/`sd3`/`smrpg` writers remain Phase-C stubs, so those games never default to ff7), and
 **FFX / PS2-SPU2** is executed (docs/144; round section at the end of this file). Nothing below is a work plan.
 
+## MIDI patch catalogue — the output driver's GM numbers (2026-11-07, docs/160)
+
+The user's report: *"the midi patches don't seem to match the instrument GM patch numbers used in the output
+drivers"* — then, asked to pin it: *"FF7's driver has hard coded General MIDI instrument patch numbers in its
+instruments json ... The imported MIDI should be trying to use those if they exist"*, plus *"the import
+soundfont library option should be in the MIDI open modal shouldn't it?"*.
+
+MEASURED: on a bare launch no song has ever loaded, so the shell's `instrumentModel_` was EMPTY when the
+import ran; the modal showed `channel 1: program 57` and the converter wrote the file's raw GM numbers as
+programs. The FF7 catalogue's GM numbers (`instruments/ff7.instruments.json`: 128 programs, **99 declare a GM
+patch**, 55 distinct) were on disk and unused. **Fixed:** `MainWindow::midiPatchCatalogueModel()` resolves the
+patch catalogue for the OUTPUT DRIVER and the import (loaded SoundFont → the target's program-indexed
+catalogue → the session list → the standard GM numbering), both import routes report `state:
+patch_catalogue=`, and the converter's patch report names the catalogue and counts the changes that found no
+instrument. **The modal gained a Sound library row** (current instrument list / Import a SoundFont library… /
+General MIDI numbers), which re-analyses the file when changed and hands the conversion the catalogue it
+shows. Verified on `build-ui\ui\akseq-qt.exe` and the packaged `dist\8Cetra\8Cetra.exe`: bare-launch
+`--import-midi scratch\cloudsmiles.mid` resolves **22/22 through the FF7 instrument catalogue** (GM 73 →
+program 46 "flute"), the modal photograph reads `program 52 (piano)` / `33 (trombone)` / `35 (tuba)` /
+`48 (clarinet)` where it read raw GM numbers, full ctest **222/222**, `--ui-strings` **343/343** in both
+locales, selftests **17/17**, and `gate_midi_import` **PASS 94 checks** with its bare-launch scenario watched
+FAILING (3 failures) under a reverted pre-fix catalogue. Record: **docs/160**.
+
 ## 0.8.1 — N-SPC audit round (2026-10-25; released 2026-10-28)
 
 The user's N-SPC audit list (ActRaiser 1/2, Super Mario World, Super Mario All-Stars) is measured and fixed;

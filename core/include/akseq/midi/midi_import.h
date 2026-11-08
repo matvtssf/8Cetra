@@ -110,6 +110,13 @@ struct MidiPatchChoice {
   };
   Source source = Source::CurrentDocument;
   std::string sf2Path;
+  // HOW THE REPORT NAMES THE CATALOGUE ACTUALLY IN FORCE (docs/160). The importer receives a resolved
+  // `InstrumentModel` and cannot know whether it came from the output driver's catalogue file, a loaded
+  // SoundFont or the standard GM numbering - so the caller fills this in and the patch report prints it.
+  // That is the line a user needs to tell "the FF7 catalogue matched GM 73 to program 46" from "there was
+  // no catalogue, so the GM number was written as the program". Empty means the caller did not say; the
+  // report then falls back to its old generic wording.
+  std::string catalogLabel;
 };
 
 // AUTO-SLUR (docs/153 §153.11k, the user's 2026-11-04 Cloud Smiles request): MIDI has no slur state, so

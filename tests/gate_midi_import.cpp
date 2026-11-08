@@ -12,7 +12,7 @@
 //   2. a FAILED load left the previous song's timeline feeding the views.
 //
 // WHAT THIS GATE DOES. It builds the REAL MainWindow — the same class and the same file list the product
-// ships, exactly like gate_mcp_transport — and runs two scenarios:
+// ships, exactly like gate_mcp_transport — and runs five scenarios:
 //   [A] a COLD session: `newSong("ff7", 16)` on a window that has never loaded a song, then the import. A
 //       session with no samples at all must fall back to the FF7 host image the other imports already use,
 //       and the resulting song must play.
@@ -20,20 +20,48 @@
 //       the image), then the same import. The song must keep the bank, and the PLAYER's timeline must be the
 //       IMPORTED song's — `last_tick == view_last_tick` is the assertion that catches the stale prelude
 //       timeline, because the fixture's timeline is 10048 ticks and the generated MIDI's is 576.
+//   [C] THE REAL BARE-LAUNCH PATH (docs/160 §160.1): a brand-new window whose FIRST action is the MIDI
+//       import — no `newSong` at all. This is what Open → `.mid` does on a bare launch, and it is the case
+//       the user's "the midi patches don't seem to match the instrument GM patch numbers used in the output
+//       drivers" was measured on: `instrumentModel_` is EMPTY at import time, so the import used to write the
+//       file's raw GM number as the program. The catalogue must now be the FF7 instrument catalogue (its
+//       hard-coded GM numbers ARE the user's ask), GM 0 must resolve to FF7 program 52 "piano", and the
+//       adopted session must still play.
+//   [D] THE SOUND LIBRARY ROW (the user's second request): the modal is built for real — its three entries,
+//       the catalogue the conversion would use, the note's GM-coverage count and both locale renderings.
+//       It also prints the dialog's measured size against the screen, and can render it to a PNG
+//       (`AKSEQ_GATE_MIDI_DIALOG_SHOT=<path>`) for a machine whose `akseq-qt.exe` is locked.
+//   [E] `--ui-strings`, HEADLESSLY: the same report method the flag prints must resolve every key in both
+//       catalogues, because the flag belongs to `akseq-qt` and that exe may be locked by a running instance.
 //
 // It calls `importMidiForCheck`, which is the SAME analyse -> convert -> adopt body File > Import MIDI runs
 // after its native file picker and modal: the dialog half is unreachable headlessly, the adoption half is
-// where the defect lived, and now it is one shared function rather than a second copy.
+// where the defect lived, and now it is one shared function rather than a second copy. It also resolves the
+// patch catalogue through the same `midiPatchCatalogueModel` the card route uses, so [C] measures the
+// bare-launch path rather than a synthetic newSong that would hide the empty-model hole.
 //
 // SKIP (exit 3) when the fixture is absent, like every fixture-dependent gate: a skipped gate is never a
 // passing gate.
 
 #include "mcp/akseq_debug_seams.h"
+#include "midi_import_dialog.h"
 #include "shell.h"
+
+#include "akseq/config/instrument_model.h"
+#include "akseq/loc/loc.h"
+#include "akseq/midi/midi_import.h"
 
 #include <QApplication>
 #include <QByteArray>
+#include <QComboBox>
 #include <QCoreApplication>
+#include <QGuiApplication>
+#include <QLabel>
+#include <QLayout>
+#include <QPlainTextEdit>
+#include <QRect>
+#include <QScreen>
+#include <QString>
 
 #include <cstdio>
 #include <cstdlib>
@@ -203,6 +231,33 @@ std::string stateValue(const std::vector<std::string>& lines, const std::string&
 
 bool contains(const std::string& text, const std::string& needle) {
   return text.find(needle) != std::string::npos;
+}
+
+// THE CONVERSION REPORT AS ONE SEARCHABLE BLOB. Individual lines are what a user reads, but a check that
+// asks "does the report CONTAIN the FF7 catalogue's name anywhere" should not have to know which line the
+// importer put it on: the catalogue may be named in the head line ("... resolved through <label>") or in
+// an `applied` line, and either is honest.
+std::string joinedReport(const std::vector<std::string>& lines) {
+  std::string joined;
+  for (const std::string& line : lines) {
+    joined += line;
+    joined += '\n';
+  }
+  return joined;
+}
+
+// THE PATCH LINE THE CONVERSION REPORT MAKES FOR THE GENERATED FILE'S GM 0.
+//
+// The generated file carries exactly one Program Change — GM program 0 on channel 0 — so the report has one
+// patch line for this file. The line's exact wording belongs to the converter (it changed in docs/160 to be
+// catalogue-agnostic: `GM 0 bank 0 -> program 52 "piano"`), so this finds the line by its catalogue-agnostic
+// PREFIX and the assertions below check the resolution it carries. A check pinned to the old "FF7 program"
+// wording would pin the very hard-coding docs/160 removed.
+std::string patchLineForGmZero(const std::vector<std::string>& lines) {
+  for (const std::string& line : lines) {
+    if (line.find("GM 0 bank 0 ->") != std::string::npos) return line;
+  }
+  return {};
 }
 
 // The four invariants the report and the seam have to agree on for a session that can actually be used:
@@ -441,6 +496,275 @@ int main(int argc, char** argv) {
     }
 
     delete seam;
+  }
+
+  // ---- [C] THE REAL BARE-LAUNCH PATH: the import is the window's FIRST action -----------------
+  //
+  // docs/160 §160.1: this is the order the user actually ran — a bare launch (no auto-loaded song), Open,
+  // `.mid` — and on that path `instrumentModel_` is EMPTY when the import runs. Before docs/160 the import
+  // therefore wrote the file's General MIDI number AS the program (`channel 1: program 57` instead of FF7
+  // program 33 "trombone"), which is the user's "the midi patches don't seem to match the instrument GM
+  // patch numbers used in the output drivers". The assertions are the resolution itself: GM 0 must land on
+  // the FF7 catalogue's program 52 "piano", and the report must name that catalogue.
+  {
+    std::printf("\n--- [C] bare launch: the import is the first action ---\n");
+    akseq::ui::MainWindow bareWindow;
+    bareWindow.setSuppressModals(true);
+    // The same host-image fallback [A] relies on: the adopted session must find the FF7 sample bank so the
+    // imported song is playable, not just resolved.
+    bareWindow.setSongFolder(fixtureDir);
+    akseq::mcp::DebugSeam* bareSeam = akseq::mcp::makeShellDebugSeam(&bareWindow);
+    check(bareSeam != nullptr, "C: the bare shell supplies its debug seam");
+    // THE STATE THE DEFECT WAS MEASURED ON: no song, so no instrument list has ever been built.
+    check(!bareWindow.hasSong(), "C: a bare launch has no song before the import");
+
+    std::vector<std::string> report;
+    QString error;
+    const bool imported =
+        bareWindow.importMidiForCheck(QString::fromStdWString(midiFile.wstring()), &report, &error);
+    check(imported, "C: the MIDI imports as the first action of a bare launch", error.toStdString());
+
+    // THE ADOPTED SESSION IS PLAYABLE, through the same four invariants [A]/[B] use.
+    checkPlayable(bareSeam, report, "C", "FF7 sample bank");
+
+    // THE PATCH RESOLUTION: GM 0 -> the FF7 catalogue's program 52 "piano". Measured against the report the
+    // user reads, not a re-derivation: `importMidiForCheck` prints the converter's own lines. The line and
+    // the catalogue are echoed here so a run records WHAT resolved, not only that the asserts passed.
+    const std::string patchLine = patchLineForGmZero(report);
+    std::printf("  (patch line: %s)\n", patchLine.empty() ? "(none)" : patchLine.c_str());
+    std::printf("  (catalogue: %s)\n", stateValue(report, "patch_catalogue").c_str());
+    // THE REPORT'S OWN CATALOGUE LINES, echoed for the same reason: `patches: ... resolved through <label>`
+    // and the applied `patches: catalogue = <label>` are what a user reads, and a run that records them
+    // shows WHICH table answered without anyone re-deriving it.
+    for (const std::string& line : report) {
+      if (line.rfind("patches:", 0) == 0) std::printf("  (report: %s)\n", line.c_str());
+    }
+    check(!patchLine.empty(),
+          "C: the report carries the GM 0 patch line", joinedReport(report));
+    check(contains(patchLine, "program 52"),
+          "C: GM 0 resolves to FF7 program 52 through the driver's catalogue", patchLine);
+    check(contains(patchLine, "\"piano\""),
+          "C: the resolved FF7 program is named piano", patchLine);
+    // THE FORMER DEFECT'S OWN TEXT: with an empty model the line said no instrument matched and the GM
+    // number was kept. Any of these means the catalogue was not consulted (or has no claimant for GM 0).
+    check(!contains(patchLine, "no FF7 instrument matches") &&
+              !contains(patchLine, "no instrument matches") &&
+              !contains(patchLine, "used as the program"),
+          "C: the patch line is a resolution, not the unresolved fallback", patchLine);
+
+    // WHICH CATALOGUE WAS CONSULTED, as the check itself reported it. The FF7 instrument catalogue is the
+    // JSON file the user pointed at ("FF7's driver has hard coded GM instrument patch numbers in its
+    // instruments json"), so its name has to be in this line for the resolution above to mean anything.
+    const std::string patchCatalogue = stateValue(report, "patch_catalogue");
+    check(!patchCatalogue.empty(),
+          "C: the report names the patch catalogue in force", joinedReport(report));
+    check(contains(patchCatalogue, "ff7.instruments.json"),
+          "C: the catalogue in force is the FF7 instrument catalogue", patchCatalogue);
+
+    delete bareSeam;
+  }
+
+  // ---- [D] THE SOUND LIBRARY ROW: the modal builds with it, and every new string resolves ----
+  //
+  // The modal's row is the user's second request ("the import soundfont library option should be in the
+  // MIDI open modal"), and nothing above constructs the dialog at all (the card route's modal is
+  // unreachable headlessly). This scenario builds the REAL dialog with a real analysis and the FF7
+  // catalogue, and asserts the row's three entries, the catalogue the conversion would actually use, the
+  // note's GM coverage count, and that every string the row introduces resolves in BOTH catalogues — the
+  // `--ui-strings` half of the verification, which cannot run here because that flag belongs to
+  // `akseq-qt` and its exe may be locked by a running instance.
+  {
+    std::printf("\n--- [D] the Sound library row (both locales) ---\n");
+    const char* libraryKeys[] = {
+        "midiimport.section.library",          "midiimport.library.source",
+        "midiimport.library.current",          "midiimport.library.soundfont",
+        "midiimport.library.gm",               "midiimport.library.pick",
+        "midiimport.library.error",            "midiimport.library.note.current",
+        "midiimport.library.note.soundfont",   "midiimport.library.note.gm",
+        "midiimport.library.note.unsuitable",  "io.filter.soundfont",
+    };
+    const auto unresolvedKeys = [&libraryKeys](akseq::loc::Locale locale) {
+      akseq::loc::setLocale(locale);
+      std::string missing;
+      for (const char* key : libraryKeys) {
+        // THE SAME TEST `--ui-strings` APPLIES: a key that comes back unchanged was not in the catalog.
+        if (akseq::loc::tr(key) == key) {
+          if (!missing.empty()) missing += ", ";
+          missing += key;
+        }
+      }
+      return missing;
+    };
+    const std::string missingEn = unresolvedKeys(akseq::loc::Locale::English);
+    check(missingEn.empty(), "D: every Sound library string resolves in English", missingEn);
+    const std::string missingJa = unresolvedKeys(akseq::loc::Locale::Japanese);
+    check(missingJa.empty(), "D: every Sound library string resolves in Japanese", missingJa);
+    akseq::loc::setLocale(akseq::loc::Locale::English);
+
+    // THE CATALOGUE THE USER POINTED AT: the FF7 driver's instrument JSON, loaded through the same
+    // function the shell's catalogue chain uses.
+    akseq::config::InstrumentModel ff7Catalogue =
+        akseq::config::instrumentModelFromDriverCatalogue("ff7");
+    const akseq::config::GmCatalogueSummary catalogue =
+        akseq::config::summarizeGmCatalogue(ff7Catalogue);
+    check(catalogue.usable(), "D: the FF7 instrument catalogue loads for the modal",
+          std::to_string(catalogue.programs) + " programs");
+
+    const QString midiPath = QString::fromStdWString(midiFile.wstring());
+    akseq::midi::MidiAnalysis analysis;
+    std::string analysisError;
+    check(akseq::midi::analyzeMidiFile(midiPath.toUtf8().toStdString(), ff7Catalogue, "ff7", analysis,
+                                       &analysisError),
+          "D: the generated MIDI analyses against the FF7 catalogue", analysisError);
+
+    const akseq::ui::Theme theme = akseq::ui::Theme::dark();
+    const QString catalogueLabel =
+        QStringLiteral("the FF7 instrument catalogue (instruments/ff7.instruments.json)");
+    akseq::ui::MidiImportDialog dialog(theme, analysis, "ff7", midiPath, ff7Catalogue, catalogueLabel);
+    // AN OFFSCREEN PHOTOGRAPH OF THE MODAL, for a machine whose `akseq-qt.exe` is locked by a running
+    // instance (so `--shot-dialog midiimport:` cannot be run): set `AKSEQ_GATE_MIDI_DIALOG_SHOT=<path>`
+    // and the gate renders the dialog it just built to that PNG. Unset, this does nothing. `grab()` renders
+    // the real widget tree (stylesheet, cards, notes) without showing a window, so it is a photograph of
+    // the shipped modal rather than a second layout.
+    const QByteArray shotPath = qgetenv("AKSEQ_GATE_MIDI_DIALOG_SHOT");
+    if (!shotPath.isEmpty()) {
+      dialog.resize(dialog.sizeHint());
+      if (dialog.layout() != nullptr) dialog.layout()->activate();
+      QCoreApplication::processEvents();
+      const bool saved = dialog.grab().save(QString::fromUtf8(shotPath));
+      check(saved, "D: the modal renders to the requested PNG", shotPath.toStdString());
+    }
+
+    auto* libraryCombo = dialog.findChild<QComboBox*>(QStringLiteral("midiImportLibrary"));
+    // THE LAYOUT AS NUMBERS. The Sound library card is a third card in the left column, and a dialog taller
+    // than the screen cannot be read at all; the capture that would show it needs `akseq-qt` (whose exe may
+    // be locked by a running instance), so the gate prints the sizes it can measure instead of implying
+    // they were looked at. `ensurePolished` first, because the stylesheet's fonts and paddings are what the
+    // dialog's own showEvent pins its minimum to.
+    dialog.ensurePolished();
+    const QRect available =
+        QGuiApplication::primaryScreen() != nullptr
+            ? QGuiApplication::primaryScreen()->availableGeometry()
+            : QRect();
+    std::printf("  (modal sizeHint: %dx%d, minimumSizeHint: %dx%d, screen available: %dx%d)\n",
+                dialog.sizeHint().width(), dialog.sizeHint().height(),
+                dialog.minimumSizeHint().width(), dialog.minimumSizeHint().height(),
+                available.width(), available.height());
+    check(libraryCombo != nullptr, "D: the modal has a Sound library row");
+    if (libraryCombo != nullptr) {
+      check(libraryCombo->count() == 3, "D: the row offers three entries (current list, SoundFont, GM)",
+            std::to_string(libraryCombo->count()));
+      check(libraryCombo->currentIndex() == 0,
+            "D: the entry in force at open is the caller's current instrument list");
+      check(libraryCombo->itemText(0) ==
+                    QString::fromStdString(akseq::loc::tr("midiimport.library.current")) &&
+                libraryCombo->itemText(1) ==
+                    QString::fromStdString(akseq::loc::tr("midiimport.library.soundfont")) &&
+                libraryCombo->itemText(2) ==
+                    QString::fromStdString(akseq::loc::tr("midiimport.library.gm")),
+            "D: the three entries are the catalog's own sentences",
+            libraryCombo->itemText(1).toStdString());
+    }
+
+    // THE CONVERSION WOULD RUN WITH THIS MODEL: GM 0 must resolve to the FF7 catalogue's program 52
+    // "piano" — the same resolution scenario [C] measures end-to-end, read here off the modal's accessor.
+    const akseq::config::Instrument* resolved = dialog.effectivePatchModel().instrumentForGm(0, 0);
+    check(resolved != nullptr && resolved->program == 52,
+          "D: the modal's effective catalogue resolves GM 0 to FF7 program 52",
+          resolved != nullptr ? std::to_string(resolved->program) : std::string("no claimant"));
+    check(dialog.soundFontLibrary() == nullptr,
+          "D: no SoundFont is in force until the user imports one");
+    check(dialog.summary().contains(QStringLiteral("library=")),
+          "D: the headless summary names the selected library entry",
+          dialog.summary().toStdString());
+
+    // THE NOTE UNDER THE ROW: which catalogue is in force and how much of it declares a GM patch.
+    const auto findLibraryNote = [](const akseq::ui::MidiImportDialog& d,
+                                    const QString& needle) -> QString {
+      for (QLabel* label : d.findChildren<QLabel*>()) {
+        if (label->objectName() == QLatin1String("dialogNote") && label->text().contains(needle))
+          return label->text();
+      }
+      return {};
+    };
+    const QString noteEn = findLibraryNote(dialog, QStringLiteral("Patch matching"));
+    check(!noteEn.isEmpty(), "D: the note says which catalogue patch matching uses", noteEn.toStdString());
+    check(noteEn.contains(QStringLiteral("%1 of %2").arg(catalogue.declaring).arg(catalogue.programs)),
+          "D: the note counts how much of the catalogue declares a GM patch", noteEn.toStdString());
+
+    // THE ROW IS WIRED, NOT DECORATIVE: selecting the standard GM numbering re-analyses the file against
+    // that catalogue and the CONVERSION'S OWN CHOICES follow it. This is the half the user asked for ("the
+    // import soundfont library option should be in the MIDI open modal") reduced to what can be driven
+    // without a native file dialog: the model handed to the converter, the choice the converter prints,
+    // and the label its patch report quotes all move with the row. The SoundFont entry itself raises a
+    // file picker, which a headless gate cannot answer; that path is compile- and string-verified above.
+    if (libraryCombo != nullptr) {
+      libraryCombo->setCurrentIndex(2);
+      const akseq::config::Instrument* gmPiano = dialog.effectivePatchModel().instrumentForGm(0, 0);
+      check(gmPiano != nullptr && gmPiano->program == 0 &&
+                gmPiano->name == "Acoustic Grand Piano",
+            "D: selecting the GM numbering swaps in the GM identity catalogue",
+            gmPiano != nullptr ? gmPiano->name : std::string("no claimant"));
+      check(dialog.choices().patches.source == akseq::midi::MidiPatchChoice::Source::GmOnly,
+            "D: the conversion's patch choice follows the row");
+      check(dialog.choices().patches.catalogLabel == "the General MIDI numbering",
+            "D: the conversion report's catalogue label follows the row",
+            dialog.choices().patches.catalogLabel);
+      // AND THE DETECTED PANE IS A FRESH ANALYSIS UNDER THAT CATALOGUE, not the FF7 pane with a new note:
+      // the generated file's only Program Change is GM 0, which the GM numbering calls program 0.
+      const QString gmPane = dialog.findChild<QPlainTextEdit*>()->toPlainText();
+      check(gmPane.contains(QStringLiteral("program 0 (Acoustic Grand Piano)")),
+            "D: the detected pane re-analysed under the GM numbering", gmPane.left(200).toStdString());
+      libraryCombo->setCurrentIndex(0);
+      check(dialog.choices().patches.source == akseq::midi::MidiPatchChoice::Source::CurrentDocument,
+            "D: going back to the current list restores the caller's catalogue choice");
+    }
+
+    // AND THE JAPANESE SENTENCE, from the same dialog built with the other locale active.
+    akseq::loc::setLocale(akseq::loc::Locale::Japanese);
+    akseq::ui::MidiImportDialog jaDialog(theme, analysis, "ff7", midiPath, ff7Catalogue,
+                                         catalogueLabel);
+    const QString noteJa = findLibraryNote(jaDialog, QString::fromUtf8("パッチの照合"));
+    check(!noteJa.isEmpty() && !noteJa.contains(QChar(0x27E6)),
+          "D: the note resolves to Japanese, not a bracketed key", noteJa.toStdString());
+    auto* jaCombo = jaDialog.findChild<QComboBox*>(QStringLiteral("midiImportLibrary"));
+    check(jaCombo != nullptr && jaCombo->count() == 3, "D: the Japanese row still offers three entries");
+    akseq::loc::setLocale(akseq::loc::Locale::English);
+  }
+
+  // ---- [E] THE `--ui-strings` REPORT, RUN HEADLESSLY -------------------------------------------------
+  //
+  // The verification bar wants `--ui-strings` to resolve 100% in BOTH locales, and that flag belongs to
+  // `akseq-qt` — whose exe may be locked by a running user instance, so the round that changed the catalog
+  // could not always run it. The same report is a public method, so this gate calls it directly for both
+  // locales: every key the report lists (including the Sound library row's nine and the shared SoundFont
+  // filter) must come back as a translation, not as its own key.
+  {
+    std::printf("\n--- [E] the UI strings report resolves in both locales ---\n");
+    akseq::ui::MainWindow stringsWindow;
+    const auto runStringsReport = [&stringsWindow](akseq::loc::Locale locale,
+                                                   const std::string& label) {
+      akseq::loc::setLocale(locale);
+      const std::vector<std::string> lines = stringsWindow.uiStringsReport();
+      std::string firstMissing;
+      std::string verdict;
+      int missing = 0;
+      for (const std::string& line : lines) {
+        if (line.find("UNRESOLVED") != std::string::npos) {
+          ++missing;
+          if (firstMissing.empty()) firstMissing = line;
+        }
+        if (line.rfind("ui strings:", 0) == 0) verdict = line;
+      }
+      check(missing == 0, label + ": every UI string resolves", firstMissing);
+      // The report's own verdict line is the same sentence `--ui-strings` prints; a line that says anything
+      // but PASS means the catalog table and the call site disagreed even if the per-key scan above missed it.
+      check(verdict.find("PASS") != std::string::npos, label + ": the report's own verdict is PASS", verdict);
+      std::printf("  (%s: %s)\n", label.c_str(), verdict.c_str());
+    };
+    runStringsReport(akseq::loc::Locale::English, "E/en");
+    runStringsReport(akseq::loc::Locale::Japanese, "E/ja");
+    akseq::loc::setLocale(akseq::loc::Locale::English);
   }
 
   // The probe's own temp files; nothing the user supplied.

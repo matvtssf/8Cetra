@@ -109,7 +109,7 @@ same change that creates it — an index that lags is worse than no index, becau
 | [83](83-output-drivers-and-plugins.md) / [87](87-ff4-6-spc-output.md) | The output-driver plugin contract; the FF4/5/6 SPC output design |
 | [89](89-hex-viewer.md) / [91](91-volume-tab-typed-level-nodes.md) / [93](93-effect-lane-typed-nodes-volume-modulation.md) | Hex viewer; volume-tab typed level nodes; the shared typed-node vocabulary |
 | [14](14-mml-view.md) / [149](149-score-view-and-effect-notation.md) | The MML view; the Score view design and where effects go |
-| [153](153-midi-import-optimizations.md) / [155](155-project-file-8ct-v1-design.md) | MIDI import 2.0 decisions; the `.8CT` project file v1 design |
+| [153](153-midi-import-optimizations.md) / [160](160-midi-patch-catalogue.md) / [155](155-project-file-8ct-v1-design.md) | MIDI import 2.0 decisions; the MIDI patch catalogue (GM programs resolved through the output driver's instrument list, the modal's Sound library row); the `.8CT` project file v1 design |
 | [158](158-hub-is-the-editor-decision.md) / [159](159-phase2-hub-live-document-plan.md) / [120](120-universal-hub-project-and-batch-plan.md) | The hub-as-editor decision and Phase 2 plan; docs/120 is the original hub plan (edit model superseded by 158) |
 
 ## Plans — historical, check STATE.md before acting

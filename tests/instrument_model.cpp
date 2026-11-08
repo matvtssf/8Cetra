@@ -1493,6 +1493,103 @@ void testLayoutPerSampleInstrumentsAndDrumMark() {
         std::to_string(model.instruments[0].drumNote), std::to_string(kDrumNoteUnassigned));
 }
 
+// ---------------------------------------------------------------------------------------------------
+// THE PATCH CATALOGUE A MIDI IMPORT RESOLVES AGAINST (docs/160, instrument_model.h)
+// ---------------------------------------------------------------------------------------------------
+//
+// THE DEFECT THIS API REPLACES. On a bare launch no song has loaded, so the shell's model was EMPTY when a
+// MIDI file was imported: the file's GM program numbers became the target's program numbers unchanged and
+// the modal showed `program 57` with no instrument. The import must resolve through the OUTPUT DRIVER's own
+// catalogue instead; the numbers below are MEASURED from `instruments/ff7.instruments.json` (committed data,
+// not a fixture), where FF7 program 46 is "flute" on GM patch 73 and program 33 is "trombone" on GM patch 57.
+void testFf7DriverCatalogueIsTheImportResolvedModel() {
+  using akseq::config::GmCatalogueSummary;
+  using akseq::config::instrumentModelFromDriverCatalogue;
+  using akseq::config::summarizeGmCatalogue;
+
+  const InstrumentModel ff7 = instrumentModelFromDriverCatalogue("ff7");
+  CHECK(!ff7.empty(), "ff7 catalogue: the driver's catalogue builds a model",
+        ff7.empty() ? "empty" : "non-empty", "non-empty");
+  CHECK(ff7.instruments.size() == 128, "ff7 catalogue: one program per FF7 program number",
+        std::to_string(ff7.instruments.size()), "128");
+
+  // THE JOIN THE WHOLE FIX IS ABOUT: GM 73 bank 0 is FF7 program 46, the flute.
+  const Instrument* gm73 = ff7.instrumentForGm(0, 73);
+  CHECK(gm73 != nullptr, "ff7 catalogue: GM 73 bank 0 resolves", gm73 ? "found" : "nullptr", "found");
+  CHECK(gm73 != nullptr && gm73->program == 46, "ff7 catalogue: GM 73 resolves to program 46",
+        gm73 ? std::to_string(gm73->program) : "nullptr", "46");
+  CHECK(gm73 != nullptr && gm73->name == "flute", "ff7 catalogue: program 46 is named flute",
+        gm73 ? gm73->name : "nullptr", "flute");
+
+  // THE COUNT THE MODAL AND THE REPORT QUOTE. MEASURED, not guessed: 128 programs, 99 declaring a GM patch in
+  // 0..127, 55 distinct patch numbers.
+  const GmCatalogueSummary summary = summarizeGmCatalogue(ff7);
+  CHECK(summary.programs == 128, "ff7 catalogue: the summary counts 128 programs",
+        std::to_string(summary.programs), "128");
+  CHECK(summary.declaring == 99, "ff7 catalogue: 99 programs declare a GM patch",
+        std::to_string(summary.declaring), "99");
+  CHECK(summary.distinctPatches == 55, "ff7 catalogue: 55 distinct GM patch numbers",
+        std::to_string(summary.distinctPatches), "55");
+  CHECK(summary.usable(), "ff7 catalogue: a catalogue with claimants is usable",
+        summary.usable() ? "usable" : "unusable", "usable");
+
+  // PROGRAM-INDEXED CATALOGUES ONLY. FF4's file is keyed by the ROM's sample id and FF5's by library index, so
+  // writing those keys as ProgramChange programs would address different sounds: both answer EMPTY, as does a
+  // driver with no catalogue, rather than another driver's list.
+  CHECK(instrumentModelFromDriverCatalogue("ff4").empty(),
+        "ff7 catalogue: ff4 is not program-indexed and answers empty",
+        instrumentModelFromDriverCatalogue("ff4").empty() ? "empty" : "non-empty", "empty");
+  CHECK(instrumentModelFromDriverCatalogue("ff5").empty(),
+        "ff7 catalogue: ff5 is not program-indexed and answers empty",
+        instrumentModelFromDriverCatalogue("ff5").empty() ? "empty" : "non-empty", "empty");
+  CHECK(instrumentModelFromDriverCatalogue("nope").empty(),
+        "ff7 catalogue: an unknown driver answers empty",
+        instrumentModelFromDriverCatalogue("nope").empty() ? "empty" : "non-empty", "empty");
+}
+
+// THE STANDARD GM CATALOGUE, for a target with no instrument list of its own: program N is GM patch N, plus
+// one Drum-kind instrument per GM percussion note 35..81 at programs 128..174.
+void testStandardGeneralMidiCatalogueIsTheGmIdentity() {
+  using akseq::config::standardGeneralMidiModel;
+
+  const InstrumentModel gm = standardGeneralMidiModel();
+  CHECK(gm.instruments.size() == 175, "GM catalogue: 128 programs plus 47 kit pieces",
+        std::to_string(gm.instruments.size()), "175");
+
+  // PROGRAM 73 IS GM PATCH 73, named from GM's own list -- the identity that makes an import through this
+  // catalogue write the file's GM numbers unchanged.
+  const Instrument* flute = gm.instrumentForProgram(73);
+  CHECK(flute != nullptr, "GM catalogue: program 73 exists", flute ? "found" : "nullptr", "found");
+  CHECK(flute != nullptr && flute->name == "Flute", "GM catalogue: program 73 is named Flute",
+        flute ? flute->name : "nullptr", "Flute");
+  CHECK(flute != nullptr && flute->generalMidiPatch == 73,
+        "GM catalogue: program 73 declares GM patch 73",
+        flute ? std::to_string(flute->generalMidiPatch) : "nullptr", "73");
+
+  // THE KIT PIECE FOR NOTE 38 (the snare): program 128 + (38 - 35) = 131, Drum kind, and the note reads back.
+  const int snareProgram = 128 + (38 - 35);
+  const Instrument* snare = gm.instrumentForProgram(snareProgram);
+  CHECK(snare != nullptr, "GM catalogue: the note-38 kit piece has a program",
+        snare ? "found" : "nullptr", "found");
+  CHECK(snare != nullptr && snare->kind == InstrumentKind::Drum,
+        "GM catalogue: the note-38 kit piece is Drum kind",
+        snare ? std::to_string(static_cast<int>(snare->kind)) : "nullptr", "1");
+  CHECK(snare != nullptr && snare->drumNote == 38, "GM catalogue: the note-38 kit piece carries note 38",
+        snare ? std::to_string(snare->drumNote) : "nullptr", "38");
+  CHECK(gm.drumNoteForProgram(snareProgram) == 38,
+        "GM catalogue: drumNoteForProgram reads the kit piece's note back",
+        std::to_string(gm.drumNoteForProgram(snareProgram)), "38");
+
+  // A KIT PIECE NEVER CLAIMS A GM PROGRAM: GM 38 bank 0 resolves to the melodic program 38, not the snares.
+  const Instrument* gm38 = gm.instrumentForGm(0, 38);
+  CHECK(gm38 != nullptr && gm38->program == 38,
+        "GM catalogue: GM 38 resolves to the melodic program 38, not a kit piece",
+        gm38 ? std::to_string(gm38->program) : "nullptr", "38");
+  CHECK(gm38 != nullptr && gm38->kind == InstrumentKind::Melodic,
+        "GM catalogue: the GM 38 answer is a melodic instrument",
+        gm38 ? std::to_string(static_cast<int>(gm38->kind)) : "nullptr", "0");
+}
+
 }  // namespace
 
 int main() {
@@ -1525,6 +1622,8 @@ int main() {
   testGroupedLayoutBuildsOneInstrumentWithItsRegions();
   testGroupedLayoutDeduplicatesASampleNamedTwice();
   testLayoutPerSampleInstrumentsAndDrumMark();
+  testFf7DriverCatalogueIsTheImportResolvedModel();
+  testStandardGeneralMidiCatalogueIsTheGmIdentity();
 
   std::printf("instrument_model: %d checks, %d failures\n", checks, failures);
   return failures == 0 ? 0 : 1;

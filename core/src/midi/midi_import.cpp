@@ -510,8 +510,8 @@ struct SoundingNote {
 
 // ONE PROGRAM CHANGE AS ITS OWN SOURCE TRACK MEANT IT (docs/153 §153.11k). The old report said
 // "patches: 22 of 22 resolved" and named nothing, which is exactly the user's complaint that the
-// imported patches do not match the configured FF7 ones. A record per change lets the report print
-// the GM pair, the FF7 program it resolved to and its name, which source track carried it, and how
+// imported patches do not match the configured driver ones. A record per change lets the report print
+// the GM pair, the catalogue program it resolved to and its name, which source track carried it, and how
 // many instruments claim that patch.
 struct PatchResolution {
   int sourceTrack = 0;
@@ -2479,18 +2479,41 @@ bool importMidiFile(const std::string& path, const config::InstrumentModel& mode
     out.report.push_back(line.str());
   }
   {
-    // PER-CHANGE PATCH REPORT (docs/153 §153.11k). "patches: 22 of 22 resolved" named nothing, so the
-    // user's "patches don't match their configured FF7 driver patches" could not be audited. One line per
-    // source track says WHICH part, WHICH GM bank/patch, WHICH FF7 program and WHICH instrument, and says
-    // when a late change re-voiced nothing (the Cloud Smiles trumpet track's bank-1 change sits after its
-    // last note).
+    // PER-CHANGE PATCH REPORT (docs/153 §153.11k, docs/160). "patches: 22 of 22 resolved" named nothing, so
+    // the user's "patches don't match their configured driver patches" could not be audited. One line per
+    // source track says WHICH part, WHICH GM bank/patch, WHICH catalogue program and WHICH instrument, and
+    // says when a late change re-voiced nothing (the Cloud Smiles trumpet track's bank-1 change sits after
+    // its last note).
+    //
+    // THE REPORT IS CATALOGUE-AGNOSTIC (docs/160). The importer is handed a RESOLVED model and cannot tell
+    // the output driver's own catalogue from a SoundFont or the standard GM numbering, so the caller names
+    // the catalogue in force through `options.choices.patches.catalogLabel`; the header and the applied
+    // line quote that name. With no name the report says so instead of claiming the FF7 definitions were
+    // consulted, which is what the bare-launch defect looked like: an empty model, the raw GM number
+    // written as the program, and a report that still said "resolved".
     std::map<int, std::vector<const PatchResolution*>> byTrack;
     for (const PatchResolution& record : patchResolutions) byTrack[record.sourceTrack].push_back(&record);
+    const std::string& catalogLabel = options.choices.patches.catalogLabel;
+    out.applied.push_back(catalogLabel.empty() ? "patches: catalogue not named"
+                                               : "patches: catalogue = " + catalogLabel);
     std::ostringstream head;
     head << "patches: " << stats.patchTotal << " program change(s) on " << byTrack.size()
-         << " source track(s), " << stats.patchMatches
-         << " resolved through the instrument definitions' GM settings";
+         << " source track(s), " << stats.patchMatches << " resolved through ";
+    if (catalogLabel.empty()) {
+      head << "the instrument definitions' GM settings (catalogue not named)";
+    } else {
+      head << catalogLabel;
+    }
     out.report.push_back(head.str());
+    // THE UNRESOLVED SUMMARY. A count of resolved changes alone hides WHY the others did not match: the
+    // bare-launch importer resolved none of them and wrote the file's GM numbers unchanged. Naming the
+    // count and pointing at the per-change lines makes that visible without reading every line.
+    if (stats.patchMatches < stats.patchTotal) {
+      out.report.push_back(
+          "patches: " + std::to_string(stats.patchTotal - stats.patchMatches) +
+          " program change(s) found no instrument for their GM patch; the GM number was written as the "
+          "program (each is named below)");
+    }
 
     for (const auto& entry : byTrack) {
       const int sourceTrack = entry.first;
@@ -2517,10 +2540,10 @@ bool importMidiFile(const std::string& path, const config::InstrumentModel& mode
         first = false;
         line << "GM " << record->gmPatch << " bank " << record->gmBank << " -> ";
         if (record->resolved) {
-          line << "FF7 program " << record->program << " \"" << model.labelForProgram(record->program)
+          line << "program " << record->program << " \"" << model.labelForProgram(record->program)
                << "\"";
         } else {
-          line << "no FF7 instrument matches (the GM patch number is used as the program)";
+          line << "no instrument declares this GM patch (the GM number is used as the program)";
         }
         if (record->exactClaimants > 1) {
           line << " [AMBIGUOUS: " << record->exactClaimants << " instruments claim this exact bank+patch]";
@@ -2546,9 +2569,11 @@ bool importMidiFile(const std::string& path, const config::InstrumentModel& mode
       out.report.push_back("patch ambiguity: " + model.describeGmResolution(record.gmBank, record.gmPatch));
     }
     if (stats.patchAmbiguousPatches > 0) {
+      // CATALOGUE-NEUTRAL since docs/160: the model may be the FF7 catalogue (six GM-48 strings, the
+      // measured case) or an imported SoundFont whose presets repeat a GM patch across banks.
       out.applied.push_back("patches: " + std::to_string(stats.patchAmbiguousPatches) +
-                            " GM patch number(s) are claimed by several FF7 instruments; each is named "
-                            "in the report");
+                            " GM patch number(s) are claimed by several instruments in the catalogue; "
+                            "each is named in the report");
     }
   }
   // ---- what the target can actually hold ------------------------------------------------------
