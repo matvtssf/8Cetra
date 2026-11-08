@@ -1,5 +1,6 @@
 #include "song_list_dialog.h"
 #include "dialog_chrome.h"
+#include "driver_picker.h"  // driverPickerLabel / outputWritersInCatalogueOrder: one label, one order
 #include "io_dialogs.h"  // pathText/pathUtf8: the lossless path<->text conversion the folder list needs
 #include "it_preview.h"  // describeItModuleFile: a `.it` row's own name, tracks and tempo (docs/148)
 
@@ -1310,25 +1311,36 @@ void SongListDialog::buildOutputDriverSection(QVBoxLayout* column) {
   // chooses its target — the user's "We don't have FF9 output yet, we need that". Every registered output
   // driver whose catalogue row is `Current` is offered; the session target has to be playable, so a
   // registered-but-Future plugin writer is not (yet) a legal answer here.
+  //
+  // THE ORDER IS THE CATALOGUE'S RELEASE ORDER, WITH THE SYSTEM BEFORE THE GAME (the user, 2026-11-08):
+  // `outputWritersInCatalogueOrder` asks the registry WHICH ids have a writer and the catalogue for the
+  // order, so this list reads "SFC/SNES - FINAL FANTASY IV ... PSX - FINAL FANTASY VII" like the other
+  // four pickers. Registration order is the ff7 fallback rule, not a UI order.
   int index = 0;
-  for (const akseq::driver::OutputDriver* output : akseq::driver::outputDrivers()) {
+  for (const akseq::driver::OutputDriver* output : outputWritersInCatalogueOrder()) {
     const auto* d = akseq::config::driverById(output->id());
-    if (d == nullptr || d->status != akseq::config::DriverStatus::Current) continue;
-    const QString label = QString::fromStdString(akseq::loc::tr(d->title));
-    outputDriverCombo_->addItem(label);
+    if (d == nullptr) continue;
+    outputDriverCombo_->addItem(driverPickerLabel(*d));
     outputDriverCombo_->setItemData(
-        index, QString::fromLatin1(d->id.data(), static_cast<int>(d->id.size())), Qt::UserRole);
+        index, QString::fromLatin1(output->id().data(), static_cast<int>(output->id().size())),
+        Qt::UserRole);
     ++index;
   }
   // A BUILD WITH NO PLAYABLE WRITER WOULD HAVE AN EMPTY COMBO, which reads as a broken dialog; the
   // registry guarantees ff7, and it is the lowest target the fallback rule names (docs/86).
   if (outputDriverCombo_->count() == 0) {
     const akseq::config::MusicSystemDriver& fallback = akseq::config::defaultDriver();
-    outputDriverCombo_->addItem(QString::fromStdString(akseq::loc::tr(fallback.title)));
+    outputDriverCombo_->addItem(driverPickerLabel(fallback));
     outputDriverCombo_->setItemData(
         0, QString::fromLatin1(fallback.id.data(), static_cast<int>(fallback.id.size())), Qt::UserRole);
   }
-  outputDriverCombo_->setCurrentIndex(0);
+  // THE PRESELECTION IS THE BUILD'S DEFAULT DRIVER, NOT ROW 0. The list is now in release order, whose
+  // first playable entry is a Super Famicom game; a dialog that opened on it would claim a session target
+  // nobody chose. `selectedOutputDriverId()` already falls back to ff7 for an empty combo, so this is the
+  // same fact asked of the list.
+  const int defaultIndex = outputDriverCombo_->findData(
+      QString::fromStdString(std::string(akseq::config::kDefaultDriverId)), Qt::UserRole);
+  outputDriverCombo_->setCurrentIndex(defaultIndex >= 0 ? defaultIndex : 0);
   form->addRow(QString::fromStdString(akseq::loc::tr("newsong.driver")), outputDriverCombo_);
   column->addLayout(form);
 

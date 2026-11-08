@@ -1,5 +1,6 @@
 #include "new_song_dialog.h"
 #include "dialog_chrome.h"
+#include "driver_picker.h"  // driverPickerLabel: "<system> - <game>", the one label every picker composes
 
 #include "akseq/codec/akao/akao_seq.h"
 #include "akseq/config/driver.h"
@@ -108,6 +109,10 @@ NewSongDialog::NewSongDialog(const Theme& theme, QWidget* parent) : QDialog(pare
   // EVERY DRIVER, FROM THE REGISTRY. Not a hardcoded pair: the registry is where "all drivers listed will
   // be 'future' except for FF7" lives, and a dialog with its own list would drift from it.
   driver_ = new QComboBox(this);
+  // NAMED FOR THE CHECK THAT READS IT: `--selftest-ui` builds this dialog and asserts every item's text and
+  // data key in order, which is only possible by finding the combo (the Song List's and the MIDI import's
+  // have carried names for the same reason).
+  driver_->setObjectName(QStringLiteral("newSongDriverCombo"));
   int currentIndex = 0;
   int index = 0;
   for (const auto& d : akseq::config::drivers()) {
@@ -116,7 +121,11 @@ NewSongDialog::NewSongDialog(const Theme& theme, QWidget* parent) : QDialog(pare
     // the label used to strip the "driver.title." prefix and show the key, and the status was a hardcoded
     // English suffix ("— current"/"— future"). Both are the catalog's own words this time, exactly as the
     // Win32 shell composed them (`tr(title) + "   " + tr(status)`, app/main.cpp:3304-3306).
-    const QString label = QString::fromStdString(akseq::loc::tr(d.title));
+    //
+    // THE SYSTEM COMES BEFORE THE GAME (the user, 2026-11-08): "SFC/SNES - FINAL FANTASY IV". The shared
+    // helper composes it, and the list order is the registry's own — release order — so this dialog shows
+    // the same sequence as the four output-target pickers.
+    const QString label = driverPickerLabel(d);
     const QString status =
         QString::fromStdString(akseq::loc::tr(akseq::config::driverStatusKey(d.status)));
     // The status is part of the label, so an unplayable driver cannot be selected by accident — a driver

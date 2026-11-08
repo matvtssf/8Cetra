@@ -47,6 +47,22 @@ Closed before the release: **SD2** (docs/133) and the **SuzukiSnes** family SD3/
 (native `sd2`/`sd3`/`smrpg` writers remain Phase-C stubs, so those games never default to ff7), and
 **FFX / PS2-SPU2** is executed (docs/144; round section at the end of this file). Nothing below is a work plan.
 
+## Driver lists: release order, "<system> - <game>" (2026-11-08, docs/164)
+
+The user: *"please reorder the output driver dropdown lists to match their release orders ... it would be nice
+to have their system name before.. ie: SFC/SNES - Final Fantasy IV ... or PSX - Final Fantasy VII"*.
+`config::kDrivers` is now grouped NES → SFC/SNES → PSX → PS2 → NDS → PC and release-ordered inside each group
+(the Japanese first-release dates are comments beside the rows, never printed); every picker composes
+`driverPickerLabel` ("SFC/SNES - FINAL FANTASY IV") from the new `driverSystemName` and the existing catalogue
+title. One header (`ui/driver_picker.h`) supplies both the label and the writer ordering, so the New Song list,
+the Song Info change modal, the Song List output-target list, the MIDI-import target list and the
+instrument-destinations target list cannot drift. Preselection is by id (ff7), not row 0 — the first playable
+row is now a Super Famicom game. The plugin registry's registration order is untouched, so the "lowest target"
+fallback is still ff7. Two new compile-time checks make an unclassified or interleaved row a build error.
+Verified: zero-warning build, ctest, `--selftest-ui` reads the four real combos in order, and the open popups
+were photographed (`shots/driver-order/`, via the new inert `AKSEQ_SHOT_COMBO` capture hook). docs/164 has the
+full date table and the evidence.
+
 ## The double-render regression — 2x speed and clicking (2026-11-08, docs/163)
 
 The handover build shipped ONE extra render call per device callback: the Player advanced by 1024 frames for

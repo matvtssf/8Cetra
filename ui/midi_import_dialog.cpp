@@ -14,6 +14,7 @@
 #include "midi_import_dialog.h"
 
 #include "dialog_chrome.h"
+#include "driver_picker.h"  // driverPickerLabel / outputWritersInCatalogueOrder: one label, one order
 #include "io_dialogs.h"  // chooseSoundFontFile: the one .sf2 picker (the modal's Sound library row)
 
 #include "akseq/config/driver.h"
@@ -180,14 +181,24 @@ MidiImportDialog::MidiImportDialog(const Theme& theme, akseq::midi::MidiAnalysis
   // own titles, so the picker cannot drift from what the Song tab calls the same driver.
   targetDriver_ = new QComboBox(targetCard);
   targetDriver_->setObjectName(QStringLiteral("midiImportTargetDriver"));
-  for (const akseq::driver::OutputDriver* registered : akseq::driver::outputDrivers()) {
-    const std::string id(registered->id());
+  // THE ORDER IS THE CATALOGUE'S RELEASE ORDER, WITH THE SYSTEM BEFORE THE GAME (the user, 2026-11-08):
+  // `outputWritersInCatalogueOrder` asks the registry WHICH ids have a writer and the catalogue for the
+  // order, so this picker reads "SFC/SNES - FINAL FANTASY IV ... PSX - FINAL FANTASY VII" like the other
+  // four. Registration order is the ff7 fallback rule, not a UI order.
+  for (const akseq::driver::OutputDriver* writer : outputWritersInCatalogueOrder()) {
+    const std::string id(writer->id());
     const akseq::config::MusicSystemDriver* row = akseq::config::driverById(id);
-    targetDriver_->addItem(row != nullptr ? QString::fromStdString(akseq::loc::tr(row->title))
-                                          : fromId(id),
-                           QVariant(QString::fromStdString(id)));
+    if (row == nullptr) continue;
+    targetDriver_->addItem(driverPickerLabel(*row), QVariant(QString::fromStdString(id)));
   }
-  const int initialTarget = targetDriver_->findData(QVariant(QString::fromStdString(targetDriverId_)));
+  // THE SELECTION IS BY ID, never by position: the incoming id is the session's target and the list's
+  // order is release order. An id with no row falls back to the build's default driver (ff7), the same
+  // fact `selectedOutputDriverId`/`kDefaultDriverId` answer on the other pickers.
+  int initialTarget = targetDriver_->findData(QVariant(QString::fromStdString(targetDriverId_)));
+  if (initialTarget < 0) {
+    initialTarget = targetDriver_->findData(
+        QVariant(QString::fromStdString(std::string(akseq::config::kDefaultDriverId))));
+  }
   targetDriver_->setCurrentIndex(initialTarget >= 0 ? initialTarget : 0);
   targetForm->addRow(QString(), targetDriver_);
   targetLayout->addLayout(targetForm);

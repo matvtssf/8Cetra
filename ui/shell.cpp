@@ -2,6 +2,7 @@
 
 #include "aram_pane.h"
 #include "driver_change_dialog.h"
+#include "driver_picker.h"  // driverPickerLabel / outputWritersInCatalogueOrder: asserted by --selftest-ui
 #include "effect_names.h"  // the catalog's effect words: the rack tabs and lanes now show these
 #include "export_dialog.h"
 #include "help_dialogs.h"
@@ -10543,6 +10544,103 @@ std::vector<std::string> MainWindow::uiSelfTest() {
     std::snprintf(line.data(), line.size() + 1, fmt, args...);
     out.push_back(std::move(line));
   };
+
+  // ---- THE DRIVER PICKERS: ONE ORDER, ONE LABEL (the user, 2026-11-08) --------------------------
+  //
+  // The request: "please reorder the output driver dropdown lists to match their release orders ...
+  // it would be nice to have their system name before.. ie: SFC/SNES - Final Fantasy IV ... or
+  // PSX - Final Fantasy VII". Four dialogs offer a driver (New Song, the Song Information change modal,
+  // the Song List's output target and the instrument-destinations target; the MIDI import's target picker
+  // is the same shared helper and the same writer list as the Song List one), and the change is correct
+  // only if EVERY one of them reads the same release order with the same prefix. So this check builds
+  // those dialogs and reads their REAL combos by object name; the text it compares against is composed
+  // through the same `driverPickerLabel` the dialogs call. The release sequence itself is PINNED in
+  // `tests/driver_registry.cpp`, which fails if a row moves — this line proves the dialogs carry it.
+  {
+    const auto all = akseq::config::drivers();
+    QStringList newSongText;
+    QStringList newSongIds;
+    QStringList changeText;
+    QStringList changeIds;
+    QStringList writerText;
+    QStringList writerIds;
+    QStringList destText;
+    QStringList destIds;
+    const auto idOf = [](std::string_view id) {
+      return QString::fromLatin1(id.data(), static_cast<int>(id.size()));
+    };
+    for (const akseq::config::MusicSystemDriver& driver : all) {
+      const QString label = driverPickerLabel(driver);
+      newSongText << label + QStringLiteral("   ") +
+                         QString::fromStdString(
+                             akseq::loc::tr(akseq::config::driverStatusKey(driver.status)));
+      newSongIds << idOf(driver.id);
+      destText << label;
+      destIds << idOf(driver.id);
+      if (driver.status == akseq::config::DriverStatus::Current) {
+        changeText << label;
+        changeIds << idOf(driver.id);
+      }
+    }
+    for (const akseq::driver::OutputDriver* writer : outputWritersInCatalogueOrder()) {
+      const akseq::config::MusicSystemDriver* row = akseq::config::driverById(writer->id());
+      if (row == nullptr) continue;
+      writerText << driverPickerLabel(*row);
+      writerIds << idOf(writer->id());
+    }
+    NewSongDialog newSong(theme_, this);
+    DriverChangeDialog change(theme_, this);
+    SongListDialog songList(theme_, SongListDialog::Mode::Folder, this);
+    InstrumentDestinationsDialog destinations(theme_, std::string(akseq::config::kDefaultDriverId),
+                                              akseq::config::InstrumentKind::Melodic, this);
+    const auto checkItems = [&out](QComboBox* combo, const char* what, const QStringList& text,
+                                   const QStringList& ids) {
+      QString firstMismatch;
+      bool ok = combo != nullptr && combo->count() == static_cast<int>(text.size()) &&
+                combo->count() == static_cast<int>(ids.size());
+      if (combo != nullptr && ok) {
+        for (int i = 0; i < combo->count(); ++i) {
+          if (combo->itemText(i) == text.at(i) && combo->itemData(i).toString() == ids.at(i)) continue;
+          ok = false;
+          firstMismatch = QStringLiteral("row %1 is '%2', expected '%3'")
+                              .arg(QString::number(i), combo->itemText(i), text.at(i));
+          break;
+        }
+      }
+      QString report = QStringLiteral("driver pickers %1: items=%2 expected=%3 -> %4%5");
+      report = report.arg(QString::fromLatin1(what));
+      report = report.arg(QString::number(combo != nullptr ? combo->count() : -1));
+      report = report.arg(QString::number(static_cast<int>(text.size())));
+      report = report.arg(QString::fromLatin1(ok ? "PASS" : "FAIL"));
+      report = report.arg(firstMismatch.isEmpty() ? QString()
+                                                  : QStringLiteral(" ") + firstMismatch);
+      out.push_back(report.toStdString());
+    };
+    checkItems(newSong.findChild<QComboBox*>(QStringLiteral("newSongDriverCombo")),
+               "new song driver list", newSongText, newSongIds);
+    checkItems(change.findChild<QComboBox*>(QStringLiteral("driverChangeCombo")),
+               "driver change list", changeText, changeIds);
+    checkItems(songList.findChild<QComboBox*>(QStringLiteral("songListOutputDriverCombo")),
+               "song list output target list", writerText, writerIds);
+    checkItems(destinations.findChild<QComboBox*>(QStringLiteral("targetDriverCombo")),
+               "instrument destinations target list", destText, destIds);
+    // THE LABEL SHAPE ITSELF, named on the user's own example rows: a prefix that silently dropped would
+    // otherwise pass a count check on a list of bare game names.
+    const auto labelFor = [](const char* id) {
+      const akseq::config::MusicSystemDriver* row = akseq::config::driverById(id);
+      return row != nullptr ? driverPickerLabel(*row) : QString();
+    };
+    const bool examples = labelFor("ff4").startsWith(QStringLiteral("SFC/SNES - FINAL FANTASY IV")) &&
+                          labelFor("ff7").startsWith(QStringLiteral("PSX - FINAL FANTASY VII")) &&
+                          labelFor("ff1").startsWith(QStringLiteral("NES - FINAL FANTASY I")) &&
+                          labelFor("ffx").startsWith(QStringLiteral("PS2 - FINAL FANTASY X")) &&
+                          labelFor("ff3ds").startsWith(QStringLiteral("NDS - FINAL FANTASY III")) &&
+                          labelFor("it").startsWith(QStringLiteral("PC - IMPULSE TRACKER"));
+    out.push_back(std::string("driver pickers label: ff4='") + labelFor("ff4").toStdString() +
+                  "' ff7='" + labelFor("ff7").toStdString() + "' -> " +
+                  (examples ? "PASS" : "FAIL") +
+                  ": the system name comes before the game (the user's 2026-11-08 example)");
+  }
 
   // ---- THE INSTALLED SVG ASSETS (the user's workbench assignments) -------------------------------
   //

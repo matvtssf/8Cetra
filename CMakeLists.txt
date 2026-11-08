@@ -214,6 +214,9 @@ set(AKSEQ_UI_SOURCES
   song_list_dialog.cpp
   driver_change_dialog.h
   driver_change_dialog.cpp
+  # THE DRIVER PICKERS' ONE LABEL AND ONE ORDER (the user, 2026-11-08): "<system> - <game>", in the
+  # catalogue's release order. Header-only so a picker and a check compile the same rule.
+  driver_picker.h
   new_song_dialog.h
   new_song_dialog.cpp
   insert_dialogs.h

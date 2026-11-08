@@ -14,6 +14,7 @@
 
 #include <cstdio>
 #include <string>
+#include <string_view>
 
 namespace {
 
@@ -442,6 +443,74 @@ int main() {
     Check(theRunningDriverNeedsBakedHighSamples() == !defaultDriver().multisample,
           "and that answer is the default driver's own multisample flag, not a second rule");
   }
+
+  // --- RELEASE ORDER AND THE PLATFORM WORD, PINNED (the user, 2026-11-08) ------------------------
+  //
+  // Every picker shows `config::drivers()` in this order, and every picker prefixes each row with
+  // `driverSystemName`. The user's request was: "reorder the output driver dropdown lists to match their
+  // release orders ... it would be nice to have their system name before.. ie: SFC/SNES - Final Fantasy
+  // IV ... or PSX - Final Fantasy VII". This block is that contract made permanent: the order is grouped
+  // by the platform a game shipped on (NES -> SFC/SNES -> PSX -> PS2 -> NDS -> the PC tracker line) and,
+  // inside a group, by first release (the dates are comments beside the rows in `config/driver.h`). A
+  // reorder has to change this array on purpose, which is exactly what should be true of a list the user
+  // asked to fix.
+  constexpr const char* kExpectedOrder[] = {
+      "ff1",   "ff2",  "ff3",  "smw",  "actraiser", "ff4",   "ff5",  "smas",  "sd2",  "actraiser2",
+      "ff6",   "ct",   "sd3",  "rd",   "smrpg",     "ff7",   "xgpsx", "ff5psx", "ff8", "ff6psx",
+      "ctpsx", "ff9",  "ff1psx", "ffx", "ff3ds",    "ff4ds", "ctds", "nds",   "it",
+  };
+  constexpr int kExpectedCount = static_cast<int>(sizeof(kExpectedOrder) / sizeof(kExpectedOrder[0]));
+  Check(static_cast<int>(drivers().size()) == kExpectedCount,
+        "the registry holds exactly the rows the release order pins");
+  bool orderOk = static_cast<int>(drivers().size()) == kExpectedCount;
+  for (int i = 0; i < kExpectedCount && i < static_cast<int>(drivers().size()); ++i) {
+    if (drivers()[static_cast<std::size_t>(i)].id != kExpectedOrder[i]) {
+      std::printf("  FAIL  row %d is '%s', expected '%s' after the release-order reorder\n", i,
+                  std::string(drivers()[static_cast<std::size_t>(i)].id).c_str(), kExpectedOrder[i]);
+      ++failures;
+      orderOk = false;
+    }
+  }
+  Check(orderOk, "the registry is in release order: NES, SFC/SNES, PSX, PS2, NDS, then the PC line");
+
+  // THE SYSTEM WORD PER ROW. `driverSystemName` is what the pickers print before the game, so it is
+  // asserted row by row rather than only sampled: a wrong word would label every FF4 song as PSX.
+  struct ExpectedSystem {
+    const char* id;
+    const char* system;
+  };
+  constexpr ExpectedSystem kExpectedSystems[] = {
+      {"ff1", "NES"},       {"ff2", "NES"},         {"ff3", "NES"},
+      {"smw", "SFC/SNES"},  {"actraiser", "SFC/SNES"}, {"ff4", "SFC/SNES"},  {"ff5", "SFC/SNES"},
+      {"smas", "SFC/SNES"}, {"sd2", "SFC/SNES"},    {"actraiser2", "SFC/SNES"}, {"ff6", "SFC/SNES"},
+      {"ct", "SFC/SNES"},   {"sd3", "SFC/SNES"},    {"rd", "SFC/SNES"},   {"smrpg", "SFC/SNES"},
+      {"ff7", "PSX"},       {"xgpsx", "PSX"},       {"ff5psx", "PSX"},    {"ff8", "PSX"},
+      {"ff6psx", "PSX"},    {"ctpsx", "PSX"},       {"ff9", "PSX"},       {"ff1psx", "PSX"},
+      {"ffx", "PS2"},
+      {"ff3ds", "NDS"},     {"ff4ds", "NDS"},       {"ctds", "NDS"},      {"nds", "NDS"},
+      {"it", "PC"},
+  };
+  int systemsNamed = 0;
+  for (const ExpectedSystem& expected : kExpectedSystems) {
+    const MusicSystemDriver* row = driverById(expected.id);
+    if (row == nullptr) {
+      std::printf("  FAIL  no driver row for the platform table's '%s'\n", expected.id);
+      ++failures;
+      continue;
+    }
+    const std::string shown(driverSystemName(*row));
+    if (shown != expected.system) {
+      std::printf("  FAIL  driver '%s' prints platform '%s', expected '%s'\n", expected.id,
+                  shown.c_str(), expected.system);
+      ++failures;
+      continue;
+    }
+    ++systemsNamed;
+  }
+  Check(systemsNamed == kExpectedCount,
+        "every row names the platform its game shipped on (NES/SFC-SNES/PSX/PS2/NDS/PC)");
+  Check(!driverSystemName(*driverById("ff1")).empty() && !driverSystemName(*driverById("it")).empty(),
+        "the platform word is non-empty at both ends of the list");
 
   // --- ids and labels ------------------------------------------------------------------------
   for (const MusicSystemDriver& driver : drivers()) {

@@ -377,51 +377,61 @@ struct MusicSystemDriver {
   bool multisample = false;
 };
 
-// The registry, in the order the UI shows it: the driver that WORKS first, then the ones that are
-// coming, then the ones the user named as targets. Ordering is data, not a sort in the view, so the
-// list cannot disagree with itself in two places.
+// THE REGISTRY, IN RELEASE ORDER — the order every picker shows.
+//
+// The user, 2026-11-08: "please reorder the output driver dropdown lists to match their release orders
+// (you don't need to put the years in them but it would be nice to have their system name before.. ie:
+// SFC/SNES - Final Fantasy IV, SFC/SNES - Final Fantasy V, SFC/SNES - Final Fantasy VI, etc etc.. or
+// PSX - Final Fantasy VII ...)". So the list is grouped by the hardware each system's games shipped on
+// — NES/Famicom, SFC/SNES, PSX, PS2, NDS, then the PC tracker line — and inside a group by the game's
+// first release. The dates beside each row are the Japanese first releases (the original release for
+// every title here; the PlayStation ports are ordered by their own first release, March 1998 onward)
+// and are recorded as COMMENTS only: the user does not want the years shown in the dropdown.
+//
+// ORDERING IS DATA, NOT A SORT IN THE VIEW, and that has not changed: `config::drivers()` hands this
+// order to every surface — the New Song dialog, the Song Info driver-change picker, the Song List's
+// output-target picker, the instrument-destinations target picker and the MIDI import target picker —
+// so those lists cannot disagree with each other. The plugin registry's own order
+// (`builtinOutputDrivers()`) is a DIFFERENT fact (its first entry fixes the "lowest target" fallback at
+// ff7) and this ordering does not touch it. `driverSystemName` below is what the pickers print before
+// a game's title, and `detail::systemGroupsAreContiguous` makes a row in the wrong group a build error.
 inline constexpr MusicSystemDriver kDrivers[] = {
-    // FF7 is the starting point and the only driver this build plays. 16 tracks is the in-game norm;
-    // the end-credits theme uses 24, and the format's track mask is what bounds it — hence maxTracks
-    // 24 rather than 16. `adsrReleaseAlternation` is true because the user named it for THIS driver
-    // ("Tifa's Theme for example"), even though OneToOne is the norm.
-    //
-    // `legatoMode` is TRUE for FF7 and true only here: `0xD0 LegatoOn`/`0xD1 LegatoOff` are in its
-    // VERSION_1_0 opcode table and the driver honours them (docs/10 §10.5.3). Every 2A03 import now
-    // opens its converted tracks with it — see the long note on the field.
-    {"ff7", "driver.title.ff7", AkaoVersion::V1_0, DriverStatus::Current,
-     ChannelAllocation::OneToOneWithReleaseAlternation, {24, 512u * 1024u, 24}, true, true, true},
-
-    // FF8 AND FF9 ARE THE MULTISAMPLE GENERATION, and that is the one capability row that separates them
-    // from FF7: VERSION_3_x instruments carry several samples with key regions, so the high notes a
-    // one-sample driver must bake a ProgramChange for are just notes there. Both rows are `Current` in BOTH
-    // directions now: their input drivers cover their retail corpora (1,696 FF9 tracks, docs/71; the FF8
-    // corpus, docs/63) and this round added their output writers — a converted song exports as a VERSION_3_1
-    // MiniPSF or a self-contained VERSION_3_2 PSF, verified by exporting and re-importing the result
-    // (docs/85). The Player's dynamic allocator is what their `LowestPriority` row selects.
-    {"ff8", "driver.title.ff8", AkaoVersion::V3_1, DriverStatus::Current,
-     ChannelAllocation::LowestPriority, {24, 512u * 1024u, 24}, true, false, false, true},
-
-    {"ff9", "driver.title.ff9", AkaoVersion::V3_2, DriverStatus::Current,
-     ChannelAllocation::LowestPriority, {24, 512u * 1024u, 24}, true, false, false, true},
-
-    // THE NES/SNES LINE. FF1 and FF2 first appeared on the Famicom/NES, where the 2A03 gives three
-    // tone channels plus noise and DPCM; FF3 (and FF2 on the Famicom too) is the NES. The user's
-    // "we might even do something crazy and import NES/Famicom/2A03 music systems" is why they are on
-    // the list — and why the budget below is the NES's, not the PlayStation's.
+    // =============================================================================================
+    // NES / FAMICOM (2A03)
+    // =============================================================================================
+    // THE NES LINE. FF1 and FF2 first appeared on the Famicom/NES, where the 2A03 gives three tone
+    // channels plus noise and DPCM; FF3 (and FF2 on the Famicom too) is the NES. The user's "we might
+    // even do something crazy and import NES/Famicom/2A03 music systems" is why they are on the
+    // list — and why the budget below is the NES's, not the PlayStation's.
     //
     // THEY ARE `Future`, NOT `Todo`, AND THAT IS THE USER'S DECISION. "Under New Song, why use future and todo?
     // use Future for everything." Two words for one state made the list read as two shelves when it is one:
     // everything here except FF7 is a music system this project intends to support, at whatever distance. The
     // `Todo` status survives as an enumerator but no entry uses it — see the enum's own comment.
     {"ff1", "driver.title.ff1", AkaoVersion::Nes2A03, DriverStatus::Future,
-     ChannelAllocation::LowestPriority, {5, 0, 5}, false, false},
+     ChannelAllocation::LowestPriority, {5, 0, 5}, false, false},  // released 1987-12-18
 
     {"ff2", "driver.title.ff2", AkaoVersion::Nes2A03, DriverStatus::Future,
-     ChannelAllocation::LowestPriority, {5, 0, 5}, false, false},
+     ChannelAllocation::LowestPriority, {5, 0, 5}, false, false},  // released 1988-12-17
 
     {"ff3", "driver.title.ff3", AkaoVersion::Nes2A03, DriverStatus::Future,
-     ChannelAllocation::LowestPriority, {5, 0, 5}, false, false},
+     ChannelAllocation::LowestPriority, {5, 0, 5}, false, false},  // released 1990-04-27
+
+    // =============================================================================================
+    // SUPER FAMICOM / SUPER NES
+    // =============================================================================================
+    // N-SPC — NINTENDO SPC700 (2026-10-22, docs/132). Three rows, one per profile, because the id
+    // names the GAME the Song List and the default output target talk about: Super Mario World's
+    // Earlier driver and Quintet's two Standard-base drivers. `Current`: each has an input reader
+    // and an output writer of its own, and the user's ruling is that an N-SPC song defaults to its
+    // own writer. The budget is the SPC700's: eight voices, 64 KiB ARAM, eight tracks (the section
+    // header is eight pointers and nothing more). The family's other two rows sit at their own
+    // release dates below (ActRaiser 1990-12-16, ActRaiser 2 1993-10-29).
+    {"smw", "driver.title.smw", AkaoVersion::NinSpcSpc700, DriverStatus::Current,
+     ChannelAllocation::OneToOne, {8, 64u * 1024u, 8}, false, false},  // released 1990-11-21
+
+    {"actraiser", "driver.title.actraiser", AkaoVersion::NinSpcSpc700, DriverStatus::Current,
+     ChannelAllocation::OneToOne, {8, 64u * 1024u, 8}, false, false},  // released 1990-12-16
 
     // FF4, FF5 AND FF6 WERE MISSING ENTIRELY. The user: "Where's FF4 5 and 6's listings?" — the list jumped
     // from the NES line (FF1-3) to the PlayStation one (FF7-9), which is not a line at all: FF4, FF5 and FF6
@@ -449,7 +459,7 @@ inline constexpr MusicSystemDriver kDrivers[] = {
     // tracks to any of the PlayStation engine's 24 voices, which is exactly what the user heard and saw. The
     // row is data the Player reads, so the value must say what the hardware does.
     {"ff4", "driver.title.ff4", AkaoVersion::SnesV1, DriverStatus::Current,
-     ChannelAllocation::OneToOne, {8, 64u * 1024u, 8}, false, false},
+     ChannelAllocation::OneToOne, {8, 64u * 1024u, 8}, false, false},  // released 1991-07-19
 
     // FF5 IS `Current` NOW, and the entry's own numbers were already right.
     //
@@ -476,7 +486,27 @@ inline constexpr MusicSystemDriver kDrivers[] = {
     // "SNES AKAO V1/V3/V4" at each site -- which is exactly how an FF5 ROM came to read "SNES AKAO V1".
     // The user, 2026-10-14: "The akao version field needs to be updated for FF1/2/3/4/5/6/7."
     {"ff5", "driver.title.ff5", AkaoVersion::SnesV3, DriverStatus::Current,
-     ChannelAllocation::OneToOne, {8, 64u * 1024u, 8}, false, false},
+     ChannelAllocation::OneToOne, {8, 64u * 1024u, 8}, false, false},  // released 1992-12-06
+
+    // SUPER MARIO ALL-STARS (2026-10-25 audit round): the OTHER Nintendo N-SPC cartridge of the same
+    // family — the SnesLab prototype variant's SMAS copy, an Earlier-dialect driver with its own
+    // cartridge reader (`ninspc_smas_rom`). A row of its own because the id is what the Song List and
+    // the Song Info card name: an All-Stars import is not a Super Mario World import. It has no writer
+    // of its own yet; `kSourceOutputTargets` targets the family's Earlier writer (`smw`), which reads
+    // the same dialect, rather than letting it fall to ff7.
+    {"smas", "driver.title.smas", AkaoVersion::NinSpcSpc700, DriverStatus::Current,
+     ChannelAllocation::OneToOne, {8, 64u * 1024u, 8}, false, false},  // released 1993-07-14
+
+    // SEIKEN DENSETSU 2 — AKAO SNES V3-SD2 (2026-10-23, docs/133). `Current` because this build
+    // imports and plays its retail `.spc` corpus end to end; its own `.spc` output writer is the
+    // Phase C follow-up, registered as a PENDING stub so the same-id target rule resolves to "sd2"
+    // rather than falling back to ff7 (the target policy: ff7 is never SD2's default). Hardware is
+    // the SPC700's: eight voices, 64 KiB ARAM, eight tracks (the V3 header is eight pointers).
+    {"sd2", "driver.title.sd2", AkaoVersion::SnesV3, DriverStatus::Current,
+     ChannelAllocation::OneToOne, {8, 64u * 1024u, 8}, false, false},  // released 1993-08-06
+
+    {"actraiser2", "driver.title.actraiser2", AkaoVersion::NinSpcSpc700, DriverStatus::Current,
+     ChannelAllocation::OneToOne, {8, 64u * 1024u, 8}, false, false},  // released 1993-10-29
 
     // FF6 IS `Current` NOW, and the entry's numbers were already right for the same reason FF5's are:
     // eight SPC700 voices, 64 KiB of ARAM, and eight tracks because the V4 header is eight pointers.
@@ -492,7 +522,7 @@ inline constexpr MusicSystemDriver kDrivers[] = {
     // section 1). FF6 and FF5 keep their own enumerators, so a comparison across the two families is not
     // silently meaningful -- `akaoVersionFamily` is the predicate that says which family a value is in.
     {"ff6", "driver.title.ff6", AkaoVersion::SnesV4, DriverStatus::Current,
-     ChannelAllocation::OneToOne, {8, 64u * 1024u, 8}, false, false},
+     ChannelAllocation::OneToOne, {8, 64u * 1024u, 8}, false, false},  // released 1994-04-02
 
     // CHRONO TRIGGER RUNS A REARRANGED COPY OF THE SAME AKAO SNES V4 DRIVER ("V4-CT", docs/94), and its own
     // output writer is now a first-class target rather than a second face of FF6's. The user's decision
@@ -506,7 +536,14 @@ inline constexpr MusicSystemDriver kDrivers[] = {
     // source keeps its own row untouched. The hardware numbers are FF6's because the hardware is the same
     // SPC700: eight voices, 64 KiB of ARAM, and eight tracks (the V4 header is eight pointers).
     {"ct", "driver.title.ct", AkaoVersion::SnesV4, DriverStatus::Current,
-     ChannelAllocation::OneToOne, {8, 64u * 1024u, 8}, false, false},
+     ChannelAllocation::OneToOne, {8, 64u * 1024u, 8}, false, false},  // released 1995-03-11
+
+    // SUZUKI SNES FAMILY — Seiken Densetsu 3, Super Mario RPG, Bahamut Lagoon (2026-10-23,
+    // docs/134). One decoder, three game ids because the id is what the Song List and the default
+    // output target talk about. `Current` for sd3/smrpg (corpora present and playable); bahamut is
+    // registered when its fixtures land. Pending writer stubs keep each game targeting itself.
+    {"sd3", "driver.title.sd3", AkaoVersion::SuzukiSnes, DriverStatus::Current,
+     ChannelAllocation::OneToOne, {8, 64u * 1024u, 8}, false, false},  // released 1995-09-30
 
     // RADICAL DREAMERS — AKAO SNES V4 with the `BSGAME` minor version (2026-10-24, docs/137). The id is
     // `rd` because that is the game's own music-system name in this build, in the Song List and in the
@@ -521,7 +558,35 @@ inline constexpr MusicSystemDriver kDrivers[] = {
     // tracks (the V4 header is eight pointers). `Current` because this round imports and plays its 24
     // snapshot fixtures and writes its own `.spc`.
     {"rd", "driver.title.rd", AkaoVersion::SnesV4, DriverStatus::Current,
-     ChannelAllocation::OneToOne, {8, 64u * 1024u, 8}, false, false},
+     ChannelAllocation::OneToOne, {8, 64u * 1024u, 8}, false, false},  // released 1996-02-03
+
+    {"smrpg", "driver.title.smrpg", AkaoVersion::SuzukiSnes, DriverStatus::Current,
+     ChannelAllocation::OneToOne, {8, 64u * 1024u, 8}, false, false},  // released 1996-03-09
+
+    // =============================================================================================
+    // PLAYSTATION
+    // =============================================================================================
+    // FF7 IS THE BUILD'S DEFAULT DRIVER and the first PlayStation music system this build played.
+    // 16 tracks is the in-game norm;
+    // the end-credits theme uses 24, and the format's track mask is what bounds it — hence maxTracks
+    // 24 rather than 16. `adsrReleaseAlternation` is true because the user named it for THIS driver
+    // ("Tifa's Theme for example"), even though OneToOne is the norm.
+    //
+    // `legatoMode` is TRUE for FF7 and true only here: `0xD0 LegatoOn`/`0xD1 LegatoOff` are in its
+    // VERSION_1_0 opcode table and the driver honours them (docs/10 §10.5.3). Every 2A03 import now
+    // opens its converted tracks with it — see the long note on the field.
+    {"ff7", "driver.title.ff7", AkaoVersion::V1_0, DriverStatus::Current,
+     ChannelAllocation::OneToOneWithReleaseAlternation, {24, 512u * 1024u, 24}, true, true, true},
+     // released 1997-01-31
+
+    // XENOGEARS — SQUARE SMD/WDS (2026-10-21, docs/118). Another source-only PlayStation system: its
+    // imported songs are the FF7-shaped model from the moment they land, and it targets the FF9 writer
+    // by default (the user's conversion default, and the only target whose 32-track model keeps the
+    // two 25-track songs whole). `OneToOne` because the engine's own model is one struct per track; the
+    // 25 measured tracks include a conductor track, so a song's sounding tracks never exceed the SPU's
+    // 24 voices. The budget is the PlayStation SPU's; maxTracks is the SMD header's own ceiling (25).
+    {"xgpsx", "driver.title.xgpsx", AkaoVersion::SquareSmdWds, DriverStatus::Current,
+     ChannelAllocation::OneToOne, {24, 512u * 1024u, 25}, false, false},  // released 1998-02-11
 
     // THE PLAYSTATION NON-AKAO INPUT SYSTEMS (2026-10-20, docs/100-105). These are SOURCES, not output
     // formats: there is no Sony-libsnd writer and no TOSE writer, and their imported songs are the
@@ -535,25 +600,36 @@ inline constexpr MusicSystemDriver kDrivers[] = {
     // THEY HAVE NO WRITER OF THEIR OWN, so the registry's fallback would target ff7. They are the one
     // exception: `kSourceOutputTargets` above names ff9 for all four, which is the user's default-target
     // instruction. `akaoVersion` is the non-AKAO enumerator pair, so every AKAO capability comparison
-    // (legato, multisample) answers None by family and no claim leaks.
+    // (legato, multisample) answers None by family and no claim leaks. The four sit at their own release
+    // dates below and in the FF6 PSX/CT PSX order.
     {"ff5psx", "driver.title.ff5psx", AkaoVersion::SonySeqVab, DriverStatus::Current,
-     ChannelAllocation::OneToOne, {24, 512u * 1024u, 16}, false, false},
-    {"ff1psx", "driver.title.ff1psx", AkaoVersion::SonySeqVab, DriverStatus::Current,
-     ChannelAllocation::OneToOne, {24, 512u * 1024u, 16}, false, false},
+     ChannelAllocation::OneToOne, {24, 512u * 1024u, 16}, false, false},  // released 1998-03-19
+
+    // FF8 AND FF9 ARE THE MULTISAMPLE GENERATION, and that is the one capability row that separates them
+    // from FF7: VERSION_3_x instruments carry several samples with key regions, so the high notes a
+    // one-sample driver must bake a ProgramChange for are just notes there. Both rows are `Current` in BOTH
+    // directions now: their input drivers cover their retail corpora (1,696 FF9 tracks, docs/71; the FF8
+    // corpus, docs/63) and this round added their output writers — a converted song exports as a VERSION_3_1
+    // MiniPSF or a self-contained VERSION_3_2 PSF, verified by exporting and re-importing the result
+    // (docs/85). The Player's dynamic allocator is what their `LowestPriority` row selects.
+    {"ff8", "driver.title.ff8", AkaoVersion::V3_1, DriverStatus::Current,
+     ChannelAllocation::LowestPriority, {24, 512u * 1024u, 24}, true, false, false, true},  // released 1999-02-11
+
     {"ff6psx", "driver.title.ff6psx", AkaoVersion::ToseSntp, DriverStatus::Current,
-     ChannelAllocation::OneToOne, {24, 512u * 1024u, 16}, false, false},
+     ChannelAllocation::OneToOne, {24, 512u * 1024u, 16}, false, false},  // released 1999-03-11
+
     {"ctpsx", "driver.title.ctpsx", AkaoVersion::ToseSntp, DriverStatus::Current,
-     ChannelAllocation::OneToOne, {24, 512u * 1024u, 16}, false, false},
+     ChannelAllocation::OneToOne, {24, 512u * 1024u, 16}, false, false},  // released 1999-11-02
 
-    // XENOGEARS — SQUARE SMD/WDS (2026-10-21, docs/118). Another source-only PlayStation system: its
-    // imported songs are the FF7-shaped model from the moment they land, and it targets the FF9 writer
-    // by default (the user's conversion default, and the only target whose 32-track model keeps the
-    // two 25-track songs whole). `OneToOne` because the engine's own model is one struct per track; the
-    // 25 measured tracks include a conductor track, so a song's sounding tracks never exceed the SPU's
-    // 24 voices. The budget is the PlayStation SPU's; maxTracks is the SMD header's own ceiling (25).
-    {"xgpsx", "driver.title.xgpsx", AkaoVersion::SquareSmdWds, DriverStatus::Current,
-     ChannelAllocation::OneToOne, {24, 512u * 1024u, 25}, false, false},
+    {"ff9", "driver.title.ff9", AkaoVersion::V3_2, DriverStatus::Current,
+     ChannelAllocation::LowestPriority, {24, 512u * 1024u, 24}, true, false, false, true},  // released 2000-07-07
 
+    {"ff1psx", "driver.title.ff1psx", AkaoVersion::SonySeqVab, DriverStatus::Current,
+     ChannelAllocation::OneToOne, {24, 512u * 1024u, 16}, false, false},  // Final Fantasy Origins, 2002-10-31
+
+    // =============================================================================================
+    // PLAYSTATION 2
+    // =============================================================================================
     // FINAL FANTASY X — SQUARE PS2 / SPU2 (2026-10-21, docs/122/123). The PSF2 input family's
     // catalogue row: PSF2 container, Square BGM + WD bank, id "ffx" (the game-style id the Song
     // List and the target tables talk about, like ff5psx/xgpsx above). NOT source-only — the
@@ -563,46 +639,11 @@ inline constexpr MusicSystemDriver kDrivers[] = {
     // measured corpus reaches 37 tracks over up to 48 voices — docs/123 §123.6); the budget
     // states the PS2 hardware: 48 voices, 2 MB sample RAM (kPs2Profile), no fixed track ceiling.
     {"ffx", "driver.title.ffx", AkaoVersion::SquarePs2, DriverStatus::Current,
-     ChannelAllocation::LowestPriority, {48, 2u * 1024u * 1024u, 0}, false, false},
+     ChannelAllocation::LowestPriority, {48, 2u * 1024u * 1024u, 0}, false, false},  // released 2001-07-19
 
-    // N-SPC — NINTENDO SPC700 (2026-10-22, docs/132). Three rows, one per profile, because the id
-    // names the GAME the Song List and the default output target talk about: Super Mario World's
-    // Earlier driver and Quintet's two Standard-base drivers. `Current`: each has an input reader
-    // and an output writer of its own, and the user's ruling is that an N-SPC song defaults to its
-    // own writer. The budget is the SPC700's: eight voices, 64 KiB ARAM, eight tracks (the section
-    // header is eight pointers and nothing more).
-    {"actraiser", "driver.title.actraiser", AkaoVersion::NinSpcSpc700, DriverStatus::Current,
-     ChannelAllocation::OneToOne, {8, 64u * 1024u, 8}, false, false},
-    {"actraiser2", "driver.title.actraiser2", AkaoVersion::NinSpcSpc700, DriverStatus::Current,
-     ChannelAllocation::OneToOne, {8, 64u * 1024u, 8}, false, false},
-    {"smw", "driver.title.smw", AkaoVersion::NinSpcSpc700, DriverStatus::Current,
-     ChannelAllocation::OneToOne, {8, 64u * 1024u, 8}, false, false},
-    // SUPER MARIO ALL-STARS (2026-10-25 audit round): the OTHER Nintendo N-SPC cartridge of the same
-    // family — the SnesLab prototype variant's SMAS copy, an Earlier-dialect driver with its own
-    // cartridge reader (`ninspc_smas_rom`). A row of its own because the id is what the Song List and
-    // the Song Info card name: an All-Stars import is not a Super Mario World import. It has no writer
-    // of its own yet; `kSourceOutputTargets` targets the family's Earlier writer (`smw`), which reads
-    // the same dialect, rather than letting it fall to ff7.
-    {"smas", "driver.title.smas", AkaoVersion::NinSpcSpc700, DriverStatus::Current,
-     ChannelAllocation::OneToOne, {8, 64u * 1024u, 8}, false, false},
-
-    // SEIKEN DENSETSU 2 — AKAO SNES V3-SD2 (2026-10-23, docs/133). `Current` because this build
-    // imports and plays its retail `.spc` corpus end to end; its own `.spc` output writer is the
-    // Phase C follow-up, registered as a PENDING stub so the same-id target rule resolves to "sd2"
-    // rather than falling back to ff7 (the target policy: ff7 is never SD2's default). Hardware is
-    // the SPC700's: eight voices, 64 KiB ARAM, eight tracks (the V3 header is eight pointers).
-    {"sd2", "driver.title.sd2", AkaoVersion::SnesV3, DriverStatus::Current,
-     ChannelAllocation::OneToOne, {8, 64u * 1024u, 8}, false, false},
-
-    // SUZUKI SNES FAMILY — Seiken Densetsu 3, Super Mario RPG, Bahamut Lagoon (2026-10-23,
-    // docs/134). One decoder, three game ids because the id is what the Song List and the default
-    // output target talk about. `Current` for sd3/smrpg (corpora present and playable); bahamut is
-    // registered when its fixtures land. Pending writer stubs keep each game targeting itself.
-    {"sd3", "driver.title.sd3", AkaoVersion::SuzukiSnes, DriverStatus::Current,
-     ChannelAllocation::OneToOne, {8, 64u * 1024u, 8}, false, false},
-    {"smrpg", "driver.title.smrpg", AkaoVersion::SuzukiSnes, DriverStatus::Current,
-     ChannelAllocation::OneToOne, {8, 64u * 1024u, 8}, false, false},
-
+    // =============================================================================================
+    // NINTENDO DS
+    // =============================================================================================
     // NINTENDO DS — NITRO 2SF / SDAT (2026-10-21, docs/121). Three rows for one decoder, the Sony/TOSE
     // precedent: the id names the GAME because that is what the Song List, the default output target and
     // the user's imports talk about; the decoder is shared and the game is decided structurally (the
@@ -619,14 +660,14 @@ inline constexpr MusicSystemDriver kDrivers[] = {
     // the import's diagnostics instead. Legato/multisample/priority flags are false: none of them is a
     // DS mechanism (the DS envelope is hardware ADSR per channel, and its "modulation" is a driver-
     // software LFO, docs/121 §4).
-    {"ctds", "driver.title.ctds", AkaoVersion::NdsSdat, DriverStatus::Current,
-     ChannelAllocation::OneToOne, {16, 512u * 1024u, 16}, false, false, false, false},
-
     {"ff3ds", "driver.title.ff3ds", AkaoVersion::NdsSdat, DriverStatus::Current,
-     ChannelAllocation::OneToOne, {16, 512u * 1024u, 16}, false, false, false, false},
+     ChannelAllocation::OneToOne, {16, 512u * 1024u, 16}, false, false, false, false},  // released 2006-08-24
 
     {"ff4ds", "driver.title.ff4ds", AkaoVersion::NdsSdat, DriverStatus::Current,
-     ChannelAllocation::OneToOne, {16, 512u * 1024u, 16}, false, false, false, false},
+     ChannelAllocation::OneToOne, {16, 512u * 1024u, 16}, false, false, false, false},  // released 2007-12-20
+
+    {"ctds", "driver.title.ctds", AkaoVersion::NdsSdat, DriverStatus::Current,
+     ChannelAllocation::OneToOne, {16, 512u * 1024u, 16}, false, false, false, false},  // released 2008-11-20
 
     // THE GENERAL NITRO ROW: a standard SDAT/SSEQ/SBNK archive whose game the build cannot identify from
     // its SYMB names. The format is fully supported (the decoder is structural), so refusing the file
@@ -636,6 +677,9 @@ inline constexpr MusicSystemDriver kDrivers[] = {
     {"nds", "driver.title.nds", AkaoVersion::NdsSdat, DriverStatus::Current,
      ChannelAllocation::OneToOne, {16, 512u * 1024u, 16}, false, false, false, false},
 
+    // =============================================================================================
+    // PC — Impulse Tracker, a software mixer rather than console hardware
+    // =============================================================================================
     // IMPULSE TRACKER (.it) — THE PC TRACKER LINE (2026-10-24, docs/138). The user's request: "we need to
     // start supporting impulse tracker files", with the requirements that it is an input AND output
     // driver, that it carries 64 tracks, that vibrato/tremolo LFOs are translated, that volume/pitch
@@ -702,6 +746,48 @@ inline constexpr std::string_view kDefaultDriverId = "ff7";
   // keys off), so the label keys off the format version.
   if (driver.akaoVersion == AkaoVersion::SquarePs2) return "PS2";
   return driver.budget.aramBytes >= 512u * 1024u ? "PSX" : "SNES/SFC";
+}
+
+// =============================================================================
+// WHICH PLATFORM A DRIVER'S GAME SHIPPED ON — the word before the game in a picker
+// =============================================================================
+//
+// The user, 2026-11-08: "it would be nice to have their system name before.. ie: SFC/SNES - Final
+// Fantasy IV ... or PSX - Final Fantasy VII". So every picker's label is "<system> - <game title>", and
+// this function is the system half. It is a fact about the GAME, not about the playback budget: an NDS
+// import is PLAYED through this build's PlayStation SPU (its budget row says 512 KiB), but its game
+// shipped on the DS, so this keys off the registered format instead of the budget the way
+// `driverChipLabel` must for the ARAM pane.
+//
+// The names are hardware names, not prose: "PSX", "PS2", "NES", "NDS" and "PC" are the words this
+// project already prints untranslated, and "SFC/SNES" is the user's own spelling in the request above.
+// Empty means the row names no platform this build classifies; a picker then shows the title alone, and
+// `allSystemsAreNamed` below makes a new unclassified row a build error rather than a silent drop of the
+// prefix. Impulse Tracker is "PC" because it is a software mixer, not console hardware (docs/138).
+[[nodiscard]] constexpr std::string_view driverSystemName(const MusicSystemDriver& driver) noexcept {
+  switch (driver.akaoVersion) {
+    case AkaoVersion::Nes2A03: return "NES";
+    case AkaoVersion::SnesV1:
+    case AkaoVersion::SnesV2:
+    case AkaoVersion::SnesV3:
+    case AkaoVersion::SnesV4:
+    case AkaoVersion::NinSpcSpc700:
+    case AkaoVersion::SuzukiSnes: return "SFC/SNES";
+    case AkaoVersion::V1_0:
+    case AkaoVersion::V1_2:
+    case AkaoVersion::V2:
+    case AkaoVersion::V3_0:
+    case AkaoVersion::V3_1:
+    case AkaoVersion::V3_2:
+    case AkaoVersion::SonySeqVab:
+    case AkaoVersion::ToseSntp:
+    case AkaoVersion::SquareSmdWds: return "PSX";
+    case AkaoVersion::SquarePs2: return "PS2";
+    case AkaoVersion::NdsSdat: return "NDS";
+    case AkaoVersion::ImpulseTracker: return "PC";
+    case AkaoVersion::Unknown: break;
+  }
+  return {};
 }
 
 [[nodiscard]] constexpr std::span<const MusicSystemDriver> drivers() noexcept {
@@ -939,6 +1025,33 @@ namespace detail {
   return true;
 }
 
+// EVERY ROW NAMES THE PLATFORM ITS GAME SHIPPED ON, so no picker silently loses the "<system> - " prefix
+// the user asked for. A row added with a format this table does not classify fails the build rather than
+// dropping the system word from one list.
+[[nodiscard]] constexpr bool allSystemsAreNamed() noexcept {
+  for (const MusicSystemDriver& driver : drivers()) {
+    if (driverSystemName(driver).empty()) return false;
+  }
+  return true;
+}
+
+// THE LIST IS GROUPED BY PLATFORM, so a row inserted into another family's run is a build error. Every
+// picker shows this one order; an interleaved row would make the grouped labels read out of order
+// ("PSX - ..." between two SFC/SNES rows). The release order INSIDE each group is data no compiler can
+// check, so `tests/driver_registry.cpp` pins the expected id sequence.
+[[nodiscard]] constexpr bool systemGroupsAreContiguous() noexcept {
+  const auto all = drivers();
+  for (std::size_t i = 0; i < all.size(); ++i) {
+    for (std::size_t j = i + 1; j < all.size(); ++j) {
+      if (driverSystemName(all[i]) != driverSystemName(all[j])) continue;
+      for (std::size_t k = i + 1; k < j; ++k) {
+        if (driverSystemName(all[k]) != driverSystemName(all[i])) return false;
+      }
+    }
+  }
+  return true;
+}
+
 // A DRIVER MAY ONLY CLAIM A LEGATO MODE WHERE THE FORMAT REALLY HAS ONE. This is the whole point of
 // putting the flag on the registry rather than in the importer: the claim and its justification sit
 // beside each other, and a row that asserts the capability without the basis is a build error.
@@ -1008,6 +1121,12 @@ using detail::theRunningDriverNeedsBakedHighSamples;
 static_assert(detail::idsAreUnique(), "two drivers share an id: driverById would silently hide one");
 static_assert(detail::allTitlesAreKeys(), "every driver title must be a catalogue key (driver.*)");
 static_assert(detail::budgetsAreSane(), "a driver has an impossible channel or memory budget");
+static_assert(detail::allSystemsAreNamed(),
+              "a driver row names no platform, so its picker label would lose the '<system> - ' prefix "
+              "the user asked for: give `driverSystemName` a case for that format before adding the row");
+static_assert(detail::systemGroupsAreContiguous(),
+              "the driver registry's platform groups are interleaved: every picker shows kDrivers order, "
+              "and a row of one system inside another system's run would read out of order");
 static_assert(detail::legatoClaimsAreHonest(),
               "a driver claims a legato mode its format cannot have: legato suppresses the implicit "
               "`delta - 2` cut, which exists only below VERSION_3_0 (vgmref_akao.py:363), and the "

@@ -125,6 +125,7 @@ same change that creates it — an index that lags is worse than no index, becau
 | Doc | What it is |
 |---|---|
 | [161](161-edit-while-playing-seam.md) / [162](162-edit-continuity.md) / [163](163-double-render-regression.md) | The edit seam (2026-11-08): the click on every note/effect edit was the Player reload stopping the audio device; its follow-up — the rebuilt Player's silence until the next note, fixed by handing the live voices/reverb/modulation over at the edit; and 163 — the double-render regression that shipped inside 162's handover build (2x speed and clicking), why every seam check missed it, and the absolute speed assertion that now catches it |
+| [164](164-driver-list-release-order.md) | The driver dropdowns are release-ordered and read "<system> - <game>" (2026-11-08, the user's request): `config::kDrivers` grouped NES → SFC/SNES → PSX → PS2 → NDS → PC and by first release inside each group, the dates it was derived from, the one `driverPickerLabel`/`outputWritersInCatalogueOrder` pair every picker uses, id-based preselection, the two new registry static asserts, and the `--selftest-ui` + popup-photo evidence |
 | [11](11-open-work.md) | The open-work ledger, trimmed 2026-11-07 (completed items in archive/) |
 | [21](21-akao-overlay-voice-research.md) | FF7 overlay-voice research (Anxious Heart) |
 | [29](29-unconnected-signals.md) / [47](47-mcp-and-debugging.md) / [57](57-qt-612-and-ff5-vibrato.md) | Unconnected Qt signals; the MCP debugging server; Qt 6.12 runtime + FF5 vibrato |

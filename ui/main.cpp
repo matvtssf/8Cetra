@@ -19,6 +19,8 @@
 #include "akseq/update/update_state.h"
 
 #include <QApplication>
+#include <QAbstractItemView>
+#include <QComboBox>
 #include <QCommandLineParser>
 #include <QFile>
 #include <QIcon>
@@ -978,7 +980,14 @@ int main(int argc, char** argv) {
     // lambda is gone by then, and grabbing the PARENT window does not include a child top-level dialog
     // (all three shots came back byte-identical until this grabbed the dialog itself).
     static QWidget* dialogHolder = nullptr;
-    QTimer::singleShot(900, &window, [&window, which]() {
+    // A DROPDOWN'S LIST IS A SEPARATE POPUP WINDOW, so the dialog grab below cannot photograph the thing
+    // the user actually opens. `AKSEQ_SHOT_COMBO=<objectName>` (+ `AKSEQ_SHOT_COMBO_PATH=<file.png>`)
+    // opens that picker's popup and saves the popup itself. Inert unless both are set, the same rule as
+    // the app's other capture hooks (AKSEQ_MAP_POPUP_SHOT): this changes nothing a user can reach.
+    const QString shotCombo = qEnvironmentVariable("AKSEQ_SHOT_COMBO");
+    const QString shotComboPath = qEnvironmentVariable("AKSEQ_SHOT_COMBO_PATH");
+    static QComboBox* comboHolder = nullptr;
+    QTimer::singleShot(900, &window, [&window, which, shotCombo]() {
       if (QWidget* dlg = window.dialogForCheck(which)) {
         dialogHolder = dlg;
         // A TABBED MODAL'S OTHER PAGES ARE PART OF THE MODAL. A capture that can only ever show tab 0 is how
@@ -998,12 +1007,25 @@ int main(int argc, char** argv) {
         // read padding off a screenshot that did not match what the user sees.
         dlg->move(window.geometry().center() - dlg->rect().center());
         dlg->raise();
+        // OPEN THE NAMED PICKER, after the dialog is in place: the popup's width and scroll position are
+        // part of what the photograph is for, and a popup opened before the move would be positioned by
+        // the window manager's default offset instead of under its combo.
+        if (!shotCombo.isEmpty()) {
+          comboHolder = dlg->findChild<QComboBox*>(shotCombo);
+          if (comboHolder != nullptr) {
+            comboHolder->showPopup();
+          } else {
+            std::printf("dialog %s: no combo named '%s'\n", which.toUtf8().constData(),
+                        shotCombo.toUtf8().constData());
+            std::fflush(stdout);
+          }
+        }
       } else {
         std::printf("dialog %s: UNKNOWN NAME\n", which.toUtf8().constData());
         std::fflush(stdout);
       }
     });
-    QTimer::singleShot(1800, &window, [&app, path, &quitCleanly]() {
+    QTimer::singleShot(1800, &window, [&app, path, shotComboPath, &quitCleanly]() {
       // SIZE THE DIALOG TO WHAT IT SAYS IT NEEDS BEFORE GRABBING IT.
       //
       // On a display with room Qt does this by itself and this line changes nothing. On a small virtual
@@ -1032,8 +1054,18 @@ int main(int argc, char** argv) {
                     have.width(), have.height(), have.width() < want.width() ? "  <-- CLIPPED" : "");
         std::fflush(stdout);
       }
+      // THE OPEN DROPDOWN, IF ASKED FOR. It is a Qt::Popup top-level, not a child of the dialog, so the
+      // dialog grab above cannot contain it — grab the popup's own window instead.
+      bool comboOk = true;
+      if (comboHolder != nullptr && !shotComboPath.isEmpty()) {
+        const QPixmap popup = comboHolder->view()->window()->grab();
+        comboOk = !popup.isNull() && popup.save(shotComboPath, "PNG");
+        std::printf("dialog combo shot %s: %s (%dx%d)\n", comboOk ? "saved" : "FAILED",
+                    shotComboPath.toUtf8().constData(), popup.width(), popup.height());
+        std::fflush(stdout);
+      }
       std::fflush(stdout);
-      quitCleanly(saved ? 0 : 1);
+      quitCleanly(saved && comboOk ? 0 : 1);
     });
   }
 

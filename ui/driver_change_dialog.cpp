@@ -1,5 +1,6 @@
 #include "driver_change_dialog.h"
 #include "dialog_chrome.h"
+#include "driver_picker.h"  // driverPickerLabel: "<system> - <game>", the one label every picker composes
 
 #include "akseq/config/driver.h"
 #include "akseq/loc/loc.h"  // akseq::loc::tr — the driver names are CATALOG keys, resolved here
@@ -45,12 +46,16 @@ DriverChangeDialog::DriverChangeDialog(const Theme& theme, QWidget* parent) : QD
   auto* form = new QFormLayout();
   form->setFieldGrowthPolicy(QFormLayout::ExpandingFieldsGrow);
   driver_ = new QComboBox(this);
+  // NAMED FOR THE CHECK THAT READS IT (`--selftest-ui` asserts the items and their data keys in order).
+  driver_->setObjectName(QStringLiteral("driverChangeCombo"));
   int index = 0;
   for (const akseq::config::MusicSystemDriver& d : akseq::config::drivers()) {
     if (d.status != akseq::config::DriverStatus::Current) continue;  // see the header: not a possible answer
     // `title` is a catalogue key, not a display name — the registry is deliberately language-neutral, so
-    // the key travels and the catalog resolves it, exactly as the New Song dialog does.
-    driver_->addItem(QString::fromStdString(akseq::loc::tr(d.title)));
+    // the key travels and the catalog resolves it, exactly as the New Song dialog does. The shared helper
+    // puts the SYSTEM before the game ("SFC/SNES - FINAL FANTASY IV", the user's 2026-11-08 request) and
+    // this list keeps the registry's release order.
+    driver_->addItem(driverPickerLabel(d));
     driver_->setItemData(index, QString::fromLatin1(d.id.data(), static_cast<int>(d.id.size())),
                          Qt::UserRole);
     ++index;
@@ -61,7 +66,7 @@ DriverChangeDialog::DriverChangeDialog(const Theme& theme, QWidget* parent) : QD
   // belt-and-braces fallback rather than a path anyone should reach.
   if (driver_->count() == 0) {
     const akseq::config::MusicSystemDriver& fallback = akseq::config::defaultDriver();
-    driver_->addItem(QString::fromStdString(akseq::loc::tr(fallback.title)));
+    driver_->addItem(driverPickerLabel(fallback));
     driver_->setItemData(0, QString::fromLatin1(fallback.id.data(), static_cast<int>(fallback.id.size())),
                          Qt::UserRole);
   }

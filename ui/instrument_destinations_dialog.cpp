@@ -1,5 +1,6 @@
 #include "instrument_destinations_dialog.h"
 #include "dialog_chrome.h"
+#include "driver_picker.h"  // driverPickerLabel: "<system> - <game>", the one label every picker composes
 
 #include "akseq/codec/akao/akao_instrument_bake.h"  // canBakeFor - the "importBake" half of the rule
 #include "akseq/config/driver.h"                   // the driver registry: the TARGET picker and the titles
@@ -103,6 +104,10 @@ InstrumentDestinationsDialog::InstrumentDestinationsDialog(const Theme& theme,
   // stable id as item data, so the selection can be mapped back to a profile however the title is
   // translated at the moment. Unlike the New Song dialog, a non-`Current` driver is a legitimate answer
   // here: the question is "where WOULD this driver store the effects", which is what a comparison is for.
+  //
+  // THE LABEL AND THE ORDER ARE SHARED (the user, 2026-11-08): `driverPickerLabel` puts the system before
+  // the game ("SFC/SNES - FINAL FANTASY IV") and `config::drivers()` is release order, so this picker reads
+  // the same sequence as the other four.
   auto* targetRow = new QHBoxLayout();
   targetRow->setContentsMargins(0, 0, 0, 0);
   targetRow->setSpacing(metrics::kPadSmall);
@@ -111,7 +116,7 @@ InstrumentDestinationsDialog::InstrumentDestinationsDialog(const Theme& theme,
   target_ = new QComboBox(this);
   target_->setObjectName(QStringLiteral("targetDriverCombo"));
   for (const akseq::config::MusicSystemDriver& driver : akseq::config::drivers()) {
-    target_->addItem(QString::fromStdString(akseq::loc::tr(driver.title)), fromId(driver.id));
+    target_->addItem(driverPickerLabel(driver), fromId(driver.id));
   }
   // THE DIALOG OPENS ON THE OUTPUT DRIVER, so it first describes the driver the session actually plays;
   // an id the registry does not know falls back to the default driver, the same reference the profile
