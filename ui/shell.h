@@ -1022,6 +1022,13 @@ class MainWindow : public QMainWindow {
   // path that silently does nothing is indistinguishable from one that works if the only test is a
   // click, and undo/redo are exactly where "looks fine" and "is correct" part company.
   [[nodiscard]] std::vector<std::string> editSelfTest();
+  // THE EDIT-TIME AUDIO SEAM (the user, 2026-11-08: "when a note or an effect is changed the entire song
+  // clicks"). Every model edit reloads the Player, and the defect is what that reload does to the STREAM —
+  // which no flag-reading check can see. This one runs the device callback itself through
+  // `Playback::debugAttachSimulatedDevice`, keeps the PCM across a real note edit, and reports the numbers a
+  // listener would hear: how long the stream stopped, how loud the sample was that got cut, and whether the
+  // music continued afterwards. It fails on the pre-fix build and passes on the seamless reload.
+  [[nodiscard]] std::vector<std::string> editAudioSelfTest();
   void seekTo(std::int32_t tick);
 
   // --- editing (Q4) -------------------------------------------------------------------------

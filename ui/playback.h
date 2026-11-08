@@ -130,6 +130,15 @@ class Playback {
             // simply wrong. Empty keeps the FF4 wording for the original caller.
             const std::string& bankOverrideLabel = std::string());
 
+  // WHETHER THE LAST `load` KEPT THE SONG PLAYING ACROSS THE RELOAD — the seamless edit path.
+  //
+  // `load` cannot always keep the stream: with no Player, or a paused/stopped transport, there is nothing to
+  // preserve. When it can (a model edit while the song is playing) the device is NOT stopped, the outgoing
+  // Player keeps rendering until the incoming one has been crossfaded in inside the callback, and the
+  // transport stays at its position with `playing_` still true. The shell's edit funnel reads this so it
+  // knows it must NOT re-seek and re-start: doing either would undo the continuity the reload preserved.
+  [[nodiscard]] bool lastLoadSeamless() const noexcept { return lastLoadSeamless_; }
+
   void play();
   void pause();
   void stop();                       // returns to the start, like the Win32 shell's stop
@@ -655,6 +664,35 @@ void triggerMetronomeClick(int sound);
   // the user's finger stops" goes unanswered.
   void debugAdvanceAudition(int frames);
 
+  // ---------------------------------------------------------------------------------------------------------
+  // A SIMULATED DEVICE, SO AN AUDIO DEFECT CAN BE MEASURED (AGENTS.md §5)
+  // ---------------------------------------------------------------------------------------------------------
+  //
+  // WHY THIS EXISTS. The click the user reported on every note or effect edit — "the entire song clicks" — is
+  // produced by the DEVICE CALLBACK's seam: the edit used to stop the stream and start it again. A check that
+  // reads flags can never see that; only the PCM can. `renderForDevice` is already public because the device
+  // callback is a free function, so these calls let a check BE the device for the length of one measurement:
+  // it stops the real stream, runs its own render loop, and keeps every buffer it produced.
+  //
+  // The loop brackets each pass with `debugSimRenderBegin` / `debugSimRenderEnd` and calls `renderForDevice`
+  // between them, exactly as the backend does. `stopAudio()` then waits for a pass to leave, just as the real
+  // backend joins its thread, so `load`'s stop/start and reload paths behave against the simulation the way
+  // they do against hardware. Nothing in the product calls these; every one is inert until
+  // `debugAttachSimulatedDevice` runs, and `deviceRunning()` reports the simulation as a running device so
+  // the UI-side request paths keep their real-device behaviour (no render from the UI thread).
+  void debugAttachSimulatedDevice();   // stops the real stream first, then stands in for it
+  void debugDetachSimulatedDevice();
+  [[nodiscard]] bool debugSimulatedDevice() const { return simDevice_.load(std::memory_order_relaxed); }
+  // HOW OFTEN THE STREAM WAS STOPPED, and how often the simulated device found it stopped. Two counters because
+  // "the reload stops the device" and "the check's loop sees the stop" are different facts, and a measurement
+  // that conflates them can report a clean seam while the audio was cut.
+  [[nodiscard]] int debugStopAudioCalls() const { return debugStopAudioCalls_.load(std::memory_order_relaxed); }
+  [[nodiscard]] int debugSimRefusals() const { return debugSimRefusals_.load(std::memory_order_relaxed); }
+  // False while a stop is being simulated: the check's loop must idle for that pass, exactly as the real
+  // device thread does between `stop()` and the next `start()`.
+  bool debugSimRenderBegin();
+  void debugSimRenderEnd();
+
   // PUBLIC because the device callback is a free function and has to name the type. It is not part of the
   // intended API, which is what this comment is for.
   //
@@ -723,6 +761,29 @@ void triggerMetronomeClick(int sound);
   // transport's own state authoritative removes the dependency instead of tuning it.
   bool stopped_ = true;
   RenderTarget renderTarget_;
+
+  // ---- THE SEAMLESS RELOAD'S HANDSHAKE (a model edit while the song is playing) -------------------------
+  //
+  // `load` publishes the incoming Player and waits; the render thread finishes the current buffer with the
+  // outgoing Player while rendering the incoming one alongside it into `crossfadeScratch_`, blends the two,
+  // and only then swaps `renderTarget_.player`. `swapDone_` is the acknowledgement that the outgoing Player is
+  // no longer being rendered, which is what lets `load` destroy it without a use-after-free on the device
+  // thread — the same guarantee `stopAudio()` used to give by stopping the stream entirely.
+  std::atomic<akseq::play::Player*> pendingSwapPlayer_{nullptr};
+  std::atomic<bool> swapDone_{false};
+  // THE INCOMING PLAYER'S BUFFER FOR THE BLEND. Allocated by `load` BEFORE the pointer is published: the device
+  // callback may not allocate (audio_output.h's threading rules). 16384 frames is far above any device period
+  // this engine asks for; a period larger than that is swapped without a blend rather than failing silently.
+  static constexpr std::size_t kCrossfadeScratchFrames = 16384;
+  std::vector<std::int16_t> crossfadeScratch_;  // kCrossfadeScratchFrames * 2 samples
+  bool lastLoadSeamless_ = false;               // UI thread only
+
+  // ---- THE SIMULATED DEVICE (see the public block above; inert until a check attaches) ------------------
+  std::atomic<bool> simDevice_{false};
+  std::atomic<bool> simStopping_{false};
+  std::atomic<int> simInsideRender_{0};
+  std::atomic<int> debugStopAudioCalls_{0};
+  std::atomic<int> debugSimRefusals_{0};
 
   // `displayTickSmooth`'s anchor: the frame cursor and clock reading of the last call. UI-thread only
   // (the play timer and the headless checks), so plain fields; `interpClock_` runs from construction.

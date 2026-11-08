@@ -8,7 +8,7 @@ current state. Long-form history lives in `docs/` and `docs/archive/`; the close
 `docs/audits/09-workspace-cleanup-audit-2026-10-25.md` §12. If a document disagrees with this file about what is
 current, this file wins; if it disagrees about a measurement, the measurement's own document wins.
 
-Snapshot: **2026-11-07** (`git log` is authoritative for the commit). **v0.8.5 is tagged** (tag `v0.8.5` =
+Snapshot: **2026-11-08** (`git log` is authoritative for the commit). **v0.8.5 is tagged** (tag `v0.8.5` =
 `1aca4f6`; notes `docs/releases/0.8.5.md`; archive `8Cetra-0.8.5-win64.zip`, sha256 `faaa8355…8e3e`; 50
 commits since v0.8.4): **MIDI import 2.0** (analyse the file, offer the
 optimisations, use each driver's own vibrato/pitch-slide/loop commands, per-source-track patches and inferred
@@ -46,6 +46,26 @@ version's own `docs/releases/<version>.md` and the offer dialog shows it verbati
 Closed before the release: **SD2** (docs/133) and the **SuzukiSnes** family SD3/SMRPG (docs/134) land and play
 (native `sd2`/`sd3`/`smrpg` writers remain Phase-C stubs, so those games never default to ff7), and
 **FFX / PS2-SPU2** is executed (docs/144; round section at the end of this file). Nothing below is a work plan.
+
+## The edit seam — a note or effect edit no longer cuts the song (2026-11-08, docs/161)
+
+The user's report, verbatim: *"can you explain when a note or an effect is changed the entire song clicks?
+can you fix that?"* CAUSE: every model edit funnels through `MainWindow::applyModelChange`, which reloaded the
+Player through `Playback::load` — and that stopped the audio device and started it again. `stopAudio()` joins
+the device thread mid-waveform (the click), the rebuild is a hole (19–31 ms measured), and the new Player began
+with no voices and was then seeked and restarted, so the whole mix cut and came back on every edit and undo.
+MEASURED on the pre-fix build with the new `--selftest-edit-audio` seam: the transport stopped the stream
+**1** time during a note edit, the check's device saw a **512-frame (11.6 ms)** window with nothing to play,
+the loudest sample cut was **2463/32767**, and the seam step was **1792–2344** against the music's own
+**422–503** (4.2–4.7×). FIXED: `Playback::load` keeps the device running when the song is playing, builds the
+incoming Player while the outgoing one still renders, and the device callback renders both, blends them across
+one buffer (equal-gain crossfade) and swaps at the buffer boundary; the edit funnel reads
+`Playback::lastLoadSeamless()` and skips its seek/restart, and re-pushes reverb bypass/solo (audit UI-07). The
+same seam now measures the transport stopping the stream **0** times, a **0-frame** gap and a seam step of
+**633 vs 422 (1.5×)**, and one edit through the machine's own WASAPI backend with 0 stops and playback still
+running. Files: `ui/playback.{h,cpp}`, `ui/shell.{h,cpp}`, `ui/command_line.{h,cpp}`, `ui/main.cpp`,
+`tools/selftests_all.ps1`. Named remainder: an edit while PAUSED still stops the device (the ring-out tail's
+window) — docs/161 §161.6.
 
 ## MIDI patch catalogue — the output driver's GM numbers (2026-11-07, docs/160)
 

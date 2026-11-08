@@ -112,6 +112,12 @@ $cases = @(
   @{ flag = "selftest-ui";           args = @();                                                        needs = "nothing" },
   @{ flag = "selftest-transport";    args = @($psf);                                                    needs = "a song" },
   @{ flag = "selftest-edit";         args = @($psf);                                                    needs = "a song" },
+  # THE EDIT-TIME AUDIO SEAM (docs/161) — the user's "when a note or an effect is changed the entire song
+  # clicks". Its own flag because it is the only check that measures PCM: it stands in for the audio device,
+  # edits a note while the song is playing, and asserts the stream never stopped and the seam makes no step the
+  # music itself does not make. It also runs one edit against the machine's own backend, so a pass is not a
+  # statement about the simulation alone.
+  @{ flag = "selftest-edit-audio";   args = @($psf);                                                    needs = "a song" },
   # THE .8CT PROJECT ROUND-TRIP THROUGH THE SESSION HELPERS (docs/155/156): save the song to a temp project,
   # reload it, adopt it, compare the HUB0/native payloads. Needs a song; writes only under %TEMP%.
   @{ flag = "selftest-project";      args = @($psf);                                                    needs = "a song" },

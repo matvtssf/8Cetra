@@ -177,12 +177,16 @@
 #include <QWidget>
 
 #include <algorithm>
+#include <atomic>
 #include <bitset>
+#include <chrono>
 #include <cmath>
 #include <cstdlib>
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
+#include <mutex>
+#include <thread>
 #include <utility>
 
 // THE MCP DEBUG SEAM'S P2 TOOLS NEED THE WIDGET, PIXMAP AND EVENT CLASSES IN FULL, not the forward
@@ -5811,6 +5815,10 @@ void MainWindow::applyModelChange(const char* label, std::vector<akseq::edit::Sh
   std::shared_ptr<const akseq::play::AkaoBank> bankOverride;
   if (playback_.bankWasOverridden()) bankOverride = playback_.sharedBank();
   playback_.load(seq_, flattened_, 0.0, 0.0, &playError, bankOverride);
+  // A SEAMLESS RELOAD HAS ALREADY KEPT THE SONG PLAYING AT ITS POSITION. Seeking and re-starting here would
+  // undo exactly the continuity the reload just preserved. The reload tells the shell which kind it was: the
+  // seamless one only when the song was playing and the device was running (see `Playback::lastLoadSeamless`).
+  const bool keptPlaying = playback_.lastLoadSeamless();
   // THE PANEL'S BANK POINTER MUST BE RE-POINTED BEFORE THE NEXT READ. `InstrumentPanel` holds a raw
   // `AkaoBank*`; the load above destroys the previous Player, and with it the last owner of the previous bank
   // when the image is the bank's source (an FF7 song with no override). The load paths and `onDriverChange`
@@ -5824,11 +5832,19 @@ void MainWindow::applyModelChange(const char* label, std::vector<akseq::edit::Sh
   // an edit would silently reset every level and pan to centre.
   applyMixer();
   applyMuteSolo();
-  if (resumeTick > 0) {
-    playback_.seekToTick(resumeTick);
-    playheadTick_ = resumeTick;
+  // REVERB BYPASS AND SOLO ARE PART OF THE PLAYER, NOT OF THE EDIT, and `Playback::load` resets both. Without
+  // this push the first note edit while the user has reverb bypassed started playing WET audio while the
+  // transport and the View menu still showed bypass engaged (audit UI-07 — fixed here because this funnel is
+  // where every edit passes; undo/redo already re-pushed the pair).
+  playback_.setReverbBypassed(reverbBypassed_);
+  playback_.setReverbSoloed(reverbSoloed_);
+  if (!keptPlaying) {
+    if (resumeTick > 0) {
+      playback_.seekToTick(resumeTick);
+      playheadTick_ = resumeTick;
+    }
+    if (wasPlaying) playback_.play();
   }
-  if (wasPlaying) playback_.play();
 
   // The layout is derived from the model, so an edit invalidates it. `refreshExpandedForViews` is what
   // rebuilds both panes from the UNROLLED timeline — the same walk the audio takes — rather than from the
@@ -17004,6 +17020,414 @@ std::vector<std::string> MainWindow::editSelfTest() {
 
   say("final: notes=%zu (expected %zu) %s", liveNotes(), notesBefore,
       liveNotes() == notesBefore ? "PASS" : "FAIL");
+  return out;
+}
+
+// ---- THE EDIT-TIME AUDIO SEAM ---------------------------------------------------------------------------
+//
+// The user, 2026-11-08: "when a note or an effect is changed the entire song clicks". Every model edit goes
+// through `applyModelChange`, which reloads the Player — and the reload used to STOP the audio device and
+// start it again, so the whole mix was cut mid-waveform and the new Player began with no voices. None of that
+// is visible to a check that reads flags: `isPlaying()` stays true, the tick keeps advancing, the views
+// redraw. The defect exists only in the PCM.
+//
+// So this check IS the device for the length of the measurement (`Playback::debugAttachSimulatedDevice`): it
+// runs the callback at a real device period, keeps every buffer, and drives a REAL note edit through the
+// shipped funnel (`deleteSelectedNote` → `applyModelChange`). It reports the seam the way a listener
+// experiences it:
+//   * how many frames the stream produced NOTHING — the reload's silence, the "the song stops for a moment" half;
+//   * the loudest sample immediately before that silence — a waveform cut at 0 is an ending, cut at 12,000 is
+//     a click, which is the "the entire song clicks" half;
+//   * the largest sample-to-sample step around the seam against the music's own baseline step;
+//   * that the music continued afterwards, so "no click" cannot be bought with silence.
+//
+// It fails on the pre-fix build and passes on the seamless reload (the numbers are in docs/161).
+std::vector<std::string> MainWindow::editAudioSelfTest() {
+  std::vector<std::string> out;
+  auto say = [&out](const char* fmt, auto... args) {
+    const int needed = std::snprintf(nullptr, 0, fmt, args...);
+    if (needed < 0) {
+      out.push_back("(a report line could not be formatted)");
+      return;
+    }
+    std::string line(static_cast<std::size_t>(needed), '\0');
+    std::snprintf(line.data(), line.size() + 1, fmt, args...);
+    out.push_back(std::move(line));
+  };
+
+  if (!hasSong() || !playback_.hasPlayer()) {
+    out.push_back("FAIL: no song loaded");
+    return out;
+  }
+
+  // THE SAME DELETABLE-NOTE RULE `editSelfTest` USES. `deleteNote` merges the note's time into its
+  // predecessor and legitimately refuses when the merged duration is not expressible in the delta table, so
+  // the check asks the core first, on a copy.
+  int track = -1;
+  std::size_t index = 0;
+  bool found = false;
+  for (std::size_t t = 0; t < seq_.tracks.size() && !found; ++t) {
+    for (std::size_t i = 0; i < seq_.tracks[t].events.size(); ++i) {
+      if (seq_.tracks[t].events[i].category != akseq::codec::akao::Category::Note) continue;
+      akseq::codec::akao::Sequence probe = seq_;
+      std::vector<akseq::edit::Shift> probeShifts;
+      if (akseq::edit::deleteNote(probe, t, i, &probeShifts).ok()) {
+        track = static_cast<int>(t);
+        index = i;
+        found = true;
+        break;
+      }
+    }
+  }
+  // NOT EVERY SONG HAS A DELETABLE NOTE. `deleteNote` merges a note's time into its predecessor, and some
+  // delta-time tables cannot express the merged duration — the FF9 and PS2 fixtures refuse every note (measured
+  // 2026-11-08). The seam is a property of the RELOAD, not of what the edit changed, so those songs are still
+  // measured: the edit is a model-identical change through the same funnel, and the report says which kind ran.
+  const bool deleting = found;
+  if (!deleting) {
+    out.push_back("NOTE: no deletable note in this song; the edit below is a model-identical reload");
+  }
+
+  const auto liveNotes = [this]() {
+    std::size_t n = 0;
+    for (const auto& t : seq_.tracks) {
+      for (const auto& e : t.events) {
+        if (e.category == akseq::codec::akao::Category::Note) ++n;
+      }
+    }
+    return n;
+  };
+
+  // A DEVICE PERIOD A REAL BACKEND USES: 512 frames is ~11.6 ms at 44.1 kHz, and the check's loop is paced to
+  // real time so the edit lands while audio is actually being consumed rather than in a rendering sprint.
+  constexpr std::size_t kPeriodFrames = 512;
+  const unsigned rate = playback_.audioSampleRate();
+
+  playback_.debugAttachSimulatedDevice();
+  // START A THIRD OF THE WAY IN, PLAYING, so the warm-up below has music to find instead of an intro.
+  const std::int32_t lastTick = playback_.musicLastTick();
+  const std::int32_t startTick = lastTick > 9 ? lastTick / 3 : 0;
+  playback_.seekToTick(startTick);
+  playback_.play();
+
+  // THE CHECK'S DEVICE THREAD. It records the PCM and every window in which the transport had nothing for the
+  // device to play — that window is silence in the product, and counting it is the only way "the song stopped
+  // for 40 ms" becomes a number.
+  std::atomic<bool> quit{false};
+  std::mutex recordMutex;
+  std::vector<std::int16_t> recorded;
+  struct Gap {
+    std::size_t sample = 0;  // position in `recorded` where the stream went quiet (interleaved samples)
+    std::size_t frames = 0;  // how much audio the device had nothing to play
+  };
+  std::vector<Gap> gaps;
+  std::thread device([&]() {
+    std::vector<std::int16_t> buffer(kPeriodFrames * 2, 0);
+    const auto period = std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+        std::chrono::duration<double>(static_cast<double>(kPeriodFrames) / static_cast<double>(rate)));
+    auto nextRender = std::chrono::steady_clock::now();
+    // THE STALL IS MEASURED BY THE CLOCK, not by counting refusals: a stop of 3 ms and a stop of 40 ms both
+    // cost "one refused pass", and the difference is exactly what the listener hears. The wall time the stream
+    // had nothing to play, converted at the render rate, is the silence the device would have output.
+    std::optional<std::chrono::steady_clock::time_point> stalledSince;
+    while (!quit.load(std::memory_order_relaxed)) {
+      const auto now = std::chrono::steady_clock::now();
+      if (now < nextRender) {
+        // SPIN, DO NOT SLEEP. Windows' default timer granularity is ~15 ms, so `sleep_for(2ms)` really sleeps
+        // 15 ms and this loop then steps straight over a reload's 2-20 ms stop - which is how the first version
+        // of this check measured a gap of zero on a build that demonstrably cut the audio. A yield loop is a
+        // core for the ~2 s the measurement lasts, and that is the right price for a measurement that can
+        // actually see the defect.
+        std::this_thread::yield();
+        continue;
+      }
+      if (!playback_.debugSimRenderBegin()) {
+        if (!stalledSince) stalledSince = now;
+        std::this_thread::yield();
+        continue;
+      }
+      if (stalledSince) {
+        const auto seconds = std::chrono::duration<double>(now - *stalledSince).count();
+        const auto frames = static_cast<std::size_t>(std::llround(seconds * static_cast<double>(rate)));
+        std::lock_guard<std::mutex> lock(recordMutex);
+        gaps.push_back(Gap{recorded.size(), std::max(frames, kPeriodFrames)});
+        stalledSince.reset();
+      }
+      std::fill(buffer.begin(), buffer.end(), std::int16_t{0});
+      playback_.renderForDevice(buffer.data(), kPeriodFrames);
+      playback_.debugSimRenderEnd();
+      {
+        std::lock_guard<std::mutex> lock(recordMutex);
+        recorded.insert(recorded.end(), buffer.begin(), buffer.end());
+      }
+      nextRender = now + period;
+      std::this_thread::yield();
+    }
+  });
+
+  // WAIT FOR MUSIC. A cut measured in a quiet passage proves nothing, so the edit fires only after the last
+  // quarter second has a real peak; if the source never gets that loud, the line says so rather than pretending
+  // the measurement is decisive.
+  const std::size_t quarterSecondSamples = static_cast<std::size_t>(rate / 4) * 2;
+  const auto recentPeak = [&](std::size_t samples) {
+    std::lock_guard<std::mutex> lock(recordMutex);
+    const std::size_t from = recorded.size() > samples ? recorded.size() - samples : 0;
+    int peak = 0;
+    for (std::size_t i = from; i < recorded.size(); ++i) {
+      peak = std::max(peak, std::abs(static_cast<int>(recorded[i])));
+    }
+    return peak;
+  };
+  QElapsedTimer warmup;
+  warmup.start();
+  int warmPeak = 0;
+  while (warmup.elapsed() < 5000) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    warmPeak = recentPeak(quarterSecondSamples);
+    if (warmPeak >= 2000) break;
+  }
+  say("edit audio: warm-up peak=%d after %lld ms%s", warmPeak,
+      static_cast<long long>(warmup.elapsed()),
+      warmPeak >= 2000 ? "" : "  (NOTE: the source stayed quiet; the cut test is weaker)");
+
+  // ---- THE EDIT, THROUGH THE SHIPPED FUNNEL ------------------------------------------------------------
+  std::size_t editSample = 0;
+  {
+    std::lock_guard<std::mutex> lock(recordMutex);
+    editSample = recorded.size();
+  }
+  const std::size_t liveBefore = liveNotes();
+  const std::int32_t tickBeforeEdit = playback_.currentTick();
+  const int stopsBeforeEdit = playback_.debugStopAudioCalls();
+  const int refusalsBeforeEdit = playback_.debugSimRefusals();
+  say("edit audio: before the edit: simulated device=%d, status=%s", playback_.debugSimulatedDevice() ? 1 : 0,
+      playback_.status().c_str());
+  selectedEditTrack_ = track;
+  selectedEditIndex_ = index;
+  QElapsedTimer editClock;
+  editClock.start();
+  if (deleting) {
+    deleteSelectedNote();
+  }
+  // A DELETABLE NOTE CAN STILL BE REFUSED BY THE SESSION, and the fallback keeps the measurement honest about
+  // it. With a different OUTPUT driver the shell resolves the selection against the player's UNROLLED, BAKED
+  // timeline, and a model-event index is not one of its indices — measured for `--output-driver ff4` on the
+  // FF7 fixture, where deleting note 33 through the shell did nothing while the core removed the same event on
+  // a copy. The seam is a property of the RELOAD, not of which note changed, so the fallback still measures the
+  // exact code path a real edit takes; the report line says which kind ran.
+  const bool noteDeleted = deleting && liveNotes() + 1 == liveBefore;
+  if (!noteDeleted) {
+    applyModelChange("selftest: audio seam");
+  }
+  const long long editMs = editClock.elapsed();
+  const int stopsDuringEdit = playback_.debugStopAudioCalls() - stopsBeforeEdit;
+  const std::size_t liveAfter = liveNotes();
+  if (noteDeleted) {
+    say("edit audio: delete note on track %d: %zu -> %zu notes, reload %lld ms (PASS: the edit landed)",
+        track + 1, liveBefore, liveAfter, editMs);
+  } else {
+    say("edit audio: audio-seam reload (no note delete in this session): %zu -> %zu notes, reload %lld ms (%s)",
+        liveBefore, liveAfter, editMs,
+        liveAfter == liveBefore ? "PASS: the funnel ran" : "FAIL: the model changed unexpectedly");
+  }
+  say("edit audio: during the edit the transport stopped the stream %d time(s) and the check's device saw it "
+      "%d time(s)",
+      stopsDuringEdit, playback_.debugSimRefusals() - refusalsBeforeEdit);
+
+  // Let the seam and the music after it be rendered, then undo through the same funnel — one more reload, and
+  // it leaves the song as loaded. Both are inside the same recording.
+  std::this_thread::sleep_for(std::chrono::milliseconds(600));
+  const std::int32_t tickAfterEdit = playback_.currentTick();
+  undoEdit();
+  std::this_thread::sleep_for(std::chrono::milliseconds(300));
+  quit.store(true, std::memory_order_relaxed);
+  device.join();
+  playback_.stop();
+  playback_.debugDetachSimulatedDevice();
+
+  // THE CHECK'S OWN PCM, FOR A HUMAN EAR. The numbers below can be right while the SOUND is wrong, and this
+  // project has paid for that distinction before; `AKSEQ_EDIT_AUDIO_WAV=<path>` writes what the check measured
+  // as a stereo 16-bit WAV, so the seam can be listened to as well as counted. Off unless the variable names a
+  // path, and written before any analysis so a failing check still leaves the evidence behind.
+  {
+    const std::string wavPath = akseq::base::debugEnvValue("AKSEQ_EDIT_AUDIO_WAV");
+    if (!wavPath.empty()) {
+      std::ofstream wav(wavPath, std::ios::binary);
+      if (wav) {
+        const auto putU32 = [&wav](std::uint32_t value) {
+          const char bytes[4] = {static_cast<char>(value & 0xFF), static_cast<char>((value >> 8) & 0xFF),
+                                 static_cast<char>((value >> 16) & 0xFF),
+                                 static_cast<char>((value >> 24) & 0xFF)};
+          wav.write(bytes, 4);
+        };
+        const auto putU16 = [&wav](std::uint16_t value) {
+          const char bytes[2] = {static_cast<char>(value & 0xFF), static_cast<char>((value >> 8) & 0xFF)};
+          wav.write(bytes, 2);
+        };
+        const auto dataBytes = static_cast<std::uint32_t>(recorded.size() * sizeof(std::int16_t));
+        wav.write("RIFF", 4);
+        putU32(36 + dataBytes);
+        wav.write("WAVE", 4);
+        wav.write("fmt ", 4);
+        putU32(16);
+        putU16(1);  // PCM
+        putU16(2);  // stereo
+        putU32(rate);
+        putU32(rate * 2 * 2);
+        putU16(4);   // block align
+        putU16(16);  // bits
+        wav.write("data", 4);
+        putU32(dataBytes);
+        wav.write(reinterpret_cast<const char*>(recorded.data()), dataBytes);
+        say("edit audio: PCM written to %s (%zu frames)", wavPath.c_str(), recorded.size() / 2);
+      } else {
+        say("edit audio: could not write the PCM WAV to %s", wavPath.c_str());
+      }
+    }
+  }
+
+  // ---- WHAT THE LISTENER WOULD HEAR ---------------------------------------------------------------------
+  const std::size_t totalFrames = recorded.size() / 2;
+  const std::size_t editFrame = editSample / 2;
+  say("edit audio: recorded %zu frames (%zu device passes), %zu stall window(s)",
+      totalFrames, totalFrames / kPeriodFrames, gaps.size());
+  if (!gaps.empty()) {
+    say("edit audio: first stall at frame %zu (edit at %zu): %zu frames (%.1f ms)", gaps.front().sample / 2,
+        editFrame, gaps.front().frames,
+        (1000.0 * static_cast<double>(gaps.front().frames)) / static_cast<double>(rate));
+  }
+  const std::size_t halfSecond = static_cast<std::size_t>(rate / 2);
+  const auto maxStepFrames = [&](std::size_t fromFrame, std::size_t toFrame) {
+    int step = 0;
+    toFrame = std::min(toFrame, totalFrames);
+    for (std::size_t f = std::max<std::size_t>(fromFrame, 1); f < toFrame; ++f) {
+      for (std::size_t c = 0; c < 2; ++c) {
+        const int previous = recorded[(f - 1) * 2 + c];
+        const int current = recorded[f * 2 + c];
+        step = std::max(step, std::abs(current - previous));
+      }
+    }
+    return step;
+  };
+  const int baselineStep = maxStepFrames(editFrame > halfSecond ? editFrame - halfSecond : 0, editFrame);
+  // THE SEAM WINDOW IS TWO DEVICE PERIODS, not the half second after the edit: the blend lives inside ONE
+  // buffer, so a step that matters is at the boundary. Scanning 0.5 s instead counted the music's own note
+  // attacks as seam steps — measured on the FF7->FF4 conversion, whose post-reload content is much louder and
+  // produced a 4.5x "seam" that was simply the next note starting. Two periods cover the blend and the
+  // boundary on either side, and nothing else.
+  const int seamStep = maxStepFrames(
+      editFrame > 2 * kPeriodFrames ? editFrame - 2 * kPeriodFrames : 0, editFrame + 2 * kPeriodFrames);
+
+  // THE INTERRUPTION. A gap whose start is inside the seam window is the reload stopping the stream; the
+  // loudest sample immediately before it is the part of the waveform that got cut.
+  const std::size_t seamFrom =
+      editFrame > static_cast<std::size_t>(rate / 10) ? editFrame - static_cast<std::size_t>(rate / 10) : 0;
+  const std::size_t seamTo = editFrame + halfSecond;
+  std::size_t seamGapFrames = 0;
+  int cutAmplitude = 0;
+  for (const Gap& gap : gaps) {
+    const std::size_t gapFrame = gap.sample / 2;
+    if (gapFrame < seamFrom || gapFrame > seamTo) continue;
+    if (gap.frames <= seamGapFrames) continue;
+    seamGapFrames = gap.frames;
+    const std::size_t from = gap.sample > 64 ? gap.sample - 64 : 0;
+    int peak = 0;
+    for (std::size_t i = from; i < gap.sample && i < recorded.size(); ++i) {
+      peak = std::max(peak, std::abs(static_cast<int>(recorded[i])));
+    }
+    cutAmplitude = peak;
+  }
+  int postPeak = 0;
+  const std::size_t postFrom = std::min(totalFrames, editFrame + static_cast<std::size_t>(rate / 4));
+  for (std::size_t f = postFrom; f < totalFrames; ++f) {
+    for (std::size_t c = 0; c < 2; ++c) {
+      postPeak = std::max(postPeak, std::abs(static_cast<int>(recorded[f * 2 + c])));
+    }
+  }
+
+  // A CUT is a loud waveform that stops dead for a real window of time. 128 frames (2.9 ms at 44.1 kHz) is
+  // longer than any legitimate gap inside a mix and far shorter than the reload's silence; 1000 of 32767 is
+  // well above the noise floor and well below a note at ordinary level.
+  //
+  // A STEP is the second signature, and it is here because the two fail independently in measurement: work
+  // like a scheduler pre-emption can hide the STOPPED window from a check's render loop (measured: one baseline
+  // run recorded no stall at all while the seam still jumped 4.7x), and the splice is what is audible. The
+  // threshold is the project's own click law from the sample-loop rounds — a step of 4x the waveform's own
+  // steps is a click — applied here to the seam against the loudest step the same music makes in the half
+  // second before the edit. The measured pre-fix seam was 4.2–4.7x; the blended one is 1.5x on the FF7
+  // fixture and 2.5x on a native FF4 SPC, where a note attack happens to land next to the seam.
+  const bool cut = seamGapFrames >= 128 && cutAmplitude > 1000;
+  const bool jumped = baselineStep > 0 && seamStep > 4 * baselineStep && seamStep > 1500;
+  const bool reloadStopped = stopsDuringEdit > 0;
+  const bool continued = postPeak > 0;
+  say("edit audio: seam step=%d vs the music's own baseline %d (%s)", seamStep, baselineStep,
+      jumped ? "FAIL: a step this music never makes" : "PASS: within the music's own steps");
+  say("edit audio: stream gap at the edit=%zu frames (%.1f ms), loudest sample before it=%d (%s)",
+      seamGapFrames, (1000.0 * static_cast<double>(seamGapFrames)) / static_cast<double>(rate), cutAmplitude,
+      cut ? "FAIL: the waveform was cut mid-note" : "PASS: the stream never stopped");
+  say("edit audio: music after the edit peak=%d, tick %d -> %d (%s)", postPeak, tickBeforeEdit, tickAfterEdit,
+      continued ? "PASS: the song carried on" : "FAIL: silence after the edit");
+  if (reloadStopped) {
+    say("edit audio: FAIL: the reload stopped the audio device %d time(s); a seamless edit must not",
+        stopsDuringEdit);
+  }
+  const bool ok = !cut && !jumped && !reloadStopped && continued;
+  say("edit audio: %s", ok ? "PASS: an edit is seamless" : "FAIL: editing cuts and clicks");
+
+  // ---- THE SHIPPED PATH: THE MACHINE'S OWN AUDIO DEVICE --------------------------------------------------
+  //
+  // The leg above measures PCM through a device this check owns. This one runs the SAME funnel against the real
+  // backend — it cannot keep the PCM, so it asserts the two facts that make the seam real on hardware: the
+  // transport never stopped the stream, and playback was still running afterwards. Without this leg the
+  // simulated device could be the only thing that ever took the seamless route, which is AGENTS.md §5's
+  // "the wiring exists in the shipped path" rule.
+  //
+  // IT IS DELIBERATELY SILENT. A check that plays the user's speakers while they are working surprises them —
+  // measured 2026-11-08, when this leg on the FF7->FF4 target was heard as "a bunch of sawtooth samples" (that
+  // sound was the conversion's own, which the WAV above is how a listener and a measurement told apart). Every
+  // track is muted for the whole leg; the handshake, the real callback and the stop counter are untouched by a
+  // mute, which is what this leg exists to prove.
+  say("edit audio real device: re-opening the machine's own output (muted for the check)");
+  const std::uint64_t savedMuteMask = mutedMask_;
+  const std::uint64_t savedSoloMask = soloMask_;
+  mutedMask_ = ~std::uint64_t{0};
+  soloMask_ = 0;
+  playback_.setMutedMask(mutedMask_);
+  playback_.seekToTick(startTick);
+  playback_.play();
+  std::this_thread::sleep_for(std::chrono::milliseconds(400));
+  const std::string realStatus = playback_.status();
+  if (realStatus.rfind("silent", 0) == 0) {
+    out.push_back("SKIP: no audio device on this machine (" + realStatus + ")");
+  } else {
+    const int realStopsBefore = playback_.debugStopAudioCalls();
+    const std::size_t realLiveBefore = liveNotes();
+    selectedEditTrack_ = track;
+    selectedEditIndex_ = index;
+    QElapsedTimer realClock;
+    realClock.start();
+    if (deleting) {
+      deleteSelectedNote();
+    }
+    const bool realNoteDeleted = deleting && liveNotes() + 1 == realLiveBefore;
+    if (!realNoteDeleted) {
+      applyModelChange("selftest: audio seam");
+    }
+    const long long realMs = realClock.elapsed();
+    const int realStops = playback_.debugStopAudioCalls() - realStopsBefore;
+    const bool realPlaying = playback_.isPlaying();
+    say("edit audio real device: %s, edit %lld ms, stops during the edit=%d, playing after=%d (%s)",
+        realStatus.c_str(), realMs, realStops, realPlaying ? 1 : 0,
+        (realStops == 0 && realPlaying)
+            ? "PASS: the seam ran on the shipped backend, muted"
+            : "FAIL: the shipped backend is not taking the seamless path");
+    undoEdit();
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+  }
+  playback_.stop();
+  mutedMask_ = savedMuteMask;
+  soloMask_ = savedSoloMask;
+  playback_.setMutedMask(mutedMask_);
   return out;
 }
 

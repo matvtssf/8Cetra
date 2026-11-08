@@ -242,6 +242,7 @@ int main(int argc, char** argv) {
                         parser.isSet(QStringLiteral("selftest-ui")) ||
                         parser.isSet(QStringLiteral("selftest-transport")) ||
                         parser.isSet(QStringLiteral("selftest-edit")) ||
+                        parser.isSet(opts.editAudioTestOption) ||
                         parser.isSet(opts.projectTestOption) ||
                         parser.isSet(QStringLiteral("mml-click")) ||
                         parser.isSet(QStringLiteral("mml-spans")) ||
@@ -1058,6 +1059,22 @@ int main(int argc, char** argv) {
         std::printf("  %s\n", line.c_str());
       }
       std::printf("edit self-test: %s\n", ok ? "PASS" : "FAIL");
+      std::fflush(stdout);
+      quitCleanly(ok ? 0 : 1);
+    });
+  }
+  // THE EDIT-TIME AUDIO SEAM (docs/161). Its own flag because it is the only check that measures PCM: it
+  // stands in for the audio device for a few seconds of real-time playback, edits a note through the shipped
+  // funnel, and reports the stream gap and the sample step at the seam. Scheduled after `--selftest-edit`'s
+  // slot so a run that passes both is unambiguous about which produced a failure.
+  if (parser.isSet(opts.editAudioTestOption)) {
+    QTimer::singleShot(900, [&window, &app, &quitCleanly]() {
+      bool ok = true;
+      for (const std::string& line : window.editAudioSelfTest()) {
+        if (line.find("FAIL") != std::string::npos) ok = false;
+        std::printf("  %s\n", line.c_str());
+      }
+      std::printf("edit audio self-test: %s\n", ok ? "PASS" : "FAIL");
       std::fflush(stdout);
       quitCleanly(ok ? 0 : 1);
     });

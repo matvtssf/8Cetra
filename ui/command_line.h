@@ -54,6 +54,11 @@ struct CommandLineOptions {
   QCommandLineOption playOption{QStringLiteral("uninitialised")};
   QCommandLineOption reportOption{QStringLiteral("uninitialised")};
   QCommandLineOption editTestOption{QStringLiteral("uninitialised")};
+  // THE EDIT-TIME AUDIO SEAM (docs/161): runs the device callback itself across a real note edit and reports
+  // the PCM seam — the stream gap, the sample that got cut, and the step against the music's own baseline.
+  // The click the user reported lives only in the audio, so the check that verifies its fix has to measure
+  // audio: this is the one flag that does.
+  QCommandLineOption editAudioTestOption{QStringLiteral("uninitialised")};
   // The `.8CT` project round-trip through the SAME session helpers File > Save/Open use, without a file
   // dialog: save the loaded song to a temp project, reload it, adopt it, then remove the file (docs/155/156).
   QCommandLineOption projectTestOption{QStringLiteral("uninitialised")};

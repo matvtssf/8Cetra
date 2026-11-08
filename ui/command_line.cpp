@@ -206,6 +206,13 @@ void registerOptions(QCommandLineParser& parser, CommandLineOptions& opts) {
   opts.editTestOption = QCommandLineOption(QStringLiteral("selftest-edit"),
                                     QStringLiteral("Exercise delete/undo/redo/transpose, then exit."));
   parser.addOption(opts.editTestOption);
+  // THE EDIT-TIME AUDIO SEAM (docs/161). A separate flag from --selftest-edit because it needs no song-state
+  // assertions and DOES need a few seconds of real-time audio: it stands in for the audio device, edits a note
+  // while playing, and reports the seam in frames and sample steps.
+  opts.editAudioTestOption = QCommandLineOption(
+      QStringLiteral("selftest-edit-audio"),
+      QStringLiteral("Play the song, edit a note, and measure the audio seam; then exit."));
+  parser.addOption(opts.editAudioTestOption);
   opts.projectTestOption = QCommandLineOption(
       QStringLiteral("selftest-project"),
       QStringLiteral("Save the loaded song as a .8CT project, reload and adopt it, then exit."));

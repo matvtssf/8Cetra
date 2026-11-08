@@ -23,12 +23,14 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <iterator>
+#include <thread>
 
 namespace akseq::ui {
 
@@ -107,6 +109,27 @@ void stampNoteVelocityForLane(akseq::codec::akao::Sequence& sequence,
   }
 }
 
+// THE SEAMLESS RELOAD'S BLEND. The outgoing song is already in `outgoing`; the incoming one rendered the same
+// window into `incoming`; the two are mixed with complementary linear weights across exactly one device
+// period. WEIGHTS, NOT A FADE TO SILENCE, and that distinction is the whole point: a fade out and back in
+// would leave an audible dip (two buffers = 10-20 ms of missing music), while a blend keeps the programme
+// material continuous. It is click-free BY CONSTRUCTION — the first sample is 100 % outgoing, so it joins the
+// previous buffer's waveform exactly, and the last is 100 % incoming, so it joins the next buffer's exactly.
+// (The two Players are placed at the same tick, so they are the same music a few milliseconds apart at most;
+// the weights are what make the seam continuous, not any alignment between them.)
+void crossfadeSongs(std::int16_t* outgoing, const std::int16_t* incoming, std::size_t frames) noexcept {
+  if (frames == 0) return;
+  const float last = static_cast<float>(frames > 1 ? frames - 1 : 1);
+  for (std::size_t frame = 0; frame < frames; ++frame) {
+    const float t = static_cast<float>(frame) / last;
+    for (std::size_t channel = 0; channel < 2; ++channel) {
+      const std::size_t i = frame * 2 + channel;
+      const float mixed = static_cast<float>(outgoing[i]) * (1.0f - t) + static_cast<float>(incoming[i]) * t;
+      outgoing[i] = static_cast<std::int16_t>(std::lround(std::clamp(mixed, -32768.0f, 32767.0f)));
+    }
+  }
+}
+
 }  // namespace
 
 akseq::codec::akao::Sequence prepareVelocityForPlayback(
@@ -174,6 +197,34 @@ void Playback::renderForDevice(std::int16_t* interleaved, std::size_t frames) {
   }
 
   if (playing_.load(std::memory_order_relaxed)) {
+    // ---- THE SEAMLESS RELOAD'S BLEND (a model edit while the song is playing) ---------------------------
+    //
+    // `load` published the incoming Player and is waiting for this callback to take it over. The outgoing
+    // Player still owns the music, so it renders this buffer; the incoming one is then placed at the same
+    // musical tick, rendered alongside into the scratch slot, and the two are blended across exactly this
+    // buffer. The swap lands at the buffer boundary, so the next callback continues with the new Player —
+    // the device is never stopped, the transport keeps its position, and the seam is silent.
+    akseq::play::Player* const incoming = pendingSwapPlayer_.load(std::memory_order_acquire);
+    if (incoming != nullptr && renderTarget_.player != nullptr && frames > 0 &&
+        crossfadeScratch_.size() >= frames * 2) {
+      const std::uint64_t startFrames = renderTarget_.player->positionFrames();
+      const std::int32_t startTick = renderTarget_.player->tickAtFrame(startFrames);
+      scheduleMetronome(startFrames, frames);
+      renderTarget_.player->render(interleaved, frames);
+      // THE INCOMING SONG STARTS WHERE THE OUTGOING ONE IS. The seek is a request the Player applies at the
+      // top of its next render — which is this call — so both Players cover the same tick window.
+      incoming->seekToTick(startTick);
+      incoming->render(crossfadeScratch_.data(), frames);
+      crossfadeSongs(interleaved, crossfadeScratch_.data(), frames);
+      // THE HANDOVER, at the buffer boundary. Published only after the blend has been written, so a reader
+      // that sees the acknowledgement knows the outgoing Player is no longer being rendered.
+      renderTarget_.player = incoming;
+      pendingSwapPlayer_.store(nullptr, std::memory_order_release);
+      swapDone_.store(true, std::memory_order_release);
+      mixMetronome(interleaved, frames);
+      mixAudition(interleaved, frames);
+      return;
+    }
     // THE BEATS ARE PLACED BEFORE THE SONG IS RENDERED, from the frames this buffer is about to cover, so a click lands on
     // the frame of the beat rather than at the start of the buffer that happens to contain it.
     if (renderTarget_.player != nullptr) {
@@ -1397,6 +1448,15 @@ void Playback::startAudio() {
   }
   renderTarget_.self = this;
   renderTarget_.player = player_.get();
+  // A SIMULATED DEVICE IS A DEVICE THE CHECK OWNS. Never open the real stream under it — two callback loops
+  // rendering one Player is exactly the race the threading rules above exist to prevent, and the check's own
+  // loop must resume exactly as a restarted stream would. `renderTarget_` was just re-pointed, so the seam is
+  // correct for the simulation too.
+  if (simDevice_.load(std::memory_order_relaxed)) {
+    simStopping_.store(false, std::memory_order_relaxed);
+    status_ = "simulated device (check)";
+    return;
+  }
   if (output_->isRunning()) {
     status_ = describeAudioStream();
     const std::string negotiated = output_->lastError();
@@ -1467,16 +1527,63 @@ void Playback::setAudioOutput(const akseq::audio::AudioOutputDesc& desc) {
 }
 
 void Playback::stopAudio() {
+  debugStopAudioCalls_.fetch_add(1, std::memory_order_relaxed);
   // Unconditional, deliberately. Guarding this on the app's belief about the device is what left a
   // device thread running with a pointer to a Player about to be destroyed in the Win32 shell: the
   // belief and the reality can disagree after a failed start or a lost device.
+  //
+  // THE SIMULATED DEVICE JOINS LIKE THE REAL ONE. Its render pass is the check's, but the contract `load`
+  // relies on is the backend's: `stop()` returning means the callback cannot be inside `renderForDevice` any
+  // more, so the Player it was rendering may be destroyed. Refusing to model that would make the simulation
+  // lie about the very lifetime rule it is being used to test.
+  if (simDevice_.load(std::memory_order_relaxed)) {
+    simStopping_.store(true, std::memory_order_release);
+    while (simInsideRender_.load(std::memory_order_acquire) > 0) std::this_thread::yield();
+    return;
+  }
   if (output_ != nullptr) output_->stop();
 }
 
 // UI-03: the render thread is the ONLY owner of Player::render while a device callback exists. The UI
 // request methods (stop/stopAt/holdAtTick) may only drain a request when no callback is running, i.e. in
 // the headless/check paths; otherwise they leave the request for renderForDevice.
-bool Playback::deviceRunning() const { return output_ != nullptr && output_->isRunning(); }
+bool Playback::deviceRunning() const {
+  if (simDevice_.load(std::memory_order_relaxed)) return !simStopping_.load(std::memory_order_relaxed);
+  return output_ != nullptr && output_->isRunning();
+}
+
+// ---- THE SIMULATED DEVICE (see playback.h; inert unless a check attaches) -----------------------------
+void Playback::debugAttachSimulatedDevice() {
+  // THE REAL STREAM GOES FIRST. Its callback and the check's loop would otherwise render the same Player on
+  // two threads, which is the one thing the threading rules forbid.
+  if (output_ != nullptr) output_->stop();
+  simStopping_.store(false, std::memory_order_relaxed);
+  simDevice_.store(true, std::memory_order_release);
+  status_ = "simulated device (check)";
+}
+
+void Playback::debugDetachSimulatedDevice() {
+  simDevice_.store(false, std::memory_order_release);
+  simStopping_.store(false, std::memory_order_release);
+}
+
+bool Playback::debugSimRenderBegin() {
+  if (simStopping_.load(std::memory_order_acquire)) {
+    debugSimRefusals_.fetch_add(1, std::memory_order_relaxed);
+    return false;
+  }
+  simInsideRender_.fetch_add(1, std::memory_order_acq_rel);
+  // Re-check AFTER the increment: `stopAudio` sets the flag and then waits for the count to reach zero, so a
+  // pass that is refused here has already unregistered and cannot be waited on for ever.
+  if (simStopping_.load(std::memory_order_acquire)) {
+    simInsideRender_.fetch_sub(1, std::memory_order_release);
+    debugSimRefusals_.fetch_add(1, std::memory_order_relaxed);
+    return false;
+  }
+  return true;
+}
+
+void Playback::debugSimRenderEnd() { simInsideRender_.fetch_sub(1, std::memory_order_release); }
 
 void Playback::setNoteVelocities(std::shared_ptr<const akseq::edit::NoteVelocities> velocities) {
   noteVelocities_ = std::move(velocities);
@@ -1486,11 +1593,23 @@ bool Playback::load(const akseq::codec::akao::Sequence& seq, const std::vector<s
                     double playbackSeconds, double fadeSeconds, std::string* error,
                     std::shared_ptr<const akseq::play::AkaoBank> bankOverride,
                     const std::string& bankOverrideLabel) {
-  // The device must not be reading while the Player it points at is replaced. Both halves of that
-  // guarantee are here: stop first, and keep the old Player alive until this scope ends.
-  std::unique_ptr<akseq::play::Player> retired = std::move(player_);
-  stopAudio();
-  playing_.store(false, std::memory_order_relaxed);
+  // THE SEAMLESS RELOAD DECISION IS MADE LOWER DOWN, AFTER EVERYTHING THAT CAN FAIL.
+  //
+  // A model edit (a note, an effect node, a tempo, a reverb preset) funnels through this call, and the version
+  // this comment replaces stopped the audio device and rebuilt the Player on every one of them: `stopAudio()`
+  // joins the device thread mid-waveform, the new Player starts with no voices, and the shell then seeks and
+  // restarts it. The user hears the whole mix cut and come back — *"when a note or an effect is changed the
+  // entire song clicks"* (2026-11-08).
+  //
+  // When the song is PLAYING and a device is running there is nothing that has to be stopped: the outgoing
+  // Player keeps rendering, and `renderForDevice` crossfades the incoming one in inside one device buffer
+  // (see the blend there). The stream is never interrupted, so there is no gap to click on.
+  //
+  // WHY THE DECISION CANNOT BE TAKEN HERE. This function's one failure path — an image with no sample bank —
+  // must not half-replace a playing song. The bank is resolved first (below), and only past that point is the
+  // outgoing Player taken out of service. Until then the old song keeps playing on the old Player and nothing
+  // it needs is touched.
+  lastLoadSeamless_ = false;
 
   // A LOAD THAT FAILS MUST NOT LEAVE THE PREVIOUS SONG'S DERIVED STATE BEHIND.
   //
@@ -1532,6 +1651,19 @@ bool Playback::load(const akseq::codec::akao::Sequence& seq, const std::vector<s
       return false;
     }
     bank_ = std::make_shared<const akseq::play::AkaoBank>(std::move(*found));
+  }
+
+  // ---- THE PLAYER REPLACEMENT, WITH THE ONE FAILING PATH BEHIND US ----------------------------------------
+  //
+  // Both halves of the lifetime guarantee are kept: the outgoing Player lives until this scope ends, and in the
+  // seamless branch until the render thread has actually swapped away from it (`swapDone_`). The device is
+  // stopped ONLY when there is nothing to preserve: no Player, or a transport that is not playing.
+  std::unique_ptr<akseq::play::Player> retired = std::move(player_);
+  const bool seamless = retired != nullptr && playing_.load(std::memory_order_relaxed) && deviceRunning();
+  lastLoadSeamless_ = seamless;
+  if (!seamless) {
+    stopAudio();
+    playing_.store(false, std::memory_order_relaxed);
   }
 
   akseq::play::PlayerOptions options;
@@ -1775,7 +1907,12 @@ bool Playback::load(const akseq::codec::akao::Sequence& seq, const std::vector<s
   player_ = std::make_unique<akseq::play::Player>(
       playbackSequence_ != nullptr ? *playbackSequence_ : seq, options);
   renderTarget_.self = this;
-  renderTarget_.player = player_.get();
+  // THE DEVICE THREAD OWNS `renderTarget_.player` WHILE IT IS RUNNING. A UI-thread write here would be a data
+  // race with the callback, and in the seamless branch it would also skip the blend: the render thread swaps
+  // the pointer itself, at the buffer boundary, once the crossfade is written.
+  if (!seamless) {
+    renderTarget_.player = player_.get();
+  }
   // THE BANK THE PLAYER ACTUALLY HOLDS. A bake may return a modified bank (FF4's GAIN envelopes are
   // written into a copy, target_bake.h); the transport and a later reload must describe and hand back THAT
   // bank, not the caller's pre-bake pointer.
@@ -1855,7 +1992,40 @@ bool Playback::load(const akseq::codec::akao::Sequence& seq, const std::vector<s
   player_->setReverbSoloed(false);
   player_->setMutedTracks(mutedMask_);
 
-  startAudio();
+  if (!seamless) {
+    startAudio();
+    return true;
+  }
+
+  // ---- THE SEAMLESS RELOAD'S HANDSHAKE --------------------------------------------------------------------
+  //
+  // The device is still running the outgoing Player, so the swap cannot be done from this thread: the render
+  // callback owns `renderTarget_` right now. Publish the incoming Player and wait for the callback to take it
+  // over — it renders one buffer, blends the two Players, and swaps at the buffer boundary.
+  //
+  // The wait is BOUNDED, and the fall-back is the pre-fix behaviour, because a device that has stopped calling
+  // back (suspended, lost, or a stream that failed under us) must not hang an edit. The scratch buffer is
+  // sized and written BEFORE the pointer is published: the callback may not allocate (audio_output.h's
+  // threading rules), so it must never observe a Player with no room to blend into.
+  crossfadeScratch_.assign(kCrossfadeScratchFrames * 2, 0);
+  swapDone_.store(false, std::memory_order_release);
+  pendingSwapPlayer_.store(player_.get(), std::memory_order_release);
+  const auto swapDeadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(250);
+  while (!swapDone_.load(std::memory_order_acquire) &&
+         std::chrono::steady_clock::now() < swapDeadline) {
+    std::this_thread::yield();
+  }
+  if (!swapDone_.load(std::memory_order_acquire)) {
+    // THE DEVICE NEVER CAME BACK FOR A BUFFER. Stop the stream so no callback can be inside the outgoing
+    // Player, do the swap here, and restart it: an edit costs a gap in this rare case, but it cannot hang and
+    // it cannot free a Player the render thread is still using.
+    pendingSwapPlayer_.store(nullptr, std::memory_order_release);
+    stopAudio();
+    renderTarget_.player = player_.get();
+    if (playing_.load(std::memory_order_relaxed)) startAudio();
+  }
+  // The render thread is on the incoming Player (or the stream is stopped), so the outgoing one is ours to end.
+  retired.reset();
   return true;
 }
 
@@ -1866,6 +2036,9 @@ void Playback::play() {
     startAudio();
   }
   renderTarget_.self = this;
+  // THE POINTER IS CURRENT BY NOW in every path that reaches here (a load sets it, a callback swaps it at the
+  // buffer boundary, a stop leaves it alone), and `Playback::load` is the only writer while a device callback
+  // is running. Writing it again is how the original code kept it honest — and it costs nothing.
   renderTarget_.player = player_.get();
   stopped_ = false;
   // A finished song restarts rather than sitting at its end doing nothing, which is what pressing play on
