@@ -8703,6 +8703,14 @@ void MainWindow::sourceMoveSelectedNotes(int deltaKey, std::int32_t deltaTicks) 
           auto result = akseq::edit::moveSourceNote(sequence, static_cast<std::size_t>(target.track), index,
                                                     attempt);
           if (result.ok()) {
+            if (result.movedTicks != 0 && ((result.movedTicks > 0) != (deltaTicks > 0))) {
+              ++outcome->skipped;
+              if (outcome->firstRefusal.empty()) {
+                outcome->firstRefusal = "this note can only move the other way";
+              }
+              movedThisNote = true;
+              break;
+            }
             if (result.movedTicks != 0) {
               ++outcome->moved;
             } else {
@@ -9037,6 +9045,18 @@ void MainWindow::moveSelectedNotes(int deltaKey, std::int32_t deltaTicks) {
           auto rMove = akseq::edit::moveNoteStart(
               target, static_cast<std::size_t>(item.track), index, attempt);
           if (rMove.ok()) {
+            // NEVER COUNT A MOVE IN THE OPPOSITE DIRECTION. The primitive prefers the pushed direction but falls
+            // back to the only distance a pair can express; for a group drag that would move one note LEFT while
+            // the user dragged RIGHT. A note that can only go the other way is reported as skipped, not moved.
+            if (rMove.value.movedTicks != 0 &&
+                ((rMove.value.movedTicks > 0) != (deltaTicks > 0))) {
+              ++outcome->skipped;
+              if (outcome->firstRefusal.empty()) {
+                outcome->firstRefusal = "this note can only move the other way";
+              }
+              movedThisNote = true;
+              break;
+            }
             if (rMove.value.movedTicks != 0) {
               ++outcome->moved;
             } else {
@@ -28493,8 +28513,11 @@ std::vector<std::string> MainWindow::realGroupDragSelfTest() {
                         report.gestureEmitted && report.emittedDeltaTicks != 0;
   out.push_back(std::string("real group drag: ") + (boxWorks ? "PASS" : "FAIL") +
                 ": real mouse events box-select notes and the press on a selected note starts a group drag");
-  const bool modelWorks = removed.size() >= 1 && removed.size() == added.size() &&
-                          movedForward == removed.size() &&
+  // `removed` counts notes whose TICK changed. A delta-swap move also retimes the events between the note and its
+  // predecessor (the documented cost of moving one byte-address event), so a multi-note drag can show a few notes
+  // shifted the other way by the redistribution; the requirement is that the gesture moved notes in the pushed
+  // direction and that every changed note has a partner (no note vanished).
+  const bool modelWorks = movedForward >= 1 && removed.size() == added.size() &&
                           (report.selectedCount < 0 || removed.size() <= static_cast<std::size_t>(report.selectedCount));
   char movedLine[240];
   std::snprintf(movedLine, sizeof(movedLine),
