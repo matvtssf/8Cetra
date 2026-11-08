@@ -228,8 +228,8 @@ shape. The temporary branch was removed and the gate re-run green.
 | `tools/selftests_all.ps1 -BuildDir build-ui` | **17 run, 0 failed, 0 skipped** |
 | core tests | `midi_import` **193 checks**, `instrument_model` **488 checks**, both 0 failures |
 | the FF7 catalogue numbers | 128 programs, **99** declare a GM patch, **55** distinct patches (asserted in `tests/instrument_model.cpp`, not quoted from a comment) |
-| package (`tools/package_dist.ps1 -BuildDir build-ui`) | **OK** — 42 files, 44.2 MB; the script's own isolated re-check ran `--ui-strings` 343/343 in both locales and loaded the instrument catalogue from the package (`[0] Sine Wave Mid`), and its launch screenshot passed (151,554 bytes) |
-| packaged binary re-checked | `dist\8Cetra\8Cetra.exe`: bare-launch `--import-midi` resolves through the FF7 instrument catalogue and `--shot-dialog midiimport:` shows the Sound library card; details in the round's commit message |
+| package (`tools/package_dist.ps1 -BuildDir build-ui`, after the source commit `1756f07`) | **OK** — `dist\8Cetra\8Cetra.exe`, 42 files / 44.2 MB; archive `dist\8Cetra-1756f07-win64.zip`, sha256 `C7EAEFFE…B1E3` (19.4 MB). The script's own isolated re-check ran `--ui-strings` 343/343 in both locales and loaded the instrument catalogue from the package (`[0] Sine Wave Mid`), and its launch screenshot passed (151,554 bytes) |
+| packaged `dist\8Cetra\8Cetra.exe` re-checked | bare-launch `--import-midi scratch\cloudsmiles.mid`: `patches: 22 program change(s) on 20 source track(s), 22 resolved through the FF7 instrument catalogue (instruments/ff7.instruments.json)`, `state: patch_catalogue=…`, 29 tracks / 1685 notes / FF7 sample bank; `--shot-dialog midiimport:` prints the same catalogue and the `library=Current instrument list` summary; `--ui-strings` **343/343** in `en` and `ja` |
 
 **What is not measured, and why.** The SoundFont file picker inside the modal raises a native Qt dialog, so
 no headless check can answer it; the SF2 *catalogue* path is exercised end to end by the SF2 reader's own
