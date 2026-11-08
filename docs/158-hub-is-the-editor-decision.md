@@ -314,3 +314,36 @@ defect reproduced on that document. The remaining known gap is by design and nam
 song, `addSourceEffect` refuses an effect family the song never uses (it clones the song's own measured command),
 which would read as "add an effect and it does not stay"; and the NES effect vocabulary is not wired. The exact
 owner file for the effect report is still needed to reproduce it.
+**Update 2026-11-07 18:40 (effect-tab persistence and the last group-drag gaps; commit 651c137).** The owner's
+report "I still can't delete a slur tab and have it actually disappear (nor add an effect and have it stay)" and a
+re-check of the box drag produced two new regression checks and three fixes:
+
+- **A real check for the tab edit.** The context menu and the confirmation dialog only choose a tab; the edit is the
+  `effectDeleteRequested`/`effectAddRequested` signal the shell has connected. `effectTabSelfTest` now finds an
+  in-use tab (Slur preferred), emits the delete through a new seam that emits exactly what the confirmed menu
+  emits, and requires the tab count to drop, the effect to leave `inUse` and the tab to disappear; then it emits the
+  add path (what the accepted Add dialog emits) and requires the command and the tab to return. PASS on FF7
+  "The Prelude" (Slur, 8->7->8), Super Mario World (Pan), ActRaiser (Volume), SMRPG (Volume), NES (Volume) and
+  Radical Dreamers (Slur).
+- **The Volume tab could not always be deleted.** The source lane's in-use family is
+  {Volume, VolumeFade, MasterVolume, MasterVolumeFade} but the delete family listed {Volume, VolumeFade, VolumeRel}:
+  a track whose volume came from master-volume commands kept its tab forever. One family now, pinned by
+  `tests/source_effects.cpp` (20 checks).
+- **NES imports are a CONVERTED AKAO model, not a byte stream.** Their `offset` fields are not addresses the
+  offset-based AKAO delete can splice, so deleting a tab failed with "deleteControlEvent: size underflow" and the
+  tab stayed; adding inserted bytes that could not land either. Converted NES documents now delete by category plus
+  the shared `effectOpcodeMatches` predicate (also used by the in-use derivation) and add by model-field insertion
+  at tick 0. NES Volume tab: 6->5->6, PASS.
+
+The real-gesture check is also stricter now: it requires the shell to have received the WHOLE selection
+(`lastGroupMoveTargets_` equals the view selection for AKAO, all targets for source songs), and pairs changed notes
+uniquely so a shared byte offset cannot be misread as a backward move. Fixture results on the deployed package
+(commit 651c137): ActRaiser 14/14 moved; SMW 3/3; FF7 8/8 targeted with 6 moved and 2 refused by the delta table
+(status line names the counts); NES 30/30 targeted with 28 moved; SMRPG 68/68; Radical Dreamers reports a
+LIMITATION (no two notes visible) rather than a false failure. Both model-editing checks run last in
+`--selftest-ui`, after every read-only check.
+
+Package: `dist\8Cetra-651c137-win64.zip`, SHA256
+7E48BFA82B966295E7F3DE5AC0D88BB2271946059C8010580F735CDFD745531C. Full bar: build exit 0 (only pre-existing
+test-source C4267/C4996 warnings in tests/ffx_export.cpp and tests/sd2_suzuki_export.cpp; ui/ clean), ctest
+222/222, selftests 17 run 0 failed 0 skipped, ui-strings en+ja.
