@@ -123,7 +123,9 @@ hardware, and the line this build added last).
   (launch + screenshot, `--selftest-edit`, **`--selftest-ui` PASS**, `--ui-strings` 343/343 in both locales),
   and the packaged **`dist\8Cetra\8Cetra.exe` — the binary the owner runs — was re-photographed with the
   same popup hook: its New Song popup is byte-identical** (sha256 `a72bc587…f1924a7`) to the build-tree
-  capture, so the reordered lists are in the shipped build. Archive: `dist/8Cetra-b31cada-win64.zip`, sha256
-  `F0CC9FD0…11FCB`. The packaging rule pruned the previously present `8Cetra-9420fb5-win64.zip`; it was
-  copied to `C:\AI_Work\_release_hold-20261108\` (with its `.sha256`) beforehand.
+  capture, so the reordered lists are in the shipped build. Archive: `dist/8Cetra-90555a3-win64.zip` (named
+  for the code commit it was built from, 42 entries, 20,408,950 bytes), sha256
+  `A7108508D31D949DE96796366FF24ED0D7C4461FA49D999BC5FD9719C79A5840`. The packaging rule pruned the
+  previously present `8Cetra-9420fb5-win64.zip`; it was copied to `C:\AI_Work\_release_hold-20261108\`
+  (with its `.sha256`) beforehand.
 
