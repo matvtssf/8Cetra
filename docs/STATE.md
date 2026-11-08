@@ -8,7 +8,18 @@ current state. Long-form history lives in `docs/` and `docs/archive/`; the close
 `docs/audits/09-workspace-cleanup-audit-2026-10-25.md` §12. If a document disagrees with this file about what is
 current, this file wins; if it disagrees about a measurement, the measurement's own document wins.
 
-Snapshot: **2026-11-08** (`git log` is authoritative for the commit). **v0.8.5 is tagged** (tag `v0.8.5` =
+Snapshot: **2026-11-08** (`git log` is authoritative for the commit). **v0.8.6 is tagged** (tag `v0.8.6` =
+`1cac866`; notes `docs/releases/0.8.6.md`; archive `8Cetra-0.8.6-win64.zip`, sha256
+`478a0bcf…705cb` — also preserved in `scratch/release-zip-backups/`; 61 commits since v0.8.5): the
+**neutral hub is the editor** (docs/158 decision, Phase 1 projection for N-SPC/Suzuki/NES, Phase 2
+foundation), **imported source-byte songs are editable** (notes as the output music, effect rack tabs in
+their own dialect), the **box-selection group drag**, **IT export following the Player's laws** (bank-ADSR
+envelopes, slur law, fades, drums), the **Suzuki engines' measured driver laws** (the wrong-register echo
+defect fixed; the S-DSP echo, not the PS1 reverb; pitch median +0.7 cents vs the cartridge),
+**foreign→PS1/PS2 exports verified in the real player**, the **edit-while-playing seam**, the
+**double-render fix** (song at 2× with a click every buffer), **MIDI patches through the output driver's GM
+catalogue**, and the **Help ▸ Driver Status audit** with release-order driver lists. The GitHub release is
+**not published** (no token in the publishing session; docs/146 records how). **v0.8.5 is tagged** (tag `v0.8.5` =
 `1aca4f6`; notes `docs/releases/0.8.5.md`; archive `8Cetra-0.8.5-win64.zip`, sha256 `faaa8355…8e3e`; 50
 commits since v0.8.4): **MIDI import 2.0** (analyse the file, offer the
 optimisations, use each driver's own vibrato/pitch-slide/loop commands, per-source-track patches and inferred
