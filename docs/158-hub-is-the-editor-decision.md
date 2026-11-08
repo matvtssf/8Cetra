@@ -278,3 +278,39 @@ Package: `dist\8Cetra-f71a816-win64.zip`, SHA256
 C1685329C7780DF34020F5DC2D4CC3648FDFB0FC6604BA4BFAC4E01D8A86F6EC; isolated verification PASS (import audit,
 screenshot, --selftest-edit, --selftest-ui, ui-strings 331/331 en+ja); previous 8dbf096 package kept under
 dist\8Cetra-previous-8dbf096-*.
+**Update 2026-11-07 18:15 (the real box-drag defect, commits 1a4a324/a4f721e/896323e).** The owner's second report
+on group drag was finally reproduced by a NEW real-gesture check: actual Qt mouse events on the piano-roll
+viewport (press empty grid, marquee, release, press a selected note, drag, release) through the shipped signal
+wiring. Three defects, in order of causality:
+
+1. **The press destroyed the selection.** After correctly deciding "this is a group drag", the handler called
+   `setSelectedEvent`, the SINGLE-NOTE setter, which clears `selectedNotes_` and inserts only the pressed pair. The
+   commit then emitted the group signal with a selection of ONE and exactly one note moved. That is the owner's
+   report surviving every earlier fix: gesture, signal, shell edit and core primitive all worked; the selection
+   was erased one statement after it was read. A group press now moves the current-event cursor without touching
+   the selection.
+2. **The pane's unrolled sequence was not indexed by model track.** It kept the Player timeline's own order, so
+   whenever `sourceTrack` differed from the timeline index, selecting a track drew another track's notes (or an
+   empty piano roll) and a box selection's view indices resolved to only a fraction of the model events. It is now
+   built indexed by model track, so selection, arrangement and edit share one track number.
+3. **A group move is partial when the format says so.** The AKAO delta writer could not write a tie or rest
+   predecessor (it computed every opcode as a note byte; ties are 0x84..0x8E, rests 0x8F..0x99) and the final
+   guard rejected a rest predecessor for having no positive sounding duration. Fixed. A note that truly has no
+   other position in the delta table is skipped and counted; the rest move in one undo step, and a successful
+   move in the OPPOSITE direction of the drag is skipped rather than counted.
+
+Measured with the real gesture on the DEPLOYED package (896323e): ActRaiser 3 - marquee selected 14 notes, all 14
+moved by the drag (removed=14 added=14 movedForward=14); Super Mario World 0 - 3 selected, 3 moved; FF7 "The
+Prelude" - 8 selected, 4 moved by the full drag, 2 more retimed by the documented delta redistribution, 2 refused
+by the delta table with the status line naming the counts. Package `dist\8Cetra-896323e-win64.zip`, SHA256
+2CC3799AF29607F19BBFB27C46B555C88C82D63261D0DA0AADED447C72D5F416. Full bar: build 0 warnings, ctest 222/222,
+selftests 17/17, ui-strings en+ja.
+
+**Effect tabs.** The owner also reported that deleting a Slur tab does not disappear and that an added effect does
+not stay. Both were exercised on the REAL GUI (not a headless call) on FF7 "The Prelude" track 1: the Add Effect
+dialog added a Tremolo tab and it stayed (tab strip now Volume/Pan/Vibrato/Tremolo/Reverb/Slur); right-click ->
+Delete Reverb -> confirm removed the Reverb tab; right-click -> Delete Slur -> confirm removed the Slur tab. No
+defect reproduced on that document. The remaining known gap is by design and named: on an IMPORTED source-byte
+song, `addSourceEffect` refuses an effect family the song never uses (it clones the song's own measured command),
+which would read as "add an effect and it does not stay"; and the NES effect vocabulary is not wired. The exact
+owner file for the effect report is still needed to reproduce it.
