@@ -260,12 +260,7 @@ void Playback::renderForDevice(std::int16_t* interleaved, std::size_t frames) {
       scheduleMetronome(renderTarget_.player->positionFrames(), frames);
       renderTarget_.player->render(interleaved, frames);
     }
-    // THE BEATS ARE PLACED BEFORE THE SONG IS RENDERED, from the frames this buffer is about to cover, so a click lands on
-    // the frame of the beat rather than at the start of the buffer that happens to contain it.
-    if (renderTarget_.player != nullptr) {
-      scheduleMetronome(renderTarget_.player->positionFrames(), frames);
-      renderTarget_.player->render(interleaved, frames);
-    }
+
     // A CLICK IS AUDIBLE OVER THE SONG, which is what auditioning a key while a track plays means. Mixed
     // after the song's own render so the audition is added to it rather than replacing it.
     // THE METRONOME CLICK IS MIXED THE SAME WAY, so the beat is heard over the music rather than instead of it.

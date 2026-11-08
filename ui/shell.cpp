@@ -17202,6 +17202,28 @@ std::vector<std::string> MainWindow::editAudioSelfTest() {
   say("edit audio: warm-up rms=%.0f after %lld ms%s", warmRms, static_cast<long long>(warmup.elapsed()),
       warmRms >= 400.0 ? "" : "  (NOTE: the source stayed quiet; the held-note test is weaker)");
 
+  // ---- IS PLAYBACK RUNNING AT THE SONG'S OWN SPEED? ------------------------------------------------------
+  //
+  // The device callback must consume exactly the frames it renders. A duplicated render call, or a frame base
+  // that is wrong by a buffer, makes the song play FAST (and click at every buffer join) while every seam metric
+  // still looks healthy — measured 2026-11-08: a stray second `render` call in `renderForDevice` doubled this
+  // ratio, and the user heard it as "everything is playing faster and clicking". No seam metric caught it; this
+  // one does, by comparing the Player's own tick advance against wall time and the tempo in force.
+  const std::int32_t speedTick0 = playback_.currentTick();
+  QElapsedTimer speedClock;
+  speedClock.start();
+  std::this_thread::sleep_for(std::chrono::milliseconds(400));
+  const std::int32_t speedTick1 = playback_.currentTick();
+  const double speedSeconds = static_cast<double>(speedClock.elapsed()) / 1000.0;
+  constexpr double kTicksPerBeat = 48.0;  // AKAO's grid, the unit bpmForPeriod/periodForBpm speak in
+  const double tempoNow = playback_.bpmAtPlayhead();
+  const double expectedTicks = tempoNow / 60.0 * kTicksPerBeat * speedSeconds;
+  const double speedRatio = expectedTicks > 1.0 ? static_cast<double>(speedTick1 - speedTick0) / expectedTicks : 1.0;
+  const bool speedOk = expectedTicks <= 1.0 || (speedRatio > 0.75 && speedRatio < 1.33);
+  say("edit audio: playback speed %.2fx of the song's tempo (%d ticks in %.0f ms, %.0f expected at %.2f bpm) (%s)",
+      speedRatio, speedTick1 - speedTick0, speedSeconds * 1000.0, expectedTicks, tempoNow,
+      speedOk ? "PASS: the clock is the music's" : "FAIL: the stream is not running at the song's speed");
+
 
 
   // ---- THE EDIT, THROUGH THE SHIPPED FUNNEL ------------------------------------------------------------
@@ -17449,7 +17471,7 @@ std::vector<std::string> MainWindow::editAudioSelfTest() {
     say("edit audio: FAIL: the reload stopped the audio device %d time(s); a seamless edit must not",
         stopsDuringEdit);
   }
-  const bool ok = !cut && !jumped && !reloadStopped && continued && !heldStopped;
+  const bool ok = !cut && !jumped && !reloadStopped && continued && !heldStopped && speedOk;
   say("edit audio: %s",
       ok ? "PASS: an edit is seamless and the song keeps playing"
          : "FAIL: editing cuts, clicks or drops the music");

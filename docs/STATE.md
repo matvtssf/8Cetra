@@ -47,6 +47,19 @@ Closed before the release: **SD2** (docs/133) and the **SuzukiSnes** family SD3/
 (native `sd2`/`sd3`/`smrpg` writers remain Phase-C stubs, so those games never default to ff7), and
 **FFX / PS2-SPU2** is executed (docs/144; round section at the end of this file). Nothing below is a work plan.
 
+## The double-render regression — 2x speed and clicking (2026-11-08, docs/163)
+
+The handover build shipped ONE extra render call per device callback: the Player advanced by 1024 frames for
+every 512-frame buffer the device consumed, so the music ran at 2x and every buffer join was a 512-frame jump
+(~86 clicks/s). The user heard it: *"everything is playing faster and clicking now.."* Every seam check passed
+on that build — they compare the stream against itself, and a uniformly double-speed stream is self-consistent;
+the tick advance was PRINTED but never asserted. FIXED (see docs/163 and git log): the duplicate render removed, and
+`--selftest-edit-audio` now measures absolute playback speed (Player tick advance over 400 ms vs wall time and
+the tempo in force; PASS 0.75–1.33x) and fails on anything else. FALSIFICATION: duplicated render deliberately
+re-added prints `playback speed 2.03x ... FAIL` and exits 1; removed, 0.96–1.03x PASS. The FF9/FF8 crossfade
+fallback's held-pad drop-out is real (0.00 on that fixture) and stays the named remainder in docs/162 §162.6 —
+docs/162's earlier 0.68 row was an artefact of the 2x build and is corrected in place.
+
 ## The edit handover — an edit keeps the held notes sounding (2026-11-08, docs/162)
 
 The user's follow-up to the click fix: *"there's no audio clicking but the entire playback stream goes silent

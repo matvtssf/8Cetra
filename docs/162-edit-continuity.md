@@ -85,8 +85,8 @@ Same check, same fixture family, `build-ui\ui\akseq-qt.exe`, 2026-11-08:
 | native FF4 SPC (`FF4SNES/01 The Prelude.spc`) | 0.80 | PASS |
 | FF7 → FF4 output target (baked) | 1.22 | PASS |
 | PS2 FF12 | 1.72 | PASS |
-| FF9 (dynamic allocation → crossfade fallback) | 0.68 | PASS (not a full handover; see §162.6) |
-| Anxious Heart on an ff9 target (crossfade fallback) | 0.64 | PASS |
+| FF9 (dynamic allocation → crossfade fallback) | **0.00** | **FAIL** — the crossfade fallback really does drop the held pad; see §162.6 (this row read 0.68 when this table was first written, and docs/163 explains why: the build then had a duplicated render call that ran the song at 2x speed and distorted every window metric) |
+| Anxious Heart on an ff9 target (crossfade fallback) | 0.00 | FAIL (same fallback; same correction as the row above) |
 
 All runs also report 0 stops of the stream, a 0-frame gap, and a seam step within the music's own steps.
 
@@ -105,12 +105,13 @@ Restored, the same run prints `worst 40 ms ... 0.39 ... (PASS: the held notes ke
 This is AGENTS.md §5's question answered for the new defect: without the change the check fails, at the
 moment the user described.
 
-A measurement note worth keeping: early captures of this round showed a discontinuity at every device
-buffer boundary, which sent this round chasing the render path for a while. It was **recording
-contamination** — a stale second renderer writing into the same Player — not the product: clean captures of
-the same build are smooth everywhere except the seam, and the old packaged binary and the new one agree
-sample-for-sample once the recording is clean. The lesson is in the check itself: the seam verdicts are
-reported together with the boundary statistics, so a contaminated capture cannot pass as a clean seam.
+**CORRECTION (same day, docs/163).** The discontinuity at every device buffer boundary that this section
+originally blamed on "recording contamination" was the PRODUCT: the handover build rendered every buffer
+twice, so the song ran at 2x speed and each buffer started 512 frames ahead. Docs/163 records the defect,
+its root cause (a duplicated render call in `renderForDevice`), why the seam metrics above did not catch it,
+and the new speed assertion that does. The measurements in this section were taken on that 2x build; the
+handover behaviour they describe is still correct, but the absolute window values are from a double-speed
+run — the corrected build reads 0.37–0.92 on the same fixtures (docs/163 §163.4).
 
 ---
 
