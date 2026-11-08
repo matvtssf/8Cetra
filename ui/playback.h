@@ -128,7 +128,13 @@ class Playback {
             // made a NES import report "FF4 sample bank" while it was actually playing the synthesized
             // 2A03 voices — the user's "the NES tones aren't being used", read off a label that was
             // simply wrong. Empty keeps the FF4 wording for the original caller.
-            const std::string& bankOverrideLabel = std::string());
+            const std::string& bankOverrideLabel = std::string(),
+            // WHETHER THE PLAYER BEING REPLACED IS THE SAME PERFORMANCE, so a live edit can hand its sounding
+            // state over (see `Player::handoverSoundingStateFrom`). The EDIT funnel passes true and every other
+            // load leaves it false: a different song, output target or sample bank must not inherit the old
+            // performance's voices, and those loads are not edits of what is playing. Only the seamless reload
+            // can use it; a stopped transport has nothing to carry.
+            bool carrySoundingState = false);
 
   // WHETHER THE LAST `load` KEPT THE SONG PLAYING ACROSS THE RELOAD — the seamless edit path.
   //
@@ -771,6 +777,9 @@ void triggerMetronomeClick(int sound);
   // thread — the same guarantee `stopAudio()` used to give by stopping the stream entirely.
   std::atomic<akseq::play::Player*> pendingSwapPlayer_{nullptr};
   std::atomic<bool> swapDone_{false};
+  // WHETHER THE INCOMING PLAYER MAY TAKE OVER THE OUTGOING ONE'S SOUNDING STATE, published with the pointer.
+  // An edit does (the song is the same performance); a driver/target/bank change does not.
+  std::atomic<bool> pendingCarryState_{false};
   // THE INCOMING PLAYER'S BUFFER FOR THE BLEND. Allocated by `load` BEFORE the pointer is published: the device
   // callback may not allocate (audio_output.h's threading rules). 16384 frames is far above any device period
   // this engine asks for; a period larger than that is swapped without a blend rather than failing silently.

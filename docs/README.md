@@ -124,7 +124,7 @@ same change that creates it — an index that lags is worse than no index, becau
 ## Round records and audits — historical evidence, never current state
 | Doc | What it is |
 |---|---|
-| [161](161-edit-while-playing-seam.md) | The edit seam (2026-11-08): the click on every note/effect edit was the Player reload stopping the audio device — cause, the seamless crossfade reload, and the PCM measurement that fails without it |
+| [161](161-edit-while-playing-seam.md) / [162](162-edit-continuity.md) | The edit seam (2026-11-08): the click on every note/effect edit was the Player reload stopping the audio device, and its follow-up — the rebuilt Player's silence until the next note, fixed by handing the live voices/reverb/modulation over at the edit |
 | [11](11-open-work.md) | The open-work ledger, trimmed 2026-11-07 (completed items in archive/) |
 | [21](21-akao-overlay-voice-research.md) | FF7 overlay-voice research (Anxious Heart) |
 | [29](29-unconnected-signals.md) / [47](47-mcp-and-debugging.md) / [57](57-qt-612-and-ff5-vibrato.md) | Unconnected Qt signals; the MCP debugging server; Qt 6.12 runtime + FF5 vibrato |

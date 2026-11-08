@@ -1012,6 +1012,38 @@ class Player {
     seekRequested_.store(true, std::memory_order_relaxed);
   }
 
+  // ---- TAKING OVER A REBUILT PLAYER'S SOUNDING STATE ---------------------------------------------------
+  //
+  // WHY THESE EXIST. A model edit while a song is playing rebuilds the Player, and a freshly built Player is
+  // silent by construction: its seek lays the note schedule out and re-triggers NOTHING, so every note that was
+  // held at the edit dies there and the user hears nothing until the next note-on — "the entire playback stream
+  // goes silent until the next notes play... it needs to stay playing" (2026-11-08). The two calls below hand
+  // the live render state of the outgoing Player to its successor so the next buffer continues the waveform.
+
+  // PRIME THIS PLAYER AT AN ABSOLUTE FRAME WITHOUT RENDERING. Everything a seek does — replay the state cues
+  // before the frame, place the cue cursor, silence the voices so the cursor owns what sounds — except that the
+  // frame is named directly instead of through the tempo map. Frame-based because a tick is coarser than a
+  // buffer: a handover has to continue the EXACT frame the outgoing Player reached, not the nearest tick.
+  // Call from the render thread: it mutates the cue cursor and the per-track state.
+  void primeAtFrame(std::uint64_t frame) noexcept;
+
+  // TAKE OVER THE SOUNDING STATE OF A PLAYER THAT HAS REACHED `frame`.
+  //
+  // Primes THIS Player's (edited) schedule at `frame` and then moves the outgoing Player's live render state
+  // over: the chip (voices, sample RAM, output stage and noise), the reverb and echo TAILS (their presets stay
+  // this Player's, so an edited reverb setting is heard rather than postponed), the modulation phases and the
+  // sustained pedal. After this the next render continues the outgoing waveform sample-for-sample.
+  //
+  // EVERY LARGE MEMBER IS SWAPPED, NOT COPIED — SPU RAM, the reverb's delay line, the echo's — so the call is
+  // allocation-free and safe on the device thread.
+  //
+  // Returns false, and the caller must keep its crossfade fallback, when the two Players do not describe the
+  // same performance layout: a dynamic-allocation session (FF8/FF9) assigns voices at run time, so carrying the
+  // voices without the allocator's grants would key the wrong note off; a polyphonic session (FFX) gives one
+  // source note several voices; a different track count, reverb architecture or echo presence is a different
+  // song rather than an edit of this one.
+  [[nodiscard]] bool handoverSoundingStateFrom(Player& donor, std::uint64_t frame) noexcept;
+
   // (The old `loopTick()` accessor returned a member nothing ever assigned; the loop machinery uses
   // loopStartTick_/loopEndTick_. Removed rather than left as a getter that always answered 0 -- CORE-12.)
 

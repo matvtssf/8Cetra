@@ -3978,22 +3978,66 @@ void Player::resetToLoopStart() noexcept {
   resetToFrame(loopStartFrame_);
 }
 
-void Player::applySeek(std::int32_t tick) noexcept {
-  if (tick < 0) tick = 0;
-  // Through the tempo map, not by multiplying: with a tempo change in the song, "seconds per tick"
-  // is not one number, so a multiplication would land the playhead somewhere the user did not click.
-  auto frame = frameAtTick(tick);
+void Player::primeAtFrame(std::uint64_t frame) noexcept {
   if (frame > totalFrames_) frame = totalFrames_;
   framesRendered_ = frame;
-  // Both clocks move on a seek: the playhead is now at this position in the song, and this much of the
-  // file's declared window has been used up. Moving only the cue cursor would make the fade start at
-  // the wrong moment after a seek, which is a way to make the ending depend on where the user clicked.
+  // Both clocks move on a priming: the playhead is now at this position in the song, and this much of the
+  // file's declared window has been used up. Moving only the cue cursor would make the fade start at the
+  // wrong moment after a seek, which is a way to make the ending depend on where the user clicked.
   elapsedFrames_ = frame;
   finished_ = false;
-  // Leaving the loop sequence resets the wrap count: it counts how many times playback has come
-  // round since the playhead was last placed.
+  // Leaving the loop sequence resets the wrap count: it counts how many times playback has come round since
+  // the playhead was last placed. (A sounding handover restores the outgoing Player's count afterwards.)
   loopCount_ = 0;
   resetToFrame(frame);
+}
+
+void Player::applySeek(std::int32_t tick) noexcept {
+  if (tick < 0) tick = 0;
+  // Through the tempo map, not by multiplying: with a tempo change in the song, "seconds per tick" is not one
+  // number, so a multiplication would land the playhead somewhere the user did not click.
+  primeAtFrame(frameAtTick(tick));
+}
+
+bool Player::handoverSoundingStateFrom(Player& donor, std::uint64_t frame) noexcept {
+  if (&donor == this) return false;
+  // THE SAME PERFORMANCE LAYOUT, OR NO HANDOVER. Each of these is a refusal rather than an approximation for
+  // the reason spelled out in the header: carrying voices across a layout they do not belong to is worse than
+  // the momentary silence this call exists to remove.
+  if (tracks_ != donor.tracks_) return false;
+  if (dynamicAllocation() || donor.dynamicAllocation()) return false;
+  if (polyphonicTracks_ || donor.polyphonicTracks_) return false;
+  if (useSpu2Reverb_ != donor.useSpu2Reverb_) return false;
+  if ((spu2Reverbs_ == nullptr) != (donor.spu2Reverbs_ == nullptr)) return false;
+  if (snesEchoModelPresent_ != donor.snesEchoModelPresent_) return false;
+  if (snesEchoAllowed_ != donor.snesEchoAllowed_) return false;
+  if (snesEchoModelEnabled_ != donor.snesEchoModelEnabled_) return false;
+
+  // PRIME THE EDITED SCHEDULE AT THE FRAME THE OUTGOING PLAYER REACHED. This replays the state cues before it
+  // and silences the voices; the swap below is what puts the sounding ones back.
+  primeAtFrame(frame);
+  // The monotonic clocks are the outgoing Player's: an edit is not a restart, so elapsed time, the loop count
+  // and the last keyed note continue rather than being reset by the priming.
+  elapsedFrames_ = donor.elapsedFrames_;
+  loopCount_ = donor.loopCount_;
+
+  // THE LIVE RENDER STATE, MOVED OVER. `chip_` carries the voices AND the sample RAM they point into, which is
+  // why the vectors are swapped (O(1), no allocation) rather than element-copied.
+  std::swap(chip_, donor.chip_);
+  // The reverb and echo units keep THIS Player's configuration and take the outgoing Player's tails: an edited
+  // reverb preset is audible at once, and the old tail rings out through it instead of being cut.
+  reverb_.adoptTailFrom(donor.reverb_);
+  snesEcho_.adoptTailFrom(donor.snesEcho_);
+  if (spu2Reverbs_ != nullptr && donor.spu2Reverbs_ != nullptr) {
+    std::swap(spu2Reverbs_, donor.spu2Reverbs_);
+  }
+  // The modulation trajectory is positional in absolute frames (vibrato/tremolo start and phase, pitch slides),
+  // so the outgoing Player's continues; the pedal is positional too.
+  std::swap(modulation_, donor.modulation_);
+  std::swap(pedalHeldVoices_, donor.pedalHeldVoices_);
+  std::swap(pedalDownOfTrack_, donor.pedalDownOfTrack_);
+  std::swap(lastNoteKeyOfTrack_, donor.lastNoteKeyOfTrack_);
+  return true;
 }
 
 void Player::resetToFrame(std::uint64_t frame) noexcept {

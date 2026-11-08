@@ -5814,7 +5814,10 @@ void MainWindow::applyModelChange(const char* label, std::vector<akseq::edit::Sh
   // handing back a bank that was FOUND would take the override branch and misname it "FF4 sample bank".
   std::shared_ptr<const akseq::play::AkaoBank> bankOverride;
   if (playback_.bankWasOverridden()) bankOverride = playback_.sharedBank();
-  playback_.load(seq_, flattened_, 0.0, 0.0, &playError, bankOverride);
+  // `carrySoundingState = true`: this is an EDIT of the performance that is playing, so the incoming Player
+  // takes over the outgoing one's sounding voices/reverb/modulation (a held pad keeps playing instead of
+  // falling silent until the next note-on). Every other load path leaves it false.
+  playback_.load(seq_, flattened_, 0.0, 0.0, &playError, bankOverride, std::string(), true);
   // A SEAMLESS RELOAD HAS ALREADY KEPT THE SONG PLAYING AT ITS POSITION. Seeking and re-starting here would
   // undo exactly the continuity the reload just preserved. The reload tells the shell which kind it was: the
   // seamless one only when the song was playing and the device was running (see `Playback::lastLoadSeamless`).
@@ -9432,7 +9435,9 @@ void MainWindow::undoEdit() {
   // the import's samples. This is the undo/redo path; the same rule as `commitEdit`.
   const auto keepBank = playback_.bankWasOverridden() ? playback_.sharedBank()
                                                       : std::shared_ptr<const akseq::play::AkaoBank>();
-  playback_.load(seq_, flattened_, 0.0, 0.0, &ignored, keepBank);
+  // `carrySoundingState = true`: undo is an edit of the performance that is playing, so a held note keeps
+  // sounding across it (same rule as `applyModelChange`).
+  playback_.load(seq_, flattened_, 0.0, 0.0, &ignored, keepBank, std::string(), true);
   // SAME RE-POINT AS `applyModelChange`: undo/redo destroys and rebuilds the Player, so the instrument panel's
   // raw bank pointer is stale until this call (see the ASan finding recorded there).
   syncInstrumentPanelBank();
@@ -9480,7 +9485,8 @@ void MainWindow::redoEdit() {
   // the import's samples. This is the undo/redo path; the same rule as `commitEdit`.
   const auto keepBank = playback_.bankWasOverridden() ? playback_.sharedBank()
                                                       : std::shared_ptr<const akseq::play::AkaoBank>();
-  playback_.load(seq_, flattened_, 0.0, 0.0, &ignored, keepBank);
+  // `carrySoundingState = true`: redo is an edit of the performance that is playing (same rule as undo).
+  playback_.load(seq_, flattened_, 0.0, 0.0, &ignored, keepBank, std::string(), true);
   // SAME RE-POINT AS `applyModelChange`: undo/redo destroys and rebuilds the Player, so the instrument panel's
   // raw bank pointer is stale until this call (see the ASan finding recorded there).
   syncInstrumentPanelBank();
@@ -10388,6 +10394,9 @@ void MainWindow::onDriverChange(const QString& driverId) {
                                 ? playback_.sharedBank()
                                 : std::shared_ptr<const akseq::play::AkaoBank>();
       std::string ignored;
+      // NOT a model edit: a driver change re-plays the song under a different music system, and the outgoing
+      // performance's voices belong to the previous system's bank/voice layout. `carrySoundingState` stays false
+      // and `Playback` crossfades the new performance in instead of inheriting the old one.
       playback_.load(seq_, flattened_, 0.0, 0.0, &ignored, keepBank);
       // THE PANEL'S RAW BANK POINTER MUST BE REFRESHED BEFORE THE OLD BANK IS GONE. `InstrumentPanel` holds a
       // raw `AkaoBank*`; the load above replaces the Player, and when nothing else owns the previous bank it
@@ -17165,30 +17174,35 @@ std::vector<std::string> MainWindow::editAudioSelfTest() {
     }
   });
 
-  // WAIT FOR MUSIC. A cut measured in a quiet passage proves nothing, so the edit fires only after the last
-  // quarter second has a real peak; if the source never gets that loud, the line says so rather than pretending
-  // the measurement is decisive.
-  const std::size_t quarterSecondSamples = static_cast<std::size_t>(rate / 4) * 2;
-  const auto recentPeak = [&](std::size_t samples) {
+  // WAIT FOR MUSIC. A cut measured in a quiet passage proves nothing, so the edit fires only after the music has
+  // been genuinely SOUNDING for a moment. RMS rather than peak: a peak can be a single transient followed by
+  // silence, and the drop-out this check is looking for is a drop-out of sustained level.
+  const auto recentRms = [&](std::size_t samples) {
     std::lock_guard<std::mutex> lock(recordMutex);
     const std::size_t from = recorded.size() > samples ? recorded.size() - samples : 0;
-    int peak = 0;
+    if (recorded.size() <= from) return 0.0;
+    double sum = 0.0;
     for (std::size_t i = from; i < recorded.size(); ++i) {
-      peak = std::max(peak, std::abs(static_cast<int>(recorded[i])));
+      const double sample = recorded[i];
+      sum += sample * sample;
     }
-    return peak;
+    return std::sqrt(sum / static_cast<double>(recorded.size() - from));
   };
+  const std::size_t tenthSecondSamples = static_cast<std::size_t>(rate / 10) * 2;
   QElapsedTimer warmup;
   warmup.start();
-  int warmPeak = 0;
+  double warmRms = 0.0;
+  // AT LEAST A THIRD OF A SECOND OF MUSIC BEFORE THE EDIT, so the measurement has a real "before" to compare
+  // against — both for the energy metric and for the music's own step statistics.
   while (warmup.elapsed() < 5000) {
     std::this_thread::sleep_for(std::chrono::milliseconds(20));
-    warmPeak = recentPeak(quarterSecondSamples);
-    if (warmPeak >= 2000) break;
+    warmRms = recentRms(tenthSecondSamples);
+    if (warmRms >= 400.0 && warmup.elapsed() >= 350) break;
   }
-  say("edit audio: warm-up peak=%d after %lld ms%s", warmPeak,
-      static_cast<long long>(warmup.elapsed()),
-      warmPeak >= 2000 ? "" : "  (NOTE: the source stayed quiet; the cut test is weaker)");
+  say("edit audio: warm-up rms=%.0f after %lld ms%s", warmRms, static_cast<long long>(warmup.elapsed()),
+      warmRms >= 400.0 ? "" : "  (NOTE: the source stayed quiet; the held-note test is weaker)");
+
+
 
   // ---- THE EDIT, THROUGH THE SHIPPED FUNNEL ------------------------------------------------------------
   std::size_t editSample = 0;
@@ -17297,26 +17311,39 @@ std::vector<std::string> MainWindow::editAudioSelfTest() {
         (1000.0 * static_cast<double>(gaps.front().frames)) / static_cast<double>(rate));
   }
   const std::size_t halfSecond = static_cast<std::size_t>(rate / 2);
-  const auto maxStepFrames = [&](std::size_t fromFrame, std::size_t toFrame) {
+  const auto maxStepFrames = [&](std::size_t fromFrame, std::size_t toFrame, int* atFrame) {
     int step = 0;
+    int where = -1;
     toFrame = std::min(toFrame, totalFrames);
     for (std::size_t f = std::max<std::size_t>(fromFrame, 1); f < toFrame; ++f) {
       for (std::size_t c = 0; c < 2; ++c) {
         const int previous = recorded[(f - 1) * 2 + c];
         const int current = recorded[f * 2 + c];
-        step = std::max(step, std::abs(current - previous));
+        const int diff = std::abs(current - previous);
+        if (diff > step) {
+          step = diff;
+          where = static_cast<int>(f);
+        }
       }
     }
+    if (atFrame != nullptr) *atFrame = where;
     return step;
   };
-  const int baselineStep = maxStepFrames(editFrame > halfSecond ? editFrame - halfSecond : 0, editFrame);
+  int baselineAt = -1;
+  const int baselineStep =
+      maxStepFrames(editFrame > halfSecond ? editFrame - halfSecond : 0, editFrame, &baselineAt);
   // THE SEAM WINDOW IS TWO DEVICE PERIODS, not the half second after the edit: the blend lives inside ONE
   // buffer, so a step that matters is at the boundary. Scanning 0.5 s instead counted the music's own note
   // attacks as seam steps — measured on the FF7->FF4 conversion, whose post-reload content is much louder and
   // produced a 4.5x "seam" that was simply the next note starting. Two periods cover the blend and the
   // boundary on either side, and nothing else.
+  int seamAt = -1;
   const int seamStep = maxStepFrames(
-      editFrame > 2 * kPeriodFrames ? editFrame - 2 * kPeriodFrames : 0, editFrame + 2 * kPeriodFrames);
+      editFrame > 2 * kPeriodFrames ? editFrame - 2 * kPeriodFrames : 0, editFrame + 2 * kPeriodFrames, &seamAt);
+  say("edit audio: the seam's largest step is %d frames after the edit; the music's baseline one was %d frames "
+      "before it",
+      seamAt >= 0 ? seamAt - static_cast<int>(editFrame) : -9999,
+      baselineAt >= 0 ? baselineAt - static_cast<int>(editFrame) : -9999);
 
   // THE INTERRUPTION. A gap whose start is inside the seam window is the reload stopping the stream; the
   // loudest sample immediately before it is the part of the waveform that got cut.
@@ -17345,6 +17372,57 @@ std::vector<std::string> MainWindow::editAudioSelfTest() {
     }
   }
 
+  // ---- DOES THE MUSIC STILL SOUND, OR DID THE EDIT DROP WHAT WAS HELD? ----------------------------------
+  //
+  // This is the user's second report, and it is NOT the click: "there's no audio clicking but the entire playback
+  // stream goes silent until the next notes play. Even when I'm changing notes... it needs to stay playing."
+  // A rebuilt Player is silent by construction, so on a song with sustained notes the energy after the seam
+  // collapses until the next note-on. The windows deliberately start 25 ms after the edit (past the one-buffer
+  // handover) and are 225 ms long: comparing RMS before against RMS after measures whether the PERFORMANCE
+  // continued, not whether one buffer was shaped smoothly.
+  const auto rmsFrames = [&](std::size_t fromFrame, std::size_t toFrame) {
+    fromFrame = std::min(fromFrame, totalFrames);
+    toFrame = std::min(toFrame, totalFrames);
+    if (toFrame <= fromFrame) return 0.0;
+    double sum = 0.0;
+    std::size_t count = 0;
+    for (std::size_t f = fromFrame; f < toFrame; ++f) {
+      for (std::size_t c = 0; c < 2; ++c) {
+        const double sample = recorded[f * 2 + c];
+        sum += sample * sample;
+        ++count;
+      }
+    }
+    return count == 0 ? 0.0 : std::sqrt(sum / static_cast<double>(count));
+  };
+  const std::size_t half = static_cast<std::size_t>(rate / 2);
+  const std::size_t forty = static_cast<std::size_t>(rate / 40);
+  const double rmsBefore = rmsFrames(editFrame > half ? editFrame - half : 0, editFrame);
+  // THE WORST SHORT WINDOW JUST AFTER THE EDIT, not an average over half a second. "It goes silent until the
+  // next notes play" is a DIP, and a long average hides it behind the note that eventually arrives: measured on
+  // the pre-handover build, a 500 ms average still read 1.4x on a sustained-strings song whose pad had actually
+  // stopped, because the next chord landed inside the window. 40 ms windows over the first 300 ms after the edit
+  // find the dip, and the half second before the edit is the reference level.
+  const std::size_t winFrames = static_cast<std::size_t>(rate / 25);  // 40 ms
+  const std::size_t afterEnd = editFrame + static_cast<std::size_t>(rate / 3);
+  double worstAfter = 1.0e9;
+  for (std::size_t from = editFrame + forty; from + winFrames <= afterEnd; from += winFrames) {
+    worstAfter = std::min(worstAfter, rmsFrames(from, from + winFrames));
+  }
+  if (worstAfter > 1.0e8) worstAfter = rmsFrames(editFrame + forty, afterEnd);
+  const double dipRatio = rmsBefore > 0.0 ? worstAfter / rmsBefore : 0.0;
+  // A HELD NOTE that is dropped takes the whole mix's level with it for as long as it would have sounded; below
+  // a third of the level the music had before the edit is a drop-out, not a quiet passage. A source that never
+  // got loud is reported, not silently passed.
+  const bool quietSource = rmsBefore < 200.0;
+  // 0.25 of the pre-edit level: the falsification run (handover disabled) measured 0.00 on this fixture, the fixed one 0.39 — and the residual dip is the deleted note's own sound leaving the mix, not a seam artefact.
+  const bool heldStopped = !quietSource && dipRatio < 0.25;
+  say("edit audio: worst 40 ms after the seam rms=%.0f (%.2f of the %.0f before the edit; edit at frame %zu) (%s)",
+      worstAfter, dipRatio, rmsBefore, editFrame,
+      quietSource ? "NOTE: the passage before the edit was quiet; the held-note test is not decisive"
+                  : heldStopped ? "FAIL: the music dropped out at the edit"
+                                : "PASS: the held notes kept sounding");
+
   // A CUT is a loud waveform that stops dead for a real window of time. 128 frames (2.9 ms at 44.1 kHz) is
   // longer than any legitimate gap inside a mix and far shorter than the reload's silence; 1000 of 32767 is
   // well above the noise floor and well below a note at ordinary level.
@@ -17371,8 +17449,10 @@ std::vector<std::string> MainWindow::editAudioSelfTest() {
     say("edit audio: FAIL: the reload stopped the audio device %d time(s); a seamless edit must not",
         stopsDuringEdit);
   }
-  const bool ok = !cut && !jumped && !reloadStopped && continued;
-  say("edit audio: %s", ok ? "PASS: an edit is seamless" : "FAIL: editing cuts and clicks");
+  const bool ok = !cut && !jumped && !reloadStopped && continued && !heldStopped;
+  say("edit audio: %s",
+      ok ? "PASS: an edit is seamless and the song keeps playing"
+         : "FAIL: editing cuts, clicks or drops the music");
 
   // ---- THE SHIPPED PATH: THE MACHINE'S OWN AUDIO DEVICE --------------------------------------------------
   //

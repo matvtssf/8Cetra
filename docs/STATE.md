@@ -47,6 +47,29 @@ Closed before the release: **SD2** (docs/133) and the **SuzukiSnes** family SD3/
 (native `sd2`/`sd3`/`smrpg` writers remain Phase-C stubs, so those games never default to ff7), and
 **FFX / PS2-SPU2** is executed (docs/144; round section at the end of this file). Nothing below is a work plan.
 
+## The edit handover — an edit keeps the held notes sounding (2026-11-08, docs/162)
+
+The user's follow-up to the click fix: *"there's no audio clicking but the entire playback stream goes silent
+until the next notes play. Even when I'm changing notes... That needs to not happen it needs to stay playing."*
+CAUSE: docs/161 never stopped the device, but the incoming Player's seek silences every voice — the notes are
+scheduled from the edit frame, nothing is sounding — so the crossfade only removed the click, not the silence.
+MEASURED on a sustained-strings fixture (Anxious Heart): worst 40 ms window after the edit = **0 of the 625**
+pre-edit RMS, i.e. the pad dropped out until the next chord (a 500 ms average hid it at 1.4x, which is why the
+metric is the worst short window). FIXED: `Player::handoverSoundingStateFrom(donor, frame)` primes the edited
+schedule at the exact frame the outgoing Player reached and then MOVES the live state over — the chip (voices,
+sample RAM, output stage, noise), the reverb/echo TAILS (keeping the incoming preset, so an edited reverb is
+heard), the modulation phases, the pedal and the elapsed/loop clocks — with every large member swapped, so it is
+allocation-free on the device thread. The callback renders the incoming Player from that state, so the stream
+continues sample-for-sample and no crossfade window exists in the edit path; loads that are not model edits (a
+driver/target change, a bank replacement, a different song) still crossfade, and dynamic-allocation (FF8/FF9) and
+polyphonic (FFX) sessions fall back to it too. The same check now reads **242 of 625 (0.39)** on Anxious Heart and
+1.07 / 0.66 on the other FF7 fixtures, 0.80–1.72 across the SNES/PS2/target paths, and the seam step is BELOW the
+music's own steps (689 vs 3028). FALSIFICATION: with the handover forced off the check prints `worst 40 ms ...
+0 (0.00 ...) FAIL` and exits 1. Files: `core/src/play/player.cpp`, `core/include/akseq/play/player.h`,
+`core/include/akseq/chip/spu_reverb.h`, `core/include/akseq/chip/snes_echo.h`, `ui/playback.{h,cpp}`,
+`ui/shell.cpp`, `tools/selftests_all.ps1`. Named remainder: a sustained FF9/FF8 pad at an edit still dips
+(allocator state is not carried — docs/162 §162.6).
+
 ## The edit seam — a note or effect edit no longer cuts the song (2026-11-08, docs/161)
 
 The user's report, verbatim: *"can you explain when a note or an effect is changed the entire song clicks?

@@ -31,6 +31,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <utility>
 #include <vector>
 
 #include "akseq/chip/spu_sinc.h"
@@ -284,6 +285,34 @@ class SpuReverb {
     addr_ = 0;
     downPos_ = 0;
     stepAccumulator_ = 0.0;
+  }
+
+  // TAKE OVER ANOTHER UNIT'S TAIL, KEEPING THIS ONE'S PRESET.
+  //
+  // A rebuilt Player's reverb starts with an empty delay line, so passing the dry signal across a reload still
+  // cuts the wet tail — an audible step in the reverberant part of the mix even when the music itself continues.
+  // This moves the delay line and the fractional state that belongs to it, while the preset, the enable flag, the
+  // depth and the wet scale stay THIS unit's: the outgoing tail rings out through the incoming configuration, and
+  // an edited reverb setting is heard immediately instead of waiting for a second reload.
+  //
+  // THE BUFFER IS SWAPPED, NOT COPIED. It is the whole SPU reverb region (256 Ki halfwords), and swapping a
+  // vector is O(1) with no allocation — which is what makes this callable from the device thread, where the
+  // Player hands one rebuilt instance's tail to its successor.
+  void adoptTailFrom(SpuReverb& donor) noexcept {
+    if (buffer_.size() != donor.buffer_.size()) return;
+    std::swap(buffer_, donor.buffer_);
+    addr_ = donor.addr_;
+    for (std::size_t i = 0; i < 8; ++i) {
+      downL_[i] = donor.downL_[i];
+      downR_[i] = donor.downR_[i];
+    }
+    downPos_ = donor.downPos_;
+    stepAccumulator_ = donor.stepAccumulator_;
+    outLeft_ = donor.outLeft_;
+    outRight_ = donor.outRight_;
+    wetHistoryL_ = donor.wetHistoryL_;
+    wetHistoryR_ = donor.wetHistoryR_;
+    wetWrite_ = donor.wetWrite_;
   }
 
   [[nodiscard]] std::size_t bufferHalfwords() const noexcept { return buffer_.size(); }

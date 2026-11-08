@@ -117,7 +117,10 @@ $cases = @(
   # edits a note while the song is playing, and asserts the stream never stopped and the seam makes no step the
   # music itself does not make. It also runs one edit against the machine's own backend, so a pass is not a
   # statement about the simulation alone.
-  @{ flag = "selftest-edit-audio";   args = @($psf);                                                    needs = "a song" },
+  # THE FIXTURE IS A SUSTAINED-STRINGS SONG ON PURPOSE: a held note is what a rebuilt Player drops, and the harp
+  # arpeggio of the control song masks the dip with its next note. Measured 2026-11-08: Anxious Heart reads 0.00 of its
+  # pre-edit level with the handover disabled and 0.39 with it on.
+  @{ flag = "selftest-edit-audio";   args = @(Join-Path $root "FF7PSF\104 Anxious Heart.minipsf");      needs = "the sustained-strings song" },
   # THE .8CT PROJECT ROUND-TRIP THROUGH THE SESSION HELPERS (docs/155/156): save the song to a temp project,
   # reload it, adopt it, compare the HUB0/native payloads. Needs a song; writes only under %TEMP%.
   @{ flag = "selftest-project";      args = @($psf);                                                    needs = "a song" },

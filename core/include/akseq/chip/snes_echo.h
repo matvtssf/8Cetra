@@ -70,6 +70,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace akseq::chip {
@@ -133,6 +134,33 @@ class SnesEcho {
   // Back to the start of the song: the delay line and the FIR ring empty, the volume back to the value
   // `configure` captured. The registers themselves stay.
   void reset() noexcept;
+
+  // TAKE OVER ANOTHER UNIT'S TAIL, KEEPING THIS ONE'S REGISTERS. The S-DSP echo's counterpart to
+  // `SpuReverb::adoptTailFrom`: the delay line and the fractional step/FIR state move, while EDL, EFB, EVOL, the
+  // FIR taps, the enable flag and the host-rate kernels stay THIS unit's. Same reason: a rebuilt Player's echo
+  // starts empty, and an empty echo at a handover is an audible step in the wet part of the mix. The delay
+  // buffers are swapped, so this is allocation-free and callable from the device thread.
+  void adoptTailFrom(SnesEcho& donor) noexcept {
+    if (!present_ || !donor.present_) return;
+    if (delaySamples_ != donor.delaySamples_) return;  // a different EDL is a different echo, not a tail
+    std::swap(delayLeft_, donor.delayLeft_);
+    std::swap(delayRight_, donor.delayRight_);
+    writeIndex_ = donor.writeIndex_;
+    historyLeft_ = donor.historyLeft_;
+    historyRight_ = donor.historyRight_;
+    historyIndex_ = donor.historyIndex_;
+    hostFrames_ = donor.hostFrames_;
+    nextStep_ = donor.nextStep_;
+    nextStepTime_ = donor.nextStepTime_;
+    inputHistoryLeft_ = donor.inputHistoryLeft_;
+    inputHistoryRight_ = donor.inputHistoryRight_;
+    inputWrite_ = donor.inputWrite_;
+    wetHistoryLeft_ = donor.wetHistoryLeft_;
+    wetHistoryRight_ = donor.wetHistoryRight_;
+    wetWrite_ = donor.wetWrite_;
+    wetLeft_ = donor.wetLeft_;
+    wetRight_ = donor.wetRight_;
+  }
 
   // --- readings for a check, not for the audio path -------------------------------------------------
   [[nodiscard]] std::size_t delaySamples() const noexcept { return delaySamples_; }

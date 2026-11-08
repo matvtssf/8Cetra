@@ -197,33 +197,68 @@ void Playback::renderForDevice(std::int16_t* interleaved, std::size_t frames) {
   }
 
   if (playing_.load(std::memory_order_relaxed)) {
-    // ---- THE SEAMLESS RELOAD'S BLEND (a model edit while the song is playing) ---------------------------
+    // ---- THE SEAMLESS RELOAD (a model edit while the song is playing) -------------------------------------
     //
-    // `load` published the incoming Player and is waiting for this callback to take it over. The outgoing
-    // Player still owns the music, so it renders this buffer; the incoming one is then placed at the same
-    // musical tick, rendered alongside into the scratch slot, and the two are blended across exactly this
-    // buffer. The swap lands at the buffer boundary, so the next callback continues with the new Player —
-    // the device is never stopped, the transport keeps its position, and the seam is silent.
+    // `load` published the incoming Player and is waiting for this callback to take it over. The voice handover
+    // comes first: an EDIT of the playing song hands its live render state over and the incoming Player renders
+    // this buffer from it, so the stream continues SAMPLE-FOR-SAMPLE — held notes keep sounding, the reverb tail
+    // keeps ringing, and there is nothing to blend because the audio never stops (the user's second report: "the
+    // entire playback stream goes silent until the next notes play... it needs to stay playing").
+    //
+    // Everything else that reloads while playing (a driver change, an output-target change, a different song)
+    // must NOT inherit voices, and falls through to the crossfade below: a click-free seam, with the new
+    // performance starting from the incoming Player's own (silent) state.
     akseq::play::Player* const incoming = pendingSwapPlayer_.load(std::memory_order_acquire);
-    if (incoming != nullptr && renderTarget_.player != nullptr && frames > 0 &&
-        crossfadeScratch_.size() >= frames * 2) {
-      const std::uint64_t startFrames = renderTarget_.player->positionFrames();
-      const std::int32_t startTick = renderTarget_.player->tickAtFrame(startFrames);
-      scheduleMetronome(startFrames, frames);
+    const bool mayCarry = pendingCarryState_.load(std::memory_order_acquire);
+    if (incoming != nullptr && renderTarget_.player != nullptr && frames > 0) {
+      akseq::play::Player* const outgoing = renderTarget_.player;
+      if (mayCarry) {
+        const std::uint64_t handoverFrame = outgoing->positionFrames();
+        if (incoming->handoverSoundingStateFrom(*outgoing, handoverFrame)) {
+          // THE HANDOVER, at the buffer boundary: the incoming Player now owns the outgoing one's sounding
+          // state, so it renders this buffer and the next, and the outgoing Player is never rendered again.
+          scheduleMetronome(handoverFrame, frames);
+          renderTarget_.player = incoming;
+          pendingSwapPlayer_.store(nullptr, std::memory_order_release);
+          pendingCarryState_.store(false, std::memory_order_release);
+          incoming->render(interleaved, frames);
+          mixMetronome(interleaved, frames);
+          mixAudition(interleaved, frames);
+          swapDone_.store(true, std::memory_order_release);
+          return;
+        }
+        // A REFUSED HANDOVER IS NOT A REASON TO STOP: fall through to the crossfade, which is still click-free.
+        pendingCarryState_.store(false, std::memory_order_release);
+      }
+      if (crossfadeScratch_.size() >= frames * 2) {
+        // THE CROSSFADE, for a reload that must not inherit the outgoing performance. The outgoing Player
+        // renders this buffer; the incoming one is placed at the same musical tick, rendered alongside into the
+        // scratch slot, and the two are blended across exactly this buffer. The swap lands at the buffer
+        // boundary, so the next callback continues with the new Player.
+        const std::uint64_t startFrames = outgoing->positionFrames();
+        const std::int32_t startTick = outgoing->tickAtFrame(startFrames);
+        scheduleMetronome(startFrames, frames);
+        outgoing->render(interleaved, frames);
+        // THE INCOMING SONG STARTS WHERE THE OUTGOING ONE IS. The seek is a request the Player applies at the
+        // top of its next render — which is this call — so both Players cover the same tick window.
+        incoming->seekToTick(startTick);
+        incoming->render(crossfadeScratch_.data(), frames);
+        crossfadeSongs(interleaved, crossfadeScratch_.data(), frames);
+        // THE HANDOVER, at the buffer boundary. Published only after the blend has been written, so a reader
+        // that sees the acknowledgement knows the outgoing Player is no longer being rendered.
+        renderTarget_.player = incoming;
+        pendingSwapPlayer_.store(nullptr, std::memory_order_release);
+        swapDone_.store(true, std::memory_order_release);
+        mixMetronome(interleaved, frames);
+        mixAudition(interleaved, frames);
+        return;
+      }
+    }
+    // THE BEATS ARE PLACED BEFORE THE SONG IS RENDERED, from the frames this buffer is about to cover, so a click lands on
+    // the frame of the beat rather than at the start of the buffer that happens to contain it.
+    if (renderTarget_.player != nullptr) {
+      scheduleMetronome(renderTarget_.player->positionFrames(), frames);
       renderTarget_.player->render(interleaved, frames);
-      // THE INCOMING SONG STARTS WHERE THE OUTGOING ONE IS. The seek is a request the Player applies at the
-      // top of its next render — which is this call — so both Players cover the same tick window.
-      incoming->seekToTick(startTick);
-      incoming->render(crossfadeScratch_.data(), frames);
-      crossfadeSongs(interleaved, crossfadeScratch_.data(), frames);
-      // THE HANDOVER, at the buffer boundary. Published only after the blend has been written, so a reader
-      // that sees the acknowledgement knows the outgoing Player is no longer being rendered.
-      renderTarget_.player = incoming;
-      pendingSwapPlayer_.store(nullptr, std::memory_order_release);
-      swapDone_.store(true, std::memory_order_release);
-      mixMetronome(interleaved, frames);
-      mixAudition(interleaved, frames);
-      return;
     }
     // THE BEATS ARE PLACED BEFORE THE SONG IS RENDERED, from the frames this buffer is about to cover, so a click lands on
     // the frame of the beat rather than at the start of the buffer that happens to contain it.
@@ -1592,7 +1627,7 @@ void Playback::setNoteVelocities(std::shared_ptr<const akseq::edit::NoteVelociti
 bool Playback::load(const akseq::codec::akao::Sequence& seq, const std::vector<std::uint8_t>& image,
                     double playbackSeconds, double fadeSeconds, std::string* error,
                     std::shared_ptr<const akseq::play::AkaoBank> bankOverride,
-                    const std::string& bankOverrideLabel) {
+                    const std::string& bankOverrideLabel, bool carrySoundingState) {
   // THE SEAMLESS RELOAD DECISION IS MADE LOWER DOWN, AFTER EVERYTHING THAT CAN FAIL.
   //
   // A model edit (a note, an effect node, a tempo, a reverb preset) funnels through this call, and the version
@@ -2008,6 +2043,9 @@ bool Playback::load(const akseq::codec::akao::Sequence& seq, const std::vector<s
   // sized and written BEFORE the pointer is published: the callback may not allocate (audio_output.h's
   // threading rules), so it must never observe a Player with no room to blend into.
   crossfadeScratch_.assign(kCrossfadeScratchFrames * 2, 0);
+  // WHETHER THE INCOMING PLAYER MAY INHERIT THE OUTGOING PERFORMANCE. Published before the pointer, with the
+  // same release ordering: the callback reads it only after it has acquired the pointer this belongs to.
+  pendingCarryState_.store(carrySoundingState, std::memory_order_release);
   swapDone_.store(false, std::memory_order_release);
   pendingSwapPlayer_.store(player_.get(), std::memory_order_release);
   const auto swapDeadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(250);
