@@ -5984,6 +5984,12 @@ void EffectRackView::confirmDeleteEffectTab(int tabIndex) {
   }
 }
 
+bool EffectRackView::requestDeleteEffectTabForCheck(int tabIndex) {
+  const int effectIdx = tabIndex - 3;
+  if (effectIdx < 0 || effectIdx >= static_cast<int>(kinds_.size())) return false;
+  emit effectDeleteRequested(kinds_[static_cast<std::size_t>(effectIdx)]);
+  return true;
+}
 void EffectRackView::setReverbTypeRequested(int type) {
   emit reverbTypeChanged(type);
 }

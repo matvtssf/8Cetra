@@ -4,6 +4,7 @@
 #include "akseq/edit/source_effects.h"
 
 #include "akseq/codec/akao/akao_seq.h"
+#include "akseq/edit/effect_lanes.h"
 
 #include <cstdint>
 #include <cstdio>
@@ -106,6 +107,33 @@ int main() {
     check(volume.ok() && volume.removedEvents == 1 && countMnemonic(sequence, 0, "Volume") == 0,
           "delete: the Volume command that made the tab is removed: " + volume.detail);
     check(countMnemonic(sequence, 0, "Pan") == 1, "delete: other effect commands stay");
+  }
+  {
+    // THE MASTER-VOLUME FAMILY IS PART OF THE VOLUME TAB (2026-11-07). The lane's `inUse` is set by Volume,
+    // VolumeFade, MasterVolume and MasterVolumeFade, but the DELETE family only listed the first three: a track
+    // whose volume commands were master-volume commands kept its Volume tab no matter how often the user
+    // deleted it - the owner's "I still can't delete a slur tab and have it actually disappear" shape. Every
+    // family the lane reads must be a family the delete removes, and this test pins the master pair.
+    Sequence sequence = makeSequence();
+    // Remove the fixture's plain Volume command so the tab's ONLY source is the master pair below.
+    std::erase_if(sequence.tracks[0].events,
+                  [](const Event& event) {
+                    return event.mnemonic != nullptr && std::string(event.mnemonic) == "Volume";
+                  });
+    sequence.tracks[0].events.push_back(makeControl(12, "MasterVolume", 0xE8, {90}));
+    sequence.tracks[0].events.push_back(makeControl(24, "MasterVolumeFade", 0xE9, {8, 70}));
+    const std::size_t before = sequence.tracks[0].events.size();
+    const SourceEffectResult removed = deleteSourceEffect(sequence, 0, EffectKind::Volume);
+    check(removed.ok() && removed.removedEvents == 2,
+          "delete: a track whose volume was master-volume commands loses those commands too: " +
+              removed.detail);
+    check(sequence.tracks[0].events.size() == before - 2,
+          "delete: both master-volume commands are gone");
+    bool volumeStillInUse = false;
+    for (const auto& row : akseq::edit::effectRack(sequence, 0, nullptr)) {
+      if (row.kind == EffectKind::Volume && row.inUse) volumeStillInUse = true;
+    }
+    check(!volumeStillInUse, "delete: the Volume tab is no longer in use on this track");
   }
   {
     Sequence sequence = makeSequence();

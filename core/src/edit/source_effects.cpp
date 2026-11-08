@@ -27,7 +27,13 @@ std::string_view mnemonicOf(const Event& event) noexcept {
   return event.mnemonic != nullptr ? std::string_view(event.mnemonic) : std::string_view();
 }
 
-constexpr std::array<std::string_view, 3> kVolumeCommands = {"Volume", "VolumeFade", "VolumeRel"};
+
+// THE DELETE FAMILY MUST BE THE LANE'S IN-USE FAMILY, byte for byte. `deriveNinSpcLanes` sets the Volume tab's
+// `inUse` from Volume, VolumeFade, MasterVolume and MasterVolumeFade; this list used to omit the two master
+// commands, so a track whose volume came from master-volume commands kept its tab no matter how often it was
+// deleted. The same rule applies to every family below.
+constexpr std::array<std::string_view, 5> kVolumeCommands = {"Volume", "VolumeFade", "VolumeRel",
+                                                             "MasterVolume", "MasterVolumeFade"};
 constexpr std::array<std::string_view, 5> kPanCommands = {"Pan", "PanFade", "PanLfoOn", "PanLfoOff",
                                                           "PanLfoRestart"};
 constexpr std::array<std::string_view, 4> kVibratoCommands = {"VibratoOn", "VibratoOff", "VibratoFade",

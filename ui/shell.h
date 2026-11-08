@@ -1034,6 +1034,11 @@ class MainWindow : public QMainWindow {
   // Those documents are editable through the `edit/source_notes` model-field primitives - the owner's ruling,
   // 2026-11-07: imported music is always editable as the output music; the source image is only the anchor.
   [[nodiscard]] bool isSourceByteDocument() const;
+  // A NES import is CONVERTED into an AKAO-shaped model: the events are AKAO bytes the player can read, but
+  // their `offset` fields are not addresses in a byte stream the editor can splice (deleting by offset fails
+  // with "size underflow", and inserting by offset does not stay). Edits on this document therefore go through
+  // MODEL-FIELD primitives, which is the same ruling as the source-byte documents (docs/158).
+  [[nodiscard]] bool isNesConvertedDocument() const;
   void sourceMoveSelectedNotes(int deltaKey, std::int32_t deltaTicks);
   void sourceDeleteSelectedNotes();
   void sourceInsertNoteAtSelection();
@@ -2400,7 +2405,9 @@ class MainWindow : public QMainWindow {
   // `moveNoteStart` was tested with ZERO callers: the primitive was proven and the gesture was not.
   [[nodiscard]] std::vector<std::string> noteDragSelfTest();
   [[nodiscard]] std::vector<std::string> realGroupDragSelfTest();
+  [[nodiscard]] std::vector<std::string> effectTabSelfTest();
   std::string lastGroupMoveReport_;  // what the last group move actually did, for the real-gesture check
+  std::size_t lastGroupMoveTargets_ = 0;  // how many selected notes the last group move actually targeted
   // THE PIANO-KEY AUDITION: that the key click is CONNECTED in this window, and that a click actually starts
   // a note through the Playback. The user's item 3, and the kind of claim that passes every other check while
   // the feature does nothing — so it is driven through the pane's own click entry point and read back from

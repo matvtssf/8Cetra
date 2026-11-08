@@ -6004,6 +6004,37 @@ void MainWindow::addEffectToTrack(int track, akseq::edit::EffectKind kind) {
     return;
   }
 
+  // NES IMPORTS: CONVERTED MODEL, MODEL-FIELD INSERT. The context-menu insert (below) splices bytes by offset;
+  // a converted NES model has no byte stream those offsets name, so the effect would be refused or lost. The
+  // same EffectEvent table is inserted as model events at tick 0 instead, which is what the player and the
+  // re-conversion path read.
+  if (isNesConvertedDocument()) {
+    const int program = static_cast<int>(
+        akseq::edit::programInForce(seq_, static_cast<std::uint8_t>(track), 0));
+    const auto events = akseq::edit::effectInsertEvents(kind, program);
+    if (events.empty()) {
+      statusBar()->showMessage(uiText("effect.add.noCommand", {{"effect", effectName.toStdString()}}));
+      return;
+    }
+    auto& out = seq_.tracks[static_cast<std::size_t>(track)].events;
+    for (auto it = events.rbegin(); it != events.rend(); ++it) {
+      akseq::codec::akao::Event event;
+      event.category = akseq::codec::akao::Category::Control;
+      event.mnemonic = it->mnemonic;
+      event.opcode = it->opcode;
+      event.tick = 0;
+      event.offset = 0;
+      event.operandBytes = static_cast<std::uint8_t>(it->count);
+      for (std::size_t i = 0; i < it->count && i < event.raw.size(); ++i) {
+        event.raw[i] = it->operands[i];
+      }
+      event.operand = it->count > 0 ? event.raw[0] : 0;
+      out.insert(out.begin(), event);
+    }
+    applyModelChange(uiText("effect.add.dialog.confirm").toStdString().c_str());
+    return;
+  }
+
   // ONE SOURCE OF TRUTH FOR THE OPCODES (2026-11-06 note-tools audit). This function used to carry its own
   // table; see `effectInsertEvents` in akseq/edit/effect_lanes.h for what it wrote (0xE0 for Volume, 0xC2
   // for Slur - which IS ReverbOn - and a one-operand 0xEA), which is why a created tab could name an effect
@@ -6082,6 +6113,30 @@ void MainWindow::deleteEffectFromTrack(int track, akseq::edit::EffectKind kind) 
   if (kind == akseq::edit::EffectKind::Velocity) {
     if (velocities_ == nullptr) return;
     velocities_->clearTrack(static_cast<std::uint8_t>(track));
+    applyModelChange(uiText("effect.delete.confirm.action").toStdString().c_str());
+    return;
+  }
+
+  // NES IMPORTS: CONVERTED MODEL, MODEL-FIELD DELETE. The offset-based delete below uses byte addresses the
+  // converted model does not have ("deleteControlEvent: size underflow" on the owner's NES fixtures), so the
+  // tab stayed no matter how often it was deleted. This path removes the events the tab is made of by CATEGORY
+  // and opcode, using the same matcher the tab in-use derivation uses.
+  if (isNesConvertedDocument()) {
+    auto& events = seq_.tracks[static_cast<std::size_t>(track)].events;
+    std::size_t removed = 0;
+    for (auto it = events.begin(); it != events.end();) {
+      if (it->category != akseq::codec::akao::Category::Note &&
+          akseq::edit::effectOpcodeMatches(kind, it->opcode)) {
+        it = events.erase(it);
+        ++removed;
+      } else {
+        ++it;
+      }
+    }
+    if (removed == 0) {
+      statusBar()->showMessage(uiText("effect.delete.noEvents", {{"effect", effectName.toStdString()}}));
+      return;
+    }
     applyModelChange(uiText("effect.delete.confirm.action").toStdString().c_str());
     return;
   }
@@ -8594,6 +8649,11 @@ void MainWindow::onModulation() {
 // which is exactly what the same-driver writer re-encodes from.
 bool MainWindow::isSourceByteDocument() const { return akseq::edit::isSourceByteDocument(seq_); }
 
+bool MainWindow::isNesConvertedDocument() const {
+  return seq_.driver == akseq::codec::akao::SourceDriver::Akao &&
+         (driverId_ == "ff1" || driverId_ == "ff2" || driverId_ == "ff3");
+}
+
 void MainWindow::sourceMoveSelectedNotes(int deltaKey, std::int32_t deltaTicks) {
   if (roll_ == nullptr || (deltaKey == 0 && deltaTicks == 0)) return;
   // A NOTE'S IDENTITY IN A SOURCE-BYTECODE MODEL IS (track, offset, tick, duration): an unrolled pattern
@@ -8645,6 +8705,7 @@ void MainWindow::sourceMoveSelectedNotes(int deltaKey, std::int32_t deltaTicks) 
                                      a.duration == b.duration;
                             }),
                 targets.end());
+  lastGroupMoveTargets_ = targets.size();
 
   // THE ORDER IS THE ONE THAT CANNOT CLAMP A LATER NOTE AGAINST AN ALREADY-MOVED NEIGHBOUR: moving later
   // visits the highest ticks first (the lower note then has the moved note as its next bound), moving earlier
@@ -8998,6 +9059,7 @@ void MainWindow::moveSelectedNotes(int deltaKey, std::int32_t deltaTicks) {
     targets.push_back(Target{track, index, event.tick, event.key});
   }
   if (targets.empty()) return;
+  lastGroupMoveTargets_ = targets.size();
 
   // DESCENDING (track, index): crossing an octave INSERTS octave commands, which shifts every later index.
   // Handling the highest index first keeps the remaining targets' recorded indices valid.
@@ -11163,7 +11225,7 @@ std::vector<std::string> MainWindow::uiSelfTest() {
     for (const std::string& line : mixerRowSelfTest()) out.push_back(line);
     for (const std::string& line : effectRackSelfTest()) out.push_back(line);
     for (const std::string& line : noteDragSelfTest()) out.push_back(line);
-    for (const std::string& line : realGroupDragSelfTest()) out.push_back(line);
+
     for (const std::string& line : auditionSelfTest()) out.push_back(line);
     out.push_back(seekWiringSelfTest());
     out.push_back(timelineSeekSelfTest());
@@ -11200,6 +11262,11 @@ std::vector<std::string> MainWindow::uiSelfTest() {
     // The shell's single feeder re-derives the strip, the budget tint and the ARAM limit from the profile.
     pushOutputTargetToDisplays();
   }
+
+  // THE EDITING CHECKS RUN LAST: each one changes the model (a group drag, then a tab delete/re-add), so they must
+  // not run before the read-only checks that describe the loaded song.
+  for (const std::string& line : realGroupDragSelfTest()) out.push_back(line);
+  for (const std::string& line : effectTabSelfTest()) out.push_back(line);
 
   onRailChanged(railIndex_);
   return out;
@@ -28422,6 +28489,107 @@ std::vector<std::string> MainWindow::effectRackSelfTest() {
 // version counted a signal the view never emits and reported PASS on zero commits; even a live commit says
 // nothing about the MODEL, and the model is where the user's bug was - the old handler wrote a tick and left
 // the deltas stale, so later notes were retimed while the drag itself looked fine.
+// THE EFFECT-TAB PERSISTENCE CHECK, THROUGH THE RACK'S OWN SIGNALS (2026-11-07 follow-up). The owner reports
+// "I still can't delete a slur tab and have it actually disappear (nor add an effect and have it stay)". The
+// context menu and the confirmation dialog only choose a tab; the edit is the signal they emit, and the shell's
+// connected handler is the edit. This drives exactly that seam: `requestDeleteEffectTabForCheck` emits the same
+// `effectDeleteRequested` the confirmed menu emits, and `openEffectDirect` emits the same `effectAddRequested`
+// the accepted Add dialog emits. A missing connection, a wrong tab-index mapping or a refresh that does not run
+// makes the model/tab mismatch fail here. Runs last in the self-test because it edits and re-adds one tab.
+std::vector<std::string> MainWindow::effectTabSelfTest() {
+  std::vector<std::string> out;
+  if (!hasSong() || rack_ == nullptr) {
+    out.push_back("effect tab persist: no song - not measured");
+    return out;
+  }
+  if (selectedTrack() < 0) onTrackSelected(0);
+  const int track = selectedTrack();
+  if (track < 0) {
+    out.push_back("effect tab persist: no track - not measured");
+    return out;
+  }
+  refreshEffectRack();
+  std::vector<akseq::edit::EffectKind> inUse;
+  for (const auto& entry : akseq::edit::effectRack(seq_, static_cast<std::uint8_t>(track),
+                                                   noteVelocities())) {
+    if (entry.inUse) inUse.push_back(entry.kind);
+  }
+  if (inUse.empty()) {
+    out.push_back("effect tab persist: this track has no effect tabs - not measured");
+    return out;
+  }
+  akseq::edit::EffectKind kind = inUse.front();
+  for (const akseq::edit::EffectKind candidate : inUse) {
+    if (candidate == akseq::edit::EffectKind::Slur) {  // the owner's own example
+      kind = candidate;
+      break;
+    }
+  }
+  const QString name = effectDisplayName(kind, effectNameFamily());
+  int tabIndex = -1;
+  for (int i = 3; i < rack_->tabCount(); ++i) {
+    if (rack_->tabText(i) == name) {
+      tabIndex = i;
+      break;
+    }
+  }
+  char line[360];
+  const int tabsBefore = rack_->tabCount();
+  if (tabIndex < 0) {
+    std::snprintf(line, sizeof(line),
+                  "effect tab persist: FAIL - tab '%s' is in use but the rack has no tab for it",
+                  name.toStdString().c_str());
+    out.push_back(line);
+    return out;
+  }
+  const bool requested = rack_->requestDeleteEffectTabForCheck(tabIndex);
+  QCoreApplication::processEvents();
+  const std::string deleteStatus =
+      statusBar() != nullptr ? statusBar()->currentMessage().toStdString() : std::string();
+  refreshEffectRack();
+  const int tabsAfterDelete = rack_->tabCount();
+  bool inUseAfterDelete = false;
+  for (const auto& entry : akseq::edit::effectRack(seq_, static_cast<std::uint8_t>(track),
+                                                   noteVelocities())) {
+    if (entry.kind == kind && entry.inUse) inUseAfterDelete = true;
+  }
+  bool visibleAfterDelete = false;
+  for (int i = 3; i < rack_->tabCount(); ++i) {
+    if (rack_->tabText(i) == name) visibleAfterDelete = true;
+  }
+  std::snprintf(line, sizeof(line),
+                "effect tab persist: delete kind='%s' requested=%d tabs %d -> %d inUse=%d visible=%d status='%s'",
+                name.toStdString().c_str(), requested ? 1 : 0, tabsBefore, tabsAfterDelete,
+                inUseAfterDelete ? 1 : 0, visibleAfterDelete ? 1 : 0, deleteStatus.c_str());
+  out.push_back(line);
+  const bool deleteOk = requested && !inUseAfterDelete && !visibleAfterDelete &&
+                         tabsAfterDelete == tabsBefore - 1;
+  out.push_back(std::string("effect tab persist: ") + (deleteOk ? "PASS" : "FAIL") +
+                ": deleting the tab removes its events and the tab disappears from the rack");
+  // ADD IT BACK through the path the accepted Add Effect dialog uses.
+  rack_->openEffectDirect(kind);
+  QCoreApplication::processEvents();
+  refreshEffectRack();
+  const int tabsAfterAdd = rack_->tabCount();
+  bool inUseAfterAdd = false;
+  for (const auto& entry : akseq::edit::effectRack(seq_, static_cast<std::uint8_t>(track),
+                                                   noteVelocities())) {
+    if (entry.kind == kind && entry.inUse) inUseAfterAdd = true;
+  }
+  bool visibleAfterAdd = false;
+  for (int i = 3; i < rack_->tabCount(); ++i) {
+    if (rack_->tabText(i) == name) visibleAfterAdd = true;
+  }
+  std::snprintf(line, sizeof(line),
+                "effect tab persist: add kind='%s' tabs %d -> %d inUse=%d visible=%d",
+                name.toStdString().c_str(), tabsAfterDelete, tabsAfterAdd, inUseAfterAdd ? 1 : 0,
+                visibleAfterAdd ? 1 : 0);
+  out.push_back(line);
+  const bool addOk = inUseAfterAdd && visibleAfterAdd && tabsAfterAdd == tabsBefore;
+  out.push_back(std::string("effect tab persist: ") + (addOk ? "PASS" : "FAIL") +
+                ": adding the effect inserts its command and the tab stays");
+  return out;
+}
 // THE REAL GESTURE, THROUGH THE SHIPPED WIRING (2026-11-07). The owner has now twice reported that a box
 // selection cannot be moved, while the checks above passed - because they call `commitTimeDragForCheck` and the
 // shell's move functions DIRECTLY. This check sends actual Qt mouse events to the piano roll's viewport: press on
@@ -28486,12 +28654,25 @@ std::vector<std::string> MainWindow::realGroupDragSelfTest() {
       added.push_back(after[a++]);
     }
   }
+  // PAIR EACH CHANGED NOTE WITH ITS OWN PARTNER. Byte offsets are not unique across a source document's
+  // synthesized events, so the naive first-match pairing could pair a note with another note that shares its
+  // offset and read a forward move as a backward one. Each added entry is used once, preferring an entry that
+  // moved forward.
+  std::vector<bool> addedUsed(added.size(), false);
   std::size_t movedForward = 0;
   for (const auto& gone : removed) {
-    for (const auto& made : added) {
-      if (made.first != gone.first) continue;
-      if (made.second > gone.second) ++movedForward;
-      break;
+    int best = -1;
+    for (std::size_t i = 0; i < added.size(); ++i) {
+      if (addedUsed[i] || added[i].first != gone.first) continue;
+      if (best < 0) best = static_cast<int>(i);
+      if (added[i].second > gone.second) {
+        best = static_cast<int>(i);
+        break;
+      }
+    }
+    if (best >= 0) {
+      addedUsed[static_cast<std::size_t>(best)] = true;
+      if (added[static_cast<std::size_t>(best)].second > gone.second) ++movedForward;
     }
   }
   char line[320];
@@ -28501,6 +28682,7 @@ std::vector<std::string> MainWindow::realGroupDragSelfTest() {
                 report.viewVisible ? 1 : 0, report.selectedCount, report.groupDragSeen ? 1 : 0,
                 report.gestureEmitted ? 1 : 0, report.emittedDeltaKey, report.emittedDeltaTicks,
                 removed.size(), added.size(), movedForward);
+
   const std::string status = statusBar() != nullptr ? statusBar()->currentMessage().toStdString() : std::string();
   if (!status.empty()) {
     char statusLine[420];
@@ -28508,17 +28690,41 @@ std::vector<std::string> MainWindow::realGroupDragSelfTest() {
     out.push_back(statusLine);
   }
   out.push_back(line);
+  out.push_back("real group drag: shell targeted " + std::to_string(lastGroupMoveTargets_) +
+                " of " + std::to_string(report.selectedCount) + " selected notes");
   if (!report.detail.empty()) out.push_back("real group drag: detail - " + report.detail);
+  if (report.selectedCount < 0) {
+    out.push_back("real group drag: LIMITATION - no two of this track's notes were visible to box-select");
+    return out;
+  }
+  // THE SELECTION THE SHELL SAW MUST BE THE SELECTION THE VIEW HAD. This is the assertion that fails on the
+  // 2026-11-07 defect: `setSelectedEvent` emptied the selection on the press, so the view had 8 selected notes
+  // and the shell moved ONE. Counting "some note moved" would have passed; counting the targets does not.
+  // AKAO documents have no loop-copy dedupe, so the shell must target EXACTLY the view's selection there - that is
+  // the assertion the 2026-11-07 defect fails (view 8, shell 1). A source-byte document legitimately dedupes
+  // unrolled copies of one model event, so its target count is at most the selection but never 0/1.
+  const bool targetsMatch =
+      lastGroupMoveTargets_ >= 2 &&
+      (isSourceByteDocument()
+           ? lastGroupMoveTargets_ <= static_cast<std::size_t>(std::max(report.selectedCount, 0))
+           : lastGroupMoveTargets_ == static_cast<std::size_t>(std::max(report.selectedCount, 0)));
   const bool boxWorks = report.viewVisible && report.selectedCount >= 2 && report.groupDragSeen &&
-                        report.gestureEmitted && report.emittedDeltaTicks != 0;
+                        report.gestureEmitted && report.emittedDeltaTicks != 0 && targetsMatch;
   out.push_back(std::string("real group drag: ") + (boxWorks ? "PASS" : "FAIL") +
                 ": real mouse events box-select notes and the press on a selected note starts a group drag");
   // `removed` counts notes whose TICK changed. A delta-swap move also retimes the events between the note and its
   // predecessor (the documented cost of moving one byte-address event), so a multi-note drag can show a few notes
   // shifted the other way by the redistribution; the requirement is that the gesture moved notes in the pushed
   // direction and that every changed note has a partner (no note vanished).
-  const bool modelWorks = movedForward >= 1 && removed.size() == added.size() &&
-                          (report.selectedCount < 0 || removed.size() <= static_cast<std::size_t>(report.selectedCount));
+  // FOR A SOURCE-BYTE DOCUMENT EVERY SELECTED NOTE MUST MOVE; the format has no delta table to refuse them. For
+  // AKAO, notes whose delta pair has no other position are legitimately skipped (reported in the status line), so
+  // the requirement is the pushed direction and no vanished note.
+  const bool modelWorks =
+      isSourceByteDocument()
+          ? (lastGroupMoveTargets_ >= 2 && removed.size() == lastGroupMoveTargets_ &&
+             movedForward == removed.size())
+          : (movedForward >= 1 && removed.size() == added.size() &&
+             removed.size() <= static_cast<std::size_t>(std::max(report.selectedCount, 0)));
   char movedLine[240];
   std::snprintf(movedLine, sizeof(movedLine),
                 "real group drag: selected=%d model moved=%zu (the rest are positions the format cannot "

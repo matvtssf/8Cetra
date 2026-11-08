@@ -475,7 +475,10 @@ struct EffectEvent {
 // AKAO's, so AKAO opcode numbers do not mean the same thing in them; the rack's six N-SPC rows are derived
 // from that dialect. A caller must refuse the delete for such a document rather than remove bytes that
 // happen to collide - and must say why rather than appear to do nothing.
-[[nodiscard]] std::vector<std::uint32_t> effectEventOffsets(const Sequence& sequence, std::uint8_t track,
+[[nodiscard]] // Whether an opcode belongs to the model events a given effect tab is made of. One predicate for both the tab
+// in-use derivation and the delete path, so a tab cannot name one command family and delete another.
+[[nodiscard]] bool effectOpcodeMatches(EffectKind kind, std::uint8_t opcode) noexcept;
+std::vector<std::uint32_t> effectEventOffsets(const Sequence& sequence, std::uint8_t track,
                                                             EffectKind kind);
 
 }  // namespace akseq::edit

@@ -1963,6 +1963,47 @@ bool effectValueEvent(EffectKind kind, int value, int slideTicks, EffectEvent* o
   }
 }
 
+bool effectOpcodeMatches(EffectKind kind, std::uint8_t opcode) noexcept {
+  switch (kind) {
+    case EffectKind::Volume:
+      return opcode == 0xA3 || opcode == 0xA8 || opcode == 0xA9;
+    case EffectKind::Pan:
+      return opcode == 0xAA || opcode == 0xAB || (opcode >= 0xBC && opcode <= 0xBE);
+    case EffectKind::VibratoDepth:
+      return opcode == 0xB4 || opcode == 0xB5 || opcode == 0xB6 || opcode == 0xDD;
+    case EffectKind::TremoloDepth:
+      return opcode == 0xB8 || opcode == 0xB9 || opcode == 0xBA || opcode == 0xDE;
+    case EffectKind::ReverbDepth:
+      return opcode == 0xC2 || opcode == 0xC3 || opcode == 0xEA || opcode == 0xEB;
+    case EffectKind::Adsr:
+      return (opcode >= 0xAD && opcode <= 0xB3) || opcode == 0xB7 || opcode == 0xBB ||
+             opcode == 0xBF;
+    case EffectKind::SampleOffset:
+      return opcode == 0xF2;
+    case EffectKind::Slur:
+      return opcode == 0xCC || opcode == 0xCD;
+    case EffectKind::Legato:
+      return opcode == 0xD0 || opcode == 0xD1;
+    case EffectKind::PitchWheel:
+      return opcode == 0xA4 || opcode == 0xDA || opcode == 0xDB || opcode == 0xC0 ||
+             opcode == 0xC1 || opcode == 0xD8 || opcode == 0xD9;
+    case EffectKind::Sustaining:
+      return opcode == 0xF8 || opcode == 0xF9;
+    case EffectKind::Crossfade:
+      return opcode >= 0xF4 && opcode <= 0xF7;
+    case EffectKind::PitchMod:
+      return opcode == 0xC6 || opcode == 0xC7 || opcode == 0xD2 || opcode == 0xD3;
+    case EffectKind::Noise:
+      return opcode == 0xC4 || opcode == 0xC5 || opcode == 0xAC || opcode == 0xCE ||
+             opcode == 0xCF;
+    case EffectKind::Sustain:
+      return opcode == akseq::codec::akao::kSustainPedalOpcode;
+    case EffectKind::Velocity:
+    case EffectKind::Count:
+      return false;
+  }
+  return false;
+}
 std::vector<std::uint32_t> effectEventOffsets(const Sequence& sequence, std::uint8_t track,
                                               EffectKind kind) {
   std::vector<std::uint32_t> offsets;
@@ -1971,53 +2012,9 @@ std::vector<std::uint32_t> effectEventOffsets(const Sequence& sequence, std::uin
   // (deriveNinSpcLanes above); matching AKAO opcode numbers against them would delete something else.
   if (sequence.driver == akseq::codec::akao::SourceDriver::NinSnes) return offsets;
 
-  // The opcode sets are the SAME cases `effectRack` reads `inUse` from, kept beside it so a delete and a
-  // tab cannot disagree about what "the track uses this effect" means.
-  const auto matches = [kind](std::uint8_t opcode) -> bool {
-    switch (kind) {
-      case EffectKind::Volume:
-        return opcode == 0xA3 || opcode == 0xA8 || opcode == 0xA9;
-      case EffectKind::Pan:
-        return opcode == 0xAA || opcode == 0xAB || (opcode >= 0xBC && opcode <= 0xBE);
-      case EffectKind::VibratoDepth:
-        return opcode == 0xB4 || opcode == 0xB5 || opcode == 0xB6 || opcode == 0xDD;
-      case EffectKind::TremoloDepth:
-        return opcode == 0xB8 || opcode == 0xB9 || opcode == 0xBA || opcode == 0xDE;
-      case EffectKind::ReverbDepth:
-        return opcode == 0xC2 || opcode == 0xC3 || opcode == 0xEA || opcode == 0xEB;
-      case EffectKind::Adsr:
-        return (opcode >= 0xAD && opcode <= 0xB3) || opcode == 0xB7 || opcode == 0xBB ||
-               opcode == 0xBF;
-      case EffectKind::SampleOffset:
-        return opcode == 0xF2;
-      case EffectKind::Slur:
-        return opcode == 0xCC || opcode == 0xCD;
-      case EffectKind::Legato:
-        return opcode == 0xD0 || opcode == 0xD1;
-      case EffectKind::PitchWheel:
-        return opcode == 0xA4 || opcode == 0xDA || opcode == 0xDB || opcode == 0xC0 ||
-               opcode == 0xC1 || opcode == 0xD8 || opcode == 0xD9;
-      case EffectKind::Sustaining:
-        return opcode == 0xF8 || opcode == 0xF9;
-      case EffectKind::Crossfade:
-        return opcode >= 0xF4 && opcode <= 0xF7;
-      case EffectKind::PitchMod:
-        return opcode == 0xC6 || opcode == 0xC7 || opcode == 0xD2 || opcode == 0xD3;
-      case EffectKind::Noise:
-        return opcode == 0xC4 || opcode == 0xC5 || opcode == 0xAC || opcode == 0xCE ||
-               opcode == 0xCF;
-      case EffectKind::Sustain:
-        return opcode == akseq::codec::akao::kSustainPedalOpcode;
-      case EffectKind::Velocity:
-      case EffectKind::Count:
-        return false;
-    }
-    return false;
-  };
-
   for (const Event& e : sequence.tracks[track].events) {
     if (e.category == Category::Note) continue;
-    if (matches(e.opcode)) offsets.push_back(e.offset);
+    if (effectOpcodeMatches(kind, e.opcode)) offsets.push_back(e.offset);
   }
   return offsets;
 }

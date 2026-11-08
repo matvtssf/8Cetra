@@ -271,6 +271,10 @@ class EffectRackView : public QWidget {
 
   void openAddEffectDialog();
   void confirmDeleteEffectTab(int tabIndex);
+  // THE CONFIRMED-DELETE SEAM, for the shipped-path check: the context menu and its confirmation dialog only
+  // decide WHICH tab; the model edit is the signal these both emit. This emits `effectDeleteRequested` for the
+  // same tab index the menu passes, so a missing/misrouted signal→shell connection cannot pass the check.
+  [[nodiscard]] bool requestDeleteEffectTabForCheck(int tabIndex);
   void openEffectDirect(akseq::edit::EffectKind kind);
   void setReverbTypeRequested(int type);
 
