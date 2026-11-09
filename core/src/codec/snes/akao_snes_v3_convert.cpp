@@ -1631,8 +1631,46 @@ base::Result<bool> layOutSequence(Sequence& seq) {
   // `loopPoint` is the BODY'S FIRST EVENT, not the 0xC8 itself: the decoder stores `loopBegin` AFTER
   // advancing past the opcode, and the Player and the views resolve it with `offset >= loopPoint`.
   // Pointing at the 0xC8 makes the Player's lookup fail and the transport shows a disabled "no loop".
+  //
+  // ---- THE SONG LOOP IS THE `0xC8` THE `0xCA` RETURNS TO, NOT THE LAST `0xC8` SEEN (2026-11-08) --------
+  //
+  // The scan below used to overwrite `loopPoint` at EVERY `0xC8`, so the last sub-loop annotation won. On
+  // `107 The Battle` every track's pointer landed on its tick-3552 sub-loop, and the Player's
+  // largest-loop-point law looped the song at [3552..4320] -- a 5.9 s outro for ever -- while the cartridge
+  // wraps to the `$F0` at tick 480 and replays 29.5 s (measured against the spcplay oracle: the audio after
+  // the wrap aligns at ~4.1 s, i.e. tick ~480, and nowhere near 27.3 s). The dense body of every melodic
+  // channel played once and never returned: tracks 3/4 carry 7 notes in [3552..4320] against ~100 before it,
+  // which is the user's "channels 3 and 4 are silent ... it's the short tone samples".
+  //
+  // A track's FOR-EVER loop is unambiguous in the emitted form: `0xC8` ... `0xCA LoopAgain`, the driver's
+  // back-edge. When the track closes that way, the song loop is the `0xC8` that back-edge returns to -- the
+  // innermost still-open one, exactly what `akao_seq.cpp`'s 0xCA case returns to -- and the sub-loop
+  // annotations (already unrolled, count-1 brackets) must not overwrite it. Tracks without a `0xCA` keep the
+  // previous reading, whose counted loop IS the loop there is.
   for (Track& track : seq.tracks) {
     track.reachedEnd = true;
+    std::vector<std::size_t> openLoops;
+    bool songLoopFound = false;
+    for (std::size_t i = 0; i < track.events.size(); ++i) {
+      const Event& event = track.events[i];
+      if (event.opcode == 0xC8) {
+        openLoops.push_back(i);
+      } else if (event.opcode == 0xC9) {
+        if (!openLoops.empty()) openLoops.pop_back();  // a counted bracket closes its own opener
+      } else if (event.opcode == 0xCA) {
+        if (!openLoops.empty()) {
+          const std::size_t opener = openLoops.back();
+          track.loops = true;
+          track.loopPoint = opener + 1 < track.events.size()
+                                ? track.events[opener + 1].offset
+                                : track.events[opener].offset;
+          track.loopEnd = event.offset;
+          songLoopFound = true;
+        }
+        break;  // the first for-ever back-edge closes the track; nothing after it can matter
+      }
+    }
+    if (songLoopFound) continue;
     for (std::size_t i = 0; i < track.events.size(); ++i) {
       const Event& event = track.events[i];
       if (event.opcode == 0xC8) {

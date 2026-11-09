@@ -241,7 +241,9 @@ void writeWav(const fs::path& path, const std::vector<std::int16_t>& pcm, std::u
   out.write(reinterpret_cast<const char*>(pcm.data()), static_cast<std::streamsize>(dataSize));
 }
 
-void renderSolo(const Sequence& seq, std::shared_ptr<const AkaoBank> bank, int track, const fs::path& out) {
+void renderSolo(const Sequence& seq, std::shared_ptr<const AkaoBank> bank, int track, const fs::path& out,
+                int seconds = 20) {
+  // track < 0 renders the FULL mix (nothing muted).
   akseq::play::PlayerOptions options;
   options.sampleRate = 44100;
   options.loop = true;
@@ -249,14 +251,16 @@ void renderSolo(const Sequence& seq, std::shared_ptr<const AkaoBank> bank, int t
   options.snesAdditivePitchSlide = true;
   options.snesPitchModulation = true;
   akseq::play::Player player(seq, options);
-  player.setMutedTracks(~(std::uint64_t{1} << track));
-  std::vector<std::int16_t> pcm(44100 * 2 * 20);
-  player.render(pcm.data(), 44100 * 20);
+  player.setMutedTracks(track < 0 ? 0u : ~(std::uint64_t{1} << track));
+  const std::size_t frames = static_cast<std::size_t>(44100) * 2 * static_cast<std::size_t>(seconds);
+  std::vector<std::int16_t> pcm(frames);
+  player.render(pcm.data(), frames / 2);
   writeWav(out, pcm, 44100);
 }
 
 // `wav ff4|ff5 <spc> <track> <outdir>`: the soloed track through BOTH routes, for the spcplay oracle A/B.
-int wavMode(const std::string& game, const fs::path& spcPath, int track, const fs::path& outDir) {
+int wavMode(const std::string& game, const fs::path& spcPath, int track, const fs::path& outDir,
+            int seconds = 20) {
   const auto bytes = readAll(spcPath);
   const std::string stem = spcPath.stem().string();
   if (game == "ff4") {
@@ -316,18 +320,141 @@ int wavMode(const std::string& game, const fs::path& spcPath, int track, const f
       opts.useSampleIdsAsPrograms = true;
       auto converted = snes::convertFf5SongToFf7(decoded.value, opts);
       if (!converted.ok()) return 5;
-      renderSolo(converted.value, bank, track, outDir / (stem + (pass == 0 ? "_rom.wav" : "_spc.wav")));
+      const char* tag = pass == 0 ? "_rom" : "_spc";
+      const std::string name = stem + (track >= 0 ? "_trk" + std::to_string(track) : "") + tag + ".wav";
+      renderSolo(converted.value, bank, track, outDir / name, seconds);
     }
     return 0;
   }
   return 6;
 }
 
+// `inspect ff5 <spc>`: what the .spc route's slot bank holds for the RESIDENT slots, and what the sequence's
+// program changes resolve to -- the 2026-11-08 "short tone samples (the SFX ones) are silent on channels 3/4"
+// report. Prints, per DIR slot 0..7: the entry, the BRR payload, the decoded PCM's peak, and the bank row it
+// became; then the sequence's distinct programs and the articulation each resolves to.
+int inspectMode(const std::string& game, const fs::path& spcPath) {
+  const auto bytes = readAll(spcPath);
+  if (game != "ff5") return 9;
+  auto bank = akseq::play::buildSnesSpcSlotBankForImport(bytes, nullptr);
+  if (bank == nullptr) return 10;
+  auto decoded = snes::decodeFf5SpcSong(bytes);
+  if (!decoded.ok()) return 11;
+  snes::Ff5ConvertOptions opts{};
+  opts.songSampleIds = decoded.value.sampleIds;
+  opts.useSampleIdsAsPrograms = true;
+  auto converted = snes::convertFf5SongToFf7(decoded.value, opts);
+  if (!converted.ok()) return 12;
+  std::printf("bank: %zu articulations, %zu sample bytes, programMap", bank->articulations.size(),
+              bank->samples.size());
+  for (std::size_t i = 0; i < bank->programMap.size() && i < 18; ++i) {
+    std::printf(" %zu->%d", i, bank->programMap[i]);
+  }
+  std::printf("\n");
+  for (std::size_t a = 0; a < bank->articulations.size(); ++a) {
+    const auto& art = bank->articulations[a];
+    // spuStart is an ABSOLUTE SPU address; the sample vector starts at `spuDest` (index = spuStart - spuDest).
+    const std::uint32_t at = art.spuStart - bank->spuDest;
+    const std::uint32_t end = (a + 1 < bank->articulations.size()
+                                   ? bank->articulations[a + 1].spuStart - bank->spuDest
+                                   : static_cast<std::uint32_t>(bank->samples.size()));
+    std::vector<std::int16_t> pcm;
+    if (at < bank->samples.size() && end > at && end <= bank->samples.size()) {
+      pcm = akseq::play::decodeSpuAdpcm(
+          std::span<const std::uint8_t>(bank->samples.data() + at, end - at));
+    }
+    int peak = 0;
+    for (const auto s : pcm) peak = std::max(peak, std::abs(static_cast<int>(s)));
+    std::printf(
+        "  art %2zu: spu %6u..%6u (%5u B) loop %6u unity %3d fine %+4d rate %5u pcm %5zu peak %5d\n", a, at,
+        end, end - at, art.spuLoop, art.unityKey, art.fineTuneCents, art.storedRateHz, pcm.size(), peak);
+  }
+  std::map<int, int> programUses;
+  int trackWithResident = -1;
+  for (std::size_t t = 0; t < converted.value.tracks.size(); ++t) {
+    for (const auto& e : converted.value.tracks[t].events) {
+      if (e.opcode == 0xA1) {
+        ++programUses[e.raw[0]];
+        if (e.raw[0] < 8 && trackWithResident < 0) trackWithResident = static_cast<int>(t);
+      }
+    }
+  }
+  std::printf("sequence program changes:");
+  for (const auto& [p, n] : programUses) {
+    std::printf(" prog %d x%d -> art %zu", p, n, bank->articulationForProgram(p));
+  }
+  std::printf("; first track naming a resident slot: %d\n", trackWithResident);
+  // THE PLAYER'S SONG LOOP, derived exactly as playback derives it (Playback reads these two getters).
+  {
+    akseq::play::PlayerOptions po;
+    po.sampleRate = 44100;
+    po.loop = true;
+    po.bank = bank;
+    akseq::play::Player player(converted.value, po);
+    std::printf("player song loop: %d..%d ticks\n", player.loopStartTick(), player.loopEndTick());
+  }
+  // NOTE DENSITY IN THE LAST 768 TICKS (the wrong-loop region the app played for ever): if the arpeggio
+  // channels carry none, the app's [3552..4320] loop is where "channels 3/4 went silent" comes from.
+  for (std::size_t t = 0; t < converted.value.tracks.size(); ++t) {
+    int late = 0, early = 0;
+    for (const auto& e : converted.value.tracks[t].events) {
+      if (e.key >= 0 && e.category == akseq::codec::akao::Category::Note) {
+        if (e.tick >= 3552) ++late;
+        else ++early;
+      }
+    }
+    std::printf("  trk %zu notes: %d before 3552, %d in [3552..4320]\n", t, early, late);
+  }
+  // WHERE THE RESIDENT-SLOT NOTES SIT IN TIME, and the loop region, so a silence near the loop can be told
+  // apart from a silence anywhere (the 2026-11-08 report: the short SFX tones were inaudible AND the loop
+  // point sounded wrong).
+  for (std::size_t t = 0; t < converted.value.tracks.size(); ++t) {
+    const auto& tr = converted.value.tracks[t];
+    if (t == 0 || tr.loops) {
+      std::printf("loop track %zu: loops %d loopPoint tick %u loopEnd tick %u end %d\n", t, tr.loops ? 1 : 0,
+                  tr.loopPoint, tr.loopEnd, tr.endTick);
+    }
+    for (const auto& e : tr.events) {
+      if (e.opcode == 0xA1 && e.raw[0] < 8) {
+        std::printf("  resident-slot program %d on track %zu at tick %d\n", e.raw[0], t, e.tick);
+      }
+    }
+  }
+  // THE RAW FF5 TRACK LOOP FACTS: loopAddress/loopTick ($F0), endTick, loopsForever; and every $F0/$F1
+  // event with its tick, so the infinite loop's bracket can be told apart from the counted sub-loops.
+  for (const auto& tr : decoded.value.tracks) {
+    std::printf("  ff5 track %d: endTick %d loopTick %d loopAddress %04X loopsForever %d\n", tr.index,
+                tr.endTick, tr.loopTick, tr.loopAddress, tr.loopsForever ? 1 : 0);
+    for (const auto& e : tr.events) {
+      if (e.opcode == 0xF0 || e.opcode == 0xF1) {
+        std::printf("    %s @%04X tick %d operand %02X\n", e.opcode == 0xF0 ? "$F0" : "$F1", e.address,
+                    e.tick, e.raw[0]);
+      }
+    }
+  }
+  // And what the CONVERTED track carries: every 0xC8/0xC9/0xCA with tick and offset.
+  for (std::size_t t = 0; t < converted.value.tracks.size(); ++t) {
+    const auto& tr = converted.value.tracks[t];
+    for (const auto& e : tr.events) {
+      if (e.opcode == 0xC8 || e.opcode == 0xC9 || e.opcode == 0xCA) {
+        std::printf("    conv trk %zu %s tick %d offset %u\n", t,
+                    e.opcode == 0xC8 ? "0xC8 LoopStart" : e.opcode == 0xC9 ? "0xC9 LoopUntil" : "0xCA LoopAgain",
+                    e.tick, e.offset);
+      }
+    }
+  }
+  return 0;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
+  if (argc >= 4 && std::string(argv[1]) == "inspect") {
+    return inspectMode(argv[2], argv[3]);
+  }
   if (argc >= 6 && std::string(argv[1]) == "wav") {
-    return wavMode(argv[2], argv[3], std::atoi(argv[4]), argv[5]);
+    return wavMode(argv[2], argv[3], std::atoi(argv[4]), argv[5],
+                   argc >= 7 ? std::atoi(argv[6]) : 20);
   }
   const bool verbose = argc > 1 && std::string(argv[1]) == "-v";
   int failures = 0;
