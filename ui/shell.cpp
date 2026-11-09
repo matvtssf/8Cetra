@@ -7245,8 +7245,12 @@ bool MainWindow::exportPsfInteractive(QString* error) {
     // THE IMPULSE TRACKER WRITER (docs/138): a COMPLETE module file, so the suggestion carries `.it` and the
     // Save picker starts on the module filter — the PSF picker would offer *.psf/*.minipsf and misname it.
     const bool itTarget = pluginDriver != nullptr && pluginDriver->id() == "it";
+    // THE N64 MML WRITER (docs/165-170): a COMPLETE sequence file (`.m64` for SM64, `.aseq` for OoT/MM),
+    // not a PSF — the suggestion carries the cartridge family's extension and the Save picker offers both.
+    const bool n64Target = pluginDriver != nullptr && pluginDriver->id() == "n64";
     const QString suggested =
         itTarget ? pluginStem + QStringLiteral("_edited.it")
+        : n64Target ? pluginStem + QStringLiteral("_edited.m64")
         : snesTarget ? pluginStem + QStringLiteral("_edited.spc")
                      : psf2Target ? pluginStem + QStringLiteral("_edited.minipsf2")
                                   : pluginStem + (selfContained ? QStringLiteral("_export.psf")
@@ -7275,6 +7279,17 @@ bool MainWindow::exportPsfInteractive(QString* error) {
       if (chosen.isEmpty()) return false;
       if (!chosen.endsWith(QStringLiteral(".it"), Qt::CaseInsensitive)) {
         chosen += QStringLiteral(".it");
+      }
+      pluginPath = chosen;
+    } else if (n64Target) {
+      QString chosen = QFileDialog::getSaveFileName(
+          this, uiText("io.title.exportPsf"),
+          QFileInfo(songPath_).absolutePath() + QLatin1Char('/') + suggested,
+          QStringLiteral("%1 (*.m64 *.aseq)").arg(uiText("driver.title.n64")));
+      if (chosen.isEmpty()) return false;
+      if (!chosen.endsWith(QStringLiteral(".m64"), Qt::CaseInsensitive) &&
+          !chosen.endsWith(QStringLiteral(".aseq"), Qt::CaseInsensitive)) {
+        chosen += QStringLiteral(".m64");
       }
       pluginPath = chosen;
     } else {
@@ -7682,6 +7697,60 @@ bool MainWindow::exportItModule(const QString& outPath, QString* error) {
   return true;
 }
 
+bool MainWindow::exportN64Sequence(const QString& outPath, QString* error) {
+  if (error != nullptr) error->clear();
+  const akseq::driver::OutputDriver* driver = akseq::driver::outputDriverById("n64");
+  if (driver == nullptr) {
+    if (error != nullptr) *error = QStringLiteral("no n64 output driver is registered");
+    return false;
+  }
+  if (!hasSong()) {
+    if (error != nullptr) *error = QStringLiteral("no song is loaded");
+    return false;
+  }
+  akseq::driver::OutputRequest request;
+  request.sequence = &exportSequence();
+  request.sourceDriverId = currentDriverId_;
+  request.title = exportTitleFallback().toStdString();
+  // O1: the loaded document's own bytes are the byte-exact anchor when it still has them; the driver
+  // passes them through only when the caller presents a matching anchor and the model is unedited.
+  if (!flattened_.empty()) request.driverBase = flattened_;
+  psfExportDetail_.clear();
+  const auto encoded = driver->encode(request);
+  if (!encoded.ok()) {
+    if (error != nullptr) *error = QString::fromStdString(encoded.error.detail);
+    for (const std::string& line : encoded.value.report.diagnostics) psfExportDetail_.push_back(line);
+    return false;
+  }
+  QFile out(outPath);
+  if (!out.open(QIODevice::WriteOnly)) {
+    if (error != nullptr) *error = QStringLiteral("cannot write %1").arg(outPath);
+    return false;
+  }
+  const qint64 written = out.write(reinterpret_cast<const char*>(encoded.value.bytes.data()),
+                                   static_cast<qint64>(encoded.value.bytes.size()));
+  out.close();
+  if (written != static_cast<qint64>(encoded.value.bytes.size())) {
+    if (error != nullptr) *error = QStringLiteral("short write to %1").arg(outPath);
+    return false;
+  }
+  psfExportDetail_.push_back("driver=n64 form=sequence-file written=" +
+                             std::to_string(encoded.value.bytes.size()) + " bytes");
+  const akseq::driver::OutputReport& report = encoded.value.report;
+  psfExportDetail_.push_back("identity=" + std::to_string(report.identity) +
+                             " converted=" + std::to_string(report.converted) +
+                             " approximated=" + std::to_string(report.approximated) +
+                             " dropped=" + std::to_string(report.dropped));
+  for (const std::string& line : report.diagnostics) psfExportDetail_.push_back(line);
+  psfExportDetail_.push_back(
+      "note: this file is the N64 song program only; it plays with your original N64 sound bank/set");
+  statusBar()->showMessage(uiText("status.export.wrote",
+                                  {{"file", outPath.toStdString()},
+                                   {"bytes", std::to_string(encoded.value.bytes.size())}}),
+                           8000);
+  return true;
+}
+
 bool MainWindow::exportPsfWithOutputDriver(const QString& driverId, const QString& outPath,
                                            QString* error) {
   const akseq::driver::OutputDriver* driver =
@@ -7696,6 +7765,12 @@ bool MainWindow::exportPsfWithOutputDriver(const QString& driverId, const QStrin
   // driver-base hunt, because a module needs no base and asking for one would be a pointless prompt.
   if (driver->id() == "it") {
     return exportItModule(outPath, error);
+  }
+  // AN N64 SEQUENCE FILE IS A COMPLETE FILE, NOT A PSF (docs/167 §167.10): same rule as the module route —
+  // the bytes ARE the file, written verbatim; the writer emits the song program and the bank/set stays the
+  // user's original container, which the report says.
+  if (driver->id() == "n64") {
+    return exportN64Sequence(outPath, error);
   }
 
   // THE SNES FAMILY WRITES A `.spc`, NOT A PSF (docs/87 §1). Its output form is a complete snapshot file,

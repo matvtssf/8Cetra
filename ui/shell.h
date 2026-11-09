@@ -723,6 +723,10 @@ class MainWindow : public QMainWindow {
   // the bytes ARE the file (`OutputForm::ModuleFile`); `driver::writePsf` refuses them by name, so this is a
   // verbatim write and NOT a PSF wrapper.
   bool exportItModule(const QString& outPath, QString* error);
+  // THE N64 MML WRITER'S SHELL SIDE (docs/165-170, docs/167 §167.10): `OutputForm::SequenceFile` bytes are
+  // a COMPLETE file and are written verbatim — never wrapped in a PSF/SPC container. The report text says
+  // the file is the song program and plays with the user's original N64 sound bank/set.
+  bool exportN64Sequence(const QString& outPath, QString* error);
   // A Velocity-tab drag: write the note's entry in the side table (the model is untouched — AKAO has no
   // velocity byte), snapshot undo and rebuild the Player so the edit is audible immediately.
   bool commitVelocityEdit(int track, std::uint32_t noteOffset, int velocity);
