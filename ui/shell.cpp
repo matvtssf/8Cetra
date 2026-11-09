@@ -13487,6 +13487,63 @@ void MainWindow::previewPlaySong(int row) {
     return;
   }
 
+  // 1b. NINTENDO 64 SET mode (docs/165-170, 2026-11-10). The Songs tab's music rows are Sequence-blob
+  // indices and its Effects tab rows are the N7b catalogue indices; both decode through the SAME import the
+  // open path uses, then audition in a sandbox Player that carries the imported bank (or the named preview
+  // fallback when the set's bank did not build). WITHOUT THIS BRANCH a single click on an N64 row fell
+  // through to the folder-file preview, whose row number names a different file — the user's "when I go to
+  // the song list, no song plays". This is the preview twin of `openN64Song`/`openN64SoundEffect`.
+  if (isN64SetOpen()) {
+    const int n64Index = picked != nullptr ? picked->sourceIndex : row;
+    const bool n64Effect =
+        picked != nullptr && picked->kind == akseq::collection::SongKind::SoundEffect;
+    if (n64Index < 0) return;
+    akseq::driver::ImportedSong imported;
+    if (n64Effect) {
+      if (n64Index >= static_cast<int>(n64SfxCatalogue_.rows.size())) return;
+      auto decoded = akseq::codec::n64::decodeN64SoundEffect(
+          n64Set_, n64SfxCatalogue_.rows[static_cast<std::size_t>(n64Index)]);
+      if (!decoded.ok()) {
+        songListPane_->setPreviewStatus(false, uiText("songlist.preview.status.error"));
+        return;
+      }
+      imported.sequence = std::move(decoded.value.sequence);
+      imported.bank = std::move(decoded.value.bank);
+      imported.bankLabel = std::move(decoded.value.bankLabel);
+      imported.sourceDriverId = "n64";
+      imported.report = std::move(decoded.value.stats.diagnostics);
+    } else {
+      if (n64Index >= static_cast<int>(n64Songs_.size())) return;
+      auto result = akseq::ui::importN64SetSong(n64Set_, n64Index,
+                                                akseq::ui::pathUtf8(n64SourcePath_));
+      if (!result.ok()) {
+        songListPane_->setPreviewStatus(false, uiText("songlist.preview.status.error"));
+        return;
+      }
+      imported = std::move(result.value);
+    }
+    if (imported.sequence.tracks.empty()) {
+      songListPane_->setPreviewStatus(false, uiText("songlist.preview.status.error"));
+      return;
+    }
+    akseq::play::PlayerOptions options;
+    options.sampleRate = previewSampleRate;
+    options.image = flattened_;
+    options.loop = true;
+    std::shared_ptr<const akseq::play::AkaoBank> bank;
+    if (!imported.bank.empty()) {
+      bank = std::make_shared<const akseq::play::AkaoBank>(std::move(imported.bank));
+    }
+    options.bank = bank;
+    auto player = std::make_unique<akseq::play::Player>(imported.sequence, options);
+    playback_.playSandbox(std::move(player));
+    previewPlaying_ = true;
+    if (transport_ != nullptr) transport_->setHasSong(false);
+    songListPane_->setPreviewStatus(true, uiText("songlist.preview.status.playing"));
+    if (activeSongListDialog_ != nullptr) activeSongListDialog_->setPreviewStatus(true);
+    return;
+  }
+
   // 2. SNES ROM mode
   if (!snesSongs_.empty()) {
     const int snesIndex = picked != nullptr ? picked->sourceIndex : row;
@@ -18339,6 +18396,8 @@ void MainWindow::openN64Rom(const std::filesystem::path& romOrSetPath) {
   if (!openN64Song(firstSong, &importError) && !importError.isEmpty()) {
     statusBar()->showMessage(uiText("status.load.failed", {{"detail", importError.toStdString()}}));
   }
+  // The Songs tab is surfaced by `loadN64ImportedSong`, the ONE adoption body, so the picker and the
+  // headless route land in the same state (and the preview branch makes every row audible).
 }
 
 // THE ONE ADOPTION BODY (docs/167 §167.7 rule 2: a sound effect and a song are the SAME document type). The
@@ -18416,6 +18475,11 @@ bool MainWindow::loadN64ImportedSong(akseq::driver::ImportedSong&& imported, std
   refreshEditActions();
   refreshFromModel();
   refreshSongListPane();
+  // THE SONG LIST IS PART OF OPENING AN N64 SOURCE (the user's report: "loading an N64 rom does not load
+  // the song list"). Every N64 adoption — the Open picker, an extracted set, an effect row, the headless
+  // check — lands on the Songs tab with its active row highlighted; the preview branch added to
+  // `previewPlaySong` is what makes a click on any row of that list audible.
+  if (songListPane_ != nullptr) onRailChanged(0);
   return true;
 }
 
