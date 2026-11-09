@@ -29,10 +29,22 @@
 //       law, and the refusal to invent a loop from an unusable window.
 //   [8] the ties: a gate longer than the model's longest note byte becomes a note plus a Tie chain (the model
 //       has no other way to hold a note; a dropped tie is a clipped note).
+//   [10] the N1c FULL SET-IMAGE import (the hole this section closes): the sequence-only mapper above was
+//       fully tested while `importN64Set` - the bank path, its degraded shape, its named refusals and the
+//       `InputBytes` driver route - had no fixture-free gate at all. The section builds synthetic `.m64` /
+//       `.aseq` streams, a synthetic `.ctl`/`.tbl` pair and a Zelda64 Audiobank/Audiotable in-test, then
+//       pins: the SM64 bank actually built (articulations, transcoded sample bytes, program mapping), the
+//       Zelda64 bank actually built AND the Zelda64 degraded shape as an exact named report line (never a
+//       refusal, never silence), the ordered full-set report line set (the contract in n64_import.h), every
+//       structural refusal by base::Code AND detail substring, the driver-route equivalence the GUI uses,
+//       and the deliberate breaks that make the program-mapping and hasBank pins falsifiable.
 //
 // Exit 0 pass / 1 fail (never 3: this target is fixture-free, a SKIP would be a vacuous pass - docs/04 §4.5).
 
 #include "akseq/codec/n64/n64_import.h"
+
+#include "akseq/driver/driver.h"
+#include "akseq/driver/registry.h"
 
 #include <algorithm>
 #include <array>
@@ -42,6 +54,7 @@
 #include <cstdio>
 #include <cstring>
 #include <initializer_list>
+#include <span>
 #include <string>
 #include <type_traits>
 #include <utility>
@@ -918,11 +931,1343 @@ void testRefusals() {
   }
 }
 
+// =================================================================================================
+// [10] N1c - THE FULL SET-IMAGE IMPORT (the N1c hole: the sequence-only mapper was gated, the full-set
+// path was not)
+// =================================================================================================
+//
+// WHAT THIS SECTION CATCHES IF IT WERE ABSENT (the header discipline of tests/nds_import.cpp:14-20):
+//   [10a] the SM64 full-set path: an import that never builds a bank (`hasBank == false`), a bank built but
+//         empty (no articulation / no transcoded sample byte), a program-use resolver that loses the
+//         channel's instrument (the program->articulation mapping), or an ordered full-set report that has
+//         drifted from n64_import.h's contract. Every count is pinned and printed.
+//   [10b] the Zelda64 full set, BOTH shapes: the real OotSoundfont transcode path builds a bank when the
+//         sequence names a resolvable use (articulation/sample pins), and a sequence that resolves NO use
+//         must degrade by NAME - `hasBank == false`, the exact named degraded report line and the exact
+//         `bankLabel` - never a refusal and never silence.
+//   [10c] the structural refusals: malformed envelope, no Sequence blob, an out-of-range sequence index, an
+//         ABI claim contradicting the descriptor shape, a corrupt AudioTables payload - each with its own
+//         base::Code AND a named detail, never just "failed".
+//   [10d] the driver route: the `InputBytes{kind = SetImage}` path the GUI uses (inputDriverById("n64")->
+//         read) must yield the same track/note/bank counts as the direct `importN64Set(set)`; both printed.
+//   [10e] the deliberate breaks: a dropped program mapping and a bank option that makes the bank refuse must
+//         fail/behave exactly as the pins say, with both numbers printed (a pin that cannot go red is not a
+//         check).
+//
+// The payload builders are copied BY PATTERN from the sibling synthetic gates (a self-contained test binary
+// cannot include another test's translation unit):
+//   * the MML stream writer and the opcode-by-mnemonic lookup: tests/n64_seq.cpp;
+//   * the `.ctl`/`.tbl` ALSeqFile pair and the VADPCM book/frames: tests/n64_bank.cpp;
+//   * the Audiobank soundfont (drum/SFX/instrument pointer lists, the sample header's big-endian
+//     codec/medium/size bits, the book's 8-byte zero tail, the 0x30-byte looping AdpcmLoop): tests/
+//     n64_soundfont.cpp;
+//   * the N64D descriptor payload and the N64S set envelope: tests/n64_set.cpp.
+
+void checkPinned(long long got, long long want, const std::string& what) {
+  if (got == want) {
+    ++gPassed;
+    std::printf("  PASS: %s (asserted %lld)\n", what.c_str(), want);
+    return;
+  }
+  ++gFailed;
+  std::printf("  FAIL: %s: asserted %lld got %lld\n", what.c_str(), want, got);
+}
+
+void checkSubstring(const std::string& haystack, const char* needle, const std::string& what) {
+  const bool found = haystack.find(needle) != std::string::npos;
+  ++(found ? gPassed : gFailed);
+  if (found) {
+    std::printf("  PASS: %s (names \"%s\")\n", what.c_str(), needle);
+    return;
+  }
+  std::printf("  FAIL: %s: the text does not name \"%s\" (got: %s)\n", what.c_str(), needle,
+              haystack.c_str());
+}
+
+// A full-set refusal: the exact base::Code plus every named detail substring, never just "failed".
+void checkSetRefused(const akseq::base::Result<N64Import>& result, Code expected,
+                     std::initializer_list<const char*> needles, const std::string& what) {
+  if (result.ok()) {
+    ++gFailed;
+    std::printf("  FAIL: %s: expected the named refusal %s, got a VALUE\n", what.c_str(),
+                akseq::base::codeName(expected));
+    return;
+  }
+  if (result.error.code == expected) {
+    ++gPassed;
+    std::printf("  PASS: %s (refused: %s)\n", what.c_str(), akseq::base::codeName(expected));
+  } else {
+    ++gFailed;
+    std::printf("  FAIL: %s: expected %s got %s (detail: %s)\n", what.c_str(),
+                akseq::base::codeName(expected), akseq::base::codeName(result.error.code),
+                result.error.detail.c_str());
+  }
+  for (const char* needle : needles) {
+    checkSubstring(result.error.detail, needle, what + " detail");
+  }
+}
+
+// ---- the byte builders ---------------------------------------------------------------------------
+
+// Big-endian fixed-width writer for the two game-format blob families (.ctl/.tbl and the Audiobank).
+struct WireBytes {
+  std::vector<std::uint8_t> bytes;
+  std::size_t mark() const { return bytes.size(); }
+  void u8(std::uint32_t value) { bytes.push_back(static_cast<std::uint8_t>(value & 0xFFu)); }
+  void s16(std::int32_t value) {
+    const std::uint16_t raw = static_cast<std::uint16_t>(static_cast<std::int16_t>(value));
+    u8(raw >> 8);
+    u8(raw);
+  }
+  void u16(std::uint32_t value) {
+    u8((value >> 8) & 0xFFu);
+    u8(value & 0xFFu);
+  }
+  void u32(std::uint32_t value) {
+    u8((value >> 24) & 0xFFu);
+    u8((value >> 16) & 0xFFu);
+    u8((value >> 8) & 0xFFu);
+    u8(value & 0xFFu);
+  }
+  void f32(double value) {
+    const float f = static_cast<float>(value);
+    std::uint32_t raw = 0;
+    static_assert(sizeof(raw) == sizeof(f), "32-bit float expected");
+    std::memcpy(&raw, &f, sizeof(raw));
+    u32(raw);
+  }
+  void align16() {
+    while (bytes.size() % 16u != 0u) bytes.push_back(0u);
+  }
+  void patchU32(std::size_t at, std::uint32_t value) {
+    bytes[at] = static_cast<std::uint8_t>((value >> 24) & 0xFFu);
+    bytes[at + 1] = static_cast<std::uint8_t>((value >> 16) & 0xFFu);
+    bytes[at + 2] = static_cast<std::uint8_t>((value >> 8) & 0xFFu);
+    bytes[at + 3] = static_cast<std::uint8_t>(value & 0xFFu);
+  }
+};
+
+// The MML stream writer: addresses and 16-bit operands are BIG-endian in the source format (tests/n64_seq.cpp
+// builds the same way); a `var` operand is the shared <0x80 / 0x80|hi,lo encoding both ABIs use for the
+// values this fixture needs.
+struct MmlStreamWriter {
+  std::vector<std::uint8_t> bytes;
+  std::uint32_t mark() const { return static_cast<std::uint32_t>(bytes.size()); }
+  void put(std::uint8_t value) { bytes.push_back(value); }
+  void put16(std::uint16_t value) {
+    bytes.push_back(static_cast<std::uint8_t>(value >> 8));
+    bytes.push_back(static_cast<std::uint8_t>(value & 0xFFu));
+  }
+  void var(std::uint16_t value) {
+    if (value < 0x80u) {
+      bytes.push_back(static_cast<std::uint8_t>(value));
+      return;
+    }
+    bytes.push_back(static_cast<std::uint8_t>(0x80u | (value >> 8)));
+    bytes.push_back(static_cast<std::uint8_t>(value & 0xFFu));
+  }
+  void patch16(std::size_t at, std::uint32_t value) {
+    bytes[at] = static_cast<std::uint8_t>((value >> 8) & 0xFFu);
+    bytes[at + 1] = static_cast<std::uint8_t>(value & 0xFFu);
+  }
+};
+
+const MmlAbi& abiTable(MmlAbiId id) { return *akseq::codec::n64::mmlAbi(id); }
+
+// The opcode byte whose row has this mnemonic in this context; a masked family resolves to its base byte (the
+// callers OR the inline pitch they want). Mirrors tests/n64_seq.cpp:157.
+std::uint8_t opcodeIn(const MmlAbi& table, std::uint8_t section, const char* mnemonic) {
+  const std::array<MmlOpRule, 256>& rows = section == kMmlSectionSequence ? table.sequenceRules
+                                           : section == kMmlSectionChannel ? table.channelRules
+                                                                           : table.layerRules;
+  for (std::size_t i = 0; i < rows.size(); ++i) {
+    const MmlOpRule& row = rows[i];
+    if ((row.sections & section) == 0) continue;
+    if (std::strcmp(row.mnemonic, mnemonic) != 0) continue;
+    if (row.inlineMask != 0 && (i & row.inlineMask) != 0) continue;
+    return static_cast<std::uint8_t>(i);
+  }
+  return 0;
+}
+
+// THE SM64 SET'S SEQUENCE: one channel, one layer, one note. `seq_settempo 120`, `seq_initchannels 0x3`,
+// `seq_startchannel 0`, then channel 0 selects instrument 0 (the synthetic bank's only instrument), starts
+// layer 0 and plays one `notedvg` pitch 60, delay 24, velocity 64, gate 128. Pitch 60 sits in the instrument's
+// 40..80 normal zone, so the use resolves to sample B (the looping one).
+std::vector<std::uint8_t> buildSm64SetSequence() {
+  const MmlAbi& table = abiTable(MmlAbiId::Sm64);
+  const std::uint8_t seq = kMmlSectionSequence;
+  const std::uint8_t chan = kMmlSectionChannel;
+  const std::uint8_t layer = kMmlSectionLayer;
+  MmlStreamWriter writer;
+  writer.put(opcodeIn(table, seq, "seq_settempo"));
+  writer.put(120);
+  writer.put(opcodeIn(table, seq, "seq_initchannels"));
+  writer.put16(0x0003);
+  const std::uint32_t startPatch = writer.mark();
+  writer.put(opcodeIn(table, seq, "seq_startchannel"));
+  writer.put16(0);
+  writer.put(opcodeIn(table, seq, "delay"));
+  writer.var(48);
+  writer.put(opcodeIn(table, seq, "end"));
+  const std::uint32_t channelStart = writer.mark();
+  writer.put(opcodeIn(table, chan, "chan_largenoteson"));
+  writer.put(opcodeIn(table, chan, "chan_setinstr"));
+  writer.put(0x00);  // instrument 0 (the synthetic bank's only real slot)
+  const std::uint32_t layerPatch = writer.mark();
+  writer.put(opcodeIn(table, chan, "chan_setlayer"));
+  writer.put16(0);
+  writer.put(opcodeIn(table, chan, "delay"));
+  writer.var(48);
+  writer.put(opcodeIn(table, chan, "end"));
+  const std::uint32_t layerStart = writer.mark();
+  writer.put(static_cast<std::uint8_t>(opcodeIn(table, layer, "layer_note0") | 60u));  // pitch 60
+  writer.var(24);       // delay
+  writer.put(64);       // velocity
+  writer.put(128);      // gate (128/256 of the delay => 12 sounding ticks)
+  writer.put(opcodeIn(table, layer, "end"));
+  writer.patch16(startPatch + 1, channelStart);
+  writer.patch16(layerPatch + 1, layerStart);
+  return writer.bytes;
+}
+
+// THE ZELDA64 SET'S SEQUENCE (a minimal but valid OoT `.aseq`): `runseq 0,0`, `tempo 120`, `initchan 0x3`,
+// `ldchan 0` -> channel 0, `delay1`, `end`; channel 0 `noshort`, `instr 0` (omitted when `selectInstrument`
+// is false, which is the DEGRADED case: a note before any instrument resolves to no program use),
+// `ldlayer 0`, `delay 24`, `end`; layer 0 one `notedvg` pitch 60, delay 12, velocity 64, gate 128 (6
+// sounding ticks), `end`.
+std::vector<std::uint8_t> buildOotSetSequence(bool selectInstrument = true) {
+  const MmlAbi& table = abiTable(MmlAbiId::Oot);
+  const std::uint8_t seq = kMmlSectionSequence;
+  const std::uint8_t chan = kMmlSectionChannel;
+  const std::uint8_t layer = kMmlSectionLayer;
+  MmlStreamWriter writer;
+  writer.put(opcodeIn(table, seq, "runseq"));
+  writer.put(0x00);
+  writer.put(0x00);
+  writer.put(opcodeIn(table, seq, "tempo"));
+  writer.put(120);
+  writer.put(opcodeIn(table, seq, "initchan"));
+  writer.put16(0x0003);
+  const std::uint32_t startPatch = writer.mark();
+  writer.put(opcodeIn(table, seq, "ldchan"));
+  writer.put16(0);
+  writer.put(opcodeIn(table, seq, "delay1"));
+  writer.put(opcodeIn(table, seq, "end"));
+  const std::uint32_t channelStart = writer.mark();
+  writer.put(opcodeIn(table, chan, "noshort"));
+  if (selectInstrument) {
+    writer.put(opcodeIn(table, chan, "instr"));
+    writer.put(0x00);  // instrument 0
+  }
+  const std::uint32_t layerPatch = writer.mark();
+  writer.put(opcodeIn(table, chan, "ldlayer"));
+  writer.put16(0);
+  writer.put(opcodeIn(table, chan, "delay"));
+  writer.var(24);
+  writer.put(opcodeIn(table, chan, "end"));
+  const std::uint32_t layerStart = writer.mark();
+  writer.put(static_cast<std::uint8_t>(opcodeIn(table, layer, "notedvg") | 60u));  // pitch 60
+  writer.var(12);   // delay
+  writer.put(64);   // velocity
+  writer.put(128);  // gate (128/256 of the delay => 6 sounding ticks)
+  writer.put(opcodeIn(table, layer, "end"));
+  writer.patch16(startPatch + 1, channelStart);
+  writer.patch16(layerPatch + 1, layerStart);
+  return writer.bytes;
+}
+
+// ---- the synthetic SM64 `.ctl` / `.tbl` pair (tests/n64_bank.cpp's one-bank fixture, copied by pattern) ----
+//
+// One bank: a key-split instrument (40..80 normal) over two 2-frame VADPCM samples (A one-shot, B looping),
+// one drum, one envelope block. All `.ctl` offsets inside the bank are relative to the bank's 0x10-byte
+// header (B = ctlEntry + 0x10); a sample's payload is at `tblEntryOffset + sampleAddr` (docs/165 §10.2/§10.3).
+
+void appendVadpcmFrame(WireBytes& out, std::uint8_t header, std::uint8_t seed) {
+  out.u8(header);
+  for (int i = 0; i < 8; ++i) {
+    const std::uint8_t high = static_cast<std::uint8_t>(((seed + i * 3) & 0x0Fu));
+    const std::uint8_t low = static_cast<std::uint8_t>(((seed * 5 + i * 7 + 1) & 0x0Fu));
+    out.u8((high << 4) | low);
+  }
+}
+
+void appendPredictorBook(WireBytes& out) {
+  out.u32(2);  // order
+  out.u32(1);  // npredictors
+  for (int i = 0; i < 16; ++i) out.s16(0);
+}
+
+void appendOneShotLoopRecord(WireBytes& out) {
+  out.u32(0);  // start
+  out.u32(32); // end: 32 playable samples
+  out.u32(0);  // count 0 => one-shot
+  out.u32(0);  // pad
+}
+
+void appendLoopingLoopRecord(WireBytes& out) {
+  out.u32(0);           // start
+  out.u32(32);          // end
+  out.u32(0xFFFFFFFFu);  // count -1 => looping
+  out.u32(0);           // pad
+  for (int i = 0; i < 16; ++i) out.s16(0);  // the 0x30-byte form: header + predictor state
+}
+
+struct Sm64BankFixture {
+  std::vector<std::uint8_t> ctl;
+  std::vector<std::uint8_t> tbl;
+};
+
+Sm64BankFixture makeSm64BankFixture() {
+  Sm64BankFixture fixture;
+  WireBytes data;  // the bank's control data from B
+  data.u32(0);     // B+0  drum pointer-table offset (patched below)
+  data.u32(0);     // B+4  instrument pointer table[0] (patched below)
+  data.align16();
+
+  // sample A: one-shot, payload at .tbl blob offset 0.
+  const std::uint32_t sampleStructA = static_cast<std::uint32_t>(data.mark());
+  data.u32(0);  // unused/loaded
+  data.u32(0);  // sampleAddr
+  const std::size_t loopWordA = data.mark();
+  data.u32(0);  // loop offset (patched)
+  const std::size_t bookWordA = data.mark();
+  data.u32(0);  // book offset (patched)
+  data.u32(18);  // two 9-byte VADPCM frames
+  data.align16();
+  const std::uint32_t bookA = static_cast<std::uint32_t>(data.mark());
+  appendPredictorBook(data);
+  data.align16();
+  const std::uint32_t loopA = static_cast<std::uint32_t>(data.mark());
+  appendOneShotLoopRecord(data);
+  data.align16();
+  data.patchU32(loopWordA, loopA);
+  data.patchU32(bookWordA, bookA);
+
+  // sample B: looping, payload at .tbl blob offset 32.
+  const std::uint32_t sampleStructB = static_cast<std::uint32_t>(data.mark());
+  data.u32(0);
+  data.u32(32);  // sampleAddr
+  const std::size_t loopWordB = data.mark();
+  data.u32(0);
+  const std::size_t bookWordB = data.mark();
+  data.u32(0);
+  data.u32(18);
+  data.align16();
+  const std::uint32_t bookB = static_cast<std::uint32_t>(data.mark());
+  appendPredictorBook(data);
+  data.align16();
+  const std::uint32_t loopB = static_cast<std::uint32_t>(data.mark());
+  appendLoopingLoopRecord(data);
+  data.align16();
+  data.patchU32(loopWordB, loopB);
+  data.patchU32(bookWordB, bookB);
+
+  // one envelope: {2,32700} {1,32700} {1000,16384} HANG (the 1000-tick decay saturates any PSX field, which
+  // the pinned transcoded envelope count/report then names).
+  const std::uint32_t envelopeOffset = static_cast<std::uint32_t>(data.mark());
+  data.s16(2);
+  data.s16(32700);
+  data.s16(1);
+  data.s16(32700);
+  data.s16(1000);
+  data.s16(16384);
+  data.s16(-1);
+  data.s16(0);
+  data.align16();
+
+  // the key-split instrument: low=A (one-shot), normal=B (loop), high=A.
+  const std::uint32_t instrumentOffset = static_cast<std::uint32_t>(data.mark());
+  data.u8(0);    // loaded
+  data.u8(40);   // normalRangeLo
+  data.u8(80);   // normalRangeHi
+  data.u8(200);  // releaseRate
+  data.u32(envelopeOffset);
+  for (const std::uint32_t sample : {sampleStructA, sampleStructB, sampleStructA}) {
+    data.u32(sample);
+    data.f32(1.0);  // tuning 1.0 => 32000 Hz source rate
+  }
+
+  // one drum (sample A, pan 64), then its pointer table.
+  const std::uint32_t drumOffset = static_cast<std::uint32_t>(data.mark());
+  data.u8(100);  // releaseRate
+  data.u8(64);   // pan
+  data.u8(0);    // loaded
+  data.u8(0);    // pad
+  data.u32(sampleStructA);
+  data.f32(1.0);
+  data.u32(envelopeOffset);
+  data.align16();
+  const std::uint32_t drumTableOffset = static_cast<std::uint32_t>(data.mark());
+  data.u32(drumOffset);
+  data.align16();
+  data.patchU32(0, drumTableOffset);
+  data.patchU32(4, instrumentOffset);
+
+  // assemble the .ctl: 4-byte ALSeqFile header + one 8-byte entry + pad to 16 + the bank header + data.
+  WireBytes ctl;
+  ctl.u16(1);   // .ctl magic
+  ctl.u16(1);   // one bank
+  ctl.u32(16);  // entry[0].offset (align16(4 + 8))
+  ctl.u32(16 + static_cast<std::uint32_t>(data.bytes.size()));  // entry[0].len
+  ctl.align16();
+  ctl.u32(1);             // numInstruments
+  ctl.u32(1);             // numDrums
+  ctl.u32(0);             // sharedSampleBankFlag
+  ctl.u32(0x19960214u);   // BCD date
+  ctl.bytes.insert(ctl.bytes.end(), data.bytes.begin(), data.bytes.end());
+  fixture.ctl = ctl.bytes;
+
+  // assemble the .tbl: 4-byte ALSeqFile header + one 8-byte entry + pad to 16 + sample A at 0, sample B at 32.
+  WireBytes tbl;
+  tbl.u16(2);   // .tbl magic
+  tbl.u16(1);   // one bank entry
+  tbl.u32(16);  // entry[0].offset
+  tbl.u32(50);  // entry[0].len: 18 bytes at 0, 18 bytes at 32
+  tbl.align16();
+  appendVadpcmFrame(tbl, 0x00, 1);
+  appendVadpcmFrame(tbl, 0x10, 2);
+  while (tbl.mark() < 16u + 32u) tbl.u8(0);
+  appendVadpcmFrame(tbl, 0x00, 3);
+  appendVadpcmFrame(tbl, 0x10, 4);
+  fixture.tbl = tbl.bytes;
+  return fixture;
+}
+
+// ---- the synthetic Zelda64 Audiobank / Audiotable (tests/n64_soundfont.cpp's fixture copied by pattern) ----
+//
+// One 0x1E0-byte soundfont file (docs/166 §7.2): 2 real instrument slots, 3 drum slots with slot 1 a NULL
+// pointer, 2 SFX records, 2 distinct 0x10-byte sample headers, one shared book (order 2, 1 predictor, 16
+// coefficients, the 8-byte zero tail the parser requires), one shared AdpcmLoop in its 0x30-byte looping form
+// (0x10 header + s16 state[16]), and two envelope lists. The sample header's codec/medium/size word is
+// big-endian and the medium picks the descriptor's sample-bank-id slot (0 => sampleBankIds[0]).
+
+constexpr std::size_t kSfDrumList = 0x40;
+constexpr std::size_t kSfSfxList = 0x50;
+constexpr std::size_t kSfInstr0 = 0x70;
+constexpr std::size_t kSfInstr1 = 0x90;
+constexpr std::size_t kSfDrum0 = 0xB0;
+constexpr std::size_t kSfDrum1 = 0xC0;
+constexpr std::size_t kSfSampleA = 0xD0;
+constexpr std::size_t kSfSampleB = 0xE0;
+constexpr std::size_t kSfLoop = 0x100;
+constexpr std::size_t kSfEnvelope0 = 0x150;
+constexpr std::size_t kSfEnvelope1 = 0x160;
+constexpr std::size_t kSfBook = 0x1B0;
+constexpr std::size_t kZeldaSoundfontBytes = 0x1E0;
+constexpr std::size_t kZeldaSampleBankBytes = 256;  // the Audiotable blob the two sample spans resolve against
+
+void putU16BE(std::vector<std::uint8_t>& bytes, std::size_t at, std::uint16_t value) {
+  bytes[at] = static_cast<std::uint8_t>(value >> 8);
+  bytes[at + 1] = static_cast<std::uint8_t>(value & 0xFFu);
+}
+
+void putU32BE(std::vector<std::uint8_t>& bytes, std::size_t at, std::uint32_t value) {
+  bytes[at] = static_cast<std::uint8_t>(value >> 24);
+  bytes[at + 1] = static_cast<std::uint8_t>(value >> 16);
+  bytes[at + 2] = static_cast<std::uint8_t>(value >> 8);
+  bytes[at + 3] = static_cast<std::uint8_t>(value & 0xFFu);
+}
+
+void putF32BE(std::vector<std::uint8_t>& bytes, std::size_t at, float value) {
+  std::uint32_t bits = 0;
+  std::memcpy(&bits, &value, sizeof(bits));
+  putU32BE(bytes, at, bits);
+}
+
+void putS16BE(std::vector<std::uint8_t>& bytes, std::size_t at, std::int16_t value) {
+  putU16BE(bytes, at, static_cast<std::uint16_t>(value));
+}
+
+std::vector<std::uint8_t> makeZeldaSoundfontBlob() {
+  std::vector<std::uint8_t> blob(kZeldaSoundfontBytes, 0);
+  // file header: u32 drum-pointer-list base, u32 SFX-list base, then the inline instrument pointer array at 8.
+  putU32BE(blob, 0, static_cast<std::uint32_t>(kSfDrumList));
+  putU32BE(blob, 4, static_cast<std::uint32_t>(kSfSfxList));
+  putU32BE(blob, 8, static_cast<std::uint32_t>(kSfInstr0));
+  putU32BE(blob, 12, static_cast<std::uint32_t>(kSfInstr1));
+
+  // drum pointer list: 3 slots (12 bytes) + 4 pad bytes to the 16-byte boundary; slot 1 is a NULL pointer.
+  putU32BE(blob, kSfDrumList + 0, static_cast<std::uint32_t>(kSfDrum0));
+  putU32BE(blob, kSfDrumList + 4, 0);
+  putU32BE(blob, kSfDrumList + 8, static_cast<std::uint32_t>(kSfDrum1));
+
+  // SFX list: 2 SoundEffect records = {u32 sample; f32 tuning}.
+  putU32BE(blob, kSfSfxList + 0, static_cast<std::uint32_t>(kSfSampleA));
+  putF32BE(blob, kSfSfxList + 4, 1.0F);
+  putU32BE(blob, kSfSfxList + 8, static_cast<std::uint32_t>(kSfSampleB));
+  putF32BE(blob, kSfSfxList + 12, 2.0F);
+
+  // instrument 0: normal 36..96, low=sampleB@1.5, normal=sampleA@1.0, high=none, envelope0, decay 0x11.
+  blob[kSfInstr0 + 0] = 0;
+  blob[kSfInstr0 + 1] = 36;
+  blob[kSfInstr0 + 2] = 96;
+  blob[kSfInstr0 + 3] = 0x11;
+  putU32BE(blob, kSfInstr0 + 4, static_cast<std::uint32_t>(kSfEnvelope0));
+  putU32BE(blob, kSfInstr0 + 8, static_cast<std::uint32_t>(kSfSampleB));
+  putF32BE(blob, kSfInstr0 + 12, 1.5F);
+  putU32BE(blob, kSfInstr0 + 16, static_cast<std::uint32_t>(kSfSampleA));
+  putF32BE(blob, kSfInstr0 + 20, 1.0F);
+  putU32BE(blob, kSfInstr0 + 24, 0);
+  putF32BE(blob, kSfInstr0 + 28, 0.0F);
+
+  // instrument 1: full range 0..127, normal=sampleA@1.0, default envelope, decay 0x22.
+  blob[kSfInstr1 + 0] = 0;
+  blob[kSfInstr1 + 1] = 0;
+  blob[kSfInstr1 + 2] = 127;
+  blob[kSfInstr1 + 3] = 0x22;
+  putU32BE(blob, kSfInstr1 + 4, 0);
+  putU32BE(blob, kSfInstr1 + 8, 0);
+  putF32BE(blob, kSfInstr1 + 12, 0.0F);
+  putU32BE(blob, kSfInstr1 + 16, static_cast<std::uint32_t>(kSfSampleA));
+  putF32BE(blob, kSfInstr1 + 20, 1.0F);
+  putU32BE(blob, kSfInstr1 + 24, 0);
+  putF32BE(blob, kSfInstr1 + 28, 0.0F);
+
+  // drum 0 (semitone 0): pan 100, decay 0x33, tuned sampleB@1.0, envelope1.
+  blob[kSfDrum0 + 0] = 0x33;
+  blob[kSfDrum0 + 1] = 100;
+  blob[kSfDrum0 + 2] = 0;
+  putU32BE(blob, kSfDrum0 + 4, static_cast<std::uint32_t>(kSfSampleB));
+  putF32BE(blob, kSfDrum0 + 8, 1.0F);
+  putU32BE(blob, kSfDrum0 + 12, static_cast<std::uint32_t>(kSfEnvelope1));
+
+  // drum 2 (semitone 2; slot 1 is null): pan 20, decay 0x44, no sample, default envelope.
+  blob[kSfDrum1 + 0] = 0x44;
+  blob[kSfDrum1 + 1] = 20;
+  blob[kSfDrum1 + 2] = 0;
+  putU32BE(blob, kSfDrum1 + 4, 0);
+  putF32BE(blob, kSfDrum1 + 8, 0.0F);
+  putU32BE(blob, kSfDrum1 + 12, 0);
+
+  // sample A: codec 0 (ADPCM), medium 0 (bank slot 0), size 0x12 = 2 frames of 9 bytes, at bank offset 0x10.
+  // sample B: codec 3 (SMALL_ADPCM), medium 1 (bank slot 1), size 0x0A = 2 frames of 5 bytes, at 0x40.
+  const auto putSample = [&blob](std::size_t at, int codec, int medium, std::uint32_t size,
+                                 std::uint32_t sampleAddr) {
+    const std::uint32_t bits = (static_cast<std::uint32_t>(codec) << 28) |
+                               (static_cast<std::uint32_t>(medium) << 26) | size;
+    putU32BE(blob, at, bits);
+    putU32BE(blob, at + 4, sampleAddr);
+    putU32BE(blob, at + 8, static_cast<std::uint32_t>(kSfLoop));
+    putU32BE(blob, at + 12, static_cast<std::uint32_t>(kSfBook));
+  };
+  putSample(kSfSampleA, 0, 0, 0x12, 0x10);
+  putSample(kSfSampleB, 3, 1, 0x0A, 0x40);
+
+  // the shared loop: start 0, end 32, count -1 (infinite), 32 total samples (one decoded frame pair), 16
+  // predictor-state samples. A 0..32 window is what the PSX loop solver can place on its 28-sample grid
+  // inside the rate band (the SM64 fixture's sample B has the same window), so the Zelda64 transcode can
+  // BUILD this bank instead of refusing the sample.
+  putU32BE(blob, kSfLoop + 0, 0);
+  putU32BE(blob, kSfLoop + 4, 32);
+  putU32BE(blob, kSfLoop + 8, 0xFFFF'FFFFu);
+  putU32BE(blob, kSfLoop + 12, 32);
+  for (std::size_t i = 0; i < 16; ++i) {
+    putS16BE(blob, kSfLoop + 0x10 + 2 * i, static_cast<std::int16_t>(100 - 7 * static_cast<int>(i)));
+  }
+
+  // envelope 0: (1,127), (10,64), hang; envelope 1: (2,100), restart.
+  putS16BE(blob, kSfEnvelope0 + 0, 1);
+  putS16BE(blob, kSfEnvelope0 + 2, 127);
+  putS16BE(blob, kSfEnvelope0 + 4, 10);
+  putS16BE(blob, kSfEnvelope0 + 6, 64);
+  putS16BE(blob, kSfEnvelope0 + 8, -1);
+  putS16BE(blob, kSfEnvelope0 + 10, 0);
+  putS16BE(blob, kSfEnvelope1 + 0, 2);
+  putS16BE(blob, kSfEnvelope1 + 2, 100);
+  putS16BE(blob, kSfEnvelope1 + 4, -3);
+  putS16BE(blob, kSfEnvelope1 + 6, 0);
+
+  // the shared book: order 2, 1 predictor, 16 coefficients, then the 8-byte zero tail (already zero).
+  putU32BE(blob, kSfBook + 0, 2);
+  putU32BE(blob, kSfBook + 4, 1);
+  const std::array<std::int16_t, 16> kBookCoefficients = {100, -50, 25, 12, -6, 3, -2, 1,
+                                                          7,   -7,  14, -14, 21, -21, 28, -28};
+  for (std::size_t i = 0; i < kBookCoefficients.size(); ++i) {
+    putS16BE(blob, kSfBook + 8 + 2 * i, kBookCoefficients[i]);
+  }
+  return blob;
+}
+
+// ---- the N64D descriptor payloads and the N64S set images -------------------------------------
+
+N64DescriptorEntry descriptorEntry(std::uint32_t romAddr, std::uint32_t size, std::int8_t medium,
+                                   std::int8_t cachePolicy, std::int16_t shortData1,
+                                   std::int16_t shortData2, std::int16_t shortData3) {
+  N64DescriptorEntry entry;
+  entry.romAddr = romAddr;
+  entry.size = size;
+  entry.medium = medium;
+  entry.cachePolicy = cachePolicy;
+  entry.shortData1 = shortData1;
+  entry.shortData2 = shortData2;
+  entry.shortData3 = shortData3;
+  return entry;
+}
+
+// The SM64 descriptor shape (n64_set.h's Sm64* kinds). The Sm64BankSets aux is the raw gBankSetsData: one
+// big-endian u16 record offset per sequence id (here 2), then {u8 count; u8 bankIds[count]} stored in REVERSE
+// JSON order (docs/165 §10.7). One sequence, one bank => aux = {00 02} + {01 00}.
+std::vector<N64DescriptorTable> sm64DescriptorTables(const std::vector<std::uint8_t>& sequence,
+                                                     const Sm64BankFixture& fixture) {
+  std::vector<N64DescriptorTable> tables;
+  N64DescriptorTable ctlTable;
+  ctlTable.kind = N64DescriptorKind::Sm64CtlTable;
+  ctlTable.entries.push_back(descriptorEntry(16, static_cast<std::uint32_t>(fixture.ctl.size() - 16), 0, 0,
+                                             0, 0, 0));
+  tables.push_back(std::move(ctlTable));
+  N64DescriptorTable tblTable;
+  tblTable.kind = N64DescriptorKind::Sm64TblTable;
+  tblTable.entries.push_back(
+      descriptorEntry(16, static_cast<std::uint32_t>(fixture.tbl.size() - 16), 0, 0, 0, 0, 0));
+  tables.push_back(std::move(tblTable));
+  N64DescriptorTable sequenceTable;
+  sequenceTable.kind = N64DescriptorKind::Sm64SequenceTable;
+  sequenceTable.entries.push_back(
+      descriptorEntry(0, static_cast<std::uint32_t>(sequence.size()), 0, 0, 0, 0, 0));
+  tables.push_back(std::move(sequenceTable));
+  N64DescriptorTable bankSets;
+  bankSets.kind = N64DescriptorKind::Sm64BankSets;
+  bankSets.aux = {0x00, 0x02, 0x01, 0x00};
+  tables.push_back(std::move(bankSets));
+  return tables;
+}
+
+// The Zelda64 descriptor shape: one soundfont row whose shortData fields carry the counts and the two
+// sample-bank ids (normal=0, dd=0), one sequence row, one sample-bank row reachable as id 0, and the flat
+// gSequenceFontTable aux (one u16 offset, then {count; ids}) naming font 0.
+std::vector<N64DescriptorTable> zeldaDescriptorTables(const std::vector<std::uint8_t>& sequence) {
+  std::vector<N64DescriptorTable> tables;
+  N64DescriptorTable soundfont;
+  soundfont.kind = N64DescriptorKind::SoundfontTable;
+  soundfont.entries.push_back(descriptorEntry(0, static_cast<std::uint32_t>(kZeldaSoundfontBytes), 2, 2,
+                                              0x0000, static_cast<std::int16_t>((2 << 8) | 3), 2));
+  tables.push_back(std::move(soundfont));
+  N64DescriptorTable sequenceTable;
+  sequenceTable.kind = N64DescriptorKind::SequenceTable;
+  sequenceTable.entries.push_back(
+      descriptorEntry(0, static_cast<std::uint32_t>(sequence.size()), 2, 2, 0, 0, 0));
+  tables.push_back(std::move(sequenceTable));
+  N64DescriptorTable sampleBank;
+  sampleBank.kind = N64DescriptorKind::SampleBankTable;
+  sampleBank.entries.push_back(
+      descriptorEntry(0, static_cast<std::uint32_t>(kZeldaSampleBankBytes), 2, 4, 0, 0, 0));
+  tables.push_back(std::move(sampleBank));
+  N64DescriptorTable fontList;
+  fontList.kind = N64DescriptorKind::SequenceFontList;
+  fontList.aux = {0x00, 0x02, 0x01, 0x00};
+  tables.push_back(std::move(fontList));
+  return tables;
+}
+
+N64SetInput makeSetInput(N64BlobKind kind, const char* name, const std::vector<std::uint8_t>& bytes) {
+  return N64SetInput{kind, name, std::span<const std::uint8_t>(bytes)};
+}
+
+template <class T>
+akseq::base::Result<T> failFrom(const akseq::base::Error& error) {
+  akseq::base::Result<T> result;
+  result.error = error;
+  return result;
+}
+
+// The SM64 full set: descriptor payload + one Sequence blob + the `.ctl` Soundfont + the `.tbl` SampleBank.
+// abiHint is left Unknown ON PURPOSE: the import must resolve the ABI from the descriptor tables' SM64 shape.
+akseq::base::Result<N64SetImage> buildSm64SyntheticSet() {
+  const Sm64BankFixture fixture = makeSm64BankFixture();
+  const std::vector<std::uint8_t> sequence = buildSm64SetSequence();
+  const auto payload = serializeAudioTables(sm64DescriptorTables(sequence, fixture), MmlAbiId::Unknown);
+  if (!payload.ok()) return failFrom<N64SetImage>(payload.error);
+  const N64SetInput inputs[] = {
+      makeSetInput(N64BlobKind::AudioTables, "tables", payload.value),
+      makeSetInput(N64BlobKind::Sequence, "sm64-seq", sequence),
+      makeSetInput(N64BlobKind::Soundfont, "sound_data.ctl", fixture.ctl),
+      makeSetInput(N64BlobKind::SampleBank, "sound_data.tbl", fixture.tbl),
+  };
+  return buildSetImage(std::span<const N64SetInput>(inputs), MmlAbiId::Unknown, "SM64 synthetic set",
+                       "constructed in-test by tests/n64_import.cpp");
+}
+
+// The Zelda64 full set: descriptor payload + one Sequence blob + the Audiobank Soundfont + the Audiotable
+// SampleBank. `abiHint` selects the set's own ABI claim (Oot for the real case; Unknown to exercise the
+// "Zelda64 shape but states neither Oot nor Mm" refusal). `selectInstrument` false builds the DEGRADED
+// sequence (a note before any instrument selection), whose bank path cannot resolve a program use.
+akseq::base::Result<N64SetImage> buildZeldaSyntheticSet(MmlAbiId abiHint, bool selectInstrument = true) {
+  const std::vector<std::uint8_t> sequence = buildOotSetSequence(selectInstrument);
+  const std::vector<std::uint8_t> soundfont = makeZeldaSoundfontBlob();
+  const std::vector<std::uint8_t> sampleBank(kZeldaSampleBankBytes, 0);
+  const auto payload = serializeAudioTables(zeldaDescriptorTables(sequence), abiHint);
+  if (!payload.ok()) return failFrom<N64SetImage>(payload.error);
+  const N64SetInput inputs[] = {
+      makeSetInput(N64BlobKind::AudioTables, "tables", payload.value),
+      makeSetInput(N64BlobKind::Sequence, "oot-seq", sequence),
+      makeSetInput(N64BlobKind::Soundfont, "Audiobank", soundfont),
+      makeSetInput(N64BlobKind::SampleBank, "Audiotable", sampleBank),
+  };
+  return buildSetImage(std::span<const N64SetInput>(inputs), abiHint, "OoT synthetic set",
+                       "constructed in-test by tests/n64_import.cpp");
+}
+
+// DECODE-PROBE a synthetic stream BEFORE an import uses it (the task's own rule: a fixture that the walker
+// refuses must fail here, naming the walker's error, not later as a confusing bank-path degradation).
+void probeMmlStream(const std::vector<std::uint8_t>& stream, MmlAbiId abi, int expectedCommands,
+                    int expectedNotes, const std::string& what) {
+  MmlDecodeOptions options;
+  options.length = static_cast<std::uint32_t>(stream.size());
+  MmlDecodeStats stats;
+  const auto decoded = decodeMmlSequence(stream, abi, options, &stats);
+  check(decoded.ok(), what + ": the synthetic stream decodes through decodeMmlSequence");
+  if (!decoded.ok()) {
+    std::printf("    decode error: %s: %s\n", akseq::base::codeName(decoded.error.code),
+                decoded.error.detail.c_str());
+    return;
+  }
+  checkPinned(stats.commands, expectedCommands, what + ": walker command count");
+  checkPinned(stats.notes, expectedNotes, what + ": walker note count");
+  checkPinned(stats.unknownCommands, 0, what + ": walker unknown command count");
+}
+
+// ---- [10c] the structural refusals -----------------------------------------------------------------
+void testSetRefusals() {
+  std::printf("[10c] set refusals: every structural fault keeps its own base::Code and a named detail\n");
+  const auto sm64Set = buildSm64SyntheticSet();
+  check(sm64Set.ok(), "refusals: the SM64 reference set builds");
+  if (!sm64Set.ok()) return;
+  const N64SetImage& set = sm64Set.value;
+
+  // 1. the set ENVELOPE: parseSetImage's refusal reaches the caller unchanged (the span overload).
+  checkSetRefused(importN64Set(std::span<const std::uint8_t>()), Code::TooSmall,
+                  {"envelope was refused", "shorter than the 20-byte header"},
+                  "refusals: an empty set-image span");
+  {
+    std::vector<std::uint8_t> badEnvelope = set.bytes;
+    badEnvelope[0] = 'X';
+    checkSetRefused(importN64Set(std::span<const std::uint8_t>(badEnvelope)), Code::BadSignature,
+                    {"envelope was refused", "N64S"}, "refusals: a corrupted set-image magic");
+  }
+
+  // 2. no Sequence blob. The envelope is VALID (the builder accepts a sequence-less image); the import must
+  // refuse NoSequence rather than import a set with nothing to import.
+  {
+    const Sm64BankFixture fixture = makeSm64BankFixture();
+    const std::vector<std::uint8_t> sequence = buildSm64SetSequence();
+    const auto payload = serializeAudioTables(sm64DescriptorTables(sequence, fixture), MmlAbiId::Unknown);
+    check(payload.ok(), "refusals: the no-sequence AudioTables payload serialises");
+    if (payload.ok()) {
+      const N64SetInput inputs[] = {makeSetInput(N64BlobKind::AudioTables, "tables", payload.value)};
+      const auto noSequence = buildSetImage(std::span<const N64SetInput>(inputs), MmlAbiId::Unknown,
+                                            "no-sequence set", "constructed in-test");
+      check(noSequence.ok(), "refusals: a set without a Sequence blob still builds (valid envelope)");
+      if (noSequence.ok()) {
+        checkSetRefused(importN64Set(noSequence.value), Code::NoSequence, {"no Sequence blob"},
+                        "refusals: a set with no Sequence blob");
+      }
+    }
+  }
+
+  // 3. sequenceIndex outside the set's Sequence blobs (never a silent first-blob fallback).
+  {
+    N64ImportOptions options;
+    options.sequenceIndex = 2;
+    checkSetRefused(importN64Set(set, options), Code::UnsupportedValue,
+                    {"sequence index 2", "outside the set's 1 Sequence blob(s)"},
+                    "refusals: sequenceIndex out of range");
+  }
+
+  // 4. options.abi contradicting the descriptor tables' shape.
+  {
+    N64ImportOptions options;
+    options.abi = MmlAbiId::Oot;
+    checkSetRefused(importN64Set(set, options), Code::UnsupportedValue,
+                    {"oot ABI", "SM64 (.ctl/.tbl) shape", "the claim and the tables must agree"},
+                    "refusals: an ABI claim contradicting the descriptor shape");
+  }
+
+  // 5. a corrupt AudioTables descriptor payload is the payload parser's named code, wrapped with the context
+  // (not flattened to "failed").
+  {
+    const std::vector<std::uint8_t> sequence = buildSm64SetSequence();
+    const std::vector<std::uint8_t> corruptTables = {1, 2, 3, 4};
+    const N64SetInput inputs[] = {
+        makeSetInput(N64BlobKind::AudioTables, "tables", corruptTables),
+        makeSetInput(N64BlobKind::Sequence, "sm64-seq", sequence),
+    };
+    const auto corruptSet = buildSetImage(std::span<const N64SetInput>(inputs), MmlAbiId::Unknown,
+                                          "corrupt-tables set", "constructed in-test");
+    check(corruptSet.ok(), "refusals: the corrupt-AudioTables set builds (the fault is in the blob)");
+    if (corruptSet.ok()) {
+      checkSetRefused(importN64Set(corruptSet.value), Code::TooSmall,
+                      {"AudioTables descriptor payload could not be parsed", "16-byte header"},
+                      "refusals: a corrupt AudioTables payload");
+    }
+  }
+
+  // 6. a Zelda64-shaped set that states neither Oot nor Mm: the shape cannot choose between two different
+  // opcode tables, so the ABI is refused by name (n64_import.h's ABI DETECTION rule 3).
+  {
+    const auto zeldaSet = buildZeldaSyntheticSet(MmlAbiId::Unknown);
+    check(zeldaSet.ok(), "refusals: the hint-less Zelda64 set builds");
+    if (zeldaSet.ok()) {
+      checkSetRefused(importN64Set(zeldaSet.value), Code::UnsupportedValue,
+                      {"Zelda64 shape", "refused rather than guessed", "N64ImportOptions::abi"},
+                      "refusals: a Zelda64-shaped set with no ABI claim");
+    }
+  }
+
+  // 7. a set that states no ABI at all (no hint, no descriptor payload): the fix is named.
+  {
+    const std::vector<std::uint8_t> sequence = buildSm64SetSequence();
+    const N64SetInput inputs[] = {makeSetInput(N64BlobKind::Sequence, "sm64-seq", sequence)};
+    const auto bareSet = buildSetImage(std::span<const N64SetInput>(inputs), MmlAbiId::Unknown,
+                                       "no-abi set", "constructed in-test");
+    check(bareSet.ok(), "refusals: the descriptor-less set builds");
+    if (bareSet.ok()) {
+      checkSetRefused(importN64Set(bareSet.value), Code::UnsupportedValue,
+                      {"states no ABI", "N64ImportOptions::abi"},
+                      "refusals: a set that states no ABI");
+    }
+  }
+
+  // 8. a set image with no bytes at all (the object path's own guard).
+  {
+    const N64SetImage empty;
+    checkSetRefused(importN64Set(empty), Code::TooSmall, {"carries no bytes"},
+                    "refusals: a set image with no bytes");
+  }
+}
+
+// ---- [10d] the driver route the GUI uses -----------------------------------------------------------
+void testSetDriverRoute() {
+  std::printf("[10d] the driver route: InputBytes{kind = SetImage} through inputDriverById(\"n64\")->read\n");
+  const auto built = buildSm64SyntheticSet();
+  check(built.ok(), "driver: the SM64 set builds");
+  if (!built.ok()) return;
+  const auto direct = importN64Set(built.value);
+  check(direct.ok(), "driver: the direct importN64Set(set) succeeds");
+  if (!direct.ok()) return;
+
+  akseq::driver::registerBuiltinDrivers();
+  const akseq::driver::InputDriver* driver = akseq::driver::inputDriverById("n64");
+  check(driver != nullptr, "driver: the n64 input driver is registered");
+  if (driver == nullptr) return;
+  check(driver->id() == "n64", "driver: its stable id is \"n64\"");
+  check(driver->kind() == akseq::driver::InputKind::SetImage,
+        "driver: it declares InputKind::SetImage");
+
+  akseq::driver::InputBytes input;
+  input.kind = akseq::driver::InputKind::SetImage;
+  input.image = std::span<const std::uint8_t>(built.value.bytes);
+  check(driver->canRead(input), "driver: canRead accepts the N64S envelope");
+  const auto read = driver->read(input, akseq::driver::ImportOptions{});
+  check(read.ok(), "driver: read returns the imported song");
+  if (!read.ok()) {
+    std::printf("    driver error: %s: %s\n", akseq::base::codeName(read.error.code),
+                read.error.detail.c_str());
+    return;
+  }
+  check(read.value.sourceDriverId == "n64", "driver: sourceDriverId is n64");
+
+  const long long directTracks = static_cast<long long>(direct.value.sequence.tracks.size());
+  const long long driverTracks = static_cast<long long>(read.value.sequence.tracks.size());
+  const long long directNotes = static_cast<long long>(direct.value.sequence.noteCount);
+  const long long driverNotes = static_cast<long long>(read.value.sequence.noteCount);
+  const long long directArts = static_cast<long long>(direct.value.bank.articulations.size());
+  const long long driverArts = static_cast<long long>(read.value.bank.articulations.size());
+  const long long directBytes = static_cast<long long>(direct.value.bank.samples.size());
+  const long long driverBytes = static_cast<long long>(read.value.bank.samples.size());
+  std::printf(
+      "  driver route counts: tracks %lld (direct %lld); notes %lld (direct %lld); articulations %lld "
+      "(direct %lld); sample bytes %lld (direct %lld)\n",
+      driverTracks, directTracks, driverNotes, directNotes, driverArts, directArts, driverBytes, directBytes);
+  checkPinned(driverTracks, directTracks, "driver: track count equals the direct import");
+  checkPinned(driverNotes, directNotes, "driver: note count equals the direct import");
+  checkPinned(driverArts, directArts, "driver: bank articulation count equals the direct import");
+  checkPinned(driverBytes, directBytes, "driver: bank sample-byte count equals the direct import");
+  // The equality must not be trivially 0 == 0: the reference import has a real model and a real bank.
+  checkPinned(directTracks, 1, "driver: the reference import has the pinned one track");
+  checkPinned(directNotes, 1, "driver: the reference import has the pinned one note");
+  checkPinned(directArts, 1, "driver: the reference import has the pinned one articulation");
+}
+
+// ---- [10e] the deliberate breaks that make the pins falsifiable ------------------------------------
+void testSetDeliberateBreaks() {
+  std::printf("[10e] deliberate breaks: the program-mapping and hasBank pins can go red\n");
+  const auto built = buildSm64SyntheticSet();
+  check(built.ok(), "breaks: the SM64 set builds");
+  if (!built.ok()) return;
+  const auto good = importN64Set(built.value);
+  check(good.ok(), "breaks: the reference import succeeds");
+  if (!good.ok()) return;
+
+  // (1) THE PROGRAM MAPPING. A dropped program mapping would leave articulation 0 owning no source use
+  // (programArtIds[0] == -1, the N3-era sequence-only shape); the full-set import maps source use 0 ->
+  // model program 0. Both numbers are printed, so the pin is falsifiable by name.
+  const int mapped = good.value.programArtIds.empty() ? -1 : good.value.programArtIds[0];
+  const int dropped = -1;
+  std::printf("  deliberate break: program mapping programArtIds[0] = %d (a dropped mapping would be %d)\n",
+              mapped, dropped);
+  if (mapped == dropped) {
+    ++gFailed;
+    std::printf("  FAIL: breaks: DELIBERATE BREAK - the program mapping is missing: programArtIds[0] is %d "
+                "(a dropped mapping), the pinned mapping is 0\n",
+                mapped);
+  } else {
+    ++gPassed;
+    std::printf("  PASS: breaks: DELIBERATE BREAK - a dropped program mapping would leave "
+                "programArtIds[0] = %d; the pin is %d\n",
+                dropped, mapped);
+  }
+
+  // (2) A BANK-PATH FAULT must DEGRADE the same set (a value with hasBank == false and a named reason line),
+  // never refuse the sequence half and never silently keep a half-built bank. Both counts are printed.
+  N64ImportOptions refusing;
+  refusing.bank.maxArticulations = 0;
+  const auto degraded = importN64Set(built.value, refusing);
+  check(degraded.ok(),
+        "breaks: a refusing bank option still returns a VALUE (a bank-path fault is not a refusal)");
+  if (!degraded.ok()) return;
+  std::printf("  deliberate break: hasBank %d vs pinned %d; articulations %lld vs pinned %lld\n",
+              static_cast<int>(degraded.value.hasBank), static_cast<int>(good.value.hasBank),
+              static_cast<long long>(degraded.value.bank.articulations.size()),
+              static_cast<long long>(good.value.bank.articulations.size()));
+  check(!degraded.value.hasBank, "breaks: the refusing bank option degrades hasBank to false");
+  checkPinned(static_cast<long long>(degraded.value.bank.articulations.size()), 0,
+              "breaks: the degraded import carries no articulation");
+  checkPinned(static_cast<long long>(good.value.bank.articulations.size()), 1,
+              "breaks: the pinned import carries one articulation");
+  bool named = false;
+  for (const std::string& line : degraded.value.stats.diagnostics) {
+    if (line.find("maxArticulations is zero") != std::string::npos) named = true;
+  }
+  check(named, "breaks: the degraded report names the refusing option (never silent)");
+  checkSubstring(degraded.value.bankLabel, "EMPTY", "breaks: the degraded bankLabel says the bank is empty");
+}
+
+// ---- [10a] the SM64 full set: the bank is really built, and the ordered report is the contract -------
+std::vector<std::string> sm64FullSetReport() {
+  return {
+      "set: SM64 synthetic set; 4 blob(s): AudioTables x1, Sequence x1, Soundfont x1, SampleBank x1, "
+      "SfxTable x0, EngineTable x0",
+      "abi: sm64 (from the descriptor tables' SM64 shape)",
+      "sequence: blob 0 'sm64-seq' (25 byte(s))",
+      "decode: 12 command(s), 1 note(s), 0 call expansion(s), 0 loop pass(es), 0 jump(s), 0 unknown "
+      "command(s), 0 truncated read(s), 0 depth refusal(s)",
+      "bank: SM64 .ctl/.tbl: 1 ALSeqFile bank record(s) parsed",
+      "bank: program uses: 1 unique use(s) (0 deduped, 0 unresolved operand(s)); gBankSetsData bank set [0]",
+      "bank: transcode: 1 of 1 program use(s) resolved to 1 articulation(s) from 1 transcoded sample "
+      "payload(s) (18 source -> 16 PSX-ADPCM bytes); ARAM fits the ARAM window; worst SNR 19 dB; worst loop "
+      "31 cent",
+      "bank: sm64 banks: 1 bank, 1 instrument slot(s) (1 used), 1 drum slot(s), 2 distinct sample record(s), "
+      "1 envelope block(s)",
+      "bank: .tbl: 1 distinct sample-bank blob(s) shared by 1 bank(s)",
+      "bank: bank model: sm64 .ctl/.tbl (1 bank(s), 1 used by the song)",
+      "bank: uses: 1 of 1 resolved (banks 1); kinds sample 0, key-split 1, drum 0, synthetic-wave 0",
+      "bank: samples: 1 distinct payload(s), 1 looped; 18 source bytes -> 16 encoded bytes",
+      "bank: encoder: worst SNR 18.563260 dB; worst tuning residual 31 cents (folded into fineTuneCents)",
+      "bank: envelopes: 1 row(s) converted by measured time (1 hang-sustain, 1 saturated)",
+      "bank: tuning: statement of convention \u2014 source pitch unit 39 maps to model key 60 (docs/165 "
+      "\u00a77.1: the unit's absolute pitch is a property of the sample set, not the format)",
+      "bank: ARAM: 16 + base 8192 = 8208 of 524288 bytes: fits",
+      "tracks: Flatten maps each (channel, layer) with notes to its own model track: 1 track(s) from 1 "
+      "channel(s)",
+      "tempo: 1 0xE8 period event(s) from the source's BPM map (operand = round(BPM * 214.998204), the FF7 "
+      "driver's own divisor; both grids are 48 ticks/beat, so no rescale)",
+      "velocity: 1 source velocity field(s) baked into 0xA8 Expression (round(127 * (v/127)^2) at each note, "
+      "emitted on change; the canonical model has no per-note velocity - P1/G1) - 1 0xA8 event(s) emitted",
+      "engine IO: 1 sequence IO/message command(s) dropped; they trigger engine-side sound and are not a "
+      "music lane (G11)",
+      "program: 1 channel(s) select an instrument/soundfont; the bank is built and the program uses are "
+      "resolved, but the 0xA1 program-change bake into the tracks is the playback increment (N3)",
+  };
+}
+
+void testSetSm64FullSet() {
+  std::printf("[10a] SM64 full set: a real transcoded bank, the program mapping, the ordered report\n");
+  const std::vector<std::uint8_t> stream = buildSm64SetSequence();
+  probeMmlStream(stream, MmlAbiId::Sm64, 12, 1, "sm64-set");
+  const auto built = buildSm64SyntheticSet();
+  check(built.ok(), "sm64-set: the set image builds");
+  if (!built.ok()) return;
+
+  const auto imported = importN64Set(built.value);
+  check(imported.ok(), "sm64-set: importN64Set(set) succeeds");
+  if (!imported.ok()) {
+    std::printf("    import error: %s: %s\n", akseq::base::codeName(imported.error.code),
+                imported.error.detail.c_str());
+    return;
+  }
+  const N64Import& result = imported.value;
+
+  // ---- the canonical model half ----
+  check(result.sequence.driver == SourceDriver::Akao, "sm64-set: sequence.driver == Akao");
+  checkPinned(result.sequence.ppqn, 48, "sm64-set: ppqn");
+  checkPinned(static_cast<long long>(result.sequence.tracks.size()), 1, "sm64-set: model track count");
+  checkPinned(static_cast<long long>(result.sequence.trackBits), 1, "sm64-set: trackBits");
+  checkPinned(static_cast<long long>(result.sequence.noteCount), 1, "sm64-set: sequence.noteCount");
+  checkPinned(result.sequence.reverbType, 0, "sm64-set: no send stated => header stays dry");
+  check(result.versionText == "N64 MML (sm64 ABI)", "sm64-set: versionText names the ABI");
+  check(result.gameName == "SM64 synthetic set", "sm64-set: gameName is the set's own source name");
+  check(result.abi == MmlAbiId::Sm64, "sm64-set: result.abi records the resolved ABI");
+  checkPinned(result.stats.sourceChannels, 1, "sm64-set: sourceChannels");
+  checkPinned(result.stats.sourceLayers, 1, "sm64-set: sourceLayers");
+  checkPinned(result.stats.sourceCommands, 12, "sm64-set: sourceCommands");
+  checkPinned(result.stats.keptTracks, 1, "sm64-set: keptTracks");
+  checkPinned(result.stats.notes, 1, "sm64-set: model notes");
+  checkPinned(result.stats.emittedEvents, 4, "sm64-set: emitted events (tempo + expression + note + End)");
+  checkPinned(result.stats.tempoEvents, 1, "sm64-set: tempo events");
+  checkPinned(result.stats.velocityBakedNotes, 1, "sm64-set: source velocity fields");
+  checkPinned(result.stats.expressionEvents, 1, "sm64-set: baked Expression events");
+  checkPinned(result.stats.programSites, 1, "sm64-set: program selection sites");
+  checkPinned(result.stats.engineEvents, 1, "sm64-set: engine IO (seq_initchannels) counted");
+  checkPinned(result.stats.droppedEvents, 1, "sm64-set: droppedEvents totals the engine-IO class");
+  checkPinned(result.stats.loops, 0, "sm64-set: no caller loop => no loop pair");
+  checkPinned(result.stats.decode.commands, 12, "sm64-set: walker command census");
+  checkPinned(result.stats.decode.notes, 1, "sm64-set: walker note census");
+  checkPinned(result.stats.decode.unknownCommands, 0, "sm64-set: walker unknown commands");
+
+  const Track& track = result.sequence.tracks[0];
+  checkNoteSpans(track, {{0, 60, 12}}, "sm64-set: the note (gate 128/256 of delay 24 -> 12 ticks)");
+  {
+    const auto tempo = eventsWithOpcode(track, 0xE8);
+    checkPinned(static_cast<long long>(tempo.size()), 1, "sm64-set: one 0xE8 event");
+    if (!tempo.empty()) {
+      checkPinned(tempo[0]->operand, 25800, "sm64-set: 120 BPM -> 0xE8 operand 25800");
+    }
+    const auto expression = eventsWithOpcode(track, 0xA8);
+    checkPinned(static_cast<long long>(expression.size()), 1, "sm64-set: one baked 0xA8 event");
+    if (!expression.empty()) {
+      checkPinned(expression[0]->operand, 32, "sm64-set: velocity 64 -> Expression 32");
+    }
+    checkPinned(static_cast<long long>(track.events.back().opcode), 0xA0, "sm64-set: the track ends on 0xA0");
+    checkPinned(track.events.back().tick, 25, "sm64-set: End one tick after the layer's 24-tick end");
+  }
+
+  // ---- the BANK half: the transcode actually happened ----
+  check(result.hasBank, "sm64-set: hasBank == true (the SM64 bank path is built)");
+  check(result.stats.bankBuildAttempted, "sm64-set: the bank phase ran");
+  check(result.stats.bankBuilt, "sm64-set: stats.bankBuilt agrees with hasBank");
+  checkPinned(result.stats.bankRecords, 1, "sm64-set: .ctl bank records parsed");
+  checkPinned(result.stats.bankUses, 1, "sm64-set: unique program uses the sequence needs");
+  checkPinned(result.stats.bankUsesResolved, 1, "sm64-set: resolved program uses");
+  checkPinned(result.stats.bankUsesUnresolved, 0, "sm64-set: unresolved program uses");
+  checkPinned(result.stats.bankArticulations, 1, "sm64-set: transcoded articulations");
+  checkPinned(static_cast<long long>(result.bank.articulations.size()), 1,
+              "sm64-set: the bank carries one articulation");
+  checkPinned(result.stats.bankSamples, 1, "sm64-set: distinct transcoded sample payloads");
+  checkPinned(result.stats.bankSourceSampleBytes, 18, "sm64-set: source VADPCM bytes (2 x 9-byte frames)");
+  checkPinned(result.stats.bankLoopedSamples, 1, "sm64-set: the looping sample stayed looped");
+  checkPinned(result.stats.bankEnvelopeSaturated, 1, "sm64-set: the 1000-tick decay saturated the PSX field");
+  check(result.stats.bankFitsAram, "sm64-set: the synthetic bank fits the default ARAM window");
+  check(result.stats.bankEncodedSampleBytes > 0, "sm64-set: PSX-ADPCM bytes were encoded");
+  checkPinned(result.stats.bankEncodedSampleBytes, 16,
+              "sm64-set: encoded PSX-ADPCM bytes (one 16-byte block)");
+  checkPinned(static_cast<long long>(result.bank.samples.size()),
+              result.stats.bankEncodedSampleBytes,
+              "sm64-set: the uploaded sample section is exactly the encoded bytes");
+  check(result.bank.samples.size() % 16u == 0u, "sm64-set: the sample section is whole PSX blocks");
+  checkPinned(result.stats.bankWorstLoopCents, 31, "sm64-set: worst loop/tuning residual (cents)");
+  std::printf("  asserted: sm64 worst SNR %.6f dB (got %.6f dB)\n", 18.563260,
+              result.stats.bankWorstSnrDb);
+  checkNear(result.stats.bankWorstSnrDb, 18.563260, 5e-7, "sm64-set: worst PSX round-trip SNR (dB)");
+  // The built-bank `bankLabel` is NOT asserted here: importN64Set assigns `phase.label` only in its
+  // `!hasBank` branch (n64_import.cpp), so a built bank currently returns an empty label and the built
+  // bank's identity reaches the caller only through the ordered `bank:` report lines pinned below. Reported
+  // as a finding with this round's result; the label contract is pinned for the DEGRADED path in [10b].
+
+  // ---- THE PROGRAM-CHANGE MAPPING: source use -> model program -> articulation ----
+  checkPinned(static_cast<long long>(result.samples.size()), 1,
+              "sm64-set: one transcoded-sample row per program use");
+  if (!result.samples.empty()) {
+    checkPinned(result.samples[0].soundfont, 0, "sm64-set: the use resolved to bank 0");
+    checkPinned(result.samples[0].program, 0, "sm64-set: the source instrument operand");
+    checkPinned(result.samples[0].key, 60, "sm64-set: the real note key the use carried");
+    checkPinned(result.samples[0].modelProgram, 0, "sm64-set: the use became model program 0");
+    checkPinned(result.samples[0].sourceKind, 2,
+                "sm64-set: the use is the key-split instrument's normal zone");
+    checkPinned(result.samples[0].sourceBytes, 18, "sm64-set: the use's source payload bytes");
+    checkPinned(static_cast<long long>(result.samples[0].encodedBytes), 16,
+                "sm64-set: the use's encoded PSX-ADPCM bytes");
+    check(result.samples[0].looped, "sm64-set: the use reached the looping sample");
+  }
+  checkPinned(static_cast<long long>(result.programArtIds.size()),
+              static_cast<long long>(result.bank.articulations.size()),
+              "sm64-set: programArtIds is parallel to the articulations");
+  if (!result.programArtIds.empty()) {
+    checkPinned(result.programArtIds[0], 0, "sm64-set: articulation 0 owns source use 0");
+  }
+  checkPinned(static_cast<long long>(result.bank.programMap.size()), 128,
+              "sm64-set: the bank's program map covers every program byte");
+  if (!result.bank.programMap.empty()) {
+    checkPinned(result.bank.programMap[0], 0, "sm64-set: program 0 selects articulation 0");
+  }
+
+  // The ordered full-set report set: a missing/renamed/reordered line fails here by index.
+  checkReport(result.stats.diagnostics, sm64FullSetReport(), "sm64-set");
+}
+
+// ---- [10b] the Zelda64 full set -------------------------------------------------------------------
+//
+// TWO shapes, both required by the "degraded by name" contract:
+//   * BUILT: the sequence names an instrument use the synthetic soundfont resolves, so the real Zelda64
+//     transcode (parseZelda64BankSet -> collectZelda64ProgramUses -> buildN64Bank) builds a bank. Pinning
+//     the articulation/sample counts here is what keeps the Zelda bank path from silently regressing to
+//     "always empty".
+//   * DEGRADED BY NAME: the same set with a sequence that selects NO instrument (a note before any
+//     instrument). The bank build is then a VALUE with `hasBank == false` and an EXACT named line - never
+//     a refusal and never silence. That is the N1c contract; it is pinned here so the degraded path keeps
+//     a gate of its own.
+const char* zeldaDegradedNoUsesLine() {
+  return "bank: EMPTY (degraded: the Zelda64 bank build refused - the builder returned an empty bank (no "
+         "program use resolved to a decodable sample); the sequence's canonical model is complete and imported "
+         "- N2b)";
+}
+
+std::vector<std::string> zeldaBuiltReport() {
+  return {
+      "set: OoT synthetic set; 4 blob(s): AudioTables x1, Sequence x1, Soundfont x1, SampleBank x1, "
+      "SfxTable x0, EngineTable x0",
+      "abi: oot (from the set image's hint)",
+      "sequence: blob 0 'oot-seq' (27 byte(s))",
+      "decode: 13 command(s), 1 note(s), 0 call expansion(s), 0 loop pass(es), 0 jump(s), 0 unknown "
+      "command(s), 0 truncated read(s), 0 depth refusal(s)",
+      "bank: Zelda64 set: 1 soundfont(s) referenced by the sequence's font list; 1 parsed (2 instrument(s), "
+      "2 drum(s)); 2 sample payload span(s) resolved, 0 refused; 256 sample-bank byte(s)",
+      "bank: program uses: 1 unique use(s) (0 deduped, 0 unresolved operand(s)); sequence font list [0]",
+      "bank: transcode: 1 of 1 program use(s) resolved to 1 articulation(s) from 1 transcoded sample "
+      "payload(s) (18 source -> 16 PSX-ADPCM bytes); ARAM fits the ARAM window; worst SNR 100 dB; worst loop "
+      "31 cent",
+      "bank: zelda64 banks: 1 soundfont row(s) (1 real); sequence 0 font list [0] (reverse operand law)",
+      "bank: soundfont records: 2 instrument slot(s)/2 real, 3 drum slot(s)/2 real, 2 sample header(s), 2 font "
+      "SFX entr(ies)",
+      "bank: sample payloads: 2 resolved/2, 28 bytes, 4 VADPCM frame(s), 64 decoded sample(s), 0 ragged "
+      "tail(s)",
+      "bank: envelopes: 2 EnvelopePoint list(s) parsed, 2 record(s) use the engine default envelope (decomp "
+      "data.c:548-553 [V])",
+      "bank: bank model: zelda64 AudioTables/Audiobank/Audiotable (1 font row(s), 1 used by the song)",
+      "bank: font list: sequence 0 [0] reverse operand law (docs/166 \u00a77.4)",
+      "bank: uses: 1 of 1 resolved; kinds sample 0, key-split 1, drum 0, font-SFX 0, synthetic-wave 0",
+      "bank: samples: 1 distinct payload(s), 1 looped; 18 source bytes -> 16 encoded bytes",
+      "bank: encoder: worst SNR 100.000000 dB; worst loop/tuning residual 31 cents (folded into "
+      "fineTuneCents)",
+      "bank: envelopes: 1 row(s) converted by measured time (1 hang-sustain, 0 saturated); segment times use "
+      "the 240 Hz envelope-delay unit derived in n64_bank.cpp",
+      "bank: release: 1 distinct adsrDecayIndex row(s) [? docs/166 does not state the rate table; applied the "
+      "decomp's own law (heap.c:25-56): t = level * scaleInv/60 s]",
+      "bank: decay-index 17: 1 use row(s)",
+      "bank: tuning: source pitch unit 39 maps to model key 60 (decomp data.c gPitchFrequencies[39]=1.0 x the "
+      "32000 Hz resample rate; docs/166 does not state the table, docs/167 F13)",
+      "bank: ARAM: 16 + base 8192 = 8208 of 524288 bytes: fits",
+      "tracks: Flatten maps each (channel, layer) with notes to its own model track: 1 track(s) from 1 "
+      "channel(s)",
+      "tempo: 1 0xE8 period event(s) from the source's BPM map (operand = round(BPM * 214.998204), the FF7 "
+      "driver's own divisor; both grids are 48 ticks/beat, so no rescale)",
+      "velocity: 1 source velocity field(s) baked into 0xA8 Expression (round(127 * (v/127)^2) at each note, "
+      "emitted on change; the canonical model has no per-note velocity - P1/G1) - 1 0xA8 event(s) emitted",
+      "engine IO: 2 sequence IO/message command(s) dropped; they trigger engine-side sound and are not a "
+      "music lane (G11)",
+      "program: 1 channel(s) select an instrument/soundfont; the bank is built and the program uses are "
+      "resolved, but the 0xA1 program-change bake into the tracks is the playback increment (N3)",
+  };
+}
+
+std::vector<std::string> zeldaDegradedNoUsesReport() {
+  return {
+      "set: OoT synthetic set; 4 blob(s): AudioTables x1, Sequence x1, Soundfont x1, SampleBank x1, "
+      "SfxTable x0, EngineTable x0",
+      "abi: oot (from the set image's hint)",
+      "sequence: blob 0 'oot-seq' (25 byte(s))",
+      "decode: 12 command(s), 1 note(s), 0 call expansion(s), 0 loop pass(es), 0 jump(s), 0 unknown "
+      "command(s), 0 truncated read(s), 0 depth refusal(s)",
+      "bank: Zelda64 set: 1 soundfont(s) referenced by the sequence's font list; 1 parsed (2 instrument(s), "
+      "2 drum(s)); 2 sample payload span(s) resolved, 0 refused; 256 sample-bank byte(s)",
+      "bank: program uses: 0 unique use(s) (0 deduped, 1 unresolved operand(s)); sequence font list [0]",
+      "bank: note at track 0 sounds before any instrument was selected",
+      zeldaDegradedNoUsesLine(),
+      "bank: no (instrument, key) uses were requested; the bank is empty",
+      "tracks: Flatten maps each (channel, layer) with notes to its own model track: 1 track(s) from 1 "
+      "channel(s)",
+      "tempo: 1 0xE8 period event(s) from the source's BPM map (operand = round(BPM * 214.998204), the FF7 "
+      "driver's own divisor; both grids are 48 ticks/beat, so no rescale)",
+      "velocity: 1 source velocity field(s) baked into 0xA8 Expression (round(127 * (v/127)^2) at each note, "
+      "emitted on change; the canonical model has no per-note velocity - P1/G1) - 1 0xA8 event(s) emitted",
+      "engine IO: 2 sequence IO/message command(s) dropped; they trigger engine-side sound and are not a "
+      "music lane (G11)",
+  };
+}
+
+void testSetZeldaBuilt() {
+  std::printf("[10b] Zelda64 full set: the real OotSoundfont transcode BUILD (not a degraded line)\n");
+  const std::vector<std::uint8_t> stream = buildOotSetSequence();
+  probeMmlStream(stream, MmlAbiId::Oot, 13, 1, "oot-set");
+  const auto built = buildZeldaSyntheticSet(MmlAbiId::Oot);
+  check(built.ok(), "oot-set: the set image builds");
+  if (!built.ok()) return;
+
+  const auto imported = importN64Set(built.value);
+  check(imported.ok(), "oot-set: importN64Set(set) succeeds");
+  if (!imported.ok()) {
+    std::printf("    import error: %s: %s\n", akseq::base::codeName(imported.error.code),
+                imported.error.detail.c_str());
+    return;
+  }
+  const N64Import& result = imported.value;
+
+  // ---- the model ----
+  check(result.sequence.driver == SourceDriver::Akao, "oot-set: sequence.driver == Akao");
+  checkPinned(static_cast<long long>(result.sequence.tracks.size()), 1, "oot-set: model track count");
+  checkPinned(static_cast<long long>(result.sequence.noteCount), 1, "oot-set: model note count");
+  checkPinned(result.stats.notes, 1, "oot-set: notes written to the model");
+  checkPinned(result.stats.keptTracks, 1, "oot-set: keptTracks");
+  checkPinned(result.stats.sourceChannels, 1, "oot-set: sourceChannels");
+  checkPinned(result.stats.sourceLayers, 1, "oot-set: sourceLayers");
+  checkPinned(result.stats.sourceCommands, 13, "oot-set: sourceCommands");
+  checkPinned(result.stats.tempoEvents, 1, "oot-set: tempo events");
+  checkPinned(result.stats.velocityBakedNotes, 1, "oot-set: source velocity fields");
+  checkPinned(result.stats.expressionEvents, 1, "oot-set: baked Expression events");
+  checkPinned(result.stats.programSites, 1, "oot-set: program selection sites");
+  checkPinned(result.stats.engineEvents, 2, "oot-set: engine IO (runseq + initchan) counted");
+  checkPinned(result.stats.droppedEvents, 2, "oot-set: droppedEvents totals the engine-IO class");
+  checkPinned(result.stats.decode.commands, 13, "oot-set: walker command census");
+  checkPinned(result.stats.decode.notes, 1, "oot-set: walker note census");
+  checkPinned(result.stats.decode.unknownCommands, 0, "oot-set: walker unknown commands");
+  check(result.versionText == "N64 MML (oot ABI)", "oot-set: versionText names the ABI");
+  check(result.gameName == "OoT synthetic set", "oot-set: gameName is the set's own source name");
+  check(result.abi == MmlAbiId::Oot, "oot-set: result.abi records the resolved ABI");
+  checkPinned(result.sequence.reverbType, 0, "oot-set: no send stated => header stays dry");
+  const Track& track = result.sequence.tracks[0];
+  checkNoteSpans(track, {{0, 60, 6}}, "oot-set: the note (gate 128/256 of delay 12 -> 6 ticks)");
+  checkPinned(static_cast<long long>(track.events.back().opcode), 0xA0, "oot-set: the track ends on 0xA0");
+  checkPinned(track.events.back().tick, 13, "oot-set: End one tick after the layer's 12-tick end");
+  {
+    const auto tempo = eventsWithOpcode(track, 0xE8);
+    checkPinned(static_cast<long long>(tempo.size()), 1, "oot-set: one 0xE8 event");
+    if (!tempo.empty()) checkPinned(tempo[0]->operand, 25800, "oot-set: 120 BPM -> 0xE8 operand 25800");
+    const auto expression = eventsWithOpcode(track, 0xA8);
+    checkPinned(static_cast<long long>(expression.size()), 1, "oot-set: one baked 0xA8 event");
+    if (!expression.empty()) checkPinned(expression[0]->operand, 32, "oot-set: velocity 64 -> Expression 32");
+  }
+
+  // ---- the BANK: the Zelda64 path really transcoded ----
+  check(result.hasBank, "oot-set: hasBank == true (the Zelda64 bank path built)");
+  check(result.stats.bankBuildAttempted, "oot-set: the Zelda64 bank phase ran");
+  check(result.stats.bankBuilt, "oot-set: stats.bankBuilt agrees with hasBank");
+  checkPinned(result.stats.bankRecords, 1, "oot-set: parsed soundfonts");
+  checkPinned(result.stats.zeldaFonts, 1, "oot-set: soundfonts parsed from the sequence's font list");
+  checkPinned(result.stats.zeldaSamplesResolved, 2, "oot-set: sample payload spans resolved");
+  checkPinned(result.stats.zeldaSamplesRefused, 0, "oot-set: sample payload spans refused");
+  checkPinned(result.stats.bankUses, 1, "oot-set: unique program uses the sequence needs");
+  checkPinned(result.stats.bankUsesResolved, 1, "oot-set: resolved program uses");
+  checkPinned(result.stats.bankUsesUnresolved, 0, "oot-set: unresolved program uses");
+  checkPinned(result.stats.bankArticulations, 1, "oot-set: transcoded articulations");
+  checkPinned(static_cast<long long>(result.bank.articulations.size()), 1,
+              "oot-set: the bank carries one articulation");
+  checkPinned(result.stats.bankSamples, 1, "oot-set: distinct transcoded sample payloads");
+  checkPinned(result.stats.bankSourceSampleBytes, 18, "oot-set: source VADPCM bytes (2 x 9-byte frames)");
+  check(result.stats.bankEncodedSampleBytes > 0, "oot-set: PSX-ADPCM bytes were encoded");
+  checkPinned(result.stats.bankEncodedSampleBytes, 16,
+              "oot-set: encoded PSX-ADPCM bytes (one 16-byte block)");
+  checkPinned(static_cast<long long>(result.bank.samples.size()),
+              result.stats.bankEncodedSampleBytes,
+              "oot-set: the uploaded sample section is exactly the encoded bytes");
+  check(result.bank.samples.size() % 16u == 0u, "oot-set: the sample section is whole PSX blocks");
+  check(result.stats.bankFitsAram, "oot-set: the synthetic bank fits the default ARAM window");
+  checkPinned(result.stats.bankLoopedSamples, 1, "oot-set: the looping sample stayed looped");
+  checkPinned(result.stats.bankEnvelopeSaturated, 0, "oot-set: no envelope field saturated");
+  checkPinned(result.stats.bankWorstLoopCents, 31, "oot-set: worst loop/tuning residual (cents)");
+  std::printf("  asserted: oot worst SNR %.6f dB (got %.6f dB)\n", 100.0,
+              result.stats.bankWorstSnrDb);
+  checkNear(result.stats.bankWorstSnrDb, 100.0, 1e-9,
+            "oot-set: worst PSX round-trip SNR (dB; the zero book makes the round trip exact)");
+
+  // ---- THE PROGRAM MAPPING: source use -> model program -> articulation ----
+  checkPinned(static_cast<long long>(result.samples.size()), 1,
+              "oot-set: one transcoded-sample row per program use");
+  if (!result.samples.empty()) {
+    checkPinned(result.samples[0].soundfont, 0, "oot-set: the use resolved to font 0");
+    checkPinned(result.samples[0].program, 0, "oot-set: the source instrument operand");
+    checkPinned(result.samples[0].key, 60, "oot-set: the real note key the use carried");
+    checkPinned(result.samples[0].modelProgram, 0, "oot-set: the use became model program 0");
+    checkPinned(result.samples[0].sourceKind, 2,
+                "oot-set: the use is the key-split font instrument's normal zone");
+    checkPinned(result.samples[0].sourceBytes, 18, "oot-set: the use's source payload bytes");
+    checkPinned(static_cast<long long>(result.samples[0].encodedBytes), 16,
+                "oot-set: the use's encoded PSX-ADPCM bytes");
+    check(result.samples[0].looped, "oot-set: the use reached the looping sample");
+  }
+  if (!result.programArtIds.empty()) {
+    checkPinned(result.programArtIds[0], 0, "oot-set: articulation 0 owns source use 0");
+  }
+  if (!result.bank.programMap.empty()) {
+    checkPinned(result.bank.programMap[0], 0, "oot-set: program 0 selects articulation 0");
+  }
+
+  checkReport(result.stats.diagnostics, zeldaBuiltReport(), "oot-set");
+}
+
+void testSetZeldaDegradedNoUses() {
+  std::printf("[10b] Zelda64 full set: NO program use => an EXACT named degraded bank line (never a refusal)\n");
+  const std::vector<std::uint8_t> stream = buildOotSetSequence(false);
+  probeMmlStream(stream, MmlAbiId::Oot, 12, 1, "oot-degraded");
+  const auto built = buildZeldaSyntheticSet(MmlAbiId::Oot, false);
+  check(built.ok(), "oot-degraded: the set image builds");
+  if (!built.ok()) return;
+
+  const auto imported = importN64Set(built.value);
+  check(imported.ok(), "oot-degraded: importN64Set(set) returns a VALUE (a bank-path fault is not a refusal)");
+  if (!imported.ok()) {
+    std::printf("    import error: %s: %s\n", akseq::base::codeName(imported.error.code),
+                imported.error.detail.c_str());
+    return;
+  }
+  const N64Import& result = imported.value;
+
+  // ---- the model is REAL: the sequence half imported even though the bank did not ----
+  checkPinned(static_cast<long long>(result.sequence.tracks.size()), 1,
+              "oot-degraded: model track count");
+  checkPinned(static_cast<long long>(result.sequence.noteCount), 1, "oot-degraded: model note count");
+  checkPinned(result.stats.notes, 1, "oot-degraded: notes written to the model");
+  checkPinned(result.stats.programSites, 0, "oot-degraded: no instrument was selected");
+  checkPinned(result.stats.decode.commands, 12, "oot-degraded: walker command census");
+  checkPinned(result.stats.sourceCommands, 12, "oot-degraded: sourceCommands");
+
+  // ---- the bank path resolves NOTHING and says so, by name ----
+  check(!result.hasBank, "oot-degraded: hasBank == false");
+  check(result.stats.bankBuildAttempted, "oot-degraded: the Zelda64 bank phase ran");
+  check(!result.stats.bankBuilt, "oot-degraded: stats.bankBuilt agrees with hasBank == false");
+  check(result.bank.articulations.empty() && result.bank.samples.empty(),
+        "oot-degraded: the bank is EMPTY (never a half-built bank)");
+  checkPinned(result.stats.bankUses, 0, "oot-degraded: unique program uses");
+  checkPinned(result.stats.bankArticulations, 0, "oot-degraded: no articulation was built");
+  check(result.bankLabel == "N64 Zelda64 bank (EMPTY: the OotSoundfont transcode refused)",
+        "oot-degraded: the bankLabel sentence says the bank was not built");
+  bool degradedLineFound = false;
+  for (const std::string& line : result.stats.diagnostics) {
+    if (line == zeldaDegradedNoUsesLine()) degradedLineFound = true;
+  }
+  check(degradedLineFound, "oot-degraded: the report carries the EXACT named degraded line");
+  check(result.stats.diagnostics.size() > 7u && result.stats.diagnostics[7] == zeldaDegradedNoUsesLine(),
+        "oot-degraded: the degraded line is the 8th report line, at its contract position");
+
+  checkReport(result.stats.diagnostics, zeldaDegradedNoUsesReport(), "oot-degraded");
+}
+
+// ---- [10] driver ----------------------------------------------------------------------------------
+void testSetImport() {
+  std::printf("[10] the N1c full set-image import: bank built, bank degraded, refusals, driver route\n");
+  testSetSm64FullSet();
+  testSetZeldaBuilt();
+  testSetZeldaDegradedNoUses();
+  testSetRefusals();
+  testSetDriverRoute();
+  testSetDeliberateBreaks();
+}
+
 }  // namespace
 
 int main() {
   std::printf("n64_import: N64 MML/Audioseq sequence-only import (docs/168 §168.4 N1)\n");
-  std::printf("  note: fixture-free by design; the fixtures are constructed MmlSequence values\n");
+  std::printf("  note: fixture-free by design; the fixtures are constructed MmlSequence values and\n");
+  std::printf("        in-test .m64/.aseq/.ctl/.tbl/Audiobank blobs for the N1c full-set path\n");
 
   testRefusals();
   testSong();
@@ -931,6 +2276,7 @@ int main() {
   testLayerPolicy();
   testTrackCeiling();
   testTieLadder();
+  testSetImport();
 
   std::printf("n64_import: %d passed, %d failed\n", gPassed, gFailed);
   if (gFailed != 0) {
