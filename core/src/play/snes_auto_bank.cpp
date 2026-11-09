@@ -988,6 +988,9 @@ std::shared_ptr<const AkaoBank> buildSnesAutoBankForImport(std::span<const std::
     // because nothing establishes that its directory page is a complete program set.
     snes::SpcDirectoryScope scope = snes::SpcDirectoryScope::PackedChain;
     std::uint16_t lastProgramSlot = 47u;
+    // FF5'S RESIDENT SLOTS LOOP FROM THEIR OWN START (see the extraction's flag): the flag is FF5's
+    // measured fact, so FF6/CT (and unprobed images) keep the default reading.
+    bool residentLoopAtStartLoops = false;
     if (const auto parsed = snes::SpcSnapshot::fromBytes(spc); parsed.ok()) {
       const snes::Ff6AramProbe v4 = snes::probeFf6SpcAram(parsed.value.aram());
       if (v4.isFf6) {
@@ -1001,10 +1004,11 @@ std::shared_ptr<const AkaoBank> buildSnesAutoBankForImport(std::span<const std::
         if (snes::probeFf5Spc(*file).isFf5 || snes::probeSd2Spc(*file).isSd2) {
           scope = snes::SpcDirectoryScope::AllProgramSlots;
           lastProgramSlot = 41u;  // V3's driver addresses 0..41
+          residentLoopAtStartLoops = snes::probeFf5Spc(*file).isFf5;
         }
       }
     }
-    extracted = snes::extractSnesBrrBankFromSpc(spc, scope, lastProgramSlot);
+    extracted = snes::extractSnesBrrBankFromSpc(spc, scope, lastProgramSlot, residentLoopAtStartLoops);
     image = spc;
     route = "the snapshot's DSP sample directory";
   } else {

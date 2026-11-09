@@ -168,7 +168,7 @@ SnesBrrBank extractSnesBrrBankFromRom(std::span<const std::uint8_t> rom) {
 }
 
 SnesBrrBank extractSnesBrrBankFromSpc(std::span<const std::uint8_t> spc, SpcDirectoryScope scope,
-                                          std::uint16_t lastProgramSlot) {
+                                          std::uint16_t lastProgramSlot, bool residentLoopAtStartLoops) {
   SnesBrrBank out;
   out.source = "spc-directory";
   if (spc.size() < kSpcMinSize) return out;
@@ -293,11 +293,24 @@ SnesBrrBank extractSnesBrrBankFromSpc(std::span<const std::uint8_t> spc, SpcDire
     sample.lengthBytes = w->length;
     sample.dirSlot = static_cast<std::int32_t>(w->slot);
     // THE DIRECTORY'S CONVENTION, which is the same one docs/49 recorded for FF6: a loop INSIDE the stream
-    // is a loop, `loop == start` means no loop, and `loop >= end` means parked at the end (also no loop).
-    // The END block's loop flag has to agree: the hardware repeats only when bit 1 is set on it.
+    // is a loop, and `loop >= end` means parked at the end (no loop). The END block's loop flag has to
+    // agree: the hardware repeats only when bit 1 is set on it.
+    //
+    // `loop == start` IS A LOOP WHEN THAT BIT IS SET — FOR RESIDENT SLOTS ONLY, and only when the caller
+    // asked (2026-11-08). The old `w->loop > w->start` classified every loop-at-start entry as unlooped;
+    // FF5's eight resident slots carry exactly the loop-at-start-plus-repeat-bit shape on every snapshot,
+    // and the hardware replays the whole sample for ever — the user's "SFX3 (the sample in The Battle's
+    // channels 3/4 intro) is still not looped", measured as six 20 ms clicks per intro where spcplay
+    // sustains a continuous buzz. FF6/CT keep the unlooped reading: docs/49's recorded convention for their
+    // song sections, pinned byte-identical by the ct_snes cartridge/snapshot parity — their song-section
+    // `loop == start` entries must not change, so the rule is opt-in and the caller turns it on for the
+    // corpus where it is measured.
     const bool brrLoops = (w->endHeader & 2u) != 0u;
     const std::uint32_t end = w->start + w->length;
-    if (brrLoops && w->loop > w->start && w->loop < end) {
+    const bool loopAtStartCounts =
+        residentLoopAtStartLoops && w->slot < 8u;
+    if (brrLoops && ((w->loop > w->start && w->loop < end) ||
+                     (loopAtStartCounts && w->loop == w->start))) {
       sample.hasLoop = 1;
       sample.loopOffset = w->loop - w->start;
       sample.loopIsRecorded = 1;

@@ -216,6 +216,21 @@ int main(int argc, char** argv) {
     }
     check(loopsOk, "the directory's loop points and the loop==start convention come out exactly");
 
+    // THE FF5 RESIDENT READING (2026-11-08): with `residentLoopAtStartLoops` the caller turns on for FF5,
+    // the same odd samples -- `loop == start` WITH the repeat bit on their END block -- are loops of the
+    // whole sample (offset 0), which is what the hardware replays; the interior loops are unchanged.
+    const auto bankFf5 = codec::snes::extractSnesBrrBankFromSpc(spc, codec::snes::SpcDirectoryScope::PackedChain,
+                                                                47u, /*residentLoopAtStartLoops=*/true);
+    bool ff5LoopsOk = bankFf5.samples.size() == static_cast<std::size_t>(kSamples);
+    for (std::size_t i = 0; ff5LoopsOk && i < bankFf5.samples.size(); ++i) {
+      const std::size_t wantOffset = (i % 2) == 0 ? 32u : 0u;
+      if (bankFf5.samples[i].hasLoop == 0 || bankFf5.samples[i].loopIsRecorded == 0 ||
+          bankFf5.samples[i].loopOffset != wantOffset) {
+        ff5LoopsOk = false;
+      }
+    }
+    check(ff5LoopsOk, "with the FF5 resident flag, loop==start entries loop from 0 and interior loops hold");
+
     // AND THE BANK BUILT FROM IT: loop points recorded, so no row is counted as a chosen start.
     const auto autoBank = play::buildSnesAutoBankForImport({}, spc);
     check(autoBank != nullptr && autoBank->articulationCount() == static_cast<std::size_t>(kSamples),

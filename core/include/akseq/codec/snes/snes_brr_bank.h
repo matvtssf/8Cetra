@@ -158,6 +158,12 @@ enum class SpcDirectoryScope {
 // snapshots (`123 Run!`, `233 Piano Lesson 8`) hold 0x5555 filler in slots 42..47 that walks to a valid END.
 [[nodiscard]] SnesBrrBank extractSnesBrrBankFromSpc(
     std::span<const std::uint8_t> spc, SpcDirectoryScope scope = SpcDirectoryScope::PackedChain,
-    std::uint16_t lastProgramSlot = 47u);
+    std::uint16_t lastProgramSlot = 47u,
+    // A RESIDENT `loop == start` ENTRY LOOPS when the END block carries the repeat bit (2026-11-08).
+    // FF5's eight resident slots carry exactly that shape on every snapshot and the hardware replays the
+    // whole sample (measured: SFX3 in The Battle's intro sustains on spcplay, and our unlooped encoding
+    // clicked). FF6/CT keep the default false: docs/49's recorded reading for their song sections is
+    // `loop == start` = no loop, and their cartridge/snapshot parity is pinned byte-identical on it.
+    bool residentLoopAtStartLoops = false);
 
 }  // namespace akseq::codec::snes

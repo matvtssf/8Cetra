@@ -182,8 +182,8 @@ void checkCorpus() {
   std::size_t preFixWouldFail = 0;
   std::size_t musicSlots = 0;
   for (const auto& [folder, lastProgramSlot] :
-       {std::pair<std::filesystem::path, std::uint16_t>{AKSEQ_FF5_DIR, 41u},
-        std::pair<std::filesystem::path, std::uint16_t>{AKSEQ_FF6_DIR, 47u}}) {
+       {std::pair<std::filesystem::path, std::uint16_t>{AKSEQ_FF5_DIR, std::uint16_t{41u}},
+        std::pair<std::filesystem::path, std::uint16_t>{AKSEQ_FF6_DIR, std::uint16_t{47u}}}) {
     std::error_code iterateEc;
     for (const auto& entry :
          std::filesystem::directory_iterator(folder, iterateEc)) {
