@@ -147,6 +147,20 @@ LOOPAUDITION/
 # must not be committed again.
 /core/include/akseq/loc/loc_catalog_generated.h
 
+# N64 / Audioseq fixtures (2026-11-09, the N64 input round, docs/168 N4). A retail N64 ROM is 8-64 MiB of
+# third-party game data and an extracted set is its samples; the user's directories are READ-ONLY fixtures
+# (dossier D9). `.z64`/`.v64`/`.n64` are the three dump orders and `.miniusf`/`.usf`/`.usflib` the USF sets.
+# The directory rules are the belt to the extension rules' braces: the fixture folders also hold manifests
+# and logs this project does not own, and nothing in the repository reads them.
+Mario64N64/
+Zelda64N64/
+*.z64
+*.v64
+*.n64
+*.miniusf
+*.usf
+*.usflib
+
 # NDS / Nitro 2SF fixtures (2026-10-21, the NDS input round). The three DS/ sets (Chrono Trigger DS,
 # FF3 DS, FF4 DS) are third-party game data: 10-15 MB ARM7/SDAT libraries plus 186 song overlays, all
 # copyrighted, so D9 says never commit them. Unlike FF7PSF/ and FF4SNES/ there is no project-owned data

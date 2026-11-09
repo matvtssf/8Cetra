@@ -17,11 +17,14 @@
 #include "akseq/codec/n64/n64_set.h"
 #include "akseq/codec/n64/n64_soundfont.h"
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <span>
 #include <string>
 #include <utility>
@@ -517,6 +520,800 @@ void testSmallHelpers() {
         "labels: a source name wins when present");
 }
 
+// ---- N7b: the one-document decode (synthetic fixtures) ------------------------------------------
+//
+// What a deliberate break would do (AGENTS §5):
+//   * a decode that returns the music sequence or an empty model instead of the row's own document makes the
+//     pinned track/note/gate counts fail and prints both;
+//   * a font SFX decode that never builds the bank fails the pinned articulation count / hasBank;
+//   * a soundref decode that walks the wrong offset (the wrapper trick) fails the pinned script offset, note
+//     key, gate or program of the first row and the "624 of 624 decode" count;
+//   * a fabricated document for the EngineIoUnenumerable class row fails its named-refusal check;
+//   * a catalogue that invents ids or marks the honest summary row verified fails the row-identity checks.
+
+using akseq::codec::n64::catalogueFromN64SoundEffects;
+using akseq::codec::n64::catalogueN64SoundEffects;
+using akseq::codec::n64::decodeN64SoundEffect;
+using akseq::codec::n64::N64Import;
+using akseq::codec::n64::N64SfxDecodeOptions;
+using akseq::codec::n64::N64UseKind;
+
+// The decodable SM64 sound-player fixture: the same documented soundref layout as `makeSm64SoundPlayer`, but
+// every one of the 624 table entries points at a REAL little channel script + layer script pair placed after
+// the last table (0x2B9D), so a decode of any row has genuine code to walk. `breakEntry` (>= 0) replaces that
+// one entry's channel script with a `chan_setlayer` whose target is outside the blob, which is a named walker
+// refusal (TrackOutOfRange) - the "an offered row that cannot decode is refused, never fabricated" case.
+constexpr std::size_t kScriptBase = 0x2C00;  // after the last soundref table's end (0x2B9D)
+constexpr std::size_t kChannelScriptBytes = 7;
+constexpr std::size_t kLayerScriptBytes = 5;
+constexpr std::size_t kEntryStride = kChannelScriptBytes + kLayerScriptBytes;
+
+[[nodiscard]] std::size_t scriptOffsetOfEntry(std::size_t entry) { return kScriptBase + entry * kEntryStride; }
+
+[[nodiscard]] std::vector<std::uint8_t> makeSm64DecodableSoundPlayer(int breakEntry) {
+  std::size_t entries = 0;
+  for (const SoundrefBlock& block : kBlocks) entries += block.entries;
+  std::vector<std::uint8_t> sequence(kScriptBase + entries * kEntryStride, 0);
+  std::size_t entry = 0;
+  for (std::size_t block = 0; block < kBlocks.size(); ++block) {
+    for (std::size_t inside = 0; inside < kBlocks[block].entries; ++inside, ++entry) {
+      const std::size_t channelAt = scriptOffsetOfEntry(entry);
+      const std::size_t layerAt = channelAt + kChannelScriptBytes;
+      putU16(sequence, kBlocks[block].offset + 2 * inside, static_cast<std::uint16_t>(channelAt));
+      if (static_cast<int>(entry) == breakEntry) {
+        sequence[channelAt] = 0x90;  // chan_setlayer 0, 0xFFFF: a target outside the stream
+        sequence[channelAt + 1] = 0xFF;
+        sequence[channelAt + 2] = 0xFF;
+        continue;
+      }
+      const int instrument = 0x10 + static_cast<int>(inside % 16);
+      const int pitch = static_cast<int>(inside % 64);
+      // channel script: chan_largenoteson; chan_setinstr <operand>; chan_setlayer 0, <layer>; chan_end
+      sequence[channelAt + 0] = 0xC4;
+      sequence[channelAt + 1] = 0xC1;
+      sequence[channelAt + 2] = static_cast<std::uint8_t>(instrument);
+      sequence[channelAt + 3] = 0x90;
+      sequence[channelAt + 4] = static_cast<std::uint8_t>((layerAt >> 8) & 0xFFu);
+      sequence[channelAt + 5] = static_cast<std::uint8_t>(layerAt & 0xFFu);
+      sequence[channelAt + 6] = 0xFF;
+      // layer script: layer_note0 <pitch>, delay 96, velocity 80, gate 0x80 (= 48 ticks of sound), end
+      sequence[layerAt + 0] = static_cast<std::uint8_t>(pitch);
+      sequence[layerAt + 1] = 0x60;  // var delay 96 -> gate = 0x80 * 96 / 256 = 48 ticks
+      sequence[layerAt + 2] = 0x50;  // velocity 80
+      sequence[layerAt + 3] = 0x80;  // gate fraction 0x80 (full)
+      sequence[layerAt + 4] = 0xFF;
+    }
+  }
+  return sequence;
+}
+
+[[nodiscard]] akseq::base::Result<N64SetImage> makeSm64DecodableSet(int breakEntry) {
+  const std::vector<std::uint8_t> sequence = makeSm64DecodableSoundPlayer(breakEntry);
+  const std::vector<N64SetInput> inputs = {input(N64BlobKind::Sequence, "00_sound_player", sequence)};
+  return makeSet(inputs, MmlAbiId::Sm64);
+}
+
+// The first note the decoded document carries (the canonical model's Category::Note events), or nullptr.
+[[nodiscard]] const akseq::codec::akao::Event* firstNoteEvent(const N64Import& imported) {
+  for (const akseq::codec::akao::Track& track : imported.sequence.tracks) {
+    for (const akseq::codec::akao::Event& event : track.events) {
+      if (event.category == akseq::codec::akao::Category::Note) return &event;
+    }
+  }
+  return nullptr;
+}
+
+[[nodiscard]] bool reportContains(const N64Import& imported, const std::string& needle) {
+  for (const std::string& line : imported.stats.diagnostics) {
+    if (line.find(needle) != std::string::npos) return true;
+  }
+  return false;
+}
+
+void testSm64DecodeSynthetic() {
+  const auto set = makeSm64DecodableSet(-1);
+  check(set.ok(), "n7b sm64: decodable fixture set builds");
+  if (!set.ok()) {
+    return;
+  }
+  const auto catalogue = akseq::codec::n64::enumerateN64SoundEffects(*set);
+  check(catalogue.ok(), "n7b sm64: enumeration succeeds");
+  if (!catalogue.ok()) {
+    return;
+  }
+  int offered = 0;
+  for (const N64SfxRow& row : catalogue->rows) {
+    if (row.kind == N64SfxKind::EngineScript) ++offered;
+  }
+  check(offered == 624, "n7b sm64: 624 engine-script rows are offered");
+
+  int decoded = 0;
+  int emptyDocuments = 0;
+  int bankBuiltRows = 0;
+  std::string firstFailure;
+  for (const N64SfxRow& row : catalogue->rows) {
+    if (row.kind != N64SfxKind::EngineScript) continue;
+    const auto decodedRow = decodeN64SoundEffect(*set, row);
+    if (!decodedRow.ok()) {
+      if (firstFailure.empty()) firstFailure = row.id + ": " + decodedRow.error.detail;
+      continue;
+    }
+    ++decoded;
+    if (decodedRow->sequence.tracks.empty() || decodedRow->stats.notes <= 0) ++emptyDocuments;
+    if (decodedRow->hasBank) ++bankBuiltRows;
+  }
+  check(decoded == 624, "n7b sm64: all 624 offered rows decode to a document");
+  if (decoded != 624) std::printf("  first failure: %s\n", firstFailure.c_str());
+  check(emptyDocuments == 0, "n7b sm64: every decoded row is a non-empty sequence");
+  check(bankBuiltRows == 0, "n7b sm64: a set with no .ctl/.tbl degrades the bank (hasBank=false)");
+
+  // Pin ONE row's exact document: block 0 entry 0 -> channel script at 0x2C00 -> layer note pitch 0,
+  // instrument 0x10, delay 96 ticks, velocity 80, gate 0x80 -> 48-tick gate.
+  const auto first = decodeN64SoundEffect(*set, catalogue->rows.front());
+  check(first.ok(), "n7b sm64: block 0 entry 0 decodes");
+  if (first.ok()) {
+    check(first->sequence.tracks.size() == 1, "n7b sm64: first row document has 1 track");
+    check(first->stats.notes == 1, "n7b sm64: first row document has 1 note");
+    check(first->stats.programSites == 1,
+          "n7b sm64: first row states its program (chan_setinstr; the shared mapper emits no 0xA1 - N3)");
+    check(first->stats.decode.commands == 8, "n7b sm64: first row walk = 8 commands");
+    check(first->stats.decode.notes == 1, "n7b sm64: first row walk = 1 note");
+    check(first->stats.decode.unknownCommands == 0, "n7b sm64: first row walk = 0 unknown bytes");
+    const akseq::codec::akao::Event* note = firstNoteEvent(*first);
+    check(note != nullptr, "n7b sm64: first row carries a note event");
+    if (note != nullptr) {
+      check(note->key == 0, "n7b sm64: first row note key 0");
+      check(note->duration == 48, "n7b sm64: first row note gate 48 ticks (0x80 * 96 / 256)");
+      check(note->duration >= 1, "n7b sm64: first row gate >= 1 tick");
+    }
+    check(!first->hasBank && first->bankLabel.find("EMPTY") != std::string::npos,
+          "n7b sm64: first row bank is honestly empty (no .ctl/.tbl in this set)");
+    check(reportContains(*first, "sfx: SOUNDREF_0_000"), "n7b sm64: report names the row id");
+    check(reportContains(*first, "channel script at sequence offset 0x2c00"),
+          "n7b sm64: report names the decoded script offset");
+    check(reportContains(*first, "soundref block 0 entry 0"), "n7b sm64: report names the table entry");
+    check(reportContains(*first, "bank: EMPTY"), "n7b sm64: report carries the named empty-bank line");
+  }
+
+  // The last offered row is block 7 entry 63, whose script is the fixture's last pair.
+  const N64SfxRow& last = catalogue->rows[catalogue->rows.size() - 2];
+  check(last.id == "SOUNDREF_7_063", "n7b sm64: last offered row is block 7 entry 63");
+  const auto lastDecoded = decodeN64SoundEffect(*set, last);
+  check(lastDecoded.ok() && lastDecoded->stats.notes == 1, "n7b sm64: last offered row decodes with 1 note");
+  if (lastDecoded.ok()) {
+    const akseq::codec::akao::Event* note = firstNoteEvent(*lastDecoded);
+    check(note != nullptr && note->key == 63, "n7b sm64: last row note key 63");
+  }
+
+  // The honest class row has no document: a decode of it is a named refusal, never a fabricated effect.
+  const N64SfxRow& classRow = catalogue->rows.back();
+  check(classRow.kind == N64SfxKind::EngineIoUnenumerable, "n7b sm64: the class row is last");
+  const auto classDecode = decodeN64SoundEffect(*set, classRow);
+  check(!classDecode.ok() && classDecode.error.code == Code::UnsupportedValue &&
+            classDecode.error.detail.find("class marker") != std::string::npos,
+        "n7b sm64: the unenumerable class row is refused by name");
+
+  // A row enumerated from a different sequence blob than the decode options name is refused, not misread.
+  N64SfxRow mismatched = catalogue->rows.front();
+  mismatched.blobIndex = 1;
+  const auto mismatchedDecode = decodeN64SoundEffect(*set, mismatched);
+  check(!mismatchedDecode.ok() && mismatchedDecode.error.code == Code::UnsupportedValue &&
+            mismatchedDecode.error.detail.find("blob") != std::string::npos,
+        "n7b sm64: a row from another Sequence blob is refused by name");
+}
+
+void testSm64DecodeBrokenScript() {
+  // Break global entry 17 (block 0 entry 17): its channel script targets a script past the stream.
+  const auto set = makeSm64DecodableSet(17);
+  check(set.ok(), "n7b sm64 break: broken-script fixture builds");
+  if (!set.ok()) {
+    return;
+  }
+  const auto catalogue = akseq::codec::n64::enumerateN64SoundEffects(*set);
+  if (!catalogue.ok()) {
+    check(false, "n7b sm64 break: enumeration succeeds");
+    return;
+  }
+  int offered = 0;
+  int decoded = 0;
+  int refused = 0;
+  std::string refusedId;
+  Code refusedCode = Code::Ok;
+  for (const N64SfxRow& row : catalogue->rows) {
+    if (row.kind != N64SfxKind::EngineScript) continue;
+    ++offered;
+    const auto decodedRow = decodeN64SoundEffect(*set, row);
+    if (decodedRow.ok()) {
+      ++decoded;
+    } else {
+      ++refused;
+      refusedId = row.id;
+      refusedCode = decodedRow.error.code;
+    }
+  }
+  check(offered == 624, "n7b sm64 break: all 624 rows are still offered by the enumeration");
+  check(decoded == 623, "n7b sm64 break: 623 of 624 offered rows decode");
+  check(refused == 1 && refusedId == "SOUNDREF_0_017", "n7b sm64 break: exactly one row is refused");
+  check(refusedCode == Code::TrackOutOfRange,
+        "n7b sm64 break: the refusal is the walker's named TrackOutOfRange");
+}
+
+// ---- N7b: the Zelda64 font SFX bank fixture ------------------------------------------------------
+
+constexpr std::size_t kZeldaSampleRecord = 0x20;
+constexpr std::size_t kZeldaSampleBook = 0x30;
+
+// One parser-valid Zelda64 soundfont with `numSfx` (<= 2) SFX-list entries pointing at ONE ADPCM sample
+// record (book at 0x30, no loop: an 18-byte / 2-frame sample, so the transcode is a one-shot). `withSample`
+// false makes both entries "none" (raw sample 0): the engine plays silence and the bank path must say so.
+[[nodiscard]] std::vector<std::uint8_t> makeZeldaSfxSoundfont(int numSfx, bool withSample) {
+  std::vector<std::uint8_t> blob(0x60, 0);
+  putU32(blob, 0, 0);     // drum pointer-list base: unused with 0 drums
+  putU32(blob, 4, 0x10);  // SFX list base (16-byte aligned)
+  for (int i = 0; i < numSfx; ++i) {
+    putU32(blob, 0x10 + 8 * static_cast<std::size_t>(i), withSample ? kZeldaSampleRecord : 0);
+    putF32(blob, 0x14 + 8 * static_cast<std::size_t>(i), withSample ? 1.0F + static_cast<float>(i) : 0.0F);
+  }
+  if (withSample) {
+    // Sample record: codec 0 (ADPCM), medium 0 (bank id 1), size 0x12 (2 frames of 9), payload at bank 0x10,
+    // no loop record (loop offset 0), book at 0x30.
+    putU32(blob, kZeldaSampleRecord + 0, 0x00000012u);
+    putU32(blob, kZeldaSampleRecord + 4, 0x10);
+    putU32(blob, kZeldaSampleRecord + 8, 0);
+    putU32(blob, kZeldaSampleRecord + 12, kZeldaSampleBook);
+    // AdpcmBook: order 2, one predictor, 16 coefficients (all zero), 8-byte tail padding (all zero).
+    putU32(blob, kZeldaSampleBook + 0, 2);
+    putU32(blob, kZeldaSampleBook + 4, 1);
+  }
+  return blob;
+}
+
+// The Audiotable segment: a 0x10-byte prefix then the sample's two 9-byte ADPCM frames (scale 2, predictor 0,
+// zero codebook -> the decoder's output is code * 2; no refusal).
+[[nodiscard]] std::vector<std::uint8_t> makeZeldaSampleBank() {
+  std::vector<std::uint8_t> blob(0x10 + 0x12, 0);
+  const std::array<std::uint8_t, 9> frame0 = {0x20, 0x01, 0x23, 0x45, 0x67, 0x89, 0xAB, 0xCD, 0xEF};
+  const std::array<std::uint8_t, 9> frame1 = {0x20, 0xF0, 0xDE, 0xBC, 0x9A, 0x78, 0x56, 0x34, 0x12};
+  for (std::size_t i = 0; i < frame0.size(); ++i) {
+    blob[0x10 + i] = frame0[i];
+    blob[0x10 + 9 + i] = frame1[i];
+  }
+  return blob;
+}
+
+[[nodiscard]] N64DescriptorEntry zeldaBankEntry(std::size_t blobBytes) {
+  N64DescriptorEntry entry;
+  entry.romAddr = 0;
+  entry.size = static_cast<std::uint32_t>(blobBytes);
+  entry.medium = 2;
+  entry.cachePolicy = 2;
+  return entry;
+}
+
+[[nodiscard]] std::vector<std::uint8_t> makeAudioTablesPayload(const std::vector<N64DescriptorTable>& tables) {
+  auto payload = akseq::codec::n64::serializeAudioTables(
+      std::span<const N64DescriptorTable>(tables.data(), tables.size()), MmlAbiId::Oot);
+  if (!payload.ok()) {
+    return {};
+  }
+  return *payload;
+}
+
+// A synthetic Zelda64 set whose font 0 carries a REAL, transcodable sample: the AudioTables descriptor
+// (SoundfontTable + SampleBankTable), the soundfont blob and (when asked) the Audiotable blob.
+[[nodiscard]] akseq::base::Result<N64SetImage> makeZeldaBankSet(bool withSample, bool includeSampleBank) {
+  const auto font = makeZeldaSfxSoundfont(2, withSample);
+  const auto bank = makeZeldaSampleBank();
+  N64DescriptorTable fontTable;
+  fontTable.kind = N64DescriptorKind::SoundfontTable;
+  fontTable.entries = {zeldaFontEntry(font.size(), 2)};
+  N64DescriptorTable bankTable;
+  bankTable.kind = N64DescriptorKind::SampleBankTable;
+  bankTable.entries = {zeldaBankEntry(bank.size())};
+  const auto payload = makeAudioTablesPayload({fontTable, bankTable});
+  if (payload.empty()) {
+    akseq::base::Result<N64SetImage> failed;
+    failed.error.code = akseq::base::Code::CorruptHeader;
+    failed.error.detail = "synthetic descriptor payload failed to serialize";
+    return failed;
+  }
+  std::vector<N64SetInput> inputs;
+  inputs.push_back(input(N64BlobKind::AudioTables, "tables", payload));
+  inputs.push_back(input(N64BlobKind::Soundfont, "font0", font));
+  if (includeSampleBank) inputs.push_back(input(N64BlobKind::SampleBank, "bank", bank));
+  return makeSet(inputs, MmlAbiId::Oot);
+}
+
+void testZeldaFontDecodeSynthetic() {
+  const auto set = makeZeldaBankSet(true, true);
+  check(set.ok(), "n7b zelda: bank fixture set builds");
+  if (!set.ok()) {
+    return;
+  }
+  const auto catalogue = akseq::codec::n64::enumerateN64SoundEffects(*set);
+  check(catalogue.ok() && catalogue->rows.size() == 3,
+        "n7b zelda: 2 font SFX rows + 1 class row = 3");
+  if (!catalogue.ok() || catalogue->rows.size() != 3) {
+    return;
+  }
+  const auto first = decodeN64SoundEffect(*set, catalogue->rows[0]);
+  check(first.ok(), "n7b zelda: font 0 SFX-list 0 decodes");
+  if (first.ok()) {
+    check(first->sequence.tracks.size() == 1, "n7b zelda: first row document has 1 track");
+    check(first->stats.notes == 1, "n7b zelda: first row document has 1 note");
+    check(first->stats.programSites == 1,
+          "n7b zelda: first row states its program (the SFX-list operand; the shared mapper emits no 0xA1)");
+    check(first->stats.tempoEvents == 1, "n7b zelda: the stated default tempo is carried as one 0xE8 event");
+    const akseq::codec::akao::Event* note = firstNoteEvent(*first);
+    check(note != nullptr && note->duration == 48, "n7b zelda: first row gate 48 ticks (one stated beat)");
+    check(first->hasBank, "n7b zelda: first row has a built bank (hasBank=true)");
+    check(first->bank.articulations.size() == 1, "n7b zelda: first row bank has exactly 1 articulation");
+    check(first->samples.size() == 1, "n7b zelda: first row bank transcoded exactly 1 sample use");
+    check(first->programArtIds.size() == 1, "n7b zelda: first row program map has 1 articulation");
+    check(first->bankLabel.find("font 0 SFX-list 0") != std::string::npos,
+          "n7b zelda: the bank label names the row's TunedSample");
+    check(reportContains(*first, "sfx: FONT_SFX_0_000"), "n7b zelda: report names the row id");
+    check(reportContains(*first, "font 0 SFX-list 0"), "n7b zelda: report names the font SFX-list handle");
+    check(reportContains(*first, "sample 0"), "n7b zelda: report names the resolved sample index");
+    check(reportContains(*first, "tuning 1.000000"), "n7b zelda: report states the TunedSample tuning");
+    check(reportContains(*first, "bank: built 1 articulation"), "n7b zelda: report states the built bank");
+    check(!reportContains(*first, "sequence-only"),
+          "n7b zelda: the mapper's stale sequence-only bank line is not left in the report");
+    check(reportContains(*first, "the row's bank is built"),
+          "n7b zelda: the program line names the row's built bank instead of the empty mode");
+  }
+  const auto second = decodeN64SoundEffect(*set, catalogue->rows[1]);
+  check(second.ok() && second->hasBank && second->bank.articulations.size() == 1,
+        "n7b zelda: font 0 SFX-list 1 also decodes with one articulation");
+  if (second.ok()) {
+    check(reportContains(*second, "tuning 2.000000"),
+          "n7b zelda: the second entry's tuning is reported from its own TunedSample");
+  }
+
+  // The honest class row has no document.
+  const auto classDecode = decodeN64SoundEffect(*set, catalogue->rows[2]);
+  check(!classDecode.ok() && classDecode.error.code == Code::UnsupportedValue,
+        "n7b zelda: the unenumerable class row is refused by name");
+}
+
+void testZeldaFontDecodeDegraded() {
+  // (a) The set carries the soundfont but NO Audiotable segment: the document still decodes, the bank is
+  // empty with a named line, and requireBank turns that into a named refusal.
+  {
+    const auto set = makeZeldaBankSet(true, false);
+    check(set.ok(), "n7b zelda degrade: no-SampleBank set builds");
+    if (set.ok()) {
+      const auto rows = akseq::codec::n64::listN64SoundEffects(*set);
+      check(rows.size() == 3, "n7b zelda degrade: enumeration still offers its rows");
+      if (rows.size() == 3) {
+        const auto decoded = decodeN64SoundEffect(*set, rows[0]);
+        check(decoded.ok(), "n7b zelda degrade: the document still decodes without a sample bank");
+        if (decoded.ok()) {
+          check(!decoded->hasBank, "n7b zelda degrade: hasBank is false");
+          check(decoded->bankLabel.find("EMPTY") != std::string::npos,
+                "n7b zelda degrade: the bank label says the bank is empty");
+          check(reportContains(*decoded, "bank: EMPTY"),
+                "n7b zelda degrade: the report carries a NAMED empty-bank line");
+          check(!reportContains(*decoded, "sequence-only"),
+                "n7b zelda degrade: the mapper's stale sequence-only bank line is not left in the report");
+        }
+        N64SfxDecodeOptions requireBank;
+        requireBank.requireBank = true;
+        const auto refused = decodeN64SoundEffect(*set, rows[0], requireBank);
+        check(!refused.ok() && refused.error.code == Code::UnsupportedValue &&
+                  refused.error.detail.find("requireBank") != std::string::npos,
+              "n7b zelda degrade: requireBank turns the empty bank into a named refusal");
+      }
+    }
+  }
+  // (b) A TunedSample with no sample ("none"): the document decodes, the report says the engine plays silence.
+  {
+    const auto set = makeZeldaBankSet(false, true);
+    check(set.ok(), "n7b zelda none-sample: set builds");
+    if (set.ok()) {
+      const auto rows = akseq::codec::n64::listN64SoundEffects(*set);
+      if (rows.size() == 3) {
+        const auto decoded = decodeN64SoundEffect(*set, rows[0]);
+        check(decoded.ok(), "n7b zelda none-sample: the document decodes");
+        if (decoded.ok()) {
+          check(!decoded->hasBank, "n7b zelda none-sample: no bank is built");
+          check(reportContains(*decoded, "selects no sample") || reportContains(*decoded, "no sample"),
+                "n7b zelda none-sample: the report names the no-sample TunedSample");
+        }
+      }
+    }
+  }
+  // (c) A row whose handles do not resolve in this set is refused by name.
+  {
+    const auto set = makeZeldaBankSet(true, true);
+    if (set.ok()) {
+      const auto rows = akseq::codec::n64::listN64SoundEffects(*set);
+      if (rows.size() == 3) {
+        N64SfxRow badIndex = rows[0];
+        badIndex.sfxListIndex = 9;
+        const auto bad = decodeN64SoundEffect(*set, badIndex);
+        check(!bad.ok() && bad.error.code == Code::UnsupportedValue &&
+                  bad.error.detail.find("SFX-list") != std::string::npos,
+              "n7b zelda: an out-of-range SFX-list index is refused by name");
+        N64SfxRow badFont = rows[0];
+        badFont.fontId = 7;
+        const auto badFontDecoded = decodeN64SoundEffect(*set, badFont);
+        check(!badFontDecoded.ok() && badFontDecoded.error.code == Code::CorruptHeader,
+              "n7b zelda: an out-of-range font id is refused by name");
+      }
+    }
+  }
+  // (d) buildBank=false is a caller choice: sequence-only with a named line, never a silent empty bank.
+  {
+    const auto set = makeZeldaBankSet(true, true);
+    if (set.ok()) {
+      const auto rows = akseq::codec::n64::listN64SoundEffects(*set);
+      if (rows.size() == 3) {
+        N64SfxDecodeOptions noBank;
+        noBank.buildBank = false;
+        const auto decoded = decodeN64SoundEffect(*set, rows[0], noBank);
+        check(decoded.ok() && !decoded->hasBank && reportContains(*decoded, "buildBank"),
+              "n7b zelda: buildBank=false decodes sequence-only with a named line");
+      }
+    }
+  }
+}
+
+// ---- N7b: the catalogue-row conversion -----------------------------------------------------------
+
+void testCatalogueConversion() {
+  // SM64: the catalogue offers exactly the enumerated rows, in order, with the class row unverified.
+  {
+    const auto set = makeSm64DecodableSet(-1);
+    if (!set.ok()) {
+      check(false, "n7b catalogue: sm64 fixture builds");
+      return;
+    }
+    const auto enumerated = akseq::codec::n64::enumerateN64SoundEffects(*set);
+    const auto catalogue = catalogueN64SoundEffects(*set);
+    check(enumerated.ok() && catalogue.ok(), "n7b catalogue: sm64 catalogue converts");
+    if (!enumerated.ok() || !catalogue.ok()) {
+      return;
+    }
+    check(catalogue->music.empty(), "n7b catalogue: the music vector stays empty by contract");
+    check(catalogue->soundEffects.size() == enumerated->rows.size(),
+          "n7b catalogue: soundEffects has exactly the enumerated row count");
+    check(catalogue->driverId == "n64", "n7b catalogue: driverId is the n64 driver id");
+    check(catalogue->sourceName == set->sourceName,
+          "n7b catalogue: sourceName comes from the set's provenance name");
+    bool identityHolds = catalogue->soundEffects.size() == enumerated->rows.size();
+    if (identityHolds) {
+      for (std::size_t i = 0; i < enumerated->rows.size(); ++i) {
+        const auto& row = catalogue->soundEffects[i];
+        if (row.kind != akseq::collection::SongKind::SoundEffect ||
+            row.sourceIndex != static_cast<int>(i) ||
+            row.title != akseq::codec::n64::n64SfxRowLabel(enumerated->rows[i])) {
+          identityHolds = false;
+          break;
+        }
+      }
+    }
+    check(identityHolds,
+          "n7b catalogue: every row is a SoundEffect with sourceIndex == its enumerated position and the honest label");
+    const auto& last = catalogue->soundEffects.back();
+    check(last.title == "ENGINE_ONLY_SFX" && !last.verified,
+          "n7b catalogue: the honest engine-only summary row is kept but marked unverified");
+    int unverified = 0;
+    for (const auto& row : catalogue->soundEffects) {
+      if (!row.verified) ++unverified;
+    }
+    check(unverified == 1, "n7b catalogue: only the class row is unverified (no fabricated ids)");
+  }
+  // Zelda64: same conversion over the font fixture.
+  {
+    const auto set = makeZeldaBankSet(true, true);
+    if (!set.ok()) {
+      check(false, "n7b catalogue: zelda fixture builds");
+      return;
+    }
+    const auto catalogue = catalogueN64SoundEffects(*set);
+    check(catalogue.ok() && catalogue->music.empty() && catalogue->soundEffects.size() == 3,
+          "n7b catalogue: zelda catalogue has 3 effect rows and no music rows");
+    if (catalogue.ok() && catalogue->soundEffects.size() == 3) {
+      check(catalogue->soundEffects[0].title == "FONT_SFX_0_000" &&
+                catalogue->soundEffects[1].title == "FONT_SFX_0_001" &&
+                catalogue->soundEffects[2].title == "ENGINE_ONLY_SFX",
+            "n7b catalogue: zelda titles are the honest row labels");
+    }
+  }
+  // The conversion overload over an already-enumerated catalogue keeps the caller's identity text.
+  {
+    akseq::codec::n64::N64SfxCatalogue empty;
+    const auto conversion = catalogueFromN64SoundEffects(empty, "A set", "n64");
+    check(conversion.soundEffects.empty() && conversion.music.empty() && conversion.sourceName == "A set" &&
+              conversion.driverId == "n64",
+          "n7b catalogue: the conversion overload accepts an enumerated catalogue and its identity text");
+    const auto unnamed = catalogueFromN64SoundEffects(empty, "");
+    check(unnamed.sourceName == "N64 set", "n7b catalogue: an unnamed set gets the honest fallback");
+  }
+  // A set whose SFX class is NOT enumerable fabricates nothing: zero decodable effects, exactly ONE summary
+  // row, and the enumeration's one report line stating the zero (docs/168 §168.10 acceptance item 2).
+  {
+    auto shortSequence = makeSm64SoundPlayer();
+    shortSequence.resize(0x100);
+    const std::vector<N64SetInput> inputs = {
+        input(N64BlobKind::Sequence, "00_sound_player_short", shortSequence)};
+    const auto set = makeSet(inputs, MmlAbiId::Sm64);
+    if (set.ok()) {
+      const auto catalogue = catalogueN64SoundEffects(*set);
+      check(catalogue.ok() && catalogue->music.empty() && catalogue->soundEffects.size() == 1,
+            "n7b catalogue: a non-enumerable set offers exactly one row (the honest summary)");
+      if (catalogue.ok() && catalogue->soundEffects.size() == 1) {
+        check(!catalogue->soundEffects[0].verified &&
+                  catalogue->soundEffects[0].title == "ENGINE_ONLY_SFX",
+              "n7b catalogue: the summary row is unverified and carries the honest id");
+      }
+      const auto enumerated = akseq::codec::n64::enumerateN64SoundEffects(*set);
+      check(enumerated.ok() && enumerated->reportLine.find("0 of 624") != std::string::npos,
+            "n7b catalogue: the enumeration's one report line states zero readable entries");
+    }
+  }
+}
+
+// ---- N7b: the fixture-gated REAL section (read-only) ----------------------------------------------
+
+[[nodiscard]] std::string environmentText(const char* name) {
+#ifdef _MSC_VER
+  char* value = nullptr;
+  std::size_t length = 0;
+  if (_dupenv_s(&value, &length, name) != 0 || value == nullptr) return {};
+  std::string text(value);
+  std::free(value);
+  return text;
+#else
+  const char* value = std::getenv(name);
+  return value == nullptr ? std::string() : std::string(value);
+#endif
+}
+
+[[nodiscard]] const akseq::codec::n64::N64SfxRow* firstRowOfKind(const N64SfxCatalogue& catalogue,
+                                                                N64SfxKind kind) {
+  for (const N64SfxRow& row : catalogue.rows) {
+    if (row.kind == kind) return &row;
+  }
+  return nullptr;
+}
+
+[[nodiscard]] const akseq::codec::n64::N64SfxRow* lastRowOfKind(const N64SfxCatalogue& catalogue,
+                                                               N64SfxKind kind) {
+  const N64SfxRow* found = nullptr;
+  for (const N64SfxRow& row : catalogue.rows) {
+    if (row.kind == kind) found = &row;
+  }
+  return found;
+}
+
+void printSfxReport(const N64Import& imported) {
+  for (const std::string& line : imported.stats.diagnostics) {
+    if (line.rfind("sfx:", 0) == 0 || line.rfind("bank:", 0) == 0) {
+      std::printf("    %s\n", line.c_str());
+    }
+  }
+}
+
+// The real extracted OoT set, when the census fixture exists. Pins the measured 177 font SFX entries for the
+// documented build (Audiobank 117,328 B / Audiotable 4,590,288 B / 109 sequence files, docs/166 §3.5,
+// docs/170 §3/§8), decodes the first and last offered row and prints their report lines. A different build is
+// reported and only its own measurement is required (never silently treated as the documented one).
+void realOotSection(const std::filesystem::path& root, bool* ran) {
+  std::filesystem::path ootPath = root / "scratch" / "n64" / "work" / "census" / "oot";
+  std::error_code ec;
+  if (!std::filesystem::is_directory(ootPath, ec)) {
+    std::printf("SKIP n64_sfx: real OoT section (no scratch/n64/work/census/oot under AKSEQ_N64_DIR)\n");
+    return;
+  }
+  *ran = true;
+  std::string detail;
+  auto built = akseq::codec::n64::buildSetFromExtractedFiles(ootPath, MmlAbiId::Unknown, &detail);
+  check(built.ok(), "real oot: the extracted census set builds");
+  if (!built.ok()) {
+    std::printf("  %s\n", built.error.detail.c_str());
+    return;
+  }
+  std::error_code sizeError;
+  const auto bankBytes = std::filesystem::file_size(ootPath / "segments" / "Audiobank", sizeError);
+  const bool documentedBuild = !sizeError && bankBytes == 117328u;
+  std::printf("  [M] real oot: set %zu bytes, source '%s', Audiobank %llu B (documented build: %s)\n",
+              built->bytes.size(), built->sourceName.c_str(),
+              static_cast<unsigned long long>(bankBytes), documentedBuild ? "yes" : "no");
+
+  const auto catalogue = akseq::codec::n64::enumerateN64SoundEffects(*built);
+  check(catalogue.ok(), "real oot: the extracted set enumerates");
+  if (!catalogue.ok()) {
+    std::printf("  %s\n", catalogue.error.detail.c_str());
+    return;
+  }
+  int fontRows = 0;
+  int classRows = 0;
+  for (const N64SfxRow& row : catalogue->rows) {
+    if (row.kind == N64SfxKind::FontSfxList) ++fontRows;
+    if (row.kind == N64SfxKind::EngineIoUnenumerable) ++classRows;
+  }
+  std::printf("  [M] real oot: %d font SFX row(s), %d class row(s); report: %s\n", fontRows, classRows,
+              catalogue->reportLine.c_str());
+  for (const std::string& diagnostic : catalogue->diagnostics) {
+    std::printf("    diag: %s\n", diagnostic.c_str());
+  }
+  check(classRows == 1, "real oot: exactly one honest unenumerable-class row");
+  if (documentedBuild) {
+    check(fontRows == 177, "real oot: 177 font SFX entries (docs/170 §8: fonts 0/1 = 136 + 41)");
+  } else {
+    std::printf("  [M] real oot: different build, pinning its own measurement of %d font SFX row(s)\n",
+                fontRows);
+    check(fontRows >= 1, "real oot: a different documented extraction still enumerates font SFX rows");
+  }
+  if (documentedBuild && fontRows == 177) {
+    check(lastRowOfKind(*catalogue, N64SfxKind::FontSfxList)->id == "FONT_SFX_1_040",
+          "real oot: the last offered font row is FONT_SFX_1_040 (font 1 has 41 entries)");
+  }
+  const N64SfxRow* first = firstRowOfKind(*catalogue, N64SfxKind::FontSfxList);
+  const N64SfxRow* last = lastRowOfKind(*catalogue, N64SfxKind::FontSfxList);
+  if (first == nullptr || last == nullptr) {
+    check(false, "real oot: the catalogue offers a first and a last font SFX row");
+    return;
+  }
+  std::printf("  [M] real oot first row: %s (font %d SFX-list %d sample %d)\n", first->id.c_str(), first->fontId,
+              first->sfxListIndex, first->sampleIndex);
+  const auto firstDecoded = decodeN64SoundEffect(*built, *first);
+  check(firstDecoded.ok(), "real oot: the first offered font row decodes");
+  if (firstDecoded.ok()) {
+    std::printf("  [M] real oot first row document: tracks %zu, notes %d, program sites %d, hasBank %s, "
+                "articulations %zu\n",
+                firstDecoded->sequence.tracks.size(), firstDecoded->stats.notes,
+                firstDecoded->stats.programSites, firstDecoded->hasBank ? "true" : "false",
+                firstDecoded->bank.articulations.size());
+    check(!firstDecoded->sequence.tracks.empty() && firstDecoded->stats.notes >= 1,
+          "real oot: the first offered font row decodes to a non-empty document");
+    if (documentedBuild) {
+      check(first->fontId == 0 && first->sfxListIndex == 0 && first->sampleIndex == 3,
+            "real oot: first row measured handle (font 0 SFX-list 0 -> sample 3)");
+      check(firstDecoded->hasBank && firstDecoded->bank.articulations.size() == 1,
+            "real oot: first row real TunedSample transcodes to exactly one articulation");
+      check(firstDecoded->stats.notes == 1, "real oot: first row document is the one-note one-shot");
+      check(reportContains(*firstDecoded, "tuning 0.625000"),
+            "real oot: first row report states its measured TunedSample tuning 0.625000");
+    }
+    printSfxReport(*firstDecoded);
+  } else {
+    std::printf("  first-row refusal: %s\n", firstDecoded.error.detail.c_str());
+  }
+  std::printf("  [M] real oot last row: %s (font %d SFX-list %d sample %d)\n", last->id.c_str(), last->fontId,
+              last->sfxListIndex, last->sampleIndex);
+  const auto lastDecoded = decodeN64SoundEffect(*built, *last);
+  check(lastDecoded.ok(), "real oot: the last offered font row decodes");
+  if (lastDecoded.ok()) {
+    std::printf("  [M] real oot last row document: tracks %zu, notes %d, program sites %d, hasBank %s, "
+                "articulations %zu\n",
+                lastDecoded->sequence.tracks.size(), lastDecoded->stats.notes,
+                lastDecoded->stats.programSites, lastDecoded->hasBank ? "true" : "false",
+                lastDecoded->bank.articulations.size());
+    check(!lastDecoded->sequence.tracks.empty() && lastDecoded->stats.notes >= 1,
+          "real oot: the last offered font row decodes to a non-empty document");
+    if (documentedBuild) {
+      check(last->fontId == 1 && last->sfxListIndex == 40 && last->sampleIndex == 40,
+            "real oot: last row measured handle (font 1 SFX-list 40 -> sample 40)");
+      check(lastDecoded->hasBank && lastDecoded->bank.articulations.size() == 1,
+            "real oot: last row real TunedSample transcodes to exactly one articulation");
+      check(reportContains(*lastDecoded, "tuning 0.500000"),
+            "real oot: last row report states its measured TunedSample tuning 0.500000");
+    }
+    printSfxReport(*lastDecoded);
+  } else {
+    std::printf("  last-row refusal: %s\n", lastDecoded.error.detail.c_str());
+  }
+  const auto catalogueRows = catalogueN64SoundEffects(*built);
+  check(catalogueRows.ok() && catalogueRows->soundEffects.size() == catalogue->rows.size() &&
+            catalogueRows->music.empty(),
+        "real oot: the catalogue conversion offers the enumerated rows and no music rows");
+}
+
+// The real extracted SM64 set, when present: validates the shape-(b) wrapper trick on the game's own 13,456-byte
+// sequence 0 and its real soundref offsets. A row the engine's code cannot turn into a note is a NAMED refusal,
+// so the section reports decoded vs refused rather than requiring every row to decode.
+void realSm64Section(const std::filesystem::path& root, bool* ran) {
+  std::filesystem::path sm64Path = root / "scratch" / "n64" / "work" / "census" / "sm64";
+  std::error_code ec;
+  if (!std::filesystem::is_directory(sm64Path, ec)) {
+    std::printf("SKIP n64_sfx: real SM64 section (no scratch/n64/work/census/sm64 under AKSEQ_N64_DIR)\n");
+    return;
+  }
+  *ran = true;
+  std::string detail;
+  auto built = akseq::codec::n64::buildSetFromExtractedFiles(sm64Path, MmlAbiId::Unknown, &detail);
+  check(built.ok(), "real sm64: the extracted census set builds");
+  if (!built.ok()) {
+    std::printf("  %s\n", built.error.detail.c_str());
+    return;
+  }
+  const auto catalogue = akseq::codec::n64::enumerateN64SoundEffects(*built);
+  check(catalogue.ok(), "real sm64: the extracted set enumerates");
+  if (!catalogue.ok()) {
+    std::printf("  %s\n", catalogue.error.detail.c_str());
+    return;
+  }
+  int offered = 0;
+  for (const N64SfxRow& row : catalogue->rows) {
+    if (row.kind == N64SfxKind::EngineScript) ++offered;
+  }
+  std::printf("  [M] real sm64: %d offered engine-script row(s) of the documented 624; report: %s\n", offered,
+              catalogue->reportLine.c_str());
+  check(offered == 624, "real sm64: the documented US set offers 624 soundref script entries");
+  int decoded = 0;
+  int refused = 0;
+  int probed = 0;
+  int emptyDocuments = 0;
+  std::string firstRefusal;
+  std::string refusedId;
+  for (const N64SfxRow& row : catalogue->rows) {
+    if (row.kind != N64SfxKind::EngineScript) continue;
+    ++probed;
+    const auto decodedRow = decodeN64SoundEffect(*built, row);
+    if (decodedRow.ok()) {
+      ++decoded;
+      if (decodedRow->sequence.tracks.empty() || decodedRow->stats.notes <= 0) ++emptyDocuments;
+    } else {
+      ++refused;
+      if (firstRefusal.empty()) {
+        firstRefusal = row.id + ": " + decodedRow.error.detail;
+        refusedId = row.id;
+      }
+    }
+  }
+  std::printf("  [M] real sm64: %d offered row(s) -> %d decoded, %d named refusal(s)\n", probed, decoded,
+              refused);
+  if (!firstRefusal.empty()) std::printf("    refusal: %s\n", firstRefusal.c_str());
+  check(decoded >= 1, "real sm64: the wrapper decode turns real soundref scripts into documents");
+  check(decoded + refused == probed,
+        "real sm64: every offered row either decodes or is refused by name (no silent drop)");
+  check(emptyDocuments == 0, "real sm64: no decoded real row is an empty document");
+  // THE MEASURED REAL CORPUS (US extracted census, deterministic): 623 of the 624 soundref scripts decode to
+  // a note document; one channel script (block 7 entry 16) carries no note command and is refused by name.
+  check(decoded == 623, "real sm64: 623 of 624 soundref entries decode to a document");
+  check(refused == 1 && refusedId == "SOUNDREF_7_016",
+        "real sm64: exactly one row is refused, and it is block 7 entry 16");
+  check(firstRefusal.find("carries no note command") != std::string::npos,
+        "real sm64: the refusal names the note-less channel script");
+  const N64SfxRow* first = firstRowOfKind(*catalogue, N64SfxKind::EngineScript);
+  const N64SfxRow* last = lastRowOfKind(*catalogue, N64SfxKind::EngineScript);
+  if (first != nullptr) {
+    std::printf("  [M] real sm64 first offered row: %s -> script offset 0x%04x\n", first->id.c_str(),
+                first->scriptOffset);
+    const auto decodedFirst = decodeN64SoundEffect(*built, *first);
+    if (decodedFirst.ok()) {
+      std::printf("  [M] real sm64 first row document: tracks %zu, notes %d, hasBank %s\n",
+                  decodedFirst->sequence.tracks.size(), decodedFirst->stats.notes,
+                  decodedFirst->hasBank ? "true" : "false");
+      printSfxReport(*decodedFirst);
+    }
+  }
+  if (last != nullptr) {
+    std::printf("  [M] real sm64 last offered row: %s -> script offset 0x%04x\n", last->id.c_str(),
+                last->scriptOffset);
+  }
+}
+
+// Runs the real sections; returns true when at least one fixture existed (the exit-3 gate needs the answer).
+[[nodiscard]] bool runRealN64Section() {
+  const std::string rootText = environmentText("AKSEQ_N64_DIR");
+  if (rootText.empty()) {
+    std::printf("SKIP n64_sfx: real set section (AKSEQ_N64_DIR is not set)\n");
+    return false;
+  }
+  const std::filesystem::path root(rootText);
+  bool ran = false;
+  realOotSection(root, &ran);
+  realSm64Section(root, &ran);
+  if (!ran) {
+    std::printf("SKIP n64_sfx: real set section (no census extraction under %s)\n", rootText.c_str());
+  }
+  return ran;
+}
+
 }  // namespace
 
 int main() {
@@ -526,10 +1323,22 @@ int main() {
   testZeldaHappyPath();
   testZeldaDegenerateAndRefusals();
   testSmallHelpers();
-  if (gFailures == 0) {
-    std::printf("n64_sfx: PASS (all checks)\n");
-    return 0;
+  std::printf("n64_sfx: N7b one-document decode + catalogue rows\n");
+  testSm64DecodeSynthetic();
+  testSm64DecodeBrokenScript();
+  testZeldaFontDecodeSynthetic();
+  testZeldaFontDecodeDegraded();
+  testCatalogueConversion();
+  const bool haveRealFixture = runRealN64Section();
+  if (gFailures != 0) {
+    std::printf("n64_sfx: FAIL (%d checks)\n", gFailures);
+    return 1;
   }
-  std::printf("n64_sfx: FAIL (%d checks)\n", gFailures);
-  return 1;
+  if (!haveRealFixture) {
+    std::printf(
+        "n64_sfx: PASS - synthetic checks all passed; real-set section SKIPPED (no AKSEQ_N64_DIR fixture)\n");
+    return 3;  // CTest SKIP_RETURN_CODE: the fixture-gated section (docs/168 §168.10, the n64 family convention)
+  }
+  std::printf("n64_sfx: PASS (all checks, real-set section included)\n");
+  return 0;
 }

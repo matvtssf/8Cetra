@@ -329,6 +329,10 @@ class N64InputDriver final : public InputDriver {
                                                 const ImportOptions& options) const override {
     codec::n64::N64ImportOptions importOptions;
     importOptions.mergeEmptyTracks = options.mergeEmptyTracks;
+    // WHICH SONG OF THE SET (2026-11-09): a set image carries the game's whole sequence list, so the
+    // caller names the member it asked for; the importer refuses an out-of-range index by name. Zero is
+    // the default and every other input kind ignores the field (driver.h's comment).
+    importOptions.sequenceIndex = options.sourceSlot;
     // maxSeconds is a PSF-tag clamp; an extracted set carries its own loop/end data and a ROM its own
     // tables, so there is nothing to clamp here yet (the playback profile decides listen length).
     auto imported = codec::n64::importN64Set(bytes.image, importOptions);

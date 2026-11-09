@@ -81,6 +81,14 @@ struct ImportOptions {
   // FF8/FF9: consolidate tracks whose parts never overlap into a channel when the source has more
   // tracks than the target has voices (the user's "merge tracks with empty parts" switch).
   bool mergeEmptyTracks = true;
+  // WHICH MEMBER OF A MULTI-SONG INPUT TO IMPORT (2026-11-09, the N64 `SetImage` route). The driver
+  // contract hands a driver ONE span, and a loader-built set image carries a whole game's sequences in
+  // that span (docs/167 §167.2.8): "the whole input is these bytes" still holds, but the shell has to say
+  // WHICH song of it it asked for. 0 is the input's first/primary member, which is the honest answer for
+  // every driver that has no member selection, so this is a no-op for all existing inputs. The N64 driver
+  // maps it to `N64ImportOptions::sequenceIndex`; an out-of-range value is the importer's NAMED refusal,
+  // never a silent fallback to member 0 (docs/124 D3's "a row must decode to a real document" rule).
+  int sourceSlot = 0;
   // The container's `length` tag, in seconds, when the caller has it. Some drivers' execution-order
   // walks run longer than the tag says to listen (FF9: median 1.70x, docs/76 Section 5); the tag is
   // what the set intends to be heard, so it clamps the converted span. 0 = no clamp.

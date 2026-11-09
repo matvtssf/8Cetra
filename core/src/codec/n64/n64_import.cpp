@@ -1443,9 +1443,11 @@ void sm64BankPhase(SetImportContext& ctx) {
   phase.programMode = ProgramLineMode::BankBuilt;
 }
 
-// ZELDA64 (`OotSoundfont`): resolve the sequence's font list and parse the referenced soundfonts + sample
-// spans, then ATTEMPT the build. Until the parallel OotSoundfont transcode lands the build refuses by name and
-// this returns a DEGRADED result: the model is complete, the bank is empty, and the report says exactly why.
+// ZELDA64 (`OotSoundfont`): the OotSoundfont twin of `sm64BankPhase` (docs/167 §167.2.5/§167.5). The report's
+// first half parses the sequence's font list and the referenced soundfonts/spans by name; the BUILD then goes
+// through the tested whole-set parser (`parseZelda64BankSet`: per-font slot maps + EnvelopePoint lists +
+// AudioTables records + Audiotable bytes), the Zelda64 program-use collector, and the shared transcode. Any
+// parse/build fault is a DEGRADED value with the model intact and the reason NAMED - never a silent empty bank.
 void zeldaBankPhase(SetImportContext& ctx) {
   N64ImportStats& stats = ctx.out.stats;
   BankPhase& phase = ctx.phase;
@@ -1580,40 +1582,71 @@ void zeldaBankPhase(SetImportContext& ctx) {
   if (!fontListNote.empty()) phase.lines.push_back("bank: " + fontListNote);
   for (const std::string& note : parseNotes) phase.lines.push_back("bank: " + note);
 
-  // ---- the build attempt: succeeds when the parallel OotSoundfont transcode lands ------------------
-  SoundfontSet soundfonts;
-  soundfonts.model = N64BankModel::OotSoundfont;
-  soundfonts.soundfonts = std::move(fonts);
-  soundfonts.sequenceFontList = fontIds;
-  soundfonts.diagnostics = std::move(parseNotes);
+  // ---- THE BUILD: the tested whole-set parser -> the Zelda64 use collector -> the shared transcode -------
+  //
+  // The loop above is the REPORT's parse (font list, counts, sample-span refusals). The transcode's contract
+  // takes the whole `SoundfontSet` - per-font slot maps, EnvelopePoint lists, the AudioTables records and the
+  // Audiotable bytes - and `parseZelda64BankSet` is the parser that produces exactly that shape (the same one
+  // the extracted/ROM route exposes, docs/168 N2b). Re-parse through it rather than reconstructing its four
+  // halves here, so the bank can never be built from a different interpretation than a test's.
+  auto fullParse = parseZelda64BankSet(ctx.set, ctx.sequenceIndex);
+  if (!fullParse.ok()) {
+    phase.label = "N64 Zelda64 bank (EMPTY: the set's Audiobank/Audiotable could not be parsed)";
+    phase.lines.push_back(
+        "bank: EMPTY (degraded: the Zelda64 whole-set parse refused - " +
+        std::string(base::codeName(fullParse.error.code)) + ": " + fullParse.error.detail +
+        "; the sequence's canonical model is complete and imported - N2b)");
+    phase.programMode = ProgramLineMode::BankDegraded;
+    return;
+  }
+  SoundfontSet soundfonts = std::move(fullParse.value);
+  // THE SEQUENCE'S USES (docs/166 §7.4): the channel `font` operand maps REVERSED through the sequence's
+  // gSequenceFontTable list, and the layer operand classifies instrument / SFX list / drums / synthetic wave.
+  // The collector is the N1 -> N2 hand-off, so an unresolved operand is counted and named, not guessed.
+  N64ProgramUseList uses = collectZelda64ProgramUses(ctx.mml, ctx.abi, soundfonts.sequenceFontList);
+  stats.bankUses = static_cast<int>(uses.uses.size());
+  std::string fontListText;
+  for (const int fontId : soundfonts.sequenceFontList) {
+    if (!fontListText.empty()) fontListText += ",";
+    fontListText += std::to_string(fontId);
+  }
+  phase.lines.push_back("bank: program uses: " + std::to_string(uses.uses.size()) + " unique use(s) (" +
+                        std::to_string(uses.usesDeduped) + " deduped, " +
+                        std::to_string(uses.unresolvedOperands) + " unresolved operand(s)); sequence font list [" +
+                        fontListText + "]");
+  for (const std::string& diagnostic : uses.diagnostics) phase.lines.push_back("bank: " + diagnostic);
+
   N64BankOptions bankOptions = ctx.options.bank;
   if (bankOptions.songLabel.empty()) bankOptions.songLabel = ctx.sequenceLabel;
-  Result<N64BankBuild> built = buildN64Bank(soundfonts, {}, bankOptions);
+  Result<N64BankBuild> built = buildN64Bank(soundfonts, uses.uses, bankOptions);
   if (built.ok() && !built.value.bank.articulations.empty()) {
     fillBankRowsFromBuild(built.value, ctx.out);
     phase.label = "N64 Zelda64 bank (" + std::to_string(stats.bankRecords) + " soundfont(s), " +
-                  std::to_string(stats.bankArticulations) + " articulation(s))";
-    phase.lines.push_back("bank: transcode: " + std::to_string(stats.bankArticulations) +
-                          " articulation(s) from " + std::to_string(stats.bankSamples) +
-                          " transcoded sample payload(s) (" + std::to_string(stats.bankSourceSampleBytes) +
-                          " source -> " + std::to_string(stats.bankEncodedSampleBytes) +
-                          " PSX-ADPCM bytes); ARAM " + plusMinusBytes(stats.bankFitsAram));
-    for (const std::string& diagnostic : built.value.diagnostics) {
-      phase.lines.push_back("bank: " + diagnostic);
-    }
+                  std::to_string(stats.bankArticulations) + " articulation(s), " +
+                  std::to_string(stats.bankSamples) + " sample(s))";
+    phase.lines.push_back(
+        "bank: transcode: " + std::to_string(stats.bankUsesResolved) + " of " +
+        std::to_string(stats.bankUses) + " program use(s) resolved to " +
+        std::to_string(stats.bankArticulations) + " articulation(s) from " +
+        std::to_string(stats.bankSamples) + " transcoded sample payload(s) (" +
+        std::to_string(stats.bankSourceSampleBytes) + " source -> " +
+        std::to_string(stats.bankEncodedSampleBytes) + " PSX-ADPCM bytes); ARAM " +
+        plusMinusBytes(stats.bankFitsAram) + "; worst SNR " +
+        std::to_string(static_cast<int>(std::lround(stats.bankWorstSnrDb))) + " dB; worst loop " +
+        std::to_string(stats.bankWorstLoopCents) + " cent");
+    for (const std::string& diagnostic : soundfonts.diagnostics) phase.lines.push_back("bank: " + diagnostic);
+    for (const std::string& diagnostic : built.value.diagnostics) phase.lines.push_back("bank: " + diagnostic);
     phase.programMode = ProgramLineMode::BankBuilt;
     return;
   }
   const std::string why =
-      built.ok() ? "the builder returned an empty bank (no Zelda64 program-use collector exists yet)"
+      built.ok() ? "the builder returned an empty bank (no program use resolved to a decodable sample)"
                  : std::string(base::codeName(built.error.code)) + ": " + built.error.detail;
-  phase.label = "N64 Zelda64 bank (EMPTY: the OotSoundfont transcode path is not built yet)";
+  phase.label = "N64 Zelda64 bank (EMPTY: the OotSoundfont transcode refused)";
   phase.lines.push_back(
-      "bank: EMPTY (degraded: the Zelda64 soundfont transcode path is not built yet - " + why +
+      "bank: EMPTY (degraded: the Zelda64 bank build refused - " + why +
       "; the sequence's canonical model is complete and imported - N2b)");
-  for (const std::string& diagnostic : built.value.diagnostics) {
-    phase.lines.push_back("bank: " + diagnostic);
-  }
+  for (const std::string& diagnostic : built.value.diagnostics) phase.lines.push_back("bank: " + diagnostic);
   phase.programMode = ProgramLineMode::BankDegraded;
 }
 
@@ -2021,8 +2054,12 @@ Result<N64Import> importN64Set(const N64SetImage& set, const N64ImportOptions& o
   } else {
     zeldaBankPhase(ctx);
   }
+  // THE BANK'S IDENTITY, ALWAYS (docs/167 §167.2.7: `bankLabel` is "the built bank's identity", and for a
+  // degraded result the named reason). Both bank phases already put that in `phase.label`; filling it only on
+  // the degraded path left a BUILT bank reporting an empty label, which the shell's Song Info and report
+  // printed as a blank where the bank belongs.
+  out.bankLabel = ctx.phase.label;
   if (!out.hasBank) {
-    out.bankLabel = ctx.phase.label;
     out.bank = play::AkaoBank{};
   }
 

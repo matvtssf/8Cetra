@@ -2346,5 +2346,6 @@ score.inst_changes = 楽器切替
 score.inst_changes.hint = 譜面上の楽器切り替え指示 (-> 楽器名) の表示/非表示
 io.filter.n64Rom = N64 ROM ファイル (*.z64 *.n64 *.v64)
 io.filter.usf = N64 USF セット (*.miniusf *.usf *.usflib)
-status.n64.pending = N64 ROM を認識しました。アプリ内の ROM インポート経路は次の増分です（パーサー・バンク構築・セット・インポートは psfinfo --n64-import でヘッドレス検証済み）
+status.n64.loaded = N64: {file} から {title} — {songs} 曲。ほかの曲はソングリストから選べます
+songlist.badge.n64 = N64
 status.usf.player = USF の再生は同梱のスタンドアロン USF Player EXE (scratch/n64/usf-player) で行います

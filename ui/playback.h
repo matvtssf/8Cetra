@@ -134,7 +134,15 @@ class Playback {
             // load leaves it false: a different song, output target or sample bank must not inherit the old
             // performance's voices, and those loads are not edits of what is playing. Only the seamless reload
             // can use it; a stopped transport has nothing to carry.
-            bool carrySoundingState = false);
+            bool carrySoundingState = false,
+            // OPEN A SOURCE WHOSE BANK IS A NAMED DEGRADED STATE. The N64 import is the first source that can
+            // be complete as a DOCUMENT and have no transcoded bank (a Zelda64 set before its soundfont
+            // transcode applies says so by name); refusing the whole open withholds a real song, while
+            // pretending it plays the game's samples would be a lie. With this true, a load that finds no bank
+            // falls back to the Player's own documented SYNTHETIC PREVIEW BANK and the bank line is labelled
+            // `bankOverrideLabel + " (preview bank)"`, so the transport says which bank is heard. Default
+            // false: every existing caller keeps the "no Akao bank in this image" refusal.
+            bool allowPreviewBankWhenNoBank = false);
 
   // WHETHER THE LAST `load` KEPT THE SONG PLAYING ACROSS THE RELOAD — the seamless edit path.
   //

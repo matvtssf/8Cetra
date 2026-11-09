@@ -105,6 +105,10 @@ try {
 $ff6 = Join-Path $root "FF6SNES\Final Fantasy VI (Japan).sfc"
 $psf = Join-Path $root "FF7PSF\101 The Prelude.minipsf"
 $nes = Join-Path $root "FF123NES\Final Fantasy (USA).nes"
+# THE N64 ROUTE'S FIXTURE ROOT (docs/165-170, 2026-11-09): the open route takes the user's source path, and
+# the self-test finds the fixtures through this environment variable rather than a compiled-in path. It is
+# READ-ONLY: the check opens the ROMs/extracted sets and never writes them.
+$env:AKSEQ_N64_DIR = $root
 
 # flag, extra argument array, what fixture it needs
 $cases = @(
@@ -167,7 +171,14 @@ $cases = @(
   # `.spc` chosen from FF5SNES — both directories are compiled into the app (`AKSEQ_FIXTURE_DIR` /
   # `AKSEQ_SPC_FIXTURE_DIR`), so the FOLDERS are what it needs.
   @{ flag = "selftest-hex";          args = @();                                                        needs = "the FF7 PSF + FF5 SPC folders";
-     needsPaths = @("FF7PSF", "FF5SNES") }
+     needsPaths = @("FF7PSF", "FF5SNES") },
+  # THE NINTENDO 64 OPEN ROUTE (docs/165-170, 2026-11-09): a ROM/extracted set -> the loader-built set
+  # image (SM64 structural locator; extracted-directory roles) -> the registered `n64` driver import ->
+  # the session, plus the Song List rows. The SM64 ROM is the audible proof; the extracted OoT set and the
+  # Zelda64 ROM are reported when present (the ROM's locator is a named refusal until its increment lands,
+  # which the check prints as a SKIP-of-the-locator rather than a failure). `AKSEQ_N64_DIR` is set above.
+  @{ flag = "selftest-n64";          args = @();                                                        needs = "the Mario64N64 fixture folder";
+     needsPaths = @("Mario64N64") }
 )
 
 $rows = @()

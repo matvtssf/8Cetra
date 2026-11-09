@@ -18,6 +18,8 @@
 #include "insert_dialogs.h"  // `InsertPosition`, shared by the Insert handlers and the dialogs
 #include "mml_view.h"
 #include "hex_view.h"  // `HexPane`: the hex viewer that shares the MML tab (docs/89)
+#include "n64_preview.h"  // the N64 loader-built set image + driver import (docs/165-170)
+#include "akseq/codec/n64/n64_sfx.h"  // the N64 Sound Effects tab's enumeration/decode (docs/167 §167.7)
 #include "song_list_dialog.h"  // SongListDialog::Mode — the modal the song list became
 #include "song_list_pane.h"
 #include "song_panel.h"
@@ -864,6 +866,36 @@ class MainWindow : public QMainWindow {
   // the FC/NES picker uses. A single fresh import cannot reproduce it, which is why the existing fresh-load
   // checks were all green while the pane showed FF7 names. Needs `--nes-rom`.
   [[nodiscard]] std::vector<std::string> nesImportSelfTest();
+
+  // ---- THE NINTENDO 64 FAMILY (docs/165-170, 2026-11-09) --------------------------------------------
+  //
+  // The N64 source is a ROM or an extracted set, and NEITHER is what the registered `n64` driver reads: a
+  // loader builds the family's SET IMAGE first (`ui/n64_preview.h`'s `loadN64SetFromPath`), then the driver
+  // imports the chosen song of it (`ImportOptions::sourceSlot`, the member-selection field added for this
+  // family). Open picker and Song List click both land in these shipping entry points; the `ForCheck` twin
+  // runs the identical route and returns the outcome instead of a status message, so a script cannot pass on
+  // a path the user does not take (AGENTS.md section 5's wiring rule).
+  void openN64Rom(const std::filesystem::path& romOrSetPath);
+  bool openN64Song(int songIndex, QString* error = nullptr);
+  bool openN64FileForCheck(const std::filesystem::path& path, int songIndex, QString* error);
+  // ONE SOUND EFFECT OF THE OPENED SET, like a music row (docs/167 §167.7 rule 2: an effect row decodes to
+  // the same `ImportedSong` a song does, so the session cannot tell them apart). `sfxIndex` is the row's
+  // position in `n64SfxRows_`; the decode itself is N7b's `decodeN64SoundEffect`.
+  bool openN64SoundEffect(int sfxIndex, QString* error = nullptr);
+  // How many songs the opened set offers, which one the session imported, and their titles.
+  [[nodiscard]] std::size_t n64SongCount() const { return n64Songs_.size(); }
+  [[nodiscard]] int n64ActiveSongIndex() const { return activeN64SongIndex_; }
+  [[nodiscard]] std::vector<std::string> n64SongTitles() const;
+  // WHAT THE LAST N64 IMPORT ACTUALLY LOADED, as printable lines (the `snesImportReport`/`nesImportReport`
+  // shape): the driver's own report, the set/bank identity and the model counts.
+  [[nodiscard]] std::vector<std::string> n64ImportReport() const { return n64ImportReport_; }
+  // THE N64 OPEN ROUTE, HEADLESS. Drives the SAME `openN64FileForCheck` the Open picker's route reaches, on
+  // whatever the `AKSEQ_N64_DIR` fixture root names (an SM64 `.z64`, an extracted OoT set directory, or a
+  // Zelda64 ROM whose locator this build may or may not have yet), and reports the numbers a screenshot
+  // cannot see: the located song count, the imported song's tracks/notes, the bank label or its named
+  // degraded reason, and the source identity. A line containing FAIL makes `--selftest-n64` exit non-zero;
+  // an absent fixture is reported as SKIP, never as a pass.
+  [[nodiscard]] std::vector<std::string> n64ImportSelfTest();
   // THE SONG LIST'S OWN PREVIEW, FOR EACH DRIVER THAT HAS A DOCUMENT SET. The user's report - "FF8 and
   // FF9 music previewing in the song list in the sidebar and open modals are not previewing music" - is
   // about `previewPlaySong`, the one function both surfaces reach. This drives the SHIPPING function (not
@@ -1936,6 +1968,42 @@ class MainWindow : public QMainWindow {
   std::vector<akseq::codec::snes::SnesSongEntry> snesSongs_;
   int activeSnesSongIndex_ = -1;
 
+  // ---- THE NINTENDO 64 SOURCE (docs/165-170, 2026-11-09) ---------------------------------------------
+  // `n64Set_` is the loader-built set image the `n64` driver reads (`ui/n64_preview.h`); `n64Songs_` is its
+  // Sequence-blob offer in table order; `activeN64SongIndex_` is the set index the session imported, which
+  // is what the Song List's "[Active]" marker and a refresh hand back. A source switch leaves this state in
+  // place but INERT: every list surface gates on `isN64SetOpen()`, which also requires `driverId_ == "n64"`,
+  // so a stale set can never answer for another source's song (the FF1 catalogue defect docs/124 records).
+  akseq::codec::n64::N64SetImage n64Set_;
+  std::vector<akseq::ui::N64SongEntry> n64Songs_;
+  std::filesystem::path n64SourcePath_;
+  std::string n64SourceName_;
+  std::string n64AbiName_;
+  int activeN64SongIndex_ = -1;
+  int activeN64SfxRow_ = -1;
+  // THE SET'S SOUND-EFFECT CATALOGUE (N7b): enumerated once when the set is installed, so the tab, the row
+  // handling and the open path all take the same index space (`decodeN64SoundEffect` takes a position in
+  // `rows`; the EngineIoUnenumerable summary row is kept but refuses by name, it has no document).
+  akseq::codec::n64::N64SfxCatalogue n64SfxCatalogue_;
+  std::vector<std::string> n64ImportReport_;
+  // THE ONE ADOPTION BODY for an N64 import (a song or a sound effect — the codec returns the SAME
+  // `N64Import` for both, docs/167 §167.7 rule 2): install the model, the bank (or the named degraded
+  // preview-bank state), the report and the session's source identity. `songIndex`/`sfxRow` are the active
+  // rows the Song List marks; one of them is -1. `provenance` is the report's `source:` line.
+  bool loadN64ImportedSong(akseq::driver::ImportedSong&& imported, std::string displayTitle,
+                           std::string provenance, int songIndex, int sfxRow, QString* error);
+  [[nodiscard]] bool isN64SetOpen() const noexcept {
+    return driverId_ == "n64" && !n64Set_.bytes.empty() && !n64Songs_.empty();
+  }
+  // Install a loaded source's set state (the loader's offer) without importing anything: `openN64Rom` and the
+  // headless entry point share this so the two cannot install different state. Returns false with a sentence
+  // when the source is not one this build can hold.
+  bool adoptN64Source(akseq::ui::N64LoadedSet&& loaded, const std::filesystem::path& path,
+                      QString* error);
+  // Clear the open-source state (bytes kept nowhere: the document belongs to the load that set it). Called
+  // by `openN64Rom` before it installs a new set; the other routes leave it inert via `isN64SetOpen`.
+  void clearN64SourceState();
+
   // =============================================================================================
   // THE SOUND-EFFECT TAB AND ISO SOURCES (docs/124, 2026-10-22)
   // =============================================================================================
@@ -1984,6 +2052,7 @@ class MainWindow : public QMainWindow {
   [[nodiscard]] akseq::collection::SongCatalog nesCollectionCatalog() const;
   [[nodiscard]] akseq::collection::SongCatalog snesCollectionCatalog() const;
   [[nodiscard]] akseq::collection::SongCatalog isoCollectionCatalog() const;
+  [[nodiscard]] akseq::collection::SongCatalog n64CollectionCatalog() const;
   // THE SELECTED ROW ON WHICHEVER SURFACE IS CURRENTLY ASKING. The modal wins when it is open (it is the
   // surface the user clicked), else the persistent sidebar tab. Null in folder mode, which has no
   // catalogue - the folder branch keeps its path-indexed behaviour.

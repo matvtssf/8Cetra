@@ -437,6 +437,11 @@ void SongListPane::retranslate() {
     case Mode::Iso:
       badgeLabel_->setText(QString::fromStdString(akseq::loc::tr("songlist.badge.iso")));
       break;
+    case Mode::N64:
+      // THE NINTENDO 64 SET (docs/165-170): its songs are the set image's Sequence blobs, so the badge
+      // names the family exactly as the SNES/NES modes name theirs.
+      badgeLabel_->setText(QString::fromStdString(akseq::loc::tr("songlist.badge.n64")));
+      break;
   }
   // THE CATALOGUE OWNS THE COUNT LINE when one is set: it belongs to the tab on show, not to a single
   // legacy list. The badge above is the source's family and does not change with the tab.
@@ -469,6 +474,7 @@ void SongListPane::retranslate() {
         setNesSongs(std::vector<std::string>(nesTitles_), nesDriverId_, row, activeSongRow_);
         break;
       case Mode::Iso:
+      case Mode::N64:
       case Mode::Empty:
         break;
     }
@@ -726,7 +732,8 @@ void SongListPane::syncCatalogChrome() {
   const std::size_t tab = static_cast<std::size_t>(songListTabIndex(activeKind_));
   const auto& rows = catalog_.rows(activeKind_);
   const bool tabbed =
-      hasCatalog_ && (mode_ == Mode::Rom || mode_ == Mode::Nes || mode_ == Mode::Iso);
+      hasCatalog_ &&
+      (mode_ == Mode::Rom || mode_ == Mode::Nes || mode_ == Mode::Iso || mode_ == Mode::N64);
   if (tabBar_ != nullptr) {
     // The tab bar is set from the state, not the other way round: `onTabChanged` reacts to a click,
     // and this path must not feed the click back in.
@@ -743,6 +750,9 @@ void SongListPane::syncCatalogChrome() {
       break;
     case Mode::Iso:
       badgeLabel_->setText(QString::fromStdString(akseq::loc::tr("songlist.badge.iso")));
+      break;
+    case Mode::N64:
+      badgeLabel_->setText(QString::fromStdString(akseq::loc::tr("songlist.badge.n64")));
       break;
     case Mode::Empty:
     case Mode::Folder:

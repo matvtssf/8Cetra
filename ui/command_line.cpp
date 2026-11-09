@@ -51,6 +51,27 @@ void registerOptions(QCommandLineParser& parser, CommandLineOptions& opts) {
                                    QStringLiteral("With --nes-rom, import song N (0-based)."),
                                    QStringLiteral("N"));
   parser.addOption(opts.nesSongOption);
+  // THE NINTENDO 64 ROUTE (docs/165-170, 2026-11-09). The family's input is a loader-built SET IMAGE, so the
+  // headless entry point takes the user's SOURCE (ROM / extracted directory / set-image file) and the member
+  // index; `--n64-rom` runs the same open + import path the Open picker and the Song List click run.
+  // `--selftest-n64` drives that route against the user's fixtures and exits, like every other selftest.
+  opts.n64RomOption = QCommandLineOption(
+      QStringLiteral("n64-rom"),
+      QStringLiteral("Open a Nintendo 64 source (.z64/.n64/.v64 ROM, extracted set directory, or N64S set "
+                     "image) and import a song."),
+      QStringLiteral("path"));
+  parser.addOption(opts.n64RomOption);
+  opts.n64SongOption = QCommandLineOption(
+      QStringLiteral("n64-song"),
+      QStringLiteral("With --n64-rom, import set member N (0-based; member 0 is the engine's SFX program on "
+                     "both ABIs; omitted = the first music member)."),
+      QStringLiteral("N"));
+  parser.addOption(opts.n64SongOption);
+  opts.n64TestOption = QCommandLineOption(
+      QStringLiteral("selftest-n64"),
+      QStringLiteral("Open the AKSEQ_N64_DIR fixtures through the shipping N64 route, report the located "
+                     "songs/imported model/bank, then exit."));
+  parser.addOption(opts.n64TestOption);
   // EXPORT THE PSF WITHOUT A DIALOG. The export was reachable only through the Export dialog's PSF
   // tab, so no script could check what the file it writes actually CONTAINS - which is exactly where
   // the two reported defects lived ("the PSF export still exports the FF7 samples even though we've

@@ -1622,7 +1622,8 @@ void Playback::setNoteVelocities(std::shared_ptr<const akseq::edit::NoteVelociti
 bool Playback::load(const akseq::codec::akao::Sequence& seq, const std::vector<std::uint8_t>& image,
                     double playbackSeconds, double fadeSeconds, std::string* error,
                     std::shared_ptr<const akseq::play::AkaoBank> bankOverride,
-                    const std::string& bankOverrideLabel, bool carrySoundingState) {
+                    const std::string& bankOverrideLabel, bool carrySoundingState,
+                    bool allowPreviewBankWhenNoBank) {
   // THE SEAMLESS RELOAD DECISION IS MADE LOWER DOWN, AFTER EVERYTHING THAT CAN FAIL.
   //
   // A model edit (a note, an effect node, a tempo, a reverb preset) funnels through this call, and the version
@@ -1672,15 +1673,25 @@ bool Playback::load(const akseq::codec::akao::Sequence& seq, const std::vector<s
   } else {
     auto found = akseq::play::AkaoBank::find(image_);
     if (!found) {
-      if (error) *error = "no Akao bank in this image";
-      status_ = "silent: no bank";
-      // THE NAME MUST NOT OUTLIVE THE BANK. `bankName_` is what the transport and the status snapshot show;
-      // reporting the previous song's bank over a load that found none is the same lie this file avoids
-      // everywhere else (`Player::bankName` is never invented for a replaced bank).
-      bankName_.clear();
-      return false;
+      if (!allowPreviewBankWhenNoBank) {
+        if (error) *error = "no Akao bank in this image";
+        status_ = "silent: no bank";
+        // THE NAME MUST NOT OUTLIVE THE BANK. `bankName_` is what the transport and the status snapshot show;
+        // reporting the previous song's bank over a load that found none is the same lie this file avoids
+        // everywhere else (`Player::bankName` is never invented for a replaced bank).
+        bankName_.clear();
+        return false;
+      }
+      // THE NAMED CAVEAT PATH (playback.h): a source whose bank is a DEGRADED, named state still opens as a
+      // real document; the Player's own documented fallback — the synthetic preview bank — gives it sound at
+      // the source's own timing, and `bankName_` says which bank is heard. `bank_` stays null on purpose:
+      // nothing may claim the source's samples are loaded.
+      bankName_ = bankOverrideLabel.empty() ? std::string("preview bank (source bank unavailable)")
+                                            : bankOverrideLabel + " (preview bank)";
+      status_ = "playing: preview bank (source bank unavailable)";
+    } else {
+      bank_ = std::make_shared<const akseq::play::AkaoBank>(std::move(*found));
     }
-    bank_ = std::make_shared<const akseq::play::AkaoBank>(std::move(*found));
   }
 
   // ---- THE PLAYER REPLACEMENT, WITH THE ONE FAILING PATH BEHIND US ----------------------------------------

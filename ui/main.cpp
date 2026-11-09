@@ -265,6 +265,8 @@ int main(int argc, char** argv) {
                         parser.isSet(QStringLiteral("ui-strings")) ||
                         parser.isSet(opts.mcpPortOption) ||
                         parser.isSet(opts.nesRomOption) ||
+                        parser.isSet(opts.n64RomOption) ||
+                        parser.isSet(opts.n64TestOption) ||
                         parser.isSet(opts.songTabsOption) ||
                         parser.isSet(opts.isoOption) ||
                         parser.isSet(opts.nesSfxOption) ||
@@ -333,6 +335,31 @@ int main(int argc, char** argv) {
       std::printf("nes-sfx: opened sound effect %d\n", effectIndex);
       std::fflush(stdout);
     }
+  }
+
+  if (parser.isSet(opts.n64RomOption)) {
+    // THE NINTENDO 64 OPEN ROUTE, END TO END (docs/165-170). One call runs the shipping path: read the
+    // user's source (read-only), build/locate the loader's SET IMAGE, install it, and import a member
+    // through the registered `n64` driver. `-1` means "the first music member" (member 0 is the engine's SFX
+    // program on both ABIs), so a bare --n64-rom opens something playable without a second flag.
+    const int index = parser.isSet(opts.n64SongOption) ? parser.value(opts.n64SongOption).toInt() : -1;
+    QString n64Error;
+    if (!window.openN64FileForCheck(akseq::ui::songPath(parser.value(opts.n64RomOption)), index,
+                                    &n64Error)) {
+      std::fprintf(stderr, "--n64-rom: %s\n", n64Error.toUtf8().constData());
+      return 1;
+    }
+    std::printf("n64-rom: %s -> driver n64, member %d of %zu\n",
+                parser.value(opts.n64RomOption).toUtf8().constData(), window.n64ActiveSongIndex(),
+                window.n64SongCount());
+    // EVERY MEMBER'S NAME AND BYTE LENGTH, so the located offer is visible without a screenshot — the same
+    // half the NES/SNES checks print (titles/counts) and the number the Song List rows are built from.
+    const std::vector<std::string> titles = window.n64SongTitles();
+    for (std::size_t i = 0; i < titles.size(); ++i) {
+      std::printf("  member %zu: %s\n", i, titles[i].c_str());
+    }
+    for (const std::string& line : window.n64ImportReport()) std::printf("%s\n", line.c_str());
+    std::fflush(stdout);
   }
 
   if (parser.isSet(opts.romOption)) {
@@ -456,6 +483,7 @@ int main(int argc, char** argv) {
     // Restored previous session state after soft restart
   } else if (!parser.isSet(opts.nesRomOption) && !parser.isSet(opts.spcOption) &&
              !parser.isSet(opts.romOption) && !parser.isSet(opts.newSongOption) &&
+             !parser.isSet(opts.n64RomOption) && !parser.isSet(opts.n64TestOption) &&
              !parser.isSet(opts.isoOption)) {
     // ONLY WHEN NOTHING WAS ASKED FOR. This branch used to fire for `--spc` and `--nes-rom` too, so the
     // status bar said "No song argument. Pass a .minipsf path." over a song those flags had just loaded —
@@ -1268,6 +1296,23 @@ int main(int argc, char** argv) {
         std::printf("  %s\n", line.c_str());
       }
       std::printf("nes import self-test: %s\n", ok ? "PASS" : "FAIL");
+      std::fflush(stdout);
+      quitCleanly(ok ? 0 : 1);
+    });
+  }
+
+  // THE NINTENDO 64 OPEN ROUTE'S SELF-TEST (docs/165-170, 2026-11-09). Drives `openN64FileForCheck` — the
+  // shipping loader + driver import — on whatever `AKSEQ_N64_DIR` names, and reports the located song count,
+  // the imported model and the bank/degraded reason. A FAIL line exits non-zero; absent fixtures are a SKIP,
+  // never a pass.
+  if (parser.isSet(opts.n64TestOption)) {
+    QTimer::singleShot(700, [&window, &app, &quitCleanly]() {
+      bool ok = true;
+      for (const std::string& line : window.n64ImportSelfTest()) {
+        if (line.find("FAIL") != std::string::npos) ok = false;
+        std::printf("  %s\n", line.c_str());
+      }
+      std::printf("n64 import self-test: %s\n", ok ? "PASS" : "FAIL");
       std::fflush(stdout);
       quitCleanly(ok ? 0 : 1);
     });

@@ -24,6 +24,7 @@
 #include "midi_import_dialog.h"  // the MIDI import optimization modal, photographed by --shot-dialog midiimport
 #include "akseq/midi/midi_import.h"
 #include "it_preview.h"  // importItModuleBytes/describe: the `.it` folder row's ONE import route (docs/148)
+#include "n64_preview.h"  // loadN64SetFromPath/importN64SetSong: the N64 loader-built set route (docs/165-170)
 #include "tracker_view.h"
 
 #include "akseq/base/error.h"
@@ -3793,6 +3794,16 @@ void MainWindow::buildUi() {
       if (!ok && !error.isEmpty()) {
         statusBar()->showMessage(uiText("status.load.failed", {{"detail", error.toStdString()}}));
       }
+    } else if (isN64SetOpen() && picked != nullptr) {
+      // THE N64 SET'S ROWS (docs/165-170): a music row is a Sequence-blob index the driver imports; an
+      // effects row is the N7b one-document decode of that row. A row that cannot decode reports its named
+      // reason instead of loading something else (the NES/SNES branches' rule).
+      const bool ok = picked->kind == akseq::collection::SongKind::SoundEffect
+                          ? openN64SoundEffect(picked->sourceIndex, &error)
+                          : openN64Song(picked->sourceIndex, &error);
+      if (!ok && !error.isEmpty()) {
+        statusBar()->showMessage(uiText("status.load.failed", {{"detail", error.toStdString()}}));
+      }
     } else if (!snesSongs_.empty() && picked != nullptr) {
       const bool ok = picked->kind == akseq::collection::SongKind::SoundEffect
                           ? openSnesSoundEffect(picked->sourceIndex, &error)
@@ -7028,12 +7039,17 @@ void MainWindow::onFileOpenRequested() {
       // A DISC IMAGE (docs/124 W4). `openIsoDisc` scans the image and raises the tabbed picker; a
       // non-FF7 or malformed disc is refused by name in the status bar, never silently ignored.
       openIsoDisc(chosenPath);
-    } else if (extension == ".z64" || extension == ".n64" || extension == ".v64") {
-      // AN N64 ROM (2026-11-08, docs/165-170). Recognised and listed now; the in-app set-build + import
-      // route is the next increment (the locator, parser, bank build and `importN64Set` are verified
-      // headless through `psfinfo --n64-import`). Say that plainly instead of letting the PSF loader
-      // refuse the file with a sentence about PS-X EXEs.
-      statusBar()->showMessage(uiText("status.n64.pending"));
+    } else if (akseq::ui::hasN64RomExtension(chosenPath)) {
+      // AN N64 ROM (2026-11-08/09, docs/165-170). The shell builds the loader's SET IMAGE first (the SM64
+      // structural locator in ui/n64_preview.h; a Zelda64 ROM is refused BY NAME until its locator lands),
+      // then the registered `n64` driver imports the chosen song of it. Never the PSF loader: a `.z64` is
+      // not a PS-X EXE and its refusal would be a sentence about the wrong thing.
+      openN64Rom(chosenPath);
+    } else if (!akseq::ui::extractedN64SetRoot(chosenPath).empty()) {
+      // A FILE INSIDE AN EXTRACTED N64 SET. The native dialog returns FILES, not folders, so the set is
+      // recognised by the roles in its parent/grandparent directory (n64_set.h's extracted layout:
+      // Zelda64 `segments/Audioseq`, SM64 `sound_data.ctl`+`.tbl`) and opened as the set it belongs to.
+      openN64Rom(akseq::ui::extractedN64SetRoot(chosenPath));
     } else if (extension == ".miniusf" || extension == ".usf" || extension == ".usflib") {
       // A USF SET (N64): the format is listed so the picker is honest; local playback is the standalone
       // USF Player EXE delivered beside the build (scratch/n64/usf-player, docs/169).
@@ -11699,6 +11715,10 @@ std::vector<std::string> MainWindow::uiStringsReport() const {
   "menu.file.open", "menu.file.saveProject", "io.title.saveProject",
   "io.filter.project", "io.project.opened", "io.project.saved", "io.project.openFailed",
   "io.project.saveFailed",
+  // THE NINTENDO 64 OPEN ROUTE (docs/165-170, 2026-11-09). The status sentence is what a user reads after
+  // opening a ROM or extracted set, and the badge is the Song List's family label; both are resolved
+  // through the catalog at their call sites, so a missing ja entry is a bracketed key in one locale only.
+  "status.n64.loaded", "songlist.badge.n64", "status.usf.player",
   };
   const std::size_t total = sizeof(keys) / sizeof(keys[0]);
   int failed = 0;
@@ -12499,6 +12519,16 @@ void MainWindow::refreshSongListPane() {
     return;
   }
 
+  // 2b. NINTENDO 64 SET mode (docs/165-170, 2026-11-09). Its music rows are the set image's Sequence
+  //     blobs, so a row's `sourceIndex` is the blob position the driver import takes back; the effects
+  //     tab is the N7b enumeration when it has rows and the honest empty-tab sentence when it does not.
+  if (isN64SetOpen()) {
+    songListPane_->setCatalogSongs(n64CollectionCatalog(), SongListPane::Mode::N64, {},
+                                   driverId_, songListPane_->musicRow(), activeN64SongIndex_,
+                                   songListPane_->soundEffectRow(), activeN64SfxRow_);
+    return;
+  }
+
   // 3. SNES ROM mode
   if (!snesSongs_.empty()) {
     songListPane_->setCatalogSongs(snesCollectionCatalog(), SongListPane::Mode::Rom, romInfo_,
@@ -12578,6 +12608,34 @@ akseq::collection::SongCatalog MainWindow::nesCollectionCatalog() const {
     effect.row.kind = akseq::collection::SongKind::SoundEffect;
     catalog.soundEffects.push_back(std::move(effect.row));
   }
+  return catalog;
+}
+
+// THE NINTENDO 64 SET'S OFFER (docs/165-170, 2026-11-09). The music rows are the set image's Sequence
+// blobs in table order: `sourceIndex` is the BLOB POSITION, which is exactly what the driver import takes
+// back (never a game-side sequence id). The effects rows come from the N7b enumeration of the same set
+// (docs/167 §167.7) — one row per decodable effect, plus the honest engine-only summary; an ABI with no
+// enumerable effects contributes zero rows and the tab's "no sound effects detected" sentence is a pass,
+// never a reason to invent one.
+akseq::collection::SongCatalog MainWindow::n64CollectionCatalog() const {
+  akseq::collection::SongCatalog catalog;
+  catalog.driverId = "n64";
+  catalog.sourceName = n64SourceName_.empty() ? std::string("Nintendo 64") : n64SourceName_;
+  catalog.music.reserve(n64Songs_.size());
+  for (std::size_t i = 0; i < n64Songs_.size(); ++i) {
+    const akseq::ui::N64SongEntry& song = n64Songs_[i];
+    // 0/0 means "this family has no byte address to report" — the pane hides the offset/bytes fields
+    // rather than printing a fabricated 0x0 (the FF5/FF6 Song List defect docs/124 §124.1 records). The
+    // member's own byte length IS measured (the set blob's size), so only the address is omitted.
+    catalog.music.push_back(catalogRow(akseq::collection::SongKind::Music, song.title,
+                                       static_cast<int>(i), 0, song.bytes, false, true));
+  }
+  // THE EFFECTS TAB (N7b, docs/167 §167.7): the enumerated catalogue converted by the codec itself, so the
+  // tab's rows, the row's index space and the decode handle cannot drift. The EngineIoUnenumerable summary row
+  // is kept with `verified = false` — it names the class honestly and refuses by name if opened.
+  akseq::collection::SongCatalog sfxCatalog =
+      akseq::codec::n64::catalogueFromN64SoundEffects(n64SfxCatalogue_, catalog.sourceName);
+  catalog.soundEffects = std::move(sfxCatalog.soundEffects);
   return catalog;
 }
 
@@ -18154,6 +18212,294 @@ void MainWindow::openNesRom(const std::filesystem::path& romPath) {
 }
 
 // =============================================================================================
+// THE NINTENDO 64 ROUTE (docs/165-170, 2026-11-09)
+// =============================================================================================
+//
+// WHAT A USER'S "OPEN" MEANS HERE. An N64 source is a ROM or an extracted set, and the registered input
+// driver reads neither: it reads the family's loader-built SET IMAGE (docs/167 §167.2.8), one span carrying
+// the descriptor tables, every sequence, the soundfont and the sample bank. `ui/n64_preview.h` owns that
+// loader half (SM64 structural locator / extracted-directory roles), so this file only installs the result
+// and imports the chosen member through the driver with `ImportOptions::sourceSlot`.
+//
+// THE SOURCE'S STATE IS THE SET, NOT ONE SONG. Opening a ROM lists every member in the Song List; clicking
+// another row re-imports that sequence into the same session — the NES/SNES model, with the catalogue
+// (`n64CollectionCatalog`) as the only list. Sequence 0 is the engine's SFX program on both ABIs (docs/165
+// §3.2, docs/166 §9.4), so the automatic first import is member 1 while one exists: a set that opened on
+// its engine program would look broken while being technically correct.
+//
+// ONE SOURCE AT A TIME, INERT-BY-GATE. A source switch cannot leave this set answering for another source's
+// song: every list surface gates on `isN64SetOpen()`, which requires the session's `driverId_` to be "n64".
+// The N64 loader also clears the NES/SNES/disc state it replaces, the way every other open route does.
+void MainWindow::clearN64SourceState() {
+  n64Set_ = {};
+  n64Songs_.clear();
+  n64SourcePath_.clear();
+  n64SourceName_.clear();
+  n64AbiName_.clear();
+  activeN64SongIndex_ = -1;
+  activeN64SfxRow_ = -1;
+  n64ImportReport_.clear();
+}
+
+bool MainWindow::adoptN64Source(akseq::ui::N64LoadedSet&& loaded, const std::filesystem::path& path,
+                                QString* error) {
+  if (error != nullptr) error->clear();
+  if (loaded.songs.empty() || loaded.set.bytes.empty()) {
+    if (error != nullptr) *error = QStringLiteral("the N64 source carries no sequence members");
+    return false;
+  }
+  // THE PREVIOUS SOURCE'S STATE GOES, and it goes FIRST: a second set opened at the same path must not
+  // inherit the first one's active member or import report.
+  romBytes_.clear();
+  romPath_.clear();
+  nesRomProbe_ = {};
+  activeNesSongIndex_ = -1;
+  activeNesSfxRow_ = -1;
+  snesSongs_.clear();
+  activeSnesSongIndex_ = -1;
+  activeSnesSfxRow_ = -1;
+  romInfo_ = {};
+  clearIsoSourceState();
+  clearN64SourceState();
+
+  n64Set_ = std::move(loaded.set);
+  n64Songs_ = std::move(loaded.songs);
+  n64SourcePath_ = path;
+  n64SourceName_ = loaded.sourceName.empty() ? akseq::ui::pathUtf8(path.filename())
+                                             : std::move(loaded.sourceName);
+  n64AbiName_ = std::move(loaded.abiName);
+  // THE SESSION TARGET. `"n64"` is both the input driver id and the registered N64 output driver's id, so
+  // the same-id rule (registry.h) resolves the target without a special case; `applyOutputTarget` also
+  // re-points the Player's allocation policy and VU/budget surfaces.
+  driverId_ = "n64";
+  applyOutputTarget(outputTargetForLoadedSong(driverId_));
+  // THE DOCUMENT VIEW shows the user's own file for a ROM (the native anchor, docs/167 §167.8.3) and the
+  // loader-built set image for an extracted directory, which has no single file.
+  setLoadedDocument(std::move(loaded.documentBytes), akseq::ui::pathText(path.filename()),
+                    loaded.documentKind.c_str());
+  hexSequenceMatchesImage_ = false;
+  // THE SET'S SOUND-EFFECT CATALOGUE (N7b, docs/167 §167.7): enumerated ONCE here so the effects tab, the row
+  // handling and the open path share one index space. The enumeration is pure and total; a refusal is a NAMED
+  // report line (and leaves a zero-row tab), never a fabricated row.
+  n64SfxCatalogue_ = akseq::codec::n64::N64SfxCatalogue{};
+  {
+    auto sfx = akseq::codec::n64::enumerateN64SoundEffects(n64Set_);
+    if (sfx.ok()) {
+      n64SfxCatalogue_ = std::move(sfx.value);
+    } else {
+      n64SfxCatalogue_.diagnostics.push_back(
+          "SFX enumeration refused: " + std::string(akseq::base::codeName(sfx.error.code)) + ": " +
+          sfx.error.detail);
+    }
+  }
+  return true;
+}
+
+void MainWindow::openN64Rom(const std::filesystem::path& romOrSetPath) {
+  if (playback_.isPlaying()) {
+    playback_.pause();
+    transport_->setPlaying(false);
+  }
+  auto loaded = akseq::ui::loadN64SetFromPath(romOrSetPath);
+  if (!loaded.ok()) {
+    statusBar()->showMessage(uiText("status.load.failed",
+                                    {{"detail", std::string(akseq::base::codeName(loaded.error.code)) +
+                                                    ": " + loaded.error.detail}}));
+    return;
+  }
+  const std::size_t songs = loaded.value.songs.size();
+  const std::string sourceName = loaded.value.sourceName;
+  QString adoptError;
+  if (!adoptN64Source(std::move(loaded.value), romOrSetPath, &adoptError)) {
+    statusBar()->showMessage(uiText("status.load.failed", {{"detail", adoptError.toStdString()}}));
+    return;
+  }
+  statusBar()->showMessage(uiText("status.n64.loaded",
+                                  {{"title", n64SourceName_},
+                                   {"songs", std::to_string(songs)},
+                                   {"file", akseq::ui::pathUtf8(romOrSetPath.filename())}}),
+                           8000);
+  // SOMETHING PLAYS. Member 0 is the engine's SFX program on both ABIs and the Zelda64 extraction also
+  // marks its program/macro blobs `.prg`, so the first MUSIC member is what `defaultN64Member` names
+  // (ui/n64_preview.h) — a set that opened on its engine program would look broken while being correct.
+  const int firstSong = akseq::ui::defaultN64Member(n64AbiName_, n64Songs_);
+  QString importError;
+  if (!openN64Song(firstSong, &importError) && !importError.isEmpty()) {
+    statusBar()->showMessage(uiText("status.load.failed", {{"detail", importError.toStdString()}}));
+  }
+}
+
+// THE ONE ADOPTION BODY (docs/167 §167.7 rule 2: a sound effect and a song are the SAME document type). The
+// caller has already imported — a song through the `n64` driver, an effect through `decodeN64SoundEffect`;
+// this installs the model, the bank (or, for a NAMED degraded bank, the preview-bank caveat), the report and
+// the session's source identity, and marks the active row in whichever tab it lives.
+bool MainWindow::loadN64ImportedSong(akseq::driver::ImportedSong&& imported, std::string displayTitle,
+                                     std::string provenance, int songIndex, int sfxRow, QString* error) {
+  if (error != nullptr) error->clear();
+  if (imported.sequence.tracks.empty()) {
+    if (error != nullptr) *error = QStringLiteral("the N64 import produced no model tracks");
+    return false;
+  }
+  // THE DOCUMENT IS REPLACED, NOT MERGED (the openItModule rule): the model/undo/velocity trio is installed
+  // once, so an undo can never restore a sequence from a different document beside this one's velocity table.
+  clearVelocityExtension();
+  flattened_.clear();  // an N64 import carries no PSX program image: nothing may claim to preserve bytes
+  seq_ = std::move(imported.sequence);
+  songPath_ = akseq::ui::pathText(n64SourcePath_);
+  songDisplayTitle_ = std::move(displayTitle);
+  if (n64SourcePath_.has_parent_path()) songFolder_ = n64SourcePath_.parent_path();
+  songFolderFilePath_ = songPath_;
+  // THE SOURCE'S OWN DRIVER ID: the Song Info pane, the export dialog and output-target resolution key on it
+  // exactly as an IT module sets "it". It also keeps the N64 catalogue gate true (`isN64SetOpen`).
+  driverId_ = imported.sourceDriverId.empty() ? std::string("n64") : imported.sourceDriverId;
+  applyOutputTarget(outputTargetForLoadedSong(driverId_));
+
+  // THE BANK: the N64 import's transcoded PSX bank when the set's bank path built one; an EMPTY bank is a
+  // real, NAMED state (a Zelda64 set whose transcode refused says so in its report), not an error.
+  std::shared_ptr<const akseq::play::AkaoBank> bank;
+  const bool builtBank = !imported.bank.empty();
+  if (builtBank) bank = std::make_shared<const akseq::play::AkaoBank>(std::move(imported.bank));
+  const std::string bankLabel = imported.bankLabel;
+  std::vector<std::uint8_t> noImage;
+  std::string loadError;
+  // A DEGRADED, NAMED BANK STILL OPENS (playback.h's `allowPreviewBankWhenNoBank`): a Zelda64 set whose
+  // soundfont transcode refuses still imports a complete canonical model, so the session must accept it as a
+  // document while the transport's bank line says the heard bank is the preview fallback — the "a song that
+  // opens with a stated caveat is more useful than one that is withheld" rule.
+  if (!playback_.load(seq_, noImage, 0.0, 0.0, &loadError, bank, bankLabel,
+                      /*carrySoundingState=*/false, /*allowPreviewBankWhenNoBank=*/!builtBank)) {
+    if (error != nullptr) {
+      *error = QString::fromStdString(loadError.empty() ? std::string("playback: load failed") : loadError);
+    }
+    return false;
+  }
+  velocities_ = std::make_shared<akseq::edit::NoteVelocities>();
+  importedInstrumentModel_ = std::make_shared<const akseq::config::InstrumentModel>(
+      std::move(imported.instrumentModel));
+  playback_.setNoteVelocities(velocities_);
+  undo_.reset(seq_, *velocities_);
+
+  isNewSong_ = false;
+  selectedEditTrack_ = -1;
+  selectedEditIndex_ = 0;
+  playheadTick_ = 0;
+  lastTick_ = 0;
+  hexSequenceMatchesImage_ = false;
+  snesBankDetail_.clear();
+  replaceSnesBank_ = false;
+  activeN64SongIndex_ = songIndex;
+  activeN64SfxRow_ = sfxRow;
+
+  // THE PRINTABLE REPORT. The driver's own lines are the import contract (every dropped/tallied fact); the
+  // provenance and bank lines are what the Song Info and `--report` surfaces need to say what this IS.
+  n64ImportReport_.clear();
+  n64ImportReport_.push_back("source: " + std::move(provenance));
+  if (!imported.versionText.empty()) n64ImportReport_.push_back("version: " + imported.versionText);
+  n64ImportReport_.push_back(
+      "bank: " + (builtBank ? (bankLabel.empty() ? std::string("built (unnamed)") : bankLabel)
+                            : bankLabel.empty() ? std::string("EMPTY (named in the report)")
+                                                : "EMPTY: " + bankLabel));
+  for (const std::string& line : imported.report) n64ImportReport_.push_back(line);
+
+  refreshEditActions();
+  refreshFromModel();
+  refreshSongListPane();
+  return true;
+}
+
+bool MainWindow::openN64Song(int songIndex, QString* error) {
+  if (error != nullptr) error->clear();
+  if (n64Set_.bytes.empty() || n64Songs_.empty() || songIndex < 0 ||
+      songIndex >= static_cast<int>(n64Songs_.size())) {
+    if (error != nullptr) {
+      *error = QStringLiteral("no such N64 song: %1 (the open set offers %2)")
+                   .arg(songIndex)
+                   .arg(static_cast<int>(n64Songs_.size()));
+    }
+    return false;
+  }
+  auto imported =
+      akseq::ui::importN64SetSong(n64Set_, songIndex, akseq::ui::pathUtf8(n64SourcePath_));
+  if (!imported.ok()) {
+    if (error != nullptr) {
+      *error = QStringLiteral("N64 import: %1: %2")
+                   .arg(QString::fromStdString(akseq::base::codeName(imported.error.code)),
+                        QString::fromStdString(imported.error.detail));
+    }
+    return false;
+  }
+  const akseq::ui::N64SongEntry& member = n64Songs_[static_cast<std::size_t>(songIndex)];
+  std::string provenance = n64SourceName_ + " (" + n64AbiName_ + ", member " +
+                           std::to_string(songIndex) + " \"" + member.title + "\", " +
+                           std::to_string(member.bytes) + " bytes)";
+  return loadN64ImportedSong(std::move(imported.value), member.title, std::move(provenance), songIndex,
+                             -1, error);
+}
+
+bool MainWindow::openN64FileForCheck(const std::filesystem::path& path, int songIndex, QString* error) {
+  if (error != nullptr) error->clear();
+  auto loaded = akseq::ui::loadN64SetFromPath(path);
+  if (!loaded.ok()) {
+    if (error != nullptr) {
+      *error = QStringLiteral("%1: %2")
+                   .arg(QString::fromStdString(akseq::base::codeName(loaded.error.code)),
+                        QString::fromStdString(loaded.error.detail));
+    }
+    return false;
+  }
+  if (!adoptN64Source(std::move(loaded.value), path, error)) return false;
+  // A NEGATIVE index means "the first MUSIC member" (member 0 is the engine's SFX program on both ABIs;
+  // the Zelda64 `.prg` blobs are programs too, ui/n64_preview.h's defaultN64Member).
+  const int slot = songIndex >= 0 ? songIndex : akseq::ui::defaultN64Member(n64AbiName_, n64Songs_);
+  return openN64Song(slot, error);
+}
+
+std::vector<std::string> MainWindow::n64SongTitles() const {
+  std::vector<std::string> titles;
+  titles.reserve(n64Songs_.size());
+  for (const akseq::ui::N64SongEntry& song : n64Songs_) titles.push_back(song.title);
+  return titles;
+}
+
+bool MainWindow::openN64SoundEffect(int sfxIndex, QString* error) {
+  if (error != nullptr) error->clear();
+  if (n64Set_.bytes.empty() || sfxIndex < 0 ||
+      sfxIndex >= static_cast<int>(n64SfxCatalogue_.rows.size())) {
+    if (error != nullptr) {
+      *error = QStringLiteral("no such N64 sound effect: %1 (the open set offers %2)")
+                   .arg(sfxIndex)
+                   .arg(static_cast<int>(n64SfxCatalogue_.rows.size()));
+    }
+    return false;
+  }
+  const akseq::codec::n64::N64SfxRow& row =
+      n64SfxCatalogue_.rows[static_cast<std::size_t>(sfxIndex)];
+  auto decoded = akseq::codec::n64::decodeN64SoundEffect(n64Set_, row);
+  if (!decoded.ok()) {
+    if (error != nullptr) {
+      *error = QStringLiteral("N64 sound effect: %1: %2")
+                   .arg(QString::fromStdString(akseq::base::codeName(decoded.error.code)),
+                        QString::fromStdString(decoded.error.detail));
+    }
+    return false;
+  }
+  // THE SAME DOCUMENT A SONG IS (docs/167 §167.7 rule 2): convert the codec's `N64Import` into the driver's
+  // `ImportedSong` with the driver's own assignments, then run the ONE adoption body above.
+  akseq::driver::ImportedSong song;
+  song.sequence = std::move(decoded.value.sequence);
+  song.bank = std::move(decoded.value.bank);
+  song.bankLabel = std::move(decoded.value.bankLabel);
+  song.sourceDriverId = "n64";
+  song.report = std::move(decoded.value.stats.diagnostics);
+  song.versionText = std::move(decoded.value.versionText);
+  song.songName = std::move(decoded.value.gameName);
+  const std::string label = akseq::codec::n64::n64SfxRowLabel(row);
+  std::string provenance = n64SourceName_ + " (" + n64AbiName_ + ", sound effect row " +
+                           std::to_string(sfxIndex) + " \"" + label + "\")";
+  return loadN64ImportedSong(std::move(song), label, std::move(provenance), -1, sfxIndex, error);
+}
+
+// =============================================================================================
 // FF7 ON A DISC IMAGE (docs/124 W4, 2026-10-22)
 // =============================================================================================
 //
@@ -22202,6 +22548,166 @@ std::vector<std::string> MainWindow::nesImportSelfTest() {
   }
   say("nes import: %s", ok ? "PASS - every row names the bank in use and the ff9 case keeps the copies"
                            : "FAIL - a row, the bank or the ff9 case is wrong");
+  return out;
+}
+
+// THE N64 OPEN ROUTE, HEADLESS (docs/165-170, 2026-11-09). `--selftest-n64` runs this: it drives the
+// SHIPPING entry point (`openN64FileForCheck` -> the same loader + driver import `openN64Rom`/`openN64Song`
+// use) on the fixtures `AKSEQ_N64_DIR` names, and prints the numbers a screenshot cannot see — the located
+// member count, the imported model's tracks/notes, the bank identity or its named degraded reason, and the
+// Song List rows the catalogue built. A source whose fixture is absent is a SKIP line, never a pass.
+std::vector<std::string> MainWindow::n64ImportSelfTest() {
+  std::vector<std::string> out;
+  // `_dupenv_s` rather than `getenv`: the CRT deprecates the latter (C4996) and this tree holds a
+  // zero-warning bar. The value is only READ.
+  std::string root;
+  char* value = nullptr;
+  std::size_t valueSize = 0;
+  if (_dupenv_s(&value, &valueSize, "AKSEQ_N64_DIR") == 0 && value != nullptr) {
+    root = value;
+    std::free(value);
+  }
+  if (root.empty()) {
+    out.push_back("SKIP: AKSEQ_N64_DIR is not set (no N64 fixtures to open)");
+    return out;
+  }
+  const std::filesystem::path rootPath(root);
+  std::error_code ec;
+
+  // The model's unit-free counts, the same figures the NES/SNES reports print.
+  const auto modelLine = [this](const char* label) {
+    std::size_t notes = 0;
+    std::size_t ties = 0;
+    std::size_t rests = 0;
+    for (const akseq::codec::akao::Track& track : seq_.tracks) {
+      for (const akseq::codec::akao::Event& event : track.events) {
+        if (event.category == akseq::codec::akao::Category::Note) ++notes;
+        if (event.category == akseq::codec::akao::Category::Tie) ++ties;
+        if (event.category == akseq::codec::akao::Category::Rest) ++rests;
+      }
+    }
+    char facts[256];
+    std::snprintf(facts, sizeof(facts), "%s: tracks=%zu notes=%zu ties=%zu rests=%zu", label,
+                  seq_.tracks.size(), notes, ties, rests);
+    return std::string(facts);
+  };
+  const auto findFirst = [](const std::filesystem::path& directory,
+                            const std::function<bool(const std::filesystem::path&)>& accept) {
+    std::filesystem::path found;
+    std::error_code inner;
+    if (!std::filesystem::is_directory(directory, inner)) return found;
+    for (const auto& entry : std::filesystem::directory_iterator(directory, inner)) {
+      if (!entry.is_regular_file(inner)) continue;
+      if (accept(entry.path())) {
+        found = entry.path();
+        break;
+      }
+    }
+    return found;
+  };
+
+  // 1. THE SM64 ROM: the measured, wired locator route.
+  const std::filesystem::path sm64 = findFirst(rootPath / "Mario64N64", akseq::ui::hasN64RomExtension);
+  if (sm64.empty()) {
+    out.push_back("SKIP: no .z64/.n64/.v64 under AKSEQ_N64_DIR/Mario64N64");
+  } else {
+    QString error;
+    if (!openN64FileForCheck(sm64, -1, &error)) {
+      out.push_back("FAIL: SM64 open: " + error.toStdString());
+    } else {
+      out.push_back("SM64: " + sm64.filename().string() + " -> located " +
+                    std::to_string(n64SongCount()) + " member(s), imported member " +
+                    std::to_string(n64ActiveSongIndex()));
+      out.push_back(modelLine("SM64 model"));
+      for (const std::string& line : n64ImportReport_) out.push_back("SM64 " + line);
+      // THE SONG LIST'S OWN ROWS, from the same catalogue the pane renders: the row count must equal the
+      // located members or the list would hide songs the importer can open.
+      const akseq::collection::SongCatalog catalog = n64CollectionCatalog();
+      if (catalog.music.size() != n64SongCount()) {
+        out.push_back("FAIL: the N64 music rows (" + std::to_string(catalog.music.size()) +
+                      ") disagree with the located members (" + std::to_string(n64SongCount()) + ")");
+      } else {
+        out.push_back("SM64 song list: music=" + std::to_string(catalog.music.size()) +
+                      " effects=" + std::to_string(catalog.soundEffects.size()) + " driver=" +
+                      catalog.driverId);
+      }
+      // THE SOUND-EFFECTS TAB (N7b, docs/167 §167.7): the enumeration's rows and its one-line report, and
+      // whether the first offered effects DECODE to real documents (the "no placeholder row" rule). Only a
+      // couple are decoded here: each one walks a channel script, and the gate's job is the path, not a sweep.
+      out.push_back("SM64 sfx catalogue: " + std::to_string(n64SfxCatalogue_.rows.size()) + " row(s)");
+      if (!n64SfxCatalogue_.reportLine.empty()) out.push_back("SM64 " + n64SfxCatalogue_.reportLine);
+      for (const std::string& diagnostic : n64SfxCatalogue_.diagnostics) {
+        out.push_back("SM64 sfx: " + diagnostic);
+      }
+      int decodedEffects = 0;
+      int refusedEffects = 0;
+      for (const akseq::codec::n64::N64SfxRow& row : n64SfxCatalogue_.rows) {
+        if (decodedEffects >= 2) break;
+        if (row.kind == akseq::codec::n64::N64SfxKind::EngineIoUnenumerable) continue;
+        auto decoded = akseq::codec::n64::decodeN64SoundEffect(n64Set_, row);
+        if (decoded.ok()) {
+          ++decodedEffects;
+          out.push_back("SM64 sfx " + akseq::codec::n64::n64SfxRowLabel(row) + ": " +
+                        std::to_string(decoded.value.sequence.tracks.size()) + " track(s), " +
+                        std::to_string(decoded.value.sequence.noteCount) + " note(s), " +
+                        std::to_string(decoded.value.bank.articulations.size()) + " articulation(s)");
+        } else {
+          ++refusedEffects;
+          out.push_back("SM64 sfx " + akseq::codec::n64::n64SfxRowLabel(row) + ": named refusal (" +
+                        std::string(akseq::base::codeName(decoded.error.code)) + ": " +
+                        decoded.error.detail + ")");
+        }
+      }
+      out.push_back("SM64 sfx decode: " + std::to_string(decodedEffects) + " decoded, " +
+                    std::to_string(refusedEffects) + " named refusal(s) in the probed head");
+    }
+  }
+
+  // 2. AN EXTRACTED OoT SET, when the research extraction is present (read-only): the extracted-directory
+  // route is the product's proof for the second ABI even before a ROM locator exists.
+  const std::filesystem::path ootSet = rootPath / "scratch" / "n64" / "work" / "census" / "oot";
+  if (!std::filesystem::is_directory(ootSet, ec)) {
+    out.push_back("SKIP: no extracted OoT set at scratch/n64/work/census/oot");
+  } else {
+    QString error;
+    if (!openN64FileForCheck(ootSet, -1, &error)) {
+      out.push_back("FAIL: OoT extracted set: " + error.toStdString());
+    } else {
+      out.push_back("OoT: extracted set -> located " + std::to_string(n64SongCount()) +
+                    " member(s), imported member " + std::to_string(n64ActiveSongIndex()));
+      out.push_back(modelLine("OoT model"));
+      for (const std::string& line : n64ImportReport_) out.push_back("OoT " + line);
+      // THE ZELDA64 EFFECTS TAB (N7b): font-SFX-list rows from the set's soundfonts (the measured retail OoT
+      // census is 177: fonts 0/1 = 136+41) plus the one honest engine-only summary row.
+      out.push_back("OoT sfx catalogue: " + std::to_string(n64SfxCatalogue_.rows.size()) + " row(s)");
+      if (!n64SfxCatalogue_.reportLine.empty()) out.push_back("OoT " + n64SfxCatalogue_.reportLine);
+      for (const std::string& diagnostic : n64SfxCatalogue_.diagnostics) {
+        out.push_back("OoT sfx: " + diagnostic);
+      }
+    }
+  }
+
+  // 3. THE ZELDA64 ROM. The source the user is most likely to double-click: this build either locates it
+  // (the OoT locator's increment) or refuses it BY NAME. A named "not wired yet" refusal is reported as
+  // SKIP-of-the-locator (honest, and it is not a decoding defect); anything else is a FAIL.
+  const std::filesystem::path zelda = findFirst(rootPath / "Zelda64N64", akseq::ui::hasN64RomExtension);
+  if (zelda.empty()) {
+    out.push_back("SKIP: no .z64/.n64/.v64 under AKSEQ_N64_DIR/Zelda64N64");
+  } else {
+    QString error;
+    if (openN64FileForCheck(zelda, -1, &error)) {
+      out.push_back("Zelda64 ROM: " + zelda.filename().string() + " -> located " +
+                    std::to_string(n64SongCount()) + " member(s), imported member " +
+                    std::to_string(n64ActiveSongIndex()));
+      out.push_back(modelLine("Zelda64 model"));
+      for (const std::string& line : n64ImportReport_) out.push_back("Zelda64 " + line);
+    } else if (error.contains(QStringLiteral("not wired yet"))) {
+      out.push_back("Zelda64 ROM: refused by name (this build has no OoT/MM locator yet): " +
+                    error.toStdString());
+    } else {
+      out.push_back("FAIL: Zelda64 ROM open: " + error.toStdString());
+    }
+  }
   return out;
 }
 

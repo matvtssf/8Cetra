@@ -31,9 +31,11 @@ class SongListPane : public QWidget {
 
  public:
   // WHERE THE LIST COMES FROM (docs/124 D1): `Folder` is the song folder's PSF files; `Rom`/`Nes` are a
-  // cartridge's own song table; `Iso` is a PlayStation disc image's catalogue. Only Rom/Nes/Iso show the
-  // Music / Sound Effects tabs - the folder list has no sound-effect source and keeps its single list.
-  enum class Mode { Empty, Folder, Rom, Nes, Iso };
+  // cartridge's own song table; `Iso` is a PlayStation disc image's catalogue; `N64` is a located/built
+  // Nintendo 64 set image (a ROM's audio, or an extracted set), whose songs are the set's Sequence blobs
+  // (docs/167 §167.2.8). Only the catalogue modes show the Music / Sound Effects tabs - the folder list has
+  // no sound-effect source and keeps its single list.
+  enum class Mode { Empty, Folder, Rom, Nes, Iso, N64 };
 
   explicit SongListPane(const Theme& theme, QWidget* parent = nullptr);
 

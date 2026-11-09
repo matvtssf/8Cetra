@@ -43,6 +43,13 @@ struct CommandLineOptions {
   QCommandLineOption dividersOption{QStringLiteral("uninitialised")};
   QCommandLineOption nesImportOption{QStringLiteral("uninitialised")};
   QCommandLineOption songListPreviewOption{QStringLiteral("uninitialised")};
+  // THE NINTENDO 64 ROUTE (docs/165-170, 2026-11-09): the loader-built set image is the product's open path,
+  // so it gets the same headless entry point every other family has — the source path (a ROM, an extracted
+  // set directory, or an N64S set image), the member index, and the open-route self-test that drives the
+  // shipping functions against the `AKSEQ_N64_DIR` fixtures.
+  QCommandLineOption n64RomOption{QStringLiteral("uninitialised")};
+  QCommandLineOption n64SongOption{QStringLiteral("uninitialised")};
+  QCommandLineOption n64TestOption{QStringLiteral("uninitialised")};
   // THE PLAYSTATION NON-AKAO IMPORT ROUND'S headless integration check (2026-10-20, docs/100-105): opens
   // one document per family through the same `openSong` path a Song List click uses, and asserts the
   // session state the user's imports depend on (source driver id, notes, sample bank, default ff9 target).

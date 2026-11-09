@@ -8,11 +8,16 @@
 
 #include "akseq/codec/n64/n64_sfx.h"
 
+#include "akseq/codec/n64/mml_seq.h"
+#include "akseq/codec/n64/n64_bank.h"
 #include "akseq/codec/n64/n64_soundfont.h"
 
 #include <algorithm>
+#include <cstddef>
+#include <cstdint>
 #include <string>
 #include <utility>
+#include <vector>
 
 namespace akseq::codec::n64 {
 
@@ -98,10 +103,51 @@ template <class T>
   return descriptor;
 }
 
+// The bytes of ONE soundfont inside the set image. The set carries EITHER one Soundfont blob per
+// gSoundFontTable row (a per-font set: the synthetic fixtures and any future splitter) OR ONE Soundfont blob
+// that is the whole Audiobank segment (the extracted-set layout, n64_set.h's role table; docs/166 §3.5: the
+// segment starts at table romAddr 0 and each row is a [romAddr, +size) span inside it). The blob count tells
+// the shapes apart; a mismatch is reported, never guessed.
+struct FontBlob {
+  std::span<const std::uint8_t> bytes{};
+  std::string error;  // empty = resolved
+};
+
+[[nodiscard]] FontBlob resolveFontBlob(const N64SetImage& set, const N64DescriptorEntry& entry, int fontId) {
+  FontBlob out;
+  const std::size_t fontBlobs = set.blobCount(N64BlobKind::Soundfont);
+  if (fontBlobs == 1) {
+    // The whole-Audiobank shape: the descriptor row is the span.
+    const std::span<const std::uint8_t> whole = set.blob(N64BlobKind::Soundfont, 0);
+    if (entry.size == 0) {
+      out.error = "its descriptor row has size 0 (a pointer/no-data record), so it has no stored bytes";
+      return out;
+    }
+    const std::uint64_t offset = entry.romAddr;
+    if (offset > whole.size() || whole.size() - offset < entry.size) {
+      out.error = "its descriptor span " + std::to_string(offset) + "+" + std::to_string(entry.size) +
+                  " is outside the " + std::to_string(whole.size()) + "-byte Audiobank blob";
+      return out;
+    }
+    out.bytes = whole.subspan(static_cast<std::size_t>(offset), static_cast<std::size_t>(entry.size));
+    return out;
+  }
+  if (fontId < 0 || static_cast<std::size_t>(fontId) >= fontBlobs) {
+    out.error = "the set carries " + std::to_string(fontBlobs) + " Soundfont blob(s), so there is no blob for " +
+                "font id " + std::to_string(fontId);
+    return out;
+  }
+  out.bytes = set.blob(N64BlobKind::Soundfont, fontId);
+  if (out.bytes.size() != static_cast<std::size_t>(entry.size)) {
+    out.error = "descriptor says " + std::to_string(entry.size) + " bytes but the set blob is " +
+                std::to_string(out.bytes.size()) + " bytes";
+  }
+  return out;
+}
+
 // The one honest row for shape (c). `note` states what is not enumerable and cites the retail inventory
 // count; the row is a class marker, not an effect (docs/167 §167.7 shape (c)).
-[[nodiscard]] N64SfxRow makeEngineIoRow(N64BlobKind sourceKind, int blobIndex, const std::string& note) {
-  N64SfxRow row;
+[[nodiscard]] N64SfxRow makeEngineIoRow(N64BlobKind sourceKind, int blobIndex, const std::string& note) {  N64SfxRow row;
   row.kind = N64SfxKind::EngineIoUnenumerable;
   row.sourceKind = sourceKind;
   row.blobIndex = blobIndex;
@@ -227,29 +273,38 @@ template <class T>
         "Zelda64 set carries no Soundfont blob: no font SFX list can be enumerated");
   }
   N64SfxCatalogue catalogue;
-  const std::size_t pairs = std::min(soundfontTable->entries.size(), soundfontBlobs);
-  if (soundfontTable->entries.size() != soundfontBlobs) {
+  const std::size_t fontRows = soundfontTable->entries.size();
+  if (soundfontBlobs == 1 && fontRows > 1) {
+    // The extracted-set layout: ONE Soundfont blob is the whole Audiobank segment, and each table row is a
+    // [romAddr, +size) span inside it (n64_set.h's role table; docs/166 §3.5). The previous 1:1 pairing would
+    // have compared row 0's size with the whole segment and dropped every font, so the shared resolver below
+    // slices by the descriptor's own span. Reading the real extracted OoT set this way is what makes the
+    // measured 177 font SFX entries enumerable at all.
     catalogue.diagnostics.push_back(
-        "zelda64: gSoundFontTable has " + std::to_string(soundfontTable->entries.size()) +
+        "zelda64: the set carries one Soundfont blob (the whole Audiobank segment, n64_set.h's extracted "
+        "layout): each of the " +
+        std::to_string(fontRows) +
+        " gSoundFontTable rows was sliced by its own [romAddr, +size) span (docs/166 §3.5)");
+  } else if (fontRows != soundfontBlobs) {
+    catalogue.diagnostics.push_back(
+        "zelda64: gSoundFontTable has " + std::to_string(fontRows) +
         " descriptor rows but the set carries " + std::to_string(soundfontBlobs) +
-        " Soundfont blobs; paired " + std::to_string(pairs) + " in table/blob order");
+        " Soundfont blobs; paired " + std::to_string(std::min(fontRows, soundfontBlobs)) +
+        " in table/blob order");
   }
   int fontEntries = 0;
   int fontsWithLists = 0;
-  for (std::size_t fontId = 0; fontId < pairs; ++fontId) {
+  for (std::size_t fontId = 0; fontId < fontRows; ++fontId) {
     const N64DescriptorEntry& descriptorEntry = soundfontTable->entries[fontId];
-    const SoundfontDescriptor descriptor =
-        describeDescriptorSoundfont(descriptorEntry, static_cast<int>(fontId));
-    const std::span<const std::uint8_t> blob =
-        set.blob(N64BlobKind::Soundfont, static_cast<int>(fontId));
-    if (static_cast<std::size_t>(descriptor.segmentSize) != blob.size()) {
-      catalogue.diagnostics.push_back(
-          "zelda64: soundfont " + std::to_string(fontId) + " descriptor says " +
-          std::to_string(descriptor.segmentSize) + " bytes but the set blob is " +
-          std::to_string(blob.size()) + " bytes; font skipped");
+    const FontBlob blob = resolveFontBlob(set, descriptorEntry, static_cast<int>(fontId));
+    if (!blob.error.empty()) {
+      catalogue.diagnostics.push_back("zelda64: soundfont " + std::to_string(fontId) + " " + blob.error +
+                                      "; font skipped");
       continue;
     }
-    auto font = parseSoundfont(blob, descriptor);
+    const SoundfontDescriptor descriptor =
+        describeDescriptorSoundfont(descriptorEntry, static_cast<int>(fontId));
+    auto font = parseSoundfont(blob.bytes, descriptor);
     if (!font.ok()) {
       catalogue.diagnostics.push_back("zelda64: soundfont " + std::to_string(fontId) +
                                       " did not parse (" + font.error.detail + "); font skipped");
@@ -323,6 +378,790 @@ std::vector<N64SfxRow> listN64SoundEffects(const N64SetImage& set, const N64SfxO
 
 std::string n64SfxRowLabel(const N64SfxRow& row) {
   return row.displayName.empty() ? row.id : row.displayName;
+}
+
+// ============================================================================================================
+// N7b — the one-document decode and the catalogue conversion.
+//
+// The design (the two shapes, the bank policy, the report lines and the refusals) is n64_sfx.h's N7b block
+// comment; this file restates only the mechanics. Format facts cited below: docs/166 §7.2 (a `SoundEffect` is
+// one `TunedSample` = {sample, tuning}), docs/165 §3.2/§12 (sequence 0 is the SFX program; its eight soundref
+// tables hold CHANNEL-script offsets), docs/166 §3.5 (the extracted Audiobank is ONE segment and the
+// gSoundFontTable rows are per-font spans inside it), docs/167 §167.7 (every offered row decodes to a real
+// document through the ordinary importer), docs/168 §168.10 (N7 acceptance: non-empty sequence, gate >= 1 tick,
+// a stated program, one articulation for the font shape).
+// ============================================================================================================
+
+namespace {
+
+// Diagnostic spelling of a byte offset; no iostream/locale in a codec (docs/83 §2).
+[[nodiscard]] std::string hexValue(std::uint32_t value, int minDigits) {
+  constexpr char kDigits[] = "0123456789abcdef";
+  std::string out = "0x";
+  int shift = 28;
+  while (shift > 0 && shift / 4 >= minDigits && ((value >> shift) & 0xFu) == 0) shift -= 4;
+  for (; shift >= 0; shift -= 4) out.push_back(kDigits[(value >> shift) & 0xFu]);
+  return out;
+}
+
+// The eight soundref blocks' OWNER channels (docs/165 §12): the block labels are channel0/channel1/channel2/
+// channel38/channel4/channel59/channel6/channel7, so a row of block 3 is channel 3's table (channel 8 shares
+// it) and block 5 is channel 5's (9 shares it). The decode walks the row's channel script in that channel's
+// context, exactly the context the engine runs it in.
+constexpr int kSoundrefBlockChannels[] = {0, 1, 2, 3, 4, 5, 6, 7};
+
+// True for the note-family kinds the neutral decoder emits (the mapper's `isNoteKind` is internal to
+// n64_import.cpp; this is the same vocabulary the walker uses to count notes).
+[[nodiscard]] bool isNoteKind(MmlCommandKind kind) noexcept {
+  switch (kind) {
+    case MmlCommandKind::Note:
+    case MmlCommandKind::NoteNoDelay:
+    case MmlCommandKind::NoteVelocityGate:
+    case MmlCommandKind::ShortNote:
+      return true;
+    default:
+      return false;
+  }
+}
+
+[[nodiscard]] int countNotes(const MmlSequence& mml) {
+  int notes = 0;
+  for (const MmlChannel& channel : mml.channels) {
+    for (const MmlLayer& layer : channel.layers) {
+      for (const MmlCommand& command : layer.commands) {
+        if (isNoteKind(command.kind)) ++notes;
+      }
+    }
+  }
+  return notes;
+}
+
+// ---- the Zelda64 descriptor tables a FontSfxList decode needs -------------------------------------------------
+
+struct ZeldaDescriptorSource {
+  std::vector<N64DescriptorTable> tables;
+  const N64DescriptorTable* soundfontTable = nullptr;
+  const N64DescriptorTable* sampleBankTable = nullptr;
+};
+
+[[nodiscard]] Result<ZeldaDescriptorSource> zeldaDescriptorSource(const N64SetImage& set) {
+  const std::span<const std::uint8_t> payload = set.blob(N64BlobKind::AudioTables, 0);
+  if (payload.empty()) {
+    return failure<ZeldaDescriptorSource>(
+        Code::CorruptHeader,
+        "the set carries no AudioTables blob, so its gSoundFontTable rows are unknown");
+  }
+  auto parsed = parseAudioTables(payload);
+  if (!parsed.ok()) {
+    return failure<ZeldaDescriptorSource>(parsed.error.code,
+                                          "the set's AudioTables descriptor payload did not parse: " +
+                                              parsed.error.detail);
+  }
+  ZeldaDescriptorSource source;
+  source.tables = std::move(*parsed);
+  source.soundfontTable = findDescriptorTable(source.tables, N64DescriptorKind::SoundfontTable);
+  source.sampleBankTable = findDescriptorTable(source.tables, N64DescriptorKind::SampleBankTable);
+  return Result<ZeldaDescriptorSource>{std::move(source), {}};
+}
+
+// One font's parsed records (the SFX list is what shape (a) needs; the sample records matter for the bank).
+struct FontSource {
+  SoundfontDescriptor descriptor{};
+  Soundfont font{};
+  std::span<const std::uint8_t> bytes{};
+};
+
+[[nodiscard]] Result<FontSource> resolveZeldaFont(const N64SetImage& set, const N64DescriptorTable& fontTable,
+                                                  int fontId) {
+  if (fontId < 0 || static_cast<std::size_t>(fontId) >= fontTable.entries.size()) {
+    return failure<FontSource>(Code::CorruptHeader,
+                               "font id " + std::to_string(fontId) + " is outside the gSoundFontTable's " +
+                                   std::to_string(fontTable.entries.size()) + " row(s)");
+  }
+  const N64DescriptorEntry& entry = fontTable.entries[static_cast<std::size_t>(fontId)];
+  const FontBlob blob = resolveFontBlob(set, entry, fontId);
+  if (!blob.error.empty()) {
+    return failure<FontSource>(Code::CorruptHeader,
+                               "font " + std::to_string(fontId) + ": " + blob.error);
+  }
+  FontSource source;
+  source.descriptor = describeDescriptorSoundfont(entry, fontId);
+  source.bytes = blob.bytes;
+  auto parsed = parseSoundfont(blob.bytes, source.descriptor);
+  if (!parsed.ok()) {
+    return failure<FontSource>(parsed.error.code,
+                               "font " + std::to_string(fontId) + " did not parse: " + parsed.error.detail);
+  }
+  source.font = std::move(*parsed);
+  return Result<FontSource>{std::move(source), {}};
+}
+
+// The descriptor record array in the parser's own `AudioTable` shape (n64_soundfont.h). The container payload
+// stores the same 16-byte records the game's AudioTable does, so the conversion is field-for-field.
+[[nodiscard]] AudioTable audioTableOf(const N64DescriptorTable& table) {
+  AudioTable out;
+  out.numEntries = static_cast<std::int32_t>(table.entries.size());
+  out.entries.reserve(table.entries.size());
+  for (const N64DescriptorEntry& entry : table.entries) {
+    AudioTableEntry converted;
+    converted.romAddr = entry.romAddr;
+    converted.size = entry.size;
+    converted.medium = entry.medium;
+    converted.cachePolicy = entry.cachePolicy;
+    converted.shortData1 = entry.shortData1;
+    converted.shortData2 = entry.shortData2;
+    converted.shortData3 = entry.shortData3;
+    out.entries.push_back(converted);
+  }
+  return out;
+}
+
+// A one-font `SoundfontSet` for the bank builder: the descriptor tables plus the whole Audiotable segment plus
+// the row's parsed font. `buildZelda64Bank` needs `fontSlotMaps` to be sized even for an SFX use (it indexes
+// the used font's slot map before the use-kind switch), so empty maps are pre-sized; an SFX use resolves
+// through the SFX list, not the slot maps (docs/166 §7.2).
+[[nodiscard]] Result<SoundfontSet> assembleZeldaBankSet(const N64SetImage& set,
+                                                        const ZeldaDescriptorSource& source,
+                                                        const FontSource& font, int fontId) {
+  if (source.sampleBankTable == nullptr) {
+    return failure<SoundfontSet>(
+        Code::CorruptHeader,
+        "the set's AudioTables carry no SampleBankTable descriptor, so the sample payload cannot be resolved");
+  }
+  const std::size_t sampleBlobs = set.blobCount(N64BlobKind::SampleBank);
+  if (sampleBlobs != 1) {
+    return failure<SoundfontSet>(
+        Code::UnsupportedValue,
+        "the Zelda64 bank model reads ONE SampleBank blob (the whole Audiotable segment); this set carries " +
+            std::to_string(sampleBlobs));
+  }
+  const std::span<const std::uint8_t> audiotable = set.blob(N64BlobKind::SampleBank, 0);
+  if (audiotable.empty()) {
+    return failure<SoundfontSet>(Code::CorruptHeader,
+                                 "the set's SampleBank blob (the Audiotable segment) is empty");
+  }
+  SoundfontSet out;
+  out.model = N64BankModel::OotSoundfont;
+  out.audioTables.soundFontTable = audioTableOf(*source.soundfontTable);
+  out.audioTables.sampleBankTable = audioTableOf(*source.sampleBankTable);
+  out.audiotableBytes.assign(audiotable.begin(), audiotable.end());
+  out.soundfonts.resize(source.soundfontTable->entries.size());
+  out.fontSlotMaps.resize(source.soundfontTable->entries.size());
+  for (std::size_t i = 0; i < out.fontSlotMaps.size(); ++i) {
+    out.fontSlotMaps[i].fontId = static_cast<int>(i);
+  }
+  out.soundfonts[static_cast<std::size_t>(fontId)] = font.font;
+  return Result<SoundfontSet>{std::move(out), {}};
+}
+
+// Attach a built bank exactly the way the full-set importer does (n64_import.cpp's fillBankRowsFromBuild): the
+// SAME field set, so the shell cannot tell an SFX document from a song document (docs/167 §167.7 rule 2).
+void attachBankBuild(const N64BankBuild& build, N64Import& out) {
+  N64ImportStats& stats = out.stats;
+  out.bank = build.bank;
+  out.samples = build.samples;
+  out.instrumentRows = build.rows;
+  out.programArtIds.assign(out.bank.articulations.size(), -1);
+  for (std::size_t i = 0; i < build.samples.size(); ++i) {
+    const int program = build.samples[i].modelProgram;
+    if (program < 0 || static_cast<std::size_t>(program) >= out.programArtIds.size()) continue;
+    if (out.programArtIds[static_cast<std::size_t>(program)] < 0) {
+      out.programArtIds[static_cast<std::size_t>(program)] = static_cast<int>(i);
+    }
+  }
+  out.hasBank = true;
+  stats.bankBuilt = true;
+  stats.bankArticulations = static_cast<int>(out.bank.articulations.size());
+  stats.bankUsesResolved = build.usesResolved;
+  stats.bankUsesUnresolved = build.usesUnresolved;
+  stats.bankSamples = build.samplesTranscoded;
+  stats.bankSourceSampleBytes = static_cast<int>(build.sourceSampleBytes);
+  stats.bankEncodedSampleBytes = static_cast<int>(build.encodedSampleBytes);
+  stats.bankLoopedSamples = build.loopedSamples;
+  stats.bankEnvelopeSaturated = build.envelopeSaturated;
+  stats.bankFitsAram = build.fitsAram;
+  stats.bankWorstSnrDb = build.worstSnrDb;
+  stats.bankWorstLoopCents = build.worstLoopCents;
+}
+
+// Degrade an empty bank with the named reason: the result keeps the real document and `hasBank == false`, and
+// the report carries exactly one `bank: EMPTY (...)` line saying why (never a silent empty bank).
+void degradeBank(N64Import& out, const std::string& reason) {
+  out.hasBank = false;
+  out.bank = play::AkaoBank{};
+  out.samples.clear();
+  out.instrumentRows.clear();
+  out.programArtIds.clear();
+  out.bankLabel = "N64 sample bank (EMPTY: " + reason + ")";
+  N64ImportStats& stats = out.stats;
+  stats.bankBuildAttempted = true;
+  stats.bankBuilt = false;
+  stats.note("bank: EMPTY (" + reason + "); the document has structure but plays through no bank");
+}
+
+// The shared sequence-only mapper reports ITS OWN mode: a `bank: EMPTY (sequence-only; ...)` line and a
+// `program: ... the N64 bank is not built in this increment ...` line. This decode then attaches (or
+// deliberately leaves empty) the row's bank, so those two lines would state a stale mode and contradict the
+// result. They are removed here; when a bank was attached the program line becomes the full-set import's own
+// "bank is built" sentence (n64_import.cpp's BankBuilt text), and when it stays empty it becomes the
+// BankDegraded sentence naming the bank lines below. Every other mapper line is untouched.
+void repairSequenceOnlyReport(N64Import& out) {
+  std::vector<std::string> repaired;
+  repaired.reserve(out.stats.diagnostics.size());
+  static const std::string kSequenceOnlyImport = "sequence-only import";
+  static const std::string kDocumentImport = "sound-effect document import";
+  for (std::string& line : out.stats.diagnostics) {
+    if (line.rfind("bank: EMPTY (sequence-only", 0) == 0) continue;
+    if (line.rfind("source:", 0) == 0 && line.find(kSequenceOnlyImport) != std::string::npos) {
+      line.replace(line.find(kSequenceOnlyImport), kSequenceOnlyImport.size(), kDocumentImport);
+    }
+    if (line.rfind("program:", 0) == 0 &&
+        line.find("the N64 bank is not built in this increment") != std::string::npos) {
+      line = "program: " + std::to_string(out.stats.programSites) +
+             " channel(s) select an instrument/soundfont; ";
+      if (out.hasBank) {
+        line += "the row's bank is built and its program uses are resolved (see the bank lines below), but the "
+                "0xA1 program-change bake into the tracks is the playback increment (N3)";
+      } else {
+        line += "the row's bank path could not be built (see the bank lines below), so no 0xA1 ProgramChange is "
+                "emitted in this import (N2/N3)";
+      }
+    }
+    repaired.push_back(std::move(line));
+  }
+  out.stats.diagnostics = std::move(repaired);
+}
+
+// ---- shape (a): the neutral one-shot -------------------------------------------------------------------------
+
+// The one-note neutral document of a font SFX row: one channel (its program is the ABI's SFX-list operand, its
+// soundfont is the row's font id), one layer, one note at the bank builder's unity key. The `SoundEffect`
+// record states no timing and no velocity, so the options' stated defaults supply them; the report line says
+// so rather than presenting them as source facts.
+[[nodiscard]] MmlSequence makeFontSfxOneShot(const MmlAbi& abi, int fontId,
+                                             const N64SfxDecodeOptions& options) {
+  MmlSequence mml;
+  mml.abi = abi.id;
+  mml.channels.resize(static_cast<std::size_t>(abi.maxChannels));
+  for (int i = 0; i < abi.maxChannels; ++i) {
+    mml.channels[static_cast<std::size_t>(i)].index = i;
+  }
+  const int gateTicks = std::max(1, options.defaultGateTicks);
+  const int velocity = std::clamp(options.defaultVelocity, 0, 127);
+  MmlTempo tempo;
+  tempo.tick = 0;
+  tempo.bpm = std::max(1, options.defaultTempoBpm);
+  mml.tempo.push_back(tempo);
+
+  MmlChannel& channel = mml.channels[0];
+  channel.present = true;
+  if (abi.sfxListOperand != 0xFF) channel.program = static_cast<int>(abi.sfxListOperand);
+  channel.soundfont = fontId;
+
+  MmlLayer layer;
+  layer.index = 0;
+  MmlCommand note;
+  note.opcode = 0;   // no source byte: this note IS the synthesized one-shot (stated in the report)
+  note.argCount = 0;
+  note.kind = MmlCommandKind::Note;
+  note.tick = 0;
+  note.section = kMmlSectionLayer;
+  note.key = 60;     // the bank builder's unity key: the sample plays at its recorded rate (n64_bank.h)
+  note.gateTicks = gateTicks;
+  note.velocity = velocity;
+  layer.commands.push_back(note);
+  layer.endTick = gateTicks;
+  channel.layers.push_back(std::move(layer));
+  channel.endTick = gateTicks;
+  mml.endTick = gateTicks;
+  return mml;
+}
+
+// The `sfx:` rows every decode appends: what the row is, where it came from and what the document is.
+void appendFontSfxReport(const N64SfxRow& row, const TunedSample& tuned, const MmlAbi& abi,
+                         const N64SfxDecodeOptions& options, N64Import& out) {
+  out.stats.note("sfx: " + row.id + ": font " + std::to_string(row.fontId) + " SFX-list " +
+                 std::to_string(row.sfxListIndex) + " -> sample " + std::to_string(tuned.sample) +
+                 ", tuning " + std::to_string(tuned.tuning) +
+                 " (one TunedSample; docs/166 §7.2, the " + std::string(abi.name) + " ABI)");
+  out.stats.note("sfx: one-shot document: 1 channel, 1 layer, 1 note at model key 60, gate " +
+                 std::to_string(std::max(1, options.defaultGateTicks)) + " tick(s), velocity " +
+                 std::to_string(std::clamp(options.defaultVelocity, 0, 127)) + ", tempo " +
+                 std::to_string(std::max(1, options.defaultTempoBpm)) +
+                 " BPM (the SoundEffect record carries only {sample, tuning}: these are the stated "
+                 "N64SfxDecodeOptions defaults, not source facts)");
+}
+
+// ---- shape (b): the soundref channel script ----------------------------------------------------------------
+
+// The opcode bytes a shape-(b) decode needs, looked up in the ABI's own sequence table (the one place opcode
+// numbers live is mml_abi.cpp, docs/167 §167.2.2): the LoadChannel family's base byte + inline-channel mask
+// and the End byte. A table without them cannot be walked and is refused by name.
+struct SoundrefWrapperOpcodes {
+  int loadChannel = -1;
+  int end = -1;
+  std::uint8_t channelMask = 0;
+};
+
+[[nodiscard]] Result<SoundrefWrapperOpcodes> soundrefWrapperOpcodes(const MmlAbi& abi) {
+  SoundrefWrapperOpcodes out;
+  for (int byte = 0; byte < 256; ++byte) {
+    const MmlOpRule& rule = abi.sequenceRules[static_cast<std::size_t>(byte)];
+    if ((rule.sections & kMmlSectionSequence) == 0) continue;
+    if (out.loadChannel < 0 && rule.kind == MmlCommandKind::LoadChannel && rule.argBytes == 2 &&
+        rule.inlineMask != 0) {
+      out.loadChannel = byte;
+      out.channelMask = rule.inlineMask;
+      continue;
+    }
+    if (out.end < 0 && rule.kind == MmlCommandKind::End && rule.argBytes == 0) out.end = byte;
+  }
+  if (out.loadChannel < 0 || out.end < 0) {
+    return failure<SoundrefWrapperOpcodes>(
+        Code::UnsupportedValue,
+        "the " + std::string(abi.name) +
+            " ABI table has no sequence-context channel start / end row, so a soundref channel script cannot "
+            "be walked");
+  }
+  return Result<SoundrefWrapperOpcodes>{out, {}};
+}
+
+// Patch the set's sequence-0 blob's own sequence-script bytes into a 4-byte wrapper — `startchannel
+// <block's channel>, <row offset>; end` — leaving every byte of the real channel/layer scripts (and every
+// absolute offset inside them) untouched. The real game's channel scripts never reference the first four bytes
+// of sequence 0 (those are the sequence script's header commands, docs/165 §12), so the patched stream is the
+// set's own code with a synthetic entry point, not a re-encoding.
+[[nodiscard]] Result<MmlSequence> decodeSoundrefChannelScript(const N64SetImage& set, const N64SfxRow& row,
+                                                              const MmlAbi& abi,
+                                                              const N64SfxDecodeOptions& options,
+                                                              MmlDecodeStats* stats) {
+  const std::size_t sequenceBlobs = set.blobCount(N64BlobKind::Sequence);
+  if (sequenceBlobs == 0) {
+    return failure<MmlSequence>(Code::CorruptHeader,
+                                "the set carries no Sequence blob: sequence 0 is the SM64 SFX program "
+                                "(docs/165 §3.2)");
+  }
+  if (options.sm64SoundPlayerBlobIndex < 0 ||
+      static_cast<std::size_t>(options.sm64SoundPlayerBlobIndex) >= sequenceBlobs) {
+    return failure<MmlSequence>(
+        Code::CorruptHeader, "the sound-player blob index " + std::to_string(options.sm64SoundPlayerBlobIndex) +
+                                 " is outside the set's " + std::to_string(sequenceBlobs) + " Sequence blob(s)");
+  }
+  if (row.blobIndex != options.sm64SoundPlayerBlobIndex) {
+    return failure<MmlSequence>(
+        Code::UnsupportedValue,
+        "the row was enumerated from Sequence blob " + std::to_string(row.blobIndex) +
+            " but the decode options name sequence blob " +
+            std::to_string(options.sm64SoundPlayerBlobIndex) + "; refusing to read the offset out of another blob");
+  }
+  const std::span<const std::uint8_t> sequence =
+      set.blob(N64BlobKind::Sequence, options.sm64SoundPlayerBlobIndex);
+  if (sequence.empty()) {
+    return failure<MmlSequence>(Code::TooSmall, "the set's sequence-0 blob is empty");
+  }
+  const auto opcodes = soundrefWrapperOpcodes(abi);
+  if (!opcodes.ok()) {
+    return failure<MmlSequence>(opcodes.error.code, opcodes.error.detail);
+  }
+  constexpr std::size_t kWrapperBytes = 4;  // startchannel(3) + end(1)
+  if (row.scriptOffset < kWrapperBytes) {
+    return failure<MmlSequence>(
+        Code::CorruptHeader,
+        "the row's script offset " + hexValue(row.scriptOffset, 4) +
+            " overlaps the synthetic sequence-start wrapper (bytes 0..3 of the sequence blob), so it cannot be "
+            "used as a channel-script entry point");
+  }
+  if (static_cast<std::size_t>(row.scriptOffset) >= sequence.size()) {
+    return failure<MmlSequence>(
+        Code::CorruptHeader,
+        "the row's script offset " + hexValue(row.scriptOffset, 4) + " is past the " +
+            std::to_string(sequence.size()) + "-byte sequence-0 blob");
+  }
+  if (row.soundrefBlock < 0 ||
+      static_cast<std::size_t>(row.soundrefBlock) >=
+          sizeof(kSoundrefBlockChannels) / sizeof(kSoundrefBlockChannels[0])) {
+    return failure<MmlSequence>(Code::CorruptHeader,
+                                "the row's soundref block " + std::to_string(row.soundrefBlock) +
+                                    " is outside 0..7 (docs/165 §12)");
+  }
+  const int channel = kSoundrefBlockChannels[static_cast<std::size_t>(row.soundrefBlock)];
+  if ((channel & static_cast<int>(~opcodes->channelMask)) != 0) {
+    return failure<MmlSequence>(Code::CorruptHeader,
+                                "the soundref block's owner channel " + std::to_string(channel) +
+                                    " does not fit the ABI's inline channel mask");
+  }
+  std::vector<std::uint8_t> patched(sequence.begin(), sequence.end());
+  patched[0] = static_cast<std::uint8_t>(opcodes->loadChannel | (channel & opcodes->channelMask));
+  patched[1] = static_cast<std::uint8_t>((row.scriptOffset >> 8) & 0xFFu);
+  patched[2] = static_cast<std::uint8_t>(row.scriptOffset & 0xFFu);
+  patched[3] = static_cast<std::uint8_t>(opcodes->end);
+
+  MmlDecodeOptions decodeOptions;
+  decodeOptions.length = static_cast<std::uint32_t>(patched.size());
+  auto decoded = decodeMmlSequence(patched, abi.id, decodeOptions, stats);
+  if (!decoded.ok()) {
+    return failure<MmlSequence>(decoded.error.code,
+                                "the channel script at sequence offset " + hexValue(row.scriptOffset, 4) +
+                                    " did not decode: " + decoded.error.detail);
+  }
+  return decoded;
+}
+
+// Replicate n64_import.cpp's gBankSetsData read (docs/165 §2.4/§10.7): a u16 big-endian offset per sequence id
+// from the aux start, then {u8 count; u8 bankIds[count]} with the ids in REVERSE JSON order.
+[[nodiscard]] Result<std::vector<int>> sm64BankSetForDecode(std::span<const std::uint8_t> aux, int sequenceIndex,
+                                                            int sequenceCount, int bankCount) {
+  if (sequenceCount <= 0) {
+    return failure<std::vector<int>>(Code::CorruptHeader,
+                                     "no sequence count is available to read the gBankSetsData offsets with");
+  }
+  if (aux.size() < 2u * static_cast<std::size_t>(sequenceCount)) {
+    return failure<std::vector<int>>(Code::CorruptHeader,
+                                     "the gBankSetsData aux is " + std::to_string(aux.size()) +
+                                         " byte(s), shorter than the " +
+                                         std::to_string(2 * sequenceCount) + "-byte offset table");
+  }
+  const std::size_t at = 2u * static_cast<std::size_t>(sequenceIndex);
+  const std::uint32_t offset =
+      (static_cast<std::uint32_t>(aux[at]) << 8) | static_cast<std::uint32_t>(aux[at + 1]);
+  if (static_cast<std::uint64_t>(offset) + 1u > aux.size()) {
+    return failure<std::vector<int>>(Code::CorruptHeader,
+                                     "the bank-set record offset " + std::to_string(offset) +
+                                         " is past the gBankSetsData aux");
+  }
+  const std::uint32_t count = aux[offset];
+  if (count == 0 || count > 128u || static_cast<std::uint64_t>(offset) + 1u + count > aux.size()) {
+    return failure<std::vector<int>>(Code::CorruptHeader,
+                                     "the bank-set record for sequence " + std::to_string(sequenceIndex) +
+                                         " has " + std::to_string(count) + " bank id(s)");
+  }
+  if (bankCount <= 0) {
+    return failure<std::vector<int>>(Code::CorruptHeader,
+                                     "the parsed SM64 bank set has no banks to resolve the bank set against");
+  }
+  std::vector<int> stored;
+  stored.reserve(count);
+  for (std::uint32_t k = 0; k < count; ++k) {
+    const int id = aux[offset + 1u + k];
+    if (id >= bankCount) {
+      return failure<std::vector<int>>(
+          Code::CorruptHeader, "bank id " + std::to_string(id) + " in sequence " +
+                                   std::to_string(sequenceIndex) + "'s bank set is not below the " +
+                                   std::to_string(bankCount) + " parsed banks");
+    }
+    stored.push_back(id);
+  }
+  return Result<std::vector<int>>{std::vector<int>(stored.rbegin(), stored.rend()), {}};
+}
+
+// The SM64 bank path for one EngineScript row: parse the set's .ctl/.tbl, resolve the row's channel bank set
+// from the AudioTables payload's gBankSetsData aux, collect the program uses of the DECODED document (the
+// shared collector, n64_bank.h) and transcode exactly them. Returns an EMPTY reason string on success; on
+// failure the caller degrades the result with that named reason (never a silent empty bank).
+[[nodiscard]] std::string buildSm64BankForRow(const N64SetImage& set, const MmlSequence& mml, const MmlAbi& abi,
+                                              const N64SfxDecodeOptions& options, N64Import& out) {
+  out.stats.bankBuildAttempted = true;
+  const std::span<const std::uint8_t> ctl = set.blob(N64BlobKind::Soundfont, 0);
+  const std::span<const std::uint8_t> tbl = set.blob(N64BlobKind::SampleBank, 0);
+  if (ctl.empty() || tbl.empty()) {
+    return "the SM64 bank model needs sound_data.ctl and sound_data.tbl; this set carries " +
+           std::string(ctl.empty() ? "no .ctl" : "a .ctl") + " and " +
+           std::string(tbl.empty() ? "no .tbl" : "a .tbl") +
+           ", so the row's bank is not carried by this set";
+  }
+  auto parsed = parseSm64BankSet(ctl, tbl);
+  if (!parsed.ok()) {
+    return "the set's SM64 .ctl/.tbl did not parse (" + std::string(base::codeName(parsed.error.code)) + ": " +
+           parsed.error.detail + ")";
+  }
+  out.stats.bankRecords = static_cast<int>(parsed->sm64.banks.size());
+  const std::span<const std::uint8_t> tablesBlob = set.blob(N64BlobKind::AudioTables, 0);
+  if (tablesBlob.empty()) {
+    return "the set carries no AudioTables descriptor payload, so its gBankSetsData (which resolves the "
+           "channel's setbank operand) is unknown";
+  }
+  auto tables = parseAudioTables(tablesBlob);
+  if (!tables.ok()) {
+    return "the set's AudioTables descriptor payload did not parse (" +
+           std::string(base::codeName(tables.error.code)) + ": " + tables.error.detail + ")";
+  }
+  const N64DescriptorTable* bankSetsTable = findDescriptorTable(*tables, N64DescriptorKind::Sm64BankSets);
+  const N64DescriptorTable* sequenceTable = findDescriptorTable(*tables, N64DescriptorKind::Sm64SequenceTable);
+  if (bankSetsTable == nullptr || bankSetsTable->aux.empty()) {
+    return "the set's AudioTables payload carries no gBankSetsData aux, so the channel's setbank operand cannot "
+           "be resolved to a bank";
+  }
+  const int setSequences = static_cast<int>(set.blobCount(N64BlobKind::Sequence));
+  if (sequenceTable != nullptr && static_cast<int>(sequenceTable->entries.size()) != setSequences) {
+    return "the descriptor's sequence table has " + std::to_string(sequenceTable->entries.size()) +
+           " entries but the set carries " + std::to_string(setSequences) +
+           " Sequence blob(s), so the gBankSetsData indices cannot be aligned";
+  }
+  const int sequenceCount =
+      sequenceTable != nullptr ? static_cast<int>(sequenceTable->entries.size()) : setSequences;
+  auto bankSet = sm64BankSetForDecode(bankSetsTable->aux, options.sm64SoundPlayerBlobIndex, sequenceCount,
+                                      static_cast<int>(parsed->sm64.banks.size()));
+  if (!bankSet.ok()) {
+    return "the gBankSetsData bank set could not be decoded (" +
+           std::string(base::codeName(bankSet.error.code)) + ": " + bankSet.error.detail + ")";
+  }
+  N64ProgramUseList uses = collectSm64ProgramUses(mml, abi, *bankSet);
+  out.stats.bankUses = static_cast<int>(uses.uses.size());
+  if (uses.uses.empty()) {
+    return "the decoded document names no bank program use to transcode (" +
+           std::to_string(uses.notes) + " note(s) seen, " +
+           std::to_string(uses.unresolvedOperands) + " unresolved operand(s))";
+  }
+  N64BankOptions bankOptions = options.bank;
+  if (bankOptions.songLabel.empty()) bankOptions.songLabel = "N64 soundref sound effect";
+  auto built = buildN64Bank(*parsed, uses.uses, bankOptions);
+  if (!built.ok()) {
+    return "the SM64 bank build refused (" + std::string(base::codeName(built.error.code)) + ": " +
+           built.error.detail + ")";
+  }
+  if (built->bank.articulations.empty()) {
+    return "the SM64 bank build produced no articulation for the row's program uses";
+  }
+  attachBankBuild(*built, out);
+  out.bankLabel = "N64 SM64 bank (" + std::to_string(out.stats.bankRecords) + " bank record(s), " +
+                  std::to_string(out.stats.bankArticulations) + " articulation(s), " +
+                  std::to_string(out.stats.bankSamples) + " sample(s))";
+  out.stats.note("bank: transcode: " + std::to_string(out.stats.bankUsesResolved) + " of " +
+                 std::to_string(out.stats.bankUses) + " program use(s) resolved to " +
+                 std::to_string(out.stats.bankArticulations) + " articulation(s) from " +
+                 std::to_string(out.stats.bankSamples) + " transcoded sample payload(s)");
+  for (const std::string& diagnostic : parsed->diagnostics) out.stats.note("bank: " + diagnostic);
+  for (const std::string& diagnostic : built->diagnostics) out.stats.note("bank: " + diagnostic);
+  return {};
+}
+
+// ---- the per-shape decoders ----------------------------------------------------------------------------
+
+[[nodiscard]] Result<N64Import> decodeFontSfxRow(const N64SetImage& set, const N64SfxRow& row,
+                                                 const MmlAbi& abi, const N64SfxDecodeOptions& options) {
+  if (abi.id != MmlAbiId::Oot && abi.id != MmlAbiId::Mm) {
+    return failure<N64Import>(Code::UnsupportedValue,
+                              "the " + std::string(abi.name) +
+                                  " ABI has no per-font SFX list: the font SFX shape is Zelda64-only "
+                                  "(docs/166 §7.2)");
+  }
+  const auto descriptors = zeldaDescriptorSource(set);
+  if (!descriptors.ok()) {
+    return failure<N64Import>(descriptors.error.code, "sfx " + row.id + ": " + descriptors.error.detail);
+  }
+  if (descriptors->soundfontTable == nullptr) {
+    return failure<N64Import>(Code::CorruptHeader,
+                              "sfx " + row.id +
+                                  ": the set's AudioTables carry no SoundfontTable descriptor, so the row's "
+                                  "font cannot be resolved");
+  }
+  const auto fontSource = resolveZeldaFont(set, *descriptors->soundfontTable, row.fontId);
+  if (!fontSource.ok()) {
+    return failure<N64Import>(fontSource.error.code, "sfx " + row.id + ": " + fontSource.error.detail);
+  }
+  const Soundfont& font = fontSource->font;
+  if (row.sfxListIndex < 0 || static_cast<std::size_t>(row.sfxListIndex) >= font.soundEffects.size()) {
+    return failure<N64Import>(
+        Code::UnsupportedValue,
+        "sfx " + row.id + ": font " + std::to_string(row.fontId) + " has " +
+            std::to_string(font.soundEffects.size()) + " SFX-list entr" +
+            (font.soundEffects.size() == 1 ? "y" : "ies") + "; index " + std::to_string(row.sfxListIndex) +
+            " is outside it");
+  }
+  const TunedSample& tuned = font.soundEffects[static_cast<std::size_t>(row.sfxListIndex)];
+
+  const MmlSequence mml = makeFontSfxOneShot(abi, row.fontId, options);
+  auto imported = importN64SequenceOnly(mml, abi, options.import);
+  if (!imported.ok()) {
+    return failure<N64Import>(imported.error.code, "sfx " + row.id + ": " + imported.error.detail);
+  }
+  N64Import out = std::move(*imported);
+  out.gameName = set.sourceName;
+  appendFontSfxReport(row, tuned, abi, options, out);
+
+  std::string bankReason;
+  if (!options.buildBank) {
+    bankReason = "N64SfxDecodeOptions::buildBank is false: the caller asked for a sequence-only decode";
+  } else if (tuned.sample < 0) {
+    bankReason = "font " + std::to_string(row.fontId) + " SFX-list " + std::to_string(row.sfxListIndex) +
+                 " selects no sample (TunedSample.sample = none), so the engine plays silence and there is "
+                 "nothing to transcode (docs/166 §7.2)";
+  } else {
+    const auto bankSet = assembleZeldaBankSet(set, *descriptors, *fontSource, row.fontId);
+    if (!bankSet.ok()) {
+      bankReason = "the set cannot supply this SFX's sample: " + bankSet.error.detail;
+    } else {
+      N64ProgramUse use;
+      use.soundfont = row.fontId;
+      use.kind = N64UseKind::SfxList;
+      use.operand = static_cast<int>(abi.sfxListOperand);
+      use.key = row.sfxListIndex;
+      use.trackIndex = 0;
+      N64BankOptions bankOptions = options.bank;
+      if (bankOptions.songLabel.empty()) bankOptions.songLabel = "N64 font SFX sound effect";
+      auto built = buildN64Bank(*bankSet, std::span<const N64ProgramUse>(&use, 1u), bankOptions);
+      if (!built.ok()) {
+        bankReason = "the bank builder refused the row's TunedSample (" +
+                     std::string(base::codeName(built.error.code)) + ": " + built.error.detail + ")";
+      } else if (built->bank.articulations.empty()) {
+        bankReason = "the bank builder produced no articulation for the row's TunedSample";
+      } else {
+        attachBankBuild(*built, out);
+        out.bankLabel = "N64 sample bank (font " + std::to_string(row.fontId) + " SFX-list " +
+                        std::to_string(row.sfxListIndex) + " sample " + std::to_string(tuned.sample) +
+                        ", one articulation)";
+        out.stats.note("bank: built " + std::to_string(out.stats.bankArticulations) + " articulation(s) for " +
+                       row.id + " (font " + std::to_string(row.fontId) + " SFX-list " +
+                       std::to_string(row.sfxListIndex) + ", sample " + std::to_string(tuned.sample) +
+                       ", tuning " + std::to_string(tuned.tuning) + ")");
+        for (const std::string& diagnostic : built->diagnostics) out.stats.note("bank: " + diagnostic);
+      }
+    }
+  }
+  if (!out.hasBank) degradeBank(out, bankReason);
+  repairSequenceOnlyReport(out);
+  if (options.requireBank && !out.hasBank) {
+    return failure<N64Import>(Code::UnsupportedValue,
+                              "sfx " + row.id + ": requireBank is set but the row's bank is empty: " + bankReason);
+  }
+  if (out.stats.notes <= 0) {
+    return failure<N64Import>(Code::UnsupportedValue,
+                              "sfx " + row.id + ": the neutral one-shot mapped to no note event");
+  }
+  return Result<N64Import>{std::move(out), {}};
+}
+
+[[nodiscard]] Result<N64Import> decodeEngineScriptRow(const N64SetImage& set, const N64SfxRow& row,
+                                                      const MmlAbi& abi, const N64SfxDecodeOptions& options) {
+  if (abi.id != MmlAbiId::Sm64) {
+    return failure<N64Import>(Code::UnsupportedValue,
+                              "the EngineScript SFX shape is SM64-only (sequence 0 is the SM64 SFX program, "
+                              "docs/165 §3.2); this set names the " + std::string(abi.name) + " ABI");
+  }
+  MmlDecodeStats decodeStats;
+  auto decoded = decodeSoundrefChannelScript(set, row, abi, options, &decodeStats);
+  if (!decoded.ok()) {
+    return failure<N64Import>(decoded.error.code, "sfx " + row.id + ": " + decoded.error.detail);
+  }
+  const int sourceNotes = countNotes(*decoded);
+  if (sourceNotes <= 0) {
+    return failure<N64Import>(
+        Code::UnsupportedValue,
+        "sfx " + row.id + ": the channel script at sequence offset " + hexValue(row.scriptOffset, 4) +
+            " carries no note command (an IO/envelope-only effect: the engine plays it without a note), so no "
+            "document can be built from it");
+  }
+  auto imported = importN64SequenceOnly(*decoded, abi, options.import);
+  if (!imported.ok()) {
+    return failure<N64Import>(imported.error.code, "sfx " + row.id + ": " + imported.error.detail);
+  }
+  N64Import out = std::move(*imported);
+  out.gameName = set.sourceName;
+  out.stats.decode = decodeStats;
+  // The walker's own diagnostics (a truncated layer, a dropped branch, an unknown byte) are part of the
+  // document's provenance: the set-import path reports them as `decode:` lines and so does this one.
+  for (const std::string& diagnostic : decoded->diagnostics) out.stats.note("decode: " + diagnostic);
+  const int ownerChannel =
+      row.soundrefBlock >= 0 &&
+              static_cast<std::size_t>(row.soundrefBlock) <
+                  sizeof(kSoundrefBlockChannels) / sizeof(kSoundrefBlockChannels[0])
+          ? kSoundrefBlockChannels[static_cast<std::size_t>(row.soundrefBlock)]
+          : -1;
+  out.stats.note("sfx: " + row.id + ": sequence-0 soundref block " + std::to_string(row.soundrefBlock) +
+                 " entry " + std::to_string(row.soundrefEntry) + " -> channel script at sequence offset " +
+                 hexValue(row.scriptOffset, 4) + " (one u16 table entry; docs/165 §12)");
+  out.stats.note("sfx: decoded the row's channel/layer walk in the context of channel " +
+                 std::to_string(ownerChannel) + " (the soundref table's owner): " +
+                 std::to_string(decodeStats.commands) + " command(s), " +
+                 std::to_string(decodeStats.notes) + " note(s), " +
+                 std::to_string(decodeStats.unknownCommands) + " unknown byte(s), " +
+                 std::to_string(decodeStats.truncatedReads) + " truncation(s), " +
+                 std::to_string(decodeStats.sampleDerivedNotes) + " sample-derived note(s)");
+
+  std::string bankReason;
+  if (!options.buildBank) {
+    bankReason = "N64SfxDecodeOptions::buildBank is false: the caller asked for a sequence-only decode";
+  } else {
+    bankReason = buildSm64BankForRow(set, *decoded, abi, options, out);
+  }
+  if (!out.hasBank) degradeBank(out, bankReason);
+  repairSequenceOnlyReport(out);
+  if (options.requireBank && !out.hasBank) {
+    return failure<N64Import>(Code::UnsupportedValue,
+                              "sfx " + row.id + ": requireBank is set but the row's bank is empty: " + bankReason);
+  }
+  if (out.stats.notes <= 0) {
+    return failure<N64Import>(Code::UnsupportedValue,
+                              "sfx " + row.id + ": the channel script decoded but mapped no audible note "
+                              "event (the format's key law or the import suppressed every note)");
+  }
+  return Result<N64Import>{std::move(out), {}};
+}
+
+}  // namespace
+
+Result<N64Import> decodeN64SoundEffect(const N64SetImage& set, const N64SfxRow& row,
+                                       const N64SfxDecodeOptions& options) {
+  if (set.bytes.empty() || set.blobs.empty()) {
+    return failure<N64Import>(Code::TooSmall, "the set image has no bytes/blobs to decode a sound effect from");
+  }
+  const MmlAbi* abi = mmlAbi(set.abiHint);
+  if (abi == nullptr) {
+    return failure<N64Import>(Code::UnsupportedValue,
+                              "the set image has no ABI hint (MmlAbiId::Unknown), so no OPCODE table or sample "
+                              "model can be chosen");
+  }
+  switch (row.kind) {
+    case N64SfxKind::FontSfxList:
+      return decodeFontSfxRow(set, row, *abi, options);
+    case N64SfxKind::EngineScript:
+      return decodeEngineScriptRow(set, row, *abi, options);
+    case N64SfxKind::EngineIoUnenumerable:
+      return failure<N64Import>(
+          Code::UnsupportedValue,
+          "the row '" + row.id +
+              "' is the EngineIoUnenumerable class marker, not an effect: it has no document to decode, and "
+              "fabricating one is the defect docs/167 §167.7 forbids");
+  }
+  return failure<N64Import>(Code::UnsupportedValue, "the row's kind is outside the three documented shapes");
+}
+
+// ============================================================================================================
+// The catalogue-row conversion (the SFX tab's offer).
+// ============================================================================================================
+
+collection::SongCatalog catalogueFromN64SoundEffects(const N64SfxCatalogue& catalogue, std::string sourceName,
+                                                     std::string driverId) {
+  collection::SongCatalog out;
+  out.driverId = driverId.empty() ? std::string("n64") : std::move(driverId);
+  out.sourceName = sourceName.empty() ? std::string("N64 set") : std::move(sourceName);
+  out.soundEffects.reserve(catalogue.rows.size());
+  for (std::size_t i = 0; i < catalogue.rows.size(); ++i) {
+    const N64SfxRow& row = catalogue.rows[i];
+    collection::CatalogSong catalogRow;
+    catalogRow.kind = collection::SongKind::SoundEffect;
+    catalogRow.title = n64SfxRowLabel(row);
+    catalogRow.sourceIndex = static_cast<int>(i);
+    // The honest class marker is offered (the tab's explanatory row) but is NOT reproducible as a document.
+    catalogRow.verified = row.kind != N64SfxKind::EngineIoUnenumerable;
+    // address/length stay 0: an SFX row has no byte address the info column can mean (a TunedSample is a
+    // sample index, and a soundref row's value is a sequence-relative script offset, not a ROM address). 0/0
+    // makes the pane hide the fields instead of printing a fabricated 0x0 (docs/124 §124.1).
+    out.soundEffects.push_back(std::move(catalogRow));
+  }
+  // THE MUSIC VECTOR IS EMPTY BY CONTRACT: the music rows are the set's Sequence blobs, built by the Song List
+  // code (n64_sfx.h says why this module does not duplicate them).
+  return out;
+}
+
+Result<collection::SongCatalog> catalogueN64SoundEffects(const N64SetImage& set, const N64SfxOptions& options) {
+  auto enumerated = enumerateN64SoundEffects(set, options);
+  if (!enumerated.ok()) {
+    return failure<collection::SongCatalog>(enumerated.error.code,
+                                            "sfx catalogue: " + enumerated.error.detail);
+  }
+  return Result<collection::SongCatalog>{
+      catalogueFromN64SoundEffects(*enumerated, set.sourceName), {}};
 }
 
 }  // namespace akseq::codec::n64

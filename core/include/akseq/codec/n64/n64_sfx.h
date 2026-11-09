@@ -35,7 +35,9 @@
 
 #include "akseq/base/error.h"
 #include "akseq/codec/n64/mml_abi.h"
+#include "akseq/codec/n64/n64_import.h"
 #include "akseq/codec/n64/n64_set.h"
+#include "akseq/collection/song_catalog.h"
 
 #include <cstdint>
 #include <span>
@@ -126,5 +128,121 @@ struct N64SfxOptions {
 
 // The row's user-facing label: `displayName` when the source carries one, else the honest `id`.
 [[nodiscard]] std::string n64SfxRowLabel(const N64SfxRow& row);
+
+// ============================================================================================================
+// N7b — THE ONE-DOCUMENT DECODE AND THE CATALOGUE-ROW CONVERSION (docs/167 §167.7 rule 2, docs/168 §168.10)
+// ============================================================================================================
+//
+// Every offered SFX row decodes to an `N64Import` — the SAME result type a song import returns — so the shell
+// has no SFX special case: the open path, the track view, the bank/Instrument pane and the report all read the
+// row exactly as they read a song (docs/167 §167.7 rule 2). A row never becomes a placeholder document: a row
+// that cannot be decoded is a NAMED `base::Result` refusal, never an empty model offered as an effect.
+//
+// SHAPE (a) FontSfxList. The row's one `SoundEffect` (a `TunedSample`: a sample index + a frequency factor,
+// docs/166 §7.2) becomes a minimal neutral `MmlSequence`: one channel whose `program` is the ABI's SFX-list
+// operand (0x7E on OoT/MM) and whose `soundfont` is the row's font id, one layer, one note. The note's model
+// key is 60 (the target bank's unity key: `buildN64Bank` encodes the sample at its own rate with unity key 60,
+// so the one-shot plays at its recorded pitch). The `SoundEffect` record carries NO timing and NO velocity, so
+// `N64SfxDecodeOptions` states the document's defaults (default-tempo 120 BPM — the ABI's own default,
+// docs/166 §4.3 — one beat = 48 ticks of gate, and velocity 127); the report line says they are stated
+// defaults, not source facts. The neutral document then goes through the ordinary
+// `importN64SequenceOnly` mapper.
+//
+// The BANK path for shape (a) builds the set's Zelda64 bank model for exactly one `N64ProgramUse`
+// (`kind = SfxList`, `operand = 0x7E`, `key = the row's SFX-list index`) through `buildN64Bank`, so the result
+// has `hasBank == true` and one articulation: `bank.articulations.size() == 1`, `samples.size() == 1`,
+// `programArtIds.size() == 1`. When the set cannot supply the sample (no SampleBank blob, no sample-bank
+// descriptor, the font blob does not parse, the `TunedSample` selects no sample, the transcode refuses) the
+// result is an EMPTY bank with a NAMED `bank:` report line naming the reason — never a silent empty bank.
+//
+// SHAPE (b) EngineScript. The row is one entry of sequence 0's eight soundref dispatch tables (docs/165
+// §3.2/§12): a u16 offset to a CHANNEL script. The decode walks that channel script (and the layer scripts it
+// starts) with the MML walker by patching the sequence blob's own sequence-script bytes (offsets 0..3, which
+// the real game's channel/layer scripts never reference) into a 4-byte wrapper — `seq_startchannel <the block's
+// channel>, <the row's offset>; end` — and running `decodeMmlSequence` on the patched copy. All real scripts
+// and every absolute offset inside them are left byte-for-byte untouched, so the document is the set's own
+// code, not a re-encoding. The resulting neutral channel is mapped through the same `importN64SequenceOnly`.
+// The bank path uses the set's SM64 `.ctl`/`.tbl` path when the set carries both blobs AND the AudioTables
+// payload's `gBankSetsData` aux (which resolves the channel's `setbank` operand); otherwise the result is an
+// empty bank with a NAMED `bank:` report line saying which ingredient is absent.
+//
+// THE REPORT. Decoding appends its own lines to `N64Import::stats.diagnostics` after the mapper's report:
+// `sfx:` lines name the row id, the source handle (font/SFX-list/sample/tuning or soundref block/entry/script
+// offset) and the document's timing/velocity defaults; `bank:` lines state whether the bank was built (and
+// from what) or why it is empty. The shared sequence-only mapper's two mode lines — `bank: EMPTY
+// (sequence-only; ...)` and `program: ... the N64 bank is not built in this increment ...` — describe the
+// MAPPER's mode, not this result's, so the decode removes them: with a bank attached the `program:` line
+// becomes the full-set import's own "the bank is built and the program uses are resolved, but the 0xA1 bake
+// is N3" sentence, and with an empty bank it becomes the "bank path could not be built (see the bank lines
+// below)" sentence. No report line therefore contradicts `hasBank`, and no 0xA1 ProgramChange is emitted by any
+// mapper path (that bake is docs/168 §168.6 N3's increment).
+//
+// REFUSALS (a named `base::Result` error; nothing half-imported):
+//   * the row is the EngineIoUnenumerable class marker        -> UnsupportedValue (it has no document at all)
+//   * the set/image is empty                                  -> TooSmall
+//   * the set's ABI hint is Unknown                           -> UnsupportedValue (no walker/sample model)
+//   * a FontSfxList row whose font/list index/tuning handle does not resolve in this set (no AudioTables, no
+//     SoundfontTable, the font blob does not parse, the SFX-list index is past the parsed list) -> CorruptHeader
+//     / UnsupportedValue, each naming the handle
+//   * an EngineScript row on a non-SM64 set, a bad sound-player blob index, an offset outside the blob, or a
+//     channel script the walker refuses (a branch target outside the stream) -> UnsupportedValue/CorruptHeader/
+//     the walker's own code, with the row id and offset in the detail
+//   * an EngineScript row whose channel script carries no note (an IO/envelope-only effect: the engine plays
+//     silence without a document) -> UnsupportedValue naming the offset
+//   * the row decodes but the mapper's model has no note event (e.g. every key suppressed) -> UnsupportedValue
+//     (an offered row must decode to a real, non-empty document)
+// A shape-(a) bank refusal is NOT a decode refusal (`hasBank == false` + named line) unless
+// `N64SfxDecodeOptions::requireBank` asks for it, in which case the row is refused by name instead of degraded.
+struct N64SfxDecodeOptions {
+  // The options handed to the SAME canonical mapper a song import uses (docs/167 §167.7 rule 2). A one-shot
+  // effect states no loop, so its loop fields are left at their defaults and no loop pair is emitted.
+  N64ImportOptions import{};
+  // The bank builder's options (`N64BankOptions`, n64_bank.h).
+  N64BankOptions bank{};
+  // Build the row's one-articulation bank. False gives a sequence-only document (`hasBank == false`) with a
+  // named report line saying the caller asked for no bank.
+  bool buildBank = true;
+  // Turn a bank-path failure into a named refusal instead of a degraded value.
+  bool requireBank = false;
+  // SHAPE (a) DOCUMENT DEFAULTS (the SoundEffect record states neither): the tempo the neutral document
+  // states (the ABI's documented default is 120 BPM, docs/166 §4.3), the note gate in ticks (48 ticks = one
+  // beat on the model's 48-PPQN grid) and the note velocity (127 = the identity; no per-note velocity exists in
+  // a SoundEffect record).
+  int defaultTempoBpm = 120;
+  int defaultGateTicks = 48;
+  int defaultVelocity = 127;
+  // SHAPE (b): which Sequence blob is sequence 0 (the SFX program), the same meaning as
+  // `N64SfxOptions::sm64SoundPlayerBlobIndex`.
+  int sm64SoundPlayerBlobIndex = 0;
+};
+
+// DECODE ONE OFFERED SOUND EFFECT INTO THE SAME DOCUMENT TYPE AS A SONG. See the block comment above for the
+// per-shape design, the report lines and the complete refusal list. `row` is a row from
+// `enumerateN64SoundEffects`/`listN64SoundEffects` for THIS set; a row whose handles do not resolve in the set
+// is refused by name rather than decoded against guessed bytes.
+[[nodiscard]] Result<N64Import> decodeN64SoundEffect(const N64SetImage& set, const N64SfxRow& row,
+                                                     const N64SfxDecodeOptions& options = {});
+
+// THE SFX TAB'S ROWS, from an enumerated catalogue (or straight from a set). The conversion keeps the honest
+// row identity: `title = n64SfxRowLabel(row)`, `sourceIndex` = the row's index in `N64SfxCatalogue::rows`
+// (what `decodeN64SoundEffect` takes back), `kind = SongKind::SoundEffect` for every row, and the
+// EngineIoUnenumerable summary row marked `verified = false` because it does not decode to a document. No id
+// is invented here: the rows ARE the enumeration (docs/167 §167.7's zero-fabrication rule).
+//
+// BY CONTRACT THE MUSIC VECTOR IS EMPTY. The music tab's rows come from the set's Sequence blobs, which is the
+// Song List code's job (each blob is one song, docs/167 §167.2.8); duplicating that here would give two
+// sources of truth for the same rows. A caller that wants both tabs converts the SFX rows and appends its own
+// music rows.
+//
+// `driverId` is the project's N64 driver id ("n64"); `sourceName` is the set's own provenance name
+// (`N64SetImage::sourceName`) when it carries one, else the honest "N64 set" (never an invented game title).
+[[nodiscard]] collection::SongCatalog catalogueFromN64SoundEffects(const N64SfxCatalogue& catalogue,
+                                                                  std::string sourceName,
+                                                                  std::string driverId = "n64");
+
+// The same conversion over a set: enumerate (`N64SfxOptions` as given), then convert. The enumeration's named
+// refusal is propagated unchanged; the catalogue itself carries no fabricated rows.
+[[nodiscard]] Result<collection::SongCatalog> catalogueN64SoundEffects(const N64SetImage& set,
+                                                                      const N64SfxOptions& options = {});
 
 }  // namespace akseq::codec::n64
