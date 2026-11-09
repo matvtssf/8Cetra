@@ -48,6 +48,7 @@
 #include <cstdint>
 #include <span>
 #include <string>
+#include <vector>
 
 namespace akseq::codec::n64 {
 
@@ -122,5 +123,178 @@ struct N64Sm64LocatedBlobs {
                                                 const N64Sm64LocateOptions& options,
                                                 std::string* detail = nullptr,
                                                 N64Sm64LocatedBlobs* blobs = nullptr);
+
+// =========================================================================================================
+// THE LEGEND OF ZELDA: OCARINA OF TIME / MAJORA'S MASK (the Zelda64 "Audioseq" family) — increment N5b-Zelda64
+// =========================================================================================================
+//
+// WHAT THIS IS. `locateOotSet` turns the same normalised `.z64` image `locateSm64Set` accepts into the same
+// `N64SetImage`, for the two Zelda64 titles, from STRUCTURE ONLY. No retail offset, no per-version symbol
+// address and no table count is hardcoded into the search (the counts in the options are version data used
+// for ranking/reporting, never for finding); every candidate span is validated by tiling AND by decoding
+// before a set is returned, and a set that cannot be completed is refused BY NAME.
+//
+// THE LAW THIS IMPLEMENTS [docs/166 §2.2/§2.3/§2.4/§2.5, §3.1-§3.5, §7; docs/168 §168.8 N5, §168.11.1]:
+//   * dmadata (§2.2): a big-endian array of 16-byte entries {vromStart, vromEnd, romStart, romEnd}. The
+//     list ends at the first all-zero entry. A normal entry's decompressed image range is
+//     [vromStart, vromEnd); its ROM bytes are [romStart, romEnd) when romEnd != 0 (a Yaz0 stream that
+//     decompresses to vromEnd-vromStart bytes) or [romStart, romStart + vromEnd-vromStart) when it is raw.
+//     romStart == romEnd == 0xFFFFFFFF is a SYMS zero-fill marker (no local OoT fixture has one). THE
+//     FIXTURE'S MEASURED TABLE (version data): OoT ntsc-1.1 at 0x7430, 1510 entries, 1456 Yaz0-compressed,
+//     decompressed image 0x347F000 bytes; the compressed span is [romStart, romEnd), so the entry's
+//     DECOMPRESSED size is vromEnd-vromStart (the task text's "romEnd-romStart" would be the compressed
+//     size; the doc is the authority and the real code segment measures 645,168 compressed -> 1,064,688
+//     decompressed = its vromEnd-vromStart). MM: dmadata at 0x1A500 / 0x1C050 (§2.4).
+//   * the four audio segments (§2.3): `Audiobank`, `Audioseq`, `Audiotable` (the three data segments) and
+//     `code` (executable + the AudioTables). Measured OoT ntsc-1.1 sizes 117,328 / 325,264 / 4,590,288 /
+//     1,064,688, and the three AudioTables' real record sizes tile the three data segments EXACTLY (the
+//     cheapest extraction sanity check there is, §3.5). The locator does not trust segment ORDER, name or
+//     index: it discovers the AudioTables first, then reads which dmadata entry each table's record sizes
+//     tile exactly.
+//   * the three AudioTables live in the code segment (§2.4): each is a 16-byte header {s16 numEntries;
+//     s16 unkMediumParam; u32 romAddr; 8 zero pad bytes} followed by 16-byte entries {u32 romAddr; u32 size;
+//     s8 medium; s8 cachePolicy; s16 shortData1; s16 shortData2; s16 shortData3} (§3.1/§3.2). Every real
+//     entry is MEDIUM_CART (2), the real entries' romAddr values tile the target segment from 0, and a
+//     size == 0 entry is a POINTER whose romAddr is an INDEX of another entry in the same table (§3.3).
+//     The fourth table, `gSequenceFontTable`, is not an AudioTable: it is the flat per-sequence font list in
+//     the code gap between the end of the soundfont table and the start of the sequence table (§3.4), and
+//     its length is defined by that gap (448 bytes on the measured build). The locator therefore identifies
+//     a QUAD: the three AudioTables + a validated font list between the soundfont and sequence tables.
+//   * measured per-table counts (version data, §3.5): sequence 110 entries (109 real + one pointer alias at
+//     87 -> 40, docs/166 §3.3), soundfont 38, sample bank 7 (entry 1 pointer -> 0), font list 448 B.
+//   * all 109 real sequences start with the SEQ command byte 0xD3 (`mutebhv`, §1/§10.6) and every located
+//     sequence is decoded through the N1 walker before the set is accepted (§168.8 acceptance 2). A
+//     sequence that does not decode is counted and reported, never silently dropped; a candidate whose
+//     sequences decode is preferred, and at least one real sequence must decode (unless the table has no
+//     real entries at all, which is a `NoSequence` refusal).
+//
+// OUTPUT ON SUCCESS (exactly the shape `buildSetFromExtractedFiles` builds for a Zelda64 extraction, so the
+// importer sees one input type — docs/167 §167.2.8, §168.11.1):
+//   * AudioTables descriptor blob: SoundfontTable + SequenceTable + SampleBankTable entries (verbatim
+//     AudioTableEntry records, pointer entries included) + the SequenceFontList aux;
+//   * one Sequence blob per REAL sequence-table entry (the size-0 alias/pointer entries are NOT fabricated
+//     into an empty song; the report names them), in sequence-table order;
+//   * the whole Audiobank segment as the Soundfont blob, the whole Audiotable segment as the SampleBank blob
+//     (Yaz0-decompressed when the dmadata entry is compressed; these blobs are the target's own coordinates,
+//     which is what the soundfont/sample readers expect — docs/166 §7);
+//   * an EngineTable provenance text (`layout=oot`, `abi=`, dmadata offset/counts, the four audio segment
+//     ids/VROM ranges/compressed flags, the four table code offsets/counts + font-list size, the real/alias
+//     sequence counts, the Yaz0 segment ids and the decode tally). The `gSequenceFontTable` aux is the code
+//     gap's raw bytes, like the extracted loader's.
+//
+// REFUSALS (named; the tests pin both code and detail):
+//   TooSmall        the image is smaller than the 0x40-byte cartridge header;
+//   BadSignature    a non-normalised image, or a cartridge that is neither a Zelda64 title by game code nor
+//                   carries a plausible dmadata table ("not an OoT/MM cartridge: ...");
+//   CorruptHeader   a truncated/corrupt dmadata table (the failing entry is named), a segment that fails
+//                   Yaz0 or whose decompressed size disagrees with dmadata, or a code-segment AudioTable
+//                   walk that finds no consistent quad / whose missing data segment is named;
+//   NoSequence      a consistent quad was located but its sequence table has zero real entries (never
+//                   return a set of fabricated empty songs).
+//
+// The measured OoT ntsc-1.1 numbers above are VERSION DATA (the ROM is a shipped artifact, not a format
+// constant): the tests pin them for the local fixture and explicitly print/pin the measured values when the
+// fixture's build name says ntsc-1.1, so a different revision shows up as a named delta rather than a wrong
+// answer (docs/166 §2.4's version table; docs/168 §168.11.1's acceptance). MM is code-complete (game code
+// NZS* selects the Mm ABI) but unmeasured locally: there is no MM cartridge in this checkout.
+//
+// This is a pure function of its bytes: no file I/O, no UI, no globals (docs/83 §2). The caller reads the
+// user's ROM, probes/normalises it with n64_rom.h, and keeps those bytes as the native anchor.
+struct N64OotLocateOptions {
+  // WHERE THE DMADATA TABLE MAY START (a scan bound, not an offset): OoT ntsc-1.1 0x7430, MM n64-us 0x1A500,
+  // MM n64-jp-1.1 0x1C050 (docs/166 §2.4). 0x20000 covers every documented Zelda64 build.
+  std::uint32_t maxDmadataOffset = 0x20000;
+  // A candidate chain must describe at least this many files; a real Zelda64 retail table has hundreds
+  // (1510 measured). This is what rejects a 16-byte coincidental "table" in unrelated data.
+  int minDmadataEntries = 64;
+  // Hard bounds so a corrupt count cannot drive an allocation or an unbounded decompression.
+  std::uint32_t maxDmadataEntries = 8192;
+  std::uint32_t maxSegmentBytes = 64u * 1024u * 1024u;
+  std::uint32_t maxDecompressedImageBytes = 128u * 1024u * 1024u;
+  // The largest allowed gap between consecutive VROM ranges. Gaps are real (linker/alignment padding: the
+  // measured fixture has 0xDC0 between two files); a huge gap means this is not the game's own table.
+  std::uint32_t maxVromGapBytes = 0x10000;
+  // THE ABI CLAIM. Unknown = resolve from the cartridge's game code (`CZL*` = OoT, `NZS*` = MM); a game code
+  // that names neither but still locates structurally defaults to Oot and the report says so.
+  MmlAbiId abi = MmlAbiId::Unknown;
+  // Location validation (the tests turn these off to prove the walk is what rejects a decoy):
+  //   * every real sequence starts with 0xD3 (`mutebhv`, docs/166 §1);
+  //   * every real sequence decodes through the N1 walker with the resolved ABI (docs/166 §168.8 acc. 2).
+  bool validateSequenceFirstCommand = true;
+  bool validateByDecode = true;
+  // The fourth table: the font list is the code gap [soundfont-table end, sequence-table start) and must
+  // validate as a font list for the located sequence/soundfont counts (docs/166 §3.4). Its length on the
+  // measured build is 448 B; the bound stops an unrelated code gap being mistaken for it.
+  std::uint32_t maxFontListBytes = 4096;
+  // EXPECTED COUNTS ARE VERSION DATA AND ONLY RANK/REPORT, NEVER LOCATE. 0 = infer from the tiling. The
+  // measured OoT ntsc-1.1 values are 110 sequence / 38 soundfont / 7 sample-bank entries (docs/166 §3.5).
+  int expectedSequenceEntries = 0;
+  int expectedSoundfontEntries = 0;
+  int expectedSampleBankEntries = 0;
+  // Bounds on selection work: at most this many AudioTable candidates are kept per code-like segment.
+  int maxTableCandidatesPerSegment = 64;
+};
+
+// Where the winning locator's spans sit in the image/decompressed image, plus every count the report
+// prints. Filled only on success. The per-segment VROM values are what the report and the tests pin; the
+// table code offsets are relative to the code SEGMENT (never to the ROM).
+struct N64OotLocatedBlobs {
+  // ---- dmadata (docs/166 §2.2) ----
+  std::uint32_t dmadataOffset = 0;   // ROM offset of the table
+  int dmadataEntries = 0;            // real entries (SYMS markers excluded)
+  int dmadataYaz0Entries = 0;        // compressed entries (romEnd != 0)
+  int dmadataRawEntries = 0;
+  std::uint32_t decompressedImageBytes = 0;  // the decompressed-image buffer: last VROM end rounded up to
+                                             // the next 0x1000 (docs/166 §2.2/§2.5; 0x347F000 measured)
+
+  // ---- the four audio segments, by dmadata entry id and VROM range (docs/166 §2.3) ----
+  int audiobankId = -1;
+  int audioseqId = -1;
+  int audiotableId = -1;
+  int codeId = -1;
+  std::uint32_t audiobankVromStart = 0;
+  std::uint32_t audiobankSize = 0;
+  std::uint32_t audioseqVromStart = 0;
+  std::uint32_t audioseqSize = 0;
+  std::uint32_t audiotableVromStart = 0;
+  std::uint32_t audiotableSize = 0;
+  std::uint32_t codeVromStart = 0;
+  std::uint32_t codeSize = 0;
+  std::uint32_t codeRomStart = 0;  // compressed span start when the code entry is Yaz0, else == codeVromStart
+  bool codeIsYaz0 = false;
+
+  // ---- the four AudioTables, code-relative (docs/166 §2.4/§3.4) ----
+  std::uint32_t soundfontTableCodeOffset = 0;
+  std::uint32_t sequenceTableCodeOffset = 0;
+  std::uint32_t sampleBankTableCodeOffset = 0;
+  std::uint32_t sequenceFontListCodeOffset = 0;
+  int soundfontTableEntries = 0;
+  int sequenceTableEntries = 0;
+  int sampleBankTableEntries = 0;
+  std::uint32_t sequenceFontListSize = 0;
+
+  // ---- the sequence corpus (§3.3/§3.5) ----
+  int sequenceRealEntries = 0;      // size != 0
+  int sequencePointerEntries = 0;   // size == 0 alias entries (NOT packed)
+  int sequenceBlobCount = 0;        // the set's Sequence blob count (== sequenceRealEntries)
+  int sequenceDecoded = 0;          // real sequences the N1 walker accepted
+  int sequenceDecodeFailed = 0;
+
+  // ---- the Yaz0 work done by this locate (the ids of the dmadata entries decompressed) ----
+  std::vector<int> yaz0SegmentIds;
+  std::uint64_t yaz0BytesOut = 0;
+  int score = 0;  // the winning quad's validation score (report/tests only)
+};
+
+// Locate a Zelda64 title's audio in a NORMALISED `.z64` image and build the extracted-path-compatible
+// `N64SetImage`. `normalisedRom` is `normaliseN64Rom(...)` output (the user's bytes stay untouched).
+//
+// `detail`, when non-null, receives the deterministic English report (also stored in
+// `N64SetImage::locatorNote`); `blobs`, when non-null, receives the winning spans/counts. `options` may be
+// adjusted for a variant build; the defaults implement the measured laws above and impose no retail offset.
+[[nodiscard]] Result<N64SetImage> locateOotSet(std::span<const std::uint8_t> normalisedRom,
+                                               const N64OotLocateOptions& options,
+                                               std::string* detail = nullptr,
+                                               N64OotLocatedBlobs* blobs = nullptr);
 
 }  // namespace akseq::codec::n64

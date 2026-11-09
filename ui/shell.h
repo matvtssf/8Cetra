@@ -882,6 +882,10 @@ class MainWindow : public QMainWindow {
   // the same `ImportedSong` a song does, so the session cannot tell them apart). `sfxIndex` is the row's
   // position in `n64SfxRows_`; the decode itself is N7b's `decodeN64SoundEffect`.
   bool openN64SoundEffect(int sfxIndex, QString* error = nullptr);
+  // WHICH MEMBER AN OPEN IMPORTS FIRST: the first MUSIC member of the open set (SM64 member 1; a Zelda64
+  // `.prg` blob is skipped by name, and a ROM-located set — whose names are all `seq_<n>.aseq` — is probed
+  // with the ABI's own walker for the first member that decodes to notes). -1 only for an empty set.
+  [[nodiscard]] int defaultN64SongMember() const;
   // How many songs the opened set offers, which one the session imported, and their titles.
   [[nodiscard]] std::size_t n64SongCount() const { return n64Songs_.size(); }
   [[nodiscard]] int n64ActiveSongIndex() const { return activeN64SongIndex_; }

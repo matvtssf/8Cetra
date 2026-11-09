@@ -11,10 +11,9 @@
 // ROUTES, in the order they are tried (docs/167 §167.8, docs/168 N5):
 //   * a DIRECTORY: the extracted-set loader (`buildSetFromExtractedFiles`), which recognises the census
 //     layouts of both games (`segments/` + `seq/` for Zelda64; `sound_data.ctl/.tbl` + `sequences/` for SM64).
-//   * a RAW ROM: byte-order probe + normalise, then the title's structural locator. SM64 is wired
-//     (`locateSm64Set`); a Zelda64 ROM is either located by the OoT locator when this build has it, or
-//     REFUSED BY NAME with the exact increment that owns it — never fed to the PSF loader and never silently
-//     ignored (the "say it plainly" rule the old `status.n64.pending` placeholder existed for).
+//   * a RAW ROM: byte-order probe + normalise, then the title's structural locator: SM64's ALSeqFile chain
+//     (`locateSm64Set`) or the Zelda64 dmadata -> Yaz0 -> segment tiling -> AudioTable walk (`locateOotSet`).
+//     A title neither locator claims is REFUSED BY NAME — never fed to the PSF loader and never a half set.
 //   * a SET IMAGE file (an `N64S` container written by the project): parsed directly, for a check or a
 //     future `.8ct` anchor.
 //
@@ -33,6 +32,7 @@
 
 #include "akseq/base/error.h"
 #include "akseq/codec/n64/mml_abi.h"
+#include "akseq/codec/n64/mml_seq.h"  // MmlDecodeOptions/Stats: the first-music-member probe
 #include "akseq/codec/n64/n64_locate.h"
 #include "akseq/codec/n64/n64_rom.h"
 #include "akseq/codec/n64/n64_set.h"
@@ -171,6 +171,29 @@ inline void fillN64Songs(N64LoadedSet& loaded) {
   return songs.size() > 1 ? 1 : 0;
 }
 
+// THE FIRST MEMBER THAT DECODES TO NOTES. A ROM-located set names its sequence blobs uniformly
+// (`seq_<n>.aseq`, n64_locate.cpp), so "first non-`.prg`" cannot find the first MUSIC member there — the
+// engine-program blobs carry no note commands. This probes the first `maxProbes` members with the ABI's own
+// walker (decode only, no bank) and returns the first index whose decoded stream carries at least one note;
+// -1 when none does (the caller then falls back to `defaultN64Member`/member 0).
+[[nodiscard]] inline int firstN64MemberWithNotes(const akseq::codec::n64::N64SetImage& set,
+                                                 akseq::codec::n64::MmlAbiId abi, int maxProbes = 16) {
+  const akseq::codec::n64::MmlAbi* row = akseq::codec::n64::mmlAbi(abi);
+  if (row == nullptr) return -1;
+  const int count = static_cast<int>(set.blobCount(akseq::codec::n64::N64BlobKind::Sequence));
+  for (int i = 0; i < count && i < maxProbes; ++i) {
+    const std::span<const std::uint8_t> bytes =
+        set.blob(akseq::codec::n64::N64BlobKind::Sequence, i);
+    if (bytes.empty()) continue;
+    akseq::codec::n64::MmlDecodeOptions options;
+    options.length = static_cast<std::uint32_t>(bytes.size());
+    akseq::codec::n64::MmlDecodeStats stats;
+    const auto decoded = akseq::codec::n64::decodeMmlSequence(bytes, abi, options, &stats);
+    if (decoded.ok() && stats.notes > 0) return i;
+  }
+  return -1;
+}
+
 // OPEN A USER'S N64 SOURCE: a ROM file, an extracted-set directory, or an N64S set-image file. The set is
 // built/located through the codec's own tested routes; every failure is a NAMED `Result` error with the
 // locator's/loader's detail, never a partial set. The user's files are read-only and never written.
@@ -240,13 +263,29 @@ inline void fillN64Songs(N64LoadedSet& loaded) {
     }
     if (probe.gameCode == "CZLE" || probe.gameCode == "NZLE" || probe.gameCode == "CZME" ||
         probe.gameCode == "NZME" || probe.title.find("ZELDA") != std::string::npos) {
-      return n64_detail::n64Failure(
-          Code::UnsupportedValue,
-          "Zelda64 ROM recognised (game code '" + probe.gameCode + "', title '" + title +
-              "'), but this build's OoT/MM audio locator is not wired yet: the ROM's dmadata -> Yaz0 -> "
-              "segment tiling -> AudioTable walk is docs/166 §2.2-§2.4 / docs/168 N5b-OoT. Open the "
-              "extracted set (a directory with segments/ and seq/) instead; the import it produces is the "
-              "same canonical model.");
+      // THE ZELDA64 ROUTE (docs/166 §2.2-§2.4): dmadata -> Yaz0 -> segment tiling -> AudioTable walk, then
+      // the same `N64SetImage` the extracted path builds. A version the locator does not recognise is its
+      // named refusal, never a half set.
+      std::string detail;
+      auto located = locateOotSet(normalised, {}, &detail);
+      if (!located.ok()) {
+        return n64_detail::n64Failure(located.error.code,
+                                      "Zelda64 audio locator: " + located.error.detail);
+      }
+      N64LoadedSet loaded;
+      loaded.set = std::move(located.value);
+      loaded.sourceKind = "rom";
+      loaded.sourceName = title;
+      loaded.documentBytes = std::move(bytes);
+      loaded.documentKind = "n64-rom";
+      loaded.abiName = n64AbiName(loaded.set.abiHint);
+      loaded.locatorNote = loaded.set.locatorNote.empty() ? std::move(detail) : loaded.set.locatorNote;
+      n64_detail::fillN64Songs(loaded);
+      if (loaded.songs.empty()) {
+        return n64_detail::n64Failure(Code::NoSequence,
+                                      "the Zelda64 set located no sequence blob: " + path.string());
+      }
+      return {.value = std::move(loaded), .error = {}};
     }
     return n64_detail::n64Failure(Code::UnsupportedValue,
                                   "N64 ROM recognised (game code '" + probe.gameCode + "', title '" +

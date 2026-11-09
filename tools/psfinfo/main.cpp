@@ -5275,9 +5275,9 @@ int main(int argc, char** argv) {
         std::printf("file       : %s (raw N64 ROM)\n", path.string().c_str());
         std::printf("rom        : order %s, game code '%s', version %d, title \"%s\"\n", order,
                     probe.gameCode.c_str(), static_cast<int>(probe.version), probe.title.c_str());
-        // THE STRUCTURAL LOCATOR (docs/167 §167.8.2, docs/168 N5): a locator reads a NORMALISED new buffer;
-        // the user's bytes stay the native anchor. SM64 is the measured, wired route; the Zelda64 route is
-        // the OoT locator increment and is named here until it lands - never a half set.
+        // THE STRUCTURAL LOCATORS (docs/167 §167.8.2, docs/168 N5): a locator reads a NORMALISED new buffer;
+        // the user's bytes stay the native anchor. Two routes: SM64's three-ALSeqFile chain, and the Zelda64
+        // dmadata -> Yaz0 -> segment tiling -> AudioTable walk. A title neither route claims is named below.
         const std::vector<std::uint8_t> normalised =
             akseq::codec::n64::normaliseN64Rom(bytes, probe.order);
         std::string locatorDetail;
@@ -5293,15 +5293,25 @@ int main(int argc, char** argv) {
           }
           locatedSet = std::move(located.value);
           haveLocatedSet = true;
+        } else if (probe.gameCode == "CZLE" || probe.gameCode == "NZLE" || probe.gameCode == "CZME" ||
+                   probe.gameCode == "NZME" || probe.title.find("ZELDA") != std::string::npos) {
+          auto located = akseq::codec::n64::locateOotSet(normalised, {}, &locatorDetail);
+          if (!located.ok()) {
+            std::printf("error: N64 import: %s: %s\n", akseq::base::codeName(located.error.code),
+                        located.error.detail.c_str());
+            return 1;
+          }
+          locatedSet = std::move(located.value);
+          haveLocatedSet = true;
         }
         if (!haveLocatedSet) {
           // Lead decision (2026-11-08): "container recognised, no audio locator for this title yet" is
           // NoSequence ("no sequence could be produced"), never UnsupportedVersion; the detail names the
           // increment. Usage/IO stays 2, absent path 3.
           std::printf("error: N64 import: %s: raw ROM container recognised (order %s, game code '%s'), but "
-                      "no N64 audio locator is wired for this title yet (docs/168 N5: SM64 is wired, the "
-                      "Zelda64 dmadata route is its own increment); no sequence could be produced - pass an "
-                      "extracted set directory instead\n",
+                      "no N64 audio locator claims this title (docs/168 N5 wires SM64 and the Zelda64 "
+                      "dmadata route; other titles need their own locator); no sequence could be produced - "
+                      "pass an extracted set directory instead\n",
                       akseq::base::codeName(akseq::base::Code::NoSequence), order,
                       probe.gameCode.c_str());
           return 1;
@@ -5479,12 +5489,12 @@ int main(int argc, char** argv) {
     const std::size_t frames = static_cast<std::size_t>(seconds * static_cast<double>(rate));
     std::vector<std::int16_t> stereo(frames * 2, 0);
     {
-      akseq::play::PlayerOptions options;
-      options.sampleRate = rate;
-      options.bank = std::make_shared<const akseq::play::AkaoBank>(song.bank);
-      options.playbackSeconds = seconds;
-      options.loop = false;
-      akseq::play::Player player(song.sequence, options);
+      akseq::play::PlayerOptions playerOptions;
+      playerOptions.sampleRate = rate;
+      playerOptions.bank = std::make_shared<const akseq::play::AkaoBank>(song.bank);
+      playerOptions.playbackSeconds = seconds;
+      playerOptions.loop = false;
+      akseq::play::Player player(song.sequence, playerOptions);
       constexpr std::size_t kChunk = 512;
       std::size_t done = 0;
       while (done < frames) {

@@ -18295,6 +18295,18 @@ bool MainWindow::adoptN64Source(akseq::ui::N64LoadedSet&& loaded, const std::fil
   return true;
 }
 
+int MainWindow::defaultN64SongMember() const {
+  if (n64Songs_.empty()) return -1;
+  // SM64: the measured first music member after the engine's SFX program (sequence 0).
+  if (n64AbiName_ == "sm64") return n64Songs_.size() > 1 ? 1 : 0;
+  // Zelda64: an extracted set marks its engine-program blobs `.prg`; a ROM-located set names every member
+  // `seq_<n>.aseq`, so the name cannot answer — probe the ABI's own walker (decode only, no bank) for the
+  // first member whose stream carries notes, then fall back to the name rule.
+  const int probed = akseq::ui::firstN64MemberWithNotes(n64Set_, n64Set_.abiHint);
+  if (probed >= 0) return probed;
+  return akseq::ui::defaultN64Member(n64AbiName_, n64Songs_);
+}
+
 void MainWindow::openN64Rom(const std::filesystem::path& romOrSetPath) {
   if (playback_.isPlaying()) {
     playback_.pause();
@@ -18320,9 +18332,9 @@ void MainWindow::openN64Rom(const std::filesystem::path& romOrSetPath) {
                                    {"file", akseq::ui::pathUtf8(romOrSetPath.filename())}}),
                            8000);
   // SOMETHING PLAYS. Member 0 is the engine's SFX program on both ABIs and the Zelda64 extraction also
-  // marks its program/macro blobs `.prg`, so the first MUSIC member is what `defaultN64Member` names
-  // (ui/n64_preview.h) — a set that opened on its engine program would look broken while being correct.
-  const int firstSong = akseq::ui::defaultN64Member(n64AbiName_, n64Songs_);
+  // marks its program/macro blobs `.prg`, so the first MUSIC member is what `defaultN64SongMember` names —
+  // a set that opened on its engine program would look broken while being correct.
+  const int firstSong = defaultN64SongMember();
   QString importError;
   if (!openN64Song(firstSong, &importError) && !importError.isEmpty()) {
     statusBar()->showMessage(uiText("status.load.failed", {{"detail", importError.toStdString()}}));
@@ -18449,8 +18461,9 @@ bool MainWindow::openN64FileForCheck(const std::filesystem::path& path, int song
   }
   if (!adoptN64Source(std::move(loaded.value), path, error)) return false;
   // A NEGATIVE index means "the first MUSIC member" (member 0 is the engine's SFX program on both ABIs;
-  // the Zelda64 `.prg` blobs are programs too, ui/n64_preview.h's defaultN64Member).
-  const int slot = songIndex >= 0 ? songIndex : akseq::ui::defaultN64Member(n64AbiName_, n64Songs_);
+  // the Zelda64 `.prg` blobs are programs too, and a ROM-located set is probed for the first member that
+  // decodes to notes — `defaultN64SongMember`).
+  const int slot = songIndex >= 0 ? songIndex : defaultN64SongMember();
   return openN64Song(slot, error);
 }
 
