@@ -2391,3 +2391,18 @@ add_executable(sustain_tau_probe sustain_tau_probe.cpp)
 target_link_libraries(sustain_tau_probe PRIVATE akseq_core)
 target_compile_options(sustain_tau_probe PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
 target_compile_definitions(sustain_tau_probe PRIVATE "AKSEQ_CT_DIR=\"${CMAKE_SOURCE_DIR}/CTSNES\"")
+
+# ---------------------------------------------------------------------------------------------------
+# NINTENDO 64 / "Audioseq" MUSIC MACRO LANGUAGE, 2026-11-08, docs/165-170. Synthetic, fixture-free targets
+# the whole way (CI-runnable on a clone with no game data): the per-ABI opcode tables, the sequence walker
+# and the VADPCM decoder. Each begins as an honest SKIP stub (exit 3) that the matching increment replaces;
+# a stub is never a vacuous PASS (docs/04 section 4.5 rule). The importer/bank/ROM targets join this block
+# as their modules land (docs/168 N2-N5), with AKSEQ_N64_DIR for the user's real fixtures.
+# ---------------------------------------------------------------------------------------------------
+foreach(n64_target n64_abi n64_seq n64_vadpcm)
+  add_executable(${n64_target} ${n64_target}.cpp)
+  target_link_libraries(${n64_target} PRIVATE akseq_core)
+  target_compile_options(${n64_target} PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
+  add_test(NAME ${n64_target} COMMAND ${n64_target})
+  set_tests_properties(${n64_target} PROPERTIES SKIP_RETURN_CODE 3)
+endforeach()

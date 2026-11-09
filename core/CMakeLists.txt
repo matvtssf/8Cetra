@@ -299,6 +299,14 @@ src/codec/snes/ff5_rom_songs_data.cpp
   src/codec/nds/nds_seq.cpp
   src/codec/nds/nds_bank.cpp
   src/codec/nds/nds_import.cpp
+  # NINTENDO 64 / "Audioseq" MUSIC MACRO LANGUAGE, 2026-11-08, docs/165-170. The first-generation EAD N64
+  # engine: three files to start — the per-ABI opcode tables (`mml_abi`), the neutral sequence walker
+  # (`mml_seq`) and the VADPCM sample decoder (`vadpcm`). The bank transcode, ROM/set locator and importer
+  # follow docs/168's increments; the playback path reuses the PSX SPU model exactly as the NDS/SNES/NES
+  # imports do, so no chip code is added here.
+  src/codec/n64/mml_abi.cpp
+  src/codec/n64/mml_seq.cpp
+  src/codec/n64/vadpcm.cpp
   src/play/timeline_expand.cpp
 )
 
