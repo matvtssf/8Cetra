@@ -219,8 +219,49 @@ constexpr TargetEffectCapabilities makeNSpcRow(std::string_view driverId, const 
   return capabilities;
 }
 
-constexpr std::array<TargetEffectCapabilities, 16> makeTargetEffects() noexcept {
-  std::array<TargetEffectCapabilities, 16> table{};
+// The NINTENDO 64 MML sequence writer + anchor passthrough (docs/165-170, docs/167 §167.10,
+// docs/168 §168.11.4). The writer emits the source language's own commands: channel volume/pan/bend/
+// vibrato/legato/reverb-send/tempo are real commands; ADSR, drum kits and key splits live in the BANK, not
+// the sequence, so they are Baked from the transcode side; the static pitch-slide approximation, tempo
+// steps, and the constructs the writer counts as dropped (tremolo, fades, branches, chords on one layer)
+// are stated rather than promised. Byte identity is never claimed; only the source-bytes anchor passes
+// bytes through unchanged.
+constexpr TargetEffectCapabilities makeN64Row() noexcept {
+  TargetEffectCapabilities capabilities =
+      baseRow("n64", "docs/167 §167.10; docs/168 §168.11.4; docs/165 §6; docs/166 §5");
+  setSupport(capabilities, MidiEffectFamily::Levels, EffectSupport::Translated);
+  setSupport(capabilities, MidiEffectFamily::Expression, EffectSupport::Translated);
+  setSupport(capabilities, MidiEffectFamily::Pan, EffectSupport::Translated);
+  setSupport(capabilities, MidiEffectFamily::Velocity, EffectSupport::Baked);
+  setSupport(capabilities, MidiEffectFamily::PitchBend, EffectSupport::Translated);
+  setSupport(capabilities, MidiEffectFamily::PitchSlide, EffectSupport::Translated);
+  setSupport(capabilities, MidiEffectFamily::Vibrato, EffectSupport::Native);
+  setSupport(capabilities, MidiEffectFamily::VibratoDepthSlide, EffectSupport::Translated);
+  setSupport(capabilities, MidiEffectFamily::Tremolo, EffectSupport::Dropped);
+  setSupport(capabilities, MidiEffectFamily::PanLfo, EffectSupport::Dropped);
+  setSupport(capabilities, MidiEffectFamily::Adsr, EffectSupport::Baked);
+  setSupport(capabilities, MidiEffectFamily::SustainPedal, EffectSupport::Dropped);
+  setSupport(capabilities, MidiEffectFamily::Legato, EffectSupport::Native);
+  setSupport(capabilities, MidiEffectFamily::Portamento, EffectSupport::Translated);
+  setSupport(capabilities, MidiEffectFamily::ReverbSend, EffectSupport::Native);
+  setSupport(capabilities, MidiEffectFamily::Tuning, EffectSupport::Baked);
+  setSupport(capabilities, MidiEffectFamily::ProgramChange, EffectSupport::Native);
+  setSupport(capabilities, MidiEffectFamily::BankSelect, EffectSupport::Native);
+  setSupport(capabilities, MidiEffectFamily::DrumKit, EffectSupport::Baked);
+  setSupport(capabilities, MidiEffectFamily::KeySplit, EffectSupport::Baked);
+  setSupport(capabilities, MidiEffectFamily::CountedLoop, EffectSupport::Native);
+  setSupport(capabilities, MidiEffectFamily::SongLoop, EffectSupport::Native);
+  setSupport(capabilities, MidiEffectFamily::Meter, EffectSupport::Native);
+  setSupport(capabilities, MidiEffectFamily::Markers, EffectSupport::Native);
+  setSupport(capabilities, MidiEffectFamily::Tempo, EffectSupport::Native);
+  setSupport(capabilities, MidiEffectFamily::TempoSlide, EffectSupport::Baked);
+  capabilities.midiImportNote =
+      "N64 MML writes the song program only; its bank/set is the user's original container (docs/167 §167.10)";
+  return capabilities;
+}
+
+constexpr std::array<TargetEffectCapabilities, 17> makeTargetEffects() noexcept {
+  std::array<TargetEffectCapabilities, 17> table{};
   std::size_t index = 0;
 
   table[index] = makePs1Row("ff7", "docs/77 §1-2; docs/143 §3-8; docs/153 §153.3");
@@ -255,10 +296,11 @@ constexpr std::array<TargetEffectCapabilities, 16> makeTargetEffects() noexcept 
   table[index++] = makeNSpcRow("smw", "docs/132");
   table[index++] = makeFfxRow();
   table[index++] = makeItRow();
+  table[index++] = makeN64Row();
   return table;
 }
 
-constexpr std::array<TargetEffectCapabilities, 16> kTargetEffects = makeTargetEffects();
+constexpr std::array<TargetEffectCapabilities, 17> kTargetEffects = makeTargetEffects();
 
 }  // namespace
 

@@ -17,6 +17,7 @@
 #include "akseq/driver/registry.h"
 
 #include "it_drivers.h"  // the Impulse Tracker (.it) adapters (docs/138)
+#include "akseq/codec/n64/n64_output.h"  // the N64 MML writers (docs/165-170)
 
 #include "akseq/codec/akao/akao_encode.h"
 #include "akseq/codec/akao/akao_effect_map.h"
@@ -1317,7 +1318,12 @@ std::span<const OutputDriver* const> builtinOutputDrivers() noexcept {
                                                  &kFf5Output, &kFf6Output,  &kCtOutput, &kRdOutput,
                                                  &kFfxOutput, &kActraiserOutput, &kActraiser2Output,
                                                  &kSmwOutput, &kSd2Output, &kSd3Output,
-                                                 &kSmrpgOutput, builtinItOutputDriver()};
+                                                 &kSmrpgOutput, builtinItOutputDriver(),
+                                                 // NINTENDO 64 (docs/165-170): the sequence writer + anchor
+                                                 // passthrough. Appended last, so the lowest-target fallback
+                                                 // (kOutputs[0] = ff7) is untouched; an `n64` session resolves
+                                                 // to this writer through the same-id rule.
+                                                 codec::n64::builtinN64OutputDriver()};
   return kOutputs;
 }
 
