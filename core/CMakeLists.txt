@@ -309,6 +309,8 @@ src/codec/snes/ff5_rom_songs_data.cpp
   src/codec/n64/vadpcm.cpp
   src/codec/n64/n64_import.cpp
   src/codec/n64/n64_rom.cpp
+  src/codec/n64/n64_set.cpp
+  src/codec/n64/n64_soundfont.cpp
   src/play/timeline_expand.cpp
 )
 
