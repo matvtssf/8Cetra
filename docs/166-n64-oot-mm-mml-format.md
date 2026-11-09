@@ -1281,6 +1281,17 @@ state array is written before it is read — pass 0 writes `state[0..7]`, pass 1
 The loop state (`AdpcmLoop.state[16]`) is the previous frame's final `state[]`; each frame's decode uses
 it exactly as above, so seeking to a loop point means decoding one frame from the loop's stored state.
 
+> **Correction (2026-11-08, implementation round N2a).** The sentence above is contradicted by
+> docs/165 §11.4's measurement over the SM64 corpus (135/135 looping samples): the stored
+> `state[16]` equals the decoded output of the **frame that contains `loop.start`** — i.e. the state
+> *after* that frame, not the state before it — and the frame containing `loop.start` must still be
+> decoded from the linear first-play history. The N64 decoder (`core/src/codec/n64/vadpcm.cpp`,
+> `docs/168` N2a) implements the measured law and treats a valid stored state as a bit-identical no-op
+> for a seek primitive that seeds at `start/16 + 1`; seeding at `start/16` corrupts the frame
+> containing the loop point on real data and is not done. This correction is dated in place per the
+> docs/README trust rules; docs/165 §11.4 is the authority for the law.
+
+
 ### 8.5 Loop header semantics
 
 `AdpcmLoopHeader {u32 start; u32 end; u32 count; u32 numFrames}` in **decoded sample (s16) units**;
