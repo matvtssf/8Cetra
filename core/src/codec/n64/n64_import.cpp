@@ -1,0 +1,1246 @@
+// Akao Sequencer — Nintendo 64 MML sequence-only import (MmlSequence -> canonical AKAO model).
+//
+// WHAT THIS IS. The mapping half of docs/167 §167.2.7 and docs/168 §168.4 N1: the neutral, flow-expanded
+// `MmlSequence` from `mml_seq.h` becomes the canonical `codec::akao::Sequence`, with every fact the model
+// cannot carry counted in `N64ImportStats` and NAMED in a deterministic English report line. The header
+// (`n64_import.h`) states the full mapping table, the gap classification and the report contract; this file
+// implements it. There is NO BANK here: `result.bank` stays empty and `hasBank == false` (docs/168 N1: "no
+// bank, no sound, no UI").
+//
+// THE REPORT'S ORDER IS A CONTRACT, NOT AN ACCIDENT. `tests/n64_import.cpp` pins the ordered set for its
+// fixture, so the order below is the order the test expects (and the reason a deleted line is caught, not
+// just a changed one):
+//
+//   source -> decode: (the parser's own diagnostics, walk order) -> bank: EMPTY -> tracks -> tempo ->
+//   control flow -> velocity -> effects carried -> reverb -> priority -> pitch offset -> vibrato ->
+//   envelope -> portamento -> per-note pan -> random -> engine IO -> filters -> self-modifying -> volume fade
+//   -> transpose -> program -> loop -> suppressed -> short gates -> not carried (sorted class list)
+//
+// THE TWO TIMELINES. Time is already absolute master ticks in the neutral form (`MmlCommand::tick`), so no
+// delay is reconstructed here - the tick grid is 48 ticks/quarter on both sides (`codec::akao::kPpqn`,
+// docs/166 §4.3 / docs/165 §4.3), and a tempo point is the FF7 `0xE8` period `round(BPM * 214.998204)`
+// (`akao_effect_map.h:108`, mirrored by `nds_import.cpp:460-462`).
+//
+// This module is a pure function of its value: no file I/O, no UI, no globals (docs/83 §2).
+
+#include "akseq/codec/n64/n64_import.h"
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <map>
+#include <set>
+#include <span>
+#include <string>
+#include <tuple>
+#include <type_traits>
+#include <utility>
+#include <vector>
+
+namespace akseq::codec::n64 {
+namespace {
+
+using codec::akao::Category;
+using codec::akao::Event;
+using codec::akao::Sequence;
+using codec::akao::SourceDriver;
+using codec::akao::Track;
+using codec::akao::VoiceKind;
+
+// The FF7 driver's tempo divisor (docs/77 §2 / `akao_effect_map.h:108`): period = BPM * 214.998204.
+constexpr double kFf7TempoDivisor = 214.998204;
+// Full-wet reverb depth on the Player's scale (`chip/psx_reverb.h`, `kPsxReverbDepthFullWet`).
+constexpr int kPsxReverbDepthFullWet = 10240;
+
+int clampInt(int value, int lo, int hi) { return std::clamp(value, lo, hi); }
+
+// A signed 8-bit operand decoded from a raw argument byte (the ABI's own `s8` operands: tempochg-style
+// relative values, change-volume deltas).
+int signedByte(std::uint8_t value) noexcept { return value < 0x80 ? static_cast<int>(value)
+                                                                 : static_cast<int>(value) - 0x100; }
+
+// A raw argument byte by index; a command that carries fewer arguments reads as 0 (a malformed decode is the
+// decoder's business, not a crash here - it is counted as an unmapped command by the caller).
+int argAt(const MmlCommand& command, std::size_t index) noexcept {
+  return index < command.argCount && index < command.args.size()
+             ? static_cast<int>(command.args[index])
+             : 0;
+}
+
+Event makeControl(int tick, std::uint8_t opcode, Category category, const char* mnemonic,
+                  std::initializer_list<int> operands) {
+  Event event;
+  event.tick = tick;
+  event.opcode = opcode;
+  event.category = category;
+  event.mnemonic = mnemonic;
+  event.operandBytes = static_cast<std::uint8_t>(operands.size());
+  std::size_t index = 0;
+  std::int32_t value = 0;
+  for (const int operand : operands) {
+    if (index < event.raw.size()) {
+      event.raw[index] = static_cast<std::uint8_t>(operand & 0xFF);
+      value |= static_cast<std::int32_t>(operand & 0xFF) << (8 * static_cast<int>(index));
+    }
+    ++index;
+  }
+  event.operand = value;
+  event.signedOperand = (value & 0x80) != 0 ? value - 0x100 : value;
+  return event;
+}
+
+// ---- the model's note-length ladder --------------------------------------------------------------
+//
+// An AKAO note byte carries its pitch class and one of eleven durations together (`deltaTimeTable()`,
+// VGMTrans DELTA_TIME_TABLE); a longer sounding span is the note plus chain of Ties. That is the same fold
+// the NDS import uses for a DS gate (docs/121 §4.4), and it is what keeps `duration` exact to at most 2 ticks
+// short at the ladder's own resolution.
+int ladderValue(int index) {
+  const std::span<const std::uint16_t> table = codec::akao::deltaTimeTable();
+  if (index < 0 || index >= static_cast<int>(table.size())) return 0;
+  return static_cast<int>(table[static_cast<std::size_t>(index)]);
+}
+
+int ladderIndexFor(int span) {
+  const std::span<const std::uint16_t> table = codec::akao::deltaTimeTable();
+  int best = -1;
+  int bestValue = 0;
+  for (int i = 0; i < static_cast<int>(table.size()); ++i) {
+    const int value = static_cast<int>(table[static_cast<std::size_t>(i)]);
+    if (value <= span && value > bestValue) {
+      best = i;
+      bestValue = value;
+    }
+  }
+  return best;
+}
+
+struct GatePlan {
+  int noteIndex = 0;
+  int noteTicks = 0;
+  std::vector<int> tieIndexes;
+  bool shortFall = false;
+};
+
+GatePlan planGate(int gateTicks) {
+  GatePlan plan;
+  const int clamped = std::max(1, gateTicks);
+  plan.noteIndex = ladderIndexFor(clamped);
+  if (plan.noteIndex < 0) {
+    // Shorter than the shortest entry: the note byte takes the shortest duration the table's own order puts
+    // last (the NDS import's choice) and the overshoot is counted by the caller.
+    plan.noteIndex = static_cast<int>(codec::akao::deltaTimeTable().size()) - 1;
+    plan.noteTicks = ladderValue(plan.noteIndex);
+    plan.shortFall = true;
+    return plan;
+  }
+  plan.noteTicks = ladderValue(plan.noteIndex);
+  int residual = clamped - plan.noteTicks;
+  while (residual >= 3) {
+    const int index = ladderIndexFor(residual);
+    if (index < 0) break;
+    plan.tieIndexes.push_back(index);
+    residual -= ladderValue(index);
+  }
+  plan.shortFall = residual != 0;
+  return plan;
+}
+
+// THE VELOCITY BAKE (P1/G1). The canonical model has no per-note velocity, so a note velocity becomes the
+// track's Expression at that tick: `round(127 * (velocity/127)^2)`, the docs/166 §4.6 squared amplitude law
+// (the same law the NDS import bakes, docs/121 §4.6). Emitted only when the value CHANGES - the model's
+// Expression is state, and repeating an identical value would add tens of thousands of events for nothing.
+int bakedExpression(int velocity) {
+  const double normalised = static_cast<double>(clampInt(velocity, 0, 127)) / 127.0;
+  return clampInt(static_cast<int>(std::lround(127.0 * normalised * normalised)), 0, 127);
+}
+
+int tempoPeriod(int bpm) {
+  return clampInt(static_cast<int>(std::lround(static_cast<double>(std::max(1, bpm)) * kFf7TempoDivisor)),
+                  1, 0xFFFF);
+}
+
+int reverbDepthOperand(int send) {
+  return static_cast<int>(std::lround(static_cast<double>(clampInt(send, 0, 127)) / 127.0 *
+                                      static_cast<double>(kPsxReverbDepthFullWet)));
+}
+
+// ---- the source's identity text ------------------------------------------------------------------
+//
+// `MmlAbi::name` is the persisted stable id ("sm64"/"oot"/"mm"). A hand-built MmlAbi (the tests) may leave it
+// empty, so the id is the fallback; neither is ever invented.
+const char* abiIdName(MmlAbiId id) noexcept {
+  switch (id) {
+    case MmlAbiId::Sm64: return "sm64";
+    case MmlAbiId::Oot: return "oot";
+    case MmlAbiId::Mm: return "mm";
+    case MmlAbiId::Unknown: break;
+  }
+  return "unknown";
+}
+
+std::string abiLabel(const MmlAbi& abi) {
+  std::string name(abi.name);
+  if (name.empty()) name = abiIdName(abi.id);
+  return name;
+}
+
+// ---- where channel/sequence-context commands live ------------------------------------------------
+//
+// The committed `mml_seq.h` carries channel commands nowhere (MmlChannel has only the priority/program/
+// soundfont summaries); the parser increment appends `commands` to `MmlChannel` and `MmlSequence`. This trait
+// makes the mapper accept EITHER header state - no build flag, no edit when the field lands - and the
+// fallback additionally scans the layer lists by `MmlCommand::section`. Both paths are merged and deduped, so
+// a command present through both gives the model exactly one event (see the header's CHANNEL-SCOPE section).
+template <class T, class = void>
+struct HasCommandsField : std::false_type {};
+
+template <class T>
+struct HasCommandsField<T, std::void_t<decltype(std::declval<const T&>().commands)>> : std::true_type {};
+
+template <class Owner>
+void appendOwnerCommands(const Owner& owner, std::vector<MmlCommand>& out) {
+  if constexpr (HasCommandsField<Owner>::value) {
+    out.insert(out.end(), owner.commands.begin(), owner.commands.end());
+  } else {
+    (void)owner;
+    (void)out;
+  }
+}
+
+template <class Owner>
+std::size_t ownedCommandCount(const Owner& owner) {
+  if constexpr (HasCommandsField<Owner>::value) {
+    return owner.commands.size();
+  } else {
+    (void)owner;
+    return 0;
+  }
+}
+
+// Identity of a command for de-duplication: every field that changes the mapping. `offset`, `target` and
+// `section` are provenance/flow data and are deliberately not part of it.
+using CommandKey = std::tuple<int, int, int, int, std::array<std::uint8_t, 4>, int, int, int>;
+
+CommandKey commandKey(const MmlCommand& command) {
+  return CommandKey{static_cast<int>(command.kind), command.tick, static_cast<int>(command.opcode),
+                    static_cast<int>(command.argCount), command.args, command.key, command.gateTicks,
+                    command.velocity};
+}
+
+std::vector<MmlCommand> normaliseCommands(std::vector<MmlCommand> commands) {
+  // Tick order is what the mapping needs; the sort is stable so commands at the same tick keep the walk order
+  // the parser emitted (a Channel Volume before a Gain at one tick must fold in that order).
+  std::stable_sort(commands.begin(), commands.end(),
+                   [](const MmlCommand& a, const MmlCommand& b) { return a.tick < b.tick; });
+  std::vector<MmlCommand> out;
+  out.reserve(commands.size());
+  std::set<CommandKey> seen;
+  for (MmlCommand& command : commands) {
+    if (seen.insert(commandKey(command)).second) out.push_back(std::move(command));
+  }
+  return out;
+}
+
+std::vector<MmlCommand> collectSequenceCommands(const MmlSequence& mml) {
+  std::vector<MmlCommand> found;
+  appendOwnerCommands(mml, found);
+  for (const MmlChannel& channel : mml.channels) {
+    for (const MmlLayer& layer : channel.layers) {
+      for (const MmlCommand& command : layer.commands) {
+        if ((command.section & kMmlSectionSequence) != 0) found.push_back(command);
+      }
+    }
+  }
+  return normaliseCommands(std::move(found));
+}
+
+std::vector<MmlCommand> collectChannelCommands(const MmlChannel& channel) {
+  std::vector<MmlCommand> found;
+  appendOwnerCommands(channel, found);
+  for (const MmlLayer& layer : channel.layers) {
+    for (const MmlCommand& command : layer.commands) {
+      if ((command.section & kMmlSectionChannel) != 0) found.push_back(command);
+    }
+  }
+  return normaliseCommands(std::move(found));
+}
+
+// ---- the counted classes ------------------------------------------------------------------------
+//
+// Every MmlCommandKind that the model cannot carry gets ONE counter here. `dropped` classes are the ones
+// `N64ImportStats::droppedEvents` totals; the approximated ones (vibrato, envelope, portamento, volume fade)
+// still make a report line but are not "dropped" because the fact is named as approximated/deferred.
+struct CountedClass {
+  MmlCommandKind kind;
+  int N64ImportStats::*counter;
+};
+
+constexpr CountedClass kCountedClasses[] = {
+    // G2/P2: no priority operand in the canonical model.
+    {MmlCommandKind::NotePriority, &N64ImportStats::priorityEvents},
+    {MmlCommandKind::Priority, &N64ImportStats::priorityEvents},
+    // G5/P5: the note key is an integer semitone; no static pitch-offset lane.
+    {MmlCommandKind::Bend, &N64ImportStats::pitchBendEvents},
+    {MmlCommandKind::BendFine, &N64ImportStats::pitchBendEvents},
+    {MmlCommandKind::FreqScale, &N64ImportStats::pitchBendEvents},
+    // docs/167 §167.4 vibrato row: arm exists, byte->rate/depth law is not settled for OoT/MM.
+    {MmlCommandKind::VibratoFreq, &N64ImportStats::vibratoEvents},
+    {MmlCommandKind::VibratoDepth, &N64ImportStats::vibratoEvents},
+    {MmlCommandKind::VibratoDelay, &N64ImportStats::vibratoEvents},
+    {MmlCommandKind::VibratoFreqLinear, &N64ImportStats::vibratoEvents},
+    {MmlCommandKind::VibratoDepthLinear, &N64ImportStats::vibratoEvents},
+    // P6/P8/G4b: deferred to N2 - the model's ADSR is chosen from the instrument's envelope script.
+    {MmlCommandKind::EnvelopeSelect, &N64ImportStats::adsrEvents},
+    {MmlCommandKind::ReleaseRate, &N64ImportStats::adsrEvents},
+    {MmlCommandKind::Sustain, &N64ImportStats::adsrEvents},
+    {MmlCommandKind::LayerEnvelope, &N64ImportStats::adsrEvents},
+    // docs/167 §167.4 portamento row: the model's 0xA4 is one semitone ramp; the source has five modes.
+    {MmlCommandKind::Portamento, &N64ImportStats::portamentoEvents},
+    {MmlCommandKind::PortamentoOff, &N64ImportStats::portamentoEvents},
+    // G9: the model's pan is one value per track.
+    {MmlCommandKind::LayerStereo, &N64ImportStats::perNotePanEvents},
+    {MmlCommandKind::PanWeight, &N64ImportStats::perNotePanEvents},
+    // G10: runtime properties, not byte functions.
+    {MmlCommandKind::Random, &N64ImportStats::randomEvents},
+    {MmlCommandKind::RandomVelocity, &N64ImportStats::randomEvents},
+    {MmlCommandKind::RandomGate, &N64ImportStats::randomEvents},
+    {MmlCommandKind::RandomPtr, &N64ImportStats::selfModifyingEvents},
+    // G11: engine IO / message lane, not music.
+    {MmlCommandKind::LoadIo, &N64ImportStats::engineEvents},
+    {MmlCommandKind::StoreIo, &N64ImportStats::engineEvents},
+    {MmlCommandKind::SubIo, &N64ImportStats::engineEvents},
+    {MmlCommandKind::LoadSequence, &N64ImportStats::engineEvents},
+    {MmlCommandKind::RunSequence, &N64ImportStats::engineEvents},
+    {MmlCommandKind::StopSequence, &N64ImportStats::engineEvents},
+    {MmlCommandKind::LoadImmediate, &N64ImportStats::engineEvents},
+    {MmlCommandKind::StoreSequence, &N64ImportStats::engineEvents},
+    {MmlCommandKind::LoadResource, &N64ImportStats::engineEvents},
+    {MmlCommandKind::ScriptCounter, &N64ImportStats::engineEvents},
+    {MmlCommandKind::TestChannel, &N64ImportStats::engineEvents},
+    {MmlCommandKind::TestChannelDisabled, &N64ImportStats::engineEvents},
+    {MmlCommandKind::StopChannel, &N64ImportStats::engineEvents},
+    {MmlCommandKind::InitChannels, &N64ImportStats::engineEvents},
+    {MmlCommandKind::DisableChannels, &N64ImportStats::engineEvents},
+    {MmlCommandKind::ReserveNotes, &N64ImportStats::engineEvents},
+    {MmlCommandKind::UnreserveNotes, &N64ImportStats::engineEvents},
+    {MmlCommandKind::SetShortGateTable, &N64ImportStats::engineEvents},
+    {MmlCommandKind::SetShortVelocityTable, &N64ImportStats::engineEvents},
+    {MmlCommandKind::SetNoteAllocation, &N64ImportStats::engineEvents},
+    {MmlCommandKind::GetVariation, &N64ImportStats::engineEvents},
+    {MmlCommandKind::SetVariation, &N64ImportStats::engineEvents},
+    {MmlCommandKind::SubVariation, &N64ImportStats::engineEvents},
+    // G13: filters have no model object.
+    {MmlCommandKind::LoadFilter, &N64ImportStats::filterEvents},
+    {MmlCommandKind::FilterOn, &N64ImportStats::filterEvents},
+    {MmlCommandKind::FreeFilter, &N64ImportStats::filterEvents},
+    {MmlCommandKind::CombFilter, &N64ImportStats::filterEvents},
+    // G7: memory/table writes and table-driven (dynamic) calls cannot be statically expanded.
+    {MmlCommandKind::DynamicCall, &N64ImportStats::selfModifyingEvents},
+    {MmlCommandKind::DynamicCallTable, &N64ImportStats::selfModifyingEvents},
+    {MmlCommandKind::DynamicTable, &N64ImportStats::selfModifyingEvents},
+    {MmlCommandKind::DynamicTableToPtr, &N64ImportStats::selfModifyingEvents},
+    {MmlCommandKind::PtrAdd, &N64ImportStats::selfModifyingEvents},
+    {MmlCommandKind::MemRead, &N64ImportStats::selfModifyingEvents},
+    {MmlCommandKind::MemWrite, &N64ImportStats::selfModifyingEvents},
+    {MmlCommandKind::LoadPtrFromTable, &N64ImportStats::selfModifyingEvents},
+    {MmlCommandKind::StorePtrToSequence, &N64ImportStats::selfModifyingEvents},
+    // G4b/P8: the model's volume operand has no timer; the fade/scale is folded into the absolute bake.
+    {MmlCommandKind::VolumeScale, &N64ImportStats::volumeApproximations},
+    {MmlCommandKind::VolumeMode, &N64ImportStats::volumeApproximations},
+    // The parser's appended kinds (docs/166 §5.1-§5.2 territory): value/arithmetic ops are engine state,
+    // load-params is the engine's sample bookkeeping, and the pointer/value-from-table family is G7.
+    {MmlCommandKind::And, &N64ImportStats::engineEvents},
+    {MmlCommandKind::Subtract, &N64ImportStats::engineEvents},
+    {MmlCommandKind::LoadParams, &N64ImportStats::engineEvents},
+    {MmlCommandKind::Params, &N64ImportStats::engineEvents},
+    {MmlCommandKind::LoadPtr, &N64ImportStats::selfModifyingEvents},
+    {MmlCommandKind::PtrToDynamicTable, &N64ImportStats::selfModifyingEvents},
+    {MmlCommandKind::DynamicTableLookup, &N64ImportStats::selfModifyingEvents},
+    {MmlCommandKind::ValueFromTable, &N64ImportStats::selfModifyingEvents},
+    // G9: a layer stereo/mode flag is per-note data with no per-track home.
+    {MmlCommandKind::Stereo, &N64ImportStats::perNotePanEvents},
+    // G4b/Hang: the envelope script's hang sentinel is part of the deferred envelope conversion (N2).
+    {MmlCommandKind::Hang, &N64ImportStats::adsrEvents},
+    // docs/167 §167.4 vibrato row: a reset is state, counted with the family.
+    {MmlCommandKind::VibratoReset, &N64ImportStats::vibratoEvents},
+};
+
+// Kinds with no dedicated counter: Mute family, unknown/reserved bytes. Named in the sorted "not carried"
+// line so nothing is dropped without a name (docs/167 §167.4's report contract).
+const char* unmappedClassName(MmlCommandKind kind) noexcept {
+  switch (kind) {
+    case MmlCommandKind::Mute: return "mute";
+    case MmlCommandKind::MuteScale: return "mute scale";
+    case MmlCommandKind::MuteBehavior: return "mute behavior";
+    case MmlCommandKind::Unknown: return "unknown command";
+    case MmlCommandKind::Reserved: return "reserved byte";
+    // The parser's appended short-note/MM kinds whose operand law the format docs do not state: named and
+    // counted rather than guessed into a note or a control byte (docs/167 §167.4's "no silent drop" rule).
+    case MmlCommandKind::ShortVelocity: return "short-note velocity form";
+    case MmlCommandKind::ShortGate: return "short-note gate form";
+    case MmlCommandKind::ShortDuration: return "short-note duration form";
+    case MmlCommandKind::MmUnmapped: return "MM-only unmapped command";
+    default: break;
+  }
+  return nullptr;
+}
+
+// True when the kind was counted; the caller does nothing else with it.
+bool countNonCarried(MmlCommandKind kind, N64ImportStats& stats, std::map<std::string, int>& unmapped) {
+  for (const CountedClass& row : kCountedClasses) {
+    if (row.kind == kind) {
+      ++(stats.*(row.counter));
+      return true;
+    }
+  }
+  if (const char* name = unmappedClassName(kind)) {
+    ++stats.unmappedEvents;
+    ++unmapped[name];
+    if (kind == MmlCommandKind::Unknown || kind == MmlCommandKind::Reserved) ++stats.unknownCommands;
+    return true;
+  }
+  return false;
+}
+
+// Flow commands are expanded by the decoder; a leftover is counted for the report but produces no event (the
+// model has no call/return or branch opcode - docs/167 §167.2.10).
+bool countFlow(MmlCommandKind kind, N64ImportStats& stats) {
+  switch (kind) {
+    case MmlCommandKind::Call: ++stats.callExpansions; return true;
+    case MmlCommandKind::Jump:
+    case MmlCommandKind::JumpRelative:
+    case MmlCommandKind::BranchIf:
+    case MmlCommandKind::BranchIfRelative: ++stats.jumpsFollowed; return true;
+    case MmlCommandKind::End:
+    case MmlCommandKind::Delay:
+    case MmlCommandKind::DelayOne:
+    case MmlCommandKind::Return:
+    case MmlCommandKind::LoopBegin:
+    case MmlCommandKind::LoopEnd:
+    case MmlCommandKind::BreakLoop: return true;
+    default: break;
+  }
+  return false;
+}
+
+// Purely structural kinds: the decoder consumed them into discovery/flow, nothing musical is lost.
+bool isStructuralKind(MmlCommandKind kind) noexcept {
+  switch (kind) {
+    case MmlCommandKind::Tempo:  // the tempo MAP is authoritative (MmlSequence::tempo)
+    case MmlCommandKind::TempoChange:  // ... including a relative change the decoder folded into the map
+    case MmlCommandKind::Nop:
+    case MmlCommandKind::LargeNotesOn:   // short/large-note mode: the decoder already decoded the notes
+    case MmlCommandKind::LargeNotesOff:  //   under the mode in force; the switch itself has no model form
+    case MmlCommandKind::IgnoreDrumPan:  // a mode flag, no model event
+    case MmlCommandKind::Instrument:
+    case MmlCommandKind::Soundfont:
+    case MmlCommandKind::FontInstrument:
+    case MmlCommandKind::LoadSample:
+    case MmlCommandKind::SampleBook:  // a bank/soundfont selection, like Instrument
+    case MmlCommandKind::LoadChannel:
+    case MmlCommandKind::LoadChannelRelative:
+    case MmlCommandKind::LoadLayer:
+    case MmlCommandKind::LoadLayerRelative:
+    case MmlCommandKind::TestLayer:
+    case MmlCommandKind::FreeLayer:
+    case MmlCommandKind::DynamicLayer: return true;
+    default: break;
+  }
+  return false;
+}
+
+bool isNoteKind(MmlCommandKind kind) noexcept {
+  switch (kind) {
+    case MmlCommandKind::Note:
+    case MmlCommandKind::NoteNoDelay:
+    case MmlCommandKind::NoteVelocityGate:
+    case MmlCommandKind::ShortNote: return true;
+    default: break;
+  }
+  return false;
+}
+
+// ---- the master-volume timeline -------------------------------------------------------------------
+//
+// The sequence-context `vol`/`volscale` handlers scale the whole player; the model has one per-track Volume
+// (0xA3). The NDS import's law is "fold the multiplicands into the one byte", so the master level is a
+// timeline folded into every channel's emitted volume (docs/167 §167.4 volume row).
+struct MasterVolumePoint {
+  int tick = 0;
+  int volume = 127;
+};
+
+int masterVolumeAt(const std::vector<MasterVolumePoint>& points, int tick) {
+  int volume = 127;
+  for (const MasterVolumePoint& point : points) {
+    if (point.tick > tick) break;
+    volume = point.volume;
+  }
+  return volume;
+}
+
+// ---- the per-channel level fold ------------------------------------------------------------------
+struct LevelState {
+  int channelVolume = 127;
+  int masterVolume = 127;
+  int gainRaw = 0;  // UQ4.4, 0 == unity (docs/166 §4.7 `gain`)
+  int pan = 64;     // the model's and the AHB's centre
+  int reverbSend = 0;
+  bool reverbOn = false;
+  int lastVolumeOut = -1;
+  int lastPanOut = -1;
+  int lastReverbDepth = -1;
+};
+
+int foldedVolume(const LevelState& state) {
+  const int base = clampInt(static_cast<int>(std::lround(static_cast<double>(state.channelVolume) *
+                                                         static_cast<double>(state.masterVolume) / 127.0)),
+                            0, 127);
+  if (state.gainRaw == 0) return base;
+  const double gain = static_cast<double>(state.gainRaw) / 16.0;  // UQ4.4: value / 16
+  return clampInt(static_cast<int>(std::lround(static_cast<double>(base) * gain)), 0, 127);
+}
+
+// ---- one track's build ---------------------------------------------------------------------------
+struct PendingTrack {
+  std::vector<Event> events;  // channel controls + layer events, unsorted until finalisation
+  int endTick = 0;
+  int notes = 0;
+};
+
+int countNotes(const MmlLayer& layer) {
+  int notes = 0;
+  for (const MmlCommand& command : layer.commands) {
+    if (isNoteKind(command.kind)) ++notes;
+  }
+  return notes;
+}
+
+// ---- the channel-scope mapper --------------------------------------------------------------------
+//
+// Every channel-context command takes effect at its tick and applies to EVERY track derived from the channel
+// (all its layers), because the source's channel state is shared by its layers. The emitted events are built
+// once per channel and copied into each of its tracks, which also keeps identical state changes identical in
+// the model. A state change is emitted only when the resulting model value actually changes (the NDS
+// importer's convention), so repeated or duplicated source commands collapse to one event.
+std::vector<Event> mapChannelControls(const MmlChannel& channel,
+                                      const std::vector<MmlCommand>& commands,
+                                      const std::vector<MasterVolumePoint>& masterVolume,
+                                      N64ImportStats& stats,
+                                      std::map<std::string, int>& unmapped) {
+  std::vector<Event> events;
+  LevelState state;
+  const int priorityBefore = stats.priorityEvents;
+
+  const auto emitVolume = [&](int tick) {
+    const int out = foldedVolume(state);
+    if (out == state.lastVolumeOut) return;
+    events.push_back(makeControl(tick, 0xA3, Category::Control, "Volume", {out}));
+    state.lastVolumeOut = out;
+    ++stats.volumeEvents;
+  };
+  const auto emitPan = [&](int tick) {
+    if (state.pan == state.lastPanOut) return;
+    events.push_back(makeControl(tick, 0xAA, Category::Control, "Pan", {state.pan}));
+    state.lastPanOut = state.pan;
+    ++stats.panEvents;
+  };
+  const auto emitReverb = [&](int tick) {
+    if (state.reverbSend > 0) {
+      if (!state.reverbOn) {
+        events.push_back(makeControl(tick, 0xC2, Category::Control, "ReverbOn", {}));
+        state.reverbOn = true;
+        ++stats.reverbSendEvents;
+      }
+      const int depth = reverbDepthOperand(state.reverbSend);
+      if (depth != state.lastReverbDepth) {
+        events.push_back(
+            makeControl(tick, 0xEA, Category::Control, "ReverbDepth", {depth & 0xFF, (depth >> 8) & 0xFF}));
+        state.lastReverbDepth = depth;
+        ++stats.reverbSendEvents;
+      }
+    } else if (state.reverbOn) {
+      events.push_back(makeControl(tick, 0xC3, Category::Control, "ReverbOff", {}));
+      state.reverbOn = false;
+      state.lastReverbDepth = -1;
+      ++stats.reverbSendEvents;
+    }
+  };
+
+  // Master-volume points are sequence state: they change every track's emitted volume, so they are merged
+  // into the channel's own command timeline (master change first at equal ticks).
+  std::size_t masterIndex = 0;
+  for (const MmlCommand& command : commands) {
+    while (masterIndex < masterVolume.size() && masterVolume[masterIndex].tick <= command.tick) {
+      state.masterVolume = masterVolume[masterIndex].volume;
+      emitVolume(masterVolume[masterIndex].tick);
+      ++masterIndex;
+    }
+    switch (command.kind) {
+      case MmlCommandKind::Volume:
+        state.channelVolume = clampInt(argAt(command, 0), 0, 127);
+        emitVolume(command.tick);
+        break;
+      case MmlCommandKind::ChangeVolume:
+        // A relative change: folded into the absolute bake, and named in the volume-fade report line.
+        state.channelVolume = clampInt(state.channelVolume + signedByte(static_cast<std::uint8_t>(argAt(command, 0))),
+                                       0, 127);
+        ++stats.volumeApproximations;
+        emitVolume(command.tick);
+        break;
+      case MmlCommandKind::Gain:
+        state.gainRaw = clampInt(argAt(command, 0), 0, 255);
+        emitVolume(command.tick);
+        break;
+      case MmlCommandKind::Pan:
+        state.pan = clampInt(argAt(command, 0), 0, 127);
+        emitPan(command.tick);
+        break;
+      case MmlCommandKind::Reverb:
+        state.reverbSend = clampInt(argAt(command, 0), 0, 127);
+        emitReverb(command.tick);
+        break;
+      case MmlCommandKind::ReverbIndex:
+        ++stats.reverbIndexSites;
+        break;
+      case MmlCommandKind::Legato:
+        events.push_back(makeControl(command.tick, 0xD0, Category::Control, "LegatoOn", {}));
+        ++stats.legatoEvents;
+        break;
+      case MmlCommandKind::LegatoOff:
+        events.push_back(makeControl(command.tick, 0xD1, Category::Control, "LegatoOff", {}));
+        ++stats.legatoEvents;
+        break;
+      case MmlCommandKind::Transpose:
+      case MmlCommandKind::Rtranspose:
+        // The decoder already applied the transposition to every note key; the model key is absolute, so a
+        // 0xC0 here would double-apply it. Counted and reported as "baked".
+        ++stats.transposeEvents;
+        break;
+      case MmlCommandKind::PanWeight:
+        ++stats.perNotePanEvents;
+        break;
+      default:
+        if (countNonCarried(command.kind, stats, unmapped)) break;
+        if (countFlow(command.kind, stats)) break;
+        if (isStructuralKind(command.kind)) break;
+        ++stats.unmappedEvents;
+        ++unmapped["unclassified channel command"];
+        break;
+    }
+  }
+  // Master-volume points after the channel's last command still change the emitted volume.
+  while (masterIndex < masterVolume.size()) {
+    state.masterVolume = masterVolume[masterIndex].volume;
+    emitVolume(masterVolume[masterIndex].tick);
+    ++masterIndex;
+  }
+
+  // The neutral form's channel summary carries the LAST note priority the channel stated; a channel-scope
+  // priority command is already counted above, so the summary only fills a gap.
+  if (channel.priority != 0 && stats.priorityEvents == priorityBefore) ++stats.priorityEvents;
+  return events;
+}
+
+// ---- the layer-scope mapper ----------------------------------------------------------------------
+//
+// One track: a channel's controls copied in, plus this layer's own commands (notes and the layer-context
+// state: legato, layer pan). `expression` is the track's current 0xA8 value, so the velocity bake emits only
+// on change.
+PendingTrack mapLayerTrack(const std::vector<Event>& channelControls, const MmlLayer& layer,
+                           const N64ImportOptions& options, N64ImportStats& stats,
+                           std::map<std::string, int>& unmapped) {
+  PendingTrack track;
+  track.events = channelControls;
+  int expression = 127;
+  int layerPan = -1;
+
+  const auto emitExpression = [&](int tick, int value) {
+    if (value == expression) return;
+    track.events.push_back(makeControl(tick, 0xA8, Category::Control, "Expression", {value}));
+    expression = value;
+    ++stats.expressionEvents;
+  };
+
+  int lastTick = 0;
+  for (const MmlCommand& command : layer.commands) {
+    lastTick = std::max(lastTick, command.tick);
+    // Sequence/channel commands have their own scope pass; seeing them here is the documented fallback
+    // location and must not be applied twice.
+    if ((command.section & (kMmlSectionSequence | kMmlSectionChannel)) != 0) continue;
+
+    if (isNoteKind(command.kind)) {
+      const int key = command.key;
+      if (key < 0 || key > 127) {
+        // The source engine suppresses a note whose final key leaves the 0..0x7F register (docs/166 §4.6,
+        // docs/165 §7.1); there is no audible fact to import, so it is counted, not mapped.
+        ++stats.suppressedNotes;
+        continue;
+      }
+      if (command.velocity >= 0) {
+        ++stats.velocityBakedNotes;
+        if (options.bakeVelocity) emitExpression(command.tick, bakedExpression(command.velocity));
+      }
+      const GatePlan plan = planGate(std::max(1, command.gateTicks));
+      if (plan.shortFall) ++stats.shortGates;
+      const int pitchClass = ((key % 12) + 12) % 12;
+      Event note;
+      note.tick = command.tick;
+      note.opcode = static_cast<std::uint8_t>(pitchClass * 11 + clampInt(plan.noteIndex, 0, 10));
+      note.category = Category::Note;
+      note.mnemonic = "Note";
+      note.key = key;
+      note.duration = std::max(plan.noteTicks, 1);
+      note.deltaTime = std::max(plan.noteTicks, 1);
+      note.operandBytes = 0;
+      track.events.push_back(note);
+      ++track.notes;
+      ++stats.notes;
+      int tieTick = command.tick + note.duration;
+      for (const int tieIndex : plan.tieIndexes) {
+        Event tie;
+        tie.tick = tieTick;
+        tie.opcode = static_cast<std::uint8_t>(0x84 + clampInt(tieIndex, 0, 10));
+        tie.category = Category::Tie;
+        tie.mnemonic = "Tie";
+        tie.key = key;
+        tie.duration = ladderValue(tieIndex);
+        tie.deltaTime = tie.duration;
+        track.events.push_back(tie);
+        ++stats.ties;
+        tieTick += tie.duration;
+      }
+      continue;
+    }
+
+    switch (command.kind) {
+      case MmlCommandKind::Legato:
+        track.events.push_back(makeControl(command.tick, 0xD0, Category::Control, "LegatoOn", {}));
+        ++stats.legatoEvents;
+        break;
+      case MmlCommandKind::LegatoOff:
+        track.events.push_back(makeControl(command.tick, 0xD1, Category::Control, "LegatoOff", {}));
+        ++stats.legatoEvents;
+        break;
+      case MmlCommandKind::LayerPan: {
+        const int pan = clampInt(argAt(command, 0), 0, 127);
+        if (pan != layerPan) {
+          track.events.push_back(makeControl(command.tick, 0xAA, Category::Control, "Pan", {pan}));
+          layerPan = pan;
+          ++stats.panEvents;
+        }
+        break;
+      }
+      case MmlCommandKind::Volume:
+      case MmlCommandKind::ChangeVolume:
+        // A LAYER-level volume is a second multiplicand under a per-channel one the model's single 0xA3 cannot
+        // hold separately; it is folded into the approximation ledger rather than shadowing the channel value.
+        ++stats.volumeApproximations;
+        break;
+      case MmlCommandKind::Transpose:
+      case MmlCommandKind::Rtranspose:
+        ++stats.transposeEvents;
+        break;
+      case MmlCommandKind::Reverb:
+      case MmlCommandKind::ReverbIndex:
+        // A layer-level reverb is not a form the docs/166 command tables define for the layer context; count it
+        // in the reverb gap ledger rather than inventing a track value.
+        if (command.kind == MmlCommandKind::Reverb) ++stats.reverbSendEvents;
+        else ++stats.reverbIndexSites;
+        break;
+      default:
+        if (countNonCarried(command.kind, stats, unmapped)) break;
+        if (countFlow(command.kind, stats)) break;
+        if (isStructuralKind(command.kind)) break;
+        ++stats.unmappedEvents;
+        ++unmapped["unclassified layer command"];
+        break;
+    }
+  }
+
+  track.endTick = std::max(layer.endTick, lastTick + 1);
+  return track;
+}
+
+// ---- the report ----------------------------------------------------------------------------------
+//
+// One deterministic English line per applicable fact, in the fixed order documented at the top of this file.
+// A fact the source did not state is ABSENT (no line), per docs/167 §167.4's report contract.
+int sequenceEndTick(const MmlSequence& mml) {
+  int endTick = std::max(0, mml.endTick);
+  for (const MmlChannel& channel : mml.channels) {
+    endTick = std::max(endTick, channel.endTick);
+    for (const MmlLayer& layer : channel.layers) endTick = std::max(endTick, layer.endTick);
+  }
+  return endTick;
+}
+
+double secondsAtTempo(const std::vector<MmlTempo>& tempo, int endTick) {
+  if (endTick <= 0) return 0.0;
+  double seconds = 0.0;
+  if (tempo.empty()) {
+    // The ABI's default tempo is 120 BPM (docs/166 §4.3); using it here is arithmetic on a stated default, not
+    // a claim that the source wrote one.
+    return static_cast<double>(endTick) / (120.0 * 48.0 / 60.0);
+  }
+  for (std::size_t i = 0; i < tempo.size(); ++i) {
+    const int from = std::max(0, tempo[i].tick);
+    const int to = i + 1 < tempo.size() ? std::max(from, tempo[i + 1].tick) : endTick;
+    if (to <= from) continue;
+    const double ticksPerSecond = static_cast<double>(std::max(1, tempo[i].bpm)) * 48.0 / 60.0;
+    seconds += static_cast<double>(to - from) / ticksPerSecond;
+  }
+  return seconds;
+}
+
+std::string invalidLoopText(const N64ImportOptions& options) {
+  return "loop: the caller-supplied loop window (start " + std::to_string(options.loopStartTick) + ", end " +
+         std::to_string(options.loopEndTick) +
+         ") is not usable (a start >= 0 with end > start is required); no 0xC8/0xC9/0xCA pair was emitted (G6)";
+}
+
+void buildReport(const MmlSequence& mml, const N64ImportOptions& options, bool loopRequested, bool loopValid,
+                 const std::string& abiName, N64ImportStats& stats,
+                 const std::map<std::string, int>& unmapped) {
+  stats.note("source: N64 MML (" + abiName + " ABI), sequence-only import: " +
+             std::to_string(stats.sourceChannels) + " channel(s), " + std::to_string(stats.sourceLayers) +
+             " layer(s), " + std::to_string(stats.sourceCommands) + " command(s), end tick " +
+             std::to_string(std::max(0, mml.endTick)));
+
+  for (const std::string& diagnostic : mml.diagnostics) stats.note("decode: " + diagnostic);
+
+  stats.note("bank: EMPTY (sequence-only; the N64 soundfont/transcode step is a later increment) - the model "
+             "carries no articulations, so this document has structure but sounds nothing");
+
+  if (stats.keptTracks == 0) {
+    stats.note("tracks: no track carries a note; the model is empty");
+  } else if (options.layerPolicy == N64ImportOptions::LayerPolicy::FirstLayerOnly) {
+    std::string line = "tracks: FirstLayerOnly keeps one track per channel: " + std::to_string(stats.keptTracks) +
+                       " track(s) from " + std::to_string(stats.sourceChannels) + " channel(s)";
+    if (stats.droppedTracks > 0) {
+      line += "; " + std::to_string(stats.droppedTracks) + " layer(s) and " +
+              std::to_string(stats.droppedLayerNotes) + " note(s) were not carried (G12)";
+    }
+    stats.note(std::move(line));
+  } else {
+    std::string line = "tracks: Flatten maps each (channel, layer) with notes to its own model track: " +
+                       std::to_string(stats.keptTracks) + " track(s) from " +
+                       std::to_string(stats.sourceChannels) + " channel(s)";
+    if (stats.droppedTracks > 0) {
+      line += "; " + std::to_string(stats.droppedTracks) + " layer(s) and " +
+              std::to_string(stats.droppedLayerNotes) + " note(s) were not carried (G12)";
+    }
+    stats.note(std::move(line));
+  }
+
+  if (stats.tempoEvents > 0) {
+    stats.note("tempo: " + std::to_string(stats.tempoEvents) +
+               " 0xE8 period event(s) from the source's BPM map (operand = round(BPM * 214.998204), the FF7 "
+               "driver's own divisor; both grids are 48 ticks/beat, so no rescale)");
+  }
+
+  if (stats.callExpansions + stats.jumpsFollowed + stats.loopPasses > 0) {
+    stats.note("control flow: " + std::to_string(stats.callExpansions) + " CALL(s), " +
+               std::to_string(stats.jumpsFollowed) + " JUMP/branch(es) and " +
+               std::to_string(stats.loopPasses) +
+               " loop pass(es) expanded by the decoder (the model has no call/return or branch opcode)");
+  }
+
+  if (stats.velocityBakedNotes > 0) {
+    if (options.bakeVelocity) {
+      stats.note("velocity: " + std::to_string(stats.velocityBakedNotes) +
+                 " source velocity field(s) baked into 0xA8 Expression (round(127 * (v/127)^2) at each note, "
+                 "emitted on change; the canonical model has no per-note velocity - P1/G1) - " +
+                 std::to_string(stats.expressionEvents) + " 0xA8 event(s) emitted");
+    } else {
+      stats.note("velocity: " + std::to_string(stats.velocityBakedNotes) +
+                 " source velocity field(s) NOT baked (bakeVelocity=false); the canonical model has no "
+                 "per-note velocity (P1/G1), so they are counted and the notes keep the track's current "
+                 "Expression");
+    }
+  }
+
+  if (stats.volumeEvents + stats.panEvents + stats.reverbSendEvents + stats.legatoEvents > 0) {
+    stats.note("effects carried: volume " + std::to_string(stats.volumeEvents) +
+               " (0xA3, master volume and UQ4.4 gain folded), pan " + std::to_string(stats.panEvents) +
+               " (0xAA), reverb send " + std::to_string(stats.reverbSendEvents) + " (0xC2/0xC3/0xEA), legato " +
+               std::to_string(stats.legatoEvents) + " (0xD0/0xD1)");
+  }
+
+  if (stats.reverbSendEvents > 0) {
+    std::string line =
+        "reverb: the source's per-channel send is carried; the N64 AL aux-bus algorithm and curve are not the "
+        "PS1 preset network, so the character is the target's preset (G3/P3); the sequence header names preset " +
+        std::to_string(clampInt(options.targetReverbType, 1, 6)) +
+        " so the send can sound, and the user can change it in DSP Reverb";
+    if (stats.reverbIndexSites > 0) {
+      line += "; " + std::to_string(stats.reverbIndexSites) +
+              " source reverb preset index site(s) have no model home (G3b)";
+    }
+    stats.note(std::move(line));
+  } else if (stats.reverbIndexSites > 0) {
+    stats.note("reverb: " + std::to_string(stats.reverbIndexSites) +
+               " source reverb preset index site(s) have no model home, and the source states no send this "
+               "increment could carry (G3b/P3)");
+  }
+
+  if (stats.priorityEvents > 0) {
+    stats.note("priority: " + std::to_string(stats.priorityEvents) +
+               " channel(s) state a note priority; the canonical model has no priority operand and the "
+               "allocation profile has no source-priority rule, so it is counted and not modelled (G2/P2)");
+  }
+  if (stats.pitchBendEvents > 0) {
+    stats.note("pitch offset: " + std::to_string(stats.pitchBendEvents) +
+               " bend/bendfine/freqscale command(s); the canonical note key is an integer semitone and the "
+               "model has no static pitch-offset lane, so they are counted and not carried (G5/P5)");
+  }
+  if (stats.vibratoEvents > 0) {
+    stats.note("vibrato: " + std::to_string(stats.vibratoEvents) +
+               " vibrato command(s) counted and not converted: the model's 0xB4/0xB5 arm is a divisor on the "
+               "Player's own LFO clock, and the source byte->rate/depth law is documented for SM64 only while "
+               "OoT/MM's unit law is unstated (docs/165 §7.5, docs/166 §4.7, docs/167 §167.4)");
+  }
+  if (stats.adsrEvents > 0) {
+    stats.note("envelope: " + std::to_string(stats.adsrEvents) +
+               " envelope-select/release-rate/sustain site(s) deferred to the bank increment: the model's "
+               "per-articulation ADSR is chosen from the instrument's envelope script by measured time "
+               "(docs/167 §167.5.2) and that script lives in the soundfont (N2; P6/P8/G4b)");
+  }
+  if (stats.portamentoEvents > 0) {
+    stats.note("portamento: " + std::to_string(stats.portamentoEvents) +
+               " command(s) counted and approximated: the model's 0xA4 slide is one semitone ramp, while the "
+               "source has five modes plus a bit-7 special variant (docs/166 §4.6)");
+  }
+  if (stats.perNotePanEvents > 0) {
+    stats.note("per-note pan: " + std::to_string(stats.perNotePanEvents) +
+               " layer pan/stereo/pan-weight command(s); the model's pan is one value per track, so a "
+               "per-note or blended pan has no home and is dropped (G9)");
+  }
+  if (stats.randomEvents > 0) {
+    stats.note("random/variation: " + std::to_string(stats.randomEvents) +
+               " command(s) dropped; they are runtime properties, not byte functions (G10)");
+  }
+  if (stats.engineEvents > 0) {
+    stats.note("engine IO: " + std::to_string(stats.engineEvents) +
+               " sequence IO/message command(s) dropped; they trigger engine-side sound and are not a music "
+               "lane (G11)");
+  }
+  if (stats.filterEvents > 0) {
+    stats.note("filters: " + std::to_string(stats.filterEvents) +
+               " filter command(s) dropped; the canonical model has no filter object (G13)");
+  }
+  if (stats.selfModifyingEvents > 0) {
+    stats.note("self-modifying: " + std::to_string(stats.selfModifyingEvents) +
+               " memory/table store or dynamic-call command(s) dropped; a statically expanded stream cannot "
+               "carry them (G7)");
+  }
+  if (stats.volumeApproximations > 0) {
+    stats.note("volume fade: " + std::to_string(stats.volumeApproximations) +
+               " volume-mode/relative-volume command(s) folded into the absolute 0xA3 bake (the model's "
+               "volume operand has no timer - G4b/P8)");
+  }
+  if (stats.transposeEvents > 0) {
+    stats.note("transpose: " + std::to_string(stats.transposeEvents) +
+               " transpose state command(s) baked into the note keys by the decoder; no 0xC0 is emitted (the "
+               "key is already absolute)");
+  }
+  if (stats.programSites > 0) {
+    stats.note("program: " + std::to_string(stats.programSites) +
+               " channel(s) select an instrument/soundfont; the N64 bank is not built in this increment, so no "
+               "0xA1 ProgramChange is emitted (N2)");
+  }
+  if (stats.loops > 0) {
+    const int passes = clampInt(options.loopPasses, 0, 0xFF);
+    const std::string pair = passes > 0 ? "0xC9 LoopUntil(" + std::to_string(passes) + ")"
+                                        : std::string("0xCA LoopAgain");
+    stats.note("loop: the caller-supplied song-level loop at ticks " +
+               std::to_string(options.loopStartTick) + ".." + std::to_string(options.loopEndTick) +
+               " is written as a 0xC8 LoopStart plus " + pair + " pair on all " +
+               std::to_string(stats.loops) +
+               " track(s); the model loops per track and the source's per-channel loops are not reconstructed "
+               "here (G6)");
+  } else if (!loopValid && loopRequested) {
+    stats.note(invalidLoopText(options));
+  }
+  if (stats.suppressedNotes > 0) {
+    stats.note("suppressed: " + std::to_string(stats.suppressedNotes) +
+               " note command(s) with a final key outside 0..127; the source engine mutes them by format law, "
+               "so nothing is imported and they are only counted (P10)");
+  }
+  if (stats.shortGates > 0) {
+    stats.note("gates: " + std::to_string(stats.shortGates) +
+               " note gate(s) have no usable duration (a short-note form, or an OoT delay-0 note whose length is "
+               "sample-derived) or are shorter than the model's shortest note length; they were rounded up to "
+               "that length (the canonical note byte is a duration ladder)");
+  }
+  if (stats.unmappedEvents > 0) {
+    std::string list;
+    for (const auto& [name, count] : unmapped) {
+      if (count <= 0) continue;
+      if (!list.empty()) list += ", ";
+      list += name + " x" + std::to_string(count);
+    }
+    if (list.empty()) list = "unclassified command x" + std::to_string(stats.unmappedEvents);
+    stats.note("not carried (no canonical home): " + list);
+  }
+}
+
+[[nodiscard]] Result<N64Import> fail(Code code, std::string detail) {
+  Result<N64Import> result;
+  result.error = Error{code, std::move(detail), 0};
+  return result;
+}
+
+// The final event order within a tick: a tempo change precedes every other event; a loop start precedes its
+// body; a loop end precedes the terminator; End is last. (The NDS importer's ordering, restated because the
+// model's playback applies same-tick events in list order.)
+int eventRank(std::uint8_t opcode) noexcept {
+  switch (opcode) {
+    case 0xE8: return 0;
+    case 0xC8: return 1;
+    case 0xC9:
+    case 0xCA: return 2;
+    case 0xA0: return 9;
+    default: return 3;
+  }
+}
+
+}  // namespace
+
+void N64ImportStats::note(std::string text) { diagnostics.push_back(std::move(text)); }
+
+Result<N64Import> importN64SequenceOnly(const MmlSequence& mml, const MmlAbi& abi,
+                                        const N64ImportOptions& options) {
+  // ---- 1. the ABI is not a guess ---------------------------------------------------------------
+  if (abi.id == MmlAbiId::Unknown) {
+    return fail(Code::UnsupportedValue,
+                "N64 import: the ABI is Unknown; a sequence-only import needs the ABI's own opcode table "
+                "(MmlAbiId::Sm64/Oot/Mm)");
+  }
+  if (mml.abi != MmlAbiId::Unknown && mml.abi != abi.id) {
+    return fail(Code::UnsupportedValue,
+                "N64 import: the neutral decode was made for the " + std::string(abiIdName(mml.abi)) +
+                    " ABI, but the " + std::string(abiIdName(abi.id)) +
+                    " ABI table was supplied (the import refuses a table mismatch instead of guessing)");
+  }
+
+  N64Import out;
+  out.abi = abi.id;
+  out.mml = mml;
+  out.versionText = "N64 MML (" + abiLabel(abi) + " ABI)";
+  out.bankLabel = "N64 sample bank (EMPTY: sequence-only import, bank not built)";
+  out.gameName.clear();
+  out.hasBank = false;  // the NDS `hasBank` convention: sequence-only
+  N64ImportStats& stats = out.stats;
+  std::map<std::string, int> unmapped;
+
+  // ---- 2. what the source carried ---------------------------------------------------------------
+  for (const MmlChannel& channel : mml.channels) {
+    if (!channel.present) continue;
+    ++stats.sourceChannels;
+    stats.sourceLayers += static_cast<int>(channel.layers.size());
+    stats.sourceCommands += static_cast<int>(ownedCommandCount(channel));
+    for (const MmlLayer& layer : channel.layers) {
+      stats.sourceCommands += static_cast<int>(layer.commands.size());
+      stats.sourceNotes += countNotes(layer);
+      stats.loopPasses += std::max(0, layer.unrollPasses);
+    }
+  }
+  stats.sourceCommands += static_cast<int>(ownedCommandCount(mml));
+
+  // ---- 3. sequence-context commands: master volume, transpose, the counted classes ---------------
+  std::vector<MasterVolumePoint> masterVolume;
+  const std::vector<MmlCommand> sequenceCommands = collectSequenceCommands(mml);
+  for (const MmlCommand& command : sequenceCommands) {
+    switch (command.kind) {
+      case MmlCommandKind::Volume:
+        masterVolume.push_back(MasterVolumePoint{command.tick, clampInt(argAt(command, 0), 0, 127)});
+        break;
+      case MmlCommandKind::ChangeVolume: {
+        const int p = clampInt(argAt(command, 0), 0, 255);
+        const int previous = masterVolume.empty() ? 127 : masterVolume.back().volume;
+        masterVolume.push_back(MasterVolumePoint{command.tick, clampInt(previous + signedByte(static_cast<std::uint8_t>(p)), 0, 127)});
+        ++stats.volumeApproximations;
+        break;
+      }
+      case MmlCommandKind::Transpose:
+      case MmlCommandKind::Rtranspose:
+        ++stats.transposeEvents;
+        break;
+      default:
+        if (countNonCarried(command.kind, stats, unmapped)) break;
+        if (countFlow(command.kind, stats)) break;
+        if (isStructuralKind(command.kind)) break;
+        ++stats.unmappedEvents;
+        ++unmapped["unclassified sequence command"];
+        break;
+    }
+  }
+  std::stable_sort(masterVolume.begin(), masterVolume.end(),
+                   [](const MasterVolumePoint& a, const MasterVolumePoint& b) { return a.tick < b.tick; });
+
+  // ---- 4. channels -> tracks (the layer policy, docs/167 §167.2.10) ------------------------------
+  //
+  // A channel's controls are mapped ONLY when at least one of its layers becomes a track: a counter that
+  // counted an event for a discarded track would make `stats` disagree with the model, which is the one thing
+  // this test suite treats as a defect (the report is an honest census of what the model got).
+  std::vector<PendingTrack> pending;
+  for (const MmlChannel& channel : mml.channels) {
+    if (!channel.present) continue;
+    if (channel.program >= 0 || channel.soundfont >= 0) ++stats.programSites;
+
+    std::vector<const MmlLayer*> candidates;
+    for (const MmlLayer& layer : channel.layers) {
+      if (countNotes(layer) > 0) candidates.push_back(&layer);
+    }
+    const std::size_t keepCount = options.layerPolicy == N64ImportOptions::LayerPolicy::FirstLayerOnly
+                                      ? std::min<std::size_t>(1, candidates.size())
+                                      : candidates.size();
+    std::vector<const MmlLayer*> keptLayers;
+    for (std::size_t i = 0; i < candidates.size(); ++i) {
+      const bool overCeiling = static_cast<int>(pending.size() + keptLayers.size()) >=
+                               std::max(1, options.maxModelTracks);
+      if (i >= keepCount || overCeiling) {
+        ++stats.droppedTracks;
+        stats.droppedLayerNotes += countNotes(*candidates[i]);
+      } else {
+        keptLayers.push_back(candidates[i]);
+      }
+    }
+    if (keptLayers.empty()) continue;
+
+    // The layer events first (no channel controls yet); a track that ends up with no audible note (e.g. every
+    // note was suppressed by the format's key law) is dropped before any channel event is counted.
+    std::vector<PendingTrack> channelTracks;
+    for (const MmlLayer* layer : keptLayers) {
+      PendingTrack track = mapLayerTrack({}, *layer, options, stats, unmapped);
+      if (track.notes == 0) {
+        ++stats.droppedTracks;
+        continue;
+      }
+      channelTracks.push_back(std::move(track));
+    }
+    if (channelTracks.empty()) continue;
+
+    const std::vector<MmlCommand> channelCommands = collectChannelCommands(channel);
+    const std::vector<Event> channelControls =
+        mapChannelControls(channel, channelCommands, masterVolume, stats, unmapped);
+    if (!channelControls.empty()) {
+      for (PendingTrack& track : channelTracks) {
+        track.events.insert(track.events.begin(), channelControls.begin(), channelControls.end());
+      }
+    }
+    for (PendingTrack& track : channelTracks) pending.push_back(std::move(track));
+  }
+  stats.keptTracks = static_cast<int>(pending.size());
+
+  // ---- 5. the tempo lane, on the first kept track (the NDS importer's convention) ----------------
+  if (!pending.empty() && !mml.tempo.empty()) {
+    for (const MmlTempo& tempo : mml.tempo) {
+      const int period = tempoPeriod(tempo.bpm);
+      Event event;
+      event.tick = tempo.tick;
+      event.opcode = 0xE8;
+      event.category = Category::Tempo;
+      event.mnemonic = "Tempo";
+      event.operandBytes = 2;
+      event.raw[0] = static_cast<std::uint8_t>(period & 0xFF);
+      event.raw[1] = static_cast<std::uint8_t>((period >> 8) & 0xFF);
+      event.operand = period;
+      pending.front().events.push_back(event);
+      ++stats.tempoEvents;
+    }
+  }
+
+  // ---- 6. loop + End, sort, and the model tracks ------------------------------------------------
+  const bool loopValid = options.loopStartTick >= 0 && options.loopEndTick > options.loopStartTick;
+  const bool loopRequested = options.loopStartTick >= 0 || options.loopEndTick >= 0;
+  for (PendingTrack& pendingTrack : pending) {
+    int lastEventTick = -1;
+    for (const Event& event : pendingTrack.events) lastEventTick = std::max(lastEventTick, event.tick);
+    int endTick = std::max(pendingTrack.endTick, lastEventTick + 1);
+    if (loopValid) {
+      pendingTrack.events.push_back(
+          makeControl(options.loopStartTick, 0xC8, Category::Loop, "LoopStart", {}));
+      if (options.loopPasses > 0) {
+        pendingTrack.events.push_back(makeControl(options.loopEndTick, 0xC9, Category::Loop, "LoopUntil",
+                                                  {clampInt(options.loopPasses, 0, 0xFF)}));
+      } else {
+        pendingTrack.events.push_back(
+            makeControl(options.loopEndTick, 0xCA, Category::Loop, "LoopAgain", {}));
+      }
+      endTick = std::max(endTick, static_cast<int>(options.loopEndTick));
+      ++stats.loops;
+    }
+    pendingTrack.events.push_back(makeControl(endTick, 0xA0, Category::End, "End", {}));
+
+    std::stable_sort(pendingTrack.events.begin(), pendingTrack.events.end(),
+                     [](const Event& a, const Event& b) {
+                       if (a.tick != b.tick) return a.tick < b.tick;
+                       return eventRank(a.opcode) < eventRank(b.opcode);
+                     });
+    for (std::size_t i = 0; i < pendingTrack.events.size(); ++i) {
+      pendingTrack.events[i].offset = static_cast<std::uint32_t>(i);
+    }
+
+    Track modelTrack;
+    modelTrack.offset = 0;
+    modelTrack.endTick = endTick;
+    modelTrack.reachedEnd = true;
+    modelTrack.loops = loopValid;
+    modelTrack.voiceKind = VoiceKind::Melodic;
+    if (loopValid) {
+      for (std::size_t i = 0; i < pendingTrack.events.size(); ++i) {
+        const std::uint8_t opcode = pendingTrack.events[i].opcode;
+        if (opcode == 0xC8) modelTrack.loopPoint = pendingTrack.events[i].offset;
+        if (opcode == 0xC9 || opcode == 0xCA) modelTrack.loopEnd = pendingTrack.events[i].offset;
+      }
+    }
+    stats.emittedEvents += static_cast<int>(pendingTrack.events.size());
+    modelTrack.events = std::move(pendingTrack.events);
+    out.sequence.tracks.push_back(std::move(modelTrack));
+  }
+
+  // ---- 7. sequence identity --------------------------------------------------------------------
+  Sequence& sequence = out.sequence;
+  sequence.driver = SourceDriver::Akao;  // docs/167 §167.2.10: an import is canonical-model, not a new driver
+  sequence.ppqn = codec::akao::kPpqn;    // 48 ticks/beat on both sides
+  sequence.offset = 0;                   // image-less: the events are the model's, not a byte image
+  sequence.vma = 0;
+  sequence.size = 0;
+  sequence.length = 0;
+  sequence.id = 0;
+  // The source's reverb PRESET index has no PSX preset home (G3b), so the sequence header names the TARGET's
+  // preset: the send is carried by the 0xC2/0xEA events and reverbType 0 would configure the Player's reverb
+  // unit with no preset at all, making the carried send inaudible - the silent drop Q6 forbids. With no send
+  // stated the header stays 0 (dry), which is the honest reading of a source with no send.
+  sequence.reverbType = stats.reverbSendEvents > 0
+                            ? static_cast<std::uint16_t>(clampInt(options.targetReverbType, 1, 6))
+                            : 0;
+  const std::size_t trackCount = sequence.tracks.size();
+  sequence.trackBits = trackCount == 0      ? 0ull
+                       : trackCount >= 64 ? ~0ull
+                                          : (1ull << static_cast<unsigned>(trackCount)) - 1ull;
+  sequence.noteCount = static_cast<std::size_t>(stats.notes);
+
+  // ---- 8. the converted timeline's seconds (reported, not used for playback) --------------------
+  const int endTick = sequenceEndTick(mml);
+  stats.sequenceSeconds = secondsAtTempo(mml.tempo, endTick);
+
+  // ---- 9. the dropped-event total --------------------------------------------------------------
+  stats.droppedEvents = stats.priorityEvents + stats.pitchBendEvents + stats.perNotePanEvents +
+                        stats.randomEvents + stats.engineEvents + stats.filterEvents +
+                        stats.selfModifyingEvents + stats.unmappedEvents;
+
+  // ---- 10. the report --------------------------------------------------------------------------
+  buildReport(mml, options, loopRequested, loopValid, abiLabel(abi), stats, unmapped);
+
+  Result<N64Import> result;
+  result.value = std::move(out);
+  return result;
+}
+
+}  // namespace akseq::codec::n64

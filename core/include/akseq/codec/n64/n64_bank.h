@@ -1,0 +1,398 @@
+// Akao Sequencer — Nintendo 64 sound banks: the parsed soundfont + the PS1-ADPCM transcode.
+//
+// WHAT THIS IS. The N64 EAD engines select instruments out of a bank; this project's Player is the
+// PlayStation SPU model, so a bank must be PARSED (the source records, exactly) and then TRANSCODED
+// (VADPCM sample bytes -> PCM16 -> PS1 ADPCM + one `play::AkaoArticulation` per program) before a
+// converted song can sound. This module is that pair for the first generation: the SM64 `.ctl`/`.tbl`
+// model (OoT/MM's soundfont file model is the same API's other half, added with docs/168 N2's OoT
+// follow-up; its structs are already here because `buildN64Bank` is one entry point for both).
+//
+// THE SOURCE LAYOUT is docs/165 §10/§11 (measured from the user's US ROM, cross-checked by docs/170):
+//   * `gSoundDataADSR` (`.ctl`) is an `ALSeqFile` of 38 bank records. Each record starts with a 0x10-byte
+//     header {u32 numInstruments; u32 numDrums; u32 sharedSampleBankFlag; u32 BCD date}; every offset
+//     inside the record is relative to the record's 0x10-byte block, except `AudioBankSample.sampleAddr`
+//     which is an offset into that bank's `.tbl` sample-bank blob (docs/165 §10.2-§10.4).
+//   * `gSoundDataRaw` (`.tbl`) is an `ALSeqFile` of 38 entries pointing at 14 SHARED sample-bank blobs;
+//     a sample's absolute `.tbl` offset is `tblEntryOffset(bank) + sampleAddr` (docs/165 §10.3).
+//   * Samples are VADPCM: 9-byte frames of 16 samples, a per-sample predictor book, and a loop record
+//     whose `state[16]` primes the decoder at the loop (docs/165 §11; docs/166 §8 is the same codec).
+//   * Instruments are 0x20 bytes with a normal key range and three TunedSamples (low/normal/high);
+//     drums are 0x10 bytes; a drum's key IS its index in the drum list, selected by instrument operand
+//     0x7F (docs/165 §7.3/§10.4).
+//
+// THE TRANSCODE LAW is docs/167 §167.5 (the NDS round's pipeline with a VADPCM decode in front):
+//   VADPCM decode -> exact-grid loop solve (`play::planExactLoop`/`measureLoopPeriodSource`) ->
+//   `play::resamplePcm` -> `play::encodeSpuAdpcm` -> `play::decodeSpuAdpcm` SNR measurement ->
+//   one `play::AkaoArticulation`. Envelopes are converted BY MEASURED TIME (docs/167 §167.5.2; the NDS
+//   D12 lesson): the SM64 envelope script's segment times and its release law (docs/165 §7.4) are
+//   measured, and the PSX fields whose `play::measurePsxEnvelope` times fit them best are chosen.
+//   Tuning is the derived fold of docs/167 §167.5.4 with the stated convention "SM64 pitch unit 39 maps
+//   to model key 60" (an honour-system convention: the absolute pitch of unit 39 is a property of the
+//   sample set, docs/165 §7.1/§15, so the report names it).
+//
+// THE PROGRAM BAKE. The model has no key-range routing, so key splits and drums are baked as explicit
+// `0xA1 ProgramChange` programs (`N64ProgramUse` list -> one articulation each, `programMap` 1:1) —
+// the NDS builder's shape (docs/121 §3.8, docs/167 §167.5.3). Melodic programs are assigned 0..63;
+// drum articulations are appended and mapped at `play::kPercussionProgramBase + drumIndex` (64..127),
+// which is the convention the Player's percussion handling reads (`AkaoArticulation::percussionPan`,
+// `percussionIndex`). More than 64 melodic programs or a drum index >= 64 is a NAMED refusal, not a
+// wrap: a one-byte program operand cannot address it.
+//
+// REUSE, NAMED (docs/167 §167.5.1; all verified in the tree at write time):
+//   play::resamplePcm                 core/include/akseq/play/akao_bank.h:646
+//   play::encodeSpuAdpcm              core/include/akseq/play/akao_bank.h:636
+//   play::decodeSpuAdpcm              core/include/akseq/play/akao_bank.h:641
+//   play::adsrFromFields              core/include/akseq/play/akao_bank.h:146
+//   play::measurePsxEnvelope          core/include/akseq/play/psx_envelope_law.h:43
+//   play::planExactLoop               core/include/akseq/play/loop_alignment.h:90
+//   play::measureLoopPeriodSource     core/include/akseq/play/loop_alignment.h:116
+//   play::rateTuningShift             core/include/akseq/play/loop_alignment.h:135
+//   play::AkaoBank / AkaoArticulation core/include/akseq/play/akao_bank.h:62/214
+//   codec::n64::decodeVadpcm          core/include/akseq/codec/n64/vadpcm.h (the parallel N2 deliverable)
+//   codec::n64::MmlSequence           core/include/akseq/codec/n64/mml_seq.h (the N1 decoder's output)
+// NEW code in this path: this parser, the use resolver, the envelope measurement/choice, and the
+// transcode orchestration.
+//
+// This module is a pure function of its bytes: no file I/O, no UI, no globals (docs/83 §2).
+//
+// EVIDENCE for every format constant below is docs/165 §10 (SM64 layout), §11 (VADPCM), §7 (instruments/
+// envelope law) and docs/166 §7-§8 (the shared soundfont/ADPCM facts); the field offsets in the structs
+// are the ones docs/165 §10.4 tabulates from `tools/assemble_sound.py` and `src/audio/load.c`.
+
+#pragma once
+
+#include "akseq/base/error.h"
+#include "akseq/codec/akao/akao_source_instruments.h"
+#include "akseq/codec/n64/mml_abi.h"
+#include "akseq/codec/n64/mml_seq.h"
+#include "akseq/codec/n64/n64_soundfont.h"
+#include "akseq/codec/n64/vadpcm.h"
+#include "akseq/play/akao_bank.h"
+
+#include <array>
+#include <cstdint>
+#include <span>
+#include <string>
+#include <vector>
+
+namespace akseq::codec::n64 {
+
+using base::Code;
+using base::Error;
+
+template <class T>
+using Result = base::Result<T>;
+
+// WHICH BANK MODEL AN ABI USES. Two, and they are not variants of one parser (docs/167 §167.2.5):
+//   * OotSoundfont - one soundfont FILE per Audiobank entry; counts/ids from the AudioTable entry
+//     (docs/166 §3.2/§7.2; not parsed by this file yet).
+//   * Sm64Ctl      - the `.ctl` blob is an ALSeqFile of bank records with self-describing headers
+//     (docs/165 §10).
+enum class N64BankModel : std::uint8_t { OotSoundfont = 0, Sm64Ctl = 1 };
+
+// THE SM64 BANK RECORD HEADER, exactly as it sits in `.ctl` (docs/165 §10.2). The date is BCD metadata
+// the runtime never reads; it is kept as provenance (the bank JSON's `date`).
+struct Sm64BankDescriptor {
+  int bankId = 0;                       // 0..37 (the `.ctl` header's entry index)
+  int numInstruments = 0;               // header word 0
+  int numDrums = 0;                     // header word 1
+  bool sharedSampleBank = false;        // header word 2 != 0 (build metadata, not read at runtime)
+  std::uint32_t bcdDate = 0;            // header word 3, e.g. 0x19960214
+  std::uint32_t ctlSegmentOffset = 0;   // where this record starts in the `.ctl` blob
+  std::uint32_t ctlSegmentSize = 0;     // the record's stored length (includes the 0x10 header)
+  std::uint32_t tblEntryOffset = 0;     // this bank's `.tbl` entry: the sample-bank blob's offset
+  std::uint32_t tblEntrySize = 0;       // ... and its length
+};
+
+// SM64's TunedSample = { u32 sample; f32 tuning } (docs/165 §10.4): `sample` is the parsed sample
+// record index in the OWNING BANK's `samples` vector (-1 = none), `tuning` the frequency factor where
+// 1.0 means `sample_rate == 32000`. The bank compiler writes `sample_rate / 32000` (docs/165 §7.1), so
+// the source rate is `32000 * tuning`. Distinct from the Zelda64 `TunedSample` in n64_soundfont.h: that
+// one indexes a `Soundfont::samples` vector; sharing the name would make the two containers' indices
+// look interchangeable when they are not.
+struct Sm64TunedSample {
+  int sample = -1;
+  double tuning = 1.0;
+
+  [[nodiscard]] bool present() const noexcept { return sample >= 0; }
+};
+
+// ONE VADPCM SAMPLE as the bank references it: the 0x14-byte AudioBankSample plus the records it points
+// at (docs/165 §10.4). Offsets are kept next to the resolved values so a report can print where a sample
+// came from and a test can pin the resolution independently.
+struct Sm64SampleRecord {
+  int index = 0;                        // index into Sm64Bank::samples
+  std::uint32_t recordOffset = 0;       // absolute offset of the AudioBankSample struct in `.ctl`
+  std::uint32_t sampleAddr = 0;         // raw field: offset inside the bank's `.tbl` sample blob
+  std::uint32_t loopOffset = 0;         // raw field: AdpcmLoop offset relative to the bank ctl base
+  std::uint32_t bookOffset = 0;         // raw field: AdpcmBook offset relative to the bank ctl base
+  std::uint32_t sampleSize = 0;         // bytes, align2 (frames = sampleSize / 9, docs/165 §10.3)
+  std::uint32_t payloadOffset = 0;      // absolute `.tbl` offset: tblEntryOffset + sampleAddr
+  VadpcmBook book;                      // parsed predictor book (coefficients in file order)
+  VadpcmLoop loop;                      // parsed loop record (count == 0 => one-shot)
+  bool hasLoop = false;
+  // The PCM the decoder produced for this record, cached once per sample: the builder decodes each
+  // distinct sample once and every use that reaches it reuses this. `pcm` is at the sample's own rate.
+  std::int64_t loopStart = -1;          // decoded loop start sample, -1 one-shot
+  std::uint32_t decodedSamples = 0;
+  double sourceRateHz = 32000.0;        // 32000 * the TunedSample tuning that reached it (first use wins)
+  std::vector<std::int16_t> pcm;
+};
+
+// ONE AdsrEnvelope record list (docs/165 §6.4): `{s16 delay; s16 arg;}` big-endian, terminated by a
+// special delay. The points are the ramp segments; the terminal says why the list ended.
+struct Sm64EnvelopePoint {
+  std::int32_t ticks = 0;   // segment length, in engine ticks (240/s on US, docs/165 §9)
+  std::int32_t level = 0;   // target level, 0..32767
+};
+
+enum class Sm64EnvelopeTerminal : std::uint8_t {
+  None = 0,   // malformed / no terminator: a parser diagnostic
+  Disable,    // delay 0
+  Hang,       // delay -1
+  Goto,       // delay -2; `gotoIndex` is the record INDEX, not an offset
+  Restart,    // delay -3
+};
+
+struct Sm64Envelope {
+  int index = 0;                         // index into Sm64Bank::envelopes
+  std::uint32_t ctlOffset = 0;           // absolute `.ctl` offset of the first record
+  std::vector<Sm64EnvelopePoint> points;
+  Sm64EnvelopeTerminal terminal = Sm64EnvelopeTerminal::None;
+  int gotoIndex = 0;
+};
+
+// Instrument = 0x20 bytes (docs/165 §10.4): `loaded(1) normalRangeLo(1) normalRangeHi(1)
+// releaseRate(1) envelope(u32) low/normal/high TunedSample(8 each)`. `present == false` is a null
+// instrument-table slot (the JSON may leave holes; the engine searches downward, docs/165 §7.3).
+struct Sm64Instrument {
+  bool present = false;
+  int index = 0;                    // the instrument_list index
+  int normalLow = 0;
+  int normalHigh = 127;
+  int releaseRate = 0;              // 0..255; US release fade = rate * 24 per tick (docs/165 §7.4)
+  int envelope = -1;                // index into Sm64Bank::envelopes, -1 = the default envelope
+  Sm64TunedSample low;
+  Sm64TunedSample normal;
+  Sm64TunedSample high;
+};
+
+// Drum = 0x10 bytes (docs/165 §10.4): releaseRate(1) pan(1) loaded(1) pad(1) sound(8) envelope(u32).
+struct Sm64Drum {
+  bool present = false;
+  int index = 0;                    // the kit index (= the note that selects it, clamped to numDrums-1)
+  int releaseRate = 0;
+  int pan = 64;                     // 0..128, 64 = centre (docs/165 §7.3)
+  int envelope = -1;
+  Sm64TunedSample sample;
+};
+
+struct Sm64Bank {
+  Sm64BankDescriptor descriptor;
+  std::vector<Sm64Instrument> instruments;  // parallel to numInstruments; present flags carry nulls
+  std::vector<Sm64Drum> drums;              // parallel to numDrums
+  std::vector<Sm64SampleRecord> samples;    // distinct sample records, keyed by ctl record offset
+  std::vector<Sm64Envelope> envelopes;      // distinct envelope blocks, keyed by ctl offset
+};
+
+// THE SM64 HALF OF THE SOUNDFONT SET: every parsed bank plus the raw `.tbl` bytes the samples live in.
+// The `.tbl` is COPIED into the set (2.2 MB for the US ROM) so a parsed set is self-contained and a
+// builder never has to be handed the ROM again; docs/167 §167.2.5's SoundfontSet holds it under the
+// Sm64Ctl model. `diagnostics` are deterministic English lines (the driver-report convention,
+// docs/84 §3): parse notes only, never format claims the docs do not make.
+struct Sm64BankSet {
+  std::vector<Sm64Bank> banks;             // 38 banks in `.ctl` header order
+  std::vector<std::uint8_t> tblBytes;      // the `.tbl` blob (a sample's payload is at payloadOffset)
+  std::uint32_t ctlSize = 0;
+  std::uint32_t tblSize = 0;
+  std::vector<std::string> diagnostics;
+};
+
+// ===================================================================================================
+// THE SOUNDFONT-SET SHAPE docs/167 §167.2.5 specifies. The Zelda64 record types (`SoundfontDescriptor`,
+// `SoundfontSample`, `SoundfontInstrument`, `SoundfontDrum`, `Soundfont`, and their `TunedSample`) are
+// OWNED by `n64_soundfont.h` — included above, never redefined here (the parallel Zelda parser is the
+// sole definition; this file used to declare copies and that would be an ODR violation once both
+// translation units are in akseq_core). The SM64 records are separate types with a separate name for
+// their sample reference because their container differs: an SM64 `Sm64TunedSample::sample` indexes the
+// owning bank's own `samples` vector, while the OoT `TunedSample::sample` indexes a `Soundfont::samples`
+// vector.
+// ===================================================================================================
+struct SoundfontSet {
+  N64BankModel model = N64BankModel::Sm64Ctl;
+  Sm64BankSet sm64;                        // model == Sm64Ctl
+  std::vector<Soundfont> soundfonts;       // model == OotSoundfont (not parsed yet)
+  std::vector<int> sequenceFontList;
+  std::vector<std::string> diagnostics;
+};
+
+// WHAT A LAYER'S INSTRUMENT OPERAND NAMES (docs/167 §167.2.5). The operand is not just an instrument
+// index: SM64 is 0x00..0x7E instrument, 0x7F percussion, 0x80..0x83 synthetic wave, 0xFF "use the
+// channel's instrument" (docs/165 §0 fact 9/§7.3). The ranges come from the ABI row (`MmlAbi`), never
+// from a constant here.
+enum class N64UseKind : std::uint8_t {
+  Instrument = 0,
+  SfxList = 1,
+  DrumList = 2,
+  SyntheticWave = 3,
+  ChannelInstrument = 4,
+  Unknown = 5,
+};
+
+// ONE (soundfont, use, key) the song actually sounds. The importer sends the REAL key of every note so a
+// key-split instrument arrives as several uses (one per zone the song reaches) and a drum kit as one use
+// per kit key (docs/167 §167.5.3; the NDS `NdsProgramUse` shape). `soundfont` is the BANK ID for
+// Sm64Ctl (resolved through the sequence's bank set when a collector made the list); `operand` is the
+// raw layer operand; `key` is the absolute note key (-1 only for a caller that knows the use is
+// key-independent).
+struct N64ProgramUse {
+  int soundfont = 0;
+  N64UseKind kind = N64UseKind::Instrument;
+  int operand = 0;
+  int key = -1;
+  int trackIndex = 0;
+};
+
+// The result of collecting a song's uses from a decoded sequence: the unique uses plus what the
+// collection had to refuse. This is the N1 -> N2 hand-off, kept a value so the importer can print it.
+struct N64ProgramUseList {
+  std::vector<N64ProgramUse> uses;
+  int notes = 0;                      // note commands seen
+  int notesWithoutKey = 0;            // a note the decoder could not give a key (Pitch -1)
+  int usesDeduped = 0;                // repeated (soundfont, kind, operand, key) pairs
+  int channelInstrumentUses = 0;      // notes resolved through the 0xFF channel-instrument sentinel
+  int unresolvedOperands = 0;         // operands outside every range the ABI defines
+  std::vector<std::string> diagnostics;
+};
+
+// ONE articulation the builder produced, with the source identity and the measured transcode facts
+// (docs/167 §167.2.5, the `NdsTranscodedSample` shape the instrument pane already consumes).
+struct N64TranscodedSample {
+  int soundfont = 0;
+  int program = 0;                 // the source instrument operand
+  int key = -1;                    // the real note key the use carried
+  int keyLow = 0;                  // the source zone's key range (0..127 when not a key split)
+  int keyHigh = 127;
+  int modelProgram = 0;            // the articulation index this use became
+  int sourceCodec = 0;             // 0 ADPCM (SM64), -1 synthesised (no source bytes)
+  int sourceKind = 0;              // 0 sample, 1 drum, 2 key-split, 3 SFX-list sample, 4 synthetic wave
+  double sourceRateHz = 0.0;
+  std::uint32_t sourceBytes = 0;
+  std::size_t encodedBytes = 0;
+  std::uint32_t pcmSamples = 0;
+  bool looped = false;
+  std::uint32_t sourceLoopSample = 0;
+  int encodedRateHz = 44100;
+  int unityKey = 60;
+  int fineTuneCents = 0;
+  double snrDb = 0.0;              // the PSX encode round trip through `play::decodeSpuAdpcm`
+  std::string label;               // "bank 0 program 12" / "drum 3 (key 38)" for the instrument pane
+};
+
+// THE BUILD. `rows` is the instrument-pane row shape that exists in the tree today
+// (`codec::akao::SourceInstrument`; docs/167 §167.2.5 names a `SourceInstrumentRow` that the tree does
+// not define yet — the substitution is recorded in docs/167 and in this doc's final report).
+struct N64BankBuild {
+  play::AkaoBank bank;
+  std::vector<int> modelProgram;                  // parallel to the uses handed in; -1 = unresolved
+  std::vector<N64TranscodedSample> samples;       // parallel to the uses handed in
+  std::vector<codec::akao::SourceInstrument> rows;
+  int usesResolved = 0;
+  int usesUnresolved = 0;
+  int sampleInstruments = 0;
+  int drumInstruments = 0;
+  int keySplitInstruments = 0;
+  int sfxInstruments = 0;
+  int syntheticWaveInstruments = 0;
+  int loopedSamples = 0;
+  int exactGridSamples = 0;         // looped rows the exact-grid solver placed at the source rate
+  int loopExtendedSamples = 0;      // looped rows that needed body copies
+  int samplesTranscoded = 0;        // distinct encoded sample payloads
+  std::uint32_t sourceSampleBytes = 0;
+  std::uint32_t encodedSampleBytes = 0;
+  double worstSnrDb = 0.0;
+  int worstLoopCents = 0;
+  int envelopeRows = 0;
+  int envelopeSaturated = 0;        // a requested time slower than any PSX field can express
+  int envelopeHeld = 0;             // a terminal hang mapped to a sustain-at-level choice
+  bool fitsAram = true;
+  std::vector<std::string> diagnostics;
+  [[nodiscard]] bool ok() const noexcept { return usesUnresolved == 0; }
+};
+
+struct N64BankOptions {
+  // The SPU byte address the synthesised bank is uploaded to (the FF8/FF9/NDS importers' base,
+  // docs/167 §167.5.7).
+  std::uint32_t spuBase = 0x2000;
+  // The SPU ARAM window a per-song bank must fit: `encodedSampleBytes + spuBase <= aramBudget`.
+  std::uint32_t aramBudget = 512u * 1024u;
+  // Store every sample at the SPU's own 44100 Hz instead of at its source rate. Native-rate storage is
+  // the default (docs/167 §167.5.6(A): no resampling error, the rate is folded into tuning).
+  bool resampleTo44100 = false;
+  // Enforce the ARAM window: a song over the flat plan is retried at the downshift ladder (the exact-grid
+  // solver re-solves each looped row at the smaller target), and a song that still does not fit is
+  // REPORTED by name and `fitsAram` is false. Never truncates a bank.
+  bool fitAram = true;
+  int maxArticulations = 512;
+  std::uint32_t maxSampleBytes = 4u * 1024u * 1024u;
+  // The loop solver's yardstick (docs/167 §167.5.1: `play::measureLoopPeriodSource`).
+  double loopPeriodMinCorrelation = 0.5;
+  // The song's stable display name, so an over-budget or approximation report line can name the SONG
+  // rather than only the numbers (docs/167 §167.5.8 "over-budget songs REPORTED by name"). Empty is
+  // allowed; the line then says "this song".
+  std::string songLabel;
+  // The loop solver's copy bound (docs/167 §167.5.5: whole-body copies that put the loop on the PSX grid).
+  int maxLoopCopies = 8;
+};
+
+// ===================================================================================================
+// THE ENTRIES
+// ===================================================================================================
+
+// PARSE the two SM64 blobs. Total: every read is bounds-checked, every out-of-range field is a named
+// `Result` error (`BadSignature` for the ALSeqFile magic, `CorruptHeader` for an inconsistent offset/
+// count/size, `TooSmall` for a truncated header, `UnsupportedValue` for a book this builder cannot
+// decode), and a malformed record never half-parses. `ctl`/`tbl` are the two ROM slices of
+// `@sound ctl us` / `@sound tbl us` (docs/165 §2.2/§2.5 — the caller locates them; this module never
+// touches a file).
+[[nodiscard]] Result<Sm64BankSet> parseSm64Banks(std::span<const std::uint8_t> ctl,
+                                                std::span<const std::uint8_t> tbl);
+
+// The SoundfontSet wrapper of the above (docs/167 §167.2.5's entry shape).
+[[nodiscard]] Result<SoundfontSet> parseSm64BankSet(std::span<const std::uint8_t> ctl,
+                                                    std::span<const std::uint8_t> tbl);
+
+// COLLECT the program uses of one decoded sequence. `bankSet` is the sequence's bank list in JSON order
+// (the decomp `sound/sequences.json` entry for that sequence id; the engine indexes it REVERSED:
+// `chan_setbank n` selects `bankSet[count-1-n]` and the default is `bankSet[0]`, docs/165 §10.7). The
+// operand->bank resolution happens here so `N64ProgramUse::soundfont` is always a real bank id. `abi`
+// supplies the operand ranges (`MmlAbi::drumListOperand`, `firstSyntheticWave`, `lastSyntheticWave`,
+// `sfxListOperand`, `channelInstrumentSentinel`) — never a constant in this file.
+//
+// The walk consumes the N1 decoder's output as its contract says: an `MmlCommand` with kind
+// `Instrument`/`FontInstrument` carries the raw operand in `args[0]`; `Soundfont` carries the raw bank
+// operand in `args[0]`; a note command's key is `MmlCommand::key`. Everything else is ignored for bank
+// purposes. A note whose key is -1 is counted (`notesWithoutKey`) and not turned into a use.
+[[nodiscard]] N64ProgramUseList collectSm64ProgramUses(const MmlSequence& sequence, const MmlAbi& abi,
+                                                       std::span<const int> bankSet);
+
+// BUILD the PS1-ADPCM bank for exactly the uses the song needs (docs/167 §167.5). Every use gets one
+// articulation (uses that are byte-identical share one), so the model's `0xA1` program numbers address
+// the transcoded samples explicitly. A use that cannot be resolved is counted in `usesUnresolved`, named
+// in `diagnostics`, and left with `modelProgram == -1`; the caller decides whether a song can play
+// without it.
+//
+// An `OotSoundfont` set (and a `Sm64Ctl` set whose sample bytes are absent) is a named refusal until its
+// parser lands; the only source this increment implements is the SM64 `.ctl`/`.tbl` pair.
+[[nodiscard]] Result<N64BankBuild> buildN64Bank(const SoundfontSet& soundfonts,
+                                                std::span<const N64ProgramUse> uses,
+                                                const N64BankOptions& options = {});
+
+// The SM64 synthetic waves, exposed because the tests pin their shape without a full import
+// (docs/167 §167.5.1a: engine-generated waves are synthesised, not sampled). `wave` is the low id
+// (0x80 = sawtooth, 0x81 = triangle, 0x82 = sine, 0x83 = square; docs/165 §7.3, `data.c:340-379`), and
+// the returned one-cycle body is 168 samples at 44100 Hz (262.5 Hz, six PSX blocks) — the same
+// construction the NDS PSG round uses (docs/121 §3.8). Empty for an id the model does not know.
+[[nodiscard]] std::vector<std::int16_t> synthesiseSm64Wave(int wave);
+
+}  // namespace akseq::codec::n64

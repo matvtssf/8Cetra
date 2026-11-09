@@ -68,11 +68,38 @@ enum class MmlCommandKind : std::uint8_t {
   // ---- layer context ----
   Note,             // note command with an inline pitch (masked opcode)
   NoteNoDelay,      // note form that does not advance the clock
-  NoteVelocityGate, // note form with velocity+gate operands
+  NoteVelocityGate, // note form with velocity+gate operands but no own delay (OoT/SM64 `notevg`)
   ShortNote,        // short-note table form (OoT short mode / SM64 short forms)
   Legato, LegatoOff, Portamento, PortamentoOff, LayerEnvelope, LayerPan, LayerStereo,
   // ---- shared diagnostic ----
   Reserved,  // a byte the ABI documents as reserved/undefined; never executed
+
+  // ---- vocabulary appended while filling the per-ABI tables (docs/165 §6, docs/166 §5) ----
+  // Appended AFTER every pre-existing value so the committed numbering is unchanged; the walker and the
+  // import mapper (`n64_import.cpp`) switch on the same list. Each maps at least one documented command.
+  Nop,               // documented no-op (SM64 SEQ 0xD8/0xD9; OoT SEQ unk_EF reads and discards its operands)
+  TempoChange,       // signed tempo delta (SM64 SEQ addtempo, OoT SEQ tempochg)
+  And,               // TR &= immediate
+  Subtract,          // TR -= immediate
+  LargeNotesOn,      // CHAN: layer note commands use the large-note operand layout (SM64 C4, OoT noshort)
+  LargeNotesOff,     // CHAN: layer note commands use the short-note operand layout (SM64 C3, OoT short)
+  Hang,              // CHAN: freeze this channel's script forever (SM64 chan_hang)
+  Stereo,            // stereo/headset effect bits (SM64 chan setstereo..., OoT effects/stereo)
+  LoadPtr,           // TP = sequence offset (OoT ldptr)
+  PtrToDynamicTable, // DYNTBL = TP (OoT ptrtodyntbl)
+  DynamicTableLookup,// DYNTBL = (DYNTBL16[0])[DYNTBL8[TR]] (OoT dyntbllookup)
+  ValueFromTable,    // TR = DYNTBL8[TR] (OoT dyntblv)
+  SampleBook,        // samplebook mode (OoT samplebook)
+  LoadParams,        // load the 8 channel parameter bytes from a sequence offset (OoT ldparams)
+  Params,            // set the 8 channel parameters in one command (OoT params; 8 operand bytes)
+  VibratoReset,      // reset vibrato/filter/gain/sustain state (OoT vibreset)
+  IgnoreDrumPan,     // layer stops taking pan from the drum (OoT nodrumpan)
+  ShortVelocity,     // short-note velocity: immediate or from a 16-entry sequence table (0xC1 / 0xD0+i)
+  ShortGate,         // short-note gate: immediate or from a 16-entry sequence table (0xC9 / 0xE0+i)
+  ShortDuration,     // short-note default duration/play-percentage (0xC3)
+  MmUnmapped,        // documented MM-only command whose semantics are TODO in the decomp: width decoded,
+                     // never interpreted (docs/166 §6.2). Not an unknown byte: it IS in the table.
+  BranchIfRelative,  // conditional branch, target = after-instruction + signed operand (OoT rbltz/rbeqz)
 };
 
 // WHICH SCRIPT CONTEXT A COMMAND IS LEGAL IN. A bit mask because one decoded byte can be legal in more than
@@ -90,14 +117,17 @@ inline constexpr std::uint8_t kMmlSectionAll = kMmlSectionSequence | kMmlSection
 enum class MmlVarEncoding : std::uint8_t { None = 0, Sm64Var = 1, MidiVar = 2 };
 
 // NOTE-FAMILY OPERAND LAYOUT. The note commands carry gate/velocity/length operands in a per-form order; the
-// walker reads them through this enum so the table stays data:
+// walker reads them through this enum so the table stays data (the inline pitch is `opcode & inlineMask`):
 //   None            -> not a note row
-//   Sm64Notedvg     -> pitch (inline + transposition), delay, velocity, gate   (docs/165 §6.3)
-//   Sm64Notedv      -> pitch (inline), delay, velocity                         (docs/165 §6.3)
-//   Sm64Notevg      -> pitch (inline), velocity, gate                          (docs/165 §6.3)
-//   OotNotedv       -> pitch (inline), velocity, gate                          (docs/166 §5.3)
-//   OotNotevg       -> pitch (inline), gate? (see docs/166 §5.3's row)
-//   OotNotedvg      -> pitch (inline), delay, velocity, gate                   (docs/166 §5.3)
+//   Sm64Notedvg     -> pitch (inline), var delay, u8 velocity, u8 gate          (docs/165 §6.3)
+//   Sm64Notedv      -> pitch (inline), var delay, u8 velocity (gate 0 = full)   (docs/165 §6.3)
+//   Sm64Notevg      -> pitch (inline), u8 velocity, u8 gate, delay = last delay (docs/165 §6.3)
+//   OotNotedv       -> pitch (inline), var delay, u8 velocity (gate 0 = full)   (docs/166 §5.3)
+//   OotNotevg       -> pitch (inline), u8 velocity, u8 gate, delay = last delay (docs/166 §5.3)
+//   OotNotedvg      -> pitch (inline), var delay, u8 velocity, u8 gate          (docs/166 §5.3)
+// The SHORT-note forms are not rows: they reuse the same three base bytes and are selected by the channel's
+// `largeNotes` flag (SM64 starts in short mode and every corpus channel turns it on, docs/165 §4.7; OoT `short`
+// mode, docs/166 §4.5). The walker switches the operand layout on `LargeNotesOn`/`LargeNotesOff` state.
 enum class MmlNoteForm : std::uint8_t {
   None = 0,
   Sm64Notedvg,
@@ -108,14 +138,26 @@ enum class MmlNoteForm : std::uint8_t {
   OotNotedvg,
 };
 
-// ONE OPCODE'S DECODE RULE. `argBytes` is the fixed operand byte count after the opcode (-1 = read a `var`
-// using the ABI's own encoding); `inlineMask` non-zero means the LOW BITS of the opcode byte are an argument
-// (SM64's masked families `0x90+bits`, layer note forms `0x00+pitch`; OoT's `|loN` packing), and the walker
-// masks them off before selecting the row. `sections` is the legal-context bit mask. `mnemonic` is
-// diagnostic text only, spelled as the format doc spells it.
+// ONE OPCODE'S DECODE RULE. `argBytes` is the number of fixed operand bytes after the opcode byte:
+//    0     -> no operands
+//    > 0   -> that many operand bytes
+//    -1    -> exactly one `var` operand, read with the ABI's own encoding (`varEncoding`)
+//    -2    -> THE BYTE IS NOT A DOCUMENTED COMMAND IN ANY CONTEXT of this ABI: its operand width is
+//             unknown, so the walker must stop the script rather than guess (totality law, docs/167 §167.2.3
+//             item 7). This is the default so a hole in a table is a hole, never a silent zero-width command.
+// For NOTE ROWS (`noteForm != None`) the operand layout is the note form's, and `argBytes` is metadata only:
+// it counts the operand bytes that follow the inline pitch and a leading `var` (e.g. Sm64Notedvg -> 2).
+// `Portamento` is the one data-dependent row (u8 mode, u8 target, then `var`, or `u8` when mode bit 0x80 is
+// set, docs/165 §5.4 / docs/166 §5.3): the walker reads it specially.
+// `inlineMask` non-zero means the LOW BITS of the opcode byte are an argument (SM64's masked families
+// `0x90+bits`, layer note forms `0x00+pitch`; OoT's `|loN` packing): the walker masks them off (`opcode &
+// inlineMask`) before selecting the row. Such a row is replicated over every byte of its family, so the table
+// lookup stays a direct index — no resolver loop can drift from the table.
+// `sections` is the legal-context bit mask. `mnemonic` is diagnostic text only, spelled as the format doc
+// spells it (`seq_end`, `ldlayer`, `notedvg`, ...).
 struct MmlOpRule {
   MmlCommandKind kind = MmlCommandKind::Unknown;
-  std::int8_t argBytes = 0;
+  std::int8_t argBytes = -2;
   std::uint8_t inlineMask = 0;
   MmlNoteForm noteForm = MmlNoteForm::None;
   std::uint8_t sections = 0;
