@@ -77,31 +77,26 @@ def decode_brr_stream(brr_bytes: bytes) -> tuple[list[int], bool, int]:
                 if nybble >= 8:
                     nybble -= 16
 
+                # THE S-DSP'S OWN DECODE STEP (blargg/higan brr.cpp), 2026-11-09. The hardware works in a
+                # HALF-scale domain -- nibble `(n << shift) >> 1`, filters reading p1 and p2 >> 1 -- clamps
+                # the sum to 16 bits and only then doubles it in a 16-bit register, so a saturating block
+                # WRAPS. The old full-scale form clamped on the doubled scale (it could never wrap) and
+                # weighted filter 3's p1 by 14/64 where the hardware uses 13/64. FF5's resident SFX3 is a
+                # deliberately saturating sample: with the wrap it is the cartridge's bright buzz, without it
+                # a dull tone (measured against spcplay). C++ `brrDecodeStep` implements the same step.
                 if shift <= 12:
-                    sample = nybble << shift
+                    s = (nybble << shift) >> 1
                 else:
-                    sample = (nybble >> 1) << 12
-
-                # Standard SNES S-DSP IIR filter
-                if filter_mode == 0:
-                    val = sample
-                elif filter_mode == 1:
-                    val = sample + p1 + ((-p1) >> 4)
+                    s = -2048 if nybble < 0 else 0
+                h2 = p2 >> 1
+                if filter_mode == 1:
+                    s += (p1 >> 1) + ((-p1) >> 5)
                 elif filter_mode == 2:
-                    val = sample + (p1 << 1) + ((-((p1 << 1) + p1)) >> 5) - p2 + (p2 >> 4)
+                    s += p1 - h2 + (h2 >> 4) + ((p1 * -3) >> 6)
                 elif filter_mode == 3:
-                    val = (
-                        sample
-                        + (p1 << 1)
-                        + ((-((p1 << 1) + (p1 << 2) + (p1 << 3))) >> 6)
-                        - p2
-                        + (((p2 << 1) + p2) >> 4)
-                    )
-                else:
-                    val = sample
-
-                val = int(round(val))
-                val = max(-32768, min(32767, val))
+                    s += p1 - h2 + ((p1 * -13) >> 7) + ((h2 * 3) >> 4)
+                s = max(-32768, min(32767, s))
+                val = ((s << 1) + 0x8000) % 0x10000 - 0x8000  # the doubling, in a 16-bit register
                 p2 = p1
                 p1 = val
                 pcm.append(val)

@@ -120,6 +120,9 @@ void putRecord(std::vector<std::uint8_t>& image, std::size_t off, std::uint32_t 
 // main() for why it does not exit 3 (this test has no SKIP_RETURN_CODE, so exit 3 would be a FAILURE).
 
 // ---- synthetic BRR known-answer vector (from tools/snes_sample_extract.py) ----
+// REGENERATED 2026-11-09 from the Python reference after BOTH decoders moved to the S-DSP's own step
+// (half-scale filters, filter 3's 13/64, 16-bit clamp then doubling wrap; blargg/higan brr.cpp). The
+// digests below were regenerated the same way, by the Python extractor's own record walk.
 const std::uint8_t kBrrVector[45] = {
     0x20, 0x71, 0x47, 0x1D, 0x94, 0xEC, 0x89, 0x93, 0xC7, 0x54, 0x44, 0xBC,
     0xD8, 0xCF, 0xCB, 0x3C, 0xC5, 0xA6, 0x88, 0x68, 0x19, 0xA8, 0xE6, 0xCA,
@@ -128,13 +131,7 @@ const std::uint8_t kBrrVector[45] = {
 };
 // 80 samples, all four filters, shift 13 (invalid -> 9), loop and end flags on the last block.
 const std::int16_t kBrrVectorPcm[80] = {
-    28,   4,    16,   28,   4,     -12,   -28,   16,    -8,    -16,   -32,   -28,   -28,   12,
-    -16,  28,   154,  272,  95,    -39,   -133,  -381,  -486,  -488,  -586,  -710,  -570,  -663,
-    -750, -544, -702, -467, 1303,  872,   696,   -1284, -4637, -9685, -14628, -17270, -20232,
-    -23914, -28156, -30230, -31742, -31657, -29821, -28449, -26440, -23990, -21256, -18375,
-    -15457, -12603, -9900, -7403, -5140, -3141, -1422, 13,    1179,  2087,  2756,  3209,
-    11200, 6404, -2189, -18437, -13189, -77,   -73,   4027,  -4417, 8147,  -8747, -4105,
-    4343,  -12313, -3352, -11335,
+    28, 4, 16, 28, 4, -12, -28, 16, -8, -16, -32, -28, -28, 12, -16, 28, 154, 272, 94, -40, -134, -382, -488, -490, -588, -712, -572, -666, -754, -548, -706, -470, 1300, 870, 694, -1286, -4640, -9690, -14634, -17278, -20244, -23930, -28176, -30254, -31770, -31688, -29854, -28484, -26922, -25242, -23490, -21706, -19916, -18152, -16446, -14812, -13250, -11776, -10400, -9126, -7950, -6874, -5898, -5018, -4706, -8508, -12074, -15416, -14454, -13552, -12706, -11912, -15264, -14310, -17512, -16418, -15392, -18526, -17370, -20382,
 };
 
 // ---- FNV-1a 64 over the decoded int16 stream, little-endian, from the Python reference ----
@@ -145,25 +142,25 @@ struct Digest {
 };
 
 const Digest kFf4Digests[22] = {
-    {1, 10752u, 0xFC356E426AFDDA3Dull},  {2, 480u, 0x612063B2293DECA6ull},
-    {3, 1376u, 0xE5DA976A8F775A1Dull},   {4, 16016u, 0xD85B8EDEF8536D2Bull},
-    {5, 5120u, 0x047B468B54C8496Bull},   {6, 768u, 0xE0C7ACA60DACD03Dull},
-    {7, 688u, 0xFB7B9CC8CDBACFC4ull},    {8, 14016u, 0x4778BEDF5F995E5Dull},
-    {9, 2688u, 0x5ADF31EDFDA721E4ull},   {10, 16016u, 0xA564C84DA3881F26ull},
-    {11, 9536u, 0xE27439BFBD29609Dull},  {12, 7008u, 0x916F490173B33304ull},
-    {13, 2416u, 0x65AD40DB3FBC3702ull},  {14, 8512u, 0xD1627F14AC482DBDull},
-    {15, 8512u, 0xB645AEE27F6B0E9Cull},  {16, 8656u, 0x07FCB13014AF0CA4ull},
-    {17, 3504u, 0x693C0B3674BD8969ull},  {18, 4016u, 0xF07FB347943DB167ull},
-    {19, 2016u, 0x39D57E3CE791EA07ull},  {20, 3312u, 0x8BBD0DB871CA50ADull},
-    {21, 7008u, 0xF418F67BB4A0B8CAull},  {22, 2480u, 0x474E8E1B79FEC7B7ull},
+    {1, 10752u, 0x194FBAF5FBE1E2F2ull},  {2, 480u, 0xC01BA6882C07238Cull},
+    {3, 1376u, 0x437454AF121DB94Dull},   {4, 16016u, 0x739FFCCFF7F05E59ull},
+    {5, 5120u, 0x0911348ACC6C3C8Full},   {6, 768u, 0xBF7595ABF1C4B773ull},
+    {7, 688u, 0x3ECE4952C2D84A6Bull},    {8, 14016u, 0xD21EB7DC4CE75830ull},
+    {9, 2688u, 0x1D83F48FA127D10Cull},   {10, 16016u, 0x257FF22755D98D23ull},
+    {11, 9536u, 0x6E10CE80B2DB0CABull},  {12, 7008u, 0x5866417E8BFC2792ull},
+    {13, 2416u, 0xF7A9D94A6FDD481Dull},  {14, 8512u, 0xCFF7D23DCC5E0D58ull},
+    {15, 8512u, 0x7A09C24DBD66C6EFull},  {16, 8656u, 0xF29A89F97983AA5Aull},
+    {17, 3504u, 0xA96F3CE8F2DEFD45ull},  {18, 4016u, 0xA08E4E6D4D207FF7ull},
+    {19, 2016u, 0x6BAE6C7A95473E1Full},  {20, 3312u, 0x60E620B040890EA8ull},
+    {21, 7008u, 0x151EDBDC488B522Dull},  {22, 2480u, 0xC09CBF9C03CFC22Cull},
 };
 
 // The seven resident boot samples, ROM 0x021878 with ARAM base 0xCA70.
 const Digest kResidentDigests[7] = {
-    {100, 64u, 0x8868433CFA2FEDFAull}, {101, 64u, 0xC5363D11B62EBDCFull},
-    {102, 16u, 0xCC3173F70F0FC08Full}, {103, 48u, 0x4C07489793E4C23Eull},
-    {104, 48u, 0x1B1071876BCB86C9ull}, {105, 16u, 0xD4488584BA61EB82ull},
-    {106, 64u, 0xDFF235A2B53A9D2Eull},
+    {100, 64u, 0xE739CF29F36FFF08ull}, {101, 64u, 0xE5DFA7171695212Aull},
+    {102, 16u, 0x669BFAABED9245D2ull}, {103, 48u, 0x0A3C48C278B5EF08ull},
+    {104, 48u, 0xBBF11D5DD562A6D6ull}, {105, 16u, 0xD4488584BA61EB82ull},
+    {106, 64u, 0xACF1472D73DAAD40ull},
 };
 
 std::uint64_t fnv1a(const std::vector<std::int16_t>& pcm) {

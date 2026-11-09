@@ -311,7 +311,16 @@ int wavMode(const std::string& game, const fs::path& spcPath, int track, const f
       const std::vector<std::uint8_t>& image = pass == 0 ? *synth : bytes;
       const std::span<const std::uint8_t> romSpan =
           pass == 0 ? std::span<const std::uint8_t>(rom) : std::span<const std::uint8_t>();
-      auto bank = akseq::play::akaoSnesBankForImport("ff5", romSpan, image, title.c_str(), nullptr);
+      std::string bankDetail;
+      auto bank = akseq::play::akaoSnesBankForImport("ff5", romSpan, image, title.c_str(), &bankDetail);
+      if (pass == 0) {
+        std::string sd;
+        auto sb = akseq::play::buildSnesSpcSlotBankForImport(image, &sd);
+        const std::string slotText = sb ? std::to_string(sb->articulations.size()) : sd;
+        std::printf("rom pass: image %zu bytes; slot bank %s; prog2 -> art %zu; synth DIR[2] %02X%02X\n",
+                    image.size(), slotText.c_str(), bank ? bank->articulationForProgram(2) : std::size_t{0},
+                    image[0x100 + 0x1B09], image[0x100 + 0x1B08]);
+      }
       if (bank == nullptr || bank->empty()) bank = akseq::play::buildSnesSpcSlotBankForImport(image, nullptr);
       auto decoded = snes::decodeFf5SpcSong(image);
       if (!decoded.ok() || bank == nullptr) return 4;
@@ -371,6 +380,19 @@ int inspectMode(const std::string& game, const fs::path& spcPath) {
     if (a == 2) {
       std::printf("    art2 pcm:");
       for (const auto v : pcm) std::printf(" %d", v);
+      std::printf("\n");
+      // THE SAME ROW DECODED TWICE IN A ROW: the second pass starts with the first pass's tail as
+      // predictor history, which is what the voice carries after a loop wrap.
+      std::vector<std::uint8_t> twice(bank->samples.begin() + static_cast<std::ptrdiff_t>(at),
+                                      bank->samples.begin() + static_cast<std::ptrdiff_t>(end));
+      twice.insert(twice.end(), bank->samples.begin() + static_cast<std::ptrdiff_t>(at),
+                   bank->samples.begin() + static_cast<std::ptrdiff_t>(end));
+      const auto both = akseq::play::decodeSpuAdpcm(twice);
+      std::printf("    art2 pass2:");
+      for (std::size_t i = pcm.size(); i < both.size(); ++i) std::printf(" %d", both[i]);
+      std::printf("\n    art2 headers:");
+      for (std::uint32_t b = at; b < end; b += 16)
+        std::printf(" %02X/%02X", bank->samples[b], bank->samples[b + 1]);
       std::printf("\n");
     }
   }
@@ -474,7 +496,14 @@ int sfx3Mode(const fs::path& spcPath, const fs::path& outDir) {
     seq.tracks[0].events.push_back(e);
   };
   add(0xA1, "ProgramChange", 0, -1, 0, 2);
+  seq.tracks[0].events.back().category = akseq::codec::akao::Category::Control;
   add(0x98, "Note", 0, 41, 600);
+  seq.tracks[0].events.back().category = akseq::codec::akao::Category::Note;
+  seq.tracks[0].events.back().deltaTime = 600;
+  add(0xA0, "End", 600);
+  seq.tracks[0].events.back().category = akseq::codec::akao::Category::End;
+  seq.tracks[0].endTick = 600;
+  seq.tracks[0].reachedEnd = true;
   akseq::play::PlayerOptions options;
   options.sampleRate = 44100;
   options.loop = false;
@@ -485,13 +514,26 @@ int sfx3Mode(const fs::path& spcPath, const fs::path& outDir) {
   std::vector<std::int16_t> pcm(44100 / 2);
   player.render(pcm.data(), pcm.size() / 2);
   writeWav(outDir / "sfx3_one_note.wav", pcm, 44100);
-  for (std::size_t i = 0; i < pcm.size() / 2; i += 441) {
+  for (std::size_t i = 0; i < pcm.size() / 2 && i < 44100 / 20; i += 49) {
     std::printf("sfx3 %4.1f ms %6d\n", static_cast<double>(i) / 44.1, pcm[i]);
   }
   return 0;
 }
 
+// `brr <file> <offset> <length>`: decodeBrr over raw bytes, every sample printed (cross-check aid).
+int brrMode(const fs::path& file, std::size_t offset, std::size_t length) {
+  const auto bytes = readAll(file);
+  if (offset + length > bytes.size()) return 30;
+  const auto decoded = akseq::play::decodeBrr(std::span<const std::uint8_t>(bytes.data() + offset, length));
+  for (const auto v : decoded.pcm) std::printf("%d\n", v);
+  return 0;
+}
+
 int main(int argc, char** argv) {
+  if (argc >= 5 && std::string(argv[1]) == "brr") {
+    return brrMode(argv[2], static_cast<std::size_t>(std::strtoul(argv[3], nullptr, 0)),
+                   static_cast<std::size_t>(std::strtoul(argv[4], nullptr, 0)));
+  }
   if (argc >= 3 && std::string(argv[1]) == "sfx3") {
     return sfx3Mode(argv[2], argc >= 4 ? argv[3] : ".");
   }

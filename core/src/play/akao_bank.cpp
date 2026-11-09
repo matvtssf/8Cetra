@@ -493,6 +493,43 @@ constexpr std::size_t kBrrSamplesPerBlock = 16;
   }
 }
 
+// THE S-DSP'S OWN DECODE STEP, EXACTLY (2026-11-09) -- blargg's/higan's `brr.cpp`, the reference every
+// accurate SNES core uses. The hardware works in a HALF-scale domain: the nibble is `(n << shift) >> 1`,
+// the filters read `p1` (the previous output, full scale) and `p2 >> 1`, the sum is clamped to 16 bits,
+// and only THEN doubled -- in a 16-bit register, so a sum past +/-0x3FFF WRAPS. `brrPredict` above is the
+// full-scale approximation this file used to decode with: identical for ordinary samples, but it clamped on
+// the doubled scale, so a block that saturates could never wrap, and its filter 3 weights `p1` by 14/64
+// where the hardware's is 13/64 (115/64 overall). FF5's resident SFX3 is a deliberately saturating BRR: on
+// the cartridge its flat run wraps and re-saturates every few samples (the bright 4-4.5 kHz buzz in The
+// Battle's intro), and with the clamp it was a clean flat -- a dull tone at the right pitch.
+[[nodiscard]] inline std::int32_t brrDecodeStep(std::int32_t nibble, int shift, int filter, std::int32_t p1,
+                                                std::int32_t p2Full) noexcept {
+  std::int32_t s = shift <= 12 ? ((nibble * (1 << shift)) >> 1) : (nibble < 0 ? -2048 : 0);
+  const std::int32_t p2 = p2Full >> 1;
+  switch (filter) {
+    case 1:
+      s += p1 >> 1;
+      s += (-p1) >> 5;
+      break;
+    case 2:
+      s += p1;
+      s -= p2;
+      s += p2 >> 4;
+      s += (p1 * -3) >> 6;
+      break;
+    case 3:
+      s += p1;
+      s -= p2;
+      s += (p1 * -13) >> 7;
+      s += (p2 * 3) >> 4;
+      break;
+    default:
+      break;
+  }
+  s = clamp16i(s);
+  return static_cast<std::int16_t>(static_cast<std::uint16_t>(static_cast<std::uint32_t>(s) << 1));
+}
+
 // The nibble nearest `residual` at this range's step, ties away from zero, clamped into the four-bit
 // two's-complement range [-8, 7]. Same rule as `quantizeNibble` for the PSX encoder, and the clamp is why
 // the encoder searches the range at all: too coarse a step saturates, too fine a step cannot reach.
@@ -530,12 +567,9 @@ BrrStream decodeBrr(std::span<const std::uint8_t> brr) noexcept {
         int nibble = half == 0 ? (packed >> 4) : (packed & 0x0F);
         if (nibble >= 8) nibble -= 16;
 
-        // Shift 13..15 behave as 9 on hardware; the Python reference expresses that as
-        // `(nibble >> 1) << 12`, which is the same substitution written in the sample domain.
-        const std::int32_t sample = shift <= 12 ? (nibble << shift) : ((nibble >> 1) << 12);
-
-        // THE PREDICTOR IS SHARED WITH THE ENCODER (see `brrPredict`): one expression, two users.
-        const std::int32_t value = clamp16i(sample + brrPredict(p1, p2, filter));
+        // THE HARDWARE'S OWN STEP (`brrDecodeStep`): half-scale filters, 16-bit clamp, doubling wrap. The
+        // encoder below measures its error against the same function, so the two cannot disagree.
+        const std::int32_t value = brrDecodeStep(nibble, shift, filter, p1, p2);
 
         p2 = p1;
         p1 = value;
@@ -621,7 +655,9 @@ BrrEncodeResult encodeBrr(std::span<const std::int16_t> pcm, std::int64_t loopSt
         for (std::size_t i = 0; i < kBrrSamplesPerBlock; ++i) {
           const std::int32_t prediction = brrPredict(o, oo, filter);
           const std::int32_t n = quantizeBrrNibble(target[i] - prediction, step);
-          const std::int32_t decoded = clamp16i(prediction + n * step);
+          // THE ERROR IS MEASURED ON THE HARDWARE'S DECODE (`brrDecodeStep`), so a candidate that would
+          // wrap on the S-DSP scores as the wrap it is rather than as the clamp it is not.
+          const std::int32_t decoded = brrDecodeStep(n, shift, filter, o, oo);
           const double diff = static_cast<double>(decoded - target[i]);
           error += diff * diff;
           nibbles[i] = n;
@@ -759,7 +795,17 @@ AdpcmStream encodeSpuAdpcm(std::span<const std::int16_t> pcm, std::int64_t loopS
     // decoder's own recursion - each sample predicted from the DECODED previous samples, and those
     // samples clamped to 16 bits - which is why the winning pair is the pair the hardware will
     // actually reproduce, not the pair that looks best against the original waveform.
-    for (int filter = 0; filter <= 4; ++filter) {
+    // A LOOP THAT RESTARTS AT BLOCK 0 MUST NOT DEPEND ON PREDICTOR HISTORY (2026-11-09). The block is
+    // played twice with two different histories: zero at key-on, and the END block's last two samples
+    // after every wrap. Any filter other than 0 is optimized for the first and is wrong for the second.
+    // MEASURED on FF5's resident SFX3 (The Battle's intro): the search chose filter 4 for block 0, the
+    // first pass decoded the source exactly, and every later pass started from the -32000 tail and swung
+    // to +14000 where the source holds 14 zeros -- the "wrong tone" (a smooth near-sine where the
+    // cartridge plays an edge-rich buzz). The cartridge's own BRR uses filter 0 on that block for the
+    // same reason. A loop that starts later keeps the full search: its first-play history is the
+    // previous block's tail, which a seamless loop matches.
+    const bool historyFreeBlock = loopBlock == 0 && b == 0;
+    for (int filter = 0; filter <= (historyFreeBlock ? 0 : 4); ++filter) {
       const chip::spu::FilterCoefficients coefficients =
           chip::spu::filterCoefficients(static_cast<std::uint8_t>(filter));
       for (int shift = 0; shift <= 12; ++shift) {
@@ -2693,8 +2739,24 @@ const std::array<std::uint8_t, 8> ff5DefaultEnvelope =
       continue;
     }
 
-    const std::span<const std::uint8_t> brrSpan(rom.data() + s.romAddress, s.lengthBytes);
-    const BrrStream brr = decodeBrr(brrSpan);
+    // ---- THE RESIDENT KIT IS DECODED AS THE DRIVER UPLOADS IT (2026-11-09) ---------------------------
+    //
+    // The driver prepends a silent 9-byte block (header `$02`) to every record it uploads -- the "+9"
+    // documented below -- and the resident kit (rows every snapshot loads) loops from that block: DIR
+    // `loop == start`, repeat bit on the record's END block. The library records those rows as `hasLoop 0`,
+    // offset 0, so the ROM route built SFX1-3 as three-block ONE-SHOTS: The Battle's intro clicked on the ROM
+    // route while the `.spc` route (whose slot bank reads the snapshot's real four-block, looping sample)
+    // sustained -- the user's "previewing the ROM version, SFX3 goes back to not looping". Rebuilding the
+    // uploaded form here makes the two routes decode identical bytes (byte-equal to `107 The Battle.spc`'s
+    // ARAM $4848..$486B).
+    const std::uint8_t lastRecordHeader = rom[s.romAddress + s.lengthBytes - 9u];
+    const bool residentLoopsFromStart = s.hasLoop == 0 && s.loopOffset == 0 && s.usedBySongs >= 67u &&
+                                        (lastRecordHeader & 2u) != 0u;
+    std::vector<std::uint8_t> uploaded;
+    if (residentLoopsFromStart) uploaded.assign({0x02u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u});
+    uploaded.insert(uploaded.end(), rom.begin() + static_cast<std::ptrdiff_t>(s.romAddress),
+                    rom.begin() + static_cast<std::ptrdiff_t>(s.romAddress + s.lengthBytes));
+    const BrrStream brr = decodeBrr(uploaded);
     if (brr.pcm.size() < 32u) {
       ++excludedTooShort;
       continue;
@@ -2710,9 +2772,11 @@ const std::array<std::uint8_t, 8> ff5DefaultEnvelope =
     // length EXACTLY -- 1125/1125, 4500/4500, 2700/2700, 3033/3033 -- which is the driver's convention for a
     // ONE-SHOT: point the loop at the end. The library's `hasLoop == 0` for those rows is therefore right, and
     // a per-song `isLooped` would have turned four one-shots into whole-sample loops.
-    const bool isLooped = (s.hasLoop != 0);
+    const bool isLooped = (s.hasLoop != 0) || residentLoopsFromStart;
     std::size_t sourceLoop = source.size();
-    if (isLooped) {
+    if (residentLoopsFromStart) {
+      sourceLoop = 0;  // the whole uploaded sample, silent block included, is the loop
+    } else if (isLooped) {
       // ---- DEFECT 2 IS CLOSED: THE PER-SONG LOOP THEORY IS NOT NEEDED, AND HERE IS THE EVIDENCE -------
       //
       // The objective states it as fact -- "the loop offset is a per-song, per-slot property held in that
@@ -3011,6 +3075,52 @@ const std::array<std::uint8_t, 8> ff5DefaultEnvelope =
         }
         break;
       }
+    }
+  }
+
+  // ---- THE RESIDENT KIT (DIR SLOTS 0..7) COMES FROM THE SNAPSHOT, NOT THE LIBRARY (2026-11-09) ----------
+  //
+  // The library's rows are the cartridge's RECORDS, and the driver does not upload a record as stored: it
+  // prepends a silent 9-byte block (header `$02`, the loop-start marker) to every sample -- which is why
+  // every library length is exactly 9 bytes shorter than the same sample in a snapshot's ARAM. For a song
+  // sample that only shifts the attack by 16 frames. For the RESIDENT kit it changes the instrument: those
+  // slots loop from their start (DIR `loop == start` plus the END block's repeat bit), so the hardware's
+  // loop period INCLUDES the silent block. MEASURED on The Battle's intro (SFX3, slot 2): the library row
+  // is a 3-block one-shot (`hasLoop 0`) and the ROM route played clicks with gaps, while the `.spc` route's
+  // slot-bank row (4 blocks, looping) matches the cartridge's spectrum -- the user's "after previewing the
+  // ROM version SFX3 goes back to not looping". So the ROM route takes its resident rows from the very
+  // snapshot it synthesised (`spcForMap`), through the same slot-bank builder the `.spc` route uses: both
+  // routes then play the hardware's own resident samples, byte for byte.
+  if (!spcForMap.empty()) {
+    std::string slotDetail;
+    const std::shared_ptr<const AkaoBank> slotBank = buildSnesSpcSlotBankForImport(spcForMap, &slotDetail);
+    if (slotBank != nullptr && !slotBank->empty()) {
+      for (std::size_t slot = 0; slot < 8u && slot < slotBank->programMap.size(); ++slot) {
+        const std::int32_t from = slotBank->programMap[slot];
+        if (from < 0 || static_cast<std::size_t>(from) >= slotBank->articulations.size()) continue;
+        const AkaoArticulation& src = slotBank->articulations[static_cast<std::size_t>(from)];
+        // The row's bytes run from its start to the next row's start (the slot bank lays rows out contiguously).
+        std::uint32_t endAbs = slotBank->spuDest + static_cast<std::uint32_t>(slotBank->samples.size());
+        for (const AkaoArticulation& other : slotBank->articulations) {
+          if (other.spuStart > src.spuStart && other.spuStart < endAbs) endAbs = other.spuStart;
+        }
+        const std::uint32_t begin = src.spuStart - slotBank->spuDest;
+        const std::uint32_t end = endAbs - slotBank->spuDest;
+        if (end <= begin || end > slotBank->samples.size()) continue;
+        AkaoArticulation row = src;
+        row.spuStart = bank.spuDest + static_cast<std::uint32_t>(bank.samples.size());
+        row.spuLoop = row.spuStart + (src.spuLoop >= src.spuStart ? src.spuLoop - src.spuStart : 0u);
+        bank.samples.insert(bank.samples.end(), slotBank->samples.begin() + static_cast<std::ptrdiff_t>(begin),
+                            slotBank->samples.begin() + static_cast<std::ptrdiff_t>(end));
+        bank.articulations.push_back(row);
+        const std::string residentName = slotBank->nameForArticulation(static_cast<std::size_t>(from));
+        bank.articulationNames.push_back(residentName.empty() ? ("sfx" + std::to_string(slot + 1))
+                                                               : residentName);
+        if (slot < bank.programMap.size()) {
+          bank.programMap[slot] = static_cast<std::int32_t>(bank.articulations.size() - 1u);
+        }
+      }
+      bank.sampleSize = static_cast<std::uint32_t>(bank.samples.size());
     }
   }
 
