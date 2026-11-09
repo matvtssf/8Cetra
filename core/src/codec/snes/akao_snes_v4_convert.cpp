@@ -2510,7 +2510,14 @@ std::size_t adsrSlotEvents = 0;
           // `SnesEchoState::volume` be the SONG's own EVOL rather than the corpus default (see the echo block
           // at the end). FF6/CT do not read this variable, so their output is unchanged.
           if (variant == Ff6Variant::BsGame) bsGameLastEchoVolume = static_cast<int>(a & 0x7F);
-          const unsigned depth = static_cast<unsigned>(a) * chip::kPsxReverbDepthFullWet / 127u;
+          // FF6'S DRIVER WRITES EVOL = OPERAND >> 1 (2026-11-09), the same law FF5's `$F5` has. MEASURED:
+          // every FF6 snapshot checked runs EVOL 25 while its `$F2` operand is 50 (108 Kefka, 203 Techno de
+          // Chocobo, 217 Mog, 314c Dancing Mad) -- the 1:1 mapping doubled the echo. SCOPED TO FF6: Chrono
+          // Trigger and Radical Dreamers show no doubled cue in the same census, and their
+          // cartridge/snapshot parity is pinned byte-identical, so their mapping is left as it was.
+          const unsigned evol =
+              variant == Ff6Variant::FinalFantasy6 ? (static_cast<unsigned>(a) >> 1u) : static_cast<unsigned>(a);
+          const unsigned depth = evol * chip::kPsxReverbDepthFullWet / 127u;
           build.pushRaw(0xEA, Category::Control, "ReverbDepth",
                         {static_cast<std::uint8_t>(depth & 0xFF),
                          static_cast<std::uint8_t>((depth >> 8) & 0xFF)});

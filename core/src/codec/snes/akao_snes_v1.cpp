@@ -1174,7 +1174,11 @@ void SongDecoder::convertCommand(TrackWalk& walk, std::uint8_t opcode,
       // `deriveReverbFromEcho` off, described a preset the header was not carrying. `psxReverbFromEchoDelay` still
       // returns both because the reporting mode prints them as one table; the converter uses only what
       // each site owns.
-      const PsxReverbChoice echo = psxReverbFromEchoDelay(args[0], 0.0);
+      // FF4'S DRIVER WRITES EVOL = OPERAND >> 1 (2026-11-09). MEASURED: every FF4 snapshot checked runs
+      // EVOL 35 while its `$D4` operand is 70 (01 The Prelude, 04 Theme of Love, 13 Fight 2) -- the same
+      // halving FF5's `$F5` and FF6's `$F2` have. Mapping the operand 1:1 doubled the echo (the user's
+      // "far too much reverb").
+      const PsxReverbChoice echo = psxReverbFromEchoDelay(static_cast<std::uint8_t>(args[0] >> 1), 0.0);
       const std::array<std::uint8_t, 2> raw{static_cast<std::uint8_t>(echo.depth & 0xFFu),
                                             static_cast<std::uint8_t>(echo.depth >> 8)};
       pushFf7(walk, 0xEA, Category::Control, "ReverbDepth", tick, raw);

@@ -2040,7 +2040,9 @@ void TrackEncoder::encode(const akao::Track& track) {
             static_cast<double>(depth) * 127.0 / static_cast<double>(chip::kPsxReverbDepthFullWet);
         const int volume = std::clamp(static_cast<int>(std::lround(scaled)), 0, 127);
         advanceTo(event.tick);
-        emitCommand(0xD4, static_cast<std::uint8_t>(volume), 0, 0, 1);
+        // THE DRIVER HALVES THE OPERAND (EVOL = operand >> 1, 2026-11-09 -- measured: D4 70 runs EVOL 35, as the
+        // note above already recorded), and the importer now reads it that way, so the operand is 2 x EVOL.
+        emitCommand(0xD4, static_cast<std::uint8_t>(volume * 2), 0, 0, 1);
         ++index;
         break;
       }

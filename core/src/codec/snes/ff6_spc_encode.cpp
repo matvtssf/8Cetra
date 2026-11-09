@@ -2171,7 +2171,11 @@ TrackEncoding encodeTrack(const Track& track, int trackIndex, const SpcExportOpt
         const long scaled = std::lround(static_cast<double>(depth) * 127.0 /
                                         static_cast<double>(chip::kPsxReverbDepthFullWet));
         const unsigned volume = static_cast<unsigned>(std::clamp(scaled, 0L, 127L));
-        emit({0xF2, static_cast<std::uint8_t>(volume)});
+        // FF6'S DRIVER HALVES THE OPERAND (EVOL = operand >> 1, 2026-11-09, measured: `$F2` 50 runs EVOL 25), and
+        // the importer now reads FF6's that way, so FF6's exported operand is 2 x EVOL. Chrono Trigger and Radical
+        // Dreamers keep the 1:1 reading on both sides (the same census found no halving there).
+        const unsigned operand = variant == Ff6Variant::FinalFantasy6 ? volume * 2u : volume;
+        emit({0xF2, static_cast<std::uint8_t>(std::min(operand, 255u))});
         break;
       }
       case 0xEB:

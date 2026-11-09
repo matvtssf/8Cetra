@@ -732,7 +732,10 @@ struct Ff5Encoder {
     int best = 0;
     int bestError = std::numeric_limits<int>::max();
     for (int operand = 0; operand <= 255; ++operand) {
-      const int forward = (operand * 10240) / 127;
+      // THE DECODER NOW HALVES THE OPERAND (2026-11-09: EVOL = operand >> 1, measured on every snapshot
+      // against the song's own `$F5`, and what docs/44 5.2 / docs/77 1 always said), so the search inverts
+      // that forward law and the exported operand re-imports to the model's depth.
+      const int forward = ((operand >> 1) * 10240) / 127;
       const int error = std::abs(forward - depth);
       if (error < bestError) {
         bestError = error;

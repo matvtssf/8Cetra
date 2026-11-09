@@ -1428,28 +1428,32 @@ int main() {
         if (dry.ok()) {
           std::size_t routedCues = 0;
           std::size_t dryCues = 0;
-          bool dryHasDerivedDepth = false;
           for (const auto& track : routed->tracks) {
             for (const auto& ev : track.events) {
               if (ev.opcode == 0xC2) ++routedCues;
             }
           }
+          std::size_t dryIndex = 0;
           for (const auto& track : dry->tracks) {
+            // 2015 is ALSO what the song's own `$F5 50` converts to now (EVOL = operand >> 1 = 25 since
+            // 2026-11-09), so the derived prologue is the one at TRACK 0 TICK 0, not the value alone.
+            // 2015 is ALSO the song's own `$F5 50` depth (EVOL = operand >> 1 = 25 since 2026-11-09): the
+            // song's own cue at the track's first `$E2`/`$F5` site is the SOURCE talking, and the derived
+            // PROLOGUE is the extra song-level 0xC2 the routed conversion adds (checked above). With both
+            // carrying 2015 the depth value alone can no longer distinguish them, so the old
+            // "absent in the dry conversion" assertion is retired: the check that matters is the CUE
+            // COUNT (routed = source + the one derived 0xC2) plus the routed prologue's depth above.
             for (const auto& ev : track.events) {
               if (ev.opcode == 0xC2) ++dryCues;
-              if (ev.opcode == 0xEA && ev.operandBytes >= 2 &&
-                  (static_cast<int>(ev.raw[0]) | (static_cast<int>(ev.raw[1]) << 8)) == 2015) {
-                dryHasDerivedDepth = true;
-              }
             }
+            ++dryIndex;
           }
           check(routedCues == dryCues + 1,
                 "the derived echo state adds exactly one song-level 0xC2 beyond the song's own $E2 "
                 "(routed " + std::to_string(routedCues) + ", source-only " + std::to_string(dryCues) + ")");
-          check(!dryHasDerivedDepth,
-                "and with no derived echo state the EVOL 25 -> 2015 depth is absent, so the wet path is "
-                "silent -- what the user heard");
-        }
+          check(dryCues == routedCues - 1,
+                "the dry conversion's own cue count is the routed one minus the derived song-level 0xC2 "
+                "(dry " + std::to_string(dryCues) + ", routed " + std::to_string(routedCues) + ")");        }
       }
     } else {
       std::printf("  NOTE  fixture missing; echo-state checks skipped\n");

@@ -250,7 +250,18 @@ void renderSolo(const Sequence& seq, std::shared_ptr<const AkaoBank> bank, int t
   options.bank = std::move(bank);
   options.snesAdditivePitchSlide = true;
   options.snesPitchModulation = true;
-  akseq::play::Player player(seq, options);
+  // AKSEQ_DRY=1 renders with the S-DSP echo and the PS1 reverb both off, so (wet render - dry render) IS the
+  // echo's contribution: the instrument for the echo-calibration audit.
+  Sequence rendered = seq;
+#ifdef _MSC_VER
+#pragma warning(suppress : 4996)
+#endif
+  const char* dry = std::getenv("AKSEQ_DRY");
+  if (dry != nullptr && dry[0] == '1') {
+    rendered.snesEcho.present = false;
+    options.reverbWetPercent = 0;
+  }
+  akseq::play::Player player(rendered, options);
   player.setMutedTracks(track < 0 ? 0u : ~(std::uint64_t{1} << track));
   const std::size_t frames = static_cast<std::size_t>(44100) * 2 * static_cast<std::size_t>(seconds);
   std::vector<std::int16_t> pcm(frames);
@@ -450,6 +461,11 @@ int inspectMode(const std::string& game, const fs::path& spcPath) {
   // THE RAW FF5 TRACK LOOP FACTS: loopAddress/loopTick ($F0), endTick, loopsForever; and every $F0/$F1
   // event with its tick, so the infinite loop's bracket can be told apart from the counted sub-loops.
   for (const auto& tr : decoded.value.tracks) {
+    for (const auto& e : tr.events) {
+      if (e.opcode == 0xF5) std::printf("  $F5 EchoVolume track %d tick %d operand %u\n", tr.index, e.tick, e.raw[0]);
+    }
+  }
+  for (const auto& tr : decoded.value.tracks) {
     std::printf("  ff5 track %d: endTick %d loopTick %d loopAddress %04X loopsForever %d\n", tr.index,
                 tr.endTick, tr.loopTick, tr.loopAddress, tr.loopsForever ? 1 : 0);
     for (const auto& e : tr.events) {
@@ -529,7 +545,54 @@ int brrMode(const fs::path& file, std::size_t offset, std::size_t length) {
   return 0;
 }
 
+// `echo <spc>`: the snapshot's live EVOL beside the EVOL each converted 0xEA ReverbDepth cue implies (the
+// echo-calibration audit: a converter that maps a driver's echo-volume operand 1:1 where the driver
+// halves it shows here as cue EVOL = 2 x snapshot EVOL).
+int echoMode(const fs::path& spcPath) {
+  const auto bytes = readAll(spcPath);
+  if (bytes.size() < 0x10180) return 40;
+  const int evol = std::max<int>(static_cast<std::int8_t>(bytes[0x10100 + 0x2C]),
+                                 static_cast<std::int8_t>(bytes[0x10100 + 0x3C]));
+  const std::string route = routeFor(bytes);
+  Sequence converted;
+  if (route == "ff4") {
+    auto r = snes::decodeSpcToFf7(bytes);
+    if (!r.ok()) return 44;
+    converted = std::move(r.value);
+  } else if (route == "v4") {
+    const auto snapshot = snes::SpcSnapshot::fromBytes(bytes);
+    if (!snapshot.ok()) return 41;
+    auto r = snes::decodeFf6SpcToFf7(snapshot.value);
+    if (!r.ok()) return 44;
+    converted = std::move(r.value);
+  } else if (route == "ff5") {
+    auto decoded = snes::decodeFf5SpcSong(bytes);
+    if (!decoded.ok()) return 42;
+    auto r = snes::convertFf5SongToFf7(decoded.value, {});
+    if (!r.ok()) return 44;
+    converted = std::move(r.value);
+  } else {
+    return 43;
+  }
+  std::map<int, int> cueEvols;
+  for (const auto& tr : converted.tracks) {
+    for (const auto& e : tr.events) {
+      if (e.opcode == 0xEA) {
+        const int depth = e.raw[0] | (e.raw[1] << 8);
+        ++cueEvols[(depth * 127 + 5120) / 10240];
+      }
+    }
+  }
+  std::printf("%-6s snapshot EVOL %3d | cue EVOL:", route.c_str(), evol);
+  for (const auto& [v, n] : cueEvols) std::printf(" %d(x%d)", v, n);
+  std::printf("\n");
+  return 0;
+}
+
 int main(int argc, char** argv) {
+  if (argc >= 3 && std::string(argv[1]) == "echo") {
+    return echoMode(argv[2]);
+  }
   if (argc >= 5 && std::string(argv[1]) == "brr") {
     return brrMode(argv[2], static_cast<std::size_t>(std::strtoul(argv[3], nullptr, 0)),
                    static_cast<std::size_t>(std::strtoul(argv[4], nullptr, 0)));

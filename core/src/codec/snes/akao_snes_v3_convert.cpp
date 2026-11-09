@@ -1562,7 +1562,13 @@ void emitFf5Command(Build& build, const Ff5Event& ev,
         tally.bump("$F5 echo volume is a NO-OP in the SD2 driver; no reverb cue emitted");
         break;
       }
-      const unsigned depth = static_cast<unsigned>(a) * chip::kPsxReverbDepthFullWet / 127u;
+      // THE DRIVER WRITES EVOL = OPERAND >> 1 (2026-11-09). MEASURED over the corpus: every snapshot's live
+      // EVOL ($2C/$3C) is exactly half the song's `$F5` operand -- 107 The Battle 50 -> 25, 101 Ahead on our
+      // Way 50 -> 25, 105 Lenna's Theme 80 -> 40, 119 The Fierce Battle 120 -> 60, 113 Sealed Away 40 -> 20.
+      // Mapping the operand 1:1 doubled every FF5 echo: the user's "far too much reverb", measured on The
+      // Battle's channel 1 as a gap floor 6.6 dB above the cartridge's (-11.9 vs -18.5 dB).
+      const unsigned evol = static_cast<unsigned>(a) >> 1u;
+      const unsigned depth = evol * chip::kPsxReverbDepthFullWet / 127u;
       build.pushRaw(0xEA, Category::Control, "ReverbDepth",
                     {static_cast<std::uint8_t>(depth & 0xFF),
                      static_cast<std::uint8_t>((depth >> 8) & 0xFF)});
