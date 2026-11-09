@@ -368,6 +368,11 @@ int inspectMode(const std::string& game, const fs::path& spcPath) {
     std::printf(
         "  art %2zu: spu %6u..%6u (%5u B) loop %6u unity %3d fine %+4d rate %5u pcm %5zu peak %5d\n", a, at,
         end, end - at, art.spuLoop, art.unityKey, art.fineTuneCents, art.storedRateHz, pcm.size(), peak);
+    if (a == 2) {
+      std::printf("    art2 pcm:");
+      for (const auto v : pcm) std::printf(" %d", v);
+      std::printf("\n");
+    }
   }
   std::map<int, int> programUses;
   int trackWithResident = -1;
@@ -448,7 +453,48 @@ int inspectMode(const std::string& game, const fs::path& spcPath) {
 
 }  // namespace
 
+// `sfx3 <spc> <outdir>`: one sustained note on program 2 through the real Player, so the voice's loop
+// behaviour is visible sample by sample.
+int sfx3Mode(const fs::path& spcPath, const fs::path& outDir) {
+  const auto bytes = readAll(spcPath);
+  auto bank = akseq::play::buildSnesSpcSlotBankForImport(bytes, nullptr);
+  if (bank == nullptr || bank->empty()) return 20;
+  Sequence seq;
+  seq.trackBits = 1;
+  seq.tracks.resize(1);
+  auto add = [&](std::uint8_t op, const char* mn, int tick, std::int32_t key = -1,
+                 std::int32_t dur = 0, std::uint8_t a = 0) {
+    akseq::codec::akao::Event e;
+    e.opcode = op;
+    e.mnemonic = mn;
+    e.tick = tick;
+    e.key = key;
+    e.duration = dur;
+    e.raw = {a, 0, 0};
+    seq.tracks[0].events.push_back(e);
+  };
+  add(0xA1, "ProgramChange", 0, -1, 0, 2);
+  add(0x98, "Note", 0, 41, 600);
+  akseq::play::PlayerOptions options;
+  options.sampleRate = 44100;
+  options.loop = false;
+  options.bank = bank;
+  options.snesAdditivePitchSlide = true;
+  options.snesPitchModulation = true;
+  akseq::play::Player player(seq, options);
+  std::vector<std::int16_t> pcm(44100 / 2);
+  player.render(pcm.data(), pcm.size() / 2);
+  writeWav(outDir / "sfx3_one_note.wav", pcm, 44100);
+  for (std::size_t i = 0; i < pcm.size() / 2; i += 441) {
+    std::printf("sfx3 %4.1f ms %6d\n", static_cast<double>(i) / 44.1, pcm[i]);
+  }
+  return 0;
+}
+
 int main(int argc, char** argv) {
+  if (argc >= 3 && std::string(argv[1]) == "sfx3") {
+    return sfx3Mode(argv[2], argc >= 4 ? argv[3] : ".");
+  }
   if (argc >= 4 && std::string(argv[1]) == "inspect") {
     return inspectMode(argv[2], argv[3]);
   }
