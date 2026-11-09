@@ -114,6 +114,23 @@ struct RuleRef {
   return {};
 }
 
+// The same lookup restricted to UNMASKED rows. A value command must be carried as an ordinary operand, so a
+// family whose first row is a masked form (OoT/MM CHAN `0x00|lo4 cdelay`, whose tick count is packed into the
+// opcode's low nibble) must not win: the ABI also declares the plain `0xFD delay` row, and that is the form a
+// writer can emit for an arbitrary tick count. Lowest index still wins among the eligible rows.
+[[nodiscard]] RuleRef findUnmaskedRule(const std::array<MmlOpRule, 256>& table,
+                                       std::span<const MmlCommandKind> kinds) noexcept {
+  for (int i = 0; i < 256; ++i) {
+    const MmlOpRule& row = table[static_cast<std::size_t>(i)];
+    if (row.kind == MmlCommandKind::Unknown) continue;
+    if (row.inlineMask != 0) continue;
+    for (const MmlCommandKind kind : kinds) {
+      if (row.kind == kind) return RuleRef{i, &row};
+    }
+  }
+  return {};
+}
+
 [[nodiscard]] RuleRef findNoteRule(const std::array<MmlOpRule, 256>& table,
                                    std::span<const MmlNoteForm> forms) noexcept {
   for (int i = 0; i < 256; ++i) {
@@ -536,13 +553,13 @@ Result<std::vector<std::uint8_t>> writeMmlSequenceWithAbi(const codec::akao::Seq
     r.tempo = findRule(abi.sequenceRules, kTempo);
     r.initChannels = findRule(abi.sequenceRules, kInit);
     r.startChannel = findRule(abi.sequenceRules, kLoadChannel);
-    r.delay = findRule(abi.sequenceRules, kDelay);
+    r.delay = findUnmaskedRule(abi.sequenceRules, kDelay);
     r.seqEnd = findRule(abi.sequenceRules, kEnd);
-    r.channelDelay = findRule(abi.channelRules, kDelay);
+    r.channelDelay = findUnmaskedRule(abi.channelRules, kDelay);
     r.startLayer = findRule(abi.channelRules, kLoadLayer);
     r.largeNotesOn = findRule(abi.channelRules, kLargeNotes);
     r.channelEnd = findRule(abi.channelRules, kEnd);
-    r.layerDelay = findRule(abi.layerRules, kDelay);
+    r.layerDelay = findUnmaskedRule(abi.layerRules, kDelay);
     r.layerEnd = findRule(abi.layerRules, kEnd);
     r.loopBegin = findRule(abi.layerRules, kLoopBegin);
     r.loopEnd = findRule(abi.layerRules, kLoopEnd);

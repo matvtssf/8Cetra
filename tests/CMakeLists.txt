@@ -2399,7 +2399,8 @@ target_compile_definitions(sustain_tau_probe PRIVATE "AKSEQ_CT_DIR=\"${CMAKE_SOU
 # a stub is never a vacuous PASS (docs/04 section 4.5 rule). The importer/bank/ROM targets join this block
 # as their modules land (docs/168 N2-N5), with AKSEQ_N64_DIR for the user's real fixtures.
 # ---------------------------------------------------------------------------------------------------
-foreach(n64_target n64_abi n64_seq n64_vadpcm n64_import n64_rom n64_set n64_soundfont n64_write n64_bank)
+foreach(n64_target n64_abi n64_seq n64_vadpcm n64_import n64_rom n64_set n64_soundfont n64_write n64_bank
+                    n64_locate n64_sfx n64_output)
   add_executable(${n64_target} ${n64_target}.cpp)
   target_link_libraries(${n64_target} PRIVATE akseq_core)
   target_compile_options(${n64_target} PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)

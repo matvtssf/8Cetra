@@ -6936,6 +6936,13 @@ void MainWindow::onFileOpenRequested() {
         uiText("io.filter.snesRom"),   // *.sfc *.smc
         uiText("io.filter.nesRom"),    // *.nes
         uiText("io.filter.spc"),       // *.spc
+        // THE NINTENDO 64 FAMILY (2026-11-08, docs/165-170): a ROM (.z64/.n64/.v64) and a USF set
+        // (.miniusf/.usf/.usflib) are both N64 sources. They are LISTED because the parser/bank/import are
+        // verified headless (psfinfo --n64-import) and the standalone USF Player plays USF locally; the
+        // in-app ROM/USF routes are the next increment, and the routing below says so instead of silently
+        // falling through to the PSF loader.
+        uiText("io.filter.n64Rom"),    // *.z64 *.n64 *.v64
+        uiText("io.filter.usf"),       // *.miniusf *.usf *.usflib
         // THE DISC IMAGE FAMILY (docs/124 W4): the user's "limit it to ROMs and ISOs" makes a disc a
         // first-class source beside a cartridge, so it gets its own row in the picker rather than hiding
         // behind "All files". The loader decides by content; the extension only routes.
@@ -7021,6 +7028,16 @@ void MainWindow::onFileOpenRequested() {
       // A DISC IMAGE (docs/124 W4). `openIsoDisc` scans the image and raises the tabbed picker; a
       // non-FF7 or malformed disc is refused by name in the status bar, never silently ignored.
       openIsoDisc(chosenPath);
+    } else if (extension == ".z64" || extension == ".n64" || extension == ".v64") {
+      // AN N64 ROM (2026-11-08, docs/165-170). Recognised and listed now; the in-app set-build + import
+      // route is the next increment (the locator, parser, bank build and `importN64Set` are verified
+      // headless through `psfinfo --n64-import`). Say that plainly instead of letting the PSF loader
+      // refuse the file with a sentence about PS-X EXEs.
+      statusBar()->showMessage(uiText("status.n64.pending"));
+    } else if (extension == ".miniusf" || extension == ".usf" || extension == ".usflib") {
+      // A USF SET (N64): the format is listed so the picker is honest; local playback is the standalone
+      // USF Player EXE delivered beside the build (scratch/n64/usf-player, docs/169).
+      statusBar()->showMessage(uiText("status.usf.player"));
     } else {
       QString loadError;
       if (!openSong(chosen, &loadError) && !loadError.isEmpty()) {

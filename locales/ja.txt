@@ -437,6 +437,8 @@ driver.title.ctds = クロノ・トリガー (ニンテンドーDS)
 driver.title.ff3ds = ファイナルファンタジー III (ニンテンドーDS)
 driver.title.ff4ds = ファイナルファンタジー IV (ニンテンドーDS)
 driver.title.nds = ニンテンドーDS (2SF)
+#. ニンテンドー64 EAD Audioseq / Music Macro Language の行（2026-11-08、docs/165-170）
+driver.title.n64 = ニンテンドー64 (アウディオシーケンス)
 driver.title.ffx = ファイナルファンタジーX (プレイステーション2)
 #. N-SPC（任天堂 SPC700）の行（2026-10-22、docs/132）
 driver.title.actraiser = アクトレイザー (N-SPC)
@@ -2342,3 +2344,7 @@ score.resolution.1_2 = 1/2 (0.5倍速)
 score.resolution.1_1 = 1/1 (0.25倍速)
 score.inst_changes = 楽器切替
 score.inst_changes.hint = 譜面上の楽器切り替え指示 (-> 楽器名) の表示/非表示
+io.filter.n64Rom = N64 ROM ファイル (*.z64 *.n64 *.v64)
+io.filter.usf = N64 USF セット (*.miniusf *.usf *.usflib)
+status.n64.pending = N64 ROM を認識しました。アプリ内の ROM インポート経路は次の増分です（パーサー・バンク構築・セット・インポートは psfinfo --n64-import でヘッドレス検証済み）
+status.usf.player = USF の再生は同梱のスタンドアロン USF Player EXE (scratch/n64/usf-player) で行います

@@ -158,6 +158,13 @@ enum class AkaoVersion : std::uint8_t {
   // module's samples are transcoded to PSX ADPCM and uploaded to SPU ARAM, which is why the registry row's
   // budget carries the PSX figures (the NDS rows' precedent).
   ImpulseTracker = 44,
+  // NINTENDO 64 — EAD AUDIOSEQ / MUSIC MACRO LANGUAGE (2026-11-08, docs/165-170): Super Mario 64 and
+  // Ocarina of Time / Majora's Mask share one byte-code interpreter with per-ABI opcode tables. A
+  // source-and-target family like IT: the imported songs are the FF7-shaped model (samples transcoded to
+  // PSX ADPCM, the NDS route), and the family has its own sequence WRITER plus the source-bytes
+  // passthrough anchor as output drivers, so the same-id target rule points an N64 session at its own
+  // writer. NOT an AKAO version in either series — family None, no capability comparison leaks.
+  N64Mml = 45,
 };
 
 // WHICH VERSION SERIES A VALUE BELONGS TO. One predicate, so the range comparisons below cannot silently
@@ -194,6 +201,7 @@ enum class AkaoVersionFamily : std::uint8_t {
     case AkaoVersion::NinSpcSpc700:
     case AkaoVersion::SuzukiSnes:
     case AkaoVersion::ImpulseTracker:
+    case AkaoVersion::N64Mml:
       // Not AKAO at all (docs/100-105, docs/118, docs/121, docs/123, docs/134, docs/138): their
       // imported songs carry their own source bytes, so the family predicate answers None and no AKAO
       // capability comparison can accidentally treat them as AKAO.
@@ -628,6 +636,23 @@ inline constexpr MusicSystemDriver kDrivers[] = {
      ChannelAllocation::OneToOne, {24, 512u * 1024u, 16}, false, false},  // Final Fantasy Origins, 2002-10-31
 
     // =============================================================================================
+    // NINTENDO 64 — EAD AUDIOSEQ / MUSIC MACRO LANGUAGE (2026-11-08, docs/165-170)
+    // =============================================================================================
+    // ONE ROW, TWO GAMES, ONE DECODER: Super Mario 64 and Ocarina of Time / Majora's Mask run the same
+    // Audioseq interpreter with different opcode tables (docs/167 section 167.2.2). The id names the
+    // hardware, not a game, because the ABI is detected structurally from the set/ROM tables. Playback is
+    // the PlayStation SPU model like every non-PSX source (the used VADPCM samples are transcoded to PSX
+    // ADPCM and uploaded to SPU ARAM), so the budget carries the PSX playback figures — the NDS rows'
+    // precedent; the source's own sample bytes are reported by the import's diagnostics. 16 channels x 4
+    // layers flatten to at most 64 model tracks; the source engine has 16 fixed channels and no AKAO
+    // legato/multisample/priority mechanisms, so those flags stay false. It is BOTH a source and a target
+    // (sequence writer + anchor passthrough output drivers), so the same-id rule points an N64 session at
+    // its own writer. `Future` until the shipped open path plays a user ROM/extracted set end to end
+    // (docs/84 section 1); flip to `Current` only with that evidence.
+    {"n64", "driver.title.n64", AkaoVersion::N64Mml, DriverStatus::Future,
+     ChannelAllocation::OneToOne, {16, 512u * 1024u, 16}, false, false},  // hardware first released 1996-06-23
+
+    // =============================================================================================
     // PLAYSTATION 2
     // =============================================================================================
     // FINAL FANTASY X — SQUARE PS2 / SPU2 (2026-10-21, docs/122/123). The PSF2 input family's
@@ -784,6 +809,7 @@ inline constexpr std::string_view kDefaultDriverId = "ff7";
     case AkaoVersion::SquareSmdWds: return "PSX";
     case AkaoVersion::SquarePs2: return "PS2";
     case AkaoVersion::NdsSdat: return "NDS";
+    case AkaoVersion::N64Mml: return "N64";
     case AkaoVersion::ImpulseTracker: return "PC";
     case AkaoVersion::Unknown: break;
   }
@@ -853,6 +879,7 @@ inline constexpr std::string_view kDefaultDriverId = "ff7";
     case AkaoVersion::ToseSntp: return "TOSE SNTp";
     case AkaoVersion::SquareSmdWds: return "SQUARE SMD/WDS";
     case AkaoVersion::NdsSdat: return "NDS SDAT/SSEQ";
+    case AkaoVersion::N64Mml: return "N64 MML (AUDIOSEQ)";
     case AkaoVersion::SquarePs2: return "SQUARE PS2 (FFX)";
     case AkaoVersion::NinSpcSpc700: return "NINTENDO SPC700 (N-SPC)";
     case AkaoVersion::SuzukiSnes: return "SUZUKI SPC700";
@@ -888,6 +915,7 @@ inline constexpr std::string_view kDefaultDriverId = "ff7";
     case AkaoVersion::ToseSntp: return "TOSE SNTp";
     case AkaoVersion::SquareSmdWds: return "SQUARE SMD/WDS";
     case AkaoVersion::NdsSdat: return "NDS SDAT/SSEQ";
+    case AkaoVersion::N64Mml: return "N64 MML (AUDIOSEQ)";
     case AkaoVersion::SquarePs2: return "SQUARE PS2 (FFX)";
     case AkaoVersion::NinSpcSpc700: return "NINTENDO SPC700 (N-SPC)";
     case AkaoVersion::SuzukiSnes: return "SUZUKI SPC700";
@@ -952,6 +980,10 @@ inline constexpr SourceOutputTarget kSourceOutputTargets[] = {
     // answers from the registered `it` writer; the row states it as data as well, so an IT session can
     // never silently fall back to ff7 (which cannot express 64 tracks or IT's baked automation).
     {"it", "it"},
+    // NINTENDO 64 (docs/165-170): the same-id rule answers from the registered sequence-writer/anchor
+    // output drivers; this row keeps a table-only reader in agreement, so an N64 session can never fall
+    // back to a PSX writer it was not imported for.
+    {"n64", "n64"},
 };
 
 [[nodiscard]] constexpr std::string_view preferredOutputTargetForSource(

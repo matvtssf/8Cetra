@@ -16,6 +16,7 @@
 
 #include "akseq/codec/n64/n64_bank.h"
 
+#include "akseq/codec/n64/n64_set.h"
 #include "akseq/play/loop_alignment.h"
 #include "akseq/play/psx_envelope_law.h"
 
@@ -1569,9 +1570,12 @@ Result<N64BankBuild> buildN64Bank(const SoundfontSet& soundfonts, std::span<cons
     result.error = Error{Code::UnsupportedValue, std::move(message), 0};
     return result;
   };
+  if (soundfonts.model == N64BankModel::OotSoundfont) {
+    // The model dispatch docs/167 §167.2.5 promises: the import layer never switches on the bank model.
+    return buildZelda64Bank(soundfonts, uses, options);
+  }
   if (soundfonts.model != N64BankModel::Sm64Ctl) {
-    return fail("buildN64Bank: this increment implements the Sm64Ctl (.ctl/.tbl) bank model only; the "
-                "OotSoundfont model is refused by name until its parser lands (docs/168 N2)");
+    return fail("buildN64Bank: unknown N64 bank model");
   }
   const Sm64BankSet& set = soundfonts.sm64;
   if (set.tblBytes.empty() || set.banks.empty()) {
@@ -1963,5 +1967,1446 @@ Result<N64BankBuild> buildN64Bank(const SoundfontSet& soundfonts, std::span<cons
   return result;
 }
 
-}  // namespace akseq::codec::n64
 
+
+// ===================================================================================================
+// 7. THE ZELDA64 (OotSoundfont) HALF: parse, slot maps, envelopes, use resolution, wave synthesis
+// ===================================================================================================
+//
+// The shared parser (`n64_soundfont.h`) owns the Audiobank/AudioTable record semantics. This section
+// adds the three things a BANK BUILD needs on top of it, each documented where the info comes from:
+//   * the raw-slot maps, because the engine indexes raw pointer arrays with null slots (docs/166 §7.2,
+//     decomp seqplayer.c:767-792 / playback.c:336-360) and the shared `Soundfont` vectors hold real
+//     entries only (n64_soundfont.h:267-270);
+//   * the EnvelopePoint lists, because `SoundfontInstrument::envelope`/`SoundfontDrum::envelope` are
+//     file offsets and the measured-time ADSR conversion needs the points (docs/166 §7.2 records);
+//   * the sample-span resolution report, because a set with one unsupported codec must still parse
+//     (the builder names the use).
+namespace {
+
+constexpr std::uint32_t kN64dMagic = 0x4434364Eu;  // "N64D" (n64_set.h)
+constexpr std::uint32_t kN64dVersion = 1u;
+constexpr std::uint32_t kN64dHeaderBytes = 16;
+constexpr std::uint32_t kN64dTableRecordBytes = 24;
+constexpr std::uint32_t kN64dMaxTables = 64;
+constexpr std::uint32_t kOotTickRate = 240;  // envelope script delay unit: tick*ticksPerUpdateScaled/tickRate
+constexpr std::uint32_t kMaxSoundfontEnvelopePoints = 64;
+
+[[nodiscard]] bool fitsBlob(std::span<const std::uint8_t> blob, std::uint64_t offset, std::uint64_t size) {
+  return offset <= blob.size() && size <= blob.size() - static_cast<std::size_t>(offset);
+}
+
+// Build the shared `AudioTables` from the container's decoded descriptor records (the set-image route has
+// no code segment to re-parse). The descriptor records are the AudioTableEntry fields, so the conversion
+// is field-for-field; the raw sequence-font-table bytes live in the SequenceFontList aux array.
+[[nodiscard]] Result<AudioTables> audioTablesFromDescriptors(
+    const std::vector<N64DescriptorTable>& tables, int fontRows) {
+  Result<AudioTables> result;
+  const auto fail = [&result](Code code, std::string detail) {
+    result.error = Error{code, std::move(detail), 0};
+    return result;
+  };
+  AudioTables out;
+  const N64DescriptorTable* fontTable = nullptr;
+  const N64DescriptorTable* bankTable = nullptr;
+  const N64DescriptorTable* sequenceTable = nullptr;
+  const std::vector<std::uint8_t>* fontAux = nullptr;
+  for (const N64DescriptorTable& table : tables) {
+    switch (table.kind) {
+      case N64DescriptorKind::SoundfontTable: fontTable = &table; break;
+      case N64DescriptorKind::SampleBankTable: bankTable = &table; break;
+      case N64DescriptorKind::SequenceTable: sequenceTable = &table; break;
+      case N64DescriptorKind::SequenceFontList: fontAux = &table.aux; break;
+      default: break;
+    }
+  }
+  if (fontTable == nullptr) return fail(Code::CorruptHeader, "the AudioTables payload has no soundfont table");
+  if (bankTable == nullptr) return fail(Code::CorruptHeader, "the AudioTables payload has no sample-bank table");
+  if (sequenceTable == nullptr) return fail(Code::CorruptHeader, "the AudioTables payload has no sequence table");
+  if (fontAux == nullptr || fontAux->empty()) {
+    return fail(Code::CorruptHeader, "the AudioTables payload has no sequence-font-list bytes");
+  }
+  const auto convert = [](const N64DescriptorTable& table) {
+    AudioTable outTable;
+    outTable.numEntries = static_cast<std::int32_t>(table.entries.size());
+    outTable.entries.reserve(table.entries.size());
+    for (const N64DescriptorEntry& entry : table.entries) {
+      AudioTableEntry converted;
+      converted.romAddr = entry.romAddr;
+      converted.size = entry.size;
+      converted.medium = entry.medium;
+      converted.cachePolicy = entry.cachePolicy;
+      converted.shortData1 = entry.shortData1;
+      converted.shortData2 = entry.shortData2;
+      converted.shortData3 = entry.shortData3;
+      outTable.entries.push_back(converted);
+    }
+    return outTable;
+  };
+  out.soundFontTable = convert(*fontTable);
+  out.sampleBankTable = convert(*bankTable);
+  out.sequenceTable = convert(*sequenceTable);
+  if (fontRows != static_cast<int>(out.soundFontTable.entries.size())) {
+    return fail(Code::CorruptHeader,
+                "the set has " + std::to_string(fontRows) + " soundfont blob row(s) but the descriptor table has " +
+                    std::to_string(out.soundFontTable.entries.size()) + " entries");
+  }
+  // gSequenceFontTable law (docs/166 §3.4): u16 offsets at the head, then per-list [count, ids...].
+  const auto& aux = *fontAux;
+  const std::size_t sequenceCount = out.sequenceTable.entries.size();
+  if (sequenceCount > 0 && (sequenceCount * 2 > aux.size())) {
+    return fail(Code::CorruptHeader, "the sequence-font table is shorter than its sequence-id offset array");
+  }
+  out.sequenceFontTableBytes = static_cast<std::uint32_t>(aux.size());
+  for (std::size_t seq = 0; seq < sequenceCount; ++seq) {
+    std::uint16_t offset = 0;
+    if (!readU16(aux, seq * 2, &offset)) {
+      return fail(Code::CorruptHeader, "a sequence-font-table offset is past the blob");
+    }
+    if (2u * offset + 1u > aux.size() && offset < 2u * sequenceCount) {
+      return fail(Code::CorruptHeader, "a sequence-font-table list points into the offset array");
+    }
+    if (offset >= aux.size()) {
+      return fail(Code::CorruptHeader, "sequence " + std::to_string(seq) +
+                                           "'s font list starts past the sequence-font table");
+    }
+    SequenceFontList list;
+    list.offset = offset;
+    const std::size_t count = aux[static_cast<std::size_t>(offset)];
+    if (static_cast<std::size_t>(offset) + 1 + count > aux.size()) {
+      return fail(Code::CorruptHeader, "sequence " + std::to_string(seq) + "'s font list runs past the blob");
+    }
+    list.fontIds.reserve(count);
+    for (std::size_t i = 0; i < count; ++i) {
+      const std::uint8_t id = aux[static_cast<std::size_t>(offset) + 1 + i];
+      if (id >= out.soundFontTable.entries.size()) {
+        return fail(Code::CorruptHeader, "sequence " + std::to_string(seq) + " names font id " +
+                                             std::to_string(id) + ", outside the soundfont table");
+      }
+      list.fontIds.push_back(id);
+    }
+    out.sequenceFonts.push_back(std::move(list));
+  }
+  result.value = std::move(out);
+  return result;
+}
+
+// ONE font's raw slot maps and envelope lists, read from the SAME Audiobank blob the shared parser read.
+// The layout is docs/166 §7.2 (file header: drums pointer-list offset, SFX-list offset, then the
+// instrument pointer list starts at +8; every list is 16-byte aligned and every struct pointer is
+// 16-byte aligned). A pointer of 0 is a null slot (docs/170 §8: 528 slots vs 393 real instruments).
+[[nodiscard]] Result<FontSlotMap> readFontSlotMap(std::span<const std::uint8_t> blob,
+                                                  const SoundfontDescriptor& descriptor, int fontId) {
+  Result<FontSlotMap> result;
+  const auto fail = [&result](Code code, std::string detail, std::uint64_t offset) {
+    result.error = Error{code, std::move(detail), offset};
+    return result;
+  };
+  FontSlotMap map;
+  map.fontId = fontId;
+  if (!fitsBlob(blob, 0, 8)) {
+    return fail(Code::TooSmall, "soundfont " + std::to_string(fontId) + " is shorter than its 8-byte header", 0);
+  }
+  std::uint32_t drumsBase = 0;
+  std::uint32_t sfxBase = 0;
+  (void)readU32(blob, 0, &drumsBase);
+  (void)readU32(blob, 4, &sfxBase);
+  (void)sfxBase;
+  const std::uint64_t instrumentSlots = static_cast<std::uint64_t>(descriptor.numInstruments);
+  if (!fitsBlob(blob, 8, instrumentSlots * 4)) {
+    return fail(Code::CorruptHeader, "soundfont " + std::to_string(fontId) + "'s instrument pointer list is past the blob", 8);
+  }
+  map.numInstrumentSlots = static_cast<int>(instrumentSlots);
+  map.instrumentSlots.assign(static_cast<std::size_t>(instrumentSlots), -1);
+  int real = 0;
+  for (std::uint64_t i = 0; i < instrumentSlots; ++i) {
+    std::uint32_t pointer = 0;
+    (void)readU32(blob, 8 + i * 4, &pointer);
+    map.instrumentSlots[static_cast<std::size_t>(i)] = pointer == 0 ? -1 : real++;
+  }
+  if (real != static_cast<int>(descriptor.numInstruments)) {
+    // The shared parser counts the same slots, so this cannot disagree unless the blob changed under us.
+    return fail(Code::CorruptHeader, "soundfont " + std::to_string(fontId) + "'s real-instrument count disagrees", 8);
+  }
+  const std::uint64_t drumSlots = static_cast<std::uint64_t>(descriptor.numDrums);
+  if (drumSlots > 0) {
+    if (drumsBase == 0 || drumsBase % 16 != 0) {
+      return fail(Code::CorruptHeader, "soundfont " + std::to_string(fontId) + "'s drum pointer list base is not 16-byte aligned", 0);
+    }
+    if (!fitsBlob(blob, drumsBase, drumSlots * 4)) {
+      return fail(Code::CorruptHeader, "soundfont " + std::to_string(fontId) + "'s drum pointer list is past the blob", drumsBase);
+    }
+  }
+  map.numDrumSlots = static_cast<int>(drumSlots);
+  map.drumSlots.assign(static_cast<std::size_t>(drumSlots), -1);
+  real = 0;
+  for (std::uint64_t i = 0; i < drumSlots; ++i) {
+    std::uint32_t pointer = 0;
+    (void)readU32(blob, drumsBase + i * 4, &pointer);
+    map.drumSlots[static_cast<std::size_t>(i)] = pointer == 0 ? -1 : real++;
+  }
+  if (real != static_cast<int>(descriptor.numDrums)) {
+    return fail(Code::CorruptHeader, "soundfont " + std::to_string(fontId) + "'s real-drum count disagrees", 0);
+  }
+  result.value = std::move(map);
+  return result;
+}
+
+// Parse one EnvelopePoint list (docs/166 §7.2: {s16 delay; s16 target}, terminals 0/-1/-2/-3 exactly as the
+// SM64 script, docs/165 §6.4; the record type is shared because the record law is).
+[[nodiscard]] bool parseOotEnvelope(std::span<const std::uint8_t> blob, std::uint32_t offset,
+                                    Sm64Envelope& envelope) {
+  std::size_t at = offset;
+  bool terminated = false;
+  while (envelope.points.size() < kMaxSoundfontEnvelopePoints) {
+    std::int16_t delay = 0;
+    std::int16_t target = 0;
+    if (!fitsBlob(blob, at, 4) || !readS16(blob, at, &delay) || !readS16(blob, at + 2, &target)) return false;
+    at += 4;
+    if (delay == 0) {
+      envelope.terminal = Sm64EnvelopeTerminal::Disable;
+      terminated = true;
+      break;
+    }
+    if (delay == -1) {
+      envelope.terminal = Sm64EnvelopeTerminal::Hang;
+      terminated = true;
+      break;
+    }
+    if (delay == -2) {
+      envelope.terminal = Sm64EnvelopeTerminal::Goto;
+      envelope.gotoIndex = target;
+      terminated = true;
+      break;
+    }
+    if (delay == -3) {
+      envelope.terminal = Sm64EnvelopeTerminal::Restart;
+      terminated = true;
+      break;
+    }
+    envelope.points.push_back(Sm64EnvelopePoint{delay, target});
+  }
+  return terminated;
+}
+
+// The engine's default envelope (decomp data.c:548-553): {1,32000} {1000,32000} HANG. It is used when a
+// record's `envelope` offset is 0 (docs/166 §7.2 does not state the bytes; the decomp does, and the report
+// says which was used).
+[[nodiscard]] Sm64Envelope defaultOotEnvelope() {
+  Sm64Envelope envelope;
+  envelope.index = -1;
+  envelope.terminal = Sm64EnvelopeTerminal::Hang;
+  envelope.points.push_back(Sm64EnvelopePoint{1, 32000});
+  envelope.points.push_back(Sm64EnvelopePoint{1000, 32000});
+  return envelope;
+}
+
+struct OotSpanReport {
+  std::uint64_t payloadBytes = 0;
+  std::uint64_t vadpcmFrames = 0;
+  std::uint64_t pcmSamples = 0;
+  std::map<std::string, int> refusedCodecs;
+  int resolved = 0;
+  int raggedSamples = 0;
+};
+
+[[nodiscard]] Result<SoundfontSet> parseZelda64BankSetImpl(const AudioTables& tables,
+                                                           std::span<const std::uint8_t> audiobankSegment,
+                                                           std::span<const std::uint8_t> audiotableSegment,
+                                                           int sequenceId, int fontFilter);
+
+}  // namespace
+
+Result<SoundfontSet> parseZelda64BankSet(const Zelda64BankSegments& segments) {
+  Result<SoundfontSet> result;
+  const auto fail = [&result](Code code, std::string detail, std::uint64_t offset) {
+    result.error = Error{code, std::move(detail), offset};
+    return result;
+  };
+  // 1. The descriptor tables (the shared parser owns this law).
+  Result<AudioTables> tables = parseAudioTables(segments.codeSegment, segments.tableAddresses);
+  if (!tables.ok()) {
+    result.error = tables.error;
+    return result;
+  }
+  if (segments.sequenceId < 0 || static_cast<std::size_t>(segments.sequenceId) >= tables->sequenceFonts.size()) {
+    return fail(Code::NoSequence,
+                "sequence id " + std::to_string(segments.sequenceId) + " is outside the parsed sequence table (" +
+                    std::to_string(tables->sequenceFonts.size()) + " entries)",
+                0);
+  }
+  return parseZelda64BankSetImpl(*tables, segments.audiobankSegment, segments.audiotableSegment,
+                                 segments.sequenceId, segments.fontFilter);
+}
+
+
+// ---------------------------------------------------------------------------------------------------
+// The shared Zelda64 parse implementation (behind both public overloads).
+// ---------------------------------------------------------------------------------------------------
+namespace {
+
+[[nodiscard]] Result<SoundfontSet> parseZelda64BankSetImpl(const AudioTables& tables,
+                                                           std::span<const std::uint8_t> audiobankSegment,
+                                                           std::span<const std::uint8_t> audiotableSegment,
+                                                           int sequenceId, int fontFilter) {
+  Result<SoundfontSet> result;
+  const auto fail = [&result](Code code, std::string detail, std::uint64_t offset) {
+    result.error = Error{code, std::move(detail), offset};
+    return result;
+  };
+  if (sequenceId < 0 || static_cast<std::size_t>(sequenceId) >= tables.sequenceFonts.size()) {
+    return fail(Code::NoSequence,
+                "sequence id " + std::to_string(sequenceId) + " is outside the sequence font table (" +
+                    std::to_string(tables.sequenceFonts.size()) + " entries)",
+                0);
+  }
+  Result<int> sequenceEntry = resolveAudioTableEntry(tables.sequenceTable, sequenceId);
+  if (!sequenceEntry.ok()) {
+    result.error = sequenceEntry.error;
+    return result;
+  }
+  const SequenceFontList& fonts =
+      tables.sequenceFonts[static_cast<std::size_t>(*sequenceEntry)];
+  if (fonts.fontIds.empty()) {
+    return fail(Code::CorruptHeader,
+                "sequence " + std::to_string(sequenceId) + " has an empty gSequenceFontTable list", 0);
+  }
+
+  SoundfontSet set;
+  set.model = N64BankModel::OotSoundfont;
+  set.audioTables = tables;
+  set.audiotableBytes.assign(audiotableSegment.begin(), audiotableSegment.end());
+  set.sequenceId = sequenceId;
+  set.sequenceFontList.assign(fonts.fontIds.begin(), fonts.fontIds.end());
+
+  const std::size_t rows = tables.soundFontTable.entries.size();
+  std::vector<Soundfont> parsedFonts(rows);
+  std::vector<FontSlotMap> parsedSlotMaps(rows);
+  std::vector<bool> parsed(rows, false);
+  std::vector<bool> aliased(rows, false);
+  OotSpanReport spanReport;
+  int realFonts = 0;
+  int instrumentSlots = 0;
+  int realInstruments = 0;
+  int drumSlots = 0;
+  int realDrums = 0;
+  int sampleRecords = 0;
+  int sfxEntries = 0;
+  int envelopeLists = 0;
+  int defaultEnvelopes = 0;
+
+  // Parse each REAL soundfont row once (a zero-size row aliases its target, docs/166 §3.3).
+  for (std::size_t row = 0; row < rows; ++row) {
+    Result<int> resolved = resolveAudioTableEntry(tables.soundFontTable, static_cast<int>(row));
+    if (!resolved.ok()) {
+      result.error = resolved.error;
+      return result;
+    }
+    if (static_cast<std::size_t>(*resolved) != row) {
+      aliased[row] = true;
+      continue;
+    }
+    ++realFonts;
+    const AudioTableEntry& entry = tables.soundFontTable.entries[row];
+    const SoundfontDescriptor descriptor = describeSoundfont(entry, static_cast<int>(row));
+    if (fontFilter >= 0 && static_cast<int>(row) != fontFilter) {
+      parsedFonts[row] = Soundfont{};
+      parsedFonts[row].descriptor = descriptor;
+      parsedSlotMaps[row] = FontSlotMap{};
+      parsedSlotMaps[row].fontId = static_cast<int>(row);
+      continue;
+    }
+    const std::uint64_t fontOffset =
+        static_cast<std::uint64_t>(tables.soundFontTable.romAddr) + descriptor.segmentOffset;
+    if (!fitsBlob(audiobankSegment, fontOffset, descriptor.segmentSize) || descriptor.segmentSize < 0x10) {
+      return fail(Code::CorruptHeader,
+                  "soundfont " + std::to_string(row) + " spans [" + std::to_string(fontOffset) + ", +" +
+                      std::to_string(descriptor.segmentSize) + ") outside the " +
+                      std::to_string(audiobankSegment.size()) + "-byte Audiobank segment",
+                  fontOffset);
+    }
+    const std::span<const std::uint8_t> blob(audiobankSegment.data() + fontOffset, descriptor.segmentSize);
+    Result<Soundfont> font = parseSoundfont(blob, descriptor);
+    if (!font.ok()) {
+      result.error = Error{font.error.code,
+                           "soundfont " + std::to_string(row) + ": " + font.error.detail,
+                           font.error.offset};
+      return result;
+    }
+    Result<FontSlotMap> slotMap = readFontSlotMap(blob, descriptor, static_cast<int>(row));
+    if (!slotMap.ok()) {
+      result.error = slotMap.error;
+      return result;
+    }
+    // EnvelopePoint lists, shared by the records that point at them (offset 0 = the engine default).
+    std::set<std::uint32_t> offsets;
+    for (const SoundfontInstrument& instrument : font->instruments) {
+      if (instrument.envelope != 0) offsets.insert(static_cast<std::uint32_t>(instrument.envelope));
+    }
+    for (const SoundfontDrum& drum : font->drums) {
+      if (drum.envelope != 0) offsets.insert(static_cast<std::uint32_t>(drum.envelope));
+    }
+    int defaultCount = 0;
+    for (const SoundfontInstrument& instrument : font->instruments) {
+      if (instrument.envelope == 0) ++defaultCount;
+    }
+    for (const SoundfontDrum& drum : font->drums) {
+      if (drum.envelope == 0) ++defaultCount;
+    }
+    defaultEnvelopes += defaultCount;
+    for (const std::uint32_t offset : offsets) {
+      Sm64Envelope envelope;
+      envelope.index = static_cast<int>(slotMap->envelopes.size());
+      envelope.ctlOffset = offset;
+      if (!parseOotEnvelope(blob, offset, envelope)) {
+        return fail(Code::CorruptHeader,
+                    "soundfont " + std::to_string(row) + " envelope at " + hex8(offset) +
+                        " is malformed (past the blob, unaligned list, or no terminator)",
+                    offset);
+      }
+      slotMap->envelopeByOffset.emplace_back(offset, envelope.index);
+      slotMap->envelopes.push_back(std::move(envelope));
+      ++envelopeLists;
+    }
+    instrumentSlots += static_cast<int>(slotMap->instrumentSlots.size());
+    realInstruments += static_cast<int>(font->instruments.size());
+    drumSlots += static_cast<int>(slotMap->drumSlots.size());
+    realDrums += static_cast<int>(font->drums.size());
+    sampleRecords += static_cast<int>(font->samples.size());
+    sfxEntries += static_cast<int>(font->soundEffects.size());
+    for (const SoundfontSample& sample : font->samples) {
+      Result<SampleSpan> span = resolveSampleSpan(sample, descriptor, tables, audiotableSegment);
+      if (!span.ok()) {
+        if (span.error.code == Code::UnsupportedValue) {
+          ++spanReport.refusedCodecs[span.error.detail];
+        } else {
+          ++spanReport.refusedCodecs["payload outside its sample bank: " + span.error.detail];
+        }
+        continue;
+      }
+      ++spanReport.resolved;
+      spanReport.payloadBytes += span->bytes;
+      spanReport.vadpcmFrames += span->vadpcmFrames;
+      spanReport.pcmSamples += span->pcmSamples;
+      if (span->remainderBytes != 0) ++spanReport.raggedSamples;
+    }
+    parsed[static_cast<std::size_t>(row)] = true;
+    parsedFonts[row] = std::move(font.value);
+    parsedSlotMaps[row] = std::move(slotMap.value);
+  }
+
+  // Row order with pointer aliases copied, so `soundfonts[fontId]` is always direct (the engine resolves a
+  // font id to the aliased target, so a use of an aliasing row must see the target's records).
+  set.soundfonts.resize(rows);
+  set.fontSlotMaps.resize(rows);
+  for (std::size_t row = 0; row < rows; ++row) {
+    if (aliased[row]) {
+      Result<int> target = resolveAudioTableEntry(tables.soundFontTable, static_cast<int>(row));
+      if (!target.ok()) {
+        result.error = target.error;
+        return result;
+      }
+      set.soundfonts[row] = parsedFonts[static_cast<std::size_t>(*target)];
+      set.fontSlotMaps[row] = parsedSlotMaps[static_cast<std::size_t>(*target)];
+      set.fontSlotMaps[row].fontId = static_cast<int>(row);
+    } else {
+      set.soundfonts[row] = std::move(parsedFonts[row]);
+      set.fontSlotMaps[row] = std::move(parsedSlotMaps[row]);
+    }
+  }
+
+  std::string fontListText;
+  for (std::size_t i = 0; i < set.sequenceFontList.size(); ++i) {
+    if (i != 0) fontListText += ",";
+    fontListText += std::to_string(set.sequenceFontList[i]);
+  }
+  set.diagnostics.push_back(
+      "zelda64 banks: " + std::to_string(rows) + " soundfont row(s) (" + std::to_string(realFonts) +
+      " real); sequence " + std::to_string(sequenceId) + " font list [" + fontListText + "] (reverse operand law)");
+  set.diagnostics.push_back(
+      "soundfont records: " + std::to_string(instrumentSlots) + " instrument slot(s)/" +
+      std::to_string(realInstruments) + " real, " + std::to_string(drumSlots) + " drum slot(s)/" +
+      std::to_string(realDrums) + " real, " + std::to_string(sampleRecords) + " sample header(s), " +
+      std::to_string(sfxEntries) + " font SFX entr(ies)");
+  set.diagnostics.push_back(
+      "sample payloads: " + std::to_string(spanReport.resolved) + " resolved/" +
+      std::to_string(sampleRecords) + ", " + std::to_string(spanReport.payloadBytes) + " bytes, " +
+      std::to_string(spanReport.vadpcmFrames) + " VADPCM frame(s), " +
+      std::to_string(spanReport.pcmSamples) + " decoded sample(s), " +
+      std::to_string(spanReport.raggedSamples) + " ragged tail(s)");
+  for (const auto& [reason, count] : spanReport.refusedCodecs) {
+    set.diagnostics.push_back("sample payload refused: " + std::to_string(count) + " sample(s): " + reason);
+  }
+  set.diagnostics.push_back(
+      "envelopes: " + std::to_string(envelopeLists) + " EnvelopePoint list(s) parsed, " +
+      std::to_string(defaultEnvelopes) + " record(s) use the engine default envelope "
+      "(decomp data.c:548-553 [V])");
+  if (fontFilter >= 0) {
+    set.diagnostics.push_back("font filter: only font " + std::to_string(fontFilter) +
+                              " was parsed; other rows are descriptor-only");
+  }
+  result.value = std::move(set);
+  return result;
+}
+
+}  // namespace
+
+Result<SoundfontSet> parseZelda64BankSet(const N64SetImage& image, int sequenceId, int fontFilter) {
+  Result<SoundfontSet> result;
+  const std::span<const std::uint8_t> payload = image.blob(N64BlobKind::AudioTables, 0);
+  if (payload.empty()) {
+    result.error = Error{Code::CorruptHeader,
+                         "parseZelda64BankSet: the set image carries no AudioTables blob", 0};
+    return result;
+  }
+  Result<std::vector<N64DescriptorTable>> decoded = parseAudioTables(payload);
+  if (!decoded.ok()) {
+    result.error = decoded.error;
+    return result;
+  }
+  const std::size_t soundfontBlobs = image.blobCount(N64BlobKind::Soundfont);
+  if (soundfontBlobs != 1) {
+    result.error = Error{Code::UnsupportedValue,
+                         "parseZelda64BankSet: a Zelda64 set carries ONE Soundfont blob (the whole Audiobank "
+                         "segment); this image has " + std::to_string(soundfontBlobs), 0};
+    return result;
+  }
+  const std::size_t sampleBankBlobs = image.blobCount(N64BlobKind::SampleBank);
+  if (sampleBankBlobs != 1) {
+    result.error = Error{Code::UnsupportedValue,
+                         "parseZelda64BankSet: a Zelda64 set carries ONE SampleBank blob (the whole Audiotable "
+                         "segment); this image has " + std::to_string(sampleBankBlobs), 0};
+    return result;
+  }
+  Result<AudioTables> tables = audioTablesFromDescriptors(*decoded, 1);
+  if (!tables.ok()) {
+    result.error = tables.error;
+    return result;
+  }
+  if (sequenceId < 0) {
+    result.error = Error{Code::NoSequence,
+                         "parseZelda64BankSet: sequenceId is required (a set image does not say which sequence "
+                         "is being imported)", 0};
+    return result;
+  }
+  return parseZelda64BankSetImpl(*tables, image.blob(N64BlobKind::Soundfont, 0),
+                                 image.blob(N64BlobKind::SampleBank, 0), sequenceId, fontFilter);
+}
+
+// ===================================================================================================
+// 8. THE ZELDA64 USE COLLECTOR (docs/166 §7.4: the channel font operand maps REVERSED through the list)
+// ===================================================================================================
+namespace {
+
+// docs/166 §7.4 / decomp seqplayer.c:1352-1356: realFontId = fontIds[numFonts - 1 - operand]; operand 0
+// names the LAST list entry. (The shared helper `SequenceFontList::resolveFontOperand` is 1-based and
+// refuses operand 0; the engine law is 0-based, so the bank layer applies the engine's own index math.)
+[[nodiscard]] int ootFontIdForOperand(std::span<const int> fontIds, int operand) {
+  if (fontIds.empty()) return -1;
+  if (operand < 0 || static_cast<std::size_t>(operand) >= fontIds.size()) return -1;
+  return fontIds[fontIds.size() - 1 - static_cast<std::size_t>(operand)];
+}
+
+}  // namespace
+
+N64ProgramUseList collectZelda64ProgramUses(const MmlSequence& sequence, const MmlAbi& abi,
+                                             std::span<const int> fontIds) {
+  N64ProgramUseList list;
+  std::set<std::tuple<int, int, int, int>> seen;
+  const auto addUse = [&](int fontOperand, int operand, int key, int trackIndex, N64UseKind forcedKind) {
+    int effective = operand;
+    const N64UseKind kind =
+        forcedKind == N64UseKind::ChannelInstrument ? forcedKind : classifyOperand(abi, operand, &effective);
+    const int fontId = ootFontIdForOperand(fontIds, fontOperand);
+    if (fontId < 0) {
+      ++list.unresolvedOperands;
+      list.diagnostics.push_back("font operand " + std::to_string(fontOperand) +
+                                 " is outside the sequence's " + std::to_string(fontIds.size()) +
+                                 "-entry gSequenceFontTable list");
+      return;
+    }
+    if (kind == N64UseKind::Unknown) {
+      ++list.unresolvedOperands;
+      list.diagnostics.push_back("instrument operand " + std::to_string(operand) +
+                                 " is outside every range the ABI defines");
+      return;
+    }
+    if (!seen.emplace(fontId, static_cast<int>(kind), operand, key).second) {
+      ++list.usesDeduped;
+      return;
+    }
+    N64ProgramUse use;
+    use.soundfont = fontId;
+    use.kind = kind;
+    use.operand = operand;
+    use.key = key;
+    use.trackIndex = trackIndex;
+    list.uses.push_back(use);
+    if (kind == N64UseKind::ChannelInstrument) ++list.channelInstrumentUses;
+  };
+
+  for (const MmlChannel& channel : sequence.channels) {
+    int channelOperand = channel.program;
+    int fontOperand = channel.soundfont >= 0 ? channel.soundfont : 0;  // channel font default = operand 0
+    int channelTransposition = 0;
+    for (const MmlLayer& layer : channel.layers) {
+      int layerOperand = -1;
+      int layerTransposition = 0;
+      for (const MmlCommand& command : layer.commands) {
+        switch (command.kind) {
+          case MmlCommandKind::Instrument:
+          case MmlCommandKind::FontInstrument: {
+            if (command.argCount == 0) break;
+            const int operand = command.args[0];
+            if (command.section == kMmlSectionLayer) {
+              layerOperand = operand;
+            } else {
+              channelOperand = operand;
+            }
+            break;
+          }
+          case MmlCommandKind::Soundfont: {
+            if (command.argCount == 0) break;
+            fontOperand = command.args[0];
+            break;
+          }
+          case MmlCommandKind::Transpose: {
+            if (command.argCount == 0) break;
+            const int value = static_cast<std::int8_t>(static_cast<std::uint8_t>(command.args[0]));
+            if (command.section == kMmlSectionLayer) {
+              layerTransposition = value;
+            } else {
+              channelTransposition = value;
+            }
+            break;
+          }
+          default:
+            break;
+        }
+        if (!isNoteKind(command.kind)) continue;
+        ++list.notes;
+        if (command.key < 0) {
+          ++list.notesWithoutKey;
+          continue;
+        }
+        const int key = command.key;
+        const int trackIndex = channel.index * 4 + layer.index;
+        int operand = layerOperand >= 0 ? (layerOperand & 0xFF) : (channelOperand >= 0 ? (channelOperand & 0xFF) : -1);
+        if (operand < 0) {
+          ++list.unresolvedOperands;
+          list.diagnostics.push_back("note at track " + std::to_string(trackIndex) +
+                                     " sounds before any instrument was selected");
+          continue;
+        }
+        if (layerOperand >= 0 && operand == static_cast<int>(abi.channelInstrumentSentinel)) {
+          // The layer's sentinel means "use the channel's instrument" (docs/166 §7.2).
+          if (channelOperand < 0) {
+            ++list.channelInstrumentUses;
+            ++list.unresolvedOperands;
+            list.diagnostics.push_back("note at track " + std::to_string(trackIndex) +
+                                       " uses the 0xFF channel-instrument sentinel but no channel instrument "
+                                       "was selected");
+            continue;
+          }
+          ++list.channelInstrumentUses;
+          operand = channelOperand & 0xFF;
+        }
+        // The SFX list is indexed by the engine's sfx id, not by the note: `(layerTransposition << 6) +
+        // semitone` (decomp seqplayer.c:918-923), where semitone already carries the transpositions.
+        if (operand == static_cast<int>(abi.sfxListOperand)) {
+          const int semitone = key + channelTransposition + layerTransposition;
+          const int sfxId = (layerTransposition << 6) + semitone;
+          addUse(fontOperand, operand, sfxId, trackIndex, N64UseKind::Unknown);
+          continue;
+        }
+        addUse(fontOperand, operand, key, trackIndex, N64UseKind::Unknown);
+      }
+    }
+  }
+  if (list.notes == 0) {
+    list.diagnostics.push_back("no note commands were found: the sequence sounds nothing");
+  }
+  return list;
+}
+
+// ===================================================================================================
+// 9. THE N64 SYNTHETIC WAVES (nine shapes for the Zelda64 operand range; docs/166 §7.2)
+// ===================================================================================================
+namespace {
+constexpr std::size_t kN64WaveSamples = 168;  // six PSX blocks at 44100 Hz (the SM64 round's construction)
+constexpr double kN64WaveHz = 44100.0 / static_cast<double>(kN64WaveSamples);
+}  // namespace
+
+std::vector<std::int16_t> synthesiseN64Wave(int wave) {
+  const int index = wave - 0x80;
+  if (index < 0 || index > 8) return {};
+  std::vector<std::int16_t> body(kN64WaveSamples);
+  const double amplitude = 24000.0;
+  std::uint32_t noiseState = 0x1234'5678u;
+  for (std::size_t i = 0; i < body.size(); ++i) {
+    const double phase = static_cast<double>(i) / static_cast<double>(body.size());
+    double value = 0.0;
+    switch (index) {
+      case 0:  // sawtooth
+        value = 2.0 * phase - 1.0;
+        break;
+      case 1:  // triangle
+        value = 1.0 - 4.0 * std::fabs(phase - 0.5);
+        break;
+      case 2:  // sine
+        value = std::sin(2.0 * 3.14159265358979323846 * phase);
+        break;
+      case 3:  // square
+        value = phase < 0.5 ? 1.0 : -1.0;
+        break;
+      case 4:  // noise: deterministic LCG, one body per cycle (reported as an approximation)
+        noiseState = noiseState * 1664525u + 1013904223u;
+        value = static_cast<double>((noiseState >> 16) & 0xFFFFu) / 32767.5 - 1.0;
+        break;
+      case 5:  // bell: fundamental + a decaying third harmonic (approximation)
+        value = 0.75 * std::sin(2.0 * 3.14159265358979323846 * phase) +
+                0.25 * std::sin(6.0 * 3.14159265358979323846 * phase);
+        break;
+      case 6:  // 8-pulse: 1/8 duty
+        value = std::fmod(phase * 8.0, 1.0) < 0.5 ? 1.0 : -1.0;
+        break;
+      case 7:  // 4-pulse: 1/4 duty
+        value = std::fmod(phase * 4.0, 1.0) < 0.5 ? 1.0 : -1.0;
+        break;
+      default:  // ASM noise: a second deterministic noise with a coarser step
+        noiseState = noiseState * 1103515245u + 12345u;
+        value = static_cast<double>((noiseState >> 20) & 0xFFFu) / 2047.5 - 1.0;
+        break;
+    }
+    body[i] = static_cast<std::int16_t>(std::lround(std::clamp(value, -1.0, 1.0) * amplitude));
+  }
+  return body;
+}
+
+// ---------------------------------------------------------------------------------------------------
+// 10. THE ZELDA64 BUILD (the twin of the SM64 build, sharing every encode/ARAM/report helper)
+// ---------------------------------------------------------------------------------------------------
+namespace {
+
+// The Zelda64 sample identity: a font's sample record at a given TunedSample tuning (the same record can
+// be used at different tunings by different instruments, so the tuning belongs in the key).
+struct OotSlotKey {
+  int font = 0;
+  int kind = 0;  // 0 sampled record, 1 synthetic wave
+  int sample = -1;
+  int wave = -1;
+  long long tuningPpm = 0;
+
+  [[nodiscard]] bool operator<(const OotSlotKey& other) const noexcept {
+    return std::tie(kind, font, sample, wave, tuningPpm) <
+           std::tie(other.kind, other.font, other.sample, other.wave, other.tuningPpm);
+  }
+};
+
+struct OotSlot {
+  bool ok = false;
+  std::string error;
+  std::vector<std::int16_t> pcm;
+  std::int64_t loopStart = -1;
+  double sourceRateHz = 32000.0;
+  std::uint32_t sourceBytes = 0;
+  bool synthetic = false;
+  EncodedRow encoded;
+};
+
+struct OotResolved {
+  bool ok = false;
+  std::string error;
+  int font = 0;
+  int operand = 0;
+  int key = -1;
+  int keyLow = 0;
+  int keyHigh = 127;
+  int sourceKind = 0;
+  int drumIndex = -1;
+  double pan = -1.0;
+  int envelope = -1;   // index into fontSlotMaps[font].envelopes, -1 = engine default
+  int decayIndex = 0;
+  OotSlotKey slot;
+  std::string label;
+};
+
+constexpr double kOotSampleBaseRate = 32000.0;  // docs/166 §4.3 audio spec 0
+constexpr double kEngineTicksPerSecondOot = 240.0;  // envelope delay unit derivation, see cpp comment below
+
+// The key-off release law. docs/166 does NOT state the per-decay-index rate table (docs/167 F13 calls it
+// [?]); the decomp does, so the bank uses the decomp's own law and the report names that origin instead of
+// inventing a curve: `fadeOutVel = 256 * ticksPerUpdateInvScaled / scaleInv` (decomp heap.c:25-56), i.e.
+// seconds = level01 * scaleInv / 60 for the 3-ticks-per-frame / 60 Hz audio buffer of the measured spec.
+[[nodiscard]] double ootDecayIndexReleaseSeconds(int decayIndex, double level01) {
+  if (decayIndex <= 0) return std::numeric_limits<double>::infinity();  // table[0] = 0: no fade at all
+  double scaleInv = 0.0;
+  if (decayIndex >= 251) {
+    static constexpr double kTail[5] = {0.75, 0.66, 0.5, 0.33, 0.25};
+    scaleInv = kTail[255 - decayIndex];
+  } else if (decayIndex >= 128) {
+    scaleInv = 251.0 - static_cast<double>(decayIndex);
+  } else if (decayIndex >= 16) {
+    scaleInv = 4.0 * (143.0 - static_cast<double>(decayIndex));
+  } else {
+    scaleInv = 60.0 * (23.0 - static_cast<double>(decayIndex));
+  }
+  return std::max(level01, 0.0) * scaleInv / 60.0;
+}
+
+// The OoT envelope script is linear fades of `delay` ticks to `target` levels (decomp effects.c:260-305).
+// The delay unit is the SM64 script's unit: `delay * ticksPerUpdateScaled / tickRate` = delay * 0.75 / 180
+// = delay / 240 seconds (decomp heap.c:981-983, effects.c:298), so the same 240 Hz constant as docs/165 §9.
+[[nodiscard]] Sm64EnvelopeTimes measureOotEnvelope(const Sm64Envelope& envelope, int decayIndex) {
+  Sm64EnvelopeTimes times;
+  if (envelope.points.empty()) {
+    times.sustainLevel01 = 1.0;
+  } else {
+    times.attackSeconds = static_cast<double>(envelope.points.front().ticks) / kEngineTicksPerSecondOot;
+    double level = static_cast<double>(envelope.points.front().level);
+    const double peak = level;
+    double decaySeconds = 0.0;
+    for (std::size_t i = 1; i < envelope.points.size(); ++i) {
+      decaySeconds += static_cast<double>(envelope.points[i].ticks) / kEngineTicksPerSecondOot;
+      level = static_cast<double>(envelope.points[i].level);
+    }
+    times.sustainLevel01 = std::clamp(level / static_cast<double>(kEnvelopeMax), 0.0, 1.0);
+    if (level < peak) times.decaySeconds = decaySeconds;
+  }
+  times.hangTerminal = envelope.terminal == Sm64EnvelopeTerminal::Hang;
+  const double release = ootDecayIndexReleaseSeconds(decayIndex, times.sustainLevel01);
+  times.releaseHolds = !std::isfinite(release);
+  times.releaseSeconds = release;
+  return times;
+}
+
+// Resolve the engine's raw slot selection for one use (docs/166 §7.2 laws).
+[[nodiscard]] OotResolved resolveOotUse(const SoundfontSet& set, const N64ProgramUse& use) {
+  OotResolved resolved;
+  resolved.font = use.soundfont;
+  resolved.operand = use.operand;
+  resolved.key = use.key;
+  const auto fail = [&resolved](std::string message) {
+    resolved.ok = false;
+    resolved.error = std::move(message);
+    return resolved;
+  };
+  if (use.soundfont < 0 || static_cast<std::size_t>(use.soundfont) >= set.soundfonts.size()) {
+    return fail("font " + std::to_string(use.soundfont) + " is outside the parsed " +
+                std::to_string(set.soundfonts.size()) + "-row soundfont table");
+  }
+  const Soundfont& font = set.soundfonts[static_cast<std::size_t>(use.soundfont)];
+  const FontSlotMap& slots = set.fontSlotMaps[static_cast<std::size_t>(use.soundfont)];
+  if (font.instruments.empty() && font.drums.empty() && font.samples.empty() && font.soundEffects.empty()) {
+    return fail("font " + std::to_string(use.soundfont) + " was not parsed (or has no records)");
+  }
+  const auto sampleSlot = [&](const TunedSample& tuned, int sourceKind, int drumIndex, double pan,
+                              int envelope, int decayIndex, std::string label) -> OotResolved {
+    if (tuned.sample < 0) {
+      return fail(label + " has no sample for this use (the engine plays silence: docs/166 §7.2)");
+    }
+    resolved.ok = true;
+    resolved.sourceKind = sourceKind;
+    resolved.drumIndex = drumIndex;
+    resolved.pan = pan;
+    resolved.envelope = envelope;
+    resolved.decayIndex = decayIndex;
+    resolved.slot = OotSlotKey{use.soundfont, 0, tuned.sample, -1,
+                               static_cast<long long>(std::llround(tuned.tuning * 1e6))};
+    resolved.label = std::move(label);
+    return resolved;
+  };
+  switch (use.kind) {
+    case N64UseKind::Instrument: {
+      if (use.operand < 0 || static_cast<std::size_t>(use.operand) >= slots.instrumentSlots.size()) {
+        return fail("instrument operand " + std::to_string(use.operand) + " is past font " +
+                    std::to_string(use.soundfont) + "'s " + std::to_string(slots.instrumentSlots.size()) +
+                    " instrument slots (the engine mutes it)");
+      }
+      const int realIndex = slots.instrumentSlots[static_cast<std::size_t>(use.operand)];
+      if (realIndex < 0) {
+        return fail("font " + std::to_string(use.soundfont) + " instrument slot " +
+                    std::to_string(use.operand) + " is NULL (the engine plays silence)");
+      }
+      const SoundfontInstrument& instrument = font.instruments[static_cast<std::size_t>(realIndex)];
+      const int key = use.key >= 0 ? std::clamp(use.key, 0, 127) : 60;
+      const TunedSample* zone = &instrument.normal;
+      if (key < instrument.normalLow) zone = &instrument.low;
+      else if (key > instrument.normalHigh) zone = &instrument.high;
+      resolved.keyLow = instrument.normalLow;
+      resolved.keyHigh = instrument.normalHigh;
+      const bool keySplit = instrument.low.sample >= 0 || instrument.high.sample >= 0;
+      return sampleSlot(*zone, keySplit ? 2 : 0, -1, -1.0, instrument.envelope, instrument.decayIndex,
+                        "font " + std::to_string(use.soundfont) + " instrument " +
+                            std::to_string(use.operand) + " (key " + std::to_string(key) + ")");
+    }
+    case N64UseKind::DrumList: {
+      if (use.key < 0) {
+        return fail("drum use without a note: the engine's drum id is the final semitone (docs/166 §7.2)");
+      }
+      if (static_cast<std::size_t>(use.key) >= slots.drumSlots.size()) {
+        return fail("drum semitone " + std::to_string(use.key) + " is past font " +
+                    std::to_string(use.soundfont) + "'s " + std::to_string(slots.drumSlots.size()) +
+                    " drum slots (the engine mutes it)");
+      }
+      const int realIndex = slots.drumSlots[static_cast<std::size_t>(use.key)];
+      if (realIndex < 0) {
+        return fail("font " + std::to_string(use.soundfont) + " drum slot " + std::to_string(use.key) +
+                    " is NULL (the engine plays silence)");
+      }
+      const SoundfontDrum& drum = font.drums[static_cast<std::size_t>(realIndex)];
+      resolved.drumIndex = use.key;
+      return sampleSlot(drum.sample, 1, use.key, static_cast<double>(drum.pan), drum.envelope,
+                        drum.decayIndex, "font " + std::to_string(use.soundfont) + " drum " +
+                                            std::to_string(use.key));
+    }
+    case N64UseKind::SfxList: {
+      if (use.key < 0 || static_cast<std::size_t>(use.key) >= font.soundEffects.size()) {
+        return fail("font " + std::to_string(use.soundfont) + " has no SFX entry " +
+                    std::to_string(use.key) + " (font SFX count " +
+                    std::to_string(font.soundEffects.size()) + ")");
+      }
+      const TunedSample& tuned = font.soundEffects[static_cast<std::size_t>(use.key)];
+      return sampleSlot(tuned, 3, -1, -1.0, -1, 0,
+                        "font " + std::to_string(use.soundfont) + " SFX " + std::to_string(use.key));
+    }
+    case N64UseKind::SyntheticWave: {
+      const std::vector<std::int16_t> body = synthesiseN64Wave(use.operand);
+      if (body.empty()) {
+        return fail("synthetic wave " + hex8(static_cast<std::uint32_t>(use.operand)) +
+                    " is outside the ABI's 0x80..0x88 range");
+      }
+      resolved.ok = true;
+      resolved.sourceKind = 4;
+      resolved.key = use.key >= 0 ? std::clamp(use.key, 0, 127) : 60;
+      resolved.slot = OotSlotKey{use.soundfont, 1, -1, use.operand, 0};
+      resolved.label = std::string("synthetic wave ") + hex8(static_cast<std::uint32_t>(use.operand));
+      return resolved;
+    }
+    case N64UseKind::ChannelInstrument:
+      return fail("operand 0xFF (channel-instrument sentinel) reached the bank builder unresolved");
+    case N64UseKind::Unknown:
+      break;
+  }
+  return fail("instrument operand " + std::to_string(use.operand) + " cannot be classified");
+}
+
+// Decode one slot's PCM. VADPCM goes through the shared decoder; the uncompressed codecs are converted to
+// the same PCM16 form, and the RAM-only codec is refused by name (the engine mutes it off RAM, docs/166 §7.3).
+[[nodiscard]] OotSlot buildOotSlot(const SoundfontSet& set, const OotSlotKey& key,
+                                   const N64BankOptions& options) {
+  OotSlot slot;
+  if (key.kind == 1) {
+    slot.pcm = synthesiseN64Wave(key.wave);
+    if (slot.pcm.empty()) {
+      slot.error = "the synthetic-wave generator returned no samples";
+      return slot;
+    }
+    slot.loopStart = 0;
+    slot.sourceRateHz = 44100.0;
+    slot.synthetic = true;
+    slot.ok = true;
+    return slot;
+  }
+  const Soundfont& font = set.soundfonts[static_cast<std::size_t>(key.font)];
+  if (key.sample < 0 || static_cast<std::size_t>(key.sample) >= font.samples.size()) {
+    slot.error = "font " + std::to_string(key.font) + " sample index " + std::to_string(key.sample) +
+                 " is outside the parsed records";
+    return slot;
+  }
+  const SoundfontSample& sample = font.samples[static_cast<std::size_t>(key.sample)];
+  Result<SampleSpan> span = resolveSampleSpan(sample, font.descriptor, set.audioTables, set.audiotableBytes);
+  if (!span.ok()) {
+    slot.error = "font " + std::to_string(key.font) + " sample " + std::to_string(key.sample) + ": " +
+                 sampleCodecName(sample.codec) + ": " + span.error.detail;
+    return slot;
+  }
+  if (!fitsBlob(set.audiotableBytes, span->bankOffset, span->bytes)) {
+    slot.error = "font " + std::to_string(key.font) + " sample " + std::to_string(key.sample) +
+                 " payload leaves the Audiotable segment";
+    return slot;
+  }
+  const std::span<const std::uint8_t> payload(set.audiotableBytes.data() + span->bankOffset,
+                                              static_cast<std::size_t>(span->bytes));
+  VadpcmDecodeOptions decodeOptions;
+  decodeOptions.useLoopState = true;
+  decodeOptions.maxSamples = std::max(options.maxSampleBytes / 2u, 1024u);
+  switch (sample.codec) {
+    case static_cast<int>(SampleCodec::Adpcm):
+    case static_cast<int>(SampleCodec::SmallAdpcm): {
+      decodeOptions.format =
+          sample.codec == static_cast<int>(SampleCodec::Adpcm) ? VadpcmFormat::Adpcm4Bit : VadpcmFormat::Adpcm2Bit;
+      const Result<VadpcmPcm> decoded = decodeVadpcm(payload, sample.book, &sample.loop, decodeOptions);
+      if (!decoded.ok()) {
+        slot.error = "font " + std::to_string(key.font) + " sample " + std::to_string(key.sample) +
+                     " could not be decoded: " + codeNameText(decoded.error.code) + ": " + decoded.error.detail;
+        return slot;
+      }
+      slot.pcm = decoded->pcm;
+      break;
+    }
+    case static_cast<int>(SampleCodec::S8): {
+      slot.pcm.reserve(payload.size());
+      for (const std::uint8_t byte : payload) {
+        slot.pcm.push_back(static_cast<std::int16_t>(static_cast<std::int8_t>(byte)) << 8);
+      }
+      break;
+    }
+    case static_cast<int>(SampleCodec::S16): {
+      slot.pcm.reserve(payload.size() / 2);
+      for (std::size_t at = 0; at + 1 < payload.size(); at += 2) {
+        std::int16_t value = 0;
+        (void)readS16(payload, at, &value);
+        slot.pcm.push_back(value);
+      }
+      break;
+    }
+    case static_cast<int>(SampleCodec::S16InMemory):
+      slot.error = "font " + std::to_string(key.font) + " sample " + std::to_string(key.sample) +
+                   " is CODEC_S16_INMEMORY: the engine mutes it unless it is RAM-resident (docs/166 §7.3)";
+      return slot;
+    case static_cast<int>(SampleCodec::Reverb):
+      slot.error = "font " + std::to_string(key.font) + " sample " + std::to_string(key.sample) +
+                   " is CODEC_REVERB: docs/166 §7.3 does not state its frame geometry";
+      return slot;
+    default:
+      slot.error = "font " + std::to_string(key.font) + " sample " + std::to_string(key.sample) +
+                   " has codec " + std::to_string(sample.codec) + ", which is not a documented SampleCodec";
+      return slot;
+  }
+  if (slot.pcm.empty()) {
+    slot.error = "the decoded sample is empty";
+    return slot;
+  }
+  // Playable window: a looping sample's loop start must be inside the decode; the loop's `end` is the
+  // engine's end of the looping section, and `loopNumFrames` (when set) is the total clip length.
+  const std::size_t decoded = slot.pcm.size();
+  const bool looping = sample.loop.count != 0;
+  if (looping) {
+    if (sample.loop.start >= decoded) {
+      slot.error = "the loop start is past the decoded length";
+      return slot;
+    }
+    std::size_t playable = sample.loop.end != 0 ? std::min<std::size_t>(sample.loop.end, decoded) : decoded;
+    if (playable <= sample.loop.start) {
+      slot.error = "the loop end is at/before its start";
+      return slot;
+    }
+    slot.pcm.resize(playable);
+    slot.loopStart = static_cast<std::int64_t>(sample.loop.start);
+  } else if (sample.loopNumFrames != 0 && sample.loopNumFrames < decoded) {
+    slot.pcm.resize(sample.loopNumFrames);
+  }
+  slot.sourceBytes = static_cast<std::uint32_t>(span->bytes);
+  slot.sourceRateHz = kOotSampleBaseRate * static_cast<double>(key.tuningPpm) / 1e6;
+  if (!(slot.sourceRateHz > 0.0)) slot.sourceRateHz = kOotSampleBaseRate;
+  slot.ok = true;
+  if (slot.pcm.size() > options.maxSampleBytes / 2u) {
+    slot.ok = false;
+    slot.error = "the decoded sample is larger than N64BankOptions::maxSampleBytes";
+  }
+  return slot;
+}
+
+[[nodiscard]] int fontCodecOf(const SoundfontSet& set, const OotResolved& use) {
+  if (use.slot.kind != 0 || use.slot.sample < 0) return -1;
+  const Soundfont& font = set.soundfonts[static_cast<std::size_t>(use.font)];
+  if (static_cast<std::size_t>(use.slot.sample) >= font.samples.size()) return 0;
+  return font.samples[static_cast<std::size_t>(use.slot.sample)].codec;
+}
+
+}  // namespace
+
+Result<N64BankBuild> buildZelda64Bank(const SoundfontSet& set, std::span<const N64ProgramUse> uses,
+                                      const N64BankOptions& options) {
+  Result<N64BankBuild> result;
+  N64BankBuild& build = result.value;
+  const auto fail = [&result](std::string message) {
+    result.error = Error{Code::UnsupportedValue, std::move(message), 0};
+    return result;
+  };
+  if (set.model != N64BankModel::OotSoundfont) {
+    return fail("buildZelda64Bank: the set is not an OotSoundfont set (use buildN64Bank's dispatch)");
+  }
+  if (set.soundfonts.empty() || set.audiotableBytes.empty()) {
+    return fail("buildZelda64Bank: the parsed set has no soundfonts or no Audiotable bytes");
+  }
+  if (options.maxArticulations <= 0) {
+    return fail("N64BankOptions::maxArticulations is zero: no articulation could be built");
+  }
+  build.bank.spuDest = options.spuBase;
+  build.bank.programMapIsPerSong = true;
+  build.bank.id = 0;
+  if (uses.empty()) {
+    build.diagnostics.push_back("no (instrument, key) uses were requested; the bank is empty");
+    build.fitsAram = true;
+    return result;
+  }
+
+  // ---- 1. resolve uses and decode every distinct sample payload --------------------------------
+  std::vector<OotResolved> resolved(uses.size());
+  std::map<OotSlotKey, OotSlot> slots;
+  std::map<std::string, int> unresolvedReasons;
+  std::set<int> fontsUsed;
+  int usesResolved = 0;
+  for (std::size_t i = 0; i < uses.size(); ++i) {
+    resolved[i] = resolveOotUse(set, uses[i]);
+    if (!resolved[i].ok) {
+      ++build.usesUnresolved;
+      ++unresolvedReasons[resolved[i].error];
+      continue;
+    }
+    ++usesResolved;
+    fontsUsed.insert(resolved[i].font);
+    if (slots.find(resolved[i].slot) == slots.end()) {
+      slots.emplace(resolved[i].slot, buildOotSlot(set, resolved[i].slot, options));
+    }
+  }
+  for (std::size_t i = 0; i < uses.size(); ++i) {
+    OotResolved& use = resolved[i];
+    if (!use.ok) continue;
+    const OotSlot& slot = slots.find(use.slot)->second;
+    if (!slot.ok) {
+      use.ok = false;
+      use.error = slot.error;
+      --usesResolved;
+      ++build.usesUnresolved;
+      ++unresolvedReasons[slot.error];
+    }
+  }
+  build.usesResolved = usesResolved;
+  if (usesResolved == 0) {
+    build.diagnostics.push_back("bank model: zelda64 AudioTables/Audiobank/Audiotable");
+    build.diagnostics.push_back("uses: 0 of " + std::to_string(uses.size()) + " resolved");
+    for (const auto& [reason, count] : unresolvedReasons) {
+      build.diagnostics.push_back("unresolved: " + std::to_string(count) + " use(s): " + reason);
+    }
+    result.error = Error{Code::UnsupportedValue,
+                         "buildZelda64Bank: no use resolved, so the song would sound nothing", 0};
+    return result;
+  }
+
+  // ---- 2. encode + ARAM fit (identical law to the SM64 build) ----------------------------------
+  const auto encodeAll = [&](double scale) {
+    std::size_t total = 0;
+    for (auto& [key, slot] : slots) {
+      (void)key;
+      if (!slot.ok) continue;
+      const double target = options.resampleTo44100 ? 44100.0 : slot.sourceRateHz * scale;
+      slot.encoded = encodeRow(slot.pcm, slot.loopStart, slot.sourceRateHz, target, 60.0, options);
+      if (slot.encoded.ok) total += slot.encoded.blocks.size();
+    }
+    return total;
+  };
+  const std::uint64_t usableAram =
+      options.aramBudget > options.spuBase ? options.aramBudget - options.spuBase : 0;
+  std::size_t encodedTotal = encodeAll(1.0);
+  bool fitted = encodedTotal <= usableAram;
+  bool policyExhausted = false;
+  if (!fitted && options.fitAram) {
+    for (const double scale : kAramDownshifts) {
+      if (std::fabs(scale - 1.0) < 1e-9) continue;
+      encodedTotal = encodeAll(scale);
+      if (encodedTotal <= usableAram) {
+        fitted = true;
+        break;
+      }
+    }
+    policyExhausted = !fitted;
+  }
+  build.fitsAram = fitted;
+  for (std::size_t i = 0; i < uses.size(); ++i) {
+    OotResolved& use = resolved[i];
+    if (!use.ok) continue;
+    const OotSlot& slot = slots.find(use.slot)->second;
+    if (!slot.encoded.ok) {
+      use.ok = false;
+      use.error = slot.encoded.error;
+      --usesResolved;
+      ++build.usesUnresolved;
+      ++unresolvedReasons[use.error];
+    }
+  }
+  build.usesResolved = usesResolved;
+
+  // ---- 3. bake articulations + programs --------------------------------------------------------
+  struct ArtKey {
+    OotSlotKey slot;
+    int envelope = -1;
+    int decayIndex = 0;
+    int key = -1;  // drums only
+
+    [[nodiscard]] bool operator<(const ArtKey& other) const noexcept {
+      return std::tie(slot, envelope, decayIndex, key) <
+             std::tie(other.slot, other.envelope, other.decayIndex, other.key);
+    }
+  };
+  struct ArtRow {
+    int slotIndex = 0;
+    int program = 0;
+    int drumIndex = -1;
+    EnvelopeChoice envelope;
+    bool looped = false;
+    int rateHz = 0;
+    int loopResidualCents = 0;
+  };
+  std::map<OotSlotKey, int> slotIndex;
+  int nextSlot = 0;
+  for (const auto& [key, slot] : slots) {
+    (void)slot;
+    slotIndex.emplace(key, nextSlot++);
+  }
+  std::map<ArtKey, int> articulationByKey;
+  std::map<int, int> programToArticulation;
+  std::map<int, int> articulationToProgram;
+  std::vector<ArtRow> articulationRows;
+  int nextMelodicProgram = 0;
+  std::map<std::pair<int, int>, EnvelopeChoice> envelopeCache;  // (envelope idx, decay index) -> choice
+  std::map<int, int> decayIndexRowCount;
+  for (std::size_t i = 0; i < uses.size(); ++i) {
+    const OotResolved& use = resolved[i];
+    if (!use.ok) {
+      build.modelProgram.push_back(-1);
+      build.samples.emplace_back();
+      continue;
+    }
+    const OotSlot& slot = slots.find(use.slot)->second;
+    const int slotIdx = slotIndex.find(use.slot)->second;
+    const std::pair<int, int> envelopeKey{use.envelope, use.decayIndex};
+    EnvelopeChoice choice;
+    const auto cached = envelopeCache.find(envelopeKey);
+    if (cached != envelopeCache.end()) {
+      choice = cached->second;
+    } else {
+      Sm64Envelope envelope = defaultOotEnvelope();
+      const FontSlotMap& slotMap = set.fontSlotMaps[static_cast<std::size_t>(use.font)];
+      if (use.envelope >= 0 && static_cast<std::size_t>(use.envelope) < slotMap.envelopes.size()) {
+        envelope = slotMap.envelopes[static_cast<std::size_t>(use.envelope)];
+      }
+      choice = choosePsxEnvelope(measureOotEnvelope(envelope, use.decayIndex));
+      envelopeCache.emplace(envelopeKey, choice);
+    }
+    ++decayIndexRowCount[use.decayIndex];
+    const ArtKey artKey{use.slot, use.envelope, use.decayIndex, use.drumIndex >= 0 ? use.key : -1};
+    auto artIt = articulationByKey.find(artKey);
+    if (artIt == articulationByKey.end()) {
+      const int artIndex = static_cast<int>(build.bank.articulations.size());
+      if (artIndex >= std::min<int>(options.maxArticulations, static_cast<int>(kMaxPrograms))) {
+        return fail("this song resolves to more than " + std::to_string(options.maxArticulations) +
+                    " articulations; the model's 0xA1 program operand is one byte");
+      }
+      int program = 0;
+      play::AkaoArticulation art;
+      art.adsrFields = choice.fields;
+      art.adsr = play::adsrFromFields(choice.fields.data());
+      art.unityKey = slot.encoded.unityKey;
+      art.fineTuneCents = slot.encoded.fineTuneCents;
+      art.storedRateHz = static_cast<std::uint32_t>(slot.encoded.rateHz);
+      if (use.drumIndex >= 0) {
+        if (use.drumIndex >= static_cast<int>(kMelodicProgramLimit)) {
+          return fail("drum semitone " + std::to_string(use.drumIndex) +
+                      " cannot be baked: drum programs live at " +
+                      std::to_string(play::AkaoBank::kPercussionProgramBase) +
+                      "..127 and only 64 fit (docs/167 §167.5.3)");
+        }
+        program = static_cast<int>(play::AkaoBank::kPercussionProgramBase) + use.drumIndex;
+        if (programToArticulation.count(program) != 0) {
+          return fail("two different drum rows claim the percussion program " + std::to_string(program));
+        }
+        art.drumUnityKey = art.unityKey;
+        art.percussionIndex = static_cast<std::int16_t>(use.drumIndex);
+        art.percussionPan = static_cast<std::int16_t>(
+            std::clamp(static_cast<int>(std::lround(use.pan < 0.0 ? 64.0 : use.pan)), 0, 127));
+      } else {
+        if (nextMelodicProgram >= static_cast<int>(kMelodicProgramLimit)) {
+          return fail("this song resolves to more than 64 melodic programs (0..63)");
+        }
+        program = nextMelodicProgram++;
+      }
+      build.bank.articulations.push_back(art);
+      artIt = articulationByKey.emplace(artKey, artIndex).first;
+      programToArticulation[program] = artIndex;
+      articulationToProgram[artIndex] = program;
+      ArtRow row;
+      row.slotIndex = slotIdx;
+      row.program = program;
+      row.drumIndex = use.drumIndex;
+      row.envelope = choice;
+      row.looped = slot.encoded.looped;
+      row.rateHz = slot.encoded.rateHz;
+      row.loopResidualCents = slot.encoded.loopResidualCents;
+      articulationRows.push_back(row);
+    }
+    const int artIndex = artIt->second;
+    build.modelProgram.push_back(articulationToProgram[artIndex]);
+    N64TranscodedSample sample;
+    sample.soundfont = use.font;
+    sample.program = use.operand;
+    sample.key = use.key;
+    sample.keyLow = use.keyLow;
+    sample.keyHigh = use.keyHigh;
+    sample.modelProgram = artIndex;
+    sample.sourceCodec = slot.synthetic ? -1 : fontCodecOf(set, use);
+    sample.sourceKind = use.sourceKind;
+    sample.sourceRateHz = slot.sourceRateHz;
+    sample.sourceBytes = slot.sourceBytes;
+    sample.encodedBytes = slot.encoded.blocks.size();
+    sample.pcmSamples = slot.encoded.pcmSamples;
+    sample.looped = slot.encoded.looped;
+    sample.sourceLoopSample = slot.loopStart < 0 ? 0 : static_cast<std::uint32_t>(slot.loopStart);
+    sample.encodedRateHz = slot.encoded.rateHz;
+    sample.unityKey = slot.encoded.unityKey;
+    sample.fineTuneCents = slot.encoded.fineTuneCents;
+    sample.snrDb = slot.encoded.snrDb;
+    sample.label = use.label;
+    build.samples.push_back(std::move(sample));
+    if (slot.encoded.looped) ++build.loopedSamples;
+  }
+
+  // ---- 4. lay out the sample section + absolute SPU addresses ----------------------------------
+  std::uint32_t offset = 0;
+  std::map<int, std::pair<std::uint32_t, std::uint32_t>> slotLayout;
+  for (const auto& [key, slot] : slots) {
+    if (!slot.encoded.ok) continue;
+    const std::uint32_t start = options.spuBase + offset;
+    const std::uint32_t loop =
+        slot.encoded.looped ? start + static_cast<std::uint32_t>(slot.encoded.loopBlock * 16u) : start;
+    slotLayout[slotIndex.find(key)->second] = {start, loop};
+    build.bank.samples.insert(build.bank.samples.end(), slot.encoded.blocks.begin(),
+                              slot.encoded.blocks.end());
+    offset += static_cast<std::uint32_t>(slot.encoded.blocks.size());
+  }
+  build.bank.sampleSize = offset;
+  for (std::size_t a = 0; a < build.bank.articulations.size(); ++a) {
+    const auto layout = slotLayout.find(articulationRows[a].slotIndex);
+    if (layout == slotLayout.end()) continue;
+    build.bank.articulations[a].spuStart = layout->second.first;
+    build.bank.articulations[a].spuLoop = layout->second.second;
+  }
+  build.bank.programMap.assign(kMaxPrograms, -1);
+  for (const auto& [program, art] : programToArticulation) {
+    if (program >= 0 && static_cast<std::size_t>(program) < build.bank.programMap.size()) {
+      build.bank.programMap[static_cast<std::size_t>(program)] = art;
+    }
+  }
+
+  // ---- 5. counts + report ---------------------------------------------------------------------
+  int sampleKinds[5] = {0, 0, 0, 0, 0};
+  int saturated = 0;
+  int held = 0;
+  int decayRows = 0;
+  std::uint32_t sourceBytesTotal = 0;
+  double worstSnr = 1e9;
+  int worstLoopCents = 0;
+  for (const N64TranscodedSample& sample : build.samples) {
+    if (sample.modelProgram < 0) continue;
+    ++sampleKinds[std::clamp(sample.sourceKind, 0, 4)];
+    sourceBytesTotal += sample.sourceBytes;
+    worstSnr = std::min(worstSnr, sample.snrDb);
+    worstLoopCents = std::max(worstLoopCents, std::abs(sample.fineTuneCents));
+  }
+  for (const ArtRow& row : articulationRows) {
+    if (row.envelope.saturated) ++saturated;
+    if (row.envelope.held) ++held;
+    worstLoopCents = std::max(worstLoopCents, std::abs(row.loopResidualCents));
+  }
+  for (const auto& [index, count] : decayIndexRowCount) {
+    (void)count;
+    build.decayIndexesSeen.push_back(index);
+    ++decayRows;
+  }
+  for (const auto& [key, slot] : slots) {
+    (void)key;
+    if (!slot.ok || !slot.encoded.ok || !slot.encoded.looped) continue;
+    if (std::fabs(static_cast<double>(slot.encoded.rateHz) - slot.sourceRateHz) < 0.5) {
+      ++build.exactGridSamples;
+    } else {
+      ++build.loopExtendedSamples;
+    }
+  }
+  build.sampleInstruments = sampleKinds[0];
+  build.drumInstruments = sampleKinds[1];
+  build.keySplitInstruments = sampleKinds[2];
+  build.sfxInstruments = sampleKinds[3];
+  build.syntheticWaveInstruments = sampleKinds[4];
+  build.samplesTranscoded = static_cast<int>(slotLayout.size());
+  build.sourceSampleBytes = sourceBytesTotal;
+  build.encodedSampleBytes = static_cast<std::uint32_t>(build.bank.samples.size());
+  build.worstSnrDb = build.samples.empty() || worstSnr > 100.0 ? 0.0 : worstSnr;
+  build.worstLoopCents = worstLoopCents;
+  build.envelopeRows = static_cast<int>(articulationRows.size());
+  build.envelopeSaturated = saturated;
+  build.envelopeHeld = held;
+  build.decayIndexRows = decayRows;
+  build.rows.clear();
+  for (const ArtRow& row : articulationRows) {
+    codec::akao::SourceInstrument instrument;
+    instrument.row = row.program;
+    instrument.program = row.program;
+    instrument.label = "font program " + std::to_string(row.program);
+    instrument.drumKit = row.drumIndex >= 0;
+    instrument.directArt = row.program;
+    build.rows.push_back(std::move(instrument));
+  }
+
+  const std::string songName = options.songLabel.empty() ? "this song" : ("'" + options.songLabel + "'");
+  std::string fontList;
+  for (std::size_t i = 0; i < set.sequenceFontList.size(); ++i) {
+    if (i != 0) fontList += ",";
+    fontList += std::to_string(set.sequenceFontList[i]);
+  }
+  build.diagnostics.push_back("bank model: zelda64 AudioTables/Audiobank/Audiotable (" +
+                              std::to_string(set.soundfonts.size()) + " font row(s), " +
+                              std::to_string(fontsUsed.size()) + " used by the song)");
+  build.diagnostics.push_back("font list: sequence " + std::to_string(set.sequenceId) + " [" + fontList +
+                              "] reverse operand law (docs/166 §7.4)");
+  build.diagnostics.push_back("uses: " + std::to_string(build.usesResolved) + " of " +
+                              std::to_string(uses.size()) + " resolved; kinds sample " +
+                              std::to_string(sampleKinds[0]) + ", key-split " +
+                              std::to_string(sampleKinds[2]) + ", drum " + std::to_string(sampleKinds[1]) +
+                              ", font-SFX " + std::to_string(sampleKinds[3]) + ", synthetic-wave " +
+                              std::to_string(sampleKinds[4]));
+  build.diagnostics.push_back("samples: " + std::to_string(build.samplesTranscoded) +
+                              " distinct payload(s), " + std::to_string(build.loopedSamples) + " looped; " +
+                              std::to_string(build.sourceSampleBytes) + " source bytes -> " +
+                              std::to_string(build.encodedSampleBytes) + " encoded bytes");
+  build.diagnostics.push_back("encoder: worst SNR " + std::to_string(build.worstSnrDb) +
+                              " dB; worst loop/tuning residual " + std::to_string(build.worstLoopCents) +
+                              " cents (folded into fineTuneCents)");
+  build.diagnostics.push_back("envelopes: " + std::to_string(build.envelopeRows) +
+                              " row(s) converted by measured time (" + std::to_string(build.envelopeHeld) +
+                              " hang-sustain, " + std::to_string(build.envelopeSaturated) + " saturated); " +
+                              "segment times use the 240 Hz envelope-delay unit derived in n64_bank.cpp");
+  // The decay-index gap, stated explicitly (docs/167 F13): the table is not in docs/166; this build uses
+  // the decomp's own law and says so, per index, rather than inventing a curve.
+  build.diagnostics.push_back(
+      "release: " + std::to_string(build.decayIndexRows) + " distinct adsrDecayIndex row(s) "
+      "[? docs/166 does not state the rate table; applied the decomp's own law (heap.c:25-56): "
+      "t = level * scaleInv/60 s]");
+  for (const int index : build.decayIndexesSeen) {
+    build.diagnostics.push_back("decay-index " + std::to_string(index) + ": " +
+                                std::to_string(decayIndexRowCount[index]) + " use row(s)");
+  }
+  build.diagnostics.push_back(
+      "tuning: source pitch unit 39 maps to model key 60 (decomp data.c gPitchFrequencies[39]=1.0 x the "
+      "32000 Hz resample rate; docs/166 does not state the table, docs/167 F13)");
+  if (build.fitsAram) {
+    build.diagnostics.push_back("ARAM: " + std::to_string(build.encodedSampleBytes) + " + base " +
+                                std::to_string(options.spuBase) + " = " +
+                                std::to_string(build.encodedSampleBytes + options.spuBase) + " of " +
+                                std::to_string(options.aramBudget) + " bytes: fits");
+  } else {
+    const std::uint32_t used = build.encodedSampleBytes + options.spuBase;
+    const std::uint32_t over = used > options.aramBudget ? used - options.aramBudget : 0;
+    build.diagnostics.push_back("ARAM: OVER BUDGET by " + std::to_string(over) + " bytes (" +
+                                std::to_string(used) + " of " + std::to_string(options.aramBudget) +
+                                ") for song " + songName + (policyExhausted ? " after the downshift ladder" : ""));
+  }
+  for (const auto& [reason, count] : unresolvedReasons) {
+    build.diagnostics.push_back("unresolved: " + std::to_string(count) + " use(s): " + reason);
+  }
+  result.error = Error{};
+  return result;
+}
+
+}  // namespace akseq::codec::n64

@@ -663,15 +663,15 @@ int main() {
     check(std::abs(sine[42]) > 20000, "the sine's quarter-cycle peak is near full scale");
   }
 
-  std::printf("\n=== the OotSoundfont model is refused by name (its parser is a later increment) ===\n");
+  std::printf("\n=== an empty/unparsed OotSoundfont set is refused by name ===\n");
   {
     SoundfontSet other;
     other.model = N64BankModel::OotSoundfont;
     const std::vector<N64ProgramUse> noUses;
     const auto refused = buildN64Bank(other, noUses, N64BankOptions{});
     check(!refused.ok() && refused.error.code == Code::UnsupportedValue &&
-              refused.error.detail.find("OotSoundfont") != std::string::npos,
-          "OotSoundfont => UnsupportedValue naming the model");
+              refused.error.detail.find("no soundfonts") != std::string::npos,
+          "an empty OotSoundfont set => UnsupportedValue naming the missing soundfonts");
   }
 
   std::printf("\nchecks: %d passed, %d failed\n", g_checks - g_failures, g_failures);

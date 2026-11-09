@@ -802,19 +802,19 @@ std::string invalidLoopText(const N64ImportOptions& options) {
          ") is not usable (a start >= 0 with end > start is required); no 0xC8/0xC9/0xCA pair was emitted (G6)";
 }
 
-void buildReport(const MmlSequence& mml, const N64ImportOptions& options, bool loopRequested, bool loopValid,
-                 const std::string& abiName, N64ImportStats& stats,
-                 const std::map<std::string, int>& unmapped) {
-  stats.note("source: N64 MML (" + abiName + " ABI), sequence-only import: " +
-             std::to_string(stats.sourceChannels) + " channel(s), " + std::to_string(stats.sourceLayers) +
-             " layer(s), " + std::to_string(stats.sourceCommands) + " command(s), end tick " +
-             std::to_string(std::max(0, mml.endTick)));
+// HOW THE `program:` MAPPING LINE MUST READ. The canonical mapper emits no 0xA1 program changes in either
+// entry point (that bake is docs/168 §168.6 N3's playback increment), but WHAT the caller should understand
+// differs: sequence-only has no bank at all; a full set import may have one built (the uses are resolved, the
+// bake is the next increment) or degraded (the bank path could not run - see the bank lines).
+enum class ProgramLineMode : std::uint8_t { BankNotBuilt, BankBuilt, BankDegraded };
 
-  for (const std::string& diagnostic : mml.diagnostics) stats.note("decode: " + diagnostic);
-
-  stats.note("bank: EMPTY (sequence-only; the N64 soundfont/transcode step is a later increment) - the model "
-             "carries no articulations, so this document has structure but sounds nothing");
-
+// The canonical-mapping report lines: tracks -> ... -> not-carried. Shared by the sequence-only report and the
+// full-set report so the accounting (docs/167 §167.4) is written once. The ORDER is a contract: the tests pin
+// the ordered set, and a deleted/reordered line fails there by index.
+void appendMappingReport(const N64ImportOptions& options, ProgramLineMode programMode,
+                         N64ImportStats& stats, const std::map<std::string, int>& unmapped) {
+  const bool loopValid = options.loopStartTick >= 0 && options.loopEndTick > options.loopStartTick;
+  const bool loopRequested = options.loopStartTick >= 0 || options.loopEndTick >= 0;
   if (stats.keptTracks == 0) {
     stats.note("tracks: no track carries a note; the model is empty");
   } else if (options.layerPolicy == N64ImportOptions::LayerPolicy::FirstLayerOnly) {
@@ -948,9 +948,23 @@ void buildReport(const MmlSequence& mml, const N64ImportOptions& options, bool l
                "key is already absolute)");
   }
   if (stats.programSites > 0) {
-    stats.note("program: " + std::to_string(stats.programSites) +
-               " channel(s) select an instrument/soundfont; the N64 bank is not built in this increment, so no "
-               "0xA1 ProgramChange is emitted (N2)");
+    switch (programMode) {
+      case ProgramLineMode::BankNotBuilt:
+        stats.note("program: " + std::to_string(stats.programSites) +
+                   " channel(s) select an instrument/soundfont; the N64 bank is not built in this increment, so "
+                   "no 0xA1 ProgramChange is emitted (N2)");
+        break;
+      case ProgramLineMode::BankBuilt:
+        stats.note("program: " + std::to_string(stats.programSites) +
+                   " channel(s) select an instrument/soundfont; the bank is built and the program uses are "
+                   "resolved, but the 0xA1 program-change bake into the tracks is the playback increment (N3)");
+        break;
+      case ProgramLineMode::BankDegraded:
+        stats.note("program: " + std::to_string(stats.programSites) +
+                   " channel(s) select an instrument/soundfont; the bank path could not be built (see the bank "
+                   "lines above), so no 0xA1 ProgramChange is emitted in this import (N2/N3)");
+        break;
+    }
   }
   if (stats.loops > 0) {
     const int passes = clampInt(options.loopPasses, 0, 0xFF);
@@ -988,6 +1002,654 @@ void buildReport(const MmlSequence& mml, const N64ImportOptions& options, bool l
   }
 }
 
+// THE SEQUENCE-ONLY REPORT (N1). Fixed order: source -> decode -> bank EMPTY -> the shared mapping lines.
+void buildReport(const MmlSequence& mml, const N64ImportOptions& options, const std::string& abiName,
+                 N64ImportStats& stats, const std::map<std::string, int>& unmapped) {
+  stats.note("source: N64 MML (" + abiName + " ABI), sequence-only import: " +
+             std::to_string(stats.sourceChannels) + " channel(s), " + std::to_string(stats.sourceLayers) +
+             " layer(s), " + std::to_string(stats.sourceCommands) + " command(s), end tick " +
+             std::to_string(std::max(0, mml.endTick)));
+
+  for (const std::string& diagnostic : mml.diagnostics) stats.note("decode: " + diagnostic);
+
+  stats.note("bank: EMPTY (sequence-only; the N64 soundfont/transcode step is a later increment) - the model "
+             "carries no articulations, so this document has structure but sounds nothing");
+
+  appendMappingReport(options, ProgramLineMode::BankNotBuilt, stats, unmapped);
+}
+
+// ===================================================================================================
+// N1c — the FULL SET-IMAGE import: ABI detection, the bank path, the set report.
+// ===================================================================================================
+
+template <class T>
+Result<T> okValue(T value) {
+  Result<T> result;
+  result.value = std::move(value);
+  return result;
+}
+
+template <class T>
+Result<T> failValue(Code code, std::string detail) {
+  Result<T> result;
+  result.error = Error{code, std::move(detail), 0};
+  return result;
+}
+
+// ---- ABI detection from the set's claim and the descriptor tables' SHAPE (docs/167 §167.2.9) -----
+enum class SetShape : std::uint8_t { Unknown, Sm64, Zelda64, Mixed };
+
+bool isSm64DescriptorKind(N64DescriptorKind kind) noexcept {
+  switch (kind) {
+    case N64DescriptorKind::Sm64CtlTable:
+    case N64DescriptorKind::Sm64TblTable:
+    case N64DescriptorKind::Sm64SequenceTable:
+    case N64DescriptorKind::Sm64BankSets: return true;
+    default: break;
+  }
+  return false;
+}
+
+bool isZeldaDescriptorKind(N64DescriptorKind kind) noexcept {
+  switch (kind) {
+    case N64DescriptorKind::SoundfontTable:
+    case N64DescriptorKind::SequenceTable:
+    case N64DescriptorKind::SampleBankTable:
+    case N64DescriptorKind::SequenceFontList: return true;
+    default: break;
+  }
+  return false;
+}
+
+SetShape descriptorShape(const std::vector<N64DescriptorTable>& tables) noexcept {
+  bool sm64 = false;
+  bool zelda = false;
+  for (const N64DescriptorTable& table : tables) {
+    sm64 = sm64 || isSm64DescriptorKind(table.kind);
+    zelda = zelda || isZeldaDescriptorKind(table.kind);
+  }
+  if (sm64 && zelda) return SetShape::Mixed;
+  if (sm64) return SetShape::Sm64;
+  if (zelda) return SetShape::Zelda64;
+  return SetShape::Unknown;
+}
+
+const char* shapeName(SetShape shape) noexcept {
+  switch (shape) {
+    case SetShape::Sm64: return "SM64 (.ctl/.tbl)";
+    case SetShape::Zelda64: return "Zelda64 (soundfont)";
+    case SetShape::Mixed: return "mixed";
+    case SetShape::Unknown: break;
+  }
+  return "unknown";
+}
+
+bool abiMatchesShape(MmlAbiId abi, SetShape shape) noexcept {
+  if (shape == SetShape::Unknown) return true;
+  if (shape == SetShape::Mixed) return false;
+  if (shape == SetShape::Sm64) return abi == MmlAbiId::Sm64;
+  return abi == MmlAbiId::Oot || abi == MmlAbiId::Mm;
+}
+
+struct SetAbiChoice {
+  MmlAbiId abi = MmlAbiId::Unknown;
+  std::string source;  // report text: where the resolved ABI came from
+};
+
+// The header's ABI-resolution rule. A claim that contradicts the tables is refused by name; a Zelda64-shaped set
+// that names neither Oot nor Mm is refused too (the two ABIs are DIFFERENT tables, so the shape cannot choose).
+Result<SetAbiChoice> resolveSetAbi(MmlAbiId callerClaim, MmlAbiId setHint,
+                                   const std::vector<N64DescriptorTable>* tables) {
+  const SetShape shape = tables == nullptr ? SetShape::Unknown : descriptorShape(*tables);
+  if (shape == SetShape::Mixed) {
+    return failValue<SetAbiChoice>(
+        Code::CorruptHeader,
+        "N64 set import: the AudioTables descriptor payload mixes SM64 and Zelda64 table kinds; no single ABI "
+        "can import it");
+  }
+  const MmlAbiId claim = callerClaim != MmlAbiId::Unknown ? callerClaim : setHint;
+  if (claim != MmlAbiId::Unknown) {
+    if (!abiMatchesShape(claim, shape)) {
+      return failValue<SetAbiChoice>(
+          Code::UnsupportedValue,
+          "N64 set import: the set names the " + std::string(abiIdName(claim)) +
+              " ABI, but its descriptor tables are the " + std::string(shapeName(shape)) +
+              " shape; the claim and the tables must agree");
+    }
+    SetAbiChoice choice;
+    choice.abi = claim;
+    choice.source = callerClaim != MmlAbiId::Unknown ? "the caller's override" : "the set image's hint";
+    return okValue(std::move(choice));
+  }
+  if (shape == SetShape::Sm64) {
+    SetAbiChoice choice;
+    choice.abi = MmlAbiId::Sm64;
+    choice.source = "the descriptor tables' SM64 shape";
+    return okValue(std::move(choice));
+  }
+  if (shape == SetShape::Zelda64) {
+    return failValue<SetAbiChoice>(
+        Code::UnsupportedValue,
+        "N64 set import: the descriptor tables are the Zelda64 shape but the set states neither Oot nor Mm; "
+        "the two ABIs are different opcode tables, so the ABI is refused rather than guessed (supply "
+        "N64ImportOptions::abi)");
+  }
+  return failValue<SetAbiChoice>(
+      Code::UnsupportedValue,
+      "N64 set import: the set image states no ABI (no abiHint and no AudioTables descriptor payload); supply "
+      "N64ImportOptions::abi or a set built with its descriptors");
+}
+
+// ---- descriptor payload accessors -----------------------------------------------------------------
+const N64DescriptorTable* findDescriptorTable(const std::vector<N64DescriptorTable>& tables,
+                                              N64DescriptorKind kind) noexcept {
+  for (const N64DescriptorTable& table : tables) {
+    if (table.kind == kind) return &table;
+  }
+  return nullptr;
+}
+
+AudioTableEntry audioEntryOf(const N64DescriptorEntry& entry) noexcept {
+  AudioTableEntry out;
+  out.romAddr = entry.romAddr;
+  out.size = entry.size;
+  out.medium = entry.medium;
+  out.cachePolicy = entry.cachePolicy;
+  out.shortData1 = entry.shortData1;
+  out.shortData2 = entry.shortData2;
+  out.shortData3 = entry.shortData3;
+  return out;
+}
+
+// Follow a zero-size (pointer) descriptor entry to the real one (docs/166 §3.3: the pointer chain is one hop in
+// the retail tables; a cycle/dangling target is refused, never followed forever).
+Result<int> resolveDescriptorIndex(std::span<const N64DescriptorEntry> entries, int index) {
+  const int count = static_cast<int>(entries.size());
+  for (int hop = 0; hop < 8; ++hop) {
+    if (index < 0 || index >= count) {
+      return failValue<int>(Code::CorruptHeader, "descriptor entry index " + std::to_string(index) +
+                                                     " is outside the table's " + std::to_string(count) +
+                                                     " entries");
+    }
+    const N64DescriptorEntry& entry = entries[static_cast<std::size_t>(index)];
+    if (entry.size != 0) return okValue(index);
+    const std::uint32_t target = entry.romAddr;
+    if (target >= static_cast<std::uint32_t>(count)) {
+      return failValue<int>(Code::CorruptHeader,
+                            "descriptor pointer entry " + std::to_string(index) + " points to entry " +
+                                std::to_string(target) + ", outside the table's " + std::to_string(count) +
+                                " entries");
+    }
+    index = static_cast<int>(target);
+  }
+  return failValue<int>(Code::CorruptHeader, "descriptor pointer chain longer than 8 hops");
+}
+
+// gBankSetsData (docs/165 §0 fact 16, §2.4/§10.7): the AudioTables payload's Sm64BankSets aux is the raw blob -
+// a u16 big-endian offset per sequence id from the blob start, then per sequence {u8 count; u8 bankIds[count]}
+// with the ids in REVERSE JSON order (so `chan_setbank 0` selects the first listed bank). Returns the JSON-order
+// list, which is what `collectSm64ProgramUses` indexes.
+Result<std::vector<int>> sm64BankSetForSequence(std::span<const std::uint8_t> aux, int sequenceIndex,
+                                                int sequenceCount, int bankCount) {
+  if (sequenceCount <= 0) {
+    return failValue<std::vector<int>>(Code::CorruptHeader,
+                                       "the set names no sequence count to read the bank-set offsets with");
+  }
+  if (aux.size() < 2u * static_cast<std::size_t>(sequenceCount)) {
+    return failValue<std::vector<int>>(
+        Code::CorruptHeader, "the gBankSetsData aux is " + std::to_string(aux.size()) +
+                                 " byte(s), shorter than the " + std::to_string(2 * sequenceCount) +
+                                 "-byte offset table for " + std::to_string(sequenceCount) + " sequence(s)");
+  }
+  const std::size_t at = 2u * static_cast<std::size_t>(sequenceIndex);
+  const std::uint32_t offset =
+      (static_cast<std::uint32_t>(aux[at]) << 8) | static_cast<std::uint32_t>(aux[at + 1]);
+  if (static_cast<std::uint64_t>(offset) + 1u > aux.size()) {
+    return failValue<std::vector<int>>(Code::CorruptHeader,
+                                       "the bank-set record offset " + std::to_string(offset) +
+                                           " is past the gBankSetsData aux (" + std::to_string(aux.size()) +
+                                           " bytes)");
+  }
+  const std::uint32_t count = aux[offset];
+  if (count == 0 || static_cast<std::uint64_t>(offset) + 1u + count > aux.size() || count > 128u) {
+    return failValue<std::vector<int>>(Code::CorruptHeader,
+                                       "the bank-set record for sequence " + std::to_string(sequenceIndex) +
+                                           " has " + std::to_string(count) + " bank id(s)");
+  }
+  if (bankCount <= 0) {
+    return failValue<std::vector<int>>(Code::CorruptHeader,
+                                       "the parsed SM64 bank set has no banks to resolve the bank set against");
+  }
+  std::vector<int> stored;
+  stored.reserve(count);
+  for (std::uint32_t k = 0; k < count; ++k) {
+    const int id = aux[offset + 1u + k];
+    if (id >= bankCount) {
+      return failValue<std::vector<int>>(Code::CorruptHeader,
+                                         "bank id " + std::to_string(id) + " in sequence " +
+                                             std::to_string(sequenceIndex) + "'s bank set is not below the " +
+                                             std::to_string(bankCount) + " parsed banks");
+    }
+    stored.push_back(id);
+  }
+  // JSON order is the reverse of the stored order (docs/165 §10.7).
+  return okValue(std::vector<int>(stored.rbegin(), stored.rend()));
+}
+
+// gSequenceFontTable (docs/166 §3.4): the AudioTables payload's SequenceFontList aux is the raw blob - u16
+// big-endian offsets, one per sequence id, then {u8 numFonts; u8 fontIds[numFonts]}. Returns the chosen
+// sequence's font ids, which are soundfont-table entry indices.
+Result<std::vector<int>> zeldaFontIdsForSequence(std::span<const std::uint8_t> aux, int sequenceIndex,
+                                                 int sequenceCount, int fontCount) {
+  if (aux.empty()) {
+    return failValue<std::vector<int>>(
+        Code::CorruptHeader,
+        "the set's AudioTables payload carries no SequenceFontList aux, so the sequence's font list is unknown");
+  }
+  if (sequenceCount <= 0 ||
+      aux.size() < 2u * static_cast<std::size_t>(sequenceCount)) {
+    return failValue<std::vector<int>>(
+        Code::CorruptHeader, "the SequenceFontList aux is " + std::to_string(aux.size()) +
+                                 " byte(s), shorter than the offset table for " + std::to_string(sequenceCount) +
+                                 " sequence(s)");
+  }
+  const std::size_t at = 2u * static_cast<std::size_t>(sequenceIndex);
+  const std::uint32_t offset =
+      (static_cast<std::uint32_t>(aux[at]) << 8) | static_cast<std::uint32_t>(aux[at + 1]);
+  if (static_cast<std::uint64_t>(offset) + 1u > aux.size()) {
+    return failValue<std::vector<int>>(Code::CorruptHeader,
+                                       "the font-list record offset " + std::to_string(offset) +
+                                           " is past the SequenceFontList aux (" + std::to_string(aux.size()) +
+                                           " bytes)");
+  }
+  const std::uint32_t count = aux[offset];
+  if (static_cast<std::uint64_t>(offset) + 1u + count > aux.size()) {
+    return failValue<std::vector<int>>(Code::CorruptHeader,
+                                       "the font-list record for sequence " + std::to_string(sequenceIndex) +
+                                           " names " + std::to_string(count) + " id(s) past the aux end");
+  }
+  std::vector<int> ids;
+  ids.reserve(count);
+  for (std::uint32_t k = 0; k < count; ++k) {
+    const int id = aux[offset + 1u + k];
+    if (id >= fontCount) {
+      return failValue<std::vector<int>>(Code::CorruptHeader, "font id " + std::to_string(id) + " for sequence " +
+                                                                  std::to_string(sequenceIndex) + " is outside "
+                                                                  "the soundfont table's " +
+                                                                  std::to_string(fontCount) + " entries");
+    }
+    ids.push_back(id);
+  }
+  return okValue(std::move(ids));
+}
+
+// ---- the bank phase --------------------------------------------------------------------------------
+struct BankPhase {
+  std::vector<std::string> lines;  // complete report lines, all beginning "bank: "
+  std::string label;               // the result's bankLabel
+  ProgramLineMode programMode = ProgramLineMode::BankDegraded;
+};
+
+struct SetImportContext {
+  const N64SetImage& set;
+  const std::vector<N64DescriptorTable>* tables = nullptr;
+  const MmlSequence& mml;
+  const MmlAbi& abi;
+  const N64ImportOptions& options;
+  int sequenceIndex = 0;
+  std::string sequenceLabel;  // for the bank's over-budget/report lines
+  N64Import& out;
+  BankPhase phase;
+};
+
+void fillBankRowsFromBuild(const N64BankBuild& build, N64Import& out) {
+  N64ImportStats& stats = out.stats;
+  out.bank = build.bank;
+  out.samples = build.samples;
+  out.instrumentRows = build.rows;
+  out.programArtIds.assign(out.bank.articulations.size(), -1);
+  for (std::size_t i = 0; i < build.samples.size(); ++i) {
+    const int program = build.samples[i].modelProgram;
+    if (program < 0 || static_cast<std::size_t>(program) >= out.programArtIds.size()) continue;
+    if (out.programArtIds[static_cast<std::size_t>(program)] < 0) {
+      out.programArtIds[static_cast<std::size_t>(program)] = static_cast<int>(i);
+    }
+  }
+  out.hasBank = true;
+  stats.bankBuilt = true;
+  stats.bankArticulations = static_cast<int>(out.bank.articulations.size());
+  stats.bankUsesResolved = build.usesResolved;
+  stats.bankUsesUnresolved = build.usesUnresolved;
+  stats.bankSamples = build.samplesTranscoded;
+  stats.bankSourceSampleBytes = static_cast<int>(build.sourceSampleBytes);
+  stats.bankEncodedSampleBytes = static_cast<int>(build.encodedSampleBytes);
+  stats.bankLoopedSamples = build.loopedSamples;
+  stats.bankEnvelopeSaturated = build.envelopeSaturated;
+  stats.bankFitsAram = build.fitsAram;
+  stats.bankWorstSnrDb = build.worstSnrDb;
+  stats.bankWorstLoopCents = build.worstLoopCents;
+}
+
+std::string plusMinusBytes(bool fits) { return fits ? "fits the ARAM window" : "OVER BUDGET"; }
+
+// SM64 (`Sm64Ctl`): sound_data.ctl = the set's Soundfont blob, sound_data.tbl = its SampleBank blob; parse the
+// ALSeqFile banks, decode the sequence's bank set from the set's descriptors, collect the program uses and
+// transcoded the PS1 bank (docs/167 §167.2.5/§167.5; docs/168 N2b is the landed implementation).
+void sm64BankPhase(SetImportContext& ctx) {
+  N64ImportStats& stats = ctx.out.stats;
+  BankPhase& phase = ctx.phase;
+  stats.bankBuildAttempted = true;
+
+  const std::span<const std::uint8_t> ctl = ctx.set.blob(N64BlobKind::Soundfont, 0);
+  const std::span<const std::uint8_t> tbl = ctx.set.blob(N64BlobKind::SampleBank, 0);
+  if (ctl.empty() || tbl.empty()) {
+    phase.label = "N64 SM64 bank (EMPTY: the set carries no sound_data.ctl/.tbl blobs)";
+    phase.lines.push_back(
+        "bank: EMPTY (the SM64 bank model needs a Soundfont blob = sound_data.ctl and a SampleBank blob = "
+        "sound_data.tbl; this set carries " +
+        std::string(ctl.empty() ? "no .ctl" : "a .ctl") + " and " +
+        std::string(tbl.empty() ? "no .tbl" : "a .tbl") +
+        ", so no bank could be built; the sequence's model still imported - N2b)");
+    phase.programMode = ProgramLineMode::BankDegraded;
+    return;
+  }
+  const auto parsed = parseSm64BankSet(ctl, tbl);
+  if (!parsed.ok()) {
+    phase.label = "N64 SM64 bank (EMPTY: the .ctl/.tbl blobs could not be parsed)";
+    phase.lines.push_back("bank: EMPTY (the set's SM64 bank blobs could not be parsed: " +
+                          std::string(base::codeName(parsed.error.code)) + ": " + parsed.error.detail +
+                          "; the sequence's model still imported - N2b)");
+    phase.programMode = ProgramLineMode::BankDegraded;
+    return;
+  }
+  SoundfontSet soundfonts = *parsed;
+  stats.bankRecords = static_cast<int>(soundfonts.sm64.banks.size());
+  phase.lines.push_back("bank: SM64 .ctl/.tbl: " + std::to_string(stats.bankRecords) +
+                        " ALSeqFile bank record(s) parsed");
+
+  // THE SEQUENCE'S BANK SET. The descriptor payload's Sm64BankSets aux is the raw gBankSetsData; its offset
+  // table has one entry per SEQUENCE, so it is only usable when the descriptor's sequence-table count agrees
+  // with the set's Sequence blobs (the indices must line up). Otherwise the collector's documented fallback is
+  // used and the reason is named (never a silent guess).
+  std::vector<int> bankSet;
+  std::string bankSetNote;
+  const N64DescriptorTable* bankSetsTable =
+      ctx.tables == nullptr ? nullptr : findDescriptorTable(*ctx.tables, N64DescriptorKind::Sm64BankSets);
+  const N64DescriptorTable* sequenceTable =
+      ctx.tables == nullptr ? nullptr : findDescriptorTable(*ctx.tables, N64DescriptorKind::Sm64SequenceTable);
+  const int setSequences = static_cast<int>(ctx.set.blobCount(N64BlobKind::Sequence));
+  if (bankSetsTable == nullptr) {
+    bankSetNote = "no Sm64BankSets aux in the set's AudioTables payload";
+  } else if (sequenceTable != nullptr &&
+             static_cast<int>(sequenceTable->entries.size()) != setSequences) {
+    bankSetNote = "the descriptor's sequence table has " + std::to_string(sequenceTable->entries.size()) +
+                  " entries but the set carries " + std::to_string(setSequences) +
+                  " Sequence blob(s), so the indices cannot be aligned";
+  } else {
+    const int sequenceCount =
+        sequenceTable != nullptr ? static_cast<int>(sequenceTable->entries.size()) : setSequences;
+    const auto ids = sm64BankSetForSequence(bankSetsTable->aux, ctx.sequenceIndex, sequenceCount,
+                                            stats.bankRecords);
+    if (ids.ok()) {
+      bankSet = ids.value;
+      std::string list;
+      for (const int id : bankSet) {
+        if (!list.empty()) list += ",";
+        list += std::to_string(id);
+      }
+      bankSetNote = "gBankSetsData bank set [" + list + "]";
+    } else {
+      bankSetNote = "the gBankSetsData bank set could not be decoded (" +
+                    std::string(base::codeName(ids.error.code)) + ": " + ids.error.detail + ")";
+    }
+  }
+  N64ProgramUseList uses = collectSm64ProgramUses(ctx.mml, ctx.abi, bankSet);
+  stats.bankUses = static_cast<int>(uses.uses.size());
+  phase.lines.push_back("bank: program uses: " + std::to_string(uses.uses.size()) + " unique use(s) (" +
+                        std::to_string(uses.usesDeduped) + " deduped, " +
+                        std::to_string(uses.unresolvedOperands) + " unresolved operand(s)); " + bankSetNote);
+  for (const std::string& diagnostic : uses.diagnostics) phase.lines.push_back("bank: " + diagnostic);
+
+  N64BankOptions bankOptions = ctx.options.bank;
+  if (bankOptions.songLabel.empty()) bankOptions.songLabel = ctx.sequenceLabel;
+  Result<N64BankBuild> built = buildN64Bank(soundfonts, uses.uses, bankOptions);
+  if (!built.ok()) {
+    phase.label = "N64 SM64 bank (EMPTY: the transcode refused)";
+    phase.lines.push_back("bank: EMPTY (the SM64 bank build refused: " +
+                          std::string(base::codeName(built.error.code)) + ": " + built.error.detail +
+                          "; the sequence's model still imported - N2b)");
+    for (const std::string& diagnostic : built.value.diagnostics) {
+      phase.lines.push_back("bank: " + diagnostic);
+    }
+    phase.programMode = ProgramLineMode::BankDegraded;
+    return;
+  }
+  const N64BankBuild& build = built.value;
+  fillBankRowsFromBuild(build, ctx.out);
+  phase.label = "N64 SM64 bank (" + std::to_string(stats.bankRecords) + " bank record(s), " +
+                std::to_string(stats.bankArticulations) + " articulation(s), " +
+                std::to_string(stats.bankSamples) + " sample(s))";
+  phase.lines.push_back(
+      "bank: transcode: " + std::to_string(stats.bankUsesResolved) + " of " +
+      std::to_string(stats.bankUses) + " program use(s) resolved to " +
+      std::to_string(stats.bankArticulations) + " articulation(s) from " + std::to_string(stats.bankSamples) +
+      " transcoded sample payload(s) (" + std::to_string(stats.bankSourceSampleBytes) + " source -> " +
+      std::to_string(stats.bankEncodedSampleBytes) + " PSX-ADPCM bytes); ARAM " +
+      plusMinusBytes(stats.bankFitsAram) + "; worst SNR " +
+      std::to_string(static_cast<int>(std::lround(stats.bankWorstSnrDb))) + " dB; worst loop " +
+      std::to_string(stats.bankWorstLoopCents) + " cent");
+  for (const std::string& diagnostic : soundfonts.diagnostics) phase.lines.push_back("bank: " + diagnostic);
+  for (const std::string& diagnostic : build.diagnostics) phase.lines.push_back("bank: " + diagnostic);
+  phase.programMode = ProgramLineMode::BankBuilt;
+}
+
+// ZELDA64 (`OotSoundfont`): resolve the sequence's font list and parse the referenced soundfonts + sample
+// spans, then ATTEMPT the build. Until the parallel OotSoundfont transcode lands the build refuses by name and
+// this returns a DEGRADED result: the model is complete, the bank is empty, and the report says exactly why.
+void zeldaBankPhase(SetImportContext& ctx) {
+  N64ImportStats& stats = ctx.out.stats;
+  BankPhase& phase = ctx.phase;
+  stats.bankBuildAttempted = true;
+  phase.programMode = ProgramLineMode::BankDegraded;
+
+  if (ctx.tables == nullptr) {
+    phase.label = "N64 Zelda64 bank (EMPTY: the set carries no AudioTables descriptor payload)";
+    phase.lines.push_back(
+        "bank: EMPTY (degraded: the set carries no AudioTables descriptor payload, so the Zelda64 soundfonts "
+        "cannot be resolved; the sequence's model still imported - N2b)");
+    return;
+  }
+  const N64DescriptorTable* soundfontTable =
+      findDescriptorTable(*ctx.tables, N64DescriptorKind::SoundfontTable);
+  const N64DescriptorTable* sampleBankTable =
+      findDescriptorTable(*ctx.tables, N64DescriptorKind::SampleBankTable);
+  const N64DescriptorTable* fontList =
+      findDescriptorTable(*ctx.tables, N64DescriptorKind::SequenceFontList);
+  const N64DescriptorTable* sequenceTable =
+      findDescriptorTable(*ctx.tables, N64DescriptorKind::SequenceTable);
+  const std::span<const std::uint8_t> soundfontBlob = ctx.set.blob(N64BlobKind::Soundfont, 0);
+  const std::span<const std::uint8_t> sampleBankBlob = ctx.set.blob(N64BlobKind::SampleBank, 0);
+  if (soundfontTable == nullptr || soundfontBlob.empty()) {
+    phase.label = "N64 Zelda64 bank (EMPTY: the set carries no soundfont to parse)";
+    phase.lines.push_back(
+        "bank: EMPTY (degraded: the Zelda64 bank model needs a SoundfontTable descriptor and a Soundfont blob "
+        "(the Audiobank segment); this set carries " +
+        std::string(soundfontTable == nullptr ? "no table" : "a table") + " and " +
+        std::string(soundfontBlob.empty() ? "no blob" : "a blob") +
+        "; the sequence's model still imported - N2b)");
+    return;
+  }
+  if (sampleBankTable == nullptr || sampleBankBlob.empty()) {
+    phase.label = "N64 Zelda64 bank (EMPTY: the set carries no sample bank to resolve samples against)";
+    phase.lines.push_back(
+        "bank: EMPTY (degraded: the Zelda64 bank model needs a SampleBankTable descriptor and a SampleBank blob "
+        "(the Audiotable segment); this set carries " +
+        std::string(sampleBankTable == nullptr ? "no table" : "a table") + " and " +
+        std::string(sampleBankBlob.empty() ? "no blob" : "a blob") +
+        "; the sequence's model still imported - N2b)");
+    return;
+  }
+
+  // ---- the sequence's font list (docs/166 §3.4) ---------------------------------------------------
+  std::vector<int> fontIds;
+  std::string fontListNote;
+  if (fontList == nullptr || fontList->aux.empty()) {
+    fontListNote = "the set's AudioTables payload carries no SequenceFontList aux, so the sequence's font list "
+                   "is unknown";
+  } else {
+    const int sequenceCount =
+        sequenceTable != nullptr ? static_cast<int>(sequenceTable->entries.size())
+                                 : static_cast<int>(ctx.set.blobCount(N64BlobKind::Sequence));
+    const auto ids = zeldaFontIdsForSequence(fontList->aux, ctx.sequenceIndex, sequenceCount,
+                                             static_cast<int>(soundfontTable->entries.size()));
+    if (ids.ok()) {
+      fontIds = ids.value;
+    } else {
+      fontListNote = "the sequence's font list could not be read (" +
+                     std::string(base::codeName(ids.error.code)) + ": " + ids.error.detail + ")";
+    }
+  }
+
+  // ---- parse the referenced soundfonts and resolve every sample span -------------------------------
+  AudioTables audioTables;  // the n64_soundfont shape resolveSampleSpan needs (converted below)
+  audioTables.soundFontTable.entries.reserve(soundfontTable->entries.size());
+  for (const N64DescriptorEntry& entry : soundfontTable->entries) {
+    audioTables.soundFontTable.entries.push_back(audioEntryOf(entry));
+  }
+  audioTables.sampleBankTable.entries.reserve(sampleBankTable->entries.size());
+  for (const N64DescriptorEntry& entry : sampleBankTable->entries) {
+    audioTables.sampleBankTable.entries.push_back(audioEntryOf(entry));
+  }
+  std::vector<Soundfont> fonts;
+  std::vector<std::string> parseNotes;
+  int samplesResolved = 0;
+  int samplesRefused = 0;
+  int instruments = 0;
+  int drums = 0;
+  for (const int fontId : fontIds) {
+    const auto resolvedIndex = resolveDescriptorIndex(soundfontTable->entries, fontId);
+    if (!resolvedIndex.ok()) {
+      parseNotes.push_back("font " + std::to_string(fontId) + ": " + resolvedIndex.error.detail);
+      continue;
+    }
+    const N64DescriptorEntry& entry = soundfontTable->entries[static_cast<std::size_t>(resolvedIndex.value)];
+    const SoundfontDescriptor descriptor = describeSoundfont(audioEntryOf(entry), resolvedIndex.value);
+    if (descriptor.segmentOffset > soundfontBlob.size() ||
+        descriptor.segmentSize > soundfontBlob.size() - descriptor.segmentOffset) {
+      parseNotes.push_back("font " + std::to_string(fontId) + ": the descriptor's segment [" +
+                           std::to_string(descriptor.segmentOffset) + ", +" +
+                           std::to_string(descriptor.segmentSize) + ") leaves the " +
+                           std::to_string(soundfontBlob.size()) + "-byte Audiobank blob");
+      continue;
+    }
+    const auto parsedFont =
+        parseSoundfont(soundfontBlob.subspan(descriptor.segmentOffset, descriptor.segmentSize), descriptor);
+    if (!parsedFont.ok()) {
+      parseNotes.push_back("font " + std::to_string(fontId) + ": " +
+                           std::string(base::codeName(parsedFont.error.code)) + ": " + parsedFont.error.detail);
+      continue;
+    }
+    Soundfont font = *parsedFont;
+    instruments += static_cast<int>(font.instruments.size());
+    drums += static_cast<int>(font.drums.size());
+    for (const SoundfontSample& sample : font.samples) {
+      const auto span = resolveSampleSpan(sample, descriptor, audioTables, sampleBankBlob);
+      if (span.ok()) {
+        ++samplesResolved;
+      } else {
+        ++samplesRefused;
+        if (parseNotes.size() < 8) {
+          parseNotes.push_back("font " + std::to_string(fontId) + " sample " +
+                               std::to_string(sample.sampleOffset) + ": " +
+                               std::string(base::codeName(span.error.code)) + ": " + span.error.detail);
+        }
+      }
+    }
+    fonts.push_back(std::move(font));
+  }
+  stats.bankRecords = static_cast<int>(fonts.size());
+  stats.zeldaFonts = static_cast<int>(fonts.size());
+  stats.zeldaSamplesResolved = samplesResolved;
+  stats.zeldaSamplesRefused = samplesRefused;
+  phase.lines.push_back("bank: Zelda64 set: " + std::to_string(fontIds.size()) +
+                        " soundfont(s) referenced by the sequence's font list; " + std::to_string(fonts.size()) +
+                        " parsed (" + std::to_string(instruments) + " instrument(s), " +
+                        std::to_string(drums) + " drum(s)); " + std::to_string(samplesResolved) +
+                        " sample payload span(s) resolved, " + std::to_string(samplesRefused) + " refused; " +
+                        std::to_string(sampleBankBlob.size()) + " sample-bank byte(s)");
+  if (!fontListNote.empty()) phase.lines.push_back("bank: " + fontListNote);
+  for (const std::string& note : parseNotes) phase.lines.push_back("bank: " + note);
+
+  // ---- the build attempt: succeeds when the parallel OotSoundfont transcode lands ------------------
+  SoundfontSet soundfonts;
+  soundfonts.model = N64BankModel::OotSoundfont;
+  soundfonts.soundfonts = std::move(fonts);
+  soundfonts.sequenceFontList = fontIds;
+  soundfonts.diagnostics = std::move(parseNotes);
+  N64BankOptions bankOptions = ctx.options.bank;
+  if (bankOptions.songLabel.empty()) bankOptions.songLabel = ctx.sequenceLabel;
+  Result<N64BankBuild> built = buildN64Bank(soundfonts, {}, bankOptions);
+  if (built.ok() && !built.value.bank.articulations.empty()) {
+    fillBankRowsFromBuild(built.value, ctx.out);
+    phase.label = "N64 Zelda64 bank (" + std::to_string(stats.bankRecords) + " soundfont(s), " +
+                  std::to_string(stats.bankArticulations) + " articulation(s))";
+    phase.lines.push_back("bank: transcode: " + std::to_string(stats.bankArticulations) +
+                          " articulation(s) from " + std::to_string(stats.bankSamples) +
+                          " transcoded sample payload(s) (" + std::to_string(stats.bankSourceSampleBytes) +
+                          " source -> " + std::to_string(stats.bankEncodedSampleBytes) +
+                          " PSX-ADPCM bytes); ARAM " + plusMinusBytes(stats.bankFitsAram));
+    for (const std::string& diagnostic : built.value.diagnostics) {
+      phase.lines.push_back("bank: " + diagnostic);
+    }
+    phase.programMode = ProgramLineMode::BankBuilt;
+    return;
+  }
+  const std::string why =
+      built.ok() ? "the builder returned an empty bank (no Zelda64 program-use collector exists yet)"
+                 : std::string(base::codeName(built.error.code)) + ": " + built.error.detail;
+  phase.label = "N64 Zelda64 bank (EMPTY: the OotSoundfont transcode path is not built yet)";
+  phase.lines.push_back(
+      "bank: EMPTY (degraded: the Zelda64 soundfont transcode path is not built yet - " + why +
+      "; the sequence's canonical model is complete and imported - N2b)");
+  for (const std::string& diagnostic : built.value.diagnostics) {
+    phase.lines.push_back("bank: " + diagnostic);
+  }
+  phase.programMode = ProgramLineMode::BankDegraded;
+}
+
+// ---- the full-set report --------------------------------------------------------------------------
+// Fixed order: set -> abi -> sequence -> decode diagnostics -> decode census -> bank lines -> the mapping lines.
+void buildSetReport(const N64SetImage& set, const MmlSequence& mml, const N64ImportOptions& options,
+                    MmlAbiId abiId, const std::string& abiName, const std::string& abiSource,
+                    int sequenceIndex, const std::string& sequenceName, int sequenceBytes,
+                    const BankPhase& phase, N64ImportStats& stats,
+                    const std::map<std::string, int>& unmapped) {
+  const std::string sourceName = set.sourceName.empty() ? std::string("N64 set image") : set.sourceName;
+  stats.note("set: " + sourceName + "; " + std::to_string(set.blobs.size()) + " blob(s): AudioTables x" +
+             std::to_string(set.blobCount(N64BlobKind::AudioTables)) + ", Sequence x" +
+             std::to_string(set.blobCount(N64BlobKind::Sequence)) + ", Soundfont x" +
+             std::to_string(set.blobCount(N64BlobKind::Soundfont)) + ", SampleBank x" +
+             std::to_string(set.blobCount(N64BlobKind::SampleBank)) + ", SfxTable x" +
+             std::to_string(set.blobCount(N64BlobKind::SfxTable)) + ", EngineTable x" +
+             std::to_string(set.blobCount(N64BlobKind::EngineTable)));
+  stats.note("abi: " + abiName + " (from " + abiSource + ")");
+  std::string sequenceLine = "sequence: blob " + std::to_string(sequenceIndex);
+  if (!sequenceName.empty()) sequenceLine += " '" + sequenceName + "'";
+  sequenceLine += " (" + std::to_string(sequenceBytes) + " byte(s))";
+  stats.note(std::move(sequenceLine));
+  for (const std::string& diagnostic : mml.diagnostics) stats.note("decode: " + diagnostic);
+  stats.note("decode: " + std::to_string(stats.decode.commands) + " command(s), " +
+             std::to_string(stats.decode.notes) + " note(s), " + std::to_string(stats.decode.callExpansions) +
+             " call expansion(s), " + std::to_string(stats.decode.loopPasses) + " loop pass(es), " +
+             std::to_string(stats.decode.jumpsFollowed) + " jump(s), " +
+             std::to_string(stats.decode.unknownCommands) + " unknown command(s), " +
+             std::to_string(stats.decode.truncatedReads) + " truncated read(s), " +
+             std::to_string(stats.decode.depthRefusals) + " depth refusal(s)");
+  for (const std::string& line : phase.lines) stats.note(line);
+  (void)abiId;
+  appendMappingReport(options, phase.programMode, stats, unmapped);
+}
+
 [[nodiscard]] Result<N64Import> fail(Code code, std::string detail) {
   Result<N64Import> result;
   result.error = Error{code, std::move(detail), 0};
@@ -1012,30 +1674,18 @@ int eventRank(std::uint8_t opcode) noexcept {
 
 void N64ImportStats::note(std::string text) { diagnostics.push_back(std::move(text)); }
 
-Result<N64Import> importN64SequenceOnly(const MmlSequence& mml, const MmlAbi& abi,
-                                        const N64ImportOptions& options) {
-  // ---- 1. the ABI is not a guess ---------------------------------------------------------------
-  if (abi.id == MmlAbiId::Unknown) {
-    return fail(Code::UnsupportedValue,
-                "N64 import: the ABI is Unknown; a sequence-only import needs the ABI's own opcode table "
-                "(MmlAbiId::Sm64/Oot/Mm)");
-  }
-  if (mml.abi != MmlAbiId::Unknown && mml.abi != abi.id) {
-    return fail(Code::UnsupportedValue,
-                "N64 import: the neutral decode was made for the " + std::string(abiIdName(mml.abi)) +
-                    " ABI, but the " + std::string(abiIdName(abi.id)) +
-                    " ABI table was supplied (the import refuses a table mismatch instead of guessing)");
-  }
+namespace {
 
-  N64Import out;
+// THE ONE CANONICAL MAPPING. Both entry points call this: `importN64SequenceOnly` hands in the caller's neutral
+// decode, `importN64Set` hands in the walker's output for the set's chosen Sequence blob. The report is built
+// by the caller (the sequence-only and full-set reports have different prefixes but share
+// `appendMappingReport`), so the mapped MODEL can never differ between the two entry points.
+void mapDecodedSequence(const MmlSequence& mml, const MmlAbi& abi, const N64ImportOptions& options,
+                        N64Import& out, std::map<std::string, int>& unmapped) {
+  N64ImportStats& stats = out.stats;
   out.abi = abi.id;
   out.mml = mml;
   out.versionText = "N64 MML (" + abiLabel(abi) + " ABI)";
-  out.bankLabel = "N64 sample bank (EMPTY: sequence-only import, bank not built)";
-  out.gameName.clear();
-  out.hasBank = false;  // the NDS `hasBank` convention: sequence-only
-  N64ImportStats& stats = out.stats;
-  std::map<std::string, int> unmapped;
 
   // ---- 2. what the source carried ---------------------------------------------------------------
   for (const MmlChannel& channel : mml.channels) {
@@ -1157,7 +1807,6 @@ Result<N64Import> importN64SequenceOnly(const MmlSequence& mml, const MmlAbi& ab
 
   // ---- 6. loop + End, sort, and the model tracks ------------------------------------------------
   const bool loopValid = options.loopStartTick >= 0 && options.loopEndTick > options.loopStartTick;
-  const bool loopRequested = options.loopStartTick >= 0 || options.loopEndTick >= 0;
   for (PendingTrack& pendingTrack : pending) {
     int lastEventTick = -1;
     for (const Event& event : pendingTrack.events) lastEventTick = std::max(lastEventTick, event.tick);
@@ -1234,13 +1883,170 @@ Result<N64Import> importN64SequenceOnly(const MmlSequence& mml, const MmlAbi& ab
   stats.droppedEvents = stats.priorityEvents + stats.pitchBendEvents + stats.perNotePanEvents +
                         stats.randomEvents + stats.engineEvents + stats.filterEvents +
                         stats.selfModifyingEvents + stats.unmappedEvents;
+}
 
-  // ---- 10. the report --------------------------------------------------------------------------
-  buildReport(mml, options, loopRequested, loopValid, abiLabel(abi), stats, unmapped);
+}  // namespace
+
+Result<N64Import> importN64SequenceOnly(const MmlSequence& mml, const MmlAbi& abi,
+                                        const N64ImportOptions& options) {
+  // ---- the ABI is not a guess ------------------------------------------------------------------
+  if (abi.id == MmlAbiId::Unknown) {
+    return fail(Code::UnsupportedValue,
+                "N64 import: the ABI is Unknown; a sequence-only import needs the ABI's own opcode table "
+                "(MmlAbiId::Sm64/Oot/Mm)");
+  }
+  if (mml.abi != MmlAbiId::Unknown && mml.abi != abi.id) {
+    return fail(Code::UnsupportedValue,
+                "N64 import: the neutral decode was made for the " + std::string(abiIdName(mml.abi)) +
+                    " ABI, but the " + std::string(abiIdName(abi.id)) +
+                    " ABI table was supplied (the import refuses a table mismatch instead of guessing)");
+  }
+
+  N64Import out;
+  out.bankLabel = "N64 sample bank (EMPTY: sequence-only import, bank not built)";
+  out.gameName.clear();
+  out.hasBank = false;  // the NDS `hasBank` convention: sequence-only
+  std::map<std::string, int> unmapped;
+  mapDecodedSequence(mml, abi, options, out, unmapped);
+  buildReport(out.mml, options, abiLabel(abi), out.stats, unmapped);
 
   Result<N64Import> result;
   result.value = std::move(out);
   return result;
+}
+
+Result<N64Import> importN64Set(const N64SetImage& set, const N64ImportOptions& options) {
+  // ---- 1. a set image with no bytes is not a set image ------------------------------------------
+  if (set.bytes.empty()) {
+    return fail(Code::TooSmall,
+                "N64 set import: the set image carries no bytes; an imported set must be built by "
+                "buildSetImage/buildSetFromExtractedFiles or parsed by parseSetImage first");
+  }
+  // ---- 2. sequence selection -------------------------------------------------------------------
+  const int sequenceCount = static_cast<int>(set.blobCount(N64BlobKind::Sequence));
+  if (sequenceCount <= 0) {
+    return fail(Code::NoSequence,
+                "N64 set import: the set image carries no Sequence blob; there is nothing to import");
+  }
+  if (options.sequenceIndex < 0 || options.sequenceIndex >= sequenceCount) {
+    return fail(Code::UnsupportedValue,
+                "N64 set import: sequence index " + std::to_string(options.sequenceIndex) +
+                    " is outside the set's " + std::to_string(sequenceCount) + " Sequence blob(s)");
+  }
+  const std::span<const std::uint8_t> sequenceBytes =
+      set.blob(N64BlobKind::Sequence, options.sequenceIndex);
+  if (sequenceBytes.empty()) {
+    return fail(Code::TooSmall, "N64 set import: the set's Sequence blob " +
+                                    std::to_string(options.sequenceIndex) + " is empty");
+  }
+  std::string sequenceName;
+  {
+    int seen = 0;
+    for (const N64SetBlob& blob : set.blobs) {
+      if (blob.kind != N64BlobKind::Sequence) continue;
+      if (seen == options.sequenceIndex) {
+        sequenceName = blob.name;
+        break;
+      }
+      ++seen;
+    }
+  }
+
+  // ---- 3. descriptor payload (needed for detection, the bank set, and the Zelda64 fonts) --------
+  std::vector<N64DescriptorTable> tables;
+  bool haveTables = false;
+  const std::span<const std::uint8_t> audioTablesBlob = set.blob(N64BlobKind::AudioTables, 0);
+  if (!audioTablesBlob.empty()) {
+    auto parsedTables = parseAudioTables(audioTablesBlob);
+    if (!parsedTables.ok()) {
+      Result<N64Import> result;
+      result.error = Error{parsedTables.error.code,
+                           "N64 set import: the set's AudioTables descriptor payload could not be parsed: " +
+                               parsedTables.error.detail,
+                           parsedTables.error.offset};
+      return result;
+    }
+    tables = std::move(parsedTables.value);
+    haveTables = true;
+  }
+
+  // ---- 4. the ABI is resolved from the set's claim, then its descriptor shape --------------------
+  const auto abiChoice = resolveSetAbi(options.abi, set.abiHint, haveTables ? &tables : nullptr);
+  if (!abiChoice.ok()) {
+    return fail(abiChoice.error.code, abiChoice.error.detail);
+  }
+  const MmlAbi* abiRow = mmlAbi(abiChoice.value.abi);
+  if (abiRow == nullptr) {
+    return fail(Code::UnsupportedValue,
+                "N64 set import: the resolved ABI " + std::string(abiIdName(abiChoice.value.abi)) +
+                    " has no opcode table in this build");
+  }
+
+  // ---- 5. decode the chosen sequence with that ABI's row ---------------------------------------
+  MmlDecodeOptions decodeOptions;
+  decodeOptions.length = static_cast<std::uint32_t>(sequenceBytes.size());
+  MmlDecodeStats decodeStats;
+  const auto decoded = decodeMmlSequence(sequenceBytes, abiRow->id, decodeOptions, &decodeStats);
+  if (!decoded.ok()) {
+    Result<N64Import> result;
+    result.error = Error{decoded.error.code,
+                         "N64 set import: the set's Sequence blob " + std::to_string(options.sequenceIndex) +
+                             (sequenceName.empty() ? std::string() : " '" + sequenceName + "'") +
+                             " did not decode with the " + std::string(abiIdName(abiRow->id)) +
+                             " ABI: " + decoded.error.detail,
+                         decoded.error.offset};
+    return result;
+  }
+
+  // ---- 6. the canonical mapper (the same one the sequence-only entry point uses) ----------------
+  N64Import out;
+  out.gameName = set.sourceName;
+  std::map<std::string, int> unmapped;
+  mapDecodedSequence(*decoded, *abiRow, options, out, unmapped);
+  out.stats.decode = decodeStats;
+
+  // ---- 7. the bank path, per bank model -------------------------------------------------------
+  SetImportContext ctx{set,
+                       haveTables ? &tables : nullptr,
+                       out.mml,
+                       *abiRow,
+                       options,
+                       options.sequenceIndex,
+                       sequenceName.empty() ? std::string("sequence ") + std::to_string(options.sequenceIndex)
+                                            : sequenceName,
+                       out,
+                       BankPhase{}};
+  if (abiRow->bankModel == MmlAbi::BankModel::Sm64Ctl) {
+    sm64BankPhase(ctx);
+  } else {
+    zeldaBankPhase(ctx);
+  }
+  if (!out.hasBank) {
+    out.bankLabel = ctx.phase.label;
+    out.bank = play::AkaoBank{};
+  }
+
+  // ---- 8. the full-set report -----------------------------------------------------------------
+  buildSetReport(set, out.mml, options, abiRow->id, abiLabel(*abiRow), abiChoice.value.source,
+                 options.sequenceIndex, sequenceName, static_cast<int>(sequenceBytes.size()), ctx.phase,
+                 out.stats, unmapped);
+
+  Result<N64Import> result;
+  result.value = std::move(out);
+  return result;
+}
+
+Result<N64Import> importN64Set(std::span<const std::uint8_t> setImageBytes,
+                               const N64ImportOptions& options) {
+  const auto parsed = parseSetImage(setImageBytes);
+  if (!parsed.ok()) {
+    Result<N64Import> result;
+    result.error = Error{parsed.error.code,
+                         "N64 set import: the set image envelope was refused: " + parsed.error.detail,
+                         parsed.error.offset};
+    return result;
+  }
+  return importN64Set(parsed.value, options);
 }
 
 }  // namespace akseq::codec::n64

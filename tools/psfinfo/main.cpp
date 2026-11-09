@@ -21,6 +21,11 @@
 #include "akseq/codec/akao/akao_ff8_import.h"
 #include "akseq/codec/akao/akao_ff9_import.h"
 #include "akseq/codec/nds/nds_import.h"
+#include "akseq/codec/n64/mml_abi.h"
+#include "akseq/codec/n64/mml_seq.h"
+#include "akseq/codec/n64/n64_import.h"
+#include "akseq/codec/n64/n64_rom.h"
+#include "akseq/codec/n64/n64_set.h"
 #include "akseq/codec/psx/sntp_import.h"
 #include "akseq/codec/smd/smd_import.h"
 #include "akseq/codec/psx/sony_seq_import.h"
@@ -1308,6 +1313,20 @@ void usage() {
       "                                   .mini2sf overlay for a bare .2sflib library.\n"
       "  psfinfo --nds-tracks <file> [record]\n"
       "                                   the imported model's per-track event/note/end/loop table.\n"
+      "  psfinfo --n64-import <dir|file> [seq]\n"
+      "                                   Nintendo 64 product route: build the set image from an extracted\n"
+      "                                   directory (sections 167.2.8/167.8.3), or accept a set image, or\n"
+      "                                   recognise a raw ROM container; import the selected sequence through\n"
+      "                                   the full decoder + bank + model mapper and print the sequence/bank\n"
+      "                                   census, the model summary and every report line.\n"
+      "                                   Exit 0 import, 1 named refusal, 2 usage/IO, 3 absent path; a\n"
+      "                                   recognised raw ROM names the N5 locator gap instead of faking an\n"
+      "                                   import (docs/168 N4b).\n"
+      "  psfinfo --n64-tracks <file> [sm64|oot|mm]\n"
+      "                                   decode ONE Nintendo 64 Audioseq / Music-Macro-Language blob\n"
+      "                                   (a .m64 from SM64 or a .aseq from Zelda64) and print its channel,\n"
+      "                                   layer, command, note and tempo census plus every decode\n"
+      "                                   diagnostic (docs/165 section 6, docs/166 section 5, docs/168 N1).\n"
       "  psfinfo --nds-instruments <file> [record]\n"
       "                                   the source SBNK instruments the Instruments tab draws: one row\n"
       "                                   per instrument record with its key-map regions (range -> transcode\n"
@@ -5093,6 +5112,308 @@ int main(int argc, char** argv) {
     std::printf("error: this build has no chip layer, so --xg-render cannot run\n");
     return 1;
 #endif
+  }
+  // NINTENDO 64 / AUDIOSEQ (Music Macro Language), 2026-11-08, docs/165-170. `--n64-tracks` is the N1
+  // headless seam: decode one MML sequence blob (a `.m64` from SM64, a `.aseq` from Zelda64) with the
+  // neutral walker and print the census the format docs pin. The blob length is the file length (the
+  // format has no length field); the ABI is explicit or defaults to the SM64 row. Exit 0 when the stream
+  // decodes (even with counted unknowns, which are printed), 1 on a named decode refusal, 2 on usage/IO.
+  if (arg1 == "--n64-tracks") {
+    using akseq::codec::n64::MmlAbiId;
+    using akseq::codec::n64::MmlDecodeOptions;
+    using akseq::codec::n64::MmlDecodeStats;
+    if (argc < 3) {
+      std::printf("error: --n64-tracks needs a sequence file [sm64|oot|mm]\n");
+      return 2;
+    }
+    std::vector<std::uint8_t> bytes;
+    if (!readAll(fs::path(argv[2]), bytes)) {
+      std::printf("error: cannot read %s\n", argv[2]);
+      return 2;
+    }
+    MmlAbiId abi = MmlAbiId::Sm64;
+    if (argc > 3) {
+      const std::string abiName = argv[3];
+      if (abiName == "sm64") {
+        abi = MmlAbiId::Sm64;
+      } else if (abiName == "oot") {
+        abi = MmlAbiId::Oot;
+      } else if (abiName == "mm") {
+        abi = MmlAbiId::Mm;
+      } else {
+        std::printf("error: unknown ABI '%s' (use sm64, oot or mm)\n", abiName.c_str());
+        return 2;
+      }
+    }
+    MmlDecodeOptions options;
+    options.length = static_cast<std::uint32_t>(bytes.size());
+    MmlDecodeStats stats;
+    const auto decoded = akseq::codec::n64::decodeMmlSequence(bytes, abi, options, &stats);
+    const akseq::codec::n64::MmlAbi* abiRow = akseq::codec::n64::mmlAbi(abi);
+    std::printf("abi        : %s\n", abiRow != nullptr ? abiRow->name.data() : "unknown");
+    if (!decoded.ok()) {
+      std::printf("error: N64 MML decode: %s: %s (offset %llu)\n",
+                  akseq::base::codeName(decoded.error.code), decoded.error.detail.c_str(),
+                  static_cast<unsigned long long>(decoded.error.offset));
+      return 1;
+    }
+    const auto& song = decoded.value;
+    std::size_t channels = 0;
+    std::size_t layers = 0;
+    std::size_t loopLayers = 0;
+    for (const auto& channel : song.channels) {
+      if (!channel.present) continue;
+      ++channels;
+      for (const auto& layer : channel.layers) {
+        ++layers;
+        if (layer.unrollPasses > 0) ++loopLayers;
+      }
+    }
+    std::printf("sequence   : %zu byte(s), %zu channel(s), %zu layer(s), %zu looped, end tick %d\n",
+                bytes.size(), channels, layers, loopLayers, song.endTick);
+    std::printf("census     : %d command(s), %d note(s), %d tempo point(s), %d call expansion(s), "
+                "%d loop pass(es), %d jump(s)\n",
+                stats.commands, stats.notes, static_cast<int>(song.tempo.size()), stats.callExpansions,
+                stats.loopPasses, stats.jumpsFollowed);
+    std::printf("totality   : unknown commands %d, truncated reads %d, depth refusals %d\n",
+                stats.unknownCommands, stats.truncatedReads, stats.depthRefusals);
+    for (const auto& tempo : song.tempo) {
+      std::printf("tempo      : tick %6d -> %d BPM\n", tempo.tick, tempo.bpm);
+    }
+    for (std::size_t ci = 0; ci < song.channels.size(); ++ci) {
+      const auto& channel = song.channels[ci];
+      if (!channel.present) continue;
+      std::printf("channel %2zu : program %d, soundfont %d, priority %d, end %d\n", ci, channel.program,
+                  channel.soundfont, channel.priority, channel.endTick);
+      for (const auto& layer : channel.layers) {
+        std::size_t notes = 0;
+        for (const auto& command : layer.commands) {
+          if (command.key >= 0) ++notes;
+        }
+        std::printf("  layer %d : %4zu command(s), %4zu note(s), end %6d%s\n", layer.index,
+                    layer.commands.size(), notes, layer.endTick, layer.truncated ? ", TRUNCATED" : "");
+      }
+    }
+    for (const auto& line : song.diagnostics) std::printf("  %s\n", line.c_str());
+    return channels == 0 ? 1 : 0;
+  }
+  // NINTENDO 64 / AUDIOSEQ (Music Macro Language), 2026-11-08, docs/165-170, docs/168 N4b. `--n64-import`
+  // is the headless PRODUCT route for the N64 family: build the set image from an extracted directory
+  // (docs/167 §167.8.3), accept an already-built set image, or recognise a raw ROM container; then run the
+  // full decoder + bank + model import and print the same census shape as the other `--*-import` routes.
+  // `--n64-tracks` above remains the single-blob decode seam (unchanged).
+  //
+  // Exit codes (tool-wide convention): 0 successful import, 1 named refusal (bad set, import refusal, a
+  // recognised raw ROM whose audio locator is not wired yet), 2 usage/IO error, 3 path absent.
+  if (arg1 == "--n64-import") {
+    using akseq::codec::n64::MmlAbiId;
+    using akseq::codec::n64::N64BlobKind;
+    using akseq::codec::n64::N64ImportOptions;
+    using akseq::codec::n64::N64RomOrder;
+    using akseq::codec::n64::N64SetImage;
+    if (argc < 3) {
+      std::printf("error: --n64-import needs an extracted set directory, an N64 set image or an N64 ROM "
+                  "[sequenceIndex]\n");
+      return 2;
+    }
+    const fs::path path = fs::path(argv[2]);
+    std::error_code pathEc;
+    if (!fs::exists(path, pathEc)) {
+      std::printf("error: %s does not exist\n", path.string().c_str());
+      return 3;
+    }
+    int sequenceIndex = 0;
+    if (argc > 3) {
+      sequenceIndex = std::atoi(argv[3]);
+      if (sequenceIndex < 0) {
+        std::printf("error: sequenceIndex must be >= 0 (got %s)\n", argv[3]);
+        return 2;
+      }
+    }
+    const auto abiName = [](MmlAbiId abi) -> const char* {
+      const akseq::codec::n64::MmlAbi* row = akseq::codec::n64::mmlAbi(abi);
+      return row != nullptr ? row->name.data() : "unknown";
+    };
+    std::string loaderDetail;
+    N64SetImage set;
+    if (fs::is_directory(path, pathEc)) {
+      auto built = akseq::codec::n64::buildSetFromExtractedFiles(path, MmlAbiId::Unknown, &loaderDetail);
+      if (!built.ok()) {
+        std::printf("error: N64 set: %s: %s\n", akseq::base::codeName(built.error.code),
+                    built.error.detail.c_str());
+        return built.error.code == akseq::base::Code::Io ? 2 : 1;
+      }
+      set = std::move(built.value);
+      std::printf("file       : %s (extracted set directory)\n", path.string().c_str());
+      std::size_t lineStart = 0;
+      while (lineStart <= loaderDetail.size()) {
+        const std::size_t lineEnd = loaderDetail.find('\n', lineStart);
+        const std::size_t stop = lineEnd == std::string::npos ? loaderDetail.size() : lineEnd;
+        const std::string line = loaderDetail.substr(lineStart, stop - lineStart);
+        if (!line.empty()) std::printf("loader     : %s\n", line.c_str());
+        if (lineEnd == std::string::npos) break;
+        lineStart = lineEnd + 1;
+      }
+    } else if (fs::is_regular_file(path, pathEc)) {
+      std::vector<std::uint8_t> bytes;
+      if (!readAll(path, bytes)) {
+        std::printf("error: cannot read %s\n", path.string().c_str());
+        return 2;
+      }
+      const akseq::codec::n64::N64RomProbe probe = akseq::codec::n64::probeN64Rom(bytes);
+      if (probe.order != N64RomOrder::Unknown) {
+        const char* order = probe.order == N64RomOrder::Z64   ? "z64"
+                            : probe.order == N64RomOrder::V64 ? "v64"
+                                                              : "n64";
+        std::printf("file       : %s (raw N64 ROM)\n", path.string().c_str());
+        std::printf("rom        : order %s, game code '%s', version %d, title \"%s\"\n", order,
+                    probe.gameCode.c_str(), static_cast<int>(probe.version), probe.title.c_str());
+        // Lead decision (2026-11-08): the code for "container recognised, no audio locator/import path
+        // for this title yet" is NoSequence ("no sequence could be produced"), never UnsupportedVersion;
+        // the detail names docs/168 N5 and the recognised container. Usage/IO stays 2, absent path 3.
+        std::printf("error: N64 import: %s: raw ROM container recognised (order %s, game code '%s'), but "
+                    "the N64 audio locator is not wired for this title yet (docs/168 N5); no sequence could "
+                    "be produced - pass an extracted set directory instead\n",
+                    akseq::base::codeName(akseq::base::Code::NoSequence), order,
+                    probe.gameCode.c_str());
+        return 1;
+      }
+      if (bytes.size() >= 4 && bytes[0] == 'N' && bytes[1] == '6' && bytes[2] == '4' && bytes[3] == 'S') {
+        auto parsedSet = akseq::codec::n64::parseSetImage(bytes);
+        if (!parsedSet.ok()) {
+          std::printf("error: N64 set: %s: %s\n", akseq::base::codeName(parsedSet.error.code),
+                      parsedSet.error.detail.c_str());
+          return 1;
+        }
+        set = std::move(parsedSet.value);
+        std::printf("file       : %s (N64 set image, %zu bytes)\n", path.string().c_str(), bytes.size());
+      } else {
+        std::printf("error: N64 import: %s: %s is neither an extracted N64 set directory, an N64 set "
+                    "image, nor an N64 ROM (container probe: Unknown)\n",
+                    akseq::base::codeName(akseq::base::Code::BadSignature), path.string().c_str());
+        return 1;
+      }
+    } else {
+      std::printf("error: %s is not a file or a directory\n", path.string().c_str());
+      return 2;
+    }
+    std::printf("set        : %zu blob(s), %zu byte(s); AudioTables %zu, Sequence %zu, Soundfont %zu, "
+                "SampleBank %zu, SfxTable %zu, EngineTable %zu; abi %s\n",
+                set.blobs.size(), set.bytes.size(), set.blobCount(N64BlobKind::AudioTables),
+                set.blobCount(N64BlobKind::Sequence), set.blobCount(N64BlobKind::Soundfont),
+                set.blobCount(N64BlobKind::SampleBank), set.blobCount(N64BlobKind::SfxTable),
+                set.blobCount(N64BlobKind::EngineTable), abiName(set.abiHint));
+    if (!set.sourceName.empty()) std::printf("source     : %s\n", set.sourceName.c_str());
+    std::string selectedName;
+    {
+      int seen = 0;
+      for (const auto& blob : set.blobs) {
+        if (blob.kind != N64BlobKind::Sequence) continue;
+        if (seen == sequenceIndex) {
+          selectedName = blob.name;
+          break;
+        }
+        ++seen;
+      }
+    }
+    N64ImportOptions options;
+    options.mergeEmptyTracks = true;
+    options.bakeVelocity = true;
+    // The landed task-17 option: `sequenceIndex` selects the set's Sequence blob in table order.
+    // `options.sequenceIndex`; set the same index here). Do NOT guess a different route.
+    options.sequenceIndex = sequenceIndex;
+    const auto imported = akseq::codec::n64::importN64Set(set, options);
+    if (!imported.ok()) {
+      std::printf("error: N64 import: %s: %s\n", akseq::base::codeName(imported.error.code),
+                  imported.error.detail.c_str());
+      return 1;
+    }
+    const akseq::codec::n64::N64Import& song = imported.value;
+    std::printf("game       : %s\n", song.gameName.empty() ? "unidentified" : song.gameName.c_str());
+    std::printf("abi        : %s (%s)\n", abiName(song.abi),
+                song.versionText.empty() ? "N64 MML" : song.versionText.c_str());
+    // The decoded (neutral) census, exactly the quantities --n64-tracks reports for one blob.
+    std::size_t channels = 0;
+    std::size_t layers = 0;
+    std::size_t loopedLayers = 0;
+    for (const auto& channel : song.mml.channels) {
+      if (!channel.present) continue;
+      ++channels;
+      for (const auto& layer : channel.layers) {
+        ++layers;
+        if (layer.unrollPasses > 0) ++loopedLayers;
+      }
+    }
+    std::printf("sequence   : index %d '%s' -> %zu model track(s), %zu note(s), %.2f s\n", sequenceIndex,
+                selectedName.c_str(), song.sequence.tracks.size(), song.sequence.noteCount,
+                song.stats.sequenceSeconds);
+    std::printf("census     : %zu channel(s), %zu layer(s), %d command(s), %d note(s), %zu tempo point(s), "
+                "end tick %d, %zu looped layer(s)\n",
+                channels, layers, song.stats.decode.commands, song.stats.decode.notes,
+                song.mml.tempo.size(), song.mml.endTick, loopedLayers);
+    std::printf("totality   : unknown commands %d, truncated reads %d, depth refusals %d, "
+                "self-modifying %d, suppressed notes %d\n",
+                song.stats.decode.unknownCommands, song.stats.decode.truncatedReads,
+                song.stats.decode.depthRefusals, song.stats.decode.selfModifyingWrites,
+                song.stats.decode.suppressedNotes);
+    std::printf("bank       : %s (%s)\n", song.bankLabel.empty() ? "no label" : song.bankLabel.c_str(),
+                song.hasBank ? "built" : "EMPTY - would not play");
+    // The merged bank-side census uses the LANDED N1c fields (task-17 header); docs/167
+    // §167.2.7's names are the design draft, these are the contract.
+    // (docs/167 §167.2.7: programs/samples/sampleBytes/encodedSampleBytes/drumHits/keySplitRegions/
+    // sfxInstruments/programSwitches). If a name differs in the landed header, use the landed name.
+    // The bank census uses the LANDED N1c fields (task-17 header, verified 2026-11-08 22:39; docs/167
+    // §167.2.7's names are the design draft, the landed stats are the contract).
+    std::printf("bankcensus : %d bank record(s), %d program use(s) (%d resolved, %d unresolved), %d "
+                "articulation(s), %d sample(s), %d source byte(s) -> %d PSX byte(s), %d looped, %d "
+                "envelope-saturated, fits ARAM %s, worst SNR %.1f dB, worst loop %.1f cents\n",
+                song.stats.bankRecords, song.stats.bankUses, song.stats.bankUsesResolved,
+                song.stats.bankUsesUnresolved, song.stats.bankArticulations, song.stats.bankSamples,
+                song.stats.bankSourceSampleBytes, song.stats.bankEncodedSampleBytes,
+                song.stats.bankLoopedSamples, song.stats.bankEnvelopeSaturated,
+                song.stats.bankFitsAram ? "yes" : "no", song.stats.bankWorstSnrDb,
+                static_cast<double>(song.stats.bankWorstLoopCents));
+    if (song.stats.zeldaFonts != 0 || song.stats.zeldaSamplesResolved != 0 ||
+        song.stats.zeldaSamplesRefused != 0) {
+      std::printf("bankzelda  : %d soundfont(s), %d sample span(s) resolved, %d refused\n",
+                  song.stats.zeldaFonts, song.stats.zeldaSamplesResolved,
+                  song.stats.zeldaSamplesRefused);
+    }
+    std::printf("stats      : tracks %d kept, %d dropped (%d note(s)), notes %d, ties %d, velocity-baked "
+                "%d, events %d\n",
+                song.stats.keptTracks, song.stats.droppedTracks, song.stats.droppedLayerNotes,
+                song.stats.notes, song.stats.ties, song.stats.velocityBakedNotes,
+                song.stats.emittedEvents);
+    std::printf("loops      : %d loop pair(s), %d call expansion(s), %d jump(s) inlined, %d loop pass(es)\n",
+                song.stats.loops, song.stats.callExpansions, song.stats.jumpsFollowed,
+                song.stats.loopPasses);
+    std::printf("dropped    : %d event(s), %d unknown command(s), %d approximation(s)\n",
+                song.stats.droppedEvents, song.stats.unknownCommands, song.stats.volumeApproximations);
+    // The model summary: track/note totals, the transcode row counts, and the 0xA1 program map.
+    std::set<int> programOperands;
+    std::size_t modelEvents = 0;
+    int endTick = 0;
+    for (const auto& track : song.sequence.tracks) {
+      modelEvents += track.events.size();
+      endTick = std::max(endTick, track.endTick);
+      for (const auto& event : track.events) {
+        if (event.opcode == 0xA1) {  // AKAO ProgramChange (the imported bank's baked program selection)
+          programOperands.insert(event.operand);
+        }
+      }
+    }
+    std::printf("model      : %zu track(s), %zu note(s), %zu event(s), end tick %d, %zu sample row(s), "
+                "%zu instrument row(s), program map %zu ->",
+                song.sequence.tracks.size(), song.sequence.noteCount, modelEvents, endTick,
+                song.samples.size(), song.instrumentRows.size(), song.programArtIds.size());
+    std::size_t printed = 0;
+    for (const int operand : programOperands) {
+      std::printf("%s %d", printed == 0 ? " [" : ",", operand);
+      if (++printed == 16) break;
+    }
+    std::printf("%s\n", printed == 0 ? " []" : "]");
+    for (const auto& line : song.stats.diagnostics) std::printf("  %s\n", line.c_str());
+    return song.sequence.tracks.empty() ? 1 : 0;
   }
   // NINTENDO DS / NITRO (2SF + SDAT/SSEQ/SBNK), 2026-10-21, docs/121. `--nds-import` is the headless half
   // of the app's open path; `--nds-render` plays the converted model through the song's own transcoded

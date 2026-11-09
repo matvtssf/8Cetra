@@ -11,6 +11,7 @@
 #include "akseq/codec/akao/akao_ff8_import.h"
 #include "akseq/codec/akao/akao_ff9_import.h"
 #include "akseq/codec/nds/nds_import.h"
+#include "akseq/codec/n64/n64_import.h"
 #include "akseq/codec/psx/sntp_import.h"
 #include "akseq/codec/ps2/square_ps2_import.h"
 #include "akseq/codec/smd/smd_import.h"
@@ -293,6 +294,59 @@ const NdsInputDriver kFf3Ds("ff3ds", false);
 const NdsInputDriver kFf4Ds("ff4ds", false);
 const NdsInputDriver kNds("nds", true);
 
+// NINTENDO 64 — EAD AUDIOSEQ / MUSIC MACRO LANGUAGE (2026-11-08, docs/165-170). The first N64 input driver
+// reads the LOADER-BUILT SET IMAGE ("N64S", docs/167 section 167.2.8): an extracted set (or, once the N5
+// locators are wired, a located ROM) is packed into ONE span by the loader, so the driver contract's "the
+// whole input is these bytes" holds and `InputBytes` needs no companion-span fields. Detection is the
+// envelope magic plus its own version word; the decode, bank transcode and canonical mapping live in
+// codec/n64 (N1/N2) and this class only adapts them into ImportedSong. The ABI (SM64 vs OoT/MM) and the
+// sequence index are the set's own metadata — the driver never guesses them.
+//
+// A RAW ROM (`InputKind::RomImage`) is deliberately NOT claimed yet: the SM64 locator exists and the OoT
+// locator is a separate increment (docs/168 N5), so claiming a ROM here would promise a set this build
+// cannot always build. The loader/UI route packs a located ROM into the same set image, which is why one
+// driver covers both paths once N5 lands.
+class N64InputDriver final : public InputDriver {
+ public:
+  [[nodiscard]] std::string_view id() const noexcept override { return "n64"; }
+  [[nodiscard]] config::AkaoVersion version() const noexcept override {
+    return config::AkaoVersion::N64Mml;
+  }
+  [[nodiscard]] InputKind kind() const noexcept override { return InputKind::SetImage; }
+
+  [[nodiscard]] bool canRead(const InputBytes& bytes) const noexcept override {
+    // Cheap and structural: the set envelope's magic + its fixed header, never a parse (docs/84 section 2).
+    if (bytes.kind != InputKind::SetImage) return false;
+    static constexpr std::uint8_t kMagic[4] = {'N', '6', '4', 'S'};
+    if (bytes.image.size() < 20) return false;
+    for (int i = 0; i < 4; ++i) {
+      if (bytes.image[static_cast<std::size_t>(i)] != kMagic[i]) return false;
+    }
+    return true;
+  }
+
+  [[nodiscard]] base::Result<ImportedSong> read(const InputBytes& bytes,
+                                                const ImportOptions& options) const override {
+    codec::n64::N64ImportOptions importOptions;
+    importOptions.mergeEmptyTracks = options.mergeEmptyTracks;
+    // maxSeconds is a PSF-tag clamp; an extracted set carries its own loop/end data and a ROM its own
+    // tables, so there is nothing to clamp here yet (the playback profile decides listen length).
+    auto imported = codec::n64::importN64Set(bytes.image, importOptions);
+    ImportedSong song;
+    if (!imported.ok()) return {.value = std::move(song), .error = imported.error};
+    song.sequence = std::move(imported.value.sequence);
+    song.bank = std::move(imported.value.bank);
+    song.bankLabel = std::move(imported.value.bankLabel);
+    song.sourceDriverId = std::string(id());
+    song.report = std::move(imported.value.stats.diagnostics);
+    song.versionText = std::move(imported.value.versionText);
+    song.songName = std::move(imported.value.gameName);
+    return {.value = std::move(song), .error = {}};
+  }
+};
+
+const N64InputDriver kN64;
+
 // FINAL FANTASY X — SQUARE PS2 / SPU2 (docs/122/123). For a PSF2 file there IS no flattened
 // program image (parse() refuses a program section), so `InputBytes::image` for this family is
 // the RAW minipsf2 container bytes and `loadVma` is 0 — stated here because every other PSF
@@ -371,7 +425,7 @@ std::span<const InputDriver* const> builtinInputDrivers() noexcept {
   // other structural predicates.
   static const InputDriver* const kInputs[] = {&kFf8,   &kFf9,   &kFf5Psx, &kFf1Psx, &kFf6Psx,
                                                &kCtPsx, &kXg,     &kCtDs,   &kFf3Ds,  &kFf4Ds,
-                                               &kNds,   &kFfx,    builtinItInputDriver(), &kFf7};
+                                               &kNds,   &kN64,    &kFfx,    builtinItInputDriver(), &kFf7};
   return kInputs;
 }
 

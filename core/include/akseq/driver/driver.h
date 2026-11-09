@@ -50,6 +50,13 @@ enum class InputKind : std::uint8_t {
   // a driver declares what it accepts and the shell can refuse to offer it for the wrong file, exactly
   // as the three above do. A module file has no load address (loadVma = 0) and no overlay.
   ModuleFile = 3,
+  // A LOADER-BUILT SET IMAGE: the whole input is a multi-blob bundle a loader assembled for a family
+  // whose song is several files (an N64 extracted set: sequence + descriptor tables + soundfont + sample
+  // bank). The bytes follow the family's own envelope (N64: "N64S", docs/167 §167.2.8); loadVma = 0 and
+  // there is no overlay. The driver receives ONE span, so a loader-built bundle keeps `InputBytes`'s
+  // "the whole input is these bytes" contract instead of adding companion-span fields every driver would
+  // inherit (the approved Q1 decision).
+  SetImage = 4,
 };
 
 // The bytes handed to an input driver.
@@ -160,6 +167,12 @@ enum class OutputForm : std::uint8_t {
   // like SpcSnapshot, and the file is self-contained by construction because the module carries its own
   // orders, patterns, instruments and samples.
   ModuleFile = 5,
+  // A COMPLETE STANDALONE SEQUENCE SCRIPT FOR A CARTRIDGE TARGET — the N64 MML writer's `.m64`/`.aseq`
+  // output (docs/167 §167.10). The bytes are the whole FILE and the caller writes them verbatim, exactly
+  // like ModuleFile/SpcSnapshot, but the file is NOT self-contained: it is the song program and plays
+  // only with the target game's own sound bank/set, which the writer does not emit. The report says so;
+  // the export dialog must describe the bank/set requirement rather than offer a "self-contained" file.
+  SequenceFile = 6,
 };
 
 struct OutputRequest {

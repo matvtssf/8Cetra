@@ -215,6 +215,13 @@ base::Result<PsfWriteResult> writePsf(const PsfWriteRequest& request) {
       return fail(Code::UnsupportedValue,
                   "writePsf: a ModuleFile output is written by the module export path, not as a PSF");
 
+    case OutputForm::SequenceFile:
+      // A standalone cartridge sequence script (N64 MML `.m64`/`.aseq`, docs/167 §167.10): the bytes are
+      // the whole file and the caller writes them verbatim; it is not a PSF container, so this writer
+      // refuses it by name exactly as it refuses ModuleFile.
+      return fail(Code::UnsupportedValue,
+                  "writePsf: a SequenceFile output is written verbatim by the cartridge export path, not as a PSF");
+
     case OutputForm::Psf2Container: {
       // The ffx writer's bytes already ARE the complete .minipsf2 (docs/122 §122.2.8): a PSF2
       // header + reserved-area filesystem + tags. Same pass-through contract as SpcSnapshot,

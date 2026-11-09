@@ -1,4 +1,15 @@
-// Akao Sequencer — Nintendo 64 "Audioseq"/Music Macro Language: the SEQUENCE-ONLY import into the canonical model.
+// Akao Sequencer — Nintendo 64 "Audioseq"/Music Macro Language: the canonical-model import.
+//
+// TWO ENTRY POINTS, one mapper (docs/167 §167.2.7, docs/168 §168.4 N1 + §168.7 N4a):
+//   * `importN64SequenceOnly` — N1: a neutral `MmlSequence` (the walker's output) becomes the canonical model
+//     with an EMPTY bank; the checkable structure + report. Its fixtures are hand-built values, no set needed.
+//   * `importN64Set` — N1c: the FULL set-image import that ties the landed modules together: pick the
+//     sequence blob out of an `N64SetImage` (n64_set.h), resolve the ABI from the set's hint / descriptor
+//     tables, decode it (`decodeMmlSequence`), build the bank (`parseSm64BankSet` + collectSm64ProgramUses +
+//     `buildN64Bank` for SM64; the soundfont parser + a NAMED degraded result for Zelda64 while its transcode
+//     path is not built), then run the SAME canonical mapper and return one `N64Import` with the bank, the
+//     merged decode/bank/import stats and the report. No second mapper exists: both paths fill `N64Import`
+//     through the same internal `mapDecodedSequence`.
 //
 // WHAT THIS IS. docs/167 §167.2.7 splits the N64 input family in two the way the NDS split (`nds_seq.h` +
 // `nds_import.h`) did: `decodeMmlSequence` (mml_seq.h) turns one MML sequence blob into a neutral, fully
@@ -14,10 +25,66 @@
 // importer sets `sequence.driver = SourceDriver::Akao` while the shell shows "NDS SDAT/SSEQ"
 // (docs/167 §167.2.10; `core/src/codec/nds/nds_import.cpp:980`).
 //
-// WHAT THIS INCREMENT DOES **NOT** DO (docs/168 N1): no bank. `result.bank` is an EMPTY `play::AkaoBank` and
-// `hasBank == false`; `bankLabel` says so. The document has structure but plays nothing until N2 transccodes
-// the soundfont/bank. N1's whole job is the checkable structure: notes, ticks, tempo, control events, loop,
-// report and stats.
+// ---------------------------------------------------------------------------------------------------------
+// THE FULL SET IMPORT (N1c): SHAPES, ABI DETECTION, BANK PATH, AND WHAT DEGRADES
+// ---------------------------------------------------------------------------------------------------------
+// THE SET IMAGE is docs/167 §167.2.8's `N64SetImage` (n64_set.h): one in-memory bundle of AudioTables /
+// Sequence / Soundfont / SampleBank (/ SfxTable / EngineTable) blobs. `importN64Set(const N64SetImage&)` takes
+// a built or parsed image; the span overload runs `parseSetImage` first (so a driver's `InputBytes::image`
+// is directly importable). The envelope's own refusals come from `parseSetImage` unchanged.
+//
+// SEQUENCE SELECTION: `N64ImportOptions::sequenceIndex` (default 0) indexes the set's Sequence blobs in table
+// order; out of range is a named `UnsupportedValue` refusal, never a silent first-blob fallback. The chosen
+// index and the blob's name (when the builder knows it) are in the report.
+//
+// ABI DETECTION (docs/167 §167.2.9's "the set's hint or its descriptor tables", in this precedence):
+//   1. `N64ImportOptions::abi`, when known — the set/ROM layer's own claim (docs/167 §167.2.7's field);
+//   2. `N64SetImage::abiHint`, when known — what the container recorded;
+//   3. the AudioTables descriptor payload (n64_set.h `parseAudioTables`), by SHAPE: any `Sm64*` table kind is
+//      the SM64 shape (SM64 alone); `SoundfontTable` / `SequenceTable` / `SampleBankTable` / `SequenceFontList`
+//      is the Zelda64 shape (Oot/Mm — the two share one format family and differ in their tables, so the shape
+//      alone cannot choose between them and a set that names neither is REFUSED, never guessed).
+// A claim that contradicts the descriptor shape is a named refusal. A set that states neither a hint nor a
+// descriptor payload is refused with the fix named (supply options.abi or a set with descriptors). The report
+// names the source the resolved ABI came from.
+//
+// THE BANK PATH, per model:
+//   * SM64 (`MmlAbi::BankModel::Sm64Ctl`, docs/168 N2b — BUILT today): the Soundfont blob is sound_data.ctl
+//     and the SampleBank blob is sound_data.tbl; `parseSm64BankSet` parses them, the sequence's bank-set list
+//     (gBankSetsData, docs/165 §0 fact 16/§10.7) is decoded from the AudioTables payload's `Sm64BankSets` aux
+//     when present and its index count agrees with the set's Sequence blobs, `collectSm64ProgramUses` resolves
+//     every note's (bank, instrument operand, key), and `buildN64Bank` transcodes the used samples into a PS1
+//     bank. `result.bank`, `samples`, `instrumentRows`, `programArtIds` and `hasBank = true` are filled.
+//   * Zelda64 (`OotSoundfont`, docs/168 N2's parallel task — NOT BUILT yet): the AudioTables payload's
+//     SoundfontTable / SampleBankTable / SequenceFontList tables are parsed, the sequence's font list is
+//     resolved (docs/166 §3.4 law over the payload's raw `SequenceFontList` aux), each referenced soundfont
+//     is parsed with `parseSoundfont`, and every sample's payload span is resolved with `resolveSampleSpan`.
+//     Then `buildN64Bank` is ATTEMPTED and its named refusal (the OotSoundfont model) is reported: the result
+//     is the sequence's canonical model with an EMPTY bank, `hasBank == false`, a `bankLabel` that says the
+//     bank was not built and WHY, and the parsed font/sample tallies. This is a DEGRADED import, never a crash
+//     and never a half-built bank. When the parallel transcode lands, `buildN64Bank` starts succeeding and
+//     `buildZeldaBankForSet` wires the built bank (the same code path, one branch).
+//
+// DEGRADED vs REFUSED. A STRUCTURAL fault is a named `base::Result` error and produces no half-import: a bad
+// set envelope, no Sequence blob, an out-of-range sequence index, an unknown/contradictory ABI, a corrupt
+// AudioTables descriptor payload. A BANK-PATH fault is a degraded VALUE with the model intact and the reason
+// named in the report: missing SM64 .ctl/.tbl blobs, a `.ctl`/`.tbl` parse refusal, a bank build refusal, the
+// Zelda64 transcode not being built. The sequence is decoded and its model is real either way; only `hasBank`
+// and the `bank:` report lines change. This is the difference from a sequence-only import, which is a caller
+// choice, not a degradation.
+//
+// THE REPORT, FULL SET FORM (fixed order; every line conditional on the fact being stated):
+//   set: <source name>; <N> blob(s): AudioTables xA, Sequence xS, Soundfont xF, SampleBank xB[, ...]
+//   abi: <name> (from <the caller's override|the set image's hint|the descriptor tables>)
+//   sequence: blob <i> ['<name>'] (<bytes> byte(s))
+//   decode: <the walker's diagnostic lines, walk order>
+//   decode: <commands> command(s), <notes> note(s), <unknown> unknown command(s), ... (the walker's census)
+//   bank: <the bank status lines: one summary + the bank module's own diagnostics, each prefixed "bank: ">
+//   <the canonical mapping lines: tracks -> ... -> not-carried, exactly as the sequence-only report has them,
+//    except the `program:` line knows whether a bank was built>
+// The sequence-only report keeps its own fixed set (source -> decode -> bank: EMPTY -> mapping).
+//
+// ---------------------------------------------------------------------------------------------------------
 //
 // ---------------------------------------------------------------------------------------------------------
 // THE MAPPING, IMPLEMENTED VS DEFERRED (one row per docs/167 §167.4 lane that applies to a sequence-only import)
@@ -101,9 +168,12 @@
 #include "akseq/codec/akao/akao_seq.h"
 #include "akseq/codec/n64/mml_abi.h"
 #include "akseq/codec/n64/mml_seq.h"
+#include "akseq/codec/n64/n64_bank.h"
+#include "akseq/codec/n64/n64_set.h"
 #include "akseq/play/akao_bank.h"
 
 #include <cstdint>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -115,8 +185,8 @@ using base::Error;
 template <class T>
 using Result = base::Result<T>;
 
-// THE IMPORT'S OPTIONS. Kept close to docs/167 §167.2.7; the bank's options (`N64BankOptions`) are declared by
-// the N2 `n64_bank.h` and are therefore not referenced here yet.
+// THE IMPORT'S OPTIONS. Kept close to docs/167 §167.2.7; the bank's own options (`N64BankOptions`,
+// n64_bank.h) are carried here because `importN64Set` builds the bank with them.
 struct N64ImportOptions {
   bool mergeEmptyTracks = true;  // mirrors ImportOptions; a track with no notes is dropped and counted
   int maxModelTracks = codec::akao::kMaxModelTracks;  // 64
@@ -149,6 +219,18 @@ struct N64ImportOptions {
   // choice, and the user can change it in DSP Reverb. Only used when the import carries at least one send; a
   // source that states no send leaves `reverbType` 0 (dry), like the NDS import.
   int targetReverbType = 4;
+
+  // ---- N1c / importN64Set only --------------------------------------------------------------------------
+  // WHICH SEQUENCE BLOB of a set image to import (docs/167 §167.2.8): the index into the set's Sequence blobs
+  // in table order. Out of range is a named refusal. 0 = the set's first/primary sequence.
+  int sequenceIndex = 0;
+  // THE SET/ROM LAYER'S OWN ABI CLAIM (docs/167 §167.2.7), when it knows better than the set does. Unknown =
+  // infer from the set (its `abiHint`, then the descriptor tables' shape). A claim that contradicts the
+  // descriptor shape is a named refusal.
+  MmlAbiId abi = MmlAbiId::Unknown;
+  // THE BANK BUILDER'S OPTIONS (docs/167 §167.2.5/§167.5.7): the SPU base, the ARAM window, the resample
+  // policy, the loop solver. `songLabel` is set by the import from the set's sequence when left empty.
+  N64BankOptions bank{};
 };
 
 // THE TALLY OF A SEQUENCE-ONLY IMPORT: what the source carried, what the model got, and what was approximated
@@ -208,23 +290,51 @@ struct N64ImportStats {
                           // deferrals are counted in their own fields and are NOT part of this total
   double sequenceSeconds = 0.0;  // the converted timeline's length at the source's tempo map (reported)
 
+  // ---- N1c / importN64Set: the walker's census and the bank path ------------------------------------
+  MmlDecodeStats decode;          // `decodeMmlSequence`'s own tally (zero for the sequence-only entry point)
+  bool bankBuildAttempted = false;
+  bool bankBuilt = false;         // == the result's `hasBank`
+  int bankRecords = 0;            // SM64: ALSeqFile bank records parsed; Zelda64: soundfonts parsed
+  int bankUses = 0;               // SM64: unique program uses the sequence needs
+  int bankUsesResolved = 0;
+  int bankUsesUnresolved = 0;
+  int bankArticulations = 0;      // == bank.articulations.size()
+  int bankSamples = 0;            // distinct transcoded sample payloads
+  int bankSourceSampleBytes = 0;
+  int bankEncodedSampleBytes = 0;
+  int bankLoopedSamples = 0;
+  int bankEnvelopeSaturated = 0;
+  bool bankFitsAram = true;
+  double bankWorstSnrDb = 0.0;
+  int bankWorstLoopCents = 0;
+  int zeldaFonts = 0;             // Zelda64: soundfonts parsed from the sequence's font list
+  int zeldaSamplesResolved = 0;   // Zelda64: sample payload spans resolved against the sample bank
+  int zeldaSamplesRefused = 0;
+
   // DETERMINISTIC ENGLISH REPORT LINES, in a FIXED order (the tests pin the ordered set - docs/168 §168.4
   // item 7). Every applicable gap appears here exactly once; a fact the source did not state is absent.
   std::vector<std::string> diagnostics;
   void note(std::string text);
 };
 
-// THE IMPORT RESULT. `sequence` is the canonical model (driver == SourceDriver::Akao); `bank` is EMPTY in N1.
+// THE IMPORT RESULT. `sequence` is the canonical model (driver == SourceDriver::Akao). `bank` is EMPTY for a
+// sequence-only import and for a degraded set import (then `hasBank == false`); it is the transcoded PS1 bank
+// for a full set import whose bank path is built.
 struct N64Import {
   codec::akao::Sequence sequence;
-  play::AkaoBank bank;   // N1: empty by design (hasBank == false) - the report line says so
+  play::AkaoBank bank;   // empty when hasBank == false; the report/label says why
   N64ImportStats stats;
   MmlSequence mml;       // the neutral decode, kept for provenance/report
   MmlAbiId abi = MmlAbiId::Unknown;
-  std::string bankLabel;  // "N64 sample bank (EMPTY: ...)"
+  std::string bankLabel;  // "N64 sample bank (EMPTY: ...)" or the built bank's identity
   std::string versionText;  // "N64 MML (sm64 ABI)", "N64 MML (oot ABI)", "N64 MML (mm ABI)"
-  std::string gameName;     // from the set/ROM layer; empty in N1
-  bool hasBank = false;     // the NDS `hasBank` convention: false says "sequence-only"
+  std::string gameName;     // from the set/ROM layer; empty for a sequence-only import
+  bool hasBank = false;     // the NDS `hasBank` convention
+
+  // ---- N1c: the bank build's rows, in the §167.2.7 shapes ------------------------------------------
+  std::vector<N64TranscodedSample> samples;                 // parallel to the program uses, when built
+  std::vector<codec::akao::SourceInstrument> instrumentRows; // the Instrument pane's rows (docs/150)
+  std::vector<int> programArtIds;  // parallel to bank.articulations: the source use index, -1 = none
 };
 
 // THE SEQUENCE-ONLY IMPORT (docs/168 N1's acceptance path).
@@ -241,5 +351,31 @@ struct N64Import {
 // Everything else is a VALUE: whatever the model cannot carry is counted and named in `stats.diagnostics`.
 [[nodiscard]] Result<N64Import> importN64SequenceOnly(const MmlSequence& mml, const MmlAbi& abi,
                                                       const N64ImportOptions& options = {});
+
+// THE FULL SET-IMAGE IMPORT (docs/168 N1c/N4a; docs/167 §167.2.7's `importN64Set`).
+//
+// Takes a built or parsed `N64SetImage` (n64_set.h) and does the whole pipeline: sequence selection by
+// `options.sequenceIndex` -> ABI resolution (see the header's ABI DETECTION rule) -> `decodeMmlSequence` with
+// that ABI row -> the canonical mapper (the same code `importN64SequenceOnly` uses) -> the bank path for the
+// resolved model (SM64: built; Zelda64: parsed + attempted, degraded with a named line until N2 lands).
+// `result.gameName` is the set's own `sourceName`, `versionText` the ABI, and `stats.decode` the walker's
+// census merged with the mapping and bank tallies.
+//
+// Refusals (a named `Result` error, no half-import):
+//   * the set carries no bytes / no Sequence blob                -> CorruptHeader / NoSequence
+//   * `options.sequenceIndex` outside the set's Sequence blobs   -> UnsupportedValue
+//   * no ABI can be resolved (no hint, no descriptors)            -> UnsupportedValue, naming the fix
+//   * the ABI claim contradicts the descriptor tables' shape      -> UnsupportedValue / CorruptHeader
+//   * a corrupt AudioTables descriptor payload when it is needed  -> the payload parser's named code
+//   * the sequence does not decode with the resolved ABI          -> the walker's named code, offset kept
+// Bank-path faults are NOT refusals: they come back as a degraded VALUE with the model intact and the reason
+// in the report (`hasBank == false`), because the sequence half is real either way.
+[[nodiscard]] Result<N64Import> importN64Set(const N64SetImage& set,
+                                             const N64ImportOptions& options = {});
+
+// The same, from the set image's WIRE BYTES: runs `parseSetImage` first (the driver's `InputBytes::image`
+// path). A malformed envelope is that parser's named refusal; nothing is guessed.
+[[nodiscard]] Result<N64Import> importN64Set(std::span<const std::uint8_t> setImageBytes,
+                                             const N64ImportOptions& options = {});
 
 }  // namespace akseq::codec::n64

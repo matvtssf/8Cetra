@@ -40,6 +40,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <initializer_list>
 #include <string>
 #include <type_traits>
@@ -54,7 +55,11 @@ using akseq::codec::akao::Event;
 using akseq::codec::akao::Sequence;
 using akseq::codec::akao::SourceDriver;
 using akseq::codec::akao::Track;
+using akseq::codec::n64::buildSetImage;
+using akseq::codec::n64::decodeMmlSequence;
+using akseq::codec::n64::describeSoundfont;
 using akseq::codec::n64::importN64SequenceOnly;
+using akseq::codec::n64::importN64Set;
 using akseq::codec::n64::kMmlSectionChannel;
 using akseq::codec::n64::kMmlSectionLayer;
 using akseq::codec::n64::kMmlSectionSequence;
@@ -63,11 +68,27 @@ using akseq::codec::n64::MmlAbiId;
 using akseq::codec::n64::MmlChannel;
 using akseq::codec::n64::MmlCommand;
 using akseq::codec::n64::MmlCommandKind;
+using akseq::codec::n64::MmlDecodeOptions;
+using akseq::codec::n64::MmlDecodeStats;
 using akseq::codec::n64::MmlLayer;
+using akseq::codec::n64::MmlOpRule;
 using akseq::codec::n64::MmlSequence;
 using akseq::codec::n64::MmlTempo;
+using akseq::codec::n64::N64BankModel;
+using akseq::codec::n64::N64DescriptorEntry;
+using akseq::codec::n64::N64DescriptorKind;
+using akseq::codec::n64::N64DescriptorTable;
 using akseq::codec::n64::N64Import;
 using akseq::codec::n64::N64ImportOptions;
+using akseq::codec::n64::N64SetImage;
+using akseq::codec::n64::N64SetInput;
+using akseq::codec::n64::N64BlobKind;
+using akseq::codec::n64::parseSetImage;
+using akseq::codec::n64::parseSoundfont;
+using akseq::codec::n64::resolveSampleSpan;
+using akseq::codec::n64::serializeAudioTables;
+using akseq::codec::n64::SoundfontDescriptor;
+using akseq::codec::n64::SoundfontSample;
 
 int gPassed = 0;
 int gFailed = 0;

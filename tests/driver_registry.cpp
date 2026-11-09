@@ -217,9 +217,9 @@ int main() {
     // the module's samples to PSX ADPCM and uploads them into SPU ARAM, and the pane is drawing
     // PlayStation bytes. Its 64-track/64-channel budget is the SOURCE's and does not change the label.
     Check(onlyKnown, "every driver's chip label is one of exactly three strings");
-    Check(labelCount == 13,
-          "the thirteen PS1-budget drivers take the PSX label (FF7/8/9 + the four non-AKAO sources + "
-          "xgpsx + the four NDS rows + `it`) and ffx is NOT among them");
+    Check(labelCount == 14,
+          "the fourteen PS1-budget drivers take the PSX label (FF7/8/9 + the four non-AKAO sources + "
+          "xgpsx + the four NDS rows + `n64` + `it`) and ffx is NOT among them");
     // AND WHAT A SESSION ACTUALLY SHOWS. The SNES card in the Open modal imports an FF4 song and stamps
     // `driverId_ = "ff4"` for PROVENANCE, but the song PLAYS through the FF7 engine, so the pane must draw
     // PlayStation numbers and say PSX. That is the whole point of the user's complaint quoted above: the
@@ -457,7 +457,7 @@ int main() {
   constexpr const char* kExpectedOrder[] = {
       "ff1",   "ff2",  "ff3",  "smw",  "actraiser", "ff4",   "ff5",  "smas",  "sd2",  "actraiser2",
       "ff6",   "ct",   "sd3",  "rd",   "smrpg",     "ff7",   "xgpsx", "ff5psx", "ff8", "ff6psx",
-      "ctpsx", "ff9",  "ff1psx", "ffx", "ff3ds",    "ff4ds", "ctds", "nds",   "it",
+      "ctpsx", "ff9",  "ff1psx", "n64", "ffx", "ff3ds",  "ff4ds", "ctds", "nds",   "it",
   };
   constexpr int kExpectedCount = static_cast<int>(sizeof(kExpectedOrder) / sizeof(kExpectedOrder[0]));
   Check(static_cast<int>(drivers().size()) == kExpectedCount,
@@ -471,7 +471,7 @@ int main() {
       orderOk = false;
     }
   }
-  Check(orderOk, "the registry is in release order: NES, SFC/SNES, PSX, PS2, NDS, then the PC line");
+  Check(orderOk, "the registry is in release order: NES, SFC/SNES, PSX, N64, PS2, NDS, then the PC line");
 
   // THE SYSTEM WORD PER ROW. `driverSystemName` is what the pickers print before the game, so it is
   // asserted row by row rather than only sampled: a wrong word would label every FF4 song as PSX.
@@ -486,6 +486,7 @@ int main() {
       {"ct", "SFC/SNES"},   {"sd3", "SFC/SNES"},    {"rd", "SFC/SNES"},   {"smrpg", "SFC/SNES"},
       {"ff7", "PSX"},       {"xgpsx", "PSX"},       {"ff5psx", "PSX"},    {"ff8", "PSX"},
       {"ff6psx", "PSX"},    {"ctpsx", "PSX"},       {"ff9", "PSX"},       {"ff1psx", "PSX"},
+      {"n64", "N64"},
       {"ffx", "PS2"},
       {"ff3ds", "NDS"},     {"ff4ds", "NDS"},       {"ctds", "NDS"},      {"nds", "NDS"},
       {"it", "PC"},

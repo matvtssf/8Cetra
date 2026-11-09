@@ -77,6 +77,11 @@
 
 namespace akseq::codec::n64 {
 
+// The set container (`n64_set.h`) is the ONE input the importer sees (docs/167 §167.2.8); the OoT
+// overload below consumes it. Declared, not included: this header stays independent of the container's
+// wire format and a caller that has a set image includes n64_set.h itself.
+struct N64SetImage;
+
 using base::Code;
 using base::Error;
 
@@ -208,6 +213,37 @@ struct Sm64BankSet {
   std::vector<std::string> diagnostics;
 };
 
+// ONE SOUNDFONT'S RAW SLOT MAPS (Zelda64 only). The engine indexes the font's RAW pointer arrays:
+// `instruments[operand]` / `drums[semitone]` (docs/166 §7.2/§7.3; decomp seqplayer.c:767-792,
+// playback.c:336-360), and a null slot is silence, not "the next instrument". The shared parser
+// (`n64_soundfont.h`) documents that its `instruments`/`drums` vectors hold REAL entries only, so the
+// raw-slot -> record index mapping is recovered here from the same documented file layout (the font
+// file header + the two pointer lists, docs/166 §7.2). -1 = a NULL slot (the engine plays nothing).
+struct FontSlotMap {
+  int fontId = 0;
+  int numInstrumentSlots = 0;
+  int numDrumSlots = 0;
+  std::vector<int> instrumentSlots;  // raw slot -> Soundfont::instruments index, -1 = null
+  std::vector<int> drumSlots;        // raw slot -> Soundfont::drums index, -1 = null
+  // The font's parsed EnvelopePoint lists (docs/166 §7.2: {s16 delay; s16 target}, same terminal law as
+  // SM64's envelope script, docs/165 §6.4). One list per distinct non-zero file offset; the record's
+  // `envelope` field is the lookup key. `envelopeSlots` is parallel: file offset -> this vector index.
+  std::vector<Sm64Envelope> envelopes;
+  std::vector<std::pair<std::uint32_t, int>> envelopeByOffset;
+};
+
+// THE ZELDA64 RAW-SEGMENT INPUT: the three ROM blobs a `parseZelda64BankSet` call needs, plus the
+// sequence whose font list decides the channel `font` operands (docs/166 §3.4/§7.4). This is the
+// ROM/extracted-files route; a caller that has an `N64SetImage` uses the overload below instead.
+struct Zelda64BankSegments {
+  std::span<const std::uint8_t> codeSegment;       // holds the four descriptor tables
+  AudioTableAddresses tableAddresses;              // per-version symbol offsets (docs/166 §2.4)
+  std::span<const std::uint8_t> audiobankSegment;  // every soundfont blob (one `Audiobank` segment)
+  std::span<const std::uint8_t> audiotableSegment; // every sample-bank blob (one `Audiotable` segment)
+  int sequenceId = 0;         // which sequence's gSequenceFontTable list to load
+  int fontFilter = -1;        // -1 = every soundfont; else only this font id
+};
+
 // ===================================================================================================
 // THE SOUNDFONT-SET SHAPE docs/167 §167.2.5 specifies. The Zelda64 record types (`SoundfontDescriptor`,
 // `SoundfontSample`, `SoundfontInstrument`, `SoundfontDrum`, `Soundfont`, and their `TunedSample`) are
@@ -221,9 +257,14 @@ struct Sm64BankSet {
 struct SoundfontSet {
   N64BankModel model = N64BankModel::Sm64Ctl;
   Sm64BankSet sm64;                        // model == Sm64Ctl
-  std::vector<Soundfont> soundfonts;       // model == OotSoundfont (not parsed yet)
-  std::vector<int> sequenceFontList;
+  std::vector<Soundfont> soundfonts;       // model == OotSoundfont, indexed by font id (aliases copied)
+  std::vector<int> sequenceFontList;       // model == OotSoundfont: this sequence's font ids (JSON order)
   std::vector<std::string> diagnostics;
+  // ---- Zelda64 provenance needed by `buildZelda64Bank` (empty for Sm64Ctl) ----
+  AudioTables audioTables;                 // descriptor entries, so a sample resolves to its payload
+  std::vector<std::uint8_t> audiotableBytes;  // the Audiotable segment (sample payload container)
+  std::vector<FontSlotMap> fontSlotMaps;   // parallel to `soundfonts` (index == font id)
+  int sequenceId = -1;
 };
 
 // WHAT A LAYER'S INSTRUMENT OPERAND NAMES (docs/167 §167.2.5). The operand is not just an instrument
@@ -302,7 +343,7 @@ struct N64BankBuild {
   int sampleInstruments = 0;
   int drumInstruments = 0;
   int keySplitInstruments = 0;
-  int sfxInstruments = 0;
+  int sfxInstruments = 0;             // Zelda64 0x7E font SFX entries (SM64 has none)
   int syntheticWaveInstruments = 0;
   int loopedSamples = 0;
   int exactGridSamples = 0;         // looped rows the exact-grid solver placed at the source rate
@@ -315,6 +356,8 @@ struct N64BankBuild {
   int envelopeRows = 0;
   int envelopeSaturated = 0;        // a requested time slower than any PSX field can express
   int envelopeHeld = 0;             // a terminal hang mapped to a sustain-at-level choice
+  int decayIndexRows = 0;           // Zelda64: use rows whose release came from adsrDecayIndex
+  std::vector<int> decayIndexesSeen;  // Zelda64: the distinct indices, ascending (report lines)
   bool fitsAram = true;
   std::vector<std::string> diagnostics;
   [[nodiscard]] bool ok() const noexcept { return usesUnresolved == 0; }
@@ -348,6 +391,10 @@ struct N64BankOptions {
 // ===================================================================================================
 // THE ENTRIES
 // ===================================================================================================
+//
+// `buildN64Bank` is the MODEL DISPATCH: `Sm64Ctl` sets go to the SM64 implementation, `OotSoundfont`
+// sets to `buildZelda64Bank` (declared below). The import layer calls it with whatever
+// `parseSm64BankSet`/`parseZelda64BankSet` produced and never has to switch on the model itself.
 
 // PARSE the two SM64 blobs. Total: every read is bounds-checked, every out-of-range field is a named
 // `Result` error (`BadSignature` for the ALSeqFile magic, `CorruptHeader` for an inconsistent offset/
@@ -361,6 +408,32 @@ struct N64BankOptions {
 // The SoundfontSet wrapper of the above (docs/167 §167.2.5's entry shape).
 [[nodiscard]] Result<SoundfontSet> parseSm64BankSet(std::span<const std::uint8_t> ctl,
                                                     std::span<const std::uint8_t> tbl);
+
+// ===================================================================================================
+// THE ZELDA64 (OotSoundfont) ENTRIES — this is the entry point `n64_import`'s full-set import calls
+// ===================================================================================================
+//
+// PARSE a Zelda64 audio set into the same `SoundfontSet` shape: the AudioTables descriptor tables (via
+// `n64_soundfont.h`'s `parseAudioTables`), every soundfont blob (via `parseSoundfont`, descriptor from
+// its table row; a zero-size pointer row aliases its target's parsed font), the sequence's font list,
+// each font's raw instrument/drum slot maps (see `FontSlotMap`), its EnvelopePoint lists, and the
+// sample payload spans (via `resolveSampleSpan`: codec law, medium->bank selection, ragged whole-frame
+// law). SM64 state is left empty; the two models never share a parse.
+//
+// REFUSALS are the callee's, re-raised with the font/table named: a bad AudioTable, a soundfont whose
+// descriptor/records disagree, a sample whose codec has no documented frame geometry (CODEC_REVERB),
+// or a sequence id outside the sequence font table. Sample-level refusals that are per-sample facts
+// (not structural) are COUNTED and named in `diagnostics`, because one unsupported sample must not make
+// a whole set unparsable: the song simply cannot build that use (the builder names it again).
+[[nodiscard]] Result<SoundfontSet> parseZelda64BankSet(const Zelda64BankSegments& segments);
+
+// The set-image overload: consumes the `N64S` container the extracted-set/ROM route builds
+// (docs/167 §167.2.8, `n64_set.h`). Uses the AudioTables blob's decoded descriptor records (not a code
+// segment) and the single Soundfont/SampleBank blobs a Zelda64 set carries. `sequenceId` picks the
+// sequence font list; -1 derives it from the image's `abiHint`-independent first sequence blob order is
+// NOT guessed — -1 means "no sequence pinned", which the caller must not use for font resolution.
+[[nodiscard]] Result<SoundfontSet> parseZelda64BankSet(const N64SetImage& image, int sequenceId,
+                                                       int fontFilter = -1);
 
 // COLLECT the program uses of one decoded sequence. `bankSet` is the sequence's bank list in JSON order
 // (the decomp `sound/sequences.json` entry for that sequence id; the engine indexes it REVERSED:
@@ -387,6 +460,35 @@ struct N64BankOptions {
 [[nodiscard]] Result<N64BankBuild> buildN64Bank(const SoundfontSet& soundfonts,
                                                 std::span<const N64ProgramUse> uses,
                                                 const N64BankOptions& options = {});
+
+// The N64 synthetic waves a model's operand range names. SM64 has four (0x80..0x83); Zelda64 has nine
+// (0x80..0x88: sawtooth, triangle, sine, square, noise, bell, 8-pulse, 4-pulse, ASM noise; docs/166
+// §7.2). `synthesiseSm64Wave` keeps the four-wave contract (an id outside 0x80..0x83 returns empty);
+// `synthesiseN64Wave` covers 0x80..0x88 with deterministic approximations for the noise/bell/pulse
+// shapes and is what the Zelda64 builder uses.
+[[nodiscard]] std::vector<std::int16_t> synthesiseN64Wave(int wave);
+
+// COLLECT the program uses of one decoded Zelda64 sequence. `fontIds` is the sequence's
+// gSequenceFontTable list in JSON order (`AudioTables::sequenceFonts[seqId].fontIds`); the channel
+// `font` operand maps REVERSED through it (docs/166 §7.4, decomp seqplayer.c:1352-1356):
+//   realFontId = fontIds[numFonts - 1 - operand]
+// so operand 0 selects the LAST list entry and operand numFonts-1 the first. The same operand law
+// classifies the layer instrument (0..0x7D instrument, 0x7E font SFX list, 0x7F drums, 0x80..0x88
+// synthetic waves, 0xFF channel-instrument sentinel) and `N64ProgramUse::soundfont` is always a REAL
+// font id. SFX uses carry the engine's sfx id as the key: `(layerTransposition << 6) + semitone`
+// (decomp seqplayer.c:918-923); the layer's `transpose` commands are tracked for it.
+[[nodiscard]] N64ProgramUseList collectZelda64ProgramUses(const MmlSequence& sequence, const MmlAbi& abi,
+                                                          std::span<const int> fontIds);
+
+// BUILD the PS1-ADPCM bank for a parsed Zelda64 set (the OotSoundfont twin of the SM64 build). Same
+// pipeline, envelopes converted by measured time: the envelope SCRIPT's attack/decay/sustain segment
+// times are measured (delay units are the same 240 Hz unit the SM64 script uses, see the cpp), and the
+// key-off release comes from `adsrDecayIndex` through the decomp's documented table law
+// (decomp heap.c:34-56); docs/166 does not state that table, so the report names the law's origin and
+// the per-index rows explicitly instead of hiding it. Uses the same slot/ARAM/report machinery.
+[[nodiscard]] Result<N64BankBuild> buildZelda64Bank(const SoundfontSet& set,
+                                                    std::span<const N64ProgramUse> uses,
+                                                    const N64BankOptions& options = {});
 
 // The SM64 synthetic waves, exposed because the tests pin their shape without a full import
 // (docs/167 §167.5.1a: engine-generated waves are synthesised, not sampled). `wave` is the low id

@@ -110,6 +110,7 @@ struct LayerRuntime {
 
 struct ChannelRuntime {
   MmlChannel* channel = nullptr;
+  bool initialized = false;  // channel state persists across a restart; only `initchannels` re-inits it
   bool largeNotes = false;  // both engines start a channel in short-note mode (docs/165 §4.7, docs/166 §4.5)
   int transposition = 0;
   int budget = 0;
@@ -207,6 +208,7 @@ class Walker {
   MmlLayer& layerFor(MmlChannel& channel, int index);
   int noteKey(std::int32_t tick, const ChannelRuntime& runtime, const LayerRuntime& layer,
               int pitch) const;
+  int layerIndexFor(const MmlOpRule& rule, std::uint8_t inlineArg) const;
   static std::uint32_t operand16(const MmlCommand& command) {
     return (static_cast<std::uint32_t>(command.args[0]) << 8) |
            static_cast<std::uint32_t>(command.args[1]);
@@ -324,6 +326,26 @@ MmlLayer& Walker::layerFor(MmlChannel& channel, int index) {
 int Walker::noteKey(std::int32_t tick, const ChannelRuntime& runtime, const LayerRuntime& layer,
                     int pitch) const {
   return pitch + sequenceTransposeAt(tick) + channelTransposeAt(runtime, tick) + layer.transposition;
+}
+
+// OoT/MM fold a bit-packed layer-management command's inline index >= 4 back to layer 0: the channel's
+// `layers` array holds 4 entries and the handler does `if (lowBits >= 4) lowBits = 0;` for the 0x70-block
+// (OoT seqplayer.c, the `cmd >= 0x70` branch; docs/166 §5.2 lists the `|lo3` rows, which can encode 4-7).
+// The retail OoT corpus does use layer 4/5 here (seq_52, seq_63), so a decoder that drops them loses notes.
+int Walker::layerIndexFor(const MmlOpRule& rule, std::uint8_t inlineArg) const {
+  if (abi_.id != MmlAbiId::Oot && abi_.id != MmlAbiId::Mm) return inlineArg;
+  switch (rule.kind) {
+    case MmlCommandKind::LoadLayer:
+    case MmlCommandKind::LoadLayerRelative:
+    case MmlCommandKind::TestLayer:
+    case MmlCommandKind::FreeLayer:
+    case MmlCommandKind::DynamicLayer:
+      if (static_cast<int>(inlineArg) >= abi_.maxLayers) return 0;
+      break;
+    default:
+      break;
+  }
+  return inlineArg;
 }
 
 // ============================================================================================================
@@ -636,6 +658,24 @@ void Walker::applyState(Script& script, const MmlCommand& command, const MmlOpRu
     case MmlCommandKind::Tempo:
       out_.tempo.push_back(MmlTempo{script.tick, static_cast<int>(command.args[0])});
       break;
+    case MmlCommandKind::InitChannels:
+      if (script.section == kMmlSectionSequence) {
+        // `initchannels` disables the old channel objects and allocates fresh, initialised ones
+        // (docs/165 §6.1, docs/166 §5.1): their decode state starts over at this tick.
+        const std::uint32_t bits = operand16(command);
+        for (int i = 0; i < abi_.maxChannels; ++i) {
+          if ((bits & (1u << i)) == 0) continue;
+          ChannelRuntime& runtime = channelRuntime_[static_cast<std::size_t>(i)];
+          runtime.initialized = true;
+          runtime.largeNotes = false;
+          runtime.transposition = 0;
+          runtime.transposeHistory.clear();
+          runtime.largeNotesHistory.clear();
+          runtime.transposeHistory.push_back(ValuePoint{script.tick, 0});
+          runtime.largeNotesHistory.push_back(ValuePoint{script.tick, 0});
+        }
+      }
+      break;
     case MmlCommandKind::Instrument:
       if (script.section == kMmlSectionChannel && channel != nullptr) {
         channel->channel->program = command.args[0];
@@ -831,7 +871,7 @@ void Walker::applyFlow(Script& script, const MmlCommand& command, const MmlOpRul
     }
     case MmlCommandKind::LoadLayer:
     case MmlCommandKind::LoadLayerRelative: {
-      const int index = static_cast<int>(inlineArg);
+      const int index = static_cast<int>(layerIndexFor(rule, inlineArg));
       if (index < 0 || index >= abi_.maxLayers) {
         diagnostic("layer start at offset " + hexValue(command.offset, 4) + " names layer " +
                    std::to_string(index) + ", outside 0.." + std::to_string(abi_.maxLayers - 1) +
@@ -990,13 +1030,21 @@ void Walker::walkChannelSpawn(const ChannelSpawn& spawn) {
   channel.present = true;
   ChannelRuntime& runtime = channelRuntime_[static_cast<std::size_t>(spawn.index)];
   runtime.channel = &channel;
-  runtime.largeNotes = false;
-  runtime.transposition = 0;
+  if (!runtime.initialized) {
+    // A channel is initialised once (the sequence's initchannels command allocates it); a RESTART only
+    // replaces the program counter, its delay and its layers, so `largeNotes` and the transposition state
+    // PERSIST across the restart (SM64 sequence_channel_enable and OoT AudioSeq_SequenceChannelEnable both
+    // only reset enabled/finished/depth/pc/delay and free the layers). Resetting them here makes a restarted
+    // channel's layers decode in short-note mode and desynchronises the whole stream.
+    runtime.initialized = true;
+    runtime.largeNotes = false;
+    runtime.transposition = 0;
+    runtime.transposeHistory.push_back(ValuePoint{spawn.tick, 0});
+    runtime.largeNotesHistory.push_back(ValuePoint{spawn.tick, 0});
+    sortHistory(runtime.transposeHistory);
+    sortHistory(runtime.largeNotesHistory);
+  }
   runtime.budget = options_.maxEventsPerChannel;
-  runtime.transposeHistory.push_back(ValuePoint{spawn.tick, 0});
-  runtime.largeNotesHistory.push_back(ValuePoint{spawn.tick, 0});
-  sortHistory(runtime.transposeHistory);
-  sortHistory(runtime.largeNotesHistory);
 
   Script script;
   script.section = kMmlSectionChannel;

@@ -483,6 +483,34 @@ constexpr DriverInstrumentProfile kIt = makeProfile(
             baked("0xB2 ReleaseRate baked from the volume envelope's release segment"),
             baked("0xA1 ProgramChange per key-map region / octave copy")});
 
+// ---- NINTENDO 64: EAD AUDIOSEQ / MUSIC MACRO LANGUAGE (2026-11-08, docs/165-170) --------------------
+//
+// Source-only playback through this build's PlayStation SPU model, exactly like the NDS rows: every field
+// the driver reads is baked into the model by the importer. Volume/pan/reverb are MML channel commands;
+// the envelope is the source's own script + release law measured at import into the PSX ADSR fields
+// (docs/167 section 167.5.2); the instrument selector is resolved through the ABI's operand ranges
+// (instrument / percussion / synthetic wave / font SFX list) and baked as one 0xA1 program per resolved
+// (font, operand, key). The family is also an OUTPUT target, but its writer emits a sequence stream, not
+// an instrument stream, so these rows describe what the import bakes — `streamWritable` stays false.
+constexpr DriverInstrumentProfile kN64 = makeProfile(
+    "n64", false,
+    Methods{baked("0xA3 Volume baked from the MML channel volume (+ UQ4.4 gain)"),
+            baked("0xAA Pan baked from the MML channel/layer pan"),
+            baked("0xC2 send baked from the MML reverb command; the character is the target's preset"),
+            baked("0xAD AttackRate baked from the measured envelope script (PSX field choice)"),
+            baked("0xB1 SustainRate baked from the measured envelope script"),
+            baked("0xBB SustainMode baked from the measured envelope script"),
+            baked("0xB2 ReleaseRate baked from the measured envelope script / release-rate law"),
+            baked("0xA1 ProgramChange per resolved instrument/percussion/wave/SFX operand and key")},
+    Methods{baked("0xA3 Volume baked from the MML channel volume (+ UQ4.4 gain)"),
+            baked("0xAA Pan baked from the MML channel/layer pan"),
+            baked("0xC2 send baked from the MML reverb command; the character is the target's preset"),
+            baked("0xAD AttackRate baked from the measured envelope script (PSX field choice)"),
+            baked("0xB1 SustainRate baked from the measured envelope script"),
+            baked("0xBB SustainMode baked from the measured envelope script"),
+            baked("0xB2 ReleaseRate baked from the measured envelope script / release-rate law"),
+            baked("0xA1 ProgramChange per drum-kit key (drum rows baked at kPercussionProgramBase)")});
+
 // The table, in the registry's own order (ff7, ff8, ff9, ff1..ff6, then the two PlayStation non-AKAO
 // systems and their per-game rows). Order is data so a caller that lists drivers and their profiles
 // cannot put them in two different orders.
@@ -490,8 +518,8 @@ constexpr DriverInstrumentProfile kProfiles[] = {kFf7,    kFf8,     kFf9,    kFf
                                                  kFf3,    kFf4,     kFf5,    kFf6,    kCt,
                                                  kRd,     kFf5Psx,  kFf1Psx, kFf6Psx, kCtPsx,
                                                  kXgPsx,  kFfx,     kCtDs,   kFf3Ds,  kFf4Ds,
-                                                 kNds,    kActraiser, kActraiser2, kSmw, kSmas,
-                                                 kSd2,    kSd3,     kSmrpg,  kIt};
+                                                 kNds,    kN64,     kActraiser, kActraiser2, kSmw,
+                                                 kSmas,   kSd2,     kSd3,    kSmrpg,  kIt};
 
 constexpr const DriverInstrumentProfile* findProfile(std::string_view id) noexcept {
   for (const DriverInstrumentProfile& profile : kProfiles) {
