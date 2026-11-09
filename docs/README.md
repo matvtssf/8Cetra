@@ -90,6 +90,13 @@ same change that creates it — an index that lags is worse than no index, becau
 | [123](123-ffx-square-ps2-format.md) | The FFX / Square PS2 format research (the PS2 plan is docs/122, under Plans) |
 | [138](138-impulse-tracker.md) / [139](139-it-container.md) / [140](140-it-import.md) / [141](141-it-export.md) / [142](142-it-bank.md) | Impulse Tracker: the driver, container, import, export, bank |
 
+### Nintendo 64 (EAD MML / Audioseq)
+| Doc | What it is |
+|---|---|
+| [165](165-n64-sm64-mml-format.md) | Super Mario 64 Audioseq/Music-Macro-Language reference: ROM locating, four script contexts, every opcode with operand widths, sound-bank ctl/tbl layouts, VADPCM decode + test vectors, opcode census |
+| [166](166-n64-oot-mm-mml-format.md) | Ocarina of Time / Majora's Mask Audioseq reference: AudioTable/Audiobank/Audiotable walk, every opcode + widths, enumerated OoT/MM/SM64 deltas, soundfont/samplebank layouts, VADPCM + test vectors, full OoT census |
+| [170](170-n64-rom-extraction-and-census.md) | N64 ROM extraction route (both fixtures/versions), the opcode census of every SM64 and OoT sequence, bank/instrument/sample censuses, SFX inventory |
+
 ### Cross-driver and product
 | Doc | What it is |
 |---|---|
@@ -99,6 +106,7 @@ same change that creates it — an index that lags is worse than no index, becau
 | [82](82-lfo-oracle.md) | Every AKAO modulator measured per driver: operands, waveforms, composition |
 | [84](84-writing-a-driver.md) / [20](20-diagnostic-tools.md) | How to write a driver plugin; the oracle and tool inventory |
 | [146](146-self-update.md) | The self-updater and how a new build installs over this one |
+| [169](169-n64-usf-oracle.md) | The dev-only N64 USF oracle: a recompiled lazyusf player with headless JSON state dumps and a 9-tool MCP stdio server, its measured HLE-vs-RSP fidelity, licences and limits — scratch/GPL, never committed or linked into the product |
 
 ## Specs and design records — current
 | Doc | What it is |
@@ -111,6 +119,7 @@ same change that creates it — an index that lags is worse than no index, becau
 | [14](14-mml-view.md) / [149](149-score-view-and-effect-notation.md) | The MML view; the Score view design and where effects go |
 | [153](153-midi-import-optimizations.md) / [160](160-midi-patch-catalogue.md) / [155](155-project-file-8ct-v1-design.md) | MIDI import 2.0 decisions; the MIDI patch catalogue (GM programs resolved through the output driver's instrument list, the modal's Sound library row); the `.8CT` project file v1 design |
 | [158](158-hub-is-the-editor-decision.md) / [159](159-phase2-hub-live-document-plan.md) / [120](120-universal-hub-project-and-batch-plan.md) | The hub-as-editor decision and Phase 2 plan; docs/120 is the original hub plan (edit model superseded by 158) |
+| [167](167-n64-import-design.md) | The N64 MML/Audioseq import design: canonical-model route, codec/n64 interfaces, exact insertion points, hub lane mapping with named gaps, bank transcode reusing the NDS/Play helpers, player gaps, SFX + ROM import, fixture strategy, honest export story |
 
 ## Plans — historical, check STATE.md before acting
 | Doc | What it is |
@@ -120,6 +129,7 @@ same change that creates it — an index that lags is worse than no index, becau
 | [40](40-ff-nes-import-plan.md) / [74](74-ff9-input-implementation-plan.md) | The NES import plan (executed); the FF9 input plan (executed) |
 | [122](122-ps2-spu2-support-plan.md) | PS2/SPU2, executed through P5 (see also [144](144-ffx-ps2-support.md)) |
 | [154](154-neutral-hub-h1-spike.md) / [156](156-hub-h2-planner-schedule.md) | Hub H1 spike (research); the H2+ schedule → superseded by [158](158-hub-is-the-editor-decision.md)/[159](159-phase2-hub-live-document-plan.md) |
+| [168](168-n64-implementation-plan.md) | The N64 MML/Audioseq implementation plan: increments N0–N7 with files, LOC, rounds and falsifiable acceptance; OoT/MM/MusyX/output-to-N64 estimates; byte-exact re-encode not claimed |
 
 ## Round records and audits — historical evidence, never current state
 | Doc | What it is |

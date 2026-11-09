@@ -58,6 +58,24 @@ Closed before the release: **SD2** (docs/133) and the **SuzukiSnes** family SD3/
 (native `sd2`/`sd3`/`smrpg` writers remain Phase-C stubs, so those games never default to ff7), and
 **FFX / PS2-SPU2** is executed (docs/144; round section at the end of this file). Nothing below is a work plan.
 
+## N64 MML/Audioseq family researched and specified (2026-11-08, docs/165-170)
+
+Research only — **no product code changed**. The first N64 input family is now documented and measured:
+**docs/165** (SM64) and **docs/166** (OoT/MM) are byte-precise Audioseq/Music-Macro-Language references — ROM
+locating, the four script contexts, every opcode with operand widths, bank/soundfont/VADPCM layouts with
+synthetic decode test vectors, enumerated OoT-vs-MM-vs-SM64 deltas — and **docs/170** owns the census:
+**SM64 35 sequences / 113,585 B / 37,715 distinct instructions / 0 unknown opcodes**, **OoT 109 real
+sequences (110 table entries) / 325,264 B / 134,263 distinct instructions / 0 unknown opcodes**, plus bank,
+sample and SFX inventories; the only anomaly is the documented seq-0 `dyntbl` `@bug`. **docs/167** is the
+import design (decided: the canonical-model/NDS route, not a new SourceDriver; hub lane mapping with gaps
+G1–G12; the bank transcode reusing `play::resamplePcm`/`encodeSpuAdpcm`/`planExactLoop`; SFX and N64-ROM
+import designs; synthetic CI fixtures, no committed game data) and **docs/168** the phased plan (**N1 the
+parser is the first increment**; whole family ≈11.5–13.5 rounds / ≈11,100–12,550 LOC; byte-exact re-encode is
+not claimed, a source-bytes passthrough anchor is feasible). **docs/169** records the user-ordered USF dev
+oracle: derselbst/lazyusf recompiled headless with MSVC, JSON state dumps and a 9-tool MCP stdio server
+(HLE-vs-real-RSP fidelity r=0.997 SM64 / 0.99996 OoT Ganondorf); it is scratch-only, GPL, never committed or
+linked into 8Cetra. The SGI `ALSeqPlayer` family and N64 Sound Tools/MusyX remain out of scope.
+
 ## Driver lists: release order, "<system> - <game>" (2026-11-08, docs/164)
 
 The user: *"please reorder the output driver dropdown lists to match their release orders ... it would be nice
