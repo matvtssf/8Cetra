@@ -1490,8 +1490,14 @@ struct ResolvedUse {
                  " leaves the .tbl blob";
     return slot;
   }
-  const std::span<const std::uint8_t> payload(set.tblBytes.data() + record.payloadOffset,
-                                              record.sampleSize);
+  // RAGGED PAYLOAD LAW (docs/165 §11.4 and the same measured property docs/170 §8 records for OoT: the real
+  // SM64 corpus also has sampleSize values that are not 9-byte multiples — the .ctl size is align2 padded
+  // while the VADPCM decoder consumes floor(size/9) WHOLE frames; measured: 18,118 / 9,046 / 15,760 / 6,598 /
+  // 2,116 / 12,178-byte records). Slice the whole frames the decoder can read; the declared size stays in
+  // `sourceBytes` below and the padding tail is never decoded. Not a refusal: the engine itself ignores it.
+  const std::size_t wholeFrameBytes =
+      static_cast<std::size_t>(record.sampleSize / kVadpcmFrameBytes) * kVadpcmFrameBytes;
+  const std::span<const std::uint8_t> payload(set.tblBytes.data() + record.payloadOffset, wholeFrameBytes);
   VadpcmDecodeOptions decodeOptions;
   decodeOptions.useLoopState = true;
   decodeOptions.maxSamples = std::max(options.maxSampleBytes / 2u, 1024u);
@@ -1999,8 +2005,12 @@ constexpr std::uint32_t kMaxSoundfontEnvelopePoints = 64;
 // Build the shared `AudioTables` from the container's decoded descriptor records (the set-image route has
 // no code segment to re-parse). The descriptor records are the AudioTableEntry fields, so the conversion
 // is field-for-field; the raw sequence-font-table bytes live in the SequenceFontList aux array.
+// `soundfontBlobs` is how many Soundfont BLOBS the image carries. docs/167 §167.2.8: the extracted/ROM loader
+// packs the WHOLE Audiobank segment into ONE Soundfont blob while the descriptor table keeps one row per
+// soundfont (38 in the measured OoT set, docs/166 §3.5) — so one blob legitimately covers many rows and the
+// row count must NOT be required to equal the blob count. A per-row writer (N blobs) must match N rows.
 [[nodiscard]] Result<AudioTables> audioTablesFromDescriptors(
-    const std::vector<N64DescriptorTable>& tables, int fontRows) {
+    const std::vector<N64DescriptorTable>& tables, int soundfontBlobs) {
   Result<AudioTables> result;
   const auto fail = [&result](Code code, std::string detail) {
     result.error = Error{code, std::move(detail), 0};
@@ -2046,10 +2056,16 @@ constexpr std::uint32_t kMaxSoundfontEnvelopePoints = 64;
   out.soundFontTable = convert(*fontTable);
   out.sampleBankTable = convert(*bankTable);
   out.sequenceTable = convert(*sequenceTable);
-  if (fontRows != static_cast<int>(out.soundFontTable.entries.size())) {
+  if (out.soundFontTable.entries.empty()) {
+    return fail(Code::CorruptHeader, "the AudioTables payload's soundfont table has no rows");
+  }
+  if (soundfontBlobs != 1 && soundfontBlobs != static_cast<int>(out.soundFontTable.entries.size())) {
+    // One blob = the whole Audiobank segment (any number of rows, docs/167 §167.2.8); otherwise the writer
+    // must pack exactly one blob per descriptor row.
     return fail(Code::CorruptHeader,
-                "the set has " + std::to_string(fontRows) + " soundfont blob row(s) but the descriptor table has " +
-                    std::to_string(out.soundFontTable.entries.size()) + " entries");
+                "the set has " + std::to_string(soundfontBlobs) + " soundfont blob(s) but the descriptor table has " +
+                    std::to_string(out.soundFontTable.entries.size()) +
+                    " entries (one blob is the whole Audiobank segment)");
   }
   // gSequenceFontTable law (docs/166 §3.4): u16 offsets at the head, then per-list [count, ids...].
   const auto& aux = *fontAux;
@@ -2094,9 +2110,15 @@ constexpr std::uint32_t kMaxSoundfontEnvelopePoints = 64;
 // ONE font's raw slot maps and envelope lists, read from the SAME Audiobank blob the shared parser read.
 // The layout is docs/166 §7.2 (file header: drums pointer-list offset, SFX-list offset, then the
 // instrument pointer list starts at +8; every list is 16-byte aligned and every struct pointer is
-// 16-byte aligned). A pointer of 0 is a null slot (docs/170 §8: 528 slots vs 393 real instruments).
+// 16-byte aligned). A pointer of 0 is a null slot: the AudioTable entry's `shortData2` packs the SLOT
+// COUNTS, not the record counts — docs/170 §8 measures the real OoT corpus at 528 instrument slots /
+// 393 real instruments and 1029 drum slots / 1007 real drums, so a null slot is DATA, not corruption
+// (docs/166 §7.2; decomp seqplayer.c:767-792 searches raw pointer arrays). The shared parser has already
+// read the pointer arrays and produced the REAL record counts, so the consistency check below compares
+// against THOSE (`realInstruments`/`realDrums`), never against the descriptor's slot counts.
 [[nodiscard]] Result<FontSlotMap> readFontSlotMap(std::span<const std::uint8_t> blob,
-                                                  const SoundfontDescriptor& descriptor, int fontId) {
+                                                  const SoundfontDescriptor& descriptor, int fontId,
+                                                  int realInstruments, int realDrums) {
   Result<FontSlotMap> result;
   const auto fail = [&result](Code code, std::string detail, std::uint64_t offset) {
     result.error = Error{code, std::move(detail), offset};
@@ -2124,9 +2146,14 @@ constexpr std::uint32_t kMaxSoundfontEnvelopePoints = 64;
     (void)readU32(blob, 8 + i * 4, &pointer);
     map.instrumentSlots[static_cast<std::size_t>(i)] = pointer == 0 ? -1 : real++;
   }
-  if (real != static_cast<int>(descriptor.numInstruments)) {
-    // The shared parser counts the same slots, so this cannot disagree unless the blob changed under us.
-    return fail(Code::CorruptHeader, "soundfont " + std::to_string(fontId) + "'s real-instrument count disagrees", 8);
+  if (real != realInstruments) {
+    // Both counts are read from the same pointer array; a disagreement is a corrupt/aliased blob, not a
+    // null slot (docs/166 §7.2: the null slots are exactly what makes `real` smaller than the slot count).
+    return fail(Code::CorruptHeader,
+                "soundfont " + std::to_string(fontId) + "'s non-null instrument pointer count " +
+                    std::to_string(real) + " disagrees with the shared parser's " +
+                    std::to_string(realInstruments) + " real instrument record(s)",
+                8);
   }
   const std::uint64_t drumSlots = static_cast<std::uint64_t>(descriptor.numDrums);
   if (drumSlots > 0) {
@@ -2145,8 +2172,12 @@ constexpr std::uint32_t kMaxSoundfontEnvelopePoints = 64;
     (void)readU32(blob, drumsBase + i * 4, &pointer);
     map.drumSlots[static_cast<std::size_t>(i)] = pointer == 0 ? -1 : real++;
   }
-  if (real != static_cast<int>(descriptor.numDrums)) {
-    return fail(Code::CorruptHeader, "soundfont " + std::to_string(fontId) + "'s real-drum count disagrees", 0);
+  if (real != realDrums) {
+    return fail(Code::CorruptHeader,
+                "soundfont " + std::to_string(fontId) + "'s non-null drum pointer count " +
+                    std::to_string(real) + " disagrees with the shared parser's " +
+                    std::to_string(realDrums) + " real drum record(s)",
+                0);
   }
   result.value = std::move(map);
   return result;
@@ -2333,7 +2364,10 @@ namespace {
                            font.error.offset};
       return result;
     }
-    Result<FontSlotMap> slotMap = readFontSlotMap(blob, descriptor, static_cast<int>(row));
+    Result<FontSlotMap> slotMap =
+        readFontSlotMap(blob, descriptor, static_cast<int>(row),
+                        static_cast<int>(font->instruments.size()),
+                        static_cast<int>(font->drums.size()));
     if (!slotMap.ok()) {
       result.error = slotMap.error;
       return result;
@@ -2468,17 +2502,20 @@ Result<SoundfontSet> parseZelda64BankSet(const N64SetImage& image, int sequenceI
   if (soundfontBlobs != 1) {
     result.error = Error{Code::UnsupportedValue,
                          "parseZelda64BankSet: a Zelda64 set carries ONE Soundfont blob (the whole Audiobank "
-                         "segment); this image has " + std::to_string(soundfontBlobs), 0};
+                         "segment, docs/167 §167.2.8); this image has " + std::to_string(soundfontBlobs), 0};
     return result;
   }
   const std::size_t sampleBankBlobs = image.blobCount(N64BlobKind::SampleBank);
   if (sampleBankBlobs != 1) {
     result.error = Error{Code::UnsupportedValue,
                          "parseZelda64BankSet: a Zelda64 set carries ONE SampleBank blob (the whole Audiotable "
-                         "segment); this image has " + std::to_string(sampleBankBlobs), 0};
+                         "segment, docs/167 §167.2.8); this image has " + std::to_string(sampleBankBlobs), 0};
     return result;
   }
-  Result<AudioTables> tables = audioTablesFromDescriptors(*decoded, 1);
+  // One blob = the WHOLE Audiobank segment, so the descriptor table's row count is unrelated to the blob
+  // count (docs/167 §167.2.8: the extracted/ROM loader packs every soundfont into this one blob). The
+  // per-font slicing happens inside `parseZelda64BankSetImpl` from each row's segmentOffset/segmentSize.
+  Result<AudioTables> tables = audioTablesFromDescriptors(*decoded, static_cast<int>(soundfontBlobs));
   if (!tables.ok()) {
     result.error = tables.error;
     return result;
@@ -2725,7 +2762,14 @@ struct OotResolved {
   int sourceKind = 0;
   int drumIndex = -1;
   double pan = -1.0;
-  int envelope = -1;   // index into fontSlotMaps[font].envelopes, -1 = engine default
+  // docs/166 §7.2: the record's `envelope` field is the FILE OFFSET of the EnvelopePoint list; 0 means the
+  // engine default envelope (decomp data.c:548-553 [V]). `envelope` below is the INDEX into
+  // `fontSlotMaps[font].envelopes` that offset maps to, resolved once here; -1 = engine default.
+  // `envelopeOffset` keeps the raw field for the report, and `envelopeUnmapped` marks an offset the parsed
+  // font did not list (degraded to the default WITH a named diagnostic, never silently).
+  int envelope = -1;
+  int envelopeOffset = 0;
+  bool envelopeUnmapped = false;
   int decayIndex = 0;
   OotSlotKey slot;
   std::string label;
@@ -2800,6 +2844,19 @@ constexpr double kEngineTicksPerSecondOot = 240.0;  // envelope delay unit deriv
   if (font.instruments.empty() && font.drums.empty() && font.samples.empty() && font.soundEffects.empty()) {
     return fail("font " + std::to_string(use.soundfont) + " was not parsed (or has no records)");
   }
+  // docs/166 §7.2: `Instrument.envelope`/`Drum.envelope` are FILE OFFSETS into the soundfont blob, and 0 is
+  // the engine default envelope (decomp data.c:548-553 [V]). The parse stored each distinct offset -> parsed
+  // list index in `FontSlotMap::envelopeByOffset`; look the offset up there — never index `envelopes` with an
+  // offset. An offset the parse did not list degrades to the engine default and is named by the builder.
+  const auto envelopeIndexFor = [&slots](int fileOffset, bool* mapped) -> int {
+    *mapped = true;
+    if (fileOffset == 0) return -1;  // 0 = engine default envelope, NOT envelopes[0]
+    for (const auto& entry : slots.envelopeByOffset) {
+      if (static_cast<int>(entry.first) == fileOffset) return entry.second;
+    }
+    *mapped = false;  // defensive: a record naming an offset the font's parsed lists do not contain
+    return -1;
+  };
   const auto sampleSlot = [&](const TunedSample& tuned, int sourceKind, int drumIndex, double pan,
                               int envelope, int decayIndex, std::string label) -> OotResolved {
     if (tuned.sample < 0) {
@@ -2836,9 +2893,15 @@ constexpr double kEngineTicksPerSecondOot = 240.0;  // envelope delay unit deriv
       resolved.keyLow = instrument.normalLow;
       resolved.keyHigh = instrument.normalHigh;
       const bool keySplit = instrument.low.sample >= 0 || instrument.high.sample >= 0;
-      return sampleSlot(*zone, keySplit ? 2 : 0, -1, -1.0, instrument.envelope, instrument.decayIndex,
-                        "font " + std::to_string(use.soundfont) + " instrument " +
-                            std::to_string(use.operand) + " (key " + std::to_string(key) + ")");
+      bool envelopeMapped = true;
+      const int envelopeIndex = envelopeIndexFor(instrument.envelope, &envelopeMapped);
+      OotResolved resolvedUse =
+          sampleSlot(*zone, keySplit ? 2 : 0, -1, -1.0, envelopeIndex, instrument.decayIndex,
+                     "font " + std::to_string(use.soundfont) + " instrument " +
+                         std::to_string(use.operand) + " (key " + std::to_string(key) + ")");
+      resolvedUse.envelopeOffset = instrument.envelope;
+      resolvedUse.envelopeUnmapped = resolvedUse.ok && !envelopeMapped;
+      return resolvedUse;
     }
     case N64UseKind::DrumList: {
       if (use.key < 0) {
@@ -2856,9 +2919,15 @@ constexpr double kEngineTicksPerSecondOot = 240.0;  // envelope delay unit deriv
       }
       const SoundfontDrum& drum = font.drums[static_cast<std::size_t>(realIndex)];
       resolved.drumIndex = use.key;
-      return sampleSlot(drum.sample, 1, use.key, static_cast<double>(drum.pan), drum.envelope,
-                        drum.decayIndex, "font " + std::to_string(use.soundfont) + " drum " +
-                                            std::to_string(use.key));
+      bool envelopeMapped = true;
+      const int envelopeIndex = envelopeIndexFor(drum.envelope, &envelopeMapped);
+      OotResolved resolvedUse =
+          sampleSlot(drum.sample, 1, use.key, static_cast<double>(drum.pan), envelopeIndex,
+                     drum.decayIndex, "font " + std::to_string(use.soundfont) + " drum " +
+                                          std::to_string(use.key));
+      resolvedUse.envelopeOffset = drum.envelope;
+      resolvedUse.envelopeUnmapped = resolvedUse.ok && !envelopeMapped;
+      return resolvedUse;
     }
     case N64UseKind::SfxList: {
       if (use.key < 0 || static_cast<std::size_t>(use.key) >= font.soundEffects.size()) {
@@ -2936,7 +3005,16 @@ constexpr double kEngineTicksPerSecondOot = 240.0;  // envelope delay unit deriv
     case static_cast<int>(SampleCodec::SmallAdpcm): {
       decodeOptions.format =
           sample.codec == static_cast<int>(SampleCodec::Adpcm) ? VadpcmFormat::Adpcm4Bit : VadpcmFormat::Adpcm2Bit;
-      const Result<VadpcmPcm> decoded = decodeVadpcm(payload, sample.book, &sample.loop, decodeOptions);
+      // RAGGED PAYLOAD LAW (docs/166 §8.2 corrected by docs/170 §8's measured corpus: real OoT sample sizes
+      // are not 9-byte multiples, 4,544,790 bytes over 548,660 whole frames): the decomp decoder reads
+      // floor(size / frameBytes) COMPLETE frames and ignores the tail, which `resolveSampleSpan` already
+      // reported as `vadpcmFrames`/`remainderBytes`. Decode those whole frames; a ragged tail is not a decode
+      // error and must not refuse the sample (the shipped `decodeVadpcm` contract takes whole frames only).
+      const auto frameBytes = static_cast<std::size_t>(sampleFrameBytes(sample.codec));
+      const std::size_t wholeFrameBytes =
+          static_cast<std::size_t>(span->vadpcmFrames) * frameBytes;
+      const std::span<const std::uint8_t> wholeFrames = payload.first(wholeFrameBytes);
+      const Result<VadpcmPcm> decoded = decodeVadpcm(wholeFrames, sample.book, &sample.loop, decodeOptions);
       if (!decoded.ok()) {
         slot.error = "font " + std::to_string(key.font) + " sample " + std::to_string(key.sample) +
                      " could not be decoded: " + codeNameText(decoded.error.code) + ": " + decoded.error.detail;
@@ -3163,6 +3241,10 @@ Result<N64BankBuild> buildZelda64Bank(const SoundfontSet& set, std::span<const N
   int nextMelodicProgram = 0;
   std::map<std::pair<int, int>, EnvelopeChoice> envelopeCache;  // (envelope idx, decay index) -> choice
   std::map<int, int> decayIndexRowCount;
+  // (font id, raw envelope file offset) -> use rows that named an offset the parse did not list. The build
+  // degrades those to the engine default envelope and NAMES them in the report (docs/166 §7.2: offset 0 is
+  // the default; any other offset must have been parsed into FontSlotMap::envelopes at parse time).
+  std::map<std::pair<int, int>, int> unmappedEnvelopeRows;
   for (std::size_t i = 0; i < uses.size(); ++i) {
     const OotResolved& use = resolved[i];
     if (!use.ok) {
@@ -3180,12 +3262,15 @@ Result<N64BankBuild> buildZelda64Bank(const SoundfontSet& set, std::span<const N
     } else {
       Sm64Envelope envelope = defaultOotEnvelope();
       const FontSlotMap& slotMap = set.fontSlotMaps[static_cast<std::size_t>(use.font)];
+      // `use.envelope` is the parsed-list INDEX that `resolveOotUse` mapped the record's file offset to
+      // (docs/166 §7.2); -1 is the engine default envelope. Never index the vector with a raw file offset.
       if (use.envelope >= 0 && static_cast<std::size_t>(use.envelope) < slotMap.envelopes.size()) {
         envelope = slotMap.envelopes[static_cast<std::size_t>(use.envelope)];
       }
       choice = choosePsxEnvelope(measureOotEnvelope(envelope, use.decayIndex));
       envelopeCache.emplace(envelopeKey, choice);
     }
+    if (use.envelopeUnmapped) ++unmappedEnvelopeRows[{use.font, use.envelopeOffset}];
     ++decayIndexRowCount[use.decayIndex];
     const ArtKey artKey{use.slot, use.envelope, use.decayIndex, use.drumIndex >= 0 ? use.key : -1};
     auto artIt = articulationByKey.find(artKey);
@@ -3386,6 +3471,15 @@ Result<N64BankBuild> buildZelda64Bank(const SoundfontSet& set, std::span<const N
   for (const int index : build.decayIndexesSeen) {
     build.diagnostics.push_back("decay-index " + std::to_string(index) + ": " +
                                 std::to_string(decayIndexRowCount[index]) + " use row(s)");
+  }
+  // A record naming an envelope file offset the parsed font does not list is the documented degraded case:
+  // the engine default envelope is used and the fact is NAMED here (docs/166 §7.2 makes 0 the default; any
+  // other offset must have been parsed into FontSlotMap::envelopes, so this only fires on an inconsistent set).
+  for (const auto& [key, count] : unmappedEnvelopeRows) {
+    build.diagnostics.push_back(
+        "envelope: " + std::to_string(count) + " use row(s) of font " + std::to_string(key.first) +
+        " name EnvelopePoint file offset " + hex8(static_cast<std::uint32_t>(key.second)) +
+        " that the parsed font does not list; the engine default envelope is used (docs/166 §7.2)");
   }
   build.diagnostics.push_back(
       "tuning: source pitch unit 39 maps to model key 60 (decomp data.c gPitchFrequencies[39]=1.0 x the "

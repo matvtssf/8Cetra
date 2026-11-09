@@ -1,10 +1,19 @@
-// Akao Sequencer — N64 SM64 bank parser + program-use resolver + VADPCM->PSX transcode: the synthetic
-// gate (docs/168 §168.5, N2b).
+// Akao Sequencer — N64 bank parser + program-use resolver + VADPCM->PSX transcode: the synthetic gate for
+// BOTH bank models (docs/168 §168.5, N2b; the Zelda64 OotSoundfont half gained synthetic coverage in the
+// current round — before it, that half was compile-verified only).
 //
-// WHAT THIS IS. No fixture files, no ROM: every input is built in this file. The `.ctl`/`.tbl` pair is a
-// hand-assembled one-bank image (one key-split instrument over a one-shot and a looping sample, one drum,
-// one envelope block), and the VADPCM payload is a hand-built book + frames. The sequence side is a
-// hand-built `MmlSequence` value, so the resolver is testable before the N1 decoder lands.
+// WHAT THIS IS. No fixture files, no ROM: every input is built in this file.
+//   * SM64 `.ctl`/`.tbl`: a hand-assembled one-bank image (one key-split instrument over a one-shot and a
+//     looping sample, one drum, one envelope block) plus a hand-built VADPCM book + frames.
+//   * Zelda64 (OotSoundfont): ONE `N64S` set image carrying one AudioTables payload + one Audiobank
+//     soundfont + one Audiotable segment, built with the public serialisers (`buildSetImage`,
+//     `serializeAudioTables`). The font has one instrument (normal 40..80 over a one-shot sample A
+//     low/high and a looping sample B normal, with an EnvelopePoint script), one drum (default envelope,
+//     decay index 32), one font SFX entry, and the same hand-built VADPCM book/frames. Fixture parameters
+//     also build the degraded shapes: a NULL instrument slot, a CODEC_REVERB sample header, and a ragged
+//     (non-frame-aligned) declared sample size.
+// The sequence sides are hand-built `MmlSequence` values, so both resolvers are testable without the N1
+// decoder having produced a real sequence.
 //
 // THE CHECKS, and what a break does to each (the falsifiability rule, docs/167 §167.9.5):
 //   * parsed structs/offsets         — a wrong offset base or a mis-read struct fails a pinned value;
@@ -13,17 +22,32 @@
 //   * articulation fields           — spuStart/spuLoop/unityKey/fineTuneCents/adsr are pinned, and the
 //                                      envelope's measured PSX times are checked against the script's;
 //   * the encoded round trip       — SNR through `play::decodeSpuAdpcm` must clear a floor, and the
-//                                      independently-summed encoded bytes must equal the build's;
+//                                      independently-summed encoded bytes must equal the build's; a ragged
+//                                      (align2-padded) SM64 `sampleSize` is sliced to whole 9-byte VADPCM
+//                                      frames and produces the same encoded section as the whole-frame form;
 //   * the ARAM report              — an over-budget fixture must produce the named report line;
-//   * the report-line set          — the ordered prefix list is asserted, so a dropped line fails.
-// The decoder half is the parallel N2 deliverable (`codec::n64::decodeVadpcm`); while it is still the
-// committed stub the transcode checks print a SKIP line and the parse/resolve checks still run, so this
+//   * the report-line set          — the ordered prefix list is asserted, so a dropped line fails;
+//   * the Zelda64 set              — the parsed counts/slot maps/EnvelopePoint lists/diagnostics are
+//                                      pinned, the reverse font-list operand law is exercised with two
+//                                      fonts, the extracted-set convention (ONE Audiobank blob with MANY
+//                                      descriptor rows) parses every row, and the transcode pins
+//                                      articulations, loops, programs, the encoded byte counts, tuning and
+//                                      the measured-time ADSR;
+//   * Zelda64 degraded laws        — a NULL instrument slot parses as DATA but its use is refused by name,
+//                                      a CODEC_REVERB header is counted + named at parse, a ragged size is
+//                                      decoded as whole frames with the tail reported and ignored, and an
+//                                      EnvelopePoint script drives the conversion while envelope offset 0
+//                                      is the engine default (an offset the parsed font does not list
+//                                      degrades to the default WITH a named diagnostic).
+// The SM64 transcode half is the parallel N2 deliverable (`codec::n64::decodeVadpcm`); while it is still
+// the committed stub the transcode checks print a SKIP line and the parse/resolve checks still run, so this
 // target is honest in both states (docs/168 N2's "if the stub makes it unverifiable, name the gap").
 //
 // Exit 0 = all runnable checks passed; 1 = a failure; 3 would mean "skipped" and is not used.
 
 #include "akseq/codec/n64/n64_bank.h"
 
+#include "akseq/codec/n64/n64_set.h"
 #include "akseq/play/akao_bank.h"
 #include "akseq/play/psx_envelope_law.h"
 
@@ -194,7 +218,7 @@ struct Fixture {
 //   B+144 sample B struct (looping)         B+176 book B      B+224 loop B (0x30)
 //   B+240 envelope block                    B+256 instrument  B+288 drum
 //   B+304 drum pointer table
-Fixture makeFixture(int sampleAddrDelta = 0) {
+Fixture makeFixture(int sampleAddrDelta = 0, std::uint32_t sampleASize = 18) {
   Fixture fixture;
   Bytes data;  // the bank's control data from B
   data.u32(0);  // B+0  drum table offset (patched)
@@ -210,7 +234,8 @@ Fixture makeFixture(int sampleAddrDelta = 0) {
   data.u32(0);  // [8] loop offset (patched)
   const std::size_t bookWordA = data.size();
   data.u32(0);  // [12] book offset (patched)
-  data.u32(18);  // [16] sampleSize: two 9-byte frames
+  data.u32(sampleASize);  // [16] sampleSize: 18 = two whole 9-byte frames; the ragged variant declares
+                          // more (the .ctl size is align2 padded; the decoder reads floor(size/9) frames)
   data.align16();
   const std::uint32_t bookA = static_cast<std::uint32_t>(data.size());
   appendBook(data);
@@ -387,6 +412,260 @@ MmlSequence makeSequence() {
     channel.layers.push_back(std::move(layer));
     sequence.channels.push_back(std::move(channel));
   }
+  return sequence;
+}
+
+// ===================================================================================================
+// THE SYNTHETIC ZELDA64 SET (one AudioTables payload + one Audiobank + one Audiotable, in one set image)
+// ===================================================================================================
+//
+// The fixture is built to the same laws the shared parser validates (docs/166 §7.2): the file header's two
+// pointer-list bases, the instrument pointer list starting at +8, 16-byte aligned lists/structs, books with
+// their required 8-byte zero tail, loop records with the 0x30 state block when looping, 16-byte aligned
+// envelope lists, and sample headers whose first u32 packs codec/medium/cached/relocated/size big-endian.
+// The two sample payloads are the same hand-built VADPCM book+frames the SM64 fixture uses (at Audiotable
+// offsets 0 and 32), so the Zelda64 transcode runs the same decoder/encoder path from a different container.
+// Every byte is generated here: no game data, no file I/O, CI-runnable.
+struct OotFixture {
+  std::vector<std::uint8_t> image;  // the N64S container
+  std::uint32_t fontBytes = 0;
+  std::uint32_t audiotableBytes = 0;
+  bool nullInstrumentSlot = false;
+  bool reverbCodec = false;
+  bool raggedSampleSize = false;
+  bool multiRow = false;
+};
+
+// The Zelda64 AdpcmBook: order 2, one predictor, zero coefficients (prediction 0, so the decode is the
+// dequantised codes), then the 8-byte zero tail the format requires after every book.
+void appendZeroBook(Bytes& out) {
+  out.u32(2);  // order
+  out.u32(1);  // npredictors
+  for (int i = 0; i < 16; ++i) out.s16(0);
+  for (int i = 0; i < 8; ++i) out.u8(0);  // required 8-byte zero tail
+}
+
+void appendVadpcmPair(Bytes& out, std::uint8_t seedA, std::uint8_t seedB) {
+  appendFrame(out, 0x00, seedA);
+  appendFrame(out, 0x10, seedB);
+}
+
+// One soundfont file + one Audiotable blob, packed with the AudioTables payload into an N64S set image.
+// Layout of the soundfont (all records 16-byte aligned; docs/166 §7.2):
+//   +0 header {u32 drums-base; u32 sfx-base}; +8 instrument pointer list; drum list; SFX list;
+//   sample headers A/B; books A/B; loop A (count 0 = one-shot)/loop B (count -1); one EnvelopePoint list;
+//   one drum; one instrument (normal 40..80, low=A, normal=B, high=A).
+// `multiRow` builds the EXTRACTED-SET shape (docs/167 §167.2.8): ONE Soundfont blob holding TWO font segments
+// and TWO SoundfontTable descriptor rows, plus TWO SampleBankTable rows in the one Audiotable blob (row 1 is a
+// pointer alias of row 0) — the convention the extracted/ROM loader writes for the real OoT set (38 font rows,
+// 7 sample-bank rows, one blob each).
+OotFixture makeOotFixture(bool nullInstrumentSlot = false, bool reverbCodec = false,
+                          bool raggedSampleSize = false, bool multiRow = false) {
+  OotFixture fixture;
+  fixture.nullInstrumentSlot = nullInstrumentSlot;
+  fixture.reverbCodec = reverbCodec;
+  fixture.raggedSampleSize = raggedSampleSize;
+  fixture.multiRow = multiRow;
+  Bytes font;
+  // header: drums pointer-list base (0), SFX-list base (4), then the instrument pointer list at +8.
+  font.u32(0);
+  font.u32(0);
+  const int instrumentSlots = nullInstrumentSlot ? 2 : 1;
+  for (int i = 0; i < instrumentSlots; ++i) font.u32(0);  // patched
+  font.align16();
+  const std::size_t drumListBase = font.size();
+  font.u32(0);  // one drum slot pointer (patched)
+  font.align16();
+  const std::size_t sfxListBase = font.size();
+  font.u32(0);  // SFX sample-header offset (patched)
+  font.f32(1.0);
+  font.align16();
+  // sample headers (16 bytes each): A = one-shot at Audiotable +0, B = looping at +32.
+  const std::size_t sampleAHeader = font.size();
+  const auto sampleHeader = [&font](std::uint32_t bits, std::uint32_t addr) {
+    font.u32(bits);
+    font.u32(addr);
+    font.u32(0);  // loop offset (patched)
+    font.u32(0);  // book offset (patched)
+  };
+  // size 18 = two 9-byte VADPCM frames; the ragged case declares one tail byte past the last whole frame.
+  const std::uint32_t sampleASize = raggedSampleSize ? 19u : 18u;
+  sampleHeader((static_cast<std::uint32_t>(reverbCodec ? 4 : 0) << 28) | (1u << 25) | sampleASize, 0);
+  const std::size_t sampleBHeader = font.size();
+  // In the multi-row variant sample B selects the SECOND sample bank (medium 1, docs/166 §7.2) so the
+  // two-row SampleBankTable is exercised to resolve a payload.
+  sampleHeader((static_cast<std::uint32_t>(multiRow ? 1 : 0) << 26) | (1u << 25) | 18u, 32);
+  font.align16();
+  const std::size_t bookA = font.size();
+  appendZeroBook(font);
+  font.align16();
+  const std::size_t bookB = font.size();
+  appendZeroBook(font);
+  font.align16();
+  const std::size_t loopA = font.size();
+  appendOneShotLoop(font);  // count 0: the sample is a one-shot even though the header names a loop record
+  font.align16();
+  const std::size_t loopB = font.size();
+  appendLoopingLoop(font);
+  font.align16();
+  // the envelope script: {2,32000} {1,32000} {1000,16384} HANG (attack 8.3 ms, a 4.2 s decay that
+  // saturates, half-level sustain; the key-off release comes from the record's adsrDecayIndex).
+  const std::size_t envelope = font.size();
+  font.s16(2);
+  font.s16(32000);
+  font.s16(1);
+  font.s16(32000);
+  font.s16(1000);
+  font.s16(16384);
+  font.s16(-1);
+  font.s16(0);
+  font.align16();
+  // one drum: decay index 32, pan 64, sample A, engine-default envelope (file offset 0)
+  const std::size_t drumStruct = font.size();
+  font.u8(32);
+  font.u8(64);
+  font.u8(0);
+  font.u8(0);
+  font.u32(static_cast<std::uint32_t>(sampleAHeader));
+  font.f32(1.0);
+  font.u32(0);
+  font.align16();
+  // one instrument: normal range 40..80, decay index 16, the envelope above, low=A normal=B high=A
+  const std::size_t instrumentStruct = font.size();
+  font.u8(0);
+  font.u8(40);
+  font.u8(80);
+  font.u8(16);
+  font.u32(static_cast<std::uint32_t>(envelope));
+  for (const std::size_t sample : {sampleAHeader, sampleBHeader, sampleAHeader}) {
+    font.u32(static_cast<std::uint32_t>(sample));
+    font.f32(1.0);
+  }
+  font.align16();
+  fixture.fontBytes = static_cast<std::uint32_t>(font.size());
+  // patch: header bases, pointer lists, SFX sample, sample headers' loop/book words
+  font.patchU32(0, static_cast<std::uint32_t>(drumListBase));
+  font.patchU32(4, static_cast<std::uint32_t>(sfxListBase));
+  for (int i = 0; i < instrumentSlots; ++i) {
+    const std::uint32_t pointer =
+        (i == instrumentSlots - 1) ? static_cast<std::uint32_t>(instrumentStruct) : 0u;
+    font.patchU32(8 + static_cast<std::size_t>(i) * 4, pointer);
+  }
+  font.patchU32(drumListBase, static_cast<std::uint32_t>(drumStruct));
+  font.patchU32(sfxListBase, static_cast<std::uint32_t>(sampleBHeader));
+  font.patchU32(sampleAHeader + 8, static_cast<std::uint32_t>(loopA));
+  font.patchU32(sampleAHeader + 12, static_cast<std::uint32_t>(bookA));
+  font.patchU32(sampleBHeader + 8, static_cast<std::uint32_t>(loopB));
+  font.patchU32(sampleBHeader + 12, static_cast<std::uint32_t>(bookB));
+
+  // docs/167 §167.2.8: the extracted/ROM loader packs the WHOLE Audiobank segment into ONE Soundfont blob, so
+  // a multi-font set image has one blob covering every descriptor row. The multi-row variant appends a second
+  // font segment (the same 16-aligned bytes again) so two descriptor rows address the one blob.
+  std::vector<std::uint8_t> audiobank = font.v;
+  if (multiRow) audiobank.insert(audiobank.end(), font.v.begin(), font.v.end());
+
+  // the Audiotable segment: sample A at 0 (two frames), sample B at 32 (two frames).
+  Bytes audiotable;
+  appendVadpcmPair(audiotable, 1, 2);
+  while (audiotable.size() < 32) audiotable.u8(0);
+  appendVadpcmPair(audiotable, 3, 4);
+  fixture.audiotableBytes = static_cast<std::uint32_t>(audiotable.size());
+
+  // the descriptor payload: the soundfont row(s), the sample-bank row(s), one sequence row, one font list
+  std::vector<akseq::codec::n64::N64DescriptorTable> tables(4);
+  tables[0].kind = akseq::codec::n64::N64DescriptorKind::SoundfontTable;
+  const auto soundfontRow = [&fixture, instrumentSlots, multiRow](std::uint32_t romAddr) {
+    akseq::codec::n64::N64DescriptorEntry entry;
+    entry.romAddr = romAddr;
+    entry.size = fixture.fontBytes;
+    entry.medium = 2;       // cart
+    entry.cachePolicy = 1;  // persistent
+    entry.shortData1 =
+        static_cast<std::int16_t>((0 << 8) | (multiRow ? 1 : 0xFF));  // bank 0, dd bank 1 or none
+    entry.shortData2 = static_cast<std::int16_t>((instrumentSlots << 8) | 1);
+    entry.shortData3 = 1;
+    return entry;
+  };
+  tables[0].entries.push_back(soundfontRow(0));
+  if (multiRow) {
+    // The second descriptor row addresses the second font segment inside the SAME Audiobank blob.
+    tables[0].entries.push_back(soundfontRow(fixture.fontBytes));
+  }
+  tables[1].kind = akseq::codec::n64::N64DescriptorKind::SampleBankTable;
+  {
+    akseq::codec::n64::N64DescriptorEntry entry;
+    entry.romAddr = 0;
+    entry.size = fixture.audiotableBytes;
+    entry.medium = 2;
+    entry.cachePolicy = 4;
+    tables[1].entries.push_back(entry);
+  }
+  if (multiRow) {
+    // A zero-size AudioTable entry is a POINTER to another entry (docs/166 §3.3); the second sample-bank row
+    // aliases row 0 inside the one Audiotable blob, like the real set's sample-bank table does.
+    akseq::codec::n64::N64DescriptorEntry alias;
+    alias.romAddr = 0;
+    alias.size = 0;
+    alias.medium = 2;
+    alias.cachePolicy = 4;
+    tables[1].entries.push_back(alias);
+  }
+  tables[2].kind = akseq::codec::n64::N64DescriptorKind::SequenceTable;
+  {
+    akseq::codec::n64::N64DescriptorEntry entry;
+    entry.romAddr = 0;
+    entry.size = 16;
+    tables[2].entries.push_back(entry);
+  }
+  tables[3].kind = akseq::codec::n64::N64DescriptorKind::SequenceFontList;
+  // gSequenceFontTable: u16 offsets, then [count, ids...]; one sequence whose list is the single font 0.
+  tables[3].aux = {0x00, 0x02, 0x01, 0x00};
+  auto payload = akseq::codec::n64::serializeAudioTables(tables, MmlAbiId::Oot);
+  check(payload.ok(), "the Zelda64 fixture's AudioTables payload serialises");
+  const std::vector<std::uint8_t> sequence(16, 0);
+  const std::vector<akseq::codec::n64::N64SetInput> inputs{
+      {akseq::codec::n64::N64BlobKind::AudioTables, "AudioTables", payload.value},
+      {akseq::codec::n64::N64BlobKind::Soundfont, "Audiobank", audiobank},
+      {akseq::codec::n64::N64BlobKind::SampleBank, "Audiotable", audiotable.v},
+      {akseq::codec::n64::N64BlobKind::Sequence, "seq", sequence},
+  };
+  auto built = akseq::codec::n64::buildSetImage(inputs, MmlAbiId::Oot, "synthetic OoT");
+  check(built.ok(), "the Zelda64 fixture set image builds");
+  if (built.ok()) fixture.image = built->bytes;
+  return fixture;
+}
+
+// The fabricated OoT sequence: one channel using instrument operands across the three key zones, the font
+// SFX list, the drum list and a synthetic wave, plus one operand (0x90) outside every OoT range.
+MmlSequence makeOotSequence(int fontOperand = 0) {
+  MmlSequence sequence;
+  sequence.abi = MmlAbiId::Oot;
+  MmlChannel channel;
+  channel.index = 0;
+  channel.present = true;
+  channel.program = -1;
+  channel.soundfont = fontOperand;
+  MmlLayer layer;
+  layer.index = 0;
+  layer.commands.push_back(command(MmlCommandKind::Instrument, akseq::codec::n64::kMmlSectionChannel,
+                                   0x00, -1));
+  layer.commands.push_back(noteCommand(30));   // below normalLow => low zone (one-shot A)
+  layer.commands.push_back(noteCommand(60));   // normal zone (looping B)
+  layer.commands.push_back(noteCommand(90));   // above normalHigh => high zone (one-shot A)
+  layer.commands.push_back(command(MmlCommandKind::Instrument, akseq::codec::n64::kMmlSectionChannel,
+                                   0x7E, -1));  // font SFX list
+  layer.commands.push_back(noteCommand(0));    // sfx id 0 (no transposition)
+  layer.commands.push_back(command(MmlCommandKind::Instrument, akseq::codec::n64::kMmlSectionChannel,
+                                   0x7F, -1));  // drums
+  layer.commands.push_back(noteCommand(0));    // drum slot 0
+  layer.commands.push_back(command(MmlCommandKind::Instrument, akseq::codec::n64::kMmlSectionChannel,
+                                   0x84, -1));  // synthetic noise wave
+  layer.commands.push_back(noteCommand(64));
+  layer.commands.push_back(command(MmlCommandKind::Instrument, akseq::codec::n64::kMmlSectionChannel,
+                                   0x90, -1));  // outside every OoT range
+  layer.commands.push_back(noteCommand(50));
+  channel.layers.push_back(std::move(layer));
+  sequence.channels.push_back(std::move(channel));
   return sequence;
 }
 
@@ -645,6 +924,61 @@ int main() {
     }
   }
 
+  std::printf("\n=== a ragged SM64 sampleSize decodes its whole frames (align2 padding is not a refusal) ===\n");
+  {
+    // docs/165 §11.4 + docs/170 §8: the .ctl `sampleSize` is align2 padded, so it is not always a whole
+    // number of 9-byte VADPCM frames (measured real records include 18,118 / 9,046 / 15,760 / 6,598 / 2,116 /
+    // 12,178 bytes). The decoder's contract is WHOLE frames; the bank must slice them and never refuse the
+    // sample for the padding tail. 20 = two whole frames + 2 padding bytes.
+    const Fixture ragged = makeFixture(0, 20);
+    const auto parsedRagged = parseSm64Banks(ragged.ctl, ragged.tbl);
+    check(parsedRagged.ok(), "the ragged SM64 bank parses");
+    const MmlAbi* raggedAbi = mmlAbi(MmlAbiId::Sm64);
+    check(raggedAbi != nullptr, "the SM64 ABI row is available for the ragged build");
+    if (parsedRagged.ok() && raggedAbi != nullptr) {
+      checkEq(static_cast<int>(parsedRagged->banks[0].samples[0].sampleSize), 20,
+              "the parsed record keeps the declared (align2) sampleSize");
+      check(parsedRagged->banks[0].samples[0].sampleSize % 9 != 0,
+            "the declared size is not a whole number of 9-byte VADPCM frames (the law under test)");
+      const N64ProgramUseList raggedUses = collectSm64ProgramUses(makeSequence(), *raggedAbi, kBankSet);
+      SoundfontSet soundfonts;
+      soundfonts.model = N64BankModel::Sm64Ctl;
+      soundfonts.sm64 = *parsedRagged;
+      N64BankOptions options;
+      options.spuBase = 0x2000;
+      options.songLabel = "synthetic ragged SM64";
+      options.maxArticulations = 128;
+      const auto raggedBuild = buildN64Bank(soundfonts, raggedUses.uses, options);
+      check(raggedBuild.ok(), "the ragged SM64 bank builds (a padded tail is not a decode error)");
+      if (raggedBuild.ok()) {
+        checkEq(raggedBuild->usesResolved, 5, "every SM64 use resolves with a ragged sample");
+        checkEq(static_cast<int>(raggedBuild->samples[0].pcmSamples), 32,
+                "the padding tail is not decoded: the row stores the two whole frames' 32 samples");
+        checkEq(static_cast<int>(raggedBuild->samples[0].sourceBytes), 20,
+                "the declared (padded) source size is still reported");
+        // The encoded payload must be byte-identical to the whole-frame fixture: the padding never reached the
+        // encoder. A refusal, or a read of the non-frame tail as a frame, would change this section.
+        const Fixture whole = makeFixture();
+        const auto parsedWhole = parseSm64Banks(whole.ctl, whole.tbl);
+        check(parsedWhole.ok(), "the whole-frame SM64 fixture still parses for the comparison");
+        if (parsedWhole.ok()) {
+          SoundfontSet wholeSet;
+          wholeSet.model = N64BankModel::Sm64Ctl;
+          wholeSet.sm64 = *parsedWhole;
+          const auto wholeBuild = buildN64Bank(wholeSet, raggedUses.uses, options);
+          check(wholeBuild.ok(), "the whole-frame SM64 fixture builds for comparison");
+          if (wholeBuild.ok()) {
+            check(raggedBuild->bank.samples == wholeBuild->bank.samples,
+                  "the padding tail does not reach the encoder: the encoded section is identical");
+            checkEq(static_cast<int>(raggedBuild->encodedSampleBytes),
+                    static_cast<int>(wholeBuild->encodedSampleBytes),
+                    "and the encoded byte count is identical");
+          }
+        }
+      }
+    }
+  }
+
   std::printf("\n=== the synthetic-wave generator (deterministic, engine shapes) ===\n");
   {
     const std::vector<std::int16_t> saw = synthesiseSm64Wave(0x80);
@@ -661,6 +995,545 @@ int main() {
     check(std::fabs(sawSum / 168.0) < 200.0, "a sawtooth cycle has no significant DC offset");
     check(std::fabs(sineSum / 168.0) < 200.0, "a sine cycle has no significant DC offset");
     check(std::abs(sine[42]) > 20000, "the sine's quarter-cycle peak is near full scale");
+  }
+
+  std::printf("\n=== the synthetic Zelda64 set parses (AudioTables/Audiobank/Audiotable) ===\n");
+  {
+    const OotFixture ootFixture = makeOotFixture();
+    const auto ootImage = parseSetImage(ootFixture.image);
+    check(ootImage.ok(), "the Zelda64 fixture set image parses back");
+    if (!ootImage.ok()) {
+      failLine("Zelda64 set image error",
+               std::string(akseq::base::codeName(ootImage.error.code)) + ": " + ootImage.error.detail);
+    } else {
+      checkEq(static_cast<int>(ootImage->blobCount(N64BlobKind::AudioTables)), 1, "one AudioTables blob");
+      checkEq(static_cast<int>(ootImage->blobCount(N64BlobKind::Soundfont)), 1, "one Soundfont blob");
+      checkEq(static_cast<int>(ootImage->blobCount(N64BlobKind::SampleBank)), 1, "one SampleBank blob");
+      checkEq(static_cast<int>(ootImage->blobCount(N64BlobKind::Sequence)), 1, "one Sequence blob");
+      const auto parsedOot = parseZelda64BankSet(*ootImage, 0);
+      check(parsedOot.ok(), "parseZelda64BankSet accepts the synthetic set");
+      if (!parsedOot.ok()) {
+        failLine("Zelda64 parse error",
+                 std::string(akseq::base::codeName(parsedOot.error.code)) + ": " + parsedOot.error.detail);
+      } else {
+        const SoundfontSet& oot = *parsedOot;
+        check(oot.model == N64BankModel::OotSoundfont, "the parsed set names the OotSoundfont model");
+        checkEq(static_cast<int>(oot.soundfonts.size()), 1, "one soundfont row");
+        const Soundfont& font = oot.soundfonts[0];
+        checkEq(font.descriptor.numInstruments, 1, "descriptor numInstruments (slot count)");
+        checkEq(font.descriptor.numDrums, 1, "descriptor numDrums (slot count)");
+        checkEq(font.descriptor.numSfx, 1, "descriptor numSfx");
+        checkEq(font.descriptor.sampleBankIds[0], 0, "normal sample-bank id");
+        checkEq(font.descriptor.sampleBankIds[1], 0xFF, "64DD sample-bank id (0xFF = none)");
+        checkEq(static_cast<int>(font.samples.size()), 2, "two sample headers (deduplicated by offset)");
+        checkEq(static_cast<int>(font.instruments.size()), 1, "one real instrument");
+        checkEq(static_cast<int>(font.drums.size()), 1, "one real drum");
+        checkEq(static_cast<int>(font.soundEffects.size()), 1, "one font SFX entry");
+        // Sample order is first-reference order (drums, then SFX, then instruments; docs/166 §7.2):
+        // the drum names A, the SFX list names B.
+        checkEq(font.samples[0].loop.count, 0, "sample A's loop record has count 0 => one-shot");
+        checkEq(font.samples[1].loop.count, -1, "sample B's loop record has count -1 => looping");
+        checkEq(static_cast<int>(font.samples[0].size), 18, "sample A declares two 9-byte VADPCM frames");
+        checkEq(static_cast<int>(font.samples[1].size), 18, "sample B declares two 9-byte VADPCM frames");
+        checkEq(static_cast<int>(font.samples[0].sampleOffset), 0, "sample A lives at Audiotable + 0");
+        checkEq(static_cast<int>(font.samples[1].sampleOffset), 32, "sample B lives at Audiotable + 32");
+        checkEq(font.samples[0].book.order, 2, "sample A's book order");
+        checkEq(font.samples[0].book.predictors, 1, "sample A's book predictor count");
+        checkEq(static_cast<int>(font.samples[0].book.coefficients.size()), 16, "sample A's coefficient count");
+        checkEq(static_cast<int>(oot.sequenceFontList.size()), 1, "the sequence font list has one entry");
+        checkEq(oot.sequenceFontList[0], 0, "and it names font 0");
+        checkEq(static_cast<int>(oot.fontSlotMaps.size()), 1, "one slot map, parallel to the soundfonts");
+        checkEq(static_cast<int>(oot.fontSlotMaps[0].instrumentSlots.size()), 1, "instrument slot count");
+        checkEq(oot.fontSlotMaps[0].instrumentSlots[0], 0, "the only instrument slot is real, record 0");
+        checkEq(static_cast<int>(oot.fontSlotMaps[0].drumSlots.size()), 1, "drum slot count");
+        checkEq(oot.fontSlotMaps[0].drumSlots[0], 0, "the only drum slot is real, record 0");
+        checkEq(static_cast<int>(oot.fontSlotMaps[0].envelopes.size()), 1, "one EnvelopePoint list parsed");
+        checkEq(static_cast<int>(oot.fontSlotMaps[0].envelopes[0].points.size()), 3,
+                "the envelope script has three segments");
+        checkEq(static_cast<int>(oot.fontSlotMaps[0].envelopes[0].points[0].ticks), 2, "attack segment length");
+        checkEq(oot.fontSlotMaps[0].envelopes[0].points[1].level, 32000, "sustain segment target level");
+        check(oot.fontSlotMaps[0].envelopes[0].terminal == Sm64EnvelopeTerminal::Hang,
+              "the envelope script terminates in hang");
+        checkEq(static_cast<int>(oot.fontSlotMaps[0].envelopeByOffset.size()), 1,
+                "the file offset -> parsed list index map has the one envelope");
+        checkEq(static_cast<int>(oot.diagnostics.size()), 4, "four parse diagnostics lines");
+        bool slotLine = false;
+        bool payloadLine = false;
+        bool defaultsLine = false;
+        for (const std::string& line : oot.diagnostics) {
+          if (line.rfind("zelda64 banks:", 0) == 0 && line.find("1 soundfont row(s) (1 real)") != std::string::npos &&
+              line.find("font list [0]") != std::string::npos) {
+            slotLine = true;
+          }
+          if (line.rfind("sample payloads:", 0) == 0 && line.find("2 resolved/2") != std::string::npos &&
+              line.find("36 bytes") != std::string::npos &&
+              line.find("4 VADPCM frame(s)") != std::string::npos &&
+              line.find("64 decoded sample(s)") != std::string::npos &&
+              line.find("0 ragged tail(s)") != std::string::npos) {
+            payloadLine = true;
+          }
+          if (line.rfind("envelopes:", 0) == 0 && line.find("1 EnvelopePoint list(s) parsed") != std::string::npos &&
+              line.find("engine default envelope") != std::string::npos) {
+            defaultsLine = true;
+          }
+        }
+        check(slotLine, "the parse report names the font row and the reverse-law font list");
+        check(payloadLine, "the parse report resolves both sample payload spans with their frame counts");
+        check(defaultsLine, "the parse report names the record on the engine default envelope");
+
+        std::printf("\n=== the Zelda64 use resolver (reverse font-list law) ===\n");
+        const MmlAbi* ootAbi = mmlAbi(MmlAbiId::Oot);
+        check(ootAbi != nullptr, "the OoT ABI row is available");
+        N64ProgramUseList ootUses;
+        if (ootAbi != nullptr) {
+          const std::vector<int> fontIds{0};
+          ootUses = collectZelda64ProgramUses(makeOotSequence(), *ootAbi, fontIds);
+        }
+        checkEq(ootUses.notes, 7, "noted every OoT note command");
+        checkEq(static_cast<int>(ootUses.uses.size()), 6,
+                "six unique OoT uses (three key zones, font SFX, drum, synthetic wave)");
+        int kindCounts[5] = {0, 0, 0, 0, 0};
+        for (const N64ProgramUse& use : ootUses.uses) ++kindCounts[static_cast<int>(use.kind)];
+        checkEq(kindCounts[0], 3, "three instrument uses (one per key zone the song reaches)");
+        checkEq(kindCounts[1], 1, "one font-SFX use");
+        checkEq(kindCounts[2], 1, "one drum use");
+        checkEq(kindCounts[3], 1, "one synthetic-wave use");
+        checkEq(ootUses.usesDeduped, 0, "every OoT use is distinct");
+        checkEq(ootUses.unresolvedOperands, 1, "0x90 is outside the OoT instrument space");
+        bool allFontZero = true;
+        for (const N64ProgramUse& use : ootUses.uses) allFontZero = allFontZero && use.soundfont == 0;
+        check(allFontZero, "the reverse font-list law resolved every use to font 0");
+        // The reverse law itself: with two fonts, operand 0 names the LAST list entry, operand 1 the first.
+        const std::vector<int> twoFonts{7, 3};
+        const N64ProgramUseList reversed = collectZelda64ProgramUses(makeOotSequence(0), *ootAbi, twoFonts);
+        bool sawLast = false;
+        for (const N64ProgramUse& use : reversed.uses) sawLast = sawLast || use.soundfont == 3;
+        check(sawLast, "operand 0 maps to the last font-list entry (reverse law, docs/166 §7.4)");
+        const N64ProgramUseList reversedOne = collectZelda64ProgramUses(makeOotSequence(1), *ootAbi, twoFonts);
+        bool sawFirst = false;
+        for (const N64ProgramUse& use : reversedOne.uses) sawFirst = sawFirst || use.soundfont == 7;
+        check(sawFirst, "operand 1 maps to the first font-list entry");
+
+        std::printf("\n=== the Zelda64 transcode (same pipeline, measured-time ADSR) ===\n");
+        const SoundfontSet ootSet = *parsedOot;
+        N64BankOptions ootOptions;
+        ootOptions.spuBase = 0x2000;
+        ootOptions.aramBudget = 512u * 1024u;
+        ootOptions.songLabel = "synthetic OoT";
+        ootOptions.maxArticulations = 128;
+        const auto ootBuilt = buildN64Bank(ootSet, ootUses.uses, ootOptions);
+        check(ootBuilt.ok(), "buildN64Bank dispatches an OotSoundfont set to the Zelda64 build");
+        if (!ootBuilt.ok()) {
+          failLine("Zelda64 build error",
+                   std::string(akseq::base::codeName(ootBuilt.error.code)) + ": " + ootBuilt.error.detail);
+        } else {
+          const N64BankBuild& build = *ootBuilt;
+          checkEq(build.usesResolved, 6, "every OoT use resolved");
+          checkEq(build.usesUnresolved, 0, "no unresolved OoT uses");
+          checkEq(static_cast<int>(build.modelProgram.size()), 6, "modelProgram parallel to the uses");
+          checkEq(build.bank.spuDest, 0x2000, "the bank is laid out at the requested SPU base");
+          checkEq(build.keySplitInstruments, 3, "three key-split use rows (low/normal/high zones)");
+          checkEq(build.sfxInstruments, 1, "one font-SFX row transcoded");
+          checkEq(build.syntheticWaveInstruments, 1, "one synthetic-wave row transcoded");
+          checkEq(build.drumInstruments, 1, "one drum row transcoded");
+          checkEq(build.sampleInstruments, 0, "no plain sample row: every melodic use reached a key split");
+          checkEq(static_cast<int>(build.samples.size()), 6, "one transcode row per use");
+          // The instrument's low and high zones both select sample A at the same tuning, so keys 30 and 90
+          // are byte-identical and share one articulation; the normal zone (B) is its own.
+          checkEq(static_cast<int>(build.bank.articulations.size()), 5,
+                  "five articulations (one-shot A, loop B, font SFX, drum, wave)");
+          checkEq(static_cast<int>(build.rows.size()), 5, "one instrument-pane row per articulation");
+          checkEq(build.samplesTranscoded, 3, "three distinct encoded payloads (A, B, the synthetic wave)");
+          checkEq(build.loopedSamples, 3, "three use rows carry a looped payload (B via instrument and SFX, wave)");
+          checkEq(build.sourceSampleBytes, 90, "five sampled use rows x 18 declared source bytes");
+          checkEq(static_cast<int>(build.encodedSampleBytes), 144,
+                  "A=32 B=16 wave=96 encoded bytes: 32/28-grid blocks only");
+          checkEq(static_cast<int>(build.bank.sampleSize), 144, "bank.sampleSize is the encoded section size");
+          check(build.bank.samples.size() == static_cast<std::size_t>(build.encodedSampleBytes),
+                "the uploaded sample section is exactly the encoded bytes");
+          check(build.bank.samples.size() % 16 == 0, "the encoded sample section is whole PSX blocks");
+          check(build.bank.programMapIsPerSong, "the bank's program map is per song");
+          // Programs: keys 30/90 share the one-shot slot's program; the drum sits at the percussion base.
+          checkEq(build.modelProgram[0], 0, "key 30 -> melodic program 0");
+          checkEq(build.modelProgram[1], 1, "key 60 -> melodic program 1");
+          checkEq(build.modelProgram[2], 0, "key 90 shares the one-shot slot's program");
+          checkEq(build.modelProgram[3], 2, "the font-SFX row -> melodic program 2");
+          checkEq(build.modelProgram[4], static_cast<int>(akseq::play::AkaoBank::kPercussionProgramBase),
+                  "the drum row -> kPercussionProgramBase + 0");
+          checkEq(build.modelProgram[5], 3, "the synthetic wave -> melodic program 3");
+          checkEq(build.bank.programMap[0], 0, "programMap[0] -> articulation 0");
+          checkEq(build.bank.programMap[1], 1, "programMap[1] -> articulation 1");
+          checkEq(build.bank.programMap[2], 2, "programMap[2] -> articulation 2");
+          checkEq(build.bank.programMap[64], 3, "programMap[64] -> the drum articulation");
+          checkEq(build.bank.programMap[3], 4, "programMap[3] -> the wave articulation");
+          checkEq(build.bank.programMap[4], -1, "an unclaimed melodic program stays -1");
+          bool allProgramsMapped = true;
+          for (const int program : build.modelProgram) {
+            allProgramsMapped = allProgramsMapped && program >= 0 &&
+                                program < static_cast<int>(build.bank.programMap.size()) &&
+                                build.bank.programMap[static_cast<std::size_t>(program)] >= 0;
+          }
+          check(allProgramsMapped, "every modelProgram resolves through the per-song programMap");
+          // The drum row is baked with its pan and percussion index (docs/167 §167.5.3). A row's
+          // `N64TranscodedSample::modelProgram` is the ARTICULATION index (the builder's `modelProgram` vector
+          // holds the program number, so programMap links the two).
+          int drumArt = -1;
+          for (std::size_t i = 0; i < build.samples.size(); ++i) {
+            if (build.samples[i].sourceKind == 1) drumArt = build.samples[i].modelProgram;
+          }
+          check(drumArt >= 0, "the drum use produced a baked articulation");
+          if (drumArt >= 0) {
+            const auto& drumArticulation = build.bank.articulations[static_cast<std::size_t>(drumArt)];
+            checkEq(static_cast<int>(drumArticulation.percussionIndex), 0, "drum percussionIndex is its semitone");
+            checkEq(static_cast<int>(drumArticulation.percussionPan), 64, "drum percussionPan is the record's pan");
+          }
+          // Loop placement: every looped row's repeat address is a 16-byte PSX block inside the upload.
+          for (const N64TranscodedSample& sample : build.samples) {
+            if (!sample.looped) continue;
+            const std::size_t art = static_cast<std::size_t>(sample.modelProgram);
+            const auto& articulation = build.bank.articulations[art];
+            check(articulation.spuLoop % 16 == 0, "a looped OoT row's repeat address is a 16-byte block");
+            check(articulation.spuLoop >= articulation.spuStart, "the repeat address is after the start");
+            check(articulation.spuStart >= ootOptions.spuBase, "the start is inside the uploaded window");
+          }
+          checkEq(build.exactGridSamples, 1, "the 168-sample synthetic wave is already on the 44100 Hz grid");
+          checkEq(build.loopExtendedSamples, 1, "the 32-sample source loop needed the grid solver's extension");
+          check(build.worstLoopCents <= 100, "the loop/tuning residual stays inside 100 cents");
+          check(build.worstSnrDb >= 8.0, "the worst OoT encode round trip clears an 8 dB SNR floor");
+          for (const N64TranscodedSample& sample : build.samples) {
+            if (sample.modelProgram < 0) continue;
+            check(sample.snrDb >= 8.0, "every OoT encoded payload clears the 8 dB SNR floor");
+            check(sample.encodedBytes % 16 == 0, "every OoT encoded payload is whole 16-byte blocks");
+            checkEq(static_cast<int>(sample.pcmSamples),
+                    sample.sourceKind == 4 ? 168 : (sample.looped ? 28 : 32),
+                    "the row states the decoded sample count it stored");
+          }
+          // Envelope conversion BY MEASURED TIME (docs/167 §167.5.2): the instrument's EnvelopePoint script
+          // must be the one converted (its 2-tick attack, half-level sustain and slow decay), not the engine
+          // default that a file-offset-as-vector-index regression would select instead.
+          const akseq::play::PsxEnvelopeTimes instrumentEnvelope =
+              akseq::play::measurePsxEnvelope(build.bank.articulations[0].adsr, 44100.0);
+          const double scriptAttack = 2.0 / 240.0;
+          check(instrumentEnvelope.attackSeconds <= scriptAttack * 2.0 &&
+                    instrumentEnvelope.attackSeconds >= scriptAttack * 0.5,
+                "the measured PSX attack is within 2x of the script's 2-tick attack");
+          checkNear(instrumentEnvelope.sustainLevel, 0.5, 0.06,
+                    "the sustain level is the script's half-level hold");
+          const double scriptRelease = 0.5 * (4.0 * (143.0 - 16.0)) / 60.0;  // decay-index law, heap.c:25-56
+          check(instrumentEnvelope.releaseSeconds <= scriptRelease * 2.0 &&
+                    instrumentEnvelope.releaseSeconds >= scriptRelease * 0.5,
+                "the measured PSX release is within 2x of the decay-index law");
+          // Deliberate-break visibility: the script row and the engine-default row must be DISTINGUISHABLE.
+          // If the builder indexed `envelopes` with the record's FILE OFFSET (the defect this pins), the
+          // instrument would report the default level and the offset-0 drum would report the script's 0.5.
+          const akseq::play::PsxEnvelopeTimes defaultEnvelope =
+              akseq::play::measurePsxEnvelope(build.bank.articulations[static_cast<std::size_t>(drumArt)].adsr,
+                                              44100.0);
+          check(instrumentEnvelope.sustainLevel < 0.7,
+                "the instrument row converted its script (a file-offset-as-index regression would give the default)");
+          check(defaultEnvelope.sustainLevel > 0.9,
+                "an envelope offset of 0 selects the engine default envelope, not envelopes[0]");
+          checkEq(build.envelopeRows, 5, "one envelope conversion per articulation");
+          checkEq(build.envelopeHeld, 5, "every OoT row's script terminates in hang (held sustain)");
+          checkEq(build.envelopeSaturated, 4,
+                  "the slow script decays plus the two decay-index-0 (hold) rows are reported saturated");
+          checkEq(build.decayIndexRows, 3, "three distinct adsrDecayIndex rows are reported");
+          check(build.decayIndexesSeen == std::vector<int>({0, 16, 32}),
+                "the reported decay indices are the rows' own (0 SFX/wave, 16 instrument, 32 drum)");
+          // The report-line set, in order: a dropped line fails this check. Extra lines are allowed between
+          // the named prefixes (the decay-index rows and any degraded-envelope lines sit there).
+          const std::vector<std::string> expectedOotPrefixes{
+              "bank model:", "font list:", "uses:",  "samples:",  "encoder:",
+              "envelopes:",   "release:",  "decay-index", "tuning:", "ARAM:"};
+          bool reportOk = true;
+          std::size_t at = 0;
+          for (const std::string& prefix : expectedOotPrefixes) {
+            bool found = false;
+            while (at < build.diagnostics.size()) {
+              const std::string& line = build.diagnostics[at++];
+              if (line.rfind(prefix, 0) == 0) {
+                found = true;
+                break;
+              }
+            }
+            reportOk = reportOk && found;
+          }
+          check(reportOk, "the OoT report lines are present and in order (a dropped line fails here)");
+          bool decayRowsNamed = false;
+          for (const std::string& line : build.diagnostics) {
+            if (line == "decay-index 16: 3 use row(s)" && line.find("16: 3") != std::string::npos) {
+              decayRowsNamed = true;
+            }
+          }
+          check(decayRowsNamed, "the per-index decay report names the three instrument use rows");
+          bool holdsNamed = false;
+          for (const std::string& line : build.diagnostics) {
+            if (line.rfind("decay-index 0:", 0) == 0 && line.find("2 use row(s)") != std::string::npos) {
+              holdsNamed = true;
+            }
+          }
+          check(holdsNamed, "the SFX/wave rows are reported under decay-index 0 (no key-off fade)");
+          // Over-budget reporting names the song and never truncates the bank.
+          N64BankOptions tight = ootOptions;
+          tight.aramBudget = tight.spuBase + 1;
+          tight.fitAram = false;
+          const auto over = buildN64Bank(ootSet, ootUses.uses, tight);
+          check(over.ok() && !over->fitsAram, "an over-budget OoT bank builds with fitsAram false");
+          if (over.ok()) {
+            check(over->bank.samples.size() == build.bank.samples.size(),
+                  "the over-budget build does not truncate the sample section");
+            bool named = false;
+            for (const std::string& line : over->diagnostics) {
+              if (line.rfind("ARAM: OVER BUDGET", 0) == 0 && line.find("synthetic OoT") != std::string::npos) {
+                named = true;
+              }
+            }
+            check(named, "the OoT over-budget line names the song");
+          }
+        }
+
+        std::printf("\n=== Zelda64 refusals are named (null slot, unsupported codec, missing sequence) ===\n");
+        {
+          // A font may have NULL instrument slots (docs/170 §8: 528 slots / 393 real instruments). The parse
+          // must carry them as data, and the BUILD must refuse the use by name while keeping the others.
+          const OotFixture nullSlot = makeOotFixture(true, false, false);
+          const auto nullImage = parseSetImage(nullSlot.image);
+          check(nullImage.ok(), "the null-slot fixture set image parses");
+          if (nullImage.ok()) {
+            const auto nullSet = parseZelda64BankSet(*nullImage, 0);
+            check(nullSet.ok(), "the null-slot set parses (a null slot is data, not corruption)");
+            if (nullSet.ok()) {
+              const FontSlotMap& slots = nullSet->fontSlotMaps[0];
+              checkEq(static_cast<int>(slots.instrumentSlots.size()), 2, "two instrument SLOTS");
+              checkEq(slots.instrumentSlots[0], -1, "slot 0 is NULL");
+              checkEq(slots.instrumentSlots[1], 0, "slot 1 is real record 0");
+              checkEq(static_cast<int>(nullSet->soundfonts[0].instruments.size()), 1,
+                      "one real instrument record behind two slots");
+              const std::vector<N64ProgramUse> mixedUses{
+                  N64ProgramUse{0, N64UseKind::Instrument, 0, 60, 0},
+                  N64ProgramUse{0, N64UseKind::Instrument, 1, 60, 0},
+              };
+              const auto mixed = buildN64Bank(*nullSet, mixedUses, N64BankOptions{});
+              check(mixed.ok(), "the build still succeeds when only one of its uses hits a null slot");
+              if (mixed.ok()) {
+                checkEq(mixed->usesResolved, 1, "the real-slot use resolved");
+                checkEq(mixed->usesUnresolved, 1, "the null-slot use is counted unresolved");
+                checkEq(mixed->modelProgram[0], -1, "the null-slot use leaves modelProgram -1");
+                check(mixed->modelProgram[1] >= 0, "the real-slot use gets a program");
+                bool namedNull = false;
+                for (const std::string& line : mixed->diagnostics) {
+                  if (line.find("instrument slot 0 is NULL (the engine plays silence)") != std::string::npos) {
+                    namedNull = true;
+                  }
+                }
+                check(namedNull, "and the null slot is refused BY NAME in the build report");
+              }
+              const std::vector<N64ProgramUse> onlyNull{N64ProgramUse{0, N64UseKind::Instrument, 0, 60, 0}};
+              const auto refused = buildN64Bank(*nullSet, onlyNull, N64BankOptions{});
+              check(!refused.ok() && refused.error.code == Code::UnsupportedValue,
+                    "a build whose every use hits a null slot refuses by name");
+              bool nullInDiagnostics = false;
+              for (const std::string& line : refused.value.diagnostics) {
+                if (line.find("NULL (the engine plays silence)") != std::string::npos) nullInDiagnostics = true;
+              }
+              check(nullInDiagnostics, "the refusal report still names the NULL slot");
+            }
+          }
+        }
+        {
+          // CODEC_REVERB has no documented frame geometry (docs/166 §7.3): the SET still parses, the
+          // per-sample refusal is COUNTED and NAMED, and only uses that reach that sample fail later.
+          const OotFixture reverb = makeOotFixture(false, true, false);
+          const auto reverbImage = parseSetImage(reverb.image);
+          check(reverbImage.ok(), "the reverb-codec fixture set image parses");
+          if (reverbImage.ok()) {
+            const auto reverbSet = parseZelda64BankSet(*reverbImage, 0);
+            check(reverbSet.ok(), "the set still parses when one sample's codec has no documented frame");
+            if (reverbSet.ok()) {
+              checkEq(reverbSet->soundfonts[0].samples[0].codec, 4, "sample A's header names CODEC_REVERB");
+              bool refusedLine = false;
+              for (const std::string& line : reverbSet->diagnostics) {
+                if (line.rfind("sample payload refused:", 0) == 0 &&
+                    line.find("REVERB") != std::string::npos) {
+                  refusedLine = true;
+                }
+              }
+              check(refusedLine, "and the refusal is counted + named (CODEC_REVERB)");
+            }
+          }
+        }
+        {
+          // A ragged declared size is lawful (docs/166 §8.2 corrected by docs/170 §8: 4,544,790 bytes /
+          // 548,660 whole frames): the span resolver reports whole frames plus the ignored tail, the parse
+          // names the ragged tail, and the BUILD decodes the whole frames (declared source bytes still count).
+          const OotFixture ragged = makeOotFixture(false, false, true);
+          const auto raggedImage = parseSetImage(ragged.image);
+          check(raggedImage.ok(), "the ragged-size fixture set image parses");
+          if (raggedImage.ok()) {
+            const auto raggedSet = parseZelda64BankSet(*raggedImage, 0);
+            check(raggedSet.ok(), "a ragged sample size does not refuse the set");
+            if (raggedSet.ok()) {
+              checkEq(static_cast<int>(raggedSet->soundfonts[0].samples[0].size), 19,
+                      "sample A declares 19 bytes (two whole frames + one tail byte)");
+              bool raggedLine = false;
+              for (const std::string& line : raggedSet->diagnostics) {
+                if (line.rfind("sample payloads:", 0) == 0 && line.find("37 bytes") != std::string::npos &&
+                    line.find("1 ragged tail(s)") != std::string::npos) {
+                  raggedLine = true;
+                }
+              }
+              check(raggedLine, "the parse report counts the ragged tail");
+              const auto raggedBuild = buildN64Bank(*raggedSet, ootUses.uses, ootOptions);
+              check(raggedBuild.ok(), "the ragged sample still builds (whole frames only, tail ignored)");
+              if (raggedBuild.ok()) {
+                checkEq(raggedBuild->usesResolved, 6, "every OoT use still resolves with a ragged sample");
+                checkEq(raggedBuild->sourceSampleBytes, 93,
+                        "declared source bytes count the ragged tail (3x19 + 2x18)");
+                checkEq(static_cast<int>(raggedBuild->samples[0].pcmSamples), 32,
+                        "the tail byte is NOT decoded: the row stores the two whole frames' 32 samples");
+                checkEq(static_cast<int>(raggedBuild->encodedSampleBytes), 144,
+                        "and the encoded payload is identical to the whole-frame fixture");
+              }
+            }
+          }
+        }
+        {
+          // An envelope file offset the parsed font does not list is the documented degraded case: the
+          // engine default envelope plus a NAMED diagnostic, never a silent fallback (docs/166 §7.2).
+          SoundfontSet unmappedEnvelopes = *parsedOot;
+          unmappedEnvelopes.fontSlotMaps[0].envelopeByOffset.clear();
+          const auto degraded = buildN64Bank(unmappedEnvelopes, ootUses.uses, ootOptions);
+          check(degraded.ok(), "a set whose envelope map does not list the record's offset still builds");
+          if (degraded.ok()) {
+            bool namedEnvelope = false;
+            for (const std::string& line : degraded->diagnostics) {
+              if (line.rfind("envelope:", 0) == 0 && line.find("does not list") != std::string::npos &&
+                  line.find("engine default envelope is used") != std::string::npos) {
+                namedEnvelope = true;
+              }
+            }
+            check(namedEnvelope, "the unmapped EnvelopePoint offset is named, and the default is used");
+            const akseq::play::PsxEnvelopeTimes degradedEnvelope = akseq::play::measurePsxEnvelope(
+                degraded->bank.articulations[0].adsr, 44100.0);
+            check(degradedEnvelope.sustainLevel > 0.9,
+                  "the degraded row really converted the engine default envelope");
+          }
+        }
+        {
+          // Sequence selection: an out-of-range id and -1 are both named refusals (a set does not say which
+          // sequence it is), and the sequence font list is what the reverse operand law reads.
+          const auto badSeq = parseZelda64BankSet(*ootImage, 5);
+          check(!badSeq.ok() && badSeq.error.code == Code::NoSequence,
+                "an out-of-range sequence id => NoSequence");
+          const auto noSeqArg = parseZelda64BankSet(*ootImage, -1);
+          check(!noSeqArg.ok() && noSeqArg.error.code == Code::NoSequence,
+                "sequenceId -1 is refused (a set does not say which sequence it is)");
+          // A corrupted AudioTables payload magic inside the image is BadSignature, not a half-parse.
+          std::vector<std::uint8_t> corruptPayload = ootFixture.image;
+          const auto tablesBlob = ootImage->blob(N64BlobKind::AudioTables);
+          const std::size_t tablesAt = static_cast<std::size_t>(tablesBlob.data() - ootImage->bytes.data());
+          corruptPayload[tablesAt] = 'X';
+          const auto corruptImage = parseSetImage(corruptPayload);
+          check(corruptImage.ok(), "the corrupted AudioTables image still parses as an envelope");
+          if (corruptImage.ok()) {
+            const auto badTables = parseZelda64BankSet(*corruptImage, 0);
+            check(!badTables.ok() && badTables.error.code == Code::BadSignature,
+                  "a corrupted AudioTables payload magic => BadSignature");
+          }
+        }
+      }
+    }
+  }
+
+  std::printf("\n=== the extracted-set convention: ONE Audiobank blob, MANY descriptor rows ===\n");
+  {
+    // docs/167 §167.2.8: the extracted/ROM loader packs the WHOLE Audiobank segment into ONE Soundfont blob
+    // while the SoundfontTable keeps one descriptor row per font (the real OoT set: 38 rows, one blob; the
+    // sample-bank table: 7 rows, one blob). The parser must slice each row by its segmentOffset/segmentSize;
+    // requiring the row count to equal the blob count refused every real OoT set (the row-count==1 defect).
+    const OotFixture multi = makeOotFixture(false, false, false, true);
+    const auto multiImage = parseSetImage(multi.image);
+    check(multiImage.ok(), "the multi-row Zelda64 set image parses");
+    if (multiImage.ok()) {
+      checkEq(static_cast<int>(multiImage->blobCount(N64BlobKind::Soundfont)), 1,
+              "one Soundfont blob carries the whole Audiobank segment");
+      checkEq(static_cast<int>(multiImage->blobCount(N64BlobKind::SampleBank)), 1,
+              "one SampleBank blob carries the whole Audiotable segment");
+      const auto multiSet = parseZelda64BankSet(*multiImage, 0);
+      check(multiSet.ok(), "one blob with two descriptor rows parses (extracted-set convention)");
+      if (!multiSet.ok()) {
+        failLine("multi-row Zelda64 parse error",
+                 std::string(akseq::base::codeName(multiSet.error.code)) + ": " + multiSet.error.detail);
+      } else {
+        const SoundfontSet& multiFonts = *multiSet;
+        checkEq(static_cast<int>(multiFonts.soundfonts.size()), 2, "two soundfont descriptor rows parsed");
+        checkEq(static_cast<int>(multiFonts.fontSlotMaps.size()), 2, "two slot maps, parallel to the font rows");
+        checkEq(static_cast<int>(multiFonts.soundfonts[0].descriptor.segmentOffset), 0,
+                "font row 0 starts at Audiobank + 0");
+        checkEq(static_cast<int>(multiFonts.soundfonts[0].descriptor.segmentSize),
+                static_cast<int>(multi.fontBytes), "font row 0's segment is one font long");
+        checkEq(static_cast<int>(multiFonts.soundfonts[1].descriptor.segmentOffset),
+                static_cast<int>(multi.fontBytes), "font row 1 starts at Audiobank + fontBytes");
+        checkEq(static_cast<int>(multiFonts.soundfonts[1].descriptor.segmentSize),
+                static_cast<int>(multi.fontBytes), "font row 1's segment is one font long");
+        for (std::size_t row = 0; row < 2; ++row) {
+          checkEq(static_cast<int>(multiFonts.soundfonts[row].instruments.size()), 1,
+                  "each font row parsed its real instrument");
+          checkEq(static_cast<int>(multiFonts.soundfonts[row].samples.size()), 2,
+                  "each font row parsed its two sample headers");
+          checkEq(static_cast<int>(multiFonts.fontSlotMaps[row].instrumentSlots.size()), 1,
+                  "each slot map has the one instrument slot");
+          checkEq(static_cast<int>(multiFonts.fontSlotMaps[row].envelopes.size()), 1,
+                  "each font row parsed its EnvelopePoint list");
+        }
+        // The sample-bank table has two rows in the ONE Audiotable blob (row 1 is a pointer alias of row 0),
+        // and sample B's medium 1 selects bank id 1, which resolves through that alias (docs/166 §7.2/§3.3).
+        checkEq(static_cast<int>(multiFonts.audioTables.sampleBankTable.entries.size()), 2,
+                "two sample-bank descriptor rows");
+        checkEq(multiFonts.audioTables.soundFontTable.entries[0].ddSampleBankId(), 1,
+                "the descriptor names dd sample bank 1");
+        checkEq(multiFonts.soundfonts[0].samples[1].sampleBank, 1,
+                "sample B (medium 1) resolved through the aliased sample-bank row");
+        bool payloadLine = false;
+        bool recordsLine = false;
+        bool banksLine = false;
+        for (const std::string& line : multiFonts.diagnostics) {
+          if (line.rfind("zelda64 banks:", 0) == 0 && line.find("2 soundfont row(s) (2 real)") != std::string::npos) {
+            banksLine = true;
+          }
+          if (line.rfind("soundfont records:", 0) == 0 &&
+              line.find("2 instrument slot(s)/2 real") != std::string::npos &&
+              line.find("4 sample header(s)") != std::string::npos &&
+              line.find("2 font SFX entr(ies)") != std::string::npos) {
+            recordsLine = true;
+          }
+          if (line.rfind("sample payloads:", 0) == 0 && line.find("4 resolved/4") != std::string::npos &&
+              line.find("72 bytes") != std::string::npos) {
+            payloadLine = true;
+          }
+        }
+        check(banksLine, "the parse report counts both font rows");
+        check(recordsLine, "the record counts cover both font rows");
+        check(payloadLine, "both font rows' sample payloads resolve against the one Audiotable blob");
+        // Build from the multi-row set: the sequence font list is [0], so the collector resolves row 0.
+        const MmlAbi* multiAbi = mmlAbi(MmlAbiId::Oot);
+        check(multiAbi != nullptr, "the OoT ABI row is available for the multi-row build");
+        N64ProgramUseList multiUses;
+        if (multiAbi != nullptr) {
+          multiUses = collectZelda64ProgramUses(makeOotSequence(), *multiAbi, multiFonts.sequenceFontList);
+        }
+        N64BankOptions options;
+        options.spuBase = 0x2000;
+        options.songLabel = "synthetic multi-row";
+        const auto built = buildN64Bank(multiFonts, multiUses.uses, options);
+        check(built.ok(), "a bank builds from the multi-row set");
+        if (built.ok()) {
+          checkEq(built->usesResolved, 6, "all six uses resolve from font row 0");
+          checkEq(static_cast<int>(built->bank.articulations.size()), 5,
+                  "and the transcode is the same five-articulation bank as the single-row fixture");
+        }
+      }
+    }
   }
 
   std::printf("\n=== an empty/unparsed OotSoundfont set is refused by name ===\n");
