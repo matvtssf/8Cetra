@@ -561,12 +561,29 @@ std::string environmentText(const char* name) {
 
 std::string fixtureDirectory() {
   const std::string env = environmentText("AKSEQ_N64_DIR");
-  if (!env.empty()) return env;
+  std::string root = env;
 #ifdef AKSEQ_N64_DIR
-  return std::string(AKSEQ_N64_DIR);
-#else
-  return std::string();
+  if (root.empty()) root = std::string(AKSEQ_N64_DIR);
 #endif
+  if (root.empty()) return std::string();
+  // THE FIXTURE VARIABLE NAMES THE REPOSITORY ROOT for every other N64 gate (the SM64 ROM lives under
+  // `Mario64N64/`, the OoT ROM under `Zelda64N64/`, and the research extraction under the gitignored
+  // `scratch/`). This gate wants an EXTRACTED SET DIRECTORY, so it accepts either the set itself (the old
+  // convention) or resolves the two documented extraction locations from the root; a root with no extraction
+  // yields an empty answer, and the section SKIPs (exit 3) - never a failure for a fixture that is not there.
+  const auto isExtracted = [](const std::filesystem::path& dir) {
+    std::error_code inner;
+    return std::filesystem::is_regular_file(dir / "segments" / "Audioseq", inner) ||
+           (std::filesystem::is_regular_file(dir / "sound_data.ctl", inner) &&
+            std::filesystem::is_regular_file(dir / "sound_data.tbl", inner));
+  };
+  const std::filesystem::path candidate(root);
+  if (isExtracted(candidate)) return candidate.string();
+  const std::filesystem::path censusOot = candidate / "scratch" / "n64" / "work" / "census" / "oot";
+  if (isExtracted(censusOot)) return censusOot.string();
+  const std::filesystem::path extractionOot = candidate / "scratch" / "n64" / "work" / "oot";
+  if (isExtracted(extractionOot)) return extractionOot.string();
+  return std::string();
 }
 
 void testRealExtractedDirectory() {
