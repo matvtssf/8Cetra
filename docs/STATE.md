@@ -8,7 +8,17 @@ current state. Long-form history lives in `docs/` and `docs/archive/`; the close
 `docs/audits/09-workspace-cleanup-audit-2026-10-25.md` §12. If a document disagrees with this file about what is
 current, this file wins; if it disagrees about a measurement, the measurement's own document wins.
 
-Snapshot: **2026-11-09** (`git log` is authoritative for the commit). **v0.8.6 is tagged** (tag `v0.8.6` =
+Snapshot: **2026-11-09** (`git log` is authoritative for the commit). **v0.8.7 is tagged** (tag `v0.8.7` =
+`cd622189`; notes `docs/releases/0.8.7.md`; archive `8Cetra-0.8.7-win64.zip`, sha256
+`bc7bf3a9…d499` — also preserved in `scratch/release-zip-backups/`; 24 commits since v0.8.6): the **N64
+MML/Audioseq family is in the product** (docs/165–170, plan N0–N7 executed: ROM container + Yaz0, the
+byte-exact VADPCM decoder, Zelda64 soundfont/AudioTable parsers, the MML engine, full-set import, the
+in-app open route + Sound Effects tab, and a builtin N64 output driver with its target-capability row; MM
+unmeasured, the 0xA1 ProgramChange bake and O1/O2 output remain), and the **FF4/FF5 `.spc` rounds the owner
+reported** (individual-`.spc` tuning matching the ROM route and the cartridge, the FF5 song loop repaired,
+FF5 resident SFX sustained and de-muffled, the AKAO echo halving law measured and fixed across
+FF4/FF5/FF6). The GitHub release is **not published** (no token in the publishing session; docs/146 records
+how). **v0.8.6 is tagged** (tag `v0.8.6` =
 `1cac866`; notes `docs/releases/0.8.6.md`; archive `8Cetra-0.8.6-win64.zip`, sha256
 `478a0bcf…705cb` — also preserved in `scratch/release-zip-backups/`; 61 commits since v0.8.5): the
 **neutral hub is the editor** (docs/158 decision, Phase 1 projection for N-SPC/Suzuki/NES, Phase 2
