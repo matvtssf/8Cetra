@@ -1,0 +1,1079 @@
+// Akao Sequencer — N64 playback and hub-projection verification (docs/168 N3).
+//
+// WHAT THIS GATE IS. N3's acceptance (docs/168 section 168.6) is the first AUDIBLE N64 result: a located
+// real set imports into the canonical model and renders through the real `play::Player`, and the model's
+// projection through the EXISTING hub (the PSX/neutral lane) carries the notes, the tempo and the gaps.
+//
+// WHAT EACH SECTION WOULD CATCH IF IT WERE ABSENT:
+//   [1] Hub projection (fixture-free). A synthetic N64 MML sequence (2 channels, 5 notes, two tempo
+//       points) is imported with `importN64SequenceOnly`, then pushed through the exact entry the product
+//       uses for the canonical model (`projectPsxSequence`): note count, track count, every note's
+//       tick/pitch/audible length, the tempo points (the model's 0xE8 period read back through the hub's
+//       inverse law), the ordered report lines (so a gap line cannot silently disappear), the
+//       `hubScoreToJson` -> `hubScoreFromJson` -> `hubScoreToJson` byte identity, and the planner ledger
+//       (`planHubScore` + `auditFidelityLedger` complete for ff9 and for an unknown target, plus a
+//       deliberately tampered projection that MUST show up as a named `missing` entry).
+//       WITHOUT THIS: the N64 import could keep landing in the canonical model while the hub saw a
+//       different song (wrong note count, lost tempo, silent lane loss) and nothing failed.
+//   [2] Synthetic playback control (fixture-free). The imported canonical model is rendered through the
+//       real `play::Player`: the model's notes reach the SPU, produce a non-silent peak/RMS, and the
+//       count of triggered notes equals the model's. A deliberately empty sequence rendered through the
+//       same path is SILENT and fails the same floor (the falsification half: a floor that cannot fail
+//       proves nothing). The sample data here is the Player's own synthetic preview bank, NOT the N64
+//       bank: the N64 bank's audibility is section [4]'s claim, not this one.
+//   [3] HUB0 dispatch (fixture-free). A project carrying the imported canonical model and the N64 source
+//       id is asked to regenerate its HUB0 payload. The N64 dispatch branch docs/168 section 168.6 item 5
+//       names does not exist yet, so the gate pins what the tree actually does: an N64 project is
+//       REFUSED BY NAME, and the same model under a PSX source id takes the PSX branch and regenerates
+//       (provenance and native-anchor round trip, two regenerations byte-identical). WITHOUT THIS: a
+//       reopened N64 project could lose its HUB0 chunk with no named reason, and nobody would notice.
+//   [4] Real SM64 render (fixture-gated). The user's US ROM (`Mario64N64/Super Mario 64 (USA).z64`,
+//       8,388,608 bytes) is probed, normalised, located with `locateSm64Set`, imported with
+//       `importN64Set` (sequences 1 and 2), and each song is rendered for 2.0 s through the real
+//       `play::Player` with the transcoded N64 bank. Printed: located blob offsets/counts, import
+//       counts, peak/RMS dBFS, sample count and a deterministic FNV-1a checksum of the PCM. Asserted:
+//       `hasBank`, a non-empty bank, peak > -40 dBFS and RMS > -60 dBFS for sequence 1, a DIFFERENT
+//       checksum for sequence 2 (song selection matters), and an empty sequence under the same player
+//       path is silent and fails the floor. WITHOUT THIS: "N64 imports and plays" would be an untested
+//       claim — exactly the failure mode N3 exists to end.
+//   [5] OoT extracted set (fixture-gated, optional). `buildSetFromExtractedFiles` over
+//       `scratch/n64/work/census/oot`, then `importN64Set` on the first Sequence blob whose canonical
+//       model carries notes and whose name is not a `.prg` engine program (measured: blob 3; blobs 0..2
+//       decode to 0 notes): the model is real (tracks/notes). The section follows what the code ACTUALLY
+//       does and is not weakened either way: a BUILT Zelda64 bank is asserted non-empty, rendered through
+//       the real `play::Player` and pinned by PCM checksum; a DEGRADED one pins the by-name report reason
+//       and the empty bank. An empty-bank render is deliberately not used as proof of sound: the Player
+//       falls back to its synthetic preview bank there (player.cpp:2405).
+//
+// EXIT CODES (the n64 family's contract, tests/CMakeLists.txt SKIP_RETURN_CODE 3): every fixture-free
+// check runs FIRST; 1 on any failure; 3 when AKSEQ_N64_DIR (the repository root) or the named SM64 fixture
+// file is absent, so CTest reports SKIP rather than a vacuous PASS (docs/04 section 4.5); 0 when the real
+// measurements above were taken. Fixtures are read read-only; nothing is written.
+//
+// WHY THE HUB SECTION CALLS `projectPsxSequence` AND NOT AN N64 ADAPTER: docs/167 section 167.3.5 /
+// docs/168 section 168.6 name `hub/n64_projection.h` as N3's adapter, and it does not exist in this build
+// yet. The N64 import lands in the canonical model (`SourceDriver::Akao`), and the product's existing
+// adapter for that model is the PSX/neutral projection, so this gate tests that seam with the real API
+// rather than inventing a module the Lead's task scoped out.
+
+#include "akseq/codec/n64/n64_import.h"
+#include "akseq/codec/n64/n64_locate.h"
+#include "akseq/codec/n64/n64_rom.h"
+#include "akseq/codec/n64/n64_set.h"
+#include "akseq/hub/hub_score.h"
+#include "akseq/hub/planner.h"
+#include "akseq/hub/project_hub.h"
+#include "akseq/hub/psx_projection.h"
+#include "akseq/play/player.h"
+#include "akseq/project/project_file.h"
+
+#include <algorithm>
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <filesystem>
+#include <fstream>
+#include <limits>
+#include <memory>
+#include <optional>
+#include <string>
+#include <utility>
+#include <vector>
+
+namespace {
+
+namespace n64 = akseq::codec::n64;
+namespace hub = akseq::hub;
+namespace play = akseq::play;
+namespace project = akseq::project;
+
+using akseq::codec::akao::Category;
+using akseq::codec::akao::Event;
+using akseq::codec::akao::Sequence;
+using akseq::codec::akao::Track;
+
+int gChecks = 0;
+int gFailures = 0;
+
+void check(bool condition, const std::string& what) {
+  ++gChecks;
+  if (!condition) {
+    ++gFailures;
+    std::printf("  FAIL: %s\n", what.c_str());
+  }
+}
+
+void checkEq(long long got, long long want, const std::string& what) {
+  ++gChecks;
+  if (got == want) return;
+  ++gFailures;
+  std::printf("  FAIL: %s: expected %lld got %lld\n", what.c_str(), want, got);
+}
+
+void checkNear(double got, double want, double tolerance, const std::string& what) {
+  ++gChecks;
+  if (std::fabs(got - want) <= tolerance) return;
+  ++gFailures;
+  std::printf("  FAIL: %s: expected %.9f got %.9f\n", what.c_str(), want, got);
+}
+
+std::string environmentText(const char* name) {
+#ifdef _MSC_VER
+  char* value = nullptr;
+  std::size_t length = 0;
+  if (_dupenv_s(&value, &length, name) != 0 || value == nullptr) return {};
+  std::string text(value);
+  std::free(value);
+  return text;
+#else
+  const char* value = std::getenv(name);
+  return value == nullptr ? std::string() : std::string(value);
+#endif
+}
+
+// AKSEQ_N64_DIR is the REPOSITORY ROOT (the task's fixture contract): the SM64 ROM lives under
+// `Mario64N64/`, the extracted OoT census under `scratch/n64/work/census/oot`. Environment first, the
+// CMake define as the same fallback the other N64 gates use.
+std::string fixtureRoot() {
+  const std::string fromEnvironment = environmentText("AKSEQ_N64_DIR");
+  if (!fromEnvironment.empty()) return fromEnvironment;
+#ifdef AKSEQ_N64_DIR
+  return std::string(AKSEQ_N64_DIR);
+#else
+  return {};
+#endif
+}
+
+std::vector<std::uint8_t> readWholeFile(const std::filesystem::path& path) {
+  std::ifstream input(path, std::ios::binary | std::ios::ate);
+  if (!input) return {};
+  const std::streamoff size = input.tellg();
+  if (size <= 0 || size > 64 * 1024 * 1024) return {};
+  std::vector<std::uint8_t> bytes(static_cast<std::size_t>(size));
+  input.seekg(0);
+  input.read(reinterpret_cast<char*>(bytes.data()), static_cast<std::streamsize>(size));
+  return input ? bytes : std::vector<std::uint8_t>{};
+}
+
+// ---- model accessors ------------------------------------------------------------------------------
+bool isModelNote(const Event& event) {
+  return event.category == Category::Note && event.key >= 0;
+}
+
+int countNotes(const Sequence& sequence) {
+  int notes = 0;
+  for (const Track& track : sequence.tracks) {
+    for (const Event& event : track.events) {
+      if (isModelNote(event)) ++notes;
+    }
+  }
+  return notes;
+}
+
+int countControls(const Sequence& sequence) {
+  int controls = 0;
+  for (const Track& track : sequence.tracks) {
+    for (const Event& event : track.events) {
+      if (event.category == Category::Control) ++controls;
+    }
+  }
+  return controls;
+}
+
+// The hub's inverse of the importer's FF7 period law (`core/src/hub/akao_projection.cpp:23-30`). Mirrored
+// here so the tempo expectation does not share the projection's own arithmetic call.
+double bpmFromAkaoPeriod(std::uint16_t period, int ppqn) {
+  constexpr double kFreqV1 = 0x43D1;
+  constexpr double kClockPer8 = 33868800.0 / 8.0;
+  if (period == 0 || ppqn <= 0) return 0.0;
+  const double periodUnits = static_cast<double>(ppqn) * 65536.0 * (kFreqV1 / kClockPer8);
+  return static_cast<double>(period) * 60.0 / periodUnits;
+}
+
+// ---- the synthetic N64 model fixture ---------------------------------------------------------------
+// Two channels, one layer each: three notes on channel 0 and two on channel 1 (so Flatten maps them to 2
+// model tracks / 5 notes), and the two tempo points the N1 mapping turns into 0xE8 period events. The
+// per-note velocity field is left -1 so no 0xA8 velocity bake rides into the hub fixture (the N1 gate
+// covers that bake; this gate's subject is the projection).
+n64::MmlCommand layerNote(std::int32_t tick, int key, int gateTicks) {
+  n64::MmlCommand command;
+  command.kind = n64::MmlCommandKind::Note;
+  command.tick = tick;
+  command.section = n64::kMmlSectionLayer;
+  command.key = key;
+  command.gateTicks = gateTicks;
+  command.velocity = -1;
+  return command;
+}
+
+n64::MmlSequence buildModelFixture() {
+  n64::MmlSequence mml;
+  mml.abi = n64::MmlAbiId::Sm64;
+  mml.tempo.push_back(n64::MmlTempo{0, 120});
+  mml.tempo.push_back(n64::MmlTempo{48, 150});
+  mml.endTick = 72;
+
+  n64::MmlChannel channelZero;
+  channelZero.index = 0;
+  channelZero.present = true;
+  channelZero.endTick = 72;
+  n64::MmlLayer layerZero;
+  layerZero.index = 0;
+  layerZero.endTick = 72;
+  layerZero.commands.push_back(layerNote(0, 60, 24));
+  layerZero.commands.push_back(layerNote(24, 62, 24));
+  layerZero.commands.push_back(layerNote(48, 64, 24));
+  channelZero.layers.push_back(std::move(layerZero));
+
+  n64::MmlChannel channelOne;
+  channelOne.index = 1;
+  channelOne.present = true;
+  channelOne.endTick = 72;
+  n64::MmlLayer layerOne;
+  layerOne.index = 0;
+  layerOne.endTick = 72;
+  layerOne.commands.push_back(layerNote(0, 48, 48));
+  layerOne.commands.push_back(layerNote(48, 55, 24));
+  channelOne.layers.push_back(std::move(layerOne));
+
+  mml.channels.push_back(std::move(channelZero));
+  mml.channels.push_back(std::move(channelOne));
+  return mml;
+}
+
+n64::MmlAbi abiOf(n64::MmlAbiId id) {
+  n64::MmlAbi abi;
+  abi.id = id;
+  abi.name = {};  // the report's version-text fallback to the id is part of what the N1 gate pins
+  return abi;
+}
+
+const hub::PlannerEntry* findLedgerEntry(const hub::PlannedScore& planned,
+                                         akseq::config::MidiEffectFamily family,
+                                         const std::string& field) {
+  for (const hub::PlannerEntry& entry : planned.ledger) {
+    if (entry.family == family && entry.field == field) return &entry;
+  }
+  return nullptr;
+}
+
+// ---- [1] hub projection ---------------------------------------------------------------------------
+void runHubProjectionSection() {
+  std::printf("== [1] fixture-free: the N64 canonical model through the PSX/neutral hub projection ==\n");
+  const n64::MmlSequence mml = buildModelFixture();
+  const akseq::base::Result<n64::N64Import> imported =
+      n64::importN64SequenceOnly(mml, abiOf(n64::MmlAbiId::Sm64));
+  check(imported.ok(), "import: the synthetic N64 MML sequence imports");
+  if (!imported.ok()) {
+    std::printf("  (import refused: %s: %s)\n", akseq::base::codeName(imported.error.code),
+                imported.error.detail.c_str());
+    return;
+  }
+  const n64::N64Import& import = imported.value;
+  const Sequence& model = import.sequence;
+  const int modelNotes = countNotes(model);
+
+  check(model.driver == akseq::codec::akao::SourceDriver::Akao,
+        "model: the import lands in the canonical model (driver == Akao)");
+  checkEq(static_cast<long long>(model.tracks.size()), 2, "model: 2 tracks (Flatten of 2 channels)");
+  checkEq(modelNotes, 5, "model: 5 note events");
+  checkEq(countControls(model), 0, "model: the fixture carries no Control events");
+  check(!import.hasBank, "model: the sequence-only import has no bank (so the projection sees none)");
+
+  hub::PsxProjectionOptions options;
+  options.sourceDriver = "n64";
+  options.sourceName = "N64 hub fixture";
+  options.sourceContainer = "fixture";
+  options.nativeAnchor = false;
+  const hub::PsxProjectionResult projection = hub::projectPsxSequence(model, nullptr, options);
+  const hub::HubScore& score = projection.score;
+
+  check(score.provenance.sourceDriver == "n64", "projection: the caller's source driver is the provenance");
+  checkEq(static_cast<long long>(score.tracks.size()), static_cast<long long>(model.tracks.size()),
+          "projection: track count equals the model's");
+  int projectedNotes = 0;
+  for (const hub::HubTrack& track : score.tracks) projectedNotes += static_cast<int>(track.notes.size());
+  checkEq(projectedNotes, modelNotes, "projection: note count equals the model's");
+
+  // Every note, exactly: start tick, pitch (= the model's absolute key), AUDIBLE length (ties folded) and
+  // the stated hub velocity default (the AKAO model has no per-note velocity).
+  bool notesMatch = score.tracks.size() == model.tracks.size();
+  for (std::size_t t = 0; notesMatch && t < model.tracks.size(); ++t) {
+    const Track& track = model.tracks[t];
+    const hub::HubTrack& hubTrack = score.tracks[t];
+    std::size_t noteIndex = 0;
+    for (std::size_t e = 0; e < track.events.size() && notesMatch; ++e) {
+      const Event& event = track.events[e];
+      if (!isModelNote(event)) continue;
+      if (noteIndex >= hubTrack.notes.size()) {
+        notesMatch = false;
+        break;
+      }
+      const hub::HubNote& note = hubTrack.notes[noteIndex];
+      const std::int32_t audible = akseq::codec::akao::audibleTicksOfNote(track, e);
+      notesMatch = note.startTick == event.tick &&
+                   std::fabs(note.pitch - static_cast<double>(event.key)) < 1e-9 &&
+                   note.durationTicks == audible && note.velocity == 1.0;
+      ++noteIndex;
+    }
+    if (noteIndex != hubTrack.notes.size()) notesMatch = false;
+  }
+  check(notesMatch, "projection: every note's tick, pitch, audible length and velocity match the model");
+
+  // The projected tempo point equals the model's own 0xE8 period, read back through the hub's inverse law,
+  // and the chain starts at the importer's BPM operand (the FF7 divisor the N1 gate pins separately).
+  {
+    const Event* firstTempo = nullptr;
+    const Event* secondTempo = nullptr;
+    for (const Event& event : model.tracks[0].events) {
+      if (event.category != Category::Tempo || event.opcode != 0xE8) continue;
+      if (firstTempo == nullptr) {
+        firstTempo = &event;
+      } else if (secondTempo == nullptr) {
+        secondTempo = &event;
+      }
+    }
+    check(firstTempo != nullptr && secondTempo != nullptr, "tempo: the model carries two 0xE8 points");
+    if (firstTempo != nullptr && secondTempo != nullptr) {
+      const int expected120 = static_cast<int>(std::lround(120.0 * 214.998204));
+      const int expected150 = static_cast<int>(std::lround(150.0 * 214.998204));
+      checkEq(firstTempo->operand, expected120,
+              "tempo: 120 BPM is the model's 0xE8 operand round(120 * 214.998204)");
+      checkEq(secondTempo->operand, expected150,
+              "tempo: 150 BPM is the model's 0xE8 operand round(150 * 214.998204)");
+      checkEq(static_cast<long long>(score.timing.tempoMap.size()), 2,
+              "tempo: both model tempo points are projected");
+      if (score.timing.tempoMap.size() == 2) {
+        const double expectedFirst = bpmFromAkaoPeriod(
+            static_cast<std::uint16_t>(firstTempo->operand & 0xFFFF), model.ppqn);
+        const double expectedSecond = bpmFromAkaoPeriod(
+            static_cast<std::uint16_t>(secondTempo->operand & 0xFFFF), model.ppqn);
+        checkEq(score.timing.tempoMap[0].tick, firstTempo->tick,
+                "tempo: the first point's tick equals the model tempo event's");
+        checkNear(score.timing.tempoMap[0].bpm, expectedFirst, 1e-9,
+                  "tempo: the first point's BPM is the model's 0xE8 period through the hub law");
+        checkEq(score.timing.tempoMap[1].tick, secondTempo->tick,
+                "tempo: the second point's tick equals the model tempo event's");
+        checkNear(score.timing.tempoMap[1].bpm, expectedSecond, 1e-9,
+                  "tempo: the second point's BPM is the model's 0xE8 period through the hub law");
+        checkNear(score.timing.tempoMap[0].bpm, 120.0, 0.01, "tempo: the first point reads back as 120 BPM");
+        checkNear(score.timing.tempoMap[1].bpm, 150.0, 0.01, "tempo: the second point reads back as 150 BPM");
+      }
+    }
+    checkEq(score.timing.ticksPerQuarter, model.ppqn, "tempo: the projection keeps the model's 48-tick grid");
+  }
+
+  // THE ORDERED EXACT REPORT. The API gives an ordered vector, so the whole list is pinned by index: a
+  // gap line deleted or reordered fails here by name (docs/168 section 168.6 item 3's accounting rule).
+  {
+    const std::vector<std::string> expected = {
+        "psx projection: 2 track(s), 5 note(s), 2 tempo point(s), 0 meter point(s)",
+        "psx projection: the AKAO source has no per-note velocity; every note carries the hub default 1.0",
+        "psx projection: 0 bank articulation(s) projected as instruments/samples",
+        "psx projection: NOT projected in this increment (no hub mapping yet, named rather than silently "
+        "dropped): control/effect lanes; this document carries 0 control event(s), of which 0 pitch/slide, "
+        "0 vibrato/tremolo and 0 ADSR",
+        "psx projection: no bank supplied; no instruments or samples projected",
+    };
+    checkEq(static_cast<long long>(projection.report.size()), static_cast<long long>(expected.size()),
+            "report: the exact line count (an added/removed gap line fails here)");
+    const std::size_t common = std::min(projection.report.size(), expected.size());
+    for (std::size_t i = 0; i < common; ++i) {
+      ++gChecks;
+      if (projection.report[i] == expected[i]) continue;
+      ++gFailures;
+      std::printf("  FAIL: report line %zu\n    expected: %s\n    got:      %s\n", i + 1,
+                  expected[i].c_str(), projection.report[i].c_str());
+    }
+    check(score.instruments.empty() && score.samples.empty(),
+          "report: no bank artifacts are invented for a bank-less import");
+  }
+
+  // THE SCHEMA ROUND TRIP. `HubScore` has no operator==, so identity is the JSON: one round trip must
+  // reproduce the first encoding byte-for-byte (the projection's doubles therefore have to be stable).
+  {
+    std::string error;
+    const std::optional<std::string> json = hub::hubScoreToJson(score, &error);
+    check(json.has_value(), "schema: the projection serialises: " + error);
+    if (json.has_value()) {
+      const std::optional<hub::HubScore> decoded = hub::hubScoreFromJson(*json, &error);
+      check(decoded.has_value(), "schema: the payload parses back: " + error);
+      if (decoded.has_value()) {
+        checkEq(static_cast<long long>(decoded->tracks.size()),
+                static_cast<long long>(score.tracks.size()), "schema: the round trip keeps the track count");
+        int decodedNotes = 0;
+        for (const hub::HubTrack& track : decoded->tracks) {
+          decodedNotes += static_cast<int>(track.notes.size());
+        }
+        checkEq(decodedNotes, modelNotes, "schema: the round trip keeps every note");
+        checkEq(static_cast<long long>(decoded->timing.tempoMap.size()), 2,
+                "schema: the round trip keeps both tempo points");
+        const std::optional<std::string> again = hub::hubScoreToJson(*decoded, &error);
+        check(again.has_value() && *again == *json,
+              "schema: re-encoding the round trip is byte-identical");
+      }
+    }
+  }
+
+  // ---- the planner ledger -------------------------------------------------------------------------
+  const hub::PlannedScore ff9 = hub::planHubScore(score, "ff9");
+  const hub::PlannedScore unknown = hub::planHubScore(score, "mystery-driver");
+  for (const auto* pair : {&ff9, &unknown}) {
+    const hub::PlannedScore& planned = *pair;
+    const hub::LedgerAudit audit = hub::auditFidelityLedger(score, planned);
+    const std::string target = planned.ledger.empty() ? std::string("?") : planned.ledger[0].target;
+    check(audit.complete, "planner " + target + ": the ledger accounts for every difference (missing " +
+                              std::to_string(audit.missing.size()) + ", false claims " +
+                              std::to_string(audit.falseClaims.size()) + ")");
+    for (const std::string& line : audit.missing) {
+      std::printf("  (planner %s missing: %s)\n", target.c_str(), line.c_str());
+    }
+    for (const std::string& line : audit.falseClaims) {
+      std::printf("  (planner %s false claim: %s)\n", target.c_str(), line.c_str());
+    }
+    int plannedNotes = 0;
+    for (const hub::HubTrack& track : planned.score.tracks) {
+      plannedNotes += static_cast<int>(track.notes.size());
+    }
+    check(planned.score.tracks.size() == score.tracks.size() && plannedNotes == modelNotes,
+          "planner " + target + ": notes and tracks are carried through unchanged");
+    const hub::PlannerEntry* tempo =
+        findLedgerEntry(planned, akseq::config::MidiEffectFamily::Tempo, "map");
+    check(tempo != nullptr, "planner " + target + ": the tempo map has a ledger row");
+    if (tempo != nullptr) {
+      std::printf("  planner %s: Tempo/map support=%s source=%s\n", target.c_str(), tempo->support.c_str(),
+                  tempo->sourceValue.c_str());
+    }
+  }
+  {
+    const hub::PlannerEntry* tempo =
+        findLedgerEntry(ff9, akseq::config::MidiEffectFamily::Tempo, "map");
+    check(tempo != nullptr && tempo->support == "native",
+          "planner ff9: the tempo map is native (a PS1 target carries the model's own 0xE8 lane)");
+    const hub::PlannerEntry* unknownTempo =
+        findLedgerEntry(unknown, akseq::config::MidiEffectFamily::Tempo, "map");
+    check(unknownTempo != nullptr && unknownTempo->support == "baked",
+          "planner unknown: the fallback bakes everything, and says so by name");
+  }
+
+  // THE MISSING-ENTRY PATH, pinned against the REAL ledger. The N64 projection carries no effect lanes,
+  // so a lane is added to a COPY of the projected score purely to exercise the audit: the planner keeps it
+  // natively for ff9, and then the tampered projection removes the lane AND its ledger row. The audit must
+  // report an UNEXPLAINED difference — that is the "a missing lane shows up as a named missing entry" rule
+  // (docs/168 section 168.6 item 4), with the message the real auditor produces.
+  {
+    hub::HubScore laneSource = score;
+    laneSource.tracks[0].controls.push_back(
+        hub::HubControlPoint{0, hub::HubLevelParam::Volume, 0.75, 0});
+    hub::PlannedScore planned = hub::planHubScore(laneSource, "ff9");
+    const hub::PlannerEntry* volume =
+        findLedgerEntry(planned, akseq::config::MidiEffectFamily::Levels, "volume");
+    check(volume != nullptr && volume->support == "native",
+          "ledger: the added volume lane is recorded natively for ff9");
+    planned.score.tracks[0].controls.clear();
+    planned.ledger.erase(
+        std::remove_if(planned.ledger.begin(), planned.ledger.end(),
+                       [](const hub::PlannerEntry& entry) {
+                         return entry.family == akseq::config::MidiEffectFamily::Levels &&
+                                entry.field == "volume";
+                       }),
+        planned.ledger.end());
+    const hub::LedgerAudit audit = hub::auditFidelityLedger(laneSource, planned);
+    check(!audit.complete, "ledger: a lane removed with no ledger explanation is caught");
+    std::printf("  ledger missing (real auditor output): ");
+    for (std::size_t i = 0; i < audit.missing.size(); ++i) {
+      std::printf("%s%s", i == 0 ? "" : " | ", audit.missing[i].c_str());
+    }
+    std::printf("\n");
+    checkEq(static_cast<long long>(audit.missing.size()), 1,
+            "ledger: exactly one missing entry is reported for the removed volume lane");
+    if (!audit.missing.empty()) {
+      check(audit.missing[0] == "levels/volume: changed with no ledger entry",
+            "ledger: the missing entry names the family/field with the real auditor wording (got \"" +
+                audit.missing[0] + "\")");
+    }
+    check(audit.falseClaims.empty(),
+          "ledger: the tamper produces a missing entry, not a false claim");
+  }
+
+  // ---- HUB0 dispatch ------------------------------------------------------------------------------
+  // docs/168 section 168.6 item 5 names a `hub/n64_projection.h` branch in `project_hub.cpp`. It does NOT
+  // exist in this build: the regenerator dispatches on the sequence's driver and then the project's source
+  // id, and "n64" is in neither list. The gate pins the tree's actual behaviour instead of asserting a
+  // seam that is not there: an N64 project is REFUSED BY NAME; the SAME canonical model under a PSX id
+  // takes the PSX branch and regenerates deterministically with its provenance intact.
+  {
+    project::Project n64Project;
+    n64Project.sequence = model;
+    n64Project.sourceDriver = "n64";
+    n64Project.sourceName = "N64 hub fixture";
+    n64Project.sourceContainer = "fixture";
+    n64Project.nativeAnchor = true;
+    const hub::HubRegeneration refused = hub::regenerateProjectHub(n64Project);
+    check(!refused.ok, "hub0: an N64 project is not silently exported without a hub adapter");
+    std::printf("  hub0 refusal: %s\n", refused.reason.c_str());
+    check(refused.reason ==
+              "no hub adapter can regenerate source 'n64' from a project (its import carried analysis "
+              "state a .8CT file does not store)",
+          "hub0: the refusal names the N64 source id and the missing adapter (docs/167 section 167.3.6)");
+
+    n64Project.sourceDriver = "ff7";
+    const hub::HubRegeneration first = hub::regenerateProjectHub(n64Project);
+    check(first.ok, "hub0: the same canonical model regenerates through the existing PSX branch: " +
+                        first.reason);
+    if (first.ok) {
+      const hub::HubRegeneration second = hub::regenerateProjectHub(n64Project);
+      check(second.ok && second.json == first.json,
+            "hub0: two regenerations are byte-identical (no clock in the payload)");
+      const std::optional<hub::HubScore> decoded = hub::hubScoreFromJson(first.json);
+      check(decoded.has_value(), "hub0: the regenerated payload parses through the hub reader");
+      if (decoded.has_value()) {
+        check(decoded->provenance.sourceDriver == "ff7",
+              "hub0: the provenance names the dispatch id the PSX branch used");
+        check(decoded->provenance.nativeAnchor,
+              "hub0: the project's native-anchor claim round-trips into the payload");
+        checkEq(static_cast<long long>(decoded->tracks.size()), 2, "hub0: both tracks are in the payload");
+        int decodedNotes = 0;
+        for (const hub::HubTrack& track : decoded->tracks) {
+          decodedNotes += static_cast<int>(track.notes.size());
+        }
+        checkEq(decodedNotes, modelNotes, "hub0: every model note is in the payload");
+      }
+    }
+  }
+}
+
+// ---- the shared "audible" measurement -------------------------------------------------------------
+// Peak and RMS are dBFS against the int16 full scale the Player writes. The checksum is 64-bit FNV-1a over
+// the rendered PCM in sample order, low byte then high byte per sample: endian-independent, deterministic,
+// and sensitive to a single changed sample — the regression pin [4] stores.
+struct RenderStats {
+  int peak = 0;
+  double peakDbfs = -std::numeric_limits<double>::infinity();
+  double rmsDbfs = -std::numeric_limits<double>::infinity();
+  std::uint64_t frames = 0;
+  std::uint64_t samples = 0;
+  std::uint64_t checksum = 0;
+  std::uint64_t notesTriggered = 0;
+};
+
+constexpr double kPeakFloorDbfs = -40.0;
+constexpr double kRmsFloorDbfs = -60.0;
+
+RenderStats renderModel(const Sequence& sequence, const play::PlayerOptions& options, double seconds,
+                        const std::string& label) {
+  RenderStats stats;
+  const auto frames =
+      static_cast<std::size_t>(seconds * static_cast<double>(options.sampleRate) + 0.5);
+  stats.frames = frames;
+  stats.samples = static_cast<std::uint64_t>(frames) * 2;
+  std::vector<std::int16_t> pcm(static_cast<std::size_t>(stats.samples), 0);
+  play::Player player(sequence, options);
+  constexpr std::size_t kChunkFrames = 512;
+  std::size_t done = 0;
+  while (done < frames) {
+    const std::size_t count = std::min(kChunkFrames, frames - done);
+    player.render(pcm.data() + done * 2, count);
+    done += count;
+  }
+  std::uint64_t sumSquares = 0;  // 2 s of int16 needs 3.8e14 at full scale: fits comfortably
+  std::uint64_t fnv = 14695981039346656037ull;
+  for (const std::int16_t sample : pcm) {
+    const int magnitude = sample < 0 ? -static_cast<int>(sample) : static_cast<int>(sample);
+    if (magnitude > stats.peak) stats.peak = magnitude;
+    const std::int64_t wide = sample;
+    sumSquares += static_cast<std::uint64_t>(wide * wide);
+    const std::uint16_t bits = static_cast<std::uint16_t>(sample);
+    fnv ^= static_cast<std::uint64_t>(bits & 0xFFu);
+    fnv *= 1099511628211ull;
+    fnv ^= static_cast<std::uint64_t>((bits >> 8) & 0xFFu);
+    fnv *= 1099511628211ull;
+  }
+  stats.checksum = fnv;
+  stats.notesTriggered = player.notesTriggered();
+  if (stats.peak > 0) {
+    stats.peakDbfs = 20.0 * std::log10(static_cast<double>(stats.peak) / 32768.0);
+  }
+  if (stats.samples > 0 && sumSquares > 0) {
+    stats.rmsDbfs = 20.0 * std::log10(
+        std::sqrt(static_cast<double>(sumSquares) / static_cast<double>(stats.samples)) / 32768.0);
+  }
+  std::printf("  render [%s]: %.2f s, %llu frame(s), %llu int16 sample(s), peak %d (%.2f dBFS), "
+              "RMS %.2f dBFS, notes triggered %llu, FNV-1a 0x%016llX\n",
+              label.c_str(), seconds, static_cast<unsigned long long>(stats.frames),
+              static_cast<unsigned long long>(stats.samples), stats.peak, stats.peakDbfs,
+              stats.rmsDbfs, static_cast<unsigned long long>(stats.notesTriggered),
+              static_cast<unsigned long long>(stats.checksum));
+  return stats;
+}
+
+// ---- [2] synthetic playback control ---------------------------------------------------------------
+void runSyntheticPlaybackSection() {
+  std::printf("== [2] fixture-free: the imported model renders through the real play::Player ==\n");
+  const akseq::base::Result<n64::N64Import> imported =
+      n64::importN64SequenceOnly(buildModelFixture(), abiOf(n64::MmlAbiId::Sm64));
+  check(imported.ok(), "playback: the synthetic N64 sequence imports for the render");
+  if (!imported.ok()) return;
+
+  // NO BANK IS SET ON PURPOSE: the Player then uploads its own synthetic preview bank (player.cpp:415,
+  // :2405), which is why this section can be fixture-free. It proves the imported MODEL's notes and timing
+  // reach the SPU engine; the N64 bank's own audibility is section [4]'s real-fixture claim.
+  play::PlayerOptions options;
+  options.sampleRate = 44100;
+  const RenderStats rendered =
+      renderModel(imported.value.sequence, options, 1.0, "synthetic model, preview bank");
+  check(rendered.peakDbfs > kPeakFloorDbfs,
+        "playback: the imported model's render is non-silent (peak above -40 dBFS, got " +
+            std::to_string(rendered.peakDbfs) + " dBFS)");
+  check(rendered.rmsDbfs > kRmsFloorDbfs,
+        "playback: the imported model's render has a real RMS level (above -60 dBFS, got " +
+            std::to_string(rendered.rmsDbfs) + " dBFS)");
+  checkEq(static_cast<long long>(rendered.notesTriggered), 5,
+          "playback: every model note reached the Player (5 note-ons)");
+
+  // THE FALSIFICATION HALF: the same measurement path on a sequence with nothing to play must be silent
+  // and must FAIL the same floor. (An EMPTY BANK cannot be used for this: the Player falls back to the
+  // synthetic preview bank for an empty bank, so an empty-bank render is audible by design.)
+  const Sequence emptySequence;
+  const RenderStats silent = renderModel(emptySequence, options, 0.5, "empty sequence (falsification)");
+  check(!(silent.peakDbfs > kPeakFloorDbfs),
+        "falsification: silence fails the peak floor, so the floor above can fail");
+  check(!(silent.rmsDbfs > kRmsFloorDbfs),
+        "falsification: silence fails the RMS floor, so the floor above can fail");
+  checkEq(static_cast<long long>(silent.notesTriggered), 0, "falsification: no notes are triggered");
+}
+
+// ---- [4] the real SM64 fixture --------------------------------------------------------------------
+// PINNED REGRESSION VALUES. Fixture identity: `Mario64N64/Super Mario 64 (USA).z64`, game code NSME,
+// 8,388,608 bytes (the US retail build docs/165 section 2.2 measures). Measured 2026-11-09 by this gate:
+// `play::Player` at 44100 Hz, 2.0 s, the transcoded N64 bank, default Player policy. A different
+// game/version is NOT pinned — the section then only asserts the two sequences differ.
+//
+// THE PINNED PCM IS THE 2026-11-09 BUILD'S SOUND, and two known N3/N2 follow-ups must re-pin it:
+//   * the real-ROM bank currently resolves only 3 of sequence 1's 35 program uses because SM64
+//     `AudioBankSample::sampleSize` is align2-padded (frames = size / 9), and the transcode passes the
+//     padded size to the VADPCM decoder, which refuses a non-whole-frame payload (the import's own
+//     `bank: unresolved:` lines name it);
+//   * the import still emits no 0xA1 ProgramChange events (its own `program:` report line says that bake
+//     is the N3 playback increment), so every track currently sounds the bank's program 0.
+// Both change the rendered PCM. Re-pin from a fresh run when they land, naming the change in the commit.
+//
+// RE-PINNED 2026-11-09 (Lead, integration): the two blockers below landed in this round, so both checksums
+// moved and were re-measured on the same real US ROM (8,388,608 B, game code NSME v0):
+//   * the SM64 `.ctl` sample size's align2 padding is now truncated to whole 9-byte VADPCM frames, so the
+//     bank resolves most of the song's uses (seq 1: 30/35 resolved, 8 articulations, 85,760 PSX bytes;
+//     seq 2: 43/82, 17 articulations, 162,448 bytes) — measured by `n64-bank-oot`'s fix;
+//   * the import still emits no 0xA1 ProgramChange events (docs/168 §168.6's N3 bake is a later increment),
+//     so every track sounds bank program 0; when that bake lands these move AGAIN and must be re-pinned.
+constexpr std::uint64_t kUsRomSequence1Checksum = 0xDC0DA63D0DFD9A40ull;  // blob 1, 2.0 s @ 44100
+constexpr std::uint64_t kUsRomSequence2Checksum = 0xD3497704FF0FF6F5ull;  // blob 2, 2.0 s @ 44100
+
+// The OoT extracted census set's first MUSIC member (blob 3; blobs 0..2 are the `.prg` engine programs).
+// Pinned only when the Zelda64 bank BUILDS in this build; 0 means the bank still degrades there and the
+// section pins the named degraded reason instead. Pinned 2026-11-09 (Lead, integration) when the Zelda64
+// transcode wiring landed: 8 articulations / 8 samples, 273,216 PSX bytes, render peak 8590 (-11.63 dBFS),
+// RMS -26.64 dBFS, 96 notes triggered.
+constexpr std::uint64_t kOotMusicChecksum = 0xE0971B276FC04421ull;  // blob 3 'seq_3.aseq', 2.0 s @ 44100
+
+struct SongRender {
+  RenderStats stats;
+  bool played = false;
+};
+
+int runRealSm64Section(const std::string& root) {
+  std::printf("== [4] fixture-gated: locate, import and RENDER a real SM64 ROM ==\n");
+  const std::filesystem::path romPath =
+      std::filesystem::path(root) / "Mario64N64" / "Super Mario 64 (USA).z64";
+  if (!std::filesystem::is_regular_file(romPath)) {
+    std::printf("SKIP [4]: fixture missing: %s\n", romPath.string().c_str());
+    return 3;
+  }
+  const std::vector<std::uint8_t> raw = readWholeFile(romPath);
+  check(!raw.empty(), "sm64: the ROM file reads");
+  if (raw.empty()) return 1;
+  std::printf("  rom: %s, %llu byte(s)\n", romPath.string().c_str(),
+              static_cast<unsigned long long>(raw.size()));
+
+  const n64::N64RomProbe probe = n64::probeN64Rom(raw);
+  check(probe.order != n64::N64RomOrder::Unknown, "sm64: the container probe identifies an N64 dump");
+  if (probe.order == n64::N64RomOrder::Unknown) return 1;
+  std::printf("  rom probe: game code \"%s\", title \"%s\", version %d, order %d\n",
+              probe.gameCode.c_str(), probe.title.c_str(), static_cast<int>(probe.version),
+              static_cast<int>(probe.order));
+  const std::vector<std::uint8_t> normalised = n64::normaliseN64Rom(raw, probe.order);
+  checkEq(static_cast<long long>(normalised.size()), static_cast<long long>(raw.size()),
+          "sm64: normalisation preserves the image size");
+
+  const n64::N64Sm64LocateOptions locateOptions;  // the measured US structural expectations
+  std::string detail;
+  n64::N64Sm64LocatedBlobs blobs;
+  const akseq::base::Result<n64::N64SetImage> located =
+      n64::locateSm64Set(normalised, locateOptions, &detail, &blobs);
+  check(located.ok(), "sm64: the structural locator completes a set");
+  if (!located.ok()) {
+    std::printf("  (locator refused: %s: %s)\n", akseq::base::codeName(located.error.code),
+                located.error.detail.c_str());
+    return 1;
+  }
+  std::printf("  located: ctl=0x%X+%u tbl=0x%X+%u sequences=0x%X+%u bank_sets=0x%X+%u\n",
+              static_cast<unsigned>(blobs.ctlOffset), static_cast<unsigned>(blobs.ctlSize),
+              static_cast<unsigned>(blobs.tblOffset), static_cast<unsigned>(blobs.tblSize),
+              static_cast<unsigned>(blobs.sequenceTableOffset),
+              static_cast<unsigned>(blobs.sequenceTableSize),
+              static_cast<unsigned>(blobs.bankSetsOffset),
+              static_cast<unsigned>(blobs.bankSetsSize));
+  std::printf("  located counts: banks=%d sequences=%d bank-set assignments=%d contiguous=%d score=%d\n",
+              blobs.bankCount, blobs.sequenceCount, blobs.bankSetAssignments,
+              blobs.contiguousChain ? 1 : 0, blobs.score);
+  std::printf("  locator note: %s\n", detail.c_str());
+  checkEq(static_cast<long long>(located.value.blobCount(n64::N64BlobKind::Sequence)),
+          static_cast<long long>(blobs.sequenceCount),
+          "sm64: the set carries one Sequence blob per located sequence");
+
+  // The US build's structural counts (docs/165 section 2.3: 38 ctl / 38 tbl / 35 sequences / 46
+  // assignments). These are version data, not offsets, so they are pinned only for the identity the
+  // fixture declares.
+  const bool usFixture = probe.gameCode == "NSME" && raw.size() == 8388608u;
+  if (usFixture) {
+    checkEq(blobs.bankCount, 38, "sm64: the US build's 38 .ctl/.tbl bank records");
+    checkEq(blobs.sequenceCount, 35, "sm64: the US build's 35 gMusicData sequences");
+    checkEq(blobs.bankSetAssignments, 46, "sm64: the US build's 46 gBankSetsData assignments");
+    check(blobs.contiguousChain, "sm64: the measured US chain is contiguous");
+  } else {
+    check(blobs.bankCount > 0 && blobs.sequenceCount > 0,
+          "sm64: a non-US-build fixture still locates a non-empty bank/sequence set (not pinned)");
+  }
+
+  const auto importAndRender = [&located](int sequenceIndex, const std::string& label) {
+    SongRender answer;
+    n64::N64ImportOptions importOptions;
+    importOptions.sequenceIndex = sequenceIndex;
+    const akseq::base::Result<n64::N64Import> imported =
+        n64::importN64Set(located.value, importOptions);
+    check(imported.ok(), "sm64 " + label + ": importN64Set completes: " +
+                            (imported.ok() ? std::string("ok") : imported.error.detail));
+    if (!imported.ok()) return answer;
+    const n64::N64Import& result = imported.value;
+    const int notes = countNotes(result.sequence);
+    std::printf("  import [%s]: sequence %d, %zu track(s), %d note(s), hasBank=%d, bankLabel=\"%s\"\n",
+                label.c_str(), sequenceIndex, result.sequence.tracks.size(), notes,
+                result.hasBank ? 1 : 0, result.bankLabel.c_str());
+    std::printf("  import [%s]: records=%d uses=%d resolved=%d unresolved=%d articulations=%d samples=%d "
+                "encodedBytes=%d snr=%.2f dB loopCents=%d fitsAram=%d\n",
+                label.c_str(), result.stats.bankRecords, result.stats.bankUses,
+                result.stats.bankUsesResolved, result.stats.bankUsesUnresolved,
+                result.stats.bankArticulations, result.stats.bankSamples,
+                result.stats.bankEncodedSampleBytes, result.stats.bankWorstSnrDb,
+                result.stats.bankWorstLoopCents, result.stats.bankFitsAram ? 1 : 0);
+    // The bank build's own gaps: printed, not asserted past `hasBank`, because how many of the song's
+    // program uses resolve is an N2 transcode fact (the first unresolved reason is the useful one).
+    int programChanges = 0;
+    int unresolvedLines = 0;
+    std::string firstUnresolved;
+    for (const Track& track : result.sequence.tracks) {
+      for (const Event& event : track.events) {
+        if (event.opcode == 0xA1) ++programChanges;
+      }
+    }
+    for (const std::string& line : result.stats.diagnostics) {
+      if (line.rfind("bank: unresolved:", 0) != 0) continue;
+      if (unresolvedLines == 0) firstUnresolved = line;
+      ++unresolvedLines;
+    }
+    std::printf("  import [%s]: program-change events in the model = %d; unresolved-use report lines = %d\n",
+                label.c_str(), programChanges, unresolvedLines);
+    if (!firstUnresolved.empty()) {
+      std::printf("  import [%s]: first unresolved reason: %s\n", label.c_str(),
+                  firstUnresolved.c_str());
+    }
+    std::printf("  import [%s]: decode: %d command(s), %d note(s), %d unknown command(s); "
+                "versionText=\"%s\"\n",
+                label.c_str(), result.stats.decode.commands, result.stats.decode.notes,
+                result.stats.decode.unknownCommands, result.versionText.c_str());
+    check(result.hasBank, "sm64 " + label + ": hasBank == true (the transcoded bank exists)");
+    check(!result.bank.empty(), "sm64 " + label + ": the transcoded bank is non-empty");
+    check(static_cast<int>(result.bank.articulations.size()) == result.stats.bankArticulations,
+          "sm64 " + label + ": the articulation count matches the import's own tally");
+    check(notes > 0, "sm64 " + label + ": the canonical model carries notes");
+
+    play::PlayerOptions playerOptions;
+    playerOptions.sampleRate = 44100;  // the Player's own rate; the render contract uses it
+    playerOptions.bank = std::make_shared<const play::AkaoBank>(result.bank);
+    answer.stats = renderModel(result.sequence, playerOptions, 2.0, label);
+    checkEq(static_cast<long long>(answer.stats.samples), static_cast<long long>(2) * 44100 * 2,
+            "sm64 " + label + ": the render wrote 2.0 s of interleaved stereo frames");
+    check(answer.stats.peakDbfs > kPeakFloorDbfs,
+          "sm64 " + label + ": AUDIBLE - peak above -40 dBFS (got " +
+              std::to_string(answer.stats.peakDbfs) + " dBFS)");
+    check(answer.stats.rmsDbfs > kRmsFloorDbfs,
+          "sm64 " + label + ": AUDIBLE - RMS above -60 dBFS (got " +
+              std::to_string(answer.stats.rmsDbfs) + " dBFS)");
+    // THE BANK IS ACTUALLY WHAT SOUNDS: the same model through the Player's preview-bank fallback must
+    // produce DIFFERENT PCM. Without this, a render that silently fell back to the preview bank would still
+    // pass the non-silence floor and "the N64 bank is audible" would be untested.
+    play::PlayerOptions previewOptions = playerOptions;
+    previewOptions.bank.reset();
+    const RenderStats preview =
+        renderModel(result.sequence, previewOptions, 2.0, label + " preview-bank fallback");
+    check(answer.stats.checksum != preview.checksum,
+          "sm64 " + label + ": the PCM comes from the transcoded N64 bank, not the preview bank");
+    answer.played = result.hasBank && answer.stats.peakDbfs > kPeakFloorDbfs;
+    return answer;
+  };
+
+  const SongRender first = importAndRender(1, "sequence 1");
+  if (!first.played) return 1;
+  const SongRender second = importAndRender(2, "sequence 2");
+  if (!second.played) return 1;
+
+  check(first.stats.checksum != second.stats.checksum,
+        "sm64: sequence 2 renders different PCM from sequence 1, so song selection matters");
+  if (usFixture) {
+    char expected[64] = {};
+    std::snprintf(expected, sizeof(expected), "0x%016llX",
+                  static_cast<unsigned long long>(kUsRomSequence1Checksum));
+    check(first.stats.checksum == kUsRomSequence1Checksum,
+          "sm64: sequence 1's PCM checksum equals the pinned US-build regression value " +
+              std::string(expected));
+    std::snprintf(expected, sizeof(expected), "0x%016llX",
+                  static_cast<unsigned long long>(kUsRomSequence2Checksum));
+    check(second.stats.checksum == kUsRomSequence2Checksum,
+          "sm64: sequence 2's PCM checksum equals the pinned US-build regression value " +
+              std::string(expected));
+  } else {
+    std::printf("  (fixture is not the measured US build: checksums printed, not pinned)\n");
+  }
+
+  // THE FALSIFICATION HALF on the real fixture path: the same measurement routine over a sequence with no
+  // notes must be silent and fail the floor the two songs above passed.
+  play::PlayerOptions silentOptions;
+  silentOptions.sampleRate = 44100;
+  silentOptions.bank = std::make_shared<const play::AkaoBank>(play::AkaoBank{});
+  const RenderStats silent =
+      renderModel(Sequence{}, silentOptions, 0.5, "empty sequence (falsification)");
+  check(!(silent.peakDbfs > kPeakFloorDbfs),
+        "sm64 falsification: an empty sequence fails the same peak floor the real songs passed");
+  check(!(silent.rmsDbfs > kRmsFloorDbfs),
+        "sm64 falsification: an empty sequence fails the same RMS floor the real songs passed");
+  return 0;
+}
+
+// ---- [5] the extracted OoT set --------------------------------------------------------------------
+int runOotSection(const std::string& root) {
+  std::printf("== [5] fixture-gated: the extracted OoT set imports (model real, bank named absent) ==\n");
+  const std::filesystem::path setDirectory =
+      std::filesystem::path(root) / "scratch" / "n64" / "work" / "census" / "oot";
+  if (!std::filesystem::is_directory(setDirectory)) {
+    std::printf("SKIP [5]: extracted OoT set missing: %s\n", setDirectory.string().c_str());
+    return 3;
+  }
+  std::string detail;
+  const akseq::base::Result<n64::N64SetImage> built =
+      n64::buildSetFromExtractedFiles(setDirectory, n64::MmlAbiId::Unknown, &detail);
+  check(built.ok(), "oot: buildSetFromExtractedFiles recognises the extracted layout");
+  if (!built.ok()) {
+    std::printf("  (loader refused: %s: %s)\n", akseq::base::codeName(built.error.code),
+                built.error.detail.c_str());
+    return 1;
+  }
+  std::printf("  set loader note: %s\n", detail.c_str());
+  std::printf("  set: abiHint=%d, %zu blob(s)\n", static_cast<int>(built.value.abiHint),
+              built.value.blobs.size());
+
+  // WHICH BLOB IS A MUSIC SEQUENCE. The extracted loader orders Sequence blobs by numeric id, and in THIS
+  // extraction ids 0..2 are the engine's `.prg` program blobs (the docs call id 0 the dyntbl program): all
+  // three decode to 0 notes. The gate therefore scans from id 1 upward for the first blob whose canonical
+  // model carries notes and pins what this extraction actually contains, rather than inventing an index.
+  int selectedIndex = -1;
+  std::optional<n64::N64Import> chosen;
+  for (int probeIndex = 1; probeIndex <= 8 && !chosen.has_value(); ++probeIndex) {
+    n64::N64ImportOptions probeOptions;
+    probeOptions.sequenceIndex = probeIndex;
+    akseq::base::Result<n64::N64Import> probeImport = n64::importN64Set(built.value, probeOptions);
+    if (!probeImport.ok()) {
+      std::printf("  oot sequence probe[%d]: refused %s\n", probeIndex,
+                  akseq::base::codeName(probeImport.error.code));
+      continue;
+    }
+    const int probeNotes = countNotes(probeImport.value.sequence);
+    std::printf("  oot sequence probe[%d]: %zu track(s), %d note(s), %d command(s)\n", probeIndex,
+                probeImport.value.sequence.tracks.size(), probeNotes,
+                probeImport.value.stats.decode.commands);
+    if (probeNotes > 0) {
+      selectedIndex = probeIndex;
+      chosen = std::move(probeImport.value);
+    }
+  }
+  check(chosen.has_value(), "oot: the extraction contains a music sequence with notes");
+  if (!chosen.has_value()) return 1;
+  checkEq(selectedIndex, 3,
+          "oot: the first music sequence is blob 3 (blobs 0..2 are the .prg program blobs in this "
+          "extraction)");
+  const n64::N64Import& result = *chosen;
+  const int notes = countNotes(result.sequence);
+  std::printf("  oot import: %zu track(s), %d note(s), hasBank=%d, bankLabel=\"%s\"\n",
+              result.sequence.tracks.size(), notes, result.hasBank ? 1 : 0,
+              result.bankLabel.c_str());
+  std::printf("  oot import: abi=%d, zeldaFonts=%d, zeldaSamplesResolved=%d, zeldaSamplesRefused=%d, "
+              "decode: %d command(s)/%d note(s)\n",
+              static_cast<int>(result.abi), result.stats.zeldaFonts, result.stats.zeldaSamplesResolved,
+              result.stats.zeldaSamplesRefused, result.stats.decode.commands, result.stats.decode.notes);
+  check(!result.sequence.tracks.empty(), "oot: the model is real (tracks > 0)");
+  check(notes > 0, "oot: the model is real (notes > 0)");
+
+  // The chosen blob must be a MUSIC member, not one of the `.prg` engine program blobs: the import's own
+  // `sequence: blob <i> ['<name>']` report line names it.
+  {
+    std::string sequenceLine;
+    for (const std::string& line : result.stats.diagnostics) {
+      if (line.rfind("sequence: blob ", 0) == 0) {
+        sequenceLine = line;
+        break;
+      }
+    }
+    std::printf("  oot chosen member: %s\n", sequenceLine.c_str());
+    check(!sequenceLine.empty(), "oot: the report names the sequence blob it imported");
+    check(sequenceLine.find(".prg") == std::string::npos,
+          "oot: the chosen member is a music sequence, not a .prg engine program blob");
+  }
+
+  if (result.hasBank) {
+    // THE ZELDA64 BANK BUILT (the wiring landed 2026-11-09): the audible claim is available for OoT too.
+    std::printf("  oot bank: BUILT - %zu articulation(s), %zu sample byte(s), label=\"%s\"\n",
+                result.bank.articulations.size(), result.bank.samples.size(),
+                result.bankLabel.c_str());
+    check(!result.bank.empty(), "oot: the built Zelda64 bank is non-empty");
+    check(static_cast<int>(result.bank.articulations.size()) > 0,
+          "oot: the built bank carries articulations");
+    check(static_cast<int>(result.bank.articulations.size()) == result.stats.bankArticulations,
+          "oot: the articulation count matches the import's own tally");
+
+    play::PlayerOptions playerOptions;
+    playerOptions.sampleRate = 44100;
+    playerOptions.bank = std::make_shared<const play::AkaoBank>(result.bank);
+    const RenderStats rendered = renderModel(result.sequence, playerOptions, 2.0, "oot sequence 3");
+    checkEq(static_cast<long long>(rendered.samples), static_cast<long long>(2) * 44100 * 2,
+            "oot: the render wrote 2.0 s of interleaved stereo frames");
+    check(rendered.peakDbfs > kPeakFloorDbfs,
+          "oot: AUDIBLE - peak above -40 dBFS (got " + std::to_string(rendered.peakDbfs) + " dBFS)");
+    check(rendered.rmsDbfs > kRmsFloorDbfs,
+          "oot: AUDIBLE - RMS above -60 dBFS (got " + std::to_string(rendered.rmsDbfs) + " dBFS)");
+    play::PlayerOptions previewOptions = playerOptions;
+    previewOptions.bank.reset();
+    const RenderStats preview =
+        renderModel(result.sequence, previewOptions, 2.0, "oot sequence 3 preview-bank fallback");
+    check(rendered.checksum != preview.checksum,
+          "oot: the PCM comes from the built Zelda64 bank, not the preview bank");
+    if (kOotMusicChecksum != 0) {
+      char expected[64] = {};
+      std::snprintf(expected, sizeof(expected), "0x%016llX",
+                    static_cast<unsigned long long>(kOotMusicChecksum));
+      check(rendered.checksum == kOotMusicChecksum,
+            "oot: the PCM checksum equals the pinned extracted-census regression value " +
+                std::string(expected));
+    } else {
+      std::printf("  oot: PIN ME - the Zelda64 bank built for the first time with this gate; pin the "
+                  "checksum 0x%016llX above as kOotMusicChecksum and until then this branch checks only "
+                  "that the render is real and audible.\n",
+                  static_cast<unsigned long long>(rendered.checksum));
+    }
+  } else {
+    // THE BANK STILL DEGRADES. The honest claim is "model real, bank named as absent": the model is
+    // complete, the bank is absent, and the report says exactly why. The reason's CONTRACT wording is
+    // pinned; the cause TAIL is printed rather than pinned byte-for-byte ON PURPOSE: N2's Zelda64 bank
+    // wiring landed in this same round and its refusal wording is still moving (measured between two of
+    // this gate's runs: "... transcode path is not built yet - UnsupportedValue: buildZelda64Bank ...",
+    // then "... whole-set parse refused - CorruptHeader: ..."), so a byte-exact pin would make the suite
+    // red for a teammate's in-flight core work instead of for this gate's subject.
+    check(result.bank.empty(), "oot: no articulations are invented for the absent Zelda64 bank");
+    check(result.bankLabel.find("EMPTY") != std::string::npos,
+          "oot: bankLabel says the bank is empty");
+    std::string degradedLine;
+    for (const std::string& line : result.stats.diagnostics) {
+      if (line.rfind("bank: EMPTY (degraded:", 0) == 0) {
+        degradedLine = line;
+        break;
+      }
+    }
+    std::printf("  oot degraded bank line: %s\n", degradedLine.c_str());
+    check(!degradedLine.empty(), "oot: the report carries the by-name degraded bank reason");
+    check(degradedLine.rfind("bank: EMPTY (degraded: the Zelda64 ", 0) == 0,
+          "oot: the degraded reason is the Zelda64 bank, named on a bank: EMPTY line");
+    check(degradedLine.find("the sequence's canonical model is complete and imported") !=
+              std::string::npos,
+          "oot: the degraded reason states the model is complete and imported, not half-imported");
+    check(degradedLine.find("buildZelda64Bank") != std::string::npos ||
+              degradedLine.find("CorruptHeader") != std::string::npos ||
+              degradedLine.find("UnsupportedValue") != std::string::npos,
+          "oot: the degraded reason carries the named refusal (its own code or builder)");
+
+    // THE RENDER IS NOT USED AS PROOF IN THIS BRANCH, and the reason is named: an empty bank makes the
+    // Player fall back to its own synthetic preview waveforms (player.cpp:2405), so a non-silent render
+    // would measure the PREVIEW bank, not OoT. The built-bank branch above renders for real the moment
+    // the Zelda64 transcode lands.
+    std::printf("  oot render: SKIPPED on purpose - hasBank == false, so the Player would play its "
+                "synthetic preview bank; a render here would not be evidence about the OoT bank.\n");
+  }
+  return 0;
+}
+
+}  // namespace
+
+int main() {
+  std::setvbuf(stdout, nullptr, _IONBF, 0);  // an unbuffered run shows where a crash happened
+  std::printf("n64_playback: N3 - the canonical N64 model projects through the hub and plays (docs/168 "
+              "section 168.6)\n");
+
+  // EVERY FIXTURE-FREE CHECK FIRST (docs/168 sections 168.5/168.6): without fixtures the gate must still
+  // prove the model/projection/player seams, then SKIP (3) rather than pass vacuously.
+  runHubProjectionSection();
+  runSyntheticPlaybackSection();
+  if (gFailures != 0) {
+    std::printf("n64_playback: FAIL - %d check(s), %d failure(s) (fixture-free sections)\n", gChecks,
+                gFailures);
+    return 1;
+  }
+
+  const std::string root = fixtureRoot();
+  if (root.empty()) {
+    std::printf("SKIP [4][5]: AKSEQ_N64_DIR is not set (the real SM64 ROM and the extracted OoT census "
+                "live behind it)\n");
+    std::printf("n64_playback: fixture-free PASS - %d check(s), 0 failure(s); real-fixture sections "
+                "SKIPPED (no AKSEQ_N64_DIR)\n",
+                gChecks);
+    return 3;  // CTest SKIP_RETURN_CODE
+  }
+
+  const int sm64Result = runRealSm64Section(root);
+  if (sm64Result == 3) {
+    std::printf("n64_playback: fixture-free PASS - %d check(s), 0 failure(s); real-fixture sections "
+                "SKIPPED (the named fixture file is missing under AKSEQ_N64_DIR)\n",
+                gChecks);
+    return 3;  // the named fixture is the SM64 ROM: absent means SKIP, not PASS and not FAIL
+  }
+  if (sm64Result != 0) {
+    std::printf("n64_playback: FAIL - %d check(s), %d failure(s) (real SM64 section)\n", gChecks,
+                gFailures);
+    return 1;
+  }
+
+  const int ootResult = runOotSection(root);
+  if (ootResult == 1) {
+    std::printf("n64_playback: FAIL - %d check(s), %d failure(s) (OoT section)\n", gChecks, gFailures);
+    return 1;
+  }
+  if (ootResult == 3) {
+    std::printf("n64_playback: note - the optional OoT extracted-set section was skipped\n");
+  }
+
+  if (gFailures != 0) {
+    std::printf("n64_playback: FAIL - %d check(s), %d failure(s)\n", gChecks, gFailures);
+    return 1;
+  }
+  std::printf("n64_playback: PASS - %d check(s), 0 failure(s); the real SM64 render was measured and "
+              "the OoT model/bank split is named\n",
+              gChecks);
+  return 0;
+}

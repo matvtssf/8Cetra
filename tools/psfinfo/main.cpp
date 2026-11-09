@@ -24,6 +24,7 @@
 #include "akseq/codec/n64/mml_abi.h"
 #include "akseq/codec/n64/mml_seq.h"
 #include "akseq/codec/n64/n64_import.h"
+#include "akseq/codec/n64/n64_locate.h"
 #include "akseq/codec/n64/n64_rom.h"
 #include "akseq/codec/n64/n64_set.h"
 #include "akseq/codec/psx/sntp_import.h"
@@ -1327,6 +1328,12 @@ void usage() {
       "                                   (a .m64 from SM64 or a .aseq from Zelda64) and print its channel,\n"
       "                                   layer, command, note and tempo census plus every decode\n"
       "                                   diagnostic (docs/165 section 6, docs/166 section 5, docs/168 N1).\n"
+      "  psfinfo --n64-render <dir|file> [seq] [out.wav] [seconds] [rateHz]\n"
+      "                                   render an N64 song through the real Player and the set's transcoded\n"
+      "                                   bank (docs/168 section 168.6 item 1, the audible N3 check): prints\n"
+      "                                   peak/RMS and a PCM checksum, writes the WAV when a path is given,\n"
+      "                                   and exits 1 if the song is empty, the bank is EMPTY or the render\n"
+      "                                   is silent.\n"
       "  psfinfo --nds-instruments <file> [record]\n"
       "                                   the source SBNK instruments the Instruments tab draws: one row\n"
       "                                   per instrument record with its key-map regions (range -> transcode\n"
@@ -5205,15 +5212,15 @@ int main(int argc, char** argv) {
   //
   // Exit codes (tool-wide convention): 0 successful import, 1 named refusal (bad set, import refusal, a
   // recognised raw ROM whose audio locator is not wired yet), 2 usage/IO error, 3 path absent.
-  if (arg1 == "--n64-import") {
+  if (arg1 == "--n64-import" || arg1 == "--n64-render") {
     using akseq::codec::n64::MmlAbiId;
     using akseq::codec::n64::N64BlobKind;
     using akseq::codec::n64::N64ImportOptions;
     using akseq::codec::n64::N64RomOrder;
     using akseq::codec::n64::N64SetImage;
     if (argc < 3) {
-      std::printf("error: --n64-import needs an extracted set directory, an N64 set image or an N64 ROM "
-                  "[sequenceIndex]\n");
+      std::printf("error: %s needs an extracted set directory, an N64 set image or an N64 ROM "
+                  "[sequenceIndex]\n", arg1.c_str());
       return 2;
     }
     const fs::path path = fs::path(argv[2]);
@@ -5268,17 +5275,50 @@ int main(int argc, char** argv) {
         std::printf("file       : %s (raw N64 ROM)\n", path.string().c_str());
         std::printf("rom        : order %s, game code '%s', version %d, title \"%s\"\n", order,
                     probe.gameCode.c_str(), static_cast<int>(probe.version), probe.title.c_str());
-        // Lead decision (2026-11-08): the code for "container recognised, no audio locator/import path
-        // for this title yet" is NoSequence ("no sequence could be produced"), never UnsupportedVersion;
-        // the detail names docs/168 N5 and the recognised container. Usage/IO stays 2, absent path 3.
-        std::printf("error: N64 import: %s: raw ROM container recognised (order %s, game code '%s'), but "
-                    "the N64 audio locator is not wired for this title yet (docs/168 N5); no sequence could "
-                    "be produced - pass an extracted set directory instead\n",
-                    akseq::base::codeName(akseq::base::Code::NoSequence), order,
-                    probe.gameCode.c_str());
-        return 1;
-      }
-      if (bytes.size() >= 4 && bytes[0] == 'N' && bytes[1] == '6' && bytes[2] == '4' && bytes[3] == 'S') {
+        // THE STRUCTURAL LOCATOR (docs/167 §167.8.2, docs/168 N5): a locator reads a NORMALISED new buffer;
+        // the user's bytes stay the native anchor. SM64 is the measured, wired route; the Zelda64 route is
+        // the OoT locator increment and is named here until it lands - never a half set.
+        const std::vector<std::uint8_t> normalised =
+            akseq::codec::n64::normaliseN64Rom(bytes, probe.order);
+        std::string locatorDetail;
+        N64SetImage locatedSet;
+        bool haveLocatedSet = false;
+        if (probe.gameCode == "NSME" || probe.gameCode == "NSMP" || probe.gameCode == "NSMJ" ||
+            probe.title.find("SUPER MARIO 64") != std::string::npos) {
+          auto located = akseq::codec::n64::locateSm64Set(normalised, {}, &locatorDetail);
+          if (!located.ok()) {
+            std::printf("error: N64 import: %s: %s\n", akseq::base::codeName(located.error.code),
+                        located.error.detail.c_str());
+            return 1;
+          }
+          locatedSet = std::move(located.value);
+          haveLocatedSet = true;
+        }
+        if (!haveLocatedSet) {
+          // Lead decision (2026-11-08): "container recognised, no audio locator for this title yet" is
+          // NoSequence ("no sequence could be produced"), never UnsupportedVersion; the detail names the
+          // increment. Usage/IO stays 2, absent path 3.
+          std::printf("error: N64 import: %s: raw ROM container recognised (order %s, game code '%s'), but "
+                      "no N64 audio locator is wired for this title yet (docs/168 N5: SM64 is wired, the "
+                      "Zelda64 dmadata route is its own increment); no sequence could be produced - pass an "
+                      "extracted set directory instead\n",
+                      akseq::base::codeName(akseq::base::Code::NoSequence), order,
+                      probe.gameCode.c_str());
+          return 1;
+        }
+        set = std::move(locatedSet);
+        if (!locatorDetail.empty()) {
+          std::size_t lineStart = 0;
+          while (lineStart <= locatorDetail.size()) {
+            const std::size_t lineEnd = locatorDetail.find('\n', lineStart);
+            const std::size_t stop = lineEnd == std::string::npos ? locatorDetail.size() : lineEnd;
+            const std::string line = locatorDetail.substr(lineStart, stop - lineStart);
+            if (!line.empty()) std::printf("locator    : %s\n", line.c_str());
+            if (lineEnd == std::string::npos) break;
+            lineStart = lineEnd + 1;
+          }
+        }
+      } else if (bytes.size() >= 4 && bytes[0] == 'N' && bytes[1] == '6' && bytes[2] == '4' && bytes[3] == 'S') {
         auto parsedSet = akseq::codec::n64::parseSetImage(bytes);
         if (!parsedSet.ok()) {
           std::printf("error: N64 set: %s: %s\n", akseq::base::codeName(parsedSet.error.code),
@@ -5413,7 +5453,73 @@ int main(int argc, char** argv) {
     }
     std::printf("%s\n", printed == 0 ? " []" : "]");
     for (const auto& line : song.stats.diagnostics) std::printf("  %s\n", line.c_str());
-    return song.sequence.tracks.empty() ? 1 : 0;
+    if (arg1 == "--n64-import") return song.sequence.tracks.empty() ? 1 : 0;
+#ifndef AKSEQ_NO_CHIP
+    // ---- AN AUDIBLE RENDER (docs/168 §168.6 item 1, increment N3) ------------------------------------
+    // The first proof that the imported model + the set's transcoded bank make SOUND through the real
+    // Player. Peak/RMS/checksum are printed and a WAV is written when a path is given, so "it decoded"
+    // cannot stand in for "it plays". A song with no tracks, an EMPTY bank (a named degraded state, never
+    // a silent success) or a silent render exits 1.
+    if (song.sequence.tracks.empty()) {
+      std::printf("error: nothing to render: the import produced no model tracks\n");
+      return 1;
+    }
+    if (!song.hasBank || song.bank.empty()) {
+      std::printf("error: nothing to render: the set's bank is EMPTY (%s)\n",
+                  song.bankLabel.empty() ? "no label" : song.bankLabel.c_str());
+      return 1;
+    }
+    const fs::path outPath = argc > 4 ? fs::path(argv[4]) : fs::path();
+    const double seconds = argc > 5 ? std::atof(argv[5]) : 10.0;
+    const unsigned rate = argc > 6 ? static_cast<unsigned>(std::atoi(argv[6])) : 44100u;
+    if (seconds <= 0.0) {
+      std::printf("error: seconds must be > 0\n");
+      return 2;
+    }
+    const std::size_t frames = static_cast<std::size_t>(seconds * static_cast<double>(rate));
+    std::vector<std::int16_t> stereo(frames * 2, 0);
+    {
+      akseq::play::PlayerOptions options;
+      options.sampleRate = rate;
+      options.bank = std::make_shared<const akseq::play::AkaoBank>(song.bank);
+      options.playbackSeconds = seconds;
+      options.loop = false;
+      akseq::play::Player player(song.sequence, options);
+      constexpr std::size_t kChunk = 512;
+      std::size_t done = 0;
+      while (done < frames) {
+        const std::size_t n = std::min(kChunk, frames - done);
+        player.render(stereo.data() + done * 2, n);
+        done += n;
+      }
+    }
+    std::int32_t peak = 0;
+    double sum = 0.0;
+    std::uint64_t checksum = 1469598103934665603ull;
+    for (const std::int16_t sample : stereo) {
+      peak = std::max(peak, std::abs(static_cast<std::int32_t>(sample)));
+      sum += static_cast<double>(sample) * static_cast<double>(sample);
+      checksum = (checksum ^ static_cast<std::uint64_t>(static_cast<std::uint16_t>(sample))) *
+                 1099511628211ull;
+    }
+    const double rms = stereo.empty() ? 0.0 : std::sqrt(sum / static_cast<double>(stereo.size()));
+    const double peakDb = peak > 0 ? 20.0 * std::log10(static_cast<double>(peak) / 32768.0) : -1000.0;
+    const double rmsDb = rms > 0.0 ? 20.0 * std::log10(rms / 32768.0) : -1000.0;
+    std::printf(
+        "render     : %.2f s at %u Hz, peak %d (%.1f dBFS), RMS %.1f (%.1f dBFS), checksum 0x%016llX\n",
+        seconds, rate, peak, peakDb, rms, rmsDb, static_cast<unsigned long long>(checksum));
+    if (!outPath.empty()) {
+      if (!akseq::play::writeWav(outPath.string(), stereo, rate)) {
+        std::printf("error: cannot write %s\n", outPath.string().c_str());
+        return 1;
+      }
+      std::printf("wrote      : %s\n", outPath.string().c_str());
+    }
+    return rms > 1.0 ? 0 : 1;
+#else
+    std::printf("error: this build has no chip layer, so --n64-render cannot run\n");
+    return 1;
+#endif
   }
   // NINTENDO DS / NITRO (2SF + SDAT/SSEQ/SBNK), 2026-10-21, docs/121. `--nds-import` is the headless half
   // of the app's open path; `--nds-render` plays the converted model through the song's own transcoded
