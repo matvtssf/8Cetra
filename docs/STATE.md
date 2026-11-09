@@ -8,7 +8,7 @@ current state. Long-form history lives in `docs/` and `docs/archive/`; the close
 `docs/audits/09-workspace-cleanup-audit-2026-10-25.md` §12. If a document disagrees with this file about what is
 current, this file wins; if it disagrees about a measurement, the measurement's own document wins.
 
-Snapshot: **2026-11-08** (`git log` is authoritative for the commit). **v0.8.6 is tagged** (tag `v0.8.6` =
+Snapshot: **2026-11-09** (`git log` is authoritative for the commit). **v0.8.6 is tagged** (tag `v0.8.6` =
 `1cac866`; notes `docs/releases/0.8.6.md`; archive `8Cetra-0.8.6-win64.zip`, sha256
 `478a0bcf…705cb` — also preserved in `scratch/release-zip-backups/`; 61 commits since v0.8.5): the
 **neutral hub is the editor** (docs/158 decision, Phase 1 projection for N-SPC/Suzuki/NES, Phase 2
@@ -57,6 +57,74 @@ version's own `docs/releases/<version>.md` and the offer dialog shows it verbati
 Closed before the release: **SD2** (docs/133) and the **SuzukiSnes** family SD3/SMRPG (docs/134) land and play
 (native `sd2`/`sd3`/`smrpg` writers remain Phase-C stubs, so those games never default to ff7), and
 **FFX / PS2-SPU2** is executed (docs/144; round section at the end of this file). Nothing below is a work plan.
+
+## The N64 import lands: app open route, Sound Effects tab, OoT locator, audible playback (2026-11-09, docs/165-170)
+
+The family researched and specified on 2026-11-08 (next section) is now a **working input family**. Every
+claim below was measured in this checkout.
+
+**The in-app route.** Opening a `.z64/.n64/.v64` ROM or a file inside an extracted set builds the family's
+loader set image (`ui/n64_preview.h`: SM64's ALSeqFile locator, the Zelda64 dmadata → Yaz0 → segment-tiling →
+AudioTable locator, or the extracted-directory roles) and imports the chosen member through the registered
+`n64` `InputKind::SetImage` driver. That needed one contract addition: `ImportOptions::sourceSlot`, because a
+set image carries the whole game's sequence list and the caller must name the member. The Song List shows the
+set in a new `Mode::N64` catalogue (badge, Music/Sound Effects tabs, [Active] marker), Song Info shows
+NINTENDO 64 (AUDIOSEQ) / N64 MML (AUDIOSEQ), and the status bar names the file, tracks and notes. A title no
+locator claims is refused BY NAME. The automatic first member is the first MUSIC one (SM64 member 1; the
+census extraction's `.prg` programs are labelled; a ROM-located set is probed with the ABI walker because its
+blobs are all `seq_<n>.aseq`). `--n64-rom [--n64-song N]` and `--selftest-n64` drive the same functions.
+
+**Real-ROM evidence.** SM64 (USA, 8,388,608 B): locator ctl 97,856 B @0x57B720 (+64 pad), tbl 2,216,704 B
+@0x593560 (+16 pad), sequences 114,112 B @0x7B0860 (35/35 decode), `gBankSetsData` 160 B @0x7CC620 (46
+assignments); member 1 = 12 tracks / 76 notes, bank built (8 articulations, 85,760 PSX bytes after the
+ragged-VADPCM fix); rendered through the real Player: peak 5015 (−16.30 dBFS), RMS −32.09, FNV
+`0xDC0DA63D0DFD9A40`. OoT (USA Rev A, `.v64`-order, 33,554,432 B): dmadata 0x7430 (1510 entries, 1456
+Yaz0), segments 117,328 / 325,264 / 4,590,288 / 1,064,688 B, AudioTables at code+0x102860/0x102C90/0x103380
++ the 448-byte font list, 109 real sequences, **109/109 import**; member 3 = 23 tracks / 407 notes, bank
+built (8 articulations, 273,216 PSX bytes, ARAM fits); rendered: peak 8590 (−11.63 dBFS), RMS −26.64 dBFS,
+FNV `0xE0971B276FC04421`. `psfinfo --n64-render` reproduces both (SM64 peak 6287 / RMS −37.7 dBFS; OoT ROM
+peak 8590 / RMS −27.1, checksum `0x4102BE27FA7C23B9`) with a WAV and exit 0.
+
+**Sound Effects tab (N7b).** `n64_sfx.h/.cpp` decodes ONE row to the same `N64Import` a song is. Zelda64 font
+SFX lists become a real one-note document + one-articulation bank (measured retail rows 177: fonts 0/1 =
+136+41); SM64 soundref entries decode the target channel script from sequence 0 through the ordinary walker
+(624 offered, 623 decode, 1 named refusal — an IO/envelope-only script); the honest ENGINE-ONLY summary row
+is kept with `verified = false`. The tab lists 625 SM64 rows / 178 OoT rows (measured + summary), and opening
+an effect goes through the same adoption a song does.
+
+**Four measured bank fixes (N2).** The Zelda64 bank half was compile-only; the synthetic OoT set and the real
+fixtures found four defects, each fixed and pinned by `n64_bank` (107 → 330 checks): OoT EnvelopePoint file
+offset was used as a vector index (offset 0 must be the engine default); fonts with NULL instrument slots
+were refused by the parser (real OoT: 528 slots / 393 instruments, 30/38 fonts have null slots); SM64 `.ctl`
+sample sizes are align2-padded and the decoder refused the ragged tail (199 real ragged records; whole frames
+are now sliced — no frame refusals remain); the whole-set parser refused the extracted-set convention of ONE
+Soundfont blob = whole Audiobank segment with many descriptor rows. A companion OoT ragged slice landed too
+(real corpus: 712 sample headers, 322 ragged tails, 1,090,890 VADPCM frames). Named remainder: the
+exact-loop-grid solver's rate-band refusals leave 61 of 97 program uses unresolved on OoT sequence 3, reported
+by name in every import report; the SM64 US bank resolves 30/35 on sequence 1 and 43/82 on sequence 2.
+
+**Test gates.** `n64_import` 496 checks (full-set built/degraded/refused shapes, driver-route equivalence,
+deliberate breaks); `n64_bank` 330; `n64_locate` 119 with fixtures / 104 synthetic; `n64_sfx` 169 with
+fixtures / 143 synthetic; `n64_playback` 110 with fixtures / 63 synthetic (hub projection seams + the real
+renders above). `--ui-strings` 346/346 in en and ja. `--selftest-n64` PASSES with both real ROMs.
+Screenshots looked at in `shots/n64-round/` (Song List / Sequencer / Song Info / SFX tabs for both games, and
+the SM64 and OoT ROM sessions).
+
+**Dated corrections landed in the references.** docs/165: `gBankSetsData`'s payload is **160 B** in a
+256-byte allocated span (96 B padding), and the `.ctl`/`.tbl` asset lengths include **64/16 trailing pad
+bytes** a record tiler must allow. docs/166: the §5 table-row counts vs §6.2's per-dialect arithmetic
+(**OoT = 48+52+19 = 119** implemented commands, **MM = 49+61+21 = 131**; the reserved `0xC2` is a hole, not
+a command); an inline bit-packed **layer index ≥ 4 folds back to layer 0**; **channel state persists across a
+restart**; and the three real soundfont laws — the instrument pointer array is **inline**, a Sample
+`loop == 0` is a **one-shot** (no AdpcmLoop record), and `Sample.size` is **ragged** (decode
+`floor(size/9)` whole frames). Each correction is dated in place at the claim it contradicts.
+
+**Named remainders for this family.** MM is code-complete but unmeasured (no MM cartridge in this checkout);
+the 0xA1 ProgramChange bake into the tracks (N3's next step) is what will make the imported bank's programs
+audible per track — today every track sounds the bank's program 0, so both SM64 playback checksums in
+`n64_playback` are pinned to that state with the cause named in the source; the loop-grid rate-band refusals
+above; USF sets remain a standalone-player format (the app lists them and says so); output-to-N64 is the
+separate O1/O2 increment (docs/168 §168.11.4).
 
 ## N64 MML/Audioseq family researched and specified (2026-11-08, docs/165-170)
 

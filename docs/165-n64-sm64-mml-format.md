@@ -89,6 +89,15 @@ authoritative; **[?]** = to verify — listed in §15 rather than silently assum
 16. `gBankSetsData` is a 256-byte blob directly after `gMusicData` at ROM `0x7CC620`: a u16 offset
     per sequence id, then `{u8 count; u8 bankIds…}` with the ids in **reverse** order of the
     `sequences.json` bank list, so `chan_setbank 0` selects the *first* listed bank [V, §10.7].
+    > **Correction (2026-11-09, implementation round N5).** The PAYLOAD is **160 bytes**, not 256:
+    > 35 u16 offsets (70 B) + 35 `{u8 count; u8 bankIds[]}` records (81 B) = 151 B, zero-padded to 160.
+    > The 256 figure is the allocated SPAN between `gMusicData`'s end (`0x7CC620`) and the next aligned
+    > position (`0x7CC720`) — payload + 96 B of linker padding — so a consumer must bound the blob by its
+    > own records (`n64_locate.h`'s `maxBankSetsBytes` is an upper bound, never a size) and must not read
+    > the padding. The two chain gaps §2.3's contiguity paragraph has to allow are **inside** the asset
+    > lengths: `.ctl`'s last bank record ends **64 B** before the `.tbl` start and `.tbl`'s last sample-bank
+    > entry ends **16 B** before `gMusicData` (the shipped locator's `maxBlobPadding` exists for exactly
+    > those pads). `ctl_start + ctl_size == tbl_start` and `tbl_start + tbl_size == gMusicData` still hold.
 17. Static census of all 35 sequences (113,585 bytes): **0 unknown opcodes, 0 decoder errors**;
     37,182 decoded instruction sites (seq 826 / chan 10,452 / layer 25,799 / envelope 105)
     [V, §13].
@@ -205,7 +214,14 @@ void alSeqFileNew(ALSeqFile *f, u8 *base);                  // offset += base, i
 | `@sound ctl us` = `gSoundDataADSR` | `0x57B720` (5,748,512) | 97,856 (`0x17E40`) | `0x593560` | yes — equals `.tbl` offset |
 | `@sound tbl us` = `gSoundDataRaw` | `0x593560` (5,846,368) | 2,216,704 (`0x21D300`) | `0x7B0860` | yes — equals `gMusicData` offset |
 | `gMusicData` (sequences.bin) | `0x7B0860` (8,063,072) | 114,112 (`0x1BDC0`) | `0x7CC620` | yes — `gBankSetsData` follows |
-| `gBankSetsData` | `0x7CC620` (8,177,184) | 256 (`0x100`) | `0x7CC720` | then padding to ROM end |
+| `gBankSetsData` | `0x7CC620` (8,177,184) | 256 (`0x100`) span, **160 B payload** (see §2.4 correction) | `0x7CC720` | then padding to ROM end |
+
+> **Correction (2026-11-09, implementation round N5).** The size column above is the assets.json ALLOCATED
+> SPAN, not the array: the payload is 160 B and the remaining 96 B are padding. The same is true of the two
+> record assets: the `.ctl`'s 97,856 B and `.tbl`'s 2,216,704 B include a trailing pad — the last bank
+> record ends **64 B** before the `.tbl` and the last sample-bank entry ends **16 B** before `gMusicData`
+> (measured by the shipped locator: `ctlPadding == 64`, `tblPadding == 16` on the US build). A record tiler
+> must tolerate those pads; requiring its records to sum to the asset length refuses the real ROM.
 
 The first two fits are not luck: `.ctl` + `.tbl` + `gMusicData` + `gBankSetsData` are the four
 arrays of `sound/sound_data.c` and the linker places them consecutively. They give a parser two
@@ -238,7 +254,8 @@ offset 0x7B0860: 00 03  00 23   -> revision(magic)=3, seqCount=35
 
 ### 2.4 `gBankSetsData` (the sequence→bank-set map)
 
-256 bytes at `0x7CC620` [V, measured; produced by `assemble_sound.py:867-877`]:
+160 bytes of payload at `0x7CC620` (a 256-byte allocated span; see the §2.3 correction) [V, measured;
+produced by `assemble_sound.py:867-877`]:
 
 ```c
 // for sequence id s in 0..34:  u16 off[s]        (byte offset into this blob)
@@ -1503,7 +1520,8 @@ The decomp does not extract banks from the ROM; it compiles them from JSON + AIF
 
 ### 10.9 `gBankSetsData` (recap)
 
-Format in §2.4; 256 bytes at ROM `0x7CC620`; 35 sequence records; 46 bank ids total; values
+Format in §2.4; **160 B of payload** in a 256-byte allocated span at ROM `0x7CC620` (corrected 2026-11-09 —
+the other 96 B are padding, §2.3/§2.4); 35 sequence records; 46 bank ids total; values
 verified equal to `sound/sequences.json` for all 35 sequences [V].
 
 ---

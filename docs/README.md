@@ -93,8 +93,8 @@ same change that creates it — an index that lags is worse than no index, becau
 ### Nintendo 64 (EAD MML / Audioseq)
 | Doc | What it is |
 |---|---|
-| [165](165-n64-sm64-mml-format.md) | Super Mario 64 Audioseq/Music-Macro-Language reference: ROM locating, four script contexts, every opcode with operand widths, sound-bank ctl/tbl layouts, VADPCM decode + test vectors, opcode census |
-| [166](166-n64-oot-mm-mml-format.md) | Ocarina of Time / Majora's Mask Audioseq reference: AudioTable/Audiobank/Audiotable walk, every opcode + widths, enumerated OoT/MM/SM64 deltas, soundfont/samplebank layouts, VADPCM + test vectors, full OoT census |
+| [165](165-n64-sm64-mml-format.md) | Super Mario 64 Audioseq/Music-Macro-Language reference: ROM locating, four script contexts, every opcode with operand widths, sound-bank ctl/tbl layouts, VADPCM decode + test vectors, opcode census. Dated corrections from the 2026-11-09 implementation round are in place at the claims they contradict: `gBankSetsData`'s payload is **160 B** in a 256-byte allocated span (96 B padding), and the `.ctl`/`.tbl` asset lengths include **64/16 trailing pad bytes** a record tiler must allow |
+| [166](166-n64-oot-mm-mml-format.md) | Ocarina of Time / Majora's Mask Audioseq reference: AudioTable/Audiobank/Audiotable walk, every opcode + widths, enumerated OoT/MM/SM64 deltas, soundfont/samplebank layouts, VADPCM + test vectors, full OoT census. Dated corrections (2026-11-09): the §5-row vs §6.2 per-dialect command arithmetic (OoT 48+52+19=119, MM 49+61+21=131), the inline bit-packed **layer index >= 4 folds to layer 0**, **channel state persists across a restart**, and the three real soundfont laws (**inline pointer array**, **`loop == 0` = one-shot**, **ragged `Sample.size`**) |
 | [170](170-n64-rom-extraction-and-census.md) | N64 ROM extraction route (both fixtures/versions), the opcode census of every SM64 and OoT sequence, bank/instrument/sample censuses, SFX inventory |
 
 ### Cross-driver and product
@@ -129,7 +129,7 @@ same change that creates it — an index that lags is worse than no index, becau
 | [40](40-ff-nes-import-plan.md) / [74](74-ff9-input-implementation-plan.md) | The NES import plan (executed); the FF9 input plan (executed) |
 | [122](122-ps2-spu2-support-plan.md) | PS2/SPU2, executed through P5 (see also [144](144-ffx-ps2-support.md)) |
 | [154](154-neutral-hub-h1-spike.md) / [156](156-hub-h2-planner-schedule.md) | Hub H1 spike (research); the H2+ schedule → superseded by [158](158-hub-is-the-editor-decision.md)/[159](159-phase2-hub-live-document-plan.md) |
-| [168](168-n64-implementation-plan.md) | The N64 MML/Audioseq implementation plan: increments N0–N7 with files, LOC, rounds and falsifiable acceptance; OoT/MM/MusyX/output-to-N64 estimates; byte-exact re-encode not claimed |
+| [168](168-n64-implementation-plan.md) | The N64 MML/Audioseq implementation plan: increments N0–N7 with files, LOC, rounds and falsifiable acceptance; OoT/MM/MusyX/output-to-N64 estimates; byte-exact re-encode not claimed. **N0–N7 are executed (2026-11-09) — see STATE.md for what landed and what remains (MM unmeasured, the 0xA1 ProgramChange bake, O1/O2 output)**; the file/LOC/round estimates are the plan's |
 
 ## Round records and audits — historical evidence, never current state
 | Doc | What it is |

@@ -548,6 +548,15 @@ fields (names as in the decompilation; "MO" = MIDI-ish mapping used in §9):
 | `AdsrSettings` / `AdsrState` | 0x8 / 0x20 | current envelope pointer + decay index / runtime envelope phase (§4.5) |
 | `Portamento` | 0xC | `mode` (bit 7 = "special"), `cur`, `speed`, `extent` (`audio.h:176-181`) |
 
+> **Correction (2026-11-09, implementation round N1; measured against the decomp's enable paths).** A
+> sequence/player RESTART does **not** re-initialise channel state. Both SM64's `sequence_channel_enable`
+> and OoT's `AudioSeq_SequenceChannelEnable` reset only enabled/finished/depth/pc/delay and free the
+> channel's layers: the channel's `largeNotes`, transposition, instrument/font, volume, pan, reverb,
+> vibrato and gate state PERSIST across the restart. Only the sequence's first `initchannels`/channel
+> enable initialises them. A parser that resets them per restart decodes a restarted channel's layers in
+> the wrong note mode and desynchronises the whole stream — the shipped walker keeps a once-initialised
+> `ChannelRuntime` for exactly this (`mml_seq.cpp`, `walkChannelSpawn`'s `initialized` latch).
+
 ### 4.5 Envelopes, filters, tables and arrays
 
 * **Envelope list** (`oot/include/audio.h:183-186`): a list of `s16 delay, s16 target` pairs terminated
@@ -951,6 +960,15 @@ Everything else in §5 is **OOT+MM** and byte-compatible. Net counts: OoT = 49 S
 *decode their operand lengths* (above) even if it ignores them; no MM corpus is available locally to
 census them (§10) [V/? mix, flagged in §11].
 
+> **Correction (2026-11-09, implementation round N1).** The tally above counts table ROWS as per-dialect
+> commands and is arithmetically wrong twice. §5.1's 49 rows are the UNION: the MM-only `0xC3 mutechan` is
+> one of them, so **OoT has 48 SEQ commands** (the shipped `mml_abi.cpp` table has 48; its header records
+> this inconsistency). §6.2's "51 SEQ" then counts the reserved, unusable `0xC2` a second time — `0xC2` has
+> no assembler macro and no `CMD_SPEC` entry, so it is a hole in both dialects, not a command. The figures
+> that match the tables are **OoT = 48 SEQ + 52 CHAN + 19 LAYER = 119** and
+> **MM = 49 SEQ + 61 CHAN + 21 LAYER = 131** implemented commands. No census number changes: docs/170's
+> "0 unknown opcodes" is measured over the union rows, which hides the unused hole, not a missing command.
+
 One **semantic** MM difference that is visible in the structs: MM's `Sample.codec` bitfield is 3 bits
 with an extra `unk_0` bit, OoT's is 4 bits (`mm/include/audio/soundfont.h:55-65` vs
 `oot/include/audio.h:214-223`). Both occupy bits 28..31 of the first word; codec values 0..5 decode
@@ -1149,6 +1167,22 @@ Alignment/size rules observed by the extractor (and required by the game's reloc
 is followed by **8 zero bytes of padding**; `AdpcmLoop` is `0x30` bytes when `count != 0` else `0x10`;
 `Sample` headers may be shared by several instruments/SFX; `library` coverage is checked to be
 contiguous ("no unreferenced data") by the extractor — that check is a good implementation self-test.
+
+> **Correction (2026-11-09, implementation round N2).** Three measured laws this section does not state,
+> all required by the real OoT Audiobank (each was found by the synthetic set fixture in `tests/n64_bank.cpp`):
+> * **The instrument pointer array is INLINE.** The file's third u32 is the array's own base INSIDE this
+>   same blob — the array (one u32 per instrument slot) follows it and is then zero-padded to a 16-byte
+>   boundary. It is not an external reference; a reader must validate the padding and skip it (the shipped
+>   `parseSoundfont` does). A font may have NULL slots: docs/170 §8's 528 slots / 393 real instruments means
+>   the slot count is `shortData2>>8` while the real instrument count is the non-null entries — they are NOT
+>   expected to be equal.
+> * **A `Sample`'s `loop` field may be 0.** The struct note "never 0" above is wrong for real data:
+>   0 means there is no `AdpcmLoop` record at all — a ONE-SHOT sample (and `AdpcmLoopHeader.count == 0`
+>   likewise means "no loop"). Treating 0 as a missing/corrupt reference refuses real fonts.
+> * **`Sample.size` is RAGGED.** §8.2's "`9*nFrames`" is a simplification; measured OoT sizes are arbitrary
+>   byte counts (docs/170 §8: 4,544,790 B / 548,660 frames). A decoder consumes `floor(size/9)` whole
+>   frames and ignores the trailing remainder, so a frame-aligned size must NOT be required
+>   (`n64_soundfont.h`'s "ragged payload law").
 
 **Two-bank soundfonts** [V `audiobank_file.py:576-579`]: for each `TunedSample`, the extractor selects
 `bank1 if Sample.medium == 0 else bank2`; i.e. a sample's raw bytes live in the sample bank named by
@@ -1396,6 +1430,13 @@ A practical importer derived from the measured corpus:
    list sorted by time; when two notes of the same pitch overlap, they must become two distinct MIDI
    notes (do not coalesce) or use the game's own note pool semantics. `legato`/`nolegato` decide
    whether consecutive notes retrigger the voice (`continuousNotes`, `seqplayer.c:751-760`).
+
+   > **Correction (2026-11-09, implementation round N1).** The bit-packed LAYER-management commands
+   > (`0x70`-block: `ldlayer`/`rldlayer`/`dynldlayer`; §5.2 rows whose operand is "lo3/lo4 = layer") take
+   > their layer index in the OPCODE's low bits, and **an inline index >= 4 folds back to layer 0** — the
+   > channel's layer array holds exactly 4 entries and the engine's handler does
+   > `if (lowBits >= 4) lowBits = 0;`. Reading §5.2's rows literally would create layers 4..7 that the
+   > engine never has; a faithful importer must fold them (`mml_seq.cpp`'s `layerIndexFor`).
 3. **Tempo/ticks.** Convert ticks to seconds with §4.3 (`tick = 60/(48*BPM)` s, mid-sequence tempo
    changes honoured; delay-0 notes derive their duration from the sample loop end and tempo — handle
    them as "until next event" rather than a fixed MIDI duration).
