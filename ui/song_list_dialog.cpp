@@ -974,14 +974,27 @@ void SongListDialog::onRowChanged(int row) {
             if (sourceId.empty()) {
               const auto v4 = akseq::codec::snes::probeFf6SpcAram(aram);
               if (v4.isFf6) {
-                sourceId = v4.variant == akseq::codec::snes::Ff6Variant::ChronoTrigger ? "ct" : "ff6";
+                // THE THREE V4 MINORS, the same answer `spcPreviewSourceId` gives (a BSGAME row is `rd`).
+                sourceId = v4.variant == akseq::codec::snes::Ff6Variant::ChronoTrigger ? "ct"
+                           : v4.variant == akseq::codec::snes::Ff6Variant::BsGame      ? "rd"
+                                                                                       : "ff6";
               }
             }
             if (sourceId.empty() && akseq::codec::snes::probeSd2Spc(spc.value).isSd2) {
               sourceId = "sd2";
             }
-            if (sourceId.empty() && akseq::codec::snes::probeFf5Spc(spc.value).isFf5) {
-              sourceId = "ff5";
+            if (sourceId.empty()) {
+              const auto ff5 = akseq::codec::snes::probeFf5Spc(spc.value);
+              if (ff5.isFf5) {
+                sourceId = "ff5";
+              } else if (ff5.looksLikeFf4Header) {
+                // FF4 IS THE LAST FAMILY IN THE OPEN PATH'S ORDER (`openSpcBytes` -> `openFf4Spc`), and
+                // it was missing here: an FF4 row left the combo on ff7, so the preview auditioned an FF4
+                // snapshot through FF7's output driver — the user's 2026-11-08 "FF4 ... not defaulting to
+                // FF4 output mode (It's playing back with FF7's output driver)". Same predicate the open
+                // path uses (the eight-pointer header or the V1 driver image at $0C71).
+                sourceId = "ff4";
+              }
             }
             if (!sourceId.empty()) {
               if (const auto* sourceRow = akseq::config::driverById(sourceId); sourceRow != nullptr) {

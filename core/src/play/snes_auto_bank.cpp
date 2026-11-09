@@ -1417,6 +1417,8 @@ std::shared_ptr<const AkaoBank> buildSnesSpcSlotBankForImport(std::span<const st
   // $1AC0 / $18C0 — TEN entries for song slots 32..41, indexed by (slot - 32), unlike CT's page
   // which is indexed by the full slot number.
   bool v3SlotIndexMinus32 = false;
+  // FF5's TUNING page is full-slot indexed even though its ENVELOPE page is (slot - 32); see the FF5 branch.
+  bool v3TuningFullSlot = false;
   // >= header+ARAM+DSP, NOT 0x10200: a synthesised image (buildFf5SpcFromRom,
   // buildSnescartSpcFromRom) is exactly 0x10180 bytes — the old 0x10200 guard silently skipped
   // every synthesised SD2/FF5 image and left the bank untuned (measured: ROM-opened SD2 rows
@@ -1432,9 +1434,21 @@ std::shared_ptr<const AkaoBank> buildSnesSpcSlotBankForImport(std::span<const st
       } else if (snes::probeFf5Spc(*v3File).isFf5) {
         // The FF5 open path plays the CARTRIDGE library bank (tuned), but the song-list PREVIEW and
         // any explicit slot-bank caller land here — same defect, same fix.
+        // THE TUNING PAGE IS INDEXED BY THE FULL SLOT (2026-11-08). The driver reads
+        // `mov a,$1a00+y` with y = srcn*2 (`akaoSnesTuningFromWord`'s disassembly; `ff5InstrumentSlots`
+        // and the cartridge bank read it the same way), and every FF5 snapshot shows it: slots 0..7 carry
+        // the resident samples' `$A0E0`, slots 32..41 the song's own words. Reading
+        // `$1A00 + 2*(slot-32)` gave every music sample a RESIDENT slot's word (`$A0E0` = -2.26 st) and
+        // left the resident samples a song plays (slots 0..7) untuned, so a lone FF5 `.spc` played about
+        // two semitones flat against the ROM route — the user's "FF5 SPCs are playing low pitched
+        // compared to when the music is loaded from a ROM". Measured by `tests/snes_spc_route_audit.cpp`
+        // (mean -126..-467 c per song before, 0 after) and the spcplay oracle (The Battle +220 c flat on
+        // the .spc route, 0 c on the ROM route). The ENVELOPE page keeps its (slot - 32) form at $1AC0,
+        // which is the same address as `$1A80 + 2*slot`.
         tuningAt = 0x1A00u;
         adsrAt = 0x1AC0u;
         v3SlotIndexMinus32 = true;
+        v3TuningFullSlot = true;
       }
     }
   }
@@ -1482,11 +1496,13 @@ std::shared_ptr<const AkaoBank> buildSnesSpcSlotBankForImport(std::span<const st
     // through a coincidental LOOP-address match (measured: `106 Fanfare`, slot 233); without this bound the
     // row's tuning word came from unrelated ARAM and its unityKey was garbage the report counted as tuned.
     const std::uint32_t tuningEntry =
-        v3SlotIndexMinus32
+        v3TuningFullSlot ? static_cast<std::uint32_t>(piece.slot)
+        : v3SlotIndexMinus32
             ? (piece.slot >= 32u && piece.slot <= 41u ? piece.slot - 32u : 0xFFFFFFFFu)
             : static_cast<std::uint32_t>(piece.slot);
     const std::uint32_t tuningPageEntries =
-        v3SlotIndexMinus32 ? 10u : static_cast<std::uint32_t>(snes::kFf6CtSlotCount);
+        v3TuningFullSlot ? 42u
+        : v3SlotIndexMinus32 ? 10u : static_cast<std::uint32_t>(snes::kFf6CtSlotCount);
     if (tuningAt != 0 && tuningEntry != 0xFFFFFFFFu && tuningEntry < tuningPageEntries &&
         static_cast<std::uint32_t>(tuningAt) + 2u * tuningEntry + 2u <= aram.size()) {
       const std::uint32_t at = static_cast<std::uint32_t>(tuningAt) +
@@ -2772,23 +2788,25 @@ std::shared_ptr<const AkaoBank> buildFf4SpcBankForImport(std::span<const std::ui
     // reach here because its record has no start. Without this the whole lead line of most FF4 songs
     // played over two semitones flat — the user's "SPCs are playing out of tune".
     const std::uint8_t tuningByte = aram[kFf4TuningTableAram + record];
-    const RateTuningShift shift = rateTuningShift(transcoded.storedRateHz);
-    int unityKey = 72 - shift.semitones;
-    int fineTuneCents = shift.cents + transcoded.loopPitchCorrectionCents;
+    // ---- THE CARTRIDGE BANK'S LAW, EXACTLY: TUNING BYTE FIRST, THEN THE RATE FOLD (2026-11-08) -------
+    //
+    // `ff4TuningByteToUnity` WRITES both fields (69 - coarse, and the byte's fine cents). This row used to
+    // fold the transcode's storage rate in FIRST and then call it, so the fold was overwritten and the row
+    // played `12*log2(44100/R)` semitones off its own tuning: +555 c at 32 kHz, +787 c at 28 kHz, -414 c at
+    // 56 kHz. A constant "-3 semitones" calibrated on ONE note of Fight 2 then hid the 56 kHz case and left
+    // the rest wrong -- the "per-row pitch" defect earlier rounds named, and the user's "FF4 SPCs play with
+    // wrong samples" (an instrument 8.5 semitones off is heard as a different instrument).
+    //
+    // MEASURED 2026-11-08 against the spcplay oracle (channel 1 soloed, plateau pitches): the cartridge
+    // route (`buildFf4BankForImport`, which applies the byte and THEN subtracts the fold) lands on the
+    // cartridge within 5 cents on Fight 2 and 0 cents on The Prelude, while this route was +110 c / -855 c
+    // off. `tests/snes_spc_route_audit.cpp` compares the two banks note for note over all 67 snapshots.
+    int unityKey = 69;
+    int fineTuneCents = 0;
     ff4TuningByteToUnity(tuningByte, unityKey, fineTuneCents);
-    // ---- ORACLE-CALIBRATED PITCH CORRECTION (2026-10-27) ------------------------------------------
-    //
-    // MEASURED, not assumed. The user's SPC oracle (C:i_tools\spcplay, snsapu) rendered the cartridge's
-    // own playback of "13 Fight 2.spc"; this bank's render of the same song, soloed to the same channel,
-    // put the FIRST SUSTAINED NOTE at 623.8 Hz where the cartridge puts it at 746.8 Hz - 3.12 semitones
-    // FLAT, and the user's report is exactly that ("the music is ALL flat now"). `ff4Tuning`'s law
-    // OVERWRITES the unity key, so the row's own resample/loop rate fold - the reason a 56 kHz row and a
-    // 32 kHz row can share a sample - is discarded; the residual is this constant.
-    //
-    // CALIBRATION, not a fudge: it is the ratio between the two renders of one note, and
-    // `tests/ff4_bank_render_probe.cpp` + `spc_f0` re-measure it. `unityKey` moves DOWN to raise pitch.
-    constexpr int kOraclePitchCorrectionSemitones = 3;
-    unityKey -= kOraclePitchCorrectionSemitones;
+    const RateTuningShift shift = rateTuningShift(transcoded.storedRateHz);
+    unityKey -= shift.semitones;
+    fineTuneCents += shift.cents + transcoded.loopPitchCorrectionCents;
     articulation.unityKey = unityKey;
     articulation.fineTuneCents = fineTuneCents;
     articulation.storedRateHz = static_cast<std::uint32_t>(std::lround(transcoded.storedRateHz));

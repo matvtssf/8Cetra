@@ -13111,13 +13111,21 @@ bool MainWindow::previewSpcBytesCore(std::vector<std::uint8_t> bytes, unsigned s
     } else {
       const snes::Ff5Probe ff5 = snes::probeFf5Spc(spc.value);
       if (!ff5.isFf5) {
-        // FF4 SNAPSHOTS PREVIEW TOO (docs/108): `decodeSpcToFf7` walks the V1 stream and the slot
-        // bank carries the snapshot's own samples — the same two calls `openFf4Spc` makes.
-        auto convertedFf4 = snes::decodeSpcToFf7(bytes);
+        // FF4 SNAPSHOTS PREVIEW TOO (docs/108), THROUGH THE SAME TWO CALLS `openFf4Spc` MAKES: the
+        // snapshot's own $1F00 record bank (`buildFf4SpcBankForImport`, tuned from $FF40) and the V1
+        // walk with `replaceSoundbank`, so programs are the raw `0x40 + k` operands that bank is keyed by.
+        // This branch used to take the generic DIR slot bank and convert WITHOUT `replaceSoundbank`, so
+        // the sequence named FF4 sample ids the slot bank does not key by and every program fell back to
+        // `program % count` -- the user's 2026-11-08 "FF4 is playing with wrong samples" in the preview.
+        std::string ff4Detail;
+        bank = akseq::play::buildFf4SpcBankForImport(bytes, &ff4Detail);
+        if (bank == nullptr || bank->empty()) return false;
+        snes::SnesConvertOptions ff4Options{};
+        ff4Options.replaceSoundbank = true;
+        ff4Options.songId = 1;
+        auto convertedFf4 = snes::decodeSpcToFf7(bytes, ff4Options);
         if (!convertedFf4.ok()) return false;
         sequence = std::move(convertedFf4.value);
-        bank = akseq::play::buildSnesSpcSlotBankForImport(bytes, &bankDetail);
-        if (bank == nullptr || bank->empty()) return false;
       } else {
         auto converted = snes::decodeFf5SpcToFf7(bytes);
         if (!converted.ok()) return false;

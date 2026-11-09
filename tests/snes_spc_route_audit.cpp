@@ -1,0 +1,523 @@
+// FF4 / FF5 INDIVIDUAL `.spc` vs ROM ROUTE AUDIT (2026-11-08, the user's "FF5 SPCs are playing low pitched
+// compared to when the music is loaded from a ROM. FF4 is playing with wrong samples").
+//
+// For every snapshot in FF4SNES/ and FF5SNES/ this pairs the song with its ROM-route twin and compares,
+// NOTE BY NOTE, what the two routes actually play:
+//   * which sample the note resolves to (the source BRR's byte length + loop offset: route-independent
+//     content facts), and
+//   * the sounding pitch in cents relative to the sample's own recorded rate
+//     (100*(key - unityKey) + fineTuneCents + 1200*log2(44100 / storedRateHz) -- `AkaoBank::pitchFor`'s law
+//     with the bank's own PCM density folded in).
+// The ROM route is the reference the user hears as correct. The banks and conversions are the ones the
+// shell's open paths build (`openFf4Spc`, `openSpcBytes`' V3 branch, `openSnesSong`'s FF4/FF5 routes), so a
+// difference here is a difference the user hears.
+//
+// It also replays the shell's `.spc` routing order (V4, N-SPC, Suzuki, SD2, FF5, FF4) over every file and
+// reports which family each snapshot lands in, so a misroute is visible as a count.
+#include "akseq/codec/akao/akao_seq.h"
+#include "akseq/codec/snes/akao_snes_v1.h"
+#include "akseq/codec/snes/akao_snes_v3.h"
+#include "akseq/codec/snes/akao_snes_v3_convert.h"
+#include "akseq/codec/snes/akao_snes_v3_rom.h"
+#include "akseq/codec/snes/akao_snes_v4.h"
+#include "akseq/codec/snes/ff6_spc_encode.h"
+#include "akseq/codec/snes/ninspc_spc.h"
+#include "akseq/codec/snes/snes_spc.h"
+#include "akseq/codec/snes/suzuki_spc.h"
+#include "akseq/driver/registry.h"
+#include "akseq/play/akao_bank.h"
+#include "akseq/play/player.h"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <filesystem>
+#include <fstream>
+#include <map>
+#include <memory>
+#include <string>
+#include <vector>
+
+#ifndef AKSEQ_FF4_DIR
+#define AKSEQ_FF4_DIR "FF4SNES"
+#endif
+#ifndef AKSEQ_FF5_DIR
+#define AKSEQ_FF5_DIR "FF5SNES"
+#endif
+
+namespace fs = std::filesystem;
+namespace snes = akseq::codec::snes;
+using akseq::codec::akao::Sequence;
+using akseq::play::AkaoBank;
+
+namespace {
+
+std::vector<std::uint8_t> readAll(const fs::path& path) {
+  std::ifstream in(path, std::ios::binary);
+  return std::vector<std::uint8_t>(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+}
+
+std::vector<fs::path> spcFiles(const char* dir) {
+  std::vector<fs::path> out;
+  std::error_code ec;
+  for (const auto& entry : fs::directory_iterator(dir, ec)) {
+    if (entry.is_regular_file() && entry.path().extension() == ".spc") out.push_back(entry.path());
+  }
+  std::sort(out.begin(), out.end());
+  return out;
+}
+
+fs::path firstWithExtension(const char* dir, const char* ext) {
+  std::error_code ec;
+  for (const auto& entry : fs::directory_iterator(dir, ec)) {
+    if (entry.is_regular_file() && entry.path().extension() == ext) return entry.path();
+  }
+  return {};
+}
+
+// THE SHELL'S `.spc` ROUTING ORDER, reduced to the family name (ui/shell.cpp `openSpcBytes`).
+std::string routeFor(const std::vector<std::uint8_t>& bytes) {
+  const auto spc = snes::loadSpc(bytes);
+  if (!spc.ok()) return "unreadable";
+  const auto v4 = snes::probeFf6SpcAram(spc.value.aram);
+  if (v4.isFf6) return "v4";
+  if (v4.driverAramBase != 0) return "v4-refused";
+  const auto nin = snes::probeNinSpcSpc(spc.value.aram);
+  if (nin.isNinSpc) return "ninspc";
+  const auto suz = snes::probeSuzukiSpc(spc.value.aram);
+  if (suz.isSuzuki) return "suzuki";
+  const auto sd2 = snes::probeSd2Spc(spc.value);
+  if (sd2.isSd2) return "sd2";
+  if (sd2.isUnsupportedV3Minor) return "v3-refused";
+  const auto ff5 = snes::probeFf5Spc(spc.value);
+  if (ff5.isFf5) return "ff5";
+  if (ff5.looksLikeFf4Header) return "ff4";
+  return "refused";
+}
+
+struct PlayedNote {
+  int track = 0;
+  int key = -1;
+  int program = -1;
+};
+
+// Every note with the program in force when it sounds (0xA1 ProgramChange is the converter's program
+// event; a note before any program change keeps -1 and is skipped by the comparison).
+std::vector<PlayedNote> playedNotes(const Sequence& seq) {
+  std::vector<PlayedNote> out;
+  for (std::size_t t = 0; t < seq.tracks.size(); ++t) {
+    int program = -1;
+    for (const auto& e : seq.tracks[t].events) {
+      if (e.opcode == 0xA1) program = e.raw[0];
+      if (e.key >= 0 && e.category == akseq::codec::akao::Category::Note) {
+        out.push_back(PlayedNote{static_cast<int>(t), e.key, program});
+      }
+    }
+  }
+  return out;
+}
+
+double soundingCents(const AkaoBank& bank, std::size_t art, int key) {
+  const auto& a = bank.articulations[std::min(art, bank.articulations.size() - 1)];
+  const double rate = a.storedRateHz > 0 ? static_cast<double>(a.storedRateHz) : 44100.0;
+  return 100.0 * (key - a.unityKey) + a.fineTuneCents + 1200.0 * std::log2(44100.0 / rate);
+}
+
+struct Compare {
+  std::size_t notes = 0;
+  std::size_t keyMismatch = 0;
+  std::size_t sampleMismatch = 0;
+  // A RESIDENT slot (program 0..7) whose cartridge-library row differs from the snapshot's own DIR sample.
+  // FF5's 127/214 play slots 5/6, which every FF5 snapshot's directory names as 18-byte (two-block) resident
+  // samples at $48D8/$48EA, while the ROM route's recorded slot map names a 4500-byte library row. The .spc
+  // side is the hardware's sample, so this is a ROM-route note, not an .spc defect.
+  std::size_t residentSampleNotes = 0;
+  std::size_t pitchOff = 0;  // |delta| > 10 cents
+  double worstCents = 0.0;
+  double sumCents = 0.0;
+  std::string firstIssue;
+};
+
+Compare compareRoutes(const Sequence& romSeq, const AkaoBank& romBank, const Sequence& spcSeq,
+                      const AkaoBank& spcBank, bool residentIsNote = false) {
+  Compare c;
+  const auto a = playedNotes(romSeq);
+  const auto b = playedNotes(spcSeq);
+  // Pair per track, in order.
+  std::map<int, std::vector<PlayedNote>> byTrackA, byTrackB;
+  for (const auto& n : a) byTrackA[n.track].push_back(n);
+  for (const auto& n : b) byTrackB[n.track].push_back(n);
+  for (const auto& [track, notesA] : byTrackA) {
+    const auto& notesB = byTrackB[track];
+    const std::size_t count = std::min(notesA.size(), notesB.size());
+    for (std::size_t i = 0; i < count; ++i) {
+      const PlayedNote& x = notesA[i];
+      const PlayedNote& y = notesB[i];
+      if (x.program < 0 || y.program < 0) continue;
+      ++c.notes;
+      if (x.key != y.key) {
+        ++c.keyMismatch;
+        if (c.firstIssue.empty()) {
+          c.firstIssue = "track " + std::to_string(track) + " note " + std::to_string(i) + ": key rom " +
+                         std::to_string(x.key) + " spc " + std::to_string(y.key);
+        }
+        continue;
+      }
+      const std::size_t artA = romBank.articulationForProgram(x.program);
+      const std::size_t artB = spcBank.articulationForProgram(y.program);
+      const auto& ra = romBank.articulations[std::min(artA, romBank.articulations.size() - 1)];
+      const auto& rb = spcBank.articulations[std::min(artB, spcBank.articulations.size() - 1)];
+      // SAME SAMPLE = same BRR length and loop offset, allowing ONE 9-byte block: the cartridge builders
+      // count the payload without the END block the snapshot walk includes (FF5: 8055 vs 8064 bytes).
+      const auto near9 = [](std::uint32_t p, std::uint32_t q) { return (p > q ? p - q : q - p) <= 9u; };
+      if (!near9(ra.sourceBrrBytes, rb.sourceBrrBytes) || !near9(ra.sourceBrrLoop, rb.sourceBrrLoop)) {
+        if (residentIsNote && y.program >= 0 && y.program < 8) {
+          ++c.residentSampleNotes;
+          continue;
+        }
+        ++c.sampleMismatch;
+        if (c.firstIssue.empty()) {
+          char line[256];
+          std::snprintf(line, sizeof line,
+                        "track %d note %zu: SAMPLE rom prog %d brr %u/%u, spc prog %d brr %u/%u", track, i,
+                        x.program, ra.sourceBrrBytes, ra.sourceBrrLoop, y.program, rb.sourceBrrBytes,
+                        rb.sourceBrrLoop);
+          c.firstIssue = line;
+        }
+        continue;
+      }
+      const double d = soundingCents(spcBank, artB, y.key) - soundingCents(romBank, artA, x.key);
+      c.sumCents += d;
+      if (std::fabs(d) > std::fabs(c.worstCents)) c.worstCents = d;
+      if (std::fabs(d) > 10.0) {
+        ++c.pitchOff;
+        if (c.firstIssue.empty()) {
+          char line[320];
+          std::snprintf(line, sizeof line,
+                        "track %d note %zu key %d: PITCH spc-rom %+.1f c (rom unity %d fine %d rate %u; spc "
+                        "unity %d fine %d rate %u)",
+                        track, i, x.key, d, ra.unityKey, ra.fineTuneCents, ra.storedRateHz, rb.unityKey,
+                        rb.fineTuneCents, rb.storedRateHz);
+          c.firstIssue = line;
+        }
+      }
+    }
+  }
+  return c;
+}
+
+std::string lower(std::string s) {
+  for (auto& ch : s) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+  return s;
+}
+
+// "216 The Decisive Battle.spc" names ROM song "The Decisive Battle": the title is the stem after the
+// track number, compared WHOLE (a substring test paired "214 The Prelude of Empty Skies" with "The Prelude").
+bool fileIsSong(const fs::path& file, const std::string& title) {
+  const std::string stem = file.stem().string();
+  const std::size_t space = stem.find(' ');
+  return space != std::string::npos && lower(stem.substr(space + 1)) == lower(title);
+}
+
+void writeWav(const fs::path& path, const std::vector<std::int16_t>& pcm, std::uint32_t rate) {
+  std::ofstream out(path, std::ios::binary);
+  const std::uint32_t dataSize = static_cast<std::uint32_t>(pcm.size() * 2);
+  auto u32 = [&](std::uint32_t v) { out.write(reinterpret_cast<const char*>(&v), 4); };
+  auto u16 = [&](std::uint16_t v) { out.write(reinterpret_cast<const char*>(&v), 2); };
+  out.write("RIFF", 4);
+  u32(36 + dataSize);
+  out.write("WAVEfmt ", 8);
+  u32(16);
+  u16(1);
+  u16(2);
+  u32(rate);
+  u32(rate * 4);
+  u16(4);
+  u16(16);
+  out.write("data", 4);
+  u32(dataSize);
+  out.write(reinterpret_cast<const char*>(pcm.data()), static_cast<std::streamsize>(dataSize));
+}
+
+void renderSolo(const Sequence& seq, std::shared_ptr<const AkaoBank> bank, int track, const fs::path& out) {
+  akseq::play::PlayerOptions options;
+  options.sampleRate = 44100;
+  options.loop = true;
+  options.bank = std::move(bank);
+  options.snesAdditivePitchSlide = true;
+  options.snesPitchModulation = true;
+  akseq::play::Player player(seq, options);
+  player.setMutedTracks(~(std::uint64_t{1} << track));
+  std::vector<std::int16_t> pcm(44100 * 2 * 20);
+  player.render(pcm.data(), 44100 * 20);
+  writeWav(out, pcm, 44100);
+}
+
+// `wav ff4|ff5 <spc> <track> <outdir>`: the soloed track through BOTH routes, for the spcplay oracle A/B.
+int wavMode(const std::string& game, const fs::path& spcPath, int track, const fs::path& outDir) {
+  const auto bytes = readAll(spcPath);
+  const std::string stem = spcPath.stem().string();
+  if (game == "ff4") {
+    const auto rom = readAll(firstWithExtension(AKSEQ_FF4_DIR, ".sfc"));
+    auto spcBank = akseq::play::buildFf4SpcBankForImport(bytes, nullptr);
+    snes::SnesConvertOptions o{};
+    o.replaceSoundbank = true;
+    auto spcSeq = snes::decodeSpcToFf7(bytes, o);
+    if (!spcSeq.ok() || spcBank == nullptr) return 1;
+    renderSolo(spcSeq.value, spcBank, track, outDir / (stem + "_spc.wav"));
+    auto romBank = akseq::play::buildFf4BankForImport(rom, {}, nullptr);
+    const auto songs = snes::listSnesSongs(rom);
+    const auto spcNotes = playedNotes(spcSeq.value);
+    for (const auto& s : songs) {
+      auto romSeq = snes::decodeSnesSongToFf7(rom, s.index, o);
+      if (!romSeq.ok()) continue;
+      const auto n = playedNotes(romSeq.value);
+      if (n.size() != spcNotes.size()) continue;
+      bool same = true;
+      for (std::size_t i = 0; i < n.size() && same; ++i) same = n[i].key == spcNotes[i].key;
+      if (!same) continue;
+      renderSolo(romSeq.value, romBank, track, outDir / (stem + "_rom.wav"));
+      return 0;
+    }
+    return 2;
+  }
+  if (game == "sd2") {
+    // SD2 has one route for a lone snapshot: the V3 walk with the SD2 profile and the DIR slot bank.
+    auto bank = akseq::play::buildSnesSpcSlotBankForImport(bytes, nullptr);
+    snes::Ff5DecodeOptions decodeOpts;
+    decodeOpts.profile = snes::AkaoV3Profile::Sd2;
+    auto decoded = snes::decodeFf5SpcSong(bytes, decodeOpts);
+    if (!decoded.ok() || bank == nullptr) return 7;
+    snes::Ff5ConvertOptions opts{};
+    opts.useSampleIdsAsPrograms = true;
+    auto converted = snes::convertFf5SongToFf7(decoded.value, opts);
+    if (!converted.ok()) return 8;
+    renderSolo(converted.value, bank, track, outDir / (stem + "_spc.wav"));
+    return 0;
+  }
+  const auto rom = readAll(firstWithExtension(AKSEQ_FF5_DIR, ".sfc"));
+  for (const auto& song : snes::kFf5RomSongs) {
+    const std::string title(song.title);
+    if (!fileIsSong(spcPath, title)) continue;
+    auto synth = snes::buildFf5SpcFromRom(rom, song);
+    if (!synth.ok()) return 3;
+    for (int pass = 0; pass < 2; ++pass) {
+      const std::vector<std::uint8_t>& image = pass == 0 ? *synth : bytes;
+      const std::span<const std::uint8_t> romSpan =
+          pass == 0 ? std::span<const std::uint8_t>(rom) : std::span<const std::uint8_t>();
+      auto bank = akseq::play::akaoSnesBankForImport("ff5", romSpan, image, title.c_str(), nullptr);
+      if (bank == nullptr || bank->empty()) bank = akseq::play::buildSnesSpcSlotBankForImport(image, nullptr);
+      auto decoded = snes::decodeFf5SpcSong(image);
+      if (!decoded.ok() || bank == nullptr) return 4;
+      snes::Ff5ConvertOptions opts{};
+      opts.songSampleIds = decoded.value.sampleIds;
+      opts.useSampleIdsAsPrograms = true;
+      auto converted = snes::convertFf5SongToFf7(decoded.value, opts);
+      if (!converted.ok()) return 5;
+      renderSolo(converted.value, bank, track, outDir / (stem + (pass == 0 ? "_rom.wav" : "_spc.wav")));
+    }
+    return 0;
+  }
+  return 6;
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+  if (argc >= 6 && std::string(argv[1]) == "wav") {
+    return wavMode(argv[2], argv[3], std::atoi(argv[4]), argv[5]);
+  }
+  const bool verbose = argc > 1 && std::string(argv[1]) == "-v";
+  int failures = 0;
+
+  // ---- ROUTING CENSUS ---------------------------------------------------------------------------
+  for (const char* dir : {AKSEQ_FF4_DIR, AKSEQ_FF5_DIR}) {
+    const auto files = spcFiles(dir);
+    if (files.empty()) {
+      std::printf("SKIP route census: no snapshots in %s\n", dir);
+      continue;
+    }
+    const std::string want = std::string(dir).find("FF4") != std::string::npos ? "ff4" : "ff5";
+    std::map<std::string, int> counts;
+    for (const auto& f : files) {
+      const std::string r = routeFor(readAll(f));
+      ++counts[r];
+      if (r != want && verbose) std::printf("  route %s -> %s\n", f.filename().string().c_str(), r.c_str());
+    }
+    std::printf("route census %s (%zu files):", dir, files.size());
+    for (const auto& [k, v] : counts) std::printf(" %s=%d", k.c_str(), v);
+    std::printf("\n");
+    // NO SNAPSHOT OF THIS GAME MAY LAND IN ANOTHER FAMILY (a refusal is allowed: FF5SNES carries one
+    // deliberately bogus all-zero-pointer file), and the family's DEFAULT OUTPUT DRIVER is its own writer --
+    // the same `outputTargetForSource` call the Song List's row suggestion and `outputTargetForLoadedSong`
+    // make. The 2026-11-08 defect was the Song List skipping FF4 entirely and leaving the combo on ff7.
+    for (const auto& [k, v] : counts) {
+      if (k != want && k != "refused") {
+        std::printf("FAIL  %d snapshot(s) of %s route to '%s'\n", v, want.c_str(), k.c_str());
+        ++failures;
+      }
+    }
+    const akseq::driver::OutputDriver* target = akseq::driver::outputTargetForSource(want);
+    const std::string targetId = target != nullptr ? std::string(target->id()) : std::string("(none)");
+    std::printf("default output driver for %s: %s\n", want.c_str(), targetId.c_str());
+    if (targetId != want) ++failures;
+  }
+
+  // ---- FF4: SPC route vs ROM route ---------------------------------------------------------------
+  {
+    const fs::path romPath = firstWithExtension(AKSEQ_FF4_DIR, ".sfc");
+    const auto files = spcFiles(AKSEQ_FF4_DIR);
+    if (romPath.empty() || files.empty()) {
+      std::printf("SKIP ff4: no ROM or no snapshots\n");
+    } else {
+      const auto rom = readAll(romPath);
+      const auto songs = snes::listSnesSongs(rom);
+      std::string romDetail;
+      auto romBank = akseq::play::buildFf4BankForImport(rom, {}, &romDetail);
+      // ROM ROUTE: the conversion `openSnesSong` runs with Replace Soundbank on (the FF4 bank plays).
+      snes::SnesConvertOptions romOpts{};
+      romOpts.replaceSoundbank = true;
+      std::vector<Sequence> romSeqs(songs.size());
+      std::vector<bool> romOk(songs.size(), false);
+      for (std::size_t i = 0; i < songs.size(); ++i) {
+        auto s = snes::decodeSnesSongToFf7(rom, songs[i].index, romOpts);
+        if (s.ok()) {
+          romSeqs[i] = std::move(s.value);
+          romOk[i] = true;
+        }
+      }
+      std::printf("ff4 rom: %zu songs, bank %s\n", songs.size(),
+                  romBank ? std::to_string(romBank->articulationCount()).c_str() : romDetail.c_str());
+      std::size_t paired = 0, clean = 0;
+      for (const auto& f : files) {
+        const auto bytes = readAll(f);
+        if (routeFor(bytes) != "ff4") continue;
+        // "99 ..." FILES ARE SOUND-EFFECT CAPTURES (a one-note jingle, an empty song header), not songs of the
+        // soundtrack: listed for the record, never gated.
+        const bool effectDump = f.filename().string().rfind("99 ", 0) == 0;
+        std::string detail;
+        auto spcBank = akseq::play::buildFf4SpcBankForImport(bytes, &detail);
+        snes::SnesConvertOptions spcOpts{};
+        spcOpts.replaceSoundbank = spcBank != nullptr && !spcBank->empty();
+        spcOpts.songId = 1;
+        auto spcSeq = snes::decodeSpcToFf7(bytes, spcOpts);
+        if (!spcSeq.ok() || spcBank == nullptr || spcBank->empty()) {
+          std::printf("  ff4 %s: spc route failed%s\n", f.filename().string().c_str(),
+                      effectDump ? " (effect capture, not gated)" : "");
+          if (!effectDump) ++failures;
+          continue;
+        }
+        // The ROM twin: the ROM song whose per-track keys match this snapshot's exactly.
+        const auto spcNotes = playedNotes(spcSeq.value);
+        int best = -1;
+        for (std::size_t i = 0; i < songs.size(); ++i) {
+          if (!romOk[i]) continue;
+          const auto romNotes = playedNotes(romSeqs[i]);
+          if (romNotes.size() != spcNotes.size() || romNotes.empty()) continue;
+          bool same = true;
+          for (std::size_t n = 0; n < romNotes.size() && same; ++n) {
+            same = romNotes[n].key == spcNotes[n].key && romNotes[n].track == spcNotes[n].track;
+          }
+          if (same) {
+            best = static_cast<int>(i);
+            break;
+          }
+        }
+        if (best < 0) {
+          if (verbose) std::printf("  ff4 %s: no exact ROM twin\n", f.filename().string().c_str());
+          continue;
+        }
+        const Compare c = compareRoutes(romSeqs[static_cast<std::size_t>(best)], *romBank, spcSeq.value,
+                                        *spcBank);
+        const bool ok = c.sampleMismatch == 0 && c.pitchOff == 0 && c.keyMismatch == 0;
+        if (!effectDump) {
+          ++paired;
+          if (ok) ++clean;
+        }
+        if (!ok || verbose) {
+          std::printf("  ff4 %-40s rom#%-3d notes %zu  sample!= %zu  pitch>10c %zu  worst %+.1f c  %s%s\n",
+                      f.filename().string().c_str(), songs[static_cast<std::size_t>(best)].index, c.notes,
+                      c.sampleMismatch, c.pitchOff, c.worstCents, c.firstIssue.c_str(),
+                      effectDump ? "  (effect capture, not gated)" : "");
+        }
+      }
+      std::printf("ff4 spc-vs-rom: %zu paired, %zu clean\n", paired, clean);
+      if (clean != paired) ++failures;
+    }
+  }
+
+  // ---- FF5: SPC route vs ROM route ---------------------------------------------------------------
+  {
+    const fs::path romPath = firstWithExtension(AKSEQ_FF5_DIR, ".sfc");
+    const auto files = spcFiles(AKSEQ_FF5_DIR);
+    if (romPath.empty() || files.empty()) {
+      std::printf("SKIP ff5: no ROM or no snapshots\n");
+    } else {
+      const auto rom = readAll(romPath);
+      std::size_t paired = 0, clean = 0;
+      for (std::size_t i = 0; i < snes::kFf5RomSongs.size(); ++i) {
+        const auto& song = snes::kFf5RomSongs[i];
+        const std::string title(song.title);
+        fs::path spcPath;
+        for (const auto& f : files) {
+          if (fileIsSong(f, title)) {
+            spcPath = f;
+            break;
+          }
+        }
+        if (spcPath.empty()) continue;
+        const auto spcBytes = readAll(spcPath);
+        auto synth = snes::buildFf5SpcFromRom(rom, song);
+        if (!synth.ok()) continue;
+        // BOTH ROUTES, exactly as `openSpcBytes` runs them: per-game bank first (needs the cartridge),
+        // then the snapshot's slot bank; convert with sample ids as programs since the bank was replaced.
+        auto run = [&](const std::vector<std::uint8_t>& image, std::span<const std::uint8_t> romSpan,
+                       std::shared_ptr<const AkaoBank>& bank, Sequence& seq, std::string& detail) -> bool {
+          bank = akseq::play::akaoSnesBankForImport("ff5", romSpan, image, title.c_str(), &detail);
+          if (bank == nullptr || bank->empty()) {
+            bank = akseq::play::buildSnesSpcSlotBankForImport(image, &detail);
+          }
+          if (bank == nullptr || bank->empty()) return false;
+          auto decoded = snes::decodeFf5SpcSong(image);
+          if (!decoded.ok()) return false;
+          snes::Ff5ConvertOptions opts{};
+          opts.songSampleIds = decoded.value.sampleIds;
+          opts.convertSwellsToExpressionFade = true;
+          opts.useSampleIdsAsPrograms = true;
+          auto converted = snes::convertFf5SongToFf7(decoded.value, opts);
+          if (!converted.ok()) return false;
+          seq = std::move(converted.value);
+          return true;
+        };
+        std::shared_ptr<const AkaoBank> romBank, spcBank;
+        Sequence romSeq, spcSeq;
+        std::string romDetail, spcDetail;
+        if (!run(*synth, rom, romBank, romSeq, romDetail) || !run(spcBytes, {}, spcBank, spcSeq, spcDetail)) {
+          std::printf("  ff5 %s: a route failed (rom: %s | spc: %s)\n", spcPath.filename().string().c_str(),
+                      romDetail.c_str(), spcDetail.c_str());
+          ++failures;
+          continue;
+        }
+        ++paired;
+        const Compare c = compareRoutes(romSeq, *romBank, spcSeq, *spcBank, /*residentIsNote=*/true);
+        const bool ok = c.sampleMismatch == 0 && c.pitchOff == 0 && c.keyMismatch == 0;
+        if (ok) ++clean;
+        if (!ok || verbose || c.residentSampleNotes > 0) {
+          std::printf("  ff5 %-40s notes %zu  key!= %zu  sample!= %zu (resident-slot notes %zu)  pitch>10c %zu  "
+                      "mean %+.1f worst %+.1f c  %s\n",
+                      spcPath.filename().string().c_str(), c.notes, c.keyMismatch, c.sampleMismatch,
+                      c.residentSampleNotes, c.pitchOff,
+                      c.notes ? c.sumCents / static_cast<double>(c.notes) : 0.0, c.worstCents,
+                      c.firstIssue.c_str());
+        }
+      }
+      std::printf("ff5 spc-vs-rom: %zu paired, %zu clean\n", paired, clean);
+      if (clean != paired) ++failures;
+    }
+  }
+
+  std::printf("%s\n", failures == 0 ? "PASS" : "FAIL");
+  return failures == 0 ? 0 : 1;
+}

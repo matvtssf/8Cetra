@@ -1805,6 +1805,14 @@ target_compile_options(ff4_oracle_compare PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /perm
 target_compile_definitions(ff4_oracle_compare PRIVATE "AKSEQ_FF4_DIR=\"${CMAKE_SOURCE_DIR}/FF4SNES\"")
 add_test(NAME ff4_oracle_compare COMMAND ff4_oracle_compare)
 
+# FF4/FF5 INDIVIDUAL .spc vs ROM ROUTE: note-for-note sample identity and sounding pitch (2026-11-08).
+add_executable(snes_spc_route_audit snes_spc_route_audit.cpp)
+target_link_libraries(snes_spc_route_audit PRIVATE akseq_core)
+target_compile_options(snes_spc_route_audit PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
+target_compile_definitions(snes_spc_route_audit PRIVATE
+  "AKSEQ_FF4_DIR=\"${CMAKE_SOURCE_DIR}/FF4SNES\"" "AKSEQ_FF5_DIR=\"${CMAKE_SOURCE_DIR}/FF5SNES\"")
+add_test(NAME gate_snes_spc_route_audit COMMAND snes_spc_route_audit)
+
 # THE SOUND-EFFECT ORACLE GATES: effect 02's duration and fade-in and effect 36's bend, against the
 # numbers measured from the user's spcplay fixtures (the comment at the top of the file has them and
 # the render lead-in convention). Fails on the pre-fix build: 158 BPM plays effect 02 in 1.80 s, the
