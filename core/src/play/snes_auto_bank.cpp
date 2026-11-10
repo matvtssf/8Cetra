@@ -1865,15 +1865,13 @@ std::shared_ptr<const AkaoBank> buildSnesSpcSlotBankForImport(std::span<const st
     std::string noiseDetail;
     const std::size_t noiseRow = r;
     {
-      const bool ctOrRdImage = probe.isFf6;
-      if (!ctOrRdImage && replaceStreamedRowWithReferenceLoop(bank, noiseRow, &noiseDetail)) {
-        ++streamedNoiseRows;
-        streamedNote += "; the resident streamed-noise instrument (payload-joined slot 4): " + noiseDetail;
-        continue;
-      }
-      if (ctOrRdImage) {
-        streamedNote += "; the resident noise row keeps the driver's own seed (CT/RD byte parity)";
-      }
+      // THE DRIVER'S OWN SEED (2026-11-11). The long-reference-loop replacement was measured against
+      // spcplay's own channel-3 solo and made the voice DULLER than the cartridge (flatness 0.588 vs
+      // 0.752, 2-8 kHz 10 dB down): `noise2.wav` is itself nearly tonal (flatness 0.007), so looping it
+      // cannot reproduce a broadband channel. The seed is played instead, and the solver oversamples short
+      // sources (see loop_alignment.cpp) so the 4-bit encode stops flattening it. CT/RD keep their own path.
+      (void)noiseRow;
+      (void)noiseDetail;
     }
     StreamedNoiseRequest request;
     request.row = art;

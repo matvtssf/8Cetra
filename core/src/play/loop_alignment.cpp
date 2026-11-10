@@ -24,6 +24,16 @@ namespace {
 //
 // Among the in-band divisors the rate CLOSEST TO THE SOURCE RATE wins (log distance): it is the least
 // resampling and, measured on these geometries, also the smaller sample.
+//
+// EXCEPT FOR A VERY SHORT SOURCE, WHERE OVERSAMPLING IS THE ONLY WAY TO KEEP THE WAVEFORM (2026-11-11).
+// MEASURED on FF5's resident noise seed (Musica Machina, DIR slot 4: 5 BRR blocks, 80 samples at 32 kHz,
+// loop from sample 48): at 56,000 Hz -- the "closest to source" choice -- the 4-bit encoder has to represent
+// swings of +/-30,000 inside a 28-sample block and picks a 4,096-unit step, so the stored row is a blocky
+// copy (correlation 0.877 with the cartridge's own decoded bytes) and the voice is heard as a garbled tone
+// against spcplay's channel 3 (2-8 kHz 10 dB down, flatness 0.588 vs 0.752). The same seed stored at
+// 112,000 Hz -- divisor 8, legal for this geometry and only 2x the bytes on an 80-sample row -- gives the
+// encoder four blocks per source period and reproduces the detail. So a source shorter than
+// kShortSourceSamples prefers the HIGHEST legal in-band rate instead of the closest.
 [[nodiscard]] bool routePlan(std::size_t start, std::size_t total, double sourceRate, double minRate,
                              double maxRate, double* outRate, std::size_t* outDivisor) noexcept {
   const std::size_t g = std::gcd(start, total);
@@ -38,7 +48,11 @@ namespace {
     if (rate < minRate || rate > maxRate) return;
     const double distance =
         sourceRate > 0.0 ? std::fabs(std::log2(rate / sourceRate)) : std::fabs(std::log2(rate));
-    if (!found || distance < bestDistance) {
+    // A SHORT SOURCE WANTS THE FINEST BLOCK RESOLUTION, i.e. the LARGEST legal rate (see the note above).
+    constexpr std::size_t kShortSourceSamples = 512;
+    const bool preferFinest = total < kShortSourceSamples;
+    const bool better = preferFinest ? (!found || rate > bestRate) : (!found || distance < bestDistance);
+    if (better) {
       found = true;
       bestRate = rate;
       bestDivisor = divisor;
