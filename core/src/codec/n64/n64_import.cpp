@@ -730,19 +730,28 @@ PendingTrack mapLayerTrack(const std::vector<Event>& channelControls, const MmlL
       } else if (bake != nullptr && bake->active()) {
         ++stats.unresolvedProgramNotes;
       }
+      // PERCUSSION PLAYS AT THE SAMPLE'S NATURAL PITCH (oracle finding 2026-11-10). The engine selects the
+      // drum record with finalPitch but plays it through the record's own tuning: measured across 239 onsets
+      // in the USF oracle the playback/storage ratio is 1.000 for drum indices 15/17/33. The model carries
+      // the selected program in `lastProgram` (the 0xA1 bake above), so a percussion-program note's model
+      // key is the source engine's pitch unity 39 - NOT the drum index. Emitting the index (the previous
+      // behaviour) transposed each drum by (index - 39) semitones: measured -24/-22/-6/+11/+12/+21 for
+      // indices 15/17/33/50/51/60, the "drums all sound wrong" half of the user's report.
+      const int modelKey =
+          lastProgram >= static_cast<int>(akseq::play::AkaoBank::kPercussionProgramBase) ? 39 : key;
       if (command.velocity >= 0) {
         ++stats.velocityBakedNotes;
         if (options.bakeVelocity) emitExpression(command.tick, bakedExpression(command.velocity));
       }
       const GatePlan plan = planGate(std::max(1, command.gateTicks));
       if (plan.shortFall) ++stats.shortGates;
-      const int pitchClass = ((key % 12) + 12) % 12;
+      const int pitchClass = ((modelKey % 12) + 12) % 12;
       Event note;
       note.tick = command.tick;
       note.opcode = static_cast<std::uint8_t>(pitchClass * 11 + clampInt(plan.noteIndex, 0, 10));
       note.category = Category::Note;
       note.mnemonic = "Note";
-      note.key = key;
+      note.key = modelKey;
       note.duration = std::max(plan.noteTicks, 1);
       note.deltaTime = std::max(plan.noteTicks, 1);
       note.operandBytes = 0;
@@ -756,7 +765,7 @@ PendingTrack mapLayerTrack(const std::vector<Event>& channelControls, const MmlL
         tie.opcode = static_cast<std::uint8_t>(0x84 + clampInt(tieIndex, 0, 10));
         tie.category = Category::Tie;
         tie.mnemonic = "Tie";
-        tie.key = key;
+        tie.key = modelKey;
         tie.duration = ladderValue(tieIndex);
         tie.deltaTime = tie.duration;
         track.events.push_back(tie);

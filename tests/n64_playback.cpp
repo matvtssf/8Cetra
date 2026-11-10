@@ -750,15 +750,15 @@ void runN64ReverbSection() {
 // The N64 reverb does NOT move these pins: this gate renders with the default PSX preset unit
 // (PlayerOptions::useN64Reverb false), which is the byte-identical pre-reverb behaviour, and the reverb
 // wiring has its own fixture-free section [6].
-constexpr std::uint64_t kUsRomSequence1Checksum = 0x0D215236DED3D5A7ull;  // blob 1, 2.0 s @ 44100
-constexpr std::uint64_t kUsRomSequence2Checksum = 0x873872F32C5A7E55ull;  // blob 2, 2.0 s @ 44100
+constexpr std::uint64_t kUsRomSequence1Checksum = 0x335CF57CCCDDB20Eull;  // blob 1, 2.0 s @ 44100
+constexpr std::uint64_t kUsRomSequence2Checksum = 0x905A144F1B664BE1ull;  // blob 2, 2.0 s @ 44100
 
 // The OoT extracted census set's first MUSIC member (blob 3; blobs 0..2 are the `.prg` engine programs).
 // Pinned only when the Zelda64 bank BUILDS in this build; 0 means the bank still degrades there and the
 // section pins the named degraded reason instead. Re-pinned 2026-11-10 (Lead) after the 0xA1 bake: the
 // Zelda64 transcode resolves 17 articulations / 17 samples (440,752 PSX bytes), render peak 7043
 // (-13.35 dBFS), RMS -26.51 dBFS, 96 notes triggered.
-constexpr std::uint64_t kOotMusicChecksum = 0x530094930EE6B94Dull;  // blob 3 'seq_3.aseq', 2.0 s @ 44100
+constexpr std::uint64_t kOotMusicChecksum = 0xBE2888BDF18C3FF2ull;  // blob 3 'seq_3.aseq', 2.0 s @ 44100
 
 struct SongRender {
   RenderStats stats;

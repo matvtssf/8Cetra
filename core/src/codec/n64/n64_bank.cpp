@@ -1257,11 +1257,26 @@ constexpr int kMaxLoopSnapCents = 100;
     const play::ExactLoopPlan plan =
         play::planExactLoop(pcm.size(), loopStart, period, sourceRate, targetRate * 0.70,
                             targetRate * 1.40, static_cast<std::size_t>(std::max(options.maxLoopCopies, 1)));
-    if (!plan.solved) {
-      exactFailure = "a " + std::to_string(body) + "-sample loop body at " + std::to_string(loopStart) +
-                     " cannot be placed on the PSX 28-sample grid inside the rate band " +
-                     std::to_string(static_cast<std::uint32_t>(targetRate * 0.70)) + ".." +
-                     std::to_string(static_cast<std::uint32_t>(targetRate * 1.40)) + " Hz";
+    // ROUTE B'S RATE LAW IS A 32000 Hz LAW (oracle finding 2026-11-10): the solver's exact-grid route uses
+    // `rate = 896000 / divisor` (896000 = 32000 * 28) with an output length derived from that rate. For a
+    // source recorded at another rate it hands back a plan whose resampled material the encoder then
+    // truncates - measured on the real Title Theme: stored 28000 Hz for a 26908.7 Hz source, +300 cents of
+    // loop residual and the loop cut at the wrong musical position. An exact-grid plan is therefore accepted
+    // only for a 32000 Hz source; every other rate takes the block-grid snap / one-shot fallback instead.
+    const bool exactRateLawApplies = std::abs(sourceRate - 32000.0) < 0.5;
+    if (plan.solved && !exactRateLawApplies) {
+      exactFailure = "the exact-grid rate law is calibrated for a 32000 Hz source (this row's source rate is " +
+                     std::to_string(static_cast<std::int64_t>(std::lround(sourceRate))) +
+                     " Hz); the block-grid snap at the native rate is used instead";
+    }
+    if (!plan.solved || !exactRateLawApplies) {
+      if (exactFailure.empty()) {
+        exactFailure = "a " + std::to_string(body) + "-sample loop body at " +
+                       std::to_string(loopStart) +
+                       " cannot be placed on the PSX 28-sample grid inside the rate band " +
+                       std::to_string(static_cast<std::uint32_t>(targetRate * 0.70)) + ".." +
+                       std::to_string(static_cast<std::uint32_t>(targetRate * 1.40)) + " Hz";
+      }
     } else {
       std::vector<std::int16_t> extended(pcm.begin(), pcm.end());
       for (std::size_t copy = 0; copy < plan.copies; ++copy) {
@@ -1352,7 +1367,7 @@ constexpr int kMaxLoopSnapCents = 100;
           snapped.loopFallbackNote =
               "exact grid refused (" + exactFailure + "); snapped the loop start to the 28-sample block grid at " +
               std::to_string(static_cast<std::int64_t>(targetRate)) + " Hz (loop residual " +
-              std::to_string(snapped.loopResidualCents) + " cents, folded into fineTuneCents)";
+              std::to_string(snapped.loopResidualCents) + " cents, a loop-length metric not folded into pitch)";
           snapped.ok = true;
           finalInput = input;
           row = std::move(snapped);
@@ -1397,8 +1412,16 @@ constexpr int kMaxLoopSnapCents = 100;
   row.ok = true;
   row.unityKeyFull = unityKeyFullForRate(static_cast<double>(row.rateHz), sourceRate, referenceKey);
   row.unityKey = static_cast<int>(std::lround(row.unityKeyFull));
-  row.fineTuneCents = static_cast<int>(std::lround((row.unityKeyFull - row.unityKey) * 100.0)) +
-                      (row.looped ? -row.loopResidualCents : 0);
+  // THE FINE-TUNE SIGN IS THE PLAYER'S, NOT THE SPLIT'S (oracle-verified 2026-11-10). The Player computes
+  // `semitones = key - unityKey + fine/100`, so to make the effective unity `unityKeyFull` the correction is
+  // `fine = (unityKey - unityKeyFull) * 100` - the OPPOSITE sign of the rounding residual. The builder used
+  // `unityKeyFull - unityKey`, which put every sampled row 89.7 cents sharp (median measured against the
+  // oracle's per-voice RESAMPLE register; 8/58 notes were exact only because their unity was an integer).
+  // The loop-snap residual is a LOOP-LENGTH metric, not a pitch correction: the oracle shows no loop
+  // compensation (folded rows were off by exactly their residual, -26.5 / -6.6 cents measured), so it stays
+  // in `loopResidualCents` and the report but is no longer added here.
+  row.fineTuneCents = static_cast<int>(
+      std::lround((static_cast<double>(row.unityKey) - row.unityKeyFull) * 100.0));
   // The round trip is measured against the encoder's OWN input padded exactly as the encoder padded it.
   std::vector<std::int16_t> padded(finalInput.begin(), finalInput.end());
   padded.resize(row.blocks.size() / 16u * 28u, 0);
@@ -2058,7 +2081,8 @@ Result<N64BankBuild> buildN64Bank(const SoundfontSet& soundfonts, std::span<cons
   int saturated = 0;
   int held = 0;
   double worstSnr = 1e9;
-  int worstLoopCents = 0;
+  int worstFineTuneCents = 0;
+  int worstLoopResidualCents = 0;
   std::uint32_t sourceBytesTotal = 0;
   for (const N64TranscodedSample& sample : build.samples) {
     if (sample.modelProgram < 0) continue;
@@ -2066,12 +2090,12 @@ Result<N64BankBuild> buildN64Bank(const SoundfontSet& soundfonts, std::span<cons
     ++sampleKinds[kind];
     sourceBytesTotal += sample.sourceBytes;
     worstSnr = std::min(worstSnr, sample.snrDb);
-    worstLoopCents = std::max(worstLoopCents, std::abs(sample.fineTuneCents));
+    worstFineTuneCents = std::max(worstFineTuneCents, std::abs(sample.fineTuneCents));
   }
   for (const ArtRow& row : articulationRows) {
     if (row.envelope.saturated) ++saturated;
     if (row.envelope.held) ++held;
-    worstLoopCents = std::max(worstLoopCents, std::abs(row.loopResidualCents));
+    worstLoopResidualCents = std::max(worstLoopResidualCents, std::abs(row.loopResidualCents));
   }
   for (const auto& [key, slot] : slots) {
     if (!slot.ok || !slot.encoded.ok || !slot.encoded.looped) continue;
@@ -2091,7 +2115,7 @@ Result<N64BankBuild> buildN64Bank(const SoundfontSet& soundfonts, std::span<cons
   build.encodedSampleBytes = static_cast<std::uint32_t>(build.bank.samples.size());
   build.worstSnrCappedAt100 = !build.samples.empty() && worstSnr > 100.0;
   build.worstSnrDb = build.samples.empty() || build.worstSnrCappedAt100 ? 0.0 : worstSnr;
-  build.worstLoopCents = worstLoopCents;
+  build.worstLoopCents = std::max(worstFineTuneCents, worstLoopResidualCents);
   build.envelopeRows = static_cast<int>(articulationRows.size());
   build.envelopeSaturated = saturated;
   build.envelopeHeld = held;
@@ -2129,7 +2153,7 @@ Result<N64BankBuild> buildN64Bank(const SoundfontSet& soundfonts, std::span<cons
         "loop fallback: " + std::to_string(build.loopFitSamples) +
         " looped row(s) the exact 28-sample grid could not place were snapped to the block grid at their "
         "source rate (worst loop residual " + std::to_string(build.worstLoopSnapCents) +
-        " cents, folded into fineTuneCents; docs/167 §167.5.5)");
+        " cents, a loop-length metric, not folded into pitch; docs/167 §167.5.5)");
   }
   {
     std::map<std::string, int> loopDropReasons;
@@ -2141,11 +2165,12 @@ Result<N64BankBuild> buildN64Bank(const SoundfontSet& soundfonts, std::span<cons
       build.diagnostics.push_back("loop dropped: " + std::to_string(count) + " row(s): " + reason);
     }
   }
-  build.diagnostics.push_back("encoder: worst SNR " +
-                              n64SnrReportText(build.worstSnrDb, !build.samples.empty(),
-                                               build.worstSnrCappedAt100) +
-                              "; worst tuning residual " + std::to_string(build.worstLoopCents) +
-                              " cents (folded into fineTuneCents)");
+  build.diagnostics.push_back(
+      "encoder: worst SNR " +
+      n64SnrReportText(build.worstSnrDb, !build.samples.empty(), build.worstSnrCappedAt100) +
+      "; worst tuning residual " + std::to_string(worstFineTuneCents) +
+      " cents (folded into fineTuneCents); worst loop residual " +
+      std::to_string(worstLoopResidualCents) + " cents (reported only, not folded into pitch)");
   build.diagnostics.push_back("envelopes: " + std::to_string(build.envelopeRows) +
                               " row(s) converted by measured time (" + std::to_string(build.envelopeHeld) +
                               " hang-sustain, " + std::to_string(build.envelopeSaturated) + " saturated)");
@@ -3612,18 +3637,19 @@ Result<N64BankBuild> buildZelda64Bank(const SoundfontSet& set, std::span<const N
   int decayRows = 0;
   std::uint32_t sourceBytesTotal = 0;
   double worstSnr = 1e9;
-  int worstLoopCents = 0;
+  int worstFineTuneCents = 0;
+  int worstLoopResidualCents = 0;
   for (const N64TranscodedSample& sample : build.samples) {
     if (sample.modelProgram < 0) continue;
     ++sampleKinds[std::clamp(sample.sourceKind, 0, 4)];
     sourceBytesTotal += sample.sourceBytes;
     worstSnr = std::min(worstSnr, sample.snrDb);
-    worstLoopCents = std::max(worstLoopCents, std::abs(sample.fineTuneCents));
+    worstFineTuneCents = std::max(worstFineTuneCents, std::abs(sample.fineTuneCents));
   }
   for (const ArtRow& row : articulationRows) {
     if (row.envelope.saturated) ++saturated;
     if (row.envelope.held) ++held;
-    worstLoopCents = std::max(worstLoopCents, std::abs(row.loopResidualCents));
+    worstLoopResidualCents = std::max(worstLoopResidualCents, std::abs(row.loopResidualCents));
   }
   for (const auto& [index, count] : decayIndexRowCount) {
     (void)count;
@@ -3649,7 +3675,7 @@ Result<N64BankBuild> buildZelda64Bank(const SoundfontSet& set, std::span<const N
   build.encodedSampleBytes = static_cast<std::uint32_t>(build.bank.samples.size());
   build.worstSnrCappedAt100 = !build.samples.empty() && worstSnr > 100.0;
   build.worstSnrDb = build.samples.empty() || build.worstSnrCappedAt100 ? 0.0 : worstSnr;
-  build.worstLoopCents = worstLoopCents;
+  build.worstLoopCents = std::max(worstFineTuneCents, worstLoopResidualCents);
   build.envelopeRows = static_cast<int>(articulationRows.size());
   build.envelopeSaturated = saturated;
   build.envelopeHeld = held;
@@ -3691,7 +3717,7 @@ Result<N64BankBuild> buildZelda64Bank(const SoundfontSet& set, std::span<const N
         "loop fallback: " + std::to_string(build.loopFitSamples) +
         " looped row(s) the exact 28-sample grid could not place were snapped to the block grid at their "
         "source rate (worst loop residual " + std::to_string(build.worstLoopSnapCents) +
-        " cents, folded into fineTuneCents; docs/167 §167.5.5)");
+        " cents, a loop-length metric, not folded into pitch; docs/167 §167.5.5)");
   }
   {
     std::map<std::string, int> loopDropReasons;
@@ -3703,11 +3729,12 @@ Result<N64BankBuild> buildZelda64Bank(const SoundfontSet& set, std::span<const N
       build.diagnostics.push_back("loop dropped: " + std::to_string(count) + " row(s): " + reason);
     }
   }
-  build.diagnostics.push_back("encoder: worst SNR " +
-                              n64SnrReportText(build.worstSnrDb, !build.samples.empty(),
-                                               build.worstSnrCappedAt100) +
-                              "; worst loop/tuning residual " + std::to_string(build.worstLoopCents) +
-                              " cents (folded into fineTuneCents)");
+  build.diagnostics.push_back(
+      "encoder: worst SNR " +
+      n64SnrReportText(build.worstSnrDb, !build.samples.empty(), build.worstSnrCappedAt100) +
+      "; worst tuning residual " + std::to_string(worstFineTuneCents) +
+      " cents (folded into fineTuneCents); worst loop residual " +
+      std::to_string(worstLoopResidualCents) + " cents (reported only, not folded into pitch)");
   build.diagnostics.push_back("envelopes: " + std::to_string(build.envelopeRows) +
                               " row(s) converted by measured time (" + std::to_string(build.envelopeHeld) +
                               " hang-sustain, " + std::to_string(build.envelopeSaturated) + " saturated); " +

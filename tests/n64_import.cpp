@@ -1887,7 +1887,8 @@ std::vector<std::string> sm64FullSetReport() {
       "bank: bank model: sm64 .ctl/.tbl (1 bank(s), 1 used by the song)",
       "bank: uses: 1 of 1 resolved (banks 1); kinds sample 0, key-split 1, drum 0, synthetic-wave 0",
       "bank: samples: 1 distinct payload(s), 1 looped; 18 source bytes -> 16 encoded bytes",
-      "bank: encoder: worst SNR 18.563260 dB; worst tuning residual 14 cents (folded into fineTuneCents)",
+      "bank: encoder: worst SNR 18.563260 dB; worst tuning residual 14 cents (folded into "
+      "fineTuneCents); worst loop residual 0 cents (reported only, not folded into pitch)",
       "bank: envelopes: 1 row(s) converted by measured time (1 hang-sustain, 1 saturated)",
       "bank: tuning: statement of convention \u2014 the source's absolute pitch unity is unit 39; the "
       "model keeps the source's own key, and each row's unity key folds its STORAGE rate against the "
@@ -2116,8 +2117,8 @@ std::vector<std::string> zeldaBuiltReport() {
       "bank: font list: sequence 0 [0] reverse operand law (docs/166 \u00a77.4)",
       "bank: uses: 1 of 1 resolved; kinds sample 0, key-split 1, drum 0, font-SFX 0, synthetic-wave 0",
       "bank: samples: 1 distinct payload(s), 1 looped; 18 source bytes -> 16 encoded bytes",
-      "bank: encoder: worst SNR 100.000000 dB; worst loop/tuning residual 14 cents (folded into "
-      "fineTuneCents)",
+      "bank: encoder: worst SNR 100.000000 dB; worst tuning residual 14 cents (folded into "
+      "fineTuneCents); worst loop residual 0 cents (reported only, not folded into pitch)",
       "bank: envelopes: 1 row(s) converted by measured time (1 hang-sustain, 0 saturated); segment times use "
       "the 240 Hz envelope-delay unit derived in n64_bank.cpp",
       "bank: release: 1 distinct adsrDecayIndex row(s) [? docs/166 does not state the rate table; applied the "

@@ -13530,7 +13530,14 @@ void MainWindow::previewPlaySong(int row) {
       imported.report = std::move(decoded.value.stats.diagnostics);
     } else {
       if (n64Index >= static_cast<int>(n64Songs_.size())) return;
-      auto result = akseq::ui::importN64SetSong(n64Set_, n64Index,
+      // THE ROW'S SEQUENCE INDEX, NOT THE ROW NUMBER (user report 2026-11-10: "I'm listening to Item Catch
+      // and Small Item Catch jingles and they're pieces of the Hyrule Field"). A USF catalogue lists the
+      // rip's tracks in its own order, so row N and the set's Sequence-blob index diverge (measured: row 6
+      // is "08 Item Catch" -> sequence 34). The OPEN path already imports
+      // `N64SongEntry::sequenceIndex`; the preview passed the row, so a single click auditioned an
+      // unrelated sequence of the same set (row 6 landed on a Hyrule Field segment).
+      const int sequenceIndex = n64Songs_[static_cast<std::size_t>(n64Index)].sequenceIndex;
+      auto result = akseq::ui::importN64SetSong(n64Set_, sequenceIndex,
                                                 akseq::ui::pathUtf8(n64SourcePath_));
       if (!result.ok()) {
         songListPane_->setPreviewStatus(false, uiText("songlist.preview.status.error"));

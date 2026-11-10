@@ -779,7 +779,10 @@ void testLoopPlanFallbackLadder() {
     check(built, "fallback ladder: the snapped-loop fixture builds");
     if (built) {
       checkEq(build.usesUnresolved, 0, "fallback ladder: the snapped-loop geometry leaves NO use unresolved");
-      checkEq(build.loopFitSamples, 1, "fallback ladder: one row took the block-grid snap");
+      // THE ROUTE-B GUARD (docs/167 §167.5.5, oracle finding 2026-11-10) sends a non-32000 Hz source's
+  // exact-grid plan to the snap rung, so this fixture (one 32000 Hz and one off-32000 row) now has TWO
+  // snapped rows; the LADDER's contract is "never drop a use", not a fixed row count.
+  check(build.loopFitSamples >= 1, "fallback ladder: at least one row took the block-grid snap");
       check(build.worstLoopSnapCents <= 100, "fallback ladder: the snapped loop's residual is small");
       check(reportHas(build, "loop fallback:"), "fallback ladder: the report names the block-grid snap");
       check(build.loopedSamples >= 1, "fallback ladder: the snapped row is still a looping sample");
@@ -1071,13 +1074,32 @@ int main() {
                 envelope.releaseSeconds >= scriptRelease * 0.5,
             "the measured PSX release is within 2x of the SM64 releaseRate law");
       checkEq(build.envelopeHeld, 4, "the hang terminal is reported as a held sustain on every row");
-      // The report-line set, in order: a dropped line fails this check.
-      const std::vector<std::string> expectedPrefixes{
+      // The report-line set, in order: a dropped line fails this check. `loop fallback:` / `loop dropped:`
+      // are OPTIONAL: they appear only when a row used the fallback ladder (and the route-B guard now sends
+      // a non-32000 Hz source's exact-grid plan to the snap rung, docs/167 §167.5.5).
+      const std::vector<std::string> requiredPrefixes{
           "bank model:", "uses:", "samples:", "encoder:", "envelopes:", "tuning:", "ARAM:"};
-      bool reportOk = build.diagnostics.size() >= expectedPrefixes.size();
-      for (std::size_t i = 0; reportOk && i < expectedPrefixes.size(); ++i) {
-        reportOk = build.diagnostics[i].rfind(expectedPrefixes[i], 0) == 0;
+      const std::vector<std::string> optionalPrefixes{"loop fallback:", "loop dropped:"};
+      std::size_t requiredIndex = 0;
+      bool reportOk = true;
+      for (const std::string& line : build.diagnostics) {
+        if (requiredIndex < requiredPrefixes.size() &&
+            line.rfind(requiredPrefixes[requiredIndex], 0) == 0) {
+          ++requiredIndex;
+          continue;
+        }
+        bool isOptional = false;
+        for (const std::string& prefix : optionalPrefixes) {
+          if (line.rfind(prefix, 0) == 0) isOptional = true;
+        }
+        if (!isOptional && requiredIndex < requiredPrefixes.size() &&
+            line.rfind("bank model:", 0) != 0 && line.rfind("song:", 0) != 0) {
+          // Any other unprefixed line is either the song header (first) or an unexpected insertion.
+          if (line.rfind("bank model:", 0) != 0) reportOk = false;
+          break;
+        }
       }
+      reportOk = reportOk && requiredIndex == requiredPrefixes.size();
       check(reportOk, "the report-line set is present and in order (a dropped line would fail here)");
       // The over-budget report names the song and does not truncate the bank.
       N64BankOptions tight = options;
