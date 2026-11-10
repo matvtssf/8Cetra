@@ -211,6 +211,7 @@
 #include "akseq/play/akao_bank.h"
 
 #include <cstdint>
+#include <map>
 #include <span>
 #include <string>
 #include <vector>
@@ -330,6 +331,10 @@ struct N64ImportStats {
   int unmappedEvents = 0;        // every remaining class, named in one sorted "not carried" line
   int suppressedNotes = 0;       // notes whose final key is outside 0..127 (the engine mutes them)
   int shortGates = 0;            // gates shorter than the model's shortest note length (reported)
+  int sampleDerivedGates = 0;    // delay-0 notes whose gate came from the resolved sample's PCM length
+                                 // (docs/166 §4.6's own law; the round-2 audit's SFX fix)
+  int volumeScaleEvents = 0;     // 0xE0 volexp/setvolscale applied as the fold's third volume multiplicand
+                                 // (value/128, seqplayer.c:1385; counted-only before the round-2 audit)
 
   int loops = 0;       // tracks carrying a 0xC8/0xC9|0xCA pair (all kept tracks when a loop is supplied)
   int droppedEvents = 0;  // total of the DROPPED classes (priority, per-note pan, random,
@@ -400,8 +405,25 @@ struct N64Import {
 //   * `mml.abi` names a DIFFERENT known ABI than `abi.id` -> UnsupportedValue, naming both (docs/167 §167.2.3:
 //     a stream that two ABIs accept is refused by name, never decided by order).
 // Everything else is a VALUE: whatever the model cannot carry is counted and named in `stats.diagnostics`.
+// THE PROGRAM BAKE PLAN, shared by the set import and by callers that build a bank BEFORE mapping (the
+// sound-effect engine rows: n64_sfx.cpp). The set import fills it from the bank build; the sfx engine path
+// fills the same shape from its own build so a delay-0 note can take its gate from the resolved sample
+// (docs/166 §4.6) and the 0xA1 ProgramChanges bake during the map instead of a post-pass.
+struct N64ProgramBakePlan {
+  std::vector<N64ProgramUseSite> sites;
+  std::vector<int> modelProgram;               // the 0xA1 operand per use (N64BankBuild::modelProgram)
+  std::map<int, double> sampleSeconds;         // modelProgram -> the sample's PCM seconds at its natural rate
+  [[nodiscard]] bool active() const noexcept { return !modelProgram.empty(); }
+};
+
+// Fill `sampleSeconds` from a bank build's transcoded samples: the delay-0 note's gate law needs the
+// resolved sample's PCM length (docs/166 §4.6). Callers that build their own bank (the sound-effect
+// engine rows) use this exactly like the set import does.
+void fillBakeSampleSeconds(const N64BankBuild& build, N64ProgramBakePlan& bake);
+
 [[nodiscard]] Result<N64Import> importN64SequenceOnly(const MmlSequence& mml, const MmlAbi& abi,
-                                                      const N64ImportOptions& options = {});
+                                                      const N64ImportOptions& options = {},
+                                                      const N64ProgramBakePlan* bake = nullptr);
 
 // THE FULL SET-IMAGE IMPORT (docs/168 N1c/N4a; docs/167 §167.2.7's `importN64Set`).
 //

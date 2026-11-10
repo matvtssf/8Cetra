@@ -487,8 +487,8 @@ constexpr CountedClass kCountedClasses[] = {
     {MmlCommandKind::MemWrite, &N64ImportStats::selfModifyingEvents},
     {MmlCommandKind::LoadPtrFromTable, &N64ImportStats::selfModifyingEvents},
     {MmlCommandKind::StorePtrToSequence, &N64ImportStats::selfModifyingEvents},
-    // G4b/P8: the model's volume operand has no timer; the fade/scale is folded into the absolute bake.
-    {MmlCommandKind::VolumeScale, &N64ImportStats::volumeApproximations},
+    // G4b/P8: VolumeScale is CARRIED now (the fold's third multiplicand, seqplayer.c:1385); VolumeMode
+    // (a timer the model's volume operand cannot hold) stays counted.
     {MmlCommandKind::VolumeMode, &N64ImportStats::volumeApproximations},
     // The parser's appended kinds (docs/166 §5.1-§5.2 territory): value/arithmetic ops are engine state,
     // load-params is the engine's sample bookkeeping, and the pointer/value-from-table family is G7.
@@ -626,6 +626,7 @@ int masterVolumeAt(const std::vector<MasterVolumePoint>& points, int tick) {
 struct LevelState {
   int channelVolume = 127;
   int masterVolume = 127;
+  int volumeScaleRaw = 128;  // the engine's third multiplicand, value/128; 128 == unity (seqplayer.c:1385)
   int gainRaw = 0;  // UQ4.4, 0 == unity (docs/166 §4.7 `gain`)
   int pan = 64;     // the model's and the AHB's centre
   int reverbSend = 0;
@@ -637,7 +638,8 @@ struct LevelState {
 
 int foldedVolume(const LevelState& state) {
   const int base = clampInt(static_cast<int>(std::lround(static_cast<double>(state.channelVolume) *
-                                                         static_cast<double>(state.masterVolume) / 127.0)),
+                                                         static_cast<double>(state.masterVolume) / 127.0 *
+                                                         static_cast<double>(state.volumeScaleRaw) / 128.0)),
                             0, 127);
   if (state.gainRaw == 0) return base;
   const double gain = static_cast<double>(state.gainRaw) / 16.0;  // UQ4.4: value / 16
@@ -740,6 +742,15 @@ std::vector<Event> mapChannelControls(const MmlChannel& channel,
         state.gainRaw = clampInt(argAt(command, 0), 0, 255);
         emitVolume(command.tick);
         break;
+      case MmlCommandKind::VolumeScale:
+        // THE ENGINE'S THIRD VOLUME MULTIPLICAND (the round-2 audit): channelVolume =
+        // volume * volumeScale * fadeVolume, decomp seqplayer.c:1385 (OoT volexp) and the same /128 law
+        // in SM64 - absolute-replace state, so it folds into the 0xA3 exactly like a setvol does. It was
+        // COUNTED-ONLY before, which made every passage under a volexp play at the wrong level.
+        state.volumeScaleRaw = clampInt(argAt(command, 0), 0, 255);
+        ++stats.volumeScaleEvents;
+        emitVolume(command.tick);
+        break;
       case MmlCommandKind::Pan:
         state.pan = clampInt(argAt(command, 0), 0, 127);
         emitPan(command.tick);
@@ -812,16 +823,9 @@ std::vector<Event> mapChannelControls(const MmlChannel& channel,
 
 // ---- the program bake (docs/167 §167.5.3, docs/168 §168.6 N3) -------------------------------------
 //
-// THE PLAN the bank build hands to the mapper: `collectSm64ProgramUses` walked the sequence once and recorded
-// one site per note with a usable key (in walk order, per channel/layer); `buildN64Bank` returned the 0xA1
-// operand each use became (`N64BankBuild::modelProgram`, parallel to the uses). The mapper walks the same notes
-// in the same order, so a note's site tells it which use (and therefore which program operand) the note needs.
-// Empty = no bank was built (sequence-only, or a degraded Zelda64 bank), and then NO 0xA1 is emitted at all.
-struct N64ProgramBakePlan {
-  std::vector<N64ProgramUseSite> sites;
-  std::vector<int> modelProgram;  // N64BankBuild::modelProgram: the 0xA1 operand per use
-  [[nodiscard]] bool active() const noexcept { return !modelProgram.empty(); }
-};
+// THE PLAN the bank build hands to the mapper now lives in n64_import.h (N64ProgramBakePlan): the set
+// import and the sound-effect engine rows fill the same shape, so a delay-0 note can take its gate from
+// the resolved sample (docs/166 §4.6) wherever the bank was built.
 
 // ---- the layer-scope mapper ----------------------------------------------------------------------
 //
@@ -938,7 +942,23 @@ PendingTrack mapLayerTrack(const std::vector<Event>& channelControls, const MmlL
         ++stats.velocityBakedNotes;
         if (options.bakeVelocity) emitExpression(command.tick, bakedExpression(command.velocity));
       }
-      const GatePlan plan = planGate(std::max(1, command.gateTicks));
+      // THE DELAY-0 NOTE'S DURATION (docs/166 §4.6, the round-2 audit's SFX fix): the engine derives a
+      // delay-0 note's length from the sample itself, so when the bank resolved this note's program to a
+      // sample the gate is that sample's PCM length in ticks (+2, the ladder margin the font-SFX fix
+      // uses). Without the fact the model's minimum gate stands - which is what cut every SFX script and
+      // every delay-0 music note short (measured: player_023 rounded 9 of 16 notes to the minimum).
+      int gateTicks = std::max(1, command.gateTicks);
+      if (command.gateTicks <= 0 && bake != nullptr && bake->active() && site != nullptr &&
+          site->useIndex >= 0 && site->useIndex < static_cast<int>(bake->modelProgram.size())) {
+        const auto fact = bake->sampleSeconds.find(bake->modelProgram[static_cast<std::size_t>(site->useIndex)]);
+        if (fact != bake->sampleSeconds.end()) {
+          const double ticksPerSecond = static_cast<double>(bpmAt(command.tick)) * 48.0 / 60.0;
+          const int needed = static_cast<int>(std::ceil(fact->second * ticksPerSecond)) + 2;
+          gateTicks = std::max(gateTicks, needed);
+          ++stats.sampleDerivedGates;
+        }
+      }
+      const GatePlan plan = planGate(gateTicks);
       if (plan.shortFall) ++stats.shortGates;
       const int pitchClass = ((modelKey % 12) + 12) % 12;
       Event note;
@@ -1030,8 +1050,10 @@ PendingTrack mapLayerTrack(const std::vector<Event>& channelControls, const MmlL
       }
       case MmlCommandKind::Volume:
       case MmlCommandKind::ChangeVolume:
-        // A LAYER-level volume is a second multiplicand under a per-channel one the model's single 0xA3 cannot
-        // hold separately; it is folded into the approximation ledger rather than shadowing the channel value.
+      case MmlCommandKind::VolumeScale:
+        // A LAYER-level volume/volexp is a second multiplicand under a per-channel one the model's single
+        // 0xA3 cannot hold separately (the format defines volexp for the CHANNEL context only,
+        // seqplayer.c:1383); it is folded into the approximation ledger rather than shadowing the channel.
         ++stats.volumeApproximations;
         break;
       case MmlCommandKind::Transpose:
@@ -1282,6 +1304,12 @@ void appendMappingReport(const N64ImportOptions& options, ProgramLineMode progra
                " volume-mode/relative-volume command(s) folded into the absolute 0xA3 bake (the model's "
                "volume operand has no timer - G4b/P8)");
   }
+  if (stats.volumeScaleEvents > 0) {
+    stats.note("volume scale: " + std::to_string(stats.volumeScaleEvents) +
+               " 0xE0 volexp/setvolscale command(s) carried as the fold's third volume multiplicand "
+               "(channelVolume = volume * volumeScale * fadeVolume, value/128; seqplayer.c:1385 - counted "
+               "only before the round-2 audit, which left every passage under a volexp at the wrong level)");
+  }
   if (stats.transposeEvents > 0) {
     stats.note("transpose: " + std::to_string(stats.transposeEvents) +
                " transpose state command(s) baked into the note keys by the decoder; no 0xC0 is emitted (the "
@@ -1327,10 +1355,16 @@ void appendMappingReport(const N64ImportOptions& options, ProgramLineMode progra
                "so nothing is imported and they are only counted (P10)");
   }
   if (stats.shortGates > 0) {
-    stats.note("gates: " + std::to_string(stats.shortGates) +
-               " note gate(s) have no usable duration (a short-note form, or an OoT delay-0 note whose length is "
-               "sample-derived) or are shorter than the model's shortest note length; they were rounded up to "
-               "that length (the canonical note byte is a duration ladder)");
+    std::string line = "gates: " + std::to_string(stats.shortGates) +
+                       " note gate(s) have no usable duration (a short-note form, or an OoT delay-0 note whose length is "
+                       "sample-derived) or are shorter than the model's shortest note length; they were rounded up to "
+                       "that length (the canonical note byte is a duration ladder)";
+    if (stats.sampleDerivedGates > 0) {
+      line += "; " + std::to_string(stats.sampleDerivedGates) +
+              " delay-0 note(s) whose bank-resolved sample gave the gate the engine's own length instead "
+              "(docs/166 §4.6: PCM frames / natural rate, +2 tick ladder margin)";
+    }
+    stats.note(std::move(line));
   }
   if (stats.unmappedEvents > 0) {
     std::string list;
@@ -1785,6 +1819,7 @@ void sm64BankPhase(SetImportContext& ctx) {
   // ProgramChange per program change, key splits and drums included.
   phase.bake.sites = std::move(uses.sites);
   phase.bake.modelProgram = build.modelProgram;
+  fillBakeSampleSeconds(build, phase.bake);
   phase.label = "N64 SM64 bank (" + std::to_string(stats.bankRecords) + " bank record(s), " +
                 std::to_string(stats.bankArticulations) + " articulation(s), " +
                 std::to_string(stats.bankSamples) + " sample(s))";
@@ -1988,6 +2023,7 @@ void zeldaBankPhase(SetImportContext& ctx) {
     // THE 0xA1 BAKE'S INPUT for the Zelda64 model (docs/167 §167.5.3): same hand-off as the SM64 path.
     phase.bake.sites = std::move(uses.sites);
     phase.bake.modelProgram = built.value.modelProgram;
+    fillBakeSampleSeconds(built.value, phase.bake);
     phase.label = "N64 Zelda64 bank (" + std::to_string(stats.bankRecords) + " soundfont(s), " +
                   std::to_string(stats.bankArticulations) + " articulation(s), " +
                   std::to_string(stats.bankSamples) + " sample(s))";
@@ -2078,6 +2114,18 @@ int eventRank(std::uint8_t opcode) noexcept {
 }  // namespace
 
 void N64ImportStats::note(std::string text) { diagnostics.push_back(std::move(text)); }
+
+// THE DELAY-0 NOTE'S SAMPLE FACTS, per model program (see n64_import.h): the transcoded PCM length in
+// seconds at its natural rate. A program the bank did not resolve has no entry and the note keeps the
+// model's minimum gate, named as before in the gates report line.
+void fillBakeSampleSeconds(const N64BankBuild& build, N64ProgramBakePlan& bake) {
+  for (const N64TranscodedSample& sample : build.samples) {
+    if (sample.modelProgram < 0) continue;
+    if (sample.pcmSamples == 0 || sample.sourceRateHz <= 0.0) continue;
+    const double seconds = static_cast<double>(sample.pcmSamples) / sample.sourceRateHz;
+    if (seconds > 0.0) bake.sampleSeconds[sample.modelProgram] = seconds;
+  }
+}
 
 namespace {
 
@@ -2326,7 +2374,7 @@ void mapDecodedSequence(const MmlSequence& mml, const MmlAbi& abi, const N64Impo
 }  // namespace
 
 Result<N64Import> importN64SequenceOnly(const MmlSequence& mml, const MmlAbi& abi,
-                                        const N64ImportOptions& options) {
+                                        const N64ImportOptions& options, const N64ProgramBakePlan* bake) {
   // ---- the ABI is not a guess ------------------------------------------------------------------
   if (abi.id == MmlAbiId::Unknown) {
     return fail(Code::UnsupportedValue,
@@ -2345,7 +2393,7 @@ Result<N64Import> importN64SequenceOnly(const MmlSequence& mml, const MmlAbi& ab
   out.gameName.clear();
   out.hasBank = false;  // the NDS `hasBank` convention: sequence-only
   std::map<std::string, int> unmapped;
-  mapDecodedSequence(mml, abi, options, out, unmapped);
+  mapDecodedSequence(mml, abi, options, out, unmapped, bake);
   buildReport(out.mml, options, abiLabel(abi), out.stats, unmapped);
 
   Result<N64Import> result;

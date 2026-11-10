@@ -2616,6 +2616,65 @@ void testBendCarry() {
   checkEq(c0RestoreValue, 0, "bend-glide: the restore writes the written pitch (0xC0 {0})");
 }
 
+// ---- [11e] the VolumeScale fold (the round-2 audit's volume fix) -----------------------------------
+//
+// The engine's channel volume is THREE multiplicands: volume * volumeScale * fadeVolume
+// (seqplayer.c:1385 in OoT, the same /128 law in SM64). VolumeScale (0xE0 volexp/setvolscale) was
+// COUNTED-ONLY before, so every passage under a volexp played at the wrong level - the user's "volumes
+// far too sensitive". The fold now carries it exactly: an absolute-replace state that emits 0xA3 on
+// change, like a setvol.
+void testVolumeScaleFold() {
+  std::printf("[11e] the VolumeScale fold: the engine\'s third volume multiplicand\n");
+  MmlSequence mml;
+  mml.abi = MmlAbiId::Oot;
+  mml.tempo.push_back(MmlTempo{0, 120});
+  mml.endTick = 48;
+  MmlChannel channel;
+  channel.index = 0;
+  channel.present = true;
+  channel.priority = 0;
+  channel.program = -1;
+  channel.soundfont = -1;
+  channel.endTick = 48;
+  MmlLayer layer;
+  layer.index = 0;
+  layer.endTick = 48;
+  layer.commands.push_back(layerNote(0, 60, 8, 100));
+  channel.layers.push_back(std::move(layer));
+  mml.channels.push_back(std::move(channel));
+  placeChannelCommands(mml.channels[0], mml.channels[0].layers[0],
+                       {channelCommand(MmlCommandKind::VolumeScale, 8, {64}),   // 64/128 = half
+                        channelCommand(MmlCommandKind::Volume, 16, {100}),
+                        channelCommand(MmlCommandKind::VolumeScale, 24, {128})});  // back to unity
+
+  const auto imported = importN64SequenceOnly(mml, abiOf(MmlAbiId::Oot));
+  check(imported.ok(), "volscale: import succeeds");
+  if (!imported.ok()) return;
+  const N64Import& result = imported.value;
+  checkEq(result.stats.volumeScaleEvents, 2, "volscale: two 0xE0 sites applied");
+  checkEq(result.stats.volumeApproximations, 0, "volscale: no longer counted as an approximation");
+  std::vector<std::pair<int, int>> volumes;  // tick, 0xA3 operand
+  for (const Event& event : result.sequence.tracks.at(0).events) {
+    if (event.category == Category::Control && event.opcode == 0xA3) {
+      volumes.emplace_back(static_cast<int>(event.tick), event.operand & 0xFF);
+    }
+  }
+  checkEq(static_cast<long long>(volumes.size()), 3, "volscale: three 0xA3 events");
+  if (volumes.size() == 3) {
+    checkEq(volumes[0].first, 8, "volscale: the first lands at the 0xE0's tick");
+    checkEq(volumes[0].second, 64,
+            "volscale: 127 * 127/127 * 64/128 = 63.5 -> 64 (half level while the channel volume is unity)");
+    checkEq(volumes[1].second, 50,
+            "volscale: setvol 100 under the half scale: 100 * 127/127 * 64/128 = 50");
+    checkEq(volumes[2].second, 100, "volscale: scale back to 128 restores the channel volume");
+  }
+  bool named = false;
+  for (const std::string& line : result.stats.diagnostics) {
+    if (line.find("volume scale: 2") != std::string::npos) named = true;
+  }
+  check(named, "volscale: the report names the carried sites");
+}
+
 // ---- [10] driver ----------------------------------------------------------------------------------
 void testSetImport() {
   std::printf("[10] the N1c full set-image import: bank built, bank degraded, refusals, driver route\n");
@@ -2639,6 +2698,7 @@ int main() {
   testBakeOff();
   testGaps();
   testBendCarry();
+  testVolumeScaleFold();
   testLayerPolicy();
   testTrackCeiling();
   testTieLadder();

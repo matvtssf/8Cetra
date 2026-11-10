@@ -5218,7 +5218,8 @@ int main(int argc, char** argv) {
   //
   // Exit codes (tool-wide convention): 0 successful import, 1 named refusal (bad set, import refusal, a
   // recognised raw ROM whose audio locator is not wired yet), 2 usage/IO error, 3 path absent.
-  if (arg1 == "--n64-import" || arg1 == "--n64-render" || arg1 == "--n64-sfx") {
+  if (arg1 == "--n64-import" || arg1 == "--n64-render" || arg1 == "--n64-sfx" ||
+      arg1 == "--n64-notes") {
     using akseq::codec::n64::MmlAbiId;
     using akseq::codec::n64::N64BlobKind;
     using akseq::codec::n64::N64ImportOptions;
@@ -5236,7 +5237,8 @@ int main(int argc, char** argv) {
       return 3;
     }
     int sequenceIndex = 0;
-    const bool sfxRoute = arg1 == "--n64-sfx";  // argv[3] is a row selector there, not a sequence index
+    const bool sfxRoute = arg1 == "--n64-sfx";      // argv[3] is a row selector there, not a sequence index
+    const bool notesRoute [[maybe_unused]] = arg1 == "--n64-notes";  // argv[3] = seq, argv[4] = track
     if (!sfxRoute && argc > 3) {
       sequenceIndex = std::atoi(argv[3]);
       if (sequenceIndex < 0) {
@@ -5550,6 +5552,75 @@ int main(int argc, char** argv) {
     }
     std::printf("%s\n", printed == 0 ? " []" : "]");
     for (const auto& line : song.stats.diagnostics) std::printf("  %s\n", line.c_str());
+    if (arg1 == "--n64-notes") {
+      // THE AUDIT'S PER-NOTE DUMP (docs/174): every note the model carries, with the volume and
+      // expression in force at its tick, plus a sounding-concurrency histogram. This is what "note
+      // lengths are too short" and "volumes too sensitive" are measured against - the oracle's per-voice
+      // windows are the ground truth (docs/173's method), and this dump is our side of that A/B.
+      const int trackFilter = argc > 4 ? std::atoi(argv[4]) : -1;
+      int maxEndTick = 0;
+      for (const auto& track : song.sequence.tracks) maxEndTick = std::max(maxEndTick, track.endTick);
+      std::vector<int> concurrency(static_cast<std::size_t>(maxEndTick) + 2, 0);
+      double secondsPerTick = 0.0;
+      if (!song.mml.tempo.empty()) {
+        secondsPerTick = 60.0 / (static_cast<double>(song.mml.tempo.front().bpm) * 48.0);
+      } else {
+        secondsPerTick = 60.0 / (120.0 * 48.0);
+      }
+      int trackIndex = -1;
+      for (const auto& track : song.sequence.tracks) {
+        ++trackIndex;
+        if (trackFilter >= 0 && trackIndex != trackFilter) continue;
+        int volume = 127;
+        int expression = 127;
+        int notes = 0;
+        std::printf("track %d:%zu event(s)\n", trackIndex, track.events.size());
+        for (const auto& event : track.events) {
+          if (event.category == akseq::codec::akao::Category::Control) {
+            if (event.opcode == 0xA3) volume = event.operand & 0xFF;
+            if (event.opcode == 0xA8) expression = event.operand & 0xFF;
+            continue;
+          }
+          if (event.category != akseq::codec::akao::Category::Note) continue;
+          const int tick = static_cast<int>(event.tick);
+          const int end = tick + static_cast<int>(event.duration);
+          const int level = volume * expression;  // out of 127*127; the Player's per-note amplitude law
+          for (int t = tick; t <= end && t < static_cast<int>(concurrency.size()); ++t) {
+            ++concurrency[static_cast<std::size_t>(t)];
+          }
+          ++notes;
+          if (notes <= 12 || notes % 64 == 0) {
+            std::printf("  note %5d: tick %6d key %3d dur %5d (ends %6d) vel*xvol %5d/%d\n", notes, tick,
+                        static_cast<int>(event.key), static_cast<int>(event.duration), end, level,
+                        127 * 127);
+          }
+        }
+        if (notes == 0) std::printf("  (no notes)\n");
+      }
+      if (trackFilter < 0 && !concurrency.empty()) {
+        // Per-second max of sounding notes; this is the polyphony our Player must carry, against the
+        // engine's note pool (the oracle's concurrency is measured per voice block in docs/174).
+        const int ticksPerSecond = std::max(1, static_cast<int>(std::lround(1.0 / secondsPerTick)));
+        int peak = 0;
+        long long sum = 0;
+        int buckets = 0;
+        std::printf("concurrency per second (max sounding notes):\n");
+        for (int tick = 0; tick < static_cast<int>(concurrency.size()); tick += ticksPerSecond) {
+          int local = 0;
+          for (int t = tick; t < tick + ticksPerSecond && t < static_cast<int>(concurrency.size()); ++t) {
+            local = std::max(local, concurrency[static_cast<std::size_t>(t)]);
+          }
+          peak = std::max(peak, local);
+          sum += local;
+          ++buckets;
+          if (buckets <= 24 || buckets % 10 == 0) std::printf("  %3ds: %d\n", buckets - 1, local);
+        }
+        std::printf("  peak %d, mean %.1f over %d s\n", peak,
+                    buckets > 0 ? static_cast<double>(sum) / buckets : 0.0, buckets);
+      }
+      return song.sequence.tracks.empty() ? 1 : 0;
+    }
+
     if (arg1 == "--n64-import") return song.sequence.tracks.empty() ? 1 : 0;
 #ifndef AKSEQ_NO_CHIP
     // ---- AN AUDIBLE RENDER (docs/168 §168.6 item 1, increment N3) ------------------------------------
@@ -5574,6 +5645,7 @@ int main(int argc, char** argv) {
       return 2;
     }
     const std::size_t frames = static_cast<std::size_t>(seconds * static_cast<double>(rate));
+      std::uint64_t soloMask = 0;
     std::vector<std::int16_t> stereo(frames * 2, 0);
     {
       akseq::play::PlayerOptions playerOptions;
@@ -5588,7 +5660,21 @@ int main(int argc, char** argv) {
       playerOptions.useN64Reverb = true;
       playerOptions.n64ReverbSystem = std::string(abiName(song.abi)) == "sm64" ? 0 : 1;
       playerOptions.n64ReverbPreset = -1;
+      // --n64-solo <track>: mute every OTHER track, so one model track's level can be measured against
+      // the oracle's per-voice windows (the 2026-11-10 round-2 audit's seam).
+      if (arg1 == "--n64-render" && argc > 7) {
+        const int soloTrack = std::atoi(argv[7]);
+        if (soloTrack >= 0) {
+          std::uint64_t mask = 0;
+          for (std::size_t t = 0; t < song.sequence.tracks.size(); ++t) {
+            if (static_cast<int>(t) != soloTrack) mask |= std::uint64_t{1} << t;
+          }
+          soloMask = mask;
+          std::printf("solo       : track %d of %zu\n", soloTrack, song.sequence.tracks.size());
+        }
+      }
       akseq::play::Player player(song.sequence, playerOptions);
+      if (soloMask != 0) player.setMutedTracks(soloMask);
       constexpr std::size_t kChunk = 512;
       std::size_t done = 0;
       while (done < frames) {

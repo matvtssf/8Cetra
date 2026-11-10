@@ -1551,6 +1551,7 @@ void realOotSection(const std::filesystem::path& root, bool* ran) {
     int attempted = 0;
     int decodedRows = 0;
     int bankRows = 0;
+    int rowsWithSampleGates = 0;
     bool lengthsSane = true;
     bool reportSane = true;
     for (std::size_t bank = 0; bank < firstOfBank.size(); ++bank) {
@@ -1586,6 +1587,10 @@ void realOotSection(const std::filesystem::path& root, bool* ran) {
                 "real oot: first non-voice row (player 0) decodes to the measured 56-tick script "
                 "(track end 57 = script end + the terminal End event)");
         }
+        // THE DELAY-0 GATE FIX (the round-2 audit, docs/174): the engine derives a delay-0 note's length
+        // from the sample (docs/166 §4.6), so an engine row whose bank resolved samples now carries
+        // sample-length gates instead of the minimum ladder that cut every SFX short.
+        if (decoded->stats.sampleDerivedGates > 0) ++rowsWithSampleGates;
       }
     }
     std::printf("    [M] real oot non-voice rows: %d enumerated; sampled %d (first+last per bank), %d decoded, "
@@ -1597,6 +1602,11 @@ void realOotSection(const std::filesystem::path& root, bool* ran) {
     check(lengthsSane,
           "real oot: every sampled non-voice document keeps the script's own length (track end > script end)");
     check(reportSane, "real oot: the non-voice report names the dyntable and the document's decoded length");
+    std::printf("    [M] real oot sample-derived gates: %d of %d decoded row(s) carry sample-length gates\n",
+                rowsWithSampleGates, decodedRows);
+    check(rowsWithSampleGates >= 1,
+          "real oot: at least one engine row resolves its delay-0 gates from the bank-resolved sample "
+          "length (the engine's own docs/166 §4.6 law; the minimum-ladder rounding cut them short)");
     // THE PITCH-FOLD LAW, per built articulation (the 2026-11-10 audit's "correct sample rates" pin). The
     // bank folds a sample's engine playback rate (32000 Hz x tuning) into unityKey + fineTuneCents against
     // the Player's 44100 Hz reference: U = 39 + 12*log2(44100/storedRate). A row that breaks this law plays

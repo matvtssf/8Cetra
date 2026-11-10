@@ -1609,45 +1609,57 @@ struct ChannelContextDecode {
 
 // The Zelda64/OoT engine-script bank path: the set's whole Zelda64 soundfont model (sequence 0's font list
 // resolves the channel `font` operands) + the shared program-use collector + the shared bank builder.
-[[nodiscard]] std::string buildZeldaEngineBankForRow(const N64SetImage& set, const MmlSequence& mml,
-                                                     const MmlAbi& abi, const N64SfxDecodeOptions& options,
-                                                     N64Import& out) {
-  out.stats.bankBuildAttempted = true;
+// THE ENGINE ROW'S BANK, BUILT BEFORE THE MAP (the round-2 audit's delay-0 gate fix): the mapper needs
+// the bake plan - sites, model programs AND the resolved samples' PCM seconds - while it walks the notes,
+// because the engine derives a delay-0 note's length from the sample itself (docs/166 section 4.6). The
+// old flow imported first and injected the 0xA1s post-hoc, so every delay-0 gate stayed at the model's
+// minimum ladder - the "sound effects are cut short" class.
+struct ZeldaEngineBankPrep {
+  bool ok = false;
+  std::string reason;
+  int bankRecords = 0;
+  std::vector<std::string> parsedDiagnostics;
+  N64BankBuild built;
+  N64ProgramBakePlan bake;
+};
+
+[[nodiscard]] ZeldaEngineBankPrep prepareZeldaEngineBank(const N64SetImage& set, const MmlSequence& mml,
+                                                         const MmlAbi& abi,
+                                                         const N64SfxDecodeOptions& options) {
+  ZeldaEngineBankPrep prep;
   auto parsed = parseZelda64BankSet(set, 0);
   if (!parsed.ok()) {
-    return "the set's Zelda64 bank set did not parse (" + std::string(base::codeName(parsed.error.code)) +
-           ": " + parsed.error.detail + ")";
+    prep.reason = "the set's Zelda64 bank set did not parse (" + std::string(base::codeName(parsed.error.code)) +
+                  ": " + parsed.error.detail + ")";
+    return prep;
   }
-  out.stats.bankRecords = static_cast<int>(parsed->soundfonts.size());
+  prep.bankRecords = static_cast<int>(parsed->soundfonts.size());
+  prep.parsedDiagnostics = parsed->diagnostics;
   N64ProgramUseList uses = collectZelda64ProgramUses(mml, abi, parsed->sequenceFontList);
-  out.stats.bankUses = static_cast<int>(uses.uses.size());
   if (uses.uses.empty()) {
-    return "the decoded document names no bank program use to transcode (" +
-           std::to_string(uses.notes) + " note(s) seen, " +
-           std::to_string(uses.unresolvedOperands) + " unresolved operand(s))";
+    prep.reason = "the decoded document names no bank program use to transcode (" +
+                  std::to_string(uses.notes) + " note(s) seen, " +
+                  std::to_string(uses.unresolvedOperands) + " unresolved operand(s))";
+    return prep;
   }
   N64BankOptions bankOptions = options.bank;
   if (bankOptions.songLabel.empty()) bankOptions.songLabel = "N64 engine-script sound effect";
   auto built = buildN64Bank(*parsed, uses.uses, bankOptions);
   if (!built.ok()) {
-    return "the Zelda64 bank build refused (" + std::string(base::codeName(built.error.code)) + ": " +
-           built.error.detail + ")";
+    prep.reason = "the Zelda64 bank build refused (" + std::string(base::codeName(built.error.code)) + ": " +
+                  built.error.detail + ")";
+    return prep;
   }
   if (built->bank.articulations.empty()) {
-    return "the Zelda64 bank build produced no articulation for the row's program uses";
+    prep.reason = "the Zelda64 bank build produced no articulation for the row's program uses";
+    return prep;
   }
-  attachBankBuild(*built, out);
-  (void)bakeSfxProgramChanges(mml, uses, *built, out);
-  out.bankLabel = "N64 OoT engine-SFX bank (" + std::to_string(out.stats.bankRecords) + " soundfont(s), " +
-                  std::to_string(out.stats.bankArticulations) + " articulation(s), " +
-                  std::to_string(out.stats.bankSamples) + " sample(s))";
-  out.stats.note("bank: transcode: " + std::to_string(out.stats.bankUsesResolved) + " of " +
-                 std::to_string(out.stats.bankUses) + " program use(s) resolved to " +
-                 std::to_string(out.stats.bankArticulations) + " articulation(s) from " +
-                 std::to_string(out.stats.bankSamples) + " transcoded sample payload(s)");
-  for (const std::string& diagnostic : parsed->diagnostics) out.stats.note("bank: " + diagnostic);
-  for (const std::string& diagnostic : built->diagnostics) out.stats.note("bank: " + diagnostic);
-  return {};
+  prep.built = std::move(*built);
+  prep.bake.sites = std::move(uses.sites);
+  prep.bake.modelProgram = prep.built.modelProgram;
+  fillBakeSampleSeconds(prep.built, prep.bake);
+  prep.ok = true;
+  return prep;
 }
 
 [[nodiscard]] Result<N64Import> decodeSm64EngineScriptRow(const N64SetImage& set, const N64SfxRow& row,
@@ -1757,13 +1769,27 @@ struct ChannelContextDecode {
             " carries no note command (an IO/envelope-only effect: the engine plays it without a note), so no "
             "document can be built from it");
   }
-  auto imported = importN64SequenceOnly(*decoded, abi, options.import);
+  // THE BANK IS BUILT BEFORE THE MAP (see prepareZeldaEngineBank): the bake plan - including the
+  // resolved samples' PCM seconds - reaches the mapper, so a delay-0 note takes the engine's own
+  // sample-length gate instead of the minimum ladder.
+  ZeldaEngineBankPrep prep;
+  std::string bankReason;
+  if (!options.buildBank) {
+    bankReason = "N64SfxDecodeOptions::buildBank is false: the caller asked for a sequence-only decode";
+  } else {
+    prep = prepareZeldaEngineBank(set, *decoded, abi, options);
+    bankReason = prep.reason;
+  }
+  auto imported =
+      importN64SequenceOnly(*decoded, abi, options.import, prep.ok ? &prep.bake : nullptr);
   if (!imported.ok()) {
     return failure<N64Import>(imported.error.code, "sfx " + row.id + ": " + imported.error.detail);
   }
   N64Import out = std::move(*imported);
   out.gameName = set.sourceName;
   out.stats.decode = decodeStats;
+  if (options.buildBank) out.stats.bankBuildAttempted = true;
+  if (prep.ok) out.stats.bankRecords = prep.bankRecords;
   for (const std::string& diagnostic : decoded->diagnostics) out.stats.note("decode: " + diagnostic);
   out.stats.note("sfx: " + row.id + ": sequence-0 " + std::string(n64SfxEngineBankName(row.engineBank)) +
                  " CHAN dyntable at sequence offset " + hexValue(row.scriptTableOffset, 4) + ", entry " +
@@ -1778,11 +1804,17 @@ struct ChannelContextDecode {
   out.stats.note("sfx: document length: the decoded script's own end tick " + std::to_string(decoded->endTick) +
                  " (an engine-script row uses the script's full length; the font one-shot gate does not apply)");
 
-  std::string bankReason;
-  if (!options.buildBank) {
-    bankReason = "N64SfxDecodeOptions::buildBank is false: the caller asked for a sequence-only decode";
-  } else {
-    bankReason = buildZeldaEngineBankForRow(set, *decoded, abi, options, out);
+  if (prep.ok) {
+    attachBankBuild(prep.built, out);
+    out.bankLabel = "N64 OoT engine-SFX bank (" + std::to_string(out.stats.bankRecords) + " soundfont(s), " +
+                    std::to_string(out.stats.bankArticulations) + " articulation(s), " +
+                    std::to_string(out.stats.bankSamples) + " sample(s))";
+    out.stats.note("bank: transcode: " + std::to_string(out.stats.bankUsesResolved) + " of " +
+                   std::to_string(out.stats.bankUses) + " program use(s) resolved to " +
+                   std::to_string(out.stats.bankArticulations) + " articulation(s) from " +
+                   std::to_string(out.stats.bankSamples) + " transcoded sample payload(s)");
+    for (const std::string& diagnostic : prep.parsedDiagnostics) out.stats.note("bank: " + diagnostic);
+    for (const std::string& diagnostic : prep.built.diagnostics) out.stats.note("bank: " + diagnostic);
   }
   if (!out.hasBank) degradeBank(out, bankReason);
   repairSequenceOnlyReport(out);
