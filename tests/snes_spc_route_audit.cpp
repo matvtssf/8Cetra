@@ -391,7 +391,7 @@ int inspectMode(const std::string& game, const fs::path& spcPath) {
     std::printf(
         "  art %2zu: spu %6u..%6u (%5u B) loop %6u unity %3d fine %+4d rate %5u pcm %5zu peak %5d\n", a, at,
         end, end - at, art.spuLoop, art.unityKey, art.fineTuneCents, art.storedRateHz, pcm.size(), peak);
-    if (a == 2) {
+    if (a == 4) {
       std::printf("    art2 pcm:");
       for (const auto v : pcm) std::printf(" %d", v);
       std::printf("\n");
@@ -472,6 +472,14 @@ int inspectMode(const std::string& game, const fs::path& spcPath) {
     std::printf("  ff5 track %d: endTick %d loopTick %d loopAddress %04X loopsForever %d\n", tr.index,
                 tr.endTick, tr.loopTick, tr.loopAddress, tr.loopsForever ? 1 : 0);
     for (const auto& e : tr.events) {
+      if (e.opcode == 0xD4)
+        std::printf("  $D4 Pan track %d tick %d value %u\n", tr.index, e.tick, e.raw[0]);
+      if (e.opcode == 0xDE)
+        std::printf("  $DE NoiseOn track %d tick %d operand %u\n", tr.index, e.tick, e.raw[0]);
+      if (e.opcode == 0xD6)
+        std::printf("  D6 slide track %d tick %d op %u %u\n", tr.index, e.tick, e.raw[0], e.raw[1]);
+      if (e.opcode == 0xD5 || e.opcode == 0xD6)
+        std::printf("  $%02X pitch track %d tick %d op %u %u\n", e.opcode, tr.index, e.tick, e.raw[0], e.raw[1]);
       if (e.opcode == 0xD7)
         std::printf("  $D7 VibratoOn track %d tick %d delay %u rate %u depth %u\n", tr.index, e.tick,
                     e.raw[0], e.raw[1], e.raw[2]);
@@ -624,6 +632,44 @@ int bank5Mode(const fs::path& spcPath) {
   return 0;
 }
 
+// `sustain <spc> <program> <key> <seconds> <out.wav>`: ONE note on one program, held with a flat
+// envelope -- the user's experiment for the FF5 resident noise sample: play SC 04 alone, no ADSR shaping,
+// and let it sustain, so what is heard is the SAMPLE itself (looped) and nothing else.
+int sustainMode(const fs::path& spcPath, int program, int key, int seconds, const fs::path& out) {
+  const auto bytes = readAll(spcPath);
+  auto bank = akseq::play::buildSnesSpcSlotBankForImport(bytes, nullptr);
+  if (bank == nullptr || bank->empty()) return 50;
+  Sequence seq;
+  seq.trackBits = 1;
+  seq.tracks.resize(1);
+  akseq::codec::akao::Event e;
+  e.opcode = 0xA1; e.mnemonic = "ProgramChange"; e.tick = 0; e.category = akseq::codec::akao::Category::Control;
+  e.raw = {static_cast<std::uint8_t>(program), 0, 0};
+  seq.tracks[0].events.push_back(e);
+  akseq::codec::akao::Event n;
+  n.opcode = 0x98; n.mnemonic = "Note"; n.tick = 4; n.key = key; n.duration = seconds * 48;
+  n.deltaTime = seconds * 48; n.category = akseq::codec::akao::Category::Note;
+  seq.tracks[0].events.push_back(n);
+  akseq::codec::akao::Event end;
+  end.opcode = 0xA0; end.mnemonic = "End"; end.tick = seconds * 48 + 4; end.category = akseq::codec::akao::Category::End;
+  seq.tracks[0].events.push_back(end);
+  seq.tracks[0].endTick = seconds * 48;
+  akseq::play::PlayerOptions options;
+  options.sampleRate = 44100; options.loop = false; options.bank = bank;
+  options.snesAdditivePitchSlide = true; options.snesPitchModulation = true;
+  // THE ROW IS SELECTED DIRECTLY: the slot bank keys rows by SRCN slot, and `articulationForProgram` maps
+  // program -> slot for it, so the row for `program` IS the slot. Setting it directly removes any doubt
+  // about a ProgramChange cue being applied before the note.
+  options.directArticulation = bank->articulationForProgram(program);
+  akseq::play::Player player(seq, options);
+  std::vector<std::int16_t> pcm(44100u * 2u * static_cast<std::uint32_t>(seconds));
+  player.render(pcm.data(), pcm.size() / 2);
+  writeWav(out, pcm, 44100);
+  std::printf("wrote %s (program %d key %d, %d s, %zu frames of the row's loop)\n", out.string().c_str(),
+              program, key, seconds, bank->articulations[bank->articulationForProgram(program)].spuStart);
+  return 0;
+}
+
 int main(int argc, char** argv) {
   if (argc >= 3 && std::string(argv[1]) == "bank5") {
     return bank5Mode(argv[2]);
@@ -634,6 +680,9 @@ int main(int argc, char** argv) {
   if (argc >= 5 && std::string(argv[1]) == "brr") {
     return brrMode(argv[2], static_cast<std::size_t>(std::strtoul(argv[3], nullptr, 0)),
                    static_cast<std::size_t>(std::strtoul(argv[4], nullptr, 0)));
+  }
+  if (argc >= 7 && std::string(argv[1]) == "sustain") {
+    return sustainMode(argv[2], std::atoi(argv[3]), std::atoi(argv[4]), std::atoi(argv[5]), argv[6]);
   }
   if (argc >= 3 && std::string(argv[1]) == "sfx3") {
     return sfx3Mode(argv[2], argc >= 4 ? argv[3] : ".");
