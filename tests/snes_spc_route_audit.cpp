@@ -262,6 +262,29 @@ void renderSolo(const Sequence& seq, std::shared_ptr<const AkaoBank> bank, int t
   } else {
     options.bank = std::move(bank);
   }
+  // AKSEQ_REF_UNITY=<key> retunes the REFERENCE-RECORDING rows -- the ones `replaceStreamedRowWithReferenceLoop`
+  // points at the appended long loop (`sourceBrrBytes == 0`, stored at 44.1 kHz, loop at the row start) -- so
+  // one render can ask "what does the user's recording sound like when the song's typical note plays it at the
+  // recording's own pitch instead of the seed's pitch mapping". Probe only; the shipped bank keeps the
+  // cartridge-faithful tuning the transcoder derived.
+#ifdef _MSC_VER
+#pragma warning(suppress : 4996)
+#endif
+  const char* refUnity = std::getenv("AKSEQ_REF_UNITY");
+  if (refUnity != nullptr && refUnity[0] != '\0') {
+    AkaoBank copy = *options.bank;
+    int tuned = 0;
+    for (auto& art : copy.articulations) {
+      if (art.sourceBrrBytes == 0 && art.storedRateHz == 44100 && art.spuLoop == art.spuStart) {
+        art.unityKey = std::atoi(refUnity);
+        art.fineTuneCents = 0;
+        ++tuned;
+      }
+    }
+    options.bank = std::make_shared<const AkaoBank>(std::move(copy));
+    std::printf("AKSEQ_REF_UNITY: retuned %d reference-recording row(s) to unity %d\n", tuned,
+                std::atoi(refUnity));
+  }
   options.snesAdditivePitchSlide = true;
   options.snesPitchModulation = true;
   // AKSEQ_DRY=1 renders with the S-DSP echo and the PS1 reverb both off, so (wet render - dry render) IS the

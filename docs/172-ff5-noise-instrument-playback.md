@@ -111,11 +111,39 @@ the seed to 18.9 % with the animation, and the 900 Hz texture is the animation's
   spc_slot_bank_completeness, ff6_spc_slot_envelopes, snes_library_scope, gate_snes_spc_route_audit,
   ff5_decode) and the full 238-test suite green (log: `scratch/ff5_stream/ctest_full.log`).
 
-## 4. The open question, stated honestly
+## 4. THE PITCH-RANGE CONSTRAINT: why the reference cannot simply be "played as recorded"
+
+The reference recording replaces the seed, but the music's pitch data still applies to it, and that data is
+LOW: on FF5 Musica Machina's noise track the duration-weighted mean note is key 38 and the median key 36 (the
+63-note chromatic descent plus the 24/36 arpeggios), i.e. **~2.6 octaves below the sample's unity key of 69**.
+So a reference row at the game's own tuning plays the recording about 2.6 octaves down, which is what the
+shipped render does (`unity 69`: 40.1 % of its energy in 20-100 Hz).
+
+Lowering the row's unity to put the recording back in its own register is **not available**: the PSX/S-DSP
+register tops out at 4x unity (+24 semitones), and for a 44.1 kHz-stored row the ceiling is 0x4000, so unity
+must stay above (highest note key 84 - 24) = **61** or key 84 wraps (the app plays SNES targets with
+`PitchRange::WrapSnes`, the hardware's 14-bit wrap). Measured band-profile cosine against `noise2.wav`'s own
+octave bands (7.7/15.4/36.4/40.4/0.2/0.0 %), same 13.5 s window, for the reference row at candidate tunings:
+
+| reference row unity | 20-100 | 100-300 | 300-900 | 900-2.7k | 2.7-8.1k | 8.1k+ | cosine vs noise2 |
+|---|---|---|---|---|---|---|---|
+| 36 (below the ceiling; key 84 wraps) | 7.8 % | 13.3 % | 32.4 % | 29.5 % | 15.1 % | 1.9 % | **0.946** |
+| 48 (below the ceiling; key 84 wraps) | 15.0 % | 19.5 % | 35.0 % | 19.7 % | 9.2 % | 1.8 % | 0.908 |
+| 61 (the lowest legal unity for this note range) | 29.9 % | 29.1 % | 21.2 % | 9.9 % | 8.6 % | 1.3 % | 0.667 |
+| **69 (shipped: the cartridge's own tuning)** | 40.1 % | 26.6 % | 17.9 % | 8.8 % | 6.6 % | 0.0 % | 0.576 |
+
+So "sounds exactly like `noise2.wav`" and "keeps the cartridge's pitch data" are mutually exclusive on this
+target by construction, not by a tuning mistake. The remaining lever, if the user wants it, is to pre-transpose
+the stored recording UP before encoding (the recording's content is almost entirely below 2.7 kHz, so a
+pre-shift is alias-free up to ~x3.4 given the highest note's +2.38x; x3.4 cancels 1.77 of the 2.6 octaves).
+That is a deliberate sound-design decision for the user, not a bug fix: it changes the recording's own pitch.
+
+## 5. The open question, stated honestly
 
 The cartridge's channel 3 **is** the 1 ms seed with the chromatic descent; `wave/noise2.wav` is not a longer
 sample from this song. The user has been offered both sounds (the WAVs above) and asked which one the sequencer
-should play. What ships is the sound they named as the fallback: the reference recording as one long loop. If
-they prefer the cartridge's own seed with no animation, the alternative render is
+should play. What ships is the sound they named as the fallback: the reference recording as one long loop,
+tuned the way the cartridge's data requires (unity 69 — the pitch-range constraint above rules out the lower
+tunings). If they prefer the cartridge's own seed with no animation, the alternative render is
 `scratch/ff5_stream/for_user/musica_ch3_CARTRIDGE_SEED_alt.wav`, but that one still pays the 7.2 % PSX
 quantisation error documented in section 2 and cannot sound exactly like the cartridge on this target.
