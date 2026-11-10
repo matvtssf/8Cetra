@@ -796,6 +796,33 @@ int main() {
   for (const N64ProgramUse& use : uses.uses) allBankZero = allBankZero && use.soundfont == 0;
   check(allBankZero, "every use resolved to the requested bank id");
 
+  // THE 0xA1 BAKE'S HAND-OFF (docs/167 §167.5.3): one program-use site per usable-key note, in walk order with
+  // contiguous note ordinals per layer; a resolved site points at the use the importer will bake. This is the
+  // data the wrong-samples fix consumes, so it is pinned here rather than only at the import.
+  checkEq(static_cast<int>(uses.sites.size()), uses.notes - uses.notesWithoutKey,
+          "one program-use site per usable-key note");
+  {
+    int resolvedSites = 0;
+    int expectedOrdinal = 0;
+    int lastLayer = -1;
+    bool ordinalsOk = true;
+    for (const N64ProgramUseSite& site : uses.sites) {
+      const int layer = site.channel * 4 + site.layer;
+      if (layer != lastLayer) {
+        lastLayer = layer;
+        expectedOrdinal = 0;
+      }
+      if (site.noteOrdinal != expectedOrdinal) ordinalsOk = false;
+      ++expectedOrdinal;
+      if (site.useIndex >= 0) ++resolvedSites;
+    }
+    check(ordinalsOk, "each layer's site ordinals run 0..n-1 in walk order");
+    checkEq(resolvedSites, 8,
+            "resolved sites (9 notes - the one operand 0x90 refuses); deduped repeats point at their use");
+    checkEq(static_cast<int>(uses.sites.size()) - resolvedSites, uses.unresolvedOperands,
+            "unresolved notes have exactly as many -1 sites as unresolvedOperands");
+  }
+
   std::printf("\n=== the transcode (VADPCM -> PS1 ADPCM) ===\n");
   if (!vadpcmDecoderImplemented()) {
     std::printf("  SKIP  n64_bank transcode: codec::n64::decodeVadpcm is still the committed N2 stub\n");
@@ -1090,6 +1117,17 @@ int main() {
           ootUses = collectZelda64ProgramUses(makeOotSequence(), *ootAbi, fontIds);
         }
         checkEq(ootUses.notes, 7, "noted every OoT note command");
+        checkEq(static_cast<int>(ootUses.sites.size()), ootUses.notes - ootUses.notesWithoutKey,
+                "one Zelda64 program-use site per usable-key note (the 0xA1 bake's hand-off)");
+        {
+          int zeldaResolved = 0;
+          for (const N64ProgramUseSite& site : ootUses.sites) {
+            if (site.useIndex >= 0) ++zeldaResolved;
+          }
+          checkEq(zeldaResolved + ootUses.unresolvedOperands,
+                  static_cast<int>(ootUses.sites.size()),
+                  "every Zelda64 site is either resolved or counted as an unresolved operand");
+        }
         checkEq(static_cast<int>(ootUses.uses.size()), 6,
                 "six unique OoT uses (three key zones, font SFX, drum, synthetic wave)");
         int kindCounts[5] = {0, 0, 0, 0, 0};

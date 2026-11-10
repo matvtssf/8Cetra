@@ -645,18 +645,44 @@ std::vector<Event> mapChannelControls(const MmlChannel& channel,
   return events;
 }
 
+// ---- the program bake (docs/167 §167.5.3, docs/168 §168.6 N3) -------------------------------------
+//
+// THE PLAN the bank build hands to the mapper: `collectSm64ProgramUses` walked the sequence once and recorded
+// one site per note with a usable key (in walk order, per channel/layer); `buildN64Bank` returned the 0xA1
+// operand each use became (`N64BankBuild::modelProgram`, parallel to the uses). The mapper walks the same notes
+// in the same order, so a note's site tells it which use (and therefore which program operand) the note needs.
+// Empty = no bank was built (sequence-only, or a degraded Zelda64 bank), and then NO 0xA1 is emitted at all.
+struct N64ProgramBakePlan {
+  std::vector<N64ProgramUseSite> sites;
+  std::vector<int> modelProgram;  // N64BankBuild::modelProgram: the 0xA1 operand per use
+  [[nodiscard]] bool active() const noexcept { return !modelProgram.empty(); }
+};
+
 // ---- the layer-scope mapper ----------------------------------------------------------------------
 //
 // One track: a channel's controls copied in, plus this layer's own commands (notes and the layer-context
 // state: legato, layer pan). `expression` is the track's current 0xA8 value, so the velocity bake emits only
-// on change.
-PendingTrack mapLayerTrack(const std::vector<Event>& channelControls, const MmlLayer& layer,
-                           const N64ImportOptions& options, N64ImportStats& stats,
-                           std::map<std::string, int>& unmapped) {
+// on change. When `bake` is active (a bank was built), each note's resolved program is emitted as a 0xA1
+// ProgramChange the first time it differs from the track's current program - so a key split or a drum carries
+// its own 0xA1, exactly the baked-program law (docs/167 §167.5.3), and an unresolved note emits nothing.
+PendingTrack mapLayerTrack(const std::vector<Event>& channelControls, const MmlLayer& layer, int channelIndex,
+                           const N64ProgramBakePlan* bake, const N64ImportOptions& options,
+                           N64ImportStats& stats, std::map<std::string, int>& unmapped) {
   PendingTrack track;
   track.events = channelControls;
   int expression = 127;
   int layerPan = -1;
+
+  // This layer's sites, in walk order (noteOrdinal order). A plan that is not active has none.
+  std::vector<const N64ProgramUseSite*> sites;
+  if (bake != nullptr && bake->active()) {
+    sites.reserve(bake->sites.size());
+    for (const N64ProgramUseSite& site : bake->sites) {
+      if (site.channel == channelIndex && site.layer == layer.index) sites.push_back(&site);
+    }
+  }
+  int noteOrdinal = 0;
+  int lastProgram = -1;
 
   const auto emitExpression = [&](int tick, int value) {
     if (value == expression) return;
@@ -674,11 +700,35 @@ PendingTrack mapLayerTrack(const std::vector<Event>& channelControls, const MmlL
 
     if (isNoteKind(command.kind)) {
       const int key = command.key;
-      if (key < 0 || key > 127) {
-        // The source engine suppresses a note whose final key leaves the 0..0x7F register (docs/166 §4.6,
-        // docs/165 §7.1); there is no audible fact to import, so it is counted, not mapped.
+      if (key < 0) {
+        // No usable pitch: the collector records no site for it and the engine sounds nothing.
         ++stats.suppressedNotes;
         continue;
+      }
+      const N64ProgramUseSite* site =
+          noteOrdinal < static_cast<int>(sites.size()) ? sites[static_cast<std::size_t>(noteOrdinal)]
+                                                       : nullptr;
+      ++noteOrdinal;
+      if (key > 127) {
+        // The source engine suppresses a note whose final key leaves the 0..0x7F register (docs/166 §4.6,
+        // docs/165 §7.1); the ordinal was consumed so the remaining sites stay aligned.
+        ++stats.suppressedNotes;
+        continue;
+      }
+      // THE 0xA1 BAKE, before the note (and before the expression event) at the same tick.
+      if (site != nullptr && bake != nullptr && bake->active() && site->useIndex >= 0 &&
+          site->useIndex < static_cast<int>(bake->modelProgram.size())) {
+        const int program = bake->modelProgram[static_cast<std::size_t>(site->useIndex)];
+        if (program < 0) {
+          ++stats.unresolvedProgramNotes;
+        } else if (program != lastProgram) {
+          track.events.push_back(makeControl(command.tick, 0xA1, Category::Control, "ProgramChange",
+                                             {clampInt(program, 0, 127)}));
+          lastProgram = program;
+          ++stats.programChanges;
+        }
+      } else if (bake != nullptr && bake->active()) {
+        ++stats.unresolvedProgramNotes;
       }
       if (command.velocity >= 0) {
         ++stats.velocityBakedNotes;
@@ -956,13 +1006,15 @@ void appendMappingReport(const N64ImportOptions& options, ProgramLineMode progra
         break;
       case ProgramLineMode::BankBuilt:
         stats.note("program: " + std::to_string(stats.programSites) +
-                   " channel(s) select an instrument/soundfont; the bank is built and the program uses are "
-                   "resolved, but the 0xA1 program-change bake into the tracks is the playback increment (N3)");
+                   " channel(s) select an instrument/soundfont; " + std::to_string(stats.programChanges) +
+                   " 0xA1 ProgramChange event(s) baked from the resolved uses (docs/167 §167.5.3); " +
+                   std::to_string(stats.unresolvedProgramNotes) +
+                   " note(s) had no resolved use and keep the track's previous program");
         break;
       case ProgramLineMode::BankDegraded:
         stats.note("program: " + std::to_string(stats.programSites) +
-                   " channel(s) select an instrument/soundfont; the bank path could not be built (see the bank "
-                   "lines above), so no 0xA1 ProgramChange is emitted in this import (N2/N3)");
+                   " channel(s) select an instrument/soundfont; the bank was not built (see the bank lines "
+                   "above), so no 0xA1 ProgramChange is emitted and every note keeps the default program");
         break;
     }
   }
@@ -1288,6 +1340,7 @@ struct BankPhase {
   std::vector<std::string> lines;  // complete report lines, all beginning "bank: "
   std::string label;               // the result's bankLabel
   ProgramLineMode programMode = ProgramLineMode::BankDegraded;
+  N64ProgramBakePlan bake;         // non-empty when a bank was built: the 0xA1 bake's input
 };
 
 struct SetImportContext {
@@ -1426,6 +1479,11 @@ void sm64BankPhase(SetImportContext& ctx) {
   }
   const N64BankBuild& build = built.value;
   fillBankRowsFromBuild(build, ctx.out);
+  // THE 0xA1 BAKE'S INPUT (docs/167 §167.5.3): the walk's per-note sites and the program operand each use
+  // became. The mapper consumes this while it walks the same notes (see mapLayerTrack), so the model gets one
+  // ProgramChange per program change, key splits and drums included.
+  phase.bake.sites = std::move(uses.sites);
+  phase.bake.modelProgram = build.modelProgram;
   phase.label = "N64 SM64 bank (" + std::to_string(stats.bankRecords) + " bank record(s), " +
                 std::to_string(stats.bankArticulations) + " articulation(s), " +
                 std::to_string(stats.bankSamples) + " sample(s))";
@@ -1621,6 +1679,9 @@ void zeldaBankPhase(SetImportContext& ctx) {
   Result<N64BankBuild> built = buildN64Bank(soundfonts, uses.uses, bankOptions);
   if (built.ok() && !built.value.bank.articulations.empty()) {
     fillBankRowsFromBuild(built.value, ctx.out);
+    // THE 0xA1 BAKE'S INPUT for the Zelda64 model (docs/167 §167.5.3): same hand-off as the SM64 path.
+    phase.bake.sites = std::move(uses.sites);
+    phase.bake.modelProgram = built.value.modelProgram;
     phase.label = "N64 Zelda64 bank (" + std::to_string(stats.bankRecords) + " soundfont(s), " +
                   std::to_string(stats.bankArticulations) + " articulation(s), " +
                   std::to_string(stats.bankSamples) + " sample(s))";
@@ -1712,9 +1773,11 @@ namespace {
 // THE ONE CANONICAL MAPPING. Both entry points call this: `importN64SequenceOnly` hands in the caller's neutral
 // decode, `importN64Set` hands in the walker's output for the set's chosen Sequence blob. The report is built
 // by the caller (the sequence-only and full-set reports have different prefixes but share
-// `appendMappingReport`), so the mapped MODEL can never differ between the two entry points.
+// `appendMappingReport`), so the mapped MODEL can never differ between the two entry points except for the
+// program bake, which is exactly the `bake` argument (nullptr = no bank was built and no 0xA1 is emitted).
 void mapDecodedSequence(const MmlSequence& mml, const MmlAbi& abi, const N64ImportOptions& options,
-                        N64Import& out, std::map<std::string, int>& unmapped) {
+                        N64Import& out, std::map<std::string, int>& unmapped,
+                        const N64ProgramBakePlan* bake = nullptr) {
   N64ImportStats& stats = out.stats;
   out.abi = abi.id;
   out.mml = mml;
@@ -1799,7 +1862,7 @@ void mapDecodedSequence(const MmlSequence& mml, const MmlAbi& abi, const N64Impo
     // note was suppressed by the format's key law) is dropped before any channel event is counted.
     std::vector<PendingTrack> channelTracks;
     for (const MmlLayer* layer : keptLayers) {
-      PendingTrack track = mapLayerTrack({}, *layer, options, stats, unmapped);
+      PendingTrack track = mapLayerTrack({}, *layer, channel.index, bake, options, stats, unmapped);
       if (track.notes == 0) {
         ++stats.droppedTracks;
         continue;
@@ -2031,14 +2094,16 @@ Result<N64Import> importN64Set(const N64SetImage& set, const N64ImportOptions& o
     return result;
   }
 
-  // ---- 6. the canonical mapper (the same one the sequence-only entry point uses) ----------------
+  // ---- 6. the bank path, per bank model (BEFORE the mapper: the mapper bakes the bank's programs) ----
+  //
+  // The bank phase needs only the decoded sequence, and it produces the program bake's plan (the per-note
+  // uses' 0xA1 operands). Running it first lets the canonical mapper emit the model's ProgramChange events in
+  // the same pass it builds the notes (docs/167 §167.5.3), so the model is complete when it leaves here.
   N64Import out;
   out.gameName = set.sourceName;
-  std::map<std::string, int> unmapped;
-  mapDecodedSequence(*decoded, *abiRow, options, out, unmapped);
+  out.mml = *decoded;  // provenance for the bank phase and for the report's decode lines
   out.stats.decode = decodeStats;
-
-  // ---- 7. the bank path, per bank model -------------------------------------------------------
+  std::map<std::string, int> unmapped;
   SetImportContext ctx{set,
                        haveTables ? &tables : nullptr,
                        out.mml,
@@ -2062,6 +2127,10 @@ Result<N64Import> importN64Set(const N64SetImage& set, const N64ImportOptions& o
   if (!out.hasBank) {
     out.bank = play::AkaoBank{};
   }
+
+  // ---- 7. the canonical mapper (the same one the sequence-only entry point uses), with the program bake --
+  mapDecodedSequence(*decoded, *abiRow, options, out, unmapped,
+                     ctx.phase.bake.active() ? &ctx.phase.bake : nullptr);
 
   // ---- 8. the full-set report -----------------------------------------------------------------
   buildSetReport(set, out.mml, options, abiRow->id, abiLabel(*abiRow), abiChoice.value.source,

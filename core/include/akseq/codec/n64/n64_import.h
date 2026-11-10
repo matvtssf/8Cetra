@@ -55,15 +55,23 @@
 //     when present and its index count agrees with the set's Sequence blobs, `collectSm64ProgramUses` resolves
 //     every note's (bank, instrument operand, key), and `buildN64Bank` transcodes the used samples into a PS1
 //     bank. `result.bank`, `samples`, `instrumentRows`, `programArtIds` and `hasBank = true` are filled.
+//     THE PROGRAM BAKE (docs/167 §167.5.3, docs/168 §168.6 N3) runs on top of that hand-off: every model note
+//     is resolved through the SAME walk's `N64ProgramUseSite` list to its use, that use's
+//     `N64BankBuild::modelProgram` (the 0xA1 operand: melodic 0..63, drums 64+index) is looked up, and a
+//     canonical `0xA1 ProgramChange` is emitted on the note's track whenever the program changes (so key
+//     splits and drums carry their own 0xA1). An unresolved note emits nothing, keeps the previous program,
+//     and is counted (`unresolvedProgramNotes`). The sequence-only entry point has no bank, so it bakes no
+//     program changes - its report line says so.
 //   * Zelda64 (`OotSoundfont`, docs/168 N2's parallel task — NOT BUILT yet): the AudioTables payload's
 //     SoundfontTable / SampleBankTable / SequenceFontList tables are parsed, the sequence's font list is
 //     resolved (docs/166 §3.4 law over the payload's raw `SequenceFontList` aux), each referenced soundfont
 //     is parsed with `parseSoundfont`, and every sample's payload span is resolved with `resolveSampleSpan`.
 //     Then `buildN64Bank` is ATTEMPTED and its named refusal (the OotSoundfont model) is reported: the result
 //     is the sequence's canonical model with an EMPTY bank, `hasBank == false`, a `bankLabel` that says the
-//     bank was not built and WHY, and the parsed font/sample tallies. This is a DEGRADED import, never a crash
-//     and never a half-built bank. When the parallel transcode lands, `buildN64Bank` starts succeeding and
-//     `buildZeldaBankForSet` wires the built bank (the same code path, one branch).
+//     bank was not built and WHY, and the parsed font/sample tallies. NO 0xA1 events are invented for it
+//     (there is no bank to point them at). This is a DEGRADED import, never a crash and never a half-built
+//     bank. When the parallel transcode lands, the builder's uses become the bake's input through the same
+//     plan and the branch wires up without a second mapping path.
 //
 // DEGRADED vs REFUSED. A STRUCTURAL fault is a named `base::Result` error and produces no half-import: a bad
 // set envelope, no Sequence blob, an out-of-range sequence index, an unknown/contradictory ABI, a corrupt
@@ -266,6 +274,9 @@ struct N64ImportStats {
   int reverbIndexSites = 0; // source reverb PRESET index sites (G3b: no model home, counted)
   int legatoEvents = 0;     // 0xD0/0xD1
   int programSites = 0;     // channels that state an instrument/soundfont (deferred to N2)
+  int programChanges = 0;   // 0xA1 ProgramChange events baked from the resolved program uses
+                            // (docs/167 §167.5.3; a built bank is required - see `BankBuilt` below)
+  int unresolvedProgramNotes = 0;  // notes whose source use did not resolve: no 0xA1, previous program kept
 
   // ---- effect classes COUNTED, NOT CARRIED (each named in diagnostics when non-zero) ----
   int priorityEvents = 0;

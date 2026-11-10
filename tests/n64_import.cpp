@@ -1818,6 +1818,30 @@ void testSetDeliberateBreaks() {
                 dropped, mapped);
   }
 
+  // (1b) THE 0xA1 BAKE. The wrong-samples defect this round fixes was the model carrying no ProgramChange at
+  // all: every note then played the bank's default articulation. A bake that silently disappears leaves the
+  // track with zero 0xA1 events while the bank still has a program map - that contrast is the break.
+  {
+    const long long programEvents =
+        good.value.sequence.tracks.empty()
+            ? 0
+            : static_cast<long long>(countOpcode(good.value.sequence.tracks[0], 0xA1));
+    std::printf("  deliberate break: 0xA1 events %lld vs pinned %lld (a dropped bake would be 0)\n",
+                programEvents, static_cast<long long>(good.value.stats.programChanges));
+    if (programEvents == 0) {
+      ++gFailed;
+      std::printf("  FAIL: breaks: DELIBERATE BREAK - the 0xA1 program bake is missing: the full-set model has "
+                  "NO ProgramChange, so every note plays the default articulation\n");
+    } else {
+      ++gPassed;
+      std::printf("  PASS: breaks: DELIBERATE BREAK - a dropped 0xA1 bake would leave 0 program events; the "
+                  "full-set model carries the pinned events\n");
+    }
+    checkPinned(programEvents, 1, "breaks: the SM64 full-set fixture bakes exactly one 0xA1");
+    checkPinned(good.value.stats.programChanges, 1, "breaks: stats.programChanges counts the baked event");
+    checkPinned(good.value.stats.unresolvedProgramNotes, 0, "breaks: no note was left unresolved");
+  }
+
   // (2) A BANK-PATH FAULT must DEGRADE the same set (a value with hasBank == false and a named reason line),
   // never refuse the sequence half and never silently keep a half-built bank. Both counts are printed.
   N64ImportOptions refusing;
@@ -1876,8 +1900,8 @@ std::vector<std::string> sm64FullSetReport() {
       "emitted on change; the canonical model has no per-note velocity - P1/G1) - 1 0xA8 event(s) emitted",
       "engine IO: 1 sequence IO/message command(s) dropped; they trigger engine-side sound and are not a "
       "music lane (G11)",
-      "program: 1 channel(s) select an instrument/soundfont; the bank is built and the program uses are "
-      "resolved, but the 0xA1 program-change bake into the tracks is the playback increment (N3)",
+      "program: 1 channel(s) select an instrument/soundfont; 1 0xA1 ProgramChange event(s) baked from the "
+      "resolved uses (docs/167 §167.5.3); 0 note(s) had no resolved use and keep the track's previous program",
   };
 }
 
@@ -1913,11 +1937,14 @@ void testSetSm64FullSet() {
   checkPinned(result.stats.sourceCommands, 12, "sm64-set: sourceCommands");
   checkPinned(result.stats.keptTracks, 1, "sm64-set: keptTracks");
   checkPinned(result.stats.notes, 1, "sm64-set: model notes");
-  checkPinned(result.stats.emittedEvents, 4, "sm64-set: emitted events (tempo + expression + note + End)");
+  checkPinned(result.stats.emittedEvents, 5,
+              "sm64-set: emitted events (tempo + 0xA1 + expression + note + End)");
   checkPinned(result.stats.tempoEvents, 1, "sm64-set: tempo events");
   checkPinned(result.stats.velocityBakedNotes, 1, "sm64-set: source velocity fields");
   checkPinned(result.stats.expressionEvents, 1, "sm64-set: baked Expression events");
   checkPinned(result.stats.programSites, 1, "sm64-set: program selection sites");
+  checkPinned(result.stats.programChanges, 1, "sm64-set: the 0xA1 program bake emitted one event");
+  checkPinned(result.stats.unresolvedProgramNotes, 0, "sm64-set: no note was left without a program");
   checkPinned(result.stats.engineEvents, 1, "sm64-set: engine IO (seq_initchannels) counted");
   checkPinned(result.stats.droppedEvents, 1, "sm64-set: droppedEvents totals the engine-IO class");
   checkPinned(result.stats.loops, 0, "sm64-set: no caller loop => no loop pair");
@@ -1940,6 +1967,47 @@ void testSetSm64FullSet() {
     }
     checkPinned(static_cast<long long>(track.events.back().opcode), 0xA0, "sm64-set: the track ends on 0xA0");
     checkPinned(track.events.back().tick, 25, "sm64-set: End one tick after the layer's 24-tick end");
+  }
+
+  // ---- THE 0xA1 PROGRAM BAKE (the wrong-samples fix): the model must select the bank's program, and the
+  // sequence-only path (no bank) must NOT invent one. That contrast is what fails if the bake is dropped.
+  {
+    const auto program = eventsWithOpcode(track, 0xA1);
+    checkPinned(static_cast<long long>(program.size()), 1, "sm64-set: one 0xA1 ProgramChange event");
+    if (!program.empty()) {
+      checkPinned(program[0]->tick, 0, "sm64-set: the 0xA1 lands on the note's tick");
+      checkPinned(program[0]->operand, 0, "sm64-set: the 0xA1 selects the bank's program 0");
+      check(program[0]->category == Category::Control, "sm64-set: 0xA1 is Category::Control");
+      checkPinned(program[0]->operandBytes, 1, "sm64-set: 0xA1 carries one program byte");
+      const int programOperand = program[0]->operand;
+      if (programOperand >= 0 && static_cast<std::size_t>(programOperand) < result.bank.programMap.size() &&
+          !result.samples.empty()) {
+        checkPinned(result.bank.programMap[static_cast<std::size_t>(programOperand)],
+                    result.samples[0].modelProgram,
+                    "sm64-set: the 0xA1 operand resolves to the use's articulation");
+      }
+      bool beforeNote = false;
+      for (const Event& event : track.events) {
+        if (event.tick == program[0]->tick && event.category == Category::Note) {
+          beforeNote = program[0]->offset < event.offset;
+        }
+      }
+      check(beforeNote, "sm64-set: the 0xA1 precedes the note it governs at the same tick");
+    }
+    // NEGATIVE CONTROL: the sequence-only entry point has no bank, so it must carry NO program events.
+    MmlDecodeOptions decodeOptions;
+    decodeOptions.length = static_cast<std::uint32_t>(stream.size());
+    MmlDecodeStats controlStats;
+    const auto decoded = decodeMmlSequence(stream, MmlAbiId::Sm64, decodeOptions, &controlStats);
+    check(decoded.ok(), "sm64-set: the fixture stream decodes for the sequence-only control");
+    if (decoded.ok()) {
+      const auto sequenceOnly = importN64SequenceOnly(*decoded, abiOf(MmlAbiId::Sm64));
+      check(sequenceOnly.ok(), "sm64-set: the sequence-only control imports");
+      if (sequenceOnly.ok() && !sequenceOnly.value.sequence.tracks.empty()) {
+        checkPinned(static_cast<long long>(countOpcode(sequenceOnly.value.sequence.tracks[0], 0xA1)), 0,
+                    "sm64-set: the sequence-only path emits no 0xA1 (no bank => no invented program)");
+      }
+    }
   }
 
   // ---- the BANK half: the transcode actually happened ----
@@ -2065,8 +2133,8 @@ std::vector<std::string> zeldaBuiltReport() {
       "emitted on change; the canonical model has no per-note velocity - P1/G1) - 1 0xA8 event(s) emitted",
       "engine IO: 2 sequence IO/message command(s) dropped; they trigger engine-side sound and are not a "
       "music lane (G11)",
-      "program: 1 channel(s) select an instrument/soundfont; the bank is built and the program uses are "
-      "resolved, but the 0xA1 program-change bake into the tracks is the playback increment (N3)",
+      "program: 1 channel(s) select an instrument/soundfont; 1 0xA1 ProgramChange event(s) baked from the "
+      "resolved uses (docs/167 §167.5.3); 0 note(s) had no resolved use and keep the track's previous program",
   };
 }
 
@@ -2125,6 +2193,8 @@ void testSetZeldaBuilt() {
   checkPinned(result.stats.velocityBakedNotes, 1, "oot-set: source velocity fields");
   checkPinned(result.stats.expressionEvents, 1, "oot-set: baked Expression events");
   checkPinned(result.stats.programSites, 1, "oot-set: program selection sites");
+  checkPinned(result.stats.programChanges, 1, "oot-set: the 0xA1 program bake emitted one event");
+  checkPinned(result.stats.unresolvedProgramNotes, 0, "oot-set: no note was left without a program");
   checkPinned(result.stats.engineEvents, 2, "oot-set: engine IO (runseq + initchan) counted");
   checkPinned(result.stats.droppedEvents, 2, "oot-set: droppedEvents totals the engine-IO class");
   checkPinned(result.stats.decode.commands, 13, "oot-set: walker command census");
@@ -2136,6 +2206,19 @@ void testSetZeldaBuilt() {
   checkPinned(result.sequence.reverbType, 0, "oot-set: no send stated => header stays dry");
   const Track& track = result.sequence.tracks[0];
   checkNoteSpans(track, {{0, 60, 6}}, "oot-set: the note (gate 128/256 of delay 12 -> 6 ticks)");
+  {
+    // THE 0xA1 BAKE on the Zelda64 path (the same hand-off as SM64: use -> modelProgram -> ProgramChange).
+    const auto program = eventsWithOpcode(track, 0xA1);
+    checkPinned(static_cast<long long>(program.size()), 1, "oot-set: one 0xA1 ProgramChange event");
+    if (!program.empty() && !result.samples.empty()) {
+      checkPinned(program[0]->operand, 0, "oot-set: the 0xA1 selects the bank's program 0");
+      if (static_cast<std::size_t>(program[0]->operand) < result.bank.programMap.size()) {
+        checkPinned(result.bank.programMap[static_cast<std::size_t>(program[0]->operand)],
+                    result.samples[0].modelProgram,
+                    "oot-set: the 0xA1 operand resolves to the use's articulation");
+      }
+    }
+  }
   checkPinned(static_cast<long long>(track.events.back().opcode), 0xA0, "oot-set: the track ends on 0xA0");
   checkPinned(track.events.back().tick, 13, "oot-set: End one tick after the layer's 12-tick end");
   {
@@ -2227,6 +2310,10 @@ void testSetZeldaDegradedNoUses() {
   checkPinned(static_cast<long long>(result.sequence.noteCount), 1, "oot-degraded: model note count");
   checkPinned(result.stats.notes, 1, "oot-degraded: notes written to the model");
   checkPinned(result.stats.programSites, 0, "oot-degraded: no instrument was selected");
+  checkPinned(result.stats.programChanges, 0, "oot-degraded: no 0xA1 program changes (no bank)");
+  checkPinned(result.stats.unresolvedProgramNotes, 0, "oot-degraded: no bake ran, so no unresolved tally");
+  checkPinned(static_cast<long long>(countOpcode(result.sequence.tracks[0], 0xA1)), 0,
+              "oot-degraded: no 0xA1 ProgramChange is invented when the bank is empty");
   checkPinned(result.stats.decode.commands, 12, "oot-degraded: walker command census");
   checkPinned(result.stats.sourceCommands, 12, "oot-degraded: sourceCommands");
 

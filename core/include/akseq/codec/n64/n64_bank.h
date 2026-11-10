@@ -294,10 +294,24 @@ struct N64ProgramUse {
   int trackIndex = 0;
 };
 
+// ONE note's program-resolution site, in the SAME walk `collectSm64ProgramUses` performs. The importer turns
+// these into the model's `0xA1 ProgramChange` events (docs/167 §167.5.3 / docs/168 §168.6 N3): every note has
+// exactly one site; `useIndex` indexes `N64ProgramUseList::uses` (and therefore `N64BankBuild::modelProgram`)
+// when the note resolved to a use, or is -1 when the note could not be turned into one (counted in
+// `unresolvedOperands` / described by a diagnostic). Sites are recorded in walk order, per (channel, layer).
+struct N64ProgramUseSite {
+  int channel = 0;        // MmlChannel::index
+  int layer = 0;          // MmlLayer::index
+  int noteOrdinal = 0;    // index among this layer's notes that had a usable key, in walk order
+  int key = 0;            // the note's absolute key
+  int useIndex = -1;      // into N64ProgramUseList::uses, or -1 (unresolved)
+};
+
 // The result of collecting a song's uses from a decoded sequence: the unique uses plus what the
 // collection had to refuse. This is the N1 -> N2 hand-off, kept a value so the importer can print it.
 struct N64ProgramUseList {
   std::vector<N64ProgramUse> uses;
+  std::vector<N64ProgramUseSite> sites;  // one per note with a usable key, in walk order (the bake's input)
   int notes = 0;                      // note commands seen
   int notesWithoutKey = 0;            // a note the decoder could not give a key (Pitch -1)
   int usesDeduped = 0;                // repeated (soundfont, kind, operand, key) pairs

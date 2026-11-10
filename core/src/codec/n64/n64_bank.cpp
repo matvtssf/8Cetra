@@ -782,8 +782,10 @@ N64ProgramUseList collectSm64ProgramUses(const MmlSequence& sequence, const MmlA
   std::set<std::tuple<int, int, int, int>> seen;
   bool warnedNoBankSet = false;
 
+  // Returns the index of the (existing or new) use, or -1 when the note cannot be expressed as one. The
+  // returned index is what N64ProgramUseSite::useIndex carries to the importer's 0xA1 bake.
   const auto addUse = [&](int bankOperand, int operand, int key, int trackIndex,
-                          N64UseKind forcedKind) {
+                          N64UseKind forcedKind) -> int {
     int effective = operand;
     const N64UseKind kind =
         forcedKind == N64UseKind::ChannelInstrument ? forcedKind : classifyOperand(abi, operand, &effective);
@@ -803,18 +805,27 @@ N64ProgramUseList collectSm64ProgramUses(const MmlSequence& sequence, const MmlA
       list.diagnostics.push_back("bank select operand " + std::to_string(bankOperand) +
                                  " is outside the sequence's " + std::to_string(bankSet.size()) +
                                  "-bank set");
-      return;
+      return -1;
     }
     if (kind == N64UseKind::Unknown) {
       ++list.unresolvedOperands;
       list.diagnostics.push_back("instrument operand " + std::to_string(operand) +
                                  " is outside every range the ABI defines");
-      return;
+      return -1;
     }
     const int dedupeKey = static_cast<int>(kind);
     if (!seen.emplace(soundfont, dedupeKey, operand, key).second) {
       ++list.usesDeduped;
-      return;
+      // The duplicate resolves to the use already collected; find its index (the set is keyed by the same
+      // tuple, so a linear scan over `uses` is exact and the list is small).
+      for (std::size_t i = 0; i < list.uses.size(); ++i) {
+        const N64ProgramUse& use = list.uses[i];
+        if (use.soundfont == soundfont && static_cast<int>(use.kind) == dedupeKey &&
+            use.operand == operand && use.key == key) {
+          return static_cast<int>(i);
+        }
+      }
+      return -1;
     }
     N64ProgramUse use;
     use.soundfont = soundfont;
@@ -824,6 +835,7 @@ N64ProgramUseList collectSm64ProgramUses(const MmlSequence& sequence, const MmlA
     use.trackIndex = trackIndex;
     list.uses.push_back(use);
     if (kind == N64UseKind::ChannelInstrument) ++list.channelInstrumentUses;
+    return static_cast<int>(list.uses.size()) - 1;
   };
 
   for (const MmlChannel& channel : sequence.channels) {
@@ -832,6 +844,7 @@ N64ProgramUseList collectSm64ProgramUses(const MmlSequence& sequence, const MmlA
     if (channelOperand < 0) channelOperand = -1;
     for (const MmlLayer& layer : channel.layers) {
       int layerOperand = -1;
+      int noteOrdinal = 0;  // index among this layer's usable-key notes, matching N64ProgramUseSite
       for (const MmlCommand& command : layer.commands) {
         switch (command.kind) {
           case MmlCommandKind::Instrument:
@@ -861,6 +874,7 @@ N64ProgramUseList collectSm64ProgramUses(const MmlSequence& sequence, const MmlA
         }
         const int key = command.key;
         const int trackIndex = channel.index * 4 + layer.index;
+        int useIndex = -1;
         if (layerOperand >= 0) {
           const int operand = layerOperand & 0xFF;
           if (operand == static_cast<int>(abi.channelInstrumentSentinel)) {
@@ -872,20 +886,30 @@ N64ProgramUseList collectSm64ProgramUses(const MmlSequence& sequence, const MmlA
               list.diagnostics.push_back("note at track " + std::to_string(trackIndex) +
                                          " uses the 0xFF channel-instrument sentinel but no channel "
                                          "instrument was selected");
-              continue;
+            } else {
+              ++list.channelInstrumentUses;
+              useIndex = addUse(bankOperand, channelOperand, key, trackIndex, N64UseKind::Unknown);
             }
-            ++list.channelInstrumentUses;
-            addUse(bankOperand, channelOperand, key, trackIndex, N64UseKind::Unknown);
           } else {
-            addUse(bankOperand, operand, key, trackIndex, N64UseKind::Unknown);
+            useIndex = addUse(bankOperand, operand, key, trackIndex, N64UseKind::Unknown);
           }
         } else if (channelOperand >= 0) {
-          addUse(bankOperand, channelOperand, key, trackIndex, N64UseKind::Unknown);
+          useIndex = addUse(bankOperand, channelOperand, key, trackIndex, N64UseKind::Unknown);
         } else {
           ++list.unresolvedOperands;
           list.diagnostics.push_back("note at track " + std::to_string(trackIndex) +
                                      " sounds before any instrument was selected");
         }
+        // One site per note with a usable key, in walk order: the importer's 0xA1 bake walks the same
+        // notes in the same order and uses `useIndex` (+ `N64BankBuild::modelProgram`) to pick the
+        // program operand. A -1 site is a note the bank cannot voice; it gets no 0xA1 and is counted.
+        N64ProgramUseSite site;
+        site.channel = channel.index;
+        site.layer = layer.index;
+        site.noteOrdinal = noteOrdinal++;
+        site.key = key;
+        site.useIndex = useIndex;
+        list.sites.push_back(site);
       }
     }
   }
@@ -2550,7 +2574,10 @@ N64ProgramUseList collectZelda64ProgramUses(const MmlSequence& sequence, const M
                                              std::span<const int> fontIds) {
   N64ProgramUseList list;
   std::set<std::tuple<int, int, int, int>> seen;
-  const auto addUse = [&](int fontOperand, int operand, int key, int trackIndex, N64UseKind forcedKind) {
+  // Returns the index of the (existing or new) use, or -1 when the note cannot be expressed as one - the
+  // value N64ProgramUseSite::useIndex carries to the importer's 0xA1 bake (docs/167 §167.5.3).
+  const auto addUse = [&](int fontOperand, int operand, int key, int trackIndex,
+                          N64UseKind forcedKind) -> int {
     int effective = operand;
     const N64UseKind kind =
         forcedKind == N64UseKind::ChannelInstrument ? forcedKind : classifyOperand(abi, operand, &effective);
@@ -2560,17 +2587,24 @@ N64ProgramUseList collectZelda64ProgramUses(const MmlSequence& sequence, const M
       list.diagnostics.push_back("font operand " + std::to_string(fontOperand) +
                                  " is outside the sequence's " + std::to_string(fontIds.size()) +
                                  "-entry gSequenceFontTable list");
-      return;
+      return -1;
     }
     if (kind == N64UseKind::Unknown) {
       ++list.unresolvedOperands;
       list.diagnostics.push_back("instrument operand " + std::to_string(operand) +
                                  " is outside every range the ABI defines");
-      return;
+      return -1;
     }
     if (!seen.emplace(fontId, static_cast<int>(kind), operand, key).second) {
       ++list.usesDeduped;
-      return;
+      for (std::size_t i = 0; i < list.uses.size(); ++i) {
+        const N64ProgramUse& use = list.uses[i];
+        if (use.soundfont == fontId && static_cast<int>(use.kind) == static_cast<int>(kind) &&
+            use.operand == operand && use.key == key) {
+          return static_cast<int>(i);
+        }
+      }
+      return -1;
     }
     N64ProgramUse use;
     use.soundfont = fontId;
@@ -2580,6 +2614,7 @@ N64ProgramUseList collectZelda64ProgramUses(const MmlSequence& sequence, const M
     use.trackIndex = trackIndex;
     list.uses.push_back(use);
     if (kind == N64UseKind::ChannelInstrument) ++list.channelInstrumentUses;
+    return static_cast<int>(list.uses.size()) - 1;
   };
 
   for (const MmlChannel& channel : sequence.channels) {
@@ -2589,6 +2624,7 @@ N64ProgramUseList collectZelda64ProgramUses(const MmlSequence& sequence, const M
     for (const MmlLayer& layer : channel.layers) {
       int layerOperand = -1;
       int layerTransposition = 0;
+      int noteOrdinal = 0;  // index among this layer's usable-key notes, matching N64ProgramUseSite
       for (const MmlCommand& command : layer.commands) {
         switch (command.kind) {
           case MmlCommandKind::Instrument:
@@ -2628,35 +2664,48 @@ N64ProgramUseList collectZelda64ProgramUses(const MmlSequence& sequence, const M
         }
         const int key = command.key;
         const int trackIndex = channel.index * 4 + layer.index;
+        int useIndex = -1;
         int operand = layerOperand >= 0 ? (layerOperand & 0xFF) : (channelOperand >= 0 ? (channelOperand & 0xFF) : -1);
         if (operand < 0) {
           ++list.unresolvedOperands;
           list.diagnostics.push_back("note at track " + std::to_string(trackIndex) +
                                      " sounds before any instrument was selected");
-          continue;
-        }
-        if (layerOperand >= 0 && operand == static_cast<int>(abi.channelInstrumentSentinel)) {
-          // The layer's sentinel means "use the channel's instrument" (docs/166 §7.2).
-          if (channelOperand < 0) {
-            ++list.channelInstrumentUses;
-            ++list.unresolvedOperands;
-            list.diagnostics.push_back("note at track " + std::to_string(trackIndex) +
-                                       " uses the 0xFF channel-instrument sentinel but no channel instrument "
-                                       "was selected");
-            continue;
+        } else {
+          if (layerOperand >= 0 && operand == static_cast<int>(abi.channelInstrumentSentinel)) {
+            // The layer's sentinel means "use the channel's instrument" (docs/166 §7.2).
+            if (channelOperand < 0) {
+              ++list.channelInstrumentUses;
+              ++list.unresolvedOperands;
+              list.diagnostics.push_back("note at track " + std::to_string(trackIndex) +
+                                         " uses the 0xFF channel-instrument sentinel but no channel instrument "
+                                         "was selected");
+              operand = -1;
+            } else {
+              ++list.channelInstrumentUses;
+              operand = channelOperand & 0xFF;
+            }
           }
-          ++list.channelInstrumentUses;
-          operand = channelOperand & 0xFF;
+          if (operand >= 0) {
+            // The SFX list is indexed by the engine's sfx id, not by the note: `(layerTransposition << 6) +
+            // semitone` (decomp seqplayer.c:918-923), where semitone already carries the transpositions.
+            if (operand == static_cast<int>(abi.sfxListOperand)) {
+              const int semitone = key + channelTransposition + layerTransposition;
+              const int sfxId = (layerTransposition << 6) + semitone;
+              useIndex = addUse(fontOperand, operand, sfxId, trackIndex, N64UseKind::Unknown);
+            } else {
+              useIndex = addUse(fontOperand, operand, key, trackIndex, N64UseKind::Unknown);
+            }
+          }
         }
-        // The SFX list is indexed by the engine's sfx id, not by the note: `(layerTransposition << 6) +
-        // semitone` (decomp seqplayer.c:918-923), where semitone already carries the transpositions.
-        if (operand == static_cast<int>(abi.sfxListOperand)) {
-          const int semitone = key + channelTransposition + layerTransposition;
-          const int sfxId = (layerTransposition << 6) + semitone;
-          addUse(fontOperand, operand, sfxId, trackIndex, N64UseKind::Unknown);
-          continue;
-        }
-        addUse(fontOperand, operand, key, trackIndex, N64UseKind::Unknown);
+        // One site per note with a usable key, in walk order: the importer's 0xA1 bake walks the same notes
+        // and uses `useIndex` + `N64BankBuild::modelProgram` to pick the program operand (docs/167 §167.5.3).
+        N64ProgramUseSite site;
+        site.channel = channel.index;
+        site.layer = layer.index;
+        site.noteOrdinal = noteOrdinal++;
+        site.key = key;
+        site.useIndex = useIndex;
+        list.sites.push_back(site);
       }
     }
   }
