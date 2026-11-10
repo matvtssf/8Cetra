@@ -689,8 +689,10 @@ std::vector<std::string> gapReport() {
       "increment could carry (G3b/P3)",
       "priority: 1 channel(s) state a note priority; the canonical model has no priority operand and the "
       "allocation profile has no source-priority rule, so it is counted and not modelled (G2/P2)",
-      "pitch offset: 1 bend/bendfine/freqscale command(s); the canonical note key is an integer semitone and "
-      "the model has no static pitch-offset lane, so they are counted and not carried (G5/P5)",
+      "pitch offset: 1 bend/bendfine/freqscale command(s) carried as the model's persistent 0xC0 Transpose "
+      "+ 0xD8 Tuning registers (the source's channel freqScale register: bend 2^(v/127), bendfine 2^(v/762), "
+      "freqscale v/32768; a layer bendfine composes on top; 2 model event(s); the D8 residual grid is 9.375 "
+      "cents, worst rounding error 4.7 cents - the G5/P5 fix, 2026-11-10 audit)",
       "vibrato: 2 vibrato command(s) counted and not converted: the model's 0xB4/0xB5 arm is a divisor on the "
       "Player's own LFO clock, and the source byte->rate/depth law is documented for SM64 only while OoT/MM's "
       "unit law is unstated (docs/165 §7.5, docs/166 §4.7, docs/167 §167.4)",
@@ -736,7 +738,10 @@ void testGaps() {
   checkEq(result.stats.unmappedEvents, 2, "gaps: unmappedEvents (mute + unknown)");
   checkEq(result.stats.unknownCommands, 1, "gaps: unknownCommands");
   checkEq(result.stats.programSites, 1, "gaps: programSites (the soundfont summary)");
-  checkEq(result.stats.droppedEvents, 10, "gaps: droppedEvents totals the dropped classes");
+  checkEq(result.stats.droppedEvents, 9,
+          "gaps: droppedEvents totals the dropped classes (the bend site is carried now, not dropped)");
+  checkEq(result.stats.bendCarryEvents, 2,
+          "gaps: the bend carry wrote 0xC0 + 0xD8 (bend 10 -> 12*10/127 = 0.9449 st -> whole 1, raw -1)");
   checkEq(result.stats.velocityBakedNotes, 2, "gaps: velocityBakedNotes");
   checkEq(result.stats.expressionEvents, 1, "gaps: expressionEvents (one change, then the same value)");
   checkEq(result.stats.notes, 2, "gaps: notes still import (a gap is not a failure)");
@@ -2341,6 +2346,214 @@ void testSetZeldaDegradedNoUses() {
   checkReport(result.stats.diagnostics, zeldaDegradedNoUsesReport(), "oot-degraded");
 }
 
+// ---- [11] the pitch-bend carry --------------------------------------------------------------------
+//
+// The G5/P5 fix (2026-11-10 audit round). The source's pitch offset is ONE channel register
+// (`channel->freqScale`, decomp seqplayer.c:1391/:1398/:1405): `bend` writes 2^(v/127), `bendfine` 2^(v/762),
+// `freqscale` v/32768, and the register multiplies every note until the next command replaces it. Layer
+// `bendfine` (0xCE) is the same one scope down (`layer->bend`, applied at note time, seqplayer.c:840/:1033)
+// and composes multiplicatively - additively in semitones - with the channel register.
+//
+// The model carries both scopes as the Player's two PERSISTENT absolute pitch registers: 0xC0 Transpose
+// (whole semitones) plus 0xD8 Tuning (absolute residual, 9.375-cent grid). 0xA4 slides are the WRONG carrier
+// because the Player clears a slide at every note-on, which would drop state the engine keeps.
+//
+// Hand-computed expectations (offset semitones = 12*log2(multiplier); D8 raw r carries r*12/128 semitones):
+//   bend 64            12*64/127 = 6.047244 st -> whole 6, residual 0.047244 st -> raw round(0.5039) = 1
+//                      (the discriminator: the wrong 2^(v/128) law lands exactly on 6.0 with residual raw 0)
+//   bendfine 127       12*127/762 = 2.0 st EXACTLY -> whole 2, raw 0
+//   freqscale 16384    16384/32768 = 0.5 -> -12 st -> whole -12, raw 0
+//   bend -127          12*-127/127 = -12 st -> whole -12, raw 0
+//   layer bendfine 64  12*64/762 = 1.007879 st over a channel bend of 0 -> merged 1.007879 -> whole 1, raw 0
+//   then bend 13       channel 12*13/127 = 1.228346 + layer 1.007879 = 2.236226 -> whole 2, raw round(2.5197) = 3
+//   then bend -64      channel 12*-64/127 = -6.047244 + layer 1.007879 = -5.039365 -> whole -5, raw 0
+//                      (the layer contribution SURVIVES the later channel bend - the composition pin)
+void testBendCarry() {
+  std::printf("[11] the pitch-bend carry: 0xC0+0xD8 persistent registers, both scopes, the composition\n");
+
+  // ---- fixture A: channel scope, one command of each spelling ------------------------------------
+  MmlSequence mml;
+  mml.abi = MmlAbiId::Sm64;
+  mml.tempo.push_back(MmlTempo{0, 120});
+  mml.endTick = 48;
+  MmlChannel channel;
+  channel.index = 0;
+  channel.present = true;
+  channel.priority = 0;
+  channel.program = -1;
+  channel.soundfont = -1;
+  channel.endTick = 48;
+  MmlLayer layer;
+  layer.index = 0;
+  layer.endTick = 48;
+  layer.commands.push_back(layerNote(0, 60, 8, 100));
+  layer.commands.push_back(layerNote(24, 62, 8, 100));
+  channel.layers.push_back(std::move(layer));
+  mml.channels.push_back(std::move(channel));
+  placeChannelCommands(mml.channels[0], mml.channels[0].layers[0],
+                       {channelCommand(MmlCommandKind::Bend, 8, {64}),
+                        channelCommand(MmlCommandKind::BendFine, 16, {127}),
+                        channelCommand(MmlCommandKind::FreqScale, 32, {(16384 >> 8) & 0xFF, 16384 & 0xFF}),
+                        channelCommand(MmlCommandKind::Bend, 40, {129})});  // 129 as int8 is -127
+
+  const auto imported = importN64SequenceOnly(mml, abiOf(MmlAbiId::Sm64));
+  check(imported.ok(), "bend: import succeeds");
+  if (!imported.ok()) return;
+  const N64Import& result = imported.value;
+  checkEq(result.stats.pitchBendEvents, 4, "bend: four sites counted");
+  check(result.stats.droppedEvents == 0, "bend: carried sites are NOT part of droppedEvents");
+
+  const Track& track = result.sequence.tracks.at(0);
+  // Collect the carried registers in tick order.
+  std::vector<std::array<int, 3>> carries;  // {tick, 0xC0 operand (signed), 0xD8 raw (signed)}
+  int c0Seen = 0;
+  int d8Seen = 0;
+  for (const Event& event : track.events) {
+    if (event.category != Category::Control) continue;
+    if (event.opcode == 0xC0) {
+      ++c0Seen;
+      carries.push_back({static_cast<int>(event.tick),
+                         static_cast<std::int8_t>(event.raw[0]), -1000});
+    } else if (event.opcode == 0xD8) {
+      ++d8Seen;
+      carries.push_back({static_cast<int>(event.tick), -1000,
+                         static_cast<std::int8_t>(event.raw[0])});
+    }
+  }
+  const auto carryAt = [&carries](int tick) {
+    std::array<int, 2> out{0, 0};  // {whole, raw}
+    for (const auto& entry : carries) {
+      if (entry[0] != tick) continue;
+      if (entry[1] != -1000) out[0] = entry[1];
+      if (entry[2] != -1000) out[1] = entry[2];
+    }
+    return out;
+  };
+  checkEq(static_cast<long long>(c0Seen), 3, "bend: three 0xC0 Transpose events");
+  checkEq(static_cast<long long>(d8Seen), 2, "bend: two 0xD8 Tuning events (raw changes only)");
+
+  const auto wholeOf = [](const std::array<int, 2>& c) { return c[0]; };
+  const auto rawOf = [](const std::array<int, 2>& c) { return c[1]; };
+  checkEq(wholeOf(carryAt(8)), 6, "bend 64: whole part is 6");
+  checkEq(rawOf(carryAt(8)), 1, "bend 64: the residual raw is 1 (the 2^(v/127) law, not 2^(v/128))");
+  checkEq(wholeOf(carryAt(16)), 2, "bendfine 127: whole part is 2 (12*127/762 is exact)");
+  checkEq(rawOf(carryAt(16)), 0, "bendfine 127: residual is zero");
+  checkEq(wholeOf(carryAt(32)), -12, "freqscale 16384: whole part is -12 (half rate)");
+  // bend -127 at tick 40 wants -12 st again: the registers ALREADY hold -12 from the freqscale, so the
+  // carry correctly writes nothing new - no event exists at tick 40 and the state stays at tick 32's -12.
+  bool wroteAt40 = false;
+  for (const auto& entry : carries) {
+    if (entry[0] == 40) wroteAt40 = true;
+  }
+  check(!wroteAt40, "bend -127 after -12: a redundant state write is correctly skipped (no event at 40)");
+  checkEq(result.stats.bendCarryEvents, 5, "bend: five model events written (the last bend is a no-op)");
+  checkEq(result.stats.bendClampEvents, 0, "bend: nothing clamped in this fixture");
+
+  // THE CARRY IS THE SOURCE'S OFFSET, within the named D8 grid (half a step = 4.69 cents).
+  const auto carriedSt = [](const std::array<int, 2>& c) {
+    return static_cast<double>(c[0]) + static_cast<double>(c[1]) * 12.0 / 128.0;
+  };
+  checkNear(carriedSt(carryAt(8)), 12.0 * 64.0 / 127.0, 0.047, "bend 64: carried offset within half a D8 step");
+  checkNear(carriedSt(carryAt(16)), 12.0 * 127.0 / 762.0, 1e-9, "bendfine 127: carried offset exact");
+  checkNear(carriedSt(carryAt(32)), -12.0, 1e-9, "freqscale 16384: carried offset exact");
+
+  // ---- fixture B: the layer composition -----------------------------------------------------------
+  MmlSequence mmlB;
+  mmlB.abi = MmlAbiId::Oot;
+  mmlB.tempo.push_back(MmlTempo{0, 120});
+  mmlB.endTick = 48;
+  MmlChannel channelB;
+  channelB.index = 0;
+  channelB.present = true;
+  channelB.priority = 0;
+  channelB.program = -1;
+  channelB.soundfont = -1;
+  channelB.endTick = 48;
+  MmlLayer layerB0;
+  layerB0.index = 0;
+  layerB0.endTick = 48;
+  layerB0.commands.push_back(layerNote(0, 60, 8, 100));
+  channelB.layers.push_back(std::move(layerB0));
+  MmlLayer layerB1;
+  layerB1.index = 1;
+  layerB1.endTick = 48;
+  layerB1.commands.push_back(layerNote(0, 67, 8, 100));
+  channelB.layers.push_back(std::move(layerB1));
+  mmlB.channels.push_back(std::move(channelB));
+  placeChannelCommands(mmlB.channels[0], mmlB.channels[0].layers[0],
+                       {channelCommand(MmlCommandKind::Bend, 5, {0}),
+                        channelCommand(MmlCommandKind::Bend, 20, {13}),
+                        channelCommand(MmlCommandKind::Bend, 26, {192})});  // 192 as int8 is -64
+  // Layer 1's bendfine (the OoT layer 0xCE): it must land on ITS OWN track only, composed with the channel.
+  mmlB.channels[0].layers[1].commands.push_back(
+      commandOf(MmlCommandKind::BendFine, 10, kMmlSectionLayer, {64}));
+
+  const auto importedB = importN64SequenceOnly(mmlB, abiOf(MmlAbiId::Oot));
+  check(importedB.ok(), "bend-layer: import succeeds");
+  if (!importedB.ok()) return;
+  const N64Import& resultB = importedB.value;
+  checkEq(static_cast<long long>(resultB.sequence.tracks.size()), 2, "bend-layer: two model tracks");
+  checkEq(resultB.stats.pitchBendEvents, 4, "bend-layer: four sites (three channel + one layer)");
+  // Track 0 (layer 0): channel bends only. Ticks 5/20/26 with v 0/13/-64.
+  const Track& track0 = resultB.sequence.tracks.at(0);
+  int track0C0 = 0;
+  std::vector<std::pair<int, int>> track0Carries;
+  for (const Event& event : track0.events) {
+    if (event.category == Category::Control && event.opcode == 0xC0) {
+      ++track0C0;
+      track0Carries.emplace_back(static_cast<int>(event.tick), static_cast<std::int8_t>(event.raw[0]));
+    }
+  }
+  checkEq(static_cast<long long>(track0C0), 2, "bend-layer: track 0 carries two channel 0xC0 events");
+  // The bend 0 at tick 5 states the centre with nothing in force: no register is written. Track 0 is
+  // LAYER 0, so its carries are the CHANNEL register only (the layer bendfine lives on track 1).
+  bool wroteC0At5 = false;
+  for (const auto& entry : track0Carries) {
+    if (entry.first == 5) wroteC0At5 = true;
+  }
+  check(!wroteC0At5, "bend-layer: bend 0 with nothing in force writes no register");
+  checkEq(track0Carries[0].first, 20, "bend-layer: track 0's first carry is the tick-20 bend");
+  checkEq(track0Carries[0].second, 1, "bend 13: whole 1");
+  checkEq(track0Carries[1].second, -6,
+          "bend -64 on track 0: whole -6 (channel only: 12*-64/127 = -6.047)");
+  // The channel-only residual at tick 20: 1.228346 - 1 = 0.228346 st -> raw round(2.4357) = 2.
+  int track0RawAt20 = 0;
+  bool sawTrack0Raw = false;
+  for (const Event& event : track0.events) {
+    if (event.category == Category::Control && event.opcode == 0xD8 && event.tick == 20) {
+      track0RawAt20 = static_cast<std::int8_t>(event.raw[0]);
+      sawTrack0Raw = true;
+    }
+  }
+  check(sawTrack0Raw, "bend-layer: track 0 writes a 0xD8 at tick 20");
+  checkEq(track0RawAt20, 2, "bend-layer: track 0 residual raw 2 (channel law only)");
+  // Track 1 (layer 1): the layer's bendfine composes with EVERY channel state that follows it.
+  const Track& track1 = resultB.sequence.tracks.at(1);
+  std::vector<std::pair<int, int>> track1Carries;
+  for (const Event& event : track1.events) {
+    if (event.category == Category::Control && event.opcode == 0xC0) {
+      track1Carries.emplace_back(static_cast<int>(event.tick), static_cast<std::int8_t>(event.raw[0]));
+    }
+  }
+  checkEq(static_cast<long long>(track1Carries.size()), 3, "bend-layer: track 1 carries three 0xC0 events");
+  checkEq(track1Carries[0].first, 10, "bend-layer: the layer's own carry lands at ITS tick 10");
+  checkEq(track1Carries[0].second, 1, "bend-layer: layer bendfine 64 = whole 1 over channel 0");
+  checkEq(track1Carries[1].second, 2, "bend-layer: channel bend 13 composes: 1.228 + 1.008 -> whole 2");
+  checkEq(track1Carries[2].second, -5,
+          "bend-layer: the LAYER CONTRIBUTION SURVIVES the later channel bend (-6.05 + 1.01 -> whole -5)");
+  // The residual on track 1 at tick 20 is the composition discriminator: raw 3.
+  int track1RawAt20 = 0;
+  bool sawRawAt20 = false;
+  for (const Event& event : track1.events) {
+    if (event.category == Category::Control && event.opcode == 0xD8 && event.tick == 20) {
+      track1RawAt20 = static_cast<std::int8_t>(event.raw[0]);
+      sawRawAt20 = true;
+    }
+  }
+  check(sawRawAt20, "bend-layer: track 1 writes a 0xD8 at tick 20");
+  checkEq(track1RawAt20, 3, "bend-layer: composed residual raw 3 (2.236 st -> 2 + 3*12/128)");
+}
+
 // ---- [10] driver ----------------------------------------------------------------------------------
 void testSetImport() {
   std::printf("[10] the N1c full set-image import: bank built, bank degraded, refusals, driver route\n");
@@ -2363,6 +2576,7 @@ int main() {
   testSong();
   testBakeOff();
   testGaps();
+  testBendCarry();
   testLayerPolicy();
   testTrackCeiling();
   testTieLadder();

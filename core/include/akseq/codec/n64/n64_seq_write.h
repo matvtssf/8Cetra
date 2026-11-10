@@ -151,11 +151,14 @@ struct N64WriteStats {
   int expressionEvents = 0;      // carried as a channel command
   int velocityFromExpression = 0;
   int panEvents = 0;
-  int bendEvents = 0;            // 0xA4 slides written as static bends (approximation)
+  int bendEvents = 0;            // static bends written: 0xA4 slide sums (approximation) plus the model's
+                                 // persistent 0xC0 Transpose / 0xD8 Tuning registers (the bend carry's
+                                 // export side; beyond one octave a FreqScale command is written instead)
   int vibratoEvents = 0;
   int reverbEvents = 0;
   int legatoEvents = 0;
-  int transposeFolded = 0;       // model transpose/octave events already reflected in note keys
+  int transposeFolded = 0;       // model octave/relative-transpose events already reflected in note keys
+                                 // (an ABSOLUTE 0xC0 is not folded: it is pitch state, exported as a bend)
   int clampedGates = 0;
   int clampedTempo = 0;
   int clampedLoopCounts = 0;

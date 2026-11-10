@@ -953,6 +953,68 @@ void checkRealAbiAndRoundTrip(const Sequence& model) {
   }
 }
 
+// ---- the bend carry's round trip (the 2026-11-10 audit fix) ---------------------------------------
+//
+// The import writes a source bend as the model's persistent 0xC0 Transpose + 0xD8 Tuning; the writer must
+// carry both back as the ABI's bend command (or a freqscale beyond the bend's octave), or every bent
+// passage exports at the un-bent pitch. Round-trip exactness: round(127 * (12*v/127) / 12) == v, so a
+// bend the import carried decodes back on the same grid step.
+void checkBendCarryRoundTrip() {
+  Sequence seq;
+  seq.ppqn = 48;
+  Track track;
+  track.endTick = 48;
+  track.reachedEnd = true;
+  track.events.push_back(noteEvent(0, 60, 24));
+  track.events.push_back(noteEvent(24, 62, 24));
+  track.events.push_back(controlEvent(0xC0, 8, 6));   // +6 st  -> v = round(127*6/12)      = 64
+  track.events.push_back(controlEvent(0xD8, 16, 2));  // +0.1875 st -> total 6.1875 -> v = 65
+  seq.tracks.push_back(std::move(track));
+
+  n64::N64WriteStats stats;
+  const auto written = n64::writeMmlSequence(seq, n64::MmlAbiId::Sm64, {}, &stats);
+  check(written.ok(), "bend-rt: the bend-carry model writes");
+  if (!written.ok()) return;
+  checkEq(stats.bendEvents, 2, "bend-rt: two static bends written (the C0 step and the D8 move)");
+  checkEq(stats.transposeFolded, 0, "bend-rt: an absolute 0xC0 is NOT folded as if baked into keys");
+
+  n64::MmlDecodeOptions decodeOptions;
+  decodeOptions.length = static_cast<std::uint32_t>(written.value.size());
+  const auto decoded = n64::decodeMmlSequence(written.value, n64::MmlAbiId::Sm64, decodeOptions, nullptr);
+  check(decoded.ok(), "bend-rt: the written bytes decode");
+  if (!decoded.ok()) return;
+  std::vector<std::pair<std::int32_t, int>> bends;  // tick, signed operand
+  for (const n64::MmlChannel& channel : decoded.value.channels) {
+    // The decoder appends channel-context commands to MmlChannel::commands; the layer walk is the fallback
+    // shape (the same trait tests/n64_import.cpp compiles against).
+    bool channelCarries = false;
+    if constexpr (requires { channel.commands; }) {
+      for (const n64::MmlCommand& command : channel.commands) {
+        if (command.kind == n64::MmlCommandKind::Bend) {
+          channelCarries = true;
+          bends.emplace_back(command.tick, static_cast<std::int8_t>(command.args[0]));
+        }
+      }
+    }
+    if (channelCarries) continue;
+    for (const n64::MmlLayer& layer : channel.layers) {
+      for (const n64::MmlCommand& command : layer.commands) {
+        if ((command.section & n64::kMmlSectionChannel) == 0) continue;
+        if (command.kind == n64::MmlCommandKind::Bend) {
+          bends.emplace_back(command.tick, static_cast<std::int8_t>(command.args[0]));
+        }
+      }
+    }
+  }
+  checkEq(static_cast<long long>(bends.size()), 2, "bend-rt: two 0xD3 bend commands decode");
+  if (bends.size() == 2) {
+    checkEq(bends[0].first, 8, "bend-rt: the C0 step lands at its tick");
+    checkEq(bends[0].second, 64, "bend-rt: +6 st round-trips to v 64 (the exactness identity)");
+    checkEq(bends[1].first, 16, "bend-rt: the D8 move lands at its tick");
+    checkEq(bends[1].second, 65, "bend-rt: +0.1875 st moves the operand to 65 (the residual is carried)");
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -1057,6 +1119,9 @@ int main() {
 
   // ---- adaptive real ABI + round trip
   checkRealAbiAndRoundTrip(model);
+
+  // ---- the bend carry's export side (2026-11-10 audit)
+  checkBendCarryRoundTrip();
 
   std::printf("n64_write: %d checks, %d failure(s)\n", g_checks, g_failures);
   return g_failures == 0 ? 0 : 1;

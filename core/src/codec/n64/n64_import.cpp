@@ -91,6 +91,93 @@ Event makeControl(int tick, std::uint8_t opcode, Category category, const char* 
   return event;
 }
 
+// ---- the pitch-bend carry (the G5/P5 fix, 2026-11-10 audit round) ---------------------------------
+//
+// The source's pitch offset is ONE channel register: `channel->freqScale` (OoT/MM decomp seqplayer.c:1391
+// writes v/32768, :1398 the one-octave bend table, :1405 the two-semitone bendfine table; SM64 is the same
+// register through chan_freqscale/chan_pitchbend). The register multiplies EVERY note on the channel until
+// the next command replaces it, so it is persistent state, not a per-note gesture. Layer `bendfine` (0xCE)
+// is the same one scope down (`layer->bend`, applied at note time, seqplayer.c:840/:1033) and composes
+// multiplicatively with the channel register - additively in semitones.
+//
+// The model carries it as the Player's two PERSISTENT absolute pitch registers, 0xC0 Transpose (whole
+// semitones) + 0xD8 Tuning (absolute residual on its 9.375-cent grid). 0xA4 slides are the wrong carrier:
+// the Player clears a slide at every note-on, which would drop state the engine keeps; the two registers
+// survive note-ons by their own law, so a carried bend retunes sounding voices and every note after it,
+// exactly like the engine. Each scope is recorded as an absolute-replace timeline and the two are merged
+// per track at emit time, so a later channel bend keeps the layer's contribution (and vice versa).
+struct BendPoint {
+  int tick = 0;
+  double targetSt = 0.0;  // the register's absolute offset in semitones from this tick on
+};
+
+// The source law per command spelling. The decomp tables are `2^(v/127)` (one octave over +-127, entries
+// 0..1 duplicate the 0.5 endpoint) and `2^(v/762)` (two semitones over +-127) within f32; freqscale is the
+// direct u16/32768 multiplier (big-endian, mml_seq.cpp's operand16).
+[[nodiscard]] double bendTargetSemitones(MmlCommandKind kind, const MmlCommand& command) {
+  switch (kind) {
+    case MmlCommandKind::Bend: {
+      const int v = signedByte(static_cast<std::uint8_t>(argAt(command, 0)));
+      return 12.0 * static_cast<double>(v) / 127.0;
+    }
+    case MmlCommandKind::BendFine: {
+      const int v = signedByte(static_cast<std::uint8_t>(argAt(command, 0)));
+      return 12.0 * static_cast<double>(v) / 762.0;
+    }
+    case MmlCommandKind::FreqScale: {
+      const int raw16 = (argAt(command, 0) << 8) | argAt(command, 1);
+      if (raw16 <= 0) return -48.0;  // a zero multiplier silences the voice; the registers' floor, counted
+      return 12.0 * std::log2(static_cast<double>(raw16) / 32768.0);
+    }
+    default:
+      return 0.0;
+  }
+}
+
+// Merge the channel and layer bend timelines for one track and write the model's registers when the merged
+// target moves: 0xC0 Transpose for the whole semitones, 0xD8 Tuning for the residual. A point that states
+// the centre writes nothing (the registers already hold it); same-tick order against notes needs no care -
+// the Player's note-on reset reads `transposeOfTrack`, which the 0xC0 walk updates at build time.
+void applyBendCarry(std::vector<Event>& events, const std::vector<BendPoint>& channelBends,
+                    const std::vector<BendPoint>& layerBends, N64ImportStats& stats) {
+  if (channelBends.empty() && layerBends.empty()) return;
+  std::vector<int> ticks;
+  ticks.reserve(channelBends.size() + layerBends.size());
+  for (const BendPoint& point : channelBends) ticks.push_back(point.tick);
+  for (const BendPoint& point : layerBends) ticks.push_back(point.tick);
+  std::sort(ticks.begin(), ticks.end());
+  ticks.erase(std::unique(ticks.begin(), ticks.end()), ticks.end());
+  const auto valueAt = [](const std::vector<BendPoint>& points, int tick) {
+    double value = 0.0;
+    for (const BendPoint& point : points) {
+      if (point.tick <= tick) value = point.targetSt;
+    }
+    return value;
+  };
+  int whole = 0;
+  int raw = 0;
+  for (const int tick : ticks) {
+    const double total = valueAt(channelBends, tick) + valueAt(layerBends, tick);
+    const long long wantedWhole = std::lround(total);
+    const int nextWhole = clampInt(static_cast<int>(wantedWhole), -127, 127);
+    if (wantedWhole != nextWhole) ++stats.bendClampEvents;
+    const double residual = total - static_cast<double>(nextWhole);
+    const long long wantedRaw = std::lround(residual * 128.0 / 12.0);
+    const int nextRaw = clampInt(static_cast<int>(wantedRaw), -128, 127);
+    if (wantedRaw != nextRaw) ++stats.bendClampEvents;
+    if (nextWhole != whole) {
+      events.push_back(makeControl(tick, 0xC0, Category::Control, "Transpose", {nextWhole & 0xFF}));
+      whole = nextWhole;
+      ++stats.bendCarryEvents;
+    }
+    if (nextRaw != raw) {
+      events.push_back(makeControl(tick, 0xD8, Category::Control, "Tuning", {nextRaw & 0xFF}));
+      raw = nextRaw;
+      ++stats.bendCarryEvents;
+    }
+  }
+}
+
 // ---- the model's note-length ladder --------------------------------------------------------------
 //
 // An AKAO note byte carries its pitch class and one of eleven durations together (`deltaTimeTable()`,
@@ -282,10 +369,8 @@ constexpr CountedClass kCountedClasses[] = {
     // G2/P2: no priority operand in the canonical model.
     {MmlCommandKind::NotePriority, &N64ImportStats::priorityEvents},
     {MmlCommandKind::Priority, &N64ImportStats::priorityEvents},
-    // G5/P5: the note key is an integer semitone; no static pitch-offset lane.
-    {MmlCommandKind::Bend, &N64ImportStats::pitchBendEvents},
-    {MmlCommandKind::BendFine, &N64ImportStats::pitchBendEvents},
-    {MmlCommandKind::FreqScale, &N64ImportStats::pitchBendEvents},
+    // Bend/BendFine/FreqScale are NOT here: the pitch-bend carry (G5/P5 fix, 2026-11-10) handles them in
+    // the channel/layer mappers' own switches and counts the sites into stats.pitchBendEvents there.
     // docs/167 §167.4 vibrato row: arm exists, byte->rate/depth law is not settled for OoT/MM.
     {MmlCommandKind::VibratoFreq, &N64ImportStats::vibratoEvents},
     {MmlCommandKind::VibratoDepth, &N64ImportStats::vibratoEvents},
@@ -507,6 +592,7 @@ int foldedVolume(const LevelState& state) {
 // ---- one track's build ---------------------------------------------------------------------------
 struct PendingTrack {
   std::vector<Event> events;  // channel controls + layer events, unsorted until finalisation
+  std::vector<BendPoint> layerBends;  // this layer's own bendfine/bend/freqscale timeline (the carry)
   int endTick = 0;
   int notes = 0;
 };
@@ -529,6 +615,7 @@ int countNotes(const MmlLayer& layer) {
 std::vector<Event> mapChannelControls(const MmlChannel& channel,
                                       const std::vector<MmlCommand>& commands,
                                       const std::vector<MasterVolumePoint>& masterVolume,
+                                      std::vector<BendPoint>* channelBends,
                                       N64ImportStats& stats,
                                       std::map<std::string, int>& unmapped) {
   std::vector<Event> events;
@@ -619,6 +706,16 @@ std::vector<Event> mapChannelControls(const MmlChannel& channel,
         // The decoder already applied the transposition to every note key; the model key is absolute, so a
         // 0xC0 here would double-apply it. Counted and reported as "baked".
         ++stats.transposeEvents;
+        break;
+      case MmlCommandKind::Bend:
+      case MmlCommandKind::BendFine:
+      case MmlCommandKind::FreqScale:
+        // The pitch-bend carry: record the channel register's timeline (no events here - the merged carry
+        // is emitted per track in applyBendCarry, so a layer's own contribution is not overwritten).
+        ++stats.pitchBendEvents;
+        if (channelBends != nullptr) {
+          channelBends->push_back(BendPoint{command.tick, bendTargetSemitones(command.kind, command)});
+        }
         break;
       case MmlCommandKind::PanWeight:
         ++stats.perNotePanEvents;
@@ -810,6 +907,15 @@ PendingTrack mapLayerTrack(const std::vector<Event>& channelControls, const MmlL
         if (command.kind == MmlCommandKind::Reverb) ++stats.reverbSendEvents;
         else ++stats.reverbIndexSites;
         break;
+      case MmlCommandKind::Bend:
+      case MmlCommandKind::BendFine:
+      case MmlCommandKind::FreqScale:
+        // The pitch-bend carry's LAYER scope: OoT/MM's 0xCE layer bendfine (`layer->bend`, applied at note
+        // time, seqplayer.c:840/:1033) is the only form the format defines here, but the case is general.
+        // Recorded on THIS track's timeline; applyBendCarry merges it with the channel's.
+        ++stats.pitchBendEvents;
+        track.layerBends.push_back(BendPoint{command.tick, bendTargetSemitones(command.kind, command)});
+        break;
       default:
         if (countNonCarried(command.kind, stats, unmapped)) break;
         if (countFlow(command.kind, stats)) break;
@@ -952,9 +1058,17 @@ void appendMappingReport(const N64ImportOptions& options, ProgramLineMode progra
                "allocation profile has no source-priority rule, so it is counted and not modelled (G2/P2)");
   }
   if (stats.pitchBendEvents > 0) {
-    stats.note("pitch offset: " + std::to_string(stats.pitchBendEvents) +
-               " bend/bendfine/freqscale command(s); the canonical note key is an integer semitone and the "
-               "model has no static pitch-offset lane, so they are counted and not carried (G5/P5)");
+    std::string line = "pitch offset: " + std::to_string(stats.pitchBendEvents) +
+                       " bend/bendfine/freqscale command(s) carried as the model's persistent 0xC0 "
+                       "Transpose + 0xD8 Tuning registers (the source's channel freqScale register: bend "
+                       "2^(v/127), bendfine 2^(v/762), freqscale v/32768; a layer bendfine composes on top; " +
+                       std::to_string(stats.bendCarryEvents) +
+                       " model event(s); the D8 residual grid is 9.375 cents, worst rounding error 4.7 "
+                       "cents - the G5/P5 fix, 2026-11-10 audit)";
+    if (stats.bendClampEvents > 0) {
+      line += "; " + std::to_string(stats.bendClampEvents) + " offset(s) clamped to the registers' range";
+    }
+    stats.note(std::move(line));
   }
   if (stats.vibratoEvents > 0) {
     stats.note("vibrato: " + std::to_string(stats.vibratoEvents) +
@@ -1902,12 +2016,18 @@ void mapDecodedSequence(const MmlSequence& mml, const MmlAbi& abi, const N64Impo
     if (channelTracks.empty()) continue;
 
     const std::vector<MmlCommand> channelCommands = collectChannelCommands(channel);
+    std::vector<BendPoint> channelBends;
     const std::vector<Event> channelControls =
-        mapChannelControls(channel, channelCommands, masterVolume, stats, unmapped);
+        mapChannelControls(channel, channelCommands, masterVolume, &channelBends, stats, unmapped);
     if (!channelControls.empty()) {
       for (PendingTrack& track : channelTracks) {
         track.events.insert(track.events.begin(), channelControls.begin(), channelControls.end());
       }
+    }
+    // THE MERGED BEND CARRY, per surviving track: the channel register's timeline composed with the layer's
+    // own, written as the model's persistent 0xC0/0xD8 registers.
+    for (PendingTrack& track : channelTracks) {
+      applyBendCarry(track.events, channelBends, track.layerBends, stats);
     }
     for (PendingTrack& track : channelTracks) pending.push_back(std::move(track));
   }
@@ -2006,9 +2126,11 @@ void mapDecodedSequence(const MmlSequence& mml, const MmlAbi& abi, const N64Impo
   stats.sequenceSeconds = secondsAtTempo(mml.tempo, endTick);
 
   // ---- 9. the dropped-event total --------------------------------------------------------------
-  stats.droppedEvents = stats.priorityEvents + stats.pitchBendEvents + stats.perNotePanEvents +
-                        stats.randomEvents + stats.engineEvents + stats.filterEvents +
-                        stats.selfModifyingEvents + stats.unmappedEvents;
+  // The bend sites are NOT part of this total any more: the pitch-bend carry (2026-11-10 audit) carries them
+  // as 0xC0/0xD8, and their accounting lives in pitchBendEvents/bendCarryEvents/bendClampEvents.
+  stats.droppedEvents = stats.priorityEvents + stats.perNotePanEvents + stats.randomEvents +
+                        stats.engineEvents + stats.filterEvents + stats.selfModifyingEvents +
+                        stats.unmappedEvents;
 }
 
 }  // namespace

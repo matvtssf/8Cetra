@@ -57,6 +57,7 @@ constexpr std::uint8_t kModelSlurOn = 0xCC;
 constexpr std::uint8_t kModelSlurOff = 0xCD;
 constexpr std::uint8_t kModelLegatoOn = 0xD0;
 constexpr std::uint8_t kModelLegatoOff = 0xD1;
+constexpr std::uint8_t kModelTuning = 0xD8;
 constexpr std::uint8_t kModelTremoloDepthFade = 0xDE;
 constexpr std::uint8_t kModelReverbDepth = 0xEA;
 constexpr std::uint8_t kModelReverbDepthFade = 0xEB;
@@ -742,6 +743,40 @@ Result<std::vector<std::uint8_t>> writeMmlSequenceWithAbi(const codec::akao::Seq
 
     // ---- second pass: split each event into the context that can express it
     int cumulativeSlide = 0;
+    // THE PITCH-OFFSET STATE (the bend carry's export side, 2026-11-10 audit). The model's persistent
+    // absolute pitch registers - 0xC0 Transpose, 0xD8 Tuning, and the 0xA4 slide accumulator - all name the
+    // SAME frequency multiplier the source's channel freqScale register held. The ABIs have no transpose
+    // register, so any movement of the sum is written as one static bend command (v = 127*st/12, the
+    // ABI's 2^(v/127) table) or, beyond the bend's one octave, a freqscale command (v/32768 direct).
+    // The inverse law of n64_import.cpp's carry: a bend the import wrote round-trips exactly, because
+    // round(127 * (12*v/127) / 12) == v.
+    int c0Semitones = 0;
+    double d8Semitones = 0.0;
+    int lastPitchOffsetPayload = -2000000000;  // dedupe: spellings change only when the sum moves
+    const auto emitPitchOffset = [&](std::int32_t tick, double totalSt) {
+      if (std::fabs(totalSt) <= 12.5) {
+        const int bend = clampInt(static_cast<int>(std::lround(127.0 * totalSt / 12.0)), -127, 127);
+        if (bend == lastPitchOffsetPayload) return;
+        lastPitchOffsetPayload = bend;
+        ChannelItem item;
+        item.kind = MmlCommandKind::Bend;
+        item.tick = tick;
+        item.operands.push_back(bend);
+        plan.channel.push_back(std::move(item));
+      } else {
+        const int raw16 =
+            clampInt(static_cast<int>(std::lround(32768.0 * std::pow(2.0, totalSt / 12.0))), 1, 65535);
+        if (raw16 == lastPitchOffsetPayload) return;
+        lastPitchOffsetPayload = raw16;
+        ChannelItem item;
+        item.kind = MmlCommandKind::FreqScale;
+        item.tick = tick;
+        item.operands.push_back((raw16 >> 8) & 0xFF);
+        item.operands.push_back(raw16 & 0xFF);
+        plan.channel.push_back(std::move(item));
+      }
+      ++out->bendEvents;
+    };
     std::size_t previousNote = events.size();
 
     // A small ordered list of "layer timed things" first (notes/rests/legato/loops), then the deltas are
@@ -820,8 +855,21 @@ Result<std::vector<std::uint8_t>> writeMmlSequenceWithAbi(const codec::akao::Seq
           continue;
         }
         if (op == kModelOctave || op == kModelOctaveUp || op == kModelOctaveDown ||
-            op == kModelTranspose || op == kModelTransposeRel) {
+            op == kModelTransposeRel) {
           ++out->transposeFolded;  // the note keys are already absolute; nothing needs emitting
+          continue;
+        }
+        if (op == kModelTranspose) {
+          // PITCH STATE, not a fold (2026-11-10): the N64 import writes the bend carry here and a foreign
+          // model's 0xC0 (an FF7 driver transpose) is the same register - both must reach the ABI as a
+          // bend, or every bent passage exports at the un-bent pitch.
+          c0Semitones = static_cast<std::int8_t>(e.raw[0]);
+          emitPitchOffset(e.tick, c0Semitones + d8Semitones + cumulativeSlide);
+          continue;
+        }
+        if (op == kModelTuning) {
+          d8Semitones = static_cast<double>(static_cast<std::int8_t>(e.raw[0])) * 12.0 / 128.0;
+          emitPitchOffset(e.tick, c0Semitones + d8Semitones + cumulativeSlide);
           continue;
         }
         if (op == kModelAdsrFirst + 0 || (op >= kModelAdsrFirst && op <= kModelAdsrLast) ||
@@ -910,14 +958,7 @@ Result<std::vector<std::uint8_t>> writeMmlSequenceWithAbi(const codec::akao::Seq
           const int semitones = static_cast<std::int8_t>(e.raw[1]);
           if (options.slidesAsBend) {
             cumulativeSlide += semitones;
-            const int bend = clampInt(static_cast<int>(std::lround(127.0 * cumulativeSlide / 12.0)),
-                                      -127, 127);
-            ChannelItem item;
-            item.kind = MmlCommandKind::Bend;
-            item.tick = e.tick;
-            item.operands.push_back(bend);
-            plan.channel.push_back(std::move(item));
-            ++out->bendEvents;
+            emitPitchOffset(e.tick, c0Semitones + d8Semitones + cumulativeSlide);
           } else {
             ++out->droppedOtherControlEvents;
           }

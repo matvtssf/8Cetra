@@ -134,9 +134,26 @@
 //                                         `loopPasses > 0`, else 0xCA.
 //   * End                              -> `0xA0 End` at each track's end (the canonical track terminates).
 //
+// CARRIED (the pitch-bend carry, 2026-11-10 audit round - the G5/P5 fix):
+//   * bend / bendfine / freqscale      -> the Player's two PERSISTENT absolute pitch registers: `0xC0
+//                                         Transpose` (whole semitones) + `0xD8 Tuning` (absolute residual on
+//                                         its 9.375-cent grid). The source state is ONE channel register
+//                                         (`channel->freqScale`, decomp seqplayer.c:1391/:1398/:1405): `bend`
+//                                         writes 2^(v/127), `bendfine` 2^(v/762), `freqscale` v/32768, and the
+//                                         register multiplies every note until the next command replaces it.
+//                                         Layer `bendfine` (0xCE) is the same one scope down (`layer->bend`,
+//                                         applied at note time, seqplayer.c:840/:1033) and composes
+//                                         multiplicatively - additively in semitones - with the channel
+//                                         register. NOT `0xA4` slides: the Player clears a slide at every
+//                                         note-on, which would drop state the engine keeps. The registers
+//                                         survive note-ons by their own law, so a carried bend retunes
+//                                         sounding voices and every note after it, exactly like the engine.
+//                                         `stats.pitchBendEvents` counts the SITES; `stats.bendCarryEvents`
+//                                         the model events written; `stats.bendClampEvents` the offsets too
+//                                         wide for the registers (freqscale below 1/4096th).
+//
 // COUNTED AND NAMED, NOT CARRIED (no canonical home; one report line each, counts asserted by the test):
 //   * priority (G2/P2)                 stats.priorityEvents          (`MmlChannel::priority` summary)
-//   * bend/bendfine/freqscale (G5/P5)  stats.pitchBendEvents         (static pitch offset has no lane)
 //   * vibrato family                   stats.vibratoEvents           (arm exists 0xB4/0xB5 but the source's
 //                                                                     byte->Hz/cents law is per-ABI and only
 //                                                                     SM64's is documented; OoT/MM's unit law
@@ -285,7 +302,11 @@ struct N64ImportStats {
   // ---- effect classes COUNTED, NOT CARRIED (each named in diagnostics when non-zero) ----
   int priorityEvents = 0;
   int velocityBakedNotes = 0;    // source velocity fields seen (baked when bakeVelocity, else counted only)
-  int pitchBendEvents = 0;       // bend/bendfine/freqscale sites (G5/P5)
+  int pitchBendEvents = 0;       // bend/bendfine/freqscale sites (carried since the 2026-11-10 audit: see
+                                 // the CARRIED block above; sites stay counted so the report line can total
+                                 // them, and they are NOT part of `droppedEvents` any more)
+  int bendCarryEvents = 0;       // 0xC0 Transpose + 0xD8 Tuning events written for those sites
+  int bendClampEvents = 0;       // carried offsets clamped to the registers' range (freqscale extremes)
   int vibratoEvents = 0;         // vibrato family sites (counted; law not settled for OoT/MM)
   int adsrEvents = 0;            // envelope select / release rate / sustain sites (deferred to N2)
   int portamentoEvents = 0;
@@ -300,9 +321,10 @@ struct N64ImportStats {
   int shortGates = 0;            // gates shorter than the model's shortest note length (reported)
 
   int loops = 0;       // tracks carrying a 0xC8/0xC9|0xCA pair (all kept tracks when a loop is supplied)
-  int droppedEvents = 0;  // total of the DROPPED classes (priority, pitch offsets, per-note pan, random,
-                          // engine IO, filters, self-modifying stores, unmapped); approximations and N2
-                          // deferrals are counted in their own fields and are NOT part of this total
+  int droppedEvents = 0;  // total of the DROPPED classes (priority, per-note pan, random,
+                          // engine IO, filters, self-modifying stores, unmapped); approximations, the
+                          // carried bend sites and N2 deferrals are counted in their own fields and are
+                          // NOT part of this total
   double sequenceSeconds = 0.0;  // the converted timeline's length at the source's tempo map (reported)
 
   // ---- N1c / importN64Set: the walker's census and the bank path ------------------------------------
