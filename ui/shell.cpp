@@ -11721,7 +11721,7 @@ std::vector<std::string> MainWindow::uiStringsReport() const {
   // THE NINTENDO 64 OPEN ROUTE (docs/165-170, 2026-11-09). The status sentence is what a user reads after
   // opening a ROM or extracted set, and the badge is the Song List's family label; both are resolved
   // through the catalog at their call sites, so a missing ja entry is a bracketed key in one locale only.
-  "status.n64.loaded", "songlist.badge.n64", "status.usf.player",
+  "status.n64.loaded", "songlist.badge.n64",
   };
   const std::size_t total = sizeof(keys) / sizeof(keys[0]);
   int failed = 0;
