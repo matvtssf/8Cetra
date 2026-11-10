@@ -53,17 +53,23 @@ the ROM `.tbl`, identifying 1696/1696 blocks and letting per-note pitch be compa
 89.7 c). Drums play at the sample's natural pitch (percussion note/tie key 39, 1459 NOTE + 14 TIE events);
 exact-grid route B is accepted only for a 32000 Hz source (native stored rates restored, no 28000 truncation).
 Open > Folder recognises USF folders / ROM folders / extracted sets (38 SM64 rows, 108 Zelda rows measured),
-and the Songs-tab preview imports `N64SongEntry::sequenceIndex` instead of the row (row 6 "08 Item Catch" ->
-sequence 34; the `--selftest-n64` line pins it). The Sound Effects tab now gates font rows to their sample
-length (longest real row 5.4794 s: 48 -> 529 ticks; 108/177 rows were truncated before) and enumerates
-Zelda64 sequence 0's seven per-bank CHAN dyntables (177 font + 1259 engine + 1 class = 1437 rows; SM64
-unchanged 624). Verified: build zero warnings, ctest 238/238 with `AKSEQ_N64_DIR`, `--ui-strings` 345/345,
-n64_bank 366/0, n64_import 520/0, n64_playback 116/0 (renders re-pinned), n64_sfx 211/0 with fixtures
-(171/0 synthetic-only), `--selftest-n64` PASS and the GUI lists screenshotted from `--n64-rom` (35 SM64 rows,
-108-titled Zelda list). Commits `9dc2b888`, `1d1f0cae`, `f19f7d1b`, `30645936`; **`dist\8Cetra` rebuilt from
-`30645936`** (`8Cetra-30645936-win64.zip`, sha256
-`2b50707cf033d4ab68d716f99b2ac7964fedaa244c80e511f3a674d3fed31ce0`), and the packaged exe itself passes
-`--selftest-n64` with the folder/row-mapping lines. Package rebuilding required waiting for another
+and opening either an N64 ROM or a miniUSF folder now RAISES THE SONG-LIST PICKER (new
+`SongListDialog::Mode::N64` over the same catalogue the Songs tab renders; the listed modal is photographed
+for the 108-title Zelda set and the 35-row SM64 ROM). The first Folder interception used
+`extractedN64SetRoot`, which returns any directory, so it briefly sent EVERY folder (FF7PSF included) to the
+N64 loader; fixed with the single `ui::isN64SourceFolder` predicate and pinned both ways ("Folder: FF7PSF
+stays on the PSF folder path"). The Songs-tab preview imports `N64SongEntry::sequenceIndex` instead of the
+row (row 6 "08 Item Catch" -> sequence 34; `--selftest-n64` pins it). The Sound Effects tab now gates font
+rows to their sample length (longest real row 5.4794 s: 48 -> 529 ticks; 108/177 rows were truncated before)
+and enumerates Zelda64 sequence 0's seven per-bank CHAN dyntables (177 font + 1259 engine + 1 class = 1437
+rows; SM64 unchanged 624). Verified: build zero warnings, ctest 238/238 with `AKSEQ_N64_DIR`, `--ui-strings`
+345/345, n64_bank 366/0, n64_import 520/0, n64_playback 116/0 (renders re-pinned), n64_sfx 211/0 with
+fixtures (171/0 synthetic-only), `--selftest-n64` PASS (folder predicate both sides, row->sequence, picker
+request) and the GUI photographed (N64 picker for both the Zelda set and the SM64 ROM; PSF folder picker
+unchanged). Commits `9dc2b888`, `1d1f0cae`, `f19f7d1b`, `30645936`, `1ab15cd7`; **`dist\8Cetra` rebuilt from
+`1ab15cd7`** (`8Cetra-1ab15cd7-win64.zip`, sha256
+`525e306e2fe001be6cc1087dc98097c59a624ac19ff7b28f8cc17058b92060ec`), and the packaged exe itself passes
+`--selftest-n64` with the FF7PSF-stays-PSF line and the picker-request line. Package rebuilding required waiting for another
 session's in-flight `tests/snes_spc_route_audit.cpp` edit; that file is left dirty (not ours). Open:
 volume unity (−12.04 dB), drum attack character, model-vs-USF absolute timing/tempo (walker variation
 branch), synthetic-wave base-key convention, MM's seq-0 layout (no engine rows; report says so).

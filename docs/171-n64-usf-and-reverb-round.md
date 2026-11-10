@@ -328,6 +328,34 @@ Evidence: `n64_sfx` builds warning-free; `n64_sfx.exe` without fixtures exits 3 
 real OoT section pins 1437 rows, per-bank counts, the 529-vs-48 longest gate, and the first engine row's
 56/57 ticks). Notes: `scratch/n64/work/sfx2/NOTES.md`.
 
+### (g) The open-preview picker, and the folder regression it exposed
+
+The user's report, twice and in anger: "opening a folder for MiniUSF and opening a rom doesn't open the open
+preview modal". The N64 open body only filled the Songs tab; the picker modal - the surface every other
+source's open flow raises - had no N64 mode at all. `SongListDialog::Mode::N64` now exists: it shows the same
+catalogue the Songs tab renders (Music = the set's Sequence blobs in table order, Sound Effects = the
+enumerated effects) with the Music/Sound Effects tabs and the registry's NINTENDO 64 (AUDIOSEQ) / N64 MML
+rows, seeded on the row the session has. `openN64Rom` - the ONE body both the File card and Open > Folder
+reach - raises it after loading the first song, and accepting a row loads through `openN64Song` /
+`openN64SoundEffect`, exactly like a Songs-tab click. The modal was photographed through the existing dialog
+seam (new `dialogForCheck("songlist")` N64 branch): 108 songs for the Zelda set, 35 for the SM64 ROM
+(`scratch/n64/work/lead/shots/songlist.png`, `.../shots/sm64/songlist.png`). Headless: `openN64Rom` records
+the request before the check-run suppression and `--selftest-n64` prints "Folder: the open path requests the
+song-list picker (modal suppressed in this run)".
+
+The FIRST version of the Open > Folder interception then broke other folders, and the user caught it
+immediately: "did you break folder loading for other songs now? it seems to ONLY WORK for N64 roms now". The
+interception tested `extractedN64SetRoot(chosen)` — a helper written to check a picked FILE's parents, which
+returns **the path itself for any directory**. So every PSF folder was classified as an N64 source, handed to
+the N64 loader, and stopped opening. Fixed at both levels: `extractedN64SetRoot` returns a directory only when
+`looksLikeExtractedN64Set` says it is one, and the Folder branch now uses one predicate,
+`ui::isN64SourceFolder` (a `*.miniusf` folder OR an extracted set OR a ROM folder), which the branch and its
+test share. `--selftest-n64` pins both directions on the real fixtures: "Folder: FF7PSF stays on the PSF
+folder path (not claimed by the N64 route)" plus the Mario64N64 38-row and Zelda64N64 108-row claims; the PSF
+folder picker was photographed unchanged (FF7PSF list, "101 The Prelude" selected). Commits: `1ab15cd7`; the
+package was rebuilt from it (`8Cetra-1ab15cd7-win64.zip`, sha256 `525e306e…92060ec`) and its exe passes
+`--selftest-n64` with both lines above.
+
 Still open after this round: volume unity (-12.04 dB), drum attack character, model-vs-USF absolute
 timing/tempo (the walker's tempo map at ticks 385-577 reads 78-119 BPM where the oracle implies ~172 BPM;
 likely the non-taken variation branch — a separate round), the synthetic-wave base-key convention (no Title
