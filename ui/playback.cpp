@@ -1740,6 +1740,7 @@ bool Playback::load(const akseq::codec::akao::Sequence& seq, const std::vector<s
   // enumerator (0 SM64 / 1 Zelda64); the preset is the engine's own index or -1 for its default.
   if (n64ReverbSystem >= 0) {
     options.useN64Reverb = true;
+    options.unboundedPitch = true;  // N64 sessions: the source pitch range, not the PSX register geometry
     options.n64ReverbSystem = n64ReverbSystem;
     options.n64ReverbPreset = n64ReverbPreset;
   }

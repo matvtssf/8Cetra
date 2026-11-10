@@ -13568,6 +13568,7 @@ void MainWindow::previewPlaySong(int row) {
     // first caller wired; the preview must not audition a different room from the one opening the row
     // plays, so the same ABI-derived system is selected here.
     options.useN64Reverb = true;
+    options.unboundedPitch = true;  // N64 pitch range: the engine spans far beyond the PSX register ceiling
     options.n64ReverbSystem = n64AbiName_ == "sm64" ? 0 : 1;
     options.n64ReverbPreset = -1;
     std::shared_ptr<const akseq::play::AkaoBank> bank;

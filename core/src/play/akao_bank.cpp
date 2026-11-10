@@ -413,7 +413,7 @@ std::string AkaoBank::nameForArticulation(std::size_t articulation) const {
 }
 
 std::uint16_t AkaoBank::pitchFor(int key, std::size_t articulation, unsigned outputRate,
-                                 bool wrapRegister) const noexcept {
+                                 bool wrapRegister, bool noCeiling) const noexcept {
   if (articulations.empty()) return chip::spu::kPitchUnity;
   const AkaoArticulation& art = articulations[std::min(articulation, articulations.size() - 1)];
   const double semitones = static_cast<double>(key - art.unityKey) + art.fineTuneCents / 100.0;
@@ -448,7 +448,13 @@ std::uint16_t AkaoBank::pitchFor(int key, std::size_t articulation, unsigned out
   // user's "a note bottoming out ... pitch limits clamping or overflowing" - and for a 32000 Hz row it
   // wraps 1.41x too late. The physical ceiling is `snesStepLimit(storedRateHz, outputRate)`, the same
   // number `Player::applyVoiceStepLimit` gives the voice, so register and voice now agree.
-  const std::uint16_t rangeLimit = chip::spu::snesStepLimit(art.storedRateHz, outputRate);
+  // AN N64 VOICE IS NOT BOUND BY THE PSX/S-DSP REGISTER GEOMETRY: the source engine's pitch table spans
+  // far more than 4x a row's rate, and clamping there squeezed the high range the user reported ("the high
+  // range isn't nearly high enough"). `noCeiling` takes the widest 16-bit step instead; every other caller
+  // keeps the hardware ceiling byte-identically.
+  const std::uint16_t rangeLimit =
+      noCeiling ? static_cast<std::uint16_t>(0xFFFFu)
+                : chip::spu::snesStepLimit(art.storedRateHz, outputRate);
   if (wrapRegister) {
     value = static_cast<long>(static_cast<std::uint32_t>(value) % rangeLimit);
   } else if (value >= rangeLimit) {

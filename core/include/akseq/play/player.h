@@ -209,6 +209,11 @@ struct PlayerOptions {
   // THE OUTPUT DRIVER'S PITCH-RANGE POLICY (see PitchRange). The shell sets WrapSnes for an FF4/FF5/FF6/CT
   // target and ExtendSamples for a PSX/PS2 one; the default keeps the old clamp.
   PitchRange pitchRange = PitchRange::Clamp;
+  // NINTENDO 64: its engine transposes far above any PSX pitch register, so the chip-model ceiling is
+  // not the source's. When true, the voice and the bank take the widest 16-bit step instead of the PSX
+  // 4x/row-rate ceiling - the high range the user hears as squeezed. Set for N64 sessions only; every
+  // other source keeps the hardware behaviour byte-identically.
+  bool unboundedPitch = false;
   // WHICH CHIP'S PITCH-MODULATION LAW (see ChipState::snesPitchModulation). A native S-DSP source
   // (FF4/FF5/FF6/CT) is written for the S-DSP: PMON modulates the 14-bit pitch register with the modulator
   // voice's post-envelope output, and the effective step may reach 0x7FFF (the interpolation position's
@@ -1711,6 +1716,9 @@ class Player {
   // to drop. In OneToOne mode the track array stays 0xFF and the getters derive the fixed mapping.
   config::ChannelAllocation allocationPolicy_ = config::ChannelAllocation::OneToOne;
   PitchRange pitchRange_ = PitchRange::Clamp;
+  // N64 sessions take the widest 16-bit pitch step (PlayerOptions::unboundedPitch); every other source
+  // keeps the chip's own register ceiling.
+  bool unboundedPitch_ = false;
   // THE S-DSP DRIVER'S ADDITIVE PITCH-SLIDE SHAPE (PlayerOptions::snesAdditivePitchSlide). False keeps the
   // historical linear-in-sixteenths ramp, so every FF7/PSX song and every existing test is byte-identical.
   bool snesAdditivePitchSlide_ = false;

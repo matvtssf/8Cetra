@@ -170,6 +170,7 @@ Player::Player(const Sequence& sequence, const PlayerOptions& options) {
   // `LowestPriority`, FF7 for `OneToOne`. The default keeps every existing caller byte-identical.
   allocationPolicy_ = options.allocation;
   pitchRange_ = options.pitchRange;
+  unboundedPitch_ = options.unboundedPitch;
   // THE CHIP'S PMON LAW FOLLOWS THE SOURCE (see PlayerOptions::snesPitchModulation): one flag, one depth
   // trim, shared by every S-DSP-family source as the user asked, and off by default so a PSX or NES render
   // is byte-identical to before.
@@ -1909,7 +1910,8 @@ void Player::applyVoiceStepLimit(chip::spu::Voice& voice, std::uint32_t storedRa
   // chip already enforced, so PSX output is byte-identical.
   voice.stepLimit = pitchRange_ == PitchRange::WrapSnes
                         ? chip::spu::snesStepLimit(storedRateHz, sampleRate_)
-                        : chip::spu::kPitchMax;
+                        : (unboundedPitch_ ? static_cast<std::uint16_t>(0xFFFFu)
+                                           : chip::spu::kPitchMax);
 }
 
 void Player::applyModulationCue(const Cue& cue) noexcept {
@@ -3391,7 +3393,7 @@ void Player::apply(const Cue& cue) noexcept {
           // The rate is passed because the register is a step per OUTPUT sample - see the note on
           // AkaoBank::pitchFor. Without it the bank path is 147 cents sharp at 48000 Hz.
           voice.pitch = bank_->pitchFor(noteKey, artIndex, sampleRate_,
-                                        pitchRange_ == PitchRange::WrapSnes);
+                                        pitchRange_ == PitchRange::WrapSnes, unboundedPitch_);
           // The sample's own stored rate sets the chip's physical step ceiling for this voice (the
           // S-DSP decodes one four-sample BRR group per DSP sample; see snesStepLimit).
           applyVoiceStepLimit(voice, art.storedRateHz);

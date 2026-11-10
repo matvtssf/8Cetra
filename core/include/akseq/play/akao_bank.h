@@ -507,7 +507,8 @@ struct AkaoBank {
   // false the historical clamp is kept. The output driver chooses; see PlayerOptions::PitchRange.
   [[nodiscard]] std::uint16_t pitchFor(int key, std::size_t articulation,
                                        unsigned outputRate = chip::spu::kSpuNativeRate,
-                                       bool wrapRegister = false) const noexcept;
+                                       bool wrapRegister = false,
+                                       bool noCeiling = false) const noexcept;
 };
 
 // =============================================================================
