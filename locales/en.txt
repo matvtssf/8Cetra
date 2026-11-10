@@ -2570,4 +2570,3 @@ io.filter.n64Rom = N64 ROM files (*.z64 *.n64 *.v64)
 io.filter.usf = N64 USF sets (*.miniusf *.usf *.usflib)
 status.n64.loaded = N64: {title} — {songs} song(s) from {file}; choose another song in the Song List
 songlist.badge.n64 = N64
-status.usf.player = USF is played by the standalone USF Player EXE (scratch/n64/usf-player); the app lists the format so the picker is honest

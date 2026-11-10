@@ -314,6 +314,7 @@ src/codec/snes/ff5_rom_songs_data.cpp
   src/codec/n64/n64_seq_write.cpp
   src/codec/n64/n64_bank.cpp
   src/codec/n64/n64_locate.cpp
+  src/codec/n64/n64_usf.cpp
   src/codec/n64/n64_sfx.cpp
   src/codec/n64/n64_output.cpp
   src/play/n64_reverb.cpp

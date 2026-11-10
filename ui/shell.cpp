@@ -7051,9 +7051,12 @@ void MainWindow::onFileOpenRequested() {
       // Zelda64 `segments/Audioseq`, SM64 `sound_data.ctl`+`.tbl`) and opened as the set it belongs to.
       openN64Rom(akseq::ui::extractedN64SetRoot(chosenPath));
     } else if (extension == ".miniusf" || extension == ".usf" || extension == ".usflib") {
-      // A USF SET (N64): the format is listed so the picker is honest; local playback is the standalone
-      // USF Player EXE delivered beside the build (scratch/n64/usf-player, docs/169).
-      statusBar()->showMessage(uiText("status.usf.player"));
+      // A USF SET (N64, 2026-11-10): a folder of miniUSFs is ONE source. The loader scans the picked
+      // file's folder through the USF catalogue, builds one set image with a sequence per own-titled
+      // song (and merges the folder's companion ROM bank when present), then the ordinary N64 open path
+      // lists and plays them. A set the sparse USF cannot serve is refused by name through the same
+      // status sentence every other open route uses.
+      openN64Rom(chosenPath);
     } else {
       QString loadError;
       if (!openSong(chosen, &loadError) && !loadError.isEmpty()) {
@@ -18502,8 +18505,13 @@ bool MainWindow::openN64Song(int songIndex, QString* error) {
     }
     return false;
   }
-  auto imported =
-      akseq::ui::importN64SetSong(n64Set_, songIndex, akseq::ui::pathUtf8(n64SourcePath_));
+  // THE ROW'S OWN SEQUENCE INDEX IS WHAT THE DRIVER IMPORTS (2026-11-10). A row index and the set's
+  // Sequence-blob position coincide for an extracted/ROM set, but a USF catalogue lists the rip's tracks
+  // in its own order (two variations may name one sequence), so `N64SongEntry::sequenceIndex` is the
+  // handle the driver takes; passing the row would import a different song.
+  const akseq::ui::N64SongEntry& member = n64Songs_[static_cast<std::size_t>(songIndex)];
+  auto imported = akseq::ui::importN64SetSong(n64Set_, member.sequenceIndex,
+                                              akseq::ui::pathUtf8(n64SourcePath_));
   if (!imported.ok()) {
     if (error != nullptr) {
       *error = QStringLiteral("N64 import: %1: %2")
@@ -18512,10 +18520,10 @@ bool MainWindow::openN64Song(int songIndex, QString* error) {
     }
     return false;
   }
-  const akseq::ui::N64SongEntry& member = n64Songs_[static_cast<std::size_t>(songIndex)];
   std::string provenance = n64SourceName_ + " (" + n64AbiName_ + ", member " +
                            std::to_string(songIndex) + " \"" + member.title + "\", " +
-                           std::to_string(member.bytes) + " bytes)";
+                           std::to_string(member.bytes) + " bytes, sequence " +
+                           std::to_string(member.sequenceIndex) + ")";
   return loadN64ImportedSong(std::move(imported.value), member.title, std::move(provenance), songIndex,
                              -1, error);
 }
