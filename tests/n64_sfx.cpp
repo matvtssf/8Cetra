@@ -944,6 +944,21 @@ void testZeldaFontDecodeSynthetic() {
     check(first->stats.tempoEvents == 1, "n7b zelda: the stated default tempo is carried as one 0xE8 event");
     const akseq::codec::akao::Event* note = firstNoteEvent(*first);
     check(note != nullptr && note->duration == 48, "n7b zelda: first row gate 48 ticks (one stated beat)");
+    // THE ONE-SHOT NOTE PLAYS AT THE SOURCE'S NATURAL PITCH (user report 2026-11-10: "the sound effect
+    // voices for Zelda 64 are high pitched again, they were working fine"). The synthesized document's note
+    // used the old split's key 60 while the bank now folds both ABIs against the source pitch unit 39, so
+    // every font SFX was 21 semitones high. The note key is 39 and the Player's absolute law consumes the
+    // row's own rate there: 44100*2^((39 - (unityKey - fine/100))/12) == storedRate (tuning 1.0 -> 32000).
+    check(note != nullptr && note->key == 39,
+          "n7b zelda: the one-shot note is at the source natural-pitch key 39 (not the old 60)");
+    if (!first->bank.articulations.empty()) {
+      const auto& art = first->bank.articulations[0];
+      const double unity = static_cast<double>(art.unityKey) - art.fineTuneCents / 100.0;
+      const double consumed = 44100.0 * std::pow(2.0, (39.0 - unity) / 12.0);
+      const double expected = art.storedRateHz > 0.0 ? art.storedRateHz : 32000.0;
+      check(std::abs(consumed - expected) / expected < 0.005,
+            "n7b zelda: the natural-pitch note consumes the row's stored rate (not 2x or 0.5x)");
+    }
     check(first->hasBank, "n7b zelda: first row has a built bank (hasBank=true)");
     check(first->bank.articulations.size() == 1, "n7b zelda: first row bank has exactly 1 articulation");
     check(first->samples.size() == 1, "n7b zelda: first row bank transcoded exactly 1 sample use");

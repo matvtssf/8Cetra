@@ -1016,7 +1016,11 @@ void repairSequenceOnlyReport(N64Import& out) {
   note.kind = MmlCommandKind::Note;
   note.tick = 0;
   note.section = kMmlSectionLayer;
-  note.key = 60;     // the bank builder's reference key: the sample plays at its recorded rate (n64_bank.h)
+  note.key = 39;     // the source engine's natural-pitch key: the sample plays at its recorded rate
+                     // (docs/165 §7.1 pitch unit 39; the bank builder folds against it for BOTH ABIs).
+                     // This was 60 (the old split's convention), which with the corrected OoT/SM64
+                     // referenceKey 39 made every font SFX 21 semitones HIGH - the user's "Zelda 64
+                     // sound effect voices are high pitched again".
   note.gateTicks = gateTicks;
   note.velocity = velocity;
   layer.commands.push_back(note);
@@ -1037,7 +1041,7 @@ void appendFontSfxReport(const N64SfxRow& row, const TunedSample& tuned, const M
                  std::to_string(row.sfxListIndex) + " -> sample " + std::to_string(tuned.sample) +
                  ", tuning " + std::to_string(tuned.tuning) +
                  " (one TunedSample; docs/166 §7.2, the " + std::string(abi.name) + " ABI)");
-  std::string gateText = "sfx: one-shot document: 1 channel, 1 layer, 1 note at model key 60, gate " +
+  std::string gateText = "sfx: one-shot document: 1 channel, 1 layer, 1 note at the source natural-pitch key 39, gate " +
                          std::to_string(gateTicks) + " tick(s)";
   if (gateFromSample && sample != nullptr && sample->sourceRateHz > 0.0) {
     gateText += " derived from the row sample's own length (" + std::to_string(sample->pcmSamples) +
