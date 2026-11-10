@@ -289,7 +289,15 @@ full build zero warnings; `ctest --test-dir build-ui -j 4` with `AKSEQ_N64_DIR` 
 `0x335CF57CCCDDB20E`, seq 2 `0x905A144F1B664BE1`, OoT seq 3 `0xBE2888BDF18C3FF2`); `--selftest-n64` exits 0.
 The GUI lists were looked at, not inferred: `--n64-rom` + `--screenshot` show the Songs tab with 35 SM64 rows
 and the 108-title Zelda folder list. Commits: `9dc2b888` (law + Open > Folder), `1d1f0cae` (fine sign, no
-loop fold, drums, route-B guard, preview mapping, report wording).
+loop fold, drums, route-B guard, preview mapping, report wording), `f19f7d1b` (row->sequence pin + this
+section), `30645936` (Sound Effects, §171.6f). **`dist\8Cetra` was rebuilt from `30645936`**
+(`8Cetra-30645936-win64.zip`, sha256 `2b50707c…d31ce0`), and the packaged exe — the one the user runs —
+passes `--selftest-n64` from its own folder with the measured lines `SM64 song list: music=35 effects=625`,
+`Folder: Mario64N64 ... 38 song(s), first "02 Title Theme"`, `Folder: Zelda64N64 ... 108 song(s), first
+"01 Title Theme"`, `Folder row 6 = "08 Item Catch" -> sequence 34`, `OoT sfx catalogue: 1437 row(s)` and
+`n64 import self-test: PASS` (exit 0); its `--n64-rom --screenshot` images are the 35-row and 108-title
+lists above. Rebuilding the package required waiting for another session's in-flight
+`tests/snes_spc_route_audit.cpp` edit to settle (that file is left dirty; not this round's work).
 
 ### (f) The Sound Effects tab (fixed in the same round, core only)
 

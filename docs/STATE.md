@@ -43,6 +43,31 @@ before the user sees these fixes (AGENTS §5). Open: the measured −12.04 dB Pl
 rebaselines amplitude pins), drum attack character, Kokiri Forest's missing USF bytes (present in the
 save-state RDRAM cache), MM unmeasured (no fixture).
 
+**N64 sample-rate + song-list follow-up (2026-11-10, docs/171 §171.6):** the user's post-round reports
+("all instruments and drums sound wrong", "I still don't get a song list", "Item Catch is Hyrule Field",
+"sound effects truncated / non-voice effects missing") are fixed and oracle-verified. The tuning law is
+now `unityKey = 39 + 12*log2(44100/storedRate)` with `fineTuneCents = (unityKey - unityKeyFull)*100` and
+NO loop-residual fold into pitch; the dev oracle was extended with coded-ADPCM block bytes that byte-match
+the ROM `.tbl`, identifying 1696/1696 blocks and letting per-note pitch be compared directly: current tree
+23/23 and 82/82 associated notes within 1 cent (melodic median 0.29-0.37 c; drums 0.25-0.32 c; pre-fix
+89.7 c). Drums play at the sample's natural pitch (percussion note/tie key 39, 1459 NOTE + 14 TIE events);
+exact-grid route B is accepted only for a 32000 Hz source (native stored rates restored, no 28000 truncation).
+Open > Folder recognises USF folders / ROM folders / extracted sets (38 SM64 rows, 108 Zelda rows measured),
+and the Songs-tab preview imports `N64SongEntry::sequenceIndex` instead of the row (row 6 "08 Item Catch" ->
+sequence 34; the `--selftest-n64` line pins it). The Sound Effects tab now gates font rows to their sample
+length (longest real row 5.4794 s: 48 -> 529 ticks; 108/177 rows were truncated before) and enumerates
+Zelda64 sequence 0's seven per-bank CHAN dyntables (177 font + 1259 engine + 1 class = 1437 rows; SM64
+unchanged 624). Verified: build zero warnings, ctest 238/238 with `AKSEQ_N64_DIR`, `--ui-strings` 345/345,
+n64_bank 366/0, n64_import 520/0, n64_playback 116/0 (renders re-pinned), n64_sfx 211/0 with fixtures
+(171/0 synthetic-only), `--selftest-n64` PASS and the GUI lists screenshotted from `--n64-rom` (35 SM64 rows,
+108-titled Zelda list). Commits `9dc2b888`, `1d1f0cae`, `f19f7d1b`, `30645936`; **`dist\8Cetra` rebuilt from
+`30645936`** (`8Cetra-30645936-win64.zip`, sha256
+`2b50707cf033d4ab68d716f99b2ac7964fedaa244c80e511f3a674d3fed31ce0`), and the packaged exe itself passes
+`--selftest-n64` with the folder/row-mapping lines. Package rebuilding required waiting for another
+session's in-flight `tests/snes_spc_route_audit.cpp` edit; that file is left dirty (not ours). Open:
+volume unity (−12.04 dB), drum attack character, model-vs-USF absolute timing/tempo (walker variation
+branch), synthetic-wave base-key convention, MM's seq-0 layout (no engine rows; report says so).
+
 **v0.8.6 is tagged** (tag `v0.8.6` =
 `1cac866`; notes `docs/releases/0.8.6.md`; archive `8Cetra-0.8.6-win64.zip`, sha256
 `478a0bcf…705cb` — also preserved in `scratch/release-zip-backups/`; 61 commits since v0.8.5): the
