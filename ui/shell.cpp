@@ -22866,6 +22866,23 @@ std::vector<std::string> MainWindow::n64ImportSelfTest() {
         out.push_back(std::string("FAIL: Folder first song ") + folder.name + " does not import");
       }
     }
+    // ROW NUMBER != SEQUENCE SLOT. The Songs tab indexes ROWS, but the importer indexes the set's
+    // Sequence blobs, and for a USF catalogue the two diverge (measured: row 6 "08 Item Catch" is sequence
+    // 34). The user's report 2026-11-10 ("Item Catch ... pieces of the Hyrule Field") was the preview
+    // passing the row; this pins the mapping the preview now uses, on the real fixture.
+    if (std::string(folder.name) == "Zelda64N64" && loaded.value.songs.size() > 6) {
+      const akseq::ui::N64SongEntry& rowSix = loaded.value.songs[6];
+      const bool namesItemCatch = rowSix.title.find("Item Catch") != std::string::npos;
+      const bool divergent = rowSix.sequenceIndex != 6;
+      if (namesItemCatch && divergent) {
+        out.push_back("Folder row 6 = '" + rowSix.title + "' -> sequence " +
+                      std::to_string(rowSix.sequenceIndex) +
+                      " (the preview/open paths must import this field, not the row)");
+      } else {
+        out.push_back("FAIL: Zelda64 row 6 should be 'Item Catch' at a sequence slot other than 6, got '" +
+                      rowSix.title + "' -> " + std::to_string(rowSix.sequenceIndex));
+      }
+    }
   }
   return out;
 }

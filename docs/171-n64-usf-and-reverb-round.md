@@ -209,3 +209,90 @@ edit to `tests/streamed_samples.cpp`, not this round's code; `loc_catalog` passe
 7. The round's user-facing verification used the dev binary plus the shipping loader routes
    (`--n64-rom`, `--preview-song`, `--selftest-n64`); the `dist\8Cetra\8Cetra.exe` package must be
    rebuilt to carry these fixes to the user (AGENTS §5).
+
+## 171.6 Follow-up (2026-11-10) — sample rates verified against the oracle, and the song-list route
+
+The user's reports after the first round ("instruments and drums all sound wrong", "when I load miniUSF
+folders I still don't get a song list", "Item Catch ... pieces of the Hyrule Field", later "I still can't
+get a song list when I open the rom") turned into six fixes, every one measured rather than argued.
+
+### (a) The sample-rate fold — the oracle said it was still 89.7 cents wrong
+
+The first fold fix in this round was `unityKey = 39 + 12*log2(44100/storedRate)` (docs/167 §167.5.4
+correction): the Player's pitch law is absolute (`44100 * 2^((key-unityKey+fine/100)/12)` samples/s), the
+source engine's is `sourceRate * 2^((p-39)/12)`, the importer keeps the source's absolute key, and a row
+stored at `storedRate` reproduces its recorded pitch when consumed at that rate. The oracle then showed the
+tree still rendered every sampled row **89.7 cents sharp**: the builder stored `fineTuneCents` with the
+split's sign, but the Player needs `fine = (unityKey - unityKeyFull)*100`. Fixing the sign alone gave 0.29 c
+median. The loop-snap residual was also being folded into pitch; the oracle shows no loop compensation
+(folded rows were off by exactly their residual, -26.5 / -6.6 c measured), so it is now a report metric only.
+
+The dev-only oracle fork was **extended** to make this measurable (`adpcm_coded_events`: the first 18 coded
+VADPCM bytes of every ADPCM block, read with the ABI1 `^3` order). Those bytes byte-match the ROM `.tbl`
+payloads, so every voice's source sample is identified without the patched RDRAM pointer (1696/1696 blocks
+in 2 s; 604 onsets in 11 sample groups over 20 s). Measured against the oracle's per-voice RESAMPLE
+register on the fixed tree:
+
+| run | associated notes | melodic median / max | drums |
+|---|---|---|---|
+| 2 s | 23/23 <= 1 c | n=22: 0.37 c / 0.47 c | drum 17: 0.32 c |
+| 20 s | 82/82 <= 1 c | n=58: 0.29 c / 0.47 c | 15/17/33: 0.25 / 0.32 / 0.27 c |
+
+The residual is the f32 tuning plus 16-bit oracle pitch quantisation (ideal-law reference 0.04 c median);
+the pre-fix tree measured 89.7 c median. Content match also confirms the importer: model key sequences equal
+the oracle's source-pitch sequences per sample (inst4 30/30, inst10-low 56/56, inst10-normal 18/18,
+inst12-normal 170/170, inst1 29/29, inst11-low 2/2).
+
+### (b) Drums play at the sample's natural pitch
+
+The oracle proves a percussion voice plays its record at the tuning's natural pitch (R/tune = 1.000 over
+239 onsets for drum indices 15/17/33), while the engine only uses the index to *select* the drum record. The
+model emitted the index as the note key, transposing each drum by `(index - 39)` semitones (measured
+-24/-22/-6/+11/+12/+21 for indices 15/17/33/50/51/60) — the "drums all sound wrong" half of the report. The
+mapper now emits key **39** for notes/ties whose baked `0xA1` program is `>= kPercussionProgramBase`; the
+current model has 1459 percussion NOTE + 14 TIE events, all key 39, and the Player factor at key 39 for the
+six drum articulations is +0.23..+0.28 cents.
+
+### (c) Exact-grid route B is 32000 Hz-only
+
+`planExactLoop`'s exact route uses `rate = 896000/divisor` (896000 = 32000*28). On the real Title Theme it
+produced a stored 28000 Hz for 26908.7 Hz sources and the encoder then truncated the resampled material: the
+loop was cut at the wrong position and the residual reached +300 cents. A plan is now accepted only when
+`|sourceRate-32000| < 0.5`; every other rate takes the block-grid snap at the native rate (39 -> 49 loop-
+fallback rows). Stored rates are native again: every articulation with `sourceRate != 32000` has
+`storedRateHz == round(sourceRateHz)` (arts 4/6: 26909 for 26908.704; no 28000 anywhere).
+
+### (d) The two song-list paths
+
+- **Open > Folder** sent every directory to `folderSongPaths()` (the PSF/SPC/IT collector), so a miniUSF
+  folder or a ROM folder produced an EMPTY list. It now recognises a USF folder (any `*.miniusf`), an
+  extracted N64 set, or a folder holding a `.z64/.n64/.v64` and calls the N64 loader: `--selftest-n64`
+  measures Mario64N64 -> 38 songs, first "02 Title Theme", Zelda64N64 -> 108 songs, first "01 Title Theme".
+- **The Songs-tab preview passed the row number as the sequence slot.** A USF catalogue's row and the set's
+  Sequence-blob index diverge (row 6 is "08 Item Catch" -> sequence 34), so a single click auditioned an
+  unrelated sequence — the user's "Item Catch and Small Item Catch jingles are pieces of the Hyrule Field"
+  report. The preview now imports `N64SongEntry::sequenceIndex`, like the open path, and `--selftest-n64`
+  pins the mapping on the real fixture ("Folder row 6 = '08 Item Catch' -> sequence 34").
+
+The Zelda64 USF folder also contains the dynamic Hyrule Field segments (`LOZ03`..`LOZ17`, sequence ids 3..23,
+all titled "Hyrule Field" by the rip): they are distinct field sequences (`FIELD_INIT`, `FIELD_DEFAULT_*`,
+`FIELD_ENEMY_*`, `FIELD_STILL_*`), so a row can legitimately sound like "part of Hyrule Field" while playing
+its own sequence. The row->sequence mapping now guarantees each row plays its own blob; per-segment names
+beyond the rip title are a naming enhancement, not a mapping defect.
+
+### (e) Verification
+
+Oracle harness runs and scripts: `scratch/n64/work/tuningcheck/` (NOTES.md §1/§9, `oracle_title_2s_coded.json`,
+`oracle_title_20s.json`, `our_model_seq2.txt`, `verify.py`, `postfix_check.py`). Product gate at writing:
+full build zero warnings; `ctest --test-dir build-ui -j 4` with `AKSEQ_N64_DIR` = 238/238; `--ui-strings`
+345/345; n64_bank 366/0, n64_import 520/0, n64_playback 116/0 with renders re-pinned (SM64 seq 1
+`0x335CF57CCCDDB20E`, seq 2 `0x905A144F1B664BE1`, OoT seq 3 `0xBE2888BDF18C3FF2`); `--selftest-n64` exits 0.
+The GUI lists were looked at, not inferred: `--n64-rom` + `--screenshot` show the Songs tab with 35 SM64 rows
+and the 108-title Zelda folder list. Commits: `9dc2b888` (law + Open > Folder), `1d1f0cae` (fine sign, no
+loop fold, drums, route-B guard, preview mapping, report wording).
+
+Still open after this round: the **Sound Effects tab** reports (rows truncated before their full length;
+non-voice/engine-script effects not enumerated) are a separate decode/enumeration item under investigation;
+volume unity (-12.04 dB), drum attack character, model-vs-USF absolute timing/tempo (the walker's tempo map
+at ticks 385-577 reads 78-119 BPM where the oracle implies ~172 BPM; likely the non-taken variation branch —
+a separate round), and the synthetic-wave base-key convention (no Title Theme use) remain `[?]` as in §171.5.
