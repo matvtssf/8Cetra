@@ -606,8 +606,15 @@ int bank5Mode(const fs::path& spcPath) {
     std::printf("slot bank refused: %s\n", detail.c_str());
     return 21;
   }
-  std::printf("rows %zu, streamed samples %zu\n", bank->articulations.size(),
-              bank->streamedSamples.size());
+  std::printf("rows %zu, streamed samples %zu, sampleSize %u, spuDest %u\n",
+              bank->articulations.size(), bank->streamedSamples.size(), bank->sampleSize, bank->spuDest);
+  {
+    const std::size_t art = bank->articulationForProgram(4);
+    std::uint32_t hi = 0;
+    for (const auto& a : bank->articulations) hi = std::max(hi, a.spuStart);
+    std::printf("slot4 -> art %zu: start %u loop %u (highest row start %u)\n", art,
+                bank->articulations[art].spuStart, bank->articulations[art].spuLoop, hi);
+  }
   for (const auto& s : bank->streamedSamples) {
     std::printf("  streamed: frames %zu updateHz %.3f start %u\n", s.frames.size(), s.updateHz,
                 s.startAddress);

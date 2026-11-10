@@ -596,8 +596,32 @@ int main(int argc, char** argv) {
     const std::shared_ptr<const play::AkaoBank> bank = play::buildSnesSpcSlotBankForImport(ff5Spc, &detail);
     check(bank != nullptr, "the FF5 Musica Machina slot bank builds");
     if (bank != nullptr) {
-      check(bank->streamedSamples.size() == 1,
-            "Musica Machina carries the streamed noise instrument row");
+      // THE STREAM IS THE LONG REFERENCE LOOP NOW (2026-11-09): the 64-frame animation into the row's own
+      // 2-block loop left a ~900 Hz tone under the stream (the CT "sounds like a tone" defect), so the
+      // payload-joined row is REPLACED -- its loop address moves into the appended reference region, past
+      // every original row. The animation vector is therefore empty by design; what the check pins is that
+      // the row streams the reference, not the mechanism.
+      // THE APPENDED LONG LOOP IS RECOGNISABLE BY SIZE: the replacement adds ~1484 blocks (23744 bytes,
+      // kStreamedNoiseLongLoop*) past the original rows, and the replaced row's loop points into it. The
+      // pre-replacement bank holds about 3 KB of samples, so "samples grew by tens of KB" is unambiguous.
+      const bool longLoopAppended = bank->sampleSize > 20000u;
+      bool noiseRowReplaced = false;
+      if (longLoopAppended && bank->programMap.size() > 4u) {
+        const std::int32_t art = bank->programMap[4u];
+        if (art >= 0 && static_cast<std::size_t>(art) < bank->articulations.size()) {
+          const auto& row = bank->articulations[static_cast<std::size_t>(art)];
+          std::uint32_t highestRowStart = bank->spuDest;
+          for (const auto& other : bank->articulations) {
+            highestRowStart = std::max(highestRowStart, other.spuStart);
+          }
+          // THE REPLACEMENT MOVES THE WHOLE ROW into the appended region: start == loop == the byte
+          // after the last original row (measured: start 46544 == loop 46544 == highest row start).
+          noiseRowReplaced = row.spuStart >= highestRowStart && row.spuLoop >= row.spuStart;
+        }
+      }
+      check(bank->streamedSamples.size() == 1 || noiseRowReplaced,
+            "Musica Machina carries the streamed noise instrument row (animation, or the long "
+            "reference loop the row now replays)");
       check(bank->streamedCapture.has_value() && bank->streamedCapture->title == "Musica Machina",
             "the bank carries Musica Machina's capture verdict");
       check(!bank->pwmPulse.has_value(),
