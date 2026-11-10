@@ -1453,6 +1453,28 @@ the outstanding `[?]` above, so for that ABI the function takes the table as dat
 identity case (`tuning = 1.0` ⇒ unityKey = 60 + 12·log2(44100/32000) ≈ 65.87, i.e. unityKey 65 +
 fineTuneCents 87).
 
+> **Correction (2026-11-10, implementation round: sample rates).** The law above assumed the model key is
+> the source pitch translated by +21 (`K = p + 21`). The importer in this tree keeps the source's
+> ABSOLUTE key (`K = p`), and the Player's law is absolute: a voice at key K consumes
+> `44100 * 2^((K - unityKey + F/100)/12)` stored samples per second (register unity `0x1000` = 44100 Hz,
+> `AkaoBank::pitchFor`). A row stored at `storedRate` reproduces its recorded pitch when consumed at
+> `storedRate` — it is resampled from `32000 * tuning` onto that grid — so the correct fold is
+>
+> ```
+> unityKey U = 39 + 12 * log2(44100 / storedRate)
+> fineTuneCents from the integer/cents split only (+ the loop-snap residual for looped rows)
+> ```
+>
+> Not the `+21` key translation in the block above, and not a fine-tune shift against `storageRateHz`. The
+> shipped implementation had folded `referenceKey 60 + 12*log2(storedRate / sourceRate)`, which is a
+> constant 60 for the default native-rate storage: every sampled row then played 21 semitones below its
+> source key, and drum rows used `referenceKey 0`, pitching them by their index on top of that. That is
+> the "instruments and drums all sound wrong" the user reported on 2026-11-10; it is fixed in
+> `n64_bank.cpp` (`unityKeyFullForRate` / `n64UnityKeyForStoredRate`) with the arithmetic pinned in
+> `tests/n64_bank.cpp` and the real-ROM/rendered checksums re-pinned. Note (a) above stands unchanged: the
+> absolute pitch of source pitch unit 39 is a property of the sample set; the model now says so without a
+> key translation.
+
 ### 167.5.5 Loop alignment
 
 VADPCM loop points are sample-granular [C: docs/166 §8.5], so the NDS situation repeats (a PSX repeat address is a
