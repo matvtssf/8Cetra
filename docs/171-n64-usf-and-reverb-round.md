@@ -291,8 +291,37 @@ The GUI lists were looked at, not inferred: `--n64-rom` + `--screenshot` show th
 and the 108-title Zelda folder list. Commits: `9dc2b888` (law + Open > Folder), `1d1f0cae` (fine sign, no
 loop fold, drums, route-B guard, preview mapping, report wording).
 
-Still open after this round: the **Sound Effects tab** reports (rows truncated before their full length;
-non-voice/engine-script effects not enumerated) are a separate decode/enumeration item under investigation;
-volume unity (-12.04 dB), drum attack character, model-vs-USF absolute timing/tempo (the walker's tempo map
-at ticks 385-577 reads 78-119 BPM where the oracle implies ~172 BPM; likely the non-taken variation branch —
-a separate round), and the synthetic-wave base-key convention (no Title Theme use) remain `[?]` as in §171.5.
+### (f) The Sound Effects tab (fixed in the same round, core only)
+
+The user's second report — "I get sound effects but the voices samples are playing (good), but it's not
+playing them in their full length (bad) and it doesn't seem to be finding the non-voice sound effects" — had
+two measured causes, both in `n64_sfx.cpp`:
+
+1. **Truncation.** A font-SFX row is a synthesized one-note document; a `SoundEffect` record states no
+   timing, so `defaultGateTicks = 48` (0.5 s @120 BPM) was published as the note's whole length. Measured on
+   the real extracted OoT set: 175/177 rows resolve a sample length, **108 are longer than 48 ticks**, and
+   the longest (`FONT_SFX_1_023`) is 5.4794 s = 526 ticks. The row's bank is now built first and the gate is
+   `max(48, ceil(sampleSeconds * ticksPerSecond) + 2)`, with the +2 covering the AKAO note/tie ladder so the
+   audible span always covers the sample (`FONT_SFX_1_023`: 48 -> 529 ticks; `FONT_SFX_0_000` stays 48,
+   already covered). Looped samples and the 2 unresolved rows keep 48 and the report says so.
+2. **The non-voice entries were never enumerated.** Zelda64 listed only the 177 soundfont SFX-list entries
+   plus one ENGINE_ONLY row. The retail set's sequence 0 (`seq_0.prg.aseq`, the general-SFX program) carries
+   the game's seven per-bank CHAN dyntables (decomp `extract_audio.py`:158-186; docs/166 §9.4/§10.4):
+   player 224 (128+96), item 80, environment 248, enemy 499, system 72, ocarina 8, voice 128 = **1259 script
+   entries**. They are now real `EngineScript` rows (`SFX_ENGINE_player_000` ... `SFX_ENGINE_voice_127`, with
+   engine bank/table/script offsets), decoded through the same wrapper/walker/importer path with the set's
+   Zelda64 bank model attached. Catalogue: **177 font + 1259 engine + 1 class row = 1437**; full-loop run
+   decoded 1248/1259 with 1115 banks and 11 named refusals (IO/envelope-only scripts with no note); the
+   report line states the split and that the 1263 `NA_SE_*` NAMES live in the game's headers (no invented
+   ids). SM64 is unchanged (624 soundref rows, 623 decode).
+
+Evidence: `n64_sfx` builds warning-free; `n64_sfx.exe` without fixtures exits 3 (documented SKIP) with
+**171/0**, with `AKSEQ_N64_DIR` exits 0 with **211/0** (new synthetic long-gate + seven-table cases, and the
+real OoT section pins 1437 rows, per-bank counts, the 529-vs-48 longest gate, and the first engine row's
+56/57 ticks). Notes: `scratch/n64/work/sfx2/NOTES.md`.
+
+Still open after this round: volume unity (-12.04 dB), drum attack character, model-vs-USF absolute
+timing/tempo (the walker's tempo map at ticks 385-577 reads 78-119 BPM where the oracle implies ~172 BPM;
+likely the non-taken variation branch — a separate round), the synthetic-wave base-key convention (no Title
+Theme use), MM's different seq-0 layout (no engine rows for MM; the report says so), and the 11+133 engine
+scripts that refuse or decode without a bank by name. These remain `[?]` as in §171.5.

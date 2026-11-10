@@ -49,6 +49,126 @@ constexpr std::uint32_t kSm64SoundrefExpectedEntries = 624;  // 112+56+64+128+40
 constexpr int kSm64RetailSoundIds = 483;
 constexpr int kOotRetailSoundIds = 1263;
 
+// Defined below (this file's readers/diagnostics); the enumeration helpers run before them.
+[[nodiscard]] std::string hexValue(std::uint32_t value, int minDigits);
+[[nodiscard]] std::uint16_t beU16(std::span<const std::uint8_t> bytes, std::size_t offset);
+
+// ---------------------------------------------------------------------------------------------------------
+// THE ZELDA64/OOT ENGINE-SFX DISPATCH TABLES (the user-reported missing "non-voice" effects).
+//
+// Sequence 0 is the game's general-SFX program (`NA_BGM_GENERAL_SFX`, docs/166 §9.4). Its game-side SFX
+// requests arrive as an id on sequence IO ports 4/5 and are routed through SEVEN per-bank CHAN dyntables to
+// the per-effect channel scripts — the six non-voice banks plus the voice bank. The tables are the decomp's
+// documented layout (`oot/tools/extract_audio.py:158-186`, `SequenceTableSpec` rows; the decomp marks the
+// section CHAN) and their measured entry counts are the bank inventory's: player 224 (128 + 96; the 96-entry
+// block and its `dyntbl + 2*1*128` @bug are docs/166 §10.4), item 80, environment 248, enemy 499, system 72,
+// ocarina 8, voice 128 = 1259 entries. The 1263-id inventory's remaining 4 ids have no table entry in the
+// decomp spec (game-code special cases); the id NAMES are game-header data either way and are never invented.
+struct ZeldaEngineBlock {
+  std::uint32_t offset;   // byte offset of the u16 CHAN-script offset table inside sequence 0
+  std::uint32_t entries;  // u16 entries in this block
+};
+struct ZeldaEngineBank {
+  const char* name;      // the decomp's bank name ("player", "item", ...)
+  int bank;              // 0..6 (the row's `engineBank`)
+  ZeldaEngineBlock blocks[2];
+  int blockCount;
+  int totalEntries;
+};
+constexpr ZeldaEngineBank kZeldaEngineBanks[] = {
+    {"player", 0, {{0x00E1, 128}, {0x01E1, 96}}, 2, 224},
+    {"item", 1, {{0x0EE3, 80}, {0, 0}}, 1, 80},
+    {"environment", 2, {{0x16D5, 248}, {0, 0}}, 1, 248},
+    {"enemy", 3, {{0x315E, 499}, {0, 0}}, 1, 499},
+    {"system", 4, {{0x5729, 72}, {0, 0}}, 1, 72},
+    {"ocarina", 5, {{0x5EE5, 8}, {0, 0}}, 1, 8},
+    {"voice", 6, {{0x5FF2, 128}, {0, 0}}, 1, 128},
+};
+constexpr int kZeldaEngineBankCount = sizeof(kZeldaEngineBanks) / sizeof(kZeldaEngineBanks[0]);
+constexpr std::uint32_t kZeldaEngineSeq0MinBytes = 0x5FF2u + 2u * 128u;  // last table end = 0x60F2
+
+// A Sequence blob's payload is a plausible sequence 0 for this layout when it is long enough for the last
+// table and EVERY table entry is a CHAN-script offset inside the blob (the wrapper reserves bytes 0..3, so 4
+// is the first usable script offset). This is the structural fallback for a set whose blob names are stripped.
+[[nodiscard]] bool zeldaEngineLayoutValid(std::span<const std::uint8_t> sequence) {
+  if (sequence.size() < kZeldaEngineSeq0MinBytes) {
+    return false;
+  }
+  for (const ZeldaEngineBank& bank : kZeldaEngineBanks) {
+    for (int block = 0; block < bank.blockCount; ++block) {
+      const ZeldaEngineBlock& spec = bank.blocks[block];
+      const std::uint64_t blockEnd = static_cast<std::uint64_t>(spec.offset) + 2u * spec.entries;
+      if (blockEnd > sequence.size()) {
+        return false;
+      }
+      for (std::uint32_t entry = 0; entry < spec.entries; ++entry) {
+        const std::uint16_t value = beU16(sequence, static_cast<std::size_t>(spec.offset) + 2u * entry);
+        if (value < 4u || static_cast<std::size_t>(value) >= sequence.size()) {
+          return false;
+        }
+      }
+    }
+  }
+  return true;
+}
+
+// The Sequence blob ordinals (the index `N64SetImage::blob(Sequence, i)` takes), in blob order.
+[[nodiscard]] std::vector<int> sequenceBlobOrdinals(const N64SetImage& set) {
+  std::vector<int> ordinals;
+  int ordinal = 0;
+  for (const N64SetBlob& blob : set.blobs) {
+    if (blob.kind != N64BlobKind::Sequence) {
+      continue;
+    }
+    ordinals.push_back(ordinal);
+    ++ordinal;
+  }
+  return ordinals;
+}
+
+// Which Sequence blob is Zelda64's sequence 0: the requested ordinal, else the extracted blob whose name is
+// `seq_0...`, else the first blob whose documented layout validates. -1 with a reason when none does.
+[[nodiscard]] int findZeldaSeq0Blob(const N64SetImage& set, int requestedOrdinal, std::string* why) {
+  const std::vector<int> ordinals = sequenceBlobOrdinals(set);
+  if (ordinals.empty()) {
+    *why = "the set carries no Sequence blob, so sequence 0's per-bank SFX dyntables are not in it";
+    return -1;
+  }
+  if (requestedOrdinal >= 0) {
+    if (static_cast<std::size_t>(requestedOrdinal) >= ordinals.size()) {
+      *why = "zeldaSfxSequenceBlobIndex " + std::to_string(requestedOrdinal) + " is outside the set's " +
+             std::to_string(ordinals.size()) + " Sequence blob(s)";
+      return -1;
+    }
+    if (!zeldaEngineLayoutValid(set.blob(N64BlobKind::Sequence, requestedOrdinal))) {
+      *why = "Sequence blob " + std::to_string(requestedOrdinal) +
+             " does not carry the documented sequence-0 seven-table layout";
+      return -1;
+    }
+    return requestedOrdinal;
+  }
+  // Name pass first: the extracted-set loader keeps the source's own file name (n64_set.h).
+  int sequenceOrdinal = 0;
+  for (const N64SetBlob& blob : set.blobs) {
+    if (blob.kind != N64BlobKind::Sequence) {
+      continue;
+    }
+    if (blob.name.find("seq_0") != std::string::npos &&
+        zeldaEngineLayoutValid(set.blob(N64BlobKind::Sequence, sequenceOrdinal))) {
+      return sequenceOrdinal;
+    }
+    ++sequenceOrdinal;
+  }
+  for (int ordinal = 0; ordinal < static_cast<int>(ordinals.size()); ++ordinal) {
+    if (zeldaEngineLayoutValid(set.blob(N64BlobKind::Sequence, ordinal))) {
+      return ordinal;
+    }
+  }
+  *why = "no Sequence blob carries the documented sequence-0 seven-table layout (at least 0x60F2 bytes with "
+         "every table entry a script offset inside the blob)";
+  return -1;
+}
+
 [[nodiscard]] Error makeError(Code code, std::string detail) {
   Error error;
   error.code = code;
@@ -169,12 +289,41 @@ struct FontBlob {
   return line;
 }
 
-[[nodiscard]] std::string zeldaReportLine(int fontEntries, int fontsWithLists) {
-  return "Zelda64: " + std::to_string(fontEntries) + " font SFX entries enumerated across " +
-         std::to_string(fontsWithLists) + " soundfont(s) (gSoundFontTable SFX lists); the " +
-         std::to_string(kOotRetailSoundIds) +
-         " NA_SE_* game ids (7 banks) and engine I/O-triggered effects live in the game's headers/dispatch "
-         "tables, not in an extracted set: 0 fabricated ids.";
+struct ZeldaEngineEnumeration {
+  int entries = 0;
+  int unreadable = 0;
+  bool requested = true;
+  bool sequenceFound = false;
+  int perBank[kZeldaEngineBankCount] = {};
+};
+
+[[nodiscard]] std::string zeldaReportLine(int fontEntries, int fontsWithLists,
+                                          const ZeldaEngineEnumeration& engine) {
+  std::string line = "Zelda64: " + std::to_string(fontEntries) + " font SFX entries enumerated across " +
+                     std::to_string(fontsWithLists) + " soundfont(s) (gSoundFontTable SFX lists)";
+  if (!engine.requested) {
+    line += " + 0 engine-script entries (engine-script enumeration was disabled by the caller)";
+  } else if (engine.sequenceFound) {
+    line += " + " + std::to_string(engine.entries) +
+            " engine-script entries from sequence 0's 7 per-bank CHAN dyntables";
+    if (engine.unreadable != 0) {
+      line += " (" + std::to_string(engine.unreadable) + " table entries were not a readable script offset)";
+    }
+  } else {
+    line += " + 0 engine-script entries (no sequence-0 seven-table layout in this set)";
+  }
+  line += "; the " + std::to_string(kOotRetailSoundIds) +
+          " NA_SE_* id NAMES live in the game's headers (not in an extracted set)";
+  if (engine.sequenceFound) {
+    const int withoutEntry = engine.entries < kOotRetailSoundIds ? kOotRetailSoundIds - engine.entries : 0;
+    if (withoutEntry > 0) {
+      line += ", and " + std::to_string(withoutEntry) +
+              " inventory ids have no sequence-0 table entry (game-code special cases)";
+    }
+  }
+  line += ", and engine I/O-triggered effects (runseq / channel IO) are not statically enumerable: 0 "
+          "fabricated ids.";
+  return line;
 }
 
 [[nodiscard]] Result<N64SfxCatalogue> enumerateSm64(const N64SetImage& set, const N64SfxOptions& options) {
@@ -328,14 +477,80 @@ struct FontBlob {
       ++fontEntries;
     }
   }
+  // SHAPE (b) FOR ZELDA64: the game's own per-bank SFX dispatch rows from sequence 0. These are the
+  // non-voice effects the user could not find (environment, enemy, system, ...); the font lists above are the
+  // voice/one-shot entries. Real rows only: a table entry that is not a plausible script offset is skipped and
+  // counted, never fabricated.
+  ZeldaEngineEnumeration engine;
+  int seq0Ordinal = -1;
+  engine.requested = options.enumerateZeldaEngineScripts;
+  if (options.enumerateZeldaEngineScripts) {
+    if (set.abiHint == MmlAbiId::Mm) {
+      catalogue.diagnostics.push_back(
+          "zelda64: the MM seq-0 layout is not the OoT seven-CHAN-table one (MM mixes TABLE-section dyntables, "
+          "docs/166 §6.3), so the engine-script rows are not enumerated from this set");
+    } else {
+      std::string why;
+      seq0Ordinal = findZeldaSeq0Blob(set, options.zeldaSfxSequenceBlobIndex, &why);
+      if (seq0Ordinal < 0) {
+        // A font-only set (no Sequence blob at all) is not a defect: the report line already says the class has
+        // no sequence-0 layout. A set that DOES carry sequences but no sequence-0 layout is a diagnostic.
+        if (set.blobCount(N64BlobKind::Sequence) != 0) {
+          catalogue.diagnostics.push_back("zelda64: " + why +
+                                          "; the engine-script (non-voice) class is not enumerated, and the report "
+                                          "names the missing class");
+        }
+      } else {
+        engine.sequenceFound = true;
+        const std::span<const std::uint8_t> sequence = set.blob(N64BlobKind::Sequence, seq0Ordinal);
+        for (const ZeldaEngineBank& bank : kZeldaEngineBanks) {
+          int entryIndex = 0;
+          for (int block = 0; block < bank.blockCount; ++block) {
+            const ZeldaEngineBlock& spec = bank.blocks[block];
+            for (std::uint32_t entry = 0; entry < spec.entries; ++entry, ++entryIndex) {
+              const std::uint16_t scriptOffset =
+                  beU16(sequence, static_cast<std::size_t>(spec.offset) + 2u * entry);
+              if (scriptOffset < 4u || static_cast<std::size_t>(scriptOffset) >= sequence.size()) {
+                ++engine.unreadable;
+                catalogue.diagnostics.push_back(
+                    "zelda64: " + std::string(bank.name) + " dyntable entry " + std::to_string(entryIndex) +
+                    " at sequence offset " + hexValue(static_cast<std::uint32_t>(spec.offset) + 2u * entry, 4) +
+                    " is " + std::to_string(scriptOffset) + " (not a CHAN-script offset inside the " +
+                    std::to_string(sequence.size()) + "-byte sequence blob); skipped, not fabricated");
+                continue;
+              }
+              N64SfxRow row;
+              row.kind = N64SfxKind::EngineScript;
+              row.sourceKind = N64BlobKind::Sequence;
+              row.blobIndex = seq0Ordinal;
+              row.engineBank = bank.bank;
+              row.scriptTableOffset = spec.offset;
+              row.soundrefBlock = bank.bank;
+              row.soundrefEntry = entryIndex;
+              row.scriptOffset = scriptOffset;
+              row.id = std::string("SFX_ENGINE_") + bank.name + "_" + paddedIndex(entryIndex);
+              row.note = "sequence 0 " + std::string(bank.name) + " CHAN dyntable at sequence offset " +
+                         hexValue(spec.offset, 4) + ", entry " + std::to_string(entryIndex) +
+                         " -> channel script at sequence offset " + hexValue(scriptOffset, 4) +
+                         " (decomp table specs; docs/166 §9.4)";
+              catalogue.rows.push_back(std::move(row));
+              ++engine.entries;
+              ++engine.perBank[static_cast<std::size_t>(bank.bank)];
+            }
+          }
+        }
+      }
+    }
+  }
   if (options.includeEngineIoRow) {
     catalogue.rows.push_back(makeEngineIoRow(
-        N64BlobKind::AudioTables, 0,
-        "the " + std::to_string(kOotRetailSoundIds) +
-            " NA_SE_* game ids (7 banks) and engine I/O-triggered effects are game-header/dispatch data "
-            "not present in an extracted set: not statically enumerable"));
+        N64BlobKind::Sequence, seq0Ordinal,
+        "engine I/O-triggered effects (runseq / channel IO / game-state branches) are not statically "
+        "enumerable; the NA_SE_* id names are game-header data. The engine-script rows above are the game's own "
+        "per-bank CHAN dispatch entries (docs/166 §9.4); any remaining id without a table entry is counted in "
+        "the report line, never fabricated"));
   }
-  catalogue.reportLine = zeldaReportLine(fontEntries, fontsWithLists);
+  catalogue.reportLine = zeldaReportLine(fontEntries, fontsWithLists, engine);
   return Result<N64SfxCatalogue>{std::move(catalogue), {}};
 }
 
@@ -348,6 +563,20 @@ const char* n64SfxKindName(N64SfxKind kind) noexcept {
     case N64SfxKind::EngineIoUnenumerable: return "EngineIoUnenumerable";
   }
   return "Unknown";
+}
+
+const char* n64SfxEngineBankName(int bank) noexcept {
+  if (bank < 0 || bank >= kZeldaEngineBankCount) {
+    return "unknown";
+  }
+  return kZeldaEngineBanks[static_cast<std::size_t>(bank)].name;
+}
+
+int n64SfxZeldaEngineBankEntries(int bank) noexcept {
+  if (bank < 0 || bank >= kZeldaEngineBankCount) {
+    return 0;
+  }
+  return kZeldaEngineBanks[static_cast<std::size_t>(bank)].totalEntries;
 }
 
 Result<N64SfxCatalogue> enumerateN64SoundEffects(const N64SetImage& set, const N64SfxOptions& options) {
@@ -636,17 +865,16 @@ void repairSequenceOnlyReport(N64Import& out) {
 
 // The one-note neutral document of a font SFX row: one channel (its program is the ABI's SFX-list operand, its
 // soundfont is the row's font id), one layer, one note at the bank builder's unity key. The `SoundEffect`
-// record states no timing and no velocity, so the options' stated defaults supply them; the report line says
-// so rather than presenting them as source facts.
-[[nodiscard]] MmlSequence makeFontSfxOneShot(const MmlAbi& abi, int fontId,
-                                             const N64SfxDecodeOptions& options) {
+// record states no timing and no velocity; the caller supplies the gate (sample-derived when the row's sample
+// length was resolved, otherwise the stated fallback) and the report says which.
+[[nodiscard]] MmlSequence makeFontSfxOneShot(const MmlAbi& abi, int fontId, const N64SfxDecodeOptions& options,
+                                             int gateTicks) {
   MmlSequence mml;
   mml.abi = abi.id;
   mml.channels.resize(static_cast<std::size_t>(abi.maxChannels));
   for (int i = 0; i < abi.maxChannels; ++i) {
     mml.channels[static_cast<std::size_t>(i)].index = i;
   }
-  const int gateTicks = std::max(1, options.defaultGateTicks);
   const int velocity = std::clamp(options.defaultVelocity, 0, 127);
   MmlTempo tempo;
   tempo.tick = 0;
@@ -666,7 +894,7 @@ void repairSequenceOnlyReport(N64Import& out) {
   note.kind = MmlCommandKind::Note;
   note.tick = 0;
   note.section = kMmlSectionLayer;
-  note.key = 60;     // the bank builder's unity key: the sample plays at its recorded rate (n64_bank.h)
+  note.key = 60;     // the bank builder's reference key: the sample plays at its recorded rate (n64_bank.h)
   note.gateTicks = gateTicks;
   note.velocity = velocity;
   layer.commands.push_back(note);
@@ -677,19 +905,32 @@ void repairSequenceOnlyReport(N64Import& out) {
   return mml;
 }
 
-// The `sfx:` rows every decode appends: what the row is, where it came from and what the document is.
+// The `sfx:` rows every decode appends: what the row is, where it came from and what the document is. The
+// FULL-LENGTH fix (user report 2026-11-10): when the row's sample length resolves, the gate is that length
+// (plus the margin), never the old 48-tick default that cut 108 of retail OoT's 177 font effects short.
 void appendFontSfxReport(const N64SfxRow& row, const TunedSample& tuned, const MmlAbi& abi,
-                         const N64SfxDecodeOptions& options, N64Import& out) {
+                         const N64SfxDecodeOptions& options, int gateTicks, bool gateFromSample,
+                         const N64TranscodedSample* sample, N64Import& out) {
   out.stats.note("sfx: " + row.id + ": font " + std::to_string(row.fontId) + " SFX-list " +
                  std::to_string(row.sfxListIndex) + " -> sample " + std::to_string(tuned.sample) +
                  ", tuning " + std::to_string(tuned.tuning) +
                  " (one TunedSample; docs/166 §7.2, the " + std::string(abi.name) + " ABI)");
-  out.stats.note("sfx: one-shot document: 1 channel, 1 layer, 1 note at model key 60, gate " +
-                 std::to_string(std::max(1, options.defaultGateTicks)) + " tick(s), velocity " +
-                 std::to_string(std::clamp(options.defaultVelocity, 0, 127)) + ", tempo " +
-                 std::to_string(std::max(1, options.defaultTempoBpm)) +
-                 " BPM (the SoundEffect record carries only {sample, tuning}: these are the stated "
-                 "N64SfxDecodeOptions defaults, not source facts)");
+  std::string gateText = "sfx: one-shot document: 1 channel, 1 layer, 1 note at model key 60, gate " +
+                         std::to_string(gateTicks) + " tick(s)";
+  if (gateFromSample && sample != nullptr && sample->sourceRateHz > 0.0) {
+    gateText += " derived from the row sample's own length (" + std::to_string(sample->pcmSamples) +
+                " PCM frames at " + std::to_string(sample->sourceRateHz) + " Hz = " +
+                std::to_string(static_cast<double>(sample->pcmSamples) / sample->sourceRateHz) +
+                " s, + " + std::to_string(std::max(0, options.gateMarginTicks)) + " tick margin)";
+  } else if (sample != nullptr && sample->looped) {
+    gateText += " (the row's sample is looped, so it has no finite end; the stated fallback is used)";
+  } else {
+    gateText += " (fallback: the row's sample length could not be resolved; the SoundEffect record states no "
+                "timing, so this is the stated N64SfxDecodeOptions default, not a source fact)";
+  }
+  gateText += ", velocity " + std::to_string(std::clamp(options.defaultVelocity, 0, 127)) + ", tempo " +
+              std::to_string(std::max(1, options.defaultTempoBpm)) + " BPM";
+  out.stats.note(gateText);
 }
 
 // ---- shape (b): the soundref channel script ----------------------------------------------------------------
@@ -726,56 +967,77 @@ struct SoundrefWrapperOpcodes {
   return Result<SoundrefWrapperOpcodes>{out, {}};
 }
 
-// Patch the set's sequence-0 blob's own sequence-script bytes into a 4-byte wrapper — `startchannel
-// <block's channel>, <row offset>; end` — leaving every byte of the real channel/layer scripts (and every
-// absolute offset inside them) untouched. The real game's channel scripts never reference the first four bytes
-// of sequence 0 (those are the sequence script's header commands, docs/165 §12), so the patched stream is the
-// set's own code with a synthetic entry point, not a re-encoding.
-[[nodiscard]] Result<MmlSequence> decodeSoundrefChannelScript(const N64SetImage& set, const N64SfxRow& row,
-                                                              const MmlAbi& abi,
-                                                              const N64SfxDecodeOptions& options,
-                                                              MmlDecodeStats* stats) {
+// Patch ONE sequence blob's own sequence-script bytes into a 4-byte wrapper — `startchannel <channel>,
+// <script offset>; end` — leaving every byte of the real channel/layer scripts (and every absolute offset
+// inside them) untouched. The real games' channel scripts never reference the first four bytes of their SFX
+// program (those are the sequence script's header commands, docs/165 §12), so the patched stream is the set's
+// own code with a synthetic entry point, not a re-encoding.
+[[nodiscard]] Result<MmlSequence> decodeChannelScriptAtOffset(const N64SetImage& set, int sequenceBlobIndex,
+                                                             std::uint32_t scriptOffset, int channel,
+                                                             const MmlAbi& abi, MmlDecodeStats* stats) {
   const std::size_t sequenceBlobs = set.blobCount(N64BlobKind::Sequence);
   if (sequenceBlobs == 0) {
-    return failure<MmlSequence>(Code::CorruptHeader,
-                                "the set carries no Sequence blob: sequence 0 is the SM64 SFX program "
-                                "(docs/165 §3.2)");
+    return failure<MmlSequence>(Code::CorruptHeader, "the set carries no Sequence blob to read a script from");
   }
-  if (options.sm64SoundPlayerBlobIndex < 0 ||
-      static_cast<std::size_t>(options.sm64SoundPlayerBlobIndex) >= sequenceBlobs) {
+  if (sequenceBlobIndex < 0 || static_cast<std::size_t>(sequenceBlobIndex) >= sequenceBlobs) {
     return failure<MmlSequence>(
-        Code::CorruptHeader, "the sound-player blob index " + std::to_string(options.sm64SoundPlayerBlobIndex) +
+        Code::CorruptHeader, "the script's Sequence blob index " + std::to_string(sequenceBlobIndex) +
                                  " is outside the set's " + std::to_string(sequenceBlobs) + " Sequence blob(s)");
   }
-  if (row.blobIndex != options.sm64SoundPlayerBlobIndex) {
-    return failure<MmlSequence>(
-        Code::UnsupportedValue,
-        "the row was enumerated from Sequence blob " + std::to_string(row.blobIndex) +
-            " but the decode options name sequence blob " +
-            std::to_string(options.sm64SoundPlayerBlobIndex) + "; refusing to read the offset out of another blob");
-  }
-  const std::span<const std::uint8_t> sequence =
-      set.blob(N64BlobKind::Sequence, options.sm64SoundPlayerBlobIndex);
+  const std::span<const std::uint8_t> sequence = set.blob(N64BlobKind::Sequence, sequenceBlobIndex);
   if (sequence.empty()) {
-    return failure<MmlSequence>(Code::TooSmall, "the set's sequence-0 blob is empty");
+    return failure<MmlSequence>(Code::TooSmall, "the set's sequence blob is empty");
   }
   const auto opcodes = soundrefWrapperOpcodes(abi);
   if (!opcodes.ok()) {
     return failure<MmlSequence>(opcodes.error.code, opcodes.error.detail);
   }
   constexpr std::size_t kWrapperBytes = 4;  // startchannel(3) + end(1)
-  if (row.scriptOffset < kWrapperBytes) {
+  if (scriptOffset < kWrapperBytes) {
     return failure<MmlSequence>(
         Code::CorruptHeader,
-        "the row's script offset " + hexValue(row.scriptOffset, 4) +
+        "the row's script offset " + hexValue(scriptOffset, 4) +
             " overlaps the synthetic sequence-start wrapper (bytes 0..3 of the sequence blob), so it cannot be "
             "used as a channel-script entry point");
   }
-  if (static_cast<std::size_t>(row.scriptOffset) >= sequence.size()) {
+  if (static_cast<std::size_t>(scriptOffset) >= sequence.size()) {
+    return failure<MmlSequence>(Code::CorruptHeader,
+                                "the row's script offset " + hexValue(scriptOffset, 4) + " is past the " +
+                                    std::to_string(sequence.size()) + "-byte sequence blob");
+  }
+  if (channel < 0 || (channel & static_cast<int>(~opcodes->channelMask)) != 0) {
+    return failure<MmlSequence>(Code::CorruptHeader,
+                                "channel " + std::to_string(channel) +
+                                    " does not fit the ABI's inline channel mask");
+  }
+  std::vector<std::uint8_t> patched(sequence.begin(), sequence.end());
+  patched[0] = static_cast<std::uint8_t>(opcodes->loadChannel | (channel & opcodes->channelMask));
+  patched[1] = static_cast<std::uint8_t>((scriptOffset >> 8) & 0xFFu);
+  patched[2] = static_cast<std::uint8_t>(scriptOffset & 0xFFu);
+  patched[3] = static_cast<std::uint8_t>(opcodes->end);
+
+  MmlDecodeOptions decodeOptions;
+  decodeOptions.length = static_cast<std::uint32_t>(patched.size());
+  auto decoded = decodeMmlSequence(patched, abi.id, decodeOptions, stats);
+  if (!decoded.ok()) {
+    return failure<MmlSequence>(decoded.error.code,
+                                "the channel script at sequence offset " + hexValue(scriptOffset, 4) +
+                                    " did not decode: " + decoded.error.detail);
+  }
+  return decoded;
+}
+
+// SM64 shape (b): a row of sequence 0's eight soundref blocks (channel scripts, owner channel per block).
+[[nodiscard]] Result<MmlSequence> decodeSm64SoundrefChannelScript(const N64SetImage& set, const N64SfxRow& row,
+                                                                  const MmlAbi& abi,
+                                                                  const N64SfxDecodeOptions& options,
+                                                                  MmlDecodeStats* stats) {
+  if (row.blobIndex != options.sm64SoundPlayerBlobIndex) {
     return failure<MmlSequence>(
-        Code::CorruptHeader,
-        "the row's script offset " + hexValue(row.scriptOffset, 4) + " is past the " +
-            std::to_string(sequence.size()) + "-byte sequence-0 blob");
+        Code::UnsupportedValue,
+        "the row was enumerated from Sequence blob " + std::to_string(row.blobIndex) +
+            " but the decode options name sequence blob " +
+            std::to_string(options.sm64SoundPlayerBlobIndex) + "; refusing to read the offset out of another blob");
   }
   if (row.soundrefBlock < 0 ||
       static_cast<std::size_t>(row.soundrefBlock) >=
@@ -785,26 +1047,8 @@ struct SoundrefWrapperOpcodes {
                                     " is outside 0..7 (docs/165 §12)");
   }
   const int channel = kSoundrefBlockChannels[static_cast<std::size_t>(row.soundrefBlock)];
-  if ((channel & static_cast<int>(~opcodes->channelMask)) != 0) {
-    return failure<MmlSequence>(Code::CorruptHeader,
-                                "the soundref block's owner channel " + std::to_string(channel) +
-                                    " does not fit the ABI's inline channel mask");
-  }
-  std::vector<std::uint8_t> patched(sequence.begin(), sequence.end());
-  patched[0] = static_cast<std::uint8_t>(opcodes->loadChannel | (channel & opcodes->channelMask));
-  patched[1] = static_cast<std::uint8_t>((row.scriptOffset >> 8) & 0xFFu);
-  patched[2] = static_cast<std::uint8_t>(row.scriptOffset & 0xFFu);
-  patched[3] = static_cast<std::uint8_t>(opcodes->end);
-
-  MmlDecodeOptions decodeOptions;
-  decodeOptions.length = static_cast<std::uint32_t>(patched.size());
-  auto decoded = decodeMmlSequence(patched, abi.id, decodeOptions, stats);
-  if (!decoded.ok()) {
-    return failure<MmlSequence>(decoded.error.code,
-                                "the channel script at sequence offset " + hexValue(row.scriptOffset, 4) +
-                                    " did not decode: " + decoded.error.detail);
-  }
-  return decoded;
+  return decodeChannelScriptAtOffset(set, options.sm64SoundPlayerBlobIndex, row.scriptOffset, channel, abi,
+                                     stats);
 }
 
 // Replicate n64_import.cpp's gBankSetsData read (docs/165 §2.4/§10.7): a u16 big-endian offset per sequence id
@@ -970,15 +1214,12 @@ struct SoundrefWrapperOpcodes {
   }
   const TunedSample& tuned = font.soundEffects[static_cast<std::size_t>(row.sfxListIndex)];
 
-  const MmlSequence mml = makeFontSfxOneShot(abi, row.fontId, options);
-  auto imported = importN64SequenceOnly(mml, abi, options.import);
-  if (!imported.ok()) {
-    return failure<N64Import>(imported.error.code, "sfx " + row.id + ": " + imported.error.detail);
-  }
-  N64Import out = std::move(*imported);
-  out.gameName = set.sourceName;
-  appendFontSfxReport(row, tuned, abi, options, out);
-
+  // BUILD THE BANK FIRST (when asked): the one-shot's gate must cover the row sample's own length, and that
+  // length only lives in the transcoded rows. The `SoundEffect` record carries no timing, so this is the only
+  // source of a truthful length. A failed bank path is not fatal: the document still decodes, with the
+  // fallback gate and a named empty-bank line (docs/167 §167.7's honest degradation).
+  N64BankBuild builtBank;
+  bool haveBank = false;
   std::string bankReason;
   if (!options.buildBank) {
     bankReason = "N64SfxDecodeOptions::buildBank is false: the caller asked for a sequence-only decode";
@@ -1006,17 +1247,48 @@ struct SoundrefWrapperOpcodes {
       } else if (built->bank.articulations.empty()) {
         bankReason = "the bank builder produced no articulation for the row's TunedSample";
       } else {
-        attachBankBuild(*built, out);
-        out.bankLabel = "N64 sample bank (font " + std::to_string(row.fontId) + " SFX-list " +
-                        std::to_string(row.sfxListIndex) + " sample " + std::to_string(tuned.sample) +
-                        ", one articulation)";
-        out.stats.note("bank: built " + std::to_string(out.stats.bankArticulations) + " articulation(s) for " +
-                       row.id + " (font " + std::to_string(row.fontId) + " SFX-list " +
-                       std::to_string(row.sfxListIndex) + ", sample " + std::to_string(tuned.sample) +
-                       ", tuning " + std::to_string(tuned.tuning) + ")");
-        for (const std::string& diagnostic : built->diagnostics) out.stats.note("bank: " + diagnostic);
+        builtBank = std::move(*built);
+        haveBank = true;
       }
     }
+  }
+
+  // THE FULL-LENGTH GATE: sample PCM / source rate = the row's real duration at the recorded pitch; the
+  // note gate covers it (never shorter than the stated fallback). A looped sample has no finite end.
+  int gateTicks = std::max(1, options.defaultGateTicks);
+  bool gateFromSample = false;
+  const N64TranscodedSample* sampleFacts = haveBank && !builtBank.samples.empty() ? &builtBank.samples[0] : nullptr;
+  if (options.gateFontSfxToSampleLength && sampleFacts != nullptr && !sampleFacts->looped &&
+      sampleFacts->sourceRateHz > 0.0 && sampleFacts->pcmSamples > 0) {
+    const double seconds =
+        static_cast<double>(sampleFacts->pcmSamples) / sampleFacts->sourceRateHz;
+    const double ticksPerSecond = static_cast<double>(std::max(1, options.defaultTempoBpm)) / 60.0 * 48.0;
+    const int needed = static_cast<int>(std::ceil(seconds * ticksPerSecond)) +
+                       std::max(0, options.gateMarginTicks);
+    const int ceiling = std::max(gateTicks, options.maxGateTicks);
+    gateTicks = std::clamp(needed, gateTicks, ceiling);
+    gateFromSample = true;
+  }
+
+  const MmlSequence mml = makeFontSfxOneShot(abi, row.fontId, options, gateTicks);
+  auto imported = importN64SequenceOnly(mml, abi, options.import);
+  if (!imported.ok()) {
+    return failure<N64Import>(imported.error.code, "sfx " + row.id + ": " + imported.error.detail);
+  }
+  N64Import out = std::move(*imported);
+  out.gameName = set.sourceName;
+  appendFontSfxReport(row, tuned, abi, options, gateTicks, gateFromSample, sampleFacts, out);
+
+  if (haveBank) {
+    attachBankBuild(builtBank, out);
+    out.bankLabel = "N64 sample bank (font " + std::to_string(row.fontId) + " SFX-list " +
+                    std::to_string(row.sfxListIndex) + " sample " + std::to_string(tuned.sample) +
+                    ", one articulation)";
+    out.stats.note("bank: built " + std::to_string(out.stats.bankArticulations) + " articulation(s) for " +
+                   row.id + " (font " + std::to_string(row.fontId) + " SFX-list " +
+                   std::to_string(row.sfxListIndex) + ", sample " + std::to_string(tuned.sample) +
+                   ", tuning " + std::to_string(tuned.tuning) + ")");
+    for (const std::string& diagnostic : builtBank.diagnostics) out.stats.note("bank: " + diagnostic);
   }
   if (!out.hasBank) degradeBank(out, bankReason);
   repairSequenceOnlyReport(out);
@@ -1031,15 +1303,53 @@ struct SoundrefWrapperOpcodes {
   return Result<N64Import>{std::move(out), {}};
 }
 
-[[nodiscard]] Result<N64Import> decodeEngineScriptRow(const N64SetImage& set, const N64SfxRow& row,
-                                                      const MmlAbi& abi, const N64SfxDecodeOptions& options) {
-  if (abi.id != MmlAbiId::Sm64) {
-    return failure<N64Import>(Code::UnsupportedValue,
-                              "the EngineScript SFX shape is SM64-only (sequence 0 is the SM64 SFX program, "
-                              "docs/165 §3.2); this set names the " + std::string(abi.name) + " ABI");
+// The Zelda64/OoT engine-script bank path: the set's whole Zelda64 soundfont model (sequence 0's font list
+// resolves the channel `font` operands) + the shared program-use collector + the shared bank builder.
+[[nodiscard]] std::string buildZeldaEngineBankForRow(const N64SetImage& set, const MmlSequence& mml,
+                                                     const MmlAbi& abi, const N64SfxDecodeOptions& options,
+                                                     N64Import& out) {
+  out.stats.bankBuildAttempted = true;
+  auto parsed = parseZelda64BankSet(set, 0);
+  if (!parsed.ok()) {
+    return "the set's Zelda64 bank set did not parse (" + std::string(base::codeName(parsed.error.code)) +
+           ": " + parsed.error.detail + ")";
   }
+  out.stats.bankRecords = static_cast<int>(parsed->soundfonts.size());
+  N64ProgramUseList uses = collectZelda64ProgramUses(mml, abi, parsed->sequenceFontList);
+  out.stats.bankUses = static_cast<int>(uses.uses.size());
+  if (uses.uses.empty()) {
+    return "the decoded document names no bank program use to transcode (" +
+           std::to_string(uses.notes) + " note(s) seen, " +
+           std::to_string(uses.unresolvedOperands) + " unresolved operand(s))";
+  }
+  N64BankOptions bankOptions = options.bank;
+  if (bankOptions.songLabel.empty()) bankOptions.songLabel = "N64 engine-script sound effect";
+  auto built = buildN64Bank(*parsed, uses.uses, bankOptions);
+  if (!built.ok()) {
+    return "the Zelda64 bank build refused (" + std::string(base::codeName(built.error.code)) + ": " +
+           built.error.detail + ")";
+  }
+  if (built->bank.articulations.empty()) {
+    return "the Zelda64 bank build produced no articulation for the row's program uses";
+  }
+  attachBankBuild(*built, out);
+  out.bankLabel = "N64 OoT engine-SFX bank (" + std::to_string(out.stats.bankRecords) + " soundfont(s), " +
+                  std::to_string(out.stats.bankArticulations) + " articulation(s), " +
+                  std::to_string(out.stats.bankSamples) + " sample(s))";
+  out.stats.note("bank: transcode: " + std::to_string(out.stats.bankUsesResolved) + " of " +
+                 std::to_string(out.stats.bankUses) + " program use(s) resolved to " +
+                 std::to_string(out.stats.bankArticulations) + " articulation(s) from " +
+                 std::to_string(out.stats.bankSamples) + " transcoded sample payload(s)");
+  for (const std::string& diagnostic : parsed->diagnostics) out.stats.note("bank: " + diagnostic);
+  for (const std::string& diagnostic : built->diagnostics) out.stats.note("bank: " + diagnostic);
+  return {};
+}
+
+[[nodiscard]] Result<N64Import> decodeSm64EngineScriptRow(const N64SetImage& set, const N64SfxRow& row,
+                                                         const MmlAbi& abi,
+                                                         const N64SfxDecodeOptions& options) {
   MmlDecodeStats decodeStats;
-  auto decoded = decodeSoundrefChannelScript(set, row, abi, options, &decodeStats);
+  auto decoded = decodeSm64SoundrefChannelScript(set, row, abi, options, &decodeStats);
   if (!decoded.ok()) {
     return failure<N64Import>(decoded.error.code, "sfx " + row.id + ": " + decoded.error.detail);
   }
@@ -1098,6 +1408,91 @@ struct SoundrefWrapperOpcodes {
   return Result<N64Import>{std::move(out), {}};
 }
 
+// Zelda64/OoT shape (b): a row of sequence 0's seven per-bank CHAN dyntables. The tables are CHAN-script
+// offsets, so the wrapper starts the row's channel script in the configured channel context; the document is
+// the set's own code through the ordinary importer, exactly like the SM64 soundref rows.
+[[nodiscard]] Result<N64Import> decodeZeldaEngineScriptRow(const N64SetImage& set, const N64SfxRow& row,
+                                                          const MmlAbi& abi,
+                                                          const N64SfxDecodeOptions& options) {
+  if (abi.id != MmlAbiId::Oot) {
+    return failure<N64Import>(Code::UnsupportedValue,
+                              "the Zelda64 engine-script SFX shape is enumerated for the OoT seven-table layout "
+                              "only (docs/166 §9.4); this set names the " + std::string(abi.name) + " ABI");
+  }
+  if (row.engineBank < 0 || row.engineBank >= kN64SfxZeldaEngineBankCount) {
+    return failure<N64Import>(Code::CorruptHeader,
+                              "sfx " + row.id + ": engine bank " + std::to_string(row.engineBank) +
+                                  " is outside 0..6 (the seven per-bank seq-0 dyntables)");
+  }
+  int blobIndex = options.zeldaSfxSequenceBlobIndex >= 0 ? options.zeldaSfxSequenceBlobIndex : row.blobIndex;
+  if (options.zeldaSfxSequenceBlobIndex >= 0 && row.blobIndex >= 0 &&
+      options.zeldaSfxSequenceBlobIndex != row.blobIndex) {
+    return failure<N64Import>(
+        Code::UnsupportedValue,
+        "sfx " + row.id + ": the row was enumerated from Sequence blob " + std::to_string(row.blobIndex) +
+            " but the decode options name sequence blob " +
+            std::to_string(options.zeldaSfxSequenceBlobIndex) + "; refusing to read the offset out of another blob");
+  }
+  if (blobIndex < 0) {
+    return failure<N64Import>(Code::CorruptHeader,
+                              "sfx " + row.id + ": the row carries no Sequence blob index to read its script from");
+  }
+  MmlDecodeStats decodeStats;
+  auto decoded = decodeChannelScriptAtOffset(set, blobIndex, row.scriptOffset,
+                                             options.zeldaEngineScriptChannel, abi, &decodeStats);
+  if (!decoded.ok()) {
+    return failure<N64Import>(decoded.error.code, "sfx " + row.id + ": " + decoded.error.detail);
+  }
+  const int sourceNotes = countNotes(*decoded);
+  if (sourceNotes <= 0) {
+    return failure<N64Import>(
+        Code::UnsupportedValue,
+        "sfx " + row.id + ": the " + std::string(n64SfxEngineBankName(row.engineBank)) +
+            " CHAN script at sequence offset " + hexValue(row.scriptOffset, 4) +
+            " carries no note command (an IO/envelope-only effect: the engine plays it without a note), so no "
+            "document can be built from it");
+  }
+  auto imported = importN64SequenceOnly(*decoded, abi, options.import);
+  if (!imported.ok()) {
+    return failure<N64Import>(imported.error.code, "sfx " + row.id + ": " + imported.error.detail);
+  }
+  N64Import out = std::move(*imported);
+  out.gameName = set.sourceName;
+  out.stats.decode = decodeStats;
+  for (const std::string& diagnostic : decoded->diagnostics) out.stats.note("decode: " + diagnostic);
+  out.stats.note("sfx: " + row.id + ": sequence-0 " + std::string(n64SfxEngineBankName(row.engineBank)) +
+                 " CHAN dyntable at sequence offset " + hexValue(row.scriptTableOffset, 4) + ", entry " +
+                 std::to_string(row.soundrefEntry) + " -> channel script at sequence offset " +
+                 hexValue(row.scriptOffset, 4) + " (docs/166 §9.4)");
+  out.stats.note("sfx: decoded the row's channel/layer walk in the context of channel " +
+                 std::to_string(options.zeldaEngineScriptChannel) + ": " +
+                 std::to_string(decodeStats.commands) + " command(s), " + std::to_string(decodeStats.notes) +
+                 " note(s), " + std::to_string(decodeStats.unknownCommands) + " unknown byte(s), " +
+                 std::to_string(decodeStats.truncatedReads) + " truncation(s), " +
+                 std::to_string(decodeStats.sampleDerivedNotes) + " sample-derived note(s)");
+  out.stats.note("sfx: document length: the decoded script's own end tick " + std::to_string(decoded->endTick) +
+                 " (an engine-script row uses the script's full length; the font one-shot gate does not apply)");
+
+  std::string bankReason;
+  if (!options.buildBank) {
+    bankReason = "N64SfxDecodeOptions::buildBank is false: the caller asked for a sequence-only decode";
+  } else {
+    bankReason = buildZeldaEngineBankForRow(set, *decoded, abi, options, out);
+  }
+  if (!out.hasBank) degradeBank(out, bankReason);
+  repairSequenceOnlyReport(out);
+  if (options.requireBank && !out.hasBank) {
+    return failure<N64Import>(Code::UnsupportedValue,
+                              "sfx " + row.id + ": requireBank is set but the row's bank is empty: " + bankReason);
+  }
+  if (out.stats.notes <= 0) {
+    return failure<N64Import>(Code::UnsupportedValue,
+                              "sfx " + row.id + ": the channel script decoded but mapped no audible note "
+                              "event (the format's key law or the import suppressed every note)");
+  }
+  return Result<N64Import>{std::move(out), {}};
+}
+
 }  // namespace
 
 Result<N64Import> decodeN64SoundEffect(const N64SetImage& set, const N64SfxRow& row,
@@ -1115,7 +1510,12 @@ Result<N64Import> decodeN64SoundEffect(const N64SetImage& set, const N64SfxRow& 
     case N64SfxKind::FontSfxList:
       return decodeFontSfxRow(set, row, *abi, options);
     case N64SfxKind::EngineScript:
-      return decodeEngineScriptRow(set, row, *abi, options);
+      // The rows carry which model's table they came from: OoT/MM engine-bank rows have `engineBank >= 0`,
+      // SM64 soundref rows do not.
+      if (row.engineBank >= 0 || abi->id == MmlAbiId::Oot || abi->id == MmlAbiId::Mm) {
+        return decodeZeldaEngineScriptRow(set, row, *abi, options);
+      }
+      return decodeSm64EngineScriptRow(set, row, *abi, options);
     case N64SfxKind::EngineIoUnenumerable:
       return failure<N64Import>(
           Code::UnsupportedValue,

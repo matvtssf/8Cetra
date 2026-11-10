@@ -19,6 +19,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -152,7 +153,37 @@ constexpr std::size_t kSeq0Bytes = 0x2B9D;  // last block end: 0x2B1D + 64 * 2
   return *payload;
 }
 
-[[nodiscard]] akseq::base::Result<N64SetImage> makeZeldaSet(int numSfxFont0, int numSfxFont1) {
+// The synthetic Zelda64 sequence 0: the documented seven per-bank CHAN dyntables (decomp table specs,
+// docs/166 §9.4/§10.4) with every entry pointing at the same plausible script offset. It is a LAYOUT fixture
+// for the enumeration, not a decodable channel script; the real extracted set covers decoding.
+[[nodiscard]] std::vector<std::uint8_t> makeZeldaSeq0EngineFixture() {
+  std::vector<std::uint8_t> sequence(0x6100, 0);
+  struct Block {
+    unsigned offset;
+    unsigned entries;
+  };
+  struct Bank {
+    Block blocks[2];
+    int blockCount;
+  };
+  const Bank banks[] = {
+      {{{0x00E1, 128}, {0x01E1, 96}}, 2}, {{{0x0EE3, 80}, {0, 0}}, 1}, {{{0x16D5, 248}, {0, 0}}, 1},
+      {{{0x315E, 499}, {0, 0}}, 1},      {{{0x5729, 72}, {0, 0}}, 1}, {{{0x5EE5, 8}, {0, 0}}, 1},
+      {{{0x5FF2, 128}, {0, 0}}, 1},
+  };
+  for (const Bank& bank : banks) {
+    for (int block = 0; block < bank.blockCount; ++block) {
+      for (unsigned entry = 0; entry < bank.blocks[block].entries; ++entry) {
+        putU16(sequence, bank.blocks[block].offset + 2u * entry, 0x1000);
+      }
+    }
+  }
+  return sequence;
+}
+
+[[nodiscard]] akseq::base::Result<N64SetImage> makeZeldaSet(int numSfxFont0, int numSfxFont1,
+                                                            bool withEngineTables = false,
+                                                            const std::vector<std::uint8_t>* sequence0 = nullptr) {
   const auto font0 = makeZeldaSoundfont(numSfxFont0);
   const auto font1 = makeZeldaSoundfont(numSfxFont1);
   const std::vector<N64DescriptorEntry> descriptors = {zeldaFontEntry(font0.size(), numSfxFont0),
@@ -168,6 +199,13 @@ constexpr std::size_t kSeq0Bytes = 0x2B9D;  // last block end: 0x2B1D + 64 * 2
   inputs.push_back(input(N64BlobKind::AudioTables, "tables", tables));
   inputs.push_back(input(N64BlobKind::Soundfont, "font0", font0));
   inputs.push_back(input(N64BlobKind::Soundfont, "font1", font1));
+  std::vector<std::uint8_t> engineSequence;  // must outlive the input spans until makeSet copies the bytes
+  if (sequence0 != nullptr) {
+    inputs.push_back(input(N64BlobKind::Sequence, "seq_0_custom.aseq", *sequence0));
+  } else if (withEngineTables) {
+    engineSequence = makeZeldaSeq0EngineFixture();
+    inputs.push_back(input(N64BlobKind::Sequence, "seq_0.prg.aseq", engineSequence));
+  }
   return makeSet(inputs, MmlAbiId::Oot);
 }
 
@@ -824,6 +862,62 @@ constexpr std::size_t kZeldaSampleBook = 0x30;
   return makeSet(inputs, MmlAbiId::Oot);
 }
 
+// A parser-valid Zelda64 font whose ONE SFX sample is `frames` VADPCM frames (16 PCM samples each) at
+// tuning 1.0, so its model duration is frames*16/32000 s: 2000 frames = 1.0 s = 98 ticks at 120 BPM. The
+// existing 2-frame fixture is far shorter than the 48-tick fallback, which is why it did not expose the
+// user-reported truncation.
+[[nodiscard]] std::vector<std::uint8_t> makeZeldaLongSfxSoundfont(int numSfx, int frames) {
+  std::vector<std::uint8_t> blob(0x60, 0);
+  putU32(blob, 0, 0);
+  putU32(blob, 4, 0x10);
+  for (int i = 0; i < numSfx; ++i) {
+    putU32(blob, 0x10 + 8 * static_cast<std::size_t>(i), kZeldaSampleRecord);
+    putF32(blob, 0x14 + 8 * static_cast<std::size_t>(i), 1.0F + static_cast<float>(i));
+  }
+  putU32(blob, kZeldaSampleRecord + 0,
+         static_cast<std::uint32_t>(frames) * 9u);  // ADPCM bytes: frames * 9
+  putU32(blob, kZeldaSampleRecord + 4, 0x10);
+  putU32(blob, kZeldaSampleRecord + 8, 0);
+  putU32(blob, kZeldaSampleRecord + 12, kZeldaSampleBook);
+  putU32(blob, kZeldaSampleBook + 0, 2);
+  putU32(blob, kZeldaSampleBook + 4, 1);
+  return blob;
+}
+
+[[nodiscard]] std::vector<std::uint8_t> makeZeldaLongSampleBank(int frames) {
+  std::vector<std::uint8_t> blob(0x10 + static_cast<std::size_t>(frames) * 9u, 0);
+  const std::array<std::uint8_t, 9> frame = {0x20, 0x01, 0x23, 0x45, 0x67, 0x89, 0xAB, 0xCD, 0xEF};
+  for (int i = 0; i < frames; ++i) {
+    for (std::size_t byte = 0; byte < frame.size(); ++byte) {
+      blob[0x10 + static_cast<std::size_t>(i) * 9u + byte] = frame[byte];
+    }
+  }
+  return blob;
+}
+
+[[nodiscard]] akseq::base::Result<N64SetImage> makeZeldaLongBankSet(int frames) {
+  const auto font = makeZeldaLongSfxSoundfont(2, frames);
+  const auto bank = makeZeldaLongSampleBank(frames);
+  N64DescriptorTable fontTable;
+  fontTable.kind = N64DescriptorKind::SoundfontTable;
+  fontTable.entries = {zeldaFontEntry(font.size(), 2)};
+  N64DescriptorTable bankTable;
+  bankTable.kind = N64DescriptorKind::SampleBankTable;
+  bankTable.entries = {zeldaBankEntry(bank.size())};
+  const auto payload = makeAudioTablesPayload({fontTable, bankTable});
+  if (payload.empty()) {
+    akseq::base::Result<N64SetImage> failed;
+    failed.error.code = akseq::base::Code::CorruptHeader;
+    failed.error.detail = "synthetic long-sample descriptor payload failed to serialize";
+    return failed;
+  }
+  std::vector<N64SetInput> inputs;
+  inputs.push_back(input(N64BlobKind::AudioTables, "tables", payload));
+  inputs.push_back(input(N64BlobKind::Soundfont, "font0", font));
+  inputs.push_back(input(N64BlobKind::SampleBank, "bank", bank));
+  return makeSet(inputs, MmlAbiId::Oot);
+}
+
 void testZeldaFontDecodeSynthetic() {
   const auto set = makeZeldaBankSet(true, true);
   check(set.ok(), "n7b zelda: bank fixture set builds");
@@ -957,6 +1051,175 @@ void testZeldaFontDecodeDegraded() {
       }
     }
   }
+}
+
+// Defined after the helper below; declared here because the full-length test uses it.
+[[nodiscard]] int audibleTicksOfFirstNote(const N64Import& imported);
+
+// THE FULL-LENGTH FIX (user report: "it's not playing them in their full length"). A 1.0 s sample must
+// produce a gate of 98 ticks (96 + the 2-tick margin), not the old 48; the old path is the falsifier.
+void testFontSfxFullLengthSynthetic() {
+  const auto set = makeZeldaLongBankSet(2000);  // 2000 frames * 16 / 32000 = 1.0 s
+  check(set.ok(), "full-length: the long-sample set builds");
+  if (!set.ok()) {
+    return;
+  }
+  const auto catalogue = akseq::codec::n64::enumerateN64SoundEffects(*set);
+  check(catalogue.ok() && catalogue->rows.size() == 3, "full-length: 2 font rows + 1 class row");
+  if (!catalogue.ok() || catalogue->rows.size() != 3) {
+    return;
+  }
+  const auto decoded = decodeN64SoundEffect(*set, catalogue->rows[0]);
+  check(decoded.ok(), "full-length: the long font row decodes");
+  if (decoded.ok()) {
+    check(decoded->samples.size() == 1 && decoded->samples[0].pcmSamples == 32000,
+          "full-length: the transcode carries the row's full 32000 PCM samples");
+    check(decoded->mml.endTick == 98, "full-length: 1.0 s + 2-tick margin -> gate 98 ticks (not 48)");
+    const akseq::codec::akao::Event* note = firstNoteEvent(*decoded);
+    const int audible = audibleTicksOfFirstNote(*decoded);
+    std::printf("    [M] full-length note: gate 98 -> note %d + ties %d = audible %d ticks (sample 96 ticks)\n",
+                note == nullptr ? -1 : note->duration, decoded->stats.ties, audible);
+    check(note != nullptr && audible >= 96,
+          "full-length: the audible note+tie span covers the sample's 96 ticks (the ladder may shave the 2-tick "
+          "margin, never the sample)");
+    check(decoded->sequence.tracks.size() == 1 && decoded->sequence.tracks.front().endTick >= 98,
+          "full-length: the track runs to the gate's end");
+    check(reportContains(*decoded, "derived from the row sample's own length"),
+          "full-length: the report states the gate was derived from the sample's length");
+  }
+  N64SfxDecodeOptions oldPath;
+  oldPath.gateFontSfxToSampleLength = false;
+  const auto truncated = decodeN64SoundEffect(*set, catalogue->rows[0], oldPath);
+  check(truncated.ok() && truncated->mml.endTick == 48,
+        "full-length falsifier: the published 48-tick fallback is reproduced when the fix is disabled");
+  check(truncated.ok() && truncated->mml.endTick < 98,
+        "full-length falsifier: the old 48-tick gate is shorter than this sample (the user's truncation)");
+}
+
+// THE NON-VOICE ENUMERATION FIX (user report: "it doesn't seem to be finding the non-voice sound effects").
+// The synthetic set carries a sequence-0 layout with the documented seven per-bank CHAN dyntables: 1259 real
+// EngineScript rows must be enumerated (224+80+248+499+72+8+128), id-labelled by bank and index.
+void testZeldaEngineEnumerationSynthetic() {
+  const auto set = makeZeldaSet(2, 1, true);
+  check(set.ok(), "non-voice: the set with seq-0 dyntables builds");
+  if (!set.ok()) {
+    return;
+  }
+  const auto catalogue = akseq::codec::n64::enumerateN64SoundEffects(*set);
+  check(catalogue.ok(), "non-voice: enumeration succeeds");
+  if (!catalogue.ok()) {
+    return;
+  }
+  int fontRows = 0;
+  int engineRows = 0;
+  int classRows = 0;
+  std::array<int, 7> perBank{};
+  bool rowsSane = true;
+  for (const N64SfxRow& row : catalogue->rows) {
+    if (row.kind == N64SfxKind::FontSfxList) {
+      ++fontRows;
+      continue;
+    }
+    if (row.kind == N64SfxKind::EngineIoUnenumerable) {
+      ++classRows;
+      continue;
+    }
+    ++engineRows;
+    rowsSane = rowsSane && row.sourceKind == N64BlobKind::Sequence && row.blobIndex == 0 &&
+               row.engineBank >= 0 && row.engineBank < 7 && row.scriptOffset == 0x1000 &&
+               row.soundrefBlock == row.engineBank && row.soundrefEntry >= 0;
+    if (row.engineBank >= 0 && row.engineBank < 7) ++perBank[static_cast<std::size_t>(row.engineBank)];
+    if (row.engineBank == 0) {
+      rowsSane = rowsSane && (row.soundrefEntry < 128 ? row.scriptTableOffset == 0x00E1u
+                                                      : row.scriptTableOffset == 0x01E1u);
+    } else {
+      const std::uint32_t expectedOffset[] = {0, 0x0EE3u, 0x16D5u, 0x315Eu, 0x5729u, 0x5EE5u, 0x5FF2u};
+      rowsSane = rowsSane && row.scriptTableOffset == expectedOffset[static_cast<std::size_t>(row.engineBank)];
+    }
+  }
+  std::printf("    [M] non-voice fixture: font %d + engine %d + class %d = %zu rows\n", fontRows, engineRows,
+              classRows, catalogue->rows.size());
+  check(fontRows == 3, "non-voice: the font rows are still offered");
+  check(engineRows == 1259, "non-voice: 1259 engine-script rows from the seven dyntables");
+  check(classRows == 1, "non-voice: still exactly one honest class row");
+  check(catalogue->rows.size() == 1263, "non-voice: 3 font + 1259 engine + 1 class = 1263 rows");
+  check(perBank == std::array<int, 7>{224, 80, 248, 499, 72, 8, 128},
+        "non-voice: per-bank distribution player 224 / item 80 / environment 248 / enemy 499 / system 72 / "
+        "ocarina 8 / voice 128");
+  check(rowsSane, "non-voice: every engine row points at its own dyntable and a real script offset");
+  if (catalogue->rows.size() == 1263) {
+    check(catalogue->rows[3].id == "SFX_ENGINE_player_000",
+          "non-voice: the first engine row is the player bank's entry 0");
+    check(catalogue->rows[3 + 1258].id == "SFX_ENGINE_voice_127",
+          "non-voice: the last engine row is the voice bank's entry 127");
+  } else {
+    check(false, "non-voice: the expected 1263 rows (first/last engine ids could not be checked)");
+  }
+  check(catalogue->reportLine.find("1259 engine-script entries") != std::string::npos &&
+            catalogue->reportLine.find("4 inventory ids have no sequence-0 table entry") != std::string::npos &&
+            catalogue->reportLine.find("0 fabricated") != std::string::npos,
+        "non-voice: the report line names the enumerable class, the 4 ids without a table entry, and zero "
+        "fabrication");
+
+  N64SfxOptions disabled;
+  disabled.enumerateZeldaEngineScripts = false;
+  const auto withoutEngine = akseq::codec::n64::listN64SoundEffects(*set, disabled);
+  check(withoutEngine.size() == 4,
+        "non-voice: enumerateZeldaEngineScripts=false keeps only the 3 font rows + class row");
+
+  N64SfxOptions explicitBlob;
+  explicitBlob.zeldaSfxSequenceBlobIndex = 0;
+  const auto explicitCatalogue = akseq::codec::n64::enumerateN64SoundEffects(*set, explicitBlob);
+  check(explicitCatalogue.ok() && explicitCatalogue->rows.size() == 1263,
+        "non-voice: an explicit zeldaSfxSequenceBlobIndex enumerates the same rows");
+
+  const auto again = akseq::codec::n64::enumerateN64SoundEffects(*set);
+  bool deterministic = again.ok() && again->rows.size() == catalogue->rows.size();
+  if (deterministic) {
+    for (std::size_t i = 0; i < catalogue->rows.size(); ++i) {
+      if (again->rows[i].id != catalogue->rows[i].id) {
+        deterministic = false;
+        break;
+      }
+    }
+  }
+  check(deterministic, "non-voice: the enumeration is deterministic");
+
+  // A sequence blob that is NOT the documented layout is reported, not parsed as garbage rows.
+  std::vector<std::uint8_t> broken = makeZeldaSeq0EngineFixture();
+  putU16(broken, 0x00E1u + 2u, 1);  // entry 0 is not a script offset
+  const auto brokenSet = makeZeldaSet(2, 1, false, &broken);
+  check(brokenSet.ok(), "non-voice break: the broken-layout set builds");
+  if (brokenSet.ok()) {
+    const auto brokenCatalogue = akseq::codec::n64::enumerateN64SoundEffects(*brokenSet);
+    check(brokenCatalogue.ok() && brokenCatalogue->rows.size() == 4,
+          "non-voice break: a non-layout sequence-0 blob adds no engine rows");
+    check(brokenCatalogue.ok() && !brokenCatalogue->diagnostics.empty(),
+          "non-voice break: the diagnostic says the sequence-0 layout was unreadable");
+    check(brokenCatalogue.ok() &&
+              brokenCatalogue->reportLine.find("0 engine-script entries") != std::string::npos,
+          "non-voice break: the report line says the engine-script class is empty");
+  }
+}
+
+// The model folds a gate into an AKAO note + tie chain on the 11-value duration ladder; the audible span can
+// be up to 2 ticks shorter than the requested gate. The full-length fix's +2 margin is exactly what keeps the
+// audible span >= the sample's own length.
+[[nodiscard]] int audibleTicksOfFirstNote(const N64Import& imported) {
+  if (imported.sequence.tracks.empty()) {
+    return 0;
+  }
+  const akseq::codec::akao::Track& track = imported.sequence.tracks.front();
+  for (std::size_t i = 0; i < track.events.size(); ++i) {
+    if (track.events[i].category != akseq::codec::akao::Category::Note) continue;
+    int span = track.events[i].duration;
+    for (std::size_t j = i + 1; j < track.events.size(); ++j) {
+      if (track.events[j].category != akseq::codec::akao::Category::Tie) break;
+      span += track.events[j].duration;
+    }
+    return span;
+  }
+  return 0;
 }
 
 // ---- N7b: the catalogue-row conversion -----------------------------------------------------------
@@ -1129,19 +1392,43 @@ void realOotSection(const std::filesystem::path& root, bool* ran) {
     return;
   }
   int fontRows = 0;
+  int engineRows = 0;
   int classRows = 0;
+  std::array<int, 7> enginePerBank{};
+  std::string firstEngineId;
+  std::string lastEngineId;
   for (const N64SfxRow& row : catalogue->rows) {
-    if (row.kind == N64SfxKind::FontSfxList) ++fontRows;
-    if (row.kind == N64SfxKind::EngineIoUnenumerable) ++classRows;
+    if (row.kind == N64SfxKind::FontSfxList) {
+      ++fontRows;
+    } else if (row.kind == N64SfxKind::EngineScript) {
+      ++engineRows;
+      if (row.engineBank >= 0 && row.engineBank < 7) {
+        ++enginePerBank[static_cast<std::size_t>(row.engineBank)];
+      }
+      if (firstEngineId.empty()) firstEngineId = row.id;
+      lastEngineId = row.id;
+    } else if (row.kind == N64SfxKind::EngineIoUnenumerable) {
+      ++classRows;
+    }
   }
-  std::printf("  [M] real oot: %d font SFX row(s), %d class row(s); report: %s\n", fontRows, classRows,
-              catalogue->reportLine.c_str());
+  std::printf("  [M] real oot: %d font + %d engine + %d class row(s) = %d; report: %s\n", fontRows, engineRows,
+              classRows, static_cast<int>(catalogue->rows.size()), catalogue->reportLine.c_str());
   for (const std::string& diagnostic : catalogue->diagnostics) {
     std::printf("    diag: %s\n", diagnostic.c_str());
   }
   check(classRows == 1, "real oot: exactly one honest unenumerable-class row");
   if (documentedBuild) {
     check(fontRows == 177, "real oot: 177 font SFX entries (docs/170 §8: fonts 0/1 = 136 + 41)");
+    check(engineRows == 1259 && enginePerBank == std::array<int, 7>{224, 80, 248, 499, 72, 8, 128},
+          "real oot: 1259 non-voice engine-script rows from seq-0's seven dyntables (player 224 / item 80 / "
+          "environment 248 / enemy 499 / system 72 / ocarina 8 / voice 128)");
+    check(catalogue->rows.size() == 1437 && firstEngineId == "SFX_ENGINE_player_000" &&
+              lastEngineId == "SFX_ENGINE_voice_127",
+          "real oot: 177 + 1259 + 1 = 1437 rows, first engine row player_000, last voice_127");
+    check(catalogue->reportLine.find("1259 engine-script entries") != std::string::npos &&
+              catalogue->reportLine.find("4 inventory ids have no sequence-0 table entry") !=
+                  std::string::npos,
+          "real oot: the report line explains the 1259 table entries and the 4 ids without one");
   } else {
     std::printf("  [M] real oot: different build, pinning its own measurement of %d font SFX row(s)\n",
                 fontRows);
@@ -1179,8 +1466,116 @@ void realOotSection(const std::filesystem::path& root, bool* ran) {
             "real oot: first row report states its measured TunedSample tuning 0.625000");
     }
     printSfxReport(*firstDecoded);
+    // THE FULL-LENGTH FIX: the one-shot gate covers the row sample, never shorter than the stated fallback.
+    if (!firstDecoded->samples.empty() && firstDecoded->samples[0].sourceRateHz > 0.0) {
+      const akseq::codec::n64::N64TranscodedSample& sample = firstDecoded->samples[0];
+      const double seconds = static_cast<double>(sample.pcmSamples) / sample.sourceRateHz;
+      const int needed = static_cast<int>(std::ceil(seconds * 96.0)) + 2;
+      std::printf("    [M] first font row gate: sample %.4f s (pcm %u at %.1f Hz) -> needs %d ticks; document "
+                  "gate %d (the published 48-tick fallback would still cover this one)\n",
+                  seconds, sample.pcmSamples, sample.sourceRateHz, needed, firstDecoded->mml.endTick);
+      check(firstDecoded->mml.endTick >= needed, "real oot: the first font row gate covers its full sample");
+      check(firstDecoded->mml.endTick >= 48, "real oot: the first font row keeps at least the stated fallback");
+    }
   } else {
     std::printf("  first-row refusal: %s\n", firstDecoded.error.detail.c_str());
+  }
+  // THE FULL-LENGTH FIX, measured on the longest retail font sample: the published 48-tick gate cut it.
+  {
+    const N64SfxRow* longest = nullptr;
+    double longestSeconds = 0.0;
+    for (const N64SfxRow& row : catalogue->rows) {
+      if (row.kind != N64SfxKind::FontSfxList) continue;
+      const auto decoded = decodeN64SoundEffect(*built, row);
+      if (!decoded.ok() || decoded->samples.empty()) continue;
+      const akseq::codec::n64::N64TranscodedSample& sample = decoded->samples[0];
+      if (!(sample.sourceRateHz > 0.0) || sample.looped) continue;
+      const double seconds = static_cast<double>(sample.pcmSamples) / sample.sourceRateHz;
+      if (seconds > longestSeconds) {
+        longestSeconds = seconds;
+        longest = &row;
+      }
+    }
+    check(longest != nullptr, "real oot: a longest font sample is found");
+    if (longest != nullptr) {
+      const auto decoded = decodeN64SoundEffect(*built, *longest);
+      N64SfxDecodeOptions oldPath;
+      oldPath.gateFontSfxToSampleLength = false;
+      const auto truncated = decodeN64SoundEffect(*built, *longest, oldPath);
+      const int needed = static_cast<int>(std::ceil(longestSeconds * 96.0)) + 2;
+      std::printf("    [M] longest font row %s: %.4f s -> needs %d ticks; new gate %d, published-48 gate %d\n",
+                  longest->id.c_str(), longestSeconds, needed, decoded.ok() ? decoded->mml.endTick : -1,
+                  truncated.ok() ? truncated->mml.endTick : -1);
+      check(decoded.ok() && decoded->mml.endTick >= needed,
+            "real oot: the longest font row's gate covers its full 5.48 s sample");
+      check(decoded.ok() && decoded->mml.endTick > 48,
+            "real oot: the longest font row's gate is longer than the published 48-tick default");
+      check(truncated.ok() && truncated->mml.endTick == 48 && truncated->mml.endTick < needed,
+            "real oot falsifier: the published 48-tick gate is shorter than the longest sample (the reported "
+            "truncation) and the fix is what removes it");
+    }
+  }
+  // THE NON-VOICE FIX, measured on the real sequence-0 dyntables: the first and last row of every bank decode
+  // to a non-empty document whose length is the decoded script's own end (track end = script end + the model's
+  // terminal End event), and most of them build a bank.
+  {
+    std::array<const N64SfxRow*, 7> firstOfBank{};
+    std::array<const N64SfxRow*, 7> lastOfBank{};
+    for (const N64SfxRow& row : catalogue->rows) {
+      if (row.kind != N64SfxKind::EngineScript || row.engineBank < 0 || row.engineBank >= 7) continue;
+      const std::size_t bank = static_cast<std::size_t>(row.engineBank);
+      if (firstOfBank[bank] == nullptr) firstOfBank[bank] = &row;
+      lastOfBank[bank] = &row;
+    }
+    int attempted = 0;
+    int decodedRows = 0;
+    int bankRows = 0;
+    bool lengthsSane = true;
+    bool reportSane = true;
+    for (std::size_t bank = 0; bank < firstOfBank.size(); ++bank) {
+      for (const N64SfxRow* row : {firstOfBank[bank], lastOfBank[bank]}) {
+        if (row == nullptr) {
+          lengthsSane = false;
+          continue;
+        }
+        ++attempted;
+        const auto decoded = decodeN64SoundEffect(*built, *row);
+        if (!decoded.ok()) {
+          std::printf("    [M] engine refusal %s: %s\n", row->id.c_str(), decoded.error.detail.c_str());
+          continue;
+        }
+        ++decodedRows;
+        if (decoded->hasBank) ++bankRows;
+        // The model's terminal End event sits at the script's end; a zero-length script (all events at tick 0,
+        // no trailing delay) yields mmlEnd 0 and track end 1 - both are the script's own full length.
+        const bool thisSane = decoded->stats.notes >= 1 && decoded->mml.endTick >= 0 &&
+                              !decoded->sequence.tracks.empty() &&
+                              decoded->sequence.tracks.front().endTick >= decoded->mml.endTick &&
+                              decoded->sequence.tracks.front().endTick >= 1;
+        lengthsSane = lengthsSane && thisSane;
+        reportSane = reportSane && reportContains(*decoded, "document length: the decoded script's own end tick") &&
+                     reportContains(*decoded, "CHAN dyntable");
+        if (bank == 0 && row == firstOfBank[0] && documentedBuild) {
+          std::printf("    [M] first engine row %s: notes %d, mml end %d, track end %d, hasBank %s\n",
+                      row->id.c_str(), decoded->stats.notes, decoded->mml.endTick,
+                      decoded->sequence.tracks.empty() ? -1 : decoded->sequence.tracks.front().endTick,
+                      decoded->hasBank ? "true" : "false");
+          check(decoded->mml.endTick == 56 &&
+                    decoded->sequence.tracks.front().endTick == 57,
+                "real oot: first non-voice row (player 0) decodes to the measured 56-tick script "
+                "(track end 57 = script end + the terminal End event)");
+        }
+      }
+    }
+    std::printf("    [M] real oot non-voice rows: %d enumerated; sampled %d (first+last per bank), %d decoded, "
+                "%d with bank\n",
+                engineRows, attempted, decodedRows, bankRows);
+    check(attempted == 14 && decodedRows == 14,
+          "real oot: the first and last non-voice row of every bank decodes");
+    check(bankRows >= 12, "real oot: most sampled non-voice rows build a bank (at least 12 of 14)");
+    check(lengthsSane,
+          "real oot: every sampled non-voice document keeps the script's own length (track end > script end)");
+    check(reportSane, "real oot: the non-voice report names the dyntable and the document's decoded length");
   }
   std::printf("  [M] real oot last row: %s (font %d SFX-list %d sample %d)\n", last->id.c_str(), last->fontId,
               last->sfxListIndex, last->sampleIndex);
@@ -1328,6 +1723,8 @@ int main() {
   testSm64DecodeBrokenScript();
   testZeldaFontDecodeSynthetic();
   testZeldaFontDecodeDegraded();
+  testFontSfxFullLengthSynthetic();
+  testZeldaEngineEnumerationSynthetic();
   testCatalogueConversion();
   const bool haveRealFixture = runRealN64Section();
   if (gFailures != 0) {

@@ -8,11 +8,16 @@
 //                       8 bytes; docs/166 §7.2, docs/167 §167.7 shape (a)). The record counts come from the
 //                       `gSoundFontTable` descriptor rows (`shortData3 = numSfx`, docs/166 §3.2), which the
 //                       set carries in its AudioTables descriptor payload (n64_set.h's `.8CT` tables).
-//   (b) EngineScript  — SM64 only: sequence 0 (`00_sound_player`) is the SFX program, and its eight
-//                       `soundref` dynamic tables hold 624 u16 sequence offsets indexed by sound id
-//                       (112+56+64+128+40+128+32+64; docs/165 §3.2/§12). Each table entry is one row; the
-//                       row carries the block, the entry index and the raw script offset so N7b can decode
-//                       the entry through the ordinary importer.
+//   (b) EngineScript  — the game's own dispatch tables, both engines:
+//                       SM64: sequence 0 (`00_sound_player`) is the SFX program, and its eight `soundref`
+//                       dynamic tables hold 624 u16 sequence offsets indexed by sound id
+//                       (112+56+64+128+40+128+32+64; docs/165 §3.2/§12).
+//                       OoT/MM: sequence 0's SEVEN per-bank CHAN dyntables hold the 1259 u16 script offsets
+//                       of the non-voice SFX banks (player 224, item 80, environment 248, enemy 499, system
+//                       72, ocarina 8, voice 128; decomp table specs `oot/tools/extract_audio.py:158-186`,
+//                       docs/166 §9.4/§10.4). Each table entry is one row; the row carries the table/bank,
+//                       the entry index and the raw script offset so N7b can decode the entry through the
+//                       ordinary importer. This is what puts the user's missing non-voice effects in the tab.
 //   (c) EngineIoUnenumerable — the honest class: sounds triggered only through engine I/O slots, `runseq`
 //                       or game-state branches are not statically enumerable, and the games' sound-ID
 //                       *name* tables (SM64 `SOUND_*`, Zelda64 `NA_SE_*`) live in the game's headers, not in
@@ -26,10 +31,12 @@
 // expected to decode to the same `N64Import` result type as a song (docs/167 §167.7 rule 2), so the shell
 // needs no special case.
 //
-// MEASURED CATALOGUE SIZE (docs/170 §8.2/§9, [M]): retail OoT carries 177 font SFX entries (fonts 0 and 1,
-// 136 + 41) and 1,263 `NA_SE_*` engine ids in 7 banks; retail SM64 carries 624 seq-0 script entries and 483
-// `SOUND_*` engine ids. The two engine-id totals are NOT enumerable from an extracted set — this module
-// lists the enumable rows and reports that class once, with no invented ids.
+// MEASURED CATALOGUE SIZE (docs/170 §8.2/§9 and the 2026-11-10 SFX-tab measurements, [M]): retail OoT
+// carries 177 font SFX entries (fonts 0 and 1, 136 + 41) PLUS 1,259 engine-script rows from sequence 0's
+// seven per-bank CHAN dyntables (the non-voice effects; player 224, item 80, environment 248, enemy 499,
+// system 72, ocarina 8, voice 128; decomp table specs). The `NA_SE_*` id NAMES (1,263 ids in 7 banks) stay
+// game-header data and are never invented; 4 inventory ids have no seq-0 table entry in the decomp spec.
+// Retail SM64 carries 624 seq-0 soundref script entries and 483 `SOUND_*` engine ids (no per-font list).
 
 #pragma once
 
@@ -56,11 +63,20 @@ using Result = base::Result<T>;
 // catalogue exactly once (when the caller keeps the summary row), never once per fabricated effect.
 enum class N64SfxKind : std::uint8_t {
   FontSfxList = 0,         // (a) one soundfont SFX-list entry (TunedSample)
-  EngineScript = 1,        // (b) one SM64 seq-0 soundref table entry (u16 channel-script offset)
+  EngineScript = 1,        // (b) one dispatch-table script entry: SM64 seq-0 soundref block, OoT seq-0 bank
   EngineIoUnenumerable = 2 // (c) the non-enumerable class: one summary row, no invented ids
 };
 
 [[nodiscard]] const char* n64SfxKindName(N64SfxKind kind) noexcept;
+
+// The Zelda64/OoT per-bank seq-0 dyntable names, in bank-index order (decomp table specs,
+// `oot/tools/extract_audio.py:158-186`; docs/166 §9.4/§10.4): player, item, environment, enemy, system,
+// ocarina, voice. An index outside 0..6 returns "unknown".
+[[nodiscard]] const char* n64SfxEngineBankName(int bank) noexcept;
+inline constexpr int kN64SfxZeldaEngineBankCount = 7;
+// The number of CHAN dyntable entries the decomp records for bank 0..6 (player 224 = 128 + 96); 0 when the
+// bank index is outside 0..6.
+[[nodiscard]] int n64SfxZeldaEngineBankEntries(int bank) noexcept;
 
 // One catalogue row. `id` is a stable, honest catalogue key, not a fabricated game name: `FONT_SFX_<font>_<n>`
 // for shape (a) and `SOUNDREF_<block>_<n>` for shape (b); `displayName` is empty because an extracted set
@@ -81,10 +97,16 @@ struct N64SfxRow {
   int sfxListIndex = -1;
   int sampleIndex = -1;
 
-  // Shape (b): seq-0 soundref block (0..7) + entry inside it + the u16 sequence offset stored there.
+  // Shape (b): the table index + entry inside it + the u16 script offset stored there. SM64: the sequence-0
+  // soundref block 0..7; Zelda64/OoT: the seq-0 per-bank CHAN dyntable 0..6 (see `engineBank`).
   int soundrefBlock = -1;
   int soundrefEntry = -1;
   std::uint32_t scriptOffset = 0;
+  // Shape (b) Zelda64/OoT only: which per-bank seq-0 CHAN dyntable the row came from (0 player, 1 item,
+  // 2 environment, 3 enemy, 4 system, 5 ocarina, 6 voice; -1 for SM64 rows) and the table's byte offset
+  // inside sequence 0. `soundrefBlock`/`soundrefEntry` carry the table index/entry for both models.
+  int engineBank = -1;
+  std::uint32_t scriptTableOffset = 0;
 };
 
 // The catalogue and its report. `reportLine` is the ONE explanatory line for the non-enumerable class and the
@@ -107,6 +129,18 @@ struct N64SfxOptions {
   // SM64: which Sequence blob is sequence 0 (the SFX program). Extracted sets are built in canonical order,
   // so 0 is the documented default (docs/165 §3.2); a caller with a reordered set can name another.
   int sm64SoundPlayerBlobIndex = 0;
+
+  // Zelda64/OoT: enumerate the game's own SFX dispatch rows from sequence 0's SEVEN per-bank CHAN dyntables
+  // (the non-voice effects live here: environment/enemy/system/...). The tables are the decomp's documented
+  // layout (`oot/tools/extract_audio.py:158-186`; docs/166 §9.4/§10.4): player 224 (128+96), item 80,
+  // environment 248, enemy 499, system 72, ocarina 8, voice 128 = 1259 CHAN-script offsets. This is the
+  // shape the retail OoT set actually carries; the NA_SE_* id NAMES are still game-header data (never
+  // fabricated), and the 1263-id inventory's remaining 4 ids have no table entry in the decomp spec.
+  bool enumerateZeldaEngineScripts = true;
+  // Which Sequence blob is Zelda64's sequence 0. -1 = detect it: the extracted blob named `seq_0...`, else
+  // the first Sequence blob whose documented seven-table layout validates (every table in the blob, every
+  // entry a plausible script offset). Out of range is a named refusal.
+  int zeldaSfxSequenceBlobIndex = -1;
 };
 
 // Enumerate the set's sound effects. Total, pure, deterministic. Refusals by name:
@@ -155,16 +189,23 @@ struct N64SfxOptions {
 // descriptor, the font blob does not parse, the `TunedSample` selects no sample, the transcode refuses) the
 // result is an EMPTY bank with a NAMED `bank:` report line naming the reason — never a silent empty bank.
 //
-// SHAPE (b) EngineScript. The row is one entry of sequence 0's eight soundref dispatch tables (docs/165
-// §3.2/§12): a u16 offset to a CHANNEL script. The decode walks that channel script (and the layer scripts it
-// starts) with the MML walker by patching the sequence blob's own sequence-script bytes (offsets 0..3, which
-// the real game's channel/layer scripts never reference) into a 4-byte wrapper — `seq_startchannel <the block's
-// channel>, <the row's offset>; end` — and running `decodeMmlSequence` on the patched copy. All real scripts
-// and every absolute offset inside them are left byte-for-byte untouched, so the document is the set's own
-// code, not a re-encoding. The resulting neutral channel is mapped through the same `importN64SequenceOnly`.
-// The bank path uses the set's SM64 `.ctl`/`.tbl` path when the set carries both blobs AND the AudioTables
-// payload's `gBankSetsData` aux (which resolves the channel's `setbank` operand); otherwise the result is an
-// empty bank with a NAMED `bank:` report line saying which ingredient is absent.
+// SHAPE (b) EngineScript. The row is one entry of the game's dispatch tables: SM64's sequence-0 eight
+// `soundref` tables (docs/165 §3.2/§12) or OoT/MM's sequence-0 seven per-bank CHAN dyntables (docs/166
+// §9.4/§10.4) — a u16 offset to a CHANNEL script. The decode walks that channel script (and the layer scripts
+// it starts) with the MML walker by patching the sequence blob's own sequence-script bytes (offsets 0..3, which
+// the real game's channel/layer scripts never reference) into a 4-byte wrapper — `seq_startchannel <channel>,
+// <the row's offset>; end` — and running `decodeMmlSequence` on the patched copy. All real scripts and every
+// absolute offset inside them are left byte-for-byte untouched, so the document is the set's own code, not a
+// re-encoding. The resulting neutral channel is mapped through the same `importN64SequenceOnly`.
+// The bank path uses the set's SM64 `.ctl`/`.tbl` path (plus the AudioTables payload's `gBankSetsData` aux,
+// which resolves the channel's `setbank` operand) or, for OoT/MM, the set's Zelda64 soundfont bank model with
+// the sequence's own font list; otherwise the result is an empty bank with a NAMED `bank:` report line saying
+// which ingredient is absent.
+//
+// FULL LENGTH. A font SFX row's one-shot gate is derived from the sample's own length (see
+// `N64SfxDecodeOptions::gateFontSfxToSampleLength`); an engine-script row's length is the decoded script's own
+// end tick, and the decode reports it (`sfx:` lines). A decode never truncates a real sample at the old 48-tick
+// default when the sample's length is known.
 //
 // THE REPORT. Decoding appends its own lines to `N64Import::stats.diagnostics` after the mapper's report:
 // `sfx:` lines name the row id, the source handle (font/SFX-list/sample/tuning or soundref block/entry/script
@@ -184,9 +225,10 @@ struct N64SfxOptions {
 //   * a FontSfxList row whose font/list index/tuning handle does not resolve in this set (no AudioTables, no
 //     SoundfontTable, the font blob does not parse, the SFX-list index is past the parsed list) -> CorruptHeader
 //     / UnsupportedValue, each naming the handle
-//   * an EngineScript row on a non-SM64 set, a bad sound-player blob index, an offset outside the blob, or a
-//     channel script the walker refuses (a branch target outside the stream) -> UnsupportedValue/CorruptHeader/
-//     the walker's own code, with the row id and offset in the detail
+//   * an EngineScript row whose ABI/table shape does not match (an SM64 soundref row on a Zelda64 set, an
+//     OoT/MM engine-bank row on an SM64 set, a bad sequence-blob index), an offset outside the blob, or a
+//     channel script the walker refuses (a branch target outside the stream) ->
+//     UnsupportedValue/CorruptHeader/the walker's own code, with the row id and offset in the detail
 //   * an EngineScript row whose channel script carries no note (an IO/envelope-only effect: the engine plays
 //     silence without a document) -> UnsupportedValue naming the offset
 //   * the row decodes but the mapper's model has no note event (e.g. every key suppressed) -> UnsupportedValue
@@ -205,15 +247,29 @@ struct N64SfxDecodeOptions {
   // Turn a bank-path failure into a named refusal instead of a degraded value.
   bool requireBank = false;
   // SHAPE (a) DOCUMENT DEFAULTS (the SoundEffect record states neither): the tempo the neutral document
-  // states (the ABI's documented default is 120 BPM, docs/166 §4.3), the note gate in ticks (48 ticks = one
-  // beat on the model's 48-PPQN grid) and the note velocity (127 = the identity; no per-note velocity exists in
-  // a SoundEffect record).
+  // states (the ABI's documented default is 120 BPM, docs/166 §4.3), the note velocity (127 = the identity; no
+  // per-note velocity exists in a SoundEffect record) and the FALLBACK gate in ticks (48 ticks = one beat on the
+  // model's 48-PPQN grid) used when the row's sample length cannot be resolved.
   int defaultTempoBpm = 120;
   int defaultGateTicks = 48;
   int defaultVelocity = 127;
+  // SHAPE (a) FULL LENGTH — the user-report fix (2026-11-10). A `SoundEffect` states no timing, so the
+  // one-shot's gate is derived from the row sample's own length when the bank path resolves it:
+  //     gate = max(defaultGateTicks, ceil(pcmSamples / sourceRateHz * ticksPerSecond) + gateMarginTicks)
+  // capped at `maxGateTicks`. The old stated 48-tick default cut 108 of retail OoT's 177 font effects before
+  // their sample ended (measured: 48 ticks = 0.5 s at 120 BPM, while 108 samples are longer; the longest is
+  // 5.48 s => 529 ticks). False reproduces the old truncating behaviour, which the falsifier test uses.
+  bool gateFontSfxToSampleLength = true;
+  int gateMarginTicks = 2;   // covers the tick-grid ceiling and the round-off at the sample end
+  int maxGateTicks = 32767;
   // SHAPE (b): which Sequence blob is sequence 0 (the SFX program), the same meaning as
-  // `N64SfxOptions::sm64SoundPlayerBlobIndex`.
+  // `N64SfxOptions::sm64SoundPlayerBlobIndex` for SM64 and `N64SfxOptions::zeldaSfxSequenceBlobIndex` for OoT.
   int sm64SoundPlayerBlobIndex = 0;
+  int zeldaSfxSequenceBlobIndex = -1;
+  // Zelda64 engine-script rows: the channel context the synthetic wrapper starts the row's CHAN script in.
+  // The tables hold CHAN-script offsets; the channel index changes only the wrapper's `startchannel` operand,
+  // not what the script itself says.
+  int zeldaEngineScriptChannel = 0;
 };
 
 // DECODE ONE OFFERED SOUND EFFECT INTO THE SAME DOCUMENT TYPE AS A SONG. See the block comment above for the
