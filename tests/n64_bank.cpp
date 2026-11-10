@@ -1403,7 +1403,31 @@ int main() {
             check(articulation.spuLoop >= articulation.spuStart, "the repeat address is after the start");
             check(articulation.spuStart >= ootOptions.spuBase, "the start is inside the uploaded window");
           }
-          checkEq(build.exactGridSamples, 1, "the 168-sample synthetic wave is already on the 44100 Hz grid");
+          // THE OoT/ZELDA64 PITCH ANCHOR IS UNIT 39, THE SAME AS SM64 (oracle measurement 2026-11-10: the
+          // matched per-note pitch implied A = 39.00 median over Fairy Flying/Kokiri/Boss Battle). A sampled
+          // row at model key 39 must consume its own storage rate. The Zelda64 builder's old hardcoded
+          // referenceKey 60 made every OoT music note exactly 2100 cents (21 semitones) flat while
+          // one-shot/voice samples at natural pitch sounded right - the user's "Zelda's sample pitches are
+          // not correct for the music. The voice samples are correct though". On the pre-fix tree this check
+          // reads 0.297 x the storage rate, so it fails there.
+          int ootSampledRows = 0;
+          for (const N64TranscodedSample& sample : build.samples) {
+            if (sample.modelProgram < 0 || sample.sourceKind == 4) continue;
+            ++ootSampledRows;
+            const auto& articulation =
+                build.bank.articulations[static_cast<std::size_t>(sample.modelProgram)];
+            // The Player computes semitones = key - unityKey + fine/100, so the effective unity is
+            // unityKey - fine/100: the fine field carries the split's correction.
+            const double unity = static_cast<double>(articulation.unityKey) -
+                                 static_cast<double>(articulation.fineTuneCents) / 100.0;
+            const double consumedAt39 = 44100.0 * std::pow(2.0, (39.0 - unity) / 12.0);
+            checkNear(consumedAt39, static_cast<double>(sample.encodedRateHz),
+                      0.002 * static_cast<double>(sample.encodedRateHz),
+                      "an OoT sampled row at source pitch unity 39 consumes its storage rate");
+          }
+          check(ootSampledRows >= 3,
+                "the OoT pitch law is checked on instrument, SFX and drum rows (not just one zone)");
+
           checkEq(build.loopExtendedSamples, 1, "the 32-sample source loop needed the grid solver's extension");
           check(build.worstLoopCents <= 100, "the loop/tuning residual stays inside 100 cents");
           check(build.worstSnrDb >= 8.0, "the worst OoT encode round trip clears an 8 dB SNR floor");

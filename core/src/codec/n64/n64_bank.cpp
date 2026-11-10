@@ -2997,6 +2997,11 @@ struct OotSlot {
   double sourceRateHz = 32000.0;
   std::uint32_t sourceBytes = 0;
   bool synthetic = false;
+  // THE ROW'S UNITY-KEY REFERENCE (docs/167 §167.5.4 correction, oracle-verified 2026-11-10): the OoT/MM
+  // ABI's music pitch anchor is the SAME source pitch unit 39 as SM64 (oracle median 39.00 over 63 matched
+  // notes), not the old 60 middle-C convention. A sampled row gets 39; a synthetic wave keeps 60 (its body
+  // is generated on the 44100 grid and its base key is a stated convention).
+  double referenceKey = 60.0;
   EncodedRow encoded;
 };
 
@@ -3222,6 +3227,7 @@ constexpr double kEngineTicksPerSecondOot = 240.0;  // envelope delay unit deriv
     }
     slot.loopStart = 0;
     slot.sourceRateHz = 44100.0;
+    slot.referenceKey = 60.0;  // synthetic waves keep the generated-grid convention
     slot.synthetic = true;
     slot.ok = true;
     return slot;
@@ -3327,6 +3333,12 @@ constexpr double kEngineTicksPerSecondOot = 240.0;  // envelope delay unit deriv
   slot.sourceBytes = static_cast<std::uint32_t>(span->bytes);
   slot.sourceRateHz = kOotSampleBaseRate * static_cast<double>(key.tuningPpm) / 1e6;
   if (!(slot.sourceRateHz > 0.0)) slot.sourceRateHz = kOotSampleBaseRate;
+  // THE OoT/ZELDA64 MUSIC ANCHOR IS UNIT 39, THE SAME AS SM64 (oracle measurement 2026-11-10: the matched
+  // per-note pitch implied A = 39.00 median over Fairy Flying/Kokiri/Boss Battle). The old hardcoded 60 in
+  // `buildZelda64Bank`'s encode call was the whole defect: every OoT music note rendered exactly 2100 cents
+  // (21 semitones) flat, while one-shot/voice samples at natural pitch sounded right - the user's "Zelda's
+  // sample pitches are not correct for the music. The voice samples are correct though".
+  slot.referenceKey = kN64SourcePitchUnity;
   slot.ok = true;
   if (slot.pcm.size() > options.maxSampleBytes / 2u) {
     slot.ok = false;
@@ -3420,7 +3432,8 @@ Result<N64BankBuild> buildZelda64Bank(const SoundfontSet& set, std::span<const N
       (void)key;
       if (!slot.ok) continue;
       const double target = options.resampleTo44100 ? 44100.0 : slot.sourceRateHz * scale;
-      slot.encoded = encodeRow(slot.pcm, slot.loopStart, slot.sourceRateHz, target, 60.0, options);
+      slot.encoded =
+          encodeRow(slot.pcm, slot.loopStart, slot.sourceRateHz, target, slot.referenceKey, options);
       if (slot.encoded.ok) total += slot.encoded.blocks.size();
     }
     return total;

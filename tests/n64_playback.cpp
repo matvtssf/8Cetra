@@ -758,7 +758,7 @@ constexpr std::uint64_t kUsRomSequence2Checksum = 0x905A144F1B664BE1ull;  // blo
 // section pins the named degraded reason instead. Re-pinned 2026-11-10 (Lead) after the 0xA1 bake: the
 // Zelda64 transcode resolves 17 articulations / 17 samples (440,752 PSX bytes), render peak 7043
 // (-13.35 dBFS), RMS -26.51 dBFS, 96 notes triggered.
-constexpr std::uint64_t kOotMusicChecksum = 0xBE2888BDF18C3FF2ull;  // blob 3 'seq_3.aseq', 2.0 s @ 44100
+constexpr std::uint64_t kOotMusicChecksum = 0xD307BD56AF9B8A15ull;  // blob 3 'seq_3.aseq', 2.0 s @ 44100
 
 struct SongRender {
   RenderStats stats;
