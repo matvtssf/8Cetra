@@ -6858,6 +6858,19 @@ void MainWindow::onFileOpenRequested() {
     const QString start = songFolder_.empty() ? QString() : akseq::ui::pathText(songFolder_);
     const QString chosen = QFileDialog::getExistingDirectory(this, uiText("open.folder"), start);
     if (chosen.isEmpty()) return;
+    // AN N64 SOURCE FOLDER IS AN N64 SOURCE, NOT A PSF COLLECTION (user report 2026-11-10: "when I load
+    // miniUSF folders I still don't get a song list"). The Folder choice used to hand every directory to
+    // `folderSongPaths()`, which knows only the PSF/SPC/IT families — so a USF folder (or a folder holding
+    // the game's ROM) produced an EMPTY list. Those folders now open through the N64 loader, exactly as
+    // the File picker does when one of their files is chosen: the set is built/located and the Songs tab
+    // lists its songs. An extracted census set (segments/, sound_data.ctl) is recognised too.
+    const std::filesystem::path chosenDirectory = akseq::ui::songPath(chosen);
+    if (akseq::ui::n64_detail::looksLikeUsfSource(chosenDirectory) ||
+        !akseq::ui::extractedN64SetRoot(chosenDirectory).empty() ||
+        akseq::ui::n64_detail::folderContainsN64Rom(chosenDirectory)) {
+      openN64Rom(chosenDirectory);
+      return;
+    }
     romPath_.clear();
     romBytes_.clear();
     snesSongs_.clear();
@@ -22799,6 +22812,52 @@ std::vector<std::string> MainWindow::n64ImportSelfTest() {
                     error.toStdString());
     } else {
       out.push_back("FAIL: Zelda64 ROM open: " + error.toStdString());
+    }
+  }
+  // 4. THE OPEN > FOLDER ROUTE (user report 2026-11-10: "when I load miniUSF folders I still don't get a
+  // song list"). The Folder choice now recognises a USF folder / ROM folder / extracted set as an N64
+  // source; this section drives the exact predicates that branch uses and then the shipping loader on the
+  // real folders, so "a folder of miniUSFs loads a full song list" is measured rather than claimed.
+  struct FolderCase {
+    const char* name;
+    std::filesystem::path path;
+    bool usf;
+    bool romFolder;
+  };
+  const FolderCase folders[] = {{"Mario64N64", rootPath / "Mario64N64", true, true},
+                                {"Zelda64N64", rootPath / "Zelda64N64", true, true}};
+  for (const FolderCase& folder : folders) {
+    if (!std::filesystem::is_directory(folder.path, ec)) {
+      out.push_back(std::string("SKIP: no ") + folder.name + " folder");
+      continue;
+    }
+    const bool usfSource = akseq::ui::n64_detail::looksLikeUsfSource(folder.path);
+    const bool romFolder = akseq::ui::n64_detail::folderContainsN64Rom(folder.path);
+    if (usfSource != folder.usf || romFolder != folder.romFolder) {
+      out.push_back("FAIL: Open > Folder would not recognise " + std::string(folder.name) +
+                    " (usf=" + std::to_string(usfSource) + " romFolder=" +
+                    std::to_string(romFolder) + ")");
+      continue;
+    }
+    const auto loaded = akseq::ui::loadN64SetFromPath(folder.path);
+    if (!loaded.ok()) {
+      out.push_back(std::string("FAIL: Folder open ") + folder.name + ": " +
+                    akseq::base::codeName(loaded.error.code) + ": " + loaded.error.detail);
+      continue;
+    }
+    out.push_back(std::string("Folder: ") + folder.name + " -> recognised as N64 (USF=" +
+                  std::to_string(usfSource) + ", ROM folder=" + std::to_string(romFolder) + "), " +
+                  std::to_string(loaded.value.songs.size()) + " song(s), first '" +
+                  (loaded.value.songs.empty() ? std::string("-") : loaded.value.songs.front().title) +
+                  "'");
+    // THE FIRST ROW MUST IMPORT THROUGH THE DRIVER, the same call a Songs-tab click makes.
+    if (!loaded.value.songs.empty()) {
+      const auto imported = akseq::ui::importN64SetSong(loaded.value.set,
+                                                        loaded.value.songs.front().sequenceIndex,
+                                                        folder.path.string());
+      if (!imported.ok() || imported.value.sequence.tracks.empty()) {
+        out.push_back(std::string("FAIL: Folder first song ") + folder.name + " does not import");
+      }
     }
   }
   return out;

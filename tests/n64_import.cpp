@@ -1880,17 +1880,18 @@ std::vector<std::string> sm64FullSetReport() {
       "bank: program uses: 1 unique use(s) (0 deduped, 0 unresolved operand(s)); gBankSetsData bank set [0]",
       "bank: transcode: 1 of 1 program use(s) resolved to 1 articulation(s) from 1 transcoded sample "
       "payload(s) (18 source -> 16 PSX-ADPCM bytes); ARAM fits the ARAM window; worst SNR 19 dB; worst loop "
-      "31 cent",
+      "14 cent",
       "bank: sm64 banks: 1 bank, 1 instrument slot(s) (1 used), 1 drum slot(s), 2 distinct sample record(s), "
       "1 envelope block(s)",
       "bank: .tbl: 1 distinct sample-bank blob(s) shared by 1 bank(s)",
       "bank: bank model: sm64 .ctl/.tbl (1 bank(s), 1 used by the song)",
       "bank: uses: 1 of 1 resolved (banks 1); kinds sample 0, key-split 1, drum 0, synthetic-wave 0",
       "bank: samples: 1 distinct payload(s), 1 looped; 18 source bytes -> 16 encoded bytes",
-      "bank: encoder: worst SNR 18.563260 dB; worst tuning residual 31 cents (folded into fineTuneCents)",
+      "bank: encoder: worst SNR 18.563260 dB; worst tuning residual 14 cents (folded into fineTuneCents)",
       "bank: envelopes: 1 row(s) converted by measured time (1 hang-sustain, 1 saturated)",
-      "bank: tuning: statement of convention \u2014 source pitch unit 39 maps to model key 60 (docs/165 "
-      "\u00a77.1: the unit's absolute pitch is a property of the sample set, not the format)",
+      "bank: tuning: statement of convention \u2014 the source's absolute pitch unity is unit 39; the "
+      "model keeps the source's own key, and each row's unity key folds its STORAGE rate against the "
+      "Player's 44100 Hz reference (docs/165 \u00a77.1, docs/167 \u00a7167.5.4)",
       "bank: ARAM: 16 + base 8192 = 8208 of 524288 bytes: fits",
       "tracks: Flatten maps each (channel, layer) with notes to its own model track: 1 track(s) from 1 "
       "channel(s)",
@@ -2033,7 +2034,7 @@ void testSetSm64FullSet() {
               result.stats.bankEncodedSampleBytes,
               "sm64-set: the uploaded sample section is exactly the encoded bytes");
   check(result.bank.samples.size() % 16u == 0u, "sm64-set: the sample section is whole PSX blocks");
-  checkPinned(result.stats.bankWorstLoopCents, 31, "sm64-set: worst loop/tuning residual (cents)");
+  checkPinned(result.stats.bankWorstLoopCents, 14, "sm64-set: worst loop/tuning residual (cents)");
   std::printf("  asserted: sm64 worst SNR %.6f dB (got %.6f dB)\n", 18.563260,
               result.stats.bankWorstSnrDb);
   checkNear(result.stats.bankWorstSnrDb, 18.563260, 5e-7, "sm64-set: worst PSX round-trip SNR (dB)");
@@ -2103,7 +2104,7 @@ std::vector<std::string> zeldaBuiltReport() {
       "bank: program uses: 1 unique use(s) (0 deduped, 0 unresolved operand(s)); sequence font list [0]",
       "bank: transcode: 1 of 1 program use(s) resolved to 1 articulation(s) from 1 transcoded sample "
       "payload(s) (18 source -> 16 PSX-ADPCM bytes); ARAM fits the ARAM window; worst SNR 100 dB; worst loop "
-      "31 cent",
+      "14 cent",
       "bank: zelda64 banks: 1 soundfont row(s) (1 real); sequence 0 font list [0] (reverse operand law)",
       "bank: soundfont records: 2 instrument slot(s)/2 real, 3 drum slot(s)/2 real, 2 sample header(s), 2 font "
       "SFX entr(ies)",
@@ -2115,15 +2116,16 @@ std::vector<std::string> zeldaBuiltReport() {
       "bank: font list: sequence 0 [0] reverse operand law (docs/166 \u00a77.4)",
       "bank: uses: 1 of 1 resolved; kinds sample 0, key-split 1, drum 0, font-SFX 0, synthetic-wave 0",
       "bank: samples: 1 distinct payload(s), 1 looped; 18 source bytes -> 16 encoded bytes",
-      "bank: encoder: worst SNR 100.000000 dB; worst loop/tuning residual 31 cents (folded into "
+      "bank: encoder: worst SNR 100.000000 dB; worst loop/tuning residual 14 cents (folded into "
       "fineTuneCents)",
       "bank: envelopes: 1 row(s) converted by measured time (1 hang-sustain, 0 saturated); segment times use "
       "the 240 Hz envelope-delay unit derived in n64_bank.cpp",
       "bank: release: 1 distinct adsrDecayIndex row(s) [? docs/166 does not state the rate table; applied the "
       "decomp's own law (heap.c:25-56): t = level * scaleInv/60 s]",
       "bank: decay-index 17: 1 use row(s)",
-      "bank: tuning: source pitch unit 39 maps to model key 60 (decomp data.c gPitchFrequencies[39]=1.0 x the "
-      "32000 Hz resample rate; docs/166 does not state the table, docs/167 F13)",
+      "bank: tuning: the source's absolute pitch unity is unit 39 (decomp data.c gPitchFrequencies[39]=1.0 x "
+      "the 32000 Hz resample rate); the model keeps the source's own key and each row's unity key folds "
+      "its storage rate against the Player's 44100 Hz reference (docs/166 \u00a77.1, docs/167 \u00a7167.5.4)",
       "bank: ARAM: 16 + base 8192 = 8208 of 524288 bytes: fits",
       "tracks: Flatten maps each (channel, layer) with notes to its own model track: 1 track(s) from 1 "
       "channel(s)",
@@ -2256,7 +2258,7 @@ void testSetZeldaBuilt() {
   check(result.stats.bankFitsAram, "oot-set: the synthetic bank fits the default ARAM window");
   checkPinned(result.stats.bankLoopedSamples, 1, "oot-set: the looping sample stayed looped");
   checkPinned(result.stats.bankEnvelopeSaturated, 0, "oot-set: no envelope field saturated");
-  checkPinned(result.stats.bankWorstLoopCents, 31, "oot-set: worst loop/tuning residual (cents)");
+  checkPinned(result.stats.bankWorstLoopCents, 14, "oot-set: worst loop/tuning residual (cents)");
   std::printf("  asserted: oot worst SNR %.6f dB (got %.6f dB)\n", 100.0,
               result.stats.bankWorstSnrDb);
   checkNear(result.stats.bankWorstSnrDb, 100.0, 1e-9,

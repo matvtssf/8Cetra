@@ -1189,14 +1189,32 @@ struct EncodedRow {
   return 10.0 * std::log10(signal / noise);
 }
 
-// The source-rate -> stored-rate pitch fold (docs/167 §167.5.4): a row stored at `storedRate` with the
-// convention "source pitch unit 39 == model key 60" has unity key 60 + 12*log2(storedRate/sourceRate);
-// whole semitones go to `unityKey`, the remainder to `fineTuneCents`. `referenceKey` is 60 for melodic
-// rows and 0 for percussion rows (the Player reaches a percussion row through the program, and a N64
-// drum's own pitch is the sample's, not the note's).
+// The pitch fold (docs/167 §167.5.4, law corrected 2026-11-10).
+//
+// THE PLAYER'S PITCH LAW IS ABSOLUTE: a voice at key K consumes `44100 * 2^((K - unityKey + F/100)/12)`
+// stored samples per second, because the chip's register unity (0x1000) is 44100 Hz
+// (`AkaoBank::pitchFor`; `chip::spu::kPitchUnity`). A row stored at `storedRate` samples per second
+// reproduces its recorded pitch when consumed at `storedRate` (it was resampled onto that grid from
+// `sourceRate`). The source engine's law is `rate = sourceRate * 2^((p - 39)/12)` (docs/165 §7.1), and the
+// importer keeps the source's ABSOLUTE key (K == p). Matching the two at K == p:
+//
+//     44100 * 2^((p - U)/12) = storedRate * 2^((p - 39)/12)
+//  => U = 39 + 12 * log2(44100 / storedRate)                       [referenceKey = 39]
+//
+// The key fact is that the fold is against the STORAGE rate: the default native-rate storage has
+// storedRate == sourceRate, while `resampleTo44100` has storedRate == 44100, and both must play the same
+// pitch at key 39. The law this replaced used referenceKey 60 and `storedRate / sourceRate`, which for
+// native 32 kHz rows is a constant 60 / 0 - so every sampled row played 21 semitones below its source key
+// and +5.62 semitones too high at once: "all instruments and drums sound wrong" (user, 2026-11-10),
+// measured against the USF oracle. `sourceRate` stays in the signature for provenance; the fold itself is
+// storage-rate and 44.1 kHz reference only.
+constexpr double kPsxReferenceRate = 44100.0;
+// The source engine's absolute-pitch unity (docs/165 §7.1: pitch unit 39 is the 1.0 frequency point), and
+// therefore the model key the source's own keys are relative to (the importer keeps raw source keys).
+constexpr double kN64SourcePitchUnity = 39.0;
 [[nodiscard]] double unityKeyFullForRate(double storedRate, double sourceRate, double referenceKey) {
   if (!(storedRate > 0.0) || !(sourceRate > 0.0)) return referenceKey;
-  return referenceKey + 12.0 * std::log2(storedRate / sourceRate);
+  return referenceKey + 12.0 * std::log2(kPsxReferenceRate / storedRate);
 }
 
 // A SNAP IS A FRACTIONAL CORRECTION, NOT A DIFFERENT LOOP: beyond this residual the block-grid rung refuses
@@ -1390,6 +1408,11 @@ constexpr int kMaxLoopSnapCents = 100;
 
 }  // namespace
 
+double n64UnityKeyForStoredRate(double storedRate) noexcept {
+  const double safeRate = storedRate > 0.0 ? storedRate : 1.0;
+  return unityKeyFullForRate(safeRate, safeRate, kN64SourcePitchUnity);
+}
+
 std::string n64SnrReportText(double worstSnrDb, bool anySampleMeasured, bool cappedAt100) {
   if (!anySampleMeasured) return "n/a";
   if (cappedAt100) return ">100 dB";
@@ -1400,7 +1423,8 @@ N64RowEncodeFacts encodeN64RowForTest(std::span<const std::int16_t> pcm,
                                       std::int64_t loopStartSource, double sourceRate,
                                       double targetRate) {
   const N64BankOptions options;  // the defaults the builders use
-  const EncodedRow row = encodeRow(pcm, loopStartSource, sourceRate, targetRate, 60.0, options);
+  const EncodedRow row = encodeRow(pcm, loopStartSource, sourceRate, targetRate,
+                                   kN64SourcePitchUnity, options);
   N64RowEncodeFacts facts;
   facts.ok = row.ok;
   facts.looped = row.looped;
@@ -1758,7 +1782,11 @@ Result<N64BankBuild> buildN64Bank(const SoundfontSet& soundfonts, std::span<cons
     auto slotIt = slots.find(resolved[i].slotKey);
     if (slotIt == slots.end()) {
       Slot slot = buildSlot(set, resolved[i].slotKey, options);
-      slot.referenceKey = resolved[i].drumIndex >= 0 ? 0.0 : 60.0;
+      // THE MODEL KEY IS THE SOURCE'S OWN ABSOLUTE KEY (the importer emits `finalPitch` unchanged), so the
+      // tuning fold's unity reference is the source engine's pitch unit 39 for DRUMS TOO: the engine's
+      // percussion path also pitches the record through `gNoteFrequencies[finalPitch] * drum.tuning`
+      // (docs/165 §7.3), the drum index merely doubles as finalPitch.
+      slot.referenceKey = kN64SourcePitchUnity;
       slotIt = slots.emplace(resolved[i].slotKey, std::move(slot)).first;
     }
   }
@@ -2122,8 +2150,9 @@ Result<N64BankBuild> buildN64Bank(const SoundfontSet& soundfonts, std::span<cons
                               " row(s) converted by measured time (" + std::to_string(build.envelopeHeld) +
                               " hang-sustain, " + std::to_string(build.envelopeSaturated) + " saturated)");
   build.diagnostics.push_back(
-      "tuning: statement of convention — source pitch unit 39 maps to model key 60 "
-      "(docs/165 §7.1: the unit's absolute pitch is a property of the sample set, not the format)");
+      "tuning: statement of convention \u2014 the source's absolute pitch unity is unit 39; the model keeps "
+      "the source's own key, and each row's unity key folds its STORAGE rate against the Player's 44100 Hz "
+      "reference (docs/165 \u00a77.1, docs/167 \u00a7167.5.4)");
   if (build.fitsAram) {
     build.diagnostics.push_back("ARAM: " + std::to_string(build.encodedSampleBytes) + " + base " +
                                 std::to_string(options.spuBase) + " = " +
@@ -3703,8 +3732,9 @@ Result<N64BankBuild> buildZelda64Bank(const SoundfontSet& set, std::span<const N
         " that the parsed font does not list; the engine default envelope is used (docs/166 §7.2)");
   }
   build.diagnostics.push_back(
-      "tuning: source pitch unit 39 maps to model key 60 (decomp data.c gPitchFrequencies[39]=1.0 x the "
-      "32000 Hz resample rate; docs/166 does not state the table, docs/167 F13)");
+      "tuning: the source's absolute pitch unity is unit 39 (decomp data.c gPitchFrequencies[39]=1.0 x the "
+      "32000 Hz resample rate); the model keeps the source's own key and each row's unity key folds its "
+      "storage rate against the Player's 44100 Hz reference (docs/166 \u00a77.1, docs/167 \u00a7167.5.4)");
   if (build.fitsAram) {
     build.diagnostics.push_back("ARAM: " + std::to_string(build.encodedSampleBytes) + " + base " +
                                 std::to_string(options.spuBase) + " = " +

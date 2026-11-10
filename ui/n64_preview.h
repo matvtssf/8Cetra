@@ -161,6 +161,20 @@ namespace n64_detail {
   return extension == ".miniusf" || extension == ".usf" || extension == ".usflib";
 }
 
+// True when a DIRECTORY holds a raw N64 ROM (a `.z64`/`.n64`/`.v64` file) — the Open > Folder route uses
+// this to recognise a ROM folder as an N64 source instead of a PSF collection.
+[[nodiscard]] inline bool folderContainsN64Rom(const std::filesystem::path& path) {
+  std::error_code ec;
+  if (!std::filesystem::is_directory(path, ec)) return false;
+  for (std::filesystem::directory_iterator it(path, ec), end; it != end; it.increment(ec)) {
+    if (ec) return false;
+    if (!it->is_regular_file(ec)) continue;
+    const std::string extension = n64LowerExtension(it->path());
+    if (extension == ".z64" || extension == ".n64" || extension == ".v64") return true;
+  }
+  return false;
+}
+
 // HOW A ROM LOCATOR DESCRIBED ONE IMAGE — shared by the ROM open route and the USF companion-ROM merge,
 // so both recognise the same titles with the same locators and cannot drift.
 struct N64RomLocation {

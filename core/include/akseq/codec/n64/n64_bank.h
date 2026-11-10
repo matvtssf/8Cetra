@@ -493,6 +493,20 @@ struct N64BankOptions {
 // "0.0 dB" (which reads as a broken sample).
 [[nodiscard]] std::string n64SnrReportText(double worstSnrDb, bool anySampleMeasured, bool cappedAt100);
 
+// THE SAMPLE-RATE -> PITCH LAW as one function (docs/167 §167.5.4, law corrected 2026-11-10), exposed so
+// a test can pin the arithmetic rather than a fixture's rounding. The Player's pitch law is absolute
+// (`AkaoBank::pitchFor`: a voice at key K consumes `44100 * 2^((K - unityKey + F/100)/12)` stored samples
+// per second), the source engine's is `sourceRate * 2^((p - 39)/12)` (docs/165 §7.1), and the importer
+// keeps the source's absolute key. A row stored at `storedRate` reproduces its recorded pitch when
+// consumed at `storedRate`, hence
+//
+//     unityKey = 39 + 12 * log2(44100 / storedRate)          (39 = the source engine's pitch unity)
+//
+// The pre-fix law used `referenceKey 60 + 12*log2(storedRate/sourceRate)`, which is a constant 60 for
+// native-rate storage: every sampled row played 21 semitones below its source key (and the wrong amount
+// sharp/flat when resampled), measured against the USF oracle as "all instruments and drums sound wrong".
+[[nodiscard]] double n64UnityKeyForStoredRate(double storedRate) noexcept;
+
 // THE LOOP-PLAN FALLBACK LADDER, exposed for the diagnostic tests (docs/167 §167.5.5):
 //   exact 28-sample grid -> (fallback) snap the loop start to the block grid at the source rate and report
 //   the pitch residual -> (last resort) encode one-shot and drop the loop (named). A build NEVER leaves a use

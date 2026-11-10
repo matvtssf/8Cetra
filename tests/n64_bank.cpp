@@ -891,6 +891,30 @@ int main() {
     check(!bad.ok() && bad.error.code == Code::CorruptHeader, "book past the .ctl => CorruptHeader");
   }
 
+  // THE SAMPLE-RATE -> PITCH LAW, pinned as arithmetic rather than through a fixture's rounding
+  // (docs/167 §167.5.4, corrected 2026-11-10). A row stored at 32000 Hz must play its recorded pitch at the
+  // source's absolute unity key 39: the Player's absolute law consumes 44100 * 2^((39 - U)/12) stored
+  // samples per second, and that must equal the storage rate. The pre-fix law returned U = 60 for a native
+  // row, which consumes 0.296x its rate (21 semitones low) - the user's "all instruments and drums sound
+  // wrong".
+  std::printf("\n=== the sample-rate -> pitch law (docs/167 §167.5.4, corrected 2026-11-10) ===\n");
+  {
+    const double unity32000 = n64UnityKeyForStoredRate(32000.0);
+    const double consumed32000 = 44100.0 * std::pow(2.0, (39.0 - unity32000) / 12.0);
+    check(std::abs(consumed32000 - 32000.0) < 1.0,
+          "a 32000 Hz row at the source unity key consumes its own rate");
+    const double unity44100 = n64UnityKeyForStoredRate(44100.0);
+    check(std::abs(unity44100 - 39.0) < 1e-9,
+          "a 44100 Hz row's unity key is the source pitch unity (39)");
+    const double consumed44100 = 44100.0 * std::pow(2.0, (39.0 - unity44100) / 12.0);
+    check(std::abs(consumed44100 - 44100.0) < 1.0, "a 44100 Hz row at key 39 consumes 44100");
+    check(std::abs(unity32000 - 60.0) > 10.0,
+          "the pre-fix law (U = 60 for a native row) would fail the checks above");
+    const double consumedOctave = 44100.0 * std::pow(2.0, (51.0 - unity32000) / 12.0);
+    check(std::abs(consumedOctave - 2.0 * consumed32000) < 2.0,
+          "one octave over the unity key doubles the playback rate");
+  }
+
   std::printf("\n=== program-use resolution from a decoded MmlSequence ===\n");
   const MmlAbi* abi = mmlAbi(MmlAbiId::Sm64);
   check(abi != nullptr, "the SM64 ABI row is available");
