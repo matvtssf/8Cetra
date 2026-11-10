@@ -1158,6 +1158,11 @@ struct EncodedRow {
   std::vector<std::uint8_t> blocks;
   std::size_t loopBlock = 0;
   bool looped = false;
+  // THE LOOP-PLAN FALLBACK LADDER's provenance (docs/167 §167.5.5). `loopFitted` = the block-grid snap;
+  // `loopDropped` = one-shot with the loop not in the model. `loopFallbackNote` is the named reason.
+  bool loopFitted = false;
+  bool loopDropped = false;
+  std::string loopFallbackNote;
   int rateHz = 44100;
   double unityKeyFull = 60.0;  // before the integer/cents split
   int unityKey = 60;
@@ -1194,23 +1199,37 @@ struct EncodedRow {
   return referenceKey + 12.0 * std::log2(storedRate / sourceRate);
 }
 
+// A SNAP IS A FRACTIONAL CORRECTION, NOT A DIFFERENT LOOP: beyond this residual the block-grid rung refuses
+// and the one-shot rung takes the row (the loop is dropped and named instead of misrepresented). One semitone
+// is the widest a grid snap can be and still be the same loop; the measured real-ROM residuals are <= 30c.
+constexpr int kMaxLoopSnapCents = 100;
+
+// THE ENCODE LADDER (docs/167 §167.5.5). The exact 28-sample grid is the default; when it cannot place a
+// loop, the row falls back - FIRST to a block-grid snap at the source rate (the loop start/end snap to PSX
+// block boundaries, the fractional residual is reported and folded into `fineTuneCents`), THEN to a one-shot
+// encode with the loop dropped and a named report line. A fallback never drops the USE: the sample still
+// resolves and still gets its program (the old behaviour unresolved 39/82 uses of the real Title Theme).
 [[nodiscard]] EncodedRow encodeRow(std::span<const std::int16_t> pcm, std::int64_t loopStartSource,
                                    double sourceRate, double targetRate, double referenceKey,
                                    const N64BankOptions& options) {
   EncodedRow row;
-  const auto fail = [&row](std::string message) {
-    row.ok = false;
-    row.error = std::move(message);
+  if (pcm.empty()) {
+    row.error = "the decoded sample is empty";
     return row;
-  };
-  if (pcm.empty()) return fail("the decoded sample is empty");
-  if (!(sourceRate > 0.0) || !(targetRate > 0.0)) return fail("a sample rate is zero");
+  }
+  if (!(sourceRate > 0.0) || !(targetRate > 0.0)) {
+    row.error = "a sample rate is zero";
+    return row;
+  }
   const std::int64_t total = static_cast<std::int64_t>(pcm.size());
   const bool looped = loopStartSource >= 0 && loopStartSource < total;
+  const auto snapToBlock = [](std::size_t samples) { return (samples / 28u) * 28u; };
+  std::vector<std::int16_t> finalInput;  // the PCM the encoded blocks represent (for the SNR round trip)
 
-  std::vector<std::int16_t> encodedInput;
-  std::int64_t loopStartOut = -1;
+  // (1) THE EXACT GRID (the default). `exactFailure` names why it refused; the ladder then continues.
+  std::string exactFailure;
   if (looped) {
+    EncodedRow exact;
     const std::size_t loopStart = static_cast<std::size_t>(loopStartSource);
     const std::size_t body = pcm.size() - loopStart;
     const double period =
@@ -1221,80 +1240,178 @@ struct EncodedRow {
         play::planExactLoop(pcm.size(), loopStart, period, sourceRate, targetRate * 0.70,
                             targetRate * 1.40, static_cast<std::size_t>(std::max(options.maxLoopCopies, 1)));
     if (!plan.solved) {
-      return fail("a " + std::to_string(body) + "-sample loop body at " + std::to_string(loopStart) +
-                  " cannot be placed on the PSX 28-sample grid inside the rate band " +
-                  std::to_string(static_cast<std::uint32_t>(targetRate * 0.70)) + ".." +
-                  std::to_string(static_cast<std::uint32_t>(targetRate * 1.40)) + " Hz");
-    }
-    // The stored material: the source bytes plus `copies` whole-body repeats (the solver's splice law,
-    // docs/167 §167.5.5 / loop_alignment.h:15-36). The loop then starts at the solver's source offset.
-    std::vector<std::int16_t> extended(pcm.begin(), pcm.end());
-    for (std::size_t copy = 0; copy < plan.copies; ++copy) {
-      extended.insert(extended.end(), pcm.begin() + static_cast<std::ptrdiff_t>(loopStart), pcm.end());
-    }
-    if (plan.startSource >= extended.size()) {
-      return fail("the loop solver placed the start past the material it built");
-    }
-    const std::size_t outputSamples = plan.outputSamples;
-    encodedInput = play::resamplePcm(extended, sourceRate, plan.rate, static_cast<std::int64_t>(plan.startSource),
-                                     true);
-    if (encodedInput.size() < outputSamples) {
-      return fail("resampling produced " + std::to_string(encodedInput.size()) + " samples, fewer than the " +
-                  std::to_string(outputSamples) + " the loop plan requires");
-    }
-    encodedInput.resize(outputSamples);
-    loopStartOut = static_cast<std::int64_t>(plan.startOutput);
-    row.rateHz = static_cast<int>(std::lround(plan.rate));
-    const play::AdpcmStream encoded =
-        play::encodeSpuAdpcm(encodedInput, loopStartOut);
-    if (!encoded.looped) return fail("the PSX encoder did not mark the stream looped");
-    const std::size_t expectedBlock = static_cast<std::size_t>(loopStartOut) / 28;
-    if (encoded.loopBlock != expectedBlock) {
-      return fail("the PSX encoder moved the loop block: expected " + std::to_string(expectedBlock) +
-                  ", got " + std::to_string(encoded.loopBlock));
-    }
-    row.blocks = encoded.blocks;
-    row.loopBlock = encoded.loopBlock;
-    row.looped = true;
-    row.pcmSamples = static_cast<std::uint32_t>(outputSamples);
-    // The loop's own pitch consequence: the coded loop is (startOut..end) at `rate`; its ideal length is
-    // (material - startSource) * rate / sourceRate. Fine tune absorbs the residual (capped by the
-    // report so a residual cannot silently detune a whole row).
-    const double idealLoopSamples =
-        static_cast<double>(extended.size() - plan.startSource) * plan.rate / sourceRate;
-    const double actualLoopSamples = static_cast<double>(outputSamples - plan.startOutput);
-    if (idealLoopSamples > 0.0 && actualLoopSamples > 0.0) {
-      row.loopResidualCents = static_cast<int>(
-          std::lround(1200.0 * std::log2(idealLoopSamples / actualLoopSamples)));
-    }
-  } else {
-    // One-shot: store at the target rate, resampling only when it differs.
-    if (std::fabs(targetRate - sourceRate) < 0.5) {
-      encodedInput.assign(pcm.begin(), pcm.end());
-      row.rateHz = static_cast<int>(std::lround(sourceRate));
+      exactFailure = "a " + std::to_string(body) + "-sample loop body at " + std::to_string(loopStart) +
+                     " cannot be placed on the PSX 28-sample grid inside the rate band " +
+                     std::to_string(static_cast<std::uint32_t>(targetRate * 0.70)) + ".." +
+                     std::to_string(static_cast<std::uint32_t>(targetRate * 1.40)) + " Hz";
     } else {
-      encodedInput = play::resamplePcm(pcm, sourceRate, targetRate, -1, false);
-      row.rateHz = static_cast<int>(std::lround(targetRate));
+      std::vector<std::int16_t> extended(pcm.begin(), pcm.end());
+      for (std::size_t copy = 0; copy < plan.copies; ++copy) {
+        extended.insert(extended.end(), pcm.begin() + static_cast<std::ptrdiff_t>(loopStart), pcm.end());
+      }
+      if (plan.startSource >= extended.size()) {
+        exactFailure = "the loop solver placed the start past the material it built";
+      } else {
+        const std::size_t outputSamples = plan.outputSamples;
+        std::vector<std::int16_t> input = play::resamplePcm(
+            extended, sourceRate, plan.rate, static_cast<std::int64_t>(plan.startSource), true);
+        if (input.size() < outputSamples) {
+          exactFailure = "resampling produced " + std::to_string(input.size()) +
+                         " samples, fewer than the " + std::to_string(outputSamples) +
+                         " the loop plan requires";
+        } else {
+          input.resize(outputSamples);
+          const play::AdpcmStream encoded =
+              play::encodeSpuAdpcm(input, static_cast<std::int64_t>(plan.startOutput));
+          if (!encoded.looped) {
+            exactFailure = "the PSX encoder did not mark the exact-grid stream looped";
+          } else if (encoded.loopBlock != static_cast<std::size_t>(plan.startOutput) / 28) {
+            exactFailure = "the PSX encoder moved the loop block: expected " +
+                           std::to_string(static_cast<std::size_t>(plan.startOutput) / 28) + ", got " +
+                           std::to_string(encoded.loopBlock);
+          } else {
+            exact.blocks = encoded.blocks;
+            exact.loopBlock = encoded.loopBlock;
+            exact.looped = true;
+            exact.rateHz = static_cast<int>(std::lround(plan.rate));
+            exact.pcmSamples = static_cast<std::uint32_t>(outputSamples);
+            const double idealLoopSamples =
+                static_cast<double>(extended.size() - plan.startSource) * plan.rate / sourceRate;
+            const double actualLoopSamples = static_cast<double>(outputSamples - plan.startOutput);
+            if (idealLoopSamples > 0.0 && actualLoopSamples > 0.0) {
+              exact.loopResidualCents = static_cast<int>(
+                  std::lround(1200.0 * std::log2(idealLoopSamples / actualLoopSamples)));
+            }
+            exact.ok = true;
+            finalInput = input;
+            row = std::move(exact);
+          }
+        }
+      }
     }
-    const play::AdpcmStream encoded = play::encodeSpuAdpcm(encodedInput, -1);
-    row.blocks = encoded.blocks;
-    row.looped = false;
-    row.pcmSamples = static_cast<std::uint32_t>(encodedInput.size());
   }
-  if (row.blocks.empty()) return fail("the PSX encoder produced no blocks");
+
+  // (2) FALLBACK (a): snap the loop to the PSX block grid at the source rate and report the residual.
+  if (looped && !row.ok) {
+    EncodedRow snapped;
+    std::vector<std::int16_t> input = play::resamplePcm(pcm, sourceRate, targetRate, -1, false);
+    if (input.size() < 2u * 28u) {
+      snapped.error = "the block-grid snap has no playable loop body (" + std::to_string(input.size()) +
+                      " stored sample(s) at " + std::to_string(static_cast<std::int64_t>(targetRate)) + " Hz)";
+    } else {
+      const double idealStart = static_cast<double>(static_cast<std::size_t>(loopStartSource)) * targetRate /
+                                sourceRate;
+      std::size_t startOut = snapToBlock(static_cast<std::size_t>(std::max(0.0, std::floor(idealStart))));
+      const std::size_t lastBlock = snapToBlock(input.size() - 1u);
+      if (startOut > lastBlock) startOut = lastBlock;
+      const play::AdpcmStream encoded = play::encodeSpuAdpcm(input, static_cast<std::int64_t>(startOut));
+      if (!encoded.looped || encoded.blocks.empty() ||
+          encoded.loopBlock != startOut / 28u) {
+        snapped.error = "the PSX encoder refused the block-grid snap at " + std::to_string(startOut) +
+                        " sample(s)";
+      } else {
+        snapped.blocks = encoded.blocks;
+        snapped.loopBlock = encoded.loopBlock;
+        snapped.looped = true;
+        snapped.loopFitted = true;
+        snapped.rateHz = static_cast<int>(std::lround(targetRate));
+        snapped.pcmSamples = static_cast<std::uint32_t>(input.size());
+        const double idealLoop =
+            static_cast<double>(pcm.size() - static_cast<std::size_t>(loopStartSource)) * targetRate / sourceRate;
+        const double actualLoop =
+            static_cast<double>(encoded.blocks.size() / 16u * 28u - startOut);
+        if (idealLoop > 0.0 && actualLoop > 0.0) {
+          snapped.loopResidualCents = static_cast<int>(std::lround(1200.0 * std::log2(idealLoop / actualLoop)));
+        }
+        // A SNAP IS A FRACTIONAL CORRECTION, NOT A DIFFERENT LOOP. A residual beyond a semitone means the
+        // block padding changed the loop materially (a 34-sample body padded to two blocks is 864 cents
+        // wrong); that row belongs to the one-shot rung, where the loop is dropped and NOT misrepresented.
+        if (std::abs(snapped.loopResidualCents) > kMaxLoopSnapCents) {
+          snapped.error = "the block-grid snap's loop residual is " +
+                          std::to_string(snapped.loopResidualCents) + " cents (limit " +
+                          std::to_string(kMaxLoopSnapCents) + ")";
+        } else {
+          snapped.loopFallbackNote =
+              "exact grid refused (" + exactFailure + "); snapped the loop start to the 28-sample block grid at " +
+              std::to_string(static_cast<std::int64_t>(targetRate)) + " Hz (loop residual " +
+              std::to_string(snapped.loopResidualCents) + " cents, folded into fineTuneCents)";
+          snapped.ok = true;
+          finalInput = input;
+          row = std::move(snapped);
+        }
+      }
+    }
+    if (!row.ok) exactFailure += "; the block-grid snap refused: " + snapped.error;
+  }
+
+  // (3) FALLBACKS (b) one-shot: no loop (either the source has none, or both loop rungs refused).
+  if (!row.ok) {
+    EncodedRow plain;
+    std::vector<std::int16_t> input;
+    if (std::fabs(targetRate - sourceRate) < 0.5) {
+      input.assign(pcm.begin(), pcm.end());
+      plain.rateHz = static_cast<int>(std::lround(sourceRate));
+    } else {
+      input = play::resamplePcm(pcm, sourceRate, targetRate, -1, false);
+      plain.rateHz = static_cast<int>(std::lround(targetRate));
+    }
+    if (input.empty()) {
+      plain.error = "the one-shot resample produced no samples";
+    } else {
+      const play::AdpcmStream encoded = play::encodeSpuAdpcm(input, -1);
+      if (encoded.blocks.empty()) {
+        plain.error = "the one-shot PSX encode produced no blocks";
+      } else {
+        plain.blocks = encoded.blocks;
+        plain.looped = false;
+        plain.pcmSamples = static_cast<std::uint32_t>(input.size());
+        if (looped) {
+          plain.loopDropped = true;
+          plain.loopFallbackNote = "loop dropped: " + exactFailure;
+        }
+        plain.ok = true;
+        finalInput = input;
+        row = std::move(plain);
+      }
+    }
+    if (!row.ok) return row;
+  }
   row.ok = true;
   row.unityKeyFull = unityKeyFullForRate(static_cast<double>(row.rateHz), sourceRate, referenceKey);
   row.unityKey = static_cast<int>(std::lround(row.unityKeyFull));
   row.fineTuneCents = static_cast<int>(std::lround((row.unityKeyFull - row.unityKey) * 100.0)) +
                       (row.looped ? -row.loopResidualCents : 0);
   // The round trip is measured against the encoder's OWN input padded exactly as the encoder padded it.
-  std::vector<std::int16_t> padded(encodedInput.begin(), encodedInput.end());
+  std::vector<std::int16_t> padded(finalInput.begin(), finalInput.end());
   padded.resize(row.blocks.size() / 16u * 28u, 0);
   row.snrDb = measureEncodeSnr(row.blocks, padded);
   return row;
 }
 
 }  // namespace
+
+std::string n64SnrReportText(double worstSnrDb, bool anySampleMeasured, bool cappedAt100) {
+  if (!anySampleMeasured) return "n/a";
+  if (cappedAt100) return ">100 dB";
+  return std::to_string(worstSnrDb) + " dB";
+}
+
+N64RowEncodeFacts encodeN64RowForTest(std::span<const std::int16_t> pcm,
+                                      std::int64_t loopStartSource, double sourceRate,
+                                      double targetRate) {
+  const N64BankOptions options;  // the defaults the builders use
+  const EncodedRow row = encodeRow(pcm, loopStartSource, sourceRate, targetRate, 60.0, options);
+  N64RowEncodeFacts facts;
+  facts.ok = row.ok;
+  facts.looped = row.looped;
+  facts.loopFitted = row.loopFitted;
+  facts.loopDropped = row.loopDropped;
+  facts.rateHz = row.rateHz;
+  facts.loopResidualCents = row.loopResidualCents;
+  facts.note = row.loopFallbackNote;
+  facts.error = row.error;
+  return facts;
+}
 
 std::vector<std::int16_t> synthesiseSm64Wave(int wave) {
   const std::uint8_t index = syntheticWaveIndex(wave);
@@ -1873,6 +1990,12 @@ Result<N64BankBuild> buildN64Bank(const SoundfontSet& soundfonts, std::span<cons
     if (slot.encoded.looped) {
       ++build.loopedSamples;
     }
+    if (slot.encoded.loopFitted) {
+      ++build.loopFitSamples;
+      build.worstLoopSnapCents =
+          std::max(build.worstLoopSnapCents, std::abs(slot.encoded.loopResidualCents));
+    }
+    if (slot.encoded.loopDropped) ++build.loopDroppedSamples;
   }
 
   // ---- 4. lay the sample section out and assign absolute SPU addresses ---------------------------
@@ -1938,7 +2061,8 @@ Result<N64BankBuild> buildN64Bank(const SoundfontSet& soundfonts, std::span<cons
   build.samplesTranscoded = static_cast<int>(slotLayout.size());
   build.sourceSampleBytes = sourceBytesTotal;
   build.encodedSampleBytes = static_cast<std::uint32_t>(build.bank.samples.size());
-  build.worstSnrDb = build.samples.empty() || worstSnr > 100.0 ? 0.0 : worstSnr;
+  build.worstSnrCappedAt100 = !build.samples.empty() && worstSnr > 100.0;
+  build.worstSnrDb = build.samples.empty() || build.worstSnrCappedAt100 ? 0.0 : worstSnr;
   build.worstLoopCents = worstLoopCents;
   build.envelopeRows = static_cast<int>(articulationRows.size());
   build.envelopeSaturated = saturated;
@@ -1969,8 +2093,30 @@ Result<N64BankBuild> buildN64Bank(const SoundfontSet& soundfonts, std::span<cons
                               " distinct payload(s), " + std::to_string(build.loopedSamples) +
                               " looped; " + std::to_string(build.sourceSampleBytes) + " source bytes -> " +
                               std::to_string(build.encodedSampleBytes) + " encoded bytes");
-  build.diagnostics.push_back("encoder: worst SNR " + std::to_string(build.worstSnrDb) +
-                              " dB; worst tuning residual " + std::to_string(build.worstLoopCents) +
+  // THE LOOP-PLAN FALLBACK LADDER's report (docs/167 §167.5.5): the exact grid is the default; a snapped
+  // loop names its worst residual and a dropped loop is named per reason. A use is never left unresolved by
+  // this ladder, so these lines describe the samples that DO resolve.
+  if (build.loopFitSamples > 0) {
+    build.diagnostics.push_back(
+        "loop fallback: " + std::to_string(build.loopFitSamples) +
+        " looped row(s) the exact 28-sample grid could not place were snapped to the block grid at their "
+        "source rate (worst loop residual " + std::to_string(build.worstLoopSnapCents) +
+        " cents, folded into fineTuneCents; docs/167 §167.5.5)");
+  }
+  {
+    std::map<std::string, int> loopDropReasons;
+    for (const auto& [key, slot] : slots) {
+      if (!slot.ok || !slot.encoded.ok || !slot.encoded.loopDropped) continue;
+      ++loopDropReasons[slot.encoded.loopFallbackNote];
+    }
+    for (const auto& [reason, count] : loopDropReasons) {
+      build.diagnostics.push_back("loop dropped: " + std::to_string(count) + " row(s): " + reason);
+    }
+  }
+  build.diagnostics.push_back("encoder: worst SNR " +
+                              n64SnrReportText(build.worstSnrDb, !build.samples.empty(),
+                                               build.worstSnrCappedAt100) +
+                              "; worst tuning residual " + std::to_string(build.worstLoopCents) +
                               " cents (folded into fineTuneCents)");
   build.diagnostics.push_back("envelopes: " + std::to_string(build.envelopeRows) +
                               " row(s) converted by measured time (" + std::to_string(build.envelopeHeld) +
@@ -3395,6 +3541,12 @@ Result<N64BankBuild> buildZelda64Bank(const SoundfontSet& set, std::span<const N
     sample.label = use.label;
     build.samples.push_back(std::move(sample));
     if (slot.encoded.looped) ++build.loopedSamples;
+    if (slot.encoded.loopFitted) {
+      ++build.loopFitSamples;
+      build.worstLoopSnapCents =
+          std::max(build.worstLoopSnapCents, std::abs(slot.encoded.loopResidualCents));
+    }
+    if (slot.encoded.loopDropped) ++build.loopDroppedSamples;
   }
 
   // ---- 4. lay out the sample section + absolute SPU addresses ----------------------------------
@@ -3466,7 +3618,8 @@ Result<N64BankBuild> buildZelda64Bank(const SoundfontSet& set, std::span<const N
   build.samplesTranscoded = static_cast<int>(slotLayout.size());
   build.sourceSampleBytes = sourceBytesTotal;
   build.encodedSampleBytes = static_cast<std::uint32_t>(build.bank.samples.size());
-  build.worstSnrDb = build.samples.empty() || worstSnr > 100.0 ? 0.0 : worstSnr;
+  build.worstSnrCappedAt100 = !build.samples.empty() && worstSnr > 100.0;
+  build.worstSnrDb = build.samples.empty() || build.worstSnrCappedAt100 ? 0.0 : worstSnr;
   build.worstLoopCents = worstLoopCents;
   build.envelopeRows = static_cast<int>(articulationRows.size());
   build.envelopeSaturated = saturated;
@@ -3504,8 +3657,27 @@ Result<N64BankBuild> buildZelda64Bank(const SoundfontSet& set, std::span<const N
                               " distinct payload(s), " + std::to_string(build.loopedSamples) + " looped; " +
                               std::to_string(build.sourceSampleBytes) + " source bytes -> " +
                               std::to_string(build.encodedSampleBytes) + " encoded bytes");
-  build.diagnostics.push_back("encoder: worst SNR " + std::to_string(build.worstSnrDb) +
-                              " dB; worst loop/tuning residual " + std::to_string(build.worstLoopCents) +
+  if (build.loopFitSamples > 0) {
+    build.diagnostics.push_back(
+        "loop fallback: " + std::to_string(build.loopFitSamples) +
+        " looped row(s) the exact 28-sample grid could not place were snapped to the block grid at their "
+        "source rate (worst loop residual " + std::to_string(build.worstLoopSnapCents) +
+        " cents, folded into fineTuneCents; docs/167 §167.5.5)");
+  }
+  {
+    std::map<std::string, int> loopDropReasons;
+    for (const auto& [key, slot] : slots) {
+      if (!slot.ok || !slot.encoded.ok || !slot.encoded.loopDropped) continue;
+      ++loopDropReasons[slot.encoded.loopFallbackNote];
+    }
+    for (const auto& [reason, count] : loopDropReasons) {
+      build.diagnostics.push_back("loop dropped: " + std::to_string(count) + " row(s): " + reason);
+    }
+  }
+  build.diagnostics.push_back("encoder: worst SNR " +
+                              n64SnrReportText(build.worstSnrDb, !build.samples.empty(),
+                                               build.worstSnrCappedAt100) +
+                              "; worst loop/tuning residual " + std::to_string(build.worstLoopCents) +
                               " cents (folded into fineTuneCents)");
   build.diagnostics.push_back("envelopes: " + std::to_string(build.envelopeRows) +
                               " row(s) converted by measured time (" + std::to_string(build.envelopeHeld) +

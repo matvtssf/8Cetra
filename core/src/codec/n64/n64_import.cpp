@@ -1377,13 +1377,24 @@ void fillBankRowsFromBuild(const N64BankBuild& build, N64Import& out) {
   stats.bankSourceSampleBytes = static_cast<int>(build.sourceSampleBytes);
   stats.bankEncodedSampleBytes = static_cast<int>(build.encodedSampleBytes);
   stats.bankLoopedSamples = build.loopedSamples;
+  stats.bankLoopFitSamples = build.loopFitSamples;
+  stats.bankLoopDroppedSamples = build.loopDroppedSamples;
   stats.bankEnvelopeSaturated = build.envelopeSaturated;
   stats.bankFitsAram = build.fitsAram;
   stats.bankWorstSnrDb = build.worstSnrDb;
+  stats.bankWorstSnrCappedAt100 = build.worstSnrCappedAt100;
   stats.bankWorstLoopCents = build.worstLoopCents;
 }
 
 std::string plusMinusBytes(bool fits) { return fits ? "fits the ARAM window" : "OVER BUDGET"; }
+
+// The merged report's SNR text: "n/a" when nothing was measured, ">100 dB" for the capped sentinel (the raw
+// field's 0.0 would read as a broken sample), and the rounded dB figure otherwise.
+std::string snrTextForStats(const N64ImportStats& stats) {
+  if (stats.bankSamples <= 0) return "n/a";
+  if (stats.bankWorstSnrCappedAt100) return ">100 dB";
+  return std::to_string(static_cast<int>(std::lround(stats.bankWorstSnrDb))) + " dB";
+}
 
 // SM64 (`Sm64Ctl`): sound_data.ctl = the set's Soundfont blob, sound_data.tbl = its SampleBank blob; parse the
 // ALSeqFile banks, decode the sequence's bank set from the set's descriptors, collect the program uses and
@@ -1493,9 +1504,14 @@ void sm64BankPhase(SetImportContext& ctx) {
       std::to_string(stats.bankArticulations) + " articulation(s) from " + std::to_string(stats.bankSamples) +
       " transcoded sample payload(s) (" + std::to_string(stats.bankSourceSampleBytes) + " source -> " +
       std::to_string(stats.bankEncodedSampleBytes) + " PSX-ADPCM bytes); ARAM " +
-      plusMinusBytes(stats.bankFitsAram) + "; worst SNR " +
-      std::to_string(static_cast<int>(std::lround(stats.bankWorstSnrDb))) + " dB; worst loop " +
-      std::to_string(stats.bankWorstLoopCents) + " cent");
+      plusMinusBytes(stats.bankFitsAram) + "; worst SNR " + snrTextForStats(stats) + "; worst loop " +
+      std::to_string(stats.bankWorstLoopCents) + " cent" +
+      (stats.bankLoopFitSamples > 0
+           ? "; loop fallback " + std::to_string(stats.bankLoopFitSamples) + " row(s)"
+           : std::string()) +
+      (stats.bankLoopDroppedSamples > 0
+           ? "; loop dropped " + std::to_string(stats.bankLoopDroppedSamples) + " row(s)"
+           : std::string()));
   for (const std::string& diagnostic : soundfonts.diagnostics) phase.lines.push_back("bank: " + diagnostic);
   for (const std::string& diagnostic : build.diagnostics) phase.lines.push_back("bank: " + diagnostic);
   phase.programMode = ProgramLineMode::BankBuilt;
@@ -1692,9 +1708,14 @@ void zeldaBankPhase(SetImportContext& ctx) {
         std::to_string(stats.bankSamples) + " transcoded sample payload(s) (" +
         std::to_string(stats.bankSourceSampleBytes) + " source -> " +
         std::to_string(stats.bankEncodedSampleBytes) + " PSX-ADPCM bytes); ARAM " +
-        plusMinusBytes(stats.bankFitsAram) + "; worst SNR " +
-        std::to_string(static_cast<int>(std::lround(stats.bankWorstSnrDb))) + " dB; worst loop " +
-        std::to_string(stats.bankWorstLoopCents) + " cent");
+        plusMinusBytes(stats.bankFitsAram) + "; worst SNR " + snrTextForStats(stats) + "; worst loop " +
+        std::to_string(stats.bankWorstLoopCents) + " cent" +
+        (stats.bankLoopFitSamples > 0
+             ? "; loop fallback " + std::to_string(stats.bankLoopFitSamples) + " row(s)"
+             : std::string()) +
+        (stats.bankLoopDroppedSamples > 0
+             ? "; loop dropped " + std::to_string(stats.bankLoopDroppedSamples) + " row(s)"
+             : std::string()));
     for (const std::string& diagnostic : soundfonts.diagnostics) phase.lines.push_back("bank: " + diagnostic);
     for (const std::string& diagnostic : built.value.diagnostics) phase.lines.push_back("bank: " + diagnostic);
     phase.programMode = ProgramLineMode::BankBuilt;

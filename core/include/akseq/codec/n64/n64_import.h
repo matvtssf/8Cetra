@@ -62,6 +62,10 @@
 //     splits and drums carry their own 0xA1). An unresolved note emits nothing, keeps the previous program,
 //     and is counted (`unresolvedProgramNotes`). The sequence-only entry point has no bank, so it bakes no
 //     program changes - its report line says so.
+//     THE LOOP-PLAN FALLBACK LADDER (docs/167 §167.5.5) keeps a looped sample from dropping its use: the exact
+//     28-sample grid is the default, a block-grid snap with the residual reported is the fallback, and a
+//     one-shot encode with the loop dropped (named in the report) is the last resort. The report's transcode
+//     line names `loop fallback <n> row(s)` / `loop dropped <n> row(s)` when either rung was used.
 //   * Zelda64 (`OotSoundfont`, docs/168 N2's parallel task — NOT BUILT yet): the AudioTables payload's
 //     SoundfontTable / SampleBankTable / SequenceFontList tables are parsed, the sequence's font list is
 //     resolved (docs/166 §3.4 law over the payload's raw `SequenceFontList` aux), each referenced soundfont
@@ -314,6 +318,9 @@ struct N64ImportStats {
   int bankSourceSampleBytes = 0;
   int bankEncodedSampleBytes = 0;
   int bankLoopedSamples = 0;
+  int bankLoopFitSamples = 0;      // looped rows the exact grid refused that the block-grid snap encoded
+  int bankLoopDroppedSamples = 0;  // rows both rungs refused: one-shot, the loop is not in the model
+  bool bankWorstSnrCappedAt100 = false;  // the 0.0 dB sentinel: every measured encode round trip > 100 dB
   int bankEnvelopeSaturated = 0;
   bool bankFitsAram = true;
   double bankWorstSnrDb = 0.0;

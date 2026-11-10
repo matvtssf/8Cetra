@@ -186,9 +186,9 @@ void appendOneShotLoop(Bytes& out) {
   out.u32(0);   // pad
 }
 
-void appendLoopingLoop(Bytes& out) {
-  out.u32(0);           // start
-  out.u32(32);          // end
+void appendLoopingLoop(Bytes& out, std::uint32_t start = 0, std::uint32_t end = 32) {
+  out.u32(start);        // start
+  out.u32(end);          // end
   out.u32(0xFFFFFFFFu);  // count -1 => looping
   out.u32(0);           // pad
   for (int i = 0; i < 16; ++i) out.s16(0);  // state: the decoder's priming history
@@ -218,7 +218,9 @@ struct Fixture {
 //   B+144 sample B struct (looping)         B+176 book B      B+224 loop B (0x30)
 //   B+240 envelope block                    B+256 instrument  B+288 drum
 //   B+304 drum pointer table
-Fixture makeFixture(int sampleAddrDelta = 0, std::uint32_t sampleASize = 18) {
+Fixture makeFixture(int sampleAddrDelta = 0, std::uint32_t sampleASize = 18,
+                    std::uint32_t sampleBFrames = 2, std::uint32_t sampleBLoopStart = 0,
+                    std::uint32_t sampleBLoopEnd = 32) {
   Fixture fixture;
   Bytes data;  // the bank's control data from B
   data.u32(0);  // B+0  drum table offset (patched)
@@ -255,13 +257,13 @@ Fixture makeFixture(int sampleAddrDelta = 0, std::uint32_t sampleASize = 18) {
   data.u32(0);  // [8] loop offset (patched)
   const std::size_t bookWordB = data.size();
   data.u32(0);  // [12] book offset (patched)
-  data.u32(18);  // [16] sampleSize
+  data.u32(sampleBFrames * 9u);  // [16] sampleSize: one whole 9-byte frame per 16 decoded samples
   data.align16();
   const std::uint32_t bookB = static_cast<std::uint32_t>(data.size());
   appendBook(data);
   data.align16();
   const std::uint32_t loopB = static_cast<std::uint32_t>(data.size());
-  appendLoopingLoop(data);
+  appendLoopingLoop(data, sampleBLoopStart, sampleBLoopEnd);
   data.align16();
   data.patchU32(loopWordB, loopB);
   data.patchU32(bookWordB, bookB);
@@ -330,17 +332,19 @@ Fixture makeFixture(int sampleAddrDelta = 0, std::uint32_t sampleASize = 18) {
   fixture.ctl = ctl.v;
 
   // ---- assemble the .tbl file: header (16) + sample bank blob (A at 0, B at 32) --------------
+  const std::uint32_t tblEntryBytes = 32u + sampleBFrames * 9u;
   Bytes tbl;
   tbl.u16(2);   // magic: .tbl
   tbl.u16(1);   // one bank entry
   tbl.u32(16);  // entry[0].offset
-  tbl.u32(50);  // entry[0].len: 18 bytes at 0, 18 bytes at 32
+  tbl.u32(tblEntryBytes);  // entry[0].len: 18 bytes at 0, then sample B's frames from 32
   tbl.align16();
   appendFrame(tbl, 0x00, 1);  // sample A frame 0
   appendFrame(tbl, 0x10, 2);  // sample A frame 1
   while (tbl.size() < 16 + 32) tbl.u8(0);
-  appendFrame(tbl, 0x00, 3);  // sample B frame 0
-  appendFrame(tbl, 0x10, 4);  // sample B frame 1
+  for (std::uint32_t frame = 0; frame < sampleBFrames; ++frame) {
+    appendFrame(tbl, (frame % 2u) == 0u ? 0x00 : 0x10, static_cast<std::uint8_t>(3u + frame));
+  }
   fixture.tbl = tbl.v;
   return fixture;
 }
@@ -684,6 +688,125 @@ bool vadpcmDecoderImplemented() {
   akseq::codec::n64::VadpcmDecodeOptions options;
   const auto decoded = akseq::codec::n64::decodeVadpcm(frame.v, book, nullptr, options);
   return decoded.ok();
+}
+
+// ===================================================================================================
+// [10] THE LOOP-PLAN FALLBACK LADDER + THE SNR SENTINEL WORDING (docs/167 §167.5.5)
+// ===================================================================================================
+//
+// WHAT THIS CATCHES. The exact 28-sample grid is the default, but a loop it cannot place must NOT drop the
+// program use (the real SM64 Title Theme lost 39/82 uses that way, so 564 notes played the wrong program).
+// The ladder is: exact grid -> block-grid snap with the residual reported -> one-shot with the loop dropped
+// and named. Each rung is exercised here on a deterministic geometry, and the public build is asked to
+// resolve every use for the same geometries through real `.ctl`/`.tbl` fixtures.
+//
+// The geometries (the solver's own math): `routePlan` needs a divisor of `gcd(start,total)` that divides
+// 896000 and lands its rate in the band. start 9267 / total 16049 are coprime, so ONLY the block-grid snap can
+// place that loop; start 0 / total 34 has no in-band divisor and is shorter than two PSX blocks, so even the
+// snap refuses and the one-shot rung must catch it.
+void testLoopPlanFallbackLadder() {
+  std::printf("\n=== the loop-plan fallback ladder (docs/167 §167.5.5) ===\n");
+  const auto makePcm = [](std::size_t samples) {
+    std::vector<std::int16_t> pcm(samples);
+    for (std::size_t i = 0; i < samples; ++i) {
+      pcm[i] = static_cast<std::int16_t>(std::lround(9000.0 * std::sin(2.0 * 3.14159265358979 *
+                                                                      static_cast<double>(i) / 32.0)));
+    }
+    return pcm;
+  };
+  // The exact-grid control: 672 = 24 PSX blocks at the source rate, and gcd(0,672)=672 has in-band divisors.
+  {
+    const auto facts = akseq::codec::n64::encodeN64RowForTest(makePcm(672), 0, 32000.0, 32000.0);
+    check(facts.ok, "fallback control: the exact-grid row encodes");
+    check(facts.looped && !facts.loopFitted && !facts.loopDropped,
+          "fallback control: the exact 28-sample grid placed the loop (no fallback rung used)");
+    check(facts.note.empty(), "fallback control: no fallback reason is recorded");
+  }
+  // Rung (a): exact grid refuses (coprime loop geometry) -> block-grid snap, residual reported and small.
+  {
+    const auto facts = akseq::codec::n64::encodeN64RowForTest(makePcm(16049), 9267, 32000.0, 32000.0);
+    check(facts.ok, "fallback (a): the row still encodes (a use is never dropped)");
+    check(facts.looped && facts.loopFitted && !facts.loopDropped,
+          "fallback (a): the exact grid refused and the block-grid snap encoded a looping row");
+    check(facts.note.find("snapped") != std::string::npos,
+          "fallback (a): the named reason says the loop was snapped to the block grid");
+    check(std::abs(facts.loopResidualCents) <= 100,
+          "fallback (a): the snap's pitch residual is reported and small (<= 100 cents)");
+    check(facts.rateHz == 32000, "fallback (a): the snapped row is stored at the source rate");
+  }
+  // Rung (b): both loop rungs refuse -> one-shot, loop dropped, named.
+  {
+    const auto facts = akseq::codec::n64::encodeN64RowForTest(makePcm(34), 0, 32000.0, 32000.0);
+    check(facts.ok, "fallback (b): the row still encodes (never dropped)");
+    check(!facts.looped && facts.loopDropped && !facts.loopFitted,
+          "fallback (b): both loop rungs refused => one-shot with the loop dropped");
+    check(facts.note.find("loop dropped") != std::string::npos,
+          "fallback (b): the named reason says the loop was dropped");
+  }
+  // Integration through the PUBLIC build: the same two geometries as real bank fixtures; every use must
+  // resolve and the report must name the fallback. The bank fixture's sample B carries the geometry.
+  const MmlAbi* abi = akseq::codec::n64::mmlAbi(MmlAbiId::Sm64);
+  check(abi != nullptr, "the SM64 ABI row is available for the fallback build");
+  if (abi == nullptr) return;
+  const N64ProgramUseList uses =
+      akseq::codec::n64::collectSm64ProgramUses(makeSequence(), *abi, kBankSet);
+  const auto buildFrom = [&uses](const Fixture& fixture, N64BankBuild* out) {
+    const auto parsed = akseq::codec::n64::parseSm64Banks(fixture.ctl, fixture.tbl);
+    if (!parsed.ok()) return false;
+    SoundfontSet soundfonts;
+    soundfonts.model = N64BankModel::Sm64Ctl;
+    soundfonts.sm64 = *parsed;
+    N64BankOptions options;
+    options.spuBase = 0x2000;
+    options.songLabel = "synthetic fallback";
+    const auto built = buildN64Bank(soundfonts, uses.uses, options);
+    if (!built.ok()) return false;
+    *out = *built;
+    return true;
+  };
+  const auto reportHas = [](const N64BankBuild& build, const char* needle) {
+    for (const std::string& line : build.diagnostics) {
+      if (line.find(needle) != std::string::npos) return true;
+    }
+    return false;
+  };
+  {
+    // Rung (a) through the whole pipeline: a 1004-frame sample whose loop start (9267) and total (16049) are
+    // coprime, so the exact grid must refuse and the snap must catch it.
+    const Fixture fixture = makeFixture(0, 18, 1004, 9267, 16049);
+    N64BankBuild build;
+    const bool built = buildFrom(fixture, &build);
+    check(built, "fallback ladder: the snapped-loop fixture builds");
+    if (built) {
+      checkEq(build.usesUnresolved, 0, "fallback ladder: the snapped-loop geometry leaves NO use unresolved");
+      checkEq(build.loopFitSamples, 1, "fallback ladder: one row took the block-grid snap");
+      check(build.worstLoopSnapCents <= 100, "fallback ladder: the snapped loop's residual is small");
+      check(reportHas(build, "loop fallback:"), "fallback ladder: the report names the block-grid snap");
+      check(build.loopedSamples >= 1, "fallback ladder: the snapped row is still a looping sample");
+    }
+  }
+  {
+    // Rung (b) through the whole pipeline: 3-frame looping sample, loop start 0 / end 34 (no in-band divisor,
+    // shorter than two PSX blocks) => one-shot, loop dropped, use still resolved.
+    const Fixture fixture = makeFixture(0, 18, 3, 0, 34);
+    N64BankBuild build;
+    const bool built = buildFrom(fixture, &build);
+    check(built, "fallback ladder: the dropped-loop fixture builds");
+    if (built) {
+      checkEq(build.usesUnresolved, 0, "fallback ladder: the dropped-loop geometry leaves NO use unresolved");
+      checkEq(build.loopDroppedSamples, 1, "fallback ladder: one row encoded one-shot with the loop dropped");
+      check(reportHas(build, "loop dropped:"), "fallback ladder: the report names the dropped loop");
+    }
+  }
+
+  // THE SNR SENTINEL WORDING: 0.0 is the legacy ">100 dB / no measurement" sentinel; it must never print as
+  // "0.0 dB" (which reads as a broken sample).
+  check(akseq::codec::n64::n64SnrReportText(0.0, false, false) == "n/a",
+        "SNR text: nothing measured => n/a");
+  check(akseq::codec::n64::n64SnrReportText(0.0, true, true) == ">100 dB",
+        "SNR text: the capped sentinel says >100 dB, never 0.0 dB");
+  check(akseq::codec::n64::n64SnrReportText(18.563260, true, false) == "18.563260 dB",
+        "SNR text: a measured figure keeps its value");
 }
 
 }  // namespace
@@ -1584,6 +1707,8 @@ int main() {
               refused.error.detail.find("no soundfonts") != std::string::npos,
           "an empty OotSoundfont set => UnsupportedValue naming the missing soundfonts");
   }
+
+  testLoopPlanFallbackLadder();
 
   std::printf("\nchecks: %d passed, %d failed\n", g_checks - g_failures, g_failures);
   return g_failures == 0 ? 0 : 1;

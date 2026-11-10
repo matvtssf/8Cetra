@@ -362,10 +362,21 @@ struct N64BankBuild {
   int loopedSamples = 0;
   int exactGridSamples = 0;         // looped rows the exact-grid solver placed at the source rate
   int loopExtendedSamples = 0;      // looped rows that needed body copies
+  // THE LOOP-PLAN FALLBACK LADDER (docs/167 §167.5.5): the exact grid is the default, the block-grid snap is
+  // the fallback, and a one-shot encode with the loop dropped is the last resort. A fallback NEVER drops the
+  // use: the sample still resolves and still gets its program (the old behaviour unresolved 39/82 uses of the
+  // real SM64 Title Theme). `loopFitSamples` counts snapped loops (worst pitch residual reported), and
+  // `loopDroppedSamples` counts one-shot rows whose loop is not in the model (each named in `diagnostics`).
+  int loopFitSamples = 0;
+  int loopDroppedSamples = 0;
+  int worstLoopSnapCents = 0;
   int samplesTranscoded = 0;        // distinct encoded sample payloads
   std::uint32_t sourceSampleBytes = 0;
   std::uint32_t encodedSampleBytes = 0;
   double worstSnrDb = 0.0;
+  // True when `worstSnrDb` is the legacy 0.0 SENTINEL: every measured sample exceeded 100 dB (or no sample
+  // was measured). The report must say ">100 dB"/"n/a" rather than "0.0 dB", which reads as a broken sample.
+  bool worstSnrCappedAt100 = false;
   int worstLoopCents = 0;
   int envelopeRows = 0;
   int envelopeSaturated = 0;        // a requested time slower than any PSX field can express
@@ -474,6 +485,31 @@ struct N64BankOptions {
 [[nodiscard]] Result<N64BankBuild> buildN64Bank(const SoundfontSet& soundfonts,
                                                 std::span<const N64ProgramUse> uses,
                                                 const N64BankOptions& options = {});
+
+// The report text for a build's encode-quality figure: `"n/a"` when no sample was measured, `">100 dB"` for
+// the capped sentinel (`N64BankBuild::worstSnrCappedAt100`: every sample's round trip exceeded 100 dB; the
+// legacy field carries 0.0), and the 6-decimal figure otherwise. One implementation so the bank's own
+// diagnostic line and the importer's merged report cannot disagree, and so the sentinel can never print as
+// "0.0 dB" (which reads as a broken sample).
+[[nodiscard]] std::string n64SnrReportText(double worstSnrDb, bool anySampleMeasured, bool cappedAt100);
+
+// THE LOOP-PLAN FALLBACK LADDER, exposed for the diagnostic tests (docs/167 §167.5.5):
+//   exact 28-sample grid -> (fallback) snap the loop start to the block grid at the source rate and report
+//   the pitch residual -> (last resort) encode one-shot and drop the loop (named). A build NEVER leaves a use
+//   unresolved because of this ladder; this seam lets a synthetic case exercise each rung without a ROM.
+struct N64RowEncodeFacts {
+  bool ok = false;
+  bool looped = false;
+  bool loopFitted = false;   // the exact grid refused; the block-grid snap encoded the loop
+  bool loopDropped = false;  // both refused; the row is one-shot and the loop is not in the model
+  int rateHz = 0;
+  int loopResidualCents = 0;
+  std::string note;          // the named fallback reason (empty when the exact grid solved)
+  std::string error;         // set when even the last resort failed
+};
+[[nodiscard]] N64RowEncodeFacts encodeN64RowForTest(std::span<const std::int16_t> pcm,
+                                                    std::int64_t loopStartSource, double sourceRate,
+                                                    double targetRate);
 
 // The N64 synthetic waves a model's operand range names. SM64 has four (0x80..0x83); Zelda64 has nine
 // (0x80..0x88: sawtooth, triangle, sine, square, noise, bell, 8-pulse, 4-pulse, ASM noise; docs/166
