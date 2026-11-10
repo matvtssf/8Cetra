@@ -145,12 +145,44 @@ ff5 <spc> 2 <dir> 20`, 13.5 s window): rendered channel-3 centroid **130 Hz -> 4
 below the recording is the honest limit of the +19 trade, and going to +21 would put the top note at 21.6 kHz
 (Nyquist 22.05 kHz) for ~2 semitones — not shipped.
 
-## 5. The open question, stated honestly
+## 6. THE USER'S RULING (2026-11-12): THE CARTRIDGE SEED *IS* THE SAMPLE
 
-The cartridge's channel 3 **is** the 1 ms seed with the chromatic descent; `wave/noise2.wav` is not a longer
-sample from this song. The user has been offered both sounds (the WAVs above) and asked which one the sequencer
-should play. What ships is the sound they named as the fallback: the reference recording as one long loop,
-tuned the way the cartridge's data requires (unity 69 — the pitch-range constraint above rules out the lower
-tunings). If they prefer the cartridge's own seed with no animation, the alternative render is
-`scratch/ff5_stream/for_user/musica_ch3_CARTRIDGE_SEED_alt.wav`, but that one still pays the 7.2 % PSX
-quantisation error documented in section 2 and cannot sound exactly like the cartridge on this target.
+The user isolated the instrument themselves: they used the editor to make **`FF5SNES/ff5noise.spc`** — one
+held note (key 73, duration 48 ticks, program 4) on the noise instrument — the first ISOLATED cartridge render
+this project has had. Measured on it (`spcplay -s 3`, full mix identical to the solo, so it is clean):
+
+* the sample payload is the AKAO resident noise seed itself: 45 bytes, sha256 `88e538cc...` — the exact
+  payload `kStreamedNoiseInstruments` keys on, i.e. the cartridge sample, not an 8Cetra re-encode;
+* its sustained sound is a **BRIGHT hiss**: spectral centroid ~5.5 kHz, 61 % of the energy above 2.7 kHz
+  (octave bands 1.1/2.2/10.0/21.5/38.1/27.1 %), with the ADSR tail the user noted (silence -> rises to 355
+  over ~1.4 s -> stops).
+
+The user's ruling: *"ok well for what it's worth this is the sample we need for FF5 / 6 / CT"*. That retires
+`wave/noise2.wav` as the FF5 target: noise2 is a different, much darker sound (centroid 862 Hz, 99.8 % of its
+energy below 2.7 kHz), so every round that A/B'd against it was chasing the wrong instrument.
+
+**CHANGED:** on the FF5/SD2 route the payload-joined resident noise row now plays **the driver's own static
+seed**, with NO per-frame reference animation and NO reference-loop substitution (the animation wrote 1 ms
+noise2 cuts into the 1 ms seed loop at 60.0988 Hz — not what the cartridge does, and audible garble on top).
+Verified on the built tree (`dump ff5 FF5SNES/127 Musica Machina.spc 2`): bank `18 rows, 0 streamed samples,
+38,496 sample bytes`; slot-4 row `srcBytes 45`, `srcLoop 27`, `spu 8496/8544`, `rate 56000`, `unity 65`,
+`fine +14`. Rendered channel-3 solo (20 s): RMS 540, centroid 1,870 Hz, bands 6.2/4.9/14.2/48.7/15.3/10.7 %
+(the bright instrument; the earlier noise2-loop build measured 17.4/22.6/30.5/15.7/9.0/4.8 % and centroid
+413 Hz). `tests/streamed_samples.cpp` now pins the seed row and the absence of both the animation and any
+reference row; `tests/ff5_bank.cpp`'s corpus digest was re-pinned for the added fixture
+(`0x27A464D9816BA7BE -> 0x1B4EE7966D76ACD4`, no resolver change).
+
+**REMAINING AND MEASURED, NOT YET DONE:** the PSX re-encode the loop grid forces onto this row is the only
+timbre cost left — 7.2 % loop-region error / signal RMS at the shipped 56,000 Hz storage (positive peaks clip
+at 28,672 against the seed's 32,386 decode peak), 3.2 % at 112,000 Hz and 1.4 % at 224,000 Hz (docs section 2).
+Widening the short-source rate band for this row is the next lever; it is not in this increment. FF6 and CT
+still run their existing reference-animation path (the same seed is the instrument there too); they were left
+untouched pending the user's word.
+
+The noise2-era WAVs remain in `scratch/ff5_stream/for_user/` for comparison, but they are no longer what the
+build plays.
+
+**SUPERSEDED:** the earlier "which sound does the user mean" question (noise2 long loop vs the cartridge
+seed) is answered by the ruling above. `wave/noise2.wav` is retired for the FF5 target. The reference-loop
+machinery stays in the code for the CT SRCN-7 trade and for PS1/PS2 exports, where the target has no driver
+side; it is not used by the FF5/SD2 playback route any more.

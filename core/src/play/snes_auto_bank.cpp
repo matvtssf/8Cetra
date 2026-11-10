@@ -1827,6 +1827,7 @@ std::shared_ptr<const AkaoBank> buildSnesSpcSlotBankForImport(std::span<const st
   // (the captured static sample) stay untouched for the exports. The join is the payload sha256, so the
   // instrument is recognised in every game whose snapshot carries the same resident sample.
   std::size_t streamedNoiseRows = 0;
+  std::size_t seedNoiseRows = 0;
   for (std::size_t r = 0; r < streamedCandidateRows.size() && r < bank.articulations.size(); ++r) {
     const AkaoArticulation& art = bank.articulations[r];
     if (art.sourceBrrBytes == 0 || art.sourceBrrOffset + art.sourceBrrBytes > spc.size()) continue;
@@ -1844,62 +1845,35 @@ std::shared_ptr<const AkaoBank> buildSnesSpcSlotBankForImport(std::span<const st
       }
     }
     if (!isNoiseInstrument) continue;
-    // ---- WHICH SOUND THIS ROW PLAYS: THE USER'S REFERENCE RECORDING AS ONE LONG LOOP -------------------
+    // ---- THE SOUND THIS ROW PLAYS: THE CARTRIDGE'S OWN 45-BYTE SEED (the user's ruling, 2026-11-12) ------
     //
-    // "I NEED that full sample sound playing in the sequencer. IT IS INTEGRAL to proper music / sound
-    // effect playback for certain games... AND IF ALL ELSE FAILS JUST USE NOISE2.WAV."
-    // and, after two rounds that still sounded wrong: "I am wanting the sample that is akin to noise2.wav.
-    // If we cannot do it then we will need to use noise2.wav in the wave folder."
+    // The user isolated the instrument themselves with the editor -- `FF5SNES/ff5noise.spc`, one held note
+    // (key 73, program 4) -- which is the first ISOLATED cartridge render this project has had. Measured on
+    // it (`spcplay -s 3`): the sample payload is the AKAO resident noise seed itself (45 bytes, sha256
+    // 88e538cc... -- the exact payload `kStreamedNoiseInstruments` keys on), and the sustained sound is a
+    // BRIGHT hiss (spectral centroid ~5.5 kHz, 61 % of its energy above 2.7 kHz). The user's ruling on it:
+    // *"this is the sample we need for FF5 / 6 / CT"*.
     //
-    // THE MEASUREMENTS THIS DECISION RESTS ON (2026-11-11, all made on the user's LIVE windowed Mesen, which
-    // is the only oracle for this instrument: `tools/snes_dsp_capture.py`, 136,446 polls over 1,502 emulated
-    // frames, plus the earlier 104,191-poll run):
-    //   * the resident instrument is a 45-byte / 80-sample BRR seed whose loop body is 32 samples (1.0 ms at
-    //     32 kHz); voice 2 plays SRCN 4 from it with a driven pitch sequence that includes a 63-semitone
-    //     chromatic descent over ~5.2 s (the audible "sweep");
-    //   * ITS PAYLOAD IS BYTE-STATIC and the DIR entry never moves -- one distinct state over the whole
-    //     window -- so on THIS song nothing streams into ARAM; PMON/$2D, NON/$3D and FLG/$6C are constant
-    //     too (0, 0, 0), so neither pitch modulation nor the S-DSP noise generator is involved;
-    //   * Re-encoded to the PSX's 28-sample blocks that 1 ms loop is quantised to 4,096-unit steps and its
-    //     positive peaks clip at 28,672 (the seed's own decode peaks at 32,386): measured on the real
-    //     encoder through `snes_spc_route_audit geom ff5`, the stored row's error is 7.2 % of signal RMS at
-    //     56,000 Hz against 3.2 % at 112,000 and 1.4 % at 224,000 -- i.e. the PSX form audibly adds a
-    //     gritty high band the cartridge does not have, which is the "garbled tones" report;
-    //   * the 64-frame reference animation this route used to attach writes 1 ms cuts of `noise2.wav` into
-    //     that 1 ms loop at 60.0988 Hz. That is NOT what the cartridge does (it streams nothing here), and
-    //     measured through the real Player it makes the voice DARKER than either reference: per-octave
-    //     energy 22/29/22/14/12 % (20-100 Hz .. 2.7-8.1 kHz) against the live cartridge's far brighter
-    //     channel. It is the second half of the garble.
+    // That RETIRES the reference-recording substitute for the FF5/SD2 route. `wave/noise2.wav` is a different,
+    // much darker sound (centroid 862 Hz, 99.8 % of its energy below 2.7 kHz); every round that A/B'd against
+    // it was chasing the wrong target, which is why "matched the oracle" and "sounds like the game" never
+    // agreed. What the row must play is the driver's own static sample, with NO per-frame reference animation:
+    // the animation wrote 1 ms `noise2.wav` cuts into the 1 ms seed loop at 60.0988 Hz, which is not what the
+    // cartridge does (the live payload never changes, measured over 136,446 polls) and is audible garble on
+    // top of the instrument.
     //
-    // SO THE ROW IS THE USER'S OWN `wave/noise2.wav` (0.942 s, 44.1 kHz, sha256 3a4c2629...) AS ONE LONG
-    // LOOPING SAMPLE, appended past the existing rows and pointed at by this articulation -- the trade the
-    // project's CT noise path already takes, and the fallback the user named. The bytes of the driver's own
-    // seed stay untouched in the bank for the SNES export, whose unmodified driver owns that side.
+    // THE ONE MEASURED FIDELITY COST THAT REMAINS is the PSX re-encode the loop grid forces onto this row:
+    // 56,000 Hz storage quantises the seed to 4,096-unit steps and clips its positive peaks at 28,672 (the
+    // decode peaks at 32,386), a loop-region error of 7.2 % of signal RMS (3.2 % at 112,000 Hz, 1.4 % at
+    // 224,000 -- measured with `snes_spc_route_audit geom ff5`; docs/172 section 2). 112 kHz is outside the
+    // builders' 24-60 kHz band, so widening it for short sources is the next lever, recorded rather than
+    // applied here.
     //
-    // CT/RD KEEP THEIR OWN PATH (their songs' streamed-noise row is SRCN 7 and is handled below): this
-    // branch is the FF5/SD2 route the user's report is about.
-    std::string noiseDetail;
-    const std::size_t noiseRow = r;
-    // THE STORED RECORDING IS PRE-TRANSPOSED +19 SEMITONES (docs/172 sections 4-5): the AKAO songs that play
-    // this instrument use LOW notes (FF5 Musica Machina's noise track: duration-weighted mean key 38, median
-    // 36 -- 31-33 semitones below the instrument's 69 unity key), so the recording at its own pitch would be
-    // heard ~2.6 octaves down. Lowering the row's unity instead is blocked by the pitch-register ceiling
-    // (+24 semitones; SNES-target playback wraps above it, so key 84 would wrap), so the equivalent move that
-    // keeps every register legal is to pitch the stored content up. +19 is the alias-safe maximum for this
-    // note range (recording content 99.8 % below 2.7 kHz; 2.7k x 2^19/12 x key-84's 2.38x = 19.3 kHz <
-    // 22.05 kHz) and cancels 19 of the ~31-semitone offset, which brings the rendered instrument's octave-band
-    // profile within 0.91 cosine of the reference recording's own.
-    constexpr int kReferenceContentShiftSemitones = 19;
+    // FF6/CT KEEP THEIR EXISTING ANIMATION PATH BELOW for now; this branch is the FF5/SD2 route the user's
+    // report is about, and the seed is the same sample there too.
     if (!probe.isFf6) {
-      if (replaceStreamedRowWithReferenceLoop(bank, noiseRow, &noiseDetail,
-                                              kReferenceContentShiftSemitones)) {
-        ++streamedNoiseRows;
-        streamedNote += "; the resident streamed-noise instrument (payload-joined row " +
-                        std::to_string(noiseRow) + "): " + noiseDetail;
-        continue;
-      }
-      streamedNote += "; the resident streamed-noise row could not take the reference recording as a looped "
-                      "sample; the driver's static seed is played instead";
+      ++seedNoiseRows;
+      continue;
     }
     StreamedNoiseRequest request;
     request.row = art;
@@ -1992,15 +1966,23 @@ std::shared_ptr<const AkaoBank> buildSnesSpcSlotBankForImport(std::span<const st
     }
     }
   }
+  if (seedNoiseRows > 0) {
+    char note[560];
+    std::snprintf(note, sizeof note,
+                  "; %zu resident SFX noise row(s) play the cartridge's own 45-byte seed (sha256 88e538cc...), "
+                  "the instrument the user isolated in FF5SNES/ff5noise.spc; no per-frame reference animation "
+                  "is attached to them, because the live cartridge's payload never changes and the reference "
+                  "recording is a different, darker sound",
+                  seedNoiseRows);
+    streamedNote += note;
+  }
   if (streamedNoiseRows > 0) {
     char note[520];
     std::snprintf(note, sizeof note,
-                  "; %zu streamed-noise row(s): the resident SFX noise instrument is the user's reference "
-                  "recording `wave/noise2.wav` as ONE long looping sample (the loop is %.6f s, not the "
-                  "driver's 1 ms seed), so the voice keeps the reference recording's character instead of a "
-                  "loop-frequency tone; the seed's own bytes stay in the bank for a SNES export, whose "
-                  "unmodified driver owns that side of the trade",
-                  streamedNoiseRows, codec::snes::kStreamedNoiseLongLoopLengthSeconds);
+                  "; %zu streamed-noise row(s) keep the V4/CT reference animation (%zu frame(s) at %.4f Hz); "
+                  "the FF5/SD2 seed rows above do NOT use it",
+                  streamedNoiseRows, codec::snes::kStreamedNoiseFrameCount,
+                  codec::snes::kStreamedNoiseUpdateHz);
     streamedNote += note;
   }
 

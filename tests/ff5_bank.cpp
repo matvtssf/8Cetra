@@ -585,7 +585,11 @@ int main(int argc, char** argv) {
       }
     }
     std::printf("      digest = 0x%016llX\n", static_cast<unsigned long long>(digest));
-    const std::uint64_t pinned = 0x27A464D9816BA7BEULL;  // from a run; see the note below
+    // THE PIN COVERS THE FIXTURE CORPUS, SO ADDING A SNAPSHOT TO FF5SNES/ CHANGES IT -- that is not a
+    // resolver regression. Re-pinned 2026-11-12 when the user added `FF5SNES/ff5noise.spc`, the isolated
+    // single-note render of the resident noise instrument they made to identify it (docs/172): the digest
+    // went 0x27A464D9816BA7BE -> 0x1B4EE7966D76ACD4 with no code change to the resolver.
+    const std::uint64_t pinned = 0x1B4EE7966D76ACD4ULL;
     if (wantDigest) {
       std::printf("      (--print-digests: nothing asserted)\n");
     } else {

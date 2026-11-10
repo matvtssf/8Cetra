@@ -596,32 +596,30 @@ int main(int argc, char** argv) {
     const std::shared_ptr<const play::AkaoBank> bank = play::buildSnesSpcSlotBankForImport(ff5Spc, &detail);
     check(bank != nullptr, "the FF5 Musica Machina slot bank builds");
     if (bank != nullptr) {
-      // THE STREAM IS THE LONG REFERENCE LOOP NOW (2026-11-09): the 64-frame animation into the row's own
-      // 2-block loop left a ~900 Hz tone under the stream (the CT "sounds like a tone" defect), so the
-      // payload-joined row is REPLACED -- its loop address moves into the appended reference region, past
-      // every original row. The animation vector is therefore empty by design; what the check pins is that
-      // the row streams the reference, not the mechanism.
-      // THE APPENDED LONG LOOP IS RECOGNISABLE BY SIZE: the replacement adds ~1484 blocks (23744 bytes,
-      // kStreamedNoiseLongLoop*) past the original rows, and the replaced row's loop points into it. The
-      // pre-replacement bank holds about 3 KB of samples, so "samples grew by tens of KB" is unambiguous.
-      const bool longLoopAppended = bank->sampleSize > 20000u;
-      bool noiseRowReplaced = false;
-      if (longLoopAppended && bank->programMap.size() > 4u) {
+      // THE FF5 ROUTE PLAYS THE CARTRIDGE'S OWN 45-BYTE SEED, WITH NO ANIMATION AND NO REFERENCE SUBSTITUTE
+      // (2026-11-12). The user isolated the instrument in FF5SNES/ff5noise.spc (one held note, key 73,
+      // program 4 -- the sample payload is the resident seed, sha256 88e538cc...) and ruled: *"this is the
+      // sample we need for FF5 / 6 / CT"*. The sustained cartridge render of that seed is a BRIGHT hiss
+      // (centroid ~5.5 kHz), while wave/noise2.wav is a different, much darker sound (centroid 862 Hz), so
+      // both the 64-frame reference animation and the long reference-loop replacement were chasing the wrong
+      // target. What the bank must hold is the driver's own row, unchanged.
+      bool seedRow = false;
+      if (bank->programMap.size() > 4u) {
         const std::int32_t art = bank->programMap[4u];
         if (art >= 0 && static_cast<std::size_t>(art) < bank->articulations.size()) {
           const auto& row = bank->articulations[static_cast<std::size_t>(art)];
-          std::uint32_t highestRowStart = bank->spuDest;
-          for (const auto& other : bank->articulations) {
-            highestRowStart = std::max(highestRowStart, other.spuStart);
-          }
-          // THE REPLACEMENT MOVES THE WHOLE ROW into the appended region: start == loop == the byte
-          // after the last original row (measured: start 46544 == loop 46544 == highest row start).
-          noiseRowReplaced = row.spuStart >= highestRowStart && row.spuLoop >= row.spuStart;
+          seedRow = row.sourceBrrBytes == 45u && row.sourceBrrLoop == 27u;
         }
       }
-      check(bank->streamedSamples.size() == 1 || noiseRowReplaced,
-            "Musica Machina carries the streamed noise instrument row (animation, or the long "
-            "reference loop the row now replays)");
+      check(seedRow, "Musica Machina's noise row is the cartridge's own 45-byte seed (loop 27)");
+      check(bank->streamedSamples.empty(), "and it carries no per-frame reference animation");
+      bool referenceRow = false;
+      for (const auto& art : bank->articulations) {
+        if (art.sourceBrrBytes == 0 && art.storedRateHz == 44100 && art.spuLoop == art.spuStart) {
+          referenceRow = true;
+        }
+      }
+      check(!referenceRow, "and no reference-recording row was substituted into the bank");
       check(bank->streamedCapture.has_value() && bank->streamedCapture->title == "Musica Machina",
             "the bank carries Musica Machina's capture verdict");
       check(!bank->pwmPulse.has_value(),
