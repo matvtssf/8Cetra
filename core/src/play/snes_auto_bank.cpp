@@ -1844,19 +1844,37 @@ std::shared_ptr<const AkaoBank> buildSnesSpcSlotBankForImport(std::span<const st
       }
     }
     if (!isNoiseInstrument) continue;
-    // THE ROW STAYS THE HARDWARE'S OWN SAMPLE (2026-11-11). The long-reference-loop replacement that stood
-    // here REWROTE the row's bytes: measured against the live cartridge (Mesen, Musica Machina in Lonka
-    // Ruins), the hardware plays DIR slot 4's real 45-byte sample -- 5 blocks, loop at byte 27, a 32-sample
-    // body (1000 Hz at 32 kHz) -- through voice 2 at PITCH 9740/4096 = 2.378x, i.e. a 2378 Hz buzzy tone
-    // whose BRR filter data gives it broadband harmonics. Our replacement played a completely different
-    // waveform (the user's reference recording) at loop address 46544 and rate 44100, so the voice the song
-    // actually selects sounded like nothing in the game -- the user's "Musica Machina is nothing like it
-    // sounds in game". The row is left exactly as the snapshot's directory defines it; any animation is
-    // attached by the block below, and with no captured stream it is the static sample the driver plays.
+    // ---- THE FULL-LENGTH NOISE, PLAYED AS ONE LONG LOOP (the user's ruling, 2026-11-11) ----------------
+    //
+    // "I NEED that full sample sound playing in the sequencer. IT IS INTEGRAL to proper music / sound
+    // effect playback for certain games... AND IF ALL ELSE FAILS JUST USE NOISE2.WAV."
+    //
+    // MEASURED ON THE LIVE CARTRIDGE (Mesen, Musica Machina in Lonka Ruins): the resident instrument is a
+    // 45-byte, 80-sample BRR seed whose loop body is 32 samples (1.0 ms at 32 kHz). Its payload is
+    // byte-static for the whole song -- 104,191 polls, one distinct state, while the echo ring in the same
+    // poll showed 342 -- and its DIR entry never moves, so nothing streams. The perceived "long" sound is
+    // that 1 ms seed re-read under the driver's pitch sweep (304..9757, six octaves), which our PSX target
+    // cannot reproduce from a 1 ms loop: re-encoded to 28-sample PSX blocks the seed also quantises to
+    // 4096-step values (correlation 0.877 against the cartridge's own bytes), which is audible as a
+    // garbled tone.
+    //
+    // So this row plays `kStreamedNoiseReferencePcm` -- the user's own `wave/noise2.wav` (0.942 s,
+    // 44.1 kHz) -- appended as ONE long looping sample and pointed at by the row, exactly the trade the
+    // project's CT noise path already takes. The bytes of the driver's seed stay untouched in the bank for
+    // the SNES export (a SNES target's unmodified driver streams/plays it itself).
     std::string noiseDetail;
     const std::size_t noiseRow = r;
-    (void)noiseRow;
-    (void)noiseDetail;
+    {
+      const bool ctOrRdImage = probe.isFf6;
+      if (!ctOrRdImage && replaceStreamedRowWithReferenceLoop(bank, noiseRow, &noiseDetail)) {
+        ++streamedNoiseRows;
+        streamedNote += "; the resident streamed-noise instrument (payload-joined slot 4): " + noiseDetail;
+        continue;
+      }
+      if (ctOrRdImage) {
+        streamedNote += "; the resident noise row keeps the driver's own seed (CT/RD byte parity)";
+      }
+    }
     StreamedNoiseRequest request;
     request.row = art;
     request.rowPsxBytes = streamedCandidateRows[r].psxBytes;
