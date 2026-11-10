@@ -26,6 +26,7 @@
 #include "akseq/codec/snes/suzuki_spc.h"
 #include "akseq/driver/registry.h"
 #include "akseq/play/akao_bank.h"
+#include "akseq/play/loop_alignment.h"
 #include "akseq/play/player.h"
 
 #include <algorithm>
@@ -247,7 +248,20 @@ void renderSolo(const Sequence& seq, std::shared_ptr<const AkaoBank> bank, int t
   akseq::play::PlayerOptions options;
   options.sampleRate = 44100;
   options.loop = true;
-  options.bank = std::move(bank);
+  // AKSEQ_NO_STREAM=1 renders the bank's rows WITHOUT the per-frame streamed-sample animation, so the
+  // animation's audible contribution can be measured against the same render with it on. The bank copy is
+  // deliberate: the animator reads `AkaoBank::streamedSamples` from the bank the Player is given.
+#ifdef _MSC_VER
+#pragma warning(suppress : 4996)
+#endif
+  const char* noStream = std::getenv("AKSEQ_NO_STREAM");
+  if (noStream != nullptr && noStream[0] == '1' && !bank->streamedSamples.empty()) {
+    AkaoBank copy = *bank;
+    copy.streamedSamples.clear();
+    options.bank = std::make_shared<const AkaoBank>(std::move(copy));
+  } else {
+    options.bank = std::move(bank);
+  }
   options.snesAdditivePitchSlide = true;
   options.snesPitchModulation = true;
   // AKSEQ_DRY=1 renders with the S-DSP echo and the PS1 reverb both off, so (wet render - dry render) IS the
@@ -425,8 +439,8 @@ int inspectMode(const std::string& game, const fs::path& spcPath) {
     for (const auto& tr : converted.value.tracks) {
       int shown = 0;
       for (const auto& e : tr.events) {
-        if (e.opcode == 0x98 && e.key >= 0 && ti == 3 && shown++ < 10)
-          std::printf("  NOTE t3 tick %d key %d\n", e.tick, e.key);
+        if (ti == 3 && shown++ < 14)
+          std::printf("  NOTE t3 tick %d op %02X key %d\n", e.tick, e.opcode, e.key);
       }
       ++ti;
     }
@@ -576,6 +590,198 @@ int sfx3Mode(const fs::path& spcPath, const fs::path& outDir) {
   return 0;
 }
 
+// `dump ff5 <spc> <track>`: EVERY decoded V3 event and EVERY converted event on one track, the slot bank's
+// row geometry and its streamed-sample attaches. `inspect` prints aggregates; the question "what pitch does
+// this track actually ask for, and which row does it reach" needs the event list itself.
+int dumpMode(const fs::path& spcPath, int track) {
+  const auto bytes = readAll(spcPath);
+  auto bank = akseq::play::buildSnesSpcSlotBankForImport(bytes, nullptr);
+  auto decoded = snes::decodeFf5SpcSong(bytes);
+  if (bank == nullptr || !decoded.ok()) return 40;
+  snes::Ff5ConvertOptions opts{};
+  opts.songSampleIds = decoded.value.sampleIds;
+  opts.useSampleIdsAsPrograms = true;
+  auto converted = snes::convertFf5SongToFf7(decoded.value, opts);
+  if (!converted.ok()) return 41;
+  std::printf("bank: %zu rows, %zu streamed sample(s), %zu sample bytes\n", bank->articulations.size(),
+              bank->streamedSamples.size(), bank->samples.size());
+  for (std::size_t i = 0; i < bank->articulations.size(); ++i) {
+    const auto& a = bank->articulations[i];
+    std::printf("  row %2zu slot %d srcBytes %u srcOffset %u srcLoop %u spu %u/%u rate %u unity %d fine "
+                "%+d\n",
+                i, static_cast<int>(a.sourceDirSlot), a.sourceBrrBytes, a.sourceBrrOffset,
+                a.sourceBrrLoop, a.spuStart, a.spuLoop, a.storedRateHz, a.unityKey, a.fineTuneCents);
+  }
+  for (const auto& stream : bank->streamedSamples) {
+    std::printf("  streamed: start %u loop %u attack %u updateHz %.4f frames %zu\n", stream.startAddress,
+                stream.loopAddress, stream.attackBytes, stream.updateHz, stream.frames.size());
+  }
+  if (track < 0 || static_cast<std::size_t>(track) >= decoded.value.tracks.size()) return 42;
+  const snes::Ff5Track& raw = decoded.value.tracks[static_cast<std::size_t>(track)];
+  std::printf("decoded track %d: %zu events, %zu notes, %zu pitch slides\n", track, raw.events.size(),
+              raw.notes.size(), raw.pitchSlides.size());
+  for (const auto& e : raw.events) {
+    std::printf("  V3 addr %04X tick %6d op %02X raw %02X %02X %02X %s\n", e.address, e.tick, e.opcode,
+                static_cast<unsigned>(e.raw[0]), static_cast<unsigned>(e.raw[1]),
+                static_cast<unsigned>(e.raw[2]), e.mnemonic != nullptr ? e.mnemonic : "?");
+  }
+  for (const auto& n : raw.notes) {
+    std::printf("  V3 note addr %04X tick %6d key %3d dur %4d sounding %4d op %02X cls %d program %d\n",
+                n.address, n.tick, n.key, n.duration, n.sounding, n.opcode, static_cast<int>(n.cls),
+                n.program);
+  }
+  for (const auto& s : raw.pitchSlides) {
+    std::printf("  V3 slide addr %04X tick %6d lengthOp %u semitoneOp %d\n", s.address, s.tick,
+                static_cast<unsigned>(s.lengthOperand), static_cast<int>(s.semitoneOperand));
+  }
+  if (static_cast<std::size_t>(track) >= converted.value.tracks.size()) return 43;
+  std::printf("converted track %d events:\n", track);
+  for (const auto& e : converted.value.tracks[static_cast<std::size_t>(track)].events) {
+    std::printf("  CV tick %6d op %02X key %3d dur %5d raw %02X %02X %02X\n", e.tick, e.opcode, e.key,
+                e.duration, static_cast<unsigned>(e.raw[0]), static_cast<unsigned>(e.raw[1]),
+                static_cast<unsigned>(e.raw[2]));
+  }
+  return 0;
+}
+
+// Pearson correlation of two int16 buffers over their common length.
+double pcmCorrelation(const std::vector<std::int16_t>& a, const std::vector<std::int16_t>& b) {
+  const std::size_t n = std::min(a.size(), b.size());
+  if (n == 0) return 0.0;
+  double ma = 0.0;
+  double mb = 0.0;
+  for (std::size_t i = 0; i < n; ++i) {
+    ma += a[i];
+    mb += b[i];
+  }
+  ma /= static_cast<double>(n);
+  mb /= static_cast<double>(n);
+  double num = 0.0;
+  double da = 0.0;
+  double db = 0.0;
+  for (std::size_t i = 0; i < n; ++i) {
+    const double x = static_cast<double>(a[i]) - ma;
+    const double y = static_cast<double>(b[i]) - mb;
+    num += x * y;
+    da += x * x;
+    db += y * y;
+  }
+  return (da > 0.0 && db > 0.0) ? num / std::sqrt(da * db) : 0.0;
+}
+
+// `geom ff5 <spc> <slot> [outdir]`: the cartridge's own decode of one DIR slot beside what each candidate
+// STORAGE GEOMETRY costs it. For each rate band and each loop-start rule the solver is asked for a plan, the
+// source is extended/resampled exactly as `transcodeSnesBrrSample` does, encoded with the production
+// `encodeSpuAdpcm`, decoded again, and the round trip is correlated with the resampled source (the ideal).
+// This is the measurement the user's "test alternative storage geometries and pick by correlation" asks for;
+// it changes nothing in the bank.
+int geomMode(const fs::path& spcPath, int slot, const fs::path& outDir) {
+  const auto bytes = readAll(spcPath);
+  auto parsed = snes::SpcSnapshot::fromBytes(bytes);
+  if (!parsed.ok()) return 60;
+  const auto aram = parsed.value.aram();
+  const auto dsp = parsed.value.dsp();
+  const std::uint32_t dirBase = static_cast<std::uint32_t>(dsp[0x5D]) << 8;
+  const std::uint32_t entry = dirBase + 4u * static_cast<std::uint32_t>(slot);
+  if (entry + 4u > aram.size()) return 61;
+  const std::uint32_t start = static_cast<std::uint32_t>(aram[entry] | (aram[entry + 1u] << 8));
+  const std::uint32_t loop = static_cast<std::uint32_t>(aram[entry + 2u] | (aram[entry + 3u] << 8));
+  std::size_t payloadEnd = start;
+  for (int block = 0; block < 0x400 && payloadEnd + 9u <= aram.size(); ++block) {
+    const bool end = (aram[payloadEnd] & 1u) != 0;
+    payloadEnd += 9u;
+    if (end) break;
+  }
+  const std::size_t payloadBytes = payloadEnd - start;
+  const auto body = akseq::play::decodeBrr(aram.subspan(start, payloadBytes));
+  const auto& pcm = body.pcm;
+  const std::size_t total = pcm.size();
+  std::size_t sourceLoop = total;
+  if (loop > start && (loop - start) % 9u == 0 && (loop - start) / 9u * 16u < total) {
+    sourceLoop = (loop - start) / 9u * 16u;
+  }
+  const std::size_t period =
+      sourceLoop < total
+          ? akseq::play::measureLoopPeriodSource(
+                std::span<const std::int16_t>(pcm.data() + sourceLoop, total - sourceLoop))
+          : 0;
+  std::int16_t peak = 0;
+  for (const auto s : pcm) peak = std::max<std::int16_t>(peak, static_cast<std::int16_t>(s < 0 ? -s : s));
+  std::printf("slot %d: DIR %04X/%04X payload %zu bytes (%zu blocks, %zu samples) loop sample %zu peak %d "
+              "period %zu\n",
+              slot, start, loop, payloadBytes, payloadBytes / 9, total, sourceLoop,
+              static_cast<int>(peak), period);
+  const std::size_t bodyLen = total - sourceLoop;
+  (void)bodyLen;
+  std::vector<std::int16_t> bodyPcm(pcm.begin() + static_cast<std::ptrdiff_t>(sourceLoop), pcm.end());
+  std::printf("  source body peak %d\n", [&] {
+    std::int16_t p = 0;
+    for (const auto s : bodyPcm) p = std::max<std::int16_t>(p, static_cast<std::int16_t>(s < 0 ? -s : s));
+    return static_cast<int>(p);
+  }());
+  for (const bool keepStart : {true, false}) {
+    for (const double maxRate : {60000.0, 120000.0, 240000.0}) {
+      const auto plan = akseq::play::planExactLoop(total, sourceLoop, static_cast<double>(period), 32000.0,
+                                                   24000.0, maxRate, 40, keepStart);
+      if (!plan.solved) {
+        std::printf("  keepStart %d band %6.0f: UNSOLVED\n", keepStart ? 1 : 0, maxRate);
+        continue;
+      }
+      std::vector<std::int16_t> extended(pcm.begin(), pcm.end());
+      for (std::size_t copy = 0; copy < plan.copies; ++copy) {
+        extended.insert(extended.end(), pcm.begin() + static_cast<std::ptrdiff_t>(sourceLoop), pcm.end());
+      }
+      auto resampled = akseq::play::resamplePcm(extended, 32000.0, plan.rate, plan.startSource, true);
+      if (resampled.size() < plan.outputSamples ||
+          resampled.size() - plan.outputSamples > akseq::play::kPsxSamplesPerBlock) {
+        std::printf("  keepStart %d band %6.0f: rate %6.0f LENGTH MISMATCH %zu vs %zu\n", keepStart ? 1 : 0,
+                    maxRate, plan.rate, resampled.size(), plan.outputSamples);
+        continue;
+      }
+      resampled.resize(plan.outputSamples);
+      const auto encoded = akseq::play::encodeSpuAdpcm(resampled, static_cast<std::int64_t>(plan.startOutput));
+      const auto roundTrip = akseq::play::decodeSpuAdpcm(encoded.blocks);
+      const double corrAll = pcmCorrelation(resampled, roundTrip);
+      // The loop is what keeps sounding, so measure it on its own too.
+      std::vector<std::int16_t> idealLoop(resampled.begin() + static_cast<std::ptrdiff_t>(plan.startOutput),
+                                          resampled.end());
+      std::vector<std::int16_t> encLoop(roundTrip.begin() + static_cast<std::ptrdiff_t>(plan.startOutput),
+                                        roundTrip.begin() + static_cast<std::ptrdiff_t>(
+                                            std::min(roundTrip.size(), resampled.size())));
+      const double corrLoop = pcmCorrelation(idealLoop, encLoop);
+      // The stored row's amplitude quantisation, as the median absolute step (a 4096-step grid shows as a
+      // multiple of 2048 here; the cartridge's own decode steps are ~1,000-7,000 at 32 kHz).
+      std::vector<double> steps;
+      for (std::size_t i = 1; i < roundTrip.size(); ++i) {
+        steps.push_back(std::fabs(static_cast<double>(roundTrip[i]) - static_cast<double>(roundTrip[i - 1])));
+      }
+      std::sort(steps.begin(), steps.end());
+      const double medianStep = steps.empty() ? 0.0 : steps[steps.size() / 2];
+      std::int16_t outPeak = 0;
+      for (const auto s : roundTrip) outPeak = std::max<std::int16_t>(outPeak, static_cast<std::int16_t>(s < 0 ? -s : s));
+      std::printf("  keepStart %d band %6.0f: rate %7.0f copies %2zu startSrc %3zu startOut %3zu out %4zu "
+                  "blocks %2zu peak %5d medStep %6.0f corrAll %.4f corrLoop %.4f\n",
+                  keepStart ? 1 : 0, maxRate, plan.rate, plan.copies, plan.startSource, plan.startOutput,
+                  plan.outputSamples, encoded.blocks.size() / 16u, static_cast<int>(outPeak), medianStep,
+                  corrAll, corrLoop);
+      if (!outDir.empty()) {
+        char name[128];
+        std::snprintf(name, sizeof name, "slot%d_%s_%0.0f", slot, keepStart ? "keep" : "move", plan.rate);
+        const fs::path idealPath = outDir / (std::string(name) + "_ideal.raw");
+        const fs::path encPath = outDir / (std::string(name) + "_enc.raw");
+        std::ofstream idealOut(idealPath, std::ios::binary);
+        idealOut.write(reinterpret_cast<const char*>(resampled.data()),
+                       static_cast<std::streamsize>(resampled.size() * 2));
+        std::ofstream encOut(encPath, std::ios::binary);
+        encOut.write(reinterpret_cast<const char*>(roundTrip.data()),
+                     static_cast<std::streamsize>(roundTrip.size() * 2));
+        std::printf("    wrote %s / %s\n", idealPath.string().c_str(), encPath.string().c_str());
+      }
+    }
+  }
+  return 0;
+}
+
 // `brr <file> <offset> <length>`: decodeBrr over raw bytes, every sample printed (cross-check aid).
 int brrMode(const fs::path& file, std::size_t offset, std::size_t length) {
   const auto bytes = readAll(file);
@@ -697,6 +903,12 @@ int sustainMode(const fs::path& spcPath, int program, int key, int seconds, cons
 int main(int argc, char** argv) {
   if (argc >= 3 && std::string(argv[1]) == "bank5") {
     return bank5Mode(argv[2]);
+  }
+  if (argc >= 5 && std::string(argv[1]) == "dump") {
+    return dumpMode(argv[3], std::atoi(argv[4]));
+  }
+  if (argc >= 5 && std::string(argv[1]) == "geom") {
+    return geomMode(argv[3], std::atoi(argv[4]), argc >= 6 ? fs::path(argv[5]) : fs::path());
   }
   if (argc >= 3 && std::string(argv[1]) == "echo") {
     return echoMode(argv[2]);

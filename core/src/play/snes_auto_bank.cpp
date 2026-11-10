@@ -1844,34 +1844,51 @@ std::shared_ptr<const AkaoBank> buildSnesSpcSlotBankForImport(std::span<const st
       }
     }
     if (!isNoiseInstrument) continue;
-    // ---- THE FULL-LENGTH NOISE, PLAYED AS ONE LONG LOOP (the user's ruling, 2026-11-11) ----------------
+    // ---- WHICH SOUND THIS ROW PLAYS: THE USER'S REFERENCE RECORDING AS ONE LONG LOOP -------------------
     //
     // "I NEED that full sample sound playing in the sequencer. IT IS INTEGRAL to proper music / sound
     // effect playback for certain games... AND IF ALL ELSE FAILS JUST USE NOISE2.WAV."
+    // and, after two rounds that still sounded wrong: "I am wanting the sample that is akin to noise2.wav.
+    // If we cannot do it then we will need to use noise2.wav in the wave folder."
     //
-    // MEASURED ON THE LIVE CARTRIDGE (Mesen, Musica Machina in Lonka Ruins): the resident instrument is a
-    // 45-byte, 80-sample BRR seed whose loop body is 32 samples (1.0 ms at 32 kHz). Its payload is
-    // byte-static for the whole song -- 104,191 polls, one distinct state, while the echo ring in the same
-    // poll showed 342 -- and its DIR entry never moves, so nothing streams. The perceived "long" sound is
-    // that 1 ms seed re-read under the driver's pitch sweep (304..9757, six octaves), which our PSX target
-    // cannot reproduce from a 1 ms loop: re-encoded to 28-sample PSX blocks the seed also quantises to
-    // 4096-step values (correlation 0.877 against the cartridge's own bytes), which is audible as a
-    // garbled tone.
+    // THE MEASUREMENTS THIS DECISION RESTS ON (2026-11-11, all made on the user's LIVE windowed Mesen, which
+    // is the only oracle for this instrument: `tools/snes_dsp_capture.py`, 136,446 polls over 1,502 emulated
+    // frames, plus the earlier 104,191-poll run):
+    //   * the resident instrument is a 45-byte / 80-sample BRR seed whose loop body is 32 samples (1.0 ms at
+    //     32 kHz); voice 2 plays SRCN 4 from it with a driven pitch sequence that includes a 63-semitone
+    //     chromatic descent over ~5.2 s (the audible "sweep");
+    //   * ITS PAYLOAD IS BYTE-STATIC and the DIR entry never moves -- one distinct state over the whole
+    //     window -- so on THIS song nothing streams into ARAM; PMON/$2D, NON/$3D and FLG/$6C are constant
+    //     too (0, 0, 0), so neither pitch modulation nor the S-DSP noise generator is involved;
+    //   * Re-encoded to the PSX's 28-sample blocks that 1 ms loop is quantised to 4,096-unit steps and its
+    //     positive peaks clip at 28,672 (the seed's own decode peaks at 32,386): measured on the real
+    //     encoder through `snes_spc_route_audit geom ff5`, the stored row's error is 7.2 % of signal RMS at
+    //     56,000 Hz against 3.2 % at 112,000 and 1.4 % at 224,000 -- i.e. the PSX form audibly adds a
+    //     gritty high band the cartridge does not have, which is the "garbled tones" report;
+    //   * the 64-frame reference animation this route used to attach writes 1 ms cuts of `noise2.wav` into
+    //     that 1 ms loop at 60.0988 Hz. That is NOT what the cartridge does (it streams nothing here), and
+    //     measured through the real Player it makes the voice DARKER than either reference: per-octave
+    //     energy 22/29/22/14/12 % (20-100 Hz .. 2.7-8.1 kHz) against the live cartridge's far brighter
+    //     channel. It is the second half of the garble.
     //
-    // So this row plays `kStreamedNoiseReferencePcm` -- the user's own `wave/noise2.wav` (0.942 s,
-    // 44.1 kHz) -- appended as ONE long looping sample and pointed at by the row, exactly the trade the
-    // project's CT noise path already takes. The bytes of the driver's seed stay untouched in the bank for
-    // the SNES export (a SNES target's unmodified driver streams/plays it itself).
+    // SO THE ROW IS THE USER'S OWN `wave/noise2.wav` (0.942 s, 44.1 kHz, sha256 3a4c2629...) AS ONE LONG
+    // LOOPING SAMPLE, appended past the existing rows and pointed at by this articulation -- the trade the
+    // project's CT noise path already takes, and the fallback the user named. The bytes of the driver's own
+    // seed stay untouched in the bank for the SNES export, whose unmodified driver owns that side.
+    //
+    // CT/RD KEEP THEIR OWN PATH (their songs' streamed-noise row is SRCN 7 and is handled below): this
+    // branch is the FF5/SD2 route the user's report is about.
     std::string noiseDetail;
     const std::size_t noiseRow = r;
-    {
-      // THE DRIVER'S OWN SEED (2026-11-11). The long-reference-loop replacement was measured against
-      // spcplay's own channel-3 solo and made the voice DULLER than the cartridge (flatness 0.588 vs
-      // 0.752, 2-8 kHz 10 dB down): `noise2.wav` is itself nearly tonal (flatness 0.007), so looping it
-      // cannot reproduce a broadband channel. The seed is played instead, and the solver oversamples short
-      // sources (see loop_alignment.cpp) so the 4-bit encode stops flattening it. CT/RD keep their own path.
-      (void)noiseRow;
-      (void)noiseDetail;
+    if (!probe.isFf6) {
+      if (replaceStreamedRowWithReferenceLoop(bank, noiseRow, &noiseDetail)) {
+        ++streamedNoiseRows;
+        streamedNote += "; the resident streamed-noise instrument (payload-joined row " +
+                        std::to_string(noiseRow) + "): " + noiseDetail;
+        continue;
+      }
+      streamedNote += "; the resident streamed-noise row could not take the reference recording as a looped "
+                      "sample; the driver's static seed is played instead";
     }
     StreamedNoiseRequest request;
     request.row = art;
@@ -1965,14 +1982,14 @@ std::shared_ptr<const AkaoBank> buildSnesSpcSlotBankForImport(std::span<const st
     }
   }
   if (streamedNoiseRows > 0) {
-    char note[420];
+    char note[520];
     std::snprintf(note, sizeof note,
-                  "; %zu streamed-noise row(s): the resident SFX noise sample's contents are streamed into "
-                  "sound RAM by the Player at the driver's own per-frame cadence, from the user's reference "
-                  "character (the capture cannot carry that stream -- it is upstream of the snapshot); a row "
-                  "whose own loop is TOO SHORT to carry a frame gets the reference recording as one long "
-                  "looping sample instead, which is what removes the loop-frequency tone",
-                  streamedNoiseRows);
+                  "; %zu streamed-noise row(s): the resident SFX noise instrument is the user's reference "
+                  "recording `wave/noise2.wav` as ONE long looping sample (the loop is %.6f s, not the "
+                  "driver's 1 ms seed), so the voice keeps the reference recording's character instead of a "
+                  "loop-frequency tone; the seed's own bytes stay in the bank for a SNES export, whose "
+                  "unmodified driver owns that side of the trade",
+                  streamedNoiseRows, codec::snes::kStreamedNoiseLongLoopLengthSeconds);
     streamedNote += note;
   }
 

@@ -4,6 +4,7 @@
 #include "akseq/play/streamed_sample_animation.h"
 
 #include "akseq/codec/snes/streamed_samples_generated.h"  // the measured long loop point + reference PCM
+#include "akseq/play/loop_alignment.h"  // RateTuningShift, rateTuningShift (the stored-rate fold)
 
 #include <algorithm>
 #include <cmath>
@@ -18,7 +19,8 @@ constexpr double kBrrRateHz = 32000.0;   // the S-DSP's sample rate
 constexpr std::size_t kBrrBlockBytes = 9;
 constexpr std::size_t kBrrSamplesPerBlock = 16;
 constexpr std::size_t kPsxBlockBytes = 16;
-constexpr std::size_t kPsxSamplesPerBlock = 28;
+// `kPsxSamplesPerBlock` (28) comes from loop_alignment.h: the same number, and one definition means the
+// streamed frames and the exact-loop solver can never disagree about the block size.
 constexpr double kPsxNativeRate = 44100.0;
 
 [[nodiscard]] std::size_t positiveModulo(std::uint64_t value, std::size_t modulus) noexcept {
@@ -515,8 +517,24 @@ bool replaceStreamedRowWithReferenceLoop(AkaoBank& bank, std::size_t articulatio
   AkaoArticulation& art = bank.articulations[articulation];
   const std::uint32_t oldStart = art.spuStart;
   const std::uint32_t oldLoop = art.spuLoop;
+  const std::uint32_t oldRate = art.storedRateHz;
   const std::size_t oldLoopSamples =
       oldLoop > oldStart ? static_cast<std::size_t>(oldLoop - oldStart) / kPsxBlockBytes * kPsxSamplesPerBlock : 0;
+  // THE ROW'S TUNING IS FOLDED FOR ITS OLD STORED RATE, AND THE REFERENCE RECORDING IS 44.1 kHz.
+  //
+  // MEASURED DEFECT THIS FIXES (2026-11-11, while wiring FF5 Musica Machina's noise row to this function): the
+  // row's `unityKey`/`fineTuneCents` carry the stored-rate fold the transcoder applied -- for a 56,000 Hz row
+  // that is `12*log2(56000/44100)` = 4.13 semitones (unity -4, fine +13) -- and the Player's pitch law reads
+  // ONLY unity/fine (`AkaoBank::pitchFor`; `storedRateHz` enters the register ceiling, not the pitch). So
+  // changing `storedRateHz` to 44100 without moving the fold left the row playing **+413.58 cents sharp**,
+  // and the appended bytes are byte-identical on every route, so the error was invisible to the sample-level
+  // checks. The fold is undone here: unity +4 semitones, fine -13 cents for a 56,000 Hz row, zero for a row
+  // already at 44.1 kHz.
+  {
+    const RateTuningShift oldShift = rateTuningShift(static_cast<double>(oldRate));
+    art.unityKey += oldShift.semitones;
+    art.fineTuneCents -= oldShift.cents;
+  }
   // THE LEVEL THE INSTRUMENT IS KEPT AT, from a CONSTANT rather than the neighbouring bytes: the two bank
   // routes lay their samples out differently, so a level measured from `articulationSampleBytes` differs
   // between them (measured: the cartridge/snapshot parity check for the song that plays program 7 failed by
@@ -552,7 +570,7 @@ bool replaceStreamedRowWithReferenceLoop(AkaoBank& bank, std::size_t articulatio
                                                  static_cast<std::uint32_t>(kPsxBlockBytes);
   art.spuStart = newStart;
   art.spuLoop = newLoop;
-  art.storedRateHz = 44100;  // the reference recording is native 44.1 kHz
+  art.storedRateHz = 44100;  // the reference recording is native 44.1 kHz (the fold above is undone first)
   // The row is no longer the captured resident BRR: clear the source-image fields that would otherwise claim
   // bytes this row does not carry.
   art.sourceBrrBytes = 0;

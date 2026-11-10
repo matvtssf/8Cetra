@@ -1,0 +1,121 @@
+# 172 — FF5 Musica Machina: what the cartridge's noise instrument actually does, and the sample the Player now plays
+
+**Status: implemented and measured, 2026-11-11/12.** The user's request, verbatim:
+
+> "I NEED that full sample sound playing in the sequencer. IT IS INTEGRAL to proper music / sound
+> effect playback for certain games... AND IF ALL ELSE FAILS JUST USE NOISE2.WAV."
+
+> "1. No it doesn't, it sounds like garbled tones. IT sounds nothing like noise2.wav 2. Track 4's sample
+> is still wrong"
+
+> (this round) "I am wanting the sample that is akin to noise2.wav. If we cannot do it then we will need
+> to use noise2.wav in the wave folder."
+
+The two defects were `FF5SNES/127 Musica Machina.spc` channel 3 (SRCN 4, the resident noise instrument) and
+channel 4 (SRCN 3, the instrument the UI calls Track 4).
+
+---
+
+## 1. What the live cartridge does (the measurement this round added)
+
+The oracle for this instrument is the **live game**, not a `.spc` playback: the user's windowed Mesen 2 has the
+song playing in Lonka Ruins, so the emulator's own recorded output and S-DSP register file are the cartridge.
+Tools used (all committed): `tools/snes_dsp_capture.py` (`start_recording`/`stop_recording` + 128-byte DSP
+polls) and the scratch probes `scratch/ff5_stream/live_capture.py`, `live_solo.py`, `live_dsp_probe.py`.
+
+1. **The payload is byte-static. Nothing streams here.** 136,446 polls over 1,502 emulated frames (25 s): DIR
+   page `$1B00` constant, voice 2 (SRCN 4) playing the 45-byte / 80-sample resident seed, `PMON $2D = 0`,
+   `NON $3D = 0`, `FLG $6C = 0`, `EON $4D = 0xFF` — not one write to any of them, and one distinct payload
+   state. This confirms the earlier 104,191-poll live run. The user's "streaming noise" is **not** an ARAM
+   stream in this song; the perceived long sound is the 1 ms seed re-read under the driver's pitch sequence,
+   which includes a **63-semitone chromatic descent (keys 84 → 21) over ~5.2 s** — the audible sweep.
+2. **spcplay is NOT a neutral spectral oracle.** The previous round compared our renders against `spcplay`
+   WAVs and concluded channel 3 "matched" at flatness 0.697 vs 0.752. Measured now, spcplay's whole mix is
+   heavily low-passed relative to the cartridge: octave-band energy 20-100/100-300/300-900/900-2700/2700-8100/
+   8100+ Hz of the SAME 12.5 s of the song:
+
+   | source | 20-100 | 100-300 | 300-900 | 900-2.7k | 2.7k-8.1k | 8.1k+ |
+   |---|---|---|---|---|---|---|
+   | live Mesen mix (48 kHz, `start_recording`) | 15.0 % | 38.3 % | 29.7 % | 12.6 % | 4.2 % | 0.4 % |
+   | spcplay mix (32 kHz) | 19.0 % | 55.9 % | 18.8 % | 5.9 % | 0.3 % | 0.0 % |
+   | our render, before this round | 19.9 % | 49.2 % | 24.5 % | 5.9 % | 0.5 % | 0.0 % |
+
+   So a spcplay-relative flatness match was measuring our output against a low-passed copy of the truth. From
+   here on, **the live Mesen recording is the oracle for audibility questions**, and `spcplay -s N` stays useful
+   only for register/pitch-sequence comparisons (its f0 trajectory is exact).
+
+## 2. Why the seed cannot be made faithful on the PSX target
+
+`core/src/play/loop_alignment.cpp` explains why FF5's resident noise row is stored at 56,000 Hz: `planExactLoop`
+moves the storage rate so the game's recorded loop lands on the PSX's 28-sample block grid, and the only rate
+below 60 kHz that does it for the 48/80 geometry is 56,000. Measured through the real encoder with the new
+probe `snes_spc_route_audit geom ff5 <spc> <slot>` (it decodes the cartridge's BRR with `decodeBrr`, resamples
+to each candidate rate, encodes with `encodeSpuAdpcm`, decodes and correlates):
+
+| storage geometry | blocks | peak | median adjacent step | loop-region error / signal RMS | correlation |
+|---|---|---|---|---|---|
+| 56,000 Hz (the shipped choice) | 5 | 28,672 (clipped; seed peaks 32,386) | 12,288 | **7.2 %** | 0.9974 |
+| 112,000 Hz (divisor 8, needs the 24-60 kHz band widened) | 10 | 32,767 | 7,127 | 3.2 % | 0.9995 |
+| 224,000 Hz | 20 | 32,767 | 3,417 | 1.4 % | 0.9999 |
+| 32,000 Hz route A with 8 body copies | 12 | 28,672 | 36,864 | 2.2 % | 0.9987 |
+
+The correlation is high because the loud low-frequency swing dominates it; the 4-bit step size is the audible
+part, and at the shipped 56 kHz the seed's positive peaks clip and the error is a gritty high band the
+cartridge does not have. **This is the "garbled tones" mechanism** — the seed itself is a near-Nyquist
+waveform that the PSX's 4-bit ADPCM cannot carry at the rate the loop grid forces.
+
+The previous round's second mechanism was worse: the bank attached a 64-frame animation that wrote 1 ms cuts
+of `wave/noise2.wav` into that 1 ms loop at 60.0988 Hz. The cartridge streams nothing in this song, so that
+animation could only ever corrupt the row (measured: our channel-3 energy above 900 Hz falls from 74.4 % with
+the seed to 18.9 % with the animation, and the 900 Hz texture is the animation's own loop rate).
+
+## 3. What changed
+
+1. **`core/src/play/snes_auto_bank.cpp`, the slot bank's noise attach:** for the FF5/SD2 route (any snapshot
+   that is not the V4/CT probe), the payload-joined resident noise row is replaced by the user's own
+   `wave/noise2.wav` as **ONE long looping sample** — `replaceStreamedRowWithReferenceLoop`: 1,484 PSX-ADPCM
+   blocks = 23,744 bytes appended past the existing rows, loop at sample 0, loop length 41,552 samples =
+   0.942 s at 44.1 kHz. The row's `sourceBrr*` fields are cleared (the row no longer carries the seed), and the
+   per-frame animation is removed for it. This is the user's named fallback, and the same trade the CT noise
+   path already takes. The seed's own bytes stay in the bank for a SNES export, whose unmodified driver owns
+   that side of the trade. CT/RD keep their own SRCN-7 path unchanged.
+2. **`core/src/play/streamed_sample_animation.cpp`, `replaceStreamedRowWithReferenceLoop`:** the row's
+   `unityKey`/`fineTuneCents` carry the stored-rate fold the transcoder applied, and the Player's pitch law
+   reads only those (`AkaoBank::pitchFor`; `storedRateHz` enters the register ceiling, not the pitch). Setting
+   `storedRateHz = 44100` without undoing the fold left the row **+413.58 cents sharp** (4.13 semitones =
+   12·log2(56000/44100)). Fixed: `unityKey += shift.semitones`, `fineTuneCents -= shift.cents`; a row already
+   at 44.1 kHz is unchanged. Measured on the built bank: FF5 slot 4 row went from `unity 65 / fine +14` to
+   `unity 69 / fine 0` (correct for 44.1 kHz, base key 69). This affects the CT SRCN-7 path too, which had the
+   same latent detune.
+3. `core/src/play/loop_alignment.cpp`: the long comment that proposed 112 kHz oversampling as the fix now
+   records that the shipped answer is the reference loop, and that 112 kHz needs the caller's band widened
+   (the `geom` numbers above are the evidence either way).
+4. Probe extensions in `tests/snes_spc_route_audit.cpp`: `dump ff5 <spc> <track>` (every decoded V3 event and
+   every converted event of one track, plus the bank's rows and streamed attaches), `geom ff5 <spc> <slot>`
+   (the storage-geometry table above), and `AKSEQ_NO_STREAM=1` (render the bank without its per-frame
+   animations) — the three measurements the previous round lacked.
+
+### Verified on the built tree (2026-11-12)
+
+* bank: `18 rows, 0 streamed samples, 62,240 sample bytes` (was `18 rows, 1 streamed, 38,496`); slot-4 row
+  `srcBytes 0`, `spu 46688/46688` (loop at start), `rate 44100 unity 69 fine +0`;
+* renders (20 s, 44.1 kHz, `snes_spc_route_audit wav ff5`): channel 3 and channel 4 solos plus the full mix in
+  `scratch/ff5_stream/for_user/`; the ROM-route render carries the same row (graft: `FIX rom-route ch3
+  cen 138` vs `spc-route ch3 cen 133`);
+* **channel 4 (the Track 4 defect) now matches the cartridge**: aligned per-0.5 s spectral correlation to
+  `spcplay -s 4` is 0.85-0.90 across the whole 20 s (0.60 mean against the low-passed reference, and every
+  window after 5.9 s is ≥ 0.73); band profile 21.9/48.6/28.3/1.3 % against the oracle's 19.8/56.1/23.6/0.5 %.
+  The cause was the `06af628c` tick-0 `$EA` prologue fix (the track's first `$EA` is at tick 384, program 3, and
+  the stale `srcnDp` had selected another sample);
+* `ctest --test-dir build-ui`: 9/9 affected suites green (streamed_samples, ct_snes, snes_auto_bank, ff5_bank,
+  spc_slot_bank_completeness, ff6_spc_slot_envelopes, snes_library_scope, gate_snes_spc_route_audit,
+  ff5_decode) and the full 238-test suite green (log: `scratch/ff5_stream/ctest_full.log`).
+
+## 4. The open question, stated honestly
+
+The cartridge's channel 3 **is** the 1 ms seed with the chromatic descent; `wave/noise2.wav` is not a longer
+sample from this song. The user has been offered both sounds (the WAVs above) and asked which one the sequencer
+should play. What ships is the sound they named as the fallback: the reference recording as one long loop. If
+they prefer the cartridge's own seed with no animation, the alternative render is
+`scratch/ff5_stream/for_user/musica_ch3_CARTRIDGE_SEED_alt.wav`, but that one still pays the 7.2 % PSX
+quantisation error documented in section 2 and cannot sound exactly like the cartridge on this target.
