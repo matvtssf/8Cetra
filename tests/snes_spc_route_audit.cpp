@@ -324,6 +324,9 @@ int wavMode(const std::string& game, const fs::path& spcPath, int track, const f
           pass == 0 ? std::span<const std::uint8_t>(rom) : std::span<const std::uint8_t>();
       std::string bankDetail;
       auto bank = akseq::play::akaoSnesBankForImport("ff5", romSpan, image, title.c_str(), &bankDetail);
+      if (pass == 0 && bank != nullptr) {
+        std::printf("rom pass: streamed samples carried %zu\n", bank->streamedSamples.size());
+      }
       if (pass == 0) {
         std::string sd;
         auto sb = akseq::play::buildSnesSpcSlotBankForImport(image, &sd);
@@ -469,6 +472,11 @@ int inspectMode(const std::string& game, const fs::path& spcPath) {
     std::printf("  ff5 track %d: endTick %d loopTick %d loopAddress %04X loopsForever %d\n", tr.index,
                 tr.endTick, tr.loopTick, tr.loopAddress, tr.loopsForever ? 1 : 0);
     for (const auto& e : tr.events) {
+      if (e.opcode == 0xD7)
+        std::printf("  $D7 VibratoOn track %d tick %d delay %u rate %u depth %u\n", tr.index, e.tick,
+                    e.raw[0], e.raw[1], e.raw[2]);
+    }
+    for (const auto& e : tr.events) {
       if (e.opcode == 0xF0 || e.opcode == 0xF1) {
         std::printf("    %s @%04X tick %d operand %02X\n", e.opcode == 0xF0 ? "$F0" : "$F1", e.address,
                     e.tick, e.raw[0]);
@@ -589,7 +597,30 @@ int echoMode(const fs::path& spcPath) {
   return 0;
 }
 
+// `bank5 <spc>`: what the FF5 slot bank built for this snapshot -- rows, streamed samples, the detail line.
+int bank5Mode(const fs::path& spcPath) {
+  const auto bytes = readAll(spcPath);
+  std::string detail;
+  auto bank = akseq::play::buildSnesSpcSlotBankForImport(bytes, &detail);
+  if (bank == nullptr) {
+    std::printf("slot bank refused: %s\n", detail.c_str());
+    return 21;
+  }
+  std::printf("rows %zu, streamed samples %zu\n", bank->articulations.size(),
+              bank->streamedSamples.size());
+  for (const auto& s : bank->streamedSamples) {
+    std::printf("  streamed: frames %zu updateHz %.3f start %u\n", s.frames.size(), s.updateHz,
+                s.startAddress);
+  }
+  std::printf("detail tail: %s\n",
+              detail.size() > 500 ? detail.substr(detail.size() - 500).c_str() : detail.c_str());
+  return 0;
+}
+
 int main(int argc, char** argv) {
+  if (argc >= 3 && std::string(argv[1]) == "bank5") {
+    return bank5Mode(argv[2]);
+  }
   if (argc >= 3 && std::string(argv[1]) == "echo") {
     return echoMode(argv[2]);
   }

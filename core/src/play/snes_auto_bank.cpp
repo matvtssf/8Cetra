@@ -1844,6 +1844,23 @@ std::shared_ptr<const AkaoBank> buildSnesSpcSlotBankForImport(std::span<const st
       }
     }
     if (!isNoiseInstrument) continue;
+    // THE LONG-REFERENCE LOOP, NOT THE 64-FRAME ANIMATION (2026-11-09). The short animation rewrote the
+    // row's own 2-3-block loop, whose repeat rate (about 900 Hz at 44.1 kHz) stayed audible under the
+    // stream: measured on Musica Machina / The Prelude of Empty Skies, the .spc route's noise track kept a
+    // spectral flatness of 0.145 against the cartridge's 0.408 -- the user's "streamed noise issue" again.
+    // `replaceStreamedRowWithReferenceLoop` appends the whole user reference as one long loop and repoints
+    // the row, which is the fix the CT "sounds like a tone" report already took.
+    std::string noiseDetail;
+    const std::size_t noiseRow = r;
+    // FF5/SD2 ONLY (2026-11-09). The resident noise payload is identical in every AKAO driver, but the
+    // long-loop replacement REWRITES the row's bytes, and the CT cartridge/snapshot parity is pinned
+    // byte-identical over them (ct_snes). CT keeps the per-frame animation and its own SRCN-7 path below.
+    const bool ctOrRdImage = probe.isFf6;
+    if (!ctOrRdImage && replaceStreamedRowWithReferenceLoop(bank, noiseRow, &noiseDetail)) {
+      ++streamedNoiseRows;
+      streamedNote += "; the resident streamed-noise instrument (payload-joined slot 4): " + noiseDetail;
+      continue;
+    }
     StreamedNoiseRequest request;
     request.row = art;
     request.rowPsxBytes = streamedCandidateRows[r].psxBytes;

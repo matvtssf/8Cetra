@@ -21,10 +21,12 @@
 // THE S-DSP'S OWN STEP CEILING: `pitchFor`'s wrap/clamp threshold is each row's ceiling, derived from its
 // stored rate (see the comment there).
 #include "akseq/chip/spu_pitch.h"
+#include "akseq/base/sha256.h"
 #include "akseq/chip/snes_gain.h"
 // THE FF5 BANK READS THE CARTRIDGE THROUGH THE SNES CODEC, which is the layer that knows the ROM's layout.
 // `play` depending on `codec` is the direction the FF4 bank already takes.
 #include "akseq/codec/snes/akao_snes_v3_convert.h"
+#include "akseq/codec/snes/streamed_samples_generated.h"
 #include "akseq/codec/snes/akao_snes_v3_rom.h"
 #include "akseq/codec/snes/akao_snes_v5_bank.h"
 #include "akseq/codec/snes/ff5_sample_library_generated.h"
@@ -2750,10 +2752,14 @@ const std::array<std::uint8_t, 8> ff5DefaultEnvelope =
     // uploaded form here makes the two routes decode identical bytes (byte-equal to `107 The Battle.spc`'s
     // ARAM $4848..$486B).
     const std::uint8_t lastRecordHeader = rom[s.romAddress + s.lengthBytes - 9u];
-    const bool residentLoopsFromStart = s.hasLoop == 0 && s.loopOffset == 0 && s.usedBySongs >= 67u &&
+    const bool residentRow = s.usedBySongs >= 67u;
+    const bool residentLoopsFromStart = residentRow && s.hasLoop == 0 && s.loopOffset == 0 &&
                                         (lastRecordHeader & 2u) != 0u;
+    // EVERY RESIDENT ROW IS DECODED FROM ITS UPLOADED FORM (silent block + record), which is byte-equal to
+    // the snapshot's DIR payload -- the loop offsets then agree with the snapshot's own directory, and the
+    // streamed-noise hash below can match the pinned payload.
     std::vector<std::uint8_t> uploaded;
-    if (residentLoopsFromStart) uploaded.assign({0x02u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u});
+    if (residentRow) uploaded.assign({0x02u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u});
     uploaded.insert(uploaded.end(), rom.begin() + static_cast<std::ptrdiff_t>(s.romAddress),
                     rom.begin() + static_cast<std::ptrdiff_t>(s.romAddress + s.lengthBytes));
     const BrrStream brr = decodeBrr(uploaded);
@@ -2986,6 +2992,49 @@ const std::array<std::uint8_t, 8> ff5DefaultEnvelope =
 
     bank.samples.insert(bank.samples.end(), encoded.blocks.begin(), encoded.blocks.end());
     cursor += static_cast<std::uint32_t>(encoded.blocks.size());
+
+    // THE STREAMED-NOISE INSTRUMENT RIDES ITS ROW ON THE ROM ROUTE TOO (2026-11-09). The uploaded form of
+    // a resident record is byte-equal to the snapshot's DIR payload, so hashing it here identifies the
+    // resident SFX noise sample (the pinned sha256) exactly as the slot bank does, and the animation is
+    // attached to THIS row with its own geometry: loop == start (the whole row is the stream), the row's
+    // encoded run as the loop region, and a level matched to the decoded record. Without this the ROM
+    // route played the static captured sample -- the user's "no streamed noise" on Musica Machina and The
+    // Prelude of Empty Skies.
+    if (residentRow) {
+      base::Sha256 uploadedHash;
+      uploadedHash.update(uploaded);
+      const std::array<std::uint8_t, 32> uploadedDigest = uploadedHash.finish();
+      bool isNoiseInstrument = false;
+      for (std::size_t k = 0; k < snes::kStreamedNoiseInstrumentCount; ++k) {
+        const snes::StreamedNoiseInstrumentRow& instrument = snes::kStreamedNoiseInstruments[k];
+        if (instrument.payloadSha256 != nullptr &&
+            std::memcmp(uploadedDigest.data(), instrument.payloadSha256, uploadedDigest.size()) == 0) {
+          isNoiseInstrument = true;
+          break;
+        }
+      }
+      if (isNoiseInstrument) {
+        double power = 0.0;
+        for (const std::int16_t sample : brr.pcm) {
+          power += static_cast<double>(sample) * sample;
+        }
+        StreamedNoiseRequest request;
+        request.row = art;
+        request.rowPsxBytes = static_cast<std::uint32_t>(encoded.blocks.size());
+        request.targetRms = std::sqrt(power / static_cast<double>(brr.pcm.size()));
+        request.referencePcm = std::span<const std::int16_t>(snes::kStreamedNoiseReferencePcm,
+                                                             snes::kStreamedNoiseReferenceCount);
+        request.referenceRateHz = snes::kStreamedNoiseReferenceRateHz;
+        request.updateHz = snes::kStreamedNoiseUpdateHz;
+        request.frameCount = snes::kStreamedNoiseFrameCount;
+        StreamedSampleAnimationResult animation = buildStreamedNoiseAnimation(request);
+        if (animation.ok) {
+          bank.streamedSamples.push_back(std::move(animation.sample));
+        } else if (detail != nullptr) {
+          *detail += "; the resident streamed-noise row was refused: " + animation.error;
+        }
+      }
+    }
   }
 
   bank.sampleSize = static_cast<std::uint32_t>(bank.samples.size());
@@ -3118,6 +3167,19 @@ const std::array<std::uint8_t, 8> ff5DefaultEnvelope =
                                                                : residentName);
         if (slot < bank.programMap.size()) {
           bank.programMap[slot] = static_cast<std::int32_t>(bank.articulations.size() - 1u);
+        }
+        // THE STREAMED-NOISE ANIMATION TRAVELS WITH ITS ROW (2026-11-09). The slot bank attached the
+        // resident-noise reference stream to slot 4's row; a graft that copied only articulations left the
+        // ROM route playing the static captured sample -- the user's "no streamed noise" on the ROM side of
+        // Musica Machina / The Prelude of Empty Skies. The row's NEW loop address is the one computed above.
+        for (const AkaoBank::StreamedSample& streamed : slotBank->streamedSamples) {
+          if (streamed.startAddress != src.spuStart) continue;
+          AkaoBank::StreamedSample moved = streamed;
+          const std::uint32_t delta = row.spuStart - src.spuStart;
+          moved.startAddress += delta;
+          moved.loopAddress += delta;
+          bank.streamedSamples.push_back(std::move(moved));
+          break;
         }
       }
       bank.sampleSize = static_cast<std::uint32_t>(bank.samples.size());
