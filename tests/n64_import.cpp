@@ -1897,7 +1897,8 @@ std::vector<std::string> sm64FullSetReport() {
       "bank: samples: 1 distinct payload(s), 1 looped; 18 source bytes -> 16 encoded bytes",
       "bank: encoder: worst SNR 18.563260 dB; worst tuning residual 14 cents (folded into "
       "fineTuneCents); worst loop residual 0 cents (reported only, not folded into pitch)",
-      "bank: envelopes: 1 row(s) converted by measured time (1 hang-sustain, 1 saturated)",
+      "bank: envelopes: 1 row(s) converted by measured time (1 hang-sustain, 1 saturated); worst segment "
+      "decay 4.049x wanted (script 4.1708 s vs chosen 1.0298 s)",
       "bank: tuning: statement of convention \u2014 the source's absolute pitch unity is unit 39; the "
       "model keeps the source's own key, and each row's unity key folds its STORAGE rate against the "
       "Player's 44100 Hz reference (docs/165 \u00a77.1, docs/167 \u00a7167.5.4)",

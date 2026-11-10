@@ -381,6 +381,13 @@ struct N64BankBuild {
   int envelopeRows = 0;
   int envelopeSaturated = 0;        // a requested time slower than any PSX field can express
   int envelopeHeld = 0;             // a terminal hang mapped to a sustain-at-level choice
+  double envelopeWorstRatio = 1.0;  // the worst segment's chosen/wanted time ratio across all rows
+  std::string envelopeWorstSegment = "none";  // which segment missed worst (attack/decay/release)
+  int envelopeSilentSustain = 0;    // scripts whose sustain level is 0 (the 0x800 nibble-floor mapping)
+  int envelopeFadeRamps = 0;        // long fades mapped to decreasing-sustain ramps (the decay field
+                                    // cannot reach; chip/spu_adsr's decreasing sustain carries them)
+  double envelopeWorstWantedSeconds = 0.0;  // the worst segment's script time
+  double envelopeWorstChosenSeconds = 0.0;  // the worst segment's chosen field time
   int decayIndexRows = 0;           // Zelda64: use rows whose release came from adsrDecayIndex
   std::vector<int> decayIndexesSeen;  // Zelda64: the distinct indices, ascending (report lines)
   bool fitsAram = true;

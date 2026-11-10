@@ -1065,6 +1065,14 @@ struct EnvelopeChoice {
   double measuredAttackSeconds = 0.0;
   double measuredDecaySeconds = 0.0;
   double measuredReleaseSeconds = 0.0;
+  // THE AUDIT's per-segment fact (2026-11-10): which segment missed the >2x saturation bar and by how
+  // much, so "9 saturated" names a measurable fit failure instead of a count without a cause.
+  double worstRatio = 1.0;
+  const char* worstSegment = "none";
+  double worstWantedSeconds = 0.0;  // the script's own measured time for that segment
+  double worstChosenSeconds = 0.0;  // what the chosen field delivers
+  bool silentSustain = false;  // the script's sustain level is 0: the model holds the 0x800 nibble floor
+  bool faded = false;          // the long fade mapped to a decreasing-sustain ramp
 };
 
 [[nodiscard]] EnvelopeChoice choosePsxEnvelope(const Sm64EnvelopeTimes& times) {
@@ -1076,6 +1084,7 @@ struct EnvelopeChoice {
   const int sustainNibble = std::clamp(
       static_cast<int>(std::lround(times.sustainLevel01 * 16.0)) - 1, 0, 15);
   choice.fields[2] = static_cast<std::uint8_t>(sustainNibble);
+  choice.silentSustain = times.sustainLevel01 <= 0.0;
   choice.fields[3] = 0x7F;  // sustain rate: never ticks (hold)
   choice.fields[5] = 0;     // attack mode: linear (SM64's ramps are linear)
   choice.fields[6] = 0;     // sustain mode: increasing, linear (irrelevant while the rate holds)
@@ -1089,40 +1098,116 @@ struct EnvelopeChoice {
   const double wantedAttack = std::max(times.attackSeconds, 1e-4);
   const int attackRate = nearestByRatio(attackCandidates, wantedAttack);
   choice.fields[0] = static_cast<std::uint8_t>(attackRate);
-  choice.saturated = choice.saturated ||
-                     std::fabs(std::log(attackCandidates[static_cast<std::size_t>(attackRate)] / wantedAttack)) >
-                         0.69;  // ~2x
+  const double attackError = std::fabs(std::log(attackCandidates[static_cast<std::size_t>(attackRate)] / wantedAttack));
+  choice.saturated = choice.saturated || attackError > 0.69;  // ~2x
+  if (attackError > std::log(choice.worstRatio)) {
+    choice.worstRatio = std::exp(attackError);
+    choice.worstSegment = "attack";
+    choice.worstWantedSeconds = wantedAttack;
+    choice.worstChosenSeconds = attackCandidates[static_cast<std::size_t>(attackRate)];
+  }
   // ---- decay: 16 shift fields; decay from the first record's level to the sustain level -----------
+  // A script that decays TO SILENCE (sustain level 0) has no all-zero candidate table to fit: the level
+  // 1.0 stand-in keeps the candidate ladder real so the DECAY TIME is still fitted (the auditable defect
+  // this fixes: nearestByRatio over all-zero candidates returned the fastest shift with an infinite
+  // error, snapping a long decay to near-instant). The sustain nibble cannot express silence either - the
+  // model holds the 0x800 floor - and the report names that mapping.
+  const double decayToLevel = times.sustainLevel01 > 0.0 ? times.sustainLevel01 * static_cast<double>(kEnvelopeMax)
+                                                         : 1.0;
   const int decayShift = [&] {
     std::vector<double> candidates(16);
     for (int shift = 0; shift < 16; ++shift) {
-      candidates[static_cast<std::size_t>(shift)] = psxExponentialDecreaseSeconds(
-          shift, static_cast<double>(kEnvelopeMax), times.sustainLevel01 * kEnvelopeMax);
+      candidates[static_cast<std::size_t>(shift)] =
+          psxExponentialDecreaseSeconds(shift, static_cast<double>(kEnvelopeMax), decayToLevel);
     }
     if (times.decaySeconds <= 0.0) {
       // A hold: choose the slowest decay (the model skips it entirely at nibble 0xF anyway).
       return 15;
     }
     const int best = nearestByRatio(candidates, times.decaySeconds);
-    choice.saturated = choice.saturated ||
-                       std::fabs(std::log(candidates[static_cast<std::size_t>(best)] / times.decaySeconds)) > 0.69;
+    const double decayError = std::fabs(std::log(candidates[static_cast<std::size_t>(best)] / times.decaySeconds));
+    choice.saturated = choice.saturated || decayError > 0.69;
+    if (decayError > std::log(choice.worstRatio)) {
+      choice.worstRatio = std::exp(decayError);
+      choice.worstSegment = "decay";
+      choice.worstWantedSeconds = times.decaySeconds;
+      choice.worstChosenSeconds = candidates[static_cast<std::size_t>(best)];
+    }
     return best;
   }();
   choice.fields[1] = static_cast<std::uint8_t>(decayShift);
+  // ---- THE LONG FADE (the 2026-11-10 audit's envelope fix) ---------------------------------------
+  // When the script's decay-to-sustain time exceeds the slowest DECAY field by more than the saturation
+  // bar, the decay field cannot carry it - but the chip's SUSTAIN segment is a full ramp with its own
+  // 5-bit shift and a decreasing mode (chip/spu_adsr.cpp Ramp: decrement 8..5 per 2^(shift-11) samples),
+  // so the fade maps THERE: the decay field hands over at the peak level (a no-op drop), and a decreasing
+  // linear sustain ramps from the peak toward silence over the script's own seconds. A note that ends
+  // mid-fade releases from wherever the ramp is - which is what the engine's own point ladder shows too.
+  const double slowestDecay =
+      psxExponentialDecreaseSeconds(15, static_cast<double>(kEnvelopeMax), decayToLevel);
+  // Near-silence sustains only: a decreasing SPU sustain always ramps to zero, so a script that fades to a
+  // HALF-level hold (the SM64 fixture's 0.5) maps better as the held-decay approximation than as a ramp
+  // past its hold level. The audit's Lon Lon rows fade to 0 - those are the ramps.
+  if (times.decaySeconds > slowestDecay * 2.0 && times.sustainLevel01 > 0.0 &&
+      times.sustainLevel01 <= 0.25) {
+    std::vector<double> sustainCandidates(128);
+    for (int rate = 0; rate < 128; ++rate) {
+      if (rate == 127) {
+        sustainCandidates[static_cast<std::size_t>(rate)] = std::numeric_limits<double>::infinity();
+        continue;  // the all-bits-set rate never updates (U-4)
+      }
+      const int shift = rate >> 2;
+      const int decrement = 8 - (rate & 0x03);
+      double seconds = 0.0;
+      if (shift < 11) {
+        const double scaledStep =
+            static_cast<double>(decrement) * static_cast<double>(1u << (11 - shift));
+        seconds = (static_cast<double>(kEnvelopeMax) / scaledStep) / 44100.0;
+      } else {
+        const double cycles = static_cast<double>(1ull << (shift - 11));
+        seconds = (static_cast<double>(kEnvelopeMax) / static_cast<double>(decrement)) * cycles / 44100.0;
+      }
+      sustainCandidates[static_cast<std::size_t>(rate)] = seconds;
+    }
+    const int sustainRate = nearestByRatio(sustainCandidates, times.decaySeconds);
+    choice.fields[2] = 15;  // the fade starts from the peak level
+    choice.fields[1] = 15;  // the decay lands at the peak level: a no-op hand-over
+    choice.fields[3] = static_cast<std::uint8_t>(sustainRate);
+    choice.fields[6] = 2;   // sustain mode: decreasing, linear
+    const double fadeError =
+        std::fabs(std::log(sustainCandidates[static_cast<std::size_t>(sustainRate)] / times.decaySeconds));
+    choice.worstRatio = std::exp(fadeError);
+    choice.worstSegment = "decay-sustain-fade";
+    choice.worstWantedSeconds = times.decaySeconds;
+    choice.worstChosenSeconds = sustainCandidates[static_cast<std::size_t>(sustainRate)];
+    choice.faded = true;
+    // The fade path RE-EXPRESSES the decay time the decay field could not carry: the decay segment's own
+    // saturation verdict is superseded by the ramp's fit.
+    choice.saturated = fadeError > 0.69;
+  }
   // ---- release: 32 shift fields ----------------------------------------------------------------
   const int releaseShift = [&] {
     std::vector<double> candidates(32);
+    const double releaseFrom = std::max(times.sustainLevel01 * static_cast<double>(kEnvelopeMax), 1.0);
     for (int shift = 0; shift < 32; ++shift) {
-      candidates[static_cast<std::size_t>(shift)] = psxLinearDecreaseSeconds(
-          shift, times.sustainLevel01 * kEnvelopeMax, 1.0);
+      candidates[static_cast<std::size_t>(shift)] = psxLinearDecreaseSeconds(shift, releaseFrom, 1.0);
     }
     if (times.releaseHolds) {
       choice.saturated = true;
+      choice.worstRatio = std::max(choice.worstRatio, std::numeric_limits<double>::infinity());
+      choice.worstSegment = "release-hold";
       return 31;  // the release that never ticks
     }
     const int best = nearestByRatio(candidates, times.releaseSeconds);
-    choice.saturated = choice.saturated ||
-                       std::fabs(std::log(candidates[static_cast<std::size_t>(best)] / times.releaseSeconds)) > 0.69;
+    const double releaseError =
+        std::fabs(std::log(candidates[static_cast<std::size_t>(best)] / times.releaseSeconds));
+    choice.saturated = choice.saturated || releaseError > 0.69;
+    if (releaseError > std::log(choice.worstRatio)) {
+      choice.worstRatio = std::exp(releaseError);
+      choice.worstSegment = "release";
+      choice.worstWantedSeconds = times.releaseSeconds;
+      choice.worstChosenSeconds = candidates[static_cast<std::size_t>(best)];
+    }
     return best;
   }();
   choice.fields[4] = static_cast<std::uint8_t>(releaseShift);
@@ -2080,6 +2165,12 @@ Result<N64BankBuild> buildN64Bank(const SoundfontSet& soundfonts, std::span<cons
   int sampleKinds[5] = {0, 0, 0, 0, 0};
   int saturated = 0;
   int held = 0;
+  double worstEnvelopeRatio = 1.0;
+  const char* worstEnvelopeSegment = "none";
+  double worstWanted = 0.0;
+  double worstChosen = 0.0;
+  int silentSustain = 0;
+  int faded = 0;
   double worstSnr = 1e9;
   int worstFineTuneCents = 0;
   int worstLoopResidualCents = 0;
@@ -2095,6 +2186,14 @@ Result<N64BankBuild> buildN64Bank(const SoundfontSet& soundfonts, std::span<cons
   for (const ArtRow& row : articulationRows) {
     if (row.envelope.saturated) ++saturated;
     if (row.envelope.held) ++held;
+    if (row.envelope.worstRatio > worstEnvelopeRatio) {
+      worstEnvelopeRatio = row.envelope.worstRatio;
+      worstEnvelopeSegment = row.envelope.worstSegment;
+      worstWanted = row.envelope.worstWantedSeconds;
+      worstChosen = row.envelope.worstChosenSeconds;
+    }
+    if (row.envelope.silentSustain) ++silentSustain;
+    if (row.envelope.faded) ++faded;
     worstLoopResidualCents = std::max(worstLoopResidualCents, std::abs(row.loopResidualCents));
   }
   for (const auto& [key, slot] : slots) {
@@ -2119,6 +2218,12 @@ Result<N64BankBuild> buildN64Bank(const SoundfontSet& soundfonts, std::span<cons
   build.envelopeRows = static_cast<int>(articulationRows.size());
   build.envelopeSaturated = saturated;
   build.envelopeHeld = held;
+  build.envelopeWorstRatio = worstEnvelopeRatio;
+  build.envelopeWorstSegment = worstEnvelopeSegment;
+  build.envelopeSilentSustain = silentSustain;
+  build.envelopeFadeRamps = faded;
+  build.envelopeWorstWantedSeconds = worstWanted;
+  build.envelopeWorstChosenSeconds = worstChosen;
   build.bank.articulationNames.clear();
   build.rows.clear();
   for (const ArtRow& row : articulationRows) {
@@ -2171,9 +2276,29 @@ Result<N64BankBuild> buildN64Bank(const SoundfontSet& soundfonts, std::span<cons
       "; worst tuning residual " + std::to_string(worstFineTuneCents) +
       " cents (folded into fineTuneCents); worst loop residual " +
       std::to_string(worstLoopResidualCents) + " cents (reported only, not folded into pitch)");
-  build.diagnostics.push_back("envelopes: " + std::to_string(build.envelopeRows) +
-                              " row(s) converted by measured time (" + std::to_string(build.envelopeHeld) +
-                              " hang-sustain, " + std::to_string(build.envelopeSaturated) + " saturated)");
+  {
+    std::string line = "envelopes: " + std::to_string(build.envelopeRows) +
+                       " row(s) converted by measured time (" + std::to_string(build.envelopeHeld) +
+                       " hang-sustain, " + std::to_string(build.envelopeSaturated) + " saturated)";
+    if (build.envelopeSaturated > 0) {
+      line += build.envelopeWorstSegment == "release-hold"
+                  ? "; worst segment release-hold (the script never releases)"
+                  : "; worst segment " + build.envelopeWorstSegment + " " +
+                        std::to_string(build.envelopeWorstRatio).substr(0, 5) + "x wanted (script " +
+                        std::to_string(build.envelopeWorstWantedSeconds).substr(0, 6) + " s vs chosen " +
+                        std::to_string(build.envelopeWorstChosenSeconds).substr(0, 6) + " s)";
+    }
+    if (build.envelopeFadeRamps > 0) {
+      line += "; " + std::to_string(build.envelopeFadeRamps) +
+              " long fade(s) the decay field cannot express mapped to decreasing-sustain ramps";
+    }
+    if (build.envelopeSilentSustain > 0) {
+      line += "; " + std::to_string(build.envelopeSilentSustain) +
+              " script(s) decay to silence: the model holds the 0x800 sustain floor (the PSX sustain "
+              "nibble cannot express silence) until the note's release";
+    }
+    build.diagnostics.push_back(std::move(line));
+  }
   build.diagnostics.push_back(
       "tuning: statement of convention \u2014 the source's absolute pitch unity is unit 39; the model keeps "
       "the source's own key, and each row's unity key folds its STORAGE rate against the Player's 44100 Hz "
@@ -3647,6 +3772,12 @@ Result<N64BankBuild> buildZelda64Bank(const SoundfontSet& set, std::span<const N
   int sampleKinds[5] = {0, 0, 0, 0, 0};
   int saturated = 0;
   int held = 0;
+  double worstEnvelopeRatio = 1.0;
+  const char* worstEnvelopeSegment = "none";
+  double worstWanted = 0.0;
+  double worstChosen = 0.0;
+  int silentSustain = 0;
+  int faded = 0;
   int decayRows = 0;
   std::uint32_t sourceBytesTotal = 0;
   double worstSnr = 1e9;
@@ -3662,6 +3793,14 @@ Result<N64BankBuild> buildZelda64Bank(const SoundfontSet& set, std::span<const N
   for (const ArtRow& row : articulationRows) {
     if (row.envelope.saturated) ++saturated;
     if (row.envelope.held) ++held;
+    if (row.envelope.worstRatio > worstEnvelopeRatio) {
+      worstEnvelopeRatio = row.envelope.worstRatio;
+      worstEnvelopeSegment = row.envelope.worstSegment;
+      worstWanted = row.envelope.worstWantedSeconds;
+      worstChosen = row.envelope.worstChosenSeconds;
+    }
+    if (row.envelope.silentSustain) ++silentSustain;
+    if (row.envelope.faded) ++faded;
     worstLoopResidualCents = std::max(worstLoopResidualCents, std::abs(row.loopResidualCents));
   }
   for (const auto& [index, count] : decayIndexRowCount) {
@@ -3692,6 +3831,12 @@ Result<N64BankBuild> buildZelda64Bank(const SoundfontSet& set, std::span<const N
   build.envelopeRows = static_cast<int>(articulationRows.size());
   build.envelopeSaturated = saturated;
   build.envelopeHeld = held;
+  build.envelopeWorstRatio = worstEnvelopeRatio;
+  build.envelopeWorstSegment = worstEnvelopeSegment;
+  build.envelopeSilentSustain = silentSustain;
+  build.envelopeFadeRamps = faded;
+  build.envelopeWorstWantedSeconds = worstWanted;
+  build.envelopeWorstChosenSeconds = worstChosen;
   build.decayIndexRows = decayRows;
   build.rows.clear();
   for (const ArtRow& row : articulationRows) {
@@ -3748,10 +3893,30 @@ Result<N64BankBuild> buildZelda64Bank(const SoundfontSet& set, std::span<const N
       "; worst tuning residual " + std::to_string(worstFineTuneCents) +
       " cents (folded into fineTuneCents); worst loop residual " +
       std::to_string(worstLoopResidualCents) + " cents (reported only, not folded into pitch)");
-  build.diagnostics.push_back("envelopes: " + std::to_string(build.envelopeRows) +
-                              " row(s) converted by measured time (" + std::to_string(build.envelopeHeld) +
-                              " hang-sustain, " + std::to_string(build.envelopeSaturated) + " saturated); " +
-                              "segment times use the 240 Hz envelope-delay unit derived in n64_bank.cpp");
+  {
+    std::string line = "envelopes: " + std::to_string(build.envelopeRows) +
+                       " row(s) converted by measured time (" + std::to_string(build.envelopeHeld) +
+                       " hang-sustain, " + std::to_string(build.envelopeSaturated) + " saturated)";
+    if (build.envelopeSaturated > 0) {
+      line += build.envelopeWorstSegment == "release-hold"
+                  ? "; worst segment release-hold (the script never releases)"
+                  : "; worst segment " + build.envelopeWorstSegment + " " +
+                        std::to_string(build.envelopeWorstRatio).substr(0, 5) + "x wanted (script " +
+                        std::to_string(build.envelopeWorstWantedSeconds).substr(0, 6) + " s vs chosen " +
+                        std::to_string(build.envelopeWorstChosenSeconds).substr(0, 6) + " s)";
+    }
+    if (build.envelopeFadeRamps > 0) {
+      line += "; " + std::to_string(build.envelopeFadeRamps) +
+              " long fade(s) the decay field cannot express mapped to decreasing-sustain ramps";
+    }
+    if (build.envelopeSilentSustain > 0) {
+      line += "; " + std::to_string(build.envelopeSilentSustain) +
+              " script(s) decay to silence: the model holds the 0x800 sustain floor (the PSX sustain "
+              "nibble cannot express silence) until the note's release";
+    }
+    line += "; segment times use the 240 Hz envelope-delay unit derived in n64_bank.cpp";
+    build.diagnostics.push_back(std::move(line));
+  }
   // The decay-index gap, stated explicitly (docs/167 F13): the table is not in docs/166; this build uses
   // the decomp's own law and says so, per index, rather than inventing a curve.
   build.diagnostics.push_back(

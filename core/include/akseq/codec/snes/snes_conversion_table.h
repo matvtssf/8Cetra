@@ -9,6 +9,19 @@
 // hardcode)." This header is that matrix for the envelope half. The table is data, not a re-derivation:
 // adjusting a fit here changes every driver at once, which is the point.
 //
+// THE N64 FAMILY (docs/173, the 2026-11-10 audit): the Nintendo 64 soundfonts carry no GAIN rates - their
+// envelopes are (delay, level) point ladders at the engine's 240 Hz delay unit, and their conversion to the
+// PSX ADSR is a TIME fit owned by core/src/codec/n64/n64_bank.cpp (choosePsxEnvelope) over the physical-
+// seconds law in akseq/play/psx_envelope_law.h, measured per segment in the bank report. The measured
+// mappings this audit added, stated here so the next driver reuses them instead of re-deriving:
+//   * a script that decays TO SILENCE holds the model's 0x800 sustain floor (the PSX sustain nibble
+//     cannot express silence); the decay TIME is still fitted via a level-1.0 candidate stand-in;
+//   * a fade LONGER than the decay field's ~2 s ceiling whose sustain is <= 0.25 maps to a DECREASING
+//     SUSTAIN ramp (chip/spu_adsr's Ramp, decrement 8..5 per 2^(shift-11) samples) fitted over a
+//     128-rate ladder spanning 0.09 s .. 15,222 s;
+//   * a slow fade to a HIGHER hold has no exact PSX home (the SPU cannot ramp-then-stop-at-a-level) and
+//     is reported per build with its measured script-vs-chosen seconds instead of a bare saturated count.
+//
 // =============================================================================================
 // WHAT THIS HEADER IS THE ONE SOURCE OF
 // =============================================================================================

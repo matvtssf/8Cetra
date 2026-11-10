@@ -750,15 +750,21 @@ void runN64ReverbSection() {
 // The N64 reverb does NOT move these pins: this gate renders with the default PSX preset unit
 // (PlayerOptions::useN64Reverb false), which is the byte-identical pre-reverb behaviour, and the reverb
 // wiring has its own fixture-free section [6].
-constexpr std::uint64_t kUsRomSequence1Checksum = 0x335CF57CCCDDB20Eull;  // blob 1, 2.0 s @ 44100
-constexpr std::uint64_t kUsRomSequence2Checksum = 0x905A144F1B664BE1ull;  // blob 2, 2.0 s @ 44100
+// Re-pinned 2026-11-10 (the 3:20AM audit, docs/173): the envelope fixes are audible by design - a
+// silence-decay script's decay TIME is now fitted (the all-zero candidate table used to return the
+// fastest shift), and near-silence long fades map to decreasing-sustain ramps - so the songs whose
+// banks carry those envelopes render different PCM. SM64 seq 1: 0x335CF57CCCDDB20E -> below; seq 2:
+// 0x905A144F1B664BE1 -> below.
+constexpr std::uint64_t kUsRomSequence1Checksum = 0x5761BA8A26B9C475ull;  // blob 1, 2.0 s @ 44100
+constexpr std::uint64_t kUsRomSequence2Checksum = 0xF584ED602D33C01Aull;  // blob 2, 2.0 s @ 44100
 
 // The OoT extracted census set's first MUSIC member (blob 3; blobs 0..2 are the `.prg` engine programs).
 // Pinned only when the Zelda64 bank BUILDS in this build; 0 means the bank still degrades there and the
 // section pins the named degraded reason instead. Re-pinned 2026-11-10 (Lead) after the 0xA1 bake: the
 // Zelda64 transcode resolves 17 articulations / 17 samples (440,752 PSX bytes), render peak 7043
 // (-13.35 dBFS), RMS -26.51 dBFS, 96 notes triggered.
-constexpr std::uint64_t kOotMusicChecksum = 0xD307BD56AF9B8A15ull;  // blob 3 'seq_3.aseq', 2.0 s @ 44100
+constexpr std::uint64_t kOotMusicChecksum = 0x6D99213A0ACB3735ull;  // blob 3 'seq_3.aseq', 2.0 s @ 44100
+// (was 0xD307BD56AF9B8A15 pre docs/173's envelope fixes; moved for the same reason as the SM64 pins)
 
 struct SongRender {
   RenderStats stats;
@@ -917,14 +923,20 @@ int runRealSm64Section(const std::string& root) {
     char expected[64] = {};
     std::snprintf(expected, sizeof(expected), "0x%016llX",
                   static_cast<unsigned long long>(kUsRomSequence1Checksum));
+    char actual[64] = {};
+    std::snprintf(actual, sizeof(actual), "0x%016llX",
+                  static_cast<unsigned long long>(first.stats.checksum));
     check(first.stats.checksum == kUsRomSequence1Checksum,
           "sm64: sequence 1's PCM checksum equals the pinned US-build regression value " +
-              std::string(expected));
+              std::string(expected) + " (got " + actual + ")");
     std::snprintf(expected, sizeof(expected), "0x%016llX",
                   static_cast<unsigned long long>(kUsRomSequence2Checksum));
+    char actual2[64] = {};
+    std::snprintf(actual2, sizeof(actual2), "0x%016llX",
+                  static_cast<unsigned long long>(second.stats.checksum));
     check(second.stats.checksum == kUsRomSequence2Checksum,
           "sm64: sequence 2's PCM checksum equals the pinned US-build regression value " +
-              std::string(expected));
+              std::string(expected) + " (got " + actual2 + ")");
   } else {
     std::printf("  (fixture is not the measured US build: checksums printed, not pinned)\n");
   }
@@ -1053,9 +1065,12 @@ int runOotSection(const std::string& root) {
       char expected[64] = {};
       std::snprintf(expected, sizeof(expected), "0x%016llX",
                     static_cast<unsigned long long>(kOotMusicChecksum));
+      char actual[64] = {};
+      std::snprintf(actual, sizeof(actual), "0x%016llX",
+                    static_cast<unsigned long long>(rendered.checksum));
       check(rendered.checksum == kOotMusicChecksum,
             "oot: the PCM checksum equals the pinned extracted-census regression value " +
-                std::string(expected));
+                std::string(expected) + " (got " + actual + ")");
     } else {
       std::printf("  oot: PIN ME - the Zelda64 bank built for the first time with this gate; pin the "
                   "checksum 0x%016llX above as kOotMusicChecksum and until then this branch checks only "

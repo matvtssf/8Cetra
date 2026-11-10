@@ -1466,8 +1466,14 @@ int main() {
                 "an envelope offset of 0 selects the engine default envelope, not envelopes[0]");
           checkEq(build.envelopeRows, 5, "one envelope conversion per articulation");
           checkEq(build.envelopeHeld, 5, "every OoT row's script terminates in hang (held sustain)");
+          // The audit's mapping split (2026-11-10): a HALF-level hold stays the held-decay approximation
+          // and stays saturated (the decay field still cannot express it), while a fade to near-silence
+          // maps to a decreasing-sustain ramp and is counted as faded, not saturated.
           checkEq(build.envelopeSaturated, 4,
                   "the slow script decays plus the two decay-index-0 (hold) rows are reported saturated");
+          checkEq(build.envelopeFadeRamps, 0,
+                  "the fixture's half-level hold does NOT take the fade-to-silence ramp (that mapping is "
+                  "for sustain <= 0.25 scripts, measured on Lon Lon Ranch's decay-to-zero rows)");
           checkEq(build.decayIndexRows, 3, "three distinct adsrDecayIndex rows are reported");
           check(build.decayIndexesSeen == std::vector<int>({0, 16, 32}),
                 "the reported decay indices are the rows' own (0 SFX/wave, 16 instrument, 32 drum)");
