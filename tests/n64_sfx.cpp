@@ -565,7 +565,7 @@ void testSmallHelpers() {
 //     pinned track/note/gate counts fail and prints both;
 //   * a font SFX decode that never builds the bank fails the pinned articulation count / hasBank;
 //   * a soundref decode that walks the wrong offset (the wrapper trick) fails the pinned script offset, note
-//     key, gate or program of the first row and the "624 of 624 decode" count;
+//     key, gate or program of the first row and the "623 of 624 decode" count;
 //   * a fabricated document for the EngineIoUnenumerable class row fails its named-refusal check;
 //   * a catalogue that invents ids or marks the honest summary row verified fails the row-identity checks.
 
@@ -640,6 +640,10 @@ constexpr std::size_t kEntryStride = kChannelScriptBytes + kLayerScriptBytes;
   }
   return nullptr;
 }
+
+// Forward declaration: the N7c fixture helpers (defined after the real-set sections) are used by the
+// real-SM64 pins too.
+[[nodiscard]] std::vector<int> modelNoteKeys(const N64Import& imported);
 
 [[nodiscard]] bool reportContains(const N64Import& imported, const std::string& needle) {
   for (const std::string& line : imported.stats.diagnostics) {
@@ -1684,11 +1688,366 @@ void realSm64Section(const std::filesystem::path& root, bool* ran) {
                   decodedFirst->sequence.tracks.size(), decodedFirst->stats.notes,
                   decodedFirst->hasBank ? "true" : "false");
       printSfxReport(*decodedFirst);
+      check(decodedFirst->stats.notes == 2,
+            "real sm64: first row decodes to the reference decoder's 2 large-note notes");
+      const std::vector<int> keys = modelNoteKeys(*decodedFirst);
+      check(keys == std::vector<int>({41, 46}), "real sm64: first row keys are 41 and 46 (not 12/24)");
+      check(reportContains(*decodedFirst, "channel prologue context"),
+            "real sm64: first row reports the channel prologue context");
     }
   }
   if (last != nullptr) {
     std::printf("  [M] real sm64 last offered row: %s -> script offset 0x%04x\n", last->id.c_str(),
                 last->scriptOffset);
+  }
+}
+
+
+// ============================================================================================================
+// N7c: THE SM64 DECODE CONTEXT + THE 0xA1 BAKE (docs/165 §12, docs/167 §167.5.3)
+// ============================================================================================================
+//
+// The SM64 soundref entry is a CHANNEL-SCRIPT offset the engine reaches from the channel's DYNCALL LOOP, after
+// the channel PROLOGUE ran `chan_largenoteson`. This fixture is the smallest sequence that shows the defect:
+//   * the channel prologue (offset 0x20) sets large-notes and jumps to its poll loop (0x30);
+//   * the row script (0x40) selects two instruments and starts layer 0 / layer 1, each carrying the reference
+//     decoder's own note line: layer_note1 41, 0x0c, 117 / layer_note1 46, 0x18, 117 (two notes per layer);
+//   * a two-sample `.ctl`/`.tbl` bank (two one-shot VADPCM samples) makes the two instrument uses resolve to
+//     two DISTINCT articulations, so the 0xA1 bake is observable (program 0 for instrument 0, program 1 for
+//     instrument 1).
+// With the context decode the document has 2 notes/layer (keys 41 and 46). With the old direct wrapper the
+// same bytes are read in short-notes mode (4 notes/layer: keys 41,12,46,24) - that variant is built below as
+// the falsifier and its report line names the fallback.
+void appendU8(std::vector<std::uint8_t>& bytes, std::uint8_t value) { bytes.push_back(value); }
+void appendU16(std::vector<std::uint8_t>& bytes, std::uint16_t value) {
+  const std::size_t at = bytes.size();
+  bytes.resize(at + 2);
+  putU16(bytes, at, value);
+}
+void appendU32(std::vector<std::uint8_t>& bytes, std::uint32_t value) {
+  const std::size_t at = bytes.size();
+  bytes.resize(at + 4);
+  putU32(bytes, at, value);
+}
+void appendF32(std::vector<std::uint8_t>& bytes, float value) {
+  const std::size_t at = bytes.size();
+  bytes.resize(at + 4);
+  putF32(bytes, at, value);
+}
+void align16(std::vector<std::uint8_t>& bytes) {
+  while (bytes.size() % 16 != 0) bytes.push_back(0);
+}
+
+// The two-frame one-shot VADPCM payload (2 * 9 bytes, 32 decoded samples): a zero book and arbitrary codes;
+// the transcode only needs it to be a decodable frame stream.
+void appendSm64SfxFrames(std::vector<std::uint8_t>& bytes, std::uint8_t a, std::uint8_t b) {
+  const auto frame = [&bytes](std::uint8_t header, std::uint8_t seed) {
+    appendU8(bytes, header);
+    for (int i = 0; i < 8; ++i) {
+      const std::uint8_t high = static_cast<std::uint8_t>((seed + i * 3) & 0x0F);
+      const std::uint8_t low = static_cast<std::uint8_t>((seed * 5 + i * 7 + 1) & 0x0F);
+      appendU8(bytes, static_cast<std::uint8_t>((high << 4) | low));
+    }
+  };
+  frame(0x00, a);
+  frame(0x10, b);
+}
+
+// The two-sample bank: one ALSeqFile bank record with two instruments (instrument 0 -> sample A, instrument 1
+// -> sample B). Every struct offset is relative to B, the control block after the 16-byte bank header.
+void makeSm64SfxCtlTbl(std::vector<std::uint8_t>& ctl, std::vector<std::uint8_t>& tbl) {
+  std::vector<std::uint8_t> data;
+  appendU32(data, 0);  // B+0: drum pointer-table offset (no drums)
+  const std::size_t inst0Word = data.size();
+  appendU32(data, 0);
+  const std::size_t inst1Word = data.size();
+  appendU32(data, 0);
+  align16(data);
+  const auto writeSample = [&data](std::uint32_t sampleAddr) {
+    appendU32(data, 0);  // unused/loaded word
+    appendU32(data, sampleAddr);
+    const std::size_t loopWord = data.size();
+    appendU32(data, 0);
+    const std::size_t bookWord = data.size();
+    appendU32(data, 0);
+    appendU32(data, 18);  // two 9-byte frames
+    return std::pair<std::size_t, std::size_t>{loopWord, bookWord};
+  };
+  const auto writeBook = [&data]() {
+    appendU32(data, 2);  // order
+    appendU32(data, 1);  // npredictors
+    for (int i = 0; i < 16; ++i) appendU16(data, 0);
+    align16(data);
+    return data.size();
+  };
+  const auto writeOneShotLoop = [&data]() {
+    appendU32(data, 0);   // start
+    appendU32(data, 32);  // end
+    appendU32(data, 0);   // count 0 = one-shot
+    appendU32(data, 0);
+    align16(data);
+    return data.size();
+  };
+  const std::size_t sampleA = data.size();
+  const auto wordsA = writeSample(0);
+  align16(data);
+  const std::size_t bookA = data.size();
+  writeBook();
+  const std::size_t loopA = data.size();
+  writeOneShotLoop();
+  const std::size_t sampleB = data.size();
+  const auto wordsB = writeSample(32);
+  align16(data);
+  const std::size_t bookB = data.size();
+  writeBook();
+  const std::size_t loopB = data.size();
+  writeOneShotLoop();
+  const auto writeInstrument = [&data](std::uint32_t sampleStruct) {
+    appendU8(data, 0);    // loaded
+    appendU8(data, 0);    // normalRangeLo
+    appendU8(data, 127);  // normalRangeHi
+    appendU8(data, 0);    // releaseRate
+    appendU32(data, 0);   // envelope offset 0 = the engine default envelope
+    // low / normal / high TunedSample (sample struct offset + tuning)
+    appendU32(data, 0);
+    appendF32(data, 1.0f);
+    appendU32(data, sampleStruct);
+    appendF32(data, 1.0f);
+    appendU32(data, 0);
+    appendF32(data, 1.0f);
+  };
+  const std::size_t inst0 = data.size();
+  writeInstrument(static_cast<std::uint32_t>(sampleA));
+  const std::size_t inst1 = data.size();
+  writeInstrument(static_cast<std::uint32_t>(sampleB));
+  align16(data);
+  putU32(data, inst0Word, static_cast<std::uint32_t>(inst0));
+  putU32(data, inst1Word, static_cast<std::uint32_t>(inst1));
+  putU32(data, sampleA + 8, static_cast<std::uint32_t>(loopA));
+  putU32(data, sampleA + 12, static_cast<std::uint32_t>(bookA));
+  putU32(data, sampleB + 8, static_cast<std::uint32_t>(loopB));
+  putU32(data, sampleB + 12, static_cast<std::uint32_t>(bookB));
+  (void)wordsA;
+  (void)wordsB;
+  (void)inst0Word;
+
+  ctl.clear();
+  appendU16(ctl, 1);   // .ctl magic
+  appendU16(ctl, 1);   // one bank
+  appendU32(ctl, 16);  // entry offset (align16(4 + 8))
+  appendU32(ctl, 16 + static_cast<std::uint32_t>(data.size()));
+  align16(ctl);
+  appendU32(ctl, 2);  // numInstruments
+  appendU32(ctl, 0);  // numDrums
+  appendU32(ctl, 0);  // shared sample bank flag
+  appendU32(ctl, 0x19960214u);
+  ctl.insert(ctl.end(), data.begin(), data.end());
+
+  tbl.clear();
+  appendU16(tbl, 2);   // .tbl magic
+  appendU16(tbl, 1);   // one bank entry
+  appendU32(tbl, 16);  // entry offset
+  appendU32(tbl, 50);  // entry length: 18 bytes at 0, 18 bytes at 32
+  align16(tbl);
+  appendSm64SfxFrames(tbl, 1, 2);
+  while (tbl.size() < 16 + 32) tbl.push_back(0);
+  appendSm64SfxFrames(tbl, 3, 4);
+}
+
+// The synthetic sequence 0: header -> channel-0 prologue -> row script (two instruments, two layers) -> layer
+// scripts with the reference decoder's two large-note lines each. `redirectablePrologue` is the falsifier
+// switch: false replaces the prologue's `chan_jump` with `chan_end`, so the decode cannot run the row in the
+// prologue context and must fall back (naming it).
+std::vector<std::uint8_t> makeSm64SfxContextSequence(bool redirectablePrologue) {
+  std::vector<std::uint8_t> sequence(0x100, 0);
+  // Sequence header (offset 0): setvol 127; initchannels 0x3ff; startchannel 0 -> prologue 0x20; end.
+  sequence[0] = 0xDB;
+  sequence[1] = 0x7F;
+  sequence[2] = 0xD7;
+  sequence[3] = 0x03;
+  sequence[4] = 0xFF;
+  sequence[5] = 0x90;  // seq_startchannel | channel 0
+  sequence[6] = 0x00;
+  sequence[7] = 0x20;
+  sequence[8] = 0xFF;
+  // Channel prologue at 0x20: largenoteson; then (redirectable) chan_jump to the poll loop at 0x30, else end.
+  sequence[0x20] = 0xC4;  // chan_largenoteson (docs/165 §4.7)
+  if (redirectablePrologue) {
+    sequence[0x21] = 0xFB;  // chan_jump
+    sequence[0x22] = 0x00;
+    sequence[0x23] = 0x30;
+  } else {
+    sequence[0x21] = 0xFF;  // chan_end: no control transfer to redirect
+  }
+  // Poll loop at 0x30 (never executed by the context decode: the prologue jump is patched to the row script).
+  sequence[0x30] = 0xFE;  // chan_delay1
+  sequence[0x31] = 0xFB;  // chan_jump 0x30
+  sequence[0x32] = 0x00;
+  sequence[0x33] = 0x30;
+  // Row script at 0x40: setbank 0; instr 0; layer 0 -> 0x60; instr 1; layer 1 -> 0x70; end.
+  std::size_t at = 0x40;
+  sequence[at++] = 0xC6;  // chan_setbank 0
+  sequence[at++] = 0x00;
+  sequence[at++] = 0x90;  // chan_setlayer 0 -> 0x60
+  sequence[at++] = 0x00;
+  sequence[at++] = 0x60;
+  sequence[at++] = 0x91;  // chan_setlayer 1 -> 0x70
+  sequence[at++] = 0x00;
+  sequence[at++] = 0x70;
+  sequence[at++] = 0xFF;
+  // Layer scripts at 0x60 and 0x70 (the reference decoder's own lines):
+  //   layer_note1 41, 0x0c, 117   -> 0x69 0x0C 0x75   (large-note operands: var delay, velocity)
+  //   layer_note1 46, 0x18, 117   -> 0x6E 0x18 0x75
+  for (const std::size_t layer : {static_cast<std::size_t>(0x60), static_cast<std::size_t>(0x70)}) {
+    const std::uint8_t instrument = layer == 0x60 ? 0 : 1;
+    sequence[layer + 0] = 0xC6;  // layer_setinstr (docs/165 §4.7, layer context)
+    sequence[layer + 1] = instrument;
+    sequence[layer + 2] = 0x69;  // layer_note1 41, 0x0c, 117
+    sequence[layer + 3] = 0x0C;
+    sequence[layer + 4] = 0x75;
+    sequence[layer + 5] = 0x6E;  // layer_note1 46, 0x18, 117
+    sequence[layer + 6] = 0x18;
+    sequence[layer + 7] = 0x75;
+    sequence[layer + 8] = 0xFF;
+  }
+  return sequence;
+}
+
+struct Sm64SfxContextFixture {
+  N64SetImage set;
+  N64SfxRow row;
+};
+
+[[nodiscard]] Sm64SfxContextFixture makeSm64SfxContextFixture(bool redirectablePrologue) {
+  Sm64SfxContextFixture fixture;
+  std::vector<std::uint8_t> ctl;
+  std::vector<std::uint8_t> tbl;
+  makeSm64SfxCtlTbl(ctl, tbl);
+  const std::vector<std::uint8_t> sequence = makeSm64SfxContextSequence(redirectablePrologue);
+  std::vector<N64DescriptorTable> tables(4);
+  tables[0].kind = N64DescriptorKind::Sm64CtlTable;
+  {
+    N64DescriptorEntry entry;
+    entry.romAddr = 0;
+    entry.size = static_cast<std::uint32_t>(ctl.size());
+    tables[0].entries.push_back(entry);
+  }
+  tables[1].kind = N64DescriptorKind::Sm64TblTable;
+  {
+    N64DescriptorEntry entry;
+    entry.romAddr = 0;
+    entry.size = static_cast<std::uint32_t>(tbl.size());
+    tables[1].entries.push_back(entry);
+  }
+  tables[2].kind = N64DescriptorKind::Sm64SequenceTable;
+  {
+    N64DescriptorEntry entry;
+    entry.romAddr = 0;
+    entry.size = static_cast<std::uint32_t>(sequence.size());
+    tables[2].entries.push_back(entry);
+  }
+  tables[3].kind = N64DescriptorKind::Sm64BankSets;
+  // gBankSetsData: a u16 offset table (one sequence) then {u8 count; u8 bankIds[count]} stored reversed.
+  tables[3].aux = {0x00, 0x02, 0x01, 0x00};
+  const auto payload = akseq::codec::n64::serializeAudioTables(tables, MmlAbiId::Sm64);
+  check(payload.ok(), "n7c sm64 sfx: the fixture AudioTables payload serialises");
+  if (!payload.ok()) return fixture;
+  const std::vector<N64SetInput> inputs = {
+      {N64BlobKind::AudioTables, "AudioTables", payload.value},
+      {N64BlobKind::Soundfont, "sound_data.ctl", ctl},
+      {N64BlobKind::SampleBank, "sound_data.tbl", tbl},
+      {N64BlobKind::Sequence, "00_sound_player", sequence},
+  };
+  const auto built = akseq::codec::n64::buildSetImage(inputs, MmlAbiId::Sm64, "synthetic SM64 SFX bank");
+  check(built.ok(), "n7c sm64 sfx: the two-sample bank set image builds");
+  if (!built.ok()) return fixture;
+  fixture.set = built.value;
+  fixture.row.kind = N64SfxKind::EngineScript;
+  fixture.row.sourceKind = N64BlobKind::Sequence;
+  fixture.row.blobIndex = 0;
+  fixture.row.id = "SOUNDREF_0_000";
+  fixture.row.soundrefBlock = 0;
+  fixture.row.soundrefEntry = 0;
+  fixture.row.scriptOffset = 0x40;
+  fixture.row.engineBank = -1;
+  return fixture;
+}
+
+std::vector<int> modelNoteKeys(const N64Import& imported) {
+  std::vector<int> keys;
+  for (const auto& track : imported.sequence.tracks) {
+    for (const auto& event : track.events) {
+      if (event.category == akseq::codec::akao::Category::Note) keys.push_back(event.key);
+    }
+  }
+  std::sort(keys.begin(), keys.end());
+  return keys;
+}
+
+int countOpcode(const N64Import& imported, std::uint8_t opcode) {
+  int count = 0;
+  for (const auto& track : imported.sequence.tracks) {
+    for (const auto& event : track.events) {
+      if (event.opcode == opcode) ++count;
+    }
+  }
+  return count;
+}
+
+void testSm64SfxDecodeContextAndBake() {
+  {
+    const Sm64SfxContextFixture fixture = makeSm64SfxContextFixture(true);
+    const auto decoded = decodeN64SoundEffect(fixture.set, fixture.row);
+    check(decoded.ok(), "n7c sm64 sfx: the prologue-context row decodes");
+    if (decoded.ok()) {
+      check(decoded->hasBank, "n7c sm64 sfx: the two-sample bank is built");
+      check(decoded->stats.notes == 4, "n7c sm64 sfx: 2 notes per layer, not the short-note misreading");
+      const std::vector<int> keys = modelNoteKeys(*decoded);
+      check(keys == std::vector<int>({41, 41, 46, 46}),
+            "n7c sm64 sfx: the model keys are the reference decoder's large-note keys 41/46 (no 12/24)");
+      check(decoded->stats.programChanges == 2,
+            "n7c sm64 sfx: two 0xA1 ProgramChange events baked (program 0 and program 1)");
+      check(countOpcode(*decoded, 0xA1) == 2, "n7c sm64 sfx: the model carries two 0xA1 events");
+      check(decoded->bank.articulations.size() == 2,
+            "n7c sm64 sfx: two instrument uses transcode to two articulations");
+      bool program0 = false;
+      bool program1 = false;
+      for (const auto& track : decoded->sequence.tracks) {
+        int lastA1 = -1;
+        for (const auto& event : track.events) {
+          if (event.opcode == 0xA1) {
+            lastA1 = event.operand;
+            program0 = program0 || lastA1 == 0;
+            program1 = program1 || lastA1 == 1;
+          }
+          if (event.category == akseq::codec::akao::Category::Note) {
+            check(lastA1 >= 0, "n7c sm64 sfx: every note follows a 0xA1 ProgramChange in its track");
+            break;
+          }
+        }
+      }
+      check(program0 && program1, "n7c sm64 sfx: the bake emits both instrument programs 0 and 1");
+      check(reportContains(*decoded, "channel prologue context"),
+            "n7c sm64 sfx: the report says the row decoded in its channel prologue context");
+      check(reportContains(*decoded, "0xA1 ProgramChange event(s) baked"),
+            "n7c sm64 sfx: the program line reports the baked 0xA1 events");
+    }
+  }
+  {
+    // THE FALSIFIER: the prologue cannot be redirected (no jump/delay/branch), so the decode falls back to the
+    // direct wrapper - which reads the same large-note layer bytes in short-notes mode: 4 notes per layer
+    // (41,12,46,24) instead of 2 (41,46), and the report names the fallback.
+    const Sm64SfxContextFixture fixture = makeSm64SfxContextFixture(false);
+    const auto decoded = decodeN64SoundEffect(fixture.set, fixture.row);
+    check(decoded.ok(), "n7c sm64 sfx break: the un-redirectable prologue still yields a document (fallback)");
+    if (decoded.ok()) {
+      check(decoded->stats.notes == 8, "n7c sm64 sfx break: the fallback reads short notes (4 per layer)");
+      const std::vector<int> keys = modelNoteKeys(*decoded);
+      check(keys == std::vector<int>({12, 12, 24, 24, 41, 41, 46, 46}),
+            "n7c sm64 sfx break: the fallback's keys are the short-note misreading (12/24 appear)");
+      check(reportContains(*decoded, "channel prologue context was unavailable"),
+            "n7c sm64 sfx break: the fallback is named in the report, never silent");
+    }
   }
 }
 
@@ -1725,6 +2084,8 @@ int main() {
   testZeldaFontDecodeDegraded();
   testFontSfxFullLengthSynthetic();
   testZeldaEngineEnumerationSynthetic();
+  std::printf("n64_sfx: N7c decode context + 0xA1 bake\n");
+  testSm64SfxDecodeContextAndBake();
   testCatalogueConversion();
   const bool haveRealFixture = runRealN64Section();
   if (gFailures != 0) {

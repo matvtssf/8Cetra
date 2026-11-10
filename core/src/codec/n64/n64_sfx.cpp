@@ -813,6 +813,123 @@ void attachBankBuild(const N64BankBuild& build, N64Import& out) {
   stats.bankWorstLoopCents = build.worstLoopCents;
 }
 
+// THE 0xA1 PROGRAM-CHANGE BAKE FOR ONE SFX DOCUMENT (docs/167 §167.5.3, the same law the full-set import
+// applies): a channel script may select more than one instrument (or a key-split instrument's several zones),
+// and the model's default program is not the selection the source makes. The full-set importer bakes one
+// `0xA1 ProgramChange` before every note whose resolved use maps to a different program; the SFX decode uses
+// the SEQUENCE-ONLY mapper (which has no bank and bakes nothing), so it must do the bake itself.
+//
+// The bridge is the collector's site list: `N64ProgramUseList::sites` has one entry per note with a usable key,
+// in walk order, and `N64BankBuild::modelProgram[useIndex]` is that use's 0xA1 operand. Tracks are created in
+// (channel, layer) order with notes, exactly the order the sites are grouped in, so the mapping is exact; if
+// the counts ever disagree the bake stops without touching the model (never a guessed program).
+[[nodiscard]] int bakeSfxProgramChanges(const MmlSequence& mml, const N64ProgramUseList& uses,
+                                        const N64BankBuild& build, N64Import& out) {
+  if (uses.sites.empty() || build.modelProgram.size() != uses.uses.size()) return 0;
+  struct LayerSites {
+    int channel = -1;
+    int layer = -1;
+    std::vector<const N64ProgramUseSite*> sites;
+  };
+  std::vector<LayerSites> groups;
+  for (const N64ProgramUseSite& site : uses.sites) {
+    LayerSites* group = nullptr;
+    for (LayerSites& candidate : groups) {
+      if (candidate.channel == site.channel && candidate.layer == site.layer) {
+        group = &candidate;
+        break;
+      }
+    }
+    if (group == nullptr) {
+      groups.push_back(LayerSites{site.channel, site.layer, {}});
+      group = &groups.back();
+    }
+    group->sites.push_back(&site);
+  }
+  const auto emittedNotes = [](const LayerSites& group) {
+    int count = 0;
+    for (const N64ProgramUseSite* site : group.sites) {
+      if (site->key >= 0 && site->key <= 127) ++count;
+    }
+    return count;
+  };
+  std::size_t nextGroup = 0;
+  int baked = 0;
+  int unresolved = 0;
+  for (codec::akao::Track& track : out.sequence.tracks) {
+    while (nextGroup < groups.size() && emittedNotes(groups[nextGroup]) == 0) ++nextGroup;
+    if (nextGroup >= groups.size()) break;
+    const LayerSites& group = groups[nextGroup++];
+    const int expected = emittedNotes(group);
+    int actual = 0;
+    for (const codec::akao::Event& event : track.events) {
+      if (event.category == codec::akao::Category::Note) ++actual;
+    }
+    if (actual != expected) {
+      // The mapper's track order and the collector's site order disagree: leave the document alone rather
+      // than attach a program to the wrong note. The caller reports the bake count, so this stays visible.
+      out.stats.note("program: the SFX program bake could not align the decoded tracks with the collected "
+                     "note sites; no 0xA1 ProgramChange was attached");
+      return baked;
+    }
+    int lastProgram = -1;
+    int noteOrdinal = 0;
+    int groupIndex = 0;
+    for (std::size_t i = 0; i < track.events.size() && groupIndex < static_cast<int>(group.sites.size());) {
+      codec::akao::Event& event = track.events[i];
+      if (event.category != codec::akao::Category::Note) {
+        ++i;
+        continue;
+      }
+      while (groupIndex < static_cast<int>(group.sites.size()) &&
+             !(group.sites[static_cast<std::size_t>(groupIndex)]->key >= 0 &&
+               group.sites[static_cast<std::size_t>(groupIndex)]->key <= 127)) {
+        ++groupIndex;  // suppressed notes consume their site but emit no model note
+      }
+      if (groupIndex >= static_cast<int>(group.sites.size())) break;
+      const N64ProgramUseSite& site = *group.sites[static_cast<std::size_t>(groupIndex)];
+      ++groupIndex;
+      (void)noteOrdinal;
+      int program = -1;
+      if (site.useIndex >= 0 && static_cast<std::size_t>(site.useIndex) < build.modelProgram.size()) {
+        program = build.modelProgram[static_cast<std::size_t>(site.useIndex)];
+      }
+      if (program < 0) {
+        ++unresolved;
+        ++i;
+        continue;
+      }
+      if (program != lastProgram) {
+        codec::akao::Event change;
+        change.tick = event.tick;
+        change.opcode = 0xA1;
+        change.category = codec::akao::Category::Control;
+        change.mnemonic = "ProgramChange";
+        change.operandBytes = 1;
+        change.raw[0] = static_cast<std::uint8_t>(program & 0xFF);
+        change.operand = program;
+        track.events.insert(track.events.begin() + static_cast<std::ptrdiff_t>(i), change);
+        ++baked;
+        lastProgram = program;
+        ++i;  // step over the inserted event so the note stays current
+      }
+      ++i;
+    }
+  }
+  if (baked > 0 || unresolved > 0) {
+    out.stats.programChanges += baked;
+    out.stats.unresolvedProgramNotes += unresolved;
+    // Renumber the model's event offsets (they are indices within the track; the importer's own convention).
+    for (codec::akao::Track& track : out.sequence.tracks) {
+      for (std::size_t i = 0; i < track.events.size(); ++i) {
+        track.events[i].offset = static_cast<std::uint32_t>(i);
+      }
+    }
+  }
+  (void)mml;
+  return baked;
+}
+
 // Degrade an empty bank with the named reason: the result keeps the real document and `hasBank == false`, and
 // the report carries exactly one `bank: EMPTY (...)` line saying why (never a silent empty bank).
 void degradeBank(N64Import& out, const std::string& reason) {
@@ -849,11 +966,16 @@ void repairSequenceOnlyReport(N64Import& out) {
       line = "program: " + std::to_string(out.stats.programSites) +
              " channel(s) select an instrument/soundfont; ";
       if (out.hasBank) {
-        line += "the row's bank is built and its program uses are resolved (see the bank lines below), but the "
-                "0xA1 program-change bake into the tracks is the playback increment (N3)";
+        line += "the row's bank is built and its program uses are resolved; " +
+                std::to_string(out.stats.programChanges) + " 0xA1 ProgramChange event(s) baked from the resolved "
+                "uses (docs/167 §167.5.3)";
+        if (out.stats.unresolvedProgramNotes > 0) {
+          line += "; " + std::to_string(out.stats.unresolvedProgramNotes) +
+                  " note(s) had no resolved program and keep the previous one";
+        }
       } else {
         line += "the row's bank path could not be built (see the bank lines below), so no 0xA1 ProgramChange is "
-                "emitted in this import (N2/N3)";
+                "emitted in this import";
       }
     }
     repaired.push_back(std::move(line));
@@ -941,6 +1063,7 @@ void appendFontSfxReport(const N64SfxRow& row, const TunedSample& tuned, const M
 struct SoundrefWrapperOpcodes {
   int loadChannel = -1;
   int end = -1;
+  int jump = -1;  // channel-context `chan_jump <u16 addr>` (docs/165 §6.2: 0xFB on SM64)
   std::uint8_t channelMask = 0;
 };
 
@@ -956,6 +1079,7 @@ struct SoundrefWrapperOpcodes {
       continue;
     }
     if (out.end < 0 && rule.kind == MmlCommandKind::End && rule.argBytes == 0) out.end = byte;
+    if (out.jump < 0 && rule.kind == MmlCommandKind::Jump && rule.argBytes == 2) out.jump = byte;
   }
   if (out.loadChannel < 0 || out.end < 0) {
     return failure<SoundrefWrapperOpcodes>(
@@ -967,6 +1091,153 @@ struct SoundrefWrapperOpcodes {
   return Result<SoundrefWrapperOpcodes>{out, {}};
 }
 
+// DECODE A ROW SCRIPT IN THE CHANNEL'S REAL CONTEXT. A soundref entry is a CHANNEL-SCRIPT offset that the
+// channel's MAIN LOOP reaches with `chan_dyncall`; the channel reached it from its PROLOGUE (the script that
+// executes `chan_largenoteson`, `chan_setpanmix`, `chan_setnotepriority`, `chan_setdyntable` and then jumps to
+// the poll loop — docs/165 §12). The walker's channel state starts in SHORT-note mode (`mml_seq.cpp:114`:
+// "both engines start a channel in short-note mode"), so starting at the row script directly misreads every
+// layer note command of a large-note channel: the operand bytes become extra notes / wrong keys / wrong
+// durations. Measured on SOUND_ACTION_TERRAIN_JUMP: the direct decode produced 4 notes (keys 41,12,46,24)
+// where the reference decoder produces 2 (layer_note1 41, 0x0c, 117; layer_note1 46, 0x18, 117).
+//
+// The fix RUNS the prologue first without touching any real script byte except the wrapper and the prologue's
+// own control-transfer operand:
+//   1. find the channel's prologue offset from the sequence header's `startchannel` commands;
+//   2. wrap `startchannel <channel>, <prologue>` into bytes 0..3 and decode; the prologue ends in a `chan_jump`
+//      (most channels) or falls into its poll loop (channel 7) — patch either that jump's operand or the first
+//      poll-loop instruction with a jump to the row script;
+//   3. decode the patched stream; the row's layer notes are now decoded in the prologue's note mode and state.
+// If any step cannot be established the caller falls back to the old direct wrapper WITH a named diagnostic
+// (never a silent guess). The strip step below removes the prologue's own commands from the document, so the
+// SFX document's report/cue stream is the row script's, not the channel init's.
+struct ChannelContextDecode {
+  bool ok = false;
+  std::string reason;
+  MmlSequence decoded;
+};
+
+[[nodiscard]] ChannelContextDecode decodeRowInChannelContext(const std::vector<std::uint8_t>& sequence,
+                                                             std::uint32_t scriptOffset, int channel,
+                                                             const MmlAbi& abi,
+                                                             MmlDecodeStats* stats) {
+  ChannelContextDecode out;
+  const auto opcodes = soundrefWrapperOpcodes(abi);
+  if (!opcodes.ok()) {
+    out.reason = opcodes.error.detail;
+    return out;
+  }
+  if (opcodes->jump < 0) {
+    out.reason = "the " + std::string(abi.name) +
+                 " ABI table has no channel-context jump row, so the channel prologue cannot be redirected";
+    return out;
+  }
+  // The channel prologue offsets are the sequence header's own startchannel targets; a full decode of the
+  // real sequence 0 is the same walk the corpus census uses, and the header commands are the first ones.
+  MmlDecodeOptions headerOptions;
+  headerOptions.length = static_cast<std::uint32_t>(sequence.size());
+  MmlDecodeStats headerStats;
+  auto header = decodeMmlSequence(sequence, abi.id, headerOptions, &headerStats);
+  if (!header.ok()) {
+    out.reason = "the sequence header could not be decoded (" + std::string(base::codeName(header.error.code)) +
+                 ": " + header.error.detail + ")";
+    return out;
+  }
+  std::uint32_t prologue = 0;
+  for (const MmlCommand& command : header->commands) {
+    if (command.section != kMmlSectionSequence) continue;
+    if (command.kind != MmlCommandKind::LoadChannel) continue;
+    if ((command.opcode & 0x0F) != (channel & 0x0F)) continue;
+    prologue = command.target;
+  }
+  if (prologue < 4 || static_cast<std::size_t>(prologue) >= sequence.size()) {
+    out.reason = "sequence 0 has no startchannel target for channel " + std::to_string(channel);
+    return out;
+  }
+  const auto wrapPrologue = [&](std::vector<std::uint8_t>& patched) {
+    patched[0] = static_cast<std::uint8_t>(opcodes->loadChannel | (channel & opcodes->channelMask));
+    patched[1] = static_cast<std::uint8_t>((prologue >> 8) & 0xFFu);
+    patched[2] = static_cast<std::uint8_t>(prologue & 0xFFu);
+    patched[3] = static_cast<std::uint8_t>(opcodes->end);
+  };
+  // Step 1: decode the prologue (running into its poll loop is expected) to find where to redirect it.
+  std::vector<std::uint8_t> probe(sequence.begin(), sequence.end());
+  wrapPrologue(probe);
+  MmlDecodeStats probeStats;
+  auto probeDecoded = decodeMmlSequence(probe, abi.id, MmlDecodeOptions{static_cast<std::uint32_t>(probe.size())},
+                                        &probeStats);
+  if (!probeDecoded.ok()) {
+    out.reason = "the channel prologue could not be decoded (" +
+                 std::string(base::codeName(probeDecoded.error.code)) + ": " + probeDecoded.error.detail + ")";
+    return out;
+  }
+  std::uint32_t patchAt = 0;
+  bool patchJumpOperand = false;
+  bool sawDelayOrBranch = false;
+  for (const MmlChannel& candidate : probeDecoded->channels) {
+    if (candidate.index != channel) continue;
+    for (const MmlCommand& command : candidate.commands) {
+      if (patchAt != 0) break;
+      if (command.kind == MmlCommandKind::Jump && command.tick == 0) {
+        // The prologue's own terminating jump (channels 0..6 on SM64): keep the opcode, patch its operand.
+        patchAt = command.offset;
+        patchJumpOperand = true;
+      } else if (!sawDelayOrBranch &&
+                 (command.kind == MmlCommandKind::DelayOne || command.kind == MmlCommandKind::Delay ||
+                  command.kind == MmlCommandKind::BranchIf || command.kind == MmlCommandKind::BranchIfRelative)) {
+        // A channel prologue that FALLS THROUGH into its poll loop (SM64 channel 7): redirect the first
+        // poll-loop instruction. Its full jump form is 3 bytes; a shorter first instruction is overwritten in
+        // the same 3 bytes and the leftover bytes are unreachable.
+        sawDelayOrBranch = true;
+        patchAt = command.offset;
+        patchJumpOperand = false;
+      }
+    }
+  }
+  if (patchAt < 4 || static_cast<std::size_t>(patchAt) + 3 > sequence.size()) {
+    out.reason = "the channel prologue has no control transfer that can be redirected to the row script";
+    return out;
+  }
+  // Step 2: the patched stream: wrapper -> prologue -> row script.
+  std::vector<std::uint8_t> patched(sequence.begin(), sequence.end());
+  wrapPrologue(patched);
+  const std::uint32_t hi = (scriptOffset >> 8) & 0xFFu;
+  const std::uint32_t lo = scriptOffset & 0xFFu;
+  if (patchJumpOperand) {
+    patched[patchAt + 1] = static_cast<std::uint8_t>(hi);
+    patched[patchAt + 2] = static_cast<std::uint8_t>(lo);
+  } else {
+    patched[patchAt] = static_cast<std::uint8_t>(opcodes->jump);
+    patched[patchAt + 1] = static_cast<std::uint8_t>(hi);
+    patched[patchAt + 2] = static_cast<std::uint8_t>(lo);
+  }
+  auto decoded = decodeMmlSequence(patched, abi.id,
+                                   MmlDecodeOptions{static_cast<std::uint32_t>(patched.size())}, stats);
+  if (!decoded.ok()) {
+    out.reason = "the row script in its channel context could not be decoded (" +
+                 std::string(base::codeName(decoded.error.code)) + ": " + decoded.error.detail + ")";
+    return out;
+  }
+  // Strip the prologue's own commands (and any commands executed before the row entry point): the document's
+  // report must describe the ROW's script, and the mapper must not see the channel init twice.
+  for (MmlChannel& candidate : decoded->channels) {
+    if (candidate.index != channel || !candidate.present) continue;
+    for (std::size_t i = 0; i < candidate.commands.size(); ++i) {
+      if (candidate.commands[i].offset != scriptOffset) continue;
+      candidate.commands.erase(candidate.commands.begin(),
+                               candidate.commands.begin() + static_cast<std::ptrdiff_t>(i));
+      break;
+    }
+    break;
+  }
+  decoded->diagnostics.push_back(
+      "the row decoded in its channel prologue context: the channel init (chan_largenoteson and the channel's "
+      "note mode) ran before the row script, as the engine runs it (docs/165 §12)");
+  out.decoded = std::move(*decoded);
+  out.ok = true;
+  return out;
+}
+
+// Patch ONE sequence blob's own sequence-script bytes into a 4-byte wrapper
 // Patch ONE sequence blob's own sequence-script bytes into a 4-byte wrapper — `startchannel <channel>,
 // <script offset>; end` — leaving every byte of the real channel/layer scripts (and every absolute offset
 // inside them) untouched. The real games' channel scripts never reference the first four bytes of their SFX
@@ -1010,12 +1281,40 @@ struct SoundrefWrapperOpcodes {
                                 "channel " + std::to_string(channel) +
                                     " does not fit the ABI's inline channel mask");
   }
+  // DECODE IN THE CHANNEL'S CONTEXT when the sequence's own header makes that possible (docs/165 §12: the row
+  // script is a CHANNEL-SCRIPT offset reached from the prologue's poll loop, not a script the channel starts
+  // at). The direct wrapper is kept as a named fallback so a synthetic/degenerate set still decodes.
+  if (abi.id == MmlAbiId::Sm64) {
+    const std::vector<std::uint8_t> sequenceBytes(sequence.begin(), sequence.end());
+    ChannelContextDecode context = decodeRowInChannelContext(sequenceBytes, scriptOffset, channel, abi, stats);
+    if (context.ok) return Result<MmlSequence>{std::move(context.decoded), {}};
+    // Fallback (the old behaviour) + one named diagnostic: never a silent guess.
+    std::vector<std::uint8_t> patched(sequence.begin(), sequence.end());
+    patched[0] = static_cast<std::uint8_t>(opcodes->loadChannel | (channel & opcodes->channelMask));
+    patched[1] = static_cast<std::uint8_t>((scriptOffset >> 8) & 0xFFu);
+    patched[2] = static_cast<std::uint8_t>(scriptOffset & 0xFFu);
+    patched[3] = static_cast<std::uint8_t>(opcodes->end);
+    MmlDecodeOptions decodeOptions;
+    decodeOptions.length = static_cast<std::uint32_t>(patched.size());
+    auto decoded = decodeMmlSequence(patched, abi.id, decodeOptions, stats);
+    if (!decoded.ok()) {
+      return failure<MmlSequence>(decoded.error.code,
+                                  "the channel script at sequence offset " + hexValue(scriptOffset, 4) +
+                                      " did not decode: " + decoded.error.detail);
+    }
+    decoded->diagnostics.push_back(
+        "the channel prologue context was unavailable (" + context.reason +
+        "); the row script was decoded from its entry with the channel's initial state, so a large-note " +
+        "script may have been read in short-note mode");
+    return decoded;
+  }
+  // OoT/MM: the direct wrapper (the prologue-context decode is measured on SM64 only this round; NOTES names
+  // the same plausible defect on Zelda64 as an unmeasured follow-up rather than a silent behaviour change).
   std::vector<std::uint8_t> patched(sequence.begin(), sequence.end());
   patched[0] = static_cast<std::uint8_t>(opcodes->loadChannel | (channel & opcodes->channelMask));
   patched[1] = static_cast<std::uint8_t>((scriptOffset >> 8) & 0xFFu);
   patched[2] = static_cast<std::uint8_t>(scriptOffset & 0xFFu);
   patched[3] = static_cast<std::uint8_t>(opcodes->end);
-
   MmlDecodeOptions decodeOptions;
   decodeOptions.length = static_cast<std::uint32_t>(patched.size());
   auto decoded = decodeMmlSequence(patched, abi.id, decodeOptions, stats);
@@ -1167,6 +1466,7 @@ struct SoundrefWrapperOpcodes {
     return "the SM64 bank build produced no articulation for the row's program uses";
   }
   attachBankBuild(*built, out);
+  (void)bakeSfxProgramChanges(mml, uses, *built, out);
   out.bankLabel = "N64 SM64 bank (" + std::to_string(out.stats.bankRecords) + " bank record(s), " +
                   std::to_string(out.stats.bankArticulations) + " articulation(s), " +
                   std::to_string(out.stats.bankSamples) + " sample(s))";
@@ -1333,6 +1633,7 @@ struct SoundrefWrapperOpcodes {
     return "the Zelda64 bank build produced no articulation for the row's program uses";
   }
   attachBankBuild(*built, out);
+  (void)bakeSfxProgramChanges(mml, uses, *built, out);
   out.bankLabel = "N64 OoT engine-SFX bank (" + std::to_string(out.stats.bankRecords) + " soundfont(s), " +
                   std::to_string(out.stats.bankArticulations) + " articulation(s), " +
                   std::to_string(out.stats.bankSamples) + " sample(s))";

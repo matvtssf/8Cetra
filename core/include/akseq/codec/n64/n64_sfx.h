@@ -191,12 +191,30 @@ struct N64SfxOptions {
 //
 // SHAPE (b) EngineScript. The row is one entry of the game's dispatch tables: SM64's sequence-0 eight
 // `soundref` tables (docs/165 §3.2/§12) or OoT/MM's sequence-0 seven per-bank CHAN dyntables (docs/166
-// §9.4/§10.4) — a u16 offset to a CHANNEL script. The decode walks that channel script (and the layer scripts
-// it starts) with the MML walker by patching the sequence blob's own sequence-script bytes (offsets 0..3, which
-// the real game's channel/layer scripts never reference) into a 4-byte wrapper — `seq_startchannel <channel>,
-// <the row's offset>; end` — and running `decodeMmlSequence` on the patched copy. All real scripts and every
-// absolute offset inside them are left byte-for-byte untouched, so the document is the set's own code, not a
-// re-encoding. The resulting neutral channel is mapped through the same `importN64SequenceOnly`.
+// §9.4/§10.4) — a u16 offset to a CHANNEL script.
+//
+// SM64 DECODE CONTEXT. The row script is a CHANNEL-SCRIPT offset the engine reaches with `chan_dyncall` from
+// the channel's MAIN LOOP, and the channel reached that loop from its PROLOGUE, which is what executes
+// `chan_largenoteson` (a channel starts in SHORT-note mode, docs/165 §4.7). Starting the walker at the row
+// script therefore reads every large-note layer command with the short-note operand layout: measured on
+// SOUND_ACTION_TERRAIN_JUMP the direct decode produced 4 notes (keys 41,12,46,24) where the engine plays 2
+// (layer_note1 41, 0x0c, 117; layer_note1 46, 0x18, 117; confirmed against the decomp's own
+// `seq_decoder.py` on a patched copy). The decode therefore runs the channel PROLOGUE first: it finds the
+// channel's prologue offset from the sequence header's `startchannel` commands, wraps
+// `seq_startchannel <channel>, <prologue>` into the blob's first four bytes, patches the prologue's own
+// terminating `chan_jump` (or the first poll-loop instruction for the one channel that falls through) to the
+// row's script, and decodes the patched copy. All real script bytes except that one control-transfer operand
+// are untouched, so the document is the set's own code, not a re-encoding. The prologue's own commands are
+// stripped from the resulting document (they are channel init, not the effect). If the context cannot be
+// established the decode falls back to the direct wrapper and says so in a `decode:` report line; it never
+// guesses silently. The context decode is measured on SM64 only this round; OoT/MM keep the direct wrapper
+// (the same class of defect there is an unmeasured follow-up, not a silent change).
+//
+// The resulting neutral channel is mapped through the same `importN64SequenceOnly`. Because that sequence-only
+// mapper has no bank and bakes no program changes (docs/167 §167.5.3), the engine-script decoders then bake
+// their own `0xA1 ProgramChange` events from the collected `N64ProgramUseList::sites` +
+// `N64BankBuild::modelProgram`, exactly as the full-set import does. 25 of the real 624 SM64 rows select two
+// instruments; without the bake every note of those rows would sound the first instrument.
 // The bank path uses the set's SM64 `.ctl`/`.tbl` path (plus the AudioTables payload's `gBankSetsData` aux,
 // which resolves the channel's `setbank` operand) or, for OoT/MM, the set's Zelda64 soundfont bank model with
 // the sequence's own font list; otherwise the result is an empty bank with a NAMED `bank:` report line saying
@@ -209,14 +227,15 @@ struct N64SfxOptions {
 //
 // THE REPORT. Decoding appends its own lines to `N64Import::stats.diagnostics` after the mapper's report:
 // `sfx:` lines name the row id, the source handle (font/SFX-list/sample/tuning or soundref block/entry/script
-// offset) and the document's timing/velocity defaults; `bank:` lines state whether the bank was built (and
-// from what) or why it is empty. The shared sequence-only mapper's two mode lines — `bank: EMPTY
-// (sequence-only; ...)` and `program: ... the N64 bank is not built in this increment ...` — describe the
-// MAPPER's mode, not this result's, so the decode removes them: with a bank attached the `program:` line
-// becomes the full-set import's own "the bank is built and the program uses are resolved, but the 0xA1 bake
-// is N3" sentence, and with an empty bank it becomes the "bank path could not be built (see the bank lines
-// below)" sentence. No report line therefore contradicts `hasBank`, and no 0xA1 ProgramChange is emitted by any
-// mapper path (that bake is docs/168 §168.6 N3's increment).
+// offset) and the document's timing/velocity defaults; an SM64 engine-script row also reports that it decoded
+// in the channel prologue context (or names why the fallback was used); `bank:` lines state whether the bank
+// was built (and from what) or why it is empty. The shared sequence-only mapper's two mode lines —
+// `bank: EMPTY (sequence-only; ...)` and `program: ... the N64 bank is not built in this increment ...` —
+// describe the MAPPER's mode, not this result's, so the decode removes them: with a bank attached the
+// `program:` line reports the number of `0xA1 ProgramChange` events baked from the resolved uses
+// (docs/167 §167.5.3; the same law the full-set import applies) and, when any, the notes that had no resolved
+// program; with an empty bank it becomes the "bank path could not be built (see the bank lines below)"
+// sentence. No report line therefore contradicts `hasBank`.
 //
 // REFUSALS (a named `base::Result` error; nothing half-imported):
 //   * the row is the EngineIoUnenumerable class marker        -> UnsupportedValue (it has no document at all)
