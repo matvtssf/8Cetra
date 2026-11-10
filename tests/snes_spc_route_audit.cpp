@@ -410,6 +410,27 @@ int inspectMode(const std::string& game, const fs::path& spcPath) {
       std::printf("\n");
     }
   }
+  {
+    std::size_t trackIndex = 0;
+    for (const auto& tr : converted.value.tracks) {
+      std::map<int,int> progs;
+      for (const auto& e : tr.events) if (e.opcode == 0xA1) ++progs[e.raw[0]];
+      std::printf("  PROGRAMS track %zu:", trackIndex++);
+      for (const auto& kv : progs) std::printf(" %d x%d", kv.first, kv.second);
+      std::printf("\n");
+    }
+  }
+  {
+    std::size_t ti = 0;
+    for (const auto& tr : converted.value.tracks) {
+      int shown = 0;
+      for (const auto& e : tr.events) {
+        if (e.opcode == 0x98 && e.key >= 0 && ti == 3 && shown++ < 10)
+          std::printf("  NOTE t3 tick %d key %d\n", e.tick, e.key);
+      }
+      ++ti;
+    }
+  }
   std::map<int, int> programUses;
   int trackWithResident = -1;
   for (std::size_t t = 0; t < converted.value.tracks.size(); ++t) {
@@ -463,6 +484,7 @@ int inspectMode(const std::string& game, const fs::path& spcPath) {
   }
   // THE RAW FF5 TRACK LOOP FACTS: loopAddress/loopTick ($F0), endTick, loopsForever; and every $F0/$F1
   // event with its tick, so the infinite loop's bracket can be told apart from the counted sub-loops.
+  int notesShown[8] = {0,0,0,0,0,0,0,0};
   for (const auto& tr : decoded.value.tracks) {
     for (const auto& e : tr.events) {
       if (e.opcode == 0xF5) std::printf("  $F5 EchoVolume track %d tick %d operand %u\n", tr.index, e.tick, e.raw[0]);
@@ -472,6 +494,8 @@ int inspectMode(const std::string& game, const fs::path& spcPath) {
     std::printf("  ff5 track %d: endTick %d loopTick %d loopAddress %04X loopsForever %d\n", tr.index,
                 tr.endTick, tr.loopTick, tr.loopAddress, tr.loopsForever ? 1 : 0);
     for (const auto& e : tr.events) {
+      if (e.opcode == 0xEA)
+        std::printf("  EA program track %d tick %d operand %u\n", tr.index, e.tick, e.raw[0]);
       if (e.opcode == 0xD4)
         std::printf("  $D4 Pan track %d tick %d value %u\n", tr.index, e.tick, e.raw[0]);
       if (e.opcode == 0xDE)

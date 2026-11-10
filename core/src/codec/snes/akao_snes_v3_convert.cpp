@@ -1867,13 +1867,26 @@ base::Result<Sequence> convertFf5SongToFf7(const Ff5Song& song,
     // would be inventing an instrument rather than recovering one.
     {
       bool setsOwnAtTickZero = false;
+      int firstProgramChange = -1;
       for (const Ff5Event& ev : source.events) {
         if (ev.opcode != 0xEA || ev.operandBytes < 1) continue;
         setsOwnAtTickZero = (ev.tick == 0);
+        firstProgramChange = static_cast<int>(ev.raw[0]);
         break;  // only the FIRST $\EA$ matters: it is what the track starts on
       }
       if (!setsOwnAtTickZero) {
-        int program = static_cast<int>(source.srcnDp);
+        // ---- THE TRACK'S OWN FIRST $EA WINS OVER `srcnDp` (2026-11-11, measured) --------------------
+        //
+        // MEASURED on Musica Machina (spcplay `-s 4` vs our render): our channel 4 was 8.9 semitones sharp
+        // and playing the wrong instrument for the first 384 ticks. The cause was this prologue: the track's
+        // stream begins `$EA 3` at tick 384, but the converter wrote `srcnDp` -- 33 for that track -- at
+        // tick 0, so a completely different sample played until the first real $EA. The driver's own
+        // zero-page cell is stale for a track that sets its instrument later; the first $EA is the fact.
+        int program = firstProgramChange >= 0 ? firstProgramChange : static_cast<int>(source.srcnDp);
+        tally.bump(firstProgramChange >= 0
+                       ? "a track whose first $EA is after tick 0 starts on THAT program (measured: srcnDp "
+                         "is stale there)"
+                       : "a track with no $EA at all starts from the driver's per-track instrument (dp $5C+2t+1)");
         if (!options.useSampleIdsAsPrograms) {
           const auto it = options.instrumentMapping.find(program);
           if (it != options.instrumentMapping.end()) program = it->second;
