@@ -1844,23 +1844,19 @@ std::shared_ptr<const AkaoBank> buildSnesSpcSlotBankForImport(std::span<const st
       }
     }
     if (!isNoiseInstrument) continue;
-    // THE LONG-REFERENCE LOOP, NOT THE 64-FRAME ANIMATION (2026-11-09). The short animation rewrote the
-    // row's own 2-3-block loop, whose repeat rate (about 900 Hz at 44.1 kHz) stayed audible under the
-    // stream: measured on Musica Machina / The Prelude of Empty Skies, the .spc route's noise track kept a
-    // spectral flatness of 0.145 against the cartridge's 0.408 -- the user's "streamed noise issue" again.
-    // `replaceStreamedRowWithReferenceLoop` appends the whole user reference as one long loop and repoints
-    // the row, which is the fix the CT "sounds like a tone" report already took.
+    // THE ROW STAYS THE HARDWARE'S OWN SAMPLE (2026-11-11). The long-reference-loop replacement that stood
+    // here REWROTE the row's bytes: measured against the live cartridge (Mesen, Musica Machina in Lonka
+    // Ruins), the hardware plays DIR slot 4's real 45-byte sample -- 5 blocks, loop at byte 27, a 32-sample
+    // body (1000 Hz at 32 kHz) -- through voice 2 at PITCH 9740/4096 = 2.378x, i.e. a 2378 Hz buzzy tone
+    // whose BRR filter data gives it broadband harmonics. Our replacement played a completely different
+    // waveform (the user's reference recording) at loop address 46544 and rate 44100, so the voice the song
+    // actually selects sounded like nothing in the game -- the user's "Musica Machina is nothing like it
+    // sounds in game". The row is left exactly as the snapshot's directory defines it; any animation is
+    // attached by the block below, and with no captured stream it is the static sample the driver plays.
     std::string noiseDetail;
     const std::size_t noiseRow = r;
-    // FF5/SD2 ONLY (2026-11-09). The resident noise payload is identical in every AKAO driver, but the
-    // long-loop replacement REWRITES the row's bytes, and the CT cartridge/snapshot parity is pinned
-    // byte-identical over them (ct_snes). CT keeps the per-frame animation and its own SRCN-7 path below.
-    const bool ctOrRdImage = probe.isFf6;
-    if (!ctOrRdImage && replaceStreamedRowWithReferenceLoop(bank, noiseRow, &noiseDetail)) {
-      ++streamedNoiseRows;
-      streamedNote += "; the resident streamed-noise instrument (payload-joined slot 4): " + noiseDetail;
-      continue;
-    }
+    (void)noiseRow;
+    (void)noiseDetail;
     StreamedNoiseRequest request;
     request.row = art;
     request.rowPsxBytes = streamedCandidateRows[r].psxBytes;
