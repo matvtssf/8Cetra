@@ -51,9 +51,11 @@ class SongListDialog : public QDialog {
   // WHERE THE LIST COMES FROM. `Folder` is the song folder's .psf/.minipsf files; `Rom` is the songs
   // `listSnesSongs` read out of the open ROM; `Nes` is an FF1/FF2/FF3 ROM's own track table, whose
   // titles come from the ROM-order research table (docs/41) because the image stores no names; `Iso` is
-  // a PlayStation disc image's catalogue. Rom/Nes/Iso show the Music / Sound Effects tabs; the folder
-  // list has no sound-effect source and keeps its single list (docs/124 D1).
-  enum class Mode { Folder, Rom, Nes, Iso };
+  // a PlayStation disc image's catalogue; `N64` is an N64 set/ROM's own catalogue (the USF/miniUSF rips'
+  // tracks or a located ROM's Sequence blobs) with its Sound Effects tab. Rom/Nes/Iso/N64 show the
+  // Music / Sound Effects tabs; the folder list has no sound-effect source and keeps its single list
+  // (docs/124 D1).
+  enum class Mode { Folder, Rom, Nes, Iso, N64 };
 
   SongListDialog(const Theme& theme, Mode mode, QWidget* parent = nullptr);
 
@@ -73,7 +75,7 @@ class SongListDialog : public QDialog {
   void setNesSongs(const std::vector<std::string>& titles, const std::string& driverId, int currentRow);
 
   // THE TABBED COLLECTION (docs/124 D1/D2): one source's music AND sound effects, as the catalogue the
-  // codec built, with the Music / Sound Effects tab strip. `mode` is Rom / Nes / Iso. `rom`/`driverId`
+  // codec built, with the Music / Sound Effects tab strip. `mode` is Rom / Nes / Iso / N64. `rom`/`driverId`
   // are the probe's facts for the info column's GAME and driver registry rows; an ISO carries its own
   // source name and driver id in the catalogue. `currentMusicRow`/`currentSfxRow` seed each tab's
   // selection, and per-tab selection is remembered across a tab switch.

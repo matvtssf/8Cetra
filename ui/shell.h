@@ -1985,6 +1985,11 @@ class MainWindow : public QMainWindow {
   std::string n64AbiName_;
   int activeN64SongIndex_ = -1;
   int activeN64SfxRow_ = -1;
+  // HOW MANY TIMES THE N64 OPEN BODY ASKED FOR THE SONG-LIST PICKER. The modal itself cannot run in a
+  // headless check run (it would block the run), so `openN64Rom` records the request before the
+  // suppression test and `--selftest-n64` asserts the count: a shipped path that forgot the picker fails
+  // the check (user report 2026-11-10: opening a miniUSF folder or a ROM did not open the picker).
+  int n64SongListModalRequests_ = 0;
   // THE SET'S SOUND-EFFECT CATALOGUE (N7b): enumerated once when the set is installed, so the tab, the row
   // handling and the open path all take the same index space (`decodeN64SoundEffect` takes a position in
   // `rows`; the EngineIoUnenumerable summary row is kept but refuses by name, it has no document).

@@ -449,12 +449,27 @@ struct N64RomLocation {
 // user may pick a file inside `segments/`, `seq/` or `sequences/`). Empty when it is not an extracted set.
 [[nodiscard]] inline std::filesystem::path extractedN64SetRoot(const std::filesystem::path& path) noexcept {
   std::error_code ec;
-  if (std::filesystem::is_directory(path, ec)) return path;
+  // A DIRECTORY IS ONLY A CANDIDATE: it is returned when the path is a FILE inside a set, and checked when
+  // it is a directory. Returning every directory here made the Open > Folder route's set test true for any
+  // folder - a PSF folder was then handed to the N64 loader and stopped opening (regression 2026-11-10).
+  if (std::filesystem::is_directory(path, ec)) {
+    return looksLikeExtractedN64Set(path) ? path : std::filesystem::path{};
+  }
   const std::filesystem::path parent = path.parent_path();
   if (!parent.empty() && looksLikeExtractedN64Set(parent)) return parent;
   const std::filesystem::path grand = parent.parent_path();
   if (!grand.empty() && looksLikeExtractedN64Set(grand)) return grand;
   return {};
+}
+
+// True when a DIRECTORY is an N64 source the Open > Folder route must hand to the N64 loader: a folder of
+// miniUSFs, an extracted set, or a folder holding the game's raw ROM. ONE predicate for the branch and its
+// test, so a widened test cannot silently re-claim a PSF folder (the 2026-11-10 regression).
+[[nodiscard]] inline bool isN64SourceFolder(const std::filesystem::path& directory) noexcept {
+  std::error_code ec;
+  if (!std::filesystem::is_directory(directory, ec)) return false;
+  return n64_detail::looksLikeUsfSource(directory) || looksLikeExtractedN64Set(directory) ||
+         n64_detail::folderContainsN64Rom(directory);
 }
 
 // The Open card's N64 ROM extensions (`io.filter.n64Rom`): the content probe decides, the extension routes.

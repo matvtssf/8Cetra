@@ -6863,11 +6863,12 @@ void MainWindow::onFileOpenRequested() {
     // `folderSongPaths()`, which knows only the PSF/SPC/IT families — so a USF folder (or a folder holding
     // the game's ROM) produced an EMPTY list. Those folders now open through the N64 loader, exactly as
     // the File picker does when one of their files is chosen: the set is built/located and the Songs tab
-    // lists its songs. An extracted census set (segments/, sound_data.ctl) is recognised too.
+    // lists its songs. `isN64SourceFolder` is the exact predicate, and it is deliberately narrower than
+    // "the directory contains something": the first version used `extractedN64SetRoot`, which returns any
+    // directory, so EVERY folder (FF7PSF included) went to the N64 loader and stopped opening (regression
+    // 2026-11-10, user: "did you break folder loading for other songs now?").
     const std::filesystem::path chosenDirectory = akseq::ui::songPath(chosen);
-    if (akseq::ui::n64_detail::looksLikeUsfSource(chosenDirectory) ||
-        !akseq::ui::extractedN64SetRoot(chosenDirectory).empty() ||
-        akseq::ui::n64_detail::folderContainsN64Rom(chosenDirectory)) {
+    if (akseq::ui::isN64SourceFolder(chosenDirectory)) {
       openN64Rom(chosenDirectory);
       return;
     }
@@ -16519,6 +16520,15 @@ QWidget* MainWindow::dialogForCheck(const QString& which) {
                                  static_cast<long long>(target.budget.aramBytes), this);
   }
   if (which == QLatin1String("songlist")) {
+    // THE N64 SET'S CATALOGUE FIRST: opening a miniUSF folder or a ROM raises this same modal (user report
+    // 2026-11-10), so a photograph of it is evidence for that open path's picker too — same class, same
+    // catalogue, same two tabs the row click uses.
+    if (isN64SetOpen()) {
+      auto* dialog = new SongListDialog(theme_, SongListDialog::Mode::N64, this);
+      dialog->setCatalogSongs(n64CollectionCatalog(), SongListDialog::Mode::N64, {}, "n64",
+                              activeN64SongIndex_, activeN64SfxRow_);
+      return dialog;
+    }
     // THE DISC'S CATALOGUE FIRST (docs/124 W4): with a disc open, the picker is the tabbed modal over the
     // scan's own rows, which is the state a user selecting "Open ISO" reaches.
     if (isIsoDiscOpen()) {
@@ -18425,6 +18435,13 @@ void MainWindow::openN64Rom(const std::filesystem::path& romOrSetPath) {
   if (!openN64Song(firstSong, &importError) && !importError.isEmpty()) {
     statusBar()->showMessage(uiText("status.load.failed", {{"detail", importError.toStdString()}}));
   }
+  // THE PICKER OPENS OVER THE SET, the same way a PSF folder's list does (user report 2026-11-10: "opening
+  // a folder for MiniUSF and opening a rom doesn't open the open preview modal"). This is the ONE body both
+  // the File card and the Open > Folder card reach for an N64 source, so both now raise the modal; the
+  // headless check seam (`openN64FileForCheck`) deliberately does not, and the run records the decision
+  // (`n64SongListModalRequests_`) so a check can prove this path still asks for it.
+  ++n64SongListModalRequests_;
+  if (!suppressModals_) showSongListDialog(SongListDialog::Mode::N64);
   // The Songs tab is surfaced by `loadN64ImportedSong`, the ONE adoption body, so the picker and the
   // headless route land in the same state (and the preview branch makes every row audible).
 }
@@ -20937,6 +20954,13 @@ bool MainWindow::showSongListDialog(SongListDialog::Mode mode) {
   } else if (mode == SongListDialog::Mode::Iso) {
     dialog.setCatalogSongs(isoCollectionCatalog(), SongListDialog::Mode::Iso, {}, isoDriverId(),
                            activeIsoMusicRow_, activeIsoSfxRow_);
+  } else if (mode == SongListDialog::Mode::N64) {
+    // THE N64 PICKER (user report 2026-11-10: opening a miniUSF folder or a ROM must open the song-list
+    // modal). The catalogue is the same one the Songs tab renders - the set's Sequence blobs in table order
+    // plus the enumerated Sound Effects - so a row here, a row in the tab and the importer's slot cannot
+    // drift. `activeN64SongIndex_`/`activeN64SfxRow_` seed the two tabs on the row the session has.
+    dialog.setCatalogSongs(n64CollectionCatalog(), SongListDialog::Mode::N64, {}, "n64",
+                           activeN64SongIndex_, activeN64SfxRow_);
   } else {
     dialog.setCatalogSongs(snesCollectionCatalog(), SongListDialog::Mode::Rom, romInfo_, driverId_,
                            activeSnesSongIndex_, activeSnesSfxRow_);
@@ -20968,6 +20992,23 @@ bool MainWindow::showSongListDialog(SongListDialog::Mode mode) {
       if (!error.isEmpty()) {
         statusBar()->showMessage(
             uiText("status.load.failed", {{"detail", error.toStdString()}}));
+      }
+      return false;
+    }
+    return true;
+  }
+  if (mode == SongListDialog::Mode::N64) {
+    // THE ACCEPTED ROW IS A CATALOGUE ROW, and the catalog's `sourceIndex` is the family's handle: the
+    // music rows carry the set's row index (what `openN64Song` takes back), the effect rows the N7b
+    // catalogue index (`openN64SoundEffect`). An effect and a song are the same document type (docs/167 rule
+    // 2), so the two calls below differ only in the decoder they reach.
+    const bool effect = accepted != nullptr && accepted->kind == akseq::collection::SongKind::SoundEffect;
+    const int index = accepted != nullptr ? accepted->sourceIndex : row;
+    QString error;
+    const bool ok = effect ? openN64SoundEffect(index, &error) : openN64Song(index, &error);
+    if (!ok) {
+      if (!error.isEmpty()) {
+        statusBar()->showMessage(uiText("status.load.failed", {{"detail", error.toStdString()}}));
       }
       return false;
     }
@@ -22833,6 +22874,19 @@ std::vector<std::string> MainWindow::n64ImportSelfTest() {
   };
   const FolderCase folders[] = {{"Mario64N64", rootPath / "Mario64N64", true, true},
                                 {"Zelda64N64", rootPath / "Zelda64N64", true, true}};
+  // THE FOLDER ROUTE'S PREDICATE, BOTH SIDES (regression 2026-11-10: "did you break folder loading for
+  // other songs now?"). The first interception used `extractedN64SetRoot`, which returns ANY directory, so
+  // every PSF folder was sent to the N64 loader. A PSF folder must stay on the PSF path while the N64
+  // folders are claimed; `isN64SourceFolder` is the one predicate the branch uses, so this cannot pass
+  // while the branch is widened again.
+  const std::filesystem::path ff7Folder = rootPath / "FF7PSF";
+  if (std::filesystem::is_directory(ff7Folder, ec)) {
+    if (akseq::ui::isN64SourceFolder(ff7Folder)) {
+      out.push_back("FAIL: FF7PSF would be claimed by the N64 folder route (PSF folders must stay PSF)");
+    } else {
+      out.push_back("Folder: FF7PSF stays on the PSF folder path (not claimed by the N64 route)");
+    }
+  }
   for (const FolderCase& folder : folders) {
     if (!std::filesystem::is_directory(folder.path, ec)) {
       out.push_back(std::string("SKIP: no ") + folder.name + " folder");
@@ -22881,6 +22935,18 @@ std::vector<std::string> MainWindow::n64ImportSelfTest() {
       } else {
         out.push_back("FAIL: Zelda64 row 6 should be 'Item Catch' at a sequence slot other than 6, got '" +
                       rowSix.title + "' -> " + std::to_string(rowSix.sequenceIndex));
+      }
+      // THE OPEN BODY MUST RAISE THE PICKER (user report 2026-11-10, twice: "opening a folder for MiniUSF
+      // and opening a rom doesn't open the open preview modal"). `openN64Rom` is the one body the File card
+      // and the Open > Folder card both reach; this drives it (modals are suppressed in a check run) and
+      // reads the request counter, so deleting the call fails here instead of shipping silently.
+      const int requestsBefore = n64SongListModalRequests_;
+      openN64Rom(folder.path);
+      if (n64SongListModalRequests_ == requestsBefore + 1) {
+        out.push_back("Folder: the open path requests the song-list picker (modal suppressed in this run)");
+      } else {
+        out.push_back("FAIL: opening " + std::string(folder.name) +
+                      " did not request the song-list picker");
       }
     }
   }

@@ -574,7 +574,8 @@ void SongListDialog::syncCatalogChrome() {
   const std::size_t tab = static_cast<std::size_t>(songListTabIndex(activeKind_));
   const auto& rows = catalog_.rows(activeKind_);
   const bool tabbed =
-      hasCatalog_ && (mode_ == Mode::Rom || mode_ == Mode::Nes || mode_ == Mode::Iso);
+      hasCatalog_ &&
+      (mode_ == Mode::Rom || mode_ == Mode::Nes || mode_ == Mode::Iso || mode_ == Mode::N64);
   if (tabBar_ != nullptr) {
     const QSignalBlocker blocker(tabBar_);
     tabBar_->setCurrentIndex(static_cast<int>(tab));
