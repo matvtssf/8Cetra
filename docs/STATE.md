@@ -18,7 +18,32 @@ unmeasured, the 0xA1 ProgramChange bake and O1/O2 output remain), and the **FF4/
 reported** (individual-`.spc` tuning matching the ROM route and the cartridge, the FF5 song loop repaired,
 FF5 resident SFX sustained and de-muffled, the AKAO echo halving law measured and fixed across
 FF4/FF5/FF6). The GitHub release is **not published** (no token in the publishing session; docs/146 records
-how). **v0.8.6 is tagged** (tag `v0.8.6` =
+how).
+
+**Post-0.8.7 N64 user-report round (2026-11-10, docs/171):** the three issues the user reported after
+0.8.7 are fixed and verified. A folder of miniUSFs now opens as ONE source: `codec/n64/n64_usf` parses
+the PSF-family sparse ROM + save state, the Songs tab lists the rip's tracks with their real tag titles,
+and when the game's ROM sits beside the USFs its table-aligned set supplies the AudioTables/soundfont/
+sample bank (SM64: 38 rows, Title Theme → sequence 2, bank 82/82 uses; OoT: 108 rows, Kokiri Forest
+refused by name, Enter Ganondorf → sequence 35, bank 52/52 uses). The ROM "wrong samples" causes were
+measured and fixed: the import emitted no `0xA1 ProgramChange` at all (every note played the default
+articulation), and the loop-plan refusal silently dropped 39 of Title Theme's 82 program uses (564 of
+4,008 notes had no instrument); the bake and the exact→block-snap→one-shot fallback now resolve 82/82
+uses with 0 notes without a use and a measured 19.8 dB encoder SNR (the old "0.0 dB" was a >100 dB
+sentinel), and the timbre balance now matches the USF oracle (centroid 1,335 vs 1,272 Hz). The N64
+Songs tab previews and plays every row (the preview had no N64 branch) and opening a ROM brings the
+list to the front. The SM64/Zelda64 engine reverb is a cleanroom software simulation
+(`play/n64_reverb.h/.cpp`, decomp behaviour references only) wired into the Player's wet-send bus for
+N64 sessions with solo/bypass semantics and its own gate. Verified: `n64_usf` 37 synthetic / 75 fixture
+checks, `n64_playback` 116, `n64_reverb` 67, `n64_import`/`n64_bank` 520/361, real-fixture Songs-tab
+screenshots, and the ui-strings catalogue. Commits: `eb61f7d7`, `dd311525`, `e3b8e23e`, `cdea4800`,
+`3321847f`, `2ab1d122`, `ead8ed77`, `110097ea`, docs `ea258855`. The release package must be rebuilt
+before the user sees these fixes (AGENTS §5). Open: the measured −12.04 dB Player volume-unity defect
+(`player.cpp` uses the register word 0x3FFF as the chip's internal level; next playback increment,
+rebaselines amplitude pins), drum attack character, Kokiri Forest's missing USF bytes (present in the
+save-state RDRAM cache), MM unmeasured (no fixture).
+
+**v0.8.6 is tagged** (tag `v0.8.6` =
 `1cac866`; notes `docs/releases/0.8.6.md`; archive `8Cetra-0.8.6-win64.zip`, sha256
 `478a0bcf…705cb` — also preserved in `scratch/release-zip-backups/`; 61 commits since v0.8.5): the
 **neutral hub is the editor** (docs/158 decision, Phase 1 projection for N-SPC/Suzuki/NES, Phase 2
