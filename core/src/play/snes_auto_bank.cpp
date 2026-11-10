@@ -1880,8 +1880,19 @@ std::shared_ptr<const AkaoBank> buildSnesSpcSlotBankForImport(std::span<const st
     // branch is the FF5/SD2 route the user's report is about.
     std::string noiseDetail;
     const std::size_t noiseRow = r;
+    // THE STORED RECORDING IS PRE-TRANSPOSED +19 SEMITONES (docs/172 sections 4-5): the AKAO songs that play
+    // this instrument use LOW notes (FF5 Musica Machina's noise track: duration-weighted mean key 38, median
+    // 36 -- 31-33 semitones below the instrument's 69 unity key), so the recording at its own pitch would be
+    // heard ~2.6 octaves down. Lowering the row's unity instead is blocked by the pitch-register ceiling
+    // (+24 semitones; SNES-target playback wraps above it, so key 84 would wrap), so the equivalent move that
+    // keeps every register legal is to pitch the stored content up. +19 is the alias-safe maximum for this
+    // note range (recording content 99.8 % below 2.7 kHz; 2.7k x 2^19/12 x key-84's 2.38x = 19.3 kHz <
+    // 22.05 kHz) and cancels 19 of the ~31-semitone offset, which brings the rendered instrument's octave-band
+    // profile within 0.91 cosine of the reference recording's own.
+    constexpr int kReferenceContentShiftSemitones = 19;
     if (!probe.isFf6) {
-      if (replaceStreamedRowWithReferenceLoop(bank, noiseRow, &noiseDetail)) {
+      if (replaceStreamedRowWithReferenceLoop(bank, noiseRow, &noiseDetail,
+                                              kReferenceContentShiftSemitones)) {
         ++streamedNoiseRows;
         streamedNote += "; the resident streamed-noise instrument (payload-joined row " +
                         std::to_string(noiseRow) + "): " + noiseDetail;

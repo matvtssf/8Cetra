@@ -504,7 +504,8 @@ StreamedSampleExportPlan buildStreamedSampleExportPlan(const AkaoBank& bank,
 // THE REFERENCE AS ONE LONG LOOPING SAMPLE (see the header): the Playstation export's own sample,
 // used for PLAYBACK, for a row whose resident loop is too short to hold a frame of audio.
 // =============================================================================================
-bool replaceStreamedRowWithReferenceLoop(AkaoBank& bank, std::size_t articulation, std::string* detail) {
+bool replaceStreamedRowWithReferenceLoop(AkaoBank& bank, std::size_t articulation, std::string* detail,
+                                         int contentShiftSemitones) {
   if (articulation >= bank.articulations.size()) return false;
   const std::size_t loopStart = codec::snes::kStreamedNoiseLongLoopStartSample;
   const std::size_t loopEnd = codec::snes::kStreamedNoiseLongLoopEndSample;
@@ -557,9 +558,27 @@ bool replaceStreamedRowWithReferenceLoop(AkaoBank& bank, std::size_t articulatio
     const double scaled = static_cast<double>(codec::snes::kStreamedNoiseReferencePcm[i]) * gain;
     pcm[i] = static_cast<std::int16_t>(std::clamp(scaled, -32000.0, 32000.0));
   }
-  const AdpcmStream encoded = encodeSpuAdpcm(pcm, static_cast<std::int64_t>(loopStart));
+  // THE PRE-TRANSPOSE (docs/172 sections 4-5). The note register is NOT touched: the recorded content is
+  // shifted up by 2^(semis/12) and the loop gets that much shorter, so a note at the row's unity key still
+  // asks for register 0x1000 while the recording sits nearer its own register. Alias bound: the recording's
+  // content is essentially all below 2.7 kHz and the highest note asks +2.38x, so +19 semitones puts the top
+  // at 2700*3.0*2.38 = 19.3 kHz, inside the 22.05 kHz Nyquist. The result is trimmed to whole 28-sample
+  // blocks so the loop start (0) and end both land on the PSX grid.
+  std::size_t storedLoopSamples = loopEnd - loopStart;
+  if (contentShiftSemitones != 0) {
+    const double factor = std::pow(2.0, static_cast<double>(contentShiftSemitones) / 12.0);
+    std::vector<std::int16_t> shifted =
+        resamplePcm(pcm, kPsxNativeRate * factor, kPsxNativeRate, static_cast<std::int64_t>(loopStart), true);
+    const std::size_t wholeBlocks = (shifted.size() / kPsxSamplesPerBlock) * kPsxSamplesPerBlock;
+    if (wholeBlocks < kPsxSamplesPerBlock * 8) return false;
+    shifted.resize(wholeBlocks);
+    storedLoopSamples = wholeBlocks;
+    pcm.swap(shifted);
+  }
+  const AdpcmStream encoded = encodeSpuAdpcm(pcm, static_cast<std::int64_t>(loopStart / kPsxSamplesPerBlock *
+                                                                               kPsxSamplesPerBlock));
   if (!encoded.looped || encoded.loopBlock != loopStart / kPsxSamplesPerBlock ||
-      encoded.blocks.size() != codec::snes::kStreamedNoiseLongLoopBlocks * kPsxBlockBytes) {
+      encoded.blocks.size() != (storedLoopSamples / kPsxSamplesPerBlock) * kPsxBlockBytes) {
     return false;
   }
   const std::size_t baseOffset = bank.samples.size();
@@ -586,13 +605,19 @@ bool replaceStreamedRowWithReferenceLoop(AkaoBank& bank, std::size_t articulatio
     }
   }
   if (detail != nullptr) {
-    char line[420];
+    char line[560];
     std::snprintf(line, sizeof line,
                   "the streamed-noise row is the user's reference recording as ONE looping sample: %zu "
-                  "SPU-ADPCM block(s), %zu sample(s) at 44.1 kHz (%.6f s), loop at sample %zu -- the resident "
+                  "SPU-ADPCM block(s), %zu sample(s) at 44.1 kHz (%.6f s)%s, loop at sample %zu -- the resident "
                   "row's own %zu-sample loop is what made the Stream a tone at its loop frequency",
-                  encoded.blocks.size() / kPsxBlockBytes, loopEnd - loopStart,
-                  codec::snes::kStreamedNoiseLongLoopLengthSeconds, loopStart, oldLoopSamples);
+                  encoded.blocks.size() / kPsxBlockBytes, storedLoopSamples,
+                  static_cast<double>(storedLoopSamples) / kPsxNativeRate,
+                  contentShiftSemitones != 0
+                      ? (", content pre-transposed " + std::to_string(contentShiftSemitones) +
+                         " semitones so the song's low notes play it near its recorded register")
+                            .c_str()
+                      : "",
+                  loopStart, oldLoopSamples);
     *detail = line;
   }
   return true;

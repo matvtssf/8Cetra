@@ -112,8 +112,20 @@ struct StreamedNoiseRequest {
 // median step), appended to the bank's sample bytes and pointed at by the row. No per-frame animation is
 // attached to that row any more, so there is no short loop to buzz at its own frequency; the recording's
 // aperiodicity is what is heard.
+//
+// `contentShiftSemitones` PRE-TRANSPOSES THE STORED RECORDING (0 keeps it as recorded). MEASURED WHY IT IS
+// NEEDED (docs/172 section 4): the AKAO songs that play this instrument do so with LOW notes -- FF5 Musica
+// Machina's noise track has a duration-weighted mean key of 38 and a median of 36, i.e. 31-33 semitones below
+// the instrument's 69 unity key -- so a row at the cartridge's own tuning plays the recording about 2.6
+// octaves down, and lowering the row's unity to compensate is blocked by the pitch-register ceiling (+24
+// semitones; the app uses `PitchRange::WrapSnes` for SNES targets, so the top notes would WRAP). Pitching the
+// STORED recording up by N semitones is the equivalent move that keeps every register legal: the note's
+// register is unchanged, only the sample's content sits higher. The recording's content is almost entirely
+// below 2.7 kHz (noise2 octave bands: 0.2 % above 2.7 kHz), so a shift is alias-free while the highest played
+// note's +2.38x keeps the shifted content under Nyquist: 2700 Hz x 2^19/12 x 2.38 = 19.3 kHz.
 [[nodiscard]] bool replaceStreamedRowWithReferenceLoop(AkaoBank& bank, std::size_t articulation,
-                                                       std::string* detail);
+                                                       std::string* detail,
+                                                       int contentShiftSemitones = 0);
 
 // THE USER'S TRADE, AS EXPORT-REPORT LINES. For an SNES target the driver does the rewriting itself, so
 // nothing is written as animation and the base snapshot's bytes stay; for a PlayStation target there is

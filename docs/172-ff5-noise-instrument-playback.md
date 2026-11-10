@@ -132,11 +132,18 @@ octave bands (7.7/15.4/36.4/40.4/0.2/0.0 %), same 13.5 s window, for the referen
 | 61 (the lowest legal unity for this note range) | 29.9 % | 29.1 % | 21.2 % | 9.9 % | 8.6 % | 1.3 % | 0.667 |
 | **69 (shipped: the cartridge's own tuning)** | 40.1 % | 26.6 % | 17.9 % | 8.8 % | 6.6 % | 0.0 % | 0.576 |
 
-So "sounds exactly like `noise2.wav`" and "keeps the cartridge's pitch data" are mutually exclusive on this
-target by construction, not by a tuning mistake. The remaining lever, if the user wants it, is to pre-transpose
-the stored recording UP before encoding (the recording's content is almost entirely below 2.7 kHz, so a
-pre-shift is alias-free up to ~x3.4 given the highest note's +2.38x; x3.4 cancels 1.77 of the 2.6 octaves).
-That is a deliberate sound-design decision for the user, not a bug fix: it changes the recording's own pitch.
+So "sounds exactly like `noise2.wav`" and "keeps the cartridge's pitch data" are mutually exclusive by tuning
+alone. **IMPLEMENTED ANSWER (2026-11-12): pre-transpose the STORED recording by +19 semitones** —
+`replaceStreamedRowWithReferenceLoop(..., contentShiftSemitones = 19)` resamples the leveled recording x3.0
+(length 41,552 -> 13,832 samples = 0.314 s, 494 PSX blocks = 7,904 bytes) and leaves every note's register
+untouched (unity stays 69; the highest note's register is still 15,466 < 0x4000, so nothing wraps). +19 is the
+alias-safe maximum for this note range (recording content 99.8 % below 2.7 kHz; 2.7k x 3.0 x 2.38 = 19.3 kHz <
+22.05 kHz) and cancels 19 of the ~31-semitone offset. Measured on the built tree (`snes_spc_route_audit wav
+ff5 <spc> 2 <dir> 20`, 13.5 s window): rendered channel-3 centroid **130 Hz -> 403 Hz**, band profile
+40.1/26.6/17.9/8.8/6.6 % -> **17.8/22.9/30.0/15.1/9.2 %**, cosine against the recording's own octave bands
+**0.576 -> 0.843**, RMS 588 -> 557 (not quieter; the old version's energy was sub-bass). The residual ~1 octave
+below the recording is the honest limit of the +19 trade, and going to +21 would put the top note at 21.6 kHz
+(Nyquist 22.05 kHz) for ~2 semitones — not shipped.
 
 ## 5. The open question, stated honestly
 
