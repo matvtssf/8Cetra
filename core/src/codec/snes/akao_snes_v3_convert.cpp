@@ -1882,7 +1882,8 @@ base::Result<Sequence> convertFf5SongToFf7(const Ff5Song& song,
         // stream begins `$EA 3` at tick 384, but the converter wrote `srcnDp` -- 33 for that track -- at
         // tick 0, so a completely different sample played until the first real $EA. The driver's own
         // zero-page cell is stale for a track that sets its instrument later; the first $EA is the fact.
-        int program = firstProgramChange >= 0 ? firstProgramChange : static_cast<int>(source.srcnDp);
+        const int rawProgram = firstProgramChange >= 0 ? firstProgramChange : static_cast<int>(source.srcnDp);
+        int program = rawProgram;
         tally.bump(firstProgramChange >= 0
                        ? "a track whose first $EA is after tick 0 starts on THAT program (measured: srcnDp "
                          "is stale there)"
@@ -1902,11 +1903,12 @@ base::Result<Sequence> convertFf5SongToFf7(const Ff5Song& song,
         // envelope added to the $EA handler never fires for them and they play on whatever the synthesiser holds.
         // This is the other place the instrument is chosen, so it is the other place its envelope belongs.
         //
-        // The slot index is `srcnDp - 32` for the same reason as in the $EA path -- FF5's sample slots are 32 to
-        // 41 and $1AC0 holds ten entries in that order -- and a value outside that range emits nothing rather
-        // than indexing off the end or inventing an envelope.
-        if (build.instruments != nullptr && source.srcnDp >= 32) {
-          const std::size_t slot = static_cast<std::size_t>(source.srcnDp - 32);
+        // The slot index is `rawProgram - 32` for the same reason as in the $EA path -- FF5's sample slots are 32
+        // to 41 and $1AC0 holds ten entries in that order, and when `firstProgramChange` won over a stale
+        // `srcnDp` (e.g. Musica Machina track 3: first $EA is 3, stale srcnDp is 33), the envelope must match the
+        // chosen instrument (`rawProgram`), not the stale zero-page byte.
+        if (build.instruments != nullptr && rawProgram >= 32) {
+          const std::size_t slot = static_cast<std::size_t>(rawProgram - 32);
           if (slot < build.instruments->slotAdsr.size()) {
             const auto& e = build.instruments->slotAdsr[slot];
             if (e[0] != 0 || e[1] != 0) {
@@ -1917,6 +1919,8 @@ base::Result<Sequence> convertFf5SongToFf7(const Ff5Song& song,
               build.pushRaw(0xAD, Category::Control, "AdsrAttack", {kFf5AttackRateToFf7[ar]});
               build.pushRaw(0xB0, Category::Control, "AdsrDecaySustain",
                             {kFf5DecayRateToFf7[dr], static_cast<std::uint8_t>((sl * 2) + 1)});
+              build.pushRaw(0xBB, Category::Control, "AdsrSustainMode",
+                            {sr == 0 ? kFf5SustainModeHold : kFf5SustainModeDecrease});
               build.pushRaw(0xB1, Category::Control, "AdsrSustainRate", {kFf5SustainRateToFf7[sr]});
               tally.bump("a track's tick-0 instrument also emits ITS OWN envelope from $1AC0, converted");
             }

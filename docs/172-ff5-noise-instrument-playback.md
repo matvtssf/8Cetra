@@ -186,3 +186,49 @@ build plays.
 seed) is answered by the ruling above. `wave/noise2.wav` is retired for the FF5 target. The reference-loop
 machinery stays in the code for the CT SRCN-7 trade and for PS1/PS2 exports, where the target has no driver
 side; it is not used by the FF5/SD2 playback route any more.
+
+## 7. VERIFICATION OF THE 112 kHz CANDIDATE AND SAMPLE/TONE FIXES ACROSS FF5, FF6, AND CT (2026-11-10)
+
+1. **Why the 112,000 Hz widening for FF5 slot 4 ("sfx4") was reverted in favor of 56,000 Hz**:
+   - At `112,000 Hz` storage, the rate-tuning fold (`12 * log2(112000 / 44100) = +16.14 st`) shifts slot 4's
+     `unityKey` down from `65` (at 56 kHz) to `53` (`fine +14`).
+   - On `127 Musica Machina` Track 2 (channel 3), the track plays **key 84** eight times (`ticks 528..1872`)
+     and begins its 63-semitone descending sweep (`key 84 -> 21`) at **key 84** (`tick 1920`).
+   - At `unityKey = 53, fine +14`, key 84 requests a PSX pitch register of **24,719 (`0x608F`)**, which exceeds
+     `kPitchMax = 0x4000` (`16,384`) by +6.1 semitones! Whenever `pitchRange_` is `Clamp` OR on any slurred note
+     (`Player::advance` on `cue.slur` in `core/src/play/player.cpp` previously called `bank_->pitchFor` without
+     forwarding `pitchRange_ == PitchRange::WrapSnes, unboundedPitch_`), key 84 clamped to `16,383` (6.1 semitones
+     flat).
+   - At `56,000 Hz` storage (`unityKey = 65, fine +14`), key 84 requests register **12,175 < 16,384**, so every
+     note on Track 2 stays inside the 14-bit SPU pitch ceiling without clamping or wrapping. `Player::advance`
+     now also forwards `pitchRange_ == PitchRange::WrapSnes, unboundedPitch_` on slurred notes.
+
+2. **Why the FF5 ROM route played wrong tones/loops on resident samples (`sfx4`, `sfx5`, `sfx6`)**:
+   - `buildFf5BankForImport` (`core/src/play/akao_bank.cpp`) had two remaining defects on the ROM route:
+     - It still attached the 64-frame `wave/noise2.wav` reference animation to library row 4 (`sfx5`, DIR slot 4),
+       overwriting the cartridge's 45-byte seed with dark `415 Hz` cuts (`97.1 % < 0.9 kHz`). Removed.
+     - It prepended the driver's 9-byte silent header block (`0x02`) to resident rows (`usedBySongs >= 67`) so
+       their length matched ARAM (`36 -> 45` bytes for slot 4, `54 -> 63` bytes for slot 3), but forgot to add `+9`
+       to `s.loopOffset` (`18 -> 27`). That caused the ROM route to loop slot 3 and slot 4 across **two blocks
+       (32 samples)** instead of **one block (16 samples)**, playing one octave too low on the ROM route. Fixed
+       (`loopBlock = (s.loopOffset + (residentRow ? 9u : 0u)) / 9u`).
+     - Resident slots `5..7` (`$48D8, $48EA, $48FC`) had `programMap[5..7] == -1` on pure ROM imports (when no
+       `.spc` snapshot is supplied), causing `$EA 06` (Track 3 of `127 Musica Machina` at tick 1920) to fall back
+       to `6 % articulationCount` (a melodic instrument). Unmapped slots `5..7` now point to resident pulse rows
+       `0..2`, and V3 resident slots `< 32` in `buildSnesSpcSlotBankForImport` use the V3 family default envelope
+       (`$FF/$E0` via `akaoSnesEnvelopeFor`) instead of FF4's GAIN-declick release.
+   - In `akao_snes_v3_convert.cpp`, when a track's `firstProgramChange` overrides a stale snapshot `srcnDp` at
+     tick 0 (e.g. Track 3 of `127 Musica Machina`), the prologue now looks up the `$1AC0` envelope using
+     `rawProgram` rather than the stale `source.srcnDp` and emits `0xBB AdsrSustainMode`.
+
+3. **Why Song List previews and FF6 / Chrono Trigger ROM imports played wrong samples or lacked streamed noise**:
+   - `MainWindow::previewPlaySong` (`ui/shell.cpp`) left `opts.replaceSoundbank = false` (and
+     `snesOptions.replaceSoundbank = false` on SNTp ISO SNES rows) when decoding a SNES ROM song for preview,
+     which mapped instruments to FF7 General MIDI program numbers while playing through the native SNES bank.
+     Fixed by setting `replaceSoundbank = true`.
+   - `buildFf6BankForImport` (`core/src/play/akao_bank.cpp`) and `buildSnesRomSlotBankForImport`
+     (`core/src/play/snes_auto_bank.cpp`) did not attach `buildStreamedNoiseAnimation` to the 45-byte resident
+     noise seed (`kStreamedNoiseInstruments`, row 4 / slot 4) on the ROM route, so FF6 and CT ROM songs that
+     select program 4 lacked the streamed noise animation that `.spc` imports had. Both ROM bank builders now
+     attach the streamed noise animation to that row.
+

@@ -3252,7 +3252,8 @@ void Player::apply(const Cue& cue) noexcept {
         if (bank_ && !bank_->empty()) {
           // The rate is passed because the register is a step per OUTPUT sample - see the note on
           // AkaoBank::pitchFor. Without it the bank path is 147 cents sharp at 48000 Hz.
-          voice.pitch = bank_->pitchFor(cue.a, artIndex, sampleRate_);
+          voice.pitch = bank_->pitchFor(cue.a, artIndex, sampleRate_, pitchRange_ == PitchRange::WrapSnes,
+                                        unboundedPitch_);
         } else {
           voice.pitch = pitchFor(cue.a, instruments[artIndex], sampleRate_);
         }

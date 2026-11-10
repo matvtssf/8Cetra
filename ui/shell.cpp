@@ -13655,6 +13655,7 @@ void MainWindow::previewPlaySong(int row) {
     akseq::codec::snes::SnesImportOptions opts{};
     opts.reverbType = 7;
     opts.convertSwellsToExpressionFade = true;
+    opts.replaceSoundbank = true;
     // AN EFFECT PREVIEWS THROUGH THE SAME DRIVER, OPTIONS AND TARGET RULES (docs/124 D3); only the decode
     // call differs, and the effect's own index space goes back to `decodeRomSoundEffect`.
     akseq::base::Result<akseq::codec::akao::Sequence> decoded;
@@ -13768,6 +13769,7 @@ void MainWindow::previewPlaySong(int row) {
       akseq::codec::snes::SnesImportOptions snesOptions{};
       snesOptions.reverbType = 7;
       snesOptions.convertSwellsToExpressionFade = true;
+      snesOptions.replaceSoundbank = true;
       const auto& snesEntry = sntpIsoSnesSongs_[static_cast<std::size_t>(ref.index)];
       auto decoded = importDriver->decodeRomSong(sntpIsoSnesRom_, snesEntry.index, snesOptions);
       if (!decoded.ok()) {

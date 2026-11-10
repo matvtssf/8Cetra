@@ -2823,7 +2823,7 @@ const std::array<std::uint8_t, 8> ff5DefaultEnvelope =
       // per-song reading has to detect is never there, every offset came out exactly 9 too large, and the
       // builder's `loopBlock >= blocks` guard then reset them to 0. The library was generated from REAL
       // snapshots, where the delimiter is visible, so it is the side that can answer this.
-      std::size_t loopBlock = s.loopOffset / 9u;
+      std::size_t loopBlock = (s.loopOffset + (residentRow ? 9u : 0u)) / 9u;
       const std::size_t blocks = source.size() / 16u;
       if (loopBlock >= blocks) loopBlock = 0;
       sourceLoop = loopBlock * 16u;
@@ -2999,48 +2999,10 @@ const std::array<std::uint8_t, 8> ff5DefaultEnvelope =
     bank.samples.insert(bank.samples.end(), encoded.blocks.begin(), encoded.blocks.end());
     cursor += static_cast<std::uint32_t>(encoded.blocks.size());
 
-    // THE STREAMED-NOISE INSTRUMENT RIDES ITS ROW ON THE ROM ROUTE TOO (2026-11-09). The uploaded form of
-    // a resident record is byte-equal to the snapshot's DIR payload, so hashing it here identifies the
-    // resident SFX noise sample (the pinned sha256) exactly as the slot bank does, and the animation is
-    // attached to THIS row with its own geometry: loop == start (the whole row is the stream), the row's
-    // encoded run as the loop region, and a level matched to the decoded record. Without this the ROM
-    // route played the static captured sample -- the user's "no streamed noise" on Musica Machina and The
-    // Prelude of Empty Skies.
-    if (residentRow) {
-      base::Sha256 uploadedHash;
-      uploadedHash.update(uploaded);
-      const std::array<std::uint8_t, 32> uploadedDigest = uploadedHash.finish();
-      bool isNoiseInstrument = false;
-      for (std::size_t k = 0; k < snes::kStreamedNoiseInstrumentCount; ++k) {
-        const snes::StreamedNoiseInstrumentRow& instrument = snes::kStreamedNoiseInstruments[k];
-        if (instrument.payloadSha256 != nullptr &&
-            std::memcmp(uploadedDigest.data(), instrument.payloadSha256, uploadedDigest.size()) == 0) {
-          isNoiseInstrument = true;
-          break;
-        }
-      }
-      if (isNoiseInstrument) {
-        double power = 0.0;
-        for (const std::int16_t sample : brr.pcm) {
-          power += static_cast<double>(sample) * sample;
-        }
-        StreamedNoiseRequest request;
-        request.row = art;
-        request.rowPsxBytes = static_cast<std::uint32_t>(encoded.blocks.size());
-        request.targetRms = std::sqrt(power / static_cast<double>(brr.pcm.size()));
-        request.referencePcm = std::span<const std::int16_t>(snes::kStreamedNoiseReferencePcm,
-                                                             snes::kStreamedNoiseReferenceCount);
-        request.referenceRateHz = snes::kStreamedNoiseReferenceRateHz;
-        request.updateHz = snes::kStreamedNoiseUpdateHz;
-        request.frameCount = snes::kStreamedNoiseFrameCount;
-        StreamedSampleAnimationResult animation = buildStreamedNoiseAnimation(request);
-        if (animation.ok) {
-          bank.streamedSamples.push_back(std::move(animation.sample));
-        } else if (detail != nullptr) {
-          *detail += "; the resident streamed-noise row was refused: " + animation.error;
-        }
-      }
-    }
+    // THE FF5 ROM ROUTE PLAYS THE CARTRIDGE'S OWN 45-BYTE SEED DIRECTLY (2026-11-09, docs/172). The 64-frame
+    // `wave/noise2.wav` animation that used to be attached here replaced the bright cartridge seed (centroid
+    // ~5.5 kHz) with 1 ms cuts of a dark reference recording (centroid 415 Hz, 97.1% < 0.9 kHz), which is why
+    // the ROM pass sounded dark and garbled even after the `.spc` slot bank dropped the animation.
   }
 
   bank.sampleSize = static_cast<std::uint32_t>(bank.samples.size());
@@ -3189,6 +3151,16 @@ const std::array<std::uint8_t, 8> ff5DefaultEnvelope =
         }
       }
       bank.sampleSize = static_cast<std::uint32_t>(bank.samples.size());
+    }
+  }
+  // When no snapshot is supplied (pure ROM import), `spcForMap` has no ARAM resident block at $4800..$490E
+  // and `kFf5SlotMap` leaves resident slots 5..7 unmapped (-1) because the 40-row library stores only the
+  // five resident rows 0..4 ($4800, $4824, $4848, $486C, $48AB). Point slots 5..7 at the resident pulse rows
+  // 0..2 so a song that selects $EA 05 / $EA 06 on the ROM route (e.g. 127 Musica Machina Track 3 at tick
+  // 1920) never falls back to `program % articulationCount` (a melodic instrument).
+  for (std::size_t slot = 5; slot < 8u && slot < bank.programMap.size(); ++slot) {
+    if (bank.programMap[slot] < 0 && bank.programMap[slot - 5u] >= 0) {
+      bank.programMap[slot] = bank.programMap[slot - 5u];
     }
   }
 
@@ -3671,6 +3643,32 @@ std::shared_ptr<const AkaoBank> buildFf6BankForImport(std::span<const std::uint8
 
     bank.samples.insert(bank.samples.end(), encoded.blocks.begin(), encoded.blocks.end());
     cursor += static_cast<std::uint32_t>(encoded.blocks.size());
+
+    // THE STREAMED NOISE INSTRUMENT ON THE FF6 ROM ROUTE. Library row 5 (`i == 4`, 45-byte resident noise
+    // seed, sha256 88e538cc...) is the same sample `buildSnesSpcSlotBankForImport` animates on `.spc` files;
+    // attach the 64-frame reference stream here too so FF6 ROM imports and Song List previews have the
+    // working noise stream.
+    if (i == 4 && s.lengthBytes == 45 && codec::snes::kStreamedNoiseReferenceCount > 0 &&
+        codec::snes::kStreamedNoiseFrameCount > 0) {
+      StreamedNoiseRequest request;
+      request.row = art;
+      request.rowPsxBytes = static_cast<std::uint32_t>(encoded.blocks.size());
+      double sumSq = 0.0;
+      for (const std::int16_t v : source) {
+        const double d = static_cast<double>(v);
+        sumSq += d * d;
+      }
+      request.targetRms = source.empty() ? 0.0 : std::sqrt(sumSq / static_cast<double>(source.size()));
+      request.referencePcm = std::span<const std::int16_t>(codec::snes::kStreamedNoiseReferencePcm,
+                                                           codec::snes::kStreamedNoiseReferenceCount);
+      request.referenceRateHz = codec::snes::kStreamedNoiseReferenceRateHz;
+      request.updateHz = codec::snes::kStreamedNoiseUpdateHz;
+      request.frameCount = codec::snes::kStreamedNoiseFrameCount;
+      StreamedSampleAnimationResult animation = buildStreamedNoiseAnimation(request);
+      if (animation.ok) {
+        bank.streamedSamples.push_back(std::move(animation.sample));
+      }
+    }
   }
 
   bank.sampleSize = static_cast<std::uint32_t>(bank.samples.size());

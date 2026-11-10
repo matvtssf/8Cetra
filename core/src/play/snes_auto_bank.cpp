@@ -1221,11 +1221,15 @@ std::shared_ptr<const AkaoBank> buildSnesAutoBankForImport(std::span<const std::
 
   // THE STREAMED NOISE INSTRUMENT ON THE GENERIC ROUTE TOO (see the slot bank's block and docs/94 6D4.6).
   // The resident SFX noise sample is recognised by its payload sha256 and its CONTENTS are streamed by the
-  // Player; exports keep the captured static sample. This is the route an FF5 `.spc` open uses when no
-  // per-game builder claims it -- without this, FF5 "Musica Machina" would play the sample statically while
-  // FF6/CT streamed it. A ROM-only bank has no `.spc` image to read the payload from, so it skips here.
+  // Player for V4 (FF6/CT) snapshots; FF5/SD2 keep the cartridge's own 45-byte seed (docs/172).
   std::size_t autoNoiseRows = 0;
+  bool autoBankIsV4 = false;
   if (!spc.empty()) {
+    if (const auto snap = snes::SpcSnapshot::fromBytes(spc); snap.ok()) {
+      autoBankIsV4 = snes::probeFf6SpcAram(snap.value.aram()).isFf6;
+    }
+  }
+  if (!spc.empty() && autoBankIsV4) {
     for (std::size_t i = 0; i < bank.articulations.size(); ++i) {
       const AkaoArticulation& art = bank.articulations[i];
       if (art.sourceBrrBytes == 0 || art.sourceBrrOffset + art.sourceBrrBytes > spc.size()) continue;
@@ -1565,6 +1569,13 @@ std::shared_ptr<const AkaoBank> buildSnesSpcSlotBankForImport(std::span<const st
     const bool fullSlotPage =
         probe.isFf6 && (probe.variant == snes::Ff6Variant::ChronoTrigger ||
                         probe.variant == snes::Ff6Variant::FinalFantasy6);
+    // For V3 (FF5/SD2), the resident slots 0..7 carry the driver's default ADSR ($FF/$E0 at ARAM $1A80) and
+    // go through `akaoSnesEnvelopeFor(0xFF, 0xE0)` (sustain level 0x0F, hold mode 0x01, exponential release
+    // rate 6) rather than `ff4AdsrFields()`'s GAIN-declick release 4 (docs/46 section 5).
+    if (v3SlotIndexMinus32 && piece.slot < 32u) {
+      art.adsrFields = akaoSnesEnvelopeFor(0xFFu, 0xE0u);
+      art.adsr = adsrFromFields(art.adsrFields.data());
+    }
     if (adsrAt != 0 && (fullSlotPage || v3SlotIndexMinus32)) {
       // CT's and FF6's pages are indexed by the FULL slot number; the V3 pages are indexed by
       // (slot - 32), because they hold ten entries for song slots 32..41.
@@ -2511,6 +2522,49 @@ std::shared_ptr<const AkaoBank> buildSnesRomSlotBankForImport(std::span<const st
           (void)replaceStreamedRowWithReferenceLoop(bank, row, &ignored);
           break;
         }
+      }
+    }
+    // ATTACH THE STREAMED-NOISE ANIMATION TO SLOT 4 ON THE CT CARTRIDGE ROUTE, matching what
+    // `buildSnesSpcSlotBankForImport` attaches via `kStreamedNoiseInstruments` on `.spc` captures so songs
+    // that select program 4 (e.g. 999 Voice of Lavos) stream the noise reference on the ROM route too.
+    for (std::size_t row = 0; row < bank.articulations.size(); ++row) {
+      const AkaoArticulation& art = bank.articulations[row];
+      if (art.sourceBrrBytes == 0 ||
+          static_cast<std::uint64_t>(art.sourceBrrOffset) + art.sourceBrrBytes > rom.size()) {
+        continue;
+      }
+      const std::span<const std::uint8_t> payload = rom.subspan(art.sourceBrrOffset, art.sourceBrrBytes);
+      base::Sha256 payloadHash;
+      payloadHash.update(payload);
+      const std::array<std::uint8_t, 32> digest = payloadHash.finish();
+      bool isNoiseInstrument = false;
+      for (std::size_t i = 0; i < codec::snes::kStreamedNoiseInstrumentCount; ++i) {
+        const codec::snes::StreamedNoiseInstrumentRow& instrument = codec::snes::kStreamedNoiseInstruments[i];
+        if (instrument.payloadSha256 != nullptr &&
+            std::memcmp(digest.data(), instrument.payloadSha256, digest.size()) == 0) {
+          isNoiseInstrument = true;
+          break;
+        }
+      }
+      if (!isNoiseInstrument) continue;
+      std::uint32_t endAbs = bank.spuDest + static_cast<std::uint32_t>(bank.samples.size());
+      for (const AkaoArticulation& other : bank.articulations) {
+        if (other.spuStart > art.spuStart && other.spuStart < endAbs) endAbs = other.spuStart;
+      }
+      if (endAbs <= art.spuStart) continue;
+      const std::uint32_t rowPsxBytes = endAbs - art.spuStart;
+      StreamedNoiseRequest request;
+      request.row = art;
+      request.rowPsxBytes = rowPsxBytes;
+      request.targetRms = capturedRowRms(bank, art.spuStart, rowPsxBytes);
+      request.referencePcm = std::span<const std::int16_t>(codec::snes::kStreamedNoiseReferencePcm,
+                                                           codec::snes::kStreamedNoiseReferenceCount);
+      request.referenceRateHz = codec::snes::kStreamedNoiseReferenceRateHz;
+      request.updateHz = codec::snes::kStreamedNoiseUpdateHz;
+      request.frameCount = codec::snes::kStreamedNoiseFrameCount;
+      StreamedSampleAnimationResult animation = buildStreamedNoiseAnimation(request);
+      if (animation.ok) {
+        bank.streamedSamples.push_back(std::move(animation.sample));
       }
     }
   }
