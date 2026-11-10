@@ -269,6 +269,7 @@ class PianoRollView : public QAbstractScrollArea {
   [[nodiscard]] int horizontalOffset() const;
 
  signals:
+  void toolChanged(akseq::ui::PianoRollTool tool);
   void pianoKeyClicked(int key);
   // THE KEY IS UP. Emitted on mouse release after a keyboard press, so the shell can stop the audition —
   // key-on on press, key-off on release, the user's own wording — rather than the old fixed-length blip.

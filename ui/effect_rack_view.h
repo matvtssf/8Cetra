@@ -94,6 +94,7 @@ using RackNodeEditHandler = std::function<bool(const RackNodeEdit&)>;
 // way ui/envelope_pane.h holds `Knob`, so the class stays out of the interface and can be changed with the
 // drawing it exists for. One class serves both kinds of page, which is what keeps their curves identical.
 class LaneCanvas;
+enum class PianoRollTool;
 
 class EffectRackView : public QWidget {
   Q_OBJECT
@@ -258,6 +259,20 @@ class EffectRackView : public QWidget {
   [[nodiscard]] bool selectFirstCrossfadeNodeForCheck(int index);
   // Select a tab, so the check can walk every page rather than only the one that happens to be showing.
   void selectTab(int index);
+
+  void setTool(PianoRollTool tool);
+  [[nodiscard]] PianoRollTool currentTool() const noexcept;
+  [[nodiscard]] bool hasSelectedNodes() const;
+  [[nodiscard]] bool deleteSelectedNodes();
+  [[nodiscard]] std::size_t selectedNodeCount() const;
+  [[nodiscard]] bool hasFocusOrChildFocus() const;
+  [[nodiscard]] bool selectMarqueeForCheck(int tabIndex, const QRect& box);
+  [[nodiscard]] bool selectMarqueeForCheck(const QRect& box);
+
+ signals:
+  void toolChanged(akseq::ui::PianoRollTool tool);
+
+ public:
   [[nodiscard]] double lastPaintMs() const;
 
   [[nodiscard]] QStackedWidget* stackWidget() const noexcept { return stack_; }
@@ -369,6 +384,7 @@ class EffectRackView : public QWidget {
   // The last paint any page did, in milliseconds. Written by the page, read by the self-test: a widget
   // that paints in 40 ms is a widget that will feel broken long before anyone can measure it by eye.
   double lastPaintMs_ = 0.0;
+  PianoRollTool currentTool_{};
 };
 
 // THE RACK'S TWO MODALS, CONSTRUCTED BUT NOT SHOWN, for `--shot-dialog addeffect|deleteconfirm`. Their classes

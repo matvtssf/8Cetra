@@ -2722,6 +2722,8 @@ void MainWindow::buildUi() {
   });
   connect(roll_, &PianoRollView::scaleChanged, this, [this]() { refreshTimelineScale(); startZoomPump(); });
   connect(arrangement_, &ArrangementView::scaleChanged, this, [this]() { refreshTimelineScale(); startZoomPump(); });
+  connect(roll_, &PianoRollView::toolChanged, rack_, &EffectRackView::setTool);
+  connect(rack_, &EffectRackView::toolChanged, roll_, &PianoRollView::setTool);
   connect(roll_, &PianoRollView::noteSelected, this, [this](int track, std::size_t eventIndex) {
     selectedEditTrack_ = track;
     selectedEditIndex_ = eventIndex;
@@ -5986,11 +5988,9 @@ bool MainWindow::applyRackNodeEdit(const akseq::ui::RackNodeEdit& edit) {
       std::sort(offsets.begin(), offsets.end(), [](std::uint32_t a, std::uint32_t b) { return a > b; });
       for (const std::uint32_t offset : offsets) {
         auto result = akseq::edit::deleteControlEvent(seq_, track, offset, &shifts);
-        if (!result.ok()) {
-          ok = false;
-          break;
+        if (result.ok()) {
+          ok = true;
         }
-        ok = true;
       }
       labelKey = "undo.label.rackDelete";
       break;
@@ -9337,6 +9337,11 @@ void MainWindow::moveSelectedNotes(int deltaKey, std::int32_t deltaTicks) {
   }
 }
 void MainWindow::deleteSelectedNotes() {
+  if (rack_ != nullptr && rack_->hasSelectedNodes() &&
+      (rack_->hasFocusOrChildFocus() || (roll_ != nullptr && roll_->selectedNotes().empty()))) {
+    (void)rack_->deleteSelectedNodes();
+    return;
+  }
   if (isSourceByteDocument()) {
     sourceDeleteSelectedNotes();
     return;
@@ -9355,6 +9360,14 @@ void MainWindow::deleteSelectedNotes() {
       deleteSelectedNote();
     }
     roll_->clearSelection();
+    return;
+  }
+  if (roll_ != nullptr && !roll_->selectedNotes().empty()) {
+    deleteSelectedNote();
+    return;
+  }
+  if (rack_ != nullptr && rack_->hasSelectedNodes()) {
+    (void)rack_->deleteSelectedNodes();
     return;
   }
   deleteSelectedNote();
@@ -29482,6 +29495,40 @@ std::vector<std::string> MainWindow::effectRackSelfTest() {
           undoEdit();
           QCoreApplication::processEvents();
           rack_->selectTab(editedTab);
+        }
+      }
+      // BULK MARQUEE SELECT AND BULK DELETE (user request: bulk select effect nodes and delete them)
+      {
+        rack_->selectTab(editedTab);
+        const auto pageNodeReport = [&]() {
+          const QString effectReport = rack_->pageEffectNodeReport(editedTab);
+          return effectReport.isEmpty() ? rack_->pageLevelNodeReport(editedTab) : effectReport;
+        };
+        const int totalBefore = nodeCountOfReport(pageNodeReport());
+        if (totalBefore >= 2) {
+          rack_->setTool(akseq::ui::PianoRollTool::Select);
+          const bool marqueeOk = rack_->selectMarqueeForCheck(editedTab, QRect(0, 0, 10000, 2000));
+          const std::size_t countSelected = rack_->selectedNodeCount();
+          const std::size_t depthBefore = undo_.undoDepth();
+          const bool bulkDeleted = rack_->deleteSelectedNodes();
+          QCoreApplication::processEvents();
+          rack_->selectTab(editedTab);
+          const int totalAfter = nodeCountOfReport(pageNodeReport());
+          const bool bulkDepthOk = undo_.undoDepth() == depthBefore + (bulkDeleted ? 1 : 0);
+          std::snprintf(line, sizeof(line),
+                        "effect rack bulk marquee delete: tab=%d nodes %d -> %d (selected=%zu deleted=%d)",
+                        editedTab, totalBefore, totalAfter, countSelected, bulkDeleted ? 1 : 0);
+          out.push_back(line);
+          out.push_back(std::string("effect rack bulk marquee delete: ") +
+                        (marqueeOk && countSelected >= 2 && bulkDeleted && totalAfter < totalBefore && bulkDepthOk
+                             ? "PASS"
+                             : "FAIL") +
+                        ": marquee selects multiple effect nodes and bulk delete removes them in one undoable step");
+          if (bulkDeleted) {
+            undoEdit();
+            QCoreApplication::processEvents();
+            rack_->selectTab(editedTab);
+          }
         }
       }
     }

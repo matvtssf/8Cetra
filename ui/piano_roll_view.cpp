@@ -1907,9 +1907,12 @@ int PianoRollView::pitchKeyAtY(int y) const {
 }
 
 void PianoRollView::setTool(PianoRollTool tool) {
+  if (currentTool_ == tool) return;
   currentTool_ = tool;
   const QPoint pos = viewport()->mapFromGlobal(QCursor::pos());
   updateHoverCursor(pos, QGuiApplication::keyboardModifiers());
+  viewport()->update();
+  emit toolChanged(tool);
 }
 
 void PianoRollView::showToolPopup(const QPoint& globalPos) {

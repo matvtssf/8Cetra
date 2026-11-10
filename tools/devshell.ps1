@@ -32,9 +32,11 @@ Enter-VsDevShell -VsInstallPath $vsInstall -SkipAutomaticLocation -DevCmdArgumen
 
 # Qt: needed to link (CMake finds it through -DCMAKE_PREFIX_PATH) and to run the GUI, which loads
 # its DLLs from PATH. Kept out of the CMake cache so the cache stays portable.
-$qtBin = 'C:\Qt\6.12.0\msvc2022_64\bin'
-if (Test-Path -LiteralPath $qtBin) {
-    $env:Path = "$qtBin;$env:Path"
+foreach ($candidate in @('C:\Qt\6.12.0\win64_msvc2022_64\bin', 'C:\Qt\6.12.0\msvc2022_64\bin')) {
+    if (Test-Path -LiteralPath $candidate) {
+        $env:Path = "$candidate;$env:Path"
+        break
+    }
 }
 
 # ctest and ninja ship beside CMake inside Visual Studio, not on the system PATH.

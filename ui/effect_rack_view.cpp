@@ -58,6 +58,7 @@
 #include <functional>
 #include <limits>
 #include <string>
+#include <unordered_set>
 
 namespace akseq::ui {
 
@@ -825,6 +826,7 @@ class LaneCanvas : public QWidget {
     switchInfo_->setTheme(theme_);
     switchInfo_->hide();
     setMouseTracking(true);
+    setFocusPolicy(Qt::StrongFocus);
   }
 
   void setTheme(const Theme& theme) {
@@ -875,7 +877,94 @@ class LaneCanvas : public QWidget {
   void setSnapToNote(bool on) { snapToNote_ = on; }
   void setGridSnapTicks(int ticks) { gridSnapTicks_ = ticks; }
   void setRackView(EffectRackView* view) { rackView_ = view; }
-  void setTool(PianoRollTool tool) { currentTool_ = tool; }
+  void setTool(PianoRollTool tool);
+  void updateCursor() {
+    if (page_ < 2) {
+      unsetCursor();
+      return;
+    }
+    if (currentTool_ == PianoRollTool::Pencil) {
+      setCursor(getPencilCursor());
+    } else if (currentTool_ == PianoRollTool::Select || currentTool_ == PianoRollTool::Delete) {
+      setCursor(Qt::CrossCursor);
+    } else {
+      unsetCursor();
+    }
+  }
+  void clearNodeSelection() {
+    selectedLevelNodes_.clear();
+    selectedEffectNodes_.clear();
+    selectedSwitchPoints_.clear();
+    selectedLevelNode_ = -1;
+    selectedEffectNode_ = -1;
+    selectedPoint_ = -1;
+  }
+  [[nodiscard]] bool hasSelection() const {
+    if (isSwitchPage()) return !selectedSwitchPoints_.empty() || selectedPoint_ >= 0;
+    if (kind_ == EffectKind::Volume) return !selectedLevelNodes_.empty() || selectedLevelNode_ >= 0;
+    return !selectedEffectNodes_.empty() || selectedEffectNode_ >= 0;
+  }
+  [[nodiscard]] std::size_t selectedNodeCount() const {
+    if (isSwitchPage()) {
+      return !selectedSwitchPoints_.empty() ? selectedSwitchPoints_.size() : (selectedPoint_ >= 0 ? 1 : 0);
+    }
+    if (kind_ == EffectKind::Volume) {
+      return !selectedLevelNodes_.empty() ? selectedLevelNodes_.size() : (selectedLevelNode_ >= 0 ? 1 : 0);
+    }
+    return !selectedEffectNodes_.empty() ? selectedEffectNodes_.size() : (selectedEffectNode_ >= 0 ? 1 : 0);
+  }
+  void selectSingleNode(int index) {
+    clearNodeSelection();
+    if (index < 0) return;
+    if (isSwitchPage()) {
+      selectedSwitchPoints_.insert(index);
+      selectedPoint_ = index;
+    } else if (kind_ == EffectKind::Volume) {
+      selectedLevelNodes_.insert(index);
+      selectedLevelNode_ = index;
+    } else {
+      selectedEffectNodes_.insert(index);
+      selectedEffectNode_ = index;
+    }
+  }
+  void toggleNodeSelected(int index) {
+    if (index < 0) return;
+    if (isSwitchPage()) {
+      if (selectedSwitchPoints_.count(index) > 0) {
+        selectedSwitchPoints_.erase(index);
+        if (selectedPoint_ == index) {
+          selectedPoint_ = selectedSwitchPoints_.empty() ? -1 : *selectedSwitchPoints_.begin();
+        }
+      } else {
+        selectedSwitchPoints_.insert(index);
+        selectedPoint_ = index;
+      }
+    } else if (kind_ == EffectKind::Volume) {
+      if (selectedLevelNodes_.count(index) > 0) {
+        selectedLevelNodes_.erase(index);
+        if (selectedLevelNode_ == index) {
+          selectedLevelNode_ = selectedLevelNodes_.empty() ? -1 : *selectedLevelNodes_.begin();
+        }
+      } else {
+        selectedLevelNodes_.insert(index);
+        selectedLevelNode_ = index;
+      }
+    } else {
+      if (selectedEffectNodes_.count(index) > 0) {
+        selectedEffectNodes_.erase(index);
+        if (selectedEffectNode_ == index) {
+          selectedEffectNode_ = selectedEffectNodes_.empty() ? -1 : *selectedEffectNodes_.begin();
+        }
+      } else {
+        selectedEffectNodes_.insert(index);
+        selectedEffectNode_ = index;
+      }
+    }
+  }
+  [[nodiscard]] bool pointSelected(int index) const {
+    if (selectedSwitchPoints_.count(index) > 0) return true;
+    return selectedPoint_ == index;
+  }
   // THE USER-FACING WORD for an effect kind comes from `effect_names.h` (catalog), not from the core's
   // `effectKindName()`: that one is the format identifier the docs and --report use (L-10). The two must not
   // be interchanged — a lane label is UI text, a report field is not.
@@ -1150,6 +1239,7 @@ class LaneCanvas : public QWidget {
     movedHintFrom_ = fromOffset;
     movedHintTo_ = toOffset;
   }
+  [[nodiscard]] bool selectMarqueeForCheck(const QRect& box);
 
  protected:
   void paintEvent(QPaintEvent* event) override;
@@ -1158,6 +1248,7 @@ class LaneCanvas : public QWidget {
   void mousePressEvent(QMouseEvent* event) override;
   void mouseMoveEvent(QMouseEvent* event) override;
   void mouseReleaseEvent(QMouseEvent* event) override;
+  void keyPressEvent(QKeyEvent* event) override;
   void resizeEvent(QResizeEvent* event) override;
   void wheelEvent(QWheelEvent* event) override;
 
@@ -1190,6 +1281,9 @@ class LaneCanvas : public QWidget {
   void paintLfoScopes(QPainter& p, const QRect& band);
   void paintEffectNodes(QPainter& p, const QRect& band);
   void paintEffectGlyph(QPainter& p, const akseq::edit::EffectNode& node, int x, int y, bool selected);
+  [[nodiscard]] int hitLevelNodeAt(const QPoint& pos) const;
+  [[nodiscard]] int hitEffectNodeAt(const QPoint& pos) const;
+  [[nodiscard]] int hitSwitchPointAt(const QPoint& pos) const;
   [[nodiscard]] bool selectEffectNodeAt(const QPoint& pos);
   // ---- ON/OFF EFFECTS' LEFT PANE (2026-10-20) -------------------------------------------------------
   [[nodiscard]] bool isSwitchPage() const {
@@ -1284,6 +1378,12 @@ class LaneCanvas : public QWidget {
   // A switch page's left pane: name + tick/state + one sentence + a schematic of the mechanism.
   SwitchInfoPanel* switchInfo_ = nullptr;
   int selectedPoint_ = -1;
+  std::unordered_set<int> selectedLevelNodes_;
+  std::unordered_set<int> selectedEffectNodes_;
+  std::unordered_set<int> selectedSwitchPoints_;
+  bool selectingMarquee_ = false;
+  QPoint marqueeStart_;
+  QRect marqueeRect_;
   PianoRollTool currentTool_ = PianoRollTool::Pencil;
   // A DRAG IN FLIGHT: which node, where the button went down, and the tick the ghost line is at. The commit
   // happens on release; the model is not touched before then.
@@ -1770,7 +1870,7 @@ void LaneCanvas::paintLane(QPainter& p, const EffectLane& lane, const QRect& ban
       const auto& pt = lane.points[i];
       const int x = xForTick(pt.tick);
       if (x < band.left() + 1 || x > band.right() - 1) continue;
-      const bool selected = page_ == 2 && static_cast<int>(i) == selectedPoint_;
+      const bool selected = page_ == 2 && pointSelected(static_cast<int>(i));
       // WHILE A DRAG IS IN FLIGHT the selected bar draws the value under the cursor, not the model's value:
       // the page is the drag's feedback, and the model is not written until release.
       const int shownValue = (selected && dragValue_ > 0) ? dragValue_ : pt.value;
@@ -2074,13 +2174,16 @@ void LaneCanvas::paintLane(QPainter& p, const EffectLane& lane, const QRect& ban
 
   // A SELECTED ON/OFF COMMAND ring, the same accent treatment the typed nodes get: the point is one command,
   // and the left pane names it.
-  if (isSwitchPage() && selectedPoint_ >= 0 && selectedPoint_ < static_cast<int>(lane.points.size())) {
-    const auto& point = lane.points[static_cast<std::size_t>(selectedPoint_)];
-    const int x = xForTick(point.tick);
-    const int y = yForValue(point.value);
-    p.setPen(QPen(theme_.accent, 1.8));
-    p.setBrush(Qt::NoBrush);
-    p.drawEllipse(QPointF(x, y), 6.0, 6.0);
+  if (isSwitchPage()) {
+    for (std::size_t i = 0; i < lane.points.size(); ++i) {
+      if (!pointSelected(static_cast<int>(i))) continue;
+      const auto& point = lane.points[i];
+      const int x = xForTick(point.tick);
+      const int y = yForValue(point.value);
+      p.setPen(QPen(theme_.accent, 1.8));
+      p.setBrush(Qt::NoBrush);
+      p.drawEllipse(QPointF(x, y), 6.0, 6.0);
+    }
   }
 
   // Breakpoint dots: distinct action colors and crisp node indicators.
@@ -3025,42 +3128,89 @@ QString LaneCanvas::levelNodeReport() const {
 
 bool LaneCanvas::levelNodeSelected(int index) const {
   if (index < 0 || index >= static_cast<int>(levelNodes_.size())) return false;
-  if (selectedLevelNode_ < 0 || selectedLevelNode_ >= static_cast<int>(levelNodes_.size())) return false;
-  if (index == selectedLevelNode_) return true;
-  const akseq::edit::LevelNode& sel = levelNodes_[static_cast<std::size_t>(selectedLevelNode_)];
+  if (selectedLevelNodes_.count(index) > 0) return true;
+  if (selectedLevelNode_ == index) return true;
+  if (selectedLevelNode_ >= 0 && selectedLevelNode_ < static_cast<int>(levelNodes_.size())) {
+    const akseq::edit::LevelNode& sel = levelNodes_[static_cast<std::size_t>(selectedLevelNode_)];
+    const akseq::edit::LevelNode& node = levelNodes_[static_cast<std::size_t>(index)];
+    if (sel.offset != 0xFFFFFFFFu && sel.offset == node.offset) return true;
+  }
   const akseq::edit::LevelNode& node = levelNodes_[static_cast<std::size_t>(index)];
-  return sel.offset != 0xFFFFFFFFu && sel.offset == node.offset;
+  if (node.offset != 0xFFFFFFFFu) {
+    for (int selIdx : selectedLevelNodes_) {
+      if (selIdx >= 0 && selIdx < static_cast<int>(levelNodes_.size())) {
+        if (levelNodes_[static_cast<std::size_t>(selIdx)].offset == node.offset) return true;
+      }
+    }
+  }
+  return false;
 }
 
 bool LaneCanvas::effectNodeSelected(int index) const {
   if (index < 0 || index >= static_cast<int>(effectNodes_.size())) return false;
-  if (selectedEffectNode_ < 0 || selectedEffectNode_ >= static_cast<int>(effectNodes_.size())) return false;
-  if (index == selectedEffectNode_) return true;
-  const auto& sel = effectNodes_[static_cast<std::size_t>(selectedEffectNode_)];
+  if (selectedEffectNodes_.count(index) > 0) return true;
+  if (selectedEffectNode_ == index) return true;
+  if (selectedEffectNode_ >= 0 && selectedEffectNode_ < static_cast<int>(effectNodes_.size())) {
+    const auto& sel = effectNodes_[static_cast<std::size_t>(selectedEffectNode_)];
+    const auto& node = effectNodes_[static_cast<std::size_t>(index)];
+    if (sel.offset != 0xFFFFFFFFu && sel.offset == node.offset) return true;
+  }
   const auto& node = effectNodes_[static_cast<std::size_t>(index)];
-  return sel.offset != 0xFFFFFFFFu && sel.offset == node.offset;
+  if (node.offset != 0xFFFFFFFFu) {
+    for (int selIdx : selectedEffectNodes_) {
+      if (selIdx >= 0 && selIdx < static_cast<int>(effectNodes_.size())) {
+        if (effectNodes_[static_cast<std::size_t>(selIdx)].offset == node.offset) return true;
+      }
+    }
+  }
+  return false;
 }
 
 std::vector<std::uint32_t> LaneCanvas::selectedNodeOffsets() const {
   std::vector<std::uint32_t> offsets;
   if (page_ != 2) return offsets;
+  const auto addUnique = [&offsets](std::uint32_t off) {
+    if (off != 0xFFFFFFFFu && std::find(offsets.begin(), offsets.end(), off) == offsets.end()) {
+      offsets.push_back(off);
+    }
+  };
   if (isSwitchPage()) {
-    if (!lanes_.empty() && selectedPoint_ >= 0 &&
-        selectedPoint_ < static_cast<int>(lanes_.front().points.size())) {
-      const std::uint32_t offset = lanes_.front().points[static_cast<std::size_t>(selectedPoint_)].offset;
-      if (offset != 0xFFFFFFFFu) offsets.push_back(offset);
+    if (!lanes_.empty()) {
+      const auto& points = lanes_.front().points;
+      for (int idx : selectedSwitchPoints_) {
+        if (idx >= 0 && idx < static_cast<int>(points.size())) {
+          addUnique(points[static_cast<std::size_t>(idx)].offset);
+        }
+      }
+      if (offsets.empty() && selectedPoint_ >= 0 && selectedPoint_ < static_cast<int>(points.size())) {
+        addUnique(points[static_cast<std::size_t>(selectedPoint_)].offset);
+      }
     }
     return offsets;
   }
   if (kind_ == EffectKind::Volume) {
-    if (selectedLevelNode_ < 0 || selectedLevelNode_ >= static_cast<int>(levelNodes_.size())) return offsets;
-    const auto& node = levelNodes_[static_cast<std::size_t>(selectedLevelNode_)];
-    if (node.offset != 0xFFFFFFFFu && !node.readOnly) offsets.push_back(node.offset);
+    for (int idx : selectedLevelNodes_) {
+      if (idx >= 0 && idx < static_cast<int>(levelNodes_.size())) {
+        const auto& node = levelNodes_[static_cast<std::size_t>(idx)];
+        if (!node.readOnly) addUnique(node.offset);
+      }
+    }
+    if (offsets.empty() && selectedLevelNode_ >= 0 && selectedLevelNode_ < static_cast<int>(levelNodes_.size())) {
+      const auto& node = levelNodes_[static_cast<std::size_t>(selectedLevelNode_)];
+      if (!node.readOnly) addUnique(node.offset);
+    }
     return offsets;
   }
-  if (selectedEffectNode_ < 0 || selectedEffectNode_ >= static_cast<int>(effectNodes_.size())) return offsets;
-  const auto& node = effectNodes_[static_cast<std::size_t>(selectedEffectNode_)];
-  if (node.offset != 0xFFFFFFFFu && !node.readOnly) offsets.push_back(node.offset);
+  for (int idx : selectedEffectNodes_) {
+    if (idx >= 0 && idx < static_cast<int>(effectNodes_.size())) {
+      const auto& node = effectNodes_[static_cast<std::size_t>(idx)];
+      if (!node.readOnly) addUnique(node.offset);
+    }
+  }
+  if (offsets.empty() && selectedEffectNode_ >= 0 && selectedEffectNode_ < static_cast<int>(effectNodes_.size())) {
+    const auto& node = effectNodes_[static_cast<std::size_t>(selectedEffectNode_)];
+    if (!node.readOnly) addUnique(node.offset);
+  }
   return offsets;
 }
 
@@ -3215,10 +3365,10 @@ bool LaneCanvas::restoreSelectionAfterRebuild() {
   return false;
 }
 
-bool LaneCanvas::selectLevelNodeAt(const QPoint& pos) {
-  if (kind_ != EffectKind::Volume || levelNodes_.empty()) return false;
+int LaneCanvas::hitLevelNodeAt(const QPoint& pos) const {
+  if (kind_ != EffectKind::Volume || levelNodes_.empty()) return -1;
   const QRect band = effectBandRect();
-  if (pos.x() < band.left() - 8 || pos.x() > band.right() + 8) return false;
+  if (pos.x() < band.left() - 8 || pos.x() > band.right() + 8) return -1;
   int best = -1;
   long long bestDistance = 18LL * 18LL;  // a node is a small mark; 18 px is "on it" on both axes
   for (std::size_t i = 0; i < levelNodes_.size(); ++i) {
@@ -3232,16 +3382,21 @@ bool LaneCanvas::selectLevelNodeAt(const QPoint& pos) {
       best = static_cast<int>(i);
     }
   }
+  return best;
+}
+
+bool LaneCanvas::selectLevelNodeAt(const QPoint& pos) {
+  const int best = hitLevelNodeAt(pos);
   if (best < 0) return false;
-  selectedLevelNode_ = best;
+  selectSingleNode(best);
   update();
   return true;
 }
 
-bool LaneCanvas::selectSwitchPointAt(const QPoint& pos) {
-  if (!isSwitchPage() || lanes_.empty()) return false;
+int LaneCanvas::hitSwitchPointAt(const QPoint& pos) const {
+  if ((!isSwitchPage() && kind_ != EffectKind::ReverbDepth) || lanes_.empty()) return -1;
   const QRect band = effectBandRect();
-  if (!band.contains(pos) && (pos.x() < band.left() - 8 || pos.x() > band.right() + 8)) return false;
+  if (!band.contains(pos) && (pos.x() < band.left() - 8 || pos.x() > band.right() + 8)) return -1;
   int best = -1;
   long long bestDistance = 18LL * 18LL;
   for (std::size_t i = 0; i < lanes_.front().points.size(); ++i) {
@@ -3256,8 +3411,13 @@ bool LaneCanvas::selectSwitchPointAt(const QPoint& pos) {
       best = static_cast<int>(i);
     }
   }
+  return best;
+}
+
+bool LaneCanvas::selectSwitchPointAt(const QPoint& pos) {
+  const int best = hitSwitchPointAt(pos);
   if (best < 0) return false;
-  selectedPoint_ = best;
+  selectSingleNode(best);
   update();
   return true;
 }
@@ -3286,10 +3446,10 @@ bool LaneCanvas::selectVelocityPointAt(const QPoint& pos) {
   return true;
 }
 
-bool LaneCanvas::selectEffectNodeAt(const QPoint& pos) {
-  if (effectNodes_.empty()) return false;
+int LaneCanvas::hitEffectNodeAt(const QPoint& pos) const {
+  if (effectNodes_.empty()) return -1;
   const QRect band = effectBandRect();
-  if (!band.contains(pos)) return false;
+  if (!band.contains(pos)) return -1;
   int best = -1;
   int bestDistance = std::numeric_limits<int>::max();
   for (std::size_t i = 0; i < effectNodes_.size(); ++i) {
@@ -3302,15 +3462,71 @@ bool LaneCanvas::selectEffectNodeAt(const QPoint& pos) {
       best = static_cast<int>(i);
     }
   }
+  return best;
+}
+
+bool LaneCanvas::selectEffectNodeAt(const QPoint& pos) {
+  const int best = hitEffectNodeAt(pos);
   if (best < 0) return false;
-  selectedEffectNode_ = best;
+  selectSingleNode(best);
   update();
   return true;
+}
+
+bool LaneCanvas::selectMarqueeForCheck(const QRect& box) {
+  selectingMarquee_ = true;
+  marqueeStart_ = box.topLeft();
+  marqueeRect_ = box.normalized();
+  clearNodeSelection();
+  const QRect band = effectBandRect();
+  if (isSwitchPage()) {
+    if (!lanes_.empty()) {
+      const auto& points = lanes_.front().points;
+      for (std::size_t i = 0; i < points.size(); ++i) {
+        const int x = xForTick(points[i].tick);
+        const int y = yForEffectNode(points[i].value, band);
+        const QRect nodeBox(x - 8, y - 8, 16, 16);
+        if (marqueeRect_.intersects(nodeBox)) {
+          selectedSwitchPoints_.insert(static_cast<int>(i));
+          selectedPoint_ = static_cast<int>(i);
+        }
+      }
+    }
+  } else if (kind_ == EffectKind::Volume) {
+    for (std::size_t i = 0; i < levelNodes_.size(); ++i) {
+      const int x = xForTick(levelNodes_[i].tick);
+      const int y = yForLevel(levelNodes_[i].effective, band);
+      const QRect nodeBox(x - 8, y - 8, 16, 16);
+      if (marqueeRect_.intersects(nodeBox)) {
+        selectedLevelNodes_.insert(static_cast<int>(i));
+        selectedLevelNode_ = static_cast<int>(i);
+      }
+    }
+  } else {
+    for (std::size_t i = 0; i < effectNodes_.size(); ++i) {
+      const auto& node = effectNodes_[i];
+      const int x = xForTick(node.tick);
+      const int y = yForEffectNode(effectNodeLaneValue(node), band);
+      const QRect nodeBox(x - 8, y - 8, 16, 16);
+      if (marqueeRect_.intersects(nodeBox)) {
+        selectedEffectNodes_.insert(static_cast<int>(i));
+        selectedEffectNode_ = static_cast<int>(i);
+      }
+    }
+  }
+  selectingMarquee_ = false;
+  marqueeRect_ = QRect();
+  updateEditor();
+  update();
+  return selectedNodeCount() > 0;
 }
 
 // The node's kind as the user should read it: the registry's name, plus "start"/"landing" when the node is one
 // handle of a two-handle ramp (the two glyphs are one event, and the pane edits different numbers for them).
 QString LaneCanvas::editorTitleForSelection() const {
+  if (selectedNodeCount() > 1) {
+    return QStringLiteral("%1 nodes selected").arg(selectedNodeCount());
+  }
   const auto suffix = [this](bool rampEnd) {
     if (!rampEnd) return QString();
     return QStringLiteral(" ") + QString::fromStdString(akseq::loc::tr("effect.edit.landing"));
@@ -3340,6 +3556,7 @@ QString LaneCanvas::editorTitleForSelection() const {
 
 std::vector<EditorField> LaneCanvas::editorFieldsForSelection() const {
   std::vector<EditorField> fields;
+  if (selectedNodeCount() > 1) return fields;
   const auto text = [](const char* key) { return QString::fromStdString(akseq::loc::tr(key)); };
   const auto addInt = [&](const char* id, const char* labelKey, int value, int min, int max) {
     EditorField f;
@@ -4109,6 +4326,10 @@ bool LaneCanvas::deleteSelectedNode() {
   rememberSelection_ = false;
   selectedLevelNode_ = -1;
   selectedEffectNode_ = -1;
+  selectedPoint_ = -1;
+  selectedLevelNodes_.clear();
+  selectedEffectNodes_.clear();
+  selectedSwitchPoints_.clear();
   const bool ok = editHandler_(request);
   if (!ok) {
     // Refused (e.g. a branch targets the bytes): restore the selection so the user can see what was refused.
@@ -4256,14 +4477,18 @@ void LaneCanvas::handleQuickAddClick(const QPoint& pos) {
   }
 }
 
-void LaneCanvas::mousePressEvent(QMouseEvent* event) {
-  if (page_ == 0 || page_ == 1 || page_ == 3) {
-    if (page_ == 0 && lanes_.empty() && event->button() == Qt::LeftButton) {
-      handleQuickAddClick(event->position().toPoint());
+void LaneCanvas::keyPressEvent(QKeyEvent* event) {
+  if (event->key() == Qt::Key_Delete || event->key() == Qt::Key_Backspace) {
+    if (hasSelection()) {
+      (void)deleteSelectedNode();
+      event->accept();
+      return;
     }
-    QWidget::mousePressEvent(event);
-    return;
   }
+  QWidget::keyPressEvent(event);
+}
+
+void LaneCanvas::mousePressEvent(QMouseEvent* event) {
   const QPoint pos = event->position().toPoint();
   if (event->button() == Qt::MiddleButton) {
     auto* popup = new ToolPopupWidget(theme_, [this](PianoRollTool t) { setTool(t); }, currentTool_, this);
@@ -4271,27 +4496,122 @@ void LaneCanvas::mousePressEvent(QMouseEvent* event) {
     popup->show();
     return;
   }
+  if (page_ == 0 || page_ == 1 || page_ == 3) {
+    if (page_ == 0 && lanes_.empty() && event->button() == Qt::LeftButton) {
+      handleQuickAddClick(event->position().toPoint());
+    }
+    QWidget::mousePressEvent(event);
+    return;
+  }
+
+  // Right-click: delete action!
+  if (event->button() == Qt::RightButton) {
+    int hit = -1;
+    if (isSwitchPage()) {
+      hit = hitSwitchPointAt(pos);
+    } else if (kind_ == EffectKind::Volume) {
+      hit = hitLevelNodeAt(pos);
+    } else if (kind_ == EffectKind::ReverbDepth) {
+      hit = hitSwitchPointAt(pos);
+    } else {
+      hit = hitEffectNodeAt(pos);
+    }
+    if (hit >= 0) {
+      bool alreadySelected = false;
+      if (isSwitchPage()) alreadySelected = pointSelected(hit);
+      else if (kind_ == EffectKind::Volume) alreadySelected = levelNodeSelected(hit);
+      else alreadySelected = effectNodeSelected(hit);
+
+      if (!alreadySelected) {
+        selectSingleNode(hit);
+      }
+      updateEditor();
+      (void)deleteSelectedNode();
+    }
+    return;
+  }
+
+  if (event->button() != Qt::LeftButton) {
+    QWidget::mousePressEvent(event);
+    return;
+  }
+
+  // Delete tool: click a node to delete it (or all selected nodes if clicked node is in selection)
+  if (currentTool_ == PianoRollTool::Delete) {
+    int hit = -1;
+    if (isSwitchPage()) {
+      hit = hitSwitchPointAt(pos);
+    } else if (kind_ == EffectKind::Volume) {
+      hit = hitLevelNodeAt(pos);
+    } else if (kind_ == EffectKind::ReverbDepth) {
+      hit = hitSwitchPointAt(pos);
+    } else {
+      hit = hitEffectNodeAt(pos);
+    }
+    if (hit >= 0) {
+      bool alreadySelected = false;
+      if (isSwitchPage()) alreadySelected = pointSelected(hit);
+      else if (kind_ == EffectKind::Volume) alreadySelected = levelNodeSelected(hit);
+      else alreadySelected = effectNodeSelected(hit);
+
+      if (!alreadySelected) {
+        selectSingleNode(hit);
+      }
+      updateEditor();
+      (void)deleteSelectedNode();
+    }
+    return;
+  }
+
+  // Select tool: click node to select (or toggle with Shift), click empty grid to begin square (marquee) selection
+  if (currentTool_ == PianoRollTool::Select) {
+    int hit = -1;
+    if (isSwitchPage()) {
+      hit = hitSwitchPointAt(pos);
+    } else if (kind_ == EffectKind::Volume) {
+      hit = hitLevelNodeAt(pos);
+    } else if (kind_ == EffectKind::ReverbDepth) {
+      hit = hitSwitchPointAt(pos);
+    } else {
+      hit = hitEffectNodeAt(pos);
+    }
+
+    const bool shift = (event->modifiers() & Qt::ShiftModifier) != 0;
+    if (hit >= 0) {
+      if (shift) {
+        toggleNodeSelected(hit);
+      } else {
+        selectSingleNode(hit);
+      }
+      updateEditor();
+      update();
+      return;
+    }
+
+    // Clicked empty space with Select tool starts drawing a square marquee
+    selectingMarquee_ = true;
+    marqueeStart_ = pos;
+    marqueeRect_ = QRect(pos, pos);
+    if (!shift) {
+      clearNodeSelection();
+      updateEditor();
+    }
+    update();
+    return;
+  }
+
   if (isSwitchPage()) {
     const bool hit = selectSwitchPointAt(pos);
-    if (event->button() == Qt::RightButton) {
-      if (hit) {
-        updateEditor();
-        (void)deleteSelectedNode();
-      }
-      return;
-    }
-    if (event->button() != Qt::LeftButton) {
-      QWidget::mousePressEvent(event);
-      return;
-    }
     if (!hit) {
       dragging_ = false;
-      if (pos.x() >= originX_) {
+      if (currentTool_ == PianoRollTool::Pencil && pos.x() >= originX_) {
         const int targetTick = snapTick(tickForX(pos.x()));
         const int val = valueForY(pos.y());
         insertNodeAt(targetTick, val);
         return;
       }
+      clearNodeSelection();
+      updateEditor();
       QWidget::mousePressEvent(event);
       return;
     }
@@ -4304,13 +4624,10 @@ void LaneCanvas::mousePressEvent(QMouseEvent* event) {
     update();
     return;
   }
+
   // A VELOCITY BAR: left-drag vertically sets that note's velocity. There is no insert/delete/move gesture on
   // this page (a velocity belongs to a note that already exists), so the generic node gestures are skipped.
   if (kind_ == EffectKind::Velocity) {
-    if (event->button() != Qt::LeftButton) {
-      QWidget::mousePressEvent(event);
-      return;
-    }
     if (!selectVelocityPointAt(pos)) {
       dragging_ = false;
       QWidget::mousePressEvent(event);
@@ -4330,25 +4647,7 @@ void LaneCanvas::mousePressEvent(QMouseEvent* event) {
     update();
     return;
   }
-  if (event->button() == Qt::RightButton) {
-    bool hit = false;
-    if (kind_ == EffectKind::Volume) {
-      hit = selectLevelNodeAt(pos);
-    } else if (kind_ == EffectKind::ReverbDepth) {
-      hit = selectSwitchPointAt(pos);
-    } else {
-      hit = selectEffectNodeAt(pos);
-    }
-    if (hit) {
-      updateEditor();
-      (void)deleteSelectedNode();
-    }
-    return;
-  }
-  if (event->button() != Qt::LeftButton) {
-    QWidget::mousePressEvent(event);
-    return;
-  }
+
   bool hit = false;
   if (kind_ == EffectKind::Volume) {
     hit = selectLevelNodeAt(pos);
@@ -4359,12 +4658,14 @@ void LaneCanvas::mousePressEvent(QMouseEvent* event) {
   }
   if (!hit) {
     dragging_ = false;
-    if (pos.x() >= originX_) {
+    if (currentTool_ == PianoRollTool::Pencil && pos.x() >= originX_) {
       const int targetTick = snapTick(tickForX(pos.x()));
       const int val = valueForY(pos.y());
       insertNodeAt(targetTick, val);
       return;
     }
+    clearNodeSelection();
+    updateEditor();
     QWidget::mousePressEvent(event);
     return;
   }
@@ -4385,15 +4686,67 @@ void LaneCanvas::mousePressEvent(QMouseEvent* event) {
 
 void LaneCanvas::mouseMoveEvent(QMouseEvent* event) {
   const QPoint pos = event->position().toPoint();
-  if (!dragging_) {
+  if (!dragging_ && !selectingMarquee_) {
     if (page_ >= 2 && pos.x() >= originX_) {
-      setCursor(getPencilCursor());
+      updateCursor();
     } else {
       unsetCursor();
     }
     QWidget::mouseMoveEvent(event);
     return;
   }
+
+  if (selectingMarquee_) {
+    marqueeRect_ = QRect(marqueeStart_, pos).normalized();
+    if (!(event->modifiers() & Qt::ShiftModifier)) {
+      selectedLevelNodes_.clear();
+      selectedEffectNodes_.clear();
+      selectedSwitchPoints_.clear();
+      selectedLevelNode_ = -1;
+      selectedEffectNode_ = -1;
+      selectedPoint_ = -1;
+    }
+    const QRect band = effectBandRect();
+    if (isSwitchPage()) {
+      if (!lanes_.empty()) {
+        const auto& points = lanes_.front().points;
+        for (std::size_t i = 0; i < points.size(); ++i) {
+          const int x = xForTick(points[i].tick);
+          const int y = yForEffectNode(points[i].value, band);
+          const QRect nodeBox(x - 8, y - 8, 16, 16);
+          if (marqueeRect_.intersects(nodeBox)) {
+            selectedSwitchPoints_.insert(static_cast<int>(i));
+            selectedPoint_ = static_cast<int>(i);
+          }
+        }
+      }
+    } else if (kind_ == EffectKind::Volume) {
+      for (std::size_t i = 0; i < levelNodes_.size(); ++i) {
+        const int x = xForTick(levelNodes_[i].tick);
+        const int y = yForLevel(levelNodes_[i].effective, band);
+        const QRect nodeBox(x - 8, y - 8, 16, 16);
+        if (marqueeRect_.intersects(nodeBox)) {
+          selectedLevelNodes_.insert(static_cast<int>(i));
+          selectedLevelNode_ = static_cast<int>(i);
+        }
+      }
+    } else {
+      for (std::size_t i = 0; i < effectNodes_.size(); ++i) {
+        const auto& node = effectNodes_[i];
+        const int x = xForTick(node.tick);
+        const int y = yForEffectNode(effectNodeLaneValue(node), band);
+        const QRect nodeBox(x - 8, y - 8, 16, 16);
+        if (marqueeRect_.intersects(nodeBox)) {
+          selectedEffectNodes_.insert(static_cast<int>(i));
+          selectedEffectNode_ = static_cast<int>(i);
+        }
+      }
+    }
+    updateEditor();
+    update();
+    return;
+  }
+
   if (std::abs(pos.x() - dragStartX_) > 2) dragMoved_ = true;
   if (kind_ == EffectKind::Velocity) {
     // Vertical drag: the bar's value follows the cursor. `valueForY` is the same mapping the paint uses, so the
@@ -4414,6 +4767,13 @@ void LaneCanvas::mouseMoveEvent(QMouseEvent* event) {
 }
 
 void LaneCanvas::mouseReleaseEvent(QMouseEvent* event) {
+  if (selectingMarquee_) {
+    selectingMarquee_ = false;
+    marqueeRect_ = QRect();
+    updateEditor();
+    update();
+    return;
+  }
   if (event->button() != Qt::LeftButton || !dragging_) {
     QWidget::mouseReleaseEvent(event);
     return;
@@ -4672,6 +5032,16 @@ void LaneCanvas::paintEvent(QPaintEvent* event) {
   // node EDITOR (item 4); nothing is painted there any more - the explanations are gone.
   p.setPen(theme_.border);
   p.drawLine(originX_ - 1, 0, originX_ - 1, height());
+
+  if (selectingMarquee_ && !marqueeRect_.isEmpty()) {
+    p.save();
+    p.setPen(QPen(theme_.accent, 1, Qt::DashLine));
+    QColor fill = theme_.accent;
+    fill.setAlpha(45);
+    p.setBrush(fill);
+    p.drawRect(marqueeRect_);
+    p.restore();
+  }
 
   paintSnapGuide(p);
 
@@ -5700,9 +6070,63 @@ void EffectRackView::noteMovedEvent(std::uint32_t fromOffset, std::uint32_t toOf
   }
 }
 
+void LaneCanvas::setTool(PianoRollTool tool) {
+  if (currentTool_ == tool) return;
+  currentTool_ = tool;
+  updateCursor();
+  update();
+  if (rackView_ != nullptr && rackView_->currentTool() != tool) {
+    rackView_->setTool(tool);
+  }
+}
+
 bool EffectRackView::deleteSelectedNodeForCheck() {
+  return deleteSelectedNodes();
+}
+
+bool EffectRackView::deleteSelectedNodes() {
   LaneCanvas* page = pageAt(currentTab());
   return page != nullptr && page->deleteSelectedNode();
+}
+
+bool EffectRackView::hasSelectedNodes() const {
+  const LaneCanvas* page = pageAt(currentTab());
+  return page != nullptr && page->hasSelection();
+}
+
+std::size_t EffectRackView::selectedNodeCount() const {
+  const LaneCanvas* page = pageAt(currentTab());
+  return page != nullptr ? page->selectedNodeCount() : 0;
+}
+
+bool EffectRackView::hasFocusOrChildFocus() const {
+  if (hasFocus()) return true;
+  for (const LaneCanvas* page : pages_) {
+    if (page != nullptr && page->hasFocus()) return true;
+  }
+  return false;
+}
+
+void EffectRackView::setTool(PianoRollTool tool) {
+  if (currentTool_ == tool) return;
+  currentTool_ = tool;
+  for (LaneCanvas* page : pages_) {
+    if (page != nullptr) page->setTool(tool);
+  }
+  emit toolChanged(tool);
+}
+
+PianoRollTool EffectRackView::currentTool() const noexcept {
+  return currentTool_;
+}
+
+bool EffectRackView::selectMarqueeForCheck(int tabIndex, const QRect& box) {
+  LaneCanvas* page = pageAt(tabIndex);
+  return page != nullptr && page->selectMarqueeForCheck(box);
+}
+
+bool EffectRackView::selectMarqueeForCheck(const QRect& box) {
+  return selectMarqueeForCheck(currentTab(), box);
 }
 
 bool EffectRackView::setSelectedFieldForCheck(const char* fieldId, int value) {
@@ -5904,6 +6328,7 @@ void EffectRackView::rebuildTabs() {
     if (page != nullptr) {
       page->setProgramLabels(programLabels_);
       page->setRackView(this);
+      page->setTool(currentTool_);
       page->setSnapToNote(snapToNote_);
       page->setGridSnapTicks(gridSnapTicks_);
     }
