@@ -645,37 +645,120 @@ void runSyntheticPlaybackSection() {
   checkEq(static_cast<long long>(silent.notesTriggered), 0, "falsification: no notes are triggered");
 }
 
+// ---- [6] the N64 engine's own reverb (fixture-free, docs/167 §167.5.9) -----------------------------
+//
+// WHAT THIS GATE IS. Section [2] proves the imported model reaches the SPU; the N64 REVERB is a second
+// claim: an N64 session routes the wet-send bus through the source engine's own unit (`play::N64Reverb`)
+// instead of the PSX preset. This section renders the same tiny model several ways and asserts the
+// wiring, not the module (the module has its own n64_reverb gate):
+//   * with a 0xC2/0xEA send the N64 render differs from the PSX-preset render and is non-silent;
+//   * SM64 and Zelda64 systems give different tails (different presets/algorithms), so the ABI matters;
+//   * the same render is bit-identical run to run;
+//   * with NO send both engines are exactly dry and identical to the PSX path - the send bus, not a
+//     global effect, is the unit's input, so nothing invents wet.
+// WITHOUT THIS: the reverb could be configured and never routed (the "mechanism works when driven
+// directly" trap AGENTS §5 names), or the source ABI could be silently ignored.
+Sequence buildReverbFixture(bool withSend) {
+  Sequence sequence;
+  sequence.ppqn = 48;
+  Track track;
+  track.endTick = 96;
+  const auto control = [](std::uint8_t opcode, std::uint8_t a, std::uint8_t b,
+                          std::int32_t tick) {
+    Event event{};
+    event.opcode = opcode;
+    event.operandBytes = 2;
+    event.raw[0] = a;
+    event.raw[1] = b;
+    event.category = Category::Control;
+    event.tick = tick;
+    event.operand = static_cast<std::int32_t>(a) | (static_cast<std::int32_t>(b) << 8);
+    return event;
+  };
+  const auto note = [](std::int32_t tick, std::int32_t key) {
+    Event event{};
+    event.opcode = 0x00;
+    event.category = Category::Note;
+    event.tick = tick;
+    event.key = key;
+    event.duration = 48;
+    event.deltaTime = 48;
+    return event;
+  };
+  if (withSend) {
+    track.events.push_back(control(0xC2, 1, 0, 0));        // ReverbOn (the track's EON bit)
+    track.events.push_back(control(0xEA, 0x00, 0x28, 0));  // depth 0x2800 = 10240, full wet
+  }
+  track.events.push_back(note(0, 60));
+  track.events.push_back(note(48, 64));
+  sequence.tracks.push_back(std::move(track));
+  return sequence;
+}
+
+void runN64ReverbSection() {
+  std::printf("== [6] fixture-free: the N64 engine's own reverb bus is wired (docs/167 §167.5.9) ==\n");
+  play::PlayerOptions psx;
+  psx.sampleRate = 44100;
+  play::PlayerOptions sm64 = psx;
+  sm64.useN64Reverb = true;
+  sm64.n64ReverbSystem = 0;   // SM64 session presets
+  sm64.n64ReverbPreset = -1;  // engine default
+  play::PlayerOptions zelda = psx;
+  zelda.useN64Reverb = true;
+  zelda.n64ReverbSystem = 1;   // Zelda64 sReverbSettings rows
+  zelda.n64ReverbPreset = -1;
+
+  const Sequence wet = buildReverbFixture(true);
+  const RenderStats psxWet = renderModel(wet, psx, 1.0, "send -> PSX preset (control)");
+  const RenderStats sm64Wet = renderModel(wet, sm64, 1.0, "send -> N64 SM64 unit");
+  const RenderStats sm64WetAgain = renderModel(wet, sm64, 1.0, "send -> N64 SM64 unit (repeat)");
+  const RenderStats zeldaWet = renderModel(wet, zelda, 1.0, "send -> N64 Zelda64 unit");
+  check(sm64Wet.peakDbfs > kPeakFloorDbfs,
+        "reverb: the SM64 unit render is non-silent (peak above -40 dBFS, got " +
+            std::to_string(sm64Wet.peakDbfs) + " dBFS)");
+  checkEq(static_cast<long long>(sm64Wet.notesTriggered), 2,
+          "reverb: both notes still sound through the N64 unit");
+  check(sm64Wet.checksum != psxWet.checksum,
+        "reverb: the N64 SM64 bus is ROUTED - the mix differs from the PSX-preset render");
+  check(sm64Wet.checksum != zeldaWet.checksum,
+        "reverb: the source ABI selects the unit (SM64 vs Zelda64 tails differ)");
+  check(sm64Wet.checksum == sm64WetAgain.checksum, "reverb: the N64 unit is deterministic");
+
+  // THE FALSIFICATION HALF: no 0xC2 means no send, and then the N64 unit must be exactly as dry as the
+  // PSX path. A unit that made sound without a send would be a global effect wearing a send bus's name.
+  const Sequence noSend = buildReverbFixture(false);
+  const RenderStats psxDry = renderModel(noSend, psx, 1.0, "no send -> PSX (control)");
+  const RenderStats sm64Dry = renderModel(noSend, sm64, 1.0, "no send -> N64 SM64");
+  check(sm64Dry.checksum == psxDry.checksum,
+        "reverb: without a 0xC2 send the N64 unit adds no wet (the send bus is its input)");
+}
+
 // ---- [4] the real SM64 fixture --------------------------------------------------------------------
 // PINNED REGRESSION VALUES. Fixture identity: `Mario64N64/Super Mario 64 (USA).z64`, game code NSME,
 // 8,388,608 bytes (the US retail build docs/165 section 2.2 measures). Measured 2026-11-09 by this gate:
 // `play::Player` at 44100 Hz, 2.0 s, the transcoded N64 bank, default Player policy. A different
 // game/version is NOT pinned — the section then only asserts the two sequences differ.
 //
-// THE PINNED PCM IS THE 2026-11-09 BUILD'S SOUND, and two known N3/N2 follow-ups must re-pin it:
-//   * the real-ROM bank currently resolves only 3 of sequence 1's 35 program uses because SM64
-//     `AudioBankSample::sampleSize` is align2-padded (frames = size / 9), and the transcode passes the
-//     padded size to the VADPCM decoder, which refuses a non-whole-frame payload (the import's own
-//     `bank: unresolved:` lines name it);
-//   * the import still emits no 0xA1 ProgramChange events (its own `program:` report line says that bake
-//     is the N3 playback increment), so every track currently sounds the bank's program 0.
-// Both change the rendered PCM. Re-pin from a fresh run when they land, naming the change in the commit.
-//
-// RE-PINNED 2026-11-09 (Lead, integration): the two blockers below landed in this round, so both checksums
-// moved and were re-measured on the same real US ROM (8,388,608 B, game code NSME v0):
-//   * the SM64 `.ctl` sample size's align2 padding is now truncated to whole 9-byte VADPCM frames, so the
-//     bank resolves most of the song's uses (seq 1: 30/35 resolved, 8 articulations, 85,760 PSX bytes;
-//     seq 2: 43/82, 17 articulations, 162,448 bytes) — measured by `n64-bank-oot`'s fix;
-//   * the import still emits no 0xA1 ProgramChange events (docs/168 §168.6's N3 bake is a later increment),
-//     so every track sounds bank program 0; when that bake lands these move AGAIN and must be re-pinned.
-constexpr std::uint64_t kUsRomSequence1Checksum = 0xDC0DA63D0DFD9A40ull;  // blob 1, 2.0 s @ 44100
-constexpr std::uint64_t kUsRomSequence2Checksum = 0xD3497704FF0FF6F5ull;  // blob 2, 2.0 s @ 44100
+// RE-PINNED 2026-11-10 (Lead, N64 reverb round): the model-level fixes landed since the 2026-11-09 pin
+// both change the rendered PCM, so both checksums moved and were re-measured on the same real US ROM
+// (8,388,608 B, game code NSME v0, `play::Player` 44100 Hz, 2.0 s, transcoded bank, default policy):
+//   * the 0xA1 program-change bake (`eb61f7d7`): the import now emits 16 A1 for sequence 1 and 716 for
+//     sequence 2 (program map 17 entries), so notes no longer all sound the bank's program 0;
+//   * the loop-plan fallback in the bank builder: every program use now resolves (seq 1: 35/35, seq 2:
+//     82/82, 20 articulations / 20 samples, worst encoder SNR 19.82 dB; the 331-cent loop residual stays
+//     folded into `fineTuneCents` by design, docs/167 §167.5.5/§167.5.6).
+// The N64 reverb does NOT move these pins: this gate renders with the default PSX preset unit
+// (PlayerOptions::useN64Reverb false), which is the byte-identical pre-reverb behaviour, and the reverb
+// wiring has its own fixture-free section [6].
+constexpr std::uint64_t kUsRomSequence1Checksum = 0x83F2A3449195D35Bull;  // blob 1, 2.0 s @ 44100
+constexpr std::uint64_t kUsRomSequence2Checksum = 0xCA6C466703738F5Full;  // blob 2, 2.0 s @ 44100
 
 // The OoT extracted census set's first MUSIC member (blob 3; blobs 0..2 are the `.prg` engine programs).
 // Pinned only when the Zelda64 bank BUILDS in this build; 0 means the bank still degrades there and the
-// section pins the named degraded reason instead. Pinned 2026-11-09 (Lead, integration) when the Zelda64
-// transcode wiring landed: 8 articulations / 8 samples, 273,216 PSX bytes, render peak 8590 (-11.63 dBFS),
-// RMS -26.64 dBFS, 96 notes triggered.
-constexpr std::uint64_t kOotMusicChecksum = 0xE0971B276FC04421ull;  // blob 3 'seq_3.aseq', 2.0 s @ 44100
+// section pins the named degraded reason instead. Re-pinned 2026-11-10 (Lead) after the 0xA1 bake: the
+// Zelda64 transcode resolves 17 articulations / 17 samples (440,752 PSX bytes), render peak 7043
+// (-13.35 dBFS), RMS -26.51 dBFS, 96 notes triggered.
+constexpr std::uint64_t kOotMusicChecksum = 0x5EA7B6BF9FC3282Dull;  // blob 3 'seq_3.aseq', 2.0 s @ 44100
 
 struct SongRender {
   RenderStats stats;
@@ -1030,6 +1113,7 @@ int main() {
   // prove the model/projection/player seams, then SKIP (3) rather than pass vacuously.
   runHubProjectionSection();
   runSyntheticPlaybackSection();
+  runN64ReverbSection();
   if (gFailures != 0) {
     std::printf("n64_playback: FAIL - %d check(s), %d failure(s) (fixture-free sections)\n", gChecks,
                 gFailures);

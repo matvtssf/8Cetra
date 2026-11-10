@@ -13530,6 +13530,12 @@ void MainWindow::previewPlaySong(int row) {
     options.sampleRate = previewSampleRate;
     options.image = flattened_;
     options.loop = true;
+    // THE N64 PREVIEW HEARS THE SOURCE ENGINE'S REVERB (docs/167 §167.5.9): the session path was the
+    // first caller wired; the preview must not audition a different room from the one opening the row
+    // plays, so the same ABI-derived system is selected here.
+    options.useN64Reverb = true;
+    options.n64ReverbSystem = n64AbiName_ == "sm64" ? 0 : 1;
+    options.n64ReverbPreset = -1;
     std::shared_ptr<const akseq::play::AkaoBank> bank;
     if (!imported.bank.empty()) {
       bank = std::make_shared<const akseq::play::AkaoBank>(std::move(imported.bank));
@@ -18438,7 +18444,9 @@ bool MainWindow::loadN64ImportedSong(akseq::driver::ImportedSong&& imported, std
   // document while the transport's bank line says the heard bank is the preview fallback — the "a song that
   // opens with a stated caveat is more useful than one that is withheld" rule.
   if (!playback_.load(seq_, noImage, 0.0, 0.0, &loadError, bank, bankLabel,
-                      /*carrySoundingState=*/false, /*allowPreviewBankWhenNoBank=*/!builtBank)) {
+                      /*carrySoundingState=*/false, /*allowPreviewBankWhenNoBank=*/!builtBank,
+                      /*n64ReverbSystem=*/n64AbiName_ == "sm64" ? 0 : 1,
+                      /*n64ReverbPreset=*/-1)) {
     if (error != nullptr) {
       *error = QString::fromStdString(loadError.empty() ? std::string("playback: load failed") : loadError);
     }

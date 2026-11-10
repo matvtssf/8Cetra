@@ -41,6 +41,7 @@
 #include "akseq/codec/akao/akao_seq.h"
 #include "akseq/config/driver.h"
 #include "akseq/play/akao_bank.h"
+#include "akseq/play/n64_reverb.h"
 #include "akseq/play/timeline_expand.h"
 
 #include <memory>
@@ -329,6 +330,16 @@ struct PlayerOptions {
   // (cec3e48), so playback.cpp sets this from the source driver id == "ffx". The PS1
   // path is untouched either way — the flag only routes the call sites.
   bool useSpu2Reverb = false;
+  // THE N64 ENGINE'S OWN REVERB BUS (2026-11-10, docs/167 §167.5.9, docs/168 N3). An N64 import carries
+  // the SOURCE engine's reverb: SM64's session presets and Zelda64's sReverbSettings rows are software
+  // feedback-delay units fed by the same per-channel wet sends the model's 0xC2/0xEA carry. When true the
+  // Player routes its wet-send bus through `play::N64Reverb` instead of the PSX/SPU2/S-DSP unit; every
+  // other driver's session is byte-identical (this replaces nothing unless it is set). `n64ReverbSystem`
+  // is `N64ReverbSystem` (0 SM64 / 1 Zelda64); `n64ReverbPreset` is the engine's own preset index, or -1
+  // for the engine default (SM64 session preset 0 / Zelda64 default unit).
+  bool useN64Reverb = false;
+  int n64ReverbSystem = 0;
+  int n64ReverbPreset = -1;
 };
 
 // One entry of the synthetic bank. Public so a test can assert the mapping rather than trust it.
@@ -1620,6 +1631,11 @@ class Player {
     return false;
   }
   void setReverbDepth(std::uint16_t depth) noexcept {
+    // THE N64 BUS KEEPS THE SONG'S OWN SEND AMOUNT. The model carries a N64 channel's `reverbVol` as
+    // the PSX-format depth (0..10240 full wet, the import's law), and the N64 render path scales its
+    // wet-send bus by depth/full-wet. Stored before the unit split so both architectures see the value
+    // in the same place the PSX unit would have received it.
+    n64ReverbDepth_ = depth;
     if (useSpu2Reverb_ && spu2Reverbs_ != nullptr) {
       for (auto& unit : *spu2Reverbs_) unit.setDepth(depth);
     } else {
@@ -1782,6 +1798,18 @@ class Player {
   // `useSpu2Reverb_` session; a PS1 render never passes it to `render`, so none of its cost (or its
   // decimator's state) exists on that path.
   std::vector<std::int16_t> reverbSendBusCore1_;
+  // THE N64 ENGINE'S OWN REVERB UNIT (2026-11-10, docs/167 §167.5.9, docs/168 N3). Non-null exactly when
+  // the session asked for it (PlayerOptions::useN64Reverb) and the preset/rate configured; the render path
+  // then sends the wet-send bus through `n64Reverb_` instead of the PSX/SPU2/S-DSP units. The two scratch
+  // buffers are the float send/mix chunk the module's process() takes; sized like the wet send bus and
+  // allocated once in the constructor, so the audio path never allocates.
+  std::unique_ptr<N64Reverb> n64Reverb_;
+  std::vector<float> n64ReverbSend_;
+  std::vector<float> n64ReverbMix_;
+  // The song's own wet amount in the PSX depth scale the model carries (0xA3-style depth 0..10240 full
+  // wet; see `setReverbDepth`). The N64 branch multiplies its send bus by depth/10240 so the source
+  // channel's `reverbVol` is what drives the source engine's unit, not merely a binary on/off.
+  int n64ReverbDepth_ = 10240;
   // The ring-out, written by the UI thread and applied by the device thread.
   std::atomic<bool> ringOutRequested_{false};
   std::atomic<bool> ringOutActive_{false};

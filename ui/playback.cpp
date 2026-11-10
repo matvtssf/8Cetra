@@ -1623,7 +1623,7 @@ bool Playback::load(const akseq::codec::akao::Sequence& seq, const std::vector<s
                     double playbackSeconds, double fadeSeconds, std::string* error,
                     std::shared_ptr<const akseq::play::AkaoBank> bankOverride,
                     const std::string& bankOverrideLabel, bool carrySoundingState,
-                    bool allowPreviewBankWhenNoBank) {
+                    bool allowPreviewBankWhenNoBank, int n64ReverbSystem, int n64ReverbPreset) {
   // THE SEAMLESS RELOAD DECISION IS MADE LOWER DOWN, AFTER EVERYTHING THAT CAN FAIL.
   //
   // A model edit (a note, an effect node, a tempo, a reverb preset) funnels through this call, and the version
@@ -1735,6 +1735,14 @@ bool Playback::load(const akseq::codec::akao::Sequence& seq, const std::vector<s
   // (cec3e48's rule) — an FFX import runs the SPU2 per-core reverb with the driver's
   // measured area window, not the PS1 preset unit. PS1 sources keep SpuReverb.
   options.useSpu2Reverb = (playbackSourceDriverId_ == "ffx");
+  // THE N64 ENGINE'S OWN REVERB (2026-11-10, docs/167 §167.5.9): the caller selects it by ABI (-1 keeps
+  // the PSX/SPU2 unit and every other source byte-identical). The system value is the N64ReverbSystem
+  // enumerator (0 SM64 / 1 Zelda64); the preset is the engine's own index or -1 for its default.
+  if (n64ReverbSystem >= 0) {
+    options.useN64Reverb = true;
+    options.n64ReverbSystem = n64ReverbSystem;
+    options.n64ReverbPreset = n64ReverbPreset;
+  }
   // THE SUSTAIN PEDAL (model 0xFB SustainPedal, edited in the effect rack's Sustain tab). The Player
   // moves a note-off that lands under the pedal to the pedal-up tick at cue-build time; the option is
   // on by default and exists so a check can prove the flag changes the schedule (ffx_effects does).

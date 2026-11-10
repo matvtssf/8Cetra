@@ -624,6 +624,26 @@ Player::Player(const Sequence& sequence, const PlayerOptions& options) {
         (*spu2Reverbs_)[core].setWetPercent(options.reverbWetPercent);
       }
     }
+    // ---- THE N64 ENGINE'S OWN REVERB UNIT (2026-11-10, docs/167 §167.5.9, docs/168 N3) --------------
+    // An N64 import replaces BOTH PlayStation units with the source engine's own bus: SM64's session
+    // preset (window samples + Q15 per-pass gain) or Zelda64's sReverbSettings row (window/decay/leak/
+    // 8-tap low-pass). Configured once here; the render path then routes the same wet-send bus it already
+    // builds for the PSX unit into `n64Reverb_`. A preset/rate the module refuses leaves the PSX unit as
+    // the fallback (null never claims the N64 bus), and the caller's report still names the engine.
+    if (options.useN64Reverb) {
+      auto unit = std::make_unique<N64Reverb>();
+      const auto system = static_cast<N64ReverbSystem>(options.n64ReverbSystem);
+      const int preset = options.n64ReverbPreset >= 0
+                             ? options.n64ReverbPreset
+                             : n64ReverbDefaultPresetIndex(system);
+      if (unit->configure(system, preset, static_cast<int>(sampleRate_))) {
+        n64Reverb_ = std::move(unit);
+        n64ReverbSend_.assign(kReverbSendChunkFrames * 2, 0.0f);
+        n64ReverbMix_.assign(kReverbSendChunkFrames * 2, 0.0f);
+        // The user's wet level scales the engine's fixed output gain exactly as it scales the PSX unit.
+        n64Reverb_->setMasterSendGain(static_cast<float>(options.reverbWetPercent) / 100.0f);
+      }
+    }
   }
   // AND THE S-DSP ECHO, WHEN THE MODEL CARRIES ONE. FF4/FF5/FF6 imports fill `Sequence::snesEcho` from
   // the snapshot's own registers (docs/31, docs/44 section 5.2, docs/50); every PlayStation source
@@ -4494,7 +4514,34 @@ void Player::render(std::int16_t* interleaved, std::size_t frames) noexcept {
     // architectures (S-DSP echo, SPU2 per-core, PS1 unit). In every case the dry signal is added back
     // per frame and clamped, because the wet can push a loud passage past full scale and wrapping there
     // would be audible as a click rather than as clipping.
-    if (snesEcho_.present() && snesEchoAllowed_) {
+    if (n64Reverb_ != nullptr) {
+      // ---- THE N64 ENGINE'S OWN REVERB (2026-11-10, docs/167 §167.5.9, docs/168 N3) -----------------
+      // The input is the SAME wet-send bus the PSX branch uses: the chip summed every sending voice
+      // (a track's 0xC2/0xC3 EON bit, its 0xEA depth). The module adds its wet output to the dry mix
+      // in place; `soloed` renders the wet only (dry zeroed before the add) and `bypassed` feeds zeros so
+      // the tail freezes rather than sounding, matching the reverb controls' contract on the PSX path.
+      const bool unitRunning = soloed || (!bypassed && songReverbEnabled_);
+      std::int16_t* out = interleaved + done * 2;
+      const std::int16_t* send = reverbSendBus_.data();
+      float* sendF = n64ReverbSend_.data();
+      float* mix = n64ReverbMix_.data();
+      // The song's own send amount, in the PSX depth scale the model carries (full wet = 10240). The
+      // import maps a channel's N64 `reverbVol`/127 onto it, so this is the source engine's wet level.
+      const float wetAmount =
+          std::clamp(static_cast<float>(n64ReverbDepth_) / 10240.0f, 0.0f, 1.0f);
+      const float sendScale = unitRunning ? (wetAmount / 32768.0f) : 0.0f;
+      for (std::size_t f = 0; f < chunk; ++f) {
+        sendF[f * 2] = static_cast<float>(send[f * 2]) * sendScale;
+        sendF[f * 2 + 1] = static_cast<float>(send[f * 2 + 1]) * sendScale;
+        mix[f * 2] = soloed ? 0.0f : static_cast<float>(out[f * 2]) / 32768.0f;
+        mix[f * 2 + 1] = soloed ? 0.0f : static_cast<float>(out[f * 2 + 1]) / 32768.0f;
+      }
+      n64Reverb_->process(sendF, mix, chunk);
+      for (std::size_t f = 0; f < chunk * 2; ++f) {
+        out[f] = static_cast<std::int16_t>(std::clamp(
+            static_cast<int>(mix[f] * 32768.0f), -32768, 32767));
+      }
+    } else if (snesEcho_.present() && snesEchoAllowed_) {
       // THE S-DSP ECHO REPLACES THE PS1 REVERB ENTIRELY for a song whose model carries one AND whose
       // TARGET allows it (`snesEchoFromModel`); a PlayStation-family target falls through to the PS1
       // reverb below instead. The PS1 unit
