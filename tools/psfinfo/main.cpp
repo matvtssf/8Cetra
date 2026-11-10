@@ -5494,6 +5494,13 @@ int main(int argc, char** argv) {
       playerOptions.bank = std::make_shared<const akseq::play::AkaoBank>(song.bank);
       playerOptions.playbackSeconds = seconds;
       playerOptions.loop = false;
+      // THE AUDIBLE ROUTE HEARS THE SOURCE ENGINE'S REVERB (docs/167 §167.5.9, docs/168 N3): the app
+      // selects it through Playback::load's n64ReverbSystem, so the CLI must not audition a different
+      // room. A set whose song carries no 0xC2 send produces no wet either way (the send bus is the
+      // unit's input). The system is the ABI's: SM64's session presets vs Zelda64's sReverbSettings.
+      playerOptions.useN64Reverb = true;
+      playerOptions.n64ReverbSystem = std::string(abiName(song.abi)) == "sm64" ? 0 : 1;
+      playerOptions.n64ReverbPreset = -1;
       akseq::play::Player player(song.sequence, playerOptions);
       constexpr std::size_t kChunk = 512;
       std::size_t done = 0;
