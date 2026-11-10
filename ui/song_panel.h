@@ -72,6 +72,11 @@ struct SongFacts {
   int reverbType = 0;
   bool reverbDerived = false;
   double reverbDerivedDelayMs = 80.0;
+  // THE N64 SESSION'S OWN REVERB (docs/171 §171.3): the Player runs a cleanroom simulation of the source
+  // engine's AL aux bus (SM64's 17 session presets / Zelda64's sReverbSettings), not the PS1 SPU preset. The
+  // card names that unit and where its preset comes from; a PS1 preset number would name a machine that is
+  // not making the sound. Empty for every non-N64 session, so no other row changes.
+  QString n64ReverbText;
   // THE S-NES S-DSP ECHO STATE (docs/132 §2.6a), carried straight off the loaded document. The PS1 reverb is
   // one preset index (`reverbType` above); the Super Famicom echo is a different unit with its own EDL/EFB/
   // EVOL/EON/FIR registers. `present == false` for every PlayStation source, so nothing in the PS1 rows

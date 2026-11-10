@@ -647,9 +647,16 @@ inline constexpr MusicSystemDriver kDrivers[] = {
     // layers flatten to at most 64 model tracks; the source engine has 16 fixed channels and no AKAO
     // legato/multisample/priority mechanisms, so those flags stay false. It is BOTH a source and a target
     // (sequence writer + anchor passthrough output drivers), so the same-id rule points an N64 session at
-    // its own writer. `Future` until the shipped open path plays a user ROM/extracted set end to end
-    // (docs/84 section 1); flip to `Current` only with that evidence.
-    {"n64", "driver.title.n64", AkaoVersion::N64Mml, DriverStatus::Future,
+    // its own writer.
+    //
+    // PROMOTED Future -> Current (2026-11-10, docs/171 §171.6): the condition this comment used to set —
+    // "until the shipped open path plays a user ROM/extracted set end to end" — is met and measured. The
+    // File and Open > Folder cards open SM64 ROMs and miniUSF folders, the set's bank is transcoded and
+    // played (`n64_playback` real-render gate), the songs/effects lists are populated, and the N64 output
+    // writer (sequence + anchor passthrough) is registered. Users asked for the N64 output driver on N64
+    // sources ("output driver be the N64 output drivers for Mario World and Zelda 64"); with the row
+    // Current, `outputTargetForSource("n64")` resolves to "n64" instead of falling back to ff7.
+    {"n64", "driver.title.n64", AkaoVersion::N64Mml, DriverStatus::Current,
      ChannelAllocation::OneToOne, {16, 512u * 1024u, 16}, false, false},  // hardware first released 1996-06-23
 
     // =============================================================================================

@@ -1105,7 +1105,24 @@ void SongPanel::refresh() {
   // SPU2 core windows, and the SPU2 rooms were the one machine the card named from where the file came
   // from. The Player configures the SPU2 from the TARGET (`useSpu2Reverb`, keyed on the playback
   // target id), so the card keys on the same id.
-  if (facts_.currentDriverId == QStringLiteral("ffx")) {
+  if (facts_.currentDriverId == QStringLiteral("n64") && !facts_.n64ReverbText.isEmpty()) {
+    // THE NINTENDO 64 SESSION RUNS THE SOURCE ENGINE'S OWN REVERB (docs/171 §171.3): a cleanroom simulation
+    // of the AL aux bus (SM64's 17 session presets, Zelda64's sReverbSettings table), with the preset derived
+    // from the song's own ReverbType commands. Naming the PS1 SPU preset here - which is what the generic
+    // branch below did - described a machine that is not making the sound; the card says which unit IS, and
+    // the preset dropdown is disabled because the N64 preset is the song's, not a global choice.
+    reverbButton_->setText(facts_.n64ReverbText);
+    reverbButton_->setToolTip(QString::fromStdString(akseq::loc::tr("song.row.reverb.preset.hint")));
+    reverbDelayVal_->setText(QStringLiteral("—"));
+    reverbBufferVal_->setText(QStringLiteral("—"));
+    reverbButton_->setEnabled(false);
+    if (reverbModeLabel_ != nullptr) {
+      // THE UNIT THAT IS SOUNDING, not the SPU2's word: the N64 session runs the source engine's AL aux
+      // bus, so the processing-mode row must not say "Per-core SPU2 Hardware Reverb" (which is what the
+      // generic branch wrote here before).
+      reverbModeLabel_->setText(QStringLiteral("N64 AL aux-bus reverb (source engine simulation)"));
+    }
+  } else if (facts_.currentDriverId == QStringLiteral("ffx")) {
     // THE SONG'S OWN ROOM, not one fixed room for every FFX song: the driver selects a preset per song
     // (measured: 68 of 92 keep the startup Studio Large, 24 switch the whole area to Hall), the import
     // stores it in `sequence.reverbType`, and the Player configures the two SPU2 units from it. The card

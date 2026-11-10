@@ -5779,6 +5779,16 @@ void MainWindow::refreshSongPanel() {
   // N-SPC family the decoder applies the song's own $F5/$F6/$F7/$F8 to that state, so the card and
   // the playback describe the same echo.
   facts.snesEcho = seq_.snesEcho;
+  // THE N64 REVERB, NAMED WHERE THE USER READS IT (user, 2026-11-10: "it does sound like it's using Super
+  // Mario 64's reverb but that information should be in the song info tab"). An N64 session's Player runs
+  // the source engine's cleanroom AL aux bus (docs/171 §171.3, SM64's 17 presets / Zelda64's
+  // sReverbSettings), with the preset derived from the song's own ReverbType commands. The card says that
+  // instead of a PS1 SPU preset number, which named a machine that is not making the sound.
+  if (driverId_ == "n64") {
+    const std::string system = n64AbiName_ == "sm64" ? "SM64" : "Zelda64";
+    facts.n64ReverbText = QString::fromStdString(
+        "N64 " + system + " reverb (AL aux bus; preset derived from the song's ReverbType commands)");
+  }
 
   songPanel_->setFacts(facts);
 }
