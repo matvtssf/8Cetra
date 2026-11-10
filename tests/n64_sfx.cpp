@@ -26,6 +26,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <map>
 #include <span>
 #include <string>
 #include <utility>
@@ -35,6 +36,7 @@ namespace {
 
 using akseq::base::Code;
 using akseq::codec::n64::MmlAbiId;
+using akseq::codec::n64::MmlCommandKind;
 using akseq::codec::n64::N64BlobKind;
 using akseq::codec::n64::N64DescriptorEntry;
 using akseq::codec::n64::N64DescriptorKind;
@@ -1595,6 +1597,104 @@ void realOotSection(const std::filesystem::path& root, bool* ran) {
     check(lengthsSane,
           "real oot: every sampled non-voice document keeps the script's own length (track end > script end)");
     check(reportSane, "real oot: the non-voice report names the dyntable and the document's decoded length");
+    // THE PITCH-FOLD LAW, per built articulation (the 2026-11-10 audit's "correct sample rates" pin). The
+    // bank folds a sample's engine playback rate (32000 Hz x tuning) into unityKey + fineTuneCents against
+    // the Player's 44100 Hz reference: U = 39 + 12*log2(44100/storedRate). A row that breaks this law plays
+    // at the wrong rate - the user's "bad sample rates" class. Every sampled bank row is checked exactly.
+    int foldChecked = 0;
+    int foldBroken = 0;
+    for (std::size_t bank = 0; bank < firstOfBank.size(); ++bank) {
+      for (const N64SfxRow* row : {firstOfBank[bank], lastOfBank[bank]}) {
+        if (row == nullptr) continue;
+        const auto decoded = decodeN64SoundEffect(*built, *row);
+        if (!decoded.ok() || !decoded->hasBank) continue;
+        for (const auto& art : decoded->bank.articulations) {
+          if (art.storedRateHz < 1000u || art.storedRateHz > 65535u) {
+            ++foldBroken;
+            continue;
+          }
+          const double unityFull =
+              39.0 + 12.0 * std::log2(44100.0 / static_cast<double>(art.storedRateHz));
+          // THE PLAYER'S LAW (docs/171 §171.6a): the pitch term is key - unityKey + fine/100, so the
+          // EFFECTIVE unity is unityKey - fineTuneCents/100. Getting this sign backward re-finds the very
+          // bug that round fixed - the oracle already proved the builder's fold to 0.29 cents.
+          const double carried = static_cast<double>(art.unityKey) -
+                                 static_cast<double>(art.fineTuneCents) / 100.0;
+          if (std::fabs(carried - unityFull) > 0.02) {
+            ++foldBroken;
+            std::printf("    [M] fold break row %s art: stored %u Hz -> expected unity %.2f, carried %d "
+                        "%+d cents (%.2f), off %.2f semitones\n",
+                        row->id.c_str(), art.storedRateHz, unityFull, art.unityKey, art.fineTuneCents,
+                        carried, carried - unityFull);
+          }
+          ++foldChecked;
+        }
+      }
+    }
+    std::printf("    [M] real oot pitch-fold law: %d articulation(s) checked, %d broken\n", foldChecked,
+                foldBroken);
+    check(foldChecked >= 10 && foldBroken == 0,
+          "real oot: every sampled articulation folds its storage rate to the engine's natural pitch "
+          "(U = 39 + 12*log2(44100/storedRate) within 2 cents)");
+  }
+
+  // THE PITCH-COMMAND CORPUS TALLY (sequence-only decodes, so the sweep is fast). The user's "bad sample
+  // rates on SFX" was the dropped-bend class: SFX scripts tune samples with the same bend/bendfine/freqscale
+  // commands the music uses. Every site must now be carried (stats.bendCarryEvents > 0 iff sites > 0) and
+  // the portamento sites are counted so their corpus weight is on the record, not guessed.
+  {
+    int rowsDecoded = 0;
+    int rowsWithBends = 0;
+    int bendSites = 0;
+    int bendEvents = 0;
+    int portamentoSites = 0;
+    int vibratoSites = 0;
+    int adsrSites = 0;
+    int notesTotal = 0;
+    bool carryConsistent = true;
+    std::map<int, int> portamentoModes;  // the mode operand's low 7 bits; bit 7 = special, tallied apart
+    for (const N64SfxRow& row : catalogue->rows) {
+      if (row.kind == N64SfxKind::EngineIoUnenumerable) continue;
+      akseq::codec::n64::N64SfxDecodeOptions options;
+      options.buildBank = false;  // the tally is about the script's own commands; the bank is not decoded
+      const auto decoded = decodeN64SoundEffect(*built, row, options);
+      if (!decoded.ok()) continue;
+      ++rowsDecoded;
+      notesTotal += decoded->stats.notes;
+      bendSites += decoded->stats.pitchBendEvents;
+      bendEvents += decoded->stats.bendCarryEvents;
+      portamentoSites += decoded->stats.portamentoEvents;
+      vibratoSites += decoded->stats.vibratoEvents;
+      adsrSites += decoded->stats.adsrEvents;
+      if (decoded->stats.pitchBendEvents > 0) ++rowsWithBends;
+      // The bend SITES must reach the model. bendCarryEvents counts the pitch-register writes, which now
+      // also include the portamento glide's own 0xC0s - so only the forward direction proves the carry.
+      if (decoded->stats.pitchBendEvents > 0 && decoded->stats.bendCarryEvents == 0) {
+        carryConsistent = false;
+      }
+      for (const auto& channel : decoded->mml.channels) {
+        for (const auto& layer : channel.layers) {
+          for (const auto& command : layer.commands) {
+            if (command.kind == MmlCommandKind::Portamento) {
+              const int mode = command.argCount > 0 ? command.args[0] : -1;
+              ++portamentoModes[mode];
+            }
+          }
+        }
+      }
+    }
+    std::string modeText;
+    for (const auto& [mode, count] : portamentoModes) {
+      modeText += " " + std::to_string(mode) + "x" + std::to_string(count);
+    }
+    std::printf("    [M] real oot sfx corpus: %d/%zu row(s) decoded, notes %d; bend sites %d on %d row(s) "
+                "carried as %d event(s); portamento %d, vibrato %d, adsr %d site(s); modes:%s\n",
+                rowsDecoded, catalogue->rows.size(), notesTotal, bendSites, rowsWithBends, bendEvents,
+                portamentoSites, vibratoSites, adsrSites, modeText.c_str());
+    check(rowsDecoded >= 1400, "real oot: the corpus sweep decodes essentially every offered row");
+    check(carryConsistent,
+          "real oot: every row with bend sites carries them (the dropped-bend class is gone from SFX too)");
+    check(bendEvents > 0, "real oot: the corpus actually exercises the bend carry (sites > 0)");
   }
   std::printf("  [M] real oot last row: %s (font %d SFX-list %d sample %d)\n", last->id.c_str(), last->fontId,
               last->sfxListIndex, last->sampleIndex);

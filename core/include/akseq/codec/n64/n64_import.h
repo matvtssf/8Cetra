@@ -161,8 +161,17 @@
 //   * envelope select/release/sustain  stats.adsrEvents              (deferred to N2: the model's ADSR comes
 //   (P6/P8/G4b)                                                       from the instrument's envelope script,
 //                                                                     chosen by measured time - §167.5.2)
-//   * portamento                       stats.portamentoEvents        (0xA4 is one semitone ramp; the source has
-//                                                                     five modes + a bit-7 special variant)
+//   * portamento                       stats.portamentoEvents        (LAYER scope is CARRIED since the
+//                                                                     2026-11-10 audit: the note sounds from
+//                                                                     `portamentoTargetNote` and ramps into
+//                                                                     its own pitch, decomp seqplayer.c:951-1014
+//                                                                     - modes 1/3/5 start at the target, 2/4 at
+//                                                                     the note; special-mode glide = delay*time/
+//                                                                     258 ticks, non-special = ceil(0.744*time)
+//                                                                     updates at 180 Hz; carried through the
+//                                                                     same 0xC0+A4 registers as the bends. A
+//                                                                     CHANNEL-scope portamento command has no
+//                                                                     decomp home and stays counted)
 //   * per-note pan / stereo / panweight stats.perNotePanEvents       (G9)
 //   * random/variation (G10)           stats.randomEvents
 //   * sequence IO / engine messages    stats.engineEvents            (G11)
@@ -310,6 +319,8 @@ struct N64ImportStats {
   int vibratoEvents = 0;         // vibrato family sites (counted; law not settled for OoT/MM)
   int adsrEvents = 0;            // envelope select / release rate / sustain sites (deferred to N2)
   int portamentoEvents = 0;
+  int portamentoGlides = 0;      // layer-scope portamento sites carried as per-note glide-ins
+  int portamentoCutShort = 0;    // glides a channel bend's register write landed inside (the bend wins)
   int perNotePanEvents = 0;      // per-note/stereo/pan-weight sites (G9)
   int randomEvents = 0;          // G10
   int engineEvents = 0;          // G11 (sequence IO, messages, pool/channel management)

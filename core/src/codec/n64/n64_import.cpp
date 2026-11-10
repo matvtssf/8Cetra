@@ -111,6 +111,18 @@ struct BendPoint {
   double targetSt = 0.0;  // the register's absolute offset in semitones from this tick on
 };
 
+// ONE PORTAMENTO GLIDE (layer scope): from `tick`, the note sounds at its written pitch + `deltaSemitones`
+// (the portamentoTargetNote) and ramps back to the written pitch over `lengthTicks` - the engine's
+// "glide INTO the note" for modes 1/3/5 and the reverse reading of the same registers for 2/4. Carried
+// through the same 0xC0+A4 pair as the bends: 0xC0 {written+delta} jumps the register to the target, then
+// one 0xA4 {length, -delta} ramps it home. The engine's ramp shape is the one-octave bend table's convex
+// curve; the Player's A4 is linear - a named shape approximation with exact endpoints.
+struct GlideSpan {
+  int tick = 0;
+  int lengthTicks = 0;
+  int deltaSemitones = 0;
+};
+
 // The source law per command spelling. The decomp tables are `2^(v/127)` (one octave over +-127, entries
 // 0..1 duplicate the 0.5 endpoint) and `2^(v/762)` (two semitones over +-127) within f32; freqscale is the
 // direct u16/32768 multiplier (big-endian, mml_seq.cpp's operand16).
@@ -135,16 +147,23 @@ struct BendPoint {
 }
 
 // Merge the channel and layer bend timelines for one track and write the model's registers when the merged
-// target moves: 0xC0 Transpose for the whole semitones, 0xD8 Tuning for the residual. A point that states
-// the centre writes nothing (the registers already hold it); same-tick order against notes needs no care -
-// the Player's note-on reset reads `transposeOfTrack`, which the 0xC0 walk updates at build time.
+// target moves: 0xC0 Transpose for the whole semitones, 0xD8 Tuning for the residual. The layer-scope
+// portamento glides ride the same registers: at a glide's tick the written value is the bend state PLUS the
+// glide delta (then one 0xA4 ramps it home over the glide length), and at the glide's end the bend state
+// alone returns. A channel bend whose register write lands inside a glide window ends the glide early (the
+// absolute bend wins; the ramp would otherwise fight it) - counted, never silent.
 void applyBendCarry(std::vector<Event>& events, const std::vector<BendPoint>& channelBends,
-                    const std::vector<BendPoint>& layerBends, N64ImportStats& stats) {
-  if (channelBends.empty() && layerBends.empty()) return;
+                    const std::vector<BendPoint>& layerBends, const std::vector<GlideSpan>& glides,
+                    N64ImportStats& stats) {
+  if (channelBends.empty() && layerBends.empty() && glides.empty()) return;
   std::vector<int> ticks;
-  ticks.reserve(channelBends.size() + layerBends.size());
+  ticks.reserve(channelBends.size() + layerBends.size() + glides.size());
   for (const BendPoint& point : channelBends) ticks.push_back(point.tick);
   for (const BendPoint& point : layerBends) ticks.push_back(point.tick);
+  for (const GlideSpan& glide : glides) {
+    ticks.push_back(glide.tick);
+    ticks.push_back(glide.tick + glide.lengthTicks);  // the glide's restore point
+  }
   std::sort(ticks.begin(), ticks.end());
   ticks.erase(std::unique(ticks.begin(), ticks.end()), ticks.end());
   const auto valueAt = [](const std::vector<BendPoint>& points, int tick) {
@@ -154,10 +173,33 @@ void applyBendCarry(std::vector<Event>& events, const std::vector<BendPoint>& ch
     }
     return value;
   };
+  const auto glideAt = [&glides](int tick) -> const GlideSpan* {
+    for (const GlideSpan& glide : glides) {
+      if (glide.tick == tick) return &glide;
+    }
+    return nullptr;
+  };
+  const auto bendPointAt = [&channelBends, &layerBends](int tick) {
+    for (const BendPoint& point : channelBends) {
+      if (point.tick == tick) return true;
+    }
+    for (const BendPoint& point : layerBends) {
+      if (point.tick == tick) return true;
+    }
+    return false;
+  };
   int whole = 0;
   int raw = 0;
   for (const int tick : ticks) {
-    const double total = valueAt(channelBends, tick) + valueAt(layerBends, tick);
+    const GlideSpan* started = glideAt(tick);
+    // A glide END needs no explicit restore: its offset leaves the sum at this tick, so the value-change
+    // rule below re-writes the written pitch exactly once - and if the ramp already landed there, nothing.
+    int offset = 0;
+    for (const GlideSpan& glide : glides) {
+      if (glide.tick <= tick && tick < glide.tick + glide.lengthTicks) offset += glide.deltaSemitones;
+    }
+    const double total = valueAt(channelBends, tick) + valueAt(layerBends, tick) +
+                         static_cast<double>(offset);
     const long long wantedWhole = std::lround(total);
     const int nextWhole = clampInt(static_cast<int>(wantedWhole), -127, 127);
     if (wantedWhole != nextWhole) ++stats.bendClampEvents;
@@ -174,6 +216,19 @@ void applyBendCarry(std::vector<Event>& events, const std::vector<BendPoint>& ch
       events.push_back(makeControl(tick, 0xD8, Category::Control, "Tuning", {nextRaw & 0xFF}));
       raw = nextRaw;
       ++stats.bendCarryEvents;
+    }
+    if (started != nullptr && started->deltaSemitones != 0 && started->lengthTicks > 0) {
+      // A bend COMMAND at the glide's own tick would fight the ramp's absolute step cues (the engine
+      // orders them by script position; a merged carry cannot) - the bend wins, the glide is named.
+      // The glide's own 0xC0 above is not a bend command and does not count.
+      if (bendPointAt(tick)) {
+        ++stats.portamentoCutShort;
+      } else {
+        events.push_back(makeControl(tick, 0xA4, Category::Control, "PitchSlide",
+                                     {static_cast<int>(started->lengthTicks & 0xFF),
+                                      static_cast<int>(-started->deltaSemitones & 0xFF)}));
+        ++stats.portamentoGlides;
+      }
     }
   }
 }
@@ -593,6 +648,7 @@ int foldedVolume(const LevelState& state) {
 struct PendingTrack {
   std::vector<Event> events;  // channel controls + layer events, unsorted until finalisation
   std::vector<BendPoint> layerBends;  // this layer's own bendfine/bend/freqscale timeline (the carry)
+  std::vector<GlideSpan> glides;  // this layer's portamento glide-ins (the layer walk records them)
   int endTick = 0;
   int notes = 0;
 };
@@ -616,8 +672,10 @@ std::vector<Event> mapChannelControls(const MmlChannel& channel,
                                       const std::vector<MmlCommand>& commands,
                                       const std::vector<MasterVolumePoint>& masterVolume,
                                       std::vector<BendPoint>* channelBends,
+                                      std::vector<BendPoint>* channelTransposes,
                                       N64ImportStats& stats,
                                       std::map<std::string, int>& unmapped) {
+  int channelTranspose = 0;
   std::vector<Event> events;
   LevelState state;
   const int priorityBefore = stats.priorityEvents;
@@ -704,7 +762,17 @@ std::vector<Event> mapChannelControls(const MmlChannel& channel,
       case MmlCommandKind::Transpose:
       case MmlCommandKind::Rtranspose:
         // The decoder already applied the transposition to every note key; the model key is absolute, so a
-        // 0xC0 here would double-apply it. Counted and reported as "baked".
+        // 0xC0 here would double-apply it. Counted and reported as "baked". The running value is recorded
+        // so the layer portamento's target can be baked on the same basis (the decomp adds the channel's
+        // transposition to portamentoTargetNote, seqplayer.c:796-800).
+        if (command.kind == MmlCommandKind::Transpose) {
+          channelTranspose = signedByte(static_cast<std::uint8_t>(argAt(command, 0)));
+        } else {
+          channelTranspose += signedByte(static_cast<std::uint8_t>(argAt(command, 0)));
+        }
+        if (channelTransposes != nullptr) {
+          channelTransposes->push_back(BendPoint{command.tick, static_cast<double>(channelTranspose)});
+        }
         ++stats.transposeEvents;
         break;
       case MmlCommandKind::Bend:
@@ -764,11 +832,41 @@ struct N64ProgramBakePlan {
 // its own 0xA1, exactly the baked-program law (docs/167 §167.5.3), and an unresolved note emits nothing.
 PendingTrack mapLayerTrack(const std::vector<Event>& channelControls, const MmlLayer& layer, int channelIndex,
                            const N64ProgramBakePlan* bake, const N64ImportOptions& options,
+                           const std::vector<MmlTempo>* tempo, const std::vector<BendPoint>* channelTransposes,
                            N64ImportStats& stats, std::map<std::string, int>& unmapped) {
   PendingTrack track;
   track.events = channelControls;
   int expression = 127;
   int layerPan = -1;
+  // THE LAYER PORTAMENTO STATE (the decomp's `layer->portamento`, seqplayer.c:951-1014): armed by a
+  // layer 0xC7, disarmed by 0xC8, applied to every following note until changed. Mode bit 0x80 is the
+  // "special" variant (u8 time; tempo-free glide of delay*time/258 ticks); modes 1..5 without it read a
+  // var time and glide ceil(0.744*time) audio updates (180 per second) long.
+  struct LayerPortamento {
+    int mode = 0;             // the raw operand: 0 off, bit 0x80 special, low bits 1..5
+    int targetAbsolute = -1;  // portamentoTargetNote on the model's absolute-key basis
+    int time = 0;
+  };
+  LayerPortamento portamento;
+  int layerTranspose = 0;
+  const auto bpmAt = [tempo](int tick) {
+    int bpm = 120;  // the ABI's documented default (docs/166 §4.3)
+    if (tempo != nullptr) {
+      for (const MmlTempo& point : *tempo) {
+        if (point.tick <= tick) bpm = point.bpm;
+      }
+    }
+    return bpm;
+  };
+  const auto channelTransposeAt = [channelTransposes](int tick) {
+    double value = 0.0;
+    if (channelTransposes != nullptr) {
+      for (const BendPoint& point : *channelTransposes) {
+        if (point.tick <= tick) value = point.targetSt;
+      }
+    }
+    return static_cast<int>(std::lround(value));
+  };
 
   // This layer's sites, in walk order (noteOrdinal order). A plan that is not active has none.
   std::vector<const N64ProgramUseSite*> sites;
@@ -855,6 +953,46 @@ PendingTrack mapLayerTrack(const std::vector<Event>& channelControls, const MmlL
       track.events.push_back(note);
       ++track.notes;
       ++stats.notes;
+      // THE PORTAMENTO GLIDE (seqplayer.c:951-1014, recorded above the switch): the note sounds from
+      // `portamentoTargetNote` and ramps into its own pitch. The delta is exact on the model's basis -
+      // target and note carry the SAME transpositions in the engine, so delta = operand-based target
+      // minus the absolute key. Modes 1/3/5 start at the target (the 0xC0+A4 glide-in); modes 2/4 start
+      // at the note and glide TO the target (a plain 0xA4 ramp, the old FF7 slide shape); mode 5 then
+      // re-targets the previous note, which is what chains melodic runs.
+      if (portamento.mode != 0) {
+        const int baseMode = portamento.mode & 0x7F;
+        const bool special = (portamento.mode & 0x80) != 0;
+        const int delta = portamento.targetAbsolute - modelKey;
+        if (delta != 0) {
+          int lengthTicks = 1;
+          if (special) {
+            // layer->delay is the note command's own delay (command.value); the engine's glide is
+            // delay*time*0x7F00/0x800000 ticks, tempo-free. A delay-0 note glides ~1 tick (the decomp's
+            // delay==0 branch), which max(1, ..) reproduces.
+            const double ticks =
+                static_cast<double>(std::max(0, command.value)) * static_cast<double>(portamento.time) *
+                32512.0 / 8388608.0;
+            lengthTicks = clampInt(static_cast<int>(std::lround(ticks)), 1, 4096);
+          } else {
+            // speed = 0x20000/(time*ticksPerUpdate=3): ceil(32512/speed) audio updates at 180 Hz,
+            // converted to model ticks at the tempo in force (48 ticks/beat).
+            const long long updates = (97536LL * portamento.time + 131071LL) / 131072LL;
+            lengthTicks = clampInt(
+                static_cast<int>(std::lround(static_cast<double>(updates) * static_cast<double>(bpmAt(command.tick)) / 225.0)),
+                1, 4096);
+          }
+          if (baseMode == 2 || baseMode == 4) {
+            // Glide AWAY from the written note toward the target: a plain ramp from the note's own pitch.
+            track.events.push_back(makeControl(command.tick, 0xA4, Category::Control, "PitchSlide",
+                                               {static_cast<int>(lengthTicks & 0xFF),
+                                                static_cast<int>(delta & 0xFF)}));
+            ++stats.portamentoGlides;
+          } else {
+            track.glides.push_back(GlideSpan{command.tick, lengthTicks, delta});
+          }
+        }
+        if (baseMode == 5) portamento.targetAbsolute = modelKey;  // the engine's own re-target
+      }
       int tieTick = command.tick + note.duration;
       for (const int tieIndex : plan.tieIndexes) {
         Event tie;
@@ -898,7 +1036,27 @@ PendingTrack mapLayerTrack(const std::vector<Event>& channelControls, const MmlL
         break;
       case MmlCommandKind::Transpose:
       case MmlCommandKind::Rtranspose:
+        // Baked into every note key by the decoder; tracked here so the portamento target is baked on the
+        // same basis (the engine adds the layer's transposition to portamentoTargetNote, seqplayer.c:798).
+        if (command.kind == MmlCommandKind::Transpose) {
+          layerTranspose = signedByte(static_cast<std::uint8_t>(argAt(command, 0)));
+        } else {
+          layerTranspose += signedByte(static_cast<std::uint8_t>(argAt(command, 0)));
+        }
         ++stats.transposeEvents;
+        break;
+      case MmlCommandKind::Portamento:
+        // THE LAYER PORTAMENTO ARM (seqplayer.c:795-810): mode, target, time (u8 when special, var
+        // otherwise - command.value already resolved it). The target is baked absolute with the channel's
+        // and the layer's transposition, exactly the engine's sum.
+        portamento.mode = argAt(command, 0);
+        portamento.targetAbsolute = argAt(command, 1) + channelTransposeAt(command.tick) + layerTranspose;
+        portamento.time = command.value;
+        ++stats.portamentoEvents;
+        break;
+      case MmlCommandKind::PortamentoOff:
+        portamento.mode = 0;
+        ++stats.portamentoEvents;
         break;
       case MmlCommandKind::Reverb:
       case MmlCommandKind::ReverbIndex:
@@ -1083,9 +1241,18 @@ void appendMappingReport(const N64ImportOptions& options, ProgramLineMode progra
                "(docs/167 §167.5.2) and that script lives in the soundfont (N2; P6/P8/G4b)");
   }
   if (stats.portamentoEvents > 0) {
-    stats.note("portamento: " + std::to_string(stats.portamentoEvents) +
-               " command(s) counted and approximated: the model's 0xA4 slide is one semitone ramp, while the "
-               "source has five modes plus a bit-7 special variant (docs/166 §4.6)");
+    std::string line = "portamento: " + std::to_string(stats.portamentoEvents) + " command(s); " +
+                       std::to_string(stats.portamentoGlides) +
+                       " layer-scope glide(s) carried as per-note 0xC0+0xA4 ramps (the note sounds from "
+                       "portamentoTargetNote and ramps into its own pitch, seqplayer.c:951-1014; special "
+                       "mode = delay*time/258 ticks, non-special = ceil(0.744*time) updates at 180 Hz; the "
+                       "ramp is linear where the engine's is the bend table's convex curve - endpoints "
+                       "exact, shape approximated - the 2026-11-10 audit's SFX-rate fix)";
+    if (stats.portamentoCutShort > 0) {
+      line += "; " + std::to_string(stats.portamentoCutShort) +
+              " glide(s) cut short by a channel bend on the same tick (the bend wins)";
+    }
+    stats.note(std::move(line));
   }
   if (stats.perNotePanEvents > 0) {
     stats.note("per-note pan: " + std::to_string(stats.perNotePanEvents) +
@@ -2002,11 +2169,34 @@ void mapDecodedSequence(const MmlSequence& mml, const MmlAbi& abi, const N64Impo
     }
     if (keptLayers.empty()) continue;
 
+    // The channel command stream is collected (and the channel transposition timeline baked) BEFORE the
+    // layer walk: the layer's portamento targets need the channel's running transposition, because the
+    // engine adds it to portamentoTargetNote (seqplayer.c:796-800). No events are counted here - the
+    // counting stays in mapChannelControls, which only runs when a track survived.
+    const std::vector<MmlCommand> channelCommands = collectChannelCommands(channel);
+    std::vector<BendPoint> channelTransposes;
+    {
+      int channelTranspose = 0;
+      for (const MmlCommand& command : channelCommands) {
+        if (command.kind != MmlCommandKind::Transpose && command.kind != MmlCommandKind::Rtranspose) {
+          continue;
+        }
+        if (command.kind == MmlCommandKind::Transpose) {
+          channelTranspose = signedByte(static_cast<std::uint8_t>(argAt(command, 0)));
+        } else {
+          channelTranspose += signedByte(static_cast<std::uint8_t>(argAt(command, 0)));
+        }
+        channelTransposes.push_back(BendPoint{command.tick, static_cast<double>(channelTranspose)});
+      }
+    }
+
     // The layer events first (no channel controls yet); a track that ends up with no audible note (e.g. every
     // note was suppressed by the format's key law) is dropped before any channel event is counted.
     std::vector<PendingTrack> channelTracks;
     for (const MmlLayer* layer : keptLayers) {
-      PendingTrack track = mapLayerTrack({}, *layer, channel.index, bake, options, stats, unmapped);
+      PendingTrack track =
+          mapLayerTrack({}, *layer, channel.index, bake, options, &mml.tempo, &channelTransposes, stats,
+                        unmapped);
       if (track.notes == 0) {
         ++stats.droppedTracks;
         continue;
@@ -2015,19 +2205,19 @@ void mapDecodedSequence(const MmlSequence& mml, const MmlAbi& abi, const N64Impo
     }
     if (channelTracks.empty()) continue;
 
-    const std::vector<MmlCommand> channelCommands = collectChannelCommands(channel);
     std::vector<BendPoint> channelBends;
     const std::vector<Event> channelControls =
-        mapChannelControls(channel, channelCommands, masterVolume, &channelBends, stats, unmapped);
+        mapChannelControls(channel, channelCommands, masterVolume, &channelBends, nullptr, stats, unmapped);
     if (!channelControls.empty()) {
       for (PendingTrack& track : channelTracks) {
         track.events.insert(track.events.begin(), channelControls.begin(), channelControls.end());
       }
     }
-    // THE MERGED BEND CARRY, per surviving track: the channel register's timeline composed with the layer's
-    // own, written as the model's persistent 0xC0/0xD8 registers.
+    // THE MERGED PITCH CARRY, per surviving track: the channel register's timeline composed with the
+    // layer's own bends and portamento glide-ins, written as the model's persistent 0xC0/0xD8 registers
+    // plus one 0xA4 ramp per glide.
     for (PendingTrack& track : channelTracks) {
-      applyBendCarry(track.events, channelBends, track.layerBends, stats);
+      applyBendCarry(track.events, channelBends, track.layerBends, track.glides, stats);
     }
     for (PendingTrack& track : channelTracks) pending.push_back(std::move(track));
   }

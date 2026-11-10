@@ -27,6 +27,7 @@
 #include "akseq/codec/n64/n64_locate.h"
 #include "akseq/codec/n64/n64_rom.h"
 #include "akseq/codec/n64/n64_set.h"
+#include "akseq/codec/n64/n64_sfx.h"
 #include "akseq/codec/psx/sntp_import.h"
 #include "akseq/codec/smd/smd_import.h"
 #include "akseq/codec/psx/sony_seq_import.h"
@@ -1332,6 +1333,11 @@ void usage() {
       "                                   render an N64 song through the real Player and the set's transcoded\n"
       "                                   bank (docs/168 section 168.6 item 1, the audible N3 check): prints\n"
       "                                   peak/RMS and a PCM checksum, writes the WAV when a path is given,\n"
+      "  psfinfo --n64-sfx <dir|file> <row|index> [out.wav] [seconds]\n"
+      "                                   decode ONE sound-effect catalogue row (id, display name or index)\n"
+      "                                   through the ordinary importer, print its carried bend events and\n"
+      "                                   the bank rows' stored rate / unity key, then fall into the same\n"
+      "                                   render route as --n64-render (the 2026-11-10 audit's seam).\n"
       "                                   and exits 1 if the song is empty, the bank is EMPTY or the render\n"
       "                                   is silent.\n"
       "  psfinfo --nds-instruments <file> [record]\n"
@@ -5212,7 +5218,7 @@ int main(int argc, char** argv) {
   //
   // Exit codes (tool-wide convention): 0 successful import, 1 named refusal (bad set, import refusal, a
   // recognised raw ROM whose audio locator is not wired yet), 2 usage/IO error, 3 path absent.
-  if (arg1 == "--n64-import" || arg1 == "--n64-render") {
+  if (arg1 == "--n64-import" || arg1 == "--n64-render" || arg1 == "--n64-sfx") {
     using akseq::codec::n64::MmlAbiId;
     using akseq::codec::n64::N64BlobKind;
     using akseq::codec::n64::N64ImportOptions;
@@ -5230,7 +5236,8 @@ int main(int argc, char** argv) {
       return 3;
     }
     int sequenceIndex = 0;
-    if (argc > 3) {
+    const bool sfxRoute = arg1 == "--n64-sfx";  // argv[3] is a row selector there, not a sequence index
+    if (!sfxRoute && argc > 3) {
       sequenceIndex = std::atoi(argv[3]);
       if (sequenceIndex < 0) {
         std::printf("error: sequenceIndex must be >= 0 (got %s)\n", argv[3]);
@@ -5366,19 +5373,99 @@ int main(int argc, char** argv) {
         ++seen;
       }
     }
-    N64ImportOptions options;
-    options.mergeEmptyTracks = true;
-    options.bakeVelocity = true;
-    // The landed task-17 option: `sequenceIndex` selects the set's Sequence blob in table order.
-    // `options.sequenceIndex`; set the same index here). Do NOT guess a different route.
-    options.sequenceIndex = sequenceIndex;
-    const auto imported = akseq::codec::n64::importN64Set(set, options);
-    if (!imported.ok()) {
-      std::printf("error: N64 import: %s: %s\n", akseq::base::codeName(imported.error.code),
-                  imported.error.detail.c_str());
-      return 1;
+    // ---- --n64-sfx: ONE catalogue row through the ordinary importer (the 2026-11-10 audit's seam) -----
+    // `argv[3]` is a row id, a display name or a catalogue index. The row's pitch facts print here - the
+    // carried bend events and every bank row's stored rate / unity key - and the row then falls into the
+    // SAME render route as --n64-render below (`[out.wav] [seconds]`), so a row can be heard, not inferred.
+    std::optional<akseq::codec::n64::N64Import> importedSong;
+    if (sfxRoute) {
+      if (argc < 4) {
+        std::printf("error: --n64-sfx needs a row id, display name or catalogue index\n");
+        return 2;
+      }
+      akseq::codec::n64::N64SfxOptions listOptions;
+      const std::vector<akseq::codec::n64::N64SfxRow> rows =
+          akseq::codec::n64::listN64SoundEffects(set, listOptions);
+      if (rows.empty()) {
+        std::printf("error: the set enumerates no sound-effect rows\n");
+        return 1;
+      }
+      const std::string selector = argv[3];
+      const akseq::codec::n64::N64SfxRow* chosen = nullptr;
+      int chosenIndex = -1;
+      for (std::size_t i = 0; i < rows.size(); ++i) {
+        if (rows[i].id == selector || (!rows[i].displayName.empty() && rows[i].displayName == selector)) {
+          chosen = &rows[i];
+          chosenIndex = static_cast<int>(i);
+          break;
+        }
+      }
+      if (chosen == nullptr) {
+        const long numeric = std::atol(selector.c_str());
+        if (numeric >= 0 && numeric < static_cast<long>(rows.size())) {
+          chosen = &rows[static_cast<std::size_t>(numeric)];
+          chosenIndex = static_cast<int>(numeric);
+        }
+      }
+      if (chosen == nullptr) {
+        std::printf("error: no sound-effect row matches '%s' (the catalogue has %zu row(s))\n",
+                    selector.c_str(), rows.size());
+        return 1;
+      }
+      std::printf("sfx        : index %d of %zu, id %s, display \"%s\"\n", chosenIndex, rows.size(),
+                  chosen->id.c_str(), chosen->displayName.c_str());
+      akseq::codec::n64::N64SfxDecodeOptions sfxOptions;
+      auto decoded = akseq::codec::n64::decodeN64SoundEffect(set, *chosen, sfxOptions);
+      if (!decoded.ok()) {
+        std::printf("error: sfx decode: %s: %s\n", akseq::base::codeName(decoded.error.code),
+                    decoded.error.detail.c_str());
+        return 1;
+      }
+      importedSong = std::move(decoded.value);
+      const akseq::codec::n64::N64Import& row = importedSong.value();
+      std::size_t c0Events = 0;
+      std::size_t d8Events = 0;
+      for (const auto& track : row.sequence.tracks) {
+        for (const auto& event : track.events) {
+          if (event.category != akseq::codec::akao::Category::Control) continue;
+          if (event.opcode == 0xC0) ++c0Events;
+          if (event.opcode == 0xD8) ++d8Events;
+        }
+      }
+      std::printf("sfxdecode  : notes %d, ties %d, events %d, tracks %zu, hasBank %s\n", row.stats.notes,
+                  row.stats.ties, row.stats.emittedEvents, row.sequence.tracks.size(),
+                  row.hasBank ? "yes" : "no");
+      std::printf("sfxpitch   : %d bend site(s) carried as %d model event(s), %d clamped; model holds "
+                  "%zu 0xC0 + %zu 0xD8\n",
+                  row.stats.pitchBendEvents, row.stats.bendCarryEvents, row.stats.bendClampEvents,
+                  c0Events, d8Events);
+      for (std::size_t i = 0; i < row.bank.articulations.size() && i < 8; ++i) {
+        const auto& art = row.bank.articulations[i];
+        std::printf("bankrow    : art %zu stored %u Hz, unity key %d (%+d cents)\n", i, art.storedRateHz,
+                    art.unityKey, art.fineTuneCents);
+      }
+      for (std::size_t i = 0; i < row.samples.size() && i < 8; ++i) {
+        const auto& sampleRow = row.samples[i];
+        std::printf("samplerow  : source %.1f Hz, %lld PCM frame(s), looped %s\n", sampleRow.sourceRateHz,
+                    static_cast<long long>(sampleRow.pcmSamples), sampleRow.looped ? "yes" : "no");
+      }
+      for (const auto& line : row.stats.diagnostics) std::printf("  %s\n", line.c_str());
+    } else {
+      N64ImportOptions options;
+      options.mergeEmptyTracks = true;
+      options.bakeVelocity = true;
+      // The landed task-17 option: `sequenceIndex` selects the set's Sequence blob in table order.
+      // `options.sequenceIndex`; set the same index here). Do NOT guess a different route.
+      options.sequenceIndex = sequenceIndex;
+      auto imported = akseq::codec::n64::importN64Set(set, options);
+      if (!imported.ok()) {
+        std::printf("error: N64 import: %s: %s\n", akseq::base::codeName(imported.error.code),
+                    imported.error.detail.c_str());
+        return 1;
+      }
+      importedSong = std::move(imported.value);
     }
-    const akseq::codec::n64::N64Import& song = imported.value;
+    const akseq::codec::n64::N64Import& song = importedSong.value();
     std::printf("game       : %s\n", song.gameName.empty() ? "unidentified" : song.gameName.c_str());
     std::printf("abi        : %s (%s)\n", abiName(song.abi),
                 song.versionText.empty() ? "N64 MML" : song.versionText.c_str());

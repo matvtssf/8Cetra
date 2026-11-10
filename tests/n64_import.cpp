@@ -699,8 +699,11 @@ std::vector<std::string> gapReport() {
       "envelope: 2 envelope-select/release-rate/sustain site(s) deferred to the bank increment: the model's "
       "per-articulation ADSR is chosen from the instrument's envelope script by measured time (docs/167 "
       "§167.5.2) and that script lives in the soundfont (N2; P6/P8/G4b)",
-      "portamento: 1 command(s) counted and approximated: the model's 0xA4 slide is one semitone ramp, while "
-      "the source has five modes plus a bit-7 special variant (docs/166 §4.6)",
+      "portamento: 1 command(s); 0 layer-scope glide(s) carried as per-note 0xC0+0xA4 ramps (the note "
+      "sounds from portamentoTargetNote and ramps into its own pitch, seqplayer.c:951-1014; special mode = "
+      "delay*time/258 ticks, non-special = ceil(0.744*time) updates at 180 Hz; the ramp is linear where the "
+      "engine's is the bend table's convex curve - endpoints exact, shape approximated - the 2026-11-10 "
+      "audit's SFX-rate fix)",
       "per-note pan: 2 layer pan/stereo/pan-weight command(s); the model's pan is one value per track, so a "
       "per-note or blended pan has no home and is dropped (G9)",
       "random/variation: 1 command(s) dropped; they are runtime properties, not byte functions (G10)",
@@ -2552,6 +2555,64 @@ void testBendCarry() {
   }
   check(sawRawAt20, "bend-layer: track 1 writes a 0xD8 at tick 20");
   checkEq(track1RawAt20, 3, "bend-layer: composed residual raw 3 (2.236 st -> 2 + 3*12/128)");
+
+  // ---- fixture C: the layer portamento glide-in ---------------------------------------------------
+  // OoT layer 0xC7, special mode 1 (0x81), target 67, time 255; note 60 gate 56. The engine sounds the
+  // note at portamentoTargetNote 67 (delta +7) and ramps into 60 over delay*time*0x7F00/0x800000 =
+  // 56*255*32512/8388608 = 55.3 -> 55 ticks. The model: 0xC0 {7} + 0xA4 {55, -7} at the note tick, and the
+  // glide's restore 0xC0 {0} when the offset ends.
+  MmlSequence mmlC;
+  mmlC.abi = MmlAbiId::Oot;
+  mmlC.tempo.push_back(MmlTempo{0, 120});
+  mmlC.endTick = 96;
+  MmlChannel channelC;
+  channelC.index = 0;
+  channelC.present = true;
+  channelC.priority = 0;
+  channelC.program = -1;
+  channelC.soundfont = -1;
+  channelC.endTick = 96;
+  MmlLayer layerC;
+  layerC.index = 0;
+  layerC.endTick = 96;
+  MmlCommand arm = commandOf(MmlCommandKind::Portamento, 0, kMmlSectionLayer, {0x81, 67});
+  arm.value = 255;  // the special variant's u8 time, decoded into `value`
+  layerC.commands.push_back(arm);
+  MmlCommand glideNote = layerNote(4, 60, 56, 100);
+  glideNote.value = 56;  // the note's own delay (the engine's layer->delay)
+  layerC.commands.push_back(glideNote);
+  channelC.layers.push_back(std::move(layerC));
+  mmlC.channels.push_back(std::move(channelC));
+
+  const auto importedC = importN64SequenceOnly(mmlC, abiOf(MmlAbiId::Oot));
+  check(importedC.ok(), "bend-glide: import succeeds");
+  if (!importedC.ok()) return;
+  const N64Import& resultC = importedC.value;
+  checkEq(resultC.stats.portamentoEvents, 1, "bend-glide: the arm is counted");
+  checkEq(resultC.stats.portamentoGlides, 1, "bend-glide: the glide is carried");
+  const Track& trackC = resultC.sequence.tracks.at(0);
+  int c0At4 = -1;
+  int a4Length = -1;
+  int a4Delta = -1;
+  int c0RestoreTick = -1;
+  int c0RestoreValue = -1;
+  for (const Event& event : trackC.events) {
+    if (event.category != Category::Control) continue;
+    if (event.opcode == 0xC0 && event.tick == 4 && c0At4 < 0) {
+      c0At4 = static_cast<std::int8_t>(event.raw[0]);
+    } else if (event.opcode == 0xA4 && a4Length < 0) {
+      a4Length = event.raw[0];
+      a4Delta = static_cast<std::int8_t>(event.raw[1]);
+    } else if (event.opcode == 0xC0 && event.tick > 4 && c0RestoreTick < 0) {
+      c0RestoreTick = static_cast<int>(event.tick);
+      c0RestoreValue = static_cast<std::int8_t>(event.raw[0]);
+    }
+  }
+  checkEq(c0At4, 7, "bend-glide: the note sounds from +7 (0xC0 {7} at the note tick)");
+  checkEq(a4Length, 55, "bend-glide: the glide length is the decomp law's 55 ticks (56*255/258)");
+  checkEq(a4Delta, -7, "bend-glide: the ramp carries the note back home (-7)");
+  checkEq(c0RestoreTick, 59, "bend-glide: the offset ends at tick 4 + 55 = 59");
+  checkEq(c0RestoreValue, 0, "bend-glide: the restore writes the written pitch (0xC0 {0})");
 }
 
 // ---- [10] driver ----------------------------------------------------------------------------------
