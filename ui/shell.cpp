@@ -1324,15 +1324,17 @@ class SpuChannelStrip : public QWidget {
 
   [[nodiscard]] static constexpr int singleRowWidth() { return 24 * kCellW + 23 * kCellGap + 2; }
 
-  // HOW MANY CELLS THE STRIP DRAWS (the user, 2026-10-22): 8 (SFC), 24 (PSX, the default) or
+  // HOW MANY CELLS THE STRIP DRAWS (the user, 2026-10-22): 8 (SFC), 16 (N64), 24 (PSX, the default) or
   // 48 (PS2 — the two cores as two rows of 24, core 0 above core 1). The system-mode buttons
   // on the right edge drive this through TransportBar::setSystemProfile.
   void setCellCount(int count) {
-    const int wanted = (count >= 48) ? 48 : (count <= 8 ? 8 : 24);
+    const int wanted = (count >= 48) ? 48 : (count <= 8 ? 8 : (count <= 16 ? 16 : 24));
     if (wanted == cellCount_) return;
     cellCount_ = wanted;
     if (wanted == 48) {
       setColumns(24);
+    } else if (wanted == 16) {
+      setColumns(16);
     } else if (wanted == 8) {
       setColumns(8);
     } else {
@@ -1351,10 +1353,13 @@ class SpuChannelStrip : public QWidget {
   [[nodiscard]] VuMode mode() const { return mode_; }
 
   void setColumns(int columns) {
-    // THE CELL COUNT FORCES THE ARRANGEMENT when it is 8 or 48: PS2 draws two FULL-height rows
-    // of 24 (core 0 / core 1), and the SFC view draws eight cells — neither follows the width
+    // THE CELL COUNT FORCES THE ARRANGEMENT when it is 8, 16 or 48: PS2 draws two FULL-height rows
+    // of 24 (core 0 / core 1), N64 draws sixteen cells, and SFC draws eight cells — none follows the width
     // rule the 24-cell PSX view uses.
-    const int wanted = (cellCount_ == 48) ? 24 : (cellCount_ == 8 ? 8 : (columns >= 24 ? 24 : 12));
+    const int wanted = (cellCount_ == 48) ? 24
+                     : (cellCount_ == 16) ? 16
+                     : (cellCount_ == 8)  ? 8
+                     : (columns >= 24 ? 24 : 12);
     // THE STRIP KEEPS ITS FULL SINGLE-ROW WIDTH IN EVERY MODE (the user, 2026-10-22: "try not
     // to make the entire vu meter pane shift when clicking the SFC button. The vu meters should
     // just center"). The 8- and 12-cell arrangements used to shrink min/max width, which reflowed
@@ -1523,9 +1528,9 @@ class SpuChannelStrip : public QWidget {
     QPainter p(this);
     p.setRenderHint(QPainter::Antialiasing, true);
     const auto& levels = activeLevels();
-    // Same arrangement rule as setColumns: PS2 (48) is two full-height rows of 24; SFC (8) is
-    // one full-height row (matching the PSX single-row height, the user's 2026-10-22 fix).
-    const int rows = (cellCount_ >= 48) ? 2 : ((cellCount_ == 8 || columns_ >= 24) ? 1 : 2);
+    // Same arrangement rule as setColumns: PS2 (48) is two full-height rows of 24; SFC (8) and
+    // N64 (16) are one full-height row (matching the PSX single-row height, the user's 2026-10-22 fix).
+    const int rows = (cellCount_ >= 48) ? 2 : ((cellCount_ == 8 || cellCount_ == 16 || columns_ >= 24) ? 1 : 2);
     const int cellH = (cellCount_ >= 48 || rows == 1) ? kCellH1 : kCellH2;
     const int numH = (rows == 1) ? kNumberH1 : kNumberH2;
     const int rowStride = cellH + numH + 1 + kCellGap;
@@ -1633,7 +1638,7 @@ class SpuChannelStrip : public QWidget {
   // ONE full-height row too (the user, 2026-10-22: the SFC meters were taking the two-row kCellH2 path
   // and came out a third of the PSX height); only the 12-column PSX arrangement stays short.
   void applyRowHeight() {
-    const int rows = (cellCount_ >= 48) ? 2 : ((cellCount_ == 8 || columns_ >= 24) ? 1 : 2);
+    const int rows = (cellCount_ >= 48) ? 2 : ((cellCount_ == 8 || cellCount_ == 16 || columns_ >= 24) ? 1 : 2);
     const int cellH = (cellCount_ >= 48 || rows == 1) ? kCellH1 : kCellH2;
     const int numH = (rows == 1) ? kNumberH1 : kNumberH2;
     setFixedHeight(rows * (cellH + numH + 1) + (rows - 1) * kCellGap + 2);
@@ -2036,25 +2041,22 @@ TransportBar::TransportBar(const Theme& theme, QWidget* parent) : QWidget(parent
 
   channels_ = new SpuChannelStrip(theme_, channelPane);
   channelRow->addWidget(channels_);
-  // THE SYSTEM-MODE INDICATORS ON THE STRIP'S RIGHT EDGE (the user, 2026-10-22): SFC / PSX / PS2,
-  // the same column shape as the ADSR/VOL/FULL triple on the left. THEY ARE INDICATORS, NOT
-  // BUTTONS — the user's correction the same day: "make the buttons on the right not clickable,
-  // they should just be a highlighter tab ... it basically tells the user which vu meter mode
-  // it's in." The highlight is driven only by TransportBar::setSystemProfile (from the loaded
-  // song's hardware); nothing here reacts to a click. Disabled QPushButtons keep the checked
-  // stylesheet without receiving mouse events.
+  // THE SYSTEM-MODE INDICATORS ON THE STRIP'S RIGHT EDGE (the user, 2026-10-22 and 2026-11-11):
+  // SFC / PSX / N64 / PS2 indicators and hardware label. THEY ARE INDICATORS, NOT BUTTONS.
+  // The highlight is driven only by TransportBar::setSystemProfile (from the loaded song's hardware);
+  // nothing here reacts to a click.
   {
     auto* systemCol = new QVBoxLayout();
     systemCol->setContentsMargins(0, 0, 0, 0);
-    systemCol->setSpacing(2);
-    const char* systemLabels[3] = {"SFC", "PSX", "PS2"};
-    for (int i = 0; i < 3; ++i) {
+    systemCol->setSpacing(1);
+    const char* systemLabels[4] = {"SFC", "PSX", "N64", "PS2"};
+    for (int i = 0; i < 4; ++i) {
       auto* b = new QPushButton(QString::fromLatin1(systemLabels[i]), channelPane);
       b->setCheckable(true);
       b->setChecked(i == systemProfileMode_);
       b->setFixedWidth(30);
       b->setSizePolicy(QSizePolicy::Preferred, QSizePolicy::Expanding);
-      b->setMinimumHeight(11);
+      b->setMinimumHeight(9);
       b->setToolTip(uiText("transport.vu.playback_mode"));
       b->setFocusPolicy(Qt::NoFocus);
       b->setCursor(Qt::ArrowCursor);
@@ -2063,7 +2065,7 @@ TransportBar::TransportBar(const Theme& theme, QWidget* parent) : QWidget(parent
       f.setPixelSize(7);
       f.setBold(true);
       b->setFont(f);
-      // No button fills, no button outlines. Only the active system mode label shows bright; the other two stay dim.
+      // No button fills, no button outlines. Only the active system mode label shows bright; the others stay dim.
       b->setStyleSheet(QStringLiteral(
           "QPushButton { background: transparent; color: %1; border: none; padding: 0px; font-weight: bold; }"
           "QPushButton:hover { background: transparent; }"
@@ -2072,6 +2074,15 @@ TransportBar::TransportBar(const Theme& theme, QWidget* parent) : QWidget(parent
       vuSystemBtns_[i] = b;
       systemCol->addWidget(b);
     }
+    systemModeLabel_ = new QLabel(QString::fromLatin1(systemLabels[std::clamp(systemProfileMode_, 0, 3)]), channelPane);
+    systemModeLabel_->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
+    QFont lblFont = systemModeLabel_->font();
+    lblFont.setPixelSize(8);
+    lblFont.setBold(true);
+    systemModeLabel_->setFont(lblFont);
+    systemModeLabel_->setStyleSheet(QStringLiteral("QLabel { color: %1; background: transparent; }")
+                                        .arg(theme_.textDim.name()));
+    systemModeLabel_->setToolTip(uiText("transport.vu.playback_mode"));
     channelRow->addLayout(systemCol);
   }
   channelPane->setMinimumWidth(SpuChannelStrip::singleRowWidth() + 34 + 34 + 12);
@@ -2183,7 +2194,7 @@ void TransportBar::setEffectName(const QString& name) {
 }
 
 bool TransportBar::eventFilter(QObject* watched, QEvent* event) {
-  for (int i = 0; i < 3; ++i) {
+  for (int i = 0; i < 4; ++i) {
     if (watched == vuSystemBtns_[i]) {
       if (event->type() == QEvent::MouseButtonPress ||
           event->type() == QEvent::MouseButtonRelease ||
@@ -2243,7 +2254,7 @@ void TransportBar::retranslate() {
     vuFullBtn_->setText(uiText("transport.vu.full"));
     vuFullBtn_->setToolTip(uiText("transport.vu.full.hint"));
   }
-  for (int i = 0; i < 3; ++i) {
+  for (int i = 0; i < 4; ++i) {
     if (vuSystemBtns_[i] != nullptr) {
       vuSystemBtns_[i]->setToolTip(uiText("transport.vu.playback_mode"));
     }
@@ -9660,12 +9671,19 @@ void TransportBar::setSystemProfileHandler(std::function<void(int)> handler) {
 }
 
 void TransportBar::setSystemProfile(int mode, int voiceCount) {
-  // The highlight AND the cell count: SFC=8 / PSX=24 / PS2=48 two-row cells (the user's
-  // 2026-10-22 spec — the buttons say which hardware the session is showing).
-  mode = std::clamp(mode, 0, 2);
+  // The highlight AND the cell count: SFC=8 (mode 0) / PSX=24 (mode 1) / N64=16 (mode 3) / PS2=48 (mode 2)
+  // two-row cells (the user's 2026-10-22 and 2026-11-11 spec — the indicators say which hardware the session is showing).
+  mode = std::clamp(mode, 0, 3);
   systemProfileMode_ = mode;
-  for (int i = 0; i < 3; ++i) {
-    if (vuSystemBtns_[i] != nullptr) vuSystemBtns_[i]->setChecked(i == mode);
+  // vuSystemBtns_ array: 0: SFC, 1: PSX, 2: N64, 3: PS2
+  // Map mode values (0: SFC, 1: PSX, 2: PS2, 3: N64) to button index:
+  const int btnIndex = (mode == 3) ? 2 : (mode == 2 ? 3 : mode);
+  for (int i = 0; i < 4; ++i) {
+    if (vuSystemBtns_[i] != nullptr) vuSystemBtns_[i]->setChecked(i == btnIndex);
+  }
+  if (systemModeLabel_ != nullptr) {
+    const char* labels[4] = {"SFC", "PSX", "PS2", "N64"};
+    systemModeLabel_->setText(QString::fromLatin1(labels[mode]));
   }
   if (channels_ != nullptr) channels_->setCellCount(voiceCount);
 }
@@ -9831,6 +9849,9 @@ VuStripProfile vuStripProfileForDriver(const akseq::config::MusicSystemDriver* d
   }
   if (akseq::config::driverChipLabel(*driver) == "SNES/SFC") {
     return {0, static_cast<int>(driver->budget.channels)};
+  }
+  if (akseq::config::driverChipLabel(*driver) == "N64") {
+    return {3, static_cast<int>(akseq::config::kN64Profile.voices)};
   }
   return {1, 24};
 }
@@ -10271,12 +10292,18 @@ void MainWindow::pushOutputTargetToDisplays() {
     if (sessionProfile_) {
       if (sessionProfile_->id == "ps2") mode = 2;
       else if (sessionProfile_->id == "sfc") mode = 0;
+      else if (sessionProfile_->id == "n64") mode = 3;
     } else if (akseq::config::driverChipLabel(driver) == "SNES/SFC") {
       mode = 0;
+    } else if (akseq::config::driverChipLabel(driver) == "PS2") {
+      mode = 2;
+    } else if (akseq::config::driverChipLabel(driver) == "N64") {
+      mode = 3;
     }
     const int voices =
         sessionProfile_ ? static_cast<int>(sessionProfile_->voices)
-                        : (mode == 0 ? static_cast<int>(driver.budget.channels) : 24);
+                        : (mode == 0 ? static_cast<int>(driver.budget.channels)
+                                     : (mode == 3 ? 16 : (mode == 2 ? 48 : 24)));
     transport_->setSystemProfile(mode, voices);
   }
   // The ARAM pane's limit IS this driver's maximum, so the figures are recomputed rather than adjusted: the
@@ -10320,7 +10347,9 @@ unsigned playbackHardwareVoiceCeiling(const std::string& driverId,
   // play it through FF7's driver by default which is wrong") — 48 voices, not the export
   // target's 24. The id here is the SOURCE id the session carries (driverId_).
   if (driverId == "ffx") return akseq::config::kPs2Profile.voices;
+  if (driverId == "n64") return 16;
   if (target == nullptr) return 0;
+  if (target->akaoVersion == akseq::config::AkaoVersion::N64Mml) return 16;
   const bool targetIsSnes =
       akseq::config::akaoVersionFamily(target->akaoVersion) == akseq::config::AkaoVersionFamily::Snes;
   return targetIsSnes ? static_cast<unsigned>(target->budget.channels) : 0u;
@@ -10405,10 +10434,11 @@ void MainWindow::applyOutputTarget(const std::string& driverId) {
 // the Player's hardware voice ceiling for the next load. The OUTPUT driver stays whatever the
 // song resolved to; the profile is the hardware account the panes draw.
 void MainWindow::applySessionSystemMode(int mode) {
-  mode = std::clamp(mode, 0, 2);
+  mode = std::clamp(mode, 0, 3);
   const akseq::config::HardwareProfile& profile =
       mode == 0   ? akseq::config::kSfcProfile
       : mode == 2 ? akseq::config::kPs2Profile
+      : mode == 3 ? akseq::config::kN64Profile
                   : akseq::config::kPs1Profile;
   sessionProfile_ = profile;
   // The strip's cell count and the button check-state (setSystemProfile is the one write that
@@ -25448,11 +25478,13 @@ bool MainWindow::openSong(const QString& path, QString* error) {
   //
   // THE SESSION'S HARDWARE PROFILE FOLLOWS THE SONG'S SOURCE (the user, 2026-10-22: "importing FF10
   // music tries to play it through FF7's driver by default which is wrong"). An FFX/PS2 import plays
-  // on kPs2Profile — 48 voices, 2 MB, the PS2 VU/ARAM view — NOT on the export target's hardware;
-  // every other source clears the override and follows the output driver exactly as before.
+  // on kPs2Profile — 48 voices, 2 MB, the PS2 VU/ARAM view; an N64 import plays on kN64Profile — 16 voices;
+  // NOT on the export target's hardware; every other source clears the override and follows the output driver exactly as before.
   sessionProfile_ = (driverId_ == "ffx")
                         ? std::make_optional(akseq::config::kPs2Profile)
-                        : std::nullopt;
+                        : (driverId_ == "n64")
+                              ? std::make_optional(akseq::config::kN64Profile)
+                              : std::nullopt;
   applyOutputTarget(outputTarget);
 
   // A bank or device failure is reported, not fatal: the UI still opens, seeks and edits, which is

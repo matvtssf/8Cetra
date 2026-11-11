@@ -194,32 +194,19 @@ int main() {
     bool onlyKnown = true;
     for (const MusicSystemDriver& driver : drivers()) {
       const std::string label(driverChipLabel(driver));
-      // THE THIRD WORD IS "PS2" (2026-10-21, the FFX round): the ffx row is a second
-      // PlayStation-class chip whose budget is real and DISTINCT (48 voices, 2 MiB), so its pane
-      // must not read as a PS1 session. Budget alone cannot produce the word -- both PlayStations
-      // clear the 512 KiB floor -- so the label keys off the format version (SquarePs2).
-      if (label != psx && label != snes && label != "PS2") onlyKnown = false;
+      // THE THIRD AND FOURTH WORDS ARE "PS2" AND "N64": the ffx row is a second
+      // PlayStation-class chip whose budget is real and DISTINCT (48 voices, 2 MiB), and N64
+      // is 16 voices.
+      if (label != psx && label != snes && label != "PS2" && label != "N64") onlyKnown = false;
       if (label == psx) ++labelCount;
     }
-    // THIRTEEN OF EIGHTEEN DRIVERS TAKE THE PSX WORD: ff7/ff8/ff9 share the PlayStation account,
-    // ff4/ff5/ff6/ct the SNES one, and ff1/ff2/ff3 (whose 64 KiB-and-less budget is "not
-    // established") fall on the SNES side rather than inventing a fourth word. The three NDS rows
-    // sit on the PlayStation side and that is a measured choice, not a conflation: a DS has NO
-    // sound RAM (its samples stream from the game's SDAT in main memory), while this build
-    // transcodes the used samples into PSX ADPCM and the Player uploads that bank into SPU ARAM -
-    // so the bytes the pane draws for a DS song ARE PlayStation bytes, and the label names the
-    // budget being drawn (docs/121 §5.4). The ffx row is the exception that PROVES the rule: its
-    // 2 MB budget would read "PSX" by the old floor test, but the pane draws SPU2 numbers (48
-    // voices, 2 MB) and the user reported the mislabel, so it says "PS2".
-    //
-    // IMPULSE TRACKER JOINS THE PLAYSTATION SIDE FOR THE SAME REASON AS THE NDS ROWS (docs/138, the
-    // `it` registry row's comment): a PC tracker has no sample-RAM figure at all, this build transcodes
-    // the module's samples to PSX ADPCM and uploads them into SPU ARAM, and the pane is drawing
-    // PlayStation bytes. Its 64-track/64-channel budget is the SOURCE's and does not change the label.
-    Check(onlyKnown, "every driver's chip label is one of exactly three strings");
-    Check(labelCount == 14,
-          "the fourteen PS1-budget drivers take the PSX label (FF7/8/9 + the four non-AKAO sources + "
-          "xgpsx + the four NDS rows + `n64` + `it`) and ffx is NOT among them");
+    // Thirteen drivers take the PSX word: ff7/ff8/ff9 share the PlayStation account,
+    // plus the four non-AKAO sources + xgpsx + the four NDS rows + `it`.
+    // `n64` takes the "N64" chip label and `ffx` takes "PS2".
+    Check(onlyKnown, "every driver's chip label is one of the known platform strings");
+    Check(labelCount == 13,
+          "the thirteen PS1-budget drivers take the PSX label (FF7/8/9 + the four non-AKAO sources + "
+          "xgpsx + the four NDS rows + `it`) and ffx and n64 have their own labels");
     // AND WHAT A SESSION ACTUALLY SHOWS. The SNES card in the Open modal imports an FF4 song and stamps
     // `driverId_ = "ff4"` for PROVENANCE, but the song PLAYS through the FF7 engine, so the pane must draw
     // PlayStation numbers and say PSX. That is the whole point of the user's complaint quoted above: the

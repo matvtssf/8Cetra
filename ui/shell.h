@@ -321,9 +321,10 @@ class TransportBar : public QWidget {
   QPushButton* vuAdsrBtn_ = nullptr;
   QPushButton* vuVolBtn_ = nullptr;
   QPushButton* vuFullBtn_ = nullptr;
-  // THE SYSTEM-MODE BUTTONS ON THE STRIP'S RIGHT EDGE (SFC / PSX / PS2, the user 2026-10-22):
-  // the same checkable QPushButton column shape as the ADSR/VOL/FULL triple on the left.
-  QPushButton* vuSystemBtns_[3] = {nullptr, nullptr, nullptr};
+  // THE SYSTEM-MODE BUTTONS ON THE STRIP'S RIGHT EDGE (SFC / PSX / N64 / PS2):
+  // the checkable QPushButton column shape on the right edge of the VU meter pane, plus systemModeLabel_.
+  QPushButton* vuSystemBtns_[4] = {nullptr, nullptr, nullptr, nullptr};
+  QLabel* systemModeLabel_ = nullptr;
   std::function<void(int)> systemProfileHandler_;
   int systemProfileMode_ = 1;  // PSX until the session says otherwise
   // THE AUDIO RAM PANE, across the top of the ribbon. A class defined in its own header.

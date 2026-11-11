@@ -266,6 +266,8 @@ inline constexpr HardwareProfile kPs2Profile{"ps2", 48, 2, 2u * 1024u * 1024u, 4
 // The Super Famicom view: 8 S-DSP voices and 64 KiB of ARAM (the SNES writers' budget rows).
 // Shown by the VU/ARAM system-mode buttons when a SNES-target session is in force.
 inline constexpr HardwareProfile kSfcProfile{"sfc", 8, 1, 64u * 1024u, 32000, {0, 0, 0}, 0};
+// The Nintendo 64 view: 16 voices and 512 KiB ARAM ceiling.
+inline constexpr HardwareProfile kN64Profile{"n64", 16, 1, 512u * 1024u, 32000, {0, 0, 0}, 0};
 
 // The chip word the ARAM pane and the transport show for a profile — the same literal-hardware
 // convention driverChipLabel uses ("PSX"/"SNES/SFC"), three words because the surface now has
@@ -273,6 +275,7 @@ inline constexpr HardwareProfile kSfcProfile{"sfc", 8, 1, 64u * 1024u, 32000, {0
 [[nodiscard]] constexpr std::string_view hardwareProfileLabel(const HardwareProfile& profile) noexcept {
   if (profile.id == "ps2") return "PS2";
   if (profile.id == "sfc") return "SFC";
+  if (profile.id == "n64") return "N64";
   return "PSX";
 }
 
@@ -777,6 +780,7 @@ inline constexpr std::string_view kDefaultDriverId = "ff7";
   // for a PS1 one. The budget cannot tell them apart (both clear the 512 KiB PSX floor the default
   // keys off), so the label keys off the format version.
   if (driver.akaoVersion == AkaoVersion::SquarePs2) return "PS2";
+  if (driver.akaoVersion == AkaoVersion::N64Mml) return "N64";
   return driver.budget.aramBytes >= 512u * 1024u ? "PSX" : "SNES/SFC";
 }
 
