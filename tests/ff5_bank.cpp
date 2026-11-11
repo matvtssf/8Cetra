@@ -588,8 +588,11 @@ int main(int argc, char** argv) {
     // THE PIN COVERS THE FIXTURE CORPUS, SO ADDING A SNAPSHOT TO FF5SNES/ CHANGES IT -- that is not a
     // resolver regression. Re-pinned 2026-11-12 when the user added `FF5SNES/ff5noise.spc`, the isolated
     // single-note render of the resident noise instrument they made to identify it (docs/172): the digest
-    // went 0x27A464D9816BA7BE -> 0x1B4EE7966D76ACD4 with no code change to the resolver.
-    const std::uint64_t pinned = 0x1B4EE7966D76ACD4ULL;
+    // went 0x27A464D9816BA7BE -> 0x1B4EE7966D76ACD4 with no code change to the resolver. Re-pinned again
+    // 2026-11-11 when DeepSeek's Mesen-MCP editing added `ff5noise_ONE_NOTE_cart_centre.spc` and
+    // `ff5noise_ONE_NOTE_full_volume.spc` (variants of the one-note fixture for the streamed-noise
+    // capture round): 0x1B4EE7966D76ACD4 -> 0x70A23CDBD6F01F78, again with no code change to the resolver.
+    const std::uint64_t pinned = 0x70A23CDBD6F01F78ULL;
     if (wantDigest) {
       std::printf("      (--print-digests: nothing asserted)\n");
     } else {
