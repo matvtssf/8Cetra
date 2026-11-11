@@ -660,7 +660,7 @@ inline constexpr MusicSystemDriver kDrivers[] = {
     // sources ("output driver be the N64 output drivers for Mario World and Zelda 64"); with the row
     // Current, `outputTargetForSource("n64")` resolves to "n64" instead of falling back to ff7.
     {"n64", "driver.title.n64", AkaoVersion::N64Mml, DriverStatus::Current,
-     ChannelAllocation::OneToOne, {16, 512u * 1024u, 16}, false, false},  // hardware first released 1996-06-23
+     ChannelAllocation::LowestPriority, {16, 512u * 1024u, 16}, false, false},  // hardware first released 1996-06-23
 
     // =============================================================================================
     // PLAYSTATION 2

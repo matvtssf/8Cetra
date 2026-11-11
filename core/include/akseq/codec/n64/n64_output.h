@@ -126,7 +126,7 @@ class N64OutputDriver final : public driver::OutputDriver {
   [[nodiscard]] std::string_view id() const noexcept override { return kN64OutputDriverId; }
   [[nodiscard]] config::AkaoVersion version() const noexcept override { return kN64OutputVersion; }
   [[nodiscard]] config::ChannelAllocation allocation() const noexcept override {
-    return config::ChannelAllocation::OneToOne;
+    return config::ChannelAllocation::LowestPriority;
   }
   // Optional, not required: an absent base means the caller wants a re-encode.
   [[nodiscard]] bool wantsDriverBase() const noexcept override { return false; }

@@ -252,8 +252,8 @@ void checkWriterPath(const Sequence& model) {
   check(output != nullptr, "builtinN64OutputDriver is never null");
   if (output == nullptr) return;
   check(output->id() == "n64", "the driver id is 'n64'");
-  check(output->allocation() == akseq::config::ChannelAllocation::OneToOne,
-        "the driver's allocation is OneToOne");
+  check(output->allocation() == akseq::config::ChannelAllocation::LowestPriority,
+        "the driver's allocation is LowestPriority");
   check(!output->wantsDriverBase(), "the driver does not REQUIRE a driver base");
   check(output->version() == n64::kN64OutputVersion, "the driver reports the module's version constant");
   check(output->canEncode(request), "canEncode accepts a model with an N64 source id");
