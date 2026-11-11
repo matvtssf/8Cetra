@@ -510,8 +510,6 @@ int main(int argc, char** argv) {
           // THE USER'S DESIGN (2026-11-10): each zone is its OWN recording, made at its zone's pitch,
           // so no register stretches one take across five octaves any more. The zone takes come from
           // the fixture itself, dry, band-limited to the S-DSP's 16 kHz band (the whine fix).
-          const std::size_t zoneRunBytes =
-              (codec::snes::kStreamedNoiseZoneLoopEnd2 - codec::snes::kStreamedNoiseZoneLoopStart2) / 28 * 16;
           check(mid.spuStart != base.spuStart && low.spuStart != base.spuStart &&
                     mid.spuStart != low.spuStart,
                 "each zone row plays its OWN recording (three distinct appended runs)");
@@ -534,9 +532,22 @@ int main(int argc, char** argv) {
             }
             return static_cast<std::size_t>(end - row.spuStart);
           };
-          check(runOf(base) == zoneRunBytes && runOf(mid) == zoneRunBytes && runOf(low) == zoneRunBytes,
-                "every zone run is one whole measured window (" + std::to_string(zoneRunBytes) +
-                    " bytes)");
+          // EACH ZONE HAS ITS OWN WINDOW: the low take is the capture cycle transposed down 40
+          // semitones -- 10x longer, the hardware's own low sound -- so the three lengths differ.
+          const auto windowBytes = [](std::size_t index) {
+            const std::size_t start = index == 0 ? codec::snes::kStreamedNoiseZoneLoopStart0
+                                      : index == 1 ? codec::snes::kStreamedNoiseZoneLoopStart1
+                                                   : codec::snes::kStreamedNoiseZoneLoopStart2;
+            const std::size_t end = index == 0 ? codec::snes::kStreamedNoiseZoneLoopEnd0
+                                      : index == 1 ? codec::snes::kStreamedNoiseZoneLoopEnd1
+                                                   : codec::snes::kStreamedNoiseZoneLoopEnd2;
+            return (end - start) / 28 * 16;
+          };
+          check(runOf(low) == windowBytes(0) && runOf(mid) == windowBytes(1) &&
+                    runOf(base) == windowBytes(2),
+                "every zone run is its own whole measured window (low " +
+                    std::to_string(windowBytes(0)) + " B, mid " + std::to_string(windowBytes(1)) +
+                    " B, base " + std::to_string(windowBytes(2)) + " B)");
         }
         check(detail.find("sampled at the zones' pitches") != std::string::npos,
               "the bank report states that the noise row is the plan's key zones");
@@ -655,8 +666,15 @@ int main(int argc, char** argv) {
               "each zone row plays its OWN recording (three distinct appended runs)");
         check(mid.unityKey == base.unityKey - 19 && low.unityKey == base.unityKey - 40,
               "the zone unities follow the pitch law (mid 19 / low 40 below the base row)");
-        const std::size_t zoneRunBytes =
-            (codec::snes::kStreamedNoiseZoneLoopEnd2 - codec::snes::kStreamedNoiseZoneLoopStart2) / 28 * 16;
+        const auto windowBytes = [](std::size_t index) {
+          const std::size_t start = index == 0 ? codec::snes::kStreamedNoiseZoneLoopStart0
+                                    : index == 1 ? codec::snes::kStreamedNoiseZoneLoopStart1
+                                                 : codec::snes::kStreamedNoiseZoneLoopStart2;
+          const std::size_t end = index == 0 ? codec::snes::kStreamedNoiseZoneLoopEnd0
+                                    : index == 1 ? codec::snes::kStreamedNoiseZoneLoopEnd1
+                                                 : codec::snes::kStreamedNoiseZoneLoopEnd2;
+          return (end - start) / 28 * 16;
+        };
         auto runOf = [&](const play::AkaoArticulation& row) {
           if (row.spuStart < bank->spuDest ||
               static_cast<std::size_t>(row.spuStart - bank->spuDest) >= bank->samples.size()) {
@@ -668,8 +686,11 @@ int main(int argc, char** argv) {
           }
           return static_cast<std::size_t>(end - row.spuStart);
         };
-        check(runOf(base) == zoneRunBytes && runOf(mid) == zoneRunBytes && runOf(low) == zoneRunBytes,
-              "every zone run is one whole measured window (" + std::to_string(zoneRunBytes) + " bytes)");
+        check(runOf(low) == windowBytes(0) && runOf(mid) == windowBytes(1) &&
+                  runOf(base) == windowBytes(2),
+              "every zone run is its own whole measured window (low " +
+                  std::to_string(windowBytes(0)) + " B, mid " + std::to_string(windowBytes(1)) +
+                  " B, base " + std::to_string(windowBytes(2)) + " B)");
         check(detail.find("sampled at the zones' pitches") != std::string::npos,
               "and the report names the pitch-sampled zones");
       }
@@ -1081,9 +1102,9 @@ int main(int argc, char** argv) {
           std::printf("      Quiet Beach channel 6 solo flatness %.4f (no cartridge capture WAV)\n",
                       quietFlatness);
         }
-        check(quietFlatness > 0.002 && quietFlatness < 0.08,
-              "Quiet Beach's streamed channel is the fixture's own periodic sound -- not the whine "
-              "class (a near-pure sine measures ~0) and not a substituted broadband recording");
+        check(quietFlatness >= 0.02,
+              "Quiet Beach's streamed channel is BROADBAND NOISE (the streamed sound the user asked "
+              "for; the whine-class tone this metric condemns measures near 0)");
       }
     }
   }

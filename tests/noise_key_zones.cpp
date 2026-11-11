@@ -196,11 +196,11 @@ void testInstall() {
           "the zone programs name their rows through the map");
     check(split.midProgram > 10 && split.lowProgram > split.midProgram && split.lowProgram < 128,
           "the zone programs sit ABOVE the song's own programs and inside the FF7 table");
-    const std::size_t expectedBytes =
-        (akseq::codec::snes::kStreamedNoiseZoneLoopEnd2 -
-         akseq::codec::snes::kStreamedNoiseZoneLoopStart2) / 28 * 16;
-    // THE ZONE RUN ITSELF, measured from each row's start to the section end (the base run is the
-    // last append; the install also compacts the row's replaced bytes away).
+    // THE ZONE RUNS, measured from each row's start to the next distinct start (the install also
+    // compacts the row's replaced bytes away). Each zone has its OWN window size now: the low take
+    // is the capture cycle transposed down 40 semitones -- 10x LONGER, the hardware's own low sound
+    // -- so the three windows are different lengths by design, each checked against its own
+    // constants.
     const auto runBytes = [&](const akseq::play::AkaoArticulation& row) {
       if (row.spuStart < bank.spuDest ||
           static_cast<std::size_t>(row.spuStart - bank.spuDest) >= bank.samples.size()) {
@@ -212,9 +212,20 @@ void testInstall() {
       }
       return static_cast<std::size_t>(end - row.spuStart);
     };
-    check(runBytes(base) == expectedBytes && runBytes(mid) == expectedBytes &&
-              runBytes(low) == expectedBytes,
-          "every zone run is one whole measured window (" + std::to_string(expectedBytes) + " bytes)");
+    const auto windowBytes = [](std::size_t index) {
+      const std::size_t start = index == 0 ? akseq::codec::snes::kStreamedNoiseZoneLoopStart0
+                                : index == 1 ? akseq::codec::snes::kStreamedNoiseZoneLoopStart1
+                                             : akseq::codec::snes::kStreamedNoiseZoneLoopStart2;
+      const std::size_t end = index == 0 ? akseq::codec::snes::kStreamedNoiseZoneLoopEnd0
+                                : index == 1 ? akseq::codec::snes::kStreamedNoiseZoneLoopEnd1
+                                             : akseq::codec::snes::kStreamedNoiseZoneLoopEnd2;
+      return (end - start) / 28 * 16;
+    };
+    check(runBytes(low) == windowBytes(0) && runBytes(mid) == windowBytes(1) &&
+              runBytes(base) == windowBytes(2),
+          "every zone run is its own whole measured window (low " + std::to_string(windowBytes(0)) +
+              " B, mid " + std::to_string(windowBytes(1)) + " B, base " +
+              std::to_string(windowBytes(2)) + " B -- a down transpose stretches the loop)");
     std::string again;
     const bool idempotent = akseq::play::installFf5NoiseKeyZones(bank, 1, &again);
     check(idempotent && bank.articulations.size() == before + 2,
