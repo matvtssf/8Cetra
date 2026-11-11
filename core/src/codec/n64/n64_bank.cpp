@@ -1412,7 +1412,10 @@ constexpr int kMaxLoopSnapCents = 100;
   // (2) FALLBACK (a): snap the loop to the PSX block grid at the source rate and report the residual.
   if (looped && !row.ok) {
     EncodedRow snapped;
-    std::vector<std::int16_t> input = play::resamplePcm(pcm, sourceRate, targetRate, -1, false);
+    // Pass loopStartSource and looped = true so that resamplePcm wraps sinc taps past the loop end back to
+    // the loop point, and pads the final block with continuation of the loop rather than zero silence.
+    std::vector<std::int16_t> input =
+        play::resamplePcm(pcm, sourceRate, targetRate, loopStartSource, true);
     if (input.size() < 2u * 28u) {
       snapped.error = "the block-grid snap has no playable loop body (" + std::to_string(input.size()) +
                       " stored sample(s) at " + std::to_string(static_cast<std::int64_t>(targetRate)) + " Hz)";
@@ -1422,6 +1425,37 @@ constexpr int kMaxLoopSnapCents = 100;
       std::size_t startOut = snapToBlock(static_cast<std::size_t>(std::max(0.0, std::floor(idealStart))));
       const std::size_t lastBlock = snapToBlock(input.size() - 1u);
       if (startOut > lastBlock) startOut = lastBlock;
+
+      // SEAM CROSSFADE: when the SPU finishes the last 28-sample block, it wraps back to startOut.
+      // If startOut > 0, the natural predecessor to input[startOut] is input[startOut - 1]. Crossfading
+      // the final samples of the tail towards input[startOut - fadeLen .. startOut - 1] guarantees that
+      // the sample immediately preceding the wrap connects smoothly into input[startOut] with zero step,
+      // eliminating audible clicks on loop repeat.
+      const std::size_t fadeLen = std::min<std::size_t>(28u, startOut);
+      if (fadeLen > 0 && input.size() >= startOut + fadeLen) {
+        const std::size_t endOut = input.size();
+        for (std::size_t i = 0; i < fadeLen; ++i) {
+          const double alpha = static_cast<double>(i + 1) / static_cast<double>(fadeLen);
+          const std::size_t tailIdx = endOut - fadeLen + i;
+          const std::size_t leadIdx = startOut - fadeLen + i;
+          const double blended = (1.0 - alpha) * static_cast<double>(input[tailIdx]) +
+                                 alpha * static_cast<double>(input[leadIdx]);
+          input[tailIdx] = static_cast<std::int16_t>(std::lround(std::clamp(blended, -32768.0, 32767.0)));
+        }
+      } else if (startOut == 0 && input.size() >= 28u) {
+        // When looping from the very beginning (sample 0), eliminate any wrap discontinuity by fading the
+        // step difference across the tail.
+        const std::size_t fadeLen = 14u;
+        const std::size_t endOut = input.size();
+        const double step = static_cast<double>(input[0]) - static_cast<double>(input[endOut - 1]);
+        for (std::size_t i = 0; i < fadeLen; ++i) {
+          const double alpha = static_cast<double>(i + 1) / static_cast<double>(fadeLen);
+          const std::size_t tailIdx = endOut - fadeLen + i;
+          const double blended = static_cast<double>(input[tailIdx]) + alpha * step;
+          input[tailIdx] = static_cast<std::int16_t>(std::lround(std::clamp(blended, -32768.0, 32767.0)));
+        }
+      }
+
       const play::AdpcmStream encoded = play::encodeSpuAdpcm(input, static_cast<std::int64_t>(startOut));
       if (!encoded.looped || encoded.blocks.empty() ||
           encoded.loopBlock != startOut / 28u) {
@@ -1750,7 +1784,12 @@ struct ResolvedUse {
     }
     slot.loopStart = 0;
     slot.sourceRateHz = 44100.0;
-    slot.referenceKey = 60.0;
+    // In N64, unity pitch is pitch 39 (kN64SourcePitchUnity). The synthetic wave of 168 samples at 44.1 kHz
+    // has a 262.5 Hz (C4) fundamental. In the N64 playback engine, gWaveSamples (64 samples at 32 kHz with
+    // 1.0465 freqRatio) has unity frequency 523.25 Hz (C5) at key 39. To match the N64 pitch unity without
+    // playing 2-3 octaves too low, referenceKey is anchored to kN64SourcePitchUnity - 12.0 (27.0), so key 39
+    // plays C5 (525 Hz) rather than C2/D#2.
+    slot.referenceKey = kN64SourcePitchUnity - 12.0;
     slot.synthetic = true;
     slot.ok = true;
     return slot;
@@ -3078,11 +3117,23 @@ std::vector<std::int16_t> synthesiseN64Wave(int wave) {
         value = 0.75 * std::sin(2.0 * 3.14159265358979323846 * phase) +
                 0.25 * std::sin(6.0 * 3.14159265358979323846 * phase);
         break;
-      case 6:  // 8-pulse: 1/8 duty
-        value = std::fmod(phase * 8.0, 1.0) < 0.5 ? 1.0 : -1.0;
+      case 6:  // 8-pulse: 1/8 active duty cycle (decomp data.c gEighthPulseWaveSample: 1/16 pos, 1/16 neg)
+        if (phase >= 0.25 && phase < 0.3125) {
+          value = 1.0;
+        } else if (phase >= 0.75 && phase < 0.8125) {
+          value = -1.0;
+        } else {
+          value = 0.0;
+        }
         break;
-      case 7:  // 4-pulse: 1/4 duty
-        value = std::fmod(phase * 4.0, 1.0) < 0.5 ? 1.0 : -1.0;
+      case 7:  // 4-pulse: 1/4 active duty cycle (decomp data.c gQuarterPulseWaveSample: 1/8 pos, 1/8 neg)
+        if (phase >= 0.25 && phase < 0.375) {
+          value = 1.0;
+        } else if (phase >= 0.75 && phase < 0.875) {
+          value = -1.0;
+        } else {
+          value = 0.0;
+        }
         break;
       default:  // ASM noise: a second deterministic noise with a coarser step
         noiseState = noiseState * 1103515245u + 12345u;
@@ -3352,7 +3403,12 @@ constexpr double kEngineTicksPerSecondOot = 240.0;  // envelope delay unit deriv
     }
     slot.loopStart = 0;
     slot.sourceRateHz = 44100.0;
-    slot.referenceKey = 60.0;  // synthetic waves keep the generated-grid convention
+    // In N64, unity pitch is pitch 39 (kN64SourcePitchUnity). The synthetic wave of 168 samples at 44.1 kHz
+    // has a 262.5 Hz (C4) fundamental. In the N64 playback engine, gWaveSamples (64 samples at 32 kHz with
+    // 1.0465 freqRatio) has unity frequency 523.25 Hz (C5) at key 39. To match the N64 pitch unity without
+    // playing 2-3 octaves too low, referenceKey is anchored to kN64SourcePitchUnity - 12.0 (27.0), so key 39
+    // plays C5 (525 Hz) rather than C2/D#2.
+    slot.referenceKey = kN64SourcePitchUnity - 12.0;
     slot.synthetic = true;
     slot.ok = true;
     return slot;

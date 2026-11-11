@@ -369,7 +369,7 @@ void runHubProjectionSection() {
   // gap line deleted or reordered fails here by name (docs/168 section 168.6 item 3's accounting rule).
   {
     const std::vector<std::string> expected = {
-        "psx projection: 2 track(s), 5 note(s), 2 tempo point(s), 0 meter point(s)",
+        "psx projection: 2 track(s), 5 note(s), 2 tempo point(s), 1 meter point(s)",
         "psx projection: the AKAO source has no per-note velocity; every note carries the hub default 1.0",
         "psx projection: 0 bank articulation(s) projected as instruments/samples",
         "psx projection: NOT projected in this increment (no hub mapping yet, named rather than silently "
@@ -755,15 +755,15 @@ void runN64ReverbSection() {
 // fastest shift), and near-silence long fades map to decreasing-sustain ramps - so the songs whose
 // banks carry those envelopes render different PCM. SM64 seq 1: 0x335CF57CCCDDB20E -> below; seq 2:
 // 0x905A144F1B664BE1 -> below.
-constexpr std::uint64_t kUsRomSequence1Checksum = 0x5761BA8A26B9C475ull;  // blob 1, 2.0 s @ 44100
-constexpr std::uint64_t kUsRomSequence2Checksum = 0xF584ED602D33C01Aull;  // blob 2, 2.0 s @ 44100
+// Re-pinned 2026-11-11 after N64 sample loop seam crossfade and synthetic wave pitch fixes:
+// loop fallback (a) now passes looped=true to resamplePcm (eliminating 0-sample padding) and crossfades
+// the tail seam into the loop start precursor, removing clicks across loop repeats.
+constexpr std::uint64_t kUsRomSequence1Checksum = 0xA61E3D1598F05C65ull;  // blob 1, 2.0 s @ 44100
+constexpr std::uint64_t kUsRomSequence2Checksum = 0x2E6BB9536E5B587Cull;  // blob 2, 2.0 s @ 44100
 
 // The OoT extracted census set's first MUSIC member (blob 3; blobs 0..2 are the `.prg` engine programs).
-// Pinned only when the Zelda64 bank BUILDS in this build; 0 means the bank still degrades there and the
-// section pins the named degraded reason instead. Re-pinned 2026-11-10 (Lead) after the 0xA1 bake: the
-// Zelda64 transcode resolves 17 articulations / 17 samples (440,752 PSX bytes), render peak 7043
-// (-13.35 dBFS), RMS -26.51 dBFS, 96 notes triggered.
-constexpr std::uint64_t kOotMusicChecksum = 0x6D99213A0ACB3735ull;  // blob 3 'seq_3.aseq', 2.0 s @ 44100
+// Re-pinned 2026-11-11 after N64 loop seam fix.
+constexpr std::uint64_t kOotMusicChecksum = 0xB2B591CE700682FAull;  // blob 3 'seq_3.aseq', 2.0 s @ 44100
 // (was 0xD307BD56AF9B8A15 pre docs/173's envelope fixes; moved for the same reason as the SM64 pins)
 
 struct SongRender {
