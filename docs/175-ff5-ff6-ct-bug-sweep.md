@@ -85,6 +85,47 @@ synth line), `214 Devil's Lab.spc`, `205 Slam Shuffle.spc`, `202 Coin Song.spc`;
 snapshot-bank precedent: "record k reads its own byte"). Keep the cartridge/snapshot parity rule:
 both routes must install the same loops or ct_snes section F fails.
 
+### WP-A progress log — 2026-11-11, first measurement session (313 Last Dungeon)
+
+**THE SYMPTOM IS NOT LOOP POINTS.** Measured so far, all with the new audit probes
+(`snes_spc_route_audit wav ff6|ct <spc> <track|0x40+track> <dir> <sec>` — full mix/solo/track-event
+forensics; `sustain <spc> <program> <key> <sec>` now takes ff6/ct snapshots too):
+
+1. **DIR dump** of 313: 14 entries; slots 0/1/2/5/6 = the resident 32-64-sample kits (END|LOOP,
+   DIR loop == start); **slots 33 (6400 samples) and 36 (4000 samples) = END-without-LOOP,
+   DIR loop == start** — one-shot-looking big melodic samples; no driver (start,loop) record table
+   found in an ARAM scan (the one hit overlapped the DIR page itself — false positive).
+2. **Full-mix A/B vs oracle**: the oracle modulates (rms 76-137 per 100 ms); ours is a FLAT wash
+   (rms ~2820 constant). Track solos: **track 6 (program 35) is the flat drone**; tracks 0-5 (the
+   actual melodic pads, programs 1/32) render at **rms 0-5 — ~500x too quiet**; track 7 has real
+   notes but quiet. The oracle's audible music IS tracks 0-5.
+3. **Sequence decode is healthy**: track 0/6 event dumps show proper notes, keys, durations
+   (whole notes with ties, 8-tick figures with rests). The bank data is healthy: art 1's stored
+   PCM decodes at **full scale (pcmPeak 32768)**; art 8 at 21933; art 11 (the drone) at 28225.
+4. **Sustain probe isolates the blip**: ONE held note through the same bank --
+   program 1 (art 1, the 4-block resident pad): **attacks ~250 ms then goes DEAD** (the user's
+   blip, reproduced in isolation); programs 32 and 35 sustain their full notated length and
+   release correctly.
+5. **Art 1's stored PCM**: head = zeros (the driver's silent-prepend block), then the loud square
+   seed content, loopBodyPeak full-scale. The loop point = the sample's start (DIR loop == start),
+   so the loop should replay [silence + square] -- a buzz, not death. **The voice's sound STOPS
+   while the note is still held.**
+6. The silent tracks' control streams carry `$C2 0` (twice), `$EA 0x2016/0x2015` (the V4
+   per-slot page pointers), `$AD 43 / $B1 64 / $BB 6` (ADSR overrides) -- all legitimate values
+   (0x43 = the docs/46 table's SNES-AR-8 attack, in range for FF7 songs). The loud tracks carry
+   none of these.
+
+**Conclusion of the session: the defect is in the PLAYBACK of the resident-kit rows** -- a voice
+whose sample carries END|LOOP-with-loop==start dies after one pass instead of looping (or its
+loop body decodes silent). The candidates, in order: (a) the Player/chip's END|REPEAT handling
+for a row whose `spuLoop == spuStart` (the repeat address is the FIRST block -- check
+`chip::spu` decode + `voice.loop.repeatAddress` for this shape); (b) the FF6 slot bank's transcode
+of the silent-prepend resident kit (the 2026-11-09 FF5 ROM-route precedent: decode the UPLOADED
+form, silent block included); (c) the `$C2 0` semantics (echo-clear vs noise-mode) on the silent
+tracks. **Next step:** trace art 1's voice in the chip decode (does the END|REPEAT block jump to
+block 0?), then the (b)/(c) candidates. The ADSR-value red herring is CLOSED: 0x43 is the
+docs/46 table's own output, in range, loud on FF7-native songs.
+
 **Acceptance bar.** Every cited tone sustains in our render through at least 3 loop cycles;
 time-aligned A/B vs the oracle within a few cents of envelope; the Coin Song/Reminiscence buzz
 measured gone (seam-step metric under the docs/94 6E click rule); ct_snes and ff6 tests green.

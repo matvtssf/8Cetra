@@ -390,6 +390,91 @@ int wavMode(const std::string& game, const fs::path& spcPath, int track, const f
     renderSolo(converted.value, bank, track, outDir / (stem + "_spc.wav"));
     return 0;
   }
+  if (game == "ff6" || game == "ct") {
+    // THE FF6/CT SNAPSHOT ROUTE, the docs/175 WP-A oracle A/B path: the V4 slot bank + the FF6
+    // snapshot decode, then the same track solo. `ct` takes the same path (the FF6-class V4 walk
+    // probes the variant from the snapshot itself).
+    auto bank = akseq::play::buildSnesSpcSlotBankForImport(bytes, nullptr);
+    const auto parsed = snes::SpcSnapshot::fromBytes(bytes);
+    if (!parsed.ok() || bank == nullptr) return 7;
+    auto converted = snes::decodeFf6SpcToFf7(parsed.value);
+    if (!converted.ok()) return 8;
+    std::printf("ff6/ct route: %zu articulations, %zu sample bytes, %zu track(s)\n",
+                bank->articulations.size(), bank->samples.size(), converted.value.tracks.size());
+    const std::string name = stem + (track >= 0 ? "_trk" + std::to_string(track) : "") + "_spc.wav";
+    // TRACK FORENSICS: with `track` >= 0x40, dump that track's event stream instead of rendering --
+    // the docs/175 WP-A measurement (which notes, which programs, which durations the blips carry).
+    if (track >= 0x40) {
+      const std::size_t t = static_cast<std::size_t>(track - 0x40);
+      if (t < converted.value.tracks.size()) {
+        const auto& tr = converted.value.tracks[t];
+        std::printf("track %zu: %zu events, programs", t, tr.events.size());
+        std::map<int, int> progs;
+        for (const auto& e : tr.events) if (e.opcode == 0xA1) ++progs[e.raw[0]];
+        for (const auto& kv : progs) {
+          const std::size_t art = bank->articulationForProgram(kv.first);
+          std::printf(" %d x%d -> art %zu (unity %d fine %+d loop %u start %u adsr", kv.first,
+                      kv.second, art,
+                      bank->articulations[art].unityKey,
+                      bank->articulations[art].fineTuneCents,
+                      bank->articulations[art].spuLoop,
+                      bank->articulations[art].spuStart);
+          for (std::size_t f = 0; f < 8; ++f)
+            std::printf(" %02X", bank->articulations[art].adsrFields[f]);
+          // THE STORED PCM'S PEAK: a transcode that came out silent/garbled is visible here.
+          const std::uint32_t pat = bank->articulations[art].spuStart - bank->spuDest;
+          std::uint32_t pend = bank->spuDest + static_cast<std::uint32_t>(bank->samples.size());
+          for (const auto& other : bank->articulations)
+            if (other.spuStart > bank->articulations[art].spuStart && other.spuStart < pend)
+              pend = other.spuStart;
+          int pk = 0;
+          if (pat < bank->samples.size() &&
+              pend > bank->articulations[art].spuStart) {
+            const std::vector<std::int16_t> pcm = akseq::play::decodeSpuAdpcm(
+                std::span<const std::uint8_t>(bank->samples.data() + pat,
+                                              pend - bank->articulations[art].spuStart));
+            for (const auto v : pcm) pk = std::max(pk, std::abs(static_cast<int>(v)));
+            // THE LOOP BODY: what the voice repeats after the first pass -- the docs/172-class
+            // silent-loop defect shows up as a loud head followed by a silent loop body.
+            std::printf(" pcm head:");
+            for (std::size_t v = 0; v < pcm.size() && v < 8; ++v) std::printf(" %d", pcm[v]);
+            std::printf("  mid:");
+            const std::size_t mid = pcm.size() / 2;
+            for (std::size_t v = mid; v < pcm.size() && v < mid + 8; ++v) std::printf(" %d", pcm[v]);
+            int loopPeak = 0;
+            for (std::size_t v = mid; v < pcm.size(); ++v)
+              loopPeak = std::max(loopPeak, std::abs(static_cast<int>(pcm[v])));
+            std::printf("  loopBodyPeak %d", loopPeak);
+          }
+          std::printf(" pcmPeak %d)", pk);
+        }
+        std::printf("\n");
+        int shown = 0;
+        for (const auto& e : tr.events) {
+          using Cat = akseq::codec::akao::Category;
+          // THE CONTROL EVENTS: volume/pan/noise/echo state the track carries -- a dropped volume
+          // law is the WP-A silence suspect now that the bank data is proven healthy.
+          if (e.category == Cat::Control && e.opcode != 0xA1) {
+            std::printf("  t=%5d CTRL op=%02X op1=%3d sop=%4d\n", e.tick, e.opcode, e.operand,
+                        e.signedOperand);
+            if (++shown >= 30) break;
+          }
+          if (e.category == Cat::Note ||
+              e.category == Cat::Tie ||
+              e.category == Cat::Rest) {
+            std::printf("  t=%5d %-4s key=%3d dt=%4d dur=%4d op=%02X\n", e.tick,
+                        e.category == Cat::Note ? "NOTE" :
+                        e.category == Cat::Tie ? "TIE" : "REST",
+                        e.key, e.deltaTime, e.duration, e.opcode);
+            if (++shown >= 40) break;
+          }
+        }
+      }
+      return 0;
+    }
+    renderSolo(converted.value, bank, track, outDir / name, seconds);
+    return 0;
+  }
   const auto rom = readAll(firstWithExtension(AKSEQ_FF5_DIR, ".sfc"));
   for (const auto& song : snes::kFf5RomSongs) {
     const std::string title(song.title);
@@ -934,6 +1019,49 @@ int sustainMode(const fs::path& spcPath, int program, int key, int seconds, cons
   auto bank = akseq::play::buildSnesSpcSlotBankForImport(bytes, nullptr);
   if (bank == nullptr || bank->empty()) return 50;
   Sequence seq;
+  const bool ff6Class = spcPath.string().find("FF6SNES") != std::string::npos ||
+                        spcPath.string().find("CTSNES") != std::string::npos;
+  if (ff6Class) {
+    // THE FF6/CT SUSTAIN PROBE (docs/175 WP-A): ONE note on ONE program through the snapshot's own
+    // slot bank, the same construction the ff5 path uses.
+    const auto parsed = snes::SpcSnapshot::fromBytes(bytes);
+    if (!parsed.ok()) return 51;
+    auto converted = snes::decodeFf6SpcToFf7(parsed.value);
+    if (!converted.ok()) return 52;
+    seq = std::move(converted.value);
+    seq.tracks.clear();
+    akseq::codec::akao::Track one;
+    one.offset = 0;
+    one.endTick = seconds * 48;
+    one.reachedEnd = true;
+    akseq::codec::akao::Event e;
+    e.opcode = 0xA1; e.mnemonic = "ProgramChange"; e.tick = 0;
+    e.category = akseq::codec::akao::Category::Control;
+    e.raw = {static_cast<std::uint8_t>(program), 0, 0};
+    e.operand = program;
+    e.operandBytes = 1;
+    one.events.push_back(e);
+    akseq::codec::akao::Event n;
+    n.opcode = 0x98; n.mnemonic = "Note"; n.tick = 4; n.key = key; n.duration = seconds * 48;
+    n.deltaTime = seconds * 48; n.category = akseq::codec::akao::Category::Note;
+    one.events.push_back(n);
+    akseq::codec::akao::Event end;
+    end.opcode = 0xA0; end.mnemonic = "End"; end.tick = seconds * 48 + 4;
+    end.category = akseq::codec::akao::Category::End;
+    one.events.push_back(end);
+    seq.trackBits = 1;
+    seq.tracks.push_back(std::move(one));
+    akseq::play::PlayerOptions options;
+    options.sampleRate = 44100; options.loop = false; options.bank = bank;
+    options.directArticulation = bank->articulationForProgram(program);
+    akseq::play::Player player(seq, options);
+    std::vector<std::int16_t> pcm(44100u * 2u * static_cast<std::uint32_t>(seconds));
+    player.render(pcm.data(), pcm.size() / 2);
+    writeWav(out, pcm, 44100);
+    std::printf("wrote %s (ff6/ct program %d key %d, %d s)\n", out.string().c_str(), program, key,
+                seconds);
+    return 0;
+  }
   seq.trackBits = 1;
   seq.tracks.resize(1);
   akseq::codec::akao::Event e;
