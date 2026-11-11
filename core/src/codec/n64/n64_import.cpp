@@ -2099,17 +2099,19 @@ void buildSetReport(const N64SetImage& set, const MmlSequence& mml, const N64Imp
   return result;
 }
 
-// The final event order within a tick: a tempo change precedes every other event; a loop start precedes its
+// The final event order within a tick: a tempo change and meter precede every other event; a loop start precedes its
 // body; a loop end precedes the terminator; End is last. (The NDS importer's ordering, restated because the
 // model's playback applies same-tick events in list order.)
 int eventRank(std::uint8_t opcode) noexcept {
   switch (opcode) {
-    case 0xE8: return 0;
-    case 0xC8: return 1;
+    case 0xFD:
+    case 0xFE: return 0;
+    case 0xE8: return 1;
+    case 0xC8: return 2;
     case 0xC9:
-    case 0xCA: return 2;
+    case 0xCA: return 3;
     case 0xA0: return 9;
-    default: return 3;
+    default: return 4;
   }
 }
 
@@ -2273,21 +2275,46 @@ void mapDecodedSequence(const MmlSequence& mml, const MmlAbi& abi, const N64Impo
   }
   stats.keptTracks = static_cast<int>(pending.size());
 
-  // ---- 5. the tempo lane, on the first kept track (the NDS importer's convention) ----------------
-  if (!pending.empty() && !mml.tempo.empty()) {
-    for (const MmlTempo& tempo : mml.tempo) {
-      const int period = tempoPeriod(tempo.bpm);
-      Event event;
-      event.tick = tempo.tick;
-      event.opcode = 0xE8;
-      event.category = Category::Tempo;
-      event.mnemonic = "Tempo";
-      event.operandBytes = 2;
-      event.raw[0] = static_cast<std::uint8_t>(period & 0xFF);
-      event.raw[1] = static_cast<std::uint8_t>((period >> 8) & 0xFF);
-      event.operand = period;
-      pending.front().events.push_back(event);
-      ++stats.tempoEvents;
+  // ---- 5. the tempo and meter lane, on the first kept track (the NDS importer's convention) -----
+  if (!pending.empty()) {
+    // 0xFD TimeSignature (ticksPerBeat=48, numerator=4 for 4/4 meter) + 0xFE Measure (1, 0)
+    Event sigEvent;
+    sigEvent.tick = 0;
+    sigEvent.opcode = 0xFD;
+    sigEvent.category = Category::Meter;
+    sigEvent.mnemonic = "TimeSignature";
+    sigEvent.operandBytes = 2;
+    sigEvent.raw[0] = static_cast<std::uint8_t>(codec::akao::kPpqn);
+    sigEvent.raw[1] = 4;
+    sigEvent.operand = codec::akao::kPpqn | (4 << 8);
+    pending.front().events.push_back(sigEvent);
+
+    Event measEvent;
+    measEvent.tick = 0;
+    measEvent.opcode = 0xFE;
+    measEvent.category = Category::Meter;
+    measEvent.mnemonic = "Measure";
+    measEvent.operandBytes = 2;
+    measEvent.raw[0] = 1;
+    measEvent.raw[1] = 0;
+    measEvent.operand = 1;
+    pending.front().events.push_back(measEvent);
+
+    if (!mml.tempo.empty()) {
+      for (const MmlTempo& tempo : mml.tempo) {
+        const int period = tempoPeriod(tempo.bpm);
+        Event event;
+        event.tick = tempo.tick;
+        event.opcode = 0xE8;
+        event.category = Category::Tempo;
+        event.mnemonic = "Tempo";
+        event.operandBytes = 2;
+        event.raw[0] = static_cast<std::uint8_t>(period & 0xFF);
+        event.raw[1] = static_cast<std::uint8_t>((period >> 8) & 0xFF);
+        event.operand = period;
+        pending.front().events.push_back(event);
+        ++stats.tempoEvents;
+      }
     }
   }
 

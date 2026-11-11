@@ -423,7 +423,7 @@ void testSong() {
   checkEq(result.stats.loops, 2, "song: loops (one pair per kept track)");
   // `droppedEvents` totals the classes with no canonical home (the priority fact is one of them, G2/P2).
   checkEq(result.stats.droppedEvents, 1, "song: droppedEvents (the stated priority, G2/P2)");
-  checkEq(result.stats.emittedEvents, 23, "song: emittedEvents");
+  checkEq(result.stats.emittedEvents, 25, "song: emittedEvents");
   checkNear(result.stats.sequenceSeconds, 0.7, 1e-9,
             "song: sequenceSeconds from the tempo map (0.5 s at 120 + 0.2 s at 150)");
 
@@ -1948,8 +1948,8 @@ void testSetSm64FullSet() {
   checkPinned(result.stats.sourceCommands, 12, "sm64-set: sourceCommands");
   checkPinned(result.stats.keptTracks, 1, "sm64-set: keptTracks");
   checkPinned(result.stats.notes, 1, "sm64-set: model notes");
-  checkPinned(result.stats.emittedEvents, 5,
-              "sm64-set: emitted events (tempo + 0xA1 + expression + note + End)");
+  checkPinned(result.stats.emittedEvents, 7,
+              "sm64-set: emitted events (time signature + measure + tempo + 0xA1 + expression + note + End)");
   checkPinned(result.stats.tempoEvents, 1, "sm64-set: tempo events");
   checkPinned(result.stats.velocityBakedNotes, 1, "sm64-set: source velocity fields");
   checkPinned(result.stats.expressionEvents, 1, "sm64-set: baked Expression events");
