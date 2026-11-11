@@ -1288,7 +1288,7 @@ struct ChannelContextDecode {
   // DECODE IN THE CHANNEL'S CONTEXT when the sequence's own header makes that possible (docs/165 §12: the row
   // script is a CHANNEL-SCRIPT offset reached from the prologue's poll loop, not a script the channel starts
   // at). The direct wrapper is kept as a named fallback so a synthetic/degenerate set still decodes.
-  if (abi.id == MmlAbiId::Sm64) {
+  if (abi.id == MmlAbiId::Sm64 || abi.id == MmlAbiId::Oot || abi.id == MmlAbiId::Mm) {
     const std::vector<std::uint8_t> sequenceBytes(sequence.begin(), sequence.end());
     ChannelContextDecode context = decodeRowInChannelContext(sequenceBytes, scriptOffset, channel, abi, stats);
     if (context.ok) return Result<MmlSequence>{std::move(context.decoded), {}};
@@ -1312,8 +1312,6 @@ struct ChannelContextDecode {
         "script may have been read in short-note mode");
     return decoded;
   }
-  // OoT/MM: the direct wrapper (the prologue-context decode is measured on SM64 only this round; NOTES names
-  // the same plausible defect on Zelda64 as an unmeasured follow-up rather than a silent behaviour change).
   std::vector<std::uint8_t> patched(sequence.begin(), sequence.end());
   patched[0] = static_cast<std::uint8_t>(opcodes->loadChannel | (channel & opcodes->channelMask));
   patched[1] = static_cast<std::uint8_t>((scriptOffset >> 8) & 0xFFu);

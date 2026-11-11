@@ -1582,10 +1582,10 @@ void realOotSection(const std::filesystem::path& root, bool* ran) {
                       row->id.c_str(), decoded->stats.notes, decoded->mml.endTick,
                       decoded->sequence.tracks.empty() ? -1 : decoded->sequence.tracks.front().endTick,
                       decoded->hasBank ? "true" : "false");
-          check(decoded->mml.endTick == 56 &&
-                    decoded->sequence.tracks.front().endTick == 57,
-                "real oot: first non-voice row (player 0) decodes to the measured 56-tick script "
-                "(track end 57 = script end + the terminal End event)");
+          check(decoded->mml.endTick == 21 &&
+                    decoded->sequence.tracks.front().endTick == 22,
+                "real oot: first non-voice row (player 0) decodes to the measured 21-tick script "
+                "(track end 22 = script end + the terminal End event)");
         }
         // THE DELAY-0 GATE FIX (the round-2 audit, docs/174): the engine derives a delay-0 note's length
         // from the sample (docs/166 §4.6), so an engine row whose bank resolved samples now carries

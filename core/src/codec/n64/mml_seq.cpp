@@ -161,6 +161,15 @@ class Walker {
     for (int i = 0; i < abi.maxChannels; ++i) {
       out_.channels[static_cast<std::size_t>(i)].index = i;
     }
+    // N64 default short-note duration and velocity tables (SM64 data.c / OoT playback.c):
+    static constexpr std::uint8_t kDefaultShortGateTable[16] = {
+        229, 203, 177, 151, 139, 126, 113, 100, 87, 74, 61, 48, 36, 23, 10, 0};
+    static constexpr std::uint8_t kDefaultShortVelocityTable[16] = {
+        12, 25, 38, 51, 57, 64, 71, 76, 83, 89, 96, 102, 109, 115, 121, 127};
+    std::copy_n(kDefaultShortGateTable, 16, shortGateTable_.begin());
+    std::copy_n(kDefaultShortVelocityTable, 16, shortVelocityTable_.begin());
+    shortGateTableValid_ = true;
+    shortVelocityTableValid_ = true;
   }
 
   Result<MmlSequence> run();
@@ -477,7 +486,8 @@ bool Walker::decodeNote(Script& script, std::uint8_t opcode, const MmlOpRule& ru
   }
   command.key = noteKey(script.tick, channel, layer, pitch);
   command.velocity = velocity;
-  command.gateTicks = gate == 0 ? delay : (gate * delay) / 256;
+  command.gateTicks =
+      gate == 0 ? delay : std::max<std::int32_t>(1, delay - ((gate * delay) / 256));
   if (delay == 0) {
     // OoT/MM: a delay-0 note's duration is synthesised from the sample's loop end (docs/166 §4.6), which a
     // byte decoder cannot know; report it rather than inventing a duration.
@@ -516,7 +526,8 @@ bool Walker::decodeShortNote(Script& script, std::uint8_t opcode, MmlCommand& co
     delay = layer.lastDelay;
   }
   command.key = noteKey(script.tick, channel, layer, pitch);
-  command.gateTicks = layer.gate == 0 ? delay : (layer.gate * delay) / 256;
+  command.gateTicks =
+      layer.gate == 0 ? delay : std::max<std::int32_t>(1, delay - ((layer.gate * delay) / 256));
   if (delay == 0) {
     command.gateTicks = 0;
     ++stats_.sampleDerivedNotes;
