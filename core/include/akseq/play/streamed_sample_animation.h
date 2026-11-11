@@ -127,6 +127,74 @@ struct StreamedNoiseRequest {
                                                        std::string* detail,
                                                        int contentShiftSemitones = 0);
 
+// THE SAME REPLACEMENT, AS THE PLAN'S THREE PITCH ZONES (docs/172 section 6).
+//
+// `replaceStreamedRowWithReferenceLoop` makes the noise row ONE long looping sample at the row's own
+// unity: a note 48 semitones below that unity still asks 0.06x the recorded rate, which is the measured
+// "low notes rumble, highs vanish" (FF5 "Musica Machina" plays the instrument at keys 84..21). This
+// function replaces the base row's sample the same way and then APPENDS THE TWO ZONE ROWS the plan
+// specifies: a mid row (keys 45..64, unity 18 below the base row's) and a low row (keys 0..44, unity 36
+// below), all three pointing at the SAME appended bytes so the ARAM charge is one sample and the
+// Player's slide-time zone switch is a pitch-register write only. The zone rows carry the base row's
+// envelope fields and tuning residue, get their own `programMap` slots (two free programs below the
+// FF7 driver's 128-record table, outside the reserved percussion range) so PSX/PS2 exports can name
+// them with `0xA1`, and are recorded in `AkaoBank::noiseKeySplits`.
+//
+// `referencePcm[0..referenceCount)` is the zone backing recording, `loopStart`/`loopEnd` its measured
+// long loop (whole 28-sample blocks -- the same constants the single-row replacement bakes for
+// `wave/noise2.wav`; the FF5/SD2 route passes the bright `ff5noise` table instead). `targetRms > 0`
+// levels the recording to that RMS exactly as the single-row form levels to the captured row's constant;
+// 0 keeps the recording's own level.
+//
+// Idempotent per row: a second call naming a row that already carries its split returns true and
+// changes nothing. False + no change when the constants are not whole blocks, the encoder does not
+// produce the exact run, or `articulation` is out of range.
+[[nodiscard]] bool installNoiseKeyZones(AkaoBank& bank, std::size_t articulation,
+                                        const std::int16_t* referencePcm, std::size_t referenceCount,
+                                        std::size_t loopStart, std::size_t loopEnd, double targetRms,
+                                        std::string* detail);
+
+// The `wave/noise2.wav`-backed form of the same install (the baked long-loop constants).
+[[nodiscard]] bool installNoiseKeyZones(AkaoBank& bank, std::size_t articulation, std::string* detail);
+
+// THE ROW'S DECODED RMS, the level a replacement keeps: the PSX-ADPCM bytes the bank actually stores
+// for `articulation` (its start to the next distinct start), decoded with the chip decoder. The level
+// match reads THIS rather than the source-domain PCM so every route that replaced the same row
+// levels by the same number -- the .spc and ROM routes build byte-identical rows, so a gain computed
+// here cannot differ between them (the parity rule those routes are pinned by).
+[[nodiscard]] double bankRowDecodedRms(const AkaoBank& bank, std::size_t articulation);
+
+// WHETHER THESE BYTES ARE THE AKAO RESIDENT NOISE INSTRUMENT'S PAYLOAD, in EITHER form the bytes
+// exist in. The instrument table's sha256 keys the SNAPSHOT's DIR payload -- the driver's UPLOAD
+// form, a silent 9-byte block (header `$02`, the loop-start marker) prepended to the record's bytes
+// -- while a CARTRIDGE-library row holds the record without that prefix. A bank route that joins by
+// payload identity must accept both, or a sample the snapshot routes zone stays captured on the ROM
+// route (measured: FF5 "Musica Machina"'s program-4 row was zoned on the .spc side and not on the
+// ROM side, which the route census caught as 232 diverged notes).
+[[nodiscard]] bool isStreamedNoisePayload(std::span<const std::uint8_t> payload);
+
+// THE PROGRAMS HALF OF THE INSTALL, FOR THE ROUTES WHOSE MAP LANDS LATE. The CT/FF6 ROM routes append
+// their zone rows while the song's program map is still a local vector, so the install there records
+// the split with `midProgram`/`lowProgram` -1; this pass allocates them against the FINAL map -- the
+// same `firstFreeNoiseProgram` law, so both routes of a song allocate the same numbers and the
+// cartridge/snapshot parity holds. Idempotent: a split that already carries programs is untouched.
+void finishNoiseKeyZonePrograms(AkaoBank& bank);
+
+// THE EXPORT HALF: name the zone rows in a SEQUENCE, for the PSX/PS2 writers whose bank record table is
+// the FF7 driver's own multi-zone mechanism. Per track, each note on a zoned noise program gets the
+// `0xA1 ProgramChange` that names the zone row its key falls in (emitted only when the zone changes, so
+// a run of same-zone notes writes nothing), and a note whose pitch slide crosses a zone boundary is
+// SPLIT into slurred sub-notes at the boundaries -- the plan's "key 84 -> 65 on baseProgram, key 64 ->
+// 45 on midProgram, key 44 -> 21 on lowProgram" -- with the slide's ticks and its 0xA4 ramps divided
+// evenly across the segments, so the timeline and the total pitch contour are unchanged. A slide whose
+// zones cannot all be named (a split with no allocated programs) is left untouched and named once in
+// the report. SNES targets never call this: their driver plays the snapshot's own bank.
+//
+// The bank is read, never modified; the returned sequence is a copy.
+[[nodiscard]] codec::akao::Sequence bakeNoiseKeyZonesIntoSequence(const codec::akao::Sequence& sequence,
+                                                                 const AkaoBank& bank,
+                                                                 std::vector<std::string>* report);
+
 // THE USER'S TRADE, AS EXPORT-REPORT LINES. For an SNES target the driver does the rewriting itself, so
 // nothing is written as animation and the base snapshot's bytes stay; for a PlayStation target there is
 // no in-sample animator, so the target-aware plan below states what the exported file carries. The

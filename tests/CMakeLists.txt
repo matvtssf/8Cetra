@@ -913,6 +913,15 @@ if(NOT AKSEQ_NO_CHIP)
       "AKSEQ_WAVE_DIR=\"${CMAKE_SOURCE_DIR}/wave\"")
   add_test(NAME streamed_samples COMMAND streamed_samples)
   set_tests_properties(streamed_samples PROPERTIES SKIP_RETURN_CODE 3)
+
+  # THE MULTI-ZONE STREAMED-NOISE INSTRUMENT (docs/172 section 6): the plan's three pitch zones over
+  # the shared bright recording. Entirely synthetic (the baked bright constants are committed), so it
+  # has no fixture guard: the install, the zone algebra, the export bake's slide split + branch-target
+  # remap, and the IT note-sample keyboard fold.
+  add_executable(noise_key_zones noise_key_zones.cpp)
+  target_link_libraries(noise_key_zones PRIVATE akseq_core)
+  target_compile_options(noise_key_zones PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
+  add_test(NAME noise_key_zones COMMAND noise_key_zones)
 endif()
 
 # How many SOURCE samples a voice consumes per second for a given pitch register and output rate. This

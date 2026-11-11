@@ -1839,6 +1839,7 @@ std::shared_ptr<const AkaoBank> buildSnesSpcSlotBankForImport(std::span<const st
   // instrument is recognised in every game whose snapshot carries the same resident sample.
   std::size_t streamedNoiseRows = 0;
   std::size_t seedNoiseRows = 0;
+  std::size_t zonedNoiseRows = 0;
   for (std::size_t r = 0; r < streamedCandidateRows.size() && r < bank.articulations.size(); ++r) {
     const AkaoArticulation& art = bank.articulations[r];
     if (art.sourceBrrBytes == 0 || art.sourceBrrOffset + art.sourceBrrBytes > spc.size()) continue;
@@ -1884,24 +1885,48 @@ std::shared_ptr<const AkaoBank> buildSnesSpcSlotBankForImport(std::span<const st
     // report is about, and the seed is the same sample there too.
     if (!probe.isFf6) {
       ++seedNoiseRows;
+      // THE SEED ROW AS THE PLAN'S THREE KEY ZONES (docs/172 section 6). The seed is still the sound
+      // the user ruled on -- the zone backing recording IS their own isolation of it
+      // (`kStreamedNoiseBright*`, rendered from FF5SNES/ff5noise.spc) -- but a single row cannot serve
+      // the keys FF5's noise tracks actually play: FF5 "Musica Machina" runs keys 84..21, and a key-21
+      // note on the seed row (unity ~71) asks 0.0625x of the recording, the measured "130 Hz sub-bass
+      // rumble". The install replaces the row's sample with ONE appended copy of the bright recording
+      // (the seed's own sustained sound, so the character ruling stands) and appends the mid/low zone
+      // rows for keys 45..64 / 0..44: every zone note asks 0.45x..2.38x, bright at both ends, and the
+      // shared-sample install costs 12,608 bytes of ARAM total. The level is the seed row's own
+      // decoded RMS, read by the same `bankRowDecodedRms` the ROM route uses -- the two routes build
+      // byte-identical banks, so the gain cannot differ between them.
+      std::string zoneDetail;
+      if (installNoiseKeyZones(bank, r, codec::snes::kStreamedNoiseBrightReferencePcm,
+                               codec::snes::kStreamedNoiseBrightReferenceCount,
+                               codec::snes::kStreamedNoiseBrightLongLoopStartSample,
+                               codec::snes::kStreamedNoiseBrightLongLoopEndSample,
+                               bankRowDecodedRms(bank, r), &zoneDetail)) {
+        ++zonedNoiseRows;
+        streamedNote += "; the FF5/SD2 seed row now carries the plan's three key zones: " + zoneDetail;
+      } else {
+        streamedNote += "; the FF5/SD2 seed row could not take the key zones: " + zoneDetail;
+      }
       continue;
     }
-    StreamedNoiseRequest request;
-    request.row = art;
-    request.rowPsxBytes = streamedCandidateRows[r].psxBytes;
-    request.targetRms = capturedRowRms(bank, art.spuStart, request.rowPsxBytes);
-    request.referencePcm = std::span<const std::int16_t>(codec::snes::kStreamedNoiseReferencePcm,
-                                                         codec::snes::kStreamedNoiseReferenceCount);
-    request.referenceRateHz = codec::snes::kStreamedNoiseReferenceRateHz;
-    request.updateHz = codec::snes::kStreamedNoiseUpdateHz;
-    request.frameCount = codec::snes::kStreamedNoiseFrameCount;
-    StreamedSampleAnimationResult animation = buildStreamedNoiseAnimation(request);
-    if (!animation.ok) {
-      streamedNote += "; a streamed-noise row was REFUSED: " + animation.error;
-      continue;
+    // ---- THE FF6/CT SLOT-4 ROW AS THE SAME THREE KEY ZONES ------------------------------------------
+    //
+    // The per-frame reference animation this branch used to attach wrote 1 ms `noise2.wav` cuts into
+    // the row's 48-sample loop at 60.0988 Hz -- the loop-frequency tone the user rejected -- and the
+    // row's own register still rumbled on the songs' low keys. The zone install replaces the row's
+    // sample with the same bright recording the FF5/SD2 seed row carries, at the row's own level, so
+    // FF6 and CT keep one noise instrument across all three driver routes (.spc, FF6 ROM, CT ROM).
+    std::string zoneDetail;
+    if (installNoiseKeyZones(bank, r, codec::snes::kStreamedNoiseBrightReferencePcm,
+                             codec::snes::kStreamedNoiseBrightReferenceCount,
+                             codec::snes::kStreamedNoiseBrightLongLoopStartSample,
+                             codec::snes::kStreamedNoiseBrightLongLoopEndSample,
+                             bankRowDecodedRms(bank, r), &zoneDetail)) {
+      ++zonedNoiseRows;
+      streamedNote += "; the FF6/CT slot-4 streamed-noise row carries the plan's key zones: " + zoneDetail;
+    } else {
+      streamedNote += "; the FF6/CT slot-4 streamed-noise row could not take the key zones: " + zoneDetail;
     }
-    bank.streamedSamples.push_back(std::move(animation.sample));
-    ++streamedNoiseRows;
   }
   // ---- CT'S STREAMED NOISE IS ITS RESIDENT SRCN 7 INSTRUMENT, NOT THE PAYLOAD-JOINED SLOT 4 -----------
   //
@@ -1962,11 +1987,13 @@ std::shared_ptr<const AkaoBank> buildSnesSpcSlotBankForImport(std::span<const st
         // THE SONG'S OWN STREAMED-NOISE ROW, AS THE USER'S REFERENCE RECORDING. A 48-sample resident loop
         // re-written every frame is a 919 Hz tone (the shipped build's measured 807.8 Hz peak), which is the
         // user's "it sounds like a tone when it's not supposed to be a tone"; the long-loop sample below is
-        // the recording itself, so what is heard is its aperiodicity. The slot-4 payload animation above is
-        // untouched: it is a different row, and only this song's channel 6 plays SRCN 7.
+        // the recording itself, so what is heard is its aperiodicity. The slot-4 payload rows above are
+        // untouched: they are different rows, and only this song's channel 6 plays SRCN 7. The install is
+        // the ZONE form (docs/172 section 6): the same long loop the single-row replacement appended, plus
+        // the mid/low zone rows the plan's keys 45..64 / 0..44 play instead of 0.06x rumble.
         std::string noiseDetail;
-        if (replaceStreamedRowWithReferenceLoop(bank, slot7Row, &noiseDetail)) {
-          ++streamedNoiseRows;
+        if (installNoiseKeyZones(bank, slot7Row, &noiseDetail)) {
+          ++zonedNoiseRows;
           streamedNote +=
               "; the CT streamed-noise instrument is SRCN 7 (the user's \"channel 6 / SC 07\"): " + noiseDetail;
         } else {
@@ -1980,11 +2007,20 @@ std::shared_ptr<const AkaoBank> buildSnesSpcSlotBankForImport(std::span<const st
   if (seedNoiseRows > 0) {
     char note[560];
     std::snprintf(note, sizeof note,
-                  "; %zu resident SFX noise row(s) play the cartridge's own 45-byte seed (sha256 88e538cc...), "
-                  "the instrument the user isolated in FF5SNES/ff5noise.spc; no per-frame reference animation "
-                  "is attached to them, because the live cartridge's payload never changes and the reference "
-                  "recording is a different, darker sound",
+                  "; %zu resident SFX noise row(s) carry the cartridge's own 45-byte seed (sha256 88e538cc...), "
+                  "the instrument the user isolated in FF5SNES/ff5noise.spc; the zone rows' recording IS that "
+                  "isolation, so the sound ruling stands while the keys it plays are fixed",
                   seedNoiseRows);
+    streamedNote += note;
+  }
+  if (zonedNoiseRows > 0) {
+    char note[560];
+    std::snprintf(note, sizeof note,
+                  "; %zu streamed-noise row(s) are the plan's THREE key zones (docs/172 section 6): the base "
+                  "row's keys 65..127, a mid row (unity -18) for 45..64 and a low row (unity -36) for 0..44, "
+                  "all sharing ONE appended copy of the zone recording, so key 21 asks 0.45x of it instead of "
+                  "the seed row's 0.06x and no zone's register reaches a pitch ceiling",
+                  zonedNoiseRows);
     streamedNote += note;
   }
   if (streamedNoiseRows > 0) {
@@ -2496,12 +2532,37 @@ std::shared_ptr<const AkaoBank> buildSnesRomSlotBankForImport(std::span<const st
              "this capture";
   }
   bank.sampleSize = static_cast<std::uint32_t>(bank.samples.size());
+  std::size_t ctRomZonedRows = 0;
   // THE STREAMED-NOISE ROW ON THE CARTRIDGE ROUTE. The snapshot route replaces the row a song actually plays
   // with the user's reference recording as ONE long looping sample (see
-  // `replaceStreamedRowWithReferenceLoop`); the cartridge route must build the identical bank or the
-  // cartridge/snapshot parity checks are meaningless, so the same redirect runs here for a song whose
+  // `installNoiseKeyZones`); the cartridge route must build the identical bank or the
+  // cartridge/snapshot parity checks are meaningless, so the same install runs here for a song whose
   // sequence selects PROGRAM 7. PROGRAM == SLOT on this driver (docs/94 section 2.5).
   {
+    // SLOT 4 (the payload join) FIRST, then SRCN 7 -- the same order the snapshot route installs in,
+    // so the zone rows land in the same sequence position on both routes and the parity below holds.
+    // GIVE SLOT 4 THE KEY ZONES ON THE CT CARTRIDGE ROUTE, matching what `buildSnesSpcSlotBankForImport`
+    // installs via `kStreamedNoiseInstruments` on `.spc` captures, so songs that select program 4 (e.g.
+    // 999 Voice of Lavos) play the same zoned noise instrument on the ROM route too -- the same bright
+    // recording, the same row RMS, the same zone rows. The per-frame reference animation this used to
+    // attach is gone with the loop it wrote into.
+    for (std::size_t row = 0; row < bank.articulations.size(); ++row) {
+      const AkaoArticulation& art = bank.articulations[row];
+      if (art.sourceBrrBytes == 0 ||
+          static_cast<std::uint64_t>(art.sourceBrrOffset) + art.sourceBrrBytes > rom.size()) {
+        continue;
+      }
+      const std::span<const std::uint8_t> payload = rom.subspan(art.sourceBrrOffset, art.sourceBrrBytes);
+      if (!isStreamedNoisePayload(payload)) continue;
+      std::string zoneDetail;
+      if (installNoiseKeyZones(bank, row, codec::snes::kStreamedNoiseBrightReferencePcm,
+                               codec::snes::kStreamedNoiseBrightReferenceCount,
+                               codec::snes::kStreamedNoiseBrightLongLoopStartSample,
+                               codec::snes::kStreamedNoiseBrightLongLoopEndSample,
+                               bankRowDecodedRms(bank, row), &zoneDetail)) {
+        ++ctRomZonedRows;
+      }
+    }
     const auto cartridgeSequence = snes::decodeFf6RomSongToFf7(rom, songIndex);
     bool playsProgram7 = false;
     if (cartridgeSequence.ok()) {
@@ -2519,52 +2580,12 @@ std::shared_ptr<const AkaoBank> buildSnesRomSlotBankForImport(std::span<const st
       for (std::size_t row = 0; row < bank.articulations.size(); ++row) {
         if (bank.articulations[row].sourceDirSlot == 7) {
           std::string ignored;
-          (void)replaceStreamedRowWithReferenceLoop(bank, row, &ignored);
+          // THE ZONE FORM of the redirect, matching what the snapshot route now installs (the plan's
+          // three key zones over the same long loop) -- the parity rule above is why the two routes
+          // must call the same install with the same recording.
+          (void)installNoiseKeyZones(bank, row, &ignored);
           break;
         }
-      }
-    }
-    // ATTACH THE STREAMED-NOISE ANIMATION TO SLOT 4 ON THE CT CARTRIDGE ROUTE, matching what
-    // `buildSnesSpcSlotBankForImport` attaches via `kStreamedNoiseInstruments` on `.spc` captures so songs
-    // that select program 4 (e.g. 999 Voice of Lavos) stream the noise reference on the ROM route too.
-    for (std::size_t row = 0; row < bank.articulations.size(); ++row) {
-      const AkaoArticulation& art = bank.articulations[row];
-      if (art.sourceBrrBytes == 0 ||
-          static_cast<std::uint64_t>(art.sourceBrrOffset) + art.sourceBrrBytes > rom.size()) {
-        continue;
-      }
-      const std::span<const std::uint8_t> payload = rom.subspan(art.sourceBrrOffset, art.sourceBrrBytes);
-      base::Sha256 payloadHash;
-      payloadHash.update(payload);
-      const std::array<std::uint8_t, 32> digest = payloadHash.finish();
-      bool isNoiseInstrument = false;
-      for (std::size_t i = 0; i < codec::snes::kStreamedNoiseInstrumentCount; ++i) {
-        const codec::snes::StreamedNoiseInstrumentRow& instrument = codec::snes::kStreamedNoiseInstruments[i];
-        if (instrument.payloadSha256 != nullptr &&
-            std::memcmp(digest.data(), instrument.payloadSha256, digest.size()) == 0) {
-          isNoiseInstrument = true;
-          break;
-        }
-      }
-      if (!isNoiseInstrument) continue;
-      std::uint32_t endAbs = bank.spuDest + static_cast<std::uint32_t>(bank.samples.size());
-      for (const AkaoArticulation& other : bank.articulations) {
-        if (other.spuStart > art.spuStart && other.spuStart < endAbs) endAbs = other.spuStart;
-      }
-      if (endAbs <= art.spuStart) continue;
-      const std::uint32_t rowPsxBytes = endAbs - art.spuStart;
-      StreamedNoiseRequest request;
-      request.row = art;
-      request.rowPsxBytes = rowPsxBytes;
-      request.targetRms = capturedRowRms(bank, art.spuStart, rowPsxBytes);
-      request.referencePcm = std::span<const std::int16_t>(codec::snes::kStreamedNoiseReferencePcm,
-                                                           codec::snes::kStreamedNoiseReferenceCount);
-      request.referenceRateHz = codec::snes::kStreamedNoiseReferenceRateHz;
-      request.updateHz = codec::snes::kStreamedNoiseUpdateHz;
-      request.frameCount = codec::snes::kStreamedNoiseFrameCount;
-      StreamedSampleAnimationResult animation = buildStreamedNoiseAnimation(request);
-      if (animation.ok) {
-        bank.streamedSamples.push_back(std::move(animation.sample));
       }
     }
   }
@@ -2646,6 +2667,11 @@ std::shared_ptr<const AkaoBank> buildSnesRomSlotBankForImport(std::span<const st
   bank.sampleSize = static_cast<std::uint32_t>(bank.samples.size());
   bank.programMap = std::move(programMap);
   bank.programMapIsPerSong = false;
+  // THE ZONE PROGRAMS, now that the song's own map is final: the installs above ran while the map was
+  // still the local vector, so their splits carry -1 programs; this pass allocates them against the
+  // final map with the same law the snapshot route used, which is what keeps
+  // `romBank->programMap == spcBank->programMap` true.
+  finishNoiseKeyZonePrograms(bank);
 
   if (detail != nullptr) {
     char line[1600];

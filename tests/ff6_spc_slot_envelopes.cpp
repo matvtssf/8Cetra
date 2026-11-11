@@ -191,6 +191,20 @@ void checkBankRowsCarryRomRoutePairs() {
     for (std::size_t slot = 0; slot < bank->programMap.size(); ++slot) {
       const std::int32_t mapped = bank->programMap[slot];
       if (mapped < 0 || static_cast<std::size_t>(mapped) >= bank->articulations.size()) continue;
+      // THE MULTI-ZONE NOISE ROWS (docs/172 section 6): the zone programs the noise install allocated
+      // sit ABOVE the song's own mapped slots and name the mid/low zone rows, which carry the base
+      // row's envelope by construction. They are not song slots, no page pair exists for them (they
+      // can land BELOW the 48-slot page span when a song's slots end early), and comparing them
+      // against the page is exactly the 2-per-fixture mismatch this skip removes. The BASE noise row
+      // stays compared -- it keeps its own slot's pair.
+      bool zoneProgramSlot = false;
+      for (const auto& split : bank->noiseKeySplits) {
+        if (slot == static_cast<std::size_t>(split.midProgram) ||
+            slot == static_cast<std::size_t>(split.lowProgram)) {
+          zoneProgramSlot = true;
+        }
+      }
+      if (zoneProgramSlot) continue;
       const akseq::play::AkaoArticulation& row = bank->articulations[static_cast<std::size_t>(mapped)];
       std::uint8_t a1 = 0;
       std::uint8_t a2 = 0;

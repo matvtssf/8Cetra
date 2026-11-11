@@ -3,14 +3,21 @@
 
 #include "akseq/play/streamed_sample_animation.h"
 
+#include "akseq/codec/akao/akao_seq.h"  // the model the export bake writes zone programs into
 #include "akseq/codec/snes/streamed_samples_generated.h"  // the measured long loop point + reference PCM
+#include "akseq/base/sha256.h"  // the payload-identity join (isStreamedNoisePayload)
 #include "akseq/play/loop_alignment.h"  // RateTuningShift, rateTuningShift (the stored-rate fold)
+// The FF7 model's note/tie/ladder helpers (detail::noteOpcodeFor et al.) are shared with the target
+// bake so two writers of synthetic FF7-shaped events cannot diverge. The internal seam is a src-local
+// header (target_bake.cpp includes it the same way).
+#include "target_bake_internal.h"
 
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <limits>
+#include <numeric>
 
 namespace akseq::play {
 namespace {
@@ -245,6 +252,14 @@ constexpr std::size_t kPsxSampleBlockBytes = 16;     // SPU-ADPCM: 16-byte block
 constexpr std::size_t kPsxSampleBlockSamples = 28;   // 28 samples per block
 constexpr std::uint32_t kPs1SampleRamBytes = 512u * 1024u;  // the PS1 SPU's sample RAM
 constexpr std::uint32_t kPs2SampleRamBytes = 2u * 1024u * 1024u;  // the PS2 SPU2 profile (plan 122)
+
+// THE LEVEL THE INSTRUMENT IS KEPT AT, from a CONSTANT rather than the neighbouring bytes: the two bank
+// routes lay their samples out differently, so a level measured from `articulationSampleBytes` differs
+// between them (measured: the cartridge/snapshot parity check for the song that plays program 7 failed by
+// the gain alone). 13,402.6 is the captured resident row's own decoded RMS, recorded by the generator
+// (`streamed_samples_generated.h`: "captured row's 13,402.6"), so the reference is levelled to the sample
+// it replaces on every route and the appended bytes are identical everywhere.
+constexpr double kCapturedRowRms = 13402.6;
 
 // ONE ARTICULATION'S ENCODED SAMPLE BYTES: from its start to the next articulation's start (or the
 // section's end). The bank lays samples out contiguously, so there is no length field -- the same rule the
@@ -536,13 +551,8 @@ bool replaceStreamedRowWithReferenceLoop(AkaoBank& bank, std::size_t articulatio
     art.unityKey += oldShift.semitones;
     art.fineTuneCents -= oldShift.cents;
   }
-  // THE LEVEL THE INSTRUMENT IS KEPT AT, from a CONSTANT rather than the neighbouring bytes: the two bank
-  // routes lay their samples out differently, so a level measured from `articulationSampleBytes` differs
-  // between them (measured: the cartridge/snapshot parity check for the song that plays program 7 failed by
-  // the gain alone). 13,402.6 is the captured resident row's own decoded RMS, recorded by the generator
-  // (`streamed_samples_generated.h`: "captured row's 13,402.6"), so the reference is levelled to the sample
-  // it replaces on every route and the appended bytes are identical everywhere.
-  constexpr double kCapturedRowRms = 13402.6;
+  // THE LEVEL THE INSTRUMENT IS KEPT AT is `kCapturedRowRms` (the anonymous-namespace constant above,
+  // hoisted so the zone install below levels by the same law).
   double gain = 1.0;
   {
     double referencePower = 0.0;
@@ -621,6 +631,606 @@ bool replaceStreamedRowWithReferenceLoop(AkaoBank& bank, std::size_t articulatio
     *detail = line;
   }
   return true;
+}
+
+// =============================================================================================
+// THE MULTI-ZONE INSTALL (see the header): the plan's three pitch zones over the same appended
+// recording, so the ARAM charge is one sample and every note from key 0 to key 127 asks a
+// register within 2^(-14/12)..2^(+15/12) of its zone's unity instead of 0.06x..beyond-ceiling.
+// =============================================================================================
+namespace {
+
+// THE FIRST FREE PROGRAM the FF7 driver's one-byte `0xA1` operand can name for a zone row: ABOVE every
+// program the song's own map already names (never 0 or 1 -- a track that never emits a ProgramChange
+// plays program 0, and a zone row must never be what that implicit default selects), below the host's
+// 128-record table, and outside the CT/FF6 percussion reservation when the bank carries drum rows
+// (AkaoBank::kPercussionProgramBase). -1 when the bank has no program map to extend: its exports reach
+// articulations by index (the N-SPC/Suzuki bridges) and there is nothing to name with a program change.
+// DETERMINISTIC ACROSS ROUTES: the .spc and ROM routes build the same song map, so both allocate the
+// same numbers -- the parity the ct_snes checks pin.
+std::int32_t firstFreeNoiseProgram(const AkaoBank& bank) {
+  if (bank.programMap.empty()) return -1;
+  int above = -1;
+  for (std::size_t program = 0; program < bank.programMap.size() && program < 128; ++program) {
+    if (bank.programMap[program] != -1) above = static_cast<int>(program);
+  }
+  for (int program = above + 1; program < 128; ++program) {
+    if (program < static_cast<int>(bank.programMap.size()) &&
+        bank.programMap[static_cast<std::size_t>(program)] != -1) {
+      continue;
+    }
+    if (bank.percussionRows > 0 && program >= AkaoBank::kPercussionProgramBase &&
+        program < AkaoBank::kPercussionProgramBase + 12) {
+      continue;
+    }
+    return program;
+  }
+  return -1;
+}
+
+}  // namespace
+
+bool installNoiseKeyZones(AkaoBank& bank, std::size_t articulation,
+                          const std::int16_t* referencePcm, std::size_t referenceCount,
+                          std::size_t loopStart, std::size_t loopEnd, double targetRms,
+                          std::string* detail) {
+  const auto refuse = [detail](const char* why) {
+    if (detail != nullptr) *detail = why;
+    return false;
+  };
+  if (articulation >= bank.articulations.size()) {
+    return refuse("the streamed-noise articulation index is out of range");
+  }
+  if (loopEnd == 0 || loopEnd > referenceCount || loopStart >= loopEnd ||
+      loopStart % kPsxSamplesPerBlock != 0 || loopEnd % kPsxSamplesPerBlock != 0) {
+    return refuse("the zone recording's loop constants are not whole 28-sample blocks inside it");
+  }
+  if (bank.noiseSplitIndexForArticulation(articulation) >= 0) {
+    if (detail != nullptr) *detail = "the streamed-noise row already carries its key zones";
+    return true;  // IDEMPOTENT: the routes must be able to call this without re-appending rows.
+  }
+  AkaoArticulation& art = bank.articulations[articulation];
+  const std::uint32_t oldStart = art.spuStart;
+  const std::uint32_t oldRate = art.storedRateHz;
+
+  // THE OLD RUN LEAVES NO ORPHAN. The row's captured sample is replaced by the appended zone
+  // recording; if its old bytes just stayed where they were, every extent-based consumer after the
+  // row (the next row's run, the ARAM meter, the fit's per-row slots) would read the orphan as part
+  // of the PREVIOUS row -- measured: ff6_loops' solve match failed for the row before the zoned one
+  // by exactly the seed's old block run. So the install erases the old run and shifts every address
+  // above it down; the append below then lands the zone sample where the section now ends. Every
+  // route runs this same code on the same rows, so the .spc/ROM parity holds by construction.
+  {
+    std::uint32_t oldEnd = bank.spuDest + static_cast<std::uint32_t>(bank.samples.size());
+    for (const AkaoArticulation& other : bank.articulations) {
+      if (other.spuStart > oldStart && other.spuStart < oldEnd) oldEnd = other.spuStart;
+    }
+    if (oldEnd > oldStart) {
+      const std::size_t orphanOffset = oldStart - bank.spuDest;
+      const std::size_t orphanBytes = oldEnd - oldStart;
+      if (orphanOffset + orphanBytes <= bank.samples.size() && orphanBytes % kPsxBlockBytes == 0) {
+        bank.samples.erase(bank.samples.begin() + static_cast<std::ptrdiff_t>(orphanOffset),
+                           bank.samples.begin() + static_cast<std::ptrdiff_t>(orphanOffset + orphanBytes));
+        const auto shiftAddress = [orphanBytes](std::uint32_t& address) {
+          address -= static_cast<std::uint32_t>(orphanBytes);
+        };
+        for (AkaoArticulation& other : bank.articulations) {
+          if (other.spuStart > oldStart) {
+            shiftAddress(other.spuStart);
+            shiftAddress(other.spuLoop);
+          }
+        }
+        for (AkaoBank::StreamedSample& stream : bank.streamedSamples) {
+          if (stream.startAddress > oldStart) {
+            shiftAddress(stream.startAddress);
+            shiftAddress(stream.loopAddress);
+          }
+        }
+        if (bank.pwmPulse.has_value() && bank.pwmPulse->startAddress > oldStart) {
+          shiftAddress(bank.pwmPulse->startAddress);
+          shiftAddress(bank.pwmPulse->loopAddress);
+        }
+        bank.sampleSize = static_cast<std::uint32_t>(bank.samples.size());
+      }
+    }
+  }
+
+  // THE LEVEL, the same law the single-row replacement states: a listening reference is levelled to the
+  // row it replaces, so making the instrument a real sample does not change its loudness.
+  double gain = 1.0;
+  if (targetRms > 0.0) {
+    double referencePower = 0.0;
+    for (std::size_t i = 0; i < loopEnd; ++i) {
+      const double value = static_cast<double>(referencePcm[i]);
+      referencePower += value * value;
+    }
+    const double referenceRms = std::sqrt(referencePower / static_cast<double>(loopEnd));
+    if (!(referenceRms > 0.0)) return refuse("the zone recording is silent, so it cannot be levelled");
+    gain = targetRms / referenceRms;
+    if (!std::isfinite(gain) || gain <= 0.0) {
+      return refuse("the zone recording's level match produced a non-positive gain");
+    }
+  }
+  // THE WINDOW IS THE MEASURED LOOP, not the recording's head: the zone sample is exactly
+  // [loopStart, loopEnd) -- the seam-search's clean window -- encoded with its loop at block 0, so the
+  // appended run is the plan's ~12 KB and the rows are plain fully-looping samples (spuLoop ==
+  // spuStart; the Player's repeat address is the sample's own first block). The tail before the
+  // window is sustain material that would only ever play once, and carrying it would charge 19656
+  // extra samples of ARAM for nothing.
+  const std::size_t windowSamples = loopEnd - loopStart;
+  std::vector<std::int16_t> pcm(windowSamples);
+  for (std::size_t i = 0; i < windowSamples; ++i) {
+    const double scaled = static_cast<double>(referencePcm[loopStart + i]) * gain;
+    pcm[i] = static_cast<std::int16_t>(std::clamp(scaled, -32000.0, 32000.0));
+  }
+  const AdpcmStream encoded = encodeSpuAdpcm(pcm, /*loopStartSample=*/0);
+  if (!encoded.looped || encoded.loopBlock != 0 ||
+      encoded.blocks.size() != (windowSamples / kPsxSamplesPerBlock) * kPsxBlockBytes) {
+    return refuse("the zone recording did not encode to the loop the constants name");
+  }
+  const std::size_t baseOffset = bank.samples.size();
+  bank.samples.insert(bank.samples.end(), encoded.blocks.begin(), encoded.blocks.end());
+  bank.sampleSize = static_cast<std::uint32_t>(bank.samples.size());
+  const std::uint32_t newStart = bank.spuDest + static_cast<std::uint32_t>(baseOffset);
+  const std::uint32_t newLoop = newStart;  // the whole window IS the loop (encoded.loopBlock == 0)
+
+  // THE ROW'S STORED-RATE FOLD IS UNDONE FIRST (the measured +413.58-cent defect the single-row
+  // replacement fixes): unity/fine then describe the 44.1 kHz recording, not the transcoded seed.
+  {
+    const RateTuningShift oldShift = rateTuningShift(static_cast<double>(oldRate));
+    art.unityKey += oldShift.semitones;
+    art.fineTuneCents -= oldShift.cents;
+  }
+  art.spuStart = newStart;
+  art.spuLoop = newLoop;
+  art.storedRateHz = 44100;  // the appended recording is the PSX chip's own rate
+  art.sourceBrrBytes = 0;
+  art.sourceBrrOffset = 0;
+  art.sourceBrrLoop = 0;
+  // The row's own per-frame animation is gone with the 48-sample loop it wrote into.
+  for (auto it = bank.streamedSamples.begin(); it != bank.streamedSamples.end();) {
+    if (it->startAddress == oldStart) {
+      it = bank.streamedSamples.erase(it);
+    } else {
+      ++it;
+    }
+  }
+
+  // THE TWO ZONE ROWS: the SAME appended bytes (spuStart/spuLoop above), unity 18/36 below the base
+  // row, the base row's envelope fields and tuning residue, and no source-image claim of their own.
+  // EVERYTHING the lambda needs is copied first: pushing into `bank.articulations` may reallocate it,
+  // and a dangling `art` reference is exactly the silent corruption rule 6 exists for.
+  const chip::spu::EnvelopeRegister baseAdsr = art.adsr;
+  const std::array<std::uint8_t, 8> baseAdsrFields = art.adsrFields;
+  const int baseUnity = art.unityKey;
+  const int baseFine = art.fineTuneCents;
+  const std::string baseName =
+      articulation < bank.articulationNames.size() ? bank.articulationNames[articulation] : std::string();
+  const auto appendZoneRow = [&](int unityDelta, const char* suffix) {
+    AkaoArticulation zone;
+    zone.spuStart = newStart;
+    zone.spuLoop = newLoop;
+    zone.adsr = baseAdsr;
+    zone.adsrFields = baseAdsrFields;
+    zone.unityKey = std::max(baseUnity - unityDelta, 0);
+    zone.fineTuneCents = baseFine;
+    zone.sourceDirSlot = 0xFFFF;  // a zone row is not a DIR entry of any snapshot
+    zone.storedRateHz = 44100;
+    const std::size_t index = bank.articulations.size();
+    bank.articulations.push_back(zone);
+    if (!bank.articulationNames.empty()) {
+      bank.articulationNames.push_back(baseName.empty() ? std::string() : baseName + suffix);
+    }
+    return index;
+  };
+  const std::size_t midIndex = appendZoneRow(18, " mid");
+  const std::size_t lowIndex = appendZoneRow(36, " low");
+
+  AkaoBank::NoiseKeySplit split;
+  split.baseArticulation = static_cast<std::int32_t>(articulation);
+  split.midArticulation = static_cast<std::int32_t>(midIndex);
+  split.lowArticulation = static_cast<std::int32_t>(lowIndex);
+  // THE PROGRAM SLOTS, so a PSX/PS2 export can name the zones with `0xA1` (the FF7 driver's record
+  // table IS its multi-zone mechanism). The second allocation runs after the first is mapped, so the
+  // two rows never share a program. The allocation lands ABOVE the song's own programs, which can be
+  // past the map's current end -- grow it (never past the FF7 driver's 128 records) rather than index
+  // out of bounds.
+  const auto setProgram = [&bank](std::int32_t program, std::int32_t articulationIndex) {
+    if (program < 0) return;
+    if (static_cast<std::size_t>(program) >= bank.programMap.size() && bank.programMap.size() < 128) {
+      bank.programMap.resize(static_cast<std::size_t>(program) + 1, -1);
+    }
+    if (static_cast<std::size_t>(program) < bank.programMap.size()) {
+      bank.programMap[static_cast<std::size_t>(program)] = articulationIndex;
+    }
+  };
+  split.midProgram = firstFreeNoiseProgram(bank);
+  setProgram(split.midProgram, split.midArticulation);
+  split.lowProgram = firstFreeNoiseProgram(bank);
+  setProgram(split.lowProgram, split.lowArticulation);
+  bank.noiseKeySplits.push_back(split);
+
+  if (detail != nullptr) {
+    char line[700];
+    std::snprintf(line, sizeof line,
+                  "the streamed-noise row is the reference recording as the plan's THREE key zones: "
+                  "%zu SPU-ADPCM block(s) shared by rows %zu (base, unity %d) / %zu (mid, unity %d) / "
+                  "%zu (low, unity %d), programs %d (mid) / %d (low) -- key 21 now asks 0.45x of the "
+                  "recording where the single row asked 0.06x, and the highest zone note asks 2.38x, "
+                  "under every target's pitch ceiling",
+                  encoded.blocks.size() / kPsxBlockBytes, articulation, baseUnity, midIndex,
+                  baseUnity - 18, lowIndex, baseUnity - 36, split.midProgram, split.lowProgram);
+    *detail = line;
+  }
+  return true;
+}
+
+bool isStreamedNoisePayload(std::span<const std::uint8_t> payload) {
+  if (payload.empty()) return false;
+  const auto matches = [](const std::array<std::uint8_t, 32>& digest) {
+    for (std::size_t k = 0; k < codec::snes::kStreamedNoiseInstrumentCount; ++k) {
+      const codec::snes::StreamedNoiseInstrumentRow& instrument =
+          codec::snes::kStreamedNoiseInstruments[k];
+      if (instrument.payloadSha256 != nullptr &&
+          std::memcmp(digest.data(), instrument.payloadSha256, digest.size()) == 0) {
+        return true;
+      }
+    }
+    return false;
+  };
+  {
+    base::Sha256 hash;
+    hash.update(payload);
+    if (matches(hash.finish())) return true;
+  }
+  // THE DRIVER'S UPLOAD FORM: the silent 9-byte block the driver prepends to every record it
+  // uploads (snes_auto_bank.cpp's resident-kit measurement; `107 The Battle.spc` ARAM $4848 is the
+  // byte oracle). Hashed incrementally so a big payload is never copied.
+  base::Sha256 hash;
+  const std::array<std::uint8_t, 9> uploadPrefix = {0x02u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u};
+  hash.update(uploadPrefix);
+  hash.update(payload);
+  return matches(hash.finish());
+}
+
+bool installNoiseKeyZones(AkaoBank& bank, std::size_t articulation, std::string* detail) {
+  const std::size_t loopStart = codec::snes::kStreamedNoiseLongLoopStartSample;
+  const std::size_t loopEnd = codec::snes::kStreamedNoiseLongLoopEndSample;
+  if (codec::snes::kStreamedNoiseReferenceCount < loopEnd) return false;
+  return installNoiseKeyZones(bank, articulation, codec::snes::kStreamedNoiseReferencePcm,
+                              codec::snes::kStreamedNoiseReferenceCount, loopStart, loopEnd,
+                              kCapturedRowRms, detail);
+}
+
+double bankRowDecodedRms(const AkaoBank& bank, std::size_t articulation) {
+  // The extent rule is the one `articulationSampleBytes` (above) and the ARAM meter use: an
+  // articulation's bytes run to the next distinct start in its own section, so a shared sample (the
+  // zone rows share their base row's bytes) is measured once.
+  if (articulation >= bank.articulations.size() || bank.samples.empty()) return 0.0;
+  const std::uint32_t start = bank.articulations[articulation].spuStart;
+  if (start < bank.spuDest) return 0.0;
+  const std::size_t offset = start - bank.spuDest;
+  if (offset >= bank.samples.size()) return 0.0;
+  std::uint32_t end = bank.spuDest + static_cast<std::uint32_t>(bank.samples.size());
+  for (const AkaoArticulation& other : bank.articulations) {
+    if (other.spuStart > start && other.spuStart < end) end = other.spuStart;
+  }
+  const std::span<const std::uint8_t> bytes(bank.samples.data() + offset, end - start);
+  if (bytes.empty() || bytes.size() % kPsxBlockBytes != 0) return 0.0;
+  const std::vector<std::int16_t> pcm = decodeSpuAdpcm(bytes);
+  if (pcm.empty()) return 0.0;
+  double power = 0.0;
+  for (const std::int16_t sample : pcm) power += static_cast<double>(sample) * sample;
+  return std::sqrt(power / static_cast<double>(pcm.size()));
+}
+
+void finishNoiseKeyZonePrograms(AkaoBank& bank) {
+  // firstFreeNoiseProgram is file-local above; this is the only place outside the install that needs
+  // it, and the allocation law must stay the one the .spc route ran at its own install time.
+  const auto allocate = [&bank]() -> std::int32_t {
+    if (bank.programMap.empty()) return -1;
+    int above = -1;
+    for (std::size_t program = 0; program < bank.programMap.size() && program < 128; ++program) {
+      if (bank.programMap[program] != -1) above = static_cast<int>(program);
+    }
+    for (int program = above + 1; program < 128; ++program) {
+      if (program < static_cast<int>(bank.programMap.size()) &&
+          bank.programMap[static_cast<std::size_t>(program)] != -1) {
+        continue;
+      }
+      if (bank.percussionRows > 0 && program >= AkaoBank::kPercussionProgramBase &&
+          program < AkaoBank::kPercussionProgramBase + 12) {
+        continue;
+      }
+      return program;
+    }
+    return -1;
+  };
+  for (AkaoBank::NoiseKeySplit& split : bank.noiseKeySplits) {
+    if (split.midProgram < 0 && split.midArticulation >= 0) {
+      split.midProgram = allocate();
+      if (split.midProgram >= 0) {
+        if (static_cast<std::size_t>(split.midProgram) >= bank.programMap.size() &&
+            bank.programMap.size() < 128) {
+          bank.programMap.resize(static_cast<std::size_t>(split.midProgram) + 1, -1);
+        }
+        if (static_cast<std::size_t>(split.midProgram) < bank.programMap.size()) {
+          bank.programMap[static_cast<std::size_t>(split.midProgram)] = split.midArticulation;
+        }
+      }
+    }
+    if (split.lowProgram < 0 && split.lowArticulation >= 0) {
+      split.lowProgram = allocate();
+      if (split.lowProgram >= 0) {
+        if (static_cast<std::size_t>(split.lowProgram) >= bank.programMap.size() &&
+            bank.programMap.size() < 128) {
+          bank.programMap.resize(static_cast<std::size_t>(split.lowProgram) + 1, -1);
+        }
+        if (static_cast<std::size_t>(split.lowProgram) < bank.programMap.size()) {
+          bank.programMap[static_cast<std::size_t>(split.lowProgram)] = split.lowArticulation;
+        }
+      }
+    }
+  }
+}
+
+// =============================================================================================
+// THE EXPORT HALF (see the header): zone `0xA1` ProgramChanges and boundary-split slides.
+// =============================================================================================
+codec::akao::Sequence bakeNoiseKeyZonesIntoSequence(const codec::akao::Sequence& sequence,
+                                                    const AkaoBank& bank,
+                                                    std::vector<std::string>* report) {
+  codec::akao::Sequence baked = sequence;
+  if (bank.noiseKeySplits.empty()) return baked;
+
+  int notesRepointed = 0;
+  int slidesSplit = 0;
+  int slidesUntouched = 0;
+  int zoneProgramChanges = 0;
+  int notesWithoutProgram = 0;
+
+  // The length index a delta-time value carries (the same search the slur rule runs).
+  const auto lengthIndexFor = [](int ticks) {
+    const std::span<const std::uint16_t> table = codec::akao::deltaTimeTable();
+    for (std::size_t i = 0; i < table.size(); ++i) {
+      if (static_cast<int>(table[i]) == ticks) return static_cast<int>(i);
+    }
+    return -1;
+  };
+
+  for (codec::akao::Track& track : baked.tracks) {
+    int namedProgram = 0;  // the program in force for the next note after the rewrites so far
+    std::vector<codec::akao::Event> rewritten;
+    rewritten.reserve(track.events.size() + 8);
+    std::vector<codec::akao::Event> events = std::move(track.events);
+    // THE BRANCH-TARGET MAP, the same shape the encoder's own octave insertions keep: an inserted
+    // event shifts every later event's index, and Loop/Jump destinations are event indexes.
+    std::vector<std::uint32_t> oldToNew(events.size() + 1, 0);
+
+    std::size_t i = 0;
+    while (i < events.size()) {
+      oldToNew[i] = static_cast<std::uint32_t>(rewritten.size());
+      codec::akao::Event event = std::move(events[i]);
+      const std::size_t noteIndex = i;
+      ++i;
+      if (event.opcode == 0xA1 && event.category == codec::akao::Category::Control) {
+        namedProgram = event.operandBytes > 0 ? static_cast<int>(event.raw[0]) : event.operand;
+        rewritten.push_back(std::move(event));
+        continue;
+      }
+      if (event.category != codec::akao::Category::Note) {
+        rewritten.push_back(std::move(event));
+        continue;
+      }
+
+      // THE 0xA4 SLIDE ARMS that follow this note (they shape ITS pitch) are consumed with it.
+      std::size_t j = i;
+      std::vector<codec::akao::Event> slides;
+      int totalSlide = 0;
+      int rampTicks = 0;
+      while (j < events.size() && events[j].opcode == 0xA4) {
+        totalSlide += events[j].signedOperand;
+        rampTicks += events[j].operand > 0 ? events[j].operand : 0;
+        slides.push_back(std::move(events[j]));
+        ++j;
+      }
+
+      const std::size_t art = bank.articulationForProgram(namedProgram);
+      const int splitIndex = bank.noiseSplitIndexForArticulation(art);
+      if (splitIndex < 0) {
+        rewritten.push_back(std::move(event));
+        for (auto& slide : slides) rewritten.push_back(std::move(slide));
+        i = j;
+        continue;
+      }
+      const AkaoBank::NoiseKeySplit& split = bank.noiseKeySplits[static_cast<std::size_t>(splitIndex)];
+      const int startZone = AkaoBank::noiseZoneForNote(split, event.key);
+      const int endZone = AkaoBank::noiseZoneForNote(split, event.key + totalSlide);
+
+      if (startZone == endZone) {
+        // ONE ZONE: make sure the program in force names it, then keep the note and its slides.
+        const std::size_t desiredArt = bank.noiseZoneArticulation(split, startZone);
+        const int desiredProgram = detail::programForArticulation(bank, desiredArt);
+        if (desiredProgram >= 0 && desiredProgram != namedProgram) {
+          codec::akao::Event change;
+          change.opcode = 0xA1;
+          change.category = codec::akao::Category::Control;
+          change.mnemonic = "ProgramChange";
+          change.tick = event.tick;
+          change.operandBytes = 1;
+          change.raw[0] = static_cast<std::uint8_t>(desiredProgram);
+          change.operand = desiredProgram;
+          rewritten.push_back(change);
+          namedProgram = desiredProgram;
+          ++zoneProgramChanges;
+          ++notesRepointed;
+        } else if (desiredProgram < 0 && desiredArt != art) {
+          ++notesWithoutProgram;
+        }
+        rewritten.push_back(std::move(event));
+        for (auto& slide : slides) rewritten.push_back(std::move(slide));
+        i = j;
+        continue;
+      }
+
+      // A CROSSING SLIDE: the plan's split into slurred sub-notes at the zone boundaries. A program
+      // change cannot retune a SOUNDING voice on the real driver (it loads the next key-on), so the
+      // boundary crossings have to be re-attacks -- which for noise is no attack at all.
+      const bool zonesNameable =
+          detail::programForArticulation(bank, bank.noiseZoneArticulation(split, 0)) >= 0 &&
+          detail::programForArticulation(bank, bank.noiseZoneArticulation(split, 1)) >= 0 &&
+          detail::programForArticulation(bank, bank.noiseZoneArticulation(split, 2)) >= 0;
+      if (!zonesNameable || event.deltaTime < 24 || rampTicks <= 0) {
+        ++slidesUntouched;
+        rewritten.push_back(std::move(event));
+        for (auto& slide : slides) rewritten.push_back(std::move(slide));
+        i = j;
+        continue;
+      }
+
+      // THE SEGMENTS: from the note's key to the slide target, cut at the fixed boundaries.
+      std::vector<std::pair<int, int>> segments;  // (start key, end key)
+      {
+        int cursor = event.key;
+        const int target = event.key + totalSlide;
+        if (target < cursor) {
+          while (cursor > target) {
+            const int bound = cursor > 64 ? 65 : (cursor > 44 ? 45 : target);
+            const int end = std::max(bound, target);
+            segments.emplace_back(cursor, end);
+            cursor = end - 1;
+          }
+        } else {
+          while (cursor < target) {
+            const int bound = cursor < 45 ? 45 : (cursor < 65 ? 65 : target);
+            const int end = std::min(bound, target);
+            segments.emplace_back(cursor, end);
+            cursor = end + 1;
+          }
+        }
+      }
+
+      // THE TICKS, evenly and LEGALLY: every segment's span is a decomposition into the FF7 delta-time
+      // ladder, and the parts sum to the note's own deltaTime, so the timeline is unchanged. The
+      // deltaTime >= 24 gate above keeps every share out of the ladder's 1/2/5 gaps.
+      const std::uint32_t splitStart = static_cast<std::uint32_t>(rewritten.size());
+      int remaining = event.deltaTime;
+      int rampLeft = rampTicks;
+      int tick = event.tick;
+      for (std::size_t k = 0; k < segments.size(); ++k) {
+        const auto& segment = segments[k];
+        const bool last = k + 1 == segments.size();
+        std::vector<int> parts;
+        if (last) {
+          if (!detail::decomposeFf7Lengths(remaining, &parts)) parts = {remaining};
+        } else {
+          const int share = std::max(remaining / static_cast<int>(segments.size() - k), 3);
+          const int take = std::min(remaining, share);
+          if (!detail::decomposeFf7Lengths(take, &parts)) parts = {take};
+          for (const int part : parts) remaining -= part;
+          if (parts.empty()) parts = {0};
+        }
+        const int spanTicks =
+            std::accumulate(parts.begin(), parts.end(), 0);
+        // THE ZONE PROGRAM for this segment's row.
+        const std::size_t zoneArt = bank.noiseZoneArticulation(split, AkaoBank::noiseZoneForNote(
+                                                                              split, segment.first));
+        const int zoneProgram = detail::programForArticulation(bank, zoneArt);
+        if (zoneProgram >= 0 && zoneProgram != namedProgram) {
+          codec::akao::Event change;
+          change.opcode = 0xA1;
+          change.category = codec::akao::Category::Control;
+          change.mnemonic = "ProgramChange";
+          change.tick = tick;
+          change.operandBytes = 1;
+          change.raw[0] = static_cast<std::uint8_t>(zoneProgram);
+          change.operand = zoneProgram;
+          rewritten.push_back(change);
+          namedProgram = zoneProgram;
+          ++zoneProgramChanges;
+        }
+        // THE SEGMENT'S RAMP: its share of the slide's own ramp, gliding to the next segment's key
+        // (the last segment's ramp is the glide to the slide's final target).
+        if (rampLeft > 0) {
+          const int ramp = std::clamp(spanTicks > 0 ? std::max(1, rampLeft * spanTicks / std::max(event.deltaTime, 1)) : 1,
+                                      1, 255);
+          codec::akao::Event slide;
+          slide.opcode = 0xA4;
+          slide.category = codec::akao::Category::Control;
+          slide.mnemonic = "PitchSlide";
+          slide.tick = tick;
+          slide.operandBytes = 2;
+          slide.raw[0] = static_cast<std::uint8_t>(ramp);
+          slide.raw[1] = static_cast<std::uint8_t>(static_cast<std::int8_t>(
+              std::clamp(segment.second - segment.first, -128, 127)));
+          slide.operand = ramp;
+          slide.signedOperand = std::clamp(segment.second - segment.first, -128, 127);
+          rewritten.push_back(std::move(slide));
+          rampLeft -= ramp;
+        }
+        // THE SEGMENT'S NOTE AND TIES: the first part attacks on the zone row, the rest hold it.
+        int partTick = tick;
+        for (std::size_t p = 0; p < parts.size(); ++p) {
+          const int part = parts[p];
+          const int index = lengthIndexFor(part);
+          if (p == 0) {
+            codec::akao::Event note = event;
+            note.opcode = index >= 0 ? detail::noteOpcodeFor(segment.first, index)
+                                     : detail::noteOpcodeFor(segment.first, event.opcode % 11);
+            note.key = segment.first;
+            note.tick = partTick;
+            note.deltaTime = part;
+            note.duration = std::max(part - 2, 0);
+            rewritten.push_back(std::move(note));
+          } else {
+            codec::akao::Event tie;
+            tie.opcode = static_cast<std::uint8_t>(12 * 11 + (index >= 0 ? index : 0));
+            tie.category = codec::akao::Category::Tie;
+            tie.mnemonic = "Tie";
+            tie.tick = partTick;
+            tie.deltaTime = part;
+            tie.duration = std::max(part - 2, 0);
+            tie.key = -1;
+            rewritten.push_back(std::move(tie));
+          }
+          partTick += part;
+        }
+        tick += spanTicks;
+      }
+      // Everything this split replaced maps to where the split's first event landed: the note and the
+      // slides it consumed (a branch target naming one of them names the split's own first event).
+      for (std::size_t back = noteIndex; back < j; ++back) oldToNew[back] = splitStart;
+      ++slidesSplit;
+      i = j;
+    }
+    oldToNew[events.size()] = static_cast<std::uint32_t>(rewritten.size());
+    const auto remap = [&oldToNew, &rewritten](std::uint32_t index) {
+      return index < oldToNew.size() ? oldToNew[index]
+                                     : static_cast<std::uint32_t>(rewritten.size());
+    };
+    track.loopPoint = remap(track.loopPoint);
+    track.loopEnd = remap(track.loopEnd);
+    for (codec::akao::Event& e : rewritten) {
+      if (e.category == codec::akao::Category::Loop || e.category == codec::akao::Category::Jump) {
+        e.target = remap(e.target);
+      }
+    }
+    track.events = std::move(rewritten);
+  }
+
+  if (report != nullptr && (notesRepointed > 0 || slidesSplit > 0 || slidesUntouched > 0 ||
+                            notesWithoutProgram > 0)) {
+    char line[560];
+    std::snprintf(line, sizeof line,
+                  "noise key zones: %d note(s) re-pointed with %d zone ProgramChange(s); %d crossing "
+                  "slide(s) split at the zone boundaries; %d crossing slide(s) left on their base zone "
+                  "(too short to split, or a zone row has no program); %d note(s) had no program that "
+                  "names their zone row",
+                  notesRepointed, zoneProgramChanges, slidesSplit, slidesUntouched,
+                  notesWithoutProgram);
+    report->emplace_back(line);
+  }
+  return baked;
 }
 
 }  // namespace akseq::play

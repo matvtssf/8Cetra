@@ -38,8 +38,15 @@ namespace {
 // glissando, which is not what a slur is.
 constexpr int kSlurRampTicks = 6;
 
-// The FF7 model's delta-time ladder (docs/02, `deltaTimeTable()`); the slur split below writes ties that
-// use these lengths so the baked model is still a legal FF7-shaped sequence.
+}  // namespace
+
+
+namespace detail {
+
+// --- THE FF7 MODEL'S NOTE/TIE/LENGTH LADDER, shared with the noise-zone export bake -------------------
+//
+// The FF7 model's delta-time ladder (docs/02, `deltaTimeTable()`); the slur split and the zone-split
+// below write ties that use these lengths so the baked model is still a legal FF7-shaped sequence.
 constexpr std::array<int, 11> kFf7Lengths{192, 96, 48, 32, 24, 16, 12, 8, 6, 4, 3};
 
 // The opcode of a model Tie for the length index `note.opcode % 11` (class 12, docs/02 / akakao_seq.cpp).
@@ -83,11 +90,6 @@ bool decomposeFf7Lengths(int ticks, std::vector<int>* parts) {
   std::sort(parts->begin(), parts->end(), [](int a, int b) { return a > b; });
   return true;
 }
-
-}  // namespace
-
-
-namespace detail {
 
 // --- results the rules start from --------------------------------------------------------------------
 

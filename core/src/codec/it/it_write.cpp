@@ -931,6 +931,17 @@ class SongBuilder {
         }
       }
     }
+    // THE ZONE ROWS ARE USERS TOO (docs/172 section 6): the noise instrument's note-sample keyboard
+    // table selects them by KEY, not by any program the sequence names — without this the mid/low zone
+    // samples are never written and the keyboard falls back to the base sample for every key.
+    for (const play::AkaoBank::NoiseKeySplit& split : bank_.noiseKeySplits) {
+      if (split.midArticulation >= 0 && static_cast<std::size_t>(split.midArticulation) < available) {
+        usedArticulations_[static_cast<std::size_t>(split.midArticulation)] = true;
+      }
+      if (split.lowArticulation >= 0 && static_cast<std::size_t>(split.lowArticulation) < available) {
+        usedArticulations_[static_cast<std::size_t>(split.lowArticulation)] = true;
+      }
+    }
   }
 
   void buildSamples() {
@@ -1068,13 +1079,42 @@ class SongBuilder {
       for (std::size_t articulation = 0; articulation < bank_.articulations.size(); ++articulation) {
         if (articulation >= usedArticulations_.size() || !usedArticulations_[articulation]) continue;
         if (instruments_.size() >= instrumentCeiling) break;
+        const int splitIndex = bank_.noiseSplitIndexForArticulation(articulation);
+        const play::AkaoBank::NoiseKeySplit* split =
+            splitIndex >= 0 ? &bank_.noiseKeySplits[static_cast<std::size_t>(splitIndex)] : nullptr;
+        if (split != nullptr &&
+            split->baseArticulation != static_cast<std::int32_t>(articulation)) {
+          // A ZONE ROW FOLDS INTO ITS BASE ROW'S INSTRUMENT: the base's keyboard table already spans
+          // the three samples by key, so a separate instrument would be a duplicate the tracker's list
+          // shows for nothing. The base is built first (the zone rows are appended base-first), so its
+          // number exists here; the zone programs the PSX bake writes resolve to it through the map
+          // below, exactly as the base program does.
+          const auto base =
+              articulationToInstrument.find(static_cast<std::size_t>(split->baseArticulation));
+          if (base != articulationToInstrument.end()) {
+            articulationToInstrument.emplace(articulation, base->second);
+            continue;
+          }
+        }
         Instrument instrument;
         instrument.present = true;
         const int sampleNumber =
             articulation < articulationToSample_.size() ? articulationToSample_[articulation] : 0;
         for (int key = 0; key < kKeyboardKeys; ++key) {
+          int sample = sampleNumber;
+          if (split != nullptr && split->baseArticulation == static_cast<std::int32_t>(articulation)) {
+            // THE PLAN'S NOTE-SAMPLE KEYBOARD TABLE: keys 0..44 the low sample, 45..64 the mid, 65 and
+            // up the base -- ONE instrument number plays all three zones across the keyboard. Each zone
+            // sample's C5 speed comes from its own row's unity key (buildSamples above), so the entries
+            // stay 1:1 with no per-entry transpose.
+            const std::size_t zoneArt = bank_.noiseZoneArticulation(
+                *split, play::AkaoBank::noiseZoneForNote(*split, key));
+            if (zoneArt < articulationToSample_.size() && articulationToSample_[zoneArt] > 0) {
+              sample = articulationToSample_[zoneArt];
+            }
+          }
           instrument.keyboardNote[static_cast<std::size_t>(key)] = key;
-          instrument.keyboardSample[static_cast<std::size_t>(key)] = sampleNumber;
+          instrument.keyboardSample[static_cast<std::size_t>(key)] = sample;
         }
         const std::string bankName = bank_.nameForArticulation(articulation);
         instrument.name = bankName.empty() ? "Articulation " + std::to_string(articulation + 1)
@@ -2543,7 +2583,23 @@ class SongBuilder {
     if (articulation >= articulationToSample_.size() || articulationToSample_[articulation] <= 0) {
       return instrumentForProgram(program);
     }
-    const int targetSample = articulationToSample_[articulation];
+    int targetSample = articulationToSample_[articulation];
+    // THE MULTI-ZONE NOISE INSTRUMENT (docs/172 section 6): a zoned row's keyboard table names the
+    // ZONE sample this key plays, and the proof below must compare against that -- the base row's own
+    // sample is only the answer for its own zone, so proving every key against it would read the zone
+    // entries as a conflict and synthesise a duplicate 1:1 instrument per zone note.
+    const int splitIndex = bank_.noiseSplitIndexForArticulation(articulation);
+    if (splitIndex >= 0) {
+      const play::AkaoBank::NoiseKeySplit& split =
+          bank_.noiseKeySplits[static_cast<std::size_t>(splitIndex)];
+      if (split.baseArticulation == static_cast<std::int32_t>(articulation)) {
+        const std::size_t zoneArt = bank_.noiseZoneArticulation(
+            split, play::AkaoBank::noiseZoneForNote(split, writtenNote));
+        if (zoneArt < articulationToSample_.size() && articulationToSample_[zoneArt] > 0) {
+          targetSample = articulationToSample_[zoneArt];
+        }
+      }
+    }
     if (targetSample <= 0) return instrumentForProgram(program);
     const auto key = static_cast<std::size_t>(writtenNote);
 

@@ -135,6 +135,12 @@ struct Compare {
   // samples at $48D8/$48EA, while the ROM route's recorded slot map names a 4500-byte library row. The .spc
   // side is the hardware's sample, so this is a ROM-route note, not an .spc defect.
   std::size_t residentSampleNotes = 0;
+  // A program NEITHER route's map names: both sides resolve it through the FF7 driver's own
+  // `program % articulationCount()` fallback, and the two banks' row counts differ by construction
+  // (the ROM side carries the whole library behind the song's rows), so the fallbacks were never a
+  // route-parity fact. Counted separately since the multi-zone rows changed the counts (and thereby
+  // which row each fallback lands on); the song's NAMED programs remain the compared contract.
+  std::size_t fallbackProgramNotes = 0;
   std::size_t pitchOff = 0;  // |delta| > 10 cents
   double worstCents = 0.0;
   double sumCents = 0.0;
@@ -168,8 +174,42 @@ Compare compareRoutes(const Sequence& romSeq, const AkaoBank& romBank, const Seq
       }
       const std::size_t artA = romBank.articulationForProgram(x.program);
       const std::size_t artB = spcBank.articulationForProgram(y.program);
+      const auto named = [](const AkaoBank& bank, int program) {
+        return !bank.programMap.empty() && program >= 0 &&
+               static_cast<std::size_t>(program) < bank.programMap.size() &&
+               bank.programMap[static_cast<std::size_t>(program)] >= 0;
+      };
+      if (!named(romBank, x.program) || !named(spcBank, y.program)) {
+        ++c.fallbackProgramNotes;
+        continue;
+      }
       const auto& ra = romBank.articulations[std::min(artA, romBank.articulations.size() - 1)];
       const auto& rb = spcBank.articulations[std::min(artB, spcBank.articulations.size() - 1)];
+      // THE MULTI-ZONE NOISE ROWS (docs/172 section 6): a zoned row's sample is the appended zone
+      // recording on BOTH routes (the install clears its captured-BRR identity fields by contract),
+      // so the brr proxy below cannot describe it. Two zoned rows match; one zoned and one not is a
+      // genuine route divergence and still counts.
+      const bool zoneA = romBank.noiseSplitIndexForArticulation(artA) >= 0;
+      const bool zoneB = spcBank.noiseSplitIndexForArticulation(artB) >= 0;
+      if (zoneA && zoneB) {
+        // Same appended recording: fall through to the pitch compare, which is the audible fact.
+      } else if (zoneA != zoneB) {
+        if (residentIsNote && y.program >= 0 && y.program < 8) {
+          // A RESIDENT slot where one route zoned and the other did not: the same route divergence
+          // the resident rule below documents, so it counts there rather than as a hard mismatch.
+          ++c.residentSampleNotes;
+          continue;
+        }
+        ++c.sampleMismatch;
+        if (c.firstIssue.empty()) {
+          char line[256];
+          std::snprintf(line, sizeof line,
+                        "track %d note %zu: SAMPLE rom prog %d %s, spc prog %d %s", track, i, x.program,
+                        zoneA ? "zone-row" : "captured row", y.program, zoneB ? "zone-row" : "captured row");
+          c.firstIssue = line;
+        }
+        continue;
+      }
       // SAME SAMPLE = same BRR length and loop offset, allowing ONE 9-byte block: the cartridge builders
       // count the payload without the END block the snapshot walk includes (FF5: 8055 vs 8064 bytes).
       const auto near9 = [](std::uint32_t p, std::uint32_t q) { return (p > q ? p - q : q - p) <= 9u; };

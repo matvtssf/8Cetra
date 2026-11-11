@@ -1001,7 +1001,21 @@ int main(int argc, char** argv) {
       if (bank != nullptr && !bank->articulations.empty()) {
         int inBand = 0;
         int overCeiling = 0;
-        for (const akseq::play::AkaoArticulation& a : bank->articulations) {
+        std::size_t checked = 0;
+        for (std::size_t i = 0; i < bank->articulations.size(); ++i) {
+          const akseq::play::AkaoArticulation& a = bank->articulations[i];
+          // THE MULTI-ZONE NOISE ROWS (docs/172 section 6): a split's MID/LOW rows carry unity 18/36
+          // below the base BY DESIGN -- outside the cartridge's tuning band, and over the ceiling if
+          // you asked key 86 of them -- but the Player never does (zone routing picks the base row for
+          // keys 65+; the algebra is pinned by tests/noise_key_zones.cpp). The BASE row keeps the
+          // cartridge tuning and stays checked here.
+          const int splitIndex = bank->noiseSplitIndexForArticulation(i);
+          if (splitIndex >= 0 &&
+              bank->noiseKeySplits[static_cast<std::size_t>(splitIndex)].baseArticulation !=
+                  static_cast<std::int32_t>(i)) {
+            continue;
+          }
+          ++checked;
           // THE BAND IS ABOUT THE CARTRIDGE'S OWN TUNING KEY, so the stored-rate fold comes off first: the
           // articulation's `unityKey` carries it now (FF6's law), and a row stored at 28000 Hz has its key
           // moved by about +8, which is correct for playback and outside the band for a different reason.
@@ -1010,10 +1024,11 @@ int main(int argc, char** argv) {
           if (rawUnityKey >= 63 && rawUnityKey <= 75) ++inBand;
           if (registerFor(86, a.unityKey, a.fineTuneCents) >= 16384.0) ++overCeiling;
         }
-        check(inBand == static_cast<int>(bank->articulations.size()),
+        check(inBand == static_cast<int>(checked),
               "every FF5 articulation's CARTRIDGE unity key is in the FF5 band 63..75, with the stored-rate "
               "fold removed (got " +
-                  std::to_string(inBand) + " of " + std::to_string(bank->articulations.size()) + ")");
+                  std::to_string(inBand) + " of " + std::to_string(checked) + "; the zone rows' shifted "
+                  "unities are the plan's, not the cartridge's)");
         check(overCeiling == 0,
               "no FF5 articulation reaches the register ceiling at The Battle's top key 86 (got " +
                   std::to_string(overCeiling) + ")");
@@ -1024,7 +1039,7 @@ int main(int argc, char** argv) {
               "the control: unity key 38 (the FF7 bank's band) DOES exceed the ceiling at key 86, so the "
               "check above can fail (it gives " + std::to_string(static_cast<long long>(ff7Band)) + ")");
         std::printf("  [pitch ceiling] in-band %d/%zu, over-ceiling %d, control register %.0f\n", inBand,
-                    bank->articulations.size(), overCeiling, ff7Band);
+                    checked, overCeiling, ff7Band);
       }
     }
   }

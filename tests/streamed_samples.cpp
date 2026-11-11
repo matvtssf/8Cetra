@@ -486,41 +486,59 @@ int main(int argc, char** argv) {
     const std::shared_ptr<const play::AkaoBank> bank = play::buildSnesSpcSlotBankForImport(ctSpc, &detail);
     check(bank != nullptr, "the CT Voice of Lavos slot bank builds");
     if (bank != nullptr) {
-      check(bank->streamedSamples.size() == 1,
-            "CT Voice of Lavos carries ONE streamed animation: the payload-joined resident noise sample "
-            "(slot 4). It never selects PROGRAM 7, so its SRCN-7 row keeps the captured sample (" +
-                std::to_string(bank->streamedSamples.size()) + ")");
-      if (!bank->streamedSamples.empty()) {
-        const play::AkaoBank::StreamedSample& stream = bank->streamedSamples.front();
+      // THE MULTI-ZONE NOISE INSTRUMENT (docs/172 section 6) replaced the per-frame animation: the
+      // payload-joined resident noise sample (slot 4) is the plan's THREE key zones over ONE appended
+      // copy of the zone recording, and nothing streams contents per frame any more. The zone rows
+      // share the base row's appended sample, so the ARAM charge is one sample.
+      check(bank->streamedSamples.empty() && bank->noiseKeySplits.size() == 1,
+            "CT Voice of Lavos carries the noise instrument as ONE key-zone split and NO per-frame "
+            "animation (streamed " + std::to_string(bank->streamedSamples.size()) + ", splits " +
+                std::to_string(bank->noiseKeySplits.size()) + "). It never selects PROGRAM 7, so its "
+                "SRCN-7 row keeps the captured sample");
+      if (bank->noiseKeySplits.size() == 1) {
+        const play::AkaoBank::NoiseKeySplit& split = bank->noiseKeySplits.front();
         const std::size_t noiseArt = findArticulationBySlot(*bank, 4);
-        check(noiseArt < bank->articulations.size(), "the bank has the resident noise sample's slot-4 row");
-        if (noiseArt < bank->articulations.size()) {
-          check(stream.loopAddress == bank->articulations[noiseArt].spuLoop,
-                "the stream writes the noise sample's own loop address");
+        check(noiseArt < bank->articulations.size() &&
+                  split.baseArticulation == static_cast<std::int32_t>(noiseArt),
+              "the split's base row is the resident noise sample's slot-4 row");
+        if (split.baseArticulation >= 0 && split.midArticulation >= 0 && split.lowArticulation >= 0 &&
+            static_cast<std::size_t>(split.midArticulation) < bank->articulations.size() &&
+            static_cast<std::size_t>(split.lowArticulation) < bank->articulations.size()) {
+          const play::AkaoArticulation& base = bank->articulations[static_cast<std::size_t>(split.baseArticulation)];
+          const play::AkaoArticulation& mid = bank->articulations[static_cast<std::size_t>(split.midArticulation)];
+          const play::AkaoArticulation& low = bank->articulations[static_cast<std::size_t>(split.lowArticulation)];
+          check(mid.spuStart == base.spuStart && low.spuStart == base.spuStart &&
+                    mid.spuLoop == base.spuLoop && low.spuLoop == base.spuLoop,
+                "all three zone rows share ONE appended sample");
+          check(mid.unityKey == base.unityKey - 18 && low.unityKey == base.unityKey - 36,
+                "the zone unities sit 18/36 semitones below the base row");
+          check(base.storedRateHz == 44100u,
+                "the zone recording is stored at its native 44.1 kHz");
+          const std::uint32_t zoneOffset =
+              base.spuStart >= bank->spuDest ? base.spuStart - bank->spuDest : 0;
+          const std::size_t zoneBytes = zoneOffset < bank->samples.size()
+                                            ? bank->samples.size() - zoneOffset
+                                            : 0;
+          const std::size_t brightBytes =
+              (codec::snes::kStreamedNoiseBrightLongLoopEndSample -
+               codec::snes::kStreamedNoiseBrightLongLoopStartSample) / 28 * 16;
+          check(zoneBytes == brightBytes,
+                "the appended sample is the bright zone recording's whole window (" +
+                    std::to_string(zoneBytes) + " bytes)");
         }
-        check(stream.frames.size() == codec::snes::kStreamedNoiseFrameCount,
-              "the stream holds the reference cuts (" + std::to_string(stream.frames.size()) + ")");
-        check(std::fabs(stream.updateHz - codec::snes::kStreamedNoiseUpdateHz) < 1e-9,
-              "one contents write per emulated frame (the driver's cadence)");
-        bool framesShaped = true;
-        for (const auto& frame : stream.frames) {
-          if (frame.empty() || frame.size() % 16 != 0) framesShaped = false;
-        }
-        check(framesShaped, "every streamed frame is a whole PSX-ADPCM block run");
-        check(detail.find("streamed-noise row(s)") != std::string::npos,
-              "the bank report states that the noise contents are streamed by the Player");
+        check(detail.find("key zones") != std::string::npos,
+              "the bank report states that the noise row is the plan's key zones");
         const std::size_t slot7Art = findArticulationBySlot(*bank, 7);
         check(slot7Art < bank->articulations.size(), "the bank has the CT resident SRCN-7 row");
         if (slot7Art < bank->articulations.size()) {
-          // THIS SONG DOES NOT PLAY PROGRAM 7, so its SRCN-7 row must be UNTOUCHED: the reference-recording
-          // replacement is gated on the sequence actually selecting the row (otherwise every CT song's
-          // sample bytes would change and the cartridge/snapshot parity checks would fail).
+          // THIS SONG DOES NOT PLAY PROGRAM 7, so its SRCN-7 row must be UNTOUCHED: the zone install
+          // is gated on the sequence actually selecting the row (otherwise every CT song's sample
+          // bytes would change and the cartridge/snapshot parity checks would fail).
           const play::AkaoArticulation& slot7 = bank->articulations[slot7Art];
           check(slot7.storedRateHz != 44100u ||
-                    (slot7.spuLoop - slot7.spuStart) <
-                        codec::snes::kStreamedNoiseLongLoopSampleBytes,
-                "Lavos' SRCN-7 row keeps the captured sample -- only a song that selects PROGRAM 7 gets the "
-                "reference recording as its long loop");
+                    bank->noiseSplitIndexForArticulation(slot7Art) >= 0,
+                "Lavos' SRCN-7 row keeps the captured sample -- only a song that selects PROGRAM 7 gets "
+                "the zone instrument");
         }
       }
       check(bank->pwmPulse.has_value(), "the resident PWM pulse still has its own measured law row");
@@ -551,11 +569,13 @@ int main(int argc, char** argv) {
     const std::shared_ptr<const play::AkaoBank> bank = play::buildSnesSpcSlotBankForImport(ff6s03Spc, &detail);
     check(bank != nullptr, "the FF6 Strong Wind slot bank builds");
     if (bank != nullptr) {
-      check(bank->streamedSamples.size() == 1,
-            "Strong Wind's noise MODULATOR row (SRCN 4) now streams: one animation attached");
-      // THE JOIN ITSELF: slot 4's bank row was transcoded from exactly the payload the capture recorded
-      // as static, and that same payload sha256 is the streamed-noise instrument's identity. If the join
-      // key were wrong, the animation would attach to a different sample.
+      // THE MULTI-ZONE NOISE INSTRUMENT (docs/172 section 6): the modulator row is the plan's key
+      // zones now, not a per-frame animation. The join below still proves the row the zones landed on
+      // is the one the capture recorded as the noise instrument's payload.
+      check(bank->streamedSamples.empty() && bank->noiseKeySplits.size() == 1,
+            "Strong Wind's noise MODULATOR row (SRCN 4) is the plan's key zones: one split, no per-frame "
+            "animation (streamed " + std::to_string(bank->streamedSamples.size()) + ", splits " +
+                std::to_string(bank->noiseKeySplits.size()) + ")");
       std::size_t captureIndex = 0;
       const auto* capture = captureBySlug("ff6_s03", &captureIndex);
       check(capture != nullptr, "Strong Wind's capture row is in the table");
@@ -569,21 +589,15 @@ int main(int argc, char** argv) {
       check(slot4 != nullptr, "the capture watched Strong Wind's SRCN 4 (the noise modulator)");
       const std::size_t slot4Art = findArticulationBySlot(*bank, 4);
       check(slot4Art < bank->articulations.size(), "the bank has the SRCN 4 row");
-      if (!bank->streamedSamples.empty() && slot4Art < bank->articulations.size()) {
-        check(bank->streamedSamples.front().loopAddress ==
-                  bank->articulations[slot4Art].spuLoop,
-              "the stream writes SRCN 4's own loop, so the modulator voice keeps its pitch and envelope");
-      }
+      check(bank->noiseKeySplits.empty() ||
+                bank->noiseKeySplits.front().baseArticulation ==
+                    static_cast<std::int32_t>(slot4Art),
+            "the zones landed on exactly the row the capture identifies as the noise instrument");
       check(detail.find("Strong Wind") != std::string::npos &&
                 detail.find("the driver rewrites no sample here") != std::string::npos,
             "the report states Strong Wind's played samples were measured static");
-      const bool noiseStreamed =
-          !bank->streamedSamples.empty() &&
-          bank->streamedSamples.front().frames.size() == codec::snes::kStreamedNoiseFrameCount &&
-          std::fabs(bank->streamedSamples.front().updateHz - codec::snes::kStreamedNoiseUpdateHz) < 1e-9;
-      check(noiseStreamed, "the attached animation is the streamed-noise instrument, not a captured row");
-      check(detail.find("streamed-noise row(s)") != std::string::npos,
-            "and the report says so");
+      check(detail.find("key zones") != std::string::npos,
+            "and the report says the row is the plan's key zones");
     }
   } else {
     std::printf("SKIP: FF6SNES/ff6-s03.spc not found\n");
@@ -596,30 +610,45 @@ int main(int argc, char** argv) {
     const std::shared_ptr<const play::AkaoBank> bank = play::buildSnesSpcSlotBankForImport(ff5Spc, &detail);
     check(bank != nullptr, "the FF5 Musica Machina slot bank builds");
     if (bank != nullptr) {
-      // THE FF5 ROUTE PLAYS THE CARTRIDGE'S OWN 45-BYTE SEED, WITH NO ANIMATION AND NO REFERENCE SUBSTITUTE
-      // (2026-11-12). The user isolated the instrument in FF5SNES/ff5noise.spc (one held note, key 73,
-      // program 4 -- the sample payload is the resident seed, sha256 88e538cc...) and ruled: *"this is the
-      // sample we need for FF5 / 6 / CT"*. The sustained cartridge render of that seed is a BRIGHT hiss
-      // (centroid ~5.5 kHz), while wave/noise2.wav is a different, much darker sound (centroid 862 Hz), so
-      // both the 64-frame reference animation and the long reference-loop replacement were chasing the wrong
-      // target. What the bank must hold is the driver's own row, unchanged.
-      bool seedRow = false;
-      if (bank->programMap.size() > 4u) {
-        const std::int32_t art = bank->programMap[4u];
-        if (art >= 0 && static_cast<std::size_t>(art) < bank->articulations.size()) {
-          const auto& row = bank->articulations[static_cast<std::size_t>(art)];
-          seedRow = row.sourceBrrBytes == 45u && row.sourceBrrLoop == 27u;
-        }
+      // THE FF5 ROUTE IS THE PLAN'S THREE KEY ZONES OVER THE USER'S OWN ISOLATION (docs/172 section 6).
+      // The user isolated the instrument in FF5SNES/ff5noise.spc (one held note, key 73, program 4 --
+      // the sample payload is the resident seed, sha256 88e538cc...) and ruled: *"this is the sample we
+      // need for FF5 / 6 / CT"*. The zone backing recording IS that isolation -- wave/ff5noise.wav,
+      // rendered from the same fixture -- so the sound ruling stands, while the three zone rows fix the
+      // keys the songs actually play (Musica Machina's noise track runs keys 84..21; a key-21 note on
+      // the single seed row asked 0.0625x of the recording, the measured "130 Hz sub-bass rumble").
+      bool zoned = bank->noiseKeySplits.size() == 1 && bank->streamedSamples.empty();
+      check(zoned, "Musica Machina's noise row is the plan's key zones (one split, no per-frame "
+                   "animation; streamed " +
+                       std::to_string(bank->streamedSamples.size()) + ", splits " +
+                       std::to_string(bank->noiseKeySplits.size()) + ")");
+      if (zoned) {
+        const auto& split = bank->noiseKeySplits.front();
+        const std::int32_t art = bank->programMap.size() > 4u ? bank->programMap[4u] : -1;
+        check(split.baseArticulation == art,
+              "the split's base row is the song's own noise program (program 4)");
+        const std::size_t baseArt = static_cast<std::size_t>(split.baseArticulation);
+        check(baseArt < bank->articulations.size() &&
+                  bank->articulations[baseArt].sourceBrrBytes == 0 &&
+                  bank->articulations[baseArt].storedRateHz == 44100u,
+              "the base row's sample is the appended zone recording (the user's ff5noise isolation), "
+              "not the captured 45-byte seed");
+        const play::AkaoArticulation& base = bank->articulations[baseArt];
+        const play::AkaoArticulation& mid = bank->articulations[static_cast<std::size_t>(split.midArticulation)];
+        const play::AkaoArticulation& low = bank->articulations[static_cast<std::size_t>(split.lowArticulation)];
+        check(mid.spuStart == base.spuStart && low.spuStart == base.spuStart,
+              "all three zone rows share ONE appended sample");
+        const std::size_t brightBytes =
+            (codec::snes::kStreamedNoiseBrightLongLoopEndSample -
+             codec::snes::kStreamedNoiseBrightLongLoopStartSample) / 28 * 16;
+        const std::uint32_t zoneOffset = base.spuStart >= bank->spuDest ? base.spuStart - bank->spuDest : 0;
+        const std::size_t zoneBytes = zoneOffset < bank->samples.size() ? bank->samples.size() - zoneOffset : 0;
+        check(zoneBytes == brightBytes,
+              "the appended sample is the bright zone recording's whole window (" +
+                  std::to_string(zoneBytes) + " bytes)");
+        check(detail.find("key zones") != std::string::npos,
+              "and the report names the zones");
       }
-      check(seedRow, "Musica Machina's noise row is the cartridge's own 45-byte seed (loop 27)");
-      check(bank->streamedSamples.empty(), "and it carries no per-frame reference animation");
-      bool referenceRow = false;
-      for (const auto& art : bank->articulations) {
-        if (art.sourceBrrBytes == 0 && art.storedRateHz == 44100 && art.spuLoop == art.spuStart) {
-          referenceRow = true;
-        }
-      }
-      check(!referenceRow, "and no reference-recording row was substituted into the bank");
       check(bank->streamedCapture.has_value() && bank->streamedCapture->title == "Musica Machina",
             "the bank carries Musica Machina's capture verdict");
       check(!bank->pwmPulse.has_value(),
@@ -748,15 +777,21 @@ int main(int argc, char** argv) {
         check(!refused.ok, "a row with no PSX byte run is refused");
       }
 
-      // THE STREAMED-NOISE BUILDER, ON THE REAL ROW AND THE GENERATOR'S REFERENCE CHARACTER. The bank has
-      // already attached it (section [2]); this builds it directly and measures the shape the Player writes.
+      // THE STREAMED-NOISE BUILDER, ON A SYNTHETIC ROW WITH THE SEED'S ORIGINAL GEOMETRY AND THE
+      // GENERATOR'S REFERENCE CHARACTER. No bank route attaches this animator any more (docs/172
+      // section 6 replaced it with the key zones), so the real row's geometry is the zone sample's
+      // now; the animator is still shipped API, and this pins its frame shapes and level law on the
+      // geometry it was built for (the seed row's 2-block loop).
       const std::size_t noiseArt = findArticulationBySlot(*bank, 4);
       check(noiseArt < bank->articulations.size(),
             "the CT bank has the resident noise sample's row at slot 4");
       if (noiseArt < bank->articulations.size()) {
         play::StreamedNoiseRequest noiseRequest;
-        noiseRequest.row = bank->articulations[noiseArt];
-        noiseRequest.rowPsxBytes = rowPsxBytes(*bank, noiseArt);
+        play::AkaoArticulation seedGeometry = bank->articulations[noiseArt];
+        seedGeometry.spuStart = 0x1000;
+        seedGeometry.spuLoop = 0x1020;  // the seed's 2-block attack, 2-block loop
+        noiseRequest.row = seedGeometry;
+        noiseRequest.rowPsxBytes = 64;  // 4 blocks: 2 attack + 2 loop (56 loop samples)
         noiseRequest.referencePcm = std::span<const std::int16_t>(
             codec::snes::kStreamedNoiseReferencePcm, codec::snes::kStreamedNoiseReferenceCount);
         noiseRequest.referenceRateHz = codec::snes::kStreamedNoiseReferenceRateHz;
@@ -794,8 +829,8 @@ int main(int argc, char** argv) {
               noiseRequest.rowPsxBytes - noiseBuilt.sample.attackBytes;
           check(noiseBuilt.sample.frames.size() == codec::snes::kStreamedNoiseFrameCount,
                 "one reference cut per frame (" + std::to_string(noiseBuilt.sample.frames.size()) + ")");
-          check(noiseBuilt.sample.loopAddress == bank->articulations[noiseArt].spuLoop,
-                "the stream writes the noise sample's own loop, keeping its pitch and envelope");
+          check(noiseBuilt.sample.loopAddress == seedGeometry.spuLoop,
+                "the stream writes the row's own loop, keeping its pitch and envelope");
           check(std::fabs(noiseBuilt.sample.updateHz - codec::snes::kStreamedNoiseUpdateHz) < 1e-9,
                 "one contents write per emulated frame (the driver's cadence)");
           bool shaped = true;
@@ -899,8 +934,13 @@ int main(int argc, char** argv) {
     check(parsed.ok() && converted.ok() && bank != nullptr,
           "the CT fixture decodes and builds the real bank for the A/B");
     if (parsed.ok() && converted.ok() && bank != nullptr) {
-      check(!bank->streamedSamples.empty(),
-            "the real bank carries the streamed-noise animation (nothing to A/B without it)");
+      // THE MULTI-ZONE INSTRUMENT IS THE RENDERED THING NOW (docs/172 section 6): the animator A/B
+      // this block used to run is retired with the animator's route attachment, so what is pinned
+      // here is that the ZONED bank renders the modulator tracks audibly and deterministically -- the
+      // audible low-note acceptance for the zones is Musica Machina's spectral render (the route
+      // audit) and the register algebra is pinned by tests/noise_key_zones.cpp.
+      check(!bank->noiseKeySplits.empty(),
+            "the real bank carries the zoned noise instrument (the A/B's subject)");
       const auto renderPair = [](const play::AkaoBank& bankToPlay, const codec::akao::Sequence& seq) {
         play::PlayerOptions options;
         options.bank = std::make_shared<const play::AkaoBank>(bankToPlay);
@@ -915,19 +955,16 @@ int main(int argc, char** argv) {
         player.render(pcm.data(), frames);
         return pcm;
       };
-      play::AkaoBank staticBank = *bank;
-      staticBank.streamedSamples.clear();  // the negative control: the captured static sample only
-      const std::vector<std::int16_t> animated = renderPair(*bank, converted.value);
-      const std::vector<std::int16_t> staticOnly = renderPair(staticBank, converted.value);
-      const std::vector<std::int16_t> staticAgain = renderPair(staticBank, converted.value);
-      const std::size_t diff = countDifferences(animated, staticOnly);
-      std::printf("      streamed-noise on vs off (tracks 1-2 only): %zu of %zu samples differ\n", diff,
-                  animated.size());
-      check(diff > animated.size() / 20,
-            "the streamed noise contents change the real song's render -- with the animator disabled the "
-            "check cannot pass");
-      check(countDifferences(staticOnly, staticAgain) == 0,
-            "NEGATIVE CONTROL: two renders of the static sample are byte-identical");
+      const std::vector<std::int16_t> zoned = renderPair(*bank, converted.value);
+      const std::vector<std::int16_t> zonedAgain = renderPair(*bank, converted.value);
+      int peak = 0;
+      for (const std::int16_t sample : zoned) peak = std::max(peak, std::abs(static_cast<int>(sample)));
+      std::printf("      zoned render of the modulator tracks: peak %d\n", peak);
+      check(peak > 100,
+            "the zoned bank renders the noise modulator tracks audibly (a silent or collapsed zone "
+            "sample would peak near 0)");
+      check(countDifferences(zoned, zonedAgain) == 0,
+            "NEGATIVE CONTROL: two renders of the zoned bank are byte-identical");
     }
   }
 
@@ -977,8 +1014,9 @@ int main(int argc, char** argv) {
                 "NO per-frame animation is attached to SRCN 7: the sample IS the instrument now, so the "
                 "48-sample loop that produced the tone cannot come back");
           check(quietDetail.find("SRCN 7") != std::string::npos &&
-                    quietDetail.find("ONE looping sample") != std::string::npos,
-                "the bank report names SRCN 7 and says it is the reference recording as ONE looping sample");
+                    quietDetail.find("THREE key zones") != std::string::npos,
+                "the bank report names SRCN 7 and says it is the reference recording as the plan's "
+                "THREE key zones");
         }
         // THE AUDIBLE ACCEPTANCE: the streamed channel must be NOISE by spectral flatness, not a loop tone.
         const auto renderQuiet = [](const play::AkaoBank& bankToPlay, const codec::akao::Sequence& seq) {

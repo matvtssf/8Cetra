@@ -68,6 +68,18 @@ namespace akseq::play::detail {
 [[nodiscard]] bool sourceDriverMatchesTarget(std::string_view sourceDriverId,
                                              std::string_view targetDriverId) noexcept;
 
+// --- THE FF7 MODEL'S NOTE/TIE/LENGTH LADDER, shared with the noise-zone export bake -------------------
+//
+// The noise-zone export bake (streamed_sample_animation.cpp) splits a zoned noise note whose pitch slide
+// crosses a zone boundary into slurred sub-notes, and those sub-notes must be legal FF7-shaped events:
+// the same note-opcode packing, tie opcodes and delta-time ladder the slur rule above writes. One
+// definition, two consumers.
+[[nodiscard]] std::uint8_t tieOpcodeFor(const codec::akao::Event& note) noexcept;
+[[nodiscard]] std::uint8_t noteOpcodeFor(int key, int lengthIndex) noexcept;
+// Exact decomposition of `ticks` into the model's delta-time ladder (192..3, docs/02), largest first;
+// false when the count cannot be written at all (1, 2 and 5 are the only gaps below 193).
+[[nodiscard]] bool decomposeFf7Lengths(int ticks, std::vector<int>* parts);
+
 // --- the shared rules ---------------------------------------------------------------------------------
 //
 // A SLUR SPAN (0xCC SlurOn .. 0xCD SlurOff) is a legato run: the first note attacks, every later note is

@@ -214,8 +214,9 @@ int main() {
     if (whole != nullptr) {
       std::printf("  whole-cartridge bank: %zu articulation(s), %u bytes\n", whole->articulationCount(),
                   whole->sampleSize);
-      check(whole->articulationCount() == snes::kFf5LibrarySampleCount,
-            "the whole-cartridge bank carries every library row");
+      check(whole->articulationCount() == snes::kFf5LibrarySampleCount + 2 * whole->noiseKeySplits.size(),
+            "the whole-cartridge bank carries every library row plus the noise instrument's zone rows "
+            "(+2 per key split; " + std::to_string(whole->noiseKeySplits.size()) + " split(s))");
       std::size_t songCount = 0;
       std::size_t smallest = 1u << 30;
       std::size_t largest = 0;
@@ -303,8 +304,12 @@ int main() {
       }
       std::printf("  %zu song(s) built; %zu articulation(s), %u bytes each; %zu differ\n", built,
                   first->articulationCount(), first->sampleSize, mismatched);
-      check(first->articulationCount() == snes::kFf6LibrarySampleCount,
-            "an FF6 song's import bank carries every library row");
+      // THE MULTI-ZONE NOISE ROWS (docs/172 section 6): library row 5 (the resident noise seed) is
+      // the plan's zoned instrument -- the base row plus the mid/low zone rows appended behind the
+      // library, sharing ONE appended sample -- so the bank is the library + one split's two rows.
+      check(first->articulationCount() == snes::kFf6LibrarySampleCount + 2,
+            "an FF6 song's import bank carries every library row plus the noise instrument's two zone "
+            "rows");
       check(mismatched == 0, "EVERY FF6 song's import bank is the whole library" +
                                  (firstMismatch.empty() ? std::string()
                                                         : " -- first difference: " + firstMismatch));

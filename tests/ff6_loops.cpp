@@ -111,9 +111,21 @@ int main() {
   std::size_t materialOkRows = 0;
   std::size_t wiringOkRows = 0;
   std::size_t rowsSeen = 0;
+  std::size_t zonedRows = 0;
+  std::size_t zonedLoopedRows = 0;
   for (std::size_t i = 0; i < bank->articulations.size() && i < snes::kFf6LibrarySampleCount; ++i) {
     const AkaoArticulation& a = bank->articulations[i];
     ++rowsSeen;
+    // THE MULTI-ZONE NOISE ROW (docs/172 section 6): the resident-noise seed's row is the plan's
+    // zoned instrument -- its sample is the appended zone recording at 44100 Hz with the loop at
+    // block 0 -- so the exact-loop solve's per-row expectations do not describe it any more. The
+    // install and its sample are pinned by tests/noise_key_zones.cpp; skipping here is the contract,
+    // not a hole.
+    if (bank->noiseSplitIndexForArticulation(i) >= 0) {
+      ++zonedRows;
+      if (snes::kFf6LibrarySamples[i].hasLoop != 0) ++zonedLoopedRows;
+      continue;
+    }
     const std::uint32_t end = RowEnd(a.spuStart);
     const std::uint32_t bytes = end > a.spuStart ? end - a.spuStart : 0;
     const std::size_t storedSamples = (bytes / 16u) * kPsxSamplesPerBlock;
@@ -194,14 +206,19 @@ int main() {
   Check(rowsSeen == snes::kFf6LibrarySampleCount,
         "every library row produced an articulation (" + std::to_string(rowsSeen) + " of " +
             std::to_string(snes::kFf6LibrarySampleCount) + ")");
-  Check(alignedRows == rowsSeen,
+  const std::size_t evaluated = rowsSeen - zonedRows;
+  Check(alignedRows == evaluated,
         "every row's start, loop start and end are whole 16-byte PSX blocks (" +
-            std::to_string(alignedRows) + " of " + std::to_string(rowsSeen) + ")");
-  Check(materialOkRows == rowsSeen,
+            std::to_string(alignedRows) + " of " + std::to_string(evaluated) + "; " +
+            std::to_string(zonedRows) + " zoned noise row(s) skipped)");
+  Check(materialOkRows == evaluated,
         "every row covers its source and keeps its loop start on a whole-copy boundary (" +
-            std::to_string(materialOkRows) + " of " + std::to_string(rowsSeen) + ")");
-  Check(loopedRows == 43, "the library's 43 looped rows are looped here (" + std::to_string(loopedRows) +
-                              "); the figure was 44 while the kick was mistakenly looped");
+            std::to_string(materialOkRows) + " of " + std::to_string(evaluated) + "; " +
+            std::to_string(zonedRows) + " zoned noise row(s) skipped)");
+  Check(loopedRows == 43 - zonedLoopedRows,
+        "the library's 43 looped rows are looped here (" + std::to_string(loopedRows) + ", minus " +
+            std::to_string(zonedLoopedRows) + " zoned noise row(s) the plan re-sampled); the figure was 44 "
+            "while the kick was mistakenly looped");
   Check(oneShotRows == 28, "and its 28 one-shots are one-shots (" + std::to_string(oneShotRows) + ")");
   Check(wiringOkRows == loopedRows,
         "every looped row's stored rate, loop offset and length match the solve (" +

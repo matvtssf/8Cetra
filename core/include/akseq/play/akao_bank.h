@@ -417,6 +417,70 @@ struct AkaoBank {
   std::optional<StreamedSampleCaptureSummary> streamedCapture;
 
   // =============================================================================
+  // THE MULTI-ZONE STREAMED-NOISE INSTRUMENT (docs/172 section 6)
+  // =============================================================================
+  //
+  // THE DEFECT THIS FIXES, MEASURED. The streamed-noise instrument is ONE row carrying ONE unity key
+  // (the seed row's own tuning, ~71), while the songs play it across five octaves: FF5 "Musica Machina"'s
+  // noise track runs keys 84 down to 21. A key 21 semitones-48 below unity asks the register for 0.0625x
+  // the recorded rate, which is the user's "130 Hz sub-bass rumble": every high in the sample drops below
+  // 350 Hz. The register itself is never illegal there, but a PSX/PS2 ceiling is the OPPOSITE end: a note
+  // +24 semitones or more above unity would exceed the 4x-unity pitch register and clamp (or wrap, on an
+  // S-DSP target).
+  //
+  // THE FIX IS A MULTI-SAMPLE INSTRUMENT, the plan's three pitch zones. The base row keeps its own unity
+  // and serves keys 65..127 (its highest song note, key 84, asks +13..+15 st = 2.1..2.4x, under every
+  // ceiling); a MID row with unity 18 below serves keys 45..64; a LOW row with unity 36 below serves keys
+  // 0..44 (key 21 asks 2^(-14/12) = 0.45x instead of 0.06x -- bright hiss instead of rumble). All three
+  // rows share ONE appended sample (the same `spuStart`/`spuLoop`), so the ARAM charge is one sample, the
+  // Player's mid-slide zone switch is a pitch-register write only (no re-trigger, no click), and
+  // `fitBankToSampleBudget` copies the shared bytes once (its "shared samples are one slot" rule).
+  //
+  // WHO READS THIS. The Player picks the zone row per note-on and follows slides across zone boundaries
+  // (player.cpp, `noiseSplitOfTrack_`); the PSX/PS2 export bakes `0xA1 ProgramChange` events that name the
+  // zone rows' programs (the FF7 driver's record table is the same multi-zone mechanism); the IT export
+  // spans one IMPI keyboard table across the three samples. An SNES-target export never sees the zones:
+  // the target's own driver plays the snapshot's bank, so the zone rows are a bank-building-time addition
+  // only and `sourceDirSlot` stays 0xFFFF on them (they cannot be named by the SPC export's DIR mapping).
+  struct NoiseKeySplit {
+    std::int32_t baseArticulation = -1;  // keys 65..127: the row's own unity
+    std::int32_t midArticulation = -1;   // keys 45..64:  unity 18 semitones below the base row
+    std::int32_t lowArticulation = -1;   // keys 0..44:   unity 36 semitones below the base row
+    std::int32_t midProgram = -1;        // the `programMap` slot naming `midArticulation` (-1: none)
+    std::int32_t lowProgram = -1;        // the `programMap` slot naming `lowArticulation` (-1: none)
+  };
+  // ONE ENTRY PER ZONED NOISE ROW. Empty for every bank that has not had `installNoiseKeyZones` run.
+  std::vector<NoiseKeySplit> noiseKeySplits;
+
+  // The index of the NoiseKeySplit whose base, mid or low row IS this articulation, or -1.
+  [[nodiscard]] int noiseSplitIndexForArticulation(std::size_t articulation) const noexcept {
+    for (std::size_t i = 0; i < noiseKeySplits.size(); ++i) {
+      const NoiseKeySplit& split = noiseKeySplits[i];
+      if (static_cast<std::size_t>(split.baseArticulation) == articulation ||
+          static_cast<std::size_t>(split.midArticulation) == articulation ||
+          static_cast<std::size_t>(split.lowArticulation) == articulation) {
+        return static_cast<int>(i);
+      }
+    }
+    return -1;
+  }
+  // THE ZONE A NOTE PLAYS: 2 = low (note <= 44), 1 = mid (45..64), 0 = base (65 and up). The plan's
+  // boundaries; a bank's own unity offset does not move them.
+  [[nodiscard]] static int noiseZoneForNote(const NoiseKeySplit&, int note) noexcept {
+    if (note <= 44) return 2;
+    if (note <= 64) return 1;
+    return 0;
+  }
+  // The articulation a zone selects, or -1 cast to size_t semantics when the row was never appended
+  // (a split whose install was refused); callers compare against `articulations.size()`.
+  [[nodiscard]] std::size_t noiseZoneArticulation(const NoiseKeySplit& split, int zone) const noexcept {
+    const std::int32_t art = zone == 2 ? split.lowArticulation
+                             : zone == 1 ? split.midArticulation
+                                         : split.baseArticulation;
+    return art >= 0 ? static_cast<std::size_t>(art) : articulations.size();
+  }
+
+  // =============================================================================
   // CHRONO TRIGGER'S PERCUSSION KIT (the driver's `$FB`/`$FC` drum mode)
   // =============================================================================
   //

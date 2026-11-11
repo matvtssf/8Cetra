@@ -1271,6 +1271,14 @@ class Player {
   std::shared_ptr<const AkaoBank> bank_;
   bool isOwa_ = false;
   [[nodiscard]] std::size_t resolveProgram(std::int32_t program) const noexcept;
+
+  // THE ZONE ARTICULATION A NOTE-ON (or slur) ON THIS TRACK PLAYS, updating the track's zone state.
+  // A note on a zoned noise row (AkaoBank::noiseKeySplits) plays the zone row its key falls in --
+  // keys 0..44 the low row, 45..64 the mid row, 65 and up the base row -- which keeps the register
+  // inside every target's ceiling and the low keys bright. The rows share their sample bytes, so this
+  // is a unity-key change only. A non-noise articulation (or no bank) clears the state and returns
+  // `artIndex` unchanged.
+  std::size_t resolveNoiseZoneForNote(std::size_t track, std::size_t artIndex, int key) noexcept;
   // True when no track uses `voice` as its own and no track uses it as an overlay layer.
   [[nodiscard]] bool voiceIsFree(std::size_t voice) const noexcept;
   // ---- THE DYNAMIC (LOWEST-PRIORITY) ALLOCATOR, docs/83 §3 ----------------------------------------
@@ -1479,6 +1487,13 @@ class Player {
   // (`currentKeyOfTrack`); the audio path never does, which is why it is a plain vector written on the
   // note-on path and read only from the GUI thread.
   std::vector<std::int32_t> lastNoteKeyOfTrack_;
+  // THE MULTI-ZONE NOISE INSTRUMENT STATE (AkaoBank::noiseKeySplits). The split a track's current
+  // program selects (-1 = none) and the zone shift its note-on baked into `voiceBasePitch_` (0/18/36
+  // semitones: the zone rows share the base row's bytes, so a zone is a unity-key change only).
+  // applyModulation follows a slide across zone boundaries by multiplying in the ratio between the
+  // baked shift and the shifted note's own zone.
+  std::vector<std::int32_t> noiseSplitOfTrack_;
+  std::vector<std::int32_t> noiseZoneShiftOfTrack_;
   std::vector<std::int32_t> gainOfTrack_;  // 0..0x3FFF, from Volume/Expression
   std::vector<std::int32_t> panOfTrack_;   // 0..127, 64 = centre
   double bpm_ = 120.0;

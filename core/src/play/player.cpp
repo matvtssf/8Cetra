@@ -252,6 +252,8 @@ Player::Player(const Sequence& sequence, const PlayerOptions& options) {
   // `noteOnSeconds`. A snapshot of a track that has not played must say so rather than report key 0, which
   // is a real key (C-1) and would read as a defect.
   lastNoteKeyOfTrack_.assign(trackCount, -1);
+  noiseSplitOfTrack_.assign(trackCount, -1);
+  noiseZoneShiftOfTrack_.assign(trackCount, 0);
   voiceBasePitch_.assign(trackCount, 0);
   voiceBaseLeft_.assign(trackCount, 0);
   voiceBaseRight_.assign(trackCount, 0);
@@ -1833,6 +1835,8 @@ void Player::applyRewind() noexcept {
   // longer occupied. The captured note values go with it, because a stale one would be applied to a
   // voice that has not been keyed yet.
   for (Modulation& m : modulation_) m = Modulation{};
+  std::fill(noiseSplitOfTrack_.begin(), noiseSplitOfTrack_.end(), -1);
+  std::fill(noiseZoneShiftOfTrack_.begin(), noiseZoneShiftOfTrack_.end(), 0);
   std::fill(voiceBasePitch_.begin(), voiceBasePitch_.end(), static_cast<std::uint16_t>(0));
   std::fill(voiceBaseLeft_.begin(), voiceBaseLeft_.end(), 0);
   std::fill(voiceBaseRight_.begin(), voiceBaseRight_.end(), 0);
@@ -2240,7 +2244,23 @@ void Player::applyModulation(std::uint64_t frame) noexcept {
       semitones = 12.0 * std::log2((baseReg + offsetUnits) / baseReg) * scale;
       }
     }
-    const double ratio = std::pow(2.0, semitones / 12.0) * slideRatio * tuningRatio;
+    // THE ZONE CROSSING (AkaoBank::noiseKeySplits): a slide moves the effective note, and when it
+    // crosses into another zone the register must switch to that zone row's. The rows share their
+    // bytes, so the switch is purely this pitch-register ratio on top of the baked base; the same
+    // algebra lands the transposed+slid note on the register the desired zone's own unity computes.
+    double zoneRatio = 1.0;
+    if (noiseSplitOfTrack_[t] >= 0 && bank_ != nullptr &&
+        static_cast<std::size_t>(noiseSplitOfTrack_[t]) < bank_->noiseKeySplits.size() &&
+        t < lastNoteKeyOfTrack_.size() && m.pitchSlide != 0.0) {
+      const AkaoBank::NoiseKeySplit& split =
+          bank_->noiseKeySplits[static_cast<std::size_t>(noiseSplitOfTrack_[t])];
+      const int effectiveNote =
+          lastNoteKeyOfTrack_[t] + static_cast<int>(std::lround(m.pitchSlide + m.tuning));
+      zoneRatio = std::pow(2.0, (18 * AkaoBank::noiseZoneForNote(split, effectiveNote) -
+                                 noiseZoneShiftOfTrack_[t]) /
+                                    12.0);
+    }
+    const double ratio = std::pow(2.0, semitones / 12.0) * slideRatio * tuningRatio * zoneRatio;
     // THE REGISTER WRITE, NOT A CLAMP, FOR AN S-DSP SONG. A native SNES song was written for the S-DSP's
     // 14-bit pitch register: the driver computes a wider value and the chip stores 14 bits, so an over-range
     // slide WRAPS on hardware. Clamping at the 16-bit maximum (the PSX model's old behaviour) pinned
@@ -2434,6 +2454,30 @@ std::size_t Player::resolveProgram(std::int32_t program) const noexcept {
   // needs the same answer to name a track row, and two copies of this rule is how a label and its audio
   // come to disagree.
   return bank_->articulationForProgram(program);
+}
+
+std::size_t Player::resolveNoiseZoneForNote(std::size_t track, std::size_t artIndex, int key) noexcept {
+  if (!bank_ || bank_->empty() || bank_->noiseKeySplits.empty()) {
+    if (track < noiseSplitOfTrack_.size()) noiseSplitOfTrack_[track] = -1;
+    return artIndex;
+  }
+  const int splitIndex = bank_->noiseSplitIndexForArticulation(artIndex);
+  if (splitIndex < 0) {
+    if (track < noiseSplitOfTrack_.size()) noiseSplitOfTrack_[track] = -1;
+    return artIndex;
+  }
+  const AkaoBank::NoiseKeySplit& split =
+      bank_->noiseKeySplits[static_cast<std::size_t>(splitIndex)];
+  const int zone = AkaoBank::noiseZoneForNote(split, key);
+  const std::size_t zoneArt = bank_->noiseZoneArticulation(split, zone);
+  if (track < noiseSplitOfTrack_.size()) {
+    noiseSplitOfTrack_[track] = splitIndex;
+    // THE SHIFT THE BAKED BASE CARRIES: the zone row's register is the base row's shifted up by
+    // 18*zone semitones (its unity sits that much lower). applyModulation reads it back when a slide
+    // moves the effective note into another zone.
+    noiseZoneShiftOfTrack_[track] = 18 * zone;
+  }
+  return zoneArt < bank_->articulations.size() ? zoneArt : artIndex;
 }
 
 // ---- THE OVERLAY LAYER (0xF4): allocation, and the balance gain --------------------------------------
@@ -3076,6 +3120,9 @@ void Player::apply(const Cue& cue) noexcept {
       noAttackOfTrack_[cue.track] = (cue.b != 0);
       if (bank_ && !bank_->empty()) {
         programOfTrack_[cue.track] = static_cast<std::uint8_t>(resolveProgram(program));
+        // THE ZONE STATE FOLLOWS THE PROGRAM: the next note re-resolves it from the new program's own
+        // articulation (a stale split would bend the next note's modulation onto the old zone rows).
+        if (cue.track < noiseSplitOfTrack_.size()) noiseSplitOfTrack_[cue.track] = -1;
         const AkaoArticulation& art = bank_->articulations[programOfTrack_[cue.track]];
         // POLYPHONIC TRACKS (FFX): the voice-register writes are SKIPPED while
         // the track holds notes. A program change arrives immediately before
@@ -3251,8 +3298,11 @@ void Player::apply(const Cue& cue) noexcept {
         const std::size_t artIndex = programOfTrack_[cue.track];
         if (bank_ && !bank_->empty()) {
           // The rate is passed because the register is a step per OUTPUT sample - see the note on
-          // AkaoBank::pitchFor. Without it the bank path is 147 cents sharp at 48000 Hz.
-          voice.pitch = bank_->pitchFor(cue.a, artIndex, sampleRate_, pitchRange_ == PitchRange::WrapSnes,
+          // AkaoBank::pitchFor. Without it the bank path is 147 cents sharp at 48000 Hz. The zone
+          // resolution is the SAME call a note-on makes, so the slur lands on exactly the pitch the
+          // note would have had -- on whichever zone row the slurred key falls in.
+          voice.pitch = bank_->pitchFor(cue.a, resolveNoiseZoneForNote(cue.track, artIndex, cue.a),
+                                        sampleRate_, pitchRange_ == PitchRange::WrapSnes,
                                         unboundedPitch_);
         } else {
           voice.pitch = pitchFor(cue.a, instruments[artIndex], sampleRate_);
@@ -3316,6 +3366,9 @@ void Player::apply(const Cue& cue) noexcept {
                             kVolumeUnity);
           pan = rec.pan;
           drumHandled = true;
+          // A drum note is not on the melodic program any more: the zone state a previous melodic
+          // note left behind must not bend this hit's modulation.
+          if (cue.track < noiseSplitOfTrack_.size()) noiseSplitOfTrack_[cue.track] = -1;
           ++drumNotes_;
         }
       }
@@ -3344,6 +3397,13 @@ void Player::apply(const Cue& cue) noexcept {
           // behaviour for every caller that did not ask.
           std::size_t artIndex = noteProgram;
           int noteKey = cue.a;
+          // THE MULTI-ZONE NOISE INSTRUMENT: the note plays the zone row its key falls in
+          // (AkaoBank::noiseKeySplits) -- the plan's fix for low notes rumbling at 0.06x of the
+          // recording and high notes reaching a pitch ceiling. The rows share their bytes, so this is
+          // a unity-key change only; the shift it bakes is what applyModulation reads when a slide
+          // crosses a zone boundary. It runs BEFORE the pitch-range extension below: the zone rows'
+          // registers are already inside the ceiling, so an octave copy is not needed for them.
+          artIndex = resolveNoiseZoneForNote(cue.track, artIndex, noteKey);
           if (pitchRange_ == PitchRange::ExtendSamples) {
             const AkaoArticulation& baseArt = bank_->articulations[artIndex];
             for (int octave = 1; octave <= 2; ++octave) {
@@ -4060,6 +4120,8 @@ bool Player::handoverSoundingStateFrom(Player& donor, std::uint64_t frame) noexc
   std::swap(pedalHeldVoices_, donor.pedalHeldVoices_);
   std::swap(pedalDownOfTrack_, donor.pedalDownOfTrack_);
   std::swap(lastNoteKeyOfTrack_, donor.lastNoteKeyOfTrack_);
+  std::swap(noiseSplitOfTrack_, donor.noiseSplitOfTrack_);
+  std::swap(noiseZoneShiftOfTrack_, donor.noiseZoneShiftOfTrack_);
   return true;
 }
 

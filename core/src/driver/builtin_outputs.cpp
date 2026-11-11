@@ -96,6 +96,19 @@ class Ff7OutputDriver final : public OutputDriver {
       codec::akao::layoutImageLessSequence(laidOut);
       toEncode = &laidOut;
     }
+    // THE NOISE KEY ZONES (docs/172 section 6): a bank whose streamed-noise row carries the plan's
+    // three pitch zones names them with `0xA1` ProgramChanges, because the FF7 driver's 128-record
+    // table IS its multi-zone mechanism -- each zone row is its own record with its own base-pitch
+    // table over the SAME sample bytes. The host-image export path (edit::exportSong) reaches this
+    // encode for its sequence bytes, so the zone events ride along without the shell changing. The
+    // pass is idempotent (a second run emits nothing), so a caller that already baked the zones (the
+    // PSF writer's pre-fit pass) does not double-write.
+    codec::akao::Sequence zoned;
+    if (request.bank != nullptr && !request.bank->noiseKeySplits.empty()) {
+      zoned = play::bakeNoiseKeyZonesIntoSequence(*toEncode, *request.bank,
+                                                  &result.report.diagnostics);
+      toEncode = &zoned;
+    }
     auto encoded = codec::akao::encode(*toEncode);
     if (!encoded.ok()) {
       result.report.diagnostics.emplace_back("FF7 output: encode failed: " + encoded.error.detail);

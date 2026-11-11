@@ -522,11 +522,15 @@ void retailSnapshots() {
   Check(bank != nullptr, "the slot-keyed bank builds from the snapshot: " + bankDetail);
   if (bank != nullptr) {
     // 17 chain samples + the PWM row + the kit's 3 drums (102's table has entries at 0/2/7) + ONE shared
-    // silent row for the kit's hole indices.
-    Check(bank->articulationCount() == 22 && bank->percussionRows == 3,
-          "22 articulations: 17 chain samples + the PWM pulse + 3 drums + 1 silent hole row; got " +
+    // silent row for the kit's hole indices -- plus the multi-zone noise instrument's two zone rows
+    // (docs/172 section 6) when the snapshot's resident-noise slot was zoned (one split here: +2).
+    Check(bank->articulationCount() == 22 + 2 * bank->noiseKeySplits.size() &&
+              bank->percussionRows == 3,
+          "22 articulations + 2 per noise key split: 17 chain samples + the PWM pulse + 3 drums + 1 silent "
+          "hole row; got " +
               std::to_string(bank->articulationCount()) + " with " +
-              std::to_string(bank->percussionRows) + " drum row(s)");
+              std::to_string(bank->percussionRows) + " drum row(s) and " +
+              std::to_string(bank->noiseKeySplits.size()) + " noise split(s)");
     Check(bank->programMap.size() >= 40, "the program map covers SRC slots 0..39");
     // PROGRAM == SLOT is asserted on the DIRECTION OF THE MAP (sourceDirSlot), not on the display name:
     // the name is the user's -- it is "Sample 32" before the naming pass and whatever they type after it.
@@ -637,10 +641,19 @@ void retailSnapshots() {
     // The DIR's interior loops are slots 1,2,3,4,6,7,8 (slot 5 loops AT its start), 32,33,34,35,38, and
     // the resident PWM slot 16 (loop at byte 9) -- 13 of the first 18 rows. The kit's 3 drum rows copy their
     // source samples' loop points (slot 38 loops), so the 22-row bank has 14. Mesen prints the same pairs
-    // from the APU.
-    Check(recordedLoops == 14,
-          "14 of the 22 rows have an interior DIR loop (the chain's 13 plus one drum row whose sample loops); "
-          "got " + std::to_string(recordedLoops));
+    // from the APU. MINUS the zoned noise base rows (docs/172 section 6): the walk above skips them
+    // (their install cleared sourceBrrBytes -- the row's sample is the appended zone recording now, not
+    // the captured BRR the DIR names), so each zoned base row drops one from this count by contract.
+    std::size_t zonedBaseRows = 0;
+    for (std::size_t i = 0; i < bank->articulations.size(); ++i) {
+      const auto& art = bank->articulations[i];
+      if (art.sourceDirSlot != 0xFFFF && bank->noiseSplitIndexForArticulation(i) >= 0) ++zonedBaseRows;
+    }
+    Check(recordedLoops == 14 - static_cast<int>(zonedBaseRows),
+          "14 of the 22 rows have an interior DIR loop (the chain's 13 plus one drum row whose sample loops), "
+          "minus the zoned noise base rows whose captured payload the zone install replaced; got " +
+              std::to_string(recordedLoops) + " with " + std::to_string(zonedBaseRows) +
+              " zoned base row(s)");
     Check(loopMismatches == 0,
           "every recorded DIR loop starts the bank at the same TIME as the snapshot's directory does "
           "(the byte-vs-sample unit bug this pins: slot 32's loop at BRR byte 3573 must start at sample "
@@ -1336,13 +1349,17 @@ void ctRomSlotBankParity() {
         "the ROM bank carries a recorded PROGRAM == SLOT map (not the address-order auto bank's empty map)");
   Check(romBank->programMap == spcBank->programMap,
         "both routes' program maps are identical: the $DC operand addresses the same articulation");
-  // 22 SONG ROWS on the `.spc` side; the ROM side carries the SAME 22 rows FIRST and then the rest of the
+  // 22 SONG ROWS on the `.spc` side, plus the multi-zone noise instrument's two zone rows per split
+  // (docs/172 section 6); the ROM side carries the SAME rows FIRST and then the rest of the
   // cartridge's sample library behind them, which is the user's "the sample list is getting truncated"
   // report: a bank built only from the opened song's slots hides every sample the song does not load.
   const std::size_t songRows = spcBank->articulationCount();
-  Check(romBank->articulationCount() > songRows && songRows == 22,
-        "the snapshot bank has the song's 22 rows and the ROM bank has those PLUS the cartridge library "
-        "(got " + std::to_string(romBank->articulationCount()) + " vs " + std::to_string(songRows) + ")");
+  Check(romBank->articulationCount() > songRows &&
+            songRows == 22 + 2 * spcBank->noiseKeySplits.size(),
+        "the snapshot bank has the song's 22 rows + 2 per noise key split (" +
+            std::to_string(spcBank->noiseKeySplits.size()) + " split(s)) and the ROM bank has those PLUS "
+            "the cartridge library (got " + std::to_string(romBank->articulationCount()) + " vs " +
+            std::to_string(songRows) + ")");
   Check(std::equal(spcBank->samples.begin(), spcBank->samples.end(), romBank->samples.begin()),
         "the two banks' whole SPU-ADPCM payloads are BYTE-IDENTICAL for the song section (" +
             std::to_string(spcBank->samples.size()) + " of " +
@@ -1365,22 +1382,34 @@ void ctRomSlotBankParity() {
     if (romRow.storedRateHz == spcRow.storedRateHz) ++rateMatches;
     if (romRow.sourceDirSlot != 0xFFFF && romRow.spuLoop > romRow.spuStart) ++interiorLoops;
   }
-  Check(rows == 22 && nameMatches == 22,
+  Check(rows == songRows && nameMatches == songRows,
         "every row carries the same name on both routes (Sample <slot>); " + std::to_string(nameMatches) +
-            "/22");
-  Check(rows == 22 && loopMatches == 22,
+            "/" + std::to_string(songRows));
+  Check(rows == songRows && loopMatches == songRows,
         "every row's loop point is the same BRR-byte offset from its start on both routes; " +
-            std::to_string(loopMatches) + "/22");
-  Check(rows == 22 && tuneMatches == 22 && rateMatches == 22,
+            std::to_string(loopMatches) + "/" + std::to_string(songRows));
+  Check(rows == songRows && tuneMatches == songRows && rateMatches == songRows,
         "every row's tuning (unity key + cents) and stored rate are identical; " +
             std::to_string(tuneMatches) + " tune / " + std::to_string(rateMatches) + " rate matches");
-  Check(rows == 22 && slotMatches == 22,
-        "every row names the same S-DSP DIR slot on both routes; " + std::to_string(slotMatches) + "/22");
+  Check(rows == songRows && slotMatches == songRows,
+        "every row names the same S-DSP DIR slot on both routes; " + std::to_string(slotMatches) +
+            "/" + std::to_string(songRows));
   // THE COUNT THE USER'S DEFINITION OF DONE NAMES: 13 recorded interior loops (12 sample rows + the PWM
-  // row's loop at byte 9) -- none chosen by a seam search.
-  Check(interiorLoops == 14,
-        "14 of the 22 rows carry a recorded interior loop (12 sample rows + the PWM row + one drum row "
-        "whose source sample loops); got " + std::to_string(interiorLoops));
+  // row's loop at byte 9) + one drum row whose source sample loops = 14 -- MINUS the zoned noise base
+  // rows (docs/172 section 6): the zone sample's loop is its own window (loop == start), so they leave
+  // this count by contract.
+  std::size_t fZonedBases = 0;
+  for (std::size_t i = 0; i < rows; ++i) {
+    if (romBank->articulations[i].sourceDirSlot != 0xFFFF &&
+        romBank->noiseSplitIndexForArticulation(i) >= 0) {
+      ++fZonedBases;
+    }
+  }
+  Check(interiorLoops == 14 - fZonedBases,
+        "14 of the song rows carry a recorded interior loop (12 sample rows + the PWM row + one drum row "
+        "whose source sample loops), minus the zoned noise base rows; got " +
+            std::to_string(interiorLoops) + " with " + std::to_string(fZonedBases) +
+            " zoned base row(s)");
   // ---- THE WHOLE-CARTRIDGE LIBRARY BEHIND THE SONG'S ROWS (the user's truncated sample list) --------
   {
     const std::size_t extras = romBank->articulationCount() - songRows;

@@ -184,6 +184,12 @@ int main() {
             for (std::size_t k = 0; k < plan->slotCount && k < slotBank->articulationCount(); ++k) {
               const snes::CtRomSlotSample& planRow = planRows[plan->firstSlot + k];
               const akseq::play::AkaoArticulation& art = slotBank->articulations[k];
+              // THE MULTI-ZONE NOISE ROW (docs/172 section 6): the resident-noise slot's row is the
+              // plan's zoned instrument -- its sample is now the appended zone recording, so the
+              // install CLEARS the row's source-image fields (the row no longer carries the captured
+              // BRR, and the transplant names such rows instead of copying bytes). Skipping it here
+              // is the contract, not a hole: the zone install itself is pinned by noise_key_zones.
+              if (slotBank->noiseSplitIndexForArticulation(k) >= 0) continue;
               if (art.sourceBrrOffset == planRow.romOffset - 0x92u &&
                   art.sourceBrrBytes == planRow.brrBytes) {
                 ++matchedRows;

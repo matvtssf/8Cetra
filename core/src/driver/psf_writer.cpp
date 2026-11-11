@@ -106,6 +106,17 @@ base::Result<PsfWriteResult> writePsf(const PsfWriteRequest& request) {
   OutputRequest effective = request.song;
   play::AkaoBank fittedBank;
   std::vector<std::string> fitLines;
+  // THE NOISE KEY ZONES, BEFORE THE BANK FIT (docs/172 section 6): a bank whose streamed-noise row
+  // carries the plan's three pitch zones names them with `0xA1` ProgramChanges -- the FF7-family
+  // record table IS the multi-zone mechanism -- and the ff9 fit's usage walk below must see those
+  // programs as used, or a trim could drop a zone row the baked sequence names. The pass is
+  // idempotent (a second run emits nothing), so the FF7 driver's own hook does not double-write when
+  // both fire. The report lines travel with the fit's ledger.
+  codec::akao::Sequence zonedSequence;
+  if (effective.bank != nullptr && !effective.bank->noiseKeySplits.empty()) {
+    zonedSequence = play::bakeNoiseKeyZonesIntoSequence(*effective.sequence, *effective.bank, &fitLines);
+    effective.sequence = &zonedSequence;
+  }
   if (request.driver->id() == "ff9" && effective.bank != nullptr) {
     const play::AkaoBank& sourceBank = *effective.bank;
     std::size_t budget = play::kFf9UsableSampleBudgetBytes;
