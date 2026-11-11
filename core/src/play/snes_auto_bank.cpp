@@ -2374,9 +2374,28 @@ std::shared_ptr<const AkaoBank> buildSnesRomSlotBankForImport(std::span<const st
     }
     // THE LOOP IS THE SNAPSHOT'S RECORDED ONE, IN THE SAME UNITS THE `.spc` ROUTE USES: `loopOffsetBytes` is
     // a BRR byte offset (9 bytes = 16 samples), and the transcode is handed the decoded-sample index.
-    const bool isLooped = entry.looped != 0;
+    //
+    // THE RESIDENT READING (docs/175 WP-A, 2026-11-11), matching the `.spc` route's own flag: a
+    // RESIDENT slot (0..7) whose recorded loop is its start carries the kit's LOOP-FROM-TOP
+    // convention -- the END block's repeat bit is the hardware truth (the same veto this bank
+    // applies everywhere: no row loops whose END block has LOOP=0; every row with LOOP=1 whose
+    // recorded loop is the start loops from 0). Without this the CT ROM route's resident pads
+    // encode END|MUTE and blip -- the user's Last Dungeon/New Continent/Devil's Lab report on the
+    // Song List previews -- while the `.spc` route (whose own flag flipped first) sustains. The
+    // two routes must agree byte for byte; the parity pins below hold that.
+    bool isLooped = entry.looped != 0;
+    bool residentLoopFromStart = false;
     std::size_t sourceLoop = decoded.pcm.size();
-    if (isLooped) {
+    if (!isLooped && entry.slot < 8u && entry.loopOffsetBytes == snes::kCtRomNoLoop &&
+        entry.brrBytes >= 9u) {
+      const std::uint8_t lastHeader = rom[locatedOffset + entry.brrBytes - 9u];
+      if ((lastHeader & 2u) != 0u) {
+        isLooped = true;
+        residentLoopFromStart = true;
+        sourceLoop = 0;
+      }
+    }
+    if (isLooped && !residentLoopFromStart) {
       if (entry.loopOffsetBytes >= entry.brrBytes) {
         std::snprintf(buf, sizeof buf, "recorded loop offset %u is outside its %u-byte payload",
                       static_cast<unsigned>(entry.loopOffsetBytes), entry.brrBytes);
@@ -2398,7 +2417,7 @@ std::shared_ptr<const AkaoBank> buildSnesRomSlotBankForImport(std::span<const st
     art.spuStart = cursor;
     art.sourceBrrBytes = entry.brrBytes;
     art.sourceBrrOffset = locatedOffset;  // THIS image's offset: the export copies from the opened image
-    art.sourceBrrLoop = isLooped ? entry.loopOffsetBytes : 0;
+    art.sourceBrrLoop = isLooped && !residentLoopFromStart ? entry.loopOffsetBytes : 0;
     art.sourceDirSlot = entry.slot;
     art.spuLoop = isLooped
                       ? cursor + static_cast<std::uint32_t>(transcoded.loopBlock * 16u)

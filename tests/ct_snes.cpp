@@ -1446,6 +1446,68 @@ void ctRomSlotBankParity() {
           "the PWM loop starts at the same offset from the row start on both routes");
   }
 
+  // ---- THE RESIDENT KIT'S ENCODED LOOPS (docs/175 WP-A) ---------------------------------------------
+  // The resident DIR records carry `loop == start` WITH the repeat bit on their END block: the
+  // hardware replays the whole sample from the top. Both routes must therefore ENCODE the resident
+  // rows looped -- their final ADPCM block carries END|REPEAT, not END|MUTE. The failing state
+  // (measured 2026-11-11 before the fix) was 0x01 on every resident row of both routes: the pads
+  // played once and blipped, which is the user's Last Dungeon/New Continent/Devil's Lab report.
+  {
+    std::size_t residents = 0;
+    std::size_t residentsLoopedOnBoth = 0;
+    std::string firstMiss;
+    for (std::size_t i = 0; i < rows; ++i) {
+      const auto& romRow = romBank->articulations[i];
+      const auto& spcRow = spcBank->articulations[i];
+      const bool isResident = romRow.sourceDirSlot != 0xFFFF && romRow.sourceDirSlot < 8 &&
+                              romRow.spuLoop == romRow.spuStart;
+      if (!isResident) continue;
+      ++residents;
+      // THE WALK, the way the hardware reads a sample: from the row's first block until the block
+      // whose flag byte carries the END bit. The next-art-extent shortcut reads the WRONG row when
+      // the following arts sit farther away (slot 4's extent spans 10 KB of other arts).
+      const auto lastFlags = [&](const akseq::play::AkaoBank& bank,
+                                 const akseq::play::AkaoArticulation& art) {
+        const std::uint32_t at = art.spuStart - bank.spuDest;
+        std::uint32_t b = at;
+        std::uint8_t flags = 0;
+        for (std::size_t guard = 0; b + 16 <= bank.samples.size() && guard < 4000; ++guard) {
+          flags = bank.samples[b + 1];
+          if ((flags & 1u) != 0u) break;
+          b += 16;
+        }
+        return flags;
+      };
+      const std::uint8_t romFlags = lastFlags(*romBank, romRow);
+      const std::uint8_t spcFlags = lastFlags(*spcBank, spcRow);
+      if ((romFlags & 2u) != 0u && (spcFlags & 2u) != 0u)
+        ++residentsLoopedOnBoth;
+      else if (firstMiss.empty()) {
+        firstMiss = "slot " + std::to_string(romRow.sourceDirSlot) + " rom 0x" +
+                    std::to_string(romFlags) + " spc 0x" + std::to_string(spcFlags);
+        const auto dumpFlags = [&](const akseq::play::AkaoBank& bank,
+                                   const akseq::play::AkaoArticulation& art) {
+          const std::uint32_t at = art.spuStart - bank.spuDest;
+          std::uint32_t end = bank.spuDest + static_cast<std::uint32_t>(bank.samples.size());
+          for (const auto& other : bank.articulations)
+            if (other.spuStart > art.spuStart && other.spuStart < end) end = other.spuStart;
+          std::string flags;
+          for (std::uint32_t b = at; b + 16 <= end; b += 16)
+            flags += " " + std::to_string(bank.samples[b + 1]);
+          std::printf("      slot %u route %u B; flags:%s\n", art.sourceDirSlot,
+                      static_cast<unsigned>(end - at), flags.c_str());
+        };
+        dumpFlags(*romBank, romRow);
+        dumpFlags(*spcBank, spcRow);
+      }
+    }
+    Check(residents >= 2 && residentsLoopedOnBoth == residents,
+          "every resident kit row is ENCODED looped on both routes (" +
+              std::to_string(residentsLoopedOnBoth) + " of " + std::to_string(residents) +
+              " END|REPEAT" + (firstMiss.empty() ? "" : "; first miss " + firstMiss) +
+              " -- a 0x01 last flag is the user's blip)");
+  }
+
   // ---- THE PLAN AGAINST THE SNAPSHOT'S LIVE DIR -----------------------------------------------------
   // For every plan row: the cartridge payload at `romOffset` must be BYTE-IDENTICAL to the snapshot's
   // payload for that DIR slot, the recorded loop must be the directory's loop (in BRR bytes), and the baked
