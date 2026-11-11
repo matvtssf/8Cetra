@@ -1003,10 +1003,22 @@ int oneNoteMode(const fs::path& in, const fs::path& out, int noteTicks) {
   akao::Event tempoTemplate;
   akao::Event programTemplate;
   akao::Event noteTemplate;
+  akao::Event volumeTemplate;
+  akao::Event panTemplate;
+  akao::Event attackTemplate;
+  akao::Event decaySustainTemplate;
+  akao::Event sustainModeTemplate;
+  akao::Event sustainRateTemplate;
   bool haveEnd = false;
   bool haveTempo = false;
   bool haveProgram = false;
   bool haveNote = false;
+  bool haveVolume = false;
+  bool havePan = false;
+  bool haveAttack = false;
+  bool haveDecaySustain = false;
+  bool haveSustainMode = false;
+  bool haveSustainRate = false;
   for (const auto& tr : decoded.value.tracks) {
     for (const auto& e : tr.events) {
       if (!haveEnd && e.category == akao::Category::End) {
@@ -1016,6 +1028,30 @@ int oneNoteMode(const fs::path& in, const fs::path& out, int noteTicks) {
       if (!haveTempo && e.category == akao::Category::Tempo) {
         tempoTemplate = e;
         haveTempo = true;
+      }
+      if (!haveVolume && e.opcode == 0xA3) {
+        volumeTemplate = e;
+        haveVolume = true;
+      }
+      if (!havePan && e.opcode == 0xAA) {
+        panTemplate = e;
+        havePan = true;
+      }
+      if (!haveAttack && e.opcode == 0xAD) {
+        attackTemplate = e;
+        haveAttack = true;
+      }
+      if (!haveDecaySustain && e.opcode == 0xB0) {
+        decaySustainTemplate = e;
+        haveDecaySustain = true;
+      }
+      if (!haveSustainMode && e.opcode == 0xBB) {
+        sustainModeTemplate = e;
+        haveSustainMode = true;
+      }
+      if (!haveSustainRate && e.opcode == 0xB1) {
+        sustainRateTemplate = e;
+        haveSustainRate = true;
       }
     }
   }
@@ -1057,12 +1093,81 @@ int oneNoteMode(const fs::path& in, const fs::path& out, int noteTicks) {
     program.tick = 0;
     program.offset = 0;
     tr.events.push_back(program);
+    // FULL VOLUME AND CENTRE PAN FROM THE FIRST TICK. The user, after loading the purged document:
+    // "there is an attack on the note happening, it doesn't start at full volume for both left and right,
+    // it starts at the channel volume being 0 and then slowly fading in on the right speaker." The exported
+    // .spc without these kept the BASE snapshot's driver shadow state (volume 0 / hard right) and the driver's
+    // own start fade; explicit 0xA3 Volume 127 and 0xAA Pan 64 at tick 0 make both channels full from the
+    // first tick. The writer maps them back to the driver's $D2/$D4.
+    if (haveVolume) {
+      akao::Event volume = volumeTemplate;
+      volume.tick = 0;
+      volume.offset = 0;
+      volume.raw = {127, 0, 0};
+      volume.operandBytes = 1;
+      tr.events.push_back(volume);
+    }
+    if (havePan) {
+      akao::Event pan = panTemplate;
+      pan.tick = 0;
+      pan.offset = 0;
+      pan.raw = {64, 0, 0};  // centre
+      pan.operandBytes = 1;
+      tr.events.push_back(pan);
+    }
+    // THE FLAT ENVELOPE, WRITTEN EXPLICITLY. The purged model carries no ADSR events, so the FF5 writer
+    // emitted no $EB-$EE commands and the driver used the BASE snapshot's instrument table -- which is where
+    // the slow attack the user hears in an exported .spc comes from. These are the converter's own flat
+    // default values (S-DSP AR 15, DR 7, SL 7, SR 0 = "instant attack, full sustain, no decay", i.e. the
+    // FF7 model fields attack 0, decay 8, sustain 15, sustain mode hold, sustain rate 127).
+    if (haveAttack) {
+      akao::Event attack = attackTemplate;
+      attack.tick = 0;
+      attack.offset = 0;
+      attack.raw = {0, 0, 0};
+      attack.operandBytes = 1;
+      tr.events.push_back(attack);
+    }
+    if (haveDecaySustain) {
+      akao::Event decaySustain = decaySustainTemplate;
+      decaySustain.tick = 0;
+      decaySustain.offset = 0;
+      decaySustain.raw = {8, 15, 0};
+      decaySustain.operandBytes = 2;
+      tr.events.push_back(decaySustain);
+    }
+    if (haveSustainMode) {
+      akao::Event sustainMode = sustainModeTemplate;
+      sustainMode.tick = 0;
+      sustainMode.offset = 0;
+      sustainMode.raw = {1, 0, 0};  // hold
+      sustainMode.operandBytes = 1;
+      tr.events.push_back(sustainMode);
+    }
+    if (haveSustainRate) {
+      akao::Event sustainRate = sustainRateTemplate;
+      sustainRate.tick = 0;
+      sustainRate.offset = 0;
+      sustainRate.raw = {127, 0, 0};
+      sustainRate.operandBytes = 1;
+      tr.events.push_back(sustainRate);
+    }
     akao::Event note = noteTemplate;
     note.tick = 0;
     note.offset = 0;
     note.duration = noteTicks;
     note.deltaTime = noteTicks;
     tr.events.push_back(note);
+    // RE-STATE THE CENTRE PAN AFTER KEY-ON: the driver's instrument selection can apply the sample's own pan
+    // at key-on, which is what makes an exported .spc hard-right even though a $D4 was written earlier.
+    if (havePan) {
+      akao::Event panAfter = panTemplate;
+      panAfter.tick = 1;
+      panAfter.offset = 0;
+      panAfter.raw = {64, 0, 0};
+      panAfter.operandBytes = 1;
+      tr.events.push_back(panAfter);
+    }
     akao::Event end = endTemplate;
     end.tick = noteTicks;
     end.offset = 0;
