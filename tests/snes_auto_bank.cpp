@@ -23,6 +23,7 @@
 //
 // SKIP_RETURN_CODE 3 only when NO fixture is present; a partial set still runs what it can.
 #include "akseq/codec/snes/snes_brr_bank.h"
+#include "akseq/codec/snes/snes_spc.h"
 #include "akseq/play/akao_bank.h"
 
 #include <cstdint>
@@ -235,6 +236,76 @@ int main(int argc, char** argv) {
     const auto autoBank = play::buildSnesAutoBankForImport({}, spc);
     check(autoBank != nullptr && autoBank->articulationCount() == static_cast<std::size_t>(kSamples),
           "the auto bank builds one articulation per snapshot sample");
+  }
+
+  // ===========================================================================
+  // [2b] THE FF6 RESIDENT READING (docs/175 WP-A, 2026-11-11): the FF6 V4 snapshot's resident
+  // slots (0..7) carry `loop == start` with the repeat bit on their END block -- measured today:
+  // the spcplay oracle SUSTAINS 313 Last Dungeon's resident pads while our one-shot encode
+  // blipped them (the sample's 64 samples play once, the ADPCM END|MUTE stops the voice, and the
+  // envelope tail runs out in silence). The FF5 resident flag, turned on for the FF6 family.
+  // ===========================================================================
+  {
+    const auto ff6Bytes = readFile(ff6Dir + "/313 Last Dungeon.spc", &ok);
+    if (ok) {
+      const auto parsed = codec::snes::SpcSnapshot::fromBytes(ff6Bytes);
+      check(parsed.ok(), "the FF6 one-note-sweep fixture parses as a snapshot");
+      if (parsed.ok()) {
+        const auto off = codec::snes::extractSnesBrrBankFromSpc(
+            ff6Bytes, codec::snes::SpcDirectoryScope::AllProgramSlots, 47u,
+            /*residentLoopAtStartLoops=*/false);
+        const auto on = codec::snes::extractSnesBrrBankFromSpc(
+            ff6Bytes, codec::snes::SpcDirectoryScope::AllProgramSlots, 47u,
+            /*residentLoopAtStartLoops=*/true);
+        // AT LEAST ONE RESIDENT SLOT GAINS A LOOP-FROM-0 WITH THE FLAG: the failing state is the
+        // flag changing nothing (the FF6 pads stay one-shot = the blips).
+        std::size_t residentsOn = 0;
+        std::size_t gained = 0;
+        for (std::size_t i = 0; i < on.samples.size() && i < 8; ++i) {
+          if (on.samples[i].hasLoop != 0 && on.samples[i].loopOffset == 0u) ++residentsOn;
+          const bool offLooped = i < off.samples.size() && off.samples[i].hasLoop != 0;
+          if (on.samples[i].hasLoop != 0 && on.samples[i].loopOffset == 0u && !offLooped) ++gained;
+        }
+        check(residentsOn >= 1 && gained >= 1,
+              "with the FF6 resident flag, loop==start resident slots loop from 0 (" +
+                  std::to_string(residentsOn) + " resident loop(s), " + std::to_string(gained) +
+                  " gained over the default reading)");
+      }
+    }
+  }
+
+  // [2c] THE SHIPPED PATH ON THE REAL FIXTURE (docs/175 WP-A): the FF6 snapshot's slot bank must
+  // encode the resident pads LOOPED -- their ADPCM final block carries END|REPEAT, not END|MUTE.
+  // THE FAILING STATE: the resident rows' final block flag == 0x01 (END|MUTE), which is exactly
+  // the user's "tones ... not looping and making blip sounds" on 313 Last Dungeon.
+  {
+    const auto ff6Bytes = readFile(ff6Dir + "/313 Last Dungeon.spc", &ok);
+    if (ok) {
+      const auto bank = play::buildSnesSpcSlotBankForImport(ff6Bytes, nullptr);
+      check(bank != nullptr && !bank->empty(), "the FF6 313 slot bank builds");
+      if (bank != nullptr && !bank->empty()) {
+        std::size_t residentRows = 0;
+        std::size_t residentLooped = 0;
+        for (std::size_t a = 0; a < bank->articulations.size(); ++a) {
+          const auto& art = bank->articulations[a];
+          if (art.sourceDirSlot == 0xFFFF || art.sourceDirSlot > 7) continue;
+          if (art.spuLoop != art.spuStart) continue;  // the loop==start shape
+          ++residentRows;
+          const std::uint32_t at = art.spuStart - bank->spuDest;
+          std::uint32_t end = bank->spuDest + static_cast<std::uint32_t>(bank->samples.size());
+          for (const auto& other : bank->articulations)
+            if (other.spuStart > art.spuStart && other.spuStart < end) end = other.spuStart;
+          std::uint8_t lastFlags = 0;
+          if (end >= art.spuStart && end - art.spuStart >= 32 && at + (end - art.spuStart) <= bank->samples.size())
+            lastFlags = bank->samples[at + (end - art.spuStart) - 16 + 1];
+          if ((lastFlags & 2u) != 0u) ++residentLooped;
+        }
+        check(residentRows >= 2 && residentLooped == residentRows,
+              "the FF6 resident pads' encoded streams carry END|REPEAT (" +
+                  std::to_string(residentLooped) + " of " + std::to_string(residentRows) +
+                  " loop==start resident rows looped -- a 0x01 last flag is the user's blip)");
+      }
+    }
   }
 
   // ===========================================================================

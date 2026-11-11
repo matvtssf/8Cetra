@@ -988,8 +988,13 @@ std::shared_ptr<const AkaoBank> buildSnesAutoBankForImport(std::span<const std::
     // because nothing establishes that its directory page is a complete program set.
     snes::SpcDirectoryScope scope = snes::SpcDirectoryScope::PackedChain;
     std::uint16_t lastProgramSlot = 47u;
-    // FF5'S RESIDENT SLOTS LOOP FROM THEIR OWN START (see the extraction's flag): the flag is FF5's
-    // measured fact, so FF6/CT (and unprobed images) keep the default reading.
+    // FF5'S AND THE V4 FAMILY'S RESIDENT SLOTS LOOP FROM THEIR OWN START (see the extraction's
+    // flag). The flag was FF5's measured fact only when it was written (2026-11-08); the FF6/CT
+    // reading below is now MEASURED TOO (docs/175 WP-A, 2026-11-11): 313 Last Dungeon's resident
+    // pads carry `loop == start` with the repeat bit on their END block, the spcplay oracle
+    // SUSTAINS them, and our one-shot encode blipped them -- the user's "tones ... not looping
+    // and making blip sounds". FF6/CT (the V4 probe) turn it on; an unprobed image keeps the
+    // default reading.
     bool residentLoopAtStartLoops = false;
     if (const auto parsed = snes::SpcSnapshot::fromBytes(spc); parsed.ok()) {
       const snes::Ff6AramProbe v4 = snes::probeFf6SpcAram(parsed.value.aram());
@@ -998,6 +1003,7 @@ std::shared_ptr<const AkaoBank> buildSnesAutoBankForImport(std::span<const std::
           scope = snes::SpcDirectoryScope::AllProgramSlots;
           lastProgramSlot = 47u;  // V4's directory reaches 0..47
         }
+        residentLoopAtStartLoops = true;  // the FF6/CT measured reading (docs/175 WP-A)
       } else if (const auto file = snes::loadSpc(spc); file.ok()) {
         // NOT A V4 IMAGE: the V3 family (FF5/SD2) is the other one the census found losing its music bank, and
         // its driver addresses 42 slots (0..41) -- above that the page holds filler on some rips.
