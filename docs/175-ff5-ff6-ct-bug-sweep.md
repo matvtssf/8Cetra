@@ -1,0 +1,261 @@
+# docs/175 — FF5 / FF6 / CT driver bug sweep: work packages for delegation
+
+2026-11-11. Source: the user's bug report pass (17 symptoms across FF5 / FF6 / CT), grouped into
+measurable work packages. Each WP is self-contained enough for one agent to pick up and run:
+fixtures, symptom, ranked hypotheses, the exact measurement recipe, the likely fix locations, and
+the acceptance bar. Nothing in this document is a fix — every WP starts with an ORACLE MEASUREMENT.
+
+## Ground rules (bind every WP)
+
+1. **The oracle is spcplay first.** `C:/ai_tools/spcplay/spcplay.exe` (SNESAPU) and its MCP wrapper
+   `python C:/ai_tools/spcplay/spc_oracle_mcp.py --port 8799` (tools: `spc_render` with
+   `solo_channels`/`mute_channels`, `spc_info`, `spc_f0`, `spc_f0_compare`). SNESAPU caveat (known
+   disagreement, docs/135 §6): it plays a 2-block loop body as 32 samples where chipsynth plays 31 —
+   loop-PITCH questions carry that caveat, everything else is unambiguous.
+2. **8Cetra renders come from the audit tool or the in-app MCP**, never hand-patched WAVs:
+   `snes_spc_route_audit.exe wav ff5|ff6 <spc> <track> <outdir> <seconds>` (track solo, both routes),
+   `... sustain <spc> <program> <key> <seconds> <out.wav>` (one note), `... dump/inspect/brr` for
+   bank forensics; `scratch/ff5_stream/ab_audio.py` for time-aligned A/B.
+3. **A symptom is not understood until the oracle render and ours are time-aligned and the delta is
+   named** (spectral, timing, or level, with numbers). No "fixed" claims without the A/B.
+4. **Fixtures are read-only.** Never delete or rewrite anything under FF5SNES/, FF6SNES/, CTSNES/.
+   New renders go to scratch/.
+5. **The FF5SNES corpus digest in tests/ff5_bank.cpp is corpus-dependent** — adding snapshots
+   changes it (re-pin with a dated comment naming the additions; done twice already).
+6. Shared tree: check in/out in AGENT_CHECKIN.md; never sweep another agent's staged files.
+
+## Report → WP map (every user report accounted for)
+
+| Report | WP |
+|---|---|
+| FF5 vibrato delay 2x too fast | WP-D |
+| FF5 316 The Prelude echoes too loud | WP-G |
+| FF5 127 Musica: noise "filter with resonance" | WP-F |
+| FF5 127 Musica track 4 M11 octave-down sweep + unstable first sweep | WP-E |
+| FF6 313 Last Dungeon intro blips; M14 ch7 bass breaks M15; wrong sample names | WP-A + WP-B |
+| FF6 301 New Continent intro tones missing/blipping | WP-A |
+| FF6 214 Devil's Lab blips + noise sweeps off | WP-A + WP-F |
+| FF6 206 Spinach Rag missing detuned chorusing | WP-C |
+| FF6 205 Slam Shuffle whiny noise; "Q on a filter"; looped tones = blips | WP-F + WP-A |
+| FF6 202 Coin Song looped tone buzz; FF5 126 Reminiscence same tone | WP-A |
+| FF6 Ending theme / CT 102 Chrono Trigger: loop markers system | WP-H |
+| CT 308 Undersea Palace PWM pitch + editable PWM settings | WP-I |
+| CT 204 People Without Hope memory-state first notes | WP-J |
+| CT 302 Tyran Castle missing tones | WP-A |
+| CT 999 Fall of Zeal pitch bends misaligned | WP-E |
+| CT 999 Ozzie Laugh "clickclick click" | WP-K |
+| CT 999 Ozzie Scream plays the castle theme instead of the SFX | WP-J |
+
+---
+
+## WP-A — FF6/CT "looped tones not looping" (the blips) and the Coin Song buzz
+**Size: large. The highest-value root-cause hunt in this sweep. Reports: 5 songs + 2 single-symptom.**
+
+**Symptom.** Specific sustained tones in FF6 313/301/214/205/302 and CT 302 play as short blips:
+the voice attacks, runs a moment, and cuts — the classic sound of a one-shot sample hitting its
+END flag because nothing looped it. On the oracle (and hardware) these tones sustain. Separately,
+FF6 202 Coin Song's main tone DOES loop but with a buzz (loop point wrong by some bytes); FF5 126
+Reminiscence uses the same sample and shows the same buzz.
+
+**Fixtures.** FF6SNES/`313 Last Dungeon.spc` (intro), `301 New Continent.spc` (intro + mid-song
+synth line), `214 Devil's Lab.spc`, `205 Slam Shuffle.spc`, `202 Coin Song.spc`; CTSNES/
+`302 Tyran Castle.spc`; FF5SNES/`126 Reminiscence.spc`, `202 Coin Song.spc` if present.
+
+**Ranked hypotheses.**
+1. The loop lives in the DRIVER'S per-song loop table, not (only) in the DSP DIR page. Precedent:
+   FF4's driver keeps a per-song (start, loop) record table at ARAM $1F00 (docs/24 §1.3) and our
+   FF4 snapshot bank reads it. The FF6 V4 and CT drivers very likely carry the analogous table,
+   and our FF6/CT slot banks read loop points from the DIR page instead. A DIR entry with
+   loop == start (one-shot looking) but a driver table entry with a real loop = exactly "no loop
+   in ours, loops on hardware". **Measurement:** pick ONE blipping tone in 313: identify its SRCN
+   slot and the moment it sounds; dump the DIR entry (start/loop); scan the snapshot ARAM for a
+   (start, loop) record pair matching that DIR start (the FF4 table shape: u16 start, u16 loop,
+   terminated by 0xFFFF); cross-check the addresses against the driver's table base (the FF6/CT
+   analog of $1F00 — find it from the driver disassembly or by structure). spcplay looping the
+   tone proves the snapshot carries the information somewhere.
+2. The loop solve chose "no loop" for these rows (hasLoop/loopOffset in the FF6 library, or the
+   .spc route's END|REPEAT walk rejecting them). Check `art.spuLoop == art.spuStart` for the
+   failing rows in the built bank (inspect mode / a probe).
+3. The row IS looped but the loop length is so short the voice's envelope dies first (blip-like) —
+   distinguishable by measuring the blip duration vs the loop length.
+
+**Fix locations (hypothesis 1).** The .spc slot bank (`core/src/play/snes_auto_bank.cpp`,
+`buildSnesSpcSlotBankForImport`) and the FF6/CT ROM routes (same file + `akao_bank.cpp`
+`buildFf6BankForImport`): prefer the driver table's loop when it disagrees with DIR (the FF4
+snapshot-bank precedent: "record k reads its own byte"). Keep the cartridge/snapshot parity rule:
+both routes must install the same loops or ct_snes section F fails.
+
+**Acceptance bar.** Every cited tone sustains in our render through at least 3 loop cycles;
+time-aligned A/B vs the oracle within a few cents of envelope; the Coin Song/Reminiscence buzz
+measured gone (seam-step metric under the docs/94 6E click rule); ct_snes and ff6 tests green.
+**Delegation:** one strong agent; needs the driver-table forensics patience. No UI work.
+
+## WP-B — FF6 wrong sample names in track lists
+**Size: small.** Fixture: FF6SNES/313 Last Dungeon.spc. The track list resolves program → row via
+`ff6LibraryRowFor(songIndex, program)` then names via the library table (`buildFf6BankForImport`
+in `akao_bank.cpp`, the "USER'S NAME FOR THIS SAMPLE" join). Suspects: the per-song join returning
+the wrong library position for this song, or WP-A's driver-table loops changing the row identity.
+Measure first: which slots/names the song's directory actually loads (dump) vs what the list
+shows. **Acceptance:** 313's track list names match the library rows the directory loads;
+ff6 tests green.
+
+## WP-C — FF6 per-slot tuning: Spinach Rag's missing chorusing
+**Size: medium.** Fixture: FF6SNES/206 Spinach Rag.spc (+ oracle solo of the chorusing voices).
+**Hypothesis.** The FF6 bank tunes each row from `ff6SampleTuningWord(row)` — ONE word per unique
+sample (the generated table averages across snapshots). But the hardware's `$1A00` tuning table is
+PER SLOT and built at runtime: the same sample loaded into two slots with different tunings gives
+the chorusing, and our per-sample word flattens the difference. The FF5 bank already solved this
+class of bug by appending per-slot copies ("128 The Day Will Come holds sample $6E6D at slot 35
+and slot 38 at different tunings" — see buildFf5BankForImport's per-slot copy block). FF6 never
+got that fix. **Measurement:** dump Spinach Rag's directory + tuning page (the probe in
+ff6_spc_slot_envelopes reads the $1A80/$1A00 pages — reuse it); find the doubled sample with two
+tunings; A/B the beat rate vs the oracle. **Fix:** per-slot tuning copies in
+`buildSnesSpcSlotBankForImport` (the snapshot carries the live per-slot page — ff6_tuning's own
+records prove it: 166 snapshots, every (song, slot) has a word). **Acceptance:** Spinach Rag's
+chorus beats match the oracle's beat period within a few percent; the generated per-sample table
+stays for the ROM route (documented residual).
+
+## WP-D — FF5 vibrato delay remeasure (the user hears 2x too fast)
+**Size: medium, measurement-led.** Fixtures: find 2-3 FF5 songs with clearly delayed vibrato
+(candidates: 126 Reminiscence, 220 fragments, strings-heavy songs — sweep the corpus with the f0
+tool). **Measurement:** for each, oracle-render the vibrato track solo, run `spc_f0` over the
+note, measure the onset delay from key-on to first pitch deviation; render ours with
+`snes_spc_route_audit wav ff5` and measure the same; table the deltas. ALSO measure against the
+driver: FF5's `$B4` (vibrato) delay operand semantics — the current law (docs/58 raw ticks) was
+verified for FF4/FF7; FF5's V3 driver may count the delay in a different unit (frames? 2-tick
+units?). **Fix location:** the FF5 converter's vibrato event (`akao_snes_v3_convert*` — where $B4
+becomes the model's vibrato delay) or the Player's vibrato delay path if the unit is converted
+wrong downstream. **Acceptance:** onset delay matches the oracle within ~10 ms on 3+ songs across
+at least 2 delay values; a generated table or unit law written down in a docs section.
+**Delegation note:** the user explicitly says ONLY the delay portions — do not retune rate/depth.
+
+## WP-E — Pitch-slide laws: FF5 $D5/$D6 (Musica octave bug), CT bends (Fall of Zeal)
+**Size: large. Two-linked.**
+**E1. FF5 $D5 as a pitch envelope (the recorded root cause).** The records already hold it: live
+hardware shows Musica's noise voice PITCH sweeping 304→9757 while our converter imports `case
+0xD5` as PANFADE; ff5spc.asm documents $D5 as "set pitch w/ envelope" (duration → $FAC1, target →
+$0120). Implement $D5 as FF5's pitch envelope in the converter + player pitch path (the FF4 $D6
+pattern is the model). **Measurement:** Musica track 4 measure 11's sweep — oracle f0 trajectory
+(spc_f0) vs ours; the user reports ours lands an OCTAVE low and the FIRST sweep of the song is
+unstable/octave-jumping while later sweeps are stable-but-wrong — that first-sweep instability
+points at slide-armed-before-first-note state (the CT effect's `snesSfxFirstSlideAtKeyOn`
+precedent in player.cpp) AND at the $D6 raw-semitone scaling defect already on record ("46 $D6
+events emitted RAW as semitones while the hardware does −5.02 for a ramp reading +12").
+**E2. CT Fall of Zeal bends.** Same measurement recipe on CTSNES/999 Fall of Zeal.spc (oracle f0
+vs ours); the CT $C8/$C9 slide-target law is in ct_snes section X/M — check the 0xA4 conversion
+rounding against the oracle.
+**Fix locations:** FF5 converter + player slide state (`player.cpp` slide-armed-before-note
+handling), CT writer/decoder slide paths. **Acceptance:** Musica M11 sweep at the oracle's octave
+and stable on the first sweep; Zeal bends' f0 within ~20 cents of the oracle through the ramp;
+regression pins written as tests (a failing pin FIRST per house rules).
+**Delegation:** split E1/E2 if two agents; E1 is FF5-only files, E2 touches CT paths.
+
+## WP-F — Streamed-noise coloration and sweeps (Slam Shuffle whine, Devil's Lab, Musica "filter")
+**Size: medium, continuation of docs/172 + the capture round.** The user hears the zone takes as
+"filtery with a resonance" / "Q on a filter" / Devil's Lab "sweeps sound off". Two halves:
+1. **Sweeps:** the live driver sweeps the noise buffer's pitch ($D5 — WP-E1). Until $D5 lands,
+our noise rows play static where hardware sweeps; after WP-E1 lands, verify the zone rows sweep
+naturally (they are ordinary rows).
+2. **Coloration:** the zone takes are the captured cycles; the live stream drifts 9%/cycle
+(measured). The current takes carry 16/4/1 cycles. Options to measure: (a) more cycles in the base
+take (ARAM: 1 KB per extra cycle — 32 cycles = +16 KB, still small); (b) blend the echo-region
+content the earlier capture masked (the docs/172 open hole: an unmasked whole-ARAM diff over 60 s
+was recorded as never-run — run it now on the one-note fixture: `scratch/mcp` has the Mesen MCP
+logs; the masked diff excluded $D200–$FA00); (c) accept the residual. Measure each option's
+envelope + drift-match against a LONG oracle capture (60 s) before asking the user to listen.
+**Acceptance:** Slam Shuffle noise A/B vs oracle — spectral-envelope delta under ~1 octave of
+tilt and no audible repetition period; Devil's Lab sweeps follow WP-E1's law.
+
+## WP-G — FF5 echo loudness (The Prelude)
+**Size: small-medium.** Fixture: FF6SNES/316 The Prelude.spc (FF5's Prelude) — solo the echo-wet
+voices. The recorded echo law (e8f1c9d): "AKAO SNES drivers write EVOL = EchoVolume operand >> 1 —
+FF4 $D4, FF5 $F5, FF6 $F2; converters halved; export writers inverted". The Prelude's notational
+echoes being LOUD suggests FF5's $F5 operand law differs (the "notational echoes" may also be
+literally repeated notes at lower velocity — check the score first, then the echo return level).
+**Measurement:** oracle vs ours, per-echo-note level table (dB deltas). **Acceptance:** echo level
+within ~1-2 dB of oracle; the $F5 law written down.
+
+## WP-H — Loop-marker system audit + the Markers tab (FF6 Ending, CT 102)
+**Size: large. A FEATURE, the user specified the design.**
+**Requirement (user's words, restated):** the sequencer must parse and SHOW ALL loop points, but
+ignore them for playback by default — play straight through the entire song — with the loop
+control exposed as a Markers-tab setting that simulates the game's own loop management. An audit
+of the whole looping system against the drivers' actual loop opcodes, with anything missing added
+to the Markers tab.
+**Fixtures.** The user's corrected SPC ("3.15 - Ending theme #2 fixed for TSSF" — locate it; if
+absent, ask the user for the path), CTSNES/`102 Chrono Trigger.spc` and `102 Chrono Trigger
+(Looped).spc`, FF6's staff roll if present.
+**Current state.** The sequence model carries `markers` (rendered in the effect rack's page 3),
+loop regions are parsed (`edit::loopRegions`, docs referenced in it_write.cpp), and the player
+unrolls 0xC8/0xC9 counted loops. What's missing per the report: the FF6/CT song-level jump opcodes
+(0xEE Jump / 0xEF conditional / 0xF0 loop-branch / 0xF1 break) are likely being followed as
+playback jumps; the markers list doesn't show them all; there's no playback-policy control.
+**Plan:** (1) audit every loop-affecting opcode in the FF4/FF5/FF6/CT decoders and list which are
+parse-and-ignore vs playback-followed today; (2) markers: emit ALL loop/branch points into
+`seq_->markers` with their opcodes and targets; (3) playback: a PlayerOption ("follow song loops"
+default OFF for imported songs' loop-jump opcodes, ON for the normal end-loop) with the Markers
+tab control writing to it; (4) the song end becomes the last played tick, past the loop point.
+**Acceptance:** 102 Chrono Trigger plays through the loop into the bridge and ending; the Ending
+theme plays through all its (broken-in-the-SPC) loop points; the Markers tab lists every loop
+marker with its opcode; tests pin the marker enumeration on fixtures.
+**Delegation:** needs both core and UI work; the largest UI surface in this sweep.
+
+## WP-I — CT PWM tuning + editable PWM settings (308 Undersea Palace)
+**Size: medium-large (one measurement + one feature).**
+1. **Tune it.** The recorded suspect stands: `appendCtPwmPulseRow` carries unityKey 72 / fine 77
+   from the Undersea Palace trace's "500 Hz at unity" assumption — measure the PWM's actual pitch
+   from the oracle (solo the PWM voice, f0 the steady state, at 2+ keys), fix the fold.
+2. **Make it editable.** The PWM is a SYNTHESISED row (the Player animates duty frames; docs/94
+   §6): expose its driver settings (duty range, LFO rate, update rate — the PwmPulse fields) as an
+   editable section in the most appropriate tab. The PwmPulse struct already carries the law
+   (`AkaoBank::PwmPulse`); the UI section edits a copy the Player uses. If the team puts it in
+   Effects, match that tab's layout conventions. Persist per song document.
+**Acceptance:** Undersea Palace PWM f0 within a few cents of the oracle at two keys; editing the
+duty/LFO settings is audible immediately and survives save/reload.
+**Delegation:** measurement half is small (any agent); the UI half medium.
+
+## WP-J — CT snapshot/game-state inputs: 204's variant first notes + Ozzie Scream's channel suppression
+**Size: medium-large. Two symptoms, one root: we ignore snapshot state the game/players honour.**
+1. **204 People Without Hope** (+ Variants 1/2): the first note(s) differ per a game memory state.
+   Measure with the oracle: render each variant's opening through spcplay and compare against ours
+   note-for-note; identify the choosing mechanism (a driver conditional — 0xEF CPU-jump on a RAM
+   flag the GAME sets; the snapshot's RAM pages carry the flag). Fix: read the flag from the
+   snapshot RAM (like the FF4 tuning page) and pick the branch the hardware picks; ALSO expose it
+   as a Markers-tab / import setting so the user can flip it.
+2. **999 Ozzie Scream:** spcplay plays a sound effect; we play Magus's castle theme. Hypothesis:
+   the SFX snapshot's initial DSP state (channel mutes / the SFX player's channel masks) or its
+   song start suppresses the music channels, and we start the music anyway. Measure: spc_info /
+   register dumps of the first second (which channels key on in the oracle), vs our render.
+   Fix: honour the snapshot's channel suppression at load (the player's per-channel mute init from
+   the snapshot DSP registers), and parse the SFX driver's suppression opcodes.
+**Acceptance:** each variant's first notes match the oracle; Ozzie Scream renders the SFX only;
+settings exposed and persisted.
+**Delegation:** one agent, core-only.
+
+## WP-K — CT 999 Ozzie Laugh "clickclick click"
+**Size: small-medium.** Fixture: CTSNES/999 Ozzie Laugh.spc. Measure first: oracle vs ours;
+spectrogram the clicks (periodic? at the loop period? at the frame rate?). Hypotheses ranked: the
+laugh is a streamed/rewritten payload like the PWM (static in our snapshot → clicks at the
+rewrite cadence), or a loop point landing mid-waveform (buzz-clicks at the loop rate), or noise-
+clock (0xAC bit 7) handling. If the clicks are at the frame rate → streaming (the docs/172
+capture campaign's method applies: per-frame ARAM diff). **Acceptance:** the laugh matches the
+oracle's character; the mechanism written down.
+
+## Suggested execution order and delegation
+
+1. **WP-A** (loops/blips — 6 symptoms, biggest bang), **WP-E1** ($D5/$D6 — unlocks Musica and
+   Devil's Lab sweeps) — start these two first, on two agents.
+2. **WP-C** (Spinach), **WP-D** (vibrato delay), **WP-G** (Prelude echo) — three medium
+   measurement-led packages, parallel-safe (disjoint files, but ALL touch converter/bank files —
+   coordinate via AGENT_CHECKIN.md rows and rebase discipline).
+3. **WP-H** (loop markers feature), **WP-I** (PWM), **WP-J** (snapshot state) — feature-ish, can
+   run any time; WP-H is the largest UI surface.
+4. **WP-B**, **WP-K**, **WP-F**(coloration half) — small follow-ups.
+**Dependencies:** WP-F's sweep half depends on WP-E1 ($D5). WP-B may fold into WP-A. Everything
+else independent.
+
+## Definition of done for the sweep
+
+Every report row above: oracle-vs-ours A/B numbers recorded in the WP's docs section, the root
+cause written down, a failing-pin test added BEFORE the fix, the fix green in ctest, and the
+user's ear as the final gate. No silent approximations; every residual named.
