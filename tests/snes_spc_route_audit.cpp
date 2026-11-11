@@ -963,7 +963,134 @@ int sustainMode(const fs::path& spcPath, int program, int key, int seconds, cons
   return 0;
 }
 
+// `onenote <in.spc> <out.spc> [noteTicks]`: RE-AUTHOR the snapshot as ONE sustained note on channel 3.
+//
+// The user's request (2026-11-10): "connect to the MCP server ... and WIPE all commands / effects / etc except
+// the ONE NOTE that is on channel 3 at the beginning ... one noise sample that plays sustained with no
+// envelope at full volume, no LFOs anywhere". The in-app MCP is a read/playback seam with no document edit
+// tool, and 8Cetra's edit model is surgical byte editing (same-octave pitch, eleven durations) rather than
+// structural authoring -- so the achievable route is a purged DOCUMENT loaded through the one mutating path
+// the seam does have (`akseq_load_song`). This mode builds that document with the app's own FF5 writer:
+//   * keep the noise track's programme change (0xA1) and its first Note event, extended to `noteTicks`;
+//   * keep one Tempo event (the song needs one) at tick 0;
+//   * drop EVERY other event on that track (volume/pan/expression/LFO/pitch slide/loop) and empty the other
+//     seven tracks down to a single End at tick 0;
+//   * re-export a full-size .spc through `exportFf5Spc` on the SAME snapshot, so the driver, bank and sample
+//     bytes are the ones the user's file already carries.
+// The result loaded into 8Cetra is one sustained note with the row's own neutral envelope and no effects.
+int oneNoteMode(const fs::path& in, const fs::path& out, int noteTicks) {
+  namespace snes = akseq::codec::snes;
+  namespace akao = akseq::codec::akao;
+  const auto bytes = readAll(in);
+  auto snapshot = snes::SpcSnapshot::fromBytes(bytes);
+  if (!snapshot.ok()) {
+    std::printf("onenote: not a .spc snapshot (%s)\n", snapshot.error.detail.c_str());
+    return 70;
+  }
+  auto decoded = snes::decodeFf5SpcToFf7(bytes);
+  if (!decoded.ok()) {
+    std::printf("onenote: decode failed (%s)\n", decoded.error.detail.c_str());
+    return 71;
+  }
+  Sequence seq = decoded.value;
+  const std::size_t kKeepTrack = 2;  // channel 3, 0-based
+  if (seq.tracks.size() <= kKeepTrack) {
+    std::printf("onenote: the snapshot has %zu track(s), no channel 3\n", seq.tracks.size());
+    return 72;
+  }
+  // Templates cloned from the decoded document, so the exported encodings are the ones the document uses.
+  akao::Event endTemplate;
+  akao::Event tempoTemplate;
+  akao::Event programTemplate;
+  akao::Event noteTemplate;
+  bool haveEnd = false;
+  bool haveTempo = false;
+  bool haveProgram = false;
+  bool haveNote = false;
+  for (const auto& tr : decoded.value.tracks) {
+    for (const auto& e : tr.events) {
+      if (!haveEnd && e.category == akao::Category::End) {
+        endTemplate = e;
+        haveEnd = true;
+      }
+      if (!haveTempo && e.category == akao::Category::Tempo) {
+        tempoTemplate = e;
+        haveTempo = true;
+      }
+    }
+  }
+  for (const auto& e : decoded.value.tracks[kKeepTrack].events) {
+    if (!haveProgram && e.opcode == 0xA1) {
+      programTemplate = e;
+      haveProgram = true;
+    }
+    if (!haveNote && e.category == akao::Category::Note) {
+      noteTemplate = e;
+      haveNote = true;
+    }
+  }
+  if (!haveEnd || !haveTempo || !haveProgram || !haveNote) {
+    std::printf("onenote: templates missing (end %d tempo %d program %d note %d)\n", haveEnd, haveTempo,
+                haveProgram, haveNote);
+    return 73;
+  }
+  for (std::size_t t = 0; t < seq.tracks.size(); ++t) {
+    akao::Track& tr = seq.tracks[t];
+    tr.events.clear();
+    tr.loops = false;
+    tr.loopPoint = 0;
+    tr.loopEnd = 0;
+    tr.reachedEnd = true;
+    if (t != kKeepTrack) {
+      akao::Event end = endTemplate;
+      end.tick = 0;
+      end.offset = 0;
+      tr.events.push_back(end);
+      tr.endTick = 0;
+      continue;
+    }
+    akao::Event tempo = tempoTemplate;
+    tempo.tick = 0;
+    tempo.offset = 0;
+    tr.events.push_back(tempo);
+    akao::Event program = programTemplate;
+    program.tick = 0;
+    program.offset = 0;
+    tr.events.push_back(program);
+    akao::Event note = noteTemplate;
+    note.tick = 0;
+    note.offset = 0;
+    note.duration = noteTicks;
+    note.deltaTime = noteTicks;
+    tr.events.push_back(note);
+    akao::Event end = endTemplate;
+    end.tick = noteTicks;
+    end.offset = 0;
+    tr.events.push_back(end);
+    tr.endTick = noteTicks;
+  }
+  seq.trackBits = 0xFFu;
+  snes::SpcExportOptions options{};
+  options.title = "ff5noise one note";
+  auto exported = snes::exportFf5Spc(seq, snapshot.value, options);
+  if (!exported.ok()) {
+    std::printf("onenote: the FF5 writer refused the model (%s)\n", exported.error.detail.c_str());
+    return 74;
+  }
+  std::ofstream file(out, std::ios::binary);
+  file.write(reinterpret_cast<const char*>(exported.value.spc.data()),
+             static_cast<std::streamsize>(exported.value.spc.size()));
+  std::printf("onenote: wrote %s (%zu bytes, %d track(s), %d note(s), %d event(s)); note key %d tick 0 "
+              "duration %d, envelope from the row (no envelope events), no effects\n",
+              out.string().c_str(), exported.value.spc.size(), exported.value.tracksWritten,
+              exported.value.notesWritten, exported.value.eventsWritten, noteTemplate.key, noteTicks);
+  return 0;
+}
+
 int main(int argc, char** argv) {
+  if (argc >= 4 && std::string(argv[1]) == "onenote") {
+    return oneNoteMode(argv[2], argv[3], argc >= 5 ? std::atoi(argv[4]) : 384);
+  }
   if (argc >= 3 && std::string(argv[1]) == "bank5") {
     return bank5Mode(argv[2]);
   }
