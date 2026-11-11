@@ -50,6 +50,20 @@ the acceptance bar. Nothing in this document is a fix — every WP starts with a
 
 ## WP-A — FF6/CT "looped tones not looping" (the blips) and the Coin Song buzz
 **Size: large. The highest-value root-cause hunt in this sweep. Reports: 5 songs + 2 single-symptom.**
+**STATUS: PARTIALLY FIXED (cd96a2f8, 2026-11-11).** The root cause turned out to be NEITHER the
+driver loop table NOR the DIR loop points: the resident-kit DIR records carry `loop == start`
+WITH the repeat bit on their END block (the hardware replays the whole sample from the top), and
+the snapshot extractor classified every loop==start record as unlooped because the FF6/CT caller
+did not set `residentLoopAtStartLoops` (the FF5-only flag from 2026-11-08). The rows encoded
+END|MUTE: the sample played once, the voice stopped, the envelope tail ran out -- the blip.
+Measured: 313's tracks 0-5 (the melodic pads) rendered ~500x too quiet; the sustain probe
+reproduced the blip on ONE held note; after the one-line flag fix, track 0 renders
+526->600->192 with re-attacks every measure and the full mix carries the oracle's structure.
+STILL OPEN under this WP: the same resident-loop reading for the CT ROM route
+(`buildSnesRomSlotBankForImport`, whose `entry.looped` still says 0 for residents -- CT ROM-route
+previews still blip; the .spc route the user audits is fixed) and the Coin Song/Reminiscence
+loop-buzz (a different, interior-loop alignment defect). The new probes (`wav ff6|ct`,
+track forensics via `track 0x40+n`, ff6/ct sustain mode) live in snes_spc_route_audit.cpp.
 
 **Symptom.** Specific sustained tones in FF6 313/301/214/205/302 and CT 302 play as short blips:
 the voice attacks, runs a moment, and cuts — the classic sound of a one-shot sample hitting its
