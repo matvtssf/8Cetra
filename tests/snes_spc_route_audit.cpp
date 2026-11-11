@@ -23,6 +23,7 @@
 #include "akseq/codec/snes/ff6_spc_encode.h"
 #include "akseq/codec/snes/ninspc_spc.h"
 #include "akseq/codec/snes/snes_spc.h"
+#include "akseq/codec/snes/snes_export_base.h"
 #include "akseq/codec/snes/suzuki_spc.h"
 #include "akseq/driver/registry.h"
 #include "akseq/play/akao_bank.h"
@@ -1192,7 +1193,42 @@ int oneNoteMode(const fs::path& in, const fs::path& out, int noteTicks) {
   return 0;
 }
 
+// `rebase <in.spc> <out.spc>`: decode a snapshot to the model and RE-EXPORT it on 8Cetra's own supplied FF5
+// reference base instead of the base it was built on. Tests whether the one-note file's start-of-song fade-in
+// comes from the BASE snapshot it was written onto (the user's file) rather than from the stream itself.
+int rebaseMode(const fs::path& in, const fs::path& out) {
+  namespace snes = akseq::codec::snes;
+  const auto bytes = readAll(in);
+  auto decoded = snes::decodeFf5SpcToFf7(bytes);
+  if (!decoded.ok()) {
+    std::printf("rebase: decode failed (%s)\n", decoded.error.detail.c_str());
+    return 71;
+  }
+  const auto base = snes::suppliedSnesExportBase("ff5");
+  if (base.empty()) {
+    std::printf("rebase: no supplied FF5 base\n");
+    return 72;
+  }
+  snes::SpcExportOptions options{};
+  options.title = "ff5noise one note";
+  auto exported = snes::exportSnesSpc("ff5", decoded.value, base, options);
+  if (!exported.ok()) {
+    std::printf("rebase: the FF5 writer refused (%s)\n", exported.error.detail.c_str());
+    return 73;
+  }
+  std::ofstream file(out, std::ios::binary);
+  file.write(reinterpret_cast<const char*>(exported.value.spc.data()),
+             static_cast<std::streamsize>(exported.value.spc.size()));
+  std::printf("rebase: wrote %s (%zu bytes, %d track(s), %d note(s)) on the supplied base\n",
+              out.string().c_str(), exported.value.spc.size(), exported.value.tracksWritten,
+              exported.value.notesWritten);
+  return 0;
+}
+
 int main(int argc, char** argv) {
+  if (argc >= 4 && std::string(argv[1]) == "rebase") {
+    return rebaseMode(argv[2], argv[3]);
+  }
   if (argc >= 4 && std::string(argv[1]) == "onenote") {
     return oneNoteMode(argv[2], argv[3], argc >= 5 ? std::atoi(argv[4]) : 384);
   }

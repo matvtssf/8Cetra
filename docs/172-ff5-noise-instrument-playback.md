@@ -232,3 +232,51 @@ side; it is not used by the FF5/SD2 playback route any more.
      select program 4 lacked the streamed noise animation that `.spc` imports had. Both ROM bank builders now
      attach the streamed noise animation to that row.
 
+
+---
+
+## 10. Exported FF5 `.spc` files fade in for ~8 s, and the file's "centre" pan is the driver's hard right (2026-11-10)
+
+Both are properties of the **start state the export writes**, not of the note data, and both were measured
+through the SPCPlay MCP (`spc_oracle_mcp.py` on port 8799, `spc_render`; every figure below is from a fresh
+render, never a stale WAV).
+
+**10.1 The fade is the driver's start-song routine.** With the note as the first event, the rendered envelope
+climbs `79, 348, 654, 964, 1257, 1568, 1878, 2187, 2294 ...` (1 s windows) and only reaches its plateau after
+~8 s. Properties: audio-time (identical at tempo operands `$50` and `$A0`), global (a note entered later starts
+at the ramp's then-current level; a rest between two notes shows the second note resuming the ramp, not
+attacking from 0), and it scales with `$F8` (master: `$FE`→2293, `$80`→1109, `$40`→517) and `$D2` (expression).
+It is NOT the ADSR (`$EB/$EC/$ED/$EE`, `$EF` all render bit-identically to no command), NOT echo
+(`$F5/$F6/$F7`, `$E2` likewise), NOT the tempo, and NOT re-baseable away: re-exporting the same model on
+`suppliedSnesExportBase("ff5")` ramps identically. Decisive test: a real in-game capture (`127 Musica
+Machina.spc`, which plays at full volume because it resumes mid-song) fades in too when **only its SPC program
+counter is moved to the start entry `$0DA8`**. So the fade belongs to the start path, not to the file's
+contents. Ruled out as causes by direct patch: the two init calls at `$0DAC`/`$0DC7`/`$0E34`, the init
+zero-block's value (`MOV A,#0` at `$0DD2`), `$B8=$FF`, the saved state (zeropage, `$FA00` page, DSP block and
+echo buffer are byte-identical to a real capture) and the DSP block itself (the driver rewrites DSP registers
+every tick from its own state). **The command-receiver path is the untested hypothesis** for why real songs do
+not fade: in-game a song is started by a play command from the SNES side, a path a bare exported `.spc`
+bypasses. `scratch/ff5/trace/spc700run.py` cannot yet trace it: it halts on these snapshots because `$FFFE` is
+`$FFFF`, and it does not reproduce the main-CPU handshake (note_ons 0, timers disabled on every variant tried).
+
+**10.2 The pan law mismatch makes the fade right-only.** Sweeping `$D4` through the MCP: `0x80`/`0x7F` = hard
+right, `0x40` mostly right, `0x30`/`0x20` right of centre, `0x10` balanced (`L 253 / R 263`), `0x00` left. So the
+driver's centre is about **`$D4 0x0F`**, while the writer emits `$D4 = FF7 pan << 1` (`0x80` for centre); the
+exported "centre" is therefore the driver's right extreme, which is why the start fade is heard only in the
+right speaker. 8Cetra's own decoder halves the operand, so `0x80` is centre in the app — which is why the app's
+playback is flat and centred while a cartridge player fades in on the right.
+
+**10.3 Workaround used, and what it costs.** Prepending three tie bytes (`$B4`) before the note makes the
+driver sound the voice outside the start ramp: measured onset `1,670 -> 2,296` in 0.1 s and a flat 2,293 RMS
+for 19 s, both channels balanced with `$D4 0x0F`. Cost: three ties are 570 ticks — about four bars — and
+8Cetra's decoder reads those same ties as **Rests**, so in the app the KON lands on the note at tick 576.
+Deliverables: `scratch/ff5_stream/for_user/ff5noise_ONE_NOTE_no_fade.spc` (SPC side) and
+`scratch/ff5_stream/for_user/ff5noise_ONE_NOTE_full_volume.spc` (app side: flat and centred from 0 s in 8Cetra,
+fades in a cartridge player).
+
+**10.4 What a proper fix needs.** Not note data: the export's start state. Either (a) locate the fade length /
+target in the driver's start path and emit the state that skips it (the `$C1`/`$C2` start flags the writer
+already forces are the neighbouring mechanism), or (b) make the app's decoder's pan mapping match the driver's
+law, and emit the driver-centre pan so an exported file is centred in both. The trace tool is the instrument for
+(a) once its snapshot blocker is solved; the probe `tests/snes_spc_route_audit.cpp` (`onenote`, `rebase`) is the
+instrument for (b).
