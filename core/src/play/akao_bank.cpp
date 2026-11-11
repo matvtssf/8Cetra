@@ -3214,11 +3214,7 @@ const std::array<std::uint8_t, 8> ff5DefaultEnvelope =
     const std::span<const std::uint8_t> payload = rom.subspan(art.sourceBrrOffset, art.sourceBrrBytes);
     if (!isStreamedNoisePayload(payload)) continue;
     std::string zoneDetail;
-    (void)installNoiseKeyZones(bank, row, codec::snes::kStreamedNoiseBrightReferencePcm,
-                               codec::snes::kStreamedNoiseBrightReferenceCount,
-                               codec::snes::kStreamedNoiseBrightLongLoopStartSample,
-                               codec::snes::kStreamedNoiseBrightLongLoopEndSample,
-                               bankRowDecodedRms(bank, row), &zoneDetail);
+    (void)installFf5NoiseKeyZones(bank, row, &zoneDetail);
   }
   return std::make_shared<const AkaoBank>(std::move(bank));
 }
@@ -3806,11 +3802,7 @@ std::shared_ptr<const AkaoBank> buildFf6BankForImport(std::span<const std::uint8
     const std::span<const std::uint8_t> payload = rom.subspan(art.sourceBrrOffset, art.sourceBrrBytes);
     if (!isStreamedNoisePayload(payload)) continue;
     std::string zoneDetail;
-    (void)installNoiseKeyZones(bank, row, codec::snes::kStreamedNoiseBrightReferencePcm,
-                               codec::snes::kStreamedNoiseBrightReferenceCount,
-                               codec::snes::kStreamedNoiseBrightLongLoopStartSample,
-                               codec::snes::kStreamedNoiseBrightLongLoopEndSample,
-                               bankRowDecodedRms(bank, row), &zoneDetail);
+    (void)installFf5NoiseKeyZones(bank, row, &zoneDetail);
   }
   return std::make_shared<const AkaoBank>(std::move(bank));
 }

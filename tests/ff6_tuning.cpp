@@ -234,6 +234,11 @@ int main() {
     std::size_t rowsWithGameFineTune = 0;
     for (std::size_t row = 0; row < kFf6LibrarySampleCount; ++row) {
       if (row >= bank->articulations.size()) break;
+      // THE MULTI-ZONE NOISE ROW (docs/172 section 6): the resident-noise seed's row is the pitch-
+      // sampled zone instrument now -- its unity is the zone law's (V + renderKey - 71, pinned by
+      // tests/noise_key_zones.cpp), not the cartridge's tuning word through the fold. Skipped here
+      // the same way the recorded-rate and register walks skip it.
+      if (bank->noiseSplitIndexForArticulation(row) >= 0) continue;
       int unity = 0;
       int fine = 0;
       LawFromWord(ff6SampleTuningWord(row), unity, fine);
@@ -267,8 +272,14 @@ int main() {
       ++rowsChecked;
       if (fine != 0) ++rowsWithGameFineTune;
     }
-    Check(rowsChecked == kFf6LibrarySampleCount,
-          "every library row was checked (" + std::to_string(rowsChecked) + ")");
+    std::size_t zonedRows = 0;
+    for (std::size_t row = 0; row < kFf6LibrarySampleCount && row < bank->articulations.size(); ++row) {
+      if (bank->noiseSplitIndexForArticulation(row) >= 0) ++zonedRows;
+    }
+    Check(rowsChecked == kFf6LibrarySampleCount - zonedRows,
+          "every library row was checked (" + std::to_string(rowsChecked) + " of " +
+              std::to_string(kFf6LibrarySampleCount - zonedRows) + " evaluated; " +
+              std::to_string(zonedRows) + " zoned noise row(s) skipped)");
     Check(rowsWithGameFineTune > 0,
           "the game's own fine tune is non-zero on some rows (" + std::to_string(rowsWithGameFineTune) +
               "), so the fine-tune half of the check has content");
@@ -377,6 +388,11 @@ int main() {
     Check(atMeasured >= 20,
           "the measured offset has real content (" + std::to_string(atMeasured) + " groups)");
     for (std::size_t row = 0; row < kFf6LibrarySampleCount && row < bank->articulations.size(); ++row) {
+      // THE MULTI-ZONE NOISE ROW (docs/172 section 6): the resident-noise seed's row is the pitch-
+      // sampled zone instrument now -- its unity is the zone law's (V + renderKey - 71), not the
+      // cartridge's tuning word, and its sample is the appended take. Its pitch behaviour is pinned
+      // by tests/noise_key_zones.cpp; the cartridge-tuning law below does not describe it.
+      if (bank->noiseSplitIndexForArticulation(row) >= 0) continue;
       const double t1 = static_cast<double>(ff6SampleTuningWord(row) & 0xFFu);
       const double t2 = static_cast<double>((ff6SampleTuningWord(row) >> 8) & 0xFFu);
       double m = t1 <= 0x7F ? 1.0 + t1 / 256.0 : t1 / 256.0;
@@ -413,6 +429,7 @@ int main() {
     std::size_t registerChecks = 0;
     double worstCents = 0.0;
     for (std::size_t row = 0; row < kFf6LibrarySampleCount && row < bank->articulations.size(); ++row) {
+      if (bank->noiseSplitIndexForArticulation(row) >= 0) continue;  // the zone law's row; see above
       const double t1 = static_cast<double>(ff6SampleTuningWord(row) & 0xFFu);
       const double t2 = static_cast<double>((ff6SampleTuningWord(row) >> 8) & 0xFFu);
       double m = t1 <= 0x7F ? 1.0 + t1 / 256.0 : t1 / 256.0;

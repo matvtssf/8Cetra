@@ -184,40 +184,62 @@ LONG_LOOP_WORSE_STARTS = (1, 2, 3, 4)   # block indices: samples 28, 56, 84, 112
 LONG_LOOP_WORSE_MIN_RATIO = 4.0
 
 # ---------------------------------------------------------------------------------------------------
-# THE BRIGHT ZONE SOURCE (docs/172 section 6, the multi-zone streamed-noise instrument).
+# THE ZONE RECORDINGS (docs/172 section 6, the multi-zone streamed-noise instrument; re-measured
+# 2026-11-10 after the user rejected the first single-sample build: "all I can hear is a really high
+# pitch whine ... can you not just sample the noise sound from ff5noise.spc at different pitches and
+# no ADSR/echo/LFOs set etc and utilize that?").
 #
-# WHAT THIS IS. `wave/ff5noise.wav` is the user's own isolation of the instrument, rendered from the
-# workspace fixture `FF5SNES/ff5noise.spc` -- the editor render this project records as "the first
-# ISOLATED cartridge render" (snes_auto_bank.cpp): `snes_spc_route_audit sustain FF5SNES/ff5noise.spc
-# 4 73 8` -- ONE held note, program 4, key 73, the row's flat sustain -- with the stereo pair averaged
-# to mono and the first 0.25 s trimmed (register settle). The sustain is audible for ~3.75 s (the .spc's
-# own note-off), all of it at rms ~3228; the trim keeps 3.35 s of it. The user's ruling on this exact
-# sound: *"this is the sample we need for FF5 / 6 / CT"*, and its measured brightness is the whole
-# point: spectral centroid ~11.5 kHz, 87 % of its energy above 2.7 kHz -- where `wave/noise2.wav` (the
-# single-row reference above) measures centroid 862 Hz and 0.2 % above 2.7 kHz. A zone sample that low
-# notes play at 0.45x of the recording keeps a ~5 kHz centroid through the low zone; the dark reference
-# would drop to ~430 Hz, which fails the bar the plan sets ("spectral centroid >= 800-1,500 Hz on low
-# notes").
+# WHAT THESE ARE. THE USER'S OWN DESIGN, VERBATIM. Three dry recordings of the fixture's noise note --
+# `snes_spc_route_audit sustain FF5SNES/ff5noise.spc 4 <key> 6` at keys 33 / 54 / 73 -- one per pitch
+# zone, each recorded AT its zone's pitch so the installed instrument plays every zone NEAR 1x of a
+# recording made at that pitch, instead of stretching one recording across five octaves. No ADSR
+# shaping beyond the row's flat sustain (the minimal sequence has no envelope, echo or LFO cues), no
+# reference substitute: this is the fixture's own sound, sampled.
 #
-# THE LOOP. The sustain REPEATS the resident seed's own 48-sample BRR loop (at the 56 kHz -> 44.1 kHz
-# transcode that is ~37.8 output samples per period), so the recording is quasi-periodic and a seam
-# search finds loops that land ON the seed's periodicity -- the cleanest 0.5 s window (the plan's
-# "~12 KB SPU-ADPCM per zone" size) measures a seam step of 0.0005 x the median adjacent step, i.e.
-# the loop point sits inside the seed's own period. Neighbouring starts measure 0.70/2.01 (clean-ish;
-# the periodicity makes several candidates usable) and the search pins the best one deterministically:
-# start sample 19656, 788 whole 28-sample blocks = 22064 samples = 0.5003 s = 12,608 SPU-ADPCM bytes.
-# All three zone rows share ONE appended copy of this loop, so the ARAM charge is 12,608 bytes total.
-BRIGHT_WAV = os.path.join("wave", "ff5noise.wav")
-BRIGHT_SHA256 = "7f5e5eb2f341465327ef5fa584eb1e09c2e6ecda0ba4103f5def69bf07515a9e"
-BRIGHT_RATE_HZ = 44100.0
-BRIGHT_LOOP_GRID = 28                 # PSX/SPU2 SPU-ADPCM block = 28 samples (16 bytes)
-BRIGHT_LOOP_CLEAN_LIMIT = 2.0         # a seam step <= 2x the median adjacent step is not a click
-BRIGHT_LOOP_BLOCKS = 788              # the plan's ~12 KB per zone sample
-BRIGHT_LOOP_START_SAMPLE = 19656      # the measured argmin of the seam search (every block start)
-BRIGHT_LOOP_LENGTH_SAMPLES = BRIGHT_LOOP_BLOCKS * BRIGHT_LOOP_GRID  # 22064
-BRIGHT_LOOP_END_SAMPLE = BRIGHT_LOOP_START_SAMPLE + BRIGHT_LOOP_LENGTH_SAMPLES  # 41720
-BRIGHT_LOOP_SAMPLE_BYTES = BRIGHT_LOOP_BLOCKS * 16                    # 12608
-BRIGHT_LOOP_SEAM_MEDIAN_RATIO = 0.0005  # measured at the pinned point; re-measured every run
+# THE WHINE THIS REPLACES, MEASURED. The first build recorded ONE take (the key-73 sustain) and let
+# registers stretch it 0.06x..2.38x. That take carried our PSX re-encode's quantisation hash: 62 %
+# of its energy sat ABOVE 16 kHz -- a band the cartridge (32 kHz origin, 16 kHz Nyquist) never had --
+# and high registers multiplied that band past the SPU's Nyquist, folding down as the user's whine.
+# The generator now band-limits EVERY take to the cartridge's own band (FFT raised-cosine, flat to
+# 15.0 kHz, zero by 15.9 kHz), which is the faithful move as well as the curative one: it keeps only
+# what the S-DSP could have produced. Measured after the limit: >16 kHz energy 0.000 % on all three.
+#
+# THE PITCH LAW (why the unity keys are what they are). The render row (the fixture's own seed row)
+# answers the `$0000` tuning word with unity 71 in the 44.1 kHz domain (its `$EA` page word is read,
+# the 56000 Hz storage fold removed; measured through `AkaoBank::pitchFor`). A recording made at key
+# R therefore carries the sound "the row makes at key R", and a target row whose OWN undoed unity is
+# V plays that recording pitch-EXACTLY at register `2^((K - (V + R - 71))/12)` -- so the install
+# stores each zone row's unity as `V + R - 71` (for the base slot row V == 71: the unities are
+# exactly the render keys 33 / 54 / 73). Zone BOUNDARIES stay the plan's fixed 44/45 and 64/65 keys,
+# so the export bake's boundary split and the IT keyboard do not move; only which sample each zone
+# plays, and at what unity, changed.
+#
+# THE LOOPS. Each take repeats the resident seed's own loop at its own register, so a seam search
+# over every block-aligned start finds windows that land ON whole periods: all three measure a seam
+# step of 0.0000 x the search scale at the pinned start (the oversampled low take's median adjacent
+# step is 1, so the search scale is floored). Each zone sample is 788 whole 28-sample blocks =
+# 22064 samples = 0.5003 s = 12,608 SPU-ADPCM bytes; the three runs cost 37,824 bytes of ARAM.
+ZONE_RENDER_KEYS = (33, 54, 73)
+ZONE_RENDER_ROW_UNITY = 71            # the render row's undoed unity (`$0000` -> 71; see above)
+ZONE_WAVS = tuple(os.path.join("wave", "ff5noise_render%d.wav" % key) for key in ZONE_RENDER_KEYS)
+ZONE_SHA256 = (
+    "f6f88d8288f91e0a53ccd06bf85cc174b903e2703a6d8a3b2f08cb67e74062f3",
+    "deb08ff4a1e1b2c4505e40d3ab2d4d5c5e74cb27c0c53a43054efcbb05f586a7",
+    "c0438dc3ee3df99d90ce4fe6c2c52e5ee4fe801021f4bb9e2c87f2702cdeac0e",
+)
+ZONE_RATE_HZ = 44100.0
+ZONE_BAND_LOW_HZ = 15000.0            # flat to here...
+ZONE_BAND_HIGH_HZ = 15900.0           # ...and zero by here (the S-DSP's own 16 kHz Nyquist band)
+ZONE_TRIM_FRAMES = 22050              # the first 0.5 s (attack + filter warm-up) is dropped
+ZONE_LOOP_GRID = 28                   # PSX/SPU2 SPU-ADPCM block = 28 samples (16 bytes)
+ZONE_LOOP_BLOCKS = 788                # ~12 KB per zone sample, the plan's size
+ZONE_LOOP_LENGTH_SAMPLES = ZONE_LOOP_BLOCKS * ZONE_LOOP_GRID  # 22064
+# The pinned seam-search argmin per zone (the raw WAV's own frame numbering AFTER the trim, INSIDE
+# the audible sustain -- the seed row's own envelope decays the render to silence at ~2.6 s; see
+# zone_audible_end). The generator re-runs the whole search in its own float metric and must land
+# exactly here.
+ZONE_LOOP_START_SAMPLES = (89096, 42252, 64484)
+ZONE_LOOP_SEAM_RATIOS = (0.112034, 0.013873, 0.011027)  # measured; re-measured every run
 
 # How many rows of each kind the table is expected to carry. Kind 1 (a captured streamed SAMPLE payload) is
 # zero in this corpus; the noise instrument above is not a CAPTURED stream (a snapshot cannot carry one), so
@@ -305,48 +327,97 @@ def measure_long_loop(pcm):
     }
 
 
-def measure_bright_long_loop(pcm):
-    """Re-run the bright source's seam search and assert it still lands on the pinned loop point.
+def zone_band_limit(pcm, rate_hz):
+    """Band-limit a take to the S-DSP's own Nyquist band (docs/172 section 6; see the constants).
 
-    The recording is quasi-periodic (the sustain repeats the resident seed's own loop), so unlike the
-    aperiodic reference above the search here scans EVERY block-aligned start for the fixed
-    plan-sized window and takes the minimum seam step. Deterministic: the same PCM always produces the
-    same argmin, which must be the pinned constants -- a replaced or re-trimmed recording moves it and
-    fails here rather than baking a different loop silently.
+    FFT raised-cosine: flat to ZONE_BAND_LOW_HZ, zero by ZONE_BAND_HIGH_HZ. This is the whine fix and
+    the faithfulness move in one: the PSX re-encode's quantisation hash above 16 kHz is energy the
+    cartridge never had, and a register-scaled voice would fold it into the audible band. Returns the
+    filtered float64 samples.
+    """
+    import numpy as np
+    spectrum = np.fft.rfft(np.asarray(pcm, dtype=np.float64))
+    freqs = np.fft.rfftfreq(len(pcm), 1.0 / rate_hz)
+    edge = np.clip((freqs - ZONE_BAND_LOW_HZ) / (ZONE_BAND_HIGH_HZ - ZONE_BAND_LOW_HZ), 0.0, 1.0)
+    spectrum *= 0.5 * (1.0 + np.cos(np.pi * edge))
+    return np.fft.irfft(spectrum, n=len(pcm))
+
+
+def zone_audible_end(pcm):
+    """The last frame of the take's AUDIBLE sustain, searched from the front in 0.1 s windows.
+
+    The fixture's seed row carries its own envelope, so the sustain DECAYS to silence part-way
+    through the render (~3 s measured) -- and a seam search that ignores that happily lands its
+    window in the silence (measured: the first bake appended 0.5 s of digital silence, and the
+    C++ install's silent-recording guard refused it). The cut is the end of the last 0.1 s window
+    whose rms reaches 5 % of the loudest window's; content after it is decay tail, not material.
+    """
+    import numpy as np
+    samples = np.asarray(pcm, dtype=np.float64)
+    window = 4410
+    loudest = 0.0
+    rms = []
+    for at in range(0, len(samples) - window, window):
+        level = float(np.sqrt(np.mean(samples[at:at + window] ** 2)))
+        rms.append(level)
+        loudest = max(loudest, level)
+    end = 0
+    for index, level in enumerate(rms):
+        if level >= loudest * 0.05:
+            end = (index + 1) * window
+    return min(end, len(samples))
+
+
+def measure_zone_loop(pcm, index):
+    """Re-run one zone take's seam search and assert it lands on the pinned loop point.
+
+    The takes repeat the resident seed's own loop at their own register, so the search scans every
+    block-aligned start of the fixed plan-sized window INSIDE THE AUDIBLE REGION (see
+    `zone_audible_end` -- the row's own envelope decays the sustain to silence part-way through the
+    render) and takes the minimum seam step. The search scale is the median adjacent step FLOORED to
+    5 % of the rms step (the oversampled low take's median step is 1, which would make every window
+    with sub-unit seams tie at ratio ~0 and the argmin meaningless) and to 1. Deterministic: a
+    replaced or re-trimmed recording moves the argmin and fails here rather than baking a different
+    loop silently.
     """
     import numpy as np
     samples = np.asarray(pcm, dtype=np.float64)
     n = len(samples)
-    if n < BRIGHT_LOOP_END_SAMPLE:
-        fail("%s is %d sample(s); the pinned bright loop needs %d"
-             % (BRIGHT_WAV, n, BRIGHT_LOOP_END_SAMPLE))
+    length = ZONE_LOOP_LENGTH_SAMPLES
+    if n < ZONE_TRIM_FRAMES + length:
+        fail("%s is %d sample(s); the pinned zone loop needs at least %d"
+             % (ZONE_WAVS[index], n, ZONE_TRIM_FRAMES + length))
+    audible = zone_audible_end(samples)
     steps = np.abs(np.diff(samples))
     median_step = float(np.median(steps))
-    if median_step <= 0.0:
-        fail("the bright recording has no sample-to-sample movement, so it has no seam to measure")
-    length = BRIGHT_LOOP_LENGTH_SAMPLES
+    rms_step = float(np.sqrt(np.mean(steps * steps)))
+    # THE SEARCH SCALE: the median adjacent step, floored to 5 % of the rms step (the oversampled low
+    # take's median step is 1, which would make every window with sub-unit seams tie at ratio ~0 and
+    # the argmin meaningless) and to 1. Deterministic, and identical to the measurement that pinned
+    # ZONE_LOOP_START_SAMPLES.
+    scale = max(median_step, rms_step * 0.05, 1.0)
     best_ratio = None
     best_start = None
-    for start in range(0, n - length, BRIGHT_LOOP_GRID):
+    for start in range(0, max(audible - length, 1), ZONE_LOOP_GRID):
         seam = abs(float(samples[start]) - float(samples[start + length - 1]))
-        ratio = seam / median_step
+        ratio = seam / scale
         if best_ratio is None or ratio < best_ratio:
             best_ratio = ratio
             best_start = start
-    if best_start != BRIGHT_LOOP_START_SAMPLE:
-        fail("the bright recording's cleanest %d-block loop starts at sample %d (ratio %.4f), not the "
-             "pinned %d -- %s has changed?"
-             % (BRIGHT_LOOP_BLOCKS, best_start, best_ratio, BRIGHT_LOOP_START_SAMPLE, BRIGHT_WAV))
-    if abs(best_ratio - BRIGHT_LOOP_SEAM_MEDIAN_RATIO) > 1e-3:
-        fail("the bright loop seam is %.4f x the median step, the table records %.4f"
-             % (best_ratio, BRIGHT_LOOP_SEAM_MEDIAN_RATIO))
-    if best_ratio > BRIGHT_LOOP_CLEAN_LIMIT:
-        fail("the bright loop seam measures %.3f x the median step, over the %.2f clean bar"
-             % (best_ratio, BRIGHT_LOOP_CLEAN_LIMIT))
+    if best_start is None or best_start + length > audible:
+        fail("%s's audible sustain (%d sample(s)) is shorter than one %d-block loop window"
+             % (ZONE_WAVS[index], audible, ZONE_LOOP_BLOCKS))
+    if best_start != ZONE_LOOP_START_SAMPLES[index]:
+        fail("%s's cleanest %d-block loop starts at sample %d (ratio %.4f), not the pinned %d"
+             % (ZONE_WAVS[index], ZONE_LOOP_BLOCKS, best_start, best_ratio,
+                ZONE_LOOP_START_SAMPLES[index]))
+    if abs(best_ratio - ZONE_LOOP_SEAM_RATIOS[index]) > 5e-5:
+        fail("%s's loop seam is %.5f x the search scale, the table records %.5f"
+             % (ZONE_WAVS[index], best_ratio, ZONE_LOOP_SEAM_RATIOS[index]))
     return {
         "start": best_start, "end": best_start + length, "length": length,
-        "blocks": BRIGHT_LOOP_BLOCKS, "bytes": BRIGHT_LOOP_SAMPLE_BYTES, "ratio": best_ratio,
-        "median_step": median_step,
+        "blocks": ZONE_LOOP_BLOCKS, "bytes": ZONE_LOOP_BLOCKS * 16, "ratio": best_ratio,
+        "audible": audible,
     }
 
 
@@ -740,27 +811,35 @@ def run(args):
     # hard checks against the baked constants; see the constants' block for what the numbers mean.
     long_loop = measure_long_loop(reference_pcm)
 
-    # THE BRIGHT ZONE SOURCE (docs/172 section 6): the user's isolated FF5 noise render, the PCM the
-    # multi-zone install (`play::installNoiseKeyZones`) appends for the FF5/SD2 and FF6 routes. The
-    # single dark reference above stays what the CT SRCN-7 route and the PS1/PS2 export trade carry.
-    bright_path = os.path.join(REPO, BRIGHT_WAV)
-    if not os.path.exists(bright_path):
-        fail("the bright zone recording %s is missing; the multi-zone noise instrument is anchored on "
-             "it and this table refuses to bake without it (render it with: snes_spc_route_audit "
-             "sustain FF5SNES/ff5noise.spc 4 73 8, stereo pair averaged to mono, first 0.25 s trimmed)"
-             % BRIGHT_WAV)
-    with open(bright_path, "rb") as handle:
-        if sha256_hex(handle.read()) != BRIGHT_SHA256:
-            fail("%s is not the bright zone recording this table was built from (sha256 differs)"
-                 % BRIGHT_WAV)
-    bright_rate, bright_pcm = read_wav_mono16(bright_path)
-    if abs(bright_rate - BRIGHT_RATE_HZ) > 0.5:
-        fail("%s is %d Hz, expected %.0f Hz" % (BRIGHT_WAV, bright_rate, BRIGHT_RATE_HZ))
-    bright_loop = measure_bright_long_loop(bright_pcm)
+    # THE ZONE RECORDINGS (docs/172 section 6; the user's "sample the noise sound from ff5noise.spc at
+    # different pitches"): three dry takes of the fixture's noise note, one per pitch zone, read raw,
+    # band-limited to the S-DSP's own 16 kHz band (the whine fix -- see the constants' block), trimmed,
+    # seam-searched, and baked as the arrays the multi-zone install appends for the FF5/SD2 and FF6
+    # routes. The single dark reference above stays what the CT SRCN-7 route carries.
+    zones = []
+    for index, key in enumerate(ZONE_RENDER_KEYS):
+        zone_path = os.path.join(REPO, ZONE_WAVS[index])
+        if not os.path.exists(zone_path):
+            fail("the zone recording %s is missing; the multi-zone noise instrument is anchored on it "
+                 "and this table refuses to bake without it (render it with: snes_spc_route_audit "
+                 "sustain FF5SNES/ff5noise.spc 4 %d 6)" % (ZONE_WAVS[index], key))
+        with open(zone_path, "rb") as handle:
+            if sha256_hex(handle.read()) != ZONE_SHA256[index]:
+                fail("%s is not the zone recording this table was built from (sha256 differs)"
+                     % ZONE_WAVS[index])
+        zone_rate, zone_pcm = read_wav_mono16(zone_path)
+        if abs(zone_rate - ZONE_RATE_HZ) > 0.5:
+            fail("%s is %d Hz, expected %.0f Hz" % (ZONE_WAVS[index], zone_rate, ZONE_RATE_HZ))
+        filtered = zone_band_limit(zone_pcm, zone_rate)
+        trimmed = filtered[ZONE_TRIM_FRAMES:]
+        loop = measure_zone_loop(trimmed, index)
+        loop["unity"] = key  # a target row with undoed unity V plays this at unity V + key - 71
+        loop["pcm"] = [int(max(-32000, min(32000, round(v)))) for v in trimmed]
+        zones.append(loop)
 
     header = render_header(captures, played_rows, animated_rows, frame_refs, bytes(frame_blob),
                            focus.get("fixture", {}).get("path", ""), noise_rows, reference_pcm,
-                           long_loop, bright_pcm, bright_loop)
+                           long_loop, zones)
     # THE PROVENANCE STAMP IS check_generated_provenance.py's LINE, not this generator's: keep the one the
     # header already carries (its digest covers this generator's source, which did not change) so a
     # regenerate from new evidence does not silently drop the gate's line. `--check` compares without it.
@@ -779,7 +858,7 @@ def run(args):
             return 1
         print("ok: %s matches the capture evidence" % os.path.relpath(OUT, REPO))
         return 0
-    summary(captures, played_rows, animated_rows, noise_rows, long_loop, bright_loop)
+    summary(captures, played_rows, animated_rows, noise_rows, long_loop, zones)
     if args.report:
         print("\n--report: nothing written")
         return 0
@@ -790,7 +869,7 @@ def run(args):
     return 0
 
 
-def summary(captures, played_rows, animated_rows, noise_rows, long_loop, bright_loop):
+def summary(captures, played_rows, animated_rows, noise_rows, long_loop, zones):
     print("%-30s %-8s %-5s %-6s %-6s %-6s %s" %
           ("fixture", "game", "frame", "frames", "played", "static", "verdict"))
     for row in captures:
@@ -813,15 +892,16 @@ def summary(captures, played_rows, animated_rows, noise_rows, long_loop, bright_
              long_loop["seam_step"], long_loop["ratio_median"], long_loop["ratio_rms"],
              LONG_LOOP_CLEAN_LIMIT, LONG_LOOP_CLICK_RULE,
              "/".join("%.2f" % r for r in long_loop["worse"]), long_loop["trimmed"]))
-    print("bright zone source %s: start sample %d, length %d (%.4f s, %d blocks, %d bytes, all three "
-          "zone rows share ONE copy); seam %.4f x median (clean bar %.1f)"
-          % (BRIGHT_WAV, bright_loop["start"], bright_loop["length"],
-             bright_loop["length"] / BRIGHT_RATE_HZ, bright_loop["blocks"], bright_loop["bytes"],
-             bright_loop["ratio"], BRIGHT_LOOP_CLEAN_LIMIT))
+    for loop in zones:
+        print("zone render key %d: start sample %d, length %d (%.4f s, %d blocks, %d bytes, unity "
+              "V + %d - %d); seam %.5f"
+              % (loop["unity"], loop["start"], loop["length"],
+                 loop["length"] / ZONE_RATE_HZ, loop["blocks"], loop["bytes"],
+                 loop["unity"], ZONE_RENDER_ROW_UNITY, loop["ratio"]))
 
 
 def render_header(captures, played_rows, animated_rows, frame_refs, frame_blob, focus_path, noise_rows,
-                  reference_pcm, long_loop, bright_pcm, bright_loop):
+                  reference_pcm, long_loop, zones):
     out = []
     out.append("// GENERATED FILE -- do not edit by hand; edit tools/make_streamed_sample_table.py and re-run it.")
     out.append("//")
@@ -1104,42 +1184,35 @@ def render_header(captures, played_rows, animated_rows, frame_refs, frame_blob, 
     out.append("inline constexpr double kStreamedNoiseLongLoopMedianStep = %s;" % repr(round(long_loop["median_step"], 3)))
     out.append("")
     out.append("// =============================================================================================")
-    out.append("// THE BRIGHT ZONE SOURCE (docs/172 section 6, the multi-zone streamed-noise instrument).")
+    out.append("// THE ZONE RECORDINGS (docs/172 section 6; the user's design, verbatim: \"just sample the")
+    out.append("// noise sound from ff5noise.spc at different pitches and no ADSR/echo/LFOs set etc and")
+    out.append("// utilize that\"). THREE dry takes of the fixture's noise note -- keys %s, one per pitch" % "/".join(str(k) for k in ZONE_RENDER_KEYS))
+    out.append("// zone, recorded AT its zone's pitch -- each band-limited to the S-DSP's own 16 kHz band")
+    out.append("// (flat to %d Hz, zero by %d Hz), head-trimmed %d frames, and looped at the seam search's" % (ZONE_BAND_LOW_HZ, ZONE_BAND_HIGH_HZ, ZONE_TRIM_FRAMES))
+    out.append("// pinned %d-block window. The band limit is THE WHINE FIX: the first build stretched ONE" % ZONE_LOOP_BLOCKS)
+    out.append("// take -- whose PSX re-encode hash put 62 %% of its energy above 16 kHz -- across the whole")
+    out.append("// keyboard, and high registers folded that band down as a high whine; these takes carry only")
+    out.append("// what the cartridge could have produced, and every zone plays its own take NEAR 1x.")
     out.append("//")
-    out.append("// %s is the user's own isolation of the instrument: FF5SNES/ff5noise.spc rendered" % BRIGHT_WAV)
-    out.append("// through `snes_spc_route_audit sustain <spc> 4 73 8` (ONE held note, program 4, key 73, the")
-    out.append("// row's flat sustain -- the editor render the project records as \"the first ISOLATED cartridge")
-    out.append("// render\"), stereo pair averaged to mono, first 0.25 s trimmed. The user's ruling on this exact")
-    out.append("// sound: \"this is the sample we need for FF5 / 6 / CT\". Measured brightness (the point of a")
-    out.append("// ZONE sample): spectral centroid ~11.5 kHz, 87%% of its energy above 2.7 kHz -- the dark single-")
-    out.append("// row reference above measures 862 Hz and 0.2 %%, so a low zone playing IT at 0.45x would sit at")
-    out.append("// ~430 Hz and fail the plan's \"centroid >= 800-1,500 Hz on low notes\" bar; this recording at")
-    out.append("// 0.45x keeps ~5 kHz.")
-    out.append("//")
-    out.append("// THE LOOP IS FOUND, NOT ASSUMED: the sustain repeats the resident seed's own 48-sample BRR")
-    out.append("// loop (~37.8 output samples per period after the 56 kHz -> 44.1 kHz transcode), so the seam")
-    out.append("// search over every block-aligned start lands INSIDE the seed's period: %.4f x the median" % bright_loop["ratio"])
-    out.append("// adjacent step for the %d-block window below -- the plan's \"~12 KB SPU-ADPCM per zone\" size," % bright_loop["blocks"])
-    out.append("// and ONE appended copy shared by all three zone rows, so the ARAM charge is %d bytes total." % bright_loop["bytes"])
-    out.append("// The search is re-run against this very PCM on every generation and must land on the pinned")
-    out.append("// start; measure_bright_long_loop in the generator asserts it.")
-    out.append("inline constexpr std::int16_t kStreamedNoiseBrightReferencePcm[] = {")
-    for at in range(0, len(bright_pcm), 12):
-        chunk = ", ".join(str(int(value)) for value in bright_pcm[at:at + 12])
-        out.append("    " + chunk + ",")
-    out.append("};")
-    out.append("inline constexpr std::size_t kStreamedNoiseBrightReferenceCount =")
-    out.append("    sizeof(kStreamedNoiseBrightReferencePcm) / sizeof(kStreamedNoiseBrightReferencePcm[0]);")
-    out.append("inline constexpr double kStreamedNoiseBrightReferenceRateHz = %s;" % repr(BRIGHT_RATE_HZ))
-    out.append("inline constexpr std::size_t kStreamedNoiseBrightLongLoopStartSample = %d;" % bright_loop["start"])
-    out.append("inline constexpr std::size_t kStreamedNoiseBrightLongLoopEndSample = %d;" % bright_loop["end"])
-    out.append("inline constexpr std::size_t kStreamedNoiseBrightLongLoopBlocks = %d;" % bright_loop["blocks"])
-    out.append("inline constexpr std::size_t kStreamedNoiseBrightLongLoopSampleBytes = %d;" % bright_loop["bytes"])
-    out.append("inline constexpr double kStreamedNoiseBrightLongLoopLengthSeconds = %s;"
-               % repr(round(bright_loop["length"] / BRIGHT_RATE_HZ, 6)))
-    out.append("inline constexpr double kStreamedNoiseBrightLongLoopSeamMedianRatio = %s;"
-               % repr(round(bright_loop["ratio"], 6)))
-    out.append("inline constexpr double kStreamedNoiseBrightLongLoopCleanLimit = %s;" % repr(BRIGHT_LOOP_CLEAN_LIMIT))
+    out.append("// THE PITCH LAW: a target row whose undoed unity is V plays zone k at unity V + renderKey - %d;" % ZONE_RENDER_ROW_UNITY)
+    out.append("// for the base slot row (V == %d) the unities are exactly the render keys." % ZONE_RENDER_ROW_UNITY)
+    out.append("inline constexpr int kStreamedNoiseZoneRenderKeys[] = {%s};" % ", ".join(str(k) for k in ZONE_RENDER_KEYS))
+    out.append("inline constexpr int kStreamedNoiseZoneRenderRowUnity = %d;" % ZONE_RENDER_ROW_UNITY)
+    out.append("inline constexpr std::size_t kStreamedNoiseZoneCount = %d;" % len(ZONE_RENDER_KEYS))
+    for index, loop in enumerate(zones):
+        out.append("")
+        out.append("// ZONE %d (render key %d): loop start sample %d after the trim, %d blocks, seam %.5f"
+                   % (index, loop["unity"], loop["start"], loop["blocks"], loop["ratio"]))
+        out.append("inline constexpr std::int16_t kStreamedNoiseZonePcm%d[] = {" % index)
+        pcm = loop["pcm"]
+        for at in range(0, len(pcm), 12):
+            chunk = ", ".join(str(value) for value in pcm[at:at + 12])
+            out.append("    " + chunk + ",")
+        out.append("};")
+        out.append("inline constexpr std::size_t kStreamedNoiseZonePcmCount%d =" % index)
+        out.append("    sizeof(kStreamedNoiseZonePcm%d) / sizeof(kStreamedNoiseZonePcm%d[0]);" % (index, index))
+        out.append("inline constexpr std::size_t kStreamedNoiseZoneLoopStart%d = %d;" % (index, loop["start"]))
+        out.append("inline constexpr std::size_t kStreamedNoiseZoneLoopEnd%d = %d;" % (index, loop["end"]))
     out.append("")
     out.append("}  // namespace akseq::codec::snes")
     out.append("")

@@ -2245,9 +2245,10 @@ void Player::applyModulation(std::uint64_t frame) noexcept {
       }
     }
     // THE ZONE CROSSING (AkaoBank::noiseKeySplits): a slide moves the effective note, and when it
-    // crosses into another zone the register must switch to that zone row's. The rows share their
-    // bytes, so the switch is purely this pitch-register ratio on top of the baked base; the same
-    // algebra lands the transposed+slid note on the register the desired zone's own unity computes.
+    // crosses into another zone the register must switch to that zone row's. Each zone is its own
+    // recording at its own unity, so the switch is the ratio between the baked shift and the desired
+    // zone's shift (both measured from the base row's unity); combined with the slide ratio it lands
+    // the note on the register the desired zone's own unity computes.
     double zoneRatio = 1.0;
     if (noiseSplitOfTrack_[t] >= 0 && bank_ != nullptr &&
         static_cast<std::size_t>(noiseSplitOfTrack_[t]) < bank_->noiseKeySplits.size() &&
@@ -2256,9 +2257,18 @@ void Player::applyModulation(std::uint64_t frame) noexcept {
           bank_->noiseKeySplits[static_cast<std::size_t>(noiseSplitOfTrack_[t])];
       const int effectiveNote =
           lastNoteKeyOfTrack_[t] + static_cast<int>(std::lround(m.pitchSlide + m.tuning));
-      zoneRatio = std::pow(2.0, (18 * AkaoBank::noiseZoneForNote(split, effectiveNote) -
-                                 noiseZoneShiftOfTrack_[t]) /
-                                    12.0);
+      const int baseUnity =
+          split.baseArticulation >= 0 &&
+                  static_cast<std::size_t>(split.baseArticulation) < bank_->articulations.size()
+              ? static_cast<int>(bank_->articulations[static_cast<std::size_t>(split.baseArticulation)].unityKey)
+              : 0;
+      const std::size_t desiredArt = bank_->noiseZoneArticulation(
+          split, AkaoBank::noiseZoneForNote(split, effectiveNote));
+      const int desiredShift =
+          desiredArt < bank_->articulations.size()
+              ? baseUnity - static_cast<int>(bank_->articulations[desiredArt].unityKey)
+              : 0;
+      zoneRatio = std::pow(2.0, (desiredShift - noiseZoneShiftOfTrack_[t]) / 12.0);
     }
     const double ratio = std::pow(2.0, semitones / 12.0) * slideRatio * tuningRatio * zoneRatio;
     // THE REGISTER WRITE, NOT A CLAMP, FOR AN S-DSP SONG. A native SNES song was written for the S-DSP's
@@ -2472,10 +2482,19 @@ std::size_t Player::resolveNoiseZoneForNote(std::size_t track, std::size_t artIn
   const std::size_t zoneArt = bank_->noiseZoneArticulation(split, zone);
   if (track < noiseSplitOfTrack_.size()) {
     noiseSplitOfTrack_[track] = splitIndex;
-    // THE SHIFT THE BAKED BASE CARRIES: the zone row's register is the base row's shifted up by
-    // 18*zone semitones (its unity sits that much lower). applyModulation reads it back when a slide
-    // moves the effective note into another zone.
-    noiseZoneShiftOfTrack_[track] = 18 * zone;
+    // THE SHIFT THE BAKED BASE CARRIES: the difference between the base row's unity and the zone
+    // row's (the zone samples are recorded at their own pitches, so the shift is whatever the pitch
+    // law put on the row, not a fixed interval). applyModulation reads it back when a slide moves
+    // the effective note into another zone.
+    const int baseUnity =
+        split.baseArticulation >= 0 &&
+                static_cast<std::size_t>(split.baseArticulation) < bank_->articulations.size()
+            ? static_cast<int>(bank_->articulations[static_cast<std::size_t>(split.baseArticulation)].unityKey)
+            : 0;
+    const int zoneUnity = zoneArt < bank_->articulations.size()
+                              ? static_cast<int>(bank_->articulations[zoneArt].unityKey)
+                              : baseUnity;
+    noiseZoneShiftOfTrack_[track] = baseUnity - zoneUnity;
   }
   return zoneArt < bank_->articulations.size() ? zoneArt : artIndex;
 }

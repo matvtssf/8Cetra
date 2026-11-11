@@ -130,15 +130,12 @@ akseq::codec::akao::Event makeSlide(std::int32_t tick, int ramp, int semitones) 
   return event;
 }
 
-// THE PRODUCTION FORM of the install: the bright recording the FF5/FF6/CT routes pass, levelled to the
-// row's own decoded RMS (the same call shape the routes make).
+// THE PRODUCTION FORM of the install: the fixture's own zone takes (the FF5/FF6/CT routes' call).
 bool installBright(akseq::play::AkaoBank& bank, std::size_t articulation) {
-  return akseq::play::installNoiseKeyZones(
-      bank, articulation, akseq::codec::snes::kStreamedNoiseBrightReferencePcm,
-      akseq::codec::snes::kStreamedNoiseBrightReferenceCount,
-      akseq::codec::snes::kStreamedNoiseBrightLongLoopStartSample,
-      akseq::codec::snes::kStreamedNoiseBrightLongLoopEndSample,
-      akseq::play::bankRowDecodedRms(bank, articulation), nullptr);
+  std::string why;
+  const bool ok = akseq::play::installFf5NoiseKeyZones(bank, articulation, &why);
+  if (!ok) std::printf("      install refusal: %s\n", why.c_str());
+  return ok;
 }
 
 int countNotes(const akseq::codec::akao::Track& track, int key) {
@@ -184,11 +181,14 @@ void testInstall() {
     const akseq::play::AkaoArticulation& base = bank.articulations[1];
     const akseq::play::AkaoArticulation& mid = bank.articulations[2];
     const akseq::play::AkaoArticulation& low = bank.articulations[3];
-    check(mid.spuStart == base.spuStart && mid.spuLoop == base.spuLoop && low.spuStart == base.spuStart &&
-              low.spuLoop == base.spuLoop,
-          "all three rows share ONE appended sample");
-    check(base.unityKey == 69 && mid.unityKey == base.unityKey - 18 && low.unityKey == base.unityKey - 36,
-          "the zone unities sit 18/36 semitones below the base row");
+    // THE USER'S DESIGN (2026-11-10): each zone is its OWN recording, made at its zone's pitch --
+    // three distinct appended runs, one per zone row. The synthetic row's undoed unity is 69 and the
+    // render row's is 71, so the pitch law puts the unities at 69 + renderKey - 71.
+    check(mid.spuStart != base.spuStart && low.spuStart != base.spuStart &&
+              mid.spuStart != low.spuStart,
+          "each zone row plays its OWN recording (three distinct appended runs)");
+    check(base.unityKey == 71 && mid.unityKey == 52 && low.unityKey == 31,
+          "the zone unities follow the pitch law (undoed 69 + render keys 73/54/33 - render row 71)");
     check(mid.adsrFields == base.adsrFields && low.adsrFields == base.adsrFields,
           "the zone rows carry the base row's envelope fields");
     check(bank.programMap[static_cast<std::size_t>(split.midProgram)] == split.midArticulation &&
@@ -197,19 +197,26 @@ void testInstall() {
     check(split.midProgram > 10 && split.lowProgram > split.midProgram && split.lowProgram < 128,
           "the zone programs sit ABOVE the song's own programs and inside the FF7 table");
     const std::size_t expectedBytes =
-        (akseq::codec::snes::kStreamedNoiseBrightLongLoopEndSample -
-         akseq::codec::snes::kStreamedNoiseBrightLongLoopStartSample) / 28 * 16;
-    // THE ZONE RUN ITSELF, measured from the base row's start to the section end -- the install also
-    // compacts the row's replaced bytes away, so a delta against the old section size is not the run.
-    const std::size_t zoneBytes =
-        base.spuStart >= bank.spuDest && static_cast<std::size_t>(base.spuStart - bank.spuDest) < bank.samples.size()
-            ? bank.samples.size() - (base.spuStart - bank.spuDest)
-            : 0;
-    check(zoneBytes == expectedBytes,
-          "the appended sample is the bright recording's whole block run (" +
-              std::to_string(zoneBytes) + " bytes)");
+        (akseq::codec::snes::kStreamedNoiseZoneLoopEnd2 -
+         akseq::codec::snes::kStreamedNoiseZoneLoopStart2) / 28 * 16;
+    // THE ZONE RUN ITSELF, measured from each row's start to the section end (the base run is the
+    // last append; the install also compacts the row's replaced bytes away).
+    const auto runBytes = [&](const akseq::play::AkaoArticulation& row) {
+      if (row.spuStart < bank.spuDest ||
+          static_cast<std::size_t>(row.spuStart - bank.spuDest) >= bank.samples.size()) {
+        return static_cast<std::size_t>(0);
+      }
+      std::uint32_t end = bank.spuDest + static_cast<std::uint32_t>(bank.samples.size());
+      for (const akseq::play::AkaoArticulation& other : bank.articulations) {
+        if (other.spuStart > row.spuStart && other.spuStart < end) end = other.spuStart;
+      }
+      return static_cast<std::size_t>(end - row.spuStart);
+    };
+    check(runBytes(base) == expectedBytes && runBytes(mid) == expectedBytes &&
+              runBytes(low) == expectedBytes,
+          "every zone run is one whole measured window (" + std::to_string(expectedBytes) + " bytes)");
     std::string again;
-    const bool idempotent = akseq::play::installNoiseKeyZones(bank, 1, &again);
+    const bool idempotent = akseq::play::installFf5NoiseKeyZones(bank, 1, &again);
     check(idempotent && bank.articulations.size() == before + 2,
           "a second install of the same row is a no-op");
   }
@@ -236,18 +243,35 @@ void testZoneAlgebra() {
   check(bank.noiseSplitIndexForArticulation(1) == 0 && bank.noiseSplitIndexForArticulation(2) == 0 &&
             bank.noiseSplitIndexForArticulation(3) == 0 && bank.noiseSplitIndexForArticulation(0) == -1,
         "the split answers for all three rows and not for a foreign row");
-  // THE REGISTER EQUALITY the sharing promises: the same semitone distance from either row's unity
-  // produces the same register, so a zone note is the base row's register shifted by exactly 2^zone.
+  // THE ZONE PROMISE: every key plays ITS OWN zone's recording near 1x of a take made at that
+  // pitch, so the register stays inside every target's ceiling across the whole keyboard the songs
+  // actually use. The low zone (unity 31) covers keys 21..44 at 0.56x..1.88x; the base (unity 71)
+  // covers 65..84 at 0.79x..2.24x.
   const std::uint16_t low21 = bank.pitchFor(21, 3);
-  const std::uint16_t base57 = bank.pitchFor(57, 1);
-  check(low21 == base57, "pitchFor(21, low) == pitchFor(57, base): the zone is a pure unity shift");
+  const std::uint16_t low44 = bank.pitchFor(44, 3);
+  const std::uint16_t unityLow = bank.pitchFor(31, 3);
+  check(low21 >= unityLow / 2 && low44 <= unityLow * 13 / 6,
+        "the low zone plays its own take at 0.55x..2.12x across keys 21..44 (a 24-semitone zone "
+        "around its 33 anchor)");
   const std::uint16_t mid45 = bank.pitchFor(45, 2);
-  const std::uint16_t base63 = bank.pitchFor(63, 1);
-  check(mid45 == base63, "pitchFor(45, mid) == pitchFor(63, base)");
-  // AND THE FIX ITSELF: key 21 on the low zone asks a far higher register than the single row did.
-  const std::uint16_t single21 = bank.pitchFor(21, 1);
-  check(low21 > single21 * 5,
-        "key 21 through the low zone asks >= 5x the register the single row asked (0.45x vs 0.06x)");
+  const std::uint16_t mid64 = bank.pitchFor(64, 2);
+  const std::uint16_t unityMid = bank.pitchFor(52, 2);
+  check(mid45 >= unityMid / 2 && mid64 <= unityMid * 2,
+        "the mid zone plays its own take within half to double rate across keys 45..64");
+  const std::uint16_t base65 = bank.pitchFor(65, 1);
+  const std::uint16_t base84 = bank.pitchFor(84, 1);
+  const std::uint16_t unityBase = bank.pitchFor(71, 1);
+  check(base65 >= unityBase * 7 / 10 && base84 <= unityBase * 9 / 4,
+        "the base zone plays its own take at 0.71x..2.13x across keys 65..84 (a 20-semitone zone "
+        "around its 73 anchor)");
+  // AND THE WHINE PIN, the thing the first build failed: no zone register may reach the 16-bit
+  // ceiling for any key the songs play (the first build's >16 kHz hash did, folded down as the whine).
+  for (int key = 21; key <= 84; ++key) {
+    const int zone = akseq::play::AkaoBank::noiseZoneForNote(split, key);
+    const std::size_t art = bank.noiseZoneArticulation(split, zone);
+    const std::uint16_t reg = bank.pitchFor(key, art);
+    check(reg < 16384, "no zone register clamps across keys 21..84 (key " + std::to_string(key) + ")");
+  }
 }
 
 void testSequenceBake() {

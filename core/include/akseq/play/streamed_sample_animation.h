@@ -127,35 +127,58 @@ struct StreamedNoiseRequest {
                                                        std::string* detail,
                                                        int contentShiftSemitones = 0);
 
-// THE SAME REPLACEMENT, AS THE PLAN'S THREE PITCH ZONES (docs/172 section 6).
+// THE SAME REPLACEMENT, AS THE PLAN'S THREE PITCH ZONES (docs/172 section 6) -- and, since the user's
+// 2026-11-10 whine report, SAMPLED AT THE ZONES' OWN PITCHES (their words: "just sample the noise
+// sound from ff5noise.spc at different pitches and no ADSR/echo/LFOs set etc and utilize that").
 //
-// `replaceStreamedRowWithReferenceLoop` makes the noise row ONE long looping sample at the row's own
-// unity: a note 48 semitones below that unity still asks 0.06x the recorded rate, which is the measured
-// "low notes rumble, highs vanish" (FF5 "Musica Machina" plays the instrument at keys 84..21). This
-// function replaces the base row's sample the same way and then APPENDS THE TWO ZONE ROWS the plan
-// specifies: a mid row (keys 45..64, unity 18 below the base row's) and a low row (keys 0..44, unity 36
-// below), all three pointing at the SAME appended bytes so the ARAM charge is one sample and the
-// Player's slide-time zone switch is a pitch-register write only. The zone rows carry the base row's
-// envelope fields and tuning residue, get their own `programMap` slots (two free programs below the
-// FF7 driver's 128-record table, outside the reserved percussion range) so PSX/PS2 exports can name
-// them with `0xA1`, and are recorded in `AkaoBank::noiseKeySplits`.
+// WHAT CHANGED AND WHY. The first build stretched ONE recording (the key-73 sustain) across the whole
+// keyboard by register alone. That take carried our PSX re-encode's quantisation hash -- 62 % of its
+// energy above 16 kHz, a band the cartridge's 32 kHz origin never had -- and high registers folded it
+// past the SPU's Nyquist: the user's "really high pitch whine". The zone instrument now plays a
+// DIFFERENT RECORDING PER ZONE, each made at (or transposed to) its zone's own pitch and band-limited
+// to the S-DSP's 16 kHz band, so every note plays near 1x of a take that contains only what the
+// cartridge could have produced. The takes are the fixture's own sound, dry: no envelope shaping
+// beyond the row's flat sustain, no echo, no LFOs (`snes_spc_route_audit sustain`, a minimal
+// sequence with no reverb/LFO cues).
 //
-// `referencePcm[0..referenceCount)` is the zone backing recording, `loopStart`/`loopEnd` its measured
-// long loop (whole 28-sample blocks -- the same constants the single-row replacement bakes for
-// `wave/noise2.wav`; the FF5/SD2 route passes the bright `ff5noise` table instead). `targetRms > 0`
-// levels the recording to that RMS exactly as the single-row form levels to the captured row's constant;
-// 0 keeps the recording's own level.
+// `zones[]` is ONE ENTRY PER PITCH ZONE in ASCENDING KEY ORDER (low, mid, base -- zone boundaries are
+// the plan's fixed 44/45 and 64/65 keys). Each names its recording, its measured loop window (whole
+// 28-sample blocks), and the key the recording was RENDERED AT (`renderKey`). The pitch law: a row
+// whose undoed unity is V plays zone k at unity `V + renderKey[k] - renderRowUnity`, where
+// `renderRowUnity` is the undoed unity of the row the takes were rendered through -- so every key K
+// sounds exactly like the rendered row sounded at key K (the editor audition the user rules on), on
+// ANY target row regardless of its own tuning. Two zones sharing a recording (same pointer, count and
+// window) share ONE appended run -- that is how the reference-loop form below keeps its single sample.
+//
+// `targetRms > 0` levels each run toward that RMS, capped so no run clips (the gain never pushes a
+// sample past 30000); 0 keeps the recordings' own level.
 //
 // Idempotent per row: a second call naming a row that already carries its split returns true and
-// changes nothing. False + no change when the constants are not whole blocks, the encoder does not
-// produce the exact run, or `articulation` is out of range.
-[[nodiscard]] bool installNoiseKeyZones(AkaoBank& bank, std::size_t articulation,
-                                        const std::int16_t* referencePcm, std::size_t referenceCount,
-                                        std::size_t loopStart, std::size_t loopEnd, double targetRms,
-                                        std::string* detail);
+// changes nothing. False + no change when a window is not whole blocks inside its recording, the
+// encoder does not produce the exact run, or `articulation` is out of range.
+struct NoiseZoneRecording {
+  const std::int16_t* pcm = nullptr;
+  std::size_t count = 0;
+  std::size_t loopStart = 0;
+  std::size_t loopEnd = 0;
+  int renderKey = 0;
+};
 
-// The `wave/noise2.wav`-backed form of the same install (the baked long-loop constants).
-[[nodiscard]] bool installNoiseKeyZones(AkaoBank& bank, std::size_t articulation, std::string* detail);
+[[nodiscard]] bool installNoiseKeyZones(AkaoBank& bank, std::size_t articulation,
+                                        const NoiseZoneRecording* zones, std::size_t zoneCount,
+                                        int renderRowUnity, double targetRms, std::string* detail);
+
+// THE PRODUCTION FF5/FF6 FORM: the three generated zone takes (`kStreamedNoiseZone*`,
+// wave/ff5noise_render{33,54,73}.wav, keys 33/54/73, render row unity 71), levelled toward the row's
+// own decoded RMS. The base slot row's zone unities are exactly the render keys.
+[[nodiscard]] bool installFf5NoiseKeyZones(AkaoBank& bank, std::size_t articulation,
+                                           std::string* detail);
+
+// THE REFERENCE-LOOP FORM (`wave/noise2.wav`): all three zones share the ONE long looping take, the
+// unities at the row's own unity and 18/36 below it -- the CT SRCN-7 instrument's shape, unchanged
+// from the first build (that route's sound was accepted; only the FF5/FF6 takes were re-sampled).
+[[nodiscard]] bool installNoiseKeyZonesReferenceLoop(AkaoBank& bank, std::size_t articulation,
+                                                     std::string* detail);
 
 // THE ROW'S DECODED RMS, the level a replacement keeps: the PSX-ADPCM bytes the bank actually stores
 // for `articulation` (its start to the next distinct start), decoded with the chip decoder. The level

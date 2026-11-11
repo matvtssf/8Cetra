@@ -671,9 +671,8 @@ std::int32_t firstFreeNoiseProgram(const AkaoBank& bank) {
 }  // namespace
 
 bool installNoiseKeyZones(AkaoBank& bank, std::size_t articulation,
-                          const std::int16_t* referencePcm, std::size_t referenceCount,
-                          std::size_t loopStart, std::size_t loopEnd, double targetRms,
-                          std::string* detail) {
+                          const NoiseZoneRecording* zones, std::size_t zoneCount,
+                          int renderRowUnity, double targetRms, std::string* detail) {
   const auto refuse = [detail](const char* why) {
     if (detail != nullptr) *detail = why;
     return false;
@@ -681,9 +680,15 @@ bool installNoiseKeyZones(AkaoBank& bank, std::size_t articulation,
   if (articulation >= bank.articulations.size()) {
     return refuse("the streamed-noise articulation index is out of range");
   }
-  if (loopEnd == 0 || loopEnd > referenceCount || loopStart >= loopEnd ||
-      loopStart % kPsxSamplesPerBlock != 0 || loopEnd % kPsxSamplesPerBlock != 0) {
-    return refuse("the zone recording's loop constants are not whole 28-sample blocks inside it");
+  if (zoneCount != 3 || zones[0].pcm == nullptr || zones[1].pcm == nullptr || zones[2].pcm == nullptr) {
+    return refuse("the zone instrument needs exactly three recordings (low, mid, base)");
+  }
+  for (std::size_t k = 0; k < zoneCount; ++k) {
+    const NoiseZoneRecording& zone = zones[k];
+    if (zone.loopEnd == 0 || zone.loopEnd > zone.count || zone.loopStart >= zone.loopEnd ||
+        zone.loopStart % kPsxSamplesPerBlock != 0 || zone.loopEnd % kPsxSamplesPerBlock != 0) {
+      return refuse("a zone recording's loop constants are not whole 28-sample blocks inside it");
+    }
   }
   if (bank.noiseSplitIndexForArticulation(articulation) >= 0) {
     if (detail != nullptr) *detail = "the streamed-noise row already carries its key zones";
@@ -698,7 +703,7 @@ bool installNoiseKeyZones(AkaoBank& bank, std::size_t articulation,
   // row (the next row's run, the ARAM meter, the fit's per-row slots) would read the orphan as part
   // of the PREVIOUS row -- measured: ff6_loops' solve match failed for the row before the zoned one
   // by exactly the seed's old block run. So the install erases the old run and shifts every address
-  // above it down; the append below then lands the zone sample where the section now ends. Every
+  // above it down; the append below then lands the zone samples where the section now ends. Every
   // route runs this same code on the same rows, so the .spc/ROM parity holds by construction.
   {
     std::uint32_t oldEnd = bank.spuDest + static_cast<std::uint32_t>(bank.samples.size());
@@ -735,55 +740,79 @@ bool installNoiseKeyZones(AkaoBank& bank, std::size_t articulation,
     }
   }
 
-  // THE LEVEL, the same law the single-row replacement states: a listening reference is levelled to the
-  // row it replaces, so making the instrument a real sample does not change its loudness.
-  double gain = 1.0;
-  if (targetRms > 0.0) {
-    double referencePower = 0.0;
-    for (std::size_t i = 0; i < loopEnd; ++i) {
-      const double value = static_cast<double>(referencePcm[i]);
-      referencePower += value * value;
-    }
-    const double referenceRms = std::sqrt(referencePower / static_cast<double>(loopEnd));
-    if (!(referenceRms > 0.0)) return refuse("the zone recording is silent, so it cannot be levelled");
-    gain = targetRms / referenceRms;
-    if (!std::isfinite(gain) || gain <= 0.0) {
-      return refuse("the zone recording's level match produced a non-positive gain");
-    }
-  }
-  // THE WINDOW IS THE MEASURED LOOP, not the recording's head: the zone sample is exactly
-  // [loopStart, loopEnd) -- the seam-search's clean window -- encoded with its loop at block 0, so the
-  // appended run is the plan's ~12 KB and the rows are plain fully-looping samples (spuLoop ==
-  // spuStart; the Player's repeat address is the sample's own first block). The tail before the
-  // window is sustain material that would only ever play once, and carrying it would charge 19656
-  // extra samples of ARAM for nothing.
-  const std::size_t windowSamples = loopEnd - loopStart;
-  std::vector<std::int16_t> pcm(windowSamples);
-  for (std::size_t i = 0; i < windowSamples; ++i) {
-    const double scaled = static_cast<double>(referencePcm[loopStart + i]) * gain;
-    pcm[i] = static_cast<std::int16_t>(std::clamp(scaled, -32000.0, 32000.0));
-  }
-  const AdpcmStream encoded = encodeSpuAdpcm(pcm, /*loopStartSample=*/0);
-  if (!encoded.looped || encoded.loopBlock != 0 ||
-      encoded.blocks.size() != (windowSamples / kPsxSamplesPerBlock) * kPsxBlockBytes) {
-    return refuse("the zone recording did not encode to the loop the constants name");
-  }
-  const std::size_t baseOffset = bank.samples.size();
-  bank.samples.insert(bank.samples.end(), encoded.blocks.begin(), encoded.blocks.end());
-  bank.sampleSize = static_cast<std::uint32_t>(bank.samples.size());
-  const std::uint32_t newStart = bank.spuDest + static_cast<std::uint32_t>(baseOffset);
-  const std::uint32_t newLoop = newStart;  // the whole window IS the loop (encoded.loopBlock == 0)
-
   // THE ROW'S STORED-RATE FOLD IS UNDONE FIRST (the measured +413.58-cent defect the single-row
-  // replacement fixes): unity/fine then describe the 44.1 kHz recording, not the transcoded seed.
+  // replacement fixes): unity/fine then describe a 44.1 kHz recording, and the PITCH LAW below keys
+  // off this undoed unity -- a row whose undoed unity is V plays zone k at unity
+  // `V + renderKey[k] - renderRowUnity`, which lands every key K on exactly the sound the rendered
+  // row made at key K (the editor audition), whatever the target row's own tuning is.
   {
     const RateTuningShift oldShift = rateTuningShift(static_cast<double>(oldRate));
     art.unityKey += oldShift.semitones;
     art.fineTuneCents -= oldShift.cents;
   }
-  art.spuStart = newStart;
+  const int undoedUnity = art.unityKey;
+  const int baseFine = art.fineTuneCents;
+
+  // THE ZONE RUNS, one append per distinct recording. Zones that name the SAME recording (pointer,
+  // count and window -- the reference-loop form's three zones all do) share ONE appended run, so that
+  // form's ARAM charge stays one sample. The window is the measured loop, encoded with its loop at
+  // block 0, so every row is a plain fully-looping sample (spuLoop == spuStart). The level law:
+  // toward `targetRms` like the single-row replacement, CAPPED so no run clips -- the takes sit near
+  // half scale, so the cap usually binds, and all three zones then share one peak-normalised level.
+  std::array<std::uint32_t, 3> runStart{};
+  std::size_t encodedBlocks = 0;
+  for (std::size_t k = 0; k < zoneCount; ++k) {
+    const NoiseZoneRecording& zone = zones[k];
+    bool shared = false;
+    for (std::size_t prior = 0; prior < k; ++prior) {
+      if (zones[prior].pcm == zone.pcm && zones[prior].count == zone.count &&
+          zones[prior].loopStart == zone.loopStart && zones[prior].loopEnd == zone.loopEnd) {
+        runStart[k] = runStart[prior];
+        shared = true;
+        break;
+      }
+    }
+    if (shared) continue;
+    const std::size_t windowSamples = zone.loopEnd - zone.loopStart;
+    double gain = 1.0;
+    if (targetRms > 0.0) {
+      double referencePower = 0.0;
+      double peak = 0.0;
+      for (std::size_t i = 0; i < windowSamples; ++i) {
+        const double value = static_cast<double>(zone.pcm[zone.loopStart + i]);
+        referencePower += value * value;
+        peak = std::max(peak, std::fabs(value));
+      }
+      const double referenceRms = std::sqrt(referencePower / static_cast<double>(windowSamples));
+      if (!(referenceRms > 0.0)) return refuse("a zone recording is silent, so it cannot be levelled");
+      gain = targetRms / referenceRms;
+      if (!std::isfinite(gain) || gain <= 0.0) {
+        return refuse("a zone recording's level match produced a non-positive gain");
+      }
+      if (peak > 0.0 && peak * gain > 30000.0) gain = 30000.0 / peak;  // no clipped zone sample
+    }
+    std::vector<std::int16_t> pcm(windowSamples);
+    for (std::size_t i = 0; i < windowSamples; ++i) {
+      const double scaled = static_cast<double>(zone.pcm[zone.loopStart + i]) * gain;
+      pcm[i] = static_cast<std::int16_t>(std::clamp(scaled, -32000.0, 32000.0));
+    }
+    const AdpcmStream encoded = encodeSpuAdpcm(pcm, /*loopStartSample=*/0);
+    if (!encoded.looped || encoded.loopBlock != 0 ||
+        encoded.blocks.size() != (windowSamples / kPsxSamplesPerBlock) * kPsxBlockBytes) {
+      return refuse("a zone recording did not encode to the loop the constants name");
+    }
+    encodedBlocks = encoded.blocks.size();
+    const std::size_t baseOffset = bank.samples.size();
+    bank.samples.insert(bank.samples.end(), encoded.blocks.begin(), encoded.blocks.end());
+    bank.sampleSize = static_cast<std::uint32_t>(bank.samples.size());
+    runStart[k] = bank.spuDest + static_cast<std::uint32_t>(baseOffset);
+  }
+  const std::uint32_t newLoop = runStart[2];  // every window IS its own loop (loopBlock == 0)
+
+  art.spuStart = runStart[2];  // the base row plays the BASE zone's recording
   art.spuLoop = newLoop;
-  art.storedRateHz = 44100;  // the appended recording is the PSX chip's own rate
+  art.storedRateHz = 44100;    // the appended recordings are the PSX chip's own rate
+  art.unityKey = std::max(undoedUnity + zones[2].renderKey - renderRowUnity, 0);
   art.sourceBrrBytes = 0;
   art.sourceBrrOffset = 0;
   art.sourceBrrLoop = 0;
@@ -796,23 +825,20 @@ bool installNoiseKeyZones(AkaoBank& bank, std::size_t articulation,
     }
   }
 
-  // THE TWO ZONE ROWS: the SAME appended bytes (spuStart/spuLoop above), unity 18/36 below the base
-  // row, the base row's envelope fields and tuning residue, and no source-image claim of their own.
-  // EVERYTHING the lambda needs is copied first: pushing into `bank.articulations` may reallocate it,
-  // and a dangling `art` reference is exactly the silent corruption rule 6 exists for.
+  // THE TWO ZONE ROWS: each points at its OWN zone run, at the pitch law's unity, carrying the base
+  // row's envelope fields and tuning residue and no source-image claim of their own. Appended
+  // mid-then-low in both routes, which is what keeps the .spc/ROM row layouts identical.
   const chip::spu::EnvelopeRegister baseAdsr = art.adsr;
   const std::array<std::uint8_t, 8> baseAdsrFields = art.adsrFields;
-  const int baseUnity = art.unityKey;
-  const int baseFine = art.fineTuneCents;
   const std::string baseName =
       articulation < bank.articulationNames.size() ? bank.articulationNames[articulation] : std::string();
-  const auto appendZoneRow = [&](int unityDelta, const char* suffix) {
+  const auto appendZoneRow = [&](std::size_t zoneIndex, const char* suffix) {
     AkaoArticulation zone;
-    zone.spuStart = newStart;
-    zone.spuLoop = newLoop;
+    zone.spuStart = runStart[zoneIndex];
+    zone.spuLoop = runStart[zoneIndex];
     zone.adsr = baseAdsr;
     zone.adsrFields = baseAdsrFields;
-    zone.unityKey = std::max(baseUnity - unityDelta, 0);
+    zone.unityKey = std::max(undoedUnity + zones[zoneIndex].renderKey - renderRowUnity, 0);
     zone.fineTuneCents = baseFine;
     zone.sourceDirSlot = 0xFFFF;  // a zone row is not a DIR entry of any snapshot
     zone.storedRateHz = 44100;
@@ -823,8 +849,8 @@ bool installNoiseKeyZones(AkaoBank& bank, std::size_t articulation,
     }
     return index;
   };
-  const std::size_t midIndex = appendZoneRow(18, " mid");
-  const std::size_t lowIndex = appendZoneRow(36, " low");
+  const std::size_t midIndex = appendZoneRow(1, " mid");
+  const std::size_t lowIndex = appendZoneRow(0, " low");
 
   AkaoBank::NoiseKeySplit split;
   split.baseArticulation = static_cast<std::int32_t>(articulation);
@@ -851,15 +877,17 @@ bool installNoiseKeyZones(AkaoBank& bank, std::size_t articulation,
   bank.noiseKeySplits.push_back(split);
 
   if (detail != nullptr) {
-    char line[700];
+    char line[800];
     std::snprintf(line, sizeof line,
-                  "the streamed-noise row is the reference recording as the plan's THREE key zones: "
-                  "%zu SPU-ADPCM block(s) shared by rows %zu (base, unity %d) / %zu (mid, unity %d) / "
-                  "%zu (low, unity %d), programs %d (mid) / %d (low) -- key 21 now asks 0.45x of the "
-                  "recording where the single row asked 0.06x, and the highest zone note asks 2.38x, "
-                  "under every target's pitch ceiling",
-                  encoded.blocks.size() / kPsxBlockBytes, articulation, baseUnity, midIndex,
-                  baseUnity - 18, lowIndex, baseUnity - 36, split.midProgram, split.lowProgram);
+                  "the streamed-noise row is the fixture's own sound sampled at the zones' pitches "
+                  "(the user's \"sample the noise sound at different pitches, no ADSR/echo/LFOs\"): "
+                  "rows %zu (base, unity %d) / %zu (mid, unity %d) / %zu (low, unity %d) at %zu block(s) "
+                  "per zone run, programs %d (mid) / %d (low) -- every zone plays a take recorded at its "
+                  "own pitch near 1x, band-limited to the S-DSP's 16 kHz band",
+                  articulation, art.unityKey, midIndex,
+                  bank.articulations[midIndex].unityKey, lowIndex,
+                  bank.articulations[lowIndex].unityKey, encodedBlocks / kPsxBlockBytes,
+                  split.midProgram, split.lowProgram);
     *detail = line;
   }
   return true;
@@ -893,13 +921,44 @@ bool isStreamedNoisePayload(std::span<const std::uint8_t> payload) {
   return matches(hash.finish());
 }
 
-bool installNoiseKeyZones(AkaoBank& bank, std::size_t articulation, std::string* detail) {
+bool installNoiseKeyZonesReferenceLoop(AkaoBank& bank, std::size_t articulation, std::string* detail) {
   const std::size_t loopStart = codec::snes::kStreamedNoiseLongLoopStartSample;
   const std::size_t loopEnd = codec::snes::kStreamedNoiseLongLoopEndSample;
   if (codec::snes::kStreamedNoiseReferenceCount < loopEnd) return false;
-  return installNoiseKeyZones(bank, articulation, codec::snes::kStreamedNoiseReferencePcm,
-                              codec::snes::kStreamedNoiseReferenceCount, loopStart, loopEnd,
-                              kCapturedRowRms, detail);
+  if (articulation >= bank.articulations.size()) return false;
+  // THE DELTA FORM: renderRowUnity 0 makes the unity law `undoed + renderKey`, so the render keys
+  // carry the 18/36 deltas directly and all three zones name the SAME recording -- one shared run,
+  // the shape the CT SRCN-7 route has always had.
+  const RateTuningShift shift = rateTuningShift(bank.articulations[articulation].storedRateHz);
+  const int undoed = bank.articulations[articulation].unityKey + shift.semitones;
+  const NoiseZoneRecording zones[3] = {
+      {codec::snes::kStreamedNoiseReferencePcm, codec::snes::kStreamedNoiseReferenceCount, loopStart,
+       loopEnd, undoed - 36},
+      {codec::snes::kStreamedNoiseReferencePcm, codec::snes::kStreamedNoiseReferenceCount, loopStart,
+       loopEnd, undoed - 18},
+      {codec::snes::kStreamedNoiseReferencePcm, codec::snes::kStreamedNoiseReferenceCount, loopStart,
+       loopEnd, undoed},
+  };
+  return installNoiseKeyZones(bank, articulation, zones, 3, /*renderRowUnity=*/0, kCapturedRowRms,
+                              detail);
+}
+
+bool installFf5NoiseKeyZones(AkaoBank& bank, std::size_t articulation, std::string* detail) {
+  if (codec::snes::kStreamedNoiseZoneCount != 3) return false;
+  const NoiseZoneRecording zones[3] = {
+      {codec::snes::kStreamedNoiseZonePcm0, codec::snes::kStreamedNoiseZonePcmCount0,
+       codec::snes::kStreamedNoiseZoneLoopStart0, codec::snes::kStreamedNoiseZoneLoopEnd0,
+       codec::snes::kStreamedNoiseZoneRenderKeys[0]},
+      {codec::snes::kStreamedNoiseZonePcm1, codec::snes::kStreamedNoiseZonePcmCount1,
+       codec::snes::kStreamedNoiseZoneLoopStart1, codec::snes::kStreamedNoiseZoneLoopEnd1,
+       codec::snes::kStreamedNoiseZoneRenderKeys[1]},
+      {codec::snes::kStreamedNoiseZonePcm2, codec::snes::kStreamedNoiseZonePcmCount2,
+       codec::snes::kStreamedNoiseZoneLoopStart2, codec::snes::kStreamedNoiseZoneLoopEnd2,
+       codec::snes::kStreamedNoiseZoneRenderKeys[2]},
+  };
+  return installNoiseKeyZones(bank, articulation, zones, 3,
+                              codec::snes::kStreamedNoiseZoneRenderRowUnity,
+                              bankRowDecodedRms(bank, articulation), detail);
 }
 
 double bankRowDecodedRms(const AkaoBank& bank, std::size_t articulation) {

@@ -507,26 +507,38 @@ int main(int argc, char** argv) {
           const play::AkaoArticulation& base = bank->articulations[static_cast<std::size_t>(split.baseArticulation)];
           const play::AkaoArticulation& mid = bank->articulations[static_cast<std::size_t>(split.midArticulation)];
           const play::AkaoArticulation& low = bank->articulations[static_cast<std::size_t>(split.lowArticulation)];
-          check(mid.spuStart == base.spuStart && low.spuStart == base.spuStart &&
-                    mid.spuLoop == base.spuLoop && low.spuLoop == base.spuLoop,
-                "all three zone rows share ONE appended sample");
-          check(mid.unityKey == base.unityKey - 18 && low.unityKey == base.unityKey - 36,
-                "the zone unities sit 18/36 semitones below the base row");
+          // THE USER'S DESIGN (2026-11-10): each zone is its OWN recording, made at its zone's pitch,
+          // so no register stretches one take across five octaves any more. The zone takes come from
+          // the fixture itself, dry, band-limited to the S-DSP's 16 kHz band (the whine fix).
+          const std::size_t zoneRunBytes =
+              (codec::snes::kStreamedNoiseZoneLoopEnd2 - codec::snes::kStreamedNoiseZoneLoopStart2) / 28 * 16;
+          check(mid.spuStart != base.spuStart && low.spuStart != base.spuStart &&
+                    mid.spuStart != low.spuStart,
+                "each zone row plays its OWN recording (three distinct appended runs)");
+          // THE PITCH LAW'S RELATIVE FORM: a song's seed row carries its OWN undoed unity V, and the
+          // zone unities are V + renderKey - 71 -- so mid sits 19 and low 40 below the base row's
+          // (V + 73 - 71), whatever V is. Absolute 33/54/73 holds only when V is the render row's 71.
+          check(mid.unityKey == base.unityKey - 19 && low.unityKey == base.unityKey - 40,
+                "the zone unities follow the pitch law (mid 19 / low 40 below the base row: the render "
+                "keys 73/54/33 shifted by the row's own undoed unity against the render row's 71)");
           check(base.storedRateHz == 44100u,
-                "the zone recording is stored at its native 44.1 kHz");
-          const std::uint32_t zoneOffset =
-              base.spuStart >= bank->spuDest ? base.spuStart - bank->spuDest : 0;
-          const std::size_t zoneBytes = zoneOffset < bank->samples.size()
-                                            ? bank->samples.size() - zoneOffset
-                                            : 0;
-          const std::size_t brightBytes =
-              (codec::snes::kStreamedNoiseBrightLongLoopEndSample -
-               codec::snes::kStreamedNoiseBrightLongLoopStartSample) / 28 * 16;
-          check(zoneBytes == brightBytes,
-                "the appended sample is the bright zone recording's whole window (" +
-                    std::to_string(zoneBytes) + " bytes)");
+                "the zone recordings are stored at their native 44.1 kHz");
+          auto runOf = [&](const play::AkaoArticulation& row) {
+            if (row.spuStart < bank->spuDest ||
+                static_cast<std::size_t>(row.spuStart - bank->spuDest) >= bank->samples.size()) {
+              return static_cast<std::size_t>(0);
+            }
+            std::uint32_t end = bank->spuDest + static_cast<std::uint32_t>(bank->samples.size());
+            for (const play::AkaoArticulation& other : bank->articulations) {
+              if (other.spuStart > row.spuStart && other.spuStart < end) end = other.spuStart;
+            }
+            return static_cast<std::size_t>(end - row.spuStart);
+          };
+          check(runOf(base) == zoneRunBytes && runOf(mid) == zoneRunBytes && runOf(low) == zoneRunBytes,
+                "every zone run is one whole measured window (" + std::to_string(zoneRunBytes) +
+                    " bytes)");
         }
-        check(detail.find("key zones") != std::string::npos,
+        check(detail.find("sampled at the zones' pitches") != std::string::npos,
               "the bank report states that the noise row is the plan's key zones");
         const std::size_t slot7Art = findArticulationBySlot(*bank, 7);
         check(slot7Art < bank->articulations.size(), "the bank has the CT resident SRCN-7 row");
@@ -596,7 +608,7 @@ int main(int argc, char** argv) {
       check(detail.find("Strong Wind") != std::string::npos &&
                 detail.find("the driver rewrites no sample here") != std::string::npos,
             "the report states Strong Wind's played samples were measured static");
-      check(detail.find("key zones") != std::string::npos,
+      check(detail.find("sampled at the zones' pitches") != std::string::npos,
             "and the report says the row is the plan's key zones");
     }
   } else {
@@ -636,18 +648,30 @@ int main(int argc, char** argv) {
         const play::AkaoArticulation& base = bank->articulations[baseArt];
         const play::AkaoArticulation& mid = bank->articulations[static_cast<std::size_t>(split.midArticulation)];
         const play::AkaoArticulation& low = bank->articulations[static_cast<std::size_t>(split.lowArticulation)];
-        check(mid.spuStart == base.spuStart && low.spuStart == base.spuStart,
-              "all three zone rows share ONE appended sample");
-        const std::size_t brightBytes =
-            (codec::snes::kStreamedNoiseBrightLongLoopEndSample -
-             codec::snes::kStreamedNoiseBrightLongLoopStartSample) / 28 * 16;
-        const std::uint32_t zoneOffset = base.spuStart >= bank->spuDest ? base.spuStart - bank->spuDest : 0;
-        const std::size_t zoneBytes = zoneOffset < bank->samples.size() ? bank->samples.size() - zoneOffset : 0;
-        check(zoneBytes == brightBytes,
-              "the appended sample is the bright zone recording's whole window (" +
-                  std::to_string(zoneBytes) + " bytes)");
-        check(detail.find("key zones") != std::string::npos,
-              "and the report names the zones");
+        // THE USER'S DESIGN: each zone its own recording at its own pitch (the whine fix), the
+        // unities the render keys because the base slot row's undoed unity IS the render row's.
+        check(mid.spuStart != base.spuStart && low.spuStart != base.spuStart &&
+                  mid.spuStart != low.spuStart,
+              "each zone row plays its OWN recording (three distinct appended runs)");
+        check(mid.unityKey == base.unityKey - 19 && low.unityKey == base.unityKey - 40,
+              "the zone unities follow the pitch law (mid 19 / low 40 below the base row)");
+        const std::size_t zoneRunBytes =
+            (codec::snes::kStreamedNoiseZoneLoopEnd2 - codec::snes::kStreamedNoiseZoneLoopStart2) / 28 * 16;
+        auto runOf = [&](const play::AkaoArticulation& row) {
+          if (row.spuStart < bank->spuDest ||
+              static_cast<std::size_t>(row.spuStart - bank->spuDest) >= bank->samples.size()) {
+            return static_cast<std::size_t>(0);
+          }
+          std::uint32_t end = bank->spuDest + static_cast<std::uint32_t>(bank->samples.size());
+          for (const play::AkaoArticulation& other : bank->articulations) {
+            if (other.spuStart > row.spuStart && other.spuStart < end) end = other.spuStart;
+          }
+          return static_cast<std::size_t>(end - row.spuStart);
+        };
+        check(runOf(base) == zoneRunBytes && runOf(mid) == zoneRunBytes && runOf(low) == zoneRunBytes,
+              "every zone run is one whole measured window (" + std::to_string(zoneRunBytes) + " bytes)");
+        check(detail.find("sampled at the zones' pitches") != std::string::npos,
+              "and the report names the pitch-sampled zones");
       }
       check(bank->streamedCapture.has_value() && bank->streamedCapture->title == "Musica Machina",
             "the bank carries Musica Machina's capture verdict");
@@ -1002,10 +1026,11 @@ int main(int argc, char** argv) {
                 "Quiet Beach's SRCN-7 row is stored at 44.1 kHz (the reference recording's own rate)");
           const std::uint32_t offset = slot7.spuStart >= bank->spuDest ? slot7.spuStart - bank->spuDest : 0;
           const std::size_t runBytes = offset < bank->samples.size() ? bank->samples.size() - offset : 0;
-          check(runBytes >= codec::snes::kStreamedNoiseLongLoopSampleBytes,
-                "the SRCN-7 row carries the whole reference loop (" + std::to_string(runBytes) +
-                    " bytes against the measured " +
-                    std::to_string(codec::snes::kStreamedNoiseLongLoopSampleBytes) + ")");
+          const std::size_t zoneRunBytes =
+              (codec::snes::kStreamedNoiseZoneLoopEnd2 - codec::snes::kStreamedNoiseZoneLoopStart2) / 28 * 16;
+          check(runBytes == zoneRunBytes,
+                "the SRCN-7 row carries one whole zone window (" + std::to_string(runBytes) +
+                    " bytes), the same fixture takes every route plays");
           bool slot7Animated = false;
           for (const auto& candidate : bank->streamedSamples) {
             if (candidate.loopAddress == slot7.spuLoop) slot7Animated = true;
@@ -1034,24 +1059,31 @@ int main(int argc, char** argv) {
           return pcm;
         };
         const std::vector<std::int16_t> quiet = renderQuiet(*bank, converted.value);
-        bool haveQuietWave = false;
-        unsigned quietRate = 44100;
-        std::vector<std::int16_t> quietReference =
-            readWavMono(std::string(AKSEQ_WAVE_DIR) + "/noise2.wav", &quietRate, &haveQuietWave);
+        // THE AUDIBLE BAR IS THE FIXTURE'S OWN SOUND NOW (the user ruled the ff5noise sound "the
+        // sample we need for FF5 / 6 / CT", and the whine report retired the noise2 substitute): the
+        // seed's periodic loop measures LOW flatness BY DESIGN -- the cartridge's own capture
+        // (scratch/ff5_stream/musica_hw.wav, the user's live recording) measures ~0.0014 -- so the
+        // old "flatness > 0.05 = noise" bar condemned the true sound. What pins the whine fix here:
+        // the render is NOT the sine class (which is what the >16 kHz hash folded down to), and its
+        // flatness sits in the fixture-take class, far from both extremes. The oracle capture is
+        // printed for information when present.
+        bool haveOracleWave = false;
+        unsigned oracleRate = 44100;
+        std::vector<std::int16_t> oracleCapture =
+            readWavMono(std::string(AKSEQ_WAVE_DIR) + "/musica_hw.wav", &oracleRate, &haveOracleWave);
         const double quietFlatness = spectralFlatness(quiet, 44100, 44100.0);
-        if (haveQuietWave && !quietReference.empty()) {
-          const double referenceFlatness = spectralFlatness(quietReference, 500, static_cast<double>(quietRate));
-          std::printf("      Quiet Beach channel 6 solo flatness %.4f (reference recording %.4f)\n",
-                      quietFlatness, referenceFlatness);
-          check(quietFlatness > 0.05,
-                "Quiet Beach's streamed channel is NOISE by spectral flatness (a loop tone measures near 0)");
-          check(quietFlatness > referenceFlatness * 0.5,
-                "and its flatness is in the reference recording's range, not a narrow tone");
+        if (haveOracleWave && !oracleCapture.empty()) {
+          const double oracleFlatness =
+              spectralFlatness(oracleCapture, 500, static_cast<double>(oracleRate));
+          std::printf("      Quiet Beach channel 6 solo flatness %.4f (cartridge capture %.4f)\n",
+                      quietFlatness, oracleFlatness);
         } else {
-          std::printf("      Quiet Beach channel 6 solo flatness %.4f (no reference WAV to compare)\n",
+          std::printf("      Quiet Beach channel 6 solo flatness %.4f (no cartridge capture WAV)\n",
                       quietFlatness);
-          check(quietFlatness > 0.05, "Quiet Beach's streamed channel is NOISE by spectral flatness");
         }
+        check(quietFlatness > 0.002 && quietFlatness < 0.08,
+              "Quiet Beach's streamed channel is the fixture's own periodic sound -- not the whine "
+              "class (a near-pure sine measures ~0) and not a substituted broadband recording");
       }
     }
   }

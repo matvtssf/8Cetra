@@ -1897,11 +1897,7 @@ std::shared_ptr<const AkaoBank> buildSnesSpcSlotBankForImport(std::span<const st
       // decoded RMS, read by the same `bankRowDecodedRms` the ROM route uses -- the two routes build
       // byte-identical banks, so the gain cannot differ between them.
       std::string zoneDetail;
-      if (installNoiseKeyZones(bank, r, codec::snes::kStreamedNoiseBrightReferencePcm,
-                               codec::snes::kStreamedNoiseBrightReferenceCount,
-                               codec::snes::kStreamedNoiseBrightLongLoopStartSample,
-                               codec::snes::kStreamedNoiseBrightLongLoopEndSample,
-                               bankRowDecodedRms(bank, r), &zoneDetail)) {
+      if (installFf5NoiseKeyZones(bank, r, &zoneDetail)) {
         ++zonedNoiseRows;
         streamedNote += "; the FF5/SD2 seed row now carries the plan's three key zones: " + zoneDetail;
       } else {
@@ -1917,11 +1913,7 @@ std::shared_ptr<const AkaoBank> buildSnesSpcSlotBankForImport(std::span<const st
     // sample with the same bright recording the FF5/SD2 seed row carries, at the row's own level, so
     // FF6 and CT keep one noise instrument across all three driver routes (.spc, FF6 ROM, CT ROM).
     std::string zoneDetail;
-    if (installNoiseKeyZones(bank, r, codec::snes::kStreamedNoiseBrightReferencePcm,
-                             codec::snes::kStreamedNoiseBrightReferenceCount,
-                             codec::snes::kStreamedNoiseBrightLongLoopStartSample,
-                             codec::snes::kStreamedNoiseBrightLongLoopEndSample,
-                             bankRowDecodedRms(bank, r), &zoneDetail)) {
+    if (installFf5NoiseKeyZones(bank, r, &zoneDetail)) {
       ++zonedNoiseRows;
       streamedNote += "; the FF6/CT slot-4 streamed-noise row carries the plan's key zones: " + zoneDetail;
     } else {
@@ -1992,7 +1984,7 @@ std::shared_ptr<const AkaoBank> buildSnesSpcSlotBankForImport(std::span<const st
         // the ZONE form (docs/172 section 6): the same long loop the single-row replacement appended, plus
         // the mid/low zone rows the plan's keys 45..64 / 0..44 play instead of 0.06x rumble.
         std::string noiseDetail;
-        if (installNoiseKeyZones(bank, slot7Row, &noiseDetail)) {
+        if (installFf5NoiseKeyZones(bank, slot7Row, &noiseDetail)) {
           ++zonedNoiseRows;
           streamedNote +=
               "; the CT streamed-noise instrument is SRCN 7 (the user's \"channel 6 / SC 07\"): " + noiseDetail;
@@ -2555,11 +2547,7 @@ std::shared_ptr<const AkaoBank> buildSnesRomSlotBankForImport(std::span<const st
       const std::span<const std::uint8_t> payload = rom.subspan(art.sourceBrrOffset, art.sourceBrrBytes);
       if (!isStreamedNoisePayload(payload)) continue;
       std::string zoneDetail;
-      if (installNoiseKeyZones(bank, row, codec::snes::kStreamedNoiseBrightReferencePcm,
-                               codec::snes::kStreamedNoiseBrightReferenceCount,
-                               codec::snes::kStreamedNoiseBrightLongLoopStartSample,
-                               codec::snes::kStreamedNoiseBrightLongLoopEndSample,
-                               bankRowDecodedRms(bank, row), &zoneDetail)) {
+      if (installFf5NoiseKeyZones(bank, row, &zoneDetail)) {
         ++ctRomZonedRows;
       }
     }
@@ -2583,7 +2571,7 @@ std::shared_ptr<const AkaoBank> buildSnesRomSlotBankForImport(std::span<const st
           // THE ZONE FORM of the redirect, matching what the snapshot route now installs (the plan's
           // three key zones over the same long loop) -- the parity rule above is why the two routes
           // must call the same install with the same recording.
-          (void)installNoiseKeyZones(bank, row, &ignored);
+          (void)installFf5NoiseKeyZones(bank, row, &ignored);
           break;
         }
       }
