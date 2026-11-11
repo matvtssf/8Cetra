@@ -13941,7 +13941,8 @@ void MainWindow::previewPlaySong(int row) {
       // THE PLAYBACK COPY, NOT THE DOCUMENT (docs/138 §4.6): the per-note velocity table is a side table,
       // and the Player reads it only from the sequence it is handed. `Playback::load` performs exactly this
       // expansion for the transport; the preview builds its own Player, so it calls the SAME function.
-      const bool velocityLane = previewTargetDriverId_ == "it" || previewTargetDriverId_ == "ffx";
+      const bool velocityLane = previewTargetDriverId_ == "it" || previewTargetDriverId_ == "ffx" ||
+                                previewTargetDriverId_ == "n64";
       akseq::codec::akao::Sequence moduleSequence = std::move(imported.value.sequence);
       if (!imported.value.velocities.empty()) {
         moduleSequence = akseq::ui::prepareVelocityForPlayback(moduleSequence,
@@ -18518,7 +18519,11 @@ bool MainWindow::loadN64ImportedSong(akseq::driver::ImportedSong&& imported, std
     }
     return false;
   }
-  velocities_ = std::make_shared<akseq::edit::NoteVelocities>();
+  if (!imported.velocities.empty()) {
+    velocities_ = std::make_shared<akseq::edit::NoteVelocities>(std::move(imported.velocities));
+  } else {
+    velocities_ = std::make_shared<akseq::edit::NoteVelocities>();
+  }
   importedInstrumentModel_ = std::make_shared<const akseq::config::InstrumentModel>(
       std::move(imported.instrumentModel));
   playback_.setNoteVelocities(velocities_);
@@ -18645,6 +18650,7 @@ bool MainWindow::openN64SoundEffect(int sfxIndex, QString* error) {
   song.sequence = std::move(decoded.value.sequence);
   song.bank = std::move(decoded.value.bank);
   song.bankLabel = std::move(decoded.value.bankLabel);
+  song.velocities = std::move(decoded.value.velocities);
   song.sourceDriverId = "n64";
   song.report = std::move(decoded.value.stats.diagnostics);
   song.versionText = std::move(decoded.value.versionText);

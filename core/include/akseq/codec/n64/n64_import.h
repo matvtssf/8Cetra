@@ -208,6 +208,7 @@
 #include "akseq/codec/n64/mml_seq.h"
 #include "akseq/codec/n64/n64_bank.h"
 #include "akseq/codec/n64/n64_set.h"
+#include "akseq/edit/effect_lanes.h"  // akseq::edit::NoteVelocities (native velocity lane)
 #include "akseq/play/akao_bank.h"
 
 #include <cstdint>
@@ -391,6 +392,7 @@ struct N64Import {
   std::vector<N64TranscodedSample> samples;                 // parallel to the program uses, when built
   std::vector<codec::akao::SourceInstrument> instrumentRows; // the Instrument pane's rows (docs/150)
   std::vector<int> programArtIds;  // parallel to bank.articulations: the source use index, -1 = none
+  akseq::edit::NoteVelocities velocities;  // per-note velocity table (native velocity lane)
 };
 
 // THE SEQUENCE-ONLY IMPORT (docs/168 N1's acceptance path).

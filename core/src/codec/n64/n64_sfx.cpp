@@ -1754,9 +1754,17 @@ struct ZeldaEngineBankPrep {
     return failure<N64Import>(Code::CorruptHeader,
                               "sfx " + row.id + ": the row carries no Sequence blob index to read its script from");
   }
+  // CHANNEL CONTEXT: In sequence 0, each engine bank is bound to its own designated sequence channel:
+  // Bank 0 (player) -> Channel 0, Bank 1 (item) -> Channel 3, Bank 2 (environment) -> Channel 5,
+  // Bank 3 (enemy) -> Channel 8, Bank 4 (system) -> Channel 11, Bank 5 (ocarina) -> Channel 13,
+  // Bank 6 (voice) -> Channel 14.
+  static constexpr int kZeldaEngineBankDefaultChannels[kN64SfxZeldaEngineBankCount] = {0, 3, 5, 8, 11, 13, 14};
+  const int channel = options.zeldaEngineScriptChannel > 0
+                          ? options.zeldaEngineScriptChannel
+                          : kZeldaEngineBankDefaultChannels[row.engineBank];
   MmlDecodeStats decodeStats;
   auto decoded = decodeChannelScriptAtOffset(set, blobIndex, row.scriptOffset,
-                                             options.zeldaEngineScriptChannel, abi, &decodeStats);
+                                             channel, abi, &decodeStats);
   if (!decoded.ok()) {
     return failure<N64Import>(decoded.error.code, "sfx " + row.id + ": " + decoded.error.detail);
   }
@@ -1796,7 +1804,7 @@ struct ZeldaEngineBankPrep {
                  std::to_string(row.soundrefEntry) + " -> channel script at sequence offset " +
                  hexValue(row.scriptOffset, 4) + " (docs/166 §9.4)");
   out.stats.note("sfx: decoded the row's channel/layer walk in the context of channel " +
-                 std::to_string(options.zeldaEngineScriptChannel) + ": " +
+                 std::to_string(channel) + ": " +
                  std::to_string(decodeStats.commands) + " command(s), " + std::to_string(decodeStats.notes) +
                  " note(s), " + std::to_string(decodeStats.unknownCommands) + " unknown byte(s), " +
                  std::to_string(decodeStats.truncatedReads) + " truncation(s), " +

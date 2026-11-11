@@ -651,6 +651,7 @@ struct PendingTrack {
   std::vector<Event> events;  // channel controls + layer events, unsorted until finalisation
   std::vector<BendPoint> layerBends;  // this layer's own bendfine/bend/freqscale timeline (the carry)
   std::vector<GlideSpan> glides;  // this layer's portamento glide-ins (the layer walk records them)
+  std::vector<int> noteVelocities;  // parallel to notes in track.events (in creation / tick order)
   int endTick = 0;
   int notes = 0;
 };
@@ -971,6 +972,7 @@ PendingTrack mapLayerTrack(const std::vector<Event>& channelControls, const MmlL
       note.deltaTime = std::max(plan.noteTicks, 1);
       note.operandBytes = 0;
       track.events.push_back(note);
+      track.noteVelocities.push_back(command.velocity);
       ++track.notes;
       ++stats.notes;
       // THE PORTAMENTO GLIDE (seqplayer.c:951-1014, recorded above the switch): the note sounds from
@@ -2333,6 +2335,18 @@ void mapDecodedSequence(const MmlSequence& mml, const MmlAbi& abi, const N64Impo
       }
     }
     stats.emittedEvents += static_cast<int>(pendingTrack.events.size());
+    const auto trackIndex = static_cast<std::uint8_t>(out.sequence.tracks.size());
+    std::size_t velIdx = 0;
+    for (const Event& ev : pendingTrack.events) {
+      if (ev.category != Category::Note) continue;
+      if (velIdx < pendingTrack.noteVelocities.size()) {
+        const int vel = pendingTrack.noteVelocities[velIdx++];
+        if (vel >= 0) {
+          out.velocities.set(trackIndex, ev.offset,
+                             clampInt(vel, edit::NoteVelocities::kMin, edit::NoteVelocities::kMax));
+        }
+      }
+    }
     modelTrack.events = std::move(pendingTrack.events);
     out.sequence.tracks.push_back(std::move(modelTrack));
   }

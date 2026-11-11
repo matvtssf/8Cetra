@@ -1747,14 +1747,11 @@ bool Playback::load(const akseq::codec::akao::Sequence& seq, const std::vector<s
   // THE SUSTAIN PEDAL (model 0xFB SustainPedal, edited in the effect rack's Sustain tab). The Player
   // moves a note-off that lands under the pedal to the pedal-up tick at cue-build time; the option is
   // on by default and exists so a check can prove the flag changes the schedule (ffx_effects does).
-  // PER-NOTE VELOCITY LANE (user directive 2026-10-24): "Velocity should be
-  // limited to the Impulse Tracker and the FF10 output drivers (all other
-  // drivers will merge it into the volume/expression levels)." The lane is a
-  // property of the OUTPUT driver — ffx (Square PS2/SPU2) and it (Impulse
-  // Tracker) keep velocity as its own factor in the gain product; every other
-  // target plays the pre-velocity volume×expression scalar it always did.
+  // PER-NOTE VELOCITY LANE (user directive 2026-10-24, expanded 2026-11-11 for N64):
+  // Velocity is supported on ffx (Square PS2/SPU2), it (Impulse Tracker), and n64 (Nintendo 64).
   options.noteVelocityLane =
-      playbackTargetDriverId_ == "ffx" || playbackTargetDriverId_ == "it";
+      playbackTargetDriverId_ == "ffx" || playbackTargetDriverId_ == "it" ||
+      playbackTargetDriverId_ == "n64";
   // ---- THE PITCH-RANGE POLICY, FROM THE SOURCE WHEN THE SOURCE IS AN S-DSP SONG ----
   //
   // The user, 2026-10-22: "Voice of Lavos' pitch modulation ... it's not working because the pitch is
