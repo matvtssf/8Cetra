@@ -13,7 +13,7 @@ same change that creates it — an index that lags is worse than no index, becau
   document wins.**
 - **[driver-status.md](driver-status.md)** — the bilingual driver-status list the app shows in
   Help ▸ Driver Status. Editable data, not code: edit and restart, no rebuild.
-- **[releases/](releases/)** — what each shipped version contains (0.8.0 … 0.8.8).
+- **[releases/](releases/)** — what each shipped version contains (0.8.0 … 0.8.9).
 - **[158-hub-is-the-editor-decision.md](158-hub-is-the-editor-decision.md)** and
   **[159-phase2-hub-live-document-plan.md](159-phase2-hub-live-document-plan.md)** — the current
   edit-model direction: the neutral hub is the editor's document for every opened song, input
