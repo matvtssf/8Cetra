@@ -262,12 +262,15 @@ void InstrumentDestinationsDialog::rebuildDestTable() {
   // the row says where THAT driver keeps the effect, and a Super Famicom target keeps an ECHO where a
   // PlayStation target keeps a REVERB (the user's rule, 2026-10-19). The target is re-selected here rather
   // than only at construction because `rebuildDestTable` runs on every picker change.
+  // THE HARDWARE QUESTION, NOT THE AKAO FAMILY (2026-11-12, the io-driver audit): the N-SPC and Suzuki
+  // targets (actraiser/actraiser2/smw/sd2/sd3/smrpg) are not AKAO, so the family test answered None and
+  // their rows said REVERB — the PS1's word — for effect storage that lives in the S-DSP's echo registers.
+  // `isSdspHardwareVersion` is the shared predicate the playback path's own switch uses.
   const akseq::config::MusicSystemDriver* targetDriver =
       akseq::config::driverById(targetDriverId().toStdString());
   const bool targetSnes =
       targetDriver != nullptr &&
-      akseq::config::akaoVersionFamily(targetDriver->akaoVersion) ==
-          akseq::config::AkaoVersionFamily::Snes;
+      akseq::config::isSdspHardwareVersion(targetDriver->akaoVersion);
   table_->setRowCount(akseq::config::kInstrumentEffectCount);
   for (int i = 0; i < akseq::config::kInstrumentEffectCount; ++i) {
     const akseq::config::InstrumentEffectPlan& row = plan[static_cast<std::size_t>(i)];

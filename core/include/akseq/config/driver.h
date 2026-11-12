@@ -212,6 +212,30 @@ enum class AkaoVersionFamily : std::uint8_t {
   return AkaoVersionFamily::None;
 }
 
+// THE VERSIONS WHOSE RUNNING HARDWARE IS THE SFC'S SPC700 + S-DSP, whether or not the driver is an AKAO
+// one: AKAO's SNES generations AND the N-SPC / Suzuki SPC700 engines (docs/132-134). This is the HARDWARE
+// question — "does this driver keep an echo, play the S-DSP's 14-bit wrapping pitch register and sound on
+// eight voices" — which `akaoVersionFamily` deliberately answers None for N-SPC/Suzuki so that no AKAO
+// capability comparison can treat them as AKAO. The playback path and the song-list preview carried local
+// switch lambdas with exactly these cases (the 2026-10-25 and 2026-11-07 hardware fixes); this is the one
+// predicate they all mean, so a fourth generation cannot be forgotten at one call site again.
+// MEASURED 2026-11-12 (the io-driver audit): the instrument destinations table still asked the family
+// question, so an actraiser/SMW/SMRPG target's effect rows said REVERB where the driver keeps an ECHO.
+[[nodiscard]] constexpr bool isSdspHardwareVersion(AkaoVersion version) noexcept {
+  switch (version) {
+    case AkaoVersion::SnesV1:
+    case AkaoVersion::SnesV2:
+    case AkaoVersion::SnesV3:
+    case AkaoVersion::SnesV4:
+    case AkaoVersion::NinSpcSpc700:
+    case AkaoVersion::SuzukiSnes:
+      return true;
+    default:
+      // The PlayStation/PS2/N64/IT/2A03 rows and Unknown.
+      return false;
+  }
+}
+
 // HOW A DRIVER DECIDES WHICH VOICE A NOTE USES. This is the user's own distinction, stated twice:
 // "channels are typically mapped 1 to 1 in this driver", and of FF8/FF9 "it doesn't map, it just
 // finds the lowest channel priority and utilizes that, it doesn't matter what channel it is."
@@ -853,17 +877,29 @@ inline constexpr std::string_view kDefaultDriverId = "ff7";
 // WHICH DRIVERS ARE THE SNES WRITER FAMILY
 // =============================================================================
 //
-// THE IDS THAT OWN AN AKAO SNES (.spc) OUTPUT WRITER: "ff4" (V1), "ff5" (V3), "ff6" (V4) and "ct"
-// (Chrono Trigger's rearranged V4-CT — docs/94). This predicate lives HERE, in the catalogue header, so the
-// registry, the shell and the tests ask one question instead of each spelling a four-way `id == ...` chain;
-// the shell's local predicate was the same list and drifted the moment `ct` was added (it compiled only
-// because the two lists happened to be edited in separate places).
+// THE IDS THAT OWN AN SNES (.spc) OUTPUT WRITER: the AKAO SNES generations — "ff4" (V1), "ff5" (V3),
+// "ff6" (V4), "ct" (Chrono Trigger's rearranged V4-CT — docs/94) and "rd" (Radical Dreamers' BSGAME
+// minor — docs/137) — AND the non-AKAO SPC700 writers that produce the same snapshot container:
+// "actraiser"/"actraiser2"/"smw" (N-SPC, docs/132) and "sd2"/"sd3"/"smrpg" (Suzuki, docs/133/134).
+// MEASURED 2026-11-12 (the io-driver audit): the predicate still listed only the five AKAO ids, so
+// `exportPsfWithOutputDriver`'s family test routed all six newer writers into the PSF path, where
+// `writePsf` refuses an SpcSnapshot by name — an ActRaiser/SMW/SD2/SD3/SMRPG export was impossible
+// from both the dialog and `--export-psf` ("no driver-base document was chosen" through the PSF base
+// hunt). This predicate lives HERE, in the catalogue header, so the registry, the shell and the tests
+// ask one question instead of each spelling an eleven-way `id == ...` chain; the shell's local
+// predicate was the same list and drifted the moment `ct` was added (it compiled only because the two
+// lists happened to be edited in separate places) — this widening is that drift, closed.
 //
-// IT IS NOT `akaoVersionFamily(...) == Snes`: the version family says which HARDWARE a generation runs on, and
-// several drivers (the PlayStation rows like "ff5psx"/"ff6psx") are PlayStation systems whose SOURCE is a
-// SNES game — they must not be treated as SNES writers. The id is the writer's own identity.
+// IT IS NOT `akaoVersionFamily(...) == Snes`: the version family says which HARDWARE a generation
+// runs on AND deliberately answers None for N-SPC/Suzuki (they are not AKAO, so no AKAO capability
+// comparison may treat them as one), and several drivers (the PlayStation rows like
+// "ff5psx"/"ff6psx") are PlayStation systems whose SOURCE is a SNES game — they must not be treated
+// as SNES writers. The id is the writer's own identity, and every id here registers a writer whose
+// `encode` returns `OutputForm::SpcSnapshot`.
 [[nodiscard]] constexpr bool isSnesWriterDriverId(std::string_view id) noexcept {
-  return id == "ff4" || id == "ff5" || id == "ff6" || id == "ct" || id == "rd";
+  return id == "ff4" || id == "ff5" || id == "ff6" || id == "ct" || id == "rd" ||
+         id == "actraiser" || id == "actraiser2" || id == "smw" ||
+         id == "sd2" || id == "sd3" || id == "smrpg";
 }
 
 // The AKAO version's own name, for a provenance line in the UI. Untranslated, like an error code:

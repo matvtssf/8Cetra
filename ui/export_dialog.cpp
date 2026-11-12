@@ -60,15 +60,18 @@ QSpinBox* makeSeconds(QWidget* parent, double value, int maxSeconds) {
 }
 
 // THE FORMAT THE CHOSEN WRITER ACTUALLY PRODUCES (docs/87 §1, the user's report: "The export modal needs
-// to show 'SPC' instead of 'PSF' when exporting in FF4 5 or 6 drivers"). The FF4/FF5/FF6 output drivers
-// return a complete SPC700 snapshot (`OutputForm::SpcSnapshot`), not a PSF container, so the modal must
-// call the format SPC. The predicate is the registry's own family test, not a list of ids, so the next
-// SNES writer is labelled correctly without a second edit here.
+// to show 'SPC' instead of 'PSF' when exporting in FF4 5 or 6 drivers"). The SNES output drivers — the
+// AKAO SNES generations AND the N-SPC/Suzuki SPC700 writers — return a complete SPC700 snapshot
+// (`OutputForm::SpcSnapshot`), not a PSF container, so the modal must call the format SPC.
+// MEASURED 2026-11-12 (the io-driver audit): the version-family test here answered None for
+// NinSpcSpc700/SuzukiSnes (deliberately — they are not AKAO), so an actraiser/actraiser2/smw/sd2/sd3/
+// smrpg target was labelled PSF and offered the PSF save filter for what is an .spc file. The writer
+// identity is the registry's own `isSnesWriterDriverId` — the one list the shell's export dispatch
+// keys on — so the label and the dispatch cannot disagree again.
 bool driverWritesSpc(const QString& driverId) {
   if (driverId.isEmpty()) return false;
   const akseq::driver::OutputDriver* driver = akseq::driver::outputDriverById(driverId.toStdString());
-  return driver != nullptr &&
-         akseq::config::akaoVersionFamily(driver->version()) == akseq::config::AkaoVersionFamily::Snes;
+  return driver != nullptr && akseq::config::isSnesWriterDriverId(driver->id());
 }
 
 // THE IMPULSE TRACKER WRITER PRODUCES A COMPLETE MODULE FILE, not a PSF (docs/138, `OutputForm::ModuleFile`),

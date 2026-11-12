@@ -11,6 +11,9 @@
 // than only asserting the key is non-empty. A key that is present but MISSING from the catalog would print
 // as the key's own brackets in the New Song list, which is the failure the test is there to catch.
 #include "akseq/loc/loc.h"
+// For the SPC-writer check: every id `isSnesWriterDriverId` names must register a real writer, read
+// from the output registry itself.
+#include "akseq/driver/registry.h"
 
 #include <cstdio>
 #include <string>
@@ -525,6 +528,63 @@ int main() {
   Check(channelAllocationKey(ChannelAllocation::OneToOne) !=
             channelAllocationKey(ChannelAllocation::LowestPriority),
         "OneToOne and LowestPriority have different catalogue keys");
+
+  // --- the SPC writer / S-DSP hardware predicates (the io-driver audit, 2026-11-12) ----------
+  //
+  // `isSnesWriterDriverId` is the one list the shell's export dispatch, the export modal's SPC label
+  // and the SNES->SNES bank rules all key on. MEASURED DEFECT it pins: the list used to hold only the
+  // five AKAO ids, so `exportPsfWithOutputDriver`'s family test routed the six newer .spc writers
+  // (actraiser/actraiser2/smw/sd2/sd3/smrpg) into the PSF path, where `writePsf` refuses an
+  // SpcSnapshot by name — those six exports were impossible from the dialog and `--export-psf` alike
+  // ("psf export: FAIL - no driver-base document was chosen", measured on the shipped 0.8.8 exe).
+  for (const std::string_view id : {"ff4", "ff5", "ff6", "ct", "rd", "actraiser", "actraiser2",
+                                    "smw", "sd2", "sd3", "smrpg"}) {
+    if (!isSnesWriterDriverId(id)) {
+      std::printf("  FAIL  isSnesWriterDriverId(\"%s\") is false: every id here owns an SNES .spc "
+                  "writer\n",
+                  std::string(id).c_str());
+      ++failures;
+    }
+  }
+  Check(!isSnesWriterDriverId("ff7") && !isSnesWriterDriverId("ffx") && !isSnesWriterDriverId("it"),
+        "the PlayStation/PS2/module writer ids are not SNES writer ids");
+  Check(!isSnesWriterDriverId("smas"),
+        "smas has no writer of its own (its preferred target is the smw writer, not an id here)");
+  // And every id the predicate names actually registers a writer whose output is a snapshot.
+  for (const akseq::driver::OutputDriver* writer : akseq::driver::outputDrivers()) {
+    const std::string id(writer->id());
+    if (isSnesWriterDriverId(id)) {
+      const MusicSystemDriver* row = driverById(id);
+      if (row == nullptr || !isSdspHardwareVersion(row->akaoVersion)) {
+        std::printf("  FAIL  writer '%s' is an SNES writer id but its catalogue row is not S-DSP "
+                    "hardware\n",
+                    id.c_str());
+        ++failures;
+      }
+    }
+  }
+  // `isSdspHardwareVersion` is the HARDWARE question the effect vocabulary and the pitch policy ask:
+  // it must include the non-AKAO SPC700 engines (N-SPC docs/132, Suzuki docs/134) that the AKAO family
+  // predicate deliberately answers None for.
+  for (const AkaoVersion version :
+       {AkaoVersion::SnesV1, AkaoVersion::SnesV2, AkaoVersion::SnesV3, AkaoVersion::SnesV4,
+        AkaoVersion::NinSpcSpc700, AkaoVersion::SuzukiSnes}) {
+    if (!isSdspHardwareVersion(version)) {
+      std::printf("  FAIL  isSdspHardwareVersion(%d) is false: this version runs on the S-DSP\n",
+                  static_cast<int>(version));
+      ++failures;
+    }
+  }
+  Check(isSdspHardwareVersion(AkaoVersion::Unknown) == false &&
+            isSdspHardwareVersion(AkaoVersion::V1_0) == false &&
+            isSdspHardwareVersion(AkaoVersion::SquarePs2) == false &&
+            isSdspHardwareVersion(AkaoVersion::N64Mml) == false &&
+            isSdspHardwareVersion(AkaoVersion::Nes2A03) == false,
+        "PS1/PS2/N64/2A03/unknown versions are not S-DSP hardware");
+  Check(akaoVersionFamily(AkaoVersion::NinSpcSpc700) == AkaoVersionFamily::None &&
+            akaoVersionFamily(AkaoVersion::SuzukiSnes) == AkaoVersionFamily::None,
+        "the family predicate still answers None for N-SPC/Suzuki: the hardware widening must not "
+        "make them AKAO");
 
   if (failures == 0) {
     std::printf("driver_registry: all checks passed\n");

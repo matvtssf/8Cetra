@@ -2576,3 +2576,11 @@ io.filter.n64Rom = N64 ROM files (*.z64 *.n64 *.v64)
 io.filter.usf = N64 USF sets (*.miniusf *.usf *.usflib)
 status.n64.loaded = N64: {title} — {songs} song(s) from {file}; choose another song in the Song List
 songlist.badge.n64 = N64
+
+# --- the local library cache question (the user, 2026-11-12) -------------------------------
+#. Title of the question a folder/ROM/one-song load asks before writing the local library cache.
+library.cache.title = Save Local Library Cache
+#. The question for a FULL load (a ROM, a disc, a whole-library set): the cache holds everything this load brought.
+library.cache.ask.full = Save a local cache of {game} in the library?\n\nThe cache holds this load's sound data (from {file}), so future sessions open without rebuilding it and exports can find the driver later.
+#. The question for an INDIVIDUAL-SONG cache that is thinner than the full library's (one .miniusf, one extracted song): the warning the user asked for.
+library.cache.ask.single = Save a local cache of {game} in the library?\n\nThis cache is built from one song ({file}). Loading the full library instead — the whole folder, ROM or disc rather than an individual song — gives a fuller cache.
