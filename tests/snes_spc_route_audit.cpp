@@ -516,10 +516,15 @@ int wavMode(const std::string& game, const fs::path& spcPath, int track, const f
         using Cat = akseq::codec::akao::Category;
         const bool note = e.category == Cat::Note || e.category == Cat::Tie;
         const bool slide = e.category == Cat::Control && e.opcode == 0xA4;
-        if (note || slide) {
+        // THE VIBRATO EVENTS (docs/175 WP-D): when the vibrato arms and its delay operand, next
+        // to the notes it serves -- the delay-law measurement needs exactly this pairing.
+        const bool vib = e.category == Cat::Control &&
+                         (e.opcode == 0xB4 || e.opcode == 0xB5 || e.opcode == 0xB6);
+        if (note || slide || vib) {
           std::printf("  t=%5d %-4s key=%3d dt=%4d dur=%4d op=%02X op1=%3d sop=%4d\n", e.tick,
-                      note ? (e.category == Cat::Note ? "NOTE" : "TIE") : "SLID", e.key, e.deltaTime,
-                      e.duration, e.opcode, e.operand, e.signedOperand);
+                      slide ? "SLID" : vib ? (e.opcode == 0xB4 ? "VIBD" : "VIB") :
+                                              (e.category == Cat::Note ? "NOTE" : "TIE"),
+                      e.key, e.deltaTime, e.duration, e.opcode, e.operand, e.signedOperand);
           if (++shown >= 2000) break;
         }
       }

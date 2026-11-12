@@ -3865,6 +3865,169 @@ void ctPitchBendsSymmetryAndRender() {
   }
 }
 
+// --- V: A PURE-SFX CT CAPTURE IS NOT FF4 MUSIC (docs/175 WP-K) --------------------------------------
+//
+// `CTSNES/999 Ozzie Laugh.spc` is the corpus's ONE snapshot with no song region: its V4-CT header at ARAM
+// $2000 reads D == E == $8AF2, which is what the V4 probe refuses with "empty track region". It is a capture
+// of the DRIVER MID-EFFECT, and the driver's own zero-page cursors say WHICH effect: dp $1E/$1F and dp
+// $20/$21 land inside the two streams of effect id **$6B** ("Evil laugh" in the 2005 CT sound-effect pack's
+// names) -- the file's own ID666 title, "Ozzie Laugh", is the same sound. The capture's ARAM $2F00..$46FF is
+// byte-identical to the cartridge's resident effect bank at ROM 0x07430B (measured here), so the effect would
+// be decodable from either source.
+//
+// THE DEFECT THIS PINS. The open path refuses the file BY NAME (docs/94 section 4, `openV4Spc`'s own
+// comment: "a snapshot that carries a game's V4 driver cannot be another game's music reader"). The Song
+// List PREVIEW did not: `previewSpcBytesCore` tests `probeFf6SpcAram(...).isFf6`, which is FALSE for this
+// image (the probe reports `driverAramBase != 0` with an unreadable song), so it falls through the SD2/FF5
+// probes to the FF4 V1 branch -- `buildFf4SpcBankForImport` + `decodeSpcToFf7` -- and walks the V4-CT
+// driver's SFX data as if it were eight FF4 track pointers. That is the "silent misroute" the open path's
+// comment records as found and fixed; it is still live on the preview path, and what it renders is a short
+// train of garbage FF4 attacks: clicks, not a laugh.
+//
+// THE RULE. The FF4 V1 snapshot decoder must refuse an image that does not carry FF4's V1 driver image at
+// `kDriverPatternAram` ($0C71) -- `ff4DriverImageInAram`, the discriminator censused 2026-10-24 as EXACT
+// over every corpus in this tree: 67 of 67 FF4 snapshots match, 0 of 802 non-FF4 snapshots do (the header's
+// own comment carries the numbers). An FF4 image always has it: a real snapshot, an 8Cetra export (which
+// re-uses its base snapshot's driver) and the FF4 sound-effect decoder's synthesised image (which copies the
+// ROM driver to ARAM $0800..$1FFF) all do. A CT/FF5/SD2/N-SPC image cannot.
+void ctSfxCaptureIsNotFf4() {
+  std::printf("V. a pure-SFX CT capture is not FF4 music (999 Ozzie Laugh, docs/175 WP-K)\n");
+  const std::string path = fixturePath("999 Ozzie Laugh.spc");
+  const std::vector<std::uint8_t> bytes = readFile(path);
+  if (bytes.empty()) {
+    std::printf("  SKIP  %s is absent\n", path.c_str());
+    return;
+  }
+  const auto parsed = snes::SpcSnapshot::fromBytes(bytes);
+  Check(parsed.ok(), "999 Ozzie Laugh.spc parses as an SPC snapshot");
+  if (!parsed.ok()) return;
+  const std::span<const std::uint8_t> aram = parsed.value.aram();
+  const auto word = [aram](std::size_t at) {
+    return static_cast<std::uint16_t>(aram[at] | (aram[at + 1] << 8));
+  };
+
+  // ---- 1. THE SHAPE: the V4-CT driver is there, the song region is not ---------------------------------
+  const snes::Ff6AramProbe probe = snes::probeFf6SpcAram(aram);
+  Check(!probe.isFf6 && probe.driverAramBase != 0,
+        "the capture carries a V4-CT driver image at ARAM $" + std::to_string(probe.driverAramBase) +
+            " but no readable song: " + probe.reason);
+  Check(probe.reason.find("empty track region") != std::string::npos,
+        "the V4 probe's refusal names the EMPTY TRACK REGION (D == E); got: " + probe.reason);
+  Check(word(0x2000) == word(0x2002),
+        "the empty track region is D == E at ARAM $2000 against the header's own words; got $" +
+            std::to_string(word(0x2000)) + " / $" + std::to_string(word(0x2002)));
+
+  // ---- 2. WHICH EFFECT: the driver's live cursors resolved through the ARAM $2F00 table ---------------
+  //
+  // Every non-zero table word names a stream start. Sorting every stream start and bracketing a cursor in
+  // [its stream, the next stream) is the rule docs/130 section 3 used to join an oracle capture's cursors to
+  // its id (measured there on 0x41/0x54/0xBE/0xFE/0x9B/0x80); the cursors are the driver's per-voice stream
+  // program counters, so a cursor cannot be "between" entries unless the entry owns it.
+  std::vector<std::pair<std::uint16_t, int>> streams;  // (stream start, effect id)
+  for (int id = 0; id < 256; ++id) {
+    const std::uint16_t first = word(0x2F00u + 4u * static_cast<std::size_t>(id));
+    const std::uint16_t second = word(0x2F00u + 4u * static_cast<std::size_t>(id) + 2u);
+    if (first != 0) streams.emplace_back(first, id);
+    if (second != 0 && second != first) streams.emplace_back(second, id);
+  }
+  std::sort(streams.begin(), streams.end());
+  std::vector<std::uint16_t> starts;
+  starts.reserve(streams.size());
+  for (const auto& entry : streams) starts.push_back(entry.first);
+  const auto effectAtCursor = [&streams, &starts](std::uint16_t cursor) {
+    const auto after = std::upper_bound(starts.begin(), starts.end(), cursor);
+    if (after == starts.begin()) return -1;
+    const std::size_t index = static_cast<std::size_t>(after - starts.begin()) - 1;
+    const std::uint16_t next = index + 1 < starts.size() ? starts[index + 1] : 0x4700u;
+    if (cursor < streams[index].first || cursor >= next) return -1;
+    return streams[index].second;
+  };
+  const std::uint16_t cursor0 = word(0x1E);
+  const std::uint16_t cursor1 = word(0x20);
+  const int effect0 = effectAtCursor(cursor0);
+  const int effect1 = effectAtCursor(cursor1);
+  Check(effect0 == 0x6B && effect1 == 0x6B,
+        "the driver's live cursors dp $1E/$1F = $" + ([](std::uint16_t v) {
+          char buf[8];
+          std::snprintf(buf, sizeof buf, "%04X", v);
+          return std::string(buf);
+        })(cursor0) + " and dp $20/$21 = $" + ([](std::uint16_t v) {
+          char buf[8];
+          std::snprintf(buf, sizeof buf, "%04X", v);
+          return std::string(buf);
+        })(cursor1) + " are both inside effect $6B's two streams; resolved $" +
+            std::to_string(effect0) + " / $" + std::to_string(effect1));
+  // dp $8E IS STALE IN A GAME-PLAY CAPTURE, and that is why the cursors -- not it -- are the identification.
+  // The 183 single-effect oracle captures carry the played id in dp $8E because the driver was started for
+  // one effect; this file is a game-state dump, and $8E still holds 0xA4 while the cursors are in $6B.
+  std::printf("  measured: effect $6B (title \"Evil laugh\"), cursors $%04X/$%04X; dp $8E = $%02X is the "
+              "STALE last-effect cell, not this effect\n",
+              cursor0, cursor1, aram[0x8E]);
+
+  // ---- 3. THE EFFECT BANK IS THE CARTRIDGE'S OWN BLOCK (so the capture is a full sound-effect machine) --
+  {
+    const std::vector<std::uint8_t> rom = readCtRom();
+    constexpr std::size_t kBankRom = 0x07430B;
+    constexpr std::size_t kBankBytes = 0x1800;
+    constexpr std::size_t kBankAram = 0x2F00;
+    if (rom.size() >= kBankRom + kBankBytes) {
+      std::size_t differing = 0;
+      for (std::size_t i = 0; i < kBankBytes; ++i) {
+        if (aram[kBankAram + i] != rom[kBankRom + i]) ++differing;
+      }
+      Check(differing == 0,
+            "the capture's ARAM $2F00..$46FF is the cartridge's resident effect bank (ROM 0x07430B) byte for "
+            "byte; " + std::to_string(differing) + " byte(s) differ");
+    } else {
+      std::printf("  SKIP  the cartridge is absent, so the effect bank's byte identity is not checked\n");
+    }
+  }
+
+  // ---- 4. THE DISCRIMINATOR: this image does NOT carry FF4's V1 driver image ---------------------------
+  Check(!snes::ff4DriverImageInAram(aram),
+        "the capture does NOT carry FF4's V1 driver image at ARAM $0C71, so it cannot be FF4 music");
+
+  // ---- 5. THE V4 READER ALREADY REFUSES IT BY NAME (the correct half that exists) ---------------------
+  const auto v4Decoded = snes::decodeFf6SpcToFf7(parsed.value);
+  Check(!v4Decoded.ok(),
+        "the V4 reader refuses the pure-SFX capture rather than decoding it as a song: " +
+            (v4Decoded.ok() ? std::string("it DECODED ").append(std::to_string(convertedNoteCount(v4Decoded.value))).append(" note(s)") : v4Decoded.error.detail));
+
+  // ---- 6. THE PIN: the FF4 V1 reader must refuse it too ------------------------------------------------
+  //
+  // This is the exact pair of calls the Song List preview makes for this file (shell.cpp
+  // `previewSpcBytesCore`'s FF4 branch). Before the fix the decode SUCCEEDS and the preview renders a click
+  // train; after it, the preview has no sequence and stops. The bank build is measured as well so the
+  // refusal cannot be mistaken for "the bank was empty all along".
+  std::string bankDetail;
+  const auto ff4Bank = akseq::play::buildFf4SpcBankForImport(bytes, &bankDetail);
+  snes::SnesConvertOptions ff4Options{};
+  ff4Options.replaceSoundbank = true;
+  ff4Options.songId = 1;
+  const auto ff4Decoded = snes::decodeSpcToFf7(bytes, ff4Options);
+  std::string detail = "the FF4 V1 reader REFUSES the pure-SFX CT capture (the preview's misroute)";
+  if (ff4Decoded.ok()) {
+    std::size_t notes = 0;
+    std::size_t shortest = 1u << 30;
+    int firstTick = -1;
+    for (const auto& track : ff4Decoded.value.tracks) {
+      for (const Event& event : track.events) {
+        if (event.category != Category::Note) continue;
+        ++notes;
+        shortest = std::min(shortest, static_cast<std::size_t>(event.duration));
+        if (firstTick < 0) firstTick = event.tick;
+      }
+    }
+    detail += "; it decoded " + std::to_string(ff4Decoded.value.tracks.size()) + " track(s) / " +
+              std::to_string(notes) + " note(s) with the shortest note " + std::to_string(shortest) +
+              " tick(s) long from a Chrono Trigger driver image (a click train, not music; bank " +
+              std::to_string(ff4Bank == nullptr ? 0 : ff4Bank->articulationCount()) + " row(s))";
+  } else {
+    detail += ": " + ff4Decoded.error.detail;
+  }
+  Check(!ff4Decoded.ok(), detail);
+}
+
 }  // namespace
 
 int main() {
@@ -3895,6 +4058,7 @@ int main() {
     ctPercussionKit();
     ctDriverItems();
     ctPitchBendsSymmetryAndRender();
+    ctSfxCaptureIsNotFf4();  // docs/175 WP-K: the pure-SFX capture must not be read as FF4 music
   } else {
     std::printf(
         "C. retail fixtures SKIPPED: %s/102 Chrono Trigger.spc or the cartridge is absent on this "
@@ -3904,6 +4068,7 @@ int main() {
     std::printf("H. the cartridge's non-song header refusals SKIPPED: the cartridge is absent\n");
     std::printf("L. the percussion kit SKIPPED: the cartridge or the 102 snapshot is absent\n");
     std::printf("M. pitch slides / vibrato / noise SKIPPED: the cartridge is absent\n");
+    std::printf("V. the pure-SFX CT capture (999 Ozzie Laugh) SKIPPED: the CTSNES fixtures are absent\n");
   }
   sampleNames();
   std::printf("ct_snes: %d check(s), %d failure(s)\n", g_checks, g_failures);

@@ -986,7 +986,10 @@ struct Sm64EnvelopeTimes {
     times.releaseHolds = true;
     times.releaseSeconds = std::numeric_limits<double>::infinity();
   } else {
-    const double level = times.sustainLevel01 * static_cast<double>(kEnvelopeMax);
+    // For percussive instruments or zero/low-sustain envelopes, release is evaluated from the
+    // nominal envelope ceiling so the release tail does not cut off instantly.
+    const double effectiveLevel01 = times.sustainLevel01 > 0.05 ? times.sustainLevel01 : 1.0;
+    const double level = effectiveLevel01 * static_cast<double>(kEnvelopeMax);
     const double ticks = level / (24.0 * static_cast<double>(releaseRate));
     times.releaseSeconds = toSeconds(static_cast<std::int32_t>(std::ceil(ticks)));
   }
@@ -1188,7 +1191,10 @@ struct EnvelopeChoice {
   // ---- release: 32 shift fields ----------------------------------------------------------------
   const int releaseShift = [&] {
     std::vector<double> candidates(32);
-    const double releaseFrom = std::max(times.sustainLevel01 * static_cast<double>(kEnvelopeMax), 1.0);
+    // Release in the SPU starts from the instantaneous envelope level at key-off. For notes keyed off
+    // during decay or with low/zero sustain, fitting against level 1.0 would choose shift 0 (instant cutoff:
+    // 0.0003s). Fitting against the envelope ceiling (kEnvelopeMax) models the decay rate / slope accurately.
+    const double releaseFrom = static_cast<double>(kEnvelopeMax);
     for (int shift = 0; shift < 32; ++shift) {
       candidates[static_cast<std::size_t>(shift)] = psxLinearDecreaseSeconds(shift, releaseFrom, 1.0);
     }
@@ -1444,15 +1450,17 @@ constexpr int kMaxLoopSnapCents = 100;
         }
       } else if (startOut == 0 && input.size() >= 28u) {
         // When looping from the very beginning (sample 0), eliminate any wrap discontinuity by fading the
-        // step difference across the tail.
-        const std::size_t fadeLen = 14u;
+        // step difference across the tail only when there is a true edge discontinuity (and not for zero-crossing waveforms).
         const std::size_t endOut = input.size();
         const double step = static_cast<double>(input[0]) - static_cast<double>(input[endOut - 1]);
-        for (std::size_t i = 0; i < fadeLen; ++i) {
-          const double alpha = static_cast<double>(i + 1) / static_cast<double>(fadeLen);
-          const std::size_t tailIdx = endOut - fadeLen + i;
-          const double blended = static_cast<double>(input[tailIdx]) + alpha * step;
-          input[tailIdx] = static_cast<std::int16_t>(std::lround(std::clamp(blended, -32768.0, 32767.0)));
+        if (std::abs(step) > 4.0) {
+          const std::size_t zeroFadeLen = std::min<std::size_t>(14u, endOut / 2u);
+          for (std::size_t i = 0; i < zeroFadeLen; ++i) {
+            const double alpha = static_cast<double>(i + 1) / static_cast<double>(zeroFadeLen);
+            const std::size_t tailIdx = endOut - zeroFadeLen + i;
+            const double blended = static_cast<double>(input[tailIdx]) + alpha * step;
+            input[tailIdx] = static_cast<std::int16_t>(std::lround(std::clamp(blended, -32768.0, 32767.0)));
+          }
         }
       }
 
@@ -3106,8 +3114,14 @@ std::vector<std::int16_t> synthesiseN64Wave(int wave) {
       case 2:  // sine
         value = std::sin(2.0 * 3.14159265358979323846 * phase);
         break;
-      case 3:  // square
-        value = phase < 0.5 ? 1.0 : -1.0;
+      case 3:  // square: 50% pulse width (decomp data.c gSquareWaveSample: 1/4 zero, 1/4 pos, 1/4 zero, 1/4 neg)
+        if (phase >= 0.25 && phase < 0.5) {
+          value = 1.0;
+        } else if (phase >= 0.75 && phase < 1.0) {
+          value = -1.0;
+        } else {
+          value = 0.0;
+        }
         break;
       case 4:  // noise: deterministic LCG, one body per cycle (reported as an approximation)
         noiseState = noiseState * 1664525u + 1013904223u;
@@ -3248,7 +3262,8 @@ constexpr double kEngineTicksPerSecondOot = 240.0;  // envelope delay unit deriv
     if (level < peak) times.decaySeconds = decaySeconds;
   }
   times.hangTerminal = envelope.terminal == Sm64EnvelopeTerminal::Hang;
-  const double release = ootDecayIndexReleaseSeconds(decayIndex, times.sustainLevel01);
+  const double effectiveLevel01 = times.sustainLevel01 > 0.05 ? times.sustainLevel01 : 1.0;
+  const double release = ootDecayIndexReleaseSeconds(decayIndex, effectiveLevel01);
   times.releaseHolds = !std::isfinite(release);
   times.releaseSeconds = release;
   return times;

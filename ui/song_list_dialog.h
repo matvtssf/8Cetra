@@ -174,6 +174,10 @@ class SongListDialog : public QDialog {
   // an override chosen before opening (e.g. an FF8 song into the FF9 writer) survives the row change.
   bool outputDriverUserChosen_ = false;
   QLabel* driverNote_ = nullptr;
+  QLabel* cacheBadge_ = nullptr;
+  class QPushButton* clearCacheBtn_ = nullptr;
+  void refreshCacheStatus();
+  void onClearCacheClicked();
   std::array<InfoRow, static_cast<std::size_t>(Field::Count)> rows_{};
 
   std::vector<std::filesystem::path> folderPaths_;

@@ -32,6 +32,13 @@ namespace akseq::driver {
 // Checks if an executable driver engine is already stored locally for this driver.
 [[nodiscard]] bool hasDriverEngine(std::string_view driverId);
 
+// Checks if a local cache (driver engine or sound bank) has been saved locally for this game/driver.
+[[nodiscard]] bool hasGameCache(std::string_view gameId);
+
+// Removes the local cached library / driver for `gameId` so it can be cleanly re-extracted/re-saved.
+// Deletes `<root>/library/drivers/<gameId>/` and `<root>/library/banks/<gameId>/`.
+[[nodiscard]] bool clearGameCache(std::string_view gameId);
+
 // Resolves a stored driver container/engine file path if one exists under `library/drivers/<driverId>/`.
 [[nodiscard]] std::filesystem::path driverEnginePath(std::string_view driverId);
 

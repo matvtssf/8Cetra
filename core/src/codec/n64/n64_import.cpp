@@ -2467,17 +2467,24 @@ Result<N64Import> importN64Set(const N64SetImage& set, const N64ImportOptions& o
                                     std::to_string(options.sequenceIndex) + " is empty");
   }
   std::string sequenceName;
+  std::optional<std::uint32_t> parsedSequenceId;
   {
     int seen = 0;
     for (const N64SetBlob& blob : set.blobs) {
       if (blob.kind != N64BlobKind::Sequence) continue;
       if (seen == options.sequenceIndex) {
         sequenceName = blob.name;
+        parsedSequenceId = parseOotSequenceId(blob.name);
         break;
       }
       ++seen;
     }
   }
+
+  // If the blob's name explicitly names an OoT sequence ID (e.g., "seq_103.aseq"),
+  // use that table ID for bank/font lookups instead of the dense 0-based blob index.
+  const int bankSequenceId = parsedSequenceId.has_value() ? static_cast<int>(*parsedSequenceId)
+                                                          : options.sequenceIndex;
 
   // ---- 3. descriptor payload (needed for detection, the bank set, and the Zelda64 fonts) --------
   std::vector<N64DescriptorTable> tables;
@@ -2540,7 +2547,7 @@ Result<N64Import> importN64Set(const N64SetImage& set, const N64ImportOptions& o
                        out.mml,
                        *abiRow,
                        options,
-                       options.sequenceIndex,
+                       bankSequenceId,
                        sequenceName.empty() ? std::string("sequence ") + std::to_string(options.sequenceIndex)
                                             : sequenceName,
                        out,

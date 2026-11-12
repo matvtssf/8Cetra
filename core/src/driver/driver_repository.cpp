@@ -76,6 +76,42 @@ bool hasDriverEngine(std::string_view driverId) {
   return !driverEnginePath(driverId).empty();
 }
 
+bool hasGameCache(std::string_view gameId) {
+  if (gameId.empty()) return false;
+  if (hasDriverEngine(gameId)) return true;
+  const std::filesystem::path bankDir = soundBankDirectory(gameId);
+  if (isDirectory(bankDir)) {
+    std::error_code ec;
+    auto iter = std::filesystem::directory_iterator(bankDir, ec);
+    if (!ec && iter != std::filesystem::directory_iterator()) return true;
+  }
+  const std::filesystem::path driverDir = driverDirectory(gameId);
+  if (isDirectory(driverDir)) {
+    std::error_code ec;
+    auto iter = std::filesystem::directory_iterator(driverDir, ec);
+    if (!ec && iter != std::filesystem::directory_iterator()) return true;
+  }
+  return false;
+}
+
+bool clearGameCache(std::string_view gameId) {
+  if (gameId.empty()) return false;
+  std::error_code ec;
+  bool removedAny = false;
+  const std::filesystem::path bankDir = soundBankDirectory(gameId);
+  if (std::filesystem::exists(bankDir, ec)) {
+    ec.clear();
+    if (std::filesystem::remove_all(bankDir, ec) > 0) removedAny = true;
+  }
+  ec.clear();
+  const std::filesystem::path driverDir = driverDirectory(gameId);
+  if (std::filesystem::exists(driverDir, ec)) {
+    ec.clear();
+    if (std::filesystem::remove_all(driverDir, ec) > 0) removedAny = true;
+  }
+  return removedAny;
+}
+
 base::Result<std::vector<std::uint8_t>> loadDriverEngine(std::string_view driverId) {
   const std::filesystem::path target = driverEnginePath(driverId);
   if (target.empty()) {

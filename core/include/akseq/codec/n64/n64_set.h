@@ -262,6 +262,13 @@ struct N64DescriptorTable {
 
 // ---- the extracted-directory loader ------------------------------------------------------
 
+// Parse the numeric sequence id from an OoT sequence file or blob name ("seq_103.aseq", "seq_7.prg.aseq").
+// Returns std::nullopt if the name does not match the seq_<id>[.prg].aseq pattern.
+[[nodiscard]] std::optional<std::uint32_t> parseOotSequenceId(const std::string& name);
+
+// Parse an SM64 sequence file stem's leading hex id ("01_cutscene_x" -> 1).
+[[nodiscard]] std::optional<std::uint32_t> parseSm64SequenceId(const std::string& stem);
+
 // Build a set image from an extracted directory (the role table in the header comment; docs/167 §167.8.3).
 // `abiHint` is the caller's claim: Unknown means "take the layout's ABI", a matching ABI is honoured (Mm is
 // accepted for the Zelda64 layout), and a claim that contradicts the recognised layout is refused by name

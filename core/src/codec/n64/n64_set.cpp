@@ -1110,49 +1110,7 @@ struct Sm64SequenceFile {
          equalsIgnoreCase(std::string_view(name).substr(name.size() - extension.size()), extension);
 }
 
-// Parse the leading hex id of an SM64 sequence file name ("01_cutscene_x.m64" -> 1, "00_sound_player.bin"
-// -> 0). Returns nullopt for a name with no hex prefix.
-[[nodiscard]] std::optional<std::uint32_t> parseSm64SequenceId(const std::string& stem) {
-  std::uint32_t value = 0;
-  std::size_t digits = 0;
-  while (digits < stem.size()) {
-    const char c = stem[digits];
-    std::uint32_t digit = 0;
-    if (c >= '0' && c <= '9') {
-      digit = static_cast<std::uint32_t>(c - '0');
-    } else if (c >= 'a' && c <= 'f') {
-      digit = static_cast<std::uint32_t>(c - 'a' + 10);
-    } else if (c >= 'A' && c <= 'F') {
-      digit = static_cast<std::uint32_t>(c - 'A' + 10);
-    } else {
-      break;
-    }
-    value = value * 16u + digit;
-    if (value > 0xFFFFu) return std::nullopt;
-    ++digits;
-  }
-  if (digits == 0) return std::nullopt;
-  if (digits >= stem.size() || stem[digits] != '_') return std::nullopt;
-  return value;
-}
-
-// Parse the numeric id of an OoT extracted sequence file name ("seq_7.aseq", "seq_109.prg.aseq").
-[[nodiscard]] std::optional<std::uint32_t> parseOotSequenceId(const std::string& name) {
-  if (!equalsIgnoreCase(std::string_view(name).substr(0, 4), "seq_") || name.size() <= 4) return std::nullopt;
-  std::uint32_t value = 0;
-  std::size_t i = 4;
-  std::size_t digits = 0;
-  while (i < name.size() && name[i] >= '0' && name[i] <= '9') {
-    value = value * 10u + static_cast<std::uint32_t>(name[i] - '0');
-    if (value > 0xFFFFu) return std::nullopt;
-    ++i;
-    ++digits;
-  }
-  if (digits == 0) return std::nullopt;
-  const std::string_view rest(name.data() + i, name.size() - i);
-  if (!(equalsIgnoreCase(rest, ".aseq") || equalsIgnoreCase(rest, ".prg.aseq"))) return std::nullopt;
-  return value;
-}
+// (parseSm64SequenceId and parseOotSequenceId are declared in n64_set.h and defined at the end of this file)
 
 // ---- the two layout builders ---------------------------------------------------------------
 
@@ -1574,6 +1532,47 @@ Result<N64SetImage> buildSetFromExtractedFiles(const std::filesystem::path& dire
     *detail = result.error.detail;
   }
   return result;
+}
+
+std::optional<std::uint32_t> parseOotSequenceId(const std::string& name) {
+  if (!equalsIgnoreCase(std::string_view(name).substr(0, 4), "seq_") || name.size() <= 4) return std::nullopt;
+  std::uint32_t value = 0;
+  std::size_t i = 4;
+  std::size_t digits = 0;
+  while (i < name.size() && name[i] >= '0' && name[i] <= '9') {
+    value = value * 10u + static_cast<std::uint32_t>(name[i] - '0');
+    if (value > 0xFFFFu) return std::nullopt;
+    ++i;
+    ++digits;
+  }
+  if (digits == 0) return std::nullopt;
+  const std::string_view rest(name.data() + i, name.size() - i);
+  if (!(equalsIgnoreCase(rest, ".aseq") || equalsIgnoreCase(rest, ".prg.aseq"))) return std::nullopt;
+  return value;
+}
+
+std::optional<std::uint32_t> parseSm64SequenceId(const std::string& stem) {
+  std::uint32_t value = 0;
+  std::size_t digits = 0;
+  while (digits < stem.size()) {
+    const char c = stem[digits];
+    std::uint32_t digit = 0;
+    if (c >= '0' && c <= '9') {
+      digit = static_cast<std::uint32_t>(c - '0');
+    } else if (c >= 'a' && c <= 'f') {
+      digit = static_cast<std::uint32_t>(c - 'a' + 10);
+    } else if (c >= 'A' && c <= 'F') {
+      digit = static_cast<std::uint32_t>(c - 'A' + 10);
+    } else {
+      break;
+    }
+    value = value * 16u + digit;
+    if (value > 0xFFFFu) return std::nullopt;
+    ++digits;
+  }
+  if (digits == 0) return std::nullopt;
+  if (digits >= stem.size() || stem[digits] != '_') return std::nullopt;
+  return value;
 }
 
 }  // namespace akseq::codec::n64

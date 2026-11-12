@@ -20,6 +20,7 @@
 #include "akseq/codec/snes/reverb_to_echo.h"   // snesHouseEchoFor: the ECHO row's measured per-driver values
 #include "akseq/codec/snes/suzuki_spc.h"       // probeSuzukiSpc: SD3/SMRPG folder rows
 #include "akseq/config/driver.h"
+#include "akseq/driver/driver_repository.h"
 #include "akseq/driver/registry.h"  // outputDrivers(): the writer list is the plugin registry's, not a literal
 #include "akseq/edit/song_edit.h"  // findTempo: the tempo an unselected file would open at
 #include "akseq/loc/loc.h"
@@ -34,6 +35,7 @@
 #include <QHBoxLayout>
 #include <QLabel>
 #include <QListWidget>
+#include <QMessageBox>
 #include <QMouseEvent>
 #include <QPushButton>
 #include <QSignalBlocker>
@@ -343,6 +345,29 @@ void SongListDialog::buildInfoColumn(QVBoxLayout* column) {
   gameCap->setVisible(false);
   heroLayout->addWidget(gameVal);
   infoRow(Field::Game) = {gameCap, gameVal};
+
+  // Local Sound Library / Cache badge and clear action
+  auto* cacheRow = new QHBoxLayout();
+  cacheRow->setContentsMargins(0, 4, 0, 0);
+  cacheRow->setSpacing(6);
+
+  cacheBadge_ = new QLabel(heroCard);
+  cacheBadge_->setObjectName(QStringLiteral("songListCacheBadge"));
+  cacheBadge_->setStyleSheet(
+      QStringLiteral("font-size: 11px; font-weight: bold; padding: 2px 6px; border-radius: 3px;"));
+  cacheBadge_->setVisible(false);
+  cacheRow->addWidget(cacheBadge_);
+
+  clearCacheBtn_ = new QPushButton(QStringLiteral("Clear Cache"), heroCard);
+  clearCacheBtn_->setObjectName(QStringLiteral("songListClearCacheBtn"));
+  clearCacheBtn_->setStyleSheet(
+      QStringLiteral("font-size: 11px; padding: 2px 8px; border-radius: 3px;"));
+  clearCacheBtn_->setVisible(false);
+  connect(clearCacheBtn_, &QPushButton::clicked, this, &SongListDialog::onClearCacheClicked);
+  cacheRow->addWidget(clearCacheBtn_);
+  cacheRow->addStretch(1);
+
+  heroLayout->addLayout(cacheRow);
 
   column->addWidget(heroCard);
 
@@ -782,10 +807,12 @@ void SongListDialog::onRowChanged(int row) {
     const akseq::driver::OutputDriver* target =
         driverId.empty() ? nullptr : akseq::driver::outputTargetForSource(driverId);
     suggestOutputDriver(target != nullptr ? std::string(target->id()) : std::string("ff7"));
+    refreshCacheStatus();
     return;
   }
 
   if (mode_ == Mode::Nes) {
+    refreshCacheStatus();
     // NO 2A03 OUTPUT DRIVER EXISTS YET ("requires more work" in the user's words), so an NES song's
     // default target is the LOWEST one, ff7 — through the same rule the source -> target helper applies
     // in the shell, so the dialog and the load cannot disagree (docs/86).
@@ -1410,6 +1437,98 @@ void SongListDialog::clearInfo() {
   lastParsedRow_ = -1;
   for (InfoRow& r : rows_) {
     if (r.value != nullptr) r.value->setText(QString());
+  }
+}
+
+void SongListDialog::refreshCacheStatus() {
+  if (cacheBadge_ == nullptr || clearCacheBtn_ == nullptr) return;
+  std::string activeId;
+  if (hasCatalog_) {
+    const auto& rows = catalog_.rows(activeKind_);
+    const int row = list_ != nullptr ? list_->currentRow() : -1;
+    const std::string rowDriver =
+        (row >= 0 && row < static_cast<int>(rows.size()))
+            ? rows[static_cast<std::size_t>(row)].sourceDriverId
+            : std::string();
+    activeId = !rowDriver.empty()
+                   ? rowDriver
+                   : (!catalog_.driverId.empty() ? catalog_.driverId : romDriverId_);
+  } else if (mode_ == Mode::Rom) {
+    activeId = romDriverId_;
+  } else if (mode_ == Mode::Nes) {
+    activeId = nesDriverId_;
+  } else if (mode_ == Mode::Folder) {
+    const int row = list_ != nullptr ? list_->currentRow() : -1;
+    if (row >= 0 && row < static_cast<int>(folderPaths_.size())) {
+      std::string targetId;
+      std::string sourceId;
+      if (psxPreferredOutputTarget(folderPaths_[static_cast<std::size_t>(row)], targetId, sourceId)) {
+        activeId = sourceId;
+      }
+    }
+  }
+
+  if (activeId.empty()) {
+    cacheBadge_->setVisible(false);
+    clearCacheBtn_->setVisible(false);
+    return;
+  }
+
+  const bool cached = akseq::driver::hasGameCache(activeId);
+  cacheBadge_->setVisible(true);
+  clearCacheBtn_->setVisible(cached);
+
+  if (cached) {
+    cacheBadge_->setText(QStringLiteral("Local Library: Cached"));
+    cacheBadge_->setStyleSheet(
+        QStringLiteral("background-color: #1e3a1e; color: #73d216; border: 1px solid #4e9a06; "
+                       "font-size: 11px; font-weight: bold; padding: 2px 6px; border-radius: 3px;"));
+  } else {
+    cacheBadge_->setText(QStringLiteral("Local Library: None"));
+    cacheBadge_->setStyleSheet(
+        QStringLiteral("background-color: #2a2a2a; color: #888888; border: 1px solid #444444; "
+                       "font-size: 11px; font-weight: bold; padding: 2px 6px; border-radius: 3px;"));
+  }
+}
+
+void SongListDialog::onClearCacheClicked() {
+  std::string activeId;
+  if (hasCatalog_) {
+    const auto& rows = catalog_.rows(activeKind_);
+    const int row = list_ != nullptr ? list_->currentRow() : -1;
+    const std::string rowDriver =
+        (row >= 0 && row < static_cast<int>(rows.size()))
+            ? rows[static_cast<std::size_t>(row)].sourceDriverId
+            : std::string();
+    activeId = !rowDriver.empty()
+                   ? rowDriver
+                   : (!catalog_.driverId.empty() ? catalog_.driverId : romDriverId_);
+  } else if (mode_ == Mode::Rom) {
+    activeId = romDriverId_;
+  } else if (mode_ == Mode::Nes) {
+    activeId = nesDriverId_;
+  } else if (mode_ == Mode::Folder) {
+    const int row = list_ != nullptr ? list_->currentRow() : -1;
+    if (row >= 0 && row < static_cast<int>(folderPaths_.size())) {
+      std::string targetId;
+      std::string sourceId;
+      if (psxPreferredOutputTarget(folderPaths_[static_cast<std::size_t>(row)], targetId, sourceId)) {
+        activeId = sourceId;
+      }
+    }
+  }
+
+  if (activeId.empty()) return;
+
+  const auto reply = QMessageBox::warning(
+      this, QStringLiteral("Clear Sound Library Cache"),
+      QStringLiteral("This will remove the local copy of this game's sample library and exportation "
+                     "will require saving the sample library again.\n\nAre you sure you want to proceed?"),
+      QMessageBox::Yes | QMessageBox::No, QMessageBox::No);
+
+  if (reply == QMessageBox::Yes) {
+    (void)akseq::driver::clearGameCache(activeId);
+    refreshCacheStatus();
   }
 }
 
