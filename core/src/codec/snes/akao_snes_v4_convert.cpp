@@ -2972,6 +2972,196 @@ std::size_t adsrSlotEvents = 0;
     }
   }
 
+  // ---- THE SONG'S LOOP AND BRANCH POINTS BECOME MODEL MARKERS (docs/175 WP-H) -------------------------
+  //
+  // THE USER'S REQUIREMENT, docs/175 WP-H: "the sequencer must parse and SHOW ALL loop points, but ignore
+  // them for playback by default -- play straight through the entire song -- with the loop control exposed
+  // as a Markers-tab setting that simulates the game's own loop management."
+  //
+  // BEFORE THIS BLOCK the converted model of every FF6/CT song carried an EMPTY `Sequence::markers`, so the
+  // effect rack's Markers page said "No markers" for a stream that is full of them: `$E2 LoopStart`/`$E3
+  // LoopEnd` brackets (the walk unrolls them, so the model only ever sees one pass of each), `$F5
+  // LoopBreak` voltes, `$F6 Goto` back-edges and movement jumps, and Chrono Trigger's `$FA
+  // CpuControlledJumpV2` exits -- the opcode that carries the GAME's own way out of a loop into the rest of
+  // the song. Each marker carries the SOURCE OPCODE in its NAME (the tab lists the loop marker "with its
+  // opcode") and the branch's resolved destination TICK in the description, because a tick is what every
+  // view can draw against while a raw byte address means nothing to the editor. A destination the walk
+  // never decoded (the music on the other side of a loop it stops at) is still named by its byte address,
+  // which is the honest answer until that continuation itself is decoded.
+  //
+  // ONE MARKER PER SOURCE BYTE, not per execution: `$E3` is re-read once per pass, so a counted loop emits
+  // the same close many times; grouping by the event's ADDRESS is what makes the list a list of POINTS.
+  {
+    using akseq::codec::akao::SequenceMarker;
+    struct Site {
+      const Ff6Track* source = nullptr;   // the SOURCE track this byte belongs to
+      std::uint32_t address = 0;          // the source byte's address (the identity)
+      std::uint8_t opcode = 0;
+      std::int32_t firstTick = 0;
+      std::int32_t lastTick = 0;
+      std::size_t occurred = 0;
+      std::size_t track = 0;              // the CONVERTED track index, for the description
+      std::array<std::uint8_t, 3> raw{};
+    };
+    // The source byte a branch points at, resolved to a model tick when the walk decoded that byte.
+    const auto tickAtAddress = [](const Ff6Track& track, std::uint32_t address,
+                                  std::int32_t* tick) -> bool {
+      for (const Ff6Event& event : track.events) {
+        if (event.address == address) {
+          *tick = event.tick;
+          return true;
+        }
+      }
+      for (const Ff6Note& note : track.notes) {
+        if (note.address == address) {
+          *tick = note.tick;
+          return true;
+        }
+      }
+      return false;
+    };
+    // A `$F6`/`$F5`/`$FC` destination is stored the way the track pointers are: a 16-bit offset from the
+    // track region, `D + ((operand - D) mod 0x10000)` (docs/49 section 3) -- the same arithmetic
+    // `akao_snes_v4.cpp`'s own walk uses, so the marker names the byte the driver would go to.
+    const auto destinationAddress = [&song](const std::array<std::uint8_t, 3>& raw,
+                                            std::size_t lo) -> std::uint32_t {
+      const std::uint32_t operand = static_cast<std::uint32_t>(raw[lo]) |
+                                    (static_cast<std::uint32_t>(raw[lo + 1]) << 8);
+      return song.romTrackRegion + ((operand - song.trackRegionAddr) & 0xFFFFu);
+    };
+    const auto hex16Text = [](std::uint32_t value) -> std::string {
+      char buf[16];
+      std::snprintf(buf, sizeof buf, "0x%04X", static_cast<unsigned>(value & 0xFFFFu));
+      return std::string(buf);
+    };
+    // WHICH OPCODES ARE LOOP/BRANCH POINTS, and which V4 variant owns them. FF6's `$FA` is a zero-operand
+    // shared-counter command and its `$FC` is the CPU-controlled jump; CT's and BSGAME's are the mirror
+    // (`$FA` CpuControlledJumpV2 with a selector + u16 destination, `$FC` PercussionOff with none), so a
+    // marker for the wrong reading would name an operand that is not there.
+    const bool ctFamily = song.variant != Ff6Variant::FinalFantasy6;
+    std::vector<Site> sites;
+    for (std::size_t t = 0; t < seq.tracks.size(); ++t) {
+      const Ff6Track& source = song.tracks[static_cast<std::size_t>(sourceIndexForTrack[t])];
+      for (const Ff6Event& event : source.events) {
+        const std::uint8_t opcode = event.opcode;
+        const bool isPoint = opcode == 0xE2 || opcode == 0xE3 || opcode == 0xF5 || opcode == 0xF6 ||
+                             (opcode == 0xFA && ctFamily) || (opcode == 0xFC && !ctFamily);
+        if (!isPoint) continue;
+        auto existing = std::find_if(sites.begin(), sites.end(), [&](const Site& site) {
+          return site.track == t && site.address == event.address && site.opcode == opcode;
+        });
+        if (existing == sites.end()) {
+          Site site;
+          site.source = &source;
+          site.address = event.address;
+          site.opcode = opcode;
+          site.firstTick = event.tick;
+          site.lastTick = event.tick;
+          site.occurred = 1;
+          site.track = t;
+          site.raw = event.raw;
+          sites.push_back(site);
+        } else {
+          ++existing->occurred;
+          existing->lastTick = event.tick;
+        }
+      }
+    }
+
+    constexpr std::size_t kMaxSongLoopMarkers = 512;
+    for (const Site& site : sites) {
+      if (seq.markers.size() >= kMaxSongLoopMarkers) break;
+      const char* name = nullptr;
+      std::int32_t tick = site.firstTick;
+      std::string description;
+      const std::string trackText = "track " + std::to_string(site.track);
+      switch (site.opcode) {
+        case 0xE2: {
+          name = "0xE2 LoopStart";
+          // The V4 walk plays the body `operand + 1` times, and operand 0 is "for ever".
+          if (site.raw[0] == 0) {
+            description = trackText + ": counted loop start, for ever (operand 0)";
+          } else {
+            description = trackText + ": counted loop start, " +
+                          std::to_string(static_cast<int>(site.raw[0]) + 1) + " pass(es)";
+          }
+          break;
+        }
+        case 0xE3: {
+          name = "0xE3 LoopEnd";
+          description = trackText + ": counted loop close";
+          if (site.occurred > 1) {
+            description += ", reached " + std::to_string(site.occurred) + "x";
+          }
+          break;
+        }
+        case 0xF5: {
+          name = "0xF5 LoopBreak";
+          const std::uint32_t destination = destinationAddress(site.raw, 1);
+          std::int32_t destinationTick = -1;
+          description = trackText + ": volta on pass " + std::to_string(site.raw[0]) +
+                        ", destination " + hex16Text(destination);
+          description += tickAtAddress(*site.source, destination, &destinationTick)
+                             ? " (tick " + std::to_string(destinationTick) + ")"
+                             : " (not decoded)";
+          break;
+        }
+        case 0xF6: {
+          name = "0xF6 Goto";
+          const std::uint32_t destination = destinationAddress(site.raw, 0);
+          std::int32_t destinationTick = -1;
+          const bool resolved = tickAtAddress(*site.source, destination, &destinationTick);
+          if (resolved) tick = destinationTick;  // the marker sits where the music continues
+          description = trackText;
+          if (resolved && destinationTick < site.firstTick) {
+            description += ": loop back-edge from tick " + std::to_string(site.firstTick);
+          } else {
+            description += ": movement jump from tick " + std::to_string(site.firstTick);
+            if (!resolved) description += " to byte " + hex16Text(destination);
+          }
+          break;
+        }
+        case 0xFA: {
+          name = "0xFA CpuJump";
+          const std::uint32_t destination = destinationAddress(site.raw, 1);
+          std::int32_t destinationTick = -1;
+          description = trackText + ": CPU-controlled exit (selector " +
+                        std::to_string(static_cast<int>(site.raw[0]) & 0x0F) + ")";
+          if (tickAtAddress(*site.source, destination, &destinationTick)) {
+            description += ", destination tick " + std::to_string(destinationTick);
+          } else {
+            description += ", destination byte " + hex16Text(destination) + " (not decoded)";
+          }
+          break;
+        }
+        case 0xFC: {
+          name = "0xFC CpuJump";
+          const std::uint32_t destination = destinationAddress(site.raw, 0);
+          std::int32_t destinationTick = -1;
+          description = trackText + ": CPU-controlled jump";
+          if (tickAtAddress(*site.source, destination, &destinationTick)) {
+            description += ", destination tick " + std::to_string(destinationTick);
+          } else {
+            description += ", destination byte " + hex16Text(destination) + " (not decoded)";
+          }
+          break;
+        }
+        default:
+          continue;
+      }
+      // A marker is a POINT: eight tracks that loop at the same tick produce one row, not eight.
+      const bool duplicate =
+          std::any_of(seq.markers.begin(), seq.markers.end(), [&](const SequenceMarker& marker) {
+            return marker.tick == tick && name != nullptr && marker.name == name;
+          });
+      if (duplicate) continue;
+      seq.markers.push_back(SequenceMarker{tick, name, description});
+    }
+    // Ordered by POSITION, which is the order every view draws and the Markers page lists in.
+    std::stable_sort(seq.markers.begin(), seq.markers.end(),
+                     [](const SequenceMarker& a, const SequenceMarker& b) { return a.tick < b.tick; });
+  }
+
   seq.noteCount = 0;
   for (const Track& track : seq.tracks) {
     for (const Event& e : track.events) {

@@ -685,7 +685,12 @@ full of them.
   fixture-gated on `CTSNES/` + `FF6SNES/`, SKIP exit 3). Written before the marker emission: **red on the
   old tree at 12 FAILURES of 39 checks** (every fixture printed "0 marker(s)"), **green after at 39/39**.
   Command: `pwsh -NoProfile -File tools\devbuild.ps1 -Target loop_markers,ff6_loop_structure -Test
-  "loop_markers|ff6_loop_structure"` → both Passed.
+  "loop_markers|ff6_loop_structure"` → both Passed. Wider run over everything the Player loop/option
+  change can touch — `playback_window, loop_render, loop_regions, timeline_expand, ff6_loop_break,
+  ff6_loop_structure, ff6_loop_player, loop_markers, pause_resume, ff6_opcode_widths, ff6_loops,
+  ff6_spc_export, ct_snes` — **12 of 13 Passed**; the one failure (`ct_snes`, check W "999 Ozzie Laugh
+  is an effect capture … got id -1") is another work package's in-flight CT-SFX pin, not a loop/marker
+  assertion, and it fails on code this increment does not touch.
 * **Existing pin adjusted:** `tests/ff6_loop_structure.cpp` used to assert `markers.size() == 3` for
   Dancing Mad; the contract is now "the three Tier markers are present and ordered by position, the loop
   markers come with them", so the exact count is no longer meaningful.

@@ -233,6 +233,17 @@ struct PlayerOptions {
   // The shell sets this from the SOURCE family (an S-DSP-authored song's slides were produced by the
   // additive driver law). Field name for the ui seam: `PlayerOptions::snesAdditivePitchSlide`.
   bool snesAdditivePitchSlide = false;
+  // THE FF5-CLASS DRIVER'S VIBRATO DEPTH RAMP (docs/175 WP-D, measured 2026-11-11 against the
+  // spcplay oracle on Lenna's Theme + Sealed Away): after the raw-tick delay expires the V3
+  // driver brings the depth up LINEARLY over ~2x(rate+1) raw ticks (the corpus's rate 20 ->
+  // 40-45 ticks, 0.53-0.71 s) rather than swinging at full depth immediately. Our instant-depth
+  // render reached the cartridge's full swing in roughly half the time — the user's "vibrato
+  // delay 2x too fast" — while the DELAY itself already matched (docs/58 raw ticks verified in
+  // the driver: ff5spc.asm $07b7 stores the operand, $0462 reloads it at note-on, $0355
+  // decrements it once per tick beside the duration counter). The shell sets this from the
+  // SOURCE family (AkaoVersion::SnesV3 = ff5/sd2 only); every other driver keeps the instant
+  // depth until its own ramp is measured.
+  bool ff5VibratoDepthRamp = false;
   // WHETHER THE MODEL'S OWN S-DSP ECHO STATE (`Sequence::snesEcho`) IS APPLIED AT ALL. True keeps
   // every existing caller byte-identical — a SNES target (ff4/ff5/ff6/ct/sd2) plays the snapshot's
   // echo, which IS that driver's effect. FALSE lets a PlayStation-family target (ff7/ff8/ff9) play
@@ -272,6 +283,25 @@ struct PlayerOptions {
   // loop - but a sequencer user may want to hear a song through once, so it is a switch rather
   // than a hard-coded behaviour.
   bool loop = true;
+  // ---- WHETHER PLAYBACK FOLLOWS THE IMPORTED SONG'S OWN LOOP-JUMP OPCODES (docs/175 WP-H) ----------
+  //
+  // THE USER'S REQUIREMENT: "parse and SHOW ALL loop points, but IGNORE them for playback by default
+  // (play straight through the entire song), with loop control exposed as a Markers-tab setting that
+  // simulates the game's own loop management."
+  //
+  // `loop` above is the "normal end-loop" switch: whether the Player wraps at the loop range it
+  // derives from the model. This flag is the SOURCE's own loop management: an FF4/FF5/FF6/CT import is
+  // converted from a driver whose tracks jump back for ever ($F6 Goto, a backward $FA, an infinite
+  // $F0/$F1 or $E0/$F0, and AKAO's 0xEE Jump), and a sequencer user wants the SONG (one pass, ending
+  // included) by default rather than the game's repeat. The shell sets it FALSE for an S-DSP import and
+  // leaves it TRUE for every PlayStation source, so those sessions are byte-identical; the Markers tab
+  // writes the same flag back, which is how the user asks for the game's loop.
+  //
+  // It is a separate field rather than a reuse of `loop` because the two answer different questions:
+  // "wrap here?" versus "is this song's loop part of what is played at all?". A song with the flag
+  // false still REPORTS its loop range (`hasLoop()`, `loopStartTick()`, `loopEndTick()`) so the
+  // Markers tab can draw it; it simply never wraps.
+  bool followSongLoops = true;
 
   // The real FF7 sample bank, when one could be located in the psflib image. Null means this
   // plays the synthetic preview bank instead, which is the honest fallback rather than a failure:
@@ -839,9 +869,31 @@ class Player {
   [[nodiscard]] std::int32_t loopStartTick() const noexcept { return loopStartTick_; }
   [[nodiscard]] std::int32_t loopEndTick() const noexcept { return loopEndTick_; }
   [[nodiscard]] bool looping() const noexcept { return loopEnabled_; }
-  void setLooping(bool on) noexcept { loopEnabled_ = on && hasLoop(); }
+  // The "normal end-loop" request, independent of the source's loop policy: `setLooping(false)` is the
+  // transport's Loop toggle OFF, and it must stay OFF when the Markers tab later turns following back
+  // on. Kept so the two switches compose instead of overwriting each other.
+  void setLooping(bool on) noexcept {
+    loopRequested_ = on;
+    loopEnabled_ = loopRequested_ && followSongLoops_ && hasLoop();
+  }
+  // THE MARKERS-TAB POLICY (docs/175 WP-H): follow the imported song's own loop jumps.
+  void setFollowSongLoops(bool on) noexcept {
+    followSongLoops_ = on;
+    loopEnabled_ = loopRequested_ && followSongLoops_ && hasLoop();
+  }
+  [[nodiscard]] bool followSongLoops() const noexcept { return followSongLoops_; }
   // How many times playback has wrapped onto the loop. Counted rather than inferred: two windows of
   // a repeating song correlate whether or not the loop ran, so audio similarity cannot prove this.
+  [[nodiscard]] const std::optional<akseq::play::AkaoBank::PwmPulse>& pwmPulse() const noexcept {
+    return pwmPulse_;
+  }
+  void setPwmPulseSettings(double dutyMin, double dutyMax, double lfoHz, double updateHz) noexcept {
+    if (!pwmPulse_.has_value()) return;
+    pwmPulse_->dutyMin = dutyMin;
+    pwmPulse_->dutyMax = dutyMax;
+    pwmPulse_->lfoHz = lfoHz;
+    pwmPulse_->updateHz = updateHz;
+  }
   [[nodiscard]] std::uint64_t loopCount() const noexcept { return loopCount_; }
   [[nodiscard]] std::size_t voiceCount() const noexcept { return tracks_; }
   // The articulation a track is currently using, which is what a front end needs to label a channel
@@ -1576,6 +1628,11 @@ class Player {
     // driver's $F0 fade is a PER-NOTE FADE-IN over `vibratoFadeTicks` ticks (0 = no fade command).
     double vibratoTickSeconds = 0.0;
     int vibratoFadeTicks = 0;
+    // THE FF5-CLASS DRIVER'S DEPTH RAMP (docs/175 WP-D): seconds from the LFO's phase zero
+    // (note-on + delay) to full depth, brought up LINEARLY — measured 0.53-0.71 s on the spcplay
+    // oracle (rate 20 -> 2x21 raw ticks). 0 keeps every other driver's instant full depth, which
+    // is what the whole corpus rendered before this field existed.
+    double vibratoRampSeconds = 0.0;
     // The onset of this track's most recent key-on, or -1 while it has not played one. Shared by both
     // modulators because it is a fact about the track, not about either LFO, and reset with the rest
     // of the per-track state so a seek cannot inherit a position from before it.
@@ -1719,6 +1776,11 @@ class Player {
   std::uint64_t loopStartFrame_ = 0;
   std::uint64_t loopEndFrame_ = 0;
   bool loopEnabled_ = true;
+  // THE TWO SWITCHES THE LOOP POLICY COMPOSES FROM (docs/175 WP-H): the transport's end-loop request
+  // and the Markers tab's "follow the imported song's own loop jumps". `loopEnabled_` is their product
+  // with `hasLoop()`, so neither control can report a mode the audio is not in.
+  bool loopRequested_ = true;
+  bool followSongLoops_ = true;
   std::uint64_t loopCount_ = 0;
   // Written by the device thread, read by the UI thread. Relaxed ordering is enough: the UI only
   // needs a roughly-current position, and every other field is set before the first render.
@@ -1737,6 +1799,8 @@ class Player {
   // THE S-DSP DRIVER'S ADDITIVE PITCH-SLIDE SHAPE (PlayerOptions::snesAdditivePitchSlide). False keeps the
   // historical linear-in-sixteenths ramp, so every FF7/PSX song and every existing test is byte-identical.
   bool snesAdditivePitchSlide_ = false;
+  // THE FF5-CLASS DRIVER'S VIBRATO DEPTH RAMP (PlayerOptions::ff5VibratoDepthRamp, docs/175 WP-D).
+  bool ff5VibratoDepthRamp_ = false;
   // THE REVERB-HARDWARE GATE (PlayerOptions::reverbSupported, driver.h's driverSupportsReverb). False
   // makes the reverb cues inert: the `it` module and the NDS rows have no reverb unit to enable.
   bool reverbSupported_ = true;

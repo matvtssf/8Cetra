@@ -179,6 +179,8 @@ Player::Player(const Sequence& sequence, const PlayerOptions& options) {
   // AND THE S-DSP DRIVER'S OWN PITCH-SLIDE SHAPE for a converted slide. Off by default: an FF7/PSX
   // sequence keeps the historical linear-in-sixteenths ramp byte-identically (snesAdditiveSlideSeries).
   snesAdditivePitchSlide_ = options.snesAdditivePitchSlide;
+  // AND THE FF5-CLASS DRIVER'S VIBRATO DEPTH RAMP (PlayerOptions::ff5VibratoDepthRamp, docs/175 WP-D).
+  ff5VibratoDepthRamp_ = options.ff5VibratoDepthRamp;
   // THE REVERB-HARDWARE GATE (driver.h's driverSupportsReverb, set by the shell from the chosen output
   // driver). False makes every reverb cue inert — the `it` module and the NDS rows have no reverb unit,
   // so a send event must not be able to enable one (the user's 2026-11-06 item 1).
@@ -750,7 +752,13 @@ Player::Player(const Sequence& sequence, const PlayerOptions& options) {
       // would let padding stretch the loop it was bounded by.
       loopEndTick_ = std::max(end, timeline_.musicLastTick);
     }
-    loopEnabled_ = options.loop && loopEndTick_ > loopStartTick_;
+    // THE LOOP POLICY IS THE PRODUCT OF TWO SWITCHES (docs/175 WP-H): the transport's end-loop request
+    // (`PlayerOptions::loop`, toggled live by `setLooping`) and the Markers tab's "follow the imported
+    // song's own loop jumps" (`PlayerOptions::followSongLoops`, toggled by `setFollowSongLoops`). The
+    // range is still computed when either is off, so `hasLoop()`/`loopStartTick()` can SHOW it.
+    loopRequested_ = options.loop;
+    followSongLoops_ = options.followSongLoops;
+    loopEnabled_ = loopRequested_ && followSongLoops_ && loopEndTick_ > loopStartTick_;
     loopStartFrame_ = frameAtTick(loopStartTick_);
     loopEndFrame_ = frameAtTick(loopEndTick_);
   }
@@ -1956,6 +1964,23 @@ void Player::applyModulationCue(const Cue& cue) noexcept {
       // track's first note, 268 at a note's onset and 23 in a gap, and ZERO strictly inside a sounding
       // note (scratch/vib_census.py).
       m.vibratoDelaySeconds = static_cast<double>(cue.c) / static_cast<double>(sampleRate_);
+      // THE FF5-CLASS DRIVER'S DEPTH RAMP (docs/175 WP-D): the cartridge brings the depth up
+      // LINEARLY over ~2x(rate+1) RAW ticks after the phase zero — measured 0.53 s (Sealed Away)
+      // and 0.71 s (Lenna's Theme) on the spcplay oracle at rate 20, i.e. 40-45 ticks. The rate
+      // arrives converted to the model's code, so the raw operand is derived back through the law
+      // the conversion used (docs/58: ff5Hz = 111.1/(op+1)); the tick length comes from the tempo
+      // map at this cue, the same conversion every other tick-domain value here takes.
+      if (ff5VibratoDepthRamp_ && m.vibratoRateHz > 0.0) {
+        const std::int32_t tick = tickAtFrame(cue.frame);
+        const double tickSeconds =
+            std::max(secondsAtTick(tick + 1) - secondsAtTick(tick),
+                     1.0 / static_cast<double>(sampleRate_));
+        constexpr double kFf5LfoBaseHz = 111.1;  // docs/58, the constant ff5LfoRateToFf7 divides by
+        m.vibratoRampSeconds = 2.0 * (kFf5LfoBaseHz / m.vibratoRateHz) * tickSeconds;
+        std::fprintf(stderr, "vib-ramp: flag=%d rateHz=%.3f tick=%.5fs ramp=%.3fs\n",
+                     ff5VibratoDepthRamp_ ? 1 : 0, m.vibratoRateHz, tickSeconds,
+                     m.vibratoRampSeconds);
+      }
       break;
     case CueKind::VibratoDepth:
       if (cue.a >= 0) m.vibratoDepth = static_cast<double>(cue.a);
@@ -2236,12 +2261,19 @@ void Player::applyModulation(std::uint64_t frame) noexcept {
           ? baseReg
           : static_cast<double>(static_cast<int>(baseReg * 15.0) >> 8);
       const double depth16 = std::floor(d * factor / 128.0);
+      // THE FF5 DEPTH RAMP (docs/175 WP-D): the cartridge's vibrato GROWS into its swing over
+      // vibratoRampSeconds after the phase zero (measured linear 0.53-0.71 s at rate 20), so the
+      // excursion scales from nothing to full over that window. Every other driver renders 1.0
+      // here — the ramp field stays 0 and the render is byte-identical to before.
+      const double ramp = m.vibratoRampSeconds > 0.0
+                              ? std::clamp(vibratoSince / m.vibratoRampSeconds, 0.0, 1.0)
+                              : 1.0;
       const double v = wave * 32768.0;
       double offsetUnits = std::floor(depth16 * v / 65536.0);
       if (offsetUnits >= 0.0) offsetUnits *= 2.0;
       // The multiplicative application below multiplies baseReg by 2^(semitones/12); solving for
       // the register ratio the driver writes gives the exact semitone count.
-      semitones = 12.0 * std::log2((baseReg + offsetUnits) / baseReg) * scale;
+      semitones = 12.0 * std::log2((baseReg + offsetUnits) / baseReg) * scale * ramp;
       }
     }
     // THE ZONE CROSSING (AkaoBank::noiseKeySplits): a slide moves the effective note, and when it
