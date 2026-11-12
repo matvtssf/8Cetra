@@ -205,6 +205,32 @@ and stable on the first sweep; Zeal bends' f0 within ~20 cents of the oracle thr
 regression pins written as tests (a failing pin FIRST per house rules).
 **Delegation:** split E1/E2 if two agents; E1 is FF5-only files, E2 touches CT paths.
 
+### WP-E1 progress log — 2026-11-11, first measurement session
+
+**THE LAW IS MEASURED; THE FIX IS SCOPED BUT NOT SHIPPED.** The oracle measurement (spcplay,
+channel-4 solo of 127 Musica Machina): track 4's first `$D6` (operand +52, base key 29) glides
+44.2 -> 147 Hz = **20.6 st = 0.396x the operand**; the older ff45 record (operand +12 -> 5.02 st
+= 0.418x) brackets it. The chip performs ~0.4x the operand's semitones -- our emit is RAW (+52 st
+= 2.5 octaves past the hardware), which is the user's "pitch sweeping up but an octave lower".
+
+**THE NAIVE FIX BREAKS SILENT BEYOND.** Scaling every operand by 0.4 changed 218 The Silent
+Beyond's rendering: its tracks 4/5 carry one-tick `$D6` slides with operands > 12 whose RAW bent
+keys the 218 slur checks pin ("every slurred note is a BEND -- within an octave", leaps 94 after
+the scale). Those checks were measured from the RAW rendering (never oracle-verified), and the
+scaling un-clamps their bent keys, which changes the spans' note keys. **THE REMAINING SCOPE
+(recorded so the next session can execute it):**
+1. Oracle-render 218 The Silent Beyond (full mix + the slide tracks soloed), f0 the bent notes
+   inside the spans, and measure the chip's true intervals for THEIR operands -- this either
+   confirms the 0.4x law at small/large operands or replaces it with the real table.
+2. Re-pin the 218 slur checks against the MEASURED rendering (dated re-pin, the ff5_bank digest
+   precedent), not against the raw rendering.
+3. Then land the scaling (the ff5_convert pin is in the tree as a named SKIP -- grep "$D6 slide-law
+   pin is known-open" in tests/ff5_convert.cpp -- and flips to the assertion once the law is
+   confirmed).
+The probe: `snes_spc_route_audit wav ff5 <spc> 0x40+<track> <dir>` dumps a track's notes/slides
+(now with the event cap raised to 2000); `spc_oracle_mcp spc_render` + `spc_f0` for the oracle
+trajectories.
+
 ## WP-F — Streamed-noise coloration and sweeps (Slam Shuffle whine, Devil's Lab, Musica "filter")
 **Size: medium, continuation of docs/172 + the capture round.** The user hears the zone takes as
 "filtery with a resonance" / "Q on a filter" / Devil's Lab "sweeps sound off". Two halves:

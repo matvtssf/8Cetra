@@ -445,6 +445,17 @@ int wavMode(const std::string& game, const fs::path& spcPath, int track, const f
             for (std::size_t v = mid; v < pcm.size(); ++v)
               loopPeak = std::max(loopPeak, std::abs(static_cast<int>(pcm[v])));
             std::printf("  loopBodyPeak %d", loopPeak);
+            // THE ENCODED BLOCK HEADERS: byte 1 of each 16-byte ADPCM block carries the flags.
+            // The user's blip hypothesis: the resident kit was encoded END|MUTE (one-shot),
+            // discarding the BRR END|LOOP the driver uploaded.
+            std::printf("  adpcmFlags:");
+            const std::uint32_t pat2 = bank->articulations[art].spuStart - bank->spuDest;
+            std::uint32_t pend2 = bank->spuDest + static_cast<std::uint32_t>(bank->samples.size());
+            for (const auto& other : bank->articulations)
+              if (other.spuStart > bank->articulations[art].spuStart && other.spuStart < pend2)
+                pend2 = other.spuStart;
+            for (std::uint32_t b = pat2; b + 16 <= pend2; b += 16)
+              std::printf(" %02X", bank->samples[b + 1]);
           }
           std::printf(" pcmPeak %d)", pk);
         }
@@ -473,6 +484,36 @@ int wavMode(const std::string& game, const fs::path& spcPath, int track, const f
       return 0;
     }
     renderSolo(converted.value, bank, track, outDir / name, seconds);
+    return 0;
+  }
+  // TRACK FORENSICS for ff5 too: `track 0x40+n` dumps track n's slides (0xA4) and notes -- the
+  // docs/175 WP-E1 measurement (which sweep, which operand, which base note the slide rides).
+  if (track >= 0x40) {
+    auto bank = akseq::play::buildSnesSpcSlotBankForImport(bytes, nullptr);
+    auto decoded = snes::decodeFf5SpcSong(bytes);
+    if (!decoded.ok() || bank == nullptr) return 13;
+    snes::Ff5ConvertOptions opts{};
+    opts.songSampleIds = decoded.value.sampleIds;
+    opts.useSampleIdsAsPrograms = true;
+    auto converted = snes::convertFf5SongToFf7(decoded.value, opts);
+    if (!converted.ok()) return 14;
+    const std::size_t t = static_cast<std::size_t>(track - 0x40);
+    if (t < converted.value.tracks.size()) {
+      const auto& tr = converted.value.tracks[t];
+      std::printf("track %zu: %zu events\n", t, tr.events.size());
+      int shown = 0;
+      for (const auto& e : tr.events) {
+        using Cat = akseq::codec::akao::Category;
+        const bool note = e.category == Cat::Note || e.category == Cat::Tie;
+        const bool slide = e.category == Cat::Control && e.opcode == 0xA4;
+        if (note || slide) {
+          std::printf("  t=%5d %-4s key=%3d dt=%4d dur=%4d op=%02X op1=%3d sop=%4d\n", e.tick,
+                      note ? (e.category == Cat::Note ? "NOTE" : "TIE") : "SLID", e.key, e.deltaTime,
+                      e.duration, e.opcode, e.operand, e.signedOperand);
+          if (++shown >= 2000) break;
+        }
+      }
+    }
     return 0;
   }
   const auto rom = readAll(firstWithExtension(AKSEQ_FF5_DIR, ".sfc"));

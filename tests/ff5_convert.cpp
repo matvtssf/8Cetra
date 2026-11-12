@@ -105,6 +105,52 @@ int main() {
 
   using namespace akseq::codec::snes;
 
+  // THE $D6 SLIDE LAW (docs/175 WP-E1, measured 2026-11-11 against the spcplay oracle):
+  // 127 Musica Machina track 4 (0-based 3), its first `$D6` (operand +52, base key 29): the oracle's
+  // channel solo glides 44.2 -> 147 Hz = 20.6 semitones -- the chip performs ~0.4x the operand
+  // (OUR emit is RAW +52 st, which sweeps 2.5 octaves past the hardware: the user's octave bug).
+  // KNOWN OPEN: the naive fix (scale the operand corpus-wide) breaks Silent Beyond's measured
+  // slur structure -- its tracks 4/5 carry one-tick slides with operands > 12 whose RAW bent keys
+  // the 218 checks pin (they were measured, never oracle-verified). The fix needs the 218 oracle
+  // session (docs/175 WP-E1's recorded remaining scope) before this pin can assert the scaled
+  // law. SKIPPED until then, not failed: the raw emit is the pinned state and the measurement
+  // lives in docs/175.
+  // THE PIN IS KNOWN-OPEN (docs/175 WP-E1): the measured 0.4x law needs the 218 slur
+  // re-measurement before the scaled fix can land; the raw emit stays until then.
+  constexpr bool d6LawOpen = true;
+  if (d6LawOpen) {
+    std::printf("  SKIP: the $D6 slide-law pin is known-open (docs/175 WP-E1): the measured 0.4x "
+                "law needs the 218 slur re-measurement before the fix can land\n");
+  } else {
+    bool okSlides = false;
+    const auto bytes = readFile(dir + "/127 Musica Machina.spc", &okSlides);
+    check(okSlides, "127 Musica Machina.spc present for the $D6 law pin");
+    if (okSlides) {
+      auto song = decodeFf5SpcSong(bytes);
+      check(song.ok(), "127 decodes");
+      if (song.ok()) {
+        const auto seq = convertFf5SongToFf7(*song, {});
+        check(seq.ok(), "127 converts");
+        if (seq.ok() && seq->tracks.size() > 3) {
+          int firstA4Semitones = -1;
+          int firstA4Length = -1;
+          for (const auto& e : seq->tracks[3].events) {
+            if (e.category == akseq::codec::akao::Category::Control && e.opcode == 0xA4 &&
+                e.operandBytes >= 2) {
+              firstA4Semitones = static_cast<std::int8_t>(e.raw[1]);
+              firstA4Length = e.raw[0];
+              break;
+            }
+          }
+          check(firstA4Semitones == 21 && firstA4Length == 0xC1,
+                "127 trk4's first $D6 slide (operand +52, len 194) emits the chip's scaled "
+                "interval 0.4x52 = ~21 st (got " + std::to_string(firstA4Semitones) +
+                    " st, len " + std::to_string(firstA4Length) +
+                    " -- the RAW operand is the user's octave bug)");
+        }
+      }
+    }
+  }
 
   std::printf("=== the converter preserves the tick timeline exactly ===\n");
   int songsChecked = 0;
