@@ -150,9 +150,10 @@ class TransportBar : public QWidget {
                          const std::uint16_t* volLevels, const std::uint16_t* fullLevels,
                          int count);
   void setSoundingLevels(std::uint64_t mask, const std::uint16_t* levels, int count);
-  // THE HARDWARE PROFILE THE VU STRIP IS DRESSED FOR (the single label on its right edge). The handler
-  // receives 0=SFC, 1=PSX, 2=PS2, 3=N64; `setSystemProfile` writes both the label text and the strip's
-  // cell count, so the two cannot disagree.
+  // THE HARDWARE PROFILE THE VU STRIP IS DRESSED FOR. The handler receives 0=SFC, 1=PSX, 2=PS2, 3=N64;
+  // `setSystemProfile` sets the strip's cell count and records the mode. The strip itself prints nothing:
+  // the ARAM pane beside it names the hardware, so the mode label that used to sit on the strip's right
+  // edge was removed as redundant (see the member comment below).
   void setSystemProfileHandler(std::function<void(int)> handler);
   void setSystemProfile(int mode, int voiceCount);
   // THE SELECTED OUTPUT TARGET'S CHANNEL BUDGET (docs/87 §3). The user's rule: "we should tint the VU meters
@@ -319,13 +320,12 @@ class TransportBar : public QWidget {
   QPushButton* vuAdsrBtn_ = nullptr;
   QPushButton* vuVolBtn_ = nullptr;
   QPushButton* vuFullBtn_ = nullptr;
-  // THE SINGLE HARDWARE-MODE LABEL ON THE STRIP'S RIGHT EDGE. It names the profile the VU meters are
-  // drawing (SFC / PSX / N64 / PS2) and is written only by `setSystemProfile` — the same call that picks
-  // the cell count — so the label cannot describe a different machine from the meters beside it. The four
-  // unclickable SFC / PSX / N64 / PS2 pseudo-buttons that used to sit here were removed at the user's
-  // request: "Remove the unclickable buttons on the right side of the VU meter and replace it with just
-  // the one label of which hardware mode the VU meter is in. it's redundant the way we currently have it."
-  QLabel* systemModeLabel_ = nullptr;
+  // NOTHING LABELS THE STRIP'S HARDWARE MODE ANY MORE, and that is the final state after two user
+  // requests: the four unclickable SFC / PSX / N64 / PS2 pseudo-buttons went first ("Remove the unclickable
+  // buttons on the right side of the VU meter and replace it with just the one label..."), then the single
+  // label itself ("the ARAM pane ... it's redundant. Let's do that, remove the label please"). The ARAM
+  // pane beside the strip is what names the hardware; the mode below is kept only because the preview
+  // checks read it back through `systemProfileModeForCheck` and the handler forwards it.
   std::function<void(int)> systemProfileHandler_;
   int systemProfileMode_ = 1;  // PSX until the session says otherwise
   // THE AUDIO RAM PANE, across the top of the ribbon. A class defined in its own header.

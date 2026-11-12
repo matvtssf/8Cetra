@@ -775,7 +775,6 @@ transport.vu.vol = 音量
 transport.vu.vol.hint = チャンネル音量値
 transport.vu.full = 全音量
 transport.vu.full.hint = 全音量 VU (チャンネルの実効振幅レベル)
-transport.vu.playback_mode = VU メーターが模擬しているハードウェア（SFC / PSX / N64 / PS2）
 
 transport.meter.hint = 拍子（例: 4/4）。この曲の拍子をその場で変更します
 

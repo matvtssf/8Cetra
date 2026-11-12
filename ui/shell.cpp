@@ -2042,31 +2042,17 @@ TransportBar::TransportBar(const Theme& theme, QWidget* parent) : QWidget(parent
 
   channels_ = new SpuChannelStrip(theme_, channelPane);
   channelRow->addWidget(channels_);
-  // THE HARDWARE MODE, AS ONE LABEL ON THE STRIP'S RIGHT EDGE.
+  // NOTHING SITS ON THE STRIP'S RIGHT EDGE ANY MORE, DELIBERATELY.
   //
-  // This edge used to carry four checkable buttons reading SFC / PSX / N64 / PS2 with the active one
-  // highlighted. They were never clickable (an event filter swallowed their presses) and they repeated
-  // what the loaded song's hardware already decides, so the user asked for the redundancy to go: "Remove
-  // the unclickable buttons on the right side of the VU meter and replace it with just the one label of
-  // which hardware mode the VU meter is in. it's redundant the way we currently have it". One label now
-  // says which profile the strip is drawing: `setSystemProfile` is the one write that both picks the
-  // cell count and writes this text, so the label cannot describe a different machine from the meters
-  // beside it, and nothing on this edge reacts to a click because nothing on this edge is a control.
-  systemModeLabel_ = new QLabel(QStringLiteral("PSX"), channelPane);
-  systemModeLabel_->setAlignment(Qt::AlignCenter);
-  systemModeLabel_->setFixedWidth(34);
-  systemModeLabel_->setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Expanding);
-  {
-    QFont lblFont = systemModeLabel_->font();
-    lblFont.setPixelSize(9);
-    lblFont.setBold(true);
-    systemModeLabel_->setFont(lblFont);
-  }
-  systemModeLabel_->setStyleSheet(QStringLiteral("QLabel { color: %1; background: transparent; }")
-                                      .arg(theme_.textDim.name()));
-  systemModeLabel_->setToolTip(uiText("transport.vu.playback_mode"));
-  channelRow->addWidget(systemModeLabel_);
-  channelPane->setMinimumWidth(SpuChannelStrip::singleRowWidth() + 34 + 34 + 12);
+  // The edge used to carry four checkable buttons reading SFC / PSX / N64 / PS2 (never clickable — an
+  // event filter swallowed their presses), then for one round a single label naming the active mode.
+  // The user removed both: "I'm noticing the ARAM pane and starting to wonder if we should just remove
+  // the label completely since it's redundant. Let's do that, remove the label please" — the ARAM pane
+  // beside the strip already names the hardware ("ARAM PSX" / "ARAM SNES/SFC"), and the loaded song's
+  // hardware decides the strip's cell count, so a mode label here only repeated that. The strip stands
+  // alone; `TransportBar::setSystemProfile` still picks the cell count (8/16/24/48) and still reports
+  // the mode to the checks, it simply has no widget text to write.
+  channelPane->setMinimumWidth(SpuChannelStrip::singleRowWidth() + 34 + 12);
 
   aramPane_ = new AramPane(theme_, this);
   aramPane_->setUsage(0, 0, 0, 0, 0);
@@ -2221,9 +2207,6 @@ void TransportBar::retranslate() {
   if (vuFullBtn_ != nullptr) {
     vuFullBtn_->setText(uiText("transport.vu.full"));
     vuFullBtn_->setToolTip(uiText("transport.vu.full.hint"));
-  }
-  if (systemModeLabel_ != nullptr) {
-    systemModeLabel_->setToolTip(uiText("transport.vu.playback_mode"));
   }
   if (progress_ != nullptr) progress_->retranslate();
   if (channels_ != nullptr) channels_->retranslate();
@@ -9749,14 +9732,12 @@ void TransportBar::setSystemProfileHandler(std::function<void(int)> handler) {
 }
 
 void TransportBar::setSystemProfile(int mode, int voiceCount) {
-  // The hardware-mode label AND the cell count, from one write: SFC=8 (mode 0) / PSX=24 (mode 1) /
-  // N64=16 (mode 3) / PS2=48 (mode 2) two-row cells (the user's 2026-10-22 and 2026-11-11 spec).
+  // The cell count, from one write: SFC=8 (mode 0) / PSX=24 (mode 1) / N64=16 (mode 3) / PS2=48 (mode 2)
+  // two-row cells (the user's 2026-10-22 and 2026-11-11 spec). The mode is still recorded because the
+  // checks read it back and the handler forwards it; the strip no longer prints it — the ARAM pane beside
+  // it names the hardware, which is why the mode label was removed.
   mode = std::clamp(mode, 0, 3);
   systemProfileMode_ = mode;
-  if (systemModeLabel_ != nullptr) {
-    const char* labels[4] = {"SFC", "PSX", "PS2", "N64"};
-    systemModeLabel_->setText(QString::fromLatin1(labels[mode]));
-  }
   if (channels_ != nullptr) channels_->setCellCount(voiceCount);
 }
 
@@ -11769,7 +11750,7 @@ std::vector<std::string> MainWindow::uiStringsReport() const {
       // generated from the registry, so a game added to the catalogue and not to this list is exactly
       // what the user's "we've tested" wording would be lying about.
       "open.info",
-      "open.driver_status.title", "open.driver_status.hint", "transport.vu.playback_mode",
+      "open.driver_status.title", "open.driver_status.hint",
       // THE BILINGUAL-AUDIT ROUND (docs/21 Part III, 2026-10-25). Every key added by the round that
       // translated the Song Info pane, its driver modal and the rest of the app is listed here, so a call
       // site that stops reaching the catalog is a FAIL line in both locales rather than an English word (or
