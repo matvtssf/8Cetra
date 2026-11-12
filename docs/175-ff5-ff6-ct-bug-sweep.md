@@ -1378,9 +1378,16 @@ user's ear as the final gate. No silent approximations; every residual named.
 
 ## Round status — 2026-11-12 (end of the round that worked this list)
 
-**VERIFIED STATE.** Full tree build green; `ctest` **242/243** (5 N64 fixture SKIPs); the one red gate is
-`driver_fit`, root-caused below and not a work package of this list. Everything below is committed and
-pushed to `origin/main` (HEAD `18717f68` at the time of writing).
+**VERIFIED STATE (re-measured 2026-11-12 after the continuation + Markers-tab work).** Full tree build green;
+`ctest` **242/243** (5 N64 fixture SKIPs), and the ONE red gate is `driver_fit` — root-caused below, not a
+work package of this list. The full suite found two ROUND-TRIP export tests that the continuation decode
+made red (`ct_spc_export`, `snes_sample_transplant`); both are fixed by the linear-pass export (`d7e82286`)
+and green in this run. Every `--selftest-*` exits 0 with its documented preconditions (a bare run of the
+song-dependent ones reports "no song loaded", which is their documented requirement — `--rom … --snes-song
+13 --replace-bank` for `reverb-bank`, `--nes-rom … --nes-song 0` for `nes-import`, any loaded song for
+`edit*`/`project`/`convert`); `--ui-strings` exits 0 in both `en` and `ja`; one ACTIVE build tree
+(`build-ui`; the two `build-*.quarantine-*` directories are old quarantines, documented in their sessions).
+Everything below is committed and pushed to `origin/main` (HEAD `d7e82286` at the time of writing).
 
 ### Closed in this round (WP -> evidence commit)
 
@@ -1395,6 +1402,7 @@ pushed to `origin/main` (HEAD `18717f68` at the time of writing).
 | WP-H (core) | loop/branch opcode audit; all FF6/CT loop markers emitted; `PlayerOptions::followSongLoops` | `5db8faee` |
 | WP-H (CT ending) | CT 102's continuation decoded: the walk follows the game's `$FA` exit; 1741 notes / endTick 9456, loop still closes `0xCA` at 4656; both CT routes | `ec04b3dc` |
 | WP-H (UI) | Markers-tab follow-loops checkbox + shell wiring; import default OFF, native unchanged; selftest + en/ja screenshots | `5fe590ad` |
+| WP-H (export) | a CT continuation model is written as a LINEAR pass, so the two round-trip tests that the continuation made red go green | `d7e82286` |
 | WP-I (UI) | PWM duty/LFO settings panel (localized, live, persisted) — antigravity's row | `366a2185` |
 | WP-J | CT 204's CPU-conditional hypothesis FALSIFIED (captured voice state instead); Ozzie Scream = effect `$BD` capture; `ct_snapshot_capture` module + pins (no app wiring yet) | `14c7be7a` |
 | WP-F | Slam Shuffle noise A/B inside the bar (0.21 octave centroid, no take-loop period); option (a): zone takes doubled 1→2 / 4→8 / 16→32 cycles | `12c92537` |
