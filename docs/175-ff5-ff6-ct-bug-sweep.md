@@ -1208,3 +1208,78 @@ else independent.
 Every report row above: oracle-vs-ours A/B numbers recorded in the WP's docs section, the root
 cause written down, a failing-pin test added BEFORE the fix, the fix green in ctest, and the
 user's ear as the final gate. No silent approximations; every residual named.
+
+## Round status — 2026-11-12 (end of the round that worked this list)
+
+**VERIFIED STATE.** Full tree build green; `ctest` **242/243** (5 N64 fixture SKIPs); the one red gate is
+`driver_fit`, root-caused below and not a work package of this list. Everything below is committed and
+pushed to `origin/main` (HEAD `18717f68` at the time of writing).
+
+### Closed in this round (WP -> evidence commit)
+
+| WP | outcome | commit |
+|---|---|---|
+| WP-E1 | The "0.4x `$D6` law" is FALSIFIED: the operand is literal semitones; the raw pin is relabelled as CORRECT and no scaling was landed | `d10b4955` |
+| WP-I (tune) | CT PWM row was 413 cents flat (56,000 Hz stored rate never folded into the tuning); `ct_pwm_pitch` pin; oracle A/B median +4.8 c over 288 rows | `7b481b42` + `74229c0c` |
+| WP-K | CT `999 Ozzie Laugh` is an SFX capture (effect `$6B`), and the FF4 V1 reader now refuses a foreign driver image (the preview misroute that made the clicks) | `6a495ba3` |
+| WP-B | FF6 names: the slot bank discarded names, the title join tried FF5 first, 14 fixtures joined nothing; content-keyed naming + strict/union join | `7b67a2cc`, `1d30ec65` |
+| WP-G | S-DSP MVOL scales the DRY path only; echo/dry was 5.19 dB low; MVOL read from the snapshot, project-file packed | `7fc5d33a` |
+| WP-C | FF6 206 Spinach Rag chorusing = `$DB Tuning` register-proportional (per-slot hypothesis refuted); new law + both routes fill the tuning page | `9cc24ed4` |
+| WP-H (core) | loop/branch opcode audit; all FF6/CT loop markers emitted; `PlayerOptions::followSongLoops` | `5db8faee` |
+| WP-I (UI) | PWM duty/LFO settings panel (localized, live, persisted) — antigravity's row | `366a2185` |
+| WP-J | CT 204's CPU-conditional hypothesis FALSIFIED (captured voice state instead); Ozzie Scream = effect `$BD` capture; `ct_snapshot_capture` module + pins (no app wiring yet) | `14c7be7a` |
+| WP-F | Slam Shuffle noise A/B inside the bar (0.21 octave centroid, no take-loop period); option (a): zone takes doubled 1→2 / 4→8 / 16→32 cycles | `12c92537` |
+| WP-D | GLM: the FF5 vibrato defect is the missing DEPTH RAMP (3 LFO cycles, 4 quantised steps), not the delay — the delay law was already right | `2ffcb44c`, `302407aa` |
+| (triage) | Shared SNES ROM-SFX synthetic snapshots had MVOL 0, so WP-G's law silenced FF4/FF5 SFX; `makeSfxSpc` writes unity + pin | `74229c0c` |
+| (triage) | provenance re-stamp after WP-F edited its generator post-stamp | `18717f68` |
+
+### OPEN — with the exact next step
+
+1. **WP-E2 (CT Fall of Zeal bends)** — not fixed. Measured: our decode is 6 tracks / 22-40 events, track 0
+   ending at tick 520 = ONE ~7 s loop body (the 82 s oracle render is the same body repeated); the first pass
+   matches the oracle's rising-swell shape (rms 5→852 vs 7→852), but same-instant f0 on this dense rising
+   texture is not a clean A/B. Code fact: the CT `$C8` wrap-aware targets ARE implemented
+   (`ff6AnnotateCtDriverPitchSlides`) and called from `decodeFf6SpcToFf7` and the CT ROM route. Next: measure
+   that annotator's return count/records on this song, then endpoint f0 at each slide's END (never mid-ramp —
+   see the WP-E1 trap). Notes kept at `scratch/wp-e2/NOTES.md`.
+2. **WP-F residuals** — (a) tracks 5/6 render SUSTAINED LOOP TONES at 1050.0 Hz (=44100/42) and 3708.7 Hz
+   where the oracle's same voices are broadband noise (flatness 0.000/0.082 vs 0.526/0.548): an FF6
+   percussion/noise-generator-path item, open; (b) `214 Devil's Lab` does not use the streamed-noise
+   instrument at all (no track selects program 4), so its "sweeps follow" acceptance is unadjudicated (the
+   texture tracks give no single f0) — next is a one-note sustain probe per program with a `$C8` slide vs the
+   oracle channel; (c) after doubling the take cycles the loop seam is 2 s-periodic at the measured
+   9.3 %/cycle drift and no click metric has been run on it.
+3. **WP-H residuals** — the Markers-tab QCheckBox and the shell default-OFF wiring are NOT built (the core
+   `followSongLoops` option exists but the app's behaviour is unchanged); CT 102's continuation decode into the
+   bridge/ending is NOT decoded (measured shape + the exact two-line wiring recorded in the WP-H log);
+   FF4/FF5 marker emission not done; 186 markers on the FF6 ending need an opcode filter in the UI.
+4. **WP-J wiring** — two additions in `core/src/codec/snes/ff6_spc_encode.cpp` (an include, and an early
+   `readCtSnapshotCapture`/`decodeCtSnapshotSoundEffect` return at the top of `decodeFf6SpcToFf7`) plus the
+   user-facing import/Markers setting. The module, pins and measurements are all in.
+5. **`driver_fit` (the one red gate; NOT on this list)** — root cause, proven by a git-worktree bisect: it
+   passed at `6a495ba3` and fails from `7b67a2cc` (WP-B). WP-B correctly stopped FF6/FF4 snapshots from
+   joining the wrong-game FF5 sample library; the FF4 EXPORT fallback bank
+   (`builtin_outputs.cpp` builds `buildSnesAutoBankForImport({}, driverBase)` when the caller passes no target
+   bank) had been relying on that accidental FF5 name join — its rows were named "kick"/"snare"/..., and
+   `target_bake.cpp`'s `percussionRows` classifies drums BY NAME. With the correct gating the FF4 fallback rows
+   are "Sample NN", so the FF7→FF4 writer bakes 0 drums and reports them unmapped. Fix scope: give the FF4
+   snapshot/fallback bank its cartridge drum names — a content-keyed FF4 sample-id table generated from the
+   FF4 ROM at build time (the WP-B pattern), or an explicit record->sample-id table for the supplied export
+   base. FF4 work was NOT in this round's list, so it is reported, not fixed.
+6. **WP-D (GLM) residuals** — see its own WP-D progress log in this file.
+
+### Measured traps recorded this round (do not re-learn)
+
+* spcplay FULL-MIX renders prepend exactly 0.5 s (16000 samples at 32 kHz) of digital silence; `-s` solo
+  renders do not. This is why the WP-J oracle comparisons looked 0.49 s early until the pre-roll was removed.
+* `snes_spc_route_audit` takes DECIMAL track numbers: `64+n` is the track-forensics dump for track n;
+  `0x40+n` parses as `atoi("0x40...")=0`.
+* After any core source change, RELINK the audit tool before an A/B: the first WP-I A/B ran the stale binary
+  and still read the old pitch.
+* A ramp's midpoint is not its endpoint: the WP-E1 "0.4x" and WP-I "flat" reads were both mid-flight samples
+  of long glides/sweeps, and each took a fresh measurement to dislodge.
+* Synthetic `.spc` images (the ROM sound-effect routes) are zero-filled outside what the caller writes, so any
+  DSP-block-derived field must default rather than read the zeros (the MVOL/silent-SFX trap).
+* Oracle channel numbers are not our track numbers: map them by RMS-envelope cross-correlation before any
+  same-instant comparison.
+
