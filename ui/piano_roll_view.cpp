@@ -1358,6 +1358,7 @@ std::string PianoRollView::noteOrderReport() const {
                  : " -> MISALIGNED: a note is drawn in another key's row";
     }
   }
+  out += " | " + bendFigureReport();
   return out;
 }
 
@@ -1387,31 +1388,38 @@ PianoRollView::NoteBox PianoRollView::noteBoxFor(const akseq::view::NoteRect& no
   const int noteH = std::max(2, rowHeight_ - 1);
 
   box.rect = QRect(x, y, std::min(w, cacheRect_.width() - dividerX()), noteH);
-  box.visible = box.rect.right() >= dividerX() && box.rect.left() <= cacheRect_.width() &&
-                box.rect.bottom() >= kRulerHeight && box.rect.top() <= cacheRect_.height();
+  // WHAT THE NOTE ACTUALLY PAINTS, WHICH IS NOT ALWAYS ITS OWN ROW.
+  //
+  // A note with pitch slides is filled as a bent band (see `noteShapePath`), and the band can run many
+  // semitone rows above or below the row the note started in. The cull below must ask about THAT extent:
+  // when the user scrolls to follow a bend, the note's original row is the first thing to leave the pane,
+  // and a cull that looked only at the rectangle hid the whole note while the bend it came to see was
+  // still crossing the visible area — the report this fixes (2026-11-11): "notes ... don't stay on
+  // screen if they bend so far that the user has to scroll, they disappear."
+  QRect drawn = box.rect;
+  if (note.slurredInto) drawn.setLeft(drawn.left() - kSlurOverlapPx);  // the filled overlap is painted
+  box.bounds = noteDrawnBounds(drawn, note);
+  box.visible = box.bounds.right() >= dividerX() && box.bounds.left() <= cacheRect_.width() &&
+                box.bounds.bottom() >= kRulerHeight && box.bounds.top() <= cacheRect_.height();
   return box;
 }
 
-QPainterPath PianoRollView::noteShapePath(const QRect& r,
-                                          const akseq::view::NoteRect& note) const {
-  QPainterPath path;
-  // AN ORDINARY NOTE IS ITS RECTANGLE. Nothing about a note without slides changes.
-  if (note.pitchSlides.empty()) {
-    path.addRect(r);
-    return path;
-  }
-
-  // ---- THE PITCH SLIDE BEND: the note's body follows the pitch it is bent to -----------------------
-  //
-  // A pitch slide moves the SOUNDING VOICE: the note is not re-attacked, its pitch glides to a signed
-  // semitone offset over a length in ticks, holds there, and glides again if another slide follows. A
-  // straight bar would say the pitch held, which is the one thing it did not do — the user: "it would
-  // actually be very cool if we have the notes bend down to where the pitch goes."
-  //
-  // So the note is drawn as a closed contour, not a rectangle: the top edge holds, glides to the target
-  // row, holds, glides again, and the bottom edge is that same shape one note-height lower. ONE ROW is
-  // one semitone (`rowHeight_`), which is why the target y is `r.top() - semitones * rowHeight_` and why
-  // this needs no second scale: the bend lands on exactly the row the destination key is drawn in.
+// ---- THE PITCH SLIDE BEND: the note's body follows the pitch it is bent to -------------------------
+//
+// A pitch slide moves the SOUNDING VOICE: the note is not re-attacked, its pitch glides to a signed
+// semitone offset over a length in ticks, holds there, and glides again if another slide follows. A
+// straight bar would say the pitch held, which is the one thing it did not do — the user: "it would
+// actually be very cool if we have the notes bend down to where the pitch goes."
+//
+// So the note is drawn as a closed contour, not a rectangle: the top edge holds, glides to the target
+// row, holds, glides again, and the bottom edge is that same shape one note-height lower. ONE ROW is
+// one semitone (`rowHeight_`), which is why the target y is `r.top() - semitones * rowHeight_` and why
+// this needs no second scale: the bend lands on exactly the row the destination key is drawn in.
+//
+// THE TOP EDGE IS THE ONE DEFINITION OF THAT ARITHMETIC. The body that is filled, the bounds the cull
+// tests and the shape a click asks are all derived from this line (or from the closed polygon built on
+// it), so a bent note cannot be painted at one place and respond at another.
+QPolygonF PianoRollView::noteTopEdge(const QRect& r, const akseq::view::NoteRect& note) const {
   const int left = r.left();
   const int right = std::max(r.right(), left);
   QPolygonF contour;
@@ -1431,7 +1439,67 @@ QPainterPath PianoRollView::noteShapePath(const QRect& r,
     if (prevX >= right) break;
   }
   contour << QPointF(right, pitchY);
+  return contour;
+}
 
+QRect PianoRollView::noteDrawnBounds(const QRect& r, const akseq::view::NoteRect& note) const {
+  // AN ORDINARY NOTE IS ITS RECTANGLE. Nothing about a note without slides changes.
+  if (note.pitchSlides.empty()) return r;
+  // The body is the top edge with the note's own thickness below it. The edge is a polyline, so its
+  // extremes are its own vertices — no sampling — and the body's lowest pixel is the lowest vertex plus
+  // one note height. `toAlignedRect` rounds OUTWARD, which is the safe direction for a cull test.
+  QRectF bounds = noteTopEdge(r, note).boundingRect();
+  bounds.setHeight(bounds.height() + std::max(1, r.height()));
+  return bounds.toAlignedRect();
+}
+
+bool PianoRollView::noteShapeContains(const QRect& r, const akseq::view::NoteRect& note,
+                                      const QPoint& pos) const {
+  // A STRAIGHT NOTE KEEPS ITS RECTANGLE TEST, so nothing about an ordinary note's click changes.
+  if (note.pitchSlides.empty()) return r.contains(pos);
+  return noteShapePath(r, note).contains(QPointF(pos));
+}
+
+bool PianoRollView::noteShapeIntersectsRect(const QRect& r, const akseq::view::NoteRect& note,
+                                            const QRect& test) const {
+  if (note.pitchSlides.empty()) return test.intersects(r);
+  return noteShapePath(r, note).intersects(QRectF(test));
+}
+
+QPoint PianoRollView::noteInteriorPoint(const QRect& r, const akseq::view::NoteRect& note) const {
+  // A straight note's centre is on the note; a bent note's centre is on the ROW the note started in,
+  // which the bend may have left long ago. So the bent case answers from the drawn edge itself: the
+  // edge's y at the centre x, plus half a note height, is inside the band by construction.
+  if (note.pitchSlides.empty()) return r.center();
+  const QPolygonF edge = noteTopEdge(r, note);
+  const int x = std::clamp(r.center().x(), r.left(), std::max(r.left(), r.right() - 1));
+  qreal topY = edge.front().y();
+  for (int i = 1; i < edge.size(); ++i) {
+    const QPointF a = edge.at(i - 1);
+    const QPointF b = edge.at(i);
+    const qreal lo = std::min(a.x(), b.x());
+    const qreal hi = std::max(a.x(), b.x());
+    if (x < lo || x > hi) continue;
+    if (hi - lo < 1.0) {
+      topY = std::min(a.y(), b.y());  // a vertical step: the band starts at its highest point
+    } else {
+      topY = a.y() + (b.y() - a.y()) * (static_cast<qreal>(x) - a.x()) / (b.x() - a.x());
+    }
+    break;
+  }
+  return QPoint(x, static_cast<int>(std::lround(topY)) + std::max(1, r.height() / 2));
+}
+
+QPainterPath PianoRollView::noteShapePath(const QRect& r,
+                                          const akseq::view::NoteRect& note) const {
+  QPainterPath path;
+  // AN ORDINARY NOTE IS ITS RECTANGLE. Nothing about a note without slides changes.
+  if (note.pitchSlides.empty()) {
+    path.addRect(r);
+    return path;
+  }
+
+  const QPolygonF contour = noteTopEdge(r, note);
   // The bottom edge is the same contour one note-height lower, walked back the other way, and the two
   // together are one closed polygon — so the block keeps the note's own thickness along its whole bend
   // instead of tapering to a line.
@@ -1441,6 +1509,158 @@ QPainterPath PianoRollView::noteShapePath(const QRect& r,
   }
   path.addPolygon(closed);  // addPolygon closes it
   return path;
+}
+
+// THE TWO PIANO-ROLL BEND BUGS THE USER REPORTED (2026-11-11), AS PASS/FAIL NUMBERS.
+//
+//   1. "notes ... don't stay on screen if they bend so far that the user has to scroll, they disappear."
+//      The pane culled a note against the row rectangle it STARTS in. When a bend runs far enough that the
+//      user scrolls to follow it, that row leaves the pane first, and the whole note vanished while the
+//      bent body was still crossing the visible area. This puts the note's row two pixels outside the
+//      pane — a state the user reaches by scrolling a few pixels past the note — and asserts the note is
+//      STILL considered drawn because its BODY is inside. On the buggy build `NoteBox::visible` is false
+//      here, so the line reads FAIL.
+//
+//   2. "There's an invisible straight note during its note length instead of the bent note object ... if I
+//      try clicking and interacting with the bend, it technically creates a new note."
+//      The press tested the row rectangle, so a click on the bend fell through to empty grid. This finds a
+//      point on the DRAWN band that is NOT in the row rectangle, and asserts the shape's own hit test
+//      accepts it (the press path calls exactly that function). On the buggy build the point is not a
+//      rectangle hit, and the line reads FAIL.
+//
+// `not measured` is reported, never a pass, when the loaded song has no pitch-slide note. The measurement
+// is fixture-free in its arithmetic but needs a bent note to be about, so a song with no slides prints
+// bent=0. tools/render_pane.ps1 prints this line (it calls noteOrderReport() after the real paint path has
+// laid the pane out); a bare `--report` can run before the notation has a layout, and says so.
+std::string PianoRollView::bendFigureReport() const {
+  if (seq_ == nullptr) return "bend figure: no song - not measured";
+  auto* self = const_cast<PianoRollView*>(this);
+  if (!hasLayout_) self->rebuildLayout();
+  if (!hasLayout_ || viewport() == nullptr || viewport()->width() < 2 || viewport()->height() < 2) {
+    return "bend figure: no pane geometry - not measured";
+  }
+  // A cache key is what `noteBoxFor` derives every rectangle from; make sure one exists even if this is
+  // asked before the first paint (the shell's --report runs after the window is shown, but a check must
+  // not depend on paint ordering to be honest).
+  self->ensureStaticCache();
+  if (cacheRect_.isEmpty()) return "bend figure: no painted geometry - not measured";
+
+  const int paneW = std::max(1, viewport()->width());
+  const int paneH = std::max(1, viewport()->height());
+  const int rowH = std::max(1, rowHeight_);
+
+  // THE FIRST BENT NOTE THE PAINTER WOULD DRAW, for the selected track (or every track when none is
+  // selected). The count is reported so "this song has no bent note" is visible rather than silent.
+  const akseq::view::NoteRect* bent = nullptr;
+  std::size_t bentCount = 0;
+  for (const auto& note : layout_.notes) {
+    if (selectedTrack_ >= 0 && static_cast<int>(note.track) != selectedTrack_) continue;
+    if (note.pitchSlides.empty()) continue;
+    ++bentCount;
+    if (bent != nullptr) continue;
+    for (const auto& s : note.pitchSlides) {
+      if (std::abs(s.semitones) * rowH > 2) {  // a bend that leaves its own row by at least a pixel
+        bent = &note;
+        break;
+      }
+    }
+  }
+  if (bentCount == 0) {
+    return "bend figure: bent=0 -> no pitch-slide note in this song, bend cull/hit not measured";
+  }
+  if (bent == nullptr) {
+    return "bend figure: bent=" + std::to_string(bentCount) +
+           " -> none leaves its row, bend cull/hit not measured";
+  }
+
+  const akseq::view::NoteRect note = *bent;
+  const int savedScrollX = cacheScrollX_;
+  const int savedScrollY = cacheScrollY_;
+
+  // HORIZONTAL: put the note's left edge just right of the divider, so the horizontal cull cannot be the
+  // reason anything below is invisible.
+  const int noteBodyX = note.x - layout_.marginLeft;
+  self->cacheScrollX_ = originX() + noteBodyX - (dividerX() + 8);
+  const NoteBox base = noteBoxFor(note);
+  const int bendUp = base.rect.top() - base.bounds.top();      // pixels of body above the row band
+  const int bendDown = base.bounds.bottom() - base.rect.bottom();  // pixels below it
+
+  std::string cull = "not measured (the bend does not leave its row)";
+  std::string extent = "0px";
+  const auto oldRuleVisible = [this](const NoteBox& box) {
+    // THE CULL AS IT WAS BEFORE THIS FIX: the row rectangle only. Used to prove the measurement below is
+    // a measurement of the defect rather than a scenario that was never culled.
+    return box.rect.right() >= dividerX() && box.rect.left() <= cacheRect_.width() &&
+           box.rect.bottom() >= kRulerHeight && box.rect.top() <= cacheRect_.height();
+  };
+
+  // ---- 1. THE CULL ---------------------------------------------------------------------------------
+  // Put the row band two pixels OUTSIDE the pane edge it is nearest, so the bend's body is what crosses
+  // the pane. Then the note must still be drawn; the pre-fix rule culls it here.
+  if (std::max(bendUp, bendDown) > 2) {
+    if (bendUp >= bendDown) {
+      // The body rises above the row: push the note down past the bottom edge.
+      self->cacheScrollY_ = savedScrollY + (base.rect.top() - (paneH + 2));
+    } else {
+      // The body descends below the row: push the note up past the top edge.
+      self->cacheScrollY_ = savedScrollY + (base.rect.bottom() - (-2));
+    }
+    const NoteBox moved = noteBoxFor(note);
+    const bool wasCulledByTheOldRule = !oldRuleVisible(moved);
+    const bool crossesPane = moved.bounds.top() < paneH - 4 && moved.bounds.bottom() > kRulerHeight + 4;
+    const int outside = bendUp >= bendDown ? moved.rect.top() - paneH : kRulerHeight - moved.rect.bottom();
+    extent = std::to_string(moved.bounds.height()) + "px tall, row " + std::to_string(outside) +
+             "px outside";
+    cull = (moved.visible && wasCulledByTheOldRule && crossesPane)
+               ? "PASS"
+               : ("FAIL (row " + std::to_string(outside) + "px outside the pane, body " +
+                  std::to_string(moved.bounds.top()) + ".." + std::to_string(moved.bounds.bottom()) +
+                  ", drawn=" + (moved.visible ? "1" : "0") + ")");
+  }
+
+  // ---- 2. THE HIT ----------------------------------------------------------------------------------
+  // Centre the note's row in the pane (both the row and the bend are on screen), then find a point that
+  // is on the drawn band and NOT in the row rectangle — exactly the pixel the user says creates a new
+  // note instead of picking the bent one.
+  std::string hit = "not measured (no bend point lands in the pane)";
+  {
+    self->cacheScrollY_ = savedScrollY + (base.rect.top() - paneH / 2);
+    const NoteBox centred = noteBoxFor(note);
+    const QPolygonF edge = noteTopEdge(centred.rect, note);
+    QPoint onBend(-1, -1);
+    for (int i = 1; i < edge.size() && onBend.x() < 0; ++i) {
+      for (const double t : {0.25, 0.5, 0.75}) {
+        const QPointF p = edge.at(i - 1) + (edge.at(i) - edge.at(i - 1)) * t;
+        const QPoint candidate(static_cast<int>(std::lround(p.x())),
+                               static_cast<int>(std::lround(p.y())) + std::max(1, centred.rect.height() / 2));
+        if (candidate.y() < 1 || candidate.y() > paneH - 2) continue;
+        if (candidate.x() < dividerX() + 1 || candidate.x() > paneW - 2) continue;
+        if (centred.rect.contains(candidate)) continue;
+        // The candidate must be on the DRAWN body, found through the painter's own path — deliberately
+        // NOT through the hit test that is being measured, or a hit test that stopped following the bend
+        // could never fail this check.
+        if (!noteShapePath(centred.rect, note).contains(QPointF(candidate))) continue;
+        onBend = candidate;
+        break;
+      }
+    }
+    if (onBend.x() >= 0) {
+      const bool shapeHits = noteShapeContains(centred.rect, note, onBend);
+      const bool rowWouldMiss = !centred.rect.contains(onBend);
+      const int offRow = onBend.y() < centred.rect.top() ? centred.rect.top() - onBend.y()
+                                                         : onBend.y() - centred.rect.bottom();
+      hit = (shapeHits && rowWouldMiss)
+                ? ("PASS at (" + std::to_string(onBend.x()) + "," + std::to_string(onBend.y()) + "), " +
+                   std::to_string(offRow) + "px off the note's row")
+                : "FAIL (the drawn bend point is not a hit target)";
+    }
+  }
+
+  self->cacheScrollX_ = savedScrollX;  // the view is left exactly as it was found
+  self->cacheScrollY_ = savedScrollY;
+
+  return "bend figure: bent=" + std::to_string(bentCount) + " extent=" + extent + " | bend cull " + cull +
+         " | bend hit " + hit;
 }
 
 void PianoRollView::ensureStaticCache() {
@@ -2145,7 +2365,9 @@ void PianoRollView::updateHoverCursor(const QPoint& pos, Qt::KeyboardModifiers m
   for (auto it = layout_.notes.rbegin(); it != layout_.notes.rend(); ++it) {
     if (selectedTrack_ >= 0 && static_cast<int>(it->track) != selectedTrack_) continue;
     const NoteBox box = noteBoxFor(*it);
-    if (!box.visible || !box.rect.contains(pos)) continue;
+    // THE HOVER TARGET IS THE DRAWN SHAPE. On a bent note the row rectangle is empty space the note no
+    // longer occupies, so a pointer on the bend used to read as "empty grid" and offered the pencil.
+    if (!box.visible || !noteShapeContains(box.rect, *it, pos)) continue;
 
     if (currentTool_ == PianoRollTool::Delete) {
       viewport()->setCursor(Qt::CrossCursor);
@@ -2246,7 +2468,9 @@ void PianoRollView::mousePressEvent(QMouseEvent* event) {
     for (auto it = layout_.notes.rbegin(); it != layout_.notes.rend(); ++it) {
       if (selectedTrack_ >= 0 && static_cast<int>(it->track) != selectedTrack_) continue;
       const NoteBox box = noteBoxFor(*it);
-      if (!box.visible || !box.rect.contains(pos)) continue;
+      // What the note DRAWS is what responds, so a right-click on a bend deletes the bent note rather
+      // than finding empty grid.
+      if (!box.visible || !noteShapeContains(box.rect, *it, pos)) continue;
 
       if (selectedEventTrack_ != static_cast<int>(it->track) || selectedEventIndex_ != it->eventIndex) {
         setSelectedEvent(static_cast<int>(it->track), it->eventIndex);
@@ -2285,13 +2509,15 @@ void PianoRollView::mousePressEvent(QMouseEvent* event) {
   }
 
   // Topmost note wins, iterating backwards because the layout emits notes in track order and the last
-  // drawn is the one under the cursor. The rectangles come from noteBoxFor — the same function the
-  // painter used — so a click cannot land on a different note than the one drawn under it.
+  // drawn is the one under the cursor. The SHAPE comes from noteShapePath — the same function the painter
+  // used — and the press asks that shape rather than the note's row rectangle, so a click on a bend
+  // selects the bent note instead of falling through to empty grid (where Pencil would create a second
+  // note on top of it — the user's report, 2026-11-11).
   for (auto it = layout_.notes.rbegin(); it != layout_.notes.rend(); ++it) {
     if (selectedTrack_ >= 0 && static_cast<int>(it->track) != selectedTrack_) continue;
     const NoteBox box = noteBoxFor(*it);
     if (!box.visible) continue;
-    if (box.rect.contains(pos)) {
+    if (noteShapeContains(box.rect, *it, pos)) {
       if (currentTool_ == PianoRollTool::Delete) {
         emit noteDeleteRequested(static_cast<int>(it->track), it->eventIndex);
         return;
@@ -2486,7 +2712,9 @@ void PianoRollView::mouseMoveEvent(QMouseEvent* event) {
     for (const auto& note : layout_.notes) {
       if (selectedTrack_ >= 0 && static_cast<int>(note.track) != selectedTrack_) continue;
       const NoteBox box = noteBoxFor(note);
-      if (box.visible && marqueeRect_.intersects(box.rect)) {
+      // The marquee selects what it TOUCHES as DRAWN: a box that crosses a bend selects the bent note
+      // even when it does not reach the note's original row.
+      if (box.visible && noteShapeIntersectsRect(box.rect, note, marqueeRect_)) {
         selectedNotes_.insert({static_cast<int>(note.track), note.eventIndex});
         selectedEventTrack_ = static_cast<int>(note.track);
         selectedEventIndex_ = note.eventIndex;
@@ -2832,8 +3060,10 @@ PianoRollView::RealGroupDragReport PianoRollView::realGroupDragCheck(int track) 
   for (const auto& note : trackNotes) {
     const NoteBox box = noteBoxFor(note);
     if (!box.visible) continue;
-    if (box.rect.top() < 0 || box.rect.bottom() > viewport()->height()) continue;
-    if (box.rect.left() < dividerX() || box.rect.right() > viewport()->width()) continue;
+    // THE DRAWN EXTENT must be in the pane, not merely the row rectangle: on a bent note the rectangle
+    // can be on screen while half the body is not, and a press at its centre would then miss the note.
+    if (box.bounds.top() < 0 || box.bounds.bottom() > viewport()->height()) continue;
+    if (box.bounds.left() < dividerX() || box.bounds.right() > viewport()->width()) continue;
     candidates.push_back(note);
   }
   if (candidates.size() < 2) {
@@ -2869,7 +3099,9 @@ PianoRollView::RealGroupDragReport PianoRollView::realGroupDragCheck(int track) 
   }
   const akseq::view::NoteRect first = candidates[bestA];
   const akseq::view::NoteRect second = candidates[bestB];
-  QRect area = noteBoxFor(first).rect.united(noteBoxFor(second).rect);
+  // THE BOX MUST COVER WHAT IS DRAWN. A bent note's body can sit outside its row rectangle, so a marquee
+  // sized from the rectangles could end above the bend it is meant to reach.
+  QRect area = noteBoxFor(first).bounds.united(noteBoxFor(second).bounds);
   area.adjust(-8, -8, 8, 8);
   QPoint end = area.bottomRight();
   // THE MARQUEE MUST START IN THE LIVE GRID, NOT THE DEAD STRIP BEFORE BAR 1: a press left of `xForTick(0)`
@@ -2889,7 +3121,9 @@ PianoRollView::RealGroupDragReport PianoRollView::realGroupDragCheck(int track) 
       bool onNote = false;
       for (const auto& note : layout_.notes) {
         const NoteBox box = noteBoxFor(note);
-        if (box.visible && box.rect.contains(candidate)) {
+        // THE SAME HIT TEST THE MOUSE USES: the drawn shape. Using the row rectangle here could pick a
+        // "empty" start point that is really on a bend, and the check would then press the note.
+        if (box.visible && noteShapeContains(box.rect, note, candidate)) {
           onNote = true;
           break;
         }
@@ -2924,18 +3158,22 @@ PianoRollView::RealGroupDragReport PianoRollView::realGroupDragCheck(int track) 
   const int grabbedTrack = grabbed->first;
   const std::size_t grabbedIndex = grabbed->second;
   QRect grabbedBox;
+  akseq::view::NoteRect grabbedNote;
   bool foundBox = false;
   for (const auto& note : layout_.notes) {
     if (static_cast<int>(note.track) != grabbedTrack || note.eventIndex != grabbedIndex) continue;
     const NoteBox box = noteBoxFor(note);
     if (box.visible) {
       grabbedBox = box.rect;
+      grabbedNote = note;
       foundBox = true;
     }
     break;
   }
   if (!foundBox) return report;
-  const QPoint from = grabbedBox.center();
+  // ON THE DRAWN BODY, not the row rectangle's centre: a bend's centre can be empty grid, where the press
+  // would start a marquee instead of a drag.
+  const QPoint from = noteInteriorPoint(grabbedBox, grabbedNote);
   const int dx = std::max(12, static_cast<int>(24.0 * pixelsPerTick()));
   const QPoint to = from + QPoint(dx, 0);
   bool emitted = false;

@@ -24,6 +24,7 @@
 #include <QAbstractScrollArea>
 #include <QPainterPath>
 #include <QPixmap>
+#include <QPolygonF>
 
 #include <vector>
 #include <set>
@@ -361,9 +362,35 @@ class PianoRollView : public QAbstractScrollArea {
   // prevented structurally rather than by care: there is no second copy of this arithmetic.
   struct NoteBox {
     QRect rect;
+    // EVERYTHING THE NOTE CAN PAINT: `rect` united with the pitch-slide band's own excursion. It equals
+    // `rect` for a straight note. VISIBILITY IS DECIDED FROM THIS, not from `rect`: a note bent past the
+    // edge of the pane is still being drawn while its bent part is on screen, and a cull that looked only
+    // at the un-bent row made the whole note vanish exactly when the user scrolled to follow the bend
+    // (their report, 2026-11-11: "they don't stay on screen if they bend so far that the user has to
+    // scroll, they disappear").
+    QRect bounds;
     bool visible = false;
   };
   [[nodiscard]] NoteBox noteBoxFor(const akseq::view::NoteRect& note) const;
+  // THE TOP EDGE OF A NOTE'S DRAWN BODY, in one place: the straight line for a note with no slides, or
+  // hold/glide/hold through its pitch slides. `noteShapePath` closes it into the body, `noteDrawnBounds`
+  // takes its extent for the cull, and the hit test asks the same closed body — so a note cannot be drawn
+  // as one shape and respond as another.
+  [[nodiscard]] QPolygonF noteTopEdge(const QRect& r, const akseq::view::NoteRect& note) const;
+  // THE PITCH-SLIDE BEND'S OWN EXTENT, as a rectangle. `noteBoxFor` hands it out as `NoteBox::bounds` so
+  // the cull and the checks agree about what "on screen" means for a bent note.
+  [[nodiscard]] QRect noteDrawnBounds(const QRect& r, const akseq::view::NoteRect& note) const;
+  // IS THE POINTER ON THE NOTE AS DRAWN? The drawn body is the hit area. A click on a bend used to miss
+  // the note — only the rectangle along its original row was a target — so it fell through to empty grid
+  // and Pencil created a NEW note on top of the bend the user was pointing at. Their report, 2026-11-11:
+  // "There's an invisible straight note during its note length instead of the bent note object."
+  [[nodiscard]] bool noteShapeContains(const QRect& r, const akseq::view::NoteRect& note,
+                                       const QPoint& pos) const;
+  [[nodiscard]] bool noteShapeIntersectsRect(const QRect& r, const akseq::view::NoteRect& note,
+                                             const QRect& test) const;
+  // A point the drawn body certainly covers. A straight note's rectangle centre is on it; a bent note's
+  // can be off it, which a check that presses on the note cannot tolerate.
+  [[nodiscard]] QPoint noteInteriorPoint(const QRect& r, const akseq::view::NoteRect& note) const;
   // THE SHAPE A NOTE IS DRAWN AS, in one place: its rectangle, or the bent band its pitch slides
   // describe. Everything that outlines or fills a note goes through this — the cached body, its rim, its
   // selection outline, and the live drag preview. It exists because those last two were written from the
@@ -371,6 +398,11 @@ class PianoRollView : public QAbstractScrollArea {
   // second one impossible rather than merely unlikely.
   [[nodiscard]] QPainterPath noteShapePath(const QRect& r,
                                            const akseq::view::NoteRect& note) const;
+  // THE BEND FIGURE AS NUMBERS: (1) a bent note stays DRAWN when only its bend is inside the pane, and
+  // (2) a press on the bend selects that note instead of falling through to empty grid. Both bugs are
+  // visible-only, so `tools/render_pane.ps1` carries the measurement (it prints noteOrderReport());
+  // a song with no bent note reports "not measured" and must never read as a pass.
+  [[nodiscard]] std::string bendFigureReport() const;
   // Commit the drag in progress. Named so the gesture can be checked without Qt mouse events.
   void commitNoteDrag();
 
