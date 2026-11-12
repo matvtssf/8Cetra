@@ -10,6 +10,7 @@
 #include "svg_icons.h"
 #include "insert_dialogs.h"
 #include "instrument_destinations_dialog.h"
+#include "library_cache_prompt.h"  // the save-local-cache question every load's store asks
 #include "lfo_picker.h"  // kLfoFormCount: the form picker's entry count, asserted by --selftest-ui
 #include "new_song_dialog.h"
 #include "reverb_dialog.h"
@@ -8199,7 +8200,13 @@ void MainWindow::seedExportDialogDriverBase(ExportDialog& dialog) { (void)dialog
 // unreachable in a normal build: the interactive route asks nothing but where to save.
 bool MainWindow::ensureOutputDriverBase(const QString& driverId, QString* error) {
   if (error != nullptr) error->clear();
-  if (!sourceSpcBytes_.empty() && sourceSpcDriverId_ == driverId.toStdString()) return true;
+  // THE LOADED SNAPSHOT ALSO SERVES THE DRIVER IT TARGETS (see exportSpcWithOutputDriver's note: an
+  // smas session's target is the smw writer, and the snapshot IS that writer's base).
+  if (!sourceSpcBytes_.empty() &&
+      (sourceSpcDriverId_ == driverId.toStdString() ||
+       akseq::config::preferredOutputTargetForSource(sourceSpcDriverId_) == driverId.toStdString())) {
+    return true;
+  }
   if (!outputDriverBasePath_.isEmpty() && QFile::exists(outputDriverBasePath_)) return true;
   if (!akseq::codec::snes::suppliedSnesExportBase(driverId.toStdString()).empty()) return true;
   const std::filesystem::path localStored = akseq::driver::driverEnginePath(driverId.toStdString());
@@ -8246,7 +8253,17 @@ bool MainWindow::exportSpcWithOutputDriver(const QString& driverId, const QStrin
   QString baseLabel;
   bool baseFromLoadedSnapshot = false;
   bool baseFromSupplied = false;
-  if (!sourceSpcBytes_.empty() && sourceSpcDriverId_ == driverId.toStdString()) {
+  // THE LOADED SNAPSHOT ALSO SERVES THE DRIVER IT TARGETS (2026-11-12, the io-driver audit; measured:
+  // `SMW/101 Title.spc` decodes under the Smas profile, so its session id is "smas" while its output
+  // target is the "smw" writer — the id equality missed, the base hunt fell to the picker, and a
+  // headless export answered "no .spc driver-base snapshot was chosen" for a document that IS a
+  // complete snapshot). The id->target mapping is the catalogue's own kSourceOutputTargets row, the
+  // same fact the session's output target was resolved with at load.
+  const bool loadedSnapshotServes =
+      !sourceSpcBytes_.empty() &&
+      (sourceSpcDriverId_ == driverId.toStdString() ||
+       akseq::config::preferredOutputTargetForSource(sourceSpcDriverId_) == driverId.toStdString());
+  if (loadedSnapshotServes) {
     baseBytes = sourceSpcBytes_;
     baseLabel = sourceSpcFromRom_ ? QStringLiteral("synthesised snapshot from the ROM")
                                   : QStringLiteral("the loaded snapshot");
@@ -8318,8 +8335,33 @@ bool MainWindow::exportSpcWithOutputDriver(const QString& driverId, const QStrin
   akseq::driver::OutputRequest request;
   // THE SNAPSHOT WRITER'S OWN VELOCITY LAW (docs/138 §4.6): the S-DSP format has no per-note velocity, so the
   // accent is MERGED into the notes' Volume/Expression level for the file — the "summed when converted" half.
+  //
+  // A SAME-SYSTEM N-SPC EXPORT SPEAKS THE DOCUMENT'S OWN DIALECT (2026-11-12, the io-driver audit;
+  // measured on the freshly-routed writers): the model the export used to hand over is the PLAYBACK
+  // copy, and playback carries the BRIDGED model — for an N-SPC document that is the AKAO-shaped
+  // conversion (`ninspc_to_akao` sets `SourceDriver::Akao`), so the actraiser writer's `canEncode`
+  // answered false for an unedited document ("this song cannot be written by the actraiser driver").
+  // The native N-SPC contract is the user's own unedited snapshot (docs/132): a same-system export
+  // hands the LANDED decode (`seq_`), and the writer's own fingerprint decides verbatim vs the named
+  // edited refusal. MEASURED, the boundary: THE SUZUKI WRITERS MUST KEEP THE PLAYBACK COPY — with the
+  // landed decode they refuse "the model must be this game's own conversion", because their verbatim
+  // check compares the import's own converted model (sd3/smrpg exported verbatim through the playback
+  // copy and refused through `seq_`; the rule below deliberately excludes them). SD2 keeps it too: its
+  // verbatim fingerprint compares against the writer's own re-decode of the base, and its refusal
+  // ("the song was EDITED after import ... Phase C pending", docs/133) is the writer's documented
+  // honest answer for this corpus. A consolidated export keeps the modal's model — the N-SPC encoder
+  // refuses a merged model by name. Cross-target exports (an FF7 song through ff5) keep the bridged
+  // copy: that writer bakes a foreign model anyway.
+  const bool sameSystemNinSpcExport =
+      !consolidationRequested_ &&
+      (targetId == "actraiser" || targetId == "actraiser2" || targetId == "smw") &&
+      (driverId_ == targetId ||
+       akseq::config::preferredOutputTargetForSource(driverId_) == targetId);
+  const std::shared_ptr<const akseq::codec::akao::Sequence> landedSameSystemCopy =
+      sameSystemNinSpcExport ? std::make_shared<const akseq::codec::akao::Sequence>(seq_) : nullptr;
   const std::shared_ptr<const akseq::codec::akao::Sequence> exportModel =
-      exportSequenceForOutputTarget(targetId);
+      landedSameSystemCopy != nullptr ? landedSameSystemCopy
+                                      : exportSequenceForOutputTarget(targetId);
   request.sequence = exportModel.get();
   request.bank = playback_.sharedBank().get();
   // THE DOCUMENT'S OWN DRIVER: the SNES writers bake a foreign model for the target before writing it, the
@@ -18263,9 +18305,14 @@ void MainWindow::openRom(const std::filesystem::path& romPath) {
         snesSongs_.push_back(std::move(entry));
       }
       driverId_ = "ff5";
-      if (!akseq::driver::hasGameCache("ff5")) {
-        (void)akseq::driver::storeSoundBank("ff5", romBytes_, "cartridge.bin");
-      }
+      // THE LOCAL LIBRARY CACHE QUESTION (the user, 2026-11-12: "all input drivers should be asking the
+      // user if they want to save a local cache when a folder or ROM is loaded"). Every ROM/disc load
+      // below replaces its silent store with this ask; a check run keeps the silent store, and a cache
+      // that already exists is left alone (the first cache wins, as before). A ROM is a full-library
+      // load, so no thin-cache warning.
+      (void)akseq::ui::maybeStoreLibraryCache(this, "ff5", romBytes_,
+                                              akseq::ui::pathUtf8(romPath.filename()),
+                                              /*fullLibrary=*/true, suppressModals_);
       romRefusal_.clear();
       statusBar()->showMessage(uiText("status.rom.ff5Loaded",
                                       {{"songs", std::to_string(snesSongs_.size())},
@@ -18312,8 +18359,10 @@ void MainWindow::openRom(const std::filesystem::path& romPath) {
         snesSongs_.push_back(std::move(entry));
       }
       driverId_ = akseq::codec::snes::ninSpcCartDriverId(ninspc.game);
-      if (!driverId_.empty() && !akseq::driver::hasGameCache(driverId_)) {
-        (void)akseq::driver::storeSoundBank(driverId_, romBytes_, "cartridge.bin");
+      if (!driverId_.empty()) {
+        (void)akseq::ui::maybeStoreLibraryCache(this, driverId_, romBytes_,
+                                                akseq::ui::pathUtf8(romPath.filename()),
+                                                /*fullLibrary=*/true, suppressModals_);
       }
       romRefusal_.clear();
       statusBar()->showMessage(
@@ -18357,9 +18406,9 @@ void MainWindow::openRom(const std::filesystem::path& romPath) {
         snesSongs_.push_back(std::move(entry));
       }
       driverId_ = "smas";
-      if (!akseq::driver::hasGameCache("smas")) {
-        (void)akseq::driver::storeSoundBank("smas", romBytes_, "cartridge.bin");
-      }
+      (void)akseq::ui::maybeStoreLibraryCache(this, "smas", romBytes_,
+                                              akseq::ui::pathUtf8(romPath.filename()),
+                                              /*fullLibrary=*/true, suppressModals_);
       romRefusal_.clear();
       statusBar()->showMessage(uiText("status.rom.cartLoaded",
                                       {{"game", std::string("Super Mario All-Stars")},
@@ -18395,8 +18444,10 @@ void MainWindow::openRom(const std::filesystem::path& romPath) {
         snesSongs_.push_back(std::move(entry));
       }
       driverId_ = g.second;
-      if (!driverId_.empty() && !akseq::driver::hasGameCache(driverId_)) {
-        (void)akseq::driver::storeSoundBank(driverId_, romBytes_, "cartridge.bin");
+      if (!driverId_.empty()) {
+        (void)akseq::ui::maybeStoreLibraryCache(this, driverId_, romBytes_,
+                                                akseq::ui::pathUtf8(romPath.filename()),
+                                                /*fullLibrary=*/true, suppressModals_);
       }
       romRefusal_.clear();
       statusBar()->showMessage(
@@ -18437,9 +18488,9 @@ void MainWindow::openRom(const std::filesystem::path& romPath) {
         snesSongs_.push_back(std::move(entry));
       }
       driverId_ = "rd";
-      if (!akseq::driver::hasGameCache("rd")) {
-        (void)akseq::driver::storeSoundBank("rd", romBytes_, "cartridge.bin");
-      }
+      (void)akseq::ui::maybeStoreLibraryCache(this, "rd", romBytes_,
+                                              akseq::ui::pathUtf8(romPath.filename()),
+                                              /*fullLibrary=*/true, suppressModals_);
       // NO romInfo_ TITLE: the only title in the image is the translation patch's, and printing it over
       // this game's music would be putting words in the wrong cartridge's mouth.
       romInfo_ = {};
@@ -18500,8 +18551,10 @@ void MainWindow::openRom(const std::filesystem::path& romPath) {
     driverId_ = v4Probe.isFf6Rom && v4Probe.variant == akseq::codec::snes::Ff6Variant::ChronoTrigger
                     ? "ct"
                     : "ff6";
-    if (!driverId_.empty() && !akseq::driver::hasGameCache(driverId_)) {
-      (void)akseq::driver::storeSoundBank(driverId_, romBytes_, "cartridge.bin");
+    if (!driverId_.empty()) {
+      (void)akseq::ui::maybeStoreLibraryCache(this, driverId_, romBytes_,
+                                              akseq::ui::pathUtf8(romPath.filename()),
+                                              /*fullLibrary=*/true, suppressModals_);
     }
     romRefusal_.clear();
     statusBar()->showMessage(uiText("status.rom.ff5Loaded",
@@ -18536,9 +18589,11 @@ void MainWindow::openRom(const std::filesystem::path& romPath) {
     driverId_ = driver->id;
   }
 
-  // Cache sound bank / driver data locally in library/ if not already present
-  if (!driverId_.empty() && !akseq::driver::hasGameCache(driverId_)) {
-    (void)akseq::driver::storeSoundBank(driverId_, romBytes_, "cartridge.bin");
+  // THE LOCAL LIBRARY CACHE QUESTION (was a silent store; see the FF5 ROM route's note).
+  if (!driverId_.empty()) {
+    (void)akseq::ui::maybeStoreLibraryCache(this, driverId_, romBytes_,
+                                            akseq::ui::pathUtf8(romPath.filename()),
+                                            /*fullLibrary=*/true, suppressModals_);
   }
 
   statusBar()->showMessage(uiText("status.rom.loaded", {{"title", info.title},
@@ -18597,8 +18652,10 @@ void MainWindow::openNesRom(const std::filesystem::path& romPath) {
   activeNesSongIndex_ = 0;
   activeNesSfxRow_ = -1;
   driverId_ = akseq::codec::nes::nesGameId(probe.game);
-  if (!driverId_.empty() && !akseq::driver::hasGameCache(driverId_)) {
-    (void)akseq::driver::storeSoundBank(driverId_, bytes, "cartridge.bin");
+  if (!driverId_.empty()) {
+    (void)akseq::ui::maybeStoreLibraryCache(this, driverId_, bytes,
+                                            akseq::ui::pathUtf8(romPath.filename()),
+                                            /*fullLibrary=*/true, suppressModals_);
   }
 
   const auto* driver = akseq::config::driverById(driverId_);
@@ -18775,8 +18832,15 @@ bool MainWindow::adoptN64Source(akseq::ui::N64LoadedSet&& loaded, const std::fil
   // driver while the previously loaded song is still the document — the SNES/NES/disc open routes leave the
   // session exactly as it was until a row is accepted.
   driverId_ = "n64";
-  if (!akseq::driver::hasGameCache("n64") && !loaded.set.bytes.empty()) {
-    (void)akseq::driver::storeSoundBank("n64", loaded.set.bytes, "set.bin");
+  // THE LOCAL LIBRARY CACHE QUESTION (the user, 2026-11-12) — and THE THIN-CACHE WARNING, whose
+  // clearest case is exactly this driver: a one-song `.miniusf` set caches ONE sequence, while the
+  // same game's ROM or extracted folder caches all of them ("a more full cache would be obtained if
+  // they loaded a full library instead of an individual song"). `singleSong` marks that offer; the
+  // question's wording carries the warning only there. A check run keeps the silent store, and an
+  // existing cache is left alone.
+  if (!loaded.set.bytes.empty()) {
+    (void)akseq::ui::maybeStoreLibraryCache(this, "n64", loaded.set.bytes, "set.bin",
+                                            /*fullLibrary=*/!loaded.singleSong, suppressModals_);
   }
   // THE DOCUMENT VIEW shows the user's own file for a ROM (the native anchor, docs/167 §167.8.3) and the
   // loader-built set image for an extracted directory, which has no single file.
@@ -19157,10 +19221,12 @@ void MainWindow::openIsoDisc(const std::filesystem::path& discPath) {
         activeSnesSongIndex_ = -1;
         activeSnesSfxRow_ = -1;
         driverId_ = sntpIsoScan_.game.empty() ? std::string("ctpsx") : sntpIsoScan_.game;
-        if (!driverId_.empty() && !akseq::driver::hasGameCache(driverId_)) {
+        if (!driverId_.empty()) {
           std::string meta = "disc: " + sntpIsoScan_.volumeLabel;
           std::vector<std::uint8_t> metaBytes(meta.begin(), meta.end());
-          (void)akseq::driver::storeSoundBank(driverId_, metaBytes, "disc_manifest.txt");
+          (void)akseq::ui::maybeStoreLibraryCache(this, driverId_, metaBytes,
+                                                  akseq::ui::pathUtf8(discPath.filename()),
+                                                  /*fullLibrary=*/true, suppressModals_);
         }
         buildSntpIsoOffer(discPath);
         const std::string discName = sntpIsoScan_.volumeLabel.empty()
@@ -19217,10 +19283,12 @@ void MainWindow::openIsoDisc(const std::filesystem::path& discPath) {
   activeIsoMusicRow_ = -1;
   activeIsoSfxRow_ = -1;
   driverId_ = "ff7";
-  if (!akseq::driver::hasGameCache("ff7")) {
+  {
     std::string meta = "disc: " + isoScan_.volumeLabel;
     std::vector<std::uint8_t> metaBytes(meta.begin(), meta.end());
-    (void)akseq::driver::storeSoundBank("ff7", metaBytes, "disc_manifest.txt");
+    (void)akseq::ui::maybeStoreLibraryCache(this, "ff7", metaBytes,
+                                            akseq::ui::pathUtf8(discPath.filename()),
+                                            /*fullLibrary=*/true, suppressModals_);
   }
 
   std::size_t musicCount = 0;
@@ -20941,8 +21009,10 @@ bool MainWindow::openNesRomForCheck(const std::filesystem::path& romPath, int so
   activeNesSfxRow_ = -1;
   nesSequence_ = {};
   driverId_ = akseq::codec::nes::nesGameId(probe.game);
-  if (!driverId_.empty() && !akseq::driver::hasGameCache(driverId_)) {
-    (void)akseq::driver::storeSoundBank(driverId_, bytes, "cartridge.bin");
+  if (!driverId_.empty()) {
+    (void)akseq::ui::maybeStoreLibraryCache(this, driverId_, bytes,
+                                            akseq::ui::pathUtf8(romPath.filename()),
+                                            /*fullLibrary=*/true, suppressModals_);
   }
   return openNesSong(songIndex, error, askAboutMapping);
 }
@@ -25424,13 +25494,15 @@ bool MainWindow::openSong(const QString& path, QString* error) {
         std::move(imported.value.sourceInstruments));
     sourceProgramArtIds_ = imported.value.programArtIds;
     driverId_ = "ffx";
-    // PASSIVELY STORE DRIVER ENGINE IF NOT YET STORED
+    // THE DRIVER-ENGINE CACHE QUESTION (was a passive store; the user, 2026-11-12). The engine is the
+    // same bundle whether this song came from one file or the whole folder, so the ask carries the
+    // full-cache wording — warning here would describe a difference this cache does not have.
     if (!akseq::driver::hasDriverEngine("ffx")) {
       const std::filesystem::path psf2libBeside = songFolder_ / "ffx.psf2lib";
       if (std::filesystem::exists(psf2libBeside)) {
         std::vector<std::uint8_t> psf2libRaw;
         if (akseq::play::readFileBytes(psf2libBeside, psf2libRaw)) {
-          (void)akseq::driver::storeDriverEngine("ffx", psf2libRaw);
+          (void)akseq::ui::maybeStoreDriverEngine(this, "ffx", psf2libRaw, suppressModals_);
         }
       }
     }
@@ -25485,13 +25557,13 @@ bool MainWindow::openSong(const QString& path, QString* error) {
         std::move(imported.value.sourceInstruments));
     sourceProgramArtIds_ = imported.value.programArtIds;
     driverId_ = "ff8";
-    // PASSIVELY STORE DRIVER ENGINE IF NOT YET STORED
+    // THE DRIVER-ENGINE CACHE QUESTION (was a passive store; see the FFX route's note).
     if (!akseq::driver::hasDriverEngine("ff8")) {
       const std::filesystem::path psflibBeside = songFolder_ / "ff8.psflib";
       if (std::filesystem::exists(psflibBeside)) {
         std::vector<std::uint8_t> psflibRaw;
         if (akseq::play::readFileBytes(psflibBeside, psflibRaw)) {
-          (void)akseq::driver::storeDriverEngine("ff8", psflibRaw);
+          (void)akseq::ui::maybeStoreDriverEngine(this, "ff8", psflibRaw, suppressModals_);
         }
       }
     }
@@ -25717,11 +25789,11 @@ bool MainWindow::openSong(const QString& path, QString* error) {
         std::move(imported.value.sourceInstruments));
     sourceProgramArtIds_ = imported.value.programArtIds;
     driverId_ = "ff9";
-    // PASSIVELY STORE DRIVER ENGINE IF NOT YET STORED
+    // THE DRIVER-ENGINE CACHE QUESTION (was a passive store; see the FFX route's note).
     if (!akseq::driver::hasDriverEngine("ff9") && program.value.image.size() >= 0xF0000) {
       std::vector<std::uint8_t> prefix(program.value.image.begin(),
                                        program.value.image.begin() + 0xF0000);
-      (void)akseq::driver::storeDriverEngine("ff9", prefix);
+      (void)akseq::ui::maybeStoreDriverEngine(this, "ff9", prefix, suppressModals_);
     }
     // A REAL FF7 HOST IMAGE for the export/instrument-catalogue paths, exactly as the FF8/SNES imports.
     if (flattened_.empty() || akseq::codec::akao::looksLikeFf8Image(flattened_) ||

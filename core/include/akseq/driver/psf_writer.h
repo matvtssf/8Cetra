@@ -56,6 +56,13 @@ struct PsfWriteResult {
   // Which container was written, so a caller can name it honestly (a MiniPSF that names a library must
   // not be called .psf; a self-contained file must not be called .minipsf).
   OutputForm form = OutputForm::Overlay;
+  // THE `_lib` VALUE THE WRITTEN FILE CARRIES, for the Overlay form only — the companion file the
+  // destination folder needs beside it. Empty for every other form (a self-contained file, a PSF2
+  // container and a TextImage name no library). MEASURED 2026-11-12 (the io-driver audit): the shell's
+  // companion copy used the driver-BASE document's filename instead, and an FF8 export composed around
+  // the opened song copied the SONG beside the exported overlay while the overlay's `_lib` names
+  // ff8.psflib — a pair no PSF player resolves.
+  std::string libraryName;
   // What the driver reported (mapped/relocated/converted/approximated/dropped) plus the writer notes.
   OutputReport report;
 };

@@ -183,6 +183,18 @@ int main(int argc, char** argv) {
 
   akseq::ui::MainWindow window;
 
+  // THE SERVER IS STOPPED ON EVERY EXIT PATH, not only the clean one (2026-11-12, the io-driver audit;
+  // measured on the shipped 0.8.8 exe: `--spc <refused image>` printed its refusal sentence and then
+  // crash-exited 0xC0000409 — the same FAST_FAIL the 2026-10-22 settings-driven crash below documents,
+  // because the `aboutToQuit` connection fires only when `app.exec()`'s loop runs to a quit, and an
+  // early `return 1` from main — any refused CLI load, any argument error — skips `exec()` entirely,
+  // leaving the listener thread alive into process teardown). The MCP listener can already be running
+  // here: the window's constructor starts it from the settings switch. `stop()` is a no-op when nothing
+  // is running, so this guard and the `aboutToQuit` connect below are both unconditional and idempotent.
+  struct McpStopOnAnyExit {
+    ~McpStopOnAnyExit() { akseq::mcp::stop(); }
+  } mcpStopOnAnyExit;
+
   if (parser.isSet(opts.debugVelocityOption)) {
     window.setShowKeyboardVelocityMeter(true);
   }

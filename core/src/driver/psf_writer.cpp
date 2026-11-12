@@ -315,6 +315,10 @@ base::Result<PsfWriteResult> writePsf(const PsfWriteRequest& request) {
   PsfWriteResult result;
   result.outputPath = request.outputPath;
   result.form = output.form;
+  // THE LIBRARY NAME TRAVELS WITH THE RESULT, but only when the file really is library-dependent: a
+  // request whose Overlay was composed into a self-contained image above flipped `output.form` to
+  // TextImage, and a self-contained file names no `_lib`.
+  if (output.form == OutputForm::Overlay) result.libraryName = output.libraryName;
   result.report = std::move(output.report);
   return Result<PsfWriteResult>{std::move(result), Error{}};
 }
