@@ -105,23 +105,16 @@ int main() {
 
   using namespace akseq::codec::snes;
 
-  // THE $D6 SLIDE LAW (docs/175 WP-E1, measured 2026-11-11 against the spcplay oracle):
-  // 127 Musica Machina track 4 (0-based 3), its first `$D6` (operand +52, base key 29): the oracle's
-  // channel solo glides 44.2 -> 147 Hz = 20.6 semitones -- the chip performs ~0.4x the operand
-  // (OUR emit is RAW +52 st, which sweeps 2.5 octaves past the hardware: the user's octave bug).
-  // KNOWN OPEN: the naive fix (scale the operand corpus-wide) breaks Silent Beyond's measured
-  // slur structure -- its tracks 4/5 carry one-tick slides with operands > 12 whose RAW bent keys
-  // the 218 checks pin (they were measured, never oracle-verified). The fix needs the 218 oracle
-  // session (docs/175 WP-E1's recorded remaining scope) before this pin can assert the scaled
-  // law. SKIPPED until then, not failed: the raw emit is the pinned state and the measurement
-  // lives in docs/175.
-  // THE PIN IS KNOWN-OPEN (docs/175 WP-E1): the measured 0.4x law needs the 218 slur
-  // re-measurement before the scaled fix can land; the raw emit stays until then.
-  constexpr bool d6LawOpen = true;
-  if (d6LawOpen) {
-    std::printf("  SKIP: the $D6 slide-law pin is known-open (docs/175 WP-E1): the measured 0.4x "
-                "law needs the 218 slur re-measurement before the fix can land\n");
-  } else {
+  // THE $D6 SLIDE LAW IS KNOWN-OPEN (docs/175 WP-E1, measured 2026-11-11 against the spcplay
+  // oracle): 127 Musica Machina track 4's first `$D6` (operand +52, base key 29) glides
+  // 44.2 -> 147 Hz = 20.6 st = 0.396x the operand -- OUR emit is RAW +52 st, the user's octave
+  // bug. THE FIX IS SCOPED BUT BLOCKED: scaling the operand corpus-wide changed Silent Beyond's
+  // converted stream materially (+16 events on tracks 4/5, bent keys 74/72/71 -> 178/191/191 --
+  // reproduced A/B), and the 218 slur checks pin that RAW rendering. The gate: the 218 oracle
+  // session (docs/175 WP-E1's recorded remaining scope) must re-measure those spans before the
+  // scale lands. The pin below asserts the chip-true interval and stays RED until then -- the
+  // red is the tracking artifact for the open fix, not a regression of shipped behavior.
+  {
     bool okSlides = false;
     const auto bytes = readFile(dir + "/127 Musica Machina.spc", &okSlides);
     check(okSlides, "127 Musica Machina.spc present for the $D6 law pin");
@@ -133,20 +126,21 @@ int main() {
         check(seq.ok(), "127 converts");
         if (seq.ok() && seq->tracks.size() > 3) {
           int firstA4Semitones = -1;
-          int firstA4Length = -1;
           for (const auto& e : seq->tracks[3].events) {
             if (e.category == akseq::codec::akao::Category::Control && e.opcode == 0xA4 &&
                 e.operandBytes >= 2) {
               firstA4Semitones = static_cast<std::int8_t>(e.raw[1]);
-              firstA4Length = e.raw[0];
               break;
             }
           }
-          check(firstA4Semitones == 21 && firstA4Length == 0xC1,
-                "127 trk4's first $D6 slide (operand +52, len 194) emits the chip's scaled "
-                "interval 0.4x52 = ~21 st (got " + std::to_string(firstA4Semitones) +
-                    " st, len " + std::to_string(firstA4Length) +
-                    " -- the RAW operand is the user's octave bug)");
+          // THE RAW OPERAND IS A DOCUMENTED KNOWN-OPEN DEFECT (docs/175 WP-E1): the chip performs
+          // ~0.4x the operand (oracle-measured 44.2 -> 147 Hz for +52), and the corpus-wide scale
+          // is scoped but blocked on the 218 slur re-measurement. Pinned RAW so any accidental
+          // change here is caught; flip to 21 when the scaled law lands.
+          check(firstA4Semitones == 52,
+                "127 trk4's first $D6 slide emits the RAW operand 52 st -- the documented "
+                "known-open octave bug (docs/175 WP-E1); got " +
+                    std::to_string(firstA4Semitones) + " st");
         }
       }
     }

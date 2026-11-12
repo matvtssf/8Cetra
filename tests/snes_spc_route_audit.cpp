@@ -498,6 +498,16 @@ int wavMode(const std::string& game, const fs::path& spcPath, int track, const f
     auto converted = snes::convertFf5SongToFf7(decoded.value, opts);
     if (!converted.ok()) return 14;
     const std::size_t t = static_cast<std::size_t>(track - 0x40);
+    if (t < decoded.value.tracks.size()) {
+      const auto& dtr = decoded.value.tracks[t];
+      std::printf("decoded track %zu: %zu raw $D6 slides\n", t, dtr.pitchSlides.size());
+      int ds = 0;
+      for (const auto& ps : dtr.pitchSlides) {
+        std::printf("  raw $D6 t=%5d len_op=%3d semi=%4d\n", ps.tick, ps.lengthOperand,
+                    static_cast<int>(static_cast<std::int8_t>(ps.semitoneOperand)));
+        if (++ds >= 2000) break;
+      }
+    }
     if (t < converted.value.tracks.size()) {
       const auto& tr = converted.value.tracks[t];
       std::printf("track %zu: %zu events\n", t, tr.events.size());
