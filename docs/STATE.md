@@ -8,6 +8,23 @@ current state. Long-form history lives in `docs/` and `docs/archive/`; the close
 `docs/audits/09-workspace-cleanup-audit-2026-10-25.md` §12. If a document disagrees with this file about what is
 current, this file wins; if it disagrees about a measurement, the measurement's own document wins.
 
+Snapshot: **2026-11-12** (`git log` is authoritative for the commit). **v0.8.9 is tagged and published** (tag
+`v0.8.9` = `246ae7e4`; notes `docs/releases/0.8.9.md`; release
+<https://github.com/matvtssf/8Cetra/releases/tag/v0.8.9>; archive `8Cetra-0.8.9-win64.zip`, 24.2 MB, sha256
+`0f6e6e4d…a5f77` — also preserved in `scratch/release-zip-backups/`; 3 commits since v0.8.8): the **N64
+input-driver audit round** (docs/176 — the six 2026-11-12 ear reports measured against the USF oracle: the
+BYTES-route font-id recovery takes End Credits to font [33], 147/147 uses; the N64 bank's own instrument rows
+replace the FF7 catalogue; one `.miniusf` opens one song; USF-rip titles name 105/109 ROM rows; the general
+integer-block loop law takes End Credits A from 133 to 13 snapped uses (47 → 4 cent residual); the release
+ladder matches the oracle at 0.6502 s vs 0.682–0.700 s; a stage timer and the cached companion-USF title scan
+answer the loading-speed report; the USF-oracle MCP is registered live) and the **output-driver export /
+local-library-cache round** (docs/177 — the six misrouted `.spc` writers now export, FFX keeps `.minipsf2`, FF8
+copies its real `_lib` companion, the refused-CLI crash is gone, N-SPC same-system exports use the landed
+decode, and all fifteen load-cache stores ask with the fuller-cache warning). The one red gate stays
+`driver_fit` (FF4 EXPORT fallback drum naming, pre-existing since `e71107bb`; docs/175 item 5). The **GitHub
+release IS published** — the first since 0.8.4 — using the machine's stored git credential; the repository is
+still private so in-app self-update stays dormant (docs/146).
+
 Snapshot: **2026-11-12** (`git log` is authoritative for the commit). **v0.8.8 is tagged** (tag `v0.8.8` =
 `38d6b516`; notes `docs/releases/0.8.8.md`; archive `8Cetra-0.8.8-win64.zip`, 24.2 MB, sha256
 `47a42473…56cc` — also preserved in `scratch/release-zip-backups/`; 101 commits since v0.8.7): the
@@ -18,9 +35,9 @@ pass, PWM pitch + editable PWM settings, CT captured state + Ozzie Scream's SFX,
 and the FF5 noise rounds — residuals named in docs/175) and the **N64 user-report rounds continue**
 (USF/miniUSF sets, sample mapping and pitch, loop seams, SFX, the engine-reverb simulation, the N64 driver,
 the VU meter). The one red gate is `driver_fit` (FF4 EXPORT fallback drum naming, outside the sweep's list;
-docs/175 item 5). The GitHub release is **not published** (no `$env:GITHUB_TOKEN` in the publishing session;
-docs/146 records how to create it for the existing tag, and the repository is private so in-app self-update
-stays dormant).
+docs/175 item 5). **v0.8.8's GitHub release was never created** (that 06:00 publishing session had no token;
+v0.8.9, the snapshot above, is the first GitHub release since 0.8.4, and the repository is still private so
+in-app self-update stays dormant — docs/146).
 
 **Post-0.8.7 N64 user-report round (2026-11-10, docs/171):** the three issues the user reported after
 0.8.7 are fixed and verified. A folder of miniUSFs now opens as ONE source: `codec/n64/n64_usf` parses

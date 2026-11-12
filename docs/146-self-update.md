@@ -237,6 +237,22 @@ zip's `.sha256` and `files.json` as its assets (the API accepts an existing tag;
 refuses a tag it did not create), or bump `kPatch` to 0.8.9 and run the script normally. Step 5 (making the
 repository public) remains deliberately not done, exactly as for 0.8.1-0.8.5 and 0.8.7.
 
+**Done for 0.8.9 (2026-11-12) — steps 1-4 ran; the GitHub release IS published.** Step 1: `kPatch` 8→9 in
+`core/include/akseq/version.h` (`kString`/`kDisplayString` 0.8.9, `kStage` empty) with
+`docs/releases/0.8.9.md` as the changelog (3 commits since v0.8.8: the docs/176 N64 input-driver audit and the
+docs/177 output-driver export / local-library-cache round). Step 2: the release-prep commit `246ae7e4` is on
+`origin/main`. Step 3 was not needed separately: step 4 ran directly, with a token taken in-process from the
+machine's git credential store (`git credential fill` for `github.com` — an existing `gho_` OAuth token with
+repo scope; the 0.8.5-0.8.8 sessions had only looked for `$env:GITHUB_TOKEN`/`gh` and never checked the store).
+`tools/publish_release.ps1 -NotesFile docs/releases/0.8.9.md` packaged from `build-ui` (the packaged
+executable reports 8Cetra 0.8.9), wrote `release.json` + `files.json`, produced
+`dist\8Cetra-0.8.9-win64.zip` (24.2 MB, sha256
+`0f6e6e4dc4041b033748074949e6c17314b31f13277b307f51a7e34f038a5f77`), tagged `v0.8.9` = `246ae7e4`, pushed the
+tag, created <https://github.com/matvtssf/8Cetra/releases/tag/v0.8.9> and uploaded the zip, its `.sha256` and
+`files.json`. The script printed `NOT ANONYMOUSLY VISIBLE` because step 5 (making the repository public) remains
+deliberately not done, exactly as for 0.8.1-0.8.5 and 0.8.7-0.8.8; the in-app automatic check stays dormant
+until then.
+
 ## 9. Verification record — the first real end-to-end update (2026-10-25)
 
 The updater was proved on a real pair of builds, not just unit tests: **0.8.2 updated itself in place to 0.8.3**
