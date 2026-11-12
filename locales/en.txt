@@ -2468,7 +2468,7 @@ effect.kind.other = Effect
 effect.kind.pan = Pan
 effect.kind.pitchWheel = Pitch Wheel
 effect.kind.tremolo = Tremolo
-effect.kind.velocity = Velocity (Materia)
+effect.kind.velocity = Velocity
 effect.kind.vibrato = Vibrato
 effect.kind.volume = Volume
 

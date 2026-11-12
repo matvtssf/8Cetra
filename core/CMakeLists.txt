@@ -374,6 +374,19 @@ set(AKSEQ_LOCALES_DIR "${CMAKE_SOURCE_DIR}/locales")
 # `git checkout` could replace it under a compiling TU. It is emitted into this build tree now and the
 # source/include path is gone; the build always regenerates it from locales/*.txt before compiling loc.cpp.
 set(AKSEQ_LOC_CATALOG "${CMAKE_CURRENT_BINARY_DIR}/include/akseq/loc/loc_catalog_generated.h")
+# AND THE OLD PATH MUST NOT COME BACK AS A STALE COPY THAT SILENTLY WINS. The compile lines search
+# `core/include` BEFORE this build tree's include directory, so a leftover copy there shadows the generated
+# table: every locale edit is silently ignored, and only `loc_catalog` notices. (2026-11-11: the effect-rack tab
+# still said "Velocity (Materia)" after the catalog was renamed, because a stale 22:28 header sat in the source
+# tree and won the include search.) The file is gitignored, so a clean checkout has none; refuse to build a
+# stale catalog rather than ship one.
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/include/akseq/loc/loc_catalog_generated.h")
+  message(FATAL_ERROR
+    "A stale generated locale catalog exists in the source tree: "
+    "${CMAKE_CURRENT_SOURCE_DIR}/include/akseq/loc/loc_catalog_generated.h. "
+    "The build generates this into the build tree and the source-tree copy SHADOWS it, so locale edits would be "
+    "silently ignored. Delete or move that file (it is a build product, not source) and reconfigure.")
+endif()
 add_executable(locgen "${CMAKE_SOURCE_DIR}/tools/locgen/main.cpp")
 if(MSVC)
   target_compile_options(locgen PRIVATE /W4 /permissive-)

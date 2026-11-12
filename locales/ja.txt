@@ -2247,7 +2247,7 @@ effect.kind.other = エフェクト
 effect.kind.pan = パン
 effect.kind.pitchWheel = ピッチホイール
 effect.kind.tremolo = トレモロ
-effect.kind.velocity = ベロシティ (マテリア)
+effect.kind.velocity = ベロシティ
 effect.kind.vibrato = ビブラート
 effect.kind.volume = 音量
 
