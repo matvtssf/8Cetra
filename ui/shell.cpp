@@ -18170,6 +18170,9 @@ void MainWindow::openRom(const std::filesystem::path& romPath) {
         snesSongs_.push_back(std::move(entry));
       }
       driverId_ = "ff5";
+      if (!akseq::driver::hasGameCache("ff5")) {
+        (void)akseq::driver::storeSoundBank("ff5", romBytes_, "cartridge.bin");
+      }
       romRefusal_.clear();
       statusBar()->showMessage(uiText("status.rom.ff5Loaded",
                                       {{"songs", std::to_string(snesSongs_.size())},
@@ -18216,6 +18219,9 @@ void MainWindow::openRom(const std::filesystem::path& romPath) {
         snesSongs_.push_back(std::move(entry));
       }
       driverId_ = akseq::codec::snes::ninSpcCartDriverId(ninspc.game);
+      if (!driverId_.empty() && !akseq::driver::hasGameCache(driverId_)) {
+        (void)akseq::driver::storeSoundBank(driverId_, romBytes_, "cartridge.bin");
+      }
       romRefusal_.clear();
       statusBar()->showMessage(
           uiText("status.rom.cartLoaded",
@@ -18258,6 +18264,9 @@ void MainWindow::openRom(const std::filesystem::path& romPath) {
         snesSongs_.push_back(std::move(entry));
       }
       driverId_ = "smas";
+      if (!akseq::driver::hasGameCache("smas")) {
+        (void)akseq::driver::storeSoundBank("smas", romBytes_, "cartridge.bin");
+      }
       romRefusal_.clear();
       statusBar()->showMessage(uiText("status.rom.cartLoaded",
                                       {{"game", std::string("Super Mario All-Stars")},
@@ -18293,6 +18302,9 @@ void MainWindow::openRom(const std::filesystem::path& romPath) {
         snesSongs_.push_back(std::move(entry));
       }
       driverId_ = g.second;
+      if (!driverId_.empty() && !akseq::driver::hasGameCache(driverId_)) {
+        (void)akseq::driver::storeSoundBank(driverId_, romBytes_, "cartridge.bin");
+      }
       romRefusal_.clear();
       statusBar()->showMessage(
           uiText("status.rom.cartLoaded",
@@ -18332,6 +18344,9 @@ void MainWindow::openRom(const std::filesystem::path& romPath) {
         snesSongs_.push_back(std::move(entry));
       }
       driverId_ = "rd";
+      if (!akseq::driver::hasGameCache("rd")) {
+        (void)akseq::driver::storeSoundBank("rd", romBytes_, "cartridge.bin");
+      }
       // NO romInfo_ TITLE: the only title in the image is the translation patch's, and printing it over
       // this game's music would be putting words in the wrong cartridge's mouth.
       romInfo_ = {};
@@ -18392,6 +18407,9 @@ void MainWindow::openRom(const std::filesystem::path& romPath) {
     driverId_ = v4Probe.isFf6Rom && v4Probe.variant == akseq::codec::snes::Ff6Variant::ChronoTrigger
                     ? "ct"
                     : "ff6";
+    if (!driverId_.empty() && !akseq::driver::hasGameCache(driverId_)) {
+      (void)akseq::driver::storeSoundBank(driverId_, romBytes_, "cartridge.bin");
+    }
     romRefusal_.clear();
     statusBar()->showMessage(uiText("status.rom.ff5Loaded",
                                     {{"songs", std::to_string(snesSongs_.size())},
@@ -18424,6 +18442,12 @@ void MainWindow::openRom(const std::filesystem::path& romPath) {
   if (const auto* driver = akseq::codec::snes::akaoSnesDriverForRom(romBytes_); driver != nullptr) {
     driverId_ = driver->id;
   }
+
+  // Cache sound bank / driver data locally in library/ if not already present
+  if (!driverId_.empty() && !akseq::driver::hasGameCache(driverId_)) {
+    (void)akseq::driver::storeSoundBank(driverId_, romBytes_, "cartridge.bin");
+  }
+
   statusBar()->showMessage(uiText("status.rom.loaded", {{"title", info.title},
                                                         {"songs", std::to_string(snesSongs_.size())},
                                                         {"file", akseq::ui::pathUtf8(romPath.filename())}}),
@@ -18480,6 +18504,9 @@ void MainWindow::openNesRom(const std::filesystem::path& romPath) {
   activeNesSongIndex_ = 0;
   activeNesSfxRow_ = -1;
   driverId_ = akseq::codec::nes::nesGameId(probe.game);
+  if (!driverId_.empty() && !akseq::driver::hasGameCache(driverId_)) {
+    (void)akseq::driver::storeSoundBank(driverId_, bytes, "cartridge.bin");
+  }
 
   const auto* driver = akseq::config::driverById(driverId_);
   const std::string gameName =
@@ -18565,6 +18592,9 @@ bool MainWindow::adoptN64Source(akseq::ui::N64LoadedSet&& loaded, const std::fil
   // driver while the previously loaded song is still the document — the SNES/NES/disc open routes leave the
   // session exactly as it was until a row is accepted.
   driverId_ = "n64";
+  if (!akseq::driver::hasGameCache("n64") && !loaded.set.bytes.empty()) {
+    (void)akseq::driver::storeSoundBank("n64", loaded.set.bytes, "set.bin");
+  }
   // THE DOCUMENT VIEW shows the user's own file for a ROM (the native anchor, docs/167 §167.8.3) and the
   // loader-built set image for an extracted directory, which has no single file.
   setLoadedDocument(std::move(loaded.documentBytes), akseq::ui::pathText(path.filename()),
@@ -20652,6 +20682,9 @@ bool MainWindow::openNesRomForCheck(const std::filesystem::path& romPath, int so
   activeNesSfxRow_ = -1;
   nesSequence_ = {};
   driverId_ = akseq::codec::nes::nesGameId(probe.game);
+  if (!driverId_.empty() && !akseq::driver::hasGameCache(driverId_)) {
+    (void)akseq::driver::storeSoundBank(driverId_, bytes, "cartridge.bin");
+  }
   return openNesSong(songIndex, error, askAboutMapping);
 }
 

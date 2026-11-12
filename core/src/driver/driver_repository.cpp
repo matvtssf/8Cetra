@@ -148,6 +148,22 @@ bool storeDriverEngine(std::string_view driverId, std::span<const std::uint8_t> 
   return out.good();
 }
 
+bool storeSoundBank(std::string_view gameId, std::span<const std::uint8_t> data,
+                    std::string_view filename) {
+  if (data.empty() || gameId.empty() || filename.empty()) return false;
+  std::error_code ec;
+  const std::filesystem::path dir = soundBankDirectory(gameId);
+  std::filesystem::create_directories(dir, ec);
+  if (ec) return false;
+
+  const std::filesystem::path target = dir / std::string(filename);
+  std::ofstream out(target, std::ios::binary | std::ios::trunc);
+  if (!out) return false;
+  out.write(reinterpret_cast<const char*>(data.data()),
+            static_cast<std::streamsize>(data.size()));
+  return out.good();
+}
+
 bool isDriverUnlocked(std::string_view driverId) {
   const OutputDriver* driver = outputDriverById(driverId);
   if (driver == nullptr) return false;

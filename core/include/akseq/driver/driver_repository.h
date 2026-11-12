@@ -48,6 +48,10 @@ namespace akseq::driver {
 // Passively stores / updates the extracted driver engine for `driverId`.
 [[nodiscard]] bool storeDriverEngine(std::string_view driverId, std::span<const std::uint8_t> bytes);
 
+// Stores / updates sound bank data or metadata for `gameId` in `library/banks/<gameId>/`.
+[[nodiscard]] bool storeSoundBank(std::string_view gameId, std::span<const std::uint8_t> data,
+                                  std::string_view filename = "bank.bin");
+
 // Checks whether an output driver is unlocked (ready for playback/export without needing user prompts).
 // A driver is unlocked if:
 //   - It requires no base (e.g. IT, N64 sequence export); OR

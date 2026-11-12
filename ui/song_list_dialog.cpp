@@ -1425,6 +1425,13 @@ void SongListDialog::refreshDriverNote() {
                 {{"channels", std::to_string(channels)}, {"version", version}}))
           : QString::fromStdString(akseq::loc::tr(
                 "newsong.driver.roadmap", {{"channels", std::to_string(channels)}})));
+
+  if (!akseq::driver::isDriverUnlocked(id.toStdString())) {
+    const std::string req = akseq::driver::driverRequirementDescription(id.toStdString());
+    if (!req.empty()) {
+      driverNote_->setText(driverNote_->text() + QStringLiteral("\n[Locked] ") + QString::fromStdString(req));
+    }
+  }
 }
 
 std::string SongListDialog::selectedOutputDriverId() const {
