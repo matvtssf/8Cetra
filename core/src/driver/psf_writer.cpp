@@ -37,19 +37,27 @@ void putLe32(std::vector<std::uint8_t>& bytes, std::size_t at, std::uint32_t val
 
 // A PS-X EXE image whose text is the overlay at VMA 0x80100000.
 //
-// A miniPSF's entry point and stack live in its library (psf::flatten takes them from the deepest
-// library), so this header's PC/SP are not what starts the file; they are set to the overlay's own
-// address so the image is self-describing if anything inspects it. The text address and size ARE load-
-// bearing: flatten() places this text at textVma, and `interpret` expects an FF8 overlay there.
+// In standard FF8 MiniPSF files (e.g. converted by CaitSith2 / Neill Corlett), the PS-X EXE header
+// explicitly points initial PC to the PSY-Q entry point in ff8.psflib (0x80011534) and initial SP to
+// 0x801FFFF0. The text VMA is 0x80100000 and the standard allocated overlay text size is 0x70800
+// (total decompressed EXE size: 0x800 header + 0x70800 = 462,848 bytes).
+//
+// Setting PC=0x80011534 and SP=0x801FFFF0 is load-bearing: standalone PSF players (Highly Experimental,
+// SexyPSF, Foobar foo_psf, PSF-SPU-Player) read PC/SP directly from the primary MiniPSF header rather
+// than inheriting them from _lib. If PC pointed to the overlay data at 0x80100000, the CPU would jump
+// directly into the AKAO descriptor bytes and crash before the driver ever executed.
 std::vector<std::uint8_t> makeOverlayExe(std::span<const std::uint8_t> overlay) {
-  std::vector<std::uint8_t> exe(kPsxExeHeaderSize + overlay.size(), 0);
+  constexpr std::uint32_t kFf8OverlayStandardTextSize = 0x70800u;
+  const std::uint32_t textSize = std::max<std::uint32_t>(kFf8OverlayStandardTextSize,
+                                                         static_cast<std::uint32_t>(overlay.size()));
+  std::vector<std::uint8_t> exe(kPsxExeHeaderSize + static_cast<std::size_t>(textSize), 0);
   const char magic[] = "PS-X EXE";
   std::copy_n(magic, 8, exe.begin());
-  putLe32(exe, 0x10, 0x80100000u);                    // initial PC
+  putLe32(exe, 0x10, 0x80011534u);                    // initial PC (PSY-Q crt0 entry in ff8.psflib)
   putLe32(exe, 0x18, 0x80100000u);                    // text VMA: the FF8 overlay address
-  putLe32(exe, 0x1C, static_cast<std::uint32_t>(overlay.size()));
-  putLe32(exe, 0x30, 0x801FFF00u);                    // initial SP (unused by the library's entry)
-  const std::string region = "Sony Computer Entertainment Inc.";
+  putLe32(exe, 0x1C, textSize);                       // text size (standard FF8 0x70800)
+  putLe32(exe, 0x30, 0x801FFFF0u);                    // initial SP
+  const std::string region = "Sony Computer Entertainment Inc. for North America area";
   std::copy(region.begin(), region.end(), exe.begin() + 0x4C);
   std::copy(overlay.begin(), overlay.end(), exe.begin() + static_cast<std::ptrdiff_t>(kPsxExeHeaderSize));
   return exe;

@@ -201,7 +201,7 @@ class Ff8OutputDriver final : public OutputDriver {
     options.reverbType = request.sequence->reverbType == 0 ? 4 : request.sequence->reverbType;
     options.collectionId = options.sequenceId;  // docs/62 Section 3: the sample-set id is the id
     options.spuDest = kFf8CollectionSpuDest;
-    options.startArt = 0;
+    options.startArt = 64;  // FF8 song collection arts occupy [64, 128); 0..63 are driver collections 0 & 5
     options.masterVolume = 127;
     options.trimTrailingZeroBlocks = true;
 

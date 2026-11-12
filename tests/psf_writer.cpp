@@ -172,10 +172,13 @@ int main() {
         auto exe = akseq::psf::parseExe(parsed.value.exe);
         check(exe.ok(), "its PS-X EXE parses");
         if (exe.ok()) {
+          check(exe.value.initialPc == 0x80011534u, "the initial PC points to ff8.psflib crt0 entry");
+          check(exe.value.initialSp == 0x801FFFF0u, "the initial SP points to ff8.psflib stack top");
           check(exe.value.textVma == 0x80100000u, "the overlay text loads at VMA 0x80100000");
-          check(exe.value.text.size() == overlay.size(), "the text is the driver's overlay, whole");
-          check(std::equal(exe.value.text.begin(), exe.value.text.end(), overlay.begin()),
-                "the text bytes are exactly what the driver produced");
+          check(exe.value.textSize >= 0x70800u, "the text size is padded to at least standard FF8 0x70800");
+          check(exe.value.text.size() >= overlay.size(), "the text accommodates the driver's overlay");
+          check(std::equal(overlay.begin(), overlay.end(), exe.value.text.begin()),
+                "the prefix text bytes are exactly what the driver produced");
         }
         check(parsed.value.tags.find("_lib").has_value() &&
                   *parsed.value.tags.find("_lib") == "ff8.psflib",

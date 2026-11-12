@@ -392,7 +392,7 @@ void testFf8Structural() {
   check(le32(overlay.data() + coll + 0x10) == 0x2B000,
         "the collection's SPU destination is the measured FF8 song destination 0x2B000");
   check(le32(overlay.data() + coll + 0x14) == 0x100, "the sample size is the bank's 0x100 bytes");
-  check(le32(overlay.data() + coll + 0x18) == 0, "the start art id is 0");
+  check(le32(overlay.data() + coll + 0x18) == 64, "the start art id is 64 (FF8 song collection)");
   check(le32(overlay.data() + coll + 0x1C) == 2, "two art records");
   const std::array<std::uint8_t, 8> fields0{0x00, 0x00, 0x0F, 0x7F, 0x0B, 0x00, 0x03, 0x00};
   const std::array<std::uint8_t, 8> fields1{0x10, 0x02, 0x08, 0x60, 0x0C, 0x00, 0x07, 0x00};
