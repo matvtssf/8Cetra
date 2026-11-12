@@ -1326,8 +1326,8 @@ class SpuChannelStrip : public QWidget {
   [[nodiscard]] static constexpr int singleRowWidth() { return 24 * kCellW + 23 * kCellGap + 2; }
 
   // HOW MANY CELLS THE STRIP DRAWS (the user, 2026-10-22): 8 (SFC), 16 (N64), 24 (PSX, the default) or
-  // 48 (PS2 — the two cores as two rows of 24, core 0 above core 1). The system-mode buttons
-  // on the right edge drive this through TransportBar::setSystemProfile.
+  // 48 (PS2 — the two cores as two rows of 24, core 0 above core 1). The single hardware-mode label
+  // on the right edge names the same profile; `TransportBar::setSystemProfile` is the one write.
   void setCellCount(int count) {
     const int wanted = (count >= 48) ? 48 : (count <= 8 ? 8 : (count <= 16 ? 16 : 24));
     if (wanted == cellCount_) return;
@@ -2042,50 +2042,30 @@ TransportBar::TransportBar(const Theme& theme, QWidget* parent) : QWidget(parent
 
   channels_ = new SpuChannelStrip(theme_, channelPane);
   channelRow->addWidget(channels_);
-  // THE SYSTEM-MODE INDICATORS ON THE STRIP'S RIGHT EDGE (the user, 2026-10-22 and 2026-11-11):
-  // SFC / PSX / N64 / PS2 indicators and hardware label. THEY ARE INDICATORS, NOT BUTTONS.
-  // The highlight is driven only by TransportBar::setSystemProfile (from the loaded song's hardware);
-  // nothing here reacts to a click.
+  // THE HARDWARE MODE, AS ONE LABEL ON THE STRIP'S RIGHT EDGE.
+  //
+  // This edge used to carry four checkable buttons reading SFC / PSX / N64 / PS2 with the active one
+  // highlighted. They were never clickable (an event filter swallowed their presses) and they repeated
+  // what the loaded song's hardware already decides, so the user asked for the redundancy to go: "Remove
+  // the unclickable buttons on the right side of the VU meter and replace it with just the one label of
+  // which hardware mode the VU meter is in. it's redundant the way we currently have it". One label now
+  // says which profile the strip is drawing: `setSystemProfile` is the one write that both picks the
+  // cell count and writes this text, so the label cannot describe a different machine from the meters
+  // beside it, and nothing on this edge reacts to a click because nothing on this edge is a control.
+  systemModeLabel_ = new QLabel(QStringLiteral("PSX"), channelPane);
+  systemModeLabel_->setAlignment(Qt::AlignCenter);
+  systemModeLabel_->setFixedWidth(34);
+  systemModeLabel_->setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Expanding);
   {
-    auto* systemCol = new QVBoxLayout();
-    systemCol->setContentsMargins(0, 0, 0, 0);
-    systemCol->setSpacing(1);
-    const char* systemLabels[4] = {"SFC", "PSX", "N64", "PS2"};
-    for (int i = 0; i < 4; ++i) {
-      auto* b = new QPushButton(QString::fromLatin1(systemLabels[i]), channelPane);
-      b->setCheckable(true);
-      b->setChecked(i == systemProfileMode_);
-      b->setFixedWidth(30);
-      b->setSizePolicy(QSizePolicy::Preferred, QSizePolicy::Expanding);
-      b->setMinimumHeight(9);
-      b->setToolTip(uiText("transport.vu.playback_mode"));
-      b->setFocusPolicy(Qt::NoFocus);
-      b->setCursor(Qt::ArrowCursor);
-      b->installEventFilter(this);
-      QFont f = b->font();
-      f.setPixelSize(7);
-      f.setBold(true);
-      b->setFont(f);
-      // No button fills, no button outlines. Only the active system mode label shows bright; the others stay dim.
-      b->setStyleSheet(QStringLiteral(
-          "QPushButton { background: transparent; color: %1; border: none; padding: 0px; font-weight: bold; }"
-          "QPushButton:hover { background: transparent; }"
-          "QPushButton:checked { background: transparent; color: %2; border: none; font-weight: bold; }")
-                            .arg(theme_.textFaint.name(), theme_.textPrimary.name()));
-      vuSystemBtns_[i] = b;
-      systemCol->addWidget(b);
-    }
-    systemModeLabel_ = new QLabel(QString::fromLatin1(systemLabels[std::clamp(systemProfileMode_, 0, 3)]), channelPane);
-    systemModeLabel_->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
     QFont lblFont = systemModeLabel_->font();
-    lblFont.setPixelSize(8);
+    lblFont.setPixelSize(9);
     lblFont.setBold(true);
     systemModeLabel_->setFont(lblFont);
-    systemModeLabel_->setStyleSheet(QStringLiteral("QLabel { color: %1; background: transparent; }")
-                                        .arg(theme_.textDim.name()));
-    systemModeLabel_->setToolTip(uiText("transport.vu.playback_mode"));
-    channelRow->addLayout(systemCol);
   }
+  systemModeLabel_->setStyleSheet(QStringLiteral("QLabel { color: %1; background: transparent; }")
+                                      .arg(theme_.textDim.name()));
+  systemModeLabel_->setToolTip(uiText("transport.vu.playback_mode"));
+  channelRow->addWidget(systemModeLabel_);
   channelPane->setMinimumWidth(SpuChannelStrip::singleRowWidth() + 34 + 34 + 12);
 
   aramPane_ = new AramPane(theme_, this);
@@ -2194,19 +2174,6 @@ void TransportBar::setEffectName(const QString& name) {
   updateReverbStyle();
 }
 
-bool TransportBar::eventFilter(QObject* watched, QEvent* event) {
-  for (int i = 0; i < 4; ++i) {
-    if (watched == vuSystemBtns_[i]) {
-      if (event->type() == QEvent::MouseButtonPress ||
-          event->type() == QEvent::MouseButtonRelease ||
-          event->type() == QEvent::MouseButtonDblClick) {
-        return true;  // consume mouse clicks so indicator cannot be toggled
-      }
-    }
-  }
-  return QWidget::eventFilter(watched, event);
-}
-
 void TransportBar::setPlaying(bool playing) {
   setPlayState(playing, false);
 }
@@ -2255,10 +2222,8 @@ void TransportBar::retranslate() {
     vuFullBtn_->setText(uiText("transport.vu.full"));
     vuFullBtn_->setToolTip(uiText("transport.vu.full.hint"));
   }
-  for (int i = 0; i < 4; ++i) {
-    if (vuSystemBtns_[i] != nullptr) {
-      vuSystemBtns_[i]->setToolTip(uiText("transport.vu.playback_mode"));
-    }
+  if (systemModeLabel_ != nullptr) {
+    systemModeLabel_->setToolTip(uiText("transport.vu.playback_mode"));
   }
   if (progress_ != nullptr) progress_->retranslate();
   if (channels_ != nullptr) channels_->retranslate();
@@ -9784,16 +9749,10 @@ void TransportBar::setSystemProfileHandler(std::function<void(int)> handler) {
 }
 
 void TransportBar::setSystemProfile(int mode, int voiceCount) {
-  // The highlight AND the cell count: SFC=8 (mode 0) / PSX=24 (mode 1) / N64=16 (mode 3) / PS2=48 (mode 2)
-  // two-row cells (the user's 2026-10-22 and 2026-11-11 spec — the indicators say which hardware the session is showing).
+  // The hardware-mode label AND the cell count, from one write: SFC=8 (mode 0) / PSX=24 (mode 1) /
+  // N64=16 (mode 3) / PS2=48 (mode 2) two-row cells (the user's 2026-10-22 and 2026-11-11 spec).
   mode = std::clamp(mode, 0, 3);
   systemProfileMode_ = mode;
-  // vuSystemBtns_ array: 0: SFC, 1: PSX, 2: N64, 3: PS2
-  // Map mode values (0: SFC, 1: PSX, 2: PS2, 3: N64) to button index:
-  const int btnIndex = (mode == 3) ? 2 : (mode == 2 ? 3 : mode);
-  for (int i = 0; i < 4; ++i) {
-    if (vuSystemBtns_[i] != nullptr) vuSystemBtns_[i]->setChecked(i == btnIndex);
-  }
   if (systemModeLabel_ != nullptr) {
     const char* labels[4] = {"SFC", "PSX", "PS2", "N64"};
     systemModeLabel_->setText(QString::fromLatin1(labels[mode]));

@@ -150,10 +150,9 @@ class TransportBar : public QWidget {
                          const std::uint16_t* volLevels, const std::uint16_t* fullLevels,
                          int count);
   void setSoundingLevels(std::uint64_t mask, const std::uint16_t* levels, int count);
-  // THE SYSTEM-MODE BUTTONS ON THE STRIP'S RIGHT EDGE (the user, 2026-10-22: buttons reading
-  // SFC / PSX / PS2 modeled on the ADSR/VOL/FULL column, highlighted for the session's hardware).
-  // The handler receives 0=SFC, 1=PSX, 2=PS2; the bar updates its own check-state via
-  // setSystemProfile when the session (or the handler's owner) changes the mode.
+  // THE HARDWARE PROFILE THE VU STRIP IS DRESSED FOR (the single label on its right edge). The handler
+  // receives 0=SFC, 1=PSX, 2=PS2, 3=N64; `setSystemProfile` writes both the label text and the strip's
+  // cell count, so the two cannot disagree.
   void setSystemProfileHandler(std::function<void(int)> handler);
   void setSystemProfile(int mode, int voiceCount);
   // THE SELECTED OUTPUT TARGET'S CHANNEL BUDGET (docs/87 §3). The user's rule: "we should tint the VU meters
@@ -278,7 +277,6 @@ class TransportBar : public QWidget {
   // The snap readout is a control, not a label: the Win32 ribbon cycled it on `N`, and a readout
   // that reports a mode the user cannot change from where it is shown is a half-built control.
   void mousePressEvent(QMouseEvent* event) override;
-  bool eventFilter(QObject* watched, QEvent* event) override;
 
  private:
   void updatePlayStyle();
@@ -321,9 +319,12 @@ class TransportBar : public QWidget {
   QPushButton* vuAdsrBtn_ = nullptr;
   QPushButton* vuVolBtn_ = nullptr;
   QPushButton* vuFullBtn_ = nullptr;
-  // THE SYSTEM-MODE BUTTONS ON THE STRIP'S RIGHT EDGE (SFC / PSX / N64 / PS2):
-  // the checkable QPushButton column shape on the right edge of the VU meter pane, plus systemModeLabel_.
-  QPushButton* vuSystemBtns_[4] = {nullptr, nullptr, nullptr, nullptr};
+  // THE SINGLE HARDWARE-MODE LABEL ON THE STRIP'S RIGHT EDGE. It names the profile the VU meters are
+  // drawing (SFC / PSX / N64 / PS2) and is written only by `setSystemProfile` — the same call that picks
+  // the cell count — so the label cannot describe a different machine from the meters beside it. The four
+  // unclickable SFC / PSX / N64 / PS2 pseudo-buttons that used to sit here were removed at the user's
+  // request: "Remove the unclickable buttons on the right side of the VU meter and replace it with just
+  // the one label of which hardware mode the VU meter is in. it's redundant the way we currently have it."
   QLabel* systemModeLabel_ = nullptr;
   std::function<void(int)> systemProfileHandler_;
   int systemProfileMode_ = 1;  // PSX until the session says otherwise

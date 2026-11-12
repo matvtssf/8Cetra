@@ -951,7 +951,7 @@ transport.vu.vol = VOL
 transport.vu.vol.hint = Channel volume value
 transport.vu.full = FULL
 transport.vu.full.hint = Full volume VU (actual channel audio amplitude)
-transport.vu.playback_mode = playback mode
+transport.vu.playback_mode = the hardware the VU meter is modelling: SFC, PSX, N64 or PS2
 
 transport.meter.hint = time signature, e.g. 4/4 - edits this song's signature in place
 
